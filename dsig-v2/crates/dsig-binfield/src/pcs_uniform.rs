@@ -259,14 +259,10 @@ impl FlatMatrix {
                 let piv_block = &piv_block_all[r0 * cols..r * cols];
                 let pcs = &panel_cols[..cnt];
                 let update_band = |band: &mut [GF2_64]| {
+                    let mut fs = [GF2_64::ZERO; BLOCK];
                     for row in band.chunks_exact_mut(cols) {
-                        for (k, &pc) in pcs.iter().enumerate() {
-                            let f = row[pc];
-                            if f != GF2_64::ZERO {
-                                let piv = &piv_block[k * cols + c_end..(k + 1) * cols];
-                                crate::clmul::gf64_mul_add_slice(&mut row[c_end..cols], piv, f);
-                            }
-                        }
+                        fs.iter_mut().zip(pcs).for_each(|(f, &pc)| *f = row[pc]);
+                        crate::clmul::gf64_mul_add_rows(&mut row[c_end..cols], &piv_block[c_end..], cols, &fs[..cnt]);
                     }
                 };
                 let work = (rows - r) * (cols - c_end) * cnt;

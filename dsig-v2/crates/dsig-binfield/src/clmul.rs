@@ -1767,6 +1767,53 @@ pub fn gf64_mul_add_slice(
     gf64_mul_add_portable(&mut dst[..n], &src[..n], scalar.0);
 }
 
+/// `dst[i] ^= sum_k scalars[k] * src[k * stride + i]`: the products of all rows are added before the one reduction of
+/// an element, where [`gf64_mul_add_slice`] for each row would reduce them all.
+pub fn gf64_mul_add_rows(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64::GF2_64], stride: usize, scalars: &[crate::gf64::GF2_64]) {
+    let (n, k) = (dst.len(), scalars.len());
+    if n == 0 || k == 0 {
+        return;
+    }
+    assert!(stride >= n && src.len() >= (k - 1) * stride + n, "gf64_mul_add_rows: {k} rows of {n} at stride {stride}");
+    #[cfg(target_arch = "x86_64")]
+    {
+        let products = (n * k) as u64;
+        let count = || {
+            dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, products);
+            dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, products);
+        };
+        match simd_level() {
+            SimdLevel::Avx512Vpclmul => {
+                count();
+                // SAFETY: the features are verified by `simd_level`, the lengths above.
+                return unsafe { gf64_mul_add_rows_avx512(dst, src, stride, scalars) };
+            }
+            SimdLevel::VpclmulAvx2 => {
+                count();
+                // SAFETY: as above.
+                return unsafe { gf64_mul_add_rows_avx2(dst, src, stride, scalars) };
+            }
+            SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => {
+                count();
+                // SAFETY: as above.
+                return unsafe { gf64_mul_add_rows_pclmul(dst, src, stride, scalars, 0) };
+            }
+            SimdLevel::Portable => {}
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if simd_level() == SimdLevel::ArmPmull {
+        dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, (n * k) as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, (n * k) as u64);
+        // SAFETY: `aes` + `pmull` verified by `simd_level`, the lengths above.
+        return unsafe { gf64_mul_add_rows_arm(dst, src, stride, scalars) };
+    }
+    #[allow(unreachable_code)]
+    for (row, &c) in src.chunks(stride).zip(scalars) {
+        gf64_mul_add_slice(dst, &row[..n], c);
+    }
+}
+
 /// In-place carryless `GF(2^64)` row scaling: `dst[i] *= scalar` for every `i < dst.len()`.
 pub fn gf64_scale_slice(dst: &mut [crate::gf64::GF2_64], scalar: crate::gf64::GF2_64) {
     if dst.is_empty() || scalar == crate::gf64::GF2_64::ONE {
@@ -2105,6 +2152,139 @@ unsafe fn gf64_scale_avx512(dst: &mut [crate::gf64::GF2_64], scalar: u64) {
     }
 }
 
+/// Columns `from..` of [`gf64_mul_add_rows`], four at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq")]
+unsafe fn gf64_mul_add_rows_pclmul(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64::GF2_64], stride: usize, scalars: &[crate::gf64::GF2_64], from: usize) {
+    use core::arch::x86_64::*;
+    let (n, sp, dp) = (dst.len(), src.as_ptr().cast::<u64>(), dst.as_mut_ptr().cast::<u64>());
+    let poly = _mm_set_epi64x(0, crate::gf64::MOD_POLY_LOW as i64);
+    let reduce = |p: __m128i| {
+        let t1 = _mm_clmulepi64_si128::<0x01>(p, poly);
+        let t2 = _mm_clmulepi64_si128::<0x01>(t1, poly);
+        _mm_xor_si128(_mm_xor_si128(p, t1), t2)
+    };
+    let mut i = from;
+    while i + 4 <= n {
+        let mut acc = [_mm_setzero_si128(); 4];
+        for (k, c) in scalars.iter().enumerate() {
+            let s = _mm_set_epi64x(0, c.0 as i64);
+            // SAFETY: `k * stride + i + 4 <= (scalars.len() - 1) * stride + n <= src.len()`.
+            let (x, y) = unsafe { (_mm_loadu_si128(sp.add(k * stride + i).cast()), _mm_loadu_si128(sp.add(k * stride + i + 2).cast())) };
+            acc[0] = _mm_xor_si128(acc[0], _mm_clmulepi64_si128::<0x00>(s, x));
+            acc[1] = _mm_xor_si128(acc[1], _mm_clmulepi64_si128::<0x10>(s, x));
+            acc[2] = _mm_xor_si128(acc[2], _mm_clmulepi64_si128::<0x00>(s, y));
+            acc[3] = _mm_xor_si128(acc[3], _mm_clmulepi64_si128::<0x10>(s, y));
+        }
+        for h in 0..2 {
+            let r = _mm_unpacklo_epi64(reduce(acc[2 * h]), reduce(acc[2 * h + 1]));
+            // SAFETY: `i + 2 h + 2 <= n`.
+            unsafe {
+                let at = dp.add(i + 2 * h).cast::<__m128i>();
+                _mm_storeu_si128(at, _mm_xor_si128(_mm_loadu_si128(at), r));
+            }
+        }
+        i += 4;
+    }
+    for (j, d) in dst.iter_mut().enumerate().skip(i) {
+        let mut acc = _mm_setzero_si128();
+        for (k, c) in scalars.iter().enumerate() {
+            acc = _mm_xor_si128(acc, _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, c.0 as i64), _mm_set_epi64x(0, src[k * stride + j].0 as i64)));
+        }
+        d.0 ^= _mm_cvtsi128_si64(reduce(acc)) as u64;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+unsafe fn gf64_mul_add_rows_avx2(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64::GF2_64], stride: usize, scalars: &[crate::gf64::GF2_64]) {
+    use core::arch::x86_64::*;
+    let (n, sp, dp) = (dst.len(), src.as_ptr().cast::<u64>(), dst.as_mut_ptr().cast::<u64>());
+    let mut i = 0;
+    while i + 8 <= n {
+        let mut acc = [_mm256_setzero_si256(); 4];
+        for (k, c) in scalars.iter().enumerate() {
+            let s = _mm256_set1_epi64x(c.0 as i64);
+            // SAFETY: `k * stride + i + 8 <= src.len()`.
+            let (x, y) = unsafe { (_mm256_loadu_si256(sp.add(k * stride + i).cast()), _mm256_loadu_si256(sp.add(k * stride + i + 4).cast())) };
+            acc[0] = _mm256_xor_si256(acc[0], _mm256_clmulepi64_epi128::<0x00>(s, x));
+            acc[1] = _mm256_xor_si256(acc[1], _mm256_clmulepi64_epi128::<0x11>(s, x));
+            acc[2] = _mm256_xor_si256(acc[2], _mm256_clmulepi64_epi128::<0x00>(s, y));
+            acc[3] = _mm256_xor_si256(acc[3], _mm256_clmulepi64_epi128::<0x11>(s, y));
+        }
+        for h in 0..2 {
+            let (even, odd) = (acc[2 * h], acc[2 * h + 1]);
+            // SAFETY: `i + 4 h + 4 <= n`.
+            unsafe {
+                let r = reduce_ymm(_mm256_unpacklo_epi64(even, odd), _mm256_unpackhi_epi64(even, odd));
+                let at = dp.add(i + 4 * h).cast::<__m256i>();
+                _mm256_storeu_si256(at, _mm256_xor_si256(_mm256_loadu_si256(at), r));
+            }
+        }
+        i += 8;
+    }
+    // SAFETY: the caller's.
+    unsafe { gf64_mul_add_rows_pclmul(dst, src, stride, scalars, i) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,vpclmulqdq")]
+unsafe fn gf64_mul_add_rows_avx512(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64::GF2_64], stride: usize, scalars: &[crate::gf64::GF2_64]) {
+    use core::arch::x86_64::*;
+    let (n, sp, dp) = (dst.len(), src.as_ptr().cast::<u64>(), dst.as_mut_ptr().cast::<u64>());
+    let mut i = 0;
+    while i + 16 <= n {
+        let mut acc = [_mm512_setzero_si512(); 4];
+        for (k, c) in scalars.iter().enumerate() {
+            let s = _mm512_set1_epi64(c.0 as i64);
+            // SAFETY: `k * stride + i + 16 <= src.len()`.
+            let (x, y) = unsafe { (_mm512_loadu_si512(sp.add(k * stride + i).cast()), _mm512_loadu_si512(sp.add(k * stride + i + 8).cast())) };
+            acc[0] = _mm512_xor_si512(acc[0], _mm512_clmulepi64_epi128::<0x00>(s, x));
+            acc[1] = _mm512_xor_si512(acc[1], _mm512_clmulepi64_epi128::<0x11>(s, x));
+            acc[2] = _mm512_xor_si512(acc[2], _mm512_clmulepi64_epi128::<0x00>(s, y));
+            acc[3] = _mm512_xor_si512(acc[3], _mm512_clmulepi64_epi128::<0x11>(s, y));
+        }
+        for h in 0..2 {
+            let (even, odd) = (acc[2 * h], acc[2 * h + 1]);
+            // SAFETY: `i + 8 h + 8 <= n`.
+            unsafe {
+                let r = reduce_zmm(_mm512_unpacklo_epi64(even, odd), _mm512_unpackhi_epi64(even, odd));
+                let at = dp.add(i + 8 * h).cast::<__m512i>();
+                _mm512_storeu_si512(at, _mm512_xor_si512(_mm512_loadu_si512(at), r));
+            }
+        }
+        i += 16;
+    }
+    // SAFETY: the caller's.
+    unsafe { gf64_mul_add_rows_pclmul(dst, src, stride, scalars, i) };
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+unsafe fn gf64_mul_add_rows_arm(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64::GF2_64], stride: usize, scalars: &[crate::gf64::GF2_64]) {
+    use core::arch::aarch64::*;
+    let (n, sp) = (dst.len(), src.as_ptr().cast::<u64>());
+    let mut i = 0;
+    while i + 4 <= n {
+        let mut acc = [vdupq_n_u64(0); 4];
+        for (k, c) in scalars.iter().enumerate() {
+            for (j, a) in acc.iter_mut().enumerate() {
+                // SAFETY: `k * stride + i + 4 <= src.len()`.
+                let x = unsafe { *sp.add(k * stride + i + j) };
+                *a = veorq_u64(*a, vreinterpretq_u64_p128(vmull_p64(c.0, x)));
+            }
+        }
+        for (d, a) in dst[i..i + 4].iter_mut().zip(acc) {
+            d.0 ^= crate::gf64::reduce128(vreinterpretq_p128_u64(a));
+        }
+        i += 4;
+    }
+    for (j, d) in dst.iter_mut().enumerate().skip(i) {
+        let acc = scalars.iter().enumerate().fold(0u128, |a, (k, c)| a ^ vmull_p64(c.0, src[k * stride + j].0));
+        d.0 ^= crate::gf64::reduce128(acc);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2238,6 +2418,40 @@ mod tests {
                 let mut got_s = init.clone();
                 gf64_scale_slice(&mut got_s, scalar);
                 assert_eq!(got_s, want_s, "scale len={len} scalar={scalar:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gf64_mul_add_rows_is_a_mul_add_for_each_row() {
+        let mut rng = SplitMix64::new(0x6F64_F4A2);
+        for n in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 31, 33, 388] {
+            for k in [0usize, 1, 2, 5, 31, 32] {
+                let stride = n + 3;
+                let src: Vec<GF2_64> = (0..k * stride).map(|_| GF2_64(rng.next_u64())).collect();
+                let mut scalars: Vec<GF2_64> = (0..k).map(|_| GF2_64(rng.next_u64())).collect();
+                scalars.iter_mut().step_by(3).for_each(|c| *c = GF2_64::ZERO);
+                let init: Vec<GF2_64> = (0..n).map(|_| GF2_64(rng.next_u64())).collect();
+                let mut want = init.clone();
+                for (row, c) in src.chunks(stride).zip(&scalars) {
+                    gf64_mul_add_portable(&mut want, &row[..n], c.0);
+                }
+                let mut got = init.clone();
+                gf64_mul_add_rows(&mut got, &src, stride, &scalars);
+                assert_eq!(got, want, "{k} rows of {n}");
+                // Every tier this CPU has, and not only the one it uses.
+                #[cfg(target_arch = "x86_64")]
+                for tier in clmul_tiers() {
+                    let mut got = init.clone();
+                    // SAFETY: `clmul_tiers` lists what the CPU has; the lengths are those of the call above.
+                    match tier {
+                        "avx512" => unsafe { gf64_mul_add_rows_avx512(&mut got, &src, stride, &scalars) },
+                        "vpclmul" => unsafe { gf64_mul_add_rows_avx2(&mut got, &src, stride, &scalars) },
+                        "pclmul" | "pclmul-avx2" => unsafe { gf64_mul_add_rows_pclmul(&mut got, &src, stride, &scalars, 0) },
+                        _ => continue,
+                    }
+                    assert_eq!(got, want, "{tier}: {k} rows of {n}");
+                }
             }
         }
     }
