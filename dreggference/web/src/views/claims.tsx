@@ -174,7 +174,7 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
         <Show when={p.session.me()} fallback={<p class="empty">Open a wallet to have claims.</p>}>
           <Show when={!bad(mine.latest)} fallback={<p class="empty">{bad(mine.latest)}</p>}>
             <Show when={legs().some(l => l.notes.length)} fallback={<p class="empty">{mine.loading ? "Looking through the notes…" : "You have none here."}</p>}>
-              <ul class="log"><For each={legs().filter(l => l.notes.length)}>{l => <Leg session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} reading={mine.loading} done={() => void refetch()} />}</For></ul>
+              <ul class="log"><For each={legs().filter(l => l.notes.length)}>{l => <Leg session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} reading={mine.loading || giveBack.state().is === "busy"} done={() => void refetch()} />}</For></ul>
               <Show when={!over()}><p class="fine">The ledger ends the market {left() === 0n ? "with one of the next batches" : `after ${some(Number(left()), "more batch", "more batches")}`}. Then you can redeem them here.</p></Show>
               <Show when={whole() > 0n}><div class="form"><Field name={`Give sets back, up to ${count(whole())}`} value={back()} set={setBack} numeric /><Go of={giveBack} name={`Give back for ${sol(m().of.q)} each`} busy="Proving on this device…" quiet /></div></Show>
             </Show>

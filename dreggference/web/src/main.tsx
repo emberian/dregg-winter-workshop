@@ -34,9 +34,9 @@ const Build = lazy(() => import("./views/build").then(m => ({ default: m.Build }
 const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Swap", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", playground: "Playground", gate: "Withdrawals that a model approves", optimize: "Contracts", credentials: "Credentials", node: "Node", keys: "Your wallet", take: "A payment for you", ask: "A request for SOL" };
 /** What a page needs its network to have. */
 const NEEDS: Partial<Record<string, keyof Runs>> = { cash: "notes", crossing: "notes", markets: "markets", agents: "agents", layers: "layers", optimize: "contracts", studio: "studio", names: "names", credentials: "credentials" };
-/** The pages of a network, and one that leads to what another network of this site has beside them. The money comes first: in accounts under one-time keys, in private notes, or in both. */
+/** The pages of a network, but for the demonstrations ("layers", "gate"), whose servers play a part of it: those are at their addresses. And one that leads to what another network of this site has beside them. The money comes first: in accounts under one-time keys, in private notes, or in both. */
 const views = (chain: Chain): readonly string[] => {
-  const has = chain.runs(), s = chain.state(), all = [...(chain.network()?.oneTime === false ? [] : ["wallet"]), "cash", "crossing", "markets", "agents", "layers", "optimize", "studio", "names", "credentials", "playground", "ledger", "build", "about", "docs"];
+  const has = chain.runs(), s = chain.state(), all = [...(chain.network()?.oneTime === false ? [] : ["wallet"]), "cash", "crossing", "markets", "agents", "optimize", "studio", "names", "credentials", "playground", "ledger", "build", "about", "docs"];
   return all.filter(v => {
     if (v === "playground") return beside(chain).length > 0;
     const need = NEEDS[v];
@@ -49,12 +49,12 @@ const views = (chain: Chain): readonly string[] => {
 };
 /** The pages that have a place of their own in the menu, which on a phone is a bar under the thumb. The others are behind the last place, each with what it is for. */
 const FIRST = ["wallet", "cash", "markets", "crossing", "ledger", "playground"];
-const FOR: Partial<Record<string, string>> = { crossing: "Between Solana and here", layers: "A network inside this network", agents: "A balance that nobody has the key of", optimize: "Paid for a cheaper circuit", studio: "Mint a picture with its proof", names: "Be paid by a name",
+const FOR: Partial<Record<string, string>> = { crossing: "Between Solana and here", agents: "A balance that nobody has the key of", optimize: "Paid for a cheaper circuit", studio: "Mint a picture with its proof", names: "Be paid by a name",
   credentials: "Show that you may, and nothing else", build: "Read accounts from your program", about: "And what you trust", docs: "Guides and reference" };
 const ICONS: Record<string, string> = { wallet: "M4 7h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a1 1 0 0 1-1-1V6a2 2 0 0 1 2-2h10M16 13h.01", cash: "M7 4v14M7 18l-3-3M7 18l3-3M17 20V6M17 6l-3 3M17 6l3 3", markets: "M5 20v-7M10 20V9M15 20v-5M20 20V5", crossing: "M4 9h15l-4-4M20 15H5l4 4", ledger: "M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.5 20 20", playground: "M9 4h6M10 4v6L5 19a1 1 0 0 0 1 1.5h12a1 1 0 0 0 1-1.5l-5-9V4", more: "M5 12h.01M12 12h.01M19 12h.01" };
 const Icon = (p: { of: string }) => <svg class="icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d={ICONS[p.of] ?? ICONS.more!} fill="none" stroke="currentColor" stroke-width={p.of === "more" ? 3 : 1.7} stroke-linecap="round" stroke-linejoin="round" /></svg>;
 /** The pages that another network of this site has and this one does not. */
-const beside = (chain: Chain) => ["cash", "markets", "agents", "layers", "optimize", "studio", "names", "credentials"].filter(v => !chain.runs()[NEEDS[v]!] && chain.other(NEEDS[v]!));
+const beside = (chain: Chain) => ["cash", "markets", "agents", "optimize", "studio", "names", "credentials"].filter(v => !chain.runs()[NEEDS[v]!] && chain.other(NEEDS[v]!));
 // The site is one page, and what comes after # says which part of it. Whoever wrote the part as a path is taken there.
 if (!["/", "/index.html"].includes(location.pathname)) history.replaceState(null, "", "/#" + location.pathname);
 const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/"); return { view, at: rest.join("/") }; };

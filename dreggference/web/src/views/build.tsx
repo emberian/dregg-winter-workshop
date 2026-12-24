@@ -93,6 +93,5 @@ export function Build(p: { chain: Chain; session: Session }) {
       <p class="fine">Guides: <a href="#/docs/localnet">a local network</a>, <a href="#/docs/operating">a public one</a>, <a href="#/docs/provers">provers</a>, <a href="#/docs/monitoring">monitoring and recovery</a>.</p>
     </Panel>
     <Show when={chain.state()?.contracts?.length}><Panel title="A contract that pays for its own improvement" note="Whoever finds a cheaper circuit for it that does the same is paid at once, on a proof and nobody's permission."><p><a href="#/optimize">Open the contract</a></p></Panel></Show>
-    <Panel title="Withdrawals that a model approves" note="A separate demonstration: a vault holds withdrawals until an AI model has judged them, and a proof shows what the model said."><p><a href="#/gate">Open the demonstration</a></p></Panel>
   </>;
 }

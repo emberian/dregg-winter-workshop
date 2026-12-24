@@ -36,7 +36,6 @@ const DOES: Partial<Record<keyof Runs, string>> = {
   notes: "Hold SOL and test dollars in notes that only your wallet can read, swap them, and pay somebody privately.",
   markets: "Order a bundle of goods that clears at one price, trade in a concentrated pool, or leave an order in a book.",
   agents: "Give an agent a balance that nobody has the key of, and see what it decides.",
-  layers: "Send a program's account from Solana into a network inside a network, and bring it home.",
   contracts: "Offer a contract a cheaper circuit. If the proof holds, it switches over and pays you.",
   studio: "Draw a picture from a secret, and mint it with a proof that a public program drew it.",
   credentials: "Show that you are old enough, once a day or once a poll, and nothing else about you.",
