@@ -968,7 +968,9 @@ def build(src, commit, gates, d, crates, ws, last):
         want = {tuple(t) for g in gs for t in g["targets"]}
         pick = [one] if one else sorted(crates) if man == "Cargo.toml" else []
         said, secs, peak, jobs = {}, 0, 0, BUILD_JOBS if man == "Cargo.toml" else 6 if FORGE else 4
-        if FORGE and testing():                      # six compilers took 11 GB, and the tests beside them stood waiting for memory
+        # Six compilers took 11 GB, and the tests beside them stood waiting for memory; but a build keeps its number to its end, and with few
+        # tests left three compilers went on alone for ten minutes on a machine half idle.
+        if FORGE and testing() and TESTS[0].left[0] > 200:
             jobs = 3
 
         def leave_out(c, kind, name):
