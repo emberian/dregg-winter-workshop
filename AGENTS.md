@@ -106,15 +106,26 @@ A red on `main` is fixed forward by whoever can.
   seconds and memory. Read it; do not wait on it. When a crate's library does not compile, the batch takes
   the files its errors name (then the crate's directory) from the last commit in which it did, and the
   verdict names each substitution.
+* **Does my change check against main?** `scripts/check.py`, from the Mac, any number of lanes at once, no lock and no
+  tree of your own:
+
+      scripts/check.py lean <file.lean>... [--with <other file you changed>]...
+      scripts/check.py cargo <crate> --with <file or directory you changed>...
+      scripts/check.py test <crate> [lib|test:<name>|bin:<name>] <filters...> --with <path>... [-- --nocapture]
+      scripts/check.py run '<command>' --with <path>...
+
+  Your files are laid over a warm tree of `origin/main` on hbox in a private copy-on-write view, with a memory cap and
+  a time limit; the last line names the verdict and the commit it was against, and `--help` has the rest (`--as` for
+  your version of a file that also holds another lane's edits, `--patch`, `--at <rev>`, `--mem`). Main may itself be
+  red in a crate you need: the answer says so and names the last commit that was not. An artifact you emitted is a
+  path like any other (`--with`); the view has the integrator's last ones.
 * On the Mac: `cargo check --locked -j4 -p <crate> --lib`, and one single-file `lake env lean -M 8000` at
-  a time. Nothing heavier.
-* A measurement, or a question you need answered before you can go on: `scripts/hbox_gate.sh <you> --run
-  '<one filtered command>' <paths>`, on `origin/main` plus your files, in a tree lanes take in turn.
-  A `cargo test` binary's time includes debug assertions; `--profile measure` leaves them out.
+  a time, when this checkout compiles. Nothing heavier.
+* A `cargo test` binary's time includes debug assertions; `--profile measure` leaves them out.
 * Timings: single-core work on persvati's isolated bench cores (`bench-mode exec`,
   ~/swarm/MACHINES.md), with deterministic counts (`perf stat -e instructions:u,cycles:u`, rows,
-  bytes, field products) beside any multi-threaded wall time. A build you run yourself on hbox or
-  persvati goes through `~/.local/bin/swarm-slot` (~/swarm/RULES.md).
+  bytes, field products) beside any multi-threaded wall time. A build that needs a tree of
+  its own goes through `~/.local/bin/swarm-slot` on the machine (~/swarm/RULES.md).
 
 # Whole-tree verdict
 
@@ -151,7 +162,7 @@ the path its consumers read. A fresh clone runs `scripts/emit-all` once before a
 files on disk differ from what the sources emit. `scripts/hbox_verdict.sh` runs it as its `emit`
 step before the cargo steps. A tree exported from HEAD (`git archive`, a hand-made copy for a
 remote box) holds none of them: run `scripts/emit-all` in it, or `scripts/emit-all --stage <dir>`
-to copy this checkout's as they are on disk (`scripts/hbox_gate.sh` does that).
+to copy this checkout's as they are on disk.
 
 * When you change an emitter, commit the emitter and any pin of the artifact's hash; the
   artifact is ignored and `git commit -- <artifact>` refuses it. Run `scripts/emit-all <job>`

@@ -758,12 +758,11 @@ scripts there). `s2-count.sh <tag>` copies the files under `s2-after/` over `src
 stops if either build fails, runs the named lib tests, `hbox-count.sh` (counts on
 `c13,c17,c22,c27`) and `s2-trace.sh` (`SEMVM_VERIFY_TRACE=1`: the verifier's counts by phase,
 with each segment's pieces and each field region's ranges); `s2-mut.sh` runs named tests under
-one mutation of a file at a time and restores it. Three things went wrong here and are worth
+one mutation of a file at a time and restores it. Two things went wrong here and are worth
 knowing: `hbox-base.sh` copies the newest binary even when the build failed, so a stale binary
-gets the new tag (check for `could not compile`); a file synced from the shared tree can carry
+gets the new tag (check for `could not compile`); and a file synced from the shared tree can carry
 another lane's uncommitted hunks (`sem_vm_query_tests.rs` did: build from `git archive` plus
-your own version of each file); and `scripts/hbox_gate.sh` exits 2 without a word when another
-lane holds the `hbox-gate` lock past its wait (retry until its log has `hbox_gate: origin/main`).
+your own version of each file).
 `bb2`'s shared Lean tree must be synced from the current `origin/main`, not from an older export:
 an older `Dsig.lean` there removes another lane's module from the build.
 **How to re-emit tree 13** when the opening's position moves:

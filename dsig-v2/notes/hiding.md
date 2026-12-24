@@ -825,7 +825,7 @@ Then the caller swaps the twin for `ZkSlabProver::run_hidden` / `ZkSlabVerifier:
 segment from its layout. Tests to copy: `hidden::harness::{run, refusals, one_view_two_witnesses}`
 gives the round trip, the refusal with its check off, and two witnesses under one view. The
 transparent transcript must not change: the control is the gate's transparent suites
-(`scripts/hbox_gate.sh lane-<name> <paths>`), not a byte pin.
+(`scripts/check.py run 'bash scripts/fast_gate.sh' --with <path>...`), not a byte pin.
 
 1. **The wiring and the multiplier of `sem_vm`'s hiding mode.** Twins: `WiringZk`
    (`dsig-slab/src/wiring.rs:2241`, the masked sum-check over the whole table at `2654` on) and

@@ -765,7 +765,7 @@ the end says what is done and what is next.
 
 ### 9.1 The rule that shapes the work
 
-`origin/main` passes the fast gate (`scripts/hbox_gate.sh lane-switch <paths>`) after every
+`origin/main` passes the fast gate (`scripts/check.py run 'bash scripts/fast_gate.sh' --with <path>...`) after every
 commit. So the format changes once (F) but the work is staged:
 
 * **E, expansion**: every proof byte unchanged; the code is put in the shape in which F is a
@@ -990,7 +990,7 @@ no digest of the binary system).
   `dsig-ring-switch`, `dsig-whir`, `dsig-slab`, `dsig-twist`, two scaffolding tests
   `tests/zz_switch_b_digest.rs`, and `dreggference-node/tests/total_system.rs`, which is no
   lane's). The E4 files there are byte-identical to the ones lane-switch gated: control (ten
-  digests identical) on origin/main `3e2d558f`-era plus them, and `scripts/hbox_gate.sh` on
+  digests identical) on origin/main `3e2d558f`-era plus them, and the fast gate on
   `3e2d558f` plus them, 17 of 17. What E4 is: `OpeningEncoding::{Merged, CanopyPaths}`,
   `BinPcsParams::{with_encoding, canopy_depth}`, descriptor suffix `/canopy`,
   `BinPcsProof::canopies`, the `BCAN` trailer, `canopy_path_openings`, `verify_canopy_paths`,
@@ -1037,9 +1037,6 @@ no digest of the binary system).
   sheetpan's tests (a boundary statement, the 130-byte statement), `panzk-xorand` `simd.rs`
   assertion forms (bytes and 32-bit fields), and `absorb_header(b"moved", &[])` in
   `tree_opening_moved` (an empty header item still moves the opening's start after F).
-* Gate tooling: `scripts/hbox_gate.sh` exited silently with an empty log when the `hbox-gate`
-  lock was contended (`head -1` cut the lock's output under `pipefail`); fixed upstream in
-  `28a8fe9e`. Before that fix, a run whose log is empty did not run: lane-switch reran those.
 * Remaining for E, in order: helpers' crates to land (switch-a `dsig-slab`, after `a3d70f63`
   for `dsig-piop`; switch-b `dsig-keccak-gkr`, `dsig-twist`, `dsig-ring-switch` with
   `dsig-whir`, `dsig-agg`, `dsig-compress`; switch-c the rest after `e15325c9` for sheetpan);

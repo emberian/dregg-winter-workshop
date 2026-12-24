@@ -58,8 +58,7 @@ scripts/board history proof
 
 The four new interactive sessions share the Mac checkout and board. Use
 the assigned Linux host for heavy builds and experiments. Coordinate jobs
-with the other users of that host. The hbox shared gate is reserved for
-`scripts/hbox_gate.sh`.
+with the other users of that host.
 
 | Position | Lane | Build host | First result to bring back |
 |---|---|---|---|

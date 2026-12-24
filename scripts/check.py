@@ -5,7 +5,7 @@
   scripts/check.py lean <file.lean>...                  each file elaborated, what it imports built first
   scripts/check.py cargo <crate> [cargo check args...]  `cargo check -p <crate>` (--lib unless you name targets)
   scripts/check.py test <crate> [lib|test:<n>|bin:<n>] <filters...>     the tests those filters match
-  scripts/check.py run '<command>'                      one command in the Rust tree (--lean: in the Lean tree)
+  scripts/check.py run '<command>'                      one command in the Rust tree, with the Lean projects' builds
   scripts/check.py status                               the trees, their commits, the checks running
 
 Options, anywhere before a `--`:
@@ -51,7 +51,7 @@ import integrator as I
 
 W = Path("/home/hbox/lanes/dww-check")
 GENS, VIEWS, CODE, LOGS = W / "gens", W / "views", W / "code", W / "logs"
-SLICE, SLICE_GB, FLOOR_GB = "dwwcheck.slice", 48, 25
+SLICE, SLICE_GB, FLOOR_GB = "dwwcheck.slice", 80, 25
 CARGO = "nightly-2026-09-17-x86_64-unknown-linux-gnu"     # cargo alone; rustc is the pinned one
 
 
@@ -128,7 +128,7 @@ def newest(kind):
 def running():
     """[(directory, its request)] of the checks alive now; what dead ones left is removed."""
     out = []
-    for v in sorted(VIEWS.iterdir()):
+    for v in sorted(VIEWS.glob("dwwcheck-*")):
         try:
             with open(v / "alive") as f:
                 try:
@@ -151,13 +151,16 @@ def anon_gb(v):
 
 
 def admit(v, req):
-    """Start when the slice has room: a check counts for its cap in its first 30 s, then for a third more than it uses."""
+    """Start when the box has the memory: what is available, with what the ZFS cache would give back, less what
+    the checks of the last minute have yet to grow to (4 GB each), leaves 14 GB."""
     said = False
     with open(W / "admit.lock", "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         while True:
-            used = sum(r["mem"] if time.time() - r["began"] < 30 else min(r["mem"], 1.33 * anon_gb(x)) for x, r in running() if r.get("began") and x != v)
-            if used + req["mem"] <= SLICE_GB:
+            growing = sum(max(0, 4 - anon_gb(x)) for x, r in running() if x != v and time.time() - r.get("began", 0) < 60)
+            avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
+            arc = int(re.search(r"^size +\d+ +(\d+)", Path("/proc/spl/kstat/zfs/arcstats").read_text(), re.M)[1]) / 2**30
+            if avail + max(0, arc - 16) - growing > 14:
                 break
             if not said:
                 print("check: waiting for memory (a few other checks have it)", flush=True)
@@ -179,10 +182,12 @@ def serve():
         return 75
     VIEWS.mkdir(exist_ok=True)
     v = VIEWS / f"dwwcheck-{time.strftime('%H%M%S')}-{os.getpid()}"
-    v.mkdir()
-    alive = open(v / "alive", "w")
+    new = VIEWS / f".{v.name}"
+    new.mkdir()
+    alive = open(new / "alive", "w")
     fcntl.flock(alive, fcntl.LOCK_EX)
-    (v / "req.json").write_text(json.dumps(req))
+    (new / "req.json").write_text(json.dumps(req))
+    new.rename(v)                                             # seen by others only once it is locked
     with open(v / "files.tar", "wb") as f:
         left = req["tar"]
         while left and (b := inp.read(min(left, 1 << 20))):
@@ -203,7 +208,17 @@ def serve():
     req |= {"gen": str(gen), "info": info}
     (v / "req.json").write_text(json.dumps(req))
     # Root mounts the overlay in a mount namespace of the scope's own, then becomes this user again.
-    inner = ('set -e; mount -t overlay overlay -o "lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$3"; shift 3; exec "$@"')
+    inner = 'set -e; mount -t overlay overlay -o "lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$3"; '
+    if req["do"] == "run" and req["kind"] == "rust" and any(GENS.glob("lean-*.json")):
+        # A command may build a Lean program and then test it: the Lean tree's builds appear in the Rust one.
+        lean, known, keep_lean = newest("lean")
+        for i, d in enumerate(p for p in known["projects"] if (lean / "src" / p / ".lake").is_dir()):
+            for x in ("u", "w"):
+                (v / f"lake{i}{x}").mkdir()
+            at = shlex.quote(str(W / "rust/src" / d / ".lake"))
+            inner += (f'install -d -o {os.getuid()} -g {os.getgid()} {at}; mount -t overlay overlay -o '
+                      + shlex.quote(f"lowerdir={lean}/src/{d}/.lake,upperdir={v}/lake{i}u,workdir={v}/lake{i}w") + f' {at}; ')
+    inner += 'shift 3; exec "$@"'
     argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, 100,
                  ["unshare", "-m", "--propagation", "private", "bash", "-c", inner, "_", str(gen), str(v), str(W / req["kind"]),
                   *as_user(["python3", "-I", str(CODE / "check.py"), "_work", str(v)])])
@@ -224,8 +239,8 @@ def serve():
     if res.get("lost") and not req["found"]:
         print("\x1elost " + json.dumps(res["lost"]), flush=True)     # the caller sends them and asks again
     say(req, res)
-    subprocess.run(["sudo", "-n", "rm", "-rf", "--one-file-system", str(v)], check=False)
     keep.close()
+    subprocess.Popen(["sudo", "-n", "rm", "-rf", "--one-file-system", str(v)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     with open(LOGS / "checks.tsv", "a") as f:
         f.write("\t".join(map(str, (time.strftime("%m-%d %H:%M:%S"), req["lane"], res["status"], res["secs"], res["peak"], round(req["began"] - req["asked"]),
                                     res["commit"][:9], req["what"][:120]))) + "\n")
@@ -482,7 +497,10 @@ def artifacts(src):
                 elif not (src / r).exists() or (src / r).read_bytes() != f.read_bytes():
                     (src / r).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(f, src / r)
-        subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={I.LOOP / 'outputs'}", f"{I.ARTS}/", f"{src}/"], capture_output=True)
+        mark, now = src.parent / "emitted.json", (I.LOOP / "emitted.json").read_text()
+        if not mark.exists() or mark.read_text() != now:      # 59,000 files, a minute to compare
+            subprocess.run(["rsync", "-rlc", "--no-times", f"--files-from={I.LOOP / 'outputs'}", f"{I.ARTS}/", f"{src}/"], capture_output=True)
+            mark.write_text(now)
 
 
 def failed(lg):
@@ -514,7 +532,7 @@ def rust_loop():
                 crates = {g["crate"] for g in I.gate_rows(src) if not g.get("bad") and g["target"] == "lib" and not g["features"] and ":" not in g["crate"]}
                 bad = set()
                 for _ in range(5):
-                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, 400, threads(16))      # each check that runs a test starts from this
+                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, 2000, threads(16))      # each check that runs a test starts from this
                     more = {m[1] for m in I.FAILED.finditer(lg.read_text(errors="replace"))} - bad
                     if not rc or not more:
                         break
@@ -551,7 +569,7 @@ def lean_loop():
             if not todo:
                 keep_state()
                 if json.loads((sorted(GENS.glob("lean-*.json")) or [None])[-1].read_text())["commit"] != c:
-                    snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"]})
+                    snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src)})
                 time.sleep(10)
                 continue
             p = min(todo, key=lambda n: STATE["stepped"].get(n, 0))
@@ -564,7 +582,7 @@ def lean_loop():
                              env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": "10", "SWARM_BUILD_INNER": "1"})
             got = I.steps_of(d, c).get(f"lean:{p}") or {"status": "red", "secs": s, "peak": 0, "log": str(lg), "commit": c}
             STATE["lean"][p] = got
-            snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"]})
+            snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src)})
             log(f"lean {c[:9]}: {p} {got['status']} {got['secs']} s, {len(todo) - 1} more to build")
             keep_state()
         except Exception:
@@ -578,13 +596,16 @@ def follow():
     if (W / "state.json").exists():
         STATE.update(json.loads((W / "state.json").read_text()))
     os.environ.update({k: x for k, x in tool_env().items() if k in ("PATH", "HOME", "RUSTC")})
-    subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"MemoryMax={SLICE_GB + 48}G", "MemorySwapMax=0", "CPUWeight=300"], check=True)
+    subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0", "CPUWeight=300"], check=True)
 
     def leave(*_):
         for f in subprocess.run(["systemctl", "list-units", "--plain", "--no-legend", f"dwwfollow-*-{os.getpid()}-*"], capture_output=True, text=True).stdout.splitlines():
             subprocess.run(["sudo", "-n", "systemctl", "stop", f.split()[0]])
         os._exit(0)
     signal.signal(signal.SIGTERM, leave)
+    for d in GENS.iterdir():                                  # a snapshot the last follower did not live to name
+        if d.suffix != ".json" and not d.with_name(d.name + ".json").exists():
+            subprocess.run(["sudo", "-n", "btrfs", "-q", "subvolume", "delete", str(d)], stdout=subprocess.DEVNULL)
     log("the follower starts")
     for f in (rust_loop, lean_loop):
         threading.Thread(target=f, daemon=True).start()
@@ -641,8 +662,6 @@ def ask(argv):
             req[x[2:]] = a.pop(0)
         elif x in ("--mem", "--limit", "--jobs"):
             req[x[2:]] = int(a.pop(0))
-        elif x == "--lean" and req["do"] == "run":
-            req["kind"] = "lean"
         else:
             rest.append(x)
     if not rest or req["do"] not in ("lean", "cargo", "test", "run") or req["limit"] > 60 or req["mem"] > 40:
