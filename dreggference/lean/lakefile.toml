@@ -74,6 +74,11 @@ root = "Dreggference.Evm.Erc8551Run"
 name = "evm-order-escrow"
 root = "Dreggference.Evm.OrderEscrowRun"
 
+# The same escrow asking the gate of proved roots, pinned to the compiled WHIR opening verifier, on real openings (WhirOrderGateRun.lean).
+[[lean_exe]]
+name = "evm-order-gate"
+root = "Dreggference.Evm.WhirOrderGateRun"
+
 # Research and gate modules outside Dreggference/, under their own module names.
 # scripts/bank_gate: the bank footer, account XOF and code-path projection, and their axiom check.
 [[lean_lib]]

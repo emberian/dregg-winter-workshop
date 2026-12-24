@@ -43,7 +43,35 @@ A refused call reverts with four bytes, the number of its reason:
 
 ## The gate
 
-The gate says which records exist on Solana. Today it is `vouch`: `t` of a list of members have sent it the leaf (`vouch_said`). **Whoever controls `t` members can have an order settle wrongly.** A proof of Solana's finality can take the gate's place without a change to the escrow. The Lean for that is in `panzk/lean/PanZk/Solana`, and no gate uses it yet.
+The gate says which records exist on Solana. The escrow takes its address when it is deployed. Two gates are written.
+
+**Members.** `vouch`: `t` of a list of members have sent it the leaf (`vouch_said`). **Whoever controls `t` members can have an order settle wrongly.**
+
+**Proved roots.** `dreggference/lean/Dreggference/Evm/WhirOrderGate.lean` is a gate with no members. It is pinned to a proof verifier, a key, the vault program and the genesis hash, and anybody may call it.
+
+| Function | Selector | |
+|---|---|---|
+| `admitBatch(bytes32 root, uint64 seq, bytes proof)` | `0x4b2db8f6` | Asks the verifier `verifyReceipt(key, statement, proof)`, the statement being the Keccak-256 hash of five words: `DRGXC/RECORDS/v1`, the program, the genesis hash, `seq`, `root`. On `true` it marks the root. Batches go in any order, and the gate keeps the highest `seq` |
+| `proveLeaf(bytes32 root, bytes32 leaf, uint256 index, bytes32[16] siblings)` | `0x88f98798` | The root is marked and sixteen Keccak-256 pairs lead from the leaf at `index` to it: it marks the leaf |
+| `known(bytes32)`, `admitted(bytes32)`, `latest()` | `0x1f414f7f`, `0x43a4e56c`, `0x52bfe789` | Whether a leaf is marked, whether a root is, the highest `seq` |
+
+`whirOrderGate_outcome` is about its bytes. `grounded_step` and `grounded_reached`: every marked leaf is sixteen levels under a marked root, and every marked root is one that the verifier accepted a proof for. `settled_grounded`: an order that the escrow settled showed a record under such a root.
+
+**The gate proves what its verifier proves, and the verifier that exists does not prove finality.** `WhirKeccakVerifier` checks an opening of a polynomial commitment. The commitment and the claims come inside the proof, and the key names only the opening's schedule, so it accepts an opening of any table under any statement. Pinned to it, the gate admits any root from anybody who runs the prover. `evm-order-gate` (`WhirOrderGateRun.lean`) settles the two orders of the Solana program's test through a real opening; its last part takes a second opening, made by the same command for a root over a fill that no program wrote, and has the escrow pay a stranger by it. **Do not deploy this gate pinned to an opening verifier.**
+
+Gas under Jaune, with the opening verifier pinned (`Johnson128`, `2^16` variables, a 47,320-byte opening). The second column adds 21,000 and the call data.
+
+| Call | Gas | As a transaction |
+|---|---:|---:|
+| `fund` | 23,454 | 49,498 |
+| `admitBatch`, once for a tree of up to 65,536 records | 1,901,825 | 2,677,889 |
+| `proveLeaf`, once a record | 27,024 | 57,420 |
+| `settle`, filled | 46,087 | 75,515 |
+| `settle`, expired | 21,085 | 50,273 |
+
+Of `admitBatch`, about 1.84 million is the verifier's own run. A verifier of a circuit runs an opening like this one and the circuit's checks before it.
+
+What is missing is a circuit with an EVM verifier whose key fixes the circuit and whose public input is the statement. The circuit has to say that `root` is over the record accounts of `program` in a bank that the cluster of `genesis` finalized. A gate that was retired with the Solidity contracts made those checks on the EVM itself, for about 62 million gas a bank: the certificate, the footer that names the bank, the lattice hash of the changed accounts, the program's code and the record's address ([its note](../notes/solana-bank-gate.md)). The same checks as circuits are in `panzk/lean/Solana` and `panzk/lean/PanZk/Solana`, with a receiver of one slot's four proofs (`Solana.SlotReceipt`). None is joined to a tree of records or to an EVM verifier.
 
 ## The terms
 
