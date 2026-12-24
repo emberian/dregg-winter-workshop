@@ -448,6 +448,8 @@ mesh-market	dregg-belt	lib	std	-	light	-	-
 jorts-keccak	dregg-belt	lib	std	jorts_keccak::	light	-	-
 jorts-keccak	dregg-belt	lib	std	cut_the_hash::	light	-	-
 solana-squared	panzk-zkvm	lib	-	solana_squared::blind_seq solana_squared::economics solana_squared::simulator	light	-	-
+pqtr-mempool	panzk-zkvm	lib	-	solana_squared::slot_encrypt::adaptive solana_squared::slot_encrypt::tests::round_trip_16 solana_squared::slot_encrypt::tests::twin_block solana_squared::slot_encrypt::tests::a_void_is solana_squared::slot_encrypt::succinct::tests::honest_roundtrip solana_squared::slot_encrypt::succinct::tests::false_void solana_squared::slot_encrypt::succinct::tests::an_opening solana_squared::slot_encrypt::succinct::tests::soundness_refutation solana_squared::blind_seq::tests::a_compact_slot_order solana_squared::blind_seq::tests::slot_orders	light	-	-
+pqtr-mempool	panzk-zkvm	lib	-	solana_squared::slot_encrypt	heavy	-	-
 ssq-promote	panzk-zkvm	lib	-	solana_squared::payword	light	-	-
 ssq-promote	panzk-zkvm	lib	-	solana_squared::clock	light	-	-
 ssq-promote	panzk-zkvm	test:solana_squared_guarded_wallet	-	guardians_replace bytes_are_leans	light	-	-
