@@ -366,9 +366,14 @@ def work(v):
         lost = set()
         for attempt in (1, 2):
             lost.clear()
-            res["laid"] = lay(v, req, src, at)
-            rc = 0
-            for cwd, argv in commands(req, src):
+            rc, todo = 0, []
+            try:
+                res["laid"] = lay(v, req, src, at)
+                todo = commands(req, src)
+            except RuntimeError as e:                         # a patch made against a newer main, a file in a new project
+                print(f"check: {e}", flush=True)
+                rc = 1
+            for cwd, argv in todo:
                 print(f"check: {shlex.join(argv)}" + (f"  (in {cwd.relative_to(src)})" if cwd != src else ""), flush=True)
                 left = req["limit"] * 60 - (time.time() - t0)
                 p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
@@ -502,14 +507,14 @@ def rust_loop():
             log(f"rust {c[:9]}: libraries {s} s, red {red}")
             # Then one of the two longer builds, in turn, so that the next commit waits for one alone.
             turn += 1
-            if turn % 2:
+            if turn % 2 == 0:
                 rc, s, lg = step("rust-all", "cargo check --locked --workspace --all-targets --keep-going", src, 32, 3600)
                 STATE["rust"] = {"status": "red" if rc else "green", "secs": s, "peak": 0, "log": str(lg), "commit": c, "red": failed(lg)}
             else:
                 crates = {g["crate"] for g in I.gate_rows(src) if not g.get("bad") and g["target"] == "lib" and not g["features"] and ":" not in g["crate"]}
                 bad = set()
                 for _ in range(5):
-                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400)
+                    rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, 400, threads(16))      # each check that runs a test starts from this
                     more = {m[1] for m in I.FAILED.finditer(lg.read_text(errors="replace"))} - bad
                     if not rc or not more:
                         break
@@ -695,7 +700,7 @@ def ask(argv):
     with tarfile.open(fileobj=more, mode="a") as t:
         for f in found:
             t.add(root / f, arcname=f)
-    return send(req | {"found": found}, more.getvalue())
+    return send(req | {"found": found, "asked": time.time()}, more.getvalue())
 
 
 def send(req, data):
