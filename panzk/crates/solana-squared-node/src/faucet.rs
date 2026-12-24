@@ -551,11 +551,11 @@ mod tests {
         }
         // One that was sent is open, over a restart, until L1 has it or never will.
         let hash = Hash::new_from_array([9; 32]);
-        p.sends([2; 32], "a signature", &hash).unwrap();
+        p.sends([2; 32], "5h6x", &hash).unwrap();
         p.sends([3; 32], "another", &hash).unwrap();
         p.done([3; 32]);
         let mut p = Paid::open(&path).unwrap();
-        assert_eq!(p.open, HashMap::from([([2; 32], ("a signature".into(), hash))]));
+        assert_eq!(p.open, HashMap::from([([2; 32], ("5h6x".into(), hash))]));
         // The day gets back the place of the payment that is struck out, and not the last one's.
         p.undo([2; 32]);
         assert_eq!((p.lately.clone().into_iter().collect::<Vec<_>>(), p.open.len()), (vec![1_000, 1_000 + DAY], 0));
