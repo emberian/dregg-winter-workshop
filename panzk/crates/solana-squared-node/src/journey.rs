@@ -75,7 +75,6 @@ impl Journey {
         let k = User { address: SigningKey::from_bytes(&seed).verifying_key().to_bytes(), keys: Holder::load(&path, &self.m.step_chain()?.instance())? };
         let make = MempoolAction::CreateAccount { vk: k.keys.first, commitment: COMMITMENT, number: 0, signer_pubkey_hex: None };
         if self.made(&make, || Ok(self.shown(&k)?.is_some()))? {
-            k.keys.opened()?;
             self.say(format_args!("{name} has an account"));
         }
         Ok(k)

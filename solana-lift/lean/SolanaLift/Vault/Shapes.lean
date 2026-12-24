@@ -410,17 +410,17 @@ theorem sweepsBut_ok (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l)
   exact sweptIn T Y B lt q hw e x
 
 /-- Every run of the handler, given the accounts `K`, ends in a state that is as `ok` says. -/
-def EndsAs (S : Runtime) (K : List Nat) (h : Stm) (ok : (Nat → Nat) → Trail → Bool) : Prop :=
+def Ends (S : Runtime) (K : List Nat) (h : Stm) (ok : (Nat → Nat) → Trail → Bool) : Prop :=
   ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → (∀ i ∈ K, i < c) → h.eval S statements (n + 1) 1 g = .ok g' →
     ∃ who o ε, SameOf K A who ∧ ok who o = true ∧ ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧
       Holds ε (regionsOf K who) o.at_.sym g' ∧ (∀ x ∈ o.at_.log, x.holds S ε (regionsOf K who)) ∧ ∀ e ∈ o.evs, e.holds S ε (regionsOf K who)
 
-theorem endsAs_of (T : Tidy' S) (Y : SystemDoes S) {K : List Nat} (nd : K.Nodup) {J : (Nat → Nat) → List Join} {h : Stm} {n : Nat} {ok : (Nat → Nat) → Trail → Bool} (e : sweepsOf K J h n ok = true) : EndsAs S K h ok :=
+theorem ends_of (T : Tidy' S) (Y : SystemDoes S) {K : List Nat} (nd : K.Nodup) {J : (Nat → Nat) → List Join} {h : Stm} {n : Nat} {ok : (Nat → Nat) → Trail → Bool} (e : sweepsOf K J h n ok = true) : Ends S K h ok :=
   fun B lt r => sweepsOf_ok T Y B nd lt e r
-theorem endsAs_but (T : Tidy' S) (Y : SystemDoes S) {K : List Nat} (nd : K.Nodup) {ps : List (Nat × Nat)} (mem : ∀ p ∈ ps, p.1 ∈ K ∧ p.2 ∈ K) {J : (Nat → Nat) → List Join} {h : Stm} {n r : Nat}
-    {ok : (Nat → Nat) → Trail → Bool} (first : ∃ r' q t, h = .seq (must r' q) (.seq (Crossing.apart r ps) t)) (e : sweepsBut ps K J h n ok = true) : EndsAs S K h ok :=
+theorem ends_but (T : Tidy' S) (Y : SystemDoes S) {K : List Nat} (nd : K.Nodup) {ps : List (Nat × Nat)} (mem : ∀ p ∈ ps, p.1 ∈ K ∧ p.2 ∈ K) {J : (Nat → Nat) → List Join} {h : Stm} {n r : Nat}
+    {ok : (Nat → Nat) → Trail → Bool} (first : ∃ r' q t, h = .seq (must r' q) (.seq (Crossing.apart r ps) t)) (e : sweepsBut ps K J h n ok = true) : Ends S K h ok :=
   fun B lt x => sweepsBut_ok T Y B nd lt mem first e x
 
 end
-#assert_std_axioms shaped sweeps_ok leaves_port sweepsOf_ok sweepsBut_ok endsAs_of endsAs_but
+#assert_std_axioms shaped sweeps_ok leaves_port sweepsOf_ok sweepsBut_ok ends_of ends_but
 end SolanaLift.Vault

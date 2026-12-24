@@ -98,7 +98,7 @@ impl Net {
         let entries: Vec<Entry> = deposits.iter().map(|(to, n)| Entry { of: Inbound::value(*n, solana_key(to)), brings: vec![] }).collect();
         let mut d = Draft::new(&mut self.sequencer, &self.state, &entries).unwrap();
         for action in actions {
-            let hall = matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } });
+            let hall = matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } | MarketAct::Claims { .. } | MarketAct::Fund { .. } });
             let seed_hex = matches!(action, MempoolAction::ShieldedFaucet { .. }).then(|| hex::encode([3; 32]));
             let what = format!("{action:.200?}");
             let item = d.item(&self.sequencer, action, seed_hex).unwrap();
@@ -117,7 +117,6 @@ impl Net {
             items: d.items().to_vec(),
             prices: [1, 1, 1_000],
             keys: vec![],
-            seats: vec![],
             tables: vec![],
         };
         let a = assemble(&mut self.sequencer, &self.state, &public, sealed, true).unwrap();

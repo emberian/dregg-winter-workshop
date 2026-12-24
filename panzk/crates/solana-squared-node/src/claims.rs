@@ -670,7 +670,7 @@ impl Work {
     pub(crate) fn from_note(&mut self, env: &Env, x: &NotePays, out: u64, salt: Root, opening: Opening) -> Result<(Root, Proof), String> {
         let pool = env.pool.as_ref().ok_or("no shielded account")?;
         let s = spend(&x.spend_wire_hex)?;
-        crate::book::recorded(x.change.as_ref(), &s.made[0])?;
+        crate::book::recorded(&x.change, &s.made[0])?;
         let there = self.state.notes.clone().ok_or("no shielded account")?;
         let tx = tx_of(&salt, &[], opening.keys.iter().copied());
         fresh(env, &self.state, &there, &s, out, &pay_binding(&there.scope(), &tx, out))?;

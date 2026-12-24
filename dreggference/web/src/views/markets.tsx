@@ -8,8 +8,8 @@ import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All, VenueProof } from "../../wallet-ext/src/node";
 import { Bar, Choice, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good } from "../ui";
 import { Activity } from "./cash";
-import { Ranges, priceOf, rootOf } from "./ranges";
 import { ClaimsView } from "./claims";
+import { Ranges, priceOf, rootOf } from "./ranges";
 
 type Venue = "hall" | "pool" | "book" | "claims";
 type Hall = All["hall"];

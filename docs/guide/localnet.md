@@ -42,8 +42,7 @@ target/release/solana-squared localnet up --dir net \
   --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 ```
 
-`$SOLANA_SQUARED_SBF_SO` can name the program instead of `--program`. When neither does, the vault runs on the program that Lean writes, if it has every instruction that the network asks for; else the
-command says which are missing and starts nothing. The directory must not hold a network already: keys are never written over.
+`$SOLANA_SQUARED_SBF_SO` can name the program instead of `--program`. The directory must not hold a network already: keys are never written over.
 
 That starts eleven processes:
 

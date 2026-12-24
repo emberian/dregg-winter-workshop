@@ -447,10 +447,21 @@ Some verifiers lean on something that the kernel cannot see, such as another pro
 
   All three are admitted for the one identity with no label. For `fold` nothing had to be proved about accounts. `fold_refines` says that as a proof system it accepts what `tree` accepts, but for one bad challenge a round. `admits_of_refines` puts any such system under any account that admits `tree`.
 
-  To go from `direct` to `tree` the account shows a proof of `Migrates`: the new root opens to a state that reads the same at every port.
+  `direct` and `tree` take the same steps. `pareto_a_b` says so with six small programs: three write a state, the state after a step and a proof of `direct` as `tree`'s, and three do the reverse.
 ]
 
-Replace the verifier a hundred times. `genealogy_chain_sound` says that the state behind the last root was reached from the first by steps within the floor. Otherwise it names the step and a bad challenge there, or two blocks that the run hashed have one digest (`replacements_keep_the_identity`, at the hash that the ledger computes; of a hash in general it could only name a second preimage, which nearly every block of a hash that shrinks has).
+=== Who may put a verifier in force
+
+Admission is not enough for a stranger to do it. `FireExit` says that a proof of the way out exists, and a certificate hides how it was found. Take `tree` and have it also ask for two factors of a number written in its program. It is admitted whenever the number has two (`existential_exit_ransom_counterexample`). Whoever put it in force would be the only one who can make the account step again. Nor does `Migrates` help: it says that the ports read the same after the change, and nothing about which steps the new verifier takes. A contract's verifier could give way to a plain wallet's.
+
+So a replacement is one of two things.
+
+- An *upgrade* is what the holders want. The holder of every key signs it. It needs `AdmitsVerifier` and `Migrates`, and it may change what the account does within its floor.
+- An *improvement* is signed by nobody and is paid from the account's bounty. It needs `AdmitsVerifier` and `ParetoEquiv`: the two verifiers take the same steps, by programs that are in the move for everybody. `to` writes a state in the new layout. `wit` writes a proof for the new verifier from a proof for the old one and the holders' signatures of the new step. `back` and `wit'` do the reverse.
+
+After an improvement, whoever had a proof computes one, or two blocks that the run hashed have one digest (`an_improvement_needs_nobody`). An improvement to the verifier that asks for the factors would have them in its own programs (`pareto_lock_is_public`).
+
+Replace the verifier a hundred times, either way. `genealogy_chain_sound` says that the state behind the last root was reached from the first by steps within the floor. Otherwise it names the step and a bad challenge there, or two blocks that the run hashed have one digest (`replacements_keep_the_identity`, at the hash that the ledger computes; of a hash in general it could only name a second preimage, which nearly every block of a hash that shrinks has).
 
 === What the kernel proof is worth
 

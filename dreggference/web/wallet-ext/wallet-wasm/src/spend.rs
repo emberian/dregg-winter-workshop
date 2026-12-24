@@ -198,9 +198,9 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// What is proved, with which parameters and by which circuit, and the record of what is left.
-    pub(crate) fn parts(self) -> ((BinZkProfile, Digest, Spending), Option<Record>) {
-        ((self.profile, self.circuit, self.spending), self.public.change)
+    /// What is proved, and the record of what is left.
+    pub(crate) fn parts(self) -> (Spending, Option<Record>) {
+        (self.spending, self.public.change)
     }
 
     /// The digest of the statement to be proved.

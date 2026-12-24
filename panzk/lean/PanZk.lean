@@ -401,7 +401,6 @@ import PanZk.Zkvm.SlotEncryption
 import PanZk.Zkvm.SequencerEconomics
 import PanZk.Zkvm.SettlingPurse
 import PanZk.Zkvm.CommitteeHandover
-import PanZk.Zkvm.CommitteeSeats
 import PanZk.Zkvm.CommitteeFloor
 import PanZk.Zkvm.BoundedMessages
 import PanZk.Zkvm.InferenceActionGate
@@ -490,10 +489,9 @@ import PanZk.Zkvm.MarketRule
 import PanZk.Zkvm.MarketEvidence
 import PanZk.Zkvm.PartitionMarket
 import PanZk.Zkvm.PartitionSplit
-import PanZk.Zkvm.PartitionHall
-import PanZk.Zkvm.MarketPortfolio
 import PanZk.Zkvm.DispatchPlan
 import PanZk.Zkvm.DispatchShares
 import PanZk.Zkvm.DispatchCircuit
+import PanZk.Zkvm.MarketPortfolio
 import PanZk.Zkvm.ShieldedDispatch
 import PanZk.Zkvm.BasketStores

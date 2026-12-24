@@ -150,17 +150,17 @@ def vlt := at_ kVault
 
 /-! ## Functions -/
 
-def fQuot := 71
-def fEpochs := 72
-def fStaker := 73
-def fWeigh := 74
-def fStand := 75
-def fOwed := 76
-def fClear := 77
-def fPage := 78
-def fLayer := 79
-def fEnter := 80
-def fSpend := 81
+def fQuot := 12
+def fEpochs := 13
+def fStaker := 14
+def fWeigh := 15
+def fStand := 16
+def fOwed := 17
+def fClear := 18
+def fPage := 19
+def fLayer := 20
+def fEnter := 21
+def fSpend := 22
 
 /-- `n / m` at `kQuot` for the words at `kNum` and `kUnit`, and what is left at `kRem`. One bit after another: `m` is below 2^63 and not zero. -/
 def quotF : Stm := .all [
@@ -285,7 +285,7 @@ def pageF : Stm :=
   .all [
     putName 0 "SSQTABLE",
     Crossing.ifOwned p (.all [owned 711 p, findPda seeds, isPda 711 p, must 712 (eq (w8 p (sf 0)) (.lit pageTag)), put kMake 0])
-      (.all [must 713 (eq (at_ kMake) 1), create (at_ kPayer) p seeds (lit pageLen), must 713 (eq (w8 p aLen) (lit pageLen)), .st .b8 p (sf 0) (.lit pageTag)])]
+      (.all [must 713 (eq (at_ kMake) 1), create (at_ kPayer) p seeds (lit pageLen), .st .b8 p (sf 0) (.lit pageTag)])]
 def page (l : Nat) (p : E) : Stm := .all [put kPage p, put kLayer (lit l), put kN (.bin .rsh (at_ kPlace) (lit (5 * (l + 1)))), .call fPage]
 /-- The four above the place at `kPlace`, which are the accounts from `i` on. -/
 def pages (i : Nat) (make : E) : Stm := put kMake make ++ .all ((List.range 4).map fun l => page l (acct (i + l)))
@@ -392,7 +392,7 @@ def bond : Stm := .all [
   .unless (ne (at_ kNew) 1) <| .all [
     -- The vault's entries alone need no producer.
     must 726 (ne (w1 vlt (sf vEntries)) 1), must 726 (eq (acct 3) (acct 2)), nextPlace, putName 0 "SSQSTAKE",
-    create (acct 0) rec_ [(lit (nameAt 0), 8), (vlt + lit aKey, 32), (acct 0 + lit aKey, 32)] (lit stakerLen), must 726 (eq (w8 rec_ aLen) (lit stakerLen)),
+    create (acct 0) rec_ [(lit (nameAt 0), 8), (vlt + lit aKey, 32), (acct 0 + lit aKey, 32)] (lit stakerLen),
     .st .b8 rec_ (sf 0) (.lit stakerTag), copy 32 rec_ (acct 0) (sf sKey) aKey, .st .b4 rec_ (sf sPlace) (at_ kPlace), .st .b8 rec_ (sf sSince) slotNow,
     copy 32 rec_ (acct 0) (sf sTo) aKey, .st .b8 rec_ (sf sToSince) slotNow, .st .b8 rec_ (sf sBegun) (at_ kNext), .st .b8 rec_ (sf sStoodBegun) (at_ kNext)],
   .unless (ne (at_ kNew) 0) <| .all [isStaker rec_, .call fClear, put kPlace (w4 rec_ (sf sPlace))],
@@ -406,8 +406,8 @@ def bond : Stm := .all [
   -- A stake is the least or more. One that has none left, or all of it on the way out, may name only.
   .unless (.mk .ge (w8 rec_ (sf sBonded)) (field vlt vMinBond)) <| must 736 (eq (.bin .or (at_ kNew) (.bin .or (at_ kAmount) (w8 rec_ (sf sBonded)))) 0),
   put kHolder (acct 4), put kTo (ixd + lit iTo), put kJoins 1, put kWas 0, put kIs (w8 rec_ (sf sBonded)), .call fStand, must 737 (eq (at_ kCounted) 1),
-  .unless (eq (at_ kAmount) 0) <| token tTransfer (acct 5) (acct 7) (acct 0) (at_ kAmount) false,
   pages 10 1,
+  .unless (eq (at_ kAmount) 0) <| token tTransfer (acct 5) (acct 7) (acct 0) (at_ kAmount) false,
   .unless (ne (at_ kNew) 1) <| takePlace (acct 10),
   enter 10 (at_ kLeft) (w8 rec_ (sf sBonded))]
 
@@ -625,7 +625,7 @@ def slash : Stm := .all [
     put kLeft (w8 rec_ (sf sBonded)), weigh rec_, stand (acct 2) (at_ kLeft) 0,
     .st .b1 rec_ (sf sConvicted) 1, .st .b8 rec_ (sf sConvictedIn) 0, .unless (eq (at_ kNext) 0) <| .st .b8 rec_ (sf sConvictedIn) (at_ kNext - 1),
     .st .b8 rec_ (sf sBonded) 0, .st .b8 rec_ (sf sUnbonding) 0,
-    giveUp (acct 8), enter 8 (at_ kLeft) 0,
+    enter 8 (at_ kLeft) 0, giveUp (acct 8),
     -- What it weighed in each table that the vault keeps is no part of what a certificate by it is measured against.
     put kN (field vlt vEpochs),
     .all <| (List.range 4).map fun i =>

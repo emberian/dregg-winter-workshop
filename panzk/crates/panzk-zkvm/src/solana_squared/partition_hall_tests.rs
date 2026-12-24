@@ -7,9 +7,9 @@ use super::*;
 
 const FEE: u64 = 1;
 
-/// Lean `loan`, with a hall whose prices are parts of a hundred of a set, and one more for whoever would have a leg at any price, a batch every ten slots.
+/// Lean `loan`, with a hall whose prices are parts of a hundred of a set, a batch every ten slots.
 fn traded() -> MarketKey {
-    MarketKey { hall: Some(HallTerms { lot: 1, level: 1, levels: 102, start: 0, open: 10, clear: 1_000, rest: [8; 4] }), ..loan() }
+    MarketKey { hall: Some(HallTerms { lot: 1, level: 1, levels: 101, start: 0, open: 10, clear: 1_000, rest: [8; 4] }), ..loan() }
 }
 
 /// Holder `i`'s order, and its deposit.
@@ -110,14 +110,14 @@ fn a_loan_is_made_by_two_who_never_met_and_is_paid_to_the_last_lamport() {
     port += paid;
     assert_eq!((port, bought[0].note.amount), (500, 2));
 
-    // Somebody would have the lender's leg at any price, and pays the whole of a set and no more. The other leg finds nobody for nothing, and the account keeps it.
-    let (whole, paid) = bid(&mut m, 4, 4, 0, 101, 3);
+    // Somebody wants the lender's leg at the whole price of a set. The other leg finds nobody for nothing, and the account keeps it.
+    let (whole, paid) = bid(&mut m, 4, 4, 0, 100, 3);
     port += paid;
     let r = clear(&mut m, 4);
     assert_eq!((r.prices.clone(), r.sets, m.state.hall.as_ref().unwrap().kept.clone()), (vec![100, 0], 3, vec![0, 3]));
     let (paid, rest) = take_out(&mut m, 4, whole, 51);
     port += paid;
-    assert_eq!((paid, port), (-3, 800));
+    assert_eq!((paid, port), (0, 800));
 
     // The outcome. No order comes in any more; everybody is paid, and what was kept goes to whom the key names.
     let (seen, shown) = history();

@@ -25,8 +25,9 @@ variable {S : Runtime} {fs : List Stm} {n d : Nat} {g m m' : GuestMem}
 
 theorem toNat_sub {x y : UInt64} (h : y.toNat ≤ x.toNat) : (x - y).toNat = x.toNat - y.toNat := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 h)
 
-theorem val2 {op : Bop} {a b : E} {x y : UInt64} (ha : a.val m = some x) (hb : b.val m = some y) (no : op ≠ .div ∧ op ≠ .mod := by decide) : (E.bin op a b).val m = some (op.val x y) := by
-  rw [E.bin_val no, ha, hb]; rfl
+theorem val2 {op : Bop} {a b : E} {x y : UInt64} (ha : a.val m = some x) (hb : b.val m = some y) : (E.bin op a b).val m = some (op.val x y) := by
+  show ((a.val m).bind fun x => (b.val m).map fun y => op.val x y) = _
+  rw [ha, hb]; rfl
 
 /-- Checks change no memory. -/
 theorem foot_keeps_nothing {r : Nat} : ∀ {ts : List Test} {m m' : GuestMem}, (need r ts).eval S fs (n + 1) d m = .ok m' → m' = m
@@ -547,10 +548,10 @@ theorem staker_ok {v p a : Nat} (T : Tidy S) (F : Flat m) (ha : wd m kAcc = some
       simpa [lit_toNat (show pdaAt < 2 ^ 64 by decide), lit_toNat (show bumpAt < 2 ^ 64 by decide)] using this
     obtain ⟨e6, key⟩ := same_words h6
     subst e6
-    have K : Keeps stakerOuts m m' := by
+    have K : Keeps stakerOuts m m5 := by
       have a : Keeps stakerOuts m m3 := k3.mono (by decide)
       have b : Keeps stakerOuts m3 m4 := k4.mono (by decide)
-      have c : Keeps stakerOuts m4 m' := k5.mono (by decide)
+      have c : Keeps stakerOuts m4 m5 := k5.mono (by decide)
       exact (a.trans b).trans c
     have K4 : Keeps stakerOuts m m4 := (k3.mono (W' := stakerOuts) (by decide)).trans (k4.mono (by decide))
     have dg : ∀ {W u}, Keeps W m u → (∀ x ∈ W, x.1 + x.2 ≤ input) → ∀ {q : Nat}, input ≤ q → q < 2 ^ 42 → dgOf u (.ofNat q) = dgOf m (.ofNat q) := fun K h _ hq hl =>
@@ -561,14 +562,14 @@ theorem staker_ok {v p a : Nat} (T : Tidy S) (F : Flat m) (ha : wd m kAcc = some
     have w : ∀ {o : Nat} {x : UInt64}, m4.load .b8 (.ofNat slices + .ofNat o) = some x → wd m4 (slices + o) = some x := fun h => by rw [ofNat_add] at h; exact h
     have der := derived_at (S := S) F4 (name := "SSQSTAKE") (w (sl' 0 _ rfl).1) (w (sl' 0 _ rfl).2) (w (sl' 1 _ rfl).1) (w (sl' 1 _ rfl).2) (w (sl' 2 _ rfl).1) (w (sl' 2 _ rfl).2) named hs
     rw [show (32 : UInt64).toNat = 32 from rfl, bytes_dg, dg K4 (by decide) rp.1 (by omega), dg K4 (by decide) (q := v + aKey) (by omega) (by omega), dg K4 (by decide) (q := a + sf sKey) (by omega) (by omega)] at der
-    have same : dgOf m' (.ofNat pdaAt) = dgOf m (.ofNat (a + aKey)) := by
+    have same : dgOf m5 (.ofNat pdaAt) = dgOf m (.ofNat (a + aKey)) := by
       rw [← dg K (by decide) (q := a + aKey) (by omega) (by omega)]
-      have rd : ∀ i, i < 4 → ∃ x, m'.load .b8 (.ofNat (a + aKey) + .ofNat (8 * i)) = some x ∧ m'.load .b8 (.ofNat pdaAt + .ofNat (8 * i)) = some x := fun i hi => by
+      have rd : ∀ i, i < 4 → ∃ x, m5.load .b8 (.ofNat (a + aKey) + .ofNat (8 * i)) = some x ∧ m5.load .b8 (.ofNat pdaAt + .ofNat (8 * i)) = some x := fun i hi => by
         obtain ⟨x, h1, h2⟩ := key i hi
-        have acc : wd m' kAcc = some (.ofNat a) := (K.wd F (by decide) (by decide)).trans ha
+        have acc : wd m5 kAcc = some (.ofNat a) := (K.wd F (by decide) (by decide)).trans ha
         refine ⟨x, ?_, ?_⟩
         · rw [ofNat_add, Nat.add_assoc, ← ptr_val K.flat (.refl (W := []) K.flat) (by decide) (p := kAcc) (by decide) acc ra .b8 (by omega)]; exact h1
-        · have h2 : (some (UInt64.ofNat pdaAt)).bind (fun b => m'.load .b8 (b + off (.ofNat (0 + 8 * i)))) = some x := h2
+        · have h2 : (some (UInt64.ofNat pdaAt)).bind (fun b => m5.load .b8 (b + off (.ofNat (0 + 8 * i)))) = some x := h2
           rw [Option.bind_some, off_nat (by omega), Nat.zero_add] at h2; exact h2
       unfold dgOf
       exact Life.dg4_congr fun i hi => by obtain ⟨x, h1, h2⟩ := rd i hi; rw [wAt_load K.flat h1, wAt_load K.flat h2]

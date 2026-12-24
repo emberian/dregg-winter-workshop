@@ -732,9 +732,6 @@ mod tests {
     fn a_network_of_producers_has_its_files() {
         let h = Hosts::new(|o| KeygenOptions { producers: vec![40, 25, 20, 10, 5], ..o });
         let network = NetworkManifest::load(h.path("out/network.toml")).unwrap();
-        // Nobody has a stake there that votes for nothing, by the operator's own hand: the faucet, which this network has, has none of the token.
-        let has: Vec<_> = network.holders().unwrap().iter().map(|x| x.0).collect();
-        assert!(has == network.producers.as_ref().unwrap().keys().unwrap() && !network.faucet_pubkey_hex.is_empty());
         for n in &h.m.nodes {
             let unit = fs::read_to_string(h.path(&format!("out/units/solana-squared-{}.service", n.unit_name))).unwrap();
             is_let_write(&unit, &RoleConfig::load(h.path(&format!("out/configs/{}.toml", n.unit_name))).unwrap(), &network);

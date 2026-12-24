@@ -2127,7 +2127,7 @@ impl Draft {
         state.records = BatchNotes::default();
         draws(env, &mut state)?;
         if let Some(m) = &mut state.markets {
-            crate::claims::follow(env, m, &state.ledger)?;
+            claims::follow(env, m, &state.ledger)?;
         }
         let inbox = state.ledger.inbox;
         let mut w = Work { batch, proofs: vec![], state, gone: vec![], book: names::Book::default() };
@@ -2646,8 +2646,8 @@ pub struct Assembled {
 }
 
 impl Assembled {
-    /// Whether this batch, made with its proposer's proofs of `public`, can be proved: the ledger's program takes all of it, and each claim that it leaves is shown, by a proof that
-    /// the others can read. Nobody signs the header of one that cannot, so it is asked before a batch is proposed, and before it is promised.
+    /// Whether this batch, made with its proposer's proofs of `public`, can be proved: the ledger's program takes all of it, and each claim that it leaves is shown. Nobody signs the
+    /// header of one that cannot, so it is asked before a batch is proposed, and before it is promised.
     pub fn provable(&self, env: &mut Env, public: &PublicPart) -> Result<(), String> {
         self.tape.run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
         env.with_tables(public, |env| all_shown(env, self.batch.claims(), &self.proofs))

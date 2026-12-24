@@ -341,6 +341,14 @@ theorem foot_keeps {S : Runtime} {fs : List Stm} (T : Tidy S) :
       · cases h
       · exact (iha x hx g g' F h).mono fun w hw => List.mem_append_left _ hw
       · exact (ihb y hy g g' F h).mono fun w hw => List.mem_append_right _ hw
+    | ite t a b iha ihb =>
+      simp only [Stm.foot, Option.bind_eq_some_iff, Option.map_eq_some_iff] at hW
+      obtain ⟨x, hx, y, hy, rfl⟩ := hW
+      simp only [Stm.evalWith] at h
+      split at h
+      · cases h
+      · exact (iha x hx g g' F h).mono fun w hw => List.mem_append_left _ hw
+      · exact (ihb y hy g g' F h).mono fun w hw => List.mem_append_right _ hw
     | loop s t ih =>
       obtain ⟨m, h1, h2⟩ := Res.bind_ok h
       have k := ih W hW g m F h1

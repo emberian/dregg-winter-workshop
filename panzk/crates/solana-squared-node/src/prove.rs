@@ -285,10 +285,6 @@ impl Outside {
 pub fn run(all: &[Outside], gpu: bool, idle: Option<Duration>) -> Result<(), String> {
     let each = MOST_WAIT.min(idle.unwrap_or(MOST_WAIT)) / all.len().max(1) as u32;
     let (mut last, mut wait) = (Instant::now(), 1);
-    // A network that settles by its committee's word asks for no fold, and this does not know yet which kind it is.
-    if let Err(e) = crate::core::folding() {
-        eprintln!("this prover can fold no proofs, and wastes such a job of a network that settles many batches by one: {e}");
-    }
     loop {
         let mut answered = false;
         for p in all {

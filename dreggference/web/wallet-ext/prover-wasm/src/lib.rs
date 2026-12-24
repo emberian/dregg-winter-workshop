@@ -21,7 +21,6 @@ pub mod shielded_note;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_spend.rs"]
 #[allow(dead_code)]
 pub mod shielded_spend;
-
 /// What a market of claims comes to, as a function of the states of ledgers and chains.
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/market_rule.rs"]
 #[allow(dead_code)]

@@ -92,6 +92,8 @@ What is proved for every number of seats: an order that somebody encrypted hones
 
 **The keys run out.** The members register 256 keys for each seat when the network is made, and every batch with a sealed order in it uses one of each seat's. After 256 such batches no sealed order is taken any more: at one in every block of a network that makes a block in 40 seconds that is less than three hours, and one person who sends an order for each batch is enough. With one sequencer they end with the first epoch if that comes sooner. `slot_orders` in `/status` has `pair`, the next key, and `pairs`, how many there are. Everything but sealed orders goes on. New keys while a network runs are not built.
 
+**The keys run out.** The members register 256 keys for each seat when the network is made, and every batch with a sealed order in it uses one of each seat's. After 256 such batches no sealed order is taken any more: at one in every block of a network that makes a block in 40 seconds that is less than three hours, and one person who sends an order for each batch is enough. With one sequencer they end with the first epoch if that comes sooner. `slot_orders` in `/status` has `pair`, the next key, and `pairs`, how many there are. Everything but sealed orders goes on. New keys while a network runs are not built.
+
 ## Keys that forget
 
 Two kinds of secret should be gone once their time is over, so that whoever takes a machine later cannot rewrite what it did.

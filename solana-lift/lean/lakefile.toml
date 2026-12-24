@@ -126,6 +126,13 @@ root = "SolanaLiftVaultHandlers"
 name = "solana-lift-vault-node"
 root = "SolanaLiftVaultNode"
 
+# Compiles the programs written in the surface language (SolanaLift.Surface.Program.compile, sound for every
+# program by SolanaLift.Surface.Program.compile_sound), and evaluates each pass on recorded calls:
+# `solana-lift-surface emit OUT_DIR [NAME...]`, `solana-lift-surface check NAME CASES EVERY`.
+[[lean_exe]]
+name = "solana-lift-surface"
+root = "SolanaLiftSurface"
+
 [[require]]
 name = "panzk"
 path = "../../panzk/lean"
