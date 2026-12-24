@@ -230,7 +230,6 @@ impl Keys {
                 ("publicKey", account.public_key.write()),
             ])),
             Signs::Several(l) => Ok(answer([("signatures", l.iter().map(|d| Hex(self.ed.sign(d).to_bytes())).collect::<Vec<_>>().write())])),
-            Signs::Sealed(b, _) => Ok(b.seal(pins, &account, &|m| self.ed.sign(m).to_bytes(), &self.notes.secret(b"sealed-order", &[random, shown]))?.write()),
             Signs::Update(u) => Ok(u.sign(pins, &*self.one_time(pins.vault.as_ref().map(|v| &v.0))?)?.write()),
             Signs::Name(name, _) => {
                 crate::leave_job(Zeroizing::new(name.job(pins, self, random)?.to_bytes()));
