@@ -59,7 +59,7 @@ the transform is that of one proof for the whole join, and only the verifier's c
 (the counts here) depends on how the parts are joined.
 
 Recursion is different: a tree of recursive proofs is extracted one node at a time, and its error
-is the sum over nodes (`Dsig.ConcreteSecurity.DagPcdQromUnionBound.dag_pcd_qrom_union_bound`,
+is the sum over nodes (`Dsig.ConcreteSecurity.DagPcdQromUnionBound.dag_pcd_error_sum_le`,
 Binary Jolt's Theorem 10.9); a seal does not remove that factor. `Dsig.Cost.Join` evaluates the
 three forms and the recursion's at our tiers.
 -/

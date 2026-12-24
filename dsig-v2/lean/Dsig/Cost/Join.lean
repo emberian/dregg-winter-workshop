@@ -21,7 +21,7 @@ joining changes is the completion term, `Join`'s counts:
 * `Form.naive`: the union bound over the `k` parts of each part's whole bound, queries included:
   what one gets by treating each proof as if the prover's queries were spent on it alone.
 * `Form.tree n`: a tree of `n` recursive proofs, extracted one node at a time
-  (`DagPcdQromUnionBound.dag_pcd_qrom_union_bound`, Binary Jolt Theorem 10.9): `n` times one
+  (`DagPcdQromUnionBound.dag_pcd_error_sum_le`, Binary Jolt Theorem 10.9): `n` times one
   proof's whole bound; no seal removes it.
 
 The collision term grows with the verifier's own hash calls, `k V` (`V` per part, a call per

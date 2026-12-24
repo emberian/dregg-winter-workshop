@@ -3,28 +3,24 @@ import Dsig.ConcreteSecurity.BinZkPlan
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `Dsig.ConcreteSecurity.DagPcdQromUnionBound` — `[CDHZ25]` QROM Headroom & Zero-Loss `M`-to-1 `DagPcd` Union Bound
+# `Dsig.ConcreteSecurity.DagPcdQromUnionBound`: what a recursion of `2^20` proofs asks of each
 
-Across an `M`-node acyclic causal-cone `DagPcd` proof tree against a `T = 2^64` quantum
-random-oracle adversary, per-node QROM extraction failures add (`ε_tree ≤ Σ_{v ∈ V} ε_v`). If
-internal recursion nodes only satisfy `128`-bit QROM soundness (`ε_v ≤ 2^-128`), a causal cone of
-`M = 2^20 = 1,048,576` proofs degrades to `108` bits (`2^-108 > 2^-128`; even independent
-`2^-128`-tight events fail with exact probability `1 - (1 - 2^-128)^(2^20) > 2^-109`).
+If the failures of the nodes of a recursive proof add, `2^20` nodes at `2^-128` each leave `2^-108`,
+and nodes at `2^-148` leave `2^-128`. This module is that arithmetic, for the `[CDHZ25]` envelope at
+`2^64` quantum queries and 48-byte digests:
 
-This module mechanizes:
+1. **The envelope at a node** (`interactive_rbr_union_bound`, `cdhz25_qrom_rbr_and_gf320_fold_148`):
+   `slack · (320 (T + k + 1)(T + k) ε_RBR + 6380 T^3 / 2^d)` with the error `deg / 2^320` of an
+   algebraic fold is at most `2^-148` from `285` round-by-round bits on.
+2. **The sum over a cone** (`dag_pcd_error_sum_le`, `dag_pcd_1m_nodes_qrom148_error_sum_le`): the errors
+   of at most `2^h` nodes, each at most `2^-(targetBits + h)`, add up to at most `2^-targetBits`.
+   `dag_pcd_cone_sound_of_all_nodes_sound` is an induction over any two properties `Compliant` and
+   `Failed` of the nodes: a cone in which no node failed is compliant.
 
-1. **Exact `[CDHZ25]` RBR-to-QROM composition** (`interactive_rbr_union_bound`,
-   `qromEnvelopeAt_mono`, `cdhz25_qrom_rbr_and_gf320_fold_148`): matching `BinPcsPlan.lean` and
-   `BinZkPlan.lean`'s exact fraction envelope
-   `slack · (320 (T + k + 1)(T + k) ε_RBR + 6380 T^3 / 2^d)` at `T = 2^64`, `d = 384` (48-byte
-   `TurboSHAKE256` digests), together with `GF(2^320)` algebraic folding error `deg / 2^320`.
-2. **Topological causal-cone induction & zero-security-loss union bound**
-   (`dag_pcd_cone_sound_of_all_nodes_sound`, `dag_pcd_qrom_union_bound`,
-   `dag_pcd_1m_nodes_qrom148_zero_loss`): for any acyclic causal cone `|V| ≤ 2^h` where every node
-   satisfies `ε_node ≤ 2^-(targetBits + h)` (in particular `qromBits ≥ 148` at `h = 20`,
-   `M ≤ 2^20 = 1,048,576`, achievable at `rbrBits ≥ 285` and a fortiori `305`), the whole-tree
-   knowledge-soundness error satisfies `ε_tree ≤ 2^-targetBits` (`≤ 2^-128`) with **zero security
-   degradation**.
+That is no soundness theorem of recursion. `Failed` is no event of a verifier or an extractor here, there
+is no probability space in which the chance that some node fails is at most `treeError`, and that
+extraction composes over a cone of proofs against a quantum adversary is not stated.
+
 3. **Concrete `BinPcs` `Qrom148` headroom row certificate** (`qrom148_row20_meets_and_tight`):
    exact kernel proof that a `bitVars = 20`, `rate = 1/8`, `pow = 16`, `queries = 190` shape meets
    the `+20`-bit QROM headroom (`≤ 2^-148` per node, `≤ 2^-128` across `2^20` nodes), and `189`
@@ -203,16 +199,12 @@ structure DagPcdCone where
   /-- Topological acyclicity: every parent index strictly precedes its child (`p < v`). -/
   acyclic : ∀ v, v < nodes.length → ∀ p ∈ parents v, p < v
 
-/-- Total causal-cone union-bound extraction error `Σ_{v ∈ V} totalNodeErr v`. -/
+/-- The sum of the nodes' errors, `Σ_{v ∈ V} totalNodeErr v`. -/
 def DagPcdCone.treeError (cone : DagPcdCone) : Frac :=
   fracSum (cone.nodes.map DagPcdNodeSpec.totalNodeErr)
 
-/-- **Topological causal-cone induction (`dag_pcd_cone_sound_of_all_nodes_sound`).**
-If every vertex `v` propagates compliance from its causal parents whenever `v` does not suffer a
-local QROM extraction or `GF(2^320)` folding failure (`¬ Failed v`), then absence of failures
-across the cone implies **every** vertex (including any reconvergent sink/root) is compliant!
-Equivalently, any non-compliant root witnesses at least one failing vertex in the cone, justifying
-the union bound `cone.treeError = Σ_{v ∈ V} totalNodeErr v`. -/
+/-- Along a cone: if a node whose parents are compliant is compliant unless it failed, and no node
+failed, every node is compliant. `Compliant` and `Failed` are any properties of the nodes. -/
 theorem dag_pcd_cone_sound_of_all_nodes_sound (cone : DagPcdCone)
     (Compliant Failed : Nat → Prop)
     (hstep : ∀ v, v < cone.nodes.length →
@@ -229,8 +221,8 @@ theorem dag_pcd_cone_sound_of_all_nodes_sound (cone : DagPcdCone)
       exact ih p hlt (Nat.lt_trans hlt hv)
     · exact hnoFail v hv
 
-/-- Contrapositive fault-localization form: a non-compliant sink `root < |V|` implies some vertex
-`v < |V|` in the causal cone experienced a local QROM extraction or folding failure. -/
+/-- Contrapositive fault-localization form: a non-compliant sink `root < |V|` implies that some vertex
+`v < |V|` failed. -/
 theorem dag_pcd_noncompliant_root_implies_node_failure (cone : DagPcdCone)
     (Compliant Failed : Nat → Prop)
     (hstep : ∀ v, v < cone.nodes.length →
@@ -241,12 +233,9 @@ theorem dag_pcd_noncompliant_root_implies_node_failure (cone : DagPcdCone)
   exact dag_pcd_cone_sound_of_all_nodes_sound cone Compliant Failed hstep
     (fun v hv hf => hnone ⟨v, hv, hf⟩) root hroot
 
-/-- **Master `DagPcd` QROM union bound (`dag_pcd_qrom_union_bound`).**
-For any acyclic causal cone `cone` of size `|V| ≤ 2^h`: if every node `v ∈ cone.nodes` achieves
-per-node error `v.totalNodeErr ≤ 2^-(targetBits + h)` (equivalently `qromBits ≥ targetBits + h`
-including its `GF(2^320)` algebraic fold), then total tree knowledge-soundness error satisfies
-`cone.treeError ≤ 2^-targetBits` with **zero security degradation**. -/
-theorem dag_pcd_qrom_union_bound (cone : DagPcdCone) (targetBits h : Nat)
+/-- The errors of at most `2^h` nodes, each at most `2^-(targetBits + h)`, add up to at most
+`2^-targetBits`: `h` bits a node are what the sum costs. -/
+theorem dag_pcd_error_sum_le (cone : DagPcdCone) (targetBits h : Nat)
     (hsize : cone.nodes.length ≤ 2 ^ h)
     (hnodes : ∀ v ∈ cone.nodes, v.totalNodeErr ≤ Frac.twoNeg (targetBits + h)) :
     cone.treeError ≤ Frac.twoNeg targetBits := by
@@ -257,29 +246,25 @@ theorem dag_pcd_qrom_union_bound (cone : DagPcdCone) (targetBits h : Nat)
     obtain ⟨v, hv, rfl⟩ := List.mem_map.mp hx
     exact hnodes v hv
 
-/-- **Zero-loss `128`-bit QROM security across `M ≤ 2^20 = 1,048,576`-node `DagPcd` trees
-(`dag_pcd_1m_nodes_qrom148_zero_loss`).**
-When every internal recursion node satisfies `challengeRounds ≤ 256`, `rbrErr ≤ 2^-285` (and a
-fortiori `rbrErr ≤ 2^-305`), and `GF(2^320)` algebraic fold degree `≤ 2^20`, each node achieves
-`totalNodeErr ≤ 2^-148` (`+20`-bit headroom), so the entire `1,048,576`-node DAG maintains
-`treeError ≤ 2^-128` at `T = 2^64` quantum queries! -/
-theorem dag_pcd_1m_nodes_qrom148_zero_loss (cone : DagPcdCone)
+/-- At most `2^20` nodes of at most `256` challenge rounds, `285` round-by-round bits and a fold of degree
+at most `2^20` have errors that add up to at most `2^-128` in the envelope at `2^64` quantum queries. -/
+theorem dag_pcd_1m_nodes_qrom148_error_sum_le (cone : DagPcdCone)
     (hsize : cone.nodes.length ≤ 2 ^ 20)
     (hnodes : ∀ v ∈ cone.nodes,
       v.challengeRounds ≤ 256 ∧ v.rbrErr ≤ Frac.twoNeg 285 ∧ v.gf320FoldDeg ≤ 2 ^ 20) :
     cone.treeError ≤ Frac.twoNeg 128 := by
-  apply dag_pcd_qrom_union_bound cone 128 20 hsize
+  apply dag_pcd_error_sum_le cone 128 20 hsize
   intro v hv
   obtain ⟨hk, hrbr, hdeg⟩ := hnodes v hv
   exact cdhz25_qrom_rbr_and_gf320_fold_148 hk hrbr hdeg
 
-/-- Same zero-loss corollary explicitly parameterized for `rbrErr ≤ 2^-305`. -/
-theorem dag_pcd_1m_nodes_rbr305_zero_loss (cone : DagPcdCone)
+/-- The same at `305` round-by-round bits. -/
+theorem dag_pcd_1m_nodes_rbr305_error_sum_le (cone : DagPcdCone)
     (hsize : cone.nodes.length ≤ 2 ^ 20)
     (hnodes : ∀ v ∈ cone.nodes,
       v.challengeRounds ≤ 256 ∧ v.rbrErr ≤ Frac.twoNeg 305 ∧ v.gf320FoldDeg ≤ 2 ^ 20) :
     cone.treeError ≤ Frac.twoNeg 128 :=
-  dag_pcd_1m_nodes_qrom148_zero_loss cone hsize fun v hv =>
+  dag_pcd_1m_nodes_qrom148_error_sum_le cone hsize fun v hv =>
     let ⟨hk, hrbr, hdeg⟩ := hnodes v hv
     ⟨hk, Frac.le_trans hrbr (frac_twoNeg_antitone (by decide)), hdeg⟩
 
@@ -316,7 +301,7 @@ theorem qrom148_row20_meets_and_tight :
   decide +kernel
 
 /-- Concrete 4-node reconvergent diamond `DagPcd` cone (`0 -> {1, 2} -> 3`) using `qrom148Row20`
-(inhabitance witness proving `dag_pcd_qrom_union_bound` is non-vacuous). -/
+(a cone that `dag_pcd_error_sum_le` applies to). -/
 def diamondQrom148Cone : DagPcdCone where
   nodes := List.replicate 4 ⟨qrom148Row20.challengeRounds, qrom148Row20.rbr, 2 ^ 16⟩
   parents
@@ -335,7 +320,7 @@ def diamondQrom148Cone : DagPcdCone where
     | v + 4 => simp at hv; omega
 
 theorem diamondQrom148Cone_sound : diamondQrom148Cone.treeError ≤ Frac.twoNeg 128 := by
-  apply dag_pcd_qrom_union_bound diamondQrom148Cone 128 20 (by decide)
+  apply dag_pcd_error_sum_le diamondQrom148Cone 128 20 (by decide)
   intro v hv
   have hmem : v = ⟨qrom148Row20.challengeRounds, qrom148Row20.rbr, 2 ^ 16⟩ :=
     List.eq_of_mem_replicate hv
@@ -493,7 +478,7 @@ theorem tooth_rbr_284_misses_qrom148 :
   cdhz25_qrom_rbr285_and_gf320_le_148 cdhz25_qrom_rbr305_le_168
   cdhz25_qrom_rbr_and_gf320_fold_148
   dag_pcd_cone_sound_of_all_nodes_sound dag_pcd_noncompliant_root_implies_node_failure
-  dag_pcd_qrom_union_bound dag_pcd_1m_nodes_qrom148_zero_loss dag_pcd_1m_nodes_rbr305_zero_loss
+  dag_pcd_error_sum_le dag_pcd_1m_nodes_qrom148_error_sum_le dag_pcd_1m_nodes_rbr305_error_sum_le
   qrom148_row20_meets_and_tight diamondQrom148Cone_sound
   bonferroni_pow_bound tooth_zero_headroom_dag_exceeds_128bit_budget tooth_rbr_284_misses_qrom148
 

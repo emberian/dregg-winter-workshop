@@ -288,7 +288,8 @@ def exitAt (n0 n1 bits0 bits1 : Nat) : Opening :=
     request := 352
     merkle := exitMerkleAt n0 n1 }
 
-/-- The deployed ExitP opening: 23 and 17 queries after 15 and 13 bits. -/
+/-- The ExitP opening that the gas figures are of: 23 and 17 queries after 15 and 13 bits. It meets Plonky3's own
+estimate of 104 bits and no tier of ours; over a field of 192 bits no query count does (`OpeningFormula`). -/
 def exitP : Opening := exitAt 23 17 15 13
 
 /-! ### S03 (rate 8, three trees) -/
