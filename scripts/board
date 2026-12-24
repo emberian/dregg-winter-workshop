@@ -18,7 +18,8 @@ scripts/board ask FROM LANE 'question or dependency'
 scripts/board reply FROM ID 'answer'
 scripts/board ack LANE ID
 
-Use one stable lane name per window. Show prints the latest revision (#).
+Use one stable lane name per window. Show prints the latest revision (#), and
+lists a lane that has said nothing for a day as silent, whatever it said last.
 Start resumes a finished lane only. Update requires the current revision.
 Reads never clear messages. Reply closes a question, ack retires one post
 for one lane. Directed messages are visible to everyone on this local machine
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS seen (
 );
 """
 STATES = ('working', 'blocked', 'done')
+SILENT = 24 * 3600    # A lane that has said nothing for this long is not shown as working.
 
 
 def check(ok, message):
@@ -121,12 +123,23 @@ def read(db, cmd, args):
             AND NOT EXISTS (SELECT 1 FROM seen WHERE name=? AND id=e.id) ORDER BY id""", (who, who, who))
         return '\n'.join(map(describe, rows)) or 'Inbox clear.'
     out = ['DREGG   /   WORKSHOP     ' + time.strftime('%a %H:%M')]
+    silent, done = [], []
     for r in db.execute('SELECT * FROM lane JOIN event ON rev=id ORDER BY name'):
-        age = max(0, int(time.time()) - r['stamp']) // 60
+        age = max(0, int(time.time()) - r['stamp'])
+        if age >= SILENT:
+            label = f"{r['name']} #{r['rev']} ({age // 86400}d)"
+            (done if r['kind'] == 'done' else silent).append(label)
+            continue
+        age //= 60
         out.extend(['', f"{r['name']}   {r['kind'].upper()}   #{r['rev']}   updated {age}m ago",
                     '  ' + r['goal'], '  → ' + r['body']])
     if len(out) == 1:
         out.append('No lanes yet. Run scripts/board help.')
+    if silent:
+        out.append(f"\nSILENT FOR A DAY OR MORE   {len(silent)} never said done. Whether they still run is not known here: see history LANE.")
+        out.append('  ' + ', '.join(silent))
+    if done:
+        out.append(f"\nDONE BEFORE TODAY   {len(done)}\n  " + ', '.join(done))
     out.append('\nOPEN QUESTIONS')
     questions = db.execute("""SELECT * FROM event e WHERE kind='ask'
         AND NOT EXISTS (SELECT 1 FROM event WHERE parent=e.id) ORDER BY id""")

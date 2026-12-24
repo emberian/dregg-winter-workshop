@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -74,6 +75,22 @@ class BoardTest(unittest.TestCase):
         self.assertIn('all 512', self.ok('inbox', 'proof'))
         self.assertNotEqual(self.call('reply', 'host', q, 'twice').returncode, 0)
         self.assertIn('which weights?', self.ok('history', 'proof'))
+
+    def test_a_lane_silent_for_a_day_is_not_shown_as_working(self):
+        self.ok('start', 'old', 'goal of old', 'next')
+        self.ok('start', 'finished', 'goal of finished', 'next')
+        self.ok('update', 'finished', '2', 'done', 'shipped')
+        with sqlite3.connect(next(Path(self.env['DWW_BOARD_DIR']).glob('*.sqlite*'))) as db:
+            db.execute('UPDATE event SET stamp=stamp-3*86400')
+        self.ok('start', 'new', 'goal of new', 'next')
+        show = self.ok('show')
+        self.assertIn('new   WORKING', show)
+        self.assertNotIn('old   WORKING', show)
+        self.assertIn('old #1 (3d)', show.split('SILENT FOR A DAY')[1].split('DONE BEFORE')[0])
+        self.assertIn('finished #3 (3d)', show.split('DONE BEFORE')[1])
+        # It can still go on from its last revision.
+        self.ok('update', 'old', '1', 'working', 'back')
+        self.assertIn('old   WORKING', self.ok('show'))
 
     def test_stale_resume(self):
         self.ok('start', 'proof', 'first', 'measure')
