@@ -18,7 +18,9 @@
 //! other instances did (Lean `one_safe_arbiter_agrees`). An account that is not confirmed pays nobody on a commit. No account has a time of its own at which it gives up: that is how one side pays
 //! and the other does not. The price is that every arbiter has to answer (Lean `price`).
 //!
-//! **Nobody's money stays locked by the others.** If somebody never locks, the first arbiter's deadline passes, anybody has it record the fail, and it goes down the
+//! **A party that stops locks nobody's money, and an arbiter that stops locks everybody's.** The stake in a step's account leaves by [`Move::Take`] alone, which needs the word of every
+//! arbiter. An instance that is frozen, abandoned or without a quorum for good never gives one, and then what every party put in stays, in instances that are well too. A frozen vault does not
+//! let such an account out either. So agree only on arbiters that will be there. If a party never locks, the first arbiter's deadline passes, anybody has it record the fail, and it goes down the
 //! chain. An arbiter that answers with two outcomes is convicted ([`audit`]), and where the parties agreed so ([`Terms::passes_convicted`]) the conviction stands in the place
 //! of its word. That gives up nothing: a safe arbiter is never convicted.
 //!

@@ -13,6 +13,10 @@
 //! actions the batch has and how many runs, the digests, and the size of each run: the steps of the book it took (`fuel_out`), where its
 //! result is (`ret0`), and the proofs' lengths. No account of the child, no program, instruction or amount inside. Ticks make batches of one
 //! number of actions; nothing here makes runs of one size.
+//!
+//! **Its users leave by its operator's goodwill alone.** The proofs keep the operator from taking what is theirs and from making more. But nobody else has the child's state, so nobody else can make the
+//! batch that takes a user up, and out of a frozen vault nobody else can give the user the opening of its account. A user keeps the last opening that the operator gave it, and that one is
+//! good for the state it was made of.
 
 use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::BTreeMap;

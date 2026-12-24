@@ -86,12 +86,15 @@ If no batch settles for the lease and the wind time after it, anybody may freeze
 | An account of a key in a child ledger | `solana-squared escape --below … --below-opening`: its opening in the child's state, and its key's signature for that child | works; the opening is a file from whoever keeps the child, and no command writes it. The children that this network's nodes keep have no accounts of keys |
 | Lamports at a Solana address in a child ledger | | no way out of a frozen vault: bring them up into the ledger while batches settle. Neither program can tell yet whether an address below has been paid (the model's `Moves.below` can) |
 | An account under ML-DSA device keys or a guarded wallet | | no way out: Solana checks neither signature |
+| What is in an order book, a pool, a market, a contract with a bounty, an agent, or a step between ledgers | | no way out: take it back into an account of a key while batches settle |
 
 Solana opens an address with the rent of an account or more. To take out less than that, send the address the rest first: the command says how much. The fees that the ledger collected are nobody's, and stay in a frozen vault.
 
 **The web wallet cannot do any of this yet.** It has no page for it, and it does not give out the seed of its one-time keys, which `--one-time-key` asks for. It also makes no more than 1,024 updates of one account under one-time keys, and the last key is the one that the exit needs: open another account and move what you have before that.
 
-What you need for an exit is your account's record and its path under the last settled root. The light client has both at `GET /light/account/<hex>`, and any member or light client that kept the batches can give them.
+What you need for an exit is your account's record and its path under the last settled root. The light client has both at `GET /light/account/<hex>`, and any member or light client that kept the batches can give them. Solana does not have them: it has the root alone, and every batch changes the path. If nobody but the operator kept the data, nobody leaves without the operator. Run a [light client](operating.md) if that matters to you.
+
+**While batches settle nobody can force a withdrawal of an account under a key.** The queue on Solana takes in deposits, and messages for the ledger's Solana programs, which a vault that settles by proof has none of. A sequencer that leaves a withdrawal out for ever, and settles a batch now and then, keeps that money there.
 
 The lamports of a public pool have no holder that the vault knows, and stay in it. So `keygen` gives a vault that settles by proof neither pool nor notes, and a committee's vault none with `--no-pool`.
 
