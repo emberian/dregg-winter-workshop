@@ -358,12 +358,13 @@ structure FixedHash (T : Nat → E) (Q : Nat → HashRow) (k : Nat) : Prop where
   fin : ∀ r, r < 2 ^ k → T (cellAt r 31 25) = bitE (Q r).fin
   pd : ∀ r l, r < 2 ^ k → l < 17 → T (cellAt r 31 (8 + l)) = bitE ((Q r).pd l)
   ms : ∀ r l, r < 2 ^ k → l < 17 → T (cellAt r 31 (32 + l)) = bitE ((Q r).ms l)
-  kappa : ∀ r u, r < 2 ^ k → u < 64 → T (cellAt r 27 u) = bitE ((Q r).kappa.testBit u)
+  /-- On the rows that hash: a row that does not is a gate's, whose constant word is its own. -/
+  kappa : ∀ r u, r < 2 ^ k → (Q r).kind ≠ HashKind.none → u < 64 → T (cellAt r 27 u) = bitE ((Q r).kappa.testBit u)
 
 /-- The constant word of the hashing is the gate's: one wiring serves both. -/
 theorem FixedHash.kappa_of_gates {T : Nat → E} {G : Nat → Gate} {Q : Nat → HashRow} {k nch : Nat} (hfix : FixedIs T G k nch)
     (hκ : ∀ r, r < 2 ^ k → (Q r).kappa = (G r).kappa) :
-    ∀ r u, r < 2 ^ k → u < 64 → T (cellAt r 27 u) = bitE ((Q r).kappa.testBit u) := fun r u hr hu => by
+    ∀ r u, r < 2 ^ k → (Q r).kind ≠ HashKind.none → u < 64 → T (cellAt r 27 u) = bitE ((Q r).kappa.testBit u) := fun r u hr _ hu => by
   rw [hκ r hr]
   exact hfix.kappa r u hr hu
 
@@ -637,7 +638,7 @@ theorem HashOk.block_cells (h : HashOk k Q T) {s len : Nat} (hs : s < 2 ^ k) (hk
   · rw [h.fixed.pd s l hs hl, bitE_nat]
     unfold HashRow.pd
     rw [hk, hlen, Bool.true_and]
-  · rw [h.fixed.kappa s z hs hz, bitE_nat]
+  · rw [h.fixed.kappa s z hs (fun e => by simp [HashRow.isFirst, e] at hk) hz, bitE_nat]
   · rw [h.fixed.fin s hs, bitE_nat]
 
 /-- The pad's bit of the table is the block's. -/
@@ -775,7 +776,11 @@ theorem permHolds_of_call (h : HashOk k Q T) {s len : Nat} {fc : Bool} (hc : IsC
     simp only [kindDefect] at h0
     rwa [ite_eq_left hl] at h0
   rc := fun j z hj hz => by
-    rw [h.fixed.kappa _ z (by omega) hz, hc.kappa j hj]
+    have hk : (Q (s + 2 * j + 3)).kind ≠ HashKind.none := by
+      rcases Nat.lt_or_ge j 11 with h11 | h11
+      · rw [hc.theta j h11]; decide
+      · rw [show s + 2 * j + 3 = s + 25 by omega, hc.out]; decide
+    rw [h.fixed.kappa _ z (by omega) hk hz, hc.kappa j hj]
   col := fun j x z hj hx hz => by
     have h0 := h.row (r := s + 2 * j + 3) (by omega) (show x < 32 by omega) hz
     rw [hc.theta j hj] at h0
