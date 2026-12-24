@@ -368,6 +368,14 @@ fn vk_admission_witness_shapes() {
         let exact: usize = widths.iter().zip(&exec.activation_counts).map(|(w, n)| w.0 * n).sum();
         let padded: usize = widths.iter().zip(&bucket.region_lane_vars).map(|(w, lv)| w.0 << lv).sum();
         println!("{stem}: region words {exact} as run, {padded} in the padded bucket ({:.1}x)", padded as f64 / exact as f64);
+        let pointers: usize = prog
+            .regions()
+            .iter()
+            .zip(&bucket.region_lane_vars)
+            .map(|(r, lv)| (r.exec_ports.len() + r.arena_ports.len() + r.hash_ports.len()) << lv)
+            .sum();
+        let bits = prog.zk_trace_bits(&bucket.to_envelope().to_trace_shape(prog).unwrap()).unwrap();
+        println!("{stem}: {pointers} pointer words; the certificate commits 2^{} bits", bits.ilog2());
     }
 }
 

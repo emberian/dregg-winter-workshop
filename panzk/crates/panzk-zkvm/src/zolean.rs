@@ -1205,7 +1205,7 @@ fn merkle_paths_of_one_tree_share_their_suffixes() {
 }
 
 /// A rule region that ran a few times beside one that ran 40,000 is padded to a sixteenth of the
-/// larger region's lanes; the largest sets the scale, and no region shows its count more closely
+/// larger region's lanes, or an eighth for the one on the odd powers; the largest sets the scale, and no region shows its count more closely
 /// than its tier.
 #[cfg(test)]
 #[test]
@@ -1217,9 +1217,10 @@ fn rule_regions_take_their_own_tier_within_two_of_the_largest() {
         }
         lean_rule_tiers(own)
     };
-    assert_eq!(tiers([9_000, 30_000, 40_000, 3_600]), [14, 16, 16, 12]);
-    assert_eq!(tiers([1, 0, 40_000, 5]), [12, 12, 16, 12]);
-    assert_eq!(tiers([1, 2, 3, 4]), [4; 4]);
+    assert_eq!(tiers([9_000, 30_000, 40_000, 3_600]), [14, 16, 16, 13]);
+    assert_eq!(tiers([1, 0, 40_000, 5]), [12, 12, 16, 13]);
+    assert_eq!(tiers([9_100, 11_300, 53_700, 6_700]), [14, 14, 16, 13]);
+    assert_eq!(tiers([1, 2, 3, 4]), [4, 4, 4, 5]);
 }
 
 #[test]
@@ -4709,10 +4710,13 @@ fn quant2_odd(lv: u8, min_odd: u8) -> u8 {
     quant2(lv + 1, min_odd + 1) - 1
 }
 
-/// Tiers of `R_8..R_11` in `zkLeanSemBook` from the `log2` of their padded counts.
+/// Tiers of `R_8..R_11` in `zkLeanSemBook` from the `log2` of their padded counts. `R_11`, whose lane is as wide as the other three's
+/// together, takes the odd powers: the certificates of the verifier keys run it 5,500 to 6,800 times, which the even ones pad to 16,384.
 fn lean_rule_tiers(own: [u8; 4]) -> [u8; 4] {
     let largest = own.into_iter().fold(4, |m, lv| m.max(quant2(lv, 4)));
-    own.map(|lv| quant2(lv, largest.saturating_sub(4).max(4)))
+    let [a, b, c, widest] = own;
+    let [a, b, c] = [a, b, c].map(|lv| quant2(lv, largest.saturating_sub(4).max(4)));
+    [a, b, c, quant2_odd(widest, largest.saturating_sub(3).max(5))]
 }
 
 impl ZoleanSmoothBucket {
@@ -4730,10 +4734,10 @@ impl ZoleanSmoothBucket {
     ///
     /// The kernel rule regions of `zkHolSemBook` (`R_1..R_10`) share one tier. Those of
     /// `zkLeanSemBook` (`R_8..R_11`) each take their own 2-bit tier, at least a sixteenth of the
-    /// largest: one row of `R_11` is eight of `R_9`, and padding a region that ran 3,600 times to
-    /// the 65,536 lanes of its neighbour was most of the committed trace. What a certificate shows
-    /// of the rule histogram is therefore, per region, which of three sizes (the largest, a quarter,
-    /// a sixteenth or less) its padded count has.
+    /// largest (an eighth for `R_11`, on the odd powers): one row of `R_11` is five of `R_9`, and padding a
+    /// region that ran 3,600 times to the 65,536 lanes of its neighbour was most of the committed trace.
+    /// What a certificate shows of the rule histogram is therefore, per region, which of three sizes, each
+    /// four times the one before, its padded count has.
     pub fn for_execution(prog: &SemVmProgram, exec: &SemExecution) -> Self {
         let raw_lv = |cnt: usize| -> u8 {
             let n = cnt.max(8).next_power_of_two();
@@ -4748,7 +4752,7 @@ impl ZoleanSmoothBucket {
         if region_lane_vars.len() == 25 {
             // `zkLeanSemBook` (25 regions `R_0..R_24`):
             // - Control/rare, custom-inductive & port regions `{0, 3, 14, 15, 16, 17..24}` quantized to coarse 3-bit tiers `{3, 6, 9, ...}`
-            // - Judgement rule regions `{8, 9, 10, 11}` in 2-bit tiers, at most two tiers below the largest
+            // - Judgement rule regions `{8, 9, 10, 11}` in 2-bit tiers, at most two tiers below the largest, `R_11` on the odd powers
             // - Table/AST/lookup regions `{1, 2, 4, 5, 6, 7, 12, 13}` in 2-bit tiers, `R_7` and `R_13` on the odd
             //   powers: the certificates of the verifier keys run them 19,000 to 26,000 and 101,000 to 128,000 times, which
             //   the even ones pad to 65,536 and 262,144.
