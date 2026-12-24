@@ -277,8 +277,8 @@ def guard():
 
 
 def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, weight=None):
-    """step_once, again for as long as the guard ended it for other tenants of forge: each time with half the jobs, down to two, and once
-    3 GB more are available than it began with, so that a large crate is not begun and lost over and over."""
+    """step_once, again for as long as the guard ended it for other tenants of forge: a build each time with half the jobs, down to
+    two, and once 3 GB more are available than it began with, so that a large crate is not begun and lost over and over."""
     more = 0
     while True:
         unit = f"dwwinteg-{os.getpid()}-{next(UNITS)}.scope"
@@ -286,7 +286,7 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
         if unit not in GAVE_WAY:
             return res
         GAVE_WAY.discard(unit)
-        jobs, more = max(2, jobs // 2), 3
+        jobs, more = max(2, jobs // 2), 3 if name == "build" else 0
 
 
 def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit, more):
