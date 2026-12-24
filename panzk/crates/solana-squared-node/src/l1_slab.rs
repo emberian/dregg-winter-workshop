@@ -55,8 +55,8 @@ impl<R: L1Rpc> VaultClient<R> {
             }
             // The program checks a key before it seals it, some thousands of its terms a call.
             let mut sealed = false;
-            for _ in 0..MOST_CALLS {
-                self.send(&[ix(own(), vec![wire::OP_FREEZE_VK])], &[payer], HEAVY_UNITS)?;
+            for i in 0..MOST_CALLS as u32 {
+                self.send(&[ix(own(), vec![wire::OP_FREEZE_VK])], &[payer], HEAVY_UNITS - i)?;
                 sealed = self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.is_some_and(|h| h.get(wire::VK_PHASE) == Some(&wire::PHASE_FROZEN));
                 if sealed {
                     break;
@@ -110,7 +110,7 @@ impl<R: L1Rpc> Settling<'_, R> {
         let (payer, key) = (l1.payer()?, l1.circuit_of(c)?);
         let ix = |accounts: Vec<AccountMeta>, data: Vec<u8>| Instruction { program_id: Pubkey::new_from_array(c.verifier), accounts, data };
         let own = || vec![signer(payer), rw(at)];
-        for _ in 0..2 * MOST_CALLS {
+        for i in 0..2 * MOST_CALLS as u32 {
             let head = self.now(&at, wire::STAGE_STATE_OFF)?;
             let call = match &head {
                 None => {
@@ -122,22 +122,22 @@ impl<R: L1Rpc> Settling<'_, R> {
                     match h[wire::STAGE_PHASE] {
                         wire::PHASE_VERIFIED => return Ok(Some(at)),
                         wire::PHASE_WRITING if written < p.proof_bytes.len() => {
+                            // The proof is between the check's state and its scratch, so the account has its whole size before the first piece. Each step has another number, so
+                            // that no two transactions are one, and an attempt that sends them again does no harm.
+                            if written == 0 {
+                                let size = wire::slab_stage_size(h[wire::STAGE_TIER], h[wire::STAGE_LAYOUT], p.proof_bytes.len(), wire::stage_tail_len(h)).ok_or("a stage of no size")?;
+                                let steps: Vec<Instruction> = (1..size.div_ceil(wire::MAX_RESIZE_STEP) as u32).map(|i| ix(own(), [&[wire::OP_WRITE_STAGE][..], &i.to_le_bytes()].concat())).collect();
+                                let grown: Vec<Call> = steps.chunks(STEPS_AT_ONCE).map(|s| Call::new(s.to_vec(), CALL_UNITS)).collect();
+                                if !self.sent_all(&grown, false)? {
+                                    return Ok(None);
+                                }
+                            }
                             let end = p.proof_bytes.len().min(written + CHUNK);
                             Call::new(vec![ix(own(), [&[wire::OP_WRITE_STAGE][..], &(written as u32).to_le_bytes(), &p.proof_bytes[written..end]].concat())], CALL_UNITS)
                         }
-                        // All of it is written. The account has the state before the proof and scratch after it, and grew a step with each piece: the steps that are left, each
-                        // of another number, so that no two transactions are one. An attempt that sends them again does no harm.
-                        wire::PHASE_WRITING => {
-                            let size = wire::slab_stage_size(h[wire::STAGE_TIER], h[wire::STAGE_LAYOUT], p.proof_bytes.len(), wire::stage_tail_len(h)).ok_or("a stage of no size")?;
-                            let left = size.div_ceil(wire::MAX_RESIZE_STEP).saturating_sub(1 + p.proof_bytes.len().div_ceil(CHUNK)) as u32;
-                            let steps: Vec<Instruction> = (0..left).map(|i| ix(own(), [&[wire::OP_WRITE_STAGE][..], &i.to_le_bytes()].concat())).collect();
-                            let grown: Vec<Call> = steps.chunks(STEPS_AT_ONCE).map(|s| Call::new(s.to_vec(), CALL_UNITS)).collect();
-                            if !self.sent_all(&grown, false)? {
-                                return Ok(None);
-                            }
-                            Call::new(vec![ix(vec![signer(payer), ro(key), rw(at)], vec![wire::OP_FREEZE_STAGE])], HEAVY_UNITS)
-                        }
-                        _ => Call::new(vec![ix(vec![ro(key), rw(at)], [&[wire::OP_VERIFY_CRANK, u8::MAX][..], &COUNTED.to_le_bytes()].concat())], HEAVY_UNITS),
+                        wire::PHASE_WRITING => Call::new(vec![ix(vec![signer(payer), ro(key), rw(at)], vec![wire::OP_FREEZE_STAGE])], HEAVY_UNITS),
+                        // Each asks for other units than the one before, or L1 would take the two for one transaction.
+                        _ => Call::new(vec![ix(vec![ro(key), rw(at)], [&[wire::OP_VERIFY_CRANK, u8::MAX][..], &COUNTED.to_le_bytes()].concat())], HEAVY_UNITS - i),
                     }
                 }
             };

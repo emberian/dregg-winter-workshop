@@ -17,10 +17,11 @@
 //! sequence of dispatches (a sum-check's rounds) costs about a cache-line transfer each rather
 //! than a wake-up of every worker; a guest VM pays tens of microseconds per wake-up.
 //!
-//! Configuration, read once from the environment:
+//! Configuration, read once from the environment, and where that says nothing from what the program
+//! asked for with [`configure`] before its first dispatch:
 //! * `DSIG_THREADS`: threads per dispatch, the calling thread included (default: on Linux the
 //!   physical cores of the process's CPU set, elsewhere `std::thread::available_parallelism`).
-//! * `DSIG_PIN`: on Linux, unless `0`, worker `i` is pinned to the `i`-th CPU of the cores this
+//! * `DSIG_PIN`: on Linux, unless `0` (or unset, in a program that asked not to be pinned), worker `i` is pinned to the `i`-th CPU of the cores this
 //!   process takes, in the order "one hardware thread of every physical core, then the second of
 //!   every core, ...", so no two of the first `cores` threads share a core. Slot 0 is the caller's:
 //!   the thread that starts the pool (its first dispatch) is pinned to the hardware threads of the
@@ -32,7 +33,9 @@
 //!   Two provers started on one box with the same CPU set used to pin to the same cores, and their
 //!   pinned threads then spin and yield against each other: measured on a 24-thread box, two
 //!   8-thread provers at once spent 40 to 70 s in the kernel on work that takes 3 to 8 s alone.
-//!   A process that finds too few free cores for its threads pins none of them.
+//!   A process that finds too few free cores for its threads pins none of them. The first process to
+//!   dispatch keeps its cores for as long as it runs, so where one process of a host computes all day
+//!   and others only now and then, the others ask not to be pinned.
 //! * `DSIG_SPIN_US`: how long an idle worker polls before it sleeps (default 200).
 //! * `DSIG_PAR_TRACE`: `1` records every dispatch by call site; [`trace_summary`] reports them
 //!   ([`trace_reset`] starts over).
@@ -77,23 +80,38 @@ mod imp {
         std::env::var(name).ok().and_then(|s| s.trim().parse::<usize>().ok())
     }
 
+    /// What the program asked for: threads, and whether to pin them.
+    static ASKED: OnceLock<(Option<usize>, bool)> = OnceLock::new();
+
+    /// Ask for a pool of `threads` threads (the default number for `None`), pinned to cores of their own or not. The environment's words go before
+    /// these. It is for the start of a program: whether it was the first to ask, and before anything read the configuration.
+    pub fn configure(threads: Option<usize>, pin: bool) -> bool {
+        ASKED.set((threads, pin)).is_ok() && CONFIG.get().is_none()
+    }
+
+    /// The threads of the pool and whether they are pinned, from the environment, what the program asked for, and the number there is by default.
+    pub(super) fn wanted(threads: Option<usize>, pin: Option<bool>, asked: Option<(Option<usize>, bool)>, default: usize) -> (usize, bool) {
+        let some = |n: Option<usize>| n.filter(|n| *n > 0);
+        let threads = some(threads).or(some(asked.and_then(|a| a.0))).unwrap_or(default);
+        (threads.clamp(1, MAX_THREADS), pin.or(asked.map(|a| a.1)).unwrap_or(true))
+    }
+
+    static CONFIG: OnceLock<Config> = OnceLock::new();
+
     fn config() -> &'static Config {
-        static C: OnceLock<Config> = OnceLock::new();
-        C.get_or_init(|| {
+        CONFIG.get_or_init(|| {
             // `wasm32` has no threads unless built for shared memory (`wasm-threads`, where the host
             // sets `DSIG_THREADS`): every call site takes its sequential path.
             if cfg!(all(target_arch = "wasm32", not(feature = "wasm-threads"))) {
                 return Config { threads: 1, cpus: Vec::new(), caller_cpus: Vec::new(), spin: Duration::ZERO, trace: false };
             }
             let all = topology::cores();
-            let threads = env_usize("DSIG_THREADS")
-                .filter(|&n| n > 0)
-                .unwrap_or_else(|| match all.len() {
-                    0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-                    n => n,
-                })
-                .clamp(1, MAX_THREADS);
-            let pin = std::env::var("DSIG_PIN").map_or(true, |v| v.trim() != "0");
+            let default = match all.len() {
+                0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+                n => n,
+            };
+            let pin = std::env::var("DSIG_PIN").ok().map(|v| v.trim() != "0");
+            let (threads, pin) = wanted(env_usize("DSIG_THREADS"), pin, ASKED.get().copied(), default);
             // The cores this process's threads are pinned to; a process of one thread starts no
             // pool and takes none.
             let cores = if pin && threads > 1 { topology::claim(&all, threads) } else { Vec::new() };
@@ -822,6 +840,11 @@ mod imp {
         1
     }
 
+    /// There is no pool to ask for.
+    pub fn configure(_threads: Option<usize>, _pin: bool) -> bool {
+        false
+    }
+
     /// Sequential fallback for `join`: run `a` then `b` on the calling thread.
     #[inline]
     pub fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
@@ -978,6 +1001,17 @@ impl<'a, T: Copy> DisjointOut<'a, T> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    #[test]
+    fn the_environment_goes_before_the_program_and_that_before_the_default() {
+        let wanted = super::imp::wanted;
+        assert_eq!(wanted(None, None, None, 12), (12, true));
+        assert_eq!(wanted(None, None, Some((None, false)), 12), (12, false));
+        assert_eq!(wanted(None, None, Some((Some(3), true)), 12), (3, true));
+        assert_eq!(wanted(Some(5), Some(true), Some((Some(3), false)), 12), (5, true));
+        assert_eq!(wanted(Some(0), Some(false), Some((Some(0), true)), 12), (12, false), "no number is not a number of threads");
+        assert_eq!(wanted(Some(100_000), None, None, 12).0, 256);
+    }
 
     #[test]
     fn chunks_tile_the_slice_once() {

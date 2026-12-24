@@ -156,6 +156,9 @@ pub enum Commands {
         /// Prove on a GPU, in a build with the `vulkan` feature.
         #[arg(long)]
         gpu: bool,
+        /// Threads to prove on; by default, as many as there are cores.
+        #[arg(long)]
+        threads: Option<usize>,
         /// Stop after so many seconds without a job.
         #[arg(long)]
         idle_s: Option<u64>,
@@ -164,8 +167,14 @@ pub enum Commands {
     ProveBench {
         #[arg(long, default_value = "small")]
         room: String,
+        /// The `profile` of the network's manifest. `keygen` writes the default.
+        #[arg(long, default_value = PROFILE, value_parser = ["everyday80", "standard128"])]
+        profile: String,
         #[arg(long)]
         gpu: bool,
+        /// Threads to prove on; by default, as many as there are cores.
+        #[arg(long)]
+        threads: Option<usize>,
         #[arg(long, default_value_t = 3)]
         runs: u32,
     },
@@ -561,9 +570,13 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             role_cfg.role = role.unwrap_or(role_cfg.role);
             role_cfg.gpu |= gpu;
             let manifest = NetworkManifest::load(&role_cfg.network_manifest)?;
+            // The first process of a machine to compute keeps the cores it is pinned to until it ends. That is for whoever proves all day, and not for whichever
+            // member or reader happened to verify a batch first.
+            dsig_field::par::configure(role_cfg.threads, role_cfg.role == RoleKind::Prover);
             runtime()?.block_on(crate::net::run_daemon(role_cfg, manifest))
         }
-        Commands::Prove { sequencers, vault, key_file, gpu, idle_s } => {
+        Commands::Prove { sequencers, vault, key_file, gpu, threads, idle_s } => {
+            dsig_field::par::configure(threads, true);
             if !key_file.exists() {
                 write_secret_0600(&key_file, &fresh_secret()?)?;
             }
@@ -573,7 +586,10 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             println!("prover {}", all[0].address());
             crate::prove::run(&all, gpu, idle_s.map(Duration::from_secs))
         }
-        Commands::ProveBench { room, gpu, runs } => crate::prove::bench(&room, gpu, runs),
+        Commands::ProveBench { room, profile, gpu, threads, runs } => {
+            dsig_field::par::configure(threads, true);
+            crate::prove::bench(&room, crate::config::profile_named(&profile)?, gpu, runs)
+        }
         Commands::OnionKey { key_file } => {
             if !key_file.exists() {
                 write_secret_0600(&key_file, &fresh_secret()?)?;

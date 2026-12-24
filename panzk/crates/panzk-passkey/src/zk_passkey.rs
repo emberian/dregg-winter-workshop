@@ -55,7 +55,7 @@ const LINEAR_CO_VALUE: &[u8] = b"panzk-passkey/linear-mac/value";
 /// is opt-in by name). The wire tags are fixed: `Everyday80 = 0`, `Standard128 = 1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PasskeyProfile {
-    /// Opt-in fast tier: `>= 80`-bit QROM (`t = 2^40`) and `>= 128`-bit classical ROM.
+    /// Opt-in fast tier: `>= 80`-bit QROM (`t = 2^40`) and `>= 104`-bit classical ROM (`t = 2^64`).
     Everyday80,
     /// Default shipping profile: `128`-bit `[CDHZ25]` QROM at `t = 2^64` (48-byte TurboSHAKE256 Merkle).
     #[default]

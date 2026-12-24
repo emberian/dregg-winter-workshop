@@ -623,8 +623,10 @@ pub struct RoleConfig {
     pub prover_id: Option<u32>,
     #[serde(default)]
     pub gpu: bool,
-    #[serde(default = "default_span_target")]
-    pub span_batch_target: usize,
+    /// How many threads this node proves and verifies on; by default, as many as the machine has cores. `DSIG_THREADS` in its environment goes before it. Only a
+    /// prover's threads are pinned to cores, which are then no other node's of the machine.
+    #[serde(default)]
+    pub threads: Option<usize>,
     #[serde(default = "default_poll_ms")]
     pub poll_interval_ms: u64,
     #[serde(default = "default_round_timeout_ms")]
@@ -650,8 +652,6 @@ pub struct RoleConfig {
     pub purse: Option<PurseToml>,
     #[serde(default)]
     pub certs_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub sbf_program_path: Option<PathBuf>,
     /// Where requests that come through relays are taken ([`crate::onion`]), for the key of the seed in `onion_key_file`. Both or neither.
     #[serde(default)]
     pub onion_bind_addr: Option<String>,
@@ -660,10 +660,6 @@ pub struct RoleConfig {
     /// Of one node that makes batches: the issuer of the network's credentials, for tests.
     #[serde(default)]
     pub credentials: Option<crate::credentials::CredentialsConfig>,
-}
-
-fn default_span_target() -> usize {
-    1
 }
 
 fn default_poll_ms() -> u64 {

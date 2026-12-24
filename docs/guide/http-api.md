@@ -64,6 +64,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | Field | |
 |---|---|
 | `role`, `peer`, `epoch` | Who answers |
+| `profile`, `l1_proofs` | The security profile that the network was made with, and of the proofs that Solana checks the room, the target and the rate of the code (`log_inv_rate` 4 is a rate of 1/16) |
 | `certified_seq` | The newest certified batch it has checked |
 | `l1_seq`, `l1_slot` | The batch that Solana settles next, and the newest slot seen |
 | `vault` | `seq`, `inbox`, `deposits_waiting`, `frozen`, `staked`, `bonded`, `convicted`, `wind_slots_left`, `queue_slots_left`, `held_lamports`, `owed_lamports`, `solvent` |

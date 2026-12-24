@@ -169,7 +169,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=exec
-# SOLANA_SQUARED_L1_RPC_URL, HELIUS_API_KEY_FILE, SSQ_L1_DIR, RAYON_NUM_THREADS
+# SOLANA_SQUARED_L1_RPC_URL, HELIUS_API_KEY_FILE, SSQ_L1_DIR. DSIG_THREADS, or `threads` in a node's file, is how many threads it proves and verifies on
 EnvironmentFile=<dir>/node.env
 ExecStart=<bin>/solana-squared node --config <dir>/%i.toml
 Restart=always

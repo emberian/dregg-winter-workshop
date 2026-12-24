@@ -68,11 +68,11 @@ pub(super) fn lease_ms(c: &Common) -> u64 {
     (20 * c.round_ms).max(30_000)
 }
 
-/// Whether an action is answered with the desk's JSON when its batch is certified.
+/// Whether an action is answered with the desk's JSON when its batch is certified. `Shield` is not: a public account signs it as it does a transfer, and its wallet waits for the receipt.
 fn desks(a: &MempoolAction) -> bool {
     matches!(
         a,
-        MempoolAction::Shield { .. } | MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. } | MempoolAction::Market { .. }
+        MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. } | MempoolAction::Market { .. }
             | MempoolAction::Door { .. }
     )
 }

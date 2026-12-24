@@ -90,7 +90,7 @@ KEYS_DIR=<dir>/keys rollout/rollout.sh committee-2    # only this one
 
 ## What machine it takes
 
-Read from the processes of the public Devnet network after six hours and 182 batches, its busiest and its idle hours together:
+Read from the processes of the public Devnet network: memory and processor time of the six hours since they were last started, and the disk that all its 182 batches had taken:
 
 | Role | Memory, at most | Processor, of one core | Disk |
 |---|---|---|---|
@@ -104,6 +104,7 @@ Read from the processes of the public Devnet network after six hours and 182 bat
 Those batches were nearly empty. A busier network costs its members and its sequencer more, and how much more is not measured: networks that run markets, agents and programs took up to 330 MB a member and 380 MB for the sequencer. A prover needs the same for an empty batch as for a full one; [what each room takes](provers.md#measure-a-machine).
 
 * All of a small network fits one machine with 4 GB of memory to spare. The more cores the prover has, the sooner a batch settles.
+* **`threads`** in a node's file is how many threads it proves and verifies on, by default as many as there are cores. A prover keeps the cores it takes until it stops. Two provers on one machine need `threads` in both files, or the first takes every core.
 * To build and to emit the files takes more than to run: the emitters use up to 12 GB each, and four run at a time unless `scripts/emit-all -j 1` says otherwise.
 * Certificates for contracts that pay for their improvement take 10 to 14 GB, and those that replace a verifier more than most machines have: [replaceable verifiers](replaceable-verifiers.md).
 

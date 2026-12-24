@@ -1571,6 +1571,12 @@ impl NodeCore {
             }),
             "final_blocks": c.finals.as_ref().map(Finals::done), "producers": c.producers_json(), "sealed": c.sealed_json(), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
+        v["profile"] = json!(c.manifest.profile);
+        if let L1ExecutionKind::L1ZkProof { room, .. } = &c.manifest.execution {
+            let name = crate::l1::room_name(room);
+            let o = l1_opening(c.manifest.bin_profile(), name);
+            v["l1_proofs"] = json!({ "room": name, "target": format!("{:?}", o.target), "log_inv_rate": o.shape.log_inv_rate });
+        }
         let more = match &self.of {
             Role::Sequencer(s) => s.status(c),
             Role::Committee(s) => s.status(),
@@ -1722,7 +1728,8 @@ fn is_key_of(room: &str, key: &[u64]) -> Result<(), String> {
     ))
 }
 
-fn l1_opening(profile: BinZkProfile, room: &str) -> Opening1 {
+/// How a proof for L1 in the room `room` is opened in a network of `profile`.
+pub(crate) fn l1_opening(profile: BinZkProfile, room: &str) -> Opening1 {
     if profile == BinZkProfile::Everyday80 { Opening1::EVERYDAY } else { Opening1::of_room(room) }
 }
 

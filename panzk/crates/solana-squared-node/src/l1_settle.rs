@@ -593,7 +593,8 @@ impl<R: L1Rpc> Settling<'_, R> {
             if all.len() == first && done.is_some() {
                 return self.no(format!("claim {n} is longer than a transaction"));
             }
-            if !self.sent_all(&[Call::new(all, HEAVY_UNITS)], false)? {
+            // Two calls that go on with one leg are the same bytes, and L1 takes two transactions that are one for one: each asks for units by its place.
+            if !self.sent_all(&[Call::new(all, HEAVY_UNITS - n as u32)], false)? {
                 // One of an earlier attempt landed after all: the next goes on from what is there.
                 let there = self.now(&at, space)?;
                 if there.as_deref().and_then(place) != done {
