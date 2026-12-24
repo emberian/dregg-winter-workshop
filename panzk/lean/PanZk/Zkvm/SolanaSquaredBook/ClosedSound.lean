@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SemVmLinks
 import PanZk.Zkvm.SolanaSquaredBook.ClosedKeys
 import PanZk.Zkvm.SolanaSquaredBook.ClosedProgramLane
 import PanZk.Zkvm.SolanaSquaredBook.ClosedPaid
@@ -35,6 +36,34 @@ open PanZk.Zkvm.SemVmState
 set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {P : Permutation} {sponge : SpongeRel} {E : Type} {cfg : Config} {be : Backend E}
+
+/-- `Keccak-p[1600, rounds]` on 25 words. -/
+def keccakPerm (rounds : Nat) : Permutation := fun a =>
+  (List.range 25).map (keccakPRounds rounds rounds fun j => if j < 25 then a.getD j 0#64 else 0#64)
+
+/-- **The sponge that a trace is checked against has a permutation**: an instance of 50 words is one of `Keccak-p[1600, rounds]`, and of no other kind
+(the relation is that of `SemVmLinkChecks.trace_sound_real`). So the hypothesis `IsPerm P sponge` of the theorems here holds of the machine that runs. -/
+theorem isPerm_real (rounds : Nat) (dom : UInt8) :
+    IsPerm (keccakPerm rounds) fun io => SemVmLinks.SpongeReal rounds dom io ∨ SemVmLinks.PermReal rounds io := by
+  intro a b ha hb h
+  have p : SemVmLinks.PermReal rounds (a ++ b) := h.resolve_left fun s => by
+    have := s.1
+    rw [List.length_append, ha, hb] at this
+    omega
+  apply List.ext_getElem (by simp [keccakPerm, hb])
+  intro i hi _
+  have hi' : i < 25 := by omega
+  have e := p.2 i hi'
+  have l : (a ++ b).getD (25 + i) 0#64 = b[i] := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), show 25 + i - a.length = i by omega, List.getElem?_eq_getElem hi]
+    rfl
+  have f : (fun j => if j < 25 then (a ++ b).getD j 0#64 else 0#64) = fun j => if j < 25 then a.getD j 0#64 else 0#64 := by
+    funext j
+    split
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega), ← List.getD_eq_getElem?_getD]
+    · rfl
+  rw [l, f] at e
+  simpa [keccakPerm] using e
 
 theorem closedStepBook_anchors_ok : checkBookAnchors closedStepBook 0 = true := by
   apply PanZk.Zkvm.SemBookLookFree.checkBookAnchors_of_noLook <;> decide +kernel
@@ -570,7 +599,7 @@ def closedStateBook : ByteArray := encodeStateBook closedStepBook stepAbi
 def closedBookDigest : List UInt8 :=
   Dsig.Emit.turboShake256List closedStateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
 
-#assert_std_axioms closedStepBook_regions closedStepBook_semantics closedStepBook_sound Shown.held shown_blocks Members.signed Members.le comb_inj path_in_tail
+#assert_std_axioms isPerm_real closedStepBook_regions closedStepBook_semantics closedStepBook_sound Shown.held shown_blocks Members.signed Members.le comb_inj path_in_tail
   several_is_not_one closed_settles
   closedBackend_orders closedBackend_keys exec_is_order closed_batch_is_orders closed_settles_on_l1 aTransfer_runs tooth_what_does_not_run tooth_no_other_claim
   tooth_tokens_that_do_not_go tooth_consent_names_its_instance tooth_more_than_there_are

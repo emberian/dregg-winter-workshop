@@ -396,7 +396,7 @@ theorem digitStep_sound {T : Tables} {w : Nat → BitVec 64} (a v d k : Nat) (hk
   rw [show w t <<< 0 = w t by simp, show w v <<< 0 = w v by simp, e1] at e2
   apply BitVec.eq_of_getLsbD_eq
   intro i hi
-  have hm := muxRow_bit (hb 0 (by decide) _ (List.mem_singleton_self _)) i hi
+  have hm := muxRow_bit (hb 0 (by decide) _ (List.mem_singleton_self _)) i
   rw [bitMask_bit d k hk w i hi, eval_word, eval_word, eval_word] at hm
   rw [hm, e2]
   cases (w d).getLsbD k <;> rfl
@@ -763,7 +763,7 @@ theorem hashSel_sound {T : Tables} {w : Nat → BitVec 64} (hv : Nat → Nat) (M
   have e : w (b + i) = if j = J then w (ob + 8 * j + i) else w (a + i) := by
     apply BitVec.eq_of_getLsbD_eq
     intro k hk
-    have hm := muxRow_bit (hb i hi _ (List.mem_singleton_self _)) k hk
+    have hm := muxRow_bit (hb i hi _ (List.mem_singleton_self _)) k
     rw [eval_word, eval_word, eval_word, eval_word, hS j hj] at hm
     rw [hm]
     by_cases h : j = J

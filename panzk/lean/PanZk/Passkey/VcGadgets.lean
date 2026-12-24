@@ -207,8 +207,8 @@ theorem bitMask_bit (o k : Nat) (hk : k < 64) (w : Nat → BitVec 64) (i : Nat) 
 /-- The row `y = if m then a else x`, bit by bit. -/
 def muxRow (m a x y : SlabLin) : SlabAndRow := ⟨m, a.xor x, y.xor x⟩
 
-theorem muxRow_bit {m a x y : SlabLin} {w : Nat → BitVec 64} (h : (muxRow m a x y).Sat w) (i : Nat)
-    (hi : i < 64) : (y.eval w).getLsbD i =
+theorem muxRow_bit {m a x y : SlabLin} {w : Nat → BitVec 64} (h : (muxRow m a x y).Sat w) (i : Nat) :
+    (y.eval w).getLsbD i =
       if (m.eval w).getLsbD i then (a.eval w).getLsbD i else (x.eval w).getLsbD i := by
   have e := congrArg (fun z => BitVec.getLsbD z i) (andRow_eq h)
   simp only [eval_xor, BitVec.getLsbD_and, BitVec.getLsbD_xor] at e
@@ -266,7 +266,7 @@ theorem stage_sound {T : Tables} {w : Nat → BitVec 64} (X : Src) (o k m : Nat)
       if (w o).getLsbD k then wbit ((shl X (2 ^ k) (p / 4)).eval w) (p % 4) i
         else wbit (X.val w (p / 4)) (p % 4) i := by
     intro i hi
-    have := muxRow_bit hr (8 * (3 - p % 4) + i) (by omega)
+    have := muxRow_bit hr (8 * (3 - p % 4) + i)
     rw [bitMask_bit o k hk w _ (by omega), eval_word, eval_src_id] at this
     exact this
   cases hbit : (w o).getLsbD k with
@@ -372,7 +372,7 @@ theorem gate_sound {T : Tables} {w : Nat → BitVec 64} (X : Src) (A : Nat → S
   have bits : ∀ i, i < 8 → wbit (w (b + p / 4)) (p % 4) i =
       if act p then wbit (X.val w (p / 4)) (p % 4) i else wbit (rep s) (p % 4) i := by
     intro i hi
-    have := muxRow_bit hr (8 * (3 - p % 4) + i) (by omega)
+    have := muxRow_bit hr (8 * (3 - p % 4) + i)
     rw [eval_word, eval_src_id, eval_const] at this
     have hm := hA p hp i hi
     unfold wbit at hm ⊢
