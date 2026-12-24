@@ -349,7 +349,7 @@ const STATE_ROWS = [
     paths: ["dreggference/lean/Dreggference/Evm/TxSegs.lean", "dreggference/lean/Dreggference/Evm/CallTree.lean"],
     commits: ["12be58d77", "8fd8c96e4", "3936133df"] },
   { id: "sol-lift", layer: "lifters", item: "sBPF lifter (path and segment templates)", state: "parked",
-    note: "On slot 482,658,242 the segment lifter lifted 99.67% of instructions and lifted and lowered 87.26%; the rest are lowering refusals (arithmetic shifts by a constant, shifts by a value, byte swaps). Nothing is proved end to end to Svm.executeTxn. Notes in svmexec under the bus directory.",
+    note: "On slot 482,658,242 the segment lifter lifts and lowers 99.49% of 7.2 million instructions, since every shift and byte swap has a lowering (678b883f8; it was 87.26% before). executeTxn_of_chain carries a plan of segment instances to Svm.executeTxn, for a transaction whose other instructions are ComputeBudget's. 934 of the slot's 1,296 runs were whole plans, 22% of its instructions. The slot's recording is not in the repository.",
     rep: "root, 2026-12-18 (strands section 5) and the root's parked list", src: "strands",
     paths: ["solana-lift/lean/SolanaLift/Path"] },
 
