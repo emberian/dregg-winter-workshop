@@ -9,7 +9,7 @@ import SolanaLift.LastProof.Steps
 input, which no step writes. `runV` runs the steps over those (`VSt`): each step needs what it reads to be known (`VSt.ok`), writes
 what it computes, forgets what it overwrites, and adds what its checks found to `VSt.facts`.
 
-`sim` (to be proved) is the bridge: where the memory represents the values (`Rep`), a run of the steps on the memory represents the
+`sim` (`SolanaLift.LastProof.Sim`) is the bridge: where the memory represents the values (`Rep`), a run of the steps on the memory represents the
 run of the values, and the facts hold. So whatever is proved of `runV` over `mainG`'s steps is a fact of every run of the program.
 -/
 
@@ -98,7 +98,8 @@ def viewMem (I : Bytes) (σ : VSt) : Bytes := fun z =>
   else if (z - adr pool).toNat < 8 then (adr σ.pool >>> (8 * (z - adr pool))).toUInt8
   else I z
 
-/-- What the queries need known: `QueriesPre` with the values for the memory. -/
+/-- What the queries need known: `QueriesPre` with the values for the memory, and the plan's bounds that keep the rows, the commitment and
+the siblings they read inside the input or the read-only data. -/
 def QueriesNeed (p : Plan) (i cap at_ final : Nat) (w : Places) (second : Option Second) (I : Bytes) (σ : VSt) : Prop :=
   let r := p.rounds[i]!
   let mine : List (Nat × Nat) := [(w.values, 24 * r.t), (w.points, 8 * r.t), (w.drawn, 8 * r.t), (w.nodes, 40 * (r.t + 1))] ++
@@ -110,7 +111,8 @@ def QueriesNeed (p : Plan) (i cap at_ final : Nat) (w : Places) (second : Option
     ∀ x ∈ mine, final + 24 * j + 24 ≤ x.1 ∨ x.1 + x.2 ≤ final + 24 * j) ∧
   input ≤ at_ ∧ input ≤ cap ∧ input ≤ σ.pool ∧ at_ + 2 ^ 40 ≤ 2 ^ 63 ∧ cap + 2 ^ 40 ≤ 2 ^ 63 ∧ σ.pool + 2 ^ 40 ≤ 2 ^ 63 ∧
   (∀ j, j ≤ 27 → (get64 I (adr (8 * j))).toNat < prime) ∧
-  (match second with | some f => f.cap + 32 * 2 ^ p.fixed.cap ≤ 0x200000000 | none => True)
+  (match second with | some f => f.cap + 32 * 2 ^ p.fixed.cap ≤ 0x200000000 | none => True) ∧
+  r.k ≤ 26 ∧ r.cap + r.m ≤ r.D ∧ (∀ f, second = some f → i = 0 ∧ p.fixed.cap + p.fixed.m ≤ r.D)
 
 /-- The rows' siblings read together from the pool, `u.1` of them for the prover's tree and `u.2` for the circuit's, and the trees accept. -/
 def MerkleAt (p : Plan) (i cap at_ : Nat) (second : Option Second) (V : Bytes) (u : Nat × Nat) : Prop :=
@@ -150,7 +152,7 @@ noncomputable def queriesVal (p : Plan) (i cap at_ final : Nat) (w : Places) (se
 noncomputable def Step.val1 (E : Env) (I : Bytes) : Step → VSt → VSt
   | .op o d a b, σ => (σ.need (Room d 24 ∧ σ.has a ∧ σ.has b ∧ (o = .mulAdd → σ.has d) ∧ (a = d ∨ SepN a d) ∧
       ((o = .add ∨ o = .sub) ∧ b = d ∨ SepN b d))).put d (o.val (σ.val d) (σ.val a) (σ.val b))
-  | .round _ deg claim cs z, σ => (σ.need (2 ≤ deg ∧ Room claim 24 ∧ σ.has claim ∧ σ.has z ∧ z ≠ claim ∧ SepN z claim ∧
+  | .round _ deg claim cs z, σ => (σ.need (2 ≤ deg ∧ 24 * deg < 2 ^ 31 ∧ Room claim 24 ∧ σ.has claim ∧ σ.has z ∧ z ≠ claim ∧ SepN z claim ∧
       ∀ j, j < deg → σ.has (cs + 24 * j) ∧ SepN (cs + 24 * j) claim ∧ (cs + 24 * j = z ∨ SepN (cs + 24 * j) z))).put claim
       (roundVal (σ.val claim) (fun j => σ.val (cs + 24 * j)) (σ.val z) deg)
   | .word d a powers, σ => (σ.need (Room d 24 ∧ input ≤ a ∧ a + 8 ≤ 2 ^ 64 ∧ ∀ j, j < 64 → σ.has (powers + 24 * j))).put d
@@ -195,7 +197,7 @@ noncomputable def Step.val (E : Env) (I : Bytes) : Step → VSt → VSt
 /-- The steps over the values. -/
 noncomputable def runV (E : Env) (I : Bytes) (steps : List Step) (σ : VSt) : VSt := steps.foldl (fun σ st => Step.val E I st σ) σ
 
-/-- **What `sim` will say**: where the memory represents the values and what was found holds, a run of the steps on the memory represents
+/-- **What `sim` says**: where the memory represents the values and what was found holds, a run of the steps on the memory represents
 the run of the values, and what they found holds, wherever every step found known what it reads. -/
 def Simulates (E : Env) (I : Bytes) : Prop :=
   ∀ (steps : List Step) (M M' : Bytes) (σ : VSt), Steps.Does E steps M M' → Rep I M σ → σ.facts → (runV E I steps σ).ok →
