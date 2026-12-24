@@ -464,7 +464,7 @@
         "dsig-v2/lean/Dsig/Verifier/WiringCDyn.lean",
         "dsig-v2/lean/Dsig/Verifier/WiringCSound.lean"
       ],
-      "models": "Every operation at the receiver's model `Dsig.Verifier.WiringCDyn.model`. The evaluator's theorems (`WiringCEval.evalAt_mle`) are at `Dsig.Verifier.WiringCSound.instModel` (the `Ops` members only, the point a free list), which `WiringCDyn.hom` relates to the receiver's. The operations' clauses, per call: `Dsig.Verifier.WiringCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.WiringSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero.",
+      "models": "Every operation at the receiver's model `Dsig.Verifier.WiringCDyn.model`. The evaluator's theorems (`WiringCEval.evalAt_mle`) are at `Dsig.Verifier.WiringCSound.instModel` (the `Ops` members only, the point a free list), which `WiringCDyn.hom` relates to the receiver's. The operations' clauses, per call: `Dsig.Verifier.WiringCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.WiringSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero. Operations that meet all of them, in both modes, at a small statement: `Dsig.Verifier.WorkedWiring`.",
       "leaves_to_rust": [
         {
           "source": "dsig-v2/lean/Dsig/Verifier/WiringC.lean",
@@ -503,7 +503,7 @@
         "dsig-v2/lean/Dsig/Verifier/WordRowsCDyn.lean",
         "dsig-v2/lean/Dsig/Verifier/WordRowsCSound.lean"
       ],
-      "models": "Every operation at the receiver's model `Dsig.Verifier.WordRowsCDyn.model`. The evaluator's theorems are at `Dsig.Verifier.WordRowsCSound.instModel`. `strideSum`'s model is itself a compiled definition: `WiringC.strideSum` at `WiringCSound.instModel` of the point, which the Rust runs as the compiled `sw_stride_sum` on the same evaluation. The operations' clauses, per call: `Dsig.Verifier.WordRowsCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.WordRowsSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero.",
+      "models": "Every operation at the receiver's model `Dsig.Verifier.WordRowsCDyn.model`. The evaluator's theorems are at `Dsig.Verifier.WordRowsCSound.instModel`. `strideSum`'s model is itself a compiled definition: `WiringC.strideSum` at `WiringCSound.instModel` of the point, which the Rust runs as the compiled `sw_stride_sum` on the same evaluation. The operations' clauses, per call: `Dsig.Verifier.WordRowsCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.WordRowsSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero. Operations that meet all of them, in both modes, at a small statement: `Dsig.Verifier.WorkedWordRows`.",
       "leaves_to_rust": [
         {
           "source": "dsig-v2/lean/Dsig/Verifier/WordRowsC.lean",
@@ -537,7 +537,7 @@
         "dsig-v2/lean/Dsig/Verifier/ClaimBatchCDyn.lean",
         "dsig-v2/lean/Dsig/Verifier/ClaimBatchCSound.lean"
       ],
-      "models": "Every operation at the receiver's model `Dsig.Verifier.ClaimBatchCDyn.model`. The weight's theorems (`batchWeight_eq_weightAt'`) are at `Dsig.Verifier.ClaimBatchCSound.instModel`, which `ClaimBatchCDyn.hom` relates to the receiver's. The operations' clauses, per call: `Dsig.Verifier.ClaimBatchCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.ClaimBatchSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero.",
+      "models": "Every operation at the receiver's model `Dsig.Verifier.ClaimBatchCDyn.model`. The weight's theorems (`batchWeight_eq_weightAt'`) are at `Dsig.Verifier.ClaimBatchCSound.instModel`, which `ClaimBatchCDyn.hom` relates to the receiver's. The operations' clauses, per call: `Dsig.Verifier.ClaimBatchCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.ClaimBatchSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero. Operations that meet all of them, in both modes, at a small statement: `Dsig.Verifier.WorkedClaimBatch`.",
       "leaves_to_rust": [
         {
           "source": "dsig-v2/lean/Dsig/Verifier/ClaimBatchC.lean",
@@ -572,7 +572,7 @@
       "model_files": [
         "dsig-v2/lean/Dsig/Verifier/IntMulCSound.lean"
       ],
-      "models": "One instance, `Dsig.Verifier.IntMulCSound.model`, for every operation. The operations' clauses, per call: `Dsig.Verifier.IntMulCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.IntMulSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero.",
+      "models": "One instance, `Dsig.Verifier.IntMulCSound.model`, for every operation. The operations' clauses, per call: `Dsig.Verifier.IntMulCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.IntMulSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero. Operations that meet all of them, in both modes, at a small statement: `Dsig.Verifier.WorkedIntMul`.",
       "leaves_to_rust": [
         {
           "source": "dsig-v2/crates/dsig-slab/src/intmul_lean.rs",
@@ -608,7 +608,7 @@
       "model_files": [
         "dsig-v2/lean/Dsig/Verifier/ArxCSound.lean"
       ],
-      "models": "One instance, `Dsig.Verifier.ArxCSound.model`, for every operation (`ArxCModel.wordsOps` reads the statement's words only, for `wordsOk`). The operations' clauses, per call: `Dsig.Verifier.ArxCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.ArxSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero.",
+      "models": "One instance, `Dsig.Verifier.ArxCSound.model`, for every operation (`ArxCModel.wordsOps` reads the statement's words only, for `wordsOk`). The operations' clauses, per call: `Dsig.Verifier.ArxCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.ArxSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero. Operations that meet all of them, in both modes, at a small statement: `Dsig.Verifier.WorkedArx`.",
       "leaves_to_rust": [
         {
           "source": "dsig-v2/lean/Dsig/Verifier/ArxC.lean",
