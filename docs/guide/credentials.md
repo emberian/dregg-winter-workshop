@@ -53,7 +53,7 @@ ML-DSA-65 is available elsewhere as a key of an account: a quorum of devices und
 
 **A day at a door is one scope.** All the trades that one credential makes in a day come with one tag. The note stays hidden, and whoever sees the admissions sees which trades are one person's (`door_scope`).
 
-**Everybody who makes a batch checks who came in.** A claim, a vote and a trade behind the pool's door are actions of the ledger. Each producer, each member of the committee and each node that makes the batch again checks the presentation, the tag and the note's innocence, and a batch that let somebody in whom the policy does not gets no certificate. So a credential acts once in a scope, whichever node it goes to. The digest of the used tags, the votes and the issuer's list is in the state of one account of the ledger, beside the directory of names. Solana's own check does not speak of admissions: it takes the committee's word, as it does for names.
+**Everybody who makes a batch checks who came in.** A claim, a vote and a trade behind the pool's door are actions of the ledger. Each producer, each member of the committee and each node that makes the batch again checks the presentation, the tag and the note's innocence, and a batch that let somebody in whom the policy does not gets no certificate. So a credential acts once in a scope, whichever node it goes to (`CredentialLedger.tag_once_in_history`). The digest of the used tags, the votes and the issuer's list is in the state of one account of the ledger, beside the directory of names. Solana's own check does not speak of admissions: it takes the committee's word, as it does for names.
 
 ## Run a network with credentials
 

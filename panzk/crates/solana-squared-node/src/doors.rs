@@ -4,14 +4,14 @@
 //!
 //! **Who checks.** A claim, a vote and an admission to the gated pool are actions of a batch, and whoever makes the batch again checks each of them by this state: every producer,
 //! every member of the committee and every node that follows. A batch that let somebody in whom the policy does not let in has another header than theirs, and gets no certificate.
-//! So a credential acts once in a scope whichever node it goes to (Lean `CredentialGate.Book`, `sybil_bound_by_enrolled_humans`). L1's proof does not speak of admissions: it says what
+//! So a credential acts once in a scope whichever node it goes to, though the book of a day that is over is forgotten (Lean `CredentialLedger.tag_once_in_history`, `day_sybil_bound`). L1's proof does not speak of admissions: it says what
 //! [`crate::names`] says of the directory.
 //!
 //! **Where the root is.** The digest of all of it ([`Doors::digest`]) is in the state of the directory's account, beside the names and the studio, so a state that somebody hands on
 //! is checked against the ledger. Of the clean set only the places that are not clean are in it: the notes are the shielded account's.
 //!
 //! **The issuer** speaks by a [`Word`], which it signs and anybody may bring: more leaves of its list, those it has revoked, or the list of a new era, and the places of notes that it
-//! holds bad. After a revocation no list from before it counts, so whoever has a proof by one makes it again.
+//! holds bad. After a revocation no list from before it counts, so whoever has a proof by one makes it again (`CredentialLedger.revoked_stays_out`).
 //!
 //! **The gated pool** takes a swap only with an admission. A spend without one is let through where it is no trade, and the notes it makes are not clean; nor are the change of a
 //! payment out of a note, and any other note that comes without somebody having said that it is clean ([`Doors::notes`]).

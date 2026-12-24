@@ -354,6 +354,7 @@ import PanZk.Authmesh.UniformBlindVcSlabEmit
 import PanZk.Pool.Pool5PayWordSlabEmit
 import PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit
 import PanZk.Zkvm.CredentialGate
+import PanZk.Zkvm.CredentialLedger
 import PanZk.Keccak.Keccak256Slab
 import PanZk.Keccak.KeccakCall
 import PanZk.Pool.Pool5JoinSplitEvmSlabEmit
