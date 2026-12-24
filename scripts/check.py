@@ -1593,9 +1593,11 @@ def feed_once():
         return subprocess.run(["git", *a], cwd=root, capture_output=True, **kw)
     git("fetch", "-q", "origin", "main")
     tip = git("rev-parse", "refs/remotes/origin/main", text=True).stdout.strip()
-    has = on("second", "_head", capture_output=True, text=True, timeout=60).stdout.strip()
+    # What enters that system may say something of its own before the answer, and in UTF-16.
+    has = re.search(r"\b([0-9a-f]{40}|none)\s*$", on("second", "_head", capture_output=True, text=True, errors="replace", timeout=60).stdout)
     if not has:
         return "does not answer"
+    has = has[1]
     FED.mkdir(parents=True, exist_ok=True)
     known = json.loads((FED / "files.json").read_text()) if (FED / "files.json").exists() and has != "none" else {}
     emitted = subprocess.run([*SSH, f"cat {I.ROOTS['hbox']}/loop/emitted.json"], capture_output=True, text=True).stdout
@@ -1620,13 +1622,21 @@ def feed_once():
     if not send_:
         return ""
     p = subprocess.Popen([*HOSTS["second"][:-1], f"{HOSTS['second'][-1]} _feed"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    with tarfile.open(fileobj=p.stdin, mode="w|") as t:
-        for f, k in send_:
-            t.add(f, arcname=k)
-    p.stdin.close()
-    out = p.stdout.read().decode()
-    if p.wait() or "fed" not in out:
-        return "not taken: " + out[-200:]
+    # Whatever goes wrong here, the connection ends: the far side holds its store's lock while it reads. On 2026-12-24 a file that vanished under
+    # its feet left one open, and for an hour every later feed waited behind it, while that machine answered from a tree of 04:38.
+    late = threading.Timer(1200, p.kill)
+    late.start()
+    try:
+        with tarfile.open(fileobj=p.stdin, mode="w|") as t:
+            for f, k in send_:
+                t.add(f, arcname=k)
+        p.stdin.close()
+        out = p.stdout.read().decode()
+        if p.wait() or "fed" not in out:
+            return "not taken: " + out[-200:]
+    finally:
+        late.cancel()
+        p.kill()
     (FED / "files.json").write_text(json.dumps(now))
     return f"{out.strip()}, {len(send_)} files"
 
