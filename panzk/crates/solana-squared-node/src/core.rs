@@ -22,8 +22,8 @@
 //! * Actions are answered when their batch is sequenced, with a [`PreconfReceipt`](crate::wire::PreconfReceipt); one that the ledger
 //!   refuses with an error, and the ledger is as it was. A faucet's payment, a swap and a shielded exit are answered when the batch is
 //!   certified, with the desk's JSON: `{lamports, tokens}`, `{paid, commitment}`, `{lamports}`.
-//! * The [`StepChain`](panzk_zkvm::solana_squared::evidence::StepChain) of a private child has the account's key here as its `id` and the
-//!   manifest's profile ([`crate::book::Env::child_of`]).
+//! * The [`StepChain`](panzk_zkvm::solana_squared::evidence::StepChain) of a private child has the manifest's profile, and its `id` is of this instance and the
+//!   account's address here ([`child_id`](panzk_zkvm::solana_squared::evidence::child_id), [`crate::book::Env::child_of`]). The account's key names the child's code alone.
 
 mod bodies;
 mod committee;

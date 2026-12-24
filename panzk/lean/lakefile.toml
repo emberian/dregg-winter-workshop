@@ -197,6 +197,12 @@ root = "ZkLeanVaultFloorEmit"
 name = "zolean-genesis-emit"
 root = "ZoleanGenesisEmit"
 
+# What the verifier machine of a cell computes, for the Rust machine to reproduce (crates/panzk-zkvm/artifacts/agile_kat.txt):
+# `lake exe agile-kat-emit OUTDIR`.
+[[lean_exe]]
+name = "agile-kat-emit"
+root = "AgileKatEmit"
+
 # The statements about a cell's verifier, PanZk.ZkLean.AgileVerifier (crates/panzk-zkvm/artifacts):
 # `lake exe zklean-agile-emit OUTDIR`.
 [[lean_exe]]
