@@ -9,6 +9,11 @@ statement, funded leaf, historical root, destination, ETH liability
 and nullifier pair. A snapshot restored the state before each branch.
 The recipient is paid once in any one history.
 
+Both gas figures are of openings at Plonky3's own estimate of 104 bits, with challenges in a field of
+192 bits. By our accounting no query count brings either to Everyday80 in that field
+([parameters](hyperparameters.md)); a field of 256 bits would, at an estimated 13 to 17 million gas for
+ExitP.
+
 [Local receipts](pool5-exit-funded.json) · [Anvil test](../../dreggference/web/scripts/p3-exit-private-fund.mjs)
 · [Wallet control](../../dreggference/web/scripts/p3-exit-private-control.mjs)
 · [528-round layout](pool5-exit-private.md)

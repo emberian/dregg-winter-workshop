@@ -178,7 +178,7 @@ assumption).
   (S03): gas follows queries (~52K gas a first-tree query, ~61K a final-tree query), so a low rate is
   the right objective on the EVM. First-fold width matters: 64-symbol rows cost the fold module
   2.03M against 1.02M at 32 symbols. **keep**.
-- **Query counts 23 + 17, grinding 15/13** (deployed ExitP): meets Plonky3's 104-bit estimate; under
+- **Query counts 23 + 17, grinding 15/13** (ExitP as it is built, on a local chain only): meets Plonky3's 104-bit estimate; under
   Everyday80 the query terms need 42 + 28 (exit_pcs 5.53M gas, exact formula). **keep** the counts'
   rule; see the field.
 - **Challenge field 192 bits** (Poly192). Every round's gap term is `186.4 - vars - 2R` bits; worst
