@@ -32,7 +32,6 @@ use dsig_keccak_gkr::{BatchCommitProof, GkrError, Variant, prove_committed_with,
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use dsig_slab::zk::ZkSlabOpening;
 
 use crate::leanxmss;
 use crate::wiring::{self, Call, Seg, WiringError, WiringProof};
@@ -1135,31 +1134,9 @@ pub struct AnonymousQuorumProof {
 }
 
 impl AnonymousQuorumProof {
+    /// Bytes of the proof on the wire.
     pub fn byte_len(&self) -> usize {
-        if !self.proof.mul_proofs.is_empty() || !self.proof.shout_proofs.is_empty() {
-            return self.to_bytes().len();
-        }
-        const W: usize = 8;
-        let hidden_framed = |inner_len: usize, added_bytes: usize| -> usize {
-            let pad = (W - (inner_len % W)) % W;
-            W + inner_len + pad + W + added_bytes
-        };
-        let and_p = self.proof.and_proof.inner();
-        let outer_w = and_p.outer.first().map_or(0, Vec::len);
-        let and_inner_len = 2 * W
-            + and_p.outer.len() * outer_w * BIN_EXT_BYTES
-            + 3 * BIN_EXT_BYTES
-            + W
-            + and_p.inner.len() * 2 * BIN_EXT_BYTES
-            + BIN_EXT_BYTES;
-        let and_wire = hidden_framed(and_inner_len, self.proof.and_proof.added_bytes());
-        let wiring_wire = hidden_framed(self.proof.wiring_proof.inner().wire_len(), self.proof.wiring_proof.added_bytes());
-        let opening_wire = match &self.proof.opening {
-            ZkSlabOpening::Uniform(o) => {
-                W + W + BIN_DIGEST_BYTES + W + o.batch.byte_len() + bin_pcs_wire_len(&o.pcs)
-            }
-        };
-        W + and_wire + W + W + wiring_wire + W + opening_wire
+        self.to_bytes().len()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -1615,9 +1592,8 @@ mod tests {
         assert!(QromBatchSigAggregator::verify_jorts_qrom128(&stmt, &bad_proof).is_err());
     }
 
-    #[test]
-    fn anonymous_quorum_zku1_subset_hiding_indistinguishability_and_negative_teeth() {
-        // Real 128-member pure-TurboSHAKE256 committee (`H_comm = 7`, general `(t=4, N=128)` quorum)!
+    /// A committee of 128 whose members all signed one message, and the statement that 4 of them did.
+    fn quorum_of_128() -> (AnonymousQuorumStatement, CommitteeRegistry, Vec<JortsSignature>) {
         let msg = turboshake_hash32(&[b"anonymous-quorum-block-header-2026"]);
         let (reg, sigs) = mk_committee_and_sigs(128, &msg, 0xCAFE);
         let stmt = AnonymousQuorumStatement {
@@ -1628,21 +1604,53 @@ mod tests {
             threshold_t: 4,
             committee_n: 128,
         };
+        (stmt, reg, sigs)
+    }
 
-        let mk_subset = |indices: &[usize]| -> Vec<AnonymousQuorumWitnessEntry> {
-            indices
-                .iter()
-                .map(|&idx| {
-                    let mp = reg.member_proof(idx).unwrap();
-                    AnonymousQuorumWitnessEntry {
-                        signer_idx: mp.signer_idx,
-                        public_key: mp.public_key,
-                        committee_path: mp.path,
-                        signature: sigs[idx].clone(),
-                    }
-                })
-                .collect()
-        };
+    fn quorum_entries(reg: &CommitteeRegistry, sigs: &[JortsSignature], indices: &[usize]) -> Vec<AnonymousQuorumWitnessEntry> {
+        indices
+            .iter()
+            .map(|&idx| {
+                let mp = reg.member_proof(idx).unwrap();
+                AnonymousQuorumWitnessEntry {
+                    signer_idx: mp.signer_idx,
+                    public_key: mp.public_key,
+                    committee_path: mp.path,
+                    signature: sigs[idx].clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the pinned circuit refuses this witness at one of its rows.
+    fn refused_at_a_row(circuit: &LoadedSlabCircuit, pub_io: &[u64], w: &[u64]) -> bool {
+        matches!(circuit.check_witness(pub_io, w), Err(SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::AndRow(_)) }))
+    }
+
+    /// Every single-word change of signer 0's own words is caught (index, key, randomizer, digits, masks, chain values, paths,
+    /// selections); its last two words belong to the ascending-order block. Each word takes a check of the whole circuit, so
+    /// they are checked side by side.
+    #[test]
+    fn no_word_of_a_signer_in_an_anonymous_quorum_can_be_another() {
+        let (stmt, reg, sigs) = quorum_of_128();
+        let circuit = anonymous_quorum_circuit(4).unwrap();
+        let pub_io = anonymous_quorum_pub_io(&stmt).unwrap();
+        let honest = fill_anonymous_quorum_witness(&stmt, &quorum_entries(&reg, &sigs, &[0, 17, 63, 127])).unwrap();
+        circuit.check_witness(&pub_io, &honest).expect("honest witness satisfies the pinned circuit");
+        let caught = dsig_field::par::map_range(QUORUM_SIGNER_WORDS, 1, |k| {
+            let mut bad = honest.clone();
+            bad[QUORUM_GLUE_BASE + k] ^= 1;
+            refused_at_a_row(&circuit, &pub_io, &bad)
+        });
+        let missed: Vec<usize> = caught.iter().enumerate().filter(|c| !c.1).map(|c| c.0).collect();
+        assert!(missed.is_empty(), "flipping signer words {missed:?} violates no row");
+    }
+
+    #[test]
+    fn anonymous_quorum_zku1_subset_hiding_indistinguishability_and_negative_teeth() {
+        // Real 128-member pure-TurboSHAKE256 committee (`H_comm = 7`, general `(t=4, N=128)` quorum)!
+        let (stmt, reg, sigs) = quorum_of_128();
+        let mk_subset = |indices: &[usize]| quorum_entries(&reg, &sigs, indices);
 
         // TWO COMPLETELY DISJOINT 4-of-128 SIGNER SUBSETS prove the EXACT SAME `AnonymousQuorumStatement`!
         let subset_a = mk_subset(&[0, 17, 63, 127]);
@@ -1708,7 +1716,7 @@ mod tests {
         let pub_io = anonymous_quorum_pub_io(&stmt).unwrap();
         let honest = fill_anonymous_quorum_witness(&stmt, &subset_a).unwrap();
         circuit.check_witness(&pub_io, &honest).expect("honest witness satisfies the pinned circuit");
-        let rejects = |w: &[u64]| matches!(circuit.check_witness(&pub_io, w), Err(SlabCircuitError::Unsatisfied { at: Some(dsig_slab::slab_circuit::Location::AndRow(_)) }));
+        let rejects = |w: &[u64]| refused_at_a_row(&circuit, &pub_io, w);
         let slot = |r: usize| QUORUM_GLUE_BASE + r * QUORUM_SIGNER_WORDS;
         let arena_words = QUORUM_PERMS_PER_SIGNER * QUORUM_PERM_WORDS;
         let arena = |r: usize| slot(4) + r * arena_words;
@@ -1726,14 +1734,7 @@ mod tests {
         swapped[arena(1)..arena(2)].copy_from_slice(&a2);
         swapped[arena(2)..arena(3)].copy_from_slice(&a1);
         assert!(rejects(&swapped), "ascending-order block must reject unsorted signers");
-        //    c. Every single-word change of signer 0's own words is caught (index, key, randomizer,
-        //       digits, masks, chain values, paths, selections); its last two words belong to the
-        //       ascending-order block and are covered by (a) and (b).
-        for k in 0..QUORUM_SIGNER_WORDS {
-            let mut bad = honest.clone();
-            bad[slot(0) + k] ^= 1;
-            assert!(rejects(&bad), "flipping signer word {k} must violate a row");
-        }
+        //    c. No word of a signer can be another: `no_word_of_a_signer_in_an_anonymous_quorum_can_be_another`.
         //    d. A permutation state word and the constant word.
         let mut bad = honest.clone();
         bad[arena(3) + 7 * QUORUM_PERM_WORDS + 40] ^= 1 << 17;
@@ -1771,11 +1772,6 @@ mod tests {
         let mut bad_root = stmt;
         bad_root.committee_root[0] ^= 1;
         assert!(QromBatchSigAggregator::verify_anonymous_quorum_zku1(&bad_root, &proof_a).is_err());
-        assert_eq!(
-            proof_a.byte_len(),
-            proof_a.to_bytes().len(),
-            "arithmetic AnonymousQuorumProof::byte_len must match wire length"
-        );
     }
 
     #[test]
