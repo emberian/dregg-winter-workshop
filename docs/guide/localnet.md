@@ -21,6 +21,8 @@ cd dregg-winter-workshop
 scripts/emit-all --for solana-squared-node panzk/solana-squared-l1
 ```
 
+The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took two hours and twenty minutes for it, on eight threads of a laptop processor (Ryzen AI 9 HX 370, 83 GB of memory) that other builds were using, and 14 minutes more for the node. The clone then had 31 GB. One of the jobs may take 12 GB of memory by itself, and four run at a time: `-j 1` runs one. Later runs write only what changed.
+
 `--for` finds the jobs from the crate's own sources. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
 
 ## Start it
