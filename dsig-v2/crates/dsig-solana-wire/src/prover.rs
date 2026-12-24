@@ -806,15 +806,6 @@ fn pow_template(state: &[u8], domain: &[u8; 4]) -> ([u64; 25], usize, u64) {
     (base, k, dom_u32)
 }
 
-#[inline(always)]
-fn pow_template_ok(base: &[u64; 25], k: usize, dom_u32: u64, nonce: u64, pow_bits: u32) -> bool {
-    let mut st = *base;
-    st[k] = dom_u32 | (nonce << 32);
-    st[k + 1] = (nonce >> 32) | (0x01u64 << 32);
-    dsig_field::keccak::keccak_f(&mut st);
-    st[0].trailing_zeros() >= pow_bits
-}
-
 /// The least nonce that gives `pow_bits` zeros, so a proof is a function of `(witness, entropy)`.
 fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
     if pow_bits == 0 {
@@ -824,7 +815,18 @@ fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
     const RUN: u64 = 1 << 12;
     const RUNS: u64 = 64;
     let (base, k, dom_u32) = pow_template(state, domain);
-    let find = |from: u64| (from..from + RUN).find(|&nonce| pow_template_ok(&base, k, dom_u32, nonce, pow_bits));
+    let find = |from: u64| {
+        (from..from + RUN).step_by(HASHES).find_map(|from| {
+            let mut states: [[u64; 25]; HASHES] = core::array::from_fn(|i| {
+                let (nonce, mut st) = (from + i as u64, base);
+                st[k] = dom_u32 | (nonce << 32);
+                st[k + 1] = (nonce >> 32) | (0x01u64 << 32);
+                st
+            });
+            dsig_field::keccak::keccak_f_batch(&mut states);
+            states.iter().position(|st| st[0].trailing_zeros() >= pow_bits).map(|i| from + i as u64)
+        })
+    };
     (0u64..)
         .step_by((RUN * RUNS) as usize)
         .find_map(|from| {
@@ -847,6 +849,12 @@ fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
 
 /// Check `GF(2)`-span of `{eq(vars, x)}_{x < 2^k}` equals `F` (`192` bits for `Ext3`, `320` for `Ext5`).
 fn eq_spans_ext<F: SlabExt>(vars: &[F]) -> bool {
+    // Those with zeros past the first few variables are the table of these, all times one factor. Where that is not zero and these span the
+    // field, which some hundreds of random elements do, so does the whole.
+    let few = F::BITS.next_power_of_two().trailing_zeros() as usize + 1;
+    if few < vars.len() && vars[few..].iter().all(|&v| v != F::ONE) && eq_spans_ext(&vars[..few]) {
+        return true;
+    }
     let n = 1usize << vars.len();
     let mut eq = vec![F::ZERO; n];
     fill_eq_table_f(vars, &mut eq);
@@ -1709,8 +1717,8 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     zk_lambda: P::F,
 ) -> (Vec<P::F>, P::F, P::F) {
     let h = HostKeccak256;
-    /// Rows of which the terms' products are held at once.
-    const RUN: usize = 1 << 12;
+    /// Rows of a task that makes their terms' products.
+    const ROWS: usize = 1 << 8;
     let half_words = 1usize << wv_total;
     let mut eq_r_j = [P::F::ZERO; 64];
     fill_eq_table_f(r_j, &mut eq_r_j);
@@ -1908,13 +1916,12 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     }
     drop(id_coeff);
 
-    // The products of the terms a run of rows at a time, in parallel; their sums in order.
-    for first in (0..coeffs.len()).step_by(RUN) {
-        let added = par::map_range(RUN.min(coeffs.len() - first), JOB / 8, |i| {
-            terms(first + i).filter(|&(k, ..)| k != 0).map(|(k, w, coeff)| (w, coeff * sb_vals[k])).collect::<Vec<_>>()
-        });
-        added.into_iter().flatten().for_each(|(w, x)| w_tbl[w] ^= x);
-    }
+    // The products of the terms, in tasks of some rows; their sums in order.
+    let added = par::map_range(coeffs.len().div_ceil(ROWS), 1, |run| {
+        let rows = run * ROWS..(run * ROWS + ROWS).min(coeffs.len());
+        rows.flat_map(terms).filter(|&(k, ..)| k != 0).map(|(k, w, coeff)| (w, coeff * sb_vals[k])).collect::<Vec<_>>()
+    });
+    added.into_iter().flatten().for_each(|(w, x)| w_tbl[w] ^= x);
 
     // Blinding half (`b = 1`).
     let blind_scale = scale_blind * sb_id;

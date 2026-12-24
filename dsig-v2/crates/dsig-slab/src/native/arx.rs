@@ -483,8 +483,9 @@ impl<'a> Program<'a> {
                 }
             });
             laid.clear();
-            // By op of the run, the row among `laid` that its value is an inner product of.
+            // By op of the run, the row among `laid` that its value is an inner product of; by row, which of the two values is read.
             let mut moved: Vec<Option<usize>> = vec![None; run.len()];
+            let mut read: Vec<[bool; 2]> = Vec::new();
             for (i, op) in run.iter().enumerate() {
                 let (o, h) = (from + i, hs[i]);
                 let r = n + o;
@@ -555,7 +556,8 @@ impl<'a> Program<'a> {
                     _ => {}
                 }
                 if moves {
-                    moved[i] = Some(laid.len() / w);
+                    moved[i] = Some(read.len());
+                    read.push(self.reads[r].values);
                     match &row {
                         Some(row) => laid.extend_from_slice(row),
                         None => laid.resize(laid.len() + w, ZERO),
@@ -565,7 +567,10 @@ impl<'a> Program<'a> {
             }
             let of_laid: Vec<[BinExt; 2]> = par::map_range(laid.len() / w, 32, |i| {
                 let row = &laid[w * i..w * (i + 1)];
-                if row.iter().all(|&x| x == ZERO) { [ZERO; 2] } else { dot2_shared_lhs(row, &base[0], &base[1]) }
+                match read[i] {
+                    [true, true] => dot2_shared_lhs(row, &base[0], &base[1]),
+                    one => [0, 1].map(|j| if one[j] { dot(row, &base[j]) } else { ZERO }),
+                }
             });
             // The constraints, and the registers' values: of the bits where they moved, else of its parts.
             for (i, op) in run.iter().enumerate() {

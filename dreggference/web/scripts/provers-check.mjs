@@ -2,14 +2,14 @@
 // The page's provers as it runs them (`src/prover.worker.ts`, `src/studio.ts`), with all that the browser has and without: a spend of a note, and the picture of a piece.
 // The proofs are one, whatever made them, and the page's own thread is free while they are made.
 //   npm run build:wasm && webgpu-prover/build.sh
-//   NODE_PATH=~/tools/playwright/node_modules node scripts/provers-check.mjs [--rounds=3] [--slow=4]
-// The installed Chrome has the machine's GPU. `--slow` makes its processor that many times slower.
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/provers-check.mjs [--rounds=3]
+// The installed Chrome has the machine's GPU.
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { createServer } from "vite";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
-const arg = (name, or) => Number(process.argv.find(a => a.startsWith(`--${name}=`))?.split("=")[1] ?? or), rounds = arg("rounds", 3), slow = arg("slow", 1);
+const arg = (name, or) => Number(process.argv.find(a => a.startsWith(`--${name}=`))?.split("=")[1] ?? or), rounds = arg("rounds", 3);
 const root = new URL("..", import.meta.url).pathname;
 const site = await createServer({ root, configFile: root + "vite.config.ts", logLevel: "error", server: { port: 0, strictPort: false, hmr: false } });
 await site.listen();
@@ -21,7 +21,6 @@ async function page(browser, apart) {
   p.on("pageerror", e => console.error(String(e)));
   await p.route(at + "/empty", r => r.fulfill({ headers, contentType: "text/html", body: "<!doctype html>" }));
   await p.goto(at + "/empty");
-  if (slow > 1) await (await p.context().newCDPSession(p)).send("Emulation.setCPUThrottlingRate", { rate: slow });
   return p;
 }
 const within = (p, jobs) => p.evaluate(async ([rounds, jobs]) => {
@@ -69,6 +68,6 @@ try {
       assert.equal(p.digest, seen.get(name) ?? p.digest, `${name}: the same proof`);
       seen.set(name, p.digest);
     }
-    if (apart) console.log(`${"".padEnd(20)} (${cores} cores${slow > 1 ? `, each ${slow} times slower` : ""})`);
+    if (apart) console.log(`${"".padEnd(20)} (${cores} cores)`);
   }
 } finally { await all.close(); await noGpu.close(); await site.close(); }

@@ -67,6 +67,24 @@ mod bushel_host {
     pub use dsig_field::keccak::digest50_framed as digest50;
 }
 
+/// `panzk_zkvm::checked`, by which a node checks a proof once for as long as it runs. An instance of this module makes one answer and is gone, so it remembers nothing.
+mod checked {
+    use dsig_binfield::{BinZkProfile, Destination};
+    use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, verify_slab_circuit};
+
+    type Check = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+    pub fn key(_: &str, _: &[&[u8]]) {}
+
+    pub fn once(_: (), check: impl FnOnce() -> Result<(), String>, _later: impl FnOnce() -> Check) -> Result<(), String> {
+        check()
+    }
+
+    pub fn slab(circuit: &LoadedSlabCircuit, public: &[u64], binding: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
+        verify_slab_circuit(circuit, public, binding, profile, Destination::Offchain, proof).map_err(|e| format!("{e:?}"))
+    }
+}
+
 use credentials::{
     Admission, Credential, CredentialPolicy, GatedSpend, HeldCheck, HeldNotes, Innocence, Presentation, Presenting, Sets, admission_for_spend, context, door, door_scope,
     no_grants, present, trees,
