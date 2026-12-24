@@ -139,6 +139,7 @@ looks = 200         # reads of one address in ten seconds
 actions = 20        # actions of one address in ten minutes
 all_actions = 60    # actions of everybody in a minute
 solana = 40         # calls of Solana's RPC of one address in ten seconds
+solana_day = 5000   # and in a day, of the 100,000 that the faucet's process makes for all
 faucet = 3          # faucet requests of one address in a day
 keys = 6            # keys for private look-ups of names of one address in ten minutes
 all_keys = 12       # and of everybody in a minute

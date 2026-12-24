@@ -96,8 +96,9 @@ together have 60 actions a minute. The faucet pays 50 accounts a day.
 **What the faucet's process also does.** It has L1 pay out every lamport that a batch pays, as soon as that has settled, so whoever withdraws may close the page. An exit costs it 5,000 lamports,
 which is what the exit cost its owner, and it adds nothing to an exit: Solana opens an address with 329,600 lamports or more, and an exit of less to an address with nothing at it stays in the vault until something is
 there. The wallet refuses to make one. When it starts it looks back over 64 batches. Accounts and calls it leaves alone: landing an account costs its rent.
-And it makes a wallet's calls of Solana (`POST /node/solana`) by the operator's provider, for `api.devnet.solana.com` refuses everybody at times. Nine methods and no others, 40 calls in ten seconds for one address and
-100,000 a day for all, and at most 64 KB of an account. Wallets ask the public server first. So a stranger can use up the day's calls, and then has the public server like everybody else.
+And it makes a wallet's calls of Solana (`POST /node/solana`) by the operator's provider, for `api.devnet.solana.com` refuses everybody at times. Nine methods and no others, 40 calls in ten seconds and
+5,000 a day for one address, 100,000 a day for all, and at most 64 KB of an account. Wallets ask the public server first. So it takes twenty addresses to use up the day's calls, and then everybody has the public server alone.
+The calls go out with the key that the faucet's unit names. Give that unit a key file of its own (`HELIUS_API_KEY_FILE`), or strangers' calls count against the plan that settlement uses.
 
 **What strangers can make the operator pay**, in a day at most, by the numbers of this network:
 

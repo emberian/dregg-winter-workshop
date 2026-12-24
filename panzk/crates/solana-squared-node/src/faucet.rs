@@ -54,7 +54,7 @@ const CALLS: [&str; 9] = [
     "getAccountInfo", "getBalance", "getLatestBlockhash", "getMinimumBalanceForRentExemption", "getSignatureStatuses", "getSignaturesForAddress", "getTransaction",
     "sendTransaction", "simulateTransaction",
 ];
-const CALLS_A_DAY: u32 = 100_000;
+pub(crate) const CALLS_A_DAY: u32 = 100_000;
 /// The most of an account's data that one call brings: more than any account that crosses to a vault has. Solana's have up to ten megabytes, and whoever asks names the account.
 const MOST_DATA: u64 = 64 << 10;
 /// The largest request: a transaction of 4,096 bytes in base 64, with its call.
@@ -308,6 +308,9 @@ impl Faucet {
                 return json!({ "error": { "code": 429, "message": "this network has asked Solana all it may today" } });
             }
             c.1 += 1;
+            if c.1 == CALLS_A_DAY / 2 {
+                eprintln!("wallets have asked for half of the {CALLS_A_DAY} calls of Solana that a day has");
+            }
         }
         match self.l1.rpc.call(method, params) {
             Ok(v) => json!({ "jsonrpc": "2.0", "id": 1, "result": v }),

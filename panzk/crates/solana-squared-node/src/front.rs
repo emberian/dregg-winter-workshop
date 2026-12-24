@@ -94,8 +94,10 @@ pub struct Limits {
     /// Actions of one address in ten minutes, and of all in a minute.
     pub actions: u32,
     pub all_actions: u32,
-    /// Calls of Solana's RPC of one address in ten seconds.
+    /// Calls of Solana's RPC of one address in ten seconds, and in a day: all addresses share what the faucet's process makes in one
+    /// ([`crate::faucet`]), so one of them gets a twentieth of it.
     pub solana: u32,
+    pub solana_day: u32,
     /// Faucet payments one address is let ask for in a day.
     pub faucet: u32,
     /// Keys for private look-ups of names that one address may leave in ten minutes, and all in a minute; and queries under them, each of which reads a whole table.
@@ -110,7 +112,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { looks: 200, actions: 20, all_actions: 60, solana: 40, faucet: 3, keys: 6, all_keys: 12, queries: 120, all_queries: 240, sockets: 4, all_sockets: 500 }
+        Limits { looks: 200, actions: 20, all_actions: 60, solana: 40, solana_day: 5_000, faucet: 3, keys: 6, all_keys: 12, queries: 120, all_queries: 240, sockets: 4, all_sockets: 500 }
     }
 }
 
@@ -221,6 +223,7 @@ impl Bucket {
 enum What {
     Look,
     Solana,
+    SolanaDay,
     Act,
     Faucet,
     Key,
@@ -231,7 +234,7 @@ const SPAN: fn(What) -> Duration = |w| match w {
     What::Look => Duration::from_secs(10),
     What::Solana => Duration::from_secs(10),
     What::Act | What::Key | What::Query => Duration::from_secs(600),
-    What::Faucet => Duration::from_secs(86_400),
+    What::Faucet | What::SolanaDay => Duration::from_secs(86_400),
 };
 
 #[derive(Default)]
@@ -255,22 +258,25 @@ impl Known {
         let (most, no) = match what {
             What::Look => (l.looks, "you ask too often: wait some seconds"),
             What::Solana => (l.solana, "you ask Solana too often: wait some seconds"),
+            What::SolanaDay => (l.solana_day, "you have asked Solana all that one address may in a day here"),
             What::Act => (l.actions, "too many actions from your address: wait some minutes"),
             What::Query => (l.queries, "too many look-ups from your address: wait some minutes"),
             What::Key => (l.keys, "too many keys for private look-ups from your address: wait some minutes"),
             What::Faucet => (l.faucet, "too many requests to the faucet from your address: come back tomorrow"),
         };
         let mut all = match what {
-            What::Look | What::Solana => None,
+            What::Look | What::Solana | What::SolanaDay => None,
             What::Key => Some((&mut self.all_keys, l.all_keys)),
             What::Query => Some((&mut self.all_queries, l.all_queries)),
             What::Act | What::Faucet => Some((&mut self.all, l.all_actions)),
         };
         let network = network_of(who).filter(|_| all.is_some()).map(|n| ((n, true, what), most.saturating_mul(NETWORK), "too many from the network that your address is in: wait some minutes"));
-        let of = [Some(((who, false, what), most, no)), network];
+        let day = (what == What::Solana).then_some(((who, false, What::SolanaDay), l.solana_day, "you have asked Solana all that one address may in a day here"));
+        let days = network_of(who).filter(|_| day.is_some()).map(|n| ((n, true, What::SolanaDay), l.solana_day.saturating_mul(NETWORK), "the network that your address is in has asked Solana all that it may in a day here"));
+        let of = [Some(((who, false, what), most, no)), network, day, days];
         // Nothing is taken anywhere unless there is one everywhere.
         for (key, most, no) in of.iter().flatten() {
-            if !self.each.entry(*key).or_insert(Bucket { left: f64::from(*most), at: now }).has(*most, SPAN(what), now) {
+            if !self.each.entry(*key).or_insert(Bucket { left: f64::from(*most), at: now }).has(*most, SPAN(key.2), now) {
                 return Err(no);
             }
         }
@@ -558,8 +564,12 @@ impl Front {
 impl Site {
     fn file(&self, path: &str, asked: &HeaderMap) -> Reply {
         let Some(f) = self.files.get(if path == "/" { "/index.html" } else { path }) else {
-            let mut r = Response::new(Full::new(Bytes::from_static(b"Not found.\n")));
+            // The app takes whoever asks for a part of the site by its path there, or says that there is no such page. A file that is not here is only that.
+            let page = self.files.get("/index.html").filter(|_| path.rsplit('/').next().is_some_and(|last| !last.contains('.')));
+            let mut r = Response::new(Full::new(page.map_or(Bytes::from_static(b"Not found.\n"), |p| p.body.clone())));
             *r.status_mut() = StatusCode::NOT_FOUND;
+            r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(page.map_or("text/plain; charset=utf-8", |p| p.mime)));
+            r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             return guarded(r);
         };
         let packed = f.br.as_ref().filter(|_| takes_brotli(asked));
@@ -848,6 +858,21 @@ mod tests {
         assert!(k.admit(&l, ip(1), What::Act, now + Duration::from_secs(302)).is_err());
     }
 
+    /// One address that asks as fast as it may is done long before the day's calls of all are, and the others go on.
+    #[test]
+    fn one_address_has_a_share_of_the_days_calls_of_solana() {
+        let (l, begun, mut k) = (Limits::default(), Instant::now(), Known::default());
+        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+        let made = (0..86_400 / 10).map(|t| begun + Duration::from_secs(10 * t)).map(|now| (0..l.solana).filter(|_| k.admit(&l, ip(1), What::Solana, now).is_ok()).count()).sum::<usize>();
+        assert!((l.solana_day as usize..=2 * l.solana_day as usize).contains(&made), "{made}");
+        assert!(made * 10 <= crate::faucet::CALLS_A_DAY as usize);
+        k.admit(&l, ip(2), What::Solana, begun + Duration::from_secs(86_400)).unwrap();
+        // Nor does somebody with a /48 have a share for each /64 of it.
+        let six = |sub: u16| known_as(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, sub, 0, 0, 0, 1)));
+        let few = Limits { solana_day: 2, ..l };
+        assert_eq!((0..100).filter(|s| k.admit(&few, six(*s), What::Solana, begun).is_ok()).count(), 2 * NETWORK as usize);
+    }
+
     #[test]
     fn who_asks_is_a_proxys_word_only_where_it_is_ours() {
         let (proxy, stranger) = (IpAddr::from([100, 64, 0, 3]), IpAddr::from([8, 8, 8, 8]));
@@ -876,6 +901,12 @@ mod tests {
         names.sort_unstable();
         assert_eq!(names, ["/assets/a.wasm", "/index.html"]);
         assert_eq!(s["/assets/a.wasm"].mime, "application/wasm");
+        // A part of the site by its path is the app, which says where it is or that there is none. A file that is not here is not.
+        let here = Site { files: s, networks: vec![] };
+        for (path, mime) in [("/explorer", "text/html; charset=utf-8"), ("/ledger/12", "text/html; charset=utf-8"), ("/assets/b.wasm", "text/plain; charset=utf-8"), ("/robots.txt", "text/plain; charset=utf-8")] {
+            let r = here.file(path, &HeaderMap::new());
+            assert_eq!((r.status(), r.headers()[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::NOT_FOUND, mime), "{path}");
+        }
     }
 
     #[tokio::test]
