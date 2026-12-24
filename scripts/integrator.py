@@ -71,7 +71,7 @@ PART = 20                                            # gates of one executable i
 MEM_CHARGE = 1000 if FORGE else 48
 SLICE = "dwwinteg.slice"
 FORGE_LEAVE_GB = 8                                   # what stays free on forge, a shared machine with public services, whatever runs here
-BATCH_S = 480                                        # a batch that has tested for so long gives way to the newest commit
+BATCH_S = 480                                        # a batch that has tested for so long, and as long as it was built, gives way to the newest commit
 BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that has not run
@@ -251,6 +251,7 @@ def available_gb():
 STARTING, STARTED = threading.Lock(), []     # (when, GB, scope) of the steps that run on forge
 AHEAD = {}                   # scope -> since when a build or a request waits for memory on forge: nothing else begins there for so long
 AHEAD_S = 90                 # but no longer than this, for other tenants may hold what it waits for
+SMALL_GB = 2                 # and nothing that takes no more than this waits for them: on 2026-12-24 a dozen requests in a row held a batch to ten gates in six minutes
 GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
 
 
@@ -319,7 +320,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
                 STARTED[:] = [x for x in STARTED if time.time() - x[0] < 30]
                 avail, want = available_gb() - sum(gb for _, gb, _ in STARTED), FORGE_LEAVE_GB + own + more
                 asked = who in ("batch", "requests")
-                if avail >= want and (asked or not ahead()):
+                if avail >= want and (asked or own <= SMALL_GB or not ahead()):
                     STARTED.append((time.time(), own, unit))
                     AHEAD.pop(unit, None)
                     break
@@ -1387,7 +1388,8 @@ def likely(gs):
 
 def in_turn(work, one, workers, fits):
     """one((n, w)) for each w of `work`, by so many threads, each taking the first that fits now: a large one waiting for its memory does not
-    hold what is small behind it. After twelve have passed the first one, it is next, whatever fits. With nothing running it need not fit."""
+    hold what is small behind it. On hbox, after twelve have passed the first one, it is next, whatever fits. Not on forge, where a large one has room
+    only when no build runs, and all stood still for it: there the small ones come to their end first. With nothing running it need not fit."""
     todo, pick, running, passed = list(enumerate(work)), threading.Lock(), [0], [0]
 
     def worker():
@@ -1395,7 +1397,7 @@ def in_turn(work, one, workers, fits):
             with pick:
                 if not todo:
                     return
-                k = next((k for k, (_, w) in enumerate(todo[:1] if passed[0] >= 12 else todo) if fits(w)), None if running[0] else 0)
+                k = next((k for k, (_, w) in enumerate(todo[:1] if passed[0] >= 12 and not FORGE else todo) if fits(w)), None if running[0] else 0)
                 if k is not None:
                     item = todo.pop(k)
                     passed[0] = passed[0] + 1 if k else 0
@@ -1421,7 +1423,7 @@ def room_for(gs):
     gb = min(MEM_SUM, likely(gs) // 1024 + 1)
     if FORGE:
         with STARTING:
-            if ahead():
+            if gb > SMALL_GB and ahead():
                 return False
             if available_gb() - sum(x for at, x, _ in STARTED if time.time() - at < 30) < FORGE_LEAVE_GB + min(6, gb):
                 return False
@@ -1876,19 +1878,24 @@ def batch(c, wide=None, asked=False, alone=False):
     parts = [gs[n::-(-len(gs) // PART)] for gs in together.values() for n in range(-(-len(gs) // PART))]
     work = sorted(parts + alone, key=turn)
     left, dropped, view, begun = [len(light)], [0], View(bid) if light else None, [time.time()]
+    most = max(BATCH_S, t["build"])
+
+    def over():
+        """The newest commit is waiting, or a new version of this loop: what is left leads the next batch."""
+        return FORGE and not asked and time.time() - begun[0] > most and (S["head"] != c or NEXT.exists())
 
     def one(i_gs):
         i, gs = i_gs
         got = {}
-        if FORGE and not asked and time.time() - begun[0] > BATCH_S and (S["head"] != c or NEXT.exists()):
-            with LOCK:                       # the newest commit is waiting; these lead its batch
+        if over():
+            with LOCK:
                 left[0] -= len(gs)
                 dropped[0] += len(gs)
             return
         if len(gs) > 1:
             got = run_shared(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "tests", view)
         for n, g in enumerate(gs):
-            if FORGE and not asked and g["id"] not in got and time.time() - begun[0] > BATCH_S and (S["head"] != c or NEXT.exists()):
+            if g["id"] not in got and over():
                 with LOCK:                   # one by one takes minutes; the newest commit's batch goes first
                     left[0] -= 1
                     dropped[0] += 1
@@ -1921,7 +1928,7 @@ def batch(c, wide=None, asked=False, alone=False):
         doing("tests", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
         try:
             # When its time is up, one() leaves what it is given to the next batch: that needs no memory.
-            in_turn(work, one, LIGHT_JOBS, lambda gs: FORGE and time.time() - begun[0] > BATCH_S and (S["head"] != c or NEXT.exists()) or room_for(gs))
+            in_turn(work, one, LIGHT_JOBS, lambda gs: over() or room_for(gs))
         finally:
             view and view.drop()
         t["tests"] = time.time() - t0 - sum(t.values())
@@ -2373,9 +2380,9 @@ def run():
 # ---------------------------------------------------------------------------------------------
 HOME = Path(os.path.expanduser("~"))
 ST = HOME / ".dww-xbus/integrator"
-ME = "opus-integration-cycle-2"
+ME = "opus-integration-cycle-3"
 STILL_S = 3600                                       # without a finished batch while main moves: said on the bus, once in as long
-NAMES = ("integrator", ME, "opus-integration-cycle", "opus-batch-integrator")      # what lanes write to
+NAMES = ("integrator", ME, "opus-integration-cycle-2", "opus-integration-cycle", "opus-batch-integrator")      # what lanes write to
 
 
 def ssh(host, cmd, inp=None, timeout=120):
