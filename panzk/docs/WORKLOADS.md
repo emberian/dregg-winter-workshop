@@ -435,6 +435,17 @@ definition unfolded, and a certificate of the Lean book cites the declaration.
 | `pairTheory.WF_LEX` | 36,487 | 43,519 / 90,251 | 15 | 6 | 132 |
 | `sumTheory.SUM_EQUIV` | 39,859 | 41,203 / 73,688 | 20 | 2 | 146 |
 
+Each was proved, verified and taken to Lean on 2026-12-24 at `abfafff9c`, one at a time with eight threads on a Ryzen AI 9 HX PRO 370
+that other builds were using, so the times are loose. Hiding proofs, Standard128 under the Qrom128 target. The peak is of the whole test.
+
+| Theorem | Activations | Execute and prove | Decode and verify | Certificate | Peak memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `IMP_ANTISYM_AX` | 27,539 | 4.7 s | 37 ms | 634,544 B | 3.1 GB |
+| `OPTREL_eq` | 156,470 | 43 s | 55 ms | 799,904 B | 12.2 GB |
+| `transitive_LEX` | 374,050 | 209 s | 58 ms | 864,480 B | 18.4 GB |
+| `WF_LEX` | 627,970 | 237 s | 64 ms | 934,120 B | 24.9 GB |
+| `SUM_EQUIV` | 584,804 | 187 s | 39 ms | 932,776 B | 24.2 GB |
+
 The book takes up to 2^24 memo rows and 2^20 arena rows or steps.
 
 ## Checking a Lean kernel proof term

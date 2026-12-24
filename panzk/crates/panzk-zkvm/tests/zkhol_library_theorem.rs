@@ -445,25 +445,25 @@ fn imp_antisym_ax_from_the_base() {
 }
 
 #[test]
-#[ignore = "several gigabytes: run it by name"]
+#[ignore = "13 GB: run it by name"]
 fn optrel_eq_from_the_base() {
     prove_and_cross("optionTheory.OPTREL_eq", "option", optrel_eq);
 }
 
 #[test]
-#[ignore = "several gigabytes: run it by name"]
+#[ignore = "25 GB: run it by name"]
 fn sum_equiv_from_the_base() {
     prove_and_cross("sumTheory.SUM_EQUIV", "sum", sum_equiv);
 }
 
 #[test]
-#[ignore = "several gigabytes: run it by name"]
+#[ignore = "19 GB: run it by name"]
 fn transitive_lex_from_the_base() {
     prove_and_cross("pairTheory.transitive_LEX", "pair", transitive_lex);
 }
 
 #[test]
-#[ignore = "several gigabytes: run it by name"]
+#[ignore = "25 GB: run it by name"]
 fn wf_lex_from_the_base() {
     prove_and_cross("pairTheory.WF_LEX", "pair", wf_lex);
 }
