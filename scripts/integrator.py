@@ -123,7 +123,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "findings": None, "unbuilt": [], "large": {}, "home": [], "sent": [], "sums": {}}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "findings": None, "unbuilt": [], "large": {}, "home": [], "sent": [], "sums": {}, "then": []}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -1922,7 +1922,8 @@ def whole(pick):
 
 
 def batch_loop():
-    last, tested, then, first = S["batches"][-1]["commit"] if S["batches"] else None, None, [], True
+    last, tested, first = S["batches"][-1]["commit"] if S["batches"] else None, None, True
+    then = S["then"]                                 # what follows the last batch, over a restart too: three restarts in a row once cost the standalone workspaces their turn
     while True:
         try:
             if NEXT.exists():                        # a new version takes over once the tests of the last batch have ended
@@ -2006,7 +2007,7 @@ def batch_loop():
             first = True
             if batch(pick):
                 last = pick
-                then = ["checks", "alone", "features"] if FORGE else []
+                then[:] = ["checks", "alone", "features"] if FORGE else []
         except Exception:
             log("batch: " + traceback.format_exc()[-2500:])
             doing("batch", "failed; see runner.log")
