@@ -488,6 +488,8 @@ import PanZk.Zkvm.PartitionMarket
 import PanZk.Zkvm.PartitionSplit
 import PanZk.Zkvm.PartitionHall
 import PanZk.Zkvm.MarketPortfolio
+import PanZk.Zkvm.DispatchPlan
+import PanZk.Zkvm.DispatchShares
+import PanZk.Zkvm.DispatchCircuit
 import PanZk.Zkvm.ShieldedDispatch
-import PanZk.Zkvm.DispatchCredit
 import PanZk.Zkvm.BasketStores

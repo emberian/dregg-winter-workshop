@@ -36,7 +36,7 @@ What the promotion changed:
 | `circuit`, `witness`, `seal` | `DarkCoord.R1csGadgets`, `R1csBuilder` | through `tape_loader` | no |
 | `committee` | `DarkCoord.CollabProverPrivacy` | model | no |
 | `cuckoo_module_ble` | `Crypto.CuckooModuleBleRbe`: `cuckoo_ble_ind_cpa_security_bound`, `hiding_lnp_ble_escrow_grief_free_sound` | model | sdk naming, protocol lab |
-| `dark_dispatch` | `DarkCoord.DispatchLocalSound.localInst_sound`, `DispatchBalance.balanceInst_sound` | welded through `tape_loader` | example |
+| `dark_dispatch` | `ShieldedDispatch.planCircuit_sound`, `sumCircuit_sound`, `accepted_dispatch` | Lean's circuits, by shape | `solana_squared::shielded_dispatch` |
 | `dark_fba` | `DarkCoord.FbaSound.batchTape_sound`, `FbaBatchSound.batchR_sound`, `DarkFbaSound.checkDarkFbaCert_sound` | welded through `tape_loader` | `dark_batch`, router |
 | `gate_slot` | none of its own (`GuardedWallet.release_sound` is about the same schedule leaf with one key) | none | sdk naming |
 | `gr128_flow_fba` | `Crypto.GaloisRingRlweFba`: `verifiable_partial_shift_detection_sound` | model | no |

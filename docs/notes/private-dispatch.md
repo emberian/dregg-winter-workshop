@@ -50,9 +50,9 @@ Here is a real benefit of pooling demand before assignment. At D=8 all available
 
 ## Dark dispatch with a decision still open
 
-The [workshop provider](../../dsig-v2/crates/dsig-dark-coord/src/dark_dispatch.rs#L446) certifies a legal three-period trajectory and a Bellman lower bound against [public prices, demand and tolerance](../../dsig-v2/crates/dsig-dark-coord/src/dark_dispatch.rs#L150). [Local](../../dsig-v2/lean/Dsig/DarkCoord/DispatchLocal.lean) and [aggregate](../../dsig-v2/lean/Dsig/DarkCoord/DispatchBalance.lean) checks link the provider commitments. The aggregate checks a cost gap via private slack. The tolerance is an economic quantity, not a privacy budget. A feasible dispatch can have a [strictly positive duality gap](../../dsig-v2/lean/Dsig/DarkCoord/DarkMechanismAndOpt.lean#L1549). Keep a cost-improvement test off the owner's recovery path.
+The [workshop provider](../../dsig-v2/crates/dsig-dark-coord/src/dark_dispatch.rs) certifies a legal plan over any number of periods and buses, and a Bellman lower bound at public prices. Any `t` of `N` custodians then show, piece by piece, that all plans together serve the public demand and how far they are from their bounds ([theorem](../../panzk/lean/PanZk/Zkvm/ShieldedDispatch.lean)). That distance is public and at most the ask's tolerance, which is an economic quantity, not a privacy budget. A feasible dispatch can have a [strictly positive duality gap](../../dsig-v2/lean/Dsig/DarkCoord/DarkMechanismAndOpt.lean#L1549). Keep a cost-improvement test off the owner's recovery path.
 
-There is a difference between finding a plan after seeing demand and making a promise now. Use the existing [plant step](../../dsig-v2/crates/dsig-dark-coord/src/dark_dispatch.rs#L92) on one bus. Both plants start at zero, are always available, minimum 1 when on, ramp up 2. A has capacity 4 and ramp down 1. B has capacity 2 and ramp down 2. Demand starts at 2.
+There is a difference between finding a plan after seeing demand and making a promise now. Use the existing [plant step](../../dsig-v2/crates/dsig-dark-coord/src/dark_dispatch.rs) on one bus. Both plants start at zero, are always available, minimum 1 when on, ramp up 2. A has capacity 4 and ramp down 1. B has capacity 2 and ramp down 2. Demand starts at 2.
 
 | Possible full demand | Feasible first outputs (A,B) |
 |---|---|

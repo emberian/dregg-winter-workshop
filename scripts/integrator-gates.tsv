@@ -613,6 +613,7 @@ market-evidence	panzk-zkvm	lib	-	solana_squared::market_evidence::	light	-	--noc
 market-evidence	panzk-zkvm	test:partial_slot_zk	-	markets_come_to_what_solana_and_their_ledger_say	light	-	--exact --nocapture
 portfolio	panzk-zkvm	lib	-	solana_squared::portfolio::	light	-	-
 shielded-dispatch	panzk-zkvm	lib	-	solana_squared::shielded_dispatch::	light	-	--nocapture
+shielded-dispatch	dsig-dark-coord	lib	-	dark_dispatch::	light	-	-
 whir-receiver	dsig-whir	lib	-	lean_arena::tests	light	-	-
 child-ledgers	solana-squared-node	lib	-	child_tests:: layers::swaps::	light	-	--nocapture
 child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow	--nocapture

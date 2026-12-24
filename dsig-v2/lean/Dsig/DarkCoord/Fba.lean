@@ -1,4 +1,5 @@
-import Dsig.DarkCoord.DispatchBalance
+import Dsig.DarkCoord.R1csCircuit
+import Dsig.DarkCoord.R1csSealed
 import Dsig.DarkCoord.R1csPlace
 
 /-! # `Dsig.DarkCoord.Fba` — the dark batch auction's relation as three templates
@@ -39,7 +40,6 @@ namespace Dsig.DarkCoord.Fba
 open Dsig.Piop
 open Dsig.DarkCoord
 open Dsig.DarkCoord.R1csBuilder
-open Dsig.DarkCoord.Dispatch (paramWires saltPairs)
 open Dsig.Emit
 
 set_option autoImplicit false

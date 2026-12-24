@@ -79,8 +79,6 @@ premise never established	Dsig.Curves.HashCircuit.Accepts
 premise never established	Dsig.Curves.P256.GroupLaw
 premise never established	Dsig.Curves.Secp256k1.GroupLaw
 premise never established	Dsig.DarkCoord.DarkFbaSound.FeasibleRat
-premise never established	Dsig.DarkCoord.Dispatch.BalanceStmt.WF
-premise never established	Dsig.DarkCoord.Dispatch.LocalStmt.WF
 premise never established	Dsig.DarkCoord.Fba.BatchSpec
 premise never established	Dsig.DarkCoord.Fba.FbaStmt.Canon
 premise never established	Dsig.DarkCoord.Fba.OrderStmt.Canon

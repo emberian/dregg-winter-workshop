@@ -114,9 +114,7 @@ import Dsig.DarkCoord.R1csPlace
 import Dsig.DarkCoord.Fba
 import Dsig.DarkCoord.FbaSound
 import Dsig.DarkCoord.FbaBatchSound
-import Dsig.DarkCoord.DispatchBalance
-import Dsig.DarkCoord.DispatchLocal
-import Dsig.DarkCoord.DispatchLocalSound
+import Dsig.DarkCoord.R1csSealed
 import Dsig.DarkCoord.CircuitsEmit
 import Dsig.Crypto.HalfDimRingSwitch
 import Dsig.Crypto.BeltLatch

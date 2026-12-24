@@ -1,11 +1,12 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Pool.SwapClearSlabEmit
-import PanZk.Zkvm.DispatchCredit
+import PanZk.Zkvm.DispatchCircuit
 import PanZk.Zkvm.PartitionSplit
 
 /-! `private-defi-emit clear N OUT.slbc OUT.kept`: `PanZk.Pool.SwapClear.clearKey N`, and for each of its words the word of
 `clearCircuit N` it is (`u32`, little-endian).
-`private-defi-emit credit OUT.slbc`: `PanZk.Zkvm.SolanaSquared.DispatchCredit.creditCircuit`.
+`private-defi-emit dispatch DIR`: `PanZk.Zkvm.SolanaSquared.ShieldedDispatch.planCircuit` and `sumCircuit` of each of `planShapes` and `sumShapes`,
+`DIR/dispatch_plan_TxB_P.slbc` and `DIR/dispatch_sum_CxM.slbc`.
 `private-defi-emit split DIR`: `PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.splitCircuit` of each of its `sizes`, `DIR/split_N.slbc`. -/
 
 def emit (name out : String) (c : Dsig.Compiler.SlabCircuit.SlabCircuit) : IO UInt32 := do
@@ -21,9 +22,16 @@ def main (args : List String) : IO UInt32 := do
     let some (key, kept) := PanZk.Pool.SwapClear.clearKey n | throw (IO.userError "the clearing's linear words do not eliminate")
     IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
     emit s!"swap-clear {n}" out key
-  | ["credit", out] => emit "dispatch-credit" out PanZk.Zkvm.SolanaSquared.DispatchCredit.creditCircuit
+  | ["dispatch", dir] =>
+    for (s, p) in PanZk.Zkvm.SolanaSquared.ShieldedDispatch.planShapes do
+      let name := s!"dispatch_plan_{s.T}x{s.B}_{p}"
+      let _ ← emit name s!"{dir}/{name}.slbc" (PanZk.Zkvm.SolanaSquared.ShieldedDispatch.planCircuit s p)
+    for (c, m) in PanZk.Zkvm.SolanaSquared.ShieldedDispatch.sumShapes do
+      let name := s!"dispatch_sum_{c}x{m}"
+      let _ ← emit name s!"{dir}/{name}.slbc" (PanZk.Zkvm.SolanaSquared.ShieldedDispatch.sumCircuit c m)
+    return 0
   | ["split", dir] =>
     for n in PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.sizes do
       let _ ← emit s!"split {n}" s!"{dir}/split_{n}.slbc" (PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.splitCircuit n)
     return 0
-  | _ => throw (IO.userError "usage: private-defi-emit clear N OUT KEPT | credit OUT | split DIR")
+  | _ => throw (IO.userError "usage: private-defi-emit clear N OUT KEPT | dispatch DIR | split DIR")

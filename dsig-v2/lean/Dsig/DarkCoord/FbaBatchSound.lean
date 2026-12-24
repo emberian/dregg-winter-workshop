@@ -38,8 +38,6 @@ open Dsig.Piop
 open Dsig.DarkCoord
 open Dsig.DarkCoord.R1csBuilder
 open Dsig.Emit
-open Dsig.DarkCoord.Dispatch (paramWires saltPairs saltPairsNat saltPairs_map allocBases_length
-  saltPairs_length paramWires_at)
 
 set_option autoImplicit false
 

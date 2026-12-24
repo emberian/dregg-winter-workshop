@@ -1,35 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Cells where providers meet a demand together and tell nobody their plants (Lean `PanZk.Zkvm.ShieldedDispatch`, `DispatchCredit`).
+//! Cells where providers meet a demand together and tell nobody their plants (Lean `PanZk.Zkvm.ShieldedDispatch`, `DispatchShares`, `DispatchCircuit`).
 //!
-//! Somebody asks for energy, or for hours of machines, on two buses over three periods, and pays in what it is worth at the highest price it
+//! Somebody asks for energy, or for hours of machines, on so many buses over so many periods, and pays in what it is worth at the highest price it
 //! would take ([`CellKey`]). A leg of the cell's account is one [`Move`]:
 //!
 //! * [`Move::Enroll`]: a provider comes in with a sealed plant and a credential of the cell's issuer, once. Who it is stays its own;
 //! * [`Move::Clear`]: prices; of each provider, a proof that its plan is one its plant can run, with a bound on what the plant could cost at the
-//!   prices; and one proof, made by three custodians on shares, that the plans serve the demand and cost no more than `epsilon` over the bounds;
-//! * [`Move::Collect`]: a provider makes a shielded note of its credit. The proof says that the note is worth the provider's own plan at the
-//!   prices, and neither the plan nor the amount;
+//!   prices, and that a shielded note of its own is worth the plan at the prices; and of each piece of the plans, a proof by one custodian of its sum. The sums
+//!   serve the demand, and the plans cost no more than `epsilon` over the bounds. The leg makes all the notes;
 //! * [`Move::Exit`]: a note's lamports to an address above;
 //! * [`Move::Refund`]: what the asker did not spend, or all of it when nobody cleared the cell before its deadline. Anybody makes this leg: it pays
 //!   the asker.
 //!
 //! So the demand is served to the unit at less than `epsilon` over the least cost, nobody would rather have run otherwise at the prices, and the
-//! credits add up to what the demand is worth (Lean `accepted_dispatch`, `credit_is_the_plans`).
+//! notes add up to what the demand is worth (Lean `accepted_dispatch`, `Dispatched.conserves`).
 //!
-//! **Whom to trust for what**, and what is seen, is [`LEAKAGE`]. The receiver's checks need nobody. The custodians are trusted for privacy: two of
-//! them together learn the plans. One of them can stop a clearing, and then the ask goes back.
+//! **Whom to trust for what**, and what is seen, is [`LEAKAGE`]. The receiver's checks need nobody. The cell's key says how many custodians there are and how many
+//! of them are enough, any `threshold` of any `seats` ([`Committee`]). They are trusted for privacy: `threshold` of them together learn the plans, and fewer see the same
+//! whatever the plans are (Lean `fewer_see_nothing`). They cannot stop a clearing for which `threshold` of them do their part, by silence or by wrong sums
+//! (`any_t_custodians_clear`). A provider can: one that enrolled and then sends no certificate, or no pieces, leaves the cell without a clearing, and the ask goes back.
 //!
 //! What the issuer revoked since the word that an enrolment carries is not checked here: a cell is of one era of its issuer.
 
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree};
-use dsig_binfield::{BinZkProfile, Destination};
-use dsig_dark_coord::dark_dispatch::{self, AggregateProof, DispatchPacket, LocalCertificate};
-use dsig_field::rng::XofRng;
-use dsig_slab::blinded_port::{digest50_pub_words, turboshake12_commit_trace};
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
+use dsig_binfield::BinZkProfile;
+use dsig_dark_coord::dark_dispatch::{self, Balance, MAX_DEMAND, MAX_PRICE, PlanCertificate, circuits_digest, room};
+pub use dsig_dark_coord::dark_dispatch::{Committee, Shape};
 use dsig_solana_wire::ledger_run::Crossing;
 
 use super::credentials::{Admission, ScopedActionBook, Standing, Venue, claim, scope_id};
@@ -42,42 +41,39 @@ use super::{Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 use crate::uniform_blind_vc::IssuerEraHeartbeat;
 
-/// What is seen of a cell, by the template of `degg-research/docs/PRIVACY_MODES.md` §5. Against two of its three custodians a cell is *shielded*, not
-/// dark.
-pub const LEAKAGE: [(&str, &str); 16] = [
+/// What is seen of a cell, by the template of `degg-research/docs/PRIVACY_MODES.md` §5. Against as many of its custodians as clear it a cell is *shielded*, not dark.
+pub const LEAKAGE: [(&str, &str); 17] = [
     ("Market identity", "public"),
     ("Batch cadence", "public"),
     ("Participant count", "exact"),
-    ("Arrival timing", "exact, of an enrolment and of a collection"),
+    ("Arrival timing", "exact, of an enrolment"),
     ("Order side", "public: everybody sells"),
-    ("Limit", "hidden: the plant, its limits and its costs are sealed; two custodians together learn a plan, its cost and its bound"),
-    ("Quantity", "hidden, but for what the demand says of them all; two custodians together learn it"),
+    ("Limit", "hidden: the plant, its steps and its costs are sealed; as many custodians as clear the cell learn a plan, and how far it is from its bound"),
+    ("Quantity", "hidden, but for what the demand says of them all; as many custodians as clear the cell learn it"),
     ("Cancellation", "none"),
     ("Clearing price", "public, of each period and bus"),
     ("Aggregate volume", "public, of each period and bus"),
+    ("Aggregate gap", "public: how far all plans together are from their bounds, at most `epsilon`"),
     ("Individual fill", "recipient-only"),
     ("Account identity", "credentialed: one tag a credential a cell; the issuer can compute it"),
     ("Position", "recipient-only"),
-    ("Settlement graph", "shielded: which place collected is seen, and how much is not; what a note is spent for above is seen, and which note is not"),
+    ("Settlement graph", "shielded: which note is of which provider is seen, and its amount is not; what a note is spent for above is seen, and which note is not"),
     ("Failure", "public type"),
     ("Regulatory access", "none"),
 ];
 
-/// Providers a cell takes.
-pub const MAX_PROVIDERS: usize = 256;
-
-/// Periods, and buses in each.
-pub type Demand = [[u32; 2]; 3];
-pub type Prices = [[i16; 2]; 3];
-
 /// What a cell is under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CellKey {
-    pub demand: Demand,
+    pub shape: Shape,
+    /// How many custodians there are, and how many of them are enough.
+    pub committee: Committee,
+    /// Of each bus in the first period, then of each in the next.
+    pub demand: Vec<u16>,
     /// Lamports over the least cost that a clearing may be.
     pub epsilon: u32,
     /// The highest price a unit may have.
-    pub cap: i16,
+    pub cap: u16,
     pub policy: Venue,
     /// The issuer's era.
     pub era: u64,
@@ -92,26 +88,37 @@ pub struct CellKey {
 }
 
 /// The demand at `prices` (Lean `revenue`).
-pub fn revenue(demand: &Demand, prices: &Prices) -> i64 {
-    demand.iter().flatten().zip(prices.iter().flatten()).map(|(d, p)| i64::from(*d) * i64::from(*p)).sum()
+pub fn revenue(demand: &[u16], prices: &[u16]) -> i64 {
+    demand.iter().zip(prices).map(|(d, p)| i64::from(*d) * i64::from(*p)).sum()
 }
 
 impl CellKey {
     pub fn digest(&self) -> Digest {
-        let demand: Vec<u8> = self.demand.iter().flatten().flat_map(|d| d.to_le_bytes()).collect();
+        let demand: Vec<u8> = self.demand.iter().flat_map(|d| d.to_le_bytes()).collect();
         let asker: Vec<u8> = self.asker.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let n = [self.epsilon.into(), self.cap as u64, self.era, self.freezes, self.deadline, self.epoch_slots].map(u64::to_le_bytes).concat();
-        let circuits = [&spend_circuit().digest50()[..], credit_circuit().digest50()].concat();
-        digest50(b"solana-squared.vk.dispatch/v1", &[&circuits, &demand, &n, &asker, &self.policy.digest()])
+        let sizes = [self.shape.periods, self.shape.buses, self.committee.threshold.into(), self.committee.seats.into()].map(u64::from);
+        let n = [self.epsilon.into(), self.cap.into(), self.era, self.freezes, self.deadline, self.epoch_slots];
+        let n: Vec<u8> = sizes.into_iter().chain(n).flat_map(u64::to_le_bytes).collect();
+        // A shape that has no circuits is not sound.
+        let circuits = [&spend_circuit().digest50()[..], &circuits_digest(self.shape, self.committee).unwrap_or([0; 50])].concat();
+        digest50(b"solana-squared.vk.dispatch/v2", &[&circuits, &demand, &n, &asker, &self.policy.digest()])
     }
 
     pub fn sound(&self) -> bool {
-        self.cap > 0 && self.budget() > 0 && self.freezes < self.deadline && self.epoch_slots != 0 && self.policy.policy.association.is_none()
+        self.committee.sound()
+            && circuits_digest(self.shape, self.committee).is_some()
+            && self.demand.len() == self.shape.cells()
+            && self.demand.iter().all(|d| *d < MAX_DEMAND)
+            && (1..=MAX_PRICE).contains(&self.cap)
+            && self.budget() > 0
+            && self.freezes < self.deadline
+            && self.epoch_slots != 0
+            && self.policy.policy.association.is_none()
     }
 
     /// What the asker pays in (Lean `Cell.budget`).
     pub fn budget(&self) -> i64 {
-        revenue(&self.demand, &[[self.cap; 2]; 3])
+        revenue(&self.demand, &vec![self.cap; self.demand.len()])
     }
 
     fn epoch(&self, slot: u64) -> u64 {
@@ -119,8 +126,8 @@ impl CellKey {
     }
 
     /// The dispatch that `prices` clear, in the cell at `scope`.
-    pub fn market(&self, scope: &Hash, prices: Prices) -> dark_dispatch::Market {
-        dark_dispatch::Market { epoch: epoch_of(scope), prices, demand: self.demand, epsilon: self.epsilon }
+    pub fn market(&self, scope: &Hash, prices: Vec<u16>) -> dark_dispatch::Market {
+        dark_dispatch::Market { shape: self.shape, epoch: epoch_of(scope), prices, demand: self.demand.clone(), epsilon: self.epsilon, asset: note_asset(NATIVE) }
     }
 }
 
@@ -145,8 +152,8 @@ pub enum Phase {
     /// The ask is not paid in.
     Unpaid,
     Open,
-    /// The prices, each provider's port until it has collected, and what goes back to the asker.
-    Cleared { prices: Prices, ports: Vec<Option<Digest>>, back: i64 },
+    /// The providers have their notes, and this goes back to the asker.
+    Cleared { back: i64 },
     /// It was not answered, and went back.
     Dead,
 }
@@ -170,19 +177,15 @@ impl State {
             Phase::Unpaid => vec![0],
             Phase::Open => vec![1],
             Phase::Dead => vec![2],
-            Phase::Cleared { prices, ports, back } => {
-                let prices = prices.iter().flatten().flat_map(|p| p.to_le_bytes());
-                let ports = ports.iter().flat_map(|p| std::iter::once(p.is_some() as u8).chain(p.unwrap_or([0; 50])));
-                std::iter::once(3).chain(prices).chain(back.to_le_bytes()).chain(ports).collect()
-            }
+            Phase::Cleared { back } => std::iter::once(3).chain(back.to_le_bytes()).collect(),
         };
-        wide(&short(&digest50(b"solana-squared.dispatch/v1", &[&view, &self.book.digest(), self.plants.as_flattened(), &phase])))
+        wide(&short(&digest50(b"solana-squared.dispatch/v2", &[&view, &self.book.digest(), self.plants.as_flattened(), &phase])))
     }
 }
 
-/// The proofs of a clearing: one of each provider, in the order of the plants, and the balance.
+/// The proofs of a clearing: one of each provider, in the order of the plants, and one of each piece.
 #[derive(Clone)]
-pub struct Certificates(pub Arc<(Vec<LocalCertificate>, AggregateProof)>);
+pub struct Certificates(pub Arc<(Vec<PlanCertificate>, Balance)>);
 
 impl fmt::Debug for Certificates {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -195,9 +198,8 @@ pub enum Move {
     /// The ask is paid in by the transaction.
     Ask,
     Enroll { plant: Digest, admission: Box<Admission>, word: Box<IssuerEraHeartbeat> },
-    Clear { prices: Prices, certificates: Certificates },
-    /// Provider `at` makes the note `cm`.
-    Collect { at: u32, cm: Hash, proof: Box<SlabCircuitProof> },
+    /// It makes the note of each provider.
+    Clear { prices: Vec<u16>, certificates: Certificates },
     Exit { spend: Box<Spend>, to: Root, lamports: u64, fee: u64, salt: Root },
     /// To the asker, in the transaction of this account alone with this salt.
     Refund { salt: Root },
@@ -212,88 +214,6 @@ pub struct CellLeg {
     pub routed: Vec<Routed>,
 }
 
-// --- The credit ---
-
-/// Lean `DispatchCredit.creditCircuit`.
-pub fn credit_circuit() -> &'static LoadedSlabCircuit {
-    static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
-    C.get_or_init(|| LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../artifacts/private_defi/dispatch_credit.slbc")).expect("the credit circuit loads"))
-}
-
-/// The first word of a port's seal (Lean `portTag`), and the domain of the seals.
-const PORT_TAG: u64 = 0x554302;
-const SEAL_DOMAIN: u8 = 0x1a;
-const PUBLIC: usize = 24;
-
-fn le(words: &[u64]) -> impl Iterator<Item = u8> + '_ {
-    words.iter().flat_map(|w| w.to_le_bytes())
-}
-
-/// The public words of a credit: the epoch and the place, the prices, the port, the asset and the note.
-fn credit_words(scope: &Hash, at: u32, prices: &Prices, port: &Digest, cm: &Hash) -> Option<[u64; PUBLIC]> {
-    let [e0, e1] = epoch_of(scope);
-    let prices = prices.iter().flatten().map(|p| u64::try_from(*p).ok()).collect::<Option<Vec<_>>>()?;
-    let cm = cm.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c));
-    let asset = note_asset(NATIVE).as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect::<Vec<_>>();
-    let all = [e0, e1, at.into()].into_iter().chain(prices).chain(digest50_pub_words(port)).chain(asset).chain(cm).collect::<Vec<_>>();
-    all.try_into().ok()
-}
-
-fn credit_binding(scope: &Hash, at: u32) -> Hash {
-    digest50(b"solana-squared.dispatch-credit/v1", &[scope, &at.to_le_bytes()])[..32].try_into().expect("32 bytes")
-}
-
-/// A provider's own port: what its three packets are shares of. It hands one to each custodian, and keeps this.
-#[derive(Clone, Copy)]
-pub struct Port([u64; 7]);
-
-impl Port {
-    pub fn of(packets: &[DispatchPacket; 3]) -> Self {
-        let mut port = [0; 7];
-        for p in packets {
-            let mut b = Vec::new();
-            p.write_to(&mut b).expect("a vector takes bytes");
-            port.iter_mut().zip(b.as_chunks::<8>().0).for_each(|(w, c)| *w ^= u64::from_le_bytes(*c));
-        }
-        Port(port)
-    }
-
-    /// What the plan is worth (Lean `due`).
-    pub fn credit(&self, prices: &Prices) -> Option<u64> {
-        prices.iter().flatten().enumerate().try_fold(0, |s, (k, p)| Some(s + (self.0[0] >> (3 * k) & 7) * u64::try_from(*p).ok()?))
-    }
-
-    /// Prove that `note`, a standard note of lamports, is this port's credit: the port of provider `at` of the cell at `scope`.
-    pub fn prove(&self, scope: &Hash, at: u32, prices: &Prices, port: &Digest, note: &DrgPool5Note, profile: BinZkProfile, seed: [u8; 32]) -> Result<SlabCircuitProof, String> {
-        if self.credit(prices) != Some(note.amount) || !note.is_standard() || note.asset_id != note_asset(NATIVE) {
-            return Err("not a note of the credit".into());
-        }
-        let cm = note.commitment();
-        let public = credit_words(scope, at, prices, port, &cm).ok_or("a price below zero")?;
-        // The words of the circuit, in the order Lean `creditBody` allocates them.
-        let mut w = public.to_vec();
-        w.extend(self.0);
-        let sealed: Vec<u8> = le(&[PORT_TAG]).chain(le(&public[..3])).chain(le(&self.0)).collect();
-        w.extend(turboshake12_commit_trace(&sealed, SEAL_DOMAIN).ok_or("one block")?);
-        w.push(0);
-        let mut sum = 0;
-        for (k, p) in public[3..9].iter().enumerate() {
-            let cell = self.0[0] >> (3 * k) & 7;
-            sum += cell * p;
-            w.extend([cell, cell * p, sum]);
-        }
-        let words = |b: &[u8]| b.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect::<Vec<_>>();
-        w.extend(words(&note.owner_root));
-        w.extend([0; 4]);
-        w.extend(words(&note.salt));
-        let hashed = turboshake12_commit_trace(&note.preimage(), 0x1f).ok_or("one block")?;
-        w.extend(&hashed[..325]);
-        let binding = credit_binding(scope, at);
-        let mut rng = XofRng::bound(seed, b"solana-squared/dispatch-credit/v1", &[&binding, &cm], &[&self.0]);
-        prove_slab_circuit(credit_circuit(), &public, &w, &binding, profile, Destination::Offchain, &mut rng).map_err(|e| format!("a credit: {e:?}"))
-    }
-}
-
 // --- The receiver ---
 
 impl Move {
@@ -303,7 +223,7 @@ impl Move {
 
     fn made(&self) -> Vec<Hash> {
         match self {
-            Move::Collect { cm, .. } => vec![*cm],
+            Move::Clear { certificates, .. } => certificates.0.0.iter().map(|c| c.cm).collect(),
             Move::Exit { spend, .. } => spend.made.to_vec(),
             _ => vec![],
         }
@@ -320,7 +240,7 @@ impl Move {
                 key.budget()
             }
             Move::Enroll { plant, admission, word } => {
-                if s.phase != Phase::Open || slot >= key.freezes || s.plants.len() >= MAX_PROVIDERS {
+                if s.phase != Phase::Open || slot >= key.freezes || s.plants.len() >= room(key.shape) {
                     return Err("the cell takes no more providers".into());
                 }
                 let window = epoch_of(scope)[0];
@@ -337,25 +257,14 @@ impl Move {
                 if s.phase != Phase::Open || slot < key.freezes || slot >= key.deadline {
                     return Err("not a slot in which the cell is cleared".into());
                 }
-                if prices.iter().flatten().any(|p| *p < 0 || *p > key.cap) {
-                    return Err("a price below zero or over the cap".into());
+                if prices.len() != key.demand.len() || prices.iter().any(|p| *p > key.cap) {
+                    return Err("prices of another shape, or one over the cap".into());
                 }
-                let (locals, balance) = &*certificates.0;
-                if proofs.is_some() {
-                    dark_dispatch::verify(&key.market(scope, *prices), &s.plants, locals, balance).map_err(|e| format!("the dispatch: {e:?}"))?;
-                }
-                let ports = locals.iter().map(|l| Some(l.port)).collect();
-                s.phase = Phase::Cleared { prices: *prices, ports, back: key.budget() - revenue(&key.demand, prices) };
-                0
-            }
-            Move::Collect { at, cm, proof } => {
-                let Phase::Cleared { prices, ports, .. } = &mut s.phase else { return Err("the cell is not cleared".into()) };
-                let port = ports.get_mut(*at as usize).and_then(Option::take).ok_or("no such provider, or it has collected")?;
+                let (plans, balance) = &*certificates.0;
                 if let Some(profile) = proofs {
-                    let public = credit_words(scope, *at, prices, &port, cm).ok_or("a price below zero")?;
-                    verify_slab_circuit(credit_circuit(), &public, &credit_binding(scope, *at), profile, Destination::Offchain, proof)
-                        .map_err(|e| format!("a credit: {e:?}"))?;
+                    dark_dispatch::verify(&key.market(scope, prices.clone()), key.committee, &s.plants, plans, balance, profile).map_err(|e| format!("the dispatch: {e:?}"))?;
                 }
+                s.phase = Phase::Cleared { back: key.budget() - revenue(&key.demand, prices) };
                 0
             }
             Move::Exit { spend, to, lamports, fee, .. } => {
@@ -369,7 +278,7 @@ impl Move {
                 -out
             }
             Move::Refund { .. } => match &mut s.phase {
-                Phase::Cleared { back, .. } if *back != 0 => -std::mem::take(back),
+                Phase::Cleared { back } if *back != 0 => -std::mem::take(back),
                 Phase::Open if slot >= key.deadline => {
                     s.phase = Phase::Dead;
                     -key.budget()

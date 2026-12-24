@@ -336,8 +336,16 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-certs/tests/kat/strat_guard.dl
 /dsig-v2/crates/dsig-certs/tests/kat/strat_guard.slprog
 /dsig-v2/crates/dsig-dark-coord/descriptors/clearing_r1cs.dsig.cbor
-/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_balance_2.dsig.cbor
-/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_local.dsig.cbor
+/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_plan_24x3_3.slbc
+/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_plan_3x2_3.slbc
+/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_plan_4x3_10.slbc
+/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_plan_4x3_3.slbc
+/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_sum_1x256.slbc
+/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_sum_1x32.slbc
+/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_sum_1x4.slbc
+/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_sum_3x256.slbc
+/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_sum_3x32.slbc
+/dsig-v2/crates/dsig-dark-coord/descriptors/dispatch_sum_3x4.slbc
 /dsig-v2/crates/dsig-dark-coord/descriptors/fba_head.dsig.cbor
 /dsig-v2/crates/dsig-dark-coord/descriptors/fba_order.dsig.cbor
 /dsig-v2/crates/dsig-dark-coord/descriptors/fba_tail.dsig.cbor
@@ -966,7 +974,6 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/gate_settle.wprg
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slbc
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slrn
-/panzk/crates/panzk-zkvm/artifacts/private_defi/dispatch_credit.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/private_runtime.so
 /panzk/crates/panzk-zkvm/artifacts/private_defi/private_shares.so
 /panzk/crates/panzk-zkvm/artifacts/private_defi/private_vault.so

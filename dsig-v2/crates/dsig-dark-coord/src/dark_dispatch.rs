@@ -1,1250 +1,704 @@
-//! Three periods, two isolated buses, integer 0..=4 output. Each provider
-//! computes a five-state backward Bellman table privately. Bellman inequalities
-//! certify lower bounds even when the submitted primal plan has a positive gap.
-use crate::circuit::{Bits, Circuit, Clear, Replicated, Shares, share_word};
-use crate::committee::{Channels, Physical, Role};
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Plants that serve a demand together, and tell nobody what they are (Lean `PanZk.Zkvm.ShieldedDispatch`, `DispatchPlan`, `DispatchShares`,
+//! `DispatchCircuit`).
+//!
+//! `T` periods and `B` buses ([`Shape`]). A plant is on one bus, and runs at a level from 0 to 4 in each period; which level may follow which, and what each costs, are
+//! its own tables ([`Plant`]). Prices are given, and there are proofs of two kinds:
+//!
+//! * a provider's ([`Provider::certify`]): that its plan is one its sealed plant can run, how far it is from a bound on all its plans at these prices, that a
+//!   note is worth just what the plan is paid, and that its values are in the pieces it gave to the custodians;
+//! * for each piece the proof of one custodian that holds it ([`Custodian::answer`]): the sum of that piece over the providers.
+//!
+//! The sums of the pieces add up to the demand, in words of twelve bits a bus, and to how far all plans together are from their bounds. [`verify`] compares
+//! the first with the demand asked for, and the second with `epsilon` (Lean `accepted_dispatch`).
+//!
+//! **Custodians.** Any `threshold` of `seats` are enough ([`Committee`]). There is a piece for each set of `threshold - 1` of them, which all the others hold. So any
+//! `threshold` of them hold every piece (Lean `any_t_have_all`), and fewer lack one, and see the same whatever the plans are (`fewer_see_nothing`). A custodian answers
+//! alone, once, and multiplies nothing with anybody. [`collect`] takes for each piece the first answer whose proof holds: neither silence nor a wrong sum from
+//! `seats - threshold` of them is in the way (`any_t_custodians_clear`), whatever the two numbers are.
+//!
+//! A provider may send pieces that are not those of its digests. A custodian sees that when they come ([`Custodian::ingest`]).
+
+use std::sync::OnceLock;
+
+use dreggference_wire::pool5::DrgPool5Note;
+use dsig_binfield::{BinZkProfile, Destination};
+use dsig_field::keccak::digest50_framed;
+use dsig_field::rng::XofRng;
+use dsig_slab::blinded_port::{digest50_pub_words, turboshake12_commit_trace};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+
 use crate::dark_fba::Epoch;
-use crate::proof;
-use crate::seal;
-use crate::witness::Fill;
-use crate::tape_loader::{Pinned, PinnedWitness};
-use crate::{Digest, Error, Proof};
-use dsig_field::{Fp, keccak::hash_leaf, rng::XofRng};
-use std::array;
+use crate::{Digest, Error};
 
-const T: usize = 3;
-const B: usize = 2;
-const Q: usize = 4;
-const SHIFT: u64 = 4 * 32768;
-const PORT: usize = 7; // packed injections, cost, shifted lower bound, four salt words
-const PLANT_TAG: u64 = 0x554301;
-const PORT_TAG: u64 = 0x554302;
+/// Levels of a plant: 0 to 4.
+pub const LEVELS: usize = 5;
+/// Lean `shift`: four units at the highest price there may be.
+const SHIFT: u64 = 1 << 17;
+/// The highest price of a unit.
+pub const MAX_PRICE: u16 = 1 << 15;
+/// Demand of a bus in a period is below this.
+pub const MAX_DEMAND: u16 = 1 << 12;
+/// Lean `most`: plants of one dispatch. The circuits have room for [`room`].
+const MOST: usize = 1023;
+/// Lean `idle`: the steps to level 0.
+const IDLE: u64 = 0x108421;
+const PLANT_TAG: &[u8; 8] = b"DWPLANT1";
+const PIECE_TAG: &[u8; 8] = b"DWPIECE1";
+const SEAL: u8 = 0x1a;
+/// Values that one seal has.
+const PER_SEAL: usize = 11;
 
-#[derive(Clone, Copy)]
+type Hash = [u8; 32];
+type Salt = [u64; 4];
+
+/// Periods, and buses in each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Shape {
+    pub periods: u16,
+    pub buses: u16,
+}
+
+impl Shape {
+    pub fn cells(&self) -> usize {
+        usize::from(self.periods) * usize::from(self.buses)
+    }
+    /// Words of a period: one for five buses.
+    fn groups(&self) -> usize {
+        usize::from(self.buses).div_ceil(5)
+    }
+    /// A word for each period and five buses, and how far a plan is from its bound.
+    fn values(&self) -> usize {
+        usize::from(self.periods) * self.groups() + 1
+    }
+    fn seals(&self) -> usize {
+        self.values().div_ceil(PER_SEAL)
+    }
+    fn width(&self) -> usize {
+        PER_SEAL * self.seals()
+    }
+}
+
+/// How many custodians there are, and how many of them are enough.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Committee {
+    pub threshold: u8,
+    pub seats: u8,
+}
+
+impl Committee {
+    pub fn sound(&self) -> bool {
+        self.threshold != 0 && self.threshold <= self.seats && self.seats <= 16
+    }
+    /// The sets of `threshold - 1` seats, each of which lacks the piece of its number (Lean `Committee.pieces`, in its order).
+    pub fn pieces(&self) -> Vec<Vec<u8>> {
+        fn choose(n: u8, k: u8) -> Vec<Vec<u8>> {
+            match (n, k) {
+                (_, 0) => vec![vec![]],
+                (0, _) => vec![],
+                _ => {
+                    let with = choose(n - 1, k - 1).into_iter().map(|mut a| {
+                        a.push(n - 1);
+                        a
+                    });
+                    choose(n - 1, k).into_iter().chain(with).collect()
+                }
+            }
+        }
+        if self.sound() { choose(self.seats, self.threshold - 1) } else { vec![] }
+    }
+    fn held_by(&self, seat: u8) -> Vec<usize> {
+        self.pieces().iter().enumerate().filter(|(_, lack)| !lack.contains(&seat)).map(|(a, _)| a).collect()
+    }
+}
+
+/// A provider's circuit: the shape, the pieces, and Lean's `planCircuit` of them.
+const PLANS: &[(Shape, usize, &[u8])] = &[
+    (Shape { periods: 3, buses: 2 }, 3, include_bytes!("../descriptors/dispatch_plan_3x2_3.slbc")),
+    (Shape { periods: 4, buses: 3 }, 3, include_bytes!("../descriptors/dispatch_plan_4x3_3.slbc")),
+    (Shape { periods: 4, buses: 3 }, 10, include_bytes!("../descriptors/dispatch_plan_4x3_10.slbc")),
+    (Shape { periods: 24, buses: 3 }, 3, include_bytes!("../descriptors/dispatch_plan_24x3_3.slbc")),
+];
+/// A custodian's circuit: the seals of a piece, the providers it has room for, and Lean's `sumCircuit` of them.
+const SUMS: &[(usize, usize, &[u8])] = &[
+    (1, 4, include_bytes!("../descriptors/dispatch_sum_1x4.slbc")),
+    (1, 32, include_bytes!("../descriptors/dispatch_sum_1x32.slbc")),
+    (1, 256, include_bytes!("../descriptors/dispatch_sum_1x256.slbc")),
+    (3, 4, include_bytes!("../descriptors/dispatch_sum_3x4.slbc")),
+    (3, 32, include_bytes!("../descriptors/dispatch_sum_3x32.slbc")),
+    (3, 256, include_bytes!("../descriptors/dispatch_sum_3x256.slbc")),
+];
+
+fn load(bytes: &[u8]) -> LoadedSlabCircuit {
+    LoadedSlabCircuit::from_slbc_bytes(bytes).expect("a circuit that Lean emits loads")
+}
+
+/// The circuit of a provider in a dispatch of this shape with these custodians, when it is among those emitted.
+pub fn plan_circuit(shape: Shape, committee: Committee) -> Option<&'static LoadedSlabCircuit> {
+    static LOADED: [OnceLock<LoadedSlabCircuit>; PLANS.len()] = [const { OnceLock::new() }; PLANS.len()];
+    let pieces = committee.pieces().len();
+    let i = PLANS.iter().position(|(s, p, _)| (*s, *p) == (shape, pieces))?;
+    Some(LOADED[i].get_or_init(|| load(PLANS[i].2)))
+}
+
+fn sum_circuit(seals: usize, providers: usize) -> Option<(usize, &'static LoadedSlabCircuit)> {
+    static LOADED: [OnceLock<LoadedSlabCircuit>; SUMS.len()] = [const { OnceLock::new() }; SUMS.len()];
+    let i = SUMS.iter().position(|(c, m, _)| *c == seals && providers <= *m)?;
+    Some((SUMS[i].1, LOADED[i].get_or_init(|| load(SUMS[i].2))))
+}
+
+/// The most providers that a dispatch of this shape has room for.
+pub fn room(shape: Shape) -> usize {
+    SUMS.iter().filter(|s| s.0 == shape.seals()).map(|s| s.1).max().unwrap_or(0).min(MOST)
+}
+
+/// The digest of all circuits that a dispatch of this shape is checked with.
+pub fn circuits_digest(shape: Shape, committee: Committee) -> Option<Digest> {
+    let plan = plan_circuit(shape, committee)?.digest50();
+    let sums = SUMS.iter().filter(|s| s.0 == shape.seals()).map(|s| sum_circuit(s.0, s.1).expect("it is there").1.digest50().to_vec()).collect::<Vec<_>>();
+    Some(digest50_framed(b"dark-dispatch/circuits/v2", &[&plan[..], &sums.concat()]))
+}
+
+/// A plant (Lean `Plant`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plant {
-    pub bus: u8,
+    pub bus: u16,
+    /// The level it comes from.
+    pub initial: u8,
+    /// Bit `5 p + n`: level `n` may follow level `p`.
+    pub on: u64,
+    /// The same, in a period before which the plant was not there.
+    pub start: u64,
+    /// Bit `t`: it is there in period `t`.
+    pub available: u64,
+    /// What a period at level 1, 2, 3 and 4 costs.
+    pub cost: [u16; 4],
+}
+
+/// A plant that is off or between two levels, and changes by so much a period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
     pub minimum: u8,
     pub capacity: u8,
     pub up: u8,
     pub down: u8,
-    pub initial: u8,
-    pub available: [bool; T],
-    pub first_width: u8,
-    pub marginal: [u8; 2],
 }
-#[derive(Clone)]
-pub struct Market {
-    pub epoch: Epoch,
-    pub prices: [[i16; B]; T],
-    pub demand: [[u32; B]; T],
-    pub epsilon: u32,
-}
-struct PrivatePlant {
-    plant: Plant,
-    salt: [u64; 4],
-}
-pub struct Provider {
-    local: PrivatePlant,
-    slot: usize,
-}
-pub struct LocalCertificate {
-    pub port: Digest,
-    pub proof: Proof,
-}
-#[derive(Clone)]
-pub struct DispatchPacket {
-    port: [u64; PORT],
-    sums: [Fp; T * B + 2],
-}
-pub struct AggregateProof(pub Proof);
 
 impl Plant {
-    fn pack(&self) -> u64 {
-        let mut w = self.bus as u64;
-        for (i, v) in [
-            self.minimum,
-            self.capacity,
-            self.up,
-            self.down,
-            self.initial,
-            self.first_width,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            w |= (v as u64) << (1 + 3 * i);
+    /// A plant with `limits`. After a period in which it is not there it starts at any level.
+    pub fn limited(bus: u16, initial: u8, limits: Limits, available: u64, cost: [u16; 4]) -> Self {
+        let Limits { minimum, capacity, up, down } = limits;
+        let table = |fits: &dyn Fn(u8, u8) -> bool| {
+            let steps = (0..LEVELS as u8).flat_map(|p| (0..LEVELS as u8).map(move |n| (p, n)));
+            steps.filter(|(p, n)| (*n == 0 || (minimum <= *n && *n <= capacity)) && fits(*p, *n)).fold(0, |t, (p, n)| t | 1 << (5 * p + n))
+        };
+        Plant { bus, initial, on: table(&|p, n| n <= p + up && p <= n + down), start: table(&|_, _| true), available, cost }
+    }
+
+    fn steps(&self, t: usize) -> u64 {
+        let there = |t: usize| self.available >> t & 1 == 1;
+        match (there(t), t == 0 || there(t - 1)) {
+            (false, _) => IDLE,
+            (true, true) => self.on,
+            (true, false) => self.start,
         }
-        for (t, available) in self.available.iter().enumerate() {
-            w |= u64::from(*available) << (19 + t);
-        }
-        w | (u64::from(self.marginal[0]) << 22) | (u64::from(self.marginal[1]) << 30)
     }
-    fn valid(&self) -> bool {
-        self.bus < 2
-            && self.minimum <= self.capacity
-            && self.capacity <= 4
-            && self.up <= 4
-            && self.down <= 4
-            && self.initial <= self.capacity
-            && (self.initial == 0 || self.initial >= self.minimum)
-            && self.first_width <= self.capacity
+    fn step(&self, t: usize, p: u8, n: u8) -> bool {
+        self.steps(t) >> (5 * p + n) & 1 == 1
     }
-    fn step(&self, t: usize, prev: u8, q: u8) -> bool {
-        if !self.available[t] {
-            return q == 0;
-        }
-        (q == 0 || (self.minimum <= q && q <= self.capacity))
-            && ((t > 0 && !self.available[t - 1]) || (q <= prev + self.up && prev <= q + self.down))
+    fn cost_of(&self, n: u8) -> u64 {
+        if n == 0 { 0 } else { self.cost[usize::from(n) - 1].into() }
     }
-    fn cost(&self, q: u8) -> u64 {
-        u64::from(q.min(self.first_width)) * u64::from(self.marginal[0])
-            + u64::from(q.saturating_sub(self.first_width)) * u64::from(self.marginal[1])
+    fn words(&self) -> [u64; 6] {
+        let cost = self.cost.iter().rev().fold(0, |w, c| w << 16 | u64::from(*c));
+        [self.bus.into(), self.initial.into(), self.on, self.start, self.available, cost]
     }
-    fn reduced(&self, market: &Market, t: usize, q: u8) -> u64 {
-        (self.cost(q) as i64 + SHIFT as i64
-            - i64::from(q) * i64::from(market.prices[t][self.bus as usize])) as u64
-    }
-    fn solve(&self, m: &Market) -> ([[u64; Q + 1]; T + 1], [u8; T]) {
-        let mut dp = [[0; Q + 1]; T + 1];
-        let mut choice = [[0; Q + 1]; T];
-        // Unreachable states may have no outgoing path. A finite cap is a valid
-        // lower potential there and exceeds the cost of every finite trajectory.
-        for t in (0..T).rev() {
-            for prev in 0..=Q {
-                dp[t][prev] = 1 << 22;
-                for q in 0..=Q {
-                    if self.step(t, prev as u8, q as u8) {
-                        let candidate = self.reduced(m, t, q as u8) + dp[t + 1][q];
-                        if candidate < dp[t][prev] {
-                            dp[t][prev] = candidate;
-                            choice[t][prev] = q as u8;
-                        }
+
+    /// The least that any plan costs from each period and level on, less what it is paid and with the shifts, and a plan that costs it.
+    fn solve(&self, m: &Market) -> (Vec<[u64; LEVELS]>, Vec<u8>) {
+        /// Over what any plan costs.
+        const NONE: u64 = 1 << 32;
+        let periods = usize::from(m.shape.periods);
+        let (mut dp, mut choice) = (vec![[NONE; LEVELS]; periods + 1], vec![[0u8; LEVELS]; periods]);
+        dp[periods] = [0; LEVELS];
+        for t in (0..periods).rev() {
+            for p in 0..LEVELS as u8 {
+                for n in (0..LEVELS as u8).filter(|n| self.step(t, p, *n)) {
+                    let all = self.cost_of(n) + SHIFT + dp[t + 1][usize::from(n)] - u64::from(n) * u64::from(m.price(t, self.bus));
+                    if all < dp[t][usize::from(p)] {
+                        (dp[t][usize::from(p)], choice[t][usize::from(p)]) = (all, n);
                     }
                 }
             }
         }
-        let mut prev = self.initial;
-        let plan = array::from_fn(|t| {
-            prev = choice[t][prev as usize];
-            prev
+        let mut level = self.initial;
+        let plan = choice.iter().map(|c| {
+            level = c[usize::from(level)];
+            level
         });
+        let plan = plan.collect();
+        dp.truncate(periods);
         (dp, plan)
     }
 }
-fn tagged<W: Bits>(tag: u64, epoch: Epoch, slot: usize, words: &[W]) -> Vec<W> {
-    let mut v = vec![
-        W::public(tag),
-        W::public(epoch[0]),
-        W::public(epoch[1]),
-        W::public(slot as u64),
-    ];
-    v.extend_from_slice(words);
-    v
-}
-fn digest(words: &[u64]) -> Digest {
-    seal::hash_u64s(words)
-}
-fn check_seal_clear(msg: &[u64], expected: &Digest, bad: u64) -> u64 {
-    if &digest(msg) == expected { bad } else { bad | 1 }
-}
-fn context(m: &Market) -> Vec<u8> {
-    let mut v = b"dark-dispatch/3t-2b-4q/v1".to_vec();
-    for x in m.epoch {
-        v.extend(x.to_le_bytes());
-    }
-    for x in m.prices.iter().flatten() {
-        v.extend(x.to_le_bytes());
-    }
-    for x in m.demand.iter().flatten() {
-        v.extend(x.to_le_bytes());
-    }
-    v.extend(m.epsilon.to_le_bytes());
-    v
+
+/// What is asked for, and the prices that answer it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Market {
+    pub shape: Shape,
+    pub epoch: Epoch,
+    /// Of each bus in the first period, then of each in the next.
+    pub prices: Vec<u16>,
+    pub demand: Vec<u16>,
+    /// How far from the least cost the dispatch may be.
+    pub epsilon: u32,
+    /// Of the providers' notes.
+    pub asset: Hash,
 }
 
-struct Local<'a> {
-    m: &'a Market,
-    slot: usize,
-    plant: Digest,
-    port: Digest,
-}
-const LOCAL_WIDTH: usize = 5 + PORT + T + T * (Q + 1);
-
-/// Table lookup by secret index 0..4. Invalid indices are rejected by the caller.
-fn lookup<C: Circuit>(c: &mut C, i: C::W, table: &[C::W; 5]) -> C::W {
-    let mut out = table[0];
-    for (k, v) in table.iter().enumerate().skip(1) {
-        let at = c.eq(i, C::W::public(k as u64));
-        out = c.select(at, *v, out);
+impl Market {
+    fn check(&self, committee: Committee) -> Result<&'static LoadedSlabCircuit, Error> {
+        let n = self.shape.cells();
+        let ok = self.prices.len() == n && self.demand.len() == n && self.prices.iter().all(|p| *p <= MAX_PRICE) && self.demand.iter().all(|d| *d < MAX_DEMAND);
+        plan_circuit(self.shape, committee).filter(|_| ok).ok_or(Error::Shape)
     }
-    out
-}
-impl Local<'_> {
-    /// The parameter values (`Dsig.DarkCoord.Dispatch.LocalStmt.params`). `None` if a digest is
-    /// malformed.
-    fn param_values(&self) -> Option<Vec<Fp>> {
-        // The header limb pair of the slot is `(slot, 0)` (`LocalStmt.WF`: `slot < 2^32`).
-        if self.slot >> 32 != 0 {
-            return None;
-        }
-        Some(local_params(
-            self.m.epoch,
-            self.slot as u64,
-            &self.m.prices,
-            seal::unpack_digest(&self.plant),
-            seal::unpack_digest(&self.port),
-        ))
+    fn price(&self, t: usize, bus: u16) -> u16 {
+        self.prices[t * usize::from(self.shape.buses) + usize::from(bus)]
     }
-
-    /// Base witness in the circuit's allocation order (`Dsig.DarkCoord.Dispatch.localB`).
-    fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
-        if x.len() != LOCAL_WIDTH {
-            return Err(Error::Shape);
-        }
-        let mut f = Fill::new(c);
-        let zero = C::W::default();
-        let a = x[0];
-        let port = &x[5..5 + PORT];
-        let qs = &x[5 + PORT..5 + PORT + T];
-        let dp_w = &x[5 + PORT + T..];
-        // `plantR`: the opening, its salts, then its validity.
-        let bus = f.bits(a, 0, 1);
-        let [min, cap, up, down, initial, width]: [C::W; 6] = array::from_fn(|i| f.bits(a, 1 + 3 * i as u32, 3));
-        let avail: [C::W; T] = array::from_fn(|t| f.bits(a, 19 + t as u32, 1));
-        let m0 = f.bits(a, 22, 8);
-        let m1 = f.bits(a, 30, 8);
-        for &sw in &x[1..5] {
-            f.limbs(sw);
-        }
-        f.seal_words(&[a.mask((1 << 38) - 1), x[1], x[2], x[3], x[4]]);
-        let four = C::W::public(4);
-        for v in [cap, up, down] {
-            f.lt(four, v, 4);
-        }
-        for v in [min, initial, width] {
-            f.lt(cap, v, 4);
-        }
-        f.lt(zero, initial, 4);
-        f.lt(initial, min, 4);
-        for &sw in &port[3..PORT] {
-            f.limbs(sw);
-        }
-        // `costsR`.
-        let mut costs = [zero; Q + 1];
-        for q in 0..Q {
-            let cheap = f.lt(C::W::public(q as u64), width, 4);
-            let next = f.select(cheap, m0, m1);
-            costs[q + 1] = f.add(costs[q], next);
-        }
-        let dp: Vec<C::W> = dp_w.iter().map(|&d| f.bits(d, 0, 23)).collect();
-        let plant = [min, cap, up, down];
-        let mut prev = initial;
-        for t in 0..T {
-            let q = f.bits(qs[t], 0, 3);
-            let av = avail[t];
-            let not_av = f.not(av);
-            let both = if t == 0 { av } else { f.and(av, avail[t - 1]) };
-            in_step(&mut f, plant, not_av, both, prev, q);
-            for next in 0..=Q {
-                let pt = self.m.prices[t].map(|p| C::W::public((SHIFT as i64 - next as i64 * i64::from(p)) as u64));
-                let shifted = f.select(bus, pt[1], pt[0]);
-                let step_cost = f.add(costs[next], shifted);
-                let rhs = if t + 1 < T { f.add(step_cost, dp[(t + 1) * (Q + 1) + next]) } else { step_cost };
-                for prior in 0..=Q {
-                    in_step(&mut f, plant, not_av, both, C::W::public(prior as u64), C::W::public(next as u64));
-                    f.lt(rhs, dp[t * (Q + 1) + prior], 25);
-                }
-            }
-            prev = q;
-        }
-        f.seal_words(&[
-            port[0].mask(0xFFFF_FFFF),
-            port[1].mask(0xFFFF_FFFF),
-            port[2].mask(0xFFFF_FFFF),
-            port[3],
-            port[4],
-            port[5],
-            port[6],
-        ]);
-        Ok(f.out)
+    /// Everything about it, for what a proof is bound to.
+    fn digest(&self, committee: Committee) -> Digest {
+        let words = |l: &[u16]| l.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let shape = [self.shape.periods, self.shape.buses, committee.threshold.into(), committee.seats.into()];
+        let epoch: Vec<u8> = self.epoch.iter().flat_map(|w| w.to_le_bytes()).collect();
+        digest50_framed(b"dark-dispatch/market/v2", &[&words(&shape), &epoch, &words(&self.prices), &words(&self.demand), &self.epsilon.to_le_bytes(), &self.asset])
     }
-
-    pub(crate) fn residual(&self, c: &mut Clear, x: &[u64]) -> u64 {
-        let zero = 0u64;
-        let one = 1u64;
-        let a = x[0];
-        let port = &x[5..5 + PORT];
-        let qs = &x[5 + PORT..5 + PORT + T];
-        let dp = &x[5 + PORT + T..];
-        let mut bad = check_seal_clear(
-            &tagged(PLANT_TAG, self.m.epoch, self.slot, &x[..5]),
-            &self.plant,
-            a >> 38,
-        );
-        bad = check_seal_clear(
-            &tagged(PORT_TAG, self.m.epoch, self.slot, port),
-            &self.port,
-            bad,
-        );
-        let bus = a.mask(1);
-        let [min, cap, up, down, initial, width] =
-            array::from_fn(|i| a.shr(1 + 3 * i as u32).mask(7));
-        let four = 4u64;
-        for v in [cap, up, down] {
-            let over = c.lt(four, v);
-            bad = c.or(bad, over);
-        }
-        for v in [min, initial, width] {
-            let over = c.lt(cap, v);
-            bad = c.or(bad, over);
-        }
-        let init_on = c.lt(zero, initial);
-        let small = c.lt(initial, min);
-        let invalid = c.and(init_on, small);
-        bad = c.or(bad, invalid);
-        let m0 = a.shr(22).mask(255);
-        let m1 = a.shr(30).mask(255);
-        let mut costs = [zero; 5];
-        for q in 1..=Q {
-            let cheap = c.lt((q - 1) as u64, width);
-            let next = c.select(cheap, m0, m1);
-            costs[q] = c.add(costs[q - 1], next);
-        }
-        for v in dp {
-            bad = c.or(bad, v.shr(23));
-        }
-        let mut prev = initial;
-        let mut injections = zero;
-        let mut cost = zero;
-        for t in 0..T {
-            let q = qs[t];
-            let avail = a.shr(19 + t as u32).mask(1);
-            let both = if t == 0 {
-                avail
-            } else {
-                c.and(avail, a.shr(18 + t as u32).mask(1))
-            };
-            let in_step = |c: &mut Clear, previous: u64, current: u64| {
-                let lo = c.lt(current, min);
-                let hi = c.lt(cap, current);
-                let range = c.or(lo, hi);
-                let forbidden = c.or(range, avail.xor(one));
-                let on = c.lt(zero, current);
-                let level = c.and(on, forbidden);
-                let max_next = c.add(previous, up);
-                let max_prev = c.add(current, down);
-                let fast_up = c.lt(max_next, current);
-                let fast_down = c.lt(max_prev, previous);
-                let fast = c.or(fast_up, fast_down);
-                let ramp = c.and(both, fast);
-                c.or(level, ramp)
-            };
-            bad = c.or(bad, q.shr(3));
-            let step = in_step(c, prev, q);
-            bad = c.or(bad, step);
-            prev = q;
-            let inj = c.select(bus, q.shl(3), q);
-            injections = injections.xor(inj.shl((6 * t) as u32));
-            let charge = lookup(c, q, &costs);
-            cost = c.add(cost, charge);
-            for next in 0..=Q {
-                let price_terms = self.m.prices[t]
-                    .map(|p| (SHIFT as i64 - next as i64 * i64::from(p)) as u64);
-                let shifted = c.select(bus, price_terms[1], price_terms[0]);
-                let step_cost = c.add(costs[next], shifted);
-                let rhs = if t + 1 < T {
-                    c.add(step_cost, dp[(t + 1) * 5 + next])
-                } else {
-                    step_cost
-                };
-                for prior in 0..=Q {
-                    let illegal = in_step(c, prior as u64, next as u64);
-                    let over = c.lt(rhs, dp[t * 5 + prior]);
-                    let violation = c.and(over, illegal.xor(one));
-                    bad = c.or(bad, violation);
-                }
-            }
-        }
-        let init_row = dp[..5].try_into().unwrap();
-        let lower = lookup(c, initial, init_row);
-        for v in [
-            port[0].xor(injections),
-            port[1].xor(cost),
-            port[2].xor(lower),
-        ] {
-            bad = c.or(bad, v);
-        }
-        bad
+    /// Lean `wanted`: the demand of the buses from `5 g` on in period `t`.
+    fn wanted(&self, t: usize, g: usize) -> u64 {
+        let buses = usize::from(self.shape.buses);
+        (0..5).filter(|j| 5 * g + j < buses).map(|j| u64::from(self.demand[t * buses + 5 * g + j]) << (12 * j)).sum()
+    }
+    fn plan_words(&self, place: usize, plant: &Digest, cm: &Hash, pieces: &[Digest]) -> Vec<u64> {
+        let mut w = vec![self.epoch[0], self.epoch[1], place as u64];
+        w.extend(self.prices.iter().map(|p| u64::from(*p)));
+        w.extend(digest50_pub_words(plant));
+        w.extend(words32(&self.asset));
+        w.extend(words32(cm));
+        pieces.iter().for_each(|d| w.extend(digest50_pub_words(d)));
+        w
     }
 }
 
-/// `inStepR`: the indicator that level `cur` after `prev` is illegal, given the plant's
-/// `[min, cap, up, down]` and the period's availability bits.
-fn in_step<C: Circuit>(f: &mut Fill<'_, C>, plant: [C::W; 4], not_av: C::W, both: C::W, prev: C::W, cur: C::W) -> C::W {
-    let [min, cap, up, down] = plant;
-    let lo = f.lt(cur, min, 4);
-    let hi = f.lt(cap, cur, 4);
-    let range = f.or(lo, hi);
-    let forbidden = f.or(range, not_av);
-    let on = f.lt(C::W::default(), cur, 4);
-    let level = f.and(on, forbidden);
-    let max_next = f.add(prev, up);
-    let max_prev = f.add(cur, down);
-    let fast_up = f.lt(max_next, cur, 4);
-    let fast_down = f.lt(max_prev, prev, 4);
-    let fast = f.or(fast_up, fast_down);
-    let ramp = f.and(both, fast);
-    f.or(level, ramp)
+fn words32(h: &Hash) -> [u64; 4] {
+    std::array::from_fn(|i| u64::from_le_bytes(h[8 * i..8 * i + 8].try_into().expect("8 bytes")))
 }
 
-impl PinnedWitness for Local<'_> {
-    const NAME: &'static str = "dark-dispatch/local/v1";
-    fn shape(&self) -> usize {
-        1
+fn message(tag: &[u8; 8], words: &[u64]) -> Vec<u8> {
+    tag.iter().copied().chain(words.iter().flat_map(|w| w.to_le_bytes())).collect()
+}
+
+/// The words of a seal's hash, and its digest.
+fn sealed(tag: &[u8; 8], words: &[u64]) -> (Vec<u64>, Digest) {
+    let trace = turboshake12_commit_trace(&message(tag, words), SEAL).expect("a seal is one block");
+    let mut d = [0; 50];
+    for (c, w) in d.chunks_mut(8).zip(trace[300..306].iter().chain([&trace[325]])) {
+        c.copy_from_slice(&w.to_le_bytes()[..c.len()]);
     }
-    fn width(&self) -> usize {
-        LOCAL_WIDTH
-    }
-    fn statement(&self) -> Digest {
-        let mut v = context(self.m);
-        v.extend(b"/provider");
-        v.extend((self.slot as u64).to_le_bytes());
-        v.extend(self.plant);
-        v.extend(self.port);
-        hash_leaf(&v)
-    }
-    fn param_values(&self) -> Option<Vec<Fp>> {
-        Local::param_values(self)
-    }
-    fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
-        Local::base(self, c, x)
-    }
+    (trace, d)
+}
+
+fn plant_words(epoch: Epoch, place: usize, plant: &Plant, salt: &Salt) -> Vec<u64> {
+    [&[epoch[0], epoch[1], place as u64][..], &plant.words(), salt].concat()
+}
+
+fn piece_words(values: &[u64], seal: usize, salt: &Salt) -> Vec<u64> {
+    [&values[PER_SEAL * seal..PER_SEAL * (seal + 1)], salt].concat()
+}
+
+/// A plant, its place among the providers, and the salt of its seal.
+pub struct Provider {
+    plant: Plant,
+    salt: Salt,
+    place: usize,
+}
+
+/// What a provider makes public when there are prices: its note, the digests of its pieces, one piece after the other, and the proof.
+#[derive(Clone)]
+pub struct PlanCertificate {
+    pub cm: Hash,
+    pub pieces: Vec<Digest>,
+    pub proof: SlabCircuitProof,
+}
+
+/// A piece of a provider's values, with the salts of its seals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub number: usize,
+    values: Vec<u64>,
+    salts: Vec<Salt>,
+}
+
+/// What a provider sends one custodian, and nobody else: the pieces that it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Packet(pub Vec<Piece>);
+
+/// Who takes the credit, and the salt of the note.
+#[derive(Clone, Copy)]
+pub struct Payee {
+    pub owner: Hash,
+    pub salt: [u8; 24],
 }
 
 impl Provider {
-    pub fn enroll(
-        epoch: Epoch,
-        slot: usize,
-        plant: Plant,
-        rng: &mut XofRng,
-    ) -> Result<(Self, Digest), Error> {
-        if !plant.valid() {
+    /// Seal a plant for the provider at `place`.
+    pub fn enroll(shape: Shape, epoch: Epoch, place: usize, plant: Plant, rng: &mut XofRng) -> Result<(Self, Digest), Error> {
+        let fits = plant.bus < shape.buses && usize::from(plant.initial) < LEVELS && shape.periods <= 64 && plant.on >> 25 == 0 && plant.start >> 25 == 0;
+        if !fits {
             return Err(Error::Admission);
         }
-        let salt = array::from_fn(|_| rng.next_u64());
-        let words = [plant.pack(), salt[0], salt[1], salt[2], salt[3]];
-        Ok((
-            Self {
-                local: PrivatePlant { plant, salt },
-                slot,
-            },
-            digest(&tagged(PLANT_TAG, epoch, slot, &words)),
-        ))
+        let salt = std::array::from_fn(|_| rng.next_u64());
+        let digest = sealed(PLANT_TAG, &plant_words(epoch, place, &plant, &salt)).1;
+        Ok((Provider { plant, salt, place }, digest))
     }
-    /// Optional primal trajectory enables recovery when price-optimal local
-    /// responses do not meet demand. Its cost is certified against the same lower bound.
+
+    /// The plan `plan`, or the best one at these prices: its proof, what each custodian gets, and the note. The bound is on all plans, so one that is not
+    /// the best has a proof too, which says by how much it is not.
     pub fn certify(
-        &self,
-        m: &Market,
-        expected: Digest,
-        primal: Option<[u8; T]>,
-        rng: &mut XofRng,
-    ) -> Result<(LocalCertificate, [DispatchPacket; 3]), Error> {
-        let g = &self.local.plant;
-        let (dp, optimal) = g.solve(m);
-        let q = primal.unwrap_or(optimal);
-        let mut previous = g.initial;
-        let mut cost = 0;
-        let mut packed = 0;
-        for (t, v) in q.into_iter().enumerate() {
-            if v > Q as u8 || !g.step(t, previous, v) {
-                return Err(Error::Admission);
+        &self, m: &Market, committee: Committee, plan: Option<&[u8]>, to: Payee, profile: BinZkProfile, rng: &mut XofRng,
+    ) -> Result<(PlanCertificate, Vec<Packet>, DrgPool5Note), Error> {
+        let circuit = m.check(committee)?;
+        let (v, shape) = (&self.plant, m.shape);
+        let (dp, best) = v.solve(m);
+        let q = plan.unwrap_or(&best);
+        let before = |t: usize| if t == 0 { v.initial } else { q[t - 1] };
+        if q.len() != usize::from(shape.periods) || (0..q.len()).any(|t| usize::from(q[t]) >= LEVELS || !v.step(t, before(t), q[t])) {
+            return Err(Error::Admission);
+        }
+        let spent: u64 = q.iter().map(|n| v.cost_of(*n) + SHIFT).sum();
+        let paid: u64 = q.iter().enumerate().map(|(t, n)| u64::from(*n) * u64::from(m.price(t, v.bus))).sum();
+        let over = spent.checked_sub(paid + dp[0][usize::from(v.initial)]).ok_or(Error::Certificate)?;
+
+        // The values, and their pieces.
+        let mut values = Vec::with_capacity(shape.width());
+        for n in q {
+            values.extend((0..shape.groups()).map(|g| if usize::from(v.bus) / 5 == g { u64::from(*n) << (12 * (v.bus % 5)) } else { 0 }));
+        }
+        values.push(over);
+        values.resize(shape.width(), 0);
+        let count = committee.pieces().len();
+        let mut pieces: Vec<Piece> = (0..count).map(|number| Piece {
+            number,
+            values: (0..shape.width()).map(|_| rng.next_u64()).collect(),
+            salts: (0..shape.seals()).map(|_| std::array::from_fn(|_| rng.next_u64())).collect(),
+        }).collect();
+        for k in 0..shape.width() {
+            let others = pieces[1..].iter().fold(0u64, |s, p| s.wrapping_add(p.values[k]));
+            pieces[0].values[k] = values[k].wrapping_sub(others);
+        }
+        let note = DrgPool5Note::standard(m.asset, paid, to.owner, to.salt);
+        let digests: Vec<Digest> = pieces.iter().flat_map(|p| (0..shape.seals()).map(|c| sealed(PIECE_TAG, &piece_words(&p.values, c, &p.salts[c])).1)).collect();
+        let head = [m.epoch[0], m.epoch[1], self.place as u64];
+
+        let trace = Trace::plan(m, v, &self.salt, head, q, &dp, over, &note, &values, &pieces);
+        let plant = sealed(PLANT_TAG, &plant_words(m.epoch, self.place, v, &self.salt)).1;
+        let (cm, place) = (note.commitment(), self.place);
+        let public = m.plan_words(place, &plant, &cm, &digests);
+        let mut witness = public.clone();
+        witness.extend(trace.0);
+        let proof = prove_slab_circuit(circuit, &public, &witness, &plan_binding(m, committee, place), profile, Destination::Offchain, rng).map_err(|_| Error::Certificate)?;
+        let packets = (0..committee.seats).map(|seat| Packet(committee.held_by(seat).into_iter().map(|a| pieces[a].clone()).collect())).collect();
+        Ok((PlanCertificate { cm, pieces: digests, proof }, packets, note))
+    }
+}
+
+fn plan_binding(m: &Market, committee: Committee, place: usize) -> Digest {
+    digest50_framed(b"dark-dispatch/plan/v2", &[&m.digest(committee), &(place as u64).to_le_bytes()])
+}
+
+/// The words of a trace, in the order in which Lean's builders allocate them.
+struct Trace(Vec<u64>);
+
+const ALL: u64 = u64::MAX;
+
+fn mask(on: bool) -> u64 {
+    if on { ALL } else { 0 }
+}
+
+/// The carries out of each bit of `a + b + first`.
+fn carries(a: u64, b: u64, first: u64) -> u64 {
+    let s = a.wrapping_add(b).wrapping_add(first);
+    a & b | (a ^ b) & (a ^ b ^ s)
+}
+
+impl Trace {
+    fn push(&mut self, x: u64) -> u64 {
+        self.0.push(x);
+        x
+    }
+    /// `oneHotW`.
+    fn choose(&mut self, k: usize, l: usize) {
+        (0..k).for_each(|i| self.0.extend([mask(i == l), mask(i >= l)]));
+    }
+    /// `pickW`.
+    fn pick(&mut self, k: usize, l: usize, x: u64) -> u64 {
+        self.0.extend((0..k).map(|i| if i < l { 0 } else { x }));
+        x
+    }
+    /// `addModW`.
+    fn add(&mut self, a: u64, b: u64) -> u64 {
+        self.push(carries(a, b, 0));
+        self.push(a.wrapping_add(b))
+    }
+
+    /// Lean `planBody`.
+    #[allow(clippy::too_many_arguments)]
+    fn plan(m: &Market, v: &Plant, salt: &Salt, head: [u64; 3], q: &[u8], dp: &[[u64; LEVELS]], over: u64, note: &DrgPool5Note, values: &[u64], pieces: &[Piece]) -> Self {
+        let (shape, buses, bus) = (m.shape, usize::from(m.shape.buses), usize::from(v.bus));
+        let mut w = Trace(vec![0, SHIFT]);
+        w.choose(buses, bus);
+        w.pick(buses, bus, bus as u64);
+        let initial = usize::from(v.initial);
+        w.choose(LEVELS, initial);
+        w.pick(LEVELS, initial, initial as u64);
+        w.0.extend(&v.words()[2..]);
+        w.0.extend(salt);
+        w.0.extend(sealed(PLANT_TAG, &[&head[..], &v.words(), salt].concat()).0);
+        // `costsW`.
+        let costs: [u64; LEVELS] = std::array::from_fn(|n| v.cost_of(n as u8) + SHIFT);
+        for (n, c) in costs.iter().enumerate() {
+            if n != 0 {
+                w.push(c - SHIFT);
             }
-            previous = v;
-            cost += g.cost(v);
-            packed |= u64::from(v) << (3 * (t * B + usize::from(g.bus)));
+            w.push(*c);
         }
-        let lower = dp[0][usize::from(g.initial)];
-        let port = [
-            packed,
-            cost,
-            lower,
-            rng.next_u64(),
-            rng.next_u64(),
-            rng.next_u64(),
-            rng.next_u64(),
-        ];
-        let root = digest(&tagged(PORT_TAG, m.epoch, self.slot, &port));
-        let mut witness = vec![g.pack()];
-        witness.extend(self.local.salt);
-        witness.extend(port);
-        witness.extend(q.map(u64::from));
-        for row in &dp[..T] {
-            witness.extend(row);
+        w.0.extend(dp.as_flattened());
+        // `periodW`, period by period.
+        let (mut paid, mut spent, mut from_) = (0, 0, initial);
+        for (t, n) in q.iter().enumerate() {
+            let there = |t: usize| v.available >> t & 1 == 1;
+            w.push(mask(there(t)));
+            if t != 0 {
+                w.push(mask(there(t - 1)));
+                w.push(if there(t - 1) { v.on } else { v.start });
+            }
+            let steps = w.push(v.steps(t));
+            let price = w.pick(buses, bus, m.price(t, v.bus).into());
+            (1..LEVELS as u64).for_each(|k| w.0.push(k * price));
+            for n in 0..LEVELS {
+                let after = dp.get(t + 1).map(|d| d[n]);
+                let right = costs[n] + after.unwrap_or(0);
+                let room = w.push(right - n as u64 * price);
+                w.push(right);
+                if after.is_some() {
+                    w.push(right);
+                }
+                for (p, d) in dp[t].iter().enumerate() {
+                    let on = w.push(mask(steps >> (5 * p + n) & 1 == 1));
+                    let least = w.push(on & d);
+                    w.push(carries(room, !least, 1));
+                }
+            }
+            let l = usize::from(*n);
+            w.choose(LEVELS, l);
+            let row = w.pick(LEVELS, from_, steps >> (5 * from_));
+            w.pick(LEVELS, l, row >> l);
+            w.pick(LEVELS, l, costs[l]);
+            spent = w.push(spent + costs[l]);
+            w.pick(LEVELS, l, l as u64 * price);
+            paid = w.push(paid + l as u64 * price);
+            w.pick(LEVELS, l, l as u64);
+            (0..shape.groups()).for_each(|g| {
+                w.pick(buses, bus, values[t * shape.groups() + g]);
+            });
+            from_ = l;
         }
-        let rel = Local {
-            m,
-            slot: self.slot,
-            plant: expected,
-            port: root,
-        };
-        if rel.residual(&mut Clear, &witness) != 0 {
-            return Err(Error::Certificate);
-        }
-        let proof = proof::prove_local(&Pinned(&rel), &witness, rng)?;
-        let shares = port.map(|x| share_word(x, rng));
-        let mut packets = array::from_fn(|i| DispatchPacket {
-            port: array::from_fn(|k| shares[k].0[i]),
-            sums: [Fp::ZERO; 8],
-        });
-        let vals: [u64; 8] = array::from_fn(|k| match k {
-            0..6 => (packed >> (3 * k)) & 7,
-            6 => cost,
-            _ => lower,
-        });
-        for (k, x) in vals.into_iter().enumerate() {
-            let a = rng.fp();
-            let b = rng.fp();
-            for (p, v) in packets.iter_mut().zip([a, b, Fp::new(x) - a - b]) {
-                p.sums[k] = v;
+        let low = w.pick(LEVELS, initial, dp[0][initial]);
+        w.0.extend([over, low + paid, low + paid + over]);
+        debug_assert_eq!(low + paid + over, spent);
+        // The note.
+        w.0.extend(words32(&note.owner_root));
+        w.0.extend([0; 4]);
+        w.0.extend(note.salt.chunks(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes"))));
+        w.0.extend(&turboshake12_commit_trace(&note.preimage(), 0x1f).expect("a note is one block")[..325]);
+        // The pieces.
+        pieces.iter().for_each(|p| w.0.extend(&p.values));
+        for p in pieces {
+            for (c, salt) in p.salts.iter().enumerate() {
+                w.0.extend(salt);
+                w.0.extend(sealed(PIECE_TAG, &piece_words(&p.values, c, salt)).0);
             }
         }
-        Ok((LocalCertificate { port: root, proof }, packets))
-    }
-}
-struct Balance<'a> {
-    m: &'a Market,
-    locals: &'a [LocalCertificate],
-}
-
-fn signed_fp(v: i64) -> Fp {
-    if v >= 0 { Fp::new(v as u64) } else { -Fp::new(v.unsigned_abs()) }
-}
-
-/// `LocalStmt.params`: the prices `p[t][bus]` as field elements, the 13 plant and 13 port digest
-/// limbs, and the 8 `u32` header limbs of each seal (`48` parameters total).
-fn local_params(
-    epoch: Epoch,
-    slot: u64,
-    prices: &[[i16; B]; T],
-    plant: [Fp; seal::DIGEST_LIMBS],
-    port: [Fp; seal::DIGEST_LIMBS],
-) -> Vec<Fp> {
-    let mut v: Vec<Fp> = prices.iter().flatten().map(|&p| signed_fp(i64::from(p))).collect();
-    v.extend(plant);
-    v.extend(port);
-    v.extend(seal::header_limbs([PLANT_TAG, epoch[0], epoch[1], slot]));
-    v.extend(seal::header_limbs([PORT_TAG, epoch[0], epoch[1], slot]));
-    v
-}
-
-/// `BalanceStmt.params`: the demand per `(period, bus)`, the gap cap, each port digest's 13 limbs,
-/// and the 8 `u32` header limbs of each provider's port seal (`7 + 21 * n` parameters total).
-fn balance_params(
-    epoch: Epoch,
-    demand: &[[u32; B]; T],
-    gap: i64,
-    digests: &[[Fp; seal::DIGEST_LIMBS]],
-) -> Vec<Fp> {
-    let mut v: Vec<Fp> = demand.iter().flatten().map(|&d| Fp::new(u64::from(d))).collect();
-    v.push(signed_fp(gap));
-    for d in digests {
-        v.extend(d);
-    }
-    for i in 0..digests.len() {
-        v.extend(seal::header_limbs([PORT_TAG, epoch[0], epoch[1], i as u64]));
-    }
-    v
-}
-
-impl Balance<'_> {
-    fn gap_cap(&self) -> i64 {
-        // Sum demand * price is bounded by 6 * 2^32 * 2^15.
-        let revenue: i64 = self
-            .m
-            .demand
-            .iter()
-            .flatten()
-            .zip(self.m.prices.iter().flatten())
-            .map(|(q, p)| i64::from(*q) * i64::from(*p))
-            .sum();
-        i64::from(self.m.epsilon) + revenue - self.locals.len() as i64 * (T as i64) * (SHIFT as i64)
-    }
-
-}
-impl PinnedWitness for Balance<'_> {
-    const NAME: &'static str = "dark-dispatch/balance/v1";
-    fn shape(&self) -> usize {
-        self.locals.len()
-    }
-    fn width(&self) -> usize {
-        PORT * self.locals.len()
-    }
-    fn statement(&self) -> Digest {
-        let mut v = context(self.m);
-        v.extend(b"/balance");
-        v.extend((self.locals.len() as u64).to_le_bytes());
-        for loc in self.locals {
-            v.extend(loc.port);
+        for k in 0..shape.width() {
+            pieces.iter().fold(0, |s, p| w.add(s, p.values[k]));
         }
-        hash_leaf(&v)
-    }
-    /// The parameter values (`Dsig.DarkCoord.Dispatch.BalanceStmt.params`). `None` if a digest is
-    /// malformed.
-    fn param_values(&self) -> Option<Vec<Fp>> {
-        let digests: Vec<_> = self.locals.iter().map(|loc| seal::unpack_digest(&loc.port)).collect();
-        Some(balance_params(self.m.epoch, &self.m.demand, self.gap_cap(), &digests))
+        w
     }
 
-    /// Base witness in the circuit's allocation order (`balanceR`) after the parameters: per
-    /// port the six 3-bit injection cells, the 14 high injection bits, the 16 cost bits, the 23
-    /// lower-bound bits and the eight salt limbs, then the 52 bits of
-    /// `gap - (sum cost - sum lower)`.
-    fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
-        let bits = |out: &mut Vec<C::W>, w: C::W, lo: u32, count: u32| {
-            out.extend((0..count).map(|j| w.shr(lo + j).mask(1)));
-        };
-        let mut out: Vec<C::W> = Vec::new();
-        let (mut cost, mut lower) = (C::W::default(), C::W::default());
-        for port in x.chunks_exact(PORT) {
-            for k in 0..6 {
-                bits(&mut out, port[0], 3 * k, 3);
+    /// Lean `sumCircuit`, of the pieces `held` of the first providers of `room`.
+    fn sum(seals: usize, room: usize, held: &[&Piece], digests: &[Vec<Digest>]) -> (Self, Vec<u64>) {
+        let width = PER_SEAL * seals;
+        let (mut w, mut total) = (Trace(vec![]), vec![0u64; width]);
+        let none = Piece { number: 0, values: vec![0; width], salts: vec![[0; 4]; seals] };
+        for i in 0..room {
+            let p = held.get(i).copied().unwrap_or(&none);
+            w.0.extend(&total);
+            w.push(mask(i < held.len()));
+            (0..seals).for_each(|c| w.0.extend(digests.get(i).map_or([0; 7], |d| digest50_pub_words(&d[c]))));
+            w.0.extend(&p.values);
+            for (c, salt) in p.salts.iter().enumerate() {
+                w.0.extend(salt);
+                w.0.extend(sealed(PIECE_TAG, &piece_words(&p.values, c, salt)).0);
             }
-            bits(&mut out, port[0], 18, 14);
-            bits(&mut out, port[1], 0, 16);
-            bits(&mut out, port[2], 0, 23);
-            for &sw in &port[3..PORT] {
-                out.extend([sw.mask(0xFFFF_FFFF), sw.shr(32)]);
+            for (s, x) in total.iter_mut().zip(&p.values) {
+                *s = w.add(*s, *x);
             }
-            for w in [
-                port[0].mask(0xFFFF_FFFF),
-                port[1].mask(0xFFFF),
-                port[2].mask((1 << 23) - 1),
-                port[3],
-                port[4],
-                port[5],
-                port[6],
-            ] {
-                bits(&mut out, w, 0, 32);
-                bits(&mut out, w, 32, 32);
-            }
-            cost = c.add(cost, port[1].mask(0xFFFF));
-            lower = c.add(lower, port[2].mask((1 << 23) - 1));
         }
-        let excess = c.sub(cost, lower);
-        let slack = c.sub(C::W::public(self.gap_cap() as u64), excess);
-        bits(&mut out, slack, 0, 52);
-        Ok(out)
+        w.0.extend(&total);
+        (w, total)
     }
 }
-pub struct DispatchCustodian {
-    ports: Vec<[u64; PORT]>,
-    totals: [Fp; 8],
+
+/// A piece's sum over the providers, with the proof of one custodian that holds it.
+#[derive(Clone)]
+pub struct PieceSum {
+    pub total: Vec<u64>,
+    pub proof: SlabCircuitProof,
 }
-impl Default for DispatchCustodian {
-    fn default() -> Self {
-        Self {
-            ports: Vec::new(),
-            totals: [Fp::ZERO; 8],
-        }
+
+/// The digests of piece `a`, of each provider.
+fn column(shape: Shape, plans: &[PlanCertificate], a: usize) -> Vec<Vec<Digest>> {
+    plans.iter().map(|p| p.pieces[a * shape.seals()..(a + 1) * shape.seals()].to_vec()).collect()
+}
+
+/// Lean `sumPub`.
+fn sum_words(shape: Shape, room: usize, digests: &[Vec<Digest>], total: &[u64]) -> Vec<u64> {
+    let mut w = vec![0; shape.width()];
+    for i in 0..room {
+        w.push(mask(i < digests.len()));
+        (0..shape.seals()).for_each(|c| w.extend(digests.get(i).map_or([0; 7], |d| digest50_pub_words(&d[c]))));
     }
+    w.extend(total);
+    w
 }
-impl DispatchCustodian {
-    fn replica_digest(&self) -> Digest {
-        let mut h = dsig_field::keccak::Sponge::new(12);
-        h.absorb(b"dark-dispatch/replica/v1")
-            .absorb(&(self.ports.len() as u64).to_le_bytes());
-        for v in self.ports.iter().flatten() {
-            h.absorb(&v.to_le_bytes());
-        }
-        for v in self.totals {
-            h.absorb(&v.to_bytes());
-        }
-        let mut d = [0; 50];
-        h.finalize_into(dsig_field::keccak::DOMAIN_LEAF, &mut d);
-        d
-    }
-    pub fn ingest(&mut self, p: DispatchPacket) {
-        for (s, x) in self.totals.iter_mut().zip(p.sums) {
-            *s += x;
-        }
-        self.ports.push(p.port);
-    }
+
+fn sum_binding(m: &Market, committee: Committee, a: usize) -> Digest {
+    digest50_framed(b"dark-dispatch/sum/v2", &[&m.digest(committee), &(a as u64).to_le_bytes()])
 }
-pub fn certify_balance(
-    m: &Market,
-    locals: &[LocalCertificate],
-    parties: [&DispatchCustodian; 3],
-    rng: &mut XofRng,
-) -> Result<AggregateProof, Error> {
-    let mut engine = Replicated::new(rng);
-    let x = balance_witness(locals, parties.map(Some), &mut crate::active::Checked::new(&mut engine))?;
-    Ok(AggregateProof(proof::prove(
-        &Pinned(&Balance { m, locals }),
-        &x,
-        rng,
-    )?))
-}
-pub fn certify_balance_role<L: Channels>(
-    m: &Market,
-    locals: &[LocalCertificate],
-    own: &DispatchCustodian,
-    adjacent: &DispatchCustodian,
-    role: &mut Role<L>,
-) -> Result<AggregateProof, Error> {
-    let mut views = [None; 3];
-    views[role.index] = Some(own);
-    views[(role.index + 1) % 3] = Some(adjacent);
-    let balance = Balance { m, locals };
-    let rel = Pinned(&balance);
-    role.agree(&proof::to_words(&balance.statement()))?;
-    role.check_replicas(&own.replica_digest(), &adjacent.replica_digest())?;
-    let x = balance_witness(locals, views, &mut crate::active::Checked::new(role))?;
-    Ok(AggregateProof(proof::prove_role(&rel, &x, role)?))
-}
-fn balance_witness(
-    locals: &[LocalCertificate],
-    parties: [Option<&DispatchCustodian>; 3],
-    c: &mut impl Physical,
-) -> Result<Vec<Shares<u64>>, Error> {
-    if locals.is_empty()
-        || locals.len() > 65535
-        || parties
-            .iter()
-            .flatten()
-            .any(|p| p.ports.len() != locals.len())
-    {
+
+/// Whether the certificates are as many as a dispatch takes, and have the digests of all pieces.
+fn check_plans(m: &Market, committee: Committee, plans: &[PlanCertificate]) -> Result<(), Error> {
+    m.check(committee)?;
+    let digests = committee.pieces().len() * m.shape.seals();
+    if plans.is_empty() || plans.len() > room(m.shape) || plans.iter().any(|p| p.pieces.len() != digests) {
         return Err(Error::Shape);
-    }
-    // Equality opens one acceptance bit. A malformed share cannot publish a bus imbalance.
-    let mut bad = Shares::default();
-    for k in 0..8 {
-        let v = crate::dark_fba::field_value(
-            c,
-            array::from_fn(|i| parties[i].map_or(Fp::ZERO, |p| p.totals[k])),
-        );
-        let mut matching = Shares::default();
-        for s in 0..locals.len() {
-            let w = if k < 6 { 0 } else { k - 5 };
-            let part = Shares(array::from_fn(|i| parties[i].map_or(0, |p| p.ports[s][w])));
-            let part = if k < 6 {
-                part.shr(3 * k as u32).mask(7)
-            } else {
-                part
-            };
-            matching = c.add(matching, part);
-        }
-        bad = c.or(bad, v.xor(matching));
-    }
-    let consistent = c.eq(bad, Shares::default());
-    if c.reveal(consistent)? != 1 {
-        return Err(Error::Share);
-    }
-    let x: Vec<_> = (0..locals.len())
-        .flat_map(|slot| {
-            (0..PORT).map(move |k| {
-                Shares(array::from_fn(|i| {
-                    parties[i].map_or(0, |p| p.ports[slot][k])
-                }))
-            })
-        })
-        .collect();
-    c.status()?;
-    Ok(x)
-}
-pub fn verify(
-    m: &Market,
-    expected_plants: &[Digest],
-    locals: &[LocalCertificate],
-    p: &AggregateProof,
-) -> Result<(), Error> {
-    verify_locals(m, expected_plants, locals)?;
-    proof::verify(&Pinned(&Balance { m, locals }), &p.0)
-}
-
-fn verify_locals(
-    m: &Market,
-    expected_plants: &[Digest],
-    locals: &[LocalCertificate],
-) -> Result<(), Error> {
-    if locals.len() != expected_plants.len() || locals.is_empty() || locals.len() > 65535 {
-        return Err(Error::Shape);
-    }
-    for (i, (root, local)) in expected_plants.iter().zip(locals).enumerate() {
-        proof::verify(
-            &Pinned(&Local {
-                m,
-                slot: i,
-                plant: *root,
-                port: local.port,
-            }),
-            &local.proof,
-        )?;
     }
     Ok(())
 }
 
-impl DispatchPacket {
-    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        for x in self.port {
-            w.write_all(&x.to_le_bytes())?;
+/// A custodian, and the pieces it has of each provider.
+#[derive(Clone)]
+pub struct Custodian {
+    seat: u8,
+    committee: Committee,
+    shape: Shape,
+    held: Vec<Packet>,
+}
+
+impl Custodian {
+    pub fn new(seat: u8, committee: Committee, shape: Shape) -> Result<Self, Error> {
+        if !committee.sound() || seat >= committee.seats {
+            return Err(Error::Shape);
         }
-        for x in self.sums {
-            w.write_all(&x.to_bytes())?;
+        Ok(Custodian { seat, committee, shape, held: vec![] })
+    }
+
+    /// Take the next provider's packet, when it is the pieces of its public digests that this seat holds. A custodian that holds one of them can give it on to another
+    /// that holds it too.
+    pub fn ingest(&mut self, plan: &PlanCertificate, packet: Packet) -> Result<(), Error> {
+        let (seals, holds) = (self.shape.seals(), self.committee.held_by(self.seat));
+        let is = |p: &Piece| {
+            p.values.len() == self.shape.width() && p.salts.len() == seals
+                && (0..seals).all(|c| plan.pieces.get(p.number * seals + c) == Some(&sealed(PIECE_TAG, &piece_words(&p.values, c, &p.salts[c])).1))
+        };
+        if !packet.0.iter().map(|p| p.number).eq(holds) || !packet.0.iter().all(is) {
+            return Err(Error::Share);
         }
+        self.held.push(packet);
         Ok(())
     }
-    pub fn read_from(r: &mut impl std::io::Read) -> Result<Self, Error> {
-        let mut port = [0; PORT];
-        let mut sums = [Fp::ZERO; 8];
-        for x in &mut port {
-            *x = u64::from_le_bytes(proof::take(r)?);
-        }
-        for x in &mut sums {
-            *x = Fp::from_bytes(&proof::take(r)?).ok_or(Error::Encoding)?;
-        }
-        Ok(Self { port, sums })
+
+    /// The pieces that this seat answers for.
+    pub fn holds(&self) -> Vec<usize> {
+        self.committee.held_by(self.seat)
+    }
+
+    /// The sum of piece `a` over the providers `plans`, whose packets came in this order.
+    pub fn answer(&self, m: &Market, plans: &[PlanCertificate], a: usize, profile: BinZkProfile, rng: &mut XofRng) -> Result<PieceSum, Error> {
+        check_plans(m, self.committee, plans)?;
+        let held: Option<Vec<&Piece>> = self.held.iter().map(|p| p.0.iter().find(|p| p.number == a)).collect();
+        let held = held.filter(|h| h.len() == plans.len()).ok_or(Error::Share)?;
+        let seals = m.shape.seals();
+        let (room, circuit) = sum_circuit(seals, plans.len()).ok_or(Error::Shape)?;
+        let digests = column(m.shape, plans, a);
+        let (trace, total) = Trace::sum(seals, room, &held, &digests);
+        let public = sum_words(m.shape, room, &digests, &total);
+        let proof = prove_slab_circuit(circuit, &public, &trace.0, &sum_binding(m, self.committee, a), profile, Destination::Offchain, rng);
+        Ok(PieceSum { total, proof: proof.map_err(|_| Error::Certificate)? })
     }
 }
-impl LocalCertificate {
-    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        w.write_all(&self.port)?;
-        self.proof.write_to(w)
+
+/// Whether `s` is the sum of piece `a` over `plans`.
+pub fn verify_sum(m: &Market, committee: Committee, plans: &[PlanCertificate], a: usize, s: &PieceSum, profile: BinZkProfile) -> Result<(), Error> {
+    check_plans(m, committee, plans)?;
+    if a >= committee.pieces().len() || s.total.len() != m.shape.width() {
+        return Err(Error::Shape);
     }
-    pub fn read_checked(
-        m: &Market,
-        slot: usize,
-        expected: Digest,
-        r: &mut impl std::io::Read,
-    ) -> Result<Self, Error> {
-        let port = proof::take(r)?;
-        let rel = Local {
-            m,
-            slot,
-            plant: expected,
-            port,
-        };
-        Ok(Self {
-            port,
-            proof: proof::read_checked(&Pinned(&rel), r, true)?.ok_or(Error::Encoding)?,
-        })
-    }
+    let (room, circuit) = sum_circuit(m.shape.seals(), plans.len()).ok_or(Error::Shape)?;
+    let public = sum_words(m.shape, room, &column(m.shape, plans, a), &s.total);
+    verify_slab_circuit(circuit, &public, &sum_binding(m, committee, a), profile, Destination::Offchain, &s.proof).map_err(|_| Error::Certificate)
 }
-pub fn verify_balance_encoded(
-    m: &Market,
-    expected: &[Digest],
-    locals: &[LocalCertificate],
-    r: &mut impl std::io::Read,
-) -> Result<(), Error> {
-    verify_locals(m, expected, locals)?;
-    proof::read_checked(&Pinned(&Balance { m, locals }), r, false).map(|_| ())
+
+/// The sum of every piece, in order.
+#[derive(Clone)]
+pub struct Balance(pub Vec<PieceSum>);
+
+/// Take for each piece the first answer whose proof holds. An answer is a piece's number and its sum, from whomever. `Err` is a piece without one.
+pub fn collect(m: &Market, committee: Committee, plans: &[PlanCertificate], answers: impl IntoIterator<Item = (usize, PieceSum)>, profile: BinZkProfile) -> Result<Balance, Error> {
+    let mut sums: Vec<Option<PieceSum>> = vec![None; committee.pieces().len()];
+    for (a, s) in answers {
+        if sums.get(a).is_some_and(Option::is_none) && verify_sum(m, committee, plans, a, &s, profile).is_ok() {
+            sums[a] = Some(s);
+        }
+    }
+    sums.into_iter().collect::<Option<_>>().map(Balance).ok_or(Error::Share)
+}
+
+/// Check that these providers, whose sealed plants are `plants`, serve the demand of `m` within `epsilon` of the least cost (Lean `accepted_dispatch`).
+pub fn verify(m: &Market, committee: Committee, plants: &[Digest], plans: &[PlanCertificate], balance: &Balance, profile: BinZkProfile) -> Result<(), Error> {
+    check_plans(m, committee, plans)?;
+    if plants.len() != plans.len() || balance.0.len() != committee.pieces().len() {
+        return Err(Error::Shape);
+    }
+    if gap(m, balance)? > m.epsilon.into() {
+        return Err(Error::Certificate);
+    }
+    let circuit = m.check(committee)?;
+    for (place, (plant, c)) in plants.iter().zip(plans).enumerate() {
+        verify_slab_circuit(circuit, &m.plan_words(place, plant, &c.cm, &c.pieces), &plan_binding(m, committee, place), profile, Destination::Offchain, &c.proof).map_err(|_| Error::Certificate)?;
+    }
+    balance.0.iter().enumerate().try_for_each(|(a, s)| verify_sum(m, committee, plans, a, s, profile))
+}
+
+/// How far the plans are from their bounds together, when they serve the demand.
+pub fn gap(m: &Market, balance: &Balance) -> Result<u64, Error> {
+    if balance.0.iter().any(|s| s.total.len() != m.shape.width()) {
+        return Err(Error::Shape);
+    }
+    let all = |k: usize| balance.0.iter().fold(0u64, |x, s| x.wrapping_add(s.total[k]));
+    let groups = m.shape.groups();
+    let serves = (0..m.shape.values() - 1).all(|k| all(k) == m.wanted(k / groups, k % groups));
+    if serves { Ok(all(m.shape.values() - 1)) } else { Err(Error::Certificate) }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn plant() -> Plant {
-        Plant {
-            bus: 0,
-            minimum: 1,
-            capacity: 4,
-            up: 2,
-            down: 2,
-            initial: 0,
-            available: [true; 3],
-            first_width: 2,
-            marginal: [4, 7],
-        }
-    }
-    fn market() -> Market {
-        Market {
-            epoch: [4, 7],
-            prices: [[3, -4]; 3],
-            demand: [[1, 0], [0, 0], [1, 0]],
-            epsilon: 2,
-        }
-    }
-    #[test]
-    fn full_local_and_shared_proofs_certify_positive_gap() {
-        let mut rng = XofRng::from_seed([11; 32]);
-        let mut m = market();
-        m.demand[1][1] = 1;
-        m.epsilon = 10;
-        let mut locals = vec![];
-        let mut roots = vec![];
-        let mut parties: [DispatchCustodian; 3] = array::from_fn(|_| Default::default());
-        for (slot, q) in [[1, 0, 1], [0, 1, 0]].into_iter().enumerate() {
-            let g = Plant {
-                bus: slot as u8,
-                ..plant()
-            };
-            let (p, root) = Provider::enroll(m.epoch, slot, g, &mut rng).unwrap();
-            let (local, packets) = p.certify(&m, root, Some(q), &mut rng).unwrap();
-            for (c, packet) in parties.iter_mut().zip(packets) {
-                let mut bytes = Vec::new();
-                packet.write_to(&mut bytes).unwrap();
-                c.ingest(DispatchPacket::read_from(&mut bytes.as_slice()).unwrap());
-            }
-            locals.push(local);
-            roots.push(root);
-        }
-        #[cfg(unix)]
-        let proof = std::thread::scope(|scope| {
-            use crate::committee::UnixRing;
-            use std::os::unix::net::UnixStream;
-            let mut edges: [_; 3] = array::from_fn(|_| {
-                let (a, b) = UnixStream::pair().unwrap();
-                (Some(a), Some(b))
-            });
-            let jobs: Vec<_> = (0..3)
-                .map(|i| {
-                    let prev = edges[(i + 2) % 3].1.take().unwrap();
-                    let next = edges[i].0.take().unwrap();
-                    let own = &parties[i];
-                    let peer = &parties[(i + 1) % 3];
-                    let market = &m;
-                    let certs = &locals;
-                    scope.spawn(move || {
-                        let mut role = Role::new(i, UnixRing::new(i, prev, next).unwrap()).unwrap();
-                        certify_balance_role(market, certs, own, peer, &mut role).unwrap()
-                    })
-                })
-                .collect();
-            jobs.into_iter().map(|j| j.join().unwrap()).last().unwrap()
-        });
-        #[cfg(not(unix))]
-        let proof = certify_balance(&m, &locals, parties.each_ref(), &mut rng).unwrap();
-        verify(&m, &roots, &locals, &proof).unwrap();
-        let mut tight = m.clone();
-        tight.epsilon = 9;
-        assert!(certify_balance(&tight, &locals, parties.each_ref(), &mut rng).is_err());
-        let mut imbalance = m.clone();
-        imbalance.demand[0][1] = 1;
-        assert!(certify_balance(&imbalance, &locals, parties.each_ref(), &mut rng).is_err());
-        roots[0][49] ^= 1;
-        assert!(verify(&m, &roots, &locals, &proof).is_err());
-        parties[1].totals[2] += Fp::ONE;
-        assert!(matches!(
-            certify_balance(&m, &locals, parties.each_ref(), &mut rng),
-            Err(Error::Share)
-        ));
-    }
-    /// The balance circuit's seal rows bind each public port digest to the port opening the
-    /// custodians hold: a well-formed digest of a different port fails to prove.
-    #[test]
-    fn balance_rejects_a_port_digest_its_opening_does_not_seal_to() {
-        let mut rng = XofRng::from_seed([23; 32]);
-        let mut m = market();
-        m.demand[1][1] = 1;
-        m.epsilon = 10;
-        let mut locals = vec![];
-        let mut parties: [DispatchCustodian; 3] = array::from_fn(|_| Default::default());
-        for (slot, q) in [[1, 0, 1], [0, 1, 0]].into_iter().enumerate() {
-            let g = Plant { bus: slot as u8, ..plant() };
-            let (p, root) = Provider::enroll(m.epoch, slot, g, &mut rng).unwrap();
-            let (local, packets) = p.certify(&m, root, Some(q), &mut rng).unwrap();
-            for (c, packet) in parties.iter_mut().zip(packets) {
-                c.ingest(packet);
-            }
-            locals.push(local);
-        }
-        certify_balance(&m, &locals, parties.each_ref(), &mut rng).expect("honest balance proves");
-        let mut port: [u64; PORT] = array::from_fn(|k| parties.iter().fold(0, |a, p| a ^ p.ports[0][k]));
-        port[3] ^= 1;
-        locals[0].port = digest(&tagged(PORT_TAG, m.epoch, 0, &port));
-        assert_eq!(
-            certify_balance(&m, &locals, parties.each_ref(), &mut rng).err(),
-            Some(Error::Certificate)
-        );
-    }
-    /// A prover whose statement and public claims name one market while its witness fills the
-    /// public wires of another.
-    struct BalanceLiar<'a> {
-        stated: Balance<'a>,
-        witnessed: Balance<'a>,
-    }
-
-    impl PinnedWitness for BalanceLiar<'_> {
-        const NAME: &'static str = <Balance<'_> as PinnedWitness>::NAME;
-        fn shape(&self) -> usize {
-            self.stated.shape()
-        }
-        fn statement(&self) -> Digest {
-            self.stated.statement()
-        }
-        fn width(&self) -> usize {
-            self.stated.width()
-        }
-        fn param_values(&self) -> Option<Vec<Fp>> {
-            self.stated.param_values()
-        }
-        fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
-            self.witnessed.base(c, x)
-        }
-    }
-
-    /// The demand is a parameter fixed in the proved tape: a witness that balances against one
-    /// demand does not satisfy the tape instantiated for another demand with the same gap cap
-    /// (proving fails on the demand rows).
-    #[test]
-    fn balance_demand_is_fixed_in_the_proved_tape() {
-        let mut rng = XofRng::from_seed([29; 32]);
-        let mut m = market();
-        m.demand[1][1] = 1;
-        m.epsilon = 10;
-        let mut locals = vec![];
-        let mut parties: [DispatchCustodian; 3] = array::from_fn(|_| Default::default());
-        for (slot, q) in [[1, 0, 1], [0, 1, 0]].into_iter().enumerate() {
-            let g = Plant { bus: slot as u8, ..plant() };
-            let (p, root) = Provider::enroll(m.epoch, slot, g, &mut rng).unwrap();
-            let (local, packets) = p.certify(&m, root, Some(q), &mut rng).unwrap();
-            for (c, packet) in parties.iter_mut().zip(packets) {
-                c.ingest(packet);
-            }
-            locals.push(local);
-        }
-        let x: Vec<u64> = (0..locals.len())
-            .flat_map(|s| (0..PORT).map(move |k| (s, k)))
-            .map(|(s, k)| parties.iter().fold(0, |a, p| a ^ p.ports[s][k]))
-            .collect();
-        // Move one unit of bus-1 demand from period 1 to period 2: the price is the same, so the
-        // gap cap is unchanged and only the demand rows can fail.
-        let mut other = m.clone();
-        other.demand[1][1] = 0;
-        other.demand[2][1] = 1;
-        assert_eq!(Balance { m: &other, locals: &locals }.gap_cap(), Balance { m: &m, locals: &locals }.gap_cap());
-        let honest = proof::prove_local(&Pinned(&Balance { m: &m, locals: &locals }), &x, &mut rng).expect("honest");
-        proof::verify(&Pinned(&Balance { m: &m, locals: &locals }), &honest).expect("honest balance verifies");
-        assert!(proof::verify(&Pinned(&Balance { m: &other, locals: &locals }), &honest).is_err());
-        let liar = BalanceLiar { stated: Balance { m: &other, locals: &locals }, witnessed: Balance { m: &m, locals: &locals } };
-        assert_eq!(proof::prove_local(&Pinned(&liar), &x, &mut rng).err(), Some(Error::Certificate));
-    }
-
-    #[test]
-    fn ramp_and_bellman_violations_fail_on_resealed_witnesses() {
-        let mut rng = XofRng::from_seed([5; 32]);
-        let m = market();
-        let mut g = plant();
-        g.up = 1;
-        g.initial = 1;
-        let (provider, root) = Provider::enroll(m.epoch, 0, g, &mut rng).unwrap();
-        assert!(matches!(
-            provider.certify(&m, root, Some([2, 4, 4]), &mut rng),
-            Err(Error::Admission)
-        ));
-        let (dp, _) = g.solve(&m);
-        let evaluate = |q: [u8; 3], inflate: u64| {
-            let lower = dp[0][g.initial as usize] + inflate;
-            let packed = q
-                .iter()
-                .enumerate()
-                .map(|(t, v)| u64::from(*v) << (6 * t))
-                .sum();
-            let port = [
-                packed,
-                q.into_iter().map(|v| g.cost(v)).sum(),
-                lower,
-                1,
-                2,
-                3,
-                4,
-            ];
-            let mut x = vec![g.pack()];
-            x.extend(provider.local.salt);
-            x.extend(port);
-            x.extend(q.map(u64::from));
-            for row in &dp[..T] {
-                x.extend(row);
-            }
-            x[5 + PORT + T + g.initial as usize] += inflate;
-            Local {
-                m: &m,
-                slot: 0,
-                plant: root,
-                port: digest(&tagged(PORT_TAG, m.epoch, 0, &port)),
-            }
-            .residual(&mut Clear, &x)
-        };
-        assert_eq!(evaluate([2, 3, 3], 0), 0);
-        assert_ne!(evaluate([2, 4, 4], 0), 0);
-        assert_ne!(evaluate([2, 3, 3], 1), 0);
-        g.available = [true, false, true];
-        assert!(g.step(1, 2, 0));
-        assert!(g.step(2, 0, 4));
-        g.available = [true, true, true];
-        assert!(!g.step(2, 0, 4));
-    }
-    /// The loaded local circuit accepts the honest certificate and rejects, with the port
-    /// resealed so that only the economics can fail, a ramp violation and an inflated lower bound.
-    #[test]
-    fn local_circuit_rejects_ramp_and_bellman_violations() {
-        let mut rng = XofRng::from_seed([31; 32]);
-        let m = market();
-        let mut g = plant();
-        g.up = 1;
-        g.initial = 1;
-        let (provider, root) = Provider::enroll(m.epoch, 0, g, &mut rng).unwrap();
-        let (dp, _) = g.solve(&m);
-        let witness = |q: [u8; 3], inflate: u64| {
-            let lower = dp[0][g.initial as usize] + inflate;
-            let packed = q.iter().enumerate().map(|(t, v)| u64::from(*v) << (6 * t)).sum();
-            let port = [packed, q.into_iter().map(|v| g.cost(v)).sum(), lower, 1, 2, 3, 4];
-            let mut x = vec![g.pack()];
-            x.extend(provider.local.salt);
-            x.extend(port);
-            x.extend(q.map(u64::from));
-            for row in &dp[..T] {
-                x.extend(row);
-            }
-            x[5 + PORT + T + g.initial as usize] += inflate;
-            (x, digest(&tagged(PORT_TAG, m.epoch, 0, &port)))
-        };
-        let (x, port) = witness([2, 3, 3], 0);
-        let rel = Local { m: &m, slot: 0, plant: root, port };
-        let proof = proof::prove_local(&Pinned(&rel), &x, &mut rng).expect("honest local certificate");
-        proof::verify(&Pinned(&rel), &proof).expect("honest local proof verifies");
-        assert!(proof::verify(&Pinned(&Local { slot: 1, ..rel }), &proof).is_err());
-        for (q, inflate) in [([2, 4, 4], 0), ([2, 3, 3], 1)] {
-            let (x, port) = witness(q, inflate);
-            let rel = Local { m: &m, slot: 0, plant: root, port };
-            assert_eq!(proof::prove_local(&Pinned(&rel), &x, &mut rng).err(), Some(Error::Certificate), "{q:?} +{inflate}");
-        }
-    }
-    /// The loaded local circuit rejects a plant `Plant::valid` rejects, sealed to the plant
-    /// digest and certified with its own optimal plan and table, so that only validity can fail:
-    /// an initial level strictly between `0` and the minimum, and a capacity above `4`.
-    #[test]
-    fn local_circuit_rejects_an_invalid_plant() {
-        let mut rng = XofRng::from_seed([32; 32]);
-        let m = market();
-        let certificate = |g: Plant| {
-            let salt = [5, 6, 7, 8];
-            let root = digest(&tagged(PLANT_TAG, m.epoch, 0, &[g.pack(), salt[0], salt[1], salt[2], salt[3]]));
-            let (dp, q) = g.solve(&m);
-            let lower = dp[0][g.initial as usize];
-            let packed = q.iter().enumerate().map(|(t, v)| u64::from(*v) << (6 * t)).sum();
-            let port = [packed, q.into_iter().map(|v| g.cost(v)).sum(), lower, 1, 2, 3, 4];
-            let mut x = vec![g.pack()];
-            x.extend(salt);
-            x.extend(port);
-            x.extend(q.map(u64::from));
-            for row in &dp[..T] {
-                x.extend(row);
-            }
-            (root, digest(&tagged(PORT_TAG, m.epoch, 0, &port)), x)
-        };
-        let (plant_root, port, x) = certificate(plant());
-        let rel = Local { m: &m, slot: 0, plant: plant_root, port };
-        proof::prove_local(&Pinned(&rel), &x, &mut rng).expect("the same construction on a valid plant proves");
-        let mut low = plant();
-        low.minimum = 2;
-        low.initial = 1;
-        let mut wide = plant();
-        wide.capacity = 5;
-        for (name, g) in [("initial below minimum", low), ("capacity 5", wide)] {
-            assert!(!g.valid());
-            let (plant_root, port, x) = certificate(g);
-            let rel = Local { m: &m, slot: 0, plant: plant_root, port };
-            assert_eq!(proof::prove_local(&Pinned(&rel), &x, &mut rng).err(), Some(Error::Certificate), "{name}");
-        }
-    }
-    fn kat_nums(s: &str) -> Vec<i128> {
-        if s.is_empty() { Vec::new() } else { s.split(',').map(|x| x.parse().unwrap()).collect() }
-    }
-    fn kat_fp(s: &str) -> Vec<Fp> {
-        kat_nums(s).into_iter().map(|x| Fp::from_canonical(x as u64).unwrap()).collect()
-    }
-    /// The Rust parameter values and the loader's instantiation are the Lean ones
-    /// (`LocalStmt.params`, `BalanceStmt.params`, `R1csSubst.instTape`) on the emitted samples.
-    #[test]
-    fn parameters_and_instantiation_match_lean() {
-        let kat = include_str!("../tests/kat/dark_circuits.kat.txt");
-        let inst = |stem: &str| -> [u8; 32] {
-            let hex = kat.lines().find_map(|l| l.strip_prefix(&format!("inst {stem} "))).unwrap();
-            crate::tape_loader::parse_pin_hex(hex).unwrap()
-        };
-        let local = kat.lines().find_map(|l| l.strip_prefix("params dispatch_local ")).unwrap();
-        let f: Vec<&str> = local.split(' ').collect();
-        let e = kat_nums(f[0]);
-        let p = kat_nums(f[2]);
-        let prices: [[i16; B]; T] = array::from_fn(|t| array::from_fn(|b| p[2 * t + b] as i16));
-        let plant: [Fp; seal::DIGEST_LIMBS] = kat_fp(f[3]).try_into().unwrap();
-        let port: [Fp; seal::DIGEST_LIMBS] = kat_fp(f[4]).try_into().unwrap();
-        let vals = local_params([e[0] as u64, e[1] as u64], f[1].parse().unwrap(), &prices, plant, port);
-        assert_eq!(vals, kat_fp(f[5]));
-        let c = crate::tape_loader::pinned_circuit("dark-dispatch/local/v1", 1).unwrap();
-        let mut t = crate::proof::Tape::new();
-        c.instantiate(&vals, &mut t);
-        assert_eq!(crate::tape_loader::tape_pin(&t, c.shape[0], c.shape[1]), inst("dispatch_local"));
-        let balance = kat.lines().find_map(|l| l.strip_prefix("params dispatch_balance_2 ")).unwrap();
-        let f: Vec<&str> = balance.split(' ').collect();
-        let e = kat_nums(f[0]);
-        let d = kat_nums(f[1]);
-        let demand: [[u32; B]; T] = array::from_fn(|t| array::from_fn(|b| d[2 * t + b] as u32));
-        let digests: Vec<[Fp; seal::DIGEST_LIMBS]> =
-            kat_fp(f[3]).chunks(seal::DIGEST_LIMBS).map(|c| c.try_into().unwrap()).collect();
-        let vals = balance_params([e[0] as u64, e[1] as u64], &demand, f[2].parse().unwrap(), &digests);
-        assert_eq!(vals, kat_fp(f[4]));
-        let c = crate::tape_loader::pinned_circuit("dark-dispatch/balance/v1", 2).unwrap();
-        let mut t = crate::proof::Tape::new();
-        c.instantiate(&vals, &mut t);
-        assert_eq!(crate::tape_loader::tape_pin(&t, c.shape[0], c.shape[1]), inst("dispatch_balance_2"));
-        // The encoder reproduces the pinned template itself (it is the Lean encoder).
-        let (_, _, _, bytes, _) = crate::tape_loader::CIRCUITS[0];
-        let root = dsig_field::dcbor::decode(bytes).unwrap();
-        let dsig_field::dcbor::Cbor::Map(kv) = root else { panic!() };
-        let mut tape_bytes = Vec::new();
-        dsig_field::dcbor::encode(&kv[1].1, &mut tape_bytes);
-        let mut want = [0u8; 32];
-        dsig_field::keccak::turboshake256(&tape_bytes, 0x21, &mut want);
-        assert_eq!(crate::tape_loader::tape_pin(&c.tape, c.shape[0], c.shape[1]), want);
-        // A parameter vector of the wrong length instantiates nothing that verifies.
-        let mut t = crate::proof::Tape::new();
-        c.instantiate(&vals[1..], &mut t);
-        assert!(t.invalid);
-    }
-    #[test]
-    fn private_dp_matches_independent_trajectory_enumeration() {
-        let mut m = market();
-        m.prices = [[10, -1], [-12, 4], [9, 7]];
-        for mask in 0..8 {
-            for initial in 0..=4 {
-                let mut g = plant();
-                g.initial = initial;
-                g.available = array::from_fn(|i| (mask >> i) & 1 == 1);
-                let (dp, chosen) = g.solve(&m);
-                let mut best = u64::MAX;
-                for a in 0..=4 {
-                    for b in 0..=4 {
-                        for c in 0..=4 {
-                            let schedule = [a, b, c];
-                            if [initial, a, b]
-                                .into_iter()
-                                .zip(schedule)
-                                .enumerate()
-                                .all(|(t, (p, q))| g.step(t, p, q))
-                            {
-                                best = best.min(
-                                    schedule
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(t, q)| g.reduced(&m, t, q))
-                                        .sum(),
-                                );
-                            }
-                        }
-                    }
-                }
-                assert_eq!(dp[0][initial as usize], best);
-                assert_eq!(
-                    chosen
-                        .into_iter()
-                        .enumerate()
-                        .map(|(t, q)| g.reduced(&m, t, q))
-                        .sum::<u64>(),
-                    best
-                );
-            }
-        }
-    }
-}
+#[path = "dark_dispatch_tests.rs"]
+mod tests;

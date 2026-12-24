@@ -242,8 +242,7 @@ pub fn load_pinned_clearing_tape(
 }
 
 /// A pin-authenticated Lean-emitted `R1csCircuit` (`Dsig.DarkCoord.R1csCircuit`): a named template
-/// whose first `num_params` wires are parameters, fixed to the statement's values by
-/// [`LoadedCircuit::instantiate`].
+/// whose first `num_params` wires are parameters, which a placement of it fixes to the statement's values.
 pub(crate) struct LoadedCircuit {
     pub(crate) tape: Tape,
     pub(crate) num_params: usize,
@@ -279,76 +278,9 @@ pub(crate) fn load_pinned_circuit(
     Ok(LoadedCircuit { tape, num_params, shape: [num_ticks, num_orders] })
 }
 
-/// `R1csSubst.substLin (paramMap vals)`: parameter terms fold into the constant, the other wires
-/// move down by the number of parameters, in order.
-fn inst_lin(l: &Lin, vals: &[Fp]) -> Lin {
-    let k = vals.len() as u32;
-    let mut c0 = l.c0;
-    let mut terms = Vec::with_capacity(l.terms.len());
-    for &(i, c) in &l.terms {
-        if i < k {
-            c0 += c * vals[i as usize];
-        } else {
-            terms.push((i - k, c));
-        }
-    }
-    Lin { c0, terms }
-}
-
-impl LoadedCircuit {
-    /// `R1csSubst.instTape vals`: the template with its parameters fixed to `vals`. A vector of
-    /// the wrong length gives an invalid tape. (`load_pinned_circuit` checked that the parameters
-    /// are the first base wires and that no multiplication writes one, so every `dst >= k`.)
-    pub(crate) fn instantiate(&self, vals: &[Fp], t: &mut Tape) {
-        let k = vals.len();
-        if k != self.num_params {
-            t.invalid = true;
-            return;
-        }
-        t.base_ids = self.tape.base_ids.iter().filter(|&&i| i as usize >= k).map(|&i| i - k as u32).collect();
-        t.num_wires = self.tape.num_wires - k;
-        t.wire_depth = self.tape.wire_depth[k..].to_vec();
-        t.muls = self
-            .tape
-            .muls
-            .iter()
-            .map(|m| MulStep { dst: m.dst - k as u32, a: inst_lin(&m.a, vals), b: inst_lin(&m.b, vals), depth: m.depth })
-            .collect();
-        t.rows = self
-            .tape
-            .rows
-            .iter()
-            .map(|r| QuadRow { a: inst_lin(&r.a, vals), b: inst_lin(&r.b, vals), c: inst_lin(&r.c, vals) })
-            .collect();
-        t.seals = self
-            .tape
-            .seals
-            .iter()
-            .map(|s| SealSpec {
-                hdr: s.hdr.iter().map(|l| inst_lin(l, vals)).collect(),
-                body_bits: s.body_bits.iter().map(|l| inst_lin(l, vals)).collect(),
-                digest: s.digest.iter().map(|l| inst_lin(l, vals)).collect(),
-            })
-            .collect();
-        t.invalid = self.tape.invalid;
-    }
-}
-
 /// Every Lean-emitted `R1csCircuit` (`Dsig.DarkCoord.CircuitsEmit.darkCircuits`,
 /// `lake exe dsig-emit`): file stem, name, shape, bytes and `TurboSHAKE256(bytes, 0x21, 32)` pin.
 pub(crate) const CIRCUITS: &[(&str, &str, usize, &[u8], &str)] = &[(
-    "dispatch_balance_2",
-    "dark-dispatch/balance/v1",
-    2,
-    include_bytes!("../descriptors/dispatch_balance_2.dsig.cbor"),
-    "ebbbf0d7186af2307035a273e141ddd6a9c4ff6d897845c7d7bfd01b0566fcb1",
-), (
-    "dispatch_local",
-    "dark-dispatch/local/v1",
-    1,
-    include_bytes!("../descriptors/dispatch_local.dsig.cbor"),
-    "09599fab33726f9d558e80ab546dd3e8d567cf190f564645df925bd4f234da60",
-), (
     "fba_head",
     "dark-fba/head/v1",
     1,
@@ -383,63 +315,6 @@ pub(crate) fn pinned_circuit(name: &str, shape: usize) -> Option<&'static Loaded
     });
     let i = CIRCUITS.iter().position(|(_, n, k, _, _)| *n == name && *k == shape)?;
     loaded[i].as_ref()
-}
-
-/// A relation whose constraints are a pinned Lean circuit. It supplies the statement, the values
-/// of the circuit's parameters, and the base witness in the circuit's allocation order (after the
-/// parameters); the rows come only from the pinned bytes.
-pub(crate) trait PinnedWitness {
-    /// The circuit's name in the emitted bytes.
-    const NAME: &'static str;
-    /// The circuit's shape (second shape field), e.g. the number of providers.
-    fn shape(&self) -> usize;
-    fn statement(&self) -> Digest;
-    fn width(&self) -> usize;
-    /// Parameter values in the circuit's parameter order; `None` if the statement is malformed.
-    fn param_values(&self) -> Option<Vec<Fp>>;
-    /// The values of the base wires after the parameters, as words.
-    fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error>;
-}
-
-/// [`Relation`] of a [`PinnedWitness`].
-pub(crate) struct Pinned<'a, W>(pub &'a W);
-
-impl<W: PinnedWitness> Relation for Pinned<'_, W> {
-    /// The relation's statement, bound to the pin of the circuit it is proved against.
-    fn statement(&self) -> Digest {
-        let pin = CIRCUITS
-            .iter()
-            .find(|(_, n, k, _, _)| *n == W::NAME && *k == self.0.shape())
-            .map_or("", |(_, _, _, _, pin)| pin);
-        let mut data = b"dark-coord/pinned-circuit/v1".to_vec();
-        data.extend_from_slice(&self.0.statement());
-        data.extend_from_slice(pin.as_bytes());
-        hash_leaf(&data)
-    }
-    fn width(&self) -> usize {
-        self.0.width()
-    }
-    /// The pinned template with its parameters fixed to the statement's values.
-    fn build_tape(&self, t: &mut Tape) {
-        match (pinned_circuit(W::NAME, self.0.shape()), self.0.param_values()) {
-            (Some(c), Some(v)) => c.instantiate(&v, t),
-            // No emitted circuit for this shape, or a malformed statement: nothing verifies.
-            _ => t.invalid = true,
-        }
-    }
-    fn fill_clear(&self, input: &[u64]) -> Result<Vec<Fp>, Error> {
-        if input.len() != self.0.width() {
-            return Err(Error::Shape);
-        }
-        Ok(self.0.base(&mut Clear, input)?.into_iter().map(Fp::new).collect())
-    }
-    fn fill_mpc(&self, c: &mut impl Physical, input: &[Shares<u64>]) -> Result<Vec<Shares<Fp>>, Error> {
-        if input.len() != self.0.width() {
-            return Err(Error::Shape);
-        }
-        let words = self.0.base(c, input)?;
-        seal::to_fp_vec(c, &words)
-    }
 }
 
 /// The pin of the pinned circuit `name` at `shape`, or `""`.
@@ -1158,11 +1033,11 @@ mod tests {
             let mut flipped = bytes.to_vec();
             flipped[bytes.len() / 2] ^= 1;
             assert!(load_pinned_circuit(&flipped, &good, name).is_err());
-            assert_eq!(load_pinned_circuit(bytes, &good, "dark-dispatch/other").err(), Some(Error::Shape));
+            assert_eq!(load_pinned_circuit(bytes, &good, "dark-fba/other").err(), Some(Error::Shape));
             let want = format!("pin {stem} {} {pin}", bytes.len());
             assert!(kat.lines().any(|l| l == want), "{want}");
         }
-        assert!(pinned_circuit("dark-dispatch/balance/v1", 3).is_none());
+        assert!(pinned_circuit("dark-fba/head/v1", 3).is_none());
         // The Lean sponge (`sealWordsNat`) is `seal::hash_u64s` on the emitted samples.
         let csv = |s: &str| -> Vec<u64> {
             if s.is_empty() { Vec::new() } else { s.split(',').map(|x| x.parse().unwrap()).collect() }

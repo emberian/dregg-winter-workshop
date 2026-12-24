@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A cell from its ask to its last note, with real proofs, and what its receiver refuses.
 
-use dsig_dark_coord::dark_dispatch::{DispatchCustodian, Plant, Provider, certify_balance};
+use dsig_dark_coord::dark_dispatch::{Custodian, Limits, Payee, PieceSum, Plant, Provider, collect};
+use dsig_field::rng::XofRng;
 
 use super::*;
 use crate::solana_squared::credentials::{Credential, CredentialPolicy, Issuer, Presentation, present};
@@ -10,7 +11,9 @@ use crate::solana_squared::step::tx_of;
 
 const INST: Root = [7; 4];
 const P: BinZkProfile = BinZkProfile::Everyday80;
-const PRICES: Prices = [[5; 2]; 3];
+const GRID: Shape = Shape { periods: 4, buses: 3 };
+const FIVE: Committee = Committee { threshold: 3, seats: 5 };
+const PRICES: [u16; 12] = [5; 12];
 
 fn at() -> Key {
     wide(&[2, 7, 1, 8])
@@ -37,12 +40,12 @@ fn go(c: &mut Cell, a: Move, tx: Digest, slot: u64) -> i64 {
     m.moved
 }
 
-/// One unit of bus 0 in the first period and the last, and one of bus 1 between them.
+/// Four periods and three buses, and any three custodians of five: a unit at bus 0 in the first period and the third, one at bus 2 in the second, two in the last.
 fn key(issuer: &Issuer) -> CellKey {
     let policy = CredentialPolicy {
         venue: [0x5A; 32], issuer: issuer.key(), schema_id: 7, must_show: 0b10, shown: [0, 42, 0, 0, 0, 0], range: (1, 9), association: None, profile: P,
     };
-    CellKey { demand: [[1, 0], [0, 1], [1, 0]], epsilon: 9, cap: 10, policy: policy.into(), era: 40, asker: [6; 4], freezes: 100, deadline: 200, epoch_slots: 1_000 }
+    CellKey { shape: GRID, committee: FIVE, demand: vec![1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 2], epsilon: 12, cap: 10, policy: policy.into(), era: 40, asker: [6; 4], freezes: 100, deadline: 200, epoch_slots: 1_000 }
 }
 
 /// An operator of grid 42 who is enrolled.
@@ -56,23 +59,29 @@ fn enrol(c: &Cell, who: &Credential, word: &IssuerEraHeartbeat, plant: Digest, s
     Move::Enroll { plant, admission: Box::new(Admission { presentation: Presentation::UniformBlind(presentation), innocence: None }), word: Box::new(word.clone()) }
 }
 
+/// The answers of these custodians for every piece they hold.
+fn answers(custodians: &[Custodian], who: &[usize], m: &dark_dispatch::Market, plans: &[PlanCertificate], rng: &mut XofRng) -> Vec<(usize, PieceSum)> {
+    who.iter().flat_map(|i| custodians[*i].holds().into_iter().map(|a| (*i, a)).collect::<Vec<_>>())
+        .map(|(i, a)| (a, custodians[i].answer(m, plans, a, P, rng).unwrap())).collect()
+}
+
 #[test]
-fn two_operators_serve_a_demand_and_collect_in_notes() {
+fn two_operators_serve_a_grid_and_three_custodians_of_five_clear_it() {
     let mut issuer = Issuer::new([3; 32], 7, 40).unwrap();
     let slots = [operator(&mut issuer, 0xA11CE), operator(&mut issuer, 0xB0B)];
     let who = slots.map(|(s, b)| issuer.credential(s, b).unwrap().unwrap());
     let word = issuer.word().unwrap().1;
     let mut c = Cell::new(key(&issuer), &INST, &short(&at()), 0);
-    assert_eq!(go(&mut c, Move::Ask, [1; 50], 1), 30);
+    assert_eq!(go(&mut c, Move::Ask, [1; 50], 1), 50);
     assert!(c.leg(Move::Ask, 2).is_err());
 
-    // Two plants, one a bus: up to four units at 4 for the first two and 7 for the others, one at least when it runs.
+    // Two plants, at buses 0 and 2: levels 1 to 4 for 4, 8, 15 and 22 a period, up and down by two.
     let mut rng = XofRng::from_seed([11; 32]);
     let epoch = epoch_of(&c.scope());
     let mut providers = Vec::new();
     for i in 0..2 {
-        let g = Plant { bus: i as u8, minimum: 1, capacity: 4, up: 2, down: 2, initial: 0, available: [true; 3], first_width: 2, marginal: [4, 7] };
-        let (p, plant) = Provider::enroll(epoch, i, g, &mut rng).unwrap();
+        let v = Plant::limited(2 * i as u16, 0, Limits { minimum: 1, capacity: 4, up: 2, down: 2 }, 15, [4, 8, 15, 22]);
+        let (p, plant) = Provider::enroll(GRID, epoch, i, v, &mut rng).unwrap();
         let e = enrol(&c, &who[i], &word, plant, i as u8 + 1);
         // Neither with another's plant in its place, nor again with another plant, nor when the cell is frozen.
         let Move::Enroll { admission, word: w, .. } = &e else { unreachable!() };
@@ -83,56 +92,56 @@ fn two_operators_serve_a_demand_and_collect_in_notes() {
         providers.push(p);
     }
 
-    let m = c.key.market(&c.scope(), PRICES);
-    let mut custodians: [DispatchCustodian; 3] = Default::default();
-    let (mut locals, mut ports) = (Vec::new(), Vec::new());
-    for (i, plan) in [[1, 0, 1], [0, 1, 0]].into_iter().enumerate() {
-        let (local, packets) = providers[i].certify(&m, c.state.plants[i], Some(plan), &mut rng).unwrap();
-        ports.push(Port::of(&packets));
-        custodians.iter_mut().zip(packets).for_each(|(c, p)| c.ingest(p));
-        locals.push(local);
+    let m = c.key.market(&c.scope(), PRICES.to_vec());
+    let mut custodians: Vec<_> = (0..5).map(|s| Custodian::new(s, FIVE, GRID).unwrap()).collect();
+    let keys = [[0x51; 32], [0x52; 32]];
+    let (mut plans, mut notes) = (Vec::new(), Vec::new());
+    for (i, plan) in [[1, 0, 1, 0], [0, 1, 0, 2]].into_iter().enumerate() {
+        let to = Payee { owner: owner_of(&keys[i], &[0; 32]), salt: [i as u8 + 1; 24] };
+        let (certificate, packets, note) = providers[i].certify(&m, FIVE, Some(&plan), to, P, &mut rng).unwrap();
+        custodians.iter_mut().zip(packets).for_each(|(c, p)| c.ingest(&certificate, p).unwrap());
+        plans.push(certificate);
+        notes.push(note);
     }
-    assert_eq!([0, 1].map(|i| ports[i].credit(&PRICES)), [Some(10), Some(5)]);
-    // Each could have made 2 a period: the plans are 4 and 5 short of that, and the cell takes 9.
-    let mut tight = m.clone();
-    tight.epsilon = 8;
-    assert!(certify_balance(&tight, &locals, custodians.each_ref(), &mut rng).is_err());
-    let balance = certify_balance(&m, &locals, custodians.each_ref(), &mut rng).unwrap();
-    let certificates = Certificates(Arc::new((locals, balance)));
-    let clear = |prices| Move::Clear { prices, certificates: certificates.clone() };
-    assert!(tried(&c, clear(PRICES), [0; 50], 99).is_err() && tried(&c, clear(PRICES), [0; 50], 200).is_err());
-    assert!(tried(&c, clear([[5, 5], [5, 6], [5, 5]]), [0; 50], 120).is_err());
-    assert!(tried(&c, clear([[5, 5], [5, 11], [5, 5]]), [0; 50], 120).is_err());
-    assert_eq!(go(&mut c, clear(PRICES), [0; 50], 120), 0);
+    assert_eq!([notes[0].amount, notes[1].amount], [10, 15]);
+    // Two custodians are silent. Two are too few.
+    let few = answers(&custodians, &[1, 4], &m, &plans, &mut rng);
+    assert!(collect(&m, FIVE, &plans, few.clone(), P).is_err());
+    let more = answers(&custodians, &[3], &m, &plans, &mut rng);
+    let balance = collect(&m, FIVE, &plans, few.into_iter().chain(more), P).unwrap();
+    let certificates = Certificates(Arc::new((plans, balance)));
+    let clear = |prices: &[u16]| Move::Clear { prices: prices.to_vec(), certificates: certificates.clone() };
+    assert!(tried(&c, clear(&PRICES), [0; 50], 99).is_err() && tried(&c, clear(&PRICES), [0; 50], 200).is_err());
+    let with = |k: usize, p: u16| std::array::from_fn::<u16, 12, _>(|i| if i == k { p } else { PRICES[i] });
+    assert!(tried(&c, clear(&with(4, 6)), [0; 50], 120).is_err(), "a price that nobody certified");
+    assert!(tried(&c, clear(&with(4, 11)), [0; 50], 120).is_err(), "over the cap");
+    assert!(tried(&c, clear(&PRICES[..6]), [0; 50], 120).is_err(), "prices of another shape");
+    // The same enrolments and proofs in a cell of another shape, committee, or bound.
+    let other = |f: &dyn Fn(&mut CellKey)| {
+        let mut o = c.clone();
+        f(&mut o.key);
+        assert!(o.key.sound());
+        tried(&o, clear(&PRICES), [0; 50], 120).is_err()
+    };
+    let (two, small) = (Committee { threshold: 2, seats: 3 }, Shape { periods: 3, buses: 2 });
+    assert!(other(&|k| (k.committee, k.shape, k.demand) = (two, small, vec![1, 0, 0, 1, 1, 0])));
+    assert!(other(&|k| k.committee = two));
+    assert!(other(&|k| k.demand[1] = 1));
+    assert!(other(&|k| k.epsilon = 0));
+    assert_eq!(go(&mut c, clear(&PRICES), [0; 50], 120), 0);
+    assert!(c.leg(clear(&PRICES), 121).is_err());
 
-    // The asker spends 15 of 30, whoever makes the leg.
+    // The asker spends 25 of 50, whoever makes the leg.
     let back = Move::Refund { salt: [4; 4] };
-    assert!(tried(&c, back.clone(), out_tx([5; 4], 15, [4; 4]), 121).is_err());
-    assert_eq!(go(&mut c, back.clone(), out_tx([6; 4], 15, [4; 4]), 121), -15);
+    assert!(tried(&c, back.clone(), out_tx([5; 4], 25, [4; 4]), 121).is_err());
+    assert_eq!(go(&mut c, back.clone(), out_tx([6; 4], 25, [4; 4]), 121), -25);
     assert!(c.leg(back, 122).is_err());
 
-    // Each makes a note of its own credit, once.
-    let keys = [[0x51; 32], [0x52; 32]];
-    let note = |i: usize, amount| DrgPool5Note::standard(note_asset(NATIVE), amount, owner_of(&keys[i], &[0; 32]), [i as u8 + 1; 24]);
-    let port_of = |c: &Cell, i: usize| if let Phase::Cleared { ports, .. } = &c.state.phase { ports[i].unwrap() } else { unreachable!() };
-    let notes = [note(0, 10), note(1, 5)];
-    let mut collected = Vec::new();
-    for i in 0..2 {
-        let port = port_of(&c, i);
-        assert!(ports[i].prove(&c.scope(), i as u32, &PRICES, &port, &note(i, 11), P, [1; 32]).is_err());
-        let proof = Box::new(ports[i].prove(&c.scope(), i as u32, &PRICES, &port, &notes[i], P, [i as u8 + 9; 32]).unwrap());
-        // Not for another note, nor in another's place.
-        assert!(tried(&c, Move::Collect { at: i as u32, cm: note(i, 100).commitment(), proof: proof.clone() }, [0; 50], 130).is_err());
-        assert!(tried(&c, Move::Collect { at: 1 - i as u32, cm: notes[i].commitment(), proof: proof.clone() }, [0; 50], 130).is_err());
-        let take = Move::Collect { at: i as u32, cm: notes[i].commitment(), proof };
-        assert_eq!(go(&mut c, take.clone(), [0; 50], 130), 0);
-        assert!(c.leg(take, 131).is_err());
-        collected.push(Owned { note: notes[i], key: keys[i], guard: [0; 32] });
-    }
-    // And takes it out: the port has paid out just what was paid in.
-    for (i, o) in collected.iter().enumerate() {
-        let e = c.exit(o, [8; 4], o.note.amount - 1, 1, [i as u64; 4], [77; 24], P, [21; 32]).unwrap();
-        assert_eq!(go(&mut c, e.clone(), out_tx([8; 4], o.note.amount - 1, [i as u64; 4]), 5_000), -(o.note.amount as i64));
+    // Each has its note from the clearing, and takes it out: the port has paid out just what was paid in.
+    for (i, note) in notes.into_iter().enumerate() {
+        let o = Owned { note, key: keys[i], guard: [0; 32] };
+        let e = c.exit(&o, [8; 4], note.amount - 1, 1, [i as u64; 4], [77; 24], P, [21; 32]).unwrap();
+        assert_eq!(go(&mut c, e.clone(), out_tx([8; 4], note.amount - 1, [i as u64; 4]), 5_000), -(note.amount as i64));
         assert!(c.leg(e, 5_001).is_err());
     }
 }
@@ -144,6 +153,6 @@ fn an_ask_that_nobody_answers_goes_back() {
     go(&mut c, Move::Ask, [1; 50], 1);
     let back = Move::Refund { salt: [4; 4] };
     assert!(c.leg(back.clone(), 199).is_err());
-    assert_eq!(go(&mut c, back.clone(), out_tx([6; 4], 30, [4; 4]), 200), -30);
+    assert_eq!(go(&mut c, back.clone(), out_tx([6; 4], 50, [4; 4]), 200), -50);
     assert!(c.leg(back, 201).is_err() && c.state.phase == Phase::Dead);
 }

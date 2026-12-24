@@ -1,4 +1,4 @@
-# `dsig-dark-coord`: dark batch clearing and dispatch among three custodians
+# `dsig-dark-coord`: dark batch clearing among three custodians, and dispatch among `t` of `N`
 
 `dsig-dark-coord` runs market mechanisms whose inputs no single party sees, and proves the
 outcome publicly. It is built on `dsig-field` (`p61 = 2^61 - 2^54 + 1`, `Ext5`), `dsig-whir`
@@ -66,12 +66,14 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    opening (which would carry `δ b_0`); with that comparison dropped the run is still refused,
    but only after the dependent opening has happened. On the auction, a one-bit deviation in a crossing gate makes the semi-honest
    evaluation open a wrong clearing, and the active one refuses it.
-5. **Dark dispatch with unit commitment (`src/dark_dispatch.rs`).** Each provider solves a
-   three-period, two-bus unit-commitment problem with minimum output and up/down times, computes
-   its backward Bellman table privately, and certifies a lower bound on its cost that holds even
-   when its submitted plan has a positive duality gap. The aggregate balance proof opens only the
-   aggregate primal-dual gap. Both relations are Lean-emitted circuits
-   (`dark-dispatch/local/v1`, `dark-dispatch/balance/v1`) loaded by pin.
+5. **Dark dispatch with unit commitment (`src/dark_dispatch.rs`).** `T` periods and `B` buses, `t` of `N`
+   custodians, and no interaction among them. A provider's plant is a table of the steps it can make and what
+   its levels cost. One proof shows that its plan is legal, bounds what any of its plans could cost at the
+   prices, makes a shielded note of just what the plan is paid, and seals its values in one piece for each set of
+   `t - 1` custodians, held by the others. For each piece one custodian that holds it proves its sum. The
+   sums add up to the demand and to the primal-dual gap, which are public. Any `t` custodians are enough whatever the
+   others send, and fewer see nothing. The circuits are Lean's (`PanZk.Zkvm.DispatchCircuit`), one for each
+   shape and number of pieces in `PLANS`.
 6. **Dark Coarse Correlated Equilibrium (`CCE`) mediator (`src/cce.rs`).** For any $N$-player
    finite game (`FiniteGame` or `Polymatrix`), `CceCert` locks a joint distribution $\sigma$ over a
    support with exact integer simplex and zero coarse-regret checks, an exact rational primal-dual
@@ -126,10 +128,9 @@ The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
   sketches to the third) would carry `O(log K)` bytes. Not built.
 - **Optimization by certificate.** Running a fixed-step solver (Sinkhorn or Chambolle-Pock) in
   MPC for dispatch and accepting only a vertex with a checked duality certificate. Not built.
-- **Every relation emitted from Lean.** All batch-auction, dispatch, and clearing R1CS templates
+- **Every relation emitted from Lean.** All batch-auction and clearing R1CS templates
   are emitted from Lean (`Dsig.DarkCoord.*`) and loaded by pin (`tape_loader.rs`), with compact
   `TurboSHAKE256` seals expanded deterministically into 12-round `Keccak-p[1600, 12]` rows.
-- **Dispatch at real sizes.** The dispatch circuits are fixed at three periods and two buses.
 - **Settlement privacy.** Which accounts settle, fee payment and submission timing are not hidden
   by fixed-size note commitments; that needs a shielded settlement pool and relayer.
 

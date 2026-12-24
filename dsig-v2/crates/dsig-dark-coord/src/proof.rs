@@ -332,6 +332,7 @@ impl Tape {
         }
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "one prover that has the whole witness, for the tests"))]
     pub fn complete_clear(&self, base: Vec<Fp>) -> Result<Vec<Fp>, Error> {
         if self.invalid || base.len() != self.base_ids.len() {
             return Err(Error::Certificate);
@@ -434,6 +435,7 @@ pub(crate) trait Relation {
     fn statement(&self) -> Digest;
     fn width(&self) -> usize;
     fn build_tape(&self, t: &mut Tape);
+    #[cfg_attr(not(test), expect(dead_code, reason = "one prover that has the whole witness, for the tests"))]
     fn fill_clear(&self, input: &[u64]) -> Result<Vec<Fp>, Error>;
     fn fill_mpc(&self, c: &mut impl Physical, input: &[Shares<u64>]) -> Result<Vec<Shares<Fp>>, Error>;
     fn public_wire_claims(&self) -> Vec<(u32, Fp)> {
@@ -1214,6 +1216,7 @@ fn finish_whir_rounds(
     (WhirProof { ood: Vec::new(), rounds: proofs, final_poly: coef, pow_nonces: Vec::new() }, queries0)
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "one prover that has the whole witness, for the tests"))]
 fn fill_random_blinds_clear(tape: &Tape, lay: &Layout, mut w: Vec<Fp>, rng: &mut XofRng) -> Vec<Fp> {
     w.resize(1 << lay.n_w, Fp::ZERO);
     for slot in &mut w[lay.blind_start..lay.blind_start + 28] {
@@ -1353,6 +1356,7 @@ fn unpack_exts(words: &[u64]) -> Result<Vec<Ext5>, Error> {
 }
 
 enum Mode<'a, L> {
+    #[cfg_attr(not(test), expect(dead_code, reason = "one prover that has the whole witness, for the tests"))]
     Local { w: Vec<Fp>, r0: PartyR0 },
     Sim3 { w: Vec<Shares<Fp>>, r0s: Box<[PartyR0; 3]> },
     Role3 { w: Vec<Shares<Fp>>, r0_own: PartyR0, r0_next: PartyR0, role: &'a mut Role<L> },
@@ -1985,6 +1989,7 @@ impl Channels for DummyChan {
     fn broadcast(&mut self, _: &[u64]) -> std::io::Result<[Vec<u64>; 3]> { unreachable!() }
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "one prover that has the whole witness, for the tests"))]
 pub(crate) fn prove_local(rel: &impl Relation, input: &[u64], rng: &mut XofRng) -> Result<Proof, Error> {
     if input.len() != rel.width() {
         return Err(Error::Shape);

@@ -1,4 +1,3 @@
-import Dsig.DarkCoord.DispatchLocalSound
 import Dsig.DarkCoord.Fba
 
 /-! # `Dsig.DarkCoord.CircuitsEmit` — the emitted dark-coord circuits and their known answers
@@ -7,10 +6,7 @@ import Dsig.DarkCoord.Fba
 the clearing tape: one `R1csCircuit` per relation and shape under
 `crates/dsig-dark-coord/descriptors/<name>.dsig.cbor`, and the known-answer file
 `crates/dsig-dark-coord/tests/kat/dark_circuits.kat.txt`: pins; `sealWordsNat` on sample words
-(compared with `seal::hash_u64s`, pure `TurboSHAKE256`); the parameter vectors
-`LocalStmt.params` / `BalanceStmt.params` of sample statements (compared with the Rust relations'
-parameter values), the pins of those statements' instantiated tapes (compared with the Rust loader's
-instantiation), and the pins of sample batch-auction tapes (`Fba.batchTape` at two and three orders,
+(compared with `seal::hash_u64s`, pure `TurboSHAKE256`); and the pins of sample batch-auction tapes (`Fba.batchTape` at two and three orders,
 compared with the Rust composition of the three pinned `Fba` templates).
 -/
 
@@ -24,8 +20,7 @@ open Dsig.Emit
 /-- Every emitted circuit: file stem and circuit. The shapes are the ones the Rust relations
     load (`tape_loader::CIRCUITS`). -/
 def darkCircuits : List (String × R1csCircuit) :=
-  [("dispatch_balance_2", Dispatch.balanceCircuit 2), ("dispatch_local", Dispatch.localCircuit),
-   ("fba_head", Fba.headCircuit), ("fba_order", Fba.orderCircuit), ("fba_tail", Fba.tailCircuit)]
+  [("fba_head", Fba.headCircuit), ("fba_order", Fba.orderCircuit), ("fba_tail", Fba.tailCircuit)]
 
 def circuitArtifact (name : String) (c : R1csCircuit) : Except String (ByteArray × String) := do
   unless Dcbor.WF (encodeR1csCircuit c) do
@@ -56,38 +51,6 @@ def sealCases : List (List Nat × List Nat) :=
 def sealKatLines : List String :=
   sealCases.map fun (hdr, body) =>
     s!"seal {csv hdr} {csv body} {csv (sealWordsNat (limbPairs hdr) (limbPairs body))}"
-
-private def intCsv (xs : List Int) : String :=
-  match xs with
-  | [] => ""
-  | x :: rest => rest.foldl (fun acc y => acc ++ "," ++ toString y) (toString x)
-
-/-- A sample local statement: epoch words `[4, 7]`, slot `1`, prices, 13-limb digest vectors. -/
-def localSample : Dispatch.LocalStmt :=
-  { epoch := [4, 0, 7, 0], slot := 1,
-    price := fun t bus => ([[3, -4], [-12, 4], [9, 7]].getD t []).getD bus 0,
-    plant := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
-    port := [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33] }
-
-/-- A sample two-provider balance statement: epoch words `[2026, 2^64 - 1]`, demand, a negative
-    gap cap, 13-limb digest vectors. -/
-def balanceSample : Dispatch.BalanceStmt :=
-  { epoch := [2026, 0, 4294967295, 4294967295], demand := [1, 0, 0, 1, 1, 0],
-    gap := CommRingOps.neg (Fp61.ofNat 5),
-    digests := [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
-                [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]] }
-
-def paramKatLines : List String :=
-  [s!"params dispatch_local 4,7 1 {intCsv ((List.range 6).map fun k => localSample.price (k / 2) (k % 2))} " ++
-     s!"{csv localSample.plant} {csv localSample.port} {csv (localSample.params.map Fp61.val)}",
-   s!"params dispatch_balance_2 2026,18446744073709551615 {csv balanceSample.demand} -5 " ++
-     s!"{csv balanceSample.digests.flatten} {csv ((balanceSample.params 2).map Fp61.val)}"]
-
-/-- Pins of the sample statements' instantiated tapes (`R1csSubst.instTape`), compared with the
-    Rust loader's `instantiate` re-encoded. -/
-def instKatLines : List String :=
-  [s!"inst dispatch_local {(r1csTapeCborBytesAndPin (instTape localSample.params Dispatch.localCircuit.tape)).2}",
-   s!"inst dispatch_balance_2 {(r1csTapeCborBytesAndPin (instTape (balanceSample.params 2) (Dispatch.balanceCircuit 2).tape)).2}"]
 
 /-- Sample batch statements `(epoch, tick, volume, notes, digests)`: two orders at a positive
     volume and three at none. -/
@@ -125,7 +88,7 @@ def darkCircuitArtifacts :
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
     pins := pins ++ [s!"pin {name} {bytes.size} {pin}"]
   let kat := ["# Lean-computed known-answer vectors (written by `lake exe dsig-emit`; do not edit)."] ++
-    pins ++ sealKatLines ++ paramKatLines ++ instKatLines ++ fbaKatLines
+    pins ++ sealKatLines ++ fbaKatLines
   files := files ++ [(System.FilePath.mk "tests" / "kat" / "dark_circuits.kat.txt",
     (String.join (kat.map (· ++ "\n"))).toUTF8)]
   pure (files, report)
