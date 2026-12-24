@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredBook.Queries
 import PanZk.Zkvm.SolanaSquaredBook.Rotation
 
 /-!
@@ -8,8 +9,8 @@ import PanZk.Zkvm.SolanaSquaredBook.Rotation
 the wallet, and everything it signs counts, taken or not, in every ledger that it has an account in.
 
 * `Signs`: the rule. What a holder signs in an instance is for a later nonce than all it signed there, or it is a message that it signed before, for the same nonce.
-* `one_message_a_key`: whoever keeps to it signs one message with each one-time key, over all its instances, if it has other keys in each of them (`apart`). Without `apart` that is false:
-  `tooth_one_tree_in_two_instances`.
+* `one_message_a_key`: whoever keeps to it signs one message with each one-time key, over all its instances and all generations of its keys. Otherwise two of the blocks that were hashed for its keys collide, or
+  it has the same secrets in two instances, and then the first is false: `tooth_one_tree_in_two_instances`.
 * `the_next_is_taken`, `a_new_holder_changes_its_key`: and it is never stuck. Whatever it signed and nobody took, the ledger takes a leg for its next nonce, or a change of key, as long as the generation
   has one left; and one who does not know what was signed takes the last nonce but one, which signs changes of key alone (`changeKeys`), and then has keys that nothing was signed with.
 * `tried_again_is_done_once`: an update that is signed again for a later batch is the same transaction, so of two tries that both reach the ledger one is taken.
@@ -52,14 +53,62 @@ theorem Signs.once {l : List Signed} (h : Signs l) : ∀ x ∈ l, ∀ y ∈ l, x
 /-- The one-time key that signs: the key the holder has in the instance for the nonce's generation, and the place in its tree. -/
 def Signed.oneTime (key : Dg → Nat → Dg) (x : Signed) : Dg × Nat := (key x.inst (x.nonce / 2 ^ keyDepth), x.nonce % 2 ^ keyDepth)
 
-/-- **One message a key.** `key` says which key a holder has in an instance for a generation. Where no key is for two instances or two generations, whoever keeps to the rule signs one message with each
-one-time key: whatever was lost on the way, tried again or never taken. -/
-theorem one_message_a_key {key : Dg → Nat → Dg} (apart : ∀ i g j e, key i g = key j e → i = j ∧ g = e) {l : List Signed} (h : Signs l) {x y : Signed} (mx : x ∈ l) (my : y ∈ l)
-    (same : x.oneTime key = y.oneTime key) : x.msg = y.msg := by
+/-- The key that a holder has in the instance `i` for the generation `g`, whose one-time key at place `j` has the ends `ends i g j`. -/
+def heldKey (H : Comp) (ends : Dg → Nat → Nat → List Dg) (i : Dg) (g : Nat) : Dg := keyOf H g (ends i g)
+
+/-- **One message a key.** Whoever keeps to the rule, and hashed the keys that it signed with (`made`), signs one message with each one-time key, whatever was lost on the way, tried again or never taken. Two
+generations have two keys, for the number of the generation is in what a key is the digest of. The other outcomes are that the blocks hashed are `Broken`, or that the holder's secrets for two of its instances
+are the same: a wallet draws them from the vault's address and its own secret (`step/keys.rs`, `seed_in`), so two draws came to one. -/
+theorem one_message_a_key {ends : Dg → Nat → Nat → List Dg} {l : List Signed} (h : Signs l) (made : ∀ x ∈ l, x.nonce < 2 ^ 64 ∧ KeyIn H Q (x.nonce / 2 ^ keyDepth) (ends x.inst (x.nonce / 2 ^ keyDepth)))
+    {x y : Signed} (mx : x ∈ l) (my : y ∈ l) (same : x.oneTime (heldKey H ends) = y.oneTime (heldKey H ends)) :
+    x.msg = y.msg ∨ Broken H Q ∨ (x.inst ≠ y.inst ∧ x.nonce = y.nonce ∧ ∀ j, j < 2 ^ keyDepth → ends x.inst (x.nonce / 2 ^ keyDepth) j = ends y.inst (x.nonce / 2 ^ keyDepth) j) := by
+  by_cases nb : Broken H Q
+  · exact .inr (.inl nb)
   obtain ⟨ek, ep⟩ := Prod.mk.inj same
-  obtain ⟨ei, eg⟩ := apart _ _ _ _ ek
+  obtain ⟨sx, kx⟩ := made x mx
+  obtain ⟨sy, ky⟩ := made y my
+  have leaf := tree_inj nb kx.tree ky.tree ek
+  have open_ : ∀ j, j < 2 ^ keyDepth → genOf (x.nonce / 2 ^ keyDepth * 2 ^ keyDepth) = genOf (y.nonce / 2 ^ keyDepth * 2 ^ keyDepth) ∧
+      ends x.inst (x.nonce / 2 ^ keyDepth) j = ends y.inst (y.nonce / 2 ^ keyDepth) j := fun j hj =>
+    chainFrom_inj nb ((kx.ends j hj).1.trans (ky.ends j hj).1.symm) (kx.ends j hj).2 (ky.ends j hj).2 (leaf j hj)
+  have eg := genOf_inj (Nat.lt_of_le_of_lt (Nat.div_mul_le_self _ _) sx) (Nat.lt_of_le_of_lt (Nat.div_mul_le_self _ _) sy) (open_ 0 (Nat.two_pow_pos _)).1
+  rw [Nat.mul_div_cancel _ (Nat.two_pow_pos _), Nat.mul_div_cancel _ (Nat.two_pow_pos _)] at eg
   have en : x.nonce = y.nonce := by rw [← Nat.div_add_mod x.nonce (2 ^ keyDepth), ← Nat.div_add_mod y.nonce (2 ^ keyDepth), eg, ep]
-  rw [h.once x mx y my ei en]
+  by_cases ei : x.inst = y.inst
+  · exact .inl (by rw [h.once x mx y my ei en])
+  · exact .inr (.inr ⟨ei, en, fun j hj => by rw [(open_ j hj).2, eg]⟩)
+
+/-- The blocks that are hashed for the keys that `l` was signed with, and no others. -/
+def keysAsked (H : Comp) (ends : Dg → Nat → Nat → List Dg) (l : List Signed) : Queries := l.flatMap fun x =>
+  let g := x.nonce / 2 ^ keyDepth
+  treeInputs H keyDepth (fun j => chainFrom H (genOf (g * 2 ^ keyDepth)) (ends x.inst g j)) ++
+    (List.range (2 ^ keyDepth)).flatMap fun j => chainInputs H (genOf (g * 2 ^ keyDepth)) (ends x.inst g j)
+
+/-- **Every holder has what is asked of it**: with whatever hash and whatever secrets, over the blocks of its own keys alone. -/
+theorem keys_were_made {ends : Dg → Nat → Nat → List Dg} (full : ∀ i g j, (ends i g j).length = sigChains) (l : List Signed) :
+    ∀ x ∈ l, KeyIn H (fun a b => (a, b) ∈ keysAsked H ends l) (x.nonce / 2 ^ keyDepth) (ends x.inst (x.nonce / 2 ^ keyDepth)) := fun x m => by
+  have h : Covers (fun a b => (a, b) ∈ keysAsked H ends l) _ := fun a b hb => List.mem_flatMap.2 ⟨x, m, hb⟩
+  exact ⟨h.split.1.tree, fun j hj => ⟨full _ _ _, Covers.chain fun a b hb => h.split.2 a b (List.mem_flatMap.2 ⟨j, List.mem_range.2 hj, hb⟩)⟩⟩
+
+/-- **The same, with the collision among the blocks of the holder's own keys.** Nothing is asked of the hash: of two messages under one one-time key, two blocks that were hashed for the keys that signed
+them have one digest or the zero digest, or the holder's secrets for two of its instances are one. -/
+theorem one_message_a_key_in_its_keys {ends : Dg → Nat → Nat → List Dg} (full : ∀ i g j, (ends i g j).length = sigChains) {l : List Signed} (h : Signs l)
+    (small : ∀ x ∈ l, x.nonce < 2 ^ 64) {x y : Signed} (mx : x ∈ l) (my : y ∈ l) (same : x.oneTime (heldKey H ends) = y.oneTime (heldKey H ends)) :
+    x.msg = y.msg ∨ Broken H (fun a b => (a, b) ∈ keysAsked H ends l) ∨
+      (x.inst ≠ y.inst ∧ x.nonce = y.nonce ∧ ∀ j, j < 2 ^ keyDepth → ends x.inst (x.nonce / 2 ^ keyDepth) j = ends y.inst (x.nonce / 2 ^ keyDepth) j) :=
+  one_message_a_key h (fun z m => ⟨small z m, keys_were_made full l z m⟩) mx my same
+
+/-- A holder in two instances and two generations of one of them, of whom `one_message_a_key` speaks. -/
+example (ends : Dg → Nat → Nat → List Dg) (full : ∀ i g j, (ends i g j).length = sigChains) (i j a b c : Dg) (ne : i ≠ j) :
+    Signs [⟨i, 2 ^ keyDepth, a⟩, ⟨j, 0, b⟩, ⟨i, 0, c⟩] ∧ ∀ x ∈ ([⟨i, 2 ^ keyDepth, a⟩, ⟨j, 0, b⟩, ⟨i, 0, c⟩] : List Signed), x.nonce < 2 ^ 64 ∧
+      KeyIn H (fun u v => (u, v) ∈ keysAsked H ends [⟨i, 2 ^ keyDepth, a⟩, ⟨j, 0, b⟩, ⟨i, 0, c⟩]) (x.nonce / 2 ^ keyDepth) (ends x.inst (x.nonce / 2 ^ keyDepth)) := by
+  refine ⟨.next (.next (.next .nothing _ fun _ m => absurd m List.not_mem_nil) _ fun y m e => ?_) _ fun y m e => ?_, fun x m => ⟨?_, keys_were_made full _ x m⟩⟩
+  · obtain rfl := List.mem_singleton.1 m; exact absurd e ne
+  · rcases List.mem_cons.1 m with rfl | m
+    · exact absurd e.symm ne
+    · obtain rfl := List.mem_singleton.1 m; exact Nat.two_pow_pos _
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at m
+    rcases m with rfl | rfl | rfl <;> simp only [keyDepth] <;> decide
 
 /-- **One tree in two instances signs twice**, though the holder keeps to the rule in each. -/
 #tooth tooth_one_tree_in_two_instances : ∀ (key : Nat → Dg) {i j a b : Dg}, i ≠ j → a ≠ b →
@@ -96,7 +145,8 @@ theorem nextOf_new (inst : Dg) (n : Nat) : ∀ (l : List Signed), ∀ y ∈ l, y
 /-- **There is always a next.** The ledger has the holder's account at some nonce, whatever the holder signed that nobody took. For the first nonce from there that nothing was signed for, it may sign any
 leg, by the rule, and the ledger takes it if the account can pay. (`left`: the generation has a leg left. A wallet changes its key long before it has not.) -/
 theorem the_next_is_taken {signed : List Signed} (rule : Signs signed) {inst : Dg} {l : Ledger} {tx k x com cm : Dg} {d0 a d1 slot : Word} {v : VkAccount}
-    (g : get (wide k) l = some (.vk v)) (key : v.vk = wide x) (stands : v.commitment = wide cm) (small : nextOf inst v.nonce signed < 2 ^ 64)
+    (g : get (wide k) l = some (.vk v)) (key : v.vk = wide x) (stands : v.commitment = wide cm)
+    (small : nextOf inst v.nonce signed < 2 ^ 64)
     (left : nextOf inst v.nonce signed % 2 ^ keyDepth < legKeys) (pays : solvent (adjust v.port (ofDeltas (deltasOf d0 a d1))) = true) {ps : Sig} {path : List Dg}
     (sig : SigOk H Q x (nextOf inst v.nonce signed) (chain H (legOf tx k com d0 a d1 cm x inst (w64 (nextOf inst v.nonce signed)) slot)) ps path) :
     Signs (⟨inst, nextOf inst v.nonce signed, chain H (legOf tx k com d0 a d1 cm x inst (w64 (nextOf inst v.nonce signed)) slot)⟩ :: signed) ∧
@@ -162,6 +212,6 @@ where
       | refund d => obtain ⟨_, _, rfl⟩ := refund_some e; exact m
       | tick => obtain rfl := (Option.some.inj e).symm; exact m
 
-#assert_std_axioms Signs.once one_message_a_key nextOf_ge nextOf_new the_next_is_taken a_new_holder_changes_its_key tried_again_is_done_once
+#assert_std_axioms Signs.once one_message_a_key keys_were_made one_message_a_key_in_its_keys nextOf_ge nextOf_new the_next_is_taken a_new_holder_changes_its_key tried_again_is_done_once
 
 end PanZk.Zkvm.SolanaSquared.Book
