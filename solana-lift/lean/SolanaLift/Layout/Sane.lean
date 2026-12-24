@@ -119,10 +119,11 @@ end
 
 /-! ## An instruction that goes through -/
 
-/-- The instruction's accounts are there, and a byte can name each. -/
+/-- The instruction's accounts are there, a byte can name each, and its data is no longer than data may be: a transaction has less than 2 KB in all, and an invocation at most 10. -/
 structure Named (T : TxnCtx) (instr : InstrInfo) : Prop where
   few : ∀ j, j < instr.accounts.size → idxOf instr j < 256
   there : Resolves T instr
+  data : instr.data.size ≤ 10240
 
 /-- What an instruction leaves, `o` in the older layout and `o'` today: `U` and `U'` are the accounts before, which differ in the data of those in `L`. -/
 structure Followed (instr : InstrInfo) (L : Nat → Prop) (U U' : TxnCtx) (o o' : InstrOutcome) : Prop where

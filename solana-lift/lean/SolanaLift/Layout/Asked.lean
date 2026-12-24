@@ -437,5 +437,68 @@ theorem asked_same (S : Seen T₀ instr regions metas ch ne f f' s t) (instrVa i
           · exact ⟨l, .inl h⟩
 
 end
-#assert_std_axioms core_eq asked_leads asked_same
+
+/-! ## How long its data is -/
+
+/-- What is so of the result, when there is one. -/
+def Ends {α : Type} (x : SysM α) (Q : α → Prop) : Prop := ∀ s a s', exec x s = (.ok a, s') → Q a
+
+namespace Ends
+variable {α β : Type} {Q : β → Prop}
+
+theorem bind {x : SysM α} {f : α → SysM β} {R : α → Prop} (h : Ends x R) (hf : ∀ a, R a → Ends (f a) Q) : Ends (x >>= f) Q := fun s b s' e => by
+  obtain ⟨a, s₁, e1, e2⟩ := Cpi.Kept.ok_bind e
+  exact hf a (h s a s₁ e1) s₁ b s' e2
+theorem after {x : SysM α} {f : α → SysM β} (hf : ∀ a, Ends (f a) Q) : Ends (x >>= f) Q := bind (R := fun _ => True) (fun _ _ _ _ => trivial) fun a _ => hf a
+theorem pure {b : β} (h : Q b) : Ends (Pure.pure b : SysM β) Q := fun _ _ _ e => by cases e; exact h
+theorem fail (e : SyscallErr) : Ends (Sys.fail e : SysM β) Q := fun _ _ _ h => by cases h
+theorem fail_bind (e : SyscallErr) (f : α → SysM β) : Ends ((Sys.fail e : SysM α) >>= f) Q := fun _ _ _ h => by cases h
+theorem ite {c : Prop} [Decidable c] {x y : SysM β} (h : c → Ends x Q) (h' : ¬ c → Ends y Q) : Ends (if c then x else y) Q := by
+  split
+  · exact h ‹_›
+  · exact h' ‹_›
+theorem slice (l : Option Loc) (n : Nat) : Ends (Sys.readSlice l n) fun b => b.size ≤ n := fun s b s' e => by
+  cases l with
+  | none => cases e; simp
+  | some l => cases e; show ((s.vm.mem.bytes l.region).extract l.off (l.off + n)).size ≤ n; rw [ByteArray.size_extract]; omega
+
+theorem instruction (va : Nat) : Ends (Sys.translateInstruction .c va) fun ci => ci.data.size ≤ 10240 := by
+  unfold Sys.translateInstruction
+  refine after fun _ => after fun raw => ?_
+  dsimp only
+  split
+  · refine after fun _ => after fun _ => after fun _ => after fun _ => ite (fun _ => fail_bind _ _) fun _ => ite (fun _ => fail_bind _ _) fun le => after fun _ => after fun _ => after fun _ => ?_
+    exact bind (slice _ _) fun b h => pure (Nat.le_trans h (by unfold maxCpiInstrDataLen at le; omega))
+  · refine after fun _ => after fun _ => after fun _ => ite (fun _ => fail_bind _ _) fun _ => ite (fun _ => fail_bind _ _) fun le => after fun _ => after fun _ => after fun _ => ?_
+    exact bind (slice _ _) fun b h => pure (Nat.le_trans h (by unfold maxCpiInstrDataLen at le; omega))
+
+end Ends
+
+theorem prepared_data {T : TxnCtx} {instr callee : InstrInfo} {ci : CpiInstr} {signers : Array ByteArray} (h : prepareInstruction T instr ci signers = .ok callee) : callee.data = ci.data := by
+  unfold prepareInstruction at h
+  simp only [Bind.bind, Except.bind] at h
+  repeat' split at h
+  all_goals first
+    | (simp [throw, throwThe, MonadExceptOf.throw] at h; done)
+    | (simp only [pure, Except.pure, Except.ok.injEq] at h; subst h; rfl)
+
+/-- An instruction that is invoked has no more than 10 KB of data. -/
+theorem asked_data (a b c d e : Nat) : Ends (asked a b c d e) fun x => x.1.data.size ≤ 10240 := by
+  unfold asked askedK
+  refine .after fun _ => .bind (.instruction _) fun ci le => .after fun ctx => ?_
+  dsimp only
+  cases ctx.txn.programKey? ctx.instr with
+  | none => exact .fail _
+  | some p =>
+    refine .after fun signers => .ite (fun _ => .fail_bind _ _) fun _ => ?_
+    cases hp : prepareInstruction ctx.txn ctx.instr ci signers with
+    | error e => exact .fail_bind _ _
+    | ok callee =>
+      refine .bind (R := fun x => x = callee) (.pure rfl) fun x hx => ?_
+      subst hx
+      refine .ite (fun _ => .fail_bind _ _) fun _ => .after fun _ => .ite (fun _ => .fail_bind _ _) fun _ => .after fun _ => .after fun _ => .after fun _ => .after fun _ => .pure ?_
+      show x.data.size ≤ 10240
+      rw [prepared_data hp]; exact le
+
+#assert_std_axioms core_eq asked_leads asked_same asked_data
 end SolanaLift.Layout

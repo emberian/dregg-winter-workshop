@@ -183,7 +183,7 @@ theorem invoked {Out : TxnCtx → InstrInfo → Nat → Prop} {invoke invoke' : 
     have := Cp.all _ (by rw [List.take_of_length_le (by simp)]; exact mem_ hj)
     rw [pT] at this; exact this
   have named : Named (traced U' callee₀) callee₀ := by
-    refine ⟨fun j hj => ?_, fun j hj _ => ?_⟩
+    refine ⟨fun j hj => ?_, fun j hj _ => ?_, asked_data a b c d e _ _ _ h1⟩
     · obtain ⟨g1, -, g3⟩ := al.first _ (mem_ hj)
       show (callee₀.accounts.getD j default).indexInTxn < 256
       rw [← g3]; exact K.few _ g1
