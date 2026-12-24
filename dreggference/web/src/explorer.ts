@@ -6,6 +6,7 @@ import { Solana } from "../wallet-ext/src/node";
 import { hex } from "../wallet-ext/src/wire";
 import type { Holds, Item, Step } from "./batch";
 import { type Chain, asked } from "./chain";
+import { lasts, some } from "./format";
 
 /** How a batch settled, summed up over its transactions on Solana. Times are in seconds since 1970, and `at` of a slot in milliseconds. */
 export type Settled = { seq: number; signature: string; slot: number; at: number | null; settler: string; by: "proof" | "run" | "word"; work: string | null; key: string | null; key_digest: string | null;
@@ -43,10 +44,29 @@ export { clock };
 
 export const explore = <T,>(chain: Chain, path: string) => asked<T>(chain.node(), "/explore" + path);
 
-/** The answer at `path`, asked again whenever the network has moved. While it is asked the last answer stays. */
+/** `now` with every part that `had` has too taken from `had`, so that a page draws again only what changed. */
+function keep(had: unknown, now: unknown): unknown {
+  if (had === now || typeof had !== "object" || typeof now !== "object" || !had || !now || Array.isArray(had) !== Array.isArray(now)) return now;
+  if (Array.isArray(had) && Array.isArray(now)) {
+    // A list grows at its head, so its members are known by what they are and not by their places.
+    const old = new Map(had.map(x => [JSON.stringify(x), x as unknown])), all = now.map(x => old.get(JSON.stringify(x)) ?? x);
+    return all.length === had.length && all.every((x, i) => x === had[i]) ? had : all;
+  }
+  const was = had as Record<string, unknown>, all = Object.fromEntries(Object.entries(now).map(([k, v]) => [k, keep(was[k], v)]));
+  return Object.keys(was).length === Object.keys(all).length && Object.entries(all).every(([k, v]) => k in was && v === was[k]) ? had : all;
+}
+
+/** The answer at `path`, asked again whenever the network has moved. While it is asked the last answer stays, and what is the same in the next one stays too. */
 export function live<T>(chain: Chain, path: Accessor<string | undefined>) {
-  const [got] = createResource(() => { const at = path(); return at === undefined || !chain.network() ? undefined : { at, moved: [chain.state()?.batches, chain.status()?.vault?.seq, chain.status()?.vault?.inbox, chain.status()?.vault?.deposits_waiting, beat()] }; },
-    async ({ at }) => { try { return { at, ok: await explore<T>(chain, at) }; } catch (e) { return { at, error: e instanceof Error ? e.message : String(e) }; } });
+  type Got = { at: string; ok: T } | { at: string; error: string };
+  // A text, because every look at the node makes new objects, and two texts of the same numbers are equal.
+  const [got] = createResource(() => { const at = path(), v = chain.status()?.vault; return at === undefined || !chain.network() ? undefined : [at, chain.state()?.batches, v?.seq, v?.inbox, v?.deposits_waiting, beat()].join(" "); },
+    async (key, { value }: { value: Got | undefined }): Promise<Got> => {
+      const at = key.split(" ")[0]!;
+      let now: Got;
+      try { now = { at, ok: await explore<T>(chain, at) }; } catch (e) { now = { at, error: e instanceof Error ? e.message : String(e) }; }
+      return value?.at === at ? keep(value, now) as Got : now;
+    });
   const latest = () => { const g = got.latest; return g && g.at === path() ? g : undefined; };
   return { value: () => { const g = latest(); return g && "ok" in g ? g.ok : undefined; }, error: () => { const g = latest(); return g && "error" in g ? g.error : undefined; } };
 }
@@ -59,5 +79,7 @@ export async function settledBy(chain: Chain, signature: string, header: string)
   return t.meta.err === null && bytes.includes(n.bridge) && bytes.includes(header);
 }
 
-/** Milliseconds between two slots of Solana. */
+/** Milliseconds between two slots of Solana, where it is known how long a slot takes there. */
 export const between = (from: number, to: number, slot_ms: number | null) => slot_ms === null ? undefined : Math.max(0, (to - from) * slot_ms);
+/** The same in words, in slots where nobody knows how long they take. */
+export const apart = (from: number, to: number, slot_ms: number | null) => { const ms = between(from, to, slot_ms); return ms === undefined ? some(Math.max(0, to - from), "slot") : lasts(ms); };

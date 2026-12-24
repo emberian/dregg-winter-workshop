@@ -51,6 +51,17 @@ async function visit(name, viewport) {
   await search("99999999"); await page.getByText("There is no batch 99999999 yet.").waitFor();
   say(name + ": a transaction on Solana, and searches that find nothing");
 
+  // A page that is only open asks for nothing but its look every quarter of a minute, and keeps what it shows, so that a visitor can select it.
+  for (const [hash, row] of [["ledger", ".batches tbody tr"], ["ledger/" + b.seq, ".stages li"], ["ledger/vault", ".rights dd"]]) {
+    await page.goto(at + "/#/" + hash); const first = await page.locator(row).first().elementHandle(), moved = async () => { const s = await (await fetch(at + "/node/status")).json(); return s.ok.certified_seq + "/" + s.ok.vault.seq; };
+    await page.waitForTimeout(3_000);
+    const was = await moved(), told = JSON.stringify(await read(hash === "ledger" ? "" : hash.slice(6).replace(/^\/(\d)/, "/batch/$1"))); let asks = 0; const count = q => { if (q.url().includes("/explore")) asks++; }; page.on("request", count);
+    await page.waitForTimeout(20_000); page.off("request", count);
+    if (was === await moved()) assert.ok(asks <= 2, `${hash}: ${asks} questions in 20 s with nothing new`); else say(`${name}: ${hash} moved meanwhile`);
+    if (told === JSON.stringify(await read(hash === "ledger" ? "" : hash.slice(6).replace(/^\/(\d)/, "/batch/$1")))) assert.ok(await first.evaluate(e => e.isConnected), hash + ": what was shown is still the same row");
+  }
+  say(name + ": an idle page keeps still");
+
   await go("ledger/moves", "Explorer"); await page.getByRole("region", { name: "Deposits and withdrawals" }).locator("tbody tr").first().waitFor(); await fits("moves");
   await go("ledger/vault", "Explorer"); await panel("If the network stops").getByText("Freeze the vault").waitFor(); await fits("vault");
   assert.deepEqual(errors, [], "nothing on the console");

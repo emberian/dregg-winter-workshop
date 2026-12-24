@@ -15,7 +15,7 @@ const PARTS: Record<OnSolana["part"], string> = { open: "Open the check", write:
 
 /** A batch as this browser has checked it, and as the index knows its way to Solana. */
 function both(chain: Chain, seq: () => number | undefined) {
-  const [got] = createResource(() => { const n = seq(); return n !== undefined && chain.network() && n < Number(chain.state()?.batches ?? 0) ? { n, settled: chain.settles(n).done } : undefined; }, ({ n }) => chain.batch(n));
+  const [got] = createResource(() => { const n = seq(); return n !== undefined && chain.network() && n < Number(chain.state()?.batches ?? 0) ? n + (chain.settles(n).done ? " settled" : " waits") : undefined; }, of => chain.batch(parseInt(of)));
   return { got, at: live<BatchAt>(chain, () => seq() === undefined ? undefined : "/batch/" + seq()) };
 }
 

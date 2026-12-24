@@ -5,6 +5,7 @@ import type { Chain } from "../../chain";
 import { type Home, type Row, between, explore, live } from "../../explorer";
 import { about, count, lasts, round, some, sol } from "../../format";
 import { Go, bad, doing } from "../../ui";
+import { onDevnet } from "../links";
 import { Sent, When } from "./parts";
 
 /** What a batch did, in a line. A network with more than accounts that pay (`pays`) has other transactions too. */
@@ -26,15 +27,15 @@ export function Batches(p: { chain: Chain }) {
     <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's newest state: {e()}</p>}</Show>
     <p class="lead"><Show when={h().batches} fallback="No batch has been made yet. The first payment makes one.">
       <Show when={settled(h()) >= h().batches} fallback={<>Solana has settled {count(settled(h()))} of {some(h().batches, "batch", "batches")}.</>}>Solana has settled all {count(h().batches)} batches.</Show>
-      {" "}Together they hold {some(h().totals.transactions, "transaction")} of {some(h().totals.accounts, "account")}.<Show when={h().settled}> To check {h().settled >= settled(h()) ? "them" : "the first " + count(h().settled)}, Solana ran {some(h().totals.l1_transactions, "transaction")} and {round(h().totals.l1_units)} compute units, for {sol(h().totals.l1_fees)} in fees.</Show></Show></p>
+      {" "}Together they hold {some(h().totals.transactions, "transaction")} of {some(h().totals.accounts, "account")}.<Show when={h().settled}> To check {h().settled >= settled(h()) ? "them" : "the first " + count(h().settled)}, Solana ran {some(h().totals.l1_transactions, "transaction")} and {round(h().totals.l1_units)} compute units, for {sol(h().totals.l1_fees)} in fees.</Show>{onDevnet(chain) && " We check this network with payments of our own, and they are among these."}</Show></p>
     <Show when={rows().length}><section class="panel" aria-label="Batches">
-      <table class="stacks batches"><thead><tr><th scope="col">Batch</th><th scope="col">Made</th><th scope="col">What happened</th><th scope="col">Checked by Solana in</th><th scope="col">Settled</th></tr></thead>
+      <table class="stacks batches"><thead><tr><th scope="col">Batch</th><th scope="col">Made</th><th scope="col">What happened</th><th scope="col">Solana's check</th><th scope="col">Settled</th></tr></thead>
         <tbody><For each={rows()}>{r => <tr>
           <td><a href={"#/ledger/" + r.seq}>{count(r.seq)}</a></td><td class="n"><When at={r.made_at ?? (r.settled?.at ? r.settled.at * 1000 : undefined)} /></td><td>{did(r, chain.network()?.oneTime !== false)}</td>
-          <td class="n"><Show when={r.settled} fallback={chain.settles(r.seq).done ? "Not read yet" : <span class="waits">{waits(r)}</span>}>{s => <>{some(s().transactions, "transaction")}, {round(s().units)} units</>}</Show></td>
-          <td class="n"><Show when={r.settled} fallback={chain.settles(r.seq).done ? "Yes" : ""}>{s => <Sent chain={chain} of={s().signature}>{took(r, h().slot_ms) === undefined ? "Yes" : "after " + lasts(took(r, h().slot_ms)!)}</Sent>}</Show></td></tr>}</For></tbody></table>
+          <td class="n" data-name={r.settled || chain.settles(r.seq).done ? "Solana's check:" : undefined}><Show when={r.settled} fallback={chain.settles(r.seq).done ? "not known here" : <span class="waits">{waits(r)}</span>}>{s => <>{some(s().transactions, "transaction")}, {round(s().units)} units</>}</Show></td>
+          <td class="n" data-name={r.settled || chain.settles(r.seq).done ? "Settled:" : undefined}><Show when={r.settled} fallback={chain.settles(r.seq).done ? "yes" : ""}>{s => <Sent chain={chain} of={s().signature}>{took(r, h().slot_ms) === undefined ? "yes" : "after " + lasts(took(r, h().slot_ms)!)}</Sent>}</Show></td></tr>}</For></tbody></table>
       <Show when={rows().at(-1)!.seq > 0}><div class="more"><Go of={more} name="Show older batches" busy="Reading…" quiet /></div></Show>
     </section></Show>
-    <Show when={h().behind}><p class="fine">The index cannot read this network's Solana at the moment, so what the newest batches cost there is missing.</p></Show>
+    <Show when={h().behind}><p class="fine">The index cannot read this network's Solana, so when the newest batches were made and what their check cost is missing.</p></Show>
   </>}</Show>;
 }
