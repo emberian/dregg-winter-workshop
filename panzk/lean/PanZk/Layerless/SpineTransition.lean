@@ -32,8 +32,7 @@ Main results:
   bounded excess forces mean usage to the target. `multiplicative_update_drifts` is the
   stepwise-multiplicative rule failing the same round trip.
 * `miner_self_stuff_strictly_negative` (100% burn) vs `unburned_self_stuff_free`.
-* `envelope_fee_uniform`, `rank_collapse`: the fee is the same for every envelope of one
-  `(era, bucket)`, and a 3-resource price vector is only observable through one scalar per bucket.
+* `envelope_fee_uniform`: the fee is the same for every envelope of one `(era, bucket)`.
 * `spineStep_*`: the transition advances height, telescopes the fee excess, never decreases
   cumulative work, verifies every turn at its era-pinned fee, and, through
   `batch_insert_sound_or_collision`, inserts only fresh nullifiers or exhibits a Merkle collision.
@@ -579,16 +578,6 @@ its fee, so the fee is no fingerprint and no refund note exists. -/
 theorem envelope_fee_uniform (P : SpineParams) (s : NecessityState) (t₁ t₂ : TurnEnvelope)
     (hb : t₁.bucket = t₂.bucket) : envelopeFee P s t₁ = envelopeFee P s t₂ := by
   simp [envelopeFee, hb]
-
-/-- Fee under a 3-resource price vector `p` for a bucket with resource vector `r`. -/
-def fee3 (p r : Fin 3 → Nat) : Nat := p 0 * r 0 + p 1 * r 1 + p 2 * r 2
-
-/-- **Rank collapse (`rank_collapse`).** With uniform per-bucket envelopes, two resource price
-vectors that agree on each bucket's scalar fee charge every envelope identically: three prices
-buy one observable scalar per bucket. -/
-theorem rank_collapse (res : EnvelopeBucket → Fin 3 → Nat) (p p' : Fin 3 → Nat)
-    (hagree : ∀ b, fee3 p (res b) = fee3 p' (res b)) (t : TurnEnvelope) :
-    fee3 p (res t.bucket) = fee3 p' (res t.bucket) := hagree t.bucket
 
 /-- Eternal surviving nullifiers inserted into the permanent `SortedGapNft` (mortal turns and
 intra-batch cut-eliminated ephemeral inputs are excluded). -/

@@ -352,8 +352,6 @@ premise never established	Solana.SpanSeamSound.Covers
 premise never established	Solana.Votor.Canonical
 premise never established	Solana.Votor.HonestVotes
 proof[definitional-claim]	PanZk.Bushel.Soonvar.SoonTable.evictExpiredAndCascade_preserves_settledIds
-proof[definitional-claim]	PanZk.HolMeta.splitHolAnd_preserves_ground_eq
-proof[definitional-claim]	PanZk.Layerless.Conservation.asset_id_upgrade_invariant
 proof[unused-hypothesis]	PanZk.Passkey.GlueSound.hasFlag_ad
 proof[unused-hypothesis]	PanZk.Passkey.GlueSound.testBit_of_flagBit_one
 proof[unused-hypothesis]	PanZk.Passkey.GlueSound.testBit_of_flagBit_zero
@@ -364,7 +362,6 @@ proof[unused-hypothesis]	PanZk.Zkvm.SemVmTranscript.qLane_sound
 proof[unused-hypothesis]	PanZk.Zkvm.SolanaSquared.Book.credited_rel
 proof[unused-hypothesis]	PanZk.Zkvm.Word256.sextNat_lt
 proof[unused-hypothesis]	Solana.Step.ordered_of
-shape[closed-fixture]	PanZk.HolMeta.splitHolAnd_preserves_ground_eq
 shape[constant-checker]	PanZk.Zkvm.BinaryCircuit.toothPin
 shape[constant-checker]	Solana.SlotLeaf.noShell
 shape[dead-quantifier]	PanZk.Bushel.ProtocolClass.PromiseStreamAgent.State.padOk_pack
@@ -381,7 +378,6 @@ shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk_pack
 shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel4_eq
 shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel8_eq
 shape[restates-premise]	PanZk.Bushel.BushelSpec.confluent_iconfluent
-shape[restates-premise]	PanZk.Layerless.Spine.rank_collapse
 shape[restates-premise]	PanZk.Pancake.Compile.state_rel_locals
 shape[restates-premise]	PanZk.ZkLean.VkRefinement.Proofs.andL
 shape[restates-premise]	PanZk.ZkLean.VkRefinement.Proofs.andR

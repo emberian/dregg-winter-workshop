@@ -26,8 +26,8 @@ Main results:
 * `word64_accumulator_wraps`: a single 64-bit accumulator accepts a run whose outputs
   exceed its inputs by `2^64`. `run_sum_lt` is the width bound `K · 2^64` that the two-word
   accumulator of `WprgEmit` covers.
-* `asset_id_upgrade_invariant` / `vk_derived_asset_id_forks`: `asset_id` is the issuer bushel's
-  genesis id, not its verifying key, so a bug-fix upgrade of the bushel's `vk` does not fork the asset.
+* `upgrade_keeps_asset` / `vk_derived_asset_id_forks`: `asset_id` is the issuer bushel's genesis id, so the
+  kernel accepts a spend of a note across an upgrade of the bushel's `vk`. An id derived from `vk` is refused.
 -/
 
 namespace PanZk.Layerless.Conservation
@@ -509,8 +509,13 @@ def assetIdOf (b : IssuerBushel) : Nat := b.genesisId
 /-- A bug-fix upgrade replaces the verifying key only. -/
 def IssuerBushel.upgrade (b : IssuerBushel) (vk' : Nat) : IssuerBushel := { b with vk := vk' }
 
-theorem asset_id_upgrade_invariant (b : IssuerBushel) (vk' : Nat) :
-    assetIdOf (b.upgrade vk') = assetIdOf b := rfl
+/-- **An upgrade does not fork the asset.** The kernel accepts a turn that spends a note issued before the upgrade
+into a note of the same value issued after it. -/
+theorem upgrade_keeps_asset (b : IssuerBushel) (vk' native v : Nat) :
+    accepts true (Target.fee native 0)
+      [⟨assetIdOf b, v, false, true⟩, ⟨assetIdOf (b.upgrade vk'), v, true, false⟩] = true :=
+  (accepts_iff _ _).2 ⟨by simp [WellRun, assetIdOf, IssuerBushel.upgrade], fun a => by
+    simp [credit, debit, Target.fee, assetIdOf, IssuerBushel.upgrade]⟩
 
 /-- **Deriving `asset_id` from the verifying key forks the asset on upgrade
 (`vk_derived_asset_id_forks`).** For any id derivation `H` that separates the two keys, a holder

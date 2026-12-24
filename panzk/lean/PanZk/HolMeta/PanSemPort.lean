@@ -1529,11 +1529,11 @@ def stripHolForalls : Term → Term
       if n == allName then stripHolForalls body else t
   | t => t
 
-/-- Regression test / falsifier: `splitHolAnd` on a ground equality `(= T T)` preserves the entire
-term `[(= T T)]` rather than corrupting it to `[const "="]`. -/
-theorem splitHolAnd_preserves_ground_eq :
-    let eqTT := semEqTerm (BaseTerms.cn tName BaseTerms.bo) (BaseTerms.cn tName BaseTerms.bo) BaseTerms.bo
-    splitHolAnd eqTT = [eqTT] := rfl
+/-- An equality is one conjunct: `splitHolAnd` returns it whole, although it is a constant applied to two arguments as
+a conjunction is. -/
+theorem splitHolAnd_eq (l r : Term) (α : HolType) :
+    splitHolAnd (semEqTerm l r α) = [semEqTerm l r α] := by
+  simp [semEqTerm, splitHolAnd, eqName, andName]
 
 private theorem wt_app_inv_port {Γ f a ty T} (w : Wt Γ (.mk i (.app f a ty)) T) :
     T = ty ∧ ∃ dom iArr, Nonempty (Wt Γ f (arrowAt iArr dom ty)) ∧ Nonempty (Wt Γ a dom) := by
