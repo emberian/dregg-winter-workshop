@@ -46,9 +46,9 @@ transcribed: see `TweakableHashReduction`, whose loss is a parameter.
 --  * FORS: `fors_forgery_covered_bits` bounds one uniform forgery position. An adversary that
 --    tries `Q` messages meets `Q` positions; the union bound over them, and the sum over loads
 --    of the SPHINCS+ submission's average-case formula, are not mechanised.
---  * No signature budget for leanSPHINCS is stated in `crates/dsig-agg/src/sphincs`; `2^24` is
---    the largest power of two at which `fors_cover_le` gives 128 bits
---    (`fors_cover_bound_fails_at_2_25`).
+--  * The budget of `2^24` signatures a leanSPHINCS key (`logMaxSignatures`, `MAX_SIGNATURES_PER_KEY`
+--    in `crates/dsig-agg/src/sphincs`) is the caller's to keep: signing has no state. It is the
+--    largest power of two at which `fors_cover_le` gives 128 bits (`fors_cover_bound_fails_at_2_25`).
 --  * The quantum line is `HRS16_Thm1_AvgSearch`, a hypothesis.
 --  * The randomised message hashes, the PRFs, and multi-key attacks across public parameters.
 --  * QUASI: the coverage condition and the assignment error of `quasi.rs`.
@@ -558,6 +558,9 @@ def v : Nat := 64
 def targetSum : Nat := 128
 /-- `log2 MAX_ENCODING_ATTEMPTS`. -/
 def logMaxAttempts : Nat := 32
+/-- `log2 MAX_SIGNATURES_PER_KEY`: the signatures one key may make at the stated level
+(`fors_forgery_covered_bits`). -/
+def logMaxSignatures : Nat := 24
 /-- `LAYER_HEIGHTS` (bottom first) and `H`. -/
 def layerHeights : List Nat := [8, 8, 10]
 def h : Nat := layerHeights.sum
@@ -694,7 +697,7 @@ position (key and one leaf in each of the 24 trees) is covered with probability 
 `2^-129`. This is `fors_cover_le` at threshold `24`: the key of the position was used more than
 24 times with probability at most `C(q, 25) / 2^650`, and otherwise at most `(24/1024)^24` of
 its leaf selections are covered. -/
-theorem fors_forgery_covered_bits (q : Nat) (hq : q ≤ 2 ^ 24) (sel : List Nat → Nat → List Nat) :
+theorem fors_forgery_covered_bits (q : Nat) (hq : q ≤ 2 ^ logMaxSignatures) (sel : List Nat → Nat → List Nat) :
     forsCoverCount forsKeys (2 ^ forsHeight) forsTrees q sel * 2 ^ 129
       ≤ forsKeys ^ (q + 1) * (2 ^ forsHeight) ^ forsTrees := by
   have h1 := fors_cover_le forsKeys (2 ^ forsHeight) forsTrees q 24 sel
@@ -799,11 +802,11 @@ end Quasi
 /-- The parameter lines compared with the Rust constants. -/
 def hashSigLines : List String :=
   [s!"hashsig leanxmss n={LeanXmss.n} w={LeanXmss.w} digits={LeanXmss.digits} zero={LeanXmss.zeroDigits} v={LeanXmss.v} target={LeanXmss.targetSum} height={LeanXmss.layerHeight} layers={LeanXmss.layers} accepted={LeanXmss.accepted}",
-   s!"hashsig leansphincs n={LeanSphincs.n} w={LeanSphincs.w} v={LeanSphincs.v} target={LeanSphincs.targetSum} heights={LeanSphincs.layerHeights} h={LeanSphincs.h} fors={LeanSphincs.forsTrees}x{LeanSphincs.forsHeight} log_attempts={LeanSphincs.logMaxAttempts} xmss_height={LeanSphincs.xmssHeight} accepted={LeanSphincs.accepted}"]
+   s!"hashsig leansphincs n={LeanSphincs.n} w={LeanSphincs.w} v={LeanSphincs.v} target={LeanSphincs.targetSum} heights={LeanSphincs.layerHeights} h={LeanSphincs.h} fors={LeanSphincs.forsTrees}x{LeanSphincs.forsHeight} log_attempts={LeanSphincs.logMaxAttempts} log_signatures={LeanSphincs.logMaxSignatures} xmss_height={LeanSphincs.xmssHeight} accepted={LeanSphincs.accepted}"]
 
 /--
 info: hashsig leanxmss n=16 w=2 digits=64 zero=6 v=58 target=106 height=16 layers=2 accepted=323504418562481994618807509487594
-hashsig leansphincs n=16 w=2 v=64 target=128 heights=[8, 8, 10] h=26 fors=24x10 log_attempts=32 xmss_height=8 accepted=23195210617839120199658819909693679
+hashsig leansphincs n=16 w=2 v=64 target=128 heights=[8, 8, 10] h=26 fors=24x10 log_attempts=32 log_signatures=24 xmss_height=8 accepted=23195210617839120199658819909693679
 -/
 #guard_msgs in
 #eval IO.println ("\n".intercalate hashSigLines)

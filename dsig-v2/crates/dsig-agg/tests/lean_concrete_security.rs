@@ -46,11 +46,12 @@ fn lean_leanxmss_line_matches_the_constants() {
 fn lean_leansphincs_line_matches_the_constants() {
     use sphincs::*;
     let accepted = target_sum_words(CHAIN_LEN, V, TARGET_SUM);
-    assert!(MAX_ENCODING_ATTEMPTS.is_power_of_two());
+    assert!(MAX_ENCODING_ATTEMPTS.is_power_of_two() && MAX_SIGNATURES_PER_KEY.is_power_of_two());
     let line = format!(
-        "hashsig leansphincs n={N} w={W} v={V} target={TARGET_SUM} heights={:?} h={H} fors={FORS_TREES}x{FORS_HEIGHT} log_attempts={} xmss_height={} accepted={accepted}",
+        "hashsig leansphincs n={N} w={W} v={V} target={TARGET_SUM} heights={:?} h={H} fors={FORS_TREES}x{FORS_HEIGHT} log_attempts={} log_signatures={} xmss_height={} accepted={accepted}",
         LAYER_HEIGHTS,
         MAX_ENCODING_ATTEMPTS.trailing_zeros(),
+        MAX_SIGNATURES_PER_KEY.trailing_zeros(),
         xmss::XMSS_HEIGHT,
     );
     assert_eq!(line, pinned("hashsig leansphincs "));

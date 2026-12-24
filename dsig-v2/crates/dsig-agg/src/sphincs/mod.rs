@@ -5,6 +5,7 @@
 //! heights 8, 8, 10 (bottom first). `n = 16`; a public key is `PK.seed | PK.root` (32 bytes), a
 //! signature 7740 bytes, a verification 515 `Keccak-f[1600]` permutations. Every hash is
 //! Keccak-256 truncated to 16 bytes over `PK.seed | ADRS | M`, with FIPS 205's 32-byte address.
+//! A key is for at most [`MAX_SIGNATURES_PER_KEY`] signatures, which its holder counts.
 //!
 //! [`verify_traced`] additionally records the input state of every permutation the
 //! verification performs, which is what the aggregation proof commits to.
@@ -37,6 +38,11 @@ pub const V: usize = 64;
 pub const TARGET_SUM: usize = 128;
 /// Encoding counters a signer may try per one-time signature.
 pub const MAX_ENCODING_ATTEMPTS: u64 = 1 << 32;
+/// Signatures one key may make at the stated level: within them a uniform forgery position is
+/// covered with probability at most `2^-129`, and at twice as many the bound is above `2^-128` (Lean
+/// `Dsig.ConcreteSecurity.LeanSphincs.fors_forgery_covered_bits`, `fors_cover_bound_fails_at_2_25`).
+/// Signing has no state, so whoever holds a key counts its signatures and stops here.
+pub const MAX_SIGNATURES_PER_KEY: u64 = 1 << 24;
 /// Bytes of a serialized encoding counter (big-endian).
 pub const COUNTER_LEN: usize = 4;
 
