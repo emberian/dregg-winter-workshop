@@ -11,6 +11,7 @@ Solana² does not have one privacy setting. What a payment shows depends on the 
 | Sealed order | who sent it, its fees, its size, the round it is for | what it asks, until its batch is locked | nobody before `t` members release their keys |
 | Child ledger with a private leg | that its parent account moved, and by how much | its accounts and payments | whoever runs the child |
 | Handle, `@name` | the digest of the name, that an entry exists | the name in the transaction | anybody who guesses the name can test the guess |
+| Generative piece | its picture or an encryption of it, digests, that it was minted or changed hands, when | the seed, the rules, the holder, the traits | the holder: the picture and the traits. A former holder keeps them |
 | Request to a node | nothing | | the node: your address and what you asked |
 
 ## Public accounts
@@ -55,7 +56,7 @@ The order is encrypted to a round of the whole committee. The members release th
 
 A handle is registered under `name_key`, a digest of the name, by one proof that the hidden name is well formed (`ObliviousNaming.obliviousNameCircuit_sound`). No later step shows the name.
 
-A global handle can still be guessed: the key is a public function of the name, so anybody can test a list of guesses (`globalHandle_dictionary_test`). A scoped name has a salt that prevents this. A client can look a name up by taking the whole directory, or by private information retrieval, so the directory does not learn which name was asked for.
+A global handle can still be guessed: the key is a public function of the name, so anybody can test a list of guesses (`globalHandle_dictionary_test`). A scoped name has a salt that prevents this. A client can look a name up by taking the whole directory, or by private information retrieval, so the directory does not learn which name was asked for. The web app does the first while the directory is small and the second after that; its Names page lists each request it made. The node still learns that somebody at your address looked, and when. A node that gives wrong rows for some names and watches who comes back could learn whether it was one of those, so the app asks such a node nothing more in private.
 
 ## Credentials
 

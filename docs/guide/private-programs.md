@@ -85,4 +85,9 @@ A collection of generative art whose process stays the artist's (`PanZk`'s ledge
 
 * **Mint.** `gen_art_nft` takes a secret seed and a secret rule table and writes five digests: the picture, the process, the traits, the picture under a content key, and that key. The process's digest goes into a tree that takes a key once, so one seed and rule table is one piece.
 * **Move.** `gen_art_move` shows that the prover holds the piece's spend key. The holder is a blinded tag, new at each move. That a piece moved is public, and between whom is not.
+* **Trait.** `gen_art_trait` shows that one trait is at least a bound, for whoever asked, and nothing else of the piece.
 * The holder gets the content key and the traits in an encrypted envelope, and checks them against the piece's record. No proof is made of the envelope: open it before you pay.
+
+There are two ways to keep one. On a ledger whose committee checks claims, a collection is an account and its legs are claims, so a payment and a piece can change hands in one transaction. A vault that checks a proof of each batch takes no claim. There the committee keeps one collection beside the ledger, the *studio* of the web app: each member checks every mint and move, and one account's state has the root. Solana's proof does not cover those checks. Anybody can check a mint's proof for themselves, and the app does it in the browser.
+
+The app proves a mint in the browser too: 765,324 instructions in 2.4 s with the GPU of an M2 Max and 2.9 s without, at 80 bits, one run each on a busy machine. The proof is 453 KB.

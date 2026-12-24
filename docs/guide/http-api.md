@@ -11,7 +11,8 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 
 | Request | Front | Answer |
 |---|---|---|
-| `GET /network` | yes | What a client pins: `name`, `rpc` (Solana's), `sequencer`, `bridge` (the vault program), `vault`, `chain`, `instance`, `solana`, `programs`, `anchor`, `oneTime` |
+| `GET /network` | yes | What a client pins: `name`, `rpc` (Solana's), `sequencer`, `bridge` (the vault program), `vault`, `chain`, `instance`, `solana`, `programs`, `anchor`, `oneTime`. Also what it has: `names`, `studio`, `markets`, `agents`, `contracts`, `layers`, and `settledBy`, which is `proof` or `committee`. A node that does not say has it not |
+| `GET /networks` | the front itself, without `/node` | The networks of the site: `[{at, network}]`, where `network` is the answer of `GET /network` there |
 | `GET /state` | yes | The last batch's header with its certificate and a sample of its data. With a pool also the notes' account, the pool, the offers that wait and the last clearing |
 | `GET /status` | yes | How the node stands: [fields](#status) |
 | `GET /next` | yes | `{seq, slot}` of the batch that an action sent now goes into. An account signs for one slot, so ask right before |
@@ -19,6 +20,14 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /light/batch/<number>` | yes | One batch with all of its published data |
 | `GET /light/account/<64 hex>` | yes | [An account with its proof](#an-account), or `null` when there is none, which nothing proves |
 | `GET /light/certified/<number>/<64 hex>` | no | An account under the state that the stakers' statement of that number certified, in a network of many producers |
+| `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
+| `GET /agents`, `/light/agent/<64 hex>` | yes | The agents without keys, and one with the proof of its account |
+| `GET /names`, `/names/whole`, `/names/tables` | yes | The directory of handles: its root, with the account whose state has it; all of it; the tables for private look-ups. `private` in the first says which of the two a reader should use, by the directory's size alone |
+| `GET /names/letters/<from>` | yes | The sealed payment links from that number on, all of them for everybody |
+| `POST /names/key`, `/names/ask` | yes | A reader's key for private look-ups, and one encrypted query |
+| `GET /studio`, `/studio/whole` | yes | The studio's generative pieces: their commitment, with the account whose state has it; and all of them |
+| `GET /studio/proof/<100 hex>` | yes | The mint of the piece with that process digest, with its proof, if it went through this node |
+| `GET /child/<number>` | yes | A ledger that settles in this one, with its whole state |
 | `GET /ready` | no | 200 or 503 with why |
 | `GET /metrics` | no | Prometheus |
 | `GET /slot-keys` | no | The members' keys of slot encryption for the next batch, each with its path to the root in the manifest |
@@ -79,6 +88,8 @@ One JSON object a message, by its `event`:
 | `POST /renew` | yes | A shielded note into a new one of its owner. Takes back an offer of the note |
 | `POST /improve` | yes | A `bounty_improve` action, with its certificate of about a megabyte |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
+| `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
+| `POST /market`, `/markets/quote` | yes | An act on the markets, and what an order would come to now |
 | `POST /watchtower/preconf` | no | At a watchtower: hand in a promise that you hold |
 
 A receipt has `seq`, `promised`, `value_at_risk`, `desk_load_bps`, `preconf_digest_hex` and `operator_signature_hex`. With `promised` true the operator's bond stands behind the header it names. With `promised` false your action is in the batch and nothing stands behind that yet.
@@ -98,6 +109,8 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `bounty_fund` | yes | `address_hex`, `salt`, `principal`, `bounty`, `fee`, `from`, `from_new_commitment`, `auth_hex`, `signer_pubkey_hex` |
 | `agent_create`, `agent_move` | yes | An [agent that nobody has the key of](#agents) |
 | `bounty_improve` | at `/improve` | See [Paid improvement](replaceable-verifiers.md#paid-improvement) |
+| `name`, `name_letter` | yes | `tx_hex`: a handle registered or changed, with its proof; `envelope_hex`: a sealed payment link |
+| `piece` | yes | `given_hex`: a generative piece minted, or handed on, with its proof (`collection::Given::to_bytes`) |
 | `bounty_create`, `bounty_pay` | no | |
 | `treasury_create`, `treasury_pay`, `treasury_upgrade` | no | A treasury under a floor |
 | `reserve_blind_ticket`, `submit_blind_order` | no | Sealed orders |
@@ -136,6 +149,6 @@ solana-squared agent show    --network net/network.toml
 | | |
 |---|---|
 | Body of a request to a node | 16 MiB |
-| Body of an action through the front | 512 KiB, and 4 MiB at `/improve` |
+| Body of a request through the front | 2 MiB, 8 MiB at `/names/ask`, `/improve` and `/verifier/check` |
 | Through the front | [by address, with 429 and `Retry-After`](operating.md#face-strangers) |
 | A look that many want at once | asked of the node once a second |

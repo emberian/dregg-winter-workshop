@@ -519,6 +519,13 @@ settle-fast	dsig-solana-wire	lib	std	semvm::pieces:: semvm::last_proof::	light	-
 settle-fast	solana-squared-node	lib	-	l1::http_tests::	light	-	-
 basket-clearing	panzk-unimodular-clearing	lib	-	unimodular:: solver:: order:: account::	light	-	-
 basket-clearing	panzk-zkvm	test:solana_squared_basket_market	-	a_batch_of a_step_ledger	light	-	-
+names	solana-squared-node	lib	-	names::tests a_batch_that_registers_names	light	-	--nocapture
+names	solana-squared-node	test:multi_node_e2e	-	names::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
+studio	solana-squared-node	lib	-	a_batch_that_mints_pieces	light	-	--nocapture
+studio	solana-squared-node	test:multi_node_e2e	-	studio::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
+keyless-agent	panzk-zkvm	lib	-	solana_squared::agent::	light	-	--nocapture
+keyless-agent	solana-squared-node	test:samasika_consensus	-	agent::strangers_run_an_agent agent::five_producers_check_what_a_network_thought	light	-	--nocapture
+keyless-agent	solana-squared-node	lib	-	front::tests	light	-	-
 tracepack	dsig-binfield	lib	-	trace192::	light	-	-
 credentials	panzk-zkvm	test:solana_squared_credentials	-	-	light	-	--nocapture
 credentials	solana-squared-node	lib	-	credentials::	light	-	-

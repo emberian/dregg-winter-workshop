@@ -48,6 +48,9 @@ That starts ten processes:
 | `--provers` | 2 | |
 | `--execution` | `committee-fast-path` | Or `step-ledger-run`, `l1-proof`: [the kinds of vault](architecture.md#two-kinds-of-vault) |
 | `--solana-program` | none | `<address>=<its .so>`, once for each Solana program that the ledger runs |
+| `--layers` | none | `crossing_counter.so`: the ledger runs that program, and a process shows an account of it going into a child network and home |
+| `--no-agent` | off | A network that a committee settles begins with an agent that nobody has the key of. This leaves it out |
+| `--name` | | What the network calls itself |
 | `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
 | `--on-cluster` | off | Solana is the cluster that the directory's network names. Start the nodes alone |
 
