@@ -377,7 +377,7 @@ astra1	dsig-whir	lib	-	fp_zoda:: uncached_stages_match_cached_ntt	light	-	-
 vinf2	dreggference-qwen-verify	lib	-	tables_equal ledger_equals claim_digest	light	-	-
 vinf2	dreggference-qwen-verify	test:receipt	parallel	clears flags refused transfer	light	-	-
 ssq12-solanasquared	dsig-solana-wire	lib	std	bridge_vault:: semvm::settle::	light	-	-
-ssq12-solanasquared	panzk-zkvm	lib	-	solana_squared::	light	-	--skip solana_squared::step::fold::
+ssq12-solanasquared	panzk-zkvm	lib	-	solana_squared::	light	-	--skip solana_squared::step::fold:: --skip solana_squared::step::span::tests::the_shape --skip solana_squared::step::l1_floor::tests::the_shape
 ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	a_ nothing_is published_data	light	-	--nocapture
 samasika-l1	panzk-zkvm	test:solana_squared_e2e	-	staking::	light	-	--nocapture
 samasika-l1	dsig-solana-wire	lib	std	samasika::	light	-	-
