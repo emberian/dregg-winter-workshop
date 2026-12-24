@@ -127,7 +127,7 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
     const n = many();
     if (!n) throw new Error("Enter a whole number of sets.");
     const said = await p.session.act(l => l.claimSets(address(), n, m().of.legs.map(() => null), from() === "note"));
-    void refetch(); return said;
+    setSets("1"); void refetch(); return said;
   });
   const [back, setBack] = createSignal("1");
   const giveBack = doing(async () => {
