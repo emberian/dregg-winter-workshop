@@ -54,8 +54,12 @@ try {
   // The hall: a bundle of all three goods, at the price that the page said.
   const form = panel("Place an order"), sealed = (await ask("/network")).sealers !== null, placed = sealed ? /It was opened when batch \d+ of the hall closed/ : /It is in batch \d+ of the hall/;
   if (sealed) await form.getByText(/Your order is encrypted on this device/).waitFor();
+  // What the page asked the node about orders in the hall. Of a sealed one it may ask nothing: the question has the order in it.
+  const asked = [];
+  page.on("request", r => { if (r.url().endsWith("/markets/quote") && /"venue":"hall"/.test(r.postData() ?? "")) asked.push(r.postData()); });
+  const estimate = says => sealed ? form.getByText(/no estimate for a sealed order/).waitFor() : form.getByText(says).waitFor();
   await form.getByLabel("How many bundles").fill("2");
-  await form.getByText(/would be filled at 0\.07 SOL each/).waitFor();
+  await estimate(/would be filled at 0\.07 SOL each/);
   await form.getByText("0.15 SOL").waitFor();
   await shot("hall-order");
   await said(form, "Place the order", placed);
@@ -63,7 +67,7 @@ try {
   await form.getByRole("button", { name: "GPU hour", exact: true }).click();
   await form.getByLabel("How many").fill("1");
   await form.getByLabel(/Pay at most/).fill("0.03");
-  await form.getByText(/would get nothing/).waitFor();
+  await estimate(/would get nothing/);
   await said(form, "Place the order", placed);
   step("two orders are in the hall");
   const done = panel("Yours to take out"), cleared = panel("Cleared batches");
@@ -87,7 +91,7 @@ try {
   await form.getByRole("button", { name: "GPU hour + Memory hour", exact: true }).click();
   await form.getByLabel("How many bundles").fill("2");
   await form.getByLabel(/Take at least/).fill("0.05");
-  await form.getByText(/all would sell at 0\.053 SOL each/).waitFor();
+  await estimate(/all would sell at 0\.053 SOL each/);
   await shot("hall-sell-bundle");
   await said(form, "Place the order", placed);
   await until("the bundle is sold", async () => await done.locator("li").count() === 1, 300_000);
@@ -95,6 +99,7 @@ try {
   assert.deepEqual([pair.basket, pair.fill, pair.prices[0] + pair.prices[1], pair.back], [[0, 1], "0", 53_000_000, ["0", "0"]]);
   await done.getByRole("button", { name: "Take it out" }).click();
   await panel("Your account").getByText(sealed ? /^2\.9[56]\d+ SOL$/ : "2.96599 SOL", { exact: true }).waitFor();
+  assert(sealed ? asked.length === 0 : asked.length > 0, `the page asked the node of a sealed order: ${asked[0]}`);
   step("two goods were sold together, at the sum of their prices");
 
   await page.getByRole("button", { name: "Concentrated pool", exact: true }).click();

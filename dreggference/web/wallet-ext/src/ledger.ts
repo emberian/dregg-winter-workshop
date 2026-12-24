@@ -886,9 +886,6 @@ export class Ledger {
     });
   }
 
-  /** Whether this network's orders can be sealed. */
-  async seals(): Promise<boolean> { return (await this.#pinned()).n.sealers !== null; }
-
   /** The same order of the hall, which nobody reads until no other can come into its batch. It is sent in the last slot of a batch's window; where nobody waits for that, the ledger is
    *  asked to go on to it. */
   sealedBasket(sell: boolean, [first, last]: [number, number], limit: bigint, lots: bigint): Promise<Entry> {

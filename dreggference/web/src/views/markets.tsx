@@ -72,11 +72,13 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
   const many = () => { const n = units(lots(), 0); return n && n <= BigInt(hall().market.most) ? n : undefined; };
   /** The limit as the hall takes it: a number of its levels. */
   const levels = () => { const n = units(limit(), 9); return n && n % level() === 0n && n / level() < BigInt(hall().market.levels) ? n / level() : undefined; };
-  const [quote] = createResource(() => { const n = many(), l = levels(); return n && l ? { b: basket(), s: sell(), n, l, at: p.of.slot } : undefined; },
+  // Whether orders are sealed here is the network's to say, before there is a wallet. They are paid from the open account: whoever checks notes at the door of the pool could
+  // not look at a sealed payment.
+  const seals = () => p.chain.network()?.sealers != null;
+  const [private_, setPrivate] = createSignal(false), [shut, setShut] = createSignal(true), closed = () => shut() && seals(), pays = () => private_() && !sell() && !closed();
+  // The node answers with what an order would get, and so reads it. One that will be sealed is not shown to it.
+  const [quote] = createResource(() => { const n = many(), l = levels(); return n && l && p.chain.network() && !closed() ? { b: basket(), s: sell(), n, l, at: p.of.slot } : undefined; },
     q => p.chain.node().marketQuote<{ prices: string[]; filled: string; orders: number }>({ venue: "hall", basket: q.b, sell: q.s, limit: Number(q.l), lots: Number(q.n) }).catch(e => ({ error: (e as Error).message })));
-  // Sealed orders are paid from the open account: whoever checks notes at the door of the pool could not look at a sealed payment.
-  const [seals] = createResource(() => p.session.me()?.address ?? "", () => p.session.ledger().seals().catch(() => false));
-  const [private_, setPrivate] = createSignal(false), [shut, setShut] = createSignal(true), closed = () => shut() && seals() === true, pays = () => private_() && !sell() && !closed();
   const place = doing(async () => {
     const n = many(), l = levels();
     if (!n) throw new Error(`Enter a whole number from 1 to ${hall().market.most}.`);
@@ -89,6 +91,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
   const say = () => {
     const q = quote.latest, n = many(), l = levels();
     if (!n || !l) return "Enter how many, and your limit.";
+    if (closed()) return "There is no estimate for a sealed order: the node would have to read it. The orders that are in the hall already are listed here.";
     const e = bad(q), got = good(q);
     if (e) return e;
     if (!got) return "Asking the hall…";

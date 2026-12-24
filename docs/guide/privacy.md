@@ -63,6 +63,7 @@ An order in the bundle hall can be sealed too. The hall's batch gathers orders o
 * Everybody sees that your account sent one. After the batch everybody sees what it was.
 * The wallet pins a digest of whom orders are sealed to (`sealers` in `/network`). It seals nothing for a node that names others.
 * A sealed order is paid from the open account. A private note pays for an unsealed one.
+* The page shows no estimate for one, since the node that answered would read the order.
 
 ## Handles
 
