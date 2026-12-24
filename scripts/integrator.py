@@ -30,7 +30,7 @@ Two machines, one script:
 * hbox, threads away: heavy proofs of panzk-zkvm and the dsig crates on a third machine (AWAY), which builds nothing: it gets the executables
   and the batch's tree, and a mount shows them there at the paths they were compiled with.
 * both, slow workers: gates of over 90 seconds and the heavy ones, as memory allows, from hard links to their
-  executables and Solana programs, beside the batches.
+  executables, Solana programs and batch's tree (keep_tree), beside the batches.
 * the Mac: carries requests from the bus (`test <crate> [target] <filters...>`, one run in the next batch)
   and hbox's artifacts to forge, and writes one verdict of both, by cause, to ~/.dww-xbus/integrator.
 """
@@ -64,6 +64,7 @@ LEAN = Path("/tank/lanes/dww-integ-loop")            # src, logs, cache: the loo
 ARTS = ROOT / "artifacts"                            # the last emitted artifacts, as a tree
 SBF = ROOT / "sbf"
 HEAVY_BINS = ROOT / "heavy-bins"
+TREES = ROOT / "trees"                               # a batch's tree for each batch that a queued gate is of
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 BUILD_FLOOR_GB = 10 if FORGE else 40                 # nor a build of tests: hbox's last gigabytes are for the emission and other lanes
 LIGHT_JOBS, LIGHT_S, MERGED_S = 5 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
@@ -118,7 +119,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "unbuilt": [], "large": {}, "home": [], "sent": None}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "unbuilt": [], "large": {}, "home": [], "sent": [], "sums": {}}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -596,14 +597,14 @@ def cargo_dirs(src, job, commit):
     return dirs or {"dsig-v2/crates", "panzk/crates", "dreggference/crates", "hfhss/crates", str(base)}
 
 
-def job_key(src, job, commit, keys, trees):
-    """What decides a job's outputs: its row, its emitters' bytes, its inputs, its predecessors."""
+def job_parts(src, job, commit, trees):
+    """What decides a job's outputs beside those of the jobs it comes after (fed): its row, its emitters' bytes, its inputs."""
     cmd = f"{job['target']} {job['args']}"
     parts = [job["row"]]
     exes = [src / d / ".lake/build/bin" / n for d, n in lake_exes(job) if "/" not in n]
     exes += [src / job["dir"] / b for b in re.findall(r"(\.lake/\S*?bin/[\w-]+)", cmd)]
     for e in dict.fromkeys(exes):
-        parts.append(file_sha(e) if e.is_file() else "absent")
+        parts.append(sum_of(e) if e.is_file() else "absent")
     for p in re.findall(r"@SRC@/([^\s\"')]+)", cmd):
         o = oid(commit, p)
         if not o:
@@ -619,14 +620,41 @@ def job_key(src, job, commit, keys, trees):
             parts.append(f"{d}={trees[d]}")
     if job["kind"] == "cmd" and not exes and "cargo" not in cmd:
         parts.append(oid(commit, job["dir"]))
-    parts += [keys.get(a, "") for a in job["after"].split(",") if a != "-"]
-    return sha("\n".join(parts))
+    return parts
+
+
+def sum_of(f):
+    """file_sha, kept until the file's time or size changes: the emitters are gigabytes, and are read from a slow disk."""
+    st, k = f.stat(), str(f)
+    if S["sums"].get(k, [])[:2] != [st.st_mtime_ns, st.st_size]:
+        S["sums"][k] = [st.st_mtime_ns, st.st_size, file_sha(f)]
+    return S["sums"][k][2]
+
+
+def fed(src, jobs):
+    """The bytes that these jobs have written, as one hash."""
+    out = []
+    for o in sorted({o for j in jobs for o in j["outputs"].split()}):
+        for f in sorted((src / o).rglob("*")) if o.endswith("/") else [src / o]:
+            if f.is_file():
+                out.append(f"{f.relative_to(src)} {sum_of(f)}")
+    return sha("\n".join(out))
 
 
 # Jobs no batch waits for: one that takes the better part of an hour, and the optimised wasm packages,
 # which no gate reads. They are emitted after the others are stored.
 LATER_JOBS = {"dregg/evm-block26651203", "panzk/passkey-wasm", "dregg/flappy-wasm", "dregg/hfhss-wire-wasm", "hfhss/wire-wasm",
               "dragons/studio-wasm"}
+
+
+# The jobs call cargo for a crate each; every call had other features, and so its own build of most of what is under it.
+EMIT_CARGO = """#!/bin/bash
+# About the workspace, the cargo that unites its features; any other call is rustup's.
+case " $* " in " +"*|*" --manifest-path "*|*" --target "*) ;;
+  *) [ "$PWD" = "{src}" ] && RUSTC={rustc} exec {cargo} "$@" ;;
+esac
+exec "$HOME/.cargo/bin/cargo" "$@"
+"""
 
 
 def emit(commit, long=False):
@@ -646,6 +674,12 @@ def emit(commit, long=False):
     for proj, n in gate_lean_exes(src):
         exes.setdefault(proj, dict())[n] = 1
     env = BUILD_ENV | {"CARGO_TARGET_DIR": str(ROOT / "target-head"), "LEAN_NUM_THREADS": "8"}
+    unite = uniting(src, True)
+    if unite:
+        (LOOP / "emit-bin").mkdir(exist_ok=True)
+        (LOOP / "emit-bin/cargo").write_text(EMIT_CARGO.format(src=src, cargo=unite[0] + unite[1], rustc=unite[2]))
+        (LOOP / "emit-bin/cargo").chmod(0o755)
+        env["PATH"] = f"{LOOP}/emit-bin:{os.environ['PATH']}"
     broken, secs = set(), 0
     for proj, names in exes.items():
         if S["built"].get(proj) == sorted(names) and diff is not None and not any(under(p, lean_deps(src, proj)) for p in diff):
@@ -660,19 +694,33 @@ def emit(commit, long=False):
             for n in names:
                 if subprocess.run(["lake", "build", "--no-build", "-q", n], cwd=src / proj, capture_output=True).returncode:
                     broken.add((proj, n))
-    keys, stale, trees = {}, [], {}
+    own, trees, before, was = {}, {}, {}, {}           # before: all that a job comes after, through others too
     for j in jobs:
-        n = j["name"]
-        k = keys[n] = job_key(src, j, commit, keys, trees)
-        if j["kind"] == "lean" and lake_exes(j)[0] in broken:
-            continue
-        old = S["arts"].get(n, {})
-        if old.get("key") != k or old.get("sig") != outputs_sig(src, j):
-            stale.append(n)
-    stale = list(dict.fromkeys(stale))
-    later = [n for n in stale if n in LATER_JOBS]
-    if not long:
-        stale = [n for n in stale if n not in LATER_JOBS]
+        n, todo = j["name"], j["after"].split(",")
+        parts = job_parts(src, j, commit, trees)
+        own[n] = sha("\n".join(parts))
+        # An entry from before 12-24, 11:00, which had its predecessors' keys in its own, is taken over when it is still right.
+        was[n] = sha("\n".join(parts + [was.get(a, "") for a in todo if a != "-"]))
+        before[n] = set()
+        while todo:
+            a = todo.pop()
+            if a != "-" and a not in before[n]:
+                before[n].add(a)
+                todo += [x for k in jobs if k["name"] == a for x in k["after"].split(",")]
+    for j in jobs:
+        n, old = j["name"], S["arts"].get(j["name"], {})
+        if old and "fed" not in old and old.get("key") == was[n]:
+            S["arts"][n] = old | {"key": own[n], "fed": fed(src, [k for k in jobs if k["name"] in before[n]])}
+
+    def due(among):
+        """Of these jobs those that have to run, and those that have to when one of the first, which they come after, writes something new.
+        Until 2026-12-24 whatever came after a job that ran did run: twenty minutes for each commit, and four emissions in a row then
+        wrote 0, 1, 9 and 23 files that were not there before."""
+        must = {j["name"] for j in jobs if j["name"] in among and not (j["kind"] == "lean" and lake_exes(j)[0] in broken)
+                and [S["arts"].get(j["name"], {}).get(k) for k in ("key", "sig", "fed")]
+                != [own[j["name"]], outputs_sig(src, j), fed(src, [k for k in jobs if k["name"] in before[j["name"]]])]}
+        return must, {j["name"] for j in jobs if j["name"] in among and before[j["name"]] & must and not (j["kind"] == "lean" and lake_exes(j)[0] in broken)} - must
+    later = due(LATER_JOBS)[0]
     failed = {}
     for proj, n in broken:
         for j in jobs:
@@ -706,12 +754,15 @@ def emit(commit, long=False):
 
     # What Lean writes by itself first, minutes before the jobs that go through cargo.
     slow = {j["name"] for j in jobs if after_cargo(j)}
-    passes = [[n for n in stale if n not in slow], [n for n in stale if n in slow]]
-    for k, names in enumerate(passes):
+    passes = [{j["name"] for j in jobs if (j["name"] in slow) == s and (long or j["name"] not in LATER_JOBS)} for s in (False, True)]
+    ran, kept = [0, 0], 0
+    for k, among in enumerate(passes):
+        must, maybe = due(among)
+        names = sorted(must | maybe)
         if names:
             doing("lean", f"emitting {len(names)} of {len(jobs)} artifact jobs at {commit[:9]}{', those that go through cargo' if k else ''}")
             lg = d / f"emit-{k}.log"
-            rc, s, _, _ = step("lean", "emit", "bash scripts/emit-all -j 6 " + " ".join(map(shlex.quote, names)),
+            rc, s, _, _ = step("lean", "emit", "bash scripts/emit-all --reuse -j 6 --if-new " + shlex.quote(" ".join(sorted(maybe))) + " " + " ".join(map(shlex.quote, names)),
                                lg, "48G", 3 * 3600, src, env, "integ-lean", weight=400)
             secs += s
             out = lg.read_text(errors="replace")
@@ -719,13 +770,14 @@ def emit(commit, long=False):
             if rc and not bad:                       # it did not get to its jobs
                 bad = set(names)
             failed |= {n: str(lg) for n in bad}
-            with LOCK:
-                for j in jobs:
-                    if j["name"] in names and j["name"] not in failed:
-                        S["arts"][j["name"]] = {"key": keys[j["name"]], "sig": outputs_sig(src, j)}
+            idle = len(re.findall(r"^emit-all: kept ", out, re.M))
+            ran[k], kept = len(names) - idle, kept + idle
+            for j in jobs:
+                if j["name"] in names and j["name"] not in failed:
+                    S["arts"][j["name"]] = {"key": own[j["name"]], "sig": outputs_sig(src, j), "fed": fed(src, [x for x in jobs if x["name"] in before[j["name"]]])}
         if names or k == 1:
-            store(passes[1] if k == 0 else [])
-    log(f"emit {commit[:9]}: {len(passes[0])} + {len(passes[1])} jobs, {new} files new, {len(failed)} failed, {secs}s")
+            store(sorted(set().union(*due(passes[1]))) if k == 0 else [])
+    log(f"emit {commit[:9]}: {ran[0]} + {ran[1]} jobs ran, {kept} kept, {new} files new, {len(failed)} failed, {secs}s")
     save()
     return bool(later) and not long
 
@@ -958,12 +1010,12 @@ QUICK = ("panzk-zkvm", "dreggference-node", "dreggference-sdk", "solana-squared-
 UNITING = "nightly-2026-09-17-x86_64-unknown-linux-gnu"
 
 
-def uniting(src):
-    """(cargo, its flags, rustc) for calls about the workspace on forge, or None where that cargo is not installed."""
+def uniting(src, here=FORGE):
+    """(cargo, its flags, rustc) for calls about the workspace, on forge and in the emission, or None where that cargo is not installed."""
     tc = Path(os.environ["HOME"]) / ".rustup/toolchains"
     pin = re.search(r'channel *= *"([^"]+)"', (src / "rust-toolchain.toml").read_text()) if (src / "rust-toolchain.toml").exists() else None
     rustc = tc / f"{pin[1] if pin else ''}-x86_64-unknown-linux-gnu/bin/rustc"
-    if not FORGE or not (tc / UNITING / "bin/cargo").exists() or not rustc.exists():
+    if not here or not (tc / UNITING / "bin/cargo").exists() or not rustc.exists():
         return None
     return str(tc / UNITING / "bin/cargo"), " -Zfeature-unification --config 'resolver.feature-unification=\"workspace\"'", str(rustc)
 
@@ -1394,6 +1446,52 @@ class View:
         shutil.rmtree(self.at, ignore_errors=True)
 
 
+TREE_LOCK = threading.Lock()
+
+
+def keep_tree(name, view=None):
+    """A batch's tree, and the programs its tests start, for the gates it queues: they run hours later, beside batches of other commits, and a test reads
+    its data when it runs. Until 2026-12-24 they read the tree of whatever batch had come since: a proof under keys of one commit was checked with
+    those of the next. Hard links, as a View's; the Solana programs are kept beside the executables (queue)."""
+    with TREE_LOCK:
+        if not (TREES / name).exists():
+            tree_of(name, view)
+
+
+def tree_of(name, view):
+    at, new = TREES / name, TREES / f"{name}.new"
+    debug = view.at / "debug" if view else GATE / "target/debug"
+    shutil.rmtree(new, ignore_errors=True)
+    for d in ("build", "deps", "examples"):
+        (new / "debug" / d).mkdir(parents=True)
+    subprocess.run(["cp", "-al", (view.at if view else GATE) / "src", new / "src"], check=True)
+    for d in ("", "examples"):
+        for x in os.scandir(debug / d) if (debug / d).is_dir() else []:
+            if x.is_file(follow_symlinks=False) and "." not in x.name and not re.search(r"-[0-9a-f]{16}$", x.name):
+                os.link(x.path, new / "debug" / d / x.name)
+    new.rename(at)
+
+
+def drop_trees():
+    """The trees that no queued or running gate is of any more."""
+    used = {f.read_text() for f in HEAVY_BINS.glob("*/tree")}
+    for t in TREES.glob("*"):
+        if t.name not in used and time.time() - t.stat().st_mtime > 900:
+            shutil.rmtree(t, ignore_errors=True)
+
+
+def enter(tree, cmd, cwd):
+    """`cmd` with a kept tree mounted over the paths its executables were compiled with. hbox's loop is not root there: sudo mounts, and then the
+    command is this user's again, with the environment it had."""
+    debug = GATE / "target/debug"
+    mounts = " && ".join([f"mount --bind {tree}/src {GATE}/src"] + [f"mount --bind {debug}/{d} {tree}/debug/{d}" for d in ("build", "deps")]
+                         + [f"mount --rbind {tree}/debug {debug}", f"cd {shlex.quote(str(cwd))}"])
+    if FORGE:
+        return f"exec unshare -m bash -c {shlex.quote(mounts + ' && exec bash -c "$1"')} _ {shlex.quote(cmd)}"
+    mounts += f' && exec setpriv --reuid {os.getuid()} --regid {os.getgid()} --init-groups env -i "$@"'
+    return f'mapfile -d "" E < <(env -0); exec sudo -n unshare -m bash -c {shlex.quote(mounts)} _ "${{E[@]}}" bash -c {shlex.quote(cmd)}'
+
+
 def ran_of(text):
     """The tests that a run's output says ran, without the ignored ones; None when no test harness printed it."""
     if not re.search(r"^running \d+ tests?$", text, re.M):
@@ -1412,7 +1510,7 @@ def unmet(filters, args, ran):
 AWAY, AWAY_AT = "persvati", "/home/ember/mdpool/dww-heavy"      # its login, and the directory there that is this loop's
 AWAY_GB = 36                 # GB of all runs there together; its slice for all lanes has 41
 AWAY_OWN = {}                # what runs there: directory of HEAVY_BINS -> GB
-AWAY_TREE = threading.Lock()   # held while a batch changes the tree, and while it is sent
+AWAY_TREE = threading.Lock()   # held while a tree is sent
 # A run there takes one of the machine's build slots, in turn with the lanes, and ends when this loop's connection does: its input is held open.
 # Its last line says how it ended, what memory it took, and whether it was stopped for that.
 AWAY_SH = r"""#!/bin/bash
@@ -1451,7 +1549,7 @@ def to_away(*a):
         raise Lost(f"rsync {a[-1]}: {r.stderr.strip()[-200:]}")
 
 
-def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None, at_once=None, on=None):
+def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None, at_once=None, on=None, tree=None):
     env = {"RUST_TEST_THREADS": str(at_once or threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
            "CARGO_TARGET_DIR": str(GATE / "target")} | sbf_env(sbf)
@@ -1464,8 +1562,10 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
         cmd = f"cd {shlex.quote(str(src / g['dir']))} && {g['cmd']}"
     if view:
         cmd = view.inside(cmd, src / g["dir"])
+    if tree and not on:
+        cmd = enter(tree, cmd, src / g["dir"])
     if on:                                           # a directory of AWAY_AT/run with the executables and Solana programs. A mount shows all at the paths of this machine
-        go = (f"exec bwrap --unshare-pid --dev-bind / / --proc /proc --tmpfs /home --bind /home/ember /home/ember --dir {GATE} --bind {AWAY_AT}/src {GATE}/src --bind {AWAY_AT}/run {HEAVY_BINS} "
+        go = (f"exec bwrap --unshare-pid --dev-bind / / --proc /proc --tmpfs /home --bind /home/ember /home/ember --dir {GATE} --bind {AWAY_AT}/trees/{tree.name}/src {GATE}/src --bind {AWAY_AT}/run {HEAVY_BINS} "
               f"--bind {AWAY_AT}/admissions {ROOT}/admissions --die-with-parent --chdir {shlex.quote(str(src / g['dir']))} env TMPDIR={AWAY_AT}/tmp "
               + " ".join(shlex.quote(f"{k}={v}") for k, v in env.items()) + f" bash -c {shlex.quote(cmd)}\n")
         away(f"cat > {AWAY_AT}/run/{on}/go.sh", go)
@@ -1657,6 +1757,39 @@ def older(g, commit, behind, outputs, swaps):
     return ", ".join(said)
 
 
+def vouch(x, g, commit, seq):
+    """The gate's record x is green at `commit`. With the artifacts of that commit it is `sure`. With older ones it waits among the claims until an
+    emission of that commit or a later one is here: when that wrote no file the gate reads, those it ran on were the commit's (confirm)."""
+    if not g.get("older"):
+        x["sure"], x["claims"] = [commit, time.time()], []
+    elif g["older"].startswith("artifacts of"):          # and no code of another commit
+        x["claims"] = (x.get("claims") or [])[-11:] + [[commit, seq, time.time()]]
+
+
+def confirm(good):
+    e, ct = S["emitted"], {}
+    if not e or e.get("pending"):
+        return
+
+    def when(c):
+        if c not in ct:
+            ct[c] = int(git("show", "-s", "--format=%ct", c, ok=True).strip() or 1 << 60)      # one that is not here any more is after everything
+        return ct[c]
+    ensure(e["commit"])
+    end, last = when(e["commit"]), {}
+    with LOCK:
+        for g in good:
+            x, k = S["gates"].get(g["id"], {}), tuple(g["closure"])
+            if not x.get("claims"):
+                continue
+            if k not in last:                            # the last time a file under the crate's directories was new
+                last[k] = next((n for n, p in reversed(S["artlog"]) if under(p, k)), 0)
+            ok = [y for y in x["claims"] if y[1] >= last[k] and when(y[0]) <= end]
+            if ok:
+                x["sure"] = [ok[-1][0], ok[-1][2]]
+            x["claims"] = [y for y in x["claims"] if when(y[0]) > end]
+
+
 CUT = ("oom", "timeout")     # a run with one of these did not come to an end of its own
 
 
@@ -1704,6 +1837,9 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
                                "slow": old.get("slow", False), "queued": False,
                                "since": old.get("since", commit) if keep else commit,
                                "sincebatch": old.get("sincebatch", batch) if keep else batch, "ranat": time.time(), "begun": begun or 0, "older": g.get("older", ""), **res}
+        if not bad:
+            S["gates"][g["id"]] |= {k: old[k] for k in ("sure", "claims") if old.get(k)}
+            vouch(S["gates"][g["id"]], g, commit, seq)
         if g.get("request"):
             (LOOP / "replies").mkdir(exist_ok=True)
             (LOOP / "replies" / Path(g["request"]).name).write_text(json.dumps(
@@ -1854,15 +1990,14 @@ def batch_of(c, wide, asked, alone):
     d.mkdir(parents=True, exist_ok=True)
     t = {}
     doing("batch", f"checking out {c[:9]}")
-    with AWAY_TREE:
-        checkout(src, c)
+    drop_trees()
+    checkout(src, c)
     arts = S["emitted"]["commit"] if S["emitted"] else None
     new = []
     if S["copied"] != rev():
         with stored(read=True):
             now = rev()
-            with AWAY_TREE:
-                new = copy_new(LOOP / "outputs", ARTS, src, S["copied"])
+            new = copy_new(LOOP / "outputs", ARTS, src, S["copied"])
         S["copied"] = now
     for f in (ROOT / "first-copies").rglob("*") if (ROOT / "first-copies").is_dir() else []:
         to = f.relative_to(ROOT / "first-copies")
@@ -1916,6 +2051,7 @@ def batch_of(c, wide, asked, alone):
         for g in good:                       # in the verdict from the start, whenever its feature set is built
             if g["features"] and not g.get("request"):
                 S["gates"].setdefault(g["id"], never(g, c, bid))
+    confirm(good)
     crates = {g["crate"] for g in good if g["manifest"] == "Cargo.toml" and not g.get("request")}
     good = [g for g in good if g.get("request")] if asked else [
         g for g in good if (not (wide or alone or g["crate"].startswith("path:")) if g.get("request") else (f"{g['crate']} {g['features']}" if g["features"] else None) == wide
@@ -1991,17 +2127,20 @@ def batch_of(c, wide, asked, alone):
         elif not old.get("queued"):
             with LOCK:
                 old["commit"], old["seq"], old["older"] = c, seq, g["older"]
+                if old["status"] == "green":
+                    vouch(old, g, c, seq)
     slow = [g for g in run if (not FORGE or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
     asks = [g for g in run if g.get("request")]
     light = [g for g in run if g not in slow and g not in asks]
     light.sort(key=lambda g: (S["gates"].get(g["id"], {}).get("status") == "green",
                               -S["gates"].get(g["id"], {}).get("secs", 60)))
+    if slow:
+        keep_tree(f"{bid}-{c[:9]}")
     with LOCK:
         for g in slow:
             S["gates"].setdefault(g["id"], never(g, c, bid))
             S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind)
-    # Only now may the slow gates go on: a test starts the program that lies in the target, and one that an older build had queued met the new
-    # program there ("another ledger than the network's", 2026-12-24).
+    # Only now may the slow gates go on: the build has replaced what they had queued.
     BUSY.discard("the build")
     save()
     if asks:
@@ -2029,9 +2168,9 @@ def batch_of(c, wide, asked, alone):
                        for n, x in json.loads((d / "census.json").read_text())["crates"].items() if x["tests"]}
     except (OSError, ValueError, KeyError):          # the step above is red then, and names its log
         pass
-    together, alone = {}, []
+    together, single = {}, []
     for g in light:
-        together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else alone.append([g])
+        together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else single.append([g])
     # First runs with a gate that is not green or has not run, those of many gates before those of one; then the ones longest untested. Without that
     # the 67 gates of the largest library, not compiled in one batch, got no verdict in the next two.
     def turn(gs):
@@ -2040,7 +2179,7 @@ def batch_of(c, wide, asked, alone):
         return (good, 0 if good else -len(gs), min(o.get("ranat", 0) for o in old))
     # One executable's gates in parts of PART beside each other: the largest has some four hundred tests, and a run does four at once.
     parts = [gs[n::-(-len(gs) // PART)] for gs in together.values() for n in range(-(-len(gs) // PART))]
-    work = sorted(parts + alone, key=turn)
+    work = sorted(parts + single, key=turn)
     left, dropped, view, begun = [len(light)], [0], View(bid) if light else None, [time.time()]
     most = max(BATCH_S, t["build"])
 
@@ -2073,6 +2212,8 @@ def batch_of(c, wide, asked, alone):
                     left[0] -= 1
                     dropped[0] += 1
                 continue
+            if res["status"] in CUT and not g.get("request") and not (FORGE and res["status"] == "oom"):
+                keep_tree(f"{bid}-{c[:9]}", view)
             long = res.pop("long", False) or res["status"] in ("oom", "timeout") or (g["id"] not in got and res["secs"] > SLOW_S)
             with LOCK:
                 if res["status"] == "oom" and FORGE and not g.get("request"):      # hbox has the memory
@@ -2152,16 +2293,18 @@ def queue(g, c, bid, seq, behind=None, view=None):
     own = f"{g['id']}-{g['sha']}"
     if old and old.get("own") and old["own"] != own and old["own"] not in RUNNING:
         shutil.rmtree(HEAVY_BINS / old["own"], ignore_errors=True)
-    (HEAVY_BINS / own).mkdir(parents=True, exist_ok=True)
-    for x in g["exes"]:
-        to = HEAVY_BINS / own / Path(x).name
-        if not to.exists():
-            os.link(view.exe(x) if view else x, to)
-    shutil.rmtree(HEAVY_BINS / own / "sbf", ignore_errors=True)
-    (HEAVY_BINS / own / "sbf").mkdir()
-    for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
-        os.link(x, HEAVY_BINS / own / "sbf" / x.name)
-    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False), "older": g.get("older", "")}
+    if own not in RUNNING:                           # else its directory stays what it runs with; settled() then drops this entry, whose executable is the same
+        (HEAVY_BINS / own).mkdir(parents=True, exist_ok=True)
+        for x in g["exes"]:
+            to = HEAVY_BINS / own / Path(x).name
+            if not to.exists():
+                os.link(view.exe(x) if view else x, to)
+        shutil.rmtree(HEAVY_BINS / own / "sbf", ignore_errors=True)
+        (HEAVY_BINS / own / "sbf").mkdir()
+        for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
+            os.link(x, HEAVY_BINS / own / "sbf" / x.name)
+        (HEAVY_BINS / own / "tree").write_text(f"{bid}-{c[:9]}")
+    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False), "older": g.get("older", "")}
 
 
 def may_name(rq, f):
@@ -2312,12 +2455,16 @@ def away_loop(who):
             what = j["line"].replace("\t", " ")[:130]
             doing(who, f"to {AWAY}: {what}")
             here, there = HEAVY_BINS / j["own"], f"{AWAY_AT}/run/{j['own']}"
-            away(f"mkdir -p {AWAY_AT}/{{src,run,bins,tmp,admissions}} {there}/sbf && cat > {AWAY_AT}/away.sh", AWAY_SH)
-            with AWAY_TREE:                          # what differs, over a slow link: seconds when no batch has changed it
-                tree = S["batches"][-1]["id"] if S["batches"] else ""
-                if S["sent"] != tree:
-                    to_away("--delete", "--exclude", "/target", "--exclude", ".lake", f"{GATE}/src/", f"{AWAY}:{AWAY_AT}/src/")
-                    S["sent"] = tree
+            away(f"mkdir -p {AWAY_AT}/{{trees,run,bins,tmp,admissions}} {there}/sbf && cat > {AWAY_AT}/away.sh", AWAY_SH)
+            tree = TREES / j["tree"]
+            with AWAY_TREE:                          # what differs from the last one sent, over a slow link; the rest are hard links there too
+                if tree.name not in S["sent"]:
+                    used = {f.read_text() for f in HEAVY_BINS.glob("*/tree")}
+                    gone = [t for t in S["sent"][:-1] if t not in used]
+                    away(f"mkdir -p {AWAY_AT}/trees/{tree.name} && cd {AWAY_AT}/trees && rm -rf {' '.join(gone) or '-'}", timeout=300)
+                    to_away("--delete", "--exclude", "/target", "--exclude", ".lake", *([f"--link-dest={AWAY_AT}/trees/{S['sent'][-1]}/src/"] if S["sent"] else []),
+                            f"{tree}/src/", f"{AWAY}:{AWAY_AT}/trees/{tree.name}/src/")
+                    S["sent"] = [t for t in S["sent"] if t not in gone] + [tree.name]
             to_away("--update", f"{ROOT}/admissions/", f"{AWAY}:{AWAY_AT}/admissions/")
             for x in j["exes"]:                      # one executable is of many gates, and is sent once
                 n = Path(x).name
@@ -2331,7 +2478,7 @@ def away_loop(who):
             lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}-away.log"
             begins(gid, j["commit"], f"{gb}G on {AWAY}")
             save()
-            res = run_gate(GATE / "src", j, [str(here / Path(x).name) for x in j["exes"]], f"{gb}G", HEAVY_S, lg, who, 8, here / "sbf", on=j["own"])
+            res = run_gate(GATE / "src", j, [str(here / Path(x).name) for x in j["exes"]], f"{gb}G", HEAVY_S, lg, who, 8, here / "sbf", on=j["own"], tree=tree)
             with contextlib.suppress(Lost):
                 to_away("--update", f"{AWAY}:{AWAY_AT}/admissions/", f"{ROOT}/admissions/")
             if res["status"] == "oom":               # with more the next time, and here when it had all there is
@@ -2429,7 +2576,7 @@ def slow_loop(who, heavy):
                 begins(gid, j["commit"], cap)
                 save()
                 return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf",
-                                takes=min(FORGE_SLOW_GB, S["gates"].get(gid, {}).get("peak", 0) // 1024 + 1) if FORGE else None)
+                                takes=min(FORGE_SLOW_GB, S["gates"].get(gid, {}).get("peak", 0) // 1024 + 1) if FORGE else None, tree=TREES / j["tree"])
             res = go(f"{FORGE_SLOW_GB}G") if FORGE else MEMORY.run(gid, go, HEAVY_GUESS if heavy else 2300)
             if FORGE and res["status"] == "oom":         # hbox has the memory
                 ends(gid, j["commit"], res)
@@ -2524,9 +2671,12 @@ def render(states):
             x["status"] = "no-end-yet"
     cnt = {}
     for x in g.values():
-        k = "green in part on older code or artifacts" if x["status"] == "green" and x.get("older") else x["status"]
-        cnt[k] = cnt.get(k, 0) + 1
+        cnt[x["status"]] = cnt.get(x["status"], 0) + 1
     o.append(f"Gates: {len(g)}; " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) + f"; {sum(1 for x in g.values() if x.get('queued'))} waiting in the slow loops.")
+    ages = sorted((time.time() - x["sure"][1]) / 60 for x in g.values() if x["status"] == "green" and x.get("sure"))
+    if ages:
+        o.append(f"Of the green ones {len(ages)} are green with the artifacts of their own commit, half of them seen so in the last {ages[len(ages) // 2]:.0f} minutes, nine in ten in {ages[len(ages) * 9 // 10]:.0f}; "
+                 f"{cnt.get('green', 0) - len(ages)} so far only with older ones: the emission of a commit they ran at is to come.")
     o += census_lines(next((st["census"] for st, *_ in states.values() if st.get("census")), None))
     o += [f"Cannot run anywhere of ours, so unproved: {' '.join(x[1:-1])} ({x[0]}): {x[-1]}" for x in (cannot_run(tip) if tip else [])]
     unbuilt = sorted({p for st, *_ in states.values() for p in st.get("unbuilt", [])})
@@ -2622,13 +2772,15 @@ def run():
     for f in (LOOP / "requests").glob("*.taken"):         # the last loop did not live to answer these
         f.replace(f.with_suffix(".json"))
     HEAVY_BINS.mkdir(exist_ok=True)
+    TREES.mkdir(exist_ok=True)
+    S["sent"] = S["sent"] if isinstance(S["sent"], list) else ["seed"]
     shutil.rmtree(GATE / "views", ignore_errors=True)
     kept = {g["queued"].get("own") for g in S["gates"].values() if g.get("queued")}
     for f in HEAVY_BINS.iterdir():
         if f.name not in kept:
             shutil.rmtree(f, ignore_errors=True)
     for g in S["gates"].values():
-        if g.get("queued") and not (HEAVY_BINS / g["queued"].get("own", "-") / "sbf").is_dir():
+        if g.get("queued") and not (TREES / g["queued"].get("tree", "-")).is_dir():      # the next batch queues it again
             g.update(queued=False, exe=None)
     if FORGE:                                              # tools of its own, nothing of root's
         os.environ["HOME"] = str(ROOT / "home")

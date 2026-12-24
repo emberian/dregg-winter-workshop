@@ -17,6 +17,11 @@
 #                    HEAD, which holds none of them), without emitting; names any that are absent.
 #                    Exact instead: run scripts/emit-all inside the export.
 #     --no-build     run the already-built emitters; do not run `lake build` / cargo builds
+#     --reuse        a job that only comes along because a selected one comes after it does not run:
+#                    its outputs are taken as they are on disk here. (One whose outputs are not all
+#                    there runs.)
+#     --if-new "J K" these of the selected jobs run only when a job they come after, directly or
+#                    through others, installed something in this run; else their outputs stay
 #     -j N           jobs run in parallel (default 4); Lean builds run one project at a time
 #     --keep         keep the scratch root (and its logs) and print its path; it is always kept
 #                    when a job fails
@@ -54,7 +59,7 @@ fi
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 MANIFEST=${EMIT_MANIFEST:-$REPO/scripts/artifacts.tsv}
-CHECK=0 LIST=0 OUTPUTS=0 BUILD=1 JOBS=4 KEEP=0 STAGE=
+CHECK=0 LIST=0 OUTPUTS=0 BUILD=1 JOBS=4 KEEP=0 STAGE= REUSE=0 IFNEW=
 SEL=() CRATES=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -65,6 +70,8 @@ while [ $# -gt 0 ]; do
     --no-build) BUILD=0 ;;
     --for) CRATES+=("$2"); shift ;;
     --keep) KEEP=1 ;;
+    --reuse) REUSE=1 ;;
+    --if-new) IFNEW=" $2 "; shift ;;
     -j) JOBS=$2; shift ;;
     -j*) JOBS=${1#-j} ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
@@ -86,6 +93,7 @@ fi
 
 # A selected job brings the jobs it comes after: it may read what they write under @OUT@, which is
 # this run's staging directory and starts empty.
+ASKED=("${SEL[@]}")
 grown=${#SEL[@]}
 while [ "$grown" -gt 0 ]; do
   grown=0
@@ -255,7 +263,7 @@ settle_outputs() { # index
       mkdir -p "$REPO/$o"
       all=$(find "$OUT/$o" -type f ! -name '*.gz' | wc -l)
       new=$(rsync -rci --no-times --exclude='*.gz' "$OUT/$o" "$REPO/$o" | sed -n 's/^>f[^ ]* //p')
-      n=$(grep -c . <<<"$new" || true); differ=$((differ + n)); same=$((same + all - n))
+      n=$(grep -c . <<<"$new" || true); differ=$((differ + n)); same=$((same + all - n)); NEW[$i]=$((NEW[$i] + n))
       [ "$n" = 0 ] || sed "s#^\(.*\)#installed    $o\1  (${N[$i]})#" <<<"$new"
       files=$(cd "$OUT/$o" && find . -type f -name '*.gz' | sed "s#^\./#$o#" | sort)
     elif [[ $o == */ ]]; then files=$(cd "$OUT/$o" && find . -type f | sed "s#^\./#$o#" | sort)
@@ -269,7 +277,7 @@ settle_outputs() { # index
       else
         mkdir -p "$(dirname "$REPO/$f")"
         cp "$OUT/$f" "$REPO/$f.emit-all.$$" && mv -f "$REPO/$f.emit-all.$$" "$REPO/$f"
-        echo "installed    $f  (${N[$i]})"; differ=$((differ + 1))
+        echo "installed    $f  (${N[$i]})"; differ=$((differ + 1)); NEW[$i]=$((NEW[$i] + 1))
       fi
     done
   done
@@ -293,8 +301,40 @@ for i in "${!N[@]}"; do
   if [ "${K[$i]}" = lean ] && ! after_cmd "$i"; then FIRST+=("$i"); fi
 done
 
-declare -A STATE=() PIDOF=() BEGAN=()
-for i in "${!N[@]}"; do STATE[$i]=wait; done
+# A job's outputs as they are on disk here, for the jobs after it, which read them under $OUT.
+stage_outputs() { # index
+  local o
+  for o in ${O[$1]}; do
+    if [[ $o == */ ]]; then [ -d "$REPO/$o" ] || return 1; else [ -f "$REPO/$o" ] || return 1; fi
+  done
+  for o in ${O[$1]}; do
+    if [[ $o == */ ]]; then mkdir -p "$OUT/$o"; cp -Rp "$REPO/$o". "$OUT/$o"
+    else mkdir -p "$(dirname "$OUT/$o")"; cp -p "$REPO/$o" "$OUT/$o"; fi || return 1
+  done
+}
+
+# Whether a job that i comes after, directly or through others, installed something in this run.
+fed_new() { # index
+  local d j deps
+  [ "${F[$1]}" != - ] || return 1
+  IFS=, read -ra deps <<<"${F[$1]}"
+  for d in "${deps[@]}"; do
+    for j in "${!N[@]}"; do
+      [ "${N[$j]}" = "$d" ] || continue
+      if [ "${NEW[$j]}" -gt 0 ] || fed_new "$j"; then return 0; fi
+    done
+  done
+  return 1
+}
+
+declare -A STATE=() PIDOF=() BEGAN=() NEW=()
+for i in "${!N[@]}"; do
+  STATE[$i]=wait NEW[$i]=0
+  [ $REUSE = 1 ] && [ $CHECK = 0 ] && [ ${#ASKED[@]} -gt 0 ] || continue
+  asked=0
+  for s in "${ASKED[@]}"; do [ "$s" = "${N[$i]}" ] || [ "$s" = "${N[$i]%%/*}" ] && asked=1; done
+  if [ $asked = 0 ] && stage_outputs "$i"; then STATE[$i]=ok; fi
+done
 failed=()
 while :; do
   pending=0 running=0
@@ -332,6 +372,9 @@ while :; do
     fi
     if [ $blocked = 1 ]; then STATE[$i]=skip; failed+=("${N[$i]} (after a failed job)"); echo "emit-all: SKIP ${N[$i]}" >&2; continue; fi
     [ $ready = 1 ] || continue
+    if [[ $IFNEW == *" ${N[$i]} "* ]] && [ $CHECK = 0 ] && ! fed_new "$i" && stage_outputs "$i"; then
+      STATE[$i]=ok; echo "emit-all: kept ${N[$i]}, for nothing it comes after has changed"; continue
+    fi
     BEGAN[$i]=$SECONDS; run_job "$i" & PIDOF[$i]=$!; STATE[$i]=run; running=$((running + 1))
   done
   sleep 1
