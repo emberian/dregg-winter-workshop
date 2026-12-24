@@ -19,6 +19,7 @@ use dsig_sheetpan::transition::prefix::Cycle;
 use dsig_slab::zk::ZkUniformOpening;
 use panzk_zkvm::bushel_host::TabState;
 use panzk_zkvm::word_ivc::cycle::tab_step;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 const PAYER: u64 = 501;
@@ -32,15 +33,28 @@ fn count(n: u64) -> [u64; 5] {
 /// settlements, with the witness of a third call.
 struct History {
     opened: TabState,
-    initial: Vec<u64>,
     calls: [[u64; 7]; 3],
     receipts: Vec<Vec<u8>>,
     states: Vec<Vec<u64>>,
     digests: Vec<[u64; 4]>,
     witnesses: Vec<Vec<u64>>,
+    /// The second receipt again from another seed: the same statement, another history.
+    second_again: Vec<u8>,
+    /// A receiver's own registration from the pinned program bytes.
+    receiver: Cycle,
 }
 
+/// `run` on the one history of this process. The proofs of the two endings are made one after the other: each holds a
+/// node's tables, which are most of what this test needs.
 fn with_history(run: impl FnOnce(&Cycle, &History)) {
+    static MADE: Mutex<Option<(Cycle, History)>> = Mutex::new(None);
+    // A test that failed leaves the history as it was.
+    let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (cycle, history) = made.get_or_insert_with(history);
+    run(cycle, history);
+}
+
+fn history() -> (Cycle, History) {
     let opened = TabState {
         asset: 77,
         budget: 1000,
@@ -80,17 +94,15 @@ fn with_history(run: impl FnOnce(&Cycle, &History)) {
             );
         }
     }
-    run(
-        &cycle,
-        &History { opened, initial, calls, receipts, states, digests, witnesses },
-    );
+    let second_again = cycle.advance(count(1), &receipts[1], &witnesses[1], [92; 32]).unwrap();
+    let receiver = Cycle::register(tab_step().unwrap().program().clone(), initial).unwrap();
+    (cycle, History { opened, calls, receipts, states, digests, witnesses, second_again, receiver })
 }
 
 #[test]
 fn tab_escrow_terminal_receipt() {
     with_history(|cycle, h| {
-        let History { opened, initial, calls, receipts, states, digests, witnesses } = h;
-        let (opened, initial) = (*opened, initial.clone());
+        let History { opened, calls, receipts, states, digests, witnesses, second_again, receiver } = h;
         let ordinary = cycle
             .advance(count(2), &receipts[2], &witnesses[2], [53; 32])
             .unwrap();
@@ -112,21 +124,16 @@ fn tab_escrow_terminal_receipt() {
         // opening and seed.
         assert_eq!(carry(3, &terminal), carry(3, &ordinary));
         assert_eq!(carry(3, &terminal), carry(3, &reissued));
-        // The second receipt again from another seed: the same statement and
-        // the same carry, other unread commitment words. Its parent draws
-        // another carry for the same third statement.
-        let second_again = cycle
-            .advance(count(1), &receipts[1], &witnesses[1], [92; 32])
-            .unwrap();
-        assert_ne!(second_again, receipts[2]);
-        assert_eq!(carry(2, &second_again), carry(2, &receipts[2]));
+        // The second receipt again has the same statement and the same carry,
+        // other unread commitment words. Its parent draws another carry for
+        // the same third statement.
+        assert_ne!(*second_again, receipts[2]);
+        assert_eq!(carry(2, second_again), carry(2, &receipts[2]));
         let other = cycle
-            .advance_terminal(count(2), &second_again, &witnesses[2], [90; 32])
+            .advance_terminal(count(2), second_again, &witnesses[2], [90; 32])
             .unwrap();
         assert_ne!(carry(3, &other), carry(3, &terminal));
 
-        // A receiver registering from the pinned program bytes.
-        let receiver = Cycle::register(tab_step().unwrap().program().clone(), initial).unwrap();
         let t = Instant::now();
         for receipt in [&terminal, &reissued, &other] {
             let accepted = receiver.verify_terminal(count(3), receipt).unwrap();
@@ -148,7 +155,7 @@ fn tab_escrow_terminal_receipt() {
             changed[at] ^= 1;
             assert!(receiver.verify_terminal(count(3), &changed).is_err(), "byte {at}");
         }
-        let mut other_start = opened;
+        let mut other_start = *opened;
         other_start.budget += 1;
         let elsewhere =
             Cycle::register(tab_step().unwrap().program().clone(), other_start.cells().to_vec())
@@ -194,17 +201,13 @@ fn tab_escrow_sealed_receipt() {
         let proved = t.elapsed();
         // The same third statement over another second receipt: another
         // history with the same public statement.
-        let second_again = cycle
-            .advance(count(1), &h.receipts[1], &h.witnesses[1], [92; 32])
-            .unwrap();
         let other = cycle
-            .advance_sealed(count(2), &second_again, &h.witnesses[2], [90; 32])
+            .advance_sealed(count(2), &h.second_again, &h.witnesses[2], [90; 32])
             .unwrap();
         assert_eq!(fixed_part(&sealed), fixed_part(&other));
         assert_ne!(sealed, other);
 
-        let receiver =
-            Cycle::register(tab_step().unwrap().program().clone(), h.initial.clone()).unwrap();
+        let receiver = &h.receiver;
         let t = Instant::now();
         for receipt in [&sealed, &other] {
             let accepted = receiver.verify_sealed(count(3), receipt).unwrap();
