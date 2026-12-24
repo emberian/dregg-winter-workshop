@@ -15,10 +15,10 @@ last block they know certified or locked, and among those what the lottery's rul
 * `CertifiedRun`: a run in which, from some slot on, every producer on the rules builds so with one block `cert`.
   `CertifiedRun.has`: its blocks all have that block, whatever longer or denser chains are shown
   (`tooth_a_longer_chain_without_the_block`). `CertifiedRun.after`: the blocks above it are a run of `Theorem2`, whose
-  rule compares two chains above the block as the lottery's rule compares the whole chains, with the slots before that
-  slot counted as won off the rules. So for every rule that `Theorem2.Rule` holds of, the chain above a certificate has
+  rule compares two chains above the block as the lottery's rule compares the whole chains, with the slots between the
+  block's and that slot counted as won off the rules. So for every rule that `Theorem2.Rule` holds of, the chain above a certificate has
   common prefix, existential chain quality, chain growth and chain quality whether or not another certificate ever
-  comes (`CertifiedRun.sound`), and the two facts that `Finality.CertRun` assumes of its producers are consequences of
+  comes (`CertifiedRun.sound`; for the rule we run, `CertifiedRule`), and the two facts that `Finality.CertRun` assumes of its producers are consequences of
   the rule (`CertifiedRun.certRun`). A run of `Theorem2` is the case in which only the genesis block is certified
   (`CertifiedRun.genesis`).
 * The block the producers keep moves on with the locks. The blocks that locks lead to are on one chain
@@ -55,7 +55,8 @@ and the statements stay one a block, in order (`spanOn`, `Next`, `LockedAhead`).
 
 Not covered: a clock for the votes (that they are cast, arrive and end when messages are delayed; "held when it voted"
 is a slot from `since` on, not the round's); `Theorem2.Rule` for `betterChain` on the chains above a certificate
-(`Run.rule_ours` is from the genesis block: its windows and seeds are counted from there); the table that L1 measures a
+(`Run.rule_ours` is from the genesis block: a least density is over a chain's whole history; `CertifiedRule` has the
+rule with the fork shown); the table that L1 measures a
 late certificate by (`Certify`): here the votes after a statement have one table; that a block whose parent is not
 locked carries no orders (the ledger's rule, in the node).
 -/
@@ -533,11 +534,11 @@ theorem CertifiedRun.has (R : CertifiedRun slot W delay upto better) {l : List �
     exact (e ▸ tipHaving_has better R.cert evs).trans (List.suffix_cons _ _)
 
 /-- **The blocks above the certified one are a run of `Theorem2`**: a chain is the blocks that follow `cert`, a block
-is on the rules when its producer is and it is of slot `from_` or later, and the slots before `from_` count as won off
-the rules. Its rule compares two chains above the block as `better` compares the whole chains, and a producer's chain
+is on the rules when its producer is and it is of slot `from_` or later, and the slots after the block's and before
+`from_` count as won off the rules, those up to the block's for nobody (`Wins.after`). Its rule compares two chains above the block as `better` compares the whole chains, and a producer's chain
 above the block is what that prefers among the chains above the block that it was shown. -/
 def CertifiedRun.after (R : CertifiedRun slot W delay upto better) :
-    Run slot (W.after R.from_) delay upto (fun n c l => better n (c ++ R.cert) (l ++ R.cert)) where
+    Run slot (W.after (label slot R.cert) R.from_) delay upto (fun n c l => better n (c ++ R.cert) (l ++ R.cert)) where
   chain l := R.chain (l ++ R.cert)
   ruled l := R.ruled (l ++ R.cert) && !l.isEmpty && decide (R.from_ ≤ label slot l)
   shown l := R.shown (l ++ R.cert)
@@ -565,6 +566,7 @@ def CertifiedRun.after (R : CertifiedRun slot W delay upto better) :
     exact ⟨this, h.2⟩
   off_rules {b l} hc hr := by
     simp only [Wins.after, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+    refine ⟨above_of_later (chain := R.chain) R.tail R.later R.cert hc, ?_⟩
     cases r : R.ruled (b :: l ++ R.cert) with
     | false => exact .inl (R.off_rules hc r)
     | true =>
@@ -692,7 +694,7 @@ quality, chain growth and chain quality, as from the genesis block. No further c
 before `from_` are no pivots (`Wins.after`), so `start` is `from_` or later. This is `Run.theorem2` of
 `CertifiedRun.after`; what is new is that the run is one. -/
 theorem CertifiedRun.sound (R : CertifiedRun slot W delay upto better) {near : Nat → List β → List β → Prop}
-    (rule : Rule R.after near) {k start : Nat} (ps : Pivots (W.after R.from_) delay k start upto) :
+    (rule : Rule R.after near) {k start : Nat} (ps : Pivots (W.after (label slot R.cert) R.from_) delay k start upto) :
     R.after.Sound rule k start :=
   Run.theorem2 rule ps
 

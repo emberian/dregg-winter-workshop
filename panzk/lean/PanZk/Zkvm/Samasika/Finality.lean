@@ -57,7 +57,7 @@ by the block itself where that one is by the boundary records.
 **Without a quorum the chain goes on.** `CertRun` is a run in which, from slot `from_` on, the producers on the rules
 build on chains that have the certified block, and among those on one at least as long as every block on the rules
 that has it too, is of slot `from_` or later, and is `delay` slots old. `CertRun.tree`: the blocks after the certified one are a `Tree`
-(`Execution`), with the slots before `from_` counted as won off the rules. So common prefix, chain growth and chain
+(`Execution`), with the slots after the block's and before `from_` counted as won off the rules. So common prefix, chain growth and chain
 quality hold after a certificate as they do from the genesis block, whether or not another certificate ever comes
 (`after_certificate_common_prefix`, `after_certificate_growth`, `after_certificate_quality`). A run of `Execution` is
 the case in which only the genesis block is certified (`CertRun.genesis`). `CertRun` is about any block that the
@@ -819,20 +819,45 @@ section Growth
 
 variable {β : Type} (slot : β → Nat)
 
-/-- The slots won, with those before `t` counted as won off the rules. -/
-def _root_.PanZk.Zkvm.Samasika.Wins.after (W : Wins) (t : Nat) : Wins where
+/-- The slots won, as the chains above a block of slot `c` have them when the producers on the rules hold that block
+from slot `t` on. A slot after `c` and before `t` counts as won off the rules. A slot up to `c` is won by nobody: no
+chain above the block has a block there, and a pivot's count goes back over every earlier slot (`Pivot.left`), so
+with those slots counted there is no pivot until the slots won since `t` outnumber every slot won before
+(`tooth_slots_before_the_block`). -/
+def _root_.PanZk.Zkvm.Samasika.Wins.after (W : Wins) (c t : Nat) : Wins where
   hon s := W.hon s && decide (t ≤ s)
-  off s := W.off s || (W.hon s && decide (s < t))
+  off s := decide (c < s) && (W.off s || (W.hon s && decide (s < t)))
   sole s := W.sole s && decide (t ≤ s)
   sole_hon s h := by
     simp only [Bool.and_eq_true] at h ⊢
     exact ⟨W.sole_hon s h.1, h.2⟩
 
+/-- **The slots before the block.** Every slot is won by one producer on the rules and by nobody off them; a block of
+slot 99 is certified, and the producers hold it from slot 100 on. With the slots before it counted as won off the
+rules, no slot before 199 is a pivot, and after a history of `N` slots none before `2 N`; counted for nobody, slot 100
+is one. -/
+theorem tooth_slots_before_the_block :
+    (∀ s, s < 199 → ¬ Pivot (Quiet.W.after 0 100) 1 s) ∧ Pivot (Quiet.W.after 99 100) 1 100 := by
+  refine ⟨fun s lt pv => ?_, ?_⟩
+  · have d : 1 ≤ s := pv.late
+    have all : ∀ s, s < 199 → ¬ slotsIn (Quiet.W.after 0 100).off (0 + 1) (s + 1) <
+        slotsIn (isolated 1 (Quiet.W.after 0 100).hon) (0 + 1) (s + 1) := by decide +kernel
+    exact all s lt (pv.left 0 (by omega))
+  · have none : ∀ a b, slotsIn (Quiet.W.after 99 100).off a b = 0 := fun a b => by
+      refine List.countP_eq_zero.mpr fun t _ => ?_
+      simp only [Wins.after, Quiet.W, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq]
+      omega
+    refine ⟨by decide, by decide, fun t h1 h2 ne => absurd (show t = 100 by omega) ne, fun a le => ?_, fun b _ => ?_⟩
+    · have iso : isolated 1 (Quiet.W.after 99 100).hon 100 = true := by decide
+      rw [none, slotsIn_step le iso]
+      exact Nat.succ_pos _
+    · rw [none]; exact Nat.zero_le _
+
 /-- **A run with a certified block.** Every chain anybody made up to slot `upto`, as in `Tree`, but for what the
 producers on the rules build on: from slot `from_` on, by which they all have the certificate, a chain that has the
 certified block `cert`, and among those one at least as long as every block on the rules that has it, is of slot
 `from_` or later, and is `delay` slots old. A block on the rules that lacks it no longer counts, however long its
-chain, and one made before `from_` counts as one off the rules. -/
+chain, and one made before `from_` counts as one off the rules (`Wins.after`). -/
 structure CertRun (W : Wins) (delay upto : Nat) where
   chain : List β → Prop
   ruled : List β → Bool
@@ -863,9 +888,16 @@ theorem label_append {l : List β} (c : List β) (h : l ≠ []) : label slot (l 
   | nil => exact absurd rfl h
   | cons b l => rfl
 
+/-- The blocks of a chain above `cert` are later than its last. -/
+theorem above_of_later {chain : List β → Prop} (tail : ∀ {b : β} {l : List β}, chain (b :: l) → chain l)
+    (later : ∀ {b : β} {l : List β}, chain (b :: l) → label slot l < slot b) (cert : List β) :
+    ∀ {l : List β} {b : β}, chain (b :: l ++ cert) → label slot cert < slot b
+  | [], _, h => later h
+  | _ :: _, _, h => Nat.lt_trans (above_of_later tail later cert (tail h)) (later h)
+
 /-- **The blocks after a certified one are a tree of chains as from the genesis block**: a chain is the blocks that
 follow `cert`, and a block is on the rules when its producer is and it is of slot `from_` or later. -/
-def CertRun.tree (R : CertRun slot W delay upto) : Tree slot (W.after R.from_) delay upto where
+def CertRun.tree (R : CertRun slot W delay upto) : Tree slot (W.after (label slot R.cert) R.from_) delay upto where
   chain l := R.chain (l ++ R.cert)
   ruled l := R.ruled (l ++ R.cert) && !l.isEmpty && decide (R.from_ ≤ label slot l)
   delay_pos := R.delay_pos
@@ -892,6 +924,7 @@ def CertRun.tree (R : CertRun slot W delay upto) : Tree slot (W.after R.from_) d
     exact ⟨this, h.2⟩
   off_rules {b l} hc hr := by
     simp only [Wins.after, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+    refine ⟨above_of_later (chain := R.chain) R.tail R.later R.cert hc, ?_⟩
     cases r : R.ruled (b :: l ++ R.cert) with
     | false => exact .inl (R.off_rules hc r)
     | true =>
@@ -951,9 +984,10 @@ def CertRun.genesis (T : Tree slot W delay upto) : CertRun slot W delay upto :=
   CertRun.ofTree T [] 1 T.root (Nat.lt_succ_self 0) fun _ _ => List.nil_suffix
 
 /-- **Common prefix after a certificate.** Two chains that parties on the rules hold after it have the same blocks up
-to any pivot `delay` old, of the slots from `from_` on. No further certificate is asked for. -/
+to any pivot `delay` old, of the slots from `from_` on, counted from the block's. No further certificate is asked
+for. -/
 theorem after_certificate_common_prefix (R : CertRun slot W delay upto) {s n₁ n₂ : Nat} {t₁ t₂ : List β}
-    (p : Pivot (W.after R.from_) delay s) (v₁ : R.tree.Viable n₁ t₁) (v₂ : R.tree.Viable n₂ t₂) (h₁ : s + delay ≤ n₁)
+    (p : Pivot (W.after (label slot R.cert) R.from_) delay s) (v₁ : R.tree.Viable n₁ t₁) (v₂ : R.tree.Viable n₂ t₂) (h₁ : s + delay ≤ n₁)
     (h₂ : s + delay ≤ n₂) (u₁ : n₁ ≤ upto) (u₂ : n₂ ≤ upto) :
     t₁.filter (fun x => decide (slot x ≤ s)) = t₂.filter (fun x => decide (slot x ≤ s)) :=
   R.tree.common_prefix p v₁ v₂ h₁ h₂ u₁ u₂
@@ -961,25 +995,25 @@ theorem after_certificate_common_prefix (R : CertRun slot W delay upto) {s n₁ 
 /-- **Chain growth after a certificate**: between two pivots a chain that a party on the rules holds has a block for
 every slot that a producer on the rules won alone, with nobody else on the rules near. -/
 theorem after_certificate_growth (R : CertRun slot W delay upto) {s₁ s₂ now : Nat} {t : List β}
-    (p₁ : Pivot (W.after R.from_) delay s₁) (p₂ : Pivot (W.after R.from_) delay s₂) (lt : s₁ < s₂)
+    (p₁ : Pivot (W.after (label slot R.cert) R.from_) delay s₁) (p₂ : Pivot (W.after (label slot R.cert) R.from_) delay s₂) (lt : s₁ < s₂)
     (v : R.tree.Viable now t) (h : s₂ + delay ≤ now) (u : now ≤ upto) :
-    slotsIn (isolated delay (W.after R.from_).hon) (s₁ + delay) (s₂ + 1) ≤ inSpan slot (s₁ + 1) (s₂ + 1) t :=
+    slotsIn (isolated delay (W.after (label slot R.cert) R.from_).hon) (s₁ + delay) (s₂ + 1) ≤ inSpan slot (s₁ + 1) (s₂ + 1) t :=
   R.tree.growth p₁ p₂ lt v h u
 
 /-- **Chain quality after a certificate**: of a chain that a party on the rules holds, the blocks on the rules between
 two pivots and the slots won off the rules there are at least the slots a producer on the rules won alone. -/
 theorem after_certificate_quality (R : CertRun slot W delay upto) {s₁ s₂ now : Nat} {t : List β}
-    (p₁ : Pivot (W.after R.from_) delay s₁) (p₂ : Pivot (W.after R.from_) delay s₂) (lt : s₁ < s₂)
+    (p₁ : Pivot (W.after (label slot R.cert) R.from_) delay s₁) (p₂ : Pivot (W.after (label slot R.cert) R.from_) delay s₂) (lt : s₁ < s₂)
     (v : R.tree.Viable now t) (h : s₂ + delay ≤ now) (u : now ≤ upto) :
-    slotsIn (isolated delay (W.after R.from_).hon) (s₁ + delay) (s₂ + 1) ≤
-      R.tree.ruledIn (s₁ + 1) (s₂ + 1) t + slotsIn (W.after R.from_).off (s₁ + 1) (s₂ + 1) :=
+    slotsIn (isolated delay (W.after (label slot R.cert) R.from_).hon) (s₁ + delay) (s₂ + 1) ≤
+      R.tree.ruledIn (s₁ + 1) (s₂ + 1) t + slotsIn (W.after (label slot R.cert) R.from_).off (s₁ + 1) (s₂ + 1) :=
   R.tree.quality p₁ p₂ lt v h u
 
 end Growth
 
 #assert_std_axioms weight_behind quorum_of_seats_is_of_stakers Table.quorums_share_without seat_quorum_is_stake_quorum stake_reaches_seats
   third_of_stake_third_of_seats one_lock signers_agree locked_takes_the_number tooth_signing_a_vote_convicts ruled_never_convicted
-  final_checked after_certificate_quality
+  final_checked after_certificate_quality tooth_slots_before_the_block
   conflict_convicts final_comparable certified_blocks_agree conflicting_blocks_convict
   tooth_two_signatures_two_chains tooth_a_chain_on_the_rules CertRun.ofTree certified_stays certified_on_canonical_tip Digest.names_one CertRun.tree after_certificate_common_prefix
   after_certificate_growth
