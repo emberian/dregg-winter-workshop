@@ -15,10 +15,12 @@ programs invoke each other. What a transaction wrote is a claim. The parent is n
 * a run of the *private runtime* (`panzk/crates/private-runtime`), a program of the same book that is given the messages, the accounts and what the runs touched and asked, and publishes the digest of the
   instance, the claims and the runs' roots (`answered`); and that run's answers, by `hostBook`.
 
-* `private_l3_vouched`: from the last two: the word machine ran the runtime to a clean exit, its hashes are the hashes, and it published that digest (`Vouched`).
+* `private_l3_vouched`: from the last two: the word machine ran the runtime to a clean exit, its hashes are the hashes, it published that digest (`Vouched`), and every block that it asked to be
+  hashed was hashed in the host's trace.
 * `private_l3_svm_settles_on_public_l2`: with a runtime that publishes only claims it has established (`RuntimeSound`), those proofs, for a pre-state of any size, are of a list of transactions, each established, and
-  of actions of the child's kernel that take in the deposits and pay the exits that the parent names, from the state under `pre` to one under `post`. Otherwise blocks that were hashed collide, a proof is of a
-  trace with a small check, or the batch's verifier accepts on few of its coins.
+  of actions of the child's kernel that take in the deposits and pay the exits that the parent names, from the state under `pre` to one under `post`. Otherwise two blocks collide among those that what the
+  theorem is given fixes (`privateAsked`: the batch's trace's, the state's, the public lists', the chain that the runtime published, and every block hashed in its host's trace), a proof is of a trace
+  with a small check, or the batch's verifier accepts on few of its coins. The transactions are not the reader's to choose: their blocks are among those the runtime asked.
 * `private_l3_cannot_inflate_public_l2`: the parent's kernel accepts the child's leg. Then nothing is made in the parent, the parent's port for the child is not below zero, and it covers the child's holdings
   after as before. This asks nothing of the runtime.
 * `three_levels`: `fractal_conservation_all_depths` for L1, a public child and its private child.
@@ -38,7 +40,7 @@ open PanZk.Zkvm.SbpfWordSem (Dig CallRecord)
 open PanZk.Zkvm.SbpfChipletSound (Stmt Clash Queried spongeH eq_of_no_clash)
 open PanZk.Zkvm.SbpfSparse (sparseCallBook)
 open PanZk.Zkvm.SbpfSparseSound (sparseProgDigest sparseRoot sparseBlocks sparseCallBook_trace_sound sparseCallBook_linksWF sparseCallBook_costs)
-open PanZk.Zkvm.SbpfHost (Ask Last hostBook hostRoot hostBlocks hostBook_trace_sound hosted_run_proves ranFrom Crash startBlocks)
+open PanZk.Zkvm.SbpfHost (Ask Last hostBook hostRoot hostBlocks hostBook_trace_sound hosted_run_proves ranFrom Crash startBlocks chainBlocksD)
 open PanZk.Zkvm.PrivateTier (Checked Room Pinned)
 open Dsig.Crypto.HiddenRun Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 
@@ -63,9 +65,7 @@ theorem dig_inj {a b : Dg} (h : dig a = dig b) : a = b := by
 def answered (inst claims : Dg) (roots : List Dg) : Dg := chain turbo (inst :: claims :: roots)
 
 /-- The blocks that a chain hashes. -/
-def chainBlocks (s : Dig) : List Dig → List (Dig × Dig)
-  | [] => []
-  | b :: l => (s, b) :: chainBlocks (K s b) l
+abbrev chainBlocks (s : Dig) (l : List Dig) : List (Dig × Dig) := chainBlocksD K s l
 
 /-- What the runtime asked to be hashed. -/
 def askedBlocks (asks : List Ask) : List (Dig × Dig) := asks.flatMap fun a => chainBlocks a.from_ a.over
@@ -81,12 +81,13 @@ def Slip {R : Type} [LawfulIntegralDomain R] [DecidableEq R] (S : List R) (rt : 
   Clash K TH.spongeRel (hostBlocks K (sparseProgDigest rt K) (rt.regsD K) run says) ∨ Crash K TR.spongeRel TH.spongeRel (startBlocks K rt) ∨
     (∃ c ∈ TH.checks (R := R) hostBook, c.Small S) ∨ ∃ c ∈ TR.checks (R := R) sparseCallBook, c.Small S
 
-/-- **What the parent has of the claims.** A proof of the host's book and one of the sparse book, that name one run `run` of the runtime, are of a run that vouches. -/
+/-- **What the parent has of the claims.** A proof of the host's book and one of the sparse book, that name one run `run` of the runtime, are of a run that vouches, and every block that
+the run asked to be hashed was hashed in the host's trace. -/
 theorem private_l3_vouched {R : Type} [LawfulIntegralDomain R] [DecidableEq R] (S : List R) (hS : S.Nodup) (rt : Stmt) (code : 0 < rt.code.length ∧ rt.code.length < 2 ^ 64)
     (ro : rt.ro.length < 2 ^ 64) {inst claims : Dg} {roots : List Dg} {run : Dig} {TH TR : Trace}
     (host : Checked hostBook 12 0x1f TH (hostRoot K (sparseProgDigest rt K) (rt.regsD K) run (dig (answered inst claims roots))))
     (ran : Checked sparseCallBook 12 0x1f TR run) :
-    (∃ asks, Vouched rt inst claims roots asks) ∨ Slip S rt (dig (answered inst claims roots)) run TH TR := by
+    (∃ asks, Vouched rt inst claims roots asks ∧ ∀ x ∈ askedBlocks asks, Queried K TH.spongeRel x) ∨ Slip S rt (dig (answered inst claims roots)) run TH TR := by
   rcases hostBook_trace_sound S hS TH host.sat 12 0x1f host.tab host.comp host.perm host.plain host.mode host.entry host.copy host.en host.region host.status host.fuel
     host.root with ⟨dict, cu, count, salt, tape, hosted⟩ | bad | few
   rotate_left
@@ -96,8 +97,11 @@ theorem private_l3_vouched {R : Type} [LawfulIntegralDomain R] [DecidableEq R] (
     ran.copy ran.en ran.region ran.status with ⟨hrec, hroot, hH⟩ | few
   rotate_left
   · exact .inr (.inr (.inr (.inr few)))
-  rcases hosted_run_proves hH ran.fuel hrec rt code ro (hroot.trans ran.root) hosted with ⟨rows, ⟨asks, last, e, _⟩, ok⟩ | bad
-  · exact .inl ⟨asks, last, rows, cu, by rw [← e]; exact ok⟩
+  rcases hosted_run_proves hH ran.fuel hrec rt code ro (hroot.trans ran.root) hosted with ⟨rows, -, ok⟩ | bad
+  · obtain ⟨asks, last, e, q⟩ := hosted.answered
+    refine .inl ⟨asks, ⟨last, rows, cu, by rw [← e]; exact ok⟩, fun x hx => ?_⟩
+    obtain ⟨a, ha, hx⟩ := List.mem_flatMap.1 hx
+    exact q a ha x hx
   · exact .inr (.inr (.inl bad))
 
 /-! ## Claims that a judge has established -/
@@ -173,14 +177,26 @@ theorem told_hashed {D : Asked} {inst : Dg} {told : List (Told E)} (h : Covers D
   | exit | posted => trivial
 
 /-- **The runtime publishes only what it has established.** Whenever it vouches for claims and roots, and what it hashed for the roots are of runs that the word machine made, there are transactions of which
-the claims are, each taken by the judge. `known` are the blocks hashed for the programs' own digests. -/
+the claims are, each taken by the judge, and the runtime asked for every block of their claims to be hashed (`toldInputs`); or two of the blocks that it asked, or of the chain of what it is said to have
+published, have one digest. `known` are the blocks hashed for the programs' own digests.
+
+This is what the program does: it chains each block of a claim through its host (`transaction.rs`, `claim`: the transaction's name, each written account's leaf and the pair of them, each call, the claim
+over all), joins the claims, and publishes `chain(0, inst :: claims :: roots)`, all by asks. So for another `claims` or `roots` with the published digest, that chain and the asked ones collide. Of no
+list of transactions does it say more than the run asked. -/
 def RuntimeSound (judge : SvmStatement → E → Bool) (rt : Stmt) (inst : Dg) (known : List (Dig × Dig)) : Prop :=
   ∀ (claims : Dg) (roots : List Dg) (asks : List Ask), Vouched rt inst claims roots asks →
     (∀ r ∈ roots, ∀ (st : Stmt) (salt : Dig), st.Sized → dig r = sparseRoot st K salt → (∀ x ∈ sparseBlocks st K salt, x ∈ askedBlocks asks ++ known) → st.Proves) →
-    ∃ told : List (Told E), claims = chain turbo (told.map Told.claim) ∧ ∀ t ∈ told, t.Ok judge
+    (∃ told : List (Told E), claims = chain turbo (told.map Told.claim) ∧ (∀ t ∈ told, t.Ok judge) ∧ ∀ b ∈ toldInputs told, (dig b.1, dig b.2) ∈ askedBlocks asks) ∨
+      Broken turbo (fun a b => (dig a, dig b) ∈ askedBlocks asks ∨ (a, b) ∈ chainInputs turbo Dg.zero (inst :: claims :: roots))
 
-/-- The blocks a collision may be of: the batch's trace's, the state's, the two public lists' and the claims'. -/
-def allInputs (T : Trace) (s : L2State) (ds es : List Crossing) (told : List (Told E)) : Queries := settlementInputs T s ds es ++ toldInputs told
+/-- **The blocks a collision may be of**, all of them fixed by what the theorem is given: the batch's trace's, the state's and the two public lists' (`settlementInputs`), the chain of what the
+runtime published, and every block hashed in the trace of the runtime's host. -/
+def privateAsked (T : Trace) (s : L2State) (ds es : List Crossing) (inst claims : Dg) (roots : List Dg) (TH : Trace) : Asked := fun a b =>
+  (a, b) ∈ settlementInputs T s ds es ∨ (a, b) ∈ chainInputs turbo Dg.zero (inst :: claims :: roots) ∨ Queried K TH.spongeRel (dig a, dig b)
+
+theorem broken_mono {Q Q' : Asked} (h : ∀ a b, Q a b → Q' a b) : Broken turbo Q → Broken turbo Q'
+  | .inl ⟨a, b, c, d, q1, q2, ne, e⟩ => .inl ⟨a, b, c, d, h _ _ q1, h _ _ q2, ne, e⟩
+  | .inr ⟨a, b, q, e⟩ => .inr ⟨a, b, h _ _ q, e⟩
 
 /-- The kernel's half: a batch of the step book whose claims the judge took. -/
 theorem told_settle {D : Asked} (nb : ¬ Broken turbo D) {inst post claims : Dg} {n : Word} {ds es : List Crossing} {s : L2State} (good : Good s) {judge : SvmStatement → E → Bool}
@@ -226,21 +242,22 @@ theorem private_l3_svm_settles_on_public_l2 {R : Type} [LawfulField R] [Decidabl
     let T := readTrace G solanaSquaredStepBook sh W
     ShapeOk G T → BookRuns cs node G solanaSquaredStepBook T →
     BatchRuns S Qopen cs rows G sh W (rootOf turbo s) inst post n ds es claims →
-    (∃ told : List (Told E), (∀ t ∈ told, t.Ok judge) ∧
-      let D : Asked := fun a b => (a, b) ∈ allInputs T s ds es told
-      let cfg := bookCfg turbo D deposits
-      NextDeposits turbo D cfg s.inbox ds →
-      (∃ acts t, applyAll cfg (withJudge judge (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
-          t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
-      Broken turbo D ∨ Few S Qopen cs (totalBound R G T rows) bank A) ∨
-    (∃ asks, Vouched rt inst claims roots asks ∧ ∃ T ∈ Ts, Clash K T.spongeRel (askedBlocks asks ++ known) ∨ ∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S) ∨
+    let D := privateAsked T s ds es inst claims roots TH
+    let cfg := bookCfg turbo D deposits
+    Broken turbo D ∨
+    (∃ told : List (Told E), claims = chain turbo (told.map Told.claim) ∧ (∀ t ∈ told, t.Ok judge) ∧
+      (NextDeposits turbo D cfg s.inbox ds →
+        (∃ acts t, applyAll cfg (withJudge judge (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
+            t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
+        Few S Qopen cs (totalBound R G T rows) bank A)) ∨
+    (∃ T ∈ Ts, Crash K T.spongeRel TH.spongeRel known ∨ ∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S) ∨
     Slip S rt (dig (answered inst claims roots)) run TH TR := by
-  intro G T hsh hruns checks
-  rcases private_l3_vouched S hS rt code ro host ran with ⟨asks, vouched⟩ | slip
+  intro G T hsh hruns checks D cfg
+  rcases private_l3_vouched S hS rt code ro host ran with ⟨asks, vouched, qa⟩ | slip
   rotate_left
-  · exact .inr (.inr slip)
-  by_cases bad : ∃ T ∈ Ts, Clash K T.spongeRel (askedBlocks asks ++ known) ∨ ∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S
-  · exact .inr (.inl ⟨asks, vouched, bad⟩)
+  · exact .inr (.inr (.inr slip))
+  by_cases bad : ∃ T ∈ Ts, Crash K T.spongeRel TH.spongeRel known ∨ ∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S
+  · exact .inr (.inr (.inl bad))
   -- Every root that the runtime published is of a run.
   have made : ∀ r ∈ roots, ∀ (st : Stmt) (salt : Dig), st.Sized → dig r = sparseRoot st K salt → (∀ x ∈ sparseBlocks st K salt, x ∈ askedBlocks asks ++ known) → st.Proves := by
     intro r hr st salt sized e asked
@@ -248,18 +265,24 @@ theorem private_l3_svm_settles_on_public_l2 {R : Type} [LawfulField R] [Decidabl
     rcases sparseCallBook_trace_sound S hS T c.sat 12 0x1f c.tab c.comp c.perm c.plain c.mode c.entry c.copy c.en c.region c.status c.fuel st sized salt (c.root.trans e) with
       ok | ⟨x, hx, y, qy, ne, he⟩ | few
     · exact ok
-    · exact absurd ⟨T, hT, .inl ⟨x, asked x hx, y, qy, ne, he⟩⟩ bad
+    · refine absurd ⟨T, hT, .inl ⟨x, y, ne, he, qy, ?_⟩⟩ bad
+      rcases List.mem_append.1 (asked x hx) with h | h
+      · exact .inr (.inl (qa x h))
+      · exact .inr (.inr h)
     · exact absurd ⟨T, hT, .inr few⟩ bad
-  obtain ⟨told, root, ok⟩ := sound claims roots asks vouched made
-  refine .inl ⟨told, ok, ?_⟩
-  intro D cfg nd
-  by_cases few : Few S Qopen cs (totalBound R G T rows) bank A
-  · exact .inr (.inr few)
+  have within : ∀ a b, ((dig a, dig b) ∈ askedBlocks asks ∨ (a, b) ∈ chainInputs turbo Dg.zero (inst :: claims :: roots)) → D a b := fun a b h =>
+    h.elim (fun h => .inr (.inr (qa _ h))) (fun h => .inr (.inl h))
+  rcases sound claims roots asks vouched made with ⟨told, root, ok, hin⟩ | br
+  rotate_left
+  · exact .inl (broken_mono within br)
   by_cases nb : Broken turbo D
-  · exact .inr (.inl nb)
-  -- What was hashed is among the blocks.
-  have all : Covers D (allInputs T s ds es told) := fun _ _ h => h
-  obtain ⟨hset, hcl⟩ := Covers.split all
+  · exact .inl nb
+  refine .inr (.inl ⟨told, root, ok, fun nd => ?_⟩)
+  by_cases few : Few S Qopen cs (totalBound R G T rows) bank A
+  · exact .inr few
+  -- What was hashed is among the blocks: the claims' because the runtime asked for them.
+  have hset : Covers D (settlementInputs T s ds es) := fun _ _ h => .inl h
+  have hcl : Covers D (toldInputs told) := fun a b h => .inr (.inr (qa _ (hin (a, b) h)))
   unfold settlementInputs at hset
   obtain ⟨ht, hset⟩ := hset.split
   obtain ⟨hs, hset⟩ := hset.split

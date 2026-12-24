@@ -30,6 +30,11 @@ set_option maxRecDepth 4000
 
 def chainD (H : Dig → Dig → Dig) (s : Dig) (l : List Dig) : Dig := l.foldl H s
 
+/-- The blocks that `chainD` hashes, in order. -/
+def chainBlocksD (H : Dig → Dig → Dig) : Dig → List Dig → List (Dig × Dig)
+  | _, [] => []
+  | s, b :: l => (s, b) :: chainBlocksD H (H s b) l
+
 /-- The two cells of 32 bytes. -/
 def pair (d : Dig) : List Cell := [(d.1, d.2.1), (d.2.2.1, d.2.2.2)]
 
@@ -157,7 +162,7 @@ abbrev blockAt (mem : Heap) (at_ : Word) : Dig := ((mem at_).1, (mem at_).2, (me
 
 /-- What a lane of `R_3` has hashed, and the lane it goes on in. -/
 def BlockLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (H : Dig → Dig → Dig) (at_ left : Word) (s : Dig) (to stop : Word) : Prop :=
-  if 1 < left.toNat then
+  Queried H sponge (s, blockAt mem at_) ∧ if 1 < left.toNat then
     ∃ r, RunsTo b mem sponge K (BitVec.ofNat 64 rBlock) (at_ + 2#64) (left - 1#64) (words (H s (blockAt mem at_)) ++ [to, stop]) r
   else ∃ r, RunsTo b mem sponge K (BitVec.ofNat 64 rOut) (at_ + 2#64) to (words (H s (blockAt mem at_)) ++ [stop]) r
 
@@ -191,6 +196,9 @@ theorem block_wp (hH : IsHash H sponge) {V : Nat → Word} {es : ESt} {at_ left 
     show V (⟨5⟩ : W .u64).id = _ from c3, e0, e0', e1, e1'] at hs
   have hd : (V d0.id, V d1.id, V d2.id, V d3.id) = H s (blockAt mem at_) := hH.out s (blockAt mem at_) _ hs
   have hw : [V d0.id, V d1.id, V d2.id, V d3.id] = words (H s (blockAt mem at_)) := by rw [← hd]; rfl
+  have hq : Queried H sponge (s, blockAt mem at_) := by
+    show sponge (words s ++ words (blockAt mem at_) ++ words (H s (blockAt mem at_)))
+    rw [← hd]; exact hs
   rw [v4, show V (⟨1⟩ : W .u64).id = left from h1, show (1#64 : Word).toNat = 1 from rfl] at v5
   refine (bwp_branch (T := fun _ => ∃ r, RunsTo b mem sponge K (BitVec.ofNat 64 rBlock) (at_ + 2#64) (left - 1#64) (words (H s (blockAt mem at_)) ++ [to, stop]) r)
     (F := fun _ => ∃ r, RunsTo b mem sponge K (BitVec.ofNat 64 rOut) (at_ + 2#64) to (words (H s (blockAt mem at_)) ++ [stop]) r) (by omega) v5 ?_ ?_).weaken ?_
@@ -218,6 +226,7 @@ theorem block_wp (hH : IsHash H sponge) {V : Nat → Word} {es : ESt} {at_ left 
     rw [← hw]; exact this
   · intro w _ _ _ ⟨hT, hF⟩
     unfold BlockLane
+    refine ⟨hq, ?_⟩
     by_cases h : 1 < left.toNat
     · rw [ite_eq_left h]; exact hT (decide_eq_true h)
     · rw [ite_eq_right h]; exact hF (decide_eq_false h)

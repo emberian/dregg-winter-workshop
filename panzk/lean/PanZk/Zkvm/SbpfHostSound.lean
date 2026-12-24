@@ -54,11 +54,13 @@ theorem out_lane (hb : IsRegion b outSrc) {at_ to stop ret : Word} {s : Dig}
 theorem blocks_walk (hH : IsHash H sponge) (hb : IsRegion b blockSrc) : ∀ {K : Nat} {at_ left to stop r : Word} {s : Dig}, 0 < left.toNat →
     RunsTo b mem sponge K (BitVec.ofNat 64 rBlock) at_ left (words s ++ [to, stop]) r →
     ∃ (l : List Dig) (K' : Nat) (r' : Word), l.length = left.toNat ∧ l.length + K' ≤ K ∧ heapCells mem at_ (2 * l.length) = l.flatMap pair ∧
-      RunsTo b mem sponge K' (BitVec.ofNat 64 rOut) (at_ + BitVec.ofNat 64 (2 * l.length)) to (words (chainD H s l) ++ [stop]) r'
+      RunsTo b mem sponge K' (BitVec.ofNat 64 rOut) (at_ + BitVec.ofNat 64 (2 * l.length)) to (words (chainD H s l) ++ [stop]) r' ∧
+      ∀ x ∈ chainBlocksD H s l, Queried H sponge x
   | 0, _, _, _, _, _, _, _, h => by obtain ⟨_, _, _, h, _⟩ := h; exact absurd h (Nat.not_lt_zero _)
   | K + 1, at_, left, to, stop, r, s, h0, h => by
     have lane := block_lane hH hb h
     unfold BlockLane at lane
+    obtain ⟨hq, lane⟩ := lane
     have two : heapCells mem at_ 2 = pair (blockAt mem at_) := by
       rw [heapCells_succ, heapCells_succ]; rfl
     by_cases h1 : 1 < left.toNat
@@ -66,16 +68,22 @@ theorem blocks_walk (hH : IsHash H sponge) (hb : IsRegion b blockSrc) : ∀ {K :
       obtain ⟨r1, lane⟩ := lane
       have e : (left - 1#64).toNat = left.toNat - 1 := by
         rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; exact Nat.le_of_lt h1)]; rfl
-      obtain ⟨l, K', r', g1, g2, g3, g4⟩ := blocks_walk hH hb (by rw [e]; omega) lane
-      refine ⟨blockAt mem at_ :: l, K', r', by rw [List.length_cons, g1, e]; omega, by rw [List.length_cons]; omega, ?_, ?_⟩
+      obtain ⟨l, K', r', g1, g2, g3, g4, g5⟩ := blocks_walk hH hb (by rw [e]; omega) lane
+      refine ⟨blockAt mem at_ :: l, K', r', by rw [List.length_cons, g1, e]; omega, by rw [List.length_cons]; omega, ?_, ?_, fun x hx => ?_⟩
       · rw [List.length_cons, show 2 * (l.length + 1) = 2 + 2 * l.length by omega, heapCells_append, two, List.flatMap_cons]
         exact congrArg _ g3
       · rw [List.length_cons, show 2 * (l.length + 1) = 2 + 2 * l.length by omega, BitVec.ofNat_add, ← BitVec.add_assoc]
         exact g4
+      · simp only [chainBlocksD, List.mem_cons] at hx
+        rcases hx with rfl | hx
+        · exact hq
+        · exact g5 x hx
     · rw [ite_eq_right h1] at lane
       obtain ⟨r1, lane⟩ := lane
-      exact ⟨[blockAt mem at_], K, r1, by rw [List.length_singleton]; omega, by rw [List.length_singleton]; omega,
-        by rw [List.length_singleton, two]; rfl, lane⟩
+      refine ⟨[blockAt mem at_], K, r1, by rw [List.length_singleton]; omega, by rw [List.length_singleton]; omega,
+        by rw [List.length_singleton, two]; rfl, lane, fun x hx => ?_⟩
+      simp only [chainBlocksD, List.mem_cons, List.not_mem_nil, or_false] at hx
+      subst hx; exact hq
 
 theorem ask_cells {at_ stop : Word} {l : List Dig} {K' : Nat} (lane : AskLane b mem sponge K at_ stop) (len : l.length = (mem (at_ + 2#64)).2.toNat)
     (over : heapCells mem (at_ + 8#64) (2 * l.length) = l.flatMap pair)
@@ -106,7 +114,7 @@ theorem ask_cells {at_ stop : Word} {l : List Dig} {K' : Nat} (lane : AskLane b 
 theorem asks_walk (hH : IsHash H sponge) (hA : IsRegion b askSrc) (hB : IsRegion b blockSrc) (hO : IsRegion b outSrc) (K : Nat) :
     ∀ {at_ stop r : Word}, RunsTo b mem sponge K (BitVec.ofNat 64 rAsk) at_ stop [] r →
       ∃ (asks : List Ask) (n : Nat), heapCells mem at_ n = asks.flatMap (Ask.cells H) ∧ at_ + BitVec.ofNat 64 n = stop ∧ n ≤ 8 * K ∧
-        ∀ a ∈ asks, a.over.length ≤ K := by
+        (∀ a ∈ asks, a.over.length ≤ K) ∧ ∀ a ∈ asks, ∀ x ∈ chainBlocksD H a.from_ a.over, Queried H sponge x := by
   induction K using Nat.strongRecOn with
   | ind K ih =>
     intro at_ stop r h
@@ -116,7 +124,7 @@ theorem asks_walk (hH : IsHash H sponge) (hA : IsRegion b askSrc) (hB : IsRegion
       have lane := ask_lane hA h
       obtain ⟨r1, go⟩ := lane.next
       have hpos : 0 < (mem (at_ + 2#64)).2.toNat := Nat.pos_of_ne_zero fun h => lane.some (BitVec.eq_of_toNat_eq h)
-      obtain ⟨l, K1, r2, g1, g2, g3, g4⟩ := blocks_walk (s := blockAt mem (at_ + 5#64)) hH hB hpos (by
+      obtain ⟨l, K1, r2, g1, g2, g3, g4, g5⟩ := blocks_walk (s := blockAt mem (at_ + 5#64)) hH hB hpos (by
         simpa only [blockAt, words, BitVec.add_assoc, BitVec.reduceAdd, List.cons_append, List.nil_append] using go)
       cases K1 with
       | zero => obtain ⟨_, _, _, h, _⟩ := g4; exact absurd h (Nat.not_lt_zero _)
@@ -128,16 +136,21 @@ theorem asks_walk (hH : IsHash H sponge) (hA : IsRegion b askSrc) (hB : IsRegion
         have next := out.next
         rw [at4] at next
         by_cases he : at_ + BitVec.ofNat 64 (8 + (2 * l.length + 4)) = stop
-        · refine ⟨[_], _, by rw [cells, List.flatMap_cons, List.flatMap_nil, List.append_nil], he, by omega, ?_⟩
-          intro a ha; rw [List.mem_singleton.1 ha]; show l.length ≤ _; omega
+        · refine ⟨[_], _, by rw [cells, List.flatMap_cons, List.flatMap_nil, List.append_nil], he, by omega, ?_, ?_⟩
+          · intro a ha; rw [List.mem_singleton.1 ha]; show l.length ≤ _; omega
+          · intro a ha; rw [List.mem_singleton.1 ha]; exact g5
         · obtain ⟨r3, more⟩ := next he
-          obtain ⟨asks, n, k1, k2, k3, k4⟩ := ih K1 (by omega) more
-          refine ⟨_ :: asks, 8 + (2 * l.length + 4) + n, by rw [heapCells_append, cells, k1, List.flatMap_cons], ?_, by omega, ?_⟩
+          obtain ⟨asks, n, k1, k2, k3, k4, k5⟩ := ih K1 (by omega) more
+          refine ⟨_ :: asks, 8 + (2 * l.length + 4) + n, by rw [heapCells_append, cells, k1, List.flatMap_cons], ?_, by omega, ?_, ?_⟩
           · rw [BitVec.ofNat_add, ← BitVec.add_assoc]; exact k2
           · intro a ha
             rcases List.mem_cons.1 ha with rfl | ha
             · show l.length ≤ _; omega
             · have := k4 a ha; omega
+          · intro a ha
+            rcases List.mem_cons.1 ha with rfl | ha
+            · exact g5
+            · exact k5 a ha
 
 /-! ## The records -/
 
@@ -261,12 +274,14 @@ def tapeBlocks (H : Dig → Dig → Dig) (tape : List CallRecord) : List (Dig ×
     cellBlocks H (domCalls, 0#64, 0#64, 0#64) (tapeCells tape)
 
 /-- What a trace of the host's book has of a run with the root `run`, of the program and the entry state with these digests: its touched words' digest, its units, their number, its salt and its
-call records, which are asks and publish `O`. All of it was hashed there. -/
+call records, which are asks and publish `O`. All of it was hashed there, and so was each block of the chains that answered the asks. -/
 structure Hosted (H : Dig → Dig → Dig) (sponge : SpongeRel) (prog regs run O : Dig) (dict : Dig) (cu count : Word) (salt : Dig) (tape : List CallRecord) : Prop where
   asks : Asks H tape O
   cells : (tapeCells tape).length < 2 ^ 31
   root : run = H (sparseRootOf H prog regs dict (tapeD H tape) 0#64 cu count) salt
   hashed : ∀ x ∈ runBlocks H prog regs dict (tapeD H tape) cu count salt ++ tapeBlocks H tape, Queried H sponge x
+  /-- And each ask was answered by a chain whose blocks were hashed there. -/
+  answered : ∃ (asks : List Ask) (l : Last), tape = asks.map (Ask.record H) ++ [l.record O] ∧ ∀ a ∈ asks, ∀ x ∈ chainBlocksD H a.from_ a.over, Queried H sponge x
 
 set_option maxHeartbeats 8000000 in
 /-- **An execution of the host's book.** What it returns names a program, an entry state, a run's root and a digest: the run is of that program from that state, ended well, was answered
@@ -302,7 +317,7 @@ theorem hostBook_run_sound (hH : IsHash H sponge) {a0 a1 fi ret fo : Word} (hfue
   obtain ⟨u5, u6⟩ := eq_of_no_clash hno q1 (by simp [hostBlocks]) u3
   -- The asks.
   obtain ⟨_, walk⟩ := lane.asks
-  obtain ⟨asks, n, w1, w2, w3, w4⟩ := asks_walk (H := H) hH (reg 2 rfl) (reg 3 rfl) (reg 4 rfl) K walk
+  obtain ⟨asks, n, w1, w2, w3, w4, w5⟩ := asks_walk (H := H) hH (reg 2 rfl) (reg 3 rfl) (reg 4 rfl) K walk
   have some := lane.some
   have cells := lane.cells
   have hn : n + 9 = (mem 7#64).2.toNat := by
@@ -340,7 +355,7 @@ theorem hostBook_run_sound (hH : IsHash H sponge) {a0 a1 fi ret fo : Word} (hfue
   have hn64 : (mem 7#64).2 = BitVec.ofNat 64 (tapeCells tape).length := by rw [len, BitVec.ofNat_toNat, BitVec.setWidth_eq]
   rw [c1, hn64] at qn u4 qr
   rw [u5, u6] at u4 qr
-  refine ⟨blockAt mem 4#64, (mem 6#64).1, (mem 6#64).2, blockAt mem 8#64, tape, ⟨asks, l, rfl, fun a ha => by have := w4 a ha; omega⟩, by omega, u4.symm, fun x hx => ?_⟩
+  refine ⟨blockAt mem 4#64, (mem 6#64).1, (mem 6#64).2, blockAt mem 8#64, tape, ⟨asks, l, rfl, fun a ha => by have := w4 a ha; omega⟩, by omega, u4.symm, fun x hx => ?_, ⟨asks, l, rfl, w5⟩⟩
   rcases List.mem_append.1 hx with hx | hx
   · exact qr x hx
   · rcases List.mem_cons.1 hx with rfl | hx
