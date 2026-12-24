@@ -29,7 +29,7 @@ pub mod cell;
 pub mod chain_cell;
 #[cfg(feature = "full")]
 pub mod checked;
-
+#[cfg(feature = "full")]
 pub mod co_receipt;
 #[cfg(feature = "full")]
 pub mod commons_mind;
