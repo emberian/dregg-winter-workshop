@@ -845,7 +845,7 @@ census	dsig-dark-coord	lib	-	circuit:: committee:: lwe_estimator:: pq_adaptor_si
 census	dsig-dark-coord	test:prefix_mandates	-	signed_mandates_settle_after_wallets_and_provers_leave	light	-	-
 census	dsig-field	lib	-	duplex:: fp:: keccak::	light	-	-
 census	dsig-field	lib	-	arena:: binmerkle:: dcbor:: drglink:: ext5:: field:: huge_alloc:: libra:: merkle:: pack:: poly:: rng:: sumcheck:: tile:: transcript::	light	-	-
-census	dsig-field	test:duplex_cost	-	a_turn_costs_its_blocks_and_outputs_less_one	light	-	-
+census	dsig-field	test:duplex_cost	opcount	a_turn_costs_its_blocks_and_outputs_less_one	light	-	-
 census	dsig-keccak-gkr	example:gkr_bench	-	from_env	light	-	-
 census	dsig-keccak-gkr	test:gkr	-	committed_gkr_plus_binpcs_end_to_end keccak24_64_and_512 small_batches tampered_messages_are_caught_where_they_are_checked turboshake_64_and_512 turboshake_matches_hash_node	light	-	-
 census	dsig-lattice-pcs	lib	-	outer_lab:: pikkufold:: ring71::	light	-	-
