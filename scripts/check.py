@@ -29,8 +29,9 @@ How a question is answered, the first that fits:
   soon       It is about main itself and the tip is not built yet: the answer of the build that is on its way. A test of
              main goes to the integrator on forge, which runs it at the tip.
   shared     Somebody's identical question is waiting or running: one run, both read it.
-  together   Several lanes wait for a type check of the same crate with changes to different files: one run with all of
-             them; only when that is red does each go by itself.
+  together   Several lanes wait for a check or for tests of the same crate and target, and their files do not contradict:
+             one build with all of them, all their filters, and each lane's verdict from its own tests. When it does not
+             compile, those whose files the errors name are taken out and go by themselves.
   run        In a private copy-on-write view of the newest snapshot, in turn. Four places are for questions of up to two
              minutes, three for up to ten (five when no short one waits), two for longer ones, by what the question took before; one that outgrows its
              place leaves it to the next and goes on with less of the machine. In each line the shorter go first, the
@@ -239,7 +240,7 @@ def places(kind, late=0, short_waits=False):
     other two meanwhile. `late`: running ones that are long now."""
     if SECOND:
         return {"short": 2, "medium": 1 if short_waits else 2, "long": 0}[kind]
-    return {"short": 4, "medium": max(2, (3 if short_waits else 5) - max(0, late - 2)), "long": 2}[kind]
+    return {"short": 4, "medium": max(3, (3 if short_waits else 5) - max(0, late - 2)), "long": 2}[kind]
 
 
 KEEP_S = 900                                                  # a question whose caller went away keeps its place this long
@@ -310,6 +311,19 @@ def topic(req):
     return " ".join([req["do"], *req["crate"], *([] if req["do"] == "cargo" else req["target"] + sorted(req["filters"])), *req["files"], req["cmd"][:200]])
 
 
+def contents(v, req):
+    """{path: hash of what this question puts there}. Two questions go together when no path has two contents."""
+    out = {}
+    with contextlib.suppress(OSError, tarfile.TarError), tarfile.open(v / "files.tar") as t:
+        for m in t:
+            if not m.isdir():
+                out[m.name] = hashlib.sha256(t.extractfile(m).read() if m.isfile() else m.linkname.encode()).hexdigest()[:16]
+    for q in req["patches"]:
+        for m in re.findall(r"^\+\+\+ b/(\S+)", q, re.M):
+            out[m] = hashlib.sha256(q.encode()).hexdigest()[:16]
+    return out | {p: "gone" for p in req["gone"]}
+
+
 def name_it(req):
     req["question"] = " ".join([req["do"], *req["crate"][1:], *req["target"], *req["filters"], *req["files"], *(x for x in req["args"] if x != "--lib"),
                                 req["cmd"][:80].replace("\n", " ").replace("\t", " ")]).strip()
@@ -323,14 +337,13 @@ def note_down(req, how, status, secs):
 
 
 def estimate(req, past):
-    """Seconds: what three of four of the last runs of this question stayed under, else of its kind. A script nobody has
-    run before is what its caller's time limit says."""
-    same = [x[3] for x in past if x[4] == req["question"] and x[2] in ("green", "red")][-9:] \
-        or [x[3] for x in past if x[4].split(" ")[0] == req["do"] and x[2] in ("green", "red")][-40:]
-    same = sorted(same)
-    if req["do"] == "run" and not any(x[4] == req["question"] for x in past):
-        return 1200 if req["limit"] >= 45 else 300
-    return same[len(same) * 3 // 4] if same else {"lean": 40, "cargo": 60}.get(req["do"], 300)
+    """Seconds, hopefully: twice the best of this question's last five runs, else what its kind usually takes on a warm
+    tree. A hopeful guess costs little, because a run that outgrows its place loses it; a gloomy one keeps a question
+    waiting behind scripts. Only a script begins as a long one, when it took long before or its caller allows it to."""
+    same = [x[3] for x in past if x[4] == req["question"] and x[2] in ("green", "red", "timeout")][-5:]
+    if req["do"] == "run":
+        return max(20, 2 * min(same)) if same else 1200 if req["limit"] >= 45 else 300
+    return min(600, max(20, 2 * min(same)) if same else {"lean": 60, "cargo": 90, "test": 240}[req["do"]])
 
 
 def urgency(req):
@@ -429,7 +442,7 @@ def serve():
             h.update(m.name.encode() + b"\0" + (t.extractfile(m).read() if m.isfile() else m.linkname.encode()) + b"\0")
     mine = names + req["gone"] + [m for q in req["patches"] for m in re.findall(r"^\+\+\+ b/(\S+)", q, re.M)]
     req |= {"id": tid, "came": time.time(), "sum": h.hexdigest(), "names": mine, "why": [], "leader": None, "alone": False, "left": None,
-            "born": time.time()}
+            "born": time.time(), "contents": contents(new, req)}
     name_it(req)
     past = history()
     req["again"] = sum(1 for x in past if x[1] == req["lane"] and x[4] == req["question"] and time.time() - x[0] < 1800) if req["lane"] else 0
@@ -465,6 +478,7 @@ def resume(v, lock):
         req |= form | {"cmd": ""}
         name_it(req)
     req["est"] = estimate(req, history())
+    req["contents"] = contents(v, req)
     put(v, req)
     return at_the_desk(v, req, int(lock))
 
@@ -563,17 +577,17 @@ def wait_turn(v, req, lock):
                     why = "nobody listens"
                 if not why:
                     req["began"] = time.time()
-                    # Waiting type checks of the same crate, of files nobody else here changed, are tried in the same run.
-                    req["with"] = []
-                    if req["do"] == "cargo" and not req["alone"] and not req["at"] and not req["patches"] and not req["dirs"]:
-                        taken = set(req["names"])
-                        for r in line:
-                            if r["id"] != req["id"] and r["question"] == req["question"] and r["kind"] == req["kind"] and r["repo"] == req["repo"] and not r["alone"] \
-                                    and not (r["at"] or r["patches"] or r["dirs"] or r["left"]) and not taken & set(r["names"]) and len(req["with"]) < 5:
-                                taken |= set(r["names"])
+                    # Waiting checks or tests of the same crates and targets, whose files do not contradict, go in the same run.
+                    req["with"], every_file = [], dict(req.get("contents", {}))
+                    if req["do"] in ("cargo", "test") and not req["alone"] and not req["at"]:
+                        for r in sorted((r for _, r in every.values() if not r.get("began") and not r["leader"] and not r.get("replaced")), key=urgency):
+                            if r["id"] != req["id"] and all(r[k] == req[k] for k in ("do", "crate", "target", "args", "after", "kind", "repo")) and not r["alone"] \
+                                    and not (r["at"] or r["left"]) and "contents" in r and len(req["with"]) < 7 and all(every_file.get(p, h) == h for p, h in r["contents"].items()):
+                                every_file |= r["contents"]
                                 req["with"].append(r["id"])
-                                x = every[r["id"]][0]
-                                put(x, r | {"leader": req["id"]})
+                                put(every[r["id"]][0], r | {"leader": req["id"]})
+                        if req["with"]:
+                            req["mem"], req["limit"] = max(req["mem"], 14), max(req["limit"], 20)
                     put(v, req)
                     return None
                 if req.get("held") != why:
@@ -590,18 +604,23 @@ def wait_turn(v, req, lock):
                 print(f"check: ticket {lead} is asked the same and runs for both; its output:", flush=True)
                 follow_log(lead, over)
             else:                                             # its output is not shown: a red there may be another lane's
-                print(f"check: being tried together with other lanes' changes to this crate, in ticket {lead}", flush=True)
-                while not over():
+                print(f"check: goes in one run with other lanes' changes to this crate, ticket {lead}", flush=True)
+                mine_ = BASE / f"answers/{lead}.{req['id']}.json"
+                while not over() and not mine_.exists():
                     time.sleep(0.5)
+                if mine_.exists():
+                    res = json.loads(mine_.read_text())
+                    if res["status"] in ("green", "red"):
+                        text = f"check: {res['status']} in {res['secs']} s against {res['commit'][:9]}, in one run with other lanes' files beside yours (ticket {lead}); if yours need theirs, land after them\n{res['said']}"
+                        plain(req, text)
+                        print(text, flush=True)
+                        return finish(req, res | {"quiet": True}, "together")
             res = answer_of(lead)
-            if res and res["status"] in ("green", "red", "timeout", "oom") and (why == "same" or res.get("together")):
-                text = f"check: {res['status']} in {res['secs']} s against {res['commit'][:9]}, by ticket {lead}" + ("" if why == "same" else ", with other lanes' files laid beside yours; if yours need theirs, land after them")
-                plain(req, text)
-                if why == "together":
-                    print(text, flush=True)
-                return finish(req, res | {"quiet": True}, "shared" if why == "same" else "together")
+            if why == "same" and res and res["status"] in ("green", "red", "timeout", "oom"):
+                plain(req, f"check: {res['status']} in {res['secs']} s against {res['commit'][:9]}, by ticket {lead}")
+                return finish(req, res | {"quiet": True}, "shared")
             if why == "together":
-                print("check: the run together was red, which says nothing about yours yet: it goes by itself now", flush=True)
+                print("check: together it did not compile, in files you may share the blame for: yours goes by itself now", flush=True)
             req["leader"], req["alone"], held = None, req["alone"] or why == "together", ""
             put(v, req)
             continue
@@ -786,16 +805,19 @@ def commands(req, src):
 BUILT = []                                                    # cargo compiled something in this attempt
 
 
-def pass_on(pipe, src, cwd, lost):
+def pass_on(pipe, src, cwd, lost, keep=None):
     """A command's output to the caller, without cargo's progress and its remarks on the workspace's manifests;
     the files it says it cannot read are put in `lost`, relative to the tree."""
     remark = False
     for b in iter(pipe.readline, b""):
         if re.match(rb"\s+(Compiling|Checking) ", b):
             BUILT.append(True)
-        remark = b.strip() != b"" if remark else re.match(rb"warning: (missing `\[lints\]`|unused workspace dependency|.*\(manifest\) generated)", b)
-        if remark or re.match(rb"\s+(Compiling|Checking|Blocking|Fresh|Locking|Adding|Running) ", b):
+        if re.match(rb"(error|warning)", b) or not b.strip():     # a remark ends where the next thing said begins
+            remark = re.match(rb"warning: (missing `\[lints\]`|unused workspace dependency)", b)
+        if remark or re.match(rb"warning: .*\(manifest\) generated", b) or re.match(rb"\s+(Compiling|Checking|Blocking|Fresh|Locking|Adding|Running) ", b):
             continue
+        if keep is not None:
+            keep.append(b)
         sys.stdout.buffer.write(b)
         sys.stdout.buffer.flush()
         for m in re.findall(rb"couldn't read `([^`]+)`: No such file", b):
@@ -827,23 +849,8 @@ def work(v):
             move(src, at, want)
             at = want
         lost = set()
-        if req.get("with"):
-            # The other tickets' files too. Green is green for all; red, theirs are taken out again and each goes alone.
-            mates = [(v.parent / f"dwwcheck-{i}", json.loads((v.parent / f"dwwcheck-{i}" / "req.json").read_text())) for i in req["with"]]
-            for x, r in [(v, req), *mates]:
-                res["laid"] += lay(x, r, src, at)
-            print(f"check: with the changes of {', '.join(r['lane'] or 'another lane' for _, r in mates)} to other files, in one run", flush=True)
-            rc = 0
-            for cwd, argv in commands(req, src):
-                p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                pass_on(p.stdout, src, cwd, lost)
-                rc = rc or p.wait()
-            if rc == 0:
-                res |= {"status": "green", "rc": 0, "together": True, "note": f"together with {len(mates)} other lanes' files; if yours need theirs, land after them"}
-                return
-            print("check: red together; now with this caller's files alone", flush=True)
-            for x, r in [(v, req), *mates]:
-                restore(x, r, src, at)
+        if req.get("with") and joint(v, req, src, at, res, t0):
+            return
         for attempt in (1, 2):
             lost.clear()
             BUILT.clear()
@@ -887,6 +894,80 @@ def work(v):
         res["note"] = str(e)[:500]
     finally:
         ending(v, res, t0)
+
+
+def joint(v, req, src, at, res, t0):
+    """Several tickets in one run: all files laid, all filters asked, and each ticket's verdict read from its own tests.
+    When it does not compile, the tickets whose files the errors name are taken out and the rest tried again. Writes
+    the others' answers; true when this ticket has its own too, else it goes on by itself."""
+    all_ = {req["id"]: (v, req)}
+    for i in req["with"]:
+        x = v.parent / f"dwwcheck-{i}"
+        with contextlib.suppress(OSError, ValueError):
+            all_[i] = (x, json.loads((x / "req.json").read_text()))
+
+    def tell(i, status, said=""):
+        ans = {"status": status, "said": said, "secs": round(time.time() - t0), "peak": 0, "commit": at, "rc": int(status != "green")}
+        if i == req["id"]:
+            res.update({"status": status, "rc": ans["rc"], "note": "in one run with other lanes' files; if yours need theirs, land after them. " + said})
+        else:
+            t = BASE / f"answers/{req['id']}.{i}.new"
+            t.write_text(json.dumps(ans))
+            t.replace(t.with_suffix(".json"))
+        return i == req["id"]
+    try:
+        for x, r in all_.values():
+            res["laid"] += lay(x, r, src, at)
+    except RuntimeError as e:
+        print(f"check: {e}: each goes by itself", flush=True)
+        for x, r in all_.values():
+            restore(x, r, src, at)
+        return False
+    here, done = dict(all_), False
+    for _ in range(3):
+        print(f"check: one run for {', '.join(r['lane'] or 'a lane' for _, r in here.values())}", flush=True)
+        ask_ = req | {"filters": sorted({f for _, r in here.values() for f in r["filters"]})}
+        cwd, argv = commands(ask_, src)[0]
+        print(f"check: {shlex.join(argv)}", flush=True)
+        if req["do"] == "test":
+            argv = [*argv[:3], "--no-fail-fast", *argv[3:]]
+        p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        said = []
+        pass_on(p.stdout, src, cwd, set(), said)
+        rc, text = p.wait(), b"".join(said).decode(errors="replace")
+        end = {m[1]: m[2] for m in re.finditer(r"^test (\S+)(?: - should panic)? \.\.\. (?:.*?)(ok|FAILED|ignored)\b", text, re.M)}
+        if rc == 0 and req["do"] == "cargo":
+            for i in here:
+                done |= tell(i, "green")
+            return done
+        if req["do"] == "test" and re.search(r"^running \d+ test", text, re.M):
+            out = {m[1]: m[2] for m in re.finditer(r"^---- (\S+) stdout ----\n(.*?)(?=^---- |^failures:|\Z)", text, re.M | re.S)}
+            for i, (_, r) in here.items():
+                ran = {n: e for n, e in end.items() if any(f in n for f in r["filters"]) and e != "ignored"}
+                bad = [n for n, e in ran.items() if e == "FAILED"]
+                if not ran or rc and not bad and any(e == "FAILED" for e in end.values()) is False:
+                    continue                                  # nothing of its own ended, or the run broke: by itself
+                done |= tell(i, "red" if bad else "green", f"{len(ran) - len(bad)} of {len(ran)} of your tests passed" + "".join(f"\nFAILED {n}\n{out.get(n, '')[-2500:]}" for n in bad[:6]))
+            break
+        named = {m for b in re.split(r"\n(?=error|warning)", "\n" + text) if b.startswith("error") for m in re.findall(r"--> ([^\s:]+):\d+", b)}
+        blamed = [i for i, (_, r) in here.items() if named & set(r.get("contents", {}))]
+        if not blamed or len(blamed) == len(here):
+            break
+        print(f"check: the errors are in files of {', '.join(here[i][1]['lane'] or 'a lane' for i in blamed)}; the others go on without them", flush=True)
+        for i in blamed:
+            restore(*here.pop(i), src, at)
+        for x, r in here.values():                            # a file they had in common is back
+            lay(x, r, src, at)
+        if len(here) == 1 and req["id"] in here:
+            break
+    if not done:
+        print("check: now with this caller's files alone", flush=True)
+        for x, r in all_.values():
+            restore(x, r, src, at)
+        for i in req["with"]:                                 # those without an answer do not wait for this one's
+            if not (BASE / f"answers/{req['id']}.{i}.json").exists():
+                tell(i, "by itself")
+    return done
 
 
 def ending(v, res, t0):
@@ -1205,6 +1286,7 @@ def lean_loop():
 
 
 def follow():
+    VIEWS.mkdir(parents=True, exist_ok=True)
     lock = open(W / "follow.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if (W / "state.json").exists():
@@ -1654,22 +1736,34 @@ def trial():
     global CODE
     CODE = Path(__file__).resolve().parent
     os.environ["CHECK_TRIAL"] = "1"
-    def ask_it(cmd, lane):
-        req = {"do": "run", "files": [], "dirs": [], "gone": [], "patches": [], "at": "", "kind": "rust", "args": [], "after": [], "filters": [], "crate": [], "target": [],
-               "found": [], "lane": lane, "force": False, "cmd": cmd, "jobs": 1, "mem": 1, "limit": 1, "asked": time.time(), "what": cmd, "repo": "", "tar": 10240}
+    def ask_it(lane, files=(), **q):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            for name, more in files:
+                m = tarfile.TarInfo(name)
+                data = subprocess.run(["git", "cat-file", "blob", f"main:{name}"], env=dict(os.environ, GIT_DIR=str(W / "repo.git")), capture_output=True, check=True).stdout + more
+                m.size, m.mode = len(data), 0o644
+                t.addfile(m, io.BytesIO(data))
+        req = {"files": [], "dirs": [], "gone": [], "patches": [], "at": "", "kind": "rust", "args": [], "after": [], "filters": [], "crate": [], "target": [], "cmd": "",
+               "found": [], "lane": lane, "force": False, "jobs": 6, "mem": 4, "limit": 3, "asked": time.time(), "what": "trial", "repo": "", "tar": len(buf.getvalue())} | q
         p = subprocess.Popen([sys.executable, "-I", str(CODE / "check.py"), "_serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        p.stdin.write(json.dumps(req).encode() + b"\n" + bytes(10240))
+        p.stdin.write(json.dumps(req).encode() + b"\n" + buf.getvalue())
         p.stdin.flush()
+        threading.Timer(100, p.kill).start()
         return p
-    p = ask_it("echo trial-$((40+2))", "desk-trial")
-    time.sleep(4)                                             # it is held in line for 8 s, and resumed in between
+    d = "dsig-v2/crates/dsig-field/src/"
+    test = {"do": "test", "crate": ["-p", "dsig-field"], "target": ["--lib"]}
+    ps = [ask_it("trial-wait", do="run", cmd="echo trial-$((40+2))"),
+          ask_it("trial-a", [(d + "duplex.rs", b"\n// a\n")], filters=["duplex"], **test), ask_it("trial-b", [(d + "merkle.rs", b"\n// b\n")], filters=["merkle"], **test),
+          ask_it("trial-c", [(d + "dcbor.rs", b"\npub fn no() -> u8 { \"x\" }\n")], filters=["dcbor"], **test)]
+    time.sleep(4)                                             # they are held in line for 8 s, and resumed in between
     os.utime(CODE / "check.py")
-    timer = threading.Timer(40, p.kill)
-    timer.start()
-    out = p.stdout.read().decode()
-    timer.cancel()
-    p.stdin.close()
-    ok = p.wait() == 0 and "trial-42" in out and "in line" in out and "resumed" in out
+    with cf.ThreadPoolExecutor(4) as ex:
+        outs = [o.decode() for o in ex.map(lambda p: p.stdout.read(), ps)]
+    rcs = [p.wait() for p in ps]
+    ok = rcs[0] == 0 and all(x in outs[0] for x in ("trial-42", "in line", "resumed")) and rcs[1] == rcs[2] == 0 and rcs[3] != 0 \
+        and "error[E0308]" in outs[3] and sum("of your tests passed" in o for o in outs[1:3]) == 2
+    out = "\n----\n".join(o[-1800:] for o in outs)
     print("trial: " + ("good" if ok else "FAILED\n" + out))
     return 0 if ok else 1
 
