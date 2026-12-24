@@ -1964,7 +1964,7 @@ def mac():
                 if e.get("type") in ("msg", "ask") and e.get("to") in NAMES and e.get("from") != ME:
                     m = ASK.match(" ".join(str(e.get("text", "")).split()))
                     if m:
-                        rq = {"lane": e["from"], "crate": m[1], "target": m[2] or "lib", "filters": m[3].strip()}
+                        rq = {"lane": e["from"], "crate": m[1], "target": m[2] or "lib", "filters": " ".join(x for x in m[3].split() if x != "-")}      # "-" is none, as in the gates file
                         if not rq["filters"] and rq["target"] in ("lib", "all"):
                             bus("send", ME, e["from"], "integrator: name at least one test filter; I do not run a crate's whole suite.")
                             continue
