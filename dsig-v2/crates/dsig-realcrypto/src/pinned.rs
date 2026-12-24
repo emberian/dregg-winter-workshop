@@ -34,10 +34,12 @@ pub enum Pinned {
     MlDsa65Verify,
     /// `mlDsa65ResidueDescriptor` (`w'_approx` by one eval check instead of the row machine).
     MlDsa65Residue,
+    /// `mlDsa65LinkedDescriptor`: the residue descriptor with `mu` committed and tied to a MAC link.
+    MlDsa65Linked,
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 13] = [
+    pub const ALL: [Pinned; 14] = [
         Pinned::Sha256Compress,
         Pinned::Aes128GcmM2,
         Pinned::Aes128GcmM4,
@@ -51,6 +53,7 @@ impl Pinned {
         Pinned::P256EcdsaAShared,
         Pinned::MlDsa65Verify,
         Pinned::MlDsa65Residue,
+        Pinned::MlDsa65Linked,
     ];
 
     pub fn name(self) -> &'static str {
@@ -68,6 +71,7 @@ impl Pinned {
             Pinned::P256EcdsaAShared => "p256_ecdsa_a_shared",
             Pinned::MlDsa65Verify => "mldsa65_verify",
             Pinned::MlDsa65Residue => "mldsa65_residue",
+            Pinned::MlDsa65Linked => "mldsa65_linked",
         }
     }
 
@@ -125,6 +129,10 @@ impl Pinned {
             Pinned::MlDsa65Residue => (
                 include_bytes!("../descriptors/mldsa65_residue.dsig.cbor"),
                 "246957bf75b3e9ac32d47435e45fc9d1a784c756be853fc83fa0562914a3bb22",
+            ),
+            Pinned::MlDsa65Linked => (
+                include_bytes!("../descriptors/mldsa65_linked.dsig.cbor"),
+                "1b774cb016f50fc670a72ca9caec31b8c9decb064c581af0d9f55fc1f53fc73b",
             ),
         }
     }

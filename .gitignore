@@ -356,6 +356,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-realcrypto/descriptors/aes128_gcm_pt_m2_n1.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/aes128_gcm_pt_m4_n1.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/aes128_gcm_pt_m7_n4.dsig.cbor
+/dsig-v2/crates/dsig-realcrypto/descriptors/mldsa65_linked.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/mldsa65_residue.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/mldsa65_verify.dsig.cbor
 /dsig-v2/crates/dsig-realcrypto/descriptors/p256_ecdsa_a_shared.dsig.cbor

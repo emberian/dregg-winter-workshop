@@ -35,6 +35,8 @@ pub mod mldsa65_circuit;
 #[cfg(feature = "std")]
 pub mod mldsa65_dovetail;
 #[cfg(feature = "std")]
+pub mod mldsa65_link;
+#[cfg(feature = "std")]
 pub mod mldsa65_residue_circuit;
 #[cfg(not(target_os = "solana"))]
 pub mod mlkem;
