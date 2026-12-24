@@ -94,6 +94,15 @@ instance instModel (env : Env) : Ops (Model env) where
   mono b n i := KeyWeight.mono (vec env.x b n) n.toNat i.toNat
   word := env.w
 
+/-- The kept kernels of the model are the kernels. -/
+instance instKeptModel (env : Env) : Kept (Model env) where
+  shifted := shifted
+  shiftBilinear := shiftBilinear
+  tildeRun := tildeRun
+
+instance (env : Env) : KeptLaws (Model env) :=
+  ⟨fun _ _ _ _ _ _ _ _ _ => rfl, fun _ _ _ _ _ => rfl, fun _ _ _ => rfl⟩
+
 section model
 
 variable {env : Env}
@@ -576,10 +585,10 @@ theorem pv_getD_full (b n k : UInt64) :
 /-- `shifted_eq` as the callers of `shifted` read it, with every argument below `2^32` and lengths below 32. -/
 theorem shifted_eq' (rb rl rn hb hl hn baseR baseRho count : UInt64) (hrn : rn.toNat < 32)
     (hR : baseR.toNat < 2 ^ 32) (hRho : baseRho.toNat < 2 ^ 32) (hC : count.toNat < 2 ^ 32) :
-    (@Kept.shifted (Model env) (instModel env) _ rb rl rn hb hl hn baseR baseRho count : E) =
+    (Kept.shifted (H := Model env) rb rl rn hb hl hn baseR baseRho count : E) =
       KeyWeight.shifted (pv env.x rb rl rn) (pv env.x hb hl hn) baseR.toNat baseRho.toNat count.toNat := by
   have : 2 ^ rn.toNat ≤ 2 ^ 32 := Nat.pow_le_pow_right (by decide) (by omega)
-  rw [Kept.shifted_eq]
+  rw [KeptLaws.shifted_eq]
   exact shifted_eq _ _ _ _ _ _ _ _ _ (by omega) (by omega) (by omega)
 
 /-- The compiled child-lane kernel is `KeyWeight.child` of the vectors it reads. -/

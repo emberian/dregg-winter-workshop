@@ -336,42 +336,39 @@ decreasing_by exact sub_succ_lt h
 words and the point, and a key asks for the same few again and again: every
 term of a row names one of a few dozen word operations, and most rows of a
 region cover the same lanes. `Kept` is how their callers reach them, so that an
-implementation can answer a repeated call from the first one's result. Its laws
-make it no operation of its own: whatever is proved of the three functions
-holds of it, for every instance. -/
+implementation can answer a repeated call from the first one's result. `KeptLaws`
+says that it does: whatever is proved of the three functions then holds of it. -/
 
 /-- The three kernels as their callers read them. -/
-class Kept (H : Type) [Ops H] where
+class Kept (H : Type) where
   shifted : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → H
   shiftBilinear : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → H
   tildeRun : UInt64 → UInt64 → UInt64 → H
+
+/-- A kept kernel is the kernel. -/
+class KeptLaws (H : Type) [Ops H] [Kept H] : Prop where
   shifted_eq : ∀ rb rl rn hb hl hn baseR baseRho count,
-    shifted rb rl rn hb hl hn baseR baseRho count = KeyWeightC.shifted rb rl rn hb hl hn baseR baseRho count
-  shiftBilinear_eq : ∀ op jb jn hb hn, shiftBilinear op jb jn hb hn = KeyWeightC.shiftBilinear op jb jn hb hn
-  tildeRun_eq : ∀ f b n, tildeRun f b n = KeyWeightC.tildeRun f b n
+    (Kept.shifted rb rl rn hb hl hn baseR baseRho count : H) = shifted rb rl rn hb hl hn baseR baseRho count
+  shiftBilinear_eq : ∀ op jb jn hb hn, (Kept.shiftBilinear op jb jn hb hn : H) = shiftBilinear op jb jn hb hn
+  tildeRun_eq : ∀ f b n, (Kept.tildeRun f b n : H) = tildeRun f b n
 
 /-- Without an implementation of its own, an instance computes them each time. -/
-instance (priority := low) instKept : Kept H :=
-  ⟨shifted, shiftBilinear, tildeRun, fun _ _ _ _ _ _ _ _ _ => rfl, fun _ _ _ _ _ => rfl, fun _ _ _ => rfl⟩
+instance (priority := low) instKept : Kept H := ⟨shifted, shiftBilinear, tildeRun⟩
+
+instance : @KeptLaws H _ instKept :=
+  @KeptLaws.mk H _ instKept (fun _ _ _ _ _ _ _ _ _ => rfl) (fun _ _ _ _ _ => rfl) (fun _ _ _ => rfl)
 
 end ops
 
-/-- `shifted` as the host computes it: `sp_shifted`, once for each list of arguments. -/
-@[extern "sp_kept_shifted", never_extract]
-def cShifted (cx rb rl rn hb hl hn baseR baseRho count : UInt64) : UInt64 :=
-  shifted (H := Hd cx) rb rl rn hb hl hn baseR baseRho count
+@[extern "sp_kept_shifted", never_extract] opaque cShifted :
+  UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sp_kept_shift_bilinear", never_extract] opaque cShiftBilinear :
+  UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "sp_kept_tilde_run", never_extract] opaque cTildeRun : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 
-/-- `shiftBilinear` as the host computes it: `sp_shift_bilinear`, once for each list of arguments. -/
-@[extern "sp_kept_shift_bilinear", never_extract]
-def cShiftBilinear (cx op jb jn hb hn : UInt64) : UInt64 := shiftBilinear (H := Hd cx) op jb jn hb hn
-
-/-- `tildeRun` as the host computes it: `sp_tilde_run`, once for each list of arguments. -/
-@[extern "sp_kept_tilde_run", never_extract]
-def cTildeRun (cx f b n : UInt64) : UInt64 := tildeRun (H := Hd cx) f b n
-
-instance instKeptHd (cx : UInt64) : Kept (Hd cx) :=
-  ⟨cShifted cx, cShiftBilinear cx, cTildeRun cx, fun _ _ _ _ _ _ _ _ _ => rfl, fun _ _ _ _ _ => rfl,
-    fun _ _ _ => rfl⟩
+/-- The host's kernels. That the first call with a list of arguments returns what the export of the kernel
+    (`sp_shifted`, `sp_shift_bilinear`, `sp_tilde_run`) returns, and every later one the same handle, is left to it. -/
+instance instKeptHd (cx : UInt64) : Kept (Hd cx) := ⟨cShifted cx, cShiftBilinear cx, cTildeRun cx⟩
 
 section ops
 

@@ -739,7 +739,7 @@
       "model_files": [
         "panzk/lean/PanZk/Zkvm/KeyWeightCSound.lean"
       ],
-      "models": "One instance, `PanZk.Zkvm.KeyWeightCSound.instModel`, for every operation, its constants a `KeyWeight.Consts`. The Rust runs the exports once per key over operations that record steps and replays the steps at each point; `Dsig.Sheetpan.KeyWeightC.weight_hom` (`KeyWeightCHom`) carries the model's result across any map that commutes with the operations.",
+      "models": "`PanZk.Zkvm.KeyWeightCSound.instModel` for every operation, its constants a `KeyWeight.Consts`, and `instKeptModel` for the three kernels the host keeps. The Rust runs the exports once per key over operations that record steps and replays the steps at each point; `Dsig.Sheetpan.KeyWeightC.weight_hom` (`KeyWeightCHom`) carries the model's result across any map that commutes with the operations.",
       "leaves_to_rust": [
         {
           "source": "dsig-v2/lean/Dsig/Sheetpan/KeyWeightCHom.lean",
@@ -764,7 +764,10 @@
         {"lean": "cCoord", "symbol": "sp_coord", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_coord", "member": "Dsig.Sheetpan.KeyWeightC.Ops.coord", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "coordinate i of the point (the query coordinates, then the alpha, transcript and squeeze ladders), zero past it"},
         {"lean": "cEq", "symbol": "sp_eq", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_eq", "member": "Dsig.Sheetpan.KeyWeightC.Ops.eq", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "KeyWeight.eqIdx of the coordinates b .. b + n at the low n bits of i, served from tables"},
         {"lean": "cMono", "symbol": "sp_mono", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_mono", "member": "Dsig.Sheetpan.KeyWeightC.Ops.mono", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "the product of the coordinates b + u over the set bits u < n of i (KeyWeight.mono), served from tables"},
-        {"lean": "cWord", "symbol": "sp_word", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_word", "member": "Dsig.Sheetpan.KeyWeightC.Ops.word", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "word i of the encoded key, zero past it"}
+        {"lean": "cWord", "symbol": "sp_word", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_word", "member": "Dsig.Sheetpan.KeyWeightC.Ops.word", "model": "PanZk.Zkvm.KeyWeightCSound.instModel", "meaning": "word i of the encoded key, zero past it"},
+        {"lean": "cShifted", "symbol": "sp_kept_shifted", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_kept_shifted", "member": "Dsig.Sheetpan.KeyWeightC.Kept.shifted", "model": "PanZk.Zkvm.KeyWeightCSound.instKeptModel", "meaning": "the kernel shifted at these arguments (KeptLaws.shifted_eq): the handle its export sp_shifted returned for them the first time in this evaluation"},
+        {"lean": "cShiftBilinear", "symbol": "sp_kept_shift_bilinear", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_kept_shift_bilinear", "member": "Dsig.Sheetpan.KeyWeightC.Kept.shiftBilinear", "model": "PanZk.Zkvm.KeyWeightCSound.instKeptModel", "meaning": "the kernel shiftBilinear at these arguments (KeptLaws.shiftBilinear_eq), kept from sp_shift_bilinear in the same way"},
+        {"lean": "cTildeRun", "symbol": "sp_kept_tilde_run", "rust": "dsig-v2/crates/dsig-sheetpan/src/key_weight.rs::sp_kept_tilde_run", "member": "Dsig.Sheetpan.KeyWeightC.Kept.tildeRun", "model": "PanZk.Zkvm.KeyWeightCSound.instKeptModel", "meaning": "the kernel tildeRun at these arguments (KeptLaws.tildeRun_eq), kept from sp_tilde_run in the same way"}
       ]
     },
     "panzk/lean/PanZk/WitnessedCall/LayoutC.lean": {
