@@ -35,12 +35,12 @@ struct Net {
     committee: Vec<SigningKey>,
 }
 
-/// A network without a genesis pool, so that its vault begins without deposits.
+/// A network without a genesis pool and markets, so that its vault begins without deposits.
 fn net() -> Net {
     let dir = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, slot_len: 1, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, slot_len: 1, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
-    Net { _dir: dir, keys: made.keys_dir, manifest: NetworkManifest { genesis_pool: None, ..made.manifest }, committee }
+    Net { _dir: dir, keys: made.keys_dir, manifest: made.manifest, committee }
 }
 
 impl Net {

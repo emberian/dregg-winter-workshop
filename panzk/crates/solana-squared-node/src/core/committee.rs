@@ -752,7 +752,7 @@ mod tests {
     use super::*;
     use crate::book::Entry;
     use crate::cli::{KeygenOptions, bootstrap_l1, generate_cluster_configs};
-    use crate::config::{NetworkManifest, RoleConfig};
+    use crate::config::RoleConfig;
     use crate::core::{NodeCore, NodeIn};
     use crate::l1::L1Adapter as _;
     use panzk_zkvm::solana_squared::{Deposit, solana_key};
@@ -763,8 +763,8 @@ mod tests {
         let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so");
         let so = std::fs::read(std::env::var_os("SOLANA_SQUARED_SBF_SO").unwrap_or_else(|| built.into())).expect("solana_squared_sbf.so");
         let dir = tempfile::tempdir().unwrap();
-        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
-        let m = NetworkManifest { genesis_pool: None, ..made.manifest };
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = made.manifest;
         let l1 = bootstrap_l1(&m, &so, &made.keys_dir).unwrap();
         let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
         let mut node = NodeCore::open(&cfg, &m).unwrap();
