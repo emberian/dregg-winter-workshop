@@ -51,7 +51,7 @@ Measured on persvati while other work ran on it (`measure` profile, 2026-12-22).
 | A certificate: size, time to prove | 1.07 to 1.23 MB; 11 s (never pays), 56 s (v1), 60 s (one lamport over), 146 s (v2) |
 | A treasury batch: proof, time to prove, a member's whole check | 294 to 434 KB; 0.14 to 0.56 s; 31 to 200 ms |
 | L1 settles a batch on three signatures; pays an exit | 4,936 units (15,482 for one that takes a deposit in); 3,464 to 9,464 units |
-| L1 checks a batch's proof itself (3 actions, Common128) | 94 calls, 106 M units, at most 1,346,515 a call; 322 KB of proof |
+| L1 checks a batch's proof itself | 37.3M units in the room `small`, 43.1M in `large` (Common128, in LiteSVM: `docs/notes/proof-size.md`); 59.1M in `open` at Everyday80 on the public Devnet network, median of 158 batches |
 | A light client's check of one account: treasury; Solana account | 1.7 to 2.1 ms, 33,656 B of samples and 1,128 B of path; 0.9 to 1.5 ms, 17,672 B and 167 B |
 | L1 slashes: two blocks for a slot; a broken promise; a false strip | 133,426 units; 131,708; 143,816 (LiteSVM; twenty levels of the table are hashed again) |
 | A stake; one that leaves the table; its release | 138,690 units; 136,224; 7,981 |
@@ -304,14 +304,14 @@ limits as mainnet has them on 2026-12-23: 2,575 lamports a byte, 50M units a blo
 * **How many a second.** Every post writes the vault, so one vault can be sent 3,500 messages a second in the clear or 3,100 sealed. It cannot settle them: 60M units of a batch are the proof's
   check, whatever is in it, and an entry adds 0.16M. With a tenth of all that Solana computes, batches of 16 settle six entries a second; with one hundredth, one in a second and a half.
 * **What moves that** is the fixed part. A room for 128 entries would settle 40 a second on the same tenth (*estimate*: the same check and 128 times 0.16M), and the last proof, at the
-  4M units its note expects, some 60 with 16 entries.
+  2.6M units that one took (`docs/notes/last-proof.md`), some 75 with 16 entries, if one could be made for every batch: one took a core 132 s.
 * **How long.** Whoever has read the queue makes a batch of 16 in 0.16 s and proves it in about half a second (eight threads). The check writes one account, so it takes four blocks or more. On top
   of that is the time until a post is final, and for a sealed entry its opening, or `V_KEYS` slots when its holders are silent. The delay over a network was not measured.
 * **Beside it**, a vault of a committee settles any batch in one transaction of 4,936 to 15,482 units, and an action in it is no transaction on Solana at all. It has the operator's promise at
   once. For that its state rests on the committee's word, and on its data being kept.
 
-A posted entry is signed on Solana, so a batch of entries has none of the lanes that check one-time signatures, which are 96% of another batch's table: the `queue` room proves 38 actions in the
-table of `2^25` bits that `small` needs for four (`docs/notes/proof-size.md`).
+A posted entry is signed on Solana, so a batch of entries has none of the lanes that check one-time signatures, which with their hashing are 59% of what the room `large` commits: the `queue` room proves 38 actions in a
+table of `2^25` bits, which has room for 11 actions with signatures (`docs/notes/proof-size.md`).
 
 ## 5. The roles
 

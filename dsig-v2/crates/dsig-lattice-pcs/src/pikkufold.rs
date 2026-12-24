@@ -23,7 +23,9 @@
 //!   an explicit `[CDHZ25]` straight-line decider checkpoint hook resetting the window every `T_max`
 //!   epochs.
 //!
-//! Both security tiers ship side-by-side at `N = 2^28` (`v_rings = 20`):
+//! Both security tiers at `N = 2^28` (`v_rings = 20`). The sizes are of the fold alone. The fresh commitment that it folds travels with it, 9,408 bytes at
+//! `Standard128`, and the envelope of both is 17,070. The fixture of that size folds a zero commitment and a repeated tile, not a real witness, and the decider
+//! that a chain of folds ends in is not built (`docs/notes/pikku-handoff.md`, `docs/notes/last-proof.md`):
 //! * **`Everyday80` (Default):** `delta_0 <= 1.0045` (`kappa = 4`, `beta >= 350`, `>= 90b` quantum),
 //!   `m_JL = 320`, `K_4` (`196b`), `256b` FS -> **`5,580 B` (`5.45 KiB`)** fold proof, **`14.2 KiB`** PDA.
 //! * **`Standard128` (Reference):** `delta_0 <= 1.003409` (`kappa = 6` TTRP / `kappa = 4` LRP,

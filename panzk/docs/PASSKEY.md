@@ -13,7 +13,7 @@ Two security profiles ship side-by-side. `Standard128` is the default of every u
 (`*_everyday80` or an explicit `*_with_profile`):
 
 - **`PasskeyProfile::Everyday80` (opt-in):** `>= 80`-bit QROM (`[CDHZ25]` at `t = 2^40`) and
-  `>= 128`-bit classical ROM, using `32 B` (`256`-bit) TurboSHAKE256 Merkle trees and base-field
+  `>= 104`-bit classical ROM at `t = 2^64`, using `32 B` (`256`-bit) TurboSHAKE256 Merkle trees and base-field
   `F_{p_256}` Circle-BaseFold scalars.
 - **`PasskeyProfile::Standard128` (`QROM-128`, default):** `128`-bit `[CDHZ25]` QROM at `t = 2^64`, using
   `50 B` (`400`-bit) TurboSHAKE256 Merkle trees, `F_{p_256^2}` Circle-BaseFold scalars, and

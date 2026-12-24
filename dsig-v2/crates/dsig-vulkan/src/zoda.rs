@@ -15,6 +15,9 @@
 //! leaf digests of the three trees; the host builds the trees' upper levels from those, so the
 //! state answers `sample_zoda_das`, `open_zoda_mle` and the rest exactly as the CPU's does.
 //!
+//! No node calls this: `panzk_zkvm::solana_squared::batch` commits a batch's data with the CPU's `commit_zoda`, in a build with a GPU as well. The callers
+//! are the example `zoda_gpu_bench` and the test that compares the two.
+//!
 //! Shapes the kernels cannot take (a whole-matrix buffer past the device's storage-buffer range,
 //! no subgroup-size-32 control) are an [`Error`]; there is no CPU fallback.
 

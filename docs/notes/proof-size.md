@@ -370,6 +370,12 @@ from files that the tree does not hold. No vault on a network has settled by a l
 | `span` | 1,032 | binary proof | 113 | 75.3M | $0.033 | $0.077 | $0.00003 to $0.00007 | 635 |
 | | | last proof | 66 | 2.6M | $0.019 | $0.021 | $0.00002 | 767 |
 
+**A node takes about twice these transactions for a binary proof.** The test behind the table puts a piece of the proof and a call of the check into one
+transaction. A node sends every piece and every call by itself, all in one burst, so that a batch settles in seconds. `large` settled by the node's own
+code in LiteSVM took 95 transactions and 42,986,369 units (`last-proof.md`), where the table has 51. A batch in `open` on Devnet takes 134 and 59.1M units, and
+costs 691,600 lamports: $0.040 where `open` below would be $0.017. So the fee without priority is about twice what the binary rows say, and the
+last proof, whose 66 transactions are a node's, is the cheaper check of `large`.
+
 The binary rows of `small` and `large` are of the proofs as they are after the cuts above, settled in LiteSVM by the vault's program
 (`l1_checks_the_proof_at_each_rate`: 3 and 21 actions, rate `2^-6`; `open` with 21 actions is 59 transactions and 53.7M units); those of `huge`
 and `span` are the morning's. So are the batch prover's seconds throughout.

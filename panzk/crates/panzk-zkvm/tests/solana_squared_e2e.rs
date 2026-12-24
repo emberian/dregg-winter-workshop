@@ -2586,7 +2586,7 @@ fn orders(out: Option<&std::path::Path>) {
 }
 
 /// L1 checks a real proof of a batch and settles it, in transactions below 1.35M units each, the proof written by the same
-/// transactions that check it. What that costs hardly grows with the batch, so past some length it is less than running the batch
+/// transactions that check it (a node sends each piece and each call by itself, which is about twice as many: `l1_settle::check`). What that costs hardly grows with the batch, so past some length it is less than running the batch
 /// there: at twenty-one actions in units and transactions, and in bytes from about twenty-eight, a leg's signature being 4,432 bytes
 /// (`l1_checks_the_proof_of_a_hundred_actions`). And an opening at the Common128 target, of fewer queries, costs less than one at Everyday80.
 #[test]
