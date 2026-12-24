@@ -432,14 +432,18 @@ def labelHoles (L : List Entry) (B : BlockS) : BlockS :=
 /-! ## The receiver -/
 
 /-- **Everything the receiver computes from the bytes**: the shape and its template lanes, or why
-there is none. -/
-def receive (bs : ByteArray) : Except String (BlockS × List Entry) := do
+there is none; `extra` names templates and counts laid out after the shape's own (a circuit that adds
+rows of its own to the state's). -/
+def receiveWith (extra : BlockS → List (Tmpl × Nat)) (bs : ByteArray) : Except String (BlockS × List Entry) := do
   let B ← decode bs
   let B ← derive (place B).setDepths
   let B := assignLanes B.setDepths
+  let B := { B with lib := B.lib ++ extra B }
   let L := B.lanes
   let B := labelHoles L B
   if B.okWith L then pure (B, L) else throw "BlockS.ok does not hold of the derived shape"
+
+def receive (bs : ByteArray) : Except String (BlockS × List Entry) := receiveWith (fun _ => []) bs
 
 /-- The receiver's circuit: `stateOf B L` of what it derives from the bytes. -/
 def stateKey (bs : ByteArray) : Except String Dsig.Compiler.SlabCall.Circuit :=
@@ -447,9 +451,9 @@ def stateKey (bs : ByteArray) : Except String Dsig.Compiler.SlabCall.Circuit :=
 
 /-- **What the receiver derives satisfies `BlockS.ok`**, and its lanes are the shape's, so
 `stateKey` is `stateCircuit` of it. -/
-theorem receive_ok {bs : ByteArray} {B : BlockS} {L : List Entry} (h : receive bs = .ok (B, L)) :
-    B.ok = true ∧ L = B.lanes := by
-  unfold receive at h
+theorem receiveWith_ok {extra : BlockS → List (Tmpl × Nat)} {bs : ByteArray} {B : BlockS} {L : List Entry}
+    (h : receiveWith extra bs = .ok (B, L)) : B.ok = true ∧ L = B.lanes := by
+  unfold receiveWith at h
   simp only [bind, Except.bind] at h
   split at h
   · cases h
@@ -462,7 +466,10 @@ theorem receive_ok {bs : ByteArray} {B : BlockS} {L : List Entry} (h : receive b
         exact ⟨hok, rfl⟩
       · cases h
 
-#assert_std_axioms receive_ok
+theorem receive_ok {bs : ByteArray} {B : BlockS} {L : List Entry} (h : receive bs = .ok (B, L)) :
+    B.ok = true ∧ L = B.lanes := receiveWith_ok h
+
+#assert_std_axioms receiveWith_ok receive_ok
 
 /-- The input offsets of a shape, to compare the emitter's inputs with the receiver's. -/
 def offsets (B : BlockS) : List Nat :=

@@ -17,7 +17,7 @@ writes in order take the trie before to the trie after, and each touched slot re
 says. `storW_sound`: for every accepted witness there are tries `SB` and `SA` with the two root
 words, `SB` opened as `BlockTrie.Opened` asks, reading every touched slot's word before, and the
 slot writes (each slot's word after, a zero word a removal) take `SB` to `SA`.
-`StorS.ok` also checks the touched slots' keys are distinct.
+`StorS.ok` also checks the touched slots' keys are distinct (`BlockLeaf.keysDistinct`: sorted, each below the next).
 -/
 
 namespace Dreggference.Evm.BlockStor
@@ -124,7 +124,7 @@ def StorS.ok (T : StorS) : Bool :=
   treeOk T.tB (fun i => decide (i < T.slots.length) && ((T.slot i).extra || (T.slot i).len != 0)) &&
   treeOk T.tA (fun i => decide (i < T.slots.length) && ((T.slot i).extra || (T.slot i).len' != 0)) &&
   SymOk (optBuild symHole T.lfB T.tB) (optBuild symHole T.lfA T.tA) T.ws T.reads &&
-  (T.touched.map fun i => keyNibsOf (T.slot i).key).Nodup
+  keysDistinct (T.touched.map fun i => (T.slot i).key)
 
 /-! ## The circuit -/
 
@@ -485,7 +485,8 @@ theorem storW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L
   · have he : (T.touched.map fun i => keyNibsOf (T.slot i).key) =
         (T.touched.map fun i => slotOf w (in4 ins (T.slot i).o)).map fun x => slotKey x.toNat :=
       by rw [List.map_map]; exact List.map_congr_left fun i hi => (hkey i hi).1
-    have hnd' : (T.touched.map fun i => keyNibsOf (T.slot i).key).Nodup := by simpa using hnd
+    have hnd' : (T.touched.map fun i => keyNibsOf (T.slot i).key).Nodup := by
+      simpa [List.map_map, Function.comp_def] using keysDistinct_nodup hnd
     rw [he] at hnd'
     have h2 : (T.touched.map fun i => slotOf w (in4 ins (T.slot i).o)).Nodup :=
       List.Pairwise.of_map (S := fun x y : List Nat => x ≠ y) (fun x : Jaune.U256 => slotKey x.toNat)

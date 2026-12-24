@@ -86,7 +86,7 @@ theorem segKey_co {feats : List Feature} {code : ByteArray} {start : Nat} {sp : 
 /-- **A path template's key as a function of its code and shape** (`SlabKey.Canon`): a proof
 under it gives a witness of `pathKey` of the code and shape on the public words (the hypothesis
 of `pathKey_sound`). Who discharges `hR`: the node, whose prover for the name `keccak-f1600`
-enforces the Keccak-f permutation (as for `Weth9BlockCircuit.blockCanon`). -/
+enforces the Keccak-f permutation (as for `Weth9Keys.txCanon`). -/
 def pathCanon (R : SlabKey.Rels) (hR : KeccakRel R) : SlabKey.Canon R PathCode where
   spec := fun c pub => ∃ w, (pathKey c.feats c.code c.shape).Sat pub w
   key := fun c => some (pathKeyOf c)

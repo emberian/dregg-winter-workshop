@@ -44,7 +44,7 @@ def transferPath : List (Expr × Bool) × Tree := pathOf transferRel transferDir
 
 /-- The transfer path's spec without the record section (`PathSpec.fins`): the WETH9 fixture's
 storage writes are its write outputs, which `Weth9Tx` opens in the storage trie, so its circuit
-and its 52 public words are those `Weth9Tx`, `Weth9BlockCircuit` and the cargo tests read. -/
+and its 52 public words are those `Weth9Tx` and the cargo tests read. -/
 def transferSpec : PathSpec := { specAt transferRel transferDirs with fins := [] }
 
 set_option maxRecDepth 100000 in

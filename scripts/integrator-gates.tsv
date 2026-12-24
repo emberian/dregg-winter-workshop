@@ -223,7 +223,7 @@ toolcalls	dregg-toolcall	lib	-	tests::	light	-	-
 certcall-gates	panzk-zktls	test:witnessed_call_receipt	-	a_receipts_fact_names_its_server_under_the_verifiers_roots	light	-	-
 certcall-gates	panzk-zkvm	lib	-	a_pqtlsn_fact_discharges_a_pin_naming_its_server_under_its_roots expressive_semdsl_defeasible_zolean_and_pqtlsn_membranes_gate_co_receipts	light	-	-
 authmesh	dsig-calltree	lib	-	synth::	light	-	-
-rewriting-block	dreggference-sdk	test:evm_weth9_transfer	-	weth9_block_of_eight_transfers_as_one_statement	light	-	--nocapture
+evm-batch	dreggference-sdk	test:evm_erc20_batch_bench	-	a_batch_of_every_kind_of_transfer_proves_and_verifies	light	-	--nocapture
 certcall-transcript	panzk-zkvm	test:witnessed_run	-	four_chained_calls_with_a_tool_call_fold_into_one_receipt_a_fresh_verifier_checks	heavy	-	--nocapture
 solcons-data	path:consensus/helius	bin:helius	-	wire::tests::	light	-	-
 certcall-response	panzk-zkvm	lib	-	witnessed_response::	light	-	-

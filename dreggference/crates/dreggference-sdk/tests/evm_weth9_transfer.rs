@@ -28,7 +28,7 @@
 //! words; `Weth9Tx.fixTx_root` states what its accepted proof means. It and
 //! `weth9_transfer_state_access_with_keccak_calls` load the `SLCL` form, in which each Keccak
 //! permutation is a call of the Keccak coprocessor, and compute the witness by running the
-//! emitted definitions (`.run`).
+//! emitted definitions (`.run`). Many transfers as one circuit are `evm_erc20_batch_bench`'s.
 
 use std::time::Instant;
 
@@ -424,78 +424,6 @@ fn weth9_transfer_as_one_statement() {
         &words,
         &sec,
         28,
-    );
-}
-
-/// The eight transfers of half an ether that `evm_weth9_cycle` folds one per step
-/// (`weth9_tx_chain.in`), proved as one block statement
-/// (`Dreggference.Evm.Weth9BlockCircuit.blockCircuit`; `block_chain` states that an accepted proof
-/// is a chain of eight transfers from public digest 0 to public digest 1, each link
-/// `Weth9Tx.TxRoot` for its call words): each distinct balance's storage path is opened once and
-/// the account once, and the balances between transfers are witness words. Public words: the two
-/// state roots, the two holders' addresses, each transfer's value, amount and gas. The test checks
-/// those against the sequence, proves and verifies the block with its Keccak permutations as
-/// calls, and its merged form (`weth9_block_merged`, the certified tier), then proves the same
-/// eight transfers one by one under `weth9_tx` and prints all three; the
-/// cycle receipt of the same eight is `evm_weth9_cycle`'s `EVM_WETH9_CYCLE fixture` lines.
-#[test]
-fn weth9_block_of_eight_transfers_as_one_statement() {
-    use dsig_slab::slab_circuit::LoadedSlabCircuit;
-
-    // Read at run time: `emit-evm-weth9` writes these next to the other artifacts.
-    let artifact = |name: &str| {
-        let path = format!("{}/artifacts/evm/{name}", env!("CARGO_MANIFEST_DIR"));
-        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (run emit-evm-weth9)"))
-    };
-    let words = le_words(&artifact("weth9_block.pub"));
-    let sec = le_words(&artifact("weth9_block.sec"));
-    let chain = le_words(include_bytes!("../artifacts/evm/weth9_tx_chain.in"));
-    let n = 8;
-    assert_eq!(words.len(), 8 + 4 * 2 + 12 * n);
-    let per = chain.len() / n;
-    let tx = |k: usize| &chain[k * per..(k + 1) * per];
-    // The state roots are the sequence's first and last; the call words are each transfer's
-    // value, caller, amount and recipient (its public words 8-23) and its gas (24-27).
-    assert_eq!(words[0..4], tx(0)[0..4]);
-    assert_eq!(words[4..8], tx(n - 1)[4..8]);
-    for k in 0..n {
-        assert_eq!(words[8..12], tx(k)[12..16]);
-        assert_eq!(words[12..16], tx(k)[20..24]);
-        assert_eq!(words[16 + 12 * k..20 + 12 * k], tx(k)[8..12]);
-        assert_eq!(words[20 + 12 * k..24 + 12 * k], tx(k)[16..20]);
-        assert_eq!(words[24 + 12 * k..28 + 12 * k], tx(k)[24..28]);
-    }
-    let (block_bytes, block_prove, block_verify) = prove_calls(
-        "block_of_8_transfers",
-        &artifact("weth9_block.slcl"),
-        &artifact("weth9_block.run"),
-        &words,
-        &sec,
-        words.len(),
-    );
-    // The certified tier on the same instance: the block circuit with repeated computations held
-    // once (`Dsig.Compiler.SlabMerge.mergeCircuit`), its certificate checked by the emitter.
-    let (merged_bytes, merged_prove, merged_verify) = prove_calls(
-        "block_of_8_transfers_merged",
-        &artifact("weth9_block_merged.slcl"),
-        &artifact("weth9_block_merged.run"),
-        &words,
-        &sec,
-        words.len(),
-    );
-
-    let tx_slcl = include_bytes!("../artifacts/evm/weth9_tx.slcl");
-    let tx_run = include_bytes!("../artifacts/evm/weth9_tx.run");
-    let tx_npub = LoadedSlabCircuit::from_slcl_bytes(tx_slcl).expect("Lean-emitted SLCL loads").pub_io_len();
-    let (mut one_bytes, mut one_prove, mut one_verify) = (0, 0.0, 0.0);
-    for k in 0..n {
-        let (b, p, v) = prove_calls(&format!("chain_transfer_{k}"), tx_slcl, tx_run, tx(k), &tx(k)[tx_npub..], tx_npub);
-        one_bytes += b;
-        one_prove += p;
-        one_verify += v;
-    }
-    eprintln!(
-        "EVM_WETH9_BLOCK {n} transfers | one block statement: proof {block_bytes} B, prove {block_prove:.1} ms, verify {block_verify:.1} ms | merged: proof {merged_bytes} B, prove {merged_prove:.1} ms, verify {merged_verify:.1} ms | one statement per transfer: proofs {one_bytes} B, prove {one_prove:.1} ms, verify {one_verify:.1} ms"
     );
 }
 

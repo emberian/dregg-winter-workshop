@@ -3,7 +3,6 @@ import Dreggference.Evm.Weth9Prove
 import Dreggference.Evm.Weth9Trie
 import Dreggference.Evm.TrieCall
 import Dreggference.Evm.Weth9Tx
-import Dreggference.Evm.Weth9BlockCircuit
 import Dreggference.Finality.Trie
 import PanZk.Pool.PoolSpendSlabEmit
 import Lean.Data.Json
@@ -51,12 +50,7 @@ account's stub digests), the account under two full
 branches over deterministic stub digests (the fixture has no account proof). The same circuit at
 mainnet depth (`Weth9Tx.deepTx`) is measured.
 
-The eight transfers of `weth9_tx_chain.in` (below) as one circuit (`Weth9BlockCircuit.blockCircuit`, statement
-`Weth9BlockCircuit.block_chain`): `weth9_block.slcl` and `.run`, with `.pub` (the two state roots,
-the two holders' addresses, each transfer's value and amount) and `.sec` (in the order of
-`Weth9BlockCircuit`'s module doc); the emitter checks its state roots are the first and last of
-the eight transfers in sequence and prints its cost beside eight `fixTx`, and at mainnet depth
-beside eight `deepTx`.
+Many transfers as one circuit are `Weth9BatchEmit`'s.
 
 For the recursive cycle (`Weth9Cycle`): `weth9_tx_step.wprg`, the rows of `fixTx` with its input
 words declared and the state root out at word 4, and `weth9_tx_chain.in`, the input words of
@@ -312,13 +306,6 @@ def run (fixture outDir : String) (bigDir : Option String) : ExceptT String IO U
     (PanZk.Pool.PoolSpend.encodeSlabCircuitWprg ct txIn.length 4 4)
   IO.FS.writeBinFile s!"{outDir}/weth9_tx_chain.in" (bytesOf chain.flatten)
   IO.println s!"transaction step program: {txIn.length} input words, {chain.length} transfers in sequence"
-  -- The same eight transfers as one block circuit (`Weth9BlockCircuit.blockCircuit`,
-  -- `block_chain`): `weth9_block.{slcl,run,pub,sec}`, its state roots the chain's first and last.
-  let blockPub ← Weth9BlockCircuit.emitBlock outDir ctx input (List.replicate 8 half) t0
-    (balOf StateTrie.slotA) (balOf StateTrie.slotB)
-  unless blockPub.take 4 = (chain.headD []).take 4 ∧
-      (blockPub.drop 4).take 4 = (((chain.getLast?).getD []).drop 4).take 4 do
-    throw "the block's state roots are not the first and last of the transfers in sequence"
   -- The same at mainnet depth, into `bigDir` when given: both balances under six full branches
   -- of deterministic stub digests (`Weth9Trie.deepStorage`), the account under seven.
   if let some big := bigDir then

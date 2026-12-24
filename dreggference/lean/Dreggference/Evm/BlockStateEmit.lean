@@ -121,13 +121,20 @@ partial def foldStubs : Node → List Nat → List Nat
   | .ext p c, k => if p.isPrefixOf k then foldStubs c (k.drop p.length) else []
   | _, _ => []
 
-/-- The first write that meets a hole, with the trie it meets it in. -/
-def firstFail (t : Node) : List (List Nat × Option Raw) → Option (Node × List Nat)
-  | [] => none
-  | (k, o) :: ws =>
-    match setKey t k o with
-    | some t' => firstFail t' ws
-    | none => some (t, k)
+/-- The holes the writes need opened: each write that meets one is passed over, and what it would fold
+(`foldStubs` in the trie it meets) collected; `none` when every write goes through. A write passed over
+can hide a later fold, which the next opening finds. -/
+def failing (t : Node) (ws : List (List Nat × Option Raw)) : Option (List Nat) := Id.run do
+  let mut cur := t
+  let mut met := false
+  let mut holes : Array Nat := #[]
+  for (k, o) in ws do
+    match setKey cur k o with
+    | some t' => cur := t'
+    | none =>
+      met := true
+      holes := holes ++ (foldStubs cur k).toArray
+  return if met then some holes.toList else none
 
 /-- Open `T` at the keys (`keys`: each key's nibbles and leaf number, numbered below `base`) so
 that the writes `ws` (on the symbols) go through: every sibling a removal folds is opened too. -/
@@ -139,11 +146,12 @@ partial def openLoop (T : Node) (keys : List (List Nat × Nat)) (base : Nat) (ws
   let full : Array (List Nat) := (keys.map (·.1)).toArray ++ st.extras.map (·.1)
   let dm := depthMap (some t)
   let lf : Nat → Node := fun i => .leaf ((full.getD i []).drop (dm.getD i 0)) (beBytes (2 * i))
-  match firstFail (t.build symHole lf) ws with
+  match failing (t.build symHole lf) ws with
   | none => pure (t, st)
-  | some (cur, k) =>
-    let more := (foldStubs cur k).filterMap fun h => st.holePaths[h]?
-    if more.isEmpty || fuel == 0 then throw "a write meets a hole that is not a sibling a removal folds"
+  | some holes =>
+    let more := holes.filterMap fun h => st.holePaths[h]?
+    if more.isEmpty then throw "a write meets a hole that is not a sibling a removal folds"
+    if fuel == 0 then throw "the siblings removals fold are not all open after sixteen openings"
     else openLoop T keys base ws (forced ++ more) (fuel - 1)
 
 /-! ## Census -/
@@ -708,7 +716,7 @@ def receiveTimed (bytes : ByteArray) : IO (Option (BlockS × List Entry × Dsig.
     ((B.acct i).extra || (B.acct i).post.isSome))) toString
   let a4 ← timed "ok: the writes on symbols (SymOk)" (fun _ =>
     SymOk (B.tB.build symHole B.lfB) (B.tA.build symHole B.lfA) B.ws B.reads) toString
-  let a5 ← timed "ok: keys distinct" (fun _ => decide (B.touched.map fun i => keyNibsOf (B.acct i).key).Nodup) toString
+  let a5 ← timed "ok: keys distinct" (fun _ => keysDistinct (B.touched.map fun i => (B.acct i).key)) toString
   let a6 ← timed "ok: Entry.ok of every template" (fun _ => L.all Entry.ok) toString
   let ok := a1 && a2 && a3 && a4 && a5 && a6
   let circ ← timed "the circuit (stateOf B L)" (fun _ => stateOf B L) fun c =>
@@ -781,7 +789,7 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   let kind : Tmpl → String
     | .br _ => "branch" | .ext _ => "extension" | .aleaf .. => "account leaf"
     | .sleaf .. | .sleafS _ => "storage leaf" | .akey => "address key" | .skey => "slot key"
-    | .lit _ => "constant digest"
+    | .lit _ => "constant digest" | .mapkey _ => "mapping slot" | .raw _ => "words"
   let calls (e : Entry) : Nat := (e.c.calls.map fun b => b.instances).sum
   let terms (e : Entry) : Nat := (e.c.base.andRows.map Dsig.Cost.Circuit.rowTerms).sum
   let range (xs : List Nat) : String :=
@@ -849,11 +857,3 @@ def receiveFile (path : String) : IO UInt32 := do
   return 0
 
 end Dreggference.Evm.BlockStateEmit
-
-def main (args : List String) : IO UInt32 := do
-  match args with
-  | ["--receive", path] => Dreggference.Evm.BlockStateEmit.receiveFile path
-  | [dir] => Dreggference.Evm.BlockStateEmit.run dir none none
-  | [dir, out] => Dreggference.Evm.BlockStateEmit.run dir (some out) none
-  | [dir, out, k] => Dreggference.Evm.BlockStateEmit.run dir (some out) (some k.toNat!)
-  | _ => IO.eprintln "usage: emit-evm-block-state <recording dir> [<outDir> [<accounts>]] | --receive <block_state.key>"; return 2

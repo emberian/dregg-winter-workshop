@@ -47,6 +47,12 @@ root = "Dreggference.ObliviousNamingEmitMain"
 name = "emit-evm-weth9"
 root = "Dreggference.Evm.Weth9Emit"
 
+# A batch of WETH9 transfers as one circuit between two state roots, with its witness
+# (Weth9BatchEmit.lean): `emit-evm-weth9-batch <outDir> <name> <transfers> <holders> <population>`.
+[[lean_exe]]
+name = "emit-evm-weth9-batch"
+root = "Dreggference.Evm.Weth9BatchMain"
+
 # A recorded mainnet block (consensus/ethcap/mainnet/<N>) re-executed by Jaune, against its receipts.
 [[lean_exe]]
 name = "evm-block-replay"
@@ -197,7 +203,7 @@ root = "Dreggference.Evm.BlockAccessMain"
 # Jaune's replay, BlockS.ok evaluated, the roots it computes checked against headers N-1 and N.
 [[lean_exe]]
 name = "emit-evm-block-state"
-root = "Dreggference.Evm.BlockStateEmit"
+root = "Dreggference.Evm.BlockStateMain"
 
 # One lifted path of a recorded block as a word circuit (`lowerPath (specOf cs t)`): its cost, and
 # its emitted circuit, public words and witness, checked against the circuit's rows.

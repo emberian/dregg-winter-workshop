@@ -16,10 +16,9 @@ as there are shapes in use, a receipt names the shape and the key's digest, and 
 adds an entry.
 
 `chain_of_tx` and `Chain.append`: one transfer's statement is a `Weth9Block.Chain` of one link,
-and chains whose roots meet are one chain. So proofs under a block key
-(`Weth9BlockCircuit.block_chain`) and proofs under single-transfer keys of any shapes are links
-of the same chain: a sequence may mix them freely, and what a receiver learns of the two end
-roots does not depend on how the transfers were grouped.
+and chains whose roots meet are one chain, so proofs under single-transfer keys of any shapes are
+links of the same chain. (Many transfers under one key, whatever their balances, are
+`Weth9BlockCircuit.batch_sound`.)
 
 `transfer_called`: a `transfer` proved separately, as the callee of a call some other proof
 named by a record of the callee's shape and its 28 public words (state root before and after,

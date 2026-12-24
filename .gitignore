@@ -499,12 +499,11 @@ dreggference/web/public/*.wasm
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_account_deep.sec
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_account_deep.slcl
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_account_deep.wprg
-/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_block_merged.run
-/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_block_merged.slcl
-/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_block.pub
-/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_block.run
-/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_block.sec
-/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_block.slcl
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_batch24.key
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_batch24.posted
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_batch24.pub
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_batch24.slcl
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_batch24.wit
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_storage_a.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_storage_a.run
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_storage_a.sec

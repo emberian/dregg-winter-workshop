@@ -9,7 +9,7 @@ via_ir = true
 evm_version = "cancun"
 # The contracts under test are the Lean-emitted runtime bytecode in artifacts/*.bin
 # (`lake exe emit-dreggfi-evm`), loaded with vm.readFileBinary + vm.etch.
-fs_permissions = [{ access = "read", path = "./artifacts" }, { access = "read", path = "./test/fixtures" }]
+fs_permissions = [{ access = "read", path = "./artifacts" }, { access = "read", path = "./test/fixtures" }, { access = "read", path = "../crates/dreggference-sdk/artifacts/evm" }]
 gas_reports = ["*"]
 # One post-quantum slab verification of a depth-12 JoinSplit is above 1e9 gas (the default test
 # limit, 2^30): far above any L1 transaction, so the benches run with 2^33 to measure it at all.

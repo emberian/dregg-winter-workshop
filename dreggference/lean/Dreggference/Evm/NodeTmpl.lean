@@ -21,7 +21,8 @@ slot words.
   `l` hex-prefix bytes), `aleaf l cn cb` (an account leaf; `cn`, `cb` its nonce's and balance's
   RLP shapes), `sleaf l L` (a storage leaf of an `L`-byte word at least 128), `sleafS l` (a storage
   leaf of a word below 128, whose value item is its one byte), `akey` and `skey` (an address's
-  and a slot's key), `lit bs` (Keccak-256 of constant bytes).
+  and a slot's key), `lit bs` (Keccak-256 of constant bytes), `mapkey p` (a mapping's slot for a key
+  word), `raw n` (Keccak-256 of `n` words' bytes).
 * `Tmpl.Fact t v d`: what the template's rows say of its ports under the words `v`, its digest
   words `d`; `Tmpl.circ_fact`: every witness of `t.circ` gives `t.Fact` at `t.out`. For a branch it
   is `OT`'s one-level step: for any children whose references the ports hold, `d` is the digest of
@@ -101,6 +102,11 @@ inductive Tmpl where
   | skey
   /-- Keccak-256 of the constant bytes `bs` (the empty string's and the empty trie's digests). -/
   | lit (bs : Raw)
+  /-- A mapping's slot: Keccak-256 of the key word's 32 big-endian bytes and the 32 bytes of the
+  mapping's own slot `p`. -/
+  | mapkey (p : Nat)
+  /-- Keccak-256 of the bytes of `n` words, eight little-endian bytes each. -/
+  | raw (n : Nat)
   deriving DecidableEq, Repr, Inhabited, Hashable
 
 /-- The number of input words, which come first. -/
@@ -113,6 +119,14 @@ def Tmpl.nIn : Tmpl → Nat
   | .akey => 4
   | .skey => 4
   | .lit _ => 0
+  | .mapkey _ => 4
+  | .raw n => n
+
+/-- A mapping's slot words: Keccak-256 of the key word `x` and the constant `p`. -/
+def mapKeyT (x : List WWord) (p : Nat) : SlabM (WVec 4) := do
+  let m ← Sym.wordMsgW (linsOf x)
+  let gs := [Seg.r (m.map (·.idx)) 0 32, .c (Nat.toU256 p).toBytes]
+  keccakLayW (segsLen gs) (segLay 0 gs)
 
 /-- The template's rows over its input words: the gadget its node runs. -/
 def Tmpl.body : Tmpl → SlabM (WVec 4)
@@ -129,6 +143,8 @@ def Tmpl.body : Tmpl → SlabM (WVec 4)
   | .akey => addrKeyT (ww4 0)
   | .skey => slotKeyT (ww4 0)
   | .lit bs => keccakLayW (segsLen [.c bs]) (segLay 0 [.c bs])
+  | .mapkey p => mapKeyT (ww4 0) p
+  | .raw n => keccakLayW (segsLen [.r (List.range n) 0 (8 * n)]) (segLay 0 [.r (List.range n) 0 (8 * n)])
 
 def Tmpl.prog (t : Tmpl) : SlabM (WVec 4) := do
   let _ ← allocPrivVec t.nIn
@@ -150,6 +166,8 @@ def Tmpl.ok : Tmpl → Bool
   | .akey => true
   | .skey => true
   | .lit _ => true
+  | .mapkey _ => true
+  | .raw _ => true
 
 /-- What a template's rows say of its ports under the words `w`, its digest words `d`. -/
 def Tmpl.Fact (t : Tmpl) (w : Nat → BitVec 64) (d : WVec 4) : Prop :=
@@ -167,6 +185,36 @@ def Tmpl.Fact (t : Tmpl) (w : Nat → BitVec 64) (d : WVec 4) : Prop :=
       addrKey (addrOf w (ww4 0)) = keyNibs (wordBytes w d.indices)
   | .skey => slotKey (slotOf w (ww4 0)).toNat = keyNibs (wordBytes w d.indices)
   | .lit bs => wordBytes w d.indices = kec bs
+  | .mapkey p => wordBytes w d.indices = kec ((slotOf w (ww4 0)).toBytes ++ (Nat.toU256 p).toBytes)
+  | .raw n => wordBytes w d.indices = kec (wordBytes w (List.range n))
+
+theorem mapKeyT_sound (w : Nat → BitVec 64) (x : List WWord) (p : Nat) (hx : x.length = 4) :
+    SlabSound w (mapKeyT x p) (fun d =>
+      wordBytes w d.indices = kec ((slotOf w x).toBytes ++ (Nat.toU256 p).toBytes)) := by
+  unfold mapKeyT
+  apply (wordMsg_bytes w _ (by simp [linsOf, hx])).step; intro m ⟨hm, hmx⟩
+  have hml : (m.map (·.idx)).length = 4 := by simp [hm]
+  have hok : segsOk w 0 [.r (m.map (·.idx)) 0 32, .c (Nat.toU256 p).toBytes] := by
+    refine ⟨⟨Nat.le_refl _, by rw [hml], fun j hj => ?_⟩, trivial, trivial⟩
+    rcases hj with hj | hj
+    · omega
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [wordBytes_length, hml]; omega)]; rfl
+  refine (keccakLayW_bytes w _ hok).weaken fun d hd => ?_
+  simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.drop_zero, List.append_nil, hmx] at hd
+  rw [List.take_of_length_le (by simp [Jaune.U256.length_toBytes])] at hd
+  exact hd
+
+theorem raw_sound (w : Nat → BitVec 64) (n : Nat) :
+    SlabSound w (Tmpl.raw n).body ((Tmpl.raw n).Fact w) := by
+  have hok : segsOk w 0 [.r (List.range n) 0 (8 * n)] := by
+    refine ⟨⟨Nat.le_refl _, by simp, fun j hj => ?_⟩, trivial⟩
+    rcases hj with hj | hj
+    · omega
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [wordBytes_length]; simp; omega)]; rfl
+  refine (keccakLayW_bytes w _ hok).weaken fun d hd => ?_
+  simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.drop_zero, List.append_nil] at hd
+  rw [List.take_of_length_le (by rw [wordBytes_length]; simp)] at hd
+  exact hd
 
 theorem br_sound (w : Nat → BitVec 64) (js : List Nat) (h32 : 32 ≤ segsLen (brSegsO (js.map (·, z4)))) :
     SlabSound w (Tmpl.br js).body ((Tmpl.br js).Fact w) := by
@@ -240,6 +288,8 @@ theorem Tmpl.body_sound (w : Nat → BitVec 64) (t : Tmpl) (ht : t.ok = true) : 
     refine (keccakLayW_bytes w [.c bs] ⟨trivial, trivial⟩).weaken fun out h => ?_
     show wordBytes w out.indices = kec bs
     simpa only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil] using h
+  | mapkey p => exact mapKeyT_sound w _ p rfl
+  | raw n => exact raw_sound w n
 
 theorem Tmpl.body_noPub (t : Tmpl) : Sym.NoPub t.body := by
   cases t with
@@ -251,6 +301,8 @@ theorem Tmpl.body_noPub (t : Tmpl) : Sym.NoPub t.body := by
   | akey => exact addrKeyT_noPub _
   | skey => exact slotKeyT_noPub _
   | lit _ => exact Sym.NoPub.of (keccakLayW_pubIoRev _ _)
+  | mapkey _ => exact Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ => Sym.NoPub.of (keccakLayW_pubIoRev _ _)
+  | raw _ => exact Sym.NoPub.of (keccakLayW_pubIoRev _ _)
 
 theorem Tmpl.prog_noPub (t : Tmpl) : Sym.NoPub t.prog :=
   Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => t.body_noPub
@@ -366,6 +418,20 @@ theorem Tmpl.fact_congr (t : Tmpl) {w w' : Nat → BitVec 64} {d d' : WVec 4}
     intro h
     show wordBytes w' d'.indices = kec bs
     rw [← hD]; exact h
+  | mapkey p =>
+    intro h
+    have hs : BlockLeaf.slotOf w' (ww4 0) = BlockLeaf.slotOf w (ww4 0) := by
+      unfold BlockLeaf.slotOf linsOf
+      rw [List.map_map, List.map_map]
+      simp only [Function.comp_def, WWord.eval_lin]
+      congr 1
+      exact List.map_congr_left fun x hx => (hp x.idx (by have := mem_ww4 hx; simp [Tmpl.nIn]; omega)).symm
+    show wordBytes w' d'.indices = kec ((BlockLeaf.slotOf w' (ww4 0)).toBytes ++ _)
+    rw [hs, ← hD]; exact h
+  | raw n =>
+    intro h
+    show wordBytes w' d'.indices = kec (wordBytes w' (List.range n))
+    rw [← hD, hW _ (hr n (Nat.le_refl _))]; exact h
 
 /-! ## A template with its permutations as calls, built directly
 
@@ -415,6 +481,11 @@ def Tmpl.pre : Tmpl → SlabM (Nat × Lay)
     let gs := [Seg.r (m.map (·.idx)) 0 32]
     pure (segsLen gs, segLay 0 gs)
   | .lit bs => pure (segsLen [.c bs], segLay 0 [.c bs])
+  | .mapkey p => do
+    let m ← Sym.wordMsgW (linsOf (ww4 0))
+    let gs := [Seg.r (m.map (·.idx)) 0 32, .c (Nat.toU256 p).toBytes]
+    pure (segsLen gs, segLay 0 gs)
+  | .raw n => pure (segsLen [.r (List.range n) 0 (8 * n)], segLay 0 [.r (List.range n) 0 (8 * n)])
 
 theorem Tmpl.body_pre (t : Tmpl) : t.body = t.pre >>= fun p => keccakLayW p.1 p.2 := by
   cases t <;> rfl
@@ -1073,6 +1144,50 @@ theorem litUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w 
     have hf : wordBytes (lv w o) d.indices = kec bs := lane_fact hL he
     refine SlabSound.pure w _ ?_
     rw [shV_indices, ← wordBytes_lv]; exact hf
+
+/-- **A mapping's slot, by its template**: lane `r` of `.mapkey p`, its key word tied to the limbs
+`x`; its digest words hold Keccak-256 of the key word and `p`. -/
+def mapUse (L : List Entry) (r p : Nat) (x : List SlabLin) : SlabM (WVec 4) :=
+  match lane L (.mapkey p) r with
+  | none => do noLane; pure (wv4 0)
+  | some (o, d) => do
+    TxWords.eqW (linsOf (laneWs o 0 4)) x
+    pure (shV o d)
+
+theorem mapUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r p : Nat) (x : List SlabLin)
+    (hx : x.length = 4) :
+    SlabSound w (mapUse L r p x) (fun d =>
+      wordBytes w d.indices = kec ((u256Of (x.map (·.eval w))).toBytes ++ (Nat.toU256 p).toBytes)) := by
+  unfold mapUse
+  split
+  · exact (noLane_sound w).step fun _ h => h.elim
+  · next o d he =>
+    have hf : wordBytes (lv w o) d.indices = _ := lane_fact hL he
+    refine (emitRows_sound w _).step fun _ h1 => SlabSound.pure w _ ?_
+    have hv := TxWords.eqRowsLin_vals w (linsOf (laneWs o 0 4)) x (by simp [linsOf, laneWs, hx]) h1
+    have hso : slotOf (lv w o) (ww4 0) = u256Of (x.map (·.eval w)) := by
+      rw [← hv]
+      unfold slotOf linsOf
+      rw [List.map_map, List.map_map]
+      simp only [Function.comp_def, WWord.eval_lin]
+      rw [ww4_vals]
+    rw [shV_indices, ← wordBytes_lv, hf, hso]
+
+/-- **The bytes of `n` words hashed, by their template**: the digest words of lane `r` of `.raw n`
+hold Keccak-256 of the lane's first `n` words. -/
+theorem raw_lane {w : Nat → BitVec 64} {L : List Entry} (hL : LanesHold w L) {r n o : Nat} {d : WVec 4}
+    (h : lane L (.raw n) r = some (o, d)) :
+    wordBytes w (shV o d).indices = kec ((List.range n).flatMap fun j => le8 (w (o + j))) := by
+  have hf : wordBytes (lv w o) d.indices = kec (wordBytes (lv w o) (List.range n)) := lane_fact hL h
+  rw [shV_indices, ← wordBytes_lv, hf]
+  unfold wordBytes
+  rw [List.flatMap_map]
+  rfl
+
+theorem mapUse_noPub (L : List Entry) (r p : Nat) (x : List SlabLin) : Sym.NoPub (mapUse L r p x) := by
+  unfold mapUse; split <;> exact Sym.NoPub.of fun _ => rfl
+
+#assert_std_axioms mapUse_sound
 
 #assert_std_axioms brUse_sound extUse_sound aleafUse_sound sleafUse_sound akeyUse_sound skeyUse_sound litUse_sound
 

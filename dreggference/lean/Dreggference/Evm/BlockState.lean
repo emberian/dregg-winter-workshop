@@ -151,7 +151,7 @@ def BlockS.okWith (B : BlockS) (L : List Entry) : Bool :=
   treeOk (some B.tB) (fun i => decide (i < B.accts.length) && ((B.acct i).extra || (B.acct i).pre.isSome)) &&
   treeOk (some B.tA) (fun i => decide (i < B.accts.length) && ((B.acct i).extra || (B.acct i).post.isSome)) &&
   SymOk (B.tB.build symHole B.lfB) (B.tA.build symHole B.lfA) B.ws B.reads &&
-  (B.touched.map fun i => keyNibsOf (B.acct i).key).Nodup &&
+  keysDistinct (B.touched.map fun i => (B.acct i).key) &&
   L.all Entry.ok
 
 /-- What the shape promises. -/
@@ -484,7 +484,9 @@ theorem flatMap_congr' {α β : Type} : ∀ {l : List α} {f g : α → List β}
 theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) (L : List Entry) (hL : LanesHold w L)
     (pub : WVec 8) : SlabSound w (stateBody B L pub) (fun _ => StateOk B w (pub.words.map (·.val w))) := by
   simp only [BlockS.ok, BlockS.okWith, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq] at hB
-  obtain ⟨⟨⟨⟨⟨hacc, htB⟩, htA⟩, hsym⟩, hnd⟩, _⟩ := hB
+  obtain ⟨⟨⟨⟨⟨hacc, htB⟩, htA⟩, hsym⟩, hnd0⟩, _⟩ := hB
+  have hnd : (B.touched.map fun i => keyNibsOf (B.acct i).key).Nodup := by
+    simpa [List.map_map, Function.comp_def] using keysDistinct_nodup hnd0
   obtain ⟨hnB, hhB, hbB⟩ := treeOk_some htB
   obtain ⟨hnA, hhA, hbA⟩ := treeOk_some htA
   unfold stateBody

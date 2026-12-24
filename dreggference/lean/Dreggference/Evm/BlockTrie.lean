@@ -25,7 +25,8 @@ word. `Closed P P' L`: each opened storage trie after is its slot writes on the 
 account left empty has the empty storage root after, and `P'` is `P` with every touched
 account's leaf after written (removed when empty).
 
-`block_root`: for every parent state held by a trie with root `r0`, statements for every
+`state_after`: a state whose view is the parent's with the log's `after` entries is held by a trie
+with root `rootOf P'`, and by no trie with another root. `block_root`: for every parent state held by a trie with root `r0`, statements for every
 operation of the block body that fit the log, with `after` the log's last entries: `Block.runBody`
 succeeds and the state after it is held by a trie whose root is `rootOf P'`, and every trie
 holding it has that root; or Keccak-256 has a collision.
@@ -545,45 +546,26 @@ theorem before_agrees {r0 : Raw} {P : Node} {L : List AcctLog} (ho : Opened r0 P
 
 /-! ## The block -/
 
-/-- **A block between two state roots, every touched key opened once.** Let a block's
-transactions decode to `txs`, and let `ss` be statements for every operation of its body that fit
-the log from its `before` entries (`hfit`, `hP0`), whose `after` entries are the log's last
-entries (`hlast`). Let `P` be the openings of the touched accounts and slots under `r0`
-(`Opened`), and `P'` the writes after (`Closed`). Then for every parent whose state is held by a
-trie with root `r0`, either two distinct byte strings have one Keccak-256 digest, or
-`Block.runBody` succeeds, a trie with root `rootOf P'` holds the state after it, and every trie
-holding that state has root `rootOf P'`.
+/-- The opened state trie refines every trie with its root holding a state, unless Keccak-256 has a
+collision. -/
+theorem opened_refines {L : List AcctLog} {r0 : Raw} {P : Node} (ho : Opened r0 P L) {T0 : Node} {st : State}
+    (hT0 : Holds T0 st) (hr0 : rootOf T0 = r0) (hc : ¬ Collision) : Refines P T0 := by
+  rcases refines_of_root ho.wf (canonRoot_wf hT0.1 (by decide) (holds_vals hT0)) ho.open_
+    (ho.root.trans hr0.symm) with h | h
+  · exact h
+  · exact absurd h hc
 
-Who discharges the hypotheses: `hdec` is Jaune's decoding of the block; `ss`, `hfit`, `hP0` and
-`hlast` are the block statement's operations and their consistency (`BlockLog`); `ho` and `hcl`
-are what the block's state-access circuit checks (each node of `P` and of each storage trie
-hashed once, before and after); `hT0` and `hr0` are the chain's state at the parent's root. -/
-theorem block_root {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
-    (hdec : blk.transactions.mapM (decodeTransaction (initBlockContext fork parent blk.header).rules) = .ok txs)
-    (ss : Stmts X (initBlockContext fork parent blk.header)
-      (Body.operations (initBlockContext fork parent blk.header) txs blk.ommers blk.withdrawals))
-    (P0 : BlockOutput → Prop) (L : List AcctLog) (hfit : ss.Fits (before L) P0) (hP0 : P0 BlockOutput.init)
-    (hlast : ∀ k, look (before L ++ ss.writes) k = look (after L) k)
-    {r0 : Raw} {P P' : Node} (ho : Opened r0 P L) (hcl : Closed P P' L)
-    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = r0)
-    (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
-    (hI : StateInv.StateOk X parent.state) :
-    Collision ∨ ∃ q T', Block.runBody fork parent blk = .ok q ∧ Holds T' q.state ∧ rootOf T' = rootOf P' ∧
-      ∀ U, Holds U q.state → rootOf U = rootOf P' := by
-  by_cases hc : Collision
-  · exact .inl hc
-  right
-  have hT0v := holds_vals hT0
-  have href : Refines P T0 := by
-    rcases refines_of_root ho.wf (canonRoot_wf hT0.1 (by decide) hT0v) ho.open_ (ho.root.trans hr0.symm) with
-      h | h
-    · exact h
-    · exact absurd h hc
-  have hbef := before_agrees ho hT0 href hc
-  obtain ⟨q, hq, hv⟩ := runBody_view hdec ss (before L) P0 hfit hP0 hbef hc hR hI
-  rw [upd_after hbef hlast] at hv
-  have hva : ∀ a, view q.state (.acct a) = upd (view parent.state) (after L) (.acct a) := fun a => congrFun hv _
-  have hvs : ∀ a x, view q.state (.slot a x) = upd (view parent.state) (after L) (.slot a x) :=
+/-- **The state after, from the openings.** Let `P` be the openings of the touched accounts and
+slots under `r0` (`Opened`), `P'` the writes after (`Closed`), and `st` a state held by a trie with
+root `r0`. A state `st'` whose view is that of `st` with the log's `after` entries is held by a trie
+whose root is `rootOf P'`, and every trie holding it has that root; or Keccak-256 has a collision. -/
+theorem state_after {L : List AcctLog} {r0 : Raw} {P P' : Node} (ho : Opened r0 P L) (hcl : Closed P P' L)
+    {T0 : Node} {st st' : State} (hT0 : Holds T0 st) (hr0 : rootOf T0 = r0) (hc : ¬ Collision)
+    (hv : view st' = upd (view st) (after L)) :
+    ∃ T', Holds T' st' ∧ rootOf T' = rootOf P' ∧ ∀ U, Holds U st' → rootOf U = rootOf P' := by
+  have href := opened_refines ho hT0 hr0 hc
+  have hva : ∀ a, view st' (.acct a) = upd (view st) (after L) (.acct a) := fun a => congrFun hv _
+  have hvs : ∀ a x, view st' (.slot a x) = upd (view st) (after L) (.slot a x) :=
     fun a x => congrFun hv _
   -- the state trie after
   have hwk : ∀ w ∈ writesOf L, w.1.length = 64 ∧ Nibs w.1 := fun w hw => by
@@ -595,16 +577,16 @@ theorem block_root {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List
   have hcan : CanonRoot 64 T' := setAll_canonRoot _ hT0.1 hwk hT'
   -- the accounts outside the log
   have hout : ∀ a, (∀ A ∈ L, A.addr ≠ a) →
-      acctW (q.state.get a) = acctW (parent.state.get a) ∧
-      (∀ x, ((q.state.get a).storage.get x).toNat = ((parent.state.get a).storage.get x).toNat) ∧
+      acctW (st'.get a) = acctW (st.get a) ∧
+      (∀ x, ((st'.get a).storage.get x).toNat = ((st.get a).storage.get x).toNat) ∧
       T'.get (addrKey a) = T0.get (addrKey a) := fun a ha => by
     refine ⟨?_, fun x => ?_, ?_⟩
     · have := hva a; simpa [upd, look_after_out (k := .acct a) ha, view] using this
     · have := hvs a x; simpa [upd, look_after_out (k := .slot a x) ha, view] using this
     · rw [hget _ (addrKey_shape a).1, readW, lastW_writes_out fun A hA e => ha A hA (addrKey_inj e hc)]
   -- the accounts in the log
-  have hin : ∀ A ∈ L, acctW (q.state.get A.addr) = A.post ∧
-      ∃ S', StorageTrie S' (q.state.get A.addr).storage ∧ rootOf S' = A.rootAfter ∧
+  have hin : ∀ A ∈ L, acctW (st'.get A.addr) = A.post ∧
+      ∃ S', StorageTrie S' (st'.get A.addr).storage ∧ rootOf S' = A.rootAfter ∧
       T'.get (addrKey A.addr) = some (leafAfter A.post A.rootAfter) := fun A hA => by
     have hacct := hva A.addr
     rw [upd, look_after_mem ho.addrs hA (.acct A.addr) rfl, look_after_acct] at hacct
@@ -658,7 +640,7 @@ theorem block_root {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List
         exact hS.2.2 k hk hnk
       · rw [← refines_root hrS' (setAll_not_stub _ hso.2.1 hscl)]
         simp [AcctLog.rootAfter, hs]
-  have hH : Holds T' q.state := by
+  have hH : Holds T' st' := by
     refine ⟨hcan, fun a he => ?_, fun a hne => ?_, fun k hk hnk => ?_⟩
     · by_cases hA : ∃ A ∈ L, A.addr = a
       · obtain ⟨A, hA, rfl⟩ := hA
@@ -681,12 +663,48 @@ theorem block_root {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List
         rw [← hw]; rfl
       · have ha : ∀ A ∈ L, A.addr ≠ a := fun A hA' e => hA ⟨A, hA', e⟩
         obtain ⟨hw, hs, hg⟩ := hout a ha
-        have hne0 : ¬ (parent.state.get a).isEmpty := fun h => hne ((isEmpty_congr hw hc).mpr h)
+        have hne0 : ¬ (st.get a).isEmpty := fun h => hne ((isEmpty_congr hw hc).mpr h)
         obtain ⟨v, hv, hav⟩ := hT0.2.2.1 a hne0
         exact ⟨v, by rw [hg, hv], acctHeld_congr hw.symm (fun x => (hs x).symm) hav⟩
     · rw [hget k hk, readW, lastW_writes_out fun A _ e => hnk A.addr e]
       exact hT0.2.2.2 k hk hnk
-  exact ⟨q, T', hq, hH, hroot.symm, fun U hU => by rw [holds_unique hU hH, ← hroot]⟩
+  exact ⟨T', hH, hroot.symm, fun U hU => by rw [holds_unique hU hH, ← hroot]⟩
+
+#assert_std_axioms state_after
+
+/-- **A block between two state roots, every touched key opened once.** Let a block's
+transactions decode to `txs`, and let `ss` be statements for every operation of its body that fit
+the log from its `before` entries (`hfit`, `hP0`), whose `after` entries are the log's last
+entries (`hlast`). Let `P` be the openings of the touched accounts and slots under `r0`
+(`Opened`), and `P'` the writes after (`Closed`). Then for every parent whose state is held by a
+trie with root `r0`, either two distinct byte strings have one Keccak-256 digest, or
+`Block.runBody` succeeds, a trie with root `rootOf P'` holds the state after it, and every trie
+holding that state has root `rootOf P'`.
+
+Who discharges the hypotheses: `hdec` is Jaune's decoding of the block; `ss`, `hfit`, `hP0` and
+`hlast` are the block statement's operations and their consistency (`BlockLog`); `ho` and `hcl`
+are what the block's state-access circuit checks (each node of `P` and of each storage trie
+hashed once, before and after); `hT0` and `hr0` are the chain's state at the parent's root. -/
+theorem block_root {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
+    (hdec : blk.transactions.mapM (decodeTransaction (initBlockContext fork parent blk.header).rules) = .ok txs)
+    (ss : Stmts X (initBlockContext fork parent blk.header)
+      (Body.operations (initBlockContext fork parent blk.header) txs blk.ommers blk.withdrawals))
+    (P0 : BlockOutput → Prop) (L : List AcctLog) (hfit : ss.Fits (before L) P0) (hP0 : P0 BlockOutput.init)
+    (hlast : ∀ k, look (before L ++ ss.writes) k = look (after L) k)
+    {r0 : Raw} {P P' : Node} (ho : Opened r0 P L) (hcl : Closed P P' L)
+    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = r0)
+    (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
+    (hI : StateInv.StateOk X parent.state) :
+    Collision ∨ ∃ q T', Block.runBody fork parent blk = .ok q ∧ Holds T' q.state ∧ rootOf T' = rootOf P' ∧
+      ∀ U, Holds U q.state → rootOf U = rootOf P' := by
+  by_cases hc : Collision
+  · exact .inl hc
+  right
+  have hbef := before_agrees ho hT0 (opened_refines ho hT0 hr0 hc) hc
+  obtain ⟨q, hq, hv⟩ := runBody_view hdec ss (before L) P0 hfit hP0 hbef hc hR hI
+  rw [upd_after hbef hlast] at hv
+  obtain ⟨T', hH, hroot, hU⟩ := state_after ho hcl hT0 hr0 hc hv
+  exact ⟨q, T', hq, hH, hroot, hU⟩
 
 #assert_std_axioms block_root
 

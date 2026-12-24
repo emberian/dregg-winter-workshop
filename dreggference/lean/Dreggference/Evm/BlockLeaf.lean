@@ -137,6 +137,56 @@ theorem eqConstRows_vals (w : Nat → BitVec 64) (xs : List WWord) (cs : List (B
   have := eqRowsLin_vals w (linsOf xs) (cs.map SlabLin.const) (by simp [linsOf, hl]) h
   simpa [linsOf, List.map_map, Function.comp_def, eval_const] using this
 
+/-! ## Distinct keys
+
+A shape names its touched keys as constants, and whoever checks the shape finds them distinct by
+sorting them and comparing neighbours: `n - 1` comparisons of 256-bit numbers after the sort, where
+comparing every pair makes `n (n - 1) / 2`. -/
+
+/-- Every element is below the next. -/
+def chainLt : List Nat → Bool
+  | a :: b :: rest => decide (a < b) && chainLt (b :: rest)
+  | _ => true
+
+/-- **A strictly increasing chain has no two equal elements**: comparing neighbours is comparing all
+pairs. -/
+theorem sorted_lt_implies_pairwise_ne : ∀ {l : List Nat}, chainLt l = true → l.Pairwise (· ≠ ·) := by
+  have lt : ∀ {l : List Nat}, chainLt l = true → l.Pairwise (· < ·) := by
+    intro l
+    induction l with
+    | nil => intro _; exact List.Pairwise.nil
+    | cons a l ih =>
+      cases l with
+      | nil => intro _; exact List.pairwise_singleton _ _
+      | cons b r =>
+        intro h
+        simp only [chainLt, Bool.and_eq_true, decide_eq_true_eq] at h
+        have hr := ih h.2
+        refine List.pairwise_cons.2 ⟨fun c hc => ?_, hr⟩
+        rcases List.mem_cons.1 hc with rfl | hc
+        · exact h.1
+        · exact Nat.lt_trans h.1 ((List.pairwise_cons.1 hr).1 c hc)
+  intro l h
+  exact (lt h).imp fun h => Nat.ne_of_lt h
+
+/-- The keys are pairwise different, found by sorting them. -/
+def keysDistinct (ks : List (List (BitVec 64))) : Bool := chainLt ((ks.map Sym.natLE).mergeSort)
+
+theorem keysDistinct_nodup {ks : List (List (BitVec 64))} (h : keysDistinct ks = true) :
+    (ks.map keyNibsOf).Nodup := by
+  have h1 : (ks.map Sym.natLE).Nodup :=
+    (List.mergeSort_perm (ks.map Sym.natLE) _).nodup_iff.1 (sorted_lt_implies_pairwise_ne h)
+  have h2 : ks.Pairwise fun a b => Sym.natLE a ≠ Sym.natLE b := List.pairwise_map.1 h1
+  refine List.pairwise_map.2 (h2.imp fun {a b} hab he => hab ?_)
+  have hb : a.flatMap le8 = b.flatMap le8 := keyNibs_inj he
+  have hl : a.length = b.length := by
+    have := congrArg List.length hb
+    rw [flatMap_le8_length, flatMap_le8_length] at this
+    omega
+  rw [flatMap_le8_inj hl hb]
+
+#assert_std_axioms sorted_lt_implies_pairwise_ne keysDistinct_nodup
+
 /-! ## A storage leaf -/
 
 /-- A storage leaf holding the nonzero word `v` of `L` minimal bytes, its path's `l` hex-prefix
