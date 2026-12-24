@@ -106,19 +106,22 @@ A red on `main` is fixed forward by whoever can.
   seconds and memory. Read it; do not wait on it. When a crate's library does not compile, the batch takes
   the files its errors name (then the crate's directory) from the last commit in which it did, and the
   verdict names each substitution.
-* **Does my change check against main?** `scripts/check.py`, from the Mac, any number of lanes at once, no lock and no
-  tree of your own:
+* **Does my change check against main?** Trace it through its callers first, write the whole step, then ask once,
+  from the Mac:
 
       scripts/check.py lean <file.lean>... [--with <other file you changed>]...
       scripts/check.py cargo <crate> --with <file or directory you changed>...
       scripts/check.py test <crate> [lib|test:<name>|bin:<name>] <filters...> --with <path>... [-- --nocapture]
       scripts/check.py run '<command>' --with <path>...
 
-  Your files are laid over a warm tree of `origin/main` on hbox in a private copy-on-write view, with a memory cap and
-  a time limit; the last line names the verdict and the commit it was against, and `--help` has the rest (`--as` for
-  your version of a file that also holds another lane's edits, `--patch`, `--at <rev>`, `--mem`). Main may itself be
-  red in a crate you need: the answer says so and names the last commit that was not. An artifact you emitted is a
-  path like any other (`--with`); the view has the integrator's last ones, and asks this checkout for one it lacks.
+  It is one desk for all lanes. What the integration cycle has already built or run on this code is answered from
+  that, a question about main itself from the next build or by the integrator on forge, a question somebody else is
+  asking from their run; the rest runs in turn on hbox, over a warm tree of `origin/main` in a view of its own, short
+  ones first. You get a ticket, your place and an estimate; `--later` returns at once and answers on the bus. The last
+  line names the verdict and the commit. **Every log is kept: `scripts/check.py show <ticket>`; do not run again to
+  read again.** A lane that asks the same thing over and over goes last. `--help` has the rest (`--as` for your
+  version of a file that also holds another lane's edits, `--patch`, `--at <rev>`, `--mem`). An artifact you emitted
+  is a path like any other (`--with`); one main lacks is taken from this checkout.
 * On the Mac: `cargo check --locked -j4 -p <crate> --lib`, and one single-file `lake env lean -M 8000` at
   a time, when this checkout compiles. Nothing heavier.
 * A `cargo test` binary's time includes debug assertions; `--profile measure` leaves them out.

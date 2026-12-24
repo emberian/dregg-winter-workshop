@@ -1,32 +1,52 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Check your files against origin/main, now, on hbox: no lock, no queue, no tree of your own.
+"""Does it check against origin/main? One desk that answers for sixty lanes and two machines.
 
   scripts/check.py lean <file.lean>...                  each file elaborated, what it imports built first
   scripts/check.py cargo <crate> [cargo check args...]  `cargo check -p <crate>` (--lib unless you name targets)
   scripts/check.py test <crate> [lib|test:<n>|bin:<n>] <filters...>     the tests those filters match
   scripts/check.py run '<command>'                      one command in the Rust tree, with the Lean projects' builds
-  scripts/check.py status                               the trees, their commits, the checks running
+  scripts/check.py status | log [n] | show <ticket>     who runs and waits; how the last questions were answered; a kept log
 
 Options, anywhere before a `--`:
   --with <path>        lay your copy of a file or directory over main (repeat it; a path you deleted is removed)
   --as <file> <path>   lay <file> there instead (your version of a file that also holds another lane's edits)
   --patch <file>       apply a patch (-p1) after that
   --at <rev>           against this commit instead of the newest one built
+  --later              return at once; the answer comes on the bus
+  --again              run it, even when the answer is known or somebody runs the same
   --mem <GB> (8; tests 12)   --limit <minutes> (10; tests and run 20; at most 60)   --jobs <n> (6)   --lane <name>
 What follows `--` goes to the test executable (`-- --nocapture`), or to cargo check.
-
 A generated artifact that main needs and the integrator has not emitted yet is taken from your checkout.
-The Lean files you name are laid over main by themselves. The last line says green, red, oom or timeout, the
-seconds, and the commit it was against; the exit code is 0 for green alone. A red against a commit that main has
-left behind is tried again on the tip of main in the same view, and the second answer is the one that counts.
+The Lean files you name are laid over main by themselves.
 
-How. A follower on hbox keeps two trees on the tip of origin/main, one for Rust (src and target) and one for Lean
-(src with every project's .lake), on a btrfs image, and takes a read-only snapshot after each step. A check mounts
-a private overlay on the newest snapshot, at the tree's own path so that cargo and Lake find everything fresh,
-writes your files into it, runs in a cgroup with its own memory cap and time limit, and throws the overlay away.
-Nothing it does reaches the tree or another check. Ending this command ends the check.
+Think first: a machine is shared by sixty lanes. Trace the change through its callers, write the whole step, check it
+once, and read all of a red before the next. Every log is kept (`show <ticket>`); do not run again to read again.
 
+How a question is answered, the first that fits:
+  observed   Your files do not touch what it is about, and the integration cycle has built or run exactly that on this
+             code: the answer, with its commit and age. Nothing runs.
+  soon       It is about main itself and the tip is not built yet: the answer of the build that is on its way. A test of
+             main goes to the integrator on forge, which runs it at the tip.
+  shared     Somebody's identical question is waiting or running: one run, both read it.
+  together   Several lanes wait for a type check of the same crate with changes to different files: one run with all of
+             them; only when that is red does each go by itself.
+  run        In a private copy-on-write view of the newest snapshot, in turn: three file and type checks and three tests
+             or commands at once. Short ones first, the lanes ember named critical before others (`critical`), a lane that
+             asks the same thing over and over last, and a minute of waiting counts as a minute less to run, so
+             everybody's turn comes. You are told your place and an estimate; if you leave, the place is kept for fifteen
+             minutes, and asking the same again takes it up. A newer version of your own question replaces the older one.
+
+The last line says green, red, oom or timeout, the seconds, and the commit it was against; the exit code is 0 for green
+alone. A red against a commit that main has left behind is tried again on the tip of main in the same view, and the
+second answer is the one that counts.
+
+The machinery. A follower on hbox keeps two trees on the tip of origin/main, one for Rust (src and target) and one for
+Lean (src with every project's .lake), on a btrfs image, one build at a time and below the integrator, and takes a
+read-only snapshot as it goes. A run mounts a private overlay on the newest snapshot, at the tree's own path so that
+cargo and Lake find everything fresh, writes your files into it, runs in a cgroup with its own memory cap and time limit,
+and throws the overlay away. The service as a whole has at most twelve of hbox's cores, and six at a third of the weight
+while the integrator emits, because every batch waits for that.
 From a checkout of trjitt the same command (by its path here) checks that repository's Lean: `lean <file>`, and
 `run '<command>'` in its tree.
 
@@ -34,6 +54,7 @@ From a checkout of trjitt the same command (by its path here) checks that reposi
 """
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -168,50 +189,107 @@ def anon_gb(v):
         return 0.0
 
 
-CAP = {"quick": 3, "long": 3}                                 # checks at once: a file or a type check; a test or a command
+CAP = {"quick": 3, "long": 3}                                 # at once: file and type checks; tests and commands
+KEEP_S = 900                                                  # a question whose caller went away keeps its place this long
 
 
 def kind_of(req):
     return "quick" if req["do"] in ("lean", "cargo") else "long"
 
 
-def usual(kind):
-    """The median seconds of the last forty checks of a kind."""
+def history(hours=24):
+    """[(when it ended, lane, status, seconds, question)] of the checks that ran."""
+    out = []
     with contextlib.suppress(OSError):
-        rows = [l.split("\t") for l in (LOGS / "checks.tsv").read_text().splitlines()[-200:]]
-        t = sorted(int(r[3]) for r in rows if r[2] in ("green", "red") and kind_of({"do": r[7].split()[0]}) == kind)[-40:]
-        return t[len(t) // 2] if t else 60
-    return 60
+        for l in (BASE / "logs/dispatch.tsv").read_text().splitlines()[-3000:]:
+            f = l.split("\t")
+            if len(f) >= 9 and time.time() - float(f[0]) < hours * 3600:
+                out.append((float(f[0]), f[2], f[4], int(f[5]), f[8]))
+    return out
 
 
-def admit(v, req):
-    """Wait in line, in the order of arrival, until fewer than CAP checks of this kind run and the box has the memory:
-    what is available, with what the ZFS cache would give back, leaves 14 GB (6 for a quick one)."""
-    kind, came, said = kind_of(req), time.time(), 0
-    req["came"] = came
-    (v / "req.json").write_text(json.dumps(req))
+def note_down(req, how, status, secs):
+    """One line for each question: when, ticket, lane, how it was answered, status, seconds it ran and waited, why, what."""
+    with open(BASE / "logs/dispatch.tsv", "a") as f:
+        f.write("\t".join(map(str, (round(time.time()), req["id"], req["lane"] or "-", how, status, secs, max(0, round((req.get("began") or time.time()) - req["came"])),
+                                    ",".join(sorted(req.get("why", []))) or "-", req["question"], req["what"][:160].replace("\t", " ").replace("\n", " ")))) + "\n")
+
+
+def estimate(req, past):
+    """Seconds: the median of the last runs of this question, else of its kind."""
+    same = [x[3] for x in past if x[4] == req["question"] and x[2] in ("green", "red")][-9:] \
+        or [x[3] for x in past if x[4].split(" ")[0] == req["do"] and x[2] in ("green", "red")][-40:]
+    return sorted(same)[len(same) // 2] if same else {"lean": 40, "cargo": 60}.get(req["do"], 300)
+
+
+def urgency(req):
+    """Smallest goes first. Short questions before long ones, the lanes ember named critical at a quarter of their cost, a
+    lane that keeps asking the same thing last; a minute of waiting takes a minute off, so everyone's turn comes."""
+    cost = min(req["est"], 1800) * (0.25 if req["critical"] else 1) + (900 if req["again"] >= 3 and not req["critical"] else 0)
+    return cost - (time.time() - req["came"]), req["came"]
+
+
+def put(v, req):
+    (v / "req.new").write_text(json.dumps(req))
+    (v / "req.new").replace(v / "req.json")
+
+
+def answer_of(tid):
+    with contextlib.suppress(OSError, ValueError):
+        return json.loads((BASE / f"answers/{tid}.json").read_text())
+
+
+def follow_log(tid, over):
+    """Copy a check's log to the caller as it grows, until over() is true."""
+    f, last = None, False
     while True:
-        with open(BASE / "admit.lock", "a") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            every = [(x, r) for w in VIEWS.parent.iterdir() for x, r in running(w) if kind_of(r) == kind]
-            busy = sum(1 for _, r in every if r.get("began"))
-            ahead = sum(1 for x, r in every if not r.get("began") and r.get("came", came) < came and x != v)
-            avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
-            arc = int(re.search(r"^size +\d+ +(\d+)", Path("/proc/spl/kstat/zfs/arcstats").read_text(), re.M)[1]) / 2**30
-            if not ahead and busy < CAP[kind] and avail + max(0, arc - 16) > (6 if kind == "quick" else 14):
-                req["began"] = time.time()
-                (v / "req.json").write_text(json.dumps(req))
-                return
-        if time.time() - said > 120:
-            said = time.time()
-            print(f"check: number {ahead + 1} in line ({busy} running, {CAP[kind]} at once); about {max(1, round((ahead + 1) * usual(kind) / CAP[kind] / 60))} min", flush=True)
-        time.sleep(1)
+        if not f:
+            with contextlib.suppress(OSError):
+                f = open(BASE / f"answers/{tid}.log", "rb")
+        if f:
+            while b := f.read(1 << 16):
+                sys.stdout.buffer.write(b)
+                sys.stdout.buffer.flush()
+        if last:
+            return
+        last = over()
+        time.sleep(0 if last else 0.3)
+
+
+def observed(req, mine):
+    """What the cycle already knows about a question the caller's files do not touch: (status, commit, when, remark), or
+    "soon" when the build of the tip that will answer it is on its way, or None when only a run can tell."""
+    if req["at"] or req["patches"] or req["after"] or req["do"] not in ("lean", "cargo") or req.get("force"):
+        return None
+    js = sorted(GENS.glob(f"{req['kind']}-*.json"))
+    if not js:
+        return None
+    try:
+        known, tip = json.loads(js[-1].read_text()), I.git("rev-parse", "refs/heads/main").strip()
+        if req["do"] == "cargo":
+            crate = req["crate"][1] if req["crate"][0] == "-p" else None
+            dirs = known.get("closure", {}).get(crate)
+            if not dirs or req["args"] or any(I.under(p, dirs) for p in mine):
+                return None
+            hit = [r for r in known["red"] if known["dir"].get(r.split(" ")[0]) in dirs]
+            if any(I.under(p, dirs) for p in I.changed(known["commit"], tip) or []):
+                return "soon"
+            return "red" if hit else "green", known["commit"], known["at"], f"Main is red in {', '.join(hit)}:\n{known['errors']}" if hit else ""
+        for f in req["files"]:
+            proj = max((q for q in known["projects"] if I.under(f, [q])), key=len, default=None)
+            st = known.get("lean", {}).get(proj)
+            deps = proj is not None and I.lean_deps(js[-1].with_suffix("") / "src", proj)
+            if not st or st["status"] != "green" or any(I.under(p, deps) for p in mine) or I.changed(st["commit"], tip) is None \
+                    or any(I.under(p, deps) for p in I.changed(st["commit"], tip)):
+                return None
+        return "green", st["commit"], known["at"], ""
+    except (KeyError, RuntimeError, IndexError):
+        return None
 
 
 def serve():
-    """One request on stdin: a line of JSON, then a tar of its files. stdin stays open while the caller lives."""
-    inp = open(0, "rb", buffering=0, closefd=False)
-    head = b""
+    """One question on stdin: a line of JSON, then a tar of its files. stdin stays open while the caller listens."""
+    inp, head = open(0, "rb", buffering=0, closefd=False), b""
     while not head.endswith(b"\n"):
         head += inp.read(1) or b"\n"
     req = json.loads(head)
@@ -219,18 +297,162 @@ def serve():
         print(f"check: {free_gb('/')} GB free on / and {free_gb(W)} GB in the image: nothing starts below the floor. Tell ember.")
         return 75
     VIEWS.mkdir(parents=True, exist_ok=True)
-    v = VIEWS / f"dwwcheck-{time.strftime('%H%M%S')}-{os.getpid()}"
-    new = VIEWS / f".{v.name}"
+    (BASE / "answers").mkdir(exist_ok=True)
+    tid = f"{time.strftime('%H%M%S')}-{os.getpid()}"
+    v, new = VIEWS / f"dwwcheck-{tid}", VIEWS / f".dwwcheck-{tid}"
     new.mkdir()
     alive = open(new / "alive", "w")
     fcntl.flock(alive, fcntl.LOCK_EX)
-    (new / "req.json").write_text(json.dumps(req))
-    new.rename(v)                                             # seen by others only once it is locked
-    with open(v / "files.tar", "wb") as f:
+    with open(new / "files.tar", "wb") as f:
         left = req["tar"]
         while left and (b := inp.read(min(left, 1 << 20))):
             f.write(b)
             left -= len(b)
+    # What is asked, without the content of the files; and with it, by which two callers' questions are the same.
+    names, h = [], hashlib.sha256(json.dumps([req[k] for k in ("do", "files", "crate", "target", "args", "filters", "after", "at", "gone", "dirs", "patches", "cmd")]).encode())
+    with tarfile.open(new / "files.tar") as t:
+        for m in sorted((m for m in t if not m.isdir()), key=lambda m: m.name):
+            names.append(m.name)
+            h.update(m.name.encode() + b"\0" + (t.extractfile(m).read() if m.isfile() else m.linkname.encode()) + b"\0")
+    mine = names + req["gone"] + [m for q in req["patches"] for m in re.findall(r"^\+\+\+ b/(\S+)", q, re.M)]
+    req |= {"id": tid, "came": time.time(), "sum": h.hexdigest(), "names": mine, "why": [], "leader": None, "alone": False, "left": None,
+            "question": " ".join([req["do"], *req["crate"][1:], *req["target"], *req["filters"], *req["files"], *req["args"], req["cmd"][:80].replace("\n", " ").replace("\t", " ")]).strip()}
+    past = history()
+    req["again"] = sum(1 for x in past if x[1] == req["lane"] and x[4] == req["question"] and time.time() - x[0] < 1800) if req["lane"] else 0
+    crit = (BASE / "critical").read_text().split() if (BASE / "critical").exists() else []
+    req |= {"est": estimate(req, past), "critical": any(req["lane"].startswith(c) for c in crit) if req["lane"] else False}
+    put(new, req)
+    new.rename(v)                                             # seen by others only once it is locked
+    half = [x for x in past if x[1] == req["lane"] and time.time() - x[0] < 1800] if req["lane"] else []
+    print(f"check: ticket {tid}; `scripts/check.py show {tid}` prints its log again, now or later", flush=True)
+    if req["again"] >= 2:
+        print(f"check: {req['lane']} has asked this {req['again']} times in half an hour ({len(half)} checks in all)" + ("; it goes last now" if req["again"] >= 3 and not req["critical"] else "")
+              + ". Every log is kept: read the last one whole and trace the change through before the next run.", flush=True)
+
+    def hang_up():
+        while inp.read(4096):
+            pass
+        req["left"] = time.time()
+    threading.Thread(target=hang_up, daemon=True).start()
+    res = wait_turn(v, req)
+    if isinstance(res, dict):                                 # answered without a run of its own
+        say(req, res)
+    else:
+        res = run_it(v, req)
+    subprocess.Popen(["sudo", "-n", "rm", "-rf", "--one-file-system", str(v)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return 0 if res["status"] == "green" else res.get("rc") or 1
+
+
+def finish(req, res, how):
+    """The answer is kept, under its ticket, for whoever asks again."""
+    (BASE / f"answers/{req['id']}.new").write_text(json.dumps(res | {"question": req["question"], "lane": req["lane"], "sum": req["sum"], "at": time.time()}))
+    (BASE / f"answers/{req['id']}.new").replace(BASE / f"answers/{req['id']}.json")
+    note_down(req, how, res["status"], res["secs"])
+    return res
+
+
+def plain(req, text):
+    with open(BASE / f"answers/{req['id']}.log", "a") as f:
+        f.write(text + "\n")
+
+
+def wait_turn(v, req):
+    """Until this ticket may run (None), or has an answer (its result)."""
+    kind, said, held, patience, gone = kind_of(req), 0, "", time.time() + 900, False
+    while True:
+        o = observed(req, req["names"]) if time.time() < patience and held in ("", "soon") else None
+        if isinstance(o, tuple):
+            st, c, when, remark = o
+            text = f"check: {st}, observed: the follower built it at {c[:9]}, {round((time.time() - when) / 60)} min ago, and nothing it is made of has changed on main since. Nothing was run. {remark}"
+            print(text, flush=True)
+            plain(req, text)
+            return finish(req, {"status": st, "secs": 0, "peak": 0, "commit": c, "rc": int(st != "green"), "quiet": True}, "observed")
+        with open(BASE / "admit.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            if req["left"] and not gone:                      # so that the others see it
+                gone = True
+                put(v, req)
+            every = {r["id"]: (x, r) for w in VIEWS.parent.iterdir() for x, r in running(w) if "came" in r and "id" in r}
+            mine = json.loads((v / "req.json").read_text())   # a leader may have written in it
+            req["leader"], req["alone"] = mine["leader"], mine["alone"]
+            others = [r for i, (x, r) in every.items() if i != req["id"]]
+            same = [r for r in others if r["sum"] == req["sum"] and r["kind"] == req["kind"] and r.get("repo") == req["repo"] and (r.get("began") or r["came"] < req["came"]) and not r["leader"]]
+            newer = [r for r in others if req["lane"] and r["lane"] == req["lane"] and r["question"] == req["question"] and r["came"] > req["came"]
+                     and req["do"] != "run" and sorted(r["names"]) == sorted(req["names"]) and r["sum"] != req["sum"]]
+            why = ""
+            if newer:
+                res = {"status": "superseded", "secs": 0, "peak": 0, "commit": "", "rc": 3, "quiet": True}
+                print(f"check: not run: {req['lane']} asked this again with newer files (ticket {newer[0]['id']})", flush=True)
+                return finish(req, res, "superseded")
+            if req["leader"]:
+                why = "together"
+            elif same and not req.get("force"):
+                req["leader"], why = same[0]["id"], "same"
+                put(v, req)
+            else:
+                line = sorted((r for _, r in every.values() if kind_of(r) == kind and not r.get("began") and not r["leader"]
+                               and not (r["left"] and not any(q["leader"] == r["id"] for _, q in every.values())) and r.get("held") != "soon"), key=urgency)
+                # One that has run for two minutes was not a short one: it takes a long one's place from then on.
+                busy = [r for _, r in every.values() if r.get("began") and kind == ("long" if time.time() - r["began"] > 120 else kind_of(r))]
+                pos = next((i for i, r in enumerate(line) if r["id"] == req["id"]), len(line))
+                avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
+                arc = int(re.search(r"^size +\d+ +(\d+)", Path("/proc/spl/kstat/zfs/arcstats").read_text(), re.M)[1]) / 2**30
+                room = avail + max(0, arc - 16) > (6 if kind == "quick" else 14)
+                why = "soon" if o == "soon" else "line" if pos or len(busy) >= CAP[kind] else "" if room else "memory"
+                if not why and req["left"]:
+                    why = "nobody listens"
+                if not why:
+                    req["began"] = time.time()
+                    # Waiting type checks of the same crate, of files nobody else here changed, are tried in the same run.
+                    req["with"] = []
+                    if req["do"] == "cargo" and not req["alone"] and not req["at"] and not req["patches"] and not req["dirs"]:
+                        taken = set(req["names"])
+                        for r in line:
+                            if r["id"] != req["id"] and r["question"] == req["question"] and r["kind"] == req["kind"] and r["repo"] == req["repo"] and not r["alone"] \
+                                    and not (r["at"] or r["patches"] or r["dirs"] or r["left"]) and not taken & set(r["names"]) and len(req["with"]) < 5:
+                                taken |= set(r["names"])
+                                req["with"].append(r["id"])
+                                x = every[r["id"]][0]
+                                put(x, r | {"leader": req["id"]})
+                    put(v, req)
+                    return None
+                if req.get("held") != why:
+                    req["held"] = why
+                    put(v, req)
+        held = why
+        if why and why not in req["why"]:
+            req["why"].append(why)
+        if why in ("same", "together"):
+            lead = req["leader"]
+            print(f"check: ticket {lead} is asked the same and runs for both; its output:" if why == "same" else f"check: tried together with other lanes' changes to this crate, in ticket {lead}:", flush=True)
+            follow_log(lead, lambda: answer_of(lead) or not any((w / f"dwwcheck-{lead}").exists() for w in VIEWS.parent.iterdir()))
+            res = answer_of(lead)
+            if res and res["status"] in ("green", "red", "timeout", "oom") and (why == "same" or res.get("together")):
+                plain(req, f"check: answered by ticket {lead}: {res['status']}")
+                return finish(req, res | {"quiet": True}, "shared" if why == "same" else "together")
+            if why == "together":
+                print("check: the run together was red, so this one goes by itself", flush=True)
+            req["leader"], req["alone"], held = None, req["alone"] or why == "together", ""
+            put(v, req)
+            continue
+        if req["left"] and time.time() - req["left"] > KEEP_S:
+            return finish(req, {"status": "ended by its caller", "secs": 0, "peak": 0, "commit": "", "rc": 1, "quiet": True}, "given up")
+        if time.time() - said > 180:
+            said = time.time()
+            if why == "soon":
+                print("check: this is about main itself, and the follower is building the tip now: the answer comes from that build", flush=True)
+            else:
+                left = sum(min(r["est"], 1800) for r in line[:pos]) + sum(max(20, r["est"] - (time.time() - r["began"])) for r in busy)
+                print(f"check: number {pos + 1} of {len(line)} in line ({len(busy)} of {CAP[kind]} running{', the box is short of memory' if why == 'memory' else ''}); about "
+                      f"{max(1, round(left / CAP[kind] / 60))} min, then about {max(1, round(req['est'] / 60))} to run. Keeps its place for {KEEP_S // 60} min if you leave: ask the same again to come back to it", flush=True)
+        time.sleep(1.5)
+
+
+def run_it(v, req):
+    for d in ("upper", "work", "tmp"):
+        (v / d).mkdir()
+    gen, info, keep = newest(req["kind"])
+    req |= {"gen": str(gen), "info": info}
     if req["found"]:                                          # the follower takes them too, until the integrator has its own
         with tarfile.open(v / "files.tar") as t:
             for m in t:
@@ -239,12 +461,7 @@ def serve():
                     (W / "extra" / f"{m.name}.new").write_bytes(t.extractfile(m).read())
                     (W / "extra" / f"{m.name}.new").replace(W / "extra" / m.name)
         (W / "extra").touch()
-    for d in ("upper", "work", "tmp"):
-        (v / d).mkdir()
-    admit(v, req)
-    gen, info, keep = newest(req["kind"])
-    req |= {"gen": str(gen), "info": info}
-    (v / "req.json").write_text(json.dumps(req))
+    put(v, req)
     # Root mounts the overlay in a mount namespace of the scope's own, then becomes this user again.
     inner = 'set -e; mount -t overlay overlay -o "volatile,lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$3"; '
     if req["do"] == "run" and req["kind"] == "rust" and any(GENS.glob("lean-*.json")):
@@ -260,29 +477,39 @@ def serve():
     argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, 200 if kind_of(req) == "quick" else 50,
                  ["unshare", "-m", "--propagation", "private", "bash", "-c", inner, "_", str(gen), str(v), str(W / req["kind"]),
                   *as_user(["python3", "-I", str(CODE / "check.py"), "_work", REPO, str(v)])])
-    p, hung = subprocess.Popen(argv, stdin=subprocess.DEVNULL, cwd="/", start_new_session=True), []
+    with open(BASE / f"answers/{req['id']}.log", "ab") as out:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, cwd="/", start_new_session=True)
+    ended = []
 
-    def hang_up():
-        while inp.read(4096):
-            pass
-        hung.append(True)
-        subprocess.run(["sudo", "-n", "systemctl", "stop", f"{v.name}.scope"], capture_output=True)
-    threading.Thread(target=hang_up, daemon=True).start()
-    p.wait()
+    def over():
+        """The run has ended. One whose caller left goes on when little of it is left or someone else waits for it."""
+        if p.poll() is not None:
+            return True
+        if req["left"] and not ended and time.time() - req["left"] > 20 and req["est"] - (time.time() - req["began"]) > 180 \
+                and not any(r["leader"] == req["id"] for w in VIEWS.parent.iterdir() for _, r in running(w) if "leader" in r):
+            ended.append(True)
+            subprocess.run(["sudo", "-n", "systemctl", "stop", f"{v.name}.scope"], capture_output=True)
+        return False
+    try:
+        follow_log(req["id"], over)
+    except BrokenPipeError:                                   # the caller is gone; the log is kept
+        sys.stdout = open(os.devnull, "w")
+        while not over():
+            time.sleep(1)
     try:
         res = json.loads((v / "result.json").read_text())
     except (OSError, ValueError):
-        res = {"status": "ended by its caller" if hung else "oom" if time.time() - req["began"] < req["limit"] * 60 else "timeout", "secs": round(time.time() - req["began"]), "peak": 0,
+        res = {"status": "ended by its caller" if ended else "oom" if time.time() - req["began"] < req["limit"] * 60 else "timeout", "secs": round(time.time() - req["began"]), "peak": 0,
                "commit": info["commit"], "rc": 1, "note": "its processes were stopped from outside"}
     if res.get("lost") and not req["found"]:
-        print("\x1elost " + json.dumps(res["lost"]), flush=True)     # the caller sends them and asks again
-    say(req, res)
+        with contextlib.suppress(OSError, ValueError):
+            print("\x1elost " + json.dumps(res["lost"]), flush=True)     # the caller sends them and asks again
+    with contextlib.suppress(OSError, ValueError):
+        say(req, res)
     keep.close()
-    subprocess.Popen(["sudo", "-n", "rm", "-rf", "--one-file-system", str(v)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    with open(LOGS / "checks.tsv", "a") as f:
-        f.write("\t".join(map(str, (time.strftime("%m-%d %H:%M:%S"), req["lane"], res["status"], res["secs"], res["peak"], round(req["began"] - req["asked"]),
-                                    res["commit"][:9], req["what"][:120]))) + "\n")
-    return 0 if res["status"] == "green" else res["rc"] or 1
+    if res.get("lost") and not req["found"]:
+        res["status"] = "lacks artifacts"
+    return finish(req, res, "run")
 
 
 def fetch():
@@ -294,6 +521,8 @@ def fetch():
 
 
 def say(req, res):
+    if res.get("quiet"):
+        return
     info = req["info"]
     behind = f", {res['behind']} behind main" if res.get("behind") else ", the tip of main" if res.get("behind") == 0 else ""
     line = f"check: {res['status']} in {res['secs']} s ({res['peak'] / 1024:.1f} GB) against {res['commit'][:9]}{behind}, with {res.get('laid', 0)} file(s) of yours that differ"
@@ -303,6 +532,7 @@ def say(req, res):
         line += f"\ncheck: it reached its cap of {req['mem']} GB; --mem raises it"
     if res.get("note"):
         line += f"\ncheck: {res['note']}"
+    plain(req, line)
     print(line, flush=True)
 
 
@@ -422,6 +652,23 @@ def work(v):
             move(src, at, want)
             at = want
         lost = set()
+        if req.get("with"):
+            # The other tickets' files too. Green is green for all; red, theirs are taken out again and each goes alone.
+            mates = [(v.parent / f"dwwcheck-{i}", json.loads((v.parent / f"dwwcheck-{i}" / "req.json").read_text())) for i in req["with"]]
+            for x, r in [(v, req), *mates]:
+                res["laid"] += lay(x, r, src, at)
+            print(f"check: with the changes of {', '.join(r['lane'] or 'another lane' for _, r in mates)} to other files, in one run", flush=True)
+            rc = 0
+            for cwd, argv in commands(req, src):
+                p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                pass_on(p.stdout, src, cwd, lost)
+                rc = rc or p.wait()
+            if rc == 0:
+                res |= {"status": "green", "rc": 0, "together": True, "note": f"together with {len(mates)} other lanes' files; if yours need theirs, land after them"}
+                return
+            print("check: red together; now with this caller's files alone", flush=True)
+            for x, r in [(v, req), *mates]:
+                restore(x, r, src, at)
         for attempt in (1, 2):
             lost.clear()
             BUILT.clear()
@@ -453,7 +700,7 @@ def work(v):
             res["lost"] = sorted(lost)
             if res["status"] == "green" and req["do"] in ("cargo", "test") and res["laid"] and not BUILT:
                 res["note"] = ("NOTHING WAS COMPILED: none of your files is part of what this checks, so the answer is main's, not yours"
-                               + (" (a #[cfg(test)] module needs `test`, or `cargo <crate> --tests`)" if req["do"] == "cargo" else ""))
+                                   + (" (a #[cfg(test)] module needs `test`, or `cargo <crate> --tests`)" if req["do"] == "cargo" else ""))
             if res["status"] != "red" or lost or attempt == 2 or req["at"] or head == at or req["do"] == "run":
                 break
             print(f"check: red against {at[:9]}; main is at {head[:9]} now, trying there", flush=True)
@@ -463,6 +710,11 @@ def work(v):
             at = head
     except Exception as e:
         res["note"] = str(e)[:500]
+    finally:
+        ending(v, res, t0)
+
+
+def ending(v, res, t0):
     cg = cgroup()
     with contextlib.suppress(OSError, ValueError):
         res["peak"] = int((cg / "memory.peak").read_text()) >> 20
@@ -521,7 +773,7 @@ def keep_state():
 ONE = threading.Lock()                                        # the follower builds one thing at a time
 
 
-def step(name, cmd, cwd, mem, limit_s, weight=20, env=None, share=None):
+def step(name, cmd, cwd, mem, limit_s, weight=200, env=None, share=None):
     """A follower's build in the service's slice. (exit code, seconds, its log). With `share`, that is called every
     two minutes meanwhile, to snapshot what is built so far: cargo and Lake take a tree caught in the middle of a
     build as they take one after a crash, and build again what was not finished."""
@@ -586,8 +838,12 @@ def rust_loop():
             rc, s, lg = step("rust-lib", "cargo check --locked --workspace --lib --keep-going", src, 24, 3600)
             red = failed(lg) or (["the workspace"] if rc else [])
             STATE["good"] = STATE["good"] if red else c
+            ws = I.Workspace.of(src, "Cargo.toml", c)
+            info = {"red": red, "good": STATE["good"], "closure": {n: ws.closure(n) for n in ws.member}, "dir": {n: ws.dir(i) for n, i in ws.member.items()},
+                    "errors": "\n".join(re.findall(r"^error.*\n.*-->.*", lg.read_text(errors="replace"), re.M)[:20])}
+
             def share():
-                snapshot("rust", c, {"red": red, "good": STATE["good"]})
+                snapshot("rust", c, info)
             share()
             log(f"rust {c[:9]}: libraries {s} s, red {red}")
             # Then the tests' build, which checks start from; every 45 minutes the check of all targets instead, for the verdict.
@@ -662,7 +918,7 @@ def lean_loop():
             if not todo:
                 keep_state()
                 if json.loads((sorted(GENS.glob("lean-*.json")) or [None])[-1].read_text())["commit"] != c:
-                    snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src)})
+                    snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src), "lean": STATE["lean"]})
                 time.sleep(10)
                 continue
             p = min(todo, key=lambda n: (STATE["stepped"].get(n, 0), n not in ("dsig-v2/lean", "panzk/lean")))
@@ -671,7 +927,7 @@ def lean_loop():
             d.mkdir(parents=True)
             shutil.copyfile(src / "scripts/hbox_verdict.sh", d / "driver.sh")
             def share():
-                snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src)})
+                snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src), "lean": STATE["lean"]})
             # The project's own step of the whole-tree verdict: every library and program it declares.
             rc, s, lg = step("lean", f"bash {d}/driver.sh --on-hbox {d} lean:{p}", src, 48, 3 * 3600,
                              env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": "8", "SWARM_BUILD_INNER": "1"}, share=share)
@@ -691,7 +947,7 @@ def follow():
     if (W / "state.json").exists():
         STATE.update(json.loads((W / "state.json").read_text()))
     os.environ.update({k: x for k, x in tool_env().items() if k in ("PATH", "HOME", "RUSTC")})
-    subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0", "CPUWeight=30", "CPUQuota=1000%"], check=True)
+    subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0"], check=True)
 
     def leave(*_):
         LEAVING.append(True)
@@ -705,8 +961,23 @@ def follow():
     log("the follower starts")
     for f, a in [(one_project_loop, (OTHERS[REPO][2],))] if REPO else [(rust_loop, ()), (lean_loop, ())]:
         threading.Thread(target=f, args=a, daemon=True).start()
+    last, swept = None, 0
     while True:
-        time.sleep(600)
+        # Every batch waits for the integrator's emission, so while it runs the service gives way.
+        try:
+            now = "emit" in json.loads((I.LOOP / "now.json").read_text())["now"].get("lean", ["", ""])[1]
+        except (OSError, ValueError):
+            now = False
+        if now != last and not REPO:
+            last = now
+            subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"CPUWeight={30 if now else 100}", f"CPUQuota={600 if now else 1200}%"])
+        time.sleep(10)
+        if time.time() - swept < 600:
+            continue
+        swept = time.time()
+        for d in (BASE / "answers").glob("*"):
+            if time.time() - d.stat().st_mtime > 3 * 86400:
+                d.unlink(missing_ok=True)
         for d in (LOGS / "lean").glob("*"):
             if time.time() - d.stat().st_mtime > 2 * 86400:
                 shutil.rmtree(d, ignore_errors=True)
@@ -721,14 +992,113 @@ def status():
             i = json.loads(j.read_text())
             print(f"{kind} tree: {i['commit'][:9]}, {round((time.time() - i['at']) / 60)} min old" + (f"; red on main: {', '.join(i['red'][:8])}" if i.get("red") else "; all green"))
     print(subprocess.run(["tail", "-n", "4", str(LOGS / "follow.log")], capture_output=True, text=True).stdout, end="")
-    for v, r in running():
-        print(f"running: {r['lane']}, {round(time.time() - r.get('began', time.time()))} s, {anon_gb(v):.1f} of {r['mem']} GB: {r['what'][:120]}")
+    rs = [r for _, r in running() if "id" in r]
+    for r in sorted((r for r in rs if r.get("began")), key=lambda r: r["began"]):
+        print(f"running {r['id']}: {r['lane']}, {round(time.time() - r['began'])} s of about {r['est']}: {r['what'][:100]}" + (f" (with {len(r['with'])} others)" if r.get("with") else ""))
+    for r in sorted((r for r in rs if not r.get("began")), key=urgency):
+        print(f"waiting {r['id']}: {r['lane']}, {round(time.time() - r['came'])} s, for {'ticket ' + r['leader'] if r['leader'] else r.get('held') or 'its turn'}: {r['what'][:100]}")
+
+
+def show(tid):
+    sys.stdout.write((BASE / f"answers/{tid}.log").read_text(errors="replace"))
+
+
+def dispatch_log(n="40"):
+    """The last questions: how each was answered, how long it waited and for what; then the last day in sums."""
+    rows = [l.split("\t") for l in (BASE / "logs/dispatch.tsv").read_text().splitlines()]
+    print("ended     ticket          how         status      ran s  waited s  for            lane: question")
+    for f in rows[-int(n):]:
+        print(f"{time.strftime('%H:%M:%S', time.localtime(float(f[0])))}  {f[1]:14}  {f[3]:10}  {f[4]:10}  {f[5]:>5}  {f[6]:>8}  {f[7]:13}  {f[2]}: {f[9][:90]}")
+    day = [f for f in rows if time.time() - float(f[0]) < 86400]
+    for how in sorted({f[3] for f in day}):
+        w = sorted(int(f[6]) for f in day if f[3] == how)
+        print(f"{how}: {len(w)} in a day, median wait {w[len(w) // 2]} s, longest {w[-1]} s")
+
+
+def critical(*lanes):
+    """The lanes whose questions go first (by prefix); without names, print them; `none` clears."""
+    f = BASE / "critical"
+    if lanes:
+        f.write_text("" if lanes == ("none",) else "\n".join(lanes) + "\n")
+    print(f.read_text() if f.exists() else "")
 
 
 # ---------------------------------------------------------------------------------------------
 # The caller's side
 # ---------------------------------------------------------------------------------------------
 SSH = ["ssh", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "hbox"]
+
+
+BUS = Path.home() / ".dww-xbus"
+
+
+def lane_here():
+    """The caller's lane: SWARM_LANE, or its scratch directory's name (TMPDIR=~/claude-tmp/<lane>)."""
+    m = re.search(r"/claude-tmp/([^/]+)", os.environ.get("TMPDIR", ""))
+    return os.environ.get("SWARM_LANE") or (m[1] if m else "")
+
+
+def later(argv):
+    """Ask in the background; the answer goes to the lane on the bus."""
+    lane = argv[argv.index("--lane") + 1] if "--lane" in argv else lane_here()
+    if not lane:
+        raise SystemExit("check: --later needs --lane <you>, to know whom to tell")
+    d = BUS / "checks"
+    d.mkdir(exist_ok=True)
+    lg = d / f"{lane}-{time.strftime('%m%d-%H%M%S')}.log"
+    tell = ("import subprocess,sys; from pathlib import Path; lg=sys.argv[1]; r=subprocess.run(sys.argv[4:], stdout=open(lg,'w'), stderr=subprocess.STDOUT); "
+            "t=[l for l in Path(lg).read_text(errors='replace').splitlines() if l.startswith('check:')][-1:]; "
+            "subprocess.run(['node', sys.argv[2], 'send', 'check', sys.argv[3], (' '.join(t) or 'check: no answer')[:500] + ' Log: ' + lg])")
+    subprocess.Popen([sys.executable, "-c", tell, str(lg), str(BUS / "xbus.mjs"), lane, sys.executable, __file__, *argv],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    print(f"check: asked; the answer comes to {lane} on the bus, the output is in {lg}")
+
+
+def of_main(root, crate, target, filters):
+    """A test of main itself: from the integrator's last batch when that ran it on this code, else run by the
+    integrator on forge, on the tip and a warm build."""
+    def git(*a):
+        return subprocess.run(["git", *a], cwd=root, capture_output=True, text=True).stdout
+    for h in ("dregg-forge", "hbox"):
+        try:
+            gates = json.loads((BUS / f"integrator/{h}/state.json").read_text())["gates"].values()
+        except (OSError, ValueError, KeyError):
+            continue
+        for g in gates:
+            f = g["line"].split("\t")
+            # Every test these filters match, one of the gate's filters matches too.
+            if len(f) == 8 and f[1] == crate and f[2] == target and f[3] == "-" and g["status"] == "green" and g["commit"] \
+                    and (f[4] == "-" or all(any(x in y for x in f[4].split()) for y in filters)):
+                moved = git("diff", "--name-only", g["commit"], "origin/main").split()
+                if git("cat-file", "-t", g["commit"]).strip() == "commit" and not any(not re.search(r"\.(md|txt|tsv|py|sh)$", x) or x.startswith("scripts/artifacts") for x in moved):
+                    print(f"check: green, observed: the integrator ran it on {h} at {g['commit'][:9]} (gate {f[0]}: {f[4]}); no code has changed on main since. Nothing was run. Log {h}:{g['log']}")
+                    return 0
+    me, bus = f"check-{time.strftime('%H%M%S')}-{os.getpid()}", BUS / "xbus.jsonl"
+    pos = bus.stat().st_size
+    ts = str(int(time.time() * 1000))
+    d = I.ROOTS["dregg-forge"] / "loop/requests"
+    r = subprocess.run([*SSH[:-1], "dregg-forge", f"cat > {d}/{ts}.new && mv {d}/{ts}.new {d}/{ts}.json"], text=True,
+                       input=json.dumps({"lane": me, "crate": crate, "target": target, "filters": " ".join(filters)}))
+    if r.returncode:
+        raise SystemExit("check: the integrator on forge does not answer; --again runs it on hbox")
+    print("check: a test of main itself: asked of the integrator, which runs it on forge at the tip with its next batch", flush=True)
+    t0 = said = time.time()
+    while time.time() - t0 < 1800:
+        time.sleep(3)
+        with open(bus, "rb") as f:
+            f.seek(pos)
+            data = f.read()
+        for l in data[: data.rfind(b"\n") + 1].splitlines():
+            if me.encode() in l:
+                with contextlib.suppress(ValueError):
+                    e = json.loads(l)
+                    if e.get("to") == me:
+                        print("check: " + e["text"])
+                        return 0 if re.search(r": green in \d+s", e["text"]) else 1
+        if time.time() - said > 180:
+            said = time.time()
+            print(f"check: still with the integrator, {round((said - t0) / 60)} min", flush=True)
+    raise SystemExit("check: no answer in 30 minutes; ~/.dww-xbus/integrator/verdict.txt says what forge does. --again runs it on hbox")
 
 
 def ask(argv):
@@ -749,7 +1119,7 @@ def ask(argv):
     if "--" in argv:
         after, argv = argv[argv.index("--") + 1:], argv[: argv.index("--")]
     req = {"do": argv[0], "files": [], "dirs": [], "gone": [], "patches": [], "at": "", "kind": "rust", "args": [], "after": after, "found": [], "filters": [], "crate": [], "target": [],
-           "lane": os.environ.get("SWARM_LANE", ""), "jobs": 6, "mem": 12 if argv[0] in ("test", "run") else 8, "limit": 20 if argv[0] in ("test", "run") else 10,
+           "lane": lane_here(), "force": False, "cmd": "", "jobs": 6, "mem": 12 if argv[0] in ("test", "run") else 8, "limit": 20 if argv[0] in ("test", "run") else 10,
            "asked": time.time(), "what": shlex.join(argv), "repo": repo}
     if repo:
         req |= {"kind": "lean", "mem": OTHERS[repo][1], "limit": 30}
@@ -758,7 +1128,9 @@ def ask(argv):
     lay_, rest, a = [], [], argv[1:]
     while a:
         x = a.pop(0)
-        if x == "--with":
+        if x == "--again":
+            req["force"] = True
+        elif x == "--with":
             lay_.append((a.pop(0), None))
         elif x == "--as":
             f = a.pop(0)
@@ -774,7 +1146,7 @@ def ask(argv):
         else:
             rest.append(x)
     if not rest or req["do"] not in ("lean", "cargo", "test", "run") or req["limit"] > 60 or req["mem"] > 40:
-        raise SystemExit(__doc__.split("\nHow.")[0])
+        raise SystemExit(__doc__.split("\nThink first")[0])
     if req["do"] == "lean":
         req["kind"], req["files"] = "lean", [rel(x) for x in rest]
         named = {rel(p) for p, _ in lay_}
@@ -798,6 +1170,8 @@ def ask(argv):
                     req["filters"].append(x)
             if not req["filters"] and k == "lib":
                 raise SystemExit("check: name at least one test filter; a crate's whole suite is never run")
+            if not (lay_ or req["patches"] or req["at"] or req["args"] or after or req["force"]) and req["crate"][0] == "-p":
+                return of_main(root, c, t, req["filters"])
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as t:
         def put(p, disk):
@@ -889,9 +1263,14 @@ def setup():
 
 if __name__ == "__main__":
     cmd, more = sys.argv[1] if len(sys.argv) > 1 else "--help", sys.argv[2:]
+    if cmd in ("show", "log", "critical"):
+        sys.exit(subprocess.run([*SSH, shlex.join(["python3", "-I", f"{CODE}/check.py", f"_{cmd}", *more])]).returncode)
+    if "--later" in more:
+        later([cmd, *(x for x in more if x != "--later")])
+        sys.exit(0)
     if cmd == "status":
         sys.exit(max(subprocess.run([*SSH, f"python3 -I {CODE}/check.py _status {r}"]).returncode for r in ("", *OTHERS)))
-    f = {"_serve": serve, "_work": work, "_follow": follow, "_status": status, "_setup": setup, "deploy": deploy, "stop": stop}.get(cmd)
+    f = {"_serve": serve, "_work": work, "_follow": follow, "_status": status, "_setup": setup, "_show": show, "_log": dispatch_log, "_critical": critical, "deploy": deploy, "stop": stop}.get(cmd)
     if f:
         if cmd.startswith("_"):
             serve_repo(more.pop(0) if more and more[0] in ("", *OTHERS) else "")
