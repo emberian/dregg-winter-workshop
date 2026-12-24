@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The prover of wired tables, on files.
 //!
-//! * `last-proof-wired cap PLAN DIR`: from `DIR/lastproof.rows`, the commitment its program is made with, to `DIR/lastproof.cap`
-//!   (`solana-lift-last-proof program DIR/lastproof.rows DIR/lastproof.cap OUT.so` reads the circuit's size and columns from the rows).
 //! * `last-proof-wired prove PLAN DIR`: from `DIR/lastproof.rows` and `DIR/streams.bin`, the statement and the proof, to `DIR/lastproof.statement`
 //!   and `DIR/lastproof.proof`; says how long each part took.
 //! * `last-proof-wired fill DIR`: only the circuit's run on the streams, or what is wrong with it; and how many cells of the table it fills
@@ -61,8 +59,8 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         return if wrong == 0 && columns.unwrap_or(0) == 0 { Ok(()) } else { Err("the table is not the hashing's".into()) };
     }
-    let [what @ ("cap" | "prove"), plan, dir] = args else {
-        return Err("usage: last-proof-wired cap PLAN DIR | prove PLAN DIR | fill DIR | sample K USED DIR [hashed | lanes]".into());
+    let ["prove", plan, dir] = args else {
+        return Err("usage: last-proof-wired prove PLAN DIR | fill DIR | sample K USED DIR [hashed | lanes]".into());
     };
     let dir = Path::new(dir);
     let plan = String::from_utf8(read(Path::new(plan))?).ok().and_then(|t| Plan::read(&t)).ok_or("not a plan")?;
@@ -70,9 +68,6 @@ fn run(args: &[&str]) -> Result<(), String> {
     let part = |name: &str, seconds: f64| println!("{seconds:8.3} s  {name}");
     let key = Key::new(plan, Circuit::read(&read(&dir.join("lastproof.rows"))?)?)?;
     part("the circuit's code and tree, once for a circuit", start.elapsed().as_secs_f64());
-    if *what == "cap" {
-        return write(&dir.join("lastproof.cap"), &key.cap());
-    }
     let streams = read_streams(&read(&dir.join("streams.bin"))?)?;
     let start = Instant::now();
     let (table, statement) = key.circuit.fill(&streams)?;
