@@ -15,7 +15,9 @@ target/release/solana-squared prove \
 
 The key file is made if there is none, and the command prints its public key. Nobody has to know that key: a network that `keygen` made since 24 December 2026 takes proofs from everybody (`any_prover` in its manifest), through its public address if its [front](operating.md#face-strangers) names the sequencer. The public Devnet network of 23 December does not.
 
-**A stranger's proof helps and never holds up.** The sequencer gives a stranger a batch that none of the network's own provers has at that moment, and those may take the same batch beside it. So a batch settles by whichever proof is there first, and where the network's own provers are gone, by the strangers'. What strangers send that is no proof is looked at three times in the length of a lease, 30 seconds, and then the batch is the network's own provers' until the lease is over.
+**A stranger's proof helps and never holds up.** The sequencer gives a stranger a batch that none of the network's own provers has at that moment, and those may take the same batch beside it. So a batch settles by whichever proof is there first, and where the network's own provers are gone, by the strangers'.
+
+**Nor does one stranger hold up another.** A key costs nothing, so no stranger has a job for itself: you are given the one that strangers were given least often, others may be at it too, and the first good proof is taken. Where few batches wait and many prove, you may work for nothing. What is no proof costs whoever sends it a part of what the front takes from one address (`proofs`, 200 in ten minutes).
 
 An operator can name provers in `prover_keys`. Those are waited for like the network's own.
 
@@ -56,7 +58,7 @@ An empty batch takes as long as a full one. How much faster more cores make it w
 
 ## What a prover can do wrong
 
-The sequencer checks a proof as the committee and Solana do. The worst that a prover can do is waste its own lease, and then it is passed over for that batch while others ask. A lease does not get longer by asking again.
+The sequencer checks a proof as the committee and Solana do. The worst that one of the operator's provers can do is waste its own lease, and then it is passed over for that batch while others ask. A stranger's lease keeps nobody out. A lease does not get longer by asking again.
 
 A batch of a vault that takes proofs has two to be made: one that the committee checks before it signs, and one for Solana. The sequencer lends both at once, so two provers make them side by side, and the batch settles sooner by the shorter of the two. One prover makes them one after the other, and does not wait for the certificate between them.
 
@@ -72,7 +74,7 @@ A settlement costs the same whatever is in it, and Solana takes one after anothe
 
 A root settles all the batches under it, 64 at most, with 256 exits between them, by one transaction and the certificate of the last. The headers name the batches before them, so that certificate is of all.
 
-The sequencer decides by itself, and there is nothing to set. It measures how long a settlement and each kind of proof take. A batch is proved alone if Solana would come to it before it could be under a root, and is folded otherwise. A root is begun when Solana will need it by the time it is made, over the first two proofs that there are then, so that it has as many batches under it as could be folded until that moment. When Solana would wait and nothing is ready, the next batch is proved alone after all: a prover that takes a fold and does nothing holds up the others for its lease, which is twice as long as such a fold has taken here, and for 30 seconds at least.
+The sequencer decides by itself, and there is nothing to set. It measures how long a settlement and each kind of proof take. A batch is proved alone if Solana would come to it before it could be under a root, and is folded otherwise. A root is begun when Solana will need it by the time it is made, over the first two proofs that there are then, so that it has as many batches under it as could be folded until that moment. When Solana would wait and nothing is ready, the next batch is proved alone after all: one of the operator's provers that takes a fold and does nothing holds up the others for its lease, which is twice as long as such a fold has taken here, and for 30 seconds at least.
 
 Any two neighbours can be folded, so provers who know nothing of each other work side by side, and a batch that is late keeps back nobody but itself. A job has all that a fold needs: the two proofs and what they say, about a megabyte. The sequencer checks a fold as it checks any proof.
 

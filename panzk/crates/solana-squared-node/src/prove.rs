@@ -11,7 +11,8 @@
 //!
 //! A job is leased, and a prover that is gone loses it to the next that asks when the lease is over. Asking again does not make a lease longer.
 //! **Who may.** The provers in the sequencer's `prover_keys` are the operator's: a job that one of them has nobody else is given. With `any_prover` in the manifest every other key may prove as well. Such a stranger gets a
-//! job that none of the network's own has, and one of those still gets it beside it, so strangers make a batch sooner or leave it as it is.
+//! job that none of the network's own has, and one of those still gets it beside it, so strangers make a batch sooner or leave it as it is. Several strangers may have one job, since keys cost nothing and a
+//! lease for one alone would be had by whoever has most of them: the first good proof is taken.
 //!
 //! The sequencer checks what it gets as the committee and L1 do ([`crate::l1_proof`]), so the worst that a prover can do is to waste its own
 //! lease; it is then passed over for that batch while others ask.
@@ -63,7 +64,7 @@ pub struct Lease {
     pub job: Option<ProverJob>,
 }
 
-/// Whether nobody named this prover. The sequencer lends it a job that none of the network's own has, and does not wait for it.
+/// Whether nobody named this prover. The sequencer gives it a job that none of the network's own has, waits for nobody because of it, and gives the same job to other strangers too.
 pub fn is_stranger(id: u32) -> bool {
     id >= STRANGE
 }
