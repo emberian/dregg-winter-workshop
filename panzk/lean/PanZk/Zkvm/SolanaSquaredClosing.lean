@@ -123,7 +123,8 @@ structure LegW where
 
 /-- A leg that a proof shows. At `p`: the transaction, the account, the commitment after, `(lamports, asset)`, `(amount, _)`, the commitment before, `(count, slot)`, a cell that is not
 read; the hash of the key's names, its terms; and the proof (`takenM`). The proof is of one of the key's shapes, from the one commitment to the other, on the
-terms, and says what the account gained. -/
+terms, and says what the account gained. Neither the proof nor anybody's signature says the count: whoever makes the batch does, and the step book takes one of the generation the account is
+in and no other (`Book.MayBe`), so no such leg brings an account to its end (`Book.always_a_next`). -/
 def legM (p : W .u64) (inst : DW) : SemM LegW := do
   let zero ← constW 0#64
   let one ← constW 1#64

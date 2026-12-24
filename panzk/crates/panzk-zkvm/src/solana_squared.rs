@@ -114,7 +114,7 @@ use std::collections::BTreeMap;
 
 use crate::bushel_host::{Digest50, digest50};
 use dsig_solana_wire::claim_run::dg;
-use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE, carried, next_first};
+use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE, carried, next_first, update_of};
 use tree::Trie;
 
 pub type Digest = Digest50;
@@ -485,7 +485,7 @@ pub struct Leg<P> {
     pub commitment: Digest,
     pub deltas: Vec<Delta>,
     pub proof: P,
-    /// How many of the account's nonces it leaves out: what was signed for those is void after it.
+    /// How many of the account's nonces it leaves out, none past the generation of its key: what was signed for those is void after it.
     pub skip: u64,
 }
 
@@ -648,7 +648,7 @@ impl VkAccount {
         let mut v = self.clone();
         of_deltas(&g.deltas).for_each(|(a, n)| bump(&mut v.port, a, n));
         v.commitment = g.commitment;
-        v.nonce = self.nonce.checked_add(g.skip).and_then(|n| n.checked_add(1)).ok_or(Refused::Amount)?;
+        v.nonce = update_of(self.nonce, g.skip).ok_or(Refused::Amount)? + 1;
         Ok(v)
     }
 }
@@ -791,7 +791,7 @@ impl State {
             }
             Action::Upgrade { key, vk, skip, auth, admission } => {
                 let mut v = self.accounts.get(key)?.and_then(Account::as_vk).ok_or(Refused::NoSuchKeyAccount)?.clone();
-                let nonce = v.nonce.checked_add(*skip).ok_or(Refused::Amount)?;
+                let nonce = update_of(v.nonce, *skip).ok_or(Refused::Amount)?;
                 let tx = (cfg.handover_tx)(key, nonce, vk);
                 if member(&self.done, &tx)? {
                     return Err(Refused::Done);

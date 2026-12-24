@@ -150,18 +150,32 @@ theorem changeReadM_bwp {CallOk : SRec → Prop} {p : W .u64} (hp : p.id < n) :
   bstep s4 h8d
   refine .pure fun _ _ _ => ⟨by omega, by dlt, ⟨by wlt, by wlt⟩, ⟨by wlt, by wlt⟩, ⟨by wlt, by wlt⟩, by wlt⟩
 
+theorem ownM_bwp {CallOk : SRec → Prop} {b k : W .u64} (hb : b.id < n) (hk : k.id < n) :
+    SemBWP mem sponge CallOk V g true n es (ownM b k) (fun _ n' _ => n ≤ n' ∧ (V k.id).toNat / generation = (V b.id).toNat / generation) := by
+  unfold ownM
+  bstep x h1
+  bstep y h2
+  refine (SemBWP.of_semWP (wp_requireEqW (by wlt) (by wlt))).weaken ?_
+  intro _ _ _ _ ⟨_, _, h3⟩
+  have h3 := congrArg BitVec.toNat (h3 rfl)
+  rw [h1, h2, shr_toNat, shr_toNat] at h3
+  exact ⟨by omega, h3⟩
+
 theorem laterM_bwp {CallOk : SRec → Prop} {b how one : W .u64} (hb : b.id < n) (hw : how.id < n) (ho : one.id < n) (h1 : V one.id = 1#64) :
-    SemBWP mem sponge CallOk V g true n es (laterM b how one) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧ (V b.id).toNat ≤ (V o.id).toNat ∧ V o.id + 1#64 ≠ 0#64) := by
+    SemBWP mem sponge CallOk V g true n es (laterM b how one) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧ MayBe (V b.id) (V o.id) ∧ V o.id + 1#64 ≠ 0#64) := by
   unfold laterM
   bstep left h14a
   bstep n h14b
   bstep n1 h14c
   refine (SemBWP.of_semWP (wp_requireLtW (by wlt) (by wlt))).step ?_
   intro _ _ _ _ ⟨_, _, hless⟩
+  refine SemBWP.step (ownM_bwp (by wlt) (by wlt)) ?_
+  intro _ _ _ _ ⟨_, own⟩
   refine .pure fun _ _ _ => ⟨by omega, by wlt, ?_⟩
   have less := hless rfl
   rw [h14c, h1] at less
-  exact later_word h14b less
+  obtain ⟨later, ne⟩ := later_word h14b less
+  exact ⟨⟨later, own⟩, ne⟩
 
 theorem nextNonceM_bwp {CallOk : SRec → Prop} {k one : W .u64} (hk : k.id < n) (ho : one.id < n) (h1 : V one.id = 1#64) :
     SemBWP mem sponge CallOk V g true n es (nextNonceM k one) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧ V o.id = nextFirst (V k.id) ∧ nextFirst (V k.id) ≠ 0#64) := by
@@ -212,6 +226,6 @@ theorem agreeM_bwp (one : C 1 = stepContracts H Q 1) (two : C 2 = stepContracts 
 
 end
 
-#assert_std_axioms place_word gen_word later_word climbIn_bwp signedM_bwp sealM_bwp changeReadM_bwp laterM_bwp nextNonceM_bwp agreeM_bwp
+#assert_std_axioms place_word gen_word later_word climbIn_bwp signedM_bwp sealM_bwp changeReadM_bwp ownM_bwp laterM_bwp nextNonceM_bwp agreeM_bwp
 
 end PanZk.Zkvm.SolanaSquared.Book

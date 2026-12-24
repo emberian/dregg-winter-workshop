@@ -14,7 +14,9 @@ the list of its uses (`Uses`): every leg and every change of key the ledger took
 * `each_one_time_key_signs_once`: **in the life of an account no one-time key signs twice**, whatever changes of key lie between, one back to a key of before too. `old_keys_are_silent` is the same
   about what comes before and after one use: the keys of before a change sign nothing after it that they signed for.
 * `a_change_is_left`, `never_out_of_keys`: whatever batches without claims do, an account that can change its key still can; `a_change_is_taken`, `a_leg_is_taken`: and the ledger takes it, and a leg,
-  for any nonce from the account's on. What the holder of the keys does with that is `Holder`.
+  for any nonce of the generation from the account's on. What the holder of the keys does with that is `Holder`.
+* `always_a_next`: **nobody else brings an account to its end.** Whatever verifiers there are, and whatever the makers of the batches chose, an account that began at zero has, until its update `2 ^ 54 - 1`, a leg
+  and a change of key left. The nonce of a leg that a proof shows is its batch's maker's to name; it is of the generation the account is in (`inKey`), so an update takes one generation of `2 ^ 54` at most.
 
 All of it holds unless the blocks hashed are `Broken`.
 -/
@@ -212,10 +214,10 @@ theorem never_out_of_keys (nb : ¬ Broken H Q) {inst : Dg} {acts : List (Action 
   refine ⟨w, l, gw, uses, a_change_is_left uses (fun u m => (each u m).2) now, fun u m => (each u m).1, fun room => ?_⟩
   exact (each_one_time_key_signs_once nb uses room).imp_of_mem fun {a b} ma mb ne => ne (each a ma).1 (each b mb).1
 
-/-- **And the ledger takes the change.** The holder signs it for any nonce from the account's on that has a change left. The next key is registered and the change was not done; then the account has
+/-- **And the ledger takes the change.** The holder signs it for any nonce of the generation, from the account's on, that has a change left. The next key is registered and the change was not done; then the account has
 that key and a generation of one-time keys. -/
 theorem a_change_is_taken (bc : BookCfg H Q cfg) {inst : Dg} {s : L2State} {k x next : Dg} {v : VkAccount} (g : get (wide k) s.accounts = some (.vk v)) (key : v.vk = wide x)
-    {n : Nat} (later : v.nonce ≤ n) (small : n < 2 ^ 64) (free_ : v.floor = none) (left : n % 2 ^ keyDepth < changeKeys) (known : wide next ∈ s.registry)
+    {n : Nat} (later : v.nonce ≤ n) (own : n / generation = v.nonce / generation) (small : n < 2 ^ 64) (free_ : v.floor = none) (left : n % 2 ^ keyDepth < changeKeys) (known : wide next ∈ s.registry)
     (fresh : wide (chain H (handoverOf k next (w64 n))) ∉ s.done) {ps : Sig} {path : List Dg}
     (sig : SigOk H Q x n (chain H (changeOf H x k next (w64 n) inst)) ps path) :
     ∃ s', apply cfg (sigBackend H Q inst) s (.upgrade (wide k) (wide next) (n - v.nonce) (ps, path) (ps, path)) = some s' ∧
@@ -232,12 +234,12 @@ theorem a_change_is_taken (bc : BookCfg H Q cfg) {inst : Dg} {s : L2State} {k x 
   simp only [apply, g, count, tx]
   unfold rekey
   rw [ite_eq_left]
-  simp only [Bool.and_eq_true, Bool.not_eq_true']
-  exact ⟨⟨⟨by simpa using fresh, List.contains_iff_mem.2 known⟩, ok⟩, by rw [free_]; rfl⟩
+  simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq]
+  exact ⟨⟨⟨⟨by simpa using fresh, List.contains_iff_mem.2 known⟩, ok⟩, by rw [free_]; rfl⟩, own⟩
 
-/-- **So with a leg.** The holder signs it for any nonce from the account's on that a leg may have; the account, if it can pay, stands where the leg says, and goes on from the nonce after. -/
+/-- **So with a leg.** The holder signs it for any nonce of the generation, from the account's on, that a leg may have; the account, if it can pay, stands where the leg says, and goes on from the nonce after. -/
 theorem a_leg_is_taken {inst : Dg} {l : Ledger} {tx k x com cm : Dg} {d0 a d1 slot : Word} {v : VkAccount} (g : get (wide k) l = some (.vk v)) (key : v.vk = wide x)
-    (stands : v.commitment = wide cm) {n : Nat} (later : v.nonce ≤ n) (small : n < 2 ^ 64) (left : n % 2 ^ keyDepth < legKeys)
+    (stands : v.commitment = wide cm) {n : Nat} (later : v.nonce ≤ n) (own : n / generation = v.nonce / generation) (small : n < 2 ^ 64) (left : n % 2 ^ keyDepth < legKeys)
     (pays : solvent (adjust v.port (ofDeltas (deltasOf d0 a d1))) = true) {ps : Sig} {path : List Dg}
     (sig : SigOk H Q x n (chain H (legOf tx k com d0 a d1 cm x inst (w64 n) slot)) ps path) :
     leg (sigBackend H Q inst) (wide tx) slot.toNat l ⟨wide k, wide com, deltasOf d0 a d1, (ps, path), n - v.nonce⟩ =
@@ -248,9 +250,121 @@ theorem a_leg_is_taken {inst : Dg} {l : Ledger} {tx k x com cm : Dg} {d0 a d1 sl
   have ok : (sigBackend H Q inst).leg v.vk (legSt tx k com d0 a d1 cm (w64 n) slot) (ps, path) = true :=
     decide_eq_true ⟨tx, k, com, d0, a, d1, cm, x, w64 n, slot, key, rfl, by rw [e]; exact left, by rw [e]; exact sig⟩
   simp only [legSt, e] at ok
-  simp only [leg, g, VkAccount.states, VkAccount.after, count, stands, ok, pays, Bool.and_self, ite_true]
+  have turn : inKey v.nonce (n - v.nonce) = true := inKey_iff.2 (by rw [count]; exact own)
+  simp only [leg, g, VkAccount.states, VkAccount.after, count, stands, ok, pays, turn, Bool.and_self, ite_true]
+
+/-! ## Nobody else brings an account to its end -/
+
+/-- How many updates of the account `k` an action has: its legs of it, or a change of its key. -/
+def updatesOf (k : Key) : Action P → Nat
+  | .exec e => e.legs.countP fun g => g.key == k
+  | .upgrade j _ _ _ _ => if j = k then 1 else 0
+  | _ => 0
+
+theorem legAll_generation {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) {l l' : Ledger} {v : VkAccount}, legAll be tx slot l gs = some l' → get k l = some (.vk v) →
+    ∃ w, get k l' = some (.vk w) ∧ w.nonce / generation ≤ v.nonce / generation + gs.countP fun g => g.key == k
+  | [], l, l', v, h, g => by simp only [legAll, Option.some.injEq] at h; exact ⟨v, h ▸ g, Nat.le_add_right _ _⟩
+  | x :: gs, l, l', v, h, g => by
+    simp only [legAll] at h
+    split at h
+    · cases h
+    rename_i m e
+    obtain ⟨u, gu, _, _, em⟩ := leg_some e
+    have own := inKey_iff.1 (leg_inKey e gu)
+    subst em
+    by_cases q : x.key = k
+    · rw [q] at gu
+      obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g))
+      obtain ⟨w, gw, le⟩ := legAll_generation gs h (by rw [get_put, ite_eq_left q])
+      refine ⟨w, gw, ?_⟩
+      have more : (x :: gs).countP (fun g => g.key == k) = gs.countP (fun g => g.key == k) + 1 := List.countP_cons_of_pos (by simp [q])
+      have one : (u.after x).nonce / generation ≤ u.nonce / generation + 1 := by
+        show (u.nonce + x.skip + 1) / generation ≤ _
+        simp only [generation] at own ⊢
+        omega
+      omega
+    · obtain ⟨w, gw, le⟩ := legAll_generation gs h (by rw [get_put, ite_eq_right q]; exact g)
+      have same : (x :: gs).countP (fun g => g.key == k) = gs.countP (fun g => g.key == k) := List.countP_cons_of_neg (by simpa using q)
+      exact ⟨w, gw, by rw [same]; exact le⟩
+
+/-- **An update takes one generation at most**, whoever named its nonce. -/
+theorem generation_of_action {s s' : L2State} {act : Action P} {v : VkAccount} (h : apply cfg be s act = some s') (g : get k s.accounts = some (.vk v)) :
+    ∃ w, get k s'.accounts = some (.vk w) ∧ w.nonce / generation ≤ v.nonce / generation + updatesOf k act := by
+  obtain ⟨w, gw, _, how⟩ := vkAccount_needs_its_key h g
+  refine ⟨w, gw, ?_⟩
+  rcases how with rfl | ⟨e, rfl, _⟩ | ⟨vk, skip, auth, p, rfl, up⟩ | ⟨d, _, _, rfl⟩
+  · exact Nat.le_add_right _ _
+  · obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
+    obtain ⟨u, gu, le⟩ := legAll_generation _ el (writeAll_vk _ ew g)
+    obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans gw))
+    exact le
+  · simp only [apply, g] at h
+    have own := rekey_inKey h
+    rw [up.after]
+    show firstOfNext (v.nonce + skip) / generation ≤ v.nonce / generation + if k = k then 1 else 0
+    have one : firstOfNext (v.nonce + skip) / generation = v.nonce / generation + 1 := by
+      rw [firstOfNext, Nat.mul_div_cancel _ (show 0 < generation by decide), own]
+    rw [ite_eq_left rfl]
+    exact Nat.le_of_eq one
+  · exact Nat.le_add_right _ _
+
+theorem generation_of_batch : ∀ (acts : List (Action P)) {s s' : L2State} {v : VkAccount}, applyAll cfg be s acts = some s' → get k s.accounts = some (.vk v) →
+    ∃ w, get k s'.accounts = some (.vk w) ∧ w.nonce / generation ≤ v.nonce / generation + (acts.map (updatesOf k)).sum
+  | [], s, s', v, h, g => by obtain rfl := Option.some.inj h; exact ⟨v, g, Nat.le_add_right _ _⟩
+  | a :: as, s, s', v, h, g => by
+    simp only [applyAll] at h
+    split at h
+    · cases h
+    rename_i m e
+    obtain ⟨u, gu, one⟩ := generation_of_action e g
+    obtain ⟨w, gw, rest⟩ := generation_of_batch as h gu
+    refine ⟨w, gw, ?_⟩
+    rw [List.map_cons, List.sum_cons]
+    omega
+
+/-- What the step book asks of the nonce of a leg and of a change of key for the count that the account has come to (`Step.leg`, `Step.upgrade`). -/
+structure HasNext (n : Nat) : Prop where
+  word : (w64 n).toNat = n
+  turn : MayBe (w64 n) (w64 n)
+  leg : w64 n + 1#64 ≠ 0#64
+  change : nextFirst (w64 n) ≠ 0#64
+
+theorem hasNext_of {n : Nat} (h : n / generation + 1 < 2 ^ 54) : HasNext n := by
+  simp only [generation] at h
+  have word : (w64 n).toNat = n := w64_toNat (by omega)
+  refine ⟨word, ⟨Nat.le_refl _, rfl⟩, fun z => ?_, fun z => ?_⟩
+  · have := congrArg BitVec.toNat z
+    simp only [BitVec.toNat_add, word, BitVec.toNat_ofNat] at this
+    omega
+  · have := congrArg BitVec.toNat z
+    rw [nextFirst, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, BitVec.toNat_add, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, word] at this
+    simp only [BitVec.toNat_ofNat] at this
+    omega
+
+/-- **Nobody else brings an account to its end.** Take any batches, whoever made them and whatever they chose, under any verifiers: of signatures, of proofs, of programs. The account, if those batches
+have not `2 ^ 54` updates of it, has a count for a leg and for a change of key, in the step book's words; and the kernel takes the leg that its key proves and it can pay, and the change that its key
+agrees to, for the count it has come to. (An account begins at zero. A million updates of it a second for five hundred years are not so many.) -/
+theorem always_a_next {acts : List (Action P)} {s s' : L2State} {v : VkAccount} (run : applyAll cfg be s acts = some s') (g : get k s.accounts = some (.vk v))
+    (few : v.nonce / generation + (acts.map (updatesOf k)).sum + 1 < 2 ^ 54) :
+    ∃ w, get k s'.accounts = some (.vk w) ∧ HasNext w.nonce ∧
+      (∀ (tx : Digest) (slot : Nat) (x : Leg P), x.key = k → x.skip = 0 → be.leg w.vk (w.states tx slot x) x.proof = true → solvent (w.after x).port = true →
+        SolanaSquared.leg be tx slot s'.accounts x = some (put k (.vk (w.after x)) s'.accounts)) ∧
+      ∀ (vk : Digest) (auth p : P), vk ∈ s'.registry → cfg.handoverTx k w.nonce vk ∉ s'.done → be.handover w.vk (cfg.handoverTx k w.nonce vk) k w.nonce vk auth = true →
+        admits be w.floor vk p = true → ∃ t, apply cfg be s' (.upgrade k vk 0 auth p) = some t ∧ get k t.accounts = some (.vk { w with vk, nonce := firstOfNext w.nonce }) := by
+  obtain ⟨w, gw, le⟩ := generation_of_batch acts run g
+  refine ⟨w, gw, hasNext_of (by omega), fun tx slot x key none_ ok pays => ?_, fun vk auth p known fresh agreed adm => ?_⟩
+  · subst key
+    unfold SolanaSquared.leg
+    simp only [gw, ok, pays, none_, inKey_zero, Bool.and_self, ite_true]
+  · refine ⟨{ s' with accounts := put k (.vk { w with vk, nonce := firstOfNext w.nonce }) s'.accounts, done := cfg.handoverTx k w.nonce vk :: s'.done }, ?_,
+      by rw [get_put, ite_eq_left rfl]⟩
+    simp only [apply, gw, Nat.add_zero]
+    unfold rekey
+    rw [ite_eq_left]
+    simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq]
+    exact ⟨⟨⟨⟨by simpa using fresh, List.contains_iff_mem.2 known⟩, agreed⟩, adm⟩, trivial⟩
 
 #assert_std_axioms change_keeps_the_account a_key_is_of_its_generation uses_of_batch Uses.grows each_one_time_key_signs_once old_keys_are_silent a_change_is_left never_out_of_keys
-  a_change_is_taken a_leg_is_taken what_is_left_out_is_void
+  a_change_is_taken a_leg_is_taken what_is_left_out_is_void generation_of_batch hasNext_of always_a_next
 
 end PanZk.Zkvm.SolanaSquared.Book

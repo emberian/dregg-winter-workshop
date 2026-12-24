@@ -240,7 +240,7 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
 theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {items : List EvItem} {gs : List (Leg P)}
     {l₁ l : Ledger} (h : Mid H Q cfg be c s salt items gs l₁ l) (sigs : TakesSigs H Q be c.inst)
     {k vk m fl cm pt cm' pt' acc' : Dg} {d0 a d1 fn' fa' fv' : Word} {signed : Bool}
-    {n : Word} (later : m.b.toNat ≤ n.toNat) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : n + 1#64 ≠ 0#64) (moved : PortAdd pt d0 a d1 pt')
+    {n : Word} (turn : MayBe m.b n) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : n + 1#64 ≠ 0#64) (moved : PortAdd pt d0 a d1 pt')
     (lamports : fn' = c.fn + d0 ∧ Small fn') (flow_ : FlowAdd c.fa c.fv a d1 fa' fv')
     (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
     (new : ChainIn H Q Dg.zero [k, vk, ⟨m.a, n + 1#64, m.c, m.d⟩, fl, cm', pt'])
@@ -263,7 +263,7 @@ theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {ite
   have moved' := moved
   rw [← b.port] at moved'
   obtain ⟨gp, ep⟩ := port_adjust gv.port moved'
-  have count : v.nonce + (n.toNat - m.b.toNat) = n.toNat := by rw [b.nonce]; exact Nat.add_sub_of_le later
+  have count : v.nonce + (n.toNat - m.b.toNat) = n.toNat := by rw [b.nonce]; exact Nat.add_sub_of_le turn.later
   have enew := enc_vk (vk' := vk) (cm' := cm') (p := adjust v.port (ofDeltas (deltasOf d0 a d1))) (n := v.nonce + (n.toNat - m.b.toNat) + 1) b ea ((succ_word room).trans (by rw [count]))
   rw [ep] at enew
   have nlt : v.nonce + (n.toNat - m.b.toNat) + 1 < 2 ^ 64 := by rw [count, ← succ_word room]; exact BitVec.isLt _
@@ -285,8 +285,8 @@ theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {ite
     unfold SolanaSquared.leg
     simp only [show get g.key l = some (.vk v) from ga]
     rw [ite_eq_left]
-    rw [Bool.and_eq_true, hstates, b.vk]
-    exact ⟨hq, by rw [hafter]; exact solvent_of_good gp⟩
+    rw [Bool.and_eq_true, Bool.and_eq_true, hstates, b.vk]
+    exact ⟨⟨hq, by rw [hafter]; exact solvent_of_good gp⟩, inKey_iff.2 (by show (v.nonce + (n.toNat - m.b.toNat)) / _ = _; rw [count, b.nonce]; exact turn.own)⟩
   rw [← hafter] at gl li ha
   let it : EvItem := .call k cm' d0 a d1
   have hin : it.In H Q c.tx := (ChainIn.append.1 hl).1

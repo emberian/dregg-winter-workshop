@@ -263,7 +263,7 @@ theorem fallback_accepted {cfg : Config} {be : Backend P} {G : Gate} {s : L2Stat
     show exec cfg be s _ = _
     unfold exec clear
     simp only [does, hf, Bool.false_eq_true, ite_false, List.isEmpty_nil, Bool.true_or, Bool.not_true, writeAll, legAll, leg, g,
-      VkAccount.states, Nat.add_zero, hp, hport, funds, Bool.and_self, ite_true, amounts, List.map_nil, neg, adjust, List.foldl_nil, vault]
+      VkAccount.states, Nat.add_zero, inKey_zero, hp, hport, funds, Bool.and_self, ite_true, amounts, List.map_nil, neg, adjust, List.foldl_nil, vault]
     rfl
   · rw [get_put, ite_eq_left rfl]
 

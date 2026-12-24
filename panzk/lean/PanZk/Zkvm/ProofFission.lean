@@ -72,12 +72,14 @@ theorem legAll_put {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} (v : Ac
     split at h
     · cases h
     rename_i l₁ e
-    obtain ⟨u, gu, ok, sol, rfl⟩ := leg_some e
+    obtain ⟨u, gu, ok, sol, l1⟩ := leg_some e
+    have own := leg_inKey e gu
+    subst l1
     have there : (get k (put g.key (.vk (u.after g)) l)).isSome := by rw [get_put, ite_eq_right (Ne.symm m.1)]; exact hk
     have e' : leg be tx slot (put k v l) g = some (put k v (put g.key (.vk (u.after g)) l)) := by
       unfold leg
       rw [get_put, ite_eq_right m.1, gu]
-      simp only [ok, sol, Bool.and_self, ite_true]
+      simp only [ok, sol, own, Bool.and_self, ite_true]
       rw [put_comm (Ne.symm m.1) _ _ (by rw [gu]; rfl) hk]
     simp only [legAll, e']
     exact legAll_put v gs there m.2 h
@@ -253,7 +255,7 @@ theorem fissioned_subchain_telescopes (F : FissionedChainSpec S I) {cfg : Config
       have sol : solvent (F.port r.post) = true := post ▸ F.solvent_step r.pre r.input guard
       simp only [legAll, leg, hot₁, hotAccount, VkAccount.states, VkAccount.after, Nat.add_zero]
       simp only [Nat.add_zero] at shown
-      simp only [shown, port, sol, Bool.and_self, ite_true]
+      simp only [shown, port, sol, inKey_zero, Bool.and_self, ite_true]
     have one : apply cfg be s (.exec (rowExec F hot (r, x))) = some { s with
         accounts := put hot (hotAccount F vk floor r.post (n + 1)) l₁, fees := s.fees + x.fee, done := x.tx :: s.done } := by
       refine exec_accepts (l := put hot (hotAccount F vk floor r.post (n + 1)) l₁) (c.does _ List.mem_cons_self) ?_ (.inl rfl) List.nodup_nil

@@ -77,13 +77,13 @@ theorem session_settles {P : Type} {be : Backend P} (K : Host B) {os : List B.Ca
     (proved : be.leg v.vk (v.states tx slot g) g.proof = true)
     (after : g.commitment = (BushelSpec.settlement K.H dom n s s' rs).commitment)
     (deltas : ∀ a, DeltaVec.net g.deltas a = K.sense.sign * DeltaVec.net (BushelSpec.settlement K.H dom n s s' rs).deltas a)
-    (pays : SolanaSquared.solvent (v.after g).port = true) :
+    (pays : SolanaSquared.solvent (v.after g).port = true) (own : SolanaSquared.inKey v.nonce g.skip = true) :
     SolanaSquared.leg be tx slot l g = some (SolanaSquared.put g.key (.vk (v.after g)) l) ∧
       (v.after g).commitment = K.H (n + rs.length, s') ∧ (v.after g).nonce = v.nonce + g.skip + 1 ∧
       (∀ a, SolanaSquared.net (v.after g).port a = SolanaSquared.net v.port a + K.sense.sign * DeltaVec.net (BushelSpec.receiptDeltas rs) a) ∧
       spineTouches (rs ++ [BushelSpec.settlement K.H dom n s s' rs]) = 1 := by
   refine ⟨?_, after, rfl, fun a => ?_, B.session_settles_in_one_touch K.H dom spine K.p os n s s' rs h⟩
-  · simp only [SolanaSquared.leg, at_, proved, pays, Bool.and_self, ite_true]
+  · simp only [SolanaSquared.leg, at_, proved, pays, own, Bool.and_self, ite_true]
   · show SolanaSquared.net (SolanaSquared.adjust v.port (SolanaSquared.ofDeltas g.deltas)) a = _
     rw [SolanaSquared.net_adjust, SolanaSquared.net_ofDeltas, deltas]; rfl
 
@@ -235,7 +235,7 @@ theorem stalled_peer_leaves {P : Type} {cfg : Config} {be : Backend P} (M : Boun
   · simp only [SolanaSquared.legAll, SolanaSquared.leg, SolanaSquared.putAll, List.foldl_nil, at_, proved, after, Bool.true_and]
     have : SolanaSquared.solvent [(M.asset, (M.escrow - a'.paid : Int))] = true := by
       simp only [SolanaSquared.solvent, List.all_cons, List.all_nil, Bool.and_true, decide_eq_true_eq]; omega
-    simp only [this, ite_true]
+    simp only [this, SolanaSquared.inKey_zero, Bool.and_self, ite_true]
   · intro b
     simp only [SolanaSquared.flow, SolanaSquared.wrote, List.flatMap_nil, List.flatMap_cons, SolanaSquared.net_append, SolanaSquared.net_ofDeltas,
       SolanaSquared.amounts, List.map_cons, List.map_nil, SolanaSquared.net, DeltaVec.net, exact_]

@@ -891,6 +891,81 @@ fn a_payment_is_signed_again_with_the_next_one_time_key() {
     assert_eq!(a.ledger.get(&a.at).unwrap().as_vk().unwrap().nonce, 1_101);
 }
 
+/// Whether the program itself takes the tape, whatever ledger its maker says it ends in.
+fn program_takes(b: &Batch) -> bool {
+    let t = b.proving_tape();
+    step_book().execute_with_args(0, 0, 0, &t.inst, FUEL, t.pre, t.arena()).is_ok_and(|e| e.statement.outcome == SemOutcome::Ok)
+}
+
+/// **Nobody uses up the nonces of an account that they do not hold.** A leg that is left as a claim, as a pool's is, has the nonce that the batch's maker writes. It may leave out what the generation of the
+/// account's key has, and the account goes on; one that leaves out all to the end, or a single one more than the generation has, is refused, by the kernel, by the batch and by the program on a tape that says so.
+/// So is a change of key. Before, two such legs left an account that nothing could be done with.
+#[test]
+fn the_last_nonce_is_nobodys_to_name() {
+    let v = VkAccount { vk: wide(&r(77)), floor: None, commitment: wide(&r(1)), port: vec![(NATIVE, 0)], nonce: 7 };
+    let next = keys(1).vk();
+    let from = Ledger::genesis(vec![(r(40), Account::Vk(v))], &[next]).unwrap();
+    let leg = |salt, auth| Transaction { salt: r(salt), legs: vec![StepLeg { key: r(40), commitment: r(2), moves: Moves::default(), auth }], ..Transaction::default() };
+    for n in [u64::MAX - 1, u64::MAX, 1_024, 6] {
+        let mut b = Batch::new(INST, &from);
+        assert!(b.clone().transaction(&leg(1, Auth::ClaimedFor(n))).is_err() && b.upgrade(r(40), next, Auth::ClaimedFor(n)).is_err(), "{n}");
+    }
+    // The word of the tape, whoever wrote it. The leg is the last item but the transaction's end; the change of key is alone.
+    let mut one = Batch::new(INST, &from);
+    one.transaction(&leg(1, Auth::Claimed)).unwrap();
+    let mut change = Batch::new(INST, &from);
+    change.upgrade(r(40), next, Auth::Claimed).unwrap();
+    for (b, at) in [(&one, 20 + 4 + 12 + 4), (&change, 20 + 4)] {
+        assert_eq!((b.tape[at + 9], b.tape[at + 31]), (7, 0), "the account's nonce, and none left out");
+        let with = |skip: u64| {
+            let mut b = b.clone();
+            b.tape[at + 31] = skip << 1;
+            program_takes(&b)
+        };
+        assert!(with(0) && with(1_016));
+        for skip in [1_017, 1_018, 1 << 20, (1 << 63) - 8, (1 << 63) - 1] {
+            assert!(!with(skip), "{skip}");
+        }
+    }
+    // The account goes on from the last of its generation, by a leg and by a change of key.
+    let mut b = Batch::new(INST, &from);
+    b.transaction(&leg(1, Auth::ClaimedFor(1_023))).unwrap();
+    b.transaction(&leg(2, Auth::Claimed)).unwrap();
+    b.upgrade(r(40), next, Auth::Claimed).unwrap();
+    b.run().unwrap();
+    assert_eq!(b.ledger().get(&r(40)).unwrap().as_vk().unwrap().nonce, 2_048);
+}
+
+/// **A signature for another generation is none, though the key is of that generation.** An account at the nonce 5 has a key whose one-time keys are of the next generation. The program and L1 refuse its
+/// leg for the nonce 1,030; with the same items, an account that has come to 1,026 goes on.
+#[test]
+fn a_signature_stays_in_the_accounts_generation() {
+    let mut a = Lived::new(47, 1_024);
+    a.keys = Keys::new([47; 32]).next(0, 0).unwrap();
+    let at = |nonce| {
+        let v = VkAccount { vk: wide(&a.keys.vk()), floor: None, commitment: wide(&r(1)), port: vec![(NATIVE, 0)], nonce };
+        Ledger::genesis(vec![(a.at, Account::Vk(v))], &[]).unwrap()
+    };
+    let signed = Lived { ledger: at(1_024), keys: a.keys.clone(), at: a.at };
+    let mut b = Batch::new(INST, &signed.ledger);
+    b.transaction(&signed.leg_for(&b, 1, 1_030).unwrap()).unwrap();
+    both(&signed.ledger, &b).unwrap();
+    // The items of that batch on another ledger, whose tree has the same siblings.
+    let on = |nonce: u64| {
+        let from = at(nonce);
+        let mut c = Batch::new(INST, &from);
+        let leg = 20 + 4 + 12 + 4;
+        assert_eq!((b.tape[leg + 9], b.tape[leg + 31]), (1_024, 6 << 1 | 1));
+        c.tape.truncate(20);
+        c.tape.extend(&b.tape[20..]);
+        (c.far, c.refs) = (b.far.clone(), b.refs.clone());
+        (c.tape[leg + 9], c.tape[leg + 31]) = (nonce, (1_030 - nonce) << 1 | 1);
+        (program_takes(&c), on_l1(&from, &c).is_ok_and(|r| r.c.idle()))
+    };
+    assert_eq!(on(1_026), (true, true));
+    assert_eq!((on(5), on(1_023)), ((false, false), (false, false)));
+}
+
 /// What a holder signs for next ([`plan`]), over whatever it signed and nobody took: no nonce twice for a leg, a change for one of its own, and always something.
 #[test]
 fn a_holder_has_a_next() {
