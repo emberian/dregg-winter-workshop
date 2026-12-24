@@ -83,10 +83,45 @@ struct Waiting {
     action: MempoolAction,
     /// Its item in the public part; `None` for a blind order.
     item: Option<usize>,
+    /// Why the sequencer put it in by itself, if it did.
+    own: Option<Own>,
     at_risk: u64,
     promised: bool,
     /// Answered with the desk's JSON when the batch is certified.
     desk: bool,
+}
+
+/// An action that nobody sent for this batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Own {
+    /// An intent of the window.
+    Window,
+    /// The house's answer to the action that is this item.
+    Answer(usize),
+}
+
+/// What a draft that could not be proved had that no draft can have now.
+struct HeldBack {
+    /// The batch it was to be.
+    seq: u64,
+    since_ms: u64,
+    /// The first entry of L1's queue that cannot be taken in; `None` when not even a batch with nothing in it can be made.
+    entry: Option<u64>,
+    why: String,
+}
+
+/// The first of `n` things in their order with which what was good before is not, and why. `good(k)` asks it of the first `k`; of all of them the answer is `why`, and it was no.
+fn first_bad(n: usize, why: String, mut good: impl FnMut(usize) -> Result<(), String>) -> Result<(usize, String), String> {
+    good(0)?;
+    let (mut lo, mut hi, mut why) = (0, n, why);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        match good(mid) {
+            Ok(()) => lo = mid,
+            Err(e) => (hi, why) = (mid, e),
+        }
+    }
+    Ok((lo, why))
 }
 
 /// A batch as it was proposed: what the log has of it.
@@ -326,6 +361,9 @@ pub(super) struct Sequencer {
     heirs_ms: Option<u64>,
     handed_ms: Option<u64>,
     stuck: Option<Stuck>,
+    /// How many drafts could not be proved since the start, and what still keeps something out of the next one.
+    unprovable: u64,
+    held_back: Option<HeldBack>,
     /// The batch that was made when it was proposed, by the digest of its public part.
     made: Option<(Digest, Assembled)>,
     /// When L1 last settled a batch, or there was last none to settle.
@@ -463,6 +501,8 @@ impl Sequencer {
             heirs_ms: None,
             handed_ms: None,
             stuck: None,
+            unprovable: 0,
+            held_back: None,
             made: None,
             moved_ms: 0,
         })
@@ -524,6 +564,7 @@ impl Sequencer {
             "next_seq": next, "next_slot": self.head.ledger.slot + 1 + (next - self.head.seq), "reservation_seq": next + 1,
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
             "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
+            "unprovable": json!({ "count": self.unprovable, "held_back": self.held_back.as_ref().map(|u| json!({ "seq": u.seq, "entry": u.entry, "for_ms": c.now_ms.saturating_sub(u.since_ms), "why": u.why })) }),
             "slot_orders": c.slots.as_ref().filter(|_| self.open_round(c)).map(|s| json!({
                 "lane_hex": hex::encode(c.com.lane(self.head.seq, self.round(c)).bytes()), "anchor_hex": hex::encode(prev), "pair": pair,
                 "pairs": s.com.rules().pairs, "key_set_bytes": s.key_set(), "sealed_across_rounds": s.seals_twins(),
@@ -630,7 +671,9 @@ impl Sequencer {
     /// See to it that there is a draft, and that one with nothing in it has L1's latest deposits.
     fn begin(&mut self, c: &mut Common) -> Result<(), String> {
         let first = self.head.ledger.inbox;
-        let queue = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|d| d.index >= first).take(MOST_DEPOSITS);
+        // An entry with which this batch cannot be made is tried again with the next.
+        let bad = self.held_back.as_ref().filter(|u| u.seq == self.head.seq).and_then(|u| u.entry);
+        let queue = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|d| d.index >= first && bad.is_none_or(|n| d.index < n)).take(MOST_DEPOSITS);
         let mut entries: Vec<Entry> = queue.enumerate().take_while(|(i, d)| d.index == first + *i as u64).map(|(_, d)| d.to_entry()).collect::<Result<_, _>>()?;
         let idle = self.waiting.is_empty() && self.blind.is_empty();
         if self.draft.as_ref().is_some_and(|d| !idle || d.deposits() >= entries.len()) {
@@ -672,7 +715,7 @@ impl Sequencer {
             }
             let item = draft.items().len();
             draft.offer(&mut c.env, action.clone().into())?;
-            self.waiting.push(Waiting { req_id: None, action: action.clone(), item: Some(item), at_risk: 0, promised: false, desk: true });
+            self.waiting.push(Waiting { req_id: None, action: action.clone(), item: Some(item), own: Some(Own::Window), at_risk: 0, promised: false, desk: true });
         }
         Ok(())
     }
@@ -741,7 +784,7 @@ impl Sequencer {
         draft.hold(key)?;
         self.blind.insert(o.ticket, o);
         let promised = self.promise(fee);
-        self.waiting.push(Waiting { req_id, action, item: None, at_risk: fee, promised, desk: false });
+        self.waiting.push(Waiting { req_id, action, item: None, own: None, at_risk: fee, promised, desk: false });
         Ok(())
     }
 
@@ -766,8 +809,8 @@ impl Sequencer {
         let made = draft.item(&c.env, action.clone(), seed_hex)?;
         draft.offer(&mut c.env, made)?;
         let promised = self.promise(at_risk);
-        let hall = matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } });
-        self.waiting.push(Waiting { req_id, action, item: Some(item), at_risk, promised, desk });
+        let (hall, asked) = (matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } }), item);
+        self.waiting.push(Waiting { req_id, action, item: Some(item), own: None, at_risk, promised, desk });
         // The house answers the order in the same batch. What it cannot do now it does at the next one.
         while let Some(action) = self.draft.as_ref().filter(|_| hall).and_then(|d| d.house_next(&c.env)) {
             let draft = self.draft.as_mut().ok_or("no draft")?;
@@ -775,7 +818,7 @@ impl Sequencer {
             if draft.offer(&mut c.env, action.clone().into()).is_err() {
                 break;
             }
-            self.waiting.push(Waiting { req_id: None, action, item: Some(item), at_risk: 0, promised: false, desk: true });
+            self.waiting.push(Waiting { req_id: None, action, item: Some(item), own: Some(Own::Answer(asked)), at_risk: 0, promised: false, desk: true });
         }
         Ok(())
     }
@@ -955,31 +998,38 @@ impl Sequencer {
         Ok(a)
     }
 
-    /// Make the draft the next batch, in the slot that `by` won where there are many producers. Who waits for it stays in `waiting`. A locked batch is one that everybody goes on from,
-    /// so one that could not be proved is not proposed: `None`, and whoever waited for it is told.
-    fn close(&mut self, c: &mut Common, by: Option<u64>, out: &mut Effects) -> Result<Option<Proposal>, String> {
-        let d = self.draft.as_ref().ok_or("no draft")?;
-        let n = d.deposits();
-        let deposits = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|x| x.index >= self.head.ledger.inbox).take(n);
-        let public = PublicPart {
+    /// The draft as the public part of the next batch, in the slot that `by` won where there are many producers, with its first `items` actions and its first `entries` of L1's queue.
+    fn public(&self, c: &Common, by: Option<u64>, items: usize, entries: usize) -> Result<PublicPart, String> {
+        let items = self.draft.as_ref().ok_or("no draft")?.items()[..items].to_vec();
+        let deposits = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|x| x.index >= self.head.ledger.inbox).take(entries);
+        Ok(PublicPart {
             slot: by.or_else(|| Self::slot(c)).ok_or("the ledger has not begun")?,
             inbox: self.head.ledger.inbox,
             deposits: deposits.map(|x| Ok(hex::encode(x.to_entry()?.to_bytes()))).collect::<Result<_, String>>()?,
-            items: d.items().to_vec(),
+            tables: c.env.tables_in(&items),
+            items,
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
             keys: c.told.iter().filter(|(k, _)| !self.head.seats.has(k.0, k.1)).map(|(_, r)| hex::encode(wire::encode_registration(r))).collect(),
-            tables: c.env.tables_in(d.items()),
-        };
+        })
+    }
+
+    /// Make the draft the next batch, in the slot that `by` won where there are many producers. Who waits for it stays in `waiting`. A locked batch is one that everybody goes on from,
+    /// so one that could not be proved is not proposed: `None`, and what spoils it is left out of the next draft ([`Self::take_apart`]).
+    fn close(&mut self, c: &mut Common, by: Option<u64>, out: &mut Effects) -> Result<Option<Proposal>, String> {
+        let d = self.draft.as_ref().ok_or("no draft")?;
+        let (items, entries) = (d.items().len(), d.deposits());
+        let public = self.public(c, by, items, entries)?;
         let made = self.rehearse(c, &public);
         let public = public.to_bytes();
         match made {
-            Ok(a) => self.made = Some((PublicPart::digest(&public), a)),
+            Ok(a) => {
+                self.made = Some((PublicPart::digest(&public), a));
+                self.held_back.take_if(|u| u.seq != self.head.seq || u.entry.is_none());
+            }
             Err(e) => {
+                self.unprovable += 1;
                 out.push(alert("batch_unprovable", format!("batch {} is not proposed: {e}", self.head.seq)));
-                for (req_id, _) in self.unmade(out) {
-                    out.extend(tell(req_id, Err(format!("the batch with it could not be proved, and was not made: {e}"))));
-                }
-                self.reservations.clear();
+                self.take_apart(c, by, (items, entries), e, out)?;
                 return Ok(None);
             }
         }
@@ -993,6 +1043,59 @@ impl Sequencer {
         self.blind.clear();
         self.reservations.clear();
         Ok(Some(p))
+    }
+
+    /// The draft cannot be proved, because of `why`. Find the one action with which it cannot, tell whoever sent it, and have the others wait for the next draft; or the one entry of L1's queue,
+    /// and take in none from there on for now. When not even a batch with nothing in it can be made, everybody is told.
+    fn take_apart(&mut self, c: &mut Common, by: Option<u64>, (items, entries): (usize, usize), why: String, out: &mut Effects) -> Result<(), String> {
+        let mut good = |items: usize, entries: usize| self.public(c, by, items, entries).and_then(|p| self.rehearse(c, &p).map(drop));
+        let first = self.head.ledger.inbox;
+        let (entry, why) = match first_bad(items, why, |n| good(n, entries)) {
+            Ok((at, e)) => {
+                self.refuse(at, &e, out);
+                return Ok(());
+            }
+            Err(e) if entries == 0 => (None, e),
+            Err(e) => match first_bad(entries, e, |n| good(0, n)) {
+                Ok((at, e)) => (Some(first + at as u64), e),
+                Err(e) => (None, e),
+            },
+        };
+        let since_ms = self.held_back.as_ref().filter(|u| u.entry == entry).map_or(c.now_ms, |u| u.since_ms);
+        for (req_id, action) in self.unmade(out) {
+            match entry {
+                Some(_) => self.queue.push_back((req_id, action)),
+                None => out.extend(tell(req_id, Err(format!("no batch can be made now: {why}")))),
+            }
+        }
+        if let Some(n) = entry {
+            out.push(alert("queue_entry_unprovable", format!("no batch can take in entry {n} of L1's queue, and none after it is taken in: {why}")));
+        }
+        self.held_back = Some(HeldBack { seq: self.head.seq, since_ms, entry, why });
+        Ok(())
+    }
+
+    /// Leave the action that is item `at` out, and have the others wait for the next draft. The house's answer goes with what it answers, which it would answer so again.
+    fn refuse(&mut self, at: usize, why: &str, out: &mut Effects) {
+        let at = self.waiting.iter().find(|w| w.item == Some(at)).and_then(|w| if let Some(Own::Answer(n)) = w.own { Some(n) } else { None }).unwrap_or(at);
+        let (bad, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting).into_iter().partition(|w| w.item == Some(at));
+        self.waiting = rest.into_iter().filter(|w| !matches!(w.own, Some(Own::Answer(_)))).collect();
+        for w in bad {
+            self.unpromise(&w);
+            if let Some(i) = intent_of(&w.action) {
+                self.window.retain(|a| intent_of(a) != Some(i));
+            }
+            out.extend(tell(w.req_id, Err(format!("a batch with it could not be proved: {why}"))));
+        }
+        let again = self.unmade(out);
+        self.queue.extend(again);
+    }
+
+    fn unpromise(&mut self, w: &Waiting) {
+        if w.promised {
+            self.open = self.open.saturating_sub(u128::from(w.at_risk));
+            self.desk.iter_mut().for_each(|d| d.settled(w.at_risk));
+        }
     }
 
     fn log(&self, c: &Common, wal: &mut Wal, p: &Proposal) -> Result<(), String> {
@@ -1299,7 +1402,7 @@ impl Sequencer {
         all.extend(std::mem::take(&mut self.queue));
         for (req_id, action) in all {
             let desk = desks(&action);
-            let w = |item| Waiting { req_id, action: action.clone(), item, at_risk: 0, promised: false, desk };
+            let w = |item| Waiting { req_id, action: action.clone(), item, own: None, at_risk: 0, promised: false, desk };
             match (taken.get(&of(&action)), order_of(&action)) {
                 (Some(i), _) => waiting.push(w(Some(*i))),
                 (None, Some(o)) if blind.orders.contains(&o) => waiting.push(w(None)),
@@ -1318,10 +1421,7 @@ impl Sequencer {
         (self.draft, self.since) = (None, None);
         let mut again = vec![];
         for w in all {
-            if w.promised {
-                self.open = self.open.saturating_sub(u128::from(w.at_risk));
-                self.desk.iter_mut().for_each(|d| d.settled(w.at_risk));
-            }
+            self.unpromise(&w);
             let over = matches!(&w.action, MempoolAction::SubmitBlindOrder { lane_hex, .. } if lane_of_hex(lane_hex).map_or(true, |l| l.seq < self.head.seq));
             if over {
                 out.extend(tell(w.req_id, Err("the round this was sealed to is over, and nobody can open it: seal it for the next".into())));
@@ -2035,6 +2135,31 @@ impl Sequencer {
             WireMsg::PublishDaStrip { .. } | WireMsg::DaSampleReply { .. } => Ok(vec![]),
             _ => Err("not a message for the sequencer".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod apart {
+    use super::first_bad;
+
+    /// However many there are and whichever spoils the batch, it is that one and no other, and it takes few batches to find.
+    #[test]
+    fn the_one_that_spoils_a_batch_is_found() {
+        for n in 1..40 {
+            for bad in 0..n {
+                let mut made = 0;
+                let good = |k: usize| {
+                    made += 1;
+                    if k <= bad { Ok(()) } else { Err(format!("claim of {bad}")) }
+                };
+                assert_eq!(first_bad(n, format!("claim of {bad}"), good), Ok((bad, format!("claim of {bad}"))));
+                assert!(made <= 7, "{made} batches for one of {n}");
+            }
+        }
+        // Of two the first, and then the other.
+        assert_eq!(first_bad(9, "8".into(), |k| if k <= 3 { Ok(()) } else { Err("3".into()) }).unwrap().0, 3);
+        // What is wrong without any of them is none's.
+        assert_eq!(first_bad(5, "5".into(), |_| Err("the pool".into())), Err("the pool".into()));
     }
 }
 

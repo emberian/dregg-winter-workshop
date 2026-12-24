@@ -160,6 +160,15 @@ pub fn unready(role: RoleKind, l1: &L1Watch, status: &Value) -> Vec<String> {
     if let Some(n) = payer.filter(|_| role == RoleKind::Sequencer && vault["frozen"] != true) {
         why.push(format!("the account that pays for its transactions has {n} lamports: fill it up before batches stop settling"));
     }
+    let held = &status["unprovable"]["held_back"];
+    if held.is_object() && vault["frozen"] != true {
+        let for_ms = held["for_ms"].as_u64().unwrap_or(0);
+        match held["entry"].as_u64() {
+            Some(n) if for_ms > STANDS_MS => why.push(format!("entry {n} of L1's queue, and none after it, can be taken in for {} s: {}", for_ms / 1_000, held["why"].as_str().unwrap_or(""))),
+            Some(_) => {}
+            None => why.push(format!("no batch can be made at {}: {}", held["seq"], held["why"].as_str().unwrap_or(""))),
+        }
+    }
     // The process is up and answers, and nothing settles. Nobody sees that unless it is said here.
     let s = &status["standing"];
     let for_ms = s["for_ms"].as_u64().unwrap_or(0);
@@ -197,6 +206,8 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("batches_unsettled", false, "Batches sequenced and not settled on L1", "/unsettled"),
     ("batch_standing_milliseconds", false, "How long the first unsettled batch has waited since one settled; absent when there is none", "/standing/for_ms"),
     ("batch_stuck", false, "1 when a locked batch cannot be proved, and nothing goes on", "/standing/stuck"),
+    ("batches_unprovable_total", true, "Drafts that could not be proved, and were made again without what spoiled them", "/unprovable/count"),
+    ("queue_entry_held_back", false, "Entry of L1's queue with which no batch can be proved; absent when there is none", "/unprovable/held_back/entry"),
     ("requests_waiting", false, "Requests that wait for the next batch", "/waiting"),
     ("promised_lamports", false, "Lamports promised and not settled", "/promised_lamports"),
     ("headroom_lamports", false, "Lamports the bond still covers promises of", "/headroom_lamports"),
@@ -266,6 +277,13 @@ mod tests {
         assert!(standing(STANDS_MS, false).is_empty(), "it is on its way");
         assert!(standing(STANDS_MS + 1, false)[0].contains("batch 75 has not settled for 180 s: 7 proofs"));
         assert_eq!(standing(0, true).len(), 1, "one that nobody can prove waits for nothing");
+        let held = |for_ms: u64, entry: Value| {
+            let mut s = good.clone();
+            s["unprovable"] = json!({ "count": 1, "held_back": { "seq": 9, "entry": entry, "for_ms": for_ms, "why": "a claim" } });
+            unready(RoleKind::Sequencer, &l1, &s)
+        };
+        assert!(held(STANDS_MS, json!(5)).is_empty() && held(STANDS_MS + 1, json!(5))[0].contains("entry 5"));
+        assert!(held(0, Value::Null)[0].contains("no batch can be made at 9: a claim"));
         assert!(l1.wants_payer());
         l1.payer_has(LEAST_PAYER);
         assert!(!l1.wants_payer() && unready(RoleKind::Sequencer, &l1, &good).is_empty());

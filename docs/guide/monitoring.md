@@ -26,6 +26,7 @@ Use `/ready` for alerts and rollouts, and `/health` only to see whether to resta
 * it is a light client and lacks the last settled state;
 * it makes batches, and the account that pays for its transactions has less than 20,000,000 lamports, some 25 batches by proof;
 * it makes batches, and for three minutes none has settled while one waits. The reason names the batch, says whether it lacks a proof, signatures or Solana, and quotes the last refusal;
+* it makes batches, and for three minutes an entry of Solana's queue cannot be taken in, or not even an empty batch can be made. `unprovable` in `/status` says which and why;
 * it makes batches, and nobody can prove a locked one. It then takes nothing more. No member has signed that batch's header, so a corrected node goes on from it after a restart.
 
 The front passes `/health`, `/status` and `/state` to strangers. It does not pass `/ready` or `/metrics`.
@@ -42,6 +43,7 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `vault_wind_slots_left` | below a few days. At zero anybody may freeze the vault for good |
 | `batches_unsettled` | it grows. Solana takes batches slower than they are made |
 | `batch_standing_milliseconds` | above 180,000. `standing` in `/status` names the batch and says what it waits for |
+| `queue_entry_held_back` | it is there at all. A deposit or a message on Solana waits, and so does all after it |
 | `batch_stuck` | 1. Correct the node and restart it |
 | `l1_answer_age_milliseconds` | above 10,000 |
 | `l1_actions_refused_total` | it rises. `last_refusal` under `l1` in `/status` says what Solana refused |
@@ -62,7 +64,8 @@ An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `
 | `committee_double_vote`, `committee_bad_release` | a sequencer | A member voted for two batches in one round, or released what does not open the batch. `detail` names the member |
 | `zoda_strip` | the watchtower | The operator signed data that does not open under its header |
 | `batch_late`, `wind_out` | the watchtower | A batch waits for its operator, or none came for so long that the vault is wound out |
-| `batch_unprovable` | a sequencer | A batch was not proposed because nobody could prove it, or a locked one cannot be proved |
+| `batch_unprovable` | a sequencer | A batch was not proposed because nobody could prove it, or a locked one cannot be proved. Of one that was not proposed, the action that spoiled it is refused and the others go into the next |
+| `queue_entry_unprovable` | a sequencer | No batch can take in this entry of Solana's queue. Batches go on without it and the ones after it, and it is tried again with each |
 | `hand_over` | a member | It could not sign the next committee's entry. Nothing settles after this epoch until a quorum has |
 | `epoch_over` | a member | It has handed over, and its secrets are gone. This is as it should be |
 | `producer` | a producer | A slot it won made no block, or a tick failed |
