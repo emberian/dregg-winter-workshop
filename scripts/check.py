@@ -1689,7 +1689,7 @@ def of_main(root, crate, target, filters):
     me, bus = "check-desk", BUS / "xbus.jsonl"                # a peer of the bus, joined once: a reply to a name it does not know goes to all
     asked = f"'{me} {crate} {target} {' '.join(filters)}' on "
     pos = bus.stat().st_size
-    ts = str(int(time.time() * 1000))
+    ts = f"{int(time.time() * 1000)}-{os.getpid()}"           # two lanes asked in one millisecond, and one file had half of each
     d = I.ROOTS["dregg-forge"] / "loop/requests"
     r = subprocess.run([*SSH[:-1], "dregg-forge", f"cat > {d}/{ts}.new && mv {d}/{ts}.new {d}/{ts}.json"], text=True,
                        input=json.dumps({"lane": me, "crate": crate, "target": target, "filters": " ".join(filters)}))
