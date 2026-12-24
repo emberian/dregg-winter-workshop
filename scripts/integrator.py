@@ -2019,10 +2019,12 @@ def batch(c, wide=None, asked=False, alone=False):
     together, alone = {}, []
     for g in light:
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else alone.append([g])
-    # First runs with a gate that is not green or has not run; then the ones longest untested.
+    # First runs with a gate that is not green or has not run, those of many gates before those of one; then the ones longest untested. Without that
+    # the 67 gates of the largest library, not compiled in one batch, got no verdict in the next two.
     def turn(gs):
         old = [S["gates"].get(g["id"], {}) for g in gs]
-        return (all(o.get("status") == "green" for o in old), min(o.get("ranat", 0) for o in old))
+        good = all(o.get("status") == "green" for o in old)
+        return (good, 0 if good else -len(gs), min(o.get("ranat", 0) for o in old))
     # One executable's gates in parts of PART beside each other: the largest has some four hundred tests, and a run does four at once.
     parts = [gs[n::-(-len(gs) // PART)] for gs in together.values() for n in range(-(-len(gs) // PART))]
     work = sorted(parts + alone, key=turn)
