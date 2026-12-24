@@ -6,8 +6,9 @@ import { said } from "../format";
 import { Copy, Facts, Panel, type Fact } from "../ui";
 import { Finality, ProducersPanel, SealedOrders } from "./producers";
 
-/** The commit that this page was built from, as the build was told (`package.json`). */
-const COMMIT = (import.meta.env.VITE_SOURCE_COMMIT as string | undefined) ?? "";
+/** The commit that this page is of, and that of its WebAssembly modules, as the build found them (`scripts/commit.mjs`): 40 digits only where the sources were that commit's. */
+const COMMIT = (import.meta.env.VITE_SOURCE_COMMIT as string | undefined) ?? "", MODULES = (import.meta.env.VITE_MODULES_COMMIT as string | undefined) ?? "";
+const Commit = (p: { of: string }) => <Show when={/^[0-9a-f]{40}$/.test(p.of)} fallback={p.of ? p.of.replace(/^([0-9a-f]{12})[0-9a-f]{28}/, "$1") : "not said"}><a class="mono" href={SOURCE + p.of} target="_blank" rel="noopener">{p.of.slice(0, 12)}</a></Show>;
 const SOURCE = "https://github.com/emberian/dregg-winter-workshop/tree/";
 const RUN = `cargo build --release -p solana-squared-node --bin solana-squared
 target/release/solana-squared localnet up --dir net --program solana_squared_sbf.so`;
@@ -51,8 +52,8 @@ export function NodePage(p: { chain: Chain }) {
       <Show when={s()?.producers}>{of => <ProducersPanel of={of()} />}</Show>
       <Show when={s()?.sealed}>{of => <SealedOrders of={of()} now={p.chain.round()} many={!!s()?.producers} />}</Show>
       </div>
-      <div class="stack"><Show when={s()?.producers}>{of => <Finality of={of()} />}</Show><Panel title="This page"><Facts of={[["Built from", /^[0-9a-f]{40}$/.test(COMMIT) ? <a class="mono" href={SOURCE + COMMIT} target="_blank" rel="noopener">{COMMIT.slice(0, 12)}</a> : COMMIT || "not said"]]} />
-        <p class="fine">Your wallet's keys are in this page while it is open, so you trust whoever serves it. This is the commit of the public source that they say they built it from.</p></Panel><Start /></div>
+      <div class="stack"><Show when={s()?.producers}>{of => <Finality of={of()} />}</Show><Panel title="This page"><Facts of={[["Built from", <Commit of={COMMIT} />], ["Its WebAssembly modules", <Commit of={MODULES} />]]} />
+        <p class="fine">Your wallet's keys are in this page while it is open, so you trust whoever serves it. This is what their build says of its sources. A link is a commit of the public source that the build found unchanged; to check it, build that commit and compare the files.</p></Panel><Start /></div>
     </div>
   </>;
 }

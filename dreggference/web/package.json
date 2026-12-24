@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && VITE_SOURCE_COMMIT=${VITE_SOURCE_COMMIT:-$(git describe --always --exclude=\\* --abbrev=40 --dirty)} vite build && node scripts/pack.mjs",
+    "build": "tsc --noEmit && VITE_SOURCE_COMMIT=$(node scripts/commit.mjs) VITE_MODULES_COMMIT=$(cat src/wasm/COMMIT 2>/dev/null) vite build && node scripts/pack.mjs",
     "preview": "vite preview",
     "check": "tsc --noEmit",
     "build:wasm": "bash scripts/build-wasm.sh",
