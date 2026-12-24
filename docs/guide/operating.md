@@ -30,7 +30,7 @@ Keep a provider's API key in a file that only its owner reads and name the file 
 export SOLANA_SQUARED_L1_RPC_URL=https://devnet.helius-rpc.com HELIUS_API_KEY_FILE=~/.helius-key
 scripts/emit-all --for solana-squared-node panzk/solana-squared-l1     # what they are compiled from: localnet.md says what you need
 scripts/vault-program HEAD --out vault.so     # publish what it says: the commit, the toolchain and the hash
-cargo build --release --locked -p solana-squared-node
+SSQ_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p solana-squared-node     # `--version` and `/status` say it
 
 # 1. The program. About 3 SOL of rent, and as much again until the deploy is over.
 solana -ud -k <deployer.json> program deploy --program-id <program.json> \
@@ -99,7 +99,7 @@ The vault takes no batch that leaves an entry behind for longer than its window 
 
 ## Face strangers
 
-One process faces the outside: `solana-squared front`. It serves the built web app at `/` and, under `/node`, what a browser needs of the light client. It has no key. When it begins to listen it has given up all files and all TCP ports but its own few, by Landlock, and it does not start on a kernel without version 4 of that.
+One process faces the outside: `solana-squared front`. It serves the built web app at `/` and, under `/node`, what a browser needs of the light client. It has no key. When it begins to listen it has given up all files and all TCP ports but its own few, by Landlock, and it does not start on a kernel without version 4 of that. On another system than Linux it serves only the machine it runs on: an address of 127.0.0.1 and no proxy.
 
 ```sh
 (cd dreggference/web && npm ci && npm run build:wasm && VITE_SOLANA2_NODE=/node npm run build)
@@ -133,6 +133,21 @@ all_sockets = 500
 * `node`, `faucet` and `explorer` need an IP address and a port. A confined process can look up no name.
 * **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes a `faucet`, a `solana` and `[also.limits]` of its own. Its paths are under `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: a network with a pool has a faucet in its node.
 * The web app is read once, at the start. A new build is a new directory and a restart.
+* **The proxy before it** ends TLS, passes WebSockets and says who asks. Its limit on a body has to be above the front's largest, 8 MiB, or an improvement of a contract stops there with an answer that the page cannot read. With Caddy:
+
+  ```caddy
+  <host> {
+      encode zstd gzip
+      request_body {
+          max_size 9MB
+      }
+      reverse_proxy <address of the front>:47931 {
+          transport http {
+              response_header_timeout 310s
+          }
+      }
+  }
+  ```
 * A request may have 2 MiB, and more where [the limits](http-api.md) say so. A path that the front does not name answers 404: `/peer`, `/rpc`, `/metrics`, `/ready` and the provers' paths are not reachable through it.
 
 ## A faucet
