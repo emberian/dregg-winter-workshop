@@ -160,6 +160,8 @@ pub struct NetworkManifest {
     /// Those of the first epoch, if it has another number of them.
     #[serde(default)]
     pub first_epoch_seqs: Option<u64>,
+    /// The tier of the network's proofs, by its name ([`profile_named`]).
+    #[serde(deserialize_with = "a_profile")]
     pub profile: String,
     pub execution: L1ExecutionKind,
     /// Full 156-byte `Handoff::to_bytes()` anchor in hex.
@@ -213,8 +215,9 @@ pub fn decode_hex_exact<const N: usize>(field: &str, s: &str) -> Result<[u8; N],
 
 /// [`StepChain::code`] of a ledger that this program makes: of its step book, the profile and the Solana programs.
 pub(crate) fn ledger_code(execution: &L1ExecutionKind, profile: &str, programs: &[ProgramEntry]) -> Result<[u8; 50], String> {
-    let solana = chain_of([0; 50], execution, profile_named(profile), programs)?;
-    let of = StepChain { id: [0; 50], profile: profile_named(profile), solana: solana.as_ref().map(Chain::digest), floors: None };
+    let profile = profile_named(profile)?;
+    let solana = chain_of([0; 50], execution, profile, programs)?;
+    let of = StepChain { id: [0; 50], profile, solana: solana.as_ref().map(Chain::digest), floors: None };
     let mut world = World::default();
     world.chains.extend(solana.map(|c| (c.digest(), c)));
     of.code(&world).ok_or_else(|| "a ledger of programs that are not here".into())
@@ -332,7 +335,7 @@ impl NetworkManifest {
     }
 
     pub fn bin_profile(&self) -> BinZkProfile {
-        profile_named(&self.profile)
+        profile_named(&self.profile).expect("a manifest with another name does not read")
     }
 
     pub fn handoff(&self) -> Result<Handoff, String> {
@@ -744,12 +747,20 @@ pub fn load_secret_32(path: impl AsRef<Path>) -> Result<[u8; 32], String> {
     decode_hex_exact::<32>(&p.display().to_string(), trimmed)
 }
 
-/// A manifest's `profile`.
-pub fn profile_named(name: &str) -> BinZkProfile {
+/// A manifest's `profile`. A name that is none is an error: read as the lower tier it would make a network that says one thing and checks another.
+pub fn profile_named(name: &str) -> Result<BinZkProfile, String> {
     match name.to_ascii_lowercase().as_str() {
-        "standard128" => BinZkProfile::Standard128,
-        _ => BinZkProfile::Everyday80,
+        "standard128" => Ok(BinZkProfile::Standard128),
+        "everyday80" => Ok(BinZkProfile::Everyday80),
+        _ => Err(format!("no profile {name:?}: a network has standard128 or everyday80")),
     }
+}
+
+/// The name of a profile, where one is read.
+pub(crate) fn a_profile<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let name = String::deserialize(d)?;
+    profile_named(&name).map_err(serde::de::Error::custom)?;
+    Ok(name)
 }
 
 pub fn load_ed25519_signing_key(path: impl AsRef<Path>) -> Result<SigningKey, String> {
@@ -758,4 +769,23 @@ pub fn load_ed25519_signing_key(path: impl AsRef<Path>) -> Result<SigningKey, St
 
 pub fn load_solana_keypair(path: impl AsRef<Path>) -> Result<Keypair, String> {
     Ok(Keypair::new_from_array(load_secret_32(path)?))
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn a_profile_that_is_none_does_not_read_as_the_weaker_one() {
+        #[derive(Deserialize)]
+        struct Of {
+            #[serde(deserialize_with = "a_profile")]
+            profile: String,
+        }
+        assert_eq!((profile_named("Standard128"), profile_named("everyday80")), (Ok(BinZkProfile::Standard128), Ok(BinZkProfile::Everyday80)));
+        for name in ["standard-128", "standard", "qrom148", ""] {
+            let e = toml::from_str::<Of>(&format!("profile = \"{name}\"")).map(|o| o.profile).unwrap_err().to_string();
+            assert!(e.contains("standard128 or everyday80"), "{e}");
+        }
+    }
 }

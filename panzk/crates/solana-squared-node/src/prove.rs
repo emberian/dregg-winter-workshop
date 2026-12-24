@@ -209,7 +209,7 @@ impl Outside {
         let l = self.lease(wait)?;
         let Some(job) = l.job else { return Ok(Turn::Idle) };
         let (what, start) = (name_of(&job), Instant::now());
-        let made = execute_prover_job(&job, profile_named(&l.profile), l.prover_id, gpu);
+        let made = execute_prover_job(&job, profile_named(&l.profile)?, l.prover_id, gpu);
         let took = start.elapsed();
         Ok(match made.and_then(|o| self.submit(&o)) {
             Ok(()) => Turn::Proved(what, took),
