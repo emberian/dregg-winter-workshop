@@ -671,7 +671,7 @@ census	dregg-tab	all	-	-	light	-	-
 census	dragons-breath-core	all	-	-	light	-	-
 census	panzk-voleith	all	-	-	light	-	-
 census	panzk-xorand	all	-	-	light	-	-
-census	panzk-passkey-wasm	all	-	-	light	-	-
+census	panzk-passkey-wasm	all	-	-	light	DSIG_THREADS=8	-
 zolean-forgeries	panzk-zkvm	lib	-	zolean::tests:: zolean::search::tests:: zolean::runtime_bundle_ zklean::tests::	light	-	-
 zolean-forgeries	panzk-zkvm	lib	lean-native	zolean::native::tests:: zolean::lean_ffi::	light	-	-
 zkhol-kernel	panzk-zkvm	lib	-	zkhol:: floor_hol::tests::	light	-	-

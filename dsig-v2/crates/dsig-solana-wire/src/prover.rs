@@ -462,6 +462,9 @@ fn hash_stage0_block_subtrees<P: ProverTier>(
     }
 }
 
+/// Blocks of the mask's code that are there at once where it is not kept: a task has one, and with a task for each thread they would be most of a proof's memory.
+const MASK_BLOCKS: usize = 4;
+
 /// Encode the Stage-0 disjoint-coset codewords and cache `code_m` (`<= 4 MiB`), optional `code_w`
 /// (`<= 12 MiB` when `keep_code_w`), and the compact upper Merkle tree starting at level
 /// `STAGE0_SUBTREE_H` (`<= 1.5 MiB`).
@@ -499,8 +502,7 @@ fn build_stage0_cache<P: ProverTier>(
             None => (0..n_blocks).map(|_| None).collect(),
         };
         let mut blocks: Vec<_> = code_m.chunks_mut(block_m).zip(&mut kept).zip(sub_roots.chunks_mut(st_count * d)).collect();
-        // Four tasks at most where the mask's code is not kept: each has a block of it.
-        let a_task = if keep_code_w { 1 } else { n_blocks.div_ceil(4) };
+        let a_task = if keep_code_w { 1 } else { n_blocks.div_ceil(MASK_BLOCKS) };
         let layers = Layers::new(dom, 0, m);
         par::for_each_aligned_chunk_mut(&mut blocks, 1, a_task, |first, part| {
             let mut scratch = vec![P::F::ZERO; if keep_code_w { 0 } else { block_m }];
@@ -579,7 +581,8 @@ fn emit_stage0_openings_and_octopus_cached<P: ProverTier>(
     let by_block: Vec<&[usize]> = subtrees.chunk_by(|a, b| a / subtrees_per_block == b / subtrees_per_block).collect();
     let layers = omega_coeffs.map(|c| Layers::new(dom, 0, c.len().trailing_zeros() as usize));
     // Of each block: the opened leaves, and by level the nodes beside the paths.
-    let opened: Vec<(Vec<u8>, Vec<Vec<u8>>)> = par::map_range(by_block.len(), 1, |b| {
+    let a_task = if omega_coeffs.is_some() { by_block.len().div_ceil(MASK_BLOCKS) } else { 1 };
+    let opened: Vec<(Vec<u8>, Vec<Vec<u8>>)> = par::map_range(by_block.len(), a_task, |b| {
         let block = by_block[b][0] / subtrees_per_block;
         let made = omega_coeffs.zip(layers.as_ref()).map(|(c, layers)| {
             let mut w = c.to_vec();

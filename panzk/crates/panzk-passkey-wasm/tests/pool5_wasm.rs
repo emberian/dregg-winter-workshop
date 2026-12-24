@@ -161,6 +161,8 @@ fn market_pool_joinsplit_wallet_digest_profiles() {
 
 #[test]
 fn drgpool5_wallet_descriptor_and_mlkem1024_batch_discovery() {
+    // What it allocates would count in the peak of a test beside it.
+    let _guard = PEAK_LOCK.lock().unwrap();
     let policy = sample_guardian_policy();
     let vault = WasmPool5Vault::open([0x4Au8; 32], Some(&policy)).unwrap();
     let stranger = WasmPool5Vault::open([0x9Bu8; 32], None).unwrap();
