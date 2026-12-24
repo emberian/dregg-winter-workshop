@@ -101,6 +101,20 @@ theorem one_output (nb : ¬ Broken H Q) {seed stakes out out' pk pk' : Dg} {slot
   simp only [Dg.mk.injEq, and_true] at tt ss
   exact ⟨k₃.trans k₃'.symm, rfl, ss, tt⟩
 
+/-- **What a key wins at one place it wins at every place with more stake**, with the same output. So a producer that
+draws by the best place under its key (`solana-squared-node/src/core/producers.rs`, `Chain::draw`) wins every slot that
+its own place wins, whoever else stakes under that key. -/
+theorem Draws.at_better_place {seed stakes out pk : Dg} {slot stake more total : Word} {i j : Nat}
+    (d : Draws H Q seed stakes slot out pk i stake total)
+    (there : ∃ table, Q pk ⟨more, 0#64, 0#64, 0#64⟩ ∧ Climb H Q stakeDepth j (stakeLeaf H pk more) table ∧
+      Q table ⟨total, 0#64, 0#64, 0#64⟩ ∧ stakesOf H table total = stakes)
+    (le : stake.toNat ≤ more.toNat) (within : more.toNat ≤ total.toNat) :
+    Draws H Q seed stakes slot out pk j more total := by
+  refine ⟨d.key, there, ?_⟩
+  have w := d.wins
+  simp only [PanZk.Zkvm.Samasika.wins, decide_eq_true_eq] at w ⊢
+  exact Nat.lt_of_lt_of_le w (threshold_mono le within)
+
 /-! ## The cutoff -/
 
 theorem OneBlock.frozen {pre post : Dg} {outs : List Word} (h : OneBlock H Q pre post outs) :
@@ -118,6 +132,6 @@ theorem OneBlock.frozen {pre post : Dg} {outs : List Word} (h : OneBlock H Q pre
 def samasikaBookDigest : List UInt8 :=
   Dsig.Emit.turboShake256List samasikaStateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
 
-#assert_std_axioms samasikaBook_semantics samasikaRegion_sound one_output OneBlock.frozen
+#assert_std_axioms samasikaBook_semantics samasikaRegion_sound one_output Draws.at_better_place OneBlock.frozen
 
 end PanZk.Zkvm.Samasika.Book

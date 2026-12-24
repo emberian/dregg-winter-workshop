@@ -28,7 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
@@ -39,7 +39,7 @@ use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::{self, BlindBatch, Certificate as BlindCert, Committee, Lane, Phase};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::samasika::{
-    self, ForkCert, Header, Record, SSQ, SlotProof, StakeTable, Summary, Tip, VrfPublicKey, VrfSecretKey, Win, better_with, draw,
+    self, ForkCert, Header, Record, SSQ, SlotProof, StakeTable, Summary, Tip, VrfPublicKey, VrfSecretKey, Win, better_chain, better_with, draw, short_range,
 };
 use panzk_zkvm::solana_squared::step::{Root, short, wide};
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,9 @@ use crate::wire::{BinReader, BinWriter, decode_blind_cert, encode_blind_cert};
 const PROVED: u64 = super::KEPT as u64;
 /// Slots by which a block may be ahead of this node's sight of L1's clock.
 const AHEAD: u64 = 1;
+/// So many slots back a node still draws. A block has to reach every producer before its slot is four slots old (Lean `designDelay`, `Seen.told`), and its proof, the way and the
+/// others' check take two of those. A later block counts with those off the rules, and a slot that nobody drew counts for nobody.
+const BACK: u64 = 2;
 
 // --- The network's producers ---
 
@@ -255,6 +258,26 @@ pub enum Verdict {
     Early,
 }
 
+/// A table of stakes with what names it, which takes twenty levels of hashes to make.
+#[derive(Clone)]
+struct Table {
+    of: Arc<StakeTable>,
+    root: Root,
+    total: u64,
+    commitment: Root,
+}
+
+impl Table {
+    fn new(of: StakeTable) -> Self {
+        Table { root: of.root(), total: of.total(), commitment: of.commitment(), of: Arc::new(of) }
+    }
+
+    /// Whether it is the one that L1 had when the epoch of `t` began.
+    fn is(&self, t: &EpochTable) -> bool {
+        (self.root, self.total) == (t.root, t.total)
+    }
+}
+
 /// A lock that this node has checked: a quorum's precommits of number `from` for the batch of number `to`, so all batches from the one to the other are locked.
 struct Lock {
     from: u64,
@@ -305,13 +328,15 @@ pub struct Chain {
     /// Something changed since this node chose its chain.
     stirred: bool,
     /// L1's stake table at the start of an epoch, where it changed.
-    tables: BTreeMap<u64, StakeTable>,
+    tables: BTreeMap<u64, Table>,
     /// The tables this node has seen on L1, each when it was the last.
-    known: Vec<StakeTable>,
+    known: Vec<Table>,
     /// Whose signatures count for how much, by the table of an epoch; and everybody that this node has seen on L1 with a stake.
     voters: BTreeMap<u64, Weights>,
     /// The same as it stood before each conviction that this node saw, the last first to go.
     were: BTreeMap<u64, Vec<Weights>>,
+    /// How often one of these changed since this node started.
+    sights: u64,
     stakers: BTreeSet<[u8; 32]>,
     /// The blocks before this number are final, and what the last certificates name: by number, what the block's producer signed.
     done: u64,
@@ -348,13 +373,13 @@ impl Draws {
 impl Chain {
     /// The chain as this node had it: its blocks are in `dir`, one a file, and those beside it in `side`.
     pub fn open(producers: &ProducersConfig, (instance, epoch): ([u8; 32], u64), profile: BinZkProfile, dir: PathBuf) -> Result<Self, String> {
-        let table = producers.stakes()?;
+        let table = Table::new(producers.stakes()?);
         let seed = root_of(&decode_hex_exact("producers.seed_hex", &producers.seed_hex)?);
         let hash = root_of(&instance);
-        let genesis = Header { summary: Summary::genesis(&SSQ, seed, table.commitment(), hash), ledger: hash };
+        let genesis = Header { summary: Summary::genesis(&SSQ, seed, table.commitment, hash), ledger: hash };
         std::fs::create_dir_all(dir.join("side")).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut c = Chain {
-            producers: producers.clone(), instance, epoch, profile, keys: producers.keys()?, voters: BTreeMap::new(), were: BTreeMap::new(), stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), sure: 0, proved: 0,
+            producers: producers.clone(), instance, epoch, profile, keys: producers.keys()?, voters: BTreeMap::new(), were: BTreeMap::new(), sights: 0, stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), sure: 0, proved: 0,
             origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
             polka: None, stirred: true, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
         };
@@ -486,6 +511,7 @@ impl Chain {
             self.were.entry(t.epoch).or_default().extend(was.filter(|was| was.total > w.total));
         }
         if changed {
+            self.sights += 1;
             // Those that blocks and certificates may still be measured by.
             while self.voters.len() > 64 {
                 self.voters.pop_first();
@@ -494,8 +520,11 @@ impl Chain {
             self.save_voters()?;
         }
         // Read a moment before or after a stake moved, it is not L1's, and the next look has it.
-        if (wide(&now.root())[..32] == l1.table_root) && now.total() == l1.staked && self.known.last() != Some(&now) {
-            self.known.push(now);
+        if self.known.last().is_none_or(|k| *k.of != now) {
+            let now = Table::new(now);
+            if wide(&now.root)[..32] == l1.table_root && now.total == l1.staked {
+                self.known.push(now);
+            }
         }
         self.fill(&l1.tables)
     }
@@ -508,6 +537,11 @@ impl Chain {
     /// The same of every epoch that L1 remembers.
     pub fn all_weights(&self) -> &BTreeMap<u64, Weights> {
         &self.voters
+    }
+
+    /// Another number whenever [`Self::all_weights`] or what they were changed.
+    pub(super) fn sights(&self) -> u64 {
+        self.sights
     }
 
     /// What the votes of `roster` weigh by the table of `epoch`, and what they weighed before each conviction since.
@@ -526,7 +560,7 @@ impl Chain {
     /// The table with the root `root`, for a node that lacks it.
     pub fn stakes_of(&self, root: &Root) -> Option<Vec<(u32, Root, u64)>> {
         let mut all = self.known.iter().chain(self.tables.values());
-        all.find(|t| t.root() == *root).map(|t| t.iter().map(|(p, k, s)| (p, k.0, s)).collect())
+        all.find(|t| t.root == *root).map(|t| t.of.iter().map(|(p, k, s)| (p, k.0, s)).collect())
     }
 
     /// Another node says what was in a table. It is the one that L1 has the root of, or none.
@@ -536,8 +570,12 @@ impl Chain {
         }
         let mut t = StakeTable::default();
         list.iter().for_each(|(p, k, s)| t.set(*p, VrfPublicKey(*k), *s));
-        if !l1.tables.iter().any(|x| (x.root, Some(x.total)) == (t.root(), list.iter().try_fold(0u64, |n, p| n.checked_add(p.2)))) {
-            return Err("a table that L1 did not have".into());
+        let not = || "a table that L1 did not have".to_string();
+        // A sum that does not fit is of no table, and has to be found before anybody adds it up.
+        list.iter().try_fold(0u64, |n, p| n.checked_add(p.2)).ok_or_else(not)?;
+        let t = Table::new(t);
+        if !l1.tables.iter().any(|x| t.is(x)) {
+            return Err(not());
         }
         self.known.insert(0, t);
         self.fill(&l1.tables).map(|_| ())
@@ -546,10 +584,10 @@ impl Chain {
     fn fill(&mut self, of: &[EpochTable]) -> Result<Option<Root>, String> {
         let (mut lacks, mut new) = (None, false);
         for t in of {
-            if self.tables.get(&t.epoch).is_some_and(|k| (k.root(), k.total()) == (t.root, t.total)) {
+            if self.tables.get(&t.epoch).is_some_and(|k| k.is(t)) {
                 continue;
             }
-            match self.known.iter().find(|k| (k.root(), k.total()) == (t.root, t.total)) {
+            match self.known.iter().find(|k| k.is(t)) {
                 Some(k) => {
                     self.tables.insert(t.epoch, k.clone());
                     new = true;
@@ -560,7 +598,7 @@ impl Chain {
         // Those that no epoch L1 remembers began with are of no more use, but for the last, with which the next may begin.
         if self.known.len() > 8 {
             let last = self.known.pop();
-            self.known.retain(|k| of.iter().any(|t| t.root == k.root()));
+            self.known.retain(|k| of.iter().any(|t| t.root == k.root));
             self.known.extend(last);
         }
         if new {
@@ -620,8 +658,8 @@ impl Chain {
         w.u32(self.tables.len() as u32);
         for (e, t) in &self.tables {
             w.u64(*e);
-            w.u32(t.iter().count() as u32);
-            for (p, k, s) in t.iter() {
+            w.u32(t.of.iter().count() as u32);
+            for (p, k, s) in t.of.iter() {
                 w.u32(p);
                 w.root(&k.0);
                 w.u64(s);
@@ -631,16 +669,18 @@ impl Chain {
         std::fs::write(&new, w.finish()).and_then(|()| std::fs::rename(&new, self.stakes_file())).map_err(|e| format!("{}: {e}", self.stakes_file().display()))
     }
 
-    fn read_stakes(b: &[u8]) -> Option<BTreeMap<u64, StakeTable>> {
+    fn read_stakes(b: &[u8]) -> Option<BTreeMap<u64, Table>> {
         let mut r = BinReader::new(b);
-        let mut all = BTreeMap::new();
+        let mut all = BTreeMap::<u64, Table>::new();
         for _ in 0..r.u32()? {
             let (e, mut t) = (r.u64()?, StakeTable::default());
             for _ in 0..r.u32()? {
                 let (p, k, s) = (r.u32().filter(|p| p >> samasika::STAKE_DEPTH == 0)?, r.root()?, r.u64()?);
                 t.set(p, VrfPublicKey(k), s);
             }
-            all.insert(e, t);
+            // Most epochs begin with the stakes of the one before.
+            let same = all.last_key_value().map(|l| l.1).filter(|l| *l.of == t).cloned();
+            all.insert(e, same.unwrap_or_else(|| Table::new(t)));
         }
         r.is_empty().then_some(all)
     }
@@ -651,13 +691,13 @@ impl Chain {
         if epoch == parent.epoch {
             return Ok([0; 4]);
         }
-        self.tables.get(&epoch).map(StakeTable::commitment).ok_or_else(|| format!("this node does not know yet who had staked when epoch {epoch} began"))
+        self.tables.get(&epoch).map(|t| t.commitment).ok_or_else(|| format!("this node does not know yet who had staked when epoch {epoch} began"))
     }
 
     /// Say what the stakes were when `epoch` began, where there is no L1 to ask: for tests.
     #[doc(hidden)]
     pub fn stakes_at(&mut self, epoch: u64, table: StakeTable) {
-        self.tables.insert(epoch, table);
+        self.tables.insert(epoch, Table::new(table));
     }
 
     /// The number of the next block's batch.
@@ -1160,8 +1200,12 @@ impl Chain {
         }
         let new: Vec<&Block> = path.iter().map(|r| &self.side[r]).collect();
         let (theirs, ours) = (Tip::from(&new[new.len() - 1].header), Tip::from(self.tip()));
-        // Two that parted lately by length. Two that parted long ago by their blocks in the window after the fork, which the headers of both show.
-        Ok(better_with(&SSQ, now, &theirs, &ours, &self.fork_cert(fork, new)?.swap()))
+        // Two that parted lately by length: nothing has to be shown of where, and a node that began at a later block may have no record to show it with.
+        if short_range(&SSQ, now, &theirs, &ours) {
+            return Ok(better_chain(&SSQ, now, &theirs, &ours));
+        }
+        // Two that parted long ago by their blocks in the window after the fork, which the headers of both show. Where they do not, neither is better (Lean `betterWith`).
+        Ok(self.fork_cert(fork, new).is_ok_and(|c| better_with(&SSQ, now, &theirs, &ours, &c.swap())))
     }
 
     /// Hold the chain that ends with the block `root` beside the one this node holds. What it held from the fork on is beside it then.
@@ -1331,8 +1375,6 @@ impl Chain {
 
     /// Draw in the slots since the last draw, up to the one that L1's clock is in: the first that is won. Each is drawn once.
     pub fn draw(&self, by: &mut Draws, l1_slot: u64) -> Option<Win> {
-        /// So far back a node draws that did not look for a while: an older block would come after everybody else's.
-        const BACK: u64 = 32;
         let now = self.slot(l1_slot)?;
         let tip = &self.tip().summary;
         let from = by.drawn.map_or(0, |d| d + 1).max(tip.global_slot + 1).max(now.saturating_sub(BACK));
@@ -1340,9 +1382,10 @@ impl Chain {
             // A block of an epoch whose beginning on L1 this node has not read would have the wrong stakes in it.
             self.taken_in(tip, slot).ok()?;
             let (_, stakes) = tip.drawn_with(&SSQ, slot);
-            let table = self.tables.values().find(|t| t.commitment() == stakes)?;
+            let table = &self.tables.values().rev().find(|t| t.commitment == stakes)?.of;
             by.drawn = Some(slot);
-            let place = table.iter().find(|(_, k, _)| *k == by.key).map(|p| p.0);
+            // Anybody may stake under this key as well. The output is the key's, so the place with the most stake wins wherever another does (Lean `threshold_mono`).
+            let place = table.iter().filter(|p| p.1 == by.key).max_by_key(|p| p.2).map(|p| p.0);
             if let Some(win) = place.and_then(|p| draw(&SSQ, &by.secret, table, p, tip, slot)) {
                 return Some(win);
             }
@@ -1357,5 +1400,93 @@ impl Chain {
         let stakes = self.taken_in(&parent.summary, win.slot)?;
         let header = win.header(&SSQ, &parent, ledger, stakes).ok_or("a slot that is not after the last block's")?;
         Ok(Making { seq, batch, public, pair, win, parent, ledger, stakes, header, profile: self.profile })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HERE: [u8; 32] = [7; 32];
+
+    fn key(n: u8) -> SigningKey {
+        SigningKey::from_bytes(&[n; 32])
+    }
+
+    /// A network of producers, each with the key of its blocks, the one of its draws, and its stake.
+    fn chain(dir: &Path, of: &[(u8, u8, u64)]) -> Chain {
+        let entry = |(signs, draws, stake): &(u8, u8, u64)| ProducerEntry {
+            ed25519_pubkey_hex: hex::encode(key(*signs).verifying_key().to_bytes()), vrf_pubkey_hex: vrf_pubkey_hex(&vrf_secret(&key(*draws))), stake: *stake, endpoint: String::new(),
+        };
+        let of = ProducersConfig { seed_hex: "05".repeat(32), list: of.iter().map(entry).collect() };
+        let mut c = Chain::open(&of, (HERE, 0), BinZkProfile::Everyday80, dir.into()).unwrap();
+        c.set_clock(0, 1);
+        c
+    }
+
+    fn grow(c: &mut Chain, by: u8, slots: impl IntoIterator<Item = u64>) {
+        for slot in slots {
+            let b = c.unproved(&key(by), slot, [slot, 9, 9, 9], None).unwrap();
+            c.told(&b, slot).unwrap();
+        }
+    }
+
+    /// Somebody stakes the least at the first place, under the draw's key of a producer with nearly all the stake. That one wins as often as before.
+    #[test]
+    fn a_copied_draw_key_takes_nobodys_wins() {
+        let wins = |of: &[(u8, u8, u64)]| {
+            let dir = tempfile::tempdir().unwrap();
+            let (c, mut by) = (chain(dir.path(), of), Draws::new(&key(1)));
+            (1..4_000).filter_map(|now| c.draw(&mut by, now)).map(|w| w.slot).collect::<Vec<_>>()
+        };
+        let (alone, copied) = (wins(&[(2, 2, 1), (1, 1, 999)]), wins(&[(2, 1, 1), (1, 1, 999)]));
+        assert!(alone.len() > 50, "one slot in forty: {}", alone.len());
+        // The copier's place alone wins one slot in 40,000.
+        assert_eq!(alone, copied);
+    }
+
+    /// After a stall a producer makes no block that would reach the others when its slot is four slots old.
+    #[test]
+    fn no_block_is_made_of_a_slot_long_past() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, mut late) = (chain(dir.path(), &[(1, 1, 1_000)]), Draws::new(&key(1)));
+        let won: Vec<(u64, u64)> = (1..2_000).map(|i| 20 * i).filter_map(|now| Some((c.draw(&mut late, now)?.slot, now))).collect();
+        assert!(won.len() > 50 && won.iter().all(|(slot, now)| slot + 2 >= *now), "{won:?}");
+    }
+
+    /// A node that began at a later block has no record of the chain before it. Of two short branches after that block it takes the longer one all the same.
+    #[test]
+    fn a_node_that_began_later_changes_between_short_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = [(1, 1, 80), (2, 2, 20)];
+        let mut a = chain(&dir.path().join("a"), &all);
+        grow(&mut a, 1, (1..=20).map(|i| 2_000 * i));
+        let last = a.blocks().last().unwrap().clone();
+        assert!(last.header.summary.boundaries != [0; 4], "there are records before it");
+        let mut b = chain(&dir.path().join("b"), &all);
+        a.blocks().iter().for_each(|x| assert_eq!(b.told(x, 50_000), Ok(Verdict::Taken)));
+        grow(&mut a, 1, [40_040]);
+        grow(&mut b, 2, [40_050, 40_090]);
+        let mut late = chain(&dir.path().join("late"), &all);
+        late.told_from(last);
+        assert_eq!(late.told(&a.blocks()[20], 50_000), Ok(Verdict::Taken));
+        let rival: Vec<Verdict> = b.blocks()[20..].iter().map(|x| late.told(x, 50_000).unwrap()).collect();
+        assert_eq!((rival[1], late.tip().root()), (Verdict::Taken, b.tip().root()));
+    }
+
+    /// The tables of the epochs come back from the disk as they were, and so do the names that blocks have them by.
+    #[test]
+    fn tables_are_the_same_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = [(1, 1, 80), (2, 2, 20)];
+        let mut c = chain(dir.path(), &of);
+        let (same, mut other) = (c.producers.stakes().unwrap(), StakeTable::default());
+        other.set(3, vrf_secret(&key(3)).public(), 7);
+        [(1, same.clone()), (2, same), (3, other)].into_iter().for_each(|(e, t)| c.stakes_at(e, t));
+        c.save_stakes().unwrap();
+        let again = chain(dir.path(), &of);
+        let all = |c: &Chain| c.tables.iter().map(|(e, t)| (*e, (*t.of).clone(), t.root, t.total, t.commitment)).collect::<Vec<_>>();
+        assert_eq!(all(&again), all(&c));
+        assert!(all(&c).iter().all(|(_, t, root, total, name)| (t.root(), t.total(), t.commitment()) == (*root, *total, *name)));
     }
 }

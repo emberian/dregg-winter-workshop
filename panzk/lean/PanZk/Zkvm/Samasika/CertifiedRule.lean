@@ -5,8 +5,10 @@ import PanZk.Zkvm.Samasika.CertifiedGrowth
 # Theorem 2 above a certified block, for the rule we run
 
 `CertifiedGrowth` has the run above a certified block as a run of `Theorem2` (`CertifiedRun.after`), and
-`CertifiedRun.sound` for every rule that `Theorem2.Rule` holds of. Here `Rule` holds of the rule we run there: the
-parties compare whole chains by `betterWith`, the rule with the fork shown.
+`CertifiedRun.sound` for every rule that `Theorem2.Rule` holds of. Here `Rule` holds of the rule by which
+we compare there: whole chains, by `betterWith`, the rule with the fork shown. The node also stays with a block that a
+quorum prevoted whatever is longer, and holds back a chain whose batch it has not checked
+(`solana-squared-node/src/core/producers.rs`, `beats` and `choose`). Of those two no theorem speaks.
 
 * `CertifiedRun.rule_shown`, `CertifiedRun.theorem2_shown`: what a producer on the rules builds on is viable, and
   viable chains have common prefix, existential chain quality, chain growth and chain quality above the block, with a

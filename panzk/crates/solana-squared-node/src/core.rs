@@ -384,8 +384,8 @@ struct Common {
     /// What the stake certified of it, in the nodes that follow it, and when this one last sent or asked again.
     finals: Option<Finals>,
     finals_ms: u64,
-    /// The number after the last block, the first that is not locked, the last block and the table by which the votes were weighed last ([`Self::weigh`]).
-    weighed: Option<(u64, u64, Root, Option<finals::Weights>)>,
+    /// The number after the last block, the first that is not locked, the last block and the sight of L1's tables by which the votes were weighed last ([`Self::weigh`]).
+    weighed: Option<(u64, u64, Root, u64)>,
     /// The number of the statement that L1 lacks next, since when this node could show it, and when it last did.
     shown: Option<(u64, u64, Option<u64>)>,
     /// The committee's keys, in the roster's order.
@@ -436,14 +436,13 @@ impl Common {
     /// they open for every quorum of this one and for no third.
     fn weigh(&mut self) {
         let Some(k) = &self.chain else { return };
-        self.env.world.tables = k.all_weights().clone();
         let (seq, table) = (k.next_seq(), |h: &SlotHeader| drawn_with(epoch_of(h.summary.global_slot)));
-        let at = (seq, k.floor(), k.tip().root(), k.weights(table(k.tip())));
+        let at = (seq, k.floor(), k.tip().root(), k.sights());
         if self.weighed.as_ref() == Some(&at) {
             return;
         }
         // One block more, or another chain: then all numbers again, for the locks that this node is shown of the last ones.
-        let goes_on = self.weighed.as_ref().is_some_and(|w| w.0 + 1 == seq && w.1 == k.floor() && k.header_before(w.0).is_ok_and(|h| h.root() == w.2));
+        let goes_on = self.weighed.as_ref().is_some_and(|w| w.0 + 1 == seq && w.1 == k.floor() && w.3 == k.sights() && k.header_before(w.0).is_ok_and(|h| h.root() == w.2));
         if !goes_on {
             self.com.weights = Some(BTreeMap::new());
         }
@@ -455,6 +454,13 @@ impl Common {
             self.com.weigh(n, w);
         }
         self.weighed = Some(at);
+    }
+
+    /// Give the book whose stake counts for how much, as this node sees it on L1 now: when it has looked, and not with every message.
+    fn sees_tables(&mut self) {
+        if let Some(k) = &self.chain {
+            self.env.world.tables = k.all_weights().clone();
+        }
     }
 
     // --- One committee after another ---
@@ -1273,6 +1279,7 @@ impl NodeCore {
                 f.sign_with(key()?, &file.with_added_extension("signed"))?;
             }
         }
+        common.sees_tables();
         common.restore();
         let (peer_id, of) = match cfg.role {
             RoleKind::Sequencer => {
@@ -1330,7 +1337,9 @@ impl NodeCore {
                 if c.l1.as_ref().is_some_and(|old| (l1.slot, l1.seq) < (old.slot, old.seq)) {
                     return Ok(vec![]);
                 }
-                let lacks = c.chain.as_mut().map(|k| k.observe(&l1)).transpose()?.flatten();
+                let lacks = c.chain.as_mut().map(|k| k.observe(&l1)).transpose();
+                c.sees_tables();
+                let lacks = lacks?.flatten();
                 c.l1 = Some(l1);
                 let ask = |root| [send(c.maker(c.now_ms / c.retry_ms()), WireMsg::FetchStakes { root }), to_all(BroadcastTarget::AllCommittee, WireMsg::FetchStakes { root })];
                 let mut out: Effects = lacks.into_iter().flat_map(ask).collect();
