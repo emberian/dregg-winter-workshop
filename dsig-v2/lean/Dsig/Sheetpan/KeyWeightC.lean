@@ -37,6 +37,10 @@ element is cached across evaluations (a handle is valid for one).
   bits `u < n` of `i`. An implementation serves both from cached tables.
 * `word i`: word `i` of the encoded key (below).
 
+Three functions of these are asked for with the same arguments again and
+again; their callers reach them through `Kept`, whose implementation computes
+each once.
+
 ## The encoded key
 
 Lists are a count and the offset of their first record; records have fixed
@@ -285,89 +289,11 @@ decreasing_by exact sub_succ_lt h
     let i : UInt64 := if full then 3 else 2
     rgRun rb rn base (base + count) full 0 (ini i 0) (ini i 1) (ini i 2) (ini i 3)
 
-/-- `KeyWeight.child`. -/
-@[specialize] def child (rb rn hb hn baseR baseRho count : UInt64) : H :=
-  if count == 0 then zero
-  else
-    let rho0 := eqBit (vat hb hn 0) (baseRho % 2 == 1)
-    let top : H := vat rb rn (sub0 rn 1)
-    let lo := sub0 rn 1
-    let half := pow2 lo
-    let endR := baseR + count
-    let low := if baseR < half then
-        (one ⊞ top) ⊠ rho0 ⊠
-          shifted rb lo lo (hb + 1) (sub0 hn 1) (sub0 hn 1) baseR (baseRho / 2) (min endR half - baseR)
-      else zero
-    let high := if endR > half then
-        let start := max baseR half
-        top ⊠ rho0 ⊠ shifted rb lo lo (hb + 1) (sub0 hn 1) (sub0 hn 1) (start - half)
-          (baseRho / 2 + (start - baseR)) (endR - start)
-      else zero
-    low ⊞ high
-
-/-- `KeyWeight.stride4`. -/
-@[specialize] def stride4 (rb rn hb hn baseR baseRho count : UInt64) : H :=
-  if count == 0 then zero
-  else
-    let rhoLo : H := eqIdx hb (min 2 hn) (baseRho % 4)
-    let lo := sub0 rn 2
-    let quarter := pow2 lo
-    let endR := baseR + count
-    sumIf 4 (fun q => !(endR ≤ q * quarter || baseR ≥ q * quarter + quarter)) fun q =>
-      let qLo := q * quarter
-      let a := max baseR qLo
-      let e := min endR (qLo + quarter)
-      eqIdx (rb + lo) (sub0 rn lo) q ⊠ rhoLo ⊠
-        shifted rb lo lo (hb + 2) (sub0 hn 2) (sub0 hn 2) (a - qLo) (baseRho / 4 + (a - baseR)) (e - a)
-
-/-- `l + d` as an integer, then `Int.toNat`, for a lane reference's sign and magnitude. -/
-@[inline] def offset (l sign mag : UInt64) : UInt64 :=
-  if sign == 0 then l + mag else sub0 l mag
-
-/-- `KeyWeight.laneWeight` of the lane reference at word `o`. -/
-@[specialize] def laneWeight (o rb rn hb hn start count : UInt64) : H :=
-  let tag := rd H o
-  let sign := rd H (o + 1)
-  let mag := rd H (o + 2)
-  if tag == 0 then shifted rb rn rn hb hn hn start start count
-  else if tag == 1 then shifted rb rn rn hb hn hn start (offset start sign mag) count
-  else if tag == 2 then child rb rn hb hn start (offset (2 * start) sign mag) count
-  else if tag == 3 then stride4 rb rn hb hn start (offset (4 * start) sign mag) count
-  else rangeSum rb rn start count ⊠ eqIdx hb hn mag
-
-/-! ## Constants and layout -/
-
 /-- `KeyWeight.tildeRun f 0` over the vector `(b, n)`. -/
 @[specialize] def tildeRun (f b n : UInt64) : H :=
   prod n fun u =>
     let r : H := Ops.coord (b + u)
     one ⊞ r ⊞ r ⊠ Ops.xFrob ((f + u) % 64)
-
-/-- `KeyWeight.tildeGf frob` of the vector `(b, n)`. -/
-@[inline] def tildeGf (frob b n : UInt64) : H := tildeRun (frob % 64) b (min 6 n)
-
-/-- `KeyWeight.tildeBeta frob` of the vector whose first six entries are
-    `(lb, ln)` and whose next three are `(kb, kn)`. -/
-@[specialize] def tildeBeta2 (frob lb ln kb kn : UInt64) : H :=
-  let f := frob % 320
-  (eqIdx kb kn 0 ⊞ sum 4 fun i => eqIdx kb kn (i + 1) ⊠ Ops.yPow f (i + 1)) ⊠ tildeRun f lb ln
-
-/-- `KeyWeight.tildeBeta frob` of the vector `(b, n)`. -/
-@[inline] def tildeBeta (frob b n : UInt64) : H :=
-  tildeBeta2 frob b (min 6 n) (b + 6) (min 3 (sub0 n 6))
-
-/-- Segment `s` (`Layout.seg`, the default past the end). -/
-@[inline] def segVars (H : Type) [Ops H] (s : UInt64) : UInt64 :=
-  if s < rd H 1 then rd H (rd H 2 + 2 * s) else 0
-@[inline] def segOffset (H : Type) [Ops H] (s : UInt64) : UInt64 :=
-  if s < rd H 1 then rd H (rd H 2 + 2 * s + 1) else 0
-
-@[inline] def wordStart (H : Type) [Ops H] (s : UInt64) : UInt64 := segOffset H s / 64
-
-/-- `KeyWeight.segSel` on the vector `(b, n)`. -/
-@[inline] def segSel (s b n : UInt64) : H :=
-  let v := segVars H s
-  eqIdx (b + v) (sub0 n v) (segOffset H s / pow2 v)
 
 /-- `Dsig.Sheetpan.rsmSrc` with `64` for `none`. -/
 @[inline] def rsmSrc (op dst period : UInt64) : UInt64 :=
@@ -404,6 +330,134 @@ decreasing_by exact sub_succ_lt h
   sumIf 64 (fun dst => srcBit op dst < 64) fun dst =>
     eqIdx jb jn dst ⊠ eqIdx hb hn (srcBit op dst)
 
+/-! ## Kept kernels
+
+`shifted`, `shiftBilinear` and `tildeRun` read only their arguments, the key's
+words and the point, and a key asks for the same few again and again: every
+term of a row names one of a few dozen word operations, and most rows of a
+region cover the same lanes. `Kept` is how their callers reach them, so that an
+implementation can answer a repeated call from the first one's result. Its laws
+make it no operation of its own: whatever is proved of the three functions
+holds of it, for every instance. -/
+
+/-- The three kernels as their callers read them. -/
+class Kept (H : Type) [Ops H] where
+  shifted : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → H
+  shiftBilinear : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → H
+  tildeRun : UInt64 → UInt64 → UInt64 → H
+  shifted_eq : ∀ rb rl rn hb hl hn baseR baseRho count,
+    shifted rb rl rn hb hl hn baseR baseRho count = KeyWeightC.shifted rb rl rn hb hl hn baseR baseRho count
+  shiftBilinear_eq : ∀ op jb jn hb hn, shiftBilinear op jb jn hb hn = KeyWeightC.shiftBilinear op jb jn hb hn
+  tildeRun_eq : ∀ f b n, tildeRun f b n = KeyWeightC.tildeRun f b n
+
+/-- Without an implementation of its own, an instance computes them each time. -/
+instance (priority := low) instKept : Kept H :=
+  ⟨shifted, shiftBilinear, tildeRun, fun _ _ _ _ _ _ _ _ _ => rfl, fun _ _ _ _ _ => rfl, fun _ _ _ => rfl⟩
+
+end ops
+
+/-- `shifted` as the host computes it: `sp_shifted`, once for each list of arguments. -/
+@[extern "sp_kept_shifted", never_extract]
+def cShifted (cx rb rl rn hb hl hn baseR baseRho count : UInt64) : UInt64 :=
+  shifted (H := Hd cx) rb rl rn hb hl hn baseR baseRho count
+
+/-- `shiftBilinear` as the host computes it: `sp_shift_bilinear`, once for each list of arguments. -/
+@[extern "sp_kept_shift_bilinear", never_extract]
+def cShiftBilinear (cx op jb jn hb hn : UInt64) : UInt64 := shiftBilinear (H := Hd cx) op jb jn hb hn
+
+/-- `tildeRun` as the host computes it: `sp_tilde_run`, once for each list of arguments. -/
+@[extern "sp_kept_tilde_run", never_extract]
+def cTildeRun (cx f b n : UInt64) : UInt64 := tildeRun (H := Hd cx) f b n
+
+instance instKeptHd (cx : UInt64) : Kept (Hd cx) :=
+  ⟨cShifted cx, cShiftBilinear cx, cTildeRun cx, fun _ _ _ _ _ _ _ _ _ => rfl, fun _ _ _ _ _ => rfl,
+    fun _ _ _ => rfl⟩
+
+section ops
+
+variable {H : Type} [Ops H] [Kept H]
+
+local infixl:65 " ⊞ " => Ops.add
+local infixl:70 " ⊠ " => Ops.mul
+
+/-- `KeyWeight.child`. -/
+@[specialize] def child (rb rn hb hn baseR baseRho count : UInt64) : H :=
+  if count == 0 then zero
+  else
+    let rho0 := eqBit (vat hb hn 0) (baseRho % 2 == 1)
+    let top : H := vat rb rn (sub0 rn 1)
+    let lo := sub0 rn 1
+    let half := pow2 lo
+    let endR := baseR + count
+    let low := if baseR < half then
+        (one ⊞ top) ⊠ rho0 ⊠
+          Kept.shifted rb lo lo (hb + 1) (sub0 hn 1) (sub0 hn 1) baseR (baseRho / 2) (min endR half - baseR)
+      else zero
+    let high := if endR > half then
+        let start := max baseR half
+        top ⊠ rho0 ⊠ Kept.shifted rb lo lo (hb + 1) (sub0 hn 1) (sub0 hn 1) (start - half)
+          (baseRho / 2 + (start - baseR)) (endR - start)
+      else zero
+    low ⊞ high
+
+/-- `KeyWeight.stride4`. -/
+@[specialize] def stride4 (rb rn hb hn baseR baseRho count : UInt64) : H :=
+  if count == 0 then zero
+  else
+    let rhoLo : H := eqIdx hb (min 2 hn) (baseRho % 4)
+    let lo := sub0 rn 2
+    let quarter := pow2 lo
+    let endR := baseR + count
+    sumIf 4 (fun q => !(endR ≤ q * quarter || baseR ≥ q * quarter + quarter)) fun q =>
+      let qLo := q * quarter
+      let a := max baseR qLo
+      let e := min endR (qLo + quarter)
+      eqIdx (rb + lo) (sub0 rn lo) q ⊠ rhoLo ⊠
+        Kept.shifted rb lo lo (hb + 2) (sub0 hn 2) (sub0 hn 2) (a - qLo) (baseRho / 4 + (a - baseR)) (e - a)
+
+/-- `l + d` as an integer, then `Int.toNat`, for a lane reference's sign and magnitude. -/
+@[inline] def offset (l sign mag : UInt64) : UInt64 :=
+  if sign == 0 then l + mag else sub0 l mag
+
+/-- `KeyWeight.laneWeight` of the lane reference at word `o`. -/
+@[specialize] def laneWeight (o rb rn hb hn start count : UInt64) : H :=
+  let tag := rd H o
+  let sign := rd H (o + 1)
+  let mag := rd H (o + 2)
+  if tag == 0 then Kept.shifted rb rn rn hb hn hn start start count
+  else if tag == 1 then Kept.shifted rb rn rn hb hn hn start (offset start sign mag) count
+  else if tag == 2 then child rb rn hb hn start (offset (2 * start) sign mag) count
+  else if tag == 3 then stride4 rb rn hb hn start (offset (4 * start) sign mag) count
+  else rangeSum rb rn start count ⊠ eqIdx hb hn mag
+
+/-! ## Constants and layout -/
+
+/-- `KeyWeight.tildeGf frob` of the vector `(b, n)`. -/
+@[inline] def tildeGf (frob b n : UInt64) : H := Kept.tildeRun (frob % 64) b (min 6 n)
+
+/-- `KeyWeight.tildeBeta frob` of the vector whose first six entries are
+    `(lb, ln)` and whose next three are `(kb, kn)`. -/
+@[specialize] def tildeBeta2 (frob lb ln kb kn : UInt64) : H :=
+  let f := frob % 320
+  (eqIdx kb kn 0 ⊞ sum 4 fun i => eqIdx kb kn (i + 1) ⊠ Ops.yPow f (i + 1)) ⊠ Kept.tildeRun f lb ln
+
+/-- `KeyWeight.tildeBeta frob` of the vector `(b, n)`. -/
+@[inline] def tildeBeta (frob b n : UInt64) : H :=
+  tildeBeta2 frob b (min 6 n) (b + 6) (min 3 (sub0 n 6))
+
+/-- Segment `s` (`Layout.seg`, the default past the end). -/
+@[inline] def segVars (H : Type) [Ops H] (s : UInt64) : UInt64 :=
+  if s < rd H 1 then rd H (rd H 2 + 2 * s) else 0
+@[inline] def segOffset (H : Type) [Ops H] (s : UInt64) : UInt64 :=
+  if s < rd H 1 then rd H (rd H 2 + 2 * s + 1) else 0
+
+@[inline] def wordStart (H : Type) [Ops H] (s : UInt64) : UInt64 := segOffset H s / 64
+
+/-- `KeyWeight.segSel` on the vector `(b, n)`. -/
+@[inline] def segSel (s b n : UInt64) : H :=
+  let v := segVars H s
+  eqIdx (b + v) (sub0 n v) (segOffset H s / pow2 v)
+
 /-- `KeyWeight.constBits`. -/
 @[specialize] def constBits (w jb jn : UInt64) : H :=
   sumIf 64 (fun j => bit w j) fun j => eqIdx jb jn j
@@ -416,7 +470,7 @@ decreasing_by exact sub_succ_lt h
   sum (rd H o) fun t =>
     let e := off + 5 * t
     laneWeight (e + 2) lb ln hlb hln start count ⊠ eqIdx hwb hwn (rd H e) ⊠
-      shiftBilinear (rd H (e + 1)) jb jn hjb hjn
+      Kept.shiftBilinear (rd H (e + 1)) jb jn hjb hjn
 
 /-- `KeyWeight.wordWeight` of the region at word `g`, at `rho = (hb, hn)`. -/
 @[specialize] def wordWeight (g jb jn ib iN lb ln hb hn : UInt64) (gamma : H) : H :=
@@ -452,9 +506,9 @@ decreasing_by exact sub_succ_lt h
       let hlb := hb + 6 + wv
       let hln := min lv (sub0 hn (6 + wv))
       let n := max ln hln
-      gamma ⊠ eqIdx ib iN i ⊠ segSel seg hb hn ⊠ shiftBilinear (rd H (r + 17)) jb jn hb (min 6 hn) ⊠
+      gamma ⊠ eqIdx ib iN i ⊠ segSel seg hb hn ⊠ Kept.shiftBilinear (rd H (r + 17)) jb jn hb (min 6 hn) ⊠
         eqIdx hwb hwn (rd H (r + 13)) ⊠
-        shifted lb ln n hlb hln n st (rd H (r + 16)) ct
+        Kept.shifted lb ln n hlb hln n st (rd H (r + 16)) ct
 
 /-- `KeyWeight.wordConst` of the region at word `g`. -/
 @[specialize] def wordConst (g jb jn ib iN lb ln : UInt64) (gamma : H) : H :=
@@ -514,7 +568,7 @@ decreasing_by exact sub_succ_lt h
   let ts := min (rd H (g + 5)) n
   let te := if rd H (g + 6) == 0 then n else min (rd H (g + 7)) n
   let lanes := if ts == 0 && sub0 te ts == n then eqPair tlb tln tln hlb hln hln
-    else shifted tlb tln tln hlb hln hln ts ts (sub0 te ts)
+    else Kept.shifted tlb tln tln hlb hln hln ts ts (sub0 te ts)
   rows ⊞ gamma ⊠ gamma ⊠ gamma ⊠ slots ⊠ lanes ⊠ eqPair tbb (min 6 tbn) (min 6 tbn) hb (min 6 hbn) (min 6 hbn) ⊠ high
 
 /-- `KeyWeight.extConst` of the region at word `g`. -/
@@ -535,7 +589,7 @@ decreasing_by exact sub_succ_lt h
     let hin := sub0 hn stride
     let n := max ln hin
     eqIdx hb (min stride hn) (base % pow2 stride) ⊠
-      shifted lb ln n hib hin n 0 (base / pow2 stride) count
+      Kept.shifted lb ln n hib hin n 0 (base / pow2 stride) count
 
 /-- `KeyWeight.linkWeight`. -/
 @[specialize] def linkWeight (rb rn lb ln pb pn : UInt64) (betaT : H) (hb hn : UInt64) : H :=
@@ -959,6 +1013,17 @@ decreasing_by exact sub_succ_lt h
 end ops
 
 /-! ## Exports -/
+
+/-- `shifted`, which `sp_kept_shifted` calls for arguments it has not seen. -/
+@[export sp_shifted] def spShifted (cx rb rl rn hb hl hn baseR baseRho count : UInt64) : UInt64 :=
+  shifted (H := Hd cx) rb rl rn hb hl hn baseR baseRho count
+
+/-- `shiftBilinear`, which `sp_kept_shift_bilinear` calls for arguments it has not seen. -/
+@[export sp_shift_bilinear] def spShiftBilinear (cx op jb jn hb hn : UInt64) : UInt64 :=
+  shiftBilinear (H := Hd cx) op jb jn hb hn
+
+/-- `tildeRun`, which `sp_kept_tilde_run` calls for arguments it has not seen. -/
+@[export sp_tilde_run] def spTildeRun (cx f b n : UInt64) : UInt64 := tildeRun (H := Hd cx) f b n
 
 /-- One when the key draws `nq` query coordinates (`Key.draws`), else zero. -/
 @[export sp_draws] def spDraws (cx nq : UInt64) : UInt64 := if draws (Hd cx) == nq then 1 else 0

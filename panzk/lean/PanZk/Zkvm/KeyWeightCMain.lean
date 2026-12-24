@@ -373,7 +373,7 @@ theorem compiled_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (w : UInt
     statement about `key_weight.rs`'s recorder and replay; `KeySmall` follows
     from `sp_small` (`small_sound`, with `small_hom`), the draws from
     `sp_draws` (`draws_hom`), the ladder lengths from `Code::evaluate`. -/
-theorem replayed_eq {H : Type} [Ops H] (φ : H → E) (coords alpha zeta squeeze : List E) (zw : UInt64)
+theorem replayed_eq {H : Type} [Ops H] [Kept H] (φ : H → E) (coords alpha zeta squeeze : List E) (zw : UInt64)
     (w : UInt64 → UInt64) (c : KeyWeight.Consts E) (h0 : c.gf 0 = 0) (h1 : c.gf 1 = 1)
     (hφ : Hom (H₂ := Model (envOf coords alpha zeta squeeze w c h0 h1)) φ)
     (hA : alpha.length = 8) (hZ : zeta.length = zw.toNat) (hZw : zw.toNat < 2 ^ 8) (hS : squeeze.length = 16)

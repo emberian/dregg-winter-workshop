@@ -21,6 +21,10 @@ unsafe extern "C" {
     fn sp_refusal(cx: u64, zw: u64) -> u64;
     fn sp_weight(cx: u64, nq: u64, zw: u64) -> u64;
     fn sp_correction(cx: u64, nq: u64, zw: u64) -> u64;
+    #[allow(clippy::too_many_arguments)]
+    fn sp_shifted(cx: u64, rb: u64, rl: u64, rn: u64, hb: u64, hl: u64, hn: u64, base_r: u64, base_rho: u64, count: u64) -> u64;
+    fn sp_shift_bilinear(cx: u64, op: u64, jb: u64, jn: u64, hb: u64, hn: u64) -> u64;
+    fn sp_tilde_run(cx: u64, f: u64, b: u64, n: u64) -> u64;
 }
 
 /// Tables of `eq` up to this many variables; longer reads multiply two.
@@ -68,8 +72,19 @@ pub(crate) struct Arena {
     /// compiled code recomputes shared subterms (a lane weight per term that reads it), and a
     /// step with the same operation and operands is the same value.
     made_by: Shared,
+    /// The handle each kernel of the compiled code already computed gave (`Kept` of the Lean module), by
+    /// [`Kernel`] and arguments. Every term of a row asks for two, and a key for a few thousand different ones.
+    kept: std::collections::HashMap<(Kernel, [u64; 9]), u64, std::hash::BuildHasherDefault<Mix>>,
     /// The handle each constant already made has, by value.
     consts_by: std::collections::HashMap<[u64; 5], u64, std::hash::BuildHasherDefault<Mix>>,
+}
+
+/// The kernels whose results an evaluation keeps.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kernel {
+    Shifted,
+    ShiftBilinear,
+    TildeRun,
 }
 
 /// An evaluation in progress: the arena and the encoded key it reads. The compiled code is
@@ -160,6 +175,7 @@ impl Arena {
         self.made_by.products.clear();
         self.made_by.sums.clear();
         self.consts_by.clear();
+        self.kept.clear();
     }
     /// The next handle: a value, or in recording the step `ins` reserving `size` handles.
     fn emit(&mut self, ins: Ins, size: usize) -> u64 {
@@ -416,6 +432,38 @@ unsafe extern "C" fn sp_eq(cx: u64, b: u64, n: u64, i: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sp_mono(cx: u64, b: u64, n: u64, i: u64) -> u64 {
     unsafe { arena(cx) }.mono(b, n, i)
+}
+/// The result of `kernel` at `args` in this evaluation: what `compute`, the compiled kernel itself, gave
+/// the first time it was asked.
+///
+/// # Safety
+/// As [`cx`]; `compute` may use the evaluation, which is not borrowed while it runs.
+unsafe fn kept<const N: usize>(c: u64, kernel: Kernel, args: [u64; N], compute: impl FnOnce() -> u64) -> u64 {
+    let mut key = [0; 9];
+    key[..N].copy_from_slice(&args);
+    if let Some(&h) = unsafe { arena(c) }.kept.get(&(kernel, key)) {
+        return h;
+    }
+    let h = compute();
+    unsafe { arena(c) }.kept.insert((kernel, key), h);
+    h
+}
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn sp_kept_shifted(cx: u64, rb: u64, rl: u64, rn: u64, hb: u64, hl: u64, hn: u64, base_r: u64, base_rho: u64, count: u64) -> u64 {
+    unsafe {
+        kept(cx, Kernel::Shifted, [rb, rl, rn, hb, hl, hn, base_r, base_rho, count], || {
+            sp_shifted(cx, rb, rl, rn, hb, hl, hn, base_r, base_rho, count)
+        })
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sp_kept_shift_bilinear(cx: u64, op: u64, jb: u64, jn: u64, hb: u64, hn: u64) -> u64 {
+    unsafe { kept(cx, Kernel::ShiftBilinear, [op, jb, jn, hb, hn], || sp_shift_bilinear(cx, op, jb, jn, hb, hn)) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sp_kept_tilde_run(cx: u64, f: u64, b: u64, n: u64) -> u64 {
+    unsafe { kept(cx, Kernel::TildeRun, [f, b, n], || sp_tilde_run(cx, f, b, n)) }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sp_word(cx: u64, i: u64) -> u64 {

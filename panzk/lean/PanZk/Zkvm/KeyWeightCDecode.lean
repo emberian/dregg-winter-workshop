@@ -272,7 +272,8 @@ theorem tildeRun_prod (c : KeyWeight.Consts E) (f : Nat) (xs : List E) (u : Nat)
     rw [show u + 1 + k = u + (k + 1) by omega]
 
 theorem tildeRun_eq (f b n : UInt64) (hf : f.toNat < 2 ^ 32) (hn : n.toNat < 2 ^ 32) :
-    (tildeRun (H := Model env) f b n : E) = KeyWeight.tildeRun env.c f.toNat 0 (pv env.x b n n) := by
+    (@Kept.tildeRun (Model env) (instModel env) _ f b n : E) = KeyWeight.tildeRun env.c f.toNat 0 (pv env.x b n n) := by
+  rw [Kept.tildeRun_eq]
   unfold tildeRun
   rw [prod_eq, tildeRun_prod, pv_length]
   apply prodMap_congr
@@ -453,8 +454,9 @@ theorem srcBit_eq (op dst : UInt64) (hd : dst.toNat < 64) :
   | some v => simpa using srcBit_lt _ _ hd v h
 
 theorem shiftBilinear_eq (op jb jn hb hn : UInt64) :
-    (shiftBilinear (H := Model env) op jb jn hb hn : E) =
+    (@Kept.shiftBilinear (Model env) (instModel env) _ op jb jn hb hn : E) =
       KeyWeight.shiftBilinear op.toNat (pv env.x jb jn jn) (pv env.x hb hn hn) := by
+  rw [Kept.shiftBilinear_eq]
   unfold shiftBilinear KeyWeight.shiftBilinear
   rw [sumIf_eq, show (64 : UInt64).toNat = 64 from rfl]
   apply sumMap_congr

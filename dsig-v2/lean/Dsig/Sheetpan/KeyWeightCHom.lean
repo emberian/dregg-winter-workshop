@@ -185,37 +185,59 @@ decreasing_by exact sub_succ_lt h
 theorem rangeSum_hom (rb rn base count : UInt64) : φ (rangeSum (H := H₁) rb rn base count) = rangeSum rb rn base count := by
   unfold rangeSum; simp only [apply_ite φ, zero_hom hφ, one_hom hφ, rgRun_hom hφ, ini_hom hφ]
 
+theorem tildeRun_hom (f b n : UInt64) : φ (tildeRun (H := H₁) f b n) = tildeRun f b n := by
+  unfold tildeRun; simp only [prod_hom hφ, hφ.add, hφ.mul, one_hom hφ, hφ.coord, hφ.xFrob]
+
+theorem shiftBilinear_hom (op jb jn hb hn : UInt64) :
+    φ (shiftBilinear (H := H₁) op jb jn hb hn) = shiftBilinear op jb jn hb hn := by
+  unfold shiftBilinear; simp only [sumIf_hom hφ, hφ.mul, eqIdx_hom hφ]
+
+/-! The kept kernels are the kernels (`Kept`'s laws), so the map carries them too. -/
+
+variable [Kept H₁] [Kept H₂]
+
+theorem keptShifted_hom (rb rl rn hb hl hn baseR baseRho count : UInt64) :
+    φ (Kept.shifted (H := H₁) rb rl rn hb hl hn baseR baseRho count) =
+      Kept.shifted rb rl rn hb hl hn baseR baseRho count := by
+  rw [Kept.shifted_eq, Kept.shifted_eq, shifted_hom hφ]
+
+theorem keptShiftBilinear_hom (op jb jn hb hn : UInt64) :
+    φ (Kept.shiftBilinear (H := H₁) op jb jn hb hn) = Kept.shiftBilinear op jb jn hb hn := by
+  rw [Kept.shiftBilinear_eq, Kept.shiftBilinear_eq, shiftBilinear_hom hφ]
+
+theorem keptTildeRun_hom (f b n : UInt64) : φ (Kept.tildeRun (H := H₁) f b n) = Kept.tildeRun f b n := by
+  rw [Kept.tildeRun_eq, Kept.tildeRun_eq, tildeRun_hom hφ]
+
 theorem child_hom (rb rn hb hn baseR baseRho count : UInt64) :
     φ (child (H := H₁) rb rn hb hn baseR baseRho count) = child rb rn hb hn baseR baseRho count := by
   unfold child
-  simp only [apply_ite φ, zero_hom hφ, one_hom hφ, hφ.add, hφ.mul, eqBit_hom hφ, vat_hom hφ, shifted_hom hφ]
+  simp only [apply_ite φ, zero_hom hφ, one_hom hφ, hφ.add, hφ.mul, eqBit_hom hφ, vat_hom hφ, keptShifted_hom hφ]
 
 theorem stride4_hom (rb rn hb hn baseR baseRho count : UInt64) :
     φ (stride4 (H := H₁) rb rn hb hn baseR baseRho count) = stride4 rb rn hb hn baseR baseRho count := by
   unfold stride4
-  simp only [apply_ite φ, zero_hom hφ, sumIf_hom hφ, hφ.mul, eqIdx_hom hφ, shifted_hom hφ]
+  simp only [apply_ite φ, zero_hom hφ, sumIf_hom hφ, hφ.mul, eqIdx_hom hφ, keptShifted_hom hφ]
 
 theorem laneWeight_hom (o rb rn hb hn start count : UInt64) :
     φ (laneWeight (H := H₁) o rb rn hb hn start count) = laneWeight o rb rn hb hn start count := by
   unfold laneWeight
-  simp only [rd_hom hφ, apply_ite φ, shifted_hom hφ, child_hom hφ, stride4_hom hφ, hφ.mul, rangeSum_hom hφ,
+  simp only [rd_hom hφ, apply_ite φ, keptShifted_hom hφ, child_hom hφ, stride4_hom hφ, hφ.mul, rangeSum_hom hφ,
     eqIdx_hom hφ]
 
-theorem tildeRun_hom (f b n : UInt64) : φ (tildeRun (H := H₁) f b n) = tildeRun f b n := by
-  unfold tildeRun; simp only [prod_hom hφ, hφ.add, hφ.mul, one_hom hφ, hφ.coord, hφ.xFrob]
-
 theorem tildeGf_hom (frob b n : UInt64) : φ (tildeGf (H := H₁) frob b n) = tildeGf frob b n := by
-  unfold tildeGf; exact tildeRun_hom hφ _ _ _
+  unfold tildeGf; exact keptTildeRun_hom hφ _ _ _
 
 theorem tildeBeta2_hom (frob lb ln kb kn : UInt64) : φ (tildeBeta2 (H := H₁) frob lb ln kb kn) = tildeBeta2 frob lb ln kb kn := by
-  unfold tildeBeta2; simp only [hφ.mul, hφ.add, eqIdx_hom hφ, sum_hom hφ, hφ.yPow, tildeRun_hom hφ]
+  unfold tildeBeta2; simp only [hφ.mul, hφ.add, eqIdx_hom hφ, sum_hom hφ, hφ.yPow, keptTildeRun_hom hφ]
 
 theorem tildeBeta_hom (frob b n : UInt64) : φ (tildeBeta (H := H₁) frob b n) = tildeBeta frob b n := by
   unfold tildeBeta; exact tildeBeta2_hom hφ _ _ _ _ _
 
+omit [Kept H₁] [Kept H₂] in
 theorem segVars_hom (s : UInt64) : segVars H₁ s = segVars H₂ s := by
   unfold segVars; simp only [rd_hom hφ]
 
+omit [Kept H₁] [Kept H₂] in
 theorem segOffset_hom (s : UInt64) : segOffset H₁ s = segOffset H₂ s := by
   unfold segOffset; simp only [rd_hom hφ]
 
@@ -225,10 +247,7 @@ theorem wordStart_hom (s : UInt64) : wordStart H₁ s = wordStart H₂ s := by
 theorem segSel_hom (s b n : UInt64) : φ (segSel (H := H₁) s b n) = segSel s b n := by
   unfold segSel; simp only [segVars_hom hφ, segOffset_hom hφ, eqIdx_hom hφ]
 
-theorem shiftBilinear_hom (op jb jn hb hn : UInt64) :
-    φ (shiftBilinear (H := H₁) op jb jn hb hn) = shiftBilinear op jb jn hb hn := by
-  unfold shiftBilinear; simp only [sumIf_hom hφ, hφ.mul, eqIdx_hom hφ]
-
+omit [Kept H₁] [Kept H₂] in
 theorem constBits_hom (w jb jn : UInt64) : φ (constBits (H := H₁) w jb jn) = constBits w jb jn := by
   unfold constBits; simp only [sumIf_hom hφ, eqIdx_hom hφ]
 
@@ -236,7 +255,7 @@ theorem wordSide_hom (o start count jb jn lb ln hjb hjn hwb hwn hlb hln : UInt64
     φ (wordSide (H := H₁) o start count jb jn lb ln hjb hjn hwb hwn hlb hln) =
       wordSide o start count jb jn lb ln hjb hjn hwb hwn hlb hln := by
   unfold wordSide
-  simp only [rd_hom hφ, sum_hom hφ, hφ.mul, laneWeight_hom hφ, eqIdx_hom hφ, shiftBilinear_hom hφ]
+  simp only [rd_hom hφ, sum_hom hφ, hφ.mul, laneWeight_hom hφ, eqIdx_hom hφ, keptShiftBilinear_hom hφ]
 
 theorem wordWeight_hom (g jb jn ib iN lb ln hb hn : UInt64) (gamma : H₁) :
     φ (wordWeight g jb jn ib iN lb ln hb hn gamma) = wordWeight g jb jn ib iN lb ln hb hn (φ gamma) := by
@@ -246,7 +265,7 @@ theorem wordWeight_hom (g jb jn ib iN lb ln hb hn : UInt64) (gamma : H₁) :
 theorem wordCross_hom (g jb jn ib iN lb ln hb hn : UInt64) (gamma : H₁) :
     φ (wordCross g jb jn ib iN lb ln hb hn gamma) = wordCross g jb jn ib iN lb ln hb hn (φ gamma) := by
   unfold wordCross
-  simp only [rd_hom hφ, sumIf_hom hφ, hφ.mul, eqIdx_hom hφ, segSel_hom hφ, shiftBilinear_hom hφ, shifted_hom hφ]
+  simp only [rd_hom hφ, sumIf_hom hφ, hφ.mul, eqIdx_hom hφ, segSel_hom hφ, keptShiftBilinear_hom hφ, keptShifted_hom hφ]
 
 theorem wordConst_hom (g jb jn ib iN lb ln : UInt64) (gamma : H₁) :
     φ (wordConst g jb jn ib iN lb ln gamma) = wordConst g jb jn ib iN lb ln (φ gamma) := by
@@ -267,8 +286,9 @@ theorem extWeight_hom (g ib iN lb ln tbb tbn tsb tsn tlb tln hb hn : UInt64) (ga
       extWeight g ib iN lb ln tbb tbn tsb tsn tlb tln hb hn (φ gamma) := by
   unfold extWeight
   simp only [rd_hom hφ, sumIf_hom hφ, sum_hom hφ, hφ.mul, hφ.add, eqIdx_hom hφ, extSide_hom hφ, eqPair_hom hφ,
-    apply_ite φ, shifted_hom hφ]
+    apply_ite φ, keptShifted_hom hφ]
 
+omit [Kept H₁] [Kept H₂] in
 theorem extConst_hom (g ib iN lb ln : UInt64) (gamma : H₁) :
     φ (extConst g ib iN lb ln gamma) = extConst g ib iN lb ln (φ gamma) := by
   unfold extConst
@@ -276,7 +296,7 @@ theorem extConst_hom (g ib iN lb ln : UInt64) (gamma : H₁) :
 
 theorem strided_hom (lb ln hb hn base stride count : UInt64) :
     φ (strided (H := H₁) lb ln hb hn base stride count) = strided lb ln hb hn base stride count := by
-  unfold strided; simp only [apply_ite φ, zero_hom hφ, hφ.mul, eqIdx_hom hφ, shifted_hom hφ]
+  unfold strided; simp only [apply_ite φ, zero_hom hφ, hφ.mul, eqIdx_hom hφ, keptShifted_hom hφ]
 
 theorem linkWeight_hom (rb rn lb ln pb pn : UInt64) (betaT : H₁) (hb hn : UInt64) :
     φ (linkWeight rb rn lb ln pb pn betaT hb hn) = linkWeight rb rn lb ln pb pn (φ betaT) hb hn := by
@@ -284,6 +304,7 @@ theorem linkWeight_hom (rb rn lb ln pb pn : UInt64) (betaT : H₁) (hb hn : UInt
   simp only [rd_hom hφ, wordStart_hom hφ, sumIf_hom hφ, sum_hom hφ, hφ.mul, hφ.add, eqIdx_hom hφ, apply_ite φ,
     strided_hom hφ]
 
+omit [Kept H₁] [Kept H₂] in
 theorem dynWeight_hom (rb rn hb hn : UInt64) : φ (dynWeight (H := H₁) rb rn hb hn) = dynWeight rb rn hb hn := by
   unfold dynWeight; simp only [rd_hom hφ, sum_hom hφ, hφ.mul, eqIdx_hom hφ]
 
@@ -293,15 +314,19 @@ theorem fftWeight_hom (r0b r0n bb bn cb cn hb hn : UInt64) (scCw scCoeffs : H₁
   simp only [rd_hom hφ, segVars_hom hφ, hφ.add, hφ.mul, segSel_hom hφ, eqPair_hom hφ, tildeBeta2_hom hφ,
     eqIdx_hom hφ, tildeBeta_hom hφ]
 
+omit [Kept H₁] [Kept H₂] in
 theorem mono_hom (b n w i : UInt64) : φ (mono (H := H₁) b n w i) = mono b n w i := by
   unfold mono; simp only [apply_ite φ, hφ.mono, prod_hom hφ, vat_hom hφ, one_hom hφ]
 
+omit [Kept H₁] [Kept H₂] in
 theorem trLiftWidth_hom : trLiftWidth H₁ = trLiftWidth H₂ := by
   unfold trLiftWidth; simp only [rd_hom hφ]
 
+omit [Kept H₁] [Kept H₂] in
 theorem sqLiftWidth_hom : sqLiftWidth H₁ = sqLiftWidth H₂ := by
   unfold sqLiftWidth; simp only [rd_hom hφ]
 
+omit [Kept H₁] [Kept H₂] in
 theorem fresh_hom (p : UInt64) : fresh H₁ p = fresh H₂ p := by
   unfold fresh; simp only [rd_hom hφ]
 
@@ -322,13 +347,19 @@ theorem sqWeight_hom (q hb hn : UInt64) : φ (sqWeight (H := H₁) q hb hn) = sq
   simp only [sqLiftWidth_hom hφ, rd_hom hφ, segVars_hom hφ, segOffset_hom hφ, wordStart_hom hφ, sum_hom hφ,
     hφ.mul, hφ.add, eqIdx_hom hφ, mono_hom hφ, tildeGf_hom hφ]
 
+omit [Kept H₁] [Kept H₂] in
 theorem maxOuter_hom : maxOuter H₁ = maxOuter H₂ := by
   unfold maxOuter wRowVars eRowVars; simp only [rd_hom hφ]
 
+omit [Kept H₁] [Kept H₂] in
 theorem maxSlot_hom : maxSlot H₁ = maxSlot H₂ := by unfold maxSlot; simp only [rd_hom hφ]
+omit [Kept H₁] [Kept H₂] in
 theorem maxLane_hom : maxLane H₁ = maxLane H₂ := by unfold maxLane; simp only [rd_hom hφ]
+omit [Kept H₁] [Kept H₂] in
 theorem linkR_hom : linkR H₁ = linkR H₂ := by unfold linkR; simp only [rd_hom hφ]
+omit [Kept H₁] [Kept H₂] in
 theorem linkL_hom : linkL H₁ = linkL H₂ := by unfold linkL; simp only [rd_hom hφ]
+omit [Kept H₁] [Kept H₂] in
 theorem linkP_hom : linkP H₁ = linkP H₂ := by unfold linkP; simp only [rd_hom hφ]
 
 /-- The number of query coordinates a key draws reads only its words. -/
@@ -336,12 +367,14 @@ theorem draws_hom : draws H₁ = draws H₂ := by
   unfold draws dFinal batchVars finalVars
   simp only [rd_hom hφ, maxOuter_hom hφ, maxSlot_hom hφ, maxLane_hom hφ, linkR_hom hφ, linkL_hom hφ, linkP_hom hφ]
 
+omit [Kept H₁] [Kept H₂] in
 /-- The bounds decision reads only the key's words. -/
 theorem small_hom : small H₁ = small H₂ := by
   have e1 : small H₁ = small (TermOf (Ops.word H₁)) := rfl
   have e2 : small H₂ = small (TermOf (Ops.word H₂)) := rfl
   rw [e1, e2, show Ops.word H₁ = Ops.word H₂ from funext hφ.word]
 
+omit [Kept H₁] [Kept H₂] in
 /-- The envelope decision reads only the key's words. -/
 theorem refusal_hom (zw : UInt64) : refusal H₁ zw = refusal H₂ zw := by
   have e1 : refusal H₁ zw = refusal (TermOf (Ops.word H₁)) zw := rfl
@@ -397,11 +430,11 @@ theorem eval_hom {H : Type} [Ops H] (w : UInt64 → UInt64) (hw : ∀ i, Ops.wor
 /-- **The recording of the definition is the weight everywhere.** The weight
     computed over the free instance is one tree of operations, and its value
     in any instance reading the same key words is that instance's weight. -/
-theorem term_weight {H : Type} [Ops H] (w : UInt64 → UInt64) (hw : ∀ i, Ops.word H i = w i) (nq zw : UInt64) :
+theorem term_weight {H : Type} [Ops H] [Kept H] (w : UInt64 → UInt64) (hw : ∀ i, Ops.word H i = w i) (nq zw : UInt64) :
     (weight (H := TermOf w) nq zw).eval = (weight (H := H) nq zw) :=
   weight_hom (eval_hom w hw) nq zw
 
-theorem term_correction {H : Type} [Ops H] (w : UInt64 → UInt64) (hw : ∀ i, Ops.word H i = w i) (nq zw : UInt64) :
+theorem term_correction {H : Type} [Ops H] [Kept H] (w : UInt64 → UInt64) (hw : ∀ i, Ops.word H i = w i) (nq zw : UInt64) :
     (correction (H := TermOf w) nq zw).eval = (correction (H := H) nq zw) :=
   correction_hom (eval_hom w hw) nq zw
 

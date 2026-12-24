@@ -15,6 +15,12 @@ fn main() {
             ("sp_refusal", "uint64_t %(uint64_t,uint64_t)"),
             ("sp_weight", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
             ("sp_correction", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
+            (
+                "sp_shifted",
+                "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
+            ),
+            ("sp_shift_bilinear", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("sp_tilde_run", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
         ],
         "sheetpan_key_weight",
     );
