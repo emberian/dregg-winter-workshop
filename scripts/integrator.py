@@ -61,7 +61,8 @@ SBF = ROOT / "sbf"
 HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 LIGHT_JOBS, LIGHT_S, MERGED_S = 8 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
-MEM_SUM = 13 if FORGE else 48                        # GB: the caps of the light runs together; forge has other tenants
+MEM_SUM = 13 if FORGE else 48                        # GB: the most one light run may have; forge has other tenants
+MEM_CHARGE = 15 if FORGE else 48                     # GB: what the light runs beside each other needed last time, together
 SLICE = "dwwinteg.slice"
 BATCH_S = 480                                        # a batch older than this gives way to the newest commit
 BUILD_MEM, BUILD_JOBS = ("19G", 13) if FORGE else ("48G", 14)
@@ -292,28 +293,32 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
 # Cargo: which directories a crate is built from
 # ---------------------------------------------------------------------------------------------
 class Memory:
-    """The sum of the caps of runs beside each other stays within MEM_SUM. A run's cap is what it needed
-    last time and a third more, 3 GB when it has not run; one stopped at its cap runs again with all."""
+    """What runs beside each other needed the last time (3 GB when one has not run) stays within MEM_CHARGE together. A run's own
+    cap is a third more than that; one stopped at its cap runs again with more, up to MEM_SUM. Peaks seldom meet, and where they do the slice
+    has the last word."""
 
     def __init__(self):
-        self.free, self.cv = MEM_SUM, threading.Condition()
+        self.free, self.cv = MEM_CHARGE, threading.Condition()
 
     def run(self, key, go):
         """`go(cap)` with a cap in GB, until it is not stopped for memory or had MEM_SUM."""
-        cap = min(MEM_SUM, max(1, -(-S["need"].get(key, 2300) * 4 // 3072)))
+        need = S["need"].get(key, 2300)
+        cap = min(MEM_SUM, max(1, -(-need * 4 // 3072)))
         while True:
+            charge = min(cap, max(1, -(-need // 1024)))
             with self.cv:
-                self.cv.wait_for(lambda: self.free >= cap)
-                self.free -= cap
+                self.cv.wait_for(lambda: self.free >= charge)
+                self.free -= charge
             try:
                 res = go(f"{cap}G")
             finally:
                 with self.cv:
-                    self.free += cap
+                    self.free += charge
                     self.cv.notify_all()
             if res["status"] != "oom" or cap == MEM_SUM:
                 break
             cap = min(MEM_SUM, cap * 3)
+            need = cap * 1024
         S["need"][key] = max(res["peak"], 300) if res["status"] != "oom" else MEM_SUM * 1024
         return res
 
