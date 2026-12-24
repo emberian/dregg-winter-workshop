@@ -16,9 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use dsig_binfield::{BinTarget, BinZkProfile};
+use dsig_binfield::{BinTarget, BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use panzk_zkvm::floor_checker::{CodeTerm, ZkLeanFace};
+use panzk_zkvm::sem_vm::SemHidingPolicy;
 use panzk_zkvm::zolean_statement::goal_hash;
 use panzk_zkvm::vk_refine::{VkNames, compile_vk, exec_canon};
 use panzk_zkvm::vk_registry::{AdmittedVkRegistry, VkAdmitError, VkInterface};
@@ -374,8 +375,13 @@ fn vk_admission_witness_shapes() {
             .zip(&bucket.region_lane_vars)
             .map(|(r, lv)| (r.exec_ports.len() + r.arena_ports.len() + r.hash_ports.len()) << lv)
             .sum();
-        let bits = prog.zk_trace_bits(&bucket.to_envelope().to_trace_shape(prog).unwrap()).unwrap();
-        println!("{stem}: {pointers} pointer words; the certificate commits 2^{} bits", bits.ilog2());
+        let envelope = bucket.to_envelope();
+        let policy = SemHidingPolicy::oblivious(E80, Destination::Offchain, &envelope);
+        let opening = prog.zk_opening_shape(&exec, &policy).unwrap();
+        println!(
+            "{stem}: {pointers} pointer words; the certificate commits 2^{} bits, {} of its {} words",
+            opening.params.bit_vars, opening.data_words, opening.caller_words
+        );
     }
 }
 
