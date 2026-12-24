@@ -5376,6 +5376,7 @@ impl SemVmProgram {
     }
 
     /// The shape of the tables [`Self::assemble_with_room`] makes in `room`.
+    #[cfg(feature = "full")]
     pub(crate) fn shape_in_room(&self, room: &SemTileCounts) -> SemTraceShape {
         self.shape_of(room, true, false, false)
     }
