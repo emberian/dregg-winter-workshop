@@ -1475,7 +1475,7 @@ def render(states):
         o.append("Causes (tests, gates, since; what failed and where; the first test, gates, its log):")
     for k, c in sorted(by.items(), key=lambda kc: -len(kc[1]["tests"])):
         x, w = c["x"], c["w"]
-        o.append(f"  {len(c['tests'])} tests, {len(c['gates'])} gates, {x['status']} since {x['sincebatch']} ({str(x['since'])[:9]}): {w[2][:200]} [{w[1]}]")
+        o.append(f"  {len(c['tests'])} tests, {len(c['gates'])} gates, {x['status']} since {x['sincebatch']} ({str(x['since'])[:9]}), last run at {str(x['commit'])[:9]}: {w[2][:200]} [{w[1]}]")
         who = sorted({f for key, f in fixers.items() if key in k or key in w[2] or any(key in t for t in c["tests"])})
         o.append(f"      fixer: {', '.join(who) or 'none yet'}; {w[0] or x['status']}; " + ", ".join(sorted(c["gates"])[:3]) + f"; {x['host']}:{x['log']}")
     if late:
