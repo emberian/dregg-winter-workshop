@@ -104,7 +104,7 @@ fn verifier(by: &panzk_zkvm::agile_verifier::Impl) -> Value {
 /// An account whose verifier can be replaced, as wallets read it.
 fn cell(k: &Root, c: &crate::book::Evolving) -> Value {
     let (dec, words) = (crate::book::dec, |l: &[panzk_zkvm::agile_verifier::Cell]| l.iter().map(|w| hex::encode(w.to_be_bytes())).collect::<Vec<_>>());
-    let reads = c.state.as_ref().and_then(|s| agile::readings(&c.terms, &c.held.by, s).ok()).unwrap_or_default();
+    let reads = c.state.as_ref().and_then(|s| agile::readings(&c.terms, c.held.layout(), s).ok()).unwrap_or_default();
     let mut terms = Vec::new();
     c.terms.write(&mut terms);
     let mut assets = c.terms.assets.iter();
@@ -119,6 +119,7 @@ fn cell(k: &Root, c: &crate::book::Evolving) -> Value {
         "by": verifier(&c.held.by), "root": hex::encode(c.held.root.to_be_bytes()), "state": c.state.as_deref().map(words), "terms": hex::encode(terms),
         "store": match c.terms.store { agile::Store::Opened => "opened", agile::Store::Committed => "committed" },
         "inbox": c.held.inbox.iter().copied().map(dec).collect::<Vec<_>>(), "stewards": words(&c.held.stewards),
+        "written": c.held.written.as_deref().map(verifier),
     })
 }
 

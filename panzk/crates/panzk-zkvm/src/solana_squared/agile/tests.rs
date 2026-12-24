@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::super::{Delta, solana_key};
-use super::family::improve;
+use super::family::{defer, improve};
 use super::probe::{CONSERVES, EXITS, FEWER, FOLLOWS, FOLLOWS_BACK, GUARDS, ONE_MESSAGE, ROOM, WITHIN};
 use super::*;
 use crate::agile_verifier::Num;
@@ -60,7 +60,7 @@ fn rich() -> Wallet {
 
 fn held(w: &Wallet, by: Impl) -> (Held, Vec<Cell>) {
     let state = w.laid(&by).unwrap();
-    (Held { root: root(&Production, &by.com, &state).unwrap(), by, bounty: 0, inbox: vec![0; 2], stewards: vec![] }, state)
+    (Held { root: root(&Production, &by.com, &state).unwrap(), by, bounty: 0, inbox: vec![0; 2], stewards: vec![], written: None }, state)
 }
 
 fn all() -> [Impl; 3] {
@@ -480,6 +480,64 @@ fn the_root_of_a_committed_account_moves_with_its_stewards() {
     assert!(why(two.after(&t, None, &m)).contains("without the state"));
     let a = two.after(&t, Some(&state), &m).unwrap();
     assert_eq!((a.state, a.held.root, a.held.stewards), (None, held(&rich(), tree()).0.root, two.stewards));
+}
+
+/// A stranger puts a better verifier in force over a root that he cannot open. The root stays, the steward goes on as before, and moves it when he likes.
+#[test]
+fn a_better_verifier_comes_without_the_state() {
+    let t = terms_of(Store::Committed, REWARD);
+    let (now, state) = held(&rich(), chain());
+    let now = Held { stewards: vec![rich().key], bounty: 1_000_000, ..now };
+    let m = defer(&chain(), &tree()).unwrap();
+    let a = now.after(&t, None, &m).unwrap();
+    let after = a.held;
+    // Nobody signs, no state is in it, and what the root is of has not changed.
+    assert_eq!((a.state, a.needs, after.root), (None, vec![], now.root));
+    assert_eq!((&after.by, after.written.as_deref()), (&tree(), Some(&chain())));
+    let prize = now.prize(&t, &tree());
+    assert_eq!((prize > 0, after.bounty, a.gains), (true, now.bounty - prize, vec![(NATIVE, -(prize as i128))]));
+    assert_eq!(after.holds(&t, &state).unwrap()[&9], 20);
+    assert_ne!(after.commitment(), Held { written: None, ..after.clone() }.commitment());
+    let (l, st) = leg(&t, &now, None, m.clone(), 1);
+    same_bytes(&l, AgileLeg::to_bytes, AgileLeg::from_bytes);
+    assert_eq!(check(&l, &st).unwrap_err(), UNCERTIFIED);
+    assert!(check(&AgileLeg { state: Some(state.clone()), ..l }, &st).unwrap_err().contains("only its root public"));
+    // The prize is for fewer steps, once.
+    assert!(why(after.after(&t, None, &m)).contains("fewer steps"));
+    // In an open account the state is there.
+    let open = Held { stewards: vec![], ..now.clone() };
+    assert!(why(open.after(&terms(REWARD), Some(&state), &m)).contains("there to be moved"));
+
+    // Until he moves the root, the steward's steps are those of the verifier that it is written for, and of no other.
+    let us = [rich().key];
+    let pay = |by: &Impl, ctx| private(&rich(), &t, by, [0; 2], [30, 0], None, &us, ctx);
+    let (_, st) = leg(&t, &after, None, pay(&chain(), None).1, 1);
+    let ctx = Some(context(&st.digest()));
+    let (left, step) = pay(&chain(), ctx);
+    let l = signed(&AgileLeg { terms: t.clone(), before: after.clone(), state: None, action: step }, &st, &[(0, &owner())]);
+    check(&l, &st).unwrap();
+    same_bytes(&l, AgileLeg::to_bytes, AgileLeg::from_bytes);
+    let wrong = pay(&tree(), None).1;
+    let to = after.after(&t, None, &wrong).unwrap().held.root;
+    assert!(after.takes(&wrong, to, CTX).is_err());
+    let paid = after.after(&t, None, &l.action).unwrap().held;
+    assert_eq!(paid.written.as_deref(), Some(&chain()));
+
+    // Then he moves it, with the verifier that came with the improvement, and the next step is the new verifier's.
+    let settle = left.replace(&chain(), &tree()).unwrap().stored(&t, &tree(), &[]).unwrap();
+    let (Move::Defer { moves, .. }, Move::Replace { by, .. }) = (&m, &settle) else { unreachable!() };
+    assert_eq!(moves, by);
+    let (l, st) = leg(&t, &paid, None, settle.clone(), 1);
+    assert!(check(&l, &st).unwrap_err().contains("steward 0"));
+    assert_eq!(check(&signed(&l, &st, &[(0, &owner())]), &st).unwrap_err(), UNCERTIFIED);
+    let there = paid.after(&t, None, &settle).unwrap().held;
+    assert_eq!((there.written.clone(), there.root), (None, held(&left, tree()).0.root));
+    let next = private(&left, &t, &tree(), [5, 0], [0; 2], None, &us, None).1;
+    there.takes(&next, there.after(&t, None, &next).unwrap().held.root, CTX).unwrap();
+    // A root that is not the one of the state in the new layout is not taken.
+    let Move::Replace { next, by, proof, admits, carries, holders, .. } = settle else { unreachable!() };
+    let elsewhere = Move::Replace { next, by, to: Lands::Root(paid.root), proof, admits, carries, holders };
+    assert!(why(paid.after(&t, None, &elsewhere)).contains("the change of layout does not take"));
 }
 
 fn turn_to(t: &Terms, stewards: &[Cell]) -> Move {

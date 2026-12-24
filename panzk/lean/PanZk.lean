@@ -324,6 +324,7 @@ import PanZk.ZkLean.AgileVerifierModel
 import PanZk.ZkLean.AgileVerifierConsistency
 import PanZk.ZkLean.AgileVerifierChain
 import PanZk.ZkLean.AgileVerifierMachine
+import PanZk.ZkLean.AgileVerifierPending
 import PanZk.ZkLean.AgileVerifierVault
 import PanZk.ZkLean.SemVmBook
 import PanZk.Authmesh.CapFoldSlabEmit

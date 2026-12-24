@@ -186,7 +186,7 @@ fn lost(t: &Terms, way: &Way, was: &Impl, is: &Impl) -> Option<&'static str> {
     let bad = |inn, out, key| -> Option<bool> {
         let ctx = Cell::ONE;
         let (_, m) = w.step(was, inn, out, key, Some((&k, ctx)))?;
-        let held = |by: &Impl, s: &[Cell]| Some(Held { root: root(&Production, &by.com, s).ok()?, by: by.clone(), bounty: 0, inbox: vec![0; 2], stewards: vec![] });
+        let held = |by: &Impl, s: &[Cell]| Some(Held { root: root(&Production, &by.com, s).ok()?, by: by.clone(), bounty: 0, inbox: vec![0; 2], stewards: vec![], written: None });
         let takes = |by: &Impl, s: &[Cell], m| {
             let h = held(by, s)?;
             Some(h.after(t, Some(s), m).is_ok_and(|a| h.takes(m, a.held.root, ctx).is_ok()))

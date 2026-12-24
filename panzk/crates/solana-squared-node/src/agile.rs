@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::agile_verifier::Cell;
-use panzk_zkvm::solana_squared::agile::{Held, Move, Offers, Store, Terms, Wallet, context, impl_bytes, impl_of, improve, mig_bytes, read_words, readings, steps, translation_bytes, write_words};
+use panzk_zkvm::solana_squared::agile::{Held, Move, Offers, Store, Terms, Wallet, context, impl_bytes, impl_of, defer, improve, mig_bytes, read_words, readings, steps, translation_bytes, write_words};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, short, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE};
@@ -165,13 +165,26 @@ fn all_of<T>(v: &Value, one: impl Fn(&Value) -> Result<T, String>) -> Result<Vec
 }
 
 impl Desk {
-    fn cell(&self, address: &str, state: Option<&str>) -> Result<Shown, String> {
+    /// The account as anybody sees it: its key, its terms, what it holds, its count and the node's words of it.
+    fn seen(&self, address: &str) -> Result<(Root, Terms, Held, u64, Value), String> {
         let s = self.ask("/state", None)?;
         let c = s["cells"].as_array().into_iter().flatten().find(|c| c["address"] == address).ok_or("no such account there")?;
         let terms = Terms::read(&mut &unhex("terms", text(c, "terms")?)?[..]).ok_or("not the terms of such an account")?;
         let by = impl_of(&unhex("a verifier", text(&c["by"], "bytes")?)?).ok_or("not a verifier")?;
         let count = |v: &Value| v.as_str().and_then(|n| n.parse().ok()).ok_or_else(|| "a count".to_string());
-        let held = Held { by, root: word(&c["root"])?, bounty: num(c, "bounty")?, inbox: all_of(&c["inbox"], count)?, stewards: all_of(&c["stewards"], word)? };
+        let written = match &c["written"] {
+            Value::Null => None,
+            w => Some(Box::new(impl_of(&unhex("a verifier", text(w, "bytes")?)?).ok_or("not a verifier")?)),
+        };
+        let held = Held { by, root: word(&c["root"])?, bounty: num(c, "bounty")?, inbox: all_of(&c["inbox"], count)?, stewards: all_of(&c["stewards"], word)?, written };
+        let v = self.ask(&format!("/light/account/{address}"), None)?;
+        let bytes = unhex("an account", text(&v, "account_hex")?)?;
+        let nonce = Account::read(&mut &bytes[..]).as_ref().and_then(Account::as_vk).ok_or("not an account of a key")?.nonce;
+        Ok((key_of(&decode_hex_exact("an address", address)?), terms, held, nonce, c.clone()))
+    }
+
+    fn cell(&self, address: &str, state: Option<&str>) -> Result<Shown, String> {
+        let (account, terms, held, nonce, c) = self.seen(address)?;
         let state = match state {
             Some(h) => {
                 let b = unhex("a state", h)?;
@@ -181,16 +194,13 @@ impl Desk {
             None if c["state"].is_null() => return Err("the state of this account is not public: say what it is with --state".into()),
             None => all_of(&c["state"], word)?,
         };
-        let [a, b, key] = readings(&terms, &held.by, &state)?[..] else { return Err("not an account of two assets and a key".into()) };
-        let v = self.ask(&format!("/light/account/{address}"), None)?;
-        let bytes = unhex("an account", text(&v, "account_hex")?)?;
-        let nonce = Account::read(&mut &bytes[..]).as_ref().and_then(Account::as_vk).ok_or("not an account of a key")?.nonce;
+        let [a, b, key] = readings(&terms, held.layout(), &state)?[..] else { return Err("not an account of two assets and a key".into()) };
         let amount = |c: Cell| c.as_u64().ok_or("an amount");
         let wallet = Wallet { balances: [amount(a)?, amount(b)?], key };
-        if wallet.laid(&held.by).as_ref() != Some(&state) {
+        if wallet.laid(held.layout()).as_ref() != Some(&state) {
             return Err("not a state that these verifiers have".into());
         }
-        Ok(Shown { key: key_of(&decode_hex_exact("an address", address)?), terms, held, state, wallet, nonce })
+        Ok(Shown { key: account, terms, held, state, wallet, nonce })
     }
 }
 
@@ -250,10 +260,10 @@ fn found(o: &Value, list: &str, is: impl Fn(&Value) -> bool) -> Result<Value, St
     o[list].as_array().into_iter().flatten().find(|x| is(x)).cloned().ok_or_else(|| format!("no such thing among the {list}"))
 }
 
-/// The verifier `name` of the offers `o` in `dir`, its certificate, and the certificate of the entry of `list` that leads there from the one in force.
-fn way(o: &Value, dir: &Path, list: &str, s: &Shown, name: &str) -> Result<(panzk_zkvm::agile_verifier::Impl, Vec<u8>, Vec<u8>), String> {
+/// The verifier `name` of the offers `o` in `dir`, its certificate, and the certificate of the entry of `list` that leads there from the one that the root is written for.
+fn way(o: &Value, dir: &Path, list: &str, held: &Held, name: &str) -> Result<(panzk_zkvm::agile_verifier::Impl, Vec<u8>, Vec<u8>), String> {
     let next = found(o, "verifiers", |x| x["name"] == *name)?;
-    let from = found(o, "verifiers", |x| x["bytes"] == hex::encode(impl_bytes(&s.held.by)))?;
+    let from = found(o, "verifiers", |x| x["bytes"] == hex::encode(impl_bytes(held.layout())))?;
     let way = found(o, list, |x| x["from"] == from["name"] && x["to"] == *name)?;
     let to = impl_of(&unhex("a verifier", text(&next, "bytes")?)?).ok_or("not a verifier")?;
     Ok((to, read(dir, text(&next, "certificate")?)?, read(dir, text(&way, "certificate")?)?))
@@ -300,8 +310,8 @@ pub fn run(cmd: AgileCmd) -> Result<(), String> {
                 let s = d.cell(&of.address, of.state.as_deref())?;
                 let inn = [s.held.inbox[0], s.held.inbox[1]];
                 let step = |ctx| -> Result<Move, String> {
-                    let (_, m) = s.wallet.step(&s.held.by, inn, [0; 2], None, ctx).ok_or("an amount")?;
-                    Ok(m.stored(&s.terms, &s.held.by, &s.held.stewards)?.sweeping(inn.to_vec()))
+                    let (_, m) = s.wallet.step(s.held.layout(), inn, [0; 2], None, ctx).ok_or("an amount")?;
+                    Ok(m.stored(&s.terms, s.held.layout(), &s.held.stewards)?.sweeping(inn.to_vec()))
                 };
                 let (leg, place) = s.leg(&d.inst, &step(None)?, &salt, &by, slot)?;
                 let m = step(Some((&by, context(&wide(&leg)))))?.signed(vec![(place, by.sign(&wide(&leg)).to_bytes())]);
@@ -315,8 +325,8 @@ pub fn run(cmd: AgileCmd) -> Result<(), String> {
             let o: Value = serde_json::from_slice(&read(&offers, "verifiers.json")?).map_err(|e| e.to_string())?;
             let r = d.act("/improve", |slot| {
                 let s = d.cell(&of.address, of.state.as_deref())?;
-                let (to, cert, carried) = way(&o, &offers, "moves", &s, &name)?;
-                let mut m = s.wallet.replace(&s.held.by, &to).ok_or("no change of layout")?.stored(&s.terms, &to, &[])?;
+                let (to, cert, carried) = way(&o, &offers, "moves", &s.held, &name)?;
+                let mut m = s.wallet.replace(s.held.layout(), &to).ok_or("no change of layout")?.stored(&s.terms, &to, &[])?;
                 if let Move::Replace { admits, carries, .. } = &mut m {
                     (*admits, *carries) = (cert, carried);
                 }
@@ -331,16 +341,22 @@ pub fn run(cmd: AgileCmd) -> Result<(), String> {
             let o: Value = serde_json::from_slice(&read(&offers, "verifiers.json")?).map_err(|e| e.to_string())?;
             let me = home_of(&keys.vk(), None, &PLAIN, 0);
             let r = d.act("/improve", |slot| {
-                let s = d.cell(&of.address, of.state.as_deref())?;
-                let (to, cert, shows) = way(&o, &offers, "improvements", &s, &name)?;
-                let mut m = improve(&s.held.by, &to).ok_or("no programs from the verifier in force to this one")?;
-                if let Move::Improve { admits, same, .. } = &mut m {
-                    (*admits, *same) = (cert, shows);
+                let (address, terms, held, _, _) = d.seen(&of.address)?;
+                let (to, cert, shows) = way(&o, &offers, "improvements", &held, &name)?;
+                // Of an account whose state the caller does not have, the root waits for its stewards.
+                let blind = terms.store == Store::Committed && of.state.is_none();
+                let make = if blind { defer } else { improve };
+                let mut m = make(held.layout(), &to).ok_or("no programs from the verifier that the root is written for to this one")?;
+                match &mut m {
+                    Move::Improve { admits, same, .. } => (*admits, *same) = (cert, shows),
+                    Move::Defer { admits, same, carries, .. } => (*admits, *same, *carries) = (cert, shows, way(&o, &offers, "moves", &held, &name)?.2),
+                    _ => return Err("not an improvement".into()),
                 }
-                let prize = i64::try_from(s.held.prize(&s.terms, &to)).map_err(|_| "a prize")?;
+                let told = if blind { String::new() } else { d.cell(&of.address, of.state.as_deref())?.told(&m) };
+                let prize = i64::try_from(held.prize(&terms, &to)).map_err(|_| "a prize")?;
                 Ok(MempoolAction::AgileMove {
-                    address_hex: of.address.clone(), salt, move_hex: hex::encode(m.to_bytes()), shown_hex: s.told(&m), exits: vec![], fee: 0, other: Some(me),
-                    other_new_commitment: PLAIN, auth_hex: d.signed(&keys, &salt, [s.key, me], prize, slot)?, signer_pubkey_hex: None,
+                    address_hex: of.address.clone(), salt, move_hex: hex::encode(m.to_bytes()), shown_hex: told, exits: vec![], fee: 0, other: Some(me),
+                    other_new_commitment: PLAIN, auth_hex: d.signed(&keys, &salt, [address, me], prize, slot)?, signer_pubkey_hex: None,
                 })
             })?;
             println!("{r}");

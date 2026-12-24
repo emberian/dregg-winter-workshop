@@ -38,12 +38,13 @@ Related statements:
 
 ## Who may replace a verifier
 
-An admission says that the way out *has* a proof. It does not say that anybody can find it: a verifier that also asks for two factors of a number is admitted whenever the number has them (`existential_exit_ransom_counterexample`), and the certificate hides them. So the ledger has two moves:
+An admission says that the way out *has* a proof. It does not say that anybody can find it: a verifier that also asks for two factors of a number is admitted whenever the number has them (`existential_exit_ransom_counterexample`), and the certificate hides them. So the ledger has two moves, and a third for private accounts:
 
 | | Signed by | Certificates | Earns |
 |---|---|---|---|
 | Replacement | The holders of all the keys | `AdmitsVerifier`, `Migrates` | Nothing. The new verifier may do something else within the floor |
 | Improvement | Nobody | `AdmitsVerifier`, `ParetoEquiv` | The account's reward for each step saved, out of its bounty |
+| Improvement without the state, of a committed account | Nobody | `AdmitsVerifier`, `ParetoEquiv`, `Migrates` | The same |
 
 An improvement publishes its programs. The ledger runs the first of them on the account's state, and whoever has a proof for the old verifier runs the others to have one for the new (`paretoEquiv_eliminates_ransom`). An improvement to the verifier that asks for the factors would have them in its own programs (`pareto_lock_is_public`). Both verifiers take a proof of one message.
 
@@ -53,6 +54,13 @@ Lean's statement is about numbers of any size, and a machine has 1,024 bits for 
 
 * *Opened*: every move shows the state that its root opens to.
 * *Committed*: the ledger has the root alone. The stewards sign for each new one, so nobody holds a root that he did not agree to. The first stewards are the keys of the account, and a step that all of them sign, with any new ones, changes them. The flows of each asset are public either way, and a verifier whose proof opens the state shows it.
+
+**Improving on a verifier without the state.** Whoever improves on the verifier of a committed account does not have its state, and cannot write the root anew. `agile improve` without `--state` puts the better verifier in force and leaves the root where it is, in the layout of the one before. It also needs a verifier of the change of layout, with its `Migrates` certificate. From then on:
+
+* Steps are taken by the verifier that the root is written for, as before. So nothing that the improver keeps to himself holds the holders (`deferred_way_out`).
+* The stewards move the root when they like, with `agile replace` to the verifier in force. The next step is the new verifier's.
+
+A history with such deferrals is a history without them (`run'_run`), so the account keeps what it is. The improver learns nothing of the state. The holders' own proofs show what their verifiers show: those of `chain` and `tree` open the state, in a step and in a change of layout.
 
 **Paying in.** Anybody pays into the account's inbox, which is outside the root. A step takes what waits there into the balance. What the ledger has of an asset is what the port reads, what waits, and for lamports the bounty.
 
