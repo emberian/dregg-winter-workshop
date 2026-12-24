@@ -8,7 +8,7 @@ import { Desk } from "./module.ts";
 import { Names } from "./names.ts";
 import { fetched, prover } from "./prover.ts";
 import { LOCK_MINUTES, type PageRequest, type Store, Wallet } from "./wallet.ts";
-import { CHANNEL, type Reply, encode } from "./wire.ts";
+import { CHANNEL, type Reply, encode, unhex } from "./wire.ts";
 
 const windows: Windows = {
   extensionId: chrome.runtime.id,
@@ -53,12 +53,14 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
     return BigInt(m[k]);
   };
   switch (m.do) {
-    case "state": return { exists: await w.exists(), account: w.account ?? null, permissions: await w.permissions(), network: await w.network() ?? null, passkey: await w.passkey() ?? null, methods: METHODS };
+    case "state": return { exists: await w.exists(), account: w.account ?? null, permissions: await w.permissions(), network: await w.network() ?? null, ...await w.passkey(), methods: METHODS };
     case "create": {
       const k = m.passkey as { id: number[]; salt: number[]; prf: number[] } | undefined;
       return w.create(String(m.backup), String(m.passphrase), k && { id: Uint8Array.from(k.id), salt: Uint8Array.from(k.salt), prf: Uint8Array.from(k.prf) });
     }
-    case "unlock": return w.unlock(String(m.passphrase), m.prf as string | undefined);
+    case "prfSalt": return w.prfSalt(String(m.rp));
+    case "createOfPasskey": return w.keepPasskey({ id: unhex(String(m.id)), salt: unhex(String(m.salt)), prf: unhex(String(m.prf)) });
+    case "unlock": return w.unlock(String(m.passphrase ?? ""), m.prf as string | undefined);
     case "lock": return lock();
     case "remove": {
       const sites = Object.keys(await w.permissions());

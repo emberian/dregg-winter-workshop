@@ -84,6 +84,12 @@ export async function openHere(k: Kept): Promise<Uint8Array> {
   catch { throw new Error("This browser has lost the key of its wallet. Open the wallet again with its recovery code or with your Solana wallet."); }
 }
 
+/** A wallet that a passkey opens. The passkey's PRF at `salt` is all that its keys are made of, and it is not here: there is nothing to decrypt. */
+export type OfPasskey = { v: 3; kdf: "passkey"; passkey: { id: string; salt: string } };
+export const ofPasskey = (p: Pick<Passkey, "id" | "salt">): OfPasskey => ({ v: 3, kdf: "passkey", passkey: { id: b64(p.id), salt: b64(p.salt) } });
+/** The id of the passkey that `v` is of. */
+export const idOf = (v: OfPasskey): Uint8Array => unb64(v.passkey.id);
+
 /** Text that the open wallet alone reads again, under a key that its module makes of the seed. */
 export type Closed = { iv: string; ciphertext: string };
 /** That key as the browser holds it: no script reads its bytes again. `key` is wiped. */

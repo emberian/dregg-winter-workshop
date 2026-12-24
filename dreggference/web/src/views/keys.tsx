@@ -30,7 +30,8 @@ export function Unsaved(p: { session: Session; holds: boolean }) {
 /** Take the key out of this browser. Unless a Solana wallet makes it again, its code is shown first, and whoever leaves says that they have it. */
 export function SignOut(p: { chain: Chain; session: Session }) {
   const { chain, session } = p, [leaving, setLeaving] = createSignal(false), [saved, setSaved] = createSignal(false);
-  const needs = () => leaving() && !session.hasExtension() && !session.ofSolana();
+  const [passkey] = createResource(() => session.me()?.address, () => session.ofPasskey());
+  const needs = () => leaving() && !session.hasExtension() && !session.ofSolana() && !passkey();
   const [code] = createResource(needs, () => session.backup()), [elsewhere] = createResource(leaving, () => session.openElsewhere());
   const leave = doing(async () => { await session.disconnect(); setLeaving(false); setSaved(false); });
   const unopened = () => session.view()?.links.filter(l => !l.taken) ?? [], empties = doing(async () => { for (const l of unopened()) await session.act(x => x.take(l.seed)); await leave.start(); });
@@ -39,7 +40,7 @@ export function SignOut(p: { chain: Chain; session: Session }) {
     <Show when={leaving()} fallback={<button type="button" onClick={() => setLeaving(true)}>Sign out of this browser</button>}>
       <Show when={!session.hasExtension()} fallback={<p class="fine">This site forgets the extension's account until you connect it again. The keys stay in the extension.</p>}>
         <p class="fine">This removes the wallet's key, its activity lists and the links in them from this browser, for <Networks chain={chain} />. What stays is the record of which one-time keys have signed, so that none signs twice if you come back. It has the address of your account here, and no key.</p>
-        <Show when={needs()} fallback={<p class="fine">Continue with the same Solana wallet to come back.</p>}>
+        <Show when={needs()} fallback={<p class="fine">{passkey() ? "Your passkey opens it again." : "Continue with the same Solana wallet to come back."}</p>}>
           <p class="fine">The recovery code is the only way back. Without it, everything this wallet holds is lost.</p>
           <Show when={code.state === "ready" && code()} fallback={<p class="outcome" data-is={code.error ? "failed" : "busy"} role="status">{code.error ? "The code cannot be read, so this page does not sign you out." : "Reading the code…"}</p>}>
             {c => <><p class="code">{c()}</p><div class="actions"><CopyButton text={c()} name="Copy the code" /></div></>}</Show>

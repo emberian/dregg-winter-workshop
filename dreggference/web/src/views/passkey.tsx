@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// A wallet whose keys a passkey makes: opening one, and opening again one that has locked.
+import { Show } from "solid-js";
+import type { Session } from "../session";
+import { Go, doing } from "../ui";
+
+/** A new account of a passkey, or that of one that the user has. `then` opens the wallet by either and goes on from there. */
+export function ByPasskey(p: { session: Session; name: string; busy?: string; quiet?: boolean; disabled?: boolean; then: (from: "passkey" | "my passkey") => Promise<void> }) {
+  const go = doing(() => p.then("passkey")), mine = doing(() => p.then("my passkey"));
+  return <><Go of={go} name={p.name} busy={p.busy ?? "Waiting for your passkey…"} quiet={p.quiet ?? false} disabled={p.disabled || mine.state().is === "busy"} />
+    <Go of={mine} name={p.session.waits() ? "Use another passkey" : "I have a passkey here"} busy={p.busy ?? "Waiting for your passkey…"} quiet disabled={p.disabled || go.state().is === "busy"} />
+    <Show when={p.session.passkeys() === "perhaps"}><p class="fine">This browser may ask you for a phone or a security key. Older keys cannot open an account.</p></Show></>;
+}
+
+/** The wallet has locked while its page was open. What the page shows is from before. */
+export function Locked(p: { session: Session }) {
+  const go = doing(() => p.session.start("passkey"));
+  return <Show when={p.session.waits() && p.session.me()}><div class="banner news" role="status"><p class="told">Your account is locked, and what you see is from before.</p><Go of={go} name="Open it with your passkey" busy="Waiting for your passkey…" /></div></Show>;
+}

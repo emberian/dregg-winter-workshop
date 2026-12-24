@@ -143,7 +143,7 @@ choice! {
         /// Check a batch header, its committee and a sample of its data. The blob is a [`light::Package`].
         VerifyLight { anchor: Hex<{ light::ANCHOR_BYTES }> },
         /// Check an account that a node shows. The blob is the [`light::Package`] of the batch it is of.
-        /// `me` here and below is the Ed25519 key of whoever asks, for a page that has this module without keys; without it, the open wallet's. `one_time` is the key that [`Call::OneTimeKey`] gives, on a network that takes such keys.
+        /// `me` here and below is the Ed25519 key of whoever asks, for a page that has this module without keys; without it, the open wallet's. `one_time` is the key that [`Call::OneTimeKeyIn`] gives, on a network that takes such keys.
         VerifyAccount { anchor: Hex<{ light::ANCHOR_BYTES }>, account: node::Account, me: Option<Hex<32>>, one_time: Option<Hex<32>> },
         /// Check that a batch's published bytes are the ones its header commits to, all of them. The blob is the [`light::Package`], of `light`
         /// bytes, and then those.
@@ -166,8 +166,6 @@ choice! {
         SignerKey { me: Option<Hex<32>> },
         /// What the wallet's account is under in the ledger of `vault`, whose proof checks the signatures: the root of its one-time keys.
         OneTimeKeyIn { vault: Option<Hex<32>> },
-        /// That of a wallet of a seed, which is the same in every vault. The page as it is asks this.
-        OneTimeKey,
         /// The address of the account that the wallet makes under `key`, one of the two above.
         AccountAt { key: Hex<32> },
         /// The address of the account for good number `number` under this wallet's Ed25519 key.
@@ -253,7 +251,6 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Claim { pins, claim, me } => out(claim.transaction(&pins, &asker(me)?, blob)?),
         Call::Home { pins, lamports, nonce, me } => out(node::home(&pins, &asker(me)?, lamports, nonce)?),
         Call::SignerKey { me } => out(Hex(intent::KeyDesc::Signer { key: Hex(asker(me)?) }.digest())),
-        Call::OneTimeKey => with_keys(|k| out(Hex(update::key(&*k.one_time(None)?)))),
         Call::OneTimeKeyIn { vault } => with_keys(|k| out(Hex(update::key(&*k.one_time(vault.as_ref().map(|v| &v.0))?)))),
         Call::AccountAt { key } => out(Hex(engine::step::account_at(&engine::step::short(&key.0)))),
         Call::Holding { number, me } => out(Hex::<32>(engine::step::wide(&market::holding(&asker(me)?, number.0))[..32].try_into().expect("32 bytes"))),

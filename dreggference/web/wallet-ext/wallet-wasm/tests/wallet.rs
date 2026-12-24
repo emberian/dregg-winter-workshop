@@ -439,7 +439,7 @@ fn an_account_is_taken_under_a_certified_header() {
         p.header.post_state = state;
         (anchor, p, [&[2][..], &words].concat())
     };
-    let one_time = ask(json!("oneTimeKey")).unwrap();
+    let one_time = ask(json!({ "oneTimeKeyIn": {} })).unwrap();
     let ask_ = |(anchor, p, opening): &(Handoff, Package, Vec<u8>), address: &[u8], held: Value| {
         let sets = committee(30);
         // The sample is bound to the header: it is made again for the state.
@@ -736,7 +736,7 @@ fn link(nonce: &str) -> Value {
 fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
     use solana2_wallet::engine::step::{Signature, sig_ok};
     let me = me();
-    let mine = un(&ask(json!("oneTimeKey")).unwrap());
+    let mine = un(&ask(json!({ "oneTimeKeyIn": {} })).unwrap());
     let opens = ask1("link", json!({ "seed": hex(&[6; 32]) })).unwrap();
     // Each account is at the address of its key, and no other key's is there.
     let at = |key: &[u8]| ask1("accountAt", json!({ "key": hex(key) })).unwrap();
@@ -805,7 +805,7 @@ fn a_letter_to_an_agent_is_shown_and_signed_whole() {
 #[test]
 fn a_contract_is_named_in_what_the_wallet_signs() {
     me();
-    let mine = un(&ask(json!("oneTimeKey")).unwrap());
+    let mine = un(&ask(json!({ "oneTimeKeyIn": {} })).unwrap());
     let here = ask1("accountAt", json!({ "key": hex(&mine) })).unwrap();
     let mut digests = Vec::new();
     for (kind, says) in [("fund", "Pays: 0.000005 SOL"), ("earn", "Receives: 0.000005 SOL")] {
@@ -872,7 +872,7 @@ fn vectors_for_the_receiver() {
     vector("guarded_freeze", guarded(&me, json!("freeze")));
     vector("order", json!({ "order": { "pool": hex(&[&[4; 32][..], &[0; 18]].concat()), "asset": "7", "sell": true, "amount": "100", "least": "90", "fee": "1", "until": "500", "owner": hex(&[2; 32]), "nonce": "3" } }));
     // Of each one-time key that signed: what it signed, the key's root, and the signature's digest.
-    let mine = ask(json!("oneTimeKey")).unwrap();
+    let mine = ask(json!({ "oneTimeKeyIn": {} })).unwrap();
     let other = ask1("link", json!({ "seed": hex(&[6; 32]) })).unwrap()["key"].clone();
     let here = ask1("accountAt", json!({ "key": mine })).unwrap();
     for (name, what) in [("update_leave", json!({ "leave": { "to": hex(&[5; 32]) } })), ("update_give", json!({ "give": link("0") })), ("update_take", json!({ "take": link("1") })),

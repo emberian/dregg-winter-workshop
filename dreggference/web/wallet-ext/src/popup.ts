@@ -9,9 +9,9 @@ import type { Crossing, Entry, Overview } from "./ledger.ts";
 import { button, draw, el, field, setup } from "./ui.ts";
 import type { Sealed } from "./vault.ts";
 import type { Network, Recovered } from "./wallet.ts";
-import { CHANNEL, type Reply, units as amountOf } from "./wire.ts";
+import { CHANNEL, type Reply, encode, unhex, units as amountOf } from "./wire.ts";
 
-type State = { exists: boolean; account: Account | null; permissions: Permissions; network: Network | null; passkey: Sealed["passkey"] | null };
+type State = { exists: boolean; account: Account | null; permissions: Permissions; network: Network | null; passkey: Sealed["passkey"] | null; alone: boolean };
 const root = document.querySelector("main")!;
 async function send(m: Record<string, unknown>): Promise<unknown> {
   const reply = await chrome.runtime.sendMessage({ ...m, channel: CHANNEL, to: "wallet" }) as Reply;
@@ -182,8 +182,9 @@ async function overview(): Promise<void> {
   const s = await send({ do: "state" }) as State;
   // The toolbar's popup closes when the user turns to write the recovery code down, and would show another the next time.
   if (!s.exists && chrome.extension.getViews({ type: "popup" }).includes(window)) { await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") }); return window.close(); }
-  if (!s.exists) return setup(root, async v => { await send({ do: "create", ...v }); await overview(); });
-  if (!s.account) return draw(root, "unlock", { passkey: s.passkey }, { attempt: x => send({ do: "unlock", ...x as object }), decide: async a => { if (a) await overview(); else window.close(); } });
+  if (!s.exists) return setup(root, async v => { await send({ do: "create", ...v }); await overview(); },
+    { salt: async () => unhex(await send({ do: "prfSalt", rp: location.hostname }) as string), create: async p => { await send({ do: "createOfPasskey", ...encode(p) as object }); await overview(); } });
+  if (!s.account) return draw(root, "unlock", { passkey: s.passkey, alone: s.alone }, { attempt: x => send({ do: "unlock", ...x as object }), decide: async a => { if (a) await overview(); else window.close(); } });
   const held = await credentials(), sites = Object.entries(s.permissions), l = s.network ? ledger(s.account, s.network) : undefined;
   root.replaceChildren(el("h1", "", "Solana² Cipherclerk"), el("p", "quiet", "Solana Devnet and local networks. The keys leave memory after ten minutes, or when the browser stops the wallet."),
     el("h2", "", s.network ? s.network.name : "No network"), ...l ? [l.panel] : [el("p", "", "Connect to a node of a Solana² network. You are shown what is pinned before it is."), connect(null, overview)],
@@ -200,7 +201,7 @@ async function overview(): Promise<void> {
         const why = r.refused.flatMap((x, i) => x === null ? [] : [` Release ${i + 1} does not count: ${x}.`]).join("");
         return (r.why === null ? `Anyone may finish this recovery. ${r.devices.need} of ${r.devices.keys.length} new devices then spend: ${r.devices.keys.map(k => k === s.account!.pqDevice ? "this wallet" : k.slice(0, 16)).join(", ")}.` : `The recovery at lane ${r.lane} cannot finish: ${r.why}.`) + why;
       }),
-    remove(false, overview),
+    remove(s.alone, overview),
     el("div", "row", button("Open in a tab", "", () => chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") })), button("Lock", "primary", async () => { await send({ do: "lock" }); await overview(); })));
   await l?.refresh();
 }

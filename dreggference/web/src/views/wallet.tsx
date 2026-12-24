@@ -14,6 +14,7 @@ import { did, took } from "./explorer/batches";
 import { RecoveryCode, SignOut, Unsaved } from "./keys";
 import { Seen, askFor, linkTo, onDevnet } from "./links";
 import { People, To, Waits, Who, YourName, addressed } from "./names";
+import { ByPasskey, Locked } from "./passkey";
 import { Connected, DevnetFirst, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
 type Way = "send" | "add" | "withdraw" | "request" | "name";
@@ -31,17 +32,17 @@ export function Wallet(p: { chain: Chain; session: Session }) {
   const settles = () => { const all = (home.value()?.newest ?? []).slice(0, 9).map(r => took(r, home.value()!.slot_ms)).filter(x => x !== undefined).sort((a, b) => a - b);
     const behind = Number(chain.state()?.batches ?? 0) - (chain.status()?.vault?.seq ?? 0); return all.length && behind < 2 ? about(all[all.length >> 1]! / 1000) : about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds); };
   const gate: Gate = { settles, empty: () => account()?.mine === true && spendable(session) === 0n && opens.state().is !== "busy", add: () => setWay("add"),  ready: () => account()?.mine === true, busy: () => opens.state().is === "busy" ? step() : session.opening() || (session.me() && !session.view()) ? "Reading your account…" : undefined,
-    name: () => none() ? "Open it and get test SOL" : "Open an account", go: () => { if (session.me()) void opens.start(); else setAsks(true); } };
+    name: () => none() ? "Open it and get test SOL" : session.waits() ? "Open your account" : "Open an account", go: () => { if (session.me()) void opens.start(); else setAsks(true); } };
   return <div class="stage">
     <div class="stage-head">
       <Switch fallback={<><h1 class="balance-of">Balance</h1><p class="balance"><span class="skeleton" aria-label="Reading your account" /></p></>}>
         <Match when={session.elsewhere()}><h1>Your account</h1><p class="lead">Your wallet is on another network, so its account here is not shown.</p></Match>
-        <Match when={!session.me() && !session.opening()}><h1>Send SOL with a link</h1>
+        <Match when={!session.me() && !session.opening()}><h1>{session.waits() ? "Welcome back" : "Send SOL with a link"}</h1>
           <Show when={session.trouble()}>{e => <p class="banner" role="alert">{e()}</p>}</Show>
           <p class="lead">Whoever opens the link has the SOL in seconds. Payments run on Solana², and Solana checks a proof of every batch.</p></Match>
         <Match when={none()}><h1>{chain.restarted() ? "Open your account again" : "Your account is not open yet"}</h1><p class="lead">Opening it is free. The faucet then sends you test SOL, which takes about ten seconds.</p></Match>
         <Match when={other()}><h1>Your account</h1><p class="banner" role="alert">This account is under a key that is not this wallet's, so it cannot pay from here. Do not send SOL to it.</p></Match>
-        <Match when={account()}>{a => <><h1 class="balance-of">Balance</h1><p class="balance">{decimal(BigInt(a().lamports), 9)} <span>SOL</span></p></>}</Match>
+        <Match when={account()}>{a => <><h1 class="balance-of">Balance</h1><p class="balance">{decimal(BigInt(a().lamports), 9)} <span>SOL</span></p><Locked session={session} /></>}</Match>
         <Match when={session.trouble() ?? bad(session.view()?.account)}>{e => <><h1>Your account</h1><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void session.refresh()}>Try again</button></p></>}</Match>
       </Switch>
       <Restarted chain={chain} />
@@ -65,7 +66,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
       <Show when={session.me() && !session.elsewhere()}><Settings chain={chain} session={session} /></Show>
       <p class="notice">{onDevnet(chain) ? "This is a test network on Solana Devnet" : "This is a test network"}, and SOL here has no value. {chain.producers() ? `${chain.producers()!.list.length} producers with a stake on Solana make its batches.` : "One operator runs it."} <a href="#/about">How it works, and what you trust</a></p>
     </div>
-    <Sheet title="Open an account" open={asks()} close={() => setAsks(false)}><Begin chain={chain} session={session} then={() => opens.start()} /></Sheet>
+    <Sheet title={session.waits() ? "Open your account" : "Open an account"} open={asks()} close={() => setAsks(false)}><Begin chain={chain} session={session} then={() => opens.start()} /></Sheet>
   </div>;
 }
 
@@ -101,6 +102,7 @@ function Begin(p: { chain: Chain; session: Session; then: () => Promise<void> })
   // The account is opened by the page under this sheet, which goes as soon as there is a key.
   const run = (from: Parameters<Session["start"]>[0]) => async () => { await session.start(from); void p.then(); };
   const fresh = doing(run("new")), again = doing(async () => run({ code: code() })()), has = () => session.solana.found().length > 0;
+  const byPasskey = async (from: "passkey" | "my passkey") => { await session.start(from); void p.then(); };
   const bySolana = () => <div class="option"><h3>With a Solana wallet</h3><p class="fine">You sign a message once. Your account is then there wherever you use that wallet, and you can add and withdraw SOL with it.</p>
     <PickWallet session={session} name={w => "Continue with " + w} then={async () => { await session.start("solana"); void p.then(); }} /></div>;
   const here = () => <div class="option"><h3>Without a wallet</h3><p class="fine">The account's keys are kept in this browser. A recovery code opens it elsewhere.</p>
@@ -109,6 +111,10 @@ function Begin(p: { chain: Chain; session: Session; then: () => Promise<void> })
     <p class="fine">It is free, and the faucet pays 0.02 test SOL into a new one: three accounts a day from one internet connection.</p>
     <Show when={session.trouble()}><p class="banner" role="alert">{session.trouble()}</p></Show>
     <Show when={!session.hasExtension()} fallback={<><p class="fine">The Solana² Cipherclerk is installed in this browser. It shows you each request before it signs.</p><Go of={fresh} name="Connect the extension" busy="Waiting for the extension…" /></>}>
+      <Show when={session.passkeys() !== "no"}><div class="option"><h3>{session.waits() ? "With your passkey" : "With a passkey"}</h3><p class="fine">{session.waits() ? "This browser remembers which passkey opens your account, and none of its keys."
+        : "Your face, your fingerprint or a security key is the account. There is no code to write down, and this browser keeps no key."}</p>
+        <ByPasskey session={session} name={session.waits() ? "Open my account" : "Open an account with a passkey"} busy="Waiting for your passkey…" then={byPasskey} />
+        <Show when={!session.waits()}><p class="fine">The passkey opens the account wherever you have it, and Apple, Google and most password managers carry it to your other devices. If you lose it, the account is lost too.</p></Show></div></Show>
       {/* What works in this browser at once is first. */}
       <Show when={has()} fallback={<>{here()}{bySolana()}</>}>{bySolana()}{here()}</Show>
       <div class="option"><Show when={restoring()} fallback={<button type="button" class="text" onClick={() => setRestoring(true)}>I have a recovery code</button>}>
@@ -283,11 +289,13 @@ function Activity(p: { chain: Chain; session: Session }) {
 
 function Settings(p: { chain: Chain; session: Session }) {
   const { session } = p, [key] = createResource(() => session.me()?.address, () => session.accountKey().catch(() => undefined));
+  const [passkey] = createResource(() => session.me()?.address, () => session.ofPasskey());
   return <details class="settings"><summary>Wallet settings</summary>
     <Facts of={[["Account here", !key() ? "–" : session.addressReady().done ? <Copy text={base58(key()!)} what="your account's address" head={12} tail={8} /> : <NotYet session={session} />], ["Address on Devnet", <Copy text={session.me()!.address} what="this wallet's Devnet address" head={12} tail={8} />]]} />
     <p class="fine">The account here is not an address on Solana: SOL sent to it by an ordinary transfer is lost. Use Request to be paid into it.</p>
     <Show when={!session.hasExtension()} fallback={<p class="fine">The keys and the recovery code are with the Solana² Cipherclerk extension.</p>}>
-      <RecoveryCode session={session} />
+      <Show when={!passkey()} fallback={<><h3>Passkey</h3><p class="fine">Your passkey for {location.hostname} makes the keys of this account each time you open it, on any device that has the passkey. There is no recovery code. Do not delete the passkey while the account holds SOL.</p></>}>
+        <RecoveryCode session={session} /></Show>
     </Show>
     <SignOut chain={p.chain} session={session} />
   </details>;

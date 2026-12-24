@@ -5,7 +5,9 @@
 //   dora  has no wallet. She opens an account all the same, sends ben a link, and withdraws to cleo's address.
 //   ben   has nothing. He opens the link on a phone and has the SOL; he leaves and comes back by his recovery code, and asks to be paid.
 //   cleo  has a Solana wallet and no account here. She pays what ben asks for.
-// ana's part and the others' run at once. What the page says is held against the node and Solana's RPC. The Solana wallet is a stand-in made here that speaks the Wallet Standard as Phantom does.
+//   eva   has a phone with a passkey authenticator, simulated by DevTools. She takes a link of dora's into an account that her passkey opens, comes back to it after a
+//         reload and after signing out, and nothing that her browser keeps opens it.
+// Each part runs beside the others. What the page says is held against the node and Solana's RPC. The Solana wallet is a stand-in made here that speaks the Wallet Standard as Phantom does.
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/journey-check.mjs --site https://HOST [--shots DIR] [--minutes 40]
 import assert from "node:assert/strict";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
@@ -146,11 +148,14 @@ async function withNothing() {
   await dora.press("Make the link");
   const link = await dora.copied("Copy the link");
   assert.match(link, /#\/take\/[0-9a-f]{64}\/[0-9a-f]{8}$/); assert(link.startsWith(SITE));
-  await dora.holding("0.014995");
+  await dora.holding("0.014995"); withAPasskey.last = link;
   await dora.shot("2-has-a-link");
   step("dora has an account without a wallet, and made a link of 0.005 SOL");
 
-  const funded = withdraws(dora, "0.012", cleos.address);
+  const forEva = withAPasskey(dora);
+  forEva.catch(() => {});
+  await dora.holding("0.01299");
+  const funded = withdraws(dora, "0.01", cleos.address);
   funded.catch(() => {});
   const ben = await person("ben", link, undefined, true), from = Date.now();
   await ben.page.getByRole("heading", { level: 1, name: "Somebody sent you 0.005 SOL" }).waitFor();
@@ -176,7 +181,7 @@ async function withNothing() {
   assert.match(request, /#\/ask\/[1-9A-HJ-NP-Za-km-z]{32,44}\/0\.002\/[0-9a-f]{8}$/);
   await ben.shot("3-asks");
 
-  await funded;
+  await Promise.all([funded, forEva]);
   const cleo = await person("cleo", request, cleos);
   await cleo.page.getByRole("heading", { level: 1, name: /^Pay 0\.002 SOL to/ }).waitFor();
   await cleo.press("Connect Stand-in"); await cleo.shot("1-is-asked");
@@ -188,6 +193,35 @@ async function withNothing() {
   for (const at of [link, SITE + "/#/take/12", SITE + "/#/ask/" + "1".repeat(32)]) {
     const p = await person("late", at); await p.page.getByRole("heading", { level: 1, name: /This link is empty|This link is incomplete|Nobody has this account/ }).waitFor(); await p.page.context().close();
   }
+}
+
+/** dora makes a link for eva, who has no account and takes it with a passkey. */
+async function withAPasskey(dora) {
+  await dora.press("Make another"); await dora.page.getByLabel("Amount").fill("0.002"); await dora.press("Make the link");
+  const link = await until("another link", async () => { const l = await dora.copied("Copy the link"); return l !== withAPasskey.last && l; });
+  const eva = await person("eva", "about:blank", undefined, true), cdp = await eva.page.context().newCDPSession(eva.page);
+  await cdp.send("WebAuthn.enable", { enableUI: false });
+  await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true } });
+  await eva.page.goto(link);
+  await eva.page.getByRole("heading", { level: 1, name: "Somebody sent you 0.002 SOL" }).waitFor();
+  const from = Date.now();
+  await eva.shot("1-opens-the-link");
+  await eva.press("Take 0.002 SOL with a passkey");
+  await eva.titled("You received 0.002 SOL");
+  await eva.shot("2-has-it");
+  step(`eva has it in an account of her passkey, after one press and ${((Date.now() - from) / 1000).toFixed(1)} s`);
+  const kept = await eva.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault"));
+  assert.deepEqual(Object.keys(JSON.parse(kept)), ["v", "kdf", "passkey"], "her browser keeps no key");
+  await eva.page.getByRole("link", { name: "Open your account" }).click(); await eva.holding("0.002");
+  await eva.page.reload(); await eva.page.getByRole("heading", { level: 1, name: "Welcome back" }).waitFor(); await eva.shot("3-comes-back");
+  await eva.press("Open your account"); await eva.press("Open my account"); await eva.holding("0.002");
+  await eva.page.getByText("Wallet settings").click(); await eva.page.getByText(/There is no recovery code/).waitFor(); await eva.shot("4-settings");
+  await eva.press("Sign out of this browser"); await eva.press("Sign out");
+  await eva.page.getByRole("heading", { level: 1, name: "Send SOL with a link" }).waitFor();
+  await eva.press("Open an account"); await eva.press("I have a passkey here"); await eva.holding("0.002");
+  step("eva came back to her account after a reload and after signing out, by her passkey alone");
+  await eva.press("Send"); await eva.page.getByLabel("Amount").fill("0.001"); await eva.press("Make the link"); await eva.holding("0.000995");
+  step("and spends from it");
 }
 
 try {

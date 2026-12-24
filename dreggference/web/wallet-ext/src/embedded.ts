@@ -9,9 +9,10 @@ import { Core } from "./core.ts";
 import type { Act, Credential, Policy } from "./credentials.ts";
 import type { Attempt, Kind } from "./gate.ts";
 import { type Prove, fetched, prover } from "./prover.ts";
+import { findPasskey, makePasskey } from "./passkey.ts";
 import { type SolanaSquaredWallet, WALLET_NAME, createWallet, register } from "./provider.ts";
 import type { Review } from "./core.ts";
-import { draw } from "./ui.ts";
+import { draw, prfOf } from "./ui.ts";
 import { seedOf } from "./vault.ts";
 import { LOCK_MINUTES, type Network, type PageRequest, Wallet } from "./wallet.ts";
 import { encode } from "./wire.ts";
@@ -24,6 +25,11 @@ export type Keeper = {
   /** Keep the wallet of this seed, or of a new one. */
   keep(seed?: Uint8Array): Promise<void>;
   restore(code: string): Promise<void>;
+  /** Open the wallet of a passkey: of the one that this browser's wallet is of, of one made now, or of one of this site's that the user picks. The last two take the
+   *  place of the wallet that is here. This browser keeps no key of it. */
+  passkey(which: "here" | "new" | "mine"): Promise<void>;
+  /** Whether a passkey opens the wallet that is here, and whether it is open now. */
+  ofPasskey(): Promise<"open" | "locked" | undefined>;
   /** The recovery code. */
   backup(): Promise<string>;
   /** The credentials it keeps, whole: they are for this page to show their holder, and for nobody else. */
@@ -90,6 +96,12 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL | (
     exists: async () => localStorage.getItem(PREFIX + "vault") !== null,
     keep: seed => keep(seed ?? crypto.getRandomValues(new Uint8Array(32))),
     restore: async code => keep(await seedOf(code)),
+    async passkey(which) {
+      const wallet = await started(), salt = wallet.prfSalt(location.hostname);
+      if (which === "here") return wallet.unlock("", await prfOf((await wallet.passkey()).passkey));
+      await wallet.keepPasskey(which === "new" ? await makePasskey(salt, "Solana² account, " + new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })) : await findPasskey(salt), true);
+    },
+    ofPasskey: async () => { const wallet = await started(); return await wallet.ofPasskey() ? wallet.account ? "open" : "locked" : undefined; },
     backup: async () => (await started()).backup(),
     credentials: async () => (await started()).whole(),
     preview: async request => (await started()).preview(request),

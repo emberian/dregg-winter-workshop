@@ -11,6 +11,7 @@ import { type Crossing, type Entry, Ledger, type Overview, type Party } from "..
 import { Desk } from "../wallet-ext/src/module";
 import { type Found, type Look, Names } from "../wallet-ext/src/names";
 import type { Held, Pieces, Proved, Secret } from "../wallet-ext/src/pieces";
+import { type Support, support } from "../wallet-ext/src/passkey";
 import { fetched, inWorker } from "../wallet-ext/src/prover";
 import type { SolanaSquaredWallet } from "../wallet-ext/src/provider";
 import { browserKey, sealedIn } from "../wallet-ext/src/vault";
@@ -117,12 +118,15 @@ export function createSession(chain: Chain) {
   const [showing, setShowing] = createSignal(false), [opening, setOpening] = createSignal(true);
   /** The last admission that left the wallet, for a door or beside a spend. */
   const [handed, setHanded] = createSignal<string>();
+  /** Whether a wallet can be made of a passkey here, and whether one opens the wallet that this browser knows and has not yet. */
+  const [passkeys, setPasskeys] = createSignal<Support>("no"), [waits, setWaits] = createSignal(false), [passkeyed, setPasskeyed] = createSignal(false);
+  void support().then(setPasskeys);
   const solana = solanaWallets();
   /** The lists of whoever is here, on the network of a vault. */
   let listsOf: ((vault: string) => Store) | undefined;
   let keeper: Keeper | undefined, paying = false, looks: ReturnType<typeof setTimeout> | undefined;
   /** Since when each exit could be paid out. */
-  const waits = new Map<string, number>();
+  const payable = new Map<string, number>();
   let wallet: SolanaSquaredWallet | undefined, ledger: Ledger | undefined, touched = Date.now(), reading: Promise<void> | undefined, seen = "";
   /** The first batch in which this page saw the account. */
   const [since, setSince] = createSignal<number>();
@@ -148,6 +152,8 @@ export function createSession(chain: Chain) {
     const network = chain.network();
     if (!network) throw new Error("There is no network to connect to yet.");
     const w = installed(), account = (await w.features["standard:connect"].connect({ silent })).accounts[0];
+    const passkey = await keeper?.ofPasskey();
+    setWaits(passkey === "locked"); setPasskeyed(passkey !== undefined);
     if (!account) return false;
     setTrouble(undefined);
     const pinned = w.features["solanasquared:verifyZodaLight"].network(), of = { address: account.address, publicKey: hex(new Uint8Array(account.publicKey)) };
@@ -173,15 +179,19 @@ export function createSession(chain: Chain) {
     // Lists without their wallet are of somebody who signed out, or whose key the browser dropped: nobody here can go on with them, and the next one is not to read them.
     try { if (!me() && !await connect(true) && keeper && !await keeper.exists()) forget(); } catch (e) { setTrouble(await keeper?.exists().catch(() => true) ? KEPT + said(e) : said(e)); } finally { setOpening(false); }
   }
-  /** Open a wallet in this page: a new one, that of a recovery code, or the one that goes with the connected Solana wallet. */
-  async function start(from: "new" | "solana" | { code: string }): Promise<void> {
+  /** Open a wallet in this page: a new one, that of a recovery code, the one that goes with the connected Solana wallet, or that of a passkey: the one that opened
+   *  this browser's wallet last and otherwise a new one, or one that the user has. */
+  async function start(from: "new" | "solana" | "passkey" | "my passkey" | { code: string }): Promise<void> {
     installed();
     if (!keeper) { if (!await connect()) throw new Error("The wallet gave no account."); return; }
     // A key that is here is never replaced by a new one: whatever kept it from opening, it may hold something, and is tried again.
-    if (typeof from === "string" && await keeper.exists() && (from === "new" || trouble())) {
+    // One that waits for its passkey is made again by that passkey.
+    if (typeof from === "string" && !waits() && await keeper.exists() && (from === "new" || trouble())) {
       try { if (await connect()) return; } catch (e) { throw new Error(KEPT + said(e)); }
     }
     if (from === "solana") await keeper.keep(await solana.seed(chain.network()!.vault));
+    else if (from === "passkey") await keeper.passkey(await keeper.ofPasskey() ? "here" : "new");
+    else if (from === "my passkey") await keeper.passkey("mine");
     else if (from === "new") await keeper.keep();
     else await keeper.restore(from.code);
     // A browser may drop what a site keeps when its disk is full, unless the site has asked it not to.
@@ -197,6 +207,9 @@ export function createSession(chain: Chain) {
   function refresh(): Promise<void> {
     return reading ??= (async () => {
       if (!ledger || !wallet) return;
+      // Nor does a page ask for a passkey unasked: it says that the wallet is locked, and shows what it had.
+      setWaits(await keeper?.ofPasskey() === "locked");
+      if (waits() || !ledger) return;
       // A locked wallet would ask for its passphrase; one that is asked for ever would never lock.
       if (showing() && !keeper && !(await wallet.features["standard:connect"].connect({ silent: true })).accounts.length) return;
       if (!ledger) return;
@@ -219,8 +232,8 @@ export function createSession(chain: Chain) {
   async function collect(): Promise<void> {
     const due = view()?.exits.find(x => x.settled && !x.claimed && !x.ofNote), there = view()?.solana;
     if (paying || !chain.network()?.oneTime || !due || !keeper || !ledger || !there || "error" in there) return;
-    if (waits.get(due.id) === undefined) waits.set(due.id, Date.now());
-    if (Date.now() - waits.get(due.id)! < 12_000 || BigInt(there.balance) < 10_000n) { clearTimeout(looks); looks = setTimeout(() => void refresh(), 3_000); return; }
+    if (payable.get(due.id) === undefined) payable.set(due.id, Date.now());
+    if (Date.now() - payable.get(due.id)! < 12_000 || BigInt(there.balance) < 10_000n) { clearTimeout(looks); looks = setTimeout(() => void refresh(), 3_000); return; }
     paying = true;
     try { await ledger.claim(due.id); setView(await ledger.overview()); } catch { /* It has a button too, which says why not. */ } finally { paying = false; }
   }
@@ -312,15 +325,16 @@ export function createSession(chain: Chain) {
 
   return {
     find, looked, pieces, mint, handOn, people: () => mine().people(), save: (petname: string, again = false) => mine().save(petname, again), forget: (petname: string) => mine().forget(petname),
+    passkeys, waits, ofPasskey: async () => await keeper?.ofPasskey() !== undefined,
     credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, ledger: mine,
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
-    overdue: (id: string) => { view(); return Date.now() - (waits.get(id) ?? Infinity) > 10_000; },
+    overdue: (id: string) => { view(); return Date.now() - (payable.get(id) ?? Infinity) > 10_000; },
     /** Whether the account's address may be given out, and about how many seconds are left if not. */
     addressReady: (): { done: boolean; seconds: number } => !ADDRESS_AFTER_SETTLEMENT ? { done: true, seconds: 0 } : since() === undefined ? { done: false, seconds: 0 } : chain.settles(since()!),
     /** The address of the wallet's account here, in hex. */
     accountKey: () => mine().here(), dealsAt: () => mine().dealsAt(),
     /** Whether this browser has the only key of the wallet, and its holder has not said that they have its recovery code. */
-    unsaved: () => { const m = me(); return m !== undefined && keeper !== undefined && signedFor() === undefined && saved() !== m.address; },
+    unsaved: () => { const m = me(); return m !== undefined && keeper !== undefined && !passkeyed() && signedFor() === undefined && saved() !== m.address; },
     codeSaved: () => { const m = me()?.address; if (m) { localStorage.setItem(SAVED, m); setSaved(m); } },
     /** Whether a Solana wallet makes this browser's key again. */
     ofSolana: () => { me(); return signedFor() !== undefined; },
@@ -341,7 +355,7 @@ export function createSession(chain: Chain) {
     async disconnect() {
       const mine = me()?.address;
       if (keeper) { await keeper.remove(); localStorage.removeItem(SIGNED_FOR); localStorage.removeItem(SAVED); setSaved(null); } else await wallet?.features["standard:disconnect"].disconnect();
-      left(); solana.leave();
+      setWaits(false); left(); solana.leave();
       if (mine) forget(mine);
     },
     /** An address for one payment to this wallet. */

@@ -7,7 +7,7 @@ import type { Disclosure } from "./disclosure.ts";
 import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
 import type { Mine } from "./pieces.ts";
 import type { Prove } from "./prover.ts";
-import { type Closed, type Kept, type Sealed, backupOf, open, openHere, openText, seal, sealHere, sealText, sealedIn, seedOf, storeKey } from "./vault.ts";
+import { type Closed, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealHere, sealText, sealedIn, seedOf, storeKey } from "./vault.ts";
 import { Node, baseUrl } from "./node.ts";
 import { encode, framed, hex, unhex } from "./wire.ts";
 
@@ -117,8 +117,11 @@ export class Wallet {
     return done;
   }
 
-  #take(seed: Uint8Array): void {
-    this.core.open(seed);
+  #stored(): Promise<Sealed | Kept | OfPasskey | undefined> { return this.store.get("vault") as Promise<Sealed | Kept | OfPasskey | undefined>; }
+
+  #take(seed: Uint8Array): void { this.#opened(() => this.core.open(seed)); }
+  #opened(take: () => void): void {
+    take();
     this.#account = this.core.call<Account>("account");
     this.used();
   }
@@ -135,6 +138,25 @@ export class Wallet {
     });
   }
 
+  /** The wallet that a passkey alone opens, from what it answered to `prfSalt`. What is stored says which passkey to ask. In a page of ours it takes the place of
+   *  any wallet that was here. */
+  keepPasskey(p: Passkey, replace = false): Promise<void> {
+    return this.#write(async () => {
+      try {
+        if (!replace && await this.exists()) throw new Error("There is a vault already.");
+        this.#opened(() => this.core.openPrf(p.prf, p.id));
+        await this.store.set("vault", ofPasskey(p));
+      } finally { p.prf.fill(0); }
+    });
+  }
+  /** What the passkeys of the site `rp` are asked with. */
+  prfSalt(rp: string): Uint8Array { return unhex(this.core.call<string>({ prfSalt: { rp } })); }
+  /** What says which passkey opens the wallet, where one does and nothing else is needed. */
+  async ofPasskey(): Promise<OfPasskey | undefined> {
+    const v = await this.#stored();
+    return v?.v === 3 ? v : undefined;
+  }
+
   /** In a page of ours: keep `seed` under this browser's own key, in place of any wallet that was here. */
   keep(seed: Uint8Array): Promise<void> {
     return this.#write(async () => {
@@ -144,22 +166,31 @@ export class Wallet {
   }
   /** What a page of ours keeps, where it is no passphrase's. */
   async kept(): Promise<Kept | undefined> {
-    const v = await this.store.get("vault") as Sealed | Kept | undefined;
+    const v = await this.#stored();
     return v?.v === 2 ? v : undefined;
   }
   /** The recovery code of a wallet that this browser keeps. */
   async backup(): Promise<string> {
     const kept = await this.kept();
+    if (await this.ofPasskey()) throw new Error("This wallet has no recovery code: its passkey opens it.");
     if (!kept) throw new Error("This wallet showed its recovery code when it was made, and does not show it again.");
     const seed = await openHere(kept);
     try { return await backupOf(seed); } finally { seed.fill(0); }
   }
 
-  async passkey(): Promise<Sealed["passkey"]> { return (await this.store.get("vault") as Sealed | undefined)?.passkey; }
+  /** The passkey that the wallet asks for, and whether it needs nothing beside it. */
+  async passkey(): Promise<{ passkey: Sealed["passkey"] | null; alone: boolean }> {
+    const v = await this.#stored();
+    return { passkey: v && "passkey" in v ? v.passkey ?? null : null, alone: v?.v === 3 };
+  }
 
   async unlock(passphrase: string, prf?: string): Promise<void> {
-    const sealed = await this.store.get("vault") as Sealed | undefined;
-    if (!sealed) throw new Error("Set the wallet up first: open it from the toolbar.");
+    const sealed = await this.#stored();
+    if (!sealed || sealed.v === 2) throw new Error("Set the wallet up first: open it from the toolbar.");
+    if (sealed.v === 3) {
+      if (prf === undefined) throw new Error("This wallet opens with its passkey.");
+      return this.#opened(() => this.core.openPrf(unhex(prf), idOf(sealed)));
+    }
     this.#take(await open(sealed, passphrase, prf === undefined ? undefined : unhex(prf)));
   }
 
@@ -219,10 +250,10 @@ export class Wallet {
     if (!this.#account) {
       if (!await this.exists()) throw new Error("Set the wallet up first: open it from the toolbar.");
       const attempt: Attempt = async x => {
-        const { passphrase, prf } = x as { passphrase: string; prf?: string };
-        await this.unlock(String(passphrase), prf);
+        const { passphrase, prf } = x as { passphrase?: string; prf?: string };
+        await this.unlock(String(passphrase ?? ""), prf);
       };
-      await this.ask("unlock", { origin, passkey: await this.passkey() }, attempt);
+      await this.ask("unlock", { origin, ...await this.passkey() }, attempt);
     }
     if (!this.#account) throw new Error("The wallet is locked.");
     this.used();
@@ -334,7 +365,7 @@ export class Wallet {
   }
 
   /** What the wallet's account is under where the ledger takes one-time keys. */
-  async oneTimeKey(): Promise<string> { return this.core.call<string>("oneTimeKey"); }
+  async oneTimeKey(): Promise<string> { return this.core.call<string>({ oneTimeKeyIn: { vault: (await this.network())?.vault } }); }
 
   async #slot(): Promise<string> {
     const n = await this.network();

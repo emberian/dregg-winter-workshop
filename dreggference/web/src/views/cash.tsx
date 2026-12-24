@@ -7,6 +7,7 @@ import type { Session } from "../session";
 import type { Cleared } from "../../wallet-ext/src/node";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
+import { ByPasskey, Locked } from "./passkey";
 import { Choice, Copy, type Doing, type Fact, Facts, Field, Go, Lines, Panel, Sum, Tabs, Turn, bad, doing, good } from "../ui";
 
 /** Lamports the network takes for a payment into notes. */
@@ -34,6 +35,7 @@ export function Cash(p: { chain: Chain; session: Session }) {
       <Show when={shown() && live().length} fallback={<><h1>Swap in private</h1>
         <p class="lead">Swap SOL and test dollars out of notes that only your wallet can read. It proves each swap on this device, and everybody else sees the batch's totals.</p></>}>
         <h1 class="balance-of">Private balance</h1><p class="balance">{dial(held(true), 9)} <span>SOL</span> {dial(held(false), 6)} <span>{TOKEN}</span></p></Show>
+      <Locked session={session} />
       <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's last state: {e()}</p>}</Show>
     </div>
     <section class="card" aria-label="Trade and pay">
@@ -80,7 +82,8 @@ function Do(p: { session: Session; hand: Hand; needs?: boolean; children: JSX.El
   const empty = () => p.needs !== false && p.hand.held(true) === 0n && p.hand.held(false) === 0n;
   return <Switch fallback={p.children}>
     <Match when={p.session.opening()}><div class="go"><button type="button" class="primary" disabled>Reading your wallet…</button></div></Match>
-    <Match when={!p.session.me()}><Go of={open} name="Open a wallet to start" busy="Making your keys…" /></Match>
+    <Match when={!p.session.me()}><Go of={open} name="Open a wallet to start" busy="Making your keys…" />
+      <Show when={!p.session.hasExtension() && p.session.passkeys() !== "no"}><ByPasskey session={p.session} name={p.session.waits() ? "Open my wallet" : "Open a wallet with a passkey"} then={from => p.session.start(from)} /></Show></Match>
     <Match when={p.needs !== false && p.hand.held(true) === undefined}><Go of={p.hand.show} name="Show my balance" busy="Looking for your notes…" /></Match>
     <Match when={empty() && p.hand.add()}>{add => <div class="go"><button type="button" class="primary" onClick={() => add()()}>Add SOL first</button></div>}</Match>
     <Match when={empty()}><Go of={p.hand.test} name={`Get test SOL and ${TOKEN}`} busy="Paying them to you, a few seconds…" /></Match>

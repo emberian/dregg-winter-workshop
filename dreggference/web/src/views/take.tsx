@@ -7,6 +7,7 @@ import { about, said, short, sol, units } from "../format";
 import type { Session } from "../session";
 import { Code2D, Field, Go, doing } from "../ui";
 import { Seen, askedFor, payCode } from "./links";
+import { ByPasskey } from "./passkey";
 import { Connected, DevnetFirst, PickWallet, onPhone, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
 /** Somebody was sent a link. */
@@ -17,21 +18,27 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
   /** A link from before links named their network may be of another one of this site. */
   const elsewhere = () => chain.networks().find(n => n.url !== chain.url());
   const [taken, setTaken] = createSignal<string>();
-  const take = async (from: "new" | "solana") => {
+  const take = async (from: "new" | "solana" | "passkey" | "my passkey") => {
     const n = there();
     if (!session.me()) await session.start(from);
     await session.act(x => x.take(p.seed));
     setTaken(n); void refetch();
   };
   const go = doing(() => take("new"));
+  /** Where the device holds passkeys, that is the way to take it that leaves nothing to write down. */
+  const byPasskey = () => !session.me() && !session.opening() && !session.hasExtension() && session.passkeys() !== "no", first = () => byPasskey() && (session.waits() || session.passkeys() === "yes");
+  const [ofPasskey] = createResource(() => session.me()?.address, () => session.ofPasskey());
   return <div class="narrow alone">
     <Switch fallback={<><h1>A payment for you</h1><p class="empty" role="status">Looking it up…</p></>}>
       <Match when={!ok()}><h1>This link is incomplete</h1><p class="lead">Part of it is missing. Ask whoever sent it to copy it again.</p></Match>
       <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">It is in your account, and you can send it on or withdraw it to Solana.</p><p><a class="button primary" href="#/">Open your account</a></p>
-        <Show when={!session.hasExtension()}><p class="fine">The account's keys are in this browser. Copy the recovery code from Wallet settings if you want to keep it.</p></Show></>}</Match>
+        <Show when={!session.hasExtension() && ofPasskey() !== undefined}><p class="fine">{ofPasskey() ? "Your passkey opens the account, here and wherever else you have it. There is nothing to write down." : "The account's keys are in this browser. Copy the recovery code from Wallet settings if you want to keep it."}</p></Show></>}</Match>
       <Match when={there()}>{n => <><h1>Somebody sent you {sol(n())}</h1>
-        <p class="lead">{session.me() ? "It goes into your account." : "You need no account or wallet to take it. One is opened for you in this browser."}</p>
-        <Go of={go} name={`Take ${sol(n())}`} busy="Taking it, a few seconds…" disabled={session.opening()} />
+        <p class="lead">{session.me() || session.waits() ? "It goes into your account." : "You need no account or wallet to take it. One is opened for you."}</p>
+        <Show when={first()}><ByPasskey session={session} name={`Take ${sol(n())} with ${session.waits() ? "your" : "a"} passkey`} busy="Taking it, a few seconds…" then={take} />
+          <p class="or">Or without a passkey, into a new account whose keys this browser keeps:</p></Show>
+        <Go of={go} name={`Take ${sol(n())}`} busy="Taking it, a few seconds…" disabled={session.opening()} quiet={first()} />
+        <Show when={byPasskey() && !first()}><p class="or">Or into an account that a passkey opens:</p><ByPasskey session={session} name={`Take ${sol(n())} with a passkey`} busy="Taking it, a few seconds…" quiet then={take} /></Show>
         <Show when={!session.me() && !session.opening() && !session.hasExtension() && session.solana.found().length}><p class="or">Or put it into the account of your Solana wallet:</p><PickWallet session={session} quiet then={() => take("solana")} /></Show></>}</Match>
       <Match when={holds.latest && "error" in holds.latest && holds.latest.error}>{e => <><h1>This payment cannot be looked up</h1><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void refetch()}>Try again</button></p></>}</Match>
       <Match when={holds.latest && "n" in holds.latest && holds.latest.n === null}><h1>Nothing is at this link</h1><p class="lead">No batch of {chain.network()?.name} has a payment for it. If it was made a moment ago, it appears here by itself. It may also be of <Show when={elsewhere()} fallback="a network that was restarted since.">{to => <>another network: <button type="button" class="text" onClick={() => chain.go(to().url)}>look on {to().name}</button>.</>}</Show></p><p><a class="button" href="#/">Open your account</a></p></Match>

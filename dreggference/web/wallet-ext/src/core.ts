@@ -7,6 +7,7 @@ type Exports = {
   ssq_alloc(n: number): number;
   ssq_free(p: number, n: number): void;
   ssq_open(p: number): void;
+  ssq_open_prf(p: number, n: number): number;
   ssq_lock(): void;
   ssq_call(p: number, n: number, blob: number, blobLength: number): bigint;
   ssq_job(): bigint;
@@ -36,6 +37,11 @@ export class Core {
   open(seed: Uint8Array): void {
     if (seed.length !== 32) throw new Error("A seed is 32 bytes.");
     try { this.#x.ssq_open(this.#put(seed)); } finally { seed.fill(0); }
+  }
+
+  /** Take what the passkey `id` answered in place of a seed, and wipe the caller's copy. */
+  openPrf(prf: Uint8Array, id: Uint8Array): void {
+    try { if (prf.length !== 32 || !this.#x.ssq_open_prf(this.#put(new Uint8Array([...prf, ...id])), 32 + id.length)) throw new Error("The passkey gave no secret to open a wallet with."); } finally { prf.fill(0); }
   }
 
   lock(): void { this.#x.ssq_lock(); }

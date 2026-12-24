@@ -7,6 +7,19 @@ It signs nothing it cannot read. `wallet-wasm/src/intent.rs` takes each request 
 refuses a request with a field that would be signed and cannot be opened. The module's one signing call reads the request again and signs
 only the digest the user was shown.
 
+## A passkey in place of a seed
+
+A wallet can be made of a passkey alone (`wallet-wasm/src/keys.rs` `derive_from_webauthn_prf`, `src/passkey.ts`). The browser asks the authenticator for WebAuthn's `prf`, which is
+CTAP2's `hmac-secret`: 32 bytes that it makes of a secret it never shows and of a salt for this site. All keys are hashed from them, each under a name of its own. Those of shielded notes and an ML-KEM-1024 key
+that others write to are the ones of `panzk_passkey::prf_custody`; the ledger's one-time keys, the ML-DSA-65 device and the Solana address are the wallet's.
+
+* What is stored is which passkey to ask and the salt. No key is, sealed or not, and there is no recovery code. Whoever deletes the passkey, or loses the only device that has it, loses the wallet.
+* The passkey's own key is on P-256 and signs nothing that a ledger sees. An account under one-time keys, notes and the ML-KEM key rest on hashes and lattices. The wallet's Solana address does not: it is an
+  Ed25519 key, as Solana has them, and pays fees there.
+* The one-time keys are of the vault as well. A passkey opens the same wallet where nobody has kept count of what was signed, and a new vault begins at the first key again.
+* The salt is of the site's name, so a wallet that the extension made and one that a site made are two, also with one passkey manager.
+* An authenticator without `prf` is refused, and its new passkey is reported to the browser as unknown so that it is not offered again.
+
 A shielded note is spent by a proof, and the wallet makes it on the device. The page shows it the whole shielded account; `spend.rs` finds
 the wallet's notes, takes the least that is enough, and says what is given, the limit, who is paid and what comes back. When the user
 approves, `prover.wasm` is loaded, proves the spend with the engine's own prover (`panzk_zkvm::solana_squared::shielded_spend`), checks it
@@ -50,6 +63,7 @@ From `dreggference/web`, after `npm ci`. The module needs the Rust target `wasm3
     (cd wallet-ext/wallet-wasm && cargo test --locked)           # the readings, the light client, notes, guardians, credentials and disclosures with their proofs
     (cd wallet-ext/prover-wasm && cargo test --locked)           # spends proved, and jobs that do not add up
     (cd wallet-ext/art-wasm && cargo test --locked)              # pieces drawn, minted, checked, shown and given on
+    NODE_PATH=~/tools/playwright/node_modules node wallet-ext/passkey-check.mjs   # wallets of passkeys, with a simulated authenticator
     node --test wallet-ext/tests/                                # who may answer a question, permissions, rates, the vault
     NODE_PATH=~/tools/playwright/node_modules node wallet-ext/playwright-check.mjs
     cargo test -p panzk-zkvm --test solana_squared_wallet_ext    # the engine's code on what the wallet signed
@@ -83,7 +97,8 @@ from `pqtr-sched`.
 | `src/gate.ts` | Who may answer the wallet's questions, permissions, rates |
 | `src/wallet.ts` | The wallet, in the extension and in a page |
 | `src/ledger.ts`, `node.ts` | What the wallet does with the pinned network, and HTTP to the node and to Solana |
-| `src/vault.ts` | The seed at rest: PBKDF2-SHA256 at 600,000 rounds, AES-256-GCM, and a passkey's PRF if asked for; in a page, a key of the browser's own |
+| `src/vault.ts` | The seed at rest: PBKDF2-SHA256 at 600,000 rounds, AES-256-GCM, and a passkey's PRF if asked for; in a page, a key of the browser's own; for a wallet of a passkey, which one it is |
+| `src/passkey.ts` | WebAuthn: whether a browser can, making a passkey, asking one for its secret |
 
 ## What it does not do
 

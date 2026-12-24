@@ -3,8 +3,8 @@
 // text: no string from a page or from storage is ever markup.
 import type { Review } from "./core.ts";
 import type { Kind, Method } from "./gate.ts";
-import { askPasskey, makePasskey } from "./passkey.ts";
-import { MIN_PASSPHRASE, type Sealed, backupOf } from "./vault.ts";
+import { askPasskey, findPasskey, makePasskey, support } from "./passkey.ts";
+import { MIN_PASSPHRASE, type Passkey, type Sealed, backupOf } from "./vault.ts";
 import type { Choice, Disclosable } from "./wallet.ts";
 import { hex } from "./wire.ts";
 
@@ -74,7 +74,17 @@ export async function prfOf(passkey: Sealed["passkey"] | null | undefined): Prom
   return passkey ? hex(await askPasskey(passkey)) : undefined;
 }
 
-function unlock(root: HTMLElement, d: { origin?: string; passkey?: Sealed["passkey"] | null }, line: Line) {
+function unlock(root: HTMLElement, d: { origin?: string; passkey?: Sealed["passkey"] | null; alone?: boolean }, line: Line) {
+  if (d.alone) {
+    const problem = el("p", "danger");
+    problem.setAttribute("role", "alert");
+    root.replaceChildren(el("h1", "", "Open the wallet"), ...(d.origin ? [site(d.origin)] : []), el("p", "", "Your passkey makes its keys again. They leave memory when the wallet locks."), problem,
+      el("div", "row", button("Not now", "", () => line.decide(null)), button("Use your passkey", "primary", async () => {
+        problem.textContent = "";
+        try { await line.attempt({ prf: await prfOf(d.passkey) }); await line.decide(true); } catch (e) { problem.textContent = said(e); }
+      })));
+    return;
+  }
   const [label, passphrase] = field("Passphrase", "password", "passphrase"), problem = el("p", "danger");
   const go = async () => {
     problem.textContent = "";
@@ -157,8 +167,10 @@ export function draw(root: HTMLElement, kind: Kind, details: unknown, line: Line
 }
 
 export type NewVault = { backup: string; passphrase: string; passkey?: { id: number[]; salt: number[]; prf: number[] } };
-/** The first run: a recovery code, written down and typed back in part, and a passphrase. Or a code from before. */
-export async function setup(root: HTMLElement, create: (v: NewVault) => Promise<unknown>): Promise<void> {
+/** A wallet that a passkey alone opens, for a first run without a code and a passphrase. `salt` is what this page's passkeys are asked with. */
+export type ByPasskey = { salt(): Promise<Uint8Array>; create(p: Passkey): Promise<unknown> };
+/** The first run: a recovery code, written down and typed back in part, and a passphrase. Or a code from before. Or a passkey, and none of these. */
+export async function setup(root: HTMLElement, create: (v: NewVault) => Promise<unknown>, by: ByPasskey): Promise<void> {
   const seed = crypto.getRandomValues(new Uint8Array(32)), made = await backupOf(seed);
   seed.fill(0);
   let restoring = false;
@@ -182,5 +194,13 @@ export async function setup(root: HTMLElement, create: (v: NewVault) => Promise<
     other.textContent = restoring ? "Make a new wallet" : "I have a recovery code";
     code.value = "";
   });
-  root.replaceChildren(el("h1", "", "Set up the wallet"), explain, codeShown, first, second, third, fourth, problem, el("div", "row", other, button("Create vault", "primary", go)));
+  const trouble = el("p", "danger"), passkey = (how: (salt: Uint8Array) => Promise<Passkey>) => async () => {
+    trouble.textContent = "";
+    try { await by.create(await how(await by.salt())); } catch (e) { trouble.textContent = said(e); }
+  };
+  const alone = await support() === "no" ? [] : [el("section", "act", el("h3", "", "With a passkey alone"),
+    el("p", "", "Your fingerprint, your face or a security key opens the wallet. There is no code to write down, and nothing of its keys is stored. If the passkey is lost, so is the wallet."), trouble,
+    el("div", "row", button("Open one I have", "", passkey(findPasskey)), button("Make a passkey", "primary", passkey(s => makePasskey(s, "Solana² Cipherclerk wallet")))))];
+  root.replaceChildren(el("h1", "", "Set up the wallet"), ...alone, ...(alone.length ? [el("h2", "", "With a recovery code and a passphrase")] : []), explain, codeShown, first, second, third, fourth, problem,
+    el("div", "row", other, button("Create vault", "primary", go)));
 }
