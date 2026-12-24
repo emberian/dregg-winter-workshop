@@ -73,12 +73,26 @@ impl Journey {
         }
         let seed = load_secret_32(&path)?;
         let k = User { address: SigningKey::from_bytes(&seed).verifying_key().to_bytes(), keys: Keys::new(seed) };
-        self.certified()?;
-        if self.shown(&k)?.is_none() {
-            let seq = self.act(|_| Ok(MempoolAction::CreateAccount { vk: k.keys.vk(), commitment: COMMITMENT, number: 0, signer_pubkey_hex: None }))?;
-            self.say(format_args!("{name} has an account, in batch {seq}"));
+        let make = MempoolAction::CreateAccount { vk: k.keys.vk(), commitment: COMMITMENT, number: 0, signer_pubkey_hex: None };
+        if self.made(&make, || Ok(self.shown(&k)?.is_some()))? {
+            self.say(format_args!("{name} has an account"));
         }
         Ok(k)
+    }
+
+    /// Have what `make` makes, unless it is `there`: whether it had to be made. An answer can be lost though the network took the action, and then asking again is refused; so it is
+    /// looked for each time.
+    fn made(&self, make: &MempoolAction, there: impl Fn() -> Result<bool, String>) -> Result<bool, String> {
+        let body = serde_json::to_value(make).map_err(|e| e.to_string())?;
+        let mut asked = false;
+        self.until("it to be made", || {
+            self.certified()?;
+            if there()? {
+                return Ok(Some(asked));
+            }
+            asked = true;
+            self.ask(&self.m.light_client_url, "/submit", Some(&body)).map(|_| None)
+        })
     }
 
     /// Pay `lamports` into the vault for `k`, and wait until they are here.
@@ -289,7 +303,8 @@ pub fn seed_agent(dir: &Path, payer_key: &Path, lamports: u64, patience: Duratio
     let mind = Mind::Vk(Brain::letters().digest());
     let key = crate::agent::home(&terms, &mind, 0);
     let made = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: None };
-    j.act(|_| Ok(made.clone()))?;
+    let address = hex::encode(address_of(&key));
+    j.made(&made, || Ok(j.ask(&j.m.light_client_url, "/agents", None)?.as_array().is_some_and(|l| l.iter().any(|a| a["address"] == address))))?;
     j.pay_in(&patron, lamports)?;
     let (from, agent) = (wide(&patron.account()), Agent::new(mind));
     let number = u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes"));
@@ -303,7 +318,6 @@ pub fn seed_agent(dir: &Path, payer_key: &Path, lamports: u64, patience: Duratio
         Ok(MempoolAction::AgentMove { address_hex: hex::encode(address_of(&key)), what: AgentAct::Fund { lamports }, number, with })
     })?;
     j.certified()?;
-    let address = hex::encode(address_of(&key));
     j.say(format_args!("the agent {} has {lamports} lamports, in batch {seq}, and nobody has a key of it", Pubkey::new_from_array(address_of(&key))));
     Ok(address)
 }

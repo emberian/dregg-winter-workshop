@@ -295,6 +295,8 @@ impl Env {
                 (_, Proof::Vault(_)) => self.know_floors()?,
                 (_, Proof::Bounty(_)) => self.know_ratchets()?,
                 (_, Proof::Agile(_) | Proof::AgileFirst(_)) => self.know_verifiers()?,
+                // An agent's floor is its rule, which every node has. Anybody can make an agent, so a node must not need a file for it.
+                (_, Proof::Floor { desc: VkDesc::Agent(_), .. }) => {}
                 (_, Proof::Floor { desc, admission }) => {
                     self.know_floors()?;
                     if matches!(desc, VkDesc::Bounty(_)) {
