@@ -160,7 +160,8 @@ def git(*a, tree=None, inp=None, ok=False):
     env = dict(os.environ, GIT_DIR=str(GIT))
     if tree:
         env |= {"GIT_WORK_TREE": str(tree), "GIT_INDEX_FILE": str(GIT / f"index.{sha(str(tree))}")}
-    r = subprocess.run(["git", *a], env=env, cwd=tree or GIT, input=inp, capture_output=True, text=True, timeout=1800)
+    # A View's links change the ctime of every file, which would have Git read all of them again.
+    r = subprocess.run(["git", "-c", "core.trustctime=false", *a], env=env, cwd=tree or GIT, input=inp, capture_output=True, text=True, timeout=1800)
     if r.returncode and not ok:
         raise RuntimeError(f"git {' '.join(a)[:200]}: {r.stderr[-500:]}")
     return r.stdout
