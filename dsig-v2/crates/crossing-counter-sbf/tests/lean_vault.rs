@@ -17,6 +17,8 @@ use solana_transaction::Transaction;
 
 #[path = "lean_vault/claims.rs"]
 mod claims;
+#[path = "lean_vault/crank.rs"]
+mod crank;
 #[path = "lean_vault/crossing.rs"]
 mod crossing;
 #[path = "lean_vault/life.rs"]

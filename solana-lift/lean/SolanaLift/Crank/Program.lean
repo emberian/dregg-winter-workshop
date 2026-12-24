@@ -5,10 +5,10 @@ import SolanaLift.Vault.Emitted
 import SolanaLift.Asm.TableCheck
 
 /-!
-# The check's instructions, for the vault's table
+# The check's instructions, for a table
 
-`build` is the vault with these three: its functions, then those of the check, then the instructions of both. `parts` has each function of the check beside its number. The file is written when the tables
-of the products are what `Asm.Tower` asks of them, the two maps are each other's inverse, and every expression and jump fits.
+`Vault.NodeProgram` has them. `parts` has each function of the check beside the number that it is called by, which are those after the vault's own. The program they are in has `tables` from address zero on, and is written when the
+tables of the products are what `Asm.Tower` asks of them and the two maps are each other's inverse (`tablesTested`).
 -/
 
 namespace SolanaLift.Crank
@@ -33,26 +33,10 @@ def parts : List (Nat × Fn) := [
   (fPrefixes, .stm prefixesF), (fEntry, .stm entryF), (fProgram, .stm programF), (fFactors, .stm factorsF), (fLeaves, .stm leavesF), (fLeaf, .stm leafF), (fTree, .stm treeF), (fFinal, .stm finalF),
   (fEvaluate, .stm evaluateF), (fPoint, .stm pointF), (fFrobPiece, .stm frobPieceF), (fPhases, .stm phasesF), (fSquareM, .asm squareMF), (fRingStep, .asm ringStepF)]
 
-/-- The functions of the vault that its instructions call by number. -/
-def before : List Stm := [roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ Vault.parts
+/-- Every function has the number that it is called by. -/
+example : fCook = fHandlers ∧ parts.map (·.1) = List.range' fCook parts.length := by decide
 
-def all : List (Nat × Stm) := Vault.handlers ++ handlers
-def fAllHandlers : Nat := 1 + before.length + parts.length
-
-def main : Stm := .all <| [accounts, must 7 (ne ixl 0), put tagAt (w1 ixd)] ++
-  (all.zipIdx.map fun ((op, _), i) => .unless (ne (at_ tagAt) (lit op)) (.call (fAllHandlers + i))) ++
-  [need 8 (all.map fun (op, _) => eq (at_ tagAt) (lit op))]
-
-def functions : List Fn := (main :: before).map .stm ++ parts.map (·.2) ++ all.map (.stm ·.2)
-
-/-- Every function has the number that it is called by, and no instruction has another's. -/
-example : (1 + before.length = fCook) ∧ (parts.map (·.1) = List.range' fCook parts.length) ∧ (all.map (·.1)).Nodup := by decide
-
-def codes : List Code := functions.mapIdx Fn.code
-
-/-- What is tested of the program and its tables before they are written. -/
-def tested : Bool := Tower.tablesCheck Tower.tables && mapsCheck && functions.all Fn.ok && codes.all fun c => c.size < 32767
-
-def build : Except String Assembled := if tested then assemble codes tables else .error "a table is not what it must be, or an expression or a jump does not fit"
+/-- What is tested of the tables before they are written. -/
+def tablesTested : Bool := Tower.tablesCheck Tower.tables && mapsCheck
 
 end SolanaLift.Crank
