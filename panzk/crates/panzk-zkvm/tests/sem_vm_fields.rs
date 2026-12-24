@@ -6,10 +6,10 @@
 //! a linear form) and traps when it is not the next record's claim. The field rows are proved by
 //! `SimdBinExtMulCo` on the region's own segment.
 
-use dsig_binfield::{BinExt, BinTarget, BinZkProfile, GF2_64};
+use dsig_binfield::{BinExt, BinExt192, BinTarget, BinZkProfile, GF2_64};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::reduce_round;
-use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmError, SemVmProgram, SemOuterLabPolicy, SemBinPcsPolicy, SemHidingPolicy, SemProveInput, SemProveOptions};
+use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmBinPcsProof, SemVmError, SemVmProgram, SemOuterLabPolicy, SemBinPcsPolicy, SemHidingPolicy, SemProveInput, SemProveOptions};
 
 fn rand_ext(rng: &mut XofRng) -> BinExt {
     BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
@@ -76,6 +76,49 @@ fn field_rows_round_trip_binpcs_and_outerlab() {
     prog.verify(&exec.statement, &p, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain)).unwrap();
     let a = prog.prove(&exec, &SemProveOptions::new(SemOuterLabPolicy::new(BinTarget::Everyday80), [0x32; 32])).unwrap();
     prog.verify(&exec.statement, &a, &SemOuterLabPolicy::new(BinTarget::Everyday80)).unwrap();
+}
+
+/// The same rows over `GF(2^192)`. The rounds multiply values of degree below three in `Y` (the
+/// first challenge has three limbs and the first claim one, the later challenges one), where the two
+/// fields' products agree: the proof verifies. A changed product, and rounds over all of
+/// `GF(2^320)`, are refused by the field rows.
+#[test]
+fn field_rows_over_gf192() {
+    let prog = SemVmProgram::embedded_sumcheck_rounds().unwrap();
+    let policy = || SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain).over::<BinExt192>();
+    let mut rng = XofRng::from_seed([0x92; 32]);
+    let k = 8;
+    let mut value = |limbs: usize| BinExt(core::array::from_fn(|l| if l < limbs { GF2_64(rng.next_u64()) } else { GF2_64(0) }));
+    let mut words = vec![0u64; 32 * (k + 1)];
+    let mut claim = value(1);
+    for i in 0..k {
+        let (p0, p2, r) = (value(1), value(1), value(if i == 0 { 3 } else { 1 }));
+        for (j, v) in [claim, p0, p2, r].into_iter().enumerate() {
+            words[32 * i + 5 * j..32 * i + 5 * j + 5].copy_from_slice(&limbs(v));
+        }
+        claim = reduce_round(claim, &[p0, p2], 2, r).unwrap();
+        assert!(claim.0[4] != GF2_64(0), "the claims fill a slot");
+    }
+    words[32 * k..32 * k + 5].copy_from_slice(&limbs(claim));
+    let exec = run(&prog, k, words);
+    assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+    let p = prog.prove(&exec, &SemProveOptions::new(policy(), [0x34; 32])).unwrap();
+    let p = SemVmBinPcsProof::<BinExt192>::decode(&p.to_bytes()).unwrap();
+    assert_eq!(p.inner.fields.len(), 1);
+    prog.verify(&exec.statement, &p, &policy()).unwrap();
+
+    let refused = |input: SemProveInput<'_>| {
+        let p = prog.prove(input, &SemProveOptions::new(policy(), [0x35; 32])).unwrap();
+        matches!(prog.verify(&exec.statement, &p, &policy()), Err(SemVmError::Rejected { coprocessor, .. }) if coprocessor == "field")
+    };
+    let mut table = prog.assemble_plain_table(&exec, false).unwrap();
+    let base = prog.regions()[0].field.as_ref().unwrap().slot_base;
+    table.flip_region_word_bit(&prog.regions()[0], 2, base + 8 * 3 + 1, 40);
+    assert!(refused(SemProveInput::PlainTable { statement: &exec.statement, table }), "a changed product");
+    let wide = run(&prog, k, rounds_arena(k, 4));
+    let p = prog.prove(&wide, &SemProveOptions::new(policy(), [0x36; 32])).unwrap();
+    let out = prog.verify(&wide.statement, &p, &policy());
+    assert!(matches!(&out, Err(SemVmError::Rejected { coprocessor, .. }) if coprocessor == "field"), "{out:?}");
 }
 
 /// Prove a table with one bit of `word` of `lane` flipped, and return the coprocessor that rejects it.

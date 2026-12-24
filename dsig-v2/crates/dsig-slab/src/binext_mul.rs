@@ -14,6 +14,12 @@
 //! multilinear extension at any point `rho_bit in E^9` in `O(1)` (`~10` operations, zero matrices)
 //! via the exact rank-1 tensor factorization across `Y` (`GF(2^64)[Y]/(Y^5 + Y^2 + 1)`) and the 6
 //! binary powers of `X` (`GF(2)[X]/(X^64 + X^4 + X^3 + X + 1)`).
+//!
+//! [`SimdBinExtMulCo`] runs over either challenge field `E`. A slot is then the element
+//! `sum_l c_l Y^l` of `E` for its five limbs `c_l` ([`limbs_in`]), `Y` the generator of `E` over
+//! `GF(2^64)`: over `GF(2^320)` the element it holds, over `GF(2^192)` a linear map from its 320 bits
+//! (`Y^3 = Y + 1`), and `A * B + C = 0` is an equation of `E`. A system with a Frobenius term or a
+//! coefficient outside `GF(2^64)` has a meaning over `GF(2^320)` only ([`BinExtSystem::check_field`]).
 
 use std::sync::OnceLock;
 
@@ -24,8 +30,7 @@ use dsig_binfield::ext::{
 use dsig_binfield::poly::{
     StreamingEq, WordBitMap, eq_at_index, eq_eval, eq_table, fold, transpose64,
 };
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
-use dsig_field::Field;
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, ChallengeField, GF2_64};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::encode_round_evals;
@@ -80,8 +85,6 @@ const LABEL_SIMD_VAL: &[u8] = LABEL_SIMD_BINEXT_MUL_VAL;
 // ------------------------------------------------------------------------------------------------
 
 struct FrobTables {
-    /// `y_pows[f][k] = (Y^{2^f})^k` for `f in 0..320`, `k in 0..5`.
-    y_pows: Box<[[BinExt; 5]; BINEXT_BITS]>,
     /// `x_frob[t] = X^{2^t}` in `GF(2^64)` for `t in 0..64` (since `X^{2^64} = X`).
     x_frob: [GF2_64; 64],
     /// `x_pow_frob[t][j] = (X^{2^t})^j` in `GF(2^64)` for `t in 0..64`, `j in 0..64`.
@@ -91,19 +94,6 @@ struct FrobTables {
 fn frob_tables() -> &'static FrobTables {
     static TAB: OnceLock<FrobTables> = OnceLock::new();
     TAB.get_or_init(|| {
-        let mut y_pows = Box::new([[BinExt::ZERO; 5]; BINEXT_BITS]);
-        let mut y_cur = BinExt::Y;
-        for f in 0..BINEXT_BITS {
-            let mut p = BinExt::ONE;
-            for k in 0..5 {
-                y_pows[f][k] = p;
-                if k + 1 < 5 {
-                    p *= y_cur;
-                }
-            }
-            y_cur = y_cur.square();
-        }
-
         let mut x_frob = [GF2_64::ZERO; 64];
         let mut x_pow_frob = Box::new([[GF2_64::ZERO; 64]; 64]);
         let mut x_cur = GF2_64(2);
@@ -119,13 +109,34 @@ fn frob_tables() -> &'static FrobTables {
             x_cur = x_cur.square();
         }
 
-        FrobTables { y_pows, x_frob, x_pow_frob }
+        FrobTables { x_frob, x_pow_frob }
     })
 }
 
-/// Apply the `GF(2)`-linear Frobenius automorphism `x -> x^{2^frob}` in `GF(2^320)`.
+/// `(Y^{2^f})^k` in `E` for `k in 0..5`: `Y` lies in `GF(2^WORDS)`, so `f` counts modulo `WORDS`.
 #[inline]
-pub fn apply_frob(x: BinExt, frob: u16) -> BinExt {
+fn y_pows<E: ChallengeField>(f: usize) -> [E; 5] {
+    let mut y = E::Y;
+    for _ in 0..f % E::WORDS {
+        y = y.square();
+    }
+    let y2 = y.square();
+    [E::ONE, y, y2, y2 * y, y2.square()]
+}
+
+/// The element `sum_l c_l Y^l` of `E` of a slot's five limbs: over `GF(2^320)` the limbs themselves,
+/// over a smaller field their reduction.
+#[inline(always)]
+pub fn limbs_in<E: ChallengeField>(c: &[GF2_64; 5]) -> E {
+    if E::WORDS == c.len() {
+        return E::from_words(c);
+    }
+    c.iter().rev().fold(E::ZERO, |acc, &l| acc.mul_y() ^ E::from_gf64(l))
+}
+
+/// Apply the `GF(2)`-linear Frobenius automorphism `x -> x^{2^frob}` (`frob` modulo 320) in `E`.
+#[inline]
+pub fn apply_frob<E: ChallengeField>(x: E, frob: u16) -> E {
     let f = (frob as usize) % BINEXT_BITS;
     if f == 0 {
         return x;
@@ -144,12 +155,12 @@ pub fn apply_frob(x: BinExt, frob: u16) -> BinExt {
 
 /// Stack-allocated `eq_table` on 3 variables `[r0, r1, r2]` in 4 multiplications (`0` heap allocs).
 #[inline(always)]
-fn eq3_array(r: &[BinExt]) -> [BinExt; 8] {
-    let (a0, b0, c0) = (BinExt::ONE ^ r[0], BinExt::ONE ^ r[1], BinExt::ONE ^ r[2]);
+fn eq3_array<E: ChallengeField>(r: &[E]) -> [E; 8] {
+    let (a0, b0, c0) = (E::ONE ^ r[0], E::ONE ^ r[1], E::ONE ^ r[2]);
     let c0b0 = c0 * b0;
     let c0b1 = c0 ^ c0b0;
     let c1b0 = b0 ^ c0b0;
-    let c1b1 = BinExt::ONE ^ c0 ^ b0 ^ c0b0;
+    let c1b1 = E::ONE ^ c0 ^ b0 ^ c0b0;
     let e0 = c0b0 * a0;
     let e2 = c0b1 * a0;
     let e4 = c1b0 * a0;
@@ -159,8 +170,8 @@ fn eq3_array(r: &[BinExt]) -> [BinExt; 8] {
 
 /// Low 5 entries `eq_3[0..5]` on `[r0, r1, r2]` in 4 multiplications (`0` heap allocs).
 #[inline(always)]
-fn eq3_prefix5(r: &[BinExt]) -> [BinExt; 5] {
-    let (a0, b0, c0) = (BinExt::ONE ^ r[0], BinExt::ONE ^ r[1], BinExt::ONE ^ r[2]);
+fn eq3_prefix5<E: ChallengeField>(r: &[E]) -> [E; 5] {
+    let (a0, b0, c0) = (E::ONE ^ r[0], E::ONE ^ r[1], E::ONE ^ r[2]);
     let c0b0 = c0 * b0;
     let c0b1 = c0 ^ c0b0;
     let c1b0 = b0 ^ c0b0;
@@ -176,22 +187,22 @@ fn eq3_prefix5(r: &[BinExt]) -> [BinExt; 5] {
 /// and high 3 coordinates `rho_bit[6..9]` for `k`, with `beta(b) = Y^k * X^j` for `k < 5` and `0`
 /// for `k in 5..8`.
 #[inline]
-pub fn tilde_beta_frob(frob: u16, rho_bit: &[BinExt]) -> BinExt {
+pub fn tilde_beta_frob<E: ChallengeField>(frob: u16, rho_bit: &[E]) -> E {
     assert_eq!(rho_bit.len(), SLOT_BIT_VARS);
     let eq_k5 = eq3_prefix5(&rho_bit[6..9]);
     tilde_beta_frob_with_eq_k5(frob, &rho_bit[..6], &eq_k5)
 }
 
 #[inline]
-fn tilde_beta_frob_with_eq_k5(frob: u16, rho_j: &[BinExt], eq_k5: &[BinExt; 5]) -> BinExt {
+fn tilde_beta_frob_with_eq_k5<E: ChallengeField>(frob: u16, rho_j: &[E], eq_k5: &[E; 5]) -> E {
     let tab = frob_tables();
     let f = (frob as usize) % BINEXT_BITS;
-    let yp = &tab.y_pows[f];
+    let yp = y_pows::<E>(f);
     let y_part = eq_k5[0] ^ dot(&eq_k5[1..5], &yp[1..5]);
 
-    let term = |u: usize| -> BinExt {
+    let term = |u: usize| -> E {
         let ru = rho_j[u];
-        (BinExt::ONE ^ ru) ^ ru.mul_gf64(tab.x_frob[(f + u) & 63])
+        (E::ONE ^ ru) ^ ru.mul_gf64(tab.x_frob[(f + u) & 63])
     };
     let p01 = term(0) * term(1);
     let p23 = term(2) * term(3);
@@ -237,8 +248,8 @@ impl PackedBinExtTerm {
 
     /// `coef * x` (no product when `coef = 1`).
     #[inline]
-    pub fn scale(&self, x: BinExt) -> BinExt {
-        if self.coef == BinExt::ONE { x } else { self.coef * x }
+    pub fn scale<E: ChallengeField>(&self, x: E) -> E {
+        if self.coef == BinExt::ONE { x } else { limbs_in::<E>(&self.coef.0) * x }
     }
 }
 
@@ -461,6 +472,17 @@ impl BinExtSystem {
         Ok(())
     }
 
+    /// Whether the system has a meaning over `E`: always over `GF(2^320)`; over another field when no
+    /// term has a Frobenius exponent and every coefficient and constant lies in `GF(2^64)`, the
+    /// subfield the two share. Anything else is [`BinExtMulError::Field`].
+    pub fn check_field<E: ChallengeField>(&self) -> Result<(), BinExtMulError> {
+        let in_gf64 = |c: &BinExt| c.0[1..].iter().all(|&l| l == GF2_64::ZERO);
+        let ok = hidden::is_320::<E>()
+            || (self.terms.iter().all(|t| (t.frob as usize).is_multiple_of(BINEXT_BITS) && in_gf64(&t.coef))
+                && self.consts.iter().flatten().all(in_gf64));
+        if ok { Ok(()) } else { Err(BinExtMulError::Field) }
+    }
+
     /// Write `val` into `slot` of a single-lane segment slice `seg_words` (`words 0..5 = val`, `words 5..8 = 0`).
     #[inline]
     pub fn write_slot(seg_words: &mut [u64], slot: usize, val: BinExt) {
@@ -474,18 +496,18 @@ impl BinExtSystem {
         dst[7] = 0;
     }
 
-    /// Read `BinExt` from `slot` of a single-lane segment slice `seg_words` (`words 0..5`).
+    /// Read `slot` of a single-lane segment slice `seg_words` (`words 0..5`) in `E` ([`limbs_in`]).
     #[inline]
-    pub fn read_slot(seg_words: &[u64], slot: usize) -> BinExt {
+    pub fn read_slot<E: ChallengeField>(seg_words: &[u64], slot: usize) -> E {
         let base = slot.checked_mul(SLOT_WORD_STRIDE).expect("slot word offset");
         let src = &seg_words[base..base + 5];
-        BinExt([GF2_64(src[0]), GF2_64(src[1]), GF2_64(src[2]), GF2_64(src[3]), GF2_64(src[4])])
+        limbs_in(&[GF2_64(src[0]), GF2_64(src[1]), GF2_64(src[2]), GF2_64(src[3]), GF2_64(src[4])])
     }
 
     /// Evaluate `(A_i(slots), B_i(slots), C_i(slots))` for row `i` given slot values `slots`.
     #[inline]
-    pub fn eval_row_slots(&self, row: usize, slots: &[BinExt]) -> [BinExt; 3] {
-        let mut acc = self.consts[row];
+    pub fn eval_row_slots<E: ChallengeField>(&self, row: usize, slots: &[E]) -> [E; 3] {
+        let mut acc: [E; 3] = self.consts[row].map(|c| limbs_in(&c.0));
         let base = row.wrapping_mul(3);
         for side in 0..3 {
             let lo = self.row_offs[base.wrapping_add(side)] as usize;
@@ -654,6 +676,9 @@ impl BinExtSystem {
 pub enum BinExtMulError {
     /// Segment missing or wrong size, or CSR validation failed.
     Segment,
+    /// The system has a Frobenius term, or a coefficient or constant outside `GF(2^64)`: it runs
+    /// over `GF(2^320)` only.
+    Field,
     /// Proof or mask shape mismatch.
     ProofShape,
     /// Randomness degeneracy in blinding span checks.
@@ -674,12 +699,13 @@ fn lap(phase: &mut crate::slab::Span, what: &str) {
     *phase = crate::slab::Span::now();
 }
 
-fn compute_const_sum(sys: &BinExtSystem, eq_r_i: &[BinExt], scale_data: BinExt, gamma: BinExt) -> BinExt {
+fn compute_const_sum<E: ChallengeField>(sys: &BinExtSystem, eq_r_i: &[E], scale_data: E, gamma: E) -> E {
     let g2 = gamma.square();
-    let mut acc = BinExt::ZERO;
-    for (i, &[ca, cb, cc]) in sys.consts.iter().enumerate() {
+    let mut acc = E::ZERO;
+    for (i, row) in sys.consts.iter().enumerate() {
+        let [ca, cb, cc] = row.each_ref().map(|c| limbs_in::<E>(&c.0));
         let row_const = ca ^ (gamma * cb) ^ (g2 * cc);
-        if row_const != BinExt::ZERO {
+        if row_const != E::ZERO {
             acc ^= (scale_data * eq_r_i[i]) * row_const;
         }
     }
@@ -688,8 +714,8 @@ fn compute_const_sum(sys: &BinExtSystem, eq_r_i: &[BinExt], scale_data: BinExt, 
 
 /// Expand `coeff * beta(b)^{2^frob}` (`b in 0..320`) into `slot_dst[0..320]`.
 #[inline]
-fn expand_term_into_slot(slot_dst: &mut [BinExt], frob: u16, coeff: BinExt) {
-    if coeff == BinExt::ZERO {
+fn expand_term_into_slot<E: ChallengeField>(slot_dst: &mut [E], frob: u16, coeff: E) {
+    if coeff == E::ZERO {
         return;
     }
     let f = (frob as usize) % BINEXT_BITS;
@@ -713,7 +739,7 @@ fn expand_term_into_slot(slot_dst: &mut [BinExt], frob: u16, coeff: BinExt) {
         return;
     }
     let tab = frob_tables();
-    let yp = &tab.y_pows[f];
+    let yp = y_pows::<E>(f);
     let xp = &tab.x_pow_frob[f & 63];
     let yk = [coeff, coeff * yp[1], coeff * yp[2], coeff * yp[3], coeff * yp[4]];
     for k in 0..5 {
@@ -728,41 +754,41 @@ fn expand_term_into_slot(slot_dst: &mut [BinExt], frob: u16, coeff: BinExt) {
 
 /// Coalesced rank-1 factorization of `W_step(b, s)` (`b in 0..512`, `s in 0..2^slot_vars`):
 /// `W_step(b, s) = sum_{fi} p_frob[fi][b] * q_frob[fi][s] + p_tail[b] * q_tail[s]`.
-struct FactoredStepWeights {
+struct FactoredStepWeights<E> {
     frob_list: Vec<u16>,
     /// Per used Frobenius `fi`: length-`num_slots` coefficient vector `q_frob[fi][s]`.
-    q_frob: Vec<Vec<BinExt>>,
+    q_frob: Vec<Vec<E>>,
     /// Per slot `s`: sparse list of `(fi, coeff)` with `coeff != 0`.
-    slot_terms: Vec<Vec<(usize, BinExt)>>,
+    slot_terms: Vec<Vec<(usize, E)>>,
     /// Per slot `s`: canonical tail-zeroing weight `scale_data * gamma^3 * eq(tau_tail_slot, s)`.
-    q_tail: Vec<BinExt>,
+    q_tail: Vec<E>,
 }
 
-fn factor_step_weights(
+fn factor_step_weights<E: ChallengeField>(
     sys: &BinExtSystem,
-    eq_r_i: &[BinExt],
-    tau_tail_slot: &[BinExt],
-    scale_data: BinExt,
-    gamma: BinExt,
-) -> FactoredStepWeights {
+    eq_r_i: &[E],
+    tau_tail_slot: &[E],
+    scale_data: E,
+    gamma: E,
+) -> FactoredStepWeights<E> {
     let g2 = gamma.square();
     let g3 = g2 * gamma;
     let num_slots = sys.num_slots();
 
     let mut frob_to_idx: [u16; BINEXT_BITS] = [u16::MAX; BINEXT_BITS];
     let mut frob_list: Vec<u16> = Vec::new();
-    let mut q_frob: Vec<Vec<BinExt>> = Vec::new();
+    let mut q_frob: Vec<Vec<E>> = Vec::new();
 
     for i in 0..sys.num_rows() {
         let ei = scale_data * eq_r_i[i];
-        if ei == BinExt::ZERO {
+        if ei == E::ZERO {
             continue;
         }
         let coeffs = [ei, ei * gamma, ei * g2];
         for (side, &c) in coeffs.iter().enumerate() {
             for &term in sys.row_terms(i, side) {
                 let ct = term.scale(c);
-                if ct == BinExt::ZERO {
+                if ct == E::ZERO {
                     continue;
                 }
                 let f = (term.frob as usize) % BINEXT_BITS;
@@ -770,7 +796,7 @@ fn factor_step_weights(
                     let idx = frob_list.len();
                     frob_to_idx[f] = idx as u16;
                     frob_list.push(f as u16);
-                    q_frob.push(vec![BinExt::ZERO; num_slots]);
+                    q_frob.push(vec![E::ZERO; num_slots]);
                     idx
                 } else {
                     frob_to_idx[f] as usize
@@ -780,10 +806,10 @@ fn factor_step_weights(
         }
     }
 
-    let mut slot_terms: Vec<Vec<(usize, BinExt)>> = vec![Vec::new(); num_slots];
+    let mut slot_terms: Vec<Vec<(usize, E)>> = vec![Vec::new(); num_slots];
     for (fi, qv) in q_frob.iter().enumerate() {
         for (s, &c) in qv.iter().enumerate() {
-            if c != BinExt::ZERO {
+            if c != E::ZERO {
                 slot_terms[s].push((fi, c));
             }
         }
@@ -791,7 +817,7 @@ fn factor_step_weights(
 
     let eq_tail_slot = eq_table(tau_tail_slot);
     let tail_scale = scale_data * g3;
-    let mut q_tail = vec![BinExt::ZERO; num_slots];
+    let mut q_tail = vec![E::ZERO; num_slots];
     scale_slice(tail_scale, &eq_tail_slot, &mut q_tail);
 
     FactoredStepWeights { frob_list, q_frob, slot_terms, q_tail }
@@ -803,22 +829,22 @@ fn factor_step_weights(
 /// Materializes `eq_table(rho_slot)` only when `slot_vars <= 14` and the system is dense
 /// (`terms.len() >= 2^(slot_vars - 1)`); otherwise evaluates `eq_at_index(rho_slot, term.slot)`
 /// with an 8-entry stack cache (0 bytes heap allocation even at `slot_vars = 30`).
-fn eval_step_weight(
+fn eval_step_weight<E: ChallengeField>(
     sys: &BinExtSystem,
-    eq_r_i: &[BinExt],
-    tau_tail_bit: &[BinExt],
-    tau_tail_slot: &[BinExt],
-    rho_bit: &[BinExt],
-    rho_slot: &[BinExt],
-    scale_data: BinExt,
-    gamma: BinExt,
-) -> BinExt {
+    eq_r_i: &[E],
+    tau_tail_bit: &[E],
+    tau_tail_slot: &[E],
+    rho_bit: &[E],
+    rho_slot: &[E],
+    scale_data: E,
+    gamma: E,
+) -> E {
     let g2 = gamma.square();
     let g3 = g2 * gamma;
     let eq_rho_k = eq3_array(&rho_bit[6..9]);
     let eq_rho_k5 = [eq_rho_k[0], eq_rho_k[1], eq_rho_k[2], eq_rho_k[3], eq_rho_k[4]];
-    let mut beta_cache: [Option<BinExt>; BINEXT_BITS] = [None; BINEXT_BITS];
-    let mut get_beta = |frob: u16| -> BinExt {
+    let mut beta_cache: [Option<E>; BINEXT_BITS] = [None; BINEXT_BITS];
+    let mut get_beta = |frob: u16| -> E {
         let f = (frob as usize) % BINEXT_BITS;
         if let Some(v) = beta_cache[f] {
             v
@@ -829,7 +855,7 @@ fn eval_step_weight(
         }
     };
 
-    let eq_rho_slot_dense: Option<Vec<BinExt>> = if !sys.terms.is_empty()
+    let eq_rho_slot_dense: Option<Vec<E>> = if !sys.terms.is_empty()
         && sys.slot_vars <= MAX_DENSE_SLOT_EQ_VARS
         && sys.terms.len() >= (1usize << sys.slot_vars) / 2
     {
@@ -837,8 +863,8 @@ fn eval_step_weight(
     } else {
         None
     };
-    let mut slot_cache: [(u32, BinExt); 8] = [(u32::MAX, BinExt::ZERO); 8];
-    let mut get_eq_slot = |slot: u32| -> BinExt {
+    let mut slot_cache: [(u32, E); 8] = [(u32::MAX, E::ZERO); 8];
+    let mut get_eq_slot = |slot: u32| -> E {
         if let Some(ref tbl) = eq_rho_slot_dense {
             tbl[slot as usize]
         } else {
@@ -853,26 +879,26 @@ fn eval_step_weight(
         }
     };
 
-    let mut alg_acc = BinExt::ZERO;
+    let mut alg_acc = E::ZERO;
     for i in 0..sys.num_rows() {
         let ei = scale_data * eq_r_i[i];
-        if ei == BinExt::ZERO {
+        if ei == E::ZERO {
             continue;
         }
         let coeffs = [ei, ei * gamma, ei * g2];
         for (side, &coeff) in coeffs.iter().enumerate() {
-            let mut side_sum = BinExt::ZERO;
+            let mut side_sum = E::ZERO;
             for &term in sys.row_terms(i, side) {
                 side_sum ^= term.scale(get_eq_slot(term.slot) * get_beta(term.frob));
             }
-            if side_sum != BinExt::ZERO {
+            if side_sum != E::ZERO {
                 alg_acc ^= coeff * side_sum;
             }
         }
     }
 
     // O(slot_vars) closed-form tail weight `sum_{s, b >= 320} scale_data * g3 * eq(tau_s, s) eq(rho_s, s) eq(tau_b, b) eq(rho_b, b)`.
-    let low6_dot = (0..6).fold(BinExt::ONE, |acc, u| acc * (BinExt::ONE ^ tau_tail_bit[u] ^ rho_bit[u]));
+    let low6_dot = (0..6).fold(E::ONE, |acc, u| acc * (E::ONE ^ tau_tail_bit[u] ^ rho_bit[u]));
     let eq_tau_k = eq3_array(&tau_tail_bit[6..9]);
     let high3_dot = (eq_tau_k[5] * eq_rho_k[5]) ^ (eq_tau_k[6] * eq_rho_k[6]) ^ (eq_tau_k[7] * eq_rho_k[7]);
     let slot_dot = eq_eval(tau_tail_slot, rho_slot);
@@ -887,10 +913,10 @@ const EXT_OUTER_BLOCK_PAIRS: usize = 1 << 11;
 /// Reconstruct `[s0, s1, s2, s3]` at nodes `0..=3` from Gruen `(t0, t1, tinf)`, `k`, and `tau_t`
 /// using zero full products on interpolation nodes (`mul_node(2)` / `mul_node(6)`).
 #[inline(always)]
-fn gruen_evals_from_t(k: BinExt, tau_t: BinExt, t0: BinExt, t1: BinExt, tinf: BinExt) -> [BinExt; 4] {
-    let x2 = BinExt::domain_node(2);
-    let x3 = BinExt::domain_node(3);
-    let one_tau = BinExt::ONE ^ tau_t;
+fn gruen_evals_from_t<E: ChallengeField>(k: E, tau_t: E, t0: E, t1: E, tinf: E) -> [E; 4] {
+    let x2 = E::domain_node(2);
+    let x3 = E::domain_node(3);
+    let one_tau = E::ONE ^ tau_t;
     let dq = t0 ^ t1;
     let q2 = t0 ^ dq.mul_node(2) ^ tinf.mul_node(6);
     let q3 = q2 ^ dq;
@@ -904,7 +930,7 @@ fn gruen_evals_from_t(k: BinExt, tau_t: BinExt, t0: BinExt, t1: BinExt, tinf: Bi
 
 /// Fill `w_buf[0..pairs]` with `eq(tau_rest, base..base + pairs)` from a `StreamingEq`.
 #[inline]
-fn fill_streaming_eq(eq: &StreamingEq, base: usize, w_buf: &mut [BinExt]) {
+fn fill_streaming_eq<E: ChallengeField>(eq: &StreamingEq<E>, base: usize, w_buf: &mut [E]) {
     let lo_len = eq.lo_len();
     let mut done = 0usize;
     while done < w_buf.len() {
@@ -912,8 +938,8 @@ fn fill_streaming_eq(eq: &StreamingEq, base: usize, w_buf: &mut [BinExt]) {
         let off = pos % lo_len;
         let take = (lo_len - off).min(w_buf.len() - done);
         let scale = eq.block_scale(pos / lo_len);
-        if scale == BinExt::ZERO {
-            w_buf[done..done + take].fill(BinExt::ZERO);
+        if scale == E::ZERO {
+            w_buf[done..done + take].fill(E::ZERO);
         } else {
             scale_slice(scale, &eq.lo_table()[off..off + take], &mut w_buf[done..done + take]);
         }
@@ -922,9 +948,9 @@ fn fill_streaming_eq(eq: &StreamingEq, base: usize, w_buf: &mut [BinExt]) {
 }
 
 /// Compute `T_1 = sum_j w[j] * (a[2j+1]*b[2j+1] ^ c[2j+1])` directly (rare `tau_t == 0` fallback).
-fn direct_t1(eq: &StreamingEq, a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> BinExt {
+fn direct_t1<E: ChallengeField>(eq: &StreamingEq<E>, a: &[E], b: &[E], c: &[E]) -> E {
     let pairs = a.len() / 2;
-    let mut acc = BinExt::ZERO;
+    let mut acc = E::ZERO;
     for j in 0..pairs {
         acc ^= eq.eval_at(j) * ((a[2 * j + 1] * b[2 * j + 1]) ^ c[2 * j + 1]);
     }
@@ -936,17 +962,17 @@ fn direct_t1(eq: &StreamingEq, a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> BinE
 /// (`weighted_zerocheck_t0_tinf` + `T_1` recovery from running claim `u`) on rounds `1..`, and
 /// L2-cache-fused fold + next-round evaluation.
 #[allow(clippy::too_many_arguments)]
-fn prove_ext_outer_gruen(
-    tau: &[BinExt],
-    mut k: BinExt,
-    mut u_claim: BinExt,
+fn prove_ext_outer_gruen<E: ChallengeField>(
+    tau: &[E],
+    mut k: E,
+    mut u_claim: E,
     zero_init: bool,
-    mut a: Vec<BinExt>,
-    mut b: Vec<BinExt>,
-    mut c: Vec<BinExt>,
+    mut a: Vec<E>,
+    mut b: Vec<E>,
+    mut c: Vec<E>,
     label: &[u8],
-    tx: &mut Tx<'_>,
-) -> (Vec<Vec<BinExt>>, Vec<BinExt>, [BinExt; 3]) {
+    tx: &mut Tx<'_, E>,
+) -> (Vec<Vec<E>>, Vec<E>, [E; 3]) {
     let vars = tau.len();
     assert_eq!(a.len(), 1usize << vars);
     assert_eq!(b.len(), a.len());
@@ -966,7 +992,7 @@ fn prove_ext_outer_gruen(
         par::fold_range(
             blocks,
             1,
-            || ([BinExt::ZERO; 2], vec![BinExt::ZERO; blk_pairs]),
+            || ([E::ZERO; 2], vec![E::ZERO; blk_pairs]),
             |([acc0, acc2], mut w_buf), blk| {
                 let start = blk * blk_pairs;
                 let n = (pairs - start).min(blk_pairs);
@@ -990,9 +1016,9 @@ fn prove_ext_outer_gruen(
         let tau_t = tau[round];
         let [t0, tinf] = cur_t0_tinf;
         let t1 = if round == 0 && zero_init {
-            BinExt::ZERO
-        } else if tau_t != BinExt::ZERO {
-            (u_claim ^ ((BinExt::ONE ^ tau_t) * t0)) * tau_t.inverse()
+            E::ZERO
+        } else if tau_t != E::ZERO {
+            (u_claim ^ ((E::ONE ^ tau_t) * t0)) * tau_t.inverse()
         } else {
             let eq = StreamingEq::new(&tau[round + 1..]);
             direct_t1(&eq, &a, &b, &c)
@@ -1006,8 +1032,8 @@ fn prove_ext_outer_gruen(
         challenges.push(r);
 
         // Advance unscaled running claim `u` and scalar prefix `k`.
-        u_claim = t0 ^ (r * ((t0 ^ t1) ^ ((BinExt::ONE ^ r) * tinf)));
-        k *= BinExt::ONE ^ tau_t ^ r;
+        u_claim = t0 ^ (r * ((t0 ^ t1) ^ ((E::ONE ^ r) * tinf)));
+        k *= E::ONE ^ tau_t ^ r;
 
         let h = a.len() / 2;
         if round + 1 == vars {
@@ -1032,11 +1058,11 @@ fn prove_ext_outer_gruen(
             1,
             || {
                 (
-                    [BinExt::ZERO; 2],
-                    vec![BinExt::ZERO; blk_elems],
-                    vec![BinExt::ZERO; blk_elems],
-                    vec![BinExt::ZERO; blk_elems],
-                    vec![BinExt::ZERO; blk_elems / 2],
+                    [E::ZERO; 2],
+                    vec![E::ZERO; blk_elems],
+                    vec![E::ZERO; blk_elems],
+                    vec![E::ZERO; blk_elems],
+                    vec![E::ZERO; blk_elems / 2],
                 )
             },
             |([acc0, acc2], mut ba, mut bb, mut bc, mut bw), blk| {
@@ -1075,27 +1101,27 @@ fn prove_ext_outer_gruen(
 /// against a compact `2^rv` row weight `e_i` (never materializing a `2^{rv+lv}` `e_tbl`!), then
 /// switches cleanly into pure Gruen `prove_ext_outer_gruen` for the `lv` lane rounds.
 #[allow(clippy::too_many_arguments)]
-fn prove_ext_outer_unpadded(
+fn prove_ext_outer_unpadded<E: ChallengeField>(
     rv: usize,
-    tau_i: &[BinExt],
-    tau_l: &[BinExt],
+    tau_i: &[E],
+    tau_l: &[E],
     m: usize,
-    mut a: Vec<BinExt>,
-    mut b: Vec<BinExt>,
-    mut c: Vec<BinExt>,
+    mut a: Vec<E>,
+    mut b: Vec<E>,
+    mut c: Vec<E>,
     label: &[u8],
-    tx: &mut Tx<'_>,
-) -> (Vec<Vec<BinExt>>, Vec<BinExt>, [BinExt; 3]) {
+    tx: &mut Tx<'_, E>,
+) -> (Vec<Vec<E>>, Vec<E>, [E; 3]) {
     let lv = tau_l.len();
     let num_lanes = 1usize << lv;
     let eq_tau_i = eq_table(tau_i);
-    let mut e_i = vec![BinExt::ZERO; 1usize << rv];
+    let mut e_i = vec![E::ZERO; 1usize << rv];
     e_i[..m].copy_from_slice(&eq_tau_i[..m]);
     let eq_tau_l = eq_table(tau_l);
 
     let mut rounds = Vec::with_capacity(rv + lv);
     let mut challenges = Vec::with_capacity(rv + lv);
-    let mut claim = BinExt::ZERO;
+    let mut claim = E::ZERO;
 
     for row_round in 0..rv {
         let cur_rows = 1usize << (rv - row_round);
@@ -1103,23 +1129,23 @@ fn prove_ext_outer_unpadded(
         let evals = par::fold_range(
             num_lanes,
             1,
-            || [BinExt::ZERO; 4],
+            || [E::ZERO; 4],
             |mut acc, lane| {
                 let etl = eq_tau_l[lane];
-                if etl == BinExt::ZERO {
+                if etl == E::ZERO {
                     return acc;
                 }
                 let base = lane * cur_rows;
-                let (mut l0, mut l1, mut l2, mut l3) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+                let (mut l0, mut l1, mut l2, mut l3) = (E::ZERO, E::ZERO, E::ZERO, E::ZERO);
                 for k in 0..half_rows {
                     let (e0, e1) = (e_i[2 * k], e_i[2 * k + 1]);
-                    if e0 == BinExt::ZERO && e1 == BinExt::ZERO {
+                    if e0 == E::ZERO && e1 == E::ZERO {
                         continue;
                     }
                     let idx = base + 2 * k;
                     let (a0, a1) = (a[idx], a[idx + 1]);
                     let (c0, c1) = (c[idx], c[idx + 1]);
-                    if a0 == BinExt::ZERO && a1 == BinExt::ZERO && c0 == BinExt::ZERO && c1 == BinExt::ZERO {
+                    if a0 == E::ZERO && a1 == E::ZERO && c0 == E::ZERO && c1 == E::ZERO {
                         continue;
                     }
                     let (b0, b1) = (b[idx], b[idx + 1]);
@@ -1167,10 +1193,10 @@ fn prove_ext_outer_unpadded(
     }
 
     let k = e_i[0];
-    let u_claim = if k != BinExt::ZERO {
+    let u_claim = if k != E::ZERO {
         claim * k.inverse()
     } else {
-        (0..num_lanes).fold(BinExt::ZERO, |acc, l| acc ^ (eq_tau_l[l] * ((a[l] * b[l]) ^ c[l])))
+        (0..num_lanes).fold(E::ZERO, |acc, l| acc ^ (eq_tau_l[l] * ((a[l] * b[l]) ^ c[l])))
     };
     let (lane_rounds, lane_chal, finals) =
         prove_ext_outer_gruen(tau_l, k, u_claim, false, a, b, c, label, tx);
@@ -1190,26 +1216,26 @@ fn prove_ext_outer_unpadded(
 ///    `w_slot` and `m_slot` (`80 B`/slot instead of `40,960 B`/slot) via 8-wide `WordBitMap::eval8`
 ///    and finishes the `slot_vars` slot rounds.
 #[allow(clippy::too_many_arguments)]
-fn prove_binext_inner_factored(
+fn prove_binext_inner_factored<E: ChallengeField>(
     sys: &BinExtSystem,
-    eq_r_i: &[BinExt],
-    tau_tail_bit: &[BinExt],
-    tau_tail_slot: &[BinExt],
-    scale_data: BinExt,
-    gamma: BinExt,
+    eq_r_i: &[E],
+    tau_tail_bit: &[E],
+    tau_tail_slot: &[E],
+    scale_data: E,
+    gamma: E,
     seg_words: &[u64],
     lane_word_stride: usize,
     block_word_offset: usize,
-    eq_rho_lane: Option<&[BinExt]>,
+    eq_rho_lane: Option<&[E]>,
     label: &[u8],
-    tx: &mut Tx<'_>,
-) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+    tx: &mut Tx<'_, E>,
+) -> (Vec<[E; 2]>, Vec<E>, E) {
     let sv = sys.slot_vars;
     let num_slots = sys.num_slots();
     let factored = factor_step_weights(sys, eq_r_i, tau_tail_slot, scale_data, gamma);
     let nf = factored.frob_list.len();
     let n_factors = nf + 1; // 0..nf are Frobenius factors, `nf` is canonical tail-zeroing.
-    let q_all: Vec<&[BinExt]> = factored
+    let q_all: Vec<&[E]> = factored
         .q_frob
         .iter()
         .map(Vec::as_slice)
@@ -1223,19 +1249,19 @@ fn prove_binext_inner_factored(
     // Step 1: Compute 512-entry folded bit profiles `s_vecs[0..n_factors]` across all 8 limbs
     // (honest zero tail limbs `5..8` skip immediately via `or_all == 0`), with zero `512 * num_slots`
     // heap allocations.
-    let mut s_vecs: Vec<Vec<BinExt>> = match eq_rho_lane {
+    let mut s_vecs: Vec<Vec<E>> = match eq_rho_lane {
         None => {
             let slot_batches = num_slots.div_ceil(64);
-            let mut s_all = vec![vec![BinExt::ZERO; 1 << SLOT_BIT_VARS]; n_factors];
-            let batch_maps: Vec<Vec<(usize, WordBitMap)>> = (0..slot_batches)
+            let mut s_all = vec![vec![E::ZERO; 1 << SLOT_BIT_VARS]; n_factors];
+            let batch_maps: Vec<Vec<(usize, WordBitMap<E>)>> = (0..slot_batches)
                 .map(|b| {
                     let lo = b * 64;
                     let take = (num_slots - lo).min(64);
                     let mut out = Vec::new();
                     for fi in 0..n_factors {
                         let slice = &q_all[fi][lo..lo + take];
-                        if slice.iter().any(|&v| v != BinExt::ZERO) {
-                            let mut wts = [BinExt::ZERO; 64];
+                        if slice.iter().any(|&v| v != E::ZERO) {
+                            let mut wts = [E::ZERO; 64];
                             wts[..take].copy_from_slice(slice);
                             out.push((fi, WordBitMap::new(&wts)));
                         }
@@ -1281,15 +1307,15 @@ fn prove_binext_inner_factored(
             let num_lanes = eq_l.len();
             if num_lanes < num_slots {
                 let slot_batches = num_slots.div_ceil(64);
-                let batch_maps: Vec<Vec<(usize, WordBitMap)>> = (0..slot_batches)
+                let batch_maps: Vec<Vec<(usize, WordBitMap<E>)>> = (0..slot_batches)
                     .map(|b| {
                         let lo = b * 64;
                         let take = (num_slots - lo).min(64);
                         let mut out = Vec::new();
                         for fi in 0..n_factors {
                             let slice = &q_all[fi][lo..lo + take];
-                            if slice.iter().any(|&v| v != BinExt::ZERO) {
-                                let mut wts = [BinExt::ZERO; 64];
+                            if slice.iter().any(|&v| v != E::ZERO) {
+                                let mut wts = [E::ZERO; 64];
                                 wts[..take].copy_from_slice(slice);
                                 out.push((fi, WordBitMap::new(&wts)));
                             }
@@ -1302,17 +1328,17 @@ fn prove_binext_inner_factored(
                     1,
                     || {
                         (
-                            vec![vec![BinExt::ZERO; 1 << SLOT_BIT_VARS]; n_factors],
-                            vec![vec![BinExt::ZERO; 1 << SLOT_BIT_VARS]; n_factors],
+                            vec![vec![E::ZERO; 1 << SLOT_BIT_VARS]; n_factors],
+                            vec![vec![E::ZERO; 1 << SLOT_BIT_VARS]; n_factors],
                         )
                     },
                     |(mut acc_f, mut tmp_f), lane| {
                         let el = eq_l[lane];
-                        if el == BinExt::ZERO {
+                        if el == E::ZERO {
                             return (acc_f, tmp_f);
                         }
                         for v in &mut tmp_f {
-                            v.fill(BinExt::ZERO);
+                            v.fill(E::ZERO);
                         }
                         let mut any_tail = false;
                         for b in 0..slot_batches {
@@ -1368,17 +1394,17 @@ fn prove_binext_inner_factored(
                 .0
             } else {
                 let lane_batches = num_lanes.div_ceil(64);
-                let lane_maps: Vec<WordBitMap> = (0..lane_batches)
+                let lane_maps: Vec<WordBitMap<E>> = (0..lane_batches)
                     .map(|b| {
                         let lo = b * 64;
                         let take = (num_lanes - lo).min(64);
-                        let mut wts = [BinExt::ZERO; 64];
+                        let mut wts = [E::ZERO; 64];
                         wts[..take].copy_from_slice(&eq_l[lo..lo + take]);
                         WordBitMap::new(&wts)
                     })
                     .collect();
-                let fold_slot_limb = |s: usize, k: usize, out: &mut [BinExt; 64]| -> bool {
-                    out.fill(BinExt::ZERO);
+                let fold_slot_limb = |s: usize, k: usize, out: &mut [E; 64]| -> bool {
+                    out.fill(E::ZERO);
                     let mut any = false;
                     for (b, map) in lane_maps.iter().enumerate() {
                         let lo = b * 64;
@@ -1410,10 +1436,10 @@ fn prove_binext_inner_factored(
                 par::fold_range(
                     num_slots,
                     1,
-                    || (vec![vec![BinExt::ZERO; 1 << SLOT_BIT_VARS]; n_factors], [BinExt::ZERO; 64]),
+                    || (vec![vec![E::ZERO; 1 << SLOT_BIT_VARS]; n_factors], [E::ZERO; 64]),
                     |(mut acc_f, mut m_sk), s| {
                         let qt = factored.q_tail[s];
-                        if factored.slot_terms[s].is_empty() && qt == BinExt::ZERO {
+                        if factored.slot_terms[s].is_empty() && qt == E::ZERO {
                             return (acc_f, m_sk);
                         }
                         for k in 0..SLOT_WORD_STRIDE {
@@ -1421,7 +1447,7 @@ fn prove_binext_inner_factored(
                                 for &(fi, coeff) in &factored.slot_terms[s] {
                                     mul_add_slice(coeff, &m_sk, &mut acc_f[fi][k << 6..(k + 1) << 6]);
                                 }
-                                if qt != BinExt::ZERO {
+                                if qt != E::ZERO {
                                     mul_add_slice(qt, &m_sk, &mut acc_f[nf][k << 6..(k + 1) << 6]);
                                 }
                             }
@@ -1444,21 +1470,21 @@ fn prove_binext_inner_factored(
 
     // Step 2: Build compact 512-entry bit-weight tables `p_vecs[0..n_factors]` and run the 9
     // intra-slot bit sumcheck rounds (`512 -> 256 -> ... -> 1`).
-    let mut p_vecs: Vec<Vec<BinExt>> = Vec::with_capacity(n_factors);
+    let mut p_vecs: Vec<Vec<E>> = Vec::with_capacity(n_factors);
     for &frob in &factored.frob_list {
-        let mut p = vec![BinExt::ZERO; 1 << SLOT_BIT_VARS];
-        expand_term_into_slot(&mut p[..BINEXT_BITS], frob, BinExt::ONE);
+        let mut p = vec![E::ZERO; 1 << SLOT_BIT_VARS];
+        expand_term_into_slot(&mut p[..BINEXT_BITS], frob, E::ONE);
         p_vecs.push(p);
     }
     let eq_tb = eq_table(tau_tail_bit);
-    let mut pt = vec![BinExt::ZERO; 1 << SLOT_BIT_VARS];
+    let mut pt = vec![E::ZERO; 1 << SLOT_BIT_VARS];
     pt[BINEXT_BITS..].copy_from_slice(&eq_tb[BINEXT_BITS..]);
     p_vecs.push(pt);
 
     let mut rounds = Vec::with_capacity(SLOT_BIT_VARS + sv);
     let mut point = Vec::with_capacity(SLOT_BIT_VARS + sv);
     for _ in 0..SLOT_BIT_VARS {
-        let mut msg = [BinExt::ZERO; 2];
+        let mut msg = [E::ZERO; 2];
         for (p, s) in p_vecs.iter().zip(&s_vecs) {
             let [c0, c2] = pair_products_c02(p, s);
             msg[0] ^= c0;
@@ -1478,21 +1504,21 @@ fn prove_binext_inner_factored(
 
     // Step 3: Materialize slot-granular `w_slot` and `m_slot` (length `num_slots`, `512×` smaller!).
     let rho_bit = &point[..SLOT_BIT_VARS];
-    let eq_j: [BinExt; 64] = eq_table(&rho_bit[..6]).try_into().expect("64 bit weights");
+    let eq_j: [E; 64] = eq_table(&rho_bit[..6]).try_into().expect("64 bit weights");
     let eq_k = eq3_array(&rho_bit[6..9]);
 
-    let mut w_slot = vec![BinExt::ZERO; num_slots];
+    let mut w_slot = vec![E::ZERO; num_slots];
     for (fi, pv) in p_vecs.iter().enumerate() {
         let pf = pv[0];
-        if pf != BinExt::ZERO {
+        if pf != E::ZERO {
             mul_add_slice(pf, q_all[fi], &mut w_slot);
         }
     }
 
     let lut_j = WordBitMap::new(&eq_j);
-    let eval_slot_word8 = |limbs: &[u64; 8]| -> BinExt {
+    let eval_slot_word8 = |limbs: &[u64; 8]| -> E {
         if *limbs == [0u64; 8] {
-            return BinExt::ZERO;
+            return E::ZERO;
         }
         let ev8 = lut_j.eval8(limbs);
         if (limbs[5] | limbs[6] | limbs[7]) == 0 {
@@ -1501,7 +1527,7 @@ fn prove_binext_inner_factored(
             dot(&ev8, &eq_k)
         }
     };
-    let m_slot: Vec<BinExt> = match eq_rho_lane {
+    let m_slot: Vec<E> = match eq_rho_lane {
         None => (0..num_slots)
             .map(|s| {
                 let off = block_word_offset + s * SLOT_WORD_STRIDE;
@@ -1512,10 +1538,10 @@ fn prove_binext_inner_factored(
         Some(eq_l) => par::fold_range(
             eq_l.len(),
             16,
-            || (vec![BinExt::ZERO; num_slots], vec![BinExt::ZERO; num_slots]),
+            || (vec![E::ZERO; num_slots], vec![E::ZERO; num_slots]),
             |(mut acc, mut lane_buf), lane| {
                 let el = eq_l[lane];
-                if el == BinExt::ZERO {
+                if el == E::ZERO {
                     return (acc, lane_buf);
                 }
                 let base = lane * lane_word_stride + block_word_offset;
@@ -1544,16 +1570,16 @@ fn prove_binext_inner_factored(
     (rounds, point, seg_val)
 }
 
-fn write_quad_rounds(w: &mut Writer, rounds: &[[BinExt; 2]]) {
+fn write_quad_rounds<E: ChallengeField>(w: &mut Writer, rounds: &[[E; 2]]) {
     w.count(rounds.len());
     for pair in rounds {
         w.exts(pair);
     }
 }
 
-fn read_quad_rounds(r: &mut Reader<'_>) -> Option<Vec<[BinExt; 2]>> {
+fn read_quad_rounds<E: ChallengeField>(r: &mut Reader<'_>) -> Option<Vec<[E; 2]>> {
     let count = r.count()?;
-    let elems = r.exts(count.checked_mul(2)?)?;
+    let elems: Vec<E> = r.fields(count.checked_mul(2)?)?;
     Some(elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
 }
 
@@ -1813,21 +1839,21 @@ impl Coprocessor for BinExtMulCo<'_> {
 
 /// Transparent SIMD proof produced by [`SimdBinExtMulCo`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SimdBinExtMulProof {
+pub struct SimdBinExtMulProof<E: ChallengeField = BinExt> {
     /// `row_vars + lane_vars` degree-3 zerocheck rounds (`3` elements per round).
-    pub outer: Vec<Vec<BinExt>>,
+    pub outer: Vec<Vec<E>>,
     /// `[A~(r_i, rho_lane), B~(r_i, rho_lane), C~(r_i, rho_lane)]`.
-    pub finals: [BinExt; 3],
+    pub finals: [E; 3],
     /// `9 + slot_vars` degree-2 rank-1 collapsed inner sumcheck rounds (independent of `lane_vars`!).
-    pub inner: Vec<[BinExt; 2]>,
+    pub inner: Vec<[E; 2]>,
     /// Final committed segment evaluation `m_seg~(rho_lane || rho_bit || rho_slot)`.
-    pub seg_val: BinExt,
+    pub seg_val: E,
 }
 
-impl SimdBinExtMulProof {
+impl<E: ChallengeField> SimdBinExtMulProof<E> {
     pub fn byte_len(&self) -> usize {
         let outer_elems: usize = self.outer.iter().map(Vec::len).sum();
-        BIN_EXT_BYTES * (outer_elems + 3 + 2 * self.inner.len() + 1)
+        E::BYTES * (outer_elems + 3 + 2 * self.inner.len() + 1)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -1839,14 +1865,23 @@ impl SimdBinExtMulProof {
         w.finish()
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// The inverse of [`Self::to_bytes`] over `E`; [`SimdBinExtMulProof::from_bytes`] is its form at
+    /// `GF(2^320)`.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        let outer = r.rounds()?;
-        let finals: [BinExt; 3] = r.exts(3)?.try_into().ok()?;
+        let outer = r.field_rounds()?;
+        let finals: [E; 3] = r.fields(3)?.try_into().ok()?;
         let inner = read_quad_rounds(&mut r)?;
-        let seg_val = r.ext()?;
+        let seg_val = r.field()?;
         r.finish()?;
         Some(Self { outer, finals, inner, seg_val })
+    }
+}
+
+impl SimdBinExtMulProof {
+    /// [`SimdBinExtMulProof::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
     }
 }
 
@@ -1859,8 +1894,11 @@ impl SimdBinExtMulProof {
 /// `(l << lane_bit_vars) | (block << (9 + slot_vars)) | (s << 9) | b`. The rest of each lane is
 /// not read. A rank-1 inner collapse folds the lanes, so the inner sumcheck runs in
 /// `9 + slot_vars` rounds whatever `B`.
+///
+/// Over the challenge field `E` ([`Self::over`]) a slot is read in `E` ([`limbs_in`]) and every row
+/// is an equation of `E`; the tail words of every slot are zero in either field.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SimdBinExtMulCo<'a> {
+pub struct SimdBinExtMulCo<'a, E: ChallengeField = BinExt> {
     pub system: &'a BinExtSystem,
     pub seg: SegId,
     pub lane_vars: usize,
@@ -1868,6 +1906,7 @@ pub struct SimdBinExtMulCo<'a> {
     pub block: usize,
     /// The system's digest, which `bind` absorbs; none when the caller has bound the system.
     digest: Option<[u8; 32]>,
+    field: core::marker::PhantomData<E>,
 }
 
 impl<'a> SimdBinExtMulCo<'a> {
@@ -1907,9 +1946,20 @@ impl<'a> SimdBinExtMulCo<'a> {
         block: usize,
     ) -> Result<Self, BinExtMulError> {
         system.validate()?;
-        let co = Self { system, seg, lane_vars, lane_bit_vars, block, digest: None };
+        let co = Self { system, seg, lane_vars, lane_bit_vars, block, digest: None, field: core::marker::PhantomData };
         co.check_layout(layout)?;
         Ok(co)
+    }
+}
+
+impl<'a, E: ChallengeField> SimdBinExtMulCo<'a, E> {
+    /// This coprocessor over the challenge field `F`: the same system, lanes and slots.
+    /// [`BinExtMulError::Field`] for a system that has no meaning there
+    /// ([`BinExtSystem::check_field`]).
+    pub fn over<F: ChallengeField>(self) -> Result<SimdBinExtMulCo<'a, F>, BinExtMulError> {
+        self.system.check_field::<F>()?;
+        let Self { system, seg, lane_vars, lane_bit_vars, block, digest, field: _ } = self;
+        Ok(SimdBinExtMulCo { system, seg, lane_vars, lane_bit_vars, block, digest, field: core::marker::PhantomData })
     }
 
     fn step_vars(&self) -> usize {
@@ -1934,7 +1984,8 @@ impl<'a> SimdBinExtMulCo<'a> {
 
     /// The shape a transparent verifier of this coprocessor reads, as the natural numbers
     /// `PanZk.Zkvm.TransparentMults.parse` takes; `None` when `bind` absorbs the system's digest
-    /// (not [`Self::from_seg_bound`]). A field element is its five words, `c0` first:
+    /// (not [`SimdBinExtMulCo::from_seg_bound`]). A coefficient is its five words, `c0`
+    /// first, over either field:
     ///
     /// ```text
     /// bit_vars seg_vars seg_sel seg lane_vars lane_bit_vars block slot_vars rows
@@ -1980,17 +2031,17 @@ impl<'a> SimdBinExtMulCo<'a> {
     }
 
     /// The segment point of `(rho_step, rho_lane)`: the block's index bits are constants.
-    fn full_point(&self, rho_step: &[BinExt], rho_lane: &[BinExt]) -> Vec<BinExt> {
+    fn full_point(&self, rho_step: &[E], rho_lane: &[E]) -> Vec<E> {
         let mut rho = Vec::with_capacity(self.lane_bit_vars + self.lane_vars);
         rho.extend_from_slice(rho_step);
         for i in 0..self.lane_bit_vars - self.step_vars() {
-            rho.push(if (self.block >> i) & 1 == 1 { BinExt::ONE } else { BinExt::ZERO });
+            rho.push(if (self.block >> i) & 1 == 1 { E::ONE } else { E::ZERO });
         }
         rho.extend_from_slice(rho_lane);
         rho
     }
 
-    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, Vec<BinExt>), BinExtMulError> {
+    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<E>, Vec<E>), BinExtMulError> {
         self.check_layout(layout)?;
         match &self.digest {
             Some(d) => t.absorb_digest32(LABEL_SIMD, d),
@@ -2000,14 +2051,14 @@ impl<'a> SimdBinExtMulCo<'a> {
         t.absorb_word(LABEL_SIMD, self.lane_bit_vars as u64);
         t.absorb_word(LABEL_SIMD, self.block as u64);
         t.absorb_word(LABEL_SIMD, self.seg.0 as u64);
-        let tau_i = t.draw_challenges(self.system.row_vars());
-        let tau_l = t.draw_challenges(self.lane_vars);
+        let tau_i = t.draw_fields(self.system.row_vars());
+        let tau_l = t.draw_fields(self.lane_vars);
         Ok((tau_i, tau_l))
     }
 }
 
-impl CoProver for SimdBinExtMulCo<'_> {
-    type Proof = SimdBinExtMulProof;
+impl<E: ChallengeField> CoProver<E> for SimdBinExtMulCo<'_, E> {
+    type Proof = SimdBinExtMulProof<E>;
     type Error = BinExtMulError;
 
     fn prove(
@@ -2015,21 +2066,21 @@ impl CoProver for SimdBinExtMulCo<'_> {
         table: &Bits<'_>,
         rng: &mut XofRng,
         t: &mut BinTranscript,
-    ) -> Result<(SimdBinExtMulProof, Vec<Claim>), BinExtMulError> {
+    ) -> Result<(SimdBinExtMulProof<E>, Vec<Claim<E>>), BinExtMulError> {
         self.prove_in(table, rng, &mut Tx::plain(t))
     }
 }
 
-impl CoVerifier for SimdBinExtMulCo<'_> {
-    type Proof = SimdBinExtMulProof;
+impl<E: ChallengeField> CoVerifier<E> for SimdBinExtMulCo<'_, E> {
+    type Proof = SimdBinExtMulProof<E>;
     type Error = BinExtMulError;
 
     fn verify(
         &self,
         layout: &Layout,
-        proof: &SimdBinExtMulProof,
+        proof: &SimdBinExtMulProof<E>,
         t: &mut BinTranscript,
-    ) -> Result<Vec<Claim>, BinExtMulError> {
+    ) -> Result<Vec<Claim<E>>, BinExtMulError> {
         self.verify_in(layout, proof, &mut Plain, t)
     }
 }
@@ -2037,8 +2088,8 @@ impl CoVerifier for SimdBinExtMulCo<'_> {
 /// One implementation for the transparent and the hiding mode ([`crate::hidden`]): every round
 /// message, final and segment value is sent through `Tx`, and `A * B + C` at the outer point is
 /// the one product of hidden values.
-impl Coprocessor for SimdBinExtMulCo<'_> {
-    type Proof = SimdBinExtMulProof;
+impl<E: ChallengeField> Coprocessor<E> for SimdBinExtMulCo<'_, E> {
+    type Proof = SimdBinExtMulProof<E>;
     type Error = BinExtMulError;
 
     fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
@@ -2051,8 +2102,8 @@ impl Coprocessor for SimdBinExtMulCo<'_> {
         &self,
         table: &Bits<'_>,
         _rng: &mut XofRng,
-        tx: &mut Tx<'_>,
-    ) -> Result<(SimdBinExtMulProof, Vec<Claim>), BinExtMulError> {
+        tx: &mut Tx<'_, E>,
+    ) -> Result<(SimdBinExtMulProof<E>, Vec<Claim<E>>), BinExtMulError> {
         let mut phase = crate::slab::Span::now();
         let (tau_i, tau_l) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
         let seg_words = table.segment(self.seg);
@@ -2084,10 +2135,10 @@ impl Coprocessor for SimdBinExtMulCo<'_> {
             16,
             || {
                 (
-                    vec![BinExt::ZERO; num_slots],
-                    vec![BinExt::ZERO; rows_pad],
-                    vec![BinExt::ZERO; rows_pad],
-                    vec![BinExt::ZERO; rows_pad],
+                    vec![E::ZERO; num_slots],
+                    vec![E::ZERO; rows_pad],
+                    vec![E::ZERO; rows_pad],
+                    vec![E::ZERO; rows_pad],
                 )
             },
             |(mut lane_slots, mut la, mut lb, mut lc), lane| {
@@ -2121,13 +2172,13 @@ impl Coprocessor for SimdBinExtMulCo<'_> {
         }
 
         let (outer, r_outer, finals) = if m == rows_pad {
-            let tau_all: Vec<BinExt> = tau_i.iter().chain(&tau_l).copied().collect();
-            prove_ext_outer_gruen(&tau_all, BinExt::ONE, BinExt::ZERO, true, a_tbl, b_tbl, c_tbl, LABEL_SIMD_OUTER, tx)
+            let tau_all: Vec<E> = tau_i.iter().chain(&tau_l).copied().collect();
+            prove_ext_outer_gruen(&tau_all, E::ONE, E::ZERO, true, a_tbl, b_tbl, c_tbl, LABEL_SIMD_OUTER, tx)
         } else {
             prove_ext_outer_unpadded(rv, &tau_i, &tau_l, m, a_tbl, b_tbl, c_tbl, LABEL_SIMD_OUTER, tx)
         };
         lap(&mut phase, "simd-binext/outer");
-        let sent_finals: [BinExt; 3] = tx.send(LABEL_SIMD_FINALS, &finals).try_into().expect("three finals");
+        let sent_finals: [E; 3] = tx.send(LABEL_SIMD_FINALS, &finals).try_into().expect("three finals");
         let gamma = tx.draw_challenge();
         let tau_tail_bit = tx.draw_challenges(SLOT_BIT_VARS);
         let tau_tail_slot = tx.draw_challenges(sv);
@@ -2142,7 +2193,7 @@ impl Coprocessor for SimdBinExtMulCo<'_> {
             &eq_r_i,
             &tau_tail_bit,
             &tau_tail_slot,
-            BinExt::ONE,
+            E::ONE,
             gamma,
             seg_words,
             lane_word_stride,
@@ -2159,26 +2210,26 @@ impl Coprocessor for SimdBinExtMulCo<'_> {
         Ok((SimdBinExtMulProof { outer, finals: sent_finals, inner, seg_val: sent_val }, vec![claim]))
     }
 
-    fn verify_in<A: Algebra>(
+    fn verify_in<A: Algebra<E>>(
         &self,
         layout: &Layout,
-        proof: &SimdBinExtMulProof,
+        proof: &SimdBinExtMulProof<E>,
         a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<Vec<(Vec<BinExt>, A::V)>, BinExtMulError> {
+    ) -> Result<Vec<(Vec<E>, A::V)>, BinExtMulError> {
         let (tau_i, tau_l) = self.bind(layout, &mut PublicHeader::new(t))?;
         let rv = self.system.row_vars();
         let sv = self.system.slot_vars;
         let lv = self.lane_vars;
 
         let (r_outer, f_outer) =
-            hidden::verify_rounds(a, t, LABEL_SIMD_OUTER, A::V::from(BinExt::ZERO), &proof.outer, rv + lv, 3)
+            hidden::verify_rounds(a, t, LABEL_SIMD_OUTER, A::V::from(E::ZERO), &proof.outer, rv + lv, 3)
                 .ok_or(BinExtMulError::ProofShape)?;
         let fin = a.recv(t, LABEL_SIMD_FINALS, &proof.finals);
         let [va, vb, vc] = [fin[0].clone(), fin[1].clone(), fin[2].clone()];
-        let gamma = t.challenge_ext();
-        let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
-        let tau_tail_slot = t.challenge_exts(sv);
+        let gamma = t.challenge_field();
+        let tau_tail_bit = t.challenge_fields(SLOT_BIT_VARS);
+        let tau_tail_slot = t.challenge_fields(sv);
 
         let r_i = &r_outer[..rv];
         let rho_lane = &r_outer[rv..];
@@ -2187,7 +2238,7 @@ impl Coprocessor for SimdBinExtMulCo<'_> {
             eq_eval(&tau_i, r_i)
         } else {
             let eq_tau_i = eq_table(&tau_i);
-            (0..self.system.num_rows()).fold(BinExt::ZERO, |acc, i| acc ^ (eq_tau_i[i] * eq_r_i[i]))
+            (0..self.system.num_rows()).fold(E::ZERO, |acc, i| acc ^ (eq_tau_i[i] * eq_r_i[i]))
         };
         let e_eval = i_dot * eq_eval(&tau_l, rho_lane);
         let gate = a.mul(va.clone(), vb.clone()) + vc.clone();
@@ -2197,7 +2248,7 @@ impl Coprocessor for SimdBinExtMulCo<'_> {
 
         // Rank-1 inner collapse (`sum_lane eq(rho_lane, lane) == 1`): `const_sum` and `eval_step_weight`
         // run once, in `O(|terms| + slot_vars)`, whatever `B = 2^lane_vars`.
-        let const_sum = compute_const_sum(self.system, &eq_r_i, BinExt::ONE, gamma);
+        let const_sum = compute_const_sum(self.system, &eq_r_i, E::ONE, gamma);
         let g2 = gamma.square();
         let target = va + vb * gamma + vc * g2 + A::V::from(const_sum);
 
@@ -2215,7 +2266,7 @@ impl Coprocessor for SimdBinExtMulCo<'_> {
             &tau_tail_slot,
             rho_bit,
             rho_slot,
-            BinExt::ONE,
+            E::ONE,
             gamma,
         );
         if !a.zero(f_inner + seg_val.clone() * w_rho) {
@@ -2232,7 +2283,7 @@ mod tests {
     use crate::hidden::harness::{self, Variant};
     use crate::slab::{SlabError, SlabProver, SlabVerifier};
     use crate::wiring::WordWiring;
-    use dsig_binfield::BinTarget;
+    use dsig_binfield::{BinExt192, BinTarget};
     use std::time::Instant;
 
     fn rand_ext(rng: &mut XofRng) -> BinExt {
@@ -2604,7 +2655,7 @@ mod tests {
                 let blk = seg_range.start + co.lane_slot_word(lane, 0, 0);
                 for (s, val) in [x0, x1, x2, x3].into_iter().enumerate() {
                     BinExtSystem::write_slot(&mut words[blk..], s, val);
-                    assert_eq!(BinExtSystem::read_slot(&words[blk..], s), val);
+                    assert_eq!(BinExtSystem::read_slot::<BinExt>(&words[blk..], s), val);
                 }
                 assert_eq!(sys.check_witness(&words[blk..]), Ok(()));
             }
@@ -2680,6 +2731,148 @@ mod tests {
                 sv_tail.run(&co, &tail_proof, &mut tv_tail),
                 Err(SlabError::Coprocessor(BinExtMulError::InnerFinal))
             );
+        }
+    }
+
+    /// Prove `co` on `words` over `E`, send the proof through its bytes and verify it.
+    fn run_simd<E: crate::intmul::MulField>(layout: &Layout, co: &SimdBinExtMulCo<'_, E>, words: &[u64]) -> Result<(), SlabError<BinExtMulError>> {
+        let (target, dest) = (BinTarget::Everyday80, dsig_binfield::Destination::Offchain);
+        let mut tp = BinTranscript::new(b"test-simd-bx-over");
+        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), target, dest, b"sbx", &mut tp).unwrap().over::<E>();
+        let proof = sp.run(co, &mut XofRng::from_seed([0x19; 32]), &mut tp).unwrap();
+        let opening = sp.open(&mut tp).unwrap();
+        let bytes = proof.to_bytes();
+        let decoded = SimdBinExtMulProof::<E>::decode(&bytes).expect("the proof decodes");
+        assert_eq!(decoded, proof);
+        assert!(SimdBinExtMulProof::<E>::decode(&bytes[..bytes.len() - 1]).is_none());
+        let mut tv = BinTranscript::new(b"test-simd-bx-over");
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, dest, b"sbx", &mut tv).unwrap().over::<E>();
+        sv.run(co, &decoded, &mut tv)?;
+        sv.finish(&opening, &mut tv).map_err(SlabError::from)
+    }
+
+    /// A slot's limbs in `GF(2^192)`: `sum c_l Y^l` with `Y^3 = Y + 1`, which takes the `GF(2^320)`
+    /// product of two values of degree below three to their product; in `GF(2^320)`, the limbs.
+    #[test]
+    fn limbs_in_a_field_are_the_powers_of_y() {
+        let mut rng = XofRng::from_seed([0x71; 32]);
+        let x = rand_ext(&mut rng);
+        assert_eq!(limbs_in::<BinExt>(&x.0), x);
+        let y = <BinExt192 as ChallengeField>::Y;
+        let mut pow = BinExt192::ONE;
+        let mut want = BinExt192::ZERO;
+        for c in x.0 {
+            want ^= BinExt192::from_gf64(c) * pow;
+            pow *= y;
+        }
+        assert_eq!(limbs_in::<BinExt192>(&x.0), want);
+        for _ in 0..32 {
+            let (a, b) = (low3(rand_ext(&mut rng)), low3(rand_ext(&mut rng)));
+            assert_eq!(limbs_in::<BinExt192>(&(a * b).0), limbs_in::<BinExt192>(&a.0) * limbs_in::<BinExt192>(&b.0));
+        }
+    }
+
+    /// `x` with its limbs 3 and 4 cleared: a value of `GF(2^192)` in a slot.
+    fn low3(x: BinExt) -> BinExt {
+        BinExt([x.0[0], x.0[1], x.0[2], GF2_64::ZERO, GF2_64::ZERO])
+    }
+
+    /// Products of `GF(2^192)` values in several lanes, over `GF(2^192)`, in lanes that are the slot
+    /// block and in lanes twice as long, for systems whose rows are a power of two and not, with more
+    /// lanes than slots and fewer. A slot of five limbs is equal to its reduction there and not over
+    /// `GF(2^320)`. A changed factor, product or tail word is refused.
+    #[test]
+    fn simd_binext_mul_co_over_gf192() {
+        let mut rng = XofRng::from_seed([0x92; 32]);
+        let (k, c) = (BinExt::from_gf64(GF2_64(rng.next_u64())), BinExt::from_gf64(GF2_64(rng.next_u64())));
+        // Slots `x, y, p, q, w, v`: `x y = p`, `(k x + c) (y + p') = q` with `p'` the slot `v`, `w = v`.
+        let mut sys = BinExtSystem::new(3);
+        sys.push_mul_eq(BinExtLin::slot(0), BinExtLin::slot(1), BinExtLin::slot(2));
+        sys.push_mul_eq(
+            BinExtLin::zero().with_scaled_term(0, 0, k).with_const(c),
+            BinExtLin::slot(1).with_slot(5),
+            BinExtLin::slot(3),
+        );
+        let products = sys.clone();
+        sys.push_linear_eq(BinExtLin::slot(4).with_slot(5));
+        let mut padded = sys.clone();
+        padded.pad_to_power_of_two();
+        for (sys, lane_vars, extra) in [(&sys, 1usize, 1usize), (&sys, 4, 0), (&padded, 1, 0), (&padded, 4, 1)] {
+            let lane_bit_vars = SLOT_BIT_VARS + sys.slot_vars + extra;
+            let layout = Layout::new(&[("bx", lane_bit_vars + lane_vars)]).unwrap();
+            let seg = SegId(0);
+            let wide = SimdBinExtMulCo::from_seg_bound(&layout, seg, sys, lane_vars, lane_bit_vars, extra).unwrap();
+            let co = wide.clone().over::<BinExt192>().unwrap();
+            assert_eq!(co.transparent_shape(&layout), wide.transparent_shape(&layout));
+            let mut words = vec![0u64; layout.words()];
+            for lane in 0..1usize << lane_vars {
+                let (x, y) = (low3(rand_ext(&mut rng)), low3(rand_ext(&mut rng)));
+                let w = rand_ext(&mut rng);
+                let r = limbs_in::<BinExt192>(&w.0).0;
+                let v = BinExt([r[0], r[1], r[2], GF2_64::ZERO, GF2_64::ZERO]);
+                assert_ne!(w, v);
+                let at = layout.word_range(seg).start + co.lane_slot_word(lane, 0, 0);
+                for (s, val) in [x, y, x * y, (k * x ^ c) * (y ^ v), w, v].into_iter().enumerate() {
+                    BinExtSystem::write_slot(&mut words[at..], s, val);
+                }
+            }
+            assert_eq!(run_simd(&layout, &co, &words), Ok(()));
+            assert_eq!(run_simd(&layout, &wide, &words), Err(SlabError::Coprocessor(BinExtMulError::OuterFinal)), "w = v is of GF(2^192)");
+            let lane = (1 << lane_vars) - 1;
+            for (slot, bit, err) in [
+                (0, 70, BinExtMulError::OuterFinal),  // a factor
+                (0, 200, BinExtMulError::OuterFinal), // a factor's fourth limb
+                (2, 130, BinExtMulError::OuterFinal), // a product
+                (3, 319, BinExtMulError::OuterFinal), // a product's last limb
+                (1, 320, BinExtMulError::InnerFinal), // the three tail words
+                (6, 447, BinExtMulError::InnerFinal),
+                (7, 511, BinExtMulError::InnerFinal),
+            ] {
+                let mut bad = words.clone();
+                let at = co.bit_position(&layout, lane, slot, bit);
+                bad[at / 64] ^= 1 << (at % 64);
+                assert_eq!(run_simd(&layout, &co, &bad), Err(SlabError::Coprocessor(err)), "slot {slot} bit {bit}");
+            }
+        }
+
+        // The products alone hold in both fields.
+        let layout = Layout::new(&[("bx", SLOT_BIT_VARS + 3 + 2)]).unwrap();
+        let wide = SimdBinExtMulCo::new(&layout, "bx", &products, 2).unwrap();
+        let mut words = vec![0u64; layout.words()];
+        for lane in 0..4 {
+            let (x, y) = (low3(rand_ext(&mut rng)), low3(rand_ext(&mut rng)));
+            let at = wide.lane_slot_word(lane, 0, 0);
+            for (s, val) in [x, y, x * y, (k * x ^ c) * y].into_iter().enumerate() {
+                BinExtSystem::write_slot(&mut words[at..], s, val);
+            }
+        }
+        assert_eq!(run_simd(&layout, &wide, &words), Ok(()));
+        assert_eq!(run_simd(&layout, &wide.over::<BinExt192>().unwrap(), &words), Ok(()));
+    }
+
+    /// A Frobenius term, or a coefficient or constant outside `GF(2^64)`, has no meaning over
+    /// `GF(2^192)`: the coprocessor is refused there and runs over `GF(2^320)`.
+    #[test]
+    fn a_system_of_gf320_is_refused_over_gf192() {
+        let layout = Layout::new(&[("bx", SLOT_BIT_VARS + 1 + 1)]).unwrap();
+        let over = |lin: BinExtLin| {
+            let mut sys = BinExtSystem::new(1);
+            sys.push_mul_eq(BinExtLin::slot(0), lin, BinExtLin::slot(1));
+            let co = SimdBinExtMulCo::new(&layout, "bx", &sys, 1).unwrap();
+            assert!(co.clone().over::<BinExt>().is_ok());
+            co.over::<BinExt192>().map(|_| ())
+        };
+        let small = BinExt::from_gf64(GF2_64(u64::MAX));
+        assert_eq!(over(BinExtLin::slot(0).with_const(small)), Ok(()));
+        assert_eq!(over(BinExtLin::zero().with_scaled_term(1, 0, small)), Ok(()));
+        for frob in [1, 64, 192, 319] {
+            assert_eq!(over(BinExtLin::slot_frob(0, frob)), Err(BinExtMulError::Field), "frob {frob}");
+        }
+        for limb in 1..5 {
+            let mut c = small;
+            c.0[limb] = GF2_64(2);
+            assert_eq!(over(BinExtLin::zero().with_scaled_term(0, 0, c)), Err(BinExtMulError::Field), "coefficient limb {limb}");
+            assert_eq!(over(BinExtLin::slot(0).with_const(c)), Err(BinExtMulError::Field), "constant limb {limb}");
         }
     }
 

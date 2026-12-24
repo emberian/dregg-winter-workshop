@@ -807,8 +807,8 @@ impl ApprovedHidingPayload for crate::binext_mul::BinExtMulProof {
     }
 }
 
-impl payload_seal::Sealed for crate::binext_mul::SimdBinExtMulProof {}
-impl ApprovedHidingPayload for crate::binext_mul::SimdBinExtMulProof {
+impl<E: ChallengeField> payload_seal::Sealed for crate::binext_mul::SimdBinExtMulProof<E> {}
+impl<E: ChallengeField> ApprovedHidingPayload for crate::binext_mul::SimdBinExtMulProof<E> {
     fn payload_field_count(&self) -> Option<usize> {
         if !self.outer.iter().all(|r| r.len() == 3) {
             return None;
@@ -918,8 +918,8 @@ impl<E: ChallengeField> ApprovedHidingPayload for crate::binary_router::BinaryRo
     }
 }
 
-impl payload_seal::Sealed for crate::aligned_link::AlignedLinkProof {}
-impl ApprovedHidingPayload for crate::aligned_link::AlignedLinkProof {
+impl<E: ChallengeField> payload_seal::Sealed for crate::aligned_link::AlignedLinkProof<E> {}
+impl<E: ChallengeField> ApprovedHidingPayload for crate::aligned_link::AlignedLinkProof<E> {
     fn payload_field_count(&self) -> Option<usize> {
         if self.hosts.is_empty() {
             return None;

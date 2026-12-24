@@ -16,11 +16,11 @@
 //! companion at `(tau_b, column, rho)`. The host's claims share the lane point and are batched
 //! into one claim, and each companion's likewise ([`PointerLinkCo::prove_batch`]).
 //!
-//! If every claim is true, every lane's words are its entry's, up to `(6 + lane_vars) / |BinExt|`
+//! If every claim is true, every lane's words are its entry's, up to `(6 + lane_vars) / |E|`
 //! for the evaluation point (the difference of one column is a nonzero multilinear in the bit and
 //! lane variables) and the batches' sum-check errors (Lean `PanZk.Zkvm.PortChecks`).
 
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use dsig_field::poly::eq_table;
 use dsig_field::rng::XofRng;
 
@@ -63,38 +63,39 @@ pub struct AlignedHost {
 
 /// Aligned links of every host; see the module documentation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AlignedLinkCo {
+pub struct AlignedLinkCo<E: ChallengeField = BinExt> {
     pub hosts: Vec<AlignedHost>,
     /// Whether `bind` absorbs the description of the hosts and ports.
     described: bool,
+    field: core::marker::PhantomData<E>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AlignedHostProof {
+pub struct AlignedHostProof<E: ChallengeField = BinExt> {
     /// Per port and column (port-major): the compressed word at `rho`.
-    pub vals: Vec<BinExt>,
-    pub host_batch: ClaimBatchProof,
+    pub vals: Vec<E>,
+    pub host_batch: ClaimBatchProof<E>,
     /// One per port.
-    pub target_batches: Vec<ClaimBatchProof>,
+    pub target_batches: Vec<ClaimBatchProof<E>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AlignedLinkProof {
-    pub hosts: Vec<AlignedHostProof>,
+pub struct AlignedLinkProof<E: ChallengeField = BinExt> {
+    pub hosts: Vec<AlignedHostProof<E>>,
 }
 
-fn batch_byte_len(b: &ClaimBatchProof) -> usize {
+fn batch_byte_len<E: ChallengeField>(b: &ClaimBatchProof<E>) -> usize {
     let rounds_elems: usize = b.rounds.iter().map(Vec::len).sum();
-    2 * COUNT_BYTES + (rounds_elems + 1) * BIN_EXT_BYTES
+    2 * COUNT_BYTES + (rounds_elems + 1) * E::BYTES
 }
 
-fn write_batch(w: &mut Writer, b: &ClaimBatchProof) {
+fn write_batch<E: ChallengeField>(w: &mut Writer, b: &ClaimBatchProof<E>) {
     w.rounds(&b.rounds);
     w.ext(b.value);
 }
 
-fn read_batch(r: &mut Reader<'_>) -> Option<ClaimBatchProof> {
-    Some(ClaimBatchProof { rounds: r.rounds()?, value: r.ext()? })
+fn read_batch<E: ChallengeField>(r: &mut Reader<'_>) -> Option<ClaimBatchProof<E>> {
+    Some(ClaimBatchProof { rounds: r.field_rounds()?, value: r.field()? })
 }
 
 fn target_part_fits(target: &TargetPart, layout: &Layout) -> bool {
@@ -134,12 +135,12 @@ fn describe_single_record_target(target: &TargetPart, desc: &mut Vec<u64>) {
     desc.extend(target.columns.iter().map(|&c| c as u64));
 }
 
-impl AlignedLinkProof {
+impl<E: ChallengeField> AlignedLinkProof<E> {
     pub fn byte_len(&self) -> usize {
         let mut bytes = COUNT_BYTES;
         for h in &self.hosts {
             bytes += COUNT_BYTES
-                + h.vals.len() * BIN_EXT_BYTES
+                + h.vals.len() * E::BYTES
                 + batch_byte_len(&h.host_batch)
                 + COUNT_BYTES;
             for b in &h.target_batches {
@@ -164,13 +165,15 @@ impl AlignedLinkProof {
         w.finish()
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// The inverse of [`Self::to_bytes`] over `E`; [`AlignedLinkProof::from_bytes`] is its form at
+    /// `GF(2^320)`.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let n = r.count()?;
         let mut hosts = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             let k = r.count()?;
-            let vals = r.exts(k)?;
+            let vals = r.fields(k)?;
             let host_batch = read_batch(&mut r)?;
             let nb = r.count()?;
             let mut target_batches = Vec::with_capacity(nb.min(64));
@@ -184,11 +187,25 @@ impl AlignedLinkProof {
     }
 }
 
+impl AlignedLinkProof {
+    /// [`AlignedLinkProof::decode`] at `GF(2^320)`.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
+    }
+}
+
 impl AlignedLinkCo {
     pub fn new(layout: &Layout, hosts: Vec<AlignedHost>) -> Result<Self, AlignedLinkError> {
-        let co = Self { hosts, described: true };
+        let co = Self { hosts, described: true, field: core::marker::PhantomData };
         co.check(layout)?;
         Ok(co)
+    }
+}
+
+impl<E: ChallengeField> AlignedLinkCo<E> {
+    /// This link over the challenge field `F`: the same hosts and ports.
+    pub fn over<F: ChallengeField>(self) -> AlignedLinkCo<F> {
+        AlignedLinkCo { hosts: self.hosts, described: self.described, field: core::marker::PhantomData }
     }
 
     fn check(&self, layout: &Layout) -> Result<(), AlignedLinkError> {
@@ -260,7 +277,7 @@ impl AlignedLinkCo {
         Some(out)
     }
 
-    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, Vec<Vec<BinExt>>), AlignedLinkError> {
+    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<E>, Vec<Vec<E>>), AlignedLinkError> {
         self.check(layout)?;
         let mut desc: Vec<u64> = if self.described { vec![self.hosts.len() as u64] } else { Vec::new() };
         for h in self.hosts.iter().filter(|_| self.described) {
@@ -272,13 +289,13 @@ impl AlignedLinkCo {
             }
         }
         t.absorb_words(LABEL, &desc);
-        let tau_b = t.draw_challenges(BIT_VARS);
-        let rho = self.hosts.iter().map(|h| t.draw_challenges(h.lane_vars)).collect();
+        let tau_b = t.draw_fields(BIT_VARS);
+        let rho = self.hosts.iter().map(|h| t.draw_fields(h.lane_vars)).collect();
         Ok((tau_b, rho))
     }
 
     /// The claims on the host and on each companion, all with the sent values.
-    fn seg_claims<V: Val>(layout: &Layout, h: &AlignedHost, tau_b: &[BinExt], rho: &[BinExt], vals: &[V]) -> (SegClaims<V>, Vec<SegClaims<V>>) {
+    fn seg_claims<V: Val<E>>(layout: &Layout, h: &AlignedHost, tau_b: &[E], rho: &[E], vals: &[V]) -> (SegClaims<V, Vec<E>, E>, Vec<SegClaims<V, Vec<E>, E>>) {
         let wv = h.stride_vars - BIT_VARS;
         let mut host = Vec::new();
         let mut targets = Vec::with_capacity(h.ports.len());
@@ -297,26 +314,26 @@ impl AlignedLinkCo {
     }
 }
 
-impl CoProver for AlignedLinkCo {
-    type Proof = AlignedLinkProof;
+impl<E: ChallengeField> CoProver<E> for AlignedLinkCo<E> {
+    type Proof = AlignedLinkProof<E>;
     type Error = AlignedLinkError;
 
-    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(AlignedLinkProof, Vec<Claim>), AlignedLinkError> {
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(AlignedLinkProof<E>, Vec<Claim<E>>), AlignedLinkError> {
         self.prove_in(table, rng, &mut Tx::plain(t))
     }
 }
 
-impl CoVerifier for AlignedLinkCo {
-    type Proof = AlignedLinkProof;
+impl<E: ChallengeField> CoVerifier<E> for AlignedLinkCo<E> {
+    type Proof = AlignedLinkProof<E>;
     type Error = AlignedLinkError;
 
-    fn verify(&self, layout: &Layout, proof: &AlignedLinkProof, t: &mut BinTranscript) -> Result<Vec<Claim>, AlignedLinkError> {
+    fn verify(&self, layout: &Layout, proof: &AlignedLinkProof<E>, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, AlignedLinkError> {
         self.verify_in(layout, proof, &mut Plain, t)
     }
 }
 
-impl Coprocessor for AlignedLinkCo {
-    type Proof = AlignedLinkProof;
+impl<E: ChallengeField> Coprocessor<E> for AlignedLinkCo<E> {
+    type Proof = AlignedLinkProof<E>;
     type Error = AlignedLinkError;
 
     fn hidden_shape(&self, layout: &Layout) -> HiddenShape {
@@ -333,7 +350,7 @@ impl Coprocessor for AlignedLinkCo {
         HiddenShape { sends, products: 0 }
     }
 
-    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(AlignedLinkProof, Vec<Claim>), AlignedLinkError> {
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_, E>) -> Result<(AlignedLinkProof<E>, Vec<Claim<E>>), AlignedLinkError> {
         let layout = table.layout;
         let (tau_b, rhos) = tx.bind_public_header(|h| self.bind(layout, h))?;
         let eq_b = eq_table(&tau_b);
@@ -343,10 +360,10 @@ impl Coprocessor for AlignedLinkCo {
         for (h, rho) in self.hosts.iter().zip(&rhos) {
             let m = fold_shared(table.segment(h.seg), h.lane_vars + h.stride_vars, h.stride_vars, rho);
             phase.lap("aligned: host folded at the lane point");
-            let true_vals: Vec<BinExt> = h
+            let true_vals: Vec<E> = h
                 .ports
                 .iter()
-                .flat_map(|p| p.val_words.iter().map(|&w| eq_b.iter().enumerate().fold(BinExt::ZERO, |acc, (b, &e)| acc ^ (e * m[(w << BIT_VARS) | b]))))
+                .flat_map(|p| p.val_words.iter().map(|&w| eq_b.iter().enumerate().fold(E::ZERO, |acc, (b, &e)| acc ^ (e * m[(w << BIT_VARS) | b]))))
                 .collect();
             let sent_vals = tx.send(LABEL_VALUES, &true_vals);
             let (host_g, target_gs) = Self::seg_claims(layout, h, &tau_b, rho, &true_vals);
@@ -366,13 +383,13 @@ impl Coprocessor for AlignedLinkCo {
         Ok((AlignedLinkProof { hosts }, claims))
     }
 
-    fn verify_in<A: Algebra>(
+    fn verify_in<A: Algebra<E>>(
         &self,
         layout: &Layout,
-        proof: &AlignedLinkProof,
+        proof: &AlignedLinkProof<E>,
         a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<Vec<(Vec<BinExt>, A::V)>, AlignedLinkError> {
+    ) -> Result<Vec<(Vec<E>, A::V)>, AlignedLinkError> {
         let (tau_b, rhos) = self.bind(layout, &mut PublicHeader::new(t))?;
         if proof.hosts.len() != self.hosts.len() {
             return Err(AlignedLinkError::ProofShape);
@@ -397,9 +414,10 @@ impl Coprocessor for AlignedLinkCo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keccak::{KeccakCo, Variant};
+    use crate::intmul::MulField;
+    use crate::keccak::{GkrField, KeccakCo, Variant};
     use crate::slab::{SlabProver, SlabVerifier};
-    use dsig_binfield::BinTarget;
+    use dsig_binfield::{BinExt192, BinTarget};
     use dsig_field::keccak::keccak_p;
 
     /// A host of `2^lv` lanes of 64 words whose words `0..25` are a state and `32..57` its
@@ -439,18 +457,19 @@ mod tests {
         (layout, words, co, kco)
     }
 
-    fn run(lv: usize, forge: impl Fn(&mut [u64]), check: bool) -> Result<(), String> {
+    fn run<E: GkrField + MulField>(lv: usize, forge: impl Fn(&mut [u64]), check: bool) -> Result<(), String> {
         let (layout, words, co, kco) = setup(lv, forge);
+        let co = co.over::<E>();
         let mut t = BinTranscript::new(b"aligned");
-        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?.over::<E>();
         let mut rng = XofRng::from_seed([2; 32]);
         let kp = sp.run(&kco, &mut rng, &mut t).map_err(|e| format!("{e:?}"))?;
         // `check = false` is the mutation: the aligned link is run by neither side.
         let proof = if check { Some(sp.run(&co, &mut rng, &mut t).map_err(|e| format!("{e:?}"))?) } else { None };
         let opening = sp.open(&mut t).map_err(|e| format!("{e:?}"))?;
-        let proof = proof.map(|p| AlignedLinkProof::from_bytes(&p.to_bytes()).unwrap());
+        let proof = proof.map(|p| AlignedLinkProof::<E>::decode(&p.to_bytes()).unwrap());
         let mut t = BinTranscript::new(b"aligned");
-        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"", &mut t).map_err(|e| format!("{e:?}"))?.over::<E>();
         sv.run(&kco, &kp, &mut t).map_err(|e| format!("{e:?}"))?;
         if let Some(proof) = &proof {
             sv.run(&co, proof, &mut t).map_err(|e| format!("{e:?}"))?;
@@ -460,7 +479,12 @@ mod tests {
 
     #[test]
     fn aligned_link_accepts_and_refuses_another_rows_instance() {
-        run(3, |_| {}, true).unwrap();
+        accepts_and_refuses_another_rows_instance::<BinExt>();
+        accepts_and_refuses_another_rows_instance::<BinExt192>();
+    }
+
+    fn accepts_and_refuses_another_rows_instance<E: GkrField + MulField>() {
+        run::<E>(3, |_| {}, true).unwrap();
         // A hash row whose instance belongs to another row: lane 2 holds lane 5's state and
         // permutation, and the companion is unchanged (so the permutation itself holds).
         let forge = |w: &mut [u64]| {
@@ -469,10 +493,10 @@ mod tests {
                 w[a + j] = w[b + j];
             }
         };
-        let err = run(3, forge, true).unwrap_err();
+        let err = run::<E>(3, forge, true).unwrap_err();
         assert!(err.contains("Pcs") || err.contains("Batch"), "{err}");
         // Mutation check: without the aligned link the forged table proves.
-        run(3, forge, false).unwrap();
+        run::<E>(3, forge, false).unwrap();
     }
 
     #[test]

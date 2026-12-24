@@ -2,8 +2,8 @@
 //! "Books written with adjacent and aligned ports"): each returns what the same program written
 //! with lookups returns, or what a reference implementation computes, and proves.
 
-use dsig_binfield::BinTarget;
-use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmProgram, SemBinPcsPolicy, SemHidingPolicy, SemProveOptions};
+use dsig_binfield::{BinExt192, BinTarget};
+use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmBinPcsProof, SemVmError, SemVmProgram, SemBinPcsPolicy, SemHidingPolicy, SemProveOptions};
 
 fn alloc_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
     let ptr = (arena.len() / 2) as u64;
@@ -38,23 +38,34 @@ fn prove_verify(prog: &SemVmProgram, e: &SemExecution) -> Result<(), SemVmError>
     prog.verify(&e.statement, &proof, &SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain))
 }
 
+/// [`prove_verify`] over `GF(2^192)`, the proof sent through its bytes; whether it has an aligned link.
+fn prove_verify_192(prog: &SemVmProgram, e: &SemExecution) -> Result<bool, SemVmError> {
+    let policy = SemBinPcsPolicy::new(BinTarget::Everyday80, dsig_binfield::Destination::Offchain).over::<BinExt192>();
+    let proof = prog.prove(e, &SemProveOptions::new(policy, [3; 32]))?;
+    let proof = SemVmBinPcsProof::<BinExt192>::decode(&proof.to_bytes()).expect("the proof decodes");
+    prog.verify(&e.statement, &proof, &policy)?;
+    Ok(proof.inner.aligned.is_some())
+}
+
 /// The Merkle walk three ways (lookups; the hash aligned and the loop adjacent; the digest carried
 /// by adjacency) reaches the same root, and each proves.
 #[test]
 fn merkle_walk_three_ways_same_root() {
     let depth = 9;
-    let run = |prog: SemVmProgram| {
+    let run = |prog: SemVmProgram, aligned: bool| {
         let mut arena = Vec::new();
         let (leaf, head) = merkle_path(&mut arena, depth);
         let exec = prog.execute(0, leaf, head, 1 << 40, [5, 6, 7, 8], arena).unwrap();
         assert_eq!(exec.statement.outcome, SemOutcome::Ok);
         prove_verify(&prog, &exec).unwrap();
+        // The aligned hashes, linked to their companions, over the other challenge field.
+        assert_eq!(prove_verify_192(&prog, &exec).unwrap(), aligned);
         exec
     };
     let k = HashSpongeKind::Keccak256;
-    let lookup = run(SemVmProgram::embedded_lazy_merkle_loop(k).unwrap());
-    let adjacent = run(SemVmProgram::embedded_lazy_merkle_adjacent(k).unwrap());
-    let carried = run(SemVmProgram::embedded_lazy_merkle_carried(k).unwrap());
+    let lookup = run(SemVmProgram::embedded_lazy_merkle_loop(k).unwrap(), false);
+    let adjacent = run(SemVmProgram::embedded_lazy_merkle_adjacent(k).unwrap(), true);
+    let carried = run(SemVmProgram::embedded_lazy_merkle_carried(k).unwrap(), true);
     assert_eq!(adjacent.post_root, lookup.post_root);
     assert_eq!(carried.post_root, lookup.post_root);
     // The adjacent walk is one chain of `depth + 1` rows; the carried one a start row and a chain.

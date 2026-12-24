@@ -131,16 +131,13 @@ def parseCursor (r : List String) : Option RunStart := do
 /-- A registered family: its verifier for the given parameters, of proofs over `F`. -/
 abbrev Family (F : ChallengeField) := List Nat → Option (VM F Unit)
 
-/-- The families a book can be emitted with. The `field` run is of rows over `GF(2^320)`, and a proof over another
-field has none. -/
+/-- The families a book can be emitted with. -/
 def families (F : ChallengeField) : List (String × Family F) :=
   [("pointer_link", TransparentLinks.family), ("adjacent_link", TransparentFlow.family),
     ("ragged_word_and", TransparentWords.raggedFamily),
     ("sponge", TransparentHash.spongeFamily), ("perm", TransparentHash.permFamily),
-    ("aligned_link", TransparentHash.alignedFamily), ("wiring", TransparentWiring.family)] ++
-  match sameField F bin320 with
-  | isTrue h => [("field", h ▸ TransparentMults.family)]
-  | isFalse _ => []
+    ("aligned_link", TransparentHash.alignedFamily), ("wiring", TransparentWiring.family),
+    ("field", TransparentMults.family)]
 
 variable {F : ChallengeField}
 

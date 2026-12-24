@@ -10,8 +10,12 @@ active region with a field block, built by `SemVmProgram::field_cos` with
 
 **What it checks.** Every lane of the region's field block satisfies the
 block's public constraint system `A_i(X) · B_i(X) + C_i(X) = 0` over its
-`2^slot_vars` slots in `GF(2^320)` (a `BinExtSystem`: per row and side a list
-of terms `coef · X_slot^(2^frob)` and a constant):
+`2^slot_vars` slots in the proof's field `C` (a `BinExtSystem`: per row and side a list
+of terms `coef · X_slot^(2^frob)` and a constant). A slot's value is `Σ c_l Y^l` for its
+five limbs `c_l`: over `GF(2^320)` the element it holds, over `GF(2^192)` that element
+reduced by `Y^3 = Y + 1` (`yPows_bin192`). A system with a Frobenius term or a coefficient
+outside `GF(2^64)` is of `GF(2^320)`, and over another field its shape is refused
+(`Field.ok`, `ext`), as `BinExtSystem::check_field` refuses it:
 
 * the outer zero-check of degree 3 over the row and lane variables, ending at
   `(A B + C)(r_i, ρ_lane) · eq(τ_i, r_i)|_rows · eq(τ_l, ρ_lane)`, with the
@@ -37,26 +41,26 @@ open Dsig.BinField
 
 set_option autoImplicit false
 
--- The field of a proof, for what any verifier computes with: the `field` run itself is of rows over `bin320`.
+-- The field of the proof, in which the rows are equations.
 variable {C : ChallengeField}
 
 /-! ## The shape -/
 
 /-- `binext_mul::PackedBinExtTerm`: `coef · X_slot^(2^frob)`. -/
-structure Term where
+structure Term (C : ChallengeField) where
   slot : Nat
   frob : Nat
-  coef : BinExt320
+  coef : C.E
 
 /-- One row of a `BinExtSystem`: the terms of `A`, `B`, `C` and their constants. -/
-structure Row where
-  sides : List (List Term)
-  consts : List BinExt320
+structure Row (C : ChallengeField) where
+  sides : List (List (Term C))
+  consts : List C.E
 
 /-- `SimdBinExtMulCo` with the layout facts its verifier reads. `seg` is the
 segment's index (`bind` absorbs it), `segVars` and `sel` place it in the table
 (`Layout::lift`). -/
-structure Field where
+structure Field (C : ChallengeField) where
   bitVars : Nat
   segVars : Nat
   sel : Nat
@@ -65,7 +69,7 @@ structure Field where
   laneBitVars : Nat
   block : Nat
   slotVars : Nat
-  rows : List Row
+  rows : List (Row C)
 
 /-- `binext_mul::SLOT_BIT_VARS`: the bits of a slot's 512-bit record. -/
 def slotBitVars : Nat := 9
@@ -74,19 +78,20 @@ def slotBitVars : Nat := 9
 def ceilLog2 (n : Nat) : Nat := if n ≤ 1 then 0 else Nat.log2 (n - 1) + 1
 
 /-- `BinExtSystem::row_vars`: at least 4. -/
-def Field.rowVars (F : Field) : Nat := ceilLog2 (max F.rows.length 16)
+def Field.rowVars (F : Field C) : Nat := ceilLog2 (max F.rows.length 16)
 
 /-- `SimdBinExtMulCo::step_vars`. -/
-def Field.stepVars (F : Field) : Nat := slotBitVars + F.slotVars
+def Field.stepVars (F : Field C) : Nat := slotBitVars + F.slotVars
 
-/-- What `SimdBinExtMulCo::check_layout` and `BinExtSystem::validate` require. -/
-def Field.ok (F : Field) : Bool :=
+/-- What `SimdBinExtMulCo::check_layout`, `BinExtSystem::validate` and, of the exponents,
+`BinExtSystem::check_field` require. -/
+def Field.ok (F : Field C) : Bool :=
   F.stepVars ≤ F.laneBitVars && (F.block + 1) * 2 ^ F.stepVars ≤ 2 ^ F.laneBitVars
     && F.segVars == F.laneBitVars + F.laneVars && F.segVars ≤ F.bitVars
     && F.sel < 2 ^ (F.bitVars - F.segVars)
     && F.rows.all fun row =>
       row.sides.length == 3 && row.consts.length == 3
-        && row.sides.all (·.all fun t => t.slot < 2 ^ F.slotVars && t.frob < 320)
+        && row.sides.all (·.all fun t => t.slot < 2 ^ F.slotVars && t.frob < 320 && (C.words == 5 || t.frob == 0))
 
 /-! ## Reading a shape from `runs.txt` -/
 
@@ -99,12 +104,11 @@ def nat : Parse Nat := do
 
 def many {α : Type} (n : Nat) (p : Parse α) : Parse (List α) := (List.range n).mapM fun _ => p
 
-/-- A field element as its five words, `c₀` first. -/
-def ext : Parse BinExt320 := do
+/-- A coefficient as its five words, `c₀` first: over a field other than `GF(2^320)` one of
+`GF(2^64)`, whose other words are zero. -/
+def ext : Parse C.E := do
   let ws ← many 5 nat
-  if ws.all (· < 2 ^ 64) then
-    pure (BinExt320.ofWords (ws.getD 0 0) (ws.getD 1 0) (ws.getD 2 0) (ws.getD 3 0) (ws.getD 4 0))
-  else failure
+  if ws.all (· < 2 ^ 64) && (C.words == 5 || (ws.drop 1).all (· == 0)) then pure (C.ofLimbs ws) else failure
 
 /-- The parameters of a `field` run, in the order
 `SimdBinExtMulCo::transparent_shape` writes them:
@@ -115,7 +119,7 @@ bit_vars seg_vars seg_sel seg lane_vars lane_bit_vars block slot_vars rows
   per row:  const_a[5] const_b[5] const_c[5]
 ```
 -/
-def field : Parse Field := do
+def field : Parse (Field C) := do
   let bitVars ← nat
   let segVars ← nat
   let sel ← nat
@@ -131,14 +135,14 @@ def field : Parse Field := do
         let slot ← nat
         let frob ← nat
         let coef ← ext
-        pure { slot, frob, coef : Term }
+        pure { slot, frob, coef : Term C }
     let consts ← many 3 ext
-    pure { sides, consts : Row }
+    pure { sides, consts : Row C }
   pure { bitVars, segVars, sel, seg, laneVars, laneBitVars, block, slotVars, rows }
 
 /-- The shape a parameter list spells, when it is one `SimdBinExtMulCo`
 accepts and nothing follows it. -/
-def parse (ps : List Nat) : Option Field :=
+def parse (ps : List Nat) : Option (Field C) :=
   match field.run ps with
   | some (F, []) => if F.ok then some F else none
   | _ => none
@@ -184,23 +188,31 @@ def prefixEqDot (tau r : List V) (n : Nat) : VM C V := do
 /-! ## The Frobenius basis weights -/
 
 /-- `x ↦ x^2`. -/
-def sq (x : BinExt320) : BinExt320 := x * x
+def sq (x : C.E) : C.E := x * x
 
 /-- `FrobTables::x_frob`: `X^(2^t)` in `GF(2^64)` for `t < 64`, `X = GF2_64(2)`,
 as elements of the subfield (`c₀` only). -/
-def xFrob : List BinExt320 :=
-  (List.range 64).foldl (fun acc _ => acc ++ [sq (acc.getLast?.getD 0)]) [BinExt320.ofWords 2 0 0 0 0] |>.take 64
+def xFrob : List C.E :=
+  (List.range 64).foldl (fun acc _ => acc ++ [sq (acc.getLast?.getD 0)]) [C.base 2] |>.take 64
 
 /-- `FrobTables::y_pows[f]`: `(Y^(2^f))^k` for `k < 5`. -/
-def yPows (f : Nat) : List BinExt320 :=
-  let yf := (List.range f).foldl (fun y _ => sq y) (BinExt320.ofWords 0 1 0 0 0)
+def yPows (f : Nat) : List C.E :=
+  let yf := (List.range f).foldl (fun y _ => sq y) (C.limb 1 1)
   [1, yf, yf * yf, yf * yf * yf, yf * yf * yf * yf]
+
+/-- Over `GF(2^320)` the five limbs of a slot are its value's coordinates. -/
+theorem yPows_bin320 : yPows (C := bin320) 0 = (List.range 5).map fun l => bin320.limb l 1 := by decide +kernel
+
+/-- Over `GF(2^192)` limbs 3 and 4 weigh `Y^3 = Y + 1` and `Y^4 = Y^2 + Y`. -/
+theorem yPows_bin192 : yPows (C := bin192) 0 =
+    [K192.ofWords 1 0 0, K192.ofWords 0 1 0, K192.ofWords 0 0 1, K192.ofWords 1 1 0, K192.ofWords 0 1 1] := by
+  decide +kernel
 
 /-- `binext_mul::tilde_beta_frob_with_eq_k5`: the extension in the 9 bit
 variables of `b ↦ β_b^(2^f)` (zero past bit 320), `eqK5` the first five
 entries of the `eq` table of `ρ_bit[6..9]`. -/
-def tildeBeta (xs : List BinExt320) (f : Nat) (rhoBit eqK5 : List V) : VM bin320 V := do
-  let yp := yPows f
+def tildeBeta (xs : List C.E) (f : Nat) (rhoBit eqK5 : List V) : VM C V := do
+  let yp := yPows (C := C) f
   let yPart ← lin 0 ((eqK5.zip yp).map fun (e, c) => (e, c))
   -- `(1 + ρ_u) + ρ_u x_frob[f + u] = 1 + ρ_u (1 + x_frob[f + u])`.
   let factors ← (List.range 6).mapM fun u => lin 1 [(rhoBit.getD u 0, 1 + xs.getD ((f + u) % 64) 0)]
@@ -210,7 +222,7 @@ def tildeBeta (xs : List BinExt320) (f : Nat) (rhoBit eqK5 : List V) : VM bin320
 
 /-- `SimdBinExtMulCo::verify_in` in the transparent mode for the shape `F`,
 after the run's counter word. It ends by exporting its table claim. -/
-def verify (F : Field) : VM bin320 Unit := do
+def verify (F : Field C) : VM C Unit := do
   -- `SimdBinExtMulCo::bind`, bound: no digest, then the placement words.
   for w in [F.laneVars, F.laneBitVars, F.block, F.seg] do
     absorbConst (BitVec.ofNat 64 w)
@@ -247,7 +259,7 @@ def verify (F : Field) : VM bin320 Unit := do
   -- `eval_step_weight`: one `eq(ρ_slot, slot) β̃_f(ρ_bit)` per distinct `(slot, frob)`.
   let eqRhoK ← eqTable (rhoBit.drop 6)
   let eqK5 := eqRhoK.take 5
-  let xs := xFrob
+  let xs := xFrob (C := C)
   let terms := F.rows.flatMap fun row => row.sides.flatten
   let mut slots : List (Nat × V) := []
   let mut betas : List (Nat × V) := []
@@ -294,6 +306,8 @@ def verify (F : Field) : VM bin320 Unit := do
   «export» (rhoStep ++ blockBits ++ rhoLane ++ selBits ++ [segVal])
 
 /-- The `field` family of `TransparentEmit.families`. -/
-def family (ps : List Nat) : Option (VM bin320 Unit) := (parse ps).map verify
+def family (ps : List Nat) : Option (VM C Unit) := (parse ps).map verify
+
+#assert_std_axioms yPows_bin320 yPows_bin192 verify family
 
 end PanZk.Zkvm.TransparentMults

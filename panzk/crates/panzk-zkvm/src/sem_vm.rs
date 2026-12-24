@@ -80,7 +80,7 @@ use dsig_compress::{SecurityTier, SlabOuterLabParams, SlabOuterLabProof, SlabOut
 use dsig_field::keccak::{DOMAIN_SEM_BOOK, RC, State as DuplexState, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
-use dsig_slab::binext_mul::{BinExtSystem, SLOT_WORD_STRIDE, SimdBinExtMulCo, SimdBinExtMulProof};
+use dsig_slab::binext_mul::{BinExtMulError, BinExtSystem, SLOT_WORD_STRIDE, SimdBinExtMulCo, SimdBinExtMulProof};
 use dsig_slab::channel::{ChannelCo, ChannelPort, ChannelProof};
 use dsig_slab::intmul::{IntMulCo, IntMulProof, MulField, MulShape, mul_u64_to_u128};
 use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkProof, PublicTable, RecordSource, StaticSource, StaticTarget};
@@ -1335,7 +1335,7 @@ impl SemRegion {
     fn field_value(&self, row: usize, words: &[u64]) -> Result<Vec<u64>, SemVmError> {
         let fb = self.field.as_ref().ok_or(SemVmError::Codec)?;
         let blk = &words[fb.slot_base..fb.slot_base + fb.block_words()];
-        let slots: Vec<_> = (0..fb.system.num_slots()).map(|s| BinExtSystem::read_slot(blk, s)).collect();
+        let slots: Vec<BinExt> = (0..fb.system.num_slots()).map(|s| BinExtSystem::read_slot(blk, s)).collect();
         let [a, b, c] = fb.system.eval_row_slots(row, &slots);
         Ok(((a * b) ^ c).0.iter().map(|l| l.0).collect())
     }
@@ -5468,10 +5468,10 @@ impl SemVmProgram {
     }
 
     /// Run the transparent coprocessors on a committed table, in the one order the `BinPcs` and
-    /// OuterLab71 openings share, over the challenge field `E`. The word rows, the pointer and
-    /// adjacent links, the sponge and the wiring run at either field; the field rows, the
-    /// multiplier, the permutation ports, the aligned link, the channels and Twist run over
-    /// `GF(2^320)` only ([`TransparentProver::run_320`]), so a book that has one proves there.
+    /// OuterLab71 openings share, over the challenge field `E`. The multiplier, the channels and
+    /// Twist run over `GF(2^320)` only ([`TransparentProver::run_320`]), so a book that has one
+    /// proves there; the others run at either field, the field rows as equations of `E`
+    /// ([`field_over`]).
     fn prove_transparent<E: SemField, P: TransparentProver<E>>(
         &self,
         sp: &mut P,
@@ -5486,7 +5486,8 @@ impl SemVmProgram {
         let regions = sp.run_co("regions", &regions_co, rng, t)?;
         let mut fields = Vec::new();
         for co in self.field_cos(layout, shape)? {
-            fields.push(sp.run_320("field", &co, rng, t)?);
+            let co = field_over::<E>(co).map_err(|e| SemVmError::Prove(format!("field: {e}")))?;
+            fields.push(sp.run_co("field", &co, rng, t)?);
         }
         let arena_link = match self.build_link(LinkKind::Arena, layout, &entry, shape)?.filter(|_| !skip_check("arena")) {
             Some(co) => Some(sp.run_co("arena_link", &co.over::<E>(), rng, t)?),
@@ -5524,7 +5525,7 @@ impl SemVmProgram {
             companions.push(sp.run_co("companion", &self.companion_co(layout, &c)?, rng, t)?);
         }
         let aligned = match self.aligned_co(layout, shape)? {
-            Some(co) if !skip_check("aligned") => Some(sp.run_320("aligned_link", &co, rng, t)?),
+            Some(co) if !skip_check("aligned") => Some(sp.run_co("aligned_link", &co.over::<E>(), rng, t)?),
             _ => None,
         };
         let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
@@ -5567,14 +5568,19 @@ impl SemVmProgram {
     ) -> Result<(), SemVmError> {
         let entry = self.entry_system(false);
         let regions_co = self.build_ragged_regions_co(layout, shape, &entry, false)?.over::<E>();
-        let field_cos = self.field_cos(layout, shape)?;
+        let field_cos = self
+            .field_cos(layout, shape)?
+            .into_iter()
+            .map(field_over::<E>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|reason| SemVmError::Rejected { coprocessor: "field".into(), reason })?;
         let arena_link = self.build_link(LinkKind::Arena, layout, &entry, shape)?.filter(|_| !skip_check("arena")).map(PointerLinkCo::over::<E>);
         let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?.map(PointerLinkCo::over::<E>);
         let exec_cos: Vec<PointerLinkCo<E>> = self.exec_links(layout, &entry, shape)?.into_iter().map(PointerLinkCo::over::<E>).collect();
         let adjacent_co = self.adjacent_co(layout, shape)?.map(AdjacentLinkCo::over::<E>);
         let perm_co = self.perm_co(layout, shape)?.filter(|_| !skip_check("perm")).map(KeccakInPlaceCo::over::<E>);
         let companions = self.companions(&shape.region_lane_vars);
-        let aligned_co = self.aligned_co(layout, shape)?.filter(|_| !skip_check("aligned"));
+        let aligned_co = self.aligned_co(layout, shape)?.filter(|_| !skip_check("aligned")).map(AlignedLinkCo::over::<E>);
         let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
         let channel_cos = self.channel_cos(layout, shape)?;
         let twist_cos = self.twist_cos(layout, shape)?;
@@ -5598,7 +5604,7 @@ impl SemVmProgram {
         sv.run_co("regions", &regions_co, &inner.regions, t)?;
         crate::transparent_child::run_shape("ragged_word_and", || regions_co.transparent_shape(layout));
         for (co, p) in field_cos.iter().zip(&inner.fields) {
-            sv.run_320("field", co, p, t)?;
+            sv.run_co("field", co, p, t)?;
             crate::transparent_child::run_shape("field", || co.transparent_shape(layout));
         }
         if let (Some(co), Some(p)) = (&arena_link, &inner.arena_link) {
@@ -5636,7 +5642,7 @@ impl SemVmProgram {
             crate::transparent_child::run_shape("sponge", || Some(co.transparent_shape(layout)));
         }
         if let (Some(co), Some(p)) = (&aligned_co, &inner.aligned) {
-            sv.run_320("aligned_link", co, p, t)?;
+            sv.run_co("aligned_link", co, p, t)?;
             crate::transparent_child::run_shape("aligned_link", || co.transparent_shape(layout));
         }
         sv.run_co("wiring", &wiring_co.explicit().over::<E>(), &inner.wiring, t)?;
@@ -7345,11 +7351,27 @@ impl LinkHostSpec {
 
 /// A challenge field a transparent `BinPcs` proof runs over ([`SemBinPcsPolicy::over`]):
 /// `GF(2^320)`, and `GF(2^192)` for a book whose coprocessors all run there.
+///
+/// The field rows of a book are equations of the proof's field. An execution computes them in
+/// `GF(2^320)`; a proof over `GF(2^192)` says that `A * B + C = 0` holds there of each slot's limbs
+/// `c_0 .. c_4` read as `sum c_l Y^l` with `Y^3 = Y + 1` ([`dsig_slab::binext_mul::limbs_in`]). The two
+/// agree on products of values of degree below three in `Y`, which is what a book proved over
+/// `GF(2^192)` multiplies.
 pub trait SemField: GkrField + MulField {}
 impl SemField for BinExt {}
 impl SemField for BinExt192 {}
 
 const ONLY_320: &str = "this coprocessor runs over GF(2^320) only";
+
+/// A region's field rows over the challenge field `E`, or why they have no meaning there.
+fn field_over<E: ChallengeField>(co: SimdBinExtMulCo<'_>) -> Result<SimdBinExtMulCo<'_, E>, String> {
+    co.over::<E>().map_err(|e| match e {
+        BinExtMulError::Field => {
+            "a field system with a Frobenius term or a coefficient outside GF(2^64) runs over GF(2^320) only".into()
+        }
+        e => format!("{e:?}"),
+    })
+}
 
 /// A transparent opening's prover (`BinPcs` or OuterLab71) as [`SemVmProgram::prove_transparent`]
 /// uses it, over the challenge field `E`.
@@ -7903,7 +7925,7 @@ pub struct SemTransparentInner<E: ChallengeField = BinExt> {
     /// The entry's rows (region 0) and every active region's rows in one batch ([`RaggedSimdWordAndCo`]).
     pub regions: RaggedSimdWordAndProof<E>,
     /// The field rows of each active region with a field system, in region order ([`SimdBinExtMulCo`]).
-    pub fields: Vec<SimdBinExtMulProof>,
+    pub fields: Vec<SimdBinExtMulProof<E>>,
     /// The arena lookups of every arena port ([`PointerLinkCo`]).
     pub arena_link: Option<PointerLinkProof<E>>,
     pub keccak: Option<SpongeProof<E>>,
@@ -7920,7 +7942,7 @@ pub struct SemTransparentInner<E: ChallengeField = BinExt> {
     /// The companion tables of the aligned sponge ports, in region and port order.
     pub companions: Vec<SpongeProof<E>>,
     /// Every aligned port against its companion ([`AlignedLinkCo`]).
-    pub aligned: Option<AlignedLinkProof>,
+    pub aligned: Option<AlignedLinkProof<E>>,
     pub wiring: WiringProof<E>,
     /// Optional zero-column linear capability multiset channels ([`ChannelCo`]).
     pub channels: Vec<ChannelProof>,
@@ -8054,7 +8076,7 @@ impl<E: ChallengeField> SemTransparentInner<E> {
         for _ in 0..n {
             let (fb, rem) = read_blob(rest)?;
             rest = rem;
-            fields.push(SimdBinExtMulProof::from_bytes(fb)?);
+            fields.push(SimdBinExtMulProof::<E>::decode(fb)?);
         }
         let (ab, rem) = read_opt_blob(rest)?;
         rest = rem;
@@ -8095,7 +8117,7 @@ impl<E: ChallengeField> SemTransparentInner<E> {
         }
         let (alb, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let aligned = decode_opt(alb, AlignedLinkProof::from_bytes)?;
+        let aligned = decode_opt(alb, AlignedLinkProof::<E>::decode)?;
         let (wb, mut rem) = read_blob(rest)?;
         let wiring = WiringProof::<E>::decode(wb)?;
         let (channels, twists) = if rem.is_empty() {
