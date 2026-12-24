@@ -10,8 +10,8 @@ Each is a `Component` of `PanZk.Zkvm.Rights`, and its own statement of being fun
 its terms.
 
 * `Ladder.ladder_honors`: a ladder of offers (`DarkLadder`). An owner's position is one claim. What the owner sees of it is
-  its own lots and how many are sold, and its terms are that the lots stay its lots: it can be given up at any time for the
-  unsold lots and the prices of the sold ones. `Backed` is the invariant. Anybody trades and anybody lets time pass; an owner
+  its own lots and how many are sold. Its terms are that the lots stay its lots, while how many are sold goes up and down
+  as anybody trades: it can be given up at any time for the unsold lots and the prices of the sold ones. `Backed` is the invariant. Anybody trades and anybody lets time pass; an owner
   alone taps out. `Ladder.lots_kept`: whatever others do, an owner's lots are the lots it placed. `Ladder.tap_out_paid`:
   after anything, an owner that taps out is paid its payout.
 * `Dated.dated_honors`: claims that are due on dates against cash in hand (`Coordination.Reserve`, a book without credits).
@@ -20,8 +20,8 @@ its terms.
   first and however the claims were divided. A credit that is to come is not in the invariant: until it has come it is a
   claim on somebody else, and a desk that counts it is funded only if it holds that claim.
 * `Series.issuer_honors`: one series of claims that are assets, due at `T`, sold one for one and redeemed one for one. The
-  issuer names no holder: a claim is handed in by whoever has it. Passing it on, dividing it and hiding it are the
-  ledger's, as for any asset. `Series.claim_is_paid`.
+  issuer names no holder and knows only how many claims are out: a claim is handed in by whoever has it, and who that is,
+  how it came by it and how it is divided are the ledger's, as for any asset, and no statement here. `Series.claim_is_paid`.
 -/
 
 namespace Coordination.Rights
@@ -172,13 +172,13 @@ theorem ladder_honors : Honors ladder fun s => Backed s.1 where
   drifts := by
     intro s t x k _ m _ ot
     cases m with
-    | wait u later => exact ⟨rfl, sold_le k _ _⟩
-    | trade j ok => exact ⟨rfl, sold_le k _ _⟩
+    | wait u later => exact .inr ⟨rfl, sold_le k _ _⟩
+    | trade j ok => exact .inr ⟨rfl, sold_le k _ _⟩
     | exit i active =>
       obtain ⟨h', p⟩ := ot
       have act := (own_pos p).2
       have ne : k ≠ i := fun e => act (e ▸ cannot_exit_again s.1 i)
-      exact ⟨owned_remove s.1.book ne, sold_le k _ _⟩
+      exact .inr ⟨owned_remove s.1.book ne, sold_le k _ _⟩
   stays _ _ _ _ _ := rfl
   consent := by
     intro s t x h k _ m lt
@@ -243,10 +243,14 @@ theorem lots_kept {s w : State} {i : Nat} (h : Backed s.1) (r : Others ladder i 
 its sold ones. -/
 theorem tap_out_paid {s w : State} (h : Backed s.1) (r : Reach ladder s w) (i : Nat) (active : owned i w.1.book ≠ []) :
     ∃ x u, Move w x u ∧ x.who = some i ∧ x.to = some i ∧
-      ∀ a, x.out a = if a then (payout i w.1.book w.1.k).2 else (payout i w.1.book w.1.k).1 := by
+      (∀ a, x.out a = if a then (payout i w.1.book w.1.k).2 else (payout i w.1.book w.1.k).1) ∧ (∀ a, x.put a = 0) ∧
+      ladder.has u i i = 0 := by
   have has : 1 ≤ ladder.has w i i := Nat.le_of_eq (own_one active).symm
-  obtain ⟨x, u, wu, who, to, out, _, _⟩ := ladder_honors.paid h r i i 1 rfl Nat.one_pos has
-  exact ⟨x, u, wu, who, to, fun a => by rw [out a, Nat.one_mul]; exact exit_is_payout i w.1.book w.1.k a⟩
+  obtain ⟨x, u, wu, who, to, out, put, hk, _⟩ :=
+    ladder_honors.collects i i 1 (Honors.reach ladder_honors h r) rfl Nat.one_pos has
+  have one : ladder.has w i i = 1 := own_one active
+  exact ⟨x, u, wu, who, to, fun a => by rw [out a, Nat.one_mul]; exact exit_is_payout i w.1.book w.1.k a,
+    fun a => by rw [put a]; rfl, by omega⟩
 
 end Ladder
 
@@ -431,7 +435,8 @@ theorem dated_honors (b : Book) (cash : Nat) : Honors (desk cash) (Sound b cash)
       omega
     | give g g' d n pos has => rfl
   drifts := by
-    intro s t x k _ m _ _ was
+    intro s t x k _ m _ _
+    refine .inr fun was => ?_
     cases m with
     | wait u later =>
       have w : k ≤ s.t := of_decide_eq_true was
@@ -498,11 +503,13 @@ theorem sound_start (b : Book) {cash : Nat} (t : Nat) (h : required b ≤ cash) 
     Sound b cash ⟨t, b.claims, 0⟩ :=
   ⟨Tender.start t, h, none⟩
 
-/-- **From its date on a holder is paid all it has**, by steps that need nobody else, whoever was paid first. -/
-theorem due_is_paid {b : Book} {cash : Nat} {s : Desk} (h : Sound b cash s) (who d : Nat) (pos : 0 < out who d s.xs)
-    (u : Nat) (due : d ≤ u) (later : s.t ≤ u) :
+/-- **From its date on a holder is paid all it has**, by steps that need nobody else, after any payments and gifts of
+anybody. -/
+theorem due_is_paid {b : Book} {cash : Nat} {s₀ s : Desk} (h₀ : Sound b cash s₀) (before : Reach (desk cash) s₀ s)
+    (who d : Nat) (pos : 0 < out who d s.xs) (u : Nat) (due : d ≤ u) (later : s.t ≤ u) :
     ∃ t x v, Reach (desk cash) s t ∧ t.t = u ∧ Move t x v ∧ x.who = some who ∧ x.to = some who ∧
       x.out () = out who d s.xs ∧ out who d v.xs = 0 := by
+  have h : Sound b cash s := Honors.reach (dated_honors b cash) h₀ before
   obtain ⟨t, x, v, p, r, nt, _, hp, tv, w, to, paid, gone, _⟩ := (dated_honors b cash).due_paid h who d pos u due later
   have nt' : t.t = u := nt
   have c : (if decide (d ≤ t.t) = true then some (fun _ : Unit => 1) else none) = some p := hp
@@ -578,7 +585,8 @@ theorem issuer_honors (T cap : Nat) : Honors (issuer T cap) (Sound cap) where
     | issue n room => cases a <;> simp only [issuer, Bool.false_eq_true, ite_false, ite_true] <;> omega
     | redeem n due has => cases a <;> simp only [issuer, Bool.false_eq_true, ite_false, ite_true] <;> omega
   drifts := by
-    intro s t x k _ m _ _ was
+    intro s t x k _ m _ _
+    refine .inr fun was => ?_
     cases m with
     | wait u later =>
       have w : T ≤ s.t := of_decide_eq_true was

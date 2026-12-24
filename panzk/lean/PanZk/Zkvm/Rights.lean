@@ -14,7 +14,8 @@ A step has an `Act`: the holder that makes it, if a holder does; the holder it p
 in. `Honors c inv` says that the component keeps its terms against everybody, by an invariant `inv` of its states:
 
 * `keeps`, `clock`, `balance`: a step keeps the invariant, does not turn time back, and moves exactly what its act says;
-* `drifts`, `stays`: a step changes the view of a kind that is out only as its terms let it, and shuts no kind that is open;
+* `drifts`, `stays`: a step leaves the view of a kind that is out as it is or changes it as its terms let it, and shuts no
+  kind that is open;
 * `consent`: what a holder has of a kind falls by the holder's own step alone, which hands in what the terms ask, or, where
   the terms let anybody pay it out, by a step that pays that holder no less than the terms say, for one kind;
 * `collects`: where a unit can be given up, the step by which a holder gives up any number it has is there, pays that holder
@@ -122,7 +123,7 @@ structure Honors (c : Component S A K H) (inv : S → Prop) : Prop where
   clock : ∀ {s t : S} {x : Act H A}, inv s → c.step s x t → c.now s ≤ c.now t
   balance : ∀ {s t : S} {x : Act H A}, inv s → c.step s x t → ∀ a, c.held t a + x.out a = c.held s a + x.put a
   drifts : ∀ {s t : S} {x : Act H A} (k : K), inv s → c.step s x t → c.Out s k → c.Out t k →
-    (c.terms k).drift (c.view k s) (c.view k t)
+    c.view k t = c.view k s ∨ (c.terms k).drift (c.view k s) (c.view k t)
   stays : ∀ {s t : S} {x : Act H A} (k : K), inv s → c.step s x t → c.Open s k → c.Out t k → c.Open t k
   consent : ∀ {s t : S} {x : Act H A} (h : H) (k : K), inv s → c.step s x t → c.has t h k < c.has s h k →
     (x.who = some h ∧ ∀ a, (c.has s h k - c.has t h k) * (c.terms k).hand a ≤ x.put a) ∨
@@ -163,6 +164,12 @@ theorem Others.reach {c : Component S A K H} {h : H} {s t : S} (r : Others c h s
 
 variable {c : Component S A K H} {inv : S → Prop}
 
+theorem Honors.drift1 (h : Honors c inv) {s t : S} {x : Act H A} (k : K) (i : inv s) (st : c.step s x t)
+    (os : c.Out s k) (ot : c.Out t k) : (c.terms k).Drifts (c.view k s) (c.view k t) := by
+  rcases h.drifts k i st os ot with e | d
+  · rw [e]; exact .refl
+  · exact .tail .refl d
+
 theorem Honors.reach (h : Honors c inv) {s t : S} (i : inv s) (r : Reach c s t) : inv t := by
   induction r with
   | refl => exact i
@@ -190,7 +197,7 @@ theorem Honors.kept (h : Honors c inv) (quiet : ∀ k v, (c.terms k).pushed v = 
   | @tail t u x r st other ih =>
     have le := h.untouched quiet i (Others.tail r st other) k
     have out : ∀ w, c.has s who k ≤ c.has w who k → c.Out w k := fun w l => ⟨who, Nat.lt_of_lt_of_le pos l⟩
-    exact ⟨le, .tail ih.2 (h.drifts k (h.reach i r.reach) st (out t ih.1) (out u le))⟩
+    exact ⟨le, ih.2.trans (h.drift1 k (h.reach i r.reach) st (out t ih.1) (out u le))⟩
 
 /-- **After any steps of anybody, a holder is paid in full for a claim that can be given up.** -/
 theorem Honors.paid (h : Honors c inv) {s t : S} (i : inv s) (r : Reach c s t) (who : H) (k : K) {p : A → Nat} (n : Nat)
@@ -223,7 +230,7 @@ theorem Honors.idle_drifts (h : Honors c inv) {s t : S} (i : inv s) (r : Idle c 
     obtain ⟨w, pos⟩ := out
     have ot : c.Out t k := ⟨w, by rw [r.same.2 w k]; exact pos⟩
     have ou : c.Out u k := ⟨w, by rw [has w k, r.same.2 w k]; exact pos⟩
-    exact .tail ih (h.drifts k (h.reach i r.reach) st ot ou)
+    exact ih.trans (h.drift1 k (h.reach i r.reach) st ot ou)
 
 /-- **From the due slot on, a holder is paid for all it has of a kind, by steps that need nobody else**: anybody's step that
 lets time come to `u`, steps that anybody makes for nothing, and the holder's own. What it is paid is what its terms give
@@ -236,7 +243,7 @@ theorem Honors.due_paid (h : Honors c inv) {s : S} (i : inv s) (who : H) (k : K)
   obtain ⟨x₁, t₁, st₁, _, now₁, has₁⟩ := h.ticks u i later
   have i₁ := h.keeps i st₁
   have out₁ : c.Out t₁ k := ⟨who, by rw [has₁]; exact pos⟩
-  have d₁ : (c.terms k).Drifts (c.view k s) (c.view k t₁) := .tail .refl (h.drifts k i st₁ ⟨who, pos⟩ out₁)
+  have d₁ : (c.terms k).Drifts (c.view k s) (c.view k t₁) := h.drift1 k i st₁ ⟨who, pos⟩ out₁
   obtain ⟨t, idle, op⟩ := h.opens k i₁ (by rw [now₁]; exact due) out₁
   have r : Reach c s t := (Reach.tail .refl st₁).trans idle.reach
   have ht : c.has t who k = c.has s who k := (idle.same.2 who k).trans (has₁ who k)

@@ -10,7 +10,7 @@ component's state and its port has no less than the component holds (`Stands`). 
 step of the component is read from every proof under it, and every step has a proof.
 
 * `leg_stands`: a leg that the ledger takes is a step of the component at the ledger's slot, moving what the step moves, a
-  holder's only where the holder asked for that act in that transaction; and the account stands for the component after it.
+  holder's only where the holder asked for that step in that transaction; and the account stands for the component after it.
   Otherwise the proof was read as a step from another state with the same commitment. So what `Honors` says of every step
   is so of every leg, whoever sends it.
 * `step_is_taken`: the ledger takes every step of the component, and refuses none for what the account holds.
@@ -107,24 +107,25 @@ structure Stands (c : Component S Asset K H) (com : S → Digest) (v : VkAccount
   port : ∀ a, (c.held s a : Int) ≤ net v.port a
 
 /-- **The key is the component's.** From a proof under it a step of the component is read, between the two commitments, at
-the ledger's slot, which moves what the leg moves, and which a holder makes only where the holder asked for that very act
+the ledger's slot, which moves what the leg moves, and which a holder makes only where the holder asked for that very step
 in that transaction (`says`). And every such step has a proof (`proves`): nobody is kept from a step of the component for
-want of one. `asked h tx x` is the holder's word: its signature on the act, or, for a claim that is an asset, nothing, since
-the ledger takes the asset from an account only by that account's own word. -/
+want of one. `asked h tx s x t` is the holder's word for the step from `s` to `t`: its signature on what the step does, or,
+for a claim that is an asset, nothing, since the ledger takes the asset from an account only by that account's own word. -/
 structure KeyOf (be : Backend P) (vk : Digest) (c : Component S Asset K H) (com : S → Digest)
-    (asked : H → Digest → Act H Asset → Prop) where
+    (asked : H → Digest → S → Act H Asset → S → Prop) where
   read : LegStatement → P → S × Act H Asset × S
   says : ∀ (st : LegStatement) (proof : P), be.leg vk st proof = true →
     com (read st proof).1 = st.before ∧ com (read st proof).2.2 = st.after ∧
       c.step (read st proof).1 (read st proof).2.1 (read st proof).2.2 ∧ c.now (read st proof).2.2 = st.slot ∧
-      (∀ h, (read st proof).2.1.who = some h → asked h st.tx (read st proof).2.1) ∧
+      (∀ h, (read st proof).2.1.who = some h →
+        asked h st.tx (read st proof).1 (read st proof).2.1 (read st proof).2.2) ∧
       ∀ a, DeltaVec.net st.deltas a = ((read st proof).2.1.put a : Int) - (read st proof).2.1.out a
   proves : ∀ (s : S) (x : Act H Asset) (t : S) (tx : Digest) (key : Key) (nonce : Nat), c.step s x t →
-    (∀ h, x.who = some h → asked h tx x) →
+    (∀ h, x.who = some h → asked h tx s x t) →
     ∃ ds proof, (∀ a, DeltaVec.net ds a = (x.put a : Int) - x.out a) ∧
       be.leg vk ⟨tx, key, nonce, c.now t, com s, com t, ds⟩ proof = true
 
-variable {be : Backend P} {c : Component S Asset K H} {com : S → Digest} {asked : H → Digest → Act H Asset → Prop} {inv : S → Prop}
+variable {be : Backend P} {c : Component S Asset K H} {com : S → Digest} {asked : H → Digest → S → Act H Asset → S → Prop} {inv : S → Prop}
 
 /-- **A leg that the ledger takes is a step of the component**, at the ledger's slot, a holder's only where the holder asked
 for it, and it moves what the step moves; and the account stands for the component after it as before. Or the proof was
@@ -133,7 +134,7 @@ theorem leg_stands {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : Hono
     (st : Stands c com v s) {tx : Digest} {slot : Nat} {l l' : Ledger} {g : Leg P}
     (at_ : get g.key l = some (.vk v)) (h : leg be tx slot l g = some l') :
     ((key.read (v.states tx slot g) g.proof).1 ≠ s ∧ com (key.read (v.states tx slot g) g.proof).1 = com s) ∨
-      ∃ x t, c.step s x t ∧ c.now t = slot ∧ (∀ who, x.who = some who → asked who tx x) ∧ inv t ∧
+      ∃ x t, c.step s x t ∧ c.now t = slot ∧ (∀ who, x.who = some who → asked who tx s x t) ∧ inv t ∧
         (∀ a, DeltaVec.net g.deltas a = (x.put a : Int) - x.out a) ∧
         get g.key l' = some (.vk (v.after g)) ∧ Stands c com (v.after g) t := by
   obtain ⟨w, e, ok, _, rfl⟩ := leg_some h
@@ -141,7 +142,7 @@ theorem leg_stands {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : Hono
   cases e
   obtain ⟨cs, ct, step, time, sig, mv⟩ := key.says (v.states tx slot g) g.proof ok
   by_cases q : (key.read (v.states tx slot g) g.proof).1 = s
-  · rw [q] at step
+  · rw [q] at step sig
     refine .inr ⟨_, _, step, time, sig, hon.keeps i step, mv, by rw [get_put]; simp, ct.symm, tidy_adjust _ st.tidy,
       fun a => ?_⟩
     show (c.held _ a : Int) ≤ net (adjust v.port (ofDeltas g.deltas)) a
@@ -154,7 +155,7 @@ theorem leg_stands {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : Hono
 /-- **The ledger takes every step of the component**, in the slot that is the component's time after it: there is a leg for
 it, and the account stands for the component after it. The ledger refuses none for what the account holds. -/
 theorem step_is_taken {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : Honors c inv) {s t : S} {x : Act H Asset}
-    (i : inv s) (st : Stands c com v s) (step : c.step s x t) {tx : Digest} (sig : ∀ who, x.who = some who → asked who tx x)
+    (i : inv s) (st : Stands c com v s) (step : c.step s x t) {tx : Digest} (sig : ∀ who, x.who = some who → asked who tx s x t)
     {l : Ledger} {k : Key} (at_ : get k l = some (.vk v)) :
     ∃ g : Leg P, g.key = k ∧ leg be tx (c.now t) l g = some (put k (.vk (v.after g)) l) ∧ inv t ∧
       Stands c com (v.after g) t ∧ ∀ a, DeltaVec.net g.deltas a = (x.put a : Int) - x.out a := by
@@ -193,8 +194,8 @@ sent before. -/
 theorem claim_is_taken {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : Honors c inv) {s : S} (i : inv s)
     (st : Stands c com v s) (who : H) (j : K) {p : Asset → Nat} (n : Nat) (can : (c.terms j).exit (c.view j s) = some p)
     (pos : 0 < n) (has : n ≤ c.has s who j) {tx : Digest}
-    (sig : ∀ x : Act H Asset, x.who = some who → x.to = some who → (∀ a, x.out a = n * p a) →
-      (∀ a, x.put a = n * (c.terms j).hand a) → asked who tx x)
+    (sig : ∀ (x : Act H Asset) (t : S), c.step s x t → x.who = some who → x.to = some who → (∀ a, x.out a = n * p a) →
+      (∀ a, x.put a = n * (c.terms j).hand a) → c.has t who j + n = c.has s who j → asked who tx s x t)
     {l : Ledger} {k : Key} (at_ : get k l = some (.vk v)) :
     ∃ (g : Leg P) (t : S), g.key = k ∧ leg be tx (c.now s) l g = some (put k (.vk (v.after g)) l) ∧ inv t ∧
       Stands c com (v.after g) t ∧ c.has t who j + n = c.has s who j ∧
@@ -202,7 +203,7 @@ theorem claim_is_taken {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : 
   obtain ⟨x, t, step, w, to, out, put_, hk, _, now, _⟩ := hon.collects who j n i can pos has
   obtain ⟨g, gk, taken, it, stands, mv⟩ :=
     step_is_taken key hon i st step (tx := tx)
-      (fun who' w' => by rw [w] at w'; cases w'; exact sig x w to out put_) at_
+      (fun who' w' => by rw [w] at w'; cases w'; exact sig x t step w to out put_ hk) at_
   rw [now] at taken
   exact ⟨g, t, gk, taken, it, stands, hk, fun a => by rw [mv a, out a, put_ a]⟩
 
