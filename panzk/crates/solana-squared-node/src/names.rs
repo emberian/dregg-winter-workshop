@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What the committee keeps beside the ledger, with its root in the state of one account: a directory of handles with sealed payment links beside it, and the
-//! studio's collection of generative pieces ([`panzk_zkvm::solana_squared::collection`]).
+//! What the committee keeps beside the ledger, with its root in the state of one account: a directory of handles with sealed payment links beside it, the
+//! studio's collection of generative pieces ([`panzk_zkvm::solana_squared::collection`]), and the doors that take a credential ([`crate::doors`]).
 //!
 //! **Where the root is.** The directory ([`oblivious_naming`]) is no part of the ledger's program. Its root, with the chain of the letters and the studio's state, is the commitment of
 //! an account ([`commitment`]), so whoever checks an account under a batch's header ([`light_verify`](panzk_zkvm::solana_squared::step::settle::light_verify))
@@ -30,6 +30,7 @@ use panzk_zkvm::solana_squared::collection::{Book as Studio, CollectionKey, Give
 use panzk_zkvm::solana_squared::step::{Auth, Batch, KEY_DEPTH, Keys, Ledger, Moves, Root, StepLeg, Transaction, tx_of, wide};
 use panzk_zkvm::solana_squared::step::claims::key_of;
 
+use crate::doors::{DoorAct, Doors, DoorsEnv};
 use crate::wire::{BinReader, BinWriter};
 
 /// Slots of the ledger that an entry of the forced queue may wait. Nothing on this ledger puts one there yet: no action does, and no entry of L1's queue carries a registration.
@@ -168,15 +169,15 @@ pub fn studio_of(inst: &Root) -> [u8; 50] {
     kept::studio(wide(inst)[..32].try_into().expect("32 bytes"))
 }
 
-/// What the account's state is.
-pub fn commitment(names: &Names, studio: &Studio) -> Root {
-    key_of(&ledger::state(&names.digest(), &studio.state().commitment()))
+/// What the account's state is. `doors` is [`crate::doors::Doors::digest`].
+pub fn commitment(names: &Names, studio: &Studio, doors: &[u8; 32]) -> Root {
+    key_of(&ledger::state(&names.digest(), &studio.state().commitment(), doors))
 }
 
-/// Whether the ledger's account has the state of these; a ledger without that account goes with a directory and a studio nobody has touched.
-pub fn held_by(names: &Names, of: &Studio, inst: &Root, l: &Ledger) -> bool {
+/// Whether the ledger's account has the state of these; a ledger without that account goes with a directory and a studio nobody has touched, and `closed`, the doors where nobody came.
+pub fn held_by(names: &Names, of: &Studio, doors: &[u8; 32], closed: &[u8; 32], inst: &Root, l: &Ledger) -> bool {
     let at = current(l).and_then(|(_, k)| Some(l.get(&k)?.as_vk()?.commitment)).filter(|c| *c != wide(&FRESH));
-    at.unwrap_or_else(|| Names::new(inst).map_or([0; 50], |n| wide(&commitment(&n, &studio())))) == wide(&commitment(names, of))
+    at.unwrap_or_else(|| Names::new(inst).map_or([0; 50], |n| wide(&commitment(&n, &studio(), closed)))) == wide(&commitment(names, of, doors))
 }
 
 /// What a batch does to what is kept.
@@ -188,15 +189,18 @@ pub struct Book {
     moved: bool,
     /// The pieces minted and moved, without their proofs.
     pieces: Vec<Vec<u8>>,
+    /// What changed at the doors, and how many acts did it.
+    doors: Vec<crate::doors::Entry>,
+    acts: usize,
 }
 
 impl Book {
     pub fn is_empty(&self) -> bool {
-        !self.moved && self.letters.is_empty() && self.pieces.is_empty()
+        !self.moved && self.letters.is_empty() && self.pieces.is_empty() && self.doors.is_empty()
     }
 
     fn room(&self) -> Result<(), String> {
-        if self.entries.len() + self.letters.len() < MOST { Ok(()) } else { Err("this batch has all the names and letters it can: send it for the next".into()) }
+        if self.entries.len() + self.letters.len() + self.acts < MOST { Ok(()) } else { Err("this batch has all the names, letters and claims it can: send it for the next".into()) }
     }
 
     /// Register or change a name.
@@ -221,6 +225,24 @@ impl Book {
         let l = Arc::make_mut(names).post(envelope);
         self.letters.push(l);
         Ok(self.letters.last().expect("it was pushed").number)
+    }
+
+    /// Do what somebody asks for at a door: what they are told.
+    pub fn door(&mut self, doors: &mut Arc<Doors>, env: &DoorsEnv, a: &DoorAct) -> Result<serde_json::Value, String> {
+        self.room()?;
+        let mut next = Doors::clone(doors);
+        let (e, told) = next.act(env, a)?;
+        *doors = Arc::new(next);
+        self.doors.push(e);
+        self.acts += 1;
+        Ok(told)
+    }
+
+    /// Notes came to the shielded account at the places from `from` on.
+    pub fn notes(&mut self, doors: &mut Arc<Doors>, env: &DoorsEnv, from: u64, made: &[[u8; 32]], clean: bool) {
+        if env.pool.is_some() {
+            self.doors.extend(Arc::make_mut(doors).notes(env, from, made, clean));
+        }
     }
 
     /// Mint a piece or move one ([`Given::to_bytes`]): its number.
@@ -256,7 +278,7 @@ impl Book {
     }
 
     /// Close the directory's epoch where a name changed, and leave its root in the ledger. The batch is number `seq`, in the ledger's slot.
-    pub fn seal(&self, names: &mut Arc<Names>, studio: &Studio, batch: &mut Batch, seq: u64) -> Result<(), String> {
+    pub fn seal(&self, names: &mut Arc<Names>, studio: &Studio, doors: &[u8; 32], batch: &mut Batch, seq: u64) -> Result<(), String> {
         if self.is_empty() {
             return Ok(());
         }
@@ -266,7 +288,7 @@ impl Book {
         if self.moved {
             n.dir.finalize_epoch(slot).map_err(|e| format!("the directory: {e:?}"))?;
         }
-        let state = commitment(n, studio);
+        let state = commitment(n, studio, doors);
         let (mut g, mut key) = current(batch.ledger()).ok_or("the directory's accounts are used up")?;
         let nonce = |b: &Batch, k: &Root| b.ledger().get(k).and_then(|a| a.as_vk()).map(|v| v.nonce);
         if nonce(batch, &key) == Some(UPDATES - 1) {
@@ -298,6 +320,8 @@ impl Book {
         self.letters.iter().for_each(|l| w.fixed::<ENVELOPE_BYTES>(l.envelope[..].try_into().expect("an envelope")));
         w.u32(self.pieces.len() as u32);
         self.pieces.iter().for_each(|p| w.bytes(p));
+        w.u32(self.doors.len() as u32);
+        self.doors.iter().for_each(|e| w.bytes(&e.to_bytes()));
         let mut b = w.finish();
         b.resize((b.len() + 16).next_multiple_of(32) - 16, 0);
         let words = b.len() as u64 / 8;
@@ -326,6 +350,8 @@ pub struct Published {
     pub letters: Vec<Vec<u8>>,
     /// [`Given::body`] of each piece minted or moved.
     pub pieces: Vec<Vec<u8>>,
+    /// What changed at the doors, in order.
+    pub doors: Vec<crate::doors::Entry>,
 }
 
 /// It, from the data after a batch's tape, where `accounts` words of accounts follow it. `None` where there is some that does not read.
@@ -341,7 +367,8 @@ pub fn published_in(data: &[u8], accounts: usize) -> Option<Published> {
     let entries = (0..r.u32()?).map(|_| SealedDirectoryEntry::from_bytes(&r.fixed::<SEALED_ENTRY_WIRE_BYTES>()?).ok()).collect::<Option<_>>()?;
     let letters = (0..r.u32()?).map(|_| Some(r.fixed::<ENVELOPE_BYTES>()?.to_vec())).collect::<Option<_>>()?;
     let pieces = (0..r.u32()?).map(|_| r.vec(MOST_PIECE)).collect::<Option<_>>()?;
-    Some(Published { entries, letters, pieces })
+    let doors = (0..r.u32()?).map(|_| crate::doors::Entry::from_bytes(r.slice(crate::doors::MOST_ENTRY)?)).collect::<Option<_>>()?;
+    Some(Published { entries, letters, pieces, doors })
 }
 
 #[cfg(test)]

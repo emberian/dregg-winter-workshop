@@ -908,6 +908,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
         MempoolAction::ShieldedSwap {
             sell: false, amount: offer.amount, least: 1, owner_hex: hex::encode(offer.owner), salt_in_hex: hex::encode(offer.salt_in), salt_out_hex: hex::encode(offer.salt_out), until,
             spend_wire_hex: hex::encode(x.spend.to_bytes()), payout: blank.clone(), change: None,
+            admission_hex: None,
         }
     }).collect();
     let was = state.pool.unwrap();
@@ -925,7 +926,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
         notes.scope(), exit_binding(&notes.scope(), &key_of(&to), gone - fee, fee), &left, notes.find(&left.note.commitment()).unwrap(), &tree,
         exit_notes(&left, gone, (left.note.owner_root, [0x70; 24])).unwrap(), gone,
     ).unwrap().prove_for(env.profile(), [9; 32], true).unwrap();
-    let exit = MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: gone - fee, fee, spend_wire_hex: hex::encode(spend.to_bytes()), change: None };
+    let exit = MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: gone - fee, fee, spend_wire_hex: hex::encode(spend.to_bytes()), change: None, admission_hex: None };
     // A note is spent once, whatever else is asked for it.
     let a = batch(&mut env, &mut state, vec![exit]);
     l.execute_action(&L1Action::ClaimExit { header: a.header, exits: a.exits.clone(), index: 0 }).unwrap();

@@ -7,8 +7,8 @@ import PanZk.Pool.CoReceiptFillSlabEmit
 The holder of a credential proves, against public roots, all of the following. Every hash is one
 block of `TurboSHAKE256`.
 
-* **The credential is the issuer's.** `vcAttrLeaf` commits to the schema, the issuer's epoch and key
-  digest, six attributes and a blinding factor; it is a leaf of the issuer's 4-ary tree of depth
+* **The credential is the issuer's.** `vcHeldLeaf` commits to the schema, the issuer's epoch and key
+  digest, six attributes and `vcHold` of a blinding factor, which is all of it that the issuer is given; it is a leaf of the issuer's 4-ary tree of depth
   `dCred` with root `cred_root`.
 * **Some attributes.** Attribute `i` is public when bit `i` of `disclose_mask` is set; otherwise its
   public word is `0`. Attribute `0` lies in `[range_lo, range_hi]` as a natural number.
@@ -78,9 +78,17 @@ def defaultRegDepth : Nat := 5
 /-- Default hidden `CapFold` hop capacity (`0..2` hops, zero hop-count leakage). -/
 def defaultCapHops : Nat := 2
 
+/-- `"DRGVC/HOLD/v1"` (`13` bytes): `13 + 3 * 8 = 37 B ≤ 135 B` (1 block). -/
+def vcHoldTag : List UInt8 :=
+  [0x44, 0x52, 0x47, 0x56, 0x43, 0x2F, 0x48, 0x4F, 0x4C, 0x44, 0x2F, 0x76, 0x31]
+
+/-- `"VCHL1"` (`5` bytes): `5 + 16 * 8 = 133 B ≤ 135 B` (1 block). -/
+def vcHeldTag : List UInt8 :=
+  [0x56, 0x43, 0x48, 0x4C, 0x31]
+
 /-- Total 1-block `Keccak-p[1600,12]` slots in `uniformBlindVcCircuit dCred dReg hops`. -/
 def keccakSlotCount (dCred dReg hops : Nat) : Nat :=
-  4 + dCred + hops * (2 + dReg)
+  5 + dCred + hops * (2 + dReg)
 
 /-- Decoded 14-word capability record. -/
 structure CapRecVal where
@@ -120,6 +128,18 @@ def vcAttrLeaf (schemaId issuerEpoch : BitVec 64)
     (issuerPkDigest attrs holderBlind : List (BitVec 64)) : List (BitVec 64) :=
   hash32Lo vcAttrTag ([schemaId, issuerEpoch] ++ issuerPkDigest ++ attrs ++ holderBlind)
 
+/-- What a holder gives an issuer of the blinding factor (`37 B`). -/
+def vcHold (holderBlind : List (BitVec 64)) : List (BitVec 64) :=
+  hash32Lo vcHoldTag holderBlind
+
+/-- The leaf of a credential whose issuer has `vcHold` of its blinding factor and not that (`133 B`). -/
+def vcHeldLeaf (schemaId issuerEpoch : BitVec 64)
+    (issuerPkDigest attrs holderBlind : List (BitVec 64)) : List (BitVec 64) :=
+  hash32Lo vcHeldTag ([schemaId, issuerEpoch] ++ issuerPkDigest ++ attrs ++ vcHold holderBlind)
+
+theorem vcHold_length (holderBlind : List (BitVec 64)) : (vcHold holderBlind).length = 4 := by
+  simp [vcHold, hash32Lo]
+
 /-- 1-block `TurboSHAKE256` scope-bound pseudonym/nullifier (`78 B`). -/
 def vcScopeNullifier (schemaId : BitVec 64)
     (holderBlind scope : List (BitVec 64)) : List (BitVec 64) :=
@@ -151,6 +171,20 @@ theorem vcAttrLeaf_msg_bytes (schemaId issuerEpoch : BitVec 64)
     (hpk : issuerPkDigest.length = 4) (ha : attrs.length = 6) (hb : holderBlind.length = 3) :
     vcAttrTag.length + 8 * ([schemaId, issuerEpoch] ++ issuerPkDigest ++ attrs ++ holderBlind).length = 133 := by
   have htag : vcAttrTag.length = 13 := rfl
+  simp only [List.length_append, List.length_cons, List.length_nil]
+  omega
+
+theorem vcHold_msg_bytes (holderBlind : List (BitVec 64)) (hb : holderBlind.length = 3) :
+    vcHoldTag.length + 8 * holderBlind.length = 37 := by
+  have htag : vcHoldTag.length = 13 := rfl
+  omega
+
+theorem vcHeldLeaf_msg_bytes (schemaId issuerEpoch : BitVec 64)
+    (issuerPkDigest attrs holderBlind : List (BitVec 64))
+    (hpk : issuerPkDigest.length = 4) (ha : attrs.length = 6) :
+    vcHeldTag.length + 8 * ([schemaId, issuerEpoch] ++ issuerPkDigest ++ attrs ++ vcHold holderBlind).length = 133 := by
+  have htag : vcHeldTag.length = 5 := rfl
+  have hh := vcHold_length holderBlind
   simp only [List.length_append, List.length_cons, List.length_nil]
   omega
 
@@ -420,7 +454,7 @@ structure ValidUniformBlindVc (dCred dReg hops : Nat)
   hbusSalt    : busSalt.length = 4
   hcredBound  : credLeafIdx.toNat < 4 ^ dCred
   hcredMember : QuadMemberAt dCred credRoot
-    (vcAttrLeaf schemaId issuerEpoch issuerPkDigest attrs holderBlind) credLeafIdx.toNat
+    (vcHeldLeaf schemaId issuerEpoch issuerPkDigest attrs holderBlind) credLeafIdx.toNat
   hdisclose   : ∀ i : Nat, (hi : i < 6) →
     disclosedAttrs.getD i 0#64 =
       if discloseMask.getLsbD i then attrs.getD i 0#64 else 0#64
@@ -438,7 +472,7 @@ structure ValidUniformBlindVc (dCred dReg hops : Nat)
   hleafOps    : leafCap.ops = effOps
   hbusOn      : hasBusLink = true →
     busPortCommit = vcBusCommit busSchema
-      (vcAttrLeaf schemaId issuerEpoch issuerPkDigest attrs holderBlind)
+      (vcHeldLeaf schemaId issuerEpoch issuerPkDigest attrs holderBlind)
       leafHolder effBudget effOps busSalt
   hbusOff     : hasBusLink = false → busPortCommit = List.replicate 4 0#64
 
@@ -1197,13 +1231,15 @@ def allocUniformBlindVcPub : SlabM UniformBlindVcPubWires := do
 `keccakBase` (`keccakSlotCount dCred dReg hops` slots). -/
 def uniformBlindVcBody (dCred dReg hops keccakBase : Nat) (pub : UniformBlindVcPubWires) :
     SlabM UniformBlindVcPubWires := do
-  -- 1. 1-block TurboSHAKE256 blinded attribute leaf (slot 0) + cred Merkle (slots 1 ..< 1 + dCred):
+  -- 1. What the issuer has of the blinding factor (the last slot), 1-block TurboSHAKE256 leaf (slot 0) + cred Merkle (slots 1 ..< 1 + dCred):
   let attrs       ← allocPrivVec 6
   let holderBlind ← allocPrivVec 3
   let credLeafIdx ← allocPrivWord
-  let attrLeaf ← absorbIntoSlotW (keccakBase + 0 * 325) vcAttrTag
+  let hold ← absorbIntoSlotW (keccakBase + (4 + dCred + hops * (2 + dReg)) * 325) vcHoldTag
+    holderBlind poolDomain
+  let attrLeaf ← absorbIntoSlotW (keccakBase + 0 * 325) vcHeldTag
     (WVec.ofSingle pub.schemaId ++w WVec.ofSingle pub.issuerEpoch ++w
-      pub.issuerPkDigest ++w attrs ++w holderBlind) poolDomain
+      pub.issuerPkDigest ++w attrs ++w hold) poolDomain
   assertShiftRightZeroW credLeafIdx (2 * dCred)
   let calcCredRoot ← foldRangeM dCred attrLeaf
     (fun t cur => quadMerkleStepSlotW (keccakBase + (1 + t) * 325) credLeafIdx t cur)
@@ -1348,10 +1384,12 @@ theorem uniformBlindVcBody_soundAt (w : Nat → BitVec 64)
   refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 6) s) fun attrs s1 E1 _ => ?_
   refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 3) s1) fun holderBlind s2 E2 _ => ?_
   refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s2) fun credLeafIdx s3 E3 _ => ?_
-  refine SlabSoundAt.bind (SlabSound.at (absorbIntoSlotW_sound w _ vcAttrTag
+  refine SlabSoundAt.bind (SlabSound.at (absorbIntoSlotW_sound w _ vcHoldTag holderBlind poolDomain
+    (hbank (4 + dCred + hops * (2 + dReg)) (by unfold keccakSlotCount; omega))) s3) fun hold s3' E3' hHold => ?_
+  refine SlabSoundAt.bind (SlabSound.at (absorbIntoSlotW_sound w _ vcHeldTag
     (WVec.ofSingle pub.schemaId ++w WVec.ofSingle pub.issuerEpoch ++w
-      pub.issuerPkDigest ++w attrs ++w holderBlind) poolDomain
-    (hbank 0 (by unfold keccakSlotCount; omega))) s3) fun attrLeaf s4 E4 hAttrLeaf => ?_
+      pub.issuerPkDigest ++w attrs ++w hold) poolDomain
+    (hbank 0 (by unfold keccakSlotCount; omega))) s3') fun attrLeaf s4 E4 hAttrLeaf => ?_
   refine SlabSoundAt.bind (SlabSound.at
     (assertShiftRightZeroW_sound w credLeafIdx (2 * dCred) hdCred) s4) fun _ s5 E5 hCredLt => ?_
   refine SlabSoundAt.bind (SlabSound.at (quadMerkleClimbSlotW_sound w keccakBase
@@ -1387,6 +1425,7 @@ theorem uniformBlindVcBody_soundAt (w : Nat → BitVec 64)
   have m1 := (allocPrivVec_run w E1).2
   have m2 := (allocPrivVec_run w E2).2
   have m3 := (allocPrivWord_run E3).2
+  have n3' := (absorbIntoSlotW_adv _ _ _ _).of_run E3'
   have n4' := (absorbIntoSlotW_adv _ _ _ _).of_run E4
   have n5' := (emitRow_adv _).of_run E5
   have n6' := (foldRangeM_adv dCred attrLeaf _ fun t cur =>
@@ -1494,11 +1533,14 @@ theorem uniformBlindVcBody_soundAt (w : Nat → BitVec 64)
   apply (assertGatedEqVec_sound w hasBusMask pub.busPortCommit busCalc).step; intro _ hBusOn
   apply (assertZeroWhenMaskZeroVec_sound w hasBusMask pub.busPortCommit).step; intro _ hBusOff
   apply SlabSound.pure
+  have hHoldEq : hold.vals w = vcHold (holderBlind.vals w) := by
+    rw [hHold, turboShake1Block32_eq_hash32Lo]
+    rfl
   have hLeafEq : attrLeaf.vals w =
-      vcAttrLeaf (pub.schemaId.val w) (pub.issuerEpoch.val w)
+      vcHeldLeaf (pub.schemaId.val w) (pub.issuerEpoch.val w)
         (pub.issuerPkDigest.vals w) (attrs.vals w) (holderBlind.vals w) := by
     rw [hAttrLeaf, turboShake1Block32_eq_hash32Lo]
-    simp [vcAttrLeaf, List.append_assoc]
+    simp [vcHeldLeaf, hHoldEq, List.append_assoc]
   have hCred4 : (credLeafIdx.val w).toNat < 4 ^ dCred := by
     rw [four_pow_eq_two_pow]; exact hCredLt
   have hCredIdxEq : (credLeafIdx.val w).toNat = pathIdx psCred 0 := by
@@ -1509,7 +1551,7 @@ theorem uniformBlindVcBody_soundAt (w : Nat → BitVec 64)
     simp [vcScopeNullifier]
   have hBusCalcEq : busCalc.vals w =
       vcBusCommit (busSchema.val w)
-        (vcAttrLeaf (pub.schemaId.val w) (pub.issuerEpoch.val w)
+        (vcHeldLeaf (pub.schemaId.val w) (pub.issuerEpoch.val w)
           (pub.issuerPkDigest.vals w) (attrs.vals w) (holderBlind.vals w))
         (pub.leafHolder.vals w) (pub.effBudget.val w) (pub.effOps.val w) (busSalt.vals w) := by
     rw [hBusCalc, turboShake1Block32_eq_hash32Lo]
@@ -1758,7 +1800,7 @@ theorem uniformBlindVcCircuit_sound
       VcChainAt w (47 + 325 * keccakSlotCount dCred dReg hops) dCred dReg hops
         (RegResolved dReg regLeaves) ∧
       PanZk.Pool.Pool5Spend.SlotResolved dCred credLeaves
-        (vcAttrLeaf schemaId issuerEpoch issuerPkDigest v.attrs v.holderBlind)
+        (vcHeldLeaf schemaId issuerEpoch issuerPkDigest v.attrs v.holderBlind)
         v.credLeafIdx.toNat ∧
       CapReaches (RegResolved dReg regLeaves) v.activeHops v.rootCap v.leafCap := by
   have hCredLen : (pool5Root dCred credLeaves).length = 4 :=
@@ -1889,8 +1931,8 @@ theorem tooth_range_impossible_unsat
 /-! ## 7. Production Compact `SLBC` v2 Emission (`(dCred = 5, dReg = 5, hops = 2)`) -/
 
 /-- Default production `UniformBlindVC` + `CapFold` circuit (`1,024` creds × `1,024` grants × `0..2` hops,
-`7,943` words, `8,012` AND rows: `1,112` flat and one `UniformRowBlock` of
-`keccakSlotCount 5 5 2 = 23` `Keccak-p[1600,12]` slots of `300` rows). -/
+`8,268` words, `8,337` AND rows: `1,137` flat and one `UniformRowBlock` of
+`keccakSlotCount 5 5 2 = 24` `Keccak-p[1600,12]` slots of `300` rows). -/
 def uniformBlindVcProdCircuit : SlabCircuit :=
   uniformBlindVcCircuit defaultCredDepth defaultRegDepth defaultCapHops
 
@@ -1909,6 +1951,8 @@ end PanZk.Authmesh.UniformBlindVc
 
 #assert_std_axioms
   PanZk.Authmesh.UniformBlindVc.vcAttrLeaf_msg_bytes
+  PanZk.Authmesh.UniformBlindVc.vcHold_msg_bytes
+  PanZk.Authmesh.UniformBlindVc.vcHeldLeaf_msg_bytes
   PanZk.Authmesh.UniformBlindVc.vcScopeNullifier_msg_bytes
   PanZk.Authmesh.UniformBlindVc.vcCapDigest_msg_bytes
   PanZk.Authmesh.UniformBlindVc.vcRegLeaf_msg_bytes

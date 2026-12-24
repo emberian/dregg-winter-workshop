@@ -94,8 +94,8 @@ enum Call {
     Mint { kind: u8, secret: Drawn, shown: bool, to: String, at: At, random: String, gpu: bool },
     /// Check such a blob as a member of the committee does.
     Check { at: At },
-    /// Take the studio: the blob, `names` being the names' part of the state `state` of the account `account`.
-    Studio { names: String, account: String, state: String },
+    /// Take the studio: the blob, `names` and `doors` being the names' and the doors' parts of the state `state` of the account `account`.
+    Studio { names: String, doors: String, account: String, state: String },
     /// The picture of piece `number`, for whoever has the key it is encrypted under, or without one where it was shown.
     Picture { number: u64, content_key: Option<String> },
     /// Check that the blob, a mint, is that of piece `number`.
@@ -257,13 +257,13 @@ impl Desk {
                 };
                 checked.map(|()| (Value::Null, vec![])).map_err(|e| format!("The proof does not check: {e}."))
             }
-            Call::Studio { names, account, state } => {
+            Call::Studio { names, doors, account, state } => {
                 let lies = "The node's studio is not the ledger's.";
                 let b = Book::from_bytes(blob).ok_or(lies)?;
                 if b.key != studio() {
                     return Err("The network's studio has other programs than this page. The page and the network were not made from one build.".into());
                 }
-                let of = kept::state(&bytes("the names' state", &names)?, &b.state().commitment());
+                let of = kept::state(&bytes("the names' state", &names)?, &b.state().commitment(), &bytes("the doors' state", &doors)?);
                 if !kept::ACCOUNTS.contains(&bytes("the account", &account)?) || bytes::<32>("the state", &state)? != of {
                     return Err(lies.into());
                 }
@@ -426,13 +426,13 @@ mod tests {
         // The page asks for the seed in hex and the module gives none of it back.
         assert!(!mint.windows(32).any(|w| w == [9; 32]) && !told.to_string().contains(&hex::encode([9; 32])));
 
-        let (account, names) = (kept::studio(&[5; 32]), [6; 32]);
+        let (account, names, doors) = (kept::studio(&[5; 32]), [6; 32], [8; 32]);
         let mut book = Book::new(studio());
         let leg = book.place(Given::from_bytes(&mint).unwrap()).unwrap();
         book.take(&account, &[0; 50], &leg, collection::level(0).unwrap()).unwrap();
-        let state = |b: &Book| hex::encode(kept::state(&names, &b.state().commitment()));
-        let show = |b: &Book| json!({ "studio": { "names": hex::encode(names), "account": hex::encode(kept::ACCOUNTS[0]), "state": state(b) } });
-        assert!(d.call(json!({ "studio": { "names": hex::encode(names), "account": hex::encode([7; 32]), "state": state(&book) } }).to_string().as_bytes(), &book.to_bytes()).is_err());
+        let state = |b: &Book| hex::encode(kept::state(&names, &b.state().commitment(), &doors));
+        let show = |b: &Book| json!({ "studio": { "names": hex::encode(names), "doors": hex::encode(doors), "account": hex::encode(kept::ACCOUNTS[0]), "state": state(b) } });
+        assert!(d.call(json!({ "studio": { "names": hex::encode(names), "doors": hex::encode(doors), "account": hex::encode([7; 32]), "state": state(&book) } }).to_string().as_bytes(), &book.to_bytes()).is_err());
         assert!(d.call(show(&Book::new(studio())).to_string().as_bytes(), &book.to_bytes()).is_err());
         let all = ask(&mut d, show(&book), &book.to_bytes()).0;
         assert_eq!((all.as_array().unwrap().len(), &all[0]["process"]), (1, &told["process"]));

@@ -75,7 +75,7 @@ export class Pieces {
         if (!opening) throw new Error("The node does not open the studio's account.");
         const state = core.call<{ commitment: string | null }>({ verifyAccount: { anchor: n.anchor, account: { address: at.key_hex, opening, held: null } } }, unhex(a.package_hex)).commitment?.slice(0, 64) ?? "";
         if (this.#whole?.state === state) return this.#whole.all;
-        const bytes = await node.octets("/studio/whole"), request = { studio: { names: at.names_hex, account: at.key_hex, state } };
+        const bytes = await node.octets("/studio/whole"), request = { studio: { names: at.names_hex, doors: at.doors_hex, account: at.key_hex, state } };
         const all = (await this.run.ask<Piece[]>({ request, blob: bytes })).ok;
         this.#whole = { state, bytes, request, all };
         return all;

@@ -1899,6 +1899,8 @@ pub enum MempoolAction {
     Name { tx_hex: String },
     /// Leave a sealed payment link for the holder of a payment address (`oblivious_naming::mail`).
     NameLetter { envelope_hex: String },
+    /// Something at a door that takes a credential: a claim, a vote, or the issuer's word.
+    Door { act: crate::doors::DoorAct },
     /// Mint a generative piece in the ledger's studio, or hand one on: `collection::Given::to_bytes`.
     Piece { given_hex: String },
     /// Request devnet faucet notes to a diversified ML-KEM payment address (`Cipherclerk`).
@@ -1930,6 +1932,9 @@ pub enum MempoolAction {
         spend_wire_hex: String,
         payout: ShieldedRecordWire,
         change: Option<ShieldedRecordWire>,
+        /// What a gated pool asks for ([`crate::doors`]): `credentials::Admission::to_bytes`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission_hex: Option<String>,
     },
     /// Submit a `ShieldedAmm` exit to L1 (`Cipherclerk` `/exit`).
     ShieldedExit {
@@ -1938,12 +1943,18 @@ pub enum MempoolAction {
         fee: u64,
         spend_wire_hex: String,
         change: Option<ShieldedRecordWire>,
+        /// With it the change is clean before a gated pool.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission_hex: Option<String>,
     },
     /// Spend a shielded note into others of the account: `kept` and `change` are their records. It takes back an intent of the note.
     ShieldedRenew {
         spend_wire_hex: String,
         kept: Option<ShieldedRecordWire>,
         change: Option<ShieldedRecordWire>,
+        /// With it both are clean before a gated pool.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission_hex: Option<String>,
     },
     /// Settle a `PrivateL3` confidential sBPF v3 child ledger batch into its parent account.
     PrivateL3Settle {
@@ -2518,6 +2529,9 @@ pub enum RpcRequest {
     GetLetters { from: u64 },
     /// `GET /studio`: the studio's commitment, with the account whose state it is in. With `whole`, its pieces too.
     GetStudio { whole: bool },
+    /// `GET /credentials`: what the doors of this ledger ask ([`crate::doors`]); null where it has none. Or the issuer's list, the association sets, whom the faucet owes for a tag,
+    /// or what the issuer goes on from.
+    GetDoors { what: DoorsQuery },
     /// What the identity of an account asks of a verifier, and whether the certificate shows it. Changes nothing. With no address the identity is a wallet's.
     /// `over` has the programs of an improvement on the verifier in force ([`agile::translation_bytes`]) and their certificate.
     JudgeVerifier {
@@ -2538,6 +2552,17 @@ pub enum RpcRequest {
     ReportPreconf { instance_hex: String, slot: u64, seq: u64, digest_hex: String, signature_hex: String },
     /// Peer protocol message tunnelled over `POST /peer`.
     PeerMessage { from: PeerId, msg: WireMsg },
+}
+
+/// What of the doors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoorsQuery {
+    All,
+    Tree,
+    Sets,
+    Claim { tag_hex: String },
+    Issued,
 }
 
 /// Deterministic RPC reply produced by `NodeCore`.

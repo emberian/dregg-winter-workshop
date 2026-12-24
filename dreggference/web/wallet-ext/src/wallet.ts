@@ -429,10 +429,10 @@ export class Wallet {
   }
 
   /** Have the pinned network's demonstration issuer enroll `attrs`, under a blinding factor that is made here, and keep the credential. The issuer is told the attributes: it
-   *  is who vouches for them. */
+   *  is who vouches for them. Of the blinding factor it gets a hash, so it knows no tag of the credential. */
   async enroll(attrs: readonly string[]): Promise<Standing> {
     const node = await this.#node(), { issuer, schema } = await node.credentials(), blind = hex(crypto.getRandomValues(new Uint8Array(24)));
-    const { slot } = await node.enroll({ attrs: [...attrs], blind }), credential: Credential = { issuer, schema, attrs: [...attrs], blind, slot };
+    const { slot } = await node.enroll({ attrs: [...attrs], hold: this.core.call<string>({ hold: { blind } }) }), credential: Credential = { issuer, schema, attrs: [...attrs], blind, slot };
     // Kept before anything else can fail: nobody makes the blinding factor again.
     await this.#write(async () => this.#keep([credential, ...await this.credentials()]));
     return this.core.call<Standing>({ standing: { credential, tree: treeOf(await node.issuerList()) } });

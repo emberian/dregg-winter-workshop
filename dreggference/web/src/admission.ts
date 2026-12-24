@@ -13,7 +13,8 @@ export function partsOf(admission: string): { shown: { mask: bigint; attributes:
   const hash = (name: string, what: string) => { const from = r.at, h = r.hex(32); add(name, what, from, h); return h; };
   const number = (name: string, what: string) => { const from = r.at, n = r.u64(); add(name, what, from, String(n)); return n; };
   const blob = (name: string, what: string) => { const from = r.at; r.take(r.u32()); add(name, what, from); };
-  if (text(r, 5) !== "SQAD1") throw new Error("Not an admission.");
+  if (text(r, 5) !== "SQAD2") throw new Error("Not an admission.");
+  if (r.u8() !== 0) throw new Error("This one shows a credential of another kind than the network's own issuer gives.");
   r.u32();
   if (text(r, 4) !== "UVP1") throw new Error("Not a presentation of a credential.");
   r.u8();

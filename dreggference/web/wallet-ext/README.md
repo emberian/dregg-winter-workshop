@@ -119,7 +119,7 @@ from `pqtr-sched`.
   a minute, and so did the first `verifyZodaLight`, which opens no window. In a page the prover has a worker.
 * A disclosure of innocence says that the wallet holds a note of the clean set which is not in the bad set. It does not say whether the note has been
   spent since. A disclosure that opens a note whole is signed by the wallet's ML-DSA key, which is the same for every reader; one that does not has no key.
-* The issuer knows every attribute and blinding factor it enrolled, so it can tell which credential a tag is of. A venue cannot.
+* The issuer knows every attribute it enrolled, and gets a hash of the blinding factor. Neither it nor a venue can tell which credential a tag is of.
 * The wallet shows the newest credential it has of the issuer that a venue names. It does not choose between two.
 * `verifyZodaLight` shows who signed a header, and that whoever made the batch had data under it. The places it looks at follow from the header, so it does not show that anybody else can get the data. That the batch was right is the committee's word.
 * A page that embeds the wallet shares memory with the open keys. So the wallet there has no dialogs of its own: what the user pressed in the page is the

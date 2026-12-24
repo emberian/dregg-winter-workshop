@@ -12,7 +12,7 @@ use super::Digest;
 use super::shielded_note::{Hash, Job};
 use crate::bushel_host::digest50;
 use crate::tab::{PqSignature, PqVerifierKey};
-use crate::uniform_blind_vc::{IssuerRootAttestation, QuadAuthStep, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, issuer_pk_digest, vc_attr_leaf, vc_scope_nullifier};
+use crate::uniform_blind_vc::{IssuerRootAttestation, QuadAuthStep, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, issuer_pk_digest, vc_held_leaf, vc_hold, vc_scope_nullifier};
 use crate::wire::{WireError, WireReader, WireWriter};
 
 pub(super) fn short(d: &Digest) -> Hash {
@@ -94,7 +94,7 @@ impl Credential {
     }
 
     pub fn leaf(&self) -> Hash {
-        vc_attr_leaf(self.schema_id, self.attestation.issuer_epoch, &issuer_pk_digest(&self.attestation.issuer_vk), &self.attrs, &self.blind)
+        vc_held_leaf(self.schema_id, self.attestation.issuer_epoch, &issuer_pk_digest(&self.attestation.issuer_vk), &self.attrs, &vc_hold(&self.blind))
     }
 }
 

@@ -64,7 +64,7 @@ impl Stranger {
         let v = ask("GET", &format!("{}/names", n.gateway), None).unwrap();
         let key = key_of(&unhex(&v["key_hex"]).try_into().unwrap());
         let state = n.shown(&key).account.as_vk().unwrap().commitment;
-        let root = json!({ "root": { "root": v["root_hex"], "lettersChain": v["letters_chain_hex"], "letters": v["letters"], "studio": v["studio_hex"], "account": v["key_hex"],
+        let root = json!({ "root": { "root": v["root_hex"], "lettersChain": v["letters_chain_hex"], "letters": v["letters"], "studio": v["studio_hex"], "doors": v["doors_hex"], "account": v["key_hex"],
             "state": hex::encode(&state[..32]), "instance": hex_of(&n.inst) } });
         self.call(root.clone(), &[]).unwrap();
         // Another account's state is not taken, nor another root for this one.

@@ -38,7 +38,7 @@ fn seen(n: &Net) -> Book {
     let v = ask("GET", &format!("{}/studio", n.gateway), None).unwrap();
     let book = Book::from_bytes(&octets(&format!("{}/studio/whole", n.gateway))).unwrap();
     let key = key_of(&unhex(&v["key_hex"]).try_into().unwrap());
-    let of = oblivious_naming::ledger::state(&unhex(&v["names_hex"]).try_into().unwrap(), &book.state().commitment());
+    let of = oblivious_naming::ledger::state(&unhex(&v["names_hex"]).try_into().unwrap(), &book.state().commitment(), &unhex(&v["doors_hex"]).try_into().unwrap());
     assert_eq!(n.shown(&key).account.as_vk().unwrap().commitment[..32], of);
     book
 }

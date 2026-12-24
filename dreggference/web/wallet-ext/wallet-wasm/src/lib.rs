@@ -196,6 +196,8 @@ choice! {
         Letters { letters: Vec<naming::Letter> },
         /// The generative pieces among `pieces` that this wallet holds.
         Pieces { pieces: Vec<pieces::Seen> },
+        /// What an issuer is given of a blinding factor that this device made. It takes no wallet.
+        Hold { blind: Hex<24> },
         /// How a credential stands in its issuer's list.
         Standing { credential: credentials::Credential, tree: credentials::Tree },
         /// What a passkey of the site `rp` is asked with ([`open_prf`]). It takes no wallet.
@@ -266,6 +268,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Pay { address, note, random } => out(notes::pay(&address.0, &note, &random.0)?),
         Call::Letters { letters } => with_keys(|k| out(naming::open(k, &letters))),
         Call::Pieces { pieces } => with_keys(|k| out(pieces::held(k.notes(), &pieces))),
+        Call::Hold { blind } => out(Hex(credentials::Credential::hold(&blind.0))),
         Call::Standing { credential, tree } => out(credential.standing(&tree)?),
         Call::PrfSalt { rp } => out(Hex(keys::prf_salt(&rp))),
         Call::Directory => with_keys(|k| out(k.directory()?)),

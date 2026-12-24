@@ -49,7 +49,7 @@ export class Names {
     const opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
     if (!opening) throw new Error("The node does not open the directory's account.");
     const shown = core.call<{ commitment: string | null }>({ verifyAccount: { anchor: n.anchor, account: { address: at.key_hex, opening, held: null } } }, unhex(a.package_hex));
-    const { root } = m.call<{ root: string }>({ root: { root: at.root_hex, lettersChain: at.letters_chain_hex, letters: at.letters, studio: at.studio_hex, account: at.key_hex, state: shown.commitment?.slice(0, 64) ?? "", instance: n.instance } }).ok;
+    const { root } = m.call<{ root: string }>({ root: { root: at.root_hex, lettersChain: at.letters_chain_hex, letters: at.letters, studio: at.studio_hex, doors: at.doors_hex, account: at.key_hex, state: shown.commitment?.slice(0, 64) ?? "", instance: n.instance } }).ok;
     return { root, at };
   }
 

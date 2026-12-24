@@ -28,7 +28,7 @@ use panzk_zkvm::uniform_blind_vc::{
     DEFAULT_EMERGENCY_REVOCATION_DEPTH, EmergencyRevocationTicket, EmergencyRevocationWheel,
     EraLeaseVerificationPolicy, IssuerEraHeartbeat, IssuerRootAttestation, QuadMerkleTree,
     UNIFORM_CRED_DEPTH, UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcWitness,
-    UniformBusLink, UniformCapRecord, UniformCapRegistry, issuer_pk_digest, vc_attr_leaf,
+    UniformBusLink, UniformCapRecord, UniformCapRegistry, issuer_pk_digest, vc_held_leaf, vc_hold,
 };
 use panzk_zkvm::tab::TabSigner;
 
@@ -217,7 +217,7 @@ fn uniform_blind_vc_positive_era_lease_and_wheel_evicted_emergency_revocation_e2
     let attrs = [25u64, 9001, 100, 777, 1337, 99];
     let holder_blind = [0xA1B2_C3D4_E5F6_0718u64, 0x1122_3344_5566_7788, 0xCAFE_BABE_DEAD_BEEF];
     let pk_dig = issuer_pk_digest(&issuer_vk);
-    let attr_leaf = vc_attr_leaf(schema_id, era, &pk_dig, &attrs, &holder_blind);
+    let attr_leaf = vc_held_leaf(schema_id, era, &pk_dig, &attrs, &vc_hold(&holder_blind));
 
     let mut cred_tree = QuadMerkleTree::new(UNIFORM_CRED_DEPTH);
     let cred_slot = 137usize;

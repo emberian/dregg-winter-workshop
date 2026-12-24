@@ -13,6 +13,7 @@ const IS: Record<keyof Runs, string> = {
   contracts: "A contract that takes improvements from strangers is checked by a network's committee.",
   names: "Names are in a directory that a network keeps, and this one keeps none yet.",
   studio: "Pieces are in a collection that a network keeps, and this one keeps none yet.",
+  credentials: "A network that takes credentials names their issuer in its first batch.",
   layers: "A network below another one settles in it as Solana² settles on Solana.",
 };
 
@@ -38,6 +39,7 @@ const DOES: Partial<Record<keyof Runs, string>> = {
   layers: "Send a program's account from Solana into a network inside a network, and bring it home.",
   contracts: "Offer a contract a cheaper circuit. If the proof holds, it switches over and pays you.",
   studio: "Draw a picture from a secret, and mint it with a proof that a public program drew it.",
+  credentials: "Show that you are old enough, once a day or once a poll, and nothing else about you.",
   names: "Take a name for your account, and look others up without telling the network whom.",
 };
 

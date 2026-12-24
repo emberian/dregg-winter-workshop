@@ -35,6 +35,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /studio/proof/<100 hex>` | yes | The mint of the piece with that process digest, with its proof, if it went through this node |
 | `GET /child/<number>` | yes | A ledger that settles in this one, with its whole state |
 | `GET /credentials`, `/credentials/tree`, `/credentials/sets` | yes | The [credentials](credentials.md) that the network's faucet, poll and gated pool take: issuer, eras and offers; every leaf of the issuer's tree, from which a holder makes its own path; the clean and the bad set of notes |
+| `GET /credentials/claim/<tag>` | no | Whom the faucet owes for a tag that claimed: `{window, to}` |
 | `GET /layers`, `/layers/trips/<id>`, `/layers/orders/<id>`, `/layers/swaps/<id>` | yes | What a network started with `--layers` shows between ledgers: its child ledger; and how far an account's trip, an order from Ethereum or a swap in two ledgers has come |
 | `GET /ready` | no | 200 or 503 with why |
 | `GET /metrics` | no | Prometheus |
@@ -98,8 +99,8 @@ One JSON object a message, by its `event`:
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
 | `POST /market`, `/markets/quote` | yes | [An act on the markets](trading.md), and what an order would come to now |
-| `POST /credentials/enroll` | yes | `{attrs, blind}`: the test issuer enrolls whoever asks. Answers `{slot, era}` |
-| `POST /credentials/claim`, `/credentials/vote` | yes | A credential's presentation at the faucet, once a day each, and at the poll, once |
+| `POST /credentials/enroll` | yes | `{attrs, hold}`: the test issuer enrolls whoever asks. `hold` is a hash of the holder's blinding factor (`uniform_blind_vc::vc_hold`). Answers `{slot, era}` when the ledger has them |
+| `POST /credentials/claim`, `/credentials/vote` | yes | A credential's presentation at the faucet, once a day each, and at the poll, once. Each is an action of the ledger, answered when its batch is certified. A claim whose payment failed is sent again for the same address |
 | `POST /layers/trips`, `/layers/orders`, `/layers/swaps` | yes | Begin one of what `/layers` shows. Answers with its `<id>` |
 | `POST /layers/trips/<id>/<step>` | yes | `down`, `count`, `touch`, `vanish` or `home` |
 | `POST /layers/orders/<id>/<step>`, `/layers/swaps/<id>/next` | yes | `fill` or `expire`; and the swap's next step |

@@ -533,7 +533,8 @@ impl Front {
                     p if p.starts_with("/layers/swaps") => What::Look,
                     "/names/ask" => What::Query,
                     KEY => What::Key,
-                    "/credentials/enroll" | "/credentials/claim" => What::Faucet,
+                    // An issuer for tests enrolls whoever asks, so that is what an address is let do a few times. A claim is a credential's, once a day from anywhere.
+                    "/credentials/enroll" => What::Faucet,
                     "/solana" => What::Solana,
                     p if p.starts_with("/pay/") => What::Solana,
                     "/faucet" => What::Faucet,

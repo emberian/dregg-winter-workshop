@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Solana² in a browser: an account that pays and is paid, SOL in from Solana and out to it, the ledger as this browser checks it, and what a developer needs.
 // A network with private notes has a page for them beside the public account's.
-import { For, Match, Show, Switch, createEffect, createResource, createSignal, lazy, on } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createSignal, lazy, on } from "solid-js";
 import { render } from "solid-js/web";
 import { type Chain, type Runs, createChain } from "./chain";
 import { count, short } from "./format";
@@ -33,10 +33,10 @@ const Docs = lazy(() => import("./views/docs"));
 
 const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Swap", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", playground: "Playground", gate: "Withdrawals that a model approves", optimize: "Contracts", credentials: "Credentials", node: "Node", keys: "Your wallet", take: "A payment for you", ask: "A request for SOL" };
 /** What a page needs its network to have. */
-const NEEDS: Partial<Record<string, keyof Runs>> = { cash: "notes", crossing: "notes", markets: "markets", agents: "agents", layers: "layers", optimize: "contracts", studio: "studio", names: "names" };
+const NEEDS: Partial<Record<string, keyof Runs>> = { cash: "notes", crossing: "notes", markets: "markets", agents: "agents", layers: "layers", optimize: "contracts", studio: "studio", names: "names", credentials: "credentials" };
 /** The pages of a network, and one that leads to what another network of this site has beside them. The money comes first: in accounts under one-time keys, in private notes, or in both. */
 const views = (chain: Chain): readonly string[] => {
-  const has = chain.runs(), s = chain.state(), all = [...(chain.network()?.oneTime === false ? [] : ["wallet"]), "cash", "crossing", "markets", "agents", "layers", "optimize", "studio", "names", "playground", "ledger", "build", "about", "docs"];
+  const has = chain.runs(), s = chain.state(), all = [...(chain.network()?.oneTime === false ? [] : ["wallet"]), "cash", "crossing", "markets", "agents", "layers", "optimize", "studio", "names", "credentials", "playground", "ledger", "build", "about", "docs"];
   return all.filter(v => {
     if (v === "playground") return beside(chain).length > 0;
     const need = NEEDS[v];
@@ -54,7 +54,7 @@ const FOR: Partial<Record<string, string>> = { crossing: "Between Solana and her
 const ICONS: Record<string, string> = { wallet: "M4 7h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a1 1 0 0 1-1-1V6a2 2 0 0 1 2-2h10M16 13h.01", cash: "M7 4v14M7 18l-3-3M7 18l3-3M17 20V6M17 6l-3 3M17 6l3 3", markets: "M5 20v-7M10 20V9M15 20v-5M20 20V5", crossing: "M4 9h15l-4-4M20 15H5l4 4", ledger: "M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.5 20 20", playground: "M9 4h6M10 4v6L5 19a1 1 0 0 0 1 1.5h12a1 1 0 0 0 1-1.5l-5-9V4", more: "M5 12h.01M12 12h.01M19 12h.01" };
 const Icon = (p: { of: string }) => <svg class="icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d={ICONS[p.of] ?? ICONS.more!} fill="none" stroke="currentColor" stroke-width={p.of === "more" ? 3 : 1.7} stroke-linecap="round" stroke-linejoin="round" /></svg>;
 /** The pages that another network of this site has and this one does not. */
-const beside = (chain: Chain) => ["cash", "markets", "agents", "layers", "optimize", "studio", "names"].filter(v => !chain.runs()[NEEDS[v]!] && chain.other(NEEDS[v]!));
+const beside = (chain: Chain) => ["cash", "markets", "agents", "layers", "optimize", "studio", "names", "credentials"].filter(v => !chain.runs()[NEEDS[v]!] && chain.other(NEEDS[v]!));
 // The site is one page, and what comes after # says which part of it. Whoever wrote the part as a path is taken there.
 if (!["/", "/index.html"].includes(location.pathname)) history.replaceState(null, "", "/#" + location.pathname);
 const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/"); return { view, at: rest.join("/") }; };
@@ -76,13 +76,11 @@ function App() {
   createEffect(on(() => chain.network()?.vault, v => { if (v) void session.resume(); }));
   // A page of the documentation has a title of its own.
   createEffect(() => { if (view() !== "docs") document.title = (nowhere() ? "No such page" : NAMES[view()]) + " - Solana²"; });
-  const pages = () => issues() ? [...views(chain), "credentials"] : views(chain), first = () => pages().filter(v => FIRST.includes(v)), rest = () => pages().filter(v => !FIRST.includes(v));
+  const pages = () => views(chain), first = () => pages().filter(v => FIRST.includes(v)), rest = () => pages().filter(v => !FIRST.includes(v));
   let more: HTMLDetailsElement | undefined;
   addEventListener("pointerdown", e => { if (more?.open && !more.contains(e.target as Node)) more.open = false; });
   addEventListener("keydown", e => { if (e.key === "Escape" && more?.open) { more.open = false; more.querySelector("summary")!.focus(); } });
   const open = doing(() => session.start("new"));
-  // Not every network has an issuer of credentials.
-  const [issues] = createResource(() => chain.runs().names && chain.network()?.vault, () => chain.node().credentials().then(() => true, () => false));
   const light = () => { const l = chain.state()?.batches; return l && l !== "0" ? "batch " + count(BigInt(l) - 1n) : "no batches yet"; };
   return <>
     <a class="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById("main")!.focus(); }}>Skip to content</a>

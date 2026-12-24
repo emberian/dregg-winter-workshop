@@ -281,7 +281,7 @@ fn a_shielded_note_pays_for_an_order_of_the_hall() {
     let (_, d) = t.open(e.market()).unwrap();
     let tx = tx_of(&basket::pay_in_salt(&wide(&e.hall), &[d], t.nonce()), &[], [pool.notes, e.hall].into_iter());
     let spend = n.state.notes.as_ref().unwrap().pay_out(&owned, d.amount + 5_000, &tx, [6; 24], n.member.profile(), [7; 32]).unwrap();
-    let note = Some(Box::new(NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: None }));
+    let note = Some(Box::new(NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: None, admission_hex: None }));
     let order = |lots: u64, fee: u64, owner: &User| MarketAct::Basket {
         note: note.clone(), signer_pubkey_hex: owner.hex(), batch: t.batch, limit: 75, lots, sell: false, basket: [0, 2], salt_hex: hex::encode(t.salt), fee, signature_hex: String::new(),
     };

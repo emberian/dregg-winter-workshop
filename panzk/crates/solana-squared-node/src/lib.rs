@@ -14,7 +14,7 @@
 //! * [`explorer`]: an index of a network's batches and of all that L1 has of them, for the web app's explorer;
 //! * [`child`]: ledgers that settle in this one;
 //! * [`layers`]: a process on which a visitor tries what goes on between ledgers;
-//! * [`credentials`]: a demo issuer, a faucet and a poll that take a credential once, and the door before a gated pool;
+//! * [`doors`]: what the ledger takes a credential for, once each: the faucet, a poll, and a gated pool; [`credentials`]: an issuer for tests;
 //! * [`bootstrap`]: a vault opened on a real cluster; [`journey`]: what a user does, checked on a network that runs.
 
 pub mod agent;
@@ -32,6 +32,7 @@ pub mod config;
 pub mod core;
 pub mod credentials;
 pub mod deploy;
+pub mod doors;
 pub mod durable;
 pub mod explorer;
 pub mod faucet;

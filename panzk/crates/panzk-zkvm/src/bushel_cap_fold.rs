@@ -501,7 +501,7 @@ mod tests {
         use crate::uniform_blind_vc::{
             IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UniformBlindVcCircuit,
             UniformBlindVcPresentation, UniformBlindVcWitness, UniformBusLink, UniformCapRecord,
-            UniformCapRegistry, issuer_pk_digest, vc_attr_leaf,
+            UniformCapRegistry, issuer_pk_digest, vc_held_leaf, vc_hold,
         };
         let mut signers: BTreeMap<PrincipalId, TabSigner> =
             [ADMIN, PAYER, MID, PAYEE].into_iter().map(|p| (uid(p), uniform_signer(p))).collect();
@@ -510,7 +510,7 @@ mod tests {
         let attrs = [25u64, 9001, 100, 777, 1337, 99];
         let holder_blind = [11u64, 22, 33];
         let pk_dig = issuer_pk_digest(&issuer.verifier_key());
-        let attr_leaf = vc_attr_leaf(42, 7, &pk_dig, &attrs, &holder_blind);
+        let attr_leaf = vc_held_leaf(42, 7, &pk_dig, &attrs, &vc_hold(&holder_blind));
         let mut cred_tree = QuadMerkleTree::new(UNIFORM_CRED_DEPTH);
         cred_tree.set_leaf(5, attr_leaf).unwrap();
         let att = IssuerRootAttestation::sign(&mut issuer, 7, cred_tree.root()).unwrap();

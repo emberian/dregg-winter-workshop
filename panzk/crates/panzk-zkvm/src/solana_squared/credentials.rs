@@ -27,10 +27,10 @@
 //! its blinding factor and the scope, the same from whatever address it comes; the book takes a tag once. Two scopes' tags of one
 //! credential are as two credentials' (Lean `unlinkable_across_scopes`).
 //!
-//! **Whom to trust for what.** The issuer decides who is enrolled, once each, and knows every credential's attributes and
-//! blinding factor: it can compute a credential's tags, which is how it revokes one within an era ([`Issuer::revoke`]). Venues
-//! and observers cannot. Whoever publishes the association sets decides which deposits are clean. The receiver's checks are these
-//! functions.
+//! **Whom to trust for what.** The issuer decides who is enrolled, once each, and knows every credential's attributes. It is given a hash of the
+//! blinding factor and never that ([`vc_hold`](crate::uniform_blind_vc::vc_hold)), so it cannot tell whose a tag is any more than a venue can (Lean
+//! `unlinkable_by_issuer`), and it revokes a credential by its place in the tree. An issuer of a standard credential wrote the salt that the tag is
+//! made of, and can. Whoever publishes the association sets decides which deposits are clean. The receiver's checks are these functions.
 //!
 //! `credentials/held.rs` is the holder's side in hashes and `credentials/proofs.rs` the proofs. The browser wallet includes both, so a
 //! visitor's own device makes them. This file is the issuer's side and the venue's.
@@ -41,11 +41,10 @@ use super::shielded_spend::Spend;
 use super::{Digest, shielded_note, shielded_spend};
 use crate::bushel_host::digest50;
 use crate::standard_vc::{self, Claim, Format, ITEMS, Num, Profile, Request};
-use crate::tab::{PqVerifierKey, TabSigner};
+use crate::tab::{PqSignature, PqVerifierKey, TabSigner};
 use crate::uniform_blind_vc::{
-    DEFAULT_EMERGENCY_REVOCATION_DEPTH, EmergencyRevocationTicket, EmergencyRevocationWheel, EraLeaseVerificationPolicy, IssuerEraHeartbeat,
-    IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcPresentation, issuer_pk_digest, vc_attr_leaf,
-    vc_scope_nullifier,
+    EmergencyRevocationWheel, EraLeaseVerificationPolicy, IssuerEraHeartbeat,
+    IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcPresentation, issuer_pk_digest, vc_held_leaf, vc_hold,
 };
 use shielded_note::Hash;
 
@@ -56,22 +55,19 @@ pub use proofs::*;
 
 // --- The issuer ---
 
-/// An issuer of credentials of one schema: whom it enrolled, its tree of the era, and what it revoked in it.
+/// An issuer of credentials of one schema: whom it enrolled, and its tree of the era.
 pub struct Issuer {
     signer: TabSigner,
     schema_id: u64,
     era: u64,
-    /// By slot. `None` once revoked.
-    people: Vec<Option<([u64; UNIFORM_VC_ATTRS], [u64; 3])>>,
+    /// By slot, the attributes and what the holder gave of the blinding factor. `None` once revoked.
+    people: Vec<Option<([u64; UNIFORM_VC_ATTRS], Hash)>>,
     tree: QuadMerkleTree,
-    wheel: EmergencyRevocationWheel,
 }
 
 impl Issuer {
     pub fn new(seed: [u8; 32], schema_id: u64, era: u64) -> Result<Self, String> {
-        let signer = TabSigner::mldsa44(seed);
-        let wheel = EmergencyRevocationWheel::new(&signer.verifier_key(), era, DEFAULT_EMERGENCY_REVOCATION_DEPTH).map_err(|e| format!("{e:?}"))?;
-        Ok(Issuer { signer, schema_id, era, people: Vec::new(), tree: QuadMerkleTree::new(UNIFORM_CRED_DEPTH), wheel })
+        Ok(Issuer { signer: TabSigner::mldsa44(seed), schema_id, era, people: Vec::new(), tree: QuadMerkleTree::new(UNIFORM_CRED_DEPTH) })
     }
 
     pub fn key(&self) -> PqVerifierKey {
@@ -87,65 +83,68 @@ impl Issuer {
         self.people.iter().flatten().count()
     }
 
-    pub fn wheel(&self) -> &EmergencyRevocationWheel {
-        &self.wheel
+    /// The leaves of the tree in their places. Whoever was revoked has a zero.
+    pub fn leaves(&self) -> Vec<Hash> {
+        self.people.iter().map(|p| p.as_ref().map_or([0; 32], |(attrs, hold)| self.leaf(attrs, hold))).collect()
     }
 
-    fn leaf(&self, attrs: &[u64; UNIFORM_VC_ATTRS], blind: &[u64; 3]) -> Hash {
-        vc_attr_leaf(self.schema_id, self.era, &issuer_pk_digest(&self.key()), attrs, blind)
+    fn leaf(&self, attrs: &[u64; UNIFORM_VC_ATTRS], hold: &Hash) -> Hash {
+        vc_held_leaf(self.schema_id, self.era, &issuer_pk_digest(&self.key()), attrs, hold)
     }
 
-    /// Enroll somebody with `attrs`, under the blinding factor they chose: the slot of their credential.
-    pub fn enroll(&mut self, attrs: [u64; UNIFORM_VC_ATTRS], blind: [u64; 3]) -> Result<u64, String> {
-        if self.people.iter().flatten().any(|p| p.1 == blind) {
+    /// Enroll somebody with `attrs`, who has given [`vc_hold`](crate::uniform_blind_vc::vc_hold) of the blinding factor they chose: the slot of their credential.
+    pub fn enroll(&mut self, attrs: [u64; UNIFORM_VC_ATTRS], hold: Hash) -> Result<u64, String> {
+        if self.people.iter().flatten().any(|p| p.1 == hold) {
             return Err("a blinding factor that is enrolled".into());
         }
         let slot = self.people.len();
-        self.tree.set_leaf(slot, self.leaf(&attrs, &blind)).map_err(|_| "the issuer's tree is full")?;
-        self.people.push(Some((attrs, blind)));
+        self.tree.set_leaf(slot, self.leaf(&attrs, &hold)).map_err(|_| "the issuer's tree is full")?;
+        self.people.push(Some((attrs, hold)));
         Ok(slot as u64)
     }
 
     /// The issuer's word for the tree as it is: a holder's presentation carries the first, a receiver takes the second.
     pub fn word(&mut self) -> Result<(IssuerRootAttestation, IssuerEraHeartbeat), String> {
-        let root = self.tree.root();
+        self.word_for(self.tree.root())
+    }
+
+    /// The same for the tree with this root.
+    pub fn word_for(&mut self, root: Hash) -> Result<(IssuerRootAttestation, IssuerEraHeartbeat), String> {
         let attestation = IssuerRootAttestation::sign(&mut self.signer, self.era, root).map_err(|e| format!("{e:?}"))?;
         let heartbeat = IssuerEraHeartbeat::issue(&mut self.signer, self.era, self.era, root, no_grants()).map_err(|e| format!("{e:?}"))?;
         Ok((attestation, heartbeat))
     }
 
-    /// The credential at `slot` as its holder keeps it now. `None` if it was revoked.
-    pub fn credential(&mut self, slot: u64) -> Result<Option<Credential>, String> {
-        let Some(Some((attrs, blind))) = self.people.get(slot as usize).copied() else { return Ok(None) };
+    /// The issuer's signature of `digest` under `domain`.
+    pub fn sign(&mut self, domain: &[u8], digest: &Hash) -> Result<PqSignature, String> {
+        self.signer.sign(domain, digest).map_err(|e| format!("{e:?}"))
+    }
+
+    /// The credential at `slot` as its holder keeps it now, who has the blinding factor `blind`. `None` if it was revoked, or is another's.
+    pub fn credential(&mut self, slot: u64, blind: [u64; 3]) -> Result<Option<Credential>, String> {
+        let Some((attrs, _)) = self.people.get(slot as usize).copied().flatten().filter(|p| p.1 == vc_hold(&blind)) else { return Ok(None) };
         let path = self.tree.path(slot as usize).map_err(|e| format!("{e:?}"))?;
         let attestation = self.word()?.0;
         Ok(Some(Credential { schema_id: self.schema_id, attrs, blind, slot, path, attestation }))
     }
 
-    /// Revoke the credential at `slot` now: its tag in each of `scopes` is refused for the rest of the era, and the next era's tree
-    /// is without it.
-    pub fn revoke(&mut self, slot: u64, scopes: &[Hash]) -> Result<(), String> {
-        let (_, blind) = self.people.get(slot as usize).copied().flatten().ok_or("no such credential")?;
-        let key = self.key();
-        for scope in scopes {
-            let tag = vc_scope_nullifier(self.schema_id, &blind, scope);
-            let ticket = EmergencyRevocationTicket::sign(&mut self.signer, self.era, tag).map_err(|e| format!("{e:?}"))?;
-            self.wheel.admit_emergency_revoke(&ticket, &key).map_err(|e| format!("{e:?}"))?;
-        }
+    /// Take the credential at `slot` out of the tree. A receiver that has the issuer's next word takes none of its earlier ones any more.
+    pub fn revoke(&mut self, slot: u64) -> Result<(), String> {
+        self.people.get(slot as usize).copied().flatten().ok_or("no such credential")?;
+        self.tree.set_leaf(slot as usize, [0; 32]).map_err(|e| format!("{e:?}"))?;
         self.people[slot as usize] = None;
         Ok(())
     }
 
-    /// Begin the era `era`: the tree of those who are still enrolled, under the new epoch, and nothing revoked in it yet.
+    /// Begin the era `era`: the tree of those who are still enrolled, under the new epoch.
     pub fn advance(&mut self, era: u64) -> Result<(), String> {
         if era <= self.era {
             return Err("an era that is not later".into());
         }
-        self.wheel.advance_era(era).map_err(|e| format!("{e:?}"))?;
         (self.era, self.tree) = (era, QuadMerkleTree::new(UNIFORM_CRED_DEPTH));
         for slot in 0..self.people.len() {
-            if let Some((attrs, blind)) = self.people[slot] {
-                self.tree.set_leaf(slot, self.leaf(&attrs, &blind)).map_err(|e| format!("{e:?}"))?;
+            if let Some((attrs, hold)) = self.people[slot] {
+                self.tree.set_leaf(slot, self.leaf(&attrs, &hold)).map_err(|e| format!("{e:?}"))?;
             }
         }
         Ok(())
@@ -154,7 +153,7 @@ impl Issuer {
 
 // --- What a receiver checks ---
 
-/// What a receiver knows when it checks an admission.
+/// What a receiver knows when it checks an admission. `wheel` has tags that the issuer revoked one by one, which only one that knows them can.
 #[derive(Clone, Copy)]
 pub struct Standing<'a> {
     /// The issuer's words for trees of this era: the last one, and earlier ones a presentation may still be against.

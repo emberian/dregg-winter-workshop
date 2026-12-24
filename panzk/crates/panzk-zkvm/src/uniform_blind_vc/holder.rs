@@ -21,7 +21,9 @@ pub const UNIFORM_REG_DEPTH: usize = 5;
 pub const UNIFORM_CAP_HOPS: usize = 2;
 
 pub(super) const HASH_DOMAIN: u8 = 0x1F;
-pub(super) const VC_ATTR_TAG: &[u8] = b"DRGVC/ATTR/v1";
+const VC_ATTR_TAG: &[u8] = b"DRGVC/ATTR/v1";
+pub(super) const VC_HOLD_TAG: &[u8] = b"DRGVC/HOLD/v1";
+pub(super) const VC_HELD_TAG: &[u8] = b"VCHL1";
 pub(super) const VC_SCOPE_TAG: &[u8] = b"DRGVC/SCOPE/v1";
 pub(super) const VC_CAP_TAG: &[u8] = b"DRGVC/CAP/v1";
 pub(super) const VC_REG_LEAF_TAG: &[u8] = b"DRGVC/RGLF/v1";
@@ -107,7 +109,26 @@ pub fn issuer_pk_digest(vk: &PqVerifierKey) -> [u8; 32] {
     out
 }
 
-/// 1-block (`133 B`) `TurboSHAKE256` blinded attribute leaf matching Lean `vcAttrLeaf`.
+/// What a holder gives an issuer of the blinding factor (Lean `vcHold`, `37 B`). The issuer cannot make a tag of it.
+pub fn vc_hold(holder_blind: &[u64; 3]) -> [u8; 32] {
+    hash32_tagged_words(VC_HOLD_TAG, holder_blind)
+}
+
+/// The leaf of a credential of an issuer that was given `hold` ([`vc_hold`]), one block (Lean `vcHeldLeaf`, `133 B`).
+pub fn vc_held_leaf(schema_id: u64, issuer_epoch: u64, issuer_pk_digest: &[u8; 32], attrs: &[u64; UNIFORM_VC_ATTRS], hold: &[u8; 32]) -> [u8; 32] {
+    hash32_tagged_words(VC_HELD_TAG, &held_words(schema_id, issuer_epoch, issuer_pk_digest, attrs, hold))
+}
+
+pub(super) fn held_words(schema_id: u64, issuer_epoch: u64, issuer_pk_digest: &[u8; 32], attrs: &[u64; UNIFORM_VC_ATTRS], hold: &[u8; 32]) -> [u64; 16] {
+    let mut words = [0u64; 16];
+    (words[0], words[1]) = (schema_id, issuer_epoch);
+    words[2..6].copy_from_slice(&bytes32_to_words(issuer_pk_digest));
+    words[6..12].copy_from_slice(attrs);
+    words[12..].copy_from_slice(&bytes32_to_words(hold));
+    words
+}
+
+/// The attribute leaf of a credential of a standard format, one block (Lean `vcAttrLeaf`, `133 B`).
 pub fn vc_attr_leaf(
     schema_id: u64,
     issuer_epoch: u64,

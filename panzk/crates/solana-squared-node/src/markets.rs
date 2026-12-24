@@ -784,6 +784,9 @@ pub struct Take {
 pub struct NotePays {
     pub spend_wire_hex: String,
     pub change: Option<ShieldedRecordWire>,
+    /// With it the change is clean before a gated pool ([`crate::doors`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_hex: Option<String>,
 }
 
 /// Every account of its owner that an act moves.

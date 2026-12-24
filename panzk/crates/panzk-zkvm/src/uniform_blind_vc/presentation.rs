@@ -16,24 +16,24 @@ use zeroize::Zeroizing;
 
 use super::holder::{
     BUS_PORT_TAG, HASH_DOMAIN, IssuerRootAttestation, QUAD_NODE_TAG, QuadAuthStep, UNIFORM_CAP_HOPS, UNIFORM_CRED_DEPTH,
-    UNIFORM_REG_DEPTH, UNIFORM_VC_ATTRS, UniformBlindVcError, UniformCapRecord, UniformCapRegistry, VC_ATTR_TAG, VC_CAP_TAG,
-    VC_REG_LEAF_TAG, VC_SCOPE_TAG, bytes32_to_words, issuer_pk_digest, quad_node_hash, vc_attr_leaf, vc_bus_port_commit,
+    UNIFORM_REG_DEPTH, UNIFORM_VC_ATTRS, UniformBlindVcError, UniformCapRecord, UniformCapRegistry, VC_CAP_TAG, VC_HELD_TAG, VC_HOLD_TAG,
+    VC_REG_LEAF_TAG, VC_SCOPE_TAG, bytes32_to_words, held_words, issuer_pk_digest, quad_node_hash, vc_bus_port_commit, vc_held_leaf, vc_hold,
     vc_scope_nullifier, words_to_bytes32,
 };
 use crate::tab::{PartyId, PqSignature, PqVerifierKey, TabSigner};
 use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
 
 /// Lean-emitted `SLBC` v2 bytes for `PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit 5 5 2`
-/// (`words = 7,943`, `pubIo = 47`, `andRows = 8,012`).
+/// (`words = 8,268`, `pubIo = 47`, `andRows = 8,337`).
 pub const UNIFORM_BLIND_VC_SLBC: &[u8] = include_bytes!("../../descriptors/uniform_blind_vc_c5_r5_h2.slbc");
 /// Number of public `u64` words in [`UniformBlindVcStatement::pub_io`].
 pub const UNIFORM_VC_PUB_WORDS: usize = 47;
 /// Total 1-block `Keccak-p[1600,12]` slots in the contiguous `SLBC` v2 `UniformRowBlock` bank.
-pub const UNIFORM_VC_KECCAK_SLOTS: usize = 4 + UNIFORM_CRED_DEPTH + UNIFORM_CAP_HOPS * (2 + UNIFORM_REG_DEPTH);
+pub const UNIFORM_VC_KECCAK_SLOTS: usize = 5 + UNIFORM_CRED_DEPTH + UNIFORM_CAP_HOPS * (2 + UNIFORM_REG_DEPTH);
 /// Exact witness trace length of `uniformBlindVcCircuit 5 5 2`.
-pub const UNIFORM_VC_NUM_WORDS: usize = 7_943;
-/// Exact total AND-row count (`1,112` flat + `23 * 300` in 1 `UniformRowBlock`) of `uniformBlindVcCircuit 5 5 2`.
-pub const UNIFORM_VC_AND_ROWS: usize = 8_012;
+pub const UNIFORM_VC_NUM_WORDS: usize = 8_268;
+/// Exact total AND-row count (`1,137` flat + `24 * 300` in 1 `UniformRowBlock`) of `uniformBlindVcCircuit 5 5 2`.
+pub const UNIFORM_VC_AND_ROWS: usize = 8_337;
 
 const DOM_PRESENT: &[u8] = b"DRGVC/PRESENT/v1";
 const CONTEXT_TAG: &[u8] = b"panzk-zkvm/uniform-blind-vc/v1";
@@ -266,7 +266,7 @@ impl UniformBlindVcCircuit {
         &self.circuit
     }
 
-    /// Assemble the canonical 47-word public statement and sequential 7,943-word `SlabM` witness
+    /// Assemble the canonical 47-word public statement and sequential 8,268-word `SlabM` witness
     /// trace (zero hardcoded offsets!).
     pub fn witness(
         &self,
@@ -308,13 +308,8 @@ impl UniformBlindVcCircuit {
         }
         let leaf_cap = cur_cap;
 
-        let attr_leaf = vc_attr_leaf(
-            wit.schema_id,
-            wit.issuer_epoch,
-            &wit.issuer_pk_digest,
-            &wit.attrs,
-            &wit.holder_blind,
-        );
+        let hold = vc_hold(&wit.holder_blind);
+        let attr_leaf = vc_held_leaf(wit.schema_id, wit.issuer_epoch, &wit.issuer_pk_digest, &wit.attrs, &hold);
         let disclosed_attrs: [u64; UNIFORM_VC_ATTRS] = core::array::from_fn(|i| {
             if ((wit.disclose_mask >> i) & 1) == 1 { wit.attrs[i] } else { 0 }
         });
@@ -362,8 +357,8 @@ impl UniformBlindVcCircuit {
 
         // Sequential SlabM cursor matching `PanZk.Authmesh.UniformBlindVc.uniformBlindVcM` (`SLBC` v2):
         //   [0..47]                              47 public IO words
-        //   [47 .. 47 + 24 * 325]                contiguous UniformRowBlock Keccak bank (24 slots)
-        //   [47 + 24 * 325 .. 7943]              private witness, Merkle selectors/siblings, CapFold state
+        //   [47 .. 47 + 24 * 325]                contiguous UniformRowBlock Keccak bank (24 slots, the last of them what the issuer has of the blinding factor)
+        //   [47 + 24 * 325 .. 8268]              private witness, Merkle selectors/siblings, CapFold state
         let mut w = Vec::with_capacity(UNIFORM_VC_NUM_WORDS);
         let pub_io = statement.pub_io();
         w.extend_from_slice(&pub_io);
@@ -374,14 +369,9 @@ impl UniformBlindVcCircuit {
         w.extend_from_slice(&wit.attrs);
         w.extend_from_slice(&wit.holder_blind);
         w.push(wit.cred_leaf_idx);
-        let pk_w = bytes32_to_words(&wit.issuer_pk_digest);
-        let mut attr_msg = [0u64; 15];
-        attr_msg[0] = wit.schema_id;
-        attr_msg[1] = wit.issuer_epoch;
-        attr_msg[2..6].copy_from_slice(&pk_w);
-        attr_msg[6..12].copy_from_slice(&wit.attrs);
-        attr_msg[12..15].copy_from_slice(&wit.holder_blind);
-        let attr_leaf_w = fill_keccak_slot(&mut w, keccak_base, VC_ATTR_TAG, &attr_msg);
+        let _ = fill_keccak_slot(&mut w, keccak_base + (UNIFORM_VC_KECCAK_SLOTS - 1) * 325, VC_HOLD_TAG, &wit.holder_blind);
+        let attr_msg = held_words(wit.schema_id, wit.issuer_epoch, &wit.issuer_pk_digest, &wit.attrs, &hold);
+        let attr_leaf_w = fill_keccak_slot(&mut w, keccak_base, VC_HELD_TAG, &attr_msg);
         debug_assert_eq!(words_to_bytes32(&attr_leaf_w), attr_leaf);
 
         let push_quad_steps = |trace: &mut Vec<u64>, start_slot: usize, steps: &[QuadAuthStep]| {
@@ -486,7 +476,7 @@ impl UniformBlindVcCircuit {
             w.extend_from_slice(&cur_id_w);
         }
 
-        // 5. Optional salted `DRGLINK/BUS/v1` multi-ZKP bus port (last slot).
+        // 5. Optional salted `DRGLINK/BUS/v1` multi-ZKP bus port (the last slot but one).
         let bus_slot = 3 + UNIFORM_CRED_DEPTH + UNIFORM_CAP_HOPS * (2 + UNIFORM_REG_DEPTH);
         w.push(if has_bus { u64::MAX } else { 0 });
         w.push(bus_schema);

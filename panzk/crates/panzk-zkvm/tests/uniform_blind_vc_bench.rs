@@ -13,7 +13,7 @@ use panzk_zkvm::bushel_host::{
 use panzk_zkvm::uniform_blind_vc::{
     IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_AND_ROWS, UNIFORM_VC_NUM_WORDS,
     UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcPresentation, UniformBlindVcWitness, UniformBusLink,
-    UniformCapRecord, UniformCapRegistry, issuer_pk_digest, vc_attr_leaf,
+    UniformCapRecord, UniformCapRegistry, issuer_pk_digest, vc_held_leaf, vc_hold,
 };
 use panzk_zkvm::tab::{PqVerifierKey, TabSigner};
 
@@ -41,7 +41,7 @@ fn uniform_blind_vc_e2e_teeth_bushel_host_and_benchmarks() {
     let attrs = [25u64, 9001, 100, 777, 1337, 99];
     let holder_blind = [0xA1B2_C3D4_E5F6_0718u64, 0x1122_3344_5566_7788, 0xCAFE_BABE_DEAD_BEEF];
     let pk_dig = issuer_pk_digest(&issuer.verifier_key());
-    let attr_leaf = vc_attr_leaf(schema_id, issuer_epoch, &pk_dig, &attrs, &holder_blind);
+    let attr_leaf = vc_held_leaf(schema_id, issuer_epoch, &pk_dig, &attrs, &vc_hold(&holder_blind));
 
     let mut cred_tree = QuadMerkleTree::new(UNIFORM_CRED_DEPTH);
     let cred_slot = 137usize;

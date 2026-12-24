@@ -74,7 +74,7 @@ use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
 use crate::wal::{ReplayState, Wal, WalRecord};
 use crate::wire::{
-    self, BinReader, BinWriter, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_availability, encode_availability,
+    self, BinReader, BinWriter, DoorsQuery, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_availability, encode_availability,
     read_claim_proof, read_op_cert, write_op_cert,
 };
 
@@ -1158,12 +1158,28 @@ impl Common {
         let mut v = json!({
             "account": self.account_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "root_hex": hex::encode(s.names.dir.directory_root().to_bytes()),
             "letters_chain_hex": hex::encode(chain), "letters": sent.to_string(), "names": s.names.dir.registered_count(),
-            "studio_hex": hex::encode(s.studio.state().commitment()),
+            "studio_hex": hex::encode(s.studio.state().commitment()), "doors_hex": hex::encode(s.doors_digest(&self.env)),
         });
         if whole {
             v["whole_hex"] = Value::String(hex::encode(s.names.dir.published()));
         }
         Ok(v)
+    }
+
+    /// What the last certified batch left at the doors that take a credential.
+    fn doors(&self, what: &DoorsQuery) -> Result<Value, String> {
+        let s = self.state();
+        let Some((d, e)) = s.doors.as_ref().zip(self.env.doors.as_ref()) else {
+            // Every page asks whether there are doors, and no is an answer.
+            return if *what == DoorsQuery::All { Ok(Value::Null) } else { Err("this network has no credentials".into()) };
+        };
+        match what {
+            DoorsQuery::All => Ok(d.describe(e)),
+            DoorsQuery::Tree => d.tree(),
+            DoorsQuery::Sets => d.sets(e, &s.leaves),
+            DoorsQuery::Claim { tag_hex } => d.claimed(&crate::config::decode_hex_exact("a tag", tag_hex)?),
+            DoorsQuery::Issued => serde_json::to_value(d.told()).map_err(|e| e.to_string()),
+        }
     }
 
     /// The studio's pieces after the last certified batch, with what shows their root ([`Self::names`]).
@@ -1173,7 +1189,7 @@ impl Common {
         let at = s.studio.state();
         let mut v = json!({
             "account": self.account_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "names_hex": hex::encode(s.names.digest()),
-            "studio_hex": hex::encode(at.commitment()), "pieces": at.count, "room": crate::names::STUDIO, "profile": self.manifest.profile.to_ascii_lowercase(),
+            "studio_hex": hex::encode(at.commitment()), "doors_hex": hex::encode(s.doors_digest(&self.env)), "pieces": at.count, "room": crate::names::STUDIO, "profile": self.manifest.profile.to_ascii_lowercase(),
         });
         if whole {
             v["whole_hex"] = Value::String(hex::encode(s.studio.to_bytes()));
@@ -1510,6 +1526,7 @@ impl NodeCore {
             RpcRequest::GetNames { whole } => c.names(whole),
             RpcRequest::GetLetters { from } => Ok(c.letters(from)),
             RpcRequest::GetStudio { whole } => c.studio(whole),
+            RpcRequest::GetDoors { what } => c.doors(&what),
             RpcRequest::GetCertifiedAccount { number, account_key } => c.certified_account(number, &account_key),
             RpcRequest::GetRoutedNullifierWitness { nk_hex, born, horizon } => c.nullifier_witness(&nk_hex, born, horizon),
             RpcRequest::JudgeVerifier { address_hex, verifier_hex, zolean_cert_hex, over } => {

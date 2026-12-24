@@ -9,6 +9,7 @@ use solana2_names::Desk;
 
 const INSTANCE: [u8; 32] = [7; 32];
 const STUDIO: [u8; 50] = [9; 50];
+const DOORS: [u8; 32] = [8; 32];
 const LETTERS: [u8; 32] = [3; 32];
 
 /// Whoever has `secret` registers `name`.
@@ -31,8 +32,8 @@ fn published(names: &[(&str, u8)], epoch: u64) -> (DirectoryRoot, Vec<u8>) {
 
 /// The call that shows `r` as what the ledger's own account says.
 fn shows(r: &DirectoryRoot) -> Value {
-    let state = ledger::state(&ledger::names(r, &LETTERS, 4), &STUDIO);
-    json!({ "root": hex::encode(r.to_bytes()), "lettersChain": hex::encode(LETTERS), "letters": "4", "studio": hex::encode(STUDIO), "account": hex::encode(ledger::ACCOUNTS[0]),
+    let state = ledger::state(&ledger::names(r, &LETTERS, 4), &STUDIO, &DOORS);
+    json!({ "root": hex::encode(r.to_bytes()), "lettersChain": hex::encode(LETTERS), "letters": "4", "studio": hex::encode(STUDIO), "doors": hex::encode(DOORS), "account": hex::encode(ledger::ACCOUNTS[0]),
         "state": hex::encode(state), "instance": hex::encode(INSTANCE) })
 }
 
@@ -66,6 +67,7 @@ fn a_directory_is_the_ledgers_own_and_no_older_than_the_last() {
         ("lettersChain", hex::encode([4; 32])),
         ("letters", "5".into()),
         ("studio", hex::encode([8; 50])),
+        ("doors", hex::encode([7; 32])),
         ("state", hex::encode([0; 32])),
         // Anybody can have an account with a state of their choice.
         ("account", hex::encode([1; 32])),

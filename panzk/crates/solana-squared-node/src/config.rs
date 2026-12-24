@@ -189,6 +189,9 @@ pub struct NetworkManifest {
     /// The concentrated pool, the first order book and the hall of baskets. `None`: the network began without them.
     #[serde(default)]
     pub genesis_markets: Option<crate::markets::MarketsConfig>,
+    /// The issuer whose credentials the ledger's doors take, and what they ask. `None`: it has no such doors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_credentials: Option<crate::doors::DoorsConfig>,
     /// `step::Ledger::to_snapshot_bytes()` in hex.
     pub genesis_ledger_hex: String,
     /// The Solana programs the ledger runs. They are in its name: another list is another instance. Only a ledger whose batches the committee vouches for
@@ -468,6 +471,7 @@ impl NetworkManifest {
             "names": true,
             "studio": true,
             "markets": self.genesis_markets.is_some(),
+            "credentials": self.genesis_credentials.is_some(),
             // Their legs are claims, which only a committee takes so far. An agent waits for the draws of blocks too, which producers make.
             "agents": self.execution == L1ExecutionKind::CommitteeFastPath && self.producers.is_some(),
             "contracts": self.execution == L1ExecutionKind::CommitteeFastPath,
@@ -598,7 +602,7 @@ pub struct RoleConfig {
     pub onion_bind_addr: Option<String>,
     #[serde(default)]
     pub onion_key_file: Option<PathBuf>,
-    /// The sequencer's: an issuer of credentials for tests, and the doors that take them.
+    /// Of one node that makes batches: the issuer of the network's credentials, for tests.
     #[serde(default)]
     pub credentials: Option<crate::credentials::CredentialsConfig>,
 }

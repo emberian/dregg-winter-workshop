@@ -19,7 +19,7 @@ use crate::json::{Bytes, Hex, Num, hex};
 use crate::solana::{base58, plain};
 use crate::spend::Profile;
 use crate::tab::{PqSignature, PqVerifierKey};
-use crate::uniform_blind_vc::{IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS};
+use crate::uniform_blind_vc::{IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, vc_hold};
 
 /// The demonstration issuer's schema, whose attributes have names.
 const DEMO: u64 = 0x5351_4944_0000_0001;
@@ -144,6 +144,10 @@ fn called(text: &str) -> Result<&str, String> {
     line.then_some(text).ok_or_else(|| "a name that is not a line of plain text".into())
 }
 
+fn words(blind: &[u8; 24]) -> [u64; 3] {
+    std::array::from_fn(|i| u64::from_le_bytes(blind[8 * i..8 * i + 8].try_into().expect("8 bytes")))
+}
+
 impl Credential {
     fn key(&self) -> Result<PqVerifierKey, String> {
         PqVerifierKey::mldsa44(self.issuer.0.clone()).map_err(|_| "the issuer's key is not one of ML-DSA-44".into())
@@ -164,7 +168,7 @@ impl Credential {
         let c = engine::Credential {
             schema_id: self.schema.0,
             attrs: self.attrs.map(|n| n.0),
-            blind: std::array::from_fn(|i| u64::from_le_bytes(self.blind.0[8 * i..8 * i + 8].try_into().expect("8 bytes"))),
+            blind: words(&self.blind.0),
             slot: self.slot.0,
             path: usize::try_from(self.slot.0).ok().and_then(|i| made.path(i).ok()).ok_or("a place that no list has")?,
             attestation,
@@ -173,6 +177,11 @@ impl Credential {
             return Err(format!("the issuer's list of era {} does not have this credential: it was revoked, or its era is over", tree.era.0));
         }
         Ok((c, taken.count()))
+    }
+
+    /// What an issuer is given of the blinding factor `blind`.
+    pub fn hold(blind: &[u8; 24]) -> [u8; 32] {
+        vc_hold(&words(blind))
     }
 
     pub fn standing(&self, tree: &Tree) -> Result<Standing, String> {
@@ -247,7 +256,7 @@ impl Policy {
         effects.extend([
             warn("The venue knows you by", format!("{}…, a tag of this credential for {once}. It is the same each time this credential is used for that, from whatever address, and unrelated to its tag for anything else", hex(&tag[..8]))),
             info("Which credential", format!("is not shown: one of the {among} in the issuer's list of era {era}")),
-            info("The issuer", "enrolled this credential, and could tell that a tag is of it"),
+            info("The issuer", "enrolled this credential, and cannot tell that a tag is of it"),
         ]);
         effects
     }

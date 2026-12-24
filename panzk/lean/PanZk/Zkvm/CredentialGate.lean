@@ -28,6 +28,7 @@ with the policy and the era (`Admits`). Everything below is about statements the
   at two points that hold a blinding factor turns the statements of one credential in two scopes into those of two credentials,
   and leaves every other value of the hash as it was (`swapAt_elsewhere`, `swapAt_swapAt`). With the hash a random function,
   the two worlds have one distribution.
+* `unlinkable_by_issuer`: the same holds against the issuer, which is given a hash of the blinding factor and never that.
 
 That a proof says no more than its statement is the proof system's property (`run_hidden`), and is not proved here.
 -/
@@ -42,7 +43,7 @@ open PanZk.Pool.Pool5Spend
    note5Commit ownerRoot5 pkPrf5 nf5Tag pool5Nullifier_msg_bytes ValidInput5 four_pow_eq_two_pow)
 open PanZk.Pool.CoReceiptFill (busPortLinkTag)
 open PanZk.Authmesh.UniformBlindVc
-  (vcAttrLeaf vcAttrTag vcAttrLeaf_msg_bytes vcScopeNullifier vcScopeTag vcBusCommit vcCapDigest
+  (vcAttrLeaf vcHeldLeaf vcHeldTag vcHeldLeaf_msg_bytes vcHold vcHold_length vcHold_msg_bytes vcHoldTag vcScopeNullifier vcScopeTag vcBusCommit vcCapDigest
    CapRecVal CapReaches RegResolved ValidUniformBlindVc uniformBlindVcCircuit mkPubIo
    uniformBlindVcCircuit_sound)
 open PanZk.Pool.Pool5JoinSplitAndPoi
@@ -163,9 +164,9 @@ structure Held (pol : CredentialPolicy) (tree : Pool) (issuerEpoch : BitVec 64)
   hblind : blind.length = 3
   hslot : slot < 4 ^ pol.dCred
   henrolled :
-    tree slot = some (vcAttrLeaf pol.schemaId issuerEpoch pol.issuerPkDigest attrs blind) ∨
+    tree slot = some (vcHeldLeaf pol.schemaId issuerEpoch pol.issuerPkDigest attrs blind) ∨
       HashFailsAt pol.dCred tree
-        (vcAttrLeaf pol.schemaId issuerEpoch pol.issuerPkDigest attrs blind) slot
+        (vcHeldLeaf pol.schemaId issuerEpoch pol.issuerPkDigest attrs blind) slot
   hlo : pol.rangeLo.toNat ≤ (attrs.getD 0 0#64).toNat
   hhi : (attrs.getD 0 0#64).toNat ≤ pol.rangeHi.toNat
   hshown : ∀ i, i < 6 → pol.mustShow.getLsbD i = true → attrs.getD i 0#64 = pol.shown.getD i 0#64
@@ -191,7 +192,7 @@ theorem admitted_holds_credential (pol : CredentialPolicy)
       (pol.port = true → ∃ (busSchema : BitVec 64) (busSalt : List (BitVec 64)),
         busSalt.length = 4 ∧
         s.busPortCommit = vcBusCommit busSchema
-          (vcAttrLeaf pol.schemaId era.issuerEpoch pol.issuerPkDigest h.attrs h.blind)
+          (vcHeldLeaf pol.schemaId era.issuerEpoch pol.issuerPkDigest h.attrs h.blind)
           s.leafHolder s.effBudget s.effOps busSalt) ∧
       (∃ (rootCap leafCap : CapRecVal) (n : Nat), n ≤ pol.hops ∧
         pol.capRootDigest = vcCapDigest rootCap ∧
@@ -455,7 +456,7 @@ theorem gated_trade_sound (pol : CredentialPolicy)
     ∃ h : Held pol credLeaves era.issuerEpoch scope s.scopeTag,
       (∃ (busSchema : BitVec 64) (busSalt : List (BitVec 64)), busSalt.length = 4 ∧
         (V.memoHash = vcBusCommit busSchema
-            (vcAttrLeaf pol.schemaId era.issuerEpoch pol.issuerPkDigest h.attrs h.blind)
+            (vcHeldLeaf pol.schemaId era.issuerEpoch pol.issuerPkDigest h.attrs h.blind)
             s.leafHolder s.effBudget s.effOps busSalt ∨
           TraceCollision
             [(jsBindTag, joinSplitRouteHash V.recipient V.relayer V.targetChainScope ++
@@ -554,22 +555,23 @@ structure Act (pol : CredentialPolicy) (credLeaves : Pool) (scope : List (BitVec
 /-- What the credential of an act's leaf hashes. -/
 def Act.leafWords {pol : CredentialPolicy} {credLeaves : Pool} {scope : List (BitVec 64)}
     (a : Act pol credLeaves scope) : List (BitVec 64) :=
-  [pol.schemaId, a.issuerEpoch] ++ pol.issuerPkDigest ++ a.held.attrs ++ a.held.blind
+  [pol.schemaId, a.issuerEpoch] ++ pol.issuerPkDigest ++ a.held.attrs ++ vcHold a.held.blind
 
 def Act.leaf {pol : CredentialPolicy} {credLeaves : Pool} {scope : List (BitVec 64)}
     (a : Act pol credLeaves scope) : List (BitVec 64) :=
-  vcAttrLeaf pol.schemaId a.issuerEpoch pol.issuerPkDigest a.held.attrs a.held.blind
+  vcHeldLeaf pol.schemaId a.issuerEpoch pol.issuerPkDigest a.held.attrs a.held.blind
 
 /-- How many slots of the issuer's tree hold a credential: how many it enrolled. -/
 def enrolledCount (d : Nat) (leaves : Pool) : Nat :=
   ((List.range (4 ^ d)).filter fun j => (leaves j).isSome).length
 
 /-- The failures of the hash that the bound is up to: an act whose slot does not hold its credential, or two acts whose credentials
-differ and have one leaf. -/
+differ and have one leaf, or whose blinding factors differ and are one to the issuer. -/
 def SybilBreak (pol : CredentialPolicy) (credLeaves : Pool) (scope : List (BitVec 64))
     (acts : List (Act pol credLeaves scope)) : Prop :=
   (∃ a ∈ acts, HashFailsAt pol.dCred a.tree a.leaf a.held.slot) ∨
-  (∃ a ∈ acts, ∃ b ∈ acts, TraceCollision [(vcAttrTag, a.leafWords), (vcAttrTag, b.leafWords)])
+  (∃ a ∈ acts, ∃ b ∈ acts, TraceCollision [(vcHeldTag, a.leafWords), (vcHeldTag, b.leafWords)]) ∨
+  (∃ a ∈ acts, ∃ b ∈ acts, TraceCollision [(vcHoldTag, a.held.blind), (vcHoldTag, b.held.blind)])
 
 private theorem length_le_of_nodup_of_subset {α : Type} [DecidableEq α] :
     ∀ (l l' : List α), l.Nodup → (∀ x ∈ l, x ∈ l') → l.length ≤ l'.length
@@ -619,16 +621,21 @@ theorem enrolled_bound (pol : CredentialPolicy) (hpk : pol.issuerPkDigest.length
       rw [hslot] at h1
       exact Option.some.inj (h1.symm.trans h2)
     by_cases hw : x.leafWords = y.leafWords
-    · have hblind : x.held.blind = y.held.blind :=
+    · have hhold : vcHold x.held.blind = vcHold y.held.blind :=
         (List.append_inj hw (by
           simp [hpk, x.held.hattrs, y.held.hattrs])).2
-      rw [x.held.htag, y.held.htag, hblind]
-    · have lb1 := vcAttrLeaf_msg_bytes pol.schemaId x.issuerEpoch pol.issuerPkDigest x.held.attrs
-        x.held.blind hpk x.held.hattrs x.held.hblind
-      have lb2 := vcAttrLeaf_msg_bytes pol.schemaId y.issuerEpoch pol.issuerPkDigest y.held.attrs
-        y.held.blind hpk y.held.hattrs y.held.hblind
-      exact absurd (Or.inr ⟨x, hx, y, hy, TraceCollision.pair (by unfold Act.leafWords; omega)
-        (by unfold Act.leafWords; omega) hw hleaf⟩) hbreak
+      by_cases hblind : x.held.blind = y.held.blind
+      · rw [x.held.htag, y.held.htag, hblind]
+      · have lb1 := vcHold_msg_bytes x.held.blind x.held.hblind
+        have lb2 := vcHold_msg_bytes y.held.blind y.held.hblind
+        exact absurd (Or.inr (Or.inr ⟨x, hx, y, hy,
+          TraceCollision.pair (by omega) (by omega) hblind hhold⟩)) hbreak
+    · have lb1 := vcHeldLeaf_msg_bytes pol.schemaId x.issuerEpoch pol.issuerPkDigest x.held.attrs
+        x.held.blind hpk x.held.hattrs
+      have lb2 := vcHeldLeaf_msg_bytes pol.schemaId y.issuerEpoch pol.issuerPkDigest y.held.attrs
+        y.held.blind hpk y.held.hattrs
+      exact absurd (Or.inr (Or.inl ⟨x, hx, y, hy, TraceCollision.pair (by unfold Act.leafWords; omega)
+        (by unfold Act.leafWords; omega) hw hleaf⟩)) hbreak
   have hslots : (acts.map (·.held.slot)).Nodup :=
     nodup_map_of_nodup_map (·.held.slot) (·.tag) acts htags hinj
   have hsub : ∀ j ∈ acts.map (·.held.slot),
@@ -1073,6 +1080,21 @@ theorem unlinkable_across_scopes (H : Oracle) (c : Statement) (b b' s₁ s₂ : 
   · unfold claimWords tagWith
     rw [h3]
 
+/-- **The issuer cannot tell whose act it is.** Of a credential the issuer has the attributes and `vcHold` of the blinding factor. With the hash's values
+exchanged at the tags of `b` and `b'` in the scope `s`, every value of `vcHold` and of a leaf is as it was, so whatever the issuer was given and has signed is; and
+what `b` states in `s` is what `b'` states there under `H`. The exchange is a bijection (`swapAt_swapAt`): with the hash a random function, an issuer that calls it at neither tag
+sees one distribution whichever of two credentials with the same shown attributes has acted. -/
+theorem unlinkable_by_issuer (H : Oracle) (c : Statement) (b b' s : List (BitVec 64)) :
+    (∀ x, swapAt H (vcScopeTag, [c.schemaId] ++ b ++ s) (vcScopeTag, [c.schemaId] ++ b' ++ s) (vcHoldTag, x) = H (vcHoldTag, x)) ∧
+    (∀ x, swapAt H (vcScopeTag, [c.schemaId] ++ b ++ s) (vcScopeTag, [c.schemaId] ++ b' ++ s) (vcHeldTag, x) = H (vcHeldTag, x)) ∧
+    claimWords (swapAt H (vcScopeTag, [c.schemaId] ++ b ++ s) (vcScopeTag, [c.schemaId] ++ b' ++ s)) c b s = claimWords H c b' s := by
+  have h1 : vcHoldTag ≠ vcScopeTag := by decide
+  have h2 : vcHeldTag ≠ vcScopeTag := by decide
+  refine ⟨fun x => swapAt_elsewhere H _ _ _ (fun h => h1 (Prod.mk.inj h).1) (fun h => h1 (Prod.mk.inj h).1),
+    fun x => swapAt_elsewhere H _ _ _ (fun h => h2 (Prod.mk.inj h).1) (fun h => h2 (Prod.mk.inj h).1), ?_⟩
+  unfold claimWords tagWith swapAt
+  rw [ite_eq_left rfl]
+
 end PanZk.Zkvm.CredentialGate
 
 #assert_std_axioms
@@ -1098,3 +1120,4 @@ end PanZk.Zkvm.CredentialGate
   PanZk.Zkvm.CredentialGate.swapAt_elsewhere
   PanZk.Zkvm.CredentialGate.swapAt_swapAt
   PanZk.Zkvm.CredentialGate.unlinkable_across_scopes
+  PanZk.Zkvm.CredentialGate.unlinkable_by_issuer

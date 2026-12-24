@@ -30,7 +30,7 @@ use crate::config::{
 };
 use crate::core::{ProducerEntry, ProducersConfig, vrf_pubkey_hex, vrf_secret};
 use crate::deploy::role_config;
-use crate::l1::{associated_token_address, sealed_key_digest, vault_address};
+use crate::l1::{L1Adapter as _, SolanaRpcL1Client, associated_token_address, sealed_key_digest, vault_address};
 
 #[derive(Debug, Parser)]
 #[command(name = "solana-squared", about = "Makes, runs and looks after a SolanaSquared network")]
@@ -125,6 +125,12 @@ pub enum Commands {
         /// Where wallets outside reach the network, as they write it: `https://<host>/node`.
         #[arg(long)]
         public_url: Option<String>,
+        /// Begin with an issuer of credentials for tests: a claim at a faucet once a day for each credential, and a poll ([`crate::doors`]).
+        #[arg(long)]
+        credentials: bool,
+        /// Have the shielded pool take a trade only from an adult of one region whose note is clean.
+        #[arg(long, requires = "credentials")]
+        gated_pool: bool,
     },
     /// Run a single composable node role daemon (`sequencer`, `committee`, `prover`, `watchtower`, `light-client`).
     Node {
@@ -370,6 +376,12 @@ pub enum LocalnetAction {
         /// Leave out the agent that nobody has the key of, which a new network begins with where its committee checks what is claimed.
         #[arg(long)]
         no_agent: bool,
+        /// As `keygen`'s: an issuer of credentials for tests, with the faucet that pays claims.
+        #[arg(long, conflicts_with = "on_cluster")]
+        credentials: bool,
+        /// As `keygen`'s.
+        #[arg(long, requires = "credentials")]
+        gated_pool: bool,
         /// What a new network calls itself, as `keygen` has it.
         #[arg(long)]
         name: Option<String>,
@@ -390,7 +402,7 @@ impl LocalnetAction {
     /// What `up` starts.
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
-            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, on_cluster, layers, name,
+            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, on_cluster, layers, name, credentials, gated_pool,
             no_agent: _,
         } = self
         else {
@@ -414,6 +426,8 @@ impl LocalnetAction {
             slot_len: slot_len.unwrap_or(named.slot_len),
             max_seqs: max_seqs.unwrap_or(named.max_seqs),
             pool: !no_pool,
+            credentials,
+            gated_pool,
             layers,
             name,
             ..named
@@ -491,7 +505,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, gated_pool } => {
             let [lease, unbond, wind] = if l1_rpc_url.as_deref().is_some_and(|u| !crate::l1::is_local(u)) { ON_A_CLUSTER } else { [LEASE_SLOTS, UNBOND_SLOTS, WIND_SLOTS] };
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
@@ -513,6 +527,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 producers,
                 seats,
                 public_url,
+                credentials,
+                gated_pool,
                 lease_slots: lease_slots.unwrap_or(lease),
                 unbond_slots: unbond_slots.unwrap_or(unbond),
                 slot_len,
@@ -758,6 +774,9 @@ pub struct KeygenOptions {
     pub layers: bool,
     /// Whether [`crate::explorer`] listens beside it, at [`Ports::explorer`].
     pub explorer: bool,
+    /// Whether the ledger has doors that take a credential, with an issuer for tests at the first node that makes batches, and whether one is before the shielded pool.
+    pub credentials: bool,
+    pub gated_pool: bool,
 }
 
 impl KeygenOptions {
@@ -793,6 +812,8 @@ impl KeygenOptions {
             public_url: None,
             layers: false,
             explorer: false,
+            credentials: false,
+            gated_pool: false,
         }
     }
 }
@@ -806,8 +827,8 @@ pub struct Ports(u16);
 
 impl Ports {
     fn new(base: u16, committee: u32, provers: u32) -> Result<Self, String> {
-        // The members' ports begin after ten, the provers' after the most members there may be.
-        let last = u32::from(base) + 10 + MAX_MEMBERS as u32 + provers;
+        // The members' ports begin after ten, the provers' after the most members there may be, and one follows them.
+        let last = u32::from(base) + 11 + MAX_MEMBERS as u32 + provers;
         if base == 0 || committee > MAX_MEMBERS as u32 || last > u32::from(u16::MAX) {
             return Err(format!("no ports for {committee} members and {provers} provers from {base} on"));
         }
@@ -826,6 +847,11 @@ impl Ports {
     /// Of a network with one producer.
     pub fn layers(&self) -> u16 {
         self.0 + 9
+    }
+
+    /// The faucet that pays claims with a credential, beside so many provers.
+    pub fn faucet(&self, provers: u32) -> u16 {
+        self.of(RoleKind::Prover, provers)
     }
 
     pub fn of(&self, role: RoleKind, index: u32) -> u16 {
@@ -1045,6 +1071,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         exit_tier: 1,
         shown_to_l1: proved,
     };
+    let issuer = o.credentials.then(|| crate::credentials::issuer_key(&keys_dir.join("issuer.key"))).transpose()?;
     let mut manifest = NetworkManifest {
         name: o.name.clone(),
         program_id_hex: hex::encode(program_id),
@@ -1089,6 +1116,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             .collect(),
         genesis_pool: None,
         genesis_markets: None,
+        genesis_credentials: issuer.map(|issuer_pubkey_hex| crate::doors::DoorsConfig { issuer_pubkey_hex, gated_pool: o.gated_pool, region: 756, poll: Default::default() }),
         genesis_ledger_hex: String::new(),
         programs: o.programs.clone(),
         slot_keys,
@@ -1125,7 +1153,15 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         let (name, gpu) = (node_name(role, index), o.gpu && role == RoleKind::Prover);
         let bind_addr = format!("127.0.0.1:{}", ports.of(role, index));
         let path = dir.join(format!("{name}.toml"));
-        role_config(role, index, bind_addr.clone(), &keys_dir, dir.join("wal").join(&name), network.clone(), gpu).on_l1(&manifest.l1_rpc_url).save(&path)?;
+        let mut config = role_config(role, index, bind_addr.clone(), &keys_dir, dir.join("wal").join(&name), network.clone(), gpu).on_l1(&manifest.l1_rpc_url);
+        if o.credentials && role == RoleKind::Sequencer && index == 0 {
+            config.credentials = Some(crate::credentials::CredentialsConfig {
+                issuer_key_file: keys_dir.join("issuer.key"),
+                dir: dir.join("credentials"),
+                faucet: Some(url(ports.faucet(o.provers))),
+            });
+        }
+        config.save(&path)?;
         specs.push(ClusterNodeSpec {
             unit_name: name.clone(),
             role,
@@ -1277,6 +1313,11 @@ const ENDS_WITHIN: Duration = Duration::from_secs(20);
 const L1_SERVER: &str = "l1-server";
 const LAYERS: &str = "layers";
 const EXPLORER: &str = "explorer";
+const FAUCET: &str = "credential-faucet";
+/// Lamports that the faucet of a localnet has, and what it pays a claim and in a day.
+const FAUCET_HAS: u64 = 1_000_000_000_000;
+const CLAIM_PAYS: u64 = 1_000_000_000;
+const CLAIMS_A_DAY: usize = 500;
 
 /// What `solana-squared localnet up` starts.
 #[derive(Clone, Debug)]
@@ -1303,6 +1344,8 @@ pub struct LocalnetOptions {
     pub on_cluster: bool,
     /// The counter's program: the ledger runs it, and [`crate::layers`] shows it going from layer to layer.
     pub layers: Option<PathBuf>,
+    pub credentials: bool,
+    pub gated_pool: bool,
     pub name: Option<String>,
     /// `solana_squared_sbf.so`; when it is not named `$SOLANA_SQUARED_SBF_SO`, and without that what [`crate::vault_program`] has.
     pub program: Option<PathBuf>,
@@ -1331,6 +1374,8 @@ impl LocalnetOptions {
             pool: k.pool,
             on_cluster: false,
             layers: None,
+            credentials: k.credentials,
+            gated_pool: k.gated_pool,
             name: None,
             program: None,
             binary: None,
@@ -1401,7 +1446,7 @@ fn ending(args: &str) -> bool {
 
 /// Whether the process with this command line is one that a localnet in `dir` started. A number in an old file may be anybody's by now.
 fn ours(args: &str, dir: &Path) -> bool {
-    args.contains("solana-squared") && [" l1-server ", " node ", " layers ", " explorer "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
+    args.contains("solana-squared") && [" l1-server ", " node ", " layers ", " explorer ", " faucet "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
 }
 
 fn canonical(dir: &Path) -> Result<PathBuf, String> {
@@ -1591,6 +1636,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             programs,
             program_id,
             layers: o.layers.is_some(),
+            credentials: o.credentials,
+            gated_pool: o.gated_pool,
             explorer: o.producers.len() <= WITH_EXPLORER,
             producers: o.producers.clone(),
             slot_orders: o.slot_orders,
@@ -1617,10 +1664,12 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         processes.push(process(L1_SERVER.into(), format!("http://{l1_addr}"), args));
     }
     let provers = (0..).take_while(|j| dir.join(format!("prover-{j}.toml")).exists()).count() as u32;
+    let mut faucet = None;
     for (role, index) in nodes(manifest.members.len() as u32, provers, manifest.producers.as_ref().map_or(1, |p| p.list.len() as u32)) {
         let name = node_name(role, index);
         let path = dir.join(format!("{name}.toml"));
         let config = RoleConfig::load(&path)?;
+        faucet = faucet.or(config.credentials.and_then(|c| c.faucet));
         processes.push(process(name, format!("http://{}", config.bind_addr), vec!["node".into(), "--config".into(), word(&path)]));
     }
     if let Some(url) = &manifest.layers_url {
@@ -1634,6 +1683,16 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
     if let Some(url) = &manifest.explorer_url {
         let at = url.trim_start_matches("http://");
         processes.push(process(EXPLORER.into(), url.clone(), ["explorer", "--network", &word(&network), "--data", &word(&dir.join("explorer")), "--bind-addr", at].map(String::from).to_vec()));
+    }
+    let faucet_key = dir.join("keys").join("credential-faucet.key");
+    // On a cluster nobody gives it lamports, and whoever runs the network starts it.
+    if let Some(url) = faucet.filter(|_| !o.on_cluster) {
+        if !faucet_key.exists() {
+            write_secret_0600(&faucet_key, &fresh_secret()?)?;
+        }
+        let at = url.trim_start_matches("http://");
+        let args = ["faucet", "--network", &word(&network), "--key-file", &word(&faucet_key), "--ledger", &word(&dir.join("claims-paid")), "--bind-addr", at, "--here", &CLAIM_PAYS.to_string(), "--above", "0", "--daily", &CLAIMS_A_DAY.to_string()];
+        processes.push(process(FAUCET.into(), url.clone(), args.map(String::from).to_vec()));
     }
     // A port that is taken would answer for the process that wanted it.
     for p in &processes {
@@ -1654,9 +1713,16 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             net.wait_healthy(&[&p.name])?;
         }
         // What shows the layers asks the nodes at once, and so does the explorer.
-        let (last, nodes): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|p| p.name == LAYERS || p.name == EXPLORER);
+        let (last, nodes): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|p| [LAYERS, EXPLORER, FAUCET].contains(&p.name.as_str()));
         nodes.iter().try_for_each(|p| net.spawn(p))?;
         net.wait_healthy(&nodes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())?;
+        if last.iter().any(|p| p.name == FAUCET) {
+            let me = crate::config::load_ed25519_signing_key(&faucet_key)?.verifying_key().to_bytes().into();
+            let l1 = SolanaRpcL1Client::from_manifest(&net.manifest, Some(&faucet_key), None)?;
+            if l1.balance(&me)? < FAUCET_HAS / 2 {
+                l1.airdrop_rpc(&me, FAUCET_HAS)?;
+            }
+        }
         last.into_iter().try_for_each(|p| net.spawn(p))?;
         // The network is good without the explorer, which reads all there is before it answers.
         net.wait_healthy(&net.processes.iter().map(|p| p.name.as_str()).filter(|n| *n != EXPLORER).collect::<Vec<_>>())

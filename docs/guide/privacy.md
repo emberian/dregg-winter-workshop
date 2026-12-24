@@ -65,7 +65,7 @@ A global handle can still be guessed: the key is a public function of the name, 
 
 ## Credentials
 
-A presentation shows the attributes that the venue asks to see, a tag for the venue's scope, and nothing else of the credential. Tags of one credential in two scopes cannot be matched by a venue. The issuer can match them, since it knows the blinding factor. See [Credentials](credentials.md).
+A presentation shows the attributes that the venue asks to see, a tag for the venue's scope, and nothing else of the credential. Tags of one credential in two scopes cannot be matched by a venue. The issuer of a blinded credential cannot match them either, since it has only a hash of the blinding factor. The issuer of an SD-JWT or a driving licence can: it wrote the salt that the tag is made of. See [Credentials](credentials.md).
 
 ## What the network layer shows
 

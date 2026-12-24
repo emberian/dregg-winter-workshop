@@ -54,8 +54,9 @@ try {
     await own.getByLabel("Age").fill(age); await own.getByLabel("Region, by its ISO number").fill(region);
     await press("Get a test credential", own);
     await own.getByText("Get another test credential").waitFor();
-    const { attrs, blind } = JSON.parse(sent.findLast(r => r.path === "/credentials/enroll").body);
-    return { attrs, blind };
+    const body = JSON.parse(sent.findLast(r => r.path === "/credentials/enroll").body);
+    assert.deepEqual(Object.keys(body).sort(), ["attrs", "hold"], "the issuer gets no blinding factor");
+    return body;
   };
   const child = await enroll("17", "756");
   await venue.getByText(/Your credential does not do here: the venue asks for age from 18 to 150/).waitFor();
@@ -83,8 +84,8 @@ try {
   /** What was handed in has nothing of the credential but what the venue asked for. */
   const clean = body => {
     const words = [adult.attrs[5], adult.attrs[4]].map(n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b.toString("hex"); });
-    for (const [what, secret] of [["the serial number", words[0]], ["the blinding factor", adult.blind.slice(0, 16)], ["the blinding factor", adult.blind.slice(32)], ["the serial number", adult.attrs[5]]]) assert(!body.includes(secret), what + " left the device");
-    assert(!body.includes(child.blind.slice(0, 16)));
+    for (const [what, secret] of [["the serial number", words[0]], ["what the issuer has", adult.hold], ["the serial number", adult.attrs[5]]]) assert(!body.includes(secret), what + " left the device");
+    assert(!body.includes(child.hold));
   };
   const last = path => JSON.parse(sent.findLast(r => r.path === path).body);
 

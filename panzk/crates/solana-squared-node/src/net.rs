@@ -16,7 +16,7 @@
 //! web desk: bytes in hex, 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
 //! changes the ledger on to the sequencer and answers the rest itself.
 //!
-//! **Credentials.** What is under `/credentials` the sequencer answers, if its configuration has an issuer ([`crate::credentials`]).
+//! **Credentials.** What the ledger's doors have is under `/credentials` ([`crate::doors`]). Whoever wants to be enrolled or paid is passed on to the node with the issuer ([`crate::credentials`]).
 //!
 //! **Operators.** `/health` answers while the process runs, `/ready` when it can do its work and otherwise with 503 and why ([`crate::health`]), `/status`
 //! says how it stands, and `/metrics` says it to Prometheus.
@@ -55,7 +55,7 @@ use crate::names_desk::{Desk, No, private};
 use crate::studio_desk::{Proofs, is_process};
 use crate::prove::{self, Asker, Lease, Outsiders};
 use crate::terms::KeyJob;
-use crate::wire::{MempoolAction, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
+use crate::wire::{DoorsQuery, MempoolAction, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
 use oblivious_naming::DirectoryRoot;
 
 /// The largest request body: a `.zolean` certificate or a batch's proofs, in hex.
@@ -75,6 +75,8 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a request may wait for the batch it is in.
 pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
+/// How often a node with the issuer looks whether it has something to say.
+const SPEAKS: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Tries of one message to a peer that does not answer the connection.
 const TRIES: u32 = 4;
@@ -561,15 +563,16 @@ fn swap_action(r: SwapRequest) -> MempoolAction {
         spend_wire_hex: r.spend,
         payout: r.payout.into(),
         change: r.change.map(Into::into),
+        admission_hex: None,
     }
 }
 
 fn renew_action(r: RenewRequest) -> MempoolAction {
-    MempoolAction::ShieldedRenew { spend_wire_hex: r.spend, kept: r.kept.map(Into::into), change: r.change.map(Into::into) }
+    MempoolAction::ShieldedRenew { spend_wire_hex: r.spend, kept: r.kept.map(Into::into), change: r.change.map(Into::into), admission_hex: None }
 }
 
 fn exit_action(r: ExitRequest) -> MempoolAction {
-    MempoolAction::ShieldedExit { to_hex: r.to, lamports: r.lamports.0, fee: r.fee.0, spend_wire_hex: r.spend, change: r.change.map(Into::into) }
+    MempoolAction::ShieldedExit { to_hex: r.to, lamports: r.lamports.0, fee: r.fee.0, spend_wire_hex: r.spend, change: r.change.map(Into::into), admission_hex: None }
 }
 
 /// The key of an account in a path: its four words, little-endian.
@@ -858,37 +861,95 @@ impl Server {
 
     /// What is under `/credentials`.
     async fn credentials(&self, method: &Method, path: &str, body: Vec<u8>) -> Reply {
-        if self.gateway() {
-            let (status, b) = self.forward(method.clone(), path, body).await;
-            return reply(status, b, true);
+        let what = path.strip_prefix("/credentials").unwrap_or("");
+        if method == Method::GET {
+            let what = match what {
+                "" => DoorsQuery::All,
+                "/tree" => DoorsQuery::Tree,
+                "/sets" => DoorsQuery::Sets,
+                w => match w.strip_prefix("/claim/") {
+                    Some(tag) => DoorsQuery::Claim { tag_hex: tag.into() },
+                    None => return refuse(StatusCode::NOT_FOUND, "no such thing here"),
+                },
+            };
+            // What the faucet pays only the node beside it knows.
+            if what == DoorsQuery::All && self.gateway() && !self.sequencers.is_empty() {
+                let (status, b) = self.forward(Method::GET, path, Vec::new()).await;
+                if status.is_success() {
+                    return reply(status, b, true);
+                }
+            }
+            let all = what == DoorsQuery::All;
+            return match self.ask(RpcRequest::GetDoors { what }).await {
+                Ok(RpcResponse::Ok(mut v)) if all && !v.is_null() => {
+                    if let Some(d) = &self.credentials {
+                        v["faucet"]["lamports"] = d.pays().await;
+                    }
+                    answer(RpcResponse::Ok(v))
+                }
+                r => r.map_or_else(|r| r, answer),
+            };
         }
-        // Every page asks whether there is a desk, and no is an answer.
-        if self.credentials.is_none() && path == "/credentials" && method == Method::GET {
-            return answer(RpcResponse::Ok(Value::Null));
+        match what {
+            "/vote" => self.act(path, body, crate::credentials::vote).await,
+            "/enroll" | "/claim" if self.gateway() => {
+                let (status, b) = self.forward(method.clone(), path, body).await;
+                if status.is_success() {
+                    self.catch_up().await;
+                }
+                reply(status, b, true)
+            }
+            "/enroll" | "/claim" => {
+                let Some(desk) = &self.credentials else { return refuse(StatusCode::NOT_FOUND, "this node has no issuer of credentials") };
+                match if what == "/enroll" { self.enroll(desk, body).await } else { self.claim(desk, body).await } {
+                    Ok(v) => answer(RpcResponse::Ok(v)),
+                    Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
+                }
+            }
+            _ => refuse(StatusCode::NOT_FOUND, "no such thing here"),
         }
-        let Some(desk) = &self.credentials else { return refuse(StatusCode::NOT_FOUND, "this network has no credentials") };
-        if path == "/credentials/sets"
-            && let Err(r) = self.noted(desk).await
-        {
-            return r;
-        }
-        desk.route(method, path, body).await
     }
 
-    /// Have the gated pool's sets be of the notes there are now.
-    async fn noted(&self, desk: &crate::credentials::Desk) -> Result<(), Reply> {
-        let done = match self.ask(RpcRequest::GetDeskState).await? {
-            RpcResponse::Ok(v) => desk.notes(v).await,
-            RpcResponse::Err(e) => Err(e),
-        };
-        done.map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, &e))
+    /// Ask the state machine, where an answer that is no JSON is an error too.
+    async fn asks(&self, req: RpcRequest) -> Result<Value, String> {
+        match self.ask(req).await {
+            Ok(RpcResponse::Ok(v)) => Ok(v),
+            Ok(RpcResponse::Err(e)) => Err(e),
+            Err(r) => Err(format!("the node does not answer ({})", r.status())),
+        }
     }
 
-    /// Whether `action`, which came with this admission, may go to the state machine. Every action that is submitted here passes by this.
-    async fn admitted(&self, action: &MempoolAction, admission: Option<String>) -> Result<(), Reply> {
-        let Some(desk) = self.credentials.as_ref().filter(|d| d.gates(action)) else { return Ok(()) };
-        self.noted(desk).await?;
-        desk.admit(action.clone(), admission).await.map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))
+    /// Have the ledger know what the issuer has to say, if it does not.
+    pub(crate) async fn issuer_speaks(&self, desk: &crate::credentials::Desk) -> Result<Value, String> {
+        let _one = desk.speaks.lock().await;
+        let at = serde_json::from_value(self.asks(RpcRequest::GetDoors { what: DoorsQuery::Issued }).await?).map_err(|e| e.to_string())?;
+        match desk.next(at).await? {
+            Some(action) => self.asks(RpcRequest::SubmitAction { action }).await,
+            None => Ok(Value::Null),
+        }
+    }
+
+    /// Enroll somebody. The answer is there when the ledger has them.
+    async fn enroll(&self, desk: &crate::credentials::Desk, body: Vec<u8>) -> Result<Value, String> {
+        let slot = desk.enroll(body).await?;
+        self.issuer_speaks(desk).await?;
+        let told = self.asks(RpcRequest::GetDoors { what: DoorsQuery::All }).await?;
+        Ok(json!({ "slot": slot.to_string(), "era": told["era"] }))
+    }
+
+    /// Have the ledger take a claim, and the faucet pay it. Whoever claimed and was not paid claims again for the same address.
+    async fn claim(&self, desk: &crate::credentials::Desk, body: Vec<u8>) -> Result<Value, String> {
+        if !desk.pays_claims() {
+            return Err("nothing is paid for claims here".into());
+        }
+        let c = crate::credentials::claim(&body)?;
+        if let Err(e) = self.asks(RpcRequest::SubmitAction { action: c.action }).await {
+            let owed = self.asks(RpcRequest::GetDoors { what: DoorsQuery::Claim { tag_hex: c.tag.clone() } }).await;
+            if !crate::credentials::acted(&e) || owed.is_ok_and(|o| o["to"] != c.to.as_str()) {
+                return Err(e);
+            }
+        }
+        desk.pay(c.tag).await
     }
 
     async fn rpc(&self, body: Vec<u8>) -> Reply {
@@ -900,11 +961,6 @@ impl Server {
         if self.gateway() && matches!(req, RpcRequest::SubmitAction { .. } | RpcRequest::GetTicketKeys { .. }) {
             let (status, b) = self.forward(Method::POST, "/rpc", body).await;
             return reply(status, b, true);
-        }
-        if let RpcRequest::SubmitAction { action } = &req
-            && let Err(r) = self.admitted(action, None).await
-        {
-            return r;
         }
         match self.ask(req).await {
             Ok(r) => match serde_json::to_vec(&r) {
@@ -918,14 +974,14 @@ impl Server {
     /// An action for the sequencer, of a request that `read` understands.
     async fn act(&self, path: &str, body: Vec<u8>, read: impl FnOnce(&[u8]) -> Result<MempoolAction, String>) -> Reply {
         let (plain, admission) = crate::credentials::split(&body);
-        let action = match read(&plain) {
+        let mut action = match read(&plain) {
             Ok(a) => a,
             Err(e) => return refuse(StatusCode::BAD_REQUEST, &e),
         };
+        if let Some(a) = admission {
+            crate::credentials::with_admission(&mut action, a);
+        }
         if !self.gateway() {
-            if let Err(r) = self.admitted(&action, admission).await {
-                return r;
-            }
             return self.asked(RpcRequest::SubmitAction { action }).await;
         }
         let mint = Proofs::of(&action);
@@ -1548,9 +1604,25 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         None => vec![base_url(&manifest.sequencer_url)],
     };
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
+    let issuer = credentials.clone();
     let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
+    }
+    if let Some(desk) = issuer {
+        let (server, mut stopping) = (server.clone(), stopping.clone());
+        tasks.spawn(async move {
+            // The first word, that of each day, and what the operator orders.
+            while !*stopping.borrow() {
+                if let Err(e) = server.issuer_speaks(&desk).await {
+                    eprintln!("the issuer's word is not in the ledger yet: {e}");
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(SPEAKS) => {}
+                    () = set(&mut stopping) => {}
+                }
+            }
+        });
     }
     tasks.spawn(accept_loop(listener, server, stopping));
     Ok(Daemon { addr, onion_addr, stop, core: core_tx, ended, tasks })

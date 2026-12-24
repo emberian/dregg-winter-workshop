@@ -15,7 +15,7 @@ An SD-JWT is signed with ES256, so a presentation of one is as strong as P-256 a
 
 ## The two outputs
 
-**A scope tag.** `vcScopeNullifier` is a hash of the schema, the credential's blinding factor and a scope that the venue names: a faucet's day, a poll, a day at a pool's door. One credential has one tag a scope, from whatever address it comes. Two scopes' tags of one credential cannot be matched without the blinding factor (`CredentialGate.unlinkable_across_scopes`).
+**A scope tag.** `vcScopeNullifier` is a hash of the schema, the credential's blinding factor and a scope that the venue names: a faucet's day, a poll, a day at a pool's door. One credential has one tag a scope, from whatever address it comes. Two scopes' tags of one credential cannot be matched without the blinding factor (`CredentialGate.unlinkable_across_scopes`). In a blinded credential nobody but its holder has that. The leaf that the issuer signs has a hash of it.
 
 A venue keeps a book of the tags it has seen and takes each once. So a scope sees no more acts than there are credentials: those that an issuer enrolled in its tree, and those that a standard issuer signed (`door_sybil_bound`).
 
@@ -53,42 +53,43 @@ ML-DSA-65 is available elsewhere as a key of an account: a quorum of devices und
 
 **A day at a door is one scope.** All the trades that one credential makes in a day come with one tag. The note stays hidden, and whoever sees the admissions sees which trades are one person's (`door_scope`).
 
-**Know who checks. In a pool behind a door, the sequencer checks admissions before it takes an offer into a batch. The batch's own proof does not say that it did. The committee and Solana do not check it again.
+**Everybody who makes a batch checks who came in.** A claim, a vote and a trade behind the pool's door are actions of the ledger. Each producer, each member of the committee and each node that makes the batch again checks the presentation, the tag and the note's innocence, and a batch that let somebody in whom the policy does not gets no certificate. So a credential acts once in a scope, whichever node it goes to. The digest of the used tags, the votes and the issuer's list is in the state of one account of the ledger, beside the directory of names. Solana's own check does not speak of admissions: it takes the committee's word, as it does for names.
 
-## Run an issuer and its doors
+## Run a network with credentials
 
-No public network has credentials. A network of your own with one sequencer can: the sequencer is then an issuer that enrols whoever asks, under whatever they say, and keeps the doors of a faucet, a poll and, if you like, of the shielded pool. A network with many producers refuses to start with it, because the book of used tags is one sequencer's.
-
-1. Make the issuer's key: `solana-squared credentials issuer-key --file <dir>/keys/issuer.key`.
-2. Start the [faucet](operating.md) if claims are to be paid.
-3. Add this to the sequencer's TOML file and start the sequencer again:
-
-```toml
-[credentials]
-issuer_key_file = "<dir>/keys/issuer.key"
-dir = "<dir>/credentials"           # its journal, and your commands
-faucet = "http://127.0.0.1:18991"   # leave it out, and no claim is paid
-gated_pool = true                   # the shielded pool takes a trade only with an admission
-region = 756                        # whose adults may trade there
-
-[credentials.poll]
-id = 1                              # another question takes another id
-question = "Which should this network add next?"
-options = ["A second pool", "Another token"]
-```
-
-`GET /credentials` says what the doors ask, and the web app has a Credentials page in its menu.
+On your machine, with an issuer that enrols whoever asks under whatever they say, a faucet that pays each credential once a day, and a poll:
 
 ```sh
-solana-squared credentials revoke   --config <sequencer.toml> --slot <place in the issuer's tree>
+solana-squared localnet up --dir net --credentials               # add --gated-pool for a door before the shielded pool
+```
+
+`GET /credentials` then says what the doors ask, and the web app has a Credentials page in its menu. It works the same with many producers (`--profile samasika`).
+
+For a network that others join, `solana-squared keygen --credentials [--gated-pool]` writes the same files:
+
+* `[genesis_credentials]` in `network.toml`, which every node reads: the issuer's public key, `gated_pool`, `region` (whose adults may trade behind the door) and `[genesis_credentials.poll]`. A network has it from its beginning. A node with another table makes other batches than the rest.
+* `[credentials]` in the TOML file of the first node that makes batches: `issuer_key_file`, `dir` for the issuer's journal, and `faucet`, the URL of the process that pays claims. Start that one as in [A faucet](operating.md#a-faucet), at that address. Without `faucet` no claim is paid, and the poll and the pool work.
+
+To put your own issuer in, make its key with `solana-squared credentials issuer-key --file issuer.key`. It prints what `issuer_pubkey_hex` is.
+
+```sh
+solana-squared credentials revoke   --config <sequencer.toml> --slot <place in the issuer's list>
 solana-squared credentials mark-bad --config <sequencer.toml> --place <place of the note>
 ```
 
-The issuer's tree has room for 1,024 people for as long as `dir` is kept: a revoked one keeps the place, and a new day frees none. The pool's clean set has room for 4,096 notes, and the owner of a later one cannot trade there.
+Both reach the ledger within seconds, by a word that the issuer signs. After a revocation no list from before counts, so a proof that was on its way is made again.
+
+Know these limits:
+
+* The issuer's list has room for 1,024 people for as long as `dir` is kept. A revoked one keeps the place.
+* The clean set has room for 4,096 notes, and the owner of a later one cannot trade behind the door.
+* The issuer's day is the scope of a claim and of the door. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
+* A batch takes sixteen names, letters, claims and votes together.
+* An exit or a renewal needs no admission. The notes that it makes without one are not clean, and cannot be traded there.
 
 ## Whom you trust
 
-* **On a network of ours the issuer and the venues are one process.** The sequencer that has `[credentials]` enrols people, checks for the faucet, counts the poll and keeps the pool's door. It is given each blinding factor at enrolment. So its operator can tell whose any tag is, and a vote is not secret from whoever counts it.
-* **The issuer** decides who is enrolled and how often. It knows every credential's attributes and blinding factor, so it can recognize its own holders' tags at any venue.
-* **Whoever publishes the clean and the bad set** decides which deposits are innocent.
+* **The issuer** decides who is enrolled and how often, and says which day it is. It knows every credential's attributes. Of the blinding factor it is given a hash, so neither it nor a venue can tell whose a tag is (`CredentialGate.unlinkable_by_issuer`). That holds on a network of ours too, where the issuer is a part of the first producer's node. Where few people have the attributes that a venue asks to see, those say a lot by themselves.
+* **Whoever publishes the clean and the bad set** decides which deposits are innocent. Here the ledger's rules make the clean one, and the issuer the bad one.
+* **The faucet** can fail to pay what the ledger says it owes. The ledger takes one claim a day from a credential, so there is no second one to pay.
 * **The venue** learns the shown attributes and the tag.

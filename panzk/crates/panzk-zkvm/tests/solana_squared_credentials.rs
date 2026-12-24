@@ -14,7 +14,7 @@ use panzk_zkvm::solana_squared::credentials::{
 };
 use panzk_zkvm::solana_squared::shielded_note::{Owned, Spending, note_asset, owner_of};
 use panzk_zkvm::standard_vc::{self, Format, HolderMessage, Pending};
-use panzk_zkvm::uniform_blind_vc::IssuerEraHeartbeat;
+use panzk_zkvm::uniform_blind_vc::{IssuerEraHeartbeat, vc_hold};
 
 const E80: BinZkProfile = BinZkProfile::Everyday80;
 const SCHEMA: u64 = 7;
@@ -36,12 +36,14 @@ fn policy(issuer: &Issuer, association: Option<usize>) -> CredentialPolicy {
 }
 
 fn enrolled(issuer: &mut Issuer, attrs: [u64; 6], blind: u64) -> Credential {
-    let slot = issuer.enroll(attrs, [blind, blind ^ 0x1111, blind.rotate_left(17)]).unwrap();
-    issuer.credential(slot).unwrap().unwrap()
+    let blind = [blind, blind ^ 0x1111, blind.rotate_left(17)];
+    let slot = issuer.enroll(attrs, vc_hold(&blind)).unwrap();
+    assert_eq!(issuer.credential(slot, [1, 2, 3]).unwrap(), None, "to anybody else it is nobody's");
+    issuer.credential(slot, blind).unwrap().unwrap()
 }
 
 fn standing<'a>(heartbeats: &'a [IssuerEraHeartbeat], issuer: &'a Issuer, sets: Option<Sets>) -> Standing<'a> {
-    Standing { heartbeats, wheel: Some(issuer.wheel()), era: issuer.era(), slot: 1_000, sets }
+    Standing { heartbeats, wheel: None, era: issuer.era(), slot: 1_000, sets }
 }
 
 fn shown(p: &CredentialPolicy, c: &Credential, kind: &[u8], window: u64, subject: &[u8; 32], seed: u8) -> Admission {
@@ -58,7 +60,7 @@ fn a_credential_acts_once_in_a_scope_from_any_address_and_says_nothing_else() {
     let child = enrolled(&mut issuer, [17, 756, 1, 0, 0, 0], 0xC41D);
     let abroad = enrolled(&mut issuer, [40, 840, 1, 0, 0, 0], 0xAB0AD);
     // Each credential is of the tree as it was when its holder came, and the issuer's last word is of the tree with all three.
-    let [alice, child, abroad] = [alice, child, abroad].map(|c| issuer.credential(c.slot).unwrap().unwrap());
+    let [alice, child, abroad] = [alice, child, abroad].map(|c| issuer.credential(c.slot, c.blind).unwrap().unwrap());
     let heartbeats = [issuer.word().unwrap().1];
     let s = standing(&heartbeats, &issuer, None);
     let mut book = ScopedActionBook::default();
@@ -101,14 +103,14 @@ fn a_credential_acts_once_in_a_scope_from_any_address_and_says_nothing_else() {
     assert_eq!(claim(&venue, &s, &mut book, b"faucet", 9, &[0xAB; 32], &d), Err(Refused::Attribute(1)));
 
     // The issuer revokes Alice for day 11 before she comes.
-    let day11 = scope_id(&p.venue, b"faucet", 11);
     let e = shown(&p, &alice, b"faucet", 11, &to_alice, 8);
-    issuer.revoke(alice.slot, &[day11]).unwrap();
-    let s = standing(&heartbeats, &issuer, None);
-    assert_eq!(claim(&venue, &s, &mut book, b"faucet", 11, &to_alice, &e), Err(Refused::Revoked));
+    issuer.revoke(alice.slot).unwrap();
+    let without = [issuer.word().unwrap().1];
+    let s = standing(&without, &issuer, None);
+    assert_eq!(claim(&venue, &s, &mut book, b"faucet", 11, &to_alice, &e), Err(Refused::Stale));
     // In the next era she is in no tree, and a proof against the old one is stale.
     issuer.advance(41).unwrap();
-    assert_eq!((issuer.enrolled(), issuer.credential(alice.slot).unwrap()), (2, None));
+    assert_eq!((issuer.enrolled(), issuer.credential(alice.slot, alice.blind).unwrap()), (2, None));
     let later = [issuer.word().unwrap().1];
     let s = standing(&later, &issuer, None);
     let f = shown(&p, &alice, b"faucet", 12, &to_alice, 9);

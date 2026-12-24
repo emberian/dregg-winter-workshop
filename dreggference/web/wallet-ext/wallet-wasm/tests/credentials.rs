@@ -9,7 +9,7 @@ use solana2_prover::{check, prove};
 use solana2_wallet::engine::credentials::{HeldCheck, claim_subject, scope_id, vote_subject};
 use solana2_wallet::json::hex;
 use solana2_wallet::tab::{PqSignature, PqVerifierKey, TabSigner};
-use solana2_wallet::uniform_blind_vc::{IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, issuer_pk_digest, vc_attr_leaf};
+use solana2_wallet::uniform_blind_vc::{IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, issuer_pk_digest, vc_held_leaf, vc_hold};
 use solana2_wallet::{call, open, take_job};
 
 const SCHEMA: u64 = 0x5351_4944_0000_0001;
@@ -72,7 +72,7 @@ impl List {
     fn of(seed: u8, people: &[Option<([u64; 6], u64)>]) -> Self {
         let issuer = TabSigner::mldsa44([seed; 32]);
         let pk = issuer_pk_digest(&issuer.verifier_key());
-        let leaves = people.iter().map(|p| p.map_or([0; 32], |(attrs, who)| vc_attr_leaf(SCHEMA, ERA, &pk, &attrs, &blind(who)))).collect();
+        let leaves = people.iter().map(|p| p.map_or([0; 32], |(attrs, who)| vc_held_leaf(SCHEMA, ERA, &pk, &attrs, &vc_hold(&blind(who))))).collect();
         List { issuer, leaves }
     }
 

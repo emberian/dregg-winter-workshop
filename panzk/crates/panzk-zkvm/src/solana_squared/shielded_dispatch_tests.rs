@@ -46,8 +46,9 @@ fn key(issuer: &Issuer) -> CellKey {
 }
 
 /// An operator of grid 42 who is enrolled.
-fn operator(issuer: &mut Issuer, blind: u64) -> u64 {
-    issuer.enroll([3, 42, 0, 0, blind, 0], [blind, blind ^ 0x1111, blind.rotate_left(17)]).unwrap()
+fn operator(issuer: &mut Issuer, blind: u64) -> (u64, [u64; 3]) {
+    let held = [blind, blind ^ 0x1111, blind.rotate_left(17)];
+    (issuer.enroll([3, 42, 0, 0, blind, 0], crate::uniform_blind_vc::vc_hold(&held)).unwrap(), held)
 }
 
 fn enrol(c: &Cell, who: &Credential, word: &IssuerEraHeartbeat, plant: Digest, seed: u8) -> Move {
@@ -59,7 +60,7 @@ fn enrol(c: &Cell, who: &Credential, word: &IssuerEraHeartbeat, plant: Digest, s
 fn two_operators_serve_a_demand_and_collect_in_notes() {
     let mut issuer = Issuer::new([3; 32], 7, 40).unwrap();
     let slots = [operator(&mut issuer, 0xA11CE), operator(&mut issuer, 0xB0B)];
-    let who = slots.map(|s| issuer.credential(s).unwrap().unwrap());
+    let who = slots.map(|(s, b)| issuer.credential(s, b).unwrap().unwrap());
     let word = issuer.word().unwrap().1;
     let mut c = Cell::new(key(&issuer), &INST, &short(&at()), 0);
     assert_eq!(go(&mut c, Move::Ask, [1; 50], 1), 30);

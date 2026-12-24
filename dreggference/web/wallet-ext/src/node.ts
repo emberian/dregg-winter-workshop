@@ -99,9 +99,9 @@ export type NodeBatch = { seq: string; header_hex: string; settled: boolean; exi
 export type NodeAccount = { opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
 
 /** The directory of names after the last certified batch: its root, and the account whose state that is (`solana_squared_node::names`). */
-export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string };
+export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string; doors_hex: string };
 /** The studio of generative pieces, whose root is in the same account's state. */
-export type NodeStudio = { account: NodeAccount | null; key_hex: string; names_hex: string; studio_hex: string; pieces: number; room?: number; profile: string };
+export type NodeStudio = { account: NodeAccount | null; key_hex: string; names_hex: string; studio_hex: string; doors_hex: string; pieces: number; room?: number; profile: string };
 export type NodeLetter = { number: string; envelope_hex: string };
 /** The node has another directory by now than the one it was asked of. */
 export class Changed extends Error {}
@@ -155,7 +155,7 @@ export class Node {
   issuerList(): Promise<NodeTree> { return this.#ask("/credentials/tree"); }
   /** The gated pool's association sets, whole. */
   associationSets(): Promise<NodeSets> { return this.#ask("/credentials/sets"); }
-  enroll(body: { attrs: string[]; blind: string }): Promise<{ slot: string; era: string }> { return this.#ask("/credentials/enroll", JSON.stringify(body)); }
+  enroll(body: { attrs: string[]; hold: string }): Promise<{ slot: string; era: string }> { return this.#ask("/credentials/enroll", JSON.stringify(body)); }
   claimOnce(body: { kind: string; window: string; to: string; admission: string }): Promise<{ tag: string; paid: Record<string, unknown> }> { return this.#ask("/credentials/claim", JSON.stringify(body)); }
   vote(body: { poll: string; choice: number; admission: string }): Promise<{ tag: string; tally: number[] }> { return this.#ask("/credentials/vote", JSON.stringify({ ...body, choice: String(body.choice) })); }
   studio(): Promise<NodeStudio> { return this.#ask("/studio"); }

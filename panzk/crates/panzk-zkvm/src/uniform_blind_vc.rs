@@ -5,7 +5,7 @@
 //! `dsig_slab::slab_circuit` (`run_hidden` + `ZKU1`):
 //!
 //! - **1-Block `TurboSHAKE256` Blinded Attribute Leaf** (`133 B <= 135 B`): binds
-//!   `(schema_id, issuer_epoch, issuer_pk_digest, attrs[0..6], holder_blind[0..3])` and authenticates
+//!   `(schema_id, issuer_epoch, issuer_pk_digest, attrs[0..6], vc_hold(holder_blind))` and authenticates
 //!   enrollment in the issuer's `ML-DSA-44`-attested 4-ary `TurboSHAKE256` credential accumulator.
 //! - **Selective Disclosure + Range Predicate + Optional Scope Pseudonym**: reveals only attributes
 //!   enabled in `disclose_mask`, proves `range_lo <= attrs[0] <= range_hi` in zero knowledge, and
@@ -501,7 +501,7 @@ mod tests {
         let attrs = [25u64, 9001, 100, 777, 1337, 99];
         let holder_blind = [0xA1B2_C3D4_E5F6_0718u64, 0x1122_3344_5566_7788, 0xCAFE_BABE_DEAD_BEEF];
         let pk_dig = issuer_pk_digest(&issuer.verifier_key());
-        let attr_leaf = vc_attr_leaf(schema_id, issuer_epoch, &pk_dig, &attrs, &holder_blind);
+        let attr_leaf = vc_held_leaf(schema_id, issuer_epoch, &pk_dig, &attrs, &vc_hold(&holder_blind));
 
         let mut cred_tree = QuadMerkleTree::new(UNIFORM_CRED_DEPTH);
         let cred_slot = 137usize;
@@ -600,12 +600,12 @@ mod tests {
         assert_eq!(st_1hop.pub_io(), st_2hop.pub_io(), "hop count must not leak into public statement");
 
         // Direct DRGLINK/BUS/v1 byte-for-byte parity with `dreggference_wire::coreceipt_flash::bus_port_commitment`.
-        let attr_leaf = vc_attr_leaf(
+        let attr_leaf = vc_held_leaf(
             fx.schema_id,
             fx.issuer_epoch,
             &issuer_pk_digest(&fx.issuer.verifier_key()),
             &fx.attrs,
-            &fx.holder_blind,
+            &vc_hold(&fx.holder_blind),
         );
         let mut payload80 = [0u8; 80];
         payload80[0..32].copy_from_slice(&attr_leaf);

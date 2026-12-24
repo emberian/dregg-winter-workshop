@@ -16,9 +16,8 @@
 //! every lamport that a settled batch pays ([`Faucet::pays_out`]). It pays the fee, which is what the exit cost its owner in the ledger, and nothing else: an exit too small to open
 //! its address stays in the vault until there is something at that address ([`crate::ops::pay_exits`]). If the process stops, anybody can still ask, the wallet among them.
 //!
-//! **Claims.** `POST /credentials/claim` pays whoever has a credential ([`crate::credentials`]), once a day each, whatever account it names and wherever it asks from. The
-//! sequencer passes the claim on, and this process asks the node back whether it is good, as it asks it for accounts: so nobody is paid for having come here past the
-//! sequencer. All of it goes to the account in the ledger, since that is the address the credential's proof names.
+//! **Claims.** `POST /credentials/claim` pays what the ledger owes under the tag of a credential ([`crate::doors`]). The ledger takes a claim once a day from each credential and has
+//! written down whom it names. This process asks its node for that, and pays each tag once.
 //!
 //! What it paid is in a file, a line each, that is read at the start: so a restart pays nobody twice. A line has the account that was paid, or the tag of the
 //! credential on that day.
@@ -40,7 +39,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::{NetworkManifest, decode_hex_exact};
-use crate::credentials::{CLAIM_BYTES, ClaimRequest};
+use crate::credentials::Owed;
 use crate::l1::{L1Adapter as _, SolanaRpcL1Client, Unlanded};
 use crate::net::{Reply, refuse, reply};
 
@@ -203,19 +202,28 @@ impl Faucet {
         self.once(who, "the faucet has paid this account", who, to, self.o.above)
     }
 
-    /// Pay the account that a credential's claim names, once a day. The node checks the claim and says the credential's tag of the day.
+    /// Pay what the ledger owes under a credential's tag, once. The ledger took the claim, and says whom it names.
     fn claim(&self, body: &[u8]) -> Result<Value, String> {
-        let r: ClaimRequest = serde_json::from_slice(body).map_err(|e| format!("the request: {e}"))?;
-        let to = decode_hex_exact::<32>("to", &r.to)?;
-        let asked = ureq::post(&format!("{}/credentials/check", self.node)).timeout(Duration::from_secs(60)).set("content-type", "application/json").send_bytes(body);
-        let said: Value = match asked {
-            Ok(a) | Err(ureq::Error::Status(_, a)) => a.into_json().map_err(|e| format!("the node: {e}"))?,
-            Err(e) => return Err(format!("the node: {e}")),
+        let Owed { tag } = serde_json::from_slice(body).map_err(|e| format!("the request: {e}"))?;
+        let tag = decode_hex_exact::<32>("tag", &tag)?;
+        let owed = || {
+            let asked = ureq::get(&format!("{}/credentials/claim/{}", self.node, hex::encode(tag))).timeout(Duration::from_secs(20)).call();
+            match asked {
+                Ok(a) | Err(ureq::Error::Status(_, a)) => a.into_json::<Value>().map_err(|e| format!("the node: {e}")),
+                Err(e) => Err(format!("the node: {e}")),
+            }
         };
-        if let Some(e) = said["error"].as_str() {
-            return Err(e.into());
-        }
-        let tag = decode_hex_exact::<32>("the node's answer", said["ok"]["tag"].as_str().unwrap_or(""))?;
+        // The node may be a batch behind the one that took the claim.
+        let until = Instant::now() + Duration::from_secs(20);
+        let said = loop {
+            let said = owed()?;
+            match said["error"].as_str() {
+                None => break said,
+                Some(e) if Instant::now() >= until => return Err(e.into()),
+                Some(_) => std::thread::sleep(Duration::from_millis(500)),
+            }
+        };
+        let to = decode_hex_exact::<32>("the node's answer", said["ok"]["to"].as_str().unwrap_or(""))?;
         // What L1 cannot bring into the ledger comes back here: nobody may have a key for that address there.
         let paid = self.once(tag, &Refused::AlreadyActed.to_string(), to, self.me, 0)?;
         Ok(json!({ "tag": hex::encode(tag), "paid": paid }))
@@ -320,6 +328,7 @@ impl Faucet {
         };
         match (req.method().clone(), req.uri().path()) {
             (Method::GET, "/faucet") => done(Ok(self.offers())),
+            (Method::GET, "/ready" | "/health") => done(Ok(Value::Null)),
             (Method::POST, "/faucet") => {
                 let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), 1024).collect()).await else {
                     return refuse(StatusCode::BAD_REQUEST, "a body that is no request");
@@ -355,7 +364,7 @@ impl Faucet {
                 }
             }
             (Method::POST, "/credentials/claim") => {
-                let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), CLAIM_BYTES).collect()).await else {
+                let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), 1024).collect()).await else {
                     return refuse(StatusCode::BAD_REQUEST, "a body that is no claim");
                 };
                 let body = body.to_bytes();

@@ -69,6 +69,8 @@ mod light;
 mod agile;
 #[path = "multi_node/bounty.rs"]
 mod bounty;
+#[path = "multi_node/credentials.rs"]
+mod credentials;
 #[path = "multi_node/faults.rs"]
 mod faults;
 #[path = "multi_node/names.rs"]

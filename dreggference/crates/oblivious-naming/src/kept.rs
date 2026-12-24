@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What a Solana² ledger's committee keeps beside the ledger, and where whoever reads it finds its root: the state of one account is of the directory of names and
-//! of the studio's collection of pieces (`solana_squared_node::names`, `panzk_zkvm::solana_squared::collection`). A reader of one is told the digest of the other.
+//! What a Solana² ledger's committee keeps beside the ledger, and where whoever reads it finds its root: the state of one account is of the directory of names, of
+//! the studio's collection of pieces and of the doors that take a credential (`solana_squared_node::{names, doors}`, `panzk_zkvm::solana_squared::collection`). A reader of
+//! one is told the digests of the others.
 
 use dsig_field::keccak::digest50_framed;
 
@@ -30,9 +31,9 @@ pub(crate) fn first(d: [u8; 50]) -> [u8; 32] {
     d[..32].try_into().expect("32 bytes")
 }
 
-/// The account's state, of [`names`](super::ledger::names) and the commitment of the studio's collection.
-pub fn state(names: &[u8; 32], studio: &[u8; 50]) -> [u8; 32] {
-    first(digest50_framed(b"solana-squared.kept/v1", &[names, studio]))
+/// The account's state, of [`names`](super::ledger::names), the commitment of the studio's collection, and the digest of the doors, which is zeros where a ledger has none.
+pub fn state(names: &[u8; 32], studio: &[u8; 50], doors: &[u8; 32]) -> [u8; 32] {
+    first(digest50_framed(b"solana-squared.kept/v2", &[names, studio, doors]))
 }
 
 /// What the proofs of the studio's pieces are bound to in place of an account: the ledger whose instance is `instance`.
