@@ -206,7 +206,8 @@ def run (args : List String) : IO UInt32 := do
     unless x.env == AgileVerifierEnv.env do throw (IO.userError s!"{name}: the interface is not AgileVerifierEnv.env")
     unless goalOf goal == some x.goal do throw (IO.userError s!"{name}: the goal is not the one AgileVerifierEnv writes of its arguments")
     unless EnvGrounded.ordered x.env.consts do throw (IO.userError s!"{name}: a constant of the interface comes before one it is defined by")
-    let f ← ok name (proveFlat x.env fuel x.goal x.proof x.pubSpecs)
+    -- Three searches, not the eight of `proveFlat` as it stands, for one to four rows more in a hundred.
+    let f ← ok name (proveFlat x.env fuel x.goal x.proof x.pubSpecs (step := 40) (rounds := 3))
     unless statementOk f.shape x.env f.pubWords do throw (IO.userError s!"{name}: statementOk refuses")
     let wit := zlwit f
     IO.println s!"{name}: {x.order.size} declared constants, {x.slots.length} private; rows L {f.L.size} E {f.E.size} F {f.F.size} (live facts {f.liveFacts}); pubIo {f.pubIo.size} words; zlwit {wit.utf8ByteSize} bytes; {(← IO.monoMsNow) - t₀} ms"
