@@ -8,7 +8,7 @@
 //! (`solana_slot::Level`): a receipt of one level is refused by the other level's receiver.
 //!
 //! Inputs: [`Capture`]'s files under the repository and the bank step under a directory of
-//! `$SOLANA_BLOCK_DIR`.
+//! `$SOLANA_BLOCK_DIR` (`solana-consensus-emit <dir>/482658308 replay block-482658308.bank`).
 //!
 //! ```sh
 //! DSIG_THREADS=1 SOLANA_BLOCK_DIR=... cargo test --locked -p panzk-zkvm --features lean-native --test solana_slot \
@@ -58,7 +58,7 @@ fn length_words(bytes: &[u8]) -> Vec<usize> {
 }
 
 /// Where the first change of a shape (`PanZk.Solana.BankOpen.encode`) has its differing word and,
-/// after it, the flag of its record index. The change must be a pair: another word is then another
+/// after it, the flag that its old side is read. The change must be a pair: another word is then another
 /// circuit.
 fn first_diff_at(shape: &[u8]) -> usize {
     let number = |at: &mut usize| {
@@ -286,17 +286,18 @@ fn binds_its_parts<L: Level, Other: Level>() {
     let at = first_diff_at(&receipt.shape);
     let e = with_shape(&|s| s[at] = (s[at] + 1) % 24);
     assert!(e.starts_with("bank: "), "one differing word moved is another circuit, which the proof is not for: {e}");
-    let e = with_shape(&|s| {
-        s[at + 1] = 1;
-        s.insert(at + 2, 0);
-    });
-    assert!(e.contains("does not check"), "an old side read from a record: {e}");
+    let e = with_shape(&|s| s[at + 1] = 1);
+    assert!(e.contains("does not check"), "an old side read from a record that no pick names: {e}");
     let e = with_shape(&|s| s[at] = 24);
     assert!(e.contains("does not check"), "a differing word past the root output: {e}");
     let e = with_shape(&|s| s.push(0));
     assert!(e.contains("not one shape"), "a byte after the shape: {e}");
     // 2,000 closed accounts of 10 MiB each: refused by the count of their chunks.
-    let e = with_shape(&|s| *s = [&[0xd0, 15][..], &[1, 0x80, 0x80, 0x80, 5, 0, 0, 0, 0, 0, 0].repeat(2000)[..]].concat());
+    // One form with its count, the order of the 2,000 addresses, no picks.
+    let order = (0..2000u16).flat_map(|m| if m < 128 { vec![m as u8] } else { vec![(m % 128) as u8 + 128, (m / 128) as u8] });
+    let closed: Vec<u8> =
+        [1, 1, 0x80, 0x80, 0x80, 5, 0, 0, 0, 0, 0, 0, 0xd0, 15, 0xd0, 15].into_iter().chain(order).chain([0]).collect();
+    let e = with_shape(&|s| s.clone_from(&closed));
     assert!(e.contains("chunks, past the limit"), "a shape past the limit: {e}");
     // A different parent bank hash held: the bank step's public words move.
     let mut h = held.clone();
