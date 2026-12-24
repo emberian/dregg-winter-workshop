@@ -211,6 +211,17 @@ receiver's theorems (`SemVmHiddenBookSound`, `SemVmHiddenLayoutWf`) are stated f
 entries; extending `SemVmLinks.Trace` with this entry is open. The books emitted before this one keep
 the entry they had: `dag_tally` is the only root-bound book.
 
+**Who names a `pre_root` under the `SVE1` entry** (every receiver of the tree, read on 2026-12-24). The step, venue and Samasika
+receivers are of state books and not in this list.
+* `zolean`, `fp_checkpoint` with its payment cycle, and the HOL and upgrade frontiers of `fixed_point_recursion`: the receiver works out
+  `settled_root` itself, as a hash over `pre_root` and the next root or the goal. So the settled root names the predecessor, and that the run
+  read it is what the book's own theorem says, not the entry's.
+* `market/mandate/debit.rs`: `pre_root` is a digest of the call's context, so the proof is of that call. It is the root of nothing.
+* `witnessed_call`, `anchor_powercall/stitched.rs`: zero, and refused otherwise.
+* `co_receipt`: a maker's pin may ask for a `pre_root` (`required_pre_root`). Until 2026-12-24 it compared the statement's word, which
+  a prover chooses under this entry. Now it asks that the book opens it, and a membrane's book may be a root-bound one
+  (`a_pinned_pre_root_is_one_the_book_opens`).
+
 **Rust.** `SemVmProgram::from_lean_root_bound_book_bytes`, `opens_pre_root`, `embedded_dag_tally`.
 `forged_pre_root_in_arena_hash_ptr_is_refused` presents an honest run as a transition from another
 root: the verifier refuses it, and accepts it with the entry replaced by the pinned one over the same

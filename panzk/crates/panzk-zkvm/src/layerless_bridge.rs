@@ -1245,7 +1245,7 @@ mod tests {
             required_commit48: Some(sem_stmt.bus_commit48),
             kind: SemBusPredicateKind::SemDslBook {
                 vk: sem_cap.vk_semdsl.clone(),
-                required_pre_root: Some([0; 4]),
+                required_pre_root: None,
                 bind_amount_to_arg0: false,
             },
         };

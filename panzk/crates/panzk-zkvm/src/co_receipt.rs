@@ -412,6 +412,7 @@ pub enum SemBusPredicateKind {
     /// Any Lean-emitted `SemDsl` (`SVB6` `.sembook`) residual program proved in hiding ZK.
     SemDslBook {
         vk: SemDslMembraneVk,
+        /// The root that the run starts from. Only a root-bound book opens it ([`SemDslMembraneVk::opens_pre_root`]): with any other book a pin that asks for one is met by nothing.
         required_pre_root: Option<[u64; 4]>,
         bind_amount_to_arg0: bool,
     },
@@ -783,6 +784,11 @@ impl SemBusPredicateDischarge {
                     ));
                 }
                 if let Some(req_pre) = required_pre_root {
+                    if !vk.opens_pre_root() {
+                        return Err(CoReceiptError::SemBusPredicateRejected(
+                            "SemDslBook pins a pre_root that its book does not open".into(),
+                        ));
+                    }
                     if &stmt.sem_statement.pre_root != req_pre {
                         return Err(CoReceiptError::SemBusPredicateRejected(
                             "SemDslBook pre_root mismatch".into(),
@@ -2829,6 +2835,58 @@ mod tests {
     fn sample_captured_membrane(hidden: [u64; 2], salt: [u64; 4]) -> CapturedMembrane {
         let (tables, spec) = canonical_vault_caveat_spec();
         capture_membrane(&tables, &spec, &[0u64, 0x3, 100], &hidden, salt).unwrap()
+    }
+
+    /// A pin with a `pre_root` is met by a run of a root-bound book from that root, and by no run of a book that does not open it, whatever its statement says.
+    #[test]
+    fn a_pinned_pre_root_is_one_the_book_opens() {
+        use crate::defeasible_intent::{DEFEASIBLE_POLICY_SEMBOOK, PolicyFactInput};
+        use crate::residual_membrane::{capture_semdsl_membrane, prove_semdsl_membrane_fill};
+        use crate::sem_vm::HashSpongeKind;
+        const TALLY: &[u8] = include_bytes!("../artifacts/sem_vm/dag_tally.semroot");
+        const SCHEMA: u64 = 7;
+        let profile = BinZkProfile::Everyday80;
+        let asks = |vk: &SemDslMembraneVk, root| SemBusPredicatePin {
+            bus_schema: vk.bus_schema,
+            required_commit48: None,
+            kind: SemBusPredicateKind::SemDslBook { vk: vk.clone(), required_pre_root: root, bind_amount_to_arg0: false },
+        };
+        let filled = |cap: &_, args: [u64; 2]| {
+            let (stmt, proof) = prove_semdsl_membrane_fill(cap, args[0], args[1], profile, [5; 32]).unwrap();
+            SemBusPredicateDischarge { commit48: stmt.bus_commit48, payload: SemBusDischargePayload::SemDslBook { stmt, proof } }
+        };
+
+        // A tree of depth 16 whose leaves are all alike: the root's record in cells 0 and 1, the root node's pointer in cell 2, a node every 8 cells.
+        let mut blocks = vec![[1u64; 8]];
+        for d in 0..16 {
+            let c = HashSpongeKind::TurboShake12.hash64(blocks[d]);
+            blocks.push(core::array::from_fn(|i| c[i % 4]));
+        }
+        let root = HashSpongeKind::TurboShake12.hash64(blocks[16]);
+        let mut arena = [&root[..], &[8], &[0; 11]].concat();
+        for i in 0..=16 {
+            let next = 8 * (i as u64 + 2);
+            arena.extend(blocks[16 - i]);
+            arena.extend([next, next, 0, 0, 0, 0, 0, 0]);
+        }
+        let tally = capture_semdsl_membrane(TALLY, 0, 64, SCHEMA, root, &arena, [9, 8, 7, 6]).unwrap();
+        let from_root = filled(&tally, [0, 3 << 16 | 0xff]);
+        from_root.verify(&asks(&tally.vk_semdsl, Some(root)), 0, profile).unwrap();
+        let other = [root[0] ^ 1, root[1], root[2], root[3]];
+        from_root.verify(&asks(&tally.vk_semdsl, Some(other)), 0, profile).unwrap_err();
+        let mut says = from_root;
+        let SemBusDischargePayload::SemDslBook { stmt, .. } = &mut says.payload else { unreachable!() };
+        stmt.sem_statement.pre_root = other;
+        says.verify(&asks(&tally.vk_semdsl, Some(other)), 0, profile).unwrap_err();
+
+        // The policy's book proves under any root that the prover names.
+        let facts = PolicyFactInput { base_facts: 0b1000_0011, observed_slippage_bps: 12, max_slippage_bps: 50, now_slot_low: 100 };
+        let window = PolicyWindowInput { expiry_slot_low: 500, fill_amount: 100, max_fill_amount: 1_000 };
+        let policy = capture_semdsl_membrane(DEFEASIBLE_POLICY_SEMBOOK, 0, 16, SCHEMA, other, &[1, 2, 3, 4], [9, 8, 7, 6]).unwrap();
+        let named = filled(&policy, [facts.pack(), window.pack()]);
+        named.verify(&asks(&policy.vk_semdsl, None), 0, profile).unwrap();
+        let e = named.verify(&asks(&policy.vk_semdsl, Some(other)), 0, profile).unwrap_err();
+        assert!(format!("{e:?}").contains("does not open"), "{e:?}");
     }
 
     /// A `PqTlsnFact` pin names a server and pins roots. The `zktls-oracle-price` receipt's fact

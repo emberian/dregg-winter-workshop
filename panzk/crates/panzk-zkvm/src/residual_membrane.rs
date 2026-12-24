@@ -1365,7 +1365,7 @@ impl PartialEq for SemDslMembraneVk {
 impl Eq for SemDslMembraneVk {}
 
 impl SemDslMembraneVk {
-    /// Load a Lean-emitted `SVB6` `SemDsl` `.sembook` and pin `(entry_region, fuel_limit, bus_schema)`.
+    /// Load a Lean-emitted `SemDsl` book, plain (`SVB7`) or root-bound (`SVR1`), and pin `(entry_region, fuel_limit, bus_schema)`.
     pub fn from_sembook_bytes(
         sembook_bytes: &[u8],
         entry_region: usize,
@@ -1378,7 +1378,12 @@ impl SemDslMembraneVk {
                 reason: "fuel_limit must be positive".into(),
             });
         }
-        let program = SemVmProgram::from_lean_book_bytes(sembook_bytes).map_err(|e| {
+        let decode = if sembook_bytes.starts_with(&crate::sem_vm::SEM_ROOT_BOOK_MAGIC) {
+            SemVmProgram::from_lean_root_bound_book_bytes
+        } else {
+            SemVmProgram::from_lean_book_bytes
+        };
+        let program = decode(sembook_bytes).map_err(|e| {
             MembraneError::Rejected {
                 coprocessor: "semdsl-book",
                 reason: format!("SemVmProgram decode failed: {e:?}"),
@@ -1411,6 +1416,12 @@ impl SemDslMembraneVk {
 
     pub fn sembook_bytes(&self) -> &[u8] {
         &self.sembook_bytes
+    }
+
+    /// Whether an accepted fill says anything of its `pre_root`: the entry of a root-bound book opens it at `arg0`, and under that of a plain book it is what a run that
+    /// reverts settles, which whoever proves may choose (Lean `SemVmRootBound.unbound_entry_ignores_pre_root`).
+    pub fn opens_pre_root(&self) -> bool {
+        self.program.opens_pre_root()
     }
 
     pub fn program(&self) -> &SemVmProgram {

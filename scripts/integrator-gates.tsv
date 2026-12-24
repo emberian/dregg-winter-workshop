@@ -236,7 +236,7 @@ runtime-hash	panzk-zkvm	test:cell_kit	-	an_escrow_pins_the_chain_id_its_class_co
 authmesh	panzk-zkvm	lib	-	tab::tests::tab_sibling_double_grant tab::tests::tab_delegation_tree_ceiling tab::tests::tab_rolling_lease tab::tests::tab_ten_worker_fanout tab::tests::tab_payword_caveats tab::tests::partitioned_counters_spend_locally	light	-	-
 toolcalls	dregg-toolcall	lib	-	tests::	light	-	-
 certcall-gates	panzk-zktls	test:witnessed_call_receipt	-	a_receipts_fact_names_its_server_under_the_verifiers_roots	light	-	-
-certcall-gates	panzk-zkvm	lib	-	a_pqtlsn_fact_discharges_a_pin_naming_its_server_under_its_roots expressive_semdsl_defeasible_zolean_and_pqtlsn_membranes_gate_co_receipts	light	-	-
+certcall-gates	panzk-zkvm	lib	-	a_pinned_pre_root_is_one_the_book_opens a_pqtlsn_fact_discharges_a_pin_naming_its_server_under_its_roots expressive_semdsl_defeasible_zolean_and_pqtlsn_membranes_gate_co_receipts	light	-	-
 authmesh	dsig-calltree	lib	-	synth::	light	-	-
 evm-batch	dreggference-sdk	test:evm_erc20_batch_bench	-	a_batch_of_every_kind_of_transfer_proves_and_verifies	light	-	--nocapture
 certcall-transcript	panzk-zkvm	test:witnessed_run	-	four_chained_calls_with_a_tool_call_fold_into_one_receipt_a_fresh_verifier_checks	heavy	-	--nocapture
