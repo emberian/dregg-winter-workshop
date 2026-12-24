@@ -24,11 +24,11 @@ enum Fault {
 }
 
 #[derive(Default)]
-struct Plan {
+pub(super) struct Plan {
     /// Transactions until the one that is cut, how, and who is told.
     cut: Option<(u32, Fault, Sender<()>)>,
     /// Every transaction is cut from now on.
-    dead: bool,
+    pub(super) dead: bool,
     /// The answer to each transaction is lost the first time.
     lossy: bool,
     /// The bodies of transactions that came by.
@@ -36,7 +36,7 @@ struct Plan {
 }
 
 /// L1 as one node sees it. The node's connection hangs at a cut until the node is gone.
-struct Wire {
+pub(super) struct Wire {
     url: String,
     plan: Arc<Mutex<Plan>>,
 }
@@ -127,12 +127,12 @@ impl Wire {
         told
     }
 
-    fn change(&self, f: impl FnOnce(&mut Plan)) {
+    pub(super) fn change(&self, f: impl FnOnce(&mut Plan)) {
         f(&mut self.plan.lock().unwrap());
     }
 
     /// The sequencer of a new network sees L1 through this.
-    fn before_the_sequencer(made: &GeneratedCluster) -> Wire {
+    pub(super) fn before_the_sequencer(made: &GeneratedCluster) -> Wire {
         let w = Wire::to(&made.manifest.l1_rpc_url);
         let by_wire = made.network.with_file_name("network-by-wire.toml");
         NetworkManifest { l1_rpc_url: w.url.clone(), ..made.manifest.clone() }.save(&by_wire).unwrap();
@@ -146,14 +146,14 @@ impl Wire {
 
 impl Net {
     /// `solana-squared <args>`: whether it succeeded, and all that it said.
-    fn tool(&self, args: &[&str]) -> (bool, String) {
+    pub(super) fn tool(&self, args: &[&str]) -> (bool, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_solana-squared")).args(args).output().unwrap();
         (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 
     /// One of its calls on L1 for this network, paid by the network's payer.
     #[track_caller]
-    fn pays(&self, command: &str, more: &[&str]) -> String {
+    pub(super) fn pays(&self, command: &str, more: &[&str]) -> String {
         let (manifest, key) = (self.file("network.toml"), self.file("keys/payer.key"));
         let (ok, said) = self.tool(&[&[command, "--manifest", &manifest, "--payer-key", &key], more].concat());
         assert!(ok, "{command} {more:?}: {said}");
@@ -161,7 +161,7 @@ impl Net {
         said
     }
 
-    fn file(&self, name: &str) -> String {
+    pub(super) fn file(&self, name: &str) -> String {
         self.of.dir.join(name).to_string_lossy().into_owned()
     }
 

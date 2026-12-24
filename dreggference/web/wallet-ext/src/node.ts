@@ -96,7 +96,7 @@ export type Agent = { address: string; terms: string; episodes: string; memory: 
 export type AgentAct = { is: "pay" | "send" | "write" | "ask" | "wake" | "become" | "tool"; to: string | null; lamports: string };
 export type Receipt = { seq: number; promised: boolean };
 export type NodeBatch = { seq: string; header_hex: string; settled: boolean; exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[] };
-export type NodeAccount = { opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
+export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
 
 /** The directory of names after the last certified batch: its root, and the account whose state that is (`solana_squared_node::names`). */
 export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string; doors_hex: string };

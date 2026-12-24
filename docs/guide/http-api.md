@@ -5,6 +5,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 * Every answer is `{"ok": …}` or `{"error": "…"}`. `/metrics` is text, and `/rpc` has its own shape.
 * Bytes are lower-case hex without `0x`. 64-bit numbers are decimal strings in answers, and strings or integers in requests.
 * On a public network put `/node` in front of each path: `https://<host>/node/state`. The column **Front** says what `solana-squared front` lets through.
+* [A follower](following.md), which anybody runs, answers `/network`, `/manifest`, `/status`, `/ready`, `/health`, `/light/batch` and `/light/account` in the same way.
 * A light client's answers come with their evidence. Check them against the committee's entry in `anchor`, as the wallet does.
 
 ## Read

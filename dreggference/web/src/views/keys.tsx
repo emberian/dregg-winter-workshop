@@ -50,6 +50,20 @@ export function SignOut(p: { chain: Chain; session: Session }) {
       <div class="actions"><Show when={unopened().length}><Go of={empties} name="Take it back and sign out" busy="Taking it back…" disabled={!may()} /></Show><Go of={leave} name="Sign out" quiet={unopened().length > 0} disabled={!may()} /><button type="button" onClick={() => { setLeaving(false); setSaved(false); }}>Stay</button></div></Show></>;
 }
 
+/** What this browser keeps of the account for the day nobody runs the network, to be saved where the browser is not. */
+function IfItStops(p: { session: Session }) {
+  const { session } = p, [passkey] = createResource(() => session.me()?.address, () => session.ofPasskey()), [kept] = createResource(() => session.view()?.account, () => session.ledger().wayOut());
+  const save = () => {
+    const w = kept(); if (!w) return;
+    const at = URL.createObjectURL(new Blob([JSON.stringify(w, null, 1)], { type: "application/json" })), a = document.createElement("a");
+    a.href = at; a.download = "solana2-way-out.json"; a.click(); setTimeout(() => URL.revokeObjectURL(at), 10_000);
+  };
+  return <Show when={kept.state === "ready" && kept()}>{w => <Panel title="If the network stops" note="When no batch has settled for long enough, anybody can close the vault for good, and Solana pays each account to its holder. It has to be shown the account's record, and this file has it.">
+    <Facts of={[["Kept up to batch", Number(w().kept[0]!.seq).toLocaleString("en")], ["Your account then", sol(BigInt(w().kept[0]!.lamports))]]} />
+    <p class="fine">Save it beside your recovery code; without the code nobody can use it. It is good until a later batch settles. This browser keeps a new one each time it reads your account, and <a href="#/docs/following">a follower</a>, which anybody can run, always has the last.{passkey() ? " A wallet that a passkey opens has no recovery code, and there is no command yet that takes its account out." : ""}</p>
+    <div class="actions"><button type="button" onClick={save}>Save the file</button><a href="#/docs/following/leave-with-what-you-kept">How to leave with it</a></div></Panel>}</Show>;
+}
+
 /** The page of the wallet, where the money has pages of its own. */
 export function Keys(p: { chain: Chain; session: Session }) {
   const { chain, session } = p, [code, setCode] = createSignal(""), again = doing(async () => { await session.start({ code: code() }); setCode(""); });
@@ -61,6 +75,7 @@ export function Keys(p: { chain: Chain; session: Session }) {
       <p class="lead">One wallet, good on <Networks chain={chain} />. What it holds on each stays there.</p>
       <Panel title="Keys"><Facts of={[["Address on Solana", <Copy text={me().address} what="this wallet's Solana address" head={12} tail={8} />]]} />
         <Show when={!session.hasExtension()} fallback={<p class="fine">The keys and the recovery code are with the Solana² Cipherclerk extension.</p>}><RecoveryCode session={session} /></Show>
-        <SignOut chain={chain} session={session} /></Panel></>}</Show>
+        <SignOut chain={chain} session={session} /></Panel>
+      <IfItStops session={session} /></>}</Show>
   </div>;
 }

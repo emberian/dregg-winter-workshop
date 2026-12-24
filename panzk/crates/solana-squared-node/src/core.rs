@@ -43,7 +43,7 @@ use dsig_solana_wire::samasika::{Tip, drawn_with, epoch_of};
 use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
-use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header, cert_message};
+use dsig_solana_wire::bridge_vault::{HANDOFF_BYTES, HEADER_BYTES, Handoff, Header, cert_message};
 use dsig_solana_wire::finality::{AHEAD as CERTIFIED_AHEAD, Final, certified_with, takes_until};
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::semvm::machine;
@@ -372,16 +372,103 @@ fn packed_walk(walk: &[Step]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-impl View {
-    /// `Package::to_bytes` of the wallet's light client: the hand-offs from the entry that it pins to the header's, the header, its certificate, and the sample of its data.
-    pub fn package(&self, walk: &[Step]) -> Result<Vec<u8>, String> {
-        let mut out = packed_walk(walk)?;
+/// Read [`packed_walk`]. Whether the hand-offs are any good is for `operator::follow` to say.
+pub(crate) fn unpacked_walk(b: &[u8]) -> Option<Vec<Step>> {
+    let mut r = BinReader::new(b);
+    let n = r.u8()?;
+    let mut step = || {
+        let next = crate::handover::entry(&r.fixed::<HANDOFF_BYTES>()?)?;
+        let (closing, members, signatures) = (r.fixed()?, r.u8()?, r.u8()?);
+        let members = (0..members).map(|_| r.fixed()).collect::<Option<_>>()?;
+        let signatures = (0..signatures).map(|_| Some((u32::from(r.u8()?), r.fixed()?))).collect::<Option<_>>()?;
+        Some(Step { next, closing, cert: Certificate { members, signatures } })
+    };
+    let steps = (0..n).map(|_| step()).collect::<Option<_>>()?;
+    r.is_empty().then_some(steps)
+}
+
+/// A certified batch as a light client is shown it: the hand-offs from the entry that it pins to the header's, the header, its certificate, and the sample of its data.
+/// Whoever keeps a network's batches answers with these, a node of the network ([`Common`]) or a stranger ([`crate::follow`]).
+pub(crate) struct Headed<'a> {
+    pub walk: &'a [Step],
+    pub header: &'a Header,
+    pub cert: &'a Certificate,
+    pub availability: &'a Availability,
+}
+
+impl Headed<'_> {
+    /// `Package::to_bytes` of the wallet's light client.
+    pub fn package(&self) -> Result<Vec<u8>, String> {
+        let mut out = packed_walk(self.walk)?;
         out.extend(self.header.to_bytes());
-        packed(&mut out, &self.cert);
+        packed(&mut out, self.cert);
         out.push(self.availability.word_vars);
         out.extend(self.availability.published);
         out.extend(self.availability.sample.to_bytes());
         Ok(out)
+    }
+
+    /// The batch, whose published data is `data`, for whoever goes on by it or claims what it pays on L1.
+    pub fn batch(&self, data: &[u8], settled: bool) -> Result<Value, String> {
+        let exits = flows_of(data).ok_or("published data that is no batch's")?.1;
+        let accounts = accounts_of(data).ok_or("published data that is no batch's")?;
+        Ok(json!({
+            "seq": self.header.seq.to_string(), "handoffs_hex": hex::encode(packed_walk(self.walk)?), "header_hex": hex::encode(self.header.to_bytes()), "cert_hex": cert_to_hex(self.cert), "data_hex": hex::encode(data),
+            "availability_hex": hex::encode(encode_availability(self.availability)), "settled": settled,
+            "exits": exits.iter().map(|e| json!({ "recipient_hex": hex::encode(e.recipient), "lamports": e.amount.to_string(), "kind": e.kind, "what_hex": hex::encode(wide(&e.data).split_at(32).0) })).collect::<Vec<_>>(),
+            "accounts": accounts.iter().map(|(k, h)| json!({ "address_hex": hex::encode(k), "owner_hex": hex::encode(h.owner), "data_hex": hex::encode(&h.data) })).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// The account at `key` of `ledger`, which is the one after the batch, with what shows it from `anchor` on. It has passed the light client's own check here. Null says that there is
+    /// none, which nothing proves. `held`: what a Solana account that came down has.
+    pub fn account(&self, anchor: &Handoff, ledger: &Ledger, held: Option<&crate::book::Held>, key: &Root) -> Result<Value, String> {
+        let Some(account) = ledger.get(key) else { return Ok(Value::Null) };
+        let p = LightProof { walk: self.walk.to_vec(), header: *self.header, cert: self.cert.clone(), availability: self.availability.clone(), opening: ledger.open(key) };
+        light_verify(anchor, &p, key, account).map_err(why)?;
+        let (vk, escape) = (account.as_vk(), |by| ledger.escape(key, by).map(hex::encode));
+        Ok(json!({
+            "key_hex": hex::encode(&wide(key)[..32]), "seq": self.header.seq.to_string(), "account_hex": hex::encode(account.to_bytes()),
+            "opening_hex": hex::encode(p.opening.to_bytes()), "package_hex": hex::encode(self.package()?), "walk_hex": hex::encode(crate::terms::write_steps(self.walk)),
+            "lamports": net(&account.holds(), NATIVE).to_string(), "nonce": vk.map(|v| v.nonce.to_string()),
+            "commitment_hex": vk.map(|v| hex::encode(&v.commitment[..32])),
+            // Of a Solana account that came down: whose it is, its data, and the number it left L1 under.
+            "owner_hex": held.map(|h| hex::encode(h.owner)), "data_hex": held.map(|h| hex::encode(&h.data)), "number": held.map(|h| h.mark.to_string()),
+            // What takes the account's lamports out of a frozen vault, by who the program knows its holder by.
+            "place": key[0] & 0xffff_ffff,
+            "escape": {
+                "self": escape(wind_out::SELF), "signer": escape(wind_out::SIGNER), "owner": escape(wind_out::OWNER), "one_time": escape(wind_out::ONE_TIME),
+                "runs": escape(wind_out::RUNS), "treasury": escape(wind_out::TREASURY),
+            },
+        }))
+    }
+}
+
+/// The vault as L1 has it at its slot `now`, with what it holds, and what it owes by the ledger `settled`, where that is the one that L1 settled last.
+pub(crate) fn vault_json(l: &L1VaultSnapshot, now: u64, settled: Option<&Ledger>) -> Value {
+    let held = l.vault_lamports.saturating_sub(l.rent_exempt_minimum);
+    // Exits that nobody has claimed yet are held beside these.
+    let owed = settled.filter(|s| s.commitment()[..] == l.state[..]).map(|s| {
+        let waiting: u64 = l.pending_deposits.iter().map(|d| d.amount).sum();
+        s.vault.saturating_sub(l.escaped).saturating_add(waiting)
+    });
+    let left = |at: u64| at.saturating_sub(now);
+    json!({
+        "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "staked": l.staked, "bonded": l.bonded, "convicted": l.convicted,
+        "wind_slots_left": (l.wind_slots != 0 && !l.frozen).then(|| left(l.last_settled_slot.saturating_add(l.lease_slots).saturating_add(l.wind_slots))),
+        // At zero no batch settles that leaves the oldest entry behind.
+        "queue_slots_left": l.waited(l.inbox, now).filter(|_| !l.frozen).map(|w| (l.window as i64 - w).max(0)),
+        "held_lamports": held.to_string(), "owed_lamports": owed.map(|o| o.to_string()), "solvent": owed.map(|o| held >= o),
+    })
+}
+
+impl View {
+    pub(crate) fn headed<'a>(&'a self, walk: &'a [Step]) -> Headed<'a> {
+        Headed { walk, header: &self.header, cert: &self.cert, availability: &self.availability }
+    }
+
+    pub fn package(&self, walk: &[Step]) -> Result<Vec<u8>, String> {
+        self.headed(walk).package()
     }
 }
 
@@ -1121,38 +1208,19 @@ impl Common {
     /// The vault as L1 has it, with what it holds and what it owes where this node knows the settled ledger.
     fn vault(&self) -> Value {
         let Some(l) = &self.l1 else { return Value::Null };
-        let held = l.vault_lamports.saturating_sub(l.rent_exempt_minimum);
         let settled = match self.last_settled() {
             None => Some(&self.genesis),
             Some(s) => self.views.get(&s).map(|v| &v.state),
         };
-        // Exits that nobody has claimed yet are held beside these.
-        let owed = settled.filter(|s| s.ledger.commitment()[..] == l.state[..]).map(|s| {
-            let waiting: u64 = l.pending_deposits.iter().map(|d| d.amount).sum();
-            s.ledger.vault.saturating_sub(l.escaped).saturating_add(waiting)
-        });
-        let left = |at: u64| at.saturating_sub(self.l1_slot);
-        json!({
-            "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "staked": l.staked, "bonded": l.bonded, "convicted": l.convicted,
-            "wind_slots_left": (l.wind_slots != 0 && !l.frozen).then(|| left(l.last_settled_slot.saturating_add(l.lease_slots).saturating_add(l.wind_slots))),
-            // At zero no batch settles that leaves the oldest entry behind.
-            "queue_slots_left": l.waited(l.inbox, self.l1_slot).filter(|_| !l.frozen).map(|w| (l.window as i64 - w).max(0)),
-            "held_lamports": held.to_string(), "owed_lamports": owed.map(|o| o.to_string()), "solvent": owed.map(|o| held >= o),
-        })
+        vault_json(l, self.l1_slot, settled.map(|s| &s.ledger))
     }
 
     /// Batch `seq` for whoever claims what it pays on L1.
     fn batch(&self, seq: u64) -> Result<Value, String> {
         let s = self.shelf.as_ref().ok_or("a light client and the members keep the batches")?.get(seq).ok_or_else(|| format!("no batch {seq} here"))?;
         self.check_strip(&s)?;
-        let exits = flows_of(&s.data).ok_or("published data that is no batch's")?.1;
-        let accounts = accounts_of(&s.data).ok_or("published data that is no batch's")?;
-        let mut v = json!({
-            "seq": seq.to_string(), "handoffs_hex": hex::encode(packed_walk(self.walk(s.header.epoch))?), "header_hex": hex::encode(s.header.to_bytes()), "cert_hex": cert_to_hex(&s.cert), "data_hex": hex::encode(&s.data),
-            "availability_hex": hex::encode(encode_availability(&s.availability)), "settled": self.last_settled().is_some_and(|l| l >= seq),
-            "exits": exits.iter().map(|e| json!({ "recipient_hex": hex::encode(e.recipient), "lamports": e.amount.to_string(), "kind": e.kind, "what_hex": hex::encode(wide(&e.data).split_at(32).0) })).collect::<Vec<_>>(),
-            "accounts": accounts.iter().map(|(k, h)| json!({ "address_hex": hex::encode(k), "owner_hex": hex::encode(h.owner), "data_hex": hex::encode(&h.data) })).collect::<Vec<_>>(),
-        });
+        let of = Headed { walk: self.walk(s.header.epoch), header: &s.header, cert: &s.cert, availability: &s.availability };
+        let mut v = of.batch(&s.data, self.last_settled().is_some_and(|l| l >= seq))?;
         for (k, x) in self.made_json(seq) {
             v[k] = x;
         }
@@ -1295,32 +1363,9 @@ impl Common {
         if frozen && self.view().is_none() {
             return Err("this node does not have the state the vault was frozen in".into());
         }
-        // Null says that there is none, which nothing proves.
-        let Some((v, account)) = self.view().and_then(|v| Some((v, v.state.ledger.get(key)?))) else { return Ok(Value::Null) };
-        let p = LightProof {
-            walk: self.walk(v.header.epoch).to_vec(),
-            header: v.header,
-            cert: v.cert.clone(),
-            availability: v.availability.clone(),
-            opening: v.state.ledger.open(key),
-        };
-        light_verify(&self.manifest.handoff()?, &p, key, account).map_err(why)?;
-        // Of a Solana account that came down: whose it is, its data, and the number it left L1 under.
+        let Some(v) = self.view() else { return Ok(Value::Null) };
         let held = wide(key)[..32].try_into().ok().and_then(|k: [u8; 32]| v.state.svm.get(&k));
-        let (vk, escape) = (account.as_vk(), |by| v.state.ledger.escape(key, by).map(hex::encode));
-        Ok(json!({
-            "key_hex": hex::encode(&wide(key)[..32]), "seq": v.header.seq.to_string(), "account_hex": hex::encode(account.to_bytes()),
-            "opening_hex": hex::encode(p.opening.to_bytes()), "package_hex": hex::encode(v.package(&p.walk)?), "walk_hex": hex::encode(crate::terms::write_steps(&p.walk)),
-            "lamports": net(&account.holds(), NATIVE).to_string(), "nonce": vk.map(|v| v.nonce.to_string()),
-            "commitment_hex": vk.map(|v| hex::encode(&v.commitment[..32])),
-            "owner_hex": held.map(|h| hex::encode(h.owner)), "data_hex": held.map(|h| hex::encode(&h.data)), "number": held.map(|h| h.mark.to_string()),
-            // What takes the account's lamports out of a frozen vault, by who the program knows its holder by.
-            "place": key[0] & 0xffff_ffff,
-            "escape": {
-                "self": escape(wind_out::SELF), "signer": escape(wind_out::SIGNER), "owner": escape(wind_out::OWNER), "one_time": escape(wind_out::ONE_TIME),
-                "runs": escape(wind_out::RUNS), "treasury": escape(wind_out::TREASURY),
-            },
-        }))
+        v.headed(self.walk(v.header.epoch)).account(&self.manifest.handoff()?, &v.state.ledger, held, key)
     }
 
     /// What shows the root of all that is kept, in the account at `key`: null until something is ([`crate::names::untouched`]).

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Make the archive that a stranger downloads to follow a network, prove for one or run one: `solana-squared` for Linux on x86-64, with the verifiers of the rooms that a prover loads.
+#
+#   scripts/release-node [<commit>] --out <dir>                build it (HEAD), and say what is in it. Nothing leaves the machine
+#   scripts/release-node [<commit>] --out <dir> --publish <tag>   and make that a release on GitHub, by `gh` with whoever is logged in to it
+#
+# The build runs in Debian 12, so that the program works wherever glibc is 2.36 or later; cargo, rustup and elan are this machine's, read in. It takes the commit from Git, emits what the
+# program is compiled from (`emit-all`, hours of one machine the first time; WORK keeps it between two calls), and starts the program once in a bare Debian before it is packed.
+# It needs Docker and what docs/guide/localnet.md names.
+set -euo pipefail
+cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+rev=HEAD out='' tag=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --out) out=$2; shift 2 ;;
+    --publish) tag=$2; shift 2 ;;
+    -*) sed -n '3,12p' "$0"; exit 2 ;;
+    *) rev=$1; shift ;;
+  esac
+done
+[ -n "$out" ] || { sed -n '3,12p' "$0"; exit 2; }
+[ "$(uname -sm)" = "Linux x86_64" ] || { echo "this makes the Linux archive, on Linux" >&2; exit 2; }
+rev=$(git rev-parse "$rev^{commit}")
+WORK=${WORK:-$HOME/.cache/solana-squared-release}
+mkdir -p "$WORK/src" "$out"
+git archive "$rev" | tar -xf - -C "$WORK/src"
+echo "$rev" > "$WORK/commit"
+( cd "$WORK/src" && bash scripts/emit-all --for solana-squared-node panzk/solana-squared-l1 )
+docker build -q -t solana-squared-release - <<'D' > /dev/null
+FROM debian:12
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config ca-certificates git python3 cmake
+D
+docker run --rm --user "$(id -u):$(id -g)" -e HOME="$HOME" -e PATH="$HOME/.elan/bin:$HOME/.cargo/bin:/usr/bin:/bin" -e CARGO_TARGET_DIR="$WORK/target" \
+  -v "$HOME/.cargo:$HOME/.cargo" -v "$HOME/.rustup:$HOME/.rustup:ro" -v "$HOME/.elan:$HOME/.elan:ro" -v "$WORK:$WORK" -w "$WORK/src" solana-squared-release \
+  cargo build --release --locked -j "${JOBS:-8}" -p solana-squared-node --bin solana-squared
+name=solana-squared-${rev:0:9}-linux-x86_64
+rm -rf "${WORK:?}/$name" && mkdir -p "$WORK/$name/rooms"
+cp "$WORK/target/release/solana-squared" "$WORK/src/LICENSE" "$WORK/$name/"
+cp "$WORK/src/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/"* "$WORK/$name/rooms/"
+cp "$WORK/src/dreggference/web/ops/network/devnet.toml" "$WORK/$name/"
+cat > "$WORK/$name/README" <<E
+solana-squared, of commit $rev of https://github.com/emberian/dregg-winter-workshop
+
+Follow the public Devnet network:  ./solana-squared follow --manifest devnet.toml --url https://solsqrd.dregg.pro/node --dir follower
+What that is, and the rest:        docs/guide/following.md there, or https://solsqrd.dregg.pro/#/docs/following
+A prover or a sequencer that settles by proof looks for the rooms' verifiers where SSQ_L1_DIR says:  export SSQ_L1_DIR=\$PWD/rooms
+E
+docker run --rm -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared follow --help > /dev/null
+tar -C "$WORK" -czf "$out/$name.tar.gz" "$name"
+( cd "$out" && sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256" )
+[ -z "$tag" ] || gh release create "$tag" "$out/$name.tar.gz" "$out/$name.tar.gz.sha256" --target "$rev" --title "solana-squared $tag" \
+  --notes "\`solana-squared\` for Linux on x86-64, built from $rev by \`scripts/release-node\`. How to follow the public Devnet network with it: docs/guide/following.md. Nobody outside has audited any of this."
