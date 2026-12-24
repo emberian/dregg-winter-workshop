@@ -975,6 +975,65 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(a.data)
     }
 
+    /// Accounts of entries that wait in the queue of the vault `v`, in a slot in which the same ones wait. `None`: in the slot of the answer they do not. A batch took some in, a frozen
+    /// vault gave one back, or the node that answered is behind the one that had `v`. Entries that came after those of `v` change nothing about them.
+    fn beside(&self, v: &[u8], keys: &[Pubkey]) -> Result<Option<Vec<Option<L1Account>>>, String> {
+        let mut read = self.rpc.accounts(&[&[self.vault()][..], keys].concat())?.into_iter();
+        let now = self.of_vault(read.next().flatten())?;
+        let same = |from: usize, to: usize| now[from..to] == v[from..to];
+        let there = u64_at(&now, vault::V_DEPOSITS)? >= u64_at(v, vault::V_DEPOSITS)?;
+        Ok((there && same(vault::V_INBOX, vault::V_INBOX_CHAIN) && same(vault::V_FROZEN, vault::V_ESCAPED)).then(|| read.collect()))
+    }
+
+    /// The entries that wait in the queue of the vault `v`, with what they bring; `None` when the queue moved before all were read.
+    fn waiting(&self, v: &[u8]) -> Result<Option<Vec<L1DepositWire>>, String> {
+        let frozen = v[vault::V_FROZEN] == 1;
+        // The entries that are accounts, whose bytes are in their shells.
+        let mut shells: Vec<(usize, Pubkey, Vec<u8>)> = Vec::new();
+        let mut pending = Vec::new();
+        let waiting: Vec<u64> = (u64_at(v, vault::V_INBOX)?..u64_at(v, vault::V_DEPOSITS)?).collect();
+        for some in waiting.chunks(MOST_ACCOUNTS - 1) {
+            let records: Vec<Pubkey> = some.iter().map(|i| self.record(vault::DEPOSIT_SEED, *i)).collect();
+            let Some(read) = self.beside(v, &records)? else { return Ok(None) };
+            for (index, r) in some.iter().zip(read) {
+                let r = match r {
+                    Some(r) if r.owner == self.program_id && r.data.len() >= vault::DEPOSIT_LEN => r.data,
+                    // Given back already.
+                    _ if frozen => continue,
+                    _ => return Err(format!("deposit {index} has no record")),
+                };
+                let (kind, back) = (u64_at(&r, vault::D_KIND)?, bytes_at(&r, vault::D_BACK)?);
+                if kind == ledger_run::ACCOUNT {
+                    shells.push((pending.len(), Pubkey::new_from_array(back), r[vault::DEPOSIT_LEN..].to_vec()));
+                }
+                pending.push(L1DepositWire {
+                    index: *index,
+                    asset: NATIVE,
+                    amount: u64_at(&r, vault::D_AMOUNT)?,
+                    to_hex: hex::encode(bytes_at::<50>(&r, vault::D_TO)?),
+                    back_pubkey: back,
+                    kind,
+                    brings_hex: hex::encode(&r[vault::DEPOSIT_LEN..]),
+                });
+            }
+        }
+        for some in shells.chunks(MOST_ACCOUNTS - 1) {
+            let keys: Vec<Pubkey> = some.iter().map(|s| s.1).collect();
+            let Some(read) = self.beside(v, &keys)? else { return Ok(None) };
+            for ((at, key, digest), shell) in some.iter().zip(read) {
+                let shell = shell.filter(|s| s.owner == self.program_id && s.data.len() >= crossing::S_DATA);
+                let d = &mut pending[*at];
+                if let Some(s) = shell {
+                    d.brings_hex = hex::encode([&s.data[crossing::S_OWNER..crossing::S_PAYER], &s.data[crossing::S_DATA..]].concat());
+                }
+                if d.to_entry()?.of.what != dsig_solana_wire::claim_run::dg(digest) {
+                    return Err(format!("deposit {}: its account is not in its shell {key}", d.index));
+                }
+            }
+        }
+        Ok(Some(pending))
+    }
+
     /// Open the manifest's vault in its genesis state, stake the operator's least bond, and let the accounts of the manifest's programs cross
     /// where the committee vouches for the ledger. The token accounts and the programs are there already.
     pub fn open_and_bond(&self, manifest: &NetworkManifest, authority: &Keypair) -> Result<u64, String> {
@@ -1061,10 +1120,12 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Which of the `n` exits of batch `seq` nobody has claimed. L1 closes a batch's record when all are.
     pub fn unclaimed(&self, seq: u64, n: usize) -> Result<Vec<usize>, String> {
-        if u64_at(&self.vault_data()?, vault::V_SEQ)? <= seq {
+        // In one slot: a node that is behind has no record yet of a batch that another says is settled.
+        let mut read = self.rpc.accounts(&[self.vault(), self.record(vault::BATCH_SEED, seq)])?.into_iter();
+        if u64_at(&self.of_vault(read.next().flatten())?, vault::V_SEQ)? <= seq {
             return Err(format!("batch {seq} is not settled"));
         }
-        let Some(r) = self.rpc.data_prefix(&self.record(vault::BATCH_SEED, seq), vault::BATCH_LEN)?.filter(|r| r.len() == vault::BATCH_LEN) else { return Ok(vec![]) };
+        let Some(r) = read.next().flatten().map(|a| a.data).filter(|r| r.len() == vault::BATCH_LEN) else { return Ok(vec![]) };
         Ok((0..n.min(vault::MAX_EXITS)).filter(|i| r[vault::B_CLAIMED + i / 8] >> (i % 8) & 1 == 0).collect())
     }
 
@@ -1288,11 +1349,23 @@ fn signatures_of(cert: &Certificate, message: &[u8], quorum: usize) -> Result<In
 impl<R: L1Rpc> L1Adapter for VaultClient<R> {
     fn observe_vault(&self) -> Result<L1VaultSnapshot, String> {
         let keys = [self.vault(), SYSVAR_CLOCK, self.mint, self.bond_account, self.finder_tokens, self.staker_address(&self.staker)];
-        let mut read = self.rpc.accounts(&keys)?.into_iter();
+        let mut looks = 1;
+        let (vault_lamports, v, pending_deposits, mut read) = loop {
+            let mut read = self.rpc.accounts(&keys)?.into_iter();
+            let vault_account = read.next().flatten();
+            let lamports = vault_account.as_ref().map_or(0, |a| a.lamports);
+            let v = self.of_vault(vault_account)?;
+            if let Some(waiting) = self.waiting(&v)? {
+                break (lamports, v, waiting, read);
+            }
+            if looks == LOOKS {
+                return Err(format!("the vault's queue moved each of the {LOOKS} times that its entries were read"));
+            }
+            looks += 1;
+            std::thread::sleep(LOOK_AGAIN);
+        };
         let mut next = || read.next().flatten();
-        let (vault_account, clock, mint, bond, finder, staker) = (next(), next(), next(), next(), next(), next());
-        let vault_lamports = vault_account.as_ref().map_or(0, |a| a.lamports);
-        let v = self.of_vault(vault_account)?;
+        let (clock, mint, bond, finder, staker) = (next(), next(), next(), next(), next());
         let slot = u64_at(&clock.ok_or("no clock on this L1")?.data, 0)?;
         let word = |at| u64_at(&v, at);
         let seq = word(vault::V_SEQ)?;
@@ -1307,49 +1380,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             return Err(format!("the bond account holds {held} $DREGG and the vault counts {} staked", staked.total));
         }
         let frozen = v[vault::V_FROZEN] == 1;
-        // The entries that are accounts, whose bytes are in their shells.
-        let mut shells: Vec<(usize, Pubkey, Vec<u8>)> = Vec::new();
         let (inbox, total) = (word(vault::V_INBOX)?, word(vault::V_DEPOSITS)?);
-        let mut pending_deposits = Vec::new();
-        let waiting: Vec<u64> = (inbox..total).collect();
-        for some in waiting.chunks(MOST_ACCOUNTS) {
-            let records: Vec<Pubkey> = some.iter().map(|i| self.record(vault::DEPOSIT_SEED, *i)).collect();
-            for (index, r) in some.iter().zip(self.rpc.accounts(&records)?) {
-                let r = match r {
-                    Some(r) if r.owner == self.program_id && r.data.len() >= vault::DEPOSIT_LEN => r.data,
-                    // Given back already.
-                    _ if frozen => continue,
-                    _ => return Err(format!("deposit {index} has no record")),
-                };
-                let (kind, back) = (u64_at(&r, vault::D_KIND)?, bytes_at(&r, vault::D_BACK)?);
-                if kind == ledger_run::ACCOUNT {
-                    shells.push((pending_deposits.len(), Pubkey::new_from_array(back), r[vault::DEPOSIT_LEN..].to_vec()));
-                }
-                pending_deposits.push(L1DepositWire {
-                    index: *index,
-                    asset: NATIVE,
-                    amount: u64_at(&r, vault::D_AMOUNT)?,
-                    to_hex: hex::encode(bytes_at::<50>(&r, vault::D_TO)?),
-                    back_pubkey: back,
-                    kind,
-                    brings_hex: hex::encode(&r[vault::DEPOSIT_LEN..]),
-                });
-            }
-        }
-        for some in shells.chunks(MOST_ACCOUNTS) {
-            let keys: Vec<Pubkey> = some.iter().map(|s| s.1).collect();
-            for ((at, key, digest), shell) in some.iter().zip(self.rpc.accounts(&keys)?) {
-                let shell = shell.filter(|s| s.owner == self.program_id && s.data.len() >= crossing::S_DATA);
-                let d = &mut pending_deposits[*at];
-                if let Some(s) = shell {
-                    d.brings_hex = hex::encode([&s.data[crossing::S_OWNER..crossing::S_PAYER], &s.data[crossing::S_DATA..]].concat());
-                }
-                // Another account than the entry's is there when the vault moved on since its records were read.
-                if d.to_entry()?.of.what != dsig_solana_wire::claim_run::dg(digest) {
-                    return Err(format!("deposit {}: its account is no longer in its shell {key}", d.index));
-                }
-            }
-        }
         Ok(L1VaultSnapshot {
             slot,
             vault_lamports,
@@ -1572,6 +1603,9 @@ const AT_ONCE: usize = 32;
 const STATUSES: usize = 256;
 /// How long a node may be behind the one that said a transaction landed.
 const BEHIND: Duration = Duration::from_secs(5);
+/// How often a vault is read again whose queue moved while its entries were read, and how long after.
+const LOOKS: usize = 10;
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 /// When to begin to ask whether its blockhash is still good.
 const ASK_AFTER: Duration = Duration::from_secs(20);
 /// How long an account's least balance is taken to be what it was: the price of a byte changes a few times a year.

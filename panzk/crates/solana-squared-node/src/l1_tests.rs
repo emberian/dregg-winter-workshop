@@ -693,6 +693,122 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     }
 }
 
+/// An L1 whose answer to the `n`th question for accounts, from 0, is `answer(n, keys)`.
+struct Between<F> {
+    l1: Arc<LiteSvmRpc>,
+    asked: AtomicU64,
+    answer: F,
+}
+
+impl<F: Fn(u64, &[Pubkey]) -> Vec<Option<L1Account>> + Send + Sync> L1Rpc for Between<F> {
+    fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        self.l1.owned(program, len)
+    }
+    fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        Ok((self.answer)(self.asked.fetch_add(1, Ordering::Relaxed), keys))
+    }
+    fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
+        self.l1.data_prefix(key, len)
+    }
+    fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
+        self.l1.rent_exempt_minimum(len)
+    }
+    fn latest_blockhash(&self) -> Result<Hash, String> {
+        self.l1.latest_blockhash()
+    }
+    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
+        self.l1.submit(tx)
+    }
+}
+
+impl Net {
+    /// What a client observes whose questions for accounts are answered by `answer`, and how many it asked.
+    fn observed(&self, l: &InMemoryLiteSvmL1, answer: impl Fn(u64, &[Pubkey]) -> Vec<Option<L1Account>> + Send + Sync) -> (Result<L1VaultSnapshot, String>, u64) {
+        let c = VaultClient::new(Arc::new(Between { l1: l.rpc.clone(), asked: 0.into(), answer }), &self.manifest, None, None).unwrap();
+        (c.observe_vault(), c.rpc.asked.load(Ordering::Relaxed))
+    }
+}
+
+/// The vault and the entries of its queue are read one after the other. A batch that settles between the two takes entries in and closes their records: what is observed is the
+/// vault after it. A record that is missing while the vault stands still is an error, and a queue that never stands still ends in one.
+#[test]
+fn a_vault_is_observed_in_one_state_while_batches_settle() {
+    let n = net();
+    let l = n.open();
+    let real = |keys: &[Pubkey]| l.rpc.accounts(keys).unwrap();
+    l.deposit(5_000_000, &solana_key(&A), None).unwrap();
+    l.deposit(3_000_000, &solana_key(&B), None).unwrap();
+    let (first, second) = (l.record(vault::DEPOSIT_SEED, 0), l.record(vault::DEPOSIT_SEED, 1));
+
+    // Nothing moves but the end of the queue: the entries that were there are read once.
+    let (s, asked) = n.observed(&l, |i, keys| {
+        if i == 1 {
+            l.deposit(1_000_000, &solana_key(&A), None).unwrap();
+        }
+        real(keys)
+    });
+    assert_eq!((s.unwrap().pending_deposits.iter().map(|d| d.amount).collect::<Vec<_>>(), asked), (vec![5_000_000, 3_000_000], 2));
+
+    // The vault stands still and has an entry without a record.
+    let (s, asked) = n.observed(&l, |_, keys| keys.iter().zip(real(keys)).map(|(k, a)| a.filter(|_| *k != second)).collect());
+    assert_eq!((s.unwrap_err().as_str(), asked), ("deposit 1 has no record", 2));
+
+    // The node that answers for the records is behind the one that had the vault: it has neither the entry nor its record.
+    let before = |keys: &[Pubkey]| {
+        let mut read = real(keys);
+        read[0].as_mut().unwrap().data[vault::V_DEPOSITS..][..8].copy_from_slice(&1u64.to_le_bytes());
+        keys.iter().zip(read).map(|(k, a)| a.filter(|_| *k != second)).collect()
+    };
+    let (s, asked) = n.observed(&l, |i, keys| if i == 1 { before(keys) } else { real(keys) });
+    assert_eq!((s.unwrap(), asked), (l.observe_vault().unwrap(), 4));
+
+    // A batch settles, and another entry comes in after it.
+    let (s, asked) = n.observed(&l, |i, keys| {
+        if i == 1 {
+            let h = next(&l, l.vault_address, [9; 50], &[]);
+            l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
+            assert!(real(&[first, second]).iter().all(|r| r.as_ref().is_none_or(|r| r.lamports == 0)), "their records are closed");
+            l.deposit(2_000_000, &solana_key(&B), None).unwrap();
+        }
+        real(keys)
+    });
+    let s = s.unwrap();
+    assert_eq!((s.seq, s.inbox, s.pending_deposits.iter().map(|d| (d.index, d.amount)).collect::<Vec<_>>(), asked), (1, 3, vec![(3, 2_000_000)], 4));
+    assert_eq!(s, l.observe_vault().unwrap());
+
+    // A queue that is another in every answer.
+    let (s, asked) = n.observed(&l, |i, keys| {
+        let mut read = real(keys);
+        if i % 2 == 1 {
+            read[0].as_mut().unwrap().data[vault::V_INBOX] ^= 1;
+        }
+        read
+    });
+    assert!(s.unwrap_err().contains("queue moved"));
+    assert_eq!(asked, 2 * LOOKS as u64);
+}
+
+/// The same of an account's bytes, which are in its shell and not in its record: the batch that took it in settles, and it lands with others, after the records were read.
+#[test]
+fn an_account_that_lands_while_it_is_observed_is_no_error() {
+    let c = Counting::new();
+    let (n, l) = (&c.n, &c.l);
+    let k = Keypair::new_from_array([0xC1; 32]);
+    c.sent(&k);
+    let (s, asked) = n.observed(l, |i, keys| {
+        if i == 2 {
+            assert_eq!(keys[1..], [c.shell(&k)]);
+            let exits = vec![Exit { recipient: k.pubkey().to_bytes(), amount: HELD, kind: dsig_solana_wire::ledger_run::ACCOUNT, data: crossing::marked(0, COUNTERS.as_array(), &c.at_count(9)) }];
+            let h = next(l, l.vault_address, [5; 50], &exits);
+            l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
+            l.execute_action(&L1Action::LandAccount { header: h, exits, index: 0, owner: COUNTERS.to_bytes(), data: c.at_count(9) }).unwrap();
+            c.is_home(&k, &c.at_count(9));
+        }
+        l.rpc.accounts(keys).unwrap()
+    });
+    assert_eq!((s.unwrap(), asked), (l.observe_vault().unwrap(), 4));
+}
+
 /// What an L1 does with the transactions it does not answer.
 #[derive(Clone, Copy, PartialEq)]
 enum Loses {
