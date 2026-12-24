@@ -13,6 +13,7 @@ use crate::solana_squared::market_rule::{Bits, Path, Read, Stat, Window};
 use crate::solana_squared::partition_split::split_circuits;
 use crate::solana_squared::portfolio::Prog;
 use crate::solana_squared::shielded_note::{CIRCUITS, receive};
+use crate::solana_squared::shielded_spend::spend_circuit;
 use crate::solana_squared::step::tx_of;
 
 const INST: Root = [7; 4];
