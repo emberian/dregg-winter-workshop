@@ -378,7 +378,8 @@ fn run_packets(
             STEP_INNER_EQ | STEP_OUTER_EQ => eq += cu,
             _ => {}
         }
-        assert!(cost.packets - packets.len() <= crank_budget.limit());
+        let cranks = cost.packets - packets.len();
+        assert!(cranks <= crank_budget.limit(), "more than {} cranks", crank_budget.limit());
     }
     if let Some(prefix) = prefix.filter(|_| every_frontier) {
         let (ext, digest, salt) = if tier == ZK_RECEIPT_TIER {
@@ -1167,12 +1168,12 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
 // tests use the same ledger flow and public constraints with different VKs.
 #[test]
 fn joinsplit_d12_flat() {
-    exercise_joinsplit(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Flat, 91);
+    exercise_joinsplit(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Flat, 93);
 }
 
 #[test]
 fn joinsplit_d12_banked() {
-    exercise_joinsplit(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Banked, 76);
+    exercise_joinsplit(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Banked, 29);
 }
 
 #[path = "support/funded_pair.rs"]
