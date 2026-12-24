@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Verifier.WhirCRound
 import Dsig.Verifier.WhirCCmp
+import Dsig.Verifier.WhirCCmpOpen
 
 /-! # The last round of the compiled WHIR verifier's checks, its leaves without their pivot values
 
@@ -44,7 +45,7 @@ for the last round after the first in the hash mode that sends the last round's 
 their pivot values: the proof-of-work word's low bits are zero, the lists only grew and have room,
 and the scratch list ends with the claim after the round's sum-check and mask steps and the old
 weights' sum. -/
-theorem rnd_roundCheck_cmp
+theorem rnd_roundCheck_cmp (hW : EmbHom W)
     (hw : wordsOk (V W words claims pf) = true)
     (c0 w0 ra fb i : UInt64) (t : Tok F Dg S) (pre xs : List F) (wpre ys : List UInt64) (σ wacc : F)
     (hE : E.length = od0 words + 1 + ((List.range (nR words)).map (coinsN words)).sum)
@@ -66,7 +67,8 @@ theorem rnd_roundCheck_cmp
         ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws.length < cap
         ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).s.length < cap
         ∧ (t.ds.length = t.ws.length →
-          (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ds.length
+          CmpBindsAt W words claims pf E Wd i (fun j => (qsOf words Wd i.toNat).getD j 0) (qsOf words Wd i.toNat).length
+          ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ds.length
             = (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws.length) := by
   have hc : cap < 2 ^ 33 := by decide
   obtain ⟨hpw, he⟩ := rnd_unfold W words claims pf c0 w0 ra fb i t hl
@@ -91,7 +93,7 @@ theorem rnd_roundCheck_cmp
   rw [e] at hl ⊢
   clear e
   obtain ⟨hl2, _, ⟨xs2, hs3⟩, ⟨ys3, zs3, hws3, hds3, hyz3⟩, hwc3⟩ := cmpCheck_frame W words claims pf _ _ _ _ _ _ hlc
-  obtain ⟨hs2, ⟨ys2, hws2⟩, hwc2, hda2, _⟩ := rnd_queries W words claims pf Wd hw i _ t
+  obtain ⟨hs2, ⟨ys2, hws2⟩, hwc2, hda2, hqb, hnq, hq5, hq⟩ := rnd_queries W words claims pf Wd hw i _ t
     (rnd_t1 W words claims pf w0 i t) (rnd_t2 W words claims pf w0 i t) wpre ys hWd hws hwcap hi hwb rfl rfl hl2
   obtain ⟨hp2, hl1, hcap2⟩ := pushM_pushed hl
   obtain ⟨hp1, _, _⟩ := pushM_pushed hl1
@@ -119,10 +121,28 @@ theorem rnd_roundCheck_cmp
     rcases hwc3 with h | h
     · exact h
     · rw [h]; exact hwc2
-  · have := hda2 hd
-    rw [hp2.ds, hp1.ds, hds3, hp2.ws, hp1.ws, hws3]
-    simp only [List.length_append]
-    omega
+  · refine ⟨?_, ?_⟩
+    · have hfit' : eb words i.toNat + kN words i.toNat ≤ E.length := by unfold coinsN at hfitE; omega
+      have hFl := rnd_fin_length W words pf
+      have hRl := rnd_rAll_length words E
+      have hsb : t.s = pre ++ (E ++ (rAllOf words E ++ finOf W words pf ++ xs ++ [σ, wacc])) := by
+        rw [hs]; simp only [List.append_assoc]
+      have hsf : t.s = (pre ++ E ++ rAllOf words E) ++ finOf W words pf ++ (xs ++ [σ, wacc]) := by
+        rw [hs]; simp only [List.append_assoc]
+      exact cmpCheck_binds W words claims pf E Wd hW hw _ i _ _ _ _ hi
+        (by rw [hcb, hs2]; omega)
+        (by
+          rw [hs2, hcb, hsb, rnd_sl_shift, sl_append_left _ _ _ _ hfit']
+          exact (lay_map_getD_sl _ _ _ _ hfit').symm)
+        (by rw [hfb, hs2]; omega)
+        (by
+          rw [hs2, hsf]
+          exact sl_mid _ _ _ _ _ (by rw [hfb]; simp only [List.length_append]) hFl.symm)
+        hnq (by omega) (by omega) hwc2 (hda2 hd) (fun j hj => hq j (by omega)) hlc
+    · have := hda2 hd
+      rw [hp2.ds, hp1.ds, hds3, hp2.ws, hp1.ws, hws3]
+      simp only [List.length_append]
+      omega
 
 end model
 

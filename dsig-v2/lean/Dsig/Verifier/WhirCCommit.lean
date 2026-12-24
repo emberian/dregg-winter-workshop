@@ -75,11 +75,10 @@ def CommitsAt (i : Nat) (tree : Nat → Dg) (leafOf : Nat → Dg) : Prop :=
   ∧ ∀ q, q < 2 ^ (dN words i - kN words i) → tree (2 ^ (dN words i - kN words i) + q) = leafOf q
 
 /-- **The round words committed under the roots**: round `0`'s word is the base words `b` with the
-salts `σ` and the mask word `maskW`, round `i`'s word is `g i`, each under a tree `trees i`, for
-every round whose leaves are opened whole. -/
+salts `σ` and the mask word `maskW`, round `i`'s word is `g i`, each under a tree `trees i`. -/
 def Committed (b : Nat → UInt64) (σ : Nat → List UInt8) (maskW : Nat → F) (g : Nat → Nat → F)
     (trees : Nat → Nat → Dg) : Prop :=
-  ∀ i, i < nR words → wholeB W words claims pf i = true →
+  ∀ i, i < nR words →
     CommitsAt W words pf i (trees i) (if i = 0 then leafOfBase W words b σ maskW else leafOfWord W words i (g i))
 
 variable (Wd : List UInt64)
@@ -100,6 +99,20 @@ def RoundBroken (b : Nat → UInt64) (σ : Nat → List UInt8) (maskW : Nat → 
         [openedIn0 words pf j, baseIn words b σ maskW ((qsOf words Wd i).getD j 0)]
       else Dsig.CollisionIn W.leaf
         [openedVals W words pf i j, fiberOf words i (g i) ((qsOf words Wd i).getD j 0)]
+
+variable (E : List F) in
+/-- **A collision the last round's opening names, its leaves sent without their pivot values**: of
+the node hash among the tree's child pairs and the pairs the climb from the recovered leaves hashed,
+or of the leaf hash between the `j`-th recovered leaf and the committed leaf at its fiber. -/
+def CmpBroken (g : Nat → Nat → F) (trees : Nat → Nat → Dg) (i : Nat) : Prop :=
+  Dsig.CollisionIn (fun p : Dg × Dg => W.node p.1 p.2)
+      (treePairs (trees i) (dN words i - kN words i)
+        ++ openedPairs W.node (dN words i - kN words i)
+          ((List.range (qsOf words Wd i).length).map fun j =>
+            ((qsOf words Wd i).getD j 0, W.leaf (recoveredOf W words claims pf E Wd i j)))
+          (mrkSibs W pf (UInt64.ofNat i)))
+  ∨ ∃ j, j < (qsOf words Wd i).length ∧ Dsig.CollisionIn W.leaf
+      [recoveredOf W words claims pf E Wd i j, fiberOf words i (g i) ((qsOf words Wd i).getD j 0)]
 
 theorem cmt_leafDig0 (j : Nat) : leafDig W words pf (UInt64.ofNat 0) j = leaf0U W (openedIn0 words pf j) := rfl
 
@@ -180,16 +193,48 @@ theorem round_opens (b : Nat → UInt64) (σ : Nat → List UInt8) (maskW : Nat 
         exact absurd hm (by rw [if_neg (fun h => hi0 h.2)]; decide)
   · exact absurd (Or.inl hcoll) hnb
 
+variable (E : List F) in
+/-- **A last round opens to its committed word.** When its recovered leaves bind to its root
+(`CmpBindsAt`), its word is committed under a tree, and the opening names no collision
+(`CmpBroken`), the word has the recovered values on every opened fiber (`OpensCmp`). -/
+theorem round_opens_cmp (g : Nat → Nat → F) (trees : Nat → Nat → Dg) (i : Nat) (hi : i ≤ 54)
+    (hkd : kN words i ≤ dN words i) (hd : dN words i ≤ 54)
+    (hb : CmpBindsAt W words claims pf E Wd (UInt64.ofNat i) (fun j => (qsOf words Wd i).getD j 0)
+      (qsOf words Wd i).length)
+    (hc : CommitsAt W words pf i (trees i) (leafOfWord W words i (g i)))
+    (hnb : ¬ CmpBroken W words claims pf Wd E g trees i) :
+    OpensCmp W words claims pf E Wd (g i) i := by
+  have hiv : (UInt64.ofNat i).toNat = i := mrk_ofNat_toNat i (by omega)
+  obtain ⟨ht, hr, hleaf⟩ := hc
+  have hb' := hb (trees i) (by rw [hiv]; exact ht) hr
+  rw [hiv] at hb'
+  rcases hb' with hall | hcoll
+  · intro j hj s hs
+    have hq : (qsOf words Wd i).getD j 0 < 2 ^ (dN words i - kN words i) := by
+      rw [getD_lt _ _ _ hj]
+      exact qsOf_lt words Wd i hkd hd _ (List.getElem_mem _)
+    have hdig := (hall j hj).trans (hleaf _ hq)
+    have hin : recoveredOf W words claims pf E Wd i j = fiberOf words i (g i) ((qsOf words Wd i).getD j 0) := by
+      rcases Dsig.eq_or_collisionIn_pair (H := W.leaf) hdig with e | c
+      · exact e
+      · exact absurd (Or.inr ⟨j, hj, c⟩) hnb
+    rw [hin]
+    unfold fiberOf
+    rw [List.getD_eq_getElem?_getD]
+    simp [hs]
+  · exact absurd (Or.inl hcoll) hnb
+
 /-- **The compiled verifier accepts only words committed under the proof's roots, or a hash
 collides.** For a world whose base field on words is a subfield through `emb`, odd
 characteristic, claims and lists that fit, and a token whose digest list is beside its word list:
 when `verifyC` ends live at the model instance, with `E` and `Wd` the elements and words its
 transcript's replay drew, then for every commitment of the round words under the rounds' roots
 (round `0`'s word the base words `b` with salts `σ` and mask word `maskW`, round `i`'s word `g i`;
-in a last round whose leaves are sent without their pivot values, the leaves the verifier
-recovers), the protocol's verifier `whirVerifyAt` accepts the run the data names on the
+the last round's when its leaves are sent without their pivot values hashed as the leaves the
+verifier recovers), the protocol's verifier `whirVerifyAt` accepts the run the data names on the
 parameters the statement's words name and the claims, or a round's opening names a collision of
-the node hash or of the leaf hash (`RoundBroken`). -/
+the node hash or of the leaf hash (`RoundBroken`; in a last round whose leaves are sent without
+their pivot values, `CmpBroken`). -/
 theorem verifyC_commits (hW : EmbHom W)
     (hK : claims.length < 2 ^ 64) (hpt : ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
     (h2 : (add one one : F) ≠ zero)
@@ -202,11 +247,10 @@ theorem verifyC_commits (hW : EmbHom W)
       ∧ ∀ (b : Nat → UInt64) (σ : Nat → List UInt8) (maskW : Nat → F) (g : Nat → Nat → F)
           (trees : Nat → Nat → Dg),
         g 0 = (fun x => W.emb (b x)) →
-        Committed W words claims pf b σ maskW g trees →
-        (∀ i, i < nR words → wholeB W words claims pf i = false → OpensCmp W words claims pf E Wd (g i) i) →
+        Committed W words pf b σ maskW g trees →
         Whir.whirVerifyAt (paramsW W words claims pf) ⟨g 0, maskW, claims⟩ (trOf W words pf E Wd g) = true
-        ∨ ∃ i, i < nR words ∧ wholeB W words claims pf i = true
-            ∧ RoundBroken W words pf Wd b σ maskW g trees i := by
+        ∨ ∃ i, i < nR words ∧ ((wholeB W words claims pf i = true ∧ RoundBroken W words pf Wd b σ maskW g trees i)
+            ∨ (wholeB W words claims pf i = false ∧ CmpBroken W words claims pf Wd E g trees i)) := by
   have hw : wordsOk (V W words claims pf) = true := by
     unfold verifyC at hl
     cases h : wordsOk (V W words claims pf)
@@ -214,10 +258,10 @@ theorem verifyC_commits (hW : EmbHom W)
       exact absurd hl (failM_dead _ _)
     · rfl
   obtain ⟨_, hr54, _, _, _, _, _, _, _, _, hk, _⟩ := wordsOk_nat W words claims pf hw
-  obtain ⟨E, Wd, hs, hws, hbind, hacc⟩ := verifyC_accepts W words claims pf hW hK hpt h2 t₀ hscap hdsc hwcap hl
-  refine ⟨E, Wd, hs, hws, fun b σ maskW g trees hg0 hcom hcmp => ?_⟩
-  by_cases hB : ∃ i, i < nR words ∧ wholeB W words claims pf i = true
-      ∧ RoundBroken W words pf Wd b σ maskW g trees i
+  obtain ⟨E, Wd, hs, hws, hbind, hcbind, hacc⟩ := verifyC_accepts W words claims pf hW hK hpt h2 t₀ hscap hdsc hwcap hl
+  refine ⟨E, Wd, hs, hws, fun b σ maskW g trees hg0 hcom => ?_⟩
+  by_cases hB : ∃ i, i < nR words ∧ ((wholeB W words claims pf i = true ∧ RoundBroken W words pf Wd b σ maskW g trees i)
+      ∨ (wholeB W words claims pf i = false ∧ CmpBroken W words claims pf Wd E g trees i))
   · exact Or.inr hB
   · left
     apply hacc g maskW
@@ -229,12 +273,20 @@ theorem verifyC_commits (hW : EmbHom W)
         unfold qsOf
         exact Nat.le_trans (rnd_sortDedup_length _) (by simp [rawQs]; omega)
       exact round_opens W words pf Wd b σ maskW g trees i (by omega) k1 k2 k3 htn hg0 (hbind i hi hwb)
-        (hcom i hi hwb) (fun h => hB ⟨i, hi, hwb, h⟩)
+        (hcom i hi) (fun h => hB ⟨i, hi, Or.inl ⟨hwb, h⟩⟩)
     · rw [if_neg hwb]
-      exact hcmp i hi (by simpa using hwb)
+      have hwf : wholeB W words claims pf i = false := by simpa using hwb
+      have hi0 : i ≠ 0 := by
+        intro h
+        subst h
+        simp [wholeB] at hwf
+      have hc := hcom i hi
+      rw [if_neg hi0] at hc
+      exact round_opens_cmp W words claims pf Wd E g trees i (by omega) k2 k3 (hcbind i hi hwf) hc
+        (fun h => hB ⟨i, hi, Or.inr ⟨hwf, h⟩⟩)
 
 end model
 
-#assert_std_axioms verifyC_commits round_opens
+#assert_std_axioms verifyC_commits round_opens round_opens_cmp
 
 end Dsig.Verifier.WhirCModel
