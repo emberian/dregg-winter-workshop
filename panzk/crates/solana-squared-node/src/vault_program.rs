@@ -114,7 +114,7 @@ mod tests {
             }
         }
         // Only a network whose batches Solana runs itself needs the Rust one, and it is told so when its keys are made.
-        assert!([L1ExecutionKind::CommitteeFastPath, L1ExecutionKind::L1ZkProof { room: "open".into() }].into_iter().all(|execution| note(&NetworkManifest { execution, ..manifest(|_| {}) }).is_none()));
+        assert!([L1ExecutionKind::CommitteeFastPath, L1ExecutionKind::in_room("open")].into_iter().all(|execution| note(&NetworkManifest { execution, ..manifest(|_| {}) }).is_none()));
         let runs = note(&manifest(|o| o.execution = L1ExecutionKind::StepLedgerRun)).unwrap();
         assert!(runs.contains("a batch that L1 runs (42)") && !runs.contains(';'), "{runs}");
         // What is named is taken, whatever it has.
