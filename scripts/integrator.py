@@ -62,6 +62,7 @@ HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 LIGHT_JOBS, LIGHT_S, MERGED_S = 8 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
 MEM_SUM = 13 if FORGE else 48                        # GB: the most one light run may have; forge has other tenants
+PART = 20                                            # gates of one executable in one run
 MEM_CHARGE = 15 if FORGE else 48                     # GB: what the light runs beside each other needed last time, together
 SLICE = "dwwinteg.slice"
 BATCH_S = 480                                        # a batch older than this gives way to the newest commit
@@ -323,7 +324,10 @@ class Memory:
                 break
             cap = min(MEM_SUM, cap * 3)
             need = cap * 1024
-        S["need"][key] = max(res["peak"], 300) if res["status"] != "oom" else MEM_SUM * 1024
+        if res["status"] == "oom":
+            S["need"][key] = MEM_SUM * 1024
+        elif res["peak"]:                            # a run that was stopped has none
+            S["need"][key] = max(res["peak"], 300)
         return res
 
 
@@ -1390,7 +1394,9 @@ def batch(c, wide=None, asked=False, alone=False):
     def turn(gs):
         old = [S["gates"].get(g["id"], {}) for g in gs]
         return (all(o.get("status") == "green" for o in old), min(o.get("ranat", 0) for o in old))
-    work = sorted(list(together.values()) + alone, key=turn)
+    # One executable's gates in parts of PART beside each other: the largest has some four hundred tests, and a run does four at once.
+    parts = [gs[n::-(-len(gs) // PART)] for gs in together.values() for n in range(-(-len(gs) // PART))]
+    work = sorted(parts + alone, key=turn)
     left, dropped, view = [len(light)], [0], View(bid) if light else None
 
     def one(i_gs):
