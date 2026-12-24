@@ -294,7 +294,9 @@ impl Seat {
             return Ok(vec![]);
         }
         // This is what makes a lock a lock of the chain that grew: more than a third of the stake, on the rules, held it (Lean `CertifiedGrowth.PrevotesHeld`, `PrevotesAbove`).
-        let above = |x: &Call| k.any(&x.block).is_some_and(|b| b.seq >= number && k.holds(b.seq, &x.batch));
+        // A block with orders on one that is certified and whose lock this member has not seen is of a later number: the lock of this one is not of it.
+        let bare = |to: u64| k.floor() <= number || (number + 1..=to).all(|n| k.empty_at(n).is_some());
+        let above = |x: &Call| k.any(&x.block).is_some_and(|b| b.seq >= number && k.holds(b.seq, &x.batch) && bare(b.seq));
         let held = |x: &&Call| c.now_ms >= x.at_ms + c.round_ms / 4 && above(x);
         let Some(round) = self.calls.iter().filter(held).map(|x| x.round).max() else { return Ok(vec![]) };
         let (all, rest) = std::mem::take(&mut self.calls).into_iter().partition::<Vec<_>, _>(|x| x.round <= round);
@@ -339,6 +341,9 @@ impl Seat {
         if k.slot(c.l1_slot).is_none_or(|now| round > now + 1) {
             return Err("a round to come".into());
         }
+        if polka.is_none() && round != block.slot() {
+            return Err("a later round for a block that no quorum prevoted".into());
+        }
         if let Some(p) = &polka {
             if (p.ballot.phase, p.ballot.batch, p.ballot.lane.seq) != (Phase::Prevote, block.batch, number) {
                 return Err("not the prevotes for the block".into());
@@ -353,7 +358,13 @@ impl Seat {
                 out.push(send(from, WireMsg::ChainBlocks { blocks_hex: vec![hex::encode(tip.to_bytes())], locks_hex: vec![], begins: false }));
             }
         }
-        let room = self.calls.len() < 64;
+        if self.calls.len() >= 64 {
+            // First those whose block is not here or not on the chain it holds: nobody has shown that their slots were won.
+            let k = c.chain.as_ref().ok_or("no chain")?;
+            let use_of = |x: &Call| (k.any(&x.block).map(|b| k.holds(b.seq, &x.batch)), x.round);
+            let least = (0..self.calls.len()).min_by_key(|i| use_of(&self.calls[*i]));
+            least.map(|i| self.calls.swap_remove(i));
+        }
         match self.calls.iter_mut().find(|x| (x.number, x.round, x.block) == (number, round, root)) {
             Some(x) => {
                 if !x.from.contains(&from) {
@@ -362,8 +373,7 @@ impl Seat {
                 x.polka = x.polka.take().or(polka);
             }
             // The blocks before it may still be on their way.
-            None if room => self.calls.push(Call { from: vec![from], number, round, block: root, batch: block.batch, slot: block.slot(), polka, at_ms: c.now_ms }),
-            None => {}
+            None => self.calls.push(Call { from: vec![from], number, round, block: root, batch: block.batch, slot: block.slot(), polka, at_ms: c.now_ms }),
         }
         Ok(out)
     }
@@ -451,7 +461,9 @@ impl Seat {
             }
             c.com.certified(&polka).map_err(why)?;
             // It is on the disk that this member holds the block. A lock on one that it could not show would leave the others nothing to propose.
-            if !k.prefer(&polka)? {
+            // Late prevotes for a block that is not here, when a later quorum's are known, lock nothing.
+            let here = k.prefer(&polka)? && k.of_batch(&b.batch).and_then(|r| k.any(&r)).is_some_and(|x| k.holds(x.seq, &b.batch));
+            if !here {
                 return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
             }
         }

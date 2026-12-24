@@ -316,6 +316,8 @@ pub struct Chain {
     /// The blocks before this number are final, and what the last certificates name: by number, what the block's producer signed.
     done: u64,
     certified: BTreeMap<u64, [u8; 32]>,
+    /// The blocks before this number are on the chain this node holds, and it has seen a certificate of the last of them. It only grows, whatever becomes of the certificates.
+    sure: u64,
     /// The first block that has its proof.
     proved: u64,
     /// L1's slot in which slot 0 began, and how many of L1's a slot has, once this node has looked at the vault.
@@ -352,7 +354,7 @@ impl Chain {
         let genesis = Header { summary: Summary::genesis(&SSQ, seed, table.commitment(), hash), ledger: hash };
         std::fs::create_dir_all(dir.join("side")).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut c = Chain {
-            producers: producers.clone(), instance, epoch, profile, keys: producers.keys()?, voters: BTreeMap::new(), were: BTreeMap::new(), stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), proved: 0,
+            producers: producers.clone(), instance, epoch, profile, keys: producers.keys()?, voters: BTreeMap::new(), were: BTreeMap::new(), stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), sure: 0, proved: 0,
             origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
             polka: None, stirred: true, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
         };
@@ -424,6 +426,9 @@ impl Chain {
 
     fn push(&mut self, b: Block) {
         self.at.insert(b.header.root(), b.seq);
+        if self.is_certified(&b) {
+            self.sure = self.sure.max(b.seq + 1);
+        }
         self.blocks.push(b.unproved());
     }
 
@@ -735,8 +740,7 @@ impl Chain {
 
     /// The blocks before this number stay: they are locked, or the stake certified them. Only a block of this number may have orders or actions.
     pub fn floor(&self) -> u64 {
-        let certified = self.certified.keys().rev().find(|s| self.block(**s).is_some_and(|b| self.is_certified(b)));
-        certified.map_or(0, |s| s + 1).max(self.seen)
+        self.sure.max(self.seen)
     }
 
     /// The blocks before this number are locked for this node.
@@ -847,6 +851,8 @@ impl Chain {
         self.write(&self.dir.join("polka"), &encode_blind_cert(polka)?)?;
         self.polka = Some((polka.clone(), root));
         self.hold(&root)?;
+        // What it held for the sake of an earlier one it may leave now, and what goes on from this one it may take.
+        self.stirred = true;
         // A quorum has checked its batches.
         self.doubt.retain(|r| !self.at.contains_key(r));
         Ok(true)
@@ -876,6 +882,9 @@ impl Chain {
                 Some(root) => self.hold(&root)?,
                 None => self.give_up(seq),
             }
+        }
+        if self.block(seq).is_some() {
+            self.sure = self.sure.max(seq + 1);
         }
         self.prune();
         self.drop_proofs()
@@ -969,7 +978,7 @@ impl Chain {
     /// Begin at `b` without its proof: [`Self::anchor`] for tests.
     #[doc(hidden)]
     pub fn told_from(&mut self, b: Block) {
-        (self.first, self.seen, self.ends, self.proved, self.polka) = (b.seq, b.seq + 1, false, b.seq, None);
+        (self.first, self.seen, self.ends, self.sure, self.proved, self.polka) = (b.seq, b.seq + 1, false, b.seq + 1, b.seq, None);
         self.blocks.clear();
         self.at.clear();
         self.locks.clear();
@@ -1042,7 +1051,7 @@ impl Chain {
             return Err("a block of a slot to come".into());
         }
         let floor = self.floor();
-        if self.against(b) || b.seq < self.done && self.block(b.seq).is_some_and(|b| self.is_certified(b)) {
+        if self.against(b) || b.seq < self.sure {
             return Err("a chain without a block that the stake certified".into());
         }
         if b.seq < floor {

@@ -983,6 +983,68 @@ fn a_better_chain_without_the_certified_block_is_not_taken() {
     assert_eq!(new.anchor(Block { proof: None, ..ours.blocks()[2].clone() }), Err("not a later block with its proof".into()));
 }
 
+/// What is final stays final when the certificate of it is long let go of, and prevotes of a later quorum let a node take what goes on from their block.
+#[test]
+fn what_a_node_holds_to_only_grows() {
+    use panzk_zkvm::solana_squared::blind_seq::{Ballot, Certificate, Phase, Round, Seal};
+    use solana_squared_node::core::{Chain, ProducerEntry, ProducersConfig, Verdict, vrf_pubkey_hex};
+    let keys: Vec<SigningKey> = (1..=2).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
+    let entry = |k: &SigningKey, stake| ProducerEntry { ed25519_pubkey_hex: hex::encode(address(k)), vrf_pubkey_hex: vrf_pubkey_hex(&vrf_secret(k)), stake, endpoint: String::new() };
+    let of = ProducersConfig { seed_hex: "05".repeat(32), list: vec![entry(&keys[0], 80), entry(&keys[1], 20)] };
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        let mut c = Chain::open(&of, ([7; 32], 0), dsig_binfield::BinZkProfile::Everyday80, dir.path().join(name)).unwrap();
+        c.set_clock(0, 1);
+        c
+    };
+    let grow = |c: &mut Chain, by: usize, slots: &[u64]| {
+        for slot in slots {
+            let b = c.unproved(&keys[by], *slot, [*slot, 9, 9, 9], None).unwrap();
+            c.told(&b, *slot).unwrap();
+        }
+    };
+    let (mut a, mut b) = (open("a"), open("b"));
+    grow(&mut a, 0, &[40]);
+    grow(&mut b, 1, &[41, 80, 120]);
+    let mut c = open("c");
+    tell(&mut c, a.blocks(), 400).unwrap();
+    c.certify(0, a.signed_digest(&a.blocks()[0])).unwrap();
+    // Certificates of blocks that are not here push the first one out.
+    (1..=70u8).for_each(|n| c.certify(n.into(), [n; 32]).unwrap());
+    assert_eq!((c.floor(), c.done()), (1, 71));
+    assert!(tell(&mut c, b.blocks(), 400).is_err());
+    assert_eq!(c.tip().root(), a.tip().root());
+
+    // The prevotes of a quorum, which whoever calls this has checked.
+    let polka = |round, b: &Block| Certificate { ballot: Ballot { lane: Round { instance: [7; 32], epoch: 0, seq: 0, round }, phase: Phase::Prevote, batch: b.batch }, votes: vec![], seal: Seal::Signed(vec![]) };
+    let mut d = open("d");
+    tell(&mut d, a.blocks(), 400).unwrap();
+    assert_eq!(d.prefer(&polka(40, &a.blocks()[0])), Ok(true));
+    // Longer, and without the block that somebody may be locked on.
+    assert_eq!((tell(&mut d, b.blocks(), 400), d.tip().root()), (Ok(Verdict::Worse), a.tip().root()));
+    assert_eq!(d.prefer(&polka(41, &b.blocks()[0])), Ok(true));
+    assert_eq!((d.choose(400), d.tip().root()), (Ok(true), b.tip().root()));
+    // Late prevotes of an earlier round change nothing.
+    assert_eq!((d.prefer(&polka(40, &a.blocks()[0])), d.choose(400), d.tip().root()), (Ok(true), Ok(false), b.tip().root()));
+}
+
+/// Somebody asks every member for votes for blocks that go on from nothing they know, more than they keep. The network goes on.
+#[test]
+fn calls_for_blocks_that_nobody_knows_take_no_votes_from_others() {
+    let mut s = Sim::new();
+    s.until("a batch", 60_000, |s| s.settled() >= 1);
+    let n = s.producer(0).chain().unwrap().voting().unwrap();
+    s.until("a block to bend", 60_000, |s| !s.blocks().is_empty());
+    let (block, now) = (s.producer(0).chain().unwrap().whole(&s.blocks()[0].header.root()).unwrap(), s.producer(0).chain().unwrap().slot(s.l1.observe_vault().unwrap().slot).unwrap());
+    for i in 0..100u64 {
+        let mut b = Block { parent: [i, 1, 2, 3], seq: n + 5, ..block.clone() };
+        b.header.summary.global_slot = now;
+        let ask = WireMsg::ProposeBlock { number: n, round: now, block_hex: hex::encode(b.to_bytes()), body: None, polka_hex: None };
+        (0..5).for_each(|m| s.feed(PeerId::Committee(m), NodeIn::Net { from: PeerId::Producer(1), msg: ask.clone() }));
+    }
+    s.until("more batches", 90_000, |s| s.settled() >= n + 3 && s.agree());
+}
+
 /// Nobody knows the state after a block that is not locked, so nothing with orders or actions stands on one. Whoever has the chain sees that, without the batch.
 #[test]
 fn a_block_with_orders_stands_on_a_locked_one() {
