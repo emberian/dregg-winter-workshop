@@ -616,6 +616,9 @@ def wait_turn(v, req, lock):
                 line = [r for r in line if r["critical"] == req["critical"]]     # those have two places of each size beside the others
                 pos = next((i for i, r in enumerate(line) if r["id"] == req["id"]), len(line))
                 avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
+                # What the checks begun in the last three minutes will take is not taken yet: with 42 of them running, each let in on what was free
+                # at that moment, the machine ended two compilers in one minute (2026-12-24 03:43).
+                avail -= sum({"short": 1, "medium": 3, "long": 5}[size(r | {"began": None})] for _, r in every.values() if r.get("began") and time.time() - r["began"] < 180)
                 # As earlyoom counts it: under 12 GB, with swap full, it ends compilers. What ZFS holds is not free to it.
                 room = avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if SECOND else {"short": 15, "medium": 19, "long": 24})[kind] + (0 if req["critical"] else claimed()) or bool(os.environ.get("CHECK_TRIAL"))
                 full = kind == "medium" and sum(1 for _, r in every.values() if r.get("began") and size(r) != "long") >= 14 or kind == "long" and late >= 16 and not req["critical"]
