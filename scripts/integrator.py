@@ -1675,6 +1675,14 @@ def lacks(commit):
     return out
 
 
+def whole(pick):
+    """The newest commit with all of its declared artifacts in the store: `pick`, or the one they are of, or none while an emission is half done."""
+    if not lacks(pick):
+        return pick
+    e = S["emitted"]
+    return e["commit"] if e and not e.get("pending") and not lacks(e["commit"]) else None
+
+
 def batch_loop():
     last, tested, then, first = S["batches"][-1]["commit"] if S["batches"] else None, None, [], True
     while True:
@@ -1711,9 +1719,8 @@ def batch_loop():
             if then and then[0] == "features":                   # one set after each batch
                 then.pop(0)
                 k = due_set()
-                if k:
-                    batch(pick, wide=k)
-                    S["wide"][k] = time.time()          # after it: one that a restart cut short is still due
+                if k and batch(pick, wide=k):
+                    S["wide"][k] = time.time()          # after it: one that a restart cut short, or that was left for a newer commit, is still due
                 continue
             if then:
                 then.pop(0)
@@ -1732,9 +1739,11 @@ def batch_loop():
             if not FORGE and not pinned and (waits or pick == last):
                 # Nothing new, or the heavy gates of the last batch still run: one feature set, the one longest without a build.
                 k = due_set()
-                if k:
-                    batch(pick, wide=k)
-                    S["wide"][k] = time.time()          # after it: one that a restart cut short is still due
+                at = whole(pick) if k else None
+                if at:
+                    ensure(at)
+                    if batch(at, wide=k):
+                        S["wide"][k] = time.time()
                     continue
             if waits:
                 doing("batch", "idle: the heavy gates of the last batch still run")
