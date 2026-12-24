@@ -193,12 +193,11 @@ hand over the definitions, and the handlers' by running the program's text on sy
 * **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. Where L1 ran the message, and that run is one of the runtime's
   (`Whole.RunsAsSolana`, a premise), the wallet's key signed (`Whole.a_debit_is_signed`). Of a message that an entry of the queue ordered nothing is said.
 * **Accounts that stay in a frozen vault.** The model pays a shielded account's notes, each by a spend of it and once (`WindOut.Moves.note`,
-  `NotesOut.a_frozen_vault_pays_every_note`, on `ShieldedFrozenExit`), and the accounts of an instance below that were made there (`Moves.below`); accounts that came
-  down from Solana go home (`Moves.home`). The Rust program pays an account of a key below (`ESCAPE_BELOW`, `bridge.rs` `escape_below`): whole and once, by what
-  its kind asks, where its holder signs for the instance. A treasury there is paid one update, and an account under a book's key there stays. So does a Solana
-  account that was made below: `Moves.home` marks the place of an account that went home, so that it is not paid again as one made there, and neither program's
-  way home leaves that mark yet (the two are tested to write the same bytes). The program that Lean writes has no instruction for an account below, and the Rust
-  program has those for a note (`dsig_solana_wire::note_out`, opcodes 90 to 93: a run that reads the settled notes, then the payment on the slab
+  `NotesOut.a_frozen_vault_pays_every_note`, on `ShieldedFrozenExit`), and the accounts of ledgers below, at any depth (`Moves.below`, `Nested`); accounts that came
+  down from Solana go home (`Moves.home`). `LedgersOut` counts what is paid out of every account below, by its key and through what lies in it together, and proves that none is paid more than it has
+  (`nobody_below_has_more_than_theirs`). Both programs pay an account of a key below by what its kind asks, where its holder signs for the ledger it is in, and lamports alone that were sent below to a
+  Solana address (`ESCAPE_BELOW`, `bridge.rs` `escape_below`, `OutFrozen.below`), up to three ledgers deep. That what a program's records count is what `LedgersOut` counts is tested and has no theorem. An account
+  there under a book's key stays, and so does a Solana account with data that was made below. The Rust program has instructions for a note (`dsig_solana_wire::note_out`, opcodes 90 to 93: a run that reads the settled notes, then the payment on the slab
   verifier's receipt), the program that Lean writes has none. A shielded account whose key names no verifier (`ShieldedKey.out` is `None`) has no way
   out by a proof: its notes stay. **An account under a keyset of ML-DSA devices or under a guarded wallet stays**, and nothing that there is could let it out. L1 checks neither signature, and takes a proof
   only for an account under the digest of a book's key (`claim_run::book_vk`); those two kinds are under digests with labels of their own (`vk.pq-wallet/v1`, `vk.guarded-wallet/v1`), so no book is theirs.

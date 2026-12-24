@@ -330,6 +330,32 @@ fn closed(shell: &mut AccountView, payer: &mut AccountView, lander: &mut Account
     wipe_close_and_refund(shell, payer)
 }
 
+/// What was paid since the freeze out of the account below the vault's ledger with the name `name`, by its record at [`PORT_SEED`]; nothing where there is none.
+pub(super) fn paid_below(id: &Address, vault: &AccountView, record: &AccountView, name: &[u8; 32]) -> Result<u64, ProgramError> {
+    if !record.owned_by(id) {
+        return Ok(0);
+    }
+    if !is_at(record, &[PORT_SEED, vault.address().as_ref(), name], id) {
+        return Err(STATE);
+    }
+    let b = record.try_borrow()?;
+    if b.len() != PORT_LEN || &b[..8] != PORT_SEED {
+        return Err(STATE);
+    }
+    Ok(rd_u64(&b, 8))
+}
+
+/// Count `amount` more there, of the `most` that there are. The record is made when it is the first.
+pub(super) fn charge(id: &Address, payer: &AccountView, vault: &AccountView, record: &mut AccountView, name: &[u8; 32], amount: u64, most: u64) -> ProgramResult {
+    let sum = paid_below(id, vault, record, name)?.checked_add(amount).filter(|n| *n <= most).ok_or(SHORT)?;
+    if !record.owned_by(id) {
+        create_pda_funded(id, payer, record, &[PORT_SEED, vault.address().as_ref(), name], PORT_LEN, PORT_LEN)?;
+        record.try_borrow_mut()?[..8].copy_from_slice(PORT_SEED);
+    }
+    put_u64(&mut record.try_borrow_mut()?, 8, sum);
+    Ok(())
+}
+
 /// Land an account out of the last settled state of a frozen vault, whatever instance below its own it had gone on into: they died with it. Data,
 /// itself in the instruction or in an account ([`brought`]), since a transaction has no room for three openings: [`find`]'s; whether its program there
 /// had given it to the bridge (1, and to go where) or not (0); then whose it is ([`owner_of`]) and its bytes ([`brought`]).
@@ -379,16 +405,7 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
             has_gone(id, lander, vault, record, b.place, &after)?;
             continue;
         }
-        let seeds: [&[u8]; 3] = [PORT_SEED, vault.address().as_ref(), bytes(&b.name)];
-        if !record.owned_by(id) {
-            create_pda_funded(id, lander, record, &seeds, PORT_LEN, PORT_LEN)?;
-            record.try_borrow_mut()?[..8].copy_from_slice(PORT_SEED);
-        } else if !is_at(record, &seeds, id) {
-            return Err(STATE);
-        }
-        let mut r = record.try_borrow_mut()?;
-        let sum = rd_u64(&r, 8).checked_add(b.amount).filter(|n| *n <= b.port).ok_or(SHORT)?;
-        put_u64(&mut r, 8, sum);
+        charge(id, lander, vault, record, bytes(&b.name), b.amount, b.port)?;
     }
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(SHORT)?;
     draw(vault, &v, V_ESCAPED, f.lamports, most)?;

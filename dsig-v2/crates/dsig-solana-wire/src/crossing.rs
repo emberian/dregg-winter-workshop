@@ -245,8 +245,8 @@ impl<'a> System<'a> {
 }
 
 /// Instances below the vault's own that an account is followed into in one transaction, which has units for five openings. The first is an account of the vault's ledger, and what
-/// leaves by it is counted where all that leaves that account is ([`crate::bridge_vault::WENT_SEED`]); what was paid out of one further down since the freeze, at `[PORT_SEED, vault,
-/// its name]` ([`Below`]).
+/// leaves by it is counted where all that leaves that account is ([`crate::bridge_vault::WENT_SEED`]). What was paid since the freeze out of any account further down, a ledger's or not, by its key or through what
+/// lies in it, is at `[PORT_SEED, vault, its name]`: one count (Lean `LedgersOut`).
 pub const MAX_BELOW: usize = 2;
 pub const PORT_SEED: &[u8; 8] = b"SSQPORTS";
 pub const PORT_LEN: usize = 16;
@@ -325,6 +325,11 @@ impl Found {
 /// The name of an instance settled on the one of the name `of`; a vault's is its address (Lean `nameBelow`).
 pub fn name_below(of: &Dg, child: &Key) -> Key {
     *bytes(&chain_from(ZERO, &[*of, dg(child)]))
+}
+
+/// The name of the ledger that `way` leads to from a vault's, by its account in each before it; the vault's own where there is none.
+pub fn name_along(vault: &Key, way: &[Key]) -> Key {
+    way.iter().fold(*vault, |of, k| name_below(&dg(&of), k))
 }
 
 /// Bytes of a sealed account before its data.

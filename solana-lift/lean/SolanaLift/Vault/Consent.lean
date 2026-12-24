@@ -46,6 +46,9 @@ def lastKey := 1023
 def iShown := 32
 def iPath := 33
 
+/-- Ledgers below the vault's that an account may lie in (`Out.maxWay`). -/
+def maxWay := 3
+
 def cName := own
 def cMessage := own + 32
 def cBlock := own + 64
@@ -62,14 +65,14 @@ def run (i : Nat) : E := acct i
 /-- The account is a run. -/
 def isRun (a : E) : Stm := .all [owned 860 a, must 861 (eq (w8 a aLen) (lit runLen)), must 862 (eq (w8 a aData) (.lit (word "SSQRUN01")))]
 
-/-- Data: a salt that tells the run from the payer's others; the account's address in the ledger, its key, and where its lamports go; the salt of the signature; and, for an account of an instance below, the
-instance's address in the vault's ledger, for whose name its holder then signs. Accounts: payer (signer), vault, the run, System program. -/
+/-- Data: a salt that tells the run from the payer's others; the account's address in the ledger, its key, and where its lamports go; the salt of the signature; and, for an account of a ledger below, the
+addresses that lead to that ledger from the vault's, for whose name its holder then signs. Accounts: payer (signer), vault, the run, System program. -/
 def open_ : Stm :=
   let r := run 2
   .all [
-    must 870 (eq (at_ countAt) 4), need 871 [eq ixl 113, eq ixl 145], isSystem 872 (acct 3), isFrozen (acct 1),
+    must 870 (eq (at_ countAt) 4), must 871 (le 113 ixl), must 871 (le ixl (lit (113 + 32 * maxWay))), must 871 (eq (.bin .and (ixl - 113) 31) 0), isSystem 872 (acct 3), isFrozen (acct 1),
     zero 32 (lit cZero), copy 32 (lit cName) (acct 1) 0 aKey,
-    .unless (ne ixl 145) <| .all [compress fPermute (lit cName) (lit cZero) (lit cName), compress fPermute (lit cName) (lit cName) ixd 0 0 113],
+    .all <| (List.range maxWay).map fun i => .unless (lt ixl (lit (145 + 32 * i))) <| .all [compress fPermute (lit cName) (lit cZero) (lit cName), compress fPermute (lit cName) (lit cName) ixd 0 0 (113 + 32 * i)],
     compress fPermute (lit cMessage) (lit cZero) (lit cName), compress fPermute (lit cMessage) (lit cMessage) ixd 0 0 9, compress fPermute (lit cMessage) (lit cMessage) ixd 0 0 73,
     zero 32 (lit cBlock), put cBlock 10, compress fPermute (lit cMessage) (lit cMessage) (lit cBlock),
     putName 0 "SSQRUN01", create (acct 0) r [(lit (nameAt 0), 8), (acct 1 + lit aKey, 32), (acct 0 + lit aKey, 32), (ixd + 1, 8)] (lit runLen),

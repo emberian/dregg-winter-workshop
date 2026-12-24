@@ -10,7 +10,7 @@ What `solana_squared::market_evidence` takes as evidence of a `Feed.ledger`: a r
 a block of it, and a way from that block down the tree of hashes it is the root of (`Down`). So a word of what an account commits to is read, such as the price in a
 pool's state, and nothing else of that state is shown.
 
-* `opened_unique`, `down_unique`, `reading_unique`: under one root there is one block at the end of one way, or the hashes made hold a collision (`Broken`).
+* `Book.opened_unique`, `down_unique`, `reading_unique`: under one root there is one block at the end of one way, or the hashes made hold a collision (`Broken`).
 * `readings_agree`: two receivers with one history of roots never come to two numbers by a rule on ledgers, or `Broken`.
 * `reading_is_the_ledgers`: the record is that of the account of the ledger with that root. Nobody's word is in it.
 -/
@@ -45,15 +45,6 @@ theorem down_unique (nb : ¬ Broken H Q) : ∀ {w w' : List (Bool × Dg)} {x y y
         exact (block_inj nb h.1 h'.1 (h.2.symm.trans h'.2)).1
     subst same
     exact down_unique nb e d d'
-
-/-- **One place of one root has one record.** -/
-theorem opened_unique (nb : ¬ Broken H Q) {root : Dg} {i : Nat} {R R' : List Dg} (h : Opens H Q root i R) (h' : Opens H Q root i R') : R = R' := by
-  obtain ⟨k, acc, done, reg, x, y, _, _, hR, ⟨sibs, hl, p⟩, h₁, h₂, e⟩ := h
-  obtain ⟨k', acc', done', reg', x', y', _, _, hR', ⟨sibs', hl', p'⟩, h₁', h₂', e'⟩ := h'
-  have top := (List.cons.inj (chain_eq nb h₂ h₂' (e.symm.trans e'))).1
-  have same := (List.cons.inj (chain_eq nb h₁ h₁' top)).1
-  subst same
-  exact chain_eq nb hR hR' (path_leaf nb (hl.trans hl'.symm) p p')
 
 /-- What a receiver takes for the block at `way` under block `block` of the record at `k`, under `root`. -/
 def Reading (H : Comp) (Q : Asked) (root k : Dg) (block : Nat) (way : List Bool) (y : Dg) : Prop :=

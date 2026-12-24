@@ -3,6 +3,8 @@ import PanZk.Zkvm.SolanaSquaredBook.BatchSpan
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 import PanZk.Zkvm.SolanaSquaredBook.L1Vault
 import PanZk.Zkvm.SolanaSquaredBook.WindOut
+import PanZk.Zkvm.SolanaSquaredBook.LedgersOut
+import PanZk.Zkvm.SolanaSquaredBook.EverybodyOut
 import PanZk.Zkvm.SolanaSquaredBook.Follow
 import PanZk.Zkvm.SolanaSquaredBook.Boundary
 import PanZk.Zkvm.SolanaSquaredBook.MempoolBook

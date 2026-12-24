@@ -197,6 +197,11 @@ impl Settle {
         1 + self.acts.iter().map(|a| if let Act::Settle(s) = a { s.proofs() } else { 0 }).sum::<usize>()
     }
 
+    /// How many ledgers deep it goes, its own counted.
+    pub fn depth(&self) -> usize {
+        1 + self.acts.iter().map(|a| if let Act::Settle(s) = a { s.depth() } else { 0 }).max().unwrap_or(0)
+    }
+
     /// The accounts above that it moves.
     pub fn touches(&self) -> Vec<Root> {
         let mut l: Vec<Root> = self.with.iter().map(|w| w.account).collect();

@@ -83,8 +83,9 @@ If no batch settles for the lease and the wind time after it, anybody may freeze
 | A treasury with a floor | updates of its own circuit, none larger than the floor allows | in the program; no command yet |
 | A program's account that came down, up to two ledgers deep | landing it at its old address | in the program (`crossing::ESCAPE`) |
 | A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | in the program that is in the tree, as instructions 90 to 93 of `note_out.rs`, for a vault of either kind; **no command sends them yet**, and the vault that Lean emits does not have them. A vault opened with an older program refuses the owner's proof |
-| An account of a key in a child ledger | `solana-squared escape --below … --below-opening`: its opening in the child's state, and its key's signature for that child | works; the opening is a file from whoever keeps the child, and no command writes it. The children that this network's nodes keep have no accounts of keys |
-| Lamports at a Solana address in a child ledger | | no way out of a frozen vault: bring them up into the ledger while batches settle. Neither program can tell yet whether an address below has been paid (the model's `Moves.below` can) |
+| An account under an Ed25519 or one-time key in a ledger inside the network, up to three ledgers deep | `solana-squared escape --below <account>/<account> --to … --signer-key` or `--one-time-key`: the key signs for the ledger that the account is in | works. The state of the first ledger on the way, which has all those inside it, comes from a node or from a file (`--below-state`) |
+| Lamports at a Solana address in such a ledger, where no account was made | the same command without a key: they go to that address | works |
+| An account there under a book's key, or with a program's data and made there | | no way out of a frozen vault: bring it up into the ledger while batches settle |
 | An account under ML-DSA device keys or a guarded wallet | | no way out: Solana checks neither signature |
 | What is in an order book, a pool, a market, a contract with a bounty, an agent, or a step between ledgers | | no way out: take it back into an account of a key while batches settle |
 

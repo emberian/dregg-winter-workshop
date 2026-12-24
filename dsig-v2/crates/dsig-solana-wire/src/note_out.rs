@@ -52,7 +52,7 @@ pub const OUT: u8 = 92;
 pub const CLOSE: u8 = 93;
 
 /// That a nullifier of the account at a place left a frozen vault (Lean `shown`), at `[MARK_SEED, vault, the place, the nullifier]`. The record has no data but
-/// its name, and is made once: nothing is shown twice (Lean `shown_nodup`).
+/// its name, and is made once: nothing is shown twice (Lean `no_note_leaves_twice`).
 pub const MARK_SEED: &[u8; 8] = b"SSQNFOUT";
 /// A run, at `[RUN_SEED, vault, payer, salt]`.
 pub const RUN_SEED: &[u8; 8] = b"SSQNOTE1";

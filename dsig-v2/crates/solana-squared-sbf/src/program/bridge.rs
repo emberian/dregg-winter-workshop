@@ -13,9 +13,9 @@ use crate::{
     ledger_run::{self, CALL, Counters, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
     samasika::{EPOCH_SLOTS, MAX_SLOT_LEN, V_DENSITY, V_TIP, begin, density, slot_at, tip},
     sealed::SEALED,
-    wind_out::{self, Escape, Instance, Went},
+    wind_out::{self, Escape, MAX_WAY, Way, Went},
 };
-use super::crossing::brought;
+use super::crossing::{brought, charge, paid_below};
 use pinocchio::{
     AccountView, Address, ProgramResult,
     cpi::{Seed, Signer, invoke_signed},
@@ -787,17 +787,17 @@ fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 }
 
 /// Begin to read a one-time signature ([`wind_out::consent`]). Data: salt; the account's key in the ledger, its verifier key, and where
-/// its lamports go; the salt of the signature; and, of an account of an instance below, the instance's address in the vault's ledger, which the holder
+/// its lamports go; the salt of the signature; and, of an account of a ledger below, the addresses that lead to that ledger from the vault's, which the holder
 /// then signs for. Accounts: payer (signer), vault, the run, system program. The signature is added with [`RUN_ITEMS`].
 #[inline(never)]
 fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, run, system] = a else { return Err(BAD) };
-    if !matches!(data.len(), 112 | 144) || system.address() != &pinocchio_system::ID {
+    if data.len() < 112 || data.len() > 112 + 32 * MAX_WAY || data.len() % 32 != 112 % 32 || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
     frozen(id, vault)?;
     let vault = vault.address().as_array();
-    let name = data[112..].try_into().map_or(*vault, |instance| name_below(&dg(vault), instance));
+    let name = data[112..].chunks_exact(32).fold(*vault, |of, i| name_below(&dg(&of), i.try_into().expect("32 bytes")));
     let m = wind_out::consent(&name, &words(&data[8..]), &digest_at(data, 72));
     let seeds: [&[u8]; 4] = [RUN_SEED, vault, payer.address().as_ref(), &data[..8]];
     create_pda_funded(id, payer, run, &seeds, RUN_LEN, RUN_LEN)?;
@@ -806,8 +806,7 @@ fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRe
     save(run, &Run::consent(*payer.address().as_array(), *vault, m, words(&data[40..]), salt))
 }
 
-/// Mark the place of a Solana account of the last settled state left, in the record of the places around it, for the first time. `of` is the ledger: the vault's address,
-/// or the name of an instance below it, where the place of an account of a key is marked.
+/// Mark the place of a Solana account of the last settled state of the vault `of` left, in the record of the places around it, for the first time.
 pub(super) fn leave_place(id: &Address, payer: &AccountView, of: &[u8; 32], paid: &mut AccountView, place: u32) -> ProgramResult {
     let chunk = (place >> ESCAPE_BITS).to_le_bytes();
     let seeds: [&[u8]; 3] = [ESCAPE_SEED, of, &chunk];
@@ -887,7 +886,7 @@ fn takes(id: &Address, vault: &AccountView, name: &[u8; 32], e: &Escape, to: &Ac
     let (may, lamports) = match (e.by, shown, data) {
         // An account that is away has its address in the bridge's hands: it is landed with its data ([`crate::crossing::ESCAPE`]).
         (wind_out::SELF, [], []) if to.owned_by(id) => return Err(DENIED),
-        (wind_out::SELF, [], []) => (home == crate::claim_run::bytes(&e.key), e.lamports),
+        (wind_out::SELF, [], []) => (home == crate::claim_run::bytes(&e.key), e.rest(paid).map_err(refused)?),
         (wind_out::ONE_TIME, [run], []) => {
             let m = wind_out::consent(name, &e.key, home);
             (run_of(id, run)?.consents(vault.address().as_array(), &m, &e.vk), e.rest(paid).map_err(refused)?)
@@ -970,36 +969,61 @@ fn escape_unmade(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRes
     pay(vault, to, &v, V_ESCAPED, lamports, most)
 }
 
-/// Pay an account of a key of an instance below the ledger, whole and once (Lean `Moves.below`), by what [`escape`] asks of its kind, where the holder signs for the
-/// instance ([`Instance::name`]). A treasury there is paid one update, and what that does not release stays. A Solana account there is not paid by this
-/// ([`Instance::account`]): one that came down goes home with its data ([`crate::crossing::ESCAPE`]). Data, in the instruction or in an account ([`brought`]):
-/// [`Instance::read`]'s, [`Instance::account`]'s, and what [`escape`] has after the opening. Accounts: payer (signer), vault, the record of what left the instance
-/// ([`Went`]), the record of the places paid below it, the recipient, system program, the account that has what is not in the instruction; and the run that read a
-/// one-time signature, or the instructions sysvar.
+/// Pay an account of a ledger below the vault's, at any depth to [`MAX_WAY`] (Lean `LedgersOut.Goes.below`), by what [`escape`] asks of its kind, where a holder signs for the ledger it is in. What it is paid is
+/// charged to it and to every ledger that it lies in, none of which has to pay more than is held for it. A Solana account there is paid only when it was made there ([`Way::account`]): one that came down goes home
+/// with its data ([`crate::crossing::ESCAPE`]). Data, in the instruction or in an account ([`brought`]): how many ledgers it lies in below the vault's (one byte), [`Way::instance`]'s and [`Way::down`]'s for each, [`Way::account`]'s,
+/// and what [`escape`] has after the opening. Accounts: payer (signer), vault, the recipient, system program, the account that has what is not in the instruction; the record of what left the first of the ledgers
+/// ([`Went`]), those of the others and of the account itself ([`crate::crossing::PORT_SEED`]); and the run that read a one-time signature, or the instructions sysvar.
 #[inline(never)]
 fn escape_below(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    let [payer, vault, port, places, to, system, from, shown @ ..] = a else { return Err(BAD) };
-    if system.address() != &pinocchio_system::ID || !apart(&[&*payer, &*vault, &*port, &*places]) || [&*vault, &*port, &*places].iter().any(|x| x.address() == to.address()) {
+    let [payer, vault, to, system, from, rest @ ..] = a else { return Err(BAD) };
+    if system.address() != &pinocchio_system::ID || !apart(&[&*payer, &*vault]) || to.address() == vault.address() {
         return Err(BAD);
     }
     let v = frozen(id, vault)?;
     let refused = |e: Refused| ProgramError::Custom(e as u32);
-    let (inst, place, name, before, lamports) = {
+    let mut names = [[0; 32]; MAX_WAY + 1];
+    let mut most = [0; MAX_WAY + 1];
+    let (n, place, before, lamports) = {
         let from = from.try_borrow()?;
         let mut r = Reader(brought(&mut Reader(data), &from)?);
-        let inst = Instance::read(&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &mut r).map_err(refused)?;
-        let before = went(id, vault, port, inst.place())?;
-        let e = inst.account(&before, &mut r).map_err(refused)?;
-        let name = inst.name(&dg(vault.address().as_ref()));
-        (inst, e.place, name, before, takes(id, vault, &name, &e, to, 0, shown, r.0)?)
+        let n = r.u8().map_err(refused)? as usize;
+        if !(1..=MAX_WAY).contains(&n) || rest.len() <= n {
+            return Err(BAD);
+        }
+        let mut way = Way::of(vault.address().as_array(), &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX)).map_err(refused)?;
+        let (mut place, mut before) = (0, Went::default());
+        for i in 0..n {
+            let inst = way.instance(&mut r).map_err(refused)?;
+            let mut left = Went::default();
+            if i == 0 {
+                left = went(id, vault, &rest[0], inst.place())?;
+                (place, before) = (inst.place(), left);
+            }
+            way = way.down(&inst, &left, &mut r).map_err(refused)?;
+            (names[i], most[i]) = (way.name, inst.port);
+        }
+        let e = way.account(&mut r).map_err(refused)?;
+        names[n] = name_below(&dg(&way.name), crate::claim_run::bytes(&e.key));
+        most[n] = e.lamports;
+        let paid = paid_below(id, vault, &rest[n], &names[n])?;
+        if paid >= e.lamports {
+            return Err(STATE);
+        }
+        (n, place, before, takes(id, vault, &way.name, &e, to, paid, &rest[n + 1..], r.0)?)
     };
-    // Out of an instance comes no more than the ledger holds for it: by this way, by its key's and by the accounts that go home, together. Its proofs do not go on from here.
-    let mut after = before.less(lamports, inst.port).map_err(|_| ProgramError::InsufficientFunds)?;
+    if rest[..=n].iter().any(|x| x.address() == to.address()) {
+        return Err(BAD);
+    }
+    // Out of a ledger comes no more than is held for it: by this way, by its key's and by the accounts that go home, together. The proofs of the first do not go on from here.
+    let mut after = before.less(lamports, most[0]).map_err(|_| ProgramError::InsufficientFunds)?;
     after.shown = after.shown.wrapping_add(1);
-    leave_place(id, payer, &name, places, place)?;
-    has_gone(id, payer, vault, port, inst.place(), &after)?;
-    let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(OVERFLOW)?;
-    pay(vault, to, &v, V_ESCAPED, lamports, most)
+    has_gone(id, payer, vault, &mut rest[0], place, &after)?;
+    for i in 1..=n {
+        charge(id, payer, vault, &mut rest[i], &names[i], lamports, most[i])?;
+    }
+    let left = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(OVERFLOW)?;
+    pay(vault, to, &v, V_ESCAPED, lamports, left)
 }
 
 pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {

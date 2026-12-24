@@ -101,11 +101,6 @@ theorem Opens.page {root : Dg} {i : Nat} {R : List Dg} (h : Opens H Q root i R) 
 
 /-! ## A frozen vault, whoever else is paid first -/
 
-/-- Some instructions later. -/
-inductive Later {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (v : Vault) : Vault → Prop where
-  | here : Later H Q N vault v v
-  | then_ {w w' : Vault} {ps : List (Dg × Nat)} (now : Nat) (h : Later H Q N vault v w) (m : Moves H Q N vault now w ps w') : Later H Q N vault v w'
-
 theorem Later.reached {v w : Vault} (r : Reached H Q N vault v) (l : Later H Q N vault v w) : Reached H Q N vault w := by
   induction l with
   | here => exact r

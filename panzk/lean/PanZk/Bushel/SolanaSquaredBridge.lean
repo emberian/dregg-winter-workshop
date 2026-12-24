@@ -356,16 +356,18 @@ theorem frozen_kept (nb : ¬ Broken H Q) {v v' : Vault} (f : v.frozen = true) (u
     have b := in_.backed
     simp only [out, ite_eq_right ne]
     omega
-  | below i x mt fl cm pt to j R p n _ inst _ opens =>
+  | below i x mt fl cm pt to nm st us q j R p paid n _ inst _ nested opens =>
     refine ⟨f, .inl ⟨m, y, in_.commitment, in_.inv, ?_⟩⟩
     have ne : slotOf i ≠ slot k := by
       intro at_
       obtain ⟨m0, fl0, pt0, e0, _, _⟩ := keyed_vk k w
-      rw [at_] at inst opens
+      rw [at_] at inst nested
       have r := (record inst).trans e0
       simp only [List.cons.injEq, and_true] at r
       obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ := r
-      exact apart _ _ opens
+      cases nested with
+      | here => exact apart _ _ opens
+      | into _ _ _ _ _ _ _ _ _ _ _ _ _ below_ => exact apart _ _ below_
     have b := in_.backed
     simp only [out, ite_eq_right ne]
     omega

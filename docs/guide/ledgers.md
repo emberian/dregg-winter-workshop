@@ -71,7 +71,7 @@ solana-squared ledger new   $N --in <outer> --to https://<outer's operator> --ke
 solana-squared ledger serve $N --in <outer>/<inner> --above https://<outer's operator> --key me.json --dir ./inner
 ```
 
-The inner ledger's batches go to the outer one's operator, who puts them in the next batch and pays the network for both proofs. An inner operator needs no account in the network. One batch of the network has at most eight such proofs in one payment, which is also how deep ledgers can go.
+The inner ledger's batches go to the outer one's operator, who puts them in the next batch and pays the network for both proofs. An inner operator needs no account in the network. One batch of the network has at most eight such proofs in one payment. Ledgers go three deep and no deeper, because that is how far down Solana can look in one transaction when it pays out a frozen vault.
 
 ## When whoever runs it is gone
 
@@ -79,7 +79,16 @@ Run `ledger serve` for the same account with any key that has lamports in the ne
 
 ## When the network is gone
 
-Solana's vault can be frozen once nothing has settled for its lease and a month more, and pays everybody out after that ([Architecture and trust](architecture.md)). An account of a key in a ledger directly inside the network leaves with `solana-squared escape --below`. **One that is deeper has no way out of a frozen vault yet**, and neither do lamports below at an address that nobody opened: bring them up while batches settle.
+Solana's vault can be frozen once nothing has settled for its lease and a month more, and pays everybody out after that ([Architecture and trust](architecture.md)). What you have in a ledger, at any depth, leaves by your own signature. No operator is asked for anything:
+
+```sh
+solana-squared escape --manifest network.toml --payer-key fees.json --address <your account> \
+  --below <outer>/<inner> --signer-key you.json --to <a Solana address>
+```
+
+The command asks a node for the ledgers' states. **Keep a copy**, for the day when no node answers: `curl https://<a node>/ledger/<outer> > outer.json` has the outer ledger and everything inside it, and `--below-state outer.json` reads it. A copy is good as long as nothing has settled after it.
+
+Lamports that were sent below to a Solana address, where nobody opened an account, leave by the same command without a key and go to that address. Each payment is counted at the account, and at every ledger that it is in, so nobody takes what is somebody else's.
 
 ## What is proved, and what is not
 
@@ -89,6 +98,7 @@ Solana's vault can be frozen once nothing has settled for its lease and a month 
 | A ledger's account above moves by its own batches alone, one after another | **Proved**: `child_goes_by_its_batches` |
 | A ledger pays out no more than it took in, and none has more than the one above it holds for it | **Proved**: `no_more_out_than_in`, `covered_stays`, `no_ledger_below_has_more` |
 | What leaves for Solana is paid by every ledger on the way, and what is for an account above goes to it | **Proved**: `ups_are_paid`, `landing_is_paid` |
+| Out of a frozen vault, no account at any depth is paid more than it has, whether by its key or through what is in it | **Proved**: `LedgersOut.nobody_below_has_more_than_theirs` |
 | The vault program compares what the theorems take as compared | **Tested**: `claim_run::child`, and a network of processes with a ledger in a ledger, `multi_node_e2e ledgers::` |
 
 The theorems take the soundness of the proof system as a premise, as the rest of the ledger's do, and that the hash is not broken. The vault program that checks this is the Rust one. The one that Lean emits does not have this instruction.
