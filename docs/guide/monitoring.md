@@ -54,6 +54,7 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `alarms_total` | it rises. The label `kind` says what the node found: the table below |
 | `payer_lamports` | near what a day of batches costs (below). This account pays for the transactions, and lends Solana the account of each check. A sequencer is not ready under 20,000,000 |
 | `wal_bytes` | the disk is filling |
+| `state_bytes` | above 10,000,000. The state only grows, and it goes whole with every batch, in hex and with its notes a second time as JSON. A message has at most 64 MiB: when it no longer fits, nothing is certified any more. Close the network and open a new one before that |
 
 An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `/status` has the last sixteen and how many of each kind there were since the process began.
 

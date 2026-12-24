@@ -206,6 +206,7 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("batches_unsettled", false, "Batches sequenced and not settled on L1", "/unsettled"),
     ("batch_standing_milliseconds", false, "How long the first unsettled batch has waited since one settled; absent when there is none", "/standing/for_ms"),
     ("batch_stuck", false, "1 when a locked batch cannot be proved, and nothing goes on", "/standing/stuck"),
+    ("state_bytes", false, "Size of the state after the last batch, which goes to every member in hex in one message with the batch", "/state_bytes"),
     ("batches_unprovable_total", true, "Drafts that could not be proved, and were made again without what spoiled them", "/unprovable/count"),
     ("queue_entry_held_back", false, "Entry of L1's queue with which no batch can be proved; absent when there is none", "/unprovable/held_back/entry"),
     ("requests_waiting", false, "Requests that wait for the next batch", "/waiting"),

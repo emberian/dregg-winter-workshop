@@ -373,6 +373,8 @@ pub(super) struct Sequencer {
     /// How many drafts could not be proved since the start, and what still keeps something out of the next one.
     unprovable: u64,
     held_back: Option<HeldBack>,
+    /// Bytes of the state after the last batch, which goes whole to every member; none before the first.
+    state_bytes: usize,
     /// The batch that was made when it was proposed, by the digest of its public part.
     made: Option<(Digest, Assembled)>,
     /// When L1 last settled a batch, or there was last none to settle.
@@ -512,6 +514,7 @@ impl Sequencer {
             stuck: None,
             unprovable: 0,
             held_back: None,
+            state_bytes: 0,
             made: None,
             moved_ms: 0,
         })
@@ -573,6 +576,7 @@ impl Sequencer {
             "next_seq": next, "next_slot": self.head.ledger.slot + 1 + (next - self.head.seq), "reservation_seq": next + 1,
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
             "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
+            "state_bytes": Some(self.state_bytes).filter(|n| *n != 0),
             "unprovable": json!({ "count": self.unprovable, "held_back": self.held_back.as_ref().map(|u| json!({ "seq": u.seq, "entry": u.entry, "for_ms": c.now_ms.saturating_sub(u.since_ms), "why": u.why })) }),
             "slot_orders": c.slots.as_ref().filter(|_| self.open_round(c)).map(|s| json!({
                 "lane_hex": hex::encode(c.com.lane(self.head.seq, self.round(c)).bytes()), "anchor_hex": hex::encode(prev), "pair": pair,
@@ -1728,6 +1732,7 @@ impl Sequencer {
             releases: by.releases.iter().map(|r| encode_ticket_release(r).map(hex::encode)).collect::<Result<_, _>>()?,
             after_hex: hex::encode(a.after.to_bytes()),
         };
+        self.state_bytes = how.after_hex.len() / 2;
         let notes = &a.after.leaves;
         let mut proofs = vec![];
         for (i, p) in a.proofs.iter().enumerate() {
