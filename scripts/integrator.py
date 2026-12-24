@@ -1192,7 +1192,8 @@ def batch_loop():
                 S["emitted"] = json.loads((LOOP / "emitted.json").read_text())
             reqs = list((LOOP / "requests").glob("*.json"))
             # While a batch's tests run, requests have builds of their own; the next batch takes with it those that wait then, so
-            # that no number of them keeps main from being judged.
+            # that no number of them keeps main from being judged. (One for a standalone workspace has its round beside the tests: its
+            # build has nothing in common with the batch's.)
             if reqs and (testing() or pick == last or not S["emitted"]):
                 batch(pick, asked=True)
                 continue
@@ -1306,7 +1307,7 @@ def batch(c, wide=None, asked=False, alone=False):
             del S["gates"][k]
     crates = {g["crate"] for g in good if g["manifest"] == "Cargo.toml" and not g.get("request")}
     good = [g for g in good if g.get("request")] if asked else [
-        g for g in good if (not (wide or alone) if g.get("request") else (f"{g['crate']} {g['features']}" if g["features"] else None) == wide
+        g for g in good if (not (wide or alone or g["crate"].startswith("path:")) if g.get("request") else (f"{g['crate']} {g['features']}" if g["features"] else None) == wide
                             and (not FORGE or g["crate"].startswith("path:") == alone))]
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
     rnd = 0
