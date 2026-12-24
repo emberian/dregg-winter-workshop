@@ -107,7 +107,10 @@ impl WayOut {
 
 /// The digest that the slab verifier on Solana seals the spend circuit's key under ([`WayOut::key`]), for who holds no circuit. The tests of
 /// `shielded_amm` hold it against the circuit.
-pub const SPEND_KEY_SBF: Hash = [0; 32];
+pub const SPEND_KEY_SBF: Hash = [
+    0x79, 0x95, 0x01, 0x38, 0x63, 0x59, 0x19, 0x51, 0x3c, 0x65, 0x6f, 0xaa, 0x47, 0x0b, 0x91, 0xff, 0x52, 0xbe, 0x1c, 0x9f, 0xde, 0xba, 0x1b, 0x11,
+    0xb9, 0xb7, 0xac, 0xd1, 0xfb, 0x14, 0x2e, 0xc9,
+];
 
 impl ShieldedKey {
     /// What the key's digest is of, in order, for the digests of the spend circuit and the clearing circuit: those two, the pool, nine words,

@@ -119,7 +119,7 @@ impl L1 {
 /// Three owners have notes of lamports in a shielded account, one of them spent before the last settlement. The vault is frozen. The first owner leaves with her note,
 /// and nobody leaves by it again; the spent one is refused where its block has it; a proof for one recipient pays no other; and no more leaves than the account's port has.
 #[test]
-fn a_shielded_note_leaves_a_frozen_vault() {
+fn notes_leave_the_frozen_vault() {
     let vault = L1::vault_address();
     let mut chain = step_ledger(solana_key(&vault.to_bytes()));
     let inst = chain.chain.instance();
