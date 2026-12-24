@@ -297,6 +297,7 @@ import PanZk.ZkLean.VaultFloor
 import PanZk.ZkLean.ParetoRatchet
 import PanZk.ZkLean.EnvGrounded
 import PanZk.ZkLean.ParetoRatchetFloor
+import PanZk.ZkLean.DirectCircuit
 import PanZk.ZkLean.ParetoBountyAccount
 import PanZk.ZkLean.KernelReps
 import PanZk.ZkLean.KernelData

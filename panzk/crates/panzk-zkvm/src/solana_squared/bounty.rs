@@ -16,7 +16,8 @@
 //!
 //! **What a circuit in force has.** Its owner finds the wires of every payment it accepts: they follow from the two counts by the gates
 //! ([`CircuitDesc::is_direct`]). A certificate says that there are wires. It is there also for a circuit that asks for two factors of a number, which
-//! nobody finds in it, and for one that asks for a number past `2^64`, which no wire holds; with one of them in force the principal could not leave. So the
+//! nobody finds in it, and for one that asks for a number past `2^64`, which no wire holds; with one of them in force the principal could not leave (Lean
+//! `DirectCircuit.locked_ratchets`, `ParetoBountyAccount.owner_finds_the_way_out`). So the
 //! ledger takes neither as the first circuit nor as an improvement, whatever comes with it.
 //!
 //! **What a certificate does not say.** Who found the circuit. Whoever sees a certificate before it is in a batch, the sequencer for one, can hand it

@@ -11,20 +11,23 @@ leg like any other, in the transaction that also has the leg of whoever is paid,
 
 `contractFloor` is what a receiver accepts of a leg: one `Step`, whose gain is what the leg moves, in lamports and in nothing else. For a
 payment it has evaluated the circuit on the wires it was shown. For an improvement it has checked a `.zolean` proof of `Ratchets` about the
-circuit in force and the next one, and that such a proof makes the statement true is what the receiver relies on.
+circuit in force and the next one, and that such a proof makes the statement true is what the receiver relies on; and it has computed that the
+next circuit is `direct` (`PanZk.ZkLean.DirectCircuit`), so that no payment has a private wire that only the circuit's author knows.
 
 * `contract_over_batch`: over any accepted batch the account's states are a `Run`, so every theorem of `ParetoBountyAccount` is about the
   ledger; and what its port holds beyond principal and bounty only grows, by deposits.
-* `contract_keeps`: so its circuit stays admitted for its floor, no prize touches the principal, and the port still covers both.
+* `contract_keeps`: so its circuit stays admitted for its floor, no prize touches the principal, the port still covers both, and the owner can
+  work out the wires of a payment from the two counts, whoever wrote the circuit.
 * `prize_is_paid_at_once`: in the action that has the improvement, everybody else together gets exactly the prize.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Bounty
 
-open PanZk.ZkLean.VkRefinement (CircuitDesc)
+open PanZk.ZkLean.VkRefinement (CircuitDesc CircuitSat)
 open PanZk.ZkLean.VaultFloor (VaultAdmits)
 open PanZk.ZkLean.ParetoRatchetFloor (cost Accepts)
 open PanZk.ZkLean.ParetoBountyAccount
+open PanZk.ZkLean.DirectCircuit (direct wires)
 
 variable {P : Type}
 
@@ -94,21 +97,27 @@ theorem contract_over_batch {cfg : Config} {be : Backend P} {allows : Floors} (s
 
 /-- **What holds of a contract holds after any batch**, whoever sent its moves. If its circuit was admitted for `unit * count` and its
 port covered its principal and its bounty, then both are so of what it has become; it accepts the same updates by a circuit that costs
-no more; and while the principal covers the cap its owner has a payment of a lamport or more. -/
+no more; and while the principal covers the cap, and the count has room for it in 64 bits, there is a payment of a lamport or more whose private
+wires the owner computes from the counts before and after. -/
 theorem contract_keeps {cfg : Config} {be : Backend P} {allows : Floors} (sound : FloorSound be allows)
     {k : Key} {f : Digest} {reward unit count : Nat} {read : Digest → Contract} (floor : allows f = contractFloor reward read)
     {acts : List (Action P)} {s s' : L2State} (run : applyAll cfg be s acts = some s') (fl : Floored be allows s)
     {v : VkAccount} (at_ : get k s.accounts = some (.vk v)) (ef : v.floor = some f)
-    (adm : VaultAdmits (.mk (.mk unit count) (read v.commitment).circuit)) (covered : 0 ≤ surplus read v) :
+    (adm : VaultAdmits (.mk (.mk unit count) (read v.commitment).circuit)) (open_ : direct (read v.commitment).circuit = true)
+    (covered : 0 ≤ surplus read v) :
     ∃ w, get k s'.accounts = some (.vk w) ∧ w.floor = some f ∧ 0 ≤ surplus read w ∧
       VaultAdmits (.mk (.mk unit count) (read w.commitment).circuit) ∧
       (∀ i o, Accepts (read w.commitment).circuit i o ↔ Accepts (read v.commitment).circuit i o) ∧
       cost (read w.commitment).circuit ≤ cost (read v.commitment).circuit ∧
-      (unit * count ≤ (read w.commitment).principal →
-        ∃ n t, 0 < n ∧ n ≤ unit * count ∧ Step reward (read w.commitment) (.pay n) t) := by
+      (unit * count ≤ (read w.commitment).principal → (read w.commitment).released + unit * count < 2 ^ 64 →
+        ∃ n t, 0 < n ∧ n ≤ unit * count ∧ Step reward (read w.commitment) (.pay n) t ∧
+          CircuitSat (read w.commitment).circuit (read w.commitment).released ((read w.commitment).released + n)
+            (wires (read w.commitment).circuit (read w.commitment).released ((read w.commitment).released + n))) := by
   obtain ⟨w, gw, ew, ⟨ms, n, r⟩, le⟩ := contract_over_batch sound floor acts run fl at_ ef
   have same := same_updates r
-  exact ⟨w, gw, ew, Int.le_trans covered le, keeps_floor r adm, same.1, by omega, fun has => exit_live_after r adm has⟩
+  exact ⟨w, gw, ew, Int.le_trans covered le, keeps_floor r adm, same.1, by omega, fun has room =>
+    let ⟨n, t, pos, cap, st, sat, _⟩ := owner_finds_the_way_out r adm open_ has room
+    ⟨n, t, pos, cap, st, sat⟩⟩
 
 /-- **The prize is paid in the action that improves the circuit.** Of an accepted action with the leg `g`, which moves what an improvement
 of the contract `c` to `next` does, all else that it moves, other accounts, exits and the fee, comes to the prize in lamports. -/

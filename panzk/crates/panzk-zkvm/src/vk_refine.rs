@@ -839,6 +839,9 @@ impl CircuitDesc {
     /// fixes its third wire from two, by a sum, a difference, a product or a quotient by a number that is not zero, and each wire keeps the bounds that follow. It
     /// refuses circuits that `solve` would manage for the updates that somebody makes. It says yes of none that it would not, nor of one whose wires have
     /// numbers past those that [`Self::wires_of`] writes.
+    ///
+    /// The computation is Lean's `PanZk.ZkLean.DirectCircuit.direct`, and `direct_wires` is the theorem that its wires are there and are words. This also
+    /// refuses what [`Self::bounded`] does and a private wire of 255 or more, which the wire format has no place for.
     pub fn is_direct(&self) -> bool {
         if self.bounded().is_err() || self.named().wits.last().is_some_and(|i| *i >= u8::MAX.into()) {
             return false;

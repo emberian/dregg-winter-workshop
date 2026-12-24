@@ -460,8 +460,8 @@ If two circuits accept the same updates and the second has fewer rows, nobody lo
 
 #invariant-box(
   "The principal is not the bounty",
-  [Over any moves by anybody: prizes come out of the bounty and never the principal. The updates accepted are those of the first circuit, so one floor proof about it does for all that follow. Prizes together are at most the reward for the rows by which the circuit is cheaper at the end, so many small steps earn no more than one large one.],
-  src: "PanZk/ZkLean/ParetoBountyAccount.lean (books, keeps_floor, prizes_bounded, no_bounce)",
+  [Over any moves by anybody: prizes come out of the bounty and never the principal. The updates accepted are those of the first circuit, so one floor proof about it does for all that follow. Prizes together are at most the reward for the rows by which the circuit is cheaper at the end, so many small steps earn no more than one large one. The owner works out the private wires of a payment from the counts before and after it, whoever wrote the circuit: the ledger refuses one that also asks for something only its author knows, such as two factors of a number, though a certificate exists for it.],
+  src: "PanZk/ZkLean/ParetoBountyAccount.lean (books, keeps_floor, owner_finds_the_way_out, prizes_bounded, no_bounce), DirectCircuit.lean (direct_wires, locked_ratchets)",
 )
 
 The certificate does not say who found the circuit. Whoever sees it first can hand it in.

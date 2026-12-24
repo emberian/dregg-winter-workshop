@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.ZkLean.ParetoRatchetFloor
+import PanZk.ZkLean.DirectCircuit
 
 /-!
 # PanZk.ZkLean.ParetoBountyAccount — an account that pays whoever makes its circuit cheaper
@@ -9,8 +9,11 @@ A `Contract` has a circuit in force, the count of lamports it has released, a pr
 * `fund`: anybody adds to the principal or the bounty;
 * `pay`: the owner releases what the circuit accepts, out of the principal;
 * `improve`: anybody puts another circuit in force, on a proof of `Ratchets` about the one in force and theirs
-  (`PanZk.ZkLean.ParetoRatchetFloor`), and is paid `prize`: `reward` lamports for each constraint row saved, or what is left of the
-  bounty.
+  (`PanZk.ZkLean.ParetoRatchetFloor`), if every private wire of theirs follows from the two counts (`DirectCircuit.direct`), and is paid
+  `prize`: `reward` lamports for each constraint row saved, or what is left of the bounty.
+
+`Ratchets` alone would let a stranger lock the owner out. It holds of a circuit that makes the same payments and also asks for two factors of a
+number (`DirectCircuit.locked_ratchets`), and only its author has the wires of a payment.
 
 `Run` is any number of moves by anybody, with what was paid in prizes. Over every run:
 
@@ -19,7 +22,10 @@ A `Contract` has a circuit in force, the count of lamports it has released, a pr
 * `keeps_floor`: a circuit admitted for a floor (`VaultAdmits`) stays admitted, and the updates accepted are those of the first
   circuit. So one floor proof, about the first circuit, does for all that follow, and each is a verifier admitted for the
   treasury's identity (`AgileVerifier.vault_admits_agile`);
-* `exit_live`: while the principal covers the cap the owner has a payment of a lamport or more, whoever improved the circuit;
+* `exit_live`: while the principal covers the cap there is a payment of a lamport or more, whoever improved the circuit;
+* `owner_finds_the_way_out`: and the owner has it. The private wires of that payment are the ones that `DirectCircuit.wires` computes from the
+  counts before and after, and each of them fits in 64 bits. `found_by_trying`: so the owner sees by one evaluation of the gates whether
+  an amount can be paid;
 * `prizes_bounded`: the prizes are at most `reward` for each row by which the circuit is cheaper at the end. Going there in more
   steps earns nothing more, and `surplus_stays`: a bounty beyond that is nobody's. `no_bounce`: no circuit is in force again once it was improved on;
 * `prizes_exact`: with a bounty that covers the rows there are, they are exactly that, whatever the steps.
@@ -29,9 +35,10 @@ namespace PanZk.ZkLean.ParetoBountyAccount
 
 set_option autoImplicit false
 
-open PanZk.ZkLean.VkRefinement (CircuitDesc add)
+open PanZk.ZkLean.VkRefinement (CircuitDesc CircuitSat add)
 open PanZk.ZkLean.VaultFloor (FloorSpec VaultAdmits allows_iff add_eq)
 open PanZk.ZkLean.ParetoRatchetFloor
+open PanZk.ZkLean.DirectCircuit (direct wires rowsOf direct_wires accepts_iff_wires)
 
 structure Contract where
   circuit : CircuitDesc
@@ -85,7 +92,7 @@ inductive Step (reward : Nat) (s : Contract) : Move → Contract → Prop where
   | fund (p b : Nat) : Step reward s (.fund p b) { s with principal := s.principal + p, bounty := s.bounty + b }
   | pay (w : Nat) (sat : Accepts s.circuit s.released (s.released + w)) (has : w ≤ s.principal) :
       Step reward s (.pay w) { s with released := s.released + w, principal := s.principal - w }
-  | improve (next : CircuitDesc) (proved : Ratchets (.mk s.circuit next)) :
+  | improve (next : CircuitDesc) (proved : Ratchets (.mk s.circuit next)) (found : direct next = true) :
       Step reward s (.improve next) { s with circuit := next, bounty := s.bounty - prize reward s next }
 
 /-- Moves one after another, and what they paid in prizes. -/
@@ -183,6 +190,32 @@ theorem exit_live_after {unit count : Nat} (h : Run reward s ms n s') (adm : Vau
     (has : unit * count ≤ s'.principal) : ∃ w t, 0 < w ∧ w ≤ unit * count ∧ Step reward s' (.pay w) t :=
   exit_live (keeps_floor h adm) has
 
+/-- Every circuit that is ever in force has its wires in the open, if the first one does. -/
+theorem keeps_direct (h : Run reward s ms n s') (d : direct s.circuit = true) : direct s'.circuit = true := by
+  induction h with
+  | nil => exact d
+  | cons one _ ih =>
+    cases one with
+    | fund | pay => exact ih d
+    | improve next _ found => exact ih found
+
+/-- **The owner has the way out, and not only its author.** After any moves by anybody, while the principal covers the cap and the count has room for it, there
+is a payment of a lamport or more whose private wires are computed from the two counts alone, each a word. -/
+theorem owner_finds_the_way_out {unit count : Nat} (h : Run reward s ms n s') (adm : VaultAdmits (.mk (.mk unit count) s.circuit))
+    (d : direct s.circuit = true) (has : unit * count ≤ s'.principal) (room : s'.released + unit * count < 2 ^ 64) :
+    ∃ w t, 0 < w ∧ w ≤ unit * count ∧ Step reward s' (.pay w) t ∧
+      CircuitSat s'.circuit s'.released (s'.released + w) (wires s'.circuit s'.released (s'.released + w)) ∧
+      ∀ j k, j < rowsOf s'.circuit → wires s'.circuit s'.released (s'.released + w) j k < 2 ^ 64 := by
+  obtain ⟨w, t, pos, cap, st⟩ := exit_live_after h adm has
+  have a : Accepts s'.circuit s'.released (s'.released + w) := by cases st with | pay _ sat _ => exact sat
+  exact ⟨w, t, pos, cap, st, direct_wires (keeps_direct h d) (by omega) (by omega) a⟩
+
+/-- **An amount can be paid if the wires computed for it satisfy the circuit**, and only then. -/
+theorem found_by_trying (h : Run reward s ms n s') (d : direct s.circuit = true) {w : Nat} (room : s'.released + w < 2 ^ 64) :
+    Accepts s'.circuit s'.released (s'.released + w) ↔
+      CircuitSat s'.circuit s'.released (s'.released + w) (wires s'.circuit s'.released (s'.released + w)) :=
+  accepts_iff_wires (keeps_direct h d) (by omega) room
+
 theorem pay_capped {unit count w : Nat} (adm : VaultAdmits (.mk (.mk unit count) s.circuit)) (h : Step reward s (.pay w) s') :
     w ≤ unit * count := by
   cases h with
@@ -246,6 +279,11 @@ theorem no_other {next : CircuitDesc} {i o : Nat} (h : ¬ (Accepts s.circuit i o
   intro st; cases st with
   | improve _ proved => exact h ((ratchets_iff.1 proved).1 i o)
 
+/-- **Nor one whose payments only its author can make**, though a certificate of `Ratchets` may be there for it. -/
+theorem no_locked (m : Nat) : ¬ Step reward s (.improve (DirectCircuit.lockedPay m)) s' := by
+  intro st; cases st with
+  | improve _ _ found => rw [DirectCircuit.locked_not_direct] at found; cases found
+
 /-- `1 + 0 = 0`: cheaper than any, and it pays nobody. -/
 theorem no_dead {f : FloorSpec} (adm : VaultAdmits (.mk f s.circuit)) :
     ¬ Step reward s (.improve (.mk (.succ .zero) (.cons (.add (.lit (.succ .zero)) (.lit .zero) (.lit .zero)) .nil))) s' := by
@@ -255,6 +293,6 @@ theorem no_dead {f : FloorSpec} (adm : VaultAdmits (.mk f s.circuit)) :
 end
 
 #assert_std_axioms books principal_conservation_under_any_ratchet_sequence same_updates keeps_floor exit_live exit_live_after
-  pay_capped prizes_bounded surplus_stays prizes_exact no_bounce no_dearer no_other no_dead
+  keeps_direct owner_finds_the_way_out found_by_trying no_locked pay_capped prizes_bounded surplus_stays prizes_exact no_bounce no_dearer no_other no_dead
 
 end PanZk.ZkLean.ParetoBountyAccount
