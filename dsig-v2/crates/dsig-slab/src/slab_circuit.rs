@@ -2196,29 +2196,70 @@ impl LoadedSlabCircuit {
     /// memory call is refused: its plan needs the proof's page table, which the provers and the
     /// verifiers here pass themselves.
     pub fn build_plan(&self, pub_io: &[u64]) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
-        self.build_instance_plan(pub_io, false)
+        self.build_plan_in(pub_io, None)
     }
 
     /// [`Self::build_plan`] over the challenge field `E`: the multipliers' masks and the
     /// coprocessors are `E`'s, the rest of the layout and the wiring are the same.
     pub fn build_plan_at<E: MulField>(&self, pub_io: &[u64]) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
-        self.build_plan_in(pub_io, false, None)
+        self.build_plan_in(pub_io, None)
     }
 
     /// As [`Self::build_plan`], omitting the zero tail of the word segment from the commitment.
     /// The logical word positions, including any appended projection words, stay the same.
     /// Both prover and verifier must select this layout.
     pub fn build_tiled_plan(&self, pub_io: &[u64]) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
-        self.build_instance_plan(pub_io, true)
+        let mut plan = self.build_plan(pub_io)?;
+        if let Some(cut) = self.cut_words(&plan.layout)? {
+            plan.layout = cut;
+        }
+        Ok(plan)
     }
 
-    fn build_instance_plan(&self, pub_io: &[u64], tile_words: bool) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
-        self.build_plan_in(pub_io, tile_words, None)
+    /// `layout` with the words cut to the circuit's own, every segment where it was; `None` when they fill theirs.
+    fn cut_words(&self, layout: &Layout) -> Result<Option<Layout>, SlabCircuitError> {
+        let live = self.system.word_count;
+        if live <= 1 || live.is_power_of_two() {
+            return Ok(None);
+        }
+        let words = [Axis::zero(self.system.transparent_word_vars(), live)];
+        let segments: Vec<_> = layout.segments().iter().enumerate().map(|(i, seg)| {
+            let axes = if seg.name == "words" { words.as_slice() } else { layout.axes(SegId(i)) };
+            (seg.name.as_str(), axes)
+        }).collect();
+        let cut = Layout::tiled(&segments).map_err(SlabCircuitError::Layout)?;
+        assert_eq!(cut.segments(), layout.segments(), "a cut moves no segment");
+        Ok(Some(cut))
     }
 
-    /// [`Self::build_instance_plan`] over the challenge field `E`.
-    fn build_plan_in<E: MulField>(&self, pub_io: &[u64], tile_words: bool, map: Option<&PageMap>) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
-        self.build_plan_wired(pub_io, tile_words, true, map)
+    /// The plan of a hiding proof. A segment of a power of two leaves the table no room for the masks and the uniform rows,
+    /// which then take the next size; the words cut to the circuit's own often do. The cut is taken exactly where it makes
+    /// the committed table smaller, a function of the circuit, the profile and the destination that both sides compute.
+    fn build_hiding_plan<E: MulField>(
+        &self,
+        pub_io: &[u64],
+        profile: BinZkProfile,
+        dest: Destination,
+        map: Option<&PageMap>,
+    ) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
+        let mut plan = self.build_plan_in::<E>(pub_io, map)?;
+        if let Some(cut) = self.cut_words(&plan.layout)? {
+            let slots = crate::zk::cop_mask_slots(&plan.shapes());
+            let vars = |layout: &Layout| {
+                let choice = crate::zk::PlanChoice::Table(dest);
+                let opening = crate::zk::resolve_uniform_plan_at::<E>(layout, slots, crate::zk::uniform_target(profile), &choice);
+                opening.map_or(usize::MAX, |(plan, _)| plan.params.bit_vars)
+            };
+            if vars(&cut) < vars(&plan.layout) {
+                plan.layout = cut;
+            }
+        }
+        Ok(plan)
+    }
+
+    /// [`Self::build_plan`] over the challenge field `E`, with a memory call's page table.
+    fn build_plan_in<E: MulField>(&self, pub_io: &[u64], map: Option<&PageMap>) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
+        self.build_plan_wired(pub_io, true, map)
     }
 
     /// [`Self::build_plan_in`], its wiring without the arx ports' copies unless `ports`: what a
@@ -2226,23 +2267,13 @@ impl LoadedSlabCircuit {
     fn build_plan_wired<E: MulField>(
         &self,
         pub_io: &[u64],
-        tile_words: bool,
         ports: bool,
         map: Option<&PageMap>,
     ) -> Result<SlabCircuitPlan<'_, E>, SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
-        let mut layout = layout_of(&self.plan_segments::<E>(""))?;
-        let live = self.system.word_count;
-        if tile_words && live > 1 && !live.is_power_of_two() {
-            let words = [Axis::zero(self.system.transparent_word_vars(), live)];
-            let segments: Vec<_> = layout.segments().iter().enumerate().map(|(i, seg)| {
-                let axes = if seg.name == "words" { words.as_slice() } else { layout.axes(SegId(i)) };
-                (seg.name.as_str(), axes)
-            }).collect();
-            layout = Layout::tiled(&segments).map_err(SlabCircuitError::Layout)?;
-        }
+        let layout = layout_of(&self.plan_segments::<E>(""))?;
         let mut wiring = Wiring::default();
         let (word_co, mul_cos, shout_cos, arx_cos) = self.lower_instance(&layout, "", pub_io, &mut wiring, ports)?;
         let call_cos = self.lower_calls(&layout, "", map)?;
@@ -2732,7 +2763,7 @@ pub fn prove_slab_circuit(
     dest: Destination,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitProof, SlabCircuitError> {
-    prove_slab_circuit_layout(false, circuit, pub_io, witness, context, profile, dest, rng)
+    prove_slab_circuit_at(circuit, pub_io, witness, context, profile, dest, rng)
 }
 
 /// [`prove_slab_circuit`] over the challenge field `E` ([`SlabCircuitProof`]): a circuit with arx
@@ -2746,37 +2777,9 @@ pub fn prove_slab_circuit_at<E: MulField>(
     dest: Destination,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
-    prove_slab_circuit_layout(false, circuit, pub_io, witness, context, profile, dest, rng)
-}
-
-/// Equivalent to [`prove_slab_circuit`] with [`LoadedSlabCircuit::build_tiled_plan`].
-/// The verifier must select the same layout independently.
-pub fn prove_slab_circuit_tiled(
-    circuit: &LoadedSlabCircuit,
-    pub_io: &[u64],
-    witness: &[u64],
-    context: &[u8],
-    profile: BinZkProfile,
-    dest: Destination,
-    rng: &mut XofRng,
-) -> Result<SlabCircuitProof, SlabCircuitError> {
-    prove_slab_circuit_layout(true, circuit, pub_io, witness, context, profile, dest, rng)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prove_slab_circuit_layout<E: MulField>(
-    tiled: bool,
-    circuit: &LoadedSlabCircuit,
-    pub_io: &[u64],
-    witness: &[u64],
-    context: &[u8],
-    profile: BinZkProfile,
-    dest: Destination,
-    rng: &mut XofRng,
-) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
     circuit.prover_check(pub_io, witness)?;
     let map = circuit.page_map(witness)?;
-    let plan = circuit.build_plan_in::<E>(pub_io, tiled, map.as_ref())?;
+    let plan = circuit.build_hiding_plan::<E>(pub_io, profile, dest, map.as_ref())?;
     let wiring = plan.wiring.explicit().over::<E>();
     let shapes = plan.shapes();
     let statement = circuit.statement_bytes(pub_io, context);
@@ -2849,7 +2852,7 @@ pub fn prove_slab_circuit_linked<Er>(
 ) -> Result<Result<(SlabCircuitProof, LinkProof), Er>, SlabCircuitError> {
     circuit.prover_check(pub_io, witness)?;
     let map = circuit.page_map(witness)?;
-    let plan = circuit.build_plan_in::<BinExt>(pub_io, false, map.as_ref())?;
+    let plan = circuit.build_plan_in::<BinExt>(pub_io, map.as_ref())?;
     let wiring = plan.wiring.explicit();
     let shapes = plan.linked_shapes();
     let statement = circuit.statement_bytes(pub_io, context);
@@ -2907,7 +2910,7 @@ pub fn verify_slab_circuit_linked<Er>(
     link_proof: &LinkProof,
     link: impl FnOnce(&SlabCircuitPlan<'_>) -> Result<LinearBitsCo, Er>,
 ) -> Result<Result<(), Er>, SlabCircuitError> {
-    let plan = circuit.build_plan_in::<BinExt>(pub_io, false, proof.call_proofs.iter().find_map(CallProof::page_map))?;
+    let plan = circuit.build_plan_in::<BinExt>(pub_io, proof.call_proofs.iter().find_map(CallProof::page_map))?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()
@@ -2967,7 +2970,7 @@ pub fn verify_slab_circuit(
     dest: Destination,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof, Receivers::Rust)
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust)
 }
 
 /// [`verify_slab_circuit`] with its sequence, receivers, product checks, claim batch and bank fold
@@ -2983,7 +2986,7 @@ pub fn verify_slab_circuit_by(
     proof: &SlabCircuitProof,
     receivers: Receivers,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof, receivers)
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, receivers)
 }
 
 /// [`verify_slab_circuit`] by the receivers compiled from Lean wherever they take the plan, and by the
@@ -3014,29 +3017,15 @@ pub fn verify_slab_circuit_at<E: MulField>(
     dest: Destination,
     proof: &SlabCircuitProof<E>,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof, Receivers::Rust)
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust)
 }
 
-/// Equivalent to [`verify_slab_circuit`] with [`LoadedSlabCircuit::build_tiled_plan`].
-/// The verifier must select the same layout independently.
-pub fn verify_slab_circuit_tiled(
-    circuit: &LoadedSlabCircuit,
-    pub_io: &[u64],
-    context: &[u8],
-    profile: BinZkProfile,
-    dest: Destination,
-    proof: &SlabCircuitProof,
-) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_layout(true, circuit, pub_io, context, profile, dest, proof, Receivers::Rust)
-}
-
-/// [`verify_slab_circuit`] on the instance plan (`tiled` or not). The sequence up to the opening is
+/// [`verify_slab_circuit`] over the field `E`, by `receivers`. The sequence up to the opening is
 /// that of the Lean definition `Dsig.Verifier.FlatC.verify` in its hiding ending
 /// ([`verify_hiding_flat`]), run by `receivers`; a plan with lookups or Keccak-f calls, whose receivers are not
 /// compiled Lean, runs the Rust sequence [`verify_hiding_rust`].
 #[allow(clippy::too_many_arguments)]
-fn verify_slab_circuit_layout<E: MulField>(
-    tiled: bool,
+fn verify_slab_circuit_receivers<E: MulField>(
     circuit: &LoadedSlabCircuit,
     pub_io: &[u64],
     context: &[u8],
@@ -3047,7 +3036,7 @@ fn verify_slab_circuit_layout<E: MulField>(
 ) -> Result<(), SlabCircuitError> {
     // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>`.
     let mut laps = crate::slab::PhaseTimer::start();
-    let plan = circuit.build_plan_in::<E>(pub_io, tiled, proof.call_proofs.iter().find_map(CallProof::page_map))?;
+    let plan = circuit.build_hiding_plan::<E>(pub_io, profile, dest, proof.call_proofs.iter().find_map(CallProof::page_map))?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()
@@ -3680,7 +3669,7 @@ fn begin_transparent<E: MulField>(
     circuit.prover_check(pub_io, witness)?;
     laps.lap("transparent: witness checked");
     let map = circuit.page_map(witness)?;
-    let plan = circuit.build_plan_in::<E>(pub_io, false, map.as_ref())?;
+    let plan = circuit.build_plan_in::<E>(pub_io, map.as_ref())?;
     let words = plan.layout.id("words").ok_or(SlabCircuitError::Malformed("missing words segment"))?;
     laps.lap("transparent: plan");
     let statement = circuit.statement_bytes(pub_io, context);
@@ -3853,7 +3842,7 @@ fn verify_transparent_at<E: MulField>(
     let cell = &circuit.keys.wiring[usize::from(!crate::hidden::is_320::<E>())];
     let keyed = circuit.shout_batches.is_empty() && circuit.calls.is_empty();
     let map = proof.call_proofs.iter().find_map(CallTransparentProof::page_map);
-    let plan = circuit.build_plan_wired::<E>(pub_io, false, compiled || !keyed || cell.get().is_none(), map)?;
+    let plan = circuit.build_plan_wired::<E>(pub_io, compiled || !keyed || cell.get().is_none(), map)?;
     if proof.mul_proofs.len() != plan.mul_cos.len()
         || proof.shout_proofs.len() != plan.shout_cos.len()
         || proof.arx_proofs.len() != plan.arx_cos.len()
@@ -4971,12 +4960,41 @@ mod tests {
         assert!(data[6176..].iter().all(|&w| w == 0));
         let profile = BinZkProfile::Standard128;
         let context = b"tiled-words";
-        let proof = prove_slab_circuit_tiled(&c, &io, &witness, context, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
+        let proof = prove_slab_circuit(&c, &io, &witness, context, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
         let proof = SlabCircuitProof::from_wire_bytes(&proof.to_wire_bytes()).unwrap();
-        assert_eq!(verify_slab_circuit_tiled(&c, &io, context, profile, dsig_binfield::Destination::Offchain, &proof), Ok(()));
-        assert!(verify_slab_circuit(&c, &io, context, profile, dsig_binfield::Destination::Offchain, &proof).is_err());
-        assert!(verify_slab_circuit_tiled(&c, &[io[0], io[1], io[2] ^ 1], context, profile, dsig_binfield::Destination::Offchain, &proof).is_err());
-        assert!(verify_slab_circuit_tiled(&c, &io, b"wrong context", profile, dsig_binfield::Destination::Offchain, &proof).is_err());
+        assert_eq!(verify_slab_circuit(&c, &io, context, profile, dsig_binfield::Destination::Offchain, &proof), Ok(()));
+        assert!(verify_slab_circuit(&c, &[io[0], io[1], io[2] ^ 1], context, profile, dsig_binfield::Destination::Offchain, &proof).is_err());
+        assert!(verify_slab_circuit(&c, &io, b"wrong context", profile, dsig_binfield::Destination::Offchain, &proof).is_err());
+    }
+
+    /// A hiding proof commits the smaller of the two tables, with the words' power of two or with the circuit's own words, and the
+    /// first where they are of one size. It verifies either way, and the cut one's opening is a size smaller.
+    #[test]
+    fn a_hiding_proof_commits_the_smaller_table() {
+        let (profile, dest) = (BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain);
+        let mut seen = [false; 2];
+        for words in [4u32, 1000, 1024, 1100, 1900, 2048, 2100, 4320] {
+            let mut b = b"SLBC".to_vec();
+            b.extend(u32s(&[1, words, 1, 1, 0, 0, 0, words - 1]));
+            b.extend([word(0), word(1), word(words - 1)].concat());
+            let c = LoadedSlabCircuit::from_slbc_bytes(&b).unwrap();
+            let mut w = vec![0x0f0f; c.num_words()];
+            w[words as usize - 1] = 0x0f0f;
+            let io = [0x0f0f];
+            let vars = |plan: &SlabCircuitPlan<'_>| {
+                let slots = crate::zk::cop_mask_slots(&plan.shapes());
+                let choice = crate::zk::PlanChoice::Table(dest);
+                crate::zk::resolve_uniform_plan(&plan.layout, slots, crate::zk::uniform_target(profile), &choice).unwrap().0.params.bit_vars
+            };
+            let [whole, cut] = [c.build_plan(&io).unwrap(), c.build_tiled_plan(&io).unwrap()].map(|p| vars(&p));
+            let plan = c.build_hiding_plan::<BinExt>(&io, profile, dest, None).unwrap();
+            assert_eq!((vars(&plan), plan.layout.is_tiled()), (whole.min(cut), cut < whole), "{words} words: {whole} and {cut}");
+            seen[usize::from(cut < whole)] = true;
+            let proof = prove_slab_circuit(&c, &io, &w, b"cut", profile, dest, &mut XofRng::from_seed([0x62; 32])).unwrap();
+            assert_eq!(verify_slab_circuit(&c, &io, b"cut", profile, dest, &proof), Ok(()), "{words} words");
+            assert_eq!(verify_slab_circuit_by(&c, &io, b"cut", profile, dest, &proof, Receivers::Lean), Ok(()), "{words} words, compiled receivers");
+        }
+        assert_eq!(seen, [true; 2], "circuits of both kinds");
     }
 
     #[test]
@@ -5098,7 +5116,7 @@ mod tests {
         let w = vec![0xAAAA_5555_1234_5678u64, 0xF0F0_0F0F_8765_4321u64, 0xAAAA_5555_1234_5678u64 & 0xF0F0_0F0F_8765_4321u64];
         let (profile, dest, ctx) = (BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, b"flat".as_slice());
         let proof = prove_slab_circuit(&c, &[], &w, ctx, profile, dest, &mut XofRng::from_seed([0x4F; 32])).unwrap();
-        let plan = c.build_instance_plan(&[], false).unwrap();
+        let plan = c.build_plan(&[]).unwrap();
         assert!(plan.shout_cos.is_empty() && plan.call_cos.is_empty(), "the compiled path");
         assert!(proof.and_proof.products().len() == 1, "one product to check");
         assert_eq!(verify_slab_circuit(&c, &[], ctx, profile, dest, &proof), Ok(()));
@@ -6259,7 +6277,7 @@ mod tests {
         let t0 = Instant::now();
         let proof = prove_slab_circuit(&circuit, &io, &witness, context, profile, dest, &mut XofRng::from_seed([0xB6; 32])).unwrap();
         println!("{stem} hiding: prove {:.1} ms, {} B", t0.elapsed().as_secs_f64() * 1e3, proof.to_wire_bytes().len());
-        let plan = circuit.build_instance_plan(&io, false).unwrap();
+        let plan = circuit.build_plan(&io).unwrap();
         assert!(plan.shout_cos.is_empty() && plan.call_cos.is_empty(), "the compiled path");
         let t0 = Instant::now();
         verify_slab_circuit(&circuit, &io, context, profile, dest, &proof).unwrap();
@@ -6271,7 +6289,7 @@ mod tests {
             verify_slab_circuit(&circuit, &io, context, profile, dest, &proof).unwrap();
             flat = flat.min(t0.elapsed().as_secs_f64() * 1e3);
             let t0 = Instant::now();
-            let plan = circuit.build_instance_plan(&io, false).unwrap();
+            let plan = circuit.build_plan(&io).unwrap();
             let statement = circuit.statement_bytes(&io, context);
             verify_hiding_rust(&plan, &statement, profile, dest, &proof, None).unwrap();
             rust = rust.min(t0.elapsed().as_secs_f64() * 1e3);

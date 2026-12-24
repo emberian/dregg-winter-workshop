@@ -78,8 +78,8 @@ fn words_that_are_no_memory_run_are_not_accepted() {
 fn a_page_table_with_a_read_only_page_is_refused() {
     let (c, w) = memory_circuit(19);
     let map = c.page_map(&w).unwrap().unwrap();
-    assert!(c.build_plan_in::<BinExt>(&[], false, Some(&map)).is_ok());
+    assert!(c.build_plan_in::<BinExt>(&[], Some(&map)).is_ok());
     let elsewhere = PageMap::covering([0x20_0b00, DATA, STACK], |_, _| true).unwrap();
-    assert!(matches!(c.build_plan_in::<BinExt>(&[], false, Some(&elsewhere)), Err(SlabCircuitError::ProofShape)));
+    assert!(matches!(c.build_plan_in::<BinExt>(&[], Some(&elsewhere)), Err(SlabCircuitError::ProofShape)));
     assert!(c.build_plan(&[]).is_err(), "no table");
 }

@@ -121,7 +121,7 @@ pub use pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLin
 pub use slab_circuit::{
     LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitError,
     SlabCircuitPlan, SlabCircuitProof, decode_coprocessor_proofs, encode_coprocessor_proofs,
-    prove_slab_circuit, prove_slab_circuit_tiled, verify_slab_circuit, verify_slab_circuit_tiled,
+    prove_slab_circuit, verify_slab_circuit,
 };
 pub use slab::{Bits, Claim, CoProver, CoVerifier, Deferred, OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
 pub use streaming_vole::{
