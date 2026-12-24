@@ -654,13 +654,13 @@ fn a_second_block_on_the_worse_of_two_winners_takes_the_number() {
     let first = by.map(|p| s.made(p, n).unwrap());
     let best = best_of(&[&first[0], &first[1]]);
     let worse = usize::from(first[0].header.root() == best);
-    // A producer looks 32 slots back for one it won, so none of these is passed over.
+    // A producer looks two slots back for one it won, so none of these is passed over.
     for _ in 0..2_000 {
         if s.made(by[worse], n + 1).is_some() {
             break;
         }
         let now = s.producer(0).chain().unwrap().slot(s.l1.observe_vault().unwrap().slot).unwrap();
-        s.jump(now + 30);
+        s.jump(now + 3);
         s.run(TICK);
         s.give(by[worse]);
     }
