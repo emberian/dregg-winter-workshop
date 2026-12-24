@@ -72,6 +72,25 @@ backend choice or a proof gate: minidregg's `ATLAS.md` (what breadstuffs taught;
 `Dregg2/Metatheory/CertifiedPresentationChange.lean` and its neighbours (representations as objects,
 certified changes with costs, certified search), `Dregg2/Circuit/GateExpr.lean`, `Dregg2/Verify/`.
 
+# What ember said: read what it answered
+
+ember's replies are sparse, and they are always written in the context of a long message of an agent's: a list of
+options, a design, a report. "yes #2, we MUST have that demo" says nothing without the list whose item 2 it is. You
+must have that text in your context to understand what ember was saying. On 2026-12-24 a session presented "what the
+product is" as seven quoted phrases of ember's, taken from a keyword filter over the prompts with none of the messages
+they answered. One was attributed to the wrong thing; the others flattened a specific arrangement into a general
+wish, or reported a hedge as a decision; a design was being proposed on it.
+
+* Before you cite, summarize or act on anything ember said, read the message it answers, whole, and as much before it
+  as it takes to know what "it", "that", "#2" and "yes" refer to: `cv show <session> --around <N> --context <K>`, or
+  `cv show --frozen <session> --json` and the agent's reply before ember's prompt. A list of prompts
+  (`cv show --kind prompt`, `cv search`) says where ember said something. It is an index and never the reading.
+* Say what ember did with each part of what was proposed: took it up, hedged, declined, or did not mention. The
+  proposal's words are the agent's.
+* When you write ember's words into a brief, a note, a report or a bus message, put what they answered beside them,
+  or the session and message number. A bare quote of ember's in a file you were given is a pointer to go and read.
+* If the context cannot be found, say that you do not know what ember meant, and ask.
+
 # Independent reviews during active workshop work
 
 Ember wants every long-running Codex window to invite fresh reviews roughly
