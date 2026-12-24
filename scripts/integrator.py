@@ -2275,7 +2275,8 @@ def deploy(*hosts):
     now, hosts = "now" in hosts, [h for h in hosts if h != "now"]
     for h in hosts or ROOTS:
         lp = ROOTS[h] / "loop"
-        text = Path(__file__).read_text()
+        # What is committed: the checkout has other lanes' half-written lines.
+        text = subprocess.run(["git", "show", "origin/main:scripts/integrator.py"], cwd=Path(__file__).resolve().parent, capture_output=True, text=True, check=True).stdout
         if not now and ssh(h, f"p=$(cat {lp}/pid 2>/dev/null) && ps -o args= -p $p | grep -q 'integrator.py run' && grep -q next.py {lp}/integrator.py").returncode == 0:
             ssh(h, f"cat > {lp}/next.new && mv {lp}/next.new {lp}/next.py", text)
             print(f"{h}: takes over when the gates that run have ended (up to {HEAVY_S // 60} min); `deploy {h} now` cuts them short")

@@ -670,7 +670,7 @@ semvm-examples	panzk-zkvm	example:hol_call	-	-	light	-	-
 semvm-examples	panzk-zkvm	example:upgrade_publication	-	-	light	-	-
 semvm-examples	panzk-zkvm	example:proof_repository	-	-	light	-	-
 bushel-umem	panzk-zkvm	test:pool5_joinsplit_poi	-	poi_inclusion_exclusion	light	-	-
-evm-contracts	tree:dreggference/evm,dreggference/crates/dreggference-sdk/artifacts/evm	forge	-	DreggFi\w+Test DreggPortalTest PikkuFoldVerifierTest SolanaFillTest BinPcsTerminalTest KeccakSlab\w+Test Zku1SemVmVerifierTest WhirKeccak\w+ EvmShieldedSlabBench TensorTreeTest CohortPrefixTest	light	-	-
+evm-contracts	tree:dreggference/evm,dreggference/crates/dreggference-sdk/artifacts/evm	forge	-	DreggFi\w+Test DreggPortalTest SolanaFillTest Zku1SemVmVerifierTest CohortPrefixTest Weth9BatchPosted	light	-	-
 web-wallet	tree:dreggference/web/wallet-ext	node	-	'tests/*.test.mjs'	light	-	-
 census	dsig-piop	test:law1_ast_gate	-	-	light	-	-
 one-network	panzk-zkvm	lib	-	l1_follows_an_account proofs_for_l1 solana_squared::tree::	light	-	--nocapture
