@@ -69,7 +69,8 @@ BATCH_S = 480                                        # a batch older than this g
 BUILD_MEM, BUILD_JOBS = ("19G", 13) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that has not run
-WIDE_S = 3600                                        # gates of a feature set are built this often
+WIDE_S = 3600                                        # hbox starts a batch this often while heavy gates wait
+FEATURES_S = 4 * 3600                                # gates of a feature set are built this often
 GATES = "scripts/integrator-gates.tsv"
 # No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
 # among every lane's compilers (a cold build stood still behind other lanes' for minutes).
@@ -1228,14 +1229,15 @@ def batch_loop():
             if (LOOP / "pin").exists():      # one batch on a named commit
                 pick = (LOOP / "pin").read_text().strip()
                 (LOOP / "pin").unlink()
-            if pick == last and not FORGE:
-                # Nothing new: one feature set, the one longest without a build.
+            waits = not FORGE and any(g.get("queued") for g in S["gates"].values()) and S["batches"] and time.time() - S["batches"][-1]["at"] < WIDE_S
+            if not FORGE and (waits or pick == last):
+                # Nothing new, or the heavy gates of the last batch still run: one feature set, the one longest without a build.
                 sets = sorted({f"{g['crate']} {g['features']}" for g in gate_rows(GATE / "src") if g.get("features")}, key=lambda k: S["wide"].get(k, 0))
-                if sets and time.time() - S["wide"].get(sets[0], 0) > WIDE_S:
+                if sets and time.time() - S["wide"].get(sets[0], 0) > FEATURES_S:
                     S["wide"][sets[0]] = time.time()
                     batch(pick, wide=sets[0])
                     continue
-            if not FORGE and any(g.get("queued") for g in S["gates"].values()) and S["batches"] and time.time() - S["batches"][-1]["at"] < WIDE_S:
+            if waits:
                 doing("batch", "idle: the heavy gates of the last batch still run")
                 time.sleep(20)
                 continue
@@ -1304,7 +1306,7 @@ def batch(c, wide=None, asked=False, alone=False):
     for g, why in bad if FORGE else []:
         record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
     # A feature set rebuilds its crate and what it depends on, so its gates have a batch of their own, at
-    # most once in WIDE_S, while main does not move.
+    # most once in FEATURES_S, beside the heavy gates of the last batch.
     # hbox takes what needs its memory, its GPU, its /tank or, for the builds of feature sets, its disk; forge the rest.
     away = set(json.loads((LOOP / "extra.json").read_text())) if (LOOP / "extra.json").exists() else set(S["elsewhere"])
     big = [g for g in good if (g["class"] == "heavy" or on_gpu(g["line"]) or on_tank(g["env"]) or g["features"] or g["id"] in away) and not g.get("request")]
@@ -1313,6 +1315,9 @@ def batch(c, wide=None, asked=False, alone=False):
         mine = {g["id"] for g in good} | {g["id"] for g, _ in bad if FORGE}
         for k in [k for k in S["gates"] if k not in mine]:
             del S["gates"][k]
+        for g in good:                       # in the verdict from the start, whenever its feature set is built
+            if g["features"] and not g.get("request"):
+                S["gates"].setdefault(g["id"], never(g, c, bid))
     crates = {g["crate"] for g in good if g["manifest"] == "Cargo.toml" and not g.get("request")}
     good = [g for g in good if g.get("request")] if asked else [
         g for g in good if (not (wide or alone or g["crate"].startswith("path:")) if g.get("request") else (f"{g['crate']} {g['features']}" if g["features"] else None) == wide
