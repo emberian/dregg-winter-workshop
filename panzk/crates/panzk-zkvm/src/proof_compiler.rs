@@ -1707,9 +1707,9 @@ pub struct UpgradePolicyPubInput {
 impl UpgradePolicyPubInput {
     /// Pack into the canonical 64-bit `arg0` word (`reserved` high 16 bits = `0`).
     pub const fn pack_word(self) -> u64 {
-        (self.code.on_settle as u64)
-            | ((self.code.on_close as u64) << 8)
-            | ((self.code.on_spend as u64) << 16)
+        (self.code.on_spend as u64)
+            | ((self.code.on_expire as u64) << 8)
+            | ((self.code.on_spend_n as u64) << 16)
             | ((self.code.on_expired as u64) << 24)
             | ((self.max_batch as u64) << 32)
     }
@@ -1782,8 +1782,8 @@ impl SpecializedPolicyZkCert {
 
 /// Complete verification bundle emitted per instance by [`OneTimeFutamuraBridge::prove_instance`]:
 /// * `specialized_zk`: native 20-row `sem_vm` hiding ZK proof of `src_P(pub_i, batch_i) = 1`;
-/// * `cert_fast_ok`: compact 2-step reflection `.zolean` exporting `⊢ FastCheckOk(code_i)`;
-/// * `cert_goal`: linked hiding `.zolean` theorem certificate proving `⊢ FloorStatement(code_i)`!
+/// * `cert_fast_ok`: a `.zolean` that cites the axiom `FastCheckOk(code_i)` and exports it;
+/// * `cert_goal`: the linked hiding `.zolean` certificate of `FloorStatement(code_i)` from the bridge's axioms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkedFutamuraBundle {
     pub specialized_zk: SpecializedPolicyZkCert,
@@ -1791,17 +1791,20 @@ pub struct LinkedFutamuraBundle {
     pub cert_goal: ZoleanCert,
 }
 
-/// **One-Time `.zolean` First-Futamura Bridge** (`PanZk.ZkLean.ProofCompiler.futamura_modusPonens_zolean_bridge_sound`):
-/// 1. Proves the meta-implication `⊢ FastCheckOk(code) -> FloorStatement(code)` **once** per target
-///    code family as a reusable hiding [`ZoleanCert`] (`ZKU1`) exporting on `DRGLINK/BUS/v1`;
+/// **One-Time `.zolean` First-Futamura Bridge** (`PanZk.ZkLean.ProofCompiler.futamura_modusPonens_zolean_bridge_sound`),
+/// a demonstration of the link. Its environment *assumes*, as four axioms, `FastCheckOk c -> FloorStatement c` and
+/// `FastCheckOk c` for `NEW_CODE` and `FLOOR_CODE`. The specialized circuit runs beside them and nothing ties
+/// `FastCheckOk` to it, so the linked goal is worth those axioms and no more.
+/// 1. Cites the assumed implication **once** per code in a reusable hiding [`ZoleanCert`] (`ZKU1`) exporting on
+///    `DRGLINK/BUS/v1`;
 /// 2. For arbitrarily many dynamic policy instances `(pub_i, secret_batch_i)`, runs & proves the
 ///    20-row specialized `SemDsl` circuit `futamura_upgrade_policy.sembook` at native word speed and
-///    links it via [`ZoleanCert::prove_modus_ponens_link`] into a verified `.zolean` theorem certificate!
+///    links the assumed `FastCheckOk` via [`ZoleanCert::prove_modus_ponens_link`] into a `.zolean` certificate of the goal.
 pub struct OneTimeFutamuraBridge {
     pub env: HolographicEnv,
     pub shared_levels: Vec<ZoleanLevelKind>,
     pub shared_exprs: Vec<ZoleanExprKind>,
-    /// Pre-proved reusable meta-implication `.zolean` certificates (`⊢ FastCheckOk(code) -> FloorStatement(code)`).
+    /// Reusable `.zolean` certificates of the assumed implications (`⊢ FastCheckOk(code) -> FloorStatement(code)`).
     pub meta_certs: BTreeMap<UpgradeCode, (ZoleanCert, u32, u32, [u64; 4])>,
     fast_ok_ax_info: BTreeMap<UpgradeCode, (u64, usize, [u64; 4])>,
 }
@@ -1813,7 +1816,7 @@ const FAST_OK_NEW_AX_ID: u64 = 83;
 const FAST_OK_FLOOR_AX_ID: u64 = 84;
 
 impl OneTimeFutamuraBridge {
-    /// Setup and prove the **one-time** reusable meta-implication `.zolean` certificates
+    /// Set up the axioms and the **one-time** reusable certificates of the assumed implications
     /// (`⊢ FastCheckOk(code) -> FloorStatement(code)`) in hiding ZK (`ZKU1`).
     pub fn setup_once(profile: BinZkProfile, seed_base: u8) -> Result<Self, ZoleanError> {
         use crate::zolean::{
@@ -1855,9 +1858,9 @@ impl OneTimeFutamuraBridge {
         }
 
         let build_code_ast = |exprs: &mut Vec<ZoleanExprKind>, c: UpgradeCode| -> (u32, u32, u32, u32) {
-            let s = act_exprs[c.on_settle as usize];
-            let e = act_exprs[c.on_close as usize];
-            let n = act_exprs[c.on_spend as usize];
+            let s = act_exprs[c.on_spend as usize];
+            let e = act_exprs[c.on_expire as usize];
+            let n = act_exprs[c.on_spend_n as usize];
             let x = act_exprs[c.on_expired as usize];
             let a1 = intern_expr(exprs, ZoleanExprKind::App(1, s));
             let a2 = intern_expr(exprs, ZoleanExprKind::App(a1, e));
@@ -1887,7 +1890,7 @@ impl OneTimeFutamuraBridge {
                 raw_hash: [0; 4],
             });
         }
-        // Index 6: `upgradePolicy_implies_floorStatement` specialized to `NEW_CODE`
+        // Index 6: assumed, `FastCheckOk NEW_CODE -> FloorStatement NEW_CODE`
         let idx_meta_new = env_entries.len();
         env_entries.push(ZoleanEnvEntry::DeclTyping {
             const_id: META_IMP_NEW_AX_ID,
@@ -1895,7 +1898,7 @@ impl OneTimeFutamuraBridge {
             decl_kind: ZoleanDeclKind::Axiom,
             raw_hash: meta[imp_new as usize].expr_hash,
         });
-        // Index 7: `upgradePolicy_implies_floorStatement` specialized to `FLOOR_CODE`
+        // Index 7: assumed, `FastCheckOk FLOOR_CODE -> FloorStatement FLOOR_CODE`
         let idx_meta_flr = env_entries.len();
         env_entries.push(ZoleanEnvEntry::DeclTyping {
             const_id: META_IMP_FLOOR_AX_ID,
@@ -1903,7 +1906,7 @@ impl OneTimeFutamuraBridge {
             decl_kind: ZoleanDeclKind::Axiom,
             raw_hash: meta[imp_flr as usize].expr_hash,
         });
-        // Index 8: reflected `FastCheckOk(NEW_CODE)` kernel certificate constructor
+        // Index 8: assumed, `FastCheckOk NEW_CODE`
         let idx_fast_new = env_entries.len();
         env_entries.push(ZoleanEnvEntry::DeclTyping {
             const_id: FAST_OK_NEW_AX_ID,
@@ -1911,7 +1914,7 @@ impl OneTimeFutamuraBridge {
             decl_kind: ZoleanDeclKind::Axiom,
             raw_hash: meta[fast_new as usize].expr_hash,
         });
-        // Index 9: reflected `FastCheckOk(FLOOR_CODE)` kernel certificate constructor
+        // Index 9: assumed, `FastCheckOk FLOOR_CODE`
         let idx_fast_flr = env_entries.len();
         env_entries.push(ZoleanEnvEntry::DeclTyping {
             const_id: FAST_OK_FLOOR_AX_ID,
@@ -3608,7 +3611,7 @@ mod tests {
         );
 
         // 3. Negative Soundness Teeth (matching `ProofCompiler.lean` teeth 1:1):
-        // Tooth #1: `DEAD_CODE` (`on_settle = Refuse`) traps in 20 rows!
+        // Tooth #1: `DEAD_CODE` (all four acts `Refuse`) traps in 20 rows!
         let dead_in = UpgradePolicyPubInput {
             code: UpgradeCode::DEAD_CODE,
             max_batch: 64,
@@ -3620,7 +3623,7 @@ mod tests {
             "DEAD_CODE must trap in specialized SemDsl circuit"
         );
 
-        // Tooth #2: `BAD_CODE` (`on_expired = Settle`, dropping expiry guard) traps in 20 rows!
+        // Tooth #2: `BAD_CODE` (`on_expired = SpendOne`, dropping expiry guard) traps in 20 rows!
         let bad_in = UpgradePolicyPubInput {
             code: UpgradeCode::BAD_CODE,
             max_batch: 64,

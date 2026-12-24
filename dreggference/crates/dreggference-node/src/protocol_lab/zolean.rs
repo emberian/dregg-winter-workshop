@@ -823,11 +823,11 @@ fn run_custom_inductive(trap: Option<&str>, profile: BinZkProfile, artifacts: bo
         match ZoleanCert::from_bytes(&cert_bytes) {
             None => Err(("ZoleanCert::from_bytes rejected the tampered encoding".to_string(), "decode")),
             Some(t) => t
-                .verify_closed(&base_root, &compiled.goal_expr_hash, profile, BinTarget::Qrom128)
+                .verify_with_declared_inductive(&base_root, &compiled.goal_expr_hash, profile, BinTarget::Qrom128)
                 .map_err(|e| (format!("{e:?}"), "verify")),
         }
     } else {
-        cert.verify_closed(&base_root, &compiled.goal_expr_hash, profile, BinTarget::Qrom128)
+        cert.verify_with_declared_inductive(&base_root, &compiled.goal_expr_hash, profile, BinTarget::Qrom128)
             .map_err(|e| (format!("{e:?}"), "verify"))
     };
     out.insert("verify_ms".into(), json!(ms_since(t_verify)));

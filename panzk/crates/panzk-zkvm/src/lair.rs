@@ -1,6 +1,7 @@
 //! Canonical Sovereign Private Execution & Confinement Home (`Lair`).
 //!
-//! Mirrors `PanZk.Bushel.Lair` (`#assert_std_axioms`) and unifies:
+//! Written by hand after Lean `PanZk.Bushel.Lair`. The theorems there are of the Lean definitions, and nothing compares this file
+//! with them. It unifies:
 //! - [`BushelHost`] durable `Cell` execution, `Authmesh` caveats, co-receipts, and migrations,
 //! - [`CapTpVat`] positional-to-epistemic membranes, `SwissCap`s, 3-party `WormholeHandoff`,
 //!   and Project Xanadu transclusion,

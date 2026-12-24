@@ -61,9 +61,9 @@ impl Program {
     fn supporting_floor(self) -> Option<ZkHolFloor> {
         match self.code {
             UpgradeCode {
-                on_settle: UpgradeAct::Settle,
-                on_close: UpgradeAct::Close,
-                on_spend: UpgradeAct::SpendBatch,
+                on_spend: UpgradeAct::SpendOne,
+                on_expire: UpgradeAct::Close,
+                on_spend_n: UpgradeAct::SpendBatch,
                 on_expired: UpgradeAct::Refuse,
             } => Some(ZkHolFloor::upgrade_gate().unwrap()),
             _ => None,
@@ -71,8 +71,6 @@ impl Program {
     }
 
     /// UpgradeFloor.evalStep on the admitted pair, with a count of constructed Tabs.
-    /// The reflection encoding names Lean's spendOne "Settle" and spendN "Spend".
-    /// The separate zolean tab helper has different close and overdraft semantics.
     fn eval(
         self,
         expired: bool,
@@ -81,9 +79,9 @@ impl Program {
         k: u64,
     ) -> Option<((bool, u64), u128)> {
         let live_act = match selector {
-            0 => self.code.on_settle,
-            1 => self.code.on_close,
-            2 => self.code.on_spend,
+            0 => self.code.on_spend,
+            1 => self.code.on_expire,
+            2 => self.code.on_spend_n,
             _ => return None,
         };
         let mut count = 0u128; // even 1 + u64::MAX fits
@@ -99,7 +97,7 @@ impl Program {
         let result = match act {
             UpgradeAct::Refuse => tab(expired, budget),
             UpgradeAct::Close => tab(true, budget),
-            UpgradeAct::Settle => tab(false, budget.saturating_sub(1)),
+            UpgradeAct::SpendOne => tab(false, budget.saturating_sub(1)),
             UpgradeAct::SpendBatch => tab(false, budget.saturating_sub(k)),
             UpgradeAct::SpendIter => {
                 let mut state = tab(false, budget);

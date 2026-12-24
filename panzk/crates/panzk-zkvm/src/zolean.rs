@@ -5260,7 +5260,40 @@ impl ZoleanCert {
     /// Both expected values must come from the verifier's own knowledge of the statement (a pinned
     /// environment, a goal hash it computed or was given out of band), never from the certificate
     /// being checked. `Export` ports are allowed; any `ImportHyp` port is refused (`C-02`).
+    ///
+    /// A certificate that declares an inductive type of its own is refused: see [`Self::verify_with_declared_inductive`].
     pub fn verify_closed(
+        &self,
+        expected_env_root: &BinDigest,
+        expected_goal_expr_hash: &BinDigest,
+        profile: BinZkProfile,
+        target: BinTarget,
+    ) -> Result<(), ZoleanError> {
+        if self.entry_mode == ZoleanEntryMode::CustomInductive {
+            return Err(ZoleanError::StatementMismatch("the certificate declares an inductive type of its own"));
+        }
+        self.verify_expected(expected_env_root, expected_goal_expr_hash, profile, target)
+    }
+
+    /// Verify a certificate that enters at `R_23`: it declares an inductive type and proves the goal over the environment with it.
+    ///
+    /// Lean has a contract for each of the regions `R_17` to `R_23` (`ZkLeanInductiveSound`) and no theorem that puts them
+    /// together: what an accepted run says of the block, or that the goal has a term, is proved for the other two entries alone
+    /// (`ZkLeanWholeBook`). So a receiver that installs or pays by a theorem calls [`Self::verify_closed`].
+    pub fn verify_with_declared_inductive(
+        &self,
+        expected_env_root: &BinDigest,
+        expected_goal_expr_hash: &BinDigest,
+        profile: BinZkProfile,
+        target: BinTarget,
+    ) -> Result<(), ZoleanError> {
+        if self.entry_mode != ZoleanEntryMode::CustomInductive {
+            return Err(ZoleanError::StatementMismatch("the certificate declares no inductive type"));
+        }
+        self.verify_expected(expected_env_root, expected_goal_expr_hash, profile, target)
+    }
+
+    fn verify_expected(
         &self,
         expected_env_root: &BinDigest,
         expected_goal_expr_hash: &BinDigest,
@@ -5626,7 +5659,7 @@ pub const UPGRADE_CODE_MK_ID: u64 = 40; // `Code.mk`
 pub const UPGRADE_ACT_IDS: [u64; 5] = [
     33, // 0: `Act.refuse`
     34, // 1: `Act.close`
-    35, // 2: `Act.settle`
+    35, // 2: `Act.spendOne`
     36, // 3: `Act.spendBatch`
     37, // 4: `Act.spendIter`
 ];
@@ -5636,7 +5669,7 @@ pub const UPGRADE_ACT_IDS: [u64; 5] = [
 pub enum UpgradeAct {
     Refuse = 0,
     Close = 1,
-    Settle = 2,
+    SpendOne = 2,
     SpendBatch = 3,
     SpendIter = 4,
 }
@@ -5646,7 +5679,7 @@ impl UpgradeAct {
         match v {
             0 => Some(Self::Refuse),
             1 => Some(Self::Close),
-            2 => Some(Self::Settle),
+            2 => Some(Self::SpendOne),
             3 => Some(Self::SpendBatch),
             4 => Some(Self::SpendIter),
             _ => None,
@@ -5656,47 +5689,55 @@ impl UpgradeAct {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UpgradeCode {
-    pub on_settle: UpgradeAct,
-    pub on_close: UpgradeAct,
     pub on_spend: UpgradeAct,
+    pub on_expire: UpgradeAct,
+    pub on_spend_n: UpgradeAct,
     pub on_expired: UpgradeAct,
 }
 
 impl UpgradeCode {
     pub const FLOOR_CODE: Self = Self {
-        on_settle: UpgradeAct::Settle,
-        on_close: UpgradeAct::Close,
-        on_spend: UpgradeAct::SpendIter,
+        on_spend: UpgradeAct::SpendOne,
+        on_expire: UpgradeAct::Close,
+        on_spend_n: UpgradeAct::SpendIter,
         on_expired: UpgradeAct::Refuse,
     };
 
     pub const NEW_CODE: Self = Self {
-        on_settle: UpgradeAct::Settle,
-        on_close: UpgradeAct::Close,
-        on_spend: UpgradeAct::SpendBatch,
+        on_spend: UpgradeAct::SpendOne,
+        on_expire: UpgradeAct::Close,
+        on_spend_n: UpgradeAct::SpendBatch,
         on_expired: UpgradeAct::Refuse,
     };
 
     pub const DEAD_CODE: Self = Self {
-        on_settle: UpgradeAct::Refuse,
-        on_close: UpgradeAct::Refuse,
         on_spend: UpgradeAct::Refuse,
+        on_expire: UpgradeAct::Refuse,
+        on_spend_n: UpgradeAct::Refuse,
         on_expired: UpgradeAct::Refuse,
     };
 
     pub const BAD_CODE: Self = Self {
-        on_settle: UpgradeAct::Settle,
-        on_close: UpgradeAct::Close,
-        on_spend: UpgradeAct::SpendBatch,
-        on_expired: UpgradeAct::Settle,
+        on_spend: UpgradeAct::SpendOne,
+        on_expire: UpgradeAct::Close,
+        on_spend_n: UpgradeAct::SpendBatch,
+        on_expired: UpgradeAct::SpendOne,
     };
+
+    /// Every code of the language.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..5u64.pow(4)).map(|n| {
+            let act = |i: u32| UpgradeAct::from_u8((n / 5u64.pow(i) % 5) as u8).expect("five acts");
+            Self { on_spend: act(0), on_expire: act(1), on_spend_n: act(2), on_expired: act(3) }
+        })
+    }
 
     /// The command word that names this code (`optimize = false`) or its optimized form ([`Self::from_cmd_effective`]).
     pub const fn pack_cmd(self, optimize: bool) -> u64 {
         (if optimize { 1u64 } else { 0u64 })
-            | ((self.on_settle as u64) << 8)
-            | ((self.on_close as u64) << 16)
-            | ((self.on_spend as u64) << 24)
+            | ((self.on_spend as u64) << 8)
+            | ((self.on_expire as u64) << 16)
+            | ((self.on_spend_n as u64) << 24)
             | ((self.on_expired as u64) << 32)
     }
 
@@ -5709,7 +5750,7 @@ impl UpgradeCode {
         let n_in = UpgradeAct::from_u8(((cmd_word >> 24) & 0xFF) as u8)?;
         let x_in = UpgradeAct::from_u8(((cmd_word >> 32) & 0xFF) as u8)?;
         match op {
-            0 => Some(Self { on_settle: s, on_close: e, on_spend: n_in, on_expired: x_in }),
+            0 => Some(Self { on_spend: s, on_expire: e, on_spend_n: n_in, on_expired: x_in }),
             1 => {
                 let eff_n = if n_in == UpgradeAct::SpendIter {
                     UpgradeAct::SpendBatch
@@ -5717,9 +5758,9 @@ impl UpgradeCode {
                     n_in
                 };
                 Some(Self {
-                    on_settle: s,
-                    on_close: e,
-                    on_spend: eff_n,
+                    on_spend: s,
+                    on_expire: e,
+                    on_spend_n: eff_n,
                     on_expired: UpgradeAct::Refuse,
                 })
             }
@@ -5729,7 +5770,7 @@ impl UpgradeCode {
 
     /// The goal `head (Code.mk aS aE aN aX)` about this code.
     pub fn statement(self, head: u64) -> Reflection {
-        let acts = [self.on_settle, self.on_close, self.on_spend, self.on_expired];
+        let acts = [self.on_spend, self.on_expire, self.on_spend_n, self.on_expired];
         let code = acts.into_iter().fold(expr_const_hash(UPGRADE_CODE_MK_ID, true), |f, act| {
             expr_app_hash(f, expr_const_hash(UPGRADE_ACT_IDS[act as usize], true), true)
         });
@@ -5737,42 +5778,34 @@ impl UpgradeCode {
     }
 }
 
+/// `PanZk.ZkLean.UpgradeFloor.Tab`: a phase and a budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabState {
-    pub live: bool,
     pub expired: bool,
-    pub balance: u64,
+    pub budget: u64,
 }
 
+/// `PanZk.ZkLean.UpgradeFloor.Op`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabCall {
-    Settle,
-    Close,
-    Spend(u64),
+    Spend,
+    Expire,
+    SpendN(u64),
 }
 
-/// Evaluate one step of `PanZk.ZkLean.UpgradeFloor.evalStep` on `code`.
-pub fn eval_upgrade_code_step(code: UpgradeCode, st: TabState, call: TabCall) -> Option<TabState> {
-    if !st.live {
-        return None;
-    }
-    let act = if st.expired {
-        code.on_expired
-    } else {
-        match call {
-            TabCall::Settle => code.on_settle,
-            TabCall::Close => code.on_close,
-            TabCall::Spend(_) => code.on_spend,
-        }
+/// `PanZk.ZkLean.UpgradeFloor.evalStep` on `code`. An expired tab runs its act with batch size zero.
+pub fn eval_upgrade_code_step(code: UpgradeCode, st: TabState, call: TabCall) -> TabState {
+    let (act, k) = match (st.expired, call) {
+        (true, _) => (code.on_expired, 0),
+        (false, TabCall::Spend) => (code.on_spend, 0),
+        (false, TabCall::Expire) => (code.on_expire, 0),
+        (false, TabCall::SpendN(k)) => (code.on_spend_n, k),
     };
-    match (act, call) {
-        (UpgradeAct::Refuse, _) => None,
-        (UpgradeAct::Close, TabCall::Close) => Some(TabState { live: false, expired: st.expired, balance: 0 }),
-        (UpgradeAct::Settle, TabCall::Settle) => Some(TabState { live: false, expired: st.expired, balance: st.balance }),
-        (UpgradeAct::SpendBatch | UpgradeAct::SpendIter, TabCall::Spend(amt)) if amt <= st.balance => {
-            Some(TabState { live: true, expired: st.expired, balance: st.balance - amt })
-        }
-        _ => None,
+    match act {
+        UpgradeAct::Refuse => st,
+        UpgradeAct::Close => TabState { expired: true, ..st },
+        UpgradeAct::SpendOne => TabState { budget: st.budget.saturating_sub(1), ..st },
+        UpgradeAct::SpendBatch | UpgradeAct::SpendIter => TabState { budget: st.budget.saturating_sub(k), ..st },
     }
 }
 
@@ -5798,13 +5831,12 @@ pub fn attach_upgrade_reflection(
 }
 
 /// Host execution gate for `UpgradeFloor`: it runs an [`UpgradeCode`] only after verifying a reflected certificate of
-/// `FloorStatement` about that code, in the environment it was given.
+/// `FloorStatement` about that code, in the environment it was given. Any code will do that has such a certificate.
 #[derive(Clone, Debug)]
 pub struct UpgradeFloorGate {
     pub expected_env_root: BinDigest,
-    /// The statement former, and the codes a certificate may be about.
+    /// The statement former.
     pub floor_head_id: u64,
-    pub admitted: Vec<UpgradeCode>,
 }
 
 impl UpgradeFloorGate {
@@ -5814,12 +5846,10 @@ impl UpgradeFloorGate {
         profile: BinZkProfile,
         target: BinTarget,
     ) -> Result<UpgradeCode, ZoleanError> {
-        let (code, goal) = self
-            .admitted
-            .iter()
-            .map(|&code| (code, code.statement(self.floor_head_id)))
+        let (code, goal) = UpgradeCode::all()
+            .map(|code| (code, code.statement(self.floor_head_id)))
             .find(|(_, goal)| goal.goal_hash() == cert.goal_expr_hash)
-            .ok_or(ZoleanError::UpgradeRefused("the goal is FloorStatement of no admitted code"))?;
+            .ok_or(ZoleanError::UpgradeRefused("the goal is FloorStatement of no code"))?;
         cert.verify_reflected(&self.expected_env_root, &goal, profile, target)?;
         Ok(code)
     }
@@ -5831,7 +5861,7 @@ impl UpgradeFloorGate {
         target: BinTarget,
         st: TabState,
         call: TabCall,
-    ) -> Result<(UpgradeCode, Option<TabState>), ZoleanError> {
+    ) -> Result<(UpgradeCode, TabState), ZoleanError> {
         let code = self.verify_and_install(cert, profile, target)?;
         Ok((code, eval_upgrade_code_step(code, st, call)))
     }

@@ -1,7 +1,8 @@
 //! Unified Constrained, Lattice-Narrowing (`LVar`), Remotely-Pipelinable `Soonvar<T>`
 //! & Standing Multi-Fire Reactivity (`EventStream` + `ReactiveTrigger`).
 //!
-//! Mirrors `PanZk.Bushel.Soonvar` (`#assert_std_axioms`) and consolidates the legacy split
+//! Written by hand after Lean `PanZk.Bushel.Soonvar`. The theorems there are of the Lean definitions, and nothing compares
+//! this file with them. It consolidates the legacy split
 //! between `captp_vat::ZkPromise` and `IdealVatWorld::PendingHole` into ONE canonical type:
 //!
 //! 1. **Canonical `48 B` `DRGLINK/BUS/v1` [`SoonPortHeader`]:**

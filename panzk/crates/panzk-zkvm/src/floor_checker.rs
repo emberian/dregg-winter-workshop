@@ -102,6 +102,15 @@ impl CodeTerm {
         }
     }
 
+    /// The term `UpgradeFloor.Code.mk a0 a1 a2 a3` of `code`.
+    pub fn of_upgrade_code(code: UpgradeCode) -> Self {
+        [code.on_spend, code.on_expire, code.on_spend_n, code.on_expired]
+            .into_iter()
+            .fold(CodeTerm::Const(UPGRADE_CODE_MK_ID, vec![]), |f, act| {
+                CodeTerm::App(Box::new(f), Box::new(CodeTerm::Const(UPGRADE_ACT_IDS[act as usize], vec![])))
+            })
+    }
+
     /// Decode a closed `UpgradeFloor.Code.mk a0 a1 a2 a3` constructor term into [`UpgradeCode`].
     pub fn to_upgrade_code(&self) -> Option<UpgradeCode> {
         let (head, args) = self.spine();
@@ -117,9 +126,9 @@ impl CodeTerm {
             UpgradeAct::from_u8(idx as u8)
         };
         Some(UpgradeCode {
-            on_settle: act(args[0])?,
-            on_close: act(args[1])?,
-            on_spend: act(args[2])?,
+            on_spend: act(args[0])?,
+            on_expire: act(args[1])?,
+            on_spend_n: act(args[2])?,
             on_expired: act(args[3])?,
         })
     }
@@ -446,8 +455,9 @@ impl ZkLeanFloor {
     }
 
     /// The pinned floor of `PanZk.ZkLean.UpgradeFloor` on universal `zklean_semvm.sembook` +
-    /// [`UpgradeFloorGate`] (`R_15: reflect_goal`), admitting its two pinned statements: the
-    /// new code (`floor_upgraded`) and the floor's own code (`floor_self`).
+    /// [`UpgradeFloorGate`] (`R_15: reflect_goal`). It admits `FloorStatement code` for every `code` of the
+    /// language ([`UpgradeCode::all`]), so whether a code may be installed is up to its proof alone. The two
+    /// statements that Lean emits a proof of, `floor_upgraded` and `floor_self`, come with their public words.
     pub fn upgrade_gate() -> Result<Self, ZkLeanError> {
         use crate::zklean::{
             FLOOR_FACE, FLOOR_FACE_SHA256, FLOORREF_PUB, FLOORREF_PUB_SHA256, UPGRADE_PUB,
@@ -467,6 +477,12 @@ impl ZkLeanFloor {
         }
         f.admit_pub_io(parse_zlpub(UPGRADE_PUB)?)?;
         f.admit_pub_io(parse_zlpub(FLOORREF_PUB)?)?;
+        for code in UpgradeCode::all() {
+            let term = CodeTerm::of_upgrade_code(code);
+            if f.statement(&code_commitment(&term)).is_none() {
+                f.admit_code(term)?;
+            }
+        }
         Ok(f)
     }
 
@@ -475,7 +491,6 @@ impl ZkLeanFloor {
         Some(UpgradeFloorGate {
             expected_env_root: self.env.env_root,
             floor_head_id: self.reflect_floor_head?,
-            admitted: self.statements.iter().filter_map(|s| s.upgrade_code).collect(),
         })
     }
 

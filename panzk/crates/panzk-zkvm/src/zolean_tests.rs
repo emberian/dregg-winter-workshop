@@ -1262,35 +1262,34 @@ fn zolean_live_composition_2_upgrade_floor_reflection_and_fable_t3_adversarial_r
     let gate = UpgradeFloorGate {
         expected_env_root: env_new.env_root,
         floor_head_id: UPGRADE_FLOOR_HEAD_ID,
-        admitted: vec![UpgradeCode::NEW_CODE],
     };
 
-    // Execute live upgraded `SpendBatch` step gated on the verified `.zolean`!
-    let init_tab = TabState { live: true, expired: false, balance: 100 };
+    // Execute the live tab's upgraded `SpendBatch` step gated on the verified `.zolean`!
+    let init_tab = TabState { expired: false, budget: 100 };
     let (installed, post_spend) = gate
         .verify_and_execute_step(
             &cert_new,
             BinZkProfile::Standard128,
             BinTarget::Qrom128,
             init_tab,
-            TabCall::Spend(40),
+            TabCall::SpendN(40),
         )
-        .expect("verify .zolean and execute Spend(40)");
+        .expect("verify .zolean and execute SpendN(40)");
     assert_eq!(installed, UpgradeCode::NEW_CODE);
-    assert_eq!(post_spend, Some(TabState { live: true, expired: false, balance: 60 }));
+    assert_eq!(post_spend, TabState { expired: false, budget: 60 });
 
-    // Expired tab settle is refused by `NEW_CODE`:
-    let expired_tab = TabState { live: true, expired: true, balance: 60 };
+    // `NEW_CODE` leaves an expired tab as it is:
+    let expired_tab = TabState { expired: true, budget: 60 };
     let (_, post_expired) = gate
         .verify_and_execute_step(
             &cert_new,
             BinZkProfile::Standard128,
             BinTarget::Qrom128,
             expired_tab,
-            TabCall::Settle,
+            TabCall::Spend,
         )
         .expect("verify .zolean on expired check");
-    assert_eq!(post_expired, None);
+    assert_eq!(post_expired, expired_tab);
 
     // The floor's own code, named without the optimization, is reflected by its own proof:
     attach_upgrade_reflection(
@@ -1314,11 +1313,16 @@ fn zolean_live_composition_2_upgrade_floor_reflection_and_fable_t3_adversarial_r
         Some(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
         "DEAD_CODE reflection against newCode proof must trap in R_15"
     );
-    let dead_gate = UpgradeFloorGate { admitted: vec![UpgradeCode::DEAD_CODE], ..gate.clone() };
+    let mut renamed = cert_new.clone();
+    renamed.goal_expr_hash = UpgradeCode::DEAD_CODE.statement(UPGRADE_FLOOR_HEAD_ID).goal_hash();
+    assert!(
+        gate.verify_and_install(&renamed, BinZkProfile::Standard128, BinTarget::Qrom128).is_err(),
+        "a proof about newCode does not install DEAD_CODE"
+    );
+    renamed.goal_expr_hash[0] ^= 1;
     assert_eq!(
-        dead_gate.verify_and_install(&cert_new, BinZkProfile::Standard128, BinTarget::Qrom128),
-        Err(ZoleanError::UpgradeRefused("the goal is FloorStatement of no admitted code")),
-        "a gate that admits DEAD_CODE alone takes no proof about other code"
+        gate.verify_and_install(&renamed, BinZkProfile::Standard128, BinTarget::Qrom128),
+        Err(ZoleanError::UpgradeRefused("the goal is FloorStatement of no code")),
     );
     let mut relabelled = cert_new.clone();
     relabelled.entry_mode = ZoleanEntryMode::Theorem;
@@ -1945,7 +1949,6 @@ fn tattler1_c02_circular_import_hyp_rejected_by_verify_closed_and_upgrade_floor_
     let gate = UpgradeFloorGate {
         expected_env_root: env_new.env_root,
         floor_head_id: UPGRADE_FLOOR_HEAD_ID,
-        admitted: vec![UpgradeCode::NEW_CODE],
     };
     assert!(
         gate.verify_and_install(&circular_cert, BinZkProfile::Everyday80, BinTarget::Qrom128)
@@ -3347,17 +3350,42 @@ fn zolean_seal_malformed_zlface_zlwit_handle_tables_return_err_no_panic() {
 
 #[test]
 fn zolean_seal_spend_iter_u64_max_is_constant_time() {
-    let st = TabState { live: true, expired: false, balance: u64::MAX };
-    let out = eval_upgrade_code_step(UpgradeCode::FLOOR_CODE, st, TabCall::Spend(u64::MAX))
-        .expect("SpendIter(u64::MAX) with balance = u64::MAX must succeed in O(1)");
-    assert_eq!(out.balance, 0);
-    assert!(out.live);
-    let over = eval_upgrade_code_step(
-        UpgradeCode::FLOOR_CODE,
-        TabState { live: true, expired: false, balance: u64::MAX - 1 },
-        TabCall::Spend(u64::MAX),
-    );
-    assert_eq!(over, None, "SpendIter must refuse amt > balance without underflow");
+    for budget in [u64::MAX, u64::MAX - 1] {
+        let out = eval_upgrade_code_step(
+            UpgradeCode::FLOOR_CODE,
+            TabState { expired: false, budget },
+            TabCall::SpendN(u64::MAX),
+        );
+        assert_eq!(out, TabState { expired: false, budget: 0 });
+    }
+}
+
+/// `eval_upgrade_code_step` against `Refines` and `Live` of `PanZk.ZkLean.UpgradeFloor` on small tabs: the codes that
+/// Lean proves the floor of (`newCode`, `floorCode`) pass, and those it refutes (`deadCode`, `badCode`) do not.
+#[test]
+fn the_step_of_an_upgrade_code_is_the_one_its_floor_is_about() {
+    let calls = [TabCall::Spend, TabCall::Expire, TabCall::SpendN(0), TabCall::SpendN(1), TabCall::SpendN(3)];
+    let floor = |s: TabState, call| match (s.expired, call) {
+        (true, _) => s,
+        (false, TabCall::Spend) => TabState { budget: s.budget.saturating_sub(1), ..s },
+        (false, TabCall::Expire) => TabState { expired: true, ..s },
+        (false, TabCall::SpendN(k)) => (0..k).fold(s, |s, _| TabState { budget: s.budget.saturating_sub(1), ..s }),
+    };
+    let keeps_floor = |code: UpgradeCode| {
+        let step = |s, call| eval_upgrade_code_step(code, s, call);
+        (0..5).all(|budget| {
+            let live = TabState { expired: false, budget };
+            [live, TabState { expired: true, budget }]
+                .into_iter()
+                .all(|s| calls.iter().all(|&c| step(s, c) == floor(s, c) || step(s, c) == s))
+                && step(live, TabCall::Expire) == TabState { expired: true, budget }
+                && step(TabState { expired: false, budget: budget + 1 }, TabCall::Spend) == live
+        })
+    };
+    assert!(keeps_floor(UpgradeCode::NEW_CODE) && keeps_floor(UpgradeCode::FLOOR_CODE));
+    assert!(!keeps_floor(UpgradeCode::DEAD_CODE) && !keeps_floor(UpgradeCode::BAD_CODE));
+    let all: BTreeSet<_> = UpgradeCode::all().collect();
+    assert_eq!(all.len(), 625);
 }
 
 #[test]
