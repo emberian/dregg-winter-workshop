@@ -153,6 +153,26 @@ pub(crate) fn expand_factored<'a>(terms: impl IntoIterator<Item = (&'a [Ext5], &
     full
 }
 
+/// [`expand_factored`] of terms that are done with. Terms of one slice are tables of the whole length already (a parity
+/// bridge of one slice has such a one), so the first is scaled and the others added where it lies, without a second table.
+fn into_dense(mut terms: Vec<FactoredTerm>) -> Vec<Ext5> {
+    if terms.iter().any(|t| t.hi.len() != 1) {
+        return expand_factored(terms.iter().map(|t| (&t.lo[..], &t.hi[..])));
+    }
+    let rest = terms.split_off(1);
+    let first = terms.pop().expect("a term");
+    let (mut full, h) = (first.lo, first.hi[0]);
+    if h != Ext5::ONE {
+        par::for_each_aligned_chunk_mut(&mut full, 1, 4096, |_, part| part.iter_mut().for_each(|x| *x *= h));
+    }
+    for t in rest {
+        assert_eq!(full.len(), t.lo.len(), "factored terms split at one bit");
+        let h = t.hi[0];
+        par::for_each_aligned_chunk_mut(&mut full, 1, 4096, |off, part| part.iter_mut().zip(&t.lo[off..]).for_each(|(o, &l)| *o += h * l));
+    }
+    full
+}
+
 /// Choose the packed-word early-round depth `k` for `PointEq` `FastBool` bit columns.
 #[inline]
 pub fn fastbool_point_eq_k(num_vars: usize, upper_vars: usize) -> usize {
@@ -837,7 +857,7 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
             if k_hi == 0 || k_hi > k_mat {
                 // A split above the packed phase cannot stay factored through it.
                 let k_mat = upper.min(5).min(m - 6);
-                (k_mat, WState::Dense(expand_factored(terms.iter().map(|t| (&t.lo[..], &t.hi[..])))))
+                (k_mat, WState::Dense(into_dense(terms)))
             } else {
                 let terms = terms
                     .into_iter()
@@ -1259,7 +1279,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
         }
         OpeningWeights::Factored(terms) => {
             // Expand to dense (`Ternary` is opened via `PointEq` in production).
-            WTernState::Dense(expand_factored(terms.iter().map(|t| (&t.lo[..], &t.hi[..]))))
+            WTernState::Dense(into_dense(terms))
         }
         OpeningWeights::Dense(v) => WTernState::Dense(v),
     };
@@ -1882,7 +1902,7 @@ fn prove_opening_sumcheck_fp_fallback<T: WordChannel>(
     let m = w_base.len().trailing_zeros() as usize;
     let mut w_eval = match weights {
         OpeningWeights::PointEq(pt) | OpeningWeights::PreparedPointEq { point: pt, .. } => eq_table(pt),
-        OpeningWeights::Factored(terms) => expand_factored(terms.iter().map(|t| (&t.lo[..], &t.hi[..]))),
+        OpeningWeights::Factored(terms) => into_dense(terms),
         OpeningWeights::Dense(v) => v,
     };
     let mut eq_tau = if terms.zero == ZeroCheck::Trit { eq_table(tau) } else { Vec::new() };

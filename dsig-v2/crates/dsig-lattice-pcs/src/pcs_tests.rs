@@ -241,6 +241,26 @@ fn two_point_weights(p0: &[Ext5], p1: &[Ext5], c: Ext5) -> Vec<Ext5> {
 #[test]
 fn a_packed_bit_column_opens_as_its_expanded_one_does() {
     struct Split(Vec<Ext5>, Vec<Ext5>);
+    /// Another form's weights, all of one slice: two terms that add up to them.
+    struct Whole(Vec<Ext5>);
+    impl LinearForm for Whole {
+        fn num_weights(&self) -> usize {
+            self.0.len()
+        }
+        fn absorb<T: WordChannel>(&self, tr: &mut T) {
+            self.0[..].absorb(tr);
+        }
+        fn weights(&self) -> Vec<Ext5> {
+            self.0.clone()
+        }
+        fn weight_at(&self, z: &[Ext5]) -> Ext5 {
+            self.0[..].weight_at(z)
+        }
+        fn factored_weights(&self) -> Option<Vec<(Vec<Ext5>, Vec<Ext5>)>> {
+            let two = Ext5::ONE + Ext5::ONE;
+            Some(vec![(self.0.clone(), vec![two]), (self.0.clone(), vec![-Ext5::ONE])])
+        }
+    }
     impl LinearForm for Split {
         fn num_weights(&self) -> usize {
             self.0.len() * self.1.len()
@@ -282,6 +302,10 @@ fn a_packed_bit_column_opens_as_its_expanded_one_does() {
             prove_open_linear(&params, st, &bit_split, &mut t()).unwrap(),
         ]
     };
+    // Weights of one slice, given as terms, are the dense form.
+    let t = || Transcript::new(b"packed-bits");
+    let whole = prove_open_linear(&params, &packed, &Whole(dense.clone()), &mut t()).unwrap();
+    assert!(whole == prove_open_linear(&params, &packed, &dense[..], &mut t()).unwrap(), "another proof of one slice");
     for ((v, a), (w, b)) in of(&packed).into_iter().zip(of(&expanded)) {
         assert_eq!(v, w);
         assert!(a == b, "another proof");
