@@ -1349,8 +1349,9 @@ fn a_long_time_without_a_quorum_uses_up_no_number() {
 #[test]
 fn the_chain_grows_for_an_epoch_without_a_quorum() {
     let mut s = Sim::new();
-    // At a time when nothing is voted on: a block that the quorum prevoted before it went away is locked first, by itself.
-    s.until("batches", 60_000, |s| s.settled() >= 3 && (0..5).all(|i| unlocked(s, i).is_empty()));
+    // At a time when nothing is voted on: a block that the quorum prevoted before it went away is locked first, by itself. And when all that is locked has settled: a batch whose header the quorum has
+    // not signed by then waits for it.
+    s.until("batches", 120_000, |s| s.settled() >= 3 && (0..5).all(|i| unlocked(s, i).is_empty()) && s.settled() == s.producer(1).chain().unwrap().locked());
     let bond = |s: &Sim| { let v = s.l1.observe_vault().unwrap(); (v.staked, v.unbonding, v.stakers.iter().map(|x| x.bonded).collect::<Vec<_>>()) };
     let was = bond(&s);
     [PeerId::Producer(0), PeerId::Committee(0)].into_iter().for_each(|p| drop(s.nodes.insert(p, None)));
