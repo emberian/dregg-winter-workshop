@@ -828,10 +828,17 @@ def steps_of(d, c):
     return got
 
 
+def only_lacks(lg):
+    """Every error of a cargo log is a generated file that is not there: the emission of this commit is still to come. That the file is one
+    that something emits is the step `generated files`."""
+    said = [e for e in re.findall(r"^error(?:\[\w+\])?: (.*)", lg.read_text(errors="replace"), re.M) if not re.match(r"could not compile|aborting|build failed", e)]
+    return bool(said) and all(re.search(r"couldn't read .*No such file", e) for e in said)
+
+
 def check(name, cmd, c, src, lg, who, env, mem="24G"):
     """One command whose exit code is its verdict."""
     rc, s, pk, oom = step(who, name, cmd, lg, mem, 3600, src, env)
-    return {"status": "oom" if oom else "timeout" if rc == 124 else "red" if rc else "green", "secs": s, "peak": pk, "log": str(lg), "commit": c}
+    return {"status": "oom" if oom else "timeout" if rc == 124 else "no-artifact-yet" if rc and only_lacks(lg) else "red" if rc else "green", "secs": s, "peak": pk, "log": str(lg), "commit": c}
 
 
 def note(got, c):
@@ -2300,7 +2307,8 @@ def render(states):
         fixers = json.loads((ST / "fixers.json").read_text())      # on the Mac: {part of a cause or test name: lane}
     except (OSError, ValueError):
         fixers = {}
-    steps = [(n, x) for n, x in sorted(lean.items()) if x["status"] != "green"]
+    steps = [(n, x) for n, x in sorted(lean.items()) if x["status"] not in ("green", "no-artifact-yet")]
+    o += [f"Waits for the artifacts of its commit: {n}, at {x['commit'][:9]}  {x['host']}:{x['log']}" for n, x in sorted(lean.items()) if x["status"] == "no-artifact-yet"]
     progs = [(n, x) for n, x in sorted(sbf_.items()) if x["status"] == "red"]
     o.append(f"Not green: {len(steps)} whole-project steps, {len(emit_)} emit jobs, {len(progs)} programs, and {len(red)} gates with {len(by)} causes; {late} of the gates ran on artifacts older than their commit.")
     o += [f"  {x['status']} since {x['since'][:9]}: {n}, at {x['commit'][:9]}, {x['secs']}s  {x['host']}:{x['log']}" for n, x in steps]

@@ -1202,7 +1202,7 @@ def rust_loop():
             if time.time() - STATE["all_at"] > 2700 and STATE["tests"]:
                 STATE["all_at"] = time.time()
                 rc, s, lg = step("rust-all", "cargo check --locked --workspace --all-targets --keep-going", src, 32, 3600, weight=50)
-                STATE["rust"] = {"status": "red" if rc else "green", "secs": s, "peak": 0, "log": str(lg), "commit": c, "red": failed(lg)}
+                STATE["rust"] = {"status": "no-artifact-yet" if rc and I.only_lacks(lg) else "red" if rc else "green", "secs": s, "peak": 0, "log": str(lg), "commit": c, "red": failed(lg)}
             else:
                 crates = {g["crate"] for g in I.gate_rows(src) if not g.get("bad") and g["target"] == "lib" and not g["features"] and ":" not in g["crate"]}
                 bad = set()
