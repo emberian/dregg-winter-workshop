@@ -1226,26 +1226,28 @@ theorem refines_get {P T : Node} (h : Refines P T) :
 (well formed, its root opened) with the root of a storage trie `T` in Ethereum's shape, holding
 `v` at `key`, on which writing `v'` gives `P'`: either Keccak-256 has a collision, or `T` holds
 `v` at `key` and `rootOf P'` is the root of every trie in that shape holding `T`'s contents with
-`v'` written there. The circuit's part is `P` and `P'` (`UpdateConcl`); `T` is the chain's. -/
+`v'` written there. The circuit's part is `P` and `P'` (`UpdateConcl`); `T` is the chain's. The
+collision is between two of the nodes that `P` and `T` hash. -/
 theorem write_root {P P' T : Node} (hwf : Wf true P) (hst : P.isStub = false)
     (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf P = rootOf T)
     {key : List Nat} (hk : key.length = 64) (hkn : Nibs key) {v v' : Nat}
     (hg : P.get key = some (some (rlpBytes (beBytes v))))
     (hs : P.storeAll [(key, v')] = some P') :
-    Collision ∨ (T.get key = some (some (rlpBytes (beBytes v))) ∧
+    Clash (P.nodes ++ T.nodes) ∨ (T.get key = some (some (rlpBytes (beBytes v))) ∧
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = readAfter [(key, v')] T.get k) →
         rootOf V = rootOf P') := by
   rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst hroot with href | hc
   · refine .inr ⟨refines_get href _ _ hg, fun V hV hVg => ?_⟩
     exact ((storage_root_after hT href hst (by simpa using ⟨hk, hkn⟩) hs).2 V hV hVg).symm
-  · exact .inl hc.collision
+  · exact .inl hc
 
 #assert_std_axioms write_root
 
 /-- **An accepted update circuit moves the storage root.** Let `T` be an account's storage
 trie in the shape Ethereum hashes, with values shorter than `2 ^ 32` bytes, whose root is the
-published pre-state root, and let `U.key` be a key of 64 nibbles. Then either two distinct byte
-strings have one Keccak-256 digest, or `T` holds the published value before at `U.key`, and the
+published pre-state root, and let `U.key` be a key of 64 nibbles. The witness opens a path `P`
+under the published root before; either two of the nodes that `P` and `T` hash have one
+Keccak-256 digest, or `T` holds the published value before at `U.key`, and the
 published post-state root is the root of every trie in that shape holding `T`'s contents with
 the published value after written at `U.key`: the storage root Ethereum assigns after the write.
 Who discharges the hypotheses: `CanonRoot 64 T`, `Vals T` and `rootOf T = pubBytes pubIo 0` are
@@ -1254,10 +1256,12 @@ the key's shape are `decide` on the concrete update. -/
 theorem update_root (U : Update) (hU : U.ok = true) (hk : U.key.length = 64) (hkn : Nibs U.key)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (updateCircuit U).Sat pubIo w)
     (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
-    Collision ∨ (T.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
+    ∃ P : Node, Wf true P ∧ rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
+      (T.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = readAfter [(U.key, Sym.pubNat pubIo 3)] T.get k) →
-        rootOf V = pubBytes pubIo 1) := by
+        rootOf V = pubBytes pubIo 1)) := by
   obtain ⟨P, P', hwf, hst, hr, hg, hs, hr'⟩ := update_proved U hU hsat
+  refine ⟨P, hwf, hr, ?_⟩
   rw [← hr']
   exact write_root hwf hst hT hv (hr.trans hroot.symm) hk hkn hg hs
 
@@ -1484,23 +1488,25 @@ theorem put_root_after {n : Nat} {P T : Node} (hT : CanonRoot n T) (h : Refines 
 /-- **Replacing an account on an opened path with the state root moves the state root.** As
 `write_root`, for a leaf value replaced by another (`put`): either Keccak-256 has a collision, or
 `T` holds `a` at `key` and `rootOf P'` is the root of every trie in Ethereum's shape holding
-`T`'s contents with `a'` at `key`. The circuit's part is `P` and `P'` (`AcctConcl`). -/
+`T`'s contents with `a'` at `key`. The circuit's part is `P` and `P'` (`AcctConcl`); the
+collision is between two of the nodes that `P` and `T` hash. -/
 theorem put_root {P P' T : Node} (hwf : Wf true P) (hst : P.isStub = false) (hst' : P'.isStub = false)
     (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf P = rootOf T)
     {key : List Nat} (hk : key.length = 64) (hkn : Nibs key) {a a' : Raw}
     (hg : P.get key = some (some a)) (hs : P.put key a' = some P') :
-    Collision ∨ (T.get key = some (some a) ∧
+    Clash (P.nodes ++ T.nodes) ∨ (T.get key = some (some a) ∧
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = if k = key then some (some a') else T.get k) →
         rootOf V = rootOf P') := by
   rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst hroot with href | hc
   · exact .inr ⟨refines_get href _ _ hg, fun V hV hVg => (put_root_after hT href hk hkn hs hst' V hV hVg).symm⟩
-  · exact .inl hc.collision
+  · exact .inl hc
 
 #assert_std_axioms put_root
 
 /-- **An accepted account update moves the state root.** For every state trie `T` in Ethereum's
 shape (keys of 64 nibbles, values shorter than `2 ^ 32` bytes) whose root is the published
-state root before: either two distinct byte strings have one Keccak-256 digest, or `T` holds at
+state root before: the witness opens a path `P` under that root, and either two of the nodes that
+`P` and `T` hash have one Keccak-256 digest, or `T` holds at
 `U.key` the account with the kept nonce, balance and code hash and the published storage root
 before, and the published state root after is the root of every trie in that shape holding
 `T`'s contents with that account's storage root replaced by the published one after.
@@ -1509,10 +1515,11 @@ chain's state; `U.ok` and the key's shape are `decide` on the concrete update. -
 theorem acct_root (U : AcctUpdate) (hU : U.ok = true) (hk : U.key.length = 64) (hkn : Nibs U.key)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (acctCircuit U).Sat pubIo w)
     (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
-    Collision ∨ (T.get U.key = some (some (acctRLP U.acct (pubBytes pubIo 2))) ∧
+    ∃ P : Node, Wf true P ∧ rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
+      (T.get U.key = some (some (acctRLP U.acct (pubBytes pubIo 2))) ∧
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k =
           if k = U.key then some (some (acctRLP U.acct (pubBytes pubIo 3))) else T.get k) →
-        rootOf V = pubBytes pubIo 1) := by
+        rootOf V = pubBytes pubIo 1)) := by
   obtain ⟨hpub, P, P', hwf, hst, hst', hr, hg, hs, hr'⟩ := SlabM.run_sound (acctM_sound w U hU) hsat
   generalize ((acctM U).run SlabSt.empty).1 = pub at hpub hwf hst hst' hr hg hs hr'
   have hb : ∀ i, wordBytes w (((pub.words.drop (4 * i)).take 4).map (·.idx)) = pubBytes pubIo i := by
@@ -1522,6 +1529,7 @@ theorem acct_root (U : AcctUpdate) (hU : U.ok = true) (hk : U.key.length = 64) (
   rw [hb2] at hg; rw [hb3] at hs
   have hr0 : rootOf P = pubBytes pubIo 0 := by rw [hr, ← hb 0]; simp
   have hr1 : rootOf P' = pubBytes pubIo 1 := by rw [hr', ← hb 1]
+  refine ⟨P, hwf, hr0, ?_⟩
   rw [← hr1]
   exact put_root hwf hst hst' hT hv (hr0.trans hroot.symm) hk hkn hg hs
 

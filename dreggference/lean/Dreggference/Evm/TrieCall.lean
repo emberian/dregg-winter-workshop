@@ -39,14 +39,15 @@ theorem update_proved (U : Update) (hU : U.ok = true) {c : Circuit} (hc : update
   liftKeccak_carries _ c hc pubIo _ (fun _ h => TrieCircuit.update_proved U hU h) w hsat
 
 /-- `TrieCircuit.update_root` for the circuit with calls: an accepted write moves the storage
-root as Ethereum does, unless Keccak-256 has a collision. -/
+root as Ethereum does, or two of the nodes that the opened path and the trie hash collide. -/
 theorem update_root (U : Update) (hU : U.ok = true) (hk : U.key.length = 64) (hkn : Nibs U.key)
     {c : Circuit} (hc : updateCalls U = some c)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w)
     (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
-    Collision ∨ (T.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
+    ∃ P : Node, Wf true P ∧ rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
+      (T.get U.key = some (some (rlpBytes (beBytes (Sym.pubNat pubIo 2)))) ∧
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = readAfter [(U.key, Sym.pubNat pubIo 3)] T.get k) →
-        rootOf V = pubBytes pubIo 1) :=
+        rootOf V = pubBytes pubIo 1)) :=
   liftKeccak_carries _ c hc pubIo _
     (fun _ h => TrieCircuit.update_root U hU hk hkn h T hT hv hroot) w hsat
 
@@ -55,10 +56,11 @@ theorem acct_root (U : AcctUpdate) (hU : U.ok = true) (hk : U.key.length = 64) (
     {c : Circuit} (hc : acctCalls U = some c)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w)
     (T : Node) (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = pubBytes pubIo 0) :
-    Collision ∨ (T.get U.key = some (some (acctRLP U.acct (pubBytes pubIo 2))) ∧
+    ∃ P : Node, Wf true P ∧ rootOf P = pubBytes pubIo 0 ∧ (Clash (P.nodes ++ T.nodes) ∨
+      (T.get U.key = some (some (acctRLP U.acct (pubBytes pubIo 2))) ∧
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k =
           if k = U.key then some (some (acctRLP U.acct (pubBytes pubIo 3))) else T.get k) →
-        rootOf V = pubBytes pubIo 1) :=
+        rootOf V = pubBytes pubIo 1)) :=
   liftKeccak_carries _ c hc pubIo _
     (fun _ h => TrieCircuit.acct_root U hU hk hkn h T hT hv hroot) w hsat
 

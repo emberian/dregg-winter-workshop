@@ -62,7 +62,7 @@ theorem anchored {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg 
     {N : Names} {gas : List PanZk.Zkvm.CycleCounter.Word → Nat}
     {R : List PanZk.Zkvm.CycleCounter.Word → List PanZk.Zkvm.CycleCounter.Word →
       List PanZk.Zkvm.CycleCounter.Word → Prop}
-    (hR : Meaning N gas R)
+    {S : Seen} (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
@@ -75,7 +75,7 @@ theorem anchored {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg 
         ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
           Named N gas block p.executionGasUsed es.reverse ops →
           ∀ T, Holds T p.state → rootOf T = h.execution.stateRoot.toList →
-          Collision ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
+          ChainClash S block s0 es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
             q.executionGasUsed = p.executionGasUsed + gasOf gas es ∧
             q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas es ∧
             ∀ U, Holds U q.state → rootOf U = root f.state := by
@@ -103,7 +103,7 @@ theorem anchored_header {agg : Aggregate} {n : Network} {b : Beacon} (hon : Hone
     {N : Names} {gas : List PanZk.Zkvm.CycleCounter.Word → Nat}
     {R : List PanZk.Zkvm.CycleCounter.Word → List PanZk.Zkvm.CycleCounter.Word →
       List PanZk.Zkvm.CycleCounter.Word → Prop}
-    (hR : Meaning N gas R)
+    {S : Seen} (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
@@ -117,7 +117,7 @@ theorem anchored_header {agg : Aggregate} {n : Network} {b : Beacon} (hon : Hone
         ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
           Named N gas block p.executionGasUsed es.reverse ops →
           ∀ T, Holds T p.state → rootOf T = h.execution.stateRoot.toList →
-          Collision ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
+          ChainClash S block s0 es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
             ∀ U, Holds U q.state →
               rootOf U = (List.range 32).reverse.map fun i => (hd.stateRoot.toNat / 256 ^ i).toUInt8 := by
   rcases anchored hon trusted anchor lc hR res ok clean start link with col | ⟨h, hf, hc, hs, hr, es, len, roll, run⟩

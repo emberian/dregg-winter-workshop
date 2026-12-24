@@ -602,7 +602,7 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
     wordBytes_seg w pub.words 1
   rcases put_root hwfa hsta hsta' hT hv ((hra.trans hR0).trans hroot.symm) hAk hAn hga hpa with
     hcl | ⟨hTget, hTroot⟩
-  · exact absurd hcl hcol
+  · exact absurd hcl.collision hcol
   refine ⟨_, hTget, fun ST hST hSv hSr ctx hcode args hargs hcd hpr hnet hsen hstat s hs hm hstore horig hcold hG
     hvalue hcaller hwad hto => ?_⟩
   -- storage write A, on `ST`
@@ -619,7 +619,7 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
   rw [(hexv 6 : linsVal w ((seg (exWords pub.words rest.words) 24 4).map (·.lin)) = _), hKA] at hgA
   rw [(hexv 9 : linsVal w ((seg (exWords pub.words rest.words) 36 4).map (·.lin)) = _), hKA] at hwA
   rcases write_root hwfA hstA hST hSv (hrA.trans hSr.symm) hla hna hgA hwA with hcl | ⟨hSTa, hrootA⟩
-  · exact absurd hcl hcol
+  · exact absurd hcl.collision hcol
   -- the trie after write A
   obtain ⟨T1, hT1s, _, hT1g⟩ := store_shaped (canonRoot_shaped hST) hla hna
     (pubNat ((exWords pub.words rest.words).map (·.val w)) 9)
@@ -641,7 +641,7 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
   rw [(hexv 11 : linsVal w ((seg (exWords pub.words rest.words) 44 4).map (·.lin)) = _), hKB] at hwB
   rcases write_root hwfB hstB hT1c hT1v (hrB.trans (hrA'.symm.trans hT1r.symm)) hlb hnb hgB hwB with
     hcl | ⟨hT1b, hrootB⟩
-  · exact absurd hcl hcol
+  · exact absurd hcl.collision hcol
   have hSTb : ST.get (slotKey (pubNat ((exWords pub.words rest.words).map (·.val w)) 5)) = some (some (rlpBytes (beBytes
       (pubNat ((exWords pub.words rest.words).map (·.val w)) 7)))) := by
     rw [← hT1b, hT1g _ hlb, if_neg hab]

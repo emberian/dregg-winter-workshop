@@ -399,7 +399,7 @@ theorem sf_write {S P P' : Node} {f : U256 → U256} (hS : SF S f) (hc : ¬ Coll
     (f x).toNat = b ∧ ∃ S', SF S' (fun y => if y = x then Nat.toU256 a else f y) ∧ rootOf S' = rootOf P' := by
   obtain ⟨hk, hkn⟩ := slotKey_shape x
   rcases write_root hwf hst hS.1 (sf_vals hS) hroot hk hkn hg hs with hcol | ⟨hTg, hV⟩
-  · exact absurd hcol hc
+  · exact absurd hcol.collision hc
   have hfx : (f x).toNat = b := by
     have h1 := sf_get hS hc x
     rw [hTg] at h1
@@ -1351,7 +1351,7 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
   have hA := ok.admit
   have fee := ok.fee
   have kdist : ∀ a b : Address, a ≠ b → addrKey a ≠ addrKey b := fun a b hab he =>
-    (addrKey_inj he).elim hab hcol
+    (addrKey_inj he).elim hab fun c => hcol c.collision
   have hts : t ≠ snd := fun h => hA.dst (by rw [hs, ht, h])
   have hsc : snd ≠ block.coinbase := fun h => hA.dsc (by rw [hs, hcb, h])
   have htc : t ≠ block.coinbase := fun h => hA.dtc (by rw [ht, hcb, h])
@@ -1365,8 +1365,8 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
   have hkc : (kec F.code.data.toList).length = 32 := kec_length _
   -- the three steps on the whole trie
   rcases step_root hT.1 (holds_vals hT) hroot (addrKey_shape snd).1 (addrKey_shape snd).2
-    (acctVal_small _ _ _ _ (by omega) (by omega) lss hk0) snd1 with hc | ⟨hTs, T1, c1, v1, r1, g1⟩
-  · exact absurd hc hcol
+    (acctVal_small _ _ _ _ (by omega) (by omega) lss hk0) snd1 with hc | ⟨hTs, T1, c1, v1, r1, g1, _⟩
+  · exact absurd hc.collision hcol
   have held : ∀ a : Address, ∀ v, T.get (addrKey a) = some (some v) →
       ¬ (state.get a).isEmpty ∧ AcctHeld (state.get a) v := by
     intro a v hv
@@ -1378,15 +1378,15 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
   have hT1get : ∀ k, k.length = 64 → k ≠ addrKey snd → T1.get k = T.get k := fun k hk hne => by
     rw [g1 k hk, if_neg hne]
   rcases step_root c1 v1 r1 (addrKey_shape t).1 (addrKey_shape t).2
-    (acctVal_small _ _ _ _ snt fee.tFit lsE hkc) tgt1 with hc | ⟨hT1t, T2, c2, v2, r2, g2⟩
-  · exact absurd hc hcol
+    (acctVal_small _ _ _ _ snt fee.tFit lsE hkc) tgt1 with hc | ⟨hT1t, T2, c2, v2, r2, g2, _⟩
+  · exact absurd hc.collision hcol
   rw [hT1get _ (addrKey_shape t).1 (kdist _ _ hts)] at hT1t
   obtain ⟨htE, htH⟩ := held t _ hT1t
   obtain ⟨htn, htb, hts0, htc0⟩ := acctHeld_fields snt sbt ls0 hkc htH
   have hcodeT : (state.get t).code = F.code := code_eq_of_kec htc0 hcol
   rcases step_root c2 v2 r2 (addrKey_shape block.coinbase).1 (addrKey_shape block.coinbase).2
-    (acctVal_small _ _ _ _ snc fee.cbFit lsc lcc) cb1 with hc | ⟨hT2c, T3, c3, _, r3, g3⟩
-  · exact absurd hc hcol
+    (acctVal_small _ _ _ _ snc fee.cbFit lsc lcc) cb1 with hc | ⟨hT2c, T3, c3, _, r3, g3, _⟩
+  · exact absurd hc.collision hcol
   rw [g2 _ (addrKey_shape block.coinbase).1, if_neg (kdist _ _ (Ne.symm htc)),
     hT1get _ (addrKey_shape _).1 (kdist _ _ hsc.symm)] at hT2c
   obtain ⟨hsE, hsH⟩ := held snd _ hTs
@@ -1406,7 +1406,7 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
     hnmax (by rw [← hP, ← hF]; exact hA.prio) (by rw [← hB, ← hF]; exact hA.base)
     (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := fee.over; omega)
     (UInt64.toNat_inj.mp (by rw [hsn, hN])) (by rw [hsb, ← hG, ← hF, ← hval]; exact fee.cover)
-    (.inl (code_empty hsc' hcol))
+    (.inl (code_empty hsc' fun c => hcol c.collision))
   rw [hig] at hadm
   have hpre : ¬ block.rules.isPrecompile t := fun h => by
     have := pre_small block.fork t h; have := hA.rcpBig; omega

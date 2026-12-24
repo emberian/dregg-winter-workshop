@@ -160,14 +160,23 @@ theorem pubBytes_after {s t x : List Word} (hs : s.length = 4) (ht : t.length = 
 
 /-! ## Every shape is a transaction of Jaune -/
 
+/-- What a plain-transfer step's statement hashes (`TxPlainCircuit.plainSeen`): the openings its
+witness spells, the trie before, the sender's, the recipient's and the coinbase's addresses as the
+step's words publish them, and the state's addresses and codes. -/
+abbrev PlainSeen : Seen := fun s x t block p _ T Q =>
+  ∃ (new : Bool) (z : PlainWit) (snd rcp : Address), PlainOk (s ++ t ++ x) new z ∧
+    Sym.pubNat (s ++ t ++ x) 2 = snd.toNat ∧ Sym.pubNat (s ++ t ++ x) 3 = rcp.toNat ∧
+    Q = plainSeen z T p.state snd rcp block.coinbase
+
 /-- **A plain-transfer step is a transaction of Jaune.** For every shape the circuit takes,
-the registered step relation has `Meaning (TxNames PlainNames) plainGas`: from every prefix whose state a
+the registered step relation has `Meaning (TxNames PlainNames) plainGas PlainSeen`: from every prefix whose state a
 trie with the root before holds, Jaune's `Body.step` on every transfer the words name, signed by
 the named sender and within the block's gas, succeeds, adds the published gas used to both gas
-counters, and leaves a state held by a trie with the root after; or Keccak-256 has a collision.
+counters, and leaves a state held by a trie with the root after; or two of the byte strings the
+step's statement hashes collide (`PlainSeen`).
 Who discharges `hS`: `decide` on the shape (the emitter checks `PlainShape.ok`). -/
 theorem plain_meaning (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) :
-    Meaning (TxNames PlainNames) plainGas (Relation (plainStep S inputWords) plainPorts) := by
+    Meaning (TxNames PlainNames) plainGas PlainSeen (Relation (plainStep S inputWords) plainPorts) := by
   intro s x t h block p op hop T hT hroot
   obtain ⟨tx, index, snd, rfl, hN, hrec, hfit⟩ := hop
   obtain ⟨hs, ht, w, hsat⟩ := relation_plain S hS inputWords h
@@ -193,22 +202,22 @@ theorem plain_meaning (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) :
       hN.fork htype hN.data hrec hfit ((e 0).trans hN.sender) ((e 1).trans hto)
       ((e 2).trans hN.coinbase) ((e 3).trans hN.value) (e 4) (e 5) ((e 6).trans hN.baseFee)
       ((e 7).trans hN.nonce) ((e 8).trans hN.gasLimit) T hT hroot' with
-      hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩
-    · exact .inl hc
+      ⟨z, ok, hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩⟩
+    · exact .inl ⟨_, ⟨_, z, snd, t', ok, (e 0).trans hN.sender, (e 1).trans hto, rfl⟩, hc⟩
     · exact .inr (conclude r out hrun hblk hcum held)
   · rcases plain_root_legacy S hS hsat (state := p.state) (bout := p.toBlockOutput) (index := index)
       hN.fork htype hcid hN.data hrec hfit ((e 0).trans hN.sender) ((e 1).trans hto)
       ((e 2).trans hN.coinbase) ((e 3).trans hN.value) (e 4) ((e 5).trans hpf)
       ((e 6).trans hN.baseFee) ((e 7).trans hN.nonce) ((e 8).trans hN.gasLimit) T hT hroot' with
-      hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩
-    · exact .inl hc
+      ⟨z, ok, hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩⟩
+    · exact .inl ⟨_, ⟨_, z, snd, t', ok, (e 0).trans hN.sender, (e 1).trans hto, rfl⟩, hc⟩
     · exact .inr (conclude r out hrun hblk hcum held)
 
 /-- **Any list of plain-transfer shapes.** The step relation of a registration whose Step
 programs are the shapes `shapes` (with their declared input counts) has the meaning. Who
 discharges `hS`: `decide` on each shape. -/
 theorem plain_listed (shapes : List (PlainShape × Nat)) (hS : ∀ q ∈ shapes, q.1.ok = true) :
-    Meaning (TxNames PlainNames) plainGas (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) :=
+    Meaning (TxNames PlainNames) plainGas PlainSeen (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) :=
   meaning_listed fun c hc => by
     obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hc
     exact plain_meaning q.1 (hS q hq) q.2
@@ -225,7 +234,8 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.C
 rolling digest, and for every block, every body prefix held at `s` and every list of transfers
 those words name in order (signed by the named senders, within the block's gas), Jaune's fold
 succeeds, adds 21,000 gas per transfer to both counters, and ends at a state held at the
-receipt's root and at no other; or Keccak-256 has a collision.
+receipt's root and at no other; or at one step, two of the byte strings its statement hashes
+collide (`ChainClash PlainSeen`).
 
 Who discharges the hypotheses: `hS` is `decide` on each shape; `res` is `CycleSound.Residual`,
 the cycle's one undischarged premise, for the Step relation `Listed` of the shapes (a
@@ -242,7 +252,7 @@ theorem plain_transfers (shapes : List (PlainShape × Nat)) (hS : ∀ q ∈ shap
       ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
         Named (TxNames PlainNames) plainGas block p.executionGasUsed es.reverse ops →
         ∀ T, Holds T p.state → rootOf T = root s →
-        Collision ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
+        ChainClash PlainSeen block s es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
           q.executionGasUsed = p.executionGasUsed + gasOf plainGas es ∧
           q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf plainGas es ∧
           (∃ U, Holds U q.state ∧ rootOf U = root f.state) ∧

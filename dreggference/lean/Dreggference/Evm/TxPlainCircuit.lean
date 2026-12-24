@@ -42,8 +42,9 @@ computed in the circuit. The arithmetic is the transaction's, on words (`TxWords
 before (`StateHolds.Holds`), every block and every EIP-1559 transaction with the published words
 whose signature recovers to the published sender, `Transaction.run` succeeds, uses the
 published gas, adds it to the block's execution and cumulative gas, writes a receipt with status 1
-and no logs, and a trie with the published root after holds the state after it; or Keccak-256 has
-a collision.
+and no logs, and a trie with the published root after holds the state after it; or two of the byte
+strings the statement hashes have one Keccak-256 digest (`plainSeen`: the witness's opened paths,
+the trie before, the three addresses, the state's addresses and codes).
 -/
 
 namespace Dreggference.Evm.TxPlainCircuit
@@ -598,38 +599,43 @@ theorem plain_proved (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 6
 /-! ## From the circuit to Jaune's run -/
 
 /-- **One account piece on a whole trie.** An accepted piece whose root before is the root of a
-trie `T` in Ethereum's shape storing short values: either Keccak-256 has a collision, or `T`
-holds the leaf before at the key, and `T` with the leaf after put there is a trie in that shape,
-storing short values, with the root after. -/
+trie `T` in Ethereum's shape storing short values: either two of the nodes that the opened path and
+`T` hash have one Keccak-256 digest, or `T` holds the leaf before at the key, and `T` with the leaf
+after put there is a trie in that shape, storing short values, with the root after, whose nodes are
+the opened path's after the write or `T`'s. -/
 theorem step_root {T P P' : Node} {r r' : Raw} {k : List Nat} {v v' : Raw}
     (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = r) (hk : k.length = 64) (hkn : Nibs k)
     (hv' : v'.length < 2 ^ 32) (h : Step P P' r r' k v v') :
-    Collision ∨ (T.get k = some (some v) ∧ ∃ T', CanonRoot 64 T' ∧ Vals T' ∧ rootOf T' = r' ∧
-      ∀ k', k'.length = 64 → T'.get k' = if k' = k then some (some v') else T.get k') := by
+    Clash (P.nodes ++ T.nodes) ∨ (T.get k = some (some v) ∧ ∃ T', CanonRoot 64 T' ∧ Vals T' ∧ rootOf T' = r' ∧
+      (∀ k', k'.length = 64 → T'.get k' = if k' = k then some (some v') else T.get k') ∧
+      ∀ x ∈ T'.nodes, x ∈ P'.nodes ∨ x ∈ T.nodes) := by
   obtain ⟨hwf, hst, hst', hr, hr', hg, hs⟩ := h
-  rcases put_root hwf hst hst' hT hv (hr.trans hroot.symm) hk hkn hg hs with hc | ⟨hTg, hroots⟩
+  rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst (hr.trans hroot.symm) with href | hc
+  · obtain ⟨T', hput, hsh, hget⟩ := put_get (canonRoot_shaped hT) k v' hk hkn
+    have hc : CanonRoot 64 T' := by
+      rcases hT with rfl | hc
+      · simp [Node.put] at hput; subst hput; exact .inr (.leaf hk hkn)
+      · exact .inr (put_canon hc k v' T' hk hkn hput)
+    refine .inr ⟨refines_get href _ _ hg, T', hc, fun k'' x hx => ?_,
+      by rw [← put_root_after hT href hk hkn hs hst' T' hc hget, hr'], hget, nodes_put href hs hput⟩
+    have hl := shaped_get_length hsh k'' x hx
+    rw [hget k'' hl] at hx
+    split at hx
+    · cases hx; exact hv'
+    · exact hv k'' x hx
   · exact .inl hc
-  obtain ⟨T', hput, hsh, hget⟩ := put_get (canonRoot_shaped hT) k v' hk hkn
-  have hc : CanonRoot 64 T' := by
-    rcases hT with rfl | hc
-    · simp [Node.put] at hput; subst hput; exact .inr (.leaf hk hkn)
-    · exact .inr (put_canon hc k v' T' hk hkn hput)
-  refine .inr ⟨hTg, T', hc, fun k'' x hx => ?_, by rw [hroots T' hc hget, hr'], hget⟩
-  have hl := shaped_get_length hsh k'' x hx
-  rw [hget k'' hl] at hx
-  split at hx
-  · cases hx; exact hv'
-  · exact hv k'' x hx
 
 /-- **An insert piece on a whole trie.** An accepted insert piece whose root before is the root
-of a trie `T` in Ethereum's shape storing short values: either Keccak-256 has a collision, or `T`
-lacks the key, and `T` with the new leaf put there is a trie in that shape, storing short values,
-with the root after. -/
+of a trie `T` in Ethereum's shape storing short values: either two of the nodes that the opened
+path and `T` hash have one Keccak-256 digest, or `T` lacks the key, and `T` with the new leaf put
+there is a trie in that shape, storing short values, with the root after, whose nodes are the
+opened path's after the write or `T`'s. -/
 theorem ins_root {T P P' : Node} {r r' : Raw} {k : List Nat} {v' : Raw}
     (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf T = r) (hk : k.length = 64) (hkn : Nibs k)
     (hv' : v'.length < 2 ^ 32) (h : InsStep P P' r r' k v') :
-    Collision ∨ (T.get k = some none ∧ ∃ T', CanonRoot 64 T' ∧ Vals T' ∧ rootOf T' = r' ∧
-      ∀ k', k'.length = 64 → T'.get k' = if k' = k then some (some v') else T.get k') := by
+    Clash (P.nodes ++ T.nodes) ∨ (T.get k = some none ∧ ∃ T', CanonRoot 64 T' ∧ Vals T' ∧ rootOf T' = r' ∧
+      (∀ k', k'.length = 64 → T'.get k' = if k' = k then some (some v') else T.get k') ∧
+      ∀ x ∈ T'.nodes, x ∈ P'.nodes ∨ x ∈ T.nodes) := by
   obtain ⟨hwf, hst, hst', hr, hr', hg, hs⟩ := h
   rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst (hr.trans hroot.symm) with href | hc
   · obtain ⟨T', hput, hsh, hget⟩ := put_get (canonRoot_shaped hT) k v' hk hkn
@@ -639,14 +645,14 @@ theorem ins_root {T P P' : Node} {r r' : Raw} {k : List Nat} {v' : Raw}
       · exact .inr (put_canon hc k v' T' hk hkn hput)
     obtain ⟨T'', hT'', hr''⟩ := refines_put href k v' P' hs
     rw [hput] at hT''; cases hT''
-    refine .inr ⟨refines_get href _ _ hg, T', hc, fun k'' x hx => ?_, ?_, hget⟩
+    refine .inr ⟨refines_get href _ _ hg, T', hc, fun k'' x hx => ?_, ?_, hget, nodes_put href hs hput⟩
     · have hl := shaped_get_length hsh k'' x hx
       rw [hget k'' hl] at hx
       split at hx
       · cases hx; exact hv'
       · exact hv k'' x hx
     · unfold rootOf at hr' ⊢; rw [← (refines_enc hr'').2 hst']; exact hr'
-  · exact .inl hc.collision
+  · exact .inl hc
 
 theorem code_toList_nil {acc : Account} (h : acc.code.size = 0) : acc.code.data.toList = [] := by
   rcases acc with ⟨_, _, _, ⟨d⟩⟩
@@ -658,11 +664,11 @@ theorem addr_toBytes_inj {a b : Address} (h : a.toBytes = b.toBytes) : a = b := 
   have hb : a.toU256.toBytes = b.toU256.toBytes := by rw [addr_toU256_toBytes, addr_toU256_toBytes, h]
   rw [← toU256_toNat a.toU256, ← toU256_toNat b.toU256, ← big_toBytes, ← big_toBytes, hb]
 
-theorem addrKey_inj {a b : Address} (h : addrKey a = addrKey b) : a = b ∨ Collision := by
+theorem addrKey_inj {a b : Address} (h : addrKey a = addrKey b) : a = b ∨ Clash [a.toBytes, b.toBytes] := by
   have hk := keyNibs_inj h
   by_cases hab : a.toBytes = b.toBytes
   · exact .inl (addr_toBytes_inj hab)
-  · exact .inr ⟨_, _, hab, hk⟩
+  · exact .inr ⟨_, List.mem_cons_self .., _, List.mem_cons_of_mem _ (List.mem_cons_self ..), hab, hk⟩
 
 theorem keyOfNat_addr (a : Address) : keyOfNat a.toNat = addrKey a := by
   rw [keyOfNat, ← addr_toU256_toNat, toU256_toNat, addr_toU256_toBytes, addrKey]
@@ -676,13 +682,28 @@ theorem maxGas_ge (f : Fork) (h : f ≠ .amsterdam) (m : Nat) (hm : f.ruleSet.tx
   cases f <;> simp only [Fork.ruleSet] at hm <;>
     first | exact absurd rfl h | (cases hm; done) | (cases hm; omega)
 
-theorem code_empty {acc : Account} (h : kec acc.code.data.toList = kec []) (hc : ¬ Collision) :
-    acc.code.size = 0 := by
+theorem code_empty {acc : Account} (h : kec acc.code.data.toList = kec [])
+    (hc : ¬ Clash [acc.code.data.toList, []]) : acc.code.size = 0 := by
   by_cases he : acc.code.data.toList = []
   · rcases acc with ⟨_, _, _, ⟨d⟩⟩
     show d.size = 0
     rw [← Array.length_toList, show d.toList = [] from he]; rfl
-  · exact absurd ⟨_, _, he, h⟩ hc
+  · exact absurd ⟨_, List.mem_cons_self .., _, List.mem_cons_of_mem _ (List.mem_cons_self ..), he, h⟩ hc
+
+/-- What a plain transfer's statement hashes: the witness's opened paths (each of the three
+pieces' before, and the first two's after, which the next piece's trie is made of), the trie
+before, the three addresses, and the state's addresses and codes. -/
+def plainSeen (z : PlainWit) (T : Node) (state : State) (snd t cb : Address) : List Raw :=
+  z.P1.nodes ++ z.P1'.nodes ++ z.P2.nodes ++ z.P2'.nodes ++ z.P3.nodes ++ T.nodes ++
+    [snd.toBytes, t.toBytes, cb.toBytes] ++ addrBytes state ++ codeBytes state
+
+/-- A code of the state and the empty code do not collide when the list holds the state's codes. -/
+theorem code_pair_in {Q : List Raw} (nb : ¬ Clash Q) (state : State) (hq : ∀ x ∈ codeBytes state, x ∈ Q)
+    (a : Address) : ¬ Clash [(state.get a).code.data.toList, []] := fun c =>
+  nb (c.mono fun x hx => by
+    rcases List.mem_cons.mp hx with rfl | hx
+    · exact hq _ (mem_codeBytes state a)
+    · rw [List.mem_singleton.mp hx]; exact hq _ (List.mem_cons_self ..))
 
 theorem not_empty_of {acc acc' : Account} (h : ¬ acc.isEmpty) (hn : acc'.nonce = acc.nonce)
     (hc : acc'.code = acc.code) (hb : acc.balance.toNat ≤ acc'.balance.toNat) : ¬ acc'.isEmpty := by
@@ -757,18 +778,43 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
     (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
     (hG : Sym.pubNat pubIo 10 = tx.gasLimit)
     (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
-    Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+    ∃ z, PlainOk pubIo S.rcp.isNew z ∧ (Clash (plainSeen z T state snd t block.coinbase) ∨
+    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧
       out'.blockGasUsed = bout.blockGasUsed + Sym.pubNat pubIo 11 ∧
       out'.cumulativeGasUsed = bout.cumulativeGasUsed + Sym.pubNat pubIo 11 ∧
-      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1 := by
+      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1) := by
   obtain ⟨z, ok⟩ := plain_proved S hS hsat
-  by_cases hcol : Collision
+  refine ⟨z, ok, ?_⟩
+  by_cases hcol : Clash (plainSeen z T state snd t block.coinbase)
   · exact .inl hcol
   right
-  have kdist : ∀ a b : Address, a ≠ b → addrKey a ≠ addrKey b := fun a b hab he =>
-    (addrKey_inj he).elim hab hcol
+  have inQ : ∀ x, x ∈ z.P1.nodes ∨ x ∈ z.P1'.nodes ∨ x ∈ z.P2.nodes ∨ x ∈ z.P2'.nodes ∨ x ∈ z.P3.nodes ∨
+      x ∈ T.nodes ∨ x = snd.toBytes ∨ x = t.toBytes ∨ x = block.coinbase.toBytes ∨ x ∈ addrBytes state ∨
+      x ∈ codeBytes state → x ∈ plainSeen z T state snd t block.coinbase := by
+    intro x hx
+    simp only [plainSeen, List.mem_append, List.mem_cons, List.mem_nil_iff, or_false]
+    rcases hx with h | h | h | h | h | h | h | h | h | h | h <;> simp [h]
+  generalize plainSeen z T state snd t block.coinbase = Q at hcol inQ
+  have nodesQ : ∀ A B : Node, (∀ x ∈ A.nodes, x ∈ Q) → (∀ x ∈ B.nodes, x ∈ Q) → ¬ Clash (A.nodes ++ B.nodes) :=
+    fun A B hA hB c => hcol (c.mono fun x hx => (List.mem_append.mp hx).elim (hA x) (hB x))
+  have kdist : ∀ a b : Address, a.toBytes ∈ Q → b.toBytes ∈ Q → a ≠ b → addrKey a ≠ addrKey b :=
+    fun a b ha hb hab he => (addrKey_inj he).elim hab fun c => hcol (c.mono fun x hx => by
+      simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx
+      rcases hx with rfl | rfl
+      · exact ha
+      · exact hb)
+  have qs : snd.toBytes ∈ Q := inQ _ (by simp)
+  have qt : t.toBytes ∈ Q := inQ _ (by simp)
+  have qc : block.coinbase.toBytes ∈ Q := inQ _ (by simp)
+  have hcodes : ∀ x ∈ codeBytes state, x ∈ Q := fun x hx => inQ x (by simp [hx])
+  have qT : ∀ x ∈ T.nodes, x ∈ Q := fun x hx => inQ x (by simp [hx])
+  have qP1 : ∀ x ∈ z.P1.nodes, x ∈ Q := fun x hx => inQ x (by simp [hx])
+  have qP1' : ∀ x ∈ z.P1'.nodes, x ∈ Q := fun x hx => inQ x (by simp [hx])
+  have qP2 : ∀ x ∈ z.P2.nodes, x ∈ Q := fun x hx => inQ x (by simp [hx])
+  have qP2' : ∀ x ∈ z.P2'.nodes, x ∈ Q := fun x hx => inQ x (by simp [hx])
+  have qP3 : ∀ x ∈ z.P3.nodes, x ∈ Q := fun x hx => inQ x (by simp [hx])
   have hts : t ≠ snd := fun h => ok.dst (by rw [hs, ht, h])
   have hsc : snd ≠ block.coinbase := fun h => ok.dsc (by rw [hs, hcb, h])
   have htc : t ≠ block.coinbase := fun h => ok.dtc (by rw [ht, hcb, h])
@@ -780,21 +826,24 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
   have hk0 : (kec []).length = 32 := kec_length _
   -- the three steps on the whole trie
   rcases step_root hT.1 (holds_vals hT) hroot (addrKey_shape snd).1 (addrKey_shape snd).2
-    (acctVal_small _ _ _ _ (by omega) (by omega) lss hk0) snd1 with hc | ⟨hTs, T1, c1, v1, r1, g1⟩
-  · exact absurd hc hcol
+    (acctVal_small _ _ _ _ (by omega) (by omega) lss hk0) snd1 with hc | ⟨hTs, T1, c1, v1, r1, g1, n1⟩
+  · exact absurd hc (nodesQ _ _ qP1 qT)
+  have q1 : ∀ x ∈ T1.nodes, x ∈ Q := fun x hx => (n1 x hx).elim (qP1' x) (qT x)
   -- the accounts before
-  have held : ∀ a : Address, ∀ v, T.get (addrKey a) = some (some v) → ¬ (state.get a).isEmpty ∧ AcctHeld (state.get a) v := by
-    intro a v hv
+  have held : ∀ a : Address, a.toBytes ∈ Q → ∀ v, T.get (addrKey a) = some (some v) →
+      ¬ (state.get a).isEmpty ∧ AcctHeld (state.get a) v := by
+    intro a ha v hv
     by_cases he : (state.get a).isEmpty
-    · rw [(holds_empty hT he).resolve_right fun c => hcol c.collision] at hv; cases hv
+    · rw [holds_empty_in hcol hT he ha fun b hb => inQ b (by simp [hb])] at hv; cases hv
     · obtain ⟨v', hv', hav⟩ := hT.2.2.1 a he
       rw [hv] at hv'; cases hv'
       exact ⟨he, hav⟩
   have hT1get : ∀ k, k.length = 64 → k ≠ addrKey snd → T1.get k = T.get k := fun k hk hne => by
     rw [g1 k hk, if_neg hne]
   -- the recipient: an account that exists gains the value, or a new one is inserted
-  obtain ⟨vT', T2, c2, v2, r2, g2, hvT', hcodeT, hafter⟩ : ∃ (vT' : Raw) (T2 : Node), CanonRoot 64 T2 ∧ Vals T2 ∧
+  obtain ⟨vT', T2, c2, v2, r2, g2, q2, hvT', hcodeT, hafter⟩ : ∃ (vT' : Raw) (T2 : Node), CanonRoot 64 T2 ∧ Vals T2 ∧
       rootOf T2 = z.R2 ∧ (∀ k, k.length = 64 → T2.get k = if k = addrKey t then some (some vT') else T1.get k) ∧
+      (∀ x ∈ T2.nodes, x ∈ Q) ∧
       vT'.length < 2 ^ 32 ∧ (state.get t).code.size = 0 ∧
       (∀ acc : Account, acc.nonce = (state.get t).nonce → acc.code = (state.get t).code →
         acc.balance = (state.get t).balance + tx.value.toU256 →
@@ -804,12 +853,13 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
     · obtain ⟨hfit, hstep⟩ := hrc
       rw [ht, keyOfNat_addr] at hstep
       rcases step_root c1 v1 r1 (addrKey_shape t).1 (addrKey_shape t).2
-        (acctVal_small _ _ _ _ snt hfit lst hk0) hstep with hc | ⟨hT1t, T2, c2, v2, r2, g2⟩
-      · exact absurd hc hcol
-      rw [hT1get _ (addrKey_shape t).1 (kdist _ _ hts)] at hT1t
-      obtain ⟨htE, htH⟩ := held t _ hT1t
+        (acctVal_small _ _ _ _ snt hfit lst hk0) hstep with hc | ⟨hT1t, T2, c2, v2, r2, g2, n2⟩
+      · exact absurd hc (nodesQ _ _ qP2 q1)
+      rw [hT1get _ (addrKey_shape t).1 (kdist _ _ qt qs hts)] at hT1t
+      obtain ⟨htE, htH⟩ := held t qt _ hT1t
       obtain ⟨htn, htb, hts', htc'⟩ := acctHeld_fields snt sbt lst hk0 htH
-      refine ⟨_, T2, c2, v2, r2, g2, acctVal_small _ _ _ _ snt hfit lst hk0, code_empty htc' hcol,
+      refine ⟨_, T2, c2, v2, r2, g2, fun x hx => (n2 x hx).elim (qP2' x) (q1 x),
+        acctVal_small _ _ _ _ snt hfit lst hk0, code_empty htc' (code_pair_in hcol state hcodes t),
         fun acc hn hc hb hst => ?_⟩
       have hbal : acc.balance.toNat = z.bt + Sym.pubNat pubIo 5 := by
         rw [hb, ← hval, ← htb]; exact U256.toNat_add_toU256_of_lt (by rw [htb]; exact hfit)
@@ -819,14 +869,15 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
       rw [ht, keyOfNat_addr] at hstep
       rcases ins_root c1 v1 r1 (addrKey_shape t).1 (addrKey_shape t).2
         (acctVal_small _ _ _ _ (by decide) (Sym.pubNat_lt _ _) (kec_length _) hk0) hstep with
-        hc | ⟨hT1t, T2, c2, v2, r2, g2⟩
-      · exact absurd hc hcol
-      rw [hT1get _ (addrKey_shape t).1 (kdist _ _ hts)] at hT1t
+        hc | ⟨hT1t, T2, c2, v2, r2, g2, n2⟩
+      · exact absurd hc (nodesQ _ _ qP2 q1)
+      rw [hT1get _ (addrKey_shape t).1 (kdist _ _ qt qs hts)] at hT1t
       have htE : (state.get t).isEmpty := Decidable.byContradiction fun hne => by
         obtain ⟨v, hv, _⟩ := hT.2.2.1 t hne
         rw [hv] at hT1t; cases hT1t
       have hSt := hT.2.1 t htE
-      refine ⟨_, T2, c2, v2, r2, g2, acctVal_small _ _ _ _ (by decide) (Sym.pubNat_lt _ _) (kec_length _) hk0,
+      refine ⟨_, T2, c2, v2, r2, g2, fun x hx => (n2 x hx).elim (qP2' x) (q1 x),
+        acctVal_small _ _ _ _ (by decide) (Sym.pubNat_lt _ _) (kec_length _) hk0,
         htE.1, fun acc hn hc hb hst => ?_⟩
       have hbal : acc.balance.toNat = Sym.pubNat pubIo 5 := by
         rw [hb, htE.2.2, hval]
@@ -838,19 +889,19 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
       rw [hn, htE.2.1, hbal, hc, code_toList_nil htE.1]
       rfl
   rcases step_root c2 v2 r2 (addrKey_shape block.coinbase).1 (addrKey_shape block.coinbase).2
-    (acctVal_small _ _ _ _ snc ok.cbFit lsc lcc) cb1 with hc | ⟨hT2c, T3, c3, _, r3, g3⟩
-  · exact absurd hc hcol
-  rw [g2 _ (addrKey_shape block.coinbase).1, if_neg (kdist _ _ (Ne.symm htc)),
-    hT1get _ (addrKey_shape _).1 (kdist _ _ hsc.symm)] at hT2c
-  obtain ⟨hsE, hsH⟩ := held snd _ hTs
+    (acctVal_small _ _ _ _ snc ok.cbFit lsc lcc) cb1 with hc | ⟨hT2c, T3, c3, _, r3, g3, _⟩
+  · exact absurd hc (nodesQ _ _ qP3 q2)
+  rw [g2 _ (addrKey_shape block.coinbase).1, if_neg (kdist _ _ qc qt (Ne.symm htc)),
+    hT1get _ (addrKey_shape _).1 (kdist _ _ qc qs hsc.symm)] at hT2c
+  obtain ⟨hsE, hsH⟩ := held snd qs _ hTs
   obtain ⟨hsn, hsb, hss, hsc'⟩ := acctHeld_fields (by omega) sbs lss hk0 hsH
-  obtain ⟨hcE, hcH⟩ := held block.coinbase _ hT2c
+  obtain ⟨hcE, hcH⟩ := held block.coinbase qc _ hT2c
   obtain ⟨hcn, hcbl, hcs, hcc⟩ := acctHeld_fields snc sbc lsc lcc hcH
   -- admission
   have hsg : block.rules.stateGas = none := TxEnvelope.stateGas_none block.fork hfork
   have hnmax : tx.nonce ≠ UInt64.max := fun h => ok.nonce (by rw [hN, h]; rfl)
   obtain ⟨a, hadm, haS, haP⟩ := hadmit (UInt64.toNat_inj.mp (by rw [hsn, hN]))
-    (by rw [hsb, ← hG, ← hval]; exact ok.cover) (code_empty hsc' hcol)
+    (by rw [hsb, ← hG, ← hval]; exact ok.cover) (code_empty hsc' (code_pair_in hcol state hcodes snd))
   have hgas := TxPlain.plain_gasUsed (index := index) hfork hto hdata hal hauth hadm
   have hpre : ¬ block.rules.isPrecompile t := fun h => by
     have := pre_small block.fork t h; have := ok.rcpBig; omega
@@ -896,14 +947,17 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
         rw [hcn', hcbal, hcc', hcc, hcn]
       by_cases hat : a = t
       · subst hat
-        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_pos rfl]
+        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ qt qc hac), if_pos rfl]
         exact ⟨_, rfl, htHeld⟩
       by_cases has : a = snd
       · subst has
-        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_neg (kdist _ _ hat), if_pos rfl]
+        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ qs qc hac), if_neg (kdist _ _ qs qt hat), if_pos rfl]
         refine ⟨_, rfl, z.ss, hstor' ▸ hss, ?_⟩
         rw [hnonce', hb', hcode', hsc', hsb, Nat.sub_zero, hval]
-      · rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_neg (kdist _ _ hat), if_neg (kdist _ _ has)]
+      · have haQ : a.toBytes ∈ Q := inQ _ (by
+          have := mem_addrBytes (show ¬ (state.get a).isEmpty from hoth a has hat hac ▸ hne); simp [this])
+        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ haQ qc hac), if_neg (kdist _ _ haQ qt hat),
+          if_neg (kdist _ _ haQ qs has)]
         rw [hoth a has hat hac] at hne ⊢
         exact hT.2.2.1 a hne
     · have hks : addrKey snd ≠ k := hnot snd hsnE
@@ -927,7 +981,9 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
 Jaune `State` held by a trie `T` whose root is the published root before, and every EIP-1559
 transaction to an address `t` with no call data and no access list whose fields, sender, block
 base fee and coinbase are the published words and whose signature recovers to the published
-sender: either two distinct byte strings have one Keccak-256 digest, or `Transaction.run`
+sender: the witness spells openings `z` (`PlainOk`), and either two of the byte strings the
+statement hashes have one Keccak-256 digest (`plainSeen`: the openings' nodes, `T`'s, the three
+addresses, the state's addresses and codes), or `Transaction.run`
 succeeds, uses the published gas (21,000), adds it to the block output's execution and cumulative
 gas, writes a receipt with status 1 and no logs, and a trie with the published root after holds
 the state after it (the only one: `StateHolds.holds_unique`).
@@ -953,12 +1009,13 @@ theorem plain_root (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
     (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
     (hG : Sym.pubNat pubIo 10 = tx.gasLimit)
     (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
-    Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+    ∃ z, PlainOk pubIo S.rcp.isNew z ∧ (Clash (plainSeen z T state snd t block.coinbase) ∨
+    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧
       out'.blockGasUsed = bout.blockGasUsed + Sym.pubNat pubIo 11 ∧
       out'.cumulativeGasUsed = bout.cumulativeGasUsed + Sym.pubNat pubIo 11 ∧
-      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1 := by
+      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1) := by
   obtain ⟨z, ok⟩ := plain_proved S hS hsat
   have hsg : block.rules.stateGas = none := TxEnvelope.stateGas_none block.fork hfork
   have hto : tx.type.to? = some t := by rw [htype]; rfl
@@ -983,7 +1040,7 @@ theorem plain_root (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
 /-- **A plain legacy transfer between two state roots, as Jaune runs it.** As `plain_root`, for a
 legacy transaction at `gasPrice` (published as both the fee cap and the priority fee, words 6
 and 7): the run succeeds with 21,000 gas and a trie with the published root after holds its
-result, or Keccak-256 has a collision. Who discharges `hcid`: the signature circuit, which
+result, or two of the byte strings in `plainSeen` collide. Who discharges `hcid`: the signature circuit, which
 reads the chain id from `v`; the rest as for `plain_root`. -/
 theorem plain_root_legacy (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (plainTxCircuit S).Sat pubIo w)
@@ -1001,12 +1058,13 @@ theorem plain_root_legacy (S : PlainShape) (hS : S.ok = true) {pubIo : List (Bit
     (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
     (hG : Sym.pubNat pubIo 10 = tx.gasLimit)
     (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
-    Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+    ∃ z, PlainOk pubIo S.rcp.isNew z ∧ (Clash (plainSeen z T state snd t block.coinbase) ∨
+    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧
       out'.blockGasUsed = bout.blockGasUsed + Sym.pubNat pubIo 11 ∧
       out'.cumulativeGasUsed = bout.cumulativeGasUsed + Sym.pubNat pubIo 11 ∧
-      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1 := by
+      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1) := by
   obtain ⟨z, ok⟩ := plain_proved S hS hsat
   have hsg : block.rules.stateGas = none := TxEnvelope.stateGas_none block.fork hfork
   have hto : tx.type.to? = some t := by rw [htype]; rfl

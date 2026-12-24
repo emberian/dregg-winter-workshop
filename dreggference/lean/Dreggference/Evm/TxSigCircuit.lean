@@ -529,7 +529,8 @@ with its signature hypothesis `hrec` replaced by the signature circuit and Dsig'
 published words: for every block on a fork without state gas, every `State` held by a trie with the
 published root before and every EIP-1559 transfer with no call data whose fields are the published
 words of the transfer circuit and whose signing payload, signature and sender are the signature
-circuit's: Keccak-256 has a collision, or `Transaction.run` succeeds with the published gas and
+circuit's: the transfer's witness spells openings `z`, and two of the byte strings in
+`plainSeen` have one Keccak-256 digest, or `Transaction.run` succeeds with the published gas and
 every trie holding the state after it has the published root after.
 
 Who discharges the hypotheses: as `plain_root` (the shape, the proof's verification, the block's
@@ -554,12 +555,13 @@ theorem plain_root_signed (P : PlainShape) (hP : P.ok = true) {pubIo : List (Bit
     (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
     (hGl : Sym.pubNat pubIo 10 = tx.gasLimit)
     (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
-    Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+    ∃ z, PlainOk pubIo P.rcp.isNew z ∧ (Clash (plainSeen z T state snd t block.coinbase) ∨
+    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧
       out'.blockGasUsed = bout.blockGasUsed + Sym.pubNat pubIo 11 ∧
       out'.cumulativeGasUsed = bout.cumulativeGasUsed + Sym.pubNat pubIo 11 ∧
-      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1 :=
+      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1) :=
   plain_root P hP hsat hfork htype hdata (recoverSender_signed hA len hsig hd hy hrec)
     hblock hs ht hcb hval hF hPr hB hN hGl T hT hroot
 

@@ -13,18 +13,20 @@ for any such step relation, what a receipt the cycle's receiver decides means fo
 names a body operation (`BodyOperation`: a transaction, a system call, the withdrawals, a request
 call), the unit Jaune's `Body.step` runs and `Body.runStreaming` folds over a block.
 
-* `Meaning N gas R`: the step relation `R` is an operation of Jaune. For every state root `s`
+* `Meaning N gas S R`: the step relation `R` is an operation of Jaune. For every state root `s`
   and `t` and published words `x` with `R s x t`, every block, every body prefix `p` whose state
-  a trie with root `s` holds (`StateHolds.Holds`), and every operation the words name given the
+  a trie `T` with root `s` holds (`StateHolds.Holds`), and every operation the words name given the
   gas the block has used (`N x block g op`, which for a transaction includes its signature and
   its gas limit against the block's): Jaune's `Body.step` on it succeeds, adds `gas x` to the
   block's execution gas and to the cumulative gas of the receipts, and a trie with root `t`
-  holds the state after; or Keccak-256 has a collision. `TxNames` is the naming of a
+  holds the state after; or two of the byte strings the step's statement hashes have one
+  Keccak-256 digest (`StepClash`: a list `S` admits for the step, `p` and `T`). `TxNames` is the naming of a
   transaction step: the transaction the words name, its signature recovering to the named
   sender, its gas limit within the block's gas left.
 * `run_chain`: a chain of such steps (`Executed`, as the cycle extracts it) is Jaune's fold of the
   operations the words name, `List.foldlM (Body.step block)`, from every prefix whose state is
-  held at the first root, to a state held at the last root.
+  held at the first root, to a state held at the last root; or a clash at one step, on the prefix
+  the fold reached before it and the trie holding that prefix's state (`ChainClash`).
 * `Listed cs ports`: the step relation of a registration whose Step programs are the circuits
   `cs`: a step is an application of one of them. `meaning_listed`: when every listed circuit's
   relation has the meaning, so has the list's. A one-element list is the registered relation
@@ -33,7 +35,8 @@ call), the unit Jaune's `Body.step` runs and `Body.runStreaming` folds over a bl
   under the cycle's one named premise `Residual`, is a history of `value count` steps from a
   first state root the registration admits to the receipt's state root, with the published
   words under the receipt's rolling digest, whose Jaune fold succeeds from every state held at
-  the first root and ends at a state held only at the receipt's root. `receipt_words`: the same
+  the first root and ends at a state held only at the receipt's root, or has a clash at one step
+  (`ChainClash`). `receipt_words`: the same
   for the words a receiver retains, or a clash of the rolling digest.
 
 The words name an operation; they do not contain it. A signature, a chain id and the bytes of a
@@ -77,16 +80,29 @@ def root (s : List Word) : Raw := pubBytes s 0
 name the operation `op` of `block`, run after the block has used `g` execution gas. -/
 abbrev Names := List Word → BlockContext → Nat → BodyOperation → Prop
 
+/-- What a step's statement hashes: `S s x t block p op T Q` when `Q` lists the byte strings that
+the statement of the step from root `s` to root `t` with published words `x` hashes, for the
+operation `op` on the body prefix `p`, whose state the trie `T` holds. -/
+abbrev Seen := List Word → List Word → List Word → BlockContext → Body.Prefix → BodyOperation → StateTrie.Node →
+  List Raw → Prop
+
+/-- Two of the byte strings a step's statement hashes (a list `S` admits) have one Keccak-256
+digest. -/
+abbrev StepClash (S : Seen) (s x t : List Word) (block : BlockContext) (p : Body.Prefix) (op : BodyOperation)
+    (T : StateTrie.Node) : Prop :=
+  ∃ Q, S s x t block p op T Q ∧ StateTrie.Clash Q
+
 /-- **A step relation that is an operation of Jaune.** Whenever `R s x t`: for every block, every
-body prefix `p` whose state a trie with root `s` holds and every operation the words `x` name
+body prefix `p` whose state a trie `T` with root `s` holds and every operation the words `x` name
 after the gas `p` has used, Jaune's `Body.step` on it succeeds, adds `gas x` to the block's
 execution gas and to the receipts' cumulative gas, and a trie with root `t` holds the state after
-(the only trie holding it: `roots_of_held`); or Keccak-256 has a collision. -/
-def Meaning (N : Names) (gas : List Word → Nat) (R : List Word → List Word → List Word → Prop) : Prop :=
+(the only trie holding it: `roots_of_held`); or two of the byte strings the step's statement hashes
+collide (`StepClash S`). -/
+def Meaning (N : Names) (gas : List Word → Nat) (S : Seen) (R : List Word → List Word → List Word → Prop) : Prop :=
   ∀ s x t, R s x t → ∀ (block : BlockContext) (p : Body.Prefix) (op : BodyOperation),
     N x block p.executionGasUsed op →
     ∀ T, Holds T p.state → rootOf T = root s →
-    Collision ∨ ∃ q, Body.step block p op = .ok q ∧
+    StepClash S s x t block p op T ∨ ∃ q, Body.step block p op = .ok q ∧
       q.executionGasUsed = p.executionGasUsed + gas x ∧
       q.cumulativeGasUsed = p.cumulativeGasUsed + gas x ∧
       ∃ U, Holds U q.state ∧ rootOf U = root t
@@ -98,8 +114,8 @@ def TxNames (Tx : List Word → BlockContext → Jaune.Transaction → Address �
   fun x block g op => ∃ tx index snd, op = .transaction tx index ∧ Tx x block tx snd ∧
     recoverSender block.chainId tx = .ok snd ∧ tx.gasLimit ≤ block.gasLimit - g
 
-theorem Meaning.mono {N : Names} {gas : List Word → Nat} {R Q : List Word → List Word → List Word → Prop}
-    (h : Meaning N gas R) (sub : ∀ s x t, Q s x t → R s x t) : Meaning N gas Q :=
+theorem Meaning.mono {N : Names} {gas : List Word → Nat} {S : Seen} {R Q : List Word → List Word → List Word → Prop}
+    (h : Meaning N gas S R) (sub : ∀ s x t, Q s x t → R s x t) : Meaning N gas S Q :=
   fun s x t q => h s x t (sub s x t q)
 
 /-- Jaune's step on a transaction is its `Transaction.run` followed by the prefix of the state
@@ -139,22 +155,35 @@ theorem chain_of_executed {R : List Word → List Word → List Word → Prop} {
   | nil => exact .nil
   | push _ r ih => simpa using ih.snoc r
 
+/-- **A clash at one step of a chain**, from the root `s`: at the body prefix Jaune's fold has
+reached before that step, from the trie holding that prefix's state, two of the byte strings the
+step's statement hashes have one Keccak-256 digest. -/
+inductive ChainClash (S : Seen) (block : BlockContext) : List Word → List Entry → List BodyOperation →
+    Body.Prefix → StateTrie.Node → Prop
+  | here {s : List Word} {e : Entry} {es : List Entry} {op : BodyOperation} {ops : List BodyOperation}
+      {p : Body.Prefix} {T : StateTrie.Node} :
+      StepClash S s e.pub e.after block p op T → ChainClash S block s (e :: es) (op :: ops) p T
+  | next {s : List Word} {e : Entry} {es : List Entry} {op : BodyOperation} {ops : List BodyOperation}
+      {p q : Body.Prefix} {T U : StateTrie.Node} :
+      Body.step block p op = .ok q → Holds U q.state → rootOf U = root e.after →
+      ChainClash S block e.after es ops q U → ChainClash S block s (e :: es) (op :: ops) p T
+
 /-- **A chain of steps is Jaune's fold of the named operations.** For a step relation with
-`Meaning N gas`, a chain from root `s` to root `t` whose entries name the operations `ops`: for
-every block and every prefix whose state a trie with root `s` holds, folding Jaune's `Body.step`
+`Meaning N gas S`, a chain from root `s` to root `t` whose entries name the operations `ops`: for
+every block and every prefix whose state a trie `T` with root `s` holds, folding Jaune's `Body.step`
 over `ops` succeeds, adds the stated gas to both counters, and a trie with root `t` holds the
-final state; or Keccak-256 has a collision.
+final state; or a clash at one step (`ChainClash`).
 
 Who discharges the hypotheses: `hR` is the circuit family's theorem (`TxPlainCycle.plain_meaning`
 for plain transfers); the chain is the cycle's extraction (`chain_of_executed` of `reaches_chain`);
 `hn` is the block statement: its operations decoded against the words (for transactions also
 the signatures and the header's gas limit); `hT`, `hroot` are the chain's state at the first root. -/
-theorem run_chain {N : Names} {gas : List Word → Nat} {R : List Word → List Word → List Word → Prop}
-    (hR : Meaning N gas R) (block : BlockContext) :
+theorem run_chain {N : Names} {gas : List Word → Nat} {S : Seen} {R : List Word → List Word → List Word → Prop}
+    (hR : Meaning N gas S R) (block : BlockContext) :
     ∀ {s t : List Word} {es : List Entry}, Chain R s es t →
     ∀ (p : Body.Prefix) (ops : List BodyOperation), Named N gas block p.executionGasUsed es ops →
     ∀ T, Holds T p.state → rootOf T = root s →
-    Collision ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
+    ChainClash S block s es ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
       q.executionGasUsed = p.executionGasUsed + gasOf gas es ∧
       q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas es ∧
       ∃ U, Holds U q.state ∧ rootOf U = root t
@@ -169,10 +198,10 @@ theorem run_chain {N : Names} {gas : List Word → Nat} {R : List Word → List 
       obtain ⟨hN, hrest⟩ := hn
       rcases hR _ _ _ r block p op hN T hT hroot with
         hcol | ⟨q, hq, hg, hcg, U, hU, hUr⟩
-      · exact .inl hcol
+      · exact .inl (.here hcol)
       rw [← hg] at hrest
       rcases run_chain hR block c q cs hrest U hU hUr with hcol | ⟨q', hq', hg', hcg', V, hV, hVr⟩
-      · exact .inl hcol
+      · exact .inl (.next hq hU hUr hcol)
       refine .inr ⟨q', ?_, ?_, ?_, V, hV, hVr⟩
       · rw [List.foldlM_cons, hq]
         exact hq'
@@ -200,8 +229,8 @@ theorem listed_one (c : WordCircuit) (ports : Ports) (s x t : List Word) :
   simp [Listed]
 
 /-- **Every listed program a transaction of Jaune: so is the list.** -/
-theorem meaning_listed {N : Names} {gas : List Word → Nat} {cs : List WordCircuit} {ports : Ports}
-    (h : ∀ c ∈ cs, Meaning N gas (Relation c ports)) : Meaning N gas (Listed cs ports) := by
+theorem meaning_listed {N : Names} {gas : List Word → Nat} {S : Seen} {cs : List WordCircuit} {ports : Ports}
+    (h : ∀ c ∈ cs, Meaning N gas S (Relation c ports)) : Meaning N gas S (Listed cs ports) := by
   intro s x t ⟨c, hc, hr⟩
   exact h c hc s x t hr
 
@@ -221,15 +250,15 @@ of `es`) whose rolling digest from the leaf digest of `s` is the receipt's diges
 block, every body prefix whose state a trie with root `s` holds, and every list of operations
 those words name in order, Jaune's fold of `Body.step` over them succeeds, adds the gas the words
 state to both counters, and the final state is held by a trie with the receipt's state root and
-by no trie with another root; or Keccak-256 has a collision.
+by no trie with another root; or a clash at one step (`ChainClash`).
 
 Who discharges the hypotheses: `hR` is the circuit family's theorem (for plain transfers
 `TxPlainCycle.plain_listed`); `res` is `CycleSound.Residual`, the cycle's one undischarged
 premise (as in `Weth9Cycle.transfers` and `CyclePayment.payments`); `ok` is the receiver's
 decision; `clean` excludes the failure event `adaptive` counts; the naming of the operations and
 the state at the first root are the block statement's and the chain's (`run_chain`). -/
-theorem receipt {N : Names} {gas : List Word → Nat} {R : List Word → List Word → List Word → Prop}
-    (hR : Meaning N gas R)
+theorem receipt {N : Names} {gas : List Word → Nat} {S : Seen} {R : List Word → List Word → List Word → Prop}
+    (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins) :
@@ -237,7 +266,7 @@ theorem receipt {N : Names} {gas : List Word → Nat} {R : List Word → List Wo
       ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
         Named N gas block p.executionGasUsed es.reverse ops →
         ∀ T, Holds T p.state → rootOf T = root s →
-        Collision ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
+        ChainClash S block s es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
           q.executionGasUsed = p.executionGasUsed + gasOf gas es ∧
           q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas es ∧
           (∃ U, Holds U q.state ∧ rootOf U = root f.state) ∧
@@ -253,14 +282,14 @@ theorem receipt {N : Names} {gas : List Word → Nat} {R : List Word → List Wo
 and the entries `want` (in the cycle's order, latest first) whose rolling digest is the
 receipt's: either the registration admits `s0` and for every block, prefix held at `s0` and
 operations the retained words name, Jaune's fold succeeds and ends at a state held at the
-receipt's root (or Keccak-256 has a collision); or the extracted history differs from the
+receipt's root (or a clash at one step, `ChainClash`); or the extracted history differs from the
 retained one and the rolling digest has a clash at one index, or two starts with one leaf
 digest (`CycleSound.checked_request`); or the failure event.
 
 Who discharges the hypotheses: as for `receipt`; `len` and `pinned` are the receiver's own
 recomputation of the digest from the words it holds. -/
-theorem receipt_words {N : Names} {gas : List Word → Nat} {R : List Word → List Word → List Word → Prop}
-    (hR : Meaning N gas R)
+theorem receipt_words {N : Names} {gas : List Word → Nat} {S : Seen} {R : List Word → List Word → List Word → Prop}
+    (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
     (s0 : List Word) (want : List Entry) (len : want.length = value count)
@@ -268,7 +297,7 @@ theorem receipt_words {N : Names} {gas : List Word → Nat} {R : List Word → L
     (e.start a s0 ∧ ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
         Named N gas block p.executionGasUsed want.reverse ops →
         ∀ T, Holds T p.state → rootOf T = root s0 →
-        Collision ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
+        ChainClash S block s0 want.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
           q.executionGasUsed = p.executionGasUsed + gasOf gas want ∧
           q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas want ∧
           ∀ U, Holds U q.state → rootOf U = root f.state) ∨
@@ -296,22 +325,22 @@ state root holds a chain of `Meant` steps: `run_chain` applies to it as to one r
 history, with no rolling digest over the whole run (each receipt binds its own words). -/
 
 /-- A step of some relation that is an operation of Jaune. -/
-def Meant (N : Names) (gas : List Word → Nat) (s x t : List Word) : Prop :=
-  ∃ R : List Word → List Word → List Word → Prop, Meaning N gas R ∧ R s x t
+def Meant (N : Names) (gas : List Word → Nat) (S : Seen) (s x t : List Word) : Prop :=
+  ∃ R : List Word → List Word → List Word → Prop, Meaning N gas S R ∧ R s x t
 
-theorem meant_meaning (N : Names) (gas : List Word → Nat) : Meaning N gas (Meant N gas) :=
+theorem meant_meaning (N : Names) (gas : List Word → Nat) (S : Seen) : Meaning N gas S (Meant N gas S) :=
   fun s x t ⟨_, hR, r⟩ => hR s x t r
 
 /-- **A decided one-step receipt is one step from a first root its registration admits.** The
 receipt's published words are the step's, and its digest is the step's from the leaf digest.
 Who discharges the hypotheses: as for `receipt`; `one` is the receiver's count. -/
-theorem receipt_one {N : Names} {gas : List Word → Nat} {R : List Word → List Word → List Word → Prop}
-    (hR : Meaning N gas R)
+theorem receipt_one {N : Names} {gas : List Word → Nat} {S : Seen} {R : List Word → List Word → List Word → Prop}
+    (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
     (one : value count = 1) :
-    ∃ s x, e.start a s ∧ Meant N gas s x f.state ∧ H (L s) x f.state = f.digest := by
+    ∃ s x, e.start a s ∧ Meant N gas S s x f.state ∧ H (L s) x f.state = f.digest := by
   obtain ⟨s, es, st, len, exec, roll⟩ := reaches_chain res ok clean
   rw [one] at len
   match es, exec, len, roll with

@@ -2331,6 +2331,183 @@ theorem refines_of_root {P T : Node} (hP : Wf true P) (hT : Wf false T) (hPs : P
 
 #assert_std_axioms refines_in refines_of_root
 
+/-! ### The nodes of a trie after a write on an opened path
+
+A write on an opened path changes the trie only along the path: every node of the trie after it is
+a node of the path after the write or a node of the trie before (`nodes_put`). A statement about a
+chain of writes therefore names the openings and the trie before it, not the tries in between. -/
+
+/-- `B` is `A` with each stub of `A` filled by a subtree whose nodes are among `U`. -/
+inductive Kept (U : List Raw) : Node → Node → Prop
+  | stub {r : Raw} {t : Node} : (∀ x ∈ t.nodes, x ∈ U) → Kept U (.stub r) t
+  | empty : Kept U .empty .empty
+  | leaf (p : List Nat) (v : Raw) : Kept U (.leaf p v) (.leaf p v)
+  | ext (p : List Nat) {c c' : Node} : Kept U c c' → Kept U (.ext p c) (.ext p c')
+  | branch {cs cs' : List Node} : cs.length = cs'.length →
+      (∀ i, Kept U (cs.getD i .empty) (cs'.getD i .empty)) → Kept U (.branch cs) (.branch cs')
+
+theorem mem_nodesKids {x : Raw} : ∀ {cs : List Node}, x ∈ Node.nodesKids cs →
+    ∃ i < cs.length, x ∈ (cs.getD i .empty).nodes
+  | [], h => by simp [Node.nodesKids] at h
+  | c :: cs, h => by
+    rw [Node.nodesKids, List.mem_append] at h
+    rcases h with h | h
+    · exact ⟨0, by simp, by simpa using h⟩
+    · obtain ⟨i, hi, hx⟩ := mem_nodesKids h
+      exact ⟨i + 1, by simp; omega, by simpa using hx⟩
+
+theorem mem_nodesKids_of {x : Raw} {cs : List Node} {i : Nat} (hi : i < cs.length)
+    (h : x ∈ (cs.getD i .empty).nodes) : x ∈ Node.nodesKids cs := by
+  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some] at h
+  exact nodes_kid (List.getElem_mem hi) x h
+
+theorem Kept.mono {U V : List Raw} (s : ∀ x ∈ U, x ∈ V) {A B : Node} (h : Kept U A B) : Kept V A B := by
+  induction h with
+  | stub hs => exact .stub fun x hx => s x (hs x hx)
+  | empty => exact .empty
+  | leaf p v => exact .leaf p v
+  | ext p _ ih => exact .ext p ih
+  | branch hl _ ih => exact .branch hl ih
+
+/-- **What a refined trie hashes beyond its opened path**: every node of `B` is a node of `A` or a
+node of a subtree that fills one of `A`'s stubs. -/
+theorem Kept.nodes {U : List Raw} {A B : Node} (h : Kept U A B) :
+    Refines A B → ∀ x ∈ B.nodes, x ∈ A.nodes ∨ x ∈ U := by
+  induction h with
+  | stub hs => exact fun _ x hx => .inr (hs x hx)
+  | empty => exact fun _ x hx => .inl hx
+  | leaf => exact fun _ x hx => .inl hx
+  | @ext p c c' _ ih =>
+    intro hr x hx
+    have he := (refines_enc hr).2 rfl
+    cases hr with
+    | ext _ hc =>
+      simp only [Node.nodes, List.mem_cons] at hx ⊢
+      rcases hx with rfl | hx
+      · exact .inl (.inl he.symm)
+      · exact (ih hc x hx).imp .inr id
+  | @branch cs cs' hl _ ih =>
+    intro hr x hx
+    have he := (refines_enc hr).2 rfl
+    cases hr with
+    | branch _ hcs =>
+      simp only [Node.nodes, List.mem_cons] at hx ⊢
+      rcases hx with rfl | hx
+      · exact .inl (.inl he.symm)
+      · obtain ⟨i, hi, hxi⟩ := mem_nodesKids hx
+        exact (ih i (hcs i) x hxi).imp (fun h => .inr (mem_nodesKids_of (by omega) h)) id
+
+/-- A refined trie fills its opening's stubs with its own subtrees. -/
+theorem Refines.kept {A B : Node} (h : Refines A B) : Kept B.nodes A B := by
+  induction h with
+  | stub => exact .stub fun x hx => hx
+  | empty => exact .empty
+  | leaf p v => exact .leaf p v
+  | ext p _ ih => exact .ext p (ih.mono fun x hx => by simp only [Node.nodes, List.mem_cons]; exact .inr hx)
+  | @branch cs cs' hl _ ih =>
+    refine .branch hl fun i => ?_
+    by_cases hi : i < cs'.length
+    · exact (ih i).mono fun x hx => by
+        simp only [Node.nodes, List.mem_cons]; exact .inr (mem_nodesKids_of hi hx)
+    · simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_none (show cs.length ≤ i by omega),
+        List.getElem?_eq_none (show cs'.length ≤ i by omega), Option.getD_none]
+      exact .empty
+
+theorem kept_getD {U : List Raw} {cs cs' : List Node} (hl : cs.length = cs'.length)
+    (h : ∀ i, Kept U (cs.getD i .empty) (cs'.getD i .empty)) {j : Nat} {c' t' : Node} (hc : Kept U c' t') :
+    ∀ i, Kept U ((cs.set j c').getD i .empty) ((cs'.set j t').getD i .empty) := by
+  intro i
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_set, ← hl]
+  by_cases hji : j = i
+  · subst hji
+    by_cases hj : j < cs.length
+    · simpa [hj] using hc
+    · have h1 : cs[j]? = none := List.getElem?_eq_none (by omega)
+      have h2 : cs'[j]? = none := List.getElem?_eq_none (by omega)
+      simp only [hj, h1, h2, if_false, ite_true, Option.getD_none]
+      exact .empty
+  · simpa [hji, List.getD_eq_getElem?_getD] using h i
+
+theorem kept_wrap {U : List Raw} {X X' : Node} (c : List Nat) (h : Kept U X X') : Kept U (wrap c X) (wrap c X') := by
+  unfold wrap; split
+  · exact h
+  · exact .ext c h
+
+theorem kept_branch2 {U : List Raw} {x x' y y' : Node} (a b : Nat) (hx : Kept U x x') (hy : Kept U y y') :
+    Kept U (branch2 a x b y) (branch2 a x' b y') := by
+  refine .branch (by simp) ?_
+  have h0 : ∀ i, Kept U (emptyKids.getD i .empty) (emptyKids.getD i .empty) := by
+    intro i; rw [List.getD_eq_getElem?_getD, emptyKids_getD]; exact .empty
+  exact kept_getD (by simp) (kept_getD rfl h0 hx) hy
+
+/-- A write keeps the subtrees that fill the opening's stubs. -/
+theorem Kept.put {U : List Raw} {P T : Node} (h : Kept U P T) :
+    ∀ (k : List Nat) (v : Raw) (P' T' : Node), P.put k v = some P' → T.put k v = some T' → Kept U P' T' := by
+  induction h with
+  | stub => intro k v P' T' hp; simp [Node.put] at hp
+  | empty =>
+    intro k v P' T' hp ht
+    simp [Node.put] at hp ht; subst hp ht
+    exact .leaf k v
+  | leaf p w =>
+    intro k v P' T' hp ht
+    rw [hp] at ht; cases ht
+    simp only [Node.put] at hp
+    split at hp
+    · cases hp; exact .leaf _ _
+    · split at hp
+      · cases hp; exact kept_wrap _ (kept_branch2 _ _ (.leaf _ _) (.leaf _ _))
+      · cases hp
+  | @ext p c c' hc ih =>
+    intro k v P' T' hp ht
+    simp only [Node.put] at hp ht
+    split at hp
+    · next K hs =>
+      simp only [hs] at ht
+      obtain ⟨c'', hc'', rfl⟩ := Option.map_eq_some_iff.mp hp
+      obtain ⟨t'', ht'', rfl⟩ := Option.map_eq_some_iff.mp ht
+      exact .ext p (ih K v c'' t'' hc'' ht'')
+    · next cc a p' b k' hs =>
+      simp only [hs] at ht
+      cases hp; cases ht
+      exact kept_wrap _ (kept_branch2 _ _ (kept_wrap _ hc) (.leaf _ _))
+    · cases hp
+  | @branch cs cs' hl hcs ih =>
+    intro k v P' T' hp ht
+    cases k with
+    | nil => simp [Node.put] at hp
+    | cons j r =>
+      simp only [Node.put] at hp ht
+      by_cases hj : j < cs.length
+      · rw [putKids_eq cs j r v hj] at hp
+        rw [putKids_eq cs' j r v (by omega)] at ht
+        obtain ⟨cs2, hcs2, rfl⟩ := Option.map_eq_some_iff.mp hp
+        obtain ⟨c'', hc'', rfl⟩ := Option.map_eq_some_iff.mp hcs2
+        obtain ⟨ts2, hts2, rfl⟩ := Option.map_eq_some_iff.mp ht
+        obtain ⟨t'', ht'', rfl⟩ := Option.map_eq_some_iff.mp hts2
+        exact .branch (by simp [hl]) (kept_getD hl hcs (ih j r v c'' t'' hc'' ht''))
+      · exfalso
+        have : Node.putKids cs j r v = none := by
+          clear hp ht ih hcs hl
+          induction cs generalizing j with
+          | nil => simp [Node.putKids]
+          | cons c cs ihc =>
+            cases j with
+            | zero => simp at hj
+            | succ j => simp [Node.putKids, ihc j (by simpa using hj)]
+        rw [this] at hp; cases hp
+
+/-- **A write on an opened path changes the trie only along the path.** When `P` refines `T`,
+every node of the trie after writing `v` at `k` is a node of the path after the write or a node of
+`T`. -/
+theorem nodes_put {P T P' T' : Node} (h : Refines P T) {k : List Nat} {v : Raw} (hp : P.put k v = some P')
+    (ht : T.put k v = some T') : ∀ x ∈ T'.nodes, x ∈ P'.nodes ∨ x ∈ T.nodes := by
+  obtain ⟨T'', ht'', hr⟩ := refines_put h k v P' hp
+  rw [ht] at ht''; cases ht''
+  exact (h.kept.put k v P' T' hp ht).nodes hr
+
+#assert_std_axioms Kept.nodes Refines.kept Kept.put nodes_put
+
 
 /-- Every value the trie holds is shorter than `2 ^ 32` bytes. A storage value is the RLP
 string of at most 32 bytes; an account is four short fields. -/

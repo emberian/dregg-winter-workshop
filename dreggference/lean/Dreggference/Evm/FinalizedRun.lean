@@ -74,7 +74,7 @@ theorem finalized_run {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest
     {N : Names} {gas : List PanZk.Zkvm.CycleCounter.Word → Nat}
     {R : List PanZk.Zkvm.CycleCounter.Word → List PanZk.Zkvm.CycleCounter.Word →
       List PanZk.Zkvm.CycleCounter.Word → Prop}
-    (hR : Meaning N gas R)
+    {S : Seen} (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
@@ -90,7 +90,7 @@ theorem finalized_run {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest
         ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
           Named N gas block p.executionGasUsed es.reverse ops →
           ∀ T, Holds T p.state → rootOf T = h.execution.stateRoot.toList →
-          Collision ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
+          ChainClash S block s0 es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
             q.executionGasUsed = p.executionGasUsed + gasOf gas es ∧
             q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas es ∧
             ∀ U, Holds U q.state → rootOf U = root f.state := by
