@@ -272,16 +272,19 @@ def guard():
 
 
 def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, weight=None):
-    """step_once, again for as long as the guard ended it for other tenants of forge."""
+    """step_once, again for as long as the guard ended it for other tenants of forge: each time with half the jobs, down to two, and once
+    3 GB more are available than it began with, so that a large crate is not begun and lost over and over."""
+    more = 0
     while True:
         unit = f"dwwinteg-{os.getpid()}-{next(UNITS)}.scope"
-        res = step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit)
+        res = step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit, more)
         if unit not in GAVE_WAY:
             return res
         GAVE_WAY.discard(unit)
+        jobs, more = max(2, jobs // 2), 3
 
 
-def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit):
+def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, unit, more):
     """Run a bash command under swarm-build (in a reserved build slot when one is named, at
     another CPU weight than a lane's 50 when one is given). Returns (rc, seconds, peak MiB, killed at its cap)."""
     floor = BUILD_FLOOR_GB if name == "build" else FLOOR_GB
@@ -298,7 +301,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
     # forge has 30 GB, of which a RAM disk and three build slots of other lanes may take all: on 2026-12-24 at 00:10 it stood still, and the
     # services on it, with this loop's 20. Nothing starts there without FORGE_LEAVE_GB beside what it may take itself, of which at most 3 are
     # asked for: guard() holds the rest of it down while it runs.
-    want = FORGE_LEAVE_GB + min(3, int(mem.rstrip("G")))
+    want = FORGE_LEAVE_GB + min(3, int(mem.rstrip("G"))) + more
     while FORGE and available_gb() < want:
         doing(who, f"waiting: {available_gb()} GB of memory available on the machine, {want} wanted")
         time.sleep(10)
