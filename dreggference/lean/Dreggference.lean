@@ -11,6 +11,7 @@ import Dreggference.AvailabilityAndIcGames
 import Dreggference.CourtNoFramingReduction
 import Dreggference.ZivCanonicalMatmul
 import Dreggference.InterchainConservation
+import Dreggference.InterchainRefund
 import Dreggference.MerkleOpening
 import Dreggference.ObliviousNaming
 import Dreggference.ObliviousNamingCheck
@@ -78,6 +79,8 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   and Ziv safety-margin determinacy (`ziv_fast_matches_exact_rn`, cross-hardware bit-determinism,
   `arXiv:2611.29188` Lemma 1 binade-boundary half-width asymmetry `u/4` vs `u/2`, and negative
   knife-edge LSB-flipping teeth justifying exact fallback on `dist ≤ err_bound`).
+- `Dreggference.InterchainRefund`: when a refund on one chain cannot meet a fill on the other, over every
+  schedule, with the relay's delay and the clocks' distance as parameters, and the schedule that loses past them.
 - `Dreggference.InterchainConservation`: `C`-chain shielded pool + cross-chain `CoReceipt` +
   Layerless `Spine` state machine proving global multichain value conservation
   (`multichain_value_conserved`), universal mutual exclusion of pre-expiry target fill vs

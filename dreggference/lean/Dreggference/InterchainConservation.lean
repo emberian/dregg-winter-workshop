@@ -5,10 +5,10 @@ import Dsig.Tactics.StdAxioms
 /-!
 # Interchain / Multichain `DreggFi` Value Conservation & Non-Double-Settlement Invariants
 
-Mechanizes the `C`-chain (`chainId : Nat`) shielded pool (`Evm/DreggFiVault.lean` / Solana `DRGPOOL5`),
-cross-chain `CoReceipt` intent escrow, and Layerless `Spine` settlement state machine
-(`Evm/DreggFiVaultCrossChain.lean`, `Evm/DreggFiSpineBridge.lean` and
-`dreggference/crates/dreggference-wire/src/interchain.rs`).
+A model of the `C`-chain (`chainId : Nat`) shielded pool, the cross-chain `CoReceipt` intent escrow and the
+Layerless `Spine` settlement, after `Evm/DreggFiVault.lean`, `Evm/DreggFiVaultCrossChain.lean`,
+`Evm/DreggFiSpineBridge.lean` and `dreggference/crates/dreggference-wire/src/interchain.rs`. No theorem ties
+it to the bytes of those contracts or to that Rust.
 
 ## Main Kernel-Checked Theorems
 1. **`multichain_value_conserved`**: Across any finite set of distinct chains `chains : List Nat`
@@ -21,7 +21,10 @@ cross-chain `CoReceipt` intent escrow, and Layerless `Spine` settlement state ma
    - the Layerless Spine preserves `spineOutboxLiability asset ≤ spineTreasury asset`;
    - global value across all `C` chains plus the Layerless Spine is strictly conserved:
      `totalChainReserves + spineTreasury + totalWithdrawn = totalDeposited`.
-2. **`tooth_cannot_both_fill_target_and_refund_origin`**: Across every reachable trace, no intent
+2. **`tooth_cannot_both_fill_target_and_refund_origin`**: of a machine whose origin refund
+   (`reclaimExpiredOrigin`) *reads the target chain's fills at the same instant*, which no chain can.
+   What a refund that sees its own chain alone needs of the relay and the clocks, and that it is
+   enough and no less is, are in `InterchainRefund`. Across every reachable trace here, no intent
    can simultaneously have a valid pre-expiry target-chain fill and an origin-chain maker refund;
    once filled before expiry on `targetChain`, post-expiry `reclaimExpiredOrigin` is permanently
    rejected, and once refunded on `originChain`, neither target fill (even though target chain
@@ -1081,7 +1084,8 @@ theorem multichain_value_conserved
   exact ⟨fun c hc => hInv.chainBacking c hc asset, hInv.spineBacking asset, hInv.globalConserved asset⟩
 
 /-- **`tooth_cannot_both_fill_target_and_refund_origin`**:
-Mutual exclusion of Cross-Chain Target Fill vs Origin Refund across EVERY reachable trace:
+Mutual exclusion of Cross-Chain Target Fill vs Origin Refund across EVERY reachable trace of this machine, whose refund
+is guarded by the target chain's fills themselves (`InterchainRefund.refund_meets_no_fill` has no such guard):
 1. No reachable state ever contains an escrow `e` with `e.status = .refundedToMaker` AND a target
    fill (or finalized Spine fill) `r` with `r.intentId = e.intentId`.
 2. In any reachable state where a valid pre-expiry target fill `r` exists for `id`, attempting
@@ -1400,9 +1404,10 @@ theorem tooth_naive_1phase_refund_races_inflight_target_fill :
   dsimp only
   refine ⟨_, _, rfl, rfl, rfl, rfl⟩
 
-/-- **2-Phase Refund Challenge Safety Theorem (`async_2phase_refund_challenge_blocks_inflight_race`):**
-For ANY independent-chain state `st0` where an escrow is `.open` and no fill is finalized on origin
-yet:
+/-- **One schedule of the 2-phase refund (`async_2phase_refund_challenge_blocks_inflight_race`):** the fill comes, the refund is requested, the fill is
+relayed inside the window and settled. `InterchainRefund.refund_meets_no_fill` is of every schedule, and says what the relay owes;
+`InterchainRefund.a_late_relay_loses` is the schedule in which it comes too late. For any independent-chain state `st0` where an escrow is `.open` and
+no fill is finalized on origin yet:
 1. Direct 1-phase finalization is unconditionally refused (`asyncFinalizeOriginRefund st0 = none`);
 2. After a pre-expiry target fill (`targetClock ≤ expiry`) and Phase-1 `requestOriginRefund`
    (at `originClock > expiry + gracePeriod`), early finalization during the challenge window

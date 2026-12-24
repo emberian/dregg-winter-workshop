@@ -157,7 +157,7 @@ To run the present order, `an_order_is_filled_once_or_expires` in `solana_square
 
 == What a challenge window buys <ch10-challenge>
 
-The strict forward policy and the recorded reverse expiry both demand destination evidence. The alternative Solana `Challenge` reservation lets the maker act on origin time alone. This shifts the cost of unavailable evidence to the solver. The asynchronous model in `InterchainConservation.lean` shows where timing enters.
+The strict forward policy and the recorded reverse expiry both demand destination evidence. The alternative Solana `Challenge` reservation lets the maker act on origin time alone. This shifts the cost of unavailable evidence to the solver. `InterchainRefund.lean` has the condition: with a grace period and a challenge window, no schedule refunds the maker of a filled order if the distance of the clocks and the relay's delay together are at most their sum plus one second (`refund_meets_no_fill`), and one second more loses the solver's money in some schedule (`a_late_relay_loses`).
 
 Take expiry 1000 and grace 600. A solver fills at destination time 900. At origin time 1601 the relay has yet to arrive. A one-step timer refund pays the maker even though the solver has delivered. Split that action in two (@fig-ch10-refund-sm). A request at 1601 with a challenge window of 600 leaves the principal untouched through 2201. A finalized timely fill can preempt the request. In the absence of a finalized fill, finalization first becomes possible at 2202.
 
