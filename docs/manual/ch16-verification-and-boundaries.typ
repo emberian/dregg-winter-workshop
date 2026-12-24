@@ -241,7 +241,7 @@ The middle column names selected declarations and the conclusions to look for. E
     [`rankedTable_sound` lifts local validity through ranked dependencies. `zkHolSemVm_exports_sound` derives a checked export relative to the DAG's axioms.],
     [Change an allowed axiom or the goal. Does the receiver still check the intended theory and sequent?],
     [*7* · `panzk`\ `AgileVerifier*`],
-    [`genealogy_chain_sound` leads the state behind an account's last root back to its first by steps within the floor, or names a bad challenge or a second preimage. `agile_admits_below_three` turns a kernel proof into the Lean statement.],
+    [`genealogy_chain_sound` leads the state behind an account's last root back to its first by steps within the floor, or names a bad challenge or a second preimage. `agile_admits_consistent_below_three` turns a kernel proof into the Lean statement.],
     [Which labels does the identity permit? Each is an assumption about an outside verifier.],
     [*8* · `panzk`\ `SolanaSquaredBook`],
     [`settles` makes an accepted run of the batch program a run of the ledger's rules. `windout_solvent` gives a frozen vault everybody's lamports.],

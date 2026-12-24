@@ -33,7 +33,7 @@ Related statements:
 * `Migrates` is about a change of layout: the new root opens to a state that reads the same at every port.
 * `genealogy_chain_sound` is about any number of replacements. The state that opens the last root was reached from the first by steps within the floor, or a bad challenge or a second preimage is named at the step that used it.
 
-**What is proved about the proof.** A derivation in the exported environment that types only `Prop`, `Type` and `Type 1` makes the Lean statement true (`agile_admits_below_three`). It rests on a set model of those three universes and on no hypothesis.
+**What is proved about the proof.** A derivation in the exported environment that types only `Prop`, `Type` and `Type 1` makes the Lean statement true (`agile_admits_consistent_below_three`). It rests on a set model of those three universes and on no hypothesis.
 
 ## Floors for a treasury
 

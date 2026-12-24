@@ -449,7 +449,7 @@ Replace the verifier a hundred times. `genealogy_chain_sound` says that the stat
 
 === What the kernel proof is worth
 
-A certificate says that a derivation exists. Does the statement hold? For the environment in which these statements are exported there is an answer without a hypothesis. A set model of three universes gives every constant a value, and there a derivation of `AdmitsVerifier` that types only `Prop`, `Type` and `Type 1` makes Lean's own `AdmitsVerifier` true (`agile_admits_below_three`). The checker refuses a derivation that types a higher sort.
+A certificate says that a derivation exists. Does the statement hold? For the environment in which these statements are exported there is an answer without a hypothesis. A set model of three universes gives every constant a value, and there a derivation of `AdmitsVerifier` that types only `Prop`, `Type` and `Type 1` makes Lean's own `AdmitsVerifier` true (`agile_admits_consistent_below_three`). The checker refuses a derivation that types a higher sort.
 
 The kernel does not prove its own consistency by this, and nothing needs it to. A receiver trusts one fixed kernel for good. A larger circuit is one more arithmetical statement, and no stronger kernel is wanted for it (`NextSizeUpgrade`).
 
