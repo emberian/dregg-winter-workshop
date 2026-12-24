@@ -1162,13 +1162,44 @@ fn timed<R>(what: &str, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The light client passes on what the explorer says: every batch that settled with its transaction on L1, and an account by its history.
+fn an_explorer_finds_all_of_it(n: &Net, who: &SigningKey) {
+    let look = |path: &str| ask("GET", &format!("{}/explore{path}", n.gateway), None);
+    let end = Instant::now() + Duration::from_secs(60);
+    let home = loop {
+        let v = look("").unwrap();
+        if v["behind"] == false && num(&v["settled"]) > 0 && v["settled"] == n.see().seq {
+            break v;
+        }
+        assert!(Instant::now() < end, "the explorer is behind: {v}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let newest = home["newest"].as_array().unwrap();
+    assert_eq!(home["batches"], json!(num(&newest[0]["seq"]) + 1));
+    for b in newest.iter().filter(|b| num(&b["seq"]) < num(&home["settled"])) {
+        assert_eq!((&b["settled"]["seq"], &b["settled"]["by"]), (&b["seq"], &json!("word")), "{b}");
+    }
+    let hers = look(&format!("/account/{}", hex_of(&account_of(who)))).unwrap();
+    let last = &hers["history"][0];
+    assert!(num(&hers["times"]) > 1 && last["step"]["items"].to_string().contains(&hex_of(&account_of(who))), "{hers}");
+    let batch = look(&format!("/batch/{}", last["seq"])).unwrap();
+    assert!(batch["solana"].as_array().unwrap().len() == 1 || last["settled"] == false, "{batch}");
+    // What went in names the batch that took it, and a search for its transaction finds that batch.
+    let moves = look("/moves").unwrap();
+    let paid_in = moves["moves"].as_array().unwrap().iter().find(|m| m["is"] == "in" && m["batch"].is_u64()).expect("a deposit").clone();
+    let found = look(&format!("/find/{}", paid_in["signature"].as_str().unwrap())).unwrap();
+    assert_eq!((&found["found"]["is"], &found["found"]["seq"]), (&json!("solana"), &paid_in["batch"]));
+    assert_eq!(look("/vault").unwrap()["next_batch"], n.see().seq);
+    assert!(look("/batch/999999").unwrap_err().contains("no batch"));
+}
+
 #[test]
 fn nine_processes_run_the_whole_ledger() {
     let t = Instant::now();
     let n = Net::up(L1ExecutionKind::CommitteeFastPath);
-    println!("ten processes answer after {:.2?}", t.elapsed());
+    println!("eleven processes answer after {:.2?}", t.elapsed());
     let pids: std::collections::BTreeSet<i32> = n.of.processes.iter().map(|p| n.of.pid(&p.name).unwrap()).collect();
-    assert_eq!((n.of.processes.len(), pids.len()), (10, 10));
+    assert_eq!((n.of.processes.len(), pids.len()), (11, 11));
     // Each member has its own key and log.
     let logs: std::collections::BTreeSet<PathBuf> = (0..4).map(|i| RoleConfig::load(n.of.dir.join(format!("committee-{i}.toml"))).unwrap().wal_dir).collect();
     let secrets: std::collections::BTreeSet<_> = (0..4).map(|i| load_secret_32(n.of.dir.join(format!("keys/committee-{i}.master.key"))).unwrap()).collect();
@@ -1181,6 +1212,7 @@ fn nine_processes_run_the_whole_ledger() {
     timed("a private child", || a_private_child_settles(&n, &alice));
     let (treasury, candidates) = timed("a treasury", || a_treasury_upgrades_itself(&n));
     timed("an equivocation", || two_promises_cost_the_bond(&n));
+    timed("the explorer", || an_explorer_finds_all_of_it(&n, &alice));
     timed("a corrupt operator", || members_sign_only_what_they_locked(&n, &events, &treasury, &candidates));
 }
 

@@ -13,6 +13,7 @@ use panzk_zkvm::solana_squared::step::{self, Auth, Batch, Ledger, Moves, StepLeg
 use super::*;
 use crate::cli::{KeygenOptions, bootstrap_l1, generate_cluster_configs};
 use crate::config::load_ed25519_signing_key;
+use crate::explorer::solana::{Act, By, News, Part, Reader};
 
 const DENIED: &str = "MissingRequiredSignature";
 const STATE: &str = "InvalidAccountData";
@@ -193,6 +194,37 @@ fn a_committee_vault_over_http() {
     let s = l.observe_vault().unwrap();
     assert_eq!((s.convicted, s.bonded, s.staked, s.finder_dregg, s.dregg_supply), (true, 0, 0, bond / 10, 5 * bond - (bond - bond / 10)));
     assert!(l.execute_action(&slash).is_err());
+
+    // All of it can be read again from the transactions alone, by whoever has the vault's address: in order, once, and from any point on.
+    let read = |known: &[News]| {
+        let mut r = Reader::new(HttpRpc::new(&server.url), l.program_id, vault);
+        known.iter().for_each(|n| r.knows(n));
+        let mut all = Vec::new();
+        r.news(&mut |n| {
+            all.push(n);
+            Ok(())
+        })
+        .unwrap();
+        all
+    };
+    let all = read(&[]);
+    let acts = |all: &[News]| all.iter().filter_map(|n| if let News::Vault(t) = n { Some(t.acts.clone()) } else { None }).flatten().filter(|a| !matches!(a, Act::Other { .. })).collect::<Vec<_>>();
+    let text = |k: &Address| bs58::encode(k).into_string();
+    let said = acts(&all);
+    let entry = |index, to: &Address, lamports: &str, back: &Address| Act::Deposit { index, to: hex::encode(to), lamports: lamports.into(), back: text(back) };
+    assert_eq!(said.iter().filter(|a| matches!(a, Act::Opened)).count(), 1);
+    let flows: Vec<&Act> = said.iter().filter(|a| matches!(a, Act::Deposit { .. } | Act::Settled { .. } | Act::Paid { .. } | Act::HandedOver { .. })).collect();
+    let pays = |exit, to: &Address, lamports: &str| Act::Paid { seq: 0, exit, to: text(to), lamports: lamports.into() };
+    let members = n.manifest.members.iter().map(|m| m.ed25519_pubkey_hex.clone()).collect();
+    let first = [entry(0, &A, "5000000", &payer), entry(1, &B, "3000000", &[7; 32]), Act::Settled { seq: 0 }, pays(0, &exits[0].recipient, "100"), pays(2, &payer, "1000000"), pays(1, &exits[1].recipient, "2000000"),
+        Act::HandedOver { epoch: 1, members, quorum: heir.quorum, fault_bound: heir.fault_bound }];
+    assert_eq!(flows[..first.len()], first.iter().collect::<Vec<_>>());
+    let Some(News::Settlement(s, rows)) = all.iter().find(|n| matches!(n, News::Settlement(s, _) if s.seq == 0)) else { panic!("no settlement") };
+    assert_eq!((s.by, s.work.as_ref(), s.transactions, rows.len(), &s.header_hex), (By::Word, None, 1, 1, &hex::encode(h.to_bytes())));
+    assert!(s.units > 0 && rows[0].part == Part::Settle);
+    for at in [0, all.len() / 2, all.len()] {
+        assert_eq!(acts(&read(&all[..at])), acts(&all[at..]), "read on from {at}");
+    }
 }
 
 /// The operator says nothing for ten times as long as a batch is waited for: another prover settles its batch, and it has its stake. It takes it out, and
@@ -537,6 +569,23 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     let l = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(payer)), Some(Arc::new(operator))).unwrap();
     let units = l.execute_action(&by_proof(&h, &proof_words)).unwrap();
     println!("a batch settled by its proof of {} bytes: {units} units", 8 * proof_words.len());
+    // Of the settlement L1 itself says how long the proof was, by which key, and in how many transactions it was checked.
+    {
+        let server = LiteSvmRpcServer::spawn(&l, "127.0.0.1:0").unwrap();
+        let (mut r, mut all) = (Reader::new(HttpRpc::new(&server.url), l.program_id, l.vault_address), vec![]);
+        r.news(&mut |n| {
+            all.extend(if let News::Settlement(s, rows) = n { Some((s, rows)) } else { None });
+            Ok(())
+        })
+        .unwrap();
+        let [(s, rows)] = &all[..] else { panic!("one batch settled") };
+        assert_eq!((s.by, s.seq, s.proof_bytes as usize), (By::Proof, h.seq, 8 * (proof_words.len() - machine::written_from(&vk_words))));
+        assert_eq!(s.key_digest, Some(hex::encode(sealed_key_digest(&vk_words))));
+        let parts = |p| rows.iter().filter(|r| r.part == p && !r.failed).count();
+        assert_eq!((parts(Part::Settle), s.transactions as usize), (1, rows.len()));
+        assert!(parts(Part::Open) >= 1 && parts(Part::Write) > 1 && parts(Part::Check) > 1);
+        assert!(s.units >= units, "with the attempts that were refused");
+    }
     assert_eq!(l.observe_vault().unwrap().state, after.commitment());
     everybody_leaves(&n, &l, &|n| l.warp_slots(n).unwrap(), &after, &keys, &h, &exits);
 

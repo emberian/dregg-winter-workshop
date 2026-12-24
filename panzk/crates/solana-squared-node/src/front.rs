@@ -52,6 +52,9 @@ pub struct FrontConfig {
     /// Who makes the calls of Solana's RPC for wallets, where it is not the faucet: a node with a pool has a faucet of its own.
     #[serde(default)]
     pub solana: Option<String>,
+    /// Who keeps the index of the explorer ([`crate::explorer`]), where the node does not pass `/explore` on to it itself.
+    #[serde(default)]
+    pub explorer: Option<String>,
     /// Proxies whose word on who asks is taken.
     #[serde(default)]
     pub behind: Vec<IpAddr>,
@@ -74,6 +77,9 @@ pub struct Also {
     /// Who makes the calls of Solana's RPC for wallets, where it is not the faucet: a node with a pool has a faucet of its own.
     #[serde(default)]
     pub solana: Option<String>,
+    /// Who keeps the index of the explorer ([`crate::explorer`]), where the node does not pass `/explore` on to it itself.
+    #[serde(default)]
+    pub explorer: Option<String>,
     #[serde(default)]
     pub limits: Limits,
 }
@@ -144,6 +150,7 @@ fn looks(path: &str) -> bool {
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
     matches!(path, "/layers" | "/network" | "/state" | "/markets" | "/agents" | "/status" | "/next" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
+        || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
         || tail("/light/account/").or_else(|| tail("/light/agent/")).is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/names/letters/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
@@ -338,6 +345,7 @@ struct Front {
     node: String,
     faucet: Option<String>,
     solana: Option<String>,
+    explorer: Option<String>,
     behind: Vec<IpAddr>,
     limits: Limits,
     http: reqwest::Client,
@@ -384,6 +392,7 @@ impl Front {
             "/faucet" => self.faucet.as_ref(),
             p if p.starts_with("/pay/") => self.faucet.as_ref(),
             "/solana" => self.solana.as_ref().or(self.faucet.as_ref()),
+            p if p.starts_with("/explore") => self.explorer.as_ref(),
             _ => None,
         }
         .unwrap_or(&self.node)
@@ -625,11 +634,11 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         let u = u.trim_end_matches('/').to_string();
         if u.starts_with("http://") { Ok(u) } else { Err(format!("{u}: a node on this machine or its private network, as http://<host>:<port>")) }
     };
-    let mut also = vec![Also { at: String::new(), node: c.node, faucet: c.faucet, solana: c.solana, limits: c.limits }];
+    let mut also = vec![Also { at: String::new(), node: c.node, faucet: c.faucet, solana: c.solana, explorer: c.explorer, limits: c.limits }];
     also.extend(c.also);
     for (n, a) in also.iter_mut().enumerate() {
         a.node = plain(&a.node)?;
-        for u in a.faucet.iter_mut().chain(&mut a.solana) {
+        for u in a.faucet.iter_mut().chain(&mut a.solana).chain(&mut a.explorer) {
             *u = plain(u)?;
         }
         let name = a.at.strip_prefix('/').unwrap_or("");
@@ -640,7 +649,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     if also.iter().enumerate().any(|(n, a)| also[..n].iter().any(|b| b.at == a.at)) {
         return Err("two networks at one place".into());
     }
-    let ports = also.iter().flat_map(|a| std::iter::once(&a.node).chain(&a.faucet).chain(&a.solana)).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
+    let ports = also.iter().flat_map(|a| std::iter::once(&a.node).chain(&a.faucet).chain(&a.solana).chain(&a.explorer)).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
     // It stays up for as long as this runs.
     let (_running, stop) = watch::channel(false);
     let files = site(&c.web_root)?;
@@ -654,6 +663,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
             node: a.node,
             faucet: a.faucet,
             solana: a.solana,
+            explorer: a.explorer,
             behind: c.behind.clone(),
             limits: a.limits,
             http: http.clone(),
@@ -692,6 +702,12 @@ mod tests {
             assert!(looks(p), "{p}");
         }
         for p in ["/child/", "/child/00", "/layers/", "/layers/trips/", "/layers/trips/zz", "/peer", "/rpc", "/names/", "/names/key", "/names/letters/x", "/studio/", "/studio/proof/", "/studio/proof/../names", "/metrics", "/ready", "/v1/prover/lease", "/ticket-keys", "/", "", "/network/", "//network", "/light/batch/", "/light/batch/-1", "/light/batch/1/../2", "/light/account/zz", &format!("/light/account/{k}/x")] {
+            assert!(!looks(p), "{p}");
+        }
+        for p in ["/explore", "/explore/vault", "/explore/moves", "/explore/moves/12", "/explore/batches/9", "/explore/batch/0", &format!("/explore/account/{k}"), "/explore/find/39nDt8LX"] {
+            assert!(looks(p), "{p}");
+        }
+        for p in ["/explorer", "/explore/", "/explore/batch/", "/explore/batch/x", "/explore/account/zz", "/explore/find/", "/explore/find/a/b", "/explore/find/..", &format!("/explore/find/{}", "a".repeat(101))] {
             assert!(!looks(p), "{p}");
         }
         assert!(looks("/markets") && !looks("/markets/quote") && acts("/market", b"{}").is_ok());

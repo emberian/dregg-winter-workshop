@@ -163,6 +163,9 @@ pub struct NetworkManifest {
     /// Where a process that shows what goes on between layers listens ([`crate::layers`]), if there is one. The light client passes `/layers` on to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers_url: Option<String>,
+    /// Where the process with the index of an explorer listens ([`crate::explorer`]), if there is one. The light client passes `/explore` on to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explorer_url: Option<String>,
     /// Where watchtowers take gossiped promises. They need no address here to watch L1.
     #[serde(default)]
     pub watchtower_urls: Vec<String>,

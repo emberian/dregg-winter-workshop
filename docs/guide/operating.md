@@ -106,6 +106,7 @@ bind_addr = "<address on the private network>:47931"
 web_root = "<the built app>"
 node = "http://127.0.0.1:<port of the light client>"
 faucet = "http://127.0.0.1:<port of the faucet>"
+explorer = "http://127.0.0.1:<port of the explorer>"
 behind = ["<address of the proxy that ends TLS, as the front sees it>"]
 
 [limits]            # these are the defaults
@@ -119,7 +120,7 @@ all_sockets = 500
 ```
 
 * **Name your proxy in `behind`, and nothing else.** The front takes the last address in `X-Forwarded-For`, and only from a connection of an address listed there. Without it every visitor shares the proxy's limits. An IPv6 visitor is counted by its /64.
-* `node` and `faucet` need an IP address and a port. A confined process can look up no name.
+* `node`, `faucet` and `explorer` need an IP address and a port. A confined process can look up no name.
 * **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes a `faucet`, a `solana` and `[also.limits]` of its own. Its paths are under `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: a network with a pool has a faucet in its node.
 * The web app is read once, at the start. A new build is a new directory and a restart.
 * A request may have 2 MiB, and more where [the limits](http-api.md) say so. A path that the front does not name answers 404: `/peer`, `/rpc`, `/metrics`, `/ready` and the provers' paths are not reachable through it.
@@ -132,6 +133,18 @@ solana-squared faucet --network <dir>/network.toml --key-file <dir>/keys/faucet.
 ```
 
 It pays each account once, `--here` 20,000,000 lamports in the ledger and `--above` 3,000,000 on Solana, and at most `--daily` 50 in a day. The same process claims every exit of a settled batch, so whoever withdraws may close the page, and passes a wallet's calls of Solana to the operator's provider when the public server refuses them.
+
+## An explorer
+
+```sh
+solana-squared explorer --network <dir>/network.toml --data <dir>/explorer --bind-addr 127.0.0.1:18992
+```
+
+It keeps the index that the Explorer page shows: every batch with its transactions on Solana, every account's history, every deposit and payout. It has no key. It reads batches from the light client, and everything else from Solana, where a settlement names the account that its proof was written into. Name it as `explorer` in `front.toml`, or as `explorer_url` in `network.toml`, and then the light client passes `/explore` on to it. A local network starts one by itself.
+
+* It writes what it read to `<vault>.jsonl` in `--data`, and reads nothing from Solana twice. You may delete the file: it is then read again from the vault's first transaction.
+* With a provider that has `getTransactionsForAddress` a batch costs a few calls. With another it takes one call for each of the batch's transactions, about 150.
+* Nobody has to believe it. The page checks a batch and an account itself when somebody opens them, and asks Solana for the settlement that the index names.
 
 ## Hide who asks
 

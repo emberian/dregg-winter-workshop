@@ -817,6 +817,13 @@ impl<R: L1Rpc> VaultClient<R> {
         self.account(&self.staker_address(staker))?.map(of).transpose().map_err(str::to_owned)
     }
 
+    /// Everybody who has an account as a staker of this vault, with a stake in the table or on its way out.
+    pub fn everybody(&self) -> Result<Vec<Staker>, String> {
+        let all = self.rpc.owned(&self.program(), samasika::STAKER_LEN)?;
+        // The program has other vaults' stakers too.
+        Ok(all.iter().filter_map(|(at, a)| Staker::from_bytes(&a.data).filter(|s| self.staker_address(&s.key) == *at)).collect())
+    }
+
     /// Everybody whose stake is in the table, which has the root `root`, and the weights by the tables of `epochs`. They are looked up when the root or the last epoch is
     /// another than last time: a stake that moves behind another counts there from the next epoch on.
     fn stakers(&self, root: &[u8; 32], epochs: &std::ops::Range<u64>) -> Result<(Vec<Stake>, Vec<Voter>), String> {
@@ -1699,6 +1706,11 @@ impl HttpRpc {
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
         let rpc_url = rpc_url.into();
         HttpRpc { key: provider_key(&rpc_url), rpc_url, rents: Mutex::default(), agent, id: AtomicU64::new(1) }
+    }
+
+    /// Whether this cluster's provider has a list of whole transactions, by address (`getTransactionsForAddress`), which Solana's own RPC has not.
+    pub fn lists_transactions(&self) -> bool {
+        host_of(&self.rpc_url).is_some_and(|h| h.ends_with(PROVIDER))
     }
 
     /// One call: its result, or the cluster's error. A call the cluster did not answer, or had no room for, is made again.

@@ -71,10 +71,12 @@ bind_addr = "<address on the private network>:47931"
 web_root = "<the built app>"
 node = "http://127.0.0.1:<the light client's port>"
 faucet = "http://127.0.0.1:<the faucet's port>"
+explorer = "http://127.0.0.1:<the explorer's port>"
 behind = ["<address of the proxy that ends TLS, as the front sees it>"]
 
 solana-squared front --config <dir>/front.toml
 solana-squared faucet --network <dir>/network.toml --key-file <dir>/keys/faucet.key --ledger <dir>/faucet-paid.txt --bind-addr 127.0.0.1:<port>
+solana-squared explorer --network <dir>/network.toml --data <dir>/explorer --bind-addr 127.0.0.1:<port>
 ```
 
 Every node of the network has the same `auth_token` in its file, so that a process beside them is no peer. The sequencer has `gather_ms = 4000`: requests that come together

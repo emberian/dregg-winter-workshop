@@ -43,6 +43,11 @@ struct Landed {
     units: u64,
     fee: u64,
     logs: Vec<String>,
+    /// The transaction, who it names, what the programs it called called in turn, and when it landed.
+    tx: Vec<u8>,
+    named: Vec<Pubkey>,
+    inner: Value,
+    at: i64,
 }
 
 struct Svm {
@@ -100,13 +105,17 @@ impl Svm {
             return Err("BlockhashNotFound".into());
         }
         let slot = self.slot();
+        let (bytes, named) = (encode_transaction(&tx)?, tx.message.static_account_keys().to_vec());
         let (meta, err) = match self.svm.send_transaction(tx) {
             Ok(meta) => (meta, None),
             Err(e) => (e.meta, Some(format!("{:?}", e.err))),
         };
         // One that was turned away before it ran took no fee and may be sent again.
         if meta.signature == signature {
-            self.remember(signature, Landed { slot, err: err.clone(), units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs });
+            let one = |i: &solana_message::compiled_instruction::CompiledInstruction| json!({ "programIdIndex": i.program_id_index, "accounts": i.accounts, "data": bs58::encode(&i.data).into_string() });
+            let inner = meta.inner_instructions.iter().enumerate().filter(|(_, l)| !l.is_empty()).map(|(n, l)| json!({ "index": n, "instructions": l.iter().map(|i| one(&i.instruction)).collect::<Vec<_>>() })).collect();
+            let at = self.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp;
+            self.remember(signature, Landed { slot, err: err.clone(), units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs, tx: bytes, named, inner, at });
         }
         err.map_or(Ok((signature, meta.compute_units_consumed)), Err)
     }
@@ -115,7 +124,7 @@ impl Svm {
         self.fresh_blockhash();
         let slot = self.slot();
         let meta = self.svm.airdrop(to, lamports).map_err(|e| format!("{:?}", e.err))?;
-        let landed = Landed { slot, err: None, units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs };
+        let landed = Landed { slot, err: None, units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs, tx: vec![], named: vec![], inner: Value::Null, at: 0 };
         self.remember(meta.signature, landed);
         Ok(meta.signature)
     }
@@ -369,11 +378,19 @@ impl LiteSvmRpc {
                 };
                 with(list.iter().map(status).collect::<Result<Vec<_>, (i64, String)>>()?.into())
             }
-            // The outcome; the transaction's bytes are not kept.
+            // The newest first, as a cluster lists them.
+            "getSignaturesForAddress" => {
+                let (key, of) = (key_of(&p[0])?, |k: &str| p[1][k].as_str().and_then(|s| s.parse::<Signature>().ok()));
+                let (before, until) = (of("before"), of("until"));
+                let most = p[1]["limit"].as_u64().map_or(1000, |n| n.min(1000)) as usize;
+                let newest = l.order.iter().rev().skip_while(|s| before.is_some_and(|b| **s != b)).skip(usize::from(before.is_some()));
+                let list = newest.take_while(|s| until != Some(**s)).filter_map(|s| Some((s, l.landed.get(s).filter(|t| t.named.contains(&key))?))).take(most);
+                Ok(list.map(|(s, t)| json!({ "signature": s.to_string(), "slot": t.slot, "err": t.err, "blockTime": t.at, "confirmationStatus": "finalized" })).collect())
+            }
             "getTransaction" => {
                 let signature = p[0].as_str().and_then(|s| s.parse::<Signature>().ok()).ok_or_else(|| bad("not a signature"))?;
                 Ok(l.landed.get(&signature).map_or(Value::Null, |t| {
-                    json!({ "slot": t.slot, "meta": { "err": t.err, "fee": t.fee, "computeUnitsConsumed": t.units, "logMessages": t.logs } })
+                    json!({ "slot": t.slot, "blockTime": t.at, "transaction": [BASE64.encode(&t.tx), "base64"], "meta": { "err": t.err, "fee": t.fee, "computeUnitsConsumed": t.units, "logMessages": t.logs, "innerInstructions": t.inner } })
                 }))
             }
             "solanasquared_warpSlots" => {

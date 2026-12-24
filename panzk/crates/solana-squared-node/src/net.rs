@@ -593,6 +593,8 @@ pub(crate) struct Server {
     sequencers: Vec<String>,
     /// Who answers for `/layers` ([`crate::layers`]).
     layers: Option<String>,
+    /// Who answers for `/explore` ([`crate::explorer`]).
+    explorer: Option<String>,
     http: reqwest::Client,
     core: mpsc::Sender<CoreCmd>,
     ws: broadcast::Sender<WsEvent>,
@@ -1036,6 +1038,11 @@ impl Server {
         if path == "/layers" || path.starts_with("/layers/") {
             let Some(at) = &self.layers else { return refuse(StatusCode::NOT_FOUND, "nothing shows the layers of this network") };
             let (status, b) = self.pass(std::slice::from_ref(at), method.clone(), path, body).await;
+            return reply(status, b, true);
+        }
+        if method == Method::GET && crate::explorer::asked(path) {
+            let Some(at) = &self.explorer else { return refuse(StatusCode::NOT_FOUND, "nobody keeps an index of this network") };
+            let (status, b) = self.pass(std::slice::from_ref(at), Method::GET, path, Vec::new()).await;
             return reply(status, b, true);
         }
         if path == "/credentials" || path.starts_with("/credentials/") {
@@ -1514,7 +1521,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         None => vec![base_url(&manifest.sequencer_url)],
     };
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
-    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, layers: manifest.layers_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
+    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

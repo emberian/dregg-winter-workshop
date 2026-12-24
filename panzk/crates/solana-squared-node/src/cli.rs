@@ -193,6 +193,17 @@ pub enum Commands {
         #[arg(long, default_value_t = 50)]
         daily: usize,
     },
+    /// Keep the index of an explorer: what each batch did, how L1 checked it, and where each account, deposit and payment is. It holds no key, and serves `/explore`.
+    Explorer {
+        #[arg(long)]
+        network: PathBuf,
+        /// Where it writes what it read, in a file for each vault.
+        #[arg(long)]
+        data: PathBuf,
+        /// Where the network's manifest has it (`explorer_url`), or a front (`explorer`).
+        #[arg(long, default_value = "127.0.0.1:18992")]
+        bind_addr: String,
+    },
     /// Show what goes on between layers: an account's trip into a ledger that settles in this one and home, and orders from another chain.
     Layers {
         #[arg(long)]
@@ -520,6 +531,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::Faucet { network, key_file, ledger, bind_addr, here, above, daily } => {
             runtime()?.block_on(crate::faucet::run(crate::faucet::FaucetOptions { network, key_file, ledger, bind_addr, here, above, daily }))
         }
+        Commands::Explorer { network, data, bind_addr } => crate::explorer::run(crate::explorer::ExplorerOptions { network, data, bind_addr }),
         Commands::Layers { network, key_file, bind_addr } => runtime()?.block_on(crate::layers::run(crate::layers::LayersOptions { network, key_file, bind_addr })),
         Commands::L1Server { bind_addr, program, manifest, bootstrap_keys_dir } => {
             l1_server(&bind_addr, &program, manifest.as_deref(), bootstrap_keys_dir.as_deref())
@@ -670,6 +682,8 @@ pub struct KeygenOptions {
     pub public_url: Option<String>,
     /// Whether [`crate::layers`] listens beside it, at [`Ports::layers`].
     pub layers: bool,
+    /// Whether [`crate::explorer`] listens beside it, at [`Ports::explorer`].
+    pub explorer: bool,
 }
 
 impl KeygenOptions {
@@ -702,9 +716,13 @@ impl KeygenOptions {
             producers: vec![],
             public_url: None,
             layers: false,
+            explorer: false,
         }
     }
 }
+
+/// The most producers whose ports leave one for the explorer.
+const WITH_EXPLORER: usize = 5;
 
 /// Where a cluster on one machine listens.
 #[derive(Clone, Copy, Debug)]
@@ -722,6 +740,11 @@ impl Ports {
 
     pub fn l1(&self) -> u16 {
         self.0
+    }
+
+    /// Of a network with no more than [`WITH_EXPLORER`] producers.
+    pub fn explorer(&self) -> u16 {
+        self.0 + 8
     }
 
     /// Of a network with one producer.
@@ -964,6 +987,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         light_client_url: url(ports.of(RoleKind::LightClient, 0)),
         public_url: o.public_url.clone(),
         layers_url: o.layers.then(|| url(ports.layers())),
+        explorer_url: o.explorer.then(|| url(ports.explorer())),
         watchtower_urls: vec![url(ports.of(RoleKind::Watchtower, 0))],
         members: (0..n)
             .map(|i| MemberManifestEntry {
@@ -1162,6 +1186,7 @@ const READY_WITHIN: Duration = Duration::from_secs(120);
 const ENDS_WITHIN: Duration = Duration::from_secs(20);
 const L1_SERVER: &str = "l1-server";
 const LAYERS: &str = "layers";
+const EXPLORER: &str = "explorer";
 
 /// What `solana-squared localnet up` starts.
 #[derive(Clone, Debug)]
@@ -1284,7 +1309,7 @@ fn ending(args: &str) -> bool {
 
 /// Whether the process with this command line is one that a localnet in `dir` started. A number in an old file may be anybody's by now.
 fn ours(args: &str, dir: &Path) -> bool {
-    args.contains("solana-squared") && [" l1-server ", " node ", " layers "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
+    args.contains("solana-squared") && [" l1-server ", " node ", " layers ", " explorer "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
 }
 
 fn canonical(dir: &Path) -> Result<PathBuf, String> {
@@ -1468,6 +1493,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             programs,
             program_id,
             layers: o.layers.is_some(),
+            explorer: o.producers.len() <= WITH_EXPLORER,
             producers: o.producers.clone(),
             slot_orders: o.slot_orders,
             seats: o.seats,
@@ -1507,6 +1533,10 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         let at = url.trim_start_matches("http://");
         processes.push(process(LAYERS.into(), url.clone(), ["layers", "--network", &word(&network), "--key-file", &word(&key), "--bind-addr", at].map(String::from).to_vec()));
     }
+    if let Some(url) = &manifest.explorer_url {
+        let at = url.trim_start_matches("http://");
+        processes.push(process(EXPLORER.into(), url.clone(), ["explorer", "--network", &word(&network), "--data", &word(&dir.join("explorer")), "--bind-addr", at].map(String::from).to_vec()));
+    }
     // A port that is taken would answer for the process that wanted it.
     for p in &processes {
         let addr = p.url.trim_start_matches("http://");
@@ -1525,8 +1555,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             net.spawn(p)?;
             net.wait_healthy(&[&p.name])?;
         }
-        // What shows the layers asks the nodes at once.
-        let (last, nodes): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|p| p.name == LAYERS);
+        // What shows the layers asks the nodes at once, and so does the explorer.
+        let (last, nodes): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|p| p.name == LAYERS || p.name == EXPLORER);
         nodes.iter().try_for_each(|p| net.spawn(p))?;
         net.wait_healthy(&nodes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())?;
         last.into_iter().try_for_each(|p| net.spawn(p))?;

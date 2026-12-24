@@ -18,6 +18,12 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /next` | yes | `{seq, slot}` of the batch that an action sent now goes into. An account signs for one slot, so ask right before |
 | `GET /health` | yes | The process runs |
 | `GET /light/batch/<number>` | yes | One batch with all of its published data |
+| `GET /explore` | yes | The index of the [explorer](operating.md#an-explorer): the newest 50 batches, each with what it did and how it settled, and totals. 404 where nobody keeps one |
+| `GET /explore/batches/<number>`, `/explore/batch/<number>` | yes | The 50 batches before that one; and one batch with every transaction on Solana that wrote, checked and settled its proof, the deposits it took in and the payouts of its withdrawals |
+| `GET /explore/account/<64 hex>` | yes | The steps of batches that the account is in, the newest 100, and what the same address paid in or was paid on Solana |
+| `GET /explore/moves`, `/explore/moves/<n>` | yes | Deposits and payouts, the newest first; and those before transaction `n` of the vault |
+| `GET /explore/vault` | yes | The vault as Solana has it: what it holds, its queue with the slot by which each entry has to be taken in, lease and freeze, committee, stakers, hand-overs |
+| `GET /explore/find/<text>` | yes | What a batch number, an address, a digest, or a signature on Solana is of, or `null` |
 | `GET /light/account/<64 hex>` | yes | [An account with its proof](#an-account), or `null` when there is none, which nothing proves |
 | `GET /light/certified/<number>/<64 hex>` | no | An account under the state that the stakers' statement of that number certified, in a network of many producers |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
