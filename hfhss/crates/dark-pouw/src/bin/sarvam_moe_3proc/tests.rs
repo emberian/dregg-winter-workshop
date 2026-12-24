@@ -153,11 +153,17 @@ fn topk_tournament_in_two_planes_selects_the_cleartext_top_k_with_ties_to_the_lo
 
 const TINY: MoeShape = MoeShape { d: 32, f: 8, e: 8, k: 2, fs: 8 };
 
+/// A deviation is in the program only with the feature. Without it the run is honest, and that it is accepted says nothing.
+fn can_deviate(tamper: Option<(&'static str, usize)>) {
+    assert!(tamper.is_none() || cfg!(feature = "fault-injection"), "nobody deviates here: run this test with --features fault-injection");
+}
+
 type RunOut<R> = Vec<Result<(Vec<<R as Arith>::E>, moe::AccessReport), String>>;
 
 /// Run one strategy on synthetic weights in ring `R`; `tamper` = (class, custodian), `weak`: disable the Freivalds
 /// checks.
 fn run_strategy<R: MoeRing>(name: &'static str, t: usize, tamper: Option<(&'static str, usize)>, weak: bool) -> RunOut<R> {
+    can_deviate(tamper);
     let tag = format!("{name}-{}-{}-{}", R::PATH, tamper.map(|x| x.0).unwrap_or("none"), weak as u8);
     run3(&tag, move |id, p, seeds| {
         let w = MoeWeights::synthetic(TINY, 3);
@@ -310,6 +316,7 @@ fn pir_table(n: usize, w: usize) -> Vec<i32> {
 }
 
 fn run_pir(n: usize, w: usize, idx: Vec<i64>, tamper: Option<(&'static str, usize)>) -> Vec<Result<Vec<u64>, String>> {
+    can_deviate(tamper);
     let tag = format!("pir-{n}-{}", tamper.map(|x| x.0).unwrap_or("none"));
     run3(&tag, move |id, p, _| {
         if let Some((class, who)) = tamper {
