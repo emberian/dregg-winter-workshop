@@ -118,7 +118,10 @@ hand over the definitions, and the handlers' by running the program's text on sy
   committee's vault is opened, settled, paid out of, handed over and slashed, and five producers certify their chain on it.
 * **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. It runs against the build that is deployed for all but `TAKE`, by which a batch settles on a
   last proof: only the Rust program built with `last-proof` has that. How a batch's proof is checked on Devnet (`CHECK_*`) is not compared, for the Lean program does not have it. Its instructions that Lean does not have are `INVOKE`, `READ`, `RUN_*`,
-  `CHECK_OPEN`/`WRITE`/`CRANK`, `CLAIMS_*`, `MOVER` and those of tokens. `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
+  `CHECK_OPEN`/`WRITE`/`CRANK`, the claims on notes and on child ledgers (`CLAIMS_CHILD`, `CLAIMS_NOTES`,
+  `CLAIMS_NOTES_GO`, `CLAIMS_SPENT`, `CLAIMS_POOL`), `MOVER` and those of tokens. The other `CLAIMS_*` are written (`SolanaLift.Shown`) and are in `Vault/NodeProgram` too: their functions, the interpreter of a program's
+  bytecode among them, write only the heap and the claims account behind its name (`Shown.parts_safe`, `safe_ok`). That such an account has the digest of what `L1Claims.Call.finds` says is tested against the Rust program
+  and not proved. `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
 * **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that nobody but the owner writes an account, as a premise of `Lives`. The second is a theorem of
   the runtime's specification (`Svm.SlotBank.commit_changed`) that is not joined to it.
 * **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. That a wallet's lamports fall only in a transaction signed for
