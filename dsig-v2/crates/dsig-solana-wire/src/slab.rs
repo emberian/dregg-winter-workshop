@@ -1740,6 +1740,24 @@ fn split_tables<'a, L: TierLayout>(
     }
 }
 
+/// Work of the three constants of a row in [`const_sum_rows`], in the units of [`CONST_UNIT`], each what 75 compute units pay for on the `Ext3` layout: a load and a sum for
+/// each bit that is set (or is not, where those are fewer), and a field product (17 units) for each side after the first and for the row. A word of zeros or of ones costs
+/// next to nothing.
+fn const_row_work(c: [u64; 3]) -> usize {
+    const PRODUCT: usize = 17;
+    let (mut work, mut any) = (2, false);
+    for (side, word) in c.into_iter().enumerate() {
+        if word == u64::MAX {
+            work += 2;
+        } else if word != 0 {
+            let ones = word.count_ones() as usize;
+            work += 4 + ones.min(64 - ones) * 3 / 2 + if side == 0 { 0 } else { PRODUCT };
+            any = true;
+        }
+    }
+    work + if any { PRODUCT } else { 0 }
+}
+
 #[inline(never)]
 fn const_sum_rows<L: TierLayout>(
     vk: &VkView<'_>,
@@ -1756,9 +1774,14 @@ fn const_sum_rows<L: TierLayout>(
     let mut sum = L::F::ZERO;
     let mut spent = 0usize;
     let mut i = lo;
-    while i < hi && spent < budget {
-        spent += 2;
+    while i < hi {
         let c = vk.wprg.row_consts(i);
+        // The first row always runs, and no other that would go past the budget.
+        let work = const_row_work(c);
+        if spent != 0 && spent.saturating_add(work) > budget {
+            break;
+        }
+        spent += work;
         if (c[0] | c[1] | c[2]) != 0 {
             let ei = L::F::read_le(tbl, TBL_EQ_R_I + i * L::F::BYTES);
             let mut row_acc = L::F::ZERO;
@@ -1783,11 +1806,9 @@ fn const_sum_rows<L: TierLayout>(
                     _ => L::F::pre_mul_apply(&pre_g2, m),
                 };
                 any = true;
-                spent += 8;
             }
             if any {
                 sum ^= ei * row_acc;
-                spent += 14;
             }
         }
         i += 1;
