@@ -73,7 +73,7 @@ record! {
     /// How a note leaves the account when its ledger has ended: the verifier program on Solana, the digest it seals the spend circuit's key
     /// under, and the least tier of a proof.
     #[derive(Clone, Debug)]
-    pub struct Exit {
+    pub struct AtTheEnd {
         verifier: Hex<32>,
         key: Hex<32>,
         tier: Num,
@@ -92,7 +92,7 @@ record! {
         floor: Num,
         /// Slots of a nullifier epoch.
         epoch_slots: Num,
-        exit: Exit,
+        exit: AtTheEnd,
         pub profile: Profile,
         /// Every note's commitment, in order, and every nullifier.
         leaves: Vec<Hex<32>>,

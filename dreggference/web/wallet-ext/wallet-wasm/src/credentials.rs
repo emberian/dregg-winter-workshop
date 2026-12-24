@@ -255,7 +255,7 @@ impl Policy {
 
 impl Act {
     /// The scope's kind and window, what the proof is for, and the words for both.
-    fn read(&self) -> Result<(&[u8], u64, [u8; 32], String, Effect), String> {
+    fn terms(&self) -> Result<(&[u8], u64, [u8; 32], String, Effect), String> {
         Ok(match self {
             Act::Faucet { day, to } => {
                 (&b"faucet"[..], day.0, claim_subject(b"faucet", day.0, &to.0), format!("the faucet's day {}", day.0), info("Asks the faucet to pay", base58(&to.0)))
@@ -286,7 +286,7 @@ impl Present {
         }
         self.policy.fits(&self.credential)?;
         let (credential, among) = self.credential.at(&self.tree)?;
-        let (kind, window, subject, once, does) = self.act.read()?;
+        let (kind, window, subject, once, does) = self.act.terms()?;
         let scope = scope_id(&policy.venue, kind, window);
         let mut effects = vec![info("Venue", hex(&policy.venue)), does];
         effects.extend(self.policy.effects(&self.credential, &once, (self.tree.era.0, among)));
