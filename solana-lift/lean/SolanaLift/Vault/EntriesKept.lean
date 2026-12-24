@@ -307,7 +307,7 @@ theorem sends_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Unit}
       ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a a'; exact ⟨tag, entry⟩, fun _ no => absurd own no⟩
     have no := (made_own st.whole B H' (placeIn (who := who) B e0 eb cr h1 h2) zp evs (fundedBy_own fd)).1
     have isr : ∀ {j : Nat}, (j + 1 == who r + 1) = true → j = who r := fun s => by have := eq_of_beq s; omega
-    refine ⟨_, Bs, _, .inr (acts.wait more), ⟨some_, mine.2⟩, held, seat.sent H' e0 p0.there ⟨by omega, by omega⟩ p0.base si hV, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun _ _ _ _ r => r.sent ts), fun _ _ _ r => r.sent ts,
+    refine ⟨_, Bs, _, .inr (acts.wait more), ⟨some_, mine.2⟩, held, seat.sent H' e0 p0.there ⟨by omega, by omega⟩ p0.base si hV, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun i hi ne y s => s.sent ts fun a' => ne _ h1 h2 (by simp) (st.keys _ _ hi cr (ad.one a' a))), fun k y ne s => s.sent ts fun a' => ne _ cr (ad.one a' a),
       foot_after B st.whole lt q H' e0 eb ex evs kv t fun j hj wj s => ?_⟩
     · rcases Bool.or_eq_true_iff.1 s with s | s
       · obtain rfl := isr s

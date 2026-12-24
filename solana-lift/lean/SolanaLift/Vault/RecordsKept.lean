@@ -48,11 +48,12 @@ theorem Acc.nobodys.not_own {x : Acc} (h : x.nobodys) (ne : I ≠ Dg.zero) : ¬ 
 theorem Rec.alien {k : Dg} {x y : Acc} (r : Rec S K Q I V P Bs k x) (no : ¬ x.own I) (some_ : ¬ x.nobodys) : Rec S K Q I V P' Bs' k y :=
   ⟨fun a => absurd (r.unsaid a no).1 some_, fun a => absurd (r.unsaid a no).1 some_⟩
 
-/-- A record of an entry that is closed: nothing is said there any more. -/
-theorem Rec.gone {k : Dg} {x y : Acc} (ad : Addresses S I V) (ne : I ≠ Dg.zero) (r : Rec S K Q I V P Bs k x) (o : x.own I) (n : x.w 0 = some (Kit.word "SSQDEPST")) (z : y.nobodys) : Rec S K Q I V P' Bs' k y :=
+/-- A record of an entry that is closed: nothing is said there any more, but that the entry was taken or given back (`done`). -/
+theorem Rec.gone {k : Dg} {x y : Acc} (ad : Addresses S I V) (ne : I ≠ Dg.zero) (r : Rec S K Q I V P Bs k x) (o : x.own I) (n : x.w 0 = some (Kit.word "SSQDEPST")) (z : y.nobodys)
+    (done : ∀ {m : Nat}, At S I V .entry m k → Unsaid Q P' Bs' .entry m) : Rec S K Q I V P' Bs' k y :=
   ⟨fun _ q => absurd q (z.not_own ne), fun {t m} a _ => ⟨z, by
     obtain rfl := tags_apart t .entry (Option.some.inj ((r.says a o).1.symm.trans n))
-    trivial⟩⟩
+    exact done a⟩⟩
 
 /-- An account made under a name that is of no address of the vault's is at none of them. -/
 theorem Rec.strange_ {k : Dg} {x y : Acc} (made : ∀ {t : Kind} {n : Nat}, At S I V t n k → y.w 0 = some (Kit.word t.tag)) {u : UInt64} (hu : u ∈ strangeNames) (n : y.w 0 = some u) : Rec S K Q I V P Bs k x :=
@@ -343,10 +344,11 @@ def shutOne (who : Nat → Nat) (r : Nat) (o : Trail) : Bool := r == who 1 + 1 &
 def shutSays (Ks : List Nat) (who : Nat → Nat) (o : Trail) : Bool := tidy (who 0 + 1) Ks who (shutOne who) o && shut (who 1 + 1) o && entryAt (who 0 + 1) (who 1 + 1) o && sits (who 0 + 1) o
 /-- What a closed record leaves: nothing is said of its account. -/
 theorem shut_rec (W : Whole g D l) (B : Began g0 g c A L D l) {U : List Nat} {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) (ad : Addresses S (progOf g D l) V) (nz : progOf g D l ≠ Dg.zero)
-    {j : Nat} (hj : j < c) (hU : j + 1 ∈ U) (s : shut (j + 1) o = true) {k : Dg} (r : Rec S K Q (progOf g D l) V P Bs k ⟨g, A j⟩) : Rec S K Q (progOf g D l) V P' Bs' k ⟨g', A j⟩ := by
+    {j : Nat} (hj : j < c) (hU : j + 1 ∈ U) (s : shut (j + 1) o = true) {k : Dg} (r : Rec S K Q (progOf g D l) V P Bs k ⟨g, A j⟩)
+    (done : ∀ {m : Nat}, At S (progOf g D l) V .entry m k → Unsaid Q P' Bs' .entry m) : Rec S K Q (progOf g D l) V P' Bs' k ⟨g', A j⟩ := by
   simp only [shut, Bool.and_eq_true] at s
   obtain ⟨own, tag⟩ := named_ok W B H e0 eb hj s.1
-  exact Rec.gone ad nz r own tag (gone_ok W B H e0 eb hj hU s.2)
+  exact Rec.gone ad nz r own tag (gone_ok W B H e0 eb hj hU s.2) done
 theorem shut_did (W : Whole g D l) (B : Began g0 g c A L D l) {U : List Nat} {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) {j n : Nat} (hj : j < c) (hU : j + 1 ∈ U)
     (s : shut (j + 1) o = true) {k : Dg} (a : At S (progOf g D l) V .entry n k) : Did S Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩ := by
   simp only [shut, Bool.and_eq_true] at s
@@ -395,7 +397,7 @@ theorem returned_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.
   · exact mine
   · refine Seat.stays (P := P) H' e0 p0.there p0.base si ?_ ?_ ?_ seat <;> rfl
   · obtain rfl := kv1 s
-    exact shut_rec st.whole B H' e0 eb st.addresses nz c1 u1 sh (right _ c1)
+    exact shut_rec st.whole B H' e0 eb st.addresses nz c1 u1 sh (right _ c1) fun a' _ => .inr (by obtain ⟨-, rfl⟩ := st.addresses.two a a'; exact List.mem_cons_self)
   · obtain rfl := kv1 s
     exact shut_did st.whole B H' e0 eb c1 u1 sh a
 
@@ -409,9 +411,9 @@ theorem reclaim_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 
 theorem deposit_close_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 0 Life.depositClose := by
   intro g0 g g' c D l n A L B r st nz _ P Bs rent more slot now _ _ _ mine _ hV seat right
   have lt : ∀ i ∈ [0, 1, 2], i < c := by rw [count_is (N := 3) (by decide +kernel) B r]; decide
-  obtain ⟨who, o, ε, q, says, eb, ex, e0, H', log, evs⟩ := sweepsOf_ok T Y B (K := [0, 1, 2]) (J := fun _ => []) (n := 4000) (ok := fun who o => untouches o.at_ (who 0 + 1) && shutSays [0, 1, 2] who o) (by decide) lt (by decide +kernel) r
+  obtain ⟨who, o, ε, q, says, eb, ex, e0, H', log, evs⟩ := sweepsOf_ok T Y B (K := [0, 1, 2]) (J := fun _ => []) (n := 4000) (ok := fun who o => decide ([⟨.lt, was (who 1 + 1) dIndex, was (who 0 + 1) vInbox, true⟩] ∈ o.at_.sym.facts) && untouches o.at_ (who 0 + 1) && shutSays [0, 1, 2] who o) (by decide) lt (by decide +kernel) r
   simp only [shutSays, Bool.and_eq_true] at says
-  obtain ⟨un, ⟨⟨t, sh⟩, at_⟩, si⟩ := says
+  obtain ⟨⟨tk, un⟩, ⟨⟨t, sh⟩, at_⟩, si⟩ := says
   have few := B.walked.few
   obtain ⟨f1, f2, f3⟩ := q.first 0 (by decide)
   obtain ⟨h1, h2, h3⟩ := q.first 1 (by decide)
@@ -426,7 +428,16 @@ theorem deposit_close_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S T
   refine .inr ⟨P, Bs, [], .inl rfl, mine, held, Seat.stays (P := P) H' e0 p0.there p0.base si rfl rfl rfl seat, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun _ _ _ _ r => r), fun _ _ _ r => r,
     foot_after B st.whole lt q H' e0 eb ex evs (by decide) t fun j hj wj s => ?_⟩
   · obtain rfl := kv1 s
-    exact shut_rec st.whole B H' e0 eb st.addresses nz c1 p1.there sh (right _ c1)
+    refine shut_rec st.whole B H' e0 eb st.addresses nz c1 p1.there sh (right _ c1) fun a' _ => .inl ?_
+    -- The program asked that a batch took it.
+    obtain ⟨-, rfl⟩ := st.addresses.two a a'
+    obtain ⟨y, hy, ey⟩ := hV.inbox
+    have f := H'.fact (of_decide_eq_true tk)
+    have w1 : (was (who 1 + 1) dIndex).val ε = x := Option.some.inj ((p1.old st.whole B (o := aData + dIndex) (by decide)).symm.trans hx)
+    have w0 : (was (who 0 + 1) vInbox).val ε = y := Option.some.inj ((p0.old st.whole B (o := aData + vInbox) (by decide)).symm.trans hy)
+    simp only [Fact.holds, evalJcc64, decide_eq_true_eq] at f
+    rw [w1, w0, UInt64.lt_iff_toNat_lt, ey] at f
+    exact f
   · obtain rfl := kv1 s
     exact shut_did st.whole B H' e0 eb c1 p1.there sh a
 

@@ -813,7 +813,7 @@ theorem settled_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Uni
       omega
   have acts : Acts H Q N vault now (patient P more) [] (patient (settledPort P ((hd hInbox).val ε).toNat es (dgOf g (.ofNat (D + hPost))) now) more) := .settle (patient P more) _ (Life.flows es) _ live on recorded cov timely
   have went : P.v.went = [] := by have := went_none (port_reached since) live; exact this
-  have F : ∀ {k x}, Rec S K Q (progOf g D l) (keyOf_ g A 1) P Bs k x → Rec S K Q (progOf g D l) (keyOf_ g A 1) (settledPort P ((hd hInbox).val ε).toNat es (dgOf g (.ofNat (D + hPost))) now) (Bs ++ [es]) k x := fun r => r.settled live kp went seat.exits
+  have F : ∀ {k x}, ¬ At S (progOf g D l) (keyOf_ g A 1) .batch Bs.length k ∨ amt (Life.flows es) = 0 → Rec S K Q (progOf g D l) (keyOf_ g A 1) P Bs k x → Rec S K Q (progOf g D l) (keyOf_ g A 1) (settledPort P ((hd hInbox).val ε).toNat es (dgOf g (.ofNat (D + hPost))) now) (Bs ++ [es]) k x := fun made r => r.settled live kp went seat.exits on made
   obtain ⟨sx, sx1, sx2⟩ := seat.seq
   have es_ : (was 2 vSeq).val ε = sx := old (by decide) sx1
   have here : (Bs ++ [es])[Bs.length]? = some es := by simp
@@ -825,13 +825,29 @@ theorem settled_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Uni
     show (P.v.exits ++ Life.flows es).length = _
     rw [List.length_append, List.length_append, List.length_singleton, before_succ here, before_append (Nat.le_refl _), seat.exits]
     simp [Life.flows]
-  refine ⟨_, Bs ++ [es], [], .inr acts, mine, held, seat', tag, ?_, fun _ _ _ r => F r, settled_foot T Y kt lt q ex R says_⟩
   simp only [restIs, Bool.or_eq_true, Bool.and_eq_true] at rst
-  rcases rst with ⟨-, td⟩ | ⟨⟨-, rc⟩, td⟩
-  · exact right_after B st lt q H' e0 eb ex R.evs td right (fun _ _ _ s => by cases s) fun _ _ _ _ r => F r
+  -- A batch that pays nothing gets no record.
+  have nothing : hasF o ⟨.eq, hd hTotal, .lit 0, true⟩ = true → amt (Life.flows es) = 0 := fun z => by
+    obtain ⟨x, t1, t2⟩ := hd_.total
+    have ho : (hd hTotal).val ε = x := Option.some.inj ((R.head (by decide)).symm.trans t1)
+    have f := R.holds.fact (of_decide_eq_true z)
+    simp only [Fact.holds, evalJcc64, beq_iff_eq, V.val] at f
+    rw [← t2, ← ho]
+    exact congrArg UInt64.toNat f
+  refine ⟨_, Bs ++ [es], [], .inr acts, mine, held, seat', tag, ?_, ?_, settled_foot T Y kt lt q ex R says_⟩
+  rotate_left
+  · -- No other account is at the address of the new record, if one was made.
+    intro k y ne r
+    rcases rst with ⟨z, -⟩ | ⟨⟨-, rc⟩, -⟩
+    · exact F (.inr (nothing z)) r
+    · have nr := R.record T Y ex p0 p1 p2 rc
+      have a : At S (progOf g D l) (keyOf_ g A 1) .batch Bs.length (keyOf_ g A 2) := sx2 ▸ nr.at_ B.flat sx1
+      exact F (.inl fun a' => ne 2 (lt _ k2) (st.addresses.one a' a)) r
+  rcases rst with ⟨z, td⟩ | ⟨⟨-, rc⟩, td⟩
+  · exact right_after B st lt q H' e0 eb ex R.evs td right (fun _ _ _ s => by cases s) fun _ _ _ _ r => F (.inr (nothing z)) r
   · have nr := R.record T Y ex p0 p1 p2 rc
     have H2 := R.withBare_ p0 nr
-    refine right_after B st lt q H2 e0 eb ex R.evs td right (fun j hj wj s => ?_) fun _ _ _ _ r => F r
+    refine right_after B st lt q H2 e0 eb ex R.evs td right (fun j hj wj s => ?_) fun i hi ne y r => F (.inl fun a' => ne 2 k2 h2 rfl (st.keys _ _ hi (lt _ k2) (st.addresses.one a' (sx2 ▸ nr.at_ B.flat sx1)))) r
     obtain rfl : j = 2 := by have := eq_of_beq (show (j + 1 == 3) = true from s); omega
     have a : At S (progOf g D l) (keyOf_ g A 1) .batch Bs.length (keyOf_ g A 2) := sx2 ▸ nr.at_ B.flat sx1
     refine ⟨fun {t n} a' _ => ?_, fun _ no => absurd nr.own no⟩

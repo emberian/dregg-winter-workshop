@@ -108,16 +108,18 @@ def Says_ (P : Port) (Bs : List (List Exit)) (x : Acc) : Kind → Nat → Prop
   | .batch, s => x.len = batchLen ∧ ∃ es, Bs[s]? = some es ∧ IsBatch K P x.g x.a V (.ofNat s) (before Bs s) es
   | .places, b => P.v.frozen = true ∧ x.len = 264 ∧ Places Q P x.g x.a b
   | .went, i => P.v.frozen = true ∧ WentRec Q P x i
-/-- Of the places and of what left an account a record is made with the first, and stays. -/
-def Unsaid (P : Port) : Kind → Nat → Prop
+/-- Of the places and of what left an account a record is made with the first, and stays. **An entry's is made with it, and goes only when a batch took the entry or it was given back**: so one that waits has its record.
+**A batch's is made with it, if it pays anything, and goes when all that it paid was claimed**: so whoever has an exit still to come finds the record that it is claimed by. -/
+def Unsaid (P : Port) (Bs : List (List Exit)) : Kind → Nat → Prop
+  | .entry, i => i < P.v.deposits.length → i < P.v.inbox ∨ i ∈ P.v.reclaimed
+  | .batch, s => ∀ es, Bs[s]? = some es → still (Life.flows es) (before Bs s) P.v.claimed = 0
   | .places, b => ∀ j, j < 2048 → ¬ paidAt Q P.v (b * 2048 + j)
   | .went, i => KeyAt Q P.v.root i → out P.v.escaped i = 0 ∧ ∀ c, stand P.v.went i c = c
-  | _, _ => True
 
 /-- **What is to be said of the account `x` with the address `k`.** -/
 structure Rec (P : Port) (Bs : List (List Exit)) (k : Dg) (x : Acc) : Prop where
   says : ∀ {t : Kind} {n : Nat}, At S I V t n k → x.own I → x.w 0 = some (Kit.word t.tag) ∧ Says_ K Q V P Bs x t n
-  unsaid : ∀ {t : Kind} {n : Nat}, At S I V t n k → ¬ x.own I → x.nobodys ∧ Unsaid Q P t n
+  unsaid : ∀ {t : Kind} {n : Nat}, At S I V t n k → ¬ x.own I → x.nobodys ∧ Unsaid Q P Bs t n
 
 /-! ## The same account -/
 
@@ -156,7 +158,7 @@ theorem dgAt4_wd (g : GuestMem) (p : Nat) : dgAt4 g (.ofNat p) = ⟨((wd g p).ge
   unfold dgAt4 wd
   rw [UInt64.ofNat_add, UInt64.ofNat_add, UInt64.ofNat_add]; rfl
 
-theorem Rec.map (h : ∀ {t : Kind} {n : Nat}, At S I V t n k → Says_ K Q V P Bs x t n → Says_ K Q V P' Bs' x t n) (u : ∀ {t : Kind} {n : Nat}, At S I V t n k → Unsaid Q P t n → Unsaid Q P' t n)
+theorem Rec.map (h : ∀ {t : Kind} {n : Nat}, At S I V t n k → Says_ K Q V P Bs x t n → Says_ K Q V P' Bs' x t n) (u : ∀ {t : Kind} {n : Nat}, At S I V t n k → Unsaid Q P Bs t n → Unsaid Q P' Bs' t n)
     (r : Rec S K Q I V P Bs k x) : Rec S K Q I V P' Bs' k x :=
   ⟨fun a o => ⟨(r.says a o).1, h a (r.says a o).2⟩, fun a o => ⟨(r.unsaid a o).1, u a (r.unsaid a o).2⟩⟩
 
@@ -240,9 +242,9 @@ theorem still_far {j : Nat} {m : List Nat} : ∀ (l : List (Dg × Nat)) (i : Nat
     simp only [still, List.mem_cons, h0, false_or]
     rw [still_far l (i + 1) fun k hk => by have := h (k + 1) (by simp; omega); omega]
 
-/-- **An entry is sent**: what was said of the others stays so. -/
-theorem Rec.sent (ts : P.sent.length = P.v.deposits.length) {back : Dg} {n now : Nat} (r : Rec S K Q I V P Bs k x) : Rec S K Q I V (P.sends back n now) Bs k x := by
-  refine r.map (fun {t m} _ h => ?_) fun {t m} _ h => ?_
+/-- **An entry is sent**: what was said of the others stays so. Its own address is not one of theirs (`ne`). -/
+theorem Rec.sent (ts : P.sent.length = P.v.deposits.length) {back : Dg} {n now : Nat} (r : Rec S K Q I V P Bs k x) (ne : ¬ At S I V .entry P.v.deposits.length k) : Rec S K Q I V (P.sends back n now) Bs k x := by
+  refine r.map (fun {t m} _ h => ?_) fun {t m} a h => ?_
   · cases t with
     | entry =>
       have h : EntryRec P x m := h
@@ -258,7 +260,8 @@ theorem Rec.sent (ts : P.sent.length = P.v.deposits.length) {back : Dg} {n now :
     | places => exact h
     | went => obtain ⟨f, a, b, c⟩ := h; exact ⟨f, a, ⟨b.paid, b.legs⟩, c⟩
   · cases t with
-    | entry | batch => trivial
+    | entry => exact fun lt => h (Nat.lt_of_le_of_ne (Nat.le_of_lt_succ (by simpa [PanZk.Zkvm.SolanaSquared.Book.Port.sends] using lt)) fun e => ne (e ▸ a))
+    | batch => exact h
     | places | went => exact h
 
 /-- **The vault is frozen.** -/
@@ -270,7 +273,8 @@ theorem Rec.froze (r : Rec S K Q I V P Bs k x) : Rec S K Q I V ⟨{ P.v with fro
     | places => exact ⟨rfl, h.2⟩
     | went => obtain ⟨f, a, b, c⟩ := h; exact ⟨rfl, a, ⟨b.paid, b.legs⟩, c⟩
   · cases t with
-    | entry | batch => trivial
+    | entry => exact h
+    | batch => exact h
     | places | went => exact h
 
 /-- **An entry goes back**: another's record says what it said. -/
@@ -288,13 +292,14 @@ theorem Rec.reclaimed {i m : Nat} (ne : ¬ At S I V .entry i k) (r : Rec S K Q I
     | places => exact h
     | went => obtain ⟨f, a, b, c⟩ := h; exact ⟨f, a, ⟨b.paid, b.legs⟩, c⟩
   · cases t with
-    | entry | batch => trivial
+    | entry => exact fun lt => (h lt).imp id (List.mem_cons_of_mem _)
+    | batch => exact h
     | places | went => exact h
 
 /-- **An exit is claimed**: another batch's record says what it said. -/
 theorem Rec.claimed_ {s i m : Nat} {es : List Exit} (his : Bs[s]? = some es) (hi : i < es.length) (ne : ¬ At S I V .batch s k) (r : Rec S K Q I V P Bs k x) :
     Rec S K Q I V (claimedPort P (before Bs s + i) m) Bs k x := by
-  refine r.map (fun {t m} a h => ?_) fun {t m} _ h => ?_
+  refine r.map (fun {t m} a h => ?_) fun {t m} a h => ?_
   · cases t with
     | entry => have h : EntryRec P x m := h; exact ⟨h.size, h.index, h.here, h.back, h.sum, h.slot, h.fresh⟩
     | batch =>
@@ -308,14 +313,18 @@ theorem Rec.claimed_ {s i m : Nat} {es : List Exit} (his : Bs[s]? = some es) (hi
     | places => exact h
     | went => obtain ⟨f, a, b, c⟩ := h; exact ⟨f, a, ⟨b.paid, b.legs⟩, c⟩
   · cases t with
-    | entry | batch => trivial
+    | entry => exact h
+    | batch => 
+      intro fs at_
+      have off : ∀ j, j < fs.length → before Bs m + j ≠ before Bs s + i := fun j hj e => ne (before_apart at_ his hj hi e ▸ a)
+      exact (still_far _ _ fun j hj => off j (by simpa [flows] using hj)).trans (h fs at_)
     | places | went => exact h
 
 /-- **A batch settles**, while nothing has left the vault. -/
-theorem Rec.settled {inbox now : Nat} {es : List Exit} {root : Dg} (live : P.v.frozen = false) (kp : Kept' P.v) (went : P.v.went = []) (ex : P.v.exits.length = before Bs Bs.length)
-    (r : Rec S K Q I V P Bs k x) : Rec S K Q I V (Settle.settledPort P inbox es root now) (Bs ++ [es]) k x := by
+theorem Rec.settled {inbox now : Nat} {es : List Exit} {root : Dg} (live : P.v.frozen = false) (kp : Kept' P.v) (went : P.v.went = []) (ex : P.v.exits.length = before Bs Bs.length) (on : P.v.inbox ≤ inbox)
+    (made : ¬ At S I V .batch Bs.length k ∨ amt (Life.flows es) = 0) (r : Rec S K Q I V P Bs k x) : Rec S K Q I V (Settle.settledPort P inbox es root now) (Bs ++ [es]) k x := by
   have none_ := (kp.live live).2
-  refine r.map (fun {t m} a h => ?_) fun {t m} _ h => ?_
+  refine r.map (fun {t m} a h => ?_) fun {t m} a h => ?_
   · cases t with
     | entry => have h : EntryRec P x m := h; exact ⟨h.size, h.index, h.here, h.back, h.sum, h.slot, h.fresh⟩
     | batch =>
@@ -329,7 +338,20 @@ theorem Rec.settled {inbox now : Nat} {es : List Exit} {root : Dg} (live : P.v.f
     | places => exact absurd (live.symm.trans h.1) (by decide)
     | went => exact absurd (live.symm.trans h.1) (by decide)
   · cases t with
-    | entry | batch => trivial
+    | entry => exact fun lt => (h lt).imp (Nat.lt_of_lt_of_le · on) id
+    | batch => 
+      intro fs at_
+      rcases Nat.lt_trichotomy m Bs.length with lt | e | lt
+      · rw [before_append (Nat.le_of_lt lt)]
+        exact h fs ((List.getElem?_append_left lt).symm.trans at_)
+      · subst e
+        rcases made with no | z
+        · exact absurd a no
+        · obtain rfl : es = fs := by simpa using at_
+          have := gone_still (Life.flows es) (before (Bs ++ [es]) Bs.length) P.v.claimed
+          show still _ _ P.v.claimed = 0
+          omega
+      · rw [List.getElem?_eq_none (by simp; omega)] at at_; cases at_
     | places => exact fun j _ q => by have := q.1; simp [placed, Settle.settledPort, none_] at this
     | went => exact fun _ => ⟨by show out P.v.escaped m = 0; rw [none_]; rfl, fun c => by show stand P.v.went m c = c; rw [went]; rfl⟩
 
@@ -348,7 +370,8 @@ theorem Rec.escaped_ {p n : Nat} (plain : ¬ KeyAt Q P.v.root p) (ne : ¬ At S I
       rw [show p / 2048 = m by omega]; exact a
     | went => obtain ⟨f, a, b, c⟩ := h; exact ⟨f, a, ⟨fun z hz => (b.paid z hz).trans (off c).symm, b.legs⟩, c⟩
   · cases t with
-    | entry | batch => trivial
+    | entry => exact h
+    | batch => exact h
     | places => exact fun j hj q => h j hj ⟨(List.mem_cons.1 q.1).resolve_left fun (e : m * 2048 + j = p) => ne (by rw [show p / 2048 = m by omega]; exact a), q.2⟩
     | went => exact fun c => ⟨(off c).trans (h c).1, (h c).2⟩
 
@@ -388,7 +411,8 @@ theorem Rec.homed {p n : Nat} {ds : List (Nat × Nat)} {sh : List (Nat × Dg)} (
       exact ⟨f, l, fun j hj => (b j hj).trans ⟨more, old (there a hj)⟩⟩
     | went => obtain ⟨f, l, b, c⟩ := h; exact ⟨f, l, ⟨fun z hz => (b.paid z hz).trans (off a c).symm, b.legs⟩, c⟩
   · cases t with
-    | entry | batch => trivial
+    | entry => exact h
+    | batch => exact h
     | places => exact fun j hj q => h j hj (old (there a hj) q)
     | went => exact fun c => ⟨(off a c).trans (h c).1, (h c).2⟩
 

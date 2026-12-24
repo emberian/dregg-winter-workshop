@@ -252,7 +252,8 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
   have first := nobodys_in (Q := s.asked) fun b hb => .inl hb
   have a : Assumes s :=
     { emitted := b
-      names := names_hold K 1
+      program_ := (names_hold K 1).prog
+      one := fun _ h => (names_hold K 1).one h
       system := nowhere K 1 (by decide)
       life := life_asked life fun r hr => heard_of fun x y h => .inr (.inl ⟨r, hr, h⟩)
       few := by show rs.length < _; rw [ers]; show 3 < _; decide
@@ -275,10 +276,11 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
       votes := fun _ => ⟨fun _ _ _ _ _ h _ => absurd h Bool.false_ne_true, fun _ _ _ _ h => absurd h Bool.false_ne_true, fun _ _ _ _ _ _ _ h _ _ => absurd h Bool.false_ne_true⟩
       signs := fun _ _ _ h => h.elim }
   refine ⟨s, a, rfl, by show rs.length = 3; rw [ers]; rfl, rfl, D.ended, ?_⟩
-  rcases solana_squared_holds a with (h | h | ⟨c, hc, -⟩) | h
+  rcases solana_squared_holds a with (h | h | ⟨c, hc, -⟩ | ⟨_, _, _, _, _, _, _, v, v', p, q, no⟩) | h
   · exact .inl h
   · exact .inr (.inl h)
   · cases hc
+  · exact absurd ((names_hold K 1).two v v' p q) no
   -- The port that the statement gives has what the record says.
   obtain ⟨P', Bs', rent', more', first_, g, l, acts, bk, -, -, -, gets⟩ := h D.ended
   have o := gets 5 (by show 4 ≤ 5; decide) (by decide)
@@ -290,7 +292,7 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
   have same : P'.v.deposits[0]? = some (backK, 5) := by
     rw [i2, ← D.untaken.2.1, i1, dg4_congr fun j hj => Option.some.inj ((w2 j hj).symm.trans (w1 j hj)), ← e2, ← e1]
     cases v1.symm.trans v2; rfl
-  refine .inr (.inr (o.entry ((held_frozen bk.held D.books.held).trans D.frozen.1) 0 backK 5 entryK senderK ?_ same (EntryRec.fresh r2) (entryK_at K 1) own (by show (W entryK).w dKind ≠ _; rw [kind]; decide) paid
+  refine .inr (.inr (o.entry ((held_frozen bk.held D.books.held).trans D.frozen.1) 0 backK 5 entryK senderK ?_ same (EntryRec.fresh r2) (entryK_at K 1) (by show (W entryK).w dKind ≠ _; rw [kind]; decide) paid
     (nowhere K 1 (by decide)) (nowhere K 1 (by decide)) ⟨?_, heard_of fun x y h => .inr (.inr h)⟩))
   · rw [word_one bk.held.inbox D.books.held.inbox, D.untaken.1]; exact Nat.le_refl _
   · exact enough 5 W (reclaimSlots vaultK entryK backK senderK) reclaimData Life.opReclaim (reclaim_allowed fun k => (D.all k).1) (by rw [reclaim_slots]; decide) (by decide) (by decide) rfl

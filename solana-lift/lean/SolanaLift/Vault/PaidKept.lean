@@ -47,15 +47,19 @@ theorem batch_there (W : Whole g D l) (B : Began g0 g c A L D l) {j : Nat} (hj :
   rw [at_]
   exact ⟨a, own, tag, len, rfl, b⟩
 
+/-- An account whose owner was not written, and that nobody has afterwards, was not this program's. -/
+theorem owner_gone {I : Dg} {a : Nat} (same : ∀ j, j < 4 → wd g' (a + (aOwner + 8 * j)) = wd g (a + (aOwner + 8 * j))) (z : (Acc.mk g' a).nobodys) (nz : I ≠ Dg.zero) : ¬ (Acc.mk g a).own I :=
+  Acc.nobodys.not_own (x := ⟨g, a⟩) (fun j hj => (same j hj).symm.trans (z j hj)) nz
+
 /-- **What the books say of it after an exit of it is claimed**, and what was done to it. -/
 theorem batch_claimed (W : Whole g D l) (B : Began g0 g c A L D l) (ad : Addresses S (progOf g D l) V) (nz : progOf g D l ≠ Dg.zero) {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) {j : Nat}
     (p : Place ε U g A D l c j) (kept : batchKept (j + 1) o = true) {k : Dg} {seq : UInt64} {es : List Exit} (a : At S (progOf g D l) V .batch seq.toNat k) (own : (Acc.mk g (A j)).own (progOf g D l))
     (tag : (Acc.mk g (A j)).w 0 = some (Kit.word "SSQBATCH")) (len : (Acc.mk g (A j)).len = batchLen) (at_ : Bs[seq.toNat]? = some es)
-    (after : IsBatch K P' g' (A j) V seq (before Bs seq.toNat) es ∨ (Acc.mk g' (A j)).nobodys) :
+    (after : IsBatch K P' g' (A j) V seq (before Bs seq.toNat) es ∨ (Acc.mk g' (A j)).nobodys) (none_ : (Acc.mk g' (A j)).nobodys → still (Life.flows es) (before Bs seq.toNat) P'.v.claimed = 0) :
     Rec S K Q (progOf g D l) V P' Bs k ⟨g', A j⟩ ∧ Did S Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩ := by
   have ne := fun u h => names_apart .batch u h
   have told : Kit.word "SSQBATCH" = Settle.checkTag → Tx ⟨g, A j⟩ → (Acc.mk g' (A j)).own (progOf g D l) → Tx ⟨g', A j⟩ := fun e => absurd e (ne _ (by simp [otherNames]))
-  have shut : (Acc.mk g' (A j)).nobodys → _ := fun z => (⟨⟨fun _ q => absurd q (z.not_own nz), fun {t m} a' _ => ⟨z, by obtain ⟨rfl, -⟩ := ad.two a a'; trivial⟩⟩,
+  have shut : (Acc.mk g' (A j)).nobodys → _ := fun z => (⟨⟨fun _ q => absurd q (z.not_own nz), fun {t m} a' _ => ⟨z, by obtain ⟨rfl, rfl⟩ := ad.two a a'; exact fun fs hf => by cases at_.symm.trans hf; exact none_ z⟩⟩,
     .kept _ own tag (.kind a) told (.inl ⟨ne _ (by simp [otherNames]), z⟩)⟩ : Rec S K Q (progOf g D l) V P' Bs k ⟨g', A j⟩ ∧ Did S Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩)
   rcases after with b | z
   · rcases Bool.or_eq_true_iff.1 kept with h | h
@@ -120,7 +124,7 @@ theorem claim_kept (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Kept H N
   obtain ⟨a, own, tag, len, at_, -⟩ := batch_there st.whole B c1 (right 1 c1) ours place
   rcases z with bad | ⟨m, -, ⟨hi, -⟩, acts, held, paid, rec, same, -⟩
   · exact .inl ⟨_, to, at_, whom.imp (fun e => ⟨2, lt 2 (by decide), e⟩) (·.1), by rw [is] at bad; exact bad⟩
-  obtain ⟨new, did⟩ := batch_claimed (Tx := Tx) (Q := Q) st.whole B st.addresses nz H' e0 eb p1 bk a own tag len at_ (rec.imp id fun z => z.1.owner)
+  obtain ⟨new, did⟩ := batch_claimed (Tx := Tx) (Q := Q) st.whole B st.addresses nz H' e0 eb p1 bk a own tag len at_ (rec.imp And.left fun z => z.1.owner) (fun z => rec.elim (fun r => absurd own (owner_gone r.2 z nz)) (·.2))
   have isr : ∀ {j : Nat} {o : Trail}, (j + 1 == 2 && batchKept (j + 1) o) = true → j = 1 := fun s => by rw [Bool.and_eq_true] at s; have := eq_of_beq s.1; omega
   refine .inr ⟨_, Bs, _, .inr (acts.wait more), mine, held, Seat.paid (P := P) H' e0 p0.there p0.base (by rw [w0] at si; exact si) paid rfl rfl seat, same,
     right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) fun k hk ne x r => r.claimed_ at_ hi fun a' => ne 1 (by decide) w1 (by simp [bk]) (st.keys _ _ hk c1 (st.addresses.one a' a)),
@@ -171,7 +175,7 @@ theorem land_kept (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Kept H N 
   obtain ⟨a, own, tag, len, at_, -⟩ := batch_there st.whole B c2 (right 2 c2) ours place
   rcases z with bad | ⟨m, -, ⟨hi, -⟩, acts, held, paid, rec, same⟩
   · exact .inl ⟨_, to, at_, .inl (whom.elim (fun e => ⟨4, lt 4 (by decide), e⟩) fun e => ⟨5, lt 5 (by decide), e⟩), by rw [is] at bad; exact bad⟩
-  obtain ⟨new, did⟩ := batch_claimed (Tx := Tx) (Q := Q) st.whole B st.addresses nz H' e0 eb p2 bk a own tag len at_ rec
+  obtain ⟨new, did⟩ := batch_claimed (Tx := Tx) (Q := Q) st.whole B st.addresses nz H' e0 eb p2 bk a own tag len at_ (rec.imp And.left And.left) (fun z => rec.elim (fun r => absurd own (owner_gone r.2 z nz)) (·.2))
   have isr : ∀ {j : Nat} {o : Trail}, (j + 1 == 3 && batchKept (j + 1) o) = true → j = 2 := fun s => by rw [Bool.and_eq_true] at s; have := eq_of_beq s.1; omega
   refine .inr ⟨_, Bs, _, .inr (acts.wait more), mine, held, Seat.paid (P := P) H' e0 p1.there p1.base si paid rfl rfl seat, same,
     right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) fun k hk ne x r => r.claimed_ at_ hi fun a' => ne 2 (by decide) w2 (by simp [bk]) (st.keys _ _ hk c2 (st.addresses.one a' a)),

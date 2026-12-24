@@ -16,7 +16,7 @@ anything; one vault of it; the proofs that L1 took for that vault; and the stake
 * **out** (`Out`): whoever has something in it has it out by transactions that need nobody else. A vault that nobody settles any more is ended by one that nobody has to sign, and one more pays an entry that no
   batch took, or a Solana account of the ledger; an exit is paid by one at any time. Each is written out: its accounts and its bytes.
 
-Or one of three things happened (`Broke`), each found in what there was and not merely said to exist: two different inputs that were hashed have one digest; the coins of a proof that L1 took fell in one of
+Or one of four things happened (`Broke`), each found in what there was and not merely said to exist: two different inputs that were hashed have one digest; two records of these vaults have one address; the coins of a proof that L1 took fell in one of
 the fifteen counted cases; a binary proof that L1's check accepted is of no run. How likely those are is not said here.
 
 The program is the one that Lean writes (`emitted`), and the network that is up today does not run it. What this says is of the day on which it does.
@@ -164,20 +164,25 @@ structure Setup.Purse (who : Dg) : Prop where
 
 /-! ## What is taken for granted -/
 
-/-- **One of three things happened**, in what was hashed and in the proofs that were taken. -/
+/-- **Two records of the vaults that there are have one address**: of different vaults, of different kinds or of different numbers. An address is SHA-256 of these three, so it would be a collision of that. -/
+def Setup.OneAddress : Prop := ∃ V V' t t' n n' x, s.vaults V ∧ s.vaults V' ∧ At s.day s.program V t n x ∧ At s.day s.program V' t' n' x ∧ ¬ (V = V' ∧ t = t' ∧ n = n')
+
+/-- **One of four things happened**, in what was hashed, in the proofs that were taken and among the addresses of these vaults. -/
 def Broke : Prop :=
-  Broken turbo s.asked ∨ Met s.day s.keccak s.asked s.program s.runs ∨ ∃ c ∈ s.checks, c.Unlucky s.room ∨ c.Baseless turbo s.asked s.perm s.room
+  Broken turbo s.asked ∨ Met s.day s.keccak s.asked s.program s.runs ∨ (∃ c ∈ s.checks, c.Unlucky s.room ∨ c.Baseless turbo s.asked s.perm s.room) ∨ s.OneAddress
 
 /-- **All that is taken for granted.** Of each field the note's table says where it is proved, or what is missing. What is said of the
-program's runs is said unless one of the three things happened, so that it can be proved of the program: two batches with one digest are one batch to it.
+program's runs is said unless one of the four things happened, so that it can be proved of the program: two batches with one digest are one batch to it.
 
 `emitted` is false of Devnet today, where the vault is the program written in Rust. -/
 structure Assumes : Prop where
   /-- The program that is deployed is the one that Lean writes. -/
   emitted : build = .ok s.file
-  /-- No two of the vaults, or of their records, have one address. -/
-  names : Names s.day s.program s.vaults
-  /-- Nor is one the System program's. -/
+  /-- The program has an address of its own. -/
+  program_ : s.program ≠ Dg.zero
+  /-- The runtime derives one address for one record. -/
+  one : ∀ V, s.vaults V → ∀ {t : Kind} {n : Nat} {x y : Dg}, At s.day s.program V t n x → At s.day s.program V t n y → x = y
+  /-- The System program's is none of these. -/
   system : s.Apart Dg.zero
   /-- What happened on Solana is a life of the program: its runs, by anybody, with anything, and whatever else the runtime did. -/
   life : Life s.day s.keccak s.asked s.program s.vaults s.file s.runs s.now s.world
@@ -236,9 +241,10 @@ def Setup.Clashes (ns : List Passed) (data : List UInt8) (Bs : List (List Exit))
 /-- **Whoever has something in the vault with the port `P` and the batches `Bs`, over the ledger `l`, has it out**, at any slot `t` from now on, by one transaction, given here with its accounts and its bytes.
 It is anybody's to send: nobody signs one for the program but who pays for a record that it makes. `first` is the slot that the lease counted from when the vault was opened, and `more` the slots that key holders have. -/
 structure Out (P : Port) (Bs : List (List Exit)) (more first : Nat) (l : L2State) (t : Nat) : Prop where
-  /-- An exit is paid, whether the vault goes on or not: number `j` of batch `b`, whose record is `R`, which `by_` paid for. It is a payment (`kind`), to an address that is not the program's. -/
-  exit : ∀ (b j : Nat) (es : List Exit) (e : Exit) (R by_ : Dg), Bs[b]? = some es → es[j]? = some e → before Bs b + j ∉ P.v.claimed → e.kind = .ofNat kValue ∨ e.kind = .ofNat kBack →
-    At s.day s.program s.vault .batch b R → (s.world R).own s.program → s.PaidBy R bPayer by_ → s.Apart e.to → ¬ (s.world e.to).own s.program → s.Apart by_ →
+  /-- An exit is paid, whether the vault goes on or not: number `j` of batch `b`, which has a record at `R` while anything of it was not claimed, and `by_` paid for that. It is a payment (`kind`) of something, to an address that is
+  not the program's. -/
+  exit : ∀ (b j : Nat) (es : List Exit) (e : Exit) (R by_ : Dg), Bs[b]? = some es → es[j]? = some e → before Bs b + j ∉ P.v.claimed → 0 < e.n.toNat → e.kind = .ofNat kValue ∨ e.kind = .ofNat kBack →
+    At s.day s.program s.vault .batch b R → s.PaidBy R bPayer by_ → s.Apart e.to → ¬ (s.world e.to).own s.program → s.Apart by_ →
     let ns := reclaimSlots s.vault R e.to by_; let data := claimData b j e (treeSibs (nodeH s.keccak) 8 (leaves s.keccak s.vault (.ofNat b) es) j)
     s.Fits t ns data → s.Clashes ns data Bs ∨ s.Does t ns data (s.Gets e.to e.n.toNat 0)
   /-- When nothing was settled for the lease and the slots past it, the vault ends, if it was opened to end some day. -/
@@ -247,9 +253,9 @@ structure Out (P : Port) (Bs : List (List Exit)) (more first : Nat) (l : L2State
   /-- That is not put off from who waits. While an entry was not taken, the lease counts from no later than the end of its window, or the vault's first slot: its sender knew both when it sent. So `lease + wind` slots
   after the later of the two a batch has taken it, or one transaction ends the vault (`ends`) and one more gives it back (`entry`). -/
   waits : ∀ i sent, P.v.inbox ≤ i → P.sent[i]? = some sent → P.v.settledAt ≤ max (sent + (P.window + more)) first
-  /-- A vault that ended gives back an entry that no batch took, while its record `E` is there, which `by_` paid for. An account that crossed goes back by another instruction, of which nothing is said. -/
+  /-- A vault that ended gives back an entry that no batch took. Its record is at `E`, and `by_` paid for that. An account that crossed goes back by another instruction, of which nothing is said. -/
   entry : P.v.frozen = true → ∀ (i : Nat) (to : Dg) (n : Nat) (E by_ : Dg), P.v.inbox ≤ i → P.v.deposits[i]? = some (to, n) → i ∉ P.v.reclaimed →
-    At s.day s.program s.vault .entry i E → (s.world E).own s.program → (s.world E).w dKind ≠ some (.ofNat kAccount) → s.PaidBy E dPayer by_ → s.Apart to → s.Apart by_ →
+    At s.day s.program s.vault .entry i E → (s.world E).w dKind ≠ some (.ofNat kAccount) → s.PaidBy E dPayer by_ → s.Apart to → s.Apart by_ →
     let ns := reclaimSlots s.vault E to by_
     s.Fits t ns reclaimData → s.Does t ns reclaimData (s.Gets to n 0)
   /-- And it pays each Solana account of the ledger that was not paid, at its own address, all that it has there; `who` sends it, the account itself or anybody, and pays for the record `R` of its place if that is not there.
@@ -277,6 +283,12 @@ theorem Setup.takes_ : Takes turbo s.asked s.perm s.be s.instance_ := everything
 
 variable {s}
 
+/-- No two records have one address, unless that is what happened. -/
+theorem Assumes.names (a : Assumes s) (ok : ¬ Broke s) : Names s.day s.program s.vaults where
+  prog := a.program_
+  one h _ _ _ _ p q := a.one _ h p q
+  two h h' _ _ _ _ _ p q := Classical.byContradiction fun no => ok (.inr (.inr (.inr ⟨_, _, _, _, _, _, _, h, h', p, q, no⟩)))
+
 theorem story_carried (a : Assumes s) (ok : ¬ Broke s) : Carries s.Story s.day s.keccak s.asked s.native s.program s.runs := by
   have nb : ¬ Broken turbo s.asked := fun b => ok (.inl b)
   haveI : Nonempty (Evident M) := ⟨.inr none⟩
@@ -299,19 +311,32 @@ theorem story_carried (a : Assumes s) (ok : ¬ Broke s) : Carries s.Story s.day 
     · exact grounded_acts nb (bookCfg_ok nb _) s.takes_ act reached (fun moved => by
         obtain ⟨c, hc, sh⟩ := (a.shown r hr P P' took moved).resolve_left ok
         rcases shown_proved (π := s.perm) sh with u | u | p
-        · exact absurd (.inr (.inr ⟨c, hc, .inl u⟩)) ok
-        · exact absurd (.inr (.inr ⟨c, hc, .inr u⟩)) ok
+        · exact absurd (.inr (.inr (.inl ⟨c, hc, .inl u⟩))) ok
+        · exact absurd (.inr (.inr (.inl ⟨c, hc, .inr u⟩))) ok
         · exact p) ⟨acts, l, run, u, i, homed⟩
     · by_cases q : Moved P.v P'.v
       · exact .inr ((a.certified r hr P P' took q).resolve_left ok)
       · have e : P'.v.root = P.v.root := (Classical.not_not.1 q).1
         exact tip.imp (e.trans ·) fun c => by show s.Certified P'.v.root; rw [e]; exact c
 
-/-- All that is so of this life at this moment, unless one of the three things happened. -/
-theorem Assumes.stands (a : Assumes s) (ok : ¬ Broke s) : StandsWith s.Story s.day (WasTold s.keccak) s.keccak s.asked s.program s.vaults s.runs.length s.now s.world :=
-  ((the_closed_world_stands a.emitted a.names a.life (story_carried a ok) a.few a.soon).resolve_left fun b => ok (.inl b)).resolve_left fun m => ok (.inr (.inl m))
+/-- **An entry that waits has its record**: at its address is an account of the program. -/
+theorem an_entry_has_its_record {W : World} {P : Port} {Bs : List (List Exit)} {rent more i n : Nat} {to E' : Dg} (bk : s.Books W P Bs rent more) (at_ : At s.day s.program s.vault .entry i E') (un : P.v.inbox ≤ i)
+    (is : P.v.deposits[i]? = some (to, n)) (fresh : i ∉ P.v.reclaimed) : (W E').own s.program :=
+  Classical.byContradiction fun no => ((bk.recs E').unsaid at_ no).2 (List.getElem?_eq_some_iff.1 is).1 |>.elim (fun lt => absurd un (Nat.not_le.2 lt)) fresh
 
-/-- **What a user of SolanaSquared has**, whoever sent whatever: the vault is safe, what it settled is final, and what is theirs they have out alone; or one of three things happened that nobody is known to be
+/-- **And so has a batch of which something was not claimed.** -/
+theorem a_claim_has_its_record {W : World} {P : Port} {Bs : List (List Exit)} {rent more b j : Nat} {es : List Exit} {e : Exit} {R : Dg} (bk : s.Books W P Bs rent more) (at_ : At s.day s.program s.vault .batch b R)
+    (hs : Bs[b]? = some es) (is : es[j]? = some e) (fresh : before Bs b + j ∉ P.v.claimed) (pos : 0 < e.n.toNat) : (W R).own s.program :=
+  Classical.byContradiction fun no => by
+    have z := ((bk.recs R).unsaid at_ no).2 es hs
+    have := PanZk.Zkvm.SolanaSquared.Book.still_ge fresh (Life.flows es) (before Bs b) (Nat.le_add_right _ _) (n := e.n.toNat) (to := e.to) (by rw [Nat.add_sub_cancel_left, Life.flows, List.getElem?_map, is]; rfl)
+    omega
+
+/-- All that is so of this life at this moment, unless one of the four things happened. -/
+theorem Assumes.stands (a : Assumes s) (ok : ¬ Broke s) : StandsWith s.Story s.day (WasTold s.keccak) s.keccak s.asked s.program s.vaults s.runs.length s.now s.world :=
+  ((the_closed_world_stands a.emitted (a.names ok) a.life (story_carried a ok) a.few a.soon).resolve_left fun b => ok (.inl b)).resolve_left fun m => ok (.inr (.inl m))
+
+/-- **What a user of SolanaSquared has**, whoever sent whatever: the vault is safe, what it settled is final, and what is theirs they have out alone; or one of four things happened that nobody is known to be
 able to bring about. -/
 theorem solana_squared_holds (a : Assumes s) : Broke s ∨ Holds s := by
   by_cases ok : Broke s
@@ -332,25 +357,27 @@ theorem solana_squared_holds (a : Assumes s) : Broke s ∨ Holds s := by
   obtain ⟨host, Sv, Py, Rn⟩ := a.up t on small
   have hV := st.begun _ iv
   refine ⟨?_, ?_, fun j sent un hs => waits.untaken j sent un hs, ?_, ?_⟩
-  · intro b j es e R by_ hs is fresh kind at_R own paid to_ other from_ ns data ⟨⟨vm, k, En, hm, pays⟩, heard⟩
+  · intro b j es e R by_ hs is fresh pos kind at_R paid to_ other from_ ns data ⟨⟨vm, k, En, hm, pays⟩, heard⟩
+    have own : (s.world R).own s.program := a_claim_has_its_record books at_R hs is fresh pos
     obtain ⟨yp, y1, y2⟩ := paid
-    obtain ⟨g', m, B, c | ⟨next, -, -, -, y, y', h1, h2, h3⟩⟩ := anyone_claims a.emitted a.names a.life st a.few small on host Sv iv le since early books hs is fresh kind at_R own ⟨y1, y2⟩
+    obtain ⟨g', m, B, c | ⟨next, -, -, -, y, y', h1, h2, h3⟩⟩ := anyone_claims a.emitted (a.names ok) a.life st a.few small on host Sv iv le since early books hs is fresh kind at_R own ⟨y1, y2⟩
       ⟨(to_ _ hV).1, fun e => (to_ _ hV).2 _ _ (e ▸ at_R), (from_ _ hV).1, fun e => (from_ _ hV).2 _ _ (e ▸ at_R)⟩ (fun x hx _ => by rcases hx with rfl | rfl <;> assumption) (fun o => absurd o other)
       (fun x _ => (a.accounts x).1) (fun x _ => (a.accounts x).2) rfl heard En hm pays
     · exact .inl ⟨m, B, c⟩
     · exact .inr ⟨_, next, y, y', h1, h2, h3⟩
   · intro live wind late ⟨⟨vm, k, En, hm, pays⟩, heard⟩
-    obtain ⟨W', P', Bs', rent', next, -, bk', e, -⟩ := anyone_freezes a.emitted a.names a.life st a.few small on host Sv iv (a.accounts _).1 le since early books live wind late heard En hm pays
+    obtain ⟨W', P', Bs', rent', next, -, bk', e, -⟩ := anyone_freezes a.emitted (a.names ok) a.life st a.few small on host Sv iv (a.accounts _).1 le since early books live wind late heard En hm pays
     exact ⟨W', next, P', Bs', rent', bk', e⟩
-  · intro froz i to n E by_ un is fresh at_E own kind paid to_ from_ ns ⟨⟨vm, k, En, hm, pays⟩, heard⟩
+  · intro froz i to n E by_ un is fresh at_E kind paid to_ from_ ns ⟨⟨vm, k, En, hm, pays⟩, heard⟩
+    have own : (s.world E).own s.program := an_entry_has_its_record books at_E un is fresh
     obtain ⟨yp, y1, y2⟩ := paid
-    obtain ⟨W', P', Bs', rent', y, y', next, bk', h1, h2, h3⟩ := anyone_reclaims a.emitted a.names a.life st a.few small on host Sv iv le since early books froz is un fresh at_E own kind ⟨y1, y2⟩ ⟨to_, from_⟩
+    obtain ⟨W', P', Bs', rent', y, y', next, bk', h1, h2, h3⟩ := anyone_reclaims a.emitted (a.names ok) a.life st a.few small on host Sv iv le since early books froz is un fresh at_E own kind ⟨y1, y2⟩ ⟨to_, from_⟩
       (fun x _ => (a.accounts x).1) (fun x _ => (a.accounts x).2) heard En hm pays
     exact ⟨W', next, y, y', h1, h2, h3⟩
   · intro froz tail e he sol_ pos fresh R who at_R room to_ other nz purse ns data ⟨⟨vm, k, En, hm, pays⟩, heard⟩
     obtain ⟨x, kd, n, p, q, rec, k0, k3, worth, most⟩ := solanas_record (k := e.1) (u.good.ledger.accounts e he) sol_
     have opens := opening_opens u.good he
-    obtain ⟨g', m, B, next, -, -, -, y, y', h1, h2, h3⟩ := anyone_escapes a.emitted a.names a.life st a.few small on host Sv Py Rn nb iv le since early books froz tail (O := openingOf l e.1 e.2) (key := nar e.1) rec
+    obtain ⟨g', m, B, next, -, -, -, y, y', h1, h2, h3⟩ := anyone_escapes a.emitted (a.names ok) a.life st a.few small on host Sv Py Rn nb iv le since early books froz tail (O := openingOf l e.1 e.2) (key := nar e.1) rec
       (treeSibs_length ..) (by refine Eq.trans u.root (Eq.trans opens.symm ?_); rw [i]; rfl) ⟨k0, k3⟩ (fun z => by rw [z] at worth; have : (0 : UInt64).toNat = 0 := rfl; omega) most (by rw [worth]; exact left_fits nb reached u he (out_none fresh))
       (fun p => fresh p.1) at_R other ⟨(to_ _ hV).1, fun e' => (to_ _ hV).2 _ _ (e' ▸ at_R), nz, purse.some_⟩ (fun _ => to_) purse.apart a.system
       (fun no => ⟨room.resolve_left no, purse.plain, purse.empty, purse.has⟩) (fun x _ => (a.accounts x).1) (fun x _ => (a.accounts x).2) heard En hm pays

@@ -722,7 +722,8 @@ theorem ran_feet {out : Assembled} (b : build = .ok out) (names : Names S₀ I V
         · rw [tn.rest k fun i hi e => h ⟨i, hi, e⟩]; exact old
       refine ⟨fun a o => absurd o ((none_ a).not_own nz), fun {t n} a _ => ⟨none_ a, ?_⟩⟩
       cases t with
-      | entry | batch => trivial
+      | entry => exact fun h => absurd h (Nat.not_lt_zero _)
+      | batch => exact fun _ h => by cases h
       | places => exact fun j _ q => by have := q.1; simp [placed, fresh_] at this
       | went => exact fun _ => ⟨rfl, fun _ => rfl⟩
   · exact .inr (plain_ (check_close_foot T Y B W0 (by rw [eI]; exact nz) r))

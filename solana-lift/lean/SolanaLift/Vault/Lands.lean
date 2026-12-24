@@ -219,9 +219,9 @@ def landPays (o : Trail) : Bool :=
   let l (p : Nat) (v : V) : Bool := Sym.look .b8 2 p o.at_.sym.cells = some v
   keeps o.at_.sym 2 fields && Sym.look .b1 2 (aData + vFrozen) o.at_.sym.cells = some (.old .b1 2 (aData + vFrozen)) && l (aData + vClaimed) (.bin .add (was 2 vClaimed) asked) && l aLamports (.bin .sub (lam 2) asked) &&
   tagFree o.at_ && [⟨.le, asked, .bin .sub most (was 2 vClaimed), true⟩, ⟨.le, asked, lam 2, true⟩].all fun f : Fact => [f] ∈ o.at_.sym.facts
-/-- And the batch's record: what is left in it is less by that, and no other byte of it was written; or it is nobody's. -/
+/-- And the batch's record: what is left in it is less by that, and no other byte of it was written; or nothing is left, and it is nobody's. -/
 def landLeaves (who : Nat → Nat) (o : Trail) : Bool :=
-  [⟨.le, asked, was 3 bLeft, true⟩] ∈ o.at_.sym.facts && ((List.range 4).all (fun j => Sym.look .b8 3 (aOwner + 8 * j) o.at_.sym.cells = some (.lit 0)) ||
+  [⟨.le, asked, was 3 bLeft, true⟩] ∈ o.at_.sym.facts && ([⟨.ne, .bin .sub (was 3 bLeft) asked, .lit 0, false⟩] ∈ o.at_.sym.facts && (List.range 4).all (fun j => Sym.look .b8 3 (aOwner + 8 * j) o.at_.sym.cells = some (.lit 0)) ||
     o.at_.sym.cells.all (·.only (regionsOf Ks who) 3 (sf bLeft) 8) && Sym.look .b8 3 (sf bLeft) o.at_.sym.cells = some (.bin .sub (was 3 bLeft) asked))
 def landWs (who : Nat → Nat) : List (Nat × V) := (landPs who).map fun x => (x.1, .ptr x.2 0)
 def payRuns (who : Nat → Nat) : Bool := match sweep (regionsOf Ks who) (landJ who) 4000 ⟨⟨{ words (landWs who) with facts := [] }, [], landTail⟩, []⟩ with
@@ -247,7 +247,8 @@ theorem land_acts (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (B : Began 
       (to = dgOf g (.ofNat (A 4 + aKey)) ∨ to = dgOf g (.ofNat (A 5 + aKey))) ∧ (Collides K (dgOf g (.ofNat (A 1 + aKey))) (wAt g (.ofNat (D + cSeq))) es (sibsOf g D) i (claimExit g D to) ∨
       ∃ m, P.v.exits[first + i]? = some (to, m) ∧ (i < es.length ∧ first + i ∉ P.v.claimed) ∧ Acts H Q N vault now P [(to, m)] (claimedPort P (first + i) m) ∧ Held (claimedPort P (first + i) m) rent g' (A 1) ∧
         Paid (claimedPort P (first + i) m) g' (A 1) ∧
-        (IsBatch K (claimedPort P (first + i) m) g' (A 2) (dgOf g (.ofNat (A 1 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∨ ∀ j, j < 4 → wd g' (A 2 + (aOwner + 8 * j)) = some 0) ∧ TagSame g g') := by
+        (IsBatch K (claimedPort P (first + i) m) g' (A 2) (dgOf g (.ofNat (A 1 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∧ (∀ j, j < 4 → wd g' (A 2 + (aOwner + 8 * j)) = wd g (A 2 + (aOwner + 8 * j))) ∨
+          (∀ j, j < 4 → wd g' (A 2 + (aOwner + 8 * j)) = some 0) ∧ still (flows es) first (claimedPort P (first + i) m).v.claimed = 0) ∧ TagSame g g') := by
   have W := B.walked
   have F := B.flat
   have few := W.few; have hi := W.high; have lo := W.low
@@ -497,27 +498,18 @@ theorem land_acts (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (B : Began 
   have away : ∀ {p k : Nat}, p + k ≤ 232 ∨ 264 ≤ p → p + k ≤ 10328 → Off [(heap, 32768), (A 2 + (sf bClaimed + ix.toNat / 8), 1)] (A 2 + p) k := fun h1 h2 x hx => by
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
     rcases hx with rfl | rfl <;> simp only <;> omega
-  have record : IsBatch K (claimedPort P (first + ix.toNat) ya.toNat) g' (A 2) (dgOf g (.ofNat (A 1 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∨ ∀ j, j < 4 → wd g' (A 2 + (aOwner + 8 * j)) = some 0 := by
+  have record : IsBatch K (claimedPort P (first + ix.toNat) ya.toNat) g' (A 2) (dgOf g (.ofNat (A 1 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∧ (∀ j, j < 4 → wd g' (A 2 + (aOwner + 8 * j)) = wd g (A 2 + (aOwner + 8 * j))) ∨
+      (∀ j, j < 4 → wd g' (A 2 + (aOwner + 8 * j)) = some 0) ∧ still (flows es) first (claimedPort P (first + ix.toNat) ya.toNat).v.claimed = 0 := by
     have at3 : ∀ p, ε'.at_ 3 p = .ofNat (A 2 + p) := fun p => congrArg (fun a => UInt64.ofNat (a + p)) b3'
     simp only [landLeaves, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, List.all_eq_true (l := List.range 4), List.mem_range] at leaves_
-    obtain ⟨f3, z | ⟨only, lk⟩⟩ := leaves_
-    · refine .inr fun j hj => ?_
-      obtain ⟨x, hx⟩ := there (w := .b8) (p := A 2 + (aOwner + 8 * j)) (by omega) (by simp only [size, aOwner]; omega)
-      have := K'.field (w := .b8) (r := 3) (o := aOwner + 8 * j) mem.2.2.2 (by show aOwner + 8 * j + 8 ≤ 10328; simp only [aOwner]; omega) (z j hj) (y := x) (by
-        rw [e0', at3]; exact (K3.wd F (by simp only [aOwner]; omega) (away (by simp only [aOwner]; omega) (by simp only [aOwner]; omega))).trans hx)
-      rw [at3] at this; exact this
-    · refine .inl ?_
+    obtain ⟨f3, ⟨fz, z⟩ | ⟨only, lk⟩⟩ := leaves_
+    all_goals
       obtain ⟨xl, l1, l2⟩ := E.left
       have l1' : wd m3 (A 2 + sf bLeft) = some xl := (K3.wd F (by omega) (away (by omega) (by omega))).trans l1
       have vb : (was 3 bLeft).val ε' = xl := old' b3' l1'
       have g3 := K'.fact f3
       simp only [Fact.holds, evalJcc64, decide_eq_true_eq] at g3
       rw [va, vb] at g3
-      have fr := K'.frame
-      rw [e0'] at fr
-      have offs : ∀ {p k : Nat}, p + k ≤ 224 ∨ 232 ≤ p → p + k ≤ 10328 → Off (o'.at_.sym.cells.map (·.range ε'.base ε'.ext)) (A 2 + p) k := fun h1 h2 => by
-        have := only_off K' (r := 3) (p := sf bLeft) (n := 8) mem.2.2.2 (by decide) only (h1.imp (fun h => by omega) fun h => by omega) (show _ ≤ 10328 from h2)
-        rwa [b3'] at this
       have en : (claimExit g D (dgOf g (.ofNat (t + aKey)))).n.toNat = ya.toNat := congrArg UInt64.toNat am
       have less : still (flows es) first ((first + ix.toNat) :: P.v.claimed) + ya.toNat = still (flows es) first P.v.claimed := by
         have h1 : (flows es)[first + ix.toNat - first]? = some (dgOf g (.ofNat (t + aKey)), ya.toNat) := by
@@ -526,7 +518,31 @@ theorem land_acts (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) (B : Began 
         have h3 := gone_still (flows es) first P.v.claimed
         have h4 := gone_still (flows es) first ((first + ix.toNat) :: P.v.claimed)
         omega
-      refine ⟨E.few, E.run, ?_, fun j hj => ?_, (V.bin .sub (was 3 bLeft) asked).val ε', ?_, ?_⟩
+    · refine .inr ⟨fun j hj => ?_, by
+        have f := K'.fact fz
+        simp only [Fact.holds, evalJcc64] at f
+        have f : (was 3 bLeft).val ε' - asked.val ε' = 0 := by simpa [V.val, Bop.val] using f
+        rw [vb, va] at f
+        have f := congrArg UInt64.toNat f
+        rw [UInt64.toNat_sub_of_le _ _ g3, show (0 : UInt64).toNat = 0 from rfl] at f
+        have g3 := UInt64.le_iff_toNat_le.1 g3
+        show still (flows es) first ((first + ix.toNat) :: P.v.claimed) = 0
+        omega⟩
+      obtain ⟨x, hx⟩ := there (w := .b8) (p := A 2 + (aOwner + 8 * j)) (by omega) (by simp only [size, aOwner]; omega)
+      have := K'.field (w := .b8) (r := 3) (o := aOwner + 8 * j) mem.2.2.2 (by show aOwner + 8 * j + 8 ≤ 10328; simp only [aOwner]; omega) (z j hj) (y := x) (by
+        rw [e0', at3]; exact (K3.wd F (by simp only [aOwner]; omega) (away (by simp only [aOwner]; omega) (by simp only [aOwner]; omega))).trans hx)
+      rw [at3] at this; exact this
+    · refine .inl ?_
+      have fr := K'.frame
+      rw [e0'] at fr
+      have offs : ∀ {p k : Nat}, p + k ≤ 224 ∨ 232 ≤ p → p + k ≤ 10328 → Off (o'.at_.sym.cells.map (·.range ε'.base ε'.ext)) (A 2 + p) k := fun h1 h2 => by
+        have := only_off K' (r := 3) (p := sf bLeft) (n := 8) mem.2.2.2 (by decide) only (h1.imp (fun h => by omega) fun h => by omega) (show _ ≤ 10328 from h2)
+        rwa [b3'] at this
+      refine ⟨⟨E.few, E.run, ?_, fun j hj => ?_, (V.bin .sub (was 3 bLeft) asked).val ε', ?_, ?_⟩, fun j hj => ?_⟩
+      rotate_right
+      · -- Its owner was not written.
+        have ao : aOwner = 40 := rfl
+        exact (fr.wd K3.flat (by omega) (offs (by omega) (by omega))).trans (K3.wd F (by omega) (away (by omega) (by omega)))
       · rw [fr.dg (by rw [lit_toNat (by omega)]; exact offs (by omega) (by omega)) (by rw [lit_toNat (by omega)]; omega), K3.dg (by rw [lit_toNat (by omega)]; exact away (by omega) (by omega)) (by rw [lit_toNat (by omega)]; omega)]
         exact E.root
       · have byte_ : ∀ {W : List (Nat × Nat)} {a b : GuestMem}, Keeps W a b → Off W (A 2 + (sf bClaimed + j / 8)) 1 → Life.taken b (A 2) j = Life.taken a (A 2) j := fun k h => by

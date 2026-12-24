@@ -1209,7 +1209,7 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
       (Collides K (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) es (sibsOf g D) i (claimExit g D to) ∨
         ∃ m, P.v.exits[first + i]? = some (to, m) ∧ (i < es.length ∧ first + i ∉ P.v.claimed) ∧ Acts H Q N vault now P [(to, m)] (claimedPort P (first + i) m) ∧
           Held (claimedPort P (first + i) m) rent g' (A 0) ∧ Paid (claimedPort P (first + i) m) g' (A 0) ∧
-          (IsBatch K (claimedPort P (first + i) m) g' (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∨
+          (IsBatch K (claimedPort P (first + i) m) g' (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∧ (∀ j, j < 4 → wd g' (A 1 + (aOwner + 8 * j)) = wd g (A 1 + (aOwner + 8 * j))) ∨
             Closed g' (A 1) ∧ still (flows es) first (claimedPort P (first + i) m).v.claimed = 0) ∧
           TagSame g g' ∧ ∃ y y', wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + m ≤ y'.toNat) := by
   have c4 : c = 4 := count_first (N := 4) B (by decide) h
@@ -1413,7 +1413,15 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
           rw [lit_toNat (by omega)]; intro x hx
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
           rcases hx with rfl | rfl | rfl | rfl <;> dsimp only <;> omega
-        refine ⟨E.few, E.run, ?_, fun j hj => ?_, _, after mem.2.1 b2 (by decide) ll l1', ?_⟩
+        refine ⟨⟨E.few, E.run, ?_, fun j hj => ?_, _, after mem.2.1 b2 (by decide) ll l1', ?_⟩, fun j hj => ?_⟩
+        rotate_right
+        · -- Its owner was not written.
+          have ao : aOwner = 40 := rfl
+          refine (fr.wd (p := A 1 + (aOwner + 8 * j)) K2.flat (by omega) fun x hx => ?_).trans (K2.wd (p := A 1 + (aOwner + 8 * j)) F (by omega) fun x hx => ?_)
+          · have := offs (aOwner + 8 * j) 8 (.inl (by omega)) x hx
+            rwa [lit_toNat (by omega)] at this
+          · simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+            rcases hx with rfl | rfl <;> dsimp only <;> omega
         · rw [fr.dg (offs _ _ (by omega)) (by rw [lit_toNat (by omega)]; omega), K2.dg ?_ (by rw [lit_toNat (by omega)]; omega)]
           · exact E.root
           · rw [lit_toNat (by omega)]; intro x hx
@@ -1482,7 +1490,7 @@ theorem vault_claims {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : D
   refine ⟨c4, i, to, E.1, whom, z.imp id fun ⟨m, is, fresh, acts, held, paid, rec, tag, y, y', h1, h2, h3⟩ => ?_⟩
   rw [at_val] at t
   rw [fin (by rw [at_val]; exact tag _ t)]
-  exact ⟨m, is, fresh.2, acts, held, paid, rec, y, y', h1, h2, h3⟩
+  exact ⟨m, is, fresh.2, acts, held, paid, rec.imp And.left id, y, y', h1, h2, h3⟩
 
 #assert_std_axioms claim_looks claim_acts vault_claims
 end Life

@@ -26,7 +26,8 @@ alone who agreed to it. Where Solana ran the message itself, a wallet that was d
 the slots after it is ended by one, which nobody has to sign, if it was opened to end some day (`wind` is not 0). Then one pays back each entry that no batch took, and one pays each Solana account of the ledger all that it
 has there. An entry's sender knows, when it is sent, the slot by which that is so.
 
-**What `Broke` says.** One of three things happened, each found in what there was: two hashed inputs have one digest (`Broken`, `Met`); a proof that Solana took had coins in one of the fifteen cases of `accepted_whole`
+**What `Broke` says.** One of four things happened, each found in what there was: two hashed inputs have one digest (`Broken`, `Met`); two records of these vaults have one address (`Setup.OneAddress`), which are
+SHA-256 of the vault, the kind and the number; a proof that Solana took had coins in one of the fifteen cases of `accepted_whole`
 (`Unlucky`); or its binary proof is accepted and is of no run of the book (`Baseless`). They are no premises, for no theorem will ever say that they cannot happen. What is owed for each is a bound.
 
 **What it takes for granted.** Every premise, and who meets it. A field of `Assumes` goes when its proof is there.
@@ -35,7 +36,7 @@ has there. An entry's sender knows, when it is sent, the slot by which that is s
 |---|---|---|
 | `emitted` | the deployed program is the one that Lean writes | **False of Devnet today.** The check of a binary proof and most claims are written in Lean since 24 December, in `NodeProgram` and without a theorem of what they mean; the stakers' instructions and the newer ways out have none either. Then a deployment |
 | `life` | what happened on Solana is a `Life` of the program | **False of Solana's layout today**: accounts are handed over as regions of their own, and `Life` has them in one buffer. Beyond that, half is a theorem: a transaction that does not name the program leaves its accounts alone (`Whole.left_alone`). Missing: that a run inside a transaction is a `Turn`, that nobody makes an account at a vault's address, the end of a slot, and that the program's file stays |
-| `names`, `system` | no two of the vaults there are, or of their records, have one address, and none is the System program's | open for good: it would be a collision of SHA-256 among the addresses derived. To be a case of `Broke` |
+| `one`, `system`, `program_` | the runtime derives one address for one record; the System program's address, which is 32 zeros, is no record's, and is not the program's | the first about Agave, and `OneRuntime` does it; the second is open for good: it would be an input of SHA-256 with that digest |
 | `few`, `soon`, `accounts` | fewer than 2^36 runs; a slot below 2^62; accounts have all their bytes, no more than 16 MB, and nobody has 2^62 lamports | bounds on Solana, and stay |
 | `up` | Solana goes on, and its calls do what they are for: they hash, derive addresses, tell the slot and the rent, copy, and make accounts | about Agave. Compared with the source of 4.3.2, and `Vault/OneRuntime` is a runtime that does all of it at once |
 | `genesis` | the vault was opened over the root of a ledger in which nobody has anything | a fact of each vault, that anybody can compute from its first transaction. Not computed in Lean for the one on Devnet |
@@ -54,12 +55,13 @@ proof that was taken, and none is in Lean; so of `shown` and `certified` it show
 `Whole/Fields` (`a_tick_is_proved`), with what several premises fail of.
 
 **Two transactions after one another.** `Whole/Deadline.an_entry_comes_back`: after a vault was ended, what the statement takes for granted holds of the world after it, so the two steps compose. An entry that no batch took
-comes back by two transactions that nobody else has to agree to, at any slot past the end of its window (or the vault's first slot), the lease and the slots after it. Its record has to be there still, which nobody proved.
+comes back by two transactions that nobody else has to agree to, at any slot past the end of its window (or the vault's first slot), the lease and the slots after it. Its record is there while it waits: `Unsaid` says of an entry whose record is gone that a batch
+took it or it was given back, and of a batch whose record is gone that all it paid was claimed, and every instruction keeps that.
 
 That the program does not refuse a vault's end, nor a payment, were two more premises until 24 December. They are theorems now (`anyone_freezes`, `anyone_reclaims`, `anyone_claims`, `anyone_escapes` in `Vault/`), and
 `Whole/Leaving` joins the last to the ledger: whoever has the ledger under the root has the bytes that open each account in it.
 
-For the bounds: `Broken` and `Met` have the birthday bound over what was asked. Each of the fifteen cases of `Unlucky` is counted by a theorem of `Dsig.LastProof`, and the sum is not written down for a room. For `Baseless`
+For the bounds: `Broken`, `Met` and `OneAddress` have the birthday bound over what was asked, and of a vault's records there are fewer than 2^66. Each of the fifteen cases of `Unlucky` is counted by a theorem of `Dsig.LastProof`, and the sum is not written down for a room. For `Baseless`
 the pieces are there (`accepted_binary`, the soundness of the opening and of the book's checks, `closedStepBook_sound`), and nobody has composed them.
 
 ## Three statements
@@ -129,7 +131,7 @@ what crosses. This is an invariant of every step of `apply`. `Ideal` has no step
   What they do not say. **That the units of a transaction are enough** is a premise of each (`Affords`), measured by the tests and not proved: the compiler's theorem says that a run ends well or for want of units, and counts neither.
   A settlement where the stakers certify or a committee signs has no such theorem, for its signatures and the chain's tip are not gone through, and the life that was shown has no settled batch in it. Two settlers can hold checks of two next batches:
   the first that lands makes the other's one of the past. Nothing is said of an exit to whoever settled, of an account of a
-  key, or of an account's way home; nor that the record of an entry which nobody closed is still there. After the program the runtime asks once more: an address that has nothing yet cannot be paid less than what an empty account must
+  key, or of an account's way home. That the record of an entry which waits is there, and that of a batch with something still to claim, is part of the books since 24 December (`Records.Unsaid`). After the program the runtime asks once more: an address that has nothing yet cannot be paid less than what an empty account must
   hold, so a small payment to one waits until somebody funds it. `Life` has that run all the same.
 
 ## Is this universal composability?
