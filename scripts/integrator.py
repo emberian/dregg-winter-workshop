@@ -1513,11 +1513,13 @@ def gate_lean_exes(src):
 
 
 def slow_loop(who, heavy):
-    """Runs queued gates one at a time: those of class heavy, or the others."""
+    """Runs queued gates one at a time: those of class heavy, or the others. A line of the file loop/first is a part of the rows
+    that go before the rest."""
     while True:
         try:
+            first = [x for x in (LOOP / "first").read_text().splitlines() if x.strip()] if (LOOP / "first").exists() else []
             with LOCK:
-                q = [(S["gates"][k].get("status") != "never-run", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")
+                q = [(not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") != "never-run", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")
                      and (S["gates"][k]["line"].split("\t")[5:6] == ["heavy"] and not on_gpu(S["gates"][k]["line"])) == heavy]
             if not q:
                 doing(who, "idle")
@@ -1527,7 +1529,7 @@ def slow_loop(who, heavy):
                 doing(who, f"waiting for {' and '.join(sorted(BUSY))} to end ({len(q)} in the queue)")
                 time.sleep(10)
                 continue
-            gid = min(q)[2]
+            gid = min(q)[-1]
             with LOCK:
                 j = S["gates"].get(gid, {}).get("queued")
                 if not j:
