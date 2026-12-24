@@ -1373,7 +1373,7 @@ def lagging(g, res, behind):
     second time in a row it is reported."""
     if not behind or res["status"] != "red":
         return
-    said = res.get("why") and all(re.search(r"SHA-256 mismatch|artifacts/.*No such file", w[2]) for w in res["why"])
+    said = res.get("why") and all(re.search(r"SHA-256 mismatch|digest pin mismatch|is not the book the Lean sources define|artifacts/.*No such file", w[2]) for w in res["why"])
     held = S["gates"].get(g["id"], {}).get("held", False)
     if said or g.get("late") and not held:
         res["status"] = "no-artifact-yet"
