@@ -1386,12 +1386,13 @@ def batch_loop():
                 continue
             if S["emitted"] and rev() != tested:
                 last, tested = None, rev()                       # new artifacts: the same commit again
-            if (LOOP / "pin").exists():      # one batch on a named commit
-                pick = (LOOP / "pin").read_text().strip()
+            pinned = (LOOP / "pin").exists()     # one batch now, on the commit it names or, when it is empty, on the newest
+            if pinned:
+                pick, last = (LOOP / "pin").read_text().strip() or pick, None
                 (LOOP / "pin").unlink()
             began = max((b["at"] for b in S["batches"] if not b.get("wide")), default=0)
-            waits = not FORGE and any(g.get("queued") for g in S["gates"].values()) and time.time() - began < WIDE_S
-            if not FORGE and (waits or pick == last):
+            waits = not FORGE and not pinned and any(g.get("queued") for g in S["gates"].values()) and time.time() - began < WIDE_S
+            if not FORGE and not pinned and (waits or pick == last):
                 # Nothing new, or the heavy gates of the last batch still run: one feature set, the one longest without a build.
                 k = due_set()
                 if k:
