@@ -151,7 +151,7 @@ fn notes_leave_the_frozen_vault() {
         a
     });
     let anchors: Vec<[u8; 32]> = older.chain(made.anchors().iter().copied()).collect();
-    let s = Shielded::restore(key, inst, address, 0, &leaves, anchors, &[(spent, 2), ([0x99; 32], 5)], 5).unwrap();
+    let s = Shielded::restore(key, inst, address, 0, &leaves, anchors.clone(), &[(spent, 2), ([0x99; 32], 5)], 5).unwrap();
 
     let mut accounts: Vec<(Root, Account)> = chain.ledger.accounts().map(|(k, a)| (*k, a.clone())).collect();
     accounts.push((address, step::account(&step::claims::vk_of(&VkDesc::Shielded(key)), &s.commitment())));
@@ -229,8 +229,14 @@ fn notes_leave_the_frozen_vault() {
     // And one spent in the epoch the state was settled in, in the open block.
     let now = Leaving { nullifiers: [ann_out.nullifiers[0], [0x99; 32]], ..ann_out.clone() };
     l.note_open(5, &begun(&now)).unwrap();
-    let (last_item, before) = items.split_last().unwrap();
-    before.iter().for_each(|i| drop(units(l.note_item(5, i))));
+    // In the closed blocks it is shown unspent by what was so before it was spent. Openings made for another nullifier would do that
+    // only when no spent one lies between the two, which the ledger's instance decides.
+    let earlier = Shielded::restore(key, inst, address, 0, &leaves, anchors, &[(spent, 2)], 5).unwrap().shown_unspent(&now.nullifiers).unwrap();
+    let last_item = items.last().unwrap();
+    units(l.note_item(5, &items[0]));
+    for i in &earlier[1..items.len() - 1] {
+        units(l.note_item(5, i));
+    }
     assert!(no(&l.note_item(5, last_item), No::Spent));
 
     // The port has 2,500,000 left. A spend of 3,000,000 is not paid, and one of what is left is.
