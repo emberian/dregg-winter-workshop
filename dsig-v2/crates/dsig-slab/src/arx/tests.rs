@@ -934,3 +934,31 @@ fn the_positions_sumcheck_is_the_generic_one_on_padded_tables() {
         assert_eq!((sent, point), (generic, gpoint), "{vars} variables, tables {sizes:?}");
     }
 }
+
+/// Where the second table of each product is bits, the rounds read off the bits are the generic ones, and so are the values at the end.
+#[test]
+fn the_positions_sumcheck_on_bits_is_the_one_on_their_table() {
+    let mut rng = dsig_field::rng::SplitMix64::new(43);
+    for (vars, sizes) in [(6usize, vec![6usize]), (9, vec![9, 6]), (15, vec![15, 8])] {
+        let mut words = |n: usize| -> Vec<u64> { (0..n).map(|_| rng.next_u64()).collect() };
+        let mut ext = |n: usize| -> Vec<BinExt> { words(5 * n).chunks(5).map(|c| BinExt(core::array::from_fn(|i| dsig_binfield::GF2_64::new(c[i])))).collect() };
+        let weights: Vec<Vec<BinExt>> = sizes.iter().map(|&v| ext(1 << v)).collect();
+        let challenges = ext(vars);
+        // Some words that are zero, and some weights.
+        let bits: Vec<Vec<u64>> = sizes.iter().map(|&v| words(1 << (v - 6)).into_iter().enumerate().map(|(i, x)| if i % 5 == 3 { 0 } else { x }).collect()).collect();
+        let tables: Vec<Vec<BinExt>> =
+            bits.iter().map(|b| (0..64 * b.len()).map(|i| if b[i / 64] >> (i % 64) & 1 == 1 { BinExt::ONE } else { BinExt::ZERO }).collect()).collect();
+        let answers = |sent: &mut Vec<Vec<BinExt>>, m: &[BinExt]| {
+            sent.push(m.to_vec());
+            challenges[sent.len() - 1]
+        };
+        let (mut on_bits, mut on_tables) = (Vec::new(), Vec::new());
+        let (point, at) =
+            positions_on_bits(weights.iter().cloned().zip(bits.iter().map(Vec::as_slice)).collect(), vars, |m| answers(&mut on_bits, m));
+        let same = positions_sumcheck(weights.iter().cloned().zip(tables.iter().cloned()).map(|(w, x)| [w, x]).collect(), vars, |m| answers(&mut on_tables, m));
+        assert_eq!((on_bits, &point), (on_tables, &same), "{vars} variables, tables {sizes:?}");
+        for ((x, &v), at) in tables.iter().zip(&sizes).zip(at) {
+            assert_eq!(at, dot(x, &eq_table(&point[..v])));
+        }
+    }
+}

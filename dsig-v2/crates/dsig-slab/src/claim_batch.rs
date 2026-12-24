@@ -48,7 +48,7 @@
 //! Every claim is absorbed before `gamma`: values chosen after it can cancel (`v_0 + gamma d`,
 //! `v_1 + d`).
 
-use dsig_binfield::ext::{fold_slice, mul_add_slice, pair_products_c02};
+use dsig_binfield::ext::{dot, fold_slice, mul_add_slice, pair_products_c02};
 use dsig_binfield::pcs::{lane_evals, lane_evals_multi};
 use dsig_binfield::poly::StreamingEq;
 use dsig_binfield::wire::{Reader, Writer};
@@ -841,22 +841,16 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
     let points: Vec<&[E]> = terms.iter().map(|t| t.point.as_slice()).collect();
     let banks: Vec<TermBanks<E>> = term_banks(words, &points, k);
     lap("claim batch: term banks");
-    let lanes: Vec<[E; 64]> = terms
-        .iter()
-        .zip(&banks)
-        .map(|(term, tb)| {
-            let lo = dsig_binfield::poly::eq_table(&term.point[..k]);
-            let mut s = [E::ZERO; 64];
-            for (e, bank) in lo.iter().zip(&tb.banks) {
-                if *e != E::ZERO {
-                    for (a, v) in s.iter_mut().zip(bank) {
-                        *a ^= *e * *v;
-                    }
-                }
+    let lanes: Vec<[E; 64]> = par::map_range(terms.len(), 16, |t| {
+        let lo = dsig_binfield::poly::eq_table(&terms[t].point[..k]);
+        let mut s = [E::ZERO; 64];
+        for (e, bank) in lo.iter().zip(&banks[t].banks) {
+            if *e != E::ZERO {
+                mul_add_slice(*e, bank, &mut s);
             }
-            s
-        })
-        .collect();
+        }
+        s
+    });
     let mut group_of = Vec::with_capacity(terms.len());
     let mut groups: Vec<([[E; 2]; LANE_VARS], Vec<E>)> = Vec::new();
     for (term, s) in terms.iter().zip(&lanes) {
@@ -943,22 +937,29 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
         }
     }
     let d = 1usize << k;
-    let mut gm = vec![E::ZERO; d * d];
-    for ((term, tb), &s) in terms.iter().zip(&banks).zip(&scales) {
-        if s == E::ZERO {
-            continue;
-        }
-        let lo = dsig_binfield::poly::eq_table(&term.point[..k]);
-        let beta: Vec<E> = tb.banks.iter().map(|bank| bank.iter().zip(&eq6).fold(E::ZERO, |acc, (v, e)| acc ^ (*v * *e))).collect();
-        for (x, &l) in lo.iter().enumerate() {
-            let sl = s * l;
-            if sl != E::ZERO {
-                for (y, &bv) in beta.iter().enumerate() {
-                    gm[x * d + y] ^= sl * bv;
+    let mut gm = par::fold_range(
+        terms.len(),
+        16,
+        || vec![E::ZERO; d * d],
+        |mut gm, t| {
+            if scales[t] == E::ZERO {
+                return gm;
+            }
+            let lo = dsig_binfield::poly::eq_table(&terms[t].point[..k]);
+            let beta: Vec<E> = banks[t].banks.iter().map(|bank| dot(bank, &eq6)).collect();
+            for (&l, row) in lo.iter().zip(gm.chunks_exact_mut(d)) {
+                let sl = scales[t] * l;
+                if sl != E::ZERO {
+                    mul_add_slice(sl, &beta, row);
                 }
             }
-        }
-    }
+            gm
+        },
+        |mut a, b| {
+            a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
+            a
+        },
+    );
     lap("claim batch: Gamma");
     // The families' word weights at `rho`, each block widened to whole groups of `2^k` words: the
     // first `k` rounds run on them densely (`M` on the block's words through the byte table of

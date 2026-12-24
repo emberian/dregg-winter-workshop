@@ -29,7 +29,7 @@
 //! [`crate::zk::ZkSlabProver::run_hidden`] their segments have zero blinding halves and every
 //! field element they send is padded.
 
-use dsig_binfield::ext::{dot, fold_slice, mul_add_slice, pair_products_c02, weighted_zerocheck_t0_tinf};
+use dsig_binfield::ext::{dot, fold_slice, mul_add_slice, pair_products_c02, scale_slice, weighted_zerocheck_t0_tinf};
 use dsig_binfield::poly::{
     BitSums, StreamingEq, WordBitMap, bit_column_sums, eq_at_index, eq_eval, eq_table, fold, transpose64,
 };
@@ -2984,8 +2984,11 @@ fn finish_factored_word_weights<E: ChallengeField>(
     // entries are then placed by rank in that bitmap, so its row comes out in order of word
     // with no search or sort.
     let dense_at = num_words.div_ceil(8);
+    /// Words of a task of a dense shift: some tens of microseconds each.
+    const DENSE_JOB: usize = 1 << 11;
     let apply_jobs = |js: &[RefJob<E>], w0: usize, chunk: &mut [E]| {
         let w1 = w0 + chunk.len();
+        let mut scaled = Vec::new();
         for j in js {
             let s = &inst_weights[j.weights][..j.count];
             if j.stride == 0 {
@@ -2997,8 +3000,14 @@ fn finish_factored_word_weights<E: ChallengeField>(
             // Instances `r` with `w0 <= off + r stride < w1`.
             let r0 = w0.saturating_sub(j.off).div_ceil(j.stride);
             let r1 = w1.saturating_sub(j.off).div_ceil(j.stride).min(j.count);
-            for (r, &sr) in s.iter().enumerate().take(r1).skip(r0) {
-                chunk[j.off + r * j.stride - w0] ^= sr * j.c;
+            if r0 >= r1 {
+                continue;
+            }
+            scaled.clear();
+            scaled.resize(r1 - r0, E::ZERO);
+            scale_slice(j.c, &s[r0..r1], &mut scaled);
+            for (out, &v) in chunk[j.off + r0 * j.stride - w0..].iter_mut().step_by(j.stride).zip(&scaled) {
+                *out ^= v;
             }
         }
     };
@@ -3059,10 +3068,10 @@ fn finish_factored_word_weights<E: ChallengeField>(
             continue;
         }
         match q {
-            WordCoefficients::Dense(row) => par::for_each_chunk_mut(row, 1 << 14, |w0, chunk| apply_jobs(js, w0, chunk)),
+            WordCoefficients::Dense(row) => par::for_each_chunk_mut(row, DENSE_JOB, |w0, chunk| apply_jobs(js, w0, chunk)),
             WordCoefficients::Sparse(flat) => {
                 let flat = core::mem::take(flat);
-                *q = WordCoefficients::Dense(dsig_field::arena::fill(num_words, E::ZERO, 1 << 14, |w0, chunk| {
+                *q = WordCoefficients::Dense(dsig_field::arena::fill(num_words, E::ZERO, DENSE_JOB, |w0, chunk| {
                     for (w, v) in flat.range(w0, w0 + chunk.len()) {
                         chunk[w - w0] = v;
                     }

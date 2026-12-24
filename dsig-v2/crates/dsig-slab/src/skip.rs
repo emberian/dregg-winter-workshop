@@ -371,8 +371,8 @@ impl SkipDomain {
         let blocks = (1usize << v) / block_rows;
         let eq_hi = eq_table(&tau[d..]);
         dsig_field::traffic::stream(2 * a.len() * 8, 0);
-        // Blocks in runs of `RUN`: each run's 128 sums are dot products with the blocks' weights.
-        const RUN: usize = 64;
+        // Blocks in runs of `RUN`, a task each: a run's 128 sums are dot products with the blocks' weights.
+        const RUN: usize = 8;
         let acc = par::fold_range(
             blocks.div_ceil(RUN),
             1,

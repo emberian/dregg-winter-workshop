@@ -121,7 +121,7 @@
 //! it by the committed input and output words). Positions of an instance's words:
 //! [`ArxCo::word_position`].
 
-use dsig_binfield::ext::{dot, mul_add_slice};
+use dsig_binfield::ext::{dot, mul_add_slice, scale_slice};
 use dsig_binfield::poly::{BitSums, WordBitMap, eq_table, transpose64};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BinExt, BinTranscript};
@@ -274,13 +274,6 @@ impl Sh {
 fn add_shl1_transpose(v: &[BinExt], out: &mut [BinExt]) {
     for b in 0..v.len() - 1 {
         out[b] ^= v[b + 1];
-    }
-}
-
-#[inline]
-fn add_scaled(v: &[BinExt], s: BinExt, out: &mut [BinExt]) {
-    for (o, &x) in out.iter_mut().zip(v) {
-        *o ^= s * x;
     }
 }
 
@@ -710,139 +703,134 @@ impl ArxProgram {
     /// `sides[0] A~ + sides[1] B~ + sides[2] C~ = sum_pos W[pos] X(pos) + const` with
     /// `A~ = sum_k eq_k[k >> 1] sum_b bitw[64 (k & 1) + h w + b] A_k[b]` (likewise `B~`, `C~`)
     /// and `X` the instance's slot bits, `pos` the committed position `committed_index(k) w + b`
-    /// of slot word `k`, bit `b`. The constant, which only the receiver needs, is `ArxC.cstSum`.
+    /// of slot word `k`, bit `b`: sub-slot A's positions, then B's. The constant, which only the
+    /// receiver needs, is `ArxC.cstSum`.
+    ///
+    /// One pass over the ops from the last to the first. An op's register has its whole weight when the
+    /// pass reaches it, for only later ops and the outputs read it, and is let go of there: what is held
+    /// is the registers that are live, and not all of them ([`LiveWeights`]). The field products are the
+    /// constraints' alone, [`SEEDS`] ops of them at a time and in parallel; the rest is XORs.
     fn slot_weights(&self, bitw: &[BinExt; BITS], h: usize, eq_k: &[BinExt], sides: [BinExt; 3]) -> Vec<BinExt> {
+        const SEEDS: usize = 512;
         let w = self.width;
-        let [sa, sb, sc] = sides;
-        // The bit weights times each side (and times the sum of the sides, for the carry shift
-        // `L = c << 1` that enters all three), so a constraint's seed is one scaled add of `w`
-        // products per side that is not zero.
-        let scaled = |x: BinExt| -> Option<Vec<BinExt>> { (x != BinExt::ZERO).then(|| bitw.iter().map(|&b| x * b).collect()) };
-        let [wa, wb, wc, wl] = [sa, sb, sc, sa ^ sb ^ sc].map(scaled);
-        let at = |k: usize| 64 * (k & 1) + h * w;
-        let seed = |side: &Option<Vec<BinExt>>, ek: BinExt, k: usize, out: &mut [BinExt]| {
-            if let Some(sw) = side {
-                mul_add_slice(ek, &sw[at(k)..at(k) + w], out);
+        // The bit weights times each side. A constraint `k` weighs its three words by `eq_k` times these.
+        let scaled: [Vec<BinExt>; 3] = sides.map(|x| bitw.iter().map(|&b| x * b).collect());
+        let seeds = |k: usize, out: &mut [BinExt]| {
+            let at = 64 * (k & 1) + h * w;
+            for (side, out) in scaled.iter().zip(out.chunks_exact_mut(w)) {
+                scale_slice(eq_k[k >> 1], &side[at..at + w], out);
             }
         };
-        let regs = self.inputs + self.ops.len();
-        let mut wr = vec![BinExt::ZERO; regs * w];
-        let mut ws = vec![BinExt::ZERO; 1 << self.slot_vars()];
-        let adv_at = |a: usize| (self.inputs + a) * w;
-        // Constraint contributions.
-        for (n, op) in self.ops.iter().enumerate() {
-            let a = self.advice_of[n];
-            if a == usize::MAX {
-                continue;
-            }
-            let ek = eq_k[a >> 1];
-            if ek == BinExt::ZERO {
-                continue;
-            }
-            let pa = adv_at(a);
-            match op {
-                // A difference or comparison is `x + !y + 1`: up to constants, which only the
-                // receiver needs, its sides are an addition's.
-                ArxOp::Add(..) | ArxOp::AddC(..) | ArxOp::Sub(..) | ArxOp::Ltu(..) => {
-                    let i = match op {
-                        ArxOp::Add(i, j) | ArxOp::Sub(i, j) | ArxOp::Ltu(i, j) => {
-                            seed(&wb, ek, a, &mut wr[j * w..(j + 1) * w]);
-                            *i
-                        }
-                        ArxOp::AddC(i, _) => *i,
-                        _ => unreachable!(),
-                    };
-                    seed(&wa, ek, a, &mut wr[i * w..(i + 1) * w]);
-                    // C = c ^ L, and L = c << 1 enters all three sides: `ws[pa + b] += e[b + 1]`.
-                    seed(&wc, ek, a, &mut ws[pa..pa + w]);
-                    if let Some(sw) = &wl {
-                        mul_add_slice(ek, &sw[at(a) + 1..at(a) + w], &mut ws[pa..pa + w - 1]);
-                    }
-                }
-                ArxOp::AndX(i, j, _) => {
-                    seed(&wa, ek, a, &mut wr[i * w..(i + 1) * w]);
-                    seed(&wb, ek, a, &mut wr[j * w..(j + 1) * w]);
-                    seed(&wc, ek, a, &mut ws[pa..pa + w]);
-                }
-                ArxOp::Copy(i) => {
-                    seed(&wc, ek, a, &mut ws[pa..pa + w]);
-                    seed(&wc, ek, a, &mut wr[i * w..(i + 1) * w]);
-                }
-                ArxOp::Mul(..) | ArxOp::MulHi(..) => {}
-                ArxOp::Lin(..) | ArxOp::AndC(..) | ArxOp::Sar(..) => unreachable!(),
-            }
-        }
-        let out_at = (self.inputs + self.advice) * w;
+        let mut wr = LiveWeights::new(self.inputs + self.ops.len(), w);
+        let mut ws = vec![BinExt::ZERO; (1 << self.sub.0) + self.sub.1.map_or(0, |sb| 1 << sb)];
+        let at = |k: usize| self.committed_index(k) * w;
+        let adv_at = |a: usize| at(self.inputs + a);
+        let add = |out: &mut [BinExt], v: &[BinExt]| out.iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
+        let mut words = vec![BinExt::ZERO; 3 * w * SEEDS];
         for (q, &o) in self.outputs.iter().enumerate() {
             let k = self.advice + q;
-            let ek = eq_k[k >> 1];
-            if ek == BinExt::ZERO {
-                continue;
-            }
-            let p = out_at + q * w;
-            seed(&wc, ek, k, &mut ws[p..p + w]);
-            seed(&wc, ek, k, &mut wr[o * w..(o + 1) * w]);
+            seeds(k, &mut words[..3 * w]);
+            let c = &words[2 * w..3 * w];
+            let p = at(self.inputs + k);
+            add(&mut ws[p..p + w], c);
+            add(wr.of(o), c);
         }
-        // The reverse pass.
-        for n in (0..self.ops.len()).rev() {
-            let r = self.inputs + n;
-            let (lo, hi) = wr.split_at_mut(r * w);
-            let v = &hi[..w];
-            if v.iter().all(|x| *x == BinExt::ZERO) {
-                continue;
-            }
-            let a = self.advice_of[n];
-            match &self.ops[n] {
-                ArxOp::Add(i, j) | ArxOp::Sub(i, j) => {
-                    lo[i * w..(i + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
-                    lo[j * w..(j + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
-                    let pa = adv_at(a);
-                    add_shl1_transpose(v, &mut ws[pa..pa + w]);
-                }
-                ArxOp::AddC(i, _) => {
-                    lo[i * w..(i + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
-                    let pa = adv_at(a);
-                    add_shl1_transpose(v, &mut ws[pa..pa + w]);
-                }
-                ArxOp::Lin(_, ts) => {
-                    for &(src, s) in ts {
-                        s.transpose_add(v, &mut lo[src * w..(src + 1) * w]);
+        for first in (0..self.ops.len()).step_by(SEEDS).rev() {
+            let n = SEEDS.min(self.ops.len() - first);
+            par::for_each_aligned_chunk_mut(&mut words[..3 * w * n], 3 * w, 32, |off, part| {
+                for (i, out) in part.chunks_exact_mut(3 * w).enumerate() {
+                    let op = first + off / (3 * w) + i;
+                    if self.advice_of[op] != usize::MAX && !matches!(self.ops[op], ArxOp::Mul(..) | ArxOp::MulHi(..)) {
+                        seeds(self.advice_of[op], out);
                     }
                 }
-                ArxOp::AndX(_, _, k) => {
-                    let pa = adv_at(a);
-                    ws[pa..pa + w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
-                    lo[k * w..(k + 1) * w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
+            });
+            for (op, seed) in (first..first + n).zip(words.chunks_exact(3 * w)).rev() {
+                let (sa, rest) = seed.split_at(w);
+                let (sb, sc) = rest.split_at(w);
+                let a = self.advice_of[op];
+                // The constraint's own words.
+                match &self.ops[op] {
+                    // A difference or comparison is `x + !y + 1`: up to constants, which only the
+                    // receiver needs, its sides are an addition's.
+                    ArxOp::Add(i, _) | ArxOp::AddC(i, _) | ArxOp::Sub(i, _) | ArxOp::Ltu(i, _) => {
+                        add(wr.of(*i), sa);
+                        if let ArxOp::Add(_, j) | ArxOp::Sub(_, j) | ArxOp::Ltu(_, j) = &self.ops[op] {
+                            add(wr.of(*j), sb);
+                        }
+                        // C = c ^ L, and L = c << 1 enters all three sides: `ws[pa + b] += e[b + 1]`.
+                        let pa = adv_at(a);
+                        let out = &mut ws[pa..pa + w];
+                        add(out, sc);
+                        for b in 0..w - 1 {
+                            out[b] ^= sa[b + 1] ^ sb[b + 1] ^ sc[b + 1];
+                        }
+                    }
+                    ArxOp::AndX(i, j, _) => {
+                        add(wr.of(*i), sa);
+                        add(wr.of(*j), sb);
+                        let pa = adv_at(a);
+                        add(&mut ws[pa..pa + w], sc);
+                    }
+                    ArxOp::Copy(i) => {
+                        let pa = adv_at(a);
+                        add(&mut ws[pa..pa + w], sc);
+                        add(wr.of(*i), sc);
+                    }
+                    ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Lin(..) | ArxOp::AndC(..) | ArxOp::Sar(..) => {}
                 }
-                ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Copy(..) => {
-                    let pa = adv_at(a);
-                    ws[pa..pa + w].iter_mut().zip(v).for_each(|(x, &y)| *x ^= y);
-                }
-                // Bit 0 is the top carry; the other bits are constants.
-                ArxOp::Ltu(..) => ws[adv_at(a) + w - 1] ^= v[0],
-                ArxOp::AndC(i, c) => {
-                    for (b, &y) in v.iter().enumerate() {
-                        if (c >> b) & 1 == 1 {
-                            lo[i * w + b] ^= y;
+                // The register's weight, onto what the op reads.
+                let Some(v) = wr.take(self.inputs + op) else { continue };
+                let v = &v[..w];
+                match &self.ops[op] {
+                    ArxOp::Add(i, j) | ArxOp::Sub(i, j) => {
+                        add(wr.of(*i), v);
+                        add(wr.of(*j), v);
+                        let pa = adv_at(a);
+                        add_shl1_transpose(v, &mut ws[pa..pa + w]);
+                    }
+                    ArxOp::AddC(i, _) => {
+                        add(wr.of(*i), v);
+                        let pa = adv_at(a);
+                        add_shl1_transpose(v, &mut ws[pa..pa + w]);
+                    }
+                    ArxOp::Lin(_, ts) => {
+                        for &(src, s) in ts {
+                            s.transpose_add(v, wr.of(src));
+                        }
+                    }
+                    ArxOp::AndX(_, _, k) => {
+                        let pa = adv_at(a);
+                        add(&mut ws[pa..pa + w], v);
+                        add(wr.of(*k), v);
+                    }
+                    ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Copy(..) => {
+                        let pa = adv_at(a);
+                        add(&mut ws[pa..pa + w], v);
+                    }
+                    // Bit 0 is the top carry; the other bits are constants.
+                    ArxOp::Ltu(..) => ws[adv_at(a) + w - 1] ^= v[0],
+                    ArxOp::AndC(i, c) => {
+                        for (b, (x, &y)) in wr.of(*i).iter_mut().zip(v).enumerate() {
+                            if (c >> b) & 1 == 1 {
+                                *x ^= y;
+                            }
+                        }
+                    }
+                    ArxOp::Sar(i, k) => {
+                        let out = wr.of(*i);
+                        for (b, &y) in v.iter().enumerate() {
+                            out[(b + *k as usize).min(w - 1)] ^= y;
                         }
                     }
                 }
-                ArxOp::Sar(i, k) => {
-                    for (b, &y) in v.iter().enumerate() {
-                        lo[i * w + (b + *k as usize).min(w - 1)] ^= y;
-                    }
-                }
             }
         }
-        ws[..self.inputs * w].iter_mut().zip(&wr[..self.inputs * w]).for_each(|(x, &y)| *x ^= y);
-        if self.sub.1.is_some() {
-            // From slot order to the committed order.
-            let mut placed = vec![BinExt::ZERO; ws.len()];
-            for k in 0..self.slot_words() {
-                let at = self.committed_index(k) * w;
-                placed[at..at + w].copy_from_slice(&ws[k * w..(k + 1) * w]);
+        for k in 0..self.inputs {
+            if let Some(v) = wr.take(k) {
+                let p = at(k);
+                add(&mut ws[p..p + w], &v[..w]);
             }
-            ws = placed;
         }
         ws
     }
@@ -866,6 +854,14 @@ impl ArxProgram {
             let (eq_k, sides) = each[t / per];
             self.slot_weights(bitw, t % per, eq_k, sides)
         });
+        // One instance to a row: its weights are the group's.
+        if per == 1 {
+            let split = |mut ws: Vec<BinExt>| {
+                let b = ws.split_off(1 << sa);
+                (ws, b)
+            };
+            return walks.into_iter().map(split).collect();
+        }
         walks
             .chunks(per)
             .map(|halves| {
@@ -880,6 +876,45 @@ impl ArxProgram {
                 (out_a, out_b)
             })
             .collect()
+    }
+}
+
+/// The weights of the registers that are live, `width` elements each, for [`ArxProgram::slot_weights`].
+struct LiveWeights {
+    width: usize,
+    /// By register: one more than its place among `held`, zero for none.
+    place: Vec<u32>,
+    held: Vec<BinExt>,
+    /// Places that nobody has, all zeros.
+    free: Vec<u32>,
+}
+
+impl LiveWeights {
+    fn new(registers: usize, width: usize) -> Self {
+        Self { width, place: vec![0; registers], held: Vec::new(), free: Vec::new() }
+    }
+
+    /// The weight of register `r`, zeros when it had none.
+    fn of(&mut self, r: usize) -> &mut [BinExt] {
+        if self.place[r] == 0 {
+            self.place[r] = 1 + self.free.pop().unwrap_or_else(|| {
+                self.held.resize(self.held.len() + self.width, BinExt::ZERO);
+                (self.held.len() / self.width - 1) as u32
+            });
+        }
+        let at = (self.place[r] as usize - 1) * self.width;
+        &mut self.held[at..at + self.width]
+    }
+
+    /// The weight of register `r`, which nothing adds to any more; `None` when it is zero.
+    fn take(&mut self, r: usize) -> Option<[BinExt; 64]> {
+        let place = core::mem::take(&mut self.place[r]).checked_sub(1)?;
+        let held = &mut self.held[place as usize * self.width..][..self.width];
+        let mut v = [BinExt::ZERO; 64];
+        v[..self.width].copy_from_slice(held);
+        held.fill(BinExt::ZERO);
+        self.free.push(place);
+        v.iter().any(|&x| x != BinExt::ZERO).then_some(v)
     }
 }
 
@@ -1548,32 +1583,48 @@ impl Coprocessor for ArxCo<'_> {
         let (ws_a, ws_b) = p.group_weights(&bitw, &[(&eq_table(s_k), [BinExt::ONE, gamma, gamma * gamma])]).remove(0);
         let scal = self.part_scalars(gamma);
         phase.lap("arx: slot weights");
-        let (xs_a, xs_b) = self.fold_groups(&segs_a, &segs_b, s_g);
-        phase.lap("arx: sub-slots folded at the row point");
-        // One sum-check over the positions of a group's sub-slot A of `W X`, `X` the parts' folds
-        // weighed by their scalars, and the same for sub-slot B zero-extended.
-        let combine = |each: &[Vec<BinExt>]| -> Vec<BinExt> {
-            let mut sum = vec![BinExt::ZERO; each[0].len()];
-            for (x, &s) in each.iter().zip(&scal) {
-                add_scaled(x, s, &mut sum);
-            }
-            sum
-        };
-        let mut products = vec![[ws_a, combine(&xs_a)]];
-        if sb.is_some() {
-            products.push([ws_b, combine(&xs_b)]);
-        }
-        let mut positions = Vec::with_capacity(sa + hv);
-        let rho = positions_sumcheck(products, sa + hv, tx.rounds(LABEL_POSITIONS, &mut positions));
-        let eq_a = eq_table(&rho);
-        let eq_b = sb.map(|sb| eq_table(&rho[..sb + hv]));
+        let vars = sa + hv;
+        let mut positions = Vec::with_capacity(vars);
         let mut values = Vec::with_capacity(self.values_per_part() * self.parts.len());
-        for m in 0..self.parts.len() {
-            values.push(dot(&xs_a[m], &eq_a));
-            if let Some(eq_b) = &eq_b {
-                values.push(dot(&xs_b[m], eq_b));
+        let rho = if let [part] = &self.parts[..]
+            && self.group_vars(part) == 0
+            && vars >= LOG_BLOCK + 2
+        {
+            // One group: the sub-slots are not folded over anything, and are the bits that are committed.
+            let mut products = vec![(ws_a, &segs_a[0][..1 << (vars - 6)])];
+            if let Some(sb) = sb {
+                products.push((ws_b, &segs_b[0][..1 << (sb + hv - 6)]));
             }
-        }
+            let (rho, at) = positions_on_bits(products, vars, tx.rounds(LABEL_POSITIONS, &mut positions));
+            values.extend(at);
+            rho
+        } else {
+            let (xs_a, xs_b) = self.fold_groups(&segs_a, &segs_b, s_g);
+            phase.lap("arx: sub-slots folded at the row point");
+            // One sum-check over the positions of a group's sub-slot A of `W X`, `X` the parts' folds
+            // weighed by their scalars, and the same for sub-slot B zero-extended.
+            let combine = |each: &[Vec<BinExt>]| -> Vec<BinExt> {
+                let mut sum = vec![BinExt::ZERO; each[0].len()];
+                for (x, &s) in each.iter().zip(&scal) {
+                    par::for_each_chunk_mut(&mut sum, 1 << 12, |off, part| mul_add_slice(s, &x[off..off + part.len()], part));
+                }
+                sum
+            };
+            let mut products = vec![[ws_a, combine(&xs_a)]];
+            if sb.is_some() {
+                products.push([ws_b, combine(&xs_b)]);
+            }
+            let rho = positions_sumcheck(products, vars, tx.rounds(LABEL_POSITIONS, &mut positions));
+            let eq_a = eq_table(&rho);
+            let eq_b = sb.map(|sb| eq_table(&rho[..sb + hv]));
+            for m in 0..self.parts.len() {
+                values.push(dot(&xs_a[m], &eq_a));
+                if let Some(eq_b) = &eq_b {
+                    values.push(dot(&xs_b[m], eq_b));
+                }
+            }
+            rho
+        };
         let sent_values = tx.send(LABEL_VALUE, &values);
         phase.lap("arx: positions sum-check and values");
         let proof = ArxProof { skip: skip_proof, finals, positions, values: sent_values };
@@ -1592,6 +1643,98 @@ impl Coprocessor for ArxCo<'_> {
         self.absorb_header(layout, &mut PublicHeader::new(t))?;
         self.receive(crate::flat_lean::Receivers::Rust, layout, proof, a, t)
     }
+}
+
+/// The variables that [`positions_on_bits`] binds before it makes a table of the bits.
+const LOG_BLOCK: usize = 4;
+const BLOCK: usize = 1 << LOG_BLOCK;
+
+/// [`positions_sumcheck`] where each `X_p` is bits, 64 to a word, of `2^6` positions at least: the same messages.
+/// Also the value of each `X_p` at the point (its own variables of it).
+///
+/// The first [`LOG_BLOCK`] rounds are read off `Gamma[b][b'] = sum_h W(h, b) X(h, b')`, `b` and `b'` places in a block of 16
+/// positions, whose two indices a round's fold binds. It takes no product: a block's weights are added to a sum for the value
+/// of each four bits of it, and `Gamma[.][b']` is the sum of those whose value has bit `b'`. Then the weights are folded
+/// at the four challenges at once and the bits looked up at them, which leaves tables of a sixteenth.
+fn positions_on_bits(
+    products: Vec<(Vec<BinExt>, &[u64])>,
+    vars: usize,
+    mut send: impl FnMut(&[BinExt]) -> BinExt,
+) -> (Vec<BinExt>, Vec<BinExt>) {
+    /// Words of a task.
+    const WORDS: usize = 1 << 8;
+    /// By four bits of a block, their value, and a place: a sum of weights.
+    type Sums = [[[BinExt; BLOCK]; 16]; BLOCK / 4];
+    use dsig_field::field::Field as _;
+    let node2 = BinExt::domain_node(2);
+    let mut gammas: Vec<Vec<BinExt>> = products
+        .iter()
+        .map(|(w, bits)| {
+            assert!(w.len() == 64 * bits.len() && bits.len().is_power_of_two() && w.len() <= 1 << vars, "a weight a bit");
+            let sums = par::fold_range(
+                bits.len().div_ceil(WORDS),
+                1,
+                || vec![[[[BinExt::ZERO; BLOCK]; 16]; BLOCK / 4]; 1],
+                |mut sums: Vec<Sums>, task| {
+                    let words = task * WORDS..(task * WORDS + WORDS).min(bits.len());
+                    for (&word, w) in bits[words.clone()].iter().zip(w[64 * words.start..].chunks_exact(64)) {
+                        for (t, w) in w.chunks_exact(BLOCK).enumerate() {
+                            let block = word >> (BLOCK * t);
+                            for (n, by_value) in sums[0].iter_mut().enumerate() {
+                                let value = (block >> (4 * n)) as usize & 15;
+                                if value != 0 {
+                                    by_value[value].iter_mut().zip(w).for_each(|(s, &x)| *s ^= x);
+                                }
+                            }
+                        }
+                    }
+                    sums
+                },
+                |mut a, b| {
+                    a.as_flattened_mut().as_flattened_mut().iter_mut().flatten().zip(b.iter().flatten().flatten().flatten()).for_each(|(x, &y)| *x ^= y);
+                    a
+                },
+            );
+            let gamma = |b: usize, b2: usize| (0..16).filter(|v| v >> (b2 % 4) & 1 == 1).fold(BinExt::ZERO, |acc, v| acc ^ sums[0][b2 / 4][v][b]);
+            (0..BLOCK * BLOCK).map(|i| gamma(i / BLOCK, i % BLOCK)).collect()
+        })
+        .collect();
+    let mut point = Vec::with_capacity(vars);
+    for round in 0..LOG_BLOCK {
+        let half = BLOCK >> (round + 1);
+        // `Gamma` with both of its indices' lowest variables at `x`.
+        let bound = |g: &[BinExt], x: BinExt, i: usize, j: usize| {
+            let at = |a: usize, b: usize| g[(2 * i + a) * 2 * half + 2 * j + b];
+            let fold = |lo: BinExt, hi: BinExt| lo ^ x * (lo ^ hi);
+            fold(fold(at(0, 0), at(0, 1)), fold(at(1, 0), at(1, 1)))
+        };
+        let trace = |x: BinExt| gammas.iter().flat_map(|g| (0..half).map(move |i| (g, i))).fold(BinExt::ZERO, |acc, (g, i)| acc ^ bound(g, x, i, i));
+        let r = send(&[trace(BinExt::ZERO), trace(node2)]);
+        gammas = gammas.iter().map(|g| (0..half * half).map(|k| bound(g, r, k / half, k % half)).collect()).collect();
+        point.push(r);
+    }
+    let eq = eq_table(&point);
+    let looked: [[BinExt; 16]; BLOCK / 4] =
+        core::array::from_fn(|n| core::array::from_fn(|v| (0..4).filter(|b| v >> b & 1 == 1).fold(BinExt::ZERO, |acc, b| acc ^ eq[4 * n + b])));
+    let folded: Vec<[Vec<BinExt>; 2]> = products
+        .into_iter()
+        .map(|(w, bits)| {
+            let blocks = w.len() / BLOCK;
+            let weights = par::map_range(blocks, 1 << 8, |h| {
+                let w = &w[BLOCK * h..BLOCK * (h + 1)];
+                if w.iter().all(|&x| x == BinExt::ZERO) { BinExt::ZERO } else { dot(w, &eq) }
+            });
+            let values = par::map_range(blocks, 1 << 12, |h| {
+                let block = bits[h / (64 / BLOCK)] >> (BLOCK * (h % (64 / BLOCK)));
+                looked.iter().enumerate().fold(BinExt::ZERO, |acc, (n, t)| acc ^ t[(block >> (4 * n)) as usize & 15])
+            });
+            [weights, values]
+        })
+        .collect();
+    let tables: Vec<Vec<BinExt>> = folded.iter().map(|[_, x]| x.clone()).collect();
+    point.extend(positions_sumcheck(folded, vars - LOG_BLOCK, send));
+    let at = tables.iter().map(|x| dot(x, &eq_table(&point[LOG_BLOCK..LOG_BLOCK + x.len().trailing_zeros() as usize]))).collect();
+    (point, at)
 }
 
 /// The positions sum-check: `sum_x sum_p W_p(x) X_p(x)` over `vars` variables, product `p` a pair

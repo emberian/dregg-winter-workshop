@@ -40,7 +40,7 @@ use crate::hidden::Tx;
 /// Quads of a call of [`quad_sums`].
 pub(crate) const QUADS: usize = BLOCK / 4;
 /// `log2` of the low factor of a pass's `eq` weight; a task covers one high index.
-const EQ_LO: usize = 10;
+const EQ_LO: usize = 8;
 /// `log2` of the low factor of a GPU round's `eq` weight (at most 4,096 entries).
 #[cfg(feature = "vulkan")]
 const GPU_EQ_LO: usize = 12;
