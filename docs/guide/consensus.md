@@ -112,6 +112,8 @@ No message between nodes has the ledger's state in it, so a network does not com
 
 At every 64th batch (`whole_every` in the manifest) the members also sign the root of the state's bytes. A node that has nothing to go on from, or was away for more than 128 batches, takes such a state in parts of 1 MiB, from several members at once. Each part comes with its path under the signed root and is checked by itself. A node that stops in the middle asks for the parts it lacks and no others.
 
+Where the stake certifies blocks, a node takes a batch by the certificate of its block. One that was away for long begins at the last certificate that Solana took, because it may not know any more whose stakes the earlier ones are measured by, and asks for those from there down. Each names the one before it, so they are good whoever sends them (`BoundedMessages.certified_from_the_last_down`), and the node has every certificate that it needs to go on (`whoever_jumped_comes_back`).
+
 `BoundedMessages.every_message_is_short` says that a message is as long as the batch it is about, or as one part with its path; `whoever_is_away_comes_back` that such messages are enough. The theorems are about a model of the protocol: they leave out hex and JSON, votes and other messages of a fixed size, and time.
 
 The records by which wallets find their notes are published with their batch and kept by the light client. They are in no state.

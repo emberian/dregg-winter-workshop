@@ -10,6 +10,9 @@
 //! ([`certified_with`](dsig_solana_wire::finality::certified_with)). A quorum's are the
 //! certificate, which every node keeps and shows to whoever asks. With less than a quorum there, nothing is certified and nobody loses anything. When the others are back they
 //! sign the statements they missed, one after another.
+//!
+//! **Whoever was away for long** begins at the certificate that L1 took last, for it may not know by whose stakes the ones before it are measured. It needs those too: the batches it takes one after
+//! another are good by them. It gets them from that one down ([`Finals::fill`]), and each is good by the one after it, which has its name (Lean `BoundedMessages.whoever_jumped_comes_back`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -59,6 +62,8 @@ pub struct Finals {
     /// The statements this node goes by: certified up to `done`, and after that those of the batches it opened itself.
     line: BTreeMap<u64, Entry>,
     done: u64,
+    /// The certificates from this number up to `done` are all here, and the one before it is not, if there is one.
+    since: u64,
     /// Batches it opened, by their statement's number, while it does not know the statement before: slot, block and header.
     opened: BTreeMap<u64, (u64, Key, Key)>,
     /// The first statement of each number that each staker signed.
@@ -70,7 +75,7 @@ impl Finals {
     pub fn open(instance: Key, genesis: &Digest, dir: &Path) -> Result<Self, String> {
         let why = |e: std::io::Error| format!("the statements of this node: {e}");
         let mut f = Finals {
-            records: Records::open(dir).map_err(why)?, voter: None, genesis: Final::genesis(instance, genesis_digest(&HostKeccak256, genesis)), line: BTreeMap::new(), done: 0, opened: BTreeMap::new(),
+            records: Records::open(dir).map_err(why)?, voter: None, genesis: Final::genesis(instance, genesis_digest(&HostKeccak256, genesis)), line: BTreeMap::new(), done: 0, since: 1, opened: BTreeMap::new(),
             votes: BTreeMap::new(),
         };
         for name in f.records.names().map_err(why)? {
@@ -86,6 +91,7 @@ impl Finals {
             f.line.insert(n, e);
         }
         f.done = f.line.iter().filter(|e| !e.1.signatures.is_empty()).map(|e| *e.0).max().unwrap_or(0);
+        f.since = f.unbroken(f.done.max(1));
         Ok(f)
     }
 
@@ -164,6 +170,42 @@ impl Finals {
     /// The certificates from number `n` on, for one that lacks them.
     pub fn from(&self, n: u64) -> Vec<Certified> {
         (n..=self.done).map_while(|n| self.certified(n)).take(KEPT).collect()
+    }
+
+    /// The first number from which on the certificates before `n` are all here: `n` itself, if the one before it is not.
+    fn unbroken(&self, n: u64) -> u64 {
+        let here = self.line.range(..n).rev().zip((1..n).rev()).take_while(|(e, k)| e.0 == k && !e.1.signatures.is_empty());
+        here.last().map_or(n, |(_, k)| k)
+    }
+
+    /// From where on to ask for the certificates that this node lacks before one that it has, if it needs those from number `need` on. They come from the last one down.
+    pub fn lacks(&self, need: u64) -> Option<u64> {
+        let need = need.max(1);
+        (self.since > need).then(|| need.max(self.since.saturating_sub(KEPT as u64)))
+    }
+
+    /// Take the certificates before the first that is here, in ascending order as [`Self::from`] shows them. A statement has the name of the one before it, so what a certified one names is what was
+    /// certified, whoever says so and by whatever stakes.
+    pub fn fill(&mut self, all: &[Certified]) -> Result<(), String> {
+        let was = self.since;
+        for c in all.iter().rev().filter(|c| c.named.statement.number < was) {
+            let n = c.named.statement.number;
+            // Of another part than the one that is lacking next.
+            if n == 0 || n + 1 != self.since {
+                continue;
+            }
+            if !self.statement(self.since).is_some_and(|next| c.named.statement.followed_by(&HostKeccak256, &next)) {
+                return Err(format!("not the statement that the certified one of number {} goes on from", self.since));
+            }
+            // Whose stakes they had is not known here. They are shown to others as they came, so each has to be somebody's.
+            c.signed(&Weights::default())?;
+            if c.signatures.is_empty() {
+                return Err("a certificate that nobody signed".into());
+            }
+            self.put(Entry { named: c.named, own: None, signatures: c.signatures.clone() })?;
+            self.since = self.unbroken(n);
+        }
+        Ok(())
     }
 
     /// This node's signatures that no certificate has yet: to be sent again.
@@ -246,6 +288,9 @@ impl Finals {
             e => e.and_then(|e| e.own),
         };
         self.put(Entry { named: c.named, own, signatures: c.signatures.clone() })?;
+        if n > self.done + 1 {
+            self.since = n;
+        }
         self.done = n;
         // A certificate stays: whoever was away goes from one to the next. The other votes stay for a while, to find who signs twice.
         self.votes.retain(|k, _| k + KEPT as u64 > n);
@@ -411,6 +456,45 @@ mod tests {
         n.all[3].show(second, None, &by).unwrap();
         assert_eq!(n.all[3].last_certified(), n.all[0].last_certified());
         assert!(n.all[3].hold(1, 13, [1; 32], [8; 32], &by).is_err(), "a state that is not the certified one");
+    }
+
+    /// Whoever was away for longer than one answer has room for begins at the certificate that L1 has, and gets those before it from there down: from anybody, knowing no stakes, and none that is not the one
+    /// that the next has the name of. What it lacks it knows after a restart.
+    #[test]
+    fn who_went_past_certificates_gets_them_back() {
+        let mut n = Net::new(&[50, 50, 0]);
+        let last = 2 * KEPT as u64 + 9;
+        n.hold(&[0, 1, 2], 0);
+        for seq in 1..last {
+            n.hold(&[0, 1], seq);
+        }
+        let of = |n: &Net, k: u64| n.all[0].certified(k).unwrap();
+        let l1 = of(&n, last);
+        assert_eq!((n.all[2].done(), n.all[2].lacks(1)), (1, None));
+        n.all[2].show(l1.clone(), Some(l1.named.statement), &|_| None).unwrap();
+        assert_eq!((n.all[2].done(), n.all[2].lacks(1)), (last, Some(last - KEPT as u64)));
+        assert_eq!((n.all[2].lacks(last - 3), n.all[2].lacks(last)), (Some(last - 3), None));
+        // Another statement of the number, or this one with a signature that is nobody's.
+        let before = of(&n, last - 1);
+        let other = Certified { named: Named::after(&of(&n, last - 2).named.statement, 10 * (last - 2) + 4, [5; 32], [9; 32]).unwrap(), ..before.clone() };
+        let mut nobodys = before.clone();
+        nobodys.signatures[0].1[0] ^= 1;
+        for bad in [other, nobodys, Certified { signatures: vec![], ..before }] {
+            assert!(n.all[2].fill(&[bad]).is_err());
+        }
+        // One that is further back says nothing yet.
+        let further = of(&n, last - 2);
+        n.all[2].fill(&[further]).unwrap();
+        assert_eq!(n.all[2].lacks(1), Some(last - KEPT as u64));
+        let mut answers = 0;
+        while let Some(from) = n.all[2].lacks(1) {
+            let all = n.all[0].from(from);
+            n.all[2].fill(&all).unwrap();
+            answers += 1;
+            n.restart(2, false);
+        }
+        assert_eq!(answers, 3);
+        assert!((1..=last).all(|k| n.all[2].certified(k).map(|c| c.named) == Some(of(&n, k).named)));
     }
 
     /// A node that went down after it signed signs nothing else of that number, whatever it is told afterwards, and sends the same bytes again.

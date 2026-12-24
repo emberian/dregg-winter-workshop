@@ -827,8 +827,8 @@ impl Common {
         self.say(|f, by| f.hold(b.seq, b.slot(), digest, digest_of(header), by)).unwrap_or_else(|e| vec![alert("statement", e)])
     }
 
-    /// Send again what no certificate has yet, and ask for the certificates of blocks that this node has and they are not here of.
-    fn statements(&mut self) -> Result<Effects, String> {
+    /// Send again what no certificate has yet, and ask for the certificates of blocks that this node has and they are not here of, and for those from number `need` on that it went past.
+    fn statements(&mut self, need: Option<u64>) -> Result<Effects, String> {
         let retry = self.retry_ms();
         let Some(f) = self.finals.as_ref().filter(|_| self.now_ms.saturating_sub(self.finals_ms) >= 2 * retry) else { return Ok(vec![]) };
         self.finals_ms = self.now_ms;
@@ -837,6 +837,7 @@ impl Common {
         if on_l1 > f.done() || self.chain.as_ref().is_some_and(|k| k.locked() > f.done()) {
             out.push(send(self.maker(self.now_ms / retry), WireMsg::FetchStatements { from: on_l1.max(f.done() + 1) }));
         }
+        out.extend(need.and_then(|n| f.lacks(n)).map(|from| send(self.maker(self.now_ms / retry), WireMsg::FetchStatements { from })));
         out.extend(self.say(|f, by| f.go_on(by))?);
         Ok(out)
     }
@@ -914,16 +915,22 @@ impl Common {
         Ok(out)
     }
 
-    fn on_statements(&mut self, all: &[String]) -> Result<Effects, String> {
+    fn on_statements(&mut self, from: PeerId, all: &[String], need: Option<u64>) -> Result<Effects, String> {
         if all.len() > KEPT {
             return Err("more certificates than anybody sends".into());
         }
-        let mut out = vec![];
-        for c in all {
-            let c = Certified::from_bytes(&unhex("a certificate", c)?).ok_or("not a certificate")?;
+        let all = all.iter().map(|c| Certified::from_bytes(&unhex("a certificate", c)?).ok_or("not a certificate".to_string())).collect::<Result<Vec<_>, _>>()?;
+        let lacks = |c: &Self| c.finals.as_ref().zip(need).and_then(|(f, n)| f.lacks(n));
+        let (was, mut out) = (lacks(self), vec![]);
+        for c in &all {
             let l1 = self.final_on_l1();
-            out.extend(self.say(|f, by| f.show(c, l1, by))?);
+            out.extend(self.say(|f, by| f.show(c.clone(), l1, by))?);
         }
+        // Those that this node went past, and the next of them at once from whoever had these.
+        if lacks(self).is_some() {
+            self.finals.iter_mut().try_for_each(|f| f.fill(&all))?;
+        }
+        out.extend(lacks(self).filter(|n| Some(*n) != was).map(|first| send(from, WireMsg::FetchStatements { from: first })));
         Ok(out)
     }
 
@@ -1562,6 +1569,18 @@ enum Role {
     LightClient(Box<Follower>),
 }
 
+impl Role {
+    /// The first statement that this node needs the certificate of, however far it went past it: that of the next batch it opens, or the first of all where it keeps every batch or what convicts by them.
+    /// A prover takes no batches.
+    fn needs_statements(&self) -> Option<u64> {
+        match self {
+            Role::Sequencer(s) => Some(s.head().seq + 1),
+            Role::Committee(_) | Role::Watchtower(_) | Role::LightClient(_) => Some(1),
+            Role::Prover(_) => None,
+        }
+    }
+}
+
 /// Whether two messages ask to have the same proofs checked.
 fn is_same(a: &NodeIn, b: &NodeIn) -> bool {
     use WireMsg::{CertifySettledBatch as Certify, SubmitProverOutput as Submit};
@@ -1745,7 +1764,7 @@ impl NodeCore {
         match input {
             NodeIn::Tick { now_ms, l1_slot } => {
                 (c.now_ms, c.l1_slot) = (c.now_ms.max(now_ms), c.l1_slot.max(l1_slot));
-                let mut out = c.statements().unwrap_or_else(|e| vec![alert("statement", e)]);
+                let mut out = c.statements(self.of.needs_statements()).unwrap_or_else(|e| vec![alert("statement", e)]);
                 out.extend(c.follow_terms()?);
                 out.extend(c.check_bodies(None));
                 c.weigh();
@@ -1861,7 +1880,7 @@ impl NodeCore {
                 let out = c.on_statement(from, &signed_hex)?;
                 self.found(out)
             }
-            NodeIn::Net { msg: WireMsg::Statements { certified_hex }, .. } => c.on_statements(&certified_hex),
+            NodeIn::Net { from, msg: WireMsg::Statements { certified_hex } } => c.on_statements(from, &certified_hex, self.of.needs_statements()),
             NodeIn::Net { from, msg: WireMsg::FetchStatements { from: first } } => {
                 let all: Vec<String> = c.finals.as_ref().map(|f| f.from(first)).unwrap_or_default().iter().map(|c| hex::encode(c.to_bytes())).collect();
                 Ok(if all.is_empty() { vec![] } else { vec![send(from, WireMsg::Statements { certified_hex: all })] })

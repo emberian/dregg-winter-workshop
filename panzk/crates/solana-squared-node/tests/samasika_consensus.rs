@@ -1625,6 +1625,9 @@ fn whoever_was_away_for_long_comes_back() {
     s.until("seventy batches", 900_000, |s| s.blocks().len() >= from + 70);
     gone.iter().for_each(|p| s.up(*p));
     s.until("one chain", 60_000, Sim::agree);
+    // Also the certificates that it went past: whoever keeps every batch checks each by its own.
+    let all = |n: &NodeCore| n.last_certified().is_none_or(|l| (1..=l.number).all(|k| n.certificate(k).is_some()));
+    s.until("every certificate", 10_000, |s| s.live().filter(|n| !matches!(n.0, PeerId::Producer(_) | PeerId::Prover(_))).all(|n| all(n.1)));
     let n = s.producer(1).chain().unwrap().locked();
     let me = key(&s, 1);
     s.until("a batch of the one that was away", 200_000, |s| locked(s.producer(1)).iter().any(|b| b.seq >= n && b.producer == me));

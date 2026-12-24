@@ -17,6 +17,10 @@ The committee certifies batches one after another. A node has the state after so
 * `a_part_is_of_the_state`: a part that its path shows under the root is the part of the signed state at that place, or two different inputs of the hash are named that have one digest.
 * `one_history_one_state`: nodes whose states have the same digest of the past (`DeskState::made`) made the same batches, or such two inputs are named. So what a stranger says of a batch is good when the
   digest after it is the one that the committee signed.
+* `whoever_jumped_comes_back`: a node takes a batch only with the stake's certificate of it, and after a long time begins at the last certificate that L1 has. It still comes to the last state, since it gets the
+  certificates between from that one down.
+* `tooth_no_way_back`: without that, a node which went past the certificate of its next batch never takes another batch.
+* `certified_from_the_last_down`: the certificates that it gets so are the certified ones, whoever sends them and whatever the stakes were, or two statements are named that have one name.
 
 Left out: hex and JSON, which take a constant factor; the messages that are of no batch and no state (votes, keys, statements, hand-overs), each of which has a bound of its own in the code; and time. That a
 batch is itself bounded is the limit on what a sequencer takes into one, and is a premise here of nothing but the last word on a limit (`within_the_limit`).
@@ -436,6 +440,107 @@ theorem one_history_one_state : ∀ {l l' : List β}, l.length = l'.length → m
 
 end Past
 
-#assert_std_axioms every_message_is_short within_the_limit whoever_is_away_comes_back a_whole_state_is_enough a_part_is_of_the_state one_history_one_state
+/-! ## The certificates of the batches -/
+
+section Certificates
+
+/-- A node that takes batches by their certificates: how many batches there are, how many of them its state has, and of which it has the certificate. -/
+structure Late where
+  total : Nat
+  has : Nat
+  knows : Nat → Prop
+
+/-- What it does. `back`: whether it asks for the certificates before those that it has (`Finals::fill`). -/
+inductive Catch (back : Bool) : Late → Late → Prop where
+  /-- It is shown a later certificate than all it has: the next one, or the last that L1 took (`Finals::show`). -/
+  | later (s : Late) (m : Nat) (there : m < s.total) (new : ∀ k, s.knows k → k < m) : Catch back s { s with knows := fun k => s.knows k ∨ k = m }
+  /-- The certificate before one that it has, which that one names. -/
+  | before (s : Late) (k : Nat) (asks : back = true) (next : s.knows (k + 1)) : Catch back s { s with knows := fun j => s.knows j ∨ j = k }
+  /-- It takes the next batch, whose certificate it has. -/
+  | follow (s : Late) (there : s.has < s.total) (certified : s.knows s.has) : Catch back s { s with has := s.has + 1 }
+
+inductive Catches (back : Bool) : Late → Late → Prop where
+  | none (s : Late) : Catches back s s
+  | more {s t u : Late} (h : Catch back s t) (l : Catches back t u) : Catches back s u
+
+theorem Catches.trans {back : Bool} {s t u : Late} (a : Catches back s t) (b : Catches back t u) : Catches back s u := by
+  induction a with
+  | none => exact b
+  | more h _ ih => exact .more h (ih b)
+
+/-- From a certificate at `k + d` down to the one of number `k`, with nothing lost. -/
+theorem down_to (d : Nat) : ∀ (s : Late) (k : Nat), s.knows (k + d) →
+    ∃ t, Catches true s t ∧ t.total = s.total ∧ t.has = s.has ∧ t.knows k ∧ ∀ j, s.knows j → t.knows j := by
+  induction d with
+  | zero => exact fun s k h => ⟨s, .none s, rfl, rfl, h, fun _ h => h⟩
+  | succ d ih =>
+    intro s k h
+    obtain ⟨t, l, a, b, c, keeps⟩ := ih { s with knows := fun j => s.knows j ∨ j = k + d } k (.inr rfl)
+    exact ⟨t, .more (.before s (k + d) rfl h) l, a, b, c, fun j h => keeps j (.inl h)⟩
+
+/-- **Whoever is away comes back, also past certificates it never saw**: whatever certificates a node has and wherever its state is, there are steps after which it has the state after the last batch, each batch taken with its
+certificate. -/
+theorem whoever_jumped_comes_back : ∀ (s : Late), s.has ≤ s.total → ∃ t, Catches true s t ∧ t.total = s.total ∧ t.has = s.total := by
+  classical
+  suffices h : ∀ k (s : Late), s.has ≤ s.total → s.total - s.has = k → ∃ t, Catches true s t ∧ t.total = s.total ∧ t.has = s.total from fun s le => h _ s le rfl
+  intro k
+  induction k with
+  | zero => exact fun s le e => ⟨s, .none s, rfl, by omega⟩
+  | succ k ih =>
+    intro s le e
+    -- It gets the certificate of its next batch: from one that it has further on, or from the last there is.
+    have gets : ∃ t, Catches true s t ∧ t.total = s.total ∧ t.has = s.has ∧ t.knows s.has := by
+      by_cases far : ∃ d, s.knows (s.has + d)
+      · obtain ⟨d, h⟩ := far
+        obtain ⟨t, l, a, b, c, _⟩ := down_to d s s.has h
+        exact ⟨t, l, a, b, c⟩
+      · have new : ∀ j, s.knows j → j < s.total - 1 := fun j h => by
+          have : ¬ s.has ≤ j := fun le => far ⟨j - s.has, by rwa [Nat.add_sub_cancel' le]⟩
+          omega
+        have last : s.total - 1 = s.has + (s.total - 1 - s.has) := by omega
+        obtain ⟨t, l, a, b, c, _⟩ := down_to (s.total - 1 - s.has) { s with knows := fun j => s.knows j ∨ j = s.total - 1 } s.has (.inr last.symm)
+        exact ⟨t, .more (.later s _ (by omega) new) l, a, b, c⟩
+    obtain ⟨t, l, a, b, c⟩ := gets
+    have step : Catch true t { t with has := t.has + 1 } := .follow t (by omega) (by rw [b]; exact c)
+    obtain ⟨u, l', a', b'⟩ := ih { t with has := t.has + 1 } (by show t.has + 1 ≤ t.total; omega) (by show t.total - (t.has + 1) = k; omega)
+    exact ⟨u, l.trans (.more step l'), a'.trans a, b'.trans a⟩
+
+/-- **A node that went past the certificate of its next batch, and asks for none before those it has, stays where it is** whatever it is shown from then on. That was `solana-squared-node` until 2026-12-24. -/
+#tooth tooth_no_way_back : ∀ (s t : Late), Catches false s t → ¬ s.knows s.has → (∃ m, s.has < m ∧ s.knows m) → t.has = s.has := by
+  intro s t l
+  induction l with
+  | none => exact fun _ _ => rfl
+  | more h _ ih =>
+    intro lacks past
+    obtain ⟨m, lt, h'⟩ := past
+    cases h with
+    | later n there new =>
+      have := new m h'
+      exact ih (fun e => e.elim lacks (fun e => by dsimp only at e; omega)) ⟨m, lt, .inl h'⟩
+    | before k asks _ => cases asks
+    | follow there certified => exact absurd certified lacks
+
+/-- **What a certified statement names, and that names, and so on, is what was certified.** `true_` are the certified statements by their numbers and `given` what somebody sends, each with the name of the one before it. They end
+in one that the node knows to be certified. Then they are the same down to the first, or two different statements with one name are given. Nobody's stakes are in this. -/
+theorem certified_from_the_last_down {Δ St : Type} (name : St → Δ) (before : St → Δ) {true_ given : Nat → St} {last : Nat}
+    (chain : ∀ k < last, before (true_ (k + 1)) = name (true_ k)) (shown : ∀ k < last, before (given (k + 1)) = name (given k)) (known : given last = true_ last) :
+    (∀ k ≤ last, given k = true_ k) ∨ ∃ k < last, given k ≠ true_ k ∧ name (given k) = name (true_ k) := by
+  classical
+  induction last with
+  | zero => exact .inl fun k le => by rw [Nat.le_zero.1 le]; exact known
+  | succ n ih =>
+    have named : name (given n) = name (true_ n) := by rw [← shown n (Nat.lt_succ_self n), ← chain n (Nat.lt_succ_self n), known]
+    by_cases same : given n = true_ n
+    · rcases ih (fun k lt => chain k (Nat.lt_succ_of_lt lt)) (fun k lt => shown k (Nat.lt_succ_of_lt lt)) same with all | ⟨k, lt, c⟩
+      · refine .inl fun k le => ?_
+        rcases Nat.lt_or_eq_of_le le with lt | rfl
+        · exact all k (Nat.le_of_lt_succ lt)
+        · exact known
+      · exact .inr ⟨k, Nat.lt_succ_of_lt lt, c⟩
+    · exact .inr ⟨n, Nat.lt_succ_self n, same, named⟩
+
+end Certificates
+
+#assert_std_axioms whoever_jumped_comes_back certified_from_the_last_down every_message_is_short within_the_limit whoever_is_away_comes_back a_whole_state_is_enough a_part_is_of_the_state one_history_one_state
 
 end PanZk.Zkvm.BoundedMessages
