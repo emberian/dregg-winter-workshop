@@ -48,6 +48,7 @@ use dsig_solana_wire::finality::{AHEAD as CERTIFIED_AHEAD, Final, certified_with
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::wind_out;
+use panzk_zkvm::checked::{self, Job};
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
 use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Registration};
@@ -167,6 +168,8 @@ pub enum NodeIn {
     SlotProved { seq: u64, slot: u64, proof: Result<SlotProof, String> },
     /// The keys that [`NodeEffect::MakeKeys`] asked for.
     KeysMade(MadeKeys),
+    /// The checks that [`NodeEffect::Check`] asked for are made.
+    Checked { id: u64 },
     /// Monotonic timer tick (`now_ms`, current observed `l1_slot`).
     Tick { now_ms: u64, l1_slot: u64 },
 }
@@ -188,9 +191,30 @@ pub enum NodeEffect {
     ProveSlot(Box<Making>),
     /// Make this member's keys of an epoch, in this process and beside this state machine. [`NodeIn::KeysMade`] answers it.
     MakeKeys(Box<KeyJob>),
+    /// Check proofs beside this state machine: what somebody sent waits for them, and nothing else does. [`NodeIn::Checked`] answers it.
+    Check { id: u64, jobs: Checks },
     /// Submit an L1 transaction via `L1Adapter`.
     SubmitL1(L1Action),
 }
+
+/// Checks of proofs, which whoever comes first makes.
+#[derive(Clone, Debug)]
+pub struct Checks(Arc<Mutex<Vec<Job>>>);
+
+impl Checks {
+    pub fn of(jobs: Vec<Job>) -> Self {
+        Checks(Arc::new(Mutex::new(jobs)))
+    }
+
+    /// Make them, on this thread. This process knows what came of each from then on.
+    pub fn run(&self) {
+        let jobs = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        jobs.into_iter().for_each(Job::run);
+    }
+}
+
+/// Times that one message may ask for more checks: each time it has come to a proof after the ones that were checked, and a message has only so many.
+const ROUNDS: u32 = 64;
 
 type Effects = Vec<NodeEffect>;
 
@@ -424,11 +448,19 @@ struct Common {
     until: u64,
     /// The records of notes, in the nodes that wallets ask.
     notes: Option<Notes>,
+    /// Whether proofs are checked beside this state machine, and the number of the last checks that were asked for.
+    beside: bool,
+    checks: u64,
     /// What became of the sealed orders of the last batches that this node opened or was shown.
     courses: BTreeMap<u64, Course>,
 }
 
 impl Common {
+    fn next_check(&mut self) -> u64 {
+        self.checks += 1;
+        self.checks
+    }
+
     /// After how long a message with no answer is sent again.
     fn retry_ms(&self) -> u64 {
         (self.round_ms / 3).max(2 * self.poll_ms).max(1)
@@ -1365,6 +1397,17 @@ enum Role {
     LightClient(Box<Follower>),
 }
 
+/// Whether two messages ask to have the same proofs checked.
+fn is_same(a: &NodeIn, b: &NodeIn) -> bool {
+    use WireMsg::{CertifySettledBatch as Certify, SubmitProverOutput as Submit};
+    use ProverOutput::OffchainStepBatch as Batch;
+    match (a, b) {
+        (NodeIn::Net { from, msg: Certify { settled_wire_hex: x, sequencing: s, .. } }, NodeIn::Net { from: g, msg: Certify { settled_wire_hex: y, sequencing: t, .. } }) => (from, x, s) == (g, y, t),
+        (NodeIn::Net { from, msg: Submit { output: Batch { settled_wire_hex: x, .. } } }, NodeIn::Net { from: g, msg: Submit { output: Batch { settled_wire_hex: y, .. } } }) => (from, x) == (g, y),
+        _ => false,
+    }
+}
+
 /// Pure role-parameterized `SolanaSquared` node state machine backed by a crash-safe [`Wal`].
 pub struct NodeCore {
     pub role: RoleKind,
@@ -1372,6 +1415,8 @@ pub struct NodeCore {
     pub wal: Wal,
     common: Common,
     of: Role,
+    /// What waits for the checks of its proofs, and how often it did.
+    unchecked: BTreeMap<u64, (NodeIn, u32)>,
 }
 
 impl NodeCore {
@@ -1442,6 +1487,8 @@ impl NodeCore {
             states: (!matches!(cfg.role, RoleKind::Prover | RoleKind::Watchtower)).then(|| States::open(cfg.wal_dir.join("states"))).transpose()?,
             wants_whole: false,
             until: 0,
+            beside: false,
+            checks: 0,
             notes: matches!(cfg.role, RoleKind::Sequencer | RoleKind::LightClient).then(|| Notes::open(&cfg.wal_dir.join("notes"))).transpose()?,
             courses: BTreeMap::new(),
         };
@@ -1476,12 +1523,59 @@ impl NodeCore {
             RoleKind::Watchtower => (PeerId::Watchtower(0), Role::Watchtower(Box::new(Tower::open(replay, &handoff.instance, &cfg.wal_dir.join("faults"))?))),
             RoleKind::LightClient => (PeerId::LightClient(0), Role::LightClient(Box::default())),
         };
-        Ok(NodeCore { role: cfg.role, peer_id, wal, common, of })
+        Ok(NodeCore { role: cfg.role, peer_id, wal, common, of, unchecked: BTreeMap::new() })
+    }
+
+    /// Have proofs checked beside this state machine, by whoever carries out [`NodeEffect::Check`]. Otherwise it checks them itself.
+    pub fn check_beside(&mut self) {
+        self.common.beside = true;
     }
 
     /// Process one deterministic event and return resulting network, RPC, prover, or L1 effects. An error says that the event was not
     /// taken, and nothing of it is signed.
     pub fn handle(&mut self, input: NodeIn) -> Result<Vec<NodeEffect>, String> {
+        let (input, rounds) = match input {
+            NodeIn::Checked { id } => {
+                if let Role::Sequencer(s) = &mut self.of {
+                    if let Some(out) = s.on_checked(&mut self.common, id) {
+                        return out;
+                    }
+                }
+                self.unchecked.remove(&id).ok_or("no checks that anything waits for")?
+            }
+            i => (i, 0),
+        };
+        // What has a stranger's proofs in it, and is taken whole or not at all.
+        let waits = match &input {
+            NodeIn::Net { msg: WireMsg::CertifySettledBatch { .. } | WireMsg::SubmitProverOutput { .. }, .. } | NodeIn::ProverCompleted(_) => true,
+            NodeIn::ClientRpc { req, .. } => matches!(req, RpcRequest::JudgeVerifier { .. } | RpcRequest::JudgeImprovement { .. }),
+            _ => false,
+        };
+        if !(waits && self.common.beside && rounds < ROUNDS) {
+            return self.step(input);
+        }
+        // Whoever waits for the answer sends it again and again meanwhile.
+        if self.unchecked.values().any(|u| is_same(&u.0, &input)) {
+            return Ok(vec![]);
+        }
+        let again = input.clone();
+        let (r, jobs) = checked::deferring(|| self.step(input));
+        match r {
+            Err(_) if !jobs.is_empty() => {
+                let id = self.common.next_check();
+                self.unchecked.insert(id, (again, rounds + 1));
+                Ok(vec![NodeEffect::Check { id, jobs: Checks::of(jobs) }])
+            }
+            // Who asked got no error the first time.
+            Err(e) => match again {
+                NodeIn::ClientRpc { req_id, .. } => Ok(vec![NodeEffect::RpcReply { req_id, resp: RpcResponse::Err(e) }]),
+                _ => Err(e),
+            },
+            r => r,
+        }
+    }
+
+    fn step(&mut self, input: NodeIn) -> Result<Vec<NodeEffect>, String> {
         let (c, wal) = (&mut self.common, &mut self.wal);
         c.weigh();
         match input {
@@ -1538,6 +1632,7 @@ impl NodeCore {
                 Role::Sequencer(s) => s.on_slot_proved(c, wal, seq, slot, proof),
                 _ => Ok(vec![]),
             },
+            NodeIn::Checked { .. } => Err("checks of nothing".into()),
             NodeIn::KeysMade(keys) => match &mut self.of {
                 Role::Committee(s) => s.on_keys(c, &keys).map(|()| vec![]),
                 _ => Ok(vec![]),
@@ -1718,6 +1813,9 @@ impl NodeCore {
             },
             RpcRequest::PeerMessage { .. } => Err("a peer's message".into()),
         };
+        if checked::pending() {
+            return Err(checked::WAITS.into());
+        }
         Ok(vec![NodeEffect::RpcReply { req_id, resp: answer.map_or_else(RpcResponse::Err, RpcResponse::Ok) }])
     }
 

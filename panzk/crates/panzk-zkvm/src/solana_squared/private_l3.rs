@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::drglink::digest48_to_words;
 use dsig_field::rng::XofRng;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
 use dsig_solana_wire::ledger_run::owed;
 
 use super::evidence::{StepChain, World};
@@ -41,7 +41,7 @@ use crate::sbpf_zk_exec::{
     SBPF_MAX_SEM_FUEL, SBPF_MM_INPUT_START, SbpfLayout, SbpfPublicIo, SbpfVersion, compute_sbpf_init_regs_digest, compute_sbpf_prog_digest,
     pinned_sbpf_zk_exec_program, prove_sbpf_shard_zk,
 };
-use crate::sem_vm::{SemHidingPolicy, SemOutcome, SemVmStatement, SemVmZkProof};
+use crate::sem_vm::{SemOutcome, SemVmStatement, SemVmZkProof};
 
 /// Words of an account's data (Lean `layout 2 1`).
 pub const DATA: usize = 8;
@@ -170,7 +170,7 @@ impl HiddenRun {
             outs: vec![],
         };
         let book = pinned_sbpf_zk_exec_program().map_err(|e| format!("{e:?}"))?;
-        book.verify(&st, &self.proof, &SemHidingPolicy::new(profile, Destination::Offchain)).map_err(|e| format!("a run: {e:?}"))
+        crate::checked::vm(book, &st, &self.proof, profile, None).map_err(|e| format!("a run: {e:?}"))
     }
 }
 
@@ -259,8 +259,7 @@ impl PrivateLeg {
         for c in &self.calls {
             c.run.verify(child.profile)?;
             let public = link_words(&inst, &acc, &c.claims, &c.run.root);
-            verify_slab_circuit(link_circuit(), &public, &self.chain, child.profile, Destination::Offchain, &c.link)
-                .map_err(|e| format!("a claim's link: {e:?}"))?;
+            crate::checked::slab(link_circuit(), &public, &self.chain, child.profile, &c.link).map_err(|e| format!("a claim's link: {e}"))?;
             acc = c.claims;
         }
         if acc != self.batch.claims {

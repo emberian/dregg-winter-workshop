@@ -13,11 +13,13 @@ use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, Pool5InputWitness
 use dreggference_wire::pool5_banked::{BankedCircuit, bank_map, banked_sbf_vk, banked_slbc, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::prover::{ProvedSlab, encode_batched_statements, verify_solana_slab_host_min_tier};
 use dsig_solana_wire::slab::PROOF_MAGIC;
 use zeroize::Zeroizing;
+
+use crate::checked;
 
 use super::shielded_note::{Hash, Spending, bytes, owner_of, words};
 
@@ -81,9 +83,16 @@ impl Proven {
     }
 
     /// Check it as that program does, by its code.
-    pub fn check_l1(&self, (payload, key): (&[u8], [u8; 32]), words: &[u64], profile: BinZkProfile) -> Result<(), String> {
-        let p = self.slab(key, words, profile).ok_or("a proof that the program on Solana does not read")?;
-        verify_solana_slab_host_min_tier(payload, &p, tier(profile)).map(|_| ()).map_err(|e| format!("the program on Solana refuses it: {e}"))
+    pub fn check_l1(&self, (payload, key): (&'static [u8], [u8; 32]), words: &[u64], profile: BinZkProfile) -> Result<(), String> {
+        let check = move |p: &Self, words: &[u64]| {
+            let p = p.slab(key, words, profile).ok_or("a proof that the program on Solana does not read")?;
+            verify_solana_slab_host_min_tier(payload, &p, tier(profile)).map(|_| ()).map_err(|e| format!("the program on Solana refuses it: {e}"))
+        };
+        let of = checked::key("slab on Solana", &[&key, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(), &[profile.id()], &self.to_bytes()]);
+        checked::once(of, || check(self, words), || {
+            let (p, words) = (self.clone(), words.to_vec());
+            Box::new(move || check(&p, &words))
+        })
     }
 }
 
@@ -133,7 +142,7 @@ impl Spend {
     pub fn check_for(&self, scope: &Hash, out: u64, binding: &Hash, profile: BinZkProfile, l1: bool) -> Result<(), String> {
         let words = self.words(scope, out, binding);
         match (&self.proof, l1) {
-            (Proven::Here(p), false) => verify_slab_circuit(spend_circuit(), &words, binding, profile, Destination::Offchain, p).map_err(|e| format!("a spend: {e:?}")),
+            (Proven::Here(p), false) => checked::slab(spend_circuit(), &words, binding, profile, p).map_err(|e| format!("a spend: {e}")),
             (p @ Proven::OnL1(_), true) => p.check_l1(l1_spend_key(), &words, profile).map_err(|e| format!("a spend: {e}")),
             _ => Err("a spend in another form than the account's key asks for".into()),
         }

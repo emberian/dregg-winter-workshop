@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use dsig_solana_wire::samasika::Preconf;
 use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::blind_seq::{Lane, MOST_SLOT_ORDERS, Phase, Reservation, SealedOrder, Vote};
 use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Risk};
@@ -35,7 +36,8 @@ use super::{
 };
 use crate::again::{After, Parts, Script};
 use crate::markets::MarketAct;
-use crate::book::{again, Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
+use super::Checks;
+use crate::book::{again, touches, Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
@@ -49,6 +51,8 @@ use crate::wire::{
 use panzk_zkvm::solana_squared::step::{Root, narrow};
 use panzk_zkvm::solana_squared::Account;
 
+/// Actions whose proofs are being checked, at most. The others wait in the queue.
+const MOST_CHECKING: usize = 64;
 /// Batches sequenced and not settled, at most.
 const MOST_UNSETTLED: usize = KEPT;
 /// The longest that batches waiting for L1 keep the next one open.
@@ -353,6 +357,8 @@ pub(super) struct Sequencer {
     reservations: Vec<Reservation>,
     blind: BTreeMap<u32, SealedOrder>,
     queue: VecDeque<(Option<u64>, MempoolAction)>,
+    /// Actions whose proofs are being checked beside this node, by the number of the checks.
+    checking: BTreeMap<u64, (Option<u64>, MempoolAction)>,
     flight: Option<Flight>,
     behind: BTreeMap<u64, Sequenced>,
     keys: BTreeMap<(u64, u8, u32), BTreeMap<u32, PublishedTicketKey>>,
@@ -512,6 +518,7 @@ impl Sequencer {
             reservations: vec![],
             blind: BTreeMap::new(),
             queue: VecDeque::new(),
+            checking: BTreeMap::new(),
             flight: None,
             behind: BTreeMap::new(),
             keys: BTreeMap::new(),
@@ -652,7 +659,7 @@ impl Sequencer {
     // --- Taking requests ---
 
     pub(super) fn submit(&mut self, c: &mut Common, req_id: u64, mut a: MempoolAction) -> Result<Effects, String> {
-        if self.queue.len() >= MOST_WAITING {
+        if self.queue.len() + self.checking.len() >= MOST_WAITING {
             return Ok(vec![reply(req_id, Err("the desk is full: try again".into()))]);
         }
         if let Some(s) = &self.stuck {
@@ -673,17 +680,44 @@ impl Sequencer {
         Ok(out)
     }
 
-    /// Take what waits into the draft. While a batch is with the committee nobody knows the state after it, and requests wait.
+    /// The proofs of an action are checked: it is the first to be taken now. `None`: they were of something else.
+    pub(super) fn on_checked(&mut self, c: &mut Common, id: u64) -> Option<Result<Effects, String>> {
+        let a = self.checking.remove(&id)?;
+        self.queue.push_front(a);
+        Some(self.take(c))
+    }
+
+    /// Take what waits into the draft. While a batch is with the committee nobody knows the state after it, and requests wait. An action whose proofs nobody has checked waits for that, and with it every
+    /// later one that moves an account of its.
     fn take(&mut self, c: &mut Common) -> Result<Effects, String> {
         let mut out = vec![];
         if self.flight.is_some() || self.turn.as_ref().is_some_and(|t| t.making.is_some()) || self.resume.contains_key(&self.head.seq) || !self.level(c) {
             return Ok(out);
         }
         self.begin(c)?;
+        let mut held = VecDeque::new();
+        let mut moved: BTreeSet<Root> = self.checking.values().flat_map(|a| touches(&c.env, &a.1)).collect();
         while let Some((req_id, a)) = self.queue.pop_front() {
+            let own = touches(&c.env, &a);
+            if own.iter().any(|k| moved.contains(k)) || self.checking.len() >= MOST_CHECKING {
+                moved.extend(own);
+                held.push_back((req_id, a));
+                continue;
+            }
             let r = match &a {
                 MempoolAction::ReserveBlindTicket { payer_hex, signature_hex } => self.reserve(c, payer_hex, signature_hex).map(Some),
                 MempoolAction::SubmitBlindOrder { .. } => self.sealed(c, req_id, a.clone()).map(|()| None),
+                _ if c.beside => {
+                    let (r, jobs) = checked::deferring(|| self.act(c, req_id, a.clone()));
+                    if r.is_err() && !jobs.is_empty() {
+                        let id = c.next_check();
+                        moved.extend(own);
+                        self.checking.insert(id, (req_id, a));
+                        out.push(NodeEffect::Check { id, jobs: Checks::of(jobs) });
+                        continue;
+                    }
+                    r.map(|()| None)
+                }
                 _ => self.act(c, req_id, a.clone()).map(|()| None),
             };
             match r {
@@ -692,6 +726,7 @@ impl Sequencer {
                 Err(e) => out.extend(tell(req_id, Err(e))),
             }
         }
+        self.queue = held;
         Ok(out)
     }
 
@@ -1901,6 +1936,9 @@ impl Sequencer {
                     c.env.with_tables(&public, |env| s.verify(&env.world, &env.of, &q.a.place, q.a.inbox, &q.pre_state))?;
                     c.env.keep_admissions(&s.claims.proofs)
                 });
+                if checked::pending() {
+                    return Err(checked::WAITS.into());
+                }
                 if let Err(e) = ok {
                     q.refused = Some((q.refused.as_ref().map_or(1, |r| r.0 + 1), e.clone()));
                     Self::passes(q, c, by);

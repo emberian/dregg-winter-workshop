@@ -30,6 +30,7 @@ use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address as Payee};
 use dsig_solana_wire::bridge_vault::{Handoff, Header, message_salt};
 use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::checked;
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::SYSTEM_PROGRAM_ID;
@@ -1959,7 +1960,7 @@ pub(crate) fn fresh(env: &Env, s: &DeskState, notes: &Shielded, spend: &Spend, o
 }
 
 /// Every account an action names whose nonce it moves.
-fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
+pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
     let address = |s: &str| decode_hex_exact::<32>("", s).ok().map(|k| key_of(&k));
     match a {
         MempoolAction::AgentMove { address_hex, with, .. } => address(address_hex).into_iter().chain(with.iter().map(|w| w.account)).collect(),
@@ -2515,6 +2516,10 @@ impl Assembled {
 pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool) -> Result<Assembled, String> {
     *env.checks.get_mut() = Checks::Noted(vec![]);
     let made = env.with_tables(public, |env| run(env, pre, public, blind, prove));
+    if checked::pending() {
+        *env.checks.get_mut() = Checks::Made;
+        return Err(checked::WAITS.into());
+    }
     let Checks::Noted(checks) = std::mem::take(env.checks.get_mut()) else { unreachable!("they are noted") };
     let made = made?;
     let (zoda, coded) = publish(&made.data).map_err(why)?;

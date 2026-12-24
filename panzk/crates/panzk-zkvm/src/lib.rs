@@ -28,6 +28,8 @@ pub mod cell;
 #[cfg(feature = "full")]
 pub mod chain_cell;
 #[cfg(feature = "full")]
+pub mod checked;
+
 pub mod co_receipt;
 #[cfg(feature = "full")]
 pub mod commons_mind;

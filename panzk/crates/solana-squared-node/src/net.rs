@@ -3,7 +3,9 @@
 //!
 //! The state machine runs on a thread of its own and takes events from one bounded queue, so no lock is held while a batch is
 //! checked. What it emits is carried out elsewhere and never blocks it: messages by one ordered queue a peer, L1 transactions and
-//! observations by one L1 thread (so a snapshot is never older than the one before it), proofs by one prover thread.
+//! observations by one L1 thread (so a snapshot is never older than the one before it), proofs by one prover thread. Proofs that others sent are
+//! checked by threads of their own ([`panzk_zkvm::checked`]), each once: what they are in waits for that, and votes and ticks do not. How much one address
+//! may have in line is the front's to say ([`crate::front`]).
 //!
 //! **Peers.** A message is a `POST /peer` of `{"from": PeerId, "msg": WireMsg}`. What the receiver's state machine answers its sender
 //! at once goes back in the response, and the sender takes it as a message of that peer. So a peer that nobody can connect to, such
@@ -48,7 +50,7 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::config::{NetworkManifest, RoleConfig, RoleKind};
-use crate::core::{BroadcastTarget, Making, NodeCore, NodeEffect, NodeIn, execute_prover_job};
+use crate::core::{BroadcastTarget, Checks, Making, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use crate::health::{Alarms, L1Watch, metrics, unready};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::names_desk::{Desk, No, private};
@@ -66,6 +68,8 @@ pub const MAX_PEER_BODY: usize = 64 << 20;
 const MAX_REPLY: usize = 64 << 20;
 /// How often a prover outside that waits for a job is looked for one.
 const LEASE_POLL: Duration = Duration::from_millis(250);
+/// Threads that check proofs, at most.
+const CHECKERS: usize = 4;
 /// Events that wait for the state machine before senders wait.
 const CORE_QUEUE: usize = 1_024;
 /// Messages that wait for one peer. More are dropped, as a network would: the protocol's timers send again.
@@ -86,6 +90,9 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const CATCH_UP: Duration = Duration::from_secs(20);
 
 // --- The state machine's thread ---
+
+/// Who waits for what the state machine answers a peer.
+type PeerReply = oneshot::Sender<Result<Vec<WireMsg>, String>>;
 
 enum CoreCmd {
     Event(NodeIn),
@@ -108,6 +115,9 @@ struct Effects {
     prover: std_mpsc::Sender<ProverJob>,
     slots: std_mpsc::Sender<Box<Making>>,
     keys: std_mpsc::Sender<Box<KeyJob>>,
+    checks: std_mpsc::Sender<(u64, Checks)>,
+    /// Peers that wait for the answer to a message whose proofs are being checked, by the number of the checks.
+    unchecked: HashMap<u64, (PeerId, PeerReply)>,
     pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
 }
 
@@ -165,6 +175,9 @@ impl Effects {
                 NodeEffect::MakeKeys(job) => {
                     let _ = self.keys.send(job);
                 }
+                NodeEffect::Check { id, jobs } => {
+                    let _ = self.checks.send((id, jobs));
+                }
                 NodeEffect::SubmitL1(action) => {
                     let _ = self.l1.send(action);
                 }
@@ -174,29 +187,43 @@ impl Effects {
     }
 }
 
+/// Take a peer's message, and answer it: at once, or when its proofs are checked.
+fn peer(core: &mut NodeCore, fx: &mut Effects, input: NodeIn, from: PeerId, reply: PeerReply) {
+    match core.handle(input) {
+        Ok(effects) => {
+            let waits = effects.iter().find_map(|e| if let NodeEffect::Check { id, .. } = e { Some(*id) } else { None });
+            let answers = fx.run(effects, Some(from));
+            if let Some(id) = waits.filter(|_| answers.is_empty()) {
+                fx.unchecked.insert(id, (from, reply));
+                return;
+            }
+            // The connection is gone: what has an address still gets it.
+            if let Err(Ok(unsent)) = reply.send(Ok(answers)) {
+                unsent.into_iter().for_each(|m| fx.send(from, m));
+            }
+        }
+        Err(e) => {
+            eprintln!("[{}] a message of {from:?}: {e}", fx.role.as_str());
+            let _ = reply.send(Err(e));
+        }
+    }
+}
+
 fn core_loop(core: &mut NodeCore, fx: &mut Effects, rx: &mut mpsc::Receiver<CoreCmd>) {
     let mut next_id = 0u64;
     let failed = |role: RoleKind, e: &str| eprintln!("[{}] {e}", role.as_str());
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             CoreCmd::Stop => return,
+            CoreCmd::Event(NodeIn::Checked { id }) if fx.unchecked.contains_key(&id) => {
+                let (from, reply) = fx.unchecked.remove(&id).expect("it is there");
+                peer(core, fx, NodeIn::Checked { id }, from, reply);
+            }
             CoreCmd::Event(input) => match core.handle(input) {
                 Ok(effects) => drop(fx.run(effects, None)),
                 Err(e) => failed(fx.role, &e),
             },
-            CoreCmd::Peer { from, msg, reply } => match core.handle(NodeIn::Net { from, msg }) {
-                Ok(effects) => {
-                    let answers = fx.run(effects, Some(from));
-                    // The connection is gone: what has an address still gets it.
-                    if let Err(Ok(unsent)) = reply.send(Ok(answers)) {
-                        unsent.into_iter().for_each(|m| fx.send(from, m));
-                    }
-                }
-                Err(e) => {
-                    failed(fx.role, &format!("a message of {from:?}: {e}"));
-                    let _ = reply.send(Err(e));
-                }
-            },
+            CoreCmd::Peer { from, msg, reply } => peer(core, fx, NodeIn::Net { from, msg }, from, reply),
             CoreCmd::Rpc { req, reply } => {
                 next_id += 1;
                 fx.pending.retain(|_, r| !r.is_closed());
@@ -1489,6 +1516,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (prover_tx, prover_rx) = std_mpsc::channel::<ProverJob>();
     let (slots_tx, slots_rx) = std_mpsc::channel::<Box<Making>>();
     let (keys_tx, keys_rx) = std_mpsc::channel::<Box<KeyJob>>();
+    let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
     let slot = Arc::new(watch::Sender::new(0u64));
     let every = Duration::from_millis(cfg.poll_interval_ms.max(10));
 
@@ -1505,6 +1533,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             Ok(c) => c,
             Err(e) => return drop(ready_tx.send(Err(e))),
         };
+        core.check_beside();
         let _ = ready_tx.send(Ok(core.peer_id));
         if go.recv().is_err() {
             return;
@@ -1522,6 +1551,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             prover: prover_tx,
             slots: slots_tx,
             keys: keys_tx,
+            checks: checks_tx,
+            unchecked: HashMap::new(),
             pending: HashMap::new(),
         };
         core_loop(&mut core, &mut fx, &mut core_rx);
@@ -1607,6 +1638,22 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             }
         }
     })?;
+
+    // Proofs that somebody sent are checked beside the state machine, so votes and ticks do not wait for them.
+    let checks_rx = Arc::new(Mutex::new(checks_rx));
+    for i in 0..std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).clamp(1, CHECKERS)) {
+        let (rx, core) = (checks_rx.clone(), core_tx.clone());
+        thread(&format!("ssq-checks-{i}"), &ended_tx, move || {
+            loop {
+                let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((id, jobs)) = next else { return };
+                jobs.run();
+                if core.blocking_send(CoreCmd::Event(NodeIn::Checked { id })).is_err() {
+                    return;
+                }
+            }
+        })?;
+    }
 
     let (tick_core, mut tick_stop, start) = (core_tx.clone(), stopping.clone(), Instant::now());
     tasks.spawn(async move {

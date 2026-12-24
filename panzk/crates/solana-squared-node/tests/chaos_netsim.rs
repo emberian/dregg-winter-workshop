@@ -35,7 +35,7 @@ use solana_squared_node::again::PART;
 use solana_squared_node::book::{Cleared, DeskState, Env, blind_fee, blind_fee_message, blind_payload, transfer_bits};
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, generate_cluster_configs};
 use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
-use solana_squared_node::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
+use solana_squared_node::core::{BroadcastTarget, Checks, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use solana_squared_node::l1::{Evidence, InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
 use solana_squared_node::net::{MAX_PEER_BODY, PeerEnvelope};
 use solana_squared_node::purse::PurseToml;
@@ -292,6 +292,8 @@ enum Event {
     Proved { by: PeerId, output: ProverOutput },
     Up(PeerId),
     Keys(PeerId, MadeKeys),
+    /// Checks of proofs that a node asked for, which others get to before.
+    Checked(PeerId, u64, Checks),
 }
 
 type Cut = Box<dyn Fn(PeerId, PeerId, &WireMsg) -> bool>;
@@ -421,8 +423,9 @@ impl Sim {
             cfg.member_master_seed_file = Some(self.dir.path().join(format!("committee-{i}.master.key")));
         }
         let genesis = self.genesis.clone();
-        let node = NodeCore::open_from(&cfg, &self.c.manifest, |env| genesis.map_or_else(|| DeskState::genesis(env, &self.c.manifest), Ok)).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
+        let mut node = NodeCore::open_from(&cfg, &self.c.manifest, |env| genesis.map_or_else(|| DeskState::genesis(env, &self.c.manifest), Ok)).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
+        node.check_beside();
         self.nodes.insert(p, Some(node));
         // A daemon looks at L1 when it starts.
         let l1 = self.l1.observe_vault().unwrap();
@@ -572,6 +575,10 @@ impl Sim {
                     let when = self.now + 500 + self.rng.below(1_000);
                     self.at(when, Event::Keys(p, job.run().unwrap()));
                 }
+                NodeEffect::Check { id, jobs } => {
+                    let when = self.now + 1 + self.rng.below(300);
+                    self.at(when, Event::Checked(p, id, jobs));
+                }
                 NodeEffect::ProveSlot(m) => panic!("{p:?} is one sequencer, and draws no slot: {m:?}"),
                 NodeEffect::SubmitL1(a) if matches!(p, PeerId::Watchtower(_)) && name(p, &a).starts_with("slash") && !self.lost.is_empty() => {
                     self.acts.push((p, name(p, &a), Err("lost".into())));
@@ -638,6 +645,10 @@ impl Sim {
                     Event::Proved { by, output } => self.feed(by, NodeIn::ProverCompleted(output)),
                     Event::Up(p) => self.up(p),
                     Event::Keys(p, keys) => self.feed(p, NodeIn::KeysMade(keys)),
+                    Event::Checked(p, id, jobs) => {
+                        jobs.run();
+                        self.feed(p, NodeIn::Checked { id });
+                    }
                 }
             }
             self.now = tick;

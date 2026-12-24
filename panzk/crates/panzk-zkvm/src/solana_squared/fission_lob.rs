@@ -409,7 +409,7 @@ impl LobLeg {
     /// Check that the leg's operations take the book committed by `before` to the one committed by `after`, and move `gained` into its
     /// account (Lean `lobFissionBook_sound`).
     pub fn verify(&self, before: &Root, after: &Root, gained: &[i64; 2], profile: BinZkProfile) -> Result<(), SemVmError> {
-        book().verify(&self.statement(before, after, gained), &self.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
+        crate::checked::vm(book(), &self.statement(before, after, gained), &self.proof, profile, None)
     }
 
     /// Check the leg of a book's account that `st` states. The account's key is compared by the caller.

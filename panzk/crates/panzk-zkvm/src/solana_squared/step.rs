@@ -1190,7 +1190,7 @@ impl HiddenBatch {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
         let st = batch_statement(inst, pre, &self.post, self.acts, &self.claims, [deposits, exits], [self.ret0, self.fuel_out]);
-        step_book().verify(&st, &self.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
+        crate::checked::vm(step_book(), &st, &self.proof, profile, None)
     }
 }
 
@@ -1204,7 +1204,7 @@ pub fn verify_batch_zk(
         return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
     }
     let statement = b.statement(inst, pre, deposits, exits).ok_or(SemVmError::InvalidStatement("a claim the program does not make".into()))?;
-    step_book().verify(&statement, &b.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
+    crate::checked::vm(step_book(), &statement, &b.proof, profile, None)
 }
 
 #[cfg(test)]

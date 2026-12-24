@@ -1753,7 +1753,7 @@ pub struct SemVmStatement {
 }
 
 impl SemVmStatement {
-    fn to_bytes(&self) -> Vec<u8> {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(15 * 8);
         for v in [
             self.entry_region,

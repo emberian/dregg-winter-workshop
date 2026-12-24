@@ -25,9 +25,9 @@
 
 use dreggference_wire::pool_spend::QuadStep;
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, Pool5SpendPublic, SparsePool5Tree};
-use dsig_binfield::{BinZkProfile, Destination};
+use dsig_binfield::BinZkProfile;
 use dsig_realcrypto::mlkem_diversified::Address as PayTo;
-use dsig_slab::slab_circuit::{SlabCircuitProof, verify_slab_circuit};
+use dsig_slab::slab_circuit::SlabCircuitProof;
 use dsig_solana_wire::ledger_run::Crossing;
 
 use super::market_evidence::{Seen, Shown, number};
@@ -127,8 +127,7 @@ fn check_spend(s: &Spend, view: &View, scope: &Hash, asset: Hash, amount: u64, b
         binding,
     };
     let Proven::Here(proof) = &s.proof else { return Err("a spend that is proved for the program on Solana".into()) };
-    verify_slab_circuit(spend_circuit(), &public.public_words(), &binding, profile, Destination::Offchain, proof)
-        .map_err(|e| format!("a spend of a leg: {e:?}"))
+    crate::checked::slab(spend_circuit(), &public.public_words(), &binding, profile, proof).map_err(|e| format!("a spend of a leg: {e}"))
 }
 
 /// Whether the rule says `x` by `evidence`, for a receiver that has `seen` what it has of the chains (Lean `Rule.Says`).

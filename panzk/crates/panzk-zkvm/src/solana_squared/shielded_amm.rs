@@ -58,12 +58,14 @@ use dreggference_wire::pool5_banked::{BankedCircuit, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_sheetpan::sorted_gap_nft::BatchInsertWitness;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit};
 use dsig_solana_wire::claim_run::{self, Head, Refused, shielded as on_l1};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::wire;
 use dsig_solana_wire::prover::{ProvedSlab, encode_slbc_vk_payload_for_sbf, extend_slbc_witness, prove_solana_slab_batch_for_sbf};
+
+use crate::checked;
 
 use super::fission::{self, Ask, Book, Order, Pool, PoolKey};
 use super::fission_clmm::{self, ClmmKey, ClmmPool};
@@ -869,14 +871,16 @@ impl Op {
                 let slots: Vec<_> = filled.chain(s.passed.iter().map(|x| (*x, [0; 32]))).collect();
                 let public = clear_words(key, m, &s.rate, &s.back, &slots);
                 // The proofs are apart from each other.
+                let digest = key.digest();
+                let spends = || s.intents.iter().zip(&s.until).map(|(x, until)| (x, swap_binding(scope, &digest, *until)));
+                if checked::is_deferring() {
+                    // Another thread would check them, and this one is to wait for none.
+                    spends().for_each(|(x, b)| drop(x.check_for(scope, 0, &b, profile, key.on_l1())));
+                }
                 std::thread::scope(|sc| {
-                    let digest = key.digest();
-                    let spends: Vec<_> = s.intents.iter().zip(&s.until).map(|(x, until)| {
-                        let binding = swap_binding(scope, &digest, *until);
-                        sc.spawn(move || x.check_for(scope, 0, &binding, profile, key.on_l1()))
-                    }).collect();
+                    let spends: Vec<_> = spends().filter(|_| !checked::pending()).map(|(x, b)| sc.spawn(move || x.check_for(scope, 0, &b, profile, key.on_l1()))).collect();
                     match (&s.proof, key.on_l1()) {
-                        (Proven::Here(p), false) => verify_slab_circuit(clear_circuit(), &public, &st.digest(), profile, Destination::Offchain, p).map_err(|e| format!("{e:?}")),
+                        (Proven::Here(p), false) => checked::slab(clear_circuit(), &public, &st.digest(), profile, p),
                         (p @ Proven::OnL1(_), true) => p.check_l1(l1_clear_key(), &public, profile),
                         _ => Err("a proof in another form than the account's key asks for".into()),
                     }

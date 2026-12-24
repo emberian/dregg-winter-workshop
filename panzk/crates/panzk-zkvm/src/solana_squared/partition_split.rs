@@ -14,7 +14,7 @@ use dreggference_wire::pool5::DrgPool5Note;
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_slab::blinded_port::turboshake12_commit_trace;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
 use zeroize::Zeroizing;
 
 use super::partition_key::{SIZES, Splitting, leg_asset};
@@ -68,7 +68,7 @@ fn statement(scope: &Hash, of: &[Of], cms: &[Hash]) -> Option<(&'static LoadedSl
 /// Check that `cms` are of notes `of` these legs of the market at `scope`, in order (Lean `accepted_notes`, `accepted_split`).
 pub fn check(scope: &Hash, of: &[Of], cms: &[Hash], proof: &SlabCircuitProof, profile: BinZkProfile) -> Result<(), String> {
     let (circuit, _, public) = statement(scope, of, cms).ok_or("not a note of every leg")?;
-    verify_slab_circuit(circuit, &public, &binding(scope), profile, Destination::Offchain, proof).map_err(|e| format!("notes of legs: {e:?}"))
+    crate::checked::slab(circuit, &public, &binding(scope), profile, proof).map_err(|e| format!("notes of legs: {e}"))
 }
 
 impl Splitting {

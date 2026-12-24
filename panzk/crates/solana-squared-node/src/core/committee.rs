@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use dsig_solana_wire::bridge_vault::Handoff;
 use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
 use panzk_zkvm::solana_squared::slot_encrypt::Secret;
 use panzk_zkvm::solana_squared::step::Root;
@@ -707,6 +708,10 @@ impl Seat {
         // Whoever asks for the state under the root that this member signs has it from here.
         if let (Some(b), Some(states)) = (whole, &mut c.states) {
             states.put(made.after.seq, &b)?;
+        }
+        // No word is given while a proof waits.
+        if checked::pending() {
+            return Err(checked::WAITS.into());
         }
         c.env.keep_admissions(&settled.claims.proofs)?;
         if let Some(s) = c.shown(&settled.batch.claims, &settled.claims.proofs)? {

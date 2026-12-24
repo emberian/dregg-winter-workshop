@@ -58,6 +58,8 @@ pub enum VkAdmitError {
     NotAdmitted,
     /// The execution proof does not verify under the admitted circuit.
     Execution(VkError),
+    /// What a check said that was made before, or that it waits for one ([`crate::checked`]).
+    Checked(String),
 }
 
 /// Check that `cert` is a hiding proof of the closed ZkLean theorem with the goal digest `goal_hash` in the environment
@@ -65,6 +67,16 @@ pub enum VkAdmitError {
 pub(crate) fn check_certificate(
     env_root: &BinDigest, goal_hash: &BinDigest, cert: &[u8], padded: bool, profile: BinZkProfile,
 ) -> Result<(), VkAdmitError> {
+    let of = crate::checked::key("certificate", &[env_root, goal_hash, &[u8::from(padded), profile.id()], cert]);
+    let check = move |root: &BinDigest, goal: &BinDigest, cert: &[u8]| check_certificate_here(root, goal, cert, padded, profile).map_err(|e| format!("{e:?}"));
+    crate::checked::once(of, || check(env_root, goal_hash, cert), || {
+        let (root, goal, cert) = (*env_root, *goal_hash, cert.to_vec());
+        Box::new(move || check(&root, &goal, &cert))
+    })
+    .map_err(VkAdmitError::Checked)
+}
+
+fn check_certificate_here(env_root: &BinDigest, goal_hash: &BinDigest, cert: &[u8], padded: bool, profile: BinZkProfile) -> Result<(), VkAdmitError> {
     let cert = ZoleanCert::from_bytes(cert).ok_or(VkAdmitError::Certificate("malformed"))?;
     if cert.domain != ZoleanDomain::ZkLean || !matches!(cert.entry_mode, ZoleanEntryMode::Theorem) {
         return Err(VkAdmitError::Certificate("not a ZkLean theorem"));

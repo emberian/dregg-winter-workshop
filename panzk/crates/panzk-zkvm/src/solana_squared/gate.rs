@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::keccak::{digest50_framed, digest50_to_words};
 use dsig_field::rng::XofRng;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
 use dsig_solana_wire::prover::{HostRow, encode_vk_payload, eval_host_row, host_rows};
 use dsig_solana_wire::wprg::VkView;
 
@@ -258,5 +258,5 @@ pub fn prove(st: &LegStatement, action: Move, cell: &Cell, message: &[u8], profi
 /// Check a leg of an account under [`key_digest`].
 pub fn verify(st: &LegStatement, p: &GateProof, profile: BinZkProfile) -> Result<(), String> {
     let public = publics(st, p.paid)?;
-    verify_slab_circuit(&circuit(p.action).slab, &public, &st.digest(), profile, Destination::Offchain, &p.proof).map_err(|e| format!("{e:?}"))
+    crate::checked::slab(&circuit(p.action).slab, &public, &st.digest(), profile, &p.proof)
 }
