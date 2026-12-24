@@ -309,7 +309,10 @@ impl NetworkManifest {
         struct Shown {
             ok: NetworkManifest,
         }
-        let r = ureq::get(&format!("{url}/manifest")).timeout(std::time::Duration::from_secs(60)).call().map_err(|e| e.to_string())?;
+        let r = ureq::get(&format!("{url}/manifest")).timeout(std::time::Duration::from_secs(60)).call().map_err(|e| match e {
+            ureq::Error::Status(404, _) => format!("{url} shows no manifest: it is not a network's address (https://<host>/node), or its nodes are of a version from before 24 December 2026. Then name a file that has the network's manifest"),
+            e => e.to_string(),
+        })?;
         let m = r.into_json::<Shown>().map_err(|e| format!("{url}/manifest: {e}"))?.ok;
         m.shows_no_key()?;
         Ok(m.reached_at(url))

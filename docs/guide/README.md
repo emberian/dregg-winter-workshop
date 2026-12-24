@@ -10,7 +10,7 @@ These pages are for people who run a part of a network, write programs against o
 |---|---|
 | Know what is proved and what you still trust | [Architecture and trust](architecture.md) |
 | Know who sees what | [Privacy, path by path](privacy.md) |
-| Run a whole network on one machine | [A local network](localnet.md) |
+| Run a whole network on one machine, for an hour or to stay | [A local network](localnet.md) |
 | Run one for other people | [A public network](operating.md) |
 | Produce blocks or vote | [Producers and committee](consensus.md) |
 | Prove batches | [Provers](provers.md) |

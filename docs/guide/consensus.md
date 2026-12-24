@@ -50,7 +50,7 @@ A staker that holds the lock of a batch signs that its block is the next final o
 
 **At most about 24 stakers can make a certificate.** Solana takes all the signatures of one in one transaction. With 36 equal stakes a quorum is 25 signers, and nothing would settle. `keygen` makes at most seven producers.
 
-A stake that leaves is at risk until the second epoch after is over. At one second a slot that can take 24 days.
+A stake that leaves is at risk until the second epoch after the present one is over, and then for the vault's `--unbond-slots`. An epoch has 1,032,192 slots of the ledger. `--slot-len` is 5 unless you say otherwise, which makes a slot 2 seconds long where Solana's takes 0.4, and an epoch 24 days: such a stake is held back for 48 to 72 days. `stake` says how long it would be before it takes anything.
 
 ```sh
 solana-squared unstake --manifest network.toml --staker-key keys/operator.key     # all of it, or --amount; says the slot it is at risk until
@@ -61,7 +61,7 @@ After that slot anybody can send `release`, which pays the token account that th
 
 ### A stake of your own
 
-Anybody can put up a stake, with a Solana key that has 0.05 SOL for rent and fees:
+Anybody can put up a stake, with a Solana key that has 0.01 SOL for rent and fees:
 
 ```sh
 solana-squared stake   --manifest https://<host>/node --staker-key <your key>     # the least bond, which the faucet gives you once

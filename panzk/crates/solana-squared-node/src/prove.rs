@@ -236,6 +236,9 @@ impl Outside {
         let status = r.status();
         let mut b = Vec::new();
         r.into_reader().take(MAX_JOB).read_to_end(&mut b).map_err(|e| e.to_string())?;
+        if status == 404 {
+            return Err("takes no proofs from outside: it is not a network's address (https://<host>/node) or its sequencer's, or its front does not name the sequencer, or its nodes are of a version from before 24 December 2026".into());
+        }
         let v: Value = serde_json::from_slice(&b).map_err(|_| format!("HTTP {status}, and no JSON"))?;
         v.get("ok").cloned().ok_or_else(|| v["error"].as_str().map_or_else(|| format!("HTTP {status}"), str::to_owned))
     }
@@ -293,7 +296,7 @@ pub fn run(all: &[Outside], gpu: bool, idle: Option<Duration>) -> Result<(), Str
                     answered = true;
                     std::thread::sleep(Duration::from_secs(1));
                 }
-                Err(e) => eprintln!("{}: {e}", p.url),
+                Err(e) => eprintln!("{} {e}", p.url),
             }
         }
         if idle.is_some_and(|i| last.elapsed() >= i) {

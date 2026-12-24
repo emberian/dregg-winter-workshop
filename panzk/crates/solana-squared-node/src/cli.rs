@@ -81,14 +81,14 @@ pub enum Commands {
         /// Slots past the operator's lease without a settled batch after which anybody may freeze the vault, for good, and everybody leaves by what the
         /// last settled state has of them. Longer than any outage the network is to survive. With 0 nobody can ever freeze it: once the committee is gone,
         /// what is in the vault stays there.
-        /// [default: 216000, and 6480000 where `--l1-rpc-url` is a cluster's]
+        /// [default: 216000, and 6480000 with `--l1-rpc-url`]
         #[arg(long)]
         wind_slots: Option<u64>,
         /// Slots the operator has to settle the next batch, and an idle one's longest time between two. An entry of L1's queue may wait for no longer, or no batch settles any
-        /// more, so on a cluster it is at least 9000. [default: 100, and 216000 where `--l1-rpc-url` is a cluster's]
+        /// more, so on a cluster it is at least 9000. [default: 100, and 216000 with `--l1-rpc-url`]
         #[arg(long)]
         lease_slots: Option<u64>,
-        /// Slots a bond waits before its operator has it back. [default: 50, and 216000 where `--l1-rpc-url` is a cluster's]
+        /// Slots a bond waits before its operator has it back. [default: 50, and 216000 with `--l1-rpc-url`]
         #[arg(long)]
         unbond_slots: Option<u64>,
         /// Slots of L1 in one of the ledger's. A block must reach every producer within four of the ledger's slots, its proof made and checked.
@@ -393,7 +393,8 @@ pub enum LocalnetAction {
         /// `crossing_counter.so`: the ledger runs it, and a process shows an account of it going from layer to layer (`layers`).
         #[arg(long, conflicts_with_all = ["programs", "program_id", "on_cluster"])]
         layers: Option<PathBuf>,
-        /// L1 is the cluster that the network of `dir` names, where `bootstrap` opened its vault: start the nodes alone. After `down` they go on from their logs.
+        /// L1 is the cluster that the network of `dir` names, where `bootstrap` opened its vault: start the nodes alone. After `down` they go on from their logs. Those that run are left as they are, so the same
+        /// command starts again what has ended.
         #[arg(long)]
         on_cluster: bool,
         /// Leave out the agent that nobody has the key of, which a new network with producers begins with where its committee checks what is claimed.
@@ -533,7 +534,8 @@ pub struct NodeDaemonArgs {
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, gated_pool } => {
-            let [lease, unbond, wind] = if l1_rpc_url.as_deref().is_some_and(|u| !crate::l1::is_local(u)) { ON_A_CLUSTER } else { [LEASE_SLOTS, UNBOND_SLOTS, WIND_SLOTS] };
+            // A Solana that is named goes on when the nodes stop, on this machine too.
+            let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [LEASE_SLOTS, UNBOND_SLOTS, WIND_SLOTS] };
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -1669,8 +1671,8 @@ fn end(dir: &Path, name: &str, signal: i32) -> Result<String, String> {
     if gone(ENDS_WITHIN) { done(format!("{name} ({pid}) did not stop within {ENDS_WITHIN:?} and was killed")) } else { Err(format!("{name} ({pid}) does not end")) }
 }
 
-/// Make a network in `o.dir`, unless `keygen` has, and start L1 and every node of it. When this returns they all answer; on an error
-/// none is left running.
+/// Make a network in `o.dir`, unless `keygen` has, and start L1 and every node of it. On a cluster, the nodes that run already are left as they are. When this returns they all
+/// answer; on an error none that it started is left running.
 pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
     let program = o.program.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_SBF_SO").map(PathBuf::from)).map(|p| canonical(&p)).transpose()?;
     let binary = match o.binary.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_BIN").map(PathBuf::from)) {
@@ -1680,7 +1682,11 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
     fs::create_dir_all(&o.dir).map_err(|e| format!("{}: {e}", o.dir.display()))?;
     let dir = canonical(&o.dir)?;
     if !o.on_cluster && (dir.join("wal").exists() || dir.join("localnet.json").exists()) {
-        return Err(format!("{} has had a localnet. Its L1 ended with it, and the nodes' logs are of that one: use a new directory", dir.display()));
+        return Err(format!(
+            "{} has a localnet, or has had one. Its L1 keeps nothing on disk and ends with it, and the nodes' logs are of that one: stop it with `localnet down` if it runs, and use a new directory. \
+             A network that goes on after a stop has its vault on a cluster, which may be a `solana-test-validator` of this machine: docs/guide/localnet.md",
+            dir.display()
+        ));
     }
     let network = dir.join("network.toml");
     if !network.exists() {
@@ -1763,8 +1769,17 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         let args = ["faucet", "--network", &word(&network), "--key-file", &word(&faucet_key), "--ledger", &word(&dir.join("claims-paid")), "--bind-addr", at, "--here", &CLAIM_PAYS.to_string(), "--above", "0", "--daily", &CLAIMS_A_DAY.to_string()];
         processes.push(process(FAUCET.into(), url.clone(), args.map(String::from).to_vec()));
     }
+    if o.on_cluster {
+        // Nodes would wait for a vault that nobody has opened. Where L1 does not answer, they wait for it as they do when it goes away.
+        let l1 = SolanaRpcL1Client::from_manifest(&manifest, None, None)?;
+        if let Ok(None) = l1.account(&l1.vault()) {
+            return Err(format!("there is no vault {} on the Solana at {}: `solana-squared bootstrap --dir {}` opens it", l1.vault(), manifest.l1_rpc_url, dir.display()));
+        }
+    }
+    let runs = |p: &LocalProcess| read_pid(&pid_file(&dir, &p.name)).and_then(command_line).is_some_and(|a| ours(&a, &dir));
+    let run_already: Vec<String> = processes.iter().filter(|p| runs(p)).map(|p| p.name.clone()).collect();
     // A port that is taken would answer for the process that wanted it.
-    for p in &processes {
+    for p in processes.iter().filter(|p| !run_already.contains(&p.name)) {
         let addr = p.url.trim_start_matches("http://");
         std::net::TcpListener::bind(addr).map_err(|e| format!("{} cannot listen at {addr}: {e}", p.name))?;
     }
@@ -1776,7 +1791,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
     let net = LocalnetHandle { dir, manifest, processes };
     let started = (|| {
         // The L1 that the nodes look at first, where it is one of them.
-        let (l1, nodes): (Vec<_>, Vec<_>) = net.processes.iter().partition(|p| p.name == L1_SERVER);
+        let (l1, nodes): (Vec<_>, Vec<_>) = net.processes.iter().filter(|p| !run_already.contains(&p.name)).partition(|p| p.name == L1_SERVER);
         for p in l1 {
             net.spawn(p)?;
             net.wait_healthy(&[&p.name])?;
@@ -1798,10 +1813,11 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
     })();
     match started {
         Ok(()) => Ok(net),
-        Err(e) => match net.down() {
-            Ok(()) => Err(e),
-            Err(left) => Err(format!("{e}\nand then: {left}")),
-        },
+        Err(e) => {
+            let mine = net.processes.iter().map(|p| &p.name).filter(|n| !run_already.contains(n) && pid_file(&net.dir, n).exists());
+            let left: Vec<String> = mine.filter_map(|n| end(&net.dir, n, libc::SIGTERM).err()).collect();
+            if left.is_empty() { Err(e) } else { Err(format!("{e}\nand then: {}", left.join("\n"))) }
+        }
     }
 }
 

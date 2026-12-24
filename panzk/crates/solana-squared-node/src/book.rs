@@ -1236,6 +1236,18 @@ struct Swap {
     change: Option<ShieldedRecordWire>,
 }
 
+/// What an action does in a draft once that takes it.
+enum Step {
+    Swap(Swap),
+    /// An intent of the window that is good no more, and why.
+    Lost(String),
+    Trade(Trade),
+    /// An order of a hall, with the accounts that it moves.
+    Venue(markets::Trade, Vec<Root>),
+    /// The ledger after it, what its sender is told, and which intent it takes back.
+    Moves { w: Box<Work>, told: Value, back: Option<usize> },
+}
+
 struct Trade {
     item: usize,
     owner: Root,
@@ -2225,12 +2237,16 @@ impl Draft {
         if self.bytes + size > MOST_ITEMS {
             return Err(format!("{NO_ROOM} for its bytes: send it for the next"));
         }
-        self.take_in(env, item)?;
+        let step = self.read(env, &item)?;
+        // All that a draft takes passes here, so nothing is in one whose proof waits for its check, whatever kind of action it is.
+        env.takes()?;
+        self.take_in(step, item);
         self.bytes += size;
         Ok(())
     }
 
-    fn take_in(&mut self, env: &mut Env, item: PublicItem) -> Result<(), String> {
+    /// What an action would do here.
+    fn read(&mut self, env: &mut Env, item: &PublicItem) -> Result<Step, String> {
         if !records_of(&item.action).iter().all(|r| r.sized()) {
             return Err("a note's record of another size than one has".into());
         }
@@ -2243,32 +2259,18 @@ impl Draft {
             return Err(if env.proved { ALONE } else { CLAIMLESS }.into());
         }
         match &item.action {
-            MempoolAction::ShieldedSwap { .. } => {
-                match self.swap(env, &item.action) {
-                    Ok(s) => self.swaps.push(s),
-                    // One that waited and is good no more leaves the window by this batch.
-                    Err(e) if self.waited(&item.action) && env.takes().is_ok() => {
-                        self.results.push(Err(e));
-                        self.items.push(item);
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            MempoolAction::FissionOrder { .. } => {
-                let t = self.trade(env, &item.action)?;
-                self.held.insert(t.owner);
-                self.trades.push(t);
-            }
+            MempoolAction::ShieldedSwap { .. } => match self.swap(env, &item.action) {
+                // One that waited and is good no more leaves the window by this batch.
+                Err(e) if self.waited(&item.action) => Ok(Step::Lost(e)),
+                r => r.map(Step::Swap),
+            },
+            MempoolAction::FissionOrder { .. } => self.trade(env, &item.action).map(Step::Trade),
             // They move nothing in the ledger until the batch ends.
             a @ (MempoolAction::Name { .. } | MempoolAction::NameLetter { .. } | MempoolAction::Piece { .. } | MempoolAction::Door { .. }) => {
                 let mut w = self.w.clone();
                 let told = w.act(env, a, Beside::default())?;
                 w.fits(env)?;
-                self.w = w;
-                self.results.push(Ok(told));
-                self.items.push(item);
-                return Ok(());
+                Ok(Step::Moves { w: Box::new(w), told, back: None })
             }
             MempoolAction::Market { act: act @ (MarketAct::Order { .. } | MarketAct::Quote { .. }) } => {
                 let at = match act {
@@ -2278,8 +2280,7 @@ impl Draft {
                 };
                 let there = self.venues.iter().filter(|t| t.venue() == *at).count();
                 let t = markets::Trade::read(env, &self.w, self.items.len(), there, act)?;
-                self.held.extend(touches(env, &item.action));
-                self.venues.push(t);
+                Ok(Step::Venue(t, touches(env, &item.action)))
             }
             a => {
                 let trades = matches!(a, MempoolAction::PrivateL3Settle { .. }) && !(self.swaps.is_empty() && self.trades.is_empty());
@@ -2292,27 +2293,46 @@ impl Draft {
                     paid: item.paid_hex.as_deref().map(|s| decode_hex_exact("a signature", s)).transpose()?,
                 };
                 // An owner that spends its note otherwise takes back the intent of it.
-                if let MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } = a {
-                    let nfs = Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?.nullifiers;
-                    if let Some(at) = self.swaps.iter().position(|s| s.intent.spend.nullifiers.iter().any(|n| nfs.contains(n))) {
-                        let (w, told) = tried(env, &self.w, |env, w| w.act(env, a, beside))?;
-                        self.drop_swap(at, "its owner took the note back");
-                        self.w = w;
-                        self.results.push(Ok(told));
-                        self.items.push(item);
-                        return Ok(());
+                let back = match a {
+                    MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } => {
+                        let nfs = Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?.nullifiers;
+                        self.swaps.iter().position(|s| s.intent.spend.nullifiers.iter().any(|n| nfs.contains(n)))
                     }
-                }
+                    _ => None,
+                };
                 let (w, told) = tried(env, &self.w, |env, w| w.act(env, a, beside))?;
-                self.w = w;
-                self.results.push(Ok(told));
-                self.items.push(item);
-                return Ok(());
+                Ok(Step::Moves { w: Box::new(w), told, back })
             }
         }
-        self.results.push(Ok(Value::Null));
+    }
+
+    fn take_in(&mut self, step: Step, item: PublicItem) {
+        let told = match step {
+            Step::Swap(s) => {
+                self.swaps.push(s);
+                Ok(Value::Null)
+            }
+            Step::Lost(e) => Err(e),
+            Step::Trade(t) => {
+                self.held.insert(t.owner);
+                self.trades.push(t);
+                Ok(Value::Null)
+            }
+            Step::Venue(t, moves) => {
+                self.held.extend(moves);
+                self.venues.push(t);
+                Ok(Value::Null)
+            }
+            Step::Moves { w, told, back } => {
+                if let Some(at) = back {
+                    self.drop_swap(at, "its owner took the note back");
+                }
+                self.w = *w;
+                Ok(told)
+            }
+        };
+        self.results.push(told);
         self.items.push(item);
-        Ok(())
     }
 
     /// The price at which the intents so far come out even with the pool. `None` when nobody's limit is met.
@@ -2931,14 +2951,11 @@ mod tests {
             // The member has its proofs checked beside it: it comes to all of them in one pass, and makes the batch in the next.
             let read = PublicPart::from_bytes(&public.to_bytes()).unwrap();
             let mut pass = || checked::deferring(|| assemble(&mut self.member, &self.state, &read, blind, false));
-            let (mut b, jobs) = pass();
-            if !jobs.is_empty() {
+            let b = pass().or_else(|jobs| {
                 jobs.into_iter().for_each(checked::Job::run);
-                let (again, jobs) = pass();
-                assert_eq!(jobs.len(), 0, "a proof that the first pass did not come to");
-                b = again;
-            }
-            let b = b.unwrap();
+                pass()
+            });
+            let b = b.expect("the first pass comes to every proof").unwrap();
             let a = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap();
             assert_eq!(a.header, b.header);
             // The member has the whole state after it, though it proved nothing, and so has whoever is told what the checks came to.
@@ -3525,13 +3542,12 @@ mod tests {
             child_account: child, funder_account: None, funder_auth_hex: None, funder_signer_pubkey_hex: None, private_leg_wire_hex: hex::encode(w.finish()),
         };
         let mut draft = Draft::new(&mut t.member, &t.state, &[]).unwrap();
-        let (r, jobs) = checked::deferring(|| draft.offer(&mut t.member, settle.clone().into()));
+        let jobs = checked::deferring(|| assert_eq!(draft.offer(&mut t.member, settle.clone().into()), Err(checked::WAITS.into()))).unwrap_err();
         // The child's batch, its runs and the runtime. The host's is of other runs than these, which shows without a check.
-        assert_eq!((r, jobs.len(), draft.items().len()), (Err(checked::WAITS.into()), 1 + runs + 1, 0));
+        assert_eq!((jobs.len(), draft.items().len()), (1 + runs + 1, 0));
         jobs.into_iter().for_each(checked::Job::run);
-        let (r, jobs) = checked::deferring(|| draft.offer(&mut t.member, settle.into()));
-        assert_eq!((jobs.len(), draft.items().len()), (0, 0));
-        let why = r.unwrap_err();
+        let why = checked::deferring(|| draft.offer(&mut t.member, settle.into())).unwrap().unwrap_err();
+        assert_eq!(draft.items().len(), 0);
         assert!(why.contains("the child's batch"), "{why}");
     }
 

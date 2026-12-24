@@ -24,7 +24,7 @@ Two kinds of statement appear, and they are kept apart:
   (`tooth_no_substrate_dominates`), and the two top-level contracts as compositions of their
   carriers (`real_trace_extracts_ideal_or_slashes`, `real_view_noninterference`).
 * **Assumed, as typed hypotheses.** `IntegrityCarriers` (what the ZK extractor, the spine and
-  the court deliver per accepted message), `RealSystem.honestWatcherWithin` and
+  the court deliver for each message of an accepted trace), `RealSystem.honestWatcherWithin` and
   `RealSystem.dataAvailable` (without which an optimistic message gets the `unwatched` verdict
   and no guarantee), and `HidingCarriers` (`ZkHiding`, `RlweIndCpaD`, `ShamirIndependence`,
   `OpaqueHiding`). `SpineWordModel` ties the abstract `UmemHash` to the circuit's word-level
@@ -724,26 +724,45 @@ inductive RealTrace (R : RealSystem) : R.State → List R.Msg → R.State → Pr
   | cons {s s1 s2 : R.State} {m : R.Msg} {ms : List R.Msg} :
       R.accepts s m s1 → RealTrace R s1 ms s2 → RealTrace R s (m :: ms) s2
 
-/-- **The integrity carriers.** What the cryptographic and on-chain machinery must deliver, per
-accepted message, for `abs` to be a simulation onto `IdealVatWorld`:
+/-- **The integrity carriers of a trace**, the messages `ms` accepted one after another from `s0`.
+What the cryptographic and on-chain machinery must deliver for each message of the trace, at the
+state the messages before it reached, for `abs` to be a simulation onto `IdealVatWorld`:
 
 * `zk_extracts`: `ZkSlabExtractor` (`zk_prefix_spine_extracts_framed_transition`), root binding
-  (`realizes_root_binding`, so `HashCollisionResistant` and commitment binding) and the spine's
-  ordering rules make every `immediateZk` message a sequence of ideal steps;
-* `optimistic_extracts`: given a watcher and the data, the court's rules make every
-  optimistic message either a sequence of ideal steps or a forfeiture of at least its bond;
-* `cert_admits`: the spine accepts no message whose grade does not admit its value at risk. -/
+  (`realizes_root_binding`, at the blocks the trace hashes) and the spine's ordering rules make
+  each `immediateZk` message of the trace a sequence of ideal steps;
+* `optimistic_extracts`: given a watcher and the data, the court's rules make each optimistic
+  message of the trace either a sequence of ideal steps or a forfeiture of at least its bond;
+* `cert_admits`: the spine accepts no message whose grade does not admit its value at risk.
+
+The first two are said of the messages the trace shows. Said of every message the spine would
+accept, they are false of any spine whose proofs are shorter than their witnesses: it accepts
+proofs of false statements, which nobody finds. `cert_admits` is a rule the spine checks on
+every message, and stays a rule. -/
 structure IntegrityCarriers (B : Behaviors) (R : RealSystem)
-    (abs : R.State → IdealVatWorld → Prop) : Prop where
-  zk_extracts : ∀ (s s' : R.State) (m : R.Msg) (w : IdealVatWorld),
+    (abs : R.State → IdealVatWorld → Prop) (s0 : R.State) (ms : List R.Msg) : Prop where
+  zk_extracts : ∀ (pre post : List R.Msg) (s s' : R.State) (m : R.Msg) (w : IdealVatWorld),
+    ms = pre ++ m :: post → RealTrace R s0 pre s →
     R.accepts s m s' → R.cert m = .immediateZk → abs s w →
     ∃ w', IdealSteps B w w' ∧ abs s' w'
-  optimistic_extracts : ∀ (s s' : R.State) (m : R.Msg) (w : IdealVatWorld) (bond win : Nat),
+  optimistic_extracts : ∀ (pre post : List R.Msg) (s s' : R.State) (m : R.Msg) (w : IdealVatWorld)
+    (bond win : Nat), ms = pre ++ m :: post → RealTrace R s0 pre s →
     R.accepts s m s' → R.cert m = .optimisticWindow bond win → abs s w →
     R.honestWatcherWithin s m → R.dataAvailable s m →
     (∃ w', IdealSteps B w w' ∧ abs s' w') ∨ bond ≤ R.forfeit s m
   cert_admits : ∀ (s s' : R.State) (m : R.Msg),
     R.accepts s m s' → (R.cert m).admits (R.valueAtRisk m)
+
+/-- After its first message, the rest of a trace has the carriers of the whole. -/
+theorem IntegrityCarriers.tail {B : Behaviors} {R : RealSystem}
+    {abs : R.State → IdealVatWorld → Prop} {s0 s1 : R.State} {m : R.Msg} {ms : List R.Msg}
+    (hc : IntegrityCarriers B R abs s0 (m :: ms)) (h : R.accepts s0 m s1) :
+    IntegrityCarriers B R abs s1 ms where
+  zk_extracts pre post s s' m' w e t :=
+    hc.zk_extracts (m :: pre) post s s' m' w (congrArg (List.cons m) e) (.cons h t)
+  optimistic_extracts pre post s s' m' w bond win e t :=
+    hc.optimistic_extracts (m :: pre) post s s' m' w bond win (congrArg (List.cons m) e) (.cons h t)
+  cert_admits := hc.cert_admits
 
 /-- The three ways an accepted real trace can end, seen from the ideal world. -/
 inductive TraceVerdict (B : Behaviors) (R : RealSystem) (abs : R.State → IdealVatWorld → Prop)
@@ -778,20 +797,21 @@ contains an optimistic message that nobody could or did watch. The third verdict
 boundary of the guarantee: with `honestWatcherWithin` and `dataAvailable` for every optimistic
 message it cannot occur (`real_trace_watched_extracts_ideal_or_forfeits`). -/
 theorem real_trace_extracts_ideal_or_slashes {B : Behaviors} {R : RealSystem}
-    {abs : R.State → IdealVatWorld → Prop} (hc : IntegrityCarriers B R abs)
-    {s0 s : R.State} {ms : List R.Msg} (htrace : RealTrace R s0 ms s) :
+    {abs : R.State → IdealVatWorld → Prop} {s0 s : R.State} {ms : List R.Msg}
+    (hc : IntegrityCarriers B R abs s0 ms) (htrace : RealTrace R s0 ms s) :
     ∀ (w0 : IdealVatWorld), abs s0 w0 → TraceVerdict B R abs w0 ms s := by
   induction htrace with
   | nil s => exact fun w0 h => .ideal w0 (.refl w0) h
   | @cons s s1 s2 m ms hacc _ ih =>
     intro w0 habs
+    have ih := ih (hc.tail hacc)
     cases hcert : R.cert m with
     | immediateZk =>
-      obtain ⟨w1, hsteps, habs1⟩ := hc.zk_extracts s s1 m w0 hacc hcert habs
+      obtain ⟨w1, hsteps, habs1⟩ := hc.zk_extracts [] ms s s1 m w0 rfl (.nil s) hacc hcert habs
       exact TraceVerdict.cons m hsteps (ih w1 habs1)
     | optimisticWindow bond win =>
       rcases Classical.em (R.honestWatcherWithin s m ∧ R.dataAvailable s m) with hw | hnw
-      · rcases hc.optimistic_extracts s s1 m w0 bond win hacc hcert habs hw.1 hw.2 with
+      · rcases hc.optimistic_extracts [] ms s s1 m w0 bond win rfl (.nil s) hacc hcert habs hw.1 hw.2 with
           ⟨w1, hsteps, habs1⟩ | hpay
         · exact TraceVerdict.cons m hsteps (ih w1 habs1)
         · have hadm := hc.cert_admits s s1 m hacc
@@ -799,24 +819,25 @@ theorem real_trace_extracts_ideal_or_slashes {B : Behaviors} {R : RealSystem}
           exact .forfeited m s (List.mem_cons_self ..) (Nat.le_trans hadm hpay)
       · exact .unwatched m s bond win (List.mem_cons_self ..) hcert hnw
 
-/-- With a watcher and the data for every optimistic message, only two verdicts remain. -/
+/-- With a watcher and the data for every message of the trace, only two verdicts remain. -/
 theorem real_trace_watched_extracts_ideal_or_forfeits {B : Behaviors} {R : RealSystem}
-    {abs : R.State → IdealVatWorld → Prop} (hc : IntegrityCarriers B R abs)
-    (hwatch : ∀ (s : R.State) (m : R.Msg), R.honestWatcherWithin s m ∧ R.dataAvailable s m)
-    {s0 s : R.State} {ms : List R.Msg} (htrace : RealTrace R s0 ms s)
+    {abs : R.State → IdealVatWorld → Prop} {s0 s : R.State} {ms : List R.Msg}
+    (hc : IntegrityCarriers B R abs s0 ms)
+    (hwatch : ∀ m ∈ ms, ∀ (s : R.State), R.honestWatcherWithin s m ∧ R.dataAvailable s m)
+    (htrace : RealTrace R s0 ms s)
     (w0 : IdealVatWorld) (h0 : abs s0 w0) :
     (∃ w, IdealSteps B w0 w ∧ abs s w) ∨
     (∃ m ∈ ms, ∃ s1, R.valueAtRisk m ≤ R.forfeit s1 m) := by
   cases real_trace_extracts_ideal_or_slashes hc htrace w0 h0 with
   | ideal w hw habs => exact .inl ⟨w, hw, habs⟩
   | forfeited m s1 hm hpay => exact .inr ⟨m, hm, s1, hpay⟩
-  | unwatched m s1 _ _ _ _ hn => exact absurd (hwatch s1 m) hn
+  | unwatched m s1 _ _ hm _ hn => exact absurd (hwatch m hm s1) hn
 
 /-- A trace of `immediateZk` messages alone needs no watcher and no data-availability
 assumption: it is an ideal trace. -/
 theorem real_zk_trace_extracts_ideal {B : Behaviors} {R : RealSystem}
-    {abs : R.State → IdealVatWorld → Prop} (hc : IntegrityCarriers B R abs)
-    {s0 s : R.State} {ms : List R.Msg} (htrace : RealTrace R s0 ms s)
+    {abs : R.State → IdealVatWorld → Prop} {s0 s : R.State} {ms : List R.Msg}
+    (hc : IntegrityCarriers B R abs s0 ms) (htrace : RealTrace R s0 ms s)
     (hzk : ∀ m ∈ ms, R.cert m = .immediateZk) :
     ∀ (w0 : IdealVatWorld), abs s0 w0 → ∃ w, IdealSteps B w0 w ∧ abs s w := by
   induction htrace with
@@ -824,16 +845,17 @@ theorem real_zk_trace_extracts_ideal {B : Behaviors} {R : RealSystem}
   | @cons s s1 s2 m ms hacc _ ih =>
     intro w0 habs
     obtain ⟨w1, hsteps, habs1⟩ :=
-      hc.zk_extracts s s1 m w0 hacc (hzk m (List.mem_cons_self ..)) habs
-    obtain ⟨w, hw, hfin⟩ := ih (fun m' hm' => hzk m' (List.mem_cons_of_mem _ hm')) w1 habs1
+      hc.zk_extracts [] ms s s1 m w0 rfl (.nil s) hacc (hzk m (List.mem_cons_self ..)) habs
+    obtain ⟨w, hw, hfin⟩ := ih (hc.tail hacc) (fun m' hm' => hzk m' (List.mem_cons_of_mem _ hm')) w1 habs1
     exact ⟨w, IdealSteps.trans hsteps hw, hfin⟩
 
 /-- The conservation laws of the ideal world hold of every watched real trace that forfeits
 nothing. -/
 theorem real_trace_conserves_or_forfeits {B : Behaviors} {R : RealSystem}
-    {abs : R.State → IdealVatWorld → Prop} (hc : IntegrityCarriers B R abs)
-    (hwatch : ∀ (s : R.State) (m : R.Msg), R.honestWatcherWithin s m ∧ R.dataAvailable s m)
-    {s0 s : R.State} {ms : List R.Msg} (htrace : RealTrace R s0 ms s)
+    {abs : R.State → IdealVatWorld → Prop} {s0 s : R.State} {ms : List R.Msg}
+    (hc : IntegrityCarriers B R abs s0 ms)
+    (hwatch : ∀ m ∈ ms, ∀ (s : R.State), R.honestWatcherWithin s m ∧ R.dataAvailable s m)
+    (htrace : RealTrace R s0 ms s)
     (w0 : IdealVatWorld) (h0 : abs s0 w0) :
     (∃ w, abs s w ∧ worldValue w = worldValue w0 ∧ ∀ i, worldUnits i w = worldUnits i w0) ∨
     (∃ m ∈ ms, ∃ s1, R.valueAtRisk m ≤ R.forfeit s1 m) := by

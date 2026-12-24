@@ -7,7 +7,7 @@
 //!
 //! **Beside the caller.** A thread that others wait for may not have time for a proof that a stranger sent. Within [`deferring`] a proof that nobody has checked is not checked there: what would check it
 //! comes back as a [`Job`], and the caller goes on as if the proof were good, so that one pass comes to every proof there is. What it finds is then of no worth: before it keeps, signs or tells anything it asks
-//! [`none_waits`]. Whoever ran the jobs asks again, and of something whose proofs are all good the second pass puts nothing off. A proof that is no good is checked once as well.
+//! [`none_waits`], and [`deferring`] has the jobs to give and not what was found. Whoever ran the jobs asks again, and of something whose proofs are all good the second pass puts nothing off. A proof that is no good is checked once as well.
 //!
 //! Two kinds of proof do not go that way. A registry that remembers what a certificate admits asks with [`once_to_keep`], and takes nothing for good that is not. And a proof that the caller has just made is
 //! checked where it is made ([`here`]): each is made with new randomness, so in the next pass there is another one, and it would wait for its check for ever.
@@ -88,11 +88,12 @@ thread_local! {
     static PUT_OFF: RefCell<Option<Vec<Job>>> = const { RefCell::new(None) };
 }
 
-/// Do `f`, and put off each check in it that nobody has made: the jobs that make them. While there are any, what `f` says of a proof may only be that it waits.
-pub fn deferring<R>(f: impl FnOnce() -> R) -> (R, Vec<Job>) {
+/// Do `f`, and put off each check in it that nobody has made. What `f` says, where nothing was put off; and else the jobs that make the checks, for what `f` said then took proofs for good that nobody has checked.
+pub fn deferring<R>(f: impl FnOnce() -> R) -> Result<R, Vec<Job>> {
     let was = PUT_OFF.replace(Some(vec![]));
     let r = f();
-    (r, PUT_OFF.replace(was).unwrap_or_default())
+    let jobs = PUT_OFF.replace(was).unwrap_or_default();
+    if jobs.is_empty() { Ok(r) } else { Err(jobs) }
 }
 
 /// The key of a check: `what` names the check, and `of` is all that it reads.
@@ -203,27 +204,26 @@ mod tests {
             once(key("a test", &[name.as_bytes()]), of(ran.clone()), || Box::new(of(ran.clone())))
         };
         for (name, good) in [("one", true), ("two", false)] {
-            let (r, jobs) = deferring(|| (ask(name, good), ask(name, good)));
-            assert_eq!((r, jobs.len(), ran.swap(0, Relaxed)), ((Ok(()), Ok(())), 1, 0));
+            let jobs = deferring(|| assert_eq!((ask(name, good), ask(name, good)), (Ok(()), Ok(())))).unwrap_err();
+            assert_eq!((jobs.len(), ran.swap(0, Relaxed)), (1, 0));
             jobs.into_iter().for_each(Job::run);
-            assert_eq!(deferring(|| ask(name, good)).1.len(), 0);
+            assert_eq!(deferring(|| ask(name, good)).unwrap().is_ok(), good);
             assert_eq!((ask(name, good).is_ok(), ran.swap(0, Relaxed)), (good, 1));
         }
         assert!(ask("three", true).is_ok() && ask("three", true).is_ok());
         assert_eq!(ran.swap(0, Relaxed), 1);
         // One pass comes to every proof, and says that it waits.
         let all = || (ask("four", true).and_then(|()| ask("five", false)).and_then(|()| ask("six", true)), none_waits());
-        let ((_, waits), jobs) = deferring(all);
-        assert_eq!((waits, jobs.len(), ran.swap(0, Relaxed)), (Err(WAITS.into()), 3, 0));
+        let jobs = deferring(|| assert_eq!(all().1, Err(WAITS.into()))).unwrap_err();
+        assert_eq!((jobs.len(), ran.swap(0, Relaxed)), (3, 0));
         jobs.into_iter().for_each(Job::run);
-        let ((r, waits), jobs) = deferring(all);
-        assert_eq!((r, waits, jobs.len(), ran.swap(0, Relaxed)), (Err("no good".into()), Ok(()), 0, 3));
+        assert_eq!((deferring(all).unwrap(), ran.swap(0, Relaxed)), ((Err("no good".into()), Ok(())), 3));
         // The caller's own is checked at once, and what is put off beside it still waits. What is to be remembered is not shown until it is.
         let keep = || once_to_keep(key("a test", &[b"eight"]), || Ok(()), || Box::new(|| Ok(())));
-        let ((own, kept, waits), jobs) = deferring(|| (here(|| ask("seven", false)), keep(), pending()));
-        assert_eq!((own, kept, waits, jobs.len(), ran.swap(0, Relaxed)), (Err("no good".into()), Ok(false), true, 1, 1));
+        let jobs = deferring(|| assert_eq!((here(|| ask("seven", false)), keep(), pending()), (Err("no good".into()), Ok(false), true))).unwrap_err();
+        assert_eq!((jobs.len(), ran.swap(0, Relaxed)), (1, 1));
         jobs.into_iter().for_each(Job::run);
-        assert_eq!(deferring(keep).0, Ok(true));
+        assert_eq!(deferring(keep).unwrap(), Ok(true));
         // The parts of a key do not run into each other.
         assert_ne!(key("a", &[b"bc", b"d"]), key("a", &[b"b", b"cd"]));
     }

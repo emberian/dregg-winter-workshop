@@ -4,6 +4,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/../../target/wallet-wasm}"
+missing=()
+for t in cargo node lake; do command -v "$t" > /dev/null || missing+=("$t"); done
+for t in wasm-opt wasm-metadce; do command -v "$t" > /dev/null || missing+=("$t, of Binaryen (https://github.com/WebAssembly/binaryen/releases)"); done
+for t in wasm32-unknown-unknown wasm32-wasip1-threads; do
+  [ -d "$(rustc --print sysroot 2> /dev/null)/lib/rustlib/$t" ] || missing+=("the Rust target $t: rustup target add $t")
+done
+if [ ${#missing[@]} -gt 0 ]; then echo "build-wasm: not here:" >&2; printf '  %s\n' "${missing[@]}" >&2; exit 2; fi
 OUT="$PWD/src/wasm"
 mkdir -p "$OUT" public/gate
 # Which sources these are of, for the page to say. Nothing says it while they are being made.
