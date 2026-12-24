@@ -308,6 +308,19 @@ class Memory:
         S["need"][key] = max(res["peak"], 300) if res["status"] != "oom" else MEM_SUM * 1024
         return res
 
+    @contextlib.contextmanager
+    def share(self, gb):
+        """A fixed part of the sum, whatever the run inside may use."""
+        with self.cv:
+            self.cv.wait_for(lambda: self.free >= gb)
+            self.free -= gb
+        try:
+            yield
+        finally:
+            with self.cv:
+                self.free += gb
+                self.cv.notify_all()
+
 
 MEMORY = Memory()
 
@@ -741,9 +754,11 @@ QUICK = ("panzk-zkvm", "dreggference-node", "dreggference-sdk", "solana-squared-
 # The rustc of a batch. cargo starts nothing new after a compile error and has no --keep-going for tests; but
 # nothing is built from a test harness, so when one does not compile, this leaves a file with the errors where
 # its executable would be and lets cargo go on. build() reads and removes it, so that the next build tries again.
+# A lint a crate denies is a warning here: the check of the whole workspace refuses it, and the tests still run.
 LEAF_MARK = b"#!/bin/false not compiled\n"
 LEAF_RUSTC = """#!/bin/bash
 rustc=$1; shift
+case " $* " in *" --cap-lints "*|*" --cap-lints="*) ;; *) set -- "$@" --cap-lints warn ;; esac
 case " $* " in *" --test "*) ;; *) exec "$rustc" "$@" ;; esac
 name= dir= extra= prev=
 for a in "$@"; do
@@ -1410,7 +1425,9 @@ def answer(j, lg):
     """Run one request, queued as `j`, and leave its reply."""
     exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
     try:
-        res = MEMORY.run(j["line"], lambda cap: run_gate(GATE / "src", j, exes, cap, HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf"))
+        # It may use as much as any run, but counts for little: one that took the whole sum kept a batch's tests waiting for minutes.
+        with MEMORY.share(3):
+            res = run_gate(GATE / "src", j, exes, f"{MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf")
         if j["behind"] and res["status"] != "green":
             res["note"] = f"(on artifacts of {j['behind'][:9]}) " + res["note"]
     except Exception:
