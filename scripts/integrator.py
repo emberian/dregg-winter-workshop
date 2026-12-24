@@ -790,7 +790,7 @@ def not_compiled(exe):
         except ValueError:
             continue
         if e.get("level") == "error" and e.get("rendered") and "aborting due to" not in e["message"]:
-            out.append(" ".join(e["rendered"].split("\n")[:2]).strip())
+            out.append(" ".join(re.sub(r"\x1b\[[0-9;]*m", "", e["rendered"]).split("\n")[:2]).strip())
     return " | ".join(out[:2])[:400] + (f" and {len(out) - 2} more" if len(out) > 2 else "") or "rustc failed without an error message"
 
 
