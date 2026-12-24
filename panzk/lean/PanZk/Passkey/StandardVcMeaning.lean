@@ -193,7 +193,7 @@ theorem gap_most (hok : FormOk b64 h F start a shift) (hg : ∀ v, v < h.V → g
   rw [Nat.zero_add]
   rwa [Form.gap, List.getD_eq_getElem?_getD, hx, Option.getD_some] at this
 
-theorem spare_gap (hok : FormOk b64 h F start a shift) (hg : ∀ v, v < h.V → g v ≤ (F.gap v).most) :
+theorem spare_gap (hg : ∀ v, v < h.V → g v ≤ (F.gap v).most) :
     ∀ x ∈ (List.range (h.V - (F.gapsFrom 0).length)).map fun i => (F.len, g ((F.gapsFrom 0).length + i)), x.2 = 0 := by
   intro x hx
   obtain ⟨i, hi, rfl⟩ := List.mem_map.1 hx
@@ -208,7 +208,7 @@ theorem parts_len (hok : FormOk b64 h F start a shift) (hg : ∀ v, v < h.V → 
   have h3 : sum g h.V = ((shifts g (F.gapsFrom 0) 0).map (·.2)).sum := by
     rw [← sum_fillers F, fillers_eq F g h.V hok.count, List.map_append, List.sum_append]
     have : ((List.map (fun i => (F.len, g ((F.gapsFrom 0).length + i))) (List.range (h.V - (F.gapsFrom 0).length))).map (·.2)).sum = 0 := by
-      have hz := spare_gap hok hg
+      have hz := spare_gap hg
       generalize (List.map (fun i => (F.len, g ((F.gapsFrom 0).length + i))) (List.range (h.V - (F.gapsFrom 0).length))) = l at hz
       induction l with
       | nil => rfl
@@ -224,7 +224,7 @@ theorem filledText_parts (hok : FormOk b64 h F start a shift) (hF : Filled h F f
   have h2 := parts_len hok hF.most (f := f)
   have hlen := hF.len
   have hL : L = (F.parts f g 0 0).flatten.length := by omega
-  rw [filledText, fillers_eq F g h.V hok.count, squeeze_append, squeeze_none f _ (spare_gap hok hF.most), hL]
+  rw [filledText, fillers_eq F g h.V hok.count, squeeze_append, squeeze_none f _ (spare_gap hF.most), hL]
   simpa using h1
 
 end

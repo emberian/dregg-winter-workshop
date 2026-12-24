@@ -106,7 +106,7 @@ theorem up_sound {T : Tables} {w : Nat → BitVec 64} (o n : Nat) :
       intro q hq
       have hj : q / 64 < n := by omega
       have hi : q % 64 < 64 := Nat.mod_lt _ (by decide)
-      have h := muxRow_bit (hb _ hj _ (List.mem_singleton_self _)) (q % 64) hi
+      have h := muxRow_bit (hb _ hj _ (List.mem_singleton_self _)) (q % 64)
       rw [bitMask_bit o K (by omega) w _ hi, eval_word, upLin_bit _ _ _ _ _ hi, eval_src_id,
         show 64 * (q / 64) + q % 64 = q by omega] at h
       rw [bitOf, at'_val _ _ _ _ hj, h]; rfl
@@ -210,7 +210,7 @@ theorem sel_sound {T : Tables} {w : Nat → BitVec 64} (X Y : Src) (A : Nat → 
   have bits : ∀ i, i < 8 → wbit (w (b + p / 4)) (p % 4) i =
       if act p then wbit (Y.val w (p / 4)) (p % 4) i else wbit (X.val w (p / 4)) (p % 4) i := by
     intro i hi
-    have h := muxRow_bit hr (8 * (3 - p % 4) + i) (by omega)
+    have h := muxRow_bit hr (8 * (3 - p % 4) + i)
     have hm := hA p hp i hi
     unfold wbit at hm ⊢
     rw [eval_word, eval_src_id, eval_src_id, hm] at h

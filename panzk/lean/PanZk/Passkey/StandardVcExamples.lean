@@ -54,8 +54,6 @@ theorem jsonOk_of (F : Form) (nums : List Num) (h : jsonCheck F nums = true) : J
   · have := at' i _ hc
     simp [hc] at this
 
-theorem apart_of_json {F : Form} {nums : List Num} (h : JsonOk F nums) : F.Apart := h.text
-
 theorem apart_of_cbor {F : Form} (h : F.Cbor) : F.Apart := fun _ _ _ hc => (h _ (List.mem_of_getElem? hc)).elim
 
 def fitsCheck : Form → List (List UInt8) → Bool
@@ -398,7 +396,7 @@ theorem mdl_shows : Shows mdlSize mdlStmt mdl where
 
 /-- Both have an opening. -/
 theorem both_open : (∃ s e x y o, Holds sdJwtSize s e x y o) ∧ ∃ s e x y o, Holds mdlSize s e x y o :=
-  ⟨⟨_, _, _, _, _, shown_holds _ _ jwt_ok (apart_of_json jwt_json.1) (fun i hi => apart_of_json (jwt_json.2 i hi)) jwt jwt_shows noScope rfl⟩,
+  ⟨⟨_, _, _, _, _, shown_holds _ _ jwt_ok jwt_json.1.text (fun i hi => (jwt_json.2 i hi).text) jwt jwt_shows noScope rfl⟩,
     ⟨_, _, _, _, _, shown_holds _ _ mdl_ok (apart_of_cbor (cbor_of _ (by decide +kernel))) (fun i hi => apart_of_cbor (mdl_items i hi).1) mdl mdl_shows
       noScope rfl⟩⟩
 
