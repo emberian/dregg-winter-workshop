@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Who signs for an account with one-time keys, by one secret.
+//!
+//! An account stays at the address of the first key its secret makes, and has one key after another ([`panzk_zkvm::solana_squared::step::Keys`]). Whoever signs reads from the ledger
+//! which it has now, and when three quarters of that one's are used sends the change to the next with what it signs, in one action ([`MempoolAction::ChangeKey`]). So nobody has to
+//! think of it, and no account comes to its last one-time key.
+//!
+//! A one-time key signs one message ([`plan`]). In each network the secret makes other keys, and what they signed for is kept: beside the secret's file, in `<file>.signed`, a line for each nonce with the
+//! network before it, written before the signature is given to anybody. Where that file is lost, or the secret is somewhere else too, the account changes its key before anything else.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use dsig_field::keccak::digest50_framed;
+use panzk_zkvm::solana_squared::VkAccount;
+use panzk_zkvm::solana_squared::step::{CHOICES, Keys, Root, home_of, narrow, plan, wide};
+
+use crate::book::PLAIN;
+use crate::cli::fresh_secret;
+use crate::config::load_secret_32;
+use crate::wire::MempoolAction;
+
+/// How the ledger says that a key or its change has another's place: whoever signs has [`CHOICES`] keys to choose from.
+pub const TAKEN: &str = "another has the place of this key or of the change to it: sign the change to your next choice";
+
+/// The nonces that were signed for, in the ledger of one network.
+#[derive(Clone)]
+enum Signed {
+    Here(Arc<Mutex<Vec<u64>>>),
+    File(PathBuf),
+}
+
+impl Signed {
+    /// Let `f` choose the next, by those there are, and keep them.
+    fn next<T>(&self, inst: &Root, f: impl FnOnce(&[u64]) -> Result<(Vec<u64>, T), String>) -> Result<T, String> {
+        match self {
+            Signed::Here(l) => {
+                let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
+                let (more, t) = f(&l)?;
+                l.extend(more);
+                Ok(t)
+            }
+            Signed::File(path) => {
+                let why = |e: std::io::Error| format!("{}: {e}", path.display());
+                let new = !path.exists();
+                let mut file = OpenOptions::new().read(true).append(true).create(true).open(path).map_err(why)?;
+                // Another process may sign with the same secret. The lock goes with the file.
+                file.lock().map_err(why)?;
+                let (mut text, name) = (String::new(), hex::encode(&wide(inst)[..32]));
+                file.read_to_string(&mut text).map_err(why)?;
+                let mut had = vec![];
+                for line in text.lines() {
+                    let (of, n) = line.split_once(' ').ok_or_else(|| format!("{}: not a line of it: {line}", path.display()))?;
+                    if of == name {
+                        had.push(n.parse().map_err(|_| format!("{}: not a nonce: {n}", path.display()))?);
+                    }
+                }
+                let (more, t) = f(&had)?;
+                file.write_all(more.iter().map(|n| format!("{name} {n}\n")).collect::<String>().as_bytes()).map_err(why)?;
+                file.sync_all().map_err(why)?;
+                if new && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    File::open(dir).and_then(|d| d.sync_all()).map_err(why)?;
+                }
+                Ok(t)
+            }
+        }
+    }
+}
+
+/// What the keys of `secret` in the ledger `inst` are made of. In each ledger they are others.
+pub fn seed_of(secret: &[u8; 32], inst: &Root) -> [u8; 32] {
+    digest50_framed(b"solana-squared.holder/v1", &[secret, &wide(inst)])[..32].try_into().expect("32 bytes")
+}
+
+#[derive(Clone)]
+pub struct Holder {
+    seed: [u8; 32],
+    inst: Root,
+    signed: Signed,
+    /// The key the account was made under.
+    pub first: Root,
+    pub account: Root,
+}
+
+/// What a holder signs with, one message: the account's key, or the next, to which it goes over first.
+pub struct Turn {
+    keys: Keys,
+    pub nonce: u64,
+    account: Root,
+    change: Option<String>,
+}
+
+impl Holder {
+    /// Of a secret that signs in the ledger `inst`, and that nobody else has.
+    pub fn new(secret: [u8; 32], inst: &Root) -> Self {
+        Self::with(secret, inst, Signed::Here(Arc::default()))
+    }
+
+    /// Of the secret in a file.
+    pub fn load(path: &Path, inst: &Root) -> Result<Self, String> {
+        let mut signed = path.as_os_str().to_owned();
+        signed.push(".signed");
+        Ok(Self::with(load_secret_32(path)?, inst, Signed::File(signed.into())))
+    }
+
+    fn with(secret: [u8; 32], inst: &Root, signed: Signed) -> Self {
+        let seed = seed_of(&secret, inst);
+        let first = Keys::new(seed).vk();
+        Holder { seed, inst: *inst, signed, first, account: home_of(&first, None, &PLAIN, 0) }
+    }
+
+    /// The keys that the account has as the ledger says it is.
+    pub fn keys(&self, v: &VkAccount) -> Result<Keys, String> {
+        narrow(&v.vk).and_then(|vk| Keys::held(self.seed, &vk, v.nonce)).ok_or_else(|| "the account is not under a key of this secret".into())
+    }
+
+    /// What signs one message next for the account as it is, where a key is due the `choice`th there is. Its nonces are used by this, signed or not.
+    pub fn turn(&self, v: &VkAccount, choice: u32) -> Result<Turn, String> {
+        let (now, account) = (self.keys(v)?, self.account);
+        let draw = u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes"));
+        self.signed.next(&self.inst, |had| {
+            let p = plan(v.nonce, had, choice, draw).ok_or("the account has no one-time key left that signs this")?;
+            let Some(at) = p.change else {
+                return Ok((vec![p.leg], Turn { keys: now, nonce: p.leg, account, change: None }));
+            };
+            let keys = now.next(v.nonce, choice).ok_or("an account that has counted to its end")?;
+            let by = now.changes(&account, &keys.vk(), at, &self.inst).ok_or("the account has only the one-time key left by which its lamports leave a frozen vault")?;
+            Ok((vec![at, p.leg], Turn { keys, nonce: p.leg, account, change: Some(hex::encode(by.to_bytes())) }))
+        })
+    }
+
+    /// Send what `send` makes of a turn, by another choice of the next key where the ledger has no place for one.
+    pub fn send<T>(&self, mut send: impl FnMut(u32) -> Result<T, String>) -> Result<T, String> {
+        let mut last = Err(TAKEN.to_string());
+        for choice in 0..CHOICES {
+            last = send(choice);
+            if !matches!(&last, Err(e) if e.contains(TAKEN)) {
+                break;
+            }
+        }
+        last
+    }
+}
+
+impl Turn {
+    pub fn vk(&self) -> Root {
+        self.keys.vk()
+    }
+
+    /// The signature of the leg with this digest, for [`Self::nonce`]. A turn signs one.
+    pub fn sign(&self, leg: &Root) -> Result<String, String> {
+        Ok(hex::encode(self.keys.sign(self.nonce, leg).ok_or("a nonce of another key")?.to_bytes()))
+    }
+
+    /// `action`, which this turn signed, and before it the change of key if one is due.
+    pub fn then(self, action: MempoolAction) -> MempoolAction {
+        match self.change {
+            Some(auth_hex) => MempoolAction::ChangeKey { account: self.account, next: self.keys.vk(), auth_hex, then: Some(Box::new(action)) },
+            None => action,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use panzk_zkvm::solana_squared::step::{Auth, Batch, Ledger, Moves, Signature, StepLeg, Transaction, tx_of};
+    use panzk_zkvm::solana_squared::{Account, NATIVE};
+
+    /// What a turn signs, put into a batch: the ledger after it.
+    fn taken(h: &Holder, ledger: &Ledger, choice: u32, salt: u64) -> Result<(Ledger, Turn), String> {
+        let (turn, mut b) = (h.turn(ledger.get(&h.account).unwrap().as_vk().unwrap(), choice)?, Batch::new(h.inst, ledger));
+        if let Some(c) = &turn.change {
+            let by = Signature::from_bytes(&hex::decode(c).unwrap()).unwrap();
+            if !b.may_change(&h.account, &turn.vk(), by.nonce) {
+                return Err(TAKEN.into());
+            }
+            b.change_key(h.account, turn.vk(), by).unwrap();
+        }
+        let tx = tx_of(&[salt; 4], &[], std::iter::once(h.account));
+        let auth = turn.sign(&b.leg_digest_for(&tx, &h.account, &PLAIN, &Moves::lamports(0), turn.nonce).unwrap())?;
+        let leg = StepLeg { key: h.account, commitment: PLAIN, moves: Moves::lamports(0), auth: Auth::Signed(Signature::from_bytes(&hex::decode(auth).unwrap()).unwrap()) };
+        b.transaction(&Transaction { salt: [salt; 4], legs: vec![leg], ..Transaction::default() }).map_err(|e| format!("{e:?}"))?;
+        b.proving_tape().run().unwrap();
+        assert!(b.claims().is_empty());
+        Ok((b.ledger().clone(), turn))
+    }
+
+    fn at(h: &Holder, nonce: u64, registered: &[Root]) -> Ledger {
+        let v = VkAccount { vk: wide(&h.first), floor: None, commitment: wide(&PLAIN), port: vec![(NATIVE, 0)], nonce };
+        Ledger::genesis(vec![(h.account, Account::Vk(v))], registered).unwrap()
+    }
+
+    fn nonce(l: &Ledger, h: &Holder) -> u64 {
+        l.get(&h.account).unwrap().as_vk().unwrap().nonce
+    }
+
+    /// A holder whose nonce is at three quarters of its key's sends the change with what it signs, by another choice when the ledger has no place for the first; before that it signs as it did.
+    #[test]
+    fn a_holder_changes_keys_by_itself() {
+        let inst = [7; 4];
+        let h = Holder::new([9; 32], &inst);
+        *match &h.signed { Signed::Here(l) => l, _ => unreachable!() }.lock().unwrap() = vec![766];
+        assert_eq!(taken(&h, &at(&h, 767, &[]), 0, 1).unwrap().1.change, None);
+        // The first choice's place in the registry has another key.
+        let first = h.keys(at(&h, 768, &[]).get(&h.account).unwrap().as_vk().unwrap()).unwrap().next(768, 0).unwrap().vk();
+        let ledger = at(&h, 768, &[[first[0], 1, 1, 1]]);
+        let mut tried = vec![];
+        let (after, turn) = h
+            .send(|choice| {
+                tried.push(choice);
+                taken(&h, &ledger, choice, 2)
+            })
+            .unwrap();
+        assert_eq!(tried, vec![0, 1]);
+        assert!((1_024..1_024 + 257).contains(&turn.nonce) && nonce(&after, &h) == turn.nonce + 1);
+        // Whoever has the file and the record has the keys, whichever choice it was.
+        assert_eq!(h.keys(after.get(&h.account).unwrap().as_vk().unwrap()).unwrap().vk(), turn.vk());
+        assert!(matches!(turn.then(MempoolAction::NameLetter { envelope_hex: String::new() }), MempoolAction::ChangeKey { then: Some(a), .. } if matches!(*a, MempoolAction::NameLetter { .. })));
+        assert_ne!(Holder::new([9; 32], &[8; 4]).first, h.first, "other keys in each network");
+    }
+
+    /// **A payment that misses its batch is signed with the next one-time key, as often as it takes, and the account goes on.** The file knows it after a restart. Without the file the account has another
+    /// key first.
+    #[test]
+    fn what_was_signed_is_not_signed_again() {
+        let (dir, inst) = (tempfile::tempdir().unwrap(), [7; 4]);
+        let path = dir.path().join("user.key");
+        crate::config::write_secret_0600(&path, &[9; 32]).unwrap();
+        let h = Holder::load(&path, &inst).unwrap();
+        let ledger = at(&h, 0, &[]);
+        let lost: Vec<u64> = (0..5).map(|_| h.turn(ledger.get(&h.account).unwrap().as_vk().unwrap(), 0).unwrap().nonce).collect();
+        assert_eq!(lost, [0, 1, 2, 3, 4]);
+        let again = Holder::load(&path, &inst).unwrap();
+        let (ledger, turn) = taken(&again, &ledger, 0, 3).unwrap();
+        assert_eq!((turn.nonce, nonce(&ledger, &h), turn.change.is_none()), (5, 6, true));
+        std::fs::remove_file(dir.path().join("user.key.signed")).unwrap();
+        let (after, turn) = taken(&again, &ledger, 0, 4).unwrap();
+        assert!(turn.change.is_some() && nonce(&after, &h) > 1_024);
+    }
+}

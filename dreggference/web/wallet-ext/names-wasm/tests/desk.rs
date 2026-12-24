@@ -18,7 +18,8 @@ fn registers(d: &mut ObliviousDirectory, name: &str, secret: u8) {
     let payment = wallet.address(&wallet.index(&[secret; 8])).0;
     let secret = [secret; 32];
     let job = Job { secret, random: secret, scope: ledger::scope(&INSTANCE), guardians: [0; 32], replaces: None, account: secret, solana: secret, payment, name: name.into() };
-    d.apply_tx(&ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::UniformPlan(BinZkProfile::Everyday80)).unwrap()).unwrap();
+    let by = ZeroRevealProofBackend::UniformPlan(BinZkProfile::Everyday80);
+    d.apply_tx(&ZeroRevealTx::of_job(&job, by).unwrap(), &[by]).unwrap();
 }
 
 /// What a node publishes in `epoch` of a directory with these names and their owners.
@@ -33,7 +34,7 @@ fn published(names: &[(&str, u8)], epoch: u64) -> (DirectoryRoot, Vec<u8>) {
 /// The call that shows `r` as what the ledger's own account says.
 fn shows(r: &DirectoryRoot) -> Value {
     let state = ledger::state(&ledger::names(r, &LETTERS, 4), &STUDIO, &DOORS);
-    json!({ "root": hex::encode(r.to_bytes()), "lettersChain": hex::encode(LETTERS), "letters": "4", "studio": hex::encode(STUDIO), "doors": hex::encode(DOORS), "account": hex::encode(ledger::ACCOUNTS[0]),
+    json!({ "root": hex::encode(r.to_bytes()), "lettersChain": hex::encode(LETTERS), "letters": "4", "studio": hex::encode(STUDIO), "doors": hex::encode(DOORS), "account": hex::encode(ledger::ACCOUNT),
         "state": hex::encode(state), "instance": hex::encode(INSTANCE) })
 }
 

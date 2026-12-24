@@ -266,7 +266,7 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
                 kept.borrow_mut().push(s);
                 approval.push((i, c));
             }
-            Ok(vec![Leg { key: solana_key(&wallet), commitment: after, deltas: lamports(delta), proof: Proof::PqStripped { desc: pq.clone(), approval } }])
+            Ok(vec![Leg { skip: 0, key: solana_key(&wallet), commitment: after, deltas: lamports(delta), proof: Proof::PqStripped { desc: pq.clone(), approval } }])
         };
         let n = 3 * SOL;
         send(&mut p, &alice, 1, &[transfer(address(&alice), true, wallet, n)], |p, m| pays(p, m, [2; 50], n as i64))?;
@@ -308,7 +308,7 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
         send(&mut p, &alice, 3, &[into, transfer(child, false, payee(), RELEASED)], |_, m| {
             let claims = ClaimBundle { proofs, pq: None };
             let proof = Proof::Step(Box::new(StepProof { chain: of.code(&w).ok_or("the child's code")?, message: m.to_vec(), called: Vec::new(), batch: z, claims }));
-            Ok(vec![Leg { key: solana_key(&child), commitment: kid.commitment(), deltas: lamports((BROUGHT - RELEASED) as i64), proof }])
+            Ok(vec![Leg { skip: 0, key: solana_key(&child), commitment: kid.commitment(), deltas: lamports((BROUGHT - RELEASED) as i64), proof }])
         })?;
         let leave = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(address(&bob), true, true)], data: exit_data(SOL, &above) };
         send(&mut p, &bob, 4, &[leave], |_, _| Ok(Vec::new()))

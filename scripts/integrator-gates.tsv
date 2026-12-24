@@ -592,6 +592,8 @@ settle-fast	solana-squared-node	lib	-	l1::http_tests::	light	-	-
 basket-clearing	panzk-unimodular-clearing	lib	-	unimodular:: solver:: order:: account::	light	-	-
 basket-clearing	panzk-zkvm	test:solana_squared_basket_market	-	a_batch_of a_step_ledger	light	-	-
 names	solana-squared-node	lib	-	names::tests a_batch_that_registers_names	light	-	--nocapture
+key-generations	solana-squared-node	lib	-	holder::tests a_change_of_key_goes_with	light	-	--nocapture
+key-generations	panzk-zkvm	lib	-	an_account_goes_on_past_its_one_time_keys a_change_of_key_is_always_left an_old_key_is_silent a_payment_is_signed_again_with_the_next_one_time_key a_holder_has_a_next	light	-	-
 names	solana-squared-node	test:multi_node_e2e	-	names::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 studio	solana-squared-node	lib	-	a_batch_that_mints_pieces	light	-	--nocapture
 studio	solana-squared-node	test:multi_node_e2e	-	studio::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1

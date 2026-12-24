@@ -194,7 +194,7 @@ theorem settles_as_transactions {P : Type} {commit : S → Digest} {asset : Asse
     (c : Contends (E.spec commit asset other) cfg be hot vk s n ((E.rows p os).zip sides)) (backed : solvent s.vault = true)
     (same : legs.map effect = (sides.flatMap (·.cold)).map effect)
     (accepted : SolanaSquared.apply cfg be s (.exec ⟨tx, [], .builtin proof, legs ++ [⟨hot, commit (E.runs p os).1,
-      movesTo asset (E.held p) (E.held (E.runs p os).1), proof⟩], [], (sides.map (·.fee)).sum⟩) = some u) :
+      movesTo asset (E.held p) (E.held (E.runs p os).1), proof, 0⟩], [], (sides.map (·.fee)).sum⟩) = some u) :
     u.accounts = put hot (hotAccount (E.spec commit asset other) vk floor (E.runs p os).1 (n + 1)) l ∧
       applyAll cfg be s (((E.rows p os).zip sides).map fun x => .exec (rowExec (E.spec commit asset other) hot x)) = some { u with
         accounts := put hot (hotAccount (E.spec commit asset other) vk floor (E.runs p os).1 (n + os.length)) l

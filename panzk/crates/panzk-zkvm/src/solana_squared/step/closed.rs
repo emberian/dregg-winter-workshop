@@ -176,7 +176,7 @@ fn members_digest(threshold: u64, members: &[Root]) -> Root {
 
 /// The key of the one-time keys `members`, of which `threshold` sign (Lean `quorumKey`): `None` unless that is one or more and no more than there are, as no
 /// such key says anything. A key that is in the list twice signs for two. Each signs with the number that is the account's count, as a key of one does: so a
-/// member's keys are for one account of one instance, and an account has [`KEY_DEPTH`] bits of counts in all, which a change of key does not start again.
+/// member's keys are for one account of one instance, and of the generation in which the account has this key: the next is of the members' next keys.
 ///
 /// A key of one is the root of a tree of [`KEY_DEPTH`] levels over one-time keys, and the program takes a digest for one wherever a path of that many levels
 /// leads from it to a one-time key. So this digest ends in as many blocks of its own: no member's key is a subtree of it, and none signs for all (Lean
@@ -185,7 +185,7 @@ pub fn key_of_several(threshold: u64, members: &[Root]) -> Option<Root> {
     (1..=members.len() as u64).contains(&threshold).then(|| chain_from(members_digest(threshold, members), &[[15, 0, 0, 0]; KEY_DEPTH]))
 }
 
-/// What the present key of the account at `key` signs for it to have the key `next`, as the ledger of `b` now is: with its one-time key of the account's count.
+/// What the present key of the account at `key` signs for it to have the key `next`, as the ledger of `b` now is: with its one-time key for the account's nonce.
 pub fn consent_of(b: &Batch, key: &Root, next: &Root) -> Option<Root> {
     let v = record(key, b.ledger().get(key)?)?;
     let claim = Claim::Consent { vk: v[1], key: *key, next: *next, nonce: v[2][1] };
@@ -613,7 +613,7 @@ impl Room {
             let floor = (legs..legs + self.floors).contains(&i).then(|| wide(&list.floor()));
             genesis.push((holder(i), Account::Vk(VkAccount { vk: wide(&vk), floor, commitment: wide(&ZERO), port: Vec::new(), nonce: 0 })));
         }
-        let sign = |m: &Root| keys.sign(0, m).expect("the first of its numbers");
+        let sign = |m: &Root| keys.sign_change(0, m).expect("the first of its nonces");
         let agree = |m: &Root| Shown::Several { threshold, members: (0..self.members).map(|i| (keys.vk(), (i < self.signers).then(|| sign(m)))).collect() };
 
         let names = Opening { id: [1; 50], chain: [2; 50] };
@@ -652,7 +652,7 @@ impl Room {
         }
         for i in legs..legs + changes {
             let m = consent_of(&b, &holder(i), &next).ok_or(StepError::NoAccount)?;
-            b.upgrade(holder(i), next)?;
+            b.upgrade(holder(i), next, Auth::Claimed)?;
             shown.push(if of_several[i] { agree(&m) } else { Shown::Signed(sign(&m)) });
             shown.extend((i < legs + self.floors).then(|| list.shows(&next).expect("the key it lists")));
         }

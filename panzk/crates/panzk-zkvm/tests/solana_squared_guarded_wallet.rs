@@ -70,7 +70,7 @@ impl Wallet<'_> {
         let st = p.leg_statement(m, solana_key(&self.at), after, deltas.clone()).unwrap();
         let approval = Approval::Signed(signers.iter().map(|(at, d)| (*at, d.sign(&st.digest()))).collect());
         let proof = Proof::GuardedWallet(Box::new(WalletLeg { policy: self.policy.clone(), before: self.state.clone(), action, approval }));
-        Leg { key: solana_key(&self.at), commitment: after, deltas, proof }
+        Leg { skip: 0, key: solana_key(&self.at), commitment: after, deltas, proof }
     }
 
     /// Make a move: Alice pays the fee, and `amount` lamports from her when it is a spend into the wallet, or to her.

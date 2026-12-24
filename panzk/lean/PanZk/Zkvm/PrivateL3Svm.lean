@@ -129,9 +129,13 @@ def withJudge {P E : Type} (judge : SvmStatement → E → Bool) (be : Backend P
 variable {P E : Type}
 
 theorem withJudge_sigs {H : Comp} {Q : Asked} {judge : SvmStatement → E → Bool} {be : Backend P} {inst : Dg} (h : TakesSigs H Q be inst) :
-    TakesSigs H Q (withJudge judge be) inst := fun tx key com d0 a d1 before vk nonce slot ps path ok =>
-  let ⟨p, hp⟩ := h tx key com d0 a d1 before vk nonce slot ps path ok
-  ⟨.inl p, hp⟩
+    TakesSigs H Q (withJudge judge be) inst where
+  leg tx key com d0 a d1 before vk nonce slot ps path few ok :=
+    let ⟨p, hp⟩ := h.leg tx key com d0 a d1 before vk nonce slot ps path few ok
+    ⟨.inl p, hp⟩
+  change vk key next n ps path few hu ok :=
+    let ⟨p, hp⟩ := h.change vk key next n ps path few hu ok
+    ⟨.inl p, hp⟩
 
 def Told.discharge (P : Type) (t : Told E) : Discharge (P ⊕ E) := .evidence t.tx t.slot t.fee t.items (.bytecode (.inr t.by_))
 

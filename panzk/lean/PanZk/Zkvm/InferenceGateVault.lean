@@ -436,7 +436,7 @@ theorem vault_release {cfg : SolanaSquared.Config} {s s' : L2State} {act : Solan
         (∃ taken, Moves R k s.slot a b paid taken) ∧ ∀ e ∈ paid, Accounted R k s.slot e := by
   obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key h g
   obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans g'))
-  rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
+  rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, _, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
   · exact absurd less (Int.lt_irrefl _)
   · obtain ⟨sts, h0, h1, h2⟩ := moves_of_updated up hk
     obtain ⟨x, hx, hn⟩ := exists_neg _ (show (sts.map fun st => DeltaVec.net st.deltas native).sum < 0 by have := h2 native; omega)

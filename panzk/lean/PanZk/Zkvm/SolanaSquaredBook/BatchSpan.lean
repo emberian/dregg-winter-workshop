@@ -65,8 +65,8 @@ theorem Run.same {k : Nat} {c : Cx} {x : Left} {r : Dg} (h : Run H Q k c x r) : 
     | leg _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ opened => exact absurd idle opened
     | exit _ _ _ opened => exact absurd idle opened
     | finish _ _ _ opened => exact absurd idle opened
-    | upgrade _ k vk m fl cm pt vk' acc' done' r _ tag room some_ known old new put hu hc hf putDone =>
-      exact .more (.upgrade _ k vk m fl cm pt vk' acc' done' r rfl tag room some_ known old new put hu hc hf putDone)
+    | upgrade _ k vk m fl cm pt vk' acc' done' r signed _ n later tag room some_ known old new put hu hc hf putDone sig =>
+      exact .more (.upgrade _ k vk m fl cm pt vk' acc' done' r signed rfl n later tag room some_ known old new put hu hc hf putDone sig)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | credit _ k x m acc' data there n _ room amount kind fresh total held old new put =>
       exact .more (.credit _ k x m acc' data there n rfl room amount kind fresh total held old new put)

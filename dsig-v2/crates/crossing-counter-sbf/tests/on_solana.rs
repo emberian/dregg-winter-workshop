@@ -448,7 +448,7 @@ impl Net {
     /// Begin to read a one-time signature under `vk` that sends the account at `key` to `to`, of an instance below if one is named: the run.
     fn consent(&mut self, salt: u64, key: &[u8; 32], vk: &[u64; 4], to: &Address, instance: Option<&[u8; 32]>) -> Address {
         let run = at(&[RUN_SEED, self.vault.as_ref(), self.payer.pubkey().as_ref(), &salt.to_le_bytes()], &PROGRAM);
-        let data = [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), key, bytes(vk), to.as_ref(), &7u64.to_le_bytes(), instance.map_or(&[][..], |i| i)].concat();
+        let data = [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), key, bytes(vk), to.as_ref(), &7u64.to_le_bytes(), &2u64.to_le_bytes(), instance.map_or(&[][..], |i| i)].concat();
         self.send(PROGRAM, vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(run), ro(SYSTEM)], data).unwrap();
         run
     }
@@ -602,7 +602,7 @@ fn an_account_of_a_key_below_leaves_once() {
     let by_run = found(0, wind_out::ONE_TIME, 0);
     let [of_vault, of_two, of_one] = [(1, None), (2, Some(&two)), (3, Some(&one))].map(|(salt, i)| net.consent(salt, &hers, &vk, &TO, i));
     let mut begun = [0; RUN_LEN];
-    Run::consent(*net.payer.pubkey().as_array(), vault, consent(&names[0], &hers), vk, 7).write(&mut begun);
+    Run::consent(*net.payer.pubkey().as_array(), vault, consent(&names[0], &hers), vk, 7, 2).write(&mut begun);
     assert_eq!(net.get(&of_one).data, begun);
     refused(net.below(&one, &hers, &by_run, TO, Shown::Run(of_one)), DENIED); // Not read to its end.
     [of_vault, of_two, of_one].iter().for_each(|run| net.read_whole(*run));

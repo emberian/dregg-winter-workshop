@@ -1816,6 +1816,15 @@ pub enum MempoolAction {
         auth_hex: String,
         signer_pubkey_hex: Option<String>,
     },
+    /// Give the account `account` the key `next`, which its present key signed for (`step::Signature::to_bytes` of `step::Keys::changes`, in hex), and then do `then` if there is one: both in one batch, or
+    /// neither. The account goes on with the first nonce of `next`'s generation, and what `then` has of it is signed by `next`.
+    ChangeKey {
+        account: Root,
+        next: Root,
+        auth_hex: String,
+        #[serde(default)]
+        then: Option<Box<MempoolAction>>,
+    },
     /// One transaction of a step across instances (`panzk_zkvm::solana_squared::atomic`): what a party locks, confirms or takes, or an entry of this instance's book, with the
     /// legs of the accounts that go along. The accounts are made by `CreateAccount` before.
     AcrossInstances {
@@ -2054,6 +2063,23 @@ pub enum MempoolAction {
         /// Of the message's signers, in its order.
         signatures_hex: Vec<String>,
     },
+}
+
+impl MempoolAction {
+    /// What it does once an account has its next key.
+    pub fn does(&self) -> &Self {
+        match self {
+            MempoolAction::ChangeKey { then: Some(a), .. } => a.does(),
+            a => a,
+        }
+    }
+
+    pub fn does_mut(&mut self) -> &mut Self {
+        match self {
+            MempoolAction::ChangeKey { then: Some(a), .. } => a.does_mut(),
+            a => a,
+        }
+    }
 }
 
 /// What is done with an agent ([`agent::Move`]).

@@ -30,11 +30,14 @@ structure BookCfg (H : Comp) (Q : Asked) (cfg : Config) : Prop where
   salt : ∀ (s pay : Dg) (ks : List Dg), Q s pay → ChainIn H Q Dg.zero (H s pay :: ks) →
     cfg.salt (wide (chain H (H s pay :: ks))) = some (wide s)
 
-/-- The verifier of legs takes the one-time signatures the book reads. -/
-def TakesSigs (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) : Prop :=
-  ∀ (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word) ps path,
+/-- The verifiers take the one-time signatures the book reads: of a leg, and of a change of key, each by a one-time key that is for one. -/
+structure TakesSigs (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) : Prop where
+  leg : ∀ (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word) ps path, nonce.toNat % 2 ^ keyDepth < legKeys →
     SigOk H Q vk nonce.toNat (chain H (legOf tx key com d0 a d1 before vk inst nonce slot)) ps path →
       ∃ p, be.leg (wide vk) (legSt tx key com d0 a d1 before nonce slot) p = true
+  change : ∀ (vk key next : Dg) (n : Word) ps path, n.toNat % 2 ^ keyDepth < changeKeys → ChainIn H Q Dg.zero (handoverOf key next n) →
+    SigOk H Q vk n.toNat (chain H (changeOf H vk key next n inst)) ps path →
+      ∃ p, be.handover (wide vk) (wide (chain H (handoverOf key next n))) (wide key) n.toNat (wide next) p = true
 
 /-- The state `s` under the counters `c`, between two actions. -/
 structure Rel (H : Comp) (Q : Asked) (c : Cx) (s : L2State) : Prop where
@@ -476,16 +479,17 @@ theorem create_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) 
       ⟨li, h.within.done, h.within.registry, h.within.mints.put fun _ _ _ _ e => by cases e⟩, ha, h.done, h.reg, h.vault, h.fees, h.inbox,
       h.slot, h.bond⟩
 
-theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s)
-    {k vk m fl cm pt vk' acc' done' r : Dg} (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : m.b + 1#64 ≠ 0#64) (some_ : vk' ≠ Dg.zero)
+theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : L2State} (h : Rel H Q c s) (sigs : TakesSigs H Q be c.inst)
+    {k vk m fl cm pt vk' acc' done' r : Dg} {signed : Bool} {n : Word} (later : m.b.toNat ≤ n.toNat) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : nextFirst n ≠ 0#64) (some_ : vk' ≠ Dg.zero)
     (known : Put H Q (slotOf vk') vk' vk' c.reg r)
     (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
-    (new : ChainIn H Q Dg.zero [k, vk', ⟨m.a, m.b + 1#64, m.c, m.d⟩, fl, cm, pt])
-    (put_ : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk', ⟨m.a, m.b + 1#64, m.c, m.d⟩, fl, cm, pt]) c.acc acc')
-    (hu : ChainIn H Q Dg.zero (handoverOf k vk' m.b)) (hc : ChainIn H Q Dg.zero (consentOf vk (chain H (handoverOf k vk' m.b))))
+    (new : ChainIn H Q Dg.zero [k, vk', ⟨m.a, nextFirst n, m.c, m.d⟩, fl, cm, pt])
+    (put_ : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk', ⟨m.a, nextFirst n, m.c, m.d⟩, fl, cm, pt]) c.acc acc')
+    (hu : ChainIn H Q Dg.zero (handoverOf k vk' n)) (hc : ChainIn H Q Dg.zero (consentOf vk (chain H (handoverOf k vk' n))))
     (hf : ChainIn H Q Dg.zero (floorOf fl vk'))
-    (putDone : Put H Q (slotOf (chain H (handoverOf k vk' m.b))) Dg.zero (chain H (handoverOf k vk' m.b)) c.done done')
-    (held : ∀ x ∈ chain H (consentOf vk (chain H (handoverOf k vk' m.b))) :: (if m.a = tagFloor then [chain H (floorOf fl vk')] else []),
+    (putDone : Put H Q (slotOf (chain H (handoverOf k vk' n))) Dg.zero (chain H (handoverOf k vk' n)) c.done done')
+    (sig : signed = true → n.toNat % 2 ^ keyDepth < changeKeys ∧ ∃ ps path, SigOk H Q vk n.toNat (chain H (changeOf H vk k vk' n c.inst)) ps path)
+    (held : ∀ x ∈ (if signed then [] else [chain H (consentOf vk (chain H (handoverOf k vk' n)))]) ++ (if m.a = tagFloor then [chain H (floorOf fl vk')] else []),
       Held H Q be c.inst x) :
     ∃ a t, exitsOf a = [] ∧ apply cfg be s a = some t ∧ Rel H Q { c with acc := acc', done := done' } t := by
   obtain ⟨sibs, hl, p, p'⟩ := id put_
@@ -495,31 +499,36 @@ theorem upgrade_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s 
   obtain ⟨_, ev, _, _⟩ := path_opens nb ht p p' hr
   obtain ⟨a, ga, ea⟩ := get_of_leaf nb old rfl h.good.ledger.keys h.within.ledger.records ev.symm
   obtain ⟨v, rfl, gv, b⟩ := vk_of_enc (good_get h.good.ledger ga) ea tag
-  have enew := enc_vk (vk' := vk') (cm' := cm) (p := v.port) b ea room
+  have enew := enc_vk (vk' := vk') (cm' := cm) (p := v.port) (n := firstOfNext n.toNat) b ea (nextFirst_toNat room)
   rw [b.port] at enew
-  have nlt : v.nonce + 1 < 2 ^ 64 := by rw [b.nonce, ← succ_word room]; exact BitVec.isLt _
+  have nlt : firstOfNext n.toNat < 2 ^ 64 := by rw [← nextFirst_toNat room]; exact BitVec.isLt _
   rw [← enew] at put_ new
-  have gnew : GoodVk { v with vk := wide vk', commitment := wide cm, port := v.port, nonce := v.nonce + 1 } :=
+  have gnew : GoodVk { v with vk := wide vk', commitment := wide cm, port := v.port, nonce := firstOfNext n.toNat } :=
     ⟨narrow_wide vk', gv.floor, narrow_wide cm, nlt, gv.port⟩
   obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.good.ledger h.within.ledger h.acc (.vk _ gnew) new (.inr ⟨_, rfl, old, rfl⟩) put_
   have fresh := set_put nb h.good.done h.within.done (chain_ne_zero nb hu (by simp [handoverOf])) h.done putDone
   have mem := set_mem nb (fun y m => (h.good.registry.all y m).1) h.within.registry h.reg some_ known
-  obtain ⟨auth, hauth⟩ := consent_held nb hu (held_list nb hc (held _ List.mem_cons_self))
+  have agreed : ∃ p, be.handover (wide vk) (wide (chain H (handoverOf k vk' n))) (wide k) n.toNat (wide vk') p = true := by
+    cases signed with
+    | true => obtain ⟨few, ps, path, ok⟩ := sig rfl; exact sigs.change _ _ _ _ _ _ few hu ok
+    | false => exact consent_held nb hu (held_list nb hc (held _ (List.mem_append_left _ List.mem_cons_self)))
+  obtain ⟨auth, hauth⟩ := agreed
   have adm : ∃ q, admits be v.floor (wide vk') q = true := by
     by_cases t : m.a = tagFloor
     · obtain ⟨q, hq⟩ := floor_held (held_list nb hf (held _ (by simp [t])))
       exact ⟨q, by rw [b.floor t]; exact hq⟩
     · exact ⟨auth, by rw [b.plain t]; rfl⟩
   obtain ⟨q, hq⟩ := adm
-  have hand : cfg.handoverTx (wide k) v.nonce (wide vk') = wide (chain H (handoverOf k vk' m.b)) := by rw [b.nonce]; exact bc.handover k vk' m.b
-  have same : ({ v with vk := wide vk', commitment := wide cm, port := v.port, nonce := v.nonce + 1 } : VkAccount) =
-      { v with vk := wide vk', nonce := v.nonce + 1 } := by rw [← b.commitment]
+  have hand : cfg.handoverTx (wide k) n.toNat (wide vk') = wide (chain H (handoverOf k vk' n)) := bc.handover k vk' n
+  have count : v.nonce + (n.toNat - m.b.toNat) = n.toNat := by rw [b.nonce]; exact Nat.add_sub_of_le later
+  have same : ({ v with vk := wide vk', commitment := wide cm, port := v.port, nonce := firstOfNext n.toNat } : VkAccount) =
+      { v with vk := wide vk', nonce := firstOfNext n.toNat } := by rw [← b.commitment]
   rw [same] at gl li ha
-  refine ⟨.upgrade (wide k) (wide vk') auth q,
-    { s with accounts := put (wide k) (.vk { v with vk := wide vk', nonce := v.nonce + 1 }) s.accounts
-             done := wide (chain H (handoverOf k vk' m.b)) :: s.done }, rfl, ?_, ?_⟩
-  · simp only [apply, ga, hand, rekey]
-    rw [← b.vk, ← b.nonce] at hauth
+  refine ⟨.upgrade (wide k) (wide vk') (n.toNat - m.b.toNat) auth q,
+    { s with accounts := put (wide k) (.vk { v with vk := wide vk', nonce := firstOfNext n.toNat }) s.accounts
+             done := wide (chain H (handoverOf k vk' n)) :: s.done }, rfl, ?_, ?_⟩
+  · simp only [apply, ga, count, hand, rekey]
+    rw [← b.vk] at hauth
     rw [ite_eq_left]
     simp only [Bool.and_eq_true, Bool.not_eq_true']
     exact ⟨⟨⟨by simpa using fresh.1, List.contains_iff_mem.2 mem⟩, hauth⟩, hq⟩

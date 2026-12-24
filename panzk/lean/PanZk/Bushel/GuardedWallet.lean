@@ -744,7 +744,7 @@ structure Keyed {Pf : Type} (be : Backend Pf) (K : Zkvm.SolanaSquared.Digest) (A
 
 /-- The account after a leg that states `st`. -/
 def afterLeg (v : VkAccount) (st : LegStatement) : VkAccount :=
-  { v with commitment := st.after, nonce := v.nonce + 1,
+  { v with commitment := st.after, nonce := st.nonce + 1,
            port := Zkvm.SolanaSquared.adjust v.port (Zkvm.SolanaSquared.ofDeltas st.deltas) }
 
 /-- Legs `A` allows, one after another, each of the account as the one before left it. -/
@@ -752,7 +752,7 @@ inductive Legs (A : LegStatement → Prop) (tx : Zkvm.SolanaSquared.Digest) (slo
     VkAccount → VkAccount → Prop where
   | same (v : VkAccount) : Legs A tx slot k v v
   | leg {v w : VkAccount} (st : LegStatement)
-      (own : st.tx = tx ∧ st.key = k ∧ st.nonce = v.nonce ∧ st.slot = slot ∧ st.before = v.commitment) (ok : A st)
+      (own : st.tx = tx ∧ st.key = k ∧ v.nonce ≤ st.nonce ∧ st.slot = slot ∧ st.before = v.commitment) (ok : A st)
       (rest : Legs A tx slot k (afterLeg v st) w) : Legs A tx slot k v w
 
 theorem legs_of_updated {Pf : Type} {be : Backend Pf} {K : Zkvm.SolanaSquared.Digest} {A : LegStatement → Prop} (G : Keyed be K A)
@@ -762,7 +762,7 @@ theorem legs_of_updated {Pf : Type} {be : Backend Pf} {K : Zkvm.SolanaSquared.Di
   | same v => exact .same v
   | leg g key ok _ ih =>
     rw [hv] at ok
-    exact .leg _ ⟨rfl, key, rfl, rfl, rfl⟩ (G.leg _ _ ok) (ih hv)
+    exact .leg _ ⟨rfl, key, Nat.le_add_right _ _, rfl, rfl⟩ (G.leg _ _ ok) (ih hv)
 
 /-- **An account under such a key changes by legs `A` allows and by deposits alone**, whatever the batch does. -/
 theorem keyed_account {Pf : Type} {cfg : Config} {be : Backend Pf} {K : Zkvm.SolanaSquared.Digest} {A : LegStatement → Prop}
@@ -773,7 +773,7 @@ theorem keyed_account {Pf : Type} {cfg : Config} {be : Backend Pf} {K : Zkvm.Sol
         ∃ d, cfg.deposits[s.inbox]? = some d ∧ d.to = k ∧ w = { v with port := Zkvm.SolanaSquared.bump d.asset d.amount v.port }) := by
   obtain ⟨w, gw, -, r⟩ := Zkvm.SolanaSquared.vkAccount_needs_its_key h g
   refine ⟨w, gw, ?_⟩
-  rcases r with rfl | ⟨e, -, u⟩ | ⟨vk, auth, p, -, u⟩ | d
+  rcases r with rfl | ⟨e, -, u⟩ | ⟨vk, _, auth, p, -, u⟩ | d
   · exact .inl ⟨0, .same _⟩
   · exact .inl ⟨e.tx, legs_of_updated G u hv⟩
   · have := u.handover

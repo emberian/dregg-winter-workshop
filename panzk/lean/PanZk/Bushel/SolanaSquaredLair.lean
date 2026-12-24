@@ -70,7 +70,7 @@ theorem session_is_one_leg (K : Host B) {os : List B.Call} {n : Nat} {s s' : B.S
       unordered := fun m => by cases m }
 
 /-- **The kernel takes the session as one leg**, and the chain with its settlement has touched the spine once: the account goes from the
-commitment the session started from to the one it ended at, its nonce moves by one, and its port by what the session moved. -/
+commitment the session started from to the one it ended at, its nonce moves by one and what the leg left out, and its port by what the session moved. -/
 theorem session_settles {P : Type} {be : Backend P} (K : Host B) {os : List B.Call} {n : Nat} {s s' : B.State} {rs : List Receipt}
     {dom : OrderingDomain} (spine : dom ≠ .localPeer) (h : B.trace K.H .localPeer K.p n s os = some (rs, s')) {tx : Digest50} {slot : Nat}
     {l : SolanaSquared.Ledger} {v : VkAccount} {g : SolanaSquared.Leg P} (at_ : SolanaSquared.get g.key l = some (.vk v))
@@ -79,7 +79,7 @@ theorem session_settles {P : Type} {be : Backend P} (K : Host B) {os : List B.Ca
     (deltas : ∀ a, DeltaVec.net g.deltas a = K.sense.sign * DeltaVec.net (BushelSpec.settlement K.H dom n s s' rs).deltas a)
     (pays : SolanaSquared.solvent (v.after g).port = true) :
     SolanaSquared.leg be tx slot l g = some (SolanaSquared.put g.key (.vk (v.after g)) l) ∧
-      (v.after g).commitment = K.H (n + rs.length, s') ∧ (v.after g).nonce = v.nonce + 1 ∧
+      (v.after g).commitment = K.H (n + rs.length, s') ∧ (v.after g).nonce = v.nonce + g.skip + 1 ∧
       (∀ a, SolanaSquared.net (v.after g).port a = SolanaSquared.net v.port a + K.sense.sign * DeltaVec.net (BushelSpec.receiptDeltas rs) a) ∧
       spineTouches (rs ++ [BushelSpec.settlement K.H dom n s s' rs]) = 1 := by
   refine ⟨?_, after, rfl, fun a => ?_, B.session_settles_in_one_touch K.H dom spine K.p os n s s' rs h⟩
@@ -207,10 +207,10 @@ theorem stalled_peer_leaves {P : Type} {cfg : Config} {be : Backend P} (M : Boun
     {a a' : BoundedPeerAnchor} {c : AuthCtx} {o : Opening} {ds : DeltaVec} (paid : M.exitCell now a c cell o = some (a', ds))
     {s : L2State} {k tx com : Digest50} {v : VkAccount} {prf : P} {ev : SolanaSquared.Evidence P} (some_ : (M.valueOf o) ≠ 0#64)
     (at_ : SolanaSquared.get k s.accounts = some (.vk v)) (names : cfg.names tx = some [k]) (fresh : s.done.contains tx = false)
-    (proved : be.leg v.vk (v.states tx s.slot ⟨k, com, ds, prf⟩) prf = true)
+    (proved : be.leg v.vk (v.states tx s.slot ⟨k, com, ds, prf, 0⟩) prf = true)
     (port : v.port = [(M.asset, (M.escrow - a.paid : Int))])
     (vault : SolanaSquared.solvent (SolanaSquared.adjust s.vault (SolanaSquared.neg (SolanaSquared.amounts [(M.asset, (M.valueOf o).toNat)]))) = true) :
-    ∃ s' w, SolanaSquared.apply cfg be s (.exec ⟨tx, [], ev, [⟨k, com, ds, prf⟩], [(M.asset, (M.valueOf o).toNat)], 0⟩) = some s' ∧
+    ∃ s' w, SolanaSquared.apply cfg be s (.exec ⟨tx, [], ev, [⟨k, com, ds, prf, 0⟩], [(M.asset, (M.valueOf o).toNat)], 0⟩) = some s' ∧
       SolanaSquared.get k s'.accounts = some (.vk w) ∧ w.port = [(M.asset, (M.escrow - a'.paid : Int))] ∧ w.commitment = com := by
   have exact_ := (boundedPeerExit_signed_delta_exact M paid).1
   obtain ⟨pays, same, shape⟩ : a.paid + (M.valueOf o).toNat ≤ M.escrow ∧ a'.paid = a.paid + (M.valueOf o).toNat ∧
@@ -225,11 +225,11 @@ theorem stalled_peer_leaves {P : Type} {cfg : Config} {be : Backend P} (M : Boun
     · cases paid
   subst shape
   simp only [DeltaVec.net, ite_true, Int.add_zero] at exact_
-  have after : (v.after ⟨k, com, [⟨M.asset, -(M.valueOf o)⟩], prf⟩).port = [(M.asset, (M.escrow - a'.paid : Int))] := by
+  have after : (v.after ⟨k, com, [⟨M.asset, -(M.valueOf o)⟩], prf, 0⟩).port = [(M.asset, (M.escrow - a'.paid : Int))] := by
     simp only [VkAccount.after, SolanaSquared.ofDeltas, List.map_cons, List.map_nil, SolanaSquared.adjust, List.foldl_cons, List.foldl_nil, port,
       SolanaSquared.bump, ite_true, exact_, same]
     congr 2; push_cast; omega
-  refine ⟨_, _, SolanaSquared.exec_accepts (e := ⟨tx, [], ev, [⟨k, com, _, prf⟩], [(M.asset, (M.valueOf o).toNat)], 0⟩) (l := SolanaSquared.put k (.vk (v.after ⟨k, com, [⟨M.asset, -(M.valueOf o)⟩], prf⟩)) s.accounts)
+  refine ⟨_, _, SolanaSquared.exec_accepts (e := ⟨tx, [], ev, [⟨k, com, _, prf, 0⟩], [(M.asset, (M.valueOf o).toNat)], 0⟩) (l := SolanaSquared.put k (.vk (v.after ⟨k, com, [⟨M.asset, -(M.valueOf o)⟩], prf, 0⟩)) s.accounts)
     ?_ fresh (.inl rfl) List.nodup_nil (fun _ h => by cases h) ?_ ?_ vault (.inl rfl), ?_, after, rfl⟩
   · simp [Exec.does, Exec.touches, names]
   · simp only [SolanaSquared.legAll, SolanaSquared.leg, SolanaSquared.putAll, List.foldl_nil, at_, proved, after, Bool.true_and]

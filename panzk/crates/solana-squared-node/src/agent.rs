@@ -15,13 +15,14 @@ use panzk_zkvm::solana_squared::agent::brain::letter;
 use panzk_zkvm::solana_squared::agent::call::{Call, context};
 use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, Brain, Does, Due, Letter, Mind, Move, Receipt, Rule, Terms, Way, Whom};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
-use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, narrow, short, wide};
+use panzk_zkvm::solana_squared::step::{Moves, Root, home_of, narrow, short, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, net};
 use serde_json::{Value, json};
 
-use crate::book::{AgentKept, DeskState, Env, PLAIN, address_of, unhex};
+use crate::book::{AgentKept, DeskState, Env, address_of, unhex};
 use crate::cli::fresh_secret;
-use crate::config::{NetworkManifest, decode_hex_exact, load_secret_32};
+use crate::config::{NetworkManifest, decode_hex_exact};
+use crate::holder::Holder;
 use crate::wire::{AgentAct, AgentParty, BrainWire, MempoolAction};
 
 /// An agent as wallets and keepers read it, where the next batch is the ledger's slot `slot`.
@@ -289,15 +290,6 @@ fn number() -> Result<u64, String> {
     Ok(u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes")))
 }
 
-fn keys(path: &Path) -> Result<Keys, String> {
-    Ok(Keys::new(load_secret_32(path)?))
-}
-
-/// The account under a holder's keys.
-fn home_under(keys: &Keys) -> Root {
-    home_of(&keys.vk(), None, &PLAIN, 0)
-}
-
 /// The other account's word for `action` of the agent at `me`, which is as it is `before`: its holder signs the transaction of the move, and that has all of it.
 pub fn word(
     inst: &Root, me: &Root, before: &Agent, action: &Move, number: u64, account: &Root, moves: i64, (commitment, nonce, slot): (Root, u64, u64), vk: Root,
@@ -345,10 +337,10 @@ impl Desk {
         self.submit(&MempoolAction::AgentMove { address_hex: agent.into(), what, number: number()?, with: None })
     }
 
-    /// A move with the account under `keys`, which gains `lamports` by it.
-    fn step_with(&self, agent: &str, before: &Agent, what: AgentAct, of: impl Fn([u8; 50]) -> Move, keys: &Keys, lamports: i64) -> Result<Value, String> {
+    /// A move with the account of `who`, which gains `lamports` by it, and has its next key first when that is due.
+    fn step_with(&self, agent: &str, before: &Agent, what: AgentAct, of: impl Fn([u8; 50]) -> Move, who: &Holder, lamports: i64) -> Result<Value, String> {
         let me = key_of(&decode_hex_exact("an agent's address", agent)?);
-        let account = home_under(keys);
+        let account = who.account;
         let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(&account))), None)?;
         let bytes = unhex("an account", text(&v, "account_hex").map_err(|_| "no account under this key")?)?;
         let a = Account::read(&mut &bytes[..]).ok_or("not an account")?;
@@ -357,10 +349,12 @@ impl Desk {
         if lamports < 0 && net(&a.holds(), NATIVE) < i128::from(lamports.unsigned_abs()) {
             return Err("more than the account has".into());
         }
-        let signed = word(&self.inst, &me, before, &of(wide(&account)), number, &account, lamports, (commitment, k.nonce, slot), keys.vk())?;
-        let auth_hex = hex::encode(keys.sign(k.nonce, &signed).ok_or("no one-time key is left")?.to_bytes());
-        let with = Some(AgentParty { account, new_commitment: commitment, auth_hex, signer_pubkey_hex: None });
-        let done = self.submit(&MempoolAction::AgentMove { address_hex: agent.into(), what, number, with })?;
+        let done = who.send(|choice| {
+            let turn = who.turn(k, choice)?;
+            let auth_hex = turn.sign(&word(&self.inst, &me, before, &of(wide(&account)), number, &account, lamports, (commitment, turn.nonce, slot), turn.vk())?)?;
+            let with = Some(AgentParty { account, new_commitment: commitment, auth_hex, signer_pubkey_hex: None });
+            self.submit(&turn.then(MempoolAction::AgentMove { address_hex: agent.into(), what: what.clone(), number, with }))
+        })?;
         // The key has signed. Until the light client has the batch with it, the account looks as if it had not, and the next message would use it again.
         for _ in 0..120 {
             let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(&account))), None)?;
@@ -374,7 +368,7 @@ impl Desk {
     }
 
     /// Do for the agent `v` what can be done now.
-    fn keep(&self, v: &Value, keys: &Keys) -> Result<Option<String>, String> {
+    fn keep(&self, v: &Value, who: &Holder) -> Result<Option<String>, String> {
         let address = text(v, "address")?;
         match v["next"].as_str() {
             Some("cut") => {
@@ -388,7 +382,7 @@ impl Desk {
             Some("crank") => {
                 let (before, reward) = (self.agent(address)?, num(&v["cut"], "reward")?);
                 let gains = i64::try_from(reward).map_err(|_| "an amount")?;
-                self.step_with(address, &before, AgentAct::Crank { shown_hex: None }, |keeper| Move::Crank { keeper, shown: None }, keys, gains)?;
+                self.step_with(address, &before, AgentAct::Crank { shown_hex: None }, |keeper| Move::Crank { keeper, shown: None }, who, gains)?;
                 Ok(Some(format!("{address}: episode {} is made, for {reward} lamports", num(v, "episodes")? + 1)))
             }
             _ => Ok(None),
@@ -429,25 +423,27 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
         }
         AgentCmd::Mail { at, agent, key, lamports, asks, text, words } => {
             let words = asks.zip(text).map_or(words, |(n, t)| letter(n, &t));
-            let (d, keys) = (Desk::new(&at)?, keys(&key)?);
+            let d = Desk::new(&at)?;
+            let who = Holder::load(&key, &d.inst)?;
             let (before, pays) = (d.agent(&agent)?, i64::try_from(lamports).map_err(|_| "an amount")?);
             let done = if words.is_empty() {
-                d.step_with(&agent, &before, AgentAct::Fund { lamports }, |from| Move::Fund { from, lamports }, &keys, -pays)?
+                d.step_with(&agent, &before, AgentAct::Fund { lamports }, |from| Move::Fund { from, lamports }, &who, -pays)?
             } else {
                 let letter = |sender| Move::Mail(Letter { sender, words: words.clone(), fee: lamports });
-                d.step_with(&agent, &before, AgentAct::Mail { words: words.clone(), fee: lamports }, letter, &keys, -pays)?
+                d.step_with(&agent, &before, AgentAct::Mail { words: words.clone(), fee: lamports }, letter, &who, -pays)?
             };
             println!("{done}");
         }
         AgentCmd::Keep { at, agent, key, once } => {
-            let (d, keys) = (Desk::new(&at)?, keys(&key)?);
+            let d = Desk::new(&at)?;
+            let who = Holder::load(&key, &d.inst)?;
             loop {
                 let all = d.agents().unwrap_or_else(|e| {
                     eprintln!("{e}");
                     vec![]
                 });
                 for v in all.iter().filter(|v| agent.as_ref().is_none_or(|a| v["address"] == **a)) {
-                    match d.keep(v, &keys) {
+                    match d.keep(v, &who) {
                         Ok(did) => did.iter().for_each(|x| println!("{x}")),
                         // Another keeper was first, or a batch went without it: the agent is as good for that.
                         Err(e) => eprintln!("{}: {e}", v["address"]),
@@ -466,7 +462,7 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
             let done = match (&due.way, key) {
                 (Way::Here, Some(key)) => {
                     let gains = i64::try_from(due.lamports).map_err(|_| "an amount")?;
-                    d.step_with(&agent, &before, AgentAct::Collect { place }, |_| Move::Collect { place }, &keys(&key)?, gains)?
+                    d.step_with(&agent, &before, AgentAct::Collect { place }, |_| Move::Collect { place }, &Holder::load(&key, &d.inst)?, gains)?
                 }
                 (Way::Here, None) => return Err("the payment is to an account here: its holder's --key is needed".into()),
                 _ => d.step(&agent, AgentAct::Collect { place })?,
@@ -474,23 +470,25 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
             println!("{done}");
         }
         AgentCmd::Offers { at, agent, key, call } => {
-            let (d, call, keeper) = (Desk::new(&at)?, read_call(&call)?, wide(&home_under(&keys(&key)?)));
+            let d = Desk::new(&at)?;
+            let (call, keeper) = (read_call(&call)?, wide(&Holder::load(&key, &d.inst)?.account));
             for (ask, due) in offers(&d.agent(&agent)?, &call) {
                 let made_with = context(&wide(&key_of(&decode_hex_exact("agent", &agent)?)), &ask, &call.digest(), &keeper);
                 println!("{}", json!({ "episode": ask.episode, "place": ask.place, "lamports": due.lamports, "last_slot": due.last, "context": hex::encode(made_with) }));
             }
         }
         AgentCmd::Fulfil { at, agent, key, call, receipt } => {
-            let (d, call, keys) = (Desk::new(&at)?, read_call(&call)?, keys(&key)?);
+            let d = Desk::new(&at)?;
+            let (call, who) = (read_call(&call)?, Holder::load(&key, &d.inst)?);
             let receipt = std::fs::read(&receipt).map_err(|e| format!("{}: {e}", receipt.display()))?;
             let v = d.agents()?.into_iter().find(|a| a["address"] == *agent).ok_or("no agent there")?;
-            let (before, me, keeper) = (d.agent(&agent)?, wide(&key_of(&decode_hex_exact("agent", &agent)?)), wide(&home_under(&keys)));
+            let (before, me, keeper) = (d.agent(&agent)?, wide(&key_of(&decode_hex_exact("agent", &agent)?)), wide(&who.account));
             let (_, made) = call.read(&receipt)?;
             let (ask, due) = offers(&before, &call).find(|(ask, _)| context(&me, ask, &call.digest(), &keeper) == made).ok_or("the agent offers this account nothing for this session")?;
             let gains = i64::try_from(due.lamports - num(&v, "least_fee")?.min(due.lamports)).map_err(|_| "an amount")?;
             let shown = call.with(&ask, &keeper, &receipt);
             let what = AgentAct::Fulfil { receipt_hex: hex::encode(&shown) };
-            let done = d.step_with(&agent, &before, what, |keeper| Move::Fulfil { keeper, receipt: Receipt(shown.clone()) }, &keys, gains)?;
+            let done = d.step_with(&agent, &before, what, |keeper| Move::Fulfil { keeper, receipt: Receipt(shown.clone()) }, &who, gains)?;
             println!("{done}");
         }
         AgentCmd::Seed { dir, payer_key, lamports } => {

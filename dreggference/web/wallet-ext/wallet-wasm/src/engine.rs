@@ -58,7 +58,6 @@ use evidence::Address;
 /// One-time keys, and what that file takes from beside it.
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/keys.rs"]
 mod one_time;
-use dsig_solana_wire::ledger_run::ZERO;
 use step::{KEY_DEPTH, Root};
 fn h(a: Root, b: Root) -> Root {
     dsig_solana_wire::ledger_run::compress(&a, &b)
@@ -132,7 +131,8 @@ pub mod step {
     pub use dsig_solana_wire::claim_run::dg as short;
     use dsig_solana_wire::ledger_run::{Crossing, ZERO, chain_from, compress, owed};
     pub use dsig_solana_wire::ledger_run::{Dg as Root, KEY_DEPTH, wide};
-    pub use super::one_time::{Keys, Signature, sig_ok};
+    pub use super::one_time::{Keys, Signature, plan, plan_shared, seed_in, sig_ok};
+    pub use dsig_solana_wire::ledger_run::{GENERATION, change_of, next_first, place_of};
 
     pub fn chain(l: &[Root]) -> Root {
         chain_from(ZERO, l)

@@ -77,7 +77,7 @@ impl Purse {
     /// Whether `items` leave enough for whoever settles their batch.
     pub fn pays(&self, items: &[PublicItem]) -> bool {
         let settler = hex::encode(SETTLER);
-        let of = |i: &PublicItem| match &i.action {
+        let of = |i: &PublicItem| match i.action.does() {
             MempoolAction::TransferOrExit { exit_recipient_hex: Some(to), lamports, asset: 0, .. } if to.eq_ignore_ascii_case(&settler) => *lamports,
             _ => 0,
         };

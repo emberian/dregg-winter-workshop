@@ -6,10 +6,10 @@
 //! an account ([`commitment`]), so whoever checks an account under a batch's header ([`light_verify`](panzk_zkvm::solana_squared::step::settle::light_verify))
 //! has the root that the batch left, and every later batch keeps it until a name changes. A batch that changes names moves the account once, at its end ([`Book::seal`]).
 //!
-//! **Who may change it.** The account's keys are no secret ([`key_of_generation`]): everybody computes them. What makes a change good is that whoever makes the batch again
+//! **Who may change it.** The account's keys are no secret ([`keys`]): everybody computes them, and each batch that finds the next one due goes over to it. What makes a change good is that whoever makes the batch again
 //! gets the same root: each registration carries the proof that `obliviousNameCircuit` is satisfied, and [`Names`] applies it by the directory's own rules; each piece carries the proof of its
 //! RISC-V program, and the collection its own rules. No other action may touch the account ([`is_names`]). So a wrong directory or collection needs a quorum of the committee.
-//! Every ledger begins with all of these accounts ([`genesis`]). An account's place in a ledger is the first four bytes of its address, and these addresses are known to all,
+//! Every ledger begins with this account ([`genesis`]). An account's place in a ledger is the first four bytes of its address, and this address is known to all,
 //! so a place that waited to be taken could be taken by anybody's deposit of one lamport to an address that begins like it.
 //! L1's proof does not speak of them: it says that the account's state is what the batch made it, and not what that state is of. A batch on a vault whose proofs L1
 //! checks leaves no claim to be shown, so a piece there is a move here and not a leg of a collection's own account.
@@ -20,7 +20,7 @@
 //! record ([`oblivious_naming::mail`]). The last [`KEPT`] are kept. One that is gone before it was read is not money lost: the payer has the seed too.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
@@ -30,8 +30,8 @@ use oblivious_naming::ledger::{self, DEPTH};
 use oblivious_naming::mail::ENVELOPE_BYTES;
 use oblivious_naming::{MAX_TX_BYTES, ObliviousDirectory, SEALED_ENTRY_WIRE_BYTES, SealedDirectoryEntry, ZeroRevealProofBackend, ZeroRevealTx};
 use panzk_zkvm::solana_squared::collection::{Book as Studio, CollectionKey, Given, STUDIO as NAME};
-use panzk_zkvm::solana_squared::step::{self, Auth, Batch, KEY_DEPTH, Keys, Ledger, Moves, Root, StepLeg, Transaction, tx_of, wide};
-use panzk_zkvm::solana_squared::Account;
+use panzk_zkvm::solana_squared::{Account, VkAccount};
+use panzk_zkvm::solana_squared::step::{self, Auth, Batch, CHOICES, Keys, Ledger, Moves, Root, StepLeg, Transaction, due, narrow, tx_of, wide};
 use panzk_zkvm::solana_squared::step::claims::key_of;
 
 use crate::doors::{DoorAct, Doors, DoorsEnv};
@@ -48,53 +48,56 @@ pub const MOST: usize = 16;
 /// Pieces that one batch mints or moves, and pieces of a studio: each takes 5 KB of every state that a batch leaves.
 pub const MOST_PIECES: usize = 4;
 pub const STUDIO: u64 = 512;
-/// Accounts one after another ([`ledger::ACCOUNTS`]), each good for [`UPDATES`] batches that change names, one of them for handing on: 16,368 batches in all. An instance has no last batch, so names, letters
-/// and pieces end before it does.
-const GENERATIONS: u64 = 16;
-const UPDATES: u64 = 1 << KEY_DEPTH;
-/// The state in which each account waits for its turn, and the one it is left in when the next takes its place.
+/// The state in which the account waits for its first root.
 const FRESH: Root = [u64::from_le_bytes(*b"ssqnames"), 0, 0, 0];
-pub const MOVED: Root = [u64::from_le_bytes(*b"ssqnames"), 1, 0, 0];
 const SALT: u64 = u64::from_le_bytes(*b"ssq-name");
 /// The last words but one of a batch's data that has names.
 const MARK: u64 = u64::from_le_bytes(*b"ssq-dir1");
 
-/// The keys of the directory's account number `g`. Everybody has them.
-fn key_of_generation(g: u64) -> &'static Keys {
-    static K: [OnceLock<Keys>; GENERATIONS as usize] = [const { OnceLock::new() }; GENERATIONS as usize];
-    K[g as usize].get_or_init(|| Keys::new(short_digest(b"solana-squared.names-key/v1", &[&g.to_le_bytes()])))
+/// What makes the account's keys. Everybody has it.
+fn seed() -> [u8; 32] {
+    short_digest(b"solana-squared.names-key/v1", &[&0u64.to_le_bytes()])
+}
+
+/// The keys of the directory's account as it is.
+fn keys(v: &VkAccount) -> Result<Arc<Keys>, String> {
+    static LAST: Mutex<Option<Arc<Keys>>> = Mutex::new(None);
+    let vk = narrow(&v.vk).ok_or("the directory's key")?;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = last.as_ref().filter(|k| k.vk() == vk) {
+        return Ok(k.clone());
+    }
+    let k = Arc::new(Keys::held(seed(), &vk, v.nonce).ok_or("the directory's account is not under a key of its own")?);
+    *last = Some(k.clone());
+    Ok(k)
 }
 
 fn short_digest(label: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     digest50_framed(label, parts)[..32].try_into().expect("32 bytes")
 }
 
-/// The account number `g`: the home of that key.
-pub fn account(g: u64) -> Root {
-    key_of(&ledger::ACCOUNTS[g as usize])
+/// The directory's account: the home of its first key.
+pub fn account() -> Root {
+    key_of(&ledger::ACCOUNT)
 }
 
-/// Whether `k` is the directory's account, now or later: nobody's action has it.
+/// Whether `k` is the directory's account: nobody's action has it.
 pub fn is_names(k: &Root) -> bool {
-    (0..GENERATIONS).any(|g| account(g) == *k)
+    *k == account()
 }
 
-/// The accounts, as every ledger begins with them.
+/// The account, as every ledger begins with it.
 pub fn genesis() -> Vec<(Root, Account)> {
-    std::thread::scope(|s| {
-        let made: Vec<_> = (0..GENERATIONS).map(|g| s.spawn(move || (account(g), step::account(&key_of_generation(g).vk(), &FRESH)))).collect();
-        made.into_iter().map(|t| t.join().expect("the keys of an account")).collect()
-    })
+    vec![(account(), step::account(&Keys::new(seed()).vk(), &FRESH))]
 }
 
-/// Whether nothing kept has changed yet, so that the account at `k` has no root.
-pub fn untouched(l: &Ledger, k: &Root) -> bool {
-    l.get(k).and_then(|a| a.as_vk()).is_none_or(|v| v.commitment == wide(&FRESH))
+/// Whether nothing kept has changed yet, so that the account has no root.
+pub fn untouched(l: &Ledger) -> bool {
+    held(l).is_none_or(|v| v.commitment == wide(&FRESH))
 }
 
-/// The account that has the root now: the first that was not left.
-pub fn current(l: &Ledger) -> Option<(u64, Root)> {
-    (0..GENERATIONS).map(|g| (g, account(g))).find(|(_, k)| l.get(k).and_then(|a| a.as_vk()).is_some_and(|v| v.commitment != wide(&MOVED)))
+fn held(l: &Ledger) -> Option<&VkAccount> {
+    l.get(&account())?.as_vk()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,7 +207,7 @@ pub fn commitment(names: &Names, studio: &Studio, doors: &[u8; 32]) -> Root {
 
 /// Whether the ledger's account has the state of these; an account that waits for its first root goes with a directory and a studio nobody has touched, and `closed`, the doors where nobody came.
 pub fn held_by(names: &Names, of: &Studio, doors: &[u8; 32], closed: &[u8; 32], inst: &Root, l: &Ledger) -> bool {
-    let at = current(l).and_then(|(_, k)| Some(l.get(&k)?.as_vk()?.commitment)).filter(|c| *c != wide(&FRESH));
+    let at = held(l).map(|v| v.commitment).filter(|c| *c != wide(&FRESH));
     at.unwrap_or_else(|| Names::new(inst).map_or([0; 50], |n| wide(&commitment(&n, &studio(), closed)))) == wide(&commitment(names, of, doors))
 }
 
@@ -317,16 +320,18 @@ impl Book {
             n.dir.finalize_epoch(slot).map_err(|e| format!("the directory: {e:?}"))?;
         }
         let state = commitment(n, studio, doors);
-        let (mut g, mut key) = current(batch.ledger()).ok_or("the directory's accounts are used up")?;
-        let nonce = |b: &Batch, k: &Root| b.ledger().get(k).and_then(|a| a.as_vk()).map(|v| v.nonce);
-        if nonce(batch, &key) == Some(UPDATES - 1) {
-            if g + 1 == GENERATIONS {
-                return Err("the directory's accounts are used up".into());
+        let key = account();
+        match held(batch.ledger()) {
+            None => return Err("this ledger does not begin with the directory's account".into()),
+            Some(v) if due(v.nonce) => {
+                let (now, nonce) = (keys(v)?, v.nonce);
+                let next = (0..CHOICES).filter_map(|c| Some(now.next(nonce, c)?.vk())).find(|k| batch.may_change(&key, k, nonce)).ok_or("no next key of the directory's account has a place")?;
+                let by = now.changes(&key, &next, nonce, batch.instance()).ok_or("the directory's account has no change of key left")?;
+                batch.change_key(key, next, by).map_err(|e| format!("{e:?}"))?;
             }
-            step(batch, g, key, MOVED, seq, 1)?;
-            (g, key) = (g + 1, account(g + 1));
+            Some(_) => {}
         }
-        step(batch, g, key, state, seq, 0)
+        step(batch, key, state, seq)
     }
 
     /// What of this goes into the batch's data: blocks of four words, of which the last ends in a mark and the number of words before the two.
@@ -354,13 +359,13 @@ impl Book {
 }
 
 /// Move the directory's account to `state`. It has no lamports and pays no fee.
-fn step(batch: &mut Batch, g: u64, key: Root, state: Root, seq: u64, which: u64) -> Result<(), String> {
+fn step(batch: &mut Batch, key: Root, state: Root, seq: u64) -> Result<(), String> {
     let moves = Moves::lamports(0);
-    let salt = [seq, SALT, which, 0];
+    let salt = [seq, SALT, 0, 0];
     let tx = tx_of(&salt, &[], std::iter::once(key));
     let digest = batch.leg_digest(&tx, &key, &state, &moves).ok_or("the directory's account")?;
-    let nonce = batch.ledger().get(&key).and_then(|a| a.as_vk()).ok_or("the directory's account")?.nonce;
-    let auth = Auth::Signed(key_of_generation(g).sign(nonce, &digest).ok_or("the directory's account is used up")?);
+    let v = held(batch.ledger()).ok_or("the directory's account")?;
+    let auth = Auth::Signed(keys(v)?.sign(v.nonce, &digest).ok_or("the directory's account has a change of key overdue")?);
     batch.transaction(&Transaction { salt, legs: vec![StepLeg { key, commitment: state, moves, auth }], ..Transaction::default() }).map_err(|e| format!("{e:?}"))
 }
 
@@ -398,9 +403,28 @@ mod tests {
     use panzk_zkvm::solana_squared::step::home_of;
 
     #[test]
-    fn the_accounts_are_the_homes_of_their_keys() {
-        let homes: Vec<String> = (0..GENERATIONS).map(|g| hex::encode(crate::book::address_of(&home_of(&key_of_generation(g).vk(), None, &FRESH, 0)))).collect();
-        let written: Vec<String> = ledger::ACCOUNTS.iter().map(hex::encode).collect();
-        assert_eq!(written, homes);
+    fn the_account_is_the_home_of_its_first_key() {
+        assert_eq!(home_of(&Keys::new(seed()).vk(), None, &FRESH, 0), account());
+    }
+
+    /// The directory's account goes on when its keys are due: it is where it was, and each batch moves its state.
+    #[test]
+    fn the_directory_outlives_its_keys() {
+        let (first, inst) = (Keys::new(seed()), [7; 4]);
+        let v = VkAccount { vk: wide(&first.vk()), floor: None, commitment: wide(&FRESH), port: vec![], nonce: 767 };
+        let mut l = Ledger::genesis(vec![(account(), Account::Vk(v))], &[]).unwrap();
+        let (mut names, studio) = (Arc::new(Names::new(&inst).unwrap()), studio());
+        let (book, doors) = (Book { moved: true, ..Book::default() }, [0; 32]);
+        for (seq, nonce) in [(1, 768), (2, 1_025), (3, 1_026)] {
+            let mut b = Batch::new(inst, &l);
+            b.tick();
+            book.seal(&mut names, &studio, &doors, &mut b, seq).unwrap();
+            b.proving_tape().run().unwrap();
+            assert!(b.claims().is_empty());
+            l = b.ledger().clone();
+            assert_eq!(held(&l).unwrap().nonce, nonce);
+            assert!(held_by(&names, &studio, &doors, &doors, &inst, &l));
+        }
+        assert_ne!(held(&l).unwrap().vk, wide(&first.vk()));
     }
 }

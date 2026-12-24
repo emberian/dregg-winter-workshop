@@ -13,6 +13,8 @@ import PanZk.Zkvm.SolanaSquaredBook.SettlerPay
 import PanZk.Zkvm.SolanaSquaredBook.OrderFill
 import PanZk.Zkvm.SolanaSquaredBook.Pays
 import PanZk.Zkvm.SolanaSquaredBook.Signature
+import PanZk.Zkvm.SolanaSquaredBook.Rotation
+import PanZk.Zkvm.SolanaSquaredBook.Holder
 import PanZk.Zkvm.SolanaSquaredBook.ChildIdentity
 import PanZk.Zkvm.SolanaSquaredBook.OneLedger
 import PanZk.Zkvm.SolanaSquaredBook.ChildSettles
@@ -23,6 +25,8 @@ import PanZk.Zkvm.SolanaSquaredBook.ChildSettles
 * `Commit`: the commitment of an `L2State` the book opens: hash chains and trees whose collisions can be written down.
 * `Wires`, `Program`: the book's eighteen regions, and the relation `Run` they compute.
 * `Signature`: a one-time key signs once. A second signature under it shows a value whose steps reach one the first showed.
+* `Rotation`: a change of key goes on to a new generation of one-time keys. In the life of an account no one-time key signs twice, and a change of key is always left.
+* `Holder`: what the holder of one-time keys signs, taken or not, in all its ledgers: one message a key, and never without a next.
 * `Rules`, `RulesAccount`, `Regions*`: every region meets its contract.
 * `Accounts`, `Meaning`, `Refine`, `RefineExec`: a `Run` is `applyAll` of some actions of the kernel.
 * `Sound`: what an accepted proof says, for one batch, with the claims it leaves discharged, and for a recursion over batches.

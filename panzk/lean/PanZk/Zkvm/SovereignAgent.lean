@@ -1265,7 +1265,7 @@ theorem keyless {cfg : Config} {be : Backend P} {k : Key} {vk : Digest} (none_ :
     rename_i s₁ one
     obtain ⟨u, gu, _, how⟩ := vkAccount_needs_its_key one g
     have same : u.vk = vk := by
-      rcases how with rfl | ⟨_, _, up⟩ | ⟨_, _, _, _, up⟩ | ⟨_, _, _, rfl⟩
+      rcases how with rfl | ⟨_, _, up⟩ | ⟨_, _, _, _, _, up⟩ | ⟨_, _, _, rfl⟩
       · exact e
       · exact up.vk_eq.trans e
       · have := up.handover; rw [e, none_] at this; cases this

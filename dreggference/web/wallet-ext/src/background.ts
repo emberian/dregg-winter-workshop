@@ -66,7 +66,7 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
       const sites = Object.keys(await w.permissions());
       await lock();
       // How often each one-time key has signed stays: the wallet may come back.
-      await chrome.storage.local.remove(Object.keys(await chrome.storage.local.get(null)).filter(k => k !== "oneTime"));
+      await chrome.storage.local.remove(Object.keys(await chrome.storage.local.get(null)).filter(k => k !== "signed"));
       for (const site of sites) await told(site);
       return;
     }

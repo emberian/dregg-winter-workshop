@@ -6,7 +6,7 @@
 //! header, which has the root after it: a ledger that comes out with that root is the one that was meant, whatever the tape is, since no two ledgers have one root
 //! (Lean `SolanaSquaredBook.Follow`).
 
-use dsig_solana_wire::ledger_run::EMPTY_DATA;
+use dsig_solana_wire::ledger_run::{EMPTY_DATA, next_first};
 
 use super::super::bump;
 use super::{Account, LIMIT, Ledger, NATIVE, Root, StepError, VkAccount, ZERO, chain, home_of, narrow, wide};
@@ -17,6 +17,7 @@ const TAG: usize = 4;
 
 const SHORT: StepError = StepError::Shape("a tape cut short");
 const AMOUNT: StepError = StepError::Shape("an amount");
+const NONCE: StepError = StepError::Shape("a nonce");
 
 /// The words of an item.
 struct Item<'a>(&'a [u64]);
@@ -31,10 +32,10 @@ impl Item<'_> {
 fn words_of(tag: u64) -> Option<usize> {
     Some(match tag {
         3 | 4 => 0,
-        5 | 11 | 16 => 32,
+        5 | 16 => 32,
         6 => 12,
         7 => 24,
-        8 => 36,
+        8 | 11 => 36,
         9 | 17 | 18 => 16,
         10 => 4,
         12 | 14 => 20,
@@ -42,6 +43,11 @@ fn words_of(tag: u64) -> Option<usize> {
         15 => 8,
         _ => return None,
     })
+}
+
+/// The nonce that a leg or a change of key of `v` is for, by the word `how` of its item: how many nonces it leaves out, over a bit that says whether it is signed.
+fn signed_for(v: &VkAccount, how: u64) -> Result<u64, StepError> {
+    v.nonce.checked_add(how >> 1).ok_or(NONCE)
 }
 
 fn sum(a: u64, b: u64) -> Result<u64, StepError> {
@@ -103,7 +109,7 @@ impl Ledger {
                     if w.0[29] != NATIVE {
                         bump(&mut v.port, w.0[29], i128::from(w.0[30] as i64));
                     }
-                    (v.commitment, v.nonce) = (wide(&w.root(24)), v.nonce + 1);
+                    (v.commitment, v.nonce) = (wide(&w.root(24)), signed_for(&v, w.0[31])?.checked_add(1).ok_or(NONCE)?);
                     self.put(key, Account::Vk(v))?;
                 }
                 9 => self.vault = self.vault.checked_sub(w.0[12]).ok_or(AMOUNT)?,
@@ -114,8 +120,9 @@ impl Ledger {
                 11 => {
                     let (key, next) = (w.root(0), w.root(24));
                     let mut v = self.of_key(&key)?;
-                    Self::mark(&mut self.done, chain(&[key, next, [3, v.nonce, 0, 0]]))?;
-                    (v.vk, v.nonce) = (wide(&next), v.nonce + 1);
+                    let nonce = signed_for(&v, w.0[31])?;
+                    Self::mark(&mut self.done, chain(&[key, next, [3, nonce, 0, 0]]))?;
+                    (v.vk, v.nonce) = (wide(&next), next_first(nonce).ok_or(NONCE)?);
                     self.put(key, Account::Vk(v))?;
                 }
                 14 => {
@@ -192,17 +199,19 @@ mod tests {
         let made = b.create(vk, None, com, 7).unwrap();
         b.deposit(made, 600).unwrap();
         let svm = |lamports, data: Root| Account::Svm { lamports, token: None, data: wide(&data) };
-        let leg = |key, lamports| StepLeg { key, commitment: [2, 0, 0, 0], moves: Moves::lamports(lamports), auth: Auth::Claimed };
+        let leg = |key, lamports, auth| StepLeg { key, commitment: [2, 0, 0, 0], moves: Moves::lamports(lamports), auth };
         let t = Transaction {
             salt: [6; 4],
             writes: vec![(sol, svm(900, DATA)), (mint, Account::Mint { lamports: 60, asset: super::super::asset_of(&mint), supply: 0, data: wide(&DATA) })],
-            legs: vec![leg(key, -140), leg(made, 100)],
+            // The first leaves some nonces out, as one that is signed again does.
+            legs: vec![leg(key, -140, Auth::ClaimedFor(5)), leg(made, 100, Auth::Claimed)],
             exits: vec![Crossing { to: other, n: 50, kind: VALUE, data: ZERO }],
             fee: 30,
         };
         b.transaction(&t).unwrap();
         b.call(sol, 10, other, &Transaction { salt: [7; 4], writes: vec![(sol, svm(910, EMPTY_DATA))], exits: vec![], fee: 0, legs: vec![] }).unwrap();
-        b.upgrade(key, next).unwrap();
+        b.upgrade(key, next, Auth::ClaimedFor(9)).unwrap();
+        assert_eq!(b.ledger().get(&key).unwrap().as_vk().unwrap().nonce, 1 << super::super::KEY_DEPTH);
         assert_eq!(b.deposits.iter().map(|d| d.kind).filter(|k| *k == ACCOUNT || *k == CALL).count(), 4);
         let tags: std::collections::BTreeSet<u64> = {
             let (mut t, mut seen) = (&b.tape[HEADER..], std::collections::BTreeSet::new());

@@ -679,7 +679,7 @@ theorem gate_fallback {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s 
     (hb : GateBackend be S v.vk) (funds : solvent v.port = true) (vault : solvent s.vault = true) {b : Cell} (open_ : v.commitment = b.digest) (wait : Waiting b)
     (late : b.deadline.toNat < s.slot) (hs : s.slot < 2 ^ 62) {tx : SolanaSquared.Digest} (fresh : tx ∉ s.done) {ks : List SolanaSquared.Key} (names : cfg.names tx = some ks)
     (mine : ∀ j ∈ ks, j = k) (ev : Evidence P) :
-    ∃ p s', apply cfg be s (.exec ⟨tx, [], ev, [⟨k, (fallenCell S s.slot b).digest, [], p⟩], [], 0⟩) = some s' ∧
+    ∃ p s', apply cfg be s (.exec ⟨tx, [], ev, [⟨k, (fallenCell S s.slot b).digest, [], p, 0⟩], [], 0⟩) = some s' ∧
       get k s'.accounts = some (.vk { v with commitment := (fallenCell S s.slot b).digest, nonce := v.nonce + 1 }) := by
   have fall := view_fallen S wait.queued hs wait.status wait.released
   have after : (cellGate S).commit (InferenceGate.fallen (cellGate S).timing s.slot (view S b) 1) = (fallenCell S s.slot b).digest := by

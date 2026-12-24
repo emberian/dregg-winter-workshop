@@ -65,20 +65,22 @@ def run (i : Nat) : E := acct i
 /-- The account is a run. -/
 def isRun (a : E) : Stm := .all [owned 860 a, must 861 (eq (w8 a aLen) (lit runLen)), must 862 (eq (w8 a aData) (.lit (word "SSQRUN01")))]
 
-/-- Data: a salt that tells the run from the payer's others; the account's address in the ledger, its key, and where its lamports go; the salt of the signature; and, for an account of a ledger below, the
-addresses that lead to that ledger from the vault's, for whose name its holder then signs. Accounts: payer (signer), vault, the run, System program. -/
+/-- Data: a salt that tells the run from the payer's others; the account's address in the ledger, its key, and where its lamports go; the salt of the signature; the generation that the key is of, at
+whose number the digest of its one-time keys starts; and, for an account of a ledger below, the addresses that lead to that ledger from the vault's, for whose name its holder then signs. Accounts: payer (signer), vault, the run, System program. -/
 def open_ : Stm :=
   let r := run 2
   .all [
-    must 870 (eq (at_ countAt) 4), must 871 (le 113 ixl), must 871 (le ixl (lit (113 + 32 * maxWay))), must 871 (eq (.bin .and (ixl - 113) 31) 0), isSystem 872 (acct 3), isFrozen (acct 1),
+    must 870 (eq (at_ countAt) 4), must 871 (le 121 ixl), must 871 (le ixl (lit (121 + 32 * maxWay))), must 871 (eq (.bin .and (ixl - 121) 31) 0), isSystem 872 (acct 3), isFrozen (acct 1),
     zero 32 (lit cZero), copy 32 (lit cName) (acct 1) 0 aKey,
-    .all <| (List.range maxWay).map fun i => .unless (lt ixl (lit (145 + 32 * i))) <| .all [compress fPermute (lit cName) (lit cZero) (lit cName), compress fPermute (lit cName) (lit cName) ixd 0 0 (113 + 32 * i)],
+    .all <| (List.range maxWay).map fun i => .unless (lt ixl (lit (153 + 32 * i))) <| .all [compress fPermute (lit cName) (lit cZero) (lit cName), compress fPermute (lit cName) (lit cName) ixd 0 0 (121 + 32 * i)],
     compress fPermute (lit cMessage) (lit cZero) (lit cName), compress fPermute (lit cMessage) (lit cMessage) ixd 0 0 9, compress fPermute (lit cMessage) (lit cMessage) ixd 0 0 73,
     zero 32 (lit cBlock), put cBlock 10, compress fPermute (lit cMessage) (lit cMessage) (lit cBlock),
     putName 0 "SSQRUN01", create (acct 0) r [(lit (nameAt 0), 8), (acct 1 + lit aKey, 32), (acct 0 + lit aKey, 32), (ixd + 1, 8)] (lit runLen),
     .st .b8 r aData (.lit (word "SSQRUN01")), copy 32 r (acct 0) (aData + rPayer) aKey, copy 32 r (acct 1) (aData + rVault) aKey, copy 32 r (lit cMessage) (aData + rMessage) 0,
     put cBlock (w8 ixd 105), compress fPermute (r + lit (aData + rDigits)) (lit cMessage) (lit cBlock), copy 32 r ixd (aData + rKey) 41,
-    .st .b8 r (aData + rOp) (lit kConsent), .st .b8 r (aData + rWhich) (lit lastKey), .st .b8 r (aData + rLeft) (lit (chains + 1))]
+    .st .b8 r (aData + rOp) (lit kConsent), .st .b8 r (aData + rLeft) (lit (chains + 1)),
+    -- The nonce it is for: the last of the generation.
+    .st .b8 r (aData + rWhich) (.bin .or (.bin .lsh (w8 ixd 113) (lit keyDepth)) (lit lastKey)), .st .b8 r (aData + rSoFar + 8) (.bin .rsh (w8 r (aData + rWhich)) (lit keyDepth))]
 
 /-- The first account signs, and the second is its run. -/
 def ofPayer : Stm := .all [must 880 (eq (at_ countAt) 2), signer 881 (acct 0), isRun (run 1), same 882 32 (run 1) (acct 0) (aData + rPayer) aKey]
@@ -106,7 +108,7 @@ def shown : Stm :=
 def path : Stm :=
   let r := run 1
   .all [
-    must 893 (eq (w8 r (aData + rLeft)) 1), must 894 (eq (w8 r (aData + rWhich)) (lit lastKey)), must 895 (eq (w8 r (aData + rSum)) (lit digits)), must 896 (le (lit (32 * keyDepth)) (at_ cLeft)),
+    must 893 (eq (w8 r (aData + rLeft)) 1), must 894 (eq (.bin .and (w8 r (aData + rWhich)) (lit lastKey)) (lit lastKey)), must 895 (eq (w8 r (aData + rSum)) (lit digits)), must 896 (le (lit (32 * keyDepth)) (at_ cLeft)),
     copy 32 (lit cValue) r 0 (aData + rSoFar),
     .all <| (List.range keyDepth).map fun l => compress fPermute (lit cValue) (at_ cAt) (lit cValue) 0 (32 * l) 0,
     same 897 32 (lit cValue) r 0 (aData + rKey), put cAt (at_ cAt + lit (32 * keyDepth)), put cLeft (at_ cLeft - lit (32 * keyDepth)), .st .b8 r (aData + rLeft) 0]

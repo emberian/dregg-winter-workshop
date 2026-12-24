@@ -16,15 +16,16 @@ use panzk_zkvm::solana_squared::bounty::{Contract, Offers, Ratchets, Terms, obli
 use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::self_upgrade::interface;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
-use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, narrow, short, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Moves, Root, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::FloorSpec;
-use panzk_zkvm::solana_squared::{Account, NATIVE, net};
+use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net};
 use panzk_zkvm::vk_refine::{CircuitDesc, Gate, VkError, Wire};
 use serde_json::{Value, json};
 
 use crate::book::{PLAIN, address_of, unhex};
 use crate::cli::fresh_secret;
 use crate::config::{NetworkManifest, decode_hex_exact, load_secret_32};
+use crate::holder::Holder;
 use crate::wire::{BinWriter, MempoolAction, write_bounty_terms};
 
 #[derive(Debug, Subcommand)]
@@ -190,13 +191,13 @@ impl Desk {
         }
     }
 
-    /// An account's state, nonce and lamports.
-    fn account(&self, key: &Root) -> Result<(Root, u64, u64), String> {
+    /// An account of a key, and its state.
+    fn account(&self, key: &Root) -> Result<(VkAccount, Root), String> {
         let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(key))), None)?;
         let bytes = unhex("an account", text(&v, "account_hex")?)?;
-        let a = Account::read(&mut &bytes[..]).ok_or("not an account")?;
-        let k = a.as_vk().ok_or("not an account of a key")?;
-        Ok((narrow(&k.commitment).ok_or("a commitment")?, k.nonce, net(&a.holds(), NATIVE) as u64))
+        let k = Account::read(&mut &bytes[..]).as_ref().and_then(Account::as_vk).cloned().ok_or("not an account of a key")?;
+        let state = narrow(&k.commitment).ok_or("a commitment")?;
+        Ok((k, state))
     }
 
     fn contract(&self, address: &str) -> Result<Value, String> {
@@ -204,14 +205,22 @@ impl Desk {
         s["contracts"].as_array().into_iter().flatten().find(|c| c["address"] == address).cloned().ok_or_else(|| "no contract there".into())
     }
 
-    /// The signature of the account under `keys`, by which it gains `lamports` in the transaction of `accounts`.
-    pub(crate) fn signed(&self, keys: &Keys, salt: &Root, accounts: [Root; 2], lamports: i64, slot: u64) -> Result<String, String> {
-        let key = home_of(&keys.vk(), None, &PLAIN, 0);
-        let (before, nonce, _) = self.account(&key)?;
-        let tx = tx_of(salt, &[], accounts.into_iter());
-        let leg = Claim::Leg { tx, key, commitment: PLAIN, moves: Moves::lamports(lamports), before, vk: keys.vk(), nonce, slot };
-        let s = keys.sign(nonce, &leg.digest(&self.inst).ok_or("a leg")?).ok_or("no one-time key is left")?;
-        Ok(hex::encode(s.to_bytes()))
+    /// Hand in what `make` makes of the slot of the next batch: the account that `who` holds gains `lamports` in the transaction of `accounts` with `salt`, and signs that. Before it the account
+    /// has its next key, when that is due.
+    pub(crate) fn act_as(
+        &self, path: &str, who: &Holder, salt: &Root, accounts: [Root; 2], make: impl Fn(u64) -> Result<(i64, Box<dyn FnOnce(String) -> MempoolAction>), String>,
+    ) -> Result<Value, String> {
+        who.send(|choice| {
+            self.act(path, |slot| {
+                let (lamports, action) = make(slot)?;
+                let (v, before) = self.account(&who.account)?;
+                let turn = who.turn(&v, choice)?;
+                let tx = tx_of(salt, &[], accounts.into_iter());
+                let leg = Claim::Leg { tx, key: who.account, commitment: PLAIN, moves: Moves::lamports(lamports), before, vk: turn.vk(), nonce: turn.nonce, slot };
+                let auth = turn.sign(&leg.digest(&self.inst).ok_or("a leg")?)?;
+                Ok(turn.then(action(auth)))
+            })
+        })
     }
 }
 
@@ -241,29 +250,20 @@ impl Desk {
         Ok(hex::encode(address_of(&key)))
     }
 
-    /// Pay out of the account under `keys` into the contract at `contract`.
-    fn fund(&self, keys: &Keys, contract: &str, principal: u64, bounty: u64) -> Result<Value, String> {
-        let (from, to, salt) = (home_of(&keys.vk(), None, &PLAIN, 0), key_of(&decode_hex_exact("a contract's address", contract)?), salt()?);
+    /// Pay out of the account of `who` into the contract at `contract`.
+    fn fund(&self, who: &Holder, contract: &str, principal: u64, bounty: u64) -> Result<Value, String> {
+        let (from, to, salt) = (who.account, key_of(&decode_hex_exact("a contract's address", contract)?), salt()?);
         let all = i64::try_from(principal as u128 + bounty as u128).map_err(|_| "an amount")?;
-        self.act("/submit", |slot| {
-            Ok(MempoolAction::BountyFund {
-                address_hex: contract.into(),
-                salt,
-                principal,
-                bounty,
-                fee: 0,
-                from,
-                from_new_commitment: PLAIN,
-                auth_hex: self.signed(keys, &salt, [from, to], -all, slot)?,
-                signer_pubkey_hex: None,
-            })
+        self.act_as("/submit", who, &salt, [from, to], |_| {
+            let address_hex = contract.to_string();
+            Ok((-all, Box::new(move |auth_hex| MempoolAction::BountyFund { address_hex, salt, principal, bounty, fee: 0, from, from_new_commitment: PLAIN, auth_hex, signer_pubkey_hex: None })))
         })
     }
 
     /// One look of `keep`: the contract that it made or funded, if there was none that waits for improvements.
     #[allow(clippy::too_many_arguments)]
     fn kept(
-        &self, o: &Value, dir: &Path, artifacts: &Path, by: &SigningKey, keys: &Keys, (mine, first): (&str, &str), reward: u64, principal: u64, bounty: u64, most: u64,
+        &self, o: &Value, dir: &Path, artifacts: &Path, by: &SigningKey, who: &Holder, (mine, first): (&str, &str), reward: u64, principal: u64, bounty: u64, most: u64,
     ) -> Result<Option<String>, String> {
         let s = self.ask("/state", None)?;
         let all: Vec<&Value> = s["contracts"].as_array().into_iter().flatten().filter(|c| c["owner"] == *mine).collect();
@@ -277,7 +277,7 @@ impl Desk {
             None => self.create(o, dir, artifacts, by, reward, all.len() as u64)?,
         };
         std::thread::sleep(Duration::from_secs(5));
-        self.fund(keys, &at, principal, bounty)?;
+        self.fund(who, &at, principal, bounty)?;
         Ok(Some(at))
     }
 }
@@ -377,16 +377,18 @@ pub fn run(cmd: BountyCmd) -> Result<(), String> {
             Ok(())
         }
         BountyCmd::Fund { at, contract, key, principal, bounty } => {
-            println!("{}", Desk::new(&at)?.fund(&Keys::new(load_secret_32(&key)?), &contract, principal, bounty)?);
+            let d = Desk::new(&at)?;
+            println!("{}", d.fund(&Holder::load(&key, &d.inst)?, &contract, principal, bounty)?);
             Ok(())
         }
         BountyCmd::Keep { at, offers: dir, artifacts, owner_key, key, reward, principal, bounty, most } => {
-            let (d, o, by, keys) = (Desk::new(&at)?, offers(&dir)?, owner(&owner_key)?, Keys::new(load_secret_32(&key)?));
+            let d = Desk::new(&at)?;
+            let (o, by, who) = (offers(&dir)?, owner(&owner_key)?, Holder::load(&key, &d.inst)?);
             let (mine, first) = (hex::encode(by.verifying_key().to_bytes()), text(&o["genesis"], "circuit")?.to_string());
             let circuit = crate::book::circuit("the first circuit", &first)?;
             may_fund(&FloorSpec { unit: num(&o, "unit")?, count: num(&o, "count")? }, reward, &Contract::new(circuit), principal, bounty)?;
             loop {
-                match d.kept(&o, &dir, &artifacts, &by, &keys, (&mine, &first), reward, principal, bounty, most) {
+                match d.kept(&o, &dir, &artifacts, &by, &who, (&mine, &first), reward, principal, bounty, most) {
                     Ok(Some(made)) => println!("{made} is open to improvements"),
                     Ok(None) => {}
                     Err(e) => eprintln!("{e}"),
@@ -395,7 +397,8 @@ pub fn run(cmd: BountyCmd) -> Result<(), String> {
             }
         }
         BountyCmd::Improve { at, contract, key, offers: dir, name } => {
-            let (d, keys, salt, o) = (Desk::new(&at)?, Keys::new(load_secret_32(&key)?), salt()?, offers(&dir)?);
+            let d = Desk::new(&at)?;
+            let (who, salt, o) = (Holder::load(&key, &d.inst)?, salt()?, offers(&dir)?);
             let next = o["offers"].as_array().into_iter().flatten().find(|x| x["name"] == *name).ok_or("no such offer")?;
             let (circuit, cert) = (text(next, "circuit")?.to_string(), hex::encode(read(&dir, text(next, "certificate")?)?));
             let said = d.ask("/improve/check", Some(&json!({ "address": contract, "circuit": circuit, "certificate": cert })))?;
@@ -404,12 +407,10 @@ pub fn run(cmd: BountyCmd) -> Result<(), String> {
             }
             let c = d.contract(&contract)?;
             let prize = num(&c, "reward")?.saturating_mul(num(&c, "cost")?.saturating_sub(num(next, "cost")?)).min(num(&c, "bounty")?);
-            let (to, from) = (home_of(&keys.vk(), None, &PLAIN, 0), key_of(&decode_hex_exact("a contract's address", &contract)?));
-            let r = d.act("/improve", |slot| {
-                Ok(MempoolAction::BountyImprove {
-                    address_hex: contract.clone(), salt, next_circuit_code_hex: circuit.clone(), zolean_cert_hex: cert.clone(), to, to_new_commitment: PLAIN,
-                    auth_hex: d.signed(&keys, &salt, [from, to], prize as i64, slot)?, signer_pubkey_hex: None,
-                })
+            let (to, from) = (who.account, key_of(&decode_hex_exact("a contract's address", &contract)?));
+            let r = d.act_as("/improve", &who, &salt, [from, to], |_| {
+                let (address_hex, next_circuit_code_hex, zolean_cert_hex) = (contract.clone(), circuit.clone(), cert.clone());
+                Ok((prize as i64, Box::new(move |auth_hex| MempoolAction::BountyImprove { address_hex, salt, next_circuit_code_hex, zolean_cert_hex, to, to_new_commitment: PLAIN, auth_hex, signer_pubkey_hex: None })))
             })?;
             println!("{}", json!({ "prize": prize, "batch": r["seq"] }));
             Ok(())
@@ -427,10 +428,8 @@ pub fn run(cmd: BountyCmd) -> Result<(), String> {
                     principal: now.principal.checked_sub(lamports).ok_or("more than the principal")?,
                     ..now.clone()
                 };
-                let (before, nonce, _) = d.account(&key)?;
-                let v = d.ask(&format!("/light/account/{contract}"), None)?;
-                let bytes = unhex("an account", text(&v, "account_hex")?)?;
-                let vk = Account::read(&mut &bytes[..]).as_ref().and_then(Account::as_vk).and_then(|k| narrow(&k.vk)).ok_or("not an account of a key")?;
+                let (k, before) = d.account(&key)?;
+                let (nonce, vk) = (k.nonce, narrow(&k.vk).ok_or("a key")?);
                 let tx = tx_of(&[nonce, 0, 0, 0], &[Crossing::value(above, lamports)], std::iter::once(key));
                 let leg = Claim::Leg { tx, key, commitment: short(&after.commitment()), moves: Moves::lamports(-(lamports as i64)), before, vk, nonce, slot };
                 let signature = by.sign(&wide(&leg.digest(&d.inst).ok_or("a leg")?)).to_bytes();

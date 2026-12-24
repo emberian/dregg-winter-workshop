@@ -4,7 +4,7 @@
 //! The items are those of Lean's `solanaSquaredStepBook` (`PanZk.Zkvm.SolanaSquaredBook.Program`), and
 //! [`Run::item`] is its `Step` relation, field by field: each record is opened against the tree's root
 //! under the siblings given, what a transaction moves comes to nothing, no balance goes below zero, no
-//! transaction is done twice, and a leg is signed by the account's own one-time key (`SigOk`). A proof of
+//! transaction is done twice, and a leg or a change of key is signed by the account's own one-time key (`SigOk`). A proof of
 //! the book and a run here from one root over one tape end in one root.
 //!
 //! A deposit is never in the way: it goes to a key's account ([`DEPOSIT`]), to a Solana account or a new one
@@ -12,8 +12,8 @@
 //! ([`BOUNCE`]); running its message is a claim. So is that it does not run, which nothing here establishes: a vault settled by runs gives every call back on its
 //! quorum's word that it had to, and a vault of entries alone settles on proofs. One that is an account is put at its address with its data ([`ARRIVE`]), or goes back the same way.
 //!
-//! What the book would leave as a claim is refused: writes to Solana accounts, a change of key, an account
-//! with a floor, and a leg without a signature. A finished run therefore needs nobody's word, a quorum's included.
+//! What the book would leave as a claim is refused: writes to Solana accounts, an account
+//! with a floor, and a leg or a change of key without a signature. A finished run therefore needs nobody's word, a quorum's included.
 //!
 //! A run is the bytes of an account ([`RUN_LEN`]) that takes as many transactions as its items need. It
 //! holds the ledger's counters, the transaction under way, the signature being read, and what L1 compares
@@ -31,6 +31,12 @@ pub const ZERO: Dg = [0; 4];
 /// Levels of the ledger's trees (Lean `depth`), and of the tree of one-time keys (`keyDepth`).
 pub const DEPTH: usize = 32;
 pub const KEY_DEPTH: usize = 10;
+/// How many one-time keys a key has (Lean `generation`). An account's nonce says which one signs, by its remainder, and by its quotient of which generation the key is.
+pub const GENERATION: u64 = 1 << KEY_DEPTH;
+/// Of those, the first that sign legs, and the first that sign a change of key (Lean `legKeys`, `changeKeys`): whatever an account signed, a change of key is left to
+/// it, and after that its way out ([`LAST_KEY`]).
+pub const LEG_KEYS: u64 = GENERATION - 2;
+pub const CHANGE_KEYS: u64 = GENERATION - 1;
 /// The chains of a one-time key (Lean `sigChains`): one for each two bits of a digest. A chain is three steps long.
 pub const SIG_CHAINS: usize = 128;
 /// What the base-four digits of a signed message add up to (Lean `sigSum`). One salt in about eight thousand gives this sum, and the
@@ -47,6 +53,7 @@ pub const BEGIN: u8 = 6;
 pub const LEG: u8 = 8;
 pub const EXIT: u8 = 9;
 pub const END: u8 = 10;
+pub const UPGRADE: u8 = 11;
 pub const CREDIT: u8 = 12;
 pub const REFUND: u8 = 13;
 pub const CREATE: u8 = 14;
@@ -143,6 +150,28 @@ pub fn compress(a: &Dg, b: &Dg) -> Dg {
 
 pub fn chain_from(x: Dg, l: &[Dg]) -> Dg {
     l.iter().fold(x, |x, y| compress(&x, y))
+}
+
+/// Where the digest of the one-time key for `nonce` starts: at the number of its generation (Lean `genOf`).
+pub fn start_of(nonce: u64) -> Dg {
+    [0, nonce >> KEY_DEPTH, 0, 0]
+}
+
+/// The place among its key's of the one-time key for `nonce`.
+pub fn place_of(nonce: u64) -> u64 {
+    nonce % GENERATION
+}
+
+/// The first nonce of the generation after that of `nonce`, which an account has after a change of key (Lean `nextFirst`).
+pub fn next_first(nonce: u64) -> Option<u64> {
+    ((nonce >> KEY_DEPTH) + 1).checked_mul(GENERATION)
+}
+
+/// What a one-time key signs of the change of the key `vk` of the account `key` to `next`, in the instance `inst` (Lean `changeOf`). The first digest is that the change is done under.
+pub fn change_of(vk: &Dg, key: &Dg, next: &Dg, nonce: u64, inst: &Dg) -> [Dg; 2] {
+    let u = chain_from(ZERO, &[*key, *next, [3, nonce, 0, 0]]);
+    let claim = chain_from(ZERO, &[*vk, u, [4, 0, 0, 0]]);
+    [u, chain_from(ZERO, &[claim, *inst, [12, 0, 0, 0]])]
 }
 
 /// The value `steps` along a chain from `x` (Lean `walk`).
@@ -247,6 +276,16 @@ fn put(b: &mut Reader<'_>, levels: usize, place: u64, mut v: Dg, mut w: Dg, r: &
     Ok(())
 }
 
+/// `x` is at its place in the tree of the root `r`, under the siblings read next (Lean `memberM`).
+fn member(b: &mut Reader<'_>, x: &Dg, r: &Dg) -> Result<(), Refused> {
+    let (mut v, at) = (*x, place(x));
+    for l in 0..DEPTH {
+        let s = b.dg()?;
+        v = if at >> l & 1 == 1 { compress(&s, &v) } else { compress(&v, &s) };
+    }
+    if v == *r { Ok(()) } else { Err(Refused::Opening) }
+}
+
 fn place(k: &Dg) -> u64 {
     k[0] & 0xFFFF_FFFF
 }
@@ -311,9 +350,9 @@ pub struct Counters {
     pub exits_total: u64,
 }
 
-/// The one-time key of an account that signs where its lamports go when its ledger ends ([`crate::wind_out`]): the last, which no
-/// leg but the account's very last uses.
-pub const LAST_KEY: u64 = (1 << KEY_DEPTH) - 1;
+/// The one-time key of an account that signs where its lamports go when its ledger ends ([`crate::wind_out`]): the last of the key it has then, which the
+/// ledger takes for nothing.
+pub const LAST_KEY: u64 = GENERATION - 1;
 const CONSENT: u64 = 3;
 
 const COUNTER_WORDS: usize = size_of::<Counters>() / 8;
@@ -349,6 +388,12 @@ impl Counters {
         chain_from(ZERO, &[a, self.reg, [self.vault, self.slot, self.bond, 0]])
     }
 
+    /// A signature of `m` with the salt `salt` by the one-time key of `vk` for `nonce` is to be read next.
+    fn sign(&mut self, m: &Dg, salt: u64, vk: Dg, nonce: u64) {
+        (self.sig_m, self.sig_acc, self.sig_vk) = (salted(m, salt), start_of(nonce), vk);
+        (self.sig_nonce, self.sig_left, self.sig_sum) = (nonce, SIG_CHAINS as u64 + 1, 0);
+    }
+
     /// Whether nothing is under way.
     pub fn idle(&self) -> bool {
         self.op == 0 && self.sig_left == 0
@@ -362,10 +407,11 @@ impl Run {
         Run { payer, vault, c, inbox_chain, frontier: [[0; 32]; EXIT_DEPTH + 1] }
     }
 
-    /// Begin to read a signature of `m` with the salt `salt` by the last one-time key of `vk`: [`SHOWN`] and a [`KEY_PATH`], and nothing else.
-    pub fn consent(payer: Digest, vault: Digest, m: Dg, vk: Dg, salt: u64) -> Self {
-        let sig_left = SIG_CHAINS as u64 + 1;
-        let c = Counters { op: CONSENT, tx: m, sig_m: salted(&m, salt), sig_vk: vk, sig_nonce: LAST_KEY, sig_left, ..Counters::default() };
+    /// Begin to read a signature of `m` with the salt `salt` by the last one-time key of `vk`, a key of the generation `generation`: [`SHOWN`] and a [`KEY_PATH`], and
+    /// nothing else. A signature is good for one generation alone, so whoever says another has none.
+    pub fn consent(payer: Digest, vault: Digest, m: Dg, vk: Dg, salt: u64, generation: u64) -> Self {
+        let mut c = Counters { op: CONSENT, tx: m, ..Counters::default() };
+        c.sign(&m, salt, vk, generation << KEY_DEPTH | LAST_KEY);
         Run { payer, vault, c, inbox_chain: [0; 32], frontier: [[0; 32]; EXIT_DEPTH + 1] }
     }
 
@@ -432,6 +478,7 @@ impl Run {
             REGISTER => self.register(b),
             BOUNCE => self.bounce(h, b),
             ARRIVE => self.arrive(h, b),
+            UPGRADE => self.upgrade(b),
             BEGIN => self.begin(b),
             LEG => self.leg(b),
             SHOWN => self.shown(b),
@@ -581,8 +628,7 @@ impl Run {
         let (old, port) = if there { (chain_from(ZERO, &[k, EMPTY_DATA, [1, l, 0, 0], ZERO, ZERO, ZERO]), [1, l, 0, 0]) } else { (ZERO, ZERO) };
         let new = chain_from(ZERO, &[k, vk, [TAG_PLAIN, 0, 0, 0], ZERO, com, port]);
         put(b, DEPTH, place(&k), old, new, &mut self.c.acc)?;
-        let mut reg = self.c.reg;
-        put(b, DEPTH, place(&vk), vk, vk, &mut reg)?;
+        member(b, &vk, &self.c.reg)?;
         self.c.acts += 1;
         Ok(())
     }
@@ -600,6 +646,31 @@ impl Run {
         Ok(())
     }
 
+    /// The record; the key that the account is to have; the siblings of the account, of that key in the registry, and of the change among what is done; the signature's
+    /// salt. The present key's signature of the change follows.
+    #[inline(never)]
+    fn upgrade(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
+        self.between()?;
+        let [k, vk, m, fl, cm, pt] = record(b)?;
+        let next = b.dg()?;
+        if m[0] != TAG_PLAIN || next[0] == 0 {
+            return Err(Refused::Kind);
+        }
+        let n = m[1].checked_add(b.word()?).ok_or(Refused::Amount)?;
+        if place_of(n) >= CHANGE_KEYS {
+            return Err(Refused::Signature);
+        }
+        let nonce = next_first(n).ok_or(Refused::Amount)?;
+        let old = chain_from(ZERO, &[k, vk, m, fl, cm, pt]);
+        put(b, DEPTH, place(&k), old, chain_from(ZERO, &[k, next, [m[0], nonce, m[2], m[3]], fl, cm, pt]), &mut self.c.acc)?;
+        member(b, &next, &self.c.reg)?;
+        let [u, signed] = change_of(&vk, &k, &next, n, &self.c.inst);
+        put(b, DEPTH, place(&u), ZERO, u, &mut self.c.done)?;
+        self.c.sign(&signed, b.word()?, vk, n);
+        self.c.acts += 1;
+        Ok(())
+    }
+
     /// The transaction's digest, its salt, what it owes.
     #[inline(never)]
     fn begin(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
@@ -613,14 +684,19 @@ impl Run {
         Ok(())
     }
 
-    /// The record, the commitment after, `(lamports, asset, amount)`, the siblings, the signature's salt. The signature follows.
+    /// The record, the commitment after, `(lamports, asset, amount)`, how many of the account's nonces it leaves out, the siblings, the signature's salt. The signature follows.
     #[inline(never)]
     fn leg(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.inside()?;
         let [k, vk, m, fl, cm, pt] = record(b)?;
         let com = b.dg()?;
         let (d0, a, d1) = (b.word()?, b.word()?, b.word()?);
-        let nonce = m[1].checked_add(1).ok_or(Refused::Amount)?;
+        // The nonce it is for, and the one after.
+        let n = m[1].checked_add(b.word()?).ok_or(Refused::Amount)?;
+        if place_of(n) >= LEG_KEYS {
+            return Err(Refused::Signature);
+        }
+        let nonce = n.checked_add(1).ok_or(Refused::Amount)?;
         let new = port_add(&pt, d0, a, d1)?;
         self.flow(d0, a, d1)?;
         let head = chain_from(ZERO, &[k, vk]);
@@ -630,8 +706,7 @@ impl Run {
         let c = &mut self.c;
         c.nm = compress(&c.nm, &k);
         c.op = 2;
-        c.sig_m = salted(&chain_from(ZERO, &[c.tx, k, com, [d0, a, d1, 0], cm, vk, c.inst, [1, m[1], c.slot, 0]]), salt);
-        (c.sig_acc, c.sig_vk, c.sig_nonce, c.sig_left, c.sig_sum) = (ZERO, vk, m[1], SIG_CHAINS as u64 + 1, 0);
+        c.sign(&chain_from(ZERO, &[c.tx, k, com, [d0, a, d1, 0], cm, vk, c.inst, [1, n, c.slot, 0]]), salt, vk, n);
         Ok(())
     }
 
@@ -676,7 +751,7 @@ impl Run {
         let c = &mut self.c;
         // The account's nonce says which of the key's one-time keys signs, once. Another message under that key has a digit
         // below this one's somewhere, because their digits add up to the same.
-        if c.sig_nonce >> KEY_DEPTH != 0 || c.sig_sum != SIG_SUM {
+        if c.sig_sum != SIG_SUM {
             return Err(Refused::Signature);
         }
         let mut v = c.sig_acc;

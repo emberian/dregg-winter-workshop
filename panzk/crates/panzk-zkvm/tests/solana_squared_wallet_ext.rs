@@ -82,13 +82,27 @@ fn the_browser_wallets_signatures_are_the_receivers() {
     of_ed25519("order", &order.signed_digest(&inst, &root(2), 3));
 }
 
-/// An account of one-time keys pays out to L1, into a link, and is paid out of one. The link's seed is `[6; 32]`.
+/// The seed of the link `[6; 32]`'s one-time keys in the vault `[8; 32]` (`wallet-wasm/src/keys.rs` `in_vault`).
+fn link_seed() -> [u8; 32] {
+    let mut x = dsig_field::keccak::TurboShake256::new(0x1f);
+    x.absorb(b"solana2-wallet/webauthn-prf/v1");
+    for part in [&b"link/vault"[..], &[8; 32]] {
+        x.absorb(&(part.len() as u16).to_le_bytes());
+        x.absorb(part);
+    }
+    x.absorb(&[6; 32]);
+    let mut out = [0; 32];
+    x.squeeze(&mut out);
+    out
+}
+
+/// An account of one-time keys pays out to L1, into a link, and is paid out of one.
 #[test]
 fn the_browser_wallets_one_time_keys_sign_the_legs_of_the_step_ledger() {
     let v = vectors();
     let root = |b: &[u8]| short(&solana_key(&b.try_into().unwrap()));
     let inst = root(&[10; 32]);
-    let keys = Keys::new([6; 32]);
+    let keys = Keys::new(link_seed());
     let state: Root = [1, 0, 0, 0];
     // Each account is at the address of its key; the first that signed is the wallet's own.
     let [me, link] = [root(&v["update_leave"][1]), keys.vk()].map(|vk| home_of(&vk, None, &state, 0));

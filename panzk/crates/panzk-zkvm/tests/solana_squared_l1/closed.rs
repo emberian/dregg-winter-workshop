@@ -216,9 +216,9 @@ fn a_batch_of_what_keys_say_settles_without_its_claims() {
     // The ledger before either key is changed: what the committee would have the treasury be.
     let unchanged = b.ledger().commitment();
     let agreed = consent_of(b, &treasury, &next).unwrap();
-    b.upgrade(treasury, next).unwrap();
+    b.upgrade(treasury, next, Auth::Claimed).unwrap();
     let consent = consent_of(b, &other, &next).unwrap();
-    b.upgrade(other, next).unwrap();
+    b.upgrade(other, next, Auth::Claimed).unwrap();
     assert!(matches!(b.claims(), [Claim::Evidence { .. }, Claim::Leg { .. }, Claim::Consent { .. }, Claim::Floor { .. }, Claim::Consent { .. }]));
     let shown = [
         Shown::Order(o.orders[0].clone()),

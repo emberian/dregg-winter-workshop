@@ -223,7 +223,7 @@ theorem apply_same {s t : L2State} (h : Same s t) (a : Action P) : SameS (apply 
     · split
       · exact ⟨h.accounts.put _ _, h.registry, h.done, h.vault, h.fees, h.inbox, h.bond, h.slot⟩
       · trivial
-  | upgrade k vk auth p =>
+  | upgrade k vk skip auth p =>
     simp only [apply, h.accounts.get]
     split
     · unfold rekey

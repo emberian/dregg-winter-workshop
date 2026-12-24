@@ -1368,16 +1368,16 @@ impl Common {
         v.headed(self.walk(v.header.epoch)).account(&self.manifest.handoff()?, &v.state.ledger, held, key)
     }
 
-    /// What shows the root of all that is kept, in the account at `key`: null until something is ([`crate::names::untouched`]).
+    /// What shows the root of all that is kept, in the directory's account at `key`: null until something is ([`crate::names::untouched`]).
     fn kept_proof(&self, key: &Root) -> Result<Value, String> {
-        let untouched = self.view().is_some_and(|v| crate::names::untouched(&v.state.ledger, key));
+        let untouched = self.view().is_some_and(|v| crate::names::untouched(&v.state.ledger));
         if untouched { Ok(Value::Null) } else { self.account_proof(key) }
     }
 
     /// The directory of names that the last certified batch left, with what shows its root. The account is null until something is kept.
     fn names(&self, whole: bool) -> Result<Value, String> {
         let s = self.state();
-        let (_, key) = crate::names::current(&s.ledger).ok_or("the directory's accounts are used up")?;
+        let key = crate::names::account();
         let (chain, sent) = s.names.mail();
         let mut v = json!({
             "account": self.kept_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "root_hex": hex::encode(s.names.dir.directory_root().to_bytes()),
@@ -1409,7 +1409,7 @@ impl Common {
     /// The studio's pieces after the last certified batch, with what shows their root ([`Self::names`]).
     fn studio(&self, whole: bool) -> Result<Value, String> {
         let s = self.state();
-        let (_, key) = crate::names::current(&s.ledger).ok_or("the directory's accounts are used up")?;
+        let key = crate::names::account();
         let at = s.studio.state();
         let mut v = json!({
             "account": self.kept_proof(&key)?, "key_hex": hex::encode(&wide(&key)[..32]), "names_hex": hex::encode(s.names.digest()),

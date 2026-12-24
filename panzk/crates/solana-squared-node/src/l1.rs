@@ -653,7 +653,10 @@ fn tipped_tx(instructions: &[Instruction], by: &[&Keypair], units: u32, tip: u64
 fn item_hashes(item: &[u8]) -> usize {
     match item.first() {
         Some(&ledger_run::DEPOSIT) => 71,
-        Some(&(ledger_run::CREDIT | ledger_run::REFUND | ledger_run::CREATE)) => 76,
+        Some(&(ledger_run::CREDIT | ledger_run::REFUND)) => 76,
+        // The place of the account, twice, and that of its key; and for a change the change's place, twice, and the signed digests.
+        Some(&ledger_run::CREATE) => 108,
+        Some(&ledger_run::UPGRADE) => 182,
         Some(&(ledger_run::REGISTER | ledger_run::END)) => 64,
         Some(&(ledger_run::BEGIN | ledger_run::EXIT)) => 4,
         Some(&ledger_run::LEG) => 84,
@@ -1695,8 +1698,11 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         // The holder of an account below signs for the ledger it is in.
         let name = crossing::name_along(&self.vault_address, way);
         let message = wind_out::consent(&name, account_key, &recipient);
-        let signature = keys.sign(ledger_run::LAST_KEY, &message).ok_or("the account's one-time keys have no last one")?;
-        let data = [&[vault::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &le(account_key), &le(&keys.vk()), &recipient, &signature.salt.to_le_bytes(), way.as_flattened()].concat();
+        let signature = keys.sign_last(&message);
+        let data = [
+            &[vault::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &le(account_key), &le(&keys.vk()), &recipient, &signature.salt.to_le_bytes(), &keys.generation().to_le_bytes(),
+            way.as_flattened(),
+        ].concat();
         self.send(&[self.ix(vec![signer(payer), ro(self.vault()), rw(run), ro(SYSTEM)], data)], &[payer], CALL_UNITS)?;
         for some in signature.shown.chunks(CONSENT_SHOWN) {
             self.add_items(run, &[&[ledger_run::SHOWN, some.len() as u8][..], &le(some.as_flattened())].concat())?;

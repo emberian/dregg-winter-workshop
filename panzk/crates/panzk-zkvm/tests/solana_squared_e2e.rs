@@ -293,7 +293,7 @@ fn lamports(delta: i64) -> Vec<Delta> {
 fn signed_leg(p: &Proposer<'_>, m: &[u8], holder: &SigningKey, after: Digest, deltas: Vec<Delta>) -> Leg<Proof> {
     let st = p.leg_statement(m, solana_key(&foreign()), after, deltas.clone()).unwrap();
     let proof = Proof::Signed { desc: VkDesc::Signer(addr(holder)), signature: holder.sign(&st.digest()).to_bytes() };
-    Leg { key: solana_key(&foreign()), commitment: after, deltas, proof }
+    Leg { skip: 0, key: solana_key(&foreign()), commitment: after, deltas, proof }
 }
 
 fn balance(n: &Node, k: &Address) -> u64 {
@@ -899,13 +899,13 @@ fn deposit_batch_settle_withdraw() {
     // pays some out on a proof of the new one.
     let program_leg = |p: &Proposer<'_>, m: &[u8], by: &Admission, before: u64, delta: i64| {
         let st = p.leg_statement(m, cell, cell_commitment(before - DEBIT), lamports(delta)).unwrap();
-        vec![Leg { key: cell, commitment: st.after, deltas: lamports(delta), proof: by.leg(&holder, &st, before) }]
+        vec![Leg { skip: 0, key: cell, commitment: st.after, deltas: lamports(delta), proof: by.leg(&holder, &st, before) }]
     };
     send_with(&mut p, &u.alice, &[transfer(alice, true, cell_at, 40_000)], |p, m| program_leg(p, m, unrolled, 1_000, 40_000)).unwrap();
     let tx = handover_tx(&parent, &cell, 1, &keys[1]);
     let consent = holder.sign(&tx).to_bytes();
     let auth = Proof::Signed { desc: unrolled.desc(&holder), signature: consent };
-    p.act(Action::Upgrade { key: cell, vk: keys[1], auth, admission: Some(folded.proof(&holder)) }).unwrap();
+    p.act(Action::Upgrade { skip: 0, key: cell, vk: keys[1], auth, admission: Some(folded.proof(&holder)) }).unwrap();
     send_with(&mut p, &u.alice, &[transfer(cell_at, false, bob, 15_000)], |p, m| program_leg(p, m, folded, 808, -15_000)).unwrap();
     // (d) A child's batch: it takes a deposit in, and one of its accounts pays bob in the parent.
     let asked = [into_child(alice, 500_000, carol), transfer(CHILD, false, bob, 120_000)];
@@ -917,7 +917,7 @@ fn deposit_batch_settle_withdraw() {
     let after = c.state.commitment();
     send_with(&mut p, &u.alice, &asked, |_, m| {
         let proof = Proof::Instance(Box::new(InstanceProof { chain: code, message: m.to_vec(), batch }));
-        vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(380_000), proof }]
+        vec![Leg { skip: 0, key: solana_key(&CHILD), commitment: after, deltas: lamports(380_000), proof }]
     })
     .unwrap();
     // To L1.
@@ -1156,7 +1156,7 @@ fn an_upgrade_keeps_the_floor() {
         let tx = handover_tx(&chain, &cell, 0, &next);
         let signature = by.sign(&tx).to_bytes();
         let auth = Proof::Signed { desc: unrolled.desc(&owner), signature };
-        Action::Upgrade { key: cell, vk: next, auth, admission }
+        Action::Upgrade { skip: 0, key: cell, vk: next, auth, admission }
     };
     let bare = |desc: &VkDesc| Some(Proof::Floor { desc: desc.clone(), admission: None });
     assert_eq!(refused(p.act(upgrade(&plain_key, &owner, bare(&plain_key)))), Refused::Floor);
@@ -1437,7 +1437,7 @@ fn with_step_child(c: &Child) -> (World, Node) {
 
 fn step_leg(c: &Child, m: &[u8], batch: BatchZk, after: Digest, delta: i64) -> Vec<Leg<Proof>> {
     let proof = Proof::Step(Box::new(StepProof { chain: c.chain.code(&World::default()).unwrap(), message: m.to_vec(), called: vec![], batch, claims: Default::default() }));
-    vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(delta), proof }]
+    vec![Leg { skip: 0, key: solana_key(&CHILD), commitment: after, deltas: lamports(delta), proof }]
 }
 
 /// A child's batch of many transactions settles in its parent as one proof: the parent holds none of its
@@ -1693,7 +1693,7 @@ fn a_child_settles_with_what_it_claims() {
     c.b.transaction(&Transaction { salt: [5; 4], legs, ..Transaction::default() }).unwrap();
     // The cell gets the other circuit of its floor's program, as its owner agrees.
     let next = short(&one_row.desc(&u.carol));
-    c.b.upgrade(root_of(&cell_at), next).unwrap();
+    c.b.upgrade(root_of(&cell_at), next, Auth::Claimed).unwrap();
     let agreed = claims::consent_digest(&of.instance(), &root_of(&cell_at), &next, 1);
     c.proofs.push(Proof::Signed { desc: naive.desc(&u.carol), signature: u.carol.sign(&agreed).to_bytes() });
     c.proofs.push(one_row.proof(&u.carol));
@@ -1761,7 +1761,7 @@ fn a_child_settles_with_what_it_claims() {
     asked.extend([give_back(alice, 70_000, 3), transfer(CHILD, false, carol, 30_000)]);
     let leg = |z: &BatchZk, b: &ClaimBundle, m: &[u8]| {
         let proof = StepProof { chain: code, message: m.to_vec(), called: vec![], batch: z.clone(), claims: b.clone() };
-        vec![Leg { key: solana_key(&CHILD), commitment: after, deltas: lamports(140_000), proof: Proof::Step(Box::new(proof)) }]
+        vec![Leg { skip: 0, key: solana_key(&CHILD), commitment: after, deltas: lamports(140_000), proof: Proof::Step(Box::new(proof)) }]
     };
     let mut run = |z: &BatchZk, b: &ClaimBundle| send_with(&mut p, &u.alice, &asked, |_, m| leg(z, b, m));
     // A claim left out with its proof: the batch's proof names them all.
@@ -3052,6 +3052,7 @@ impl L1 {
                 spent.add(self.send_in(&[self.ix(accounts, [&[l1::CLAIMS_ADMITTED][..], data].concat())], false, CRANK_LIMIT))?;
             }
             Show::Notes { .. } => return Err("a leg of private notes, whose proofs the slab verifier's program checks: the node's tests show those".into()),
+            Show::Child(_) => return Err("a child ledger's leg, whose proof the slab verifier's program checks".into()),
             Show::Child(_) => return Err("a leg of a child ledger's account, which is shown by its own proof and claims: the node's tests of ledgers show those".into()),
             Show::Stuck(p) => {
                 for (at, bytes) in [(0, &p.message), (claimed::data_at(s.stack, s.heap), &p.accounts)] {
@@ -3182,7 +3183,7 @@ fn claiming(vault: &Address, stolen: bool) -> Claimed {
     let legs = (0..2).map(|i| StepLeg { key: root_of(&[holder_at, cell_at][i]), commitment: com[i], moves: moves[i], auth: Auth::Claimed }).collect();
     c.b.transaction(&Transaction { salt: [5; 4], legs, ..Transaction::default() }).unwrap();
     let next = short(&one_row.desc(&u.carol));
-    c.b.upgrade(root_of(&cell_at), next).unwrap();
+    c.b.upgrade(root_of(&cell_at), next, Auth::Claimed).unwrap();
     let agreed = claims::consent_digest(&of.instance(), &root_of(&cell_at), &next, 1);
     c.proofs.push(Proof::Signed { desc: naive.desc(&u.carol), signature: u.carol.sign(&agreed).to_bytes() });
     c.proofs.push(one_row.proof(&u.carol));
@@ -3378,8 +3379,8 @@ impl L1 {
         let run = self.run_address(salt);
         let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(run), ro(Pubkey::default())];
         let vk = keys.vk();
-        let s = keys.sign(dsig_solana_wire::ledger_run::LAST_KEY, &wind_out::consent(&self.vault.to_bytes(), key, &to)).unwrap();
-        let data = [&[l1::ESCAPE_CONSENT][..], &salt.to_le_bytes(), claimed::bytes(key), claimed::bytes(&vk), &to, &s.salt.to_le_bytes()].concat();
+        let s = keys.sign_last(&wind_out::consent(&self.vault.to_bytes(), key, &to));
+        let data = [&[l1::ESCAPE_CONSENT][..], &salt.to_le_bytes(), claimed::bytes(key), claimed::bytes(&vk), &to, &s.salt.to_le_bytes(), &keys.generation().to_le_bytes()].concat();
         if let r @ Err(_) = self.send(&[self.ix(accounts, data)], false) {
             return Err(error_of(r));
         }

@@ -49,22 +49,15 @@ pub struct Keys {
     pq: ExpandedSigningKey<MlDsa65>,
     pq_public: Vec<u8>,
     notes: NoteKeys,
-    /// The seed of [`Keys::one_time`]'s, whose tree takes a moment to make.
-    once: Once,
+    /// What [`Keys::one_time`]'s seeds are made of, one for each vault. A tree takes a moment to make.
+    once: Zeroizing<[u8; 32]>,
     /// What the wallet's credentials are sealed under where they are stored.
     store: Zeroizing<[u8; 32]>,
-    one_time: RefCell<Option<(Option<[u8; 32]>, Rc<step::Keys>)>>,
+    one_time: RefCell<Option<([u8; 32], Rc<step::Keys>)>>,
+    /// The keys that the wallet's account has now, when it has gone on from those.
+    later: RefCell<Option<([u8; 32], Rc<step::Keys>)>>,
     /// Of a wallet that a passkey opens.
     custody: Option<Box<FaceIdPrfCustody>>,
-}
-
-/// What the one-time keys are made of.
-enum Once {
-    /// The same in every vault.
-    Seed(Zeroizing<[u8; 32]>),
-    /// Others in each vault, by its address. A passkey opens the same wallet wherever it is, also where nobody has kept count of what the keys signed; and a new
-    /// vault begins at the first key again, which would then sign for both.
-    PerVault(Zeroizing<[u8; 32]>),
 }
 
 /// The number that a passkey's salt has. Another one is another wallet.
@@ -91,6 +84,14 @@ fn derive_prf(label: &str, rest: &[u8], secret: &[u8; 32]) -> Zeroizing<[u8; 32]
     out
 }
 
+/// The seed of one-time keys that sign in `vault` alone, of a secret that opens accounts in many.
+pub fn in_vault(label: &str, vault: &[u8; 32], secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(step::seed_in(label, vault, secret))
+}
+
+/// Why there are no one-time keys without a network.
+pub const NO_VAULT: &str = "No network is pinned, and one-time keys are made for one.";
+
 fn derive(label: &str, seed: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let mut wide: [u8; 64] = Sha512::new().chain_update(b"solana2-wallet/v1/").chain_update(label).chain_update(seed).finalize().into();
     let out = Zeroizing::new(*wide.first_chunk().expect("32 bytes"));
@@ -105,7 +106,7 @@ fn answer<const N: usize>(fields: [(&str, Value); N]) -> Value {
 impl Keys {
     pub fn new(seed: &[u8; 32]) -> Self {
         let notes = NoteKeys::new(&derive("drgpool5-spend", seed), &derive("drgpool5-view", seed));
-        Self::of(|label| derive(label, seed), Once::Seed, notes, None)
+        Self::of(|label| derive(label, seed), notes, None)
     }
 
     /// The wallet of a passkey: `prf` is what the authenticator answers to [`prf_salt`], and `credential` the passkey's id.
@@ -118,10 +119,10 @@ impl Keys {
         }
         let custody = FaceIdPrfCustody::from_prf_secret(*prf).map_err(|_| "The passkey answered nothing.")?;
         let notes = NoteKeys::new(custody.sk_spend(), custody.nk_view());
-        Ok(Self::of(|label| derive_prf(label, credential, prf), Once::PerVault, notes, Some(Box::new(custody))))
+        Ok(Self::of(|label| derive_prf(label, credential, prf), notes, Some(Box::new(custody))))
     }
 
-    fn of(derive: impl Fn(&str) -> Zeroizing<[u8; 32]>, once: fn(Zeroizing<[u8; 32]>) -> Once, notes: NoteKeys, custody: Option<Box<FaceIdPrfCustody>>) -> Self {
+    fn of(derive: impl Fn(&str) -> Zeroizing<[u8; 32]>, notes: NoteKeys, custody: Option<Box<FaceIdPrfCustody>>) -> Self {
         let mut xi = Seed::from(*derive("ml-dsa-65"));
         let pq = ExpandedSigningKey::<MlDsa65>::from_seed(&xi);
         xi.as_mut_slice().zeroize();
@@ -130,9 +131,10 @@ impl Keys {
             pq_public: pq.verifying_key().encode().as_slice().to_vec(),
             pq,
             notes,
-            once: once(derive("one-time")),
+            once: derive("one-time"),
             store: derive("credentials"),
             one_time: RefCell::new(None),
+            later: RefCell::new(None),
             custody,
         }
     }
@@ -147,21 +149,16 @@ impl Keys {
         }
     }
 
-    /// The keys of the wallet's account in the ledger of `vault`, where its proof checks the signatures ([`crate::update`]).
+    /// The first keys of the wallet's account in the ledger of `vault`, where its proof checks the signatures ([`crate::update`]): its address is of these, whichever it has now.
+    /// In each vault they are others, whatever the wallet is made of: an account begins at the first key, and a key that signed in two vaults would have signed two messages.
     pub fn one_time(&self, vault: Option<&[u8; 32]>) -> Result<Rc<step::Keys>, String> {
-        let (of, seed) = match &self.once {
-            Once::Seed(s) => (None, s.clone()),
-            Once::PerVault(s) => {
-                let v = vault.ok_or("No network is pinned, and the keys of this wallet are made for one.")?;
-                (Some(*v), derive_prf("one-time/vault", v, s))
-            }
-        };
+        let v = vault.ok_or(NO_VAULT)?;
         let mut made = self.one_time.borrow_mut();
-        if let Some((_, k)) = made.as_ref().filter(|m| m.0 == of) {
+        if let Some((_, k)) = made.as_ref().filter(|m| m.0 == *v) {
             return Ok(k.clone());
         }
-        let keys = Rc::new(step::Keys::new(*seed));
-        *made = Some((of, keys.clone()));
+        let keys = Rc::new(step::Keys::new(*in_vault("one-time", v, &self.once)));
+        *made = Some((*v, keys.clone()));
         Ok(keys)
     }
 
@@ -178,6 +175,16 @@ impl Keys {
     pub fn discover(&self, envelope: &[u8]) -> Result<Option<Bytes>, String> {
         let e = NoteDiscoveryEnvelope::decode(envelope).map_err(|_| "Not a sealed note.")?;
         Ok(self.custody()?.open_note_discovery(&e).ok().map(|b| Bytes(b.to_vec())))
+    }
+
+    /// The keys that the wallet's account has when it is under `vk` with this nonce; `None` when that is no key of this wallet's.
+    pub fn one_time_now(&self, vault: &[u8; 32], vk: &step::Root, nonce: u64) -> Option<Rc<step::Keys>> {
+        if let Some((_, k)) = self.later.borrow().as_ref().filter(|(v, k)| v == vault && k.vk() == *vk) {
+            return Some(k.clone());
+        }
+        let k = Rc::new(step::Keys::held(*in_vault("one-time", vault, &self.once), vk, nonce)?);
+        *self.later.borrow_mut() = Some((*vault, k.clone()));
+        Some(k)
     }
 
     /// The key that the wallet's credentials are sealed under at rest. It opens nothing else.
@@ -231,7 +238,7 @@ impl Keys {
             ])),
             Signs::Several(l) => Ok(answer([("signatures", l.iter().map(|d| Hex(self.ed.sign(d).to_bytes())).collect::<Vec<_>>().write())])),
             Signs::Sealed(b, _) => Ok(b.seal(pins, &account, &|m| self.ed.sign(m).to_bytes(), &self.notes.secret(b"sealed-order", &[random, shown]))?.write()),
-            Signs::Update(u) => Ok(u.sign(pins, &*self.one_time(pins.vault.as_ref().map(|v| &v.0))?, &self.notes)?.write()),
+            Signs::Update(u) => Ok(u.sign(pins, self, random, &self.notes)?.write()),
             Signs::Name(name, _) => {
                 crate::leave_job(Zeroizing::new(name.job(pins, self, random)?.to_bytes()));
                 Ok(answer([("name", Value::Text(name.name.clone()))]))

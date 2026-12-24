@@ -75,6 +75,10 @@ record! {
 }
 
 impl Account {
+    pub fn at(&self) -> [u8; 32] {
+        self.address.0
+    }
+
     pub fn verify(&self, anchor: &[u8; light::ANCHOR_BYTES], package: &[u8], me: Option<&Address>, one_time: Option<&[u8; 32]>) -> Result<Shown, String> {
         let h = light::verify(anchor, package)?;
         let mut r = Reader(self.opening.0.get(1..).ok_or("Not an account's opening.")?);

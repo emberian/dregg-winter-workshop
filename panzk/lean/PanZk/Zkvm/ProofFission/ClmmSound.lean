@@ -218,7 +218,7 @@ theorem clmm_orders_settle_as_transactions {P : Type} (nb : ¬ Broken H Q) {t po
     (c : Contends (clmmSpec (commitOf H) asset other (termsOf t) ht) cfg be hot vk s nonce
       (((clmm (termsOf t) ht).rows p (ks.map orderOf)).zip sides))
     (backed : solvent s.vault = true) (same : legs.map effect = (sides.flatMap (·.cold)).map effect)
-    (accepted : SolanaSquared.apply cfg be s (.exec ⟨tx, [], .builtin proof, legs ++ [⟨hot, wide post, legMoves asset d0 d1, proof⟩], [],
+    (accepted : SolanaSquared.apply cfg be s (.exec ⟨tx, [], .builtin proof, legs ++ [⟨hot, wide post, legMoves asset d0 d1, proof, 0⟩], [],
       (sides.map (·.fee)).sum⟩) = some u) :
     ∃ q : ClmmPool, (clmm (termsOf t) ht).runs p (ks.map orderOf) = (q, ks.map fun k => (orderOf k, paidOf k)) ∧
       u.accounts = put hot (hotAccount (clmmSpec (commitOf H) asset other (termsOf t) ht) vk floor q (nonce + 1)) l ∧

@@ -271,9 +271,9 @@ fn keyed(k: &Holders, from: &Ledger) -> (Batch, Vec<Shown>, Said) {
     b.transaction(&Transaction { salt, legs, fee: 5, ..Transaction::default() }).unwrap();
     let next = k.next.vk();
     let agreed = consent_of(&b, &SEVERAL, &next).unwrap();
-    b.upgrade(SEVERAL, next).unwrap();
+    b.upgrade(SEVERAL, next, Auth::Claimed).unwrap();
     let signed = consent_of(&b, &ONE, &next).unwrap();
-    b.upgrade(ONE, next).unwrap();
+    b.upgrade(ONE, next, Auth::Claimed).unwrap();
     let shown = vec![
         several(k, &leg, 0, [true, false, true]),
         several(k, &agreed, 1, [false, true, true]),
@@ -410,7 +410,7 @@ fn a_member_does_not_sign_for_all() {
     let s = rogue.sign(5, &m).unwrap();
     let climb = |v: Root, n: u64, sibs: &[Root]| sibs.iter().enumerate().fold(v, |v, (l, s)| if n >> l & 1 == 1 { h(*s, v) } else { h(v, *s) });
     // The half of the rogue's tree that its key number 5 is in.
-    let half = climb(s.one_time_key(&m), 5, &s.path[..KEY_DEPTH - 1]);
+    let half = climb(s.one_time_key(5, &m), 5, &s.path[..KEY_DEPTH - 1]);
     let members = [honest.vk(), half];
     // The chain alone is a tree: what comes before the last member on the left, the half on the right.
     let before = chain_from([13, 2, 0, 0], &members[..1]);

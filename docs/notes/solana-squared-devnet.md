@@ -19,7 +19,7 @@ account, so the first of either would have been the last thing the vault saw. `o
 sequencer stops a batch where its proof is full.
 
 **Keys.** A vault that checks proofs takes accounts of one-time keys, whose signatures the proof checks. An Ed25519 signature is a claim beside the
-proof, and the network refuses it there.
+proof, and the network refuses it there. A one-time key signs one message. What missed its batch is signed again with the next one, and the account changes its key before they end (`SOLANA_SQUARED.md`, section 3).
 
 ## Make one
 

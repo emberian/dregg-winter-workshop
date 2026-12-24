@@ -93,10 +93,10 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       obtain ⟨it, l', e, h'⟩ := write_refines nb bc h first kind gone ok lamports out in_ old new put hw ha hn minted he
       refine .skip (go s salt _ _ _ _ h' nd) rfl ?_
       simp [List.filterMap_append, e]
-    | leg _ k vk m fl cm pt cm' pt' acc' d0 a d1 fn' fa' fv' signed opened tag room moved lamports flow old new put hl hn he sig =>
+    | leg _ k vk m fl cm pt cm' pt' acc' d0 a d1 fn' fa' fv' signed opened n later tag room moved lamports flow old new put hl hn he sig =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ => absurd idle opened, fun s salt items gs l₁ l h nd => ?_⟩
-      obtain ⟨it, g, l', e, h'⟩ := leg_refines nb h sigs tag room moved lamports flow old new put hl hn he sig
+      obtain ⟨it, g, l', e, h'⟩ := leg_refines nb h sigs later tag room moved lamports flow old new put hl hn he sig
         hx
       refine .skip (go s salt _ _ _ _ h' nd) rfl ?_
       simp [List.filterMap_append, e]
@@ -111,10 +111,10 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       obtain ⟨e, t, ex, _, ap, h'⟩ := finish_refines nb bc h amount some_ native other fees named put he hx
       exact .after ap (by rw [ex]; exact (List.append_nil _).symm) rfl
         (go t rfl h' (by rw [h'.inbox, show c.inbox.toNat = s.inbox from h.base.inbox.symm]; exact nd))
-    | upgrade _ k vk m fl cm pt vk' acc' done' r' idle tag room some_ known old new put hu hc hf putDone =>
+    | upgrade _ k vk m fl cm pt vk' acc' done' r' signed idle n later tag room some_ known old new put hu hc hf putDone sig =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
-      obtain ⟨a, t, ex, ap, h'⟩ := upgrade_refines nb bc h tag room some_ known old new put hu hc hf putDone hx
+      obtain ⟨a, t, ex, ap, h'⟩ := upgrade_refines nb bc h sigs later tag room some_ known old new put hu hc hf putDone sig hx
       exact .after ap (by rw [ex]; rfl) rfl (go t idle h' (by rw [h'.inbox, ← h.inbox]; exact nd))
     | credit _ k x m acc' data there n idle room amount kind fresh total held_ old new put =>
       obtain ⟨go, _⟩ := ih rfl hy
@@ -214,6 +214,8 @@ theorem book_noLook : solanaSquaredStepBook.srcs.all (fun s => s.ops.all PanZk.Z
 theorem solanaSquaredStepBook_anchors_ok : checkBookAnchors solanaSquaredStepBook 0 = true := by
   apply PanZk.Zkvm.SemBookLookFree.checkBookAnchors_of_noLook <;> decide +kernel
 
+-- As in `upgrade_region`.
+attribute [local irreducible] upgradeProg in
 /-- Every region of the book meets its contract. -/
 theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q sponge) :
     ∀ src ∈ solanaSquaredStepBook.srcs, RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) src := by
@@ -645,7 +647,7 @@ end Recursion
 /-! ## The hypotheses are met
 
 A configuration and verifiers the theorems apply to: `names` reads a transaction's accounts off the blocks that were hashed,
-and a leg is accepted on a signature `SigOk`. -/
+and a leg and a change of key are accepted on a signature `SigOk`. -/
 
 open Classical in
 /-- The accounts named by a digest made of blocks in `Q`. -/
@@ -692,19 +694,23 @@ theorem bookCfg_ok (nb : ¬ Broken H Q) (ds : List Deposit) : BookCfg H Q (bookC
   rw [nar_wide, nar_wide, w64_of]
 
 open Classical in
-/-- Verifiers that accept a leg on a one-time signature of its statement, and nothing else. -/
+/-- Verifiers that accept a leg and a change of key on a one-time signature of its statement, and nothing else. -/
 noncomputable def sigBackend (H : Comp) (Q : Asked) (inst : Dg) : Backend (Sig × List Dg) where
   builtin _ _ := false
   bytecode _ _ := false
   leg vk st p := decide (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧
-    st = legSt tx key com d0 a d1 before nonce slot ∧ SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) p.1 p.2)
-  handover _ _ _ _ _ _ := false
+    st = legSt tx key com d0 a d1 before nonce slot ∧ nonce.toNat % 2 ^ keyDepth < legKeys ∧ SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) p.1 p.2)
+  handover vk u key n next p := decide (∃ (v k x : Dg) (m : Word), vk = wide v ∧ key = wide k ∧ next = wide x ∧ n = m.toNat ∧
+    u = wide (chain H (handoverOf k x m)) ∧ m.toNat % 2 ^ keyDepth < changeKeys ∧ SigOk H Q v m.toNat (chain H (changeOf H v k x m inst)) p.1 p.2)
   floor _ _ _ := false
 
-theorem sigBackend_ok (inst : Dg) : TakesSigs H Q (sigBackend H Q inst) inst :=
-  fun tx key com d0 a d1 before vk nonce slot ps path h => ⟨(ps, path), by
+theorem sigBackend_ok (inst : Dg) : TakesSigs H Q (sigBackend H Q inst) inst where
+  leg tx key com d0 a d1 before vk nonce slot ps path few h := ⟨(ps, path), by
     classical
-    exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, h⟩⟩
+    exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, few, h⟩⟩
+  change vk key next n ps path few _ h := ⟨(ps, path), by
+    classical
+    exact decide_eq_true ⟨vk, key, next, n, rfl, rfl, rfl, rfl, rfl, few, h⟩⟩
 
 /-! ## What the book refuses
 

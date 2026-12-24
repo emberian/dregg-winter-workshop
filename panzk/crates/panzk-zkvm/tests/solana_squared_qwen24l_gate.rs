@@ -591,7 +591,7 @@ fn a_kernel_ledger_pays_by_its_message() {
         let st = p.leg_statement(&message, solana_key(&gate_at()), after.commitment(), deltas.clone()).unwrap();
         let approval = approve(&key, &m, &st.digest());
         let leg = GateLeg { key: key.clone(), before: gate.clone(), action: m, approval, opening: Opening::Message(message.clone()) };
-        let leg = Leg { key: solana_key(&gate_at()), commitment: after.commitment(), deltas, proof: Proof::QwenGate(Box::new(leg)) };
+        let leg = Leg { skip: 0, key: solana_key(&gate_at()), commitment: after.commitment(), deltas, proof: Proof::QwenGate(Box::new(leg)) };
         let signature = user.sign(&message).to_bytes();
         p.transaction(message, vec![signature], vec![leg], [9; 32]).map(|()| after)
     };

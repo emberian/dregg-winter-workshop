@@ -192,7 +192,7 @@ impl Desk {
                 let sent = letters.parse::<u64>().map_err(|_| lies)?;
                 let names = ledger::names(&r, &bytes("the letters' chain", &letters_chain)?, sent);
                 let of = ledger::state(&names, &bytes("the studio's commitment", &studio)?, &bytes("the doors' digest", &doors)?);
-                if !ledger::ACCOUNTS.contains(&bytes("the account", &account)?) || bytes::<32>("the state", &state)? != of {
+                if bytes::<32>("the account", &account)? != ledger::ACCOUNT || bytes::<32>("the state", &state)? != of {
                     return Err(lies.into());
                 }
                 // A header that was certified long ago is certified still.

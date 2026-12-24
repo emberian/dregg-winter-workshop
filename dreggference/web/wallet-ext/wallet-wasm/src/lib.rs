@@ -179,8 +179,8 @@ choice! {
         ClaimHoldings { of: claims::Claims, pins: intent::Pins },
         /// Check that a batch of a hall was cleared as a node says.
         VerifyClearing { of: market::Cleared },
-        /// The account that the seed of a payment link opens.
-        Link { seed: Hex<32> },
+        /// The account that the seed of a payment link opens in the ledger of `vault`.
+        Link { vault: Hex<32>, seed: Hex<32> },
         /// What an anchor says, for the user to compare.
         Anchor { anchor: Hex<{ light::ANCHOR_BYTES }> },
         /// Whether guardians' releases satisfy a recovery formula.
@@ -241,7 +241,16 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Authorize { request, pins, shown, random } => with_keys(|k| k.authorize(&request, &pins, &shown.0, &random.0)),
         Call::VerifyLight { anchor } => out(light::verify(&anchor.0, blob)?),
         Call::Anchor { anchor } => out(light::anchor(&anchor.0)?),
-        Call::VerifyAccount { anchor, account, me, one_time } =>             out(account.verify(&anchor.0, blob, asker(me).ok().as_ref(), one_time.as_ref().map(|k| &k.0))?),
+        Call::VerifyAccount { anchor, account, me, one_time } => {
+            let mut shown = account.verify(&anchor.0, blob, asker(me).ok().as_ref(), one_time.as_ref().map(|k| &k.0))?;
+            // The account at the address of the wallet's first key has another by now, which is the wallet's if its seed makes it.
+            if let (false, Some(first), Some(nonce), Some(under)) = (shown.mine, one_time, shown.nonce, shown.under) {
+                let vault = light::anchor(&anchor.0)?.instance.0;
+                let ours = account.at() == engine::step::account_at(&engine::step::short(&first.0));
+                shown.mine = ours && with_keys(|k| Ok(k.one_time_now(&vault, &engine::step::short(&under.0), nonce.0).is_some())).unwrap_or(false);
+            }
+            out(shown)
+        }
         Call::VerifyBatch { anchor, light } => {
             let (package, data) = blob.split_at_checked(light).ok_or("Not a header with its evidence.")?;
             out(light::verify_published(&anchor.0, package, data)?)
@@ -261,7 +270,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::ClaimsKey { of } => out(Hex::<32>(of.key()?[..32].try_into().expect("32 bytes"))),
         Call::ClaimHoldings { of, pins } => with_keys(|k| out(of.holdings(&pins, k.notes())?)),
         Call::VerifyClearing { of } => out(of.check()?),
-        Call::Link { seed } => out(update::link(&seed.0)),
+        Call::Link { vault, seed } => out(update::link(&vault.0, &seed.0)),
         Call::Recovery(r) => out(r.check()?),
         Call::Address { nonce } => with_keys(|k| out(k.notes().address(nonce.0))),
         Call::Scan { records, scope } => with_keys(|k| out(k.notes().scan(&records, &scope.0))),

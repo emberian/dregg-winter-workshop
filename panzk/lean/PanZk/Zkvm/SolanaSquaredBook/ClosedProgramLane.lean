@@ -39,10 +39,10 @@ theorem sigM_bwp (hs : IsComp H Q sponge) {e : PEnv} (he : e.Ok V n) (k : Nat) {
   refine SemBWP.step (hintM_bwp (he.mono (by omega)) (k + 1)) ?_
   intro y _ _ _ ⟨_, _, _⟩
   (try dsimp only)
-  refine SemBWP.step (signedM_bwp hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) he.vz) ?_
+  refine SemBWP.step (signedM_bwp (closed_low (k := 1) (by decide) (by decide)) (closed_low (k := 2) (by decide) (by decide)) hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) he.vz (by decide)) ?_
   intro _ _ _ _ ⟨_, says⟩
   refine .pure fun _ _ _ => ⟨by omega, ⟨Nat.lt_of_lt_of_le he.one (by omega), Nat.lt_of_lt_of_le he.zero (by omega), Nat.lt_of_lt_of_le he.zero (by omega),
-    Nat.lt_of_lt_of_le he.zero (by omega)⟩, fun t => ⟨?_, says t⟩⟩
+    Nat.lt_of_lt_of_le he.zero (by omega)⟩, fun t => ⟨?_, (says t).2⟩⟩
   have v : (e.word e.one).v V = ⟨1#64, 0#64, 0#64, 0#64⟩ := by simp only [PEnv.word, DW.v, he.vo, he.vz]
   rw [v, nat_word]
   rfl

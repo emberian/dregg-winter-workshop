@@ -1094,7 +1094,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
     let mut b = Batch::new(n.inst, &pre.ledger);
     b.tick();
     b.register(vk_of(&next)).unwrap();
-    b.upgrade(key, vk_of(&next)).unwrap();
+    b.upgrade(key, vk_of(&next), Auth::Claimed).unwrap();
     let shown = Some((c.v2.statement.clone(), c.v2.cert.clone()));
     let (bad, after) = settled(b, vec![Proof::Signed { desc: t.desc(), signature: consent }, Proof::Floor { desc: next.clone(), admission: shown }], &honest.place);
     assert_eq!(after.get(&key).and_then(Account::as_vk).unwrap().vk, wide(&vk_of(&next)), "its own proof is good: only the claim is false");

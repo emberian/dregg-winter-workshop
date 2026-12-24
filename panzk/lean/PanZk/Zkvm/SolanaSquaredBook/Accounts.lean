@@ -30,6 +30,17 @@ theorem succ_word {x : Word} (h : x + 1#64 ≠ 0#64) : (x + 1#64).toNat = x.toNa
   have := x.isLt
   simp only [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
 
+/-- The first nonce of the next generation, where there is one. -/
+theorem nextFirst_toNat {x : Word} (h : nextFirst x ≠ 0#64) : (nextFirst x).toNat = firstOfNext x.toNat := by
+  have hx := x.isLt
+  have e : (nextFirst x).toNat = (x.toNat / 1024 + 1) * 1024 % 2 ^ 64 := by
+    rw [nextFirst, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, BitVec.toNat_add, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat]
+    omega
+  have ne : (nextFirst x).toNat ≠ 0 := fun z => h (BitVec.eq_of_toNat_eq (by rw [z]; rfl))
+  rw [e] at ne ⊢
+  unfold firstOfNext generation
+  omega
+
 theorem nar_inj {x y : Digest} (hx : Narrow x) (hy : Narrow y) (h : nar x = nar y) : x = y := by rw [hx, hy, h]
 
 theorem portW_nat (n : Nat) : BitVec.ofInt 64 (n : Int) = w64 n := ofInt_nat n
@@ -125,16 +136,15 @@ theorem vk_of_enc {k vk m fl cm pt : Dg} {a : Account} (ha : GoodAcc a) (h : enc
       | none => rfl
       | some f => rw [e] at t; exact absurd rfl t
 
-/-- The blocks of the account after a leg or an upgrade. -/
-theorem enc_vk {k vk m fl cm pt vk' cm' : Dg} {v : VkAccount} {p : Balances} (b : VkBlocks v vk m fl cm pt)
-    (h : enc (wide k) (.vk v) = [k, vk, m, fl, cm, pt]) (room : m.b + 1#64 ≠ 0#64) :
-    enc (wide k) (.vk { v with vk := wide vk', commitment := wide cm', port := p, nonce := v.nonce + 1 }) =
-      [k, vk', ⟨m.a, m.b + 1#64, m.c, m.d⟩, fl, cm', portW p] := by
+/-- The blocks of the account after a leg or an upgrade: the nonce is `n`, which `w` has. -/
+theorem enc_vk {k vk m fl cm pt vk' cm' : Dg} {v : VkAccount} {p : Balances} {w : Word} {n : Nat} (b : VkBlocks v vk m fl cm pt)
+    (h : enc (wide k) (.vk v) = [k, vk, m, fl, cm, pt]) (is : w.toNat = n) :
+    enc (wide k) (.vk { v with vk := wide vk', commitment := wide cm', port := p, nonce := n }) =
+      [k, vk', ⟨m.a, w, m.c, m.d⟩, fl, cm', portW p] := by
   simp only [enc, List.cons.injEq, and_true] at h
   obtain ⟨_, _, hm, hf, _, _⟩ := h
   simp only [enc, nar_wide]
-  have e : w64 (v.nonce + 1) = m.b + 1#64 := by rw [b.nonce, ← succ_word room, w64_of]
-  rw [e, hf]
+  rw [← is, w64_of, hf]
   subst hm
   rfl
 

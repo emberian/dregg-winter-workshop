@@ -145,8 +145,21 @@ structure VkAccount where
   floor : Option Digest
   commitment : Digest
   port : Balances
+  /-- How many updates it has had, and more after a change of key (`firstOfNext`). -/
   nonce : Nat
   deriving DecidableEq, Repr
+
+/-- How many counts a key has. A key whose owner signs with one-time keys has as many of those, and the count says which one signs. -/
+def generation : Nat := 1024
+
+/-- **A change of key begins the next generation**: the first count that no key before had. An account goes on counting, so no count comes twice, and what was signed
+for one is good at no other; and each new key has all the counts of a generation before it. -/
+def firstOfNext (n : Nat) : Nat := (n / generation + 1) * generation
+
+theorem lt_firstOfNext (n : Nat) : n < firstOfNext n := by
+  unfold firstOfNext generation; omega
+
+theorem firstOfNext_mod (n : Nat) : firstOfNext n % generation = 0 := Nat.mul_mod_left _ _
 
 inductive Account where
   /-- A Solana account: its lamports, its tokens when it is a token account, and the digest of its owner and data. A
@@ -266,6 +279,9 @@ structure Leg (P : Type) where
   commitment : Digest
   deltas : DeltaVec
   proof : P
+  /-- How many of the account's nonces it leaves out. What its holder signed for those, and nobody took, is of no use to anybody after it: so whoever signs again signs for a nonce
+  that nothing was signed for. -/
+  skip : Nat
 
 /-- What a leg's proof states: the public words of a proof under the account's key. -/
 structure LegStatement where
@@ -315,7 +331,7 @@ inductive Action (P : Type) where
   | create (vk : Digest) (floor : Option Digest) (commitment : Digest) (number : Nat) (admission : P)
   /-- A new key for an account: authorized under the present one, and admitted by the floor. It names no transaction: it is
   done under a digest of what it does. -/
-  | upgrade (key : Key) (vk : Digest) (auth : P) (admission : P)
+  | upgrade (key : Key) (vk : Digest) (skip : Nat) (auth : P) (admission : P)
   /-- The next deposit of L1's queue. -/
   | deposit
   /-- The next deposit of L1's queue, `d`, which no account can take, or whose message is not run: it leaves again. -/
@@ -368,11 +384,11 @@ def writeAll (cfg : Config) : Ledger → List (Key × Account) → Option (Ledge
 
 /-- A `VkAccount` after an accepted leg. -/
 def VkAccount.after (v : VkAccount) (g : Leg P) : VkAccount :=
-  { v with commitment := g.commitment, port := adjust v.port (ofDeltas g.deltas), nonce := v.nonce + 1 }
+  { v with commitment := g.commitment, port := adjust v.port (ofDeltas g.deltas), nonce := v.nonce + g.skip + 1 }
 
 /-- What the proof of a leg must state. -/
 def VkAccount.states (v : VkAccount) (tx : Digest) (slot : Nat) (g : Leg P) : LegStatement :=
-  ⟨tx, g.key, v.nonce, slot, v.commitment, g.commitment, g.deltas⟩
+  ⟨tx, g.key, v.nonce + g.skip, slot, v.commitment, g.commitment, g.deltas⟩
 
 /-- One leg: a proof under the account's own key, and balances that stay nonnegative. -/
 def leg (be : Backend P) (tx : Digest) (slot : Nat) (l : Ledger) (g : Leg P) : Option Ledger :=
@@ -478,10 +494,10 @@ def admits (be : Backend P) (floor : Option Digest) (vk : Digest) (p : P) : Bool
   | none => true
   | some f => be.floor f vk p
 
-/-- A new key for the account at `k`, done under `tx`. -/
-def rekey (be : Backend P) (s : L2State) (tx : Digest) (k : Key) (v : VkAccount) (vk : Digest) (auth p : P) : Option L2State :=
-  if !s.done.contains tx && s.registry.contains vk && be.handover v.vk tx k v.nonce vk auth && admits be v.floor vk p then
-    some { s with accounts := put k (.vk { v with vk, nonce := v.nonce + 1 }) s.accounts, done := tx :: s.done }
+/-- A new key for the account at `k`, done under `tx`, for its nonce `n`. The key has the counts of the next generation. -/
+def rekey (be : Backend P) (s : L2State) (tx : Digest) (k : Key) (v : VkAccount) (n : Nat) (vk : Digest) (auth p : P) : Option L2State :=
+  if !s.done.contains tx && s.registry.contains vk && be.handover v.vk tx k n vk auth && admits be v.floor vk p then
+    some { s with accounts := put k (.vk { v with vk, nonce := firstOfNext n }) s.accounts, done := tx :: s.done }
   else none
 
 /-- What a new account has: what was at its address, if that was nothing or lamports alone. `none`: something else is there. -/
@@ -501,9 +517,9 @@ def apply (cfg : Config) (be : Backend P) (s : L2State) : Action P → Option L2
       if s.registry.contains vk && admits be floor vk p then
         some { s with accounts := put (cfg.home vk floor c n) (.vk ⟨vk, floor, c, port, 0⟩) s.accounts }
       else none
-  | .upgrade k vk auth p =>
+  | .upgrade k vk skip auth p =>
     match get k s.accounts with
-    | some (.vk v) => rekey be s (cfg.handoverTx k v.nonce vk) k v vk auth p
+    | some (.vk v) => rekey be s (cfg.handoverTx k (v.nonce + skip) vk) k v (v.nonce + skip) vk auth p
     | _ => none
   | .deposit =>
     match cfg.deposits[s.inbox]? with
@@ -642,10 +658,10 @@ theorem exec_clears {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P
   · cases h
 
 /-- What an upgrade that is accepted did. -/
-theorem rekey_some {be : Backend P} {s s' : L2State} {tx : Digest} {k : Key} {v : VkAccount} {vk : Digest} {auth p : P}
-    (h : rekey be s tx k v vk auth p = some s') : s.done.contains tx = false ∧ vk ∈ s.registry ∧
-      be.handover v.vk tx k v.nonce vk auth = true ∧ admits be v.floor vk p = true ∧
-      s' = { s with accounts := put k (.vk { v with vk, nonce := v.nonce + 1 }) s.accounts, done := tx :: s.done } := by
+theorem rekey_some {be : Backend P} {s s' : L2State} {tx : Digest} {k : Key} {v : VkAccount} {n : Nat} {vk : Digest} {auth p : P}
+    (h : rekey be s tx k v n vk auth p = some s') : s.done.contains tx = false ∧ vk ∈ s.registry ∧
+      be.handover v.vk tx k n vk auth = true ∧ admits be v.floor vk p = true ∧
+      s' = { s with accounts := put k (.vk { v with vk, nonce := firstOfNext n }) s.accounts, done := tx :: s.done } := by
   unfold rekey at h
   split at h
   · rename_i c
@@ -838,7 +854,7 @@ theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : 
   | create vk floor c n p =>
     obtain ⟨port, e, _, _, rfl⟩ := create_some h
     simp only [supply, held_put, ← waiting_holds e a, Account.holds]; omega
-  | upgrade k vk auth p =>
+  | upgrade k vk skip auth p =>
     simp only [apply] at h
     split at h
     · rename_i v e
@@ -953,7 +969,7 @@ theorem apply_unissued {cfg : Config} {be : Backend P} {s s' : L2State} {act : A
   | create vk floor c n p =>
     obtain ⟨_, _, _, _, rfl⟩ := create_some h
     exact u.put _ fun _ _ _ _ hv => by cases hv
-  | upgrade k vk auth p =>
+  | upgrade k vk skip auth p =>
     simp only [apply] at h
     split at h
     · obtain ⟨_, _, _, _, rfl⟩ := rekey_some h
@@ -1085,12 +1101,12 @@ theorem legAll_vk {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (g
       · exact legAll_vk gs h (by rw [get_put, ite_eq_right q]; exact g)
 
 /-- The upgrade that was accepted for an account. -/
-structure Upgraded (cfg : Config) (be : Backend P) (s : L2State) (k : Key) (v w : VkAccount) (vk : Digest) (auth p : P) : Prop where
-  fresh : s.done.contains (cfg.handoverTx k v.nonce vk) = false
+structure Upgraded (cfg : Config) (be : Backend P) (s : L2State) (k : Key) (v w : VkAccount) (vk : Digest) (skip : Nat) (auth p : P) : Prop where
+  fresh : s.done.contains (cfg.handoverTx k (v.nonce + skip) vk) = false
   registered : vk ∈ s.registry
-  handover : be.handover v.vk (cfg.handoverTx k v.nonce vk) k v.nonce vk auth = true
+  handover : be.handover v.vk (cfg.handoverTx k (v.nonce + skip) vk) k (v.nonce + skip) vk auth = true
   admitted : admits be v.floor vk p = true
-  after : w = { v with vk, nonce := v.nonce + 1 }
+  after : w = { v with vk, nonce := firstOfNext (v.nonce + skip) }
 
 /-- **A `VkAccount` stays, and changes by its own key alone**: after any action it is a `VkAccount` with the same floor,
 and it is as it was, or has taken legs each proved under its key, or had its key replaced with its present key's
@@ -1099,7 +1115,7 @@ theorem vkAccount_needs_its_key {cfg : Config} {be : Backend P} {s s' : L2State}
     (h : apply cfg be s act = some s') {k : Key} {v : VkAccount} (g : get k s.accounts = some (.vk v)) :
     ∃ w, get k s'.accounts = some (.vk w) ∧ w.floor = v.floor ∧
       (w = v ∨ (∃ e, act = .exec e ∧ Updated be e.tx s.slot k v w) ∨
-        (∃ vk auth p, act = .upgrade k vk auth p ∧ Upgraded cfg be s k v w vk auth p) ∨
+        (∃ vk skip auth p, act = .upgrade k vk skip auth p ∧ Upgraded cfg be s k v w vk skip auth p) ∨
         ∃ d, cfg.deposits[s.inbox]? = some d ∧ d.to = k ∧ w = { v with port := bump d.asset d.amount v.port }) := by
   cases act with
   | exec e =>
@@ -1111,7 +1127,7 @@ theorem vkAccount_needs_its_key {cfg : Config} {be : Backend P} {s s' : L2State}
     obtain ⟨_, e, _, _, rfl⟩ := create_some h
     have ne : cfg.home vk floor c n ≠ k := fun q => by rw [q, g] at e; exact waiting_no_key e
     exact ⟨v, by rw [get_put, ite_eq_right ne]; exact g, rfl, .inl rfl⟩
-  | upgrade j vk auth p =>
+  | upgrade j vk skip auth p =>
     simp only [apply] at h
     split at h
     · rename_i u gu
@@ -1119,7 +1135,7 @@ theorem vkAccount_needs_its_key {cfg : Config} {be : Backend P} {s s' : L2State}
       by_cases q : j = k
       · subst q
         obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g))
-        exact ⟨{ u with vk, nonce := u.nonce + 1 }, by rw [get_put, ite_eq_left rfl], rfl, .inr (.inr (.inl ⟨vk, auth, p, rfl,
+        exact ⟨{ u with vk, nonce := firstOfNext (u.nonce + skip) }, by rw [get_put, ite_eq_left rfl], rfl, .inr (.inr (.inl ⟨vk, skip, auth, p, rfl,
           ⟨fresh, reg, hand, adm, rfl⟩⟩))⟩
       · exact ⟨v, by rw [get_put, ite_eq_right q]; exact g, rfl, .inl rfl⟩
     · cases h
@@ -1209,8 +1225,8 @@ What accepted evidence says of `tx` is the backend's: the receiver of a Solana t
 theorem no_foreign_tx_squatting {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} {tx : Digest}
     (h : apply cfg be s act = some s') (now : tx ∈ s'.done) (before : tx ∉ s.done) :
     (∃ e ks, act = .exec e ∧ e.tx = tx ∧ e.touches ≠ [] ∧ cfg.names tx = some ks ∧ ∀ k ∈ ks, Consents be s tx e k) ∨
-      ∃ k v vk auth p, act = .upgrade k vk auth p ∧ get k s.accounts = some (.vk v) ∧ tx = cfg.handoverTx k v.nonce vk ∧
-        be.handover v.vk tx k v.nonce vk auth = true := by
+      ∃ k v vk skip auth p, act = .upgrade k vk skip auth p ∧ get k s.accounts = some (.vk v) ∧ tx = cfg.handoverTx k (v.nonce + skip) vk ∧
+        be.handover v.vk tx k (v.nonce + skip) vk auth = true := by
   cases act with
   | exec e =>
     obtain ⟨does, h⟩ := exec_clears h
@@ -1232,13 +1248,13 @@ theorem no_foreign_tx_squatting {cfg : Config} {be : Backend P} {s s' : L2State}
       exact .inr ⟨v, u, g, writeAll_isVk _ ew v gv, same, hg, rfl, acc⟩
   | register vk => obtain rfl := (Option.some.inj h).symm; exact absurd now before
   | create vk floor c n p => obtain ⟨_, _, _, _, rfl⟩ := create_some h; exact absurd now before
-  | upgrade k vk auth p =>
+  | upgrade k vk skip auth p =>
     simp only [apply] at h
     split at h
     · rename_i v gv
       obtain ⟨_, _, hand, _, rfl⟩ := rekey_some h
       obtain rfl := (List.mem_cons.1 now).resolve_right before
-      exact .inr ⟨k, v, vk, auth, p, rfl, gv, rfl, hand⟩
+      exact .inr ⟨k, v, vk, skip, auth, p, rfl, gv, rfl, hand⟩
     · cases h
   | deposit =>
     simp only [apply] at h
@@ -1419,7 +1435,7 @@ theorem vk_by_create {cfg : Config} {be : Backend P} {s s' : L2State} {act : Act
       obtain rfl := Account.vk.inj (Option.some.inj gw)
       exact ⟨n, p, rfl, q.symm, q ▸ e, rfl, reg, adm⟩
     · exact absurd gw (no w)
-  | upgrade j vk auth p =>
+  | upgrade j vk skip auth p =>
     simp only [apply] at h
     split at h
     · rename_i u gu
@@ -1461,7 +1477,7 @@ theorem apply_floored {cfg : Config} {be : Backend P} {allows : Floors} (sound :
     obtain ⟨w', gw', floor, how⟩ := vkAccount_needs_its_key h gk
     obtain rfl := Account.vk.inj (Option.some.inj (gw'.symm.trans gw))
     have ev : v.floor = some f := floor ▸ ef
-    rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, auth, p, rfl, up⟩ | ⟨d, _, _, rfl⟩
+    rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, _, auth, p, rfl, up⟩ | ⟨d, _, _, rfl⟩
     · exact fl k _ f gk ef
     · rw [up.vk_eq]; exact fl k v f gk ev
     · rw [up.after]; exact admits_floor sound up.admitted ev
@@ -1583,7 +1599,7 @@ theorem solanaSquared_upgrade_preserves_floor {cfg : Config} {be : Backend P} {a
       simp only [List.nil_append, List.cons.injEq] at q
       obtain ⟨rfl, rfl⟩ := q
       refine ⟨s, s₁, v, w, rfl, e, g, gw, ?_⟩
-      rcases how with rfl | ⟨x, _, up⟩ | ⟨vk, auth, p, _, up⟩ | ⟨d, ed, to_, rfl⟩
+      rcases how with rfl | ⟨x, _, up⟩ | ⟨vk, _, auth, p, _, up⟩ | ⟨d, ed, to_, rfl⟩
       · exact .inr (.inl ⟨rfl, rfl⟩)
       · exact .inl ⟨_, _, up.allowed (fl k v f g ef)⟩
       · rw [up.after]; exact .inr (.inl ⟨rfl, rfl⟩)
@@ -1964,22 +1980,22 @@ def transfer : Exec Unit := ⟨1#400, [(payer, .svm 975 none 0#400), (wallet, .s
 
 /-- A program's transaction that calls the cell: 200 of the cell's dollars go to the wallet. -/
 def callsCell : Exec Unit :=
-  ⟨2#400, [(wallet, .svm 70 (some (usd, 200)) 0#400)], .bytecode (), [⟨cell, 95#400, [⟨usd, -200#64⟩], ()⟩], [], 0⟩
+  ⟨2#400, [(wallet, .svm 70 (some (usd, 200)) 0#400)], .bytecode (), [⟨cell, 95#400, [⟨usd, -200#64⟩], (), 0⟩], [], 0⟩
 
 /-- An intent: the cell gives 100 dollars for 30 of the pool's lamports. -/
 def swap : Exec Unit :=
-  ⟨3#400, [], .builtin (), [⟨cell, 90#400, [⟨usd, -100#64⟩, ⟨native, 30#64⟩], ()⟩,
-    ⟨pool, 1#400, [⟨usd, 100#64⟩, ⟨native, -30#64⟩], ()⟩], [], 0⟩
+  ⟨3#400, [], .builtin (), [⟨cell, 90#400, [⟨usd, -100#64⟩, ⟨native, 30#64⟩], (), 0⟩,
+    ⟨pool, 1#400, [⟨usd, 100#64⟩, ⟨native, -30#64⟩], (), 0⟩], [], 0⟩
 
 /-- 40 dollars leave the pool for L1. -/
-def leave : Exec Unit := ⟨5#400, [], .builtin (), [⟨pool, 2#400, [⟨usd, -40#64⟩], ()⟩], [(usd, 40)], 0⟩
+def leave : Exec Unit := ⟨5#400, [], .builtin (), [⟨pool, 2#400, [⟨usd, -40#64⟩], (), 0⟩], [(usd, 40)], 0⟩
 
 def batch : List (Action Unit) :=
-  [.deposit, .exec transfer, .exec callsCell, .exec swap, .upgrade cell keyFolded () (), .exec leave, .tick]
+  [.deposit, .exec transfer, .exec callsCell, .exec swap, .upgrade cell keyFolded 0 () (), .exec leave, .tick]
 
 /-- Every kind of action in one batch, accepted; the cell has its new key, and the vault 460 of the 500 dollars. -/
 theorem batch_runs : ∃ s, applyAll cfg be start batch = some s ∧
-    get cell s.accounts = some (.vk ⟨keyFolded, some floor5, 90#400, [(usd, 200), (native, 30)], 3⟩) ∧
+    get cell s.accounts = some (.vk ⟨keyFolded, some floor5, 90#400, [(usd, 200), (native, 30)], 1024⟩) ∧
     circulating s usd = 460 ∧ net s.vault usd = 460 ∧ s.fees = 5 :=
   ⟨(applyAll cfg be start batch).get (by kernel_decide), by kernel_decide⟩
 
@@ -2017,12 +2033,12 @@ theorem batch_backed : ∃ s, applyAll cfg be start batch = some s ∧ circulati
 proof was accepted. -/
 theorem inflation_refused :
     be.leg keyAny ⟨6#400, pool, 0, 9, 0#400, 1#400, [⟨usd, 100#64⟩]⟩ () = true ∧
-      apply cfg be start (.exec ⟨6#400, [], .builtin (), [⟨pool, 1#400, [⟨usd, 100#64⟩], ()⟩], [], 0⟩) = none := by
+      apply cfg be start (.exec ⟨6#400, [], .builtin (), [⟨pool, 1#400, [⟨usd, 100#64⟩], (), 0⟩], [], 0⟩) = none := by
   kernel_decide
 
 /-- Balances may not go below nothing to make another's: refused with the deltas adding up. -/
 theorem debt_refused : apply cfg be start (.exec ⟨6#400, [(wallet, .svm 50 (some (usd, 100)) 0#400)], .bytecode (),
-    [⟨pool, 1#400, [⟨usd, -100#64⟩], ()⟩], [], 0⟩) = none := by kernel_decide
+    [⟨pool, 1#400, [⟨usd, -100#64⟩], (), 0⟩], [], 0⟩) = none := by kernel_decide
 
 /-- Writes that make lamports: refused, though the evidence was accepted. -/
 theorem written_inflation_refused :
@@ -2036,8 +2052,8 @@ theorem write_refused :
 
 /-- An upgrade to a key the floor does not admit, and to one nobody registered: refused. -/
 theorem upgrade_refused :
-    apply cfg be start (.upgrade cell keyAny () ()) = none ∧
-      apply cfg be { start with registry := [keyUnrolled] } (.upgrade cell keyFolded () ()) = none := by kernel_decide
+    apply cfg be start (.upgrade cell keyAny 0 () ()) = none ∧
+      apply cfg be { start with registry := [keyUnrolled] } (.upgrade cell keyFolded 0 () ()) = none := by kernel_decide
 
 /-- A transfer done twice, and a deposit taken twice: the second is refused. -/
 theorem double_spend_refused :
@@ -2049,7 +2065,7 @@ theorem double_spend_refused :
 /-- An action that does nothing, and one leg of the pool, whose owner proves anything, that moves nothing: each under the
 transfer's digest. -/
 def idle : Exec Unit := ⟨1#400, [], .builtin (), [], [], 0⟩
-def idleLeg : Exec Unit := ⟨1#400, [], .builtin (), [⟨pool, 0#400, [], ()⟩], [], 0⟩
+def idleLeg : Exec Unit := ⟨1#400, [], .builtin (), [⟨pool, 0#400, [], (), 0⟩], [], 0⟩
 
 /-- **Without the rule on whose transaction it is** (`clear`), both are accepted and the transfer is then refused as done.
 The kernel refuses both, and takes the transfer. That an action touches some account is not enough: the second does. -/
@@ -2062,9 +2078,9 @@ The kernel refuses both, and takes the transfer. That an action touches some acc
 /-- **Under a digest of the submitter's choice** (`rekey`), an owner's change of key uses up the transfer's too. The kernel's
 own digest for it leaves the transfer to be done. -/
 #tooth tooth_chosen_upgrade_digest_uses_up_a_transfer :
-    ((rekey be start 1#400 cell ⟨keyUnrolled, some floor5, 100#400, [], 0⟩ keyFolded () ()).map fun s =>
+    ((rekey be start 1#400 cell ⟨keyUnrolled, some floor5, 100#400, [], 0⟩ 0 keyFolded () ()).map fun s =>
         (s.done, (apply cfg be s (.exec transfer)).isSome)) = some ([1#400], false) ∧
-      ((apply cfg be start (.upgrade cell keyFolded () ())).map fun s => (apply cfg be s (.exec transfer)).isSome) = some true := by
+      ((apply cfg be start (.upgrade cell keyFolded 0 () ())).map fun s => (apply cfg be s (.exec transfer)).isSome) = some true := by
   kernel_decide
 
 /-- Lamports to an address with no account make one. -/

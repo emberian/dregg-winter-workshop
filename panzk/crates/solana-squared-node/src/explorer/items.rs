@@ -29,7 +29,7 @@ pub enum Item {
     Call { from: Name, lamports: String },
     /// A Solana account before and after a message.
     Account { account: Name, was: Option<Holds>, now: Option<Holds> },
-    /// An account under a key, moved by an update of its holder's.
+    /// An account under a key, moved by an update of its holder's, for this nonce.
     Leg { account: Name, key: Name, floor: Option<Name>, nonce: String, lamports: String, asset: String, amount: String, signed: bool },
     Exit { to: Name, lamports: String },
     Fee { lamports: String },
@@ -83,6 +83,8 @@ pub fn steps(data: &[u8]) -> Option<Vec<Step>> {
         let n = |i: usize| w(i).map(|x| x.to_string());
         let signed = |i: usize| w(i).map(|x| x.cast_signed().to_string());
         let holds = |i: usize| -> Option<Option<Holds>> { Some(if w(i)? == 0 { None } else { Some(Holds { lamports: n(i + 1)?, asset: n(i + 2)?, tokens: n(i + 3)? }) }) };
+        // The word that says how an update is authorized: whether by a signature in the proof, and how many of the account's nonces it leaves out.
+        let count = |i: usize| w(9)?.checked_add(w(i)? >> 1).map(|x| x.to_string());
         let (item, len) = match tag {
             3 => return Some(out),
             4 => (None, 0),
@@ -94,12 +96,12 @@ pub fn steps(data: &[u8]) -> Option<Vec<Step>> {
             }
             7 => (Some(Item::Account { account: root(0)?, was: if w(21)? == 0 { None } else { holds(8)? }, now: holds(16)? }), 24),
             8 => {
-                let leg = Item::Leg { account: root(0)?, key: root(4)?, floor: named(12)?, nonce: n(9)?, lamports: signed(28)?, asset: n(29)?, amount: signed(30)?, signed: w(31)? == 1 };
+                let leg = Item::Leg { account: root(0)?, key: root(4)?, floor: named(12)?, nonce: count(31)?, lamports: signed(28)?, asset: n(29)?, amount: signed(30)?, signed: w(31)? & 1 == 1 };
                 (Some(leg), 36)
             }
             9 => (Some(Item::Exit { to: root(0)?, lamports: n(12)? }), 16),
             10 => (Some(Item::Fee { lamports: n(0)? }), 4),
-            11 => (Some(Item::Upgrade { account: root(0)?, from: root(4)?, to: root(24)?, floor: named(12)?, nonce: n(9)? }), 32),
+            11 => (Some(Item::Upgrade { account: root(0)?, from: root(4)?, to: root(24)?, floor: named(12)?, nonce: count(31)? }), 36),
             12 => (Some(Item::Deposit { to: root(0)?, lamports: n(12)?, made: w(14)? == 0 }), 20),
             13 => (Some(Item::Returned { lamports: n(28)? }), 40),
             14 => {
@@ -150,17 +152,19 @@ mod tests {
         let mut t = vec![0; HEAD];
         put(&mut t, 12, 20, &[(0, 7), (12, 500), (14, 0)]);
         put(&mut t, 6, 12, &[(0, 9)]);
-        put(&mut t, 8, 36, &[(0, 7), (28, (-300i64).cast_unsigned()), (31, 1)]);
+        put(&mut t, 8, 36, &[(0, 7), (9, 4), (28, (-300i64).cast_unsigned()), (31, 2 << 1 | 1)]);
         put(&mut t, 9, 16, &[(0, 8), (12, 295)]);
         put(&mut t, 10, 4, &[(0, 5)]);
         put(&mut t, 13, 40, &[(28, 11)]);
+        put(&mut t, 11, 36, &[(0, 7), (9, 7), (31, 1)]);
         put(&mut t, 3, 0, &[]);
         let s = steps(&bytes(&t)).unwrap();
         let name = |n: u8| format!("{n:02x}{}", "0".repeat(62));
-        assert_eq!(s.len(), 3);
+        assert_eq!(s.len(), 4);
         assert_eq!(s[0].items, [Item::Deposit { to: name(7), lamports: "500".into(), made: true }]);
         assert_eq!((&s[1].digest, s[1].items.len()), (&Some(name(9)), 3));
-        assert!(matches!(&s[1].items[0], Item::Leg { lamports, signed: true, floor: None, .. } if lamports == "-300"));
+        assert!(matches!(&s[1].items[0], Item::Leg { lamports, signed: true, floor: None, nonce, .. } if lamports == "-300" && nonce == "6"));
+        assert!(matches!(&s[3].items[0], Item::Upgrade { nonce, .. } if nonce == "7"));
         assert_eq!(s[1].items[1].pays(), Some((Some(name(8).as_str()), "295")));
         assert_eq!((&s[2].digest, s[2].items[0].pays()), (&None, Some((None, "11"))));
         // Cut anywhere, or with a kind that is not known, it is no batch's.

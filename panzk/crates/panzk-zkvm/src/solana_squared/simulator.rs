@@ -826,7 +826,7 @@ impl<'a> Sim<'a> {
     }
 
     fn statement(&self, key: &Address, m: &[u8], after: Digest, delta: i64) -> (LegStatement, Leg<()>) {
-        let g = Leg { key: solana_key(key), commitment: after, deltas: vec![Delta { asset: NATIVE, delta }], proof: () };
+        let g = Leg { skip: 0, key: solana_key(key), commitment: after, deltas: vec![Delta { asset: NATIVE, delta }], proof: () };
         let v = self.node.state.accounts.get(&g.key).expect("a whole tree").and_then(Account::as_vk).expect("a key's account");
         (v.states(tx_digest(m), self.node.state.slot, &g), g)
     }
@@ -843,7 +843,7 @@ impl<'a> Sim<'a> {
         for (devices, ok) in [(&[1][..], false), (&[0, 2], true)] {
             let approval = devices.iter().map(|&i| (i as u8, sign(i, &st.digest()))).collect();
             let proof = Rerun::Key(Box::new(Proof::PqSigned { desc: VkDesc::PqWallet(self.keyset.clone()), approval }));
-            let leg = Leg { key: g.key, commitment: after, deltas: g.deltas.clone(), proof };
+            let leg = Leg { skip: 0, key: g.key, commitment: after, deltas: g.deltas.clone(), proof };
             let r = self.node.transact(&self.world, b, m.clone(), sign_message(&m, &[k]), vec![leg], u64::MAX);
             ensure!(r.is_ok() == ok, "a wallet's leg by {devices:?}: {r:?}");
         }
@@ -879,18 +879,18 @@ impl<'a> Sim<'a> {
             let m = message(self.chain(), nonce, &addr(k), &asked);
             let (_, g) = self.statement(&CHILD, &m, c.state.commitment(), put as i64 - over as i64);
             for batch in [lie, inner.clone()] {
-                let leg = Leg { key: g.key, commitment: g.commitment, deltas: g.deltas.clone(), proof: Rerun::Child { message: m.clone(), batch: Box::new(batch) } };
+                let leg = Leg { skip: 0, key: g.key, commitment: g.commitment, deltas: g.deltas.clone(), proof: Rerun::Child { message: m.clone(), batch: Box::new(batch) } };
                 let r = self.node.transact(&self.world, b, m.clone(), sign_message(&m, &[k]), vec![leg], u64::MAX);
                 ensure!(matches!(r, Err(No::Kernel(Refused::Leg))), "a child took more than its port: {r:?}");
             }
             // And with every verifier of it convinced, the parent's port still says no.
-            let g = Leg { key: g.key, commitment: g.commitment, deltas: g.deltas, proof: Rerun::Key(Box::new(Proof::Signed { desc: VkDesc::Gate, signature: [0; 64] })) };
+            let g = Leg { skip: 0, key: g.key, commitment: g.commitment, deltas: g.deltas, proof: Rerun::Key(Box::new(Proof::Signed { desc: VkDesc::Gate, signature: [0; 64] })) };
             ensure!(self.port_refuses(&g), "the port went below zero");
             self.out.child_overdrafts_refused += 1;
             asked[1] = transfer(CHILD, false, addr(k), pay);
         }
         let m = message(self.chain(), nonce, &addr(k), &asked);
-        let leg = Leg {
+        let leg = Leg { skip: 0,
             key: solana_key(&CHILD),
             commitment: c.state.commitment(),
             deltas: vec![Delta { asset: NATIVE, delta: put as i64 - pay as i64 }],

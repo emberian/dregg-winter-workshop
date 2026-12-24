@@ -35,6 +35,16 @@ fn me() -> Value {
     ask(json!("account")).unwrap()
 }
 
+/// What the wallet's one-time keys are in the vault of [`pins`].
+fn one_time() -> Value {
+    ask1("oneTimeKeyIn", json!({ "vault": hex(&[8; 32]) })).unwrap()
+}
+
+/// The account that the seed of a link opens there.
+fn opens(seed: u8) -> Value {
+    ask1("link", json!({ "vault": hex(&[8; 32]), "seed": hex(&[seed; 32]) })).unwrap()
+}
+
 fn review(request: &Value) -> Value {
     ask1("review", json!({ "request": request, "pins": pins() })).unwrap()
 }
@@ -442,7 +452,7 @@ fn an_account_is_taken_under_a_certified_header() {
         p.header.post_state = state;
         (anchor, p, [&[2][..], &words].concat())
     };
-    let one_time = ask(json!({ "oneTimeKeyIn": {} })).unwrap();
+    let one_time = one_time();
     let ask_ = |(anchor, p, opening): &(Handoff, Package, Vec<u8>), address: &[u8], held: Value| {
         let sets = committee(30);
         // The sample is bound to the header: it is made again for the state.
@@ -726,21 +736,22 @@ fn an_exit_says_what_everybody_sees() {
     assert!(take_job().is_none());
 }
 
-/// An update of the wallet's account under its one-time keys: a payment by a link, or out to L1.
+/// An update of the wallet's account under its one-time keys: a payment by a link, or out to L1. The wallet signed for all the nonces before.
 fn update(what: Value) -> Value {
-    json!({ "update": { "nonce": "3", "commitment": hex(&[&[1][..], &[0; 49]].concat()), "lamports": "5000", "fee": "7", "what": what, "slot": "4", "salt": hex(&[1; 32]) } })
+    json!({ "update": { "nonce": "3", "commitment": hex(&[&[1][..], &[0; 49]].concat()), "lamports": "5000", "fee": "7", "what": what, "slot": "4", "salt": hex(&[1; 32]), "signed": ["0", "1", "2"] } })
 }
 
 fn link(nonce: &str) -> Value {
-    json!({ "link": { "seed": hex(&[6; 32]), "nonce": nonce, "commitment": hex(&[&[1][..], &[0; 49]].concat()) } })
+    let signed: &[&str] = if nonce == "0" { &[] } else { &["0"] };
+    json!({ "link": { "seed": hex(&[6; 32]), "nonce": nonce, "commitment": hex(&[&[1][..], &[0; 49]].concat()), "signed": signed } })
 }
 
 #[test]
 fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
     use solana2_wallet::engine::step::{Signature, sig_ok};
     let me = me();
-    let mine = un(&ask(json!({ "oneTimeKeyIn": {} })).unwrap());
-    let opens = ask1("link", json!({ "seed": hex(&[6; 32]) })).unwrap();
+    let mine = un(&one_time());
+    let opens = opens(6);
     // Each account is at the address of its key, and no other key's is there.
     let at = |key: &[u8]| ask1("accountAt", json!({ "key": hex(key) })).unwrap();
     let here = at(&mine);
@@ -773,7 +784,100 @@ fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
             assert!(sign(&with(at, v), &r["shown"]).unwrap_err().contains("not the one that was shown"), "{at}");
         }
     }
-    assert!(review(&{ let mut o = update(json!({ "give": link("0") })); o["update"]["nonce"] = json!("1024"); o })["refused"].as_str().unwrap().contains("all its one-time keys"));
+}
+
+/// **The account outlives its one-time keys.** With three quarters of a key's used the wallet signs the account over to the next one, and the update with that. Then the account is under that key at the same
+/// address, the wallet knows it for its own, and signs with it; and so on. The last one-time key signs neither.
+#[test]
+fn the_account_goes_on_to_its_next_key_by_itself() {
+    use solana2_wallet::engine::step::{Signature, change_of, sig_ok, wide};
+    me();
+    let word = |v: &[u8]| short(&[v, &[0; 18]].concat());
+    let mine = un(&one_time());
+    let here = ask1("accountAt", json!({ "key": hex(&mine) })).unwrap();
+    let at = |nonce: u64, key: Option<&[u8]>| {
+        let mut u = update(json!({ "leave": { "to": hex(&[5; 32]) } }));
+        u["update"]["nonce"] = json!(nonce.to_string());
+        u["update"]["signed"] = json!(if nonce == 0 { vec![] } else { vec![(nonce - 1).to_string()] });
+        u["update"]["key"] = key.map_or(Value::Null, |k| json!(hex(k)));
+        u
+    };
+    let done = |u: &Value| sign(u, &review(u)["shown"]).unwrap();
+    let good = |vk: &[u8], u: &Value, a: &Value| sig_ok(&word(vk), u["nonce"].as_str().unwrap().parse().unwrap(), &word(&un(&u["digest"])), &Signature::from_bytes(&un(a)).unwrap());
+    let before = done(&at(767, None));
+    assert!(before["change"].is_null() && before["uses"].as_array().unwrap().len() == 1);
+    let (mut key, mut nonce) = (mine.clone(), 768);
+    for generation in 1..3u64 {
+        let u = at(nonce, Some(&key));
+        assert!(text_of(&review(&u)).contains("next key"));
+        let s = done(&u);
+        let (c, uses) = (&s["change"], s["uses"].as_array().unwrap());
+        let (at_, leg): (u64, u64) = (uses[0]["nonce"].as_str().unwrap().parse().unwrap(), uses[1]["nonce"].as_str().unwrap().parse().unwrap());
+        assert_eq!((&c["account"], &s["from"], uses.len(), at_), (&here, &here, 2, 1_024 * generation - 2));
+        assert!((1_024 * generation..1_024 * generation + 256).contains(&leg));
+        let next = un(&c["next"]);
+        assert!(good(&key, &uses[0], &c["auth"]) && good(&next, &uses[1], &s["auth"][0]));
+        assert_eq!(un(&uses[0]["digest"]), wide(&change_of(&word(&key), &word(&un(&here)), &word(&next), at_, &word(&[10; 32]))[1])[..32]);
+        // Where the ledger has no place for that key the wallet has another, for the same request.
+        let mut other = u.clone();
+        other["update"]["choice"] = json!("1");
+        assert_ne!(sign(&other, &review(&u)["shown"]).unwrap()["change"]["next"], c["next"]);
+        // When no batch took it, the change is the same message, and the update has the one-time key after the last.
+        let mut again = u.clone();
+        again["update"]["signed"] = json!([(nonce - 1).to_string(), at_.to_string(), leg.to_string()]);
+        let twice = done(&again);
+        assert_eq!((&twice["change"], &twice["uses"][0], &twice["uses"][1]["nonce"]), (c, &uses[0], &json!((leg + 1).to_string())));
+        (key, nonce) = (next, 1_024 * generation);
+        // The next update is signed by the new key alone, and by no other wallet's.
+        let s = done(&at(nonce + 1, Some(&key)));
+        assert!(s["change"].is_null() && good(&key, &s["uses"][0], &s["auth"][0]));
+        // Not when somebody else signed since the last that was signed here: then the key changes.
+        let mut other = at(nonce + 1, Some(&key));
+        other["update"]["signed"] = json!([(nonce - 1).to_string()]);
+        assert!(!done(&other)["change"].is_null());
+        let lie = at(nonce + 1, Some(&[9; 32]));
+        assert!(sign(&lie, &review(&lie)["shown"]).unwrap_err().contains("not this wallet's"));
+        nonce += 768;
+    }
+    // The change may be by the last one-time key but one, and nothing is by the last.
+    assert!(!done(&at(1_022, None))["change"].is_null());
+    assert!(review(&at(1_023, None))["refused"].as_str().unwrap().contains("ledger that has ended"));
+}
+
+/// **A one-time key signs one message, in one network.** Whatever batches a payment misses, each try has a one-time key of its own, and in another vault the wallet's account and a link's have other keys.
+#[test]
+fn a_one_time_key_signs_one_message() {
+    me();
+    let mut u = update(json!({ "give": link("0") }));
+    let shown = review(&u)["shown"].clone();
+    let mut seen = std::collections::BTreeMap::new();
+    for slot in 4..12 {
+        u["update"]["slot"] = json!(slot.to_string());
+        let s = sign(&u, &shown).unwrap();
+        for x in s["uses"].as_array().unwrap() {
+            assert!(seen.insert((x["account"].to_string(), x["nonce"].to_string()), x["digest"].to_string()).is_none());
+        }
+        for (i, at) in ["/update/signed", "/update/what/give/link/signed"].iter().enumerate() {
+            u.pointer_mut(at).unwrap().as_array_mut().unwrap().push(s["uses"][i]["nonce"].clone());
+        }
+    }
+    assert_eq!(seen.len(), 16);
+    // Who takes from a link and has not signed for it begins at a place that is drawn, past those of whoever made it.
+    let mut t = update(json!({ "take": link("1") }));
+    *t.pointer_mut("/update/what/take/link/signed").unwrap() = json!([]);
+    let shown = review(&t)["shown"].clone();
+    let by = |random: u8| ask1("authorize", json!({ "request": t, "pins": pins(), "shown": shown, "random": hex(&[random; 32]) })).unwrap()["uses"][0]["nonce"].as_str().unwrap().parse::<u64>().unwrap();
+    assert!(by(1) >= 65 && by(1) != by(2));
+    let there = |v: u8| (ask1("oneTimeKeyIn", json!({ "vault": hex(&[v; 32]) })).unwrap(), ask1("link", json!({ "vault": hex(&[v; 32]), "seed": hex(&[6; 32]) })).unwrap());
+    assert!(there(8).0 != there(9).0 && there(8).1 != there(9).1);
+    assert!(ask(json!({ "oneTimeKeyIn": {} })).unwrap_err().contains("No network is pinned"));
+}
+
+/// The node's command that takes an account out of a dead network by the wallet's recovery code makes the same key (`solana-squared-node`, `ops.rs`, `a_recovery_code_has_the_wallets_keys`).
+#[test]
+fn the_seed_of_a_recovery_code_has_one_key_in_a_network() {
+    open(&mut std::array::from_fn(|i| i as u8 + 1));
+    assert_eq!(one_time(), "67cf7dd3261cb2a9a8f1ed0903d79e2368f0f0aca967a85d7652ba099922de37");
 }
 
 /// Something done with the agent at `[7; 32]`.
@@ -808,7 +912,7 @@ fn a_letter_to_an_agent_is_shown_and_signed_whole() {
 #[test]
 fn a_contract_is_named_in_what_the_wallet_signs() {
     me();
-    let mine = un(&ask(json!({ "oneTimeKeyIn": {} })).unwrap());
+    let mine = un(&one_time());
     let here = ask1("accountAt", json!({ "key": hex(&mine) })).unwrap();
     let mut digests = Vec::new();
     for (kind, says) in [("fund", "Pays: 0.000005 SOL"), ("earn", "Receives: 0.000005 SOL")] {
@@ -875,8 +979,8 @@ fn vectors_for_the_receiver() {
     vector("guarded_freeze", guarded(&me, json!("freeze")));
     vector("order", json!({ "order": { "pool": hex(&[&[4; 32][..], &[0; 18]].concat()), "asset": "7", "sell": true, "amount": "100", "least": "90", "fee": "1", "until": "500", "owner": hex(&[2; 32]), "nonce": "3" } }));
     // Of each one-time key that signed: what it signed, the key's root, and the signature's digest.
-    let mine = ask(json!({ "oneTimeKeyIn": {} })).unwrap();
-    let other = ask1("link", json!({ "seed": hex(&[6; 32]) })).unwrap()["key"].clone();
+    let mine = one_time();
+    let other = opens(6)["key"].clone();
     let here = ask1("accountAt", json!({ "key": mine })).unwrap();
     for (name, what) in [("update_leave", json!({ "leave": { "to": hex(&[5; 32]) } })), ("update_give", json!({ "give": link("0") })), ("update_take", json!({ "take": link("1") })),
         ("update_agent_mail", deed(json!({ "mail": { "words": LETTER } }))), ("update_agent_fund", deed(json!("fund"))), ("update_agent_crank", deed(json!("crank"))),

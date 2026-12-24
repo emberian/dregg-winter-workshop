@@ -201,7 +201,7 @@ impl Draft {
         let (key, vk) = (key_of(&t.address), vk_of(next));
         let nonce = self.account(t).ok_or("no treasury")?.nonce;
         self.batch.register(vk).map_err(|e| format!("{e:?}"))?;
-        self.batch.upgrade(key, vk).map_err(|e| format!("{e:?}"))?;
+        self.batch.upgrade(key, vk, Auth::Claimed).map_err(|e| format!("{e:?}"))?;
         let signature = signer.sign(&consent_digest(&self.inst, &key, &vk, nonce)).to_bytes();
         self.proofs.push(Proof::Signed { desc: t.desc(), signature });
         self.proofs.push(Proof::Floor { desc: next.clone(), admission });

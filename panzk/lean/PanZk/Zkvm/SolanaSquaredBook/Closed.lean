@@ -330,18 +330,15 @@ structure Order.Hashed (H : Comp) (Q : Asked) (P : Permutation) (o : Order) : Pr
 
 /-! ## What a key says -/
 
-/-- What the holder of a key signs of the claim `y`, in the instance `inst`: a claim of consent names no instance. -/
-def sealOf (y inst : Dg) : List Dg := [y, inst, ⟨12#64, 0#64, 0#64, 0#64⟩]
-
 /-- Where the digest of a key of several starts: a block of its own, with how many of its keys sign. -/
 def quorumHead (t : Word) : Dg := ⟨13#64, t, 0#64, 0#64⟩
 
 /-- The block that the digest of a key of several ends with, as many times as a tree of one-time keys has levels. -/
 def tailBlock : Dg := ⟨15#64, 0#64, 0#64, 0#64⟩
 
-/-- **A key of the one-time keys `ks`, of which `t` sign.** A key that is in the list twice signs for two. Each signs with the number that is the account's count,
-as a key of one does, so a member's one-time keys are for one account of one instance, and an account has as many counts in all as a tree has keys: a change of
-key does not start them again. A key of one is the root of a tree of `keyDepth` levels over digests of chains from zero, and a
+/-- **A key of the one-time keys `ks`, of which `t` sign.** A key that is in the list twice signs for two. Each signs for the account's nonce,
+as a key of one does, so a member's one-time keys are for one account of one instance, and its key is of the generation in which the account has this one: a change of
+key is to the members' next keys. A key of one is the root of a tree of `keyDepth` levels over digests of chains from the number of a generation (`genOf`), and a
 digest is read as one wherever a path of that many levels leads from it to such a chain. The path from this one leads down the tail, where each sibling is the
 tail's block, to a chain that starts at `quorumHead`: so no member's key is a subtree of it, and the key is no key of one (`several_is_not_one`). -/
 def quorumKey (H : Comp) (t : Word) (ks : List Dg) : Dg := chainFrom H (quorumHead t) (ks ++ List.replicate keyDepth tailBlock)
@@ -354,14 +351,14 @@ def listOf (root : Dg) : List Dg := [root, ⟨14#64, 0#64, 0#64, 0#64⟩]
 
 def listDepth : Nat := 10
 
-/-- `c` of the keys `ks` sign `m`, each with its one-time key number `i`. -/
+/-- `c` of the keys `ks` sign `m`, each with its one-time key for the nonce `i`. -/
 inductive Members (H : Comp) (Q : Asked) (i : Nat) (m : Dg) : List Dg → Nat → Prop where
   | none : Members H Q i m [] 0
   | signs (k : Dg) (ks : List Dg) (c : Nat) (s : Sig) (path : List Dg) (ok : SigOk H Q k i m s path) (rest : Members H Q i m ks c) :
       Members H Q i m (k :: ks) (c + 1)
   | skips (k : Dg) (ks : List Dg) (c : Nat) (rest : Members H Q i m ks c) : Members H Q i m (k :: ks) c
 
-/-- **The key `vk` says `m` with its number `i`**: by a one-time signature, or, a key of several, by as many of theirs as it asks, which is one or more. -/
+/-- **The key `vk` says `m` for the nonce `i`**: by a one-time signature, or, a key of several, by as many of theirs as it asks, which is one or more. -/
 inductive Says (H : Comp) (Q : Asked) (vk : Dg) (i : Nat) (m : Dg) : Prop where
   | one (s : Sig) (path : List Dg) (ok : SigOk H Q vk i m s path)
   | several (t : Word) (ks : List Dg) (asks : t ≠ 0#64) (key : vk = quorumKey H t ks) (hashed : QuorumIn H Q t ks)
@@ -370,8 +367,8 @@ inductive Says (H : Comp) (Q : Asked) (vk : Dg) (i : Nat) (m : Dg) : Prop where
 /-- The claims this book checks, for the instance `inst`, which `here` names. -/
 inductive Shown (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) (here : Word × Word × Word) : Dg → Prop where
   | order (o : Order) (runs : o.Runs H) (names : o.here = here) (hashed : o.Hashed H Q P) : Shown H Q P inst here (o.claim H P)
-  /-- A leg that its account's key says, with the account's count. -/
-  | leg (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word)
+  /-- A leg that its account's key says, for the account's nonce, which leaves a change of key to it. -/
+  | leg (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word) (few : nonce.toNat % 2 ^ keyDepth < legKeys)
       (hashed : ChainIn H Q Dg.zero (legOf tx key com d0 a d1 before vk inst nonce slot))
       (says : Says H Q vk nonce.toNat (chain H (legOf tx key com d0 a d1 before vk inst nonce slot))) :
       Shown H Q P inst here (chain H (legOf tx key com d0 a d1 before vk inst nonce slot))
@@ -381,7 +378,7 @@ inductive Shown (H : Comp) (Q : Asked) (P : Permutation) (inst : Dg) (here : Wor
       (took : Ran H Q before com d0 a d1 vk (chain H (legOf tx key com d0 a d1 before vk inst nonce slot))) :
       Shown H Q P inst here (chain H (legOf tx key com d0 a d1 before vk inst nonce slot))
   /-- The present key says that the account is to have the key `next`, for this instance. -/
-  | consent (vk key next : Dg) (n : Word) (hu : ChainIn H Q Dg.zero (handoverOf key next n))
+  | consent (vk key next : Dg) (n : Word) (few : n.toNat % 2 ^ keyDepth < changeKeys) (hu : ChainIn H Q Dg.zero (handoverOf key next n))
       (hashed : ChainIn H Q Dg.zero (consentOf vk (chain H (handoverOf key next n))))
       (sealed : ChainIn H Q Dg.zero (sealOf (chain H (consentOf vk (chain H (handoverOf key next n)))) inst))
       (says : Says H Q vk n.toNat (chain H (sealOf (chain H (consentOf vk (chain H (handoverOf key next n)))) inst))) :
@@ -752,17 +749,6 @@ def paidProg : SemM (W .u64) := do
 
 /-! ### The lanes of what a key says -/
 
-/-- A signature at `sig`, with the salt `salt`, of the digest `l` by the one-time key number `idx` of `vk`, whose siblings are at `ksib`. -/
-def signedM (l vk : DW) (idx salt sig ksib zero : W .u64) : SemM Unit := do
-  let z : DW := ⟨zero, zero, zero, zero⟩
-  let two ← constW 2#64
-  let lanes ← constW 32#64
-  let msg ← hashD l ⟨salt, zero, zero, zero⟩
-  let o ← callW two sig lanes (msg.wires ++ z.wires ++ [zero])
-  let key ← readD o
-  let x ← climbM ksib idx (BitVec.ofNat 64 keyDepth) key key
-  sameD x.1 vk
-
 /-- The claim that the key `vk` agrees to the account `key` having the key `next`, at the count `nonce`. -/
 def consentM (z vk key next : DW) (nonce zero : W .u64) : SemM DW := do
   let three ← constW 3#64
@@ -770,15 +756,14 @@ def consentM (z vk key next : DW) (nonce zero : W .u64) : SemM DW := do
   let u ← chainM z [key, next, ⟨three, nonce, zero, zero⟩]
   chainM z [vk, u, ⟨four, zero, zero, zero⟩]
 
-/-- What a key signs of the claim `y`. -/
-def sealM (z y inst : DW) (zero : W .u64) : SemM DW := do
-  let c ← constW 12#64
-  chainM z [y, inst, ⟨c, zero, zero, zero⟩]
-
-/-- The `n` members of the key `vk`, of whom `t` sign `m` with their number `idx`, and `t` is one or more. At `q` is the digest of the key before its tail,
+/-- The `n` members of the key `vk`, of whom `t` sign `m` for the nonce `idx`, which is one of the first `most` of its generation, and `t` is one or more. At `q` is the digest of the key before its tail,
 which is added here; then a lane a member, which those lanes are called for. The last of them goes on to the next claim, with the chain `acc`. -/
-def membersM (q n t : W .u64) (vk m : DW) (idx : W .u64) (acc target : DW) (here : W .u64 × W .u64 × W .u64) (inst : DW) (zero : W .u64) :
+def membersM (q n t : W .u64) (vk m : DW) (idx : W .u64) (most : Nat) (acc target : DW) (here : W .u64 × W .u64 × W .u64) (inst : DW) (zero : W .u64) :
     SemM (W .u64) := do
+  let low ← constW 1023#64
+  let place ← idx &&w low
+  let top ← constW (BitVec.ofNat 64 most)
+  requireLtW place top
   let some_ ← neZeroW n
   requireW some_
   let asks ← neZeroW t
@@ -814,7 +799,7 @@ def consentProg : SemM (W .u64) := do
   let (sig, ksib) ← consReadW p₄.toConsPtr
   let y ← consentM z vk key next nonce zero
   let m ← sealM z y inst zero
-  signedM m vk nonce salt sig ksib zero
+  signedM m vk nonce salt sig ksib zero changeKeys
   let acc' ← hashD acc y
   let q ← addKW p 8#64
   nextM q acc' target here inst
@@ -877,7 +862,7 @@ def legClaimProg : SemM (W .u64) := do
   let y ← chainM z [tx, key, com, ⟨d0, a, d1, zero⟩, before, vk, inst, ⟨one, nonce, slot, zero⟩]
   let acc' ← hashD acc y
   let q ← addKW p 14#64
-  membersM q n t vk y nonce acc' target here inst zero
+  membersM q n t vk y nonce legKeys acc' target here inst zero
 
 /-- `26`: a key of several agrees to a change of key. At `p`: the present key, the account, the next key, `(count, _)`, `(how many sign, how many there are)`, the
 digest of the key before its tail; then a lane a member. -/
@@ -902,7 +887,7 @@ def agreedProg : SemM (W .u64) := do
   let m ← sealM z y inst zero
   let acc' ← hashD acc y
   let q ← addKW p 8#64
-  membersM q n t vk m nonce acc' target here inst zero
+  membersM q n t vk m nonce changeKeys acc' target here inst zero
 
 /-- `27`: a member of a key of several, a lane each. At `p`: its one-time keys' root, `(whether it signs, the signature's salt)`, `(signature, siblings of the
 one-time key)`. Carried beside the claims' chain: the chain of the key so far, what is signed, the digest of the key before its tail, the count, and how many
@@ -931,7 +916,7 @@ def memberProg : SemM (W .u64) := do
   let _ ← withGuard signs (do
     let owed ← neZeroW need
     requireW owed
-    signedM m k idx salt sig ksib zero)
+    signedM m k idx salt sig ksib zero changeKeys)
   let less ← need -w one
   let need' ← muxW signs less need
   let p' ← addKW p 4#64

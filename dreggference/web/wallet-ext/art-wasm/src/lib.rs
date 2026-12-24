@@ -264,7 +264,7 @@ impl Desk {
                     return Err("The network's studio has other programs than this page. The page and the network were not made from one build.".into());
                 }
                 let of = kept::state(&bytes("the names' state", &names)?, &b.state().commitment(), &bytes("the doors' state", &doors)?);
-                if !kept::ACCOUNTS.contains(&bytes("the account", &account)?) || bytes::<32>("the state", &state)? != of {
+                if bytes::<32>("the account", &account)? != kept::ACCOUNT || bytes::<32>("the state", &state)? != of {
                     return Err(lies.into());
                 }
                 let piece = |(i, (r, e)): (usize, (&collection::Record, &collection::Envelope))| {
@@ -431,7 +431,7 @@ mod tests {
         let leg = book.place(Given::from_bytes(&mint).unwrap()).unwrap();
         book.take(&account, &[0; 50], &leg, collection::level(0).unwrap()).unwrap();
         let state = |b: &Book| hex::encode(kept::state(&names, &b.state().commitment(), &doors));
-        let show = |b: &Book| json!({ "studio": { "names": hex::encode(names), "doors": hex::encode(doors), "account": hex::encode(kept::ACCOUNTS[0]), "state": state(b) } });
+        let show = |b: &Book| json!({ "studio": { "names": hex::encode(names), "doors": hex::encode(doors), "account": hex::encode(kept::ACCOUNT), "state": state(b) } });
         assert!(d.call(json!({ "studio": { "names": hex::encode(names), "doors": hex::encode(doors), "account": hex::encode([7; 32]), "state": state(&book) } }).to_string().as_bytes(), &book.to_bytes()).is_err());
         assert!(d.call(show(&Book::new(studio())).to_string().as_bytes(), &book.to_bytes()).is_err());
         let all = ask(&mut d, show(&book), &book.to_bytes()).0;

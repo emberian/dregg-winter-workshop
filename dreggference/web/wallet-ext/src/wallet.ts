@@ -86,8 +86,10 @@ export type Disclosable = { commitment: string; leafIndex: string; asset: string
 
 /** One-time keys that signed: of `account`, the key `nonce`, on `digest`. */
 type Use = { account: string; nonce: string; digest: string };
-/** Messages one key may sign. A second is for an update whose batch went without it: it shows secrets, and leaves 128 bits. A third would not. */
-const A_KEY = 2;
+/** What the wallet's one-time keys signed: of an account in a vault, by nonce, the digest. */
+type SignedFor = Record<string, Record<string, string>>;
+/** One page of a site at a time: they share what is stored, and each of them could sign for the same nonce. */
+const alone = <T>(f: () => Promise<T>): Promise<T> => globalThis.navigator?.locks ? navigator.locks.request("solana2-one-time-keys", f) as Promise<T> : f();
 
 const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
   claimsSplit: "spendNotes", claimsMerge: "spendNotes", claimsRedeem: "spendNotes", claimsPay: "spendNotes" };
@@ -341,6 +343,8 @@ export class Wallet {
 
   async #approved(origin: string, request: Record<string, unknown>): Promise<Record<string, unknown>> {
     const pins = await this.pins(), name = (await this.network())?.name ?? null;
+    const update = request.update as Record<string, unknown> | undefined;
+    if (update) await this.#knows(update);
     const review = this.core.call<Review>({ review: { request, pins } });
     // A proof authorizes a spend of a note, the taking of a name and the move of a piece, and shows what is shown of a credential. It is made here and now, while the user looks on.
     const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes" || kind === "name" || kind === "piece";
@@ -352,11 +356,14 @@ export class Wallet {
       if (review.refused !== null && (presents || gated) && !this.own && origin !== OWN) throw new Error(DECLINED);
       if (review.refused !== null) throw new Error(presents || gated ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);
-      const update = request.update as Record<string, unknown> | undefined;
+      const authorize = () => this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown, random: random() } });
       // Where it goes now. The batch may have moved on while the user read.
       if (update) update.slot = await this.#slot();
-      const signed = this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown, random: random() } }), job = this.core.takeJob();
-      if (update) await this.#count(signed.uses as Use[]);
+      const signed = update ? await this.#write(() => alone(async () => {
+        const all = await this.#knows(update), signed = authorize();
+        await this.#keepUses(all, signed.uses as Use[]);
+        return signed;
+      })) : authorize(), job = this.core.takeJob();
       if (!job) return signed;
       const proved = await this.prove(job);
       if (presents) return { ...signed, admission: hex(proved) };
@@ -376,20 +383,30 @@ export class Wallet {
     return (await new Node(n.sequencer).next()).slot;
   }
 
-  /** Keep what the keys signed, before anybody is given it. A key that has signed all it may signs nothing else. */
-  #count(uses: readonly Use[]): Promise<void> {
-    return this.#write(async () => {
-      const vault = (await this.network())?.vault ?? "", all = (await this.store.get("oneTime") ?? {}) as Record<string, Record<string, string[]>>;
-      for (const { account, nonce, digest } of uses) {
-        const of = all[vault + "/" + account] ??= {}, on = of[nonce] ??= [];
-        if (Object.keys(of).some(n => BigInt(n) > BigInt(nonce))) throw new Error("The node shows an older state of the account than the wallet has signed for. Nothing was signed.");
-        if (on.includes(digest)) continue;
-        if (on.length >= A_KEY) throw new Error("The account's next one-time key has signed " + A_KEY + " updates that no batch took. It signs no other. Nothing was signed.");
-        on.push(digest);
-        for (const n of Object.keys(of)) if (BigInt(n) + 4n < BigInt(nonce)) delete of[n];
-      }
-      await this.store.set("oneTime", all);
-    });
+  /** Tell `update` for which nonces the wallet signed in its account, and in a link's. The module takes one that nothing was signed for (`step/keys.rs` `plan`): a one-time key signs one message, and what
+   *  no batch took is signed again with the next. */
+  async #knows(update: Record<string, unknown>): Promise<SignedFor> {
+    const vault = (await this.network())?.vault, all = (await this.store.get("signed") ?? {}) as SignedFor;
+    if (!vault) throw new Error("No network is pinned.");
+    const of = (account: string) => Object.keys(all[vault + "/" + account] ?? {});
+    update.signed = of(this.core.call<string>({ accountAt: { key: await this.oneTimeKey() } }));
+    const link = Object.values(update.what as Record<string, { link?: Record<string, unknown> } | null>)[0]?.link;
+    if (link) link.signed = of(this.core.call<{ address: string }>({ link: { vault, seed: link.seed } }).address);
+    return all;
+  }
+
+  /** Keep what the keys signed, before anybody is given it. */
+  async #keepUses(all: SignedFor, uses: readonly Use[]): Promise<void> {
+    const vault = (await this.network())!.vault;
+    for (const { account, nonce, digest } of uses) {
+      const of = all[vault + "/" + account] ??= {};
+      if (of[nonce] !== undefined && of[nonce] !== digest) throw new Error("This one-time key has signed something else. Nothing was signed.");
+      of[nonce] = digest;
+      // Of what is long over the last is enough: it says that the account was here.
+      const old = Object.keys(of).filter(n => BigInt(n) + 2048n < BigInt(nonce));
+      for (const n of old) delete of[n];
+    }
+    await this.store.set("signed", all);
   }
 
   /** The wallet asks itself for nothing. */

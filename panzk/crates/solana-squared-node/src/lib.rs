@@ -42,6 +42,7 @@ pub mod follow;
 pub mod front;
 pub mod handover;
 pub mod health;
+pub mod holder;
 pub mod journey;
 pub mod keystore;
 pub mod l1;

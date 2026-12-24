@@ -98,7 +98,7 @@ fn signed(st: &LegStatement, keyset: &Keyset, signers: &[(u8, &Device)]) -> Proo
 /// A leg of the wallet with the devices' signatures in it.
 fn signed_leg(p: &Proposer<'_>, m: &[u8], keyset: &Keyset, signers: &[(u8, &Device)], after: Digest, deltas: Vec<Delta>) -> Leg<Proof> {
     let st = p.leg_statement(m, solana_key(&wallet(keyset)), after, deltas.clone()).unwrap();
-    Leg { key: solana_key(&wallet(keyset)), commitment: after, deltas, proof: signed(&st, keyset, signers) }
+    Leg { skip: 0, key: solana_key(&wallet(keyset)), commitment: after, deltas, proof: signed(&st, keyset, signers) }
 }
 
 /// A leg of the wallet without them, and the signatures its aggregate is proved from.
@@ -114,7 +114,7 @@ fn stripped_leg(
         })
         .unzip();
     let proof = Proof::PqStripped { desc: VkDesc::PqWallet(keyset.clone()), approval };
-    (Leg { key: solana_key(&wallet(keyset)), commitment: after, deltas, proof }, signatures)
+    (Leg { skip: 0, key: solana_key(&wallet(keyset)), commitment: after, deltas, proof }, signatures)
 }
 
 fn pay(p: &mut Proposer<'_>, by: &SigningKey, nonce: u64, ix: Instruction, leg: impl FnOnce(&Proposer<'_>, &[u8]) -> Leg<Proof>) -> Result<(), BatchError> {

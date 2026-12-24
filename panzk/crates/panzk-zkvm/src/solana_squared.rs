@@ -112,7 +112,7 @@ use std::collections::BTreeMap;
 
 use crate::bushel_host::{Digest50, digest50};
 use dsig_solana_wire::claim_run::dg;
-use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE, carried};
+use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE, carried, next_first};
 use tree::Trie;
 
 pub type Digest = Digest50;
@@ -483,6 +483,8 @@ pub struct Leg<P> {
     pub commitment: Digest,
     pub deltas: Vec<Delta>,
     pub proof: P,
+    /// How many of the account's nonces it leaves out: what was signed for those is void after it.
+    pub skip: u64,
 }
 
 /// What a leg's proof states: the public words of a proof under the account's key.
@@ -558,7 +560,7 @@ pub enum Action<P> {
     Create { vk: Digest, floor: Option<Digest>, commitment: Digest, number: u64, admission: Option<P> },
     /// A new key for an account: authorized under the present one, and admitted by the floor. It names no
     /// transaction: it is done under a digest of what it does ([`Rules::handover_tx`]).
-    Upgrade { key: Key, vk: Digest, auth: P, admission: Option<P> },
+    Upgrade { key: Key, vk: Digest, skip: u64, auth: P, admission: Option<P> },
     /// The next deposit of the queue above.
     Deposit,
     /// The next deposit of the queue above, which no account can take: it leaves again, to the address it was for.
@@ -631,7 +633,7 @@ impl VkAccount {
         LegStatement {
             tx,
             key: g.key,
-            nonce: self.nonce,
+            nonce: self.nonce.saturating_add(g.skip),
             slot,
             before: self.commitment,
             after: g.commitment,
@@ -644,7 +646,7 @@ impl VkAccount {
         let mut v = self.clone();
         of_deltas(&g.deltas).for_each(|(a, n)| bump(&mut v.port, a, n));
         v.commitment = g.commitment;
-        v.nonce = self.nonce.checked_add(1).ok_or(Refused::Amount)?;
+        v.nonce = self.nonce.checked_add(g.skip).and_then(|n| n.checked_add(1)).ok_or(Refused::Amount)?;
         Ok(v)
     }
 }
@@ -785,20 +787,21 @@ impl State {
                 let v = VkAccount { vk: *vk, floor: *floor, commitment: *commitment, port, nonce: 0 };
                 s.accounts.put(key, Account::Vk(v))?;
             }
-            Action::Upgrade { key, vk, auth, admission } => {
+            Action::Upgrade { key, vk, skip, auth, admission } => {
                 let mut v = self.accounts.get(key)?.and_then(Account::as_vk).ok_or(Refused::NoSuchKeyAccount)?.clone();
-                let tx = (cfg.handover_tx)(key, v.nonce, vk);
+                let nonce = v.nonce.checked_add(*skip).ok_or(Refused::Amount)?;
+                let tx = (cfg.handover_tx)(key, nonce, vk);
                 if member(&self.done, &tx)? {
                     return Err(Refused::Done);
                 }
                 if !member(&self.registry, vk)? {
                     return Err(Refused::NotRegistered);
                 }
-                if !be.handover(&v.vk, &tx, key, v.nonce, vk, auth) {
+                if !be.handover(&v.vk, &tx, key, nonce, vk, auth) {
                     return Err(Refused::Handover);
                 }
                 admits(&v.floor, vk, admission)?;
-                (v.vk, v.nonce) = (*vk, v.nonce.checked_add(1).ok_or(Refused::Amount)?);
+                (v.vk, v.nonce) = (*vk, next_first(nonce).ok_or(Refused::Amount)?);
                 s.accounts.put(*key, Account::Vk(v))?;
                 insert(&mut s.done, &tx)?;
             }
@@ -946,7 +949,7 @@ mod tests {
             evidence: Some(Evidence::Bytecode(())),
             legs: legs
                 .iter()
-                .map(|(k, c, ds)| Leg {
+                .map(|(k, c, ds)| Leg { skip: 0,
                     key: d(*k),
                     commitment: d(*c),
                     deltas: ds.iter().map(|&(asset, delta)| Delta { asset, delta }).collect(),
@@ -963,7 +966,7 @@ mod tests {
     }
 
     fn upgrade(vk: u8) -> Action<()> {
-        Action::Upgrade { key: d(CELL), vk: d(vk), auth: (), admission: None }
+        Action::Upgrade { skip: 0, key: d(CELL), vk: d(vk), auth: (), admission: None }
     }
 
     fn batch() -> Vec<Action<()>> {
@@ -990,7 +993,7 @@ mod tests {
                 }
                 s = t;
             }
-            let cell = VkAccount { vk: d(FOLDED), floor: Some(d(FLOOR5)), commitment: d(90), port: vec![(USD, 200), (NATIVE, 30)], nonce: 3 };
+            let cell = VkAccount { vk: d(FOLDED), floor: Some(d(FLOOR5)), commitment: d(90), port: vec![(USD, 200), (NATIVE, 30)], nonce: 1_024 };
             assert_eq!(s.accounts.get(&d(CELL)).unwrap(), Some(&Account::Vk(cell)));
             assert_eq!((s.supply(USD), vault(&s, USD), s.fees), (460, 460, 5));
         });

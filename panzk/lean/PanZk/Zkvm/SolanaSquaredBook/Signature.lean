@@ -14,6 +14,8 @@ The digits of every signed message add up to one number (`sigSum`), so another m
   nearer the start than the first's, and its steps reach the first's: the last of them is a block that was hashed
   and whose digest is the value the first signature showed. Or the blocks hashed are `Broken`.
 * `sig_once_other`: the same of the first, on another chain. A key that signs twice has shown both.
+* `one_nonce`: a one-time key is good at one nonce. Two signatures under one key by the one-time key at one place are for one nonce, for the nonce's generation is in what the
+  one-time key is the digest of. So whatever keys an account has one after another, no one-time key signs for it again (`Rotation`).
 
 So a second signature made from a first one names an input of the hash for a digest the first one gave. The blocks are
 those of the two checks (`Q`), and the input is written down.
@@ -119,13 +121,44 @@ theorem path_leaf (nb : ¬ Broken H Q) : ∀ {l l' : List Dg} {i : Nat} {v v' r 
     · rw [ite_eq_right m] at h h'
       exact (block_inj nb h.1 h'.1 (path_leaf nb e' h.2 h'.2)).1
 
+theorem ends_length : ∀ (xs : List Dg) (m : Nat), (ends H xs m).length = xs.length
+  | [], _ => rfl
+  | _ :: l, m => by rw [ends, List.length_cons, List.length_cons, ends_length l]
+
+/-- Chains of one length with one digest, by blocks that were asked, have one start and the same blocks. -/
+theorem chainFrom_inj (nb : ¬ Broken H Q) : ∀ {l m : List Dg} {x y : Dg}, l.length = m.length → ChainIn H Q x l → ChainIn H Q y m →
+    chainFrom H x l = chainFrom H y m → x = y ∧ l = m
+  | [], [], _, _, _, _, _, e => ⟨e, rfl⟩
+  | [], _ :: _, _, _, len, _, _, _ => by simp at len
+  | _ :: _, [], _, _, len, _, _, _ => by simp at len
+  | _ :: _, _ :: _, _, _, len, hl, hm, e => by
+    obtain ⟨e₁, rfl⟩ := chainFrom_inj nb (by simpa using len) hl.2 hm.2 e
+    obtain ⟨rfl, rfl⟩ := block_inj nb hl.1 hm.1 e₁
+    exact ⟨rfl, rfl⟩
+
 /-! ## Signatures -/
 
 /-- Two signatures under one one-time key show values that end their chains in the same values. -/
 theorem sig_ends (nb : ¬ Broken H Q) {vk m₁ m₂ : Dg} {i : Nat} {s₁ s₂ : Sig} {p₁ p₂ : List Dg}
     (h₁ : SigOk H Q vk i m₁ s₁ p₁) (h₂ : SigOk H Q vk i m₂ s₂ p₂) :
     ends H s₁.shown (salted H m₁ s₁.salt) = ends H s₂.shown (salted H m₂ s₂.salt) :=
-  chain_eq nb h₁.2.2.2.2.2.1 h₂.2.2.2.2.2.1 (path_leaf nb (h₁.2.1.trans h₂.2.1.symm) h₁.2.2.2.2.2.2 h₂.2.2.2.2.2.2)
+  (chainFrom_inj nb (by rw [ends_length, ends_length, h₁.1, h₂.1]) h₁.2.2.2.2.2.1 h₂.2.2.2.2.2.1
+    (path_leaf nb (h₁.2.1.trans h₂.2.1.symm) h₁.2.2.2.2.2.2 h₂.2.2.2.2.2.2)).2
+
+theorem genOf_inj {i j : Nat} (hi : i < 2 ^ 64) (hj : j < 2 ^ 64) (e : genOf i = genOf j) : i / 2 ^ keyDepth = j / 2 ^ keyDepth := by
+  have e := congrArg (fun x : Dg => x.b.toNat) e
+  simp only [genOf, BitVec.toNat_ofNat] at e
+  rwa [Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hi), Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hj)] at e
+
+/-- **A one-time key is good at one nonce.** Two signatures under one key of an account, for nonces whose one-time keys are at one place, are for one nonce, or the blocks hashed are
+`Broken`. A key that comes back in a later generation has the same places and other nonces, and none of its one-time keys signs there. -/
+theorem one_nonce (nb : ¬ Broken H Q) {vk m₁ m₂ : Dg} {i j : Nat} {s₁ s₂ : Sig} {p₁ p₂ : List Dg} (hi : i < 2 ^ 64) (hj : j < 2 ^ 64)
+    (h₁ : SigOk H Q vk i m₁ s₁ p₁) (h₂ : SigOk H Q vk j m₂ s₂ p₂) (place : i % 2 ^ keyDepth = j % 2 ^ keyDepth) : i = j := by
+  have p := h₂.2.2.2.2.2.2
+  rw [← place] at p
+  have g := genOf_inj hi hj (chainFrom_inj nb (by rw [ends_length, ends_length, h₁.1, h₂.1]) h₁.2.2.2.2.2.1 h₂.2.2.2.2.2.1
+    (path_leaf nb (h₁.2.1.trans h₂.2.1.symm) h₁.2.2.2.2.2.2 p)).1
+  rw [← Nat.div_add_mod i (2 ^ keyDepth), ← Nat.div_add_mod j (2 ^ keyDepth), g, place]
 
 /-- **A one-time key signs once.** Two signatures with one one-time key of an account, of different messages: on some chain `j` the
 second shows a value `y` at a smaller digit than the first's `x`, and `k + 1` steps from `y` reach `x`. The last of those steps is a
@@ -173,6 +206,6 @@ theorem sig_once_other (nb : ¬ Broken H Q) {vk m₁ m₂ : Dg} {i : Nat} {s₁ 
       Q (walk H k y) Dg.zero ∧ H (walk H k y) Dg.zero = x :=
   sig_once nb h₂ h₁ (Ne.symm ne)
 
-#assert_std_axioms digit_below walk_inj path_leaf sig_ends sig_once sig_once_other
+#assert_std_axioms digit_below walk_inj path_leaf chainFrom_inj sig_ends genOf_inj one_nonce sig_once sig_once_other
 
 end PanZk.Zkvm.SolanaSquared.Book

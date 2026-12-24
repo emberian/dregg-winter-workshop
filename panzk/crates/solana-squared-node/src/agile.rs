@@ -10,13 +10,14 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::agile_verifier::Cell;
 use panzk_zkvm::solana_squared::agile::{Held, Move, Offers, Store, Terms, Wallet, context, impl_bytes, impl_of, defer, improve, mig_bytes, read_words, readings, steps, translation_bytes, write_words};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
-use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, short, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Moves, Root, home_of, short, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE};
 use serde_json::{Value, json};
 
 use crate::book::{PLAIN, address_of, unhex};
 use crate::bounty::{At, Desk, num, read, salt, text};
 use crate::config::{decode_hex_exact, load_secret_32};
+use crate::holder::Holder;
 use crate::wire::MempoolAction;
 
 #[derive(Debug, Subcommand)]
@@ -288,18 +289,19 @@ pub fn run(cmd: AgileCmd) -> Result<(), String> {
             Ok(())
         }
         AgileCmd::Fund { at, address, key, lamports, bounty } => {
-            let (d, keys, salt) = (Desk::new(&at)?, Keys::new(load_secret_32(&key)?), salt()?);
-            let (from, to) = (home_of(&keys.vk(), None, &PLAIN, 0), key_of(&decode_hex_exact("an address", &address)?));
+            let d = Desk::new(&at)?;
+            let (who, salt) = (Holder::load(&key, &d.inst)?, salt()?);
+            let (from, to) = (who.account, key_of(&decode_hex_exact("an address", &address)?));
             let less = i64::try_from(lamports).map_err(|_| "an amount")?;
             let s = d.ask("/state", None)?;
             let c = found(&s, "cells", |c| c["address"] == *address)?;
             let terms = Terms::read(&mut &unhex("terms", text(&c, "terms")?)?[..]).ok_or("not the terms of such an account")?;
             let m = if bounty { Move::Fund { bounty: lamports } } else { Move::Deposit { amounts: terms.assets.iter().map(|a| if *a == NATIVE { lamports } else { 0 }).collect() } };
-            let r = d.act("/submit", |slot| {
-                Ok(MempoolAction::AgileMove {
-                    address_hex: address.clone(), salt, move_hex: hex::encode(m.to_bytes()), shown_hex: String::new(), exits: vec![], fee: 0, other: Some(from),
-                    other_new_commitment: PLAIN, auth_hex: d.signed(&keys, &salt, [from, to], -less, slot)?, signer_pubkey_hex: None,
-                })
+            let r = d.act_as("/submit", &who, &salt, [from, to], |_| {
+                let (address_hex, move_hex) = (address.clone(), hex::encode(m.to_bytes()));
+                Ok((-less, Box::new(move |auth_hex| MempoolAction::AgileMove {
+                    address_hex, salt, move_hex, shown_hex: String::new(), exits: vec![], fee: 0, other: Some(from), other_new_commitment: PLAIN, auth_hex, signer_pubkey_hex: None,
+                })))
             })?;
             println!("{r}");
             Ok(())
@@ -337,11 +339,12 @@ pub fn run(cmd: AgileCmd) -> Result<(), String> {
             Ok(())
         }
         AgileCmd::Improve { of, offers, name, key } => {
-            let (d, keys, salt) = (Desk::new(&of.at)?, Keys::new(load_secret_32(&key)?), salt()?);
+            let d = Desk::new(&of.at)?;
+            let (who, salt) = (Holder::load(&key, &d.inst)?, salt()?);
             let o: Value = serde_json::from_slice(&read(&offers, "verifiers.json")?).map_err(|e| e.to_string())?;
-            let me = home_of(&keys.vk(), None, &PLAIN, 0);
-            let r = d.act("/improve", |slot| {
-                let (address, terms, held, _, _) = d.seen(&of.address)?;
+            let (me, address) = (who.account, key_of(&decode_hex_exact("an address", &of.address)?));
+            let r = d.act_as("/improve", &who, &salt, [address, me], |_| {
+                let (_, terms, held, _, _) = d.seen(&of.address)?;
                 let (to, cert, shows) = way(&o, &offers, "improvements", &held, &name)?;
                 // Of an account whose state the caller does not have, the root waits for its stewards.
                 let blind = terms.store == Store::Committed && of.state.is_none();
@@ -354,10 +357,10 @@ pub fn run(cmd: AgileCmd) -> Result<(), String> {
                 }
                 let told = if blind { String::new() } else { d.cell(&of.address, of.state.as_deref())?.told(&m) };
                 let prize = i64::try_from(held.prize(&terms, &to)).map_err(|_| "a prize")?;
-                Ok(MempoolAction::AgileMove {
-                    address_hex: of.address.clone(), salt, move_hex: hex::encode(m.to_bytes()), shown_hex: told, exits: vec![], fee: 0, other: Some(me),
-                    other_new_commitment: PLAIN, auth_hex: d.signed(&keys, &salt, [address, me], prize, slot)?, signer_pubkey_hex: None,
-                })
+                let (address_hex, move_hex) = (of.address.clone(), hex::encode(m.to_bytes()));
+                Ok((prize, Box::new(move |auth_hex| MempoolAction::AgileMove {
+                    address_hex, salt, move_hex, shown_hex: told, exits: vec![], fee: 0, other: Some(me), other_new_commitment: PLAIN, auth_hex, signer_pubkey_hex: None,
+                })))
             })?;
             println!("{r}");
             Ok(())

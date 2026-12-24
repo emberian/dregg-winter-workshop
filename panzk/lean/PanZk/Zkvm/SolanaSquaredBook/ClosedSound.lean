@@ -4,6 +4,7 @@ import PanZk.Zkvm.SolanaSquaredBook.ClosedProgramLane
 import PanZk.Zkvm.SolanaSquaredBook.ClosedPaid
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSent
 import PanZk.Zkvm.SolanaSquaredBook.ClosedStep
+import PanZk.Zkvm.SolanaSquaredBook.Signature
 
 /-!
 # What a proof of the closed step book settles
@@ -130,8 +131,9 @@ structure TakesKeys (H : Comp) (Q : Asked) (be : Backend E) (inst : Dg) : Prop w
     ∃ p, be.floor (wide (chain H (listOf root))) (wide vk) p = true
 
 /-- Such verifiers take the one-time signatures that the step's own region reads. -/
-theorem TakesKeys.sigs {inst : Dg} (keys : TakesKeys H Q be inst) : TakesSigs H Q be inst :=
-  fun tx key com d0 a d1 before vk nonce slot ps path h => keys.leg tx key com d0 a d1 before vk nonce slot (.one ps path h)
+theorem TakesKeys.sigs {inst : Dg} (keys : TakesKeys H Q be inst) : TakesSigs H Q be inst where
+  leg tx key com d0 a d1 before vk nonce slot ps path _ h := keys.leg tx key com d0 a d1 before vk nonce slot (.one ps path h)
+  change vk key next n ps path _ hu h := keys.consent vk key next n hu (.one ps path h)
 
 theorem wallet_good {n : Word} (h : n.toNat < lim) : goodSol (wallet n) = true := by
   simp only [wallet, goodSol, Bool.and_eq_true, decide_eq_true_eq, nar_wide]
@@ -201,13 +203,13 @@ theorem Shown.held {inst y : Dg} {here : Word × Word × Word} (takes : TakesOrd
       ⟨hashed.claim, fun _ _ _ _ _ e => (nomatch e), fun _ _ _ _ _ e => by cases e; exact hashed.items⟩
     simp only [Discharge.ok, evidenceOk, Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨⟨⟨shape.1, shape.2.1⟩, shape.2.2 p⟩, ok⟩
-  | leg tx key com d0 a d1 before vk nonce slot hashed says =>
+  | leg tx key com d0 a d1 before vk nonce slot _ hashed says =>
     obtain ⟨p, ok⟩ := keys.leg tx key com d0 a d1 before vk nonce slot says
     exact ⟨_, .leg tx key com d0 a d1 before vk nonce slot p ok, hashed, rfl⟩
   | ran tx key com d0 a d1 before vk nonce slot hashed took =>
     obtain ⟨p, ok⟩ := keys.ran tx key com d0 a d1 before vk nonce slot took
     exact ⟨_, .leg tx key com d0 a d1 before vk nonce slot p ok, hashed, rfl⟩
-  | consent vk key next n hu hashed sealed says =>
+  | consent vk key next n _ hu hashed sealed says =>
     obtain ⟨p, ok⟩ := keys.consent vk key next n hu says
     exact ⟨_, .consent vk key next n p hu ok, hashed, rfl⟩
   | floor root vk i sibs len listed list hashed =>
@@ -226,19 +228,19 @@ theorem shown_blocks (nb : ¬ Broken H Q) {inst : Dg} {here : Word × Word × Wo
   generalize e : chain H l = y at h
   cases h with
   | order o runs names hashed => exact .inl ⟨o, runs, names, chain_eq nb hl hashed.claim e⟩
-  | leg tx key com d0 a d1 before vk nonce slot hashed says =>
+  | leg tx key com d0 a d1 before vk nonce slot _ hashed says =>
     have el := chain_eq nb hl hashed e
     exact .inr (.inl ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, el, .inl (el ▸ says)⟩)
   | ran tx key com d0 a d1 before vk nonce slot hashed took =>
     have el := chain_eq nb hl hashed e
     exact .inr (.inl ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, el, .inr (el ▸ took)⟩)
-  | consent vk key next n hu hashed sealed says =>
+  | consent vk key next n _ hu hashed sealed says =>
     have el := chain_eq nb hl hashed e
     exact .inr (.inr (.inl ⟨vk, key, next, n, el, says⟩))
   | floor root vk i sibs len listed list hashed =>
     exact .inr (.inr (.inr ⟨root, vk, i, sibs, chain_eq nb hl hashed e, len, listed⟩))
 
-/-- **What a key of several says, as many of its keys signed**: `c` keys that are in its list, in their order there, each of which signed with its number `i`. -/
+/-- **What a key of several says, as many of its keys signed**: `c` keys that are in its list, in their order there, each of which signed for the nonce `i`. -/
 theorem Members.signed {i : Nat} {m : Dg} : ∀ {ks : List Dg} {c : Nat}, Members H Q i m ks c →
     ∃ l : List Dg, l.Sublist ks ∧ l.length = c ∧ ∀ k ∈ l, ∃ s path, SigOk H Q k i m s path
   | _, _, .none => ⟨[], .slnil, rfl, fun _ h => absurd h List.not_mem_nil⟩
@@ -255,12 +257,8 @@ theorem Members.le {i : Nat} {m : Dg} {ks : List Dg} {c : Nat} (h : Members H Q 
 
 /-! ### A key of several is no key of one
 
-A key of one is told by nothing but that a path of `keyDepth` levels leads from it to the digest of a chain from zero; a member of a key that was a subtree of
+A key of one is told by nothing but that a path of `keyDepth` levels leads from it to the digest of a chain from the number of a generation; a member of a key that was a subtree of
 it could sign for all. `quorumKey` is made so that the only such path goes down its tail to the chain of its members, which starts at its own block. -/
-
-theorem ends_length : ∀ (xs : List Dg) (m : Nat), (ends H xs m).length = xs.length
-  | [], _ => rfl
-  | _ :: l, m => by rw [ends, List.length_cons, List.length_cons, ends_length l]
 
 /-- Two chains with one digest, from `x` and from `y`: the same blocks from one start, or a block that was asked has the digest of a start. -/
 theorem comb_inj (nb : ¬ Broken H Q) {x y : Dg} : ∀ (n : Nat) {l m : List Dg}, l.length ≤ n → ChainIn H Q x l → ChainIn H Q y m →
@@ -317,11 +315,11 @@ theorem path_in_tail (nb : ¬ Broken H Q) {T : Dg} : ∀ (path : List Dg) {i : N
       · exact .inr (.inr ⟨_, _, q, e⟩)
       · exact .inr (.inr e)
 
-/-- **A key of several is no key of one.** A one-time signature under it shows a block that was asked whose digest is one of the two blocks that only such a
-key has: the block its chain starts at, or the block of its tail. So nobody signs for the members of a key, a member neither, without finding a block with
-one of those two digests, which a holder of the key has no more reason to know than anybody. -/
+/-- **A key of several is no key of one.** A one-time signature under it shows a block that was asked whose digest is one of three blocks that nothing is the digest of but by
+chance: the block its chain starts at, the block of its tail, or the number of a generation. So nobody signs for the members of a key, a member neither, without finding a block with
+one of those three digests, which a holder of the key has no more reason to know than anybody. -/
 theorem several_is_not_one (nb : ¬ Broken H Q) {t : Word} {ks : List Dg} (hq : QuorumIn H Q t ks) {i : Nat} {m : Dg} {s : Sig} {path : List Dg}
-    (h : SigOk H Q (quorumKey H t ks) i m s path) : ∃ a b, Q a b ∧ (H a b = tailBlock ∨ H a b = quorumHead t) := by
+    (h : SigOk H Q (quorumKey H t ks) i m s path) : ∃ a b, Q a b ∧ (H a b = tailBlock ∨ H a b = quorumHead t ∨ H a b = genOf i) := by
   obtain ⟨len, plen, _, _, _, hin, up⟩ := h
   have hE : (ends H s.shown (salted H m s.salt)).length = sigChains := by rw [ends_length, len]
   generalize ends H s.shown (salted H m s.salt) = E at hin up hE
@@ -332,12 +330,12 @@ theorem several_is_not_one (nb : ¬ Broken H Q) {t : Word} {ks : List Dg} (hq : 
   · rcases comb_inj nb E.length (Nat.le_refl _) hin hk e with ⟨z, _⟩ | ⟨a, b, q, e | e⟩
     · have z' : (0#64 : Word) = 13#64 := congrArg Dg.a z
       exact absurd z' (by decide)
-    · exact absurd e (block_ne_zero nb q)
-    · exact ⟨a, b, q, .inr e⟩
+    · exact ⟨a, b, q, .inr (.inr e)⟩
+    · exact ⟨a, b, q, .inr (.inl e)⟩
   · rcases List.eq_nil_or_concat E with rfl | ⟨E', x, rfl⟩
     · exact absurd hE (by decide)
     · rw [List.concat_eq_append] at hin e
-      simp only [chain, chainFrom_append] at e
+      simp only [chainFrom_append] at e
       exact ⟨_, _, (ChainIn.append.1 hin).2.1, .inl e⟩
   · exact ⟨a, b, q, .inl e⟩
 

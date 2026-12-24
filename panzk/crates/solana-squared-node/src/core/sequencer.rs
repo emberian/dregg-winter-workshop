@@ -700,7 +700,7 @@ impl Sequencer {
             return Ok(vec![reply(req_id, Err(format!("this network stands still at batch {}, which nobody can prove: nothing is taken", s.seq)))]);
         }
         c.know_draw(self.head.seq);
-        if let Err(e) = self.thoughts.add(&c.env, &self.head, &mut a) {
+        if let Err(e) = self.thoughts.add(&c.env, &self.head, a.does_mut()) {
             return Ok(vec![reply(req_id, Err(e))]);
         }
         let mut out = vec![];

@@ -323,7 +323,7 @@ export function createSession(chain: Chain) {
       return made;
     } }),
     /** An address of the ledger that nobody has used: that of a payment link made now. */
-    elsewhere: async () => (await checker()).call<{ address: string }>({ link: { seed: hex(crypto.getRandomValues(new Uint8Array(32))) } }).address,
+    elsewhere: async () => (await checker()).call<{ address: string }>({ link: { vault: hex(crypto.getRandomValues(new Uint8Array(32))), seed: hex(crypto.getRandomValues(new Uint8Array(32))) } }).address,
   };
 
   return {

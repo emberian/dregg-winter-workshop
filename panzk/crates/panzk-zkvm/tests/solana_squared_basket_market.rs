@@ -107,7 +107,7 @@ impl Net<'_> {
     fn other(&self, who: u8, tx: Digest, market: &[Delta]) -> Leg<Proof> {
         let (at, d) = (solana_key(&addr(who)), market.iter().map(|d| Delta { delta: -d.delta, ..*d }).collect::<Vec<_>>());
         let v = self.s.accounts.get(&at).unwrap().unwrap().as_vk().unwrap().clone();
-        let leg = |proof| Leg { key: at, commitment: v.commitment, deltas: d.clone(), proof };
+        let leg = |proof| Leg { skip: 0, key: at, commitment: v.commitment, deltas: d.clone(), proof };
         let unsigned = Proof::Signed { desc: VkDesc::Signer(addr(who)), signature: [0; 64] };
         let signature = key(who).sign(&v.states(tx, self.s.slot, &leg(unsigned)).digest()).to_bytes();
         leg(Proof::Signed { desc: VkDesc::Signer(addr(who)), signature })
@@ -131,7 +131,7 @@ impl Net<'_> {
     fn leg(&self, action: Move) -> Option<(Leg<Proof>, Deposits)> {
         let (after, deltas) = basket::moved(&self.k, &self.deposits, &action, self.s.slot).ok()?;
         let proof = Proof::BasketMarket(Box::new(MarketLeg { key: self.k.clone(), before: self.deposits.clone(), action }));
-        Some((Leg { key: Self::at(), commitment: basket::commitment(&after), deltas, proof }, after))
+        Some((Leg { skip: 0, key: Self::at(), commitment: basket::commitment(&after), deltas, proof }, after))
     }
 
     fn go(&mut self, tx: Digest, other: u8, action: Move) -> Result<(), String> {

@@ -116,7 +116,7 @@ fn action(t: &Transaction) -> Action<Option<Signature>> {
             deltas.push(Delta { asset: g.moves.asset, delta: g.moves.amount });
         }
         let proof = if let Auth::Signed(s) = &g.auth { Some(s.clone()) } else { None };
-        Leg { key: wide(&g.key), commitment: wide(&g.commitment), deltas, proof }
+        Leg { skip: 0, key: wide(&g.key), commitment: wide(&g.commitment), deltas, proof }
     };
     Action::Exec(Exec {
         tx: wide(&t.digest()),
@@ -283,7 +283,7 @@ fn claims_are_what_the_program_does_not_check() {
         fee: 7,
     };
     b.transaction(&t).unwrap();
-    b.upgrade(r(4), keys(1).vk()).unwrap();
+    b.upgrade(r(4), keys(1).vk(), Auth::Claimed).unwrap();
     let exec = b.run().unwrap();
     let mid = b.claims.iter().map(|c| c.digest(&INST).unwrap()).collect::<Vec<_>>();
     // Two legs, the evidence, the present key's consent, the floor.
@@ -292,7 +292,7 @@ fn claims_are_what_the_program_does_not_check() {
     assert_eq!(exec.statement.outs[0], 3);
     assert_eq!(b.ledger.get(&r(3)).unwrap().as_vk().unwrap().port, vec![(NATIVE, 0), (usd(), 200)]);
     let v = b.ledger.get(&r(4)).unwrap().as_vk().unwrap();
-    assert_eq!((v.vk, v.nonce), (wide(&keys(1).vk()), 1));
+    assert_eq!((v.vk, v.nonce), (wide(&keys(1).vk()), 1_024));
     // The kernel leaves the same.
     struct Any;
     impl Backend<Option<Signature>> for Any {
@@ -312,7 +312,7 @@ fn claims_are_what_the_program_does_not_check() {
             true
         }
     }
-    let up = Action::Upgrade { key: wide(&r(4)), vk: wide(&keys(1).vk()), auth: None, admission: None };
+    let up = Action::Upgrade { skip: 0, key: wide(&r(4)), vk: wide(&keys(1).vk()), auth: None, admission: None };
     let acts = [Action::Deposit, action(&t), up];
     let s = with_rules(0, &[put_in(r(1), 1_000)], &[&t], |cfg| kernel_of(&from).apply_all(cfg, &Any, &acts)).unwrap();
     // Done under one digest: the transaction's, and the book's of the upgrade.
@@ -385,7 +385,7 @@ fn the_program_refuses() {
     let m = Batch::new(INST, &from).leg_digest(&tx, &r(1), &good.legs[0].commitment, &good.legs[0].moves).unwrap();
     let salt = (0..).find(|salt| wire::digit_sum(&wire::salted(&m, *salt)) != wire::SIG_SUM).unwrap();
     let shown = keys(0).show(nonce, &m, salt);
-    assert_eq!(shown.one_time_key(&m), s.one_time_key(&m));
+    assert_eq!(shown.one_time_key(nonce, &m), s.one_time_key(nonce, &m));
     assert!(sig_ok(&keys(0).vk(), nonce, &m, s) && !sig_ok(&keys(0).vk(), nonce, &m, &shown));
     let mut loose = good.clone();
     loose.legs[0].auth = Auth::Signed(shown);
@@ -674,4 +674,250 @@ fn a_call_runs_or_goes_back() {
     b.bounce(payer, 5, home, salt).unwrap();
     b.deposit(r(1), 9).unwrap();
     both(&l, &b).unwrap();
+}
+
+/// An account of one secret, and what its holder does: pays lamports to itself, and has another key when that is due.
+struct Lived {
+    ledger: Ledger,
+    keys: Keys,
+    /// The account's address, which stays when its key changes.
+    at: Root,
+}
+
+impl Lived {
+    /// It has made `nonce` updates under its first key.
+    fn new(seed: u8, nonce: u64) -> Self {
+        let keys = Keys::new([seed; 32]);
+        let v = VkAccount { vk: wide(&keys.vk()), floor: None, commitment: wide(&r(1)), port: vec![(NATIVE, 0)], nonce };
+        Lived { ledger: Ledger::genesis(vec![(r(40), Account::Vk(v))], &[]).unwrap(), keys, at: r(40) }
+    }
+
+    fn nonce(&self, b: &Batch) -> u64 {
+        b.ledger().get(&self.at).unwrap().as_vk().unwrap().nonce
+    }
+
+    fn leg(&self, b: &Batch, salt: u64) -> Option<Transaction> {
+        self.leg_for(b, salt, self.nonce(b))
+    }
+
+    /// The same for the nonce `nonce`, the account's or a later one.
+    fn leg_for(&self, b: &Batch, salt: u64, nonce: u64) -> Option<Transaction> {
+        let (salt, moves) = ([salt, 40, 0, 0], Moves::default());
+        let tx = tx_of(&salt, &[], [self.at].into_iter());
+        let auth = Auth::Signed(self.keys.sign(nonce, &b.leg_digest_for(&tx, &self.at, &r(2), &moves, nonce)?)?);
+        Some(Transaction { salt, legs: vec![StepLeg { key: self.at, commitment: r(2), moves, auth }], ..Transaction::default() })
+    }
+
+    /// What a holder does before a leg, by itself.
+    fn change(&mut self, b: &mut Batch) {
+        let nonce = self.nonce(b);
+        let next = (0..CHOICES).map(|c| self.keys.next(nonce, c).unwrap()).find(|k| b.may_change(&self.at, &k.vk(), nonce)).unwrap();
+        b.change_key(self.at, next.vk(), self.keys.changes(&self.at, &next.vk(), nonce, &INST).unwrap()).unwrap();
+        self.keys = next;
+    }
+
+    /// `b` is run by the book and by L1 to one root, and is what the account goes on from.
+    fn settle(&mut self, b: Batch) {
+        both(&self.ledger, &b).unwrap();
+        assert!(b.claims().is_empty());
+        self.ledger = b.ledger().clone();
+    }
+}
+
+/// Whether L1 reads `s` as the consent of the key `vk`, of the generation `generation`, to `m`.
+fn consents(vk: &Root, generation: u64, m: &Root, s: &Signature) -> bool {
+    use dsig_solana_wire::ledger_run::{KEY_PATH, Run, SHOWN};
+    let le = |l: &[Root]| l.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let mut run = Run::consent([1; 32], [2; 32], *m, *vk, s.salt, generation);
+    let items = [&[SHOWN, s.shown.len() as u8][..], &le(&s.shown), &[KEY_PATH], &le(&s.path)].concat();
+    run.items(&dsig_solana_wire::keccak::HostKeccak256, &items).is_ok() && run.consents(&[2; 32], m, vk)
+}
+
+/// **An account goes on past its one-time keys.** Its holder makes 1,300 updates of it in 26 batches, more than one key can sign and past where it changes keys, and changes key when one is due, in the
+/// batch of the leg after. The book and L1's run take every batch without a claim. The nonce never comes back, and no one-time key signs twice. At the end the last one-time key of the key it
+/// has then takes its lamports out of a frozen vault, and that of its first key does not.
+#[test]
+fn an_account_goes_on_past_its_one_time_keys() {
+    let mut a = Lived::new(41, 0);
+    let first = a.keys.clone();
+    let (mut signed, mut changes) = (std::collections::BTreeSet::new(), 0);
+    for i in 0..26 {
+        let mut b = Batch::new(INST, &a.ledger);
+        for j in 0..50 {
+            if due(a.nonce(&b)) {
+                assert!(signed.insert((a.keys.vk(), a.nonce(&b) % 1_024)));
+                a.change(&mut b);
+                changes += 1;
+            }
+            assert!(signed.insert((a.keys.vk(), a.nonce(&b) % 1_024)));
+            b.transaction(&a.leg(&b, i * 50 + j).unwrap()).unwrap();
+        }
+        a.settle(b);
+    }
+    let v = a.ledger.get(&a.at).unwrap().as_vk().unwrap();
+    // 768 legs and the change under the first key; the 532 others under the second.
+    assert_eq!((changes, v.nonce, signed.len()), (1, 1_024 + 532, 1_301));
+    assert_eq!((v.vk, a.keys.generation()), (wide(&a.keys.vk()), 1));
+    assert_ne!(first.vk(), a.keys.vk());
+    // One secret holds the account still: who has it and the record knows the key.
+    let vk = narrow(&v.vk).unwrap();
+    assert_eq!(Keys::held([41; 32], &vk, v.nonce).unwrap().vk(), vk);
+    assert!(Keys::held([42; 32], &vk, v.nonce).is_none());
+    let m = dsig_solana_wire::wind_out::consent(&[2; 32], &a.at, &[7; 32]);
+    let last = a.keys.sign_last(&m);
+    assert!(consents(&vk, 1, &m, &last) && !consents(&vk, 0, &m, &last));
+    assert!(!consents(&vk, 1, &m, &first.sign_last(&m)) && !consents(&vk, 0, &m, &first.sign_last(&m)));
+}
+
+/// **What is left when a holder waits too long.** The last leg of a generation leaves a change of key, the change leaves the way out, and neither the book nor L1 takes a leg or a change by a
+/// one-time key that is not for it. So no account is left with nothing it can sign.
+#[test]
+fn a_change_of_key_is_always_left() {
+    // At 1,021 a leg, and then no other.
+    let mut a = Lived::new(42, 1_021);
+    let mut b = Batch::new(INST, &a.ledger);
+    b.transaction(&a.leg(&b, 0).unwrap()).unwrap();
+    a.settle(b);
+    let mut b = Batch::new(INST, &a.ledger);
+    assert!(a.leg(&b, 1).is_none(), "the holder's own code signs none");
+    // One that is signed all the same.
+    let tx = tx_of(&r(1), &[], [a.at].into_iter());
+    let m = b.leg_digest(&tx, &a.at, &r(2), &Moves::default()).unwrap();
+    let salt = (0..).find(|s| dsig_solana_wire::ledger_run::digit_sum(&dsig_solana_wire::ledger_run::salted(&m, *s)) == dsig_solana_wire::ledger_run::SIG_SUM).unwrap();
+    let forced = a.keys.show(1_022, &m, salt);
+    assert!(sig_ok(&a.keys.vk(), 1_022, &m, &forced));
+    let leg = StepLeg { key: a.at, commitment: r(2), moves: Moves::default(), auth: Auth::Signed(forced) };
+    b.transaction(&Transaction { salt: r(1), legs: vec![leg], ..Transaction::default() }).unwrap();
+    assert!(both(&a.ledger, &b).is_err());
+    // The change is taken, and the account goes on.
+    let mut b = Batch::new(INST, &a.ledger);
+    a.change(&mut b);
+    b.transaction(&a.leg(&b, 2).unwrap()).unwrap();
+    a.settle(b);
+    assert_eq!(a.ledger.get(&a.at).unwrap().as_vk().unwrap().nonce, 1_025);
+    // At 1,023 there is no change either: that one-time key is the way out.
+    let a = Lived::new(43, 1_023);
+    let next = a.keys.next(1_023, 0).unwrap().vk();
+    assert!(a.keys.changes(&a.at, &next, 1_023, &INST).is_none());
+    let m = dsig_solana_wire::ledger_run::change_of(&a.keys.vk(), &a.at, &next, 1_023, &INST)[1];
+    let mut b = Batch::new(INST, &a.ledger);
+    b.change_key(a.at, next, a.keys.sign_last(&m)).unwrap();
+    assert!(both(&a.ledger, &b).is_err());
+}
+
+/// **Nobody else changes a key, and a key of before signs nothing.** The book and L1 refuse a change that another key signed, one signed for another account's instance or another next key, and a leg
+/// by the key of before; and after a change back to it, its one-time keys sign nothing, for they are of its own generation.
+#[test]
+fn an_old_key_is_silent() {
+    let mut a = Lived::new(44, 5);
+    let (old, stranger) = (a.keys.clone(), Keys::new([45; 32]));
+    let next = old.next(5, 0).unwrap();
+    let refused = |by: Signature| {
+        let mut b = Batch::new(INST, &a.ledger);
+        b.change_key(a.at, next.vk(), by).unwrap();
+        assert!(both(&a.ledger, &b).is_err());
+    };
+    refused(stranger.changes(&a.at, &next.vk(), 5, &INST).unwrap());
+    refused(old.changes(&a.at, &next.vk(), 5, &r(9)).unwrap());
+    refused(old.changes(&a.at, &stranger.vk(), 5, &INST).unwrap());
+    assert!(Batch::new(INST, &a.ledger).change_key(a.at, next.vk(), old.changes(&a.at, &next.vk(), 4, &INST).unwrap()).is_err(), "for a nonce that is over");
+    refused(Signature { nonce: 5, ..old.changes(&a.at, &next.vk(), 4, &INST).unwrap() });
+    let mut b = Batch::new(INST, &a.ledger);
+    a.change(&mut b);
+    a.settle(b);
+    // A leg for the nonce the account has, by each one-time key of the old tree that its holder could show at that place.
+    let leg_by = |a: &Lived, keys: &Keys, nonce: u64| {
+        let mut b = Batch::new(INST, &a.ledger);
+        let tx = tx_of(&r(3), &[], [a.at].into_iter());
+        let m = b.leg_digest(&tx, &a.at, &r(2), &Moves::default()).unwrap();
+        let auth = Auth::Signed(Signature { nonce: a.nonce(&b), ..keys.sign(nonce, &m).unwrap() });
+        let leg = StepLeg { key: a.at, commitment: r(2), moves: Moves::default(), auth };
+        b.transaction(&Transaction { salt: r(3), legs: vec![leg], ..Transaction::default() }).unwrap();
+        both(&a.ledger, &b)
+    };
+    assert!(leg_by(&a, &old, 0).is_err() && leg_by(&a, &old, 5).is_err());
+    leg_by(&a, &a.keys, 1_024).unwrap();
+    // Back to the first key, in the third generation: the place is that of one it has not used, and it is no key of that nonce.
+    let mut b = Batch::new(INST, &a.ledger);
+    b.change_key(a.at, old.vk(), a.keys.changes(&a.at, &old.vk(), 1_024, &INST).unwrap()).unwrap();
+    a.settle(b);
+    assert_eq!(a.ledger.get(&a.at).unwrap().as_vk().unwrap().nonce, 2_048);
+    assert!(leg_by(&a, &old, 0).is_err());
+}
+
+/// **What was signed and lost is void, and is signed again with the next one-time key.** The same payment is signed for three batches, each time for a later nonce. The last is taken, by the book and by L1,
+/// and the account goes on after it; the tries before it are for nonces that are over, and the one after it is a transaction that was done. So is a change of key that leaves nonces out.
+#[test]
+fn a_payment_is_signed_again_with_the_next_one_time_key() {
+    let mut a = Lived::new(46, 5);
+    // For slots that go by without it.
+    let lost: Vec<Transaction> = (5..8)
+        .map(|n| {
+            let mut b = Batch::new(INST, &a.ledger);
+            let t = a.leg_for(&b, 1, n).unwrap();
+            b.tick();
+            a.settle(b);
+            t
+        })
+        .collect();
+    let mut b = Batch::new(INST, &a.ledger);
+    let t = a.leg_for(&b, 1, 8).unwrap();
+    b.transaction(&t).unwrap();
+    // Another payment signed for a nonce left out, in this very batch, and the first one again for a later nonce.
+    assert!(b.clone().transaction(&a.leg_for(&b, 2, 7).unwrap()).is_err() && b.clone().transaction(&a.leg_for(&b, 1, 9).unwrap()).is_err());
+    assert!(lost.iter().all(|t| b.clone().transaction(t).is_err()));
+    a.settle(b);
+    assert_eq!(a.ledger.get(&a.at).unwrap().as_vk().unwrap().nonce, 9);
+    // One signed for a slot that is over is no signature, though its nonce is still to come.
+    let mut b = Batch::new(INST, &a.ledger);
+    let late = a.leg_for(&b, 3, 12).unwrap();
+    b.tick();
+    b.transaction(&late).unwrap();
+    assert!(both(&a.ledger, &b).is_err());
+    // A signature for one nonce that says another.
+    let mut b = Batch::new(INST, &a.ledger);
+    let mut t = a.leg_for(&b, 3, 12).unwrap();
+    let Auth::Signed(s) = &mut t.legs[0].auth else { unreachable!() };
+    s.nonce = 11;
+    b.transaction(&t).unwrap();
+    assert!(both(&a.ledger, &b).is_err());
+    // The nonce of a generation that signs changes alone, from where the account stands.
+    let mut b = Batch::new(INST, &a.ledger);
+    let next = a.keys.next(9, 0).unwrap();
+    b.change_key(a.at, next.vk(), a.keys.changes(&a.at, &next.vk(), 1_022, &INST).unwrap()).unwrap();
+    a.keys = next;
+    b.transaction(&a.leg_for(&b, 4, 1_100).unwrap()).unwrap();
+    a.settle(b);
+    assert_eq!(a.ledger.get(&a.at).unwrap().as_vk().unwrap().nonce, 1_101);
+}
+
+/// What a holder signs for next ([`plan`]), over whatever it signed and nobody took: no nonce twice for a leg, a change for one of its own, and always something.
+#[test]
+fn a_holder_has_a_next() {
+    use super::{CHANGE_PLACES, JUMP, Plan, plan, plan_shared};
+    let leg = |leg| Some(Plan { change: None, leg });
+    assert_eq!((plan(0, &[], 0, 9), plan(0, &[0, 1], 0, 9), plan(2, &[0, 1], 0, 9)), (leg(0), leg(2), leg(2)));
+    // Somebody else has signed; the draw says where the next key begins.
+    assert_eq!(plan(3, &[0, 1], 0, JUMP + 9), Some(Plan { change: Some(1_022), leg: 1_033 }));
+    // The change was lost: it is the same one, and the leg after it another.
+    assert_eq!(plan(3, &[0, 1, 1_022, 1_033], 0, 77), Some(Plan { change: Some(1_022), leg: 1_034 }));
+    assert_eq!(plan(3, &[0, 1, 1_022, 1_033], 1, 77), Some(Plan { change: Some(1_021), leg: 1_034 }));
+    assert_eq!(plan(1_035, &[0, 1, 1_022, 1_033, 1_034], 0, 77), leg(1_035));
+    // By many tries that were lost the change comes sooner.
+    let tries: Vec<u64> = (0..768).collect();
+    assert_eq!(plan(0, &tries, 0, 0), Some(Plan { change: Some(1_022), leg: 1_024 }));
+    assert_eq!((plan(1_010, &[1_009], 0, 0).unwrap().change, plan(1_023, &[1_022], 0, 0)), (Some(1_022), None));
+    // Any account, whatever is lost: what is signed is new, or a change.
+    let (mut now, mut signed) = (0, vec![]);
+    for i in 0..5_000u64 {
+        let p = plan(now, &signed, 0, i * 7).unwrap();
+        assert!(!signed.contains(&p.leg) && p.leg >= now && p.leg % 1_024 < CHANGE_PLACES && p.change.is_none_or(|c| c % 1_024 == 1_022 && c >= now));
+        signed.extend(p.change);
+        signed.push(p.leg);
+        if i % 5 == 0 {
+            now = p.leg + 1;
+        }
+    }
+    assert!(now > 4 * 1_024);
+    assert_eq!((plan_shared(1, &[], 5), plan_shared(1, &[70], 5), plan_shared(1, &[0], 5)), (70, 71, 70));
 }

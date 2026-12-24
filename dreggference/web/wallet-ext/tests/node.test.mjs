@@ -39,27 +39,43 @@ test("a pin has the ledger's programs, or was made before there were any", () =>
   for (const bad of [{ programs: [h(32)] }, { solana: h(50), programs: [h(31)] }, { solana: h(32) }, { solana: h(50), programs: {} }, { oneTime: "yes" }, { sealers: h(50) }, { sealers: true }]) assert.throws(() => readNetwork({ ...old, ...bad }));
 });
 
-test("a one-time key signs one update, and a second only where no batch took the first", async () => {
-  const h = n => "11".repeat(n), kept = new Map([["network", { name: "n", rpc: "https://rpc.example", sequencer: "https://node.example", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156), oneTime: true }]]);
-  let slot = "7", signs = "";
-  const seen = [], core = { open() {}, takeJob: () => undefined, call(r) {
+test("the wallet keeps which one-time keys signed, in each vault, before it gives a signature", async () => {
+  const h = (x, n) => x.repeat(n), net = vault => ({ name: "n", rpc: "https://rpc.example", sequencer: "https://node.example", bridge: h("11", 32), vault, chain: h("11", 50), instance: h("11", 32), anchor: h("11", 156), oneTime: true });
+  const kept = new Map([["network", net(h("aa", 32))]]), told = [], signed = [];
+  let slot = "7", fails = false;
+  // A module that takes the first nonce from the account's on that it is not told of, as `plan` does.
+  const next = (now, l) => l.reduce((n, x) => BigInt(x) >= n ? BigInt(x) + 1n : n, BigInt(now)).toString();
+  const core = { open() {}, takeJob: () => undefined, call(r) {
     if (r === "account") return { address: "me" };
+    if (r.oneTimeKeyIn) return "key of " + r.oneTimeKeyIn.vault;
+    if (r.accountAt) return "at " + r.accountAt.key;
+    if (r.link) return { address: "link " + r.link.seed + r.link.vault };
     if (r.review) return { title: "", effects: [], shown: "s", refused: null };
-    if (r.authorize) { const u = r.authorize.request.update; seen.push(u.slot); return { auth: ["00"], uses: [{ account: "a", nonce: u.nonce, digest: signs + u.slot + u.salt }] }; }
+    if (r.authorize) {
+      const u = r.authorize.request.update, link = u.what.give?.link, vault = r.authorize.pins.vault;
+      told.push([u.slot, [...u.signed], link && [...link.signed]]);
+      const uses = [{ account: "at key of " + vault, nonce: next(u.nonce, u.signed), digest: "d" + u.slot + u.salt }];
+      if (link) uses.push({ account: "link " + link.seed + vault, nonce: next(link.nonce, link.signed), digest: "l" + u.slot });
+      signed.push(...uses);
+      return { auth: ["00"], uses };
+    }
   } };
-  const wallet = new Wallet(core, { get: async k => structuredClone(kept.get(k)), set: async (k, v) => { kept.set(k, structuredClone(v)); } }, async kind => kind === "intent" ? "s" : true, async () => new Uint8Array());
+  const wallet = new Wallet(core, { get: async k => structuredClone(kept.get(k)), set: async (k, v) => { if (fails && k === "signed") throw new Error("The disk is full."); kept.set(k, structuredClone(v)); } }, async kind => kind === "intent" ? "s" : true, async () => new Uint8Array());
   await wallet.create(await backupOf(new Uint8Array(32).fill(1)), "correct horse battery");
   const fetched = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({ ok: { seq: "1", slot } }));
   try {
-    const sign = (nonce, salt) => wallet.approve({ update: { nonce, salt, slot: "0" } });
-    await sign("3", "x"); await sign("3", "x");
-    assert.deepEqual(seen, ["7", "7"], "the slot is the node's when the user has said yes");
-    slot = "8"; await sign("3", "x");
-    slot = "9"; await assert.rejects(sign("3", "x"), /signs no other/);
-    slot = "8"; await sign("3", "x");
-    slot = "9"; await sign("4", "y");
-    await assert.rejects(sign("3", "z"), /older state/);
+    const sign = (nonce, salt, what = { leave: { to: "x" } }) => wallet.approve({ update: { nonce, salt, what, slot: "0" } }), give = { give: { link: { seed: "5e", nonce: "0" } } };
+    await sign("3", "x"); slot = "8"; await sign("3", "x"); slot = "9"; await sign("3", "x", give); slot = "10"; await sign("3", "x", give);
+    assert.deepEqual(told, [["7", [], undefined], ["8", ["3"], undefined], ["9", ["3", "4"], []], ["10", ["3", "4", "5"], ["0"]]], "the slot is the node's when the user has said yes");
+    // Two at once, and another network at the same nonce.
+    await Promise.all([sign("3", "y"), sign("3", "z")]);
+    kept.set("network", net(h("bb", 32))); await sign("3", "x");
+    assert.deepEqual(told.at(-1), ["10", [], undefined], "in another vault nothing was signed yet");
+    const keys = signed.map(u => u.account + "/" + u.nonce);
+    assert.equal(new Set(keys).size, keys.length, "no one-time key has signed twice");
+    // What cannot be kept is not given.
+    fails = true; await assert.rejects(sign("3", "w"), /disk is full/);
   } finally { globalThis.fetch = fetched; }
 });
 

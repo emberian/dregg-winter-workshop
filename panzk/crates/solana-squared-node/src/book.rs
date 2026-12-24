@@ -67,6 +67,7 @@ use serde_json::{Value, json};
 use crate::again::Script;
 use crate::config::{L1ExecutionKind, NetworkManifest, decode_hex_exact};
 use crate::doors::{self, Doors, DoorsEnv};
+use crate::holder::TAKEN;
 use crate::names::{self, Names, is_names};
 use panzk_zkvm::solana_squared::collection::Book as Studio;
 use crate::markets::{self, MarketAct, Markets, MarketsEnv};
@@ -1382,6 +1383,25 @@ impl Work {
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
             MempoolAction::TransferOrExit { .. } => self.transfer(action).map(|()| Value::Null),
+            MempoolAction::ChangeKey { account, next, auth_hex, then } => {
+                let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
+                if vk_account(self.batch.ledger(), account)?.floor.is_some() {
+                    return Err("an account with a floor changes its key by what its floor asks".into());
+                }
+                if !self.batch.may_change(account, next, by.nonce) {
+                    return Err(TAKEN.into());
+                }
+                self.batch.change_key(*account, *next, by).map_err(why)?;
+                match then.as_deref() {
+                    None => none,
+                    // The kinds that run as they come. What waits for the batch's end is signed for an account as it was.
+                    Some(
+                        a @ (MempoolAction::ChangeKey { .. } | MempoolAction::CreateAccount { .. } | MempoolAction::TransferOrExit { .. } | MempoolAction::AgentMove { .. } | MempoolAction::AgileMove { .. }
+                        | MempoolAction::BountyFund { .. } | MempoolAction::BountyImprove { .. } | MempoolAction::Shield { .. }),
+                    ) => self.act(env, a, beside),
+                    Some(_) => Err("this does not go in one action with a change of key: send the change first".into()),
+                }
+            }
             MempoolAction::AcrossInstances { salt, legs, fee } => {
                 let proofs = legs.iter().map(AcrossLeg::proof).collect::<Result<_, _>>()?;
                 let legs = legs.iter().map(|l| StepLeg { key: l.account, commitment: l.commitment, moves: Moves { lamports: l.lamports, asset: l.asset, amount: l.amount }, auth: Auth::Claimed });
@@ -1493,7 +1513,7 @@ impl Work {
                 let (vk, key) = (vk_of(&next), key_of(&decode_hex_exact("address_hex", address_hex)?));
                 let floor = vk_account(self.batch.ledger(), &key)?.floor.is_some();
                 self.register(vk);
-                self.batch.upgrade(key, vk).map_err(why)?;
+                self.batch.upgrade(key, vk, Auth::Claimed).map_err(why)?;
                 self.proofs.push(Proof::Signed { desc: now, signature: decode_hex_exact("consent_signature_hex", consent_signature_hex)? });
                 if floor {
                     if let VkDesc::Vault { floor, circuit, .. } = &next {
@@ -1965,6 +1985,7 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::AgentMove { address_hex, with, .. } => address(address_hex).into_iter().chain(with.iter().map(|w| w.account)).collect(),
         MempoolAction::CreateAccount { vk, commitment, number, .. } => vec![home_of(vk, None, commitment, *number)],
         MempoolAction::TransferOrExit { from, to, .. } => std::iter::once(*from).chain(*to).collect(),
+        MempoolAction::ChangeKey { account, then, .. } => std::iter::once(*account).chain(then.iter().flat_map(|a| touches(env, a))).collect(),
         MempoolAction::AcrossInstances { legs, .. } => legs.iter().map(|l| l.account).collect(),
         MempoolAction::SettleBelow(s) => s.touches(),
         MempoolAction::FissionOrder { owner_key, .. } => vec![*owner_key],
@@ -2071,6 +2092,7 @@ impl Draft {
     pub fn at_risk(&self, a: &MempoolAction) -> u64 {
         match a {
             MempoolAction::TransferOrExit { lamports, token_amount, fee, .. } => lamports.saturating_add(self.worth(*token_amount)).saturating_add(*fee),
+            MempoolAction::ChangeKey { then, .. } => then.as_ref().map_or(0, |a| self.at_risk(a)),
             MempoolAction::FissionOrder { sell, amount, fee, .. } => (if *sell { self.worth(*amount) } else { *amount }).saturating_add(*fee),
             MempoolAction::ShieldedSwap { sell, amount, .. } => if *sell { self.worth(*amount) } else { *amount },
             MempoolAction::ShieldedExit { lamports, fee, .. } => lamports.saturating_add(*fee),
@@ -2691,7 +2713,7 @@ fn told_of(data: &[u8]) -> Option<Told> {
                 16
             }
             10 => 4,
-            11 => 32,
+            11 => 36,
             12 => {
                 deposits.push(entry(0, 12, VALUE, root(w, 16)?)?);
                 20
@@ -2913,6 +2935,66 @@ mod tests {
         assert!(why.contains("the vault's own address"), "{why}");
     }
 
+    /// A change of key and the payment that the next key signs are one action, on a vault whose batches Solana checks by proof: both are in the batch, without a claim, or neither. Afterwards the
+    /// account is where it was and its next key signs for it.
+    #[test]
+    fn a_change_of_key_goes_with_what_it_signs() {
+        let dir = tempfile::tempdir().unwrap();
+        let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into() };
+        let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
+        let m = generate_cluster_configs(&options).unwrap().manifest;
+        let env = |n: u8| Env::new(&m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, &m).unwrap();
+        let mut t = Two { sequencer, member, state, records: vec![] };
+        assert!(t.member.claimless);
+        let (inst, first, to) = (t.member.inst, Keys::new([1; 32]), [0xE1; 32]);
+        let at = home_of(&first.vk(), None, &PLAIN, 0);
+        // Lamports out to L1, by `keys` for `nonce`.
+        let leaves = |keys: &Keys, nonce: u64, slot: u64, n: u64| {
+            let salt = [n, slot, nonce, 7];
+            let tx = tx_of(&salt, &[Crossing::value(key_of(&to), n)], std::iter::once(at));
+            let leg = Claim::Leg { tx, key: at, commitment: PLAIN, moves: Moves::lamports(-(n as i64)), before: PLAIN, vk: keys.vk(), nonce, slot };
+            MempoolAction::TransferOrExit {
+                salt, from: at, from_new_commitment: PLAIN, to: None, to_new_commitment: None, to_new_vk: None, exit_recipient_hex: Some(hex::encode(to)), lamports: n, asset: NATIVE, token_amount: 0,
+                fee: 0, auth_hex: hex::encode(keys.sign(nonce, &leg.digest(&inst).unwrap()).unwrap().to_bytes()), signer_pubkey_hex: None,
+            }
+        };
+        let change = |from: &Keys, next: &Keys, nonce: u64, then: Option<MempoolAction>| MempoolAction::ChangeKey {
+            account: at, next: next.vk(), auth_hex: hex::encode(from.changes(&at, &next.vk(), nonce, &inst).unwrap().to_bytes()), then: then.map(Box::new),
+        };
+        t.batch(&[], vec![MempoolAction::CreateAccount { vk: first.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None }], &[]);
+        let slot = t.state.ledger.slot + 1;
+        t.batch(&[(address_of(&at), 9_000)], vec![leaves(&first, 0, slot, 1_000)], &[]);
+        let has = |t: &Two| {
+            let v = t.state.ledger.get(&at).unwrap().as_vk().unwrap();
+            (narrow(&v.vk).unwrap(), v.nonce, net(&v.port, NATIVE))
+        };
+        assert_eq!(has(&t), (first.vk(), 1, 8_000));
+        let next = first.next(1, 0).unwrap();
+        // More than there is, or signed by the old key: the change is not made either.
+        let slot = t.state.ledger.slot + 1;
+        let bad = [change(&first, &next, 1, Some(leaves(&next, 1_024, slot, 8_001))), change(&first, &next, 1, Some(leaves(&first, 1, slot, 10)))];
+        // And one with something that waits for the batch's end.
+        let waits = change(&first, &next, 1, Some(MempoolAction::NameLetter { envelope_hex: String::new() }));
+        let a = t.batch(&[], bad.into_iter().chain([waits]).collect(), &[]);
+        assert!(a.results.iter().all(Result::is_err), "{:?}", a.results);
+        assert_eq!(has(&t), (first.vk(), 1, 8_000));
+        let slot = t.state.ledger.slot + 1;
+        let a = t.batch(&[], vec![change(&first, &next, 1, Some(leaves(&next, 1_024, slot, 3_000)))], &[]);
+        assert!(a.results.iter().all(Result::is_ok) && a.batch.claims().is_empty(), "{:?}", a.results);
+        assert_eq!((a.exits.len(), has(&t)), (1, (next.vk(), 1_025, 5_000)));
+        // What whoever settles the batch reads of its data has the exit after the change.
+        assert_eq!(flows_of(&a.data).unwrap().1.len(), 1);
+        // The next one alone; and the old key signs no more.
+        let (slot, third) = (t.state.ledger.slot + 1, next.next(1_025, 3).unwrap());
+        let a = t.batch(&[], vec![leaves(&next, 1_025, slot, 5), change(&next, &third, 1_026, None)], &[]);
+        assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+        assert_eq!(has(&t), (third.vk(), 2_048, 4_995));
+        let slot = t.state.ledger.slot + 1;
+        assert!(t.batch(&[], vec![leaves(&first, 1, slot, 5)], &[]).results[0].is_err());
+    }
+
     /// Names on a vault whose batches Solana checks by proof: a batch that registers some leaves nothing to be shown, its proof has room, a member that makes it again gets
     /// the same root, and a ledger with another directory beside it does not read.
     #[test]
@@ -2937,22 +3019,22 @@ mod tests {
         };
         let name = |name: &str, n: u8, replaces: Option<u64>| by(Qrom128, name, n, replaces);
         let before = t.state.names.clone();
-        // Deposits to addresses that begin like the directory's accounts, before anybody has a name, take none of their places.
-        let like = |g: u64| {
+        // Deposits to addresses that begin like the directory's account, before anybody has a name, do not take its place.
+        let like = |n: u8| {
             let mut a = [0; 32];
-            a[..4].copy_from_slice(&crate::book::address_of(&names::account(g))[..4]);
-            a[31] = 1;
+            a[..4].copy_from_slice(&crate::book::address_of(&names::account())[..4]);
+            a[31] = n;
             a
         };
-        t.batch(&[(like(0), 1), (like(1), 1), (like(15), 1)], vec![], &[]);
-        assert!([0, 1, 15].iter().all(|g| t.state.ledger.get(&key_of(&like(*g))).is_none()), "they go back");
+        t.batch(&[(like(1), 1), (like(2), 1)], vec![], &[]);
+        assert!([1, 2].iter().all(|n| t.state.ledger.get(&key_of(&like(*n))).is_none()), "they go back");
         let a = t.batch(&[], vec![name("alice", 1, None), name("alice", 2, None), name("bob", 2, None), by(Fast128, "carol", 3, None)], &[]);
         assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true, false], "a name is one owner's, and its proof is as strong as the network's");
         assert!(a.results[3].as_ref().unwrap_err().contains("Fast128"));
         assert!(a.batch.claims().is_empty());
         let entries = names_of(&a.data).unwrap().entries;
         assert_eq!(entries.len(), 2);
-        let key = names::current(&t.state.ledger).unwrap().1;
+        let key = names::account();
         assert_eq!(t.commitment(&key), wide(&names::commitment(&t.state.names, &t.state.studio, &doors::NONE)));
         // A batch without names keeps the root, and the next with some moves it again.
         let kept = t.commitment(&key);
@@ -2996,7 +3078,7 @@ mod tests {
         assert!(a.batch.claims().is_empty());
         let told = names_of(&a.data).unwrap();
         assert_eq!((told.pieces.len(), told.entries.len(), t.state.studio.records.len()), (names::MOST_PIECES, 1, names::MOST_PIECES));
-        let at = names::current(&t.state.ledger).unwrap().1;
+        let at = names::account();
         assert_eq!(t.commitment(&at), wide(&names::commitment(&t.state.names, &t.state.studio, &doors::NONE)));
         // A ledger with another studio beside it does not read.
         let mut other = t.state.clone();

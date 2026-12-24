@@ -24,7 +24,7 @@ that takes a call in has done one or the other. Or it may be an **account** of a
 
 **What it leaves as claims**: a claim is a digest of a statement somebody else must check (`Meaning`, in `Sound`):
 accepted evidence for writes, the present key's consent to a change of key, that a key refines a floor, and a leg whose proof
-is not one the book reads. A leg may instead carry a one-time signature under the account's key, which `sig` checks here
+is not one the book reads. A leg and a change of key may instead carry a one-time signature under the account's key, which `sig` checks here
 (`SigOk`): hash chains, four to a lane. **A run without claims asks nothing further of its verifier.**
 
 The public outputs are the number of actions and the digests of the claims, of the entries taken in and of the exits.
@@ -42,7 +42,9 @@ set_option autoImplicit false
 
 /-! ## One-time signatures
 
-A key is the root of a tree of `2^keyDepth` one-time keys; the account's nonce says which one signs. A one-time key is the
+A key is the root of a tree of `2^keyDepth` one-time keys; the account's nonce says which one signs, by its remainder. By its quotient it says of which
+**generation** the key is, and a one-time key is of one generation: what it is the digest of starts at that number (`genOf`). A change of key goes on to the first nonce of the next generation, so
+an account never runs out of one-time keys, and none of them is good at two nonces (`Rotation`). A one-time key is the
 digest of the ends of `sigChains` hash chains, each three steps long. The digest to sign is hashed with a number the signer
 looks for, until the base-four digits of the result add up to `sigSum`. The signature shows one value of each chain: the one
 as many steps from the chain's start as the chain's digit. A greater digit is nearer the end, so whoever has a signature can
@@ -97,12 +99,21 @@ def saltOf (s : Word) : Dg := ⟨s, 0#64, 0#64, 0#64⟩
 /-- The number whose digits a signature of `m` with the salt `s` opens. -/
 def salted (H : Comp) (m : Dg) (s : Word) : Nat := (H m (saltOf s)).nat
 
-/-- `s` and `path` sign `m` with key number `i` of `vk`. -/
+/-- Where the digest of the one-time key for the nonce `i` starts: at the number of its generation. No other chain starts at a block whose first word is zero, but those
+that start at zero. -/
+def genOf (i : Nat) : Dg := ⟨0#64, BitVec.ofNat 64 (i / 2 ^ keyDepth), 0#64, 0#64⟩
+
+/-- **What each one-time key of a generation is for.** The last signs where the account's lamports go when its ledger ends (`WindOut`), and nothing in the ledger. The last but one signs at
+most a change of key. So whatever an account signed, a change of key is left to it, and after that its way out. -/
+def legKeys : Nat := 2 ^ keyDepth - 2
+def changeKeys : Nat := 2 ^ keyDepth - 1
+
+/-- `s` and `path` sign `m` with the one-time key of `vk` for the nonce `i`. -/
 def SigOk (H : Comp) (Q : Asked) (vk : Dg) (i : Nat) (m : Dg) (s : Sig) (path : List Dg) : Prop :=
   s.shown.length = sigChains ∧ path.length = keyDepth ∧ Q m (saltOf s.salt) ∧
     digitSum sigChains (salted H m s.salt) = sigSum ∧ EndsIn H Q s.shown (salted H m s.salt) ∧
-    ChainIn H Q Dg.zero (ends H s.shown (salted H m s.salt)) ∧
-    Path H Q path i (chain H (ends H s.shown (salted H m s.salt))) vk
+    ChainIn H Q (genOf i) (ends H s.shown (salted H m s.salt)) ∧
+    Path H Q path (i % 2 ^ keyDepth) (chainFrom H (genOf i) (ends H s.shown (salted H m s.salt))) vk
 
 /-! ## Digests the book makes -/
 
@@ -117,6 +128,12 @@ def legOf (tx key com : Dg) (d0 a d1 : Word) (before vk inst : Dg) (nonce slot :
 def handoverOf (key vk : Dg) (nonce : Word) : List Dg := [key, vk, ⟨3#64, nonce, 0#64, 0#64⟩]
 /-- The present key agrees to the change `u`. -/
 def consentOf (old u : Dg) : List Dg := [old, u, ⟨4#64, 0#64, 0#64, 0#64⟩]
+/-- What the holder of a key signs of the claim `y`, in the instance `inst`: a claim of consent names no instance. -/
+def sealOf (y inst : Dg) : List Dg := [y, inst, ⟨12#64, 0#64, 0#64, 0#64⟩]
+/-- What a one-time key signs of the change of the key `vk` of the account `key` to `next`. -/
+def changeOf (H : Comp) (vk key next : Dg) (nonce : Word) (inst : Dg) : List Dg := sealOf (chain H (consentOf vk (chain H (handoverOf key next nonce)))) inst
+/-- The first nonce of the next generation (`firstOfNext`). -/
+def nextFirst (nonce : Word) : Word := (nonce >>> 10 + 1#64) <<< 10
 def floorOf (floor vk : Dg) : List Dg := [floor, vk, ⟨5#64, 0#64, 0#64, 0#64⟩]
 /-- In the state with the root `root`, the entry of `n` lamports for `k` that carries `s` does not stay: by its kind, a message that does not run or an account that
 cannot be let in. -/
@@ -265,16 +282,18 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
         { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', wr := 1#64
                  ev := chainFrom H c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
                   chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]] }
+  /-- An update of a key's account, for its nonce `n`: the one it has come to, or a later one. The account goes on from `n`, so nothing that was signed for a nonce before it is ever taken. -/
   | leg (c : Cx) (k vk m fl cm pt cm' pt' acc' : Dg) (d0 a d1 fn' fa' fv' : Word) (signed : Bool) (opened : c.op ≠ 0#64)
-      (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : m.b + 1#64 ≠ 0#64) (moved : PortAdd pt d0 a d1 pt')
+      (n : Word) (later : m.b.toNat ≤ n.toNat) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : n + 1#64 ≠ 0#64) (moved : PortAdd pt d0 a d1 pt')
       (lamports : fn' = c.fn + d0 ∧ Small fn') (flow : FlowAdd c.fa c.fv a d1 fa' fv')
       (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
-      (new : ChainIn H Q Dg.zero [k, vk, ⟨m.a, m.b + 1#64, m.c, m.d⟩, fl, cm', pt'])
-      (put : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk, ⟨m.a, m.b + 1#64, m.c, m.d⟩, fl, cm', pt']) c.acc acc')
-      (hl : ChainIn H Q Dg.zero (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)) (hn : Q c.nm k)
+      (new : ChainIn H Q Dg.zero [k, vk, ⟨m.a, n + 1#64, m.c, m.d⟩, fl, cm', pt'])
+      (put : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk, ⟨m.a, n + 1#64, m.c, m.d⟩, fl, cm', pt']) c.acc acc')
+      (hl : ChainIn H Q Dg.zero (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)) (hn : Q c.nm k)
       (he : ChainIn H Q c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)])
-      (sig : signed = true → ∃ ps path, SigOk H Q vk m.b.toNat (chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)) ps path) :
-      Step 8 c { claims := if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)] }
+      (sig : signed = true → n.toNat % 2 ^ keyDepth < legKeys ∧
+        ∃ ps path, SigOk H Q vk n.toNat (chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)) ps path) :
+      Step 8 c { claims := if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)] }
         { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', op := 2#64
                  ev := chainFrom H c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)] }
   /-- More than a payment only beside evidence, which says what the message asks for; and nothing else gives an entry back. -/
@@ -292,16 +311,18 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       (paid : c.pay = Dg.zero) (put : Put H Q (slotOf c.tx) Dg.zero c.tx c.done done') (he : Q c.ev (evEnd fee c.slot)) :
       Step 10 c { claims := if c.wr = 1#64 then [H c.ev (evEnd fee c.slot)] else [], acts := 1 }
         { c with done := done', fees := c.fees + fee, op := 0#64 }
-  | upgrade (c : Cx) (k vk m fl cm pt vk' acc' done' r : Dg) (idle : c.op = 0#64)
-      (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : m.b + 1#64 ≠ 0#64) (some_ : vk' ≠ Dg.zero)
+  /-- A change of key, for the nonce `n` as a leg is, on to the next generation of one-time keys. The present key signs it, or that it agrees is a claim. -/
+  | upgrade (c : Cx) (k vk m fl cm pt vk' acc' done' r : Dg) (signed : Bool) (idle : c.op = 0#64)
+      (n : Word) (later : m.b.toNat ≤ n.toNat) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : nextFirst n ≠ 0#64) (some_ : vk' ≠ Dg.zero)
       (known : Put H Q (slotOf vk') vk' vk' c.reg r)
       (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
-      (new : ChainIn H Q Dg.zero [k, vk', ⟨m.a, m.b + 1#64, m.c, m.d⟩, fl, cm, pt])
-      (put : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk', ⟨m.a, m.b + 1#64, m.c, m.d⟩, fl, cm, pt]) c.acc acc')
-      (hu : ChainIn H Q Dg.zero (handoverOf k vk' m.b)) (hc : ChainIn H Q Dg.zero (consentOf vk (chain H (handoverOf k vk' m.b))))
+      (new : ChainIn H Q Dg.zero [k, vk', ⟨m.a, nextFirst n, m.c, m.d⟩, fl, cm, pt])
+      (put : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk', ⟨m.a, nextFirst n, m.c, m.d⟩, fl, cm, pt]) c.acc acc')
+      (hu : ChainIn H Q Dg.zero (handoverOf k vk' n)) (hc : ChainIn H Q Dg.zero (consentOf vk (chain H (handoverOf k vk' n))))
       (hf : ChainIn H Q Dg.zero (floorOf fl vk'))
-      (putDone : Put H Q (slotOf (chain H (handoverOf k vk' m.b))) Dg.zero (chain H (handoverOf k vk' m.b)) c.done done') :
-      Step 11 c { claims := chain H (consentOf vk (chain H (handoverOf k vk' m.b))) ::
+      (putDone : Put H Q (slotOf (chain H (handoverOf k vk' n))) Dg.zero (chain H (handoverOf k vk' n)) c.done done')
+      (sig : signed = true → n.toNat % 2 ^ keyDepth < changeKeys ∧ ∃ ps path, SigOk H Q vk n.toNat (chain H (changeOf H vk k vk' n c.inst)) ps path) :
+      Step 11 c { claims := (if signed then [] else [chain H (consentOf vk (chain H (handoverOf k vk' n)))]) ++
           (if m.a = tagFloor then [chain H (floorOf fl vk')] else []), acts := 1 }
         { c with acc := acc', done := done' }
   | credit (c : Cx) (k x m acc' data : Dg) (there : Bool) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64)
@@ -896,8 +917,30 @@ def writeProg : SemM (W .u64) := do
   let q ← addKW p 12#64
   jumpM q { c with acc, nm, ev, fn, fa := f₂.1, fv := f₂.2, wr := one }
 
+/-- A signature at `sig`, with the salt `salt`, of the digest `l` by the one-time key of `vk` for the nonce `nonce`, whose siblings are at `ksib`: one of the first `most` of its
+generation. -/
+def signedM (l vk : DW) (nonce salt sig ksib zero : W .u64) (most : Nat) : SemM Unit := do
+  let two ← constW 2#64
+  let lanes ← constW 32#64
+  let low ← constW 1023#64
+  let place ← nonce &&w low
+  let top ← constW (BitVec.ofNat 64 most)
+  requireLtW place top
+  let gen ← shrW nonce 10
+  let start : DW := ⟨zero, gen, zero, zero⟩
+  let msg ← hashD l ⟨salt, zero, zero, zero⟩
+  let o ← callW two sig lanes (msg.wires ++ start.wires ++ [zero])
+  let key ← readD o
+  let x ← climbM ksib place (BitVec.ofNat 64 keyDepth) key key
+  sameD x.1 vk
+
+/-- What a key signs of the claim `y`. -/
+def sealM (z y inst : DW) (zero : W .u64) : SemM DW := do
+  let c ← constW 12#64
+  chainM z [y, inst, ⟨c, zero, zero, zero⟩]
+
 /-- `8`: the record; the commitment after; `(lamports, asset)`, `(amount, how)`, `(siblings, signature)`, `(siblings of the
-one-time key, the signature's salt)`. -/
+one-time key, the signature's salt)`. The lowest bit of `how` says whether it is signed, and the others how many of the account's nonces it leaves out. -/
 def legProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -919,9 +962,10 @@ def legProg : SemM (W .u64) := do
   let p₁₀ ← addKW p 17#64
   let (ksib, salt) ← consReadW p₁₀.toConsPtr
   let _ ← tagM m.a
-  let nonce ← m.b +w one
-  let ok ← neZeroW nonce
-  requireW ok
+  let left ← shrW how 1
+  let n ← m.b +w left
+  let nonce ← n +w one
+  requireLtW m.b nonce
   let pt' ← portM pt d0 a d1 zero
   let fn ← c.fn +w d0
   smallM fn
@@ -931,18 +975,12 @@ def legProg : SemM (W .u64) := do
   let new ← chainM head [⟨m.a, nonce, m.c, m.d⟩, fl, cm', pt']
   let acc ← putM sib k old new c.acc
   let call ← chainM z [c.tx, k, cm', ⟨d0, a, d1, zero⟩]
-  let l ← chainM call [cm, vk, c.inst, ⟨one, m.b, c.slot, zero⟩]
+  let l ← chainM call [cm, vk, c.inst, ⟨one, n, c.slot, zero⟩]
   let seven ← constW 7#64
   let ev ← chainM c.ev [⟨seven, zero, zero, zero⟩, call]
   let nm ← hashD c.nm k
   let signed ← bit0W how
-  let lanes ← constW 32#64
-  let _ ← withGuard signed (do
-    let msg ← hashD l ⟨salt, zero, zero, zero⟩
-    let o ← callW two sig lanes (msg.wires ++ z.wires ++ [zero])
-    let key ← readD o
-    let x ← climbM ksib m.b (BitVec.ofNat 64 keyDepth) key key
-    sameD x.1 vk)
+  let _ ← withGuard signed (signedM l vk n salt sig ksib zero legKeys)
   let not ← ~w signed
   let cl ← withGuard not (hashD c.claims l)
   let claims ← muxD signed c.claims cl
@@ -1023,7 +1061,49 @@ def finishProg : SemM (W .u64) := do
   let q ← addKW p 2#64
   jumpM q { c with done, fees, claims, acts, op := zero }
 
-/-- `11`: the record; the next key; `(siblings of the account, of the next key in the registry)`, `(of the change, _)`. -/
+/-- The nonce that an update is for, of an account at the nonce `b`: as many after it as `how` says above its lowest bit. There is a nonce after it. -/
+def laterM (b how one : W .u64) : SemM (W .u64) := do
+  let left ← shrW how 1
+  let n ← b +w left
+  let after ← n +w one
+  requireLtW b after
+  pure n
+
+/-- The first nonce of the next generation (`nextFirst`), where there is one. -/
+def nextNonceM (n one : W .u64) : SemM (W .u64) := do
+  let gen ← shrW n 10
+  let gen' ← gen +w one
+  let nonce ← shlW gen' 10
+  let ok ← neZeroW nonce
+  requireW ok
+  pure nonce
+
+/-- The claims after a change of key whose claim is `h`: those there were, where the key `vk` signed it for the nonce `n`, and one more where it did not. -/
+def agreeM (z h vk inst claims : DW) (how n salt sig ksib zero : W .u64) : SemM DW := do
+  let signed ← bit0W how
+  let _ ← withGuard signed (do
+    let s ← sealM z h inst zero
+    signedM s vk n salt sig ksib zero changeKeys)
+  let not ← ~w signed
+  let cl ← withGuard not (hashD claims h)
+  muxD signed claims cl
+
+/-- What lies past the record of a change of key: the next key, and seven words. -/
+def changeReadM (p : W .u64) : SemM (DW × (W .u64 × W .u64) × (W .u64 × W .u64) × (W .u64 × W .u64) × W .u64) := do
+  let p₆ ← addKW p 12#64
+  let vk' ← readD p₆
+  let p₇ ← addKW p 14#64
+  let a ← consReadW p₇.toConsPtr
+  let p₈ ← addKW p 15#64
+  let b ← consReadW p₈.toConsPtr
+  let p₉ ← addKW p 16#64
+  let c ← consReadW p₉.toConsPtr
+  let p₁₀ ← addKW p 17#64
+  let d ← consReadW p₁₀.toConsPtr
+  pure (vk', a, b, c, d.1)
+
+/-- `11`: the record; the next key; `(siblings of the account, of the next key in the registry)`, `(of the change, how)`, `(signature, siblings of the one-time key)`, `(the
+signature's salt, _)`. `how` is as in a leg. -/
 def upgradeProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -1032,16 +1112,10 @@ def upgradeProg : SemM (W .u64) := do
   let z : DW := ⟨zero, zero, zero, zero⟩
   requireEqW c.op zero
   let (k, vk, m, fl, cm, pt) ← readVk p
-  let p₆ ← addKW p 12#64
-  let vk' ← readD p₆
-  let p₇ ← addKW p 14#64
-  let (sib, rsib) ← consReadW p₇.toConsPtr
-  let p₈ ← addKW p 15#64
-  let (dsib, _) ← consReadW p₈.toConsPtr
+  let (vk', (sib, rsib), (dsib, how), (sig, ksib), salt) ← changeReadM p
   let floored ← tagM m.a
-  let nonce ← m.b +w one
-  let ok ← neZeroW nonce
-  requireW ok
+  let n ← laterM m.b how one
+  let nonce ← nextNonceM n one
   let ok ← neZeroW vk'.a
   requireW ok
   memberM rsib vk' c.reg
@@ -1051,15 +1125,15 @@ def upgradeProg : SemM (W .u64) := do
   let three ← constW 3#64
   let four ← constW 4#64
   let five ← constW 5#64
-  let u ← chainM z [k, vk', ⟨three, m.b, zero, zero⟩]
+  let u ← chainM z [k, vk', ⟨three, n, zero, zero⟩]
   let done ← putM dsib u z u c.done
   let h ← chainM z [vk, u, ⟨four, zero, zero, zero⟩]
   let f ← chainM z [fl, vk', ⟨five, zero, zero, zero⟩]
-  let c₁ ← hashD c.claims h
+  let c₁ ← agreeM z h vk c.inst c.claims how n salt sig ksib zero
   let c₂ ← withGuard floored (hashD c₁ f)
   let claims ← muxD floored c₂ c₁
   let acts ← c.acts +w one
-  let q ← addKW p 16#64
+  let q ← addKW p 18#64
   jumpM q { c with acc, done, claims, acts }
 
 /-- Lamports for a Solana account: at `p` its key, data and block, `(amount, siblings)`, `(whether it is there, _)`. Where nothing is, the
@@ -1357,7 +1431,7 @@ def arriveSrc : SemSrc := SemM.regionC 18 "ssq_arrive" 1 ncarry arriveProg
 
 /-- **The SolanaSquared step book.** -/
 def solanaSquaredStepBook : SemBook where
-  name := "solana_squared_step_v4"
+  name := "solana_squared_step_v5"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := [entrySrc, climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,

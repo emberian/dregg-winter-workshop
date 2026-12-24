@@ -3,7 +3,7 @@
 //! run that reads a one-time signature, by which an account then leaves a frozen vault. Before each instruction that both take, both are given it with something changed.
 use super::*;
 use dsig_solana_wire::crossing::name_along;
-use dsig_solana_wire::ledger_run::{Dg, EMPTY_DATA, KEY_DEPTH, KEY_PATH, RUN_SEED, SHOWN, SIG_CHAINS, SIG_SUM, ZERO, bytes, chain_from, compress, digit_sum, salted, walk};
+use dsig_solana_wire::ledger_run::{Dg, EMPTY_DATA, GENERATION, KEY_DEPTH, KEY_PATH, RUN_SEED, SHOWN, SIG_CHAINS, SIG_SUM, ZERO, bytes, chain_from, compress, digit_sum, salted, start_of, walk};
 use dsig_solana_wire::wind_out;
 use dsig_solana_wire::wire::*;
 
@@ -120,10 +120,13 @@ fn bytes_are_written_sealed_and_closed() {
     }
 }
 
+/// The generation that the account's key is of.
+const OF: u64 = 5;
+
 /// A one-time signature of `m(vk)` by the last key of an account whose other keys nobody made: the account's key, the signature's salt, the values and the path.
 fn sign(m: impl Fn(&Dg) -> Dg) -> (Dg, u64, Vec<Dg>, Vec<Dg>) {
     let secrets: Vec<Dg> = (0..SIG_CHAINS as u64).map(|i| compress(&[7, i, 0, 0], &ZERO)).collect();
-    let one = chain_from(ZERO, &secrets.iter().map(|s| walk(*s, 3)).collect::<Vec<_>>());
+    let one = chain_from(start_of(OF * GENERATION), &secrets.iter().map(|s| walk(*s, 3)).collect::<Vec<_>>());
     let path: Vec<Dg> = (0..KEY_DEPTH as u64).map(|i| compress(&[9, i, 0, 0], &ZERO)).collect();
     let vk = path.iter().fold(one, |v, s| compress(s, &v));
     let m = m(&vk);
@@ -137,7 +140,7 @@ fn sign(m: impl Fn(&Dg) -> Dg) -> (Dg, u64, Vec<Dg>, Vec<Dg>) {
 fn consenting(b: &mut Both, salt: u64, key: &Dg, vk: &Dg, to: &[u8; 32], (s, shown, path): (u64, &[Dg], &[Dg]), way: &[[u8; 32]]) -> Address {
     let (me, vault) = (b.payer.pubkey(), b.vault);
     let run = at(&[RUN_SEED, vault.as_ref(), me.as_ref(), &salt.to_le_bytes()]);
-    let open = [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &words(&[*key, *vk]), to, &s.to_le_bytes(), way.as_flattened()].concat();
+    let open = [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &words(&[*key, *vk]), to, &s.to_le_bytes(), &OF.to_le_bytes(), way.as_flattened()].concat();
     b.send(&[], vec![by(me), ro(vault), rw(run), ro(SYSTEM)], open, &[]).unwrap();
     for some in shown.chunks(16) {
         b.send(&[], vec![by(me), rw(run)], [&[v::RUN_ITEMS, SHOWN, some.len() as u8][..], &words(some)].concat(), &[]).unwrap();
@@ -195,7 +198,7 @@ fn a_one_time_key_consents() {
         let name = name_along(vault.as_array(), way);
         let (vk, s, shown, path) = sign(|_| wind_out::consent(&name, &key, &to));
         let run = at(&[RUN_SEED, vault.as_ref(), me.as_ref(), &salt.to_le_bytes()]);
-        let open = |s: u64| [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &words(&[key, vk]), &to, &s.to_le_bytes(), way.as_flattened()].concat();
+        let open = |s: u64| [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &words(&[key, vk]), &to, &s.to_le_bytes(), &OF.to_le_bytes(), way.as_flattened()].concat();
         let opening = vec![by(me), ro(vault), rw(run), ro(SYSTEM)];
         assert!(b.send(&[], opening.clone(), open(s), &[]).is_err(), "the vault lives");
         b.vault_put(v::V_FROZEN, &[1]);

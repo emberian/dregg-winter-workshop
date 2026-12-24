@@ -12,7 +12,7 @@
 //!   record's place is the low bits of its key (Lean `rootOf`). Two keys with one place cannot both be
 //!   there: the operator refuses the second.
 //! * [`Keys`] are the account keys the program checks itself: a tree of one-time keys made of hash chains,
-//!   one an update, chosen by the account's nonce (Lean `SigOk`). An owner signs [`Batch::leg_digest`]. A key
+//!   one an update, chosen by the account's nonce (Lean `SigOk`). A change of key ([`Batch::upgrade`]) starts a new tree of them, so an account never runs out. An owner signs [`Batch::leg_digest`]. A key
 //!   that signs two statements at one nonce shows, in each signature, a value the other kept (Lean `sig_once`).
 //! * What the program cannot check it leaves as [`claims`]: a digest of a statement that somebody else must
 //!   check (Lean `Meaning`). [`BatchZk::claims`] lists them, and a [`claims::ClaimBundle`] shows them to a receiver: the
@@ -58,7 +58,7 @@ pub use dsig_solana_wire::ledger_run::home_of;
 use dsig_solana_wire::ledger_run::{self as wire, Crossing, EMPTY_DATA, carried, owed};
 
 use claims::{Claim, EvItem};
-pub use keys::{Keys, Signature, sig_ok};
+pub use keys::{CHANGE_FROM, CHANGE_PLACES, CHOICES, JUMP, Keys, Plan, Signature, due, plan, plan_shared, seed_in, sig_ok};
 use tree::Tree;
 
 use super::{Account, Balances, Digest, NATIVE, VkAccount};
@@ -71,8 +71,8 @@ pub type Root = [u64; 4];
 pub(crate) const ZERO: Root = [0; 4];
 /// Lean `depth`.
 pub const DEPTH: usize = 32;
-/// Lean `keyDepth`: a key signs `2^KEY_DEPTH` updates.
-pub const KEY_DEPTH: usize = 10;
+/// Lean `keyDepth`: a key has `2^KEY_DEPTH` one-time keys, and an account a new key before they are used up.
+pub const KEY_DEPTH: usize = wire::KEY_DEPTH;
 /// Amounts are below this (Lean `lim`).
 pub const LIMIT: u64 = 1 << 62;
 /// Steps a run may take, far more than its lanes: a receiver takes a statement with this limit alone.
@@ -411,11 +411,32 @@ impl Moves {
     }
 }
 
-/// How a leg is authorized: a signature the program checks, or a claim.
+/// How a leg or a change of key is authorized: a signature the program checks, or a claim. It says which nonce of the account it is for: the one the account has come to, or a later
+/// one, and then those between are void.
 #[derive(Clone, Debug)]
 pub enum Auth {
     Signed(Signature),
+    /// For the nonce the account has.
     Claimed,
+    /// For this one.
+    ClaimedFor(u64),
+}
+
+impl Auth {
+    /// The nonce it is for, of an account with the nonce `now`.
+    fn nonce(&self, now: u64) -> Result<u64, StepError> {
+        let n = match self {
+            Auth::Signed(s) => s.nonce,
+            Auth::Claimed => now,
+            Auth::ClaimedFor(n) => *n,
+        };
+        if n >= now && n < u64::MAX { Ok(n) } else { Err(StepError::Shape("a nonce that the account has gone past")) }
+    }
+
+    /// The word of the tape: whether it is signed, and how many nonces it leaves out.
+    fn word(&self, now: u64) -> Result<u64, StepError> {
+        Ok((self.nonce(now)? - now) << 1 | matches!(self, Auth::Signed(_)) as u64)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -456,9 +477,9 @@ pub fn instance_of(id: &Digest) -> Root {
     std::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().expect("8 bytes")))
 }
 
-/// The statement of a leg of the account whose record is `v`.
-fn leg_claim(tx: &Root, slot: u64, key: &Root, v: &[Root; 6], com: &Root, m: &Moves) -> Claim {
-    Claim::Leg { tx: *tx, key: *key, commitment: *com, moves: *m, before: v[4], vk: v[1], nonce: v[2][1], slot }
+/// The statement of a leg of the account whose record is `v`, for its nonce `nonce`.
+fn leg_claim(tx: &Root, slot: u64, key: &Root, v: &[Root; 6], com: &Root, m: &Moves, nonce: u64) -> Claim {
+    Claim::Leg { tx: *tx, key: *key, commitment: *com, moves: *m, before: v[4], vk: v[1], nonce, slot }
 }
 
 /// A batch being made: the run's advice, item by item, and the ledger it leaves.
@@ -502,6 +523,11 @@ impl Batch {
         &self.ledger
     }
 
+    /// The name of the ledger that its accounts sign for.
+    pub fn instance(&self) -> &Root {
+        &self.inst
+    }
+
     /// The claims so far, in order: what [`claims::discharge`] will ask a proof of each of.
     pub fn exits(&self) -> &[Crossing] {
         &self.exits
@@ -525,9 +551,14 @@ impl Batch {
     /// The digest the owner of the account at `key` signs: that in the transaction `tx`, as the ledger now
     /// is, its commitment becomes `com` and `m` moves in.
     pub fn leg_digest(&self, tx: &Root, key: &Root, com: &Root, m: &Moves) -> Option<Root> {
+        self.leg_digest_for(tx, key, com, m, self.ledger.get(key)?.as_vk()?.nonce)
+    }
+
+    /// The same for the nonce `nonce`, which may be a later one than the account's.
+    pub fn leg_digest_for(&self, tx: &Root, key: &Root, com: &Root, m: &Moves, nonce: u64) -> Option<Root> {
         let v = self.ledger.get(key)?;
         v.as_vk()?;
-        leg_claim(tx, self.ledger.slot, key, &record(key, v)?, com, m).digest(&self.inst)
+        leg_claim(tx, self.ledger.slot, key, &record(key, v)?, com, m, nonce).digest(&self.inst)
     }
 
     pub fn tick(&mut self) {
@@ -735,15 +766,36 @@ impl Batch {
         Ok(key)
     }
 
-    /// Give the account at `key` the registered key `next`. That its present key agrees, and that `next`
-    /// refines its floor, are claims.
-    pub fn upgrade(&mut self, key: Root, next: Root) -> Result<(), StepError> {
+    /// Whether the account at `key` can have the key `next` now, by a change for its nonce `nonce`: that has a place in the registry, or is there, and the change has one among what is done.
+    pub fn may_change(&self, key: &Root, next: &Root, nonce: u64) -> bool {
+        let known = self.ledger.registry.leaf(place(next));
+        let u = chain(&[*key, *next, [3, nonce, 0, 0]]);
+        self.ledger.get(key).and_then(Account::as_vk).is_some_and(|v| v.nonce <= nonce) && next[0] != NATIVE && (known == ZERO || known == *next) && self.ledger.done.leaf(place(&u)) == ZERO
+    }
+
+    /// Give the account at `key` another key on its holder's one-time signature ([`Keys::changes`]), and register that key if nobody did.
+    pub fn change_key(&mut self, key: Root, next: Root, by: Signature) -> Result<(), StepError> {
+        if !self.may_change(&key, &next, by.nonce) {
+            return Err(StepError::Place);
+        }
+        let mut b = self.clone();
+        if b.ledger.registry.leaf(place(&next)) != next {
+            b.register(next)?;
+        }
+        b.upgrade(key, next, Auth::Signed(by))?;
+        *self = b;
+        Ok(())
+    }
+
+    /// Give the account at `key` the registered key `next`, and the first nonce of the next generation. That its present key agrees is a one-time signature
+    /// ([`Keys::changes`]) or a claim, and that `next` refines its floor is a claim.
+    pub fn upgrade(&mut self, key: Root, next: Root, auth: Auth) -> Result<(), StepError> {
         let old = self.ledger.get(&key).ok_or(StepError::NoAccount)?;
         let mut v = old.as_vk().ok_or(StepError::NoAccount)?.clone();
         let rec = record(&key, old).ok_or(StepError::Shape("an account"))?;
-        let nonce = v.nonce;
+        let (nonce, how) = (auth.nonce(v.nonce)?, auth.word(v.nonce)?);
         let floor = v.floor.as_ref().and_then(narrow);
-        (v.vk, v.nonce) = (wide(&next), nonce + 1);
+        (v.vk, v.nonce) = (wide(&next), wire::next_first(nonce).ok_or(StepError::Shape("an account that has counted to its end"))?);
         if self.ledger.registry.leaf(place(&next)) != next {
             return Err(StepError::Shape("a key that is not registered"));
         }
@@ -757,8 +809,18 @@ impl Batch {
         self.far(sibs);
         self.far(known);
         self.far(done);
-        self.tape.push(0);
-        self.claims.push(Claim::Consent { vk: rec[1], key, next, nonce });
+        self.tape.push(how);
+        match auth {
+            Auth::Signed(s) => {
+                self.far(s.shown.iter().copied());
+                self.far(s.path.iter().copied());
+                self.tape.extend([s.salt, 0]);
+            }
+            Auth::Claimed | Auth::ClaimedFor(_) => {
+                self.tape.extend([0; 4]);
+                self.claims.push(Claim::Consent { vk: rec[1], key, next, nonce });
+            }
+        }
         self.claims.extend(floor.map(|floor| Claim::Floor { floor, vk: next }));
         self.acts += 1;
         Ok(())
@@ -815,28 +877,28 @@ impl Batch {
             let old = self.ledger.get(&g.key).ok_or(StepError::NoAccount)?;
             let mut v = old.as_vk().ok_or(StepError::NoAccount)?.clone();
             let rec = record(&g.key, old).ok_or(StepError::Shape("an account"))?;
-            let claim = leg_claim(&tx, self.ledger.slot, &g.key, &rec, &g.commitment, &g.moves);
+            let (nonce, how) = (g.auth.nonce(v.nonce)?, g.auth.word(v.nonce)?);
+            let claim = leg_claim(&tx, self.ledger.slot, &g.key, &rec, &g.commitment, &g.moves, nonce);
             super::bump(&mut v.port, NATIVE, g.moves.lamports as i128);
             if g.moves.asset != NATIVE {
                 super::bump(&mut v.port, g.moves.asset, g.moves.amount as i128);
             }
             v.commitment = wide(&g.commitment);
-            v.nonce += 1;
+            v.nonce = nonce + 1;
             let (sibs, _) = self.ledger.put(g.key, Account::Vk(v))?;
             self.tag(8);
             self.tape.extend(rec.concat());
             self.tape.extend(g.commitment);
             self.tape.extend(&g.moves.words()[..3]);
+            self.tape.push(how);
             match &g.auth {
                 Auth::Signed(s) => {
-                    self.tape.push(1);
                     self.far(sibs);
                     self.far(s.shown.iter().copied());
                     self.far(s.path.iter().copied());
                     self.tape.push(s.salt);
                 }
-                Auth::Claimed => {
-                    self.tape.push(0);
+                Auth::Claimed | Auth::ClaimedFor(_) => {
                     self.far(sibs);
                     self.tape.extend([0; 3]);
                     self.claims.push(claim);
@@ -872,6 +934,11 @@ impl Batch {
         let le = |w: &[u64]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         let far = |at: u64, n: usize| self.far[at as usize..at as usize + n].as_flattened();
         let item = |tag: u8, parts: &[&[u64]]| [&[tag][..], &le(&parts.concat())].concat();
+        let signature = |values: u64, path: u64| {
+            let mut items: Vec<Vec<u8>> = far(values, l1::SIG_CHAINS).chunks(4 * shown).map(|some| [&[l1::SHOWN, (some.len() / 4) as u8][..], &le(some)].concat()).collect();
+            items.push(item(l1::KEY_PATH, &[far(path, KEY_DEPTH)]));
+            items
+        };
         // Past the header's cells.
         let (mut t, mut out) = (&self.tape[20..], Vec::new());
         while let Some(&tag) = t.first() {
@@ -889,12 +956,15 @@ impl Batch {
                     out.push(item(l1::BEGIN, &[&words[..12]]));
                     12
                 }
-                l1::LEG if words[31] == 1 => {
-                    out.push(item(l1::LEG, &[&words[..31], far(words[32], DEPTH), &words[35..36]]));
-                    for some in far(words[33], l1::SIG_CHAINS).chunks(4 * shown) {
-                        out.push([&[l1::SHOWN, (some.len() / 4) as u8][..], &le(some)].concat());
-                    }
-                    out.push(item(l1::KEY_PATH, &[far(words[34], KEY_DEPTH)]));
+                l1::LEG if words[31] & 1 == 1 => {
+                    out.push(item(l1::LEG, &[&words[..31], &[words[31] >> 1], far(words[32], DEPTH), &words[35..36]]));
+                    out.extend(signature(words[33], words[34]));
+                    36
+                }
+                // The record, the next key, three paths and how; then the signature's values, its path and its salt. A record without a floor.
+                l1::UPGRADE if words[31] & 1 == 1 && words[8] == 5 => {
+                    out.push(item(l1::UPGRADE, &[&words[..28], &[words[31] >> 1], far(words[28], DEPTH), far(words[29], DEPTH), far(words[30], DEPTH), &words[34..35]]));
+                    out.extend(signature(words[32], words[33]));
                     36
                 }
                 l1::EXIT if words[13] == l1::VALUE => {

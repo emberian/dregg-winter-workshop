@@ -125,6 +125,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 |---|---|---|
 | `create_account` | yes | `vk`, `commitment` (roots), `number`, `signer_pubkey_hex` |
 | `transfer_or_exit` | yes | `salt`, `from`, `from_new_commitment`, `to`, `to_new_commitment`, `to_new_vk`, `exit_recipient_hex`, `lamports`, `asset`, `token_amount`, `fee`, `auth_hex`, `signer_pubkey_hex` |
+| `change_key` | if `then` is | `account`, `next` (roots), `auth_hex`: the account's next one-time key, which its present key signed for. `then` is another action, or null: both are in one batch or neither, and the account's part of it is signed by the next key |
 | `message` | yes | `message_hex`, `signatures_hex`: a legacy Solana message made for this ledger |
 | `fission_order` | yes | `owner_key`, `signer_pubkey_hex`, `sell`, `amount`, `least`, `fee`, `until`, `signature_hex`: an order to the public pool |
 | `shield` | yes | `from`, `from_new_commitment`, `notes`, `records`, `fee`, `auth_hex`, `signer_pubkey_hex`: from a public account into notes. The payment in is public |

@@ -150,8 +150,8 @@ has as much of each asset. And after any batch from there, the account is still 
 
 `sound` is the soundness of the checker of floor proofs, `cls` what the floor says. -/
 theorem bushel_upgrade_preserves_floor_and_balance {allows : Floors} {f : Digest50} (sound : FloorSound be allows)
-    (cls : ClassFloor K allows f) {cfg : Config} {s s' : L2State} {vk : Digest50} {auth p : P} {v : VkAccount}
-    (h : SolanaSquared.apply cfg be s (.upgrade k vk auth p) = some s') (at_ : SolanaSquared.get k s.accounts = some (.vk v))
+    (cls : ClassFloor K allows f) {cfg : Config} {s s' : L2State} {vk : Digest50} {skip : Nat} {auth p : P} {v : VkAccount}
+    (h : SolanaSquared.apply cfg be s (.upgrade k vk skip auth p) = some s') (at_ : SolanaSquared.get k s.accounts = some (.vk v))
     (fl : v.floor = some f) {over : AssetId → Int} {n : Nat} {x : B.State} (stands : Exact K over v n x) :
     ∃ w, SolanaSquared.get k s'.accounts = some (.vk w) ∧ w.vk = vk ∧ w.floor = some f ∧ w.port = v.port ∧ Exact K over w n x ∧
       FloorHolds be allows f vk ∧ Hosted be K (sessionOf K) vk ∧

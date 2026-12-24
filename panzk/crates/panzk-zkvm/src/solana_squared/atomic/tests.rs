@@ -641,7 +641,7 @@ fn nine_ways_to_break_ones_word() {
         let mut taken = net.clone();
         taken.batch(false, |_, b| {
             b.register([3, 3, 3, 3]).unwrap();
-            b.upgrade(address(), [3, 3, 3, 3]).unwrap();
+            b.upgrade(address(), [3, 3, 3, 3], Auth::Claimed).unwrap();
             vec![]
         })
         .unwrap();

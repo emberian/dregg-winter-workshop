@@ -21,6 +21,15 @@ type Shown = { seq: string; lamports: string; asset: string; tokens: string; non
 const FEE = 5_000n;
 /** Slots of the ledger, one a batch, that an offer is good for. */
 const GOOD_FOR = 20n;
+/** What the wallet answers when its account goes over to its next one-time key. */
+type Change = { account: string; next: string; auth: string };
+/** How the ledger says that another key has the place of that one (`solana_squared_node::holder::TAKEN`), and how many the wallet has to choose from. */
+const TAKEN = /another has the place of this key/;
+const CHOICES = 16;
+/** For how many batches a payment is signed, one after another, before the user is told that it did not go. */
+const SLOTS = 6;
+/** `action`, and before it in the same batch the change of key that it was signed with. */
+const changed = (change: Change | null, action: Record<string, unknown>) => change === null ? action : { kind: "change_key", account: words(change.account), next: words(change.next), auth_hex: change.auth, then: action };
 /** Slots a private offer waits for its price. */
 const WAITS = 1_500n;
 /** The state an account is made with that a key alone signs for. It says nothing. */
@@ -478,20 +487,20 @@ export class Ledger {
         if (!lamports || lamports + FEE > BigInt(from.lamports)) throw new Error("Your public account has not enough SOL for this.");
         const salt = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
         // Both accounts sign: the new one that it is paid, and the public one that it pays.
-        const paid = await this.wallet.approve({ update: { nonce: a?.nonce ?? "0", commitment: a?.commitment ?? PLAIN_STATE, lamports, fee: 0n, what: { earn: { contract: here } }, slot: 0n, salt } }) as { auth: string[]; slot: string };
+        const paid = await this.wallet.approve({ update: { nonce: a?.nonce ?? "0", commitment: a?.commitment ?? PLAIN_STATE, key: a?.under ?? null, lamports, fee: 0n, what: { earn: { contract: here } }, slot: 0n, salt } }) as { auth: string[]; change: Change | null; slot: string };
         const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: from.nonce, slot: paid.slot, state: { same: from.commitment },
           deltas: [{ asset: "0", delta: -(lamports + FEE) }], tx: { step: { salt, exits: [], keys: [here, at] } } } });
         const { slot } = await node.next();
         try {
-          const { seq } = await node.submit({ kind: "transfer_or_exit", salt: words(salt), from: words(here), from_new_commitment: words(from.commitment.slice(0, 64)), to: words(at), to_new_commitment: words(PLAIN),
-          to_new_vk: a ? null : words(await this.wallet.oneTimeKey()), exit_recipient_hex: null, lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: [signed.signature, ...paid.auth].join(","), signer_pubkey_hex: me });
+          const { seq } = await node.submit(changed(paid.change, { kind: "transfer_or_exit", salt: words(salt), from: words(here), from_new_commitment: words(from.commitment.slice(0, 64)), to: words(at), to_new_commitment: words(PLAIN),
+          to_new_vk: a ? null : words(await this.wallet.oneTimeKey()), exit_recipient_hex: null, lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: [signed.signature, ...paid.auth].join(","), signer_pubkey_hex: me }));
           await this.#until(node, n, BigInt(seq));
           await this.#note(crypto.randomUUID(), { title: "Set aside for contracts and agents", status: "done", seq: String(seq), moved: String(-(lamports + FEE)),
             detail: "It is in a second account of your wallet, which contracts and agents are dealt with from. The page of contracts shows it, and sends what is left to Solana." });
           break;
         } catch (e) {
-          // What was signed is for one batch, and for the public account as it was. The new account's first key signs twice at most.
-          if (tries === 2 || !/signature|Refused|slot/.test((e as Error).message)) throw e;
+          // What was signed is for one batch, and for the public account as it was.
+          if (tries === 4 || !/signature|Refused|slot/.test((e as Error).message)) throw e;
           await this.#after(node, slot);
         }
       }
@@ -541,13 +550,14 @@ export class Ledger {
   // --- Under one-time keys ---
 
   /** Have the wallet sign an update of its account, whose state is `at`, and hand it in: its batch. `under` is the key of a payee's account that is made with it.
-   *  A signature is for one batch. When others closed that batch meanwhile and the node refused it for that, it is signed once more, for the next one.
-   *  The same payment tried again is the same message, so a try that was lost on the way uses no key up. */
-  async #update(at: { nonce: string; commitment: string }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string, of?: Record<string, unknown>, to?: { address: string; what: Record<string, unknown> }): Promise<bigint> {
+   *  A signature is for one batch. When that went without it, it is signed again for the next one, each time with a one-time key that signed nothing: the ledger takes any later than the last it saw, and
+   *  those between are void. The salt is of the payment, so all the tries are one transaction, and it is done once. */
+  async #update(at: { nonce: string; commitment: string; under: string | null }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string, of?: Record<string, unknown>, to?: { address: string; what: Record<string, unknown> }): Promise<bigint> {
     const { node, n } = await this.#pinned(), said = JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what]);
     const salt = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(said)))].map(x => x.toString(16).padStart(2, "0")).join("");
-    const sign = async () => await this.wallet.approve({ update: { nonce: at.nonce, commitment: at.commitment, lamports, fee, what, slot: 0n, salt } }) as { auth: string[]; from: string; to: string | null; slot: string; paid?: { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } } | null };
-    let signed = await sign(), again = true;
+    let choice = 0;
+    const sign = async () => await this.wallet.approve({ update: { nonce: at.nonce, commitment: at.commitment, key: at.under, choice: String(choice), lamports, fee, what, slot: 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; slot: string; paid?: { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } } | null };
+    let signed = await sign();
     const leave = what.leave as { to: string } | undefined, stays = words(PLAIN);
     const paid = signed.paid;
     // Of an agent's move the network makes the agent's part itself, and this account's is the other.
@@ -558,23 +568,23 @@ export class Ledger {
       to_new_commitment: signed.to === null ? null : stays, to_new_vk: under === undefined ? null : words(under), exit_recipient_hex: leave?.to ?? null,
       lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(fee), auth_hex: signed.auth.join(","), signer_pubkey_hex: null };
     const { seq: first } = await node.next(), paying = BigInt((what.take as { link: { nonce: string } } | undefined)?.link.nonce ?? at.nonce);
-    // One that was signed is handed in until it is answered, for as long as its slot is the next: another message would use the key again.
-    for (let tries = 1; ; tries++) {
+    const resign = async () => { signed = await sign(); if (to) action.with = agent(signed); else action.auth_hex = signed.auth.join(","); };
+    for (let tries = 1, slots = 1; ; tries++) {
       try {
-        const { seq } = await node.submit(action);
+        const { seq } = await node.submit(changed(signed.change, action));
         await this.#until(node, n, BigInt(seq));
         return BigInt(seq);
       } catch (e) {
-        const late = async () => { const next = await failing(node.next()); return "slot" in next && next.slot !== signed.slot; };
-        if (again && full(e)) await this.#after(node, signed.slot);
-        else if (!(e instanceof Unanswered) && tries === 1 && !(again && await late())) throw e;
-        if (e instanceof Unanswered) await wait(4_000);
+        if (TAKEN.test((e as Error).message) && ++choice < CHOICES) { await resign(); tries = 0; continue; }
+        const open = e instanceof Unanswered, late = async () => { const next = await failing(node.next()); return "slot" in next && next.slot !== signed.slot; };
+        if (full(e)) await this.#after(node, signed.slot);
+        if (open) await wait(4_000);
         // It may be in a batch, though nobody said so: then the account that pays has gone on.
         const now = await failing(this.#account(signed.from));
         if (now && "nonce" in now && now.nonce !== null && BigInt(now.nonce) > paying) return BigInt(first);
-        const moved = await late();
-        if (!(e instanceof Unanswered) && again && moved) { again = false; signed = await sign(); if (to) action.with = agent(signed); else action.auth_hex = signed.auth.join(","); continue; }
-        if (!(e instanceof Unanswered) || tries > 15 || moved) throw e;
+        // Its slot is over. What is signed for the next one is the same transaction, which the ledger does once, whichever of them it has.
+        if (await late()) { if (++slots > SLOTS) throw e; await resign(); tries = 0; continue; }
+        if (!open || tries > 15) throw e;
       }
     }
   }
@@ -605,7 +615,7 @@ export class Ledger {
       const a = await this.#dealer(0n, true), c = await this.#contract(contract);
       const saved = BigInt(c.cost) > next.cost ? BigInt(c.cost) - next.cost : 0n, whole = saved * BigInt(c.reward), prize = whole < BigInt(c.bounty) ? whole : BigInt(c.bounty);
       const action = { kind: "bounty_improve", address_hex: contract, next_circuit_code_hex: next.circuit, zolean_cert_hex: next.certificate, to: words(await this.dealsAt()), to_new_commitment: words(PLAIN) };
-      // A one-time key signs twice at most, so the network is asked first what it would say.
+      // The network is asked first what it would say, so that nothing is signed for an offer that it does not take.
       const { why } = await (await this.#pinned()).node.judge(contract, next.circuit, next.certificate);
       if (why !== null) throw new Error("The contract does not take it: " + why);
       if (!prize) throw new Error("The contract's bounty is used up.");
@@ -676,7 +686,7 @@ export class Ledger {
 
   /** Lamports in the account that a link's seed opens: `null` when no batch has made it. */
   async payment(seed: string): Promise<string | null> {
-    const { address } = this.wallet.core.call<{ address: string }>({ link: { seed } });
+    const { address } = this.wallet.core.call<{ address: string }>({ link: { vault: (await this.#sides()).n.vault, seed } });
     return (await this.#account(address))?.lamports ?? null;
   }
 
@@ -687,13 +697,13 @@ export class Ledger {
 
   /** Lamports into the account of a fresh seed: the seed, and the batch. */
   async #given(id: string, lamports: bigint): Promise<{ seed: string; seq: string }> {
-    // A payment tried again at the same state of the account is into the same link, so that it is the same message.
+    // A payment tried again at the same state of the account is into the same link, so that it is the same transaction.
     const a = await this.#dealer(lamports + FEE), kept = await this.#lists.get("link") as { nonce: string; seed: string } | undefined;
     const seed = kept?.nonce === a.nonce ? kept.seed : [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
     await this.#lists.set("link", { nonce: a.nonce, seed });
-    const to = this.wallet.core.call<{ address: string; key: string }>({ link: { seed } });
+    const to = this.wallet.core.call<{ address: string; key: string }>({ link: { vault: (await this.#pinned()).n.vault, seed } });
     await this.#note(id, { link: { seed, lamports: String(lamports), taken: false } });
-    const seq = await this.#update({ nonce: a.nonce, commitment: a.commitment }, lamports, FEE, { give: { link: { seed, nonce: "0", commitment: PLAIN_STATE } } }, to.key);
+    const seq = await this.#update(a, lamports, FEE, { give: { link: { seed, nonce: "0", commitment: PLAIN_STATE } } }, to.key);
     if (await this.#appears(() => this.payment(seed)) !== String(lamports)) throw new Error("The batch has the payment, and the link's account does not hold it.");
     return { seed, seq: String(seq) };
   }
@@ -701,14 +711,14 @@ export class Ledger {
   /** Take what a link holds into the wallet's account, which is made with it when there is none. */
   take(seed: string): Promise<Entry> {
     return this.#do("Received by link", async () => {
-      const under = await this.wallet.oneTimeKey(), { address } = this.wallet.core.call<{ address: string }>({ link: { seed } });
+      const under = await this.wallet.oneTimeKey(), { address } = this.wallet.core.call<{ address: string }>({ link: { vault: (await this.#pinned()).n.vault, seed } });
       const from = await this.#account(address), there = await this.#account(await this.dealsAt()), mine = there === null || there.plain ? null : await this.#dealer();
       if (!from || from.lamports === "0" || from.nonce === null || from.commitment === null) {
         await this.#ended(seed);
         throw new Error("Nothing is in this link. Somebody has taken it, or it was never paid.");
       }
-      const at = mine ?? { nonce: "0", commitment: PLAIN_STATE }, link = { seed, nonce: from.nonce, commitment: from.commitment };
-      const seq = await this.#update({ nonce: at.nonce, commitment: at.commitment }, BigInt(from.lamports), 0n, { take: { link } }, mine ? undefined : under);
+      const at = mine ?? { nonce: "0", commitment: PLAIN_STATE, under: null }, link = { seed, nonce: from.nonce, commitment: from.commitment };
+      const seq = await this.#update(at, BigInt(from.lamports), 0n, { take: { link } }, mine ? undefined : under);
       await this.#ended(seed);
       return { seq: String(seq), moved: from.lamports, detail: "" };
     });
@@ -1035,7 +1045,7 @@ export class Ledger {
       await this.#opens(solana, lamports);
       if (n.oneTime) {
         const a = await this.#mine();
-        return this.#leaves(id, node, n, to, lamports, () => this.#update({ nonce: a.nonce, commitment: a.commitment }, lamports, FEE, { leave: { to } }));
+        return this.#leaves(id, node, n, to, lamports, () => this.#update(a, lamports, FEE, { leave: { to } }));
       }
       if (at?.plain && to !== me) throw new Error("A Solana account there goes home to its own address.");
       if (at?.plain) {

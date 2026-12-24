@@ -132,7 +132,7 @@ fn found_and_paid(private: bool) {
         MempoolAction::Name { tx_hex: hex::encode(b) }
     });
     // The account that has the root is nobody's, though everybody knows its keys.
-    let root_of = key_of(&oblivious_naming::ledger::ACCOUNTS[0]);
+    let root_of = key_of(&oblivious_naming::ledger::ACCOUNT);
     n.refused("a payment into the directory's account", |slot| {
         let MempoolAction::TransferOrExit { salt, from, from_new_commitment, to_new_commitment, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex, .. } =
             n.transfer([1, 2, 3, 4], &bob, To::Account(&alice), 5, None, slot)

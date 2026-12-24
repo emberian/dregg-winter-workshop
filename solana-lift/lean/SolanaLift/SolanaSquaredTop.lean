@@ -86,7 +86,7 @@ theorem settled_batch_is_the_runtimes {cfg : Config} {env : ExecEnv} {r : Readin
           PanZk.Zkvm.SolanaSquared.apply cfg (l1WithRuns K env r H Q N inst) m a = some m' → ∀ k v, get k m.accounts = some (.vk v) →
           ∃ v', get k m'.accounts = some (.vk v') ∧ v'.floor = v.floor ∧
             (v' = v ∨ (∃ e, a = .exec e ∧ Updated (l1WithRuns K env r H Q N inst) e.tx m.slot k v v') ∨
-              (∃ vk auth p, a = .upgrade k vk auth p ∧ Upgraded cfg (l1WithRuns K env r H Q N inst) m k v v' vk auth p) ∨
+              (∃ vk skip auth p, a = .upgrade k vk skip auth p ∧ Upgraded cfg (l1WithRuns K env r H Q N inst) m k v v' vk skip auth p) ∨
               ∃ d, cfg.deposits[m.inbox]? = some d ∧ d.to = k ∧ v' = { v with port := PanZk.Zkvm.SolanaSquared.bump d.asset d.amount v.port }) := by
   haveI : Nonempty (Seen M ⊕ List (BookRun K)) := ⟨.inr []⟩
   obtain ⟨proof, hin, shown, hb, hc, hd, he, outs⟩ := checks

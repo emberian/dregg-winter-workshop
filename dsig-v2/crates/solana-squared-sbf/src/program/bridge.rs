@@ -787,23 +787,22 @@ fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 }
 
 /// Begin to read a one-time signature ([`wind_out::consent`]). Data: salt; the account's key in the ledger, its verifier key, and where
-/// its lamports go; the salt of the signature; and, of an account of a ledger below, the addresses that lead to that ledger from the vault's, which the holder
-/// then signs for. Accounts: payer (signer), vault, the run, system program. The signature is added with [`RUN_ITEMS`].
+/// its lamports go; the salt of the signature; the generation of the verifier key, which the signature is good for alone; and, of an account of a ledger below,
+/// the addresses that lead to that ledger from the vault's, which the holder then signs for. Accounts: payer (signer), vault, the run, system program. The signature is added with [`RUN_ITEMS`].
 #[inline(never)]
 fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, run, system] = a else { return Err(BAD) };
-    if data.len() < 112 || data.len() > 112 + 32 * MAX_WAY || data.len() % 32 != 112 % 32 || system.address() != &pinocchio_system::ID {
+    if data.len() < 120 || data.len() > 120 + 32 * MAX_WAY || data.len() % 32 != 120 % 32 || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
     frozen(id, vault)?;
     let vault = vault.address().as_array();
-    let name = data[112..].chunks_exact(32).fold(*vault, |of, i| name_below(&dg(&of), i.try_into().expect("32 bytes")));
+    let name = data[120..].chunks_exact(32).fold(*vault, |of, i| name_below(&dg(&of), i.try_into().expect("32 bytes")));
     let m = wind_out::consent(&name, &words(&data[8..]), &digest_at(data, 72));
     let seeds: [&[u8]; 4] = [RUN_SEED, vault, payer.address().as_ref(), &data[..8]];
     create_pda_funded(id, payer, run, &seeds, RUN_LEN, RUN_LEN)?;
-    // The salt of the signature to come is the last word.
-    let salt = u64::from_le_bytes(*data[104..].first_chunk().ok_or(BAD)?);
-    save(run, &Run::consent(*payer.address().as_array(), *vault, m, words(&data[40..]), salt))
+    let word = |at: usize| data[at..].first_chunk().map(|b| u64::from_le_bytes(*b)).ok_or(BAD);
+    save(run, &Run::consent(*payer.address().as_array(), *vault, m, words(&data[40..]), word(104)?, word(112)?))
 }
 
 /// Mark the place of a Solana account of the last settled state of the vault `of` left, in the record of the places around it, for the first time.

@@ -120,7 +120,7 @@ impl Default for Limits {
 }
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
-const KINDS: [&str; 13] = ["agile_move", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece", "submit_blind_order"];
+const KINDS: [&str; 14] = ["agile_move", "change_key", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece", "submit_blind_order"];
 /// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and the mint of a
 /// piece 0.9 to 1.05 MB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.
 const MOST: usize = 2 << 20;
@@ -213,17 +213,23 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         kind: String,
         /// Every node keeps a brain for good, so whoever runs the network says which.
         brain: Option<serde::de::IgnoredAny>,
+        /// What is done once an account has its next key.
+        then: Option<Box<Kind>>,
+    }
+    // Every part of it is asked for.
+    fn all(k: &Kind, good: impl Fn(&Kind) -> bool + Copy) -> bool {
+        (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
         "/faucet" | "/swap" | "/renew" | "/exit" | "/improve/check" | "/verifier/check" | "/market" => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         p if shows(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
-            Ok(k) if KINDS.contains(&k.kind.as_str()) && k.brain.is_none() => Ok(()),
+            Ok(k) if all(&k, |k| KINDS.contains(&k.kind.as_str()) && k.brain.is_none()) => Ok(()),
             _ => Err("not an action that this network takes from outside"),
         },
         "/improve" => match serde_json::from_slice::<Kind>(body) {
-            Ok(k) if matches!(k.kind.as_str(), "bounty_improve" | "agile_create" | "agile_move" | "settle_child" | "settle_below") => Ok(()),
+            Ok(k) if all(&k, |k| matches!(k.kind.as_str(), "bounty_improve" | "agile_create" | "agile_move" | "settle_child" | "settle_below")) => Ok(()),
             _ => Err("nothing here that has a certificate or a proof"),
         },
         _ => Err("no such thing here"),
@@ -1008,6 +1014,11 @@ mod tests {
         assert!(acts("/improve", br#"{"kind":"settle_child"}"#).is_ok() && acts("/submit", br#"{"kind":"settle_child"}"#).is_err());
         assert!(acts("/improve", br#"{"kind":"agile_create"}"#).is_ok() && acts("/verifier/check", b"{}").is_ok() && acts("/submit", br#"{"kind":"agile_create"}"#).is_err());
         assert!(acts("/improve", br#"{"kind":"transfer_or_exit"}"#).is_err() && acts("/submit", br#"{"kind":"bounty_improve"}"#).is_err());
+        // A change of key brings what it brings, and no more than that may go by itself.
+        assert!(acts("/submit", br#"{"kind":"change_key"}"#).is_ok() && acts("/submit", br#"{"kind":"change_key","then":{"kind":"transfer_or_exit"}}"#).is_ok());
+        assert!(acts("/submit", br#"{"kind":"change_key","then":{"kind":"settle_child"}}"#).is_err() && acts("/submit", br#"{"kind":"change_key","then":{"kind":"agent_create","brain":{}}}"#).is_err());
+        assert!(acts("/improve", br#"{"kind":"change_key","then":{"kind":"bounty_improve"}}"#).is_ok() && acts("/improve", br#"{"kind":"change_key"}"#).is_err());
+        assert!(acts("/submit", br#"{"kind":"name","then":{"kind":"name"}}"#).is_err());
         assert!(looks("/agents") && looks(&format!("/light/agent/{}", "ab".repeat(32))) && !looks("/light/agent/1"));
         assert!(acts("/submit", br#"{"kind":"agent_create","mind_hex":"00"}"#).is_ok() && acts("/submit", br#"{"kind":"agent_create","brain":{"slbc_hex":""}}"#).is_err());
         for (p, b) in [("/submit", r#"{"kind":"treasury_create"}"#), ("/submit", r#"{"kind":"shielded_faucet"}"#), ("/submit", "[]"), ("/rpc", "{}"), ("/peer", "{}"), ("/v1/prover/submit", "{}"), ("/layers", ""), ("/layers/trips/0123456789abcdef", ""), ("/layers/trips/../down", ""), ("/layers/orders/0123456789abcdef/down", "")] {

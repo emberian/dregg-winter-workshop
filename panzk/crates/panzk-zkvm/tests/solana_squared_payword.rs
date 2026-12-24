@@ -45,7 +45,7 @@ fn pay_out(
     let deltas = vec![Delta { asset: NATIVE, delta: -(amount as i64) }];
     let st = p.leg_statement(&m, solana_key(at), after.commitment(), deltas.clone()).unwrap();
     let proof = Proof::PayWord(Box::new(PayLeg { channel, before, action, signature: by.sign(&st.digest()).to_bytes() }));
-    let leg = Leg { key: solana_key(at), commitment: after.commitment(), deltas, proof };
+    let leg = Leg { skip: 0, key: solana_key(at), commitment: after.commitment(), deltas, proof };
     p.transaction(m.clone(), vec![by.sign(&m).to_bytes()], vec![leg], [9; 32])
 }
 
@@ -90,9 +90,9 @@ fn one_action_settles_a_hundred_thousand_payments() {
     let m = message(p.chain(), 0, &addr(&payer), &[Instruction { program: SYSTEM, accounts: vec![(addr(&payer), true, true), (at, false, true)], data }]);
     let st = p.leg_statement(&m, account, open.commitment(), vec![]).unwrap();
     let proof = Proof::Signed { desc: first.clone(), signature: payer.sign(&st.digest()).to_bytes() };
-    p.transaction(m.clone(), vec![payer.sign(&m).to_bytes()], vec![Leg { key: account, commitment: open.commitment(), deltas: vec![], proof }], [9; 32]).unwrap();
+    p.transaction(m.clone(), vec![payer.sign(&m).to_bytes()], vec![Leg { skip: 0, key: account, commitment: open.commitment(), deltas: vec![], proof }], [9; 32]).unwrap();
     let agreed = payer.sign(&handover_tx(&chain, &account, 1, &vk)).to_bytes();
-    p.act(Action::Upgrade { key: account, vk, auth: Proof::Signed { desc: first, signature: agreed }, admission: None }).unwrap();
+    p.act(Action::Upgrade { skip: 0, key: account, vk, auth: Proof::Signed { desc: first, signature: agreed }, admission: None }).unwrap();
     p.act(Action::Deposit).unwrap();
 
     // The stream, off the ledger: a string a payment.

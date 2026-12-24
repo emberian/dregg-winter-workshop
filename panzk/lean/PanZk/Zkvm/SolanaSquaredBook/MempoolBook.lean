@@ -130,7 +130,7 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
             · rw [ite_eq_right fun q => kd q.1]; omega
           · rw [z, back_word, ite_eq_right (by simp)]; omega
     cases step with
-    | tick _ idle | register _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | register _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact plain rfl rfl (fun _ m => nomatch m) (by simp [idle])
     | begin _ _ _ _ idle => exact plain rfl rfl (fun _ m => nomatch m) (by simp [idle])
     | write _ _ _ _ _ _ _ _ _ _ _ _ _ first => exact plain rfl rfl (fun _ m => nomatch m) (by simp [first])
@@ -217,7 +217,7 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       simp only [Left.add, hd, he, List.nil_append] at e
       omega
     cases step with
-    | tick _ idle | register _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | register _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact ⟨fun _ _ e _ _ => (other rfl rfl rfl (by simp) e).elim, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
     | begin _ _ _ _ idle => exact ⟨fun _ _ e _ _ => (other rfl rfl rfl (by simp) e).elim, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
     | deposit _ k vk m fl cm pt pt' acc' data n idle room tag amount paid held_ old new put =>
@@ -311,10 +311,10 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       refine ⟨fun _ idle _ _ _ => by rw [idle] at first; exact absurd first (by decide), fun s salt items gs l₁ l e h mem _ nd => ?_⟩
       obtain ⟨it, l', _, h'⟩ := write_refines nb bc h first kind gone ok lamports out in_ old new put hw ha hn minted he
       exact go s salt _ _ _ _ (by simpa [Left.add] using e) h' (List.mem_append_left _ mem) (.inl rfl) nd
-    | leg _ k vk m fl cm pt cm' pt' acc' d0 a d1 fn' fa' fv' signed opened tag room moved lamports flow old new put hl hn he sig =>
+    | leg _ k vk m fl cm pt cm' pt' acc' d0 a d1 fn' fa' fv' signed opened n later tag room moved lamports flow old new put hl hn he sig =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ _ => absurd idle opened, fun s salt items gs l₁ l e h mem w nd => ?_⟩
-      obtain ⟨it, g, l', _, h'⟩ := leg_refines nb h sigs tag room moved lamports flow old new put hl hn he sig hx
+      obtain ⟨it, g, l', _, h'⟩ := leg_refines nb h sigs later tag room moved lamports flow old new put hl hn he sig hx
       exact go s salt _ _ _ _ (by simpa [Left.add] using e) h' (List.mem_append_left _ mem) w nd
     | exit _ z rest_ opened amount small held_ told own hp owed_ he =>
       obtain ⟨_, go⟩ := ih rfl hy

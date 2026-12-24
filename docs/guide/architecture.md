@@ -91,7 +91,7 @@ If no batch settles for the lease and the wind time after it, anybody may freeze
 
 Solana opens an address with the rent of an account or more. To take out less than that, send the address the rest first: the command says how much. The fees that the ledger collected are nobody's, and stay in a frozen vault.
 
-**The web wallet cannot do any of this yet.** It has no page for it, and it does not give out the seed of its one-time keys, which `--one-time-key` asks for. It also makes no more than 1,024 updates of one account under one-time keys, and the last key is the one that the exit needs: open another account and move what you have before that.
+**From the web wallet** an account leaves by `solana-squared escape --recovery-code` ([Following a network](following.md)). The wallet has no page that does it, and for a wallet that a passkey opens there is no command yet. An account does not run out of one-time keys: the wallet changes its key long before, and the last of each key is kept for the exit.
 
 What you need for an exit is your account's record and its path under the last settled root. The light client has both at `GET /light/account/<hex>`, and any member or light client that kept the batches can give them. Solana does not have them: it has the root alone, and every batch changes the path. If nobody but the operator kept the data, nobody leaves without the operator. Run a [light client](operating.md) if that matters to you.
 

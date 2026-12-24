@@ -44,7 +44,7 @@ export type Step = { digest: string | null; items: Item[] };
 
 const NONE = "0".repeat(64), PLAIN = "01" + "0".repeat(62);
 /** The words of each kind of item after its tag. */
-const LENGTH: Record<number, number> = { 4: 0, 5: 32, 6: 12, 7: 24, 8: 36, 9: 16, 10: 4, 11: 32, 12: 20, 13: 40, 14: 20, 15: 8, 16: 32, 17: 16, 18: 16 };
+const LENGTH: Record<number, number> = { 4: 0, 5: 32, 6: 12, 7: 24, 8: 36, 9: 16, 10: 4, 11: 36, 12: 20, 13: 40, 14: 20, 15: 8, 16: 32, 17: 16, 18: 16 };
 
 /** `at` is the address of the account that a wallet makes under a key (`ledger_run::home_of`). Of one made with a floor, another state or another number it is not known here. */
 export function steps(data: string, at: (key: string) => string): Step[] {
@@ -53,6 +53,8 @@ export function steps(data: string, at: (key: string) => string): Step[] {
   const root = (i: number) => { w(i + 3); return data.slice(16 * i, 16 * i + 64); };
   const signed = (i: number) => BigInt.asIntN(64, w(i)), named = (i: number) => root(i) === NONE ? null : root(i);
   const holds = (i: number): Holds => w(i) === 0n ? null : { lamports: w(i + 1), asset: String(w(i + 2)), tokens: w(i + 3) };
+  /** The nonce that an update is for: the account's, and as many after it as the word says that also says how it is authorized. */
+  const count = (i: number) => w(i + 9) + (w(i + 31) >> 1n);
   let open: Step | undefined;
   const put = (item: Item) => { if (open) open.items.push(item); else out.push({ digest: null, items: [item] }); };
   // Past the header's cells.
@@ -65,10 +67,10 @@ export function steps(data: string, at: (key: string) => string): Step[] {
       case 5: put({ is: "deposit", to: root(i), lamports: w(i + 24), made: false }); break;
       case 6: out.push(open = { digest: root(i), items: [] }); break;
       case 7: put({ is: "account", account: root(i), was: w(i + 21) ? holds(i + 8) : null, now: holds(i + 16) }); break;
-      case 8: put({ is: "leg", account: root(i), key: root(i + 4), floor: named(i + 12), nonce: w(i + 9), lamports: signed(i + 28), asset: String(w(i + 29)), amount: signed(i + 30), signed: w(i + 31) === 1n }); break;
+      case 8: put({ is: "leg", account: root(i), key: root(i + 4), floor: named(i + 12), nonce: count(i), lamports: signed(i + 28), asset: String(w(i + 29)), amount: signed(i + 30), signed: (w(i + 31) & 1n) === 1n }); break;
       case 9: put({ is: "exit", to: root(i), lamports: w(i + 12) }); break;
       case 10: put({ is: "fee", lamports: w(i) }); open = undefined; break;
-      case 11: put({ is: "upgrade", account: root(i), from: root(i + 4), to: root(i + 24), floor: named(i + 12), nonce: w(i + 9) }); break;
+      case 11: put({ is: "upgrade", account: root(i), from: root(i + 4), to: root(i + 24), floor: named(i + 12), nonce: count(i) }); break;
       case 12: put({ is: "deposit", to: root(i), lamports: w(i + 12), made: w(i + 14) === 0n }); break;
       case 13: put({ is: "returned", lamports: w(i + 28) }); break;
       case 14: put({ is: "created", account: w(i + 14) === 0n && w(i + 15) === 0n && root(i + 8) === PLAIN ? at(root(i)) : null, key: root(i), floor: w(i + 14) ? named(i + 4) : null }); break;

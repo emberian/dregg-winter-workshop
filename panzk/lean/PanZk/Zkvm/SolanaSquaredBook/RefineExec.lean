@@ -240,15 +240,15 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
 theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {items : List EvItem} {gs : List (Leg P)}
     {l₁ l : Ledger} (h : Mid H Q cfg be c s salt items gs l₁ l) (sigs : TakesSigs H Q be c.inst)
     {k vk m fl cm pt cm' pt' acc' : Dg} {d0 a d1 fn' fa' fv' : Word} {signed : Bool}
-    (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : m.b + 1#64 ≠ 0#64) (moved : PortAdd pt d0 a d1 pt')
+    {n : Word} (later : m.b.toNat ≤ n.toNat) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : n + 1#64 ≠ 0#64) (moved : PortAdd pt d0 a d1 pt')
     (lamports : fn' = c.fn + d0 ∧ Small fn') (flow_ : FlowAdd c.fa c.fv a d1 fa' fv')
     (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
-    (new : ChainIn H Q Dg.zero [k, vk, ⟨m.a, m.b + 1#64, m.c, m.d⟩, fl, cm', pt'])
-    (put_ : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk, ⟨m.a, m.b + 1#64, m.c, m.d⟩, fl, cm', pt']) c.acc acc')
-    (hl : ChainIn H Q Dg.zero (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)) (hn : Q c.nm k)
+    (new : ChainIn H Q Dg.zero [k, vk, ⟨m.a, n + 1#64, m.c, m.d⟩, fl, cm', pt'])
+    (put_ : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk, ⟨m.a, n + 1#64, m.c, m.d⟩, fl, cm', pt']) c.acc acc')
+    (hl : ChainIn H Q Dg.zero (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)) (hn : Q c.nm k)
     (he : ChainIn H Q c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)])
-    (sig : signed = true → ∃ ps path, SigOk H Q vk m.b.toNat (chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)) ps path)
-    (held : ∀ y ∈ (if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst m.b c.slot)]), Held H Q be c.inst y) :
+    (sig : signed = true → n.toNat % 2 ^ keyDepth < legKeys ∧ ∃ ps path, SigOk H Q vk n.toNat (chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)) ps path)
+    (held : ∀ y ∈ (if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)]), Held H Q be c.inst y) :
     ∃ it g l', it.exit? = none ∧ Mid H Q cfg be
       { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', op := 2#64
                ev := chainFrom H c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)] }
@@ -263,23 +263,24 @@ theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {ite
   have moved' := moved
   rw [← b.port] at moved'
   obtain ⟨gp, ep⟩ := port_adjust gv.port moved'
-  have enew := enc_vk (vk' := vk) (cm' := cm') (p := adjust v.port (ofDeltas (deltasOf d0 a d1))) b ea room
+  have count : v.nonce + (n.toNat - m.b.toNat) = n.toNat := by rw [b.nonce]; exact Nat.add_sub_of_le later
+  have enew := enc_vk (vk' := vk) (cm' := cm') (p := adjust v.port (ofDeltas (deltasOf d0 a d1))) (n := v.nonce + (n.toNat - m.b.toNat) + 1) b ea ((succ_word room).trans (by rw [count]))
   rw [ep] at enew
-  have nlt : v.nonce + 1 < 2 ^ 64 := by rw [b.nonce, ← succ_word room]; exact BitVec.isLt _
+  have nlt : v.nonce + (n.toNat - m.b.toNat) + 1 < 2 ^ 64 := by rw [count, ← succ_word room]; exact BitVec.isLt _
   rw [← enew] at put_ new
-  have gnew : GoodVk { v with vk := wide vk, commitment := wide cm', port := adjust v.port (ofDeltas (deltasOf d0 a d1)), nonce := v.nonce + 1 } :=
+  have gnew : GoodVk { v with vk := wide vk, commitment := wide cm', port := adjust v.port (ofDeltas (deltasOf d0 a d1)), nonce := v.nonce + (n.toNat - m.b.toNat) + 1 } :=
     ⟨narrow_wide vk, gv.floor, narrow_wide cm', nlt, gp⟩
   obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.ledger h.within h.acc (.vk _ gnew) new (.inr ⟨_, rfl, old, rfl⟩) put_
-  have acc_ : ∃ q, be.leg (wide vk) (legSt c.tx k cm' d0 a d1 cm m.b c.slot) q = true := by
+  have acc_ : ∃ q, be.leg (wide vk) (legSt c.tx k cm' d0 a d1 cm n c.slot) q = true := by
     cases signed with
-    | true => obtain ⟨ps, path, ok⟩ := sig rfl; exact sigs _ _ _ _ _ _ _ _ _ _ _ _ ok
+    | true => obtain ⟨few, ps, path, ok⟩ := sig rfl; exact sigs.leg _ _ _ _ _ _ _ _ _ _ _ _ few ok
     | false => exact leg_held (held_list nb hl (held _ (by simp)))
   obtain ⟨q, hq⟩ := acc_
-  let g : Leg P := ⟨wide k, wide cm', deltasOf d0 a d1, q⟩
-  have hafter : v.after g = { v with vk := wide vk, commitment := wide cm', port := adjust v.port (ofDeltas (deltasOf d0 a d1)), nonce := v.nonce + 1 } := by
+  let g : Leg P := ⟨wide k, wide cm', deltasOf d0 a d1, q, n.toNat - m.b.toNat⟩
+  have hafter : v.after g = { v with vk := wide vk, commitment := wide cm', port := adjust v.port (ofDeltas (deltasOf d0 a d1)), nonce := v.nonce + (n.toNat - m.b.toNat) + 1 } := by
     simp only [VkAccount.after, g, ← b.vk]
-  have hstates : v.states (wide c.tx) s.slot g = legSt c.tx k cm' d0 a d1 cm m.b c.slot := by
-    simp only [VkAccount.states, legSt, g, b.nonce, b.commitment, h.base.slot]
+  have hstates : v.states (wide c.tx) s.slot g = legSt c.tx k cm' d0 a d1 cm n c.slot := by
+    simp only [VkAccount.states, legSt, g, count, b.commitment, h.base.slot]
   have hleg : SolanaSquared.leg be (wide c.tx) s.slot l g = some (put (wide k) (.vk (v.after g)) l) := by
     unfold SolanaSquared.leg
     simp only [show get g.key l = some (.vk v) from ga]

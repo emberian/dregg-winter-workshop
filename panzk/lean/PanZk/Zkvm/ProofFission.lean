@@ -94,12 +94,12 @@ theorem legAll_append {be : Backend P} {tx : Digest} {slot : Nat} : ∀ (gs hs :
     exact legAll_append gs hs h
 
 /-- What a leg does, without what shows it. -/
-def effect (g : Leg P) : Key × Digest × DeltaVec := (g.key, g.commitment, g.deltas)
+def effect (g : Leg P) : Key × Digest × DeltaVec × Nat := (g.key, g.commitment, g.deltas, g.skip)
 
 /-- An account's leg carried out. -/
-def carry (l : Ledger) (e : Key × Digest × DeltaVec) : Ledger :=
+def carry (l : Ledger) (e : Key × Digest × DeltaVec × Nat) : Ledger :=
   match get e.1 l with
-  | some (.vk v) => put e.1 (.vk { v with commitment := e.2.1, port := adjust v.port (ofDeltas e.2.2), nonce := v.nonce + 1 }) l
+  | some (.vk v) => put e.1 (.vk { v with commitment := e.2.1, port := adjust v.port (ofDeltas e.2.2.1), nonce := v.nonce + e.2.2.2 + 1 }) l
   | _ => l
 
 theorem legAll_carry {be : Backend P} {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) {l l' : Ledger},
@@ -175,7 +175,7 @@ def hotAccount (F : FissionedChainSpec S I) (vk : Digest) (floor : Option Digest
 
 /-- The transaction of one row. -/
 def rowExec (F : FissionedChainSpec S I) (hot : Key) (x : Row S I × Side P) : Exec P :=
-  ⟨x.2.tx, [], .builtin x.2.proof, x.2.cold ++ [⟨hot, F.commitment x.1.post, F.moves x.1.pre x.1.input, x.2.proof⟩], [], x.2.fee⟩
+  ⟨x.2.tx, [], .builtin x.2.proof, x.2.cold ++ [⟨hot, F.commitment x.1.post, F.moves x.1.pre x.1.input, x.2.proof, 0⟩], [], x.2.fee⟩
 
 /-- The other accounts' legs, transaction by transaction. -/
 def coldAll (be : Backend P) (slot : Nat) : Ledger → List (Side P) → Option Ledger
@@ -251,7 +251,7 @@ theorem fissioned_subchain_telescopes (F : FissionedChainSpec S I) {cfg : Config
       have post : r.post = F.step r.pre r.input := post
       have port := (F.port_step r.pre r.input guard).trans (congrArg F.port post.symm)
       have sol : solvent (F.port r.post) = true := post ▸ F.solvent_step r.pre r.input guard
-      simp only [legAll, leg, hot₁, hotAccount, VkAccount.states, VkAccount.after]
+      simp only [legAll, leg, hot₁, hotAccount, VkAccount.states, VkAccount.after, Nat.add_zero]
       simp only [Nat.add_zero] at shown
       simp only [shown, port, sol, Bool.and_self, ite_true]
     have one : apply cfg be s (.exec (rowExec F hot (r, x))) = some { s with
@@ -287,7 +287,7 @@ theorem fissioned_subchain_telescopes (F : FissionedChainSpec S I) {cfg : Config
 /-- One transaction in the place of all: the other accounts' legs, then one leg of `hot` from the first row's state to the last's. -/
 def batchExec (F : FissionedChainSpec S I) (hot : Key) (tx : Digest) (legs : List (Leg P)) (σ' : S) (moved : DeltaVec) (fee : Nat)
     (proof : P) : Exec P :=
-  ⟨tx, [], .builtin proof, legs ++ [⟨hot, F.commitment σ', moved, proof⟩], [], fee⟩
+  ⟨tx, [], .builtin proof, legs ++ [⟨hot, F.commitment σ', moved, proof, 0⟩], [], fee⟩
 
 /-- **The one transaction leaves the ledger the many do.** `t` is where the kernel is after the one; the many are accepted too, and
 end with the same accounts, but for how often `hot` was changed, the same fees and the same vault. -/
@@ -341,7 +341,7 @@ theorem fissioned_exec_agrees (F : FissionedChainSpec S I) {cfg : Config} {be : 
   obtain ⟨v, hv, _, _, rfl⟩ := leg_some hh
   obtain rfl := Account.vk.inj (Option.some.inj (hot_.symm.trans hv))
   refine ⟨?_, ?_⟩
-  · simp only [VkAccount.after, hotAccount, net_]
+  · simp only [VkAccount.after, hotAccount, net_, Nat.add_zero]
   · rw [fissioned_subchain_telescopes F xs at_ rows cold c backed]
     rfl
 
@@ -698,7 +698,7 @@ def start : L2State where
 
 /-- The leg of owner `i` by an order that was paid `n`, with a fee of 5 lamports. -/
 def owner (i : Nat) (o : Order) (n : Nat) : Leg Unit :=
-  ⟨user i, 0#400, [⟨native, BitVec.ofInt 64 ((gains o n).1 - 5)⟩, ⟨usd, BitVec.ofInt 64 (gains o n).2⟩], ()⟩
+  ⟨user i, 0#400, [⟨native, BitVec.ofInt 64 ((gains o n).1 - 5)⟩, ⟨usd, BitVec.ofInt 64 (gains o n).2⟩], (), 0⟩
 
 def orders : List Order := [buy, probe, sale]
 def legs : List (Leg Unit) := [owner 0 buy 29317, owner 1 probe 0, owner 2 sale 1674]

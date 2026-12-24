@@ -110,7 +110,10 @@ noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : 
     | .oneTime ps path => SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) ps path
     | .proof => N.proves v (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) = true
     | .tx _ => False)
-  handover vk u _ _ _ p := decide (∃ k, Seen.key p = some k ∧ N.made k = true ∧ vk = wide (N.vk k) ∧ N.signs k.owner (N.consentTo (nar u)) = true)
+  handover vk u key n next p := match p with
+    | .oneTime ps path => decide (∃ (v k x : Dg) (m : Word), vk = wide v ∧ key = wide k ∧ next = wide x ∧ n = m.toNat ∧
+        u = wide (chain H (handoverOf k x m)) ∧ SigOk H Q v m.toNat (chain H (changeOf H v k x m inst)) ps path)
+    | p => decide (∃ k, Seen.key p = some k ∧ N.made k = true ∧ vk = wide (N.vk k) ∧ N.signs k.owner (N.consentTo (nar u)) = true)
   floor f vk p := match p with
     | .program prog circuit owner _ _ => decide (N.made (.program prog circuit owner) = true ∧ f = wide prog ∧ vk = wide (N.vk (.program prog circuit owner)))
     | .vault floor circuit owner _ _ _ =>
@@ -120,10 +123,13 @@ noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : 
     | .tx m => decide (∃ (root k s : Dg) (n kind : Word), r = wide root ∧ d = entryOf k s n kind ∧ N.stuck m root k s n kind = true)
     | _ => false
 
-theorem l1Backend_sigs (N : Native M) (inst : Dg) : TakesSigs H Q (l1Backend H Q N inst) inst :=
-  fun tx key com d0 a d1 before vk nonce slot ps path h => ⟨.oneTime ps path, by
+theorem l1Backend_sigs (N : Native M) (inst : Dg) : TakesSigs H Q (l1Backend H Q N inst) inst where
+  leg tx key com d0 a d1 before vk nonce slot ps path _ h := ⟨.oneTime ps path, by
     classical
     exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, h⟩⟩
+  change vk key next n ps path _ _ h := ⟨.oneTime ps path, by
+    classical
+    exact decide_eq_true ⟨vk, key, next, n, rfl, rfl, rfl, rfl, rfl, h⟩⟩
 
 /-- One call: evidence, and no statement of what it shows. -/
 inductive Call (M : Type) where
@@ -217,7 +223,11 @@ theorem Call.finds_ok {N : Native M} {inst : Dg} {c : Call M} {d : Discharge (Se
     · rename_i k e
       split at h
       · rename_i s; cases h
-        exact decide_eq_true ⟨k, e, s.1, rfl, by rw [nar_wide]; exact s.2⟩
+        have all : ∃ q, Seen.key p = some q ∧ N.made q = true ∧ wide (N.vk k) = wide (N.vk q) ∧
+          N.signs q.owner (N.consentTo (nar (wide (chain H (handoverOf key next nonce))))) = true := ⟨k, e, s.1, rfl, by rw [nar_wide]; exact s.2⟩
+        cases p with
+        | oneTime => cases e
+        | _ => exact decide_eq_true all
       · cases h
     · cases h
   | floor prog circuit owner =>

@@ -2,8 +2,12 @@
 //! What the wallet does with its account in a ledger whose proof checks the signatures: pay out to Solana, and pay by a link.
 //!
 //! **One-time keys.** Such a ledger's program reads one kind of key, a tree of one-time keys ([`Keys`]), of which each update of the account uses the
-//! next. A key that signs two messages has shown more than it should, and one that signs a few can be forged. So an answer says which key it used on
-//! what ([`Use`]), and the wallet's `wallet.ts` keeps count before it gives the answer to anybody.
+//! next or, of those that signed nothing, a later one. **Each signs one message, in one network** ([`step::plan`]): what the wallet is told it signed ([`Update::signed`]) says where the next is, so a
+//! payment that missed its batch is signed again with a key that signed nothing. An answer says which key it used on what ([`Use`]), and the wallet's `wallet.ts` keeps that before it gives the answer to
+//! anybody. When the account has gone on by something that was not signed here, the same wallet is open somewhere else, and the account changes its key first.
+//!
+//! **They do not run out.** When three quarters of a key's have signed, the wallet signs the account over to its next key in the same answer ([`Change`]), and the update with that: the ledger does
+//! both in one batch or neither. The address stays, and the same seed makes every key. The last one-time key of each is kept for the way out of a ledger that has ended.
 //!
 //! **A contract with a bounty** has a part in the transaction that nobody signs: the ledger's members check it against the contract's own rules. The wallet
 //! signs its own part, which names the contract and the lamports.
@@ -15,12 +19,12 @@
 
 use dsig_field::keccak::digest50_framed as digest50;
 
-use crate::engine::step::{self, KEY_DEPTH, Keys, Root, chain, short, wide};
+use crate::engine::step::{self, GENERATION, Keys, Root, chain, change_of, place_of, plan, plan_shared, short, wide};
 use crate::engine::{Digest, solana_key};
 use crate::intent::{Effect, Level, Pins, effect, info, pinned, warn};
 use crate::json::{Bytes, Hex, Num};
 use crate::engine::shielded_note::{pay_to, shield_salt};
-use crate::keys::Account;
+use crate::keys::{Account, NO_VAULT, in_vault};
 use crate::notes::{NoteKeys, Record};
 use crate::solana::{account, sol};
 
@@ -28,11 +32,13 @@ type H32 = Hex<32>;
 
 record! {
     /// An account that a seed opens, as it is now.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     pub struct Link {
         seed: H32,
         nonce: Num,
         commitment: Hex<50>,
+        /// The nonces of its account that were signed for here.
+        signed: Option<Vec<Num>>,
     }
 }
 
@@ -77,6 +83,12 @@ record! {
     pub struct Update {
         nonce: Num,
         commitment: Hex<50>,
+        /// The key that the ledger has the account under. Without it, the first.
+        key: Option<H32>,
+        /// The nonces of the account that the wallet signed for, in this network, whatever became of it. As the slot is, it is no part of what is shown.
+        signed: Option<Vec<Num>>,
+        /// Which of the account's next keys it goes over to when that is due: another where the ledger has no place for the first. As the slot is, it is no part of what is shown.
+        choice: Option<Num>,
         lamports: Num,
         /// Of whoever pays.
         fee: Num,
@@ -98,6 +110,16 @@ record! {
 }
 
 record! {
+    /// The wallet's account goes over to its next key, before the update.
+    #[derive(Debug)]
+    pub struct Change {
+        pub account: H32,
+        pub next: H32,
+        pub auth: Bytes,
+    }
+}
+
+record! {
     /// A private note that was paid for, in the clear, and the record by which its owner finds it.
     #[derive(Debug)]
     pub struct Paid {
@@ -114,6 +136,7 @@ record! {
         /// Of the account that pays, and of the one that is paid if it is here.
         pub auth: Vec<Bytes>,
         pub uses: Vec<Use>,
+        pub change: Option<Change>,
         pub from: H32,
         pub to: Option<H32>,
         /// The slot it is for, and for no other.
@@ -140,12 +163,17 @@ pub fn key(k: &Keys) -> [u8; 32] {
     bytes(&k.vk())
 }
 
-fn address(seed: &[u8; 32]) -> [u8; 32] {
-    step::account_at(&Keys::new(*seed).vk())
+/// The keys that the seed of a link opens in `vault`.
+fn link_keys(vault: &[u8; 32], seed: &[u8; 32]) -> Keys {
+    Keys::new(*in_vault("link", vault, seed))
 }
 
-pub fn link(seed: &[u8; 32]) -> Opens {
-    let keys = Keys::new(*seed);
+fn nonces(l: &Option<Vec<Num>>) -> Vec<u64> {
+    l.iter().flatten().map(|n| n.0).collect()
+}
+
+pub fn link(vault: &[u8; 32], seed: &[u8; 32]) -> Opens {
+    let keys = link_keys(vault, seed);
     Opens { address: Hex(step::account_at(&keys.vk())), key: Hex(key(&keys)) }
 }
 
@@ -221,9 +249,9 @@ impl Update {
     pub fn read(&self, pins: &Pins, me: &Account) -> Result<(&'static str, Vec<Effect>), String> {
         pinned(pins.instance, "instance name")?;
         self.whole()?;
-        if self.nonce.0 >> KEY_DEPTH != 0 {
-            return Err("the account has used all its one-time keys".into());
-        }
+        let at_link = |l: &Link| Ok::<_, String>(account(&solana_key(&step::account_at(&link_keys(&pins.vault.as_ref().ok_or(NO_VAULT)?.0, &l.seed.0).vk())), &me.public_key.0));
+        // The number of the wallet's part where the next key begins is drawn when it signs, and is in nothing that is said here.
+        let next = plan(self.nonce.0, &nonces(&self.signed), 0, 0).ok_or("the account has one one-time key left, which takes its lamports out of a ledger that has ended")?;
         let (n, fee) = (sol(self.lamports.0), effect(Level::Pay, "Fee", sol(self.fee.0)));
         let (title, mut effects) = match &self.what {
             What::Leave { to } => {
@@ -236,12 +264,12 @@ impl Update {
                     effect(Level::Pay, "Pays", n),
                     warn("To whoever opens the link", "until somebody has taken it, you can take it back"),
                     fee,
-                    info("The link's account", account(&solana_key(&address(&link.seed.0)), &me.public_key.0)),
+                    info("The link's account", at_link(link)?),
                 ],
             ),
             What::Take { link } => (
                 "Take a payment",
-                vec![effect(Level::Receive, "Receives", n), info("From the link's account", account(&solana_key(&address(&link.seed.0)), &me.public_key.0))],
+                vec![effect(Level::Receive, "Receives", n), info("From the link's account", at_link(link)?)],
             ),
             What::Fund { contract } => (
                 "Pay into a contract",
@@ -280,18 +308,49 @@ impl Update {
                 }
             }
         };
-        effects.push(info("Signed with", format!("one-time key {} of {}", self.nonce.0 + 1, 1u64 << KEY_DEPTH)));
+        effects.push(info("Signed with", match next.change {
+            Some(at) => format!("the account's next key, to which one-time key {} of {GENERATION} signs it over. Its address stays", place_of(at) + 1),
+            None => format!("one-time key {} of {GENERATION}", place_of(next.leg) + 1),
+        }));
         Ok((title, effects))
     }
 
-    pub fn sign(&self, pins: &Pins, mine: &Keys, notes: &NoteKeys) -> Result<Signed, String> {
+    pub fn sign(&self, pins: &Pins, wallet: &crate::keys::Keys, random: &[u8; 32], notes: &NoteKeys) -> Result<Signed, String> {
+        let vault = pins.vault.as_ref().ok_or(NO_VAULT)?.0;
+        let draw = |i: usize| u64::from_le_bytes(random[i..i + 8].try_into().expect("8 bytes"));
         let (all, n, inst) = (self.whole()?, self.lamports.0 as i64, short(&pinned(pins.instance, "instance name")?.0));
-        let own = |moves| Leg { address: step::account_at(&mine.vk()), nonce: self.nonce.0, state: short(&self.commitment.0), moves, keys: mine };
+        let first = wallet.one_time(Some(&vault))?;
+        let (here, later) = (step::account_at(&first.vk()), self.key.filter(|k| short(&k.0) != first.vk()));
+        let later = later.map(|k| wallet.one_time_now(&vault, &short(&k.0), self.nonce.0).ok_or("The account is under a key that is not this wallet's.")).transpose()?;
+        let (mut auth, mut uses, mut change) = (Vec::new(), Vec::new(), None);
+        let now = later.as_deref().unwrap_or(&*first);
+        let choice = u32::try_from(self.choice.map_or(0, |c| c.0)).map_err(|_| "not a choice")?;
+        let plan = plan(self.nonce.0, &nonces(&self.signed), choice, draw(0)).ok_or("The account has one one-time key left, which takes its lamports out of a ledger that has ended.")?;
+        let next = if let Some(n) = plan.change {
+            let at = short(&here);
+            let next = now.next(self.nonce.0, choice).ok_or("an account that has counted to its end")?;
+            let digest = change_of(&now.vk(), &at, &next.vk(), n, &inst)[1];
+            let s = now.sign_change(n, &digest).ok_or("The account is under another key than the wallet was told.")?;
+            if !step::sig_ok(&now.vk(), n, &digest, &s) {
+                return Err("The signature does not verify. Nothing was signed.".into());
+            }
+            change = Some(Change { account: Hex(here), next: Hex(bytes(&next.vk())), auth: Bytes(s.to_bytes()) });
+            uses.push(Use { account: Hex(here), nonce: Num(n), digest: Hex(bytes(&digest)) });
+            Some(next)
+        } else {
+            None
+        };
+        let (mine, nonce) = (next.as_ref().unwrap_or(now), plan.leg);
+        let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
             What::Leave { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } => None,
-            What::Give { link } | What::Take { link } => Some((Keys::new(link.seed.0), link)),
+            What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
-        let of_link = |moves| other.as_ref().map(|(keys, l)| Leg { address: step::account_at(&keys.vk()), nonce: l.nonce.0, state: short(&l.commitment.0), moves, keys });
+        // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
+        let of_link = |moves| other.as_ref().map(|(keys, l)| Leg { address: step::account_at(&keys.vk()), nonce: match &self.what {
+            What::Give { .. } => nonces(&l.signed).into_iter().max().map_or(l.nonce.0, |n| l.nonce.0.max(n + 1)),
+            _ => plan_shared(l.nonce.0, &nonces(&l.signed), draw(8)),
+        }, state: short(&l.commitment.0), moves, keys });
         let (legs, exits) = match &self.what {
             What::Leave { to } => (vec![own(-all)], vec![(short(&to.0), self.lamports.0)]),
             What::Give { .. } => ([Some(own(-all)), of_link(n)].into_iter().flatten().collect(), vec![]),
@@ -303,7 +362,7 @@ impl Update {
         };
         // The accounts of the transaction, the one that pays first.
         let mut keys: Vec<Root> = legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect();
-        let (mut salt, mut paid) = (self.salt(&short(&step::account_at(&mine.vk()))), None);
+        let (mut salt, mut paid) = (self.salt(&short(&here)), None);
         match &self.what {
             What::Fund { contract } => keys.push(short(&contract.0)),
             What::Earn { contract } => keys.insert(0, short(&contract.0)),
@@ -313,23 +372,24 @@ impl Update {
                 let of = |what: &[u8]| notes.secret(what, &[&self.salt.0, &self.nonce.0.to_le_bytes()]);
                 let to = notes.at(u64::from_le_bytes(of(b"shield/address")[..8].try_into().expect("8 bytes")));
                 let (note, record) = pay_to(&to, 0, self.lamports.0, &of(b"shield"))?;
-                salt = shield_salt(&[note], self.nonce.0);
+                // The ledger has the account's nonce in the transaction's salt, as it is when the leg comes: after a change of key.
+                let count = if plan.change.is_some() { step::next_first(self.nonce.0).ok_or("an account that has counted to its end")? } else { self.nonce.0 };
+                salt = shield_salt(&[note], count);
                 keys.push(short(&account.0));
                 paid = Some(Paid { amount: self.lamports, owner: Hex(note.owner_root), salt: Hex(note.salt), record: record.into() });
             }
             _ => {}
         }
         let tx = step::tx_of(&salt, &exits, &keys);
-        let (mut auth, mut uses) = (Vec::new(), Vec::new());
         for g in &legs {
             let digest = chain(&[tx, short(&g.address), g.state, [g.moves as u64, 0, 0, 0], g.state, g.keys.vk(), inst, [1, g.nonce, self.slot.0, 0]]);
-            let s = g.keys.sign(g.nonce, &digest).ok_or("an account that has used all its one-time keys")?;
+            let s = g.keys.sign(g.nonce, &digest).ok_or("The account is under another key than the wallet was told.")?;
             if !step::sig_ok(&g.keys.vk(), g.nonce, &digest, &s) {
                 return Err("The signature does not verify. Nothing was signed.".into());
             }
             auth.push(Bytes(s.to_bytes()));
             uses.push(Use { account: Hex(g.address), nonce: Num(g.nonce), digest: Hex(bytes(&digest)) });
         }
-        Ok(Signed { auth, uses, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), slot: self.slot, paid })
+        Ok(Signed { auth, uses, change, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), slot: self.slot, paid })
     }
 }

@@ -316,7 +316,7 @@ fn what_a_table_holds() {
     };
     let most: usize = std::env::var("SSQ_L1_BITS").ok().and_then(|b| b.parse().ok()).unwrap_or(27);
     // One account signs a leg of every transaction, and has a one-time key for each.
-    let keys = (1 << super::super::KEY_DEPTH) - 1;
+    let keys = dsig_solana_wire::ledger_run::LEG_KEYS as usize;
     let mut from = 1;
     for k in 24..=most {
         if table(from).0 > k {
@@ -453,4 +453,40 @@ fn a_closed_batch_is_checked_a_piece_at_a_time() {
         // The last word absorbed is the grinding's.
         (header..absorbed - 1).step_by(1_009).chain((absorbed..words.len()).step_by(2_003)).for_each(refused);
     }
+}
+
+/// What a new key costs an account, against the other ways to more signatures: in bits of a batch's table, from rooms that differ in one kind of item. A key of `2^d` one-time keys more has
+/// `d` more levels in the path of each signature, each a lane of `ssq_climb`; a key that signs keys has a second signature and path beside each. Neither ends: they put the end off.
+#[test]
+#[ignore = "a survey; prints"]
+fn what_a_change_of_key_costs() {
+    let base = Room { ticks: 1, registers: 1, creates: 8, transactions: 8, legs: 8, ..NONE };
+    let bits = |r: &Room| {
+        let exec = r.full().unwrap().run().unwrap();
+        let layout = step_book().assemble_with_room(&exec, &SemTileCounts::of(&exec)).unwrap().layout;
+        (layout.committed_data_bits() as f64, exec.hash_ops.len())
+    };
+    let (none, hashes) = bits(&base);
+    // Eight more of an item, and the eighth part of what they add.
+    let more = |r: Room| {
+        let (b, h) = bits(&r);
+        ((b - none) / 8.0, (h - hashes) as f64 / 8.0)
+    };
+    let (leg, register) = (more(Room { transactions: 16, legs: 16, ..base }), more(Room { registers: 9, ..base }));
+    // One of the registered keys is what all eight change to.
+    let change = {
+        let ((two, h), (b, all)) = (bits(&Room { registers: 2, ..base }), bits(&Room { registers: 2, upgrades: 8, ..base }));
+        ((b - two) / 8.0, (all - h) as f64 / 8.0)
+    };
+    let new_key = change.0 + register.0;
+    // A key's place in the registry is 32 levels and a lane beside them, so this is a little more than a level.
+    let level = register.0 / 33.0;
+    println!("a transaction of one signed leg: {:.0} bits, {:.0} permutations", leg.0, leg.1);
+    println!("a change of key: {:.0} bits, {:.0} permutations; the next key's registration: {:.0} bits, {:.0} permutations", change.0, change.1, register.0, register.1);
+    println!("both, over the {} legs of a generation: {:.0} bits a leg, {:.2}%", super::super::CHANGE_FROM, new_key / super::super::CHANGE_FROM as f64, 100.0 * new_key / super::super::CHANGE_FROM as f64 / leg.0);
+    println!("a level more of a key's tree, in every signature: {level:.0} bits, {:.2}%; ten: {:.1}%", 100.0 * level / leg.0, 1_000.0 * level / leg.0);
+    println!("a signature more beside every signature, about a change of key less its three paths: {:.0} bits, {:.0}%", change.0 - 3.0 * register.0, 100.0 * (change.0 - 3.0 * register.0) / leg.0);
+    let t = std::time::Instant::now();
+    std::hint::black_box(Keys::new([9; 32]));
+    println!("a key's 1,024 one-time keys are made in {:?} on one core; 2^20 would take 1,024 times that", t.elapsed());
 }

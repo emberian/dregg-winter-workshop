@@ -38,9 +38,12 @@ noncomputable def withRuns (K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWord
   stuck r d p := p.elim (be.stuck r d) fun _ => false
 
 theorem withRuns_sigs {H : Comp} {Q : Asked} {env : ExecEnv} {r : Reading} {be : Backend P} {inst : Dg} (h : TakesSigs H Q be inst) :
-    TakesSigs H Q (withRuns K env r be) inst :=
-  fun tx key com d0 a d1 before vk nonce slot ps path ok =>
-    let ⟨p, hp⟩ := h tx key com d0 a d1 before vk nonce slot ps path ok
+    TakesSigs H Q (withRuns K env r be) inst where
+  leg tx key com d0 a d1 before vk nonce slot ps path few ok :=
+    let ⟨p, hp⟩ := h.leg tx key com d0 a d1 before vk nonce slot ps path few ok
+    ⟨.inl p, hp⟩
+  change vk key next n ps path few hu ok :=
+    let ⟨p, hp⟩ := h.change vk key next n ps path few hu ok
     ⟨.inl p, hp⟩
 
 /-- **What the evidence `runs` for the writes of `e` at the state `m` says**: from a table whose accounts at the written

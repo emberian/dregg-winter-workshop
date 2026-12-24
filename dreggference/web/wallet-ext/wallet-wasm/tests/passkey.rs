@@ -105,10 +105,9 @@ fn its_one_time_keys_are_a_vaults_own() {
         let ok = |k: &Value| sig_ok(&word(&un(k)), 0, &word(&un(&s["uses"][0]["digest"])), &Signature::from_bytes(&un(&s["auth"][0])).unwrap());
         assert!(ok(key) && !ok(not));
     }
-    // The keys of a seed are the same everywhere, as they were.
+    // So it is with a wallet of a seed.
     open(&mut [7; 32]);
-    assert_eq!(one_time(8), one_time(9));
-    assert_eq!(one_time(8), ask(json!({ "oneTimeKeyIn": {} })).unwrap());
+    assert!(one_time(8) != one_time(9) && one_time(8) != a);
 }
 
 #[test]

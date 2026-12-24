@@ -86,7 +86,7 @@ next. -/
 theorem touched {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} (h : apply cfg be s act = some s') (k : Key) : get k s'.accounts = get k s.accounts ∨ Agreed cfg be s k act ∨
     (∃ d v, act = .deposit ∧ cfg.deposits[s.inbox]? = some d ∧ d.to = k ∧ credited cfg s.accounts d = some v ∧ get k s'.accounts = some v) ∨
     (∃ vk floor c n p port, act = .create vk floor c n p ∧ k = cfg.home vk floor c n ∧ waiting cfg (get k s.accounts) = some port ∧ get k s'.accounts = some (.vk ⟨vk, floor, c, port, 0⟩)) ∨
-    (∃ vk auth p v w, act = .upgrade k vk auth p ∧ get k s.accounts = some (.vk v) ∧ Upgraded cfg be s k v w vk auth p ∧ get k s'.accounts = some (.vk w)) := by
+    (∃ vk skip auth p v w, act = .upgrade k vk skip auth p ∧ get k s.accounts = some (.vk v) ∧ Upgraded cfg be s k v w vk skip auth p ∧ get k s'.accounts = some (.vk w)) := by
   cases act with
   | exec e =>
     obtain ⟨_, ev, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
@@ -114,14 +114,14 @@ theorem touched {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P
     · subst q
       exact .inr (.inr (.inr (.inl ⟨vk, floor, c, n, p, port, rfl, rfl, e, by show get _ (put _ _ _) = _; rw [get_put, ite_eq_left rfl]⟩)))
     · exact .inl (by show get _ (put _ _ _) = _; rw [get_put, ite_eq_right q])
-  | upgrade j vk auth p =>
+  | upgrade j vk skip auth p =>
     simp only [apply] at h
     split at h
     · rename_i v g
       obtain ⟨fresh, reg, ho, adm, rfl⟩ := rekey_some h
       by_cases q : j = k
       · subst q
-        exact .inr (.inr (.inr (.inr ⟨vk, auth, p, v, _, rfl, g, ⟨fresh, reg, ho, adm, rfl⟩, by show get _ (put _ _ _) = _; rw [get_put, ite_eq_left rfl]⟩)))
+        exact .inr (.inr (.inr (.inr ⟨vk, skip, auth, p, v, _, rfl, g, ⟨fresh, reg, ho, adm, rfl⟩, by show get _ (put _ _ _) = _; rw [get_put, ite_eq_left rfl]⟩)))
       · exact .inl (by show get _ (put _ _ _) = _; rw [get_put, ite_eq_right q])
     · cases h
   | deposit =>
@@ -170,7 +170,7 @@ where
 theorem nobody_else_debits {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} (h : apply cfg be s act = some s') {k : Key} {a : Asset}
     (less : s'.at_ k a < s.at_ k a) : Agreed cfg be s k act := by
   unfold L2State.at_ at less
-  rcases touched h k with e | g | ⟨d, v, _, _, rfl, c, e⟩ | ⟨vk, floor, c, n, p, port, _, _, w, e⟩ | ⟨vk, auth, p, v, w, _, g, u, e⟩
+  rcases touched h k with e | g | ⟨d, v, _, _, rfl, c, e⟩ | ⟨vk, floor, c, n, p, port, _, _, w, e⟩ | ⟨vk, _, auth, p, v, w, _, g, u, e⟩
   · rw [e] at less; omega
   · exact g
   · rw [e, show net (heldBy (some v)) a = net v.holds a from rfl, credited_holds c a] at less
@@ -221,10 +221,10 @@ theorem apply_homed {cfg : Config} {be : Backend P} {s s' : L2State} {act : Acti
     obtain ⟨w', gw', fl, how⟩ := vkAccount_needs_its_key h g
     obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans gw'))
     refine ⟨vk₀, c, n, by rw [fl]; exact home, ?_⟩
-    rcases how with rfl | ⟨e, _, u⟩ | ⟨vk, auth, p, _, u⟩ | ⟨d, _, _, rfl⟩
+    rcases how with rfl | ⟨e, _, u⟩ | ⟨vk, skip, auth, p, _, u⟩ | ⟨d, _, _, rfl⟩
     · exact by_
     · rw [(updated_keys u).1]; exact by_
-    · rw [u.after]; exact .next by_ v.nonce auth u.handover
+    · rw [u.after]; exact .next by_ (v.nonce + skip) auth u.handover
     · exact by_
   · obtain ⟨n, p, _, home, _⟩ := vk_by_create h (fun v g => iv ⟨v, g⟩) gw
     exact ⟨w.vk, w.commitment, n, home, .here _⟩

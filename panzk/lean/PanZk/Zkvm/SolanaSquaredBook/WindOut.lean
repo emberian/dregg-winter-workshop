@@ -146,6 +146,9 @@ def lamportsOf : List Dg → Nat
 /-- The one-time key that signs where an account goes: the last (`ledger_run::LAST_KEY`). -/
 def lastKey : Nat := 2 ^ keyDepth - 1
 
+/-- `ps` and `path` sign `m` with the last one-time key of `x`, of whatever generation that key is: it is of one alone (`one_nonce`). -/
+def LastSigns (H : Comp) (Q : Asked) (x m : Dg) (ps : Sig) (path : List Dg) : Prop := ∃ i, i % 2 ^ keyDepth = lastKey ∧ SigOk H Q x i m ps path
+
 /-- What the holder of the account at `k` signs to have its lamports at `to` when `vault` is frozen (`wind_out::consent`). -/
 def consentFor (H : Comp) (vault k to : Dg) : Dg := chain H [vault, k, to, ⟨10#64, 0#64, 0#64, 0#64⟩]
 
@@ -166,7 +169,7 @@ inductive Takes {M : Type} (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) : 
   | itself (k x m a b c : Dg) (paid : Nat) (sol : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) :
       Takes H Q N vault [k, x, m, a, b, c] paid none k (lamportsOf [k, x, m, a, b, c])
   | oneTime (k x m fl cm pt to : Dg) (paid : Nat) (ps : Sig) (path : List Dg) (tag : Keyed m)
-      (sig : SigOk H Q x lastKey (consentFor H vault k to) ps path) :
+      (sig : LastSigns H Q x (consentFor H vault k to) ps path) :
       Takes H Q N vault [k, x, m, fl, cm, pt] paid (some (.oneTime ps path)) to (lamportsOf [k, x, m, fl, cm, pt] - paid)
   | signer (k m fl cm pt to : Dg) (paid : Nat) (pk : Digest) (tag : Keyed m) (made : N.made (.signer pk) = true)
       (signed : N.signs pk (wide (consentFor H vault k to)) = true) :
@@ -822,7 +825,7 @@ def Agrees (H : Comp) (Q : Asked) (N : Native M) (vault k x to : Dg) : Seen M �
   | .signer pk => N.signs pk (wide (consentFor H vault k to)) = true
   | .program _ _ owner _ _ => N.signs owner (wide (consentFor H vault k to)) = true
   | .vault _ _ owner i o _ => N.signs owner (wide (releaseTo H vault k to i o)) = true
-  | .oneTime _ _ => ∃ ps path, SigOk H Q x lastKey (consentFor H vault k to) ps path
+  | .oneTime _ _ => ∃ ps path, LastSigns H Q x (consentFor H vault k to) ps path
   | .tx _ | .proof => False
 
 theorem keyed_vk (k : Key) (v : VkAccount) : ∃ m fl pt, enc k (.vk v) = [nar k, nar v.vk, m, fl, nar v.commitment, pt] ∧ Keyed m ∧
@@ -1004,7 +1007,7 @@ theorem unread_key_never_moves {inst : Dg} {k : Key} {v : VkAccount} (none_ : �
     generalize nar v.commitment = cm at t
     cases t with
     | itself _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
-    | oneTime _ _ _ _ _ _ _ _ ps path _ sig => exact tree _ _ _ _ sig
+    | oneTime _ _ _ _ _ _ _ _ ps path _ sig => obtain ⟨_, _, sig⟩ := sig; exact tree _ _ _ _ sig
     | signer _ _ _ _ _ _ _ pk _ made => exact none_ _ made rfl
     | owner _ _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
     | runs _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
@@ -1107,7 +1110,7 @@ theorem frozen_treasury_keeps_its_floor {circuitAt : Digest → CircuitDesc} {fl
   generalize ex : N.vk (.vault f c owner) = x at t
   cases t with
   | itself _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
-  | oneTime _ _ _ _ _ _ _ _ ps path _ sig => subst ex; exact absurd sig (S.trees made)
+  | oneTime _ _ _ _ _ _ _ _ ps path _ sig => subst ex; obtain ⟨_, _, sig⟩ := sig; exact absurd sig (S.trees made)
   | signer _ _ _ _ _ _ _ pk _ made' => exact absurd (S.keys made made' ex) (by simp)
   | owner _ _ _ _ _ _ _ prog c' o' _ _ _ made' => exact absurd (S.keys made made' ex) (by simp)
   | runs _ _ _ _ _ _ prog c' o' _ _ _ made' => exact absurd (S.keys made made' ex) (by simp)
@@ -1420,7 +1423,7 @@ theorem who_could_move_it_if_made_can_leave (nb : ¬ Broken H Q) {v : Vault} (h 
 
 /-- The key `x` signs `m` as L1 reads signatures: it is an Ed25519 key's, or the root of a tree of one-time keys whose last one signs. -/
 def KeySigns (H : Comp) (Q : Asked) (N : Native M) (x m : Dg) : Prop :=
-  (∃ pk, x = N.vk (.signer pk) ∧ N.made (.signer pk) = true ∧ N.signs pk (wide m) = true) ∨ ∃ ps path, SigOk H Q x lastKey m ps path
+  (∃ pk, x = N.vk (.signer pk) ∧ N.made (.signer pk) = true ∧ N.signs pk (wide m) = true) ∨ ∃ ps path, LastSigns H Q x m ps path
 
 /-- **All that waits goes where the key signs, once.** The key signs for the vault, the address and who is paid, and nothing more is asked. Afterwards nothing is left there, and no instruction pays
 anything of it again, by this way or as a Solana account's. -/

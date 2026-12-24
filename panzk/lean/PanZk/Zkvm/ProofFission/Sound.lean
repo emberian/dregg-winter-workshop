@@ -170,7 +170,7 @@ theorem orders_settle_as_transactions {P : Type} (nb : ¬ Broken H Q) {t post : 
     (cold : coldAll be s.slot s.accounts sides = some l)
     (c : Contends (cpmmSpec (commitOf H) asset other (termsOf t) ht) cfg be hot vk s nonce ((rows (termsOf t) p (ks.map orderOf)).zip sides))
     (backed : solvent s.vault = true) (same : legs.map effect = (sides.flatMap (·.cold)).map effect)
-    (accepted : SolanaSquared.apply cfg be s (.exec ⟨tx, [], .builtin proof, legs ++ [⟨hot, wide post, legMoves asset d0 d1, proof⟩], [],
+    (accepted : SolanaSquared.apply cfg be s (.exec ⟨tx, [], .builtin proof, legs ++ [⟨hot, wide post, legMoves asset d0 d1, proof, 0⟩], [],
       (sides.map (·.fee)).sum⟩) = some u) :
     ∃ q : Pool, fills (termsOf t) p (ks.map orderOf) = (q, ks.map fun k => (orderOf k, k.d.toNat)) ∧
       u.accounts = put hot (hotAccount (cpmmSpec (commitOf H) asset other (termsOf t) ht) vk floor q (nonce + 1)) l ∧

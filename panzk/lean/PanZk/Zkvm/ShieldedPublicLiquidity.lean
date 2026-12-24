@@ -559,10 +559,10 @@ notes' account `S`, a leg of the public pool that takes it from `x` to `y`, and 
 of every asset the spent notes had what the new ones have, the pool's reserves gained, its fees and what is withheld for the token gained, the
 other accounts gained, the proposer was paid, and rounding left. -/
 theorem shielded_public_amm_zero_inflation {P : Type} {cfg : Config} {be : Backend P} {st st' : L2State} {tx : SolanaSquared.Digest}
-    {ev : SolanaSquared.Evidence P} {fee : Nat} {S A : Key} {c c' : SolanaSquared.Digest} {q q' : P} {others : List (Leg P)} {token : Asset}
+    {ev : SolanaSquared.Evidence P} {fee : Nat} {S A : Key} {c c' : SolanaSquared.Digest} {q q' : P} {j j' : Nat} {others : List (Leg P)} {token : Asset}
     (ne : token ≠ native) {x y : ProofFission.Pool} (hx : x.Ok) (hy : y.Ok) {s : SwapPub} (bound : s.lam.natAbs < 2 ^ 63 ∧ s.tok.natAbs < 2 ^ 63)
     (accepted : apply cfg be st (.exec ⟨tx, [], ev,
-      ⟨S, c, legOf token s.lam s.tok, q⟩ :: ⟨A, c', ProofFission.movesTo token x y, q'⟩ :: others, [], fee⟩) = some st')
+      ⟨S, c, legOf token s.lam s.tok, q, j⟩ :: ⟨A, c', ProofFission.movesTo token x y, q', j'⟩ :: others, [], fee⟩) = some st')
     {os : List (SpendOpen d scope)} {t : Act d scope} (swap : IsSwap (pairOf token) s os t) (a : Asset) :
     (taken (noteAsset a) t.ins : Int) = total (noteAsset a) t.outs +
       (if native = a then ((y.lamports : Int) - x.lamports) + ((y.fees : Int) - x.fees) + fee else 0) +
@@ -592,10 +592,10 @@ theorem shielded_public_amm_zero_inflation {P : Type} {cfg : Config} {be : Backe
 /-- **The same of any venue**: an account that answers orders, such as a concentrated-liquidity pool. The one order `o` of the shielded account and
 those of others in the same transaction took it from `x` to `y`. -/
 theorem shielded_public_venue_zero_inflation {V O R : Type} (E : ProofFission.Venue V O R) {P : Type} {cfg : Config} {be : Backend P} {st st' : L2State}
-    {tx : SolanaSquared.Digest} {ev : SolanaSquared.Evidence P} {fee : Nat} {S A : Key} {c c' : SolanaSquared.Digest} {q q' : P} {others : List (Leg P)}
+    {tx : SolanaSquared.Digest} {ev : SolanaSquared.Evidence P} {fee : Nat} {S A : Key} {c c' : SolanaSquared.Digest} {q q' : P} {j j' : Nat} {others : List (Leg P)}
     {token : Asset} (ne : token ≠ native) {x : V} (hx : E.Ok x) (orders : List O) {s : SwapPub} (bound : s.lam.natAbs < 2 ^ 63 ∧ s.tok.natAbs < 2 ^ 63)
     (accepted : apply cfg be st (.exec ⟨tx, [], ev,
-      ⟨S, c, legOf token s.lam s.tok, q⟩ :: ⟨A, c', ProofFission.movesTo token (E.held x) (E.held (E.runs x orders).1), q'⟩ :: others, [], fee⟩) = some st')
+      ⟨S, c, legOf token s.lam s.tok, q, j⟩ :: ⟨A, c', ProofFission.movesTo token (E.held x) (E.held (E.runs x orders).1), q', j'⟩ :: others, [], fee⟩) = some st')
     {os : List (SpendOpen d scope)} {t : Act d scope} (swap : IsSwap (pairOf token) s os t) (a : Asset) :
     let y := E.held (E.runs x orders).1
     (taken (noteAsset a) t.ins : Int) = total (noteAsset a) t.outs +
@@ -606,12 +606,12 @@ theorem shielded_public_venue_zero_inflation {V O R : Type} (E : ProofFission.Ve
 
 /-- **Of a concentrated-liquidity pool**, whichever ticks the net order passed. -/
 theorem shielded_public_clmm_zero_inflation {terms : ProofFission.Terms} (ht : terms.Ok) {P : Type} {cfg : Config} {be : Backend P} {st st' : L2State}
-    {tx : SolanaSquared.Digest} {ev : SolanaSquared.Evidence P} {fee : Nat} {S A : Key} {c c' : SolanaSquared.Digest} {q q' : P} {others : List (Leg P)}
+    {tx : SolanaSquared.Digest} {ev : SolanaSquared.Evidence P} {fee : Nat} {S A : Key} {c c' : SolanaSquared.Digest} {q q' : P} {j j' : Nat} {others : List (Leg P)}
     {token : Asset} (ne : token ≠ native) {x : ProofFission.Clmm.ClmmPool} (hx : (ProofFission.Clmm.clmm terms ht).Ok x)
     (orders : List ProofFission.Clmm.ClmmOrder) {s : SwapPub} (bound : s.lam.natAbs < 2 ^ 63 ∧ s.tok.natAbs < 2 ^ 63)
     (accepted : apply cfg be st (.exec ⟨tx, [], ev,
-      ⟨S, c, legOf token s.lam s.tok, q⟩ ::
-        ⟨A, c', ProofFission.movesTo token x.reserves ((ProofFission.Clmm.clmm terms ht).runs x orders).1.reserves, q'⟩ :: others, [], fee⟩) = some st')
+      ⟨S, c, legOf token s.lam s.tok, q, j⟩ ::
+        ⟨A, c', ProofFission.movesTo token x.reserves ((ProofFission.Clmm.clmm terms ht).runs x orders).1.reserves, q', j'⟩ :: others, [], fee⟩) = some st')
     {os : List (SpendOpen d scope)} {t : Act d scope} (swap : IsSwap (pairOf token) s os t) (a : Asset) :
     let y := ((ProofFission.Clmm.clmm terms ht).runs x orders).1.reserves
     (taken (noteAsset a) t.ins : Int) = total (noteAsset a) t.outs +

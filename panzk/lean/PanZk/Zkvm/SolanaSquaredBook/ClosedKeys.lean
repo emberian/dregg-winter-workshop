@@ -26,69 +26,6 @@ variable {H : Comp} {Q : Asked} {P : Permutation} {sponge : SpongeRel}
 section
 variable {mem : Heap} {V : Nat → Word} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt}
 
-/-- `climbM_bwp`, among the closed book's contracts. -/
-theorem climbC_bwp {sib idx : W .u64} {levels : Word} {v w : DW} (hs : sib.id < n) (hi : idx.id < n) (hv : v.Lt n) (hw : w.Lt n) :
-    SemBWP mem sponge (ContractCallOk (closedContracts H Q P) mem) V g gVal n es (climbM sib idx levels v w) (fun o n' _ => n ≤ n' ∧
-      (o.1.Lt n' ∧ o.2.Lt n') ∧
-      (gVal = true → Climbs H Q (V idx.id).toNat levels.toNat (v.v V) (w.v V) (o.1.v V) (o.2.v V))) := by
-  obtain ⟨_, _, _, _⟩ := hv
-  obtain ⟨_, _, _, _⟩ := hw
-  unfold climbM
-  bstep one h1
-  bstep m h2
-  refine SemBWP.step (bwp_callW (by wlt) (by wlt) (by wlt) ?_) ?_
-  · intro x hx
-    simp only [DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hx
-    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
-  intro p _ _ _ ⟨_, _, h3, _⟩
-  bstep r h4
-  bfrag readD_bwp (by wlt) with x h5
-  bfrag readD_bwp (by wlt) with y h6
-  refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt⟩, fun t => ?_⟩
-  subst t
-  have h3 := h3 rfl rfl
-  have h4 := h4 rfl
-  dsimp only at h3
-  rw [h1, h2, closed_low (k := (1#64).toNat) (by decide) (by decide)] at h3
-  dsimp only
-  rw [h5 rfl, h6 rfl, h4.1, h4.2]
-  exact h3
-
-/-- **A one-time signature that the lanes of `sig` and of the tree checked is one** (`SigOk`). -/
-theorem signedM_bwp (hs : IsComp H Q sponge) {l vk : DW} {idx salt sig ksib zero : W .u64} (hl : l.Lt n) (hv : vk.Lt n) (hi : idx.id < n)
-    (hsalt : salt.id < n) (hsig : sig.id < n) (hk : ksib.id < n) (hz : zero.id < n) (h0 : V zero.id = 0#64) :
-    SemBWP mem sponge (ContractCallOk (closedContracts H Q P) mem) V g gVal n es (signedM l vk idx salt sig ksib zero) (fun _ n' _ => n ≤ n' ∧
-      (gVal = true → ∃ s path, SigOk H Q (vk.v V) (V idx.id).toNat (l.v V) s path)) := by
-  have ⟨_, _, _, _⟩ := hl
-  have ⟨_, _, _, _⟩ := hv
-  unfold signedM
-  dsimp only
-  bstep two h2
-  bstep lanes h33
-  bfrag hashD_bwp hs (by dlt) (by dlt) with msg hmsg
-  refine SemBWP.step (bwp_callW (by wlt) (by wlt) (by wlt) (sig_carry (by dlt) (by dlt) (by wlt))) ?_
-  intro o _ _ _ ⟨_, _, h34, _⟩
-  bfrag readD_bwp (by wlt) with key hkey
-  refine SemBWP.step (climbC_bwp (by wlt) (by wlt) (by dlt) (by dlt)) ?_
-  intro x _ _ _ ⟨_, ⟨_, _⟩, hclimb⟩
-  refine (sameD_bwp (by dlt) (by dlt)).weaken ?_
-  intro _ _ _ _ ⟨_, hsame⟩
-  refine ⟨by omega, fun t => ?_⟩
-  subst t
-  have h34 := h34 rfl rfl
-  dsimp only at h34
-  rw [h2, h33, closed_low (k := (2#64).toNat) (by decide) (by decide)] at h34
-  obtain ⟨xs, hn, hin, hch, open_, sum⟩ := sig_of_call (l := msg) (z := ⟨zero, zero, zero, zero⟩) (s := zero) h34 (by decide)
-  obtain ⟨em, qm⟩ := hmsg rfl
-  have salt_ : DW.v V ⟨salt, zero, zero, zero⟩ = saltOf (V salt.id) := by simp only [DW.v, h0]; rfl
-  rw [salt_] at em qm
-  rw [em] at hin
-  rw [dw0 h0, em] at hch open_
-  rw [h0, em] at sum
-  obtain ⟨path, hp, up, _⟩ := hclimb rfl
-  rw [hsame rfl, hkey rfl, ← open_] at up
-  exact ⟨⟨V salt.id, xs⟩, path, hn, hp, qm, sum_of_word sum, hin, hch, up⟩
-
 theorem consentM_bwp (hs : IsComp H Q sponge) {CallOk : SRec → Prop} {z vk key next : DW} {nonce zero : W .u64} (hz : z.Lt n) (hv : vk.Lt n)
     (hk : key.Lt n) (hx : next.Lt n) (hn : nonce.id < n) (h0 : zero.id < n) (vz : z.v V = Dg.zero) (v0 : V zero.id = 0#64) :
     SemBWP mem sponge CallOk V g gVal n es (consentM z vk key next nonce zero) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧ (gVal = true →
@@ -109,19 +46,6 @@ theorem consentM_bwp (hs : IsComp H Q sponge) {CallOk : SRec → Prop} {z vk key
   rw [hu.1] at hc
   exact ⟨hc.1, hu.2, hc.2⟩
 
-theorem sealM_bwp (hs : IsComp H Q sponge) {CallOk : SRec → Prop} {z y inst : DW} {zero : W .u64} (hz : z.Lt n) (hy : y.Lt n) (hi : inst.Lt n)
-    (h0 : zero.id < n) (vz : z.v V = Dg.zero) (v0 : V zero.id = 0#64) :
-    SemBWP mem sponge CallOk V g gVal n es (sealM z y inst zero) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧ (gVal = true →
-      o.v V = chain H (sealOf (y.v V) (inst.v V)) ∧ ChainIn H Q Dg.zero (sealOf (y.v V) (inst.v V)))) := by
-  unfold sealM
-  bstep c hc
-  refine (chainM_bwp hs _ (by dlt) (by dall)).weaken ?_
-  intro o _ _ _ ⟨_, ho, h⟩
-  refine ⟨by omega, ho, fun t => ?_⟩
-  have h := h t
-  simp only [List.map_cons, List.map_nil, vz, dwv, hc, v0] at h
-  exact h
-
 /-- The words a member's lane is handed. -/
 theorem member_carry {acc target inst qacc m vk : DW} {a b c idx need : W .u64} {n : Nat} (h₁ : acc.Lt n) (h₂ : target.Lt n)
     (h₃ : a.id < n ∧ b.id < n ∧ c.id < n) (h₄ : inst.Lt n) (h₅ : qacc.Lt n) (h₆ : m.Lt n) (h₇ : vk.Lt n) (h₈ : idx.id < n) (h₉ : need.id < n) :
@@ -139,16 +63,23 @@ theorem member_carry {acc target inst qacc m vk : DW} {a b c idx need : W .u64} 
     rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> assumption
 
 /-- **The lanes of a key's members**: the key is of some one-time keys, as many of which as it asks sign, and the claims go on. -/
-theorem membersM_bwp (hs : IsComp H Q sponge) {q k t : W .u64} {vk m : DW} {idx : W .u64} {acc target : DW} {here : W .u64 × W .u64 × W .u64}
+theorem membersM_bwp (hs : IsComp H Q sponge) {q k t : W .u64} {vk m : DW} {idx : W .u64} {most : Nat} (few : most < 2 ^ 64) {acc target : DW} {here : W .u64 × W .u64 × W .u64}
     {inst : DW} {zero : W .u64} (hq : q.id < n) (hk : k.id < n) (ht : t.id < n) (hv : vk.Lt n) (hm : m.Lt n) (hi : idx.id < n) (ha : acc.Lt n)
     (hta : target.Lt n) (hh : here.1.id < n ∧ here.2.1.id < n ∧ here.2.2.id < n) (hin : inst.Lt n) (hz : zero.id < n) (v0 : V zero.id = 0#64) :
-    SemBWP mem sponge (ContractCallOk (closedContracts H Q P) mem) V g true n es (membersM q k t vk m idx acc target here inst zero)
-      (fun _ n' _ => n ≤ n' ∧ V t.id ≠ 0#64 ∧ ∃ ks : List Dg, vk.v V = quorumKey H (V t.id) ks ∧ QuorumIn H Q (V t.id) ks ∧
+    SemBWP mem sponge (ContractCallOk (closedContracts H Q P) mem) V g true n es (membersM q k t vk m idx most acc target here inst zero)
+      (fun _ n' _ => n ≤ n' ∧ (V idx.id).toNat % 2 ^ keyDepth < most ∧ V t.id ≠ 0#64 ∧ ∃ ks : List Dg, vk.v V = quorumKey H (V t.id) ks ∧ QuorumIn H Q (V t.id) ks ∧
         Members H Q (V idx.id).toNat (m.v V) ks (V t.id).toNat ∧
         Rest H Q P (inst.v V) (V here.1.id, V here.2.1.id, V here.2.2.id) (acc.v V) (target.v V)) := by
   obtain ⟨_, _, _⟩ := hh
   unfold membersM
   dsimp only
+  bstep low hlow
+  bstep place hplace
+  bstep top htop
+  refine (SemBWP.of_semWP (wp_requireLtW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_, _, hless⟩
+  have less := hless rfl
+  rw [hplace, hlow, place_word, htop, BitVec.toNat_ofNat, Nat.mod_eq_of_lt few] at less
   bstep some_ h1
   bstep u h2
   bstep asks a1
@@ -169,7 +100,7 @@ theorem membersM_bwp (hs : IsComp H Q sponge) {q k t : W .u64} {vk m : DW} {idx 
     (member_carry (qacc := ⟨tag, t, zero, zero⟩) (by dlt) (by dlt) ⟨by wlt, by wlt, by wlt⟩ (by dlt) (by dlt) (by dlt) (by dlt) (by wlt)
       (by wlt))).weaken ?_
   intro o _ _ _ ⟨_, _, h, _⟩
-  refine ⟨by omega, ne_of_mask a1 a2, ?_⟩
+  refine ⟨by omega, less, ne_of_mask a1 a2, ?_⟩
   have h := h rfl rfl
   dsimp only at h
   rw [h5] at h
@@ -219,9 +150,9 @@ theorem consent_region (hs : IsComp H Q sponge) : RegionSatisfiesContract closed
   have vz : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := dw0 h0
   bfrag consentM_bwp hs (by dlt) (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) vz h0 with c hc
   bfrag sealM_bwp hs (by dlt) (by dlt) (by dlt) (by wlt) vz h0 with m hm
-  refine SemBWP.step (signedM_bwp hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0) ?_
+  refine SemBWP.step (signedM_bwp (closed_low (k := 1) (by decide) (by decide)) (closed_low (k := 2) (by decide) (by decide)) hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 (by decide)) ?_
   intro _ _ _ _ ⟨_, says⟩
-  obtain ⟨s, path, ok⟩ := says rfl
+  obtain ⟨few, s, path, ok⟩ := says rfl
   bfrag hashD_bwp hs (by dlt) (by dlt) with acc' w9
   bstep q hq
   refine (nextM_bwp (by wlt) (by dlt) (by dlt) ⟨by wlt, by wlt, by wlt⟩ (by dlt)).weaken ?_
@@ -235,7 +166,7 @@ theorem consent_region (hs : IsComp H Q sponge) : RegionSatisfiesContract closed
   rw [hm.1, hc.1] at ok
   have sealed := hm.2
   rw [hc.1] at sealed
-  exact Rest.cons (.consent (vk.v V) (key.v V) (next.v V) (V x.1.id) hc.2.1 hc.2.2 sealed (.one s path ok)) q9 rest
+  exact Rest.cons (.consent (vk.v V) (key.v V) (next.v V) (V x.1.id) few hc.2.1 hc.2.2 sealed (.one s path ok)) q9 rest
 
 set_option maxHeartbeats 2000000 in
 /-- **A lane of a listed key meets its contract.** -/
@@ -267,7 +198,7 @@ theorem floor_region (hs : IsComp H Q sponge) : RegionSatisfiesContract closedSt
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, same⟩
   have same := same rfl
-  refine SemBWP.step (climbC_bwp (by wlt) (by wlt) (by dlt) (by dlt)) ?_
+  refine SemBWP.step (climbIn_bwp (closed_low (k := 1) (by decide) (by decide)) (by wlt) (by wlt) (by dlt) (by dlt)) ?_
   intro o _ _ _ ⟨_, ⟨_, _⟩, climb⟩
   obtain ⟨sibs, len, path, _⟩ := climb rfl
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
@@ -329,9 +260,9 @@ theorem legClaim_region (hs : IsComp H Q sponge) : RegionSatisfiesContract close
   bfrag chainM_bwp hs _ (by dlt) (by dall) with l hl
   bfrag hashD_bwp hs (by dlt) (by dlt) with acc' w9
   bstep q hq
-  refine (membersM_bwp hs (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by wlt) (by dlt) (by dlt) ⟨by wlt, by wlt, by wlt⟩ (by dlt) (by wlt)
+  refine (membersM_bwp hs (by decide) (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by wlt) (by dlt) (by dlt) ⟨by wlt, by wlt, by wlt⟩ (by dlt) (by wlt)
     h0).weaken ?_
-  intro _ _ _ _ ⟨_, asks, ks, ek, hk, ms, rest⟩
+  intro _ _ _ _ ⟨_, few, asks, ks, ek, hk, ms, rest⟩
   refine ⟨hcs, ?_⟩
   dsimp only at rest ms
   simp only [List.map_cons, List.map_nil, vz, dwv, h0, h1] at hl
@@ -342,7 +273,7 @@ theorem legClaim_region (hs : IsComp H Q sponge) : RegionSatisfiesContract close
   rw [w9.1, el] at rest
   have q9 := w9.2
   rw [el] at q9 ms
-  exact Rest.cons (.leg (tx.v V) (key.v V) (com.v V) (V x.1.id) (V x.2.id) (V y.1.id) (before.v V) (vk.v V) (V u.1.id) (V u.2.id) hashed
+  exact Rest.cons (.leg (tx.v V) (key.v V) (com.v V) (V x.1.id) (V x.2.id) (V y.1.id) (before.v V) (vk.v V) (V u.1.id) (V u.2.id) few hashed
     (.several (V w.1.id) ks asks ek hk ms)) q9 rest
 
 set_option maxHeartbeats 2000000 in
@@ -375,9 +306,9 @@ theorem agreed_region (hs : IsComp H Q sponge) : RegionSatisfiesContract closedS
   bfrag sealM_bwp hs (by dlt) (by dlt) (by dlt) (by wlt) vz h0 with m hm
   bfrag hashD_bwp hs (by dlt) (by dlt) with acc' w9
   bstep q hq
-  refine (membersM_bwp hs (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by wlt) (by dlt) (by dlt) ⟨by wlt, by wlt, by wlt⟩ (by dlt) (by wlt)
+  refine (membersM_bwp hs (by decide) (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by wlt) (by dlt) (by dlt) ⟨by wlt, by wlt, by wlt⟩ (by dlt) (by wlt)
     h0).weaken ?_
-  intro _ _ _ _ ⟨_, asks, ks, ek, hk, ms, rest⟩
+  intro _ _ _ _ ⟨_, few, asks, ks, ek, hk, ms, rest⟩
   refine ⟨hcs, ?_⟩
   dsimp only at rest ms
   rw [w9.1, hc.1] at rest
@@ -386,7 +317,7 @@ theorem agreed_region (hs : IsComp H Q sponge) : RegionSatisfiesContract closedS
   rw [hm.1, hc.1] at ms
   have sealed := hm.2
   rw [hc.1] at sealed
-  exact Rest.cons (.consent (vk.v V) (key.v V) (next.v V) (V x.1.id) hc.2.1 hc.2.2 sealed (.several (V w.1.id) ks asks ek hk ms)) q9 rest
+  exact Rest.cons (.consent (vk.v V) (key.v V) (next.v V) (V x.1.id) few hc.2.1 hc.2.2 sealed (.several (V w.1.id) ks asks ek hk ms)) q9 rest
 
 set_option maxHeartbeats 4000000 in
 /-- **A member's lane meets its contract.** -/
@@ -430,7 +361,7 @@ theorem member_region (hs : IsComp H Q sponge) : RegionSatisfiesContract closedS
   bstep owed s2
   refine (SemBWP.of_semWP (wp_requireW (by wlt))).step ?_
   intro _ _ _ _ ⟨_, _, s3⟩
-  refine (signedM_bwp hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0).weaken ?_
+  refine (signedM_bwp (closed_low (k := 1) (by decide) (by decide)) (closed_low (k := 2) (by decide) (by decide)) hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 (by decide)).weaken ?_
   intro _ _ _ _ ⟨_, s4⟩
   bstep less s5
   bstep need' s6
@@ -492,7 +423,7 @@ theorem member_region (hs : IsComp H Q sponge) : RegionSatisfiesContract closedS
   by_cases sg : (V signs.id).getLsbD 0 = true
   · have tt : (true && (V signs.id).getLsbD 0) = true := by rw [sg]; rfl
     obtain ⟨c, hc1, hc2⟩ := step_down (ne_of_mask s2 (s3 tt))
-    obtain ⟨s, path, ok⟩ := s4 tt
+    obtain ⟨_, s, path, ok⟩ := s4 tt
     rw [h3] at ok
     have en : V need'.id = V need.id - 1#64 := by rw [s6, ite_eq_left sg, s5, h5]
     rw [en, hc2] at ms
@@ -502,6 +433,6 @@ theorem member_region (hs : IsComp H Q sponge) : RegionSatisfiesContract closedS
     rw [en] at ms
     exact .skips _ _ _ ms
 
-#assert_std_axioms climbC_bwp signedM_bwp consentM_bwp sealM_bwp membersM_bwp consent_region floor_region legClaim_region agreed_region member_region
+#assert_std_axioms consentM_bwp membersM_bwp consent_region floor_region legClaim_region agreed_region member_region
 
 end PanZk.Zkvm.SolanaSquared.Book

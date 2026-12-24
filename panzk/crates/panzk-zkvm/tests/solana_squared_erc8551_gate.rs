@@ -74,7 +74,7 @@ fn touch(p: &Proposer<'_>, nonce: u64, at: Address) -> Vec<u8> {
 }
 
 fn leg(at: Address, after: &Cell, paid: u64, proof: GateProof) -> Leg<Proof> {
-    Leg { key: solana_key(&at), commitment: after.commitment(), deltas: gate::deltas_of(paid), proof: Proof::Gate(Box::new(proof)) }
+    Leg { skip: 0, key: solana_key(&at), commitment: after.commitment(), deltas: gate::deltas_of(paid), proof: Proof::Gate(Box::new(proof)) }
 }
 
 /// The proof that `action` takes the gate from `cell` to `after` and pays `paid` in the transaction `m`.
@@ -137,7 +137,7 @@ fn a_clean_withdrawal_is_paid_to_its_recipient_and_to_nobody_else() {
     let deltas = vec![Delta { asset: NATIVE, delta: paid as i64 }];
     let st = p.leg_statement(&theft, solana_key(&fenced), [2; 50], deltas.clone()).unwrap();
     let take = Proof::Signed { desc: VkDesc::Signer(addr(&fence)), signature: fence.sign(&st.digest()).to_bytes() };
-    let take = Leg { key: solana_key(&fenced), commitment: [2; 50], deltas, proof: take };
+    let take = Leg { skip: 0, key: solana_key(&fenced), commitment: [2; 50], deltas, proof: take };
     assert_eq!(refused(send(&mut p, theft, vec![leg(at, &after, paid, good.clone()), take])), Refused::Leg);
     // The recipient, with another amount in the message than the leg moves.
     let less = transfer(&p, 3, at, RECIPIENT, paid - 1);

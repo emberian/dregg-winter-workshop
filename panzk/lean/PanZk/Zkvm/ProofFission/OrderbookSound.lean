@@ -229,7 +229,7 @@ theorem lob_orders_settle_as_transactions {P : Type} (nb : ¬ Broken H Q) {t pos
     (cold : coldAll be s.slot s.accounts sides = some l)
     (c : Contends (lobSpec (commitOf H) asset other (termsOf t) ht) cfg be hot vk s nonce (((lob (termsOf t) ht).rows b (ks.map opOf)).zip sides))
     (backed : solvent s.vault = true) (same : legs.map effect = (sides.flatMap (·.cold)).map effect)
-    (accepted : SolanaSquared.apply cfg be s (.exec ⟨tx, [], .builtin proof, legs ++ [⟨hot, wide post, legMoves asset d0 d1, proof⟩], [],
+    (accepted : SolanaSquared.apply cfg be s (.exec ⟨tx, [], .builtin proof, legs ++ [⟨hot, wide post, legMoves asset d0 d1, proof, 0⟩], [],
       (sides.map (·.fee)).sum⟩) = some u) :
     ∃ q : Orderbook, (lob (termsOf t) ht).runs b (ks.map opOf) = (q, ks.map fun k => (opOf k, answerOf k)) ∧
       u.accounts = put hot (hotAccount (lobSpec (commitOf H) asset other (termsOf t) ht) vk floor q (nonce + 1)) l ∧

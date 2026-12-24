@@ -160,7 +160,7 @@ theorem gearA_release {cfg : Config} {be : Backend P} {G : Gate} {s s' : L2State
       ((gs.action id).status ≠ 1 → (gs.action id).unlockAt ≠ 0 ∧ (gs.action id).unlockAt ≤ s.slot) := by
   obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key h g
   obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans g'))
-  rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
+  rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, _, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
   · exact absurd less (Int.lt_irrefl _)
   · refine ⟨e, rfl, ?_⟩
     obtain ⟨sts, h0, h1, h2⟩ := moves_of_updated up hk
@@ -242,7 +242,7 @@ theorem fallback_accepted {cfg : Config} {be : Backend P} {G : Gate} {s : L2Stat
     let gt := InferenceGate.fallen G.timing s.slot gs id
     ∃ p s', InferenceGate.Step G.timing s.slot 0 gs gt 0 ∧ (gt.action id).status = 3 ∧
       s.slot + G.timing.review ≤ (gt.action id).unlockAt ∧
-      apply cfg be s (.exec ⟨tx, [], ev, [⟨k, G.commit gt, [], p⟩], [], 0⟩) = some s' ∧
+      apply cfg be s (.exec ⟨tx, [], ev, [⟨k, G.commit gt, [], p, 0⟩], [], 0⟩) = some s' ∧
       get k s'.accounts = some (.vk { v with commitment := G.commit gt, nonce := v.nonce + 1 }) := by
   dsimp only
   have st : InferenceGate.Step G.timing s.slot 0 gs (InferenceGate.fallen G.timing s.slot gs id) 0 := .fallback id pending late
@@ -255,15 +255,15 @@ theorem fallback_accepted {cfg : Config} {be : Backend P} {G : Gate} {s : L2Stat
   let v' : VkAccount := { v with commitment := G.commit gt, nonce := v.nonce + 1 }
   refine ⟨p, { s with accounts := put k (.vk v') s.accounts, done := tx :: s.done }, st, h3, hu, ?_, ?_⟩
   · have hf : s.done.contains tx = false := by simpa using fresh
-    have hport : (VkAccount.after v (⟨k, G.commit gt, [], p⟩ : Leg P)) = { v with commitment := G.commit gt, nonce := v.nonce + 1 } := rfl
-    have does : Exec.does cfg (⟨tx, [], ev, [⟨k, G.commit gt, [], p⟩], [], 0⟩ : Exec P) = true := by
+    have hport : (VkAccount.after v (⟨k, G.commit gt, [], p, 0⟩ : Leg P)) = { v with commitment := G.commit gt, nonce := v.nonce + 1 } := rfl
+    have does : Exec.does cfg (⟨tx, [], ev, [⟨k, G.commit gt, [], p, 0⟩], [], 0⟩ : Exec P) = true := by
       simp only [Exec.does, Exec.touches, names, List.map_nil, List.map_cons, List.nil_append, List.isEmpty_cons, Bool.not_false,
         Bool.true_and, List.all_eq_true, List.contains_iff_mem, List.mem_singleton]
       exact mine
     show exec cfg be s _ = _
     unfold exec clear
     simp only [does, hf, Bool.false_eq_true, ite_false, List.isEmpty_nil, Bool.true_or, Bool.not_true, writeAll, legAll, leg, g,
-      VkAccount.states, hp, hport, funds, Bool.and_self, ite_true, amounts, List.map_nil, neg, adjust, List.foldl_nil, vault]
+      VkAccount.states, Nat.add_zero, hp, hport, funds, Bool.and_self, ite_true, amounts, List.map_nil, neg, adjust, List.foldl_nil, vault]
     rfl
   · rw [get_put, ite_eq_left rfl]
 
@@ -398,7 +398,7 @@ private def anyLeg : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ 
 move as its machine says. The kernel balances the action with any other leg that takes the 60. If the gate's circuit does
 not bind the transaction to the recipient (`Gate.pays`), the assembler of the action keeps the money. -/
 #tooth tooth_leg_names_no_payee :
-    (apply cfg anyLeg start (.exec ⟨9#400, [], .builtin (), [⟨gateKey, 1#400, [⟨usd, -60#64⟩], ()⟩, ⟨thief, 1#400, [⟨usd, 60#64⟩], ()⟩], [], 0⟩)).map
+    (apply cfg anyLeg start (.exec ⟨9#400, [], .builtin (), [⟨gateKey, 1#400, [⟨usd, -60#64⟩], (), 0⟩, ⟨thief, 1#400, [⟨usd, 60#64⟩], (), 0⟩], [], 0⟩)).map
       (fun s => (get thief s.accounts).map fun a => net a.holds usd) = some (some 60) := by
   kernel_decide
 

@@ -85,7 +85,7 @@ function Latest(p: { chain: Chain; home: ReturnType<typeof live<Home>> }) {
 }
 
 /** To whoever had an account on the network that was here before. */
-const Restarted = (p: { chain: Chain }) => <Show when={p.chain.restarted()}><p class="banner news" role="status">This test network was restarted with a new vault since you were here. The balances of the old one did not carry over, so everybody starts again with test SOL. Old payment links are empty.</p></Show>;
+const Restarted = (p: { chain: Chain }) => <Show when={p.chain.restarted()}><p class="banner news" role="status">This test network was restarted with a new vault since you were here. The balances of the old one did not carry over, so everybody opens a new account and starts again with test SOL. Your wallet and its recovery code or passkey are the same, and it makes new signing keys for each network. Old payment links are empty.</p></Show>;
 
 /** Open the account, if there is none, and have the faucet pay it. */
 async function opened(chain: Chain, session: Session, tell: (what: string) => void): Promise<void> {

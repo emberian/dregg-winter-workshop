@@ -596,7 +596,7 @@ impl Proposer<'_> {
     /// What a leg of `key` in the transaction `message` must prove, as the state now is.
     pub fn leg_statement(&self, message: &[u8], key: Key, after: Digest, deltas: Vec<Delta>) -> Option<LegStatement> {
         let v = self.state().accounts.get(&key).ok()??.as_vk()?;
-        let g = Leg { key, commitment: after, deltas, proof: () };
+        let g = Leg { skip: 0, key, commitment: after, deltas, proof: () };
         Some(v.states(tx_digest(message), self.state().slot, &g))
     }
 

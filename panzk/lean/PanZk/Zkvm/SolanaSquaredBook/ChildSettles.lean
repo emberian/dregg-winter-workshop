@@ -147,8 +147,8 @@ theorem Tree.Has.ok {t u : Tree M} (h : t.Has u) : t.Ok H Q N V Nm A → u.Ok H 
   | deeper i _ ih => intro o; exact ih (o.2.2.2.2.2 i).2.2
 
 theorem treeBackend_sigs (inst : Dg) {m : Nat} (leg : Fin m → ChildLeg) (kid : Fin m → Tree M) : TakesSigs H Q (treeBackend H Q N V inst leg kid) inst := by
-  intro tx key com d0 a d1 before vk nonce slot ps path h
-  obtain ⟨p, hp⟩ := l1Backend_sigs (H := H) (Q := Q) N inst tx key com d0 a d1 before vk nonce slot ps path h
+  refine ⟨fun tx key com d0 a d1 before vk nonce slot ps path few h => ?_, (l1Backend_sigs (H := H) (Q := Q) N inst).change⟩
+  obtain ⟨p, hp⟩ := (l1Backend_sigs (H := H) (Q := Q) N inst).leg tx key com d0 a d1 before vk nonce slot ps path few h
   exact ⟨p, by simp only [treeBackend, hp, Bool.true_or]⟩
 
 /-- What L1 saw itself, the verifiers with the children take. -/
@@ -245,7 +245,7 @@ above, which are nobody's in the child. -/
 inductive LegsCarried (H : Comp) {m : Nat} (leg : Fin m → ChildLeg) (kid : Fin m → Tree M) (k : Key) : VkAccount → VkAccount → List (Fin m) → Prop where
   | same (v : VkAccount) : LegsCarried H leg kid k v v []
   | batch {v w : VkAccount} {is : List (Fin m)} (i : Fin m) (key : wide (leg i).key = k) (pre : wide (kid i).said.pre = v.commitment)
-      (rest : LegsCarried H leg kid k { v with commitment := wide (kid i).said.post, port := adjust v.port (ofDeltas (deltasOf (leg i).gain 0#64 0#64)), nonce := v.nonce + 1 } w is) :
+      (rest : LegsCarried H leg kid k { v with commitment := wide (kid i).said.post, port := adjust v.port (ofDeltas (deltasOf (leg i).gain 0#64 0#64)), nonce := (leg i).nonce.toNat + 1 } w is) :
       LegsCarried H leg kid k v w (i :: is)
   | sent {v w : VkAccount} {is : List (Fin m)} (a : Asset) (n : Nat) (rest : LegsCarried H leg kid k { v with port := bump a n v.port } w is) : LegsCarried H leg kid k v w is
 
@@ -323,9 +323,9 @@ theorem updated_carried {vk : Dg} (own : Own H Q N vk) {tx : Digest} {slot : Nat
     obtain ⟨i, q⟩ := leg_is_a_batch own ok
     obtain ⟨is, c⟩ := ih e
     simp only [VkAccount.states, ChildLeg.states, legSt, LegStatement.mk.injEq] at q
-    obtain ⟨_, qk, _, _, qb, qa, qd⟩ := q
+    obtain ⟨_, qk, qn, _, qb, qa, qd⟩ := q
     refine ⟨i :: is, .batch i (qk.symm.trans key) qb.symm ?_⟩
-    rw [VkAccount.after, qa, qd] at c
+    rw [VkAccount.after, qa, qd, qn] at c
     exact c
 
 /-- **A child's account goes by the child's batches**: over any actions that the kernel takes under what L1 saw, the account stays the child's, under its key, and is moved by batches of the tree, each
@@ -341,12 +341,19 @@ theorem child_goes_by_its_batches {vk : Dg} (own : Own H Q N vk) {k : Key} : ∀
     rename_i m₁ ha
     obtain ⟨u, gu, _, moved⟩ := vkAccount_needs_its_key ha g
     have one : ∃ is, LegsCarried H leg kid k v u is := by
-      rcases moved with rfl | ⟨_, _, up⟩ | ⟨_, _, _, _, up⟩ | ⟨d, _, _, rfl⟩
+      rcases moved with rfl | ⟨_, _, up⟩ | ⟨_, _, auth, _, _, up⟩ | ⟨d, _, _, rfl⟩
       · exact ⟨[], .same _⟩
       · exact updated_carried own up e
       · classical
-        obtain ⟨a', _, made, q, _⟩ := of_decide_eq_true up.handover
-        exact absurd (wide_inj (q.symm.trans e)) (own.read _ made)
+        have agreed := up.handover
+        cases auth with
+        | oneTime ps path =>
+          obtain ⟨_, _, _, _, q, _, _, _, _, sig⟩ := of_decide_eq_true agreed
+          obtain rfl := wide_inj (q.symm.trans e)
+          exact absurd sig (own.tree _ _ _ _)
+        | _ =>
+          obtain ⟨a', _, made, q, _⟩ := of_decide_eq_true agreed
+          exact absurd (wide_inj (q.symm.trans e)) (own.read _ made)
       · exact ⟨[], .sent d.asset d.amount (.same _)⟩
     obtain ⟨is, c⟩ := one
     obtain ⟨w, js, gw, c'⟩ := child_goes_by_its_batches own h gu (c.vk.trans e)
@@ -614,10 +621,12 @@ theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg}
       cases floored
       · cases m
       · rw [List.mem_singleton.1 m]; exact .of_two hf (by decide)
-    | upgrade _ _ _ _ _ _ _ _ _ _ _ idle _ _ _ _ _ _ _ _ hc hf =>
+    | upgrade _ _ _ _ _ _ _ _ _ _ _ signed idle _ _ _ _ _ _ _ _ _ _ hc hf =>
       refine ⟨fun _ => alone idle fun z m => ?_, fun b => absurd idle b⟩
-      rcases List.mem_cons.1 m with rfl | m
-      · exact .of_two hc (by decide)
+      rcases List.mem_append.1 m with m | m
+      · split at m
+        · cases m
+        · rw [List.mem_singleton.1 m]; exact .of_two hc (by decide)
       · split at m
         · rw [List.mem_singleton.1 m]; exact .of_two hf (by decide)
         · cases m
@@ -626,7 +635,7 @@ theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg}
     | write _ k _ _ _ _ _ _ _ _ _ _ _ first _ _ _ _ _ _ _ _ _ _ _ hn =>
       have b : c.op ≠ 0#64 := by rw [first]; decide
       exact ⟨fun o => absurd o b, fun _ => inside (ks' := [k]) b rfl rfl rfl rfl ⟨hn, trivial⟩ fun _ _ m => by cases m⟩
-    | leg _ k _ _ _ _ _ _ _ _ _ _ _ _ _ _ signed opened _ _ _ _ _ _ _ _ hl hn =>
+    | leg _ k _ _ _ _ _ _ _ _ _ _ _ _ _ _ signed opened _ _ _ _ _ _ _ _ _ _ hl hn _ _ =>
       refine ⟨fun o => absurd o opened, fun _ => inside (ks' := [k]) (by simp) rfl rfl rfl rfl ⟨hn, trivial⟩ fun t z m l => ?_⟩
       cases signed
       · simp only [Bool.false_eq_true, ite_false, List.mem_singleton] at m

@@ -5,7 +5,7 @@ use dsig_field::keccak::digest50_framed;
 
 use super::DirectoryRoot;
 use super::kept::first;
-pub use super::kept::{ACCOUNTS, state};
+pub use super::kept::{ACCOUNT, state};
 
 /// Levels of the directory's trees: a million names.
 pub const DEPTH: usize = 20;

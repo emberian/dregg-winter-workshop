@@ -212,9 +212,9 @@ inductive Chain {P : Type} (be : Backend P) (cfg : Config) (K : Host B) (open_ :
       (ok : be.leg v.vk (v.states tx slot g) g.proof = true) (rest : Chain be cfg K open_ k Q (v.after g) w) :
       Chain be cfg K open_ k (((open_ v.vk (v.states tx slot g) g.proof).n, (open_ v.vk (v.states tx slot g) g.proof).s) ::
         (K.count (open_ v.vk (v.states tx slot g) g.proof), K.last (open_ v.vk (v.states tx slot g) g.proof)) :: Q) v w
-  | rekey {v w : VkAccount} {Q : List (Nat × B.State)} (tx vk : Digest50) (auth p : P) (agreed : be.handover v.vk tx k v.nonce vk auth = true)
+  | rekey {v w : VkAccount} {Q : List (Nat × B.State)} (tx vk : Digest50) (n : Nat) (auth p : P) (agreed : be.handover v.vk tx k n vk auth = true)
       (ok : SolanaSquared.admits be v.floor vk p = true)
-      (rest : Chain be cfg K open_ k Q { v with vk, nonce := v.nonce + 1 } w) : Chain be cfg K open_ k Q v w
+      (rest : Chain be cfg K open_ k Q { v with vk, nonce := SolanaSquared.firstOfNext n } w) : Chain be cfg K open_ k Q v w
   | deposit {v w : VkAccount} {Q : List (Nat × B.State)} (d : SolanaSquared.Deposit) (mem : d ∈ cfg.deposits) (to_ : d.to = k)
       (rest : Chain be cfg K open_ k Q { v with port := SolanaSquared.bump d.asset d.amount v.port } w) :
       Chain be cfg K open_ k Q v w
@@ -228,7 +228,7 @@ theorem Chain.trans {Q R : List (Nat × B.State)} {u v w : VkAccount} (a : Chain
   induction a with
   | nil => exact b
   | leg tx slot g key ok _ ih => exact .leg tx slot g key ok (ih b)
-  | rekey tx vk auth p agreed ok _ ih => exact .rekey tx vk auth p agreed ok (ih b)
+  | rekey tx vk n auth p agreed ok _ ih => exact .rekey tx vk n auth p agreed ok (ih b)
   | deposit d mem to_ _ ih => exact .deposit d mem to_ (ih b)
 
 theorem chain_of_updated {tx : Digest50} {slot : Nat} {v w : VkAccount} (u : SolanaSquared.Updated be tx slot k v w) :
@@ -242,11 +242,11 @@ theorem chain_of_apply {s s' : L2State} {act : Action P} (h : SolanaSquared.appl
     (g : SolanaSquared.get k s.accounts = some (.vk v)) :
     ∃ Q w, SolanaSquared.get k s'.accounts = some (.vk w) ∧ Chain be cfg K open_ k Q v w := by
   obtain ⟨w, gw, _, how⟩ := SolanaSquared.vkAccount_needs_its_key h g
-  rcases how with rfl | ⟨e, _, u⟩ | ⟨vk, auth, p, _, u⟩ | ⟨d, at_, to_, rfl⟩
+  rcases how with rfl | ⟨e, _, u⟩ | ⟨vk, _, auth, p, _, u⟩ | ⟨d, at_, to_, rfl⟩
   · exact ⟨[], _, gw, .nil _⟩
   · obtain ⟨Q, c⟩ := chain_of_updated u; exact ⟨Q, w, gw, c⟩
   · refine ⟨[], w, gw, ?_⟩
-    rw [u.after]; exact .rekey _ vk auth p u.handover u.admitted (.nil _)
+    rw [u.after]; exact .rekey _ vk _ auth p u.handover u.admitted (.nil _)
   · exact ⟨[], _, gw, .deposit d (List.mem_of_getElem? at_) to_ (.nil _)⟩
 
 theorem chain_of_applyAll : ∀ (acts : List (Action P)) {s s' : L2State}, SolanaSquared.applyAll cfg be s acts = some s' →
@@ -303,7 +303,7 @@ theorem chain_stands {fl : Option Digest50} {Good : Digest50 → Prop} (keys : K
             omega }
       exact (ih next).imp_right fun b => b.mono fun y m => List.mem_cons_of_mem _ (List.mem_cons_of_mem _ m)
     · exact .inr b
-  | rekey tx vk auth p agreed ok _ ih =>
+  | rekey tx vk n auth p agreed ok _ ih =>
     intro n s h
     refine ih { key := ?_, floor := h.floor, commitment := h.commitment, inv := h.inv, port := h.port }
     rw [h.floor] at ok
@@ -345,10 +345,10 @@ theorem created_stands {fl : Option Digest50} {Good : Digest50 → Prop} {vk : D
 /-- **An upgrade changes the code and nothing else.** The account has the new key, which its floor admits and its old key agreed to,
 with the commitment, the port and the floor it had; every other account is as it was; and the ledger holds of each asset what it held.
 An asset is named by the bushel that issues it (`AssetId`), never by a key, so no asset is another's after it either. -/
-theorem upgrade_keeps {s s' : L2State} {vk : Digest50} {auth p : P} {v : VkAccount}
-    (h : SolanaSquared.apply cfg be s (.upgrade k vk auth p) = some s') (g : SolanaSquared.get k s.accounts = some (.vk v)) :
-    SolanaSquared.get k s'.accounts = some (.vk ⟨vk, v.floor, v.commitment, v.port, v.nonce + 1⟩) ∧
-      be.handover v.vk (cfg.handoverTx k v.nonce vk) k v.nonce vk auth = true ∧ SolanaSquared.admits be v.floor vk p = true ∧
+theorem upgrade_keeps {s s' : L2State} {vk : Digest50} {skip : Nat} {auth p : P} {v : VkAccount}
+    (h : SolanaSquared.apply cfg be s (.upgrade k vk skip auth p) = some s') (g : SolanaSquared.get k s.accounts = some (.vk v)) :
+    SolanaSquared.get k s'.accounts = some (.vk ⟨vk, v.floor, v.commitment, v.port, SolanaSquared.firstOfNext (v.nonce + skip)⟩) ∧
+      be.handover v.vk (cfg.handoverTx k (v.nonce + skip) vk) k (v.nonce + skip) vk auth = true ∧ SolanaSquared.admits be v.floor vk p = true ∧
       (∀ j, j ≠ k → SolanaSquared.get j s'.accounts = SolanaSquared.get j s.accounts) ∧
       ∀ a, SolanaSquared.supply s' a = SolanaSquared.supply s a := by
   have cons := fun a => SolanaSquared.apply_conserves h a
@@ -438,7 +438,7 @@ theorem callers_take_part {K : Host B} {open_ : Reading P B} {s s' : L2State} {e
   refine ⟨v, u, gv, says, fun c hc => ?_⟩
   obtain ⟨ks, nk, mk⟩ := named _ _ says.calls c hc
   rcases SolanaSquared.no_foreign_tx_squatting h (tx := e.tx) List.mem_cons_self
-    (fun m => by rw [List.contains_iff_mem.2 m] at fresh; cases fresh) with ⟨e', ks', eq, _, _, nk', all⟩ | ⟨_, _, _, _, _, eq, _⟩
+    (fun m => by rw [List.contains_iff_mem.2 m] at fresh; cases fresh) with ⟨e', ks', eq, _, _, nk', all⟩ | ⟨_, _, _, _, _, _, eq, _⟩
   · cases eq
     obtain rfl := Option.some.inj (nk.symm.trans nk')
     exact all _ mk

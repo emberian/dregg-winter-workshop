@@ -13,18 +13,18 @@ use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::agent::{Agent, Brain, Mind, Move, Terms};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening, light_verify};
-use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, narrow, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Moves, Root, narrow, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, net};
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
 
-use crate::book::{address_of, flows_of};
+use crate::book::{PLAIN as COMMITMENT, address_of, flows_of};
 use crate::cli::fresh_secret;
 use crate::config::{NetworkManifest, load_secret_32, write_secret_0600};
+use crate::holder::Holder;
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::wire::{AgentAct, AgentParty, BinReader, MempoolAction, decode_availability, read_op_cert};
 
-const COMMITMENT: Root = [1, 0, 0, 0];
 /// Lamports paid in, paid on, and taken out.
 const IN: u64 = 20_000_000;
 const ON: u64 = 5_000_000;
@@ -48,12 +48,12 @@ fn unhex(v: &Value) -> Result<Vec<u8>, String> {
 /// A user: an address of L1, and an account here under one-time keys, at the address those make. Those a vault of any kind takes, and an Ed25519 key only one that takes its committee's word.
 struct User {
     address: [u8; 32],
-    keys: Keys,
+    keys: Holder,
 }
 
 impl User {
     fn account(&self) -> Root {
-        home_of(&self.keys.vk(), None, &COMMITMENT, 0)
+        self.keys.account
     }
 }
 
@@ -71,8 +71,8 @@ impl Journey {
             write_secret_0600(&path, &fresh_secret()?)?;
         }
         let seed = load_secret_32(&path)?;
-        let k = User { address: SigningKey::from_bytes(&seed).verifying_key().to_bytes(), keys: Keys::new(seed) };
-        let make = MempoolAction::CreateAccount { vk: k.keys.vk(), commitment: COMMITMENT, number: 0, signer_pubkey_hex: None };
+        let k = User { address: SigningKey::from_bytes(&seed).verifying_key().to_bytes(), keys: Holder::load(&path, &self.m.step_chain()?.instance())? };
+        let make = MempoolAction::CreateAccount { vk: k.keys.first, commitment: COMMITMENT, number: 0, signer_pubkey_hex: None };
         if self.made(&make, || Ok(self.shown(&k)?.is_some()))? {
             self.say(format_args!("{name} has an account"));
         }
@@ -200,19 +200,22 @@ impl Journey {
         let exits: Vec<Crossing> = if to.is_none() { vec![Crossing::value(key_of(&above), lamports)] } else { vec![] };
         let tx = tx_of(&salt, &exits, std::iter::once(from.account()).chain(to.map(User::account)));
         let (inst, n) = (self.m.step_chain()?.instance(), lamports as i64);
-        let sign = |k: &User, n: i64| -> Result<String, String> {
+        let mut turns = vec![];
+        let mut sign = |k: &User, n: i64| -> Result<String, String> {
             let (account, _) = self.shown(k)?.ok_or("no account")?;
             let a = account.as_vk().ok_or("not an account of a key")?;
             let before = narrow(&a.commitment).ok_or("a commitment")?;
-            let leg = Claim::Leg { tx, key: k.account(), commitment: COMMITMENT, moves: Moves::lamports(n), before, vk: k.keys.vk(), nonce: a.nonce, slot };
-            let signature = k.keys.sign(a.nonce, &leg.digest(&inst).ok_or("a leg")?).ok_or("no one-time key is left")?;
-            Ok(hex::encode(signature.to_bytes()))
+            let turn = k.keys.turn(a, 0)?;
+            let leg = Claim::Leg { tx, key: k.account(), commitment: COMMITMENT, moves: Moves::lamports(n), before, vk: turn.vk(), nonce: turn.nonce, slot };
+            let auth = turn.sign(&leg.digest(&inst).ok_or("a leg")?)?;
+            turns.push(turn);
+            Ok(auth)
         };
         let mut auth = vec![sign(from, -n)?];
         if let Some(t) = to {
             auth.push(sign(t, n)?);
         }
-        Ok(MempoolAction::TransferOrExit {
+        let pays = MempoolAction::TransferOrExit {
             salt,
             from: from.account(),
             from_new_commitment: COMMITMENT,
@@ -226,7 +229,8 @@ impl Journey {
             fee: 0,
             auth_hex: auth.join(","),
             signer_pubkey_hex: None,
-        })
+        };
+        Ok(turns.into_iter().fold(pays, |a, t| t.then(a)))
     }
 }
 
@@ -303,11 +307,13 @@ pub fn seed_agent(dir: &Path, payer_key: &Path, lamports: u64, patience: Duratio
     let seq = j.act(|slot| {
         let (account, _) = j.shown(&patron)?.ok_or("no account")?;
         let a = account.as_vk().ok_or("not an account of a key")?;
-        let at = (narrow(&a.commitment).ok_or("a commitment")?, a.nonce, slot);
-        let m = crate::agent::word(&j.m.step_chain()?.instance(), &key, &agent, &Move::Fund { from, lamports }, number, &patron.account(), -(lamports as i64), at, patron.keys.vk())?;
-        let auth_hex = hex::encode(patron.keys.sign(a.nonce, &m).ok_or("no one-time key is left")?.to_bytes());
+        let inst = j.m.step_chain()?.instance();
+        let turn = patron.keys.turn(a, 0)?;
+        let at = (narrow(&a.commitment).ok_or("a commitment")?, turn.nonce, slot);
+        let m = crate::agent::word(&inst, &key, &agent, &Move::Fund { from, lamports }, number, &patron.account(), -(lamports as i64), at, turn.vk())?;
+        let auth_hex = turn.sign(&m)?;
         let with = Some(AgentParty { account: patron.account(), new_commitment: COMMITMENT, auth_hex, signer_pubkey_hex: None });
-        Ok(MempoolAction::AgentMove { address_hex: hex::encode(address_of(&key)), what: AgentAct::Fund { lamports }, number, with })
+        Ok(turn.then(MempoolAction::AgentMove { address_hex: hex::encode(address_of(&key)), what: AgentAct::Fund { lamports }, number, with }))
     })?;
     j.certified()?;
     j.say(format_args!("the agent {} has {lamports} lamports, in batch {seq}, and nobody has a key of it", Pubkey::new_from_array(address_of(&key))));

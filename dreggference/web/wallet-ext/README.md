@@ -26,6 +26,10 @@ approves, `prover.wasm` is loaded, proves the spend with the engine's own prover
 as a receiver does, and is dropped with its memory. The page gets the proof and the offer's terms. No key, salt or
 amount of the spent note is in them; a site that the user lets see the wallet's notes sees which one becomes spent.
 
+An account on a network whose proof checks signatures is under one-time keys. Those of any wallet are of the vault, and so are those that a payment link's seed opens: none signs in two networks. Each signs
+one message. A payment that missed its batch is signed again with the next one, and the ledger takes any later than the last it saw. The wallet writes down which have signed before it gives a signature away
+(`wallet.ts`). Where that list is missing, or the account went on by something that was signed on another device, the account changes its key with the next payment.
+
 A name and a move of a studio's piece are proved the same way, by `names.wasm` and `art.wasm`. The page finds which pieces are the wallet's by asking it, and gets the key of a
 picture and its traits; what moves a piece stays in the wallet.
 

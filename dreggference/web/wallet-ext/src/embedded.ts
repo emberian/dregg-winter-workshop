@@ -108,8 +108,8 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL | (
     storeKey: async () => (await started()).storeKey(),
     async remove() {
       (await started()).lock();
-      // How often each one-time key has signed stays: the wallet may come back.
-      for (const k of Object.keys(localStorage)) if (k.startsWith(PREFIX) && k !== PREFIX + "oneTime") localStorage.removeItem(k);
+      // What the one-time keys have signed stays: the wallet may come back.
+      for (const k of Object.keys(localStorage)) if (k.startsWith(PREFIX) && k !== PREFIX + "signed") localStorage.removeItem(k);
     },
   };
   return { keeper, wallet: register(createWallet({

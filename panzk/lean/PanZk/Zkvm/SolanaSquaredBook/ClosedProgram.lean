@@ -153,12 +153,12 @@ def aluM (e : PEnv) (o : Nat) (x y : DW) : SemM DW := do
     trapM
     pure e.z
 
-/-- The one-time key whose number is the low word of `r`, of the tree `key`, signs `m`. The signature is where hint `k` says, with the salt of hint `k + 1`. One:
+/-- The one-time key for the nonce that is the low word of `r`, of the tree `key`, signs `m`: any of its generation, for how a program changes its keys is its own affair. The signature is where hint `k` says, with the salt of hint `k + 1`. One:
 the run stops unless it is a signature. -/
 def sigM (e : PEnv) (k : Nat) (key m r : DW) : SemM DW := do
   let (sig, ksib) ← hintM e k
   let (salt, _) ← hintM e (k + 1)
-  signedM m key r.a salt sig ksib e.zero
+  signedM m key r.a salt sig ksib e.zero (2 ^ keyDepth)
   pure (e.word e.one)
 
 /-! ## The program -/

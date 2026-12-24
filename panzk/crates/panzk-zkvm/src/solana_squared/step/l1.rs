@@ -81,7 +81,7 @@ pub struct Room {
     /// Solana accounts written, and how many of them may be mints.
     pub writes: usize,
     pub mints: usize,
-    /// Of `creates`, accounts with a floor; and changes of key, of those at most.
+    /// Of `creates`, accounts with a floor; and changes of key, of those at most, each of which is signed. One that leaves a claim takes the room of one that is signed.
     pub floors: usize,
     pub upgrades: usize,
 }
@@ -93,7 +93,7 @@ const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, arrival
 ///
 /// Each kind of item a room has costs every check in it, so these three have none that makes or registers an account. `open` is
 /// `large` with every kind of item L1 takes: a vault names its key beside the others', and then no deposit, wherever it goes, is
-/// one that its proofs cannot take in. `claims` has room for what leaves claims too: Solana transactions, legs under keys the program
+/// one that its proofs cannot take in, and no account's change of key either. `claims` has room for what leaves claims too: Solana transactions, legs under keys the program
 /// does not read, floors and changes of key. L1 settles a batch of it with an account of the claims ([`super::l1_claims`]). `span`
 /// is for many batches at once ([`super::span`]): a thousand transactions, its tables no longer than `2^18` lanes. `queue` is of a vault that takes entries
 /// alone ([`super::super::mempool`]): what an entry can do, and nothing else.
@@ -101,7 +101,7 @@ pub const ROOMS: [(&str, Room); 7] = [
     ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1, ..NONE }),
     ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64, ..NONE }),
-    ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, registers: 2, creates: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
+    ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, registers: 2, creates: 2, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("claims", Room {
         ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
         floors: 2, upgrades: 2,
@@ -180,11 +180,16 @@ impl Room {
             let t = Transaction { salt: [i as u64, 1, 0, 0], writes, exits: vec![Crossing::value(who(0), 1); exits], ..Transaction::default() };
             b.call(at(0), exits.max(1) as u64, ZERO, &t)?;
         }
-        (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
+        // The key the accounts are made with, and then those that some of them change to.
+        (0..self.registers as u64).try_for_each(|i| b.register(if i == 0 { keys.vk() } else { [1 << 20 | i, 1, 0, 0] }))?;
         let made = (0..self.creates as u64)
-            .map(|i| b.create([1 << 20, 1, 0, 0], (i < self.floors as u64).then_some([9; 4]), ZERO, i))
+            .map(|i| b.create(keys.vk(), (i < self.floors as u64).then_some([9; 4]), ZERO, i))
             .collect::<Result<Vec<Root>, StepError>>()?;
-        made[..self.upgrades].iter().zip(0u64..).try_for_each(|(k, i)| b.upgrade(*k, [1 << 20 | i, 1, 0, 0]))?;
+        let next = [1 << 20 | 1, 1, 0, 0];
+        for k in &made[..self.upgrades] {
+            let by = keys.changes(k, &next, 0, &[1; 4]).ok_or(StepError::Shape("a change of key without one"))?;
+            b.upgrade(*k, next, Auth::Signed(by))?;
+        }
         for t in 0..self.transactions {
             let (n, exits) = if t == 0 { (most, self.exits) } else { (1, 0) };
             let salt = [t as u64, 0, 0, 0];
