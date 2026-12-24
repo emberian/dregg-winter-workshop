@@ -66,7 +66,7 @@ function Lookup(p: { chain: Chain; session: Session }) {
     ["Solana", w.solana ? <>{sol(w.solana.lamports)}, {size(w.solana.bytes)}, program <Copy text={base58(w.solana.owner)} what="the program" /></> : "nothing at the address", w.solana ? undefined : "quiet"],
     ["Its shell", w.shell ? <>{w.shell.phase}, departure {w.shell.number}, program <Copy text={base58(w.shell.owner)} what="the program" /></> : "it has never left", w.shell ? undefined : "quiet"],
     ["Solana²", w.ledger ? <>{sol(w.ledger.lamports)}{w.ledger.held ? `, ${size(w.ledger.held.data.length / 2)} of data, departure ${w.ledger.held.number}` : w.ledger.nonce !== null ? " in a public account under a key" : ""}, by <a href={"#/ledger/" + w.ledger.seq}>batch {w.ledger.seq}</a></> : "nothing at the address", w.ledger ? undefined : "quiet"]] as Fact[];
-  return <Panel title="Where is an account?" note="A Solana account, token account or program account lives on one side at a time. Its shell on Solana marks the place it left.">
+  return <Panel title="Where is an account?" note="An account that crossed is on one side at a time, and its shell on Solana marks the place it left. Any address can also have SOL of its own on both sides: those are two balances.">
     <div class="form"><Field name="Address" value={address()} set={setAddress} placeholder="Any Solana address" /><Go of={look} name="Look" quiet /></div>
     <Show when={found()}>{w => <div class="found"><p class="where">{w().where}</p><Facts of={facts(w())} /></div>}</Show>
   </Panel>;

@@ -38,7 +38,7 @@ const site = (origin: string) => el("p", "site", origin);
 
 const MAY: Record<Method, string> = {
   connect: "see your public keys and the pinned network", signMessage: "ask you to sign texts", signTransaction: "ask you to sign Solana transactions",
-  signPqLeg: "ask you to approve updates of SolanaSquared accounts", requestDisclosure: "ask you to show something about your shielded notes",
+  signPqLeg: "ask you to approve updates of Solana² accounts", requestDisclosure: "ask you to show something about your shielded notes",
   receive: "ask for payment addresses of this wallet", spendNotes: "ask you to spend shielded notes", viewNotes: "see which shielded notes are yours, and their amounts",
   credentials: "have the wallet keep credentials, and ask you to show something of one",
 };
@@ -56,7 +56,7 @@ function intent(root: HTMLElement, d: { origin: string; review: Review; network:
       el("div", "row", button("Close", "primary", () => line.decide(null))));
     return;
   }
-  root.replaceChildren(el("h1", "", review.title), site(d.origin), el("p", "quiet", d.network === null ? "No SolanaSquared network is pinned." : "Pinned network: " + d.network),
+  root.replaceChildren(el("h1", "", review.title), site(d.origin), el("p", "quiet", d.network === null ? "No Solana² network is pinned." : "Pinned network: " + d.network),
     effects(review), el("p", "quiet", "Digest of what you approve"), el("code", "digest", review.shown),
     el("div", "row", button("Decline", "", () => line.decide(null)), button("Approve", "primary", () => {
       if (d.proves) root.replaceChildren(el("h1", "", "Proving on this device"), site(d.origin), el("p", "", "Your keys and your credentials stay in the wallet. This closes when the proof is made."), document.createElement("progress"));

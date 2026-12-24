@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Solana² Cipherclerk",
   "version": "0.3.0",
-  "description": "Signs for Solana test networks and SolanaSquared with Ed25519 and ML-DSA-65, and only what it can read to you.",
+  "description": "Signs for Solana test networks and Solana² with Ed25519 and ML-DSA-65, and only what it can read to you.",
   "action": {
     "default_title": "Solana² Cipherclerk",
     "default_popup": "popup.html"

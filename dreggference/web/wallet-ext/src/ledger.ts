@@ -213,7 +213,7 @@ export class Ledger {
     const places = this.wallet.core.call<{ shell: string }>({ places: { pins, account: address } });
     const [above, kept, ledger] = await Promise.all([solana.account(text.trim()), solana.account(places.shell), this.#account(address)]);
     const shell = kept?.data.length ? this.wallet.core.call<{ phase: string; owner: string; number: string }>({ shell: { pins, account: address } }, kept.data) : null;
-    const where = ledger?.held || ledger?.plain ? "On SolanaSquared, as the committee's header has it."
+    const where = ledger?.held || ledger?.plain ? "On Solana², as the committee's header has it."
       : shell?.phase === "home" ? "Back on Solana, for its program to fetch."
       : shell?.phase === "away" ? "Away from Solana: on its way in, or on its way home for somebody to land."
       : above ? "On Solana." : "Nowhere that either side shows.";

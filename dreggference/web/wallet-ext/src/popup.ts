@@ -185,7 +185,7 @@ async function overview(): Promise<void> {
   if (!s.account) return draw(root, "unlock", { passkey: s.passkey }, { attempt: x => send({ do: "unlock", ...x as object }), decide: async a => { if (a) await overview(); else window.close(); } });
   const held = await credentials(), sites = Object.entries(s.permissions), l = s.network ? ledger(s.account, s.network) : undefined;
   root.replaceChildren(el("h1", "", "Solana² Cipherclerk"), el("p", "quiet", "Solana Devnet and local networks. The keys leave memory after ten minutes, or when the browser stops the wallet."),
-    el("h2", "", s.network ? s.network.name : "No network"), ...l ? [l.panel] : [el("p", "", "Connect to a node of a SolanaSquared network. You are shown what is pinned before it is."), connect(null, overview)],
+    el("h2", "", s.network ? s.network.name : "No network"), ...l ? [l.panel] : [el("p", "", "Connect to a node of a Solana² network. You are shown what is pinned before it is."), connect(null, overview)],
     el("h2", "", "Solana address"), el("code", "address", s.account.address), el("h2", "", "ML-DSA-65 device"), el("code", "device", s.account.pqDevice), ...held,
     el("h2", "", sites.length ? "Sites" : "No sites"),
     ...sites.map(([origin, methods]) => el("div", "permission", el("span", "site", origin), el("span", "quiet", Object.keys(methods).join(", ")),
