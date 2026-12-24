@@ -14,7 +14,7 @@ export function Who(p: { session: Session; of: Somebody; changed: () => void }) 
   const [petname, setPetname] = createSignal("");
   const save = doing(async () => { await p.session.save(petname().trim() || p.of.name); p.changed(); });
   const sure = doing(async () => { const was = p.of.savedAs; if (was) await p.session.save(was, true); p.changed(); });
-  return <div class="who">
+  return <div class="somebody">
     <p><strong>@{p.of.name}</strong> <Show when={p.of.petname} fallback={<Show when={!p.of.warning}><span class="quiet">not saved</span></Show>}>{n => <span class="saved">Saved as {n()}</span>}</Show></p>
     <Show when={p.of.account} fallback={<p class="fine">This name says no account to pay.</p>}>{a => <p class="fine">Pays to <Copy text={base58(a())} what="the account's address" head={8} tail={8} /></p>}</Show>
     <Switch>

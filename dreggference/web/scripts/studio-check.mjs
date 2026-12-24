@@ -65,7 +65,7 @@ try {
   // --- Looking her up ---
   await eve.go("names");
   const ask = async (u, who) => { await u.page.locator("section[aria-label=\"Look somebody up\"] input").first().fill("@" + who); await u.press("Look it up"); await u.shows(u.page.locator(".answer"), "an answer"); return looks(u); };
-  await ask(eve, name); await eve.shows(eve.page.locator(".who strong", { hasText: "@" + name }), "ana"); await eve.shot("1-finds-ana");
+  await ask(eve, name); await eve.shows(eve.page.locator(".somebody strong", { hasText: "@" + name }), "ana"); await eve.shot("1-finds-ana");
   // The same requests, for a name that is there and for one that is not.
   await eve.page.reload(); const there = await ask(eve, name); await eve.page.reload(); const gone = await ask(eve, other);
   await eve.shows(eve.page.getByText(`Nobody has @${other}`), "that nobody has it"); await eve.shot("2-finds-nobody");

@@ -92,9 +92,9 @@ button.text { min-height: 0; padding: 0; border: 0; background: none; color: var
 
 .form { display: grid; gap: 12px; }
 .form .fine { margin: 0; }
-.who { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 7px; }
-.who > p { margin: 0; }
-.who .saved { color: var(--good); }
+.somebody { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 7px; }
+.somebody > p { margin: 0; }
+.somebody .saved { color: var(--good); }
 .panel > .form { margin-top: 12px; }
 .found { margin-top: 16px; }
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
@@ -186,6 +186,7 @@ td[data-ruling=CLEAN] { color: var(--good); font-weight: 580; } td[data-ruling=S
 .easel .facts { grid-template-columns: minmax(5.5em, auto) minmax(0, 1fr); }
 .easel .settings, .panel > .settings { margin-top: 16px; }
 .easel .actions { margin-top: 16px; }
+.answer .facts + .fine { margin-top: 12px; }
 .picture + .facts { margin-top: 16px; }
 .rule { display: grid; gap: 4px; margin-top: 12px; font-size: 14px; }
 .rule > div { display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 4px; }
