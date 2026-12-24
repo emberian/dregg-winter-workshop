@@ -28,9 +28,15 @@ byte, with 1,322 and 696 pending.
 | One product | Units |
 |---|---|
 | `GF(2^192)`, in the check of a batch, Rust | 1,241 |
-| `GF(2^192)`, written in Lean as sBPF | 773; 607 with a prepared factor |
+| `GF(2^192)`, written in Lean as sBPF, 0.4 MB of tables | 773; 607 with a prepared factor |
+| the same with 6.8 MB of tables | 540; 456 with a prepared factor |
 | `F_p[X]/(X^6 - 31)`, `p = 15 * 2^27 + 1`, 185 bits, Rust | 195 |
 | the same, written in Lean as sBPF, counted | 138 with its call |
+
+**What the product with the large tables would do for the check of today**, without a last proof: the vault's program with its field work done by those kernels settled the same test
+batches for 44% fewer units (2026-12-23, LiteSVM: `small` 55.3M to 30.9M, `large` 63.2M to 35.4M, `open` 77.5M to 43.0M), in as many transactions. The program is then 7,249,224 bytes
+for 817,824, some 19 SOL held as rent at 2,575 lamports a byte. By count the 0.4 MB tables would save about 27% (*estimate*); that product is proved (`SolanaLift.Asm.Product.mul_exec`),
+the one with the large tables is not and is not in this tree. No program that settles uses either.
 
 ## The candidates
 
