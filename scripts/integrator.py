@@ -2479,7 +2479,7 @@ def for_away(gid):
 
 
 def away_loop(who):
-    """Heavy gates on AWAY, those first that want most memory, for which hbox finds room last. A red there that may be the machine's is no
+    """Heavy gates on AWAY, what is not green first, and then those that want most memory, for which hbox finds room last. A red there that may be the machine's is no
     verdict: the gate runs here."""
     while True:
         gid = j = None
@@ -2495,7 +2495,7 @@ def away_loop(who):
                 need = max(S["gates"][k].get("peak") or 0, S["need"].get(k, 0))
                 return min(AWAY_GB, need * 4 // 3072 + 1 if need else AWAY_GB // 2)
             with LOCK:
-                q = sorted((not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") != "never-run", -own(k), k) for k in S["gates"]
+                q = sorted((not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") == "green", S["gates"][k].get("status") != "never-run", -own(k), k) for k in S["gates"]
                            if S["gates"][k].get("queued") and for_away(k) and not any(r.startswith(f"{k}-") for r in RUNNING))
                 room = AWAY_GB - sum(AWAY_OWN.values())
                 gid = next((x[-1] for x in q if own(x[-1]) <= room), None)
