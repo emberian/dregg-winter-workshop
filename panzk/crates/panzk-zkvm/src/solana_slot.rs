@@ -486,7 +486,6 @@ impl Statement {
 mod lean {
     use core::ffi::c_void;
     unsafe extern "C" {
-        fn dww_slot_init() -> i32;
         fn dww_slot_run(input: *const u8, n: usize) -> *mut c_void;
         fn dww_slot_key(shape: *const u8, n: usize, limit: u64, before: u64) -> *mut c_void;
         fn dww_span_run(input: *const u8, n: usize) -> *mut c_void;
@@ -497,11 +496,6 @@ mod lean {
 
     /// The byte array `f` returns, on a Lean thread, after the linked modules' initialization.
     fn answer(f: impl FnOnce() -> *mut c_void) -> Result<Vec<u8>, String> {
-        static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // SAFETY: once per process, before any call, serialized by the lock.
-        if !*INIT.get_or_init(|| unsafe { dww_slot_init() } == 1) {
-            return Err("the Lean receiver's modules did not initialize".into());
-        }
         Ok(crate::zolean::lean_ffi::on_lean_thread(|| {
             let out = f();
             // SAFETY: `out` is a byte array this call owns: read within its length, freed once.

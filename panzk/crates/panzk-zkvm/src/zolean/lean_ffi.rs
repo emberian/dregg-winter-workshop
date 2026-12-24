@@ -4,6 +4,8 @@ use std::sync::Once;
 
 unsafe extern "C" {
     fn panzk_init() -> i32;
+    #[cfg(feature = "full")]
+    fn dww_slot_init() -> i32;
     fn lean_initialize_thread();
     fn lean_finalize_thread();
     fn panzk_run(
@@ -38,11 +40,15 @@ thread_local! {
     };
 }
 
-/// Initialize the runtime and the kernels' modules, once per process.
+/// Initialize the runtime and the modules of everything linked, once per process: `solana_slot`'s
+/// receivers first, because their closure holds the `Lean` package, whose initializers throw once any
+/// module's initialization has been marked as ended.
 fn ensure_init() {
     static INIT: Once = Once::new();
     // SAFETY: serialize initialization of the statically linked Lean modules.
     INIT.call_once(|| {
+        #[cfg(feature = "full")]
+        assert_eq!(unsafe { dww_slot_init() }, 1, "the Lean receiver's modules did not initialize");
         assert_eq!(
             unsafe { panzk_init() },
             1,
