@@ -46,8 +46,9 @@ use solana_address::Address as Pubkey;
 use solana_instruction::{AccountMeta, Instruction as L1Instruction};
 use solana_keypair::Keypair;
 use solana_signer::Signer as _;
+use solana_squared_node::again::{After, Script};
 use solana_squared_node::book::{
-    DeskState, Env, PoolEnv, PublicPart, address_of, assemble, blind_fee, blind_fee_message, blind_payload, flows_of, transfer_bits, accounts_of,
+    DeskState, Env, PoolEnv, PublicPart, address_of, again, assemble, blind_fee, blind_fee_message, blind_payload, flows_of, transfer_bits, accounts_of,
 };
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, LocalnetHandle, LocalnetOptions, generate_cluster_configs, localnet_up};
 use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, ProgramEntry, RoleConfig, load_ed25519_signing_key, load_secret_32};
@@ -361,7 +362,7 @@ impl Net {
             let v: Value = serde_json::from_reader(r.into_reader()).unwrap();
             (status == 200).then(|| serde_json::from_value::<Vec<WireMsg>>(v["ok"].clone()).unwrap()).filter(|l| !l.is_empty())
         });
-        let [WireMsg::DaSampleReply { header_bytes_hex, cert_wire_hex, availability_wire_hex, data_hex: Some(data), .. }] = &answers[..] else {
+        let [WireMsg::PublishDaStrip { header_bytes_hex, cert_wire_hex, availability_wire_hex, data_hex: data, .. }] = &answers[..] else {
             panic!("not one batch: {answers:?}")
         };
         let header: [u8; HEADER_BYTES] = hex::decode(header_bytes_hex).unwrap().try_into().unwrap();
@@ -875,7 +876,7 @@ fn a_private_child_settles(n: &Net, alice: &SigningKey) {
 
     let wire = |l: private_l3::PrivateLeg| {
         let mut w = BinWriter::new();
-        write_claim_proof(&mut w, &Proof::PrivateStep(Box::new(l)), &[]).unwrap();
+        write_claim_proof(&mut w, &Proof::PrivateStep(Box::new(l))).unwrap();
         hex::encode(w.finish())
     };
     // Alice pays into the child, for its user.
@@ -981,7 +982,7 @@ fn a_treasury_upgrades_itself(n: &Net) -> (Treasury, Candidates) {
         let m = n.leg(&tx, &key, &s, &vk_of(&t.desc()), &step::short(&vault::commitment(after)), Moves::lamports(-(total as i64)), s.nonce, slot);
         let p = VaultProof::prove(&t.floor, &t.circuit, &t.owner, t.released, after, &w, &wide(&m), [slot as u8; 32]).unwrap();
         let mut out = BinWriter::new();
-        write_claim_proof(&mut out, &p, &[]).unwrap();
+        write_claim_proof(&mut out, &p).unwrap();
         let payouts = to.iter().map(|(k, n)| (hex::encode(k), *n)).collect();
         MempoolAction::TreasuryPay { address_hex: address_hex.clone(), payouts, vault_proof_wire_hex: hex::encode(out.finish()), wires: vec![] }
     };
@@ -1076,18 +1077,16 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         let v: Value = serde_json::from_reader(r.into_reader()).unwrap();
         if status == 200 { Ok(serde_json::from_value(v["ok"].clone()).unwrap()) } else { Err(v["error"].to_string()) }
     };
-    // The state after the last batch, as a member serves it to a light client that was away.
-    let url = format!("{}/peer", m.members[0].endpoint.trim_end_matches('/'));
-    let body = json!({ "from": PeerId::LightClient(9), "msg": WireMsg::SampleDa { seq: seq - 1, include_full_data: true } }).to_string();
-    let headers = [("Content-Type", "application/json"), ("Authorization", &format!("Bearer {TOKEN}")[..])];
-    let v: Value = serde_json::from_reader(http("POST", &url, &headers, Some(body.as_bytes())).1.into_reader()).unwrap();
-    let state = match &serde_json::from_value::<Vec<WireMsg>>(v["ok"].clone()).unwrap()[..] {
-        [WireMsg::PublishDaStrip { ledger_snapshot_hex: Some(s), .. }] => hex::decode(s).unwrap(),
-        other => panic!("not a batch with its state: {other:?}"),
-    };
+    // The state after the last batch, made as a light client that was away makes it: by each batch's script, from the genesis on.
     let scratch = tempfile::tempdir().unwrap();
     let mut env = Env::new(m, [9; 32], None, scratch.path()).unwrap();
-    let pre = DeskState::from_bytes(&env, &state).unwrap();
+    let mut pre = DeskState::genesis(&env, m).unwrap();
+    for at in 0..seq {
+        let answer = to_member(0, &WireMsg::SampleDa { seq: at, include_full_data: true }).unwrap();
+        let [WireMsg::PublishDaStrip { header_bytes_hex, script_hex: Some(s), .. }] = &answer[..] else { panic!("not a batch with its script: {answer:?}") };
+        let header = Header::from_bytes(&hex::decode(header_bytes_hex).unwrap().try_into().unwrap());
+        pre = again(&mut env, &pre, &Script::from_bytes(&hex::decode(s).unwrap()).unwrap(), &header).unwrap();
+    }
     assert_eq!((pre.seq, pre.ledger.commitment().to_vec()), (seq, n.see().state));
 
     // The upgrade: v2's circuit gives way to one that pays a lamport over the floor, with the owner's consent and v2's genuine proof.
@@ -1145,7 +1144,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
     let settled = |batch: Batch, proofs: Vec<Proof>, at: &Place| {
         let data = batch.published();
         let (zk, after) = batch.prove(m.bin_profile(), [0x55; 32]).unwrap();
-        (Settled::new(at, &pre.ledger, zk, ClaimBundle { proofs, pq: None }, vec![], vec![], data).unwrap(), after)
+        (Settled::new(at, pre.ledger.inbox, &pre.ledger.commitment(), zk, ClaimBundle { proofs, pq: None }, vec![], vec![], data).unwrap(), after)
     };
     let mut b = Batch::new(n.inst, &pre.ledger);
     b.tick();
@@ -1161,7 +1160,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         at_inbox_chain_hex: hex::encode(honest.place.inbox_chain),
         inbox: pre.ledger.inbox,
         pre_state_hex: hex::encode(pre.ledger.commitment()),
-        settled_wire_hex: hex::encode(encode_settled_step_batch(s, &Default::default()).unwrap()),
+        settled_wire_hex: hex::encode(encode_settled_step_batch(s).unwrap()),
         sequencing: Sequencing {
             batch_wire_hex: batch_wire_hex.clone(),
             lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()),
@@ -1169,7 +1168,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
             ticket_keys: vec![],
             releases: vec![],
             slot_part_hex: None,
-            after_hex: hex::encode(after.to_bytes()),
+            after_hex: hex::encode(After::of(after, m.whole_every).0.to_bytes()),
         },
     };
     let msg = ask(&bad, &DeskState { ledger: after, ..honest.after.clone() });

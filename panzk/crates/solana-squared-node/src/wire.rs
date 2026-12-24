@@ -31,9 +31,9 @@ use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, Step
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, Pool, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
 use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{HiddenCall, HiddenRun, Pays, PrivateLeg};
-use panzk_zkvm::solana_squared::routed_nullifiers::{RoutedVerifier, spend_from_bytes, spend_to_bytes};
+use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
-    ANCHORS, Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
+    Buy, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
@@ -1034,8 +1034,6 @@ pub fn read_buy(r: &mut BinReader<'_>) -> Option<Buy> {
     })
 }
 
-/// Encode a `Proof` inside a `ClaimBundle`. For `Proof::Shielded`, `prior_shielded_leaves` carries the public note
-/// commitments pushed before that leg so receivers reconstruct `Frontier` bit-for-bit identically.
 /// The most bytes that are mostly zeros here: sixteen accounts as large as they come, with room.
 const MOST_SPARSE: usize = 1 << 28;
 const BLOCK: usize = 1 << 10;
@@ -1067,7 +1065,7 @@ const MESSAGE: u8 = 7;
 const CHILD: u8 = 41;
 const BROUGHT: u8 = 14;
 
-pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[Hash]) -> Result<(), String> {
+pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
     match p {
         Proof::Signed { desc, signature } => {
             w.u8(0);
@@ -1118,15 +1116,8 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
         Proof::Shielded(sl) => {
             w.u8(5);
             write_shielded_key(w, &sl.key);
-            w.u32(prior_shielded_leaves.len() as u32);
-            for cm in prior_shielded_leaves {
-                w.fixed(cm);
-            }
-            w.u32(sl.before.anchors.len() as u32);
-            for a in &sl.before.anchors {
-                w.fixed(a);
-            }
-            w.bytes(&sl.before.nullifiers.to_bytes());
+            // Of the notes before it no more than the next one's path: a batch is as long as what it does, however many notes there are.
+            w.bytes(&sl.before.to_bytes());
             w.u32(sl.routed.len() as u32);
             for x in &sl.routed {
                 w.bytes(&spend_to_bytes(&x.tx, &x.inserts));
@@ -1308,7 +1299,7 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
                 if !matches!(c, Proof::Solana(_)) {
                     return Err("a child's claim that is no message's".into());
                 }
-                write_claim_proof(w, c, &[])?;
+                write_claim_proof(w, c)?;
             }
         }
         Proof::Bounty(l) => {
@@ -1409,7 +1400,7 @@ fn write_child_leg(w: &mut BinWriter, l: &ChildLeg) -> Result<(), String> {
         if !matches!(p, Proof::Signed { .. } | Proof::Child(_)) {
             return Err("a claim of a ledger below that is no signature's and no ledger's".into());
         }
-        write_claim_proof(w, p, &[])?;
+        write_claim_proof(w, p)?;
     }
     Ok(())
 }
@@ -1495,21 +1486,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         })),
         5 => {
             let key = read_shielded_key(r)?;
-            let n_leaves = r.u32()? as usize;
-            if n_leaves > 1 << 20 {
-                return None;
-            }
-            let mut notes = Frontier::default();
-            for _ in 0..n_leaves {
-                notes.push(&r.fixed::<32>()?)?;
-            }
-            let n_anc = r.u32()? as usize;
-            if n_anc > ANCHORS {
-                return None;
-            }
-            let anchors = (0..n_anc).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
-            let nullifiers = RoutedVerifier::from_bytes(r.slice(16 << 20)?)?;
-            let before = ShieldedView { notes, anchors, nullifiers };
+            let before = ShieldedView::from_bytes(r.slice(16 << 20)?)?;
             let n_routed = r.u32()? as usize;
             if n_routed > 128 {
                 return None;
@@ -1711,7 +1688,6 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
 
 pub fn encode_settled_step_batch(
     settled: &panzk_zkvm::solana_squared::step::settle::Settled,
-    shielded_leaves_by_claim: &BTreeMap<usize, Vec<Hash>>,
 ) -> Result<Vec<u8>, String> {
     if settled.claims.pq.is_some() {
         return Err("Settled wire codec expects individual claim proofs without PQ aggregate".into());
@@ -1720,9 +1696,8 @@ pub fn encode_settled_step_batch(
     w.fixed(&settled.header.to_bytes());
     write_batch_zk(&mut w, &settled.batch);
     w.u32(settled.claims.proofs.len() as u32);
-    for (idx, p) in settled.claims.proofs.iter().enumerate() {
-        let leaves = shielded_leaves_by_claim.get(&idx).map_or(&[][..], Vec::as_slice);
-        write_claim_proof(&mut w, p, leaves)?;
+    for p in &settled.claims.proofs {
+        write_claim_proof(&mut w, p)?;
     }
     w.u32(settled.deposits.len() as u32);
     for d in &settled.deposits {
@@ -2172,7 +2147,7 @@ pub struct Sequencing {
     /// Of the orders under slot encryption, when there are any: `slots::encode_part`.
     #[serde(default)]
     pub slot_part_hex: Option<String>,
-    /// `book::DeskState::to_bytes` after the batch.
+    /// What the members sign of the state after the batch, which each of them makes itself: [`After::to_bytes`](crate::again::After::to_bytes).
     pub after_hex: String,
 }
 
@@ -2353,6 +2328,8 @@ pub enum WireMsg {
         seq: u64,
         header_bytes_hex: String,
         signature_hex: String,
+        /// Of what `Sequencing::after_hex` says of the state after the batch.
+        after_signature_hex: String,
     },
     /// Sequencer publishes a certified batch header + ZODA DA strip + operator signature to Committee, Light Clients, and Watchtowers.
     PublishDaStrip {
@@ -2362,11 +2339,14 @@ pub enum WireMsg {
         data_hex: String,
         availability_wire_hex: String,
         operator_sig_hex: String,
-        pool_snapshot: Option<(u64, u64)>,
-        shielded_leaves_hex: Vec<String>,
-        shielded_spent_hex: Vec<String>,
-        shielded_records: Vec<ShieldedRecordWire>,
-        ledger_snapshot_hex: Option<String>,
+        /// [`After::to_bytes`](crate::again::After::to_bytes), which the members sign with the header, and their signatures.
+        after_hex: String,
+        after_cert_hex: String,
+        /// Of the notes that the batch made.
+        records: Vec<ShieldedRecordWire>,
+        /// [`Script::to_bytes`](crate::again::Script::to_bytes): what makes the state after the batch from the one before it. A member that has let go of it leaves it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_hex: Option<String>,
         /// What shows L1 the claims it leaves ([`crate::l1_shown::Shown`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shown: Option<Shown>,
@@ -2381,10 +2361,23 @@ pub enum WireMsg {
         header_bytes_hex: String,
         cert_wire_hex: String,
         availability_wire_hex: String,
-        data_hex: Option<String>,
         operator_sig_hex: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        shown: Option<Shown>,
+    },
+    /// A node that cannot go on from the state it has asks for a batch past `above` whose state may be had whole ([`crate::again`]). It is answered with the published batch.
+    FetchWhole {
+        above: u64,
+    },
+    /// A part of the state before batch `seq`.
+    FetchStatePart {
+        seq: u64,
+        part: u64,
+    },
+    /// The part, and the digests that show it under the root that the members signed.
+    StatePart {
+        seq: u64,
+        part: u64,
+        bytes_hex: String,
+        path_hex: Vec<String>,
     },
     /// A member that caught up by a state asks for the certificate that a circuit in it was admitted by.
     FetchAdmission {
@@ -2428,7 +2421,9 @@ pub enum ProverJob {
         at_inbox_chain_hex: String,
         /// The chain's tip after the batch.
         at_tip_hex: String,
-        pre_ledger_snapshot_hex: String,
+        /// The entries of L1's queue that the ledger had taken in before the batch, and its commitment then.
+        inbox: u64,
+        pre_state_hex: String,
         tape_wire_hex: String,
         claim_proofs_wire_hex: Vec<String>,
         deposits_wire: Vec<(String, u64)>,

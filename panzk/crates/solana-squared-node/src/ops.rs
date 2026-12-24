@@ -528,7 +528,9 @@ fn wal_lines(all: &[WalRecord], each: bool) -> Vec<String> {
         WalRecord::CommitteeRelease { seq, round, batch_root, .. } => ("release", format!("batch {seq}, round {round}: {}", hex::encode(batch_root))),
         WalRecord::CommitteeHeaderSig { seq, header_bytes, .. } => ("signature", format!("batch {seq}: state {}", hex::encode(Header::from_bytes(header_bytes).post_state))),
         WalRecord::WatchtowerPreconf { preconf, .. } => ("shown", format!("a promise of batch {}: header {}", preconf.seq, hex::encode(preconf.digest))),
-        WalRecord::LedgerCheckpoint { seq, inbox, ledger_snapshot, .. } => ("checkpoint", format!("before batch {seq}, entry {inbox}: {} bytes", ledger_snapshot.len())),
+        WalRecord::LedgerBase { seq, whole, .. } => ("base", format!("the state before batch {seq}: {} bytes in a file", whole.bytes)),
+        WalRecord::LedgerStep { seq, script, .. } => ("step", format!("batch {seq}, by a script of {} bytes", script.len())),
+        WalRecord::CommitteeFloor { seq, .. } => ("floor", format!("nothing is said of the batches before {seq} any more")),
     };
     if each {
         return all.iter().enumerate().map(|(i, r)| { let (kind, what) = line(r); format!("{i:>6} {kind:<10} {what}") }).collect();

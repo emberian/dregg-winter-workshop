@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A batch made again, and what is signed of the state after it.
+//!
+//! No message between nodes has the ledger's state. A node that has the state before a batch makes the one after it by the batch's [`Script`]: what the batch did in public, what its sealed
+//! orders held, and what each check in it came to. So what a certified batch brings a node is as long as the batch, however long the network has lived
+//! (`docs/guide/consensus.md`; Lean `BoundedMessages`).
+//!
+//! Nobody is trusted for a script. A state has the digest of every script and header that it came of ([`DeskState::made`](crate::book::DeskState::made)), and the members of the committee sign that
+//! digest with each header ([`After`]).
+//!
+//! Whoever has no state to go on from takes one whole. At every [`EVERY`]th number what the members sign has the root of the state's bytes, in parts of [`PART`] bytes ([`Whole`]). Each part comes with
+//! what shows it under the root, from whoever has it, and one that is there and good need not be asked for again.
+
+use std::num::NonZeroU64;
+
+use dsig_field::keccak::digest50_framed;
+use dsig_solana_wire::bridge_vault::Header;
+use dsig_solana_wire::keccak::HostKeccak256;
+use panzk_zkvm::solana_squared::Digest;
+use panzk_zkvm::solana_squared::blind_seq::Payload;
+use panzk_zkvm::solana_squared::step::Root;
+
+use crate::book::{DeskState, Unsealed};
+use crate::wire::{BinReader, BinWriter, ShieldedRecordWire, read_sealed_order, write_sealed_order};
+
+/// The numbers whose states may be had whole are its multiples, if the manifest has no other ([`whole_every`](crate::config::NetworkManifest::whole_every)).
+pub const EVERY: NonZeroU64 = NonZeroU64::new(64).unwrap();
+/// Bytes of a part of a state.
+pub const PART: usize = 1 << 20;
+/// The most bytes of one field of a script.
+const MOST: usize = 64 << 20;
+
+/// What makes a batch again from the state before it ([`crate::book::again`]).
+#[derive(Clone, Debug)]
+pub struct Script {
+    /// [`PublicPart::to_bytes`](crate::book::PublicPart::to_bytes).
+    pub public: Vec<u8>,
+    pub opened: Vec<Unsealed>,
+    /// The draw of the block before, where the network has blocks.
+    pub drawn: Option<Root>,
+    /// What came of each check of a proof, and of the room that is left, in the order in which they are made.
+    pub checks: Vec<bool>,
+}
+
+impl Script {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = BinWriter::new();
+        w.bytes(&self.public);
+        w.u32(self.opened.len() as u32);
+        for o in &self.opened {
+            write_sealed_order(&mut w, &o.order);
+            w.opt(o.holds.as_ref(), |w, p| w.bytes(&p.to_bytes()));
+            w.bool(o.void);
+        }
+        w.opt(self.drawn.as_ref(), |w, d| w.root(d));
+        w.bytes(&self.checks.iter().map(|c| u8::from(*c)).collect::<Vec<_>>());
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = BinReader::new(b);
+        let one = |r: &mut BinReader<'_>| Some(Unsealed { order: read_sealed_order(r)?, holds: r.opt(|r| Payload::from_bytes(r.slice(MOST)?))?, void: r.bool()? });
+        let s = Script {
+            public: r.vec(MOST)?,
+            opened: (0..r.u32()?).map(|_| one(&mut r)).collect::<Option<_>>()?,
+            drawn: r.opt(BinReader::root)?,
+            checks: r.slice(MOST)?.iter().map(|c| (*c < 2).then_some(*c == 1)).collect::<Option<_>>()?,
+        };
+        r.is_empty().then_some(s)
+    }
+
+    /// [`DeskState::made`] after the batch with the header `h`, where it was `before`.
+    pub fn follows(&self, before: &Digest, h: &Header) -> Digest {
+        digest50_framed(b"solana-squared.made/v1", &[before, &h.to_bytes(), &self.to_bytes()])
+    }
+}
+
+/// A state in parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Whole {
+    pub bytes: u64,
+    pub root: Digest,
+}
+
+impl Whole {
+    pub fn parts(&self) -> u64 {
+        self.bytes.div_ceil(PART as u64)
+    }
+
+    /// Whether `part` is the part of number `i`, as `path` shows.
+    pub fn has(&self, i: u64, part: &[u8], path: &[Digest]) -> bool {
+        let (n, from) = (self.parts(), i.saturating_mul(PART as u64));
+        if i >= n || part.len() as u64 != (self.bytes - from).min(PART as u64) {
+            return false;
+        }
+        let (mut at, mut width, mut d, mut path) = (i, n, leaf(i, part), path.iter());
+        while width > 1 {
+            // The last of an odd row goes up as it is.
+            if at ^ 1 < width {
+                let Some(other) = path.next() else { return false };
+                d = if at & 1 == 0 { node(&d, other) } else { node(other, &d) };
+            }
+            (at, width) = (at / 2, width.div_ceil(2));
+        }
+        d == self.root && path.next().is_none()
+    }
+}
+
+fn leaf(i: u64, part: &[u8]) -> Digest {
+    digest50_framed(b"solana-squared.state-part/v1", &[&i.to_le_bytes(), part])
+}
+
+fn node(l: &Digest, r: &Digest) -> Digest {
+    digest50_framed(b"solana-squared.state-parts/v1", &[l, r])
+}
+
+/// The digests over the parts of a state.
+pub struct Parts {
+    bytes: u64,
+    rows: Vec<Vec<Digest>>,
+}
+
+impl Parts {
+    pub fn of(state: &[u8]) -> Self {
+        let mut rows = vec![(0..).zip(state.chunks(PART)).map(|(i, p)| leaf(i, p)).collect::<Vec<_>>()];
+        while rows.last().is_some_and(|r| r.len() > 1) {
+            let up = rows.last().expect("a row").chunks(2).map(|c| if let [l, r] = c { node(l, r) } else { c[0] }).collect();
+            rows.push(up);
+        }
+        Parts { bytes: state.len() as u64, rows }
+    }
+
+    pub fn whole(&self) -> Whole {
+        Whole { bytes: self.bytes, root: self.rows.last().and_then(|r| r.first()).copied().unwrap_or([0; 50]) }
+    }
+
+    /// What shows the part of number `i`.
+    pub fn path(&self, i: u64) -> Vec<Digest> {
+        self.rows.iter().enumerate().filter_map(|(up, r)| r.get((i as usize >> up) ^ 1)).copied().collect()
+    }
+}
+
+/// What the members sign of the state after a batch, beside the batch's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct After {
+    pub made: Digest,
+    /// Of the records of the notes that the batch made ([`records_digest`]).
+    pub records: Digest,
+    /// At every [`EVERY`]th number.
+    pub whole: Option<Whole>,
+}
+
+/// The digest of a batch's records.
+pub fn records_digest(l: &[ShieldedRecordWire]) -> Digest {
+    digest50_framed(b"solana-squared.note-records/v1", &[&serde_json::to_vec(l).expect("records are JSON")])
+}
+
+impl After {
+    /// What is signed of `s`, and its bytes where it may be had whole.
+    pub fn of(s: &DeskState, every: NonZeroU64) -> (Self, Option<Vec<u8>>) {
+        let bytes = s.seq.is_multiple_of(every.get()).then(|| s.to_bytes());
+        (After { made: s.made, records: records_digest(&s.records), whole: bytes.as_ref().map(|b| Parts::of(b).whole()) }, bytes)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = BinWriter::new();
+        w.fixed(&self.made);
+        w.fixed(&self.records);
+        w.opt(self.whole.as_ref(), |w, x| {
+            w.u64(x.bytes);
+            w.fixed(&x.root);
+        });
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = BinReader::new(b);
+        let a = After { made: r.fixed()?, records: r.fixed()?, whole: r.opt(|r| Some(Whole { bytes: r.u64()?, root: r.fixed()? }))? };
+        r.is_empty().then_some(a)
+    }
+
+    /// What a member's key signs of the state after the batch with the header `h`.
+    pub fn message(&self, h: &Header) -> Digest {
+        digest50_framed(b"solana-squared.state-after/v1", &[&h.digest(&HostKeccak256), &self.to_bytes()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_is_shown_at_its_place_and_nowhere_else() {
+        for n in [1usize, PART - 1, PART, PART + 1, 3 * PART, 5 * PART + 7] {
+            let state: Vec<u8> = (0..n).map(|i| (i / 3) as u8 ^ (i >> 16) as u8).collect();
+            let parts = Parts::of(&state);
+            let whole = parts.whole();
+            assert_eq!(whole.parts(), state.chunks(PART).count() as u64);
+            for (i, p) in (0..).zip(state.chunks(PART)) {
+                let path = parts.path(i);
+                assert!(whole.has(i, p, &path), "part {i} of {n} bytes");
+                assert!(!whole.has(i + 1, p, &path) && !whole.has(i ^ 1, p, &path));
+                let mut other = p.to_vec();
+                other[p.len() / 2] ^= 1;
+                assert!(!whole.has(i, &other, &path) && !whole.has(i, &p[1..], &path));
+                assert!(!whole.has(i, p, &[&path[..], &[[0; 50]]].concat()));
+            }
+        }
+    }
+}

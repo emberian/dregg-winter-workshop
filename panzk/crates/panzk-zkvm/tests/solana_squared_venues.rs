@@ -197,7 +197,8 @@ fn settle() -> Settled {
         intents.push(l);
     }
     let swap = |b: &Batch, v: usize, notes: &Shielded, l: Vec<Intent>, c: &Clearing, tx: &Root| {
-        let (com, moved) = notes.swapped(&l, c, b.ledger().slot).unwrap();
+        let (after, moved) = notes.swapped(&l, c, b.ledger().slot).unwrap();
+        let com = after.commitment();
         let st = notes.statement(b.ledger(), tx, &com, moved).unwrap();
         let m = notes.swap(&st, l, c, E80, [9 + v as u8; 32]).unwrap();
         (claimed(key_of(&NOTES[v]), com, moved), Proof::Shielded(Box::new(m.leg)), m.after)

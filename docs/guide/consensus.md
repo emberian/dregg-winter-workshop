@@ -88,11 +88,22 @@ What erasing asks of you:
 * Do not restore a snapshot of the disk or the virtual machine it is on.
 * Put it on a filesystem that writes in place. One that copies on write, or a flash drive's spare blocks, can keep the old bytes. If you have no other, use an encrypted volume whose key goes with it.
 
+## How a node follows, and how one joins
+
+No message between nodes has the ledger's state in it, so a network does not come to an end by growing. A node that has the state before a certified batch makes the one after it. For that the batch is published with a **script**: what it did in public, what its sealed orders held, and what each check of a proof in it came to. Nobody has to believe the script. The committee's members sign, with each header, a digest of all the scripts and headers so far, and a node that made another state has another digest.
+
+At every 64th batch (`whole_every` in the manifest) the members also sign the root of the state's bytes. A node that has nothing to go on from, or was away for more than 128 batches, takes such a state in parts of 1 MiB, from several members at once. Each part comes with its path under the signed root and is checked by itself. A node that stops in the middle asks for the parts it lacks and no others.
+
+`BoundedMessages.every_message_is_short` says that a message is as long as the batch it is about, or as one part with its path; `whoever_is_away_comes_back` that such messages are enough. The theorems are about a model of the protocol: they leave out hex and JSON, votes and other messages of a fixed size, and time.
+
+The records by which wallets find their notes are published with their batch and kept by the light client. They are in no state.
+
 ## A voter's log
 
 A node writes what it promises, votes, releases or signs to `wal/`, with `fsync`, before it is sent. After a crash it answers as it did. So:
 
 * The log is as precious as the key. A voter that comes back with its key and without its log can sign twice. Two blocks of one slot or two certified statements of one number cost its stake. Two *votes* in one round cost nothing on Solana, which does not know the key of the votes: the nodes only print a warning. So that no two batches are locked for one number, and no orders of a second one opened, rests on two thirds of the stake voting by the rules, and no penalty stands behind it.
+* The log does not grow for ever. A member forgets what it said of batches more than 64 behind the last that Solana settled, writes down up to where, and says nothing of those numbers ever again (`CommitteeFloor.forgets_and_keeps`).
 * A second process on the same log stops at once. Do not work around that.
 * `solana-squared wal --dir <dir>/wal/committee-0 --records` reads a log while the node runs.
 

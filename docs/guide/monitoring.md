@@ -23,7 +23,7 @@ Use `/ready` for alerts and rollouts, and `/health` only to see whether to resta
 * Solana has not answered it for ten seconds, or twenty times its poll interval if that is longer;
 * the vault is frozen, unless the node is a light client or a watchtower, which still have work then;
 * the vault holds less than it owes;
-* it is a light client and lacks the last settled state;
+* it is a light client and lacks the last settled state, or the notes of an earlier batch: a wallet that asked it might miss some of its own;
 * it makes batches, and the account that pays for its transactions has less than 20,000,000 lamports, some 25 batches by proof;
 * it makes batches, and for three minutes none has settled while one waits. The reason names the batch, says whether it lacks a proof, signatures or Solana, and quotes the last refusal;
 * it makes batches, and for three minutes an entry of Solana's queue cannot be taken in, or not even an empty batch can be made. `unprovable` in `/status` says which and why;
@@ -54,7 +54,6 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `alarms_total` | it rises. The label `kind` says what the node found: the table below |
 | `payer_lamports` | near what a day of batches costs (below). This account pays for the transactions, and lends Solana the account of each check. A sequencer is not ready under 20,000,000 |
 | `wal_bytes` | the disk is filling |
-| `state_bytes` | above 10,000,000. The state only grows, and it goes whole with every batch, in hex and with its notes a second time as JSON. A message has at most 64 MiB: when it no longer fits, nothing is certified any more. Close the network and open a new one before that |
 
 An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `/status` has the last sixteen and how many of each kind there were since the process began.
 

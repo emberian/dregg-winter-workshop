@@ -566,12 +566,12 @@ impl Work {
         let s = spend(&x.spend_wire_hex)?;
         let there = self.state.notes.clone().ok_or("no shielded account")?;
         let tx = tx_of(&salt, &[], opening.keys.iter().copied());
-        fresh(&self.state, &there, &s, out, &pay_binding(&there.scope(), &tx, out), env.profile())?;
+        fresh(env, &self.state, &there, &s, out, &pay_binding(&there.scope(), &tx, out))?;
         let clean = self.passes(env, &s, x.admission_hex.as_deref(), false)?;
         let (made, nfs) = (s.made, s.nullifiers);
         let paid = there.paid(s, out, salt, opening, self.slot())?;
         let com = paid.after.commitment();
-        self.notes_made(env, Some(paid.after), 0, made, x.change.iter().cloned().collect(), clean);
+        self.notes_made(env, paid.after, made, x.change.iter().cloned().collect(), clean);
         self.spent(&pool.shielded, nfs);
         Ok((com, Proof::Shielded(Box::new(paid.leg))))
     }

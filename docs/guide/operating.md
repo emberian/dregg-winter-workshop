@@ -103,6 +103,7 @@ Read from the processes of the public Devnet network: memory and processor time 
 
 Those batches were nearly empty. A busier network costs its members and its sequencer more, and how much more is not measured: networks that run markets, agents and programs took up to 330 MB a member and 380 MB for the sequencer. A prover needs the same for an empty batch as for a full one; [what each room takes](provers.md#measure-a-machine).
 
+* What is on the disk of a node: `node.wal`, its log; `states/`, whole states, of which it keeps the last few; `batches/`, every published batch, with a script beside the newest, in a member and in the light client; `notes`, the records of all notes, in the light client and the sequencer. The batches and the notes grow with the network. A state is as large as the ledger, and a node writes one every 64 batches.
 * All of a small network fits one machine with 4 GB of memory to spare. The more cores the prover has, the sooner a batch settles.
 * **`threads`** in a node's file is how many threads it proves and verifies on, by default as many as there are cores. A prover keeps the cores it takes until it stops. Two provers on one machine need `threads` in both files, or the first takes every core.
 * To build and to emit the files takes more than to run: the emitters use up to 12 GB each, and four run at a time unless `scripts/emit-all -j 1` says otherwise.

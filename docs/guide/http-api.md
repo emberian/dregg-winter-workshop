@@ -69,6 +69,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `l1_seq`, `l1_slot` | The batch that Solana settles next, and the newest slot seen |
 | `vault` | `seq`, `inbox`, `deposits_waiting`, `frozen`, `staked`, `bonded`, `convicted`, `wind_slots_left`, `queue_slots_left`, `held_lamports`, `owed_lamports`, `solvent` |
 | `shows_settled` | Whether it has the last settled state |
+| `notes_whole` | Whether it has the notes of every batch up to its state. `recordsWhole` in `/state` says the same to a wallet |
 | `chain`, `final_blocks` | With many producers: length, slot, epoch, density, tip, and how many blocks are final |
 | `l1` | When Solana last answered, actions taken and refused, the last refusal, what it is doing |
 | `next_seq`, `next_slot`, `waiting`, `unsettled` | The sequencer's queue |

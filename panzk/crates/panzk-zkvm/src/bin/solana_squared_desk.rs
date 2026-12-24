@@ -214,7 +214,7 @@ impl Desk {
     fn settle(&mut self, b: Batch, mut next: State, proofs: Vec<Proof>, deposits: Vec<Deposit>, exits: Vec<Leaves>) -> Result<(), String> {
         let (pre, data, taken) = (&self.now.ledger, b.published(), deposits.len() as u64);
         let (batch, after) = b.prove(PROFILE, seed()?).map_err(why)?;
-        let s = Settled::new(&self.now.at, pre, batch, ClaimBundle { proofs, pq: None }, deposits, exits, data).map_err(why)?;
+        let s = Settled::new(&self.now.at, pre.inbox, &pre.commitment(), batch, ClaimBundle { proofs, pq: None }, deposits, exits, data).map_err(why)?;
         s.verify(&self.world, &self.of, &self.now.at, self.now.inbox, &pre.commitment())?;
         let m = cert_message(&s.header.digest(&H));
         // `Package::to_bytes` of the wallet's light client, from the committee that is pinned.
@@ -345,7 +345,8 @@ impl Desk {
         // One transaction: the shielded account gives the pool its net order.
         let (salt, keys) = (self.salt(), [key_of(&NOTES), key_of(&POOL)]);
         let tx = tx_of(&salt, &[], keys.into_iter());
-        let (com, moved) = self.now.notes.swapped(&intents, &c, b.ledger().slot)?;
+        let (after, moved) = self.now.notes.swapped(&intents, &c, b.ledger().slot)?;
+        let com = after.commitment();
         let st = self.now.notes.statement(b.ledger(), &tx, &com, moved).ok_or("the shielded account")?;
         let m = self.now.notes.swap(&st, intents, &c, PROFILE, seed()?)?;
         let (pool, leg) = fission::prove(&pool_key(), &self.now.pool, &[c.ask], PROFILE, seed()?).map_err(why)?;

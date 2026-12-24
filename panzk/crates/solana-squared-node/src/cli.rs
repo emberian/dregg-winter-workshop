@@ -1122,6 +1122,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         ticket_bits: o.ticket_bits,
         max_rounds: o.max_rounds,
         max_seqs_per_epoch: o.max_seqs,
+        whole_every: crate::again::EVERY,
         first_epoch_seqs: o.first_epoch,
         profile: PROFILE.into(),
         execution: o.execution.clone(),

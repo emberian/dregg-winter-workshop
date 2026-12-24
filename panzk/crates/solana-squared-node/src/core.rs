@@ -12,6 +12,9 @@
 //! the digest L1 records when the batch settles. A prover proves it, each member makes the header again from the lock and the
 //! releases, checks the proofs and signs, and the batch is published and settled. The next batch is sequenced meanwhile.
 //!
+//! No message has the ledger's state. Whoever follows makes the state after a certified batch from the one before ([`crate::again`]), and takes a whole one in parts when it has none to go on from
+//! ([`states`]).
+//!
 //! **What clients send and get.**
 //!
 //! * A blind order seals [`crate::book::blind_payload`] of a `TransferOrExit`, and its `fee` is
@@ -33,6 +36,7 @@ mod producers;
 mod sequencer;
 mod shelf;
 mod standing;
+mod states;
 mod voter;
 
 use dsig_solana_wire::samasika::{Tip, drawn_with, epoch_of};
@@ -56,13 +60,14 @@ use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify
 use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, ProvingTape, Root, prove_published_da_l1, verify_batch_zk, wide};
 use panzk_zkvm::solana_squared::{Deposit, Digest, NATIVE, net};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use panzk_zkvm::solana_squared::atomic::line::Sight;
 use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
 
+use crate::again::{After, Parts, Script, records_digest};
 use crate::book::{CLEARING_FEE, DeskState, Env, PublicPart, accounts_of, flows_of, unhex};
 use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::{agile, bounty};
@@ -74,7 +79,7 @@ use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
 use crate::wal::{ReplayState, Wal, WalRecord};
 use crate::wire::{
-    self, BinReader, BinWriter, DoorsQuery, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_availability, encode_availability,
+    self, BinReader, BinWriter, DoorsQuery, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent, decode_availability, encode_availability,
     read_claim_proof, read_op_cert, write_op_cert,
 };
 
@@ -85,6 +90,7 @@ use observer::{Follower, Tower, Worker};
 use sequencer::Sequencer;
 use shelf::Shelf;
 use standing::Course;
+use states::{Notes, States};
 
 pub use bodies::Body;
 pub use finals::{Certified, Finals, Named, Signed};
@@ -251,36 +257,41 @@ pub struct Strip {
     pub data: Vec<u8>,
     pub availability: Availability,
     pub operator_sig: [u8; 64],
-    /// [`DeskState::to_bytes`] after it.
-    pub state: Option<Vec<u8>>,
+    /// What the members sign of the state after it, and their signatures.
+    pub after: After,
+    pub after_cert: Certificate,
+    /// The records of the notes that it made.
+    pub records: Vec<ShieldedRecordWire>,
+    /// What makes that state from the one before. It is there until states that L1 has settled make it needless.
+    pub script: Option<Vec<u8>>,
     /// What shows L1 the claims it leaves, for whoever settles it. Nobody signs this: L1 finds out by itself whether it shows them.
     pub shown: Option<Shown>,
 }
 
 impl Strip {
     fn read(msg: &WireMsg) -> Result<Self, String> {
-        let (header, cert, data, a, sig, state, shown) = match msg {
-            WireMsg::PublishDaStrip { header_bytes_hex, cert_wire_hex, data_hex, availability_wire_hex, operator_sig_hex, ledger_snapshot_hex, shown, .. } => {
-                (header_bytes_hex, cert_wire_hex, data_hex, availability_wire_hex, operator_sig_hex, ledger_snapshot_hex.as_ref(), shown)
-            }
-            WireMsg::DaSampleReply { header_bytes_hex, cert_wire_hex, availability_wire_hex, data_hex: Some(data), operator_sig_hex, shown, .. } => {
-                (header_bytes_hex, cert_wire_hex, data, availability_wire_hex, operator_sig_hex, None, shown)
+        let hex_of = |what: &str, s: &str| unhex(what, s);
+        let (header, cert, data, a, sig, after, after_cert, records, script, shown) = match msg {
+            WireMsg::PublishDaStrip { header_bytes_hex, cert_wire_hex, data_hex, availability_wire_hex, operator_sig_hex, after_hex, after_cert_hex, records, script_hex, shown, .. } => {
+                (header_bytes_hex, cert_wire_hex, data_hex, availability_wire_hex, operator_sig_hex, after_hex, after_cert_hex, records, script_hex.as_ref(), shown)
             }
             _ => return Err("not a published batch".into()),
         };
         Ok(Strip {
             header: header_of_hex(header)?,
             cert: cert_of_hex(cert)?,
-            data: unhex("published data", data)?,
-            availability: decode_availability(&unhex("an opening", a)?).ok_or("not an opening")?,
+            data: hex_of("published data", data)?,
+            availability: decode_availability(&hex_of("an opening", a)?).ok_or("not an opening")?,
             operator_sig: decode_hex_exact("the operator's signature", sig)?,
-            state: state.map(|s| unhex("a state", s)).transpose()?,
+            after: After::from_bytes(&hex_of("what is signed of a state", after)?).ok_or("not what is signed of a state")?,
+            after_cert: cert_of_hex(after_cert)?,
+            records: records.clone(),
+            script: script.map(|s| hex_of("a script", s)).transpose()?,
             shown: shown.clone(),
         })
     }
 
-    fn to_msg(&self, state: Option<&DeskState>) -> WireMsg {
-        let (snapshot, pool) = (self.state.as_ref().map(hex::encode), state.and_then(|s| s.pool).map(|p| (p.lamports, p.tokens)));
+    fn to_msg(&self) -> WireMsg {
         WireMsg::PublishDaStrip {
             seq: self.header.seq,
             header_bytes_hex: hex::encode(self.header.to_bytes()),
@@ -288,24 +299,22 @@ impl Strip {
             data_hex: hex::encode(&self.data),
             availability_wire_hex: hex::encode(encode_availability(&self.availability)),
             operator_sig_hex: hex::encode(self.operator_sig),
-            pool_snapshot: pool,
-            shielded_leaves_hex: state.map_or(vec![], |s| s.leaves.iter().map(hex::encode).collect()),
-            shielded_spent_hex: state.map_or(vec![], |s| s.spent.iter().map(|x| hex::encode(x.0)).collect()),
-            shielded_records: state.map_or(vec![], |s| s.records.clone()),
-            ledger_snapshot_hex: snapshot,
+            after_hex: hex::encode(self.after.to_bytes()),
+            after_cert_hex: cert_to_hex(&self.after_cert),
+            records: self.records.clone(),
+            script_hex: self.script.as_ref().map(hex::encode),
             shown: self.shown.clone(),
         }
     }
 
-    fn sample(&self, full: bool) -> WireMsg {
+    /// What shows somebody that it was certified and that its data is there.
+    fn sample(&self) -> WireMsg {
         WireMsg::DaSampleReply {
             seq: self.header.seq,
             header_bytes_hex: hex::encode(self.header.to_bytes()),
             cert_wire_hex: cert_to_hex(&self.cert),
             availability_wire_hex: hex::encode(encode_availability(&self.availability)),
-            data_hex: full.then(|| hex::encode(&self.data)),
             operator_sig_hex: hex::encode(self.operator_sig),
-            shown: self.shown.clone().filter(|_| full),
         }
     }
 }
@@ -406,6 +415,15 @@ struct Common {
     views: BTreeMap<u64, View>,
     /// Where a member and a light client keep the batches.
     shelf: Option<Shelf>,
+    /// The states before batches, by number, in a member and a light client: those after the views, and the one after a batch that this member signed and has not seen certified.
+    before: BTreeMap<u64, DeskState>,
+    /// Those that a node which follows the ledger has on its disk, and whether it asked for a whole one.
+    states: Option<States>,
+    wants_whole: bool,
+    /// The number up to which this node is asked to know the ledger, when that is past what L1 has settled.
+    until: u64,
+    /// The records of notes, in the nodes that wallets ask.
+    notes: Option<Notes>,
     /// What became of the sealed orders of the last batches that this node opened or was shown.
     courses: BTreeMap<u64, Course>,
 }
@@ -858,27 +876,41 @@ impl Common {
     }
 
     fn certified(&self, h: &Header, cert: &Certificate) -> bool {
-        if (h.instance, h.epoch) != (self.env.instance, self.env.shares.epoch_of(h.seq)) {
-            return false;
-        }
-        let (Some(f), digest) = (&self.finals, digest_of(h)) else {
-            let entry = self.terms.as_ref().and_then(|t| t.entry(h.epoch));
-            return entry.is_some_and(|e| certified(e, &cert_message(&digest_of(h)), cert));
-        };
         // The stake's certificate of the block has the header of its batch. Before that is here, the members' signatures weigh by their stake.
-        if let Some(c) = f.certified(h.seq + 1) {
-            return c.named.header == digest;
+        if let Some(c) = self.finals.as_ref().and_then(|f| f.certified(h.seq + 1)).filter(|_| self.of_vault(h)) {
+            return c.named.header == digest_of(h);
         }
-        let message = cert_message(&digest);
-        cert.members == self.roster
-            && self.com.reached(h.seq, &cert.signatures.iter().map(|s| s.0).collect())
-            && cert.signatures.iter().all(|(i, s)| self.roster.get(*i as usize).is_some_and(|k| signed_by(k, &message, s)))
+        self.signed(h, &cert_message(&digest_of(h)), cert, false)
     }
 
-    /// The batch is certified, its data opens under its header, and the operator served it.
+    /// Whether `h` is of this vault, and of the epoch that its number is in.
+    fn of_vault(&self, h: &Header) -> bool {
+        (h.instance, h.epoch) == (self.env.instance, self.env.shares.epoch_of(h.seq))
+    }
+
+    /// Whether a quorum of the committee has signed `message`, which is about the batch with the header `h`. Where the members vote for stake, a node that comes late does not know whose
+    /// stake was how much then: with `heads` as many members as make a quorum by the roster are enough, as wallets count them.
+    fn signed(&self, h: &Header, message: &[u8], cert: &Certificate, heads: bool) -> bool {
+        if !self.of_vault(h) {
+            return false;
+        }
+        if self.finals.is_none() {
+            let entry = self.terms.as_ref().and_then(|t| t.entry(h.epoch));
+            return entry.is_some_and(|e| certified(e, message, cert));
+        }
+        let who: BTreeSet<u32> = cert.signatures.iter().map(|s| s.0).collect();
+        cert.members == self.roster
+            && (self.com.reached(h.seq, &who) || heads && who.len() >= self.com.roster.quorum as usize)
+            && cert.signatures.iter().all(|(i, s)| self.roster.get(*i as usize).is_some_and(|k| signed_by(k, message, s)))
+    }
+
+    /// The batch is certified, its data opens under its header, the operator served it, and the members have signed the state after it.
     fn check_strip(&self, s: &Strip) -> Result<(), String> {
         if !self.certified(&s.header, &s.cert) {
             return Err("no quorum of the committee signed the header".into());
+        }
+        if !self.signed(&s.header, &s.after.message(&s.header), &s.after_cert, true) || records_digest(&s.records) != s.after.records {
+            return Err("no quorum of the committee signed what is said of the state after it".into());
         }
         let m = strip_message(&s.header, &s.data, &s.availability);
         if !self.makers()?.iter().any(|k| signed_by(k, &m, &s.operator_sig)) {
@@ -890,13 +922,20 @@ impl Common {
         Ok(())
     }
 
-    /// The state after a checked batch, as it says itself: the header's.
-    fn state_of(&self, h: &Header, bytes: &[u8]) -> Result<DeskState, String> {
-        let s = DeskState::from_bytes(&self.env, bytes)?;
-        if s.ledger.commitment() != h.post_state || (s.seq, s.inbox_chain, s.tip) != (h.seq + 1, h.inbox_chain, h.tip) {
+    /// The state after the checked batch `s`, from its bytes: the one that the members signed.
+    fn state_of(&self, s: &Strip, bytes: &[u8]) -> Result<DeskState, String> {
+        let (h, state) = (&s.header, DeskState::from_bytes(&self.env, bytes)?);
+        if state.ledger.commitment() != h.post_state || (state.seq, state.inbox_chain, state.tip, state.made) != (h.seq + 1, h.inbox_chain, h.tip, s.after.made) {
             return Err("a state that is not the header's".into());
         }
-        Ok(s)
+        Ok(state)
+    }
+
+    /// The state after the checked batch `s`, from the one before, by its script.
+    fn made_again(&mut self, pre: &DeskState, s: &Strip) -> Result<DeskState, String> {
+        let script = s.script.as_deref().and_then(Script::from_bytes).ok_or("a batch without its script")?;
+        let state = crate::book::again(&mut self.env, pre, &script, &s.header)?;
+        if state.made == s.after.made { Ok(state) } else { Err("another script than the one that the committee signed".into()) }
     }
 
     /// The number of the last batch that L1 settled, as far as this node has seen.
@@ -904,25 +943,89 @@ impl Common {
         self.l1.as_ref()?.seq.checked_sub(1)
     }
 
-    /// Whether another copy of batch `seq` says nothing new here.
-    fn knows(&self, seq: u64) -> bool {
-        self.shelf.as_ref().is_some_and(|f| f.has(seq)) && (self.views.contains_key(&seq) || Some(seq) < self.last_settled())
+    /// The last state that this node has made or taken.
+    fn newest(&self) -> &DeskState {
+        self.before.last_key_value().map_or(&self.genesis, |b| b.1)
     }
 
-    /// Take a checked batch, and keep it: whether its state is new here. An older batch than the last settled one has no state that anybody asks for.
-    fn follow(&mut self, s: &Strip) -> Result<bool, String> {
-        let seq = s.header.seq;
-        let state = s.state.as_ref().filter(|_| !self.views.contains_key(&seq) && Some(seq) >= self.last_settled());
-        let state = state.map(|b| self.state_of(&s.header, b)).transpose()?;
-        if let Some(shelf) = self.shelf.as_ref().filter(|f| state.is_some() || !f.has(seq)) {
-            shelf.put(&Strip { state: s.state.clone().filter(|_| state.is_some()), ..s.clone() })?;
+    /// The number of the first certified batch that this node does not know the state after.
+    fn wants(&self) -> u64 {
+        self.views.last_key_value().map_or(0, |v| v.0 + 1)
+    }
+
+    /// Whether another copy of batch `seq` says nothing new here.
+    fn knows(&self, seq: u64) -> bool {
+        self.shelf.as_ref().is_some_and(|f| f.has(seq) && (seq < self.wants() || f.has_script(seq)))
+    }
+
+    /// Take a checked batch and keep it, and make the states after it and after those that go on from it, as far as they are here. The numbers of the batches whose states are new.
+    fn follow(&mut self, s: &Strip) -> Result<Vec<u64>, String> {
+        if let Some(n) = &mut self.notes {
+            n.put(s.header.seq, &s.records)?;
         }
-        let Some(state) = state else { return Ok(false) };
-        self.show(View { header: s.header, cert: s.cert.clone(), availability: s.availability.clone(), state });
-        Ok(true)
+        if let Some(shelf) = &self.shelf {
+            shelf.put(s, s.header.seq >= self.wants())?;
+        }
+        self.go_on()
+    }
+
+    /// Make the states after the certified batches that are here.
+    fn go_on(&mut self) -> Result<Vec<u64>, String> {
+        let mut new = vec![];
+        loop {
+            let seq = self.wants();
+            let Some(s) = self.shelf.as_ref().and_then(|f| f.get(seq)) else { return Ok(new) };
+            let state = match self.before.get(&(seq + 1)).filter(|b| b.made == s.after.made) {
+                Some(b) => b.clone(),
+                None => {
+                    let Some(pre) = self.before.get(&seq).filter(|_| s.script.is_some()).cloned() else { return Ok(new) };
+                    match self.made_again(&pre, &s) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            // Whoever sent it is not who signed. Another copy may be good.
+                            self.shelf.iter().for_each(|f| f.drop_script(seq));
+                            return Err(e);
+                        }
+                    }
+                }
+            };
+            self.save(&state, &s.after)?;
+            self.show(View { header: s.header, cert: s.cert, availability: s.availability, state });
+            new.push(seq);
+        }
+    }
+
+    /// Write `state` down where `after`, which a quorum signed or this member is about to, has its root.
+    fn save(&mut self, state: &DeskState, after: &After) -> Result<(), String> {
+        let (Some(whole), Some(states)) = (&after.whole, &mut self.states) else { return Ok(()) };
+        if states.has(state.seq) {
+            return Ok(());
+        }
+        let bytes = state.to_bytes();
+        if Parts::of(&bytes).whole() != *whole {
+            return Err(format!("the state before batch {} is another here than the committee's", state.seq));
+        }
+        states.put(state.seq, &bytes)
+    }
+
+    /// Go on from `state`, the one after the checked batch `s`. The batches before it are gone for this node.
+    fn begin_at(&mut self, s: Strip, state: DeskState) -> Result<Vec<u64>, String> {
+        if s.header.seq < self.wants() {
+            return Ok(vec![]);
+        }
+        if let Some(shelf) = &self.shelf {
+            shelf.put(&s, false)?;
+        }
+        (self.views, self.before) = (BTreeMap::new(), BTreeMap::new());
+        let seq = s.header.seq;
+        self.show(View { header: s.header, cert: s.cert, availability: s.availability, state });
+        let mut new = vec![seq];
+        new.extend(self.go_on()?);
+        Ok(new)
     }
 
     fn show(&mut self, v: View) {
+        self.before.insert(v.state.seq, v.state.clone());
         self.views.insert(v.header.seq, v);
         self.let_go();
     }
@@ -930,20 +1033,48 @@ impl Common {
     /// Let go of the states before the last settled one. A vault that is frozen ends in that one, whatever was certified after it.
     fn let_go(&mut self) {
         let (Some(settled), Some((newest, _))) = (self.last_settled(), self.views.last_key_value()) else { return };
-        let kept = self.views.split_off(&settled.min(*newest));
-        for seq in std::mem::replace(&mut self.views, kept).into_keys() {
-            self.shelf.iter().for_each(|s| s.drop_state(seq));
+        let first = settled.min(*newest);
+        self.views = self.views.split_off(&first);
+        self.before = self.before.split_off(&(first + 1));
+        if let Some(states) = &mut self.states {
+            let from = states.let_go(first + 1);
+            self.shelf.iter().for_each(|f| f.drop_scripts(from));
         }
     }
 
-    /// Take up what the shelf has from before a restart.
+    /// Take up what the disk has from before a restart: a state, and the batches after it.
     fn restore(&mut self) {
-        for seq in self.shelf.as_ref().map(Shelf::states).unwrap_or_default() {
-            let s = self.shelf.as_ref().and_then(|f| f.get(seq)).ok_or_else(|| "it does not read".to_string());
-            if let Err(e) = s.and_then(|s| self.check_strip(&s).and_then(|()| self.follow(&s))) {
-                eprintln!("batch {seq} on this node's disk is not good, and is asked for again: {e}");
-                self.shelf.iter().for_each(|f| f.discard(seq));
+        self.before.insert(0, self.genesis.clone());
+        if self.shelf.is_none() {
+            return;
+        }
+        for n in self.states.as_ref().map(States::numbers).unwrap_or_default() {
+            let of = n.checked_sub(1).and_then(|seq| self.shelf.as_ref()?.get(seq)).ok_or_else(|| "its batch is not here".to_string());
+            let there = of.and_then(|s| {
+                self.check_strip(&s)?;
+                let whole = s.after.whole.ok_or("nobody signed its root")?;
+                let b = self.states.as_ref().and_then(|f| f.get(n, &whole)).ok_or("it is not what was signed")?;
+                Ok((self.state_of(&s, &b)?, s))
+            });
+            match there {
+                Ok((state, s)) => {
+                    self.show(View { header: s.header, cert: s.cert, availability: s.availability, state });
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("the state before batch {n} on this node's disk is not good: {e}");
+                    self.states.iter_mut().for_each(|f| f.discard(n));
+                }
             }
+        }
+        for n in self.shelf.as_ref().map(Shelf::numbers).unwrap_or_default() {
+            let lacks = self.notes.as_ref().is_some_and(|l| !l.has(n));
+            if let Some(s) = self.shelf.as_ref().filter(|_| lacks).and_then(|f| f.get(n)) {
+                self.notes.iter_mut().for_each(|l| l.put(n, &s.records).unwrap_or_else(|e| eprintln!("{e}")));
+            }
+        }
+        if let Err(e) = self.go_on() {
+            eprintln!("batch {} on this node's disk is not good, and is asked for again: {e}", self.wants());
         }
     }
 
@@ -1044,9 +1175,10 @@ impl Common {
         let hashes = |l: &mut dyn Iterator<Item = &Hash>| l.map(|h| Value::String(hex::encode(h))).collect::<Vec<_>>();
         let of = self.env.pool.as_ref().map(|p| {
             let k = &p.shielded;
-            let records: Vec<Value> = s
-                .records
+            let records: Vec<Value> = self
+                .notes
                 .iter()
+                .flat_map(|n| n.before(s.seq))
                 .skip(records)
                 .map(|r| {
                     json!({ "commitment": r.commitment_hex, "leafIndex": dec(r.leaf_index), "ciphertext": r.ciphertext_hex, "body": r.body_hex, "sealed": r.sealed_hex })
@@ -1056,7 +1188,7 @@ impl Common {
                 "account": hex::encode(p.notes_address), "asset": dec(k.asset), "pool": hex::encode(k.pool), "slack": k.slack.map(dec), "floor": dec(k.floor),
                 "epochSlots": dec(k.epoch_slots), "profile": self.manifest.profile.to_ascii_lowercase(),
                 "exit": k.out.map(|o| json!({ "verifier": hex::encode(o.verifier), "key": hex::encode(o.key), "tier": dec(o.tier.into()), "legs": o.legs })),
-                "leaves": hashes(&mut s.leaves.iter().skip(leaves)), "spent": hashes(&mut s.spent.iter().skip(spent).map(|x| &x.0)), "records": records,
+                "recordsWhole": self.notes.as_ref().is_some_and(|n| n.whole(s.seq)), "leaves": hashes(&mut s.leaves.iter().skip(leaves)), "spent": hashes(&mut s.spent.iter().skip(spent).map(|x| &x.0)), "records": records,
             })
         });
         let window: Vec<Value> = s.window.iter().map(|r| json!({ "intent": hex::encode(r.intent), "until": dec(r.until) })).collect();
@@ -1245,6 +1377,11 @@ pub struct NodeCore {
 impl NodeCore {
     /// Open or recover a `NodeCore` instance from its `RoleConfig` (replaying its disk [`Wal`]) and `NetworkManifest`.
     pub fn open(cfg: &RoleConfig, manifest: &NetworkManifest) -> Result<Self, String> {
+        Self::open_from(cfg, manifest, |env| DeskState::genesis(env, manifest))
+    }
+
+    /// The same where the network begins with another state than the manifest's: every node of it has to begin with that one.
+    pub fn open_from(cfg: &RoleConfig, manifest: &NetworkManifest, genesis: impl FnOnce(&Env) -> Result<DeskState, String>) -> Result<Self, String> {
         // Before the log is touched: what is in it is of the network's ledger.
         manifest.step_chain()?;
         manifest.has_our_studio()?;
@@ -1268,7 +1405,7 @@ impl NodeCore {
         }
         let mut env = Env::new(manifest, entropy, cfg.certs_dir.as_deref(), &cfg.wal_dir)?;
         env.key_set = slots.as_ref().map_or(0, |s| s.key_set() as u64);
-        let genesis = DeskState::genesis(&env, manifest)?;
+        let genesis = genesis(&env)?;
         let terms = match &manifest.producers {
             None => Some(Terms::open(&cfg.wal_dir.join(crate::terms::DIR), handoff, roster.clone())?),
             Some(_) => None,
@@ -1301,6 +1438,11 @@ impl NodeCore {
             gather_ms: cfg.gather_ms,
             views: BTreeMap::new(),
             shelf: matches!(cfg.role, RoleKind::Committee | RoleKind::LightClient).then(|| Shelf::open(cfg.wal_dir.join("batches"))).transpose()?,
+            before: BTreeMap::new(),
+            states: (!matches!(cfg.role, RoleKind::Prover | RoleKind::Watchtower)).then(|| States::open(cfg.wal_dir.join("states"))).transpose()?,
+            wants_whole: false,
+            until: 0,
+            notes: matches!(cfg.role, RoleKind::Sequencer | RoleKind::LightClient).then(|| Notes::open(&cfg.wal_dir.join("notes"))).transpose()?,
             courses: BTreeMap::new(),
         };
         if let (Some(k), Some(f)) = (&mut common.chain, &mut common.finals) {
@@ -1355,7 +1497,7 @@ impl NodeCore {
                     Role::Prover(w) => w.tick(c)?,
                     Role::Watchtower(t) => t.look(c)?,
                     Role::LightClient(f) => {
-                        let mut out = f.tick(c, None);
+                        let mut out = f.tick(c, None)?;
                         out.extend(f.ask_opened(c));
                         out
                     }
@@ -1413,6 +1555,21 @@ impl NodeCore {
             NodeIn::Net { msg: WireMsg::Handoffs { steps_hex }, .. } => {
                 let steps = read_steps(&unhex("hand-overs", &steps_hex)?).ok_or("not hand-overs")?;
                 c.terms.as_mut().ok_or("this vault has no committee")?.learn(&steps).map(|_| vec![])
+            }
+            NodeIn::Net { from, msg: WireMsg::FetchWhole { above } } => Ok(c.show_whole(from, above)),
+            NodeIn::Net { from, msg: WireMsg::FetchStatePart { seq, part } } => Ok(c.show_part(from, seq, part)),
+            NodeIn::Net { msg: WireMsg::StatePart { seq, part, bytes_hex, path_hex }, .. } => {
+                let me = if let PeerId::Committee(i) = self.peer_id { Some(i) } else { None };
+                let (whole, mut out) = c.on_part(me, seq, part, &bytes_hex, &path_hex)?;
+                match (whole, &mut self.of) {
+                    (None, _) => {}
+                    (Some((_, state)), Role::Sequencer(s)) => out.extend(s.jump(c, wal, state, None)?),
+                    (Some((s, state)), _) => {
+                        let new = c.begin_at(s, state)?;
+                        out.extend(observer::told(c, &new));
+                    }
+                }
+                Ok(out)
             }
             NodeIn::Net { from, msg: WireMsg::FetchChain { from: first, have } } => {
                 let Some(k) = &c.chain else { return Err("this network has one sequencer".into()) };
@@ -1475,7 +1632,7 @@ impl NodeCore {
                 Role::Committee(s) => s.on_msg(c, wal, from, msg),
                 Role::Prover(w) => w.on_msg(c, from, msg),
                 Role::Watchtower(t) => t.on_msg(c, wal, msg),
-                Role::LightClient(f) => f.on_msg(c, msg),
+                Role::LightClient(f) => f.on_msg(c, from, msg),
             },
             NodeIn::ClientRpc { req_id, req } => {
                 if let RpcRequest::PeerMessage { from, msg } = req {
@@ -1575,7 +1732,7 @@ impl NodeCore {
                 json!({ "length": s.chain_length, "locked": k.locked(), "slot": s.global_slot, "slot_now": slot, "epoch": s.epoch, "min_window_density": s.min_window_density,
                         "tip_hex": hex::encode(&wide(&k.tip().root())[..32]) })
             }),
-            "final_blocks": c.finals.as_ref().map(Finals::done), "producers": c.producers_json(), "sealed": c.sealed_json(), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
+            "final_blocks": c.finals.as_ref().map(Finals::done), "producers": c.producers_json(), "sealed": c.sealed_json(), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "notes_whole": c.notes.as_ref().map(|n| n.whole(c.state().seq)), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
         v["profile"] = json!(c.manifest.profile);
         if let L1ExecutionKind::L1ZkProof { room, .. } = &c.manifest.execution {
@@ -1585,7 +1742,7 @@ impl NodeCore {
         }
         let more = match &self.of {
             Role::Sequencer(s) => s.status(c),
-            Role::Committee(s) => s.status(),
+            Role::Committee(s) => s.status(c),
             Role::Prover(w) => w.status(),
             Role::Watchtower(t) => t.status(),
             Role::LightClient(_) => Value::Null,
@@ -1742,16 +1899,6 @@ pub(crate) fn l1_opening(profile: BinZkProfile, room: &str) -> Opening1 {
     if profile == BinZkProfile::Everyday80 { Opening1::EVERYDAY } else { Opening1::of_room(room) }
 }
 
-/// The note commitments that a shielded leg's encoding carries before it, for whoever encodes the leg again.
-fn notes_before(proof: &[u8]) -> Option<Vec<Hash>> {
-    let mut r = BinReader::new(proof);
-    if r.u8()? != 5 {
-        return Some(vec![]);
-    }
-    wire::read_shielded_key(&mut r)?;
-    (0..r.u32()?).map(|_| r.fixed::<32>()).collect()
-}
-
 /// The seed of a proof for L1, which hides nothing: of what it proves, so that whoever lost one makes the same again and L1's check of it goes on.
 fn l1_seed(of: &[&[u8]]) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key("solana-squared-node l1 proof seed v1");
@@ -1774,16 +1921,15 @@ pub fn prove_batch(tape: &ProvingTape, profile: BinZkProfile, gpu: bool) -> Resu
 pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
     match job {
         ProverJob::OffchainStepBatch {
-            job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, at_tip_hex, pre_ledger_snapshot_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
+            job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, at_tip_hex, inbox, pre_state_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
         } => {
             let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
-            let pre = Ledger::from_snapshot_bytes(&unhex("a ledger", pre_ledger_snapshot_hex)?).ok_or("not a ledger")?;
-            let (mut proofs, mut before) = (Vec::new(), BTreeMap::new());
-            for (i, p) in claim_proofs_wire_hex.iter().enumerate() {
+            let pre: Digest = decode_hex_exact("pre_state_hex", pre_state_hex)?;
+            let mut proofs = Vec::new();
+            for p in claim_proofs_wire_hex {
                 let raw = unhex("a claim's proof", p)?;
                 let mut r = BinReader::new(&raw);
                 proofs.push(read_claim_proof(&mut r).filter(|_| r.is_empty()).ok_or("not a claim's proof")?);
-                before.insert(i, notes_before(&raw).ok_or("not a claim's proof")?);
             }
             let deposits = deposits_wire.iter().map(|(d, _)| Ok(Deposit::from_bytes(&decode_hex_exact("a deposit", d)?)));
             let deposits = deposits.collect::<Result<Vec<_>, String>>()?;
@@ -1797,8 +1943,8 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 tip: Tip::from_bytes(&decode_hex_exact("at_tip_hex", at_tip_hex)?),
             };
             let batch = prove_batch(&tape, profile, gpu)?;
-            let settled = Settled::new(&at, &pre, batch, ClaimBundle { proofs, pq: None }, deposits, exits, tape.published()).map_err(why)?;
-            let settled_wire_hex = hex::encode(wire::encode_settled_step_batch(&settled, &before)?);
+            let settled = Settled::new(&at, *inbox, &pre, batch, ClaimBundle { proofs, pq: None }, deposits, exits, tape.published()).map_err(why)?;
+            let settled_wire_hex = hex::encode(wire::encode_settled_step_batch(&settled)?);
             Ok(ProverOutput::OffchainStepBatch { job_id: *job_id, prover_id, seq: *seq, settled_wire_hex })
         }
         ProverJob::L1TransparentSpan { job_id, first_seq, last_seq, room_name, tape_wire_hex, .. } => {

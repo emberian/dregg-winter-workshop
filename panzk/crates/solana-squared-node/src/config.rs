@@ -163,6 +163,9 @@ pub struct NetworkManifest {
     /// Those of the first epoch, if it has another number of them.
     #[serde(default)]
     pub first_epoch_seqs: Option<u64>,
+    /// The members sign the root of the state at every such number, and there it may be had whole ([`crate::again`]).
+    #[serde(default = "whole_every")]
+    pub whole_every: std::num::NonZeroU64,
     /// The tier of the network's proofs, by its name ([`profile_named`]).
     #[serde(deserialize_with = "a_profile")]
     pub profile: String,
@@ -668,6 +671,10 @@ fn default_poll_ms() -> u64 {
 
 fn default_round_timeout_ms() -> u64 {
     1_500
+}
+
+fn whole_every() -> std::num::NonZeroU64 {
+    crate::again::EVERY
 }
 
 fn default_gather_ms() -> u64 {

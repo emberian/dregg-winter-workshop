@@ -15,7 +15,7 @@ fn two(dir: &Path) -> Two {
     let env = |n: u8| Env { stakers: true, ..Env::new(&made.manifest, [n; 32], None, &dir.join(n.to_string())).unwrap() };
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, &made.manifest).unwrap();
-    Two { sequencer, member, state }
+    Two { sequencer, member, state, records: vec![] }
 }
 
 fn make(vk: Root, commitment: Root) -> (Root, MempoolAction) {

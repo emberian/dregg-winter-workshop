@@ -244,7 +244,7 @@ impl Proved {
     /// The batch as the committee and L1 take it, for the vault at `at`.
     pub fn settled(&self, at: &super::batch::Place) -> Result<Settled, String> {
         let claims = ClaimBundle { proofs: self.proofs.clone(), pq: None };
-        Settled::new(at, &self.pre, self.batch.clone(), claims, self.deposits.clone(), self.exits.clone(), self.data.clone()).map_err(|e| format!("{e:?}"))
+        Settled::new(at, self.pre.inbox, &self.pre.commitment(), self.batch.clone(), claims, self.deposits.clone(), self.exits.clone(), self.data.clone()).map_err(|e| format!("{e:?}"))
     }
 }
 

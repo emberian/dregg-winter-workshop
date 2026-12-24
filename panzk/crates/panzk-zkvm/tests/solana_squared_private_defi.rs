@@ -178,7 +178,8 @@ fn settle() -> Settled {
     let salt = [2, 0, 0, 0];
     let keys = [NOTES, address(PUBLIC), POOL].map(|a| key_of(&a));
     let tx = tx_of(&salt, &[], keys.into_iter());
-    let (com, moved) = notes.swapped(&intents, &clearing, b.ledger().slot).unwrap();
+    let (after, moved) = notes.swapped(&intents, &clearing, b.ledger().slot).unwrap();
+    let com = after.commitment();
     let st = notes.statement(b.ledger(), &tx, &com, moved).unwrap();
     let t = Instant::now();
     let m = notes.swap(&st, intents, &clearing, E80, [9; 32]).unwrap();

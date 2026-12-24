@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The nodes of a SolanaSquared network, and the program that makes and runs one.
 //!
-//! * [`core`]: a node of any role as a state machine without I/O; [`book`]: what a locked batch does to the ledger; [`wal`]: the log it goes by after a restart;
+//! * [`core`]: a node of any role as a state machine without I/O; [`book`]: what a locked batch does to the ledger; [`again`]: a batch made again, and a state in parts; [`wal`]: the log it goes by after a restart;
 //! * [`net`]: its HTTP and WebSocket; [`wire`]: the encodings; [`onion`]: wallets' requests through two relays; [`slots`]: orders sealed to a slot; [`health`]: readiness and metrics;
 //! * [`names`]: the directory of handles in the ledger; [`names_desk`]: looking one up without saying which;
 //! * [`terms`]: the committees of a vault one after another, [`handover`]: the end of a member's epoch, [`durable`]: records that no stop loses;
@@ -17,6 +17,7 @@
 //! * [`doors`]: what the ledger takes a credential for, once each: the faucet, a poll, and a gated pool; [`credentials`]: an issuer for tests;
 //! * [`bootstrap`]: a vault opened on a real cluster; [`journey`]: what a user does, checked on a network that runs.
 
+pub mod again;
 pub mod agent;
 pub mod book;
 pub mod agile;

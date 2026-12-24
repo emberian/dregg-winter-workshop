@@ -185,12 +185,14 @@ impl Worker {
                 (self.busy, self.of) = (Some((id, c.now_ms)), from);
                 Ok(vec![NodeEffect::RunProverJob(job)])
             }
-            WireMsg::PublishDaStrip { .. } | WireMsg::DaSampleReply { data_hex: Some(_), .. } => {
-                let s = Strip::read(&msg)?;
+            WireMsg::PublishDaStrip { .. } => {
+                // It has no state to go on from.
+                let s = Strip { script: None, records: vec![], ..Strip::read(&msg)? };
                 if self.strips.contains_key(&s.header.seq) {
                     return Ok(vec![]);
                 }
-                c.check_strip(&s)?;
+                // Of the records it asks nothing.
+                c.check_strip(&Strip::read(&msg)?)?;
                 keep(&mut self.strips, s.header.seq, s);
                 // It may be the one it asked for.
                 self.rescue = None;
@@ -499,47 +501,110 @@ pub(super) struct Follower {
     pass: Option<(u64, Option<u64>)>,
     /// When it last asked what opened a batch ([`super::standing`]).
     pub(super) opened_ms: u64,
+    /// The number of a batch that came without its script.
+    bare: Option<u64>,
+}
+
+/// Tell whoever listens of the batches whose states are new here.
+pub(super) fn told(c: &Common, new: &[u64]) -> Effects {
+    let ev = |v: &super::View| super::WsEvent::BatchCertified { seq: v.header.seq, post_state_hex: hex::encode(v.header.post_state), zoda_hex: hex::encode(v.header.zoda) };
+    new.iter().filter_map(|n| c.views.get(n)).map(|v| NodeEffect::WsBroadcast(ev(v))).collect()
 }
 
 impl Follower {
-    /// Ask for the state L1 has and this node does not, which is what a vault that is frozen now would end in; and then for each settled batch it lacks, one
+    /// Ask for the batches after the last state that is here, until this node has the state that L1 has: a vault that is frozen now would end in that one. Then ask for each settled batch it lacks, one
     /// after another and each of one member. A batch is lost on its way when the sequencer goes down while it is publishing it. `me` is a member's number.
-    pub(super) fn tick(&mut self, c: &Common, me: Option<u32>) -> Effects {
-        let Some(settled) = c.last_settled().filter(|_| c.now_ms.saturating_sub(self.asked_ms) >= 2 * c.retry_ms()) else { return vec![] };
-        let ask = |seq| WireMsg::SampleDa { seq, include_full_data: true };
-        if !c.views.contains_key(&settled) {
-            self.asked_ms = c.now_ms;
-            return vec![send(c.maker(c.now_ms / c.retry_ms()), ask(settled)), to_all(BroadcastTarget::AllCommittee, ask(settled))];
+    pub(super) fn tick(&mut self, c: &mut Common, me: Option<u32>) -> Result<Effects, String> {
+        let now = c.now_ms;
+        // The parts of a whole state have their own times.
+        if c.is_taking() && c.wants() < Self::until(c) {
+            return Ok(c.take_whole(c.wants(), me));
         }
+        if now.saturating_sub(self.asked_ms) < 2 * c.retry_ms() {
+            return Ok(vec![]);
+        }
+        if c.wants() < Self::until(c) {
+            self.asked_ms = now;
+            // What is here already may have been waited for.
+            let new = c.go_on()?;
+            let mut out = told(c, &new);
+            out.extend(self.next(c, c.maker(now / c.retry_ms()), true, me));
+            return Ok(out);
+        }
+        let Some(settled) = c.last_settled() else { return Ok(vec![]) };
         let (at, lowest) = self.pass.unwrap_or((settled, None));
         let lacks = |seq: &u64| c.shelf.as_ref().is_some_and(|s| !s.has(*seq));
         let Some(seq) = (self.whole..at).rev().find(lacks) else {
             // What was asked for may be here by the next pass, which begins with it.
             (self.whole, self.pass) = (lowest.unwrap_or(settled.min(at.max(self.whole))), None);
-            return vec![];
+            return Ok(vec![]);
         };
         (self.asked_ms, self.pass) = (c.now_ms, Some((seq, Some(seq))));
         // Another member every time.
         let n = c.roster.len() as u64;
         let of = (seq + c.now_ms / c.retry_ms()) % n;
         let of = if me == Some(of as u32) { (of + 1) % n } else { of };
-        vec![send(PeerId::Committee(of as u32), ask(seq))]
+        Ok(vec![send(PeerId::Committee(of as u32), WireMsg::SampleDa { seq, include_full_data: true })])
     }
 
-    pub(super) fn on_msg(&mut self, c: &mut Common, msg: WireMsg) -> Result<Effects, String> {
+    /// The first number whose state nobody waits for here.
+    fn until(c: &Common) -> u64 {
+        c.last_settled().map_or(0, |s| s + 1).max(c.until)
+    }
+
+    /// Ask for the batch after the last state that is here, or for a whole state where nobody has the script of that one or it is far behind. `all`: also of every member.
+    fn next(&mut self, c: &mut Common, of: PeerId, all: bool, me: Option<u32>) -> Effects {
+        let seq = c.wants();
+        let settled = c.last_settled().map_or(0, |s| s + 1);
+        // Another member may have it, so that is asked again after this.
+        if self.bare.take_if(|b| *b == seq).is_some() || settled.saturating_sub(seq) > 2 * c.manifest.whole_every.get() {
+            return c.take_whole(seq, me);
+        }
+        let ask = WireMsg::SampleDa { seq, include_full_data: true };
+        let others = all.then(|| to_all(BroadcastTarget::AllCommittee, ask.clone()));
+        std::iter::once(send(of, ask)).chain(others).collect()
+    }
+
+    /// Somebody asks a member about a batch that this one cannot check yet.
+    pub(super) fn lacks(&mut self, c: &mut Common, of: PeerId) -> Result<Effects, String> {
+        let new = c.go_on()?;
+        let mut out = told(c, &new);
+        if c.wants() < Self::until(c) && !c.is_taking() {
+            out.extend(self.next(c, of, true, None));
+        }
+        Ok(out)
+    }
+
+    /// Take the checked batch `s`: whether it says anything new, and what is asked for after it.
+    pub(super) fn take(&mut self, c: &mut Common, from: PeerId, s: &Strip, me: Option<u32>) -> Result<(bool, Effects), String> {
+        let seq = s.header.seq;
+        let mut out = c.begin_taking(s, me)?;
+        let new = c.follow(s)?;
+        out.extend(told(c, &new));
+        if seq + 1 < c.wants() {
+            // One of those that this node lacked: the next is asked for with the next look at the clock.
+            self.asked_ms = 0;
+        }
+        if s.script.is_none() && seq == c.wants() {
+            self.bare = Some(seq);
+        }
+        // One after another, and no more than one is on its way: the next is asked for when this one came.
+        if (!new.is_empty() || self.bare == Some(c.wants())) && c.wants() < Self::until(c) && !c.is_taking() {
+            self.asked_ms = c.now_ms;
+            out.extend(self.next(c, from, false, me));
+        }
+        Ok((!new.is_empty(), out))
+    }
+
+    pub(super) fn on_msg(&mut self, c: &mut Common, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
         match &msg {
             WireMsg::PublishDaStrip { .. } => {
                 let s = Strip::read(&msg)?;
-                c.check_strip(&s)?;
-                if !c.follow(&s)? {
+                if c.knows(s.header.seq) {
                     return Ok(vec![]);
                 }
-                let ev = super::WsEvent::BatchCertified {
-                    seq: s.header.seq,
-                    post_state_hex: hex::encode(s.header.post_state),
-                    zoda_hex: hex::encode(s.header.zoda),
-                };
-                Ok(vec![NodeEffect::WsBroadcast(ev)])
+                c.check_strip(&s)?;
+                self.take(c, from, &s, None).map(|t| t.1)
             }
             WireMsg::DaSampleReply { header_bytes_hex, cert_wire_hex, availability_wire_hex, .. } => {
                 let (h, cert) = (super::header_of_hex(header_bytes_hex)?, super::cert_of_hex(cert_wire_hex)?);

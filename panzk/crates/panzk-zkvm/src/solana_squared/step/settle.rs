@@ -69,12 +69,12 @@ pub fn header_of(
 }
 
 impl Settled {
-    /// Publish the data `data` of `batch`, which starts from `pre`, and make its header.
+    /// Publish the data `data` of `batch`, which starts from the ledger with the commitment `pre` that had taken in `inbox` entries, and make its header.
     pub fn new(
-        at: &Place, pre: &Ledger, batch: BatchZk, claims: ClaimBundle, deposits: Vec<Deposit>, exits: Vec<Exit>, data: Vec<u8>,
+        at: &Place, inbox: u64, pre: &Digest, batch: BatchZk, claims: ClaimBundle, deposits: Vec<Deposit>, exits: Vec<Exit>, data: Vec<u8>,
     ) -> Result<Self, BatchError> {
         let (zoda, state) = publish(&data)?;
-        let header = header_of(at, pre.inbox, &pre.commitment(), &wide(&batch.post), &crossings(&deposits)?, &exits, zoda)?;
+        let header = header_of(at, inbox, pre, &wide(&batch.post), &crossings(&deposits)?, &exits, zoda)?;
         let availability = Availability::open(&header, &data, &state)?;
         Ok(Settled { header, batch, claims, deposits, exits, data, availability })
     }

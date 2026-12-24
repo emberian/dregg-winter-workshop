@@ -15,6 +15,8 @@ use dsig_solana_wire::samasika::{PRECONF_BYTES, Preconf};
 use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::{Phase, StandSnapshot};
 
+use crate::again::Whole;
+
 const FRAME_MAGIC: [u8; 4] = *b"SSQW";
 pub(crate) const WAL_FILENAME: &str = "node.wal";
 /// Frame header: 4B magic + 4B payload len + 8B monotonic seq + 8B BLAKE3-64 checksum = 24 bytes.
@@ -83,13 +85,28 @@ pub enum WalRecord {
         seq: u64,
         header_bytes: [u8; HEADER_BYTES],
         signature: [u8; 64],
+        /// Of what is said of the state after it ([`crate::again::After::message`]).
+        after_signature: [u8; 64],
     },
-    /// Periodic step-ledger checkpoint for fast `O(1)` restart + WAL tail replay.
-    LedgerCheckpoint {
+    /// L1 has settled the batches before `seq`, and this member says nothing of their numbers any more: what it said of them is not in the log. The pairs of keys of slot encryption
+    /// before `pairs` are used.
+    CommitteeFloor {
         seq: u64,
-        inbox: u64,
-        inbox_chain: [u8; 32],
-        ledger_snapshot: Vec<u8>,
+        pairs: u32,
+    },
+    /// The sequencer's log goes on from the state before batch `seq`, which is in a file beside it ([`crate::core`], `states`). `beside`: the batch before with its lock, and what wallets
+    /// are shown of it.
+    LedgerBase {
+        seq: u64,
+        whole: Whole,
+        beside: Vec<u8>,
+    },
+    /// L1 has settled batch `seq`: what makes the state after it from the one before ([`crate::again::Script`]).
+    LedgerStep {
+        seq: u64,
+        header_bytes: [u8; HEADER_BYTES],
+        script: Vec<u8>,
+        beside: Vec<u8>,
     },
     /// A promise of the operator that a watchtower was shown: the first of its number, or one that conflicts with it.
     WatchtowerPreconf {
@@ -225,18 +242,31 @@ impl WalRecord {
                     }
                 }
             }
-            WalRecord::CommitteeHeaderSig { seq, header_bytes, signature } => {
+            WalRecord::CommitteeHeaderSig { seq, header_bytes, signature, after_signature } => {
                 out.push(6);
                 put_u64(&mut out, *seq);
                 out.extend_from_slice(header_bytes);
                 out.extend_from_slice(signature);
+                out.extend_from_slice(after_signature);
             }
-            WalRecord::LedgerCheckpoint { seq, inbox, inbox_chain, ledger_snapshot } => {
+            WalRecord::LedgerBase { seq, whole, beside } => {
                 out.push(7);
                 put_u64(&mut out, *seq);
-                put_u64(&mut out, *inbox);
-                out.extend_from_slice(inbox_chain);
-                put_bytes(&mut out, ledger_snapshot);
+                put_u64(&mut out, whole.bytes);
+                out.extend_from_slice(&whole.root);
+                put_bytes(&mut out, beside);
+            }
+            WalRecord::LedgerStep { seq, header_bytes, script, beside } => {
+                out.push(9);
+                put_u64(&mut out, *seq);
+                out.extend_from_slice(header_bytes);
+                put_bytes(&mut out, script);
+                put_bytes(&mut out, beside);
+            }
+            WalRecord::CommitteeFloor { seq, pairs } => {
+                out.push(10);
+                put_u64(&mut out, *seq);
+                put_u32(&mut out, *pairs);
             }
             WalRecord::WatchtowerPreconf { preconf, signature } => {
                 out.push(8);
@@ -305,16 +335,16 @@ impl WalRecord {
             6 => {
                 let seq = take_u64(&mut b)?;
                 let header_bytes = take::<HEADER_BYTES>(&mut b)?;
-                let signature = take::<64>(&mut b)?;
-                WalRecord::CommitteeHeaderSig { seq, header_bytes, signature }
+                let (signature, after_signature) = (take::<64>(&mut b)?, take::<64>(&mut b)?);
+                WalRecord::CommitteeHeaderSig { seq, header_bytes, signature, after_signature }
             }
             7 => {
                 let seq = take_u64(&mut b)?;
-                let inbox = take_u64(&mut b)?;
-                let inbox_chain = take::<32>(&mut b)?;
-                let ledger_snapshot = take_vec(&mut b)?;
-                WalRecord::LedgerCheckpoint { seq, inbox, inbox_chain, ledger_snapshot }
+                let whole = Whole { bytes: take_u64(&mut b)?, root: take::<50>(&mut b)? };
+                WalRecord::LedgerBase { seq, whole, beside: take_vec(&mut b)? }
             }
+            9 => WalRecord::LedgerStep { seq: take_u64(&mut b)?, header_bytes: take::<HEADER_BYTES>(&mut b)?, script: take_vec(&mut b)?, beside: take_vec(&mut b)? },
+            10 => WalRecord::CommitteeFloor { seq: take_u64(&mut b)?, pairs: take_u32(&mut b)? },
             8 => WalRecord::WatchtowerPreconf { preconf: Preconf::from_bytes(&take::<PRECONF_BYTES>(&mut b)?)?, signature: take::<64>(&mut b)? },
             _ => return None,
         };
@@ -362,6 +392,14 @@ pub struct Released {
 /// The votes that a member can give again, of one number. Without a quorum for a long time there is a round for each block, and nobody asks for the votes of an old one.
 const VOTES: usize = 32;
 
+/// A settled batch in a sequencer's log: its header, its script, and what is beside the state after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub header: [u8; HEADER_BYTES],
+    pub script: Vec<u8>,
+    pub beside: Vec<u8>,
+}
+
 /// What the records of a log say together.
 #[derive(Clone, Debug, Default)]
 pub struct ReplayState {
@@ -373,8 +411,12 @@ pub struct ReplayState {
     /// By number, round and phase: those of the last [`VOTES`] rounds of each number.
     pub committee_votes: BTreeMap<(u64, u64, Phase), (Digest, Vec<u8>)>,
     pub committee_releases: BTreeMap<u64, Released>,
-    pub committee_header_sigs: BTreeMap<u64, ([u8; HEADER_BYTES], [u8; 64])>,
-    pub latest_checkpoint: Option<(u64, u64, [u8; 32], Vec<u8>)>,
+    pub committee_header_sigs: BTreeMap<u64, ([u8; HEADER_BYTES], [u8; 64], [u8; 64])>,
+    /// Below the first number it says nothing any more, and of the pairs of slot encryption those before the second are used.
+    pub committee_floor: (u64, u32),
+    /// Where a sequencer's ledger is: the state that is in a file, with what is beside it, and the steps since by their batches.
+    pub base: Option<(u64, Whole, Vec<u8>)>,
+    pub steps: BTreeMap<u64, Step>,
     /// What a watchtower was shown, in that order.
     pub watchtower_preconfs: Vec<(Preconf, [u8; 64])>,
 }
@@ -431,11 +473,23 @@ impl ReplayState {
                 let r = Released { round: *round, root: *batch_root, release: release_wire.clone(), slot_key: slot_key.clone() };
                 self.committee_releases.insert(*seq, r);
             }
-            WalRecord::CommitteeHeaderSig { seq, header_bytes, signature } => {
-                self.committee_header_sigs.insert(*seq, (*header_bytes, *signature));
+            WalRecord::CommitteeHeaderSig { seq, header_bytes, signature, after_signature } => {
+                self.committee_header_sigs.insert(*seq, (*header_bytes, *signature, *after_signature));
             }
-            WalRecord::LedgerCheckpoint { seq, inbox, inbox_chain, ledger_snapshot } => {
-                self.latest_checkpoint = Some((*seq, *inbox, *inbox_chain, ledger_snapshot.clone()));
+            WalRecord::CommitteeFloor { seq, pairs } => {
+                self.committee_floor = (self.committee_floor.0.max(*seq), self.committee_floor.1.max(*pairs));
+                let from = self.committee_floor.0;
+                self.committee_stands = self.committee_stands.split_off(&from);
+                self.committee_votes = self.committee_votes.split_off(&(from, 0, Phase::Prevote));
+                self.committee_releases = self.committee_releases.split_off(&from);
+                self.committee_header_sigs = self.committee_header_sigs.split_off(&from);
+            }
+            WalRecord::LedgerBase { seq, whole, beside } => {
+                self.base = Some((*seq, *whole, beside.clone()));
+                self.steps = self.steps.split_off(seq);
+            }
+            WalRecord::LedgerStep { seq, header_bytes, script, beside } => {
+                self.steps.insert(*seq, Step { header: *header_bytes, script: script.clone(), beside: beside.clone() });
             }
             WalRecord::WatchtowerPreconf { preconf, signature } => self.watchtower_preconfs.push((*preconf, *signature)),
         }
@@ -723,6 +777,7 @@ mod tests {
                 seq: 0,
                 header_bytes: [0x77; HEADER_BYTES],
                 signature: [0x88; 64],
+                after_signature: [0x89; 64],
             },
             WalRecord::SequencerSettled {
                 seq: 0,
@@ -730,6 +785,8 @@ mod tests {
                 released_var: 500_000,
             },
             WalRecord::WatchtowerPreconf { preconf: Preconf { instance: [0x11; 32], slot: 8, seq: 7, digest: [0x55; 32] }, signature: [0x66; 64] },
+            WalRecord::LedgerBase { seq: 64, whole: Whole { bytes: 1 << 40, root: [0x12; 50] }, beside: vec![7; 9] },
+            WalRecord::LedgerStep { seq: 64, header_bytes: [0x13; HEADER_BYTES], script: vec![1; 70], beside: vec![] },
         ]
     }
 
@@ -778,6 +835,27 @@ mod tests {
         drop(wal);
         let (_, compacted) = Wal::open(tmp.path()).unwrap();
         assert_eq!(compacted, expected[1..3]);
+    }
+
+    /// A floor takes with it what was said below it and nothing else, wherever it is in the log, and never comes down.
+    #[test]
+    fn a_floor_keeps_what_was_said_from_there_on() {
+        let of = |n: u64| {
+            let mut l = sample_records()[1..4].to_vec();
+            for r in &mut l {
+                match r {
+                    WalRecord::CommitteeBallot { seq, .. } | WalRecord::CommitteeRelease { seq, .. } | WalRecord::CommitteeHeaderSig { seq, .. } => *seq = n,
+                    _ => {}
+                }
+            }
+            l
+        };
+        let floor = |seq, pairs| WalRecord::CommitteeFloor { seq, pairs };
+        let all: Vec<_> = (0..5).flat_map(of).chain([floor(3, 2), floor(1, 0)]).collect();
+        let s = ReplayState::from_records(&all);
+        assert_eq!(s.committee_floor, (3, 2));
+        assert_eq!(s.committee_stands.keys().chain(s.committee_releases.keys()).chain(s.committee_header_sigs.keys()).copied().collect::<Vec<_>>(), [3, 4, 3, 4, 3, 4]);
+        assert_eq!(s.committee_votes.keys().map(|k| k.0).collect::<Vec<_>>(), [3, 4]);
     }
 
     #[test]

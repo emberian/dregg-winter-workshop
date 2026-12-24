@@ -132,7 +132,7 @@ mod tests {
     }
 
     fn signed(upto: u64) -> ReplayState {
-        ReplayState::from_records(&(0..upto).map(|seq| WalRecord::CommitteeHeaderSig { seq, header_bytes: [0; HEADER_BYTES], signature: [0; 64] }).collect::<Vec<_>>())
+        ReplayState::from_records(&(0..upto).map(|seq| WalRecord::CommitteeHeaderSig { seq, header_bytes: [0; HEADER_BYTES], signature: [0; 64], after_signature: [0; 64] }).collect::<Vec<_>>())
     }
 
     /// Wherever the machine stops: no signature of the next entry is out while the seed is there, one entry has the member's signature, and it can be had again.

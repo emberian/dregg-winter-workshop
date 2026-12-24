@@ -153,6 +153,9 @@ pub fn unready(role: RoleKind, l1: &L1Watch, status: &Value) -> Vec<String> {
     if role == RoleKind::LightClient && status["shows_settled"] == false {
         why.push(format!("it does not have the state after batch {}, the last that L1 settled", vault["seq"].as_u64().unwrap_or(0).saturating_sub(1)));
     }
+    if role == RoleKind::LightClient && status["notes_whole"] == false {
+        why.push("it does not have the notes of every batch yet: a wallet that asks it may miss some of its own".into());
+    }
     if vault["solvent"] == false {
         why.push(format!("the vault holds {} lamports and owes {}", vault["held_lamports"], vault["owed_lamports"]));
     }
@@ -206,7 +209,6 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("batches_unsettled", false, "Batches sequenced and not settled on L1", "/unsettled"),
     ("batch_standing_milliseconds", false, "How long the first unsettled batch has waited since one settled; absent when there is none", "/standing/for_ms"),
     ("batch_stuck", false, "1 when a locked batch cannot be proved, and nothing goes on", "/standing/stuck"),
-    ("state_bytes", false, "Size of the state after the last batch, which goes to every member in hex in one message with the batch", "/state_bytes"),
     ("batches_unprovable_total", true, "Drafts that could not be proved, and were made again without what spoiled them", "/unprovable/count"),
     ("queue_entry_held_back", false, "Entry of L1's queue with which no batch can be proved; absent when there is none", "/unprovable/held_back/entry"),
     ("requests_waiting", false, "Requests that wait for the next batch", "/waiting"),
@@ -270,6 +272,9 @@ mod tests {
         assert!(unready(RoleKind::LightClient, &l1, &status(true, true, true)).is_empty(), "a light client serves those who leave");
         assert!(unready(RoleKind::LightClient, &l1, &status(true, false, true))[0].contains("batch 3"));
         assert!(unready(RoleKind::Watchtower, &l1, &status(false, true, false))[0].contains("owes"));
+        let mut late = status(true, true, true);
+        late["notes_whole"] = json!(false);
+        assert!(unready(RoleKind::LightClient, &l1, &late)[0].contains("notes"));
         let standing = |for_ms: u64, stuck: bool| {
             let mut s = good.clone();
             s["standing"] = json!({ "seq": 75, "for_ms": for_ms, "stuck": stuck, "why": "7 proofs of it were refused, the last one because: a signature" });

@@ -19,9 +19,10 @@ use panzk_zkvm::solana_squared::step::Root;
 
 use super::observer::Follower;
 use super::{
-    BlindCert, Block, Chain, Common, DeskState, Digest, Effects, HEADER_BYTES, Header, NodeEffect, PeerId, ReplayState, Strip, Value, Wal, WalRecord, WireMsg, cert_message, digest_of, json,
+    BlindCert, Block, Chain, Common, Digest, Effects, HEADER_BYTES, Header, NodeEffect, PeerId, ReplayState, Strip, Value, Wal, WalRecord, WireMsg, cert_message, digest_of, json,
     keep, lane_of_hex, send, unhex, why,
 };
+use crate::again::After;
 use crate::book::{PublicPart, assemble};
 use crate::config::{RoleConfig, load_secret_32};
 use crate::durable::forget;
@@ -34,10 +35,10 @@ use crate::wire::{
     encode_ticket_release, encode_vote,
 };
 
-/// Checkpoints in the log before the older ones are dropped from it.
-const CHECKPOINTS: u32 = 32;
-/// Votes in the log before the older ones are dropped from it: while no quorum is there, no batch is certified, and there is no checkpoint.
+/// Votes in the log before the older ones are dropped from it: while no quorum is there, nothing settles, and no floor rises.
 const BALLOTS: u32 = 512;
+/// Settled batches that are in the log before it is cut.
+const SETTLED: u64 = 32;
 
 pub(super) struct Seat {
     /// Its place in the roster, and its keys by epoch: of this one and the next, as far as they are made.
@@ -56,9 +57,6 @@ pub(super) struct Seat {
     /// Releases made and not yet in the log.
     unwritten: BTreeMap<u64, WalRecord>,
     locked: BTreeMap<u64, Locked>,
-    /// The state before each batch, of the last ones.
-    before: BTreeMap<u64, DeskState>,
-    checkpoints: u32,
     /// What shows L1 the claims of the batches it signed and has not seen published. It checked them, so it takes nobody else's.
     shows: BTreeMap<u64, Shown>,
     follows: Follower,
@@ -131,15 +129,11 @@ impl Seat {
             return Err("the key is not the member's in the roster".into());
         }
         let first_secret = cfg.member_master_seed_file.clone().ok_or("committee role requires member_master_seed_file")?;
-        let mut before = BTreeMap::from([(0, c.genesis.clone())]);
-        if let Some((_, _, _, state)) = &said.latest_checkpoint {
-            let s = DeskState::from_bytes(&c.env, state)?;
-            before.insert(s.seq, s);
-        }
-        c.advance(before.last_key_value().expect("a state").1)?;
+        let state = c.newest().clone();
+        c.advance(&state)?;
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
-            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, forgot: 0, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(), before, checkpoints: 0,
+            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, forgot: 0, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(),
             shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
@@ -158,6 +152,7 @@ impl Seat {
             seat.slots = s.secrets(index, &load_secret_32(&seat.first_secret)?)?;
         }
         let (said, slots) = (&seat.said, &mut seat.slots);
+        slots.iter_mut().take(said.committee_floor.1 as usize).for_each(Vec::clear);
         for r in said.committee_releases.values() {
             let gave = r.slot_key.as_ref().map(|k| slots::decode_slot_keys(k).ok_or("keys in the log that do not read")).transpose()?;
             if let Some(s) = gave.and_then(|k| slots.get_mut(k.first()?.0 as usize)) {
@@ -202,7 +197,8 @@ impl Seat {
 
     /// See to this member's part in the hand-overs: its keys, that the others have them, and its word when an epoch is over.
     fn keep_terms(&mut self, c: &mut Common) -> Result<Effects, String> {
-        c.advance(self.before.last_key_value().ok_or("no state")?.1)?;
+        let state = c.newest().clone();
+        c.advance(&state)?;
         let Some(t) = &c.terms else { return Ok(vec![]) };
         let mut out = vec![];
         let now = *t.last();
@@ -230,8 +226,7 @@ impl Seat {
             let to = [super::BroadcastTarget::AllCommittee, super::BroadcastTarget::AllLightClients, super::BroadcastTarget::AllWatchtowers].map(|t| super::to_all(t, m.clone()));
             std::iter::once(send(PeerId::Sequencer, m.clone())).chain(to)
         };
-        let seats = &self.before.last_key_value().ok_or("no state")?.1.seats;
-        for (epoch, m) in self.members.iter().filter(|m| *m.0 > 0 && !seats.has(*m.0, self.index)) {
+        for (epoch, m) in self.members.iter().filter(|m| *m.0 > 0 && !state.seats.has(*m.0, self.index)) {
             let r = m.register(&Handoff { epoch: *epoch, ..c.env.roster }, |b| self.key.sign(b).to_bytes());
             let registration_hex = hex::encode(encode_registration(&r));
             c.hear_keys(&registration_hex)?;
@@ -299,11 +294,12 @@ impl Seat {
 
     /// Get the published batches that did not reach this member.
     pub(super) fn tick(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
-        let mut out = self.follows.tick(c, Some(self.index));
+        let mut out = self.follows.tick(c, Some(self.index))?;
         if self.over {
             return Ok(out);
         }
         out.extend(self.keep_terms(c)?);
+        self.cut(c, wal)?;
         out.extend(self.decide(c, wal)?);
         Ok(out)
     }
@@ -316,7 +312,7 @@ impl Seat {
     /// has to go back to that block then (Lean `CertifiedGrowth.lock_keeps_what_grew`, whose `holds` are chains of these days). A block that a quorum prevoted is voted for at once.
     fn decide(&mut self, c: &Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(k) = &c.chain else { return Ok(vec![]) };
-        let Some(number) = k.voting() else { return Ok(vec![]) };
+        let Some(number) = k.voting().filter(|n| !self.is_over(*n)) else { return Ok(vec![]) };
         self.calls.retain(|x| x.number == number);
         let tip = k.tip().root();
         let since = self.tip.filter(|t| t.0 == tip).map_or(c.now_ms, |t| t.1);
@@ -420,15 +416,37 @@ impl Seat {
         Ok(out)
     }
 
-    pub(super) fn status(&self) -> Value {
+    pub(super) fn status(&self, c: &Common) -> Value {
         json!({
             "member": self.index, "keys_of_epochs": self.members.keys().collect::<Vec<_>>(), "votes": self.said.committee_votes.len(), "releases": self.said.committee_releases.len(),
-            "headers_signed": self.said.committee_header_sigs.len(), "state_seq": self.before.last_key_value().map(|b| *b.0),
+            "headers_signed": self.said.committee_header_sigs.len(), "state_seq": c.newest().seq,
         })
     }
 
     fn vote_msg(vote: &[u8]) -> WireMsg {
         WireMsg::CastVote { vote_wire_hex: hex::encode(vote) }
+    }
+
+    /// Nobody can use what this member might say now of a batch that L1 has settled, and nobody needs what it said, but for a sequencer that was away while others settled its batches: it opens them again.
+    /// Those are at most as many as it may have unsettled. Of the numbers before them this member says nothing from here on, so its log is as long as what is not settled and those (Lean
+    /// `CommitteeFloor`).
+    fn cut(&mut self, c: &Common, wal: &mut Wal) -> Result<(), String> {
+        let Some(to) = c.last_settled().and_then(|s| s.checked_sub(super::KEPT as u64)).filter(|s| *s >= self.said.committee_floor.0 + SETTLED) else { return Ok(()) };
+        let pair = |r: &crate::wal::Released| Some(slots::decode_slot_keys(r.slot_key.as_ref()?)?.first()?.0 as u32 + 1);
+        let pairs = self.said.committee_releases.range(..to).filter_map(|r| pair(r.1)).max().unwrap_or(0).max(self.said.committee_floor.1);
+        // The log has it before anything is forgotten.
+        let floor = WalRecord::CommitteeFloor { seq: to, pairs };
+        wal.append(&floor).map_err(|e| e.to_string())?;
+        self.said.apply(&floor);
+        self.unwritten = self.unwritten.split_off(&to);
+        wal.compact(&self.all_said()).map_err(|e| e.to_string())?;
+        self.ballots = 0;
+        Ok(())
+    }
+
+    /// Whether what is asked of number `seq` is over.
+    fn is_over(&self, seq: u64) -> bool {
+        seq < self.said.committee_floor.0
     }
 
     /// Votes that were cast for the batch `root` at `seq`. A member whose part in a number is over helps with these alone.
@@ -466,6 +484,9 @@ impl Seat {
         if !c.numbered(lane.seq) {
             return Err(format!("number {} is not of epoch {}", lane.seq, c.com.roster.epoch));
         }
+        if self.is_over(lane.seq) {
+            return Err(format!("L1 has settled number {}", lane.seq));
+        }
         let batch = decode_blind_batch(&unhex("a batch", batch)?).ok_or("not a batch")?;
         let root = batch.root();
         if let Some((was, vote)) = self.said.committee_votes.get(&(lane.seq, lane.round.into(), Phase::Prevote)) {
@@ -491,6 +512,9 @@ impl Seat {
     fn polka(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, cert: &str) -> Result<Effects, String> {
         let polka = decode_blind_cert(&unhex("a certificate", cert)?).ok_or("not a certificate")?;
         let b = polka.ballot;
+        if self.is_over(b.lane.seq) {
+            return Ok(vec![]);
+        }
         if let Some((was, vote)) = self.said.committee_votes.get(&(b.lane.seq, b.lane.round, Phase::Precommit)) {
             return if *was == b.batch { Ok(vec![send(from, Self::vote_msg(vote))]) } else { Err("another batch has this round's precommit".into()) };
         }
@@ -545,6 +569,14 @@ impl Seat {
             keep(&mut self.locked, seq, next);
             return Ok(true);
         }
+        if self.is_over(seq) {
+            // It gives nothing more, and checks the next batch by this one.
+            if c.chain.is_none() {
+                c.com.locks(lock, batch, &[]).map_err(why)?;
+                keep(&mut self.locked, seq, next);
+            }
+            return Ok(true);
+        }
         let mut above = vec![];
         let mut lock = lock.clone();
         if let Some(k) = &mut c.chain {
@@ -585,8 +617,8 @@ impl Seat {
     }
 
     fn header_msg(&self, seq: u64) -> Option<WireMsg> {
-        let (h, s) = self.said.committee_header_sigs.get(&seq)?;
-        Some(WireMsg::HeaderSignatureReply { member: self.index, seq, header_bytes_hex: hex::encode(h), signature_hex: hex::encode(s) })
+        let (h, s, after) = self.said.committee_header_sigs.get(&seq)?;
+        Some(WireMsg::HeaderSignatureReply { member: self.index, seq, header_bytes_hex: hex::encode(h), signature_hex: hex::encode(s), after_signature_hex: hex::encode(after) })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -594,20 +626,22 @@ impl Seat {
         if !c.numbered(seq) {
             return Err(format!("number {seq} is not of epoch {}", c.com.roster.epoch));
         }
+        if self.is_over(seq) {
+            return Err(format!("L1 has settled number {seq}"));
+        }
         let settled = decode_settled_step_batch(&unhex("a batch", settled)?).ok_or("not a proved batch")?;
         let header: [u8; HEADER_BYTES] = settled.header.to_bytes();
-        if let Some((was, _)) = self.said.committee_header_sigs.get(&seq) {
+        if let Some((was, ..)) = self.said.committee_header_sigs.get(&seq) {
             if *was != header {
                 return Err("another header has this member's signature".into());
             }
             return Ok(self.header_msg(seq).map(|m| send(from, m)).into_iter().collect());
         }
-        let Some(pre) = self.before.get(&seq) else {
-            // It was away. Whoever has the batch before has the state after it.
-            let ask = WireMsg::SampleDa { seq: seq.checked_sub(1).ok_or("a number")?, include_full_data: true };
-            return Ok(vec![send(from, ask.clone()), super::to_all(super::BroadcastTarget::AllCommittee, ask)]);
+        let Some(pre) = c.before.get(&seq).cloned() else {
+            // It was away. It makes the states up to this one by the batches that it missed.
+            c.until = c.until.max(seq);
+            return self.follows.lacks(c, from);
         };
-        let pre = pre.clone();
         if hex::encode(pre.ledger.commitment()) != pre_state.to_ascii_lowercase() || pre.ledger.inbox != inbox {
             return Err("not the state this member has before the batch".into());
         }
@@ -666,47 +700,32 @@ impl Seat {
         }
         c.env.prepare(settled.batch.claims.iter().zip(&settled.claims.proofs))?;
         c.env.with_tables(&public, |env| settled.verify(&env.world, &env.of, &made.place, made.inbox, &pre.ledger.commitment()))?;
-        let after = c.state_of(&settled.header, &unhex("a state", &how.after_hex)?)?;
-        if !after.agrees(&made.after) {
-            return Err("the records or the admitted circuits are not the batch's".into());
+        let (after, whole) = After::of(&made.after, c.manifest.whole_every);
+        if after.to_bytes() != unhex("what is signed of the state", &how.after_hex)? {
+            return Err("another state after the batch than this member's".into());
+        }
+        // Whoever asks for the state under the root that this member signs has it from here.
+        if let (Some(b), Some(states)) = (whole, &mut c.states) {
+            states.put(made.after.seq, &b)?;
         }
         c.env.keep_admissions(&settled.claims.proofs)?;
         if let Some(s) = c.shown(&settled.batch.claims, &settled.claims.proofs)? {
             super::keep(&mut self.shows, seq, s);
         }
         let signature = self.key.sign(&cert_message(&digest_of(&settled.header))).to_bytes();
-        let r = WalRecord::CommitteeHeaderSig { seq, header_bytes: header, signature };
+        let after_signature = self.key.sign(&after.message(&settled.header)).to_bytes();
+        let r = WalRecord::CommitteeHeaderSig { seq, header_bytes: header, signature, after_signature };
         wal.append(&r).map_err(|e| e.to_string())?;
         self.said.apply(&r);
-        // The state after the one header it signs at this number: no other can follow.
-        self.known(wal, after)?;
+        // The state after the one header it signs at this number: no other can follow. After a restart it makes it again, when it sees the batch certified.
+        c.before.insert(seq + 1, made.after);
         Ok(self.header_msg(seq).map(|m| send(from, m)).into_iter().collect())
     }
 
-    /// Know the state before batch `s.seq`, now and after a restart.
-    fn known(&mut self, wal: &mut Wal, s: DeskState) -> Result<(), String> {
-        if self.before.last_key_value().is_some_and(|b| *b.0 >= s.seq) {
-            return Ok(());
-        }
-        let r = WalRecord::LedgerCheckpoint { seq: s.seq, inbox: s.ledger.inbox, inbox_chain: s.inbox_chain, ledger_snapshot: s.to_bytes() };
-        wal.append(&r).map_err(|e| e.to_string())?;
-        self.said.apply(&r);
-        self.checkpoints += 1;
-        if self.checkpoints >= CHECKPOINTS {
-            wal.compact(&self.all_said()).map_err(|e| e.to_string())?;
-            self.checkpoints = 0;
-        }
-        self.before.insert(s.seq, s);
-        while self.before.len() > 4 {
-            self.before.pop_first();
-        }
-        Ok(())
-    }
-
-    /// Everything this member said, as the log has it, and one checkpoint. No vote, release or signature is ever dropped.
+    /// Everything this member said of the numbers from its floor on, as the log has it.
     fn all_said(&self) -> Vec<WalRecord> {
         let s = &self.said;
-        let mut all: Vec<WalRecord> = Vec::new();
+        let mut all = vec![WalRecord::CommitteeFloor { seq: s.committee_floor.0, pairs: s.committee_floor.1 }];
         for ((seq, round, phase), (root, vote)) in &s.committee_votes {
             // The last stand of a number is the one that counts.
             all.push(WalRecord::CommitteeBallot {
@@ -722,17 +741,11 @@ impl Seat {
             let (stand, r) = (s.committee_stands[seq].clone(), r.clone());
             all.push(WalRecord::CommitteeRelease { seq: *seq, round: r.round, batch_root: r.root, stand, release_wire: r.release, slot_key: r.slot_key });
         }
-        all.extend(s.committee_header_sigs.iter().map(|(seq, (h, sig))| WalRecord::CommitteeHeaderSig { seq: *seq, header_bytes: *h, signature: *sig }));
-        all.extend(s.latest_checkpoint.iter().map(|(seq, inbox, chain, state)| WalRecord::LedgerCheckpoint {
-            seq: *seq,
-            inbox: *inbox,
-            inbox_chain: *chain,
-            ledger_snapshot: state.clone(),
-        }));
+        all.extend(s.committee_header_sigs.iter().map(|(seq, (h, sig, after))| WalRecord::CommitteeHeaderSig { seq: *seq, header_bytes: *h, signature: *sig, after_signature: *after }));
         all
     }
 
-    fn strip(&mut self, c: &mut Common, wal: &mut Wal, msg: &WireMsg) -> Result<Effects, String> {
+    fn strip(&mut self, c: &mut Common, from: PeerId, msg: &WireMsg) -> Result<Effects, String> {
         let mut s = Strip::read(msg)?;
         if c.knows(s.header.seq) {
             return Ok(vec![]);
@@ -741,18 +754,12 @@ impl Seat {
             s.shown = Some(own);
         }
         c.check_strip(&s)?;
-        if let (false, Some(state)) = (self.before.contains_key(&(s.header.seq + 1)), &s.state) {
-            let state = c.state_of(&s.header, state)?;
-            self.known(wal, state)?;
-        }
-        c.follow(&s)?;
-        Ok(vec![])
+        self.follows.take(c, from, &s, Some(self.index)).map(|t| t.1)
     }
 
     fn sample(c: &Common, to: PeerId, seq: u64, full: bool) -> Effects {
         let Some(s) = c.shelf.as_ref().and_then(|f| f.get(seq)) else { return vec![] };
-        let has_state = matches!(to, PeerId::Committee(_) | PeerId::LightClient(_) | PeerId::Producer(_)) && full;
-        vec![send(to, if has_state { s.to_msg(None) } else { s.sample(full) })]
+        vec![send(to, if full { s.to_msg() } else { s.sample() })]
     }
 
     pub(super) fn on_msg(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
@@ -773,11 +780,11 @@ impl Seat {
             WireMsg::CertifySettledBatch { at_seq, inbox, pre_state_hex, settled_wire_hex, sequencing, .. } => {
                 self.certify(c, wal, from, at_seq, inbox, &pre_state_hex, &settled_wire_hex, &sequencing)
             }
-            WireMsg::PublishDaStrip { .. } => self.strip(c, wal, &msg),
+            WireMsg::PublishDaStrip { .. } => self.strip(c, from, &msg),
             WireMsg::SampleDa { seq, include_full_data } => Ok(Self::sample(c, from, seq, include_full_data)),
             WireMsg::FetchAdmission { floor_hex, circuit_hex } => c.admission(from, &floor_hex, &circuit_hex),
             WireMsg::AdmissionReply { statement_words, zolean_cert_hex } => {
-                let last = self.before.last_key_value().map(|b| b.1.admitted.clone()).unwrap_or_default();
+                let last = c.newest().admitted.clone();
                 let lacks = c.env.lacks(&last)?;
                 if !lacks.is_empty() {
                     c.env.admit(&lacks, statement_words, unhex("a certificate", &zolean_cert_hex)?)?;

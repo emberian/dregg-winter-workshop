@@ -38,7 +38,7 @@ impl Network {
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         let state = DeskState::genesis(&member, &made.manifest).unwrap();
         let config = crate::config::RoleConfig::load(&made.sequencer).unwrap().credentials.unwrap();
-        Network { t: Two { sequencer, member, state }, office: Office::open(&config, TODAY).unwrap(), config, _dir: dir }
+        Network { t: Two { sequencer, member, state, records: vec![] }, office: Office::open(&config, TODAY).unwrap(), config, _dir: dir }
     }
 
     fn doors(&self) -> &Doors {

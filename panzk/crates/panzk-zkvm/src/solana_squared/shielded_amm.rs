@@ -1267,15 +1267,20 @@ impl Shielded {
 
     /// Follow a leg the ledger took at `slot`: what every operator does with a leg it reads.
     pub fn follow(&self, op: &Op, routed: &[Routed], slot: u64) -> Result<Shielded, String> {
-        let mut next = self.clone();
-        next.advance(slot)?;
         let (nfs, cms): (Vec<Hash>, Vec<Hash>) = match op {
             Op::Shield { notes, .. } => (vec![], notes.iter().map(DrgPool5Note::commitment).collect()),
             Op::Swap(s) => (s.intents.iter().flat_map(|x| x.nullifiers).collect(), s.made()),
             Op::Bought(buys) => (vec![], buys.iter().map(|(b, paid)| b.note(*paid).commitment()).collect()),
             Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
         };
-        next.view.spend(&nfs, routed)?;
+        self.took(&nfs, routed, cms, slot)
+    }
+
+    /// The account after a leg at `slot` that spends `nfs`, whose histories are `routed`, and makes the notes `cms`.
+    fn took(&self, nfs: &[Hash], routed: &[Routed], cms: Vec<Hash>, slot: u64) -> Result<Shielded, String> {
+        let mut next = self.clone();
+        next.advance(slot)?;
+        next.view.spend(nfs, routed)?;
         for r in routed {
             next.archive.insert(&r.tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
         }
@@ -1306,16 +1311,12 @@ impl Shielded {
         self.made(Op::Bought(buys), &[], [0, got], slot)
     }
 
-    /// The account after a swap of `intents` cleared as `c` at `slot`, before anything is proved: the leg's commitment.
-    pub fn swapped(&self, intents: &[Intent], c: &Clearing, slot: u64) -> Result<(Root, [i64; 2]), String> {
+    /// The account after a swap of `intents` cleared as `c` at `slot`, before anything is proved, and what the leg moves.
+    pub fn swapped(&self, intents: &[Intent], c: &Clearing, slot: u64) -> Result<(Shielded, [i64; 2]), String> {
         let nfs = Self::spent_by(intents, c);
         let (routed, _) = self.history(&nfs, slot)?;
-        let mut next = self.clone();
-        next.advance(slot)?;
-        next.view.spend(&nfs, &routed)?;
-        next.view.add(self.made_by(intents, c))?;
-        next.view.close();
-        Ok((next.view.commitment(), moves(&self.key, &c.ask, c.paid, c.fee).ok_or("a swap that moves nothing")?))
+        let next = self.took(&nfs, &routed, self.made_by(intents, c), slot)?;
+        Ok((next, moves(&self.key, &c.ask, c.paid, c.fee).ok_or("a swap that moves nothing")?))
     }
 
     /// The nullifiers of a swap of `intents` cleared as `c`: of those that are filled.
@@ -2027,7 +2028,7 @@ mod tests {
         let c = clear(&key, &PoolKey { terms, asset: 7 }, &pool, &intents.iter().map(|x| x.offer).collect::<Vec<_>>(), 5_000).unwrap();
         let (after, moved) = s.swapped(&intents, &c, 10).unwrap();
         let mut st = LegStatement {
-            tx: wide(&[6; 4]), key: wide(&NOTES), nonce: 3, slot: 10, before: wide(&s.commitment()), after: wide(&after),
+            tx: wide(&[6; 4]), key: wide(&NOTES), nonce: 3, slot: 10, before: wide(&s.commitment()), after: wide(&after.commitment()),
             deltas: vec![Delta { asset: NATIVE, delta: moved[0] }, Delta { asset: 7, delta: moved[1] }],
         };
         let t = std::time::Instant::now();

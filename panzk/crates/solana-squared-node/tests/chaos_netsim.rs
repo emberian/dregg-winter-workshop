@@ -31,7 +31,8 @@ use panzk_zkvm::solana_squared::vault::{self, VaultProof};
 use panzk_zkvm::solana_squared::{Account, VkAccount, net, solana_key};
 use pqtr_sched::{PublishedTicketKey, TicketRelease};
 use serde_json::{Value, json};
-use solana_squared_node::book::{blind_fee, blind_fee_message, blind_payload, transfer_bits};
+use solana_squared_node::again::PART;
+use solana_squared_node::book::{Cleared, DeskState, Env, blind_fee, blind_fee_message, blind_payload, transfer_bits};
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, generate_cluster_configs};
 use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
 use solana_squared_node::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
@@ -329,6 +330,12 @@ struct Sim {
     failing: BTreeMap<PeerId, (u64, String)>,
     alerts: Vec<(PeerId, String)>,
     acts: Vec<(PeerId, &'static str, Result<u64, String>)>,
+    /// What the network begins with, if that is not the manifest's.
+    genesis: Option<DeskState>,
+    /// The longest message that a peer takes here. Each is measured when there is one.
+    limit: Option<usize>,
+    /// The parts of states that were sent, by whom they are for.
+    parts: BTreeMap<PeerId, Vec<u64>>,
 }
 
 fn name(by: PeerId, a: &L1Action) -> &'static str {
@@ -349,6 +356,10 @@ impl Sim {
     }
 
     fn with_purse(c: &Arc<Cluster>, seed: u64, corrupt: u32, risk: Option<RiskToml>, allowance: Option<PurseToml>) -> Self {
+        Self::from_state(c, seed, corrupt, risk, allowance, None)
+    }
+
+    fn from_state(c: &Arc<Cluster>, seed: u64, corrupt: u32, risk: Option<RiskToml>, allowance: Option<PurseToml>, genesis: Option<DeskState>) -> Self {
         let l1 = bootstrap_l1(&c.manifest, &c.so, &c.made.keys_dir).unwrap();
         for u in (0..USERS).map(user) {
             l1.deposit(100 * SOL, &solana_key(&address(&u)), None).unwrap();
@@ -389,6 +400,9 @@ impl Sim {
             failing: BTreeMap::new(),
             alerts: vec![],
             acts: vec![],
+            genesis,
+            limit: None,
+            parts: BTreeMap::new(),
         };
         let all = (0..n).map(PeerId::Committee).chain([SEQ, PeerId::Prover(0), PeerId::Prover(1), PeerId::Watchtower(0), PeerId::LightClient(0)]);
         all.for_each(|p| s.up(p));
@@ -406,7 +420,8 @@ impl Sim {
         if let PeerId::Committee(i) = p {
             cfg.member_master_seed_file = Some(self.dir.path().join(format!("committee-{i}.master.key")));
         }
-        let node = NodeCore::open(&cfg, &self.c.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
+        let genesis = self.genesis.clone();
+        let node = NodeCore::open_from(&cfg, &self.c.manifest, |env| genesis.map_or_else(|| DeskState::genesis(env, &self.c.manifest), Ok)).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
         self.nodes.insert(p, Some(node));
         // A daemon looks at L1 when it starts.
@@ -444,7 +459,13 @@ impl Sim {
         // As the daemons send it: a message that does not fit, or does not read, arrives nowhere.
         let body = serde_json::to_vec(&PeerEnvelope { from, msg }).unwrap();
         assert!(body.len() <= MAX_PEER_BODY, "a message of {from:?} to {to:?} has {} bytes, and no peer takes it", body.len());
+        if let Some(most) = self.limit {
+            assert!(body.len() <= most, "a message of {from:?} to {to:?} has {} bytes: {}", body.len(), String::from_utf8_lossy(&body[..300]));
+        }
         let msg = serde_json::from_slice::<PeerEnvelope>(&body).unwrap_or_else(|e| panic!("a message of {from:?} to {to:?} does not read: {e}")).msg;
+        if let WireMsg::StatePart { part, .. } = &msg {
+            self.parts.entry(to).or_default().push(*part);
+        }
         self.audit.see(&self.com, from, &msg);
         if self.cuts.iter().any(|c| c(from, to, &msg)) || self.rng.percent(self.faults.drop) {
             return;
@@ -1089,6 +1110,70 @@ fn an_empty_purse_does_not_stop_the_vault() {
     }
 }
 
+// --- A ledger that is longer than any message ---
+
+/// The state is longer than the 64 MiB that a peer takes in one message, and no message is longer than two of its parts: batches settle, a member that was away goes on where it left off and signs, and a
+/// light client that begins with nothing has the ledger. The member goes down while it takes the state, and is sent what it has not got and no more.
+#[test]
+fn a_state_longer_than_any_message_is_followed_and_joined() {
+    const EVERY: u64 = 4;
+    let c = cluster((4, 1), |m| m.whole_every = EVERY.try_into().unwrap());
+    let scratch = tempfile::tempdir().unwrap();
+    let env = Env::new(&c.manifest, [3; 32], None, scratch.path()).unwrap();
+    let mut genesis = DeskState::genesis(&env, &c.manifest).unwrap();
+    // It stays until the next clearing, and there is none here.
+    let passed = (0..620_000u64).map(|i| *blake3::hash(&i.to_le_bytes()).as_bytes()).collect();
+    genesis.cleared = Some(Cleared { seq: 0, sell: false, amount: 0, paid: 0, fee: 0, rate: [0; 4], filled: 0, passed, left_out: vec![] });
+    let bytes = genesis.to_bytes().len();
+    assert!(bytes > 64 << 20, "{bytes} bytes");
+    let parts = bytes.div_ceil(PART);
+
+    let mut s = Sim::from_state(&c, 11, 0, None, None, Some(genesis));
+    s.limit = Some(2 * PART + (1 << 18));
+    let (member, light) = (PeerId::Committee(3), PeerId::LightClient(0));
+    s.down(member, false);
+    s.down(light, false);
+    std::fs::remove_dir_all(s.wal(light)).unwrap();
+    let batch = |s: &mut Sim, n: usize| {
+        let seq = s.vault().seq;
+        s.until("an open batch", 60_000, |s| s.open().is_some_and(|o| o >= seq));
+        let a = s.pay(&user(n), recipient(n as u8), 1_000, 0);
+        let id = s.submit(a);
+        s.until("a batch", 60_000, |s| s.replies.contains_key(&id) && s.vault().seq > seq);
+    };
+    s.until("the deposits", 60_000, |s| s.vault().seq >= 1 && s.vault().pending_deposits.is_empty());
+    // So many that nobody has the scripts of the first ones any more.
+    let mut n = 0;
+    while s.vault().seq < 3 * EVERY + 1 {
+        batch(&mut s, n);
+        n += 1;
+    }
+
+    let came = |s: &Sim, p: PeerId| s.parts.get(&p).map_or(0, Vec::len);
+    s.up(light);
+    s.up(member);
+    s.until("some parts of the state", 60_000, |s| came(s, member) >= parts / 3);
+    s.down(member, false);
+    s.run(1_000);
+    s.up(member);
+    let at = |s: &Sim, p: PeerId| s.nodes[&p].as_ref().and_then(|n| n.view().map(|v| (v.state.seq, v.state.ledger.commitment())));
+    let there = |s: &Sim| s.sequencer().and_then(NodeCore::view).map(|v| (v.state.seq, v.state.ledger.commitment()));
+    for p in [light, member] {
+        s.until("the state", 120_000, |s| at(s, p).is_some() && at(s, p) == there(s));
+        assert!(came(&s, p) >= parts, "{} parts of {parts} for {p:?}: it was not taken whole", came(&s, p));
+        assert!(came(&s, p) <= parts + 24, "{} parts of {parts} for {p:?}", came(&s, p));
+    }
+    assert_eq!(s.wallet_check() + 1, there(&s).unwrap().0);
+
+    // Without another one's signature there is no quorum but with the member that was away.
+    s.down(PeerId::Committee(0), false);
+    let before = s.vault().seq;
+    batch(&mut s, n);
+    assert!(s.vault().seq > before);
+    s.until("the light client", 60_000, |s| at(s, light) == there(s));
+    println!("a state of {bytes} bytes in {parts} parts; {} and {} parts sent", came(&s, light), came(&s, member));
+}
+
 // --- One committee after another ---
 
 /// Epochs of three batches, then of four, on a network that loses, doubles and reorders. A member is away for the first hand-over, and its late keys make the quorum of the second; the sequencer goes down
@@ -1465,7 +1550,7 @@ fn a_member_that_missed_an_admission_asks_for_it_and_signs() {
     let usage = wide(&claim.digest(&s.inst()).unwrap());
     let proof = VaultProof::prove(&floor, &t.circuit, &t.owner, 0, total, &t.witness(&[total]).unwrap(), &usage, [8; 32]).unwrap();
     let mut w = solana_squared_node::wire::BinWriter::new();
-    solana_squared_node::wire::write_claim_proof(&mut w, &proof, &[]).unwrap();
+    solana_squared_node::wire::write_claim_proof(&mut w, &proof).unwrap();
     let pay = s.submit(MempoolAction::TreasuryPay {
         address_hex: hex::encode(t.address),
         payouts: vec![(hex::encode(recipient(0x7a)), total)],

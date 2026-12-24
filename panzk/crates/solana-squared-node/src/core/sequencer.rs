@@ -4,7 +4,8 @@
 //! One batch is with the committee at a time ([`Flight`]); those it locked wait for their proofs, their certificates and L1 behind it
 //! ([`Sequenced`]), and the next is taken in meanwhile. A bond that is fully at risk stops the promises and not the batches.
 //!
-//! A proposal is in the log before anybody sees it, with its public part. After a restart each batch that L1 has not settled is proposed
+//! A batch that L1 settled is in the log by its script ([`crate::again`]), and where the state may be had whole the log goes on from there. A proposal is in the log before anybody sees it, with its public
+//! part. After a restart each batch that L1 has not settled is proposed
 //! again as it was, the members answer as they did, and it opens to the same header. So the promise that is in the log is the one it would
 //! make.
 //!
@@ -32,8 +33,9 @@ use super::{
     RoleConfig, RpcResponse, SlotProof, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
     lane_of_hex, send, signed_by, strip_message, to_all, unhex, why,
 };
+use crate::again::{After, Parts, Script};
 use crate::markets::MarketAct;
-use crate::book::{Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
+use crate::book::{again, Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
@@ -59,8 +61,6 @@ const MOST_ASKED_MS: u64 = 60_000;
 const HEIRS_ROUNDS: u64 = 20;
 /// L1's deposits a batch takes, at most.
 const MOST_DEPOSITS: usize = 64;
-/// Checkpoints before the log is cut.
-const CHECKPOINTS: u32 = 16;
 
 /// How long a prover has for a job before another gets it. One that let a lease run out, or sent something else than a proof, is passed over for
 /// that batch for as long again.
@@ -298,6 +298,8 @@ struct Stuck {
 /// A batch that is locked and opened, on its way to L1.
 struct Sequenced {
     a: Assembled,
+    /// What the members sign of the state after it.
+    after: After,
     /// L1's opening of the ledger before it.
     opening: Vec<u8>,
     /// The state before it, as the members name it.
@@ -316,7 +318,8 @@ struct Sequenced {
     settled: Option<String>,
     /// How many proofs of it were refused, and why the last one was.
     refused: Option<(u64, String)>,
-    signatures: BTreeMap<u32, [u8; 64]>,
+    /// The members' signatures of its header, and of the state after it.
+    signatures: BTreeMap<u32, [[u8; 64]; 2]>,
     /// Since when a quorum has signed.
     reached_ms: Option<u64>,
     cert: Option<Certificate>,
@@ -359,7 +362,6 @@ pub(super) struct Sequencer {
     strips: BTreeMap<u64, WireMsg>,
     /// The last locked batches with what opened their orders under slot encryption, for light clients.
     opened: BTreeMap<u64, WireMsg>,
-    checkpoints: u32,
     /// Where there are many producers.
     turn: Option<Turn>,
     /// The batches that the log has a proposal of, until it is known whether what is on L1 of a settlement is one of theirs.
@@ -373,8 +375,6 @@ pub(super) struct Sequencer {
     /// How many drafts could not be proved since the start, and what still keeps something out of the next one.
     unprovable: u64,
     held_back: Option<HeldBack>,
-    /// Bytes of the state after the last batch, which goes whole to every member; none before the first.
-    state_bytes: usize,
     /// What a test has spoil a batch.
     #[cfg(test)]
     spoils: Option<fn(&PublicPart) -> bool>,
@@ -382,12 +382,13 @@ pub(super) struct Sequencer {
     made: Option<(Digest, Assembled)>,
     /// When L1 last settled a batch, or there was last none to settle.
     moved_ms: u64,
+    /// The number of a batch that came without its script.
+    bare: Option<u64>,
 }
 
-/// What a checkpoint has: the state, the batch before with its lock, and the last certified header for wallets.
-fn checkpoint(state: &DeskState, last: &Option<(BlindBatch, BlindCert)>, view: Option<&View>) -> Result<Vec<u8>, String> {
+/// What the log has beside a settled state: the batch before with its lock, and the last certified header for wallets.
+fn beside(last: &Option<(BlindBatch, BlindCert)>, view: Option<&View>) -> Result<Vec<u8>, String> {
     let mut w = BinWriter::new();
-    w.bytes(&state.to_bytes());
     let last = last.as_ref().map(|(b, l)| Ok::<_, String>((encode_blind_batch(b), encode_blind_cert(l)?))).transpose()?;
     w.opt(last.as_ref(), |w, (b, l)| {
         w.bytes(b);
@@ -401,23 +402,39 @@ fn checkpoint(state: &DeskState, last: &Option<(BlindBatch, BlindCert)>, view: O
     Ok(w.finish())
 }
 
-/// A checkpoint's state, the batch before with its lock, and the header, certificate and opening for wallets.
-type Restored = (DeskState, Option<(BlindBatch, BlindCert)>, Option<(super::Header, Certificate, Availability)>);
+/// The batch before with its lock, and the header, certificate and opening for wallets.
+type Beside = (Option<(BlindBatch, BlindCert)>, Option<(super::Header, Certificate, Availability)>);
 
-fn restored(c: &Common, b: &[u8]) -> Result<Restored, String> {
-    const MOST: usize = 128 << 20;
+fn read_beside(b: &[u8]) -> Option<Beside> {
+    const MOST: usize = 64 << 20;
     let mut r = BinReader::new(b);
-    let mut read = || {
-        let state = r.vec(MOST)?;
-        let last = r.opt(|r| Some((wire::decode_blind_batch(r.slice(MOST)?)?, wire::decode_blind_cert(r.slice(MOST)?)?)))?;
-        let light = r.opt(|r| {
-            let h = super::Header::from_bytes(&r.fixed()?);
-            Some((h, wire::read_op_cert(r)?, wire::decode_availability(r.slice(MOST)?)?))
-        })?;
-        r.is_empty().then_some((state, last, light))
-    };
-    let (state, last, light) = read().ok_or("a checkpoint that does not read")?;
-    Ok((DeskState::from_bytes(&c.env, &state)?, last, light))
+    let last = r.opt(|r| Some((wire::decode_blind_batch(r.slice(MOST)?)?, wire::decode_blind_cert(r.slice(MOST)?)?)))?;
+    let light = r.opt(|r| {
+        let h = super::Header::from_bytes(&r.fixed()?);
+        Some((h, wire::read_op_cert(r)?, wire::decode_availability(r.slice(MOST)?)?))
+    })?;
+    r.is_empty().then_some((last, light))
+}
+
+/// The state that the log goes on from, and what is beside it.
+fn restored(c: &mut Common, replay: &ReplayState) -> Result<(DeskState, Beside), String> {
+    let (mut state, mut by) = (c.genesis.clone(), None);
+    if let Some((seq, whole, b)) = &replay.base {
+        let states = c.states.as_mut().ok_or("no states")?;
+        states.pinned = Some(*seq);
+        let bytes = states.get(*seq, whole).ok_or_else(|| format!("the state before batch {seq}, which the log goes on from, is not on the disk as it was"))?;
+        (state, by) = (DeskState::from_bytes(&c.env, &bytes)?, Some(b));
+    }
+    for (seq, s) in replay.steps.range(state.seq..) {
+        if *seq != state.seq {
+            return Err(format!("the log lacks batch {}", state.seq));
+        }
+        let script = Script::from_bytes(&s.script).ok_or("a script in the log that does not read")?;
+        state = again(&mut c.env, &state, &script, &super::Header::from_bytes(&s.header))?;
+        by = Some(&s.beside);
+    }
+    let by = by.map(|b| read_beside(b).ok_or("the log does not read")).transpose()?;
+    Ok((state, by.unwrap_or_default()))
 }
 
 fn reply(req_id: u64, r: Result<Value, String>) -> NodeEffect {
@@ -459,15 +476,9 @@ impl Sequencer {
             let house = load_ed25519_signing_key(dir.join("house.key")).ok();
             c.env.house = house.filter(|k| c.env.markets.as_ref().is_some_and(|m| m.house == k.verifying_key().to_bytes()));
         }
-        let (mut head, mut last) = (c.genesis.clone(), None);
-        if let Some((_, _, _, b)) = &replay.latest_checkpoint {
-            let light;
-            (head, last, light) = restored(c, b)?;
-            if let Some((header, cert, availability)) = light {
-                if header.post_state == head.ledger.commitment() {
-                    c.show(View { header, cert, availability, state: head.clone() });
-                }
-            }
+        let (head, (last, light)) = restored(c, &replay)?;
+        if let Some((header, cert, availability)) = light.filter(|l| l.0.post_state == head.ledger.commitment()) {
+            c.show(View { header, cert, availability, state: head.clone() });
         }
         let mut resume = BTreeMap::new();
         for ((seq, _), (_, b)) in replay.sequencer_proposals.range((head.seq, 0)..) {
@@ -508,7 +519,6 @@ impl Sequencer {
             keys_ms: 0,
             strips: BTreeMap::new(),
             opened: BTreeMap::new(),
-            checkpoints: 0,
             turn,
             begun: Some(begun),
             purse: cfg.purse.map(Purse::full).transpose()?,
@@ -517,11 +527,11 @@ impl Sequencer {
             stuck: None,
             unprovable: 0,
             held_back: None,
-            state_bytes: 0,
             #[cfg(test)]
             spoils: None,
             made: None,
             moved_ms: 0,
+            bare: None,
         })
     }
 
@@ -581,7 +591,6 @@ impl Sequencer {
             "next_seq": next, "next_slot": self.head.ledger.slot + 1 + (next - self.head.seq), "reservation_seq": next + 1,
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
             "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
-            "state_bytes": Some(self.state_bytes).filter(|n| *n != 0),
             "unprovable": json!({ "count": self.unprovable, "held_back": self.held_back.as_ref().map(|u| json!({ "seq": u.seq, "entry": u.entry, "for_ms": c.now_ms.saturating_sub(u.since_ms), "why": u.why })) }),
             "slot_orders": c.slots.as_ref().filter(|_| self.open_round(c)).map(|s| json!({
                 "lane_hex": hex::encode(c.com.lane(self.head.seq, self.round(c)).bytes()), "anchor_hex": hex::encode(prev), "pair": pair,
@@ -1384,7 +1393,11 @@ impl Sequencer {
             let (seq, k) = (self.head.seq, c.chain.as_ref().ok_or("no chain")?);
             // The ones between are gone for it, or it began at one that is certified in place of those.
             if k.first() > seq {
-                out.extend(self.ask_state(c));
+                let t = self.turn.as_mut().expect("a turn");
+                if c.now_ms >= t.lacks_ms + c.retry_ms() {
+                    t.lacks_ms = c.now_ms;
+                    out.extend(self.ask_state(c));
+                }
                 break;
             }
             if seq >= k.locked() {
@@ -1414,10 +1427,14 @@ impl Sequencer {
         Ok(out)
     }
 
-    /// The state after the last batch that L1 settled, from the members, for a node that cannot open what is between its own and that.
-    fn ask_state(&self, c: &Common) -> Effects {
-        let settled = c.last_settled().filter(|s| *s >= self.head.seq && c.chain.as_ref().is_some_and(|k| *s + 1 >= k.first()));
-        settled.map(|seq| to_all(BroadcastTarget::AllCommittee, WireMsg::SampleDa { seq, include_full_data: true })).into_iter().collect()
+    /// Ask the members for the next batch as it was published, or for a whole state, where this node cannot open that batch and L1 has settled it.
+    fn ask_state(&mut self, c: &mut Common) -> Effects {
+        let seq = self.head.seq;
+        let Some(settled) = c.last_settled().filter(|s| *s >= seq) else { return vec![] };
+        if c.is_taking() || self.bare.take_if(|b| *b == seq).is_some() || settled - seq > 2 * c.manifest.whole_every.get() {
+            return c.take_whole(seq, None);
+        }
+        vec![to_all(BroadcastTarget::AllCommittee, WireMsg::SampleDa { seq, include_full_data: true })]
     }
 
     /// Whether this node cannot open the next batch, though it is locked: it is not on its chain, or its body or its lock is not here.
@@ -1496,17 +1513,29 @@ impl Sequencer {
         Ok(vec![])
     }
 
-    /// Go on from `state`, which the committee certified: the batches before are gone for this node.
-    fn jump(&mut self, c: &mut Common, wal: &mut Wal, state: DeskState) -> Result<Effects, String> {
+    /// Go on from `state`, which the committee certified: the batches before are gone for this node. `by`: the batch and the script that made it from the state that this node had.
+    pub(super) fn jump(&mut self, c: &mut Common, wal: &mut Wal, state: DeskState, by: Option<&Strip>) -> Result<Effects, String> {
         let mut out = vec![];
+        if state.seq <= self.head.seq {
+            return Ok(out);
+        }
         let waiting = self.unmade(&mut out);
         self.queue.extend(waiting);
-        let (seq, inbox, inbox_chain) = (state.seq, state.ledger.inbox, state.inbox_chain);
-        let ledger_snapshot = checkpoint(&state, &None, None)?;
+        let seq = state.seq;
         // What this node made and promised before is settled, or the batches after it would not be there.
         self.behind.clear();
+        match by.and_then(|s| Some((s, s.script.clone()?))) {
+            Some((s, script)) => {
+                if let Some(n) = &mut c.notes {
+                    n.put(s.header.seq, &s.records)?;
+                }
+                let step = WalRecord::LedgerStep { seq: s.header.seq, header_bytes: s.header.to_bytes(), script, beside: beside(&None, None)? };
+                wal.append(&step).map_err(|e| e.to_string())?;
+                self.recorded = self.recorded.split_off(&seq);
+            }
+            None => self.cut(c, wal, &state, beside(&None, None)?)?,
+        }
         (self.head, self.flight, self.open) = (state, None, 0);
-        self.cut(c, wal, seq, WalRecord::LedgerCheckpoint { seq, inbox, inbox_chain, ledger_snapshot })?;
         out.extend(self.follow(c, wal)?);
         Ok(out)
     }
@@ -1729,6 +1758,11 @@ impl Sequencer {
                 }
             }
         }
+        let (after, whole) = After::of(&a.after, c.manifest.whole_every);
+        // The log goes on from this state once the batch is settled.
+        if let (Some(b), Some(states)) = (whole, &mut c.states) {
+            states.put(a.after.seq, &b)?;
+        }
         let how = Sequencing {
             batch_wire_hex: hex::encode(encode_blind_batch(&f.p.blind)),
             lock_cert_hex: hex::encode(encode_blind_cert(&lock)?),
@@ -1739,14 +1773,12 @@ impl Sequencer {
                 .collect::<Result<_, String>>()?,
             slot_part_hex: by.slot_part_hex,
             releases: by.releases.iter().map(|r| encode_ticket_release(r).map(hex::encode)).collect::<Result<_, _>>()?,
-            after_hex: hex::encode(a.after.to_bytes()),
+            after_hex: hex::encode(after.to_bytes()),
         };
-        self.state_bytes = how.after_hex.len() / 2;
-        let notes = &a.after.leaves;
         let mut proofs = vec![];
-        for (i, p) in a.proofs.iter().enumerate() {
+        for p in &a.proofs {
             let mut w = BinWriter::new();
-            wire::write_claim_proof(&mut w, p, &notes[..a.notes_at.get(&i).copied().unwrap_or(0)])?;
+            wire::write_claim_proof(&mut w, p)?;
             proofs.push(hex::encode(w.finish()));
         }
         let id = |what: &[u8]| {
@@ -1761,7 +1793,8 @@ impl Sequencer {
             at_epoch: a.place.epoch,
             at_inbox_chain_hex: hex::encode(a.place.inbox_chain),
             at_tip_hex: hex::encode(a.place.tip.to_bytes()),
-            pre_ledger_snapshot_hex: hex::encode(self.head.ledger.to_snapshot_bytes()),
+            inbox: a.inbox,
+            pre_state_hex: hex::encode(self.head.ledger.commitment()),
             tape_wire_hex: hex::encode(wire::encode_proving_tape(&a.tape)),
             claim_proofs_wire_hex: proofs,
             deposits_wire: a.deposits.iter().map(|d| (hex::encode(d.to_bytes()), d.amount)).collect(),
@@ -1784,6 +1817,7 @@ impl Sequencer {
         }
         self.behind.insert(seq, Sequenced {
             a,
+            after,
             opening,
             pre_state,
             release,
@@ -1920,14 +1954,14 @@ impl Sequencer {
         Ok(missing.map(|i| send(PeerId::Committee(i), msg.clone())).collect())
     }
 
-    fn on_signature(&mut self, c: &mut Common, from: PeerId, member: u32, seq: u64, signature: &str) -> Result<Effects, String> {
+    fn on_signature(&mut self, c: &mut Common, from: PeerId, member: u32, seq: u64, signatures: [&str; 2]) -> Result<Effects, String> {
         let Some(q) = self.behind.get_mut(&seq).filter(|q| q.cert.is_none()) else { return Ok(vec![]) };
-        let s = decode_hex_exact("a signature", signature)?;
+        let [s, after] = [decode_hex_exact("a signature", signatures[0])?, decode_hex_exact("a signature", signatures[1])?];
         let key = c.roster.get(member as usize).ok_or("no such member")?;
-        if from != PeerId::Committee(member) || !signed_by(key, &cert_message(&digest_of(&q.a.header)), &s) {
-            return Err("not the member's signature of this header".into());
+        if from != PeerId::Committee(member) || !signed_by(key, &cert_message(&digest_of(&q.a.header)), &s) || !signed_by(key, &q.after.message(&q.a.header), &after) {
+            return Err("not the member's signatures of this header and the state after it".into());
         }
-        q.signatures.insert(member, s);
+        q.signatures.insert(member, [s, after]);
         self.signed(c, seq)
     }
 
@@ -1944,7 +1978,7 @@ impl Sequencer {
             return Ok(vec![]);
         }
         let most = if c.com.weights.is_some() { usize::MAX } else { quorum };
-        let cert = Certificate { members: c.roster.clone(), signatures: q.signatures.iter().take(most).map(|(i, s)| (*i, *s)).collect() };
+        let [cert, after_cert] = [0, 1].map(|n| Certificate { members: c.roster.clone(), signatures: q.signatures.iter().take(most).map(|(i, s)| (*i, s[n])).collect() });
         // Publish it.
         let operator_sig = self.key.sign(&strip_message(&q.a.header, &q.a.data, &q.a.availability)).to_bytes();
         let strip = Strip {
@@ -1953,10 +1987,13 @@ impl Sequencer {
             data: q.a.data.clone(),
             availability: q.a.availability.clone(),
             operator_sig,
-            state: Some(q.a.after.to_bytes()),
+            after: q.after,
+            after_cert,
+            records: q.a.after.records.clone(),
+            script: Some(q.a.script.to_bytes()),
             shown: c.shown(&q.a.tape.claims, &q.a.proofs)?,
         };
-        let msg = strip.to_msg(Some(&q.a.after));
+        let msg = strip.to_msg();
         let mut out: Effects = [BroadcastTarget::AllProducers, BroadcastTarget::AllCommittee, BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers, BroadcastTarget::AllProvers]
             .into_iter()
             .filter(|t| *t != BroadcastTarget::AllProducers || self.turn.is_some())
@@ -1970,6 +2007,9 @@ impl Sequencer {
     fn on_cert(&mut self, c: &mut Common, seq: u64, cert: Certificate, msg: WireMsg) -> Result<Effects, String> {
         let Some(q) = self.behind.get_mut(&seq).filter(|q| q.cert.is_none()) else { return Ok(vec![]) };
         q.cert = Some(cert.clone());
+        if let Some(n) = &mut c.notes {
+            n.put(seq, &q.a.after.records)?;
+        }
         c.show(View { header: q.a.header, cert, availability: q.a.availability.clone(), state: q.a.after.clone() });
         let mut out = vec![];
         for w in std::mem::take(&mut q.waiting) {
@@ -1992,7 +2032,7 @@ impl Sequencer {
         let mut out = vec![];
         let late = self.behind.iter().find(|(_, q)| q.cert.is_none()).filter(|(_, q)| q.settled.is_some() && c.now_ms.saturating_sub(q.sent_ms) >= c.retry_ms());
         if let Some((seq, q)) = late.map(|(s, q)| (*s, q.release.clone())) {
-            // What a member that was away lacks: the batch before with its state, and this one's lock.
+            // What a member that was away lacks: the batch before, and this one's lock. It asks for those before by itself.
             let before = seq.checked_sub(1).and_then(|s| self.strips.get(&s)).cloned();
             let missing: Vec<u32> = (0..c.roster.len() as u32).filter(|i| !self.behind[&seq].signatures.contains_key(i)).collect();
             for i in missing {
@@ -2066,28 +2106,32 @@ impl Sequencer {
             let after = &q.a.after;
             // The batch after the settled one names this one, so its lock is kept with the state. Where there are many producers the chain has it.
             let last = if self.turn.is_some() { None } else { Some(q.how.locked()?) };
-            let state = checkpoint(after, &last, light)?;
-            let (inbox, inbox_chain, var) = (after.ledger.inbox, after.inbox_chain, q.var);
+            let (by, var) = (beside(&last, light)?, q.var);
             wal.append(&WalRecord::SequencerSettled { seq, post_state: q.a.header.post_state, released_var: var }).map_err(|e| e.to_string())?;
-            wal.append(&WalRecord::LedgerCheckpoint { seq: seq + 1, inbox, inbox_chain, ledger_snapshot: state.clone() }).map_err(|e| e.to_string())?;
+            let step = WalRecord::LedgerStep { seq, header_bytes: q.a.header.to_bytes(), script: q.a.script.to_bytes(), beside: by.clone() };
+            wal.append(&step).map_err(|e| e.to_string())?;
+            let whole = q.after.whole.map(|_| after.clone());
             self.behind.pop_first();
             self.moved_ms = c.now_ms;
             self.open = self.open.saturating_sub(u128::from(var));
             if let Some(d) = &mut self.desk {
                 d.settled(var);
             }
-            self.checkpoints += 1;
-            if self.checkpoints >= CHECKPOINTS {
-                self.cut(c, wal, seq + 1, WalRecord::LedgerCheckpoint { seq: seq + 1, inbox, inbox_chain, ledger_snapshot: state })?;
+            if let Some(after) = whole {
+                self.cut(c, wal, &after, by)?;
             }
         }
         Ok(vec![])
     }
 
-    /// Begin the log at the checkpoint `at`: the state before batch `from`, and all that was proposed and promised from there on. This
-    /// sequencer never goes behind its checkpoint, so it signs nothing at an earlier number again.
-    fn cut(&mut self, c: &Common, wal: &mut Wal, from: u64, at: WalRecord) -> Result<(), String> {
-        let mut kept = vec![at];
+    /// Begin the log at the settled `state`, with `beside` it, and all that was proposed and promised from there on. This sequencer never goes behind it, so it signs nothing at an earlier number again.
+    fn cut(&mut self, c: &mut Common, wal: &mut Wal, state: &DeskState, beside: Vec<u8>) -> Result<(), String> {
+        let (from, bytes) = (state.seq, state.to_bytes());
+        let states = c.states.as_mut().ok_or("no states")?;
+        states.put(from, &bytes)?;
+        // Until the log has begun again it goes on from the one before, which stays as long.
+        let whole = Parts::of(&bytes).whole();
+        let mut kept = vec![WalRecord::LedgerBase { seq: from, whole, beside }];
         for (seq, r) in self.recorded.range(from..) {
             kept.push(WalRecord::SequencerPreconf {
                 instance: r.preconf.instance,
@@ -2102,8 +2146,8 @@ impl Sequencer {
         // Every proposal since is one of the batches behind, the one in flight, or still to be made again. Where there are many producers they are in the chain.
         if self.turn.is_some() {
             wal.compact(&kept).map_err(|e| e.to_string())?;
+            states.pinned = Some(from);
             self.recorded = self.recorded.split_off(&from);
-            self.checkpoints = 0;
             return Ok(());
         }
         for q in self.behind.range(from..).map(|b| b.1) {
@@ -2116,8 +2160,10 @@ impl Sequencer {
             kept.push(Self::record(c, p)?);
         }
         wal.compact(&kept).map_err(|e| e.to_string())?;
+        if let Some(states) = &mut c.states {
+            states.pinned = Some(from);
+        }
         self.recorded = self.recorded.split_off(&from);
-        self.checkpoints = 0;
         Ok(())
     }
 
@@ -2135,7 +2181,7 @@ impl Sequencer {
                 self.on_release(c, wal, from, seq, slots::Given { member, release: bytes("a release", release_wire_hex)?, slot_keys: bytes("keys", slot_key_hex)?, signature })
             }
             WireMsg::TicketKeyReply { member, key_wire_hex } => self.on_key(c, wal, from, member, &key_wire_hex),
-            WireMsg::HeaderSignatureReply { member, seq, signature_hex, .. } => self.on_signature(c, from, member, seq, &signature_hex),
+            WireMsg::HeaderSignatureReply { member, seq, signature_hex, after_signature_hex, .. } => self.on_signature(c, from, member, seq, [&signature_hex, &after_signature_hex]),
             WireMsg::PollProverJob { prover_id } if from == PeerId::Prover(prover_id) => Ok(self.assign(c, from, prover_id)),
             WireMsg::SubmitProverOutput { output } => match from {
                 PeerId::Prover(by) => self.on_output(c, by, output),
@@ -2158,11 +2204,23 @@ impl Sequencer {
             WireMsg::PublishDaStrip { .. } if self.turn.is_some() => {
                 let s = Strip::read(&msg)?;
                 let seq = s.header.seq;
-                // The state this node asked for, when it could not open the batches up to it.
-                if let Some(state) = s.state.as_ref().filter(|_| seq >= self.head.seq && self.behind.is_empty() && self.lost(c)) {
+                // What this node asked for, when it could not open the next batch.
+                if seq >= self.head.seq && self.behind.is_empty() && self.lost(c) && c.chain.as_ref().is_some_and(|k| seq < k.locked()) {
                     c.check_strip(&s)?;
-                    let state = c.state_of(&s.header, state)?;
-                    return if c.chain.as_ref().is_some_and(|k| seq + 1 >= k.first() && seq < k.locked()) { self.jump(c, wal, state) } else { Ok(vec![]) };
+                    let mut out = c.begin_taking(&s, None)?;
+                    if seq == self.head.seq && !c.is_taking() {
+                        if s.script.is_some() {
+                            let state = c.made_again(&self.head, &s)?;
+                            out.extend(self.jump(c, wal, state, Some(&s))?);
+                        } else {
+                            self.bare = Some(seq);
+                        }
+                        // One after another: the next is asked for when this one came.
+                        if self.lost(c) {
+                            out.extend(self.ask_state(c));
+                        }
+                    }
+                    return Ok(out);
                 }
                 if self.behind.get(&seq).is_none_or(|q| q.cert.is_some() || q.a.header != s.header) {
                     return Ok(vec![]);

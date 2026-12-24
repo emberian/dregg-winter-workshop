@@ -107,17 +107,17 @@ impl Net {
         let a = assemble(&mut self.sequencer, &self.state, &public, &[], true).unwrap();
         let b = assemble(&mut self.member, &self.state, &PublicPart::from_bytes(&public.to_bytes()).unwrap(), &[], false).unwrap();
         assert_eq!(a.header, b.header);
-        assert!(a.after.agrees(&b.after));
         let bytes = a.after.to_bytes();
+        assert_eq!(b.after.to_bytes(), bytes, "the member makes the whole state");
+        assert_eq!(crate::book::again(&mut self.member, &self.state, &a.script, &a.header).unwrap().to_bytes(), bytes);
         assert_eq!(DeskState::from_bytes(&self.member, &bytes).unwrap().to_bytes(), bytes);
         // The proofs go to the others as bytes.
         let proofs: Vec<Proof> = a
             .proofs
             .iter()
-            .enumerate()
-            .map(|(i, p)| {
+            .map(|p| {
                 let mut w = BinWriter::new();
-                write_claim_proof(&mut w, p, &a.after.leaves[..a.notes_at.get(&i).copied().unwrap_or(0)]).unwrap();
+                write_claim_proof(&mut w, p).unwrap();
                 read_claim_proof(&mut BinReader::new(&w.finish())).unwrap()
             })
             .collect();
