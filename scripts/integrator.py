@@ -2470,6 +2470,13 @@ def settled(gid, j, res):
     save()
 
 
+def says(line, guess):
+    """MiB that a slow gate which has not run is likely to take: what its row says (GATE_GB=28 in the column of variables), or the guess. Without that a
+    gate of 27 GB was stopped at 12, and again at 24, and its first verdict took a day."""
+    m = re.search(r"\bGATE_GB=(\d+)", line)
+    return int(m[1]) * 1024 if m else guess
+
+
 def for_away(gid):
     """A heavy gate that another machine can run: a proof in one process, without the GPU, without data of hbox's /tank, and without a
     program that its test starts, which is only in the target here."""
@@ -2492,7 +2499,7 @@ def away_loop(who):
 
             def own(k):
                 """GB it may have: a third more than it needed, or where that is not known 18."""
-                need = max(S["gates"][k].get("peak") or 0, S["need"].get(k, 0))
+                need = max(S["gates"][k].get("peak") or 0, S["need"].get(k, 0)) or says(S["gates"][k]["line"], 0)
                 return min(AWAY_GB, need * 4 // 3072 + 1 if need else AWAY_GB // 2)
             with LOCK:
                 q = sorted((not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") == "green", S["gates"][k].get("status") != "never-run", -own(k), k) for k in S["gates"]
@@ -2598,7 +2605,7 @@ def slow_loop(who, heavy):
             spare = 12 + (EMIT_GB if beside and EMITTING.is_set() else 0) + sum(gb for at, gb in BEGUN if time.time() - at < 300)
 
             def own(k):
-                return (max(S["gates"].get(k, {}).get("peak", 0), S["need"].get(k, 0)) or HEAVY_GUESS) // 1024 + 1
+                return (max(S["gates"].get(k, {}).get("peak", 0), S["need"].get(k, 0)) or says(S["gates"].get(k, {}).get("line", ""), HEAVY_GUESS)) // 1024 + 1
             fits = [x for x in sorted(q) if own(x[-1]) + spare <= avail]
             if time.time() < WANT["until"]:          # what gathers now is for one gate
                 fits = [x for x in fits if x[-1] == WANT["gid"]]
@@ -2633,7 +2640,7 @@ def slow_loop(who, heavy):
                 save()
                 return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf",
                                 takes=min(FORGE_SLOW_GB, S["gates"].get(gid, {}).get("peak", 0) // 1024 + 1) if FORGE else None, tree=TREES / j["tree"])
-            res = go(f"{FORGE_SLOW_GB}G") if FORGE else MEMORY.run(gid, go, HEAVY_GUESS if heavy else 2300)
+            res = go(f"{FORGE_SLOW_GB}G") if FORGE else MEMORY.run(gid, go, says(j["line"], HEAVY_GUESS if heavy else 2300))
             if FORGE and res["status"] == "oom":         # hbox has the memory
                 ends(gid, j["commit"], res)
                 shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)

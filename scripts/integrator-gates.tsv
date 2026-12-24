@@ -5,6 +5,7 @@
 # work), class (light | heavy: over 8 GB or 90 seconds), env (VAR=value ...), test args (--nocapture,
 # --ignored, --exact ...); "-" for none. A gate runs when its executable or its crate's data changed. The env
 # DSIG_VULKAN_REQUIRE_GPU=1 sends a line to hbox, which has the GPU; a test that needs one fails where there is none.
+# GATE_GB=28 says what a heavy gate takes that has not run yet: else it begins with 12 and is stopped there.
 # A test that starts a program built from Lean names it as /tank/lanes/dww-integ-loop/src/<project>/.lake/build/bin/<exe>: hbox
 # builds it with the emitters, and forge has it at the same place of its own tree.
 # Every filter has to name a test that is there: scripts/gate_census.py --filters says which do not, and without
@@ -913,7 +914,7 @@ ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::folds_fold solana_s
 ssq-fold	panzk-zkvm	test:solana_squared_e2e	-	root::a_fold_of_folds_settles	heavy	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::a_child_is_what_its_reader_knows solana_squared::step::fold::tests::the_room_holds_any_two_children	heavy	-	--nocapture
 ssq-roots	solana-squared-node	lib	-	core::roots:: till::	light	-	--nocapture
-ssq-roots	solana-squared-node	test:multi_node_e2e	-	roots::	heavy	-	--nocapture --test-threads=1
+ssq-roots	solana-squared-node	test:multi_node_e2e	-	roots::	heavy	GATE_GB=28	--nocapture --test-threads=1
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::orders::tests::owners_get_what_they_signed_for	light	-	-
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_markets_leg_closes_with_its_proof solana_squared::step::closing::tests::an_order_closes_with_the_market_that_filled_it	light	-	--nocapture
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_closed_swap_is_one_proof	heavy	-	--nocapture
