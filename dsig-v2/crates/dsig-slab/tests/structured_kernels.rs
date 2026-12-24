@@ -83,3 +83,37 @@ fn a_batch_at_one_hidden_price_follows_the_policy_and_proves() {
     assert_eq!(batch(within.0, 2, &within.2)[1..], [1, 20]);
     k.prove(&flat(&within));
 }
+
+/// A little-endian base-128 integer: the low seven bits of each byte of `x`, up to the first byte whose top bit is clear.
+fn leb128(mut x: u64) -> u64 {
+    let mut value = 0;
+    for at in (0..56).step_by(7) {
+        value |= (x & 0x7f) << at;
+        if x & 0x80 == 0 {
+            break;
+        }
+        x >>= 8;
+    }
+    value
+}
+
+/// The bytes stay hidden and the integer is public. The loop stops on what it reads; the circuit is the one of the loop
+/// driven along its eight exits, and one key serves every length.
+#[test]
+fn an_integer_of_any_length_is_read_and_proves() {
+    let k = kernel!("structured_varint8");
+    assert_eq!(k.circuit.pub_io_words().len(), 1);
+    assert_eq!(k.run(&[0xAA26_8EE5]).1, [624_485]);
+    assert_eq!(k.run(&[u64::MAX]).1, [(1 << 56) - 1]);
+    let mut rng = XofRng::from_seed([11; 32]);
+    for len in 0..8 {
+        for _ in 0..16 {
+            // the top bit of the bytes before `len`, none at `len`, and what follows is not read
+            let x = (rng.next_u64() | 0x8080_8080_8080_8080) & !(0x80 << (8 * len));
+            assert_eq!(k.run(&[x]).1, [leb128(x)], "{x:x}");
+            assert!(leb128(x) < 1 << (7 * (len + 1)));
+        }
+    }
+    k.prove(&[0xAA26_8EE5]);
+    k.prove(&[u64::MAX]);
+}

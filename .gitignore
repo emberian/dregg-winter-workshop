@@ -1013,6 +1013,8 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-slab/descriptors/structured_batch8.slrn
 /dsig-v2/crates/dsig-slab/descriptors/structured_siphash24.slbc
 /dsig-v2/crates/dsig-slab/descriptors/structured_siphash24.slrn
+/dsig-v2/crates/dsig-slab/descriptors/structured_varint8.slbc
+/dsig-v2/crates/dsig-slab/descriptors/structured_varint8.slrn
 /panzk/crates/panzk-xorand/artifacts/sha256.xorand
 /panzk/crates/panzk-passkey/artifacts/cdj_dfa.dsig.cbor
 /panzk/crates/panzk-passkey/artifacts/cdj_132.xorand.gz

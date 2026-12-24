@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Compiler.RvsdgRewrite
+import Dsig.Compiler.RvsdgLoops
 
 /-! # `Dsig.Compiler.StructuredKernels`: programs compiled through the structured stack
 
@@ -7,6 +8,10 @@ import Dsig.Compiler.RvsdgRewrite
 * `batch k`: `k` hidden orders `(quantity, limit)` filled at one hidden price when their limit allows it. Gives
   the value of the fills, whether it is within a public cap, and the fee rate of a hidden tier, read from a
   public table.
+* `varint`: a little-endian base-128 integer (LEB128) read from the bytes of a hidden word, as `LcnfCode` with a
+  loop that stops at the first byte whose top bit is clear. Its circuit is the one of the loop driven along its exits
+  (`RvsdgLoops.ofCode`): in a round that runs the power of 128 is a constant, so no product is left. It has 17 words
+  and 16 AND rows; the loop as written has 67 words, 54 AND rows and 6 products.
 
 `artifacts` are their circuits (`SLBC`) with the order in which a prover computes the words (`SLRN`);
 `crates/dsig-slab/tests/structured_kernels.rs` proves them. -/
@@ -35,6 +40,9 @@ inductive Ins where
   | add (a b : Ref)
   | xor (a b : Ref)
   | rotl (a : Ref) (r : Fin 64)
+  | and (a b : Ref)
+  | mul (a b : Ref)
+  | shr (a : Ref) (r : Fin 64)
 
 /-- The temporaries an instruction defines; the last is its result. -/
 def Ins.lets (n : Nat) : Ins → List (LcnfLetVal Word64)
@@ -43,6 +51,9 @@ def Ins.lets (n : Nat) : Ins → List (LcnfLetVal Word64)
   | .rotl a r => [.prim (WordPrim.shift .lsl r).code [a.arg n],
       .prim (WordPrim.shift .lsr (0 - r)).code [a.arg (n + 1)],
       .prim (WordPrim.bin .or).code [.bvar 1, .bvar 0]]
+  | .and a b => [.prim (WordPrim.bin .and).code [a.arg n, b.arg n]]
+  | .mul a b => [.binOp .mul (a.arg n) (b.arg n)]
+  | .shr a r => [.prim (WordPrim.shift .lsr r).code [a.arg n]]
 
 /-! ## SipHash-2-4 -/
 
@@ -116,6 +127,41 @@ def batchCap : Word64 := 1000000
 def batchCircuit (opt : RvsdgRegion Word64 → RvsdgRegion Word64 × EqSatCert Word64) : Option SlabCircuit :=
   RvsdgSlab.ofPolicy [feeRates] [] (batch 8) [batchCap] opt
 
+/-! ## A length that is data -/
+
+/-- One round on the bytes left, the value so far and the power of 128 it is at; then whether another byte follows. -/
+def varintRound : List Ins × Ref × List Ref :=
+  ([.and (.v 0) (.k 127),      -- 0
+    .mul (.t 0) (.v 2),        -- 1
+    .add (.v 1) (.t 1),        -- 2: the value
+    .shr (.v 0) 8,             -- 3: the bytes left
+    .mul (.v 2) (.k 128),      -- 4: the power
+    .and (.v 0) (.k 128)],     -- 5: another byte follows
+   .t 5, [.t 3, .t 2, .t 4])
+
+def varintBody : LcnfThetaBody Word64 :=
+  let ls := lets varintRound.1
+  ls.foldr .letValue (.yield (varintRound.2.1.arg ls.length) (varintRound.2.2.map (Ref.arg ls.length)))
+
+/-- The integer in the bytes of variable 0: seven bits of each byte, lowest first, up to the first byte whose top bit
+is clear, eight bytes at most. -/
+def varint : LcnfCode Word64 := .jpLoop [.bvar 0, .const 0#64, .const 1#64] 8 varintBody (.ret (.bvar 1))
+
+/-- Its circuit, the loop driven: the word is hidden and the integer public. -/
+def varintCircuit : Option SlabCircuit := RvsdgLoops.ofCode 64 [] [] 1 varint
+
+/-- A witness on `pub` exists exactly when `pub` is the integer of some word. -/
+theorem varintCircuit_sat_iff {c : SlabCircuit} (h : varintCircuit = some c) (pub : List Word64) :
+    (∃ w, c.Sat pub w) ↔ ∃ vars, vars.length = 1 ∧ pub = RvsdgSlab.pubOf [] vars [(evalLcnf (wordEnv []) vars [] varint).1] :=
+  RvsdgLoops.ofCode_sat_iff (limit := 64) (T := []) (pubIn := []) (n := 1) (code := varint) h pub
+
+/-- It has no more rows of any kind than the circuit of the loop as written. -/
+theorem varintCircuit_rows_le {a c : SlabCircuit} (ha : RvsdgSlab.ofCode [] [] 1 varint = some a) (h : varintCircuit = some c) :
+    c.andRows.length ≤ a.andRows.length ∧ c.mulRows.length ≤ a.mulRows.length ∧ c.shoutReads.length ≤ a.shoutReads.length :=
+  RvsdgLoops.ofCode_rows_le (limit := 64) (T := []) (pubIn := []) (n := 1) (code := varint) ha h
+
+#assert_std_axioms varintCircuit_sat_iff varintCircuit_rows_le
+
 /-! ## Artifacts -/
 
 /-- A circuit whose inputs are its first `n` words, with its run order if the checker accepts one. -/
@@ -132,7 +178,8 @@ def artifact (name : String) (n : Nat) (c? : Option SlabCircuit) : List (String 
 
 def artifacts : List (String × ByteArray) :=
   artifact "structured_siphash24" 4 (RvsdgSlab.ofCode [] [2, 3] 4 sipHash) ++
-  artifact "structured_batch8" 18 (batchCircuit (RvsdgRewrite.simplify (wordEnv [feeRates])))
+  artifact "structured_batch8" 18 (batchCircuit (RvsdgRewrite.simplify (wordEnv [feeRates]))) ++
+  artifact "structured_varint8" 1 varintCircuit
 
 -- The reference vector: key `00 … 0f`, message `00 … 0e`.
 #guard (evalLcnf (wordEnv []) [0x0706050403020100, 0x0f0e0d0c0b0a0908, 0x0706050403020100, 0x0f0e0d0c0b0a0908] [] sipHash).1 ==
@@ -141,5 +188,14 @@ def artifacts : List (String × ByteArray) :=
 /-- AND rows, multiplications, reads. -/
 def size (c? : Option SlabCircuit) : Option (Nat × Nat × Nat) :=
   c?.map fun c => (c.andRows.length, c.mulRows.length, c.shoutReads.length)
+
+-- 0xE5 0x8E 0x26 is 624485, and what follows the last byte is not read; eight bytes give 56 bits
+#guard (evalLcnf (wordEnv []) [0xAA268EE5#64] [] varint).1 == 624485#64
+#guard (evalLcnf (wordEnv []) [BitVec.allOnes 64] [] varint).1 == BitVec.ofNat 64 (2 ^ 56 - 1)
+#guard (artifact "structured_varint8" 1 varintCircuit).length = 2
+-- the loop as written, and driven
+#guard size (RvsdgSlab.ofCode [] [] 1 varint) = some (54, 6, 0)
+#guard size varintCircuit = some (16, 0, 0)
+#guard ((RvsdgSlab.ofCode [] [] 1 varint).map (·.numWords), varintCircuit.map (·.numWords)) = (some 67, some 17)
 
 end Dsig.Compiler.StructuredKernels

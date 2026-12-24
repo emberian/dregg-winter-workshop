@@ -6,7 +6,7 @@ import Dsig.Compiler.RvsdgSlab
 
 `RvsdgSlab.ofRegion` and `ofCode` with `Loop.compileBest` in place of `Slab.compileOpt`. A tail-controlled loop at the end of a region
 is one the driver takes (`WordRvsdg.roundW`); any other region compiles as before. The circuits say the same of the source
-region (`ofRegion_sat_iff`, `ofCode_sat_iff`) and never have more rows of any kind (`ofRegion_rows_le`). -/
+region (`ofRegion_sat_iff`, `ofCode_sat_iff`) and never have more rows of any kind (`ofRegion_rows_le`, `ofCode_rows_le`). -/
 
 namespace Dsig.Compiler.RvsdgLoops
 
@@ -52,6 +52,14 @@ theorem ofCode_sat_iff {limit : Nat} {T : List (List Word64)} {pubIn : List Nat}
   subst hl
   rw [evalLcnf_eq_evalRvsdg (wordEnv T) code vars [] 0 h.1]
 
-#assert_std_axioms ofRegion_sat_iff ofRegion_rows_le ofCode_sat_iff
+theorem ofCode_rows_le {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {n : Nat} {code : LcnfCode Word64}
+    {a c : SlabCircuit} (ha : RvsdgSlab.ofCode T pubIn n code = some a) (h : ofCode limit T pubIn n code = some c) :
+    c.andRows.length ≤ a.andRows.length ∧ c.mulRows.length ≤ a.mulRows.length ∧ c.shoutReads.length ≤ a.shoutReads.length := by
+  unfold RvsdgSlab.ofCode at ha
+  unfold ofCode at h
+  rw [Option.ite_none_right_eq_some] at ha h
+  exact ofRegion_rows_le ha.2 h.2
+
+#assert_std_axioms ofRegion_sat_iff ofRegion_rows_le ofCode_sat_iff ofCode_rows_le
 
 end Dsig.Compiler.RvsdgLoops
