@@ -98,3 +98,16 @@ The **invoice** is 130 bytes: `SSQINV01`, the scope (32), lamports (8, little-en
 ## For a solver
 
 Before you fill, look on your own Ethereum node that the escrow is funded for this id and that the block is final. The vault program knows nothing of the escrow and will take your deposit for an order that nobody funded.
+
+## What the proofs about Ethereum say
+
+Besides the escrow, `dreggference/lean` proves what a receiver learns from proofs about Ethereum itself: a light client of the beacon chain, and blocks, transactions and state tries of the EVM. Each such theorem ends in "this happened, or two of these byte strings have one hash", where the list is written out from the objects in the statement. It never ends in "or some collision exists": two inputs with one Keccak-256 or SHA-256 digest exist by counting, so such an ending would say nothing. Whoever holds the objects can compute the list and check that no two of its members collide.
+
+* **The light client** (`Finality/EthereumChain`). Under the light client's assumptions (`Beacon`, `Honest`, a trusted checkpoint), the store a receipt reaches holds a finalized header of the canonical chain, at its slot, with its execution state root (`receipt_final`). Two receipts from one checkpoint at one slot agree on both (`finalized_binds`). The list is `receiptSeen`: the SSZ blocks of the bootstrap, of each update's headers and branches, of the committee that signed it, and of what the chain's own branches open.
+* **One transaction between two state roots** (`Evm/TxPlainCircuit.plain_root`, `TxSigCircuit.plain_root_signed`, `TxCallCircuit.call_root`, `Weth9Tx.tx_root`). On every Jaune state held by a trie with the published root before, `Transaction.run` succeeds with the published gas, and a trie with the published root after holds the state after it. The list holds the nodes of the paths the witness opens and of the trie before, the touched addresses and slots, and the state's addresses and codes (`plainSeen`, `callSeen`, `txSeen`).
+* **A chain of transactions in the recursive cycle** (`TxCycle.receipt`, `TxPlainCycle.plain_transfers`). Jaune's fold of the named operations ends at a state held at the receipt's root. If it does not, there is a clash at one step: in that step's list, on the prefix the fold had reached (`ChainClash`).
+* **A whole block** (`BlockTrie.block_root`, `BlockState.block_state`, `BlockFlat.block_flat`). Jaune's `Block.runBody` succeeds, and a trie with the circuit's public root after holds the state after it. The list holds the openings' and trie's nodes and the touched keys (`blockSeen`), and every operation's statement adds the codes that its proof compares with code hashes, on the prefix where it runs (`Stmts.seenAlong`).
+
+Building `Dreggference.Evm.NamedCollisions` refuses any theorem of these modules that states or assumes an unnamed collision, in its statement or in one of its premises.
+
+Where a circuit's witness supplies the openings, the theorem says that some openings under the public root exist, and makes its claim about those (`∃ z, PlainOk pubIo new z ∧ …`). The stronger form computes the openings from the witness itself; it is not built.
