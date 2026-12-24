@@ -42,6 +42,19 @@ which form is taken.
 * **A block whose parent is not locked carries no orders and no actions.** The lock is what opens a batch's orders, so the state after an
   unlocked batch is not known to whoever builds on it. Blocks made ahead of a lock keep the chain's length and density and promise nothing.
 
+The node does this (`solana-squared-node`, `core/{producers,committee,sequencer}.rs`; a round of votes is the slot of the block voted on, so
+rounds do not run out). Run with the vault's program in LiteSVM, five stakers of 400, 250, 200, 100 and 50
+(`samasika_consensus::the_chain_grows_for_an_epoch_without_a_quorum`): the staker of 400 was away for two epochs, 2,064,871 slots of which the
+test ran about 2,100 and jumped over the rest. 39 blocks grew, nothing was certified or settled, nobody lost anything, and a block with
+orders put on the tip was taken by no node. After the return one lock covered all 39 blocks at 0.7 s, the statements of all were certified at
+0.75 s, and all were on L1 at 11.6 s, each by a certificate and a settlement of its own; over four runs the lock came after 0.7 to 4.7 s and
+the last block was on L1 after 11.6 to 16.6 s. Two halves of the network that grew apart while the quorum was away end on the chain that the
+lock takes (`a_fork_without_a_quorum_ends_with_the_lock`).
+
+Not run: an outage at the real rate, where an epoch is some 15,000 blocks and L1 takes each with two transactions. Not built: a way on for
+the votes when a third of the table's stake never returns. L1 then measures the next statement by a later table (above); the votes are still
+measured by the table of the last lock, and nothing locks again.
+
 Safety rests on the one signature a number, not on the votes. The votes are what lets honest stakers put that one signature on the same block.
 They cannot be traded for a signature a round: a staker that signs block X of a number in one round and block Y of it in the next, as a rule
 without locks would let it, helps both to a quorum and is convicted of nothing.
