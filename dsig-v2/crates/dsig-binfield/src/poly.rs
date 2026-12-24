@@ -1002,10 +1002,29 @@ unsafe fn add_bit_sums_gfni(mat: &GfniWordMat, planes: &[u64], limbs: usize, raw
     }
 }
 
+/// `sums[t] += map(planes[t])` for `map` of `weights`, which is used for these planes alone: a table of the sums of each four
+/// weights. The tables of [`WordBitMap`], of each eight, are 2,048 elements for 512 reads of them here, and these 256 for 1,024.
+fn add_bit_sums_once<E: ChallengeField>(sums: &mut [E; 64], weights: &[E; 64], planes: &[u64; 64]) {
+    for (at, four) in weights.as_chunks::<4>().0.iter().enumerate() {
+        let mut table = [E::ZERO; 16];
+        for i in 1..16usize {
+            table[i] = table[i & (i - 1)] ^ four[i.trailing_zeros() as usize];
+        }
+        for (s, plane) in sums.iter_mut().zip(planes) {
+            *s ^= table[(plane >> (4 * at)) as usize & 15];
+        }
+    }
+}
+
 /// `sums[t] = sum_k value(k) bit_t(word(k))` over `k < n`: the entries in groups of 64, a group's
-/// values as one [`WordBitMap`], its words transposed once. `values(at, out)` writes the values of
+/// values as one [`WordBitMap`] where that is a matrix (GFNI) and else by [`add_bit_sums_once`], its words transposed once. `values(at, out)` writes the values of
 /// the entries from `at` on.
 pub fn bit_column_sums<E: ChallengeField>(n: usize, values: impl Fn(usize, &mut [E]), word: impl Fn(usize) -> u64) -> [E; 64] {
+    #[cfg(target_arch = "x86_64")]
+    let matrices = crate::clmul::has_avx512_gfni_vbmi() || crate::clmul::has_avx2_gfni();
+    #[cfg(not(target_arch = "x86_64"))]
+    let matrices = false;
+    let mut once = [E::ZERO; 64];
     let mut sums = BitSums::new(64);
     let mut map: Option<WordBitMap<E>> = None;
     let mut at = 0;
@@ -1017,15 +1036,19 @@ pub fn bit_column_sums<E: ChallengeField>(n: usize, values: impl Fn(usize, &mut 
             let mut weights = [E::ZERO; 64];
             values(at, &mut weights[..len]);
             transpose64(&mut planes);
-            match &mut map {
-                Some(map) => map.set(&weights),
-                None => map = Some(WordBitMap::new(&weights)),
+            if matrices {
+                match &mut map {
+                    Some(map) => map.set(&weights),
+                    None => map = Some(WordBitMap::new(&weights)),
+                }
+                sums.add(map.as_ref().expect("a map"), &planes);
+            } else {
+                add_bit_sums_once(&mut once, &weights, &planes);
             }
-            sums.add(map.as_ref().expect("a map"), &planes);
         }
         at += len;
     }
-    sums.take().try_into().expect("64 sums")
+    if matrices { sums.take().try_into().expect("64 sums") } else { once }
 }
 
 /// Fold variable 0 of a `GF2_64` table into `E` at `r`.
@@ -1470,6 +1493,15 @@ mod tests {
                         y.take();
                     }
                                         assert!(bit_column_sums(n, |at, out: &mut [E]| out.copy_from_slice(&values[at..at + out.len()]), |k| words[k]) == want, "n {n} mask {mask:x}");
+                    let mut once = [E::ZERO; 64];
+                    for (ws, vs) in words.chunks(64).zip(values.chunks(64)) {
+                        let (mut planes, mut weights) = ([0u64; 64], [E::ZERO; 64]);
+                        planes[..ws.len()].copy_from_slice(ws);
+                        weights[..vs.len()].copy_from_slice(vs);
+                        transpose64(&mut planes);
+                        add_bit_sums_once(&mut once, &weights, &planes);
+                    }
+                    assert!(once == want, "by fours: n {n} mask {mask:x}");
                 }
             }
         }
