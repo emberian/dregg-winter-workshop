@@ -189,18 +189,20 @@ Who discharges the hypotheses: `sound` is the batch proof system's soundness wit
 key entering as one value (the verifier of `dsig_slab::slab_circuit::verify_slab_circuit_batch`);
 `hlen`, `hval` and `hcheck` are the receiver's computation and check; `hR` the node's prover for
 `keccak-f1600`. -/
-theorem block_members {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type} {Bad : Prop}
+theorem block_members {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type}
+    {Bad : List (SlabKey.Key × List (BitVec 64)) → Proof → Prop}
     {wiring : SlabKey.Key → Pt → Val} {points : List (List (BitVec 64)) → Proof → List Pt}
     {check : List (List (BitVec 64)) → Proof → List Val → Prop}
     (sound : ∀ (items : List (SlabKey.Key × List (BitVec 64))) π,
       check (items.map (·.2)) π
         (List.zipWith (fun it x => wiring it.1 x) items (points (items.map (·.2)) π)) →
-      Bad ∨ ∀ it ∈ items, it.1.proves R it.2)
+      Bad items π ∨ ∀ it ∈ items, it.1.proves R it.2)
     {cls : Members} {π : Proof} {vs : List Val}
     (hlen : (points (cls.map (·.2)) π).length = cls.length)
     (hval : List.zipWith (fun cl x => SlabKey.expand (blockCanon R hR) wiring cl.1 x) cls
       (points (cls.map (·.2)) π) = vs.map some)
-    (hcheck : check (cls.map (·.2)) π vs) : Bad ∨ Proved cls := by
+    (hcheck : check (cls.map (·.2)) π vs) :
+    (∃ items, SlabKey.KeysOf (blockCanon R hR) items cls ∧ Bad items π) ∨ Proved cls := by
   refine (SlabKey.planned_block sound (SlabKey.expand_spec (blockCanon R hR) wiring) hlen hval
     hcheck).imp (fun b => b) fun h => ⟨?_, ?_⟩
   · rintro c pub ⟨cl, hcl, ht, r, hr, rfl⟩
@@ -258,34 +260,38 @@ lanes.** For the receiver's checks of `block_members`: every call tree each of w
 lane of a member (a path frame) or whose executed basic blocks are lanes of members is
 `KeyTree.Accepted`. Who discharges `TreeIn`: the receiver's own reading of where each frame's
 public words sit among the members (member index and lane index per frame or per stage). -/
-theorem block_trees {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type} {Bad : Prop}
+theorem block_trees {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type}
+    {Bad : List (SlabKey.Key × List (BitVec 64)) → Proof → Prop}
     {wiring : SlabKey.Key → Pt → Val} {points : List (List (BitVec 64)) → Proof → List Pt}
     {check : List (List (BitVec 64)) → Proof → List Val → Prop}
     (sound : ∀ (items : List (SlabKey.Key × List (BitVec 64))) π,
       check (items.map (·.2)) π
         (List.zipWith (fun it x => wiring it.1 x) items (points (items.map (·.2)) π)) →
-      Bad ∨ ∀ it ∈ items, it.1.proves R it.2)
+      Bad items π ∨ ∀ it ∈ items, it.1.proves R it.2)
     {cls : Members} {π : Proof} {vs : List Val}
     (hlen : (points (cls.map (·.2)) π).length = cls.length)
     (hval : List.zipWith (fun cl x => SlabKey.expand (blockCanon R hR) wiring cl.1 x) cls
       (points (cls.map (·.2)) π) = vs.map some)
-    (hcheck : check (cls.map (·.2)) π vs) : Bad ∨ ∀ T : KeyTree, TreeIn cls T → T.Accepted :=
+    (hcheck : check (cls.map (·.2)) π vs) :
+    (∃ items, SlabKey.KeysOf (blockCanon R hR) items cls ∧ Bad items π) ∨ ∀ T : KeyTree, TreeIn cls T → T.Accepted :=
   (block_members hR sound hlen hval hcheck).imp (fun b => b) fun hp T hT => tree_accepted hp T hT
 
 /-- **And every such call tree's statements are sound for Jaune's run** (`CallTree.Sound`: each
 frame's statement, where it applies, agrees with `Frame.run`). -/
-theorem block_trees_sound {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type} {Bad : Prop}
+theorem block_trees_sound {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : Type}
+    {Bad : List (SlabKey.Key × List (BitVec 64)) → Proof → Prop}
     {wiring : SlabKey.Key → Pt → Val} {points : List (List (BitVec 64)) → Proof → List Pt}
     {check : List (List (BitVec 64)) → Proof → List Val → Prop}
     (sound : ∀ (items : List (SlabKey.Key × List (BitVec 64))) π,
       check (items.map (·.2)) π
         (List.zipWith (fun it x => wiring it.1 x) items (points (items.map (·.2)) π)) →
-      Bad ∨ ∀ it ∈ items, it.1.proves R it.2)
+      Bad items π ∨ ∀ it ∈ items, it.1.proves R it.2)
     {cls : Members} {π : Proof} {vs : List Val}
     (hlen : (points (cls.map (·.2)) π).length = cls.length)
     (hval : List.zipWith (fun cl x => SlabKey.expand (blockCanon R hR) wiring cl.1 x) cls
       (points (cls.map (·.2)) π) = vs.map some)
-    (hcheck : check (cls.map (·.2)) π vs) : Bad ∨ ∀ T : KeyTree, TreeIn cls T → T.toCall.Sound :=
+    (hcheck : check (cls.map (·.2)) π vs) :
+    (∃ items, SlabKey.KeysOf (blockCanon R hR) items cls ∧ Bad items π) ∨ ∀ T : KeyTree, TreeIn cls T → T.toCall.Sound :=
   (block_trees hR sound hlen hval hcheck).imp (fun b => b) fun h T hT => KeyTree.sound T (h T hT)
 
 #assert_std_axioms laneKey_proves

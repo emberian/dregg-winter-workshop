@@ -690,20 +690,25 @@ theorem committed_accepts {R : Rels} {Code : Type} [DecidableEq Code] {C : Canon
 
 /-- **What a node establishes of a child whose key is named by its code.** The claim carries the
 code `c`; the node computes the key's wiring value at the proof's point from the code and runs
-the rest of the verification with it. Who discharges the hypotheses: `sound` as in
+the rest of the verification with it. `Bad k pub π` is the proof system's failure event at a key,
+public words and a proof: the conclusion has it at the key of `c` and the proof shown, never as one
+proposition for every proof (which a succinct verifier, accepting false proofs that exist, makes
+true). Who discharges the hypotheses: `sound` as in
 `committed_child`; `hw` is the theorem of the function `weight` the node runs (`expand_spec` for
 the one that materialises the key; for a closed-form evaluator, its agreement with the wiring of
 the expanded key); `hval` and `hcheck` are the node's computation and check. -/
-theorem planned_child {R : Rels} {Code : Type} {C : Canon R Code} {Proof Pt Val : Type} {Bad : Prop}
+theorem planned_child {R : Rels} {Code : Type} {C : Canon R Code} {Proof Pt Val : Type}
+    {Bad : Key → List Word → Proof → Prop}
     {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
     {check : List Word → Proof → Val → Prop}
-    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad k pub π ∨ k.proves R pub)
     {weight : Code → Pt → Option Val}
     (hw : ∀ c x v, weight c x = some v → ∃ k, C.key c = some k ∧ wiring k x = v)
     {c : Code} {pub : List Word} {π : Proof} {v : Val}
-    (hval : weight c (point pub π) = some v) (hcheck : check pub π v) : Bad ∨ C.spec c pub := by
+    (hval : weight c (point pub π) = some v) (hcheck : check pub π v) :
+    (∃ k, C.key c = some k ∧ Bad k pub π) ∨ C.spec c pub := by
   obtain ⟨k, hk, e⟩ := hw c _ v hval
-  exact (sound k pub π (e ▸ hcheck)).imp (fun b => b) (C.sound c k hk pub)
+  exact (sound k pub π (e ▸ hcheck)).imp (fun b => ⟨k, hk, b⟩) (C.sound c k hk pub)
 
 /-- The value computed by materialising the key of the code and evaluating its wiring. -/
 def expand {R : Rels} {Code Pt Val : Type} (C : Canon R Code) (wiring : Key → Pt → Val) :
@@ -789,6 +794,27 @@ def Canon.lanes {R : Rels} {Code : Type} (C : Canon R Code) (rep : Key → Nat �
     cases h
     exact C.sound cn.1 k hk _ (hrep k cn.2 pub hp r hr)
 
+/-- `items` are the keys of the members `cls`, computed from their codes, each with its member's public
+words, in order. -/
+inductive KeysOf {R : Rels} {Code : Type} (C : Canon R Code) :
+    List (Key × List Word) → List (Code × List Word) → Prop
+  | nil : KeysOf C [] []
+  | cons {it : Key × List Word} {cl : Code × List Word} {items : List (Key × List Word)}
+      {cls : List (Code × List Word)} :
+      it.2 = cl.2 → C.key cl.1 = some it.1 → KeysOf C items cls → KeysOf C (it :: items) (cl :: cls)
+
+theorem KeysOf.exists_mem {R : Rels} {Code : Type} {C : Canon R Code} {items : List (Key × List Word)}
+    {cls : List (Code × List Word)} (h : KeysOf C items cls) :
+    ∀ cl ∈ cls, ∃ it ∈ items, it.2 = cl.2 ∧ C.key cl.1 = some it.1 := by
+  induction h with
+  | nil => intro _ hc; cases hc
+  | @cons it cl items cls h1 h2 _ ih =>
+    intro c hc
+    rcases List.mem_cons.1 hc with rfl | hc
+    · exact ⟨it, List.mem_cons_self, h1, h2⟩
+    · obtain ⟨it', hit, h'⟩ := ih c hc
+      exact ⟨it', List.mem_cons_of_mem _ hit, h'⟩
+
 /-- The keys of a list of planned members: one per member, with its wiring value at the member's
 point. -/
 theorem plan_items {R : Rels} {Code Pt Val : Type} (C : Canon R Code) (wiring : Key → Pt → Val)
@@ -797,11 +823,10 @@ theorem plan_items {R : Rels} {Code Pt Val : Type} (C : Canon R Code) (wiring : 
     ∀ (cls : List (Code × List Word)) (xs : List Pt) (vs : List Val), xs.length = cls.length →
       List.zipWith (fun cl x => weight cl.1 x) cls xs = vs.map some →
       ∃ items : List (Key × List Word), items.map (·.2) = cls.map (·.2) ∧
-        List.zipWith (fun it x => wiring it.1 x) items xs = vs ∧
-        ∀ cl ∈ cls, ∃ it ∈ items, it.2 = cl.2 ∧ C.key cl.1 = some it.1
+        List.zipWith (fun it x => wiring it.1 x) items xs = vs ∧ KeysOf C items cls
   | [], xs, vs, hl, h => by
     cases vs with
-    | nil => exact ⟨[], rfl, by simp, fun _ hc => by cases hc⟩
+    | nil => exact ⟨[], rfl, by simp, .nil⟩
     | cons v vs => simp at h
   | cl :: cls, [], _, hl, _ => by simp at hl
   | cl :: cls, x :: xs, vs, hl, h => by
@@ -811,12 +836,7 @@ theorem plan_items {R : Rels} {Code Pt Val : Type} (C : Canon R Code) (wiring : 
       simp only [List.zipWith_cons_cons, List.map_cons, List.cons.injEq] at h
       obtain ⟨k, hk, e⟩ := hw cl.1 x v h.1
       obtain ⟨items, hpub, hval, hall⟩ := plan_items C wiring weight hw cls xs vs (by simpa using hl) h.2
-      refine ⟨(k, cl.2) :: items, by simp [hpub], by simp [hval, e], ?_⟩
-      intro c hc
-      rcases List.mem_cons.1 hc with rfl | hc
-      · exact ⟨(k, c.2), List.mem_cons_self, rfl, hk⟩
-      · obtain ⟨it, hit, h1, h2⟩ := hall c hc
-        exact ⟨it, List.mem_cons_of_mem _ hit, h1, h2⟩
+      exact ⟨(k, cl.2) :: items, by simp [hpub], by simp [hval, e], .cons rfl hk hall⟩
 
 /-- **What a node establishes of a block whose members are named by their codes.** The claim is a
 list of members, each a code and its public words. The node computes each member's wiring value
@@ -826,23 +846,25 @@ and every member's specification then holds of its public words. Who discharges 
 verifier of `dsig_slab::slab_circuit::verify_slab_circuit_batch`); `hw` as in `planned_child`,
 for each member's key (a template in lanes included); `hlen`, `hval` and `hcheck` are the node's
 computation and check. -/
-theorem planned_block {R : Rels} {Code : Type} {C : Canon R Code} {Proof Pt Val : Type} {Bad : Prop}
+theorem planned_block {R : Rels} {Code : Type} {C : Canon R Code} {Proof Pt Val : Type}
+    {Bad : List (Key × List Word) → Proof → Prop}
     {wiring : Key → Pt → Val} {points : List (List Word) → Proof → List Pt}
     {check : List (List Word) → Proof → List Val → Prop}
     (sound : ∀ (items : List (Key × List Word)) π,
       check (items.map (·.2)) π
         (List.zipWith (fun it x => wiring it.1 x) items (points (items.map (·.2)) π)) →
-      Bad ∨ ∀ it ∈ items, it.1.proves R it.2)
+      Bad items π ∨ ∀ it ∈ items, it.1.proves R it.2)
     {weight : Code → Pt → Option Val}
     (hw : ∀ c x v, weight c x = some v → ∃ k, C.key c = some k ∧ wiring k x = v)
     {cls : List (Code × List Word)} {π : Proof} {vs : List Val}
     (hlen : (points (cls.map (·.2)) π).length = cls.length)
     (hval : List.zipWith (fun cl x => weight cl.1 x) cls (points (cls.map (·.2)) π) = vs.map some)
-    (hcheck : check (cls.map (·.2)) π vs) : Bad ∨ ∀ cl ∈ cls, C.spec cl.1 cl.2 := by
-  obtain ⟨items, hpub, hvals, hall⟩ := plan_items C wiring weight hw cls _ vs hlen hval
+    (hcheck : check (cls.map (·.2)) π vs) :
+    (∃ items, KeysOf C items cls ∧ Bad items π) ∨ ∀ cl ∈ cls, C.spec cl.1 cl.2 := by
+  obtain ⟨items, hpub, hvals, hkeys⟩ := plan_items C wiring weight hw cls _ vs hlen hval
   have := sound items π (by rw [hpub, hvals]; exact hcheck)
-  refine this.imp (fun b => b) fun h cl hcl => ?_
-  obtain ⟨it, hit, h1, h2⟩ := hall cl hcl
+  refine this.imp (fun b => ⟨items, hkeys, b⟩) fun h cl hcl => ?_
+  obtain ⟨it, hit, h1, h2⟩ := hkeys.exists_mem cl hcl
   exact C.sound cl.1 it.1 h2 cl.2 (h1 ▸ h it hit)
 
 /-! ## A registry known by its root

@@ -117,13 +117,14 @@ theorem plan_received_words (h2 : Char2 F) {State : Type} {Leads : State → Sta
     {R : Rels} {I : Iface State} {T : Type} {lib : T → Option Tmpl}
     {tier : Tier Leads I T (libRel R lib)} {lay : Layout}
     (refl : ∀ s, Leads s s) (trans : ∀ s₁ s₂ s₃, Leads s₁ s₂ → Leads s₂ s₃ → Leads s₁ s₃)
-    {Proof : Type} {Bad : Prop} {point : List Word → Proof → WPt F}
+    {Proof : Type} {Bad : Key → List Word → Proof → Prop} {point : List Word → Proof → WPt F}
     {check : List Word → Proof → (F × F) × (F × F) → Prop}
-    (sound : ∀ K pub π, check pub π (wordWiring K (point pub π)) → Bad ∨ K.proves R pub)
+    (sound : ∀ K pub π, check pub π (wordWiring K (point pub π)) → Bad K pub π ∨ K.proves R pub)
     {c : I.A × List tier.Region} {pub : List Word} {π : Proof} {v : (F × F) × (F × F)}
     (hval : ((tier.expand c.1 0 c.2).bind fun r => planEval lib r.2 (point pub π) lay) = some v)
     (hcheck : check pub π v) :
-    Bad ∨ ∀ s, (∀ W, I.Desc c.1 W s) →
+    (∃ K, ((tier.expand c.1 0 c.2).bind fun r => planKey lib r.2 lay) = some K ∧ Bad K pub π) ∨
+      ∀ s, (∀ W, I.Desc c.1 W s) →
       ∃ a' insts W s', tier.expand c.1 0 c.2 = some (a', insts) ∧ Leads s s' ∧ I.Desc a' W s' ∧
         ∀ k (hk : k < insts.length), (insts[k]).Ok (libRel R lib) W k := by
   refine plan_received (lay := lay) refl trans sound (weight := fun c x =>

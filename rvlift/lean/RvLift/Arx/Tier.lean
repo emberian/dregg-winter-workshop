@@ -461,12 +461,12 @@ every private input because its regions and their expansion do not depend on it;
 `Elf.parse`; `hx`, `hex`, `hK` and `hcheck` are the receiver's computations and checks. -/
 theorem tier_received {e : Elf} (he : e.imageOk = true) {R : Rels} (hM : MemRel R e)
     {T : Type} [DecidableEq T] [Hashable T] {lib : T → Option Tmpl} (hlib : ∀ t tm, lib t = some tm → ∀ b ∈ tm.key.calls, b.tag ≠ "io")
-    (t : ∀ I, Tier Leads (iface e I) T (libRel R lib)) {Proof : Type} {Bad : Prop} {check : Key → List Word → Proof → Prop}
-    (sound : ∀ k io π, check k io π → Bad ∨ k.proves R io)
+    (t : ∀ I, Tier Leads (iface e I) T (libRel R lib)) {Proof : Type} {Bad : Key → List Word → Proof → Prop} {check : Key → List Word → Proof → Prop}
+    (sound : ∀ k io π, check k io π → Bad k io π ∨ k.proves R io)
     {plan : ∀ I, List (t I).Region} {Af : AState} {insts : List (Inst T)}
     (hx : ∀ I, (t I).expand (AState.init e) 0 (plan I) = some (Af, insts)) (hex : Af.exits e = true)
     {K : Key} (hK : rvKey e lib Af.acc Af.out insts = some K) {io : List Word} {π : Proof} (hcheck : check K io π) :
-    Bad ∨ e.Writes (8 * Af.inp.length) (io.map (·.setWidth 8)) := by
+    Bad K io π ∨ e.Writes (8 * Af.inp.length) (io.map (·.setWidth 8)) := by
   rcases sound K io π hcheck with hb | ⟨w, hs⟩
   · exact .inl hb
   · obtain ⟨W, hok, hport, rfl⟩ := rvKey_sat hM hlib hK hs
@@ -480,12 +480,12 @@ the call `rvmem` (`MemAccepted`: more challenges accepted with true output claim
 error share), from which `memRel_of_accepted` proves the port's contract. -/
 theorem whole_received {e : Elf} (he : e.imageOk = true) {R : Rels}
     (hR : ArxRel R) {F : Dsig.BinField.ChallengeField} {node : Nat → F.E} (hn : Nodes F node) (hM : MemAccepted F node R e)
-    {Proof : Type} {Bad : Prop} {check : Key → List Word → Proof → Prop}
-    (sound : ∀ k io π, check k io π → Bad ∨ k.proves R io)
+    {Proof : Type} {Bad : Key → List Word → Proof → Prop} {check : Key → List Word → Proof → Prop}
+    (sound : ∀ k io π, check k io π → Bad k io π ∨ k.proves R io)
     {plan : List Piece} {Af : AState} {insts : List (Inst (Prog 64 × Nat))}
     (hx : ∀ I, (segTier he I hR).expand (AState.init e) 0 plan = some (Af, insts)) (hex : Af.exits e = true)
     {K : Key} (hK : rvKey e arxLib Af.acc Af.out insts = some K) {io : List Word} {π : Proof} (hcheck : check K io π) :
-    Bad ∨ e.Writes (8 * Af.inp.length) (io.map (·.setWidth 8)) :=
+    Bad K io π ∨ e.Writes (8 * Af.inp.length) (io.map (·.setWidth 8)) :=
   tier_received he (memRel_of_accepted hn hM) arxLib_io (fun I => segTier he I hR) sound hx hex hK hcheck
 
 #assert_std_axioms arxTmpl_readsIn arxTmpl_rel arxTmpl_rel_of rvNode_arxRel rvNode_arxComplete rvNode_memAccepted progRel_of_arx segTier

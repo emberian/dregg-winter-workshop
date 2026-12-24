@@ -2212,12 +2212,12 @@ mixed tier expands. Who discharges the hypotheses: as for `whole_received` (`hR`
 prover, `hn` `nodes_bin320` or `nodes_bin192`, `hM` its rule for the call `rvmem`). -/
 theorem mixed_received {e : Elf} (he : e.imageOk = true) {R : Rels}
     (hR : ArxRel R) {F : Dsig.BinField.ChallengeField} {node : Nat → F.E} (hn : Nodes F node) (hM : MemAccepted F node R e)
-    {Proof : Type} {Bad : Prop} {check : Key → List Word → Proof → Prop}
-    (sound : ∀ k io π, check k io π → Bad ∨ k.proves R io)
+    {Proof : Type} {Bad : Key → List Word → Proof → Prop} {check : Key → List Word → Proof → Prop}
+    (sound : ∀ k io π, check k io π → Bad k io π ∨ k.proves R io)
     {plan : List (Piece ⊕ Bool)} {Af : AState} {insts : List (Inst (Prog 64 × Nat ⊕ Prog 64 × Nat))}
     (hx : ∀ I, (mixedTier he I hR).expand (AState.init e) 0 plan = some (Af, insts)) (hex : Af.exits e = true)
     {K : Key} (hK : rvKey e (Sum.elim arxLib arxLib) Af.acc Af.out insts = some K) {io : List Word} {π : Proof}
-    (hcheck : check K io π) : Bad ∨ e.Writes (8 * Af.inp.length) (io.map (·.setWidth 8)) :=
+    (hcheck : check K io π) : Bad K io π ∨ e.Writes (8 * Af.inp.length) (io.map (·.setWidth 8)) :=
   tier_received he (memRel_of_accepted hn hM) (fun t tm h => by cases t <;> exact arxLib_io _ tm h)
     (fun I => mixedTier he I hR) sound hx hex hK hcheck
 

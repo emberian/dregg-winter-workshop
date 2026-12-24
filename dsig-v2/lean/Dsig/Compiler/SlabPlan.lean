@@ -1648,15 +1648,16 @@ check. -/
 theorem plan_received {State : Type} {Leads : State → State → Prop} {R : Rels} {I : Iface State}
     {T : Type} {lib : T → Option Tmpl} {tier : Tier Leads I T (libRel R lib)} {lay : Layout}
     (refl : ∀ s, Leads s s) (trans : ∀ s₁ s₂ s₃, Leads s₁ s₂ → Leads s₂ s₃ → Leads s₁ s₃)
-    {Proof Pt Val : Type} {Bad : Prop} {wiring : Key → Pt → Val}
+    {Proof Pt Val : Type} {Bad : Key → List Word → Proof → Prop} {wiring : Key → Pt → Val}
     {point : List Word → Proof → Pt} {check : List Word → Proof → Val → Prop}
-    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad k pub π ∨ k.proves R pub)
     {weight : I.A × List tier.Region → Pt → Option Val}
     (hw : ∀ c x v, weight c x = some v →
       ∃ K, ((tier.expand c.1 0 c.2).bind fun r => planKey lib r.2 lay) = some K ∧ wiring K x = v)
     {c : I.A × List tier.Region} {pub : List Word} {π : Proof} {v : Val}
     (hval : weight c (point pub π) = some v) (hcheck : check pub π v) :
-    Bad ∨ ∀ s, (∀ W, I.Desc c.1 W s) →
+    (∃ K, ((tier.expand c.1 0 c.2).bind fun r => planKey lib r.2 lay) = some K ∧ Bad K pub π) ∨
+      ∀ s, (∀ W, I.Desc c.1 W s) →
       ∃ a' insts W s', tier.expand c.1 0 c.2 = some (a', insts) ∧ Leads s s' ∧ I.Desc a' W s' ∧
         ∀ k (hk : k < insts.length), (insts[k]).Ok (libRel R lib) W k :=
   planned_child (C := planCanon R I lib tier refl trans lay) sound hw hval hcheck

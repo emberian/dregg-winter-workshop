@@ -444,15 +444,17 @@ structure Planned (Code : Type) where
 value from the shape.** Who discharges the hypotheses: as in `SlabKey.planned_child`; `weight`
 is the function the node runs on the shape (`SlabKey.expand` recomputes `bankKey` and evaluates
 it; an evaluator in closed form over the shape's repeated templates is the cheaper one). -/
-theorem planned_bank {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type} {Bad : Prop}
+theorem planned_bank {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type}
+    {Bad : SlabKey.Key → List Word → Proof → Prop}
     {wiring : SlabKey.Key → Pt → Val} {point : List Word → Proof → Pt}
     {check : List Word → Proof → Val → Prop}
-    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad k pub π ∨ k.proves R pub)
     {weight : Shape → Pt → Option Val}
     (hw : ∀ c x v, weight c x = some v → ∃ k, (bankCanon R hR).key c = some k ∧ wiring k x = v)
     {cl : Planned Shape} {π : Proof} {v : Val}
     (hval : weight cl.shape (point cl.pubIo π) = some v) (hcheck : check cl.pubIo π v) :
-    Bad ∨ BankInv (parentHash cl.pubIo) (childHash cl.pubIo) 1 :=
+    (∃ k, (bankCanon R hR).key cl.shape = some k ∧ Bad k cl.pubIo π) ∨
+      BankInv (parentHash cl.pubIo) (childHash cl.pubIo) 1 :=
   (SlabKey.planned_child sound hw hval hcheck).imp id bank_fold
 
 /-- Boundary witness extracted from a planned claim and its proof via `extract`. -/
@@ -464,23 +466,24 @@ def plannedWit {Proof : Type} (extract : SlabKey.Key → List Word → Proof →
 computes each claim's wiring value from its shape, verifies each proof with it, and compares 32
 bytes per seam. It concludes the fold's statement of the whole chain, or two seam outer preimages
 extracted from the claims' proofs collide under SHA-256, or the failure event. -/
-theorem planned_banks {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type} {Bad : Prop}
+theorem planned_banks {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type}
+    {Bad : SlabKey.Key → List Word → Proof → Prop}
     {wiring : SlabKey.Key → Pt → Val} {point : List Word → Proof → Pt}
     {check : List Word → Proof → Val → Prop}
     (extract : SlabKey.Key → List Word → Proof → (Nat → Word))
-    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.Sat R pub (extract k pub π))
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad k pub π ∨ k.Sat R pub (extract k pub π))
     {weight : Shape → Pt → Option Val}
     (hw : ∀ c x v, weight c x = some v → ∃ k, (bankCanon R hR).key c = some k ∧ wiring k x = v)
     (first : Planned Shape × Proof) (rest : List (Planned Shape × Proof))
     (hver : ∀ x ∈ first :: rest, ∃ v : Val,
       weight x.1.shape (point x.1.pubIo x.2) = some v ∧ check x.1.pubIo x.2 v)
     (hs : Seams (first.1.pubIo :: rest.map (fun x => x.1.pubIo))) :
-    Bad ∨
+    (∃ x ∈ first :: rest, ∃ k, (bankCanon R hR).key x.1.shape = some k ∧ Bad k x.1.pubIo x.2) ∨
       CollisionIn sha256
         ((first :: rest).flatMap fun x => (plannedWit extract x.1 x.2).seamInputs x.1.pubIo) ∨
       BankInv (parentHash first.1.pubIo)
         (lastHashOf first.1.pubIo (rest.map fun x => x.1.pubIo)) (rest.length + 1) := by
-  by_cases bad : Bad
+  by_cases bad : ∃ x ∈ first :: rest, ∃ k, (bankCanon R hR).key x.1.shape = some k ∧ Bad k x.1.pubIo x.2
   · exact .inl bad
   · let mk : Planned Shape × Proof → List Word × StepWit :=
       fun x => (x.1.pubIo, plannedWit extract x.1 x.2)
@@ -501,13 +504,14 @@ theorem planned_banks {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type} 
       obtain ⟨⟨cl, π⟩, hcl, rfl⟩ := this
       obtain ⟨v, hv, hc⟩ := hver (cl, π) hcl
       obtain ⟨k, hk, he⟩ := hw cl.shape _ v hv
+      have hk0 := hk
       simp only [bankCanon, bankKey] at hk
       split at hk
       · next ok =>
         simp only [Option.some.injEq] at hk
         subst hk
         rcases sound _ cl.pubIo π (he ▸ hc) with b | hsat
-        · exact absurd b bad
+        · exact absurd ⟨(cl, π), hcl, _, hk0, b⟩ bad
         · simp only [shapeOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
           have hcsat : (stepCircuit cl.shape).Sat cl.pubIo
               (extract (SlabKey.Circuit.key (stepCircuit cl.shape)) cl.pubIo π) :=
@@ -1017,15 +1021,16 @@ theorem readings_chain (x : Reading) (rest : List Reading) (ok : ∀ y ∈ x :: 
 /-- **A tree-opened claim that names its shape.** As `planned_bank`, for `openCanon`: the receiver
 computes the wiring value of `openKey` of the claimed shape and verifies the proof with it. Who
 discharges the hypotheses: as in `SlabKey.planned_child`. -/
-theorem planned_open {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type} {Bad : Prop}
+theorem planned_open {R : SlabKey.Rels} (hR : ArxRels R) {Proof Pt Val : Type}
+    {Bad : SlabKey.Key → List Word → Proof → Prop}
     {wiring : SlabKey.Key → Pt → Val} {point : List Word → Proof → Pt}
     {check : List Word → Proof → Val → Prop}
-    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad k pub π ∨ k.proves R pub)
     {weight : OpenShape → Pt → Option Val}
     (hw : ∀ c x v, weight c x = some v → ∃ k, (openCanon R hR).key c = some k ∧ wiring k x = v)
     {cl : Planned OpenShape} {π : Proof} {v : Val}
     (hval : weight cl.shape (point cl.pubIo π) = some v) (hcheck : check cl.pubIo π v) :
-    Bad ∨ RootBank cl.pubIo :=
+    (∃ k, (openCanon R hR).key cl.shape = some k ∧ Bad k cl.pubIo π) ∨ RootBank cl.pubIo :=
   SlabKey.planned_child sound hw hval hcheck
 
 #assert_std_axioms bankCanon bank_fold banks_fold accepted_bank planned_bank planned_banks fold_bank
