@@ -18,7 +18,8 @@ meaning the theorems are about.
   stays refused.
 * `instModel`: `word i` is the statement's entry `i` (zero past them); `pext`, `pword`, `claim`,
   `cpt`, `cval` read the proof and the claims with zero past what they hold; the field operations
-  are `F`'s, `mulF h a` the product with `emb a`; the digests are the hash's.
+  are `F`'s, `mulF h a` the product with `emb a`; the digests are the hash's; `round0`, a caller's
+  own check of round `0`'s opening, refuses (the model is of the opening the code checks itself).
 
 What the instance assumes of the Rust (`dsig-whir/src/lean_arena.rs`) is that its operations are
 these on the values it holds, for the world of `Ext5`, `Fp`, the hash mode and the caller's
@@ -232,6 +233,7 @@ instance instModel (W : World F Dg S) (words : List UInt64) (claims : List (List
   sib r j := (pf.rd r).siblings.getD j.toNat W.noDg
   root := rootM W pf
   digEq a b := if a = b then 1 else 0
+  round0 t _ _ _ := failM t eShape
 
 end model
 

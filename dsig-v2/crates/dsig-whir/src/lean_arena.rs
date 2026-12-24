@@ -36,7 +36,12 @@
 //!   `leaf_ext(t, b, n)` [`WhirHash::leaf_ext`] of the values of scratch entries `b .. b + n`,
 //!   `node(a, b)` [`WhirHash::node`], `sib(r, j)` sibling `j` of round `r`'s opening, `root(r)`
 //!   the commitment's root at `0` and round `r - 1`'s next root after, `dig_eq(a, b)` `1` for
-//!   equal digests.
+//!   equal digests;
+//! * `round0(t, qb, nq, cb)` runs the caller's check of round `0`'s opening ([`Round0`], when
+//!   statement word 8 has bit 2) on the fiber indices at words `qb .. qb + nq`, the round's
+//!   challenges at scratch entries from `cb` and `β` after them in zero-knowledge mode: it pushes
+//!   the `nq` values the check returns, or refuses the evaluation with the check's error (another
+//!   number of values is [`WhirError::Shape`]).
 //!
 //! An operation used outside these terms fails the evaluation, which is then refused.
 //!
@@ -75,6 +80,10 @@ const LABELS: [&[u8]; 8] = [
 
 /// A refusal no check of the verifier names: a scratch list is full.
 const CLASS_CAPACITY: u64 = 7;
+
+/// A caller's check of round `0`'s opening: from the round's sorted fiber indices, its sum-check
+/// challenges and `β` (with a mask claim), the folded value of every fiber.
+pub(crate) type Round0<'a> = &'a mut dyn FnMut(&[usize], &[Ext5], Option<Ext5>) -> Result<Vec<Ext5>, WhirError>;
 
 /// What of an evaluation depends on the hash mode: the proof, the roots and the digests made.
 trait Opened {
@@ -202,6 +211,7 @@ pub(crate) struct Arena<'a> {
     opened: &'a mut dyn Opened,
     t: &'a mut dyn WordChannel,
     msg: Vec<u64>,
+    round0: Option<Round0<'a>>,
     /// The class of the first refusal, `0` while there is none.
     class: u64,
     /// An operation was used outside its terms.
@@ -209,7 +219,13 @@ pub(crate) struct Arena<'a> {
 }
 
 impl<'a> Arena<'a> {
-    fn new(words: &'a [u64], claims: &'a [(Vec<Ext5>, Ext5)], opened: &'a mut dyn Opened, t: &'a mut dyn WordChannel) -> Self {
+    fn new(
+        words: &'a [u64],
+        claims: &'a [(Vec<Ext5>, Ext5)],
+        opened: &'a mut dyn Opened,
+        t: &'a mut dyn WordChannel,
+        round0: Option<Round0<'a>>,
+    ) -> Self {
         Self {
             vals: vec![Ext5::ZERO, Ext5::ONE],
             scratch: Vec::new(),
@@ -220,6 +236,7 @@ impl<'a> Arena<'a> {
             opened,
             t,
             msg: Vec::new(),
+            round0,
             class: 0,
             failed: false,
         }
@@ -380,6 +397,42 @@ impl<'a> Arena<'a> {
         let handles: Vec<u64> = self.scratch[b as usize..end as usize].to_vec();
         let values: Vec<Ext5> = handles.into_iter().map(|h| self.value(h)).collect();
         self.opened.leaf_ext(&values)
+    }
+
+    fn round0(&mut self, t: u64, qb: u64, nq: u64, cb: u64) -> u64 {
+        if !self.current(t) {
+            return DEAD;
+        }
+        let k = self.words.get(9).copied().unwrap_or(0);
+        let zk = self.words.get(1) == Some(&1);
+        let ends = (
+            qb.checked_add(nq).filter(|&e| e <= self.scratch_w.len() as u64),
+            cb.checked_add(k + zk as u64).filter(|&e| e <= self.scratch.len() as u64),
+        );
+        let (Some(qe), Some(ce)) = ends else {
+            self.failed = true;
+            return DEAD;
+        };
+        let queries: Vec<usize> = self.scratch_w[qb as usize..qe as usize].iter().map(|&q| q as usize).collect();
+        let handles: Vec<u64> = self.scratch[cb as usize..ce as usize].to_vec();
+        let coins: Vec<Ext5> = handles.into_iter().map(|h| self.value(h)).collect();
+        let (r, beta) = if zk { (&coins[..k as usize], Some(coins[k as usize])) } else { (&coins[..], None) };
+        let Some(check) = self.round0.as_mut() else {
+            self.failed = true;
+            return DEAD;
+        };
+        match check(&queries, r, beta) {
+            Ok(folded) if folded.len() as u64 == nq => {
+                let mut tk = t;
+                for v in folded {
+                    let h = self.make(v);
+                    tk = self.push(tk, h);
+                }
+                tk
+            }
+            Ok(_) => self.refuse(2),
+            Err(e) => self.refuse(class_of(e)),
+        }
     }
 
     /// Run `f` with the address the compiled code passes back to every operation.
@@ -619,11 +672,16 @@ unsafe extern "C" fn wh_dig_eq(cx: u64, x: u64, y: u64) -> u64 {
     }
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wh_round0(cx: u64, t: u64, qb: u64, nq: u64, cb: u64) -> u64 {
+    unsafe { arena(cx) }.round0(t, qb, nq, cb)
+}
+
 /// The compiled entry's statement (the table of `WhirC.lean`): the schedule's counts the verifier
 /// reads, the mode word (bit 0 `absorb_claims`, bit 1 the hash mode's
-/// [`WhirHash::COMPRESSED_FINAL_LEAVES`]), then per round its `fold_vars`, `log_domain`, `queries`
-/// and `ood_next`.
-pub(crate) fn statement_words<H: WhirHash>(s: &Schedule, zk: bool, absorb_claims: bool) -> Vec<u64> {
+/// [`WhirHash::COMPRESSED_FINAL_LEAVES`], bit 2 `custom_round0`: round `0`'s opening is the
+/// caller's to check), then per round its `fold_vars`, `log_domain`, `queries` and `ood_next`.
+pub(crate) fn statement_words<H: WhirHash>(s: &Schedule, zk: bool, absorb_claims: bool, custom_round0: bool) -> Vec<u64> {
     let mut out = vec![
         s.config.num_vars as u64,
         zk as u64,
@@ -633,7 +691,7 @@ pub(crate) fn statement_words<H: WhirHash>(s: &Schedule, zk: bool, absorb_claims
         s.final_vars as u64,
         s.final_dim as u64,
         s.rounds.first().map_or(0, |r| r.grind_bits as u64),
-        absorb_claims as u64 | (H::COMPRESSED_FINAL_LEAVES as u64) << 1,
+        absorb_claims as u64 | (H::COMPRESSED_FINAL_LEAVES as u64) << 1 | (custom_round0 as u64) << 2,
     ];
     for r in &s.rounds {
         out.extend([r.fold_vars as u64, r.log_domain as u64, r.queries as u64, r.ood_next as u64]);
@@ -650,15 +708,31 @@ fn error_of(class: u64) -> WhirError {
         4 => WhirError::FinalFold,
         5 => WhirError::FinalClaim,
         6 => WhirError::ProofOfWork { round },
+        8 => WhirError::Encoding,
+        9 => WhirError::RowClaim,
         _ => WhirError::Shape,
+    }
+}
+
+/// The class of an error a caller's check of round `0` returns.
+fn class_of(e: WhirError) -> u64 {
+    match e {
+        WhirError::Claims => 1,
+        WhirError::Shape => 2,
+        WhirError::Merkle { round } => 3 | (round as u64) << 8,
+        WhirError::FinalFold => 4,
+        WhirError::FinalClaim => 5,
+        WhirError::ProofOfWork { round } => 6 | (round as u64) << 8,
+        WhirError::Encoding => 8,
+        WhirError::RowClaim => 9,
     }
 }
 
 /// Run the compiled verifier of an opening (`WhirC.verifyC`, the export `wh_verify`) on `proof`
 /// for `claims` against the root `root0` (round-`0` leaves under `nonce` in zero-knowledge mode)
 /// at the schedule `s`, on a transcript that holds the statement; with `absorb_claims` the
-/// compiled code absorbs the claims first. `s` has passed
-/// [`crate::verifier::check_canonical`].
+/// compiled code absorbs the claims first, and with `round0` round `0`'s opening is that check's
+/// instead of the compiled code's. `s` has passed [`crate::verifier::check_canonical`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_rounds<H: WhirHash>(
     s: &Schedule,
@@ -669,10 +743,16 @@ pub(crate) fn verify_rounds<H: WhirHash>(
     proof: &WhirProof<H>,
     t: &mut dyn WordChannel,
     absorb_claims: bool,
+    mut round0: Option<Round0<'_>>,
 ) -> Result<(), WhirError> {
-    let words = statement_words::<H>(s, zk, absorb_claims);
+    let words = statement_words::<H>(s, zk, absorb_claims, round0.is_some());
     let mut opened = OpenedIn { proof, root0, nonce, digs: vec![H::zero()] };
-    let mut a = Arena::new(&words, claims, &mut opened, t);
+    // The check, reborrowed for this evaluation.
+    let hook: Option<Round0<'_>> = match round0.as_mut() {
+        Some(f) => Some(&mut **f),
+        None => None,
+    };
+    let mut a = Arena::new(&words, claims, &mut opened, t, hook);
     // SAFETY: the compiled code calls back only the `wh_*` operations above, each with the address
     // `call` passes, and returns before `call` does.
     let tk = a.call(|cx| unsafe { wh_verify(cx, 0) });
@@ -685,36 +765,14 @@ pub(crate) fn verify_rounds<H: WhirHash>(
     Ok(())
 }
 
-/// [`crate::verify`] with the rounds checked by the compiled receiver: the statement bound and the
-/// schedule checked as there, then [`verify_rounds`].
-pub fn verify_lean<T: WordChannel, H: WhirHash>(
-    params: &crate::WhirParams,
-    commitment: &crate::Commitment<H>,
-    claims: &[(Vec<Ext5>, Ext5)],
-    proof: &WhirProof<H>,
-    transcript: &mut T,
-) -> Result<(), WhirError> {
-    crate::verifier::bind_statement(params, commitment, claims, transcript)?;
-    crate::verifier::check_canonical(&params.schedule, params.zk(), 1)?;
-    verify_rounds::<H>(
-        &params.schedule,
-        params.zk(),
-        commitment.root,
-        commitment.tree_nonce.as_ref(),
-        claims,
-        proof,
-        transcript,
-        false,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::evm::KeccakChannel;
     use crate::merkle::{Keccak256, TurboShake400};
     use crate::schedule::{Config, DEFAULT_FOLD, DEFAULT_TARGET_BITS, Regime};
-    use crate::{Commitment, WhirParams, commit_with, open, verify};
+    use crate::verifier::{bind_statement, folded_values, verify_by_round_loop};
+    use crate::{Commitment, WhirParams, commit_with, open, verify, verify_rounds_with_round0};
     use dsig_field::Transcript;
     use dsig_field::poly::mle_eval_base;
     use dsig_field::rng::XofRng;
@@ -759,11 +817,12 @@ mod tests {
         Case { params, commitment, claims, proof }
     }
 
-    /// The two verifiers' verdicts on `c`, each from a fresh transcript.
+    /// The verdict on `c` of the handwritten round loop ([`verify_by_round_loop`]) and of the
+    /// crate's verifier, each from a fresh transcript.
     fn both<H: WhirHash, T: WordChannel>(c: &Case<H>, channel: &dyn Fn() -> T) -> (Result<(), WhirError>, Result<(), WhirError>) {
         (
+            verify_by_round_loop(&c.params, &c.commitment, &c.claims, &c.proof, &mut channel()),
             verify(&c.params, &c.commitment, &c.claims, &c.proof, &mut channel()),
-            verify_lean(&c.params, &c.commitment, &c.claims, &c.proof, &mut channel()),
         )
     }
 
@@ -904,6 +963,33 @@ mod tests {
         for (n, zk, count) in [(8, false, 1), (12, false, 2), (16, false, 3), (10, true, 1), (14, true, 2)] {
             let c = case::<TurboShake400, _>(planned(n, zk, 4), count, 1, 80 + n as u8, &transcript);
             assert_eq!(both(&c, &transcript), (Err(WhirError::FinalClaim), Err(WhirError::FinalClaim)), "n={n} zk={zk}");
+        }
+    }
+
+    /// With round `0`'s opening left to a caller's check, the verifier decides as with its own
+    /// when the check is the same one, and returns the check's error or `Shape` for a wrong count.
+    #[test]
+    fn compiled_verifier_with_a_callers_round_zero_decides_as_its_own() {
+        for (n, zk, grind) in [(8, false, 0), (12, false, 5), (9, true, 0), (14, true, 4)] {
+            let c = case::<TurboShake400, _>(planned(n, zk, grind), 2, 0, 60 + n as u8, &transcript);
+            let nonce = c.commitment.tree_nonce.as_ref();
+            let run = |c: &Case<TurboShake400>, tweak: &dyn Fn(Vec<Ext5>) -> Result<Vec<Ext5>, WhirError>| {
+                let mut t = transcript();
+                bind_statement(&c.params, &c.commitment, &c.claims, &mut t)?;
+                verify_rounds_with_round0(&c.params.schedule, c.params.zk(), c.commitment.root, &c.claims, &c.proof, &mut t,
+                    |_, opening, queries, r, beta, root| tweak(folded_values(&c.params, 0, root, nonce, opening, queries, r, beta)?))
+            };
+            assert_eq!(run(&c, &|v| Ok(v)), Ok(()), "n={n} zk={zk}");
+            assert_eq!(run(&c, &|mut v| { v.pop(); Ok(v) }), Err(WhirError::Shape), "n={n} zk={zk}");
+            assert_eq!(run(&c, &|_| Err(WhirError::RowClaim)), Err(WhirError::RowClaim), "n={n} zk={zk}");
+            for (name, change) in changes::<TurboShake400>(c.proof.rounds.len()) {
+                let mut changed = c.clone();
+                if !change(&mut changed) || changed.commitment.tree_nonce != c.commitment.tree_nonce {
+                    continue;
+                }
+                let own = verify(&changed.params, &changed.commitment, &changed.claims, &changed.proof, &mut transcript());
+                assert_eq!(run(&changed, &|v| Ok(v)), own, "n={n} zk={zk}: {name}");
+            }
         }
     }
 

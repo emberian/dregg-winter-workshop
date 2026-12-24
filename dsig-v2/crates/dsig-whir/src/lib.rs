@@ -39,7 +39,6 @@ pub mod sumcheck;
 pub mod verifier;
 pub mod zk;
 
-pub use lean_arena::verify_lean;
 pub use lift::{LiftCommitment, LiftParams, LiftProof, LiftState};
 pub use params::{SecurityTier, WhirParams};
 pub use proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};

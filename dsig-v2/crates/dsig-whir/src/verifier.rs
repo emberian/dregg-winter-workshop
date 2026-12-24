@@ -1,4 +1,8 @@
 //! Verification, and the transcript steps shared with the prover.
+//!
+//! A single opening's rounds are checked by the verifier compiled from `Dsig.Verifier.WhirC`
+//! ([`crate::lean_arena`]); [`verify`] binds the statement and checks the schedule first. The round
+//! loop written here ([`verify_rounds_core`]) is the lifted opening's.
 
 use dsig_field::poly::horner;
 use dsig_field::{Ext5, WordChannel};
@@ -257,6 +261,9 @@ pub(crate) fn verify_compressed_final<H: WhirHash>(
 
 /// Verify `proof` for `claims` against `commitment` (see [`crate::open`] for the transcript), in
 /// the hash mode `H` of both.
+///
+/// The statement is bound and the schedule checked here; the rounds are checked by the verifier
+/// compiled from `Dsig.Verifier.WhirC` ([`crate::lean_arena`]).
 pub fn verify<T: WordChannel, H: WhirHash>(
     params: &WhirParams,
     commitment: &Commitment<H>,
@@ -265,26 +272,25 @@ pub fn verify<T: WordChannel, H: WhirHash>(
     transcript: &mut T,
 ) -> Result<(), WhirError> {
     bind_statement(params, commitment, claims, transcript)?;
-    let nonce = commitment.tree_nonce.as_ref();
-    verify_rounds_with_round0_inner(
+    check_canonical(&params.schedule, params.zk(), 1)?;
+    crate::lean_arena::verify_rounds::<H>(
         &params.schedule,
         params.zk(),
         commitment.root,
+        commitment.tree_nonce.as_ref(),
         claims,
         proof,
         transcript,
         false,
-        &mut |_spec: &RoundSpec, opening: &Opening<H>, queries: &[usize], r: &[Ext5], beta: Option<Ext5>, root: &H::Digest| {
-            folded_values(params, 0, root, nonce, opening, queries, r, beta)
-        },
+        None,
     )
 }
 
 /// Verify the WHIR rounds after the caller has absorbed the schedule descriptor, initial
 /// commitment root and evaluation claims.
 ///
-/// `round0_fold` handles round 0's Merkle opening and fiber folding (used by standard single-party
-/// [`verify`] as well as multi-party collaborative WHIR openings).
+/// `round0_fold` handles round 0's Merkle opening and fiber folding (multi-party collaborative
+/// WHIR openings); everything else is the compiled verifier's ([`crate::lean_arena`]).
 pub fn verify_rounds_with_round0<T: WordChannel>(
     s: &crate::schedule::Schedule,
     zk: bool,
@@ -294,7 +300,7 @@ pub fn verify_rounds_with_round0<T: WordChannel>(
     transcript: &mut T,
     mut round0_fold: impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
-    verify_rounds_with_round0_inner::<T, TurboShake400>(s, zk, root0, claims, proof, transcript, false, &mut round0_fold)
+    rounds_with_round0(s, zk, root0, claims, proof, transcript, false, &mut round0_fold)
 }
 
 /// Like [`verify_rounds_with_round0`], when `claims` are NOT yet absorbed by the caller (used by
@@ -308,50 +314,26 @@ pub fn verify_claims_and_rounds_with_round0<T: WordChannel>(
     transcript: &mut T,
     mut round0_fold: impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
-    verify_rounds_with_round0_inner::<T, TurboShake400>(s, zk, root0, claims, proof, transcript, true, &mut round0_fold)
+    rounds_with_round0(s, zk, root0, claims, proof, transcript, true, &mut round0_fold)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_rounds_with_round0_inner<T: WordChannel, H: WhirHash>(
+fn rounds_with_round0(
     s: &crate::schedule::Schedule,
     zk: bool,
-    root0: H::Digest,
+    root0: Digest,
     claims: &[(Vec<Ext5>, Ext5)],
-    proof: &WhirProof<H>,
-    t: &mut T,
+    proof: &WhirProof,
+    transcript: &mut dyn WordChannel,
     absorb_claims: bool,
-    round0_fold: &mut impl FnMut(&RoundSpec, &Opening<H>, &[usize], &[Ext5], Option<Ext5>, &H::Digest) -> Result<Vec<Ext5>, WhirError>,
+    round0_fold: &mut dyn FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
     check_canonical(s, zk, 1)?;
-    if claims.is_empty() || claims.len() > MAX_CLAIMS || claims.iter().any(|(z, _)| z.len() != s.config.num_vars) {
-        return Err(WhirError::Claims);
-    }
-    let m = s.vars;
-    if proof.ood.len() != s.ood0 {
-        return Err(WhirError::Shape);
-    }
-    if absorb_claims {
-        t.absorb_words(b"whir/claims", &[claims.len() as u64]);
-        for (z, v) in claims {
-            t.absorb_field(b"whir/claim-point", z);
-            t.absorb_field(b"whir/claim-value", &[*v]);
-        }
-    }
-    let omegas = draw_exts(t, s.ood0);
-    t.absorb_field(b"whir/ood", &proof.ood);
-    let gamma = t.challenge::<Ext5>();
-    let mut points: Vec<Vec<Ext5>> = claims.iter().map(|(z, _)| claim_point(z, m)).collect();
-    points.extend(omegas.iter().map(|w| pow_point(*w, m)));
-    let values = claims.iter().map(|c| c.1).chain(proof.ood.iter().copied());
-    let mut coef = Ext5::ONE;
-    let mut sigma = Ext5::ZERO;
-    let mut terms = Vec::with_capacity(points.len());
-    for (point, v) in points.into_iter().zip(values) {
-        sigma += coef * v;
-        terms.push(Term { coef, offset: 0, point });
-        coef *= gamma;
-    }
-    verify_rounds_core(s, zk, root0, terms, sigma, proof, t, round0_fold)
+    let mut check = |queries: &[usize], r: &[Ext5], beta: Option<Ext5>| match (s.rounds.first(), proof.rounds.first()) {
+        (Some(spec), Some(rp)) => round0_fold(spec, &rp.opening, queries, r, beta, &root0),
+        _ => Err(WhirError::Shape),
+    };
+    crate::lean_arena::verify_rounds::<TurboShake400>(s, zk, root0, None, claims, proof, transcript, absorb_claims, Some(&mut check))
 }
 
 /// `s` is the schedule its own plan gives for `rows` committed rows
@@ -374,6 +356,9 @@ pub(crate) fn check_canonical(s: &crate::schedule::Schedule, zk: bool, rows: usi
 /// of `terms` on the committed polynomial `P`: every sumcheck, shift and final check. `s` has
 /// passed [`check_canonical`], and the transcript holds the statement and everything `terms` and
 /// `sigma` were derived from.
+///
+/// This is the round loop of the lifted opening ([`crate::lift`]), whose statement is not a list
+/// of claims; a single opening's rounds are the compiled verifier's ([`verify`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_rounds_core<T: WordChannel, H: WhirHash>(
     s: &crate::schedule::Schedule,
@@ -469,6 +454,44 @@ pub(crate) fn verify_rounds_core<T: WordChannel, H: WhirHash>(
     Ok(())
 }
 
+/// A single opening's verifier written on the round loop the lifted opening keeps
+/// ([`verify_rounds_core`]), the tests' reference for [`verify`]: the statement bound, the claims
+/// and the out-of-domain answers combined into terms, then that loop with round `0` checked by
+/// [`folded_values`].
+#[cfg(test)]
+pub(crate) fn verify_by_round_loop<T: WordChannel, H: WhirHash>(
+    params: &WhirParams,
+    commitment: &Commitment<H>,
+    claims: &[(Vec<Ext5>, Ext5)],
+    proof: &WhirProof<H>,
+    t: &mut T,
+) -> Result<(), WhirError> {
+    bind_statement(params, commitment, claims, t)?;
+    let s = &params.schedule;
+    check_canonical(s, params.zk(), 1)?;
+    if claims.is_empty() || claims.len() > MAX_CLAIMS || claims.iter().any(|(z, _)| z.len() != s.config.num_vars) {
+        return Err(WhirError::Claims);
+    }
+    if proof.ood.len() != s.ood0 {
+        return Err(WhirError::Shape);
+    }
+    let omegas = draw_exts(t, s.ood0);
+    t.absorb_field(b"whir/ood", &proof.ood);
+    let gamma = t.challenge::<Ext5>();
+    let points = claims.iter().map(|(z, _)| claim_point(z, s.vars)).chain(omegas.iter().map(|w| pow_point(*w, s.vars)));
+    let values = claims.iter().map(|c| c.1).chain(proof.ood.iter().copied());
+    let (mut coef, mut sigma, mut terms) = (Ext5::ONE, Ext5::ZERO, Vec::new());
+    for (point, v) in points.zip(values) {
+        sigma += coef * v;
+        terms.push(Term { coef, offset: 0, point });
+        coef *= gamma;
+    }
+    let nonce = commitment.tree_nonce.as_ref();
+    verify_rounds_core(s, params.zk(), commitment.root, terms, sigma, proof, t, &mut |_, opening, queries, r, beta, root| {
+        folded_values(params, 0, root, nonce, opening, queries, r, beta)
+    })
+}
+
 #[cfg(test)]
 mod grinding_tests {
     use super::grind_hooks::{UNCHECKED, UNGROUND};
@@ -552,7 +575,9 @@ mod grinding_tests {
         UNCHECKED.with(|c| c.set(true));
         let (c, claims, proof) = instance(&p, 2);
         UNGROUND.with(|c| c.set(false));
-        assert_eq!(check(&p, &c, &claims, &proof), Ok(()), "a verifier without proof of work accepts it");
+        // `UNCHECKED` reaches the handwritten round loop, not the compiled verifier.
+        let by_loop = super::verify_by_round_loop(&p, &c, &claims, &proof, &mut Transcript::new(b"grind"));
+        assert_eq!(by_loop, Ok(()), "a round loop without proof of work accepts it");
         UNCHECKED.with(|c| c.set(false));
         // Nonce 0 passes 10 zero bits with probability 2^-10 per round; the seed is fixed.
         assert!(matches!(check(&p, &c, &claims, &proof), Err(WhirError::ProofOfWork { .. })));

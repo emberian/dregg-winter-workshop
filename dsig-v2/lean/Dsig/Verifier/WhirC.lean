@@ -23,7 +23,7 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
 | 4 | the number of rounds |
 | 5, 6 | `final_vars`, `final_dim` |
 | 7 | the grinding bits of every round's query challenge |
-| 8 | bit 0: the claims are absorbed here (`verify_claims_and_rounds_with_round0`); bit 1: the last round's leaves are sent without their pivot value (`COMPRESSED_FINAL_LEAVES`) |
+| 8 | bit 0: the claims are absorbed here (`verify_claims_and_rounds_with_round0`); bit 1: the last round's leaves are sent without their pivot value (`COMPRESSED_FINAL_LEAVES`); bit 2: round `0`'s opening is the caller's to check (`round0_fold`) |
 | `9 + 4 i` on | round `i`'s `fold_vars`, `log_domain`, `queries`, `ood_next` |
 
 ## The operations
@@ -61,6 +61,9 @@ The module imports nothing beyond the prelude (`lean-c-link` compiles it on its 
   digest of two children; `sib r j`: sibling `j` of round `r`'s opening; `root r`: the root round
   `r`'s opening is checked against (the commitment's at `0`, else round `r - 1`'s next root);
   `digEq a b`: `1` when two digests are equal, else `0`.
+* `round0 t qb nq cb`: the caller's check of round `0`'s opening (statement word 8, bit 2) at the
+  `nq` fiber indices from word `qb`, with the round's challenges from scratch entry `cb` (then `β`
+  with a mask claim): its `nq` folded values pushed, or the evaluation refused with its class.
 
 The token is `len t + 2^32 lenW t` in the compiled instance, and all ones once refused.
 
@@ -109,6 +112,7 @@ set_option autoImplicit false
 @[extern "wh_sib", never_extract] opaque cSib : UInt64 → UInt64 → UInt64 → UInt64
 @[extern "wh_root", never_extract] opaque cRoot : UInt64 → UInt64 → UInt64
 @[extern "wh_dig_eq", never_extract] opaque cDigEq : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "wh_round0", never_extract] opaque cRound0 : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the code is written over: element handles `H`, digest handles `D`, tokens `T`. -/
 class Ops (H : Type) (D : outParam Type) (T : outParam Type) where
@@ -150,6 +154,7 @@ class Ops (H : Type) (D : outParam Type) (T : outParam Type) where
   sib : UInt64 → UInt64 → D
   root : UInt64 → D
   digEq : D → D → UInt64
+  round0 : T → UInt64 → UInt64 → UInt64 → T
 
 /-- An element handle of the evaluation whose state the caller passes as `cx`. -/
 def Hd (_ : UInt64) : Type := UInt64
@@ -199,6 +204,7 @@ instance instHd (cx : UInt64) : Ops (Hd cx) (Dh cx) (Tk cx) where
   sib := cSib cx
   root := cRoot cx
   digEq := cDigEq cx
+  round0 := cRound0 cx
 
 theorem pred_lt {j : UInt64} (h : 0 < j) : (j - 1).toNat < j.toNat := by
   have h' : 0 < j.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -275,6 +281,8 @@ decreasing_by exact pred_lt h
 @[inline] def absorbsClaims (H : Type) {D T : Type} [Ops H D T] : Bool := modeW H &&& 1 == 1
 /-- The last round's leaves come without their pivot value. -/
 @[inline] def compressed (H : Type) {D T : Type} [Ops H D T] : Bool := modeW H &&& 2 == 2
+/-- Round `i`'s opening is the caller's to check: round `0` with statement word 8's bit 2. -/
+@[inline] def custom (H : Type) {D T : Type} [Ops H D T] (i : UInt64) : Bool := i == 0 && modeW H &&& 4 == 4
 
 /-- `1` in the round that sends a mask claim (round `0` in zero-knowledge mode), else `0`. -/
 @[inline] def maskOf (H : Type) {D T : Type} [Ops H D T] (i : UInt64) : UInt64 :=
@@ -310,7 +318,7 @@ coefficients; at most 30 grinding bits. -/
 def wordsOk (H : Type) {D T : Type} [Ops H D T] : Bool :=
   1 ≤ nRounds H && nRounds H ≤ 54 && zkW H ≤ 1 && nVars H ≤ mVars H && mVars H ≤ 64
     && finalVars H ≤ 16 && 1 ≤ finalDim H && finalDim H ≤ (1 : UInt64) <<< finalVars H
-    && grind H ≤ 30 && ood0 H ≤ 0xffff && modeW H ≤ 3
+    && grind H ≤ 30 && ood0 H ≤ 0xffff && modeW H ≤ 7
     && allN (fun i => kOf H i ≤ 16 && kOf H i ≤ dOf H i && dOf H i ≤ 54 && tOf H i ≤ 0xfffff
         && sOf H i ≤ 0xffff) 0 (nRounds H)
     && offOf H (nRounds H) + finalVars H == mVars H
@@ -727,9 +735,11 @@ def cmpShapeOk (H : Type) {D T : Type} [Ops H D T] (i nq : UInt64) : Bool :=
 /-- **Round `i`'s opening of whole leaves, checked** (`folded_values_at` before its folds): its
 lengths, else `Shape`; its values pushed (`2^k` a leaf, base values as elements in round `0`); the
 leaves' digests at the fiber indices `qb + j` (`nq` of them); the climb to the round's root, else
-`Merkle`. The values lie from the scratch length before the call. -/
-def openCheck (i qb nq : UInt64) (t : T) : T :=
-  if openShapeOk H i nq then
+`Merkle`. The values lie from the scratch length before the call. When the opening is the caller's
+to check (`custom`), its check instead (`round0`), which pushes one folded value a fiber there. -/
+def openCheck (i cb qb nq : UInt64) (t : T) : T :=
+  if custom H i then Ops.round0 (H := H) t qb nq cb
+  else if openShapeOk H i nq then
     let k := kOf H i
     let w := (1 : UInt64) <<< k
     let ob := Ops.len (H := H) t
@@ -743,8 +753,10 @@ def openCheck (i qb nq : UInt64) (t : T) : T :=
 
 /-- The value of fiber `j` of round `i` (`fold_opened`): the fold of its `2^k` values at
 `ob + j 2^k` by the round's challenges at `cb`, plus `β` times its mask value with a mask claim;
-`q` its index. The fold's layers pushed, the value last. -/
+`q` its index. The fold's layers pushed, the value last. The caller's value `ob + j` when the
+opening is the caller's to check. -/
 def fiberValue (i cb ob j q : UInt64) (t : T) : T :=
+  if custom H i then Ops.push t (Ops.get (H := H) t (ob + j)) else
   let k := kOf H i
   let w := (1 : UInt64) <<< k
   let xinv := Ops.finv H (fpow H (gen H (dOf H i)) q)
@@ -839,12 +851,12 @@ def roundCheck (c0 w0 ra fb i : UInt64) (t : T) : T :=
       let nq := Ops.lenW (H := H) t - qb
       if i + 1 < nRounds H then
         let ob := Ops.len (H := H) t
-        let t := openCheck (H := H) i qb nq t
+        let t := openCheck (H := H) i cb qb nq t
         if dead (H := H) t then t
         else shiftTerms (H := H) ra fb i cb qb nq ob (offOf H (i + 1)) sigma wacc t
       else if i == 0 || !compressed H then
         let ob := Ops.len (H := H) t
-        let t := openCheck (H := H) i qb nq t
+        let t := openCheck (H := H) i cb qb nq t
         if dead (H := H) t then t
         else
           let t := finalFolds (H := H) fb i cb qb nq ob t
