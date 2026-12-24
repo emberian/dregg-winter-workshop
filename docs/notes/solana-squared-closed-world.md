@@ -54,8 +54,15 @@ what crosses. This is an invariant of every step of `apply`. `Ideal` has no step
   counted from the entry alone, which is false of an entry made before that slot. It counts from the later of the two now, and `lease_counts_from` says that this does not move away from who waits.
 * Whatever others send, a settler that keeps the pace of the queue is never refused for what it leaves behind (`many_entries_stop_nobody`); nor are the key holders' silence and a late key a reason
   (`MempoolLive.silence_never_freezes`).
-* A frozen vault pays each deposit that no batch took, each exit, and each account whose holder shows what its key asks (`SolanaSquaredTop.nobody_holds_it`), one transaction for each. This is of the model: that the emitted program accepts what the model allows is not proved, only that what it
-  accepts the model allows.
+* A frozen vault pays each deposit that no batch took, each exit, and each account whose holder shows what its key asks (`SolanaSquaredTop.nobody_holds_it`), one transaction for each. That is of the model.
+* The emitted program does it: `Vault/Accepted` has for five of its handlers that they go through when a user has what can be seen on the chain. `freeze_accepted`: anybody ends a vault whose time is over.
+  `reclaim_accepted`: anybody sends an entry that no batch took back to whom it names. `claim_accepted`: anybody sends an exit to whom it is for, by a path that whoever has the batch's exits can compute. `escape_accepted`:
+  the holder of a Solana account takes it out of a frozen vault alone. And `deposit_accepted`. They rest on `Vault/Progress` (`walk_goes`): when a memory has every fact that one way through a handler needs, and the
+  runtime answers its calls (`Serves`, `Pays`, `Rents`, written from Agave's source as remembered and not compared with it line by line), the handler ends well.
+
+  What they do not say: that the walk of the accounts before a handler goes through, nor that the units of a transaction are enough; that the record of an entry or a batch which nobody closed is still there; and nothing of an
+  exit to whoever settled, of an account of a key, or of an account's way home. After the program the runtime asks once more: an address that has nothing yet cannot be paid less than what an empty account must hold, so a small
+  payment to one waits until somebody funds it.
 
 ## Is this universal composability?
 
