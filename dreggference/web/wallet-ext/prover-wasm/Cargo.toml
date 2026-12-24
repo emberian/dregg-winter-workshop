@@ -53,6 +53,8 @@ opt-level = 3
 opt-level = 2
 [profile.release.package.dsig-keccak-gkr]
 opt-level = 2
+[profile.release.package.dsig-solana-wire]
+opt-level = 2
 
 [profile.test]
 opt-level = 3

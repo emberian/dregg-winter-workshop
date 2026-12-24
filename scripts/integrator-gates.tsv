@@ -897,7 +897,7 @@ census	panzk-passkey	test:binary_half	-	a_system_refuses_a_statement_it_was_not_
 census	panzk-passkey	test:cdj_xorand	-	accepting_a_rejected_text_needs_a_false_transition_row the_circuit_agrees_with_the_automaton_on_the_vectors_and_their_mutations the_suffix_circuit_agrees_with_the_emitted_circuit	light	-	-
 census	panzk-voleith	example:sealed_decision	-	equilibrium::	light	-	-
 census	panzk-zktls	lib	-	byte_class_gadgets_decide_every_byte_at_every_position word_record_limits_cover_header_and_circuit_boundaries	light	-	-
-webprover	dsig-solana-wire	lib	std	prover::code_tests prover::lanes	light	-	-
+webprover	dsig-solana-wire	lib	std	prover::code_tests prover::lanes prover::hashes	light	-	-
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::the_shapes_are_the_rooms solana_squared::step::fold::tests::the_program_checks_its_children	light	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::batches_of_a_room_are_one_proof	heavy	-	--nocapture
 private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture

@@ -72,17 +72,20 @@ node bench.mjs --tamper
 node ../scripts/provers-check.mjs --rounds=5    # the page's workers, with all modules in ../src/wasm
 ```
 
-December 24, 2026, Chrome 162 headless on an Apple M2 Max (12 cores, adapter `apple`, `metal-3`), the machine otherwise at a load of 10 to 20.
+December 24, 2026, Chrome 162 headless on an Apple M2 Max (12 cores, adapter `apple`, `metal-3`), the machine otherwise at a load of 4 to 20.
 
 What a visitor waits for once the module is there: a new worker, an instance of its own, the circuit read, the proof, and the check that the prover makes of it.
 Median of five, ms. The bytes are the same in each row, and the page's own thread is held for 6 to 14 ms at most.
 
 | Proof | 1 thread | 8 threads | 8 threads and GPU |
 |---|---|---|---|
-| A spend of a private note, 80 bits | 683 | 235 | 244 |
-| The same, 128 bits | 602 | 208 | 225 |
-| A spend for the program on Solana, 80 bits | 2,731 | 1,007 | 1,007 |
-| The same, 128 bits | 3,440 | 1,132 | 1,133 |
+| A spend of a private note, 80 bits | 681 | 238 | 242 |
+| The same, 128 bits | 592 | 205 | 211 |
+| A spend for the program on Solana, 80 bits | 795 | 242 | 250 |
+| The same, 128 bits | 1,203 | 326 | 351 |
+| A picture of the studio, by program: agate | 2,099 | 879 | 891 |
+| bloom | 2,083 | 731 | 725 |
+| weave | 1,640 | 685 | 700 |
 
 The prover alone, warm:
 
