@@ -488,7 +488,8 @@ tenth of a second to make), and a signature.
   has the chain sees whether a block may stand where it does, without the batch.
 * **The tip a node holds** is the best by `samasika::better_with` among the chains that have its last locked or certified block, and the last block that a quorum prevoted after that, since somebody may be locked on it. Among
   chains that parted lately that is the longest, by an order in which no two tie, so all that have seen the same blocks hold the same one. Of three or more that parted long ago the pairs are compared one after another, and that
-  their order never matters is not proved. So two winners after one block end in one chain, and the other producer's actions go into a later batch.
+  their order never matters is not proved (Lean `ForkChoice.one_by_one_is_canonical` is of chains that parted lately). So two winners after one block end in one chain, and the other producer's actions go into a later batch.
+  The chains decide which of the two it is, and not the two blocks: a producer that wins again before it hears of the other goes on from its own block, and its chain is then the longer one (`canonicalTip_longest`).
 * **The lock** is a vote of the stake. The producers are the committee, each with one key for its blocks, its votes and its registration, and a vote weighs what stands behind its staker in the
   table by which the block is certified (`Common::weigh`, Lean `Finality.one_lock`). So the quorum turns over with the table, and a member that has left, or was convicted, has a vote of no
   weight. A staker whom the manifest does not name has registered no keys for votes: its stake is in the total and votes for nothing. The votes of the first number without a lock are for a block of that number or any above it, and a lock at a block is

@@ -295,6 +295,62 @@ theorem canonicalTip_congr {p : Params} {now : Nat} {l l' : List Tip} (hd : Hash
     have sb := canonicalTip_spec hb
     rw [ha, hb, canonical_unique sa ⟨(hch b).mpr sb.1, fun u hu => sb.2 u ((hch u).mp hu)⟩]
 
+/-- **The canonical tip has the longest chain of its short range.** So what a reader follows is decided by the chains it
+has seen and not by the blocks of one number: the better of two blocks loses when another stands on the worse one. -/
+theorem canonicalTip_longest {p : Params} {now : Nat} {l : List Tip} {t u : Tip} (h : canonicalTip p now l = some t)
+    (hu : u ∈ l) (hn : u.summary.globalSlot ≤ now) (hs : shortRange p now t u = true) :
+    u.summary.chainLength ≤ t.summary.chainLength := by
+  have hr := (mem_champions.mp (canonicalTip_spec h).1).2 u (mem_candidates.mpr ⟨hu, hn⟩) hs
+  rcases Nat.lt_or_ge t.summary.chainLength u.summary.chainLength with g | g
+  · have := tieRank_of_longer g; omega
+  · exact g
+
+/-- What is left after comparing one after another, in one short range: a tip of the list that none outranks. -/
+theorem one_by_one_best {p : Params} {now : Nat} : ∀ (l : List Tip) (t : Tip),
+    (∀ a, a ∈ t :: l → ∀ b, b ∈ t :: l → shortRange p now a b = true) →
+    l.foldl (selectChain p now) t ∈ t :: l ∧ ∀ u, u ∈ t :: l → tieRank u ≤ tieRank (l.foldl (selectChain p now) t)
+  | [], t, _ => ⟨by simp, fun u hu => by simp at hu; subst hu; exact Nat.le_refl _⟩
+  | c :: l, t, hs => by
+    have key : (selectChain p now t c = t ∨ selectChain p now t c = c) ∧
+        tieRank t ≤ tieRank (selectChain p now t c) ∧ tieRank c ≤ tieRank (selectChain p now t c) := by
+      have hb := better_short (hs c (by simp) t (by simp))
+      unfold selectChain
+      by_cases g : betterChain p now c t = true
+      · have := hb.mp g
+        rw [ite_eq_left g]; exact ⟨.inr rfl, by omega, Nat.le_refl _⟩
+      · have : ¬ tieRank t < tieRank c := fun h => g (hb.mpr h)
+        rw [ite_eq_right g]; exact ⟨.inl rfl, Nat.le_refl _, by omega⟩
+    rw [List.foldl_cons]
+    generalize selectChain p now t c = m at key
+    have sub : ∀ a, a ∈ m :: l → a ∈ t :: c :: l := fun a ha => by
+      rcases List.mem_cons.mp ha with e | h
+      · rcases key.1 with g | g <;> simp [e, g]
+      · simp [h]
+    obtain ⟨hin, hmax⟩ := one_by_one_best l m fun a ha b hb => hs a (sub a ha) b (sub b hb)
+    refine ⟨sub _ hin, fun u hu => ?_⟩
+    have hm := hmax m (by simp)
+    rcases List.mem_cons.mp hu with e | h
+    · rw [e]; omega
+    · rcases List.mem_cons.mp h with e | h
+      · rw [e]; omega
+      · exact hmax u (by simp [h])
+
+/-- **A node that compares each tip it hears of with the one it holds has the canonical one of all it has heard of**, in
+one short range. With `canonicalTip_congr`: two that have heard of the same chains hold the same one, whichever came
+first. -/
+theorem one_by_one_is_canonical {p : Params} {now : Nat} {t : Tip} {l : List Tip} (hd : HashesName (t :: l))
+    (hn : ∀ u, u ∈ t :: l → u.summary.globalSlot ≤ now)
+    (hs : ∀ a, a ∈ t :: l → ∀ b, b ∈ t :: l → shortRange p now a b = true) :
+    canonicalTip p now (t :: l) = some (l.foldl (selectChain p now) t) := by
+  obtain ⟨hin, hmax⟩ := one_by_one_best l t hs
+  have cand : ∀ u, u ∈ t :: l → u ∈ candidates now (t :: l) := fun u hu => mem_candidates.mpr ⟨hu, hn u hu⟩
+  obtain ⟨x, hx⟩ := canonicalTip_exists (p := p) hd (List.ne_nil_of_mem (cand t (by simp)))
+  have hc := mem_champions.mp (canonicalTip_spec hx).1
+  have xin := (mem_candidates.mp hc.1).1
+  have h1 := hc.2 _ (cand _ hin) (hs x xin _ hin)
+  have h2 := hmax x xin
+  rw [hx, hd x xin _ hin (tieRank_hash (by omega))]
+
 /-! ## What goes wrong otherwise -/
 
 /-- A tip of `toyParams` in epoch 1, for the examples. -/
@@ -303,6 +359,14 @@ def exampleTip (length density lock name : Nat) : Tip :=
   ⟨{ genesis toyParams (d 0) (d 0) (d 0) with
       chainLength := length, globalSlot := 100, epoch := 1, slotInEpoch := 40, stakingLock := d lock,
       minWindowDensity := density }, d name⟩
+
+/-- **The better of two blocks is not always followed.** `b` is better than `a`, and `c` is one block after `a`. Whoever
+has seen all three follows `c`, so `a` has the number that `b` would have had. -/
+#tooth tooth_the_better_of_two_loses_to_a_second_block :
+    let a := exampleTip 10 15 1 1
+    let b := exampleTip 10 15 1 2
+    let c := exampleTip 11 15 1 0
+    canonicalTip toyParams 100 [a, b] = some b ∧ canonicalTip toyParams 100 [a, b, c] = some c := by decide +kernel
 
 /-- **Three tips in a circle.** `b` beats `a` on length, `c` beats `b` on density, `a` beats `c` on density. A reader who
 keeps one tip and compares pairwise goes round for ever; `canonicalTip` gives `c` in every order. -/
@@ -338,6 +402,7 @@ clock slot the old tip has fallen below. -/
   decide +kernel
 
 #assert_std_axioms selectChain_comm betterChain_trans_short betterChain_trans_long extension_wins canonicalTip_exists
-  canonicalTip_congr tooth_three_tips_in_a_circle tooth_range_by_length tooth_stored_density_holds_an_old_tip
+  canonicalTip_congr canonicalTip_longest one_by_one_is_canonical tooth_the_better_of_two_loses_to_a_second_block
+  tooth_three_tips_in_a_circle tooth_range_by_length tooth_stored_density_holds_an_old_tip
 
 end PanZk.Zkvm.Samasika

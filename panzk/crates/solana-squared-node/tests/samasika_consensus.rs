@@ -61,6 +61,14 @@ fn locked(n: &NodeCore) -> &[Block] {
     &k.blocks()[..k.locked().saturating_sub(k.first()) as usize]
 }
 
+/// A prevote of a member that knew no quorum's prevotes for its number: the block, and the blocks that had reached the member by then.
+struct Pick {
+    number: u64,
+    member: u32,
+    block: Root,
+    heard: BTreeSet<Root>,
+}
+
 enum Event {
     Packet { from: PeerId, to: PeerId, msg: WireMsg },
     Give(PeerId, NodeIn),
@@ -106,6 +114,14 @@ struct Sim {
     held: Vec<(PeerId, u64, NodeIn)>,
     /// The slots of those that came at once.
     together: BTreeSet<u64>,
+    /// The proofs of won slots are kept back until [`Sim::give`].
+    keep: bool,
+    /// Producers whose letters are kept back, and those letters.
+    silent: BTreeSet<PeerId>,
+    letters: Vec<(PeerId, PeerId, WireMsg)>,
+    /// By member: the blocks that reached it, by their headers' roots.
+    heard: BTreeMap<u32, BTreeMap<Root, Block>>,
+    picks: Vec<Pick>,
     /// The ticket of an order under slot encryption that the first member is told is void, once, in place of what its batch's part says.
     frames: Option<u32>,
     /// What a node refused of a batch's part.
@@ -162,7 +178,7 @@ impl Sim {
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
-            frames: None, refused: vec![],
+            keep: false, silent: BTreeSet::new(), letters: vec![], heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![],
         };
         let t = Instant::now();
         let n = stakes.len() as u32;
@@ -218,10 +234,48 @@ impl Sim {
                 let of = (v.signed.member, l.round, v.ballot.phase as u8 == 1, hex::encode(&v.ballot.batch[..4]));
                 if all.iter().all(|a| (a.1, a.2, a.3, &a.4) != (of.0, of.1, of.2, &of.3)) {
                     all.push((self.now, of.0, of.1, of.2, of.3));
+                    self.pick(l.seq, of.0, of.2, &v.ballot.batch);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Member `member` votes for `batch` for the first time.
+    fn pick(&mut self, number: u64, member: u32, locks: bool, batch: &[u8; 50]) {
+        let node = self.nodes.get(&PeerId::Committee(member)).and_then(Option::as_ref);
+        let free = !locks && node.and_then(|n| n.chain()).is_some_and(|k| k.voting() == Some(number) && k.polka().is_none());
+        let Some(heard) = self.heard.get(&member).filter(|_| free) else { return };
+        if let Some(block) = heard.iter().find(|b| b.1.batch == *batch).map(|b| *b.0) {
+            self.picks.push(Pick { number, member, block, heard: heard.keys().copied().collect() });
+        }
+    }
+
+    /// `msg` reaches member `member`.
+    fn hears(&mut self, member: u32, msg: &WireMsg) {
+        let blocks: &[String] = match msg {
+            WireMsg::ProposeBlock { block_hex, .. } | WireMsg::LockedBlock { block_hex, .. } => std::slice::from_ref(block_hex),
+            WireMsg::ChainBlocks { blocks_hex, .. } => blocks_hex,
+            _ => return,
+        };
+        let of = self.heard.entry(member).or_default();
+        for b in blocks.iter().filter_map(|b| Block::from_bytes(&hex::decode(b).ok()?)) {
+            of.entry(b.header.root()).or_insert_with(|| b.unproved());
+        }
+    }
+
+    /// Let producer `p` have the proof that is kept back for it.
+    fn give(&mut self, p: PeerId) {
+        let (now, rest) = std::mem::take(&mut self.held).into_iter().partition::<Vec<_>, _>(|h| h.0 == p);
+        self.held = rest;
+        now.into_iter().for_each(|(p, _, done)| self.at(self.now + 150, Event::Give(p, done)));
+    }
+
+    /// The blocks of number `seq` that producer `p` has sent or tried to.
+    fn made(&self, p: PeerId, seq: u64) -> Option<Block> {
+        let PeerId::Producer(i) = p else { return None };
+        let k = key(self, i as usize);
+        self.proposed.values().filter_map(|b| b.get(&k)).find(|b| b.seq == seq).cloned()
     }
 
     fn votes(&self, seq: u64) -> &[(u64, u32, u64, bool, String)] {
@@ -246,6 +300,9 @@ impl Sim {
     fn send(&mut self, from: PeerId, to: PeerId, msg: WireMsg) {
         if self.apart.contains(&from) || self.apart.contains(&to) || self.split.contains(&from) != self.split.contains(&to) {
             return;
+        }
+        if self.silent.contains(&from) {
+            return self.letters.push((from, to, msg));
         }
         let framed = self.frames.filter(|_| to == PeerId::Committee(0)).and_then(|t| Self::framed(t, &msg));
         self.frames = self.frames.filter(|_| framed.is_none());
@@ -322,6 +379,9 @@ impl Sim {
                 let proof = m.prove();
                 self.slot_proofs.push((t.elapsed(), proof.as_ref().map_or(0, |p| p.proof.to_bytes().len())));
                 let done = NodeIn::SlotProved { seq: m.seq, slot: m.slot(), proof };
+                if self.keep {
+                    return self.held.push((p, m.seq, done));
+                }
                 if !self.hold {
                     return self.at(self.now + 150, Event::Give(p, done));
                 }
@@ -374,7 +434,12 @@ impl Sim {
                 let ((when, _), e) = e.remove_entry();
                 self.now = self.now.max(when);
                 match e {
-                    Event::Packet { from, to, msg } => self.feed(to, NodeIn::Net { from, msg }),
+                    Event::Packet { from, to, msg } => {
+                        if let (PeerId::Committee(m), Some(Some(_))) = (to, self.nodes.get(&to)) {
+                            self.hears(m, &msg);
+                        }
+                        self.feed(to, NodeIn::Net { from, msg });
+                    }
                     Event::Give(p, input) => self.feed(p, input),
                 }
             }
@@ -534,6 +599,86 @@ fn check_chain(s: &Sim) {
     assert!(s.blocks().len() as u64 <= next);
 }
 
+/// Among all the chains that a member has heard of it votes for a block of the one that the rule takes (Lean `one_by_one_is_canonical`, `canonicalTip_congr`): so says every prevote for `number`
+/// of a member that knew no quorum's. The chains are whole ones: of two blocks of one number the worse may have another after it, and that chain is longer (`canonicalTip_longest`).
+fn votes_go_to_the_best_chain(s: &Sim, number: u64) {
+    for v in s.picks.iter().filter(|v| v.number == number) {
+        let of = |r: &Root| v.heard.get(r).map(|r| &s.heard[&v.member][r]);
+        // From a block down to the one of `number`, as far as the member has them.
+        let line = |r: &Root| std::iter::successors(of(r), |b| of(&b.parent).filter(|_| b.seq > number)).map(|b| (b.header.root(), b.seq, b.parent)).collect::<Vec<_>>();
+        let start = |r: &Root| line(r).last().filter(|b| b.1 == number).map(|b| b.2);
+        let from = start(&v.block).expect("a vote for a block whose chain did not reach the member");
+        let tips: Vec<Tip> = v.heard.iter().filter(|r| start(r) == Some(from)).map(|r| Tip::from(&of(r).unwrap().header)).collect();
+        let best = canonical_tip(&SSQ, tips.iter().map(|t| t.summary.global_slot).max().unwrap(), &tips).unwrap();
+        let chain = line(&best.hash);
+        assert!(chain.iter().any(|b| b.0 == v.block), "member {} voted for {:?} at {number}, and the best chain it had heard of is {chain:?}", v.member, v.block);
+    }
+}
+
+/// The members that voted, with no quorum's prevotes known to them, for a block that the first lock from `number` on is of, when all of `blocks` had reached them.
+fn voters_that_heard(s: &Sim, number: u64, blocks: &[&Block]) -> BTreeSet<u32> {
+    let locked: BTreeSet<Root> = s.blocks()[number as usize..=s.locks[&number].0 as usize].iter().map(|b| b.header.root()).collect();
+    let all = |v: &&Pick| v.number == number && locked.contains(&v.block) && blocks.iter().all(|b| v.heard.contains(&b.header.root()));
+    s.picks.iter().filter(all).map(|v| v.member).collect()
+}
+
+/// The best of `blocks` by themselves.
+fn best_of(blocks: &[&Block]) -> Root {
+    let tips: Vec<Tip> = blocks.iter().map(|b| Tip::from(&b.header)).collect();
+    canonical_tip(&SSQ, tips.iter().map(|t| t.summary.global_slot).max().unwrap(), &tips).unwrap().hash
+}
+
+/// Two producers win slots after one parent, and the one with the worse block wins another before it hears of the better block. All three blocks come to the members at once: they follow the chain of two.
+#[test]
+fn a_second_block_on_the_worse_of_two_winners_takes_the_number() {
+    let mut s = Sim::new();
+    s.until("batches", 60_000, |s| s.settled() >= 2);
+    s.keep = true;
+    let two = |s: &Sim| {
+        let n = s.blocks().len() as u64;
+        let level = s.agree() && (0..5).all(|i| s.producer(i).chain().unwrap().next_seq() == n);
+        let by: Vec<PeerId> = s.held.iter().filter(|h| level && h.1 == n).map(|h| h.0).collect();
+        (by.len() > 1).then(|| (n, [by[0], by[1]]))
+    };
+    s.until("two winners for one number", 400_000, |s| two(s).is_some());
+    let (n, by) = two(&s).unwrap();
+    s.silent = by.into();
+    by.into_iter().for_each(|p| s.give(p));
+    s.until("their blocks", 1_000, |s| by.iter().all(|p| s.made(*p, n).is_some()));
+    let first = by.map(|p| s.made(p, n).unwrap());
+    let best = best_of(&[&first[0], &first[1]]);
+    let worse = usize::from(first[0].header.root() == best);
+    // A producer looks 32 slots back for one it won, so none of these is passed over.
+    for _ in 0..2_000 {
+        if s.made(by[worse], n + 1).is_some() {
+            break;
+        }
+        let now = s.producer(0).chain().unwrap().slot(s.l1.observe_vault().unwrap().slot).unwrap();
+        s.jump(now + 30);
+        s.run(TICK);
+        s.give(by[worse]);
+    }
+    let second = s.made(by[worse], n + 1).expect("another slot for the producer of the worse block");
+    assert_eq!(second.parent, first[worse].header.root());
+    assert!(s.picks.iter().all(|v| v.number != n), "a vote before any block was out");
+    s.silent.clear();
+    for (from, to, msg) in std::mem::take(&mut s.letters) {
+        s.send(from, to, msg);
+    }
+    s.until("a lock", 60_000, |s| s.blocks().len() as u64 > n && s.agree());
+    let all = [&first[0], &first[1], &second];
+    votes_go_to_the_best_chain(&s, n);
+    assert!(voters_that_heard(&s, n, &all).len() >= 3, "a quorum has three members at least");
+    assert_eq!((best_of(&all), s.blocks()[n as usize].header.root()), (second.header.root(), first[worse].header.root()));
+    assert_eq!(s.locks[&n].0, n + 1, "one lock is of both");
+    // The others that won meanwhile go on.
+    s.keep = false;
+    s.held.iter().map(|h| h.0).collect::<BTreeSet<_>>().into_iter().for_each(|p| s.give(p));
+    s.until("them on L1", 120_000, |s| s.settled() > n + 1 && s.agree());
+    check_chain(&s);
+    assert!(s.acts.iter().all(|a| !a.1.starts_with("Slash")));
+}
+
 #[test]
 fn five_producers_make_one_chain() {
     let start = Instant::now();
@@ -571,11 +716,10 @@ fn five_producers_make_one_chain() {
     let n = n.expect("a batch of one of the two");
     let first: Vec<&Block> = s.proposed.values().flat_map(|p| p.values()).filter(|b| b.seq == n && s.together.contains(&b.slot())).collect();
     assert!(first.len() > 1);
-    // All that have heard both take the same one (Lean `canonicalTip_congr`).
+    // All that have heard both take one chain. It has the better of the two, unless one of the producers has already gone on from its own.
     let b = &s.blocks()[n as usize];
-    let tips: Vec<Tip> = first.iter().map(|b| Tip::from(&b.header)).collect();
-    let best = canonical_tip(&SSQ, tips.iter().map(|t| t.summary.global_slot).max().unwrap(), &tips).unwrap();
-    assert_eq!(best.hash, b.header.root(), "another of two winners than everybody's");
+    votes_go_to_the_best_chain(&s, n);
+    assert!(voters_that_heard(&s, n, &first).len() >= 3, "a quorum has three members at least");
     println!("  batch {n}: slots {:?} were won, and producer {} has the batch", first.iter().map(|b| (b.slot(), who(&s, &b.producer))).collect::<Vec<_>>(), who(&s, &b.producer));
     check_chain(&s);
     step("two winners made one chain", &s);
