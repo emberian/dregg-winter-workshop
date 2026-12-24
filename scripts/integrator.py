@@ -316,19 +316,6 @@ class Memory:
         S["need"][key] = max(res["peak"], 300) if res["status"] != "oom" else MEM_SUM * 1024
         return res
 
-    @contextlib.contextmanager
-    def share(self, gb):
-        """A fixed part of the sum, whatever the run inside may use."""
-        with self.cv:
-            self.cv.wait_for(lambda: self.free >= gb)
-            self.free -= gb
-        try:
-            yield
-        finally:
-            with self.cv:
-                self.free += gb
-                self.cv.notify_all()
-
 
 MEMORY = Memory()
 
@@ -1121,6 +1108,9 @@ def run_merged(src, gs, lg, who, view):
     out = {}
     for g in gs:
         mine = want[g["id"]]
+        if res["status"] == "timeout" and (mine & long) - end.keys():      # its own test kept the run to its limit: to the slow loop
+            out[g["id"]] = {k: res[k] for k in ("status", "secs", "peak", "log")} | {"note": "", "why": []}
+            continue
         if not mine <= end.keys() or any(end[n] == "FAILED" and n not in said for n in mine):
             continue
         bad = sorted(n for n in mine if end[n] == "FAILED")
@@ -1488,9 +1478,8 @@ def answer(j, lg, view):
     """Run one request, queued as `j`, and leave its reply."""
     exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
     try:
-        # It may use as much as any run, but counts for little: one that took the whole sum kept a batch's tests waiting for minutes.
-        with MEMORY.share(3):
-            res = run_gate(GATE / "src", j, exes, f"{MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view)
+        # Beside the sum of the batch's runs (MEMORY): it neither waits for them nor they for it. The slice bounds both.
+        res = run_gate(GATE / "src", j, exes, "10G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view)
         if j["behind"] and res["status"] != "green":
             res["note"] = f"(on artifacts of {j['behind'][:9]}) " + res["note"]
     except Exception:
