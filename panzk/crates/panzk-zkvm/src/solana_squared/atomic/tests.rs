@@ -148,6 +148,15 @@ impl Net {
         proofs
     }
 
+    /// `by` adds `n` to the account at `key`, whose state is `is`.
+    fn fund(&mut self, b: &mut Batch, key: Root, lane: LaneKey, is: LaneState, by: u8, asset: u64, n: u64) -> Vec<Proof> {
+        let leg = LaneLeg { key: lane, before: is, agreed: None, action: Move::Fund };
+        self.act(b, vec![
+            (at(by), PLAIN, moves(asset, -(n as i64)), signed(by)),
+            (key, is.commitment(), moves(asset, n as i64), shows(move |_| Proof::Lane(Box::new(leg.clone())))),
+        ])
+    }
+
     /// `payer` moves what it gives in `lane` into a new account under the step's key. Its address.
     fn lock(&mut self, t: &Terms, lane: LaneKey) -> Root {
         let (p, vk, mut made) = (t.parties[lane.party as usize], vk_of(&VkDesc::Lane(lane)), None);
@@ -156,11 +165,7 @@ impl Net {
             b.register(vk).unwrap();
             let key = b.create(vk, None, LaneState::Locked.commitment(), 0).unwrap();
             made = Some(key);
-            let fund = LaneLeg { key: lane, before: LaneState::Locked, agreed: None, action: Move::Fund };
-            net.act(b, vec![
-                (at(payer), PLAIN, moves(p.asset, -(p.amount as i64)), signed(payer)),
-                (key, LaneState::Locked.commitment(), moves(p.asset, p.amount as i64), shows(move |_| Proof::Lane(Box::new(fund.clone())))),
-            ])
+            net.fund(b, key, lane, LaneState::Locked, payer, p.asset, p.amount)
         })
         .unwrap();
         made.unwrap()
@@ -454,7 +459,10 @@ fn a_deed_for_money_across_instances_with_a_change_of_stakes_on_the_way() {
     assert!(why(w.money.take(money, &w.agreed, m, Outcome::Commit, both.to_vec(), ALICE, PRICE - 1)).contains("pays"));
     w.pays(0, deed, Outcome::Commit, &both).unwrap();
     w.pays(1, money, Outcome::Commit, &both).unwrap();
-    assert!(why(w.pays(1, money, Outcome::Commit, &both)).contains("it has paid"));
+    // The same words take nothing from it again, whatever comes there later.
+    let mut more = w.money.clone();
+    more.batch(true, |net, b| net.fund(b, money, m, LaneState::Done, ALICE, asset_of(&mint(MONEY)), PRICE)).unwrap();
+    assert!(why(more.take(money, &w.agreed, m, Outcome::Commit, both.to_vec(), ALICE, PRICE)).contains("it has paid"));
     assert_eq!([w.deed.holds(ALICE, DEED), w.deed.holds(BO, DEED)], [0, 1]);
     assert_eq!([w.money.holds(ALICE, MONEY), w.money.holds(BO, MONEY)], [i128::from(PRICE), 1_000 - i128::from(PRICE)]);
 }
