@@ -91,7 +91,7 @@
 //! `2K + 2G + 1` bit claims `(2K + 2G) / 2^320`, the bit sum-check `12 / 2^320`, the gathers
 //! `2 (m + mm) / 2^320` for `2^m` segment words and `2^mm` mask words. Lean proves the sum of
 //! these, `Dsig.Spine.IntMulExponent.errorNumerator`, for the receiver composed step by step
-//! (`Dsig.Spine.IntMulSound.Compose`, `Plan.chain`): `Dsig.Spine.IntMulSound.chain_count_generator`
+//! (`Dsig.Spine.IntMulSound.Compose`, `Plan.chain`): `Dsig.Spine.IntMulSound.chain_count_field`
 //! (in `Dsig.Spine.IntMulSound.Sound`) says that for every prover strategy, if some row of some
 //! group of the committed segment does not hold, the challenge tuples on which the receiver
 //! accepts with true evaluation claims on the segment and the mask are at most

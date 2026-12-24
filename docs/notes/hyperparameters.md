@@ -399,7 +399,7 @@ Per round, with `l` list members (17-105 in the rows) and `q = 2^b`:
 | ring switch | `(b - 1) l` (`319 l` at 320) | counted, proved (`binPcs_ring_switch_sound`, at 320) |
 | fold and tail sum-check rounds | `2 l` | counted, proved (`affOk`, `OpeningRbr`) |
 | proximity gap (`[CWYZ26]` Thm 4.10, each level) | `l_B q + D^2 + ...` over `q^2` | cited theorem, conditional (`CWYZ26_AffineBaseFoldSound`) |
-| multiplier (`chain_count_generator`) | `errorNumerator`: about 2,100-2,900 | counted, proved, over `GF(2^320)` with its generator |
+| multiplier (`chain_count_field`) | `errorNumerator`: about 2,100-2,900 | counted, proved, over `GF(2^320)` with its generator |
 | hash coprocessor skip zerocheck (`skipZerocheck_count`) | `(V - min 8 V) + (M - 1) + 255 + 3 V`: under 400 | counted, proved |
 | channel grand product (`ufd_channel_eval_sound_bound`) | `max(emits, recvs)`: one coin against degree `N` | counted, proved |
 | hiding public-input batch, zero-check (`UniformZkVerifySound`) | `64 |pubIo| - 1`; `4 (rowVars + 6)` | counted, proved |

@@ -292,7 +292,7 @@ pub enum RecordSource {
 /// A host segment, the record its next lane is read at, and its ports. A port's first value word
 /// is its own `en` word, so an enabled port's tuple is never the zero tuple: that is what refuses an
 /// enabled port at the last lane, whose next record is the zero tuple (Lean
-/// `PanZk.Zkvm.PortChecks.tooth_last_zero_tuple` is the call this rules out).
+/// `PanZk.Zkvm.PortChecks.tooth_group_last_zero_tuple` is the call this rules out).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdjacentHost {
     pub seg: SegId,

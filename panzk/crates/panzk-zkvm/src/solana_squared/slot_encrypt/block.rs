@@ -25,8 +25,8 @@
 //! equal parts (the remainder one unit each to the lowest voided tickets) and
 //! every other reservation is returned. A sender whose ciphertext opens pays
 //! nothing for the key set, whatever others did; the spoilers together pay
-//! exactly what the key set costs. Lean `SlotEncryption.settle_charges_cost`,
-//! `settle_opened_free`.
+//! exactly what the key set costs. Lean
+//! `SlotEncryption.void_settle_honest_free_and_spoilers_cover_exact_cost`.
 use super::{Committee, Error, Hash, Release};
 use std::collections::BTreeMap;
 

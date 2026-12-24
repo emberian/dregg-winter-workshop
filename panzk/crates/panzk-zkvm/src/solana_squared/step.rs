@@ -1126,8 +1126,7 @@ impl ProvingTape {
     }
 }
 
-/// Permissionlessly prove a locked batch directly from its ZODA-published DA bytes (`published`) when an
-/// operator's L1 lease lapses (`FractalSolanaSquared.lease_lapse_opens_proving`).
+/// Prove a batch from the bytes that were published of it (`published`), as anybody can who has them: nothing else of whoever made the batch goes in.
 pub fn prove_published_da_l1(
     inst: &Root,
     pre: &Root,

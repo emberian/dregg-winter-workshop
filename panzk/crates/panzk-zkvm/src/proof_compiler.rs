@@ -2233,8 +2233,7 @@ mod tests {
     const UPGRADE_WIT: &str = include_str!("../artifacts/zklean_upgrade.zlwit");
 
     /// Build a realistic unoptimized multi-branch + Nat arithmetic + scaffolding `.zolean`
-    /// witness proving `And (And Q Q) (And Q Q)` (`Q := EqNat (Nat.add 5 5) 10`), mirroring
-    /// `PanZk.ZkLean.ProofCompiler.showcaseRawProof` in `ProofCompiler.lean`.
+    /// witness proving `And (And Q Q) (And Q Q)` (`Q := EqNat (Nat.add 5 5) 10`).
     fn build_multibranch_unoptimized_witness() -> (HolographicEnv, ZoleanWitness, u32) {
         build_clean_multibranch_witness()
     }

@@ -143,7 +143,7 @@ under ~20% are noise (the lookup `merkle 512` at one thread took 166 ms in the `
   `succEval_bits` and `succ_sum` (the verifier's closed form is the successor relation's
   extension, the identity the lane batch uses). Teeth over `Int`: a holding chain, a chain whose
   second row disagrees, an enabled port at the last lane, a swapped companion row, and
-  `tooth_last_zero_tuple` (an enabled port holding the zero tuple at the last lane would pass:
+  `tooth_group_last_zero_tuple` (an enabled port holding the zero tuple at the last lane would pass:
   the reason for the co's "first value is the `en` word" check).
 * Not in Lean: the lane batch's and word batch's sum-checks composed with `shift_check_sound`
   (they are ordinary claim batches, `claim_batch_sound`'s shape), a compiled book with an adjacent

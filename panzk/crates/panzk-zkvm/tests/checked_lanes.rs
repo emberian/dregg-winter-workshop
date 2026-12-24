@@ -14,7 +14,7 @@
 //! * the ends: lane 0's input state is the public start state, the last lane's output state the
 //!   public end state.
 //!
-//! In Lean, `SolanaLift.Checked.lanes_chain` turns the rows of every lane and the chain link into
+//! In Lean, `SolanaLift.Checked.checkedLanes_chain` turns the rows of every lane and the chain link into
 //! consecutive steps of `Relation checkedStep checkedPorts`, and `checked_relation_executes` makes
 //! each step a run of the certified program bytes (105 sBPF instructions).
 //!
