@@ -29,17 +29,19 @@ structure Grown (m m' : Memory) : Prop where
   stack : m'.stack.size = m.stack.size
   heap : m'.heap.size = m.heap.size
   rodata : m'.rodata = m.rodata
+  /-- A region grows as long as the transaction may. -/
+  cap : m.resizeDelta ≤ maxAccountDataGrowthPerTxn → m'.resizeDelta ≤ maxAccountDataGrowthPerTxn
 
 namespace Grown
 
-theorem refl (m : Memory) : Grown m m := ⟨rfl, fun _ r h => ⟨r, h, rfl, Nat.le_refl _, fun _ => rfl⟩, rfl, rfl, rfl, rfl⟩
+theorem refl (m : Memory) : Grown m m := ⟨rfl, fun _ r h => ⟨r, h, rfl, Nat.le_refl _, fun _ => rfl⟩, rfl, rfl, rfl, rfl, id⟩
 
 theorem trans {a b c : Memory} (h : Grown a b) (g : Grown b c) : Grown a c :=
   ⟨g.count.trans h.count, fun i r hr => by
     obtain ⟨r1, h1, w1, s1, d1⟩ := h.parts i r hr
     obtain ⟨r2, h2, w2, s2, d2⟩ := g.parts i r1 h1
     exact ⟨r2, h2, w2.trans w1, Nat.le_trans s1 s2, fun e => (d2 (w1.trans e)).trans (d1 e)⟩,
-    g.tally.trans h.tally, g.stack.trans h.stack, g.heap.trans h.heap, g.rodata.trans h.rodata⟩
+    g.tally.trans h.tally, g.stack.trans h.stack, g.heap.trans h.heap, g.rodata.trans h.rodata, fun c => g.cap (h.cap c)⟩
 
 theorem fits {a b : Memory} (h : Grown a b) {l : Loc} {n : Nat} (f : Fits a l n) : Fits b l n := by
   rcases f with f | f
@@ -86,7 +88,7 @@ theorem grown_grow (m : Memory) (c : MemCfg) (va : U64) (n : Nat) : Grown m (m.g
           · exact .refl _
           · rename_i gw g
             simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or, Bool.not_eq_false] at gw
-            refine ⟨by simp, fun i r h => ?_, ?_, rfl, rfl, rfl⟩
+            refine ⟨by simp, fun i r h => ?_, ?_, rfl, rfl, rfl, fun c => by show m.resizeDelta + _ ≤ _; omega⟩
             · simp only [Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds]
               split
               · rename_i e; subst e
@@ -103,7 +105,7 @@ theorem grown_grow (m : Memory) (c : MemCfg) (va : U64) (n : Nat) : Grown m (m.g
 theorem grown_set (m : Memory) (r : RegionId) (D : ByteArray) (s : D.size = (m.bytes r).size) (w : ∀ i x, r = .input i → m.input[i]? = some x → x.writable = true) : Grown m (m.setBytes r D) := by
   cases r with
   | input i =>
-    refine ⟨by simp [Memory.setBytes], fun j x hx => ?_, ?_, rfl, rfl, rfl⟩
+    refine ⟨by simp [Memory.setBytes], fun j x hx => ?_, ?_, rfl, rfl, rfl, id⟩
     · simp only [Memory.setBytes, Array.getElem?_modify, hx]
       split
       · rename_i e; subst e
@@ -122,8 +124,8 @@ theorem grown_set (m : Memory) (r : RegionId) (D : ByteArray) (s : D.size = (m.b
         have hk : i < m.input.size := by simpa using h2
         rw [s, bytes_input (Array.getElem?_eq_getElem hk)]
       · rfl
-  | stack => exact ⟨rfl, fun _ r h => ⟨r, h, rfl, Nat.le_refl _, fun _ => rfl⟩, rfl, s, rfl, rfl⟩
-  | heap => exact ⟨rfl, fun _ r h => ⟨r, h, rfl, Nat.le_refl _, fun _ => rfl⟩, rfl, rfl, s, rfl⟩
+  | stack => exact ⟨rfl, fun _ r h => ⟨r, h, rfl, Nat.le_refl _, fun _ => rfl⟩, rfl, s, rfl, rfl, id⟩
+  | heap => exact ⟨rfl, fun _ r h => ⟨r, h, rfl, Nat.le_refl _, fun _ => rfl⟩, rfl, rfl, s, rfl, id⟩
   | _ => exact .refl _
 
 /-! ## Related states -/
