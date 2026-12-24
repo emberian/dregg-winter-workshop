@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The desk, called as the wallet's page calls it (`src/names.ts`): whose directory it takes, and what it says of a saved name that is not what it was.
+use dsig_binfield::BinZkProfile;
+use dsig_realcrypto::mlkem_diversified::Wallet;
+use oblivious_naming::job::Job;
+use oblivious_naming::{DirectoryRoot, ObliviousDirectory, ZeroRevealProofBackend, ZeroRevealTx, ledger};
+use serde_json::{Value, json};
+use solana2_names::Desk;
+
+const INSTANCE: [u8; 32] = [7; 32];
+const STUDIO: [u8; 50] = [9; 50];
+const LETTERS: [u8; 32] = [3; 32];
+
+/// Whoever has `secret` registers `name`.
+fn registers(d: &mut ObliviousDirectory, name: &str, secret: u8) {
+    let wallet = Wallet::from_seed(&[secret; 32], &[secret; 32]);
+    let payment = wallet.address(&wallet.index(&[secret; 8])).0;
+    let secret = [secret; 32];
+    let job = Job { secret, random: secret, scope: ledger::scope(&INSTANCE), guardians: [0; 32], replaces: None, account: secret, solana: secret, payment, name: name.into() };
+    d.apply_tx(&ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::UniformPlan(BinZkProfile::Everyday80)).unwrap()).unwrap();
+}
+
+/// What a node publishes in `epoch` of a directory with these names and their owners.
+fn published(names: &[(&str, u8)], epoch: u64) -> (DirectoryRoot, Vec<u8>) {
+    let mut d = ObliviousDirectory::new(ledger::scope(&INSTANCE), ledger::DEPTH, 50).unwrap();
+    names.iter().for_each(|(name, owner)| registers(&mut d, name, *owner));
+    let root = (0..epoch).map(|k| d.finalize_epoch(k + 1).unwrap()).last().unwrap();
+    assert_eq!(root.epoch, epoch);
+    (root, d.published())
+}
+
+/// The call that shows `r` as what the ledger's own account says.
+fn shows(r: &DirectoryRoot) -> Value {
+    let state = ledger::state(&ledger::names(r, &LETTERS, 4), &STUDIO);
+    json!({ "root": hex::encode(r.to_bytes()), "lettersChain": hex::encode(LETTERS), "letters": "4", "studio": hex::encode(STUDIO), "account": hex::encode(ledger::ACCOUNTS[0]),
+        "state": hex::encode(state), "instance": hex::encode(INSTANCE) })
+}
+
+fn call(d: &mut Desk, request: Value, blob: &[u8]) -> Result<Value, String> {
+    d.call(request.to_string().as_bytes(), blob).map(|(v, _)| v)
+}
+
+fn finds(d: &mut Desk, name: &str) -> Result<Value, String> {
+    call(d, json!({ "find": { "name": name } }), &[])
+}
+
+/// The desk takes this directory, all of it.
+fn takes(d: &mut Desk, (root, all): &(DirectoryRoot, Vec<u8>)) {
+    call(d, json!({ "root": shows(root) }), &[]).unwrap();
+    call(d, json!("whole"), all).unwrap();
+}
+
+#[test]
+fn a_directory_is_the_ledgers_own_and_no_older_than_the_last() {
+    let (early, late) = (published(&[("alice", 1)], 2), published(&[("alice", 1), ("bob", 2)], 3));
+    let d = &mut Desk::default();
+    let mut refused = |field: &str, value: String, why: &str| {
+        let mut r = shows(&late.0);
+        r[field] = value.into();
+        let e = call(d, json!({ "root": r }), &[]).unwrap_err();
+        assert!(e.contains(why), "{field}: {e}");
+    };
+    refused("instance", hex::encode([8; 32]), "another ledger's");
+    for (field, value) in [
+        ("root", hex::encode(early.0.to_bytes())),
+        ("lettersChain", hex::encode([4; 32])),
+        ("letters", "5".into()),
+        ("studio", hex::encode([8; 50])),
+        ("state", hex::encode([0; 32])),
+        // Anybody can have an account with a state of their choice.
+        ("account", hex::encode([1; 32])),
+    ] {
+        refused(field, value, "is not the ledger's");
+    }
+    assert!(finds(d, "alice").is_err(), "nothing was taken");
+
+    call(d, json!({ "root": shows(&late.0) }), &[]).unwrap();
+    assert!(call(d, json!("whole"), &early.1).is_err(), "the names of another root");
+    let mut other = late.1.clone();
+    *other.last_mut().unwrap() ^= 1;
+    assert!(call(d, json!("whole"), &other).is_err(), "a record that is not under the root");
+    call(d, json!("whole"), &late.1).unwrap();
+    assert_eq!(finds(d, "bob").unwrap()["account"], hex::encode([2; 32]));
+    assert_eq!(finds(d, "carol"), Ok(Value::Null));
+    assert!(call(d, json!({ "root": shows(&early.0) }), &[]).unwrap_err().contains("older directory"));
+    assert_eq!(finds(d, "bob").unwrap()["name"], "bob", "it keeps the one it had");
+}
+
+#[test]
+fn a_saved_name_that_is_not_what_it_was_is_said() {
+    let d = &mut Desk::default();
+    takes(d, &published(&[("alice", 1), ("bob", 2)], 1));
+    let pin = |d: &mut Desk, what: &str, petname: &str| call(d, json!({ what: { "petname": petname } }), &[]);
+    assert!(pin(d, "pin", "Mum").is_err(), "nobody was looked up");
+    finds(d, "alice").unwrap();
+    for hidden in ["", "Mum\u{202e}", "M\u{200b}um"] {
+        assert!(pin(d, "pin", hidden).is_err(), "{hidden:?}");
+    }
+    pin(d, "pin", "Mum").unwrap();
+    assert!(pin(d, "pin", "Mother").unwrap_err().contains("“Mum”"), "the same person twice");
+    finds(d, "bob").unwrap();
+    // With a Cyrillic letter for the M.
+    assert!(pin(d, "pin", "\u{41c}um").unwrap_err().contains("“Mum”"), "a name that looks like one there is");
+    let mum = finds(d, "alice").unwrap();
+    assert_eq!((&mum["petname"], &mum["warning"]), (&json!("Mum"), &Value::Null));
+
+    // The book is the same after it was put away, and is none with another digest.
+    let (book, bytes) = d.call(b"\"pins\"", &[]).unwrap();
+    assert!(call(&mut Desk::default(), json!({ "book": { "digest": hex::encode([0; 32]) } }), &bytes).is_err());
+    let d = &mut Desk::default();
+    assert_eq!(call(d, json!({ "book": { "digest": book["digest"] } }), &bytes).unwrap(), book);
+
+    // The name has another owner: whoever pays "Mum" is told, and she is Mum again only when the user says so.
+    takes(d, &published(&[("alice", 5), ("bob", 2)], 2));
+    let changed = finds(d, "alice").unwrap();
+    assert_eq!((&changed["petname"], &changed["account"]), (&Value::Null, &json!(hex::encode([5; 32]))));
+    assert!(changed["warning"].as_str().unwrap().contains("another owner"), "{changed}");
+    finds(d, "bob").unwrap();
+    assert!(pin(d, "repin", "Mum").unwrap_err().contains("another name"), "bob is not who was saved");
+    finds(d, "alice").unwrap();
+    pin(d, "repin", "Mum").unwrap();
+    assert_eq!(finds(d, "alice").unwrap()["petname"], "Mum");
+
+    // A directory without a saved name is said to be one, not a name nobody has.
+    takes(d, &published(&[("bob", 2)], 3));
+    assert!(finds(d, "alice").unwrap_err().contains("“Mum”"));
+    pin(d, "unpin", "Mum").unwrap();
+    assert_eq!(finds(d, "alice"), Ok(Value::Null));
+}

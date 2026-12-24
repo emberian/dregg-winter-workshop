@@ -390,7 +390,8 @@ ssq12-solanasquared	panzk-zkvm	lib	-	solana_squared::	light	-	-
 ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	a_ nothing_is published_data	light	-	--nocapture
 samasika-l1	panzk-zkvm	test:solana_squared_e2e	-	staking::	light	-	--nocapture
 samasika-l1	dsig-solana-wire	lib	std	samasika::	light	-	-
-ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	deposit_batch an_upgrade	heavy	-	--nocapture
+ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	deposit_batch	heavy	-	--nocapture
+ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	an_upgrade	heavy	-	--nocapture
 ssq14-step-book	panzk-zkvm	lib	-	solana_squared::step::tests::	light	-	-
 ssq27-orders	panzk-zkvm	lib	-	solana_squared::fission::	light	-	-
 ssq27-orders	panzk-zkvm	test:solana_squared_fission	-	orders_of a_pools	light	-	-
@@ -403,7 +404,11 @@ ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks l1_refuses	light	-
 ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks_the_proof_of_a_hundred_actions	heavy	-	--ignored --nocapture
 ssq26-l1-claims	panzk-zkvm	lib	-	solana_squared::step::l1_claims::	light	-	--nocapture
 ssq26-l1-claims	dsig-solana-wire	lib	std	wind_out::	light	-	-
-ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_settles_claims l1_finds_out a_dead_committee a_frozen_vault proved::	heavy	-	--nocapture
+ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_settles_claims	heavy	-	--nocapture
+ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_finds_out	heavy	-	--nocapture
+ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	a_dead_committee	heavy	-	--nocapture
+ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	a_frozen_vault	heavy	-	--nocapture
+ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	proved::	heavy	-	--nocapture
 ssq-closed	dsig-slab	lib	-	keccak_in_place::	light	-	-
 ssq-closed	panzk-zkvm	lib	-	solana_squared::step::closed:: a_closed_batch	light	-	--nocapture
 ssq-closed	panzk-zkvm	test:solana_squared_e2e	-	closed::	light	-	--nocapture
@@ -601,7 +606,6 @@ census	dsig-solana-wire	lib	std	prover::hvzk_tests slbc::tests pcs::tests sealed
 census	dsig-solana-wire	test:evm_field_kats	-	-	light	-	-
 census	solana-squared-node	test:samasika_consensus	-	what_a_node_holds_to calls_for_blocks_that_nobody	light	-	--nocapture
 census	solana-squared-node	test:chaos_netsim	-	an_empty_purse_does_not	light	-	--nocapture
-census	solana-squared-node	test:multi_node_e2e	-	agile::an_account_outlives	heavy	-	--nocapture --test-threads=1
 census	solana-squared-node	test:onion_e2e	-	-	light	-	--nocapture
 census	solana-squared-node	lib	-	onion::tests claims::tests bounty::tests core::observer::tests core::producers::tests	light	-	--nocapture
 census	dreggference-sdk	test:svm_e2e	-	-	light	-	-
@@ -672,3 +676,4 @@ census	dsig-piop	test:law1_ast_gate	-	-	light	-	-
 one-network	panzk-zkvm	lib	-	l1_follows_an_account proofs_for_l1 solana_squared::tree::	light	-	--nocapture
 one-network	solana-squared-node	lib	-	accounts_and_private_notes_settle_by_proofs	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 one-network	solana-squared-node	test:multi_node_e2e	-	one_network::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
+names	path:dreggference/web/wallet-ext/names-wasm	test:desk	-	-	light	-	-

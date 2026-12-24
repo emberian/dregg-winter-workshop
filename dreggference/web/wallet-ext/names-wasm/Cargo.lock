@@ -1147,6 +1147,7 @@ name = "solana2-names"
 version = "0.1.0"
 dependencies = [
  "dsig-binfield",
+ "dsig-realcrypto",
  "getrandom",
  "hex",
  "oblivious-naming",

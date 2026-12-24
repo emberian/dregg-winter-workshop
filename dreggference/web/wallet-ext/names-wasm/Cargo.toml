@@ -20,7 +20,13 @@ zeroize = "1"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom-02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 
+[dev-dependencies]
+dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
+
 [workspace]
+
+[profile.test]
+opt-level = 3
 
 [profile.release]
 opt-level = "s"
