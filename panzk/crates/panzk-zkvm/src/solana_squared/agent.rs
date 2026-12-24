@@ -223,6 +223,7 @@ pub enum Move {
     Fulfil { keeper: Key, receipt: Receipt },
     Collect { place: u64 },
     Lapse { place: u64 },
+    /// The next mind begins with the memory that the last one left: a reflex reads the first words as the counts of its rules.
     Adopt(Mind),
 }
 
@@ -612,9 +613,13 @@ impl Terms {
             && self.words <= MOST_WORDS
     }
 
-    /// Whether an agent can have this mind to begin with. A brain has places for so many letters of so many words, and somebody has to have the time to prove.
+    /// Whether an agent can have this mind to begin with. A reflex counts how often its rule `j` fired in word `j` of the memory, so it needs a word for each rule. A brain has
+    /// places for so many letters of so many words, and somebody has to have the time to prove.
     pub fn suits(&self, mind: &Mind) -> bool {
-        matches!(mind, Mind::Reflex(_)) || (self.room <= brain::LETTERS as u64 && self.words <= brain::WORDS as u64 && self.lapse >= LEAST_TO_PROVE)
+        match mind {
+            Mind::Reflex(rules) => rules.len() as u64 <= self.words,
+            Mind::Vk(_) => self.room <= brain::LETTERS as u64 && self.words <= brain::WORDS as u64 && self.lapse >= LEAST_TO_PROVE,
+        }
     }
 
     /// What of a call's payment comes back as the fee of its answer.

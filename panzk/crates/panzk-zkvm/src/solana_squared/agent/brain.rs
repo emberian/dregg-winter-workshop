@@ -43,6 +43,7 @@ pub struct Brain {
     circuit: LoadedSlabCircuit,
     slbc: Vec<u8>,
     slrn: Vec<u8>,
+    key: Digest,
 }
 
 impl std::fmt::Debug for Brain {
@@ -131,7 +132,8 @@ impl Brain {
         if circuit.pub_io_len() != GIVEN + GIVES {
             return Err("a circuit that is no brain: its public words are not a prompt's and a thought's".into());
         }
-        Ok(Brain { circuit, slbc, slrn })
+        let key = digest50(b"solana-squared.agent-brain/v2", &[circuit.digest50(), &slrn]);
+        Ok(Brain { circuit, slbc, slrn, key })
     }
 
     /// The network that reads letters. A letter for it is a `1`, the lamports that it asks for, and its text ([`letter`]).
@@ -143,9 +145,9 @@ impl Brain {
         })
     }
 
-    /// The key that an agent has this brain by.
+    /// The key that an agent has this brain by: a digest of the circuit and of its run order, so whoever has the key has what it takes to run the brain.
     pub fn digest(&self) -> Digest {
-        digest50(b"solana-squared.agent-brain/v1", &[self.circuit.digest50()])
+        self.key
     }
 
     pub fn parts(&self) -> (&[u8], &[u8]) {

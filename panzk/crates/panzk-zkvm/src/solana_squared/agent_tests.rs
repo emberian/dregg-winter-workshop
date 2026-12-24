@@ -354,6 +354,24 @@ fn a_network_reads_letters_and_the_terms_hold_when_it_is_fooled() {
     assert!(t.suits(&s.mind) && !Terms { room: 9, ..t }.suits(&s.mind));
 }
 
+/// A brain that nobody can run is another brain: with the network's circuit and no run order it has a key of its own, so it does not take the network's place.
+#[test]
+fn a_brains_key_is_of_its_run_order_too() {
+    let (slbc, slrn) = Brain::letters().parts();
+    let same = Brain::load(slbc.to_vec(), slrn.to_vec()).unwrap();
+    assert_eq!(same.digest(), Brain::letters().digest());
+    let idle = Brain::load(slbc.to_vec(), vec![]).unwrap();
+    assert_ne!(idle.digest(), Brain::letters().digest());
+}
+
+/// A rule's count is in the word of the memory at its place, so an agent that keeps fewer words than it has rules would forget it.
+#[test]
+fn a_reflex_has_a_word_for_the_count_of_each_rule() {
+    let rule = Rule { tag: Some(1), odds: 256, times: 1, does: vec![] };
+    let mind = Mind::Reflex(vec![rule; 3]);
+    assert!(Terms { words: 3, ..terms() }.suits(&mind) && !Terms { words: 2, ..terms() }.suits(&mind));
+}
+
 /// The context that Lean `Kat` has for a call.
 #[test]
 fn a_context_is_leans() {
