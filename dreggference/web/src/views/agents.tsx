@@ -61,7 +61,7 @@ export function Agents(p: { chain: Chain; session: Session; at: string }) {
   return <>
     <h1>An agent that nobody has the key of</h1>
     <p class="lead">This account holds SOL, reads letters and decides whom to pay. There is no private key to it: its address is made from its rules. Anybody can have it read its letters, and nobody, its author included, can make it break the rules.</p>
-    <Show when={here()} fallback={<p class="empty">This network has no agent at the moment.</p>}>{a => <One chain={chain} session={session} a={a()} />}</Show>
+    <Show when={here()} fallback={<p class="empty">This network has no agent.</p>}>{a => <One chain={chain} session={session} a={a()} />}</Show>
     <Show when={all().length > 1}><Panel title="Other agents here"><div class="scroll"><table><thead><tr><th scope="col">Agent</th><th scope="col">Mind</th><th scope="col">Treasury</th><th scope="col">Episodes</th></tr></thead><tbody>
       <For each={all().filter(x => x.address !== here()?.address)}>{x => <tr><td><a class="mono" href={"#/agents/" + x.address}>{base58(x.address).slice(0, 8)}…</a></td><td>{x.mind.is === "brain" ? "A network" : some(x.mind.rules.length, "rule")}</td><td class="n">{sol(x.treasury)}</td><td class="n">{x.episodes}</td></tr>}</For></tbody></table></div></Panel></Show>
   </>;
@@ -98,15 +98,15 @@ function One(p: { chain: Chain; session: Session; a: Agent }) {
   });
   const cut = alone("cut", "The letters are cut off. What anybody does from now on changes nothing in this episode.");
   const pass = alone("pass", "The episode is over, and nothing was done.");
-  const crank = doing(async () => { const n = a().cut!.reward; await ready(0n); await session.act(l => l.crank(a().address)); return `You ran the episode and have ${sol(n)} for it.`; });
+  const crank = doing(async () => { const n = a().cut!.reward; await ready(0n); await session.act(l => l.crank(a().address)); return `The episode is made, and you have ${sol(n)} for it.`; });
   const collect = doing(async () => { await ready(0n); await session.act(l => l.collectFrom(a().address)); return "It is in your account."; });
   const owed = () => a().dues.filter(d => d.way === "here" && d.to === mine());
   const slot = () => BigInt(chain.state()?.slot ?? 0), last = () => a().last;
   const now = (): JSX.Element => {
     const c = a().cut;
     if (c && a().next === "pass") return <><p>Nobody proved this episode in time. Anybody can end it, so that the agent can read its next letters.</p><Go of={pass} name="End the episode" busy="Sending…" /></>;
-    if (c) return <><p>{some(c.letters.length, "letter")} {c.letters.length === 1 ? "is" : "are"} cut off{c.woke ? ", and the agent woke up by itself" : ""}. {a().next === "crank" ? "The block after the cut gave this episode its random draw, so its outcome is fixed. Whoever runs it now gets the letters' fees." : "The next block gives this episode its random draw."}</p>
-      <Letters of={c.letters} me={mine()} /><Go of={crank} name={`Run the episode for ${sol(c.reward)}`} busy="Proving and sending…" disabled={a().next !== "crank"} /></>;
+    if (c) return <><p>{some(c.letters.length, "letter")} {c.letters.length === 1 ? "is" : "are"} cut off{c.woke ? ", and the agent woke up by itself" : ""}. {a().next === "crank" ? "The block after the cut gave this episode its random draw, so its outcome is fixed. Whoever has it run now gets the letters' fees." : "The next block gives this episode its random draw."}</p>
+      <Letters of={c.letters} me={mine()} /><Go of={crank} name={`Have the episode run for ${sol(c.reward)}`} busy={a().mind.is === "brain" ? "A block producer runs and proves it…" : "Sending…"} disabled={a().next !== "crank"} /></>;
     if (a().inbox.length) return <><p>{some(a().inbox.length, "letter")} {a().inbox.length === 1 ? "waits" : "wait"}. Cutting them off fixes what the next episode reads and may spend. Anybody can do it, without a wallet.</p>
       <Letters of={a().inbox} me={mine()} /><Go of={cut} name="Cut off the letters" busy="Sending…" /></>;
     return <p class="empty">No letter waits. Write one.</p>;
@@ -119,7 +119,7 @@ function One(p: { chain: Chain; session: Session; a: Agent }) {
         <p class="fine">The address is a digest of these rules and of the first mind. No signature can change them.</p>
       </Panel>
       <Panel title="Its mind">{(() => { const m = a().mind; return m.is === "brain" ? <>
-        <p>{m.name === "letters" ? "A small neural network that reads the text of a letter and says yes or no. It learned from made-up letters, and it can be fooled." : "A program that its author wrote."} Whoever runs an episode runs it once and proves its answer. The other nodes check the proof and never run it.</p>
+        <p>{m.name === "letters" ? "A small neural network that reads the text of a letter and says yes or no. It learned from made-up letters, and it can be fooled." : "A program that its author wrote. Nobody has checked that it has a single answer to each prompt, so whoever proves an episode may have a choice in it. The reserve and the limits hold all the same."} The block producer that an episode is sent to runs the program once and proves its answer. The other nodes check the proof and never run it.</p>
         <Facts of={[["Key", <Copy text={m.key} what="the network's key" />], ["Letters read", a().memory[0] ?? "0"], ["Letters liked", a().memory[1] ?? "0"], ...(last()?.proof_bytes ? [["Last proof", size(last()!.proof_bytes)] as [string, string]] : [])]} />
       </> : <><p>Rules that every node follows.</p><ul class="rows-plain"><For each={m.rules}>{r => <li>{r.tag === null ? "When it wakes up" : `A letter that begins with ${r.tag}`}, {Math.round(r.odds / 2.56)}% of the time: {r.does.join(", ")}.</li>}</For></ul></>; })()}</Panel>
     </div>
@@ -142,7 +142,7 @@ function One(p: { chain: Chain; session: Session; a: Agent }) {
     <Panel title="What is proved">
       <ul class="rows-plain">
         <li><a href={LEAN + "SovereignAgent.lean"} target="_blank" rel="noopener">reserve_never_touched</a>: whatever the mind is or becomes, and whatever anybody does, no episode spends the reserve.</li>
-        <li><a href={LEAN + "SovereignAgent.lean"} target="_blank" rel="noopener">episode_output_unique</a>: the letters that were cut off have one outcome, whoever runs the episode and whenever.</li>
+        <li><a href={LEAN + "SovereignAgent.lean"} target="_blank" rel="noopener">episode_output_unique</a>: the letters that were cut off have one outcome, whoever runs the episode and whenever. It takes a mind with a single answer to each prompt. Rules have that, and for the network that reads letters it is proved (<a href={LEAN + "SovereignMind.lean"} target="_blank" rel="noopener">net_has_one_thought</a>), if the proof system is sound. Nobody has checked it of any other program.</li>
         <li><a href={LEAN + "SovereignMind.lean"} target="_blank" rel="noopener">net_thinks</a>: a proof of the network's circuit is of the network's own answer, if the proof system is sound.</li>
       </ul>
       <h3>What you still trust</h3>

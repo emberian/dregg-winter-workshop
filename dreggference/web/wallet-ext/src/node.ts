@@ -133,7 +133,7 @@ export class Node {
   /** What the network's venues ask of a credential, and what is to be had there. */
   async credentials(): Promise<NodeDesk> {
     const d = await this.#ask<NodeDesk | null>("/credentials");
-    if (!d) throw new Error("This network has no credentials.");
+    if (!d) throw new Error("This network has no issuer of credentials.");
     return d;
   }
   /** The issuer's list, whole. */

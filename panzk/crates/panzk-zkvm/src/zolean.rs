@@ -4704,6 +4704,11 @@ fn quant2(lv: u8, min_even: u8) -> u8 {
     lv.max(min_even).next_multiple_of(2)
 }
 
+/// [`quant2`] on the odd powers: steps of the same size, so a padded count shows as much, between other counts.
+fn quant2_odd(lv: u8, min_odd: u8) -> u8 {
+    quant2(lv + 1, min_odd + 1) - 1
+}
+
 /// Tiers of `R_8..R_11` in `zkLeanSemBook` from the `log2` of their padded counts.
 fn lean_rule_tiers(own: [u8; 4]) -> [u8; 4] {
     let largest = own.into_iter().fold(4, |m, lv| m.max(quant2(lv, 4)));
@@ -4744,14 +4749,19 @@ impl ZoleanSmoothBucket {
             // `zkLeanSemBook` (25 regions `R_0..R_24`):
             // - Control/rare, custom-inductive & port regions `{0, 3, 14, 15, 16, 17..24}` quantized to coarse 3-bit tiers `{3, 6, 9, ...}`
             // - Judgement rule regions `{8, 9, 10, 11}` in 2-bit tiers, at most two tiers below the largest
-            // - Table/AST/lookup regions `{1, 2, 4, 5, 6, 7, 12, 13}` unified in 2-bit tiers!
+            // - Table/AST/lookup regions `{1, 2, 4, 5, 6, 7, 12, 13}` in 2-bit tiers, `R_7` and `R_13` on the odd
+            //   powers: the certificates of the verifier keys run them 19,000 to 26,000 and 101,000 to 128,000 times, which
+            //   the even ones pad to 65,536 and 262,144.
             let own = [8usize, 9, 10, 11].map(|k| region_lane_vars[k]);
             region_lane_vars[8..12].copy_from_slice(&lean_rule_tiers(own));
             for k in [0usize, 3, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] {
                 region_lane_vars[k] = quant3(region_lane_vars[k]);
             }
-            for k in [1usize, 2, 4, 5, 6, 7, 12, 13] {
+            for k in [1usize, 2, 4, 5, 6, 12] {
                 region_lane_vars[k] = quant2(region_lane_vars[k], 4);
+            }
+            for k in [7usize, 13] {
+                region_lane_vars[k] = quant2_odd(region_lane_vars[k], 5);
             }
         } else if region_lane_vars.len() == 12 {
             // `zkHolSemBook`: `R_0` and `R_11` at 3-bit control tier; `R_1..R_10` unified to ONE shared tier!
