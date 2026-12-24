@@ -25,6 +25,8 @@ mod claims;
 mod crank;
 #[path = "lean_vault/crossing.rs"]
 mod crossing;
+#[path = "lean_vault/guests.rs"]
+mod guests;
 #[path = "lean_vault/life.rs"]
 mod life;
 #[path = "lean_vault/lifecycle.rs"]
