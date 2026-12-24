@@ -86,6 +86,8 @@ pub enum Refused {
     Order,
     /// Not the verifier's receipt for this spend under the key's digest.
     Receipt,
+    /// A spend whose two nullifiers are one.
+    Twice,
 }
 
 type Res<T = ()> = Result<T, Refused>;
@@ -326,6 +328,10 @@ impl NoteOut {
         if !r.0.is_empty() {
             return Err(Refused::Shape);
         }
+        // The circuit forbids it too (Lean `Moves.note`, `two`).
+        if nfs[0] == nfs[1] {
+            return Err(Refused::Twice);
+        }
         if !matches!(m[0], 5 | 6) {
             return Err(Refused::Account);
         }
@@ -452,8 +458,8 @@ impl NoteOut {
     }
 
     /// Lean `takes` and `Moves.note`, but for the nullifiers' own records, which the caller makes, each for the first time: the lamports `to`
-    /// is paid out of the frozen `vault`, and what has left the account then. `went` is what left it before, and it stands where it was
-    /// settled. `receipt` is what the program `verifier` returned.
+    /// is paid out of the frozen `vault`, and what has left the account then, with two more shown of it. `went` is what left it before,
+    /// and it stands where it was settled. `receipt` is what the program `verifier` returned.
     pub fn takes(&self, vault: &Key, to: &Key, went: Went, verifier: &Key, receipt: &[u8]) -> Res<(u64, Went)> {
         if !self.whole() || self.vault != *vault || self.to != *to {
             return Err(Refused::Order);
@@ -475,7 +481,8 @@ impl NoteOut {
         {
             return Err(Refused::Receipt);
         }
-        Ok((self.out, went.less(self.out, self.port).map_err(|_| Refused::Amount)?))
+        let after = went.less(self.out, self.port).map_err(|_| Refused::Amount)?;
+        Ok((self.out, Went { shown: after.shown.wrapping_add(2), ..after }))
     }
 
     pub fn write(&self, out: &mut [u8; RUN_LEN]) {
@@ -713,8 +720,8 @@ mod tests {
 
         let receipt = |vk: &Key, statement: &Key, count: u16, tier: u8| [&RECEIPT_MAGIC[..], vk, statement, &count.to_le_bytes(), &[tier, 0], &[9; 4]].concat();
         let good = receipt(&VK, &run.statement, 1, TIER_STANDARD128);
-        let before = Went { paid: 600, legs: 0, commitment: ZERO };
-        assert_eq!(run.takes(&VAULT, &TO, before, &VERIFIER, &good), Ok((400, Went { paid: 1_000, ..before })));
+        let before = Went { paid: 600, shown: 4, ..Went::default() };
+        assert_eq!(run.takes(&VAULT, &TO, before, &VERIFIER, &good), Ok((400, Went { paid: 1_000, shown: 6, ..before })));
         // One lamport more left before; another program's word; another key's, statement's, a batch's, or a lesser tier's receipt.
         assert_eq!(run.takes(&VAULT, &TO, Went { paid: 601, ..before }, &VERIFIER, &good), Err(Refused::Amount));
         assert_eq!(run.takes(&VAULT, &TO, before, &VK, &good), Err(Refused::Receipt));
@@ -754,8 +761,9 @@ mod tests {
         let w = world();
         let no = |d: Vec<u8>| NoteOut::open(&HostKeccak256, &PAYER, &VAULT, &w.state, 3, &INST, &d).unwrap_err();
         let d = w.spend(400, &[0x52; 32], &NFS);
-        // Nothing, more than the port, another key, another way out of the same key, another record, bytes over.
+        // Nothing, more than the port, one nullifier twice, another key, another way out of the same key, another record, bytes over.
         assert_eq!((w.open(0, &[0x52; 32], &NFS).unwrap_err(), w.open(1_001, &[0x52; 32], &NFS).unwrap_err()), (Refused::Amount, Refused::Amount));
+        assert_eq!(w.open(400, &[0x52; 32], &[NFS[0]; 2]).unwrap_err(), Refused::Twice);
         for at in [SPEND, SPEND + 150, SPEND + 222, SPEND + 254, SPEND + 286] {
             let mut other = d.clone();
             other[at] ^= 1;
