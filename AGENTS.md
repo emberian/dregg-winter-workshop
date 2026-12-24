@@ -136,6 +136,8 @@ A red on `main` is fixed forward by whoever can.
   read again.** A lane that asks the same thing over and over goes last. `--help` has the rest (`--as` for your
   version of a file that also holds another lane's edits, `--patch`, `--at <rev>`, `--mem`). An artifact you emitted
   is a path like any other (`--with`); one main lacks is taken from this checkout.
+* **A new helper in a Lean library that others are writing in:** `scripts/check_lean_names.py origin/main --with <your files>` says in seconds whether another module
+  declares the name. Two that do are green alone, and nothing can import both.
 * On the Mac: `cargo check --locked -j4 -p <crate> --lib`, and one single-file `lake env lean -M 8000` at
   a time, when this checkout compiles. Nothing heavier.
 * A `cargo test` binary's time includes debug assertions; `--profile measure` leaves them out.
