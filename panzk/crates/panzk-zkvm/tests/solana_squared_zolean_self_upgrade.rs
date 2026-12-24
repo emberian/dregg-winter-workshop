@@ -48,7 +48,9 @@ fn a_treasury_replaces_its_own_key() {
         assert_eq!(s.treasury.port.iter().map(|p| p.1).sum::<i128>() + s.released as i128, FUNDED as i128);
         assert_eq!(s.treasury.commitment[..32], vault::commitment(s.released)[..32]);
     }
-    assert_eq!([made, upgraded, paid].map(|s| (s.released, s.treasury.nonce)), [(3_000, 1), (3_000, 2), (16_055, 3)]);
+    // The change of key, at the account's nonce 1, went to the first nonce of the next generation of one-time keys.
+    let next = dsig_solana_wire::ledger_run::next_first(1).unwrap();
+    assert_eq!([made, upgraded, paid].map(|s| (s.released, s.treasury.nonce)), [(3_000, 1), (3_000, next), (16_055, next + 1)]);
     assert_eq!([made, upgraded, paid].map(|s| s.claims), [2, 2, 1]);
     // L1 paid one amount under v1 and four under v2.
     let amounts = |s: &panzk_zkvm::solana_squared::self_upgrade::Step| s.paid.iter().map(|p| p.1).collect::<Vec<_>>();
