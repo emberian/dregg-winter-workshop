@@ -168,15 +168,11 @@ impl Both {
         let (rust, lean) = (run(&mut self.rust), run(&mut self.lean));
         let ran = [run(&mut self.older[0]), run(&mut self.older[1])];
         let [older_rust, older_lean] = &mut self.older;
-        for (which, now, chain, older, before) in [("rust", &rust, &self.rust, &ran[0], older_rust), ("lean", &lean, &self.lean, &ran[1], older_lean)] {
-            let strayed = both_layouts(which, &ixs.last().unwrap().data, now, older);
+        for (which, now, chain, older, before) in [("rust", &rust, &self.rust, &ran[0], &*older_rust), ("lean", &lean, &self.lean, &ran[1], &*older_lean)] {
+            both_layouts(which, &ixs.last().unwrap().data, now, older);
             for k in accounts.iter().map(|a| a.pubkey).chain([self.payer.pubkey(), self.vault]) {
-                let [x, y] = [chain, &*before].map(|svm| svm.get_account(&k).filter(|a| a.lamports != 0));
-                if strayed {
-                    before.set_account(k, x.unwrap_or_default()).unwrap();
-                } else {
-                    assert!(x == y, "{k}: now {x:?}\nin the older layout {y:?}");
-                }
+                let [x, y] = [chain, before].map(|svm| svm.get_account(&k).filter(|a| a.lamports != 0));
+                assert!(x == y, "{k}: now {x:?}\nin the older layout {y:?}");
             }
         }
         let said = |r: &litesvm::types::TransactionResult| r.as_ref().map_or_else(|e| format!("{:?}\n{}", e.err, e.meta.logs.join("\n")), |m| format!("{} units", m.compute_units_consumed));
@@ -205,15 +201,14 @@ impl Both {
     }
 }
 
-/// What goes through in today's layout goes through in the older one, and tells and costs the same (`SolanaLift.Layout.program_follows`). Whether the run went through in the older layout alone, as one does
-/// that reads past the end of an account's data (`the_layouts_differ`).
-fn both_layouts(which: &str, data: &[u8], now: &litesvm::types::TransactionResult, older: &litesvm::types::TransactionResult) -> bool {
+/// What goes through in today's layout goes through in the older one, and tells and costs the same (`SolanaLift.Layout.program_follows`); and nothing goes through in the older one alone, as a run does
+/// that reads past the end of an account's data (`the_layouts_differ`): both programs ask each record how long it is. So the two programs agree in the older layout as they do in today's.
+fn both_layouts(which: &str, data: &[u8], now: &litesvm::types::TransactionResult, older: &litesvm::types::TransactionResult) {
     let tag = data.first().unwrap_or(&0);
     match (now, older) {
         (Ok(a), Ok(b)) => assert_eq!((&a.logs, &a.return_data, a.compute_units_consumed), (&b.logs, &b.return_data, b.compute_units_consumed), "{which} {tag}"),
         (Ok(_), Err(e)) => panic!("{which} {tag}: it goes through, and in the older layout {e:?}"),
-        (Err(e), Ok(_)) => println!("in the older layout alone: {which} {tag}, now {:?}", e.err),
-        _ => (),
+        (Err(e), Ok(_)) => panic!("{which} {tag}: it goes through in the older layout alone, so it reads past the end of an account: {:?}\n{}", e.err, e.meta.logs.join("\n")),
+        (Err(_), Err(_)) => (),
     }
-    now.is_err() && older.is_ok()
 }
