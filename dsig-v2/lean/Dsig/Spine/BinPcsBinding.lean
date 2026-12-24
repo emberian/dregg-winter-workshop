@@ -240,7 +240,8 @@ statement coin `cs`.
 
 Who discharges each hypothesis: `hValid`, `hPubLen`, `hRows`, `hK`, `hclLen` are the plan and the
 circuit's shape (`planDeployableValid`, the layout); `hBind` (`Zku1ClaimBinding`) is the slab
-verifier's claim derivation, stated in `UniformZkVerifySound`; `hhonest` and `hbf` are as in
+verifier's claim derivation, stated in `UniformZkVerifySound`, and also assumes that the witness
+satisfies the multiplication rows and the lookups, which no theorem yet composes with this one; `hhonest` and `hbf` are as in
 `verify_opening_sound_or_collision` (`hbf` open, `[CWYZ26]`); `hAbove` is the case the statement is
 about. Fiat–Shamir is not a hypothesis here: the fraction is over the interactive coins. -/
 theorem uniformZkVerify_sound_extracts_sat_or_collision

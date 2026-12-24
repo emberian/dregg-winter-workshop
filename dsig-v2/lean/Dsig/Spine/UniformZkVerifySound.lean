@@ -34,6 +34,10 @@ bridge for the hiding `ZKU1` `UniformPlan` verifier (`crates/dsig-binfield/src/p
    bound under `[CWYZ26]` + `¬ traceCollision` with the `GF(2^320)` AND-row sumcheck and `pubIo`
    Schwartz–Zippel bounds), any committed stage-0 table accepted by the `ZKU1` verifier projects
    via `extractUniformWitness` to an explicit `w : Nat → BitVec 64` satisfying `SlabCircuit.Sat c pubIo w`.
+   Of the four parts of `Sat` this proves two, the public words and the AND rows. That the witness
+   satisfies the multiplication rows and the lookups is assumed, in `Zku1ClaimBinding`: it is the
+   soundness of their coprocessors, which is proved for each by itself (`Dsig.Spine.IntMulSound`,
+   `Dsig.Piop.Twist`) and not composed here. For a circuit with neither the assumption is empty.
 4. **Negative security teeth (`tooth_forged_pubio_or_broken_and_row_rejected`):**
    Concrete `SLBC` v2 circuit carrying `pubIoWords`, a `UniformRowBlock`, and a flat `andRow`,
    demonstrating rejection (with explicit rejecting coins and exact `deg / 2^320` bounds) for forged
