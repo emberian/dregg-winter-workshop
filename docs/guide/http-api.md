@@ -142,7 +142,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `submit_blind_order` | yes | `lane_hex`, `order_wire_hex`: a sealed order, made with what `/slot-keys` says. It holds a `transfer_or_exit`, or an order of the hall |
 | `reserve_blind_ticket` | no | A ticket for an order that is sealed to one |
 | `settle_child` | at `/improve` | `child`, `message_hex`, `signatures_hex`: a message of this ledger that sends accounts down or takes them up; `arrivals`, `calls`: the data of those that go down, and the child's own messages; `batch_hex`: the proof. Anybody may send it |
-| `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `under_hex`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-node/src/below.rs` says what each is |
+| `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-node/src/below.rs` says what each is |
 | `private_l3_settle` | no | A batch of a private child ledger. No command sends this |
 | `across_instances` | no | One step of an exchange between ledgers that do not know each other |
 | `shielded_faucet`, `shielded_swap`, `shielded_exit`, `shielded_renew` | no | What `/faucet`, `/swap`, `/exit` and `/renew` make |
