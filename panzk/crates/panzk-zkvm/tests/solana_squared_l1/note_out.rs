@@ -123,7 +123,7 @@ fn notes_leave_the_frozen_vault() {
     let vault = L1::vault_address();
     let mut chain = step_ledger(solana_key(&vault.to_bytes()));
     let inst = chain.chain.instance();
-    let key = ShieldedKey { asset: USD, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2, out: WayOut::by(VERIFIER.to_bytes(), TIER) };
+    let key = ShieldedKey { asset: USD, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2, out: Some(WayOut::by(VERIFIER.to_bytes(), TIER)) };
     let address = root_of(&NOTES);
     let owner = |n: u8, amount: u64| {
         let (sk, guard) = ([n; 32], [n ^ 0xFF; 32]);

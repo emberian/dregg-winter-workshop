@@ -16,7 +16,7 @@ use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKe
 use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, insn};
 use panzk_zkvm::solana_squared::private_l3::{self, App, Called, Data, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::shielded_amm::{
-    self as amm, Buy, Clearing, Intent, Offer, Op, Opening, Owned, Shielded, ShieldedKey, ShieldedLeg, Swap, WayOut,
+    self as amm, Buy, Clearing, Intent, Offer, Op, Opening, Owned, Shielded, ShieldedKey, ShieldedLeg, Swap,
 };
 use panzk_zkvm::solana_squared::step::claims::{self, ClaimBundle, key_of};
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, BatchZk, Keys, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, tx_of};
@@ -25,8 +25,6 @@ use panzk_zkvm::solana_squared::{Account, Deposit, NATIVE, VkAccount, solana_key
 const E80: BinZkProfile = BinZkProfile::Everyday80;
 const POOL: [u8; 32] = [0xb0; 32];
 const NOTES: [u8; 32] = [0xc5; 32];
-/// The slab verifier a note would leave by, were the vault frozen.
-const VERIFIER: [u8; 32] = [0xe5; 32];
 const ABOVE: [u8; 32] = [0xe1; 32];
 const LATER: [u8; 32] = [0xe2; 32];
 /// Slots of a nullifier epoch.
@@ -88,7 +86,7 @@ fn settle() -> Settled {
     let mut w = World::default();
     w.add_step(of);
     let inst = of.instance();
-    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 100_000, epoch_slots: EPOCH, out: WayOut::by(VERIFIER, 1) };
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 100_000, epoch_slots: EPOCH, out: None };
     let mut notes = Shielded::new(key, inst, key_of(&NOTES), 0);
     let account = |vk: Root, commitment: Root, tokens: u64| {
         let port = vec![(NATIVE, 0), (USD, tokens as i128)];
@@ -340,7 +338,7 @@ fn many_owners_swap_shielded_notes_with_a_public_pool_by_one_order() {
 /// The limits an owner sets decide whether it takes part, and the batch goes on without those it does not reach.
 #[test]
 fn a_batch_fills_whom_its_price_reaches() {
-    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 100_000, epoch_slots: EPOCH, out: WayOut::by(VERIFIER, 1) };
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 100_000, epoch_slots: EPOCH, out: None };
     let offer = |sell, amount, least| Offer { sell, amount, least, owner: [1; 32], salt_in: [2; 24], salt_out: [3; 24] };
     let clear = |l: &[Offer]| amm::clear(&key, &pool_key(), &START, l, FEE);
     // The wallet has no circuit: it names the account's key by the digests it was built with.
@@ -382,7 +380,7 @@ fn a_clearing_leaves_no_trade_undone() {
         seed ^= seed << 17;
         seed % below
     };
-    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 200_000, epoch_slots: EPOCH, out: WayOut::by(VERIFIER, 1) };
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 200_000, epoch_slots: EPOCH, out: None };
     let pool = Pool { lamports: 400_000_000_000, tokens: 90_000_000_000, fees: 0, withheld: 0 };
     for round in 0..300 {
         let n = 1 + next(16);
@@ -524,7 +522,7 @@ fn nested() -> Nested {
     let l3 = Ledger::genesis(genesis, &[]).unwrap();
 
     // The parent: the pool, the shielded notes, the child, and somebody who pays into the child.
-    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 100_000, epoch_slots: EPOCH, out: WayOut::by(VERIFIER, 1) };
+    let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 100_000, epoch_slots: EPOCH, out: None };
     let mut notes = Shielded::new(key, inst, key_of(&NOTES), 0);
     let account = |vk: Root, commitment: Root, tokens: u64| {
         let port = vec![(NATIVE, 0), (USD, tokens as i128)];

@@ -54,8 +54,10 @@ pub struct ShieldedKey {
     pub floor: u64,
     /// Slots of a nullifier epoch (`super::routed_nullifiers`).
     pub epoch_slots: u64,
-    /// How a note leaves once the ledger has ended.
-    pub out: WayOut,
+    /// How a note leaves once the ledger has ended. `None`: the key names no verifier, and no note of the account leaves a frozen vault by a proof
+    /// (`dsig_solana_wire::note_out` reads a way out among the key's parts). The ledger cannot see Solana, so no genesis refuses such a key: a holder's
+    /// wallet is where it shows.
+    pub out: Option<WayOut>,
 }
 
 /// How a note leaves an account whose ledger has ended and whose vault on Solana is frozen: its owner shows the vault a spend, proved for
@@ -120,7 +122,7 @@ impl ShieldedKey {
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
-        let way = [&self.out.verifier[..], &self.out.key, &[self.out.tier]].concat();
+        let way = self.out.map_or(Vec::new(), |o| [&o.verifier[..], &o.key, &[o.tier]].concat());
         [circuits[0].to_vec(), circuits[1].to_vec(), self.pool.to_vec(), w, way]
     }
 

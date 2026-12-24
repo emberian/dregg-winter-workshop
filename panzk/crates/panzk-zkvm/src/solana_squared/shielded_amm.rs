@@ -1275,7 +1275,8 @@ impl Shielded {
 
     /// Prove [`Self::leaving`] for the verifier of the account's key, at the key's tier.
     pub fn leave(&self, owned: &Owned, to: &Hash, out: u64, change_salt: [u8; 24], seed: [u8; 32]) -> Result<Leaving, String> {
-        let tier = SolanaSecurityTier::from_tag(self.key.out.tier).ok_or("a key without a tier")?;
+        let way = self.key.out.ok_or("a key that names no verifier: no note leaves by a proof")?;
+        let tier = SolanaSecurityTier::from_tag(way.tier).ok_or("a key without a tier")?;
         Leaving::prove(&self.leaving(owned, to, out, change_salt)?, to, tier, seed)
     }
 }
@@ -1358,7 +1359,7 @@ mod tests {
     const WAY: WayOut = WayOut { verifier: [0xC1; 32], key: [0xC2; 32], tier: 1 };
 
     fn account() -> Shielded {
-        let key = ShieldedKey { asset: 7, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2, out: WAY };
+        let key = ShieldedKey { asset: 7, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2, out: Some(WAY) };
         Shielded::new(key, [1, 2, 3, 4], [5, 6, 7, 8], 0)
     }
 

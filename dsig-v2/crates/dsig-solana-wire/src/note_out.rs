@@ -49,7 +49,7 @@ pub const OUT: u8 = 92;
 pub const CLOSE: u8 = 93;
 
 /// That a nullifier of the account at a place left a frozen vault (Lean `shown`), at `[MARK_SEED, vault, the place, the nullifier]`. The record has no data but
-/// its name.
+/// its name, and is made once: nothing is shown twice (Lean `shown_nodup`).
 pub const MARK_SEED: &[u8; 8] = b"SSQNFOUT";
 /// A run, at `[RUN_SEED, vault, payer, salt]`.
 pub const RUN_SEED: &[u8; 8] = b"SSQNOTE1";
@@ -322,7 +322,7 @@ impl NoteOut {
         if !r.0.is_empty() {
             return Err(Refused::Shape);
         }
-        // The circuit forbids it too (Lean `Moves.note`, `two`).
+        // Lean `Moves.note` asks that the two differ (since 816f89df9): the circuit forbids equal ones, and the vault does not lean on that alone.
         if nfs[0] == nfs[1] {
             return Err(Refused::Twice);
         }

@@ -130,7 +130,7 @@ impl PoolEnv {
                 slack: g.shielded_slack,
                 floor: g.shielded_floor,
                 epoch_slots: g.epoch_slots,
-                out: g.way_out()?,
+                out: Some(g.way_out()?),
             },
             pool: key_of(&pool),
             notes: key_of(&notes_address),

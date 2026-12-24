@@ -10,7 +10,7 @@ use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Limited, Order, Pool, Rate, Terms};
 use panzk_zkvm::solana_squared::fission_clmm::{self, ClmmKey, ClmmOrder, ClmmPool, Tick};
 use panzk_zkvm::solana_squared::fission_lob::{self, Answer, LobKey, LobOp, MakerFilled, MakerOrder, Orderbook, Quote, SCALE};
-use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Clearing, Intent, Offer, Opening, Owned, Shielded, ShieldedKey, WayOut};
+use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Clearing, Intent, Offer, Opening, Owned, Shielded, ShieldedKey};
 use panzk_zkvm::solana_squared::step::claims::{self, ClaimBundle, key_of};
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, BatchZk, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, tx_of};
 use panzk_zkvm::solana_squared::{Account, Deposit, NATIVE, VkAccount, solana_key};
@@ -96,7 +96,7 @@ fn settle() -> Settled {
     let mut w = World::default();
     w.add_step(of);
     let inst = of.instance();
-    let keys = [CLMM, BOOK].map(|v| ShieldedKey { asset: USD, pool: solana_key(&v), slack: [1 << 12; 2], floor: 100_000, epoch_slots: 2, out: WayOut::by([0xe5; 32], 1) });
+    let keys = [CLMM, BOOK].map(|v| ShieldedKey { asset: USD, pool: solana_key(&v), slack: [1 << 12; 2], floor: 100_000, epoch_slots: 2, out: None });
     let mut notes: Vec<Shielded> = keys.iter().zip(&NOTES).map(|(k, a)| Shielded::new(*k, inst, key_of(a), 0)).collect();
     let account = |vk: Root, commitment: Root, tokens: u64| {
         let port = vec![(NATIVE, 0), (USD, tokens as i128)];

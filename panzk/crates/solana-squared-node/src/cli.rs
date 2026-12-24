@@ -788,7 +788,7 @@ fn genesis_ledger(pool: &GenesisPoolConfig, markets: &MarketsConfig, faucet: [u8
         slack: pool.shielded_slack,
         floor: pool.shielded_floor,
         epoch_slots: pool.epoch_slots,
-        out: pool.way_out()?,
+        out: Some(pool.way_out()?),
     };
     let notes = Shielded::new(key, instance, key_of(&NOTES), 0);
     let account = |desc: &VkDesc, commitment: Root, tokens: u64| {

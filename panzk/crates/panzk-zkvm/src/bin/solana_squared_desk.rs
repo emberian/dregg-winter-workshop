@@ -25,7 +25,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::batch::Place;
 use panzk_zkvm::solana_squared::evidence::{Exit as Leaves, Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::fission::{self, Pool, PoolKey, Rate, Terms as PoolTerms};
-use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Intent, NoteRecord, Offer, Opening, Shielded, ShieldedKey, Spend, WayOut};
+use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Intent, NoteRecord, Offer, Opening, Shielded, ShieldedKey, Spend};
 use panzk_zkvm::solana_squared::shielded_note::{exit_binding, seal_paid, swap_binding, told_paid};
 use panzk_zkvm::solana_squared::step::claims::{ClaimBundle, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, settle::Settled, tx_of, wide};
@@ -44,8 +44,6 @@ dsig_field::huge_pages_allocator!();
 const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
 const POOL: [u8; 32] = [0xb0; 32];
 const NOTES: [u8; 32] = [0xc5; 32];
-/// The slab verifier a note would leave by, were the vault frozen.
-const VERIFIER: [u8; 32] = [0xe5; 32];
 const VAULT: [u8; 32] = [0xc0; 32];
 const USD: u64 = 7_777;
 /// Lamports a batch's proposer takes of a swap.
@@ -174,7 +172,7 @@ impl Desk {
         };
         let faucet = SigningKey::from_bytes(&seed()?);
         let payer = faucet.verifying_key().to_bytes();
-        let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 200_000, epoch_slots: EPOCH_SLOTS, out: WayOut::by(VERIFIER, 1) };
+        let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 200_000, epoch_slots: EPOCH_SLOTS, out: None };
         let notes = Shielded::new(key, of.instance(), key_of(&NOTES), 0);
         let account = |desc: &VkDesc, commitment: Root, tokens: u64| {
             let port = vec![(NATIVE, 0), (USD, tokens as i128)];

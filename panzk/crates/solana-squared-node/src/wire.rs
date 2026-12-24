@@ -822,9 +822,15 @@ pub fn write_shielded_key(w: &mut BinWriter, k: &ShieldedKey) {
     w.u64(k.slack[1]);
     w.u64(k.floor);
     w.u64(k.epoch_slots);
-    w.fixed(&k.out.verifier);
-    w.fixed(&k.out.key);
-    w.u8(k.out.tier);
+    match &k.out {
+        Some(o) => {
+            w.u8(1);
+            w.fixed(&o.verifier);
+            w.fixed(&o.key);
+            w.u8(o.tier);
+        }
+        None => w.u8(0),
+    }
 }
 
 pub fn read_shielded_key(r: &mut BinReader<'_>) -> Option<ShieldedKey> {
@@ -834,7 +840,11 @@ pub fn read_shielded_key(r: &mut BinReader<'_>) -> Option<ShieldedKey> {
         slack: [r.u64()?, r.u64()?],
         floor: r.u64()?,
         epoch_slots: r.u64()?,
-        out: WayOut { verifier: r.fixed::<32>()?, key: r.fixed::<32>()?, tier: r.u8()? },
+        out: match r.u8()? {
+            0 => None,
+            1 => Some(WayOut { verifier: r.fixed::<32>()?, key: r.fixed::<32>()?, tier: r.u8()? }),
+            _ => return None,
+        },
     })
 }
 

@@ -34,6 +34,9 @@ fn the_wallet_knows_the_circuits() {
     let clearing = include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_16.slbc");
     let clearing = LoadedSlabCircuit::from_slbc_bytes(clearing).unwrap();
     assert_eq!(CIRCUITS, [*spend_circuit().digest50(), *clearing.digest50()]);
+    // And the digest that the slab verifier on Solana seals the spend circuit's key under, which a key's way out names.
+    let sealed = dreggference_wire::pool5_banked::banked_sbf_vk(dreggference_wire::pool5_banked::BankedCircuit::Spend, POOL5_QUAD_DEPTH).unwrap().1;
+    assert_eq!(solana2_prover::shielded_note::SPEND_KEY_SBF, sealed);
 }
 
 #[test]

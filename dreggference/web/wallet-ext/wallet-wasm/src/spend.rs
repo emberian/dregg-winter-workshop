@@ -19,7 +19,7 @@ use dsig_field::keccak::digest50_framed as digest50;
 use zeroize::Zeroizing;
 
 use crate::engine::shielded_note::{
-    CIRCUITS, Job, Offer, Owned, PROFILES, ShieldedKey, Spending, WayOut, pay_binding, exit_binding, exit_notes, intent_notes, note_asset, pay_to, renew_binding, renew_notes, scope, swap_binding,
+    CIRCUITS, Job, Offer, Owned, PROFILES, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut, pay_binding, exit_binding, exit_notes, intent_notes, note_asset, pay_to, renew_binding, renew_notes, scope, swap_binding,
 };
 use crate::credentials::{Gate, Gated, Sets};
 use crate::engine::credentials::GatedSpend;
@@ -92,7 +92,8 @@ record! {
         floor: Num,
         /// Slots of a nullifier epoch.
         epoch_slots: Num,
-        exit: AtTheEnd,
+        /// `None`: no note of the account leaves a frozen vault by a proof.
+        exit: Option<AtTheEnd>,
         pub profile: Profile,
         /// Every note's commitment, in order, and every nullifier.
         leaves: Vec<Hex<32>>,
@@ -231,8 +232,9 @@ impl Shielded {
             slack: self.slack.map(|n| n.0),
             floor: self.floor.0,
             epoch_slots: self.epoch_slots.0,
-            // A tier above a byte is no tier, and so is the key of no ledger.
-            out: WayOut { verifier: self.exit.verifier.0, key: self.exit.key.0, tier: u8::try_from(self.exit.tier.0).unwrap_or(0) },
+            // The digest the wallet knows for the spend circuit's key, as it knows the circuits: an account that names another is of another key, which is
+            // no ledger's. A tier above a byte is no tier.
+            out: self.exit.as_ref().map(|e| WayOut { verifier: e.verifier.0, key: SPEND_KEY_SBF, tier: u8::try_from(e.tier.0).unwrap_or(0) }),
         };
         k.digest_of(CIRCUITS.each_ref())
     }

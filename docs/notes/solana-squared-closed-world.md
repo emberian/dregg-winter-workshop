@@ -87,8 +87,10 @@ hand over the definitions, and the handlers' by running the program's text on sy
   down from Solana go home (`Moves.home`). The Rust program pays an account of a key below (`ESCAPE_BELOW`, `bridge.rs` `escape_below`): whole and once, by what
   its kind asks, where its holder signs for the instance. A treasury there is paid one update, and an account under a book's key there stays. So does a Solana
   account that was made below: `Moves.home` marks the place of an account that went home, so that it is not paid again as one made there, and neither program's
-  way home leaves that mark yet (the two are tested to write the same bytes). The program that Lean writes has no instruction for an account below, and neither
-  program has those for a note yet, so these stay until it does. No statement
+  way home leaves that mark yet (the two are tested to write the same bytes). The program that Lean writes has no instruction for an account below, and the Rust
+  program has those for a note (`dsig_solana_wire::note_out`, opcodes 90 to 93: a run that reads the settled notes, then the payment on the slab
+  verifier's receipt), the program that Lean writes has none. A shielded account whose key names no verifier (`ShieldedKey.out` is `None`) has no way
+  out by a proof: its notes stay. No statement
   and no program lets out an account under a keyset of ML-DSA devices or under a guarded wallet: L1 checks neither signature. And lamports sent to an address of a key
   (`Config.home`) whose account was not made yet. While the vault lives they are the key's: anybody can make the account, and `create` gives it what waits there. A frozen vault takes no action of the ledger. The
   record there looks like a Solana account's, so `ESCAPE` pays it at that address, where nobody can sign, and whoever likes can send that. So the rule is: *lamports at an address of a key are the key's, made or

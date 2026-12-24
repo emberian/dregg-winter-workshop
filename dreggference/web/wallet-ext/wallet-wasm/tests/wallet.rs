@@ -603,7 +603,7 @@ fn a_shielded_swap_is_shown_and_then_left_for_the_prover() {
     // What the prover gets is what was read, by the receiver's own names.
     let at = scope(&short(&[10; 32]), &short(&[0xc5; 32]));
     let key = solana2_wallet::engine::shielded_note::ShieldedKey { asset: 7, pool: solana2_wallet::engine::solana_key(&[0xb0; 32]), slack: [4096; 2], floor: 1000, epoch_slots: 16,
-        out: solana2_wallet::engine::shielded_note::WayOut { verifier: [0xe5; 32], key: [0xe6; 32], tier: 1 } };
+        out: Some(solana2_wallet::engine::shielded_note::WayOut::by([0xe5; 32], 1)) };
     assert_eq!((x.scope, x.binding, x.out, x.at, job.circuit), (at, swap_binding(&at, &key.digest_of(CIRCUITS.each_ref()), 99), 0, 7, CIRCUITS[0]));
     assert_eq!((x.owned.note.amount, x.owned.note.asset_id), (3_000_000_000, note_asset(0)));
     assert_eq!(quad_path_root(&x.owned.note.commitment(), &x.path), x.root);
