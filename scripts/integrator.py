@@ -62,12 +62,13 @@ HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 BUILD_FLOOR_GB = 10 if FORGE else 40                 # nor a build of tests: hbox's last gigabytes are for the emission and other lanes
 LIGHT_JOBS, LIGHT_S, MERGED_S = 8 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
-MEM_SUM = 13 if FORGE else 48                        # GB: the most one light run may have; forge has other tenants
+MEM_SUM = 10 if FORGE else 48                        # GB: the most one light run may have; forge has other tenants
 PART = 20                                            # gates of one executable in one run
-MEM_CHARGE = 17 if FORGE else 48                     # GB: what the light runs beside each other needed last time, together
+MEM_CHARGE = 10 if FORGE else 48                     # GB: what the light runs beside each other needed last time, together
 SLICE = "dwwinteg.slice"
+FORGE_LEAVE_GB = 6
 BATCH_S = 480                                        # a batch that has tested for so long gives way to the newest commit
-BUILD_MEM, BUILD_JOBS = ("19G", 13) if FORGE else ("48G", 14)
+BUILD_MEM, BUILD_JOBS = ("11G", 9) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that has not run
 WIDE_S = 3600                                        # hbox starts a batch this often while heavy gates wait
@@ -256,6 +257,11 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
         time.sleep(20)
     if not FORGE and name == "build":
         BUSY.add("the build")
+    # forge has 30 GB, of which a RAM disk and three build slots of other lanes may take all: on 2026-12-24 at 00:10 it stood still, and the
+    # public demo on it, with this loop's 20. Nothing starts there with less than FORGE_LEAVE_GB available.
+    while FORGE and available_gb() < FORGE_LEAVE_GB:
+        doing(who, f"waiting: {available_gb()} GB of memory available on the machine, {FORGE_LEAVE_GB} wanted")
+        time.sleep(10)
     logf.parent.mkdir(parents=True, exist_ok=True)
     inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
              + (f'systemctl {"" if FORGE else "--user "}set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
@@ -1570,7 +1576,7 @@ def answer(j, lg, view):
     exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
     try:
         # Beside the sum of the batch's runs (MEMORY): it neither waits for them nor they for it. The slice bounds both.
-        res = run_gate(GATE / "src", j, exes, "10G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view)
+        res = run_gate(GATE / "src", j, exes, f"{MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view)
         if j["behind"] and res["status"] != "green":
             res["note"] = f"(on artifacts of {j['behind'][:9]}) " + res["note"]
     except Exception:
@@ -1782,7 +1788,7 @@ def run():
         (ROOT / "tmp").mkdir()
         os.environ["TMPDIR"] = str(ROOT / "tmp")           # its /tmp is memory
         subprocess.run(["systemctl", "stop", SLICE], check=True)      # what the last loop left in it; this process is not in it
-        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, "MemoryMax=20G", "MemorySwapMax=0"], check=True)
+        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, "MemoryMax=14G", "MemorySwapMax=0"], check=True)
     os.environ["PATH"] = ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
 
