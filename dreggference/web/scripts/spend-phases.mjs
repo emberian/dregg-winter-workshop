@@ -41,7 +41,8 @@ const page = async () => {
 };
 const all = Math.min(cpus().length, 8), jobs = ["a spend, 80 bits", "a spend, 128 bits", "for Solana, 80 bits", "for Solana, 128"];
 const ways = [["one thread", { cores: 1 }], ["one thread, GPU", { cores: 1, gpu: true }], [`${all} threads`, { threads: all }], [`${all} threads, GPU`, { threads: all, gpu: true }],
-  ["one thread, traced", { cores: 2, threads: 1, trace: true }], [`${all} threads, traced`, { threads: all, trace: true }]];
+  ["one thread, traced", { cores: 2, threads: 1, trace: true }], [`${all} threads, traced`, { threads: all, trace: true }],
+  ["one thread, GPU, traced", { cores: 2, threads: 1, trace: true, gpu: true }], [`${all} threads, GPU, traced`, { threads: all, trace: true, gpu: true }]];
 try {
   for (const [way, asked] of ways.filter(([way]) => !only || way === only)) {
     // A browsing context of its own: the first proof of each way fetches the module.
