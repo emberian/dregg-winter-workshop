@@ -78,6 +78,8 @@ In the workshop's Run10 experiment, a later transaction transferred *one lamport
 
 Run10 used private Agave 4.5.0 and an actual Solana program compiled to SBF. The subsequent gate experiment funded three fresh escrows on a private Osaka Anvil chain with the same historical terms, test nonces and local scope. It replayed the captured outcomes against those escrows. This establishes a local settlement result. A live bridge would also have to acquire the evidence, maintain both chains' authority through time and survive interruptions.
 
+The gate was a prototype of 15 December 2026, and no bridge of the workshop uses it. Its nine Solidity contracts, among them `BankGate`, `FastCert`, `BankFooter` and `ImageBook`, and the courier that fed them have been removed since. They can be read at revision `fe6d9a543` (`dreggference/scripts/bank_gate`), and what this section says of them describes that text. What is left at that path is the Lean lemmas about parts of it and the receipts of its recorded runs.
+
 === What the solver left behind
 
 Start with the maker's terms, packed into 376 bytes. They bind the scopes, amounts, invoice commitment, maker, target proceeds commitment, expiry and nonce. Hash them with Keccak-256 under `DRGXC/TERMS/v1` to get the intent ID. For that ID the approved Solana program has a deterministic program-derived address (PDA) seeded by `JSP2REV1` and the ID. The origin stores a pin for the hash of the program, genesis and PDA together. The receiving gate independently derives both the outcome address and the Everyday80 pool scope.
@@ -162,7 +164,7 @@ The courier supplies the first 1,024-byte chunk and twelve right siblings. The g
     [Path and zero spans], [18,491,888], [17,104,834], [62,358,379], [67],
   ),
   kind: table,
-  caption: [Gas from successful private Osaka transactions. Slot columns include image preparation and bank admission. The entire replay also includes deployment, funding, publication, claims and collection.],
+  caption: [Gas from successful private Osaka transactions of the gate that has been removed since. Slot columns include image preparation and bank admission. The entire replay also includes deployment, funding, publication, claims and collection.],
 ) <tab-foreign-run10>
 
 The first bank starts cold. The second reuses checked work and answers two orders. The path saved 294 submissions on the first bank. Its total includes 22,683,193 gas to deploy eight contracts, 56,544,541 for the two banks and 3,417,172 for the orders. The receipts in `dreggference/scripts/bank_gate/measured` exclude failed controls, Solana execution, acquisition of account data and independent enrollment work. Unrelated writes in another block can change this bill.
@@ -191,10 +193,13 @@ The wallet in #link(<ch-browser>)[Chapter 19] needs a consistent history. Once a
 
 === Repeating the check
 
-The two banks in `consensus/agave/code-opening.json.gz` use receiver policy from `consensus/research/deployment/pins.json`. With the prerequisites in `docs/notes/solana-bank-gate.md`, run from the workshop root.
+The gate's transactions cannot be repeated without its contracts. What can be repeated is the native check of the same evidence. The two banks in `consensus/agave/code-opening.json.gz` use receiver policy from `consensus/research/deployment/pins.json`. Build the certificate reader, then run from the workshop root.
 
 ```sh
-scripts/check-consensus-wave eth
+cargo build --locked --manifest-path consensus/agave/Cargo.toml --bin frozen-cert
+FROZEN_CERT=$PWD/consensus/agave/target/debug/frozen-cert scripts/check-consensus-wave bank
 ```
+
+`scripts/check-consensus-wave eth` checks another record, the Ethereum light-client update above.
 
 For the recovery exercise in #link(<ch-operations>)[Chapter 22], take the sender offline. Retain the funded terms, independent chain and program pins, evidence for the selected history and each escrow's status. Restart and recover the observations. After refund finalization, check whether the maker still needs to collect. If the vault paid the solver, a second successful read should still leave the solver with exactly one payment.

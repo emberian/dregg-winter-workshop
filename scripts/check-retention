@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Supply existing Run10 public packets and receiver-selected local verifiers.
+# An experiment of December 2026, run by hand: supply existing Run10 public packets and receiver-selected local verifiers. No gate runs it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 evidence=${1:?usage: scripts/check-retention EVIDENCE FROZEN_CERT [NEW_OUTPUT]}
