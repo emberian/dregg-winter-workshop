@@ -8,12 +8,20 @@ import Dsig.Tactics.StdAxioms
 `stepOk_shift`: `shiftF` takes the pair at `d`, `d + 24` coordinate by coordinate through `shiftFold`, by the three elements of
 the table at `t + 72 i`, and changes no byte outside the pair and its frame. Each coordinate is one branch of three field calls
 (`call_op`, folded by `one_call`) and a copy of the frame's temporary into the pair (`copy24`).
+
+`stepOk_eqPowers`: `eqPowersF` leaves at `d` the canonical `eqPowVal` of the word at `at_`, and changes no byte outside `d` and
+its frame. `d` starts as `1` (`put3_one`); each round of the first part and each block of the second writes the frame's
+temporary word by word (`limbs_run`, each word an expression `E1` or `E2` whose value `WE.sound` gives in whole numbers, below
+`2^64` at every node), reads it as an element of `E` (`scale_ofWords`, `poly8`), and multiplies it into `d` (`times_spec`). The
+powers of the word are kept reduced modulo `p` in `r7` from round to round (`adr_sq`, `sq_pow`).
 -/
 
 namespace SolanaLift.LastProof
 open Trjitt.Sbpf SolanaLift.Asm Dsig.LastProof.Ext Dsig.Piop Dsig.Piop.Twist
 
 set_option autoImplicit false
+
+namespace StepsShift
 
 /-! ## Words and immediates -/
 
@@ -53,7 +61,7 @@ theorem adr_and1 (y : Nat) (hy : y < 2 ^ 64) : (adr y &&& 1 = 0) ↔ y % 2 = 0 :
   rw [← UInt64.toNat_inj, UInt64.toNat_and, toNat_adr hy]
   simp only [UInt64.reduceToNat, Nat.and_one_is_mod]
 
-theorem Sep.ne' {x y : UInt64} (h : Sep x y) : x ≠ y := by
+theorem sep_ne {x y : UInt64} (h : Sep x y) : x ≠ y := by
   rintro rfl; have := h.1; omega
 
 theorem sep_nat {a b : UInt64} {x y : Nat} (ha : a.toNat = x) (hb : b.toNat = y) (h : x + 24 ≤ y ∨ y + 24 ≤ x)
@@ -384,7 +392,7 @@ theorem shift_round {fs : List Code} (F : HasField fs) {D n : Nat} {w w' : St} (
       obtain ⟨cx, ex, cy, ey, rg, out⟩ := branch_spec F (r6, 0) (r6, 24) (r7, 0) (r7, 24) (r7, 48) keep0 P0 P1 T0 T1 T2 Tm
         q0 q1 q2 q3 q4 q5 (by decide) (by decide) (by decide) (by decide) (by decide)
         (fun v => ⟨keep0_run v, keep0_reg v⟩) (fun k e => by have := congrArg List.length e; simp [keep0] at this)
-        layAll sTP0.ne' sTP1.ne' sT0T.ne' sT1T.ne' sT2T.ne' sT2P1.ne' sP10 sTP0
+        layAll (sep_ne sTP0) (sep_ne sTP1) (sep_ne sT0T) (sep_ne sT1T) (sep_ne sT2T) (sep_ne sT2P1) sP10 sTP0
         (by rw [b1m]; exact c0) (by rw [b1m]; exact c1) (by rw [b1m]; exact wT0) (by rw [b1m]; exact wT1) (by rw [b1m]; exact wT2) hA
       rw [b1m] at ex ey out
       have a2r8 : a2.reg 8 = w.reg 8 := (rg 8 (by decide)).trans g8
@@ -425,7 +433,7 @@ theorem shift_round {fs : List Code} (F : HasField fs) {D n : Nat} {w w' : St} (
         obtain ⟨cx, ex, cy, ey, rg, out⟩ := branch_spec F (r6, 24) (r6, 0) (r7, 0) (r7, 48) (r7, 24) keep24 P1 P0 T0 T2 T1 Tm
           q0 q1 q2 q3 q4 q5 (by decide) (by decide) (by decide) (by decide) (by decide)
           (fun v => ⟨keep24_run v, keep24_reg v⟩) (fun k e => by have := congrArg List.length e; simp [keep24] at this)
-          layB sTP1.ne' sTP0.ne' sT0T.ne' sT2T.ne' sT1T.ne' sT1P0.ne' sP01 sTP1
+          layB (sep_ne sTP1) (sep_ne sTP0) (sep_ne sT0T) (sep_ne sT2T) (sep_ne sT1T) (sep_ne sT1P0) sP01 sTP1
           (by rw [bm]; exact c1) (by rw [bm]; exact c0) (by rw [bm]; exact wT0) (by rw [bm]; exact wT2) (by rw [bm]; exact wT1) hB
         rw [bm] at ex ey out
         refine ⟨(rg 6 (by decide)).trans g6', by rw [rg 7 (by decide), g7'], by rw [rg 8 (by decide), b2r 8 (by decide), g8],
@@ -523,6 +531,9 @@ theorem shift_loop {fs : List Code} (F : HasField fs) {D : Nat} (M : Bytes) (d t
     | again hb _ hl =>
       exact ih (i + 1) (by omega) (sinv_step F M d t amount count Fw init hd hF hcnt ham htab i (by omega) I hb) hl
 
+end StepsShift
+
+open StepsShift in
 /-- **`shiftF`, called with the pair at `d`, the table at `t`, the amount and the number of coordinates.** -/
 theorem stepOk_shift (E : Env) {fs : List Code} (F : HasField fs) (f d t amount count : Nat) :
     StepOk E fs (.shift f d t amount count) := by
@@ -605,5 +616,811 @@ theorem stepOk_shift (E : Env) {fs : List Code} (F : HasField fs) (f d t amount 
     split <;> omega
 
 #assert_std_axioms SolanaLift.LastProof.stepOk_shift
+
+namespace StepsShift
+
+/-! ## `eqPowersF`
+
+### Numbers of `F_p` in `E` -/
+
+theorem natToRing_ofWords (n : Nat) : (natToRing n : Ext) = ofWords (fun i => if i = 0 then n else 0) := by
+  induction n with
+  | zero =>
+    show CommRingOps.zero = _
+    rw [← ofWords_zero]
+    exact ofWords_congr fun i _ => by by_cases h : i = 0 <;> simp [h]
+  | succ n ih =>
+    show CommRingOps.add CommRingOps.one (natToRing n) = _
+    rw [ih, ← ofWords_one, ofWords_add]
+    exact ofWords_congr fun i _ => by by_cases h : i = 0 <;> simp [h, Nat.add_comm]
+
+theorem natToRing_mod (n : Nat) : (natToRing (n % prime) : Ext) = natToRing n := by
+  rw [natToRing_ofWords, natToRing_ofWords]
+  exact ofWords_congr fun i _ => by by_cases h : i = 0 <;> simp [h, prime, Dsig.LastProof.Ext.p]
+
+/-- A word of `F_p` times an element is the element's six words times it. -/
+theorem scale_ofWords (a : Nat → Nat) (K : Nat) : CommRingOps.mul (ofWords a) (natToRing K) = ofWords (fun l => a l * K) := by
+  rw [natToRing_ofWords, ofWords_mul]
+  apply ofWords_congr
+  intro k hk
+  rcases (by omega : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5) with rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [mulNat_0, mulNat_1, mulNat_2, mulNat_3, mulNat_4, mulNat_5]
+
+theorem natToRing_mul' (a b : Nat) : (natToRing (a * b) : Ext) = CommRingOps.mul (natToRing a) (natToRing b) := by
+  rw [natToRing_ofWords a, scale_ofWords, natToRing_ofWords]
+  exact ofWords_congr fun i _ => by by_cases h : i = 0 <;> simp [h]
+
+theorem natToRing_one' : (natToRing 1 : Ext) = CommRingOps.one := by
+  show CommRingOps.add CommRingOps.one CommRingOps.zero = _
+  exact LawfulCommRing.add_zero _
+
+theorem natToRing_pow (y : Nat) : ∀ m, (natToRing (y ^ m) : Ext) = ringPow (natToRing y) m
+  | 0 => natToRing_one'
+  | m + 1 => by
+    rw [Nat.pow_succ, natToRing_mul', natToRing_pow y m, LawfulCommRing.mul_comm]
+    rfl
+
+/-- The polynomial of degree 7 at `z`, as a block makes it: two of degree 3 by `z` and `z^2`, put together by `z^4`. -/
+theorem poly8 (c : Nat → Ext) (z : Ext) :
+    CommRingOps.add (CommRingOps.add (CommRingOps.add (CommRingOps.mul (c 1) z) (c 0))
+        (CommRingOps.mul (CommRingOps.add (CommRingOps.mul (c 3) z) (c 2)) (CommRingOps.mul z z)))
+      (CommRingOps.mul (CommRingOps.add (CommRingOps.add (CommRingOps.mul (c 5) z) (c 4))
+        (CommRingOps.mul (CommRingOps.add (CommRingOps.mul (c 7) z) (c 6)) (CommRingOps.mul z z)))
+        (CommRingOps.mul (CommRingOps.mul z z) (CommRingOps.mul z z))) =
+      sumTo (fun m => CommRingOps.mul (c m) (ringPow z m)) 8 := by
+  simp only [sumTo, ringPow]
+  field_alg
+
+/-! ### The frame's temporary, word by word -/
+
+/-- Between the six words of the frame's temporary: `k` of them are made, word `j` being `E` of the atoms `X j`. -/
+structure LMid (E : WE) (X : Nat → Nat → UInt64) (s : St) (k : Nat) (t : St) : Prop where
+  regs : ∀ q : Reg, q ≠ 0 → q ≠ 1 → q ≠ 4 → q ≠ 5 → t.reg q = s.reg q
+  rest : ∀ z, ¬ (z - (s.reg 10 + 0xffffffffffffffe8) < 24) → t.mem.byte z = s.mem.byte z
+  done : ∀ j, j < k → get32 t.mem.byte (s.reg 10 + 0xffffffffffffffe8 + cOf j) = E.u (X j)
+
+theorem limbs_run (blk : Nat → List Insn) (E : WE) (X : Nat → Nat → UInt64) (s : St)
+    (hblk : ∀ k, k < 6 → ∀ t : St, (∀ q : Reg, q ≠ 0 → q ≠ 1 → q ≠ 4 → q ≠ 5 → t.reg q = s.reg q) →
+      (∀ z, ¬ (z - (s.reg 10 + 0xffffffffffffffe8) < 24) → t.mem.byte z = s.mem.byte z) →
+      (run (blk k) t).mem.byte = put32 t.mem.byte (s.reg 10 + 0xffffffffffffffe8 + cOf k) (E.u (X k)) ∧
+      ∀ q : Reg, q ≠ 0 → q ≠ 1 → q ≠ 4 → q ≠ 5 → (run (blk k) t).reg q = t.reg q)
+    (hlow : ∀ k, k < 6 → (E.u (X k)).toNat < 4294967296) :
+    ∀ k, k ≤ 6 → LMid E X s k (run ((List.range k).flatMap blk) s) := by
+  intro k
+  induction k with
+  | zero => intro _; exact ⟨fun _ _ _ _ _ => rfl, fun _ _ => rfl, fun j hj => absurd hj (Nat.not_lt_zero _)⟩
+  | succ k ih =>
+    intro hk
+    have I := ih (by omega)
+    rw [List.range_succ, List.flatMap_append, List.flatMap_cons, List.flatMap_nil, List.append_nil, run_append]
+    obtain ⟨hm, hr⟩ := hblk k (by omega) _ I.regs I.rest
+    refine ⟨fun q h0 h1 h4 h5 => (hr q h0 h1 h4 h5).trans (I.regs q h0 h1 h4 h5), fun z hz => ?_, fun j hj => ?_⟩
+    · rw [hm, put32_apart _ (out_far (cOf_le k) hz)]; exact I.rest z hz
+    · rw [hm]
+      by_cases e : j = k
+      · subst e; rw [get32_put32]; exact and_low _ (hlow j (by omega))
+      · rw [get32_put32_far (cOf_far _ k j (by omega) (by omega) (Ne.symm e))]; exact I.done j (by omega)
+
+theorem limbs_elt {E : WE} {X : Nat → Nat → UInt64} {s t : St} (I : LMid E X s 6 t) (V : Nat → Nat)
+    (hv : ∀ k, k < 6 → (E.u (X k)).toNat = V k) (hp : ∀ k, k < 6 → V k < Dsig.LastProof.Ext.p) :
+    Canon t.mem.byte (s.reg 10 + 0xffffffffffffffe8) ∧ eltAt t.mem.byte (s.reg 10 + 0xffffffffffffffe8) = ofWords V := by
+  have w : ∀ k, k < 6 → wd t.mem.byte (s.reg 10 + 0xffffffffffffffe8) k = V k := fun k hk => by
+    show (get32 _ _).toNat = _; rw [I.done k hk, hv k hk]
+  exact ⟨fun k hk => by rw [w k hk]; exact hp k hk, ofWords_congr fun k hk => by rw [w k hk]⟩
+
+/-! ### The code -/
+
+def ep1Blk (l : Nat) : List Insn :=
+  let o := i16 (4 * l)
+  [ld32 r0 r9 (o + 24), mul r0 r7, ld32 r1 r9 o, add r0 r1, modp r0, st32 fp (o - 24) r0]
+
+def ep2Blk (l : Nat) : List Insn :=
+  let c (d : Reg) (i : Nat) : Insn := ld32 d r9 (i16 (24 * i + 4 * l))
+  let four (d t : Reg) (i : Nat) : List Insn :=
+    [c d (i + 1), mul d r7, c r5 i, add d r5, c t (i + 3), mul t r7, c r5 (i + 2), add t r5, modp t, mul t r2, add d t]
+  four r0 r1 0 ++ four r4 r1 4 ++ [modp r4, mul r4 r3, modp r0, add r0 r4, modp r0, st32 fp (i16 (4 * l) - 24) r0]
+
+def epTimes : Code := .seq [mov r1 r6, mov r2 r6, mov r3 fp, addi r3 (-24)] (.call fMul)
+def ep2Pre : List Insn := [mov r2 r7, mul r2 r2, modp r2, mov r3 r2, mul r3 r3, modp r3]
+def ep1Last : List Insn := [mul r7 r7, modp r7, addi r9 48, addi r8 (-1)]
+def ep2Last : List Insn := [mov r0 r3, mul r0 r0, modp r0, mov r7 r0, addi r9 192]
+def ep1Body : Code := .seq (.ops ((List.range 6).flatMap ep1Blk)) (.seq epTimes (.ops ep1Last))
+def ep2Body : Code := .seq (.ops (ep2Pre ++ (List.range 6).flatMap ep2Blk)) (.seq (.ops ep2Last) epTimes)
+def epInit : List Insn :=
+  [mov r6 r1, mov r7 r2, mov r8 r3, mov r9 r4, st64 fp (-32) r5, movi r0 1, st64 r1 0 r0, movi r0 0, st64 r1 8 r0, st64 r1 16 r0]
+
+theorem eqPowersF_eq (e : UInt64) : eqPowersF fMul e = .seq (.ops epInit) (.seq (.unless ⟨.eq, r8, .imm 0⟩
+    (.loop ep1Body ⟨.ne, r8, .imm 0⟩)) (.seq (.ops [ld64 r9 fp (-32), const r8 e]) (.loop ep2Body ⟨.ne, r9, .reg r8⟩))) := rfl
+
+/-- A word of a round's temporary: `Q y + P`. -/
+def E1 : WE := .md (.add (.mul (.at 0) (.at 2)) (.at 1))
+
+/-- A word of a block's temporary: the polynomial of degree 7 at `y`, by `y`, `y^2` and `y^4`. -/
+def E2 : WE := .md (.add (.md (.add (.add (.mul (.at 1) (.at 8)) (.at 0)) (.mul (.md (.add (.mul (.at 3) (.at 8)) (.at 2))) (.at 9))))
+  (.mul (.md (.add (.add (.mul (.at 5) (.at 8)) (.at 4)) (.mul (.md (.add (.mul (.at 7) (.at 8)) (.at 6))) (.at 9)))) (.at 10)))
+
+theorem E1_ok : E1.ok 3 = true := by decide
+theorem E2_ok : E2.ok 11 = true := by decide
+
+/-- The offsets of a block's eight coefficients. -/
+def cub : Nat → UInt64
+  | 0 => 0
+  | 1 => 24
+  | 2 => 48
+  | 3 => 72
+  | 4 => 96
+  | 5 => 120
+  | 6 => 144
+  | _ => 168
+
+theorem ep1Blk_mem (l : Nat) (hl : l < 6) (s : St) (x : Nat → UInt64)
+    (h0 : get32 s.mem.byte (s.reg 9 + 24 + cOf l) = x 0) (h1 : get32 s.mem.byte (s.reg 9 + cOf l) = x 1) (h2 : s.reg 7 = x 2) :
+    (run (ep1Blk l) s).mem.byte = put32 s.mem.byte (s.reg 10 + 0xffffffffffffffe8 + cOf l) (E1.u x) := by
+  rcases (by omega : l = 0 ∨ l = 1 ∨ l = 2 ∨ l = 3 ∨ l = 4 ∨ l = 5) with rfl | rfl | rfl | rfl | rfl | rfl <;>
+  simp only [cOf, UInt64.add_assoc, UInt64.reduceAdd, UInt64.add_zero] at h0 h1 ⊢ <;>
+  asm [ep1Blk, i16, ld32, st32, mul_next, modp_next, E1, WE.u, h0, h1, h2, Int16.reduceSub]
+
+theorem ep1Blk_reg (l : Nat) (s : St) (q : Reg) (h0 : q ≠ 0) (h1 : q ≠ 1) : (run (ep1Blk l) s).reg q = s.reg q :=
+  run_reg q _ s (by simp [ep1Blk, Insn.dst, ld32, st32, mul, add, modp, r0, r1, Ne.symm h0, Ne.symm h1])
+
+theorem ep2Blk_mem (l : Nat) (hl : l < 6) (s : St) (x : Nat → UInt64)
+    (hc : ∀ m, m < 8 → get32 s.mem.byte (s.reg 9 + cub m + cOf l) = x m) (h8 : s.reg 7 = x 8) (h9 : s.reg 2 = x 9)
+    (h10 : s.reg 3 = x 10) :
+    (run (ep2Blk l) s).mem.byte = put32 s.mem.byte (s.reg 10 + 0xffffffffffffffe8 + cOf l) (E2.u x) := by
+  have c0 := hc 0 (by decide)
+  have c1 := hc 1 (by decide)
+  have c2 := hc 2 (by decide)
+  have c3 := hc 3 (by decide)
+  have c4 := hc 4 (by decide)
+  have c5 := hc 5 (by decide)
+  have c6 := hc 6 (by decide)
+  have c7 := hc 7 (by decide)
+  rcases (by omega : l = 0 ∨ l = 1 ∨ l = 2 ∨ l = 3 ∨ l = 4 ∨ l = 5) with rfl | rfl | rfl | rfl | rfl | rfl <;>
+  simp only [cOf, cub, UInt64.add_assoc, UInt64.reduceAdd, UInt64.add_zero] at c0 c1 c2 c3 c4 c5 c6 c7 ⊢ <;>
+  asm [ep2Blk, i16, ld32, st32, mul_next, modp_next, E2, WE.u, c0, c1, c2, c3, c4, c5, c6, c7, h8, h9, h10, Int16.reduceSub]
+
+theorem ep2Blk_reg (l : Nat) (s : St) (q : Reg) (h0 : q ≠ 0) (h1 : q ≠ 1) (h4 : q ≠ 4) (h5 : q ≠ 5) :
+    (run (ep2Blk l) s).reg q = s.reg q :=
+  run_reg q _ s (by simp [ep2Blk, Insn.dst, ld32, st32, mul, add, modp, r0, r1, r4, r5, Ne.symm h0, Ne.symm h1, Ne.symm h4, Ne.symm h5])
+
+/-- `d := d · t` for the frame's temporary `t`. -/
+theorem times_spec {fs : List Code} (F : HasField fs) {D n : Nat} {u v : St} (h : Exec fs D epTimes u n v)
+    (Dd Tm : UInt64) (h6 : u.reg 6 = Dd) (hT : u.reg 10 + 0xffffffffffffffe8 = Tm)
+    (cD : Canon u.mem.byte Dd) (cT : Canon u.mem.byte Tm) (sTD : Sep Tm Dd) :
+    Canon v.mem.byte Dd ∧ eltAt v.mem.byte Dd = CommRingOps.mul (eltAt u.mem.byte Dd) (eltAt u.mem.byte Tm) ∧
+    (∀ z, ¬ (z - Dd < 24) → v.mem.byte z = u.mem.byte z) ∧ (∀ q : Reg, 6 ≤ q ∧ q ≤ 10 → v.reg q = u.reg q) := by
+  obtain ⟨u1, n1, n2, h1, h2, -⟩ := exec_seq h
+  obtain ⟨-, rfl⟩ := exec_ops h1 (fun _ e => by cases e)
+  have m1 : (run [mov r1 r6, mov r2 r6, mov r3 fp, addi r3 (-24)] u).mem = u.mem := by asm []
+  have e1 : (run [mov r1 r6, mov r2 r6, mov r3 fp, addi r3 (-24)] u).reg 1 = Dd := by asm [h6]
+  have e2 : (run [mov r1 r6, mov r2 r6, mov r3 fp, addi r3 (-24)] u).reg 2 = Dd := by asm [h6]
+  have e3 : (run [mov r1 r6, mov r2 r6, mov r3 fp, addi r3 (-24)] u).reg 3 = Tm := by asm [hT]
+  have ehi : ∀ q : Reg, 6 ≤ q ∧ q ≤ 10 → (run [mov r1 r6, mov r2 r6, mov r3 fp, addi r3 (-24)] u).reg q = u.reg q := by
+    intro q hq
+    have q1 : q ≠ 1 := fun e => by subst e; exact absurd hq.1 (by decide)
+    have q2 : q ≠ 2 := fun e => by subst e; exact absurd hq.1 (by decide)
+    have q3 : q ≠ 3 := fun e => by subst e; exact absurd hq.1 (by decide)
+    asm [q1, q2, q3]
+  obtain ⟨c, val, k, -, -, regs⟩ := call_op F .mul h2 (by rw [e2, m1]; exact cD) (by rw [e3, m1]; exact cT) (fun e => by cases e)
+    (.inl (by rw [e1, e2])) (.inr (by rw [e3, e1]; exact sTD))
+  rw [e1] at c val k
+  rw [e2, e3, m1] at val
+  rw [m1] at k
+  exact ⟨c, val, k, fun q hq => (regs q hq).trans (ehi q hq)⟩
+
+/-! ### Words of `F_p` and pieces of memory -/
+
+theorem md_lt (a : WE) (x : Nat → UInt64) : ((WE.md a).u x).toNat < 2013265921 := by
+  show (a.u x % 2013265921).toNat < 2013265921
+  rw [UInt64.toNat_mod]; exact Nat.mod_lt _ (by decide)
+
+theorem adr_sq (a : Nat) (ha : a < prime) : adr a * adr a % 2013265921 = adr (a * a % prime) := by
+  have hp : prime * prime < 2 ^ 64 := by decide
+  have hm : a * a < 2 ^ 64 := Nat.lt_trans (Nat.mul_self_lt_mul_self ha) hp
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_mod, UInt64.toNat_mul, toNat_adr (by unfold prime at ha; omega), toNat_adr (Nat.lt_of_le_of_lt (Nat.mod_le _ _) hm),
+    Nat.mod_eq_of_lt hm]
+  rfl
+
+theorem sq_pow (b a : Nat) : (b ^ a % prime) * (b ^ a % prime) % prime = b ^ (a + a) % prime := by
+  rw [← Nat.mul_mod, ← Nat.pow_add]
+
+theorem pow_lt (b a : Nat) : b ^ a % prime < prime := Nat.mod_lt _ (by decide)
+
+/-- Bytes kept outside three elements keep a word of eight inside a fourth element apart from them. -/
+theorem kept3_64 {b b' : Bytes} {A X Y Z : UInt64} (hk : ∀ z, ¬ (z - X < 24) → ¬ (z - Y < 24) → ¬ (z - Z < 24) → b' z = b z)
+    (sX : Sep A X) (sY : Sep A Y) (sZ : Sep A Z) : get64 b' A = get64 b A :=
+  get64_congr fun i hi => by
+    have hin : A + i - A < 24 := by
+      rw [show A + i - A = i by grind]
+      exact UInt64.lt_iff_toNat_lt.mpr (by have := UInt64.lt_iff_toNat_lt.mp hi; simp only [UInt64.reduceToNat] at this ⊢; omega)
+    exact hk _ (sX.apart _ hin) (sY.apart _ hin) (sZ.apart _ hin)
+
+theorem get32_kept3 {b b' : Bytes} {A X Y Z : UInt64} (hk : ∀ z, ¬ (z - X < 24) → ¬ (z - Y < 24) → ¬ (z - Z < 24) → b' z = b z)
+    (sX : Sep A X) (sY : Sep A Y) (sZ : Sep A Z) (l : Nat) : get32 b' (A + cOf l) = get32 b (A + cOf l) :=
+  get32_congr fun j hj => by
+    have := kept3 hk sX sY sZ
+    by_cases hl : l < 6
+    · exact (this l hl j hj).symm
+    · have e : cOf l = cOf 5 := by unfold cOf; split <;> first | rfl | omega
+      rw [e]; exact (this 5 (by decide) j hj).symm
+
+/-! ### The rounds of the first part -/
+
+/-- What a round of the first part takes `d` by: `P_i + y^(2^i) Q_i`. -/
+def epF (M : Bytes) (xb y : Nat) : Ext → Nat → Ext := fun acc i =>
+  CommRingOps.mul acc (CommRingOps.add (elt M (xb + 48 * i)) (CommRingOps.mul (natToRing (y ^ (2 ^ i) % prime)) (elt M (xb + 48 * i + 24))))
+
+/-- What a block of the second part takes `d` by: the polynomial of degree 7 at `Y^(8^j)`. -/
+def epG (M : Bytes) (cubes Yb : Nat) : Ext → Nat → Ext := fun acc j =>
+  CommRingOps.mul acc (sumTo (fun m => CommRingOps.mul (elt M (cubes + 192 * j + 24 * m)) (natToRing (Yb ^ (8 ^ j * m) % prime))) 8)
+
+theorem eqPowVal_eq (M : Bytes) (y xb cubes rem nb : Nat) :
+    eqPowVal y (fun j => elt M (xb + 48 * j)) (fun j => elt M (xb + 48 * j + 24)) (fun j m => elt M (cubes + 192 * j + 24 * m)) rem nb =
+      (List.range nb).foldl (epG M cubes (y ^ (2 ^ rem) % prime)) ((List.range rem).foldl (epF M xb y) CommRingOps.one) := rfl
+
+/-- The atoms of a word of a round's temporary. -/
+def ep1X (M : Bytes) (A R7 : UInt64) (l m : Nat) : UInt64 :=
+  if m = 0 then get32 M (A + 24 + cOf l) else if m = 1 then get32 M (A + cOf l) else R7
+
+/-- Between the rounds of the first part: `i` of them done. The slot at `fp - 32` holds where the blocks start. -/
+structure EInv1 (M : Bytes) (d xb cubes y rem : Nat) (Fw : UInt64) (i : Nat) (w : St) : Prop where
+  r6 : w.reg 6 = adr d
+  r7 : w.reg 7 = adr (y ^ (2 ^ i) % prime)
+  r8 : w.reg 8 = adr (rem - i)
+  r9 : w.reg 9 = adr (xb + 48 * i)
+  r10 : w.reg 10 = Fw
+  c : Canon w.mem.byte (adr d)
+  v : eltAt w.mem.byte (adr d) = (List.range i).foldl (epF M xb y) CommRingOps.one
+  slot : get64 w.mem.byte (Fw + 0xffffffffffffffe0) = adr cubes
+  out : ∀ z, ¬ (z - adr d < 24) → ¬ (z - (Fw + 0xffffffffffffffe0) < 24) → ¬ (z - (Fw + 0xffffffffffffffe8) < 24) →
+    w.mem.byte z = M z
+
+theorem slot_tm (Fw : UInt64) (i : UInt64) (hi : i < 8) :
+    ¬ (Fw + 0xffffffffffffffe0 + i - (Fw + 0xffffffffffffffe8) < 24) := by
+  rw [show Fw + 0xffffffffffffffe0 + i - (Fw + 0xffffffffffffffe8) = i + 0xfffffffffffffff8 by grind, UInt64.lt_iff_toNat_lt,
+    UInt64.toNat_add]
+  have := UInt64.lt_iff_toNat_lt.mp hi
+  simp only [UInt64.reduceToNat] at this ⊢
+  omega
+
+theorem ep1_step {fs : List Code} (F : HasField fs) {D n : Nat} (M : Bytes) (d xb cubes y rem : Nat) (Fw : UInt64)
+    (hd : 0x300000000 ≤ d ∧ d + 24 ≤ 2 ^ 64) (hF : 0x200000000 + 32 ≤ Fw.toNat ∧ Fw.toNat ≤ 0x300000000)
+    (hrem : rem < 2 ^ 31) (hxb : ∀ j, j < 2 * rem → Ok24 (xb + 24 * j) ∧ canonAt M (xb + 24 * j) ∧ SepN d (xb + 24 * j))
+    (i : Nat) (hi : i < rem) {w w' : St} (I : EInv1 M d xb cubes y rem Fw i w) (h : Exec fs D ep1Body w n w') :
+    EInv1 M d xb cubes y rem Fw (i + 1) w' := by
+  obtain ⟨oP, cP, sP⟩ := hxb (2 * i) (by omega)
+  obtain ⟨oQ, cQ, sQ⟩ := hxb (2 * i + 1) (by omega)
+  rw [show xb + 24 * (2 * i) = xb + 48 * i by omega] at oP cP sP
+  rw [show xb + 24 * (2 * i + 1) = xb + 48 * i + 24 by omega] at oQ cQ sQ
+  unfold Ok24 at oP oQ
+  unfold canonAt at cP cQ
+  unfold SepN at sP sQ
+  have eQ : adr (xb + 48 * i + 24) = adr (xb + 48 * i) + 24 := adr_add _ _
+  rw [eQ] at cQ
+  have tD : (adr d).toNat = d := toNat_adr (by omega)
+  have tP : (adr (xb + 48 * i)).toNat = xb + 48 * i := toNat_adr (by omega)
+  have tQ : (adr (xb + 48 * i) + 24).toNat = xb + 48 * i + 24 := by rw [← eQ]; exact toNat_adr (by omega)
+  have tS : (Fw + 0xffffffffffffffe0).toNat = Fw.toNat - 32 := by
+    rw [UInt64.toNat_add]; simp only [UInt64.reduceToNat]; have := Fw.toNat_lt; omega
+  have tT : (Fw + 0xffffffffffffffe8).toNat = Fw.toNat - 24 := by
+    rw [UInt64.toNat_add]; simp only [UInt64.reduceToNat]; have := Fw.toNat_lt; omega
+  have sTD : Sep (Fw + 0xffffffffffffffe8) (adr d) := sep_nat tT tD (by omega) (by omega) (by omega)
+  have sSD : Sep (Fw + 0xffffffffffffffe0) (adr d) := sep_nat tS tD (by omega) (by omega) (by omega)
+  have sPD : Sep (adr (xb + 48 * i)) (adr d) := sep_nat tP tD (by omega) (by omega) (by omega)
+  have sPS : Sep (adr (xb + 48 * i)) (Fw + 0xffffffffffffffe0) := sep_nat tP tS (by omega) (by omega) (by omega)
+  have sPT : Sep (adr (xb + 48 * i)) (Fw + 0xffffffffffffffe8) := sep_nat tP tT (by omega) (by omega) (by omega)
+  have sQD : Sep (adr (xb + 48 * i) + 24) (adr d) := sep_nat tQ tD (by omega) (by omega) (by omega)
+  have sQS : Sep (adr (xb + 48 * i) + 24) (Fw + 0xffffffffffffffe0) := sep_nat tQ tS (by omega) (by omega) (by omega)
+  have sQT : Sep (adr (xb + 48 * i) + 24) (Fw + 0xffffffffffffffe8) := sep_nat tQ tT (by omega) (by omega) (by omega)
+  have hY : (w.reg 7).toNat = y ^ (2 ^ i) % prime := by rw [I.r7]; exact toNat_adr (Nat.lt_trans (pow_lt _ _) (by decide))
+  -- the pieces
+  obtain ⟨t1, _, _, hl, h', -⟩ := exec_seq h
+  obtain ⟨-, rfl⟩ := exec_ops hl (fun _ e => absurd (congrArg List.length e) (by rw [List.length_singleton]; decide))
+  obtain ⟨t2, _, _, ht, hlast, -⟩ := exec_seq h'
+  obtain ⟨-, rfl⟩ := exec_ops hlast (fun _ e => absurd (congrArg List.length e) (by rw [List.length_singleton]; decide))
+  -- the six words of the temporary
+  have L := limbs_run ep1Blk E1 (ep1X M (adr (xb + 48 * i)) (w.reg 7)) w (fun k hk t tr trest => by
+      have kt (A : UInt64) (sAD : Sep A (adr d)) (sAS : Sep A (Fw + 0xffffffffffffffe0)) (sAT : Sep A (Fw + 0xffffffffffffffe8)) :
+          get32 t.mem.byte (A + cOf k) = get32 M (A + cOf k) := by
+        rw [get32_kept3 (b := w.mem.byte) (fun z h1 _ _ => trest z (by rw [I.r10]; exact h1)) sAT sAT sAT k]
+        exact get32_kept3 I.out sAD sAS sAT k
+      refine ⟨?_, fun q h0 h1 _ _ => ep1Blk_reg k t q h0 h1⟩
+      rw [ep1Blk_mem k hk t _ ?_ ?_ ?_, tr 10 (by decide) (by decide) (by decide) (by decide)]
+      · rw [tr 9 (by decide) (by decide) (by decide) (by decide), I.r9]; exact kt _ sQD sQS sQT
+      · rw [tr 9 (by decide) (by decide) (by decide) (by decide), I.r9]; exact kt _ sPD sPS sPT
+      · exact tr 7 (by decide) (by decide) (by decide) (by decide))
+    (fun k _ => Nat.lt_trans (md_lt _ _) (by decide)) 6 (Nat.le_refl _)
+  generalize run ((List.range 6).flatMap ep1Blk) w = t1 at *
+  have hval : ∀ k, k < 6 → (E1.u (ep1X M (adr (xb + 48 * i)) (w.reg 7) k)).toNat =
+      (wd M (adr (xb + 48 * i) + 24) k * (y ^ (2 ^ i) % prime) + wd M (adr (xb + 48 * i)) k) % 2013265921 := by
+    intro k hk
+    rw [(WE.sound 3 _ (fun j hj => by
+      rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2) with rfl | rfl | rfl
+      · exact cQ k hk
+      · exact cP k hk
+      · show (w.reg 7).toNat < 2013265921; rw [hY]; exact pow_lt _ _) E1 E1_ok).1, ← hY]
+    rfl
+  obtain ⟨cT, eT⟩ := limbs_elt L _ hval (fun k _ => Nat.mod_lt _ (by decide))
+  rw [I.r10] at cT eT
+  -- `d := d · t`
+  have rest : ∀ z, ¬ (z - (Fw + 0xffffffffffffffe8) < 24) → t1.mem.byte z = w.mem.byte z := fun z hz => L.rest z (by rw [I.r10]; exact hz)
+  have cD1 : Canon t1.mem.byte (adr d) := canon_congr (kept_apart rest sTD.symm) I.c
+  have eD1 : eltAt t1.mem.byte (adr d) = eltAt w.mem.byte (adr d) := (eltAt_congr (kept_apart rest sTD.symm)).symm
+  obtain ⟨cD2, eD2, oD2, rD2⟩ := times_spec F ht (adr d) (Fw + 0xffffffffffffffe8)
+    ((L.regs 6 (by decide) (by decide) (by decide) (by decide)).trans I.r6)
+    (by rw [L.regs 10 (by decide) (by decide) (by decide) (by decide), I.r10]) cD1 cT sTD
+  have l0 : (run ep1Last t2).mem = t2.mem := by asm [ep1Last, mul_next, modp_next]
+  have l6 : (run ep1Last t2).reg 6 = t2.reg 6 := by asm [ep1Last, mul_next, modp_next]
+  have l7 : (run ep1Last t2).reg 7 = t2.reg 7 * t2.reg 7 % 2013265921 := by asm [ep1Last, mul_next, modp_next]
+  have l8 : (run ep1Last t2).reg 8 = t2.reg 8 + 0xffffffffffffffff := by asm [ep1Last, mul_next, modp_next]
+  have l9 : (run ep1Last t2).reg 9 = t2.reg 9 + 48 := by asm [ep1Last, mul_next, modp_next]
+  have l10 : (run ep1Last t2).reg 10 = t2.reg 10 := by asm [ep1Last, mul_next, modp_next]
+  have g (q : Reg) (hq : 6 ≤ q ∧ q ≤ 10) : t2.reg q = w.reg q :=
+    (rD2 q hq).trans (L.regs q (not0 hq) (fun e => by subst e; exact absurd hq.1 (by decide))
+      (fun e => by subst e; exact absurd hq.1 (by decide)) (fun e => by subst e; exact absurd hq.1 (by decide)))
+  refine ⟨by rw [l6, g 6 (by decide), I.r6], ?_, ?_, ?_, by rw [l10, g 10 (by decide), I.r10], by rw [l0]; exact cD2, ?_, ?_, ?_⟩
+  · rw [l7, g 7 (by decide), I.r7, adr_sq _ (pow_lt _ _), sq_pow, show 2 ^ i + 2 ^ i = 2 ^ (i + 1) by rw [Nat.pow_succ]; omega]
+  · rw [l8, g 8 (by decide), I.r8, adr_dec _ (by omega) (by omega), show rem - i - 1 = rem - (i + 1) by omega]
+  · rw [l9, g 9 (by decide), I.r9, show xb + 48 * (i + 1) = xb + 48 * i + 48 by omega]; exact (adr_add _ 48).symm
+  · rw [l0, eD2, eD1, I.v, eT, List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+    show _ = CommRingOps.mul _ (CommRingOps.add (eltAt M (adr (xb + 48 * i)))
+      (CommRingOps.mul (natToRing (y ^ (2 ^ i) % prime)) (eltAt M (adr (xb + 48 * i + 24)))))
+    rw [eQ]
+    have e1 : ofWords (fun k => (wd M (adr (xb + 48 * i) + 24) k * (y ^ (2 ^ i) % prime) + wd M (adr (xb + 48 * i)) k) % 2013265921) =
+        ofWords (fun k => wd M (adr (xb + 48 * i) + 24) k * (y ^ (2 ^ i) % prime) + wd M (adr (xb + 48 * i)) k) :=
+      ofWords_congr fun k _ => by simp [Dsig.LastProof.Ext.p]
+    rw [e1, ← ofWords_add (fun k => wd M (adr (xb + 48 * i) + 24) k * (y ^ (2 ^ i) % prime)), ← scale_ofWords]
+    show _ = CommRingOps.mul _ (CommRingOps.add (eltAt M (adr (xb + 48 * i)))
+      (CommRingOps.mul (natToRing (y ^ (2 ^ i) % prime)) (eltAt M (adr (xb + 48 * i) + 24))))
+    rw [LawfulCommRing.add_comm, LawfulCommRing.mul_comm (ofWords (wd M (adr (xb + 48 * i) + 24)))]
+    rfl
+  · rw [l0, ← I.slot]
+    refine (kept3_64 (fun z h1 _ _ => oD2 z h1) sSD sSD sSD).trans (get64_congr fun j hj => rest _ ?_)
+    exact slot_tm Fw j hj
+  · intro z z1 z2 z3
+    rw [l0, oD2 z z1, rest z z3]
+    exact I.out z z1 z2 z3
+
+theorem holds_ne_r8 (u : St) : Cond.holds ⟨.ne, r8, .imm 0⟩ u = (u.reg 8 != 0) := by
+  show evalJcc64 .ne (u.reg 8) (sext32To64 0) = _; rw [sx0]; rfl
+theorem holds_eq_r8 (u : St) : Cond.holds ⟨.eq, r8, .imm 0⟩ u = (u.reg 8 == 0) := by
+  show evalJcc64 .eq (u.reg 8) (sext32To64 0) = _; rw [sx0]; rfl
+theorem holds_ne_r9r8 (u : St) : Cond.holds ⟨.ne, r9, .reg r8⟩ u = (u.reg 9 != u.reg 8) := rfl
+
+theorem ep1_loop {fs : List Code} (F : HasField fs) {D : Nat} (M : Bytes) (d xb cubes y rem : Nat) (Fw : UInt64)
+    (hd : 0x300000000 ≤ d ∧ d + 24 ≤ 2 ^ 64) (hF : 0x200000000 + 32 ≤ Fw.toNat ∧ Fw.toNat ≤ 0x300000000) (hrem : rem < 2 ^ 31)
+    (hxb : ∀ j, j < 2 * rem → Ok24 (xb + 24 * j) ∧ canonAt M (xb + 24 * j) ∧ SepN d (xb + 24 * j)) :
+    ∀ (k i : Nat) {w w' : St} {n : Nat}, i + k + 1 = rem → EInv1 M d xb cubes y rem Fw i w →
+      Exec fs D (.loop ep1Body ⟨.ne, r8, .imm 0⟩) w n w' → EInv1 M d xb cubes y rem Fw rem w' := by
+  intro k
+  induction k with
+  | zero =>
+    intro i w w' n hk I h
+    cases h with
+    | done hb _ =>
+      have := ep1_step F M d xb cubes y rem Fw hd hF hrem hxb i (by omega) I hb
+      rwa [show i + 1 = rem by omega] at this
+    | again hb hc' _ =>
+      have I' := ep1_step F M d xb cubes y rem Fw hd hF hrem hxb i (by omega) I hb
+      rw [holds_ne_r8, I'.r8, show rem - (i + 1) = 0 by omega] at hc'
+      exact absurd hc' (by decide)
+  | succ k ih =>
+    intro i w w' n hk I h
+    cases h with
+    | done hb hc' =>
+      have I' := ep1_step F M d xb cubes y rem Fw hd hF hrem hxb i (by omega) I hb
+      rw [holds_ne_r8, I'.r8] at hc'
+      have e := congrArg UInt64.toNat (bne_eq_false_iff_eq.mp hc')
+      rw [toNat_adr (by omega)] at e
+      simp only [UInt64.reduceToNat] at e
+      omega
+    | again hb _ hl =>
+      exact ih (i + 1) (by omega) (ep1_step F M d xb cubes y rem Fw hd hF hrem hxb i (by omega) I hb) hl
+
+/-! ### The blocks of the second part -/
+
+/-- The atoms of a word of a block's temporary: the eight coefficients' words, then `y`, `y^2`, `y^4`. -/
+def ep2X (M : Bytes) (A R7 R2 R3 : UInt64) (l : Nat) : Nat → UInt64
+  | 0 => get32 M (A + cub 0 + cOf l)
+  | 1 => get32 M (A + cub 1 + cOf l)
+  | 2 => get32 M (A + cub 2 + cOf l)
+  | 3 => get32 M (A + cub 3 + cOf l)
+  | 4 => get32 M (A + cub 4 + cOf l)
+  | 5 => get32 M (A + cub 5 + cOf l)
+  | 6 => get32 M (A + cub 6 + cOf l)
+  | 7 => get32 M (A + cub 7 + cOf l)
+  | 8 => R7
+  | 9 => R2
+  | 10 => R3
+  | _ => 0
+
+theorem ep2X_c (M : Bytes) (A R7 R2 R3 : UInt64) (l m : Nat) (hm : m < 8) : ep2X M A R7 R2 R3 l m = get32 M (A + cub m + cOf l) := by
+  rcases (by omega : m = 0 ∨ m = 1 ∨ m = 2 ∨ m = 3 ∨ m = 4 ∨ m = 5 ∨ m = 6 ∨ m = 7) with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+
+theorem cub_eq (m : Nat) (hm : m < 8) : cub m = adr (24 * m) := by
+  rcases (by omega : m = 0 ∨ m = 1 ∨ m = 2 ∨ m = 3 ∨ m = 4 ∨ m = 5 ∨ m = 6 ∨ m = 7) with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+/-- Between the blocks of the second part: `j` of them done, from `first`. -/
+structure EInv2 (M : Bytes) (d cubes ends Yb : Nat) (Fw : UInt64) (first : Ext) (j : Nat) (w : St) : Prop where
+  r6 : w.reg 6 = adr d
+  r7 : w.reg 7 = adr (Yb ^ (8 ^ j) % prime)
+  r8 : w.reg 8 = adr ends
+  r9 : w.reg 9 = adr (cubes + 192 * j)
+  r10 : w.reg 10 = Fw
+  c : Canon w.mem.byte (adr d)
+  v : eltAt w.mem.byte (adr d) = (List.range j).foldl (epG M cubes Yb) first
+  out : ∀ z, ¬ (z - adr d < 24) → ¬ (z - (Fw + 0xffffffffffffffe0) < 24) → ¬ (z - (Fw + 0xffffffffffffffe8) < 24) →
+    w.mem.byte z = M z
+
+theorem ep2_step {fs : List Code} (F : HasField fs) {D n : Nat} (M : Bytes) (d cubes ends Yb : Nat) (Fw : UInt64) (first : Ext)
+    (hd : 0x300000000 ≤ d ∧ d + 24 ≤ 2 ^ 64) (hF : 0x200000000 + 32 ≤ Fw.toNat ∧ Fw.toNat ≤ 0x300000000)
+    (hcub : ∀ j, j < 8 * ((ends - cubes) / 192) → Ok24 (cubes + 24 * j) ∧ canonAt M (cubes + 24 * j) ∧ SepN d (cubes + 24 * j))
+    (j : Nat) (hj : j < (ends - cubes) / 192) {w w' : St} (I : EInv2 M d cubes ends Yb Fw first j w)
+    (h : Exec fs D ep2Body w n w') : EInv2 M d cubes ends Yb Fw first (j + 1) w' := by
+  have tD : (adr d).toNat = d := toNat_adr (by omega)
+  have tS : (Fw + 0xffffffffffffffe0).toNat = Fw.toNat - 32 := by
+    rw [UInt64.toNat_add]; simp only [UInt64.reduceToNat]; have := Fw.toNat_lt; omega
+  have tT : (Fw + 0xffffffffffffffe8).toNat = Fw.toNat - 24 := by
+    rw [UInt64.toNat_add]; simp only [UInt64.reduceToNat]; have := Fw.toNat_lt; omega
+  have sTD : Sep (Fw + 0xffffffffffffffe8) (adr d) := sep_nat tT tD (by omega) (by omega) (by omega)
+  have sSD : Sep (Fw + 0xffffffffffffffe0) (adr d) := sep_nat tS tD (by omega) (by omega) (by omega)
+  -- the block's eight elements
+  have hA : ∀ m, m < 8 → adr (cubes + 192 * j + 24 * m) = adr (cubes + 192 * j) + cub m := fun m hm => by
+    rw [adr_add, cub_eq m hm]
+  have cub8 : ∀ m, m < 8 → Ok24 (cubes + 192 * j + 24 * m) ∧ Canon M (adr (cubes + 192 * j) + cub m) ∧
+      SepN d (cubes + 192 * j + 24 * m) := fun m hm => by
+    obtain ⟨o, c, sp⟩ := hcub (8 * j + m) (by omega)
+    rw [show cubes + 24 * (8 * j + m) = cubes + 192 * j + 24 * m by omega] at o c sp
+    unfold canonAt at c
+    rw [hA m hm] at c
+    exact ⟨o, c, sp⟩
+  have tA : ∀ m, m < 8 → (adr (cubes + 192 * j) + cub m).toNat = cubes + 192 * j + 24 * m := fun m hm => by
+    rw [← hA m hm]; exact toNat_adr (by have := (cub8 m hm).1; unfold Ok24 at this; omega)
+  have sA : ∀ m, m < 8 → Sep (adr (cubes + 192 * j) + cub m) (adr d) ∧ Sep (adr (cubes + 192 * j) + cub m) (Fw + 0xffffffffffffffe0) ∧
+      Sep (adr (cubes + 192 * j) + cub m) (Fw + 0xffffffffffffffe8) := fun m hm => by
+    have o := (cub8 m hm).1
+    have sp := (cub8 m hm).2.2
+    unfold Ok24 at o; unfold SepN at sp
+    exact ⟨sep_nat (tA m hm) tD (by omega) (by omega) (by omega), sep_nat (tA m hm) tS (by omega) (by omega) (by omega),
+      sep_nat (tA m hm) tT (by omega) (by omega) (by omega)⟩
+  -- the powers of `y` the block reads
+  obtain ⟨Y, hY⟩ : ∃ Y, Yb ^ (8 ^ j) % prime = Y := ⟨_, rfl⟩
+  have Ir7 : w.reg 7 = adr Y := by rw [I.r7, hY]
+  have Ylt : Y < prime := by rw [← hY]; exact pow_lt _ _
+  have tY : (adr Y).toNat = Y := toNat_adr (by unfold prime at Ylt; omega)
+  have tY2 : (adr (Y * Y % prime)).toNat = Y * Y % prime := toNat_adr (Nat.lt_trans (Nat.mod_lt _ (by decide)) (by decide))
+  have tY4 : (adr (Y * Y % prime * (Y * Y % prime) % prime)).toNat = Y * Y % prime * (Y * Y % prime) % prime :=
+    toNat_adr (Nat.lt_trans (Nat.mod_lt _ (by decide)) (by decide))
+  -- the pieces
+  obtain ⟨t1, _, _, hops, h', -⟩ := exec_seq h
+  obtain ⟨-, rfl⟩ := exec_ops hops (fun _ e => by
+    have := congrArg List.length e
+    rw [List.length_append, List.length_singleton] at this
+    have h6 : ep2Pre.length = 6 := rfl
+    omega)
+  obtain ⟨t2, _, _, hlast, ht, -⟩ := exec_seq h'
+  obtain ⟨-, rfl⟩ := exec_ops hlast (fun _ e => absurd (congrArg List.length e) (by rw [List.length_singleton]; decide))
+  rw [run_append] at ht
+  have p0 : (run ep2Pre w).mem = w.mem := by asm [ep2Pre, mul_next, modp_next]
+  have p2 : (run ep2Pre w).reg 2 = adr (Y * Y % prime) := by
+    rw [← adr_sq _ Ylt, ← Ir7]; asm [ep2Pre, mul_next, modp_next]
+  have p3 : (run ep2Pre w).reg 3 = adr (Y * Y % prime * (Y * Y % prime) % prime) := by
+    rw [← adr_sq _ (Nat.mod_lt _ (by decide)), ← adr_sq _ Ylt, ← Ir7]; asm [ep2Pre, mul_next, modp_next]
+  have pr : ∀ q : Reg, q ≠ 2 → q ≠ 3 → (run ep2Pre w).reg q = w.reg q := fun q h2 h3 =>
+    run_reg q _ w (by simp [ep2Pre, Insn.dst, mov, mul, modp, r2, r3, Ne.symm h2, Ne.symm h3])
+  generalize run ep2Pre w = w0 at *
+  -- the six words of the temporary
+  have L := limbs_run ep2Blk E2 (ep2X M (adr (cubes + 192 * j)) (adr Y) (adr (Y * Y % prime)) (adr (Y * Y % prime * (Y * Y % prime) % prime)))
+    w0 (fun k hk t tr trest => by
+      have kt (B : UInt64) (sBD : Sep B (adr d)) (sBS : Sep B (Fw + 0xffffffffffffffe0)) (sBT : Sep B (Fw + 0xffffffffffffffe8)) :
+          get32 t.mem.byte (B + cOf k) = get32 M (B + cOf k) := by
+        rw [get32_kept3 (b := w0.mem.byte) (fun z h1 _ _ => trest z (by rw [pr 10 (by decide) (by decide), I.r10]; exact h1)) sBT sBT sBT k, p0]
+        exact get32_kept3 I.out sBD sBS sBT k
+      refine ⟨?_, fun q h0 h1 h4 h5 => ep2Blk_reg k t q h0 h1 h4 h5⟩
+      rw [ep2Blk_mem k hk t _ ?_ ?_ ?_ ?_, tr 10 (by decide) (by decide) (by decide) (by decide)]
+      · intro m hm
+        rw [ep2X_c _ _ _ _ _ _ _ hm, tr 9 (by decide) (by decide) (by decide) (by decide), pr 9 (by decide) (by decide), I.r9]
+        exact kt _ (sA m hm).1 (sA m hm).2.1 (sA m hm).2.2
+      · rw [tr 7 (by decide) (by decide) (by decide) (by decide), pr 7 (by decide) (by decide), Ir7]; rfl
+      · rw [tr 2 (by decide) (by decide) (by decide) (by decide), p2]; rfl
+      · rw [tr 3 (by decide) (by decide) (by decide) (by decide), p3]; rfl)
+    (fun k _ => Nat.lt_trans (md_lt _ _) (by decide)) 6 (Nat.le_refl _)
+  generalize run ((List.range 6).flatMap ep2Blk) w0 = t1 at *
+  have hx (l : Nat) (hl : l < 6) : ∀ i, i < 11 → (ep2X M (adr (cubes + 192 * j)) (adr Y) (adr (Y * Y % prime))
+      (adr (Y * Y % prime * (Y * Y % prime) % prime)) l i).toNat < 2013265921 := by
+    intro i hi
+    by_cases h8 : i < 8
+    · rw [ep2X_c _ _ _ _ _ _ _ h8]; exact (cub8 i h8).2.1 l hl
+    · rcases (by omega : i = 8 ∨ i = 9 ∨ i = 10) with rfl | rfl | rfl
+      · show (adr Y).toNat < _; rw [tY]; exact Ylt
+      · show (adr (Y * Y % prime)).toNat < _; rw [tY2]; exact Nat.mod_lt _ (by decide)
+      · show (adr _).toNat < _; rw [tY4]; exact Nat.mod_lt _ (by decide)
+  obtain ⟨cT, eT⟩ := limbs_elt L _ (fun _ _ => rfl) (fun k _ => md_lt _ _)
+  rw [pr 10 (by decide) (by decide), I.r10] at cT eT
+  -- the temporary is the polynomial at `Y`
+  have eT' : eltAt t1.mem.byte (Fw + 0xffffffffffffffe8) =
+      CommRingOps.add (CommRingOps.add (CommRingOps.add (CommRingOps.mul (eltAt M (adr (cubes + 192 * j) + cub 1)) (natToRing Y))
+        (eltAt M (adr (cubes + 192 * j) + cub 0))) (CommRingOps.mul (CommRingOps.add (CommRingOps.mul
+          (eltAt M (adr (cubes + 192 * j) + cub 3)) (natToRing Y)) (eltAt M (adr (cubes + 192 * j) + cub 2))) (natToRing (Y * Y % prime))))
+      (CommRingOps.mul (CommRingOps.add (CommRingOps.add (CommRingOps.mul (eltAt M (adr (cubes + 192 * j) + cub 5)) (natToRing Y))
+        (eltAt M (adr (cubes + 192 * j) + cub 4))) (CommRingOps.mul (CommRingOps.add (CommRingOps.mul
+          (eltAt M (adr (cubes + 192 * j) + cub 7)) (natToRing Y)) (eltAt M (adr (cubes + 192 * j) + cub 6))) (natToRing (Y * Y % prime))))
+        (natToRing (Y * Y % prime * (Y * Y % prime) % prime))) := by
+    rw [eT]
+    simp only [eltAt, scale_ofWords, ofWords_add]
+    apply ofWords_congr
+    intro l hl
+    rw [(WE.sound 11 _ (hx l hl) E2 E2_ok).1]
+    refine (WE.n_flat _ _).trans ?_
+    simp only [E2, WE.flat, WE.n, ep2X, tY, tY2, tY4, wd, Dsig.LastProof.Ext.p]
+  -- the factor of the block
+  have fac : CommRingOps.add (CommRingOps.add (CommRingOps.add (CommRingOps.mul (eltAt M (adr (cubes + 192 * j) + cub 1)) (natToRing Y))
+        (eltAt M (adr (cubes + 192 * j) + cub 0))) (CommRingOps.mul (CommRingOps.add (CommRingOps.mul
+          (eltAt M (adr (cubes + 192 * j) + cub 3)) (natToRing Y)) (eltAt M (adr (cubes + 192 * j) + cub 2))) (natToRing (Y * Y % prime))))
+      (CommRingOps.mul (CommRingOps.add (CommRingOps.add (CommRingOps.mul (eltAt M (adr (cubes + 192 * j) + cub 5)) (natToRing Y))
+        (eltAt M (adr (cubes + 192 * j) + cub 4))) (CommRingOps.mul (CommRingOps.add (CommRingOps.mul
+          (eltAt M (adr (cubes + 192 * j) + cub 7)) (natToRing Y)) (eltAt M (adr (cubes + 192 * j) + cub 6))) (natToRing (Y * Y % prime))))
+        (natToRing (Y * Y % prime * (Y * Y % prime) % prime))) =
+      sumTo (fun m => CommRingOps.mul (elt M (cubes + 192 * j + 24 * m)) (natToRing (Yb ^ (8 ^ j * m) % prime))) 8 := by
+    rw [sumTo_congr (g := fun m => CommRingOps.mul (eltAt M (adr (cubes + 192 * j) + cub m)) (ringPow (natToRing Y) m)) 8
+      (fun m hm => by
+        show CommRingOps.mul (eltAt M (adr (cubes + 192 * j + 24 * m))) _ = _
+        rw [hA m hm, Nat.pow_mul, Nat.pow_mod, hY, natToRing_mod, natToRing_pow])]
+    simp only [natToRing_mod, natToRing_mul']
+    exact poly8 (fun m => eltAt M (adr (cubes + 192 * j) + cub m)) (natToRing Y)
+  -- `d := d · t`
+  have rest : ∀ z, ¬ (z - (Fw + 0xffffffffffffffe8) < 24) → t1.mem.byte z = w.mem.byte z := fun z hz => by
+    rw [← p0]; exact L.rest z (by rw [pr 10 (by decide) (by decide), I.r10]; exact hz)
+  have cD1 : Canon t1.mem.byte (adr d) := canon_congr (kept_apart rest sTD.symm) I.c
+  have eD1 : eltAt t1.mem.byte (adr d) = eltAt w.mem.byte (adr d) := (eltAt_congr (kept_apart rest sTD.symm)).symm
+  have g1 (q : Reg) (h0 : q ≠ 0) (h1 : q ≠ 1) (h2 : q ≠ 2) (h3 : q ≠ 3) (h4 : q ≠ 4) (h5 : q ≠ 5) : t1.reg q = w.reg q :=
+    (L.regs q h0 h1 h4 h5).trans (pr q h2 h3)
+  have l0 : (run ep2Last t1).mem = t1.mem := by asm [ep2Last, mul_next, modp_next]
+  have l6 : (run ep2Last t1).reg 6 = t1.reg 6 := by asm [ep2Last, mul_next, modp_next]
+  have l7 : (run ep2Last t1).reg 7 = t1.reg 3 * t1.reg 3 % 2013265921 := by asm [ep2Last, mul_next, modp_next]
+  have l8 : (run ep2Last t1).reg 8 = t1.reg 8 := by asm [ep2Last, mul_next, modp_next]
+  have l9 : (run ep2Last t1).reg 9 = t1.reg 9 + 192 := by asm [ep2Last, mul_next, modp_next]
+  have l10 : (run ep2Last t1).reg 10 = t1.reg 10 := by asm [ep2Last, mul_next, modp_next]
+  have t13 : t1.reg 3 = adr (Y * Y % prime * (Y * Y % prime) % prime) :=
+    (L.regs 3 (by decide) (by decide) (by decide) (by decide)).trans p3
+  obtain ⟨cD2, eD2, oD2, rD2⟩ := times_spec F ht (adr d) (Fw + 0xffffffffffffffe8)
+    (by rw [l6, g1 6 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), I.r6])
+    (by rw [l10, g1 10 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), I.r10])
+    (by rw [l0]; exact cD1) (by rw [l0]; exact cT) sTD
+  rw [l0] at eD2 oD2
+  have g2 (q : Reg) (hq : 6 ≤ q ∧ q ≤ 10) : w'.reg q = (run ep2Last t1).reg q := rD2 q hq
+  refine ⟨?_, ?_, ?_, ?_, ?_, cD2, ?_, ?_⟩
+  · rw [g2 6 (by decide), l6, g1 6 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), I.r6]
+  · rw [g2 7 (by decide), l7, t13, adr_sq _ (Nat.mod_lt _ (by decide)), ← hY, sq_pow, sq_pow, sq_pow,
+      show 8 ^ (j + 1) = 8 ^ j + 8 ^ j + (8 ^ j + 8 ^ j) + (8 ^ j + 8 ^ j + (8 ^ j + 8 ^ j)) by rw [Nat.pow_succ]; omega]
+  · rw [g2 8 (by decide), l8, g1 8 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), I.r8]
+  · rw [g2 9 (by decide), l9, g1 9 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), I.r9,
+      show cubes + 192 * (j + 1) = cubes + 192 * j + 192 by omega]
+    exact (adr_add _ 192).symm
+  · rw [g2 10 (by decide), l10, g1 10 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), I.r10]
+  · rw [eD2, eD1, I.v, eT', fac, List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
+    rfl
+  · intro z z1 z2 z3
+    rw [oD2 z z1, rest z z3]
+    exact I.out z z1 z2 z3
+
+theorem ep2_loop {fs : List Code} (F : HasField fs) {D : Nat} (M : Bytes) (d cubes ends Yb : Nat) (Fw : UInt64) (first : Ext)
+    (hd : 0x300000000 ≤ d ∧ d + 24 ≤ 2 ^ 64) (hF : 0x200000000 + 32 ≤ Fw.toNat ∧ Fw.toNat ≤ 0x300000000) (hends : ends < 2 ^ 63)
+    (hc1 : cubes + 192 ≤ ends) (hc2 : (ends - cubes) % 192 = 0)
+    (hcub : ∀ j, j < 8 * ((ends - cubes) / 192) → Ok24 (cubes + 24 * j) ∧ canonAt M (cubes + 24 * j) ∧ SepN d (cubes + 24 * j)) :
+    ∀ (k j : Nat) {w w' : St} {n : Nat}, j + k + 1 = (ends - cubes) / 192 → EInv2 M d cubes ends Yb Fw first j w →
+      Exec fs D (.loop ep2Body ⟨.ne, r9, .reg r8⟩) w n w' → EInv2 M d cubes ends Yb Fw first ((ends - cubes) / 192) w' := by
+  intro k
+  induction k with
+  | zero =>
+    intro j w w' n hk I h
+    cases h with
+    | done hb _ =>
+      have := ep2_step F M d cubes ends Yb Fw first hd hF hcub j (by omega) I hb
+      rwa [show j + 1 = (ends - cubes) / 192 by omega] at this
+    | again hb hc' _ =>
+      have I' := ep2_step F M d cubes ends Yb Fw first hd hF hcub j (by omega) I hb
+      rw [holds_ne_r9r8, I'.r9, I'.r8, show cubes + 192 * (j + 1) = ends by omega] at hc'
+      exact absurd hc' (by simp)
+  | succ k ih =>
+    intro j w w' n hk I h
+    cases h with
+    | done hb hc' =>
+      have I' := ep2_step F M d cubes ends Yb Fw first hd hF hcub j (by omega) I hb
+      rw [holds_ne_r9r8, I'.r9, I'.r8] at hc'
+      have e := congrArg UInt64.toNat (bne_eq_false_iff_eq.mp hc')
+      rw [toNat_adr (by omega), toNat_adr (by omega)] at e
+      omega
+    | again hb _ hl =>
+      exact ih (j + 1) (by omega) (ep2_step F M d cubes ends Yb Fw first hd hF hcub j (by omega) I hb) hl
+
+/-! ### `d := 1`, and the whole function -/
+
+/-- The element `1` written at `A` by three words. -/
+def put3 (b : Bytes) (A : UInt64) : Bytes := put64 (put64 (put64 b A 1) (A + 8) 0) (A + 16) 0
+
+theorem put3_byte (b : Bytes) (A k : UInt64) (hk : k < 24) : put3 b A (A + k) = if k = 0 then 1 else 0 := by
+  have hk' := UInt64.lt_iff_toNat_lt.mp hk
+  simp only [UInt64.reduceToNat] at hk'
+  have d16 := diff_lt k 16 hk' (by decide)
+  have d8 := diff_lt k 8 hk' (by decide)
+  simp only [UInt64.reduceToNat] at d16 d8
+  have e16 : A + k - (A + 16) = k - 16 := by grind
+  have e8 : A + k - (A + 8) = k - 8 := by grind
+  have e0 : A + k - A = k := by grind
+  have k0 : k = 0 ↔ k.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
+  unfold put3
+  by_cases h16 : 16 ≤ k.toNat
+  · have hk0 : ¬ k = 0 := by rw [k0]; omega
+    rw [put64_in (by rw [e16]; exact d16.mpr ⟨h16, by omega⟩)]
+    simp [hk0]
+  · rw [put64_apart _ (by rw [e16]; exact fun h => h16 (d16.mp h).1)]
+    by_cases h8 : 8 ≤ k.toNat
+    · have hk0 : ¬ k = 0 := by rw [k0]; omega
+      rw [put64_in (by rw [e8]; exact d8.mpr ⟨h8, by omega⟩)]
+      simp [hk0]
+    · rw [put64_apart _ (by rw [e8]; exact fun h => h8 (d8.mp h).1),
+        put64_in (by rw [e0]; exact UInt64.lt_iff_toNat_lt.mpr (by simp only [UInt64.reduceToNat]; omega)), e0]
+      obtain ⟨j, hj, rfl⟩ : ∃ j : Nat, j < 8 ∧ k = UInt64.ofNat j := ⟨k.toNat, by omega, UInt64.ofNat_toNat.symm⟩
+      rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7) with
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+theorem put3_out (b : Bytes) (A z : UInt64) (hz : ¬ (z - A < 24)) : put3 b A z = b z := by
+  have n8 : ¬ (z - A < 8) := by
+    rw [UInt64.lt_iff_toNat_lt] at hz ⊢; simp only [UInt64.reduceToNat] at hz ⊢; omega
+  unfold put3
+  rw [put64_apart _ (out8 16 (by decide) hz), put64_apart _ (out8 8 (by decide) hz), put64_apart _ n8]
+
+theorem put3_one (b : Bytes) (A : UInt64) : Canon (put3 b A) A ∧ eltAt (put3 b A) A = CommRingOps.one := by
+  have w : ∀ i, i < 6 → wd (put3 b A) A i = if i = 0 then 1 else 0 := by
+    intro i hi
+    have e (j : UInt64) (hj : j.toNat ≤ 3) : put3 b A (A + cOf i + j) = if cOf i + j = 0 then 1 else 0 := by
+      rw [UInt64.add_assoc]
+      exact put3_byte b A _ (by
+        rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_add]; have := cOf_le i; simp only [UInt64.reduceToNat, Nat.reducePow]; omega)
+    have e0 : put3 b A (A + cOf i) = if cOf i = 0 then 1 else 0 :=
+      put3_byte b A _ (by rw [UInt64.lt_iff_toNat_lt]; have := cOf_le i; simp only [UInt64.reduceToNat]; omega)
+    show (get32 _ _).toNat = _
+    simp only [get32, e0, e 1 (by decide), e 2 (by decide), e 3 (by decide)]
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5) with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  refine ⟨fun i hi => by rw [w i hi]; split <;> decide, ?_⟩
+  rw [← ofWords_one]
+  exact ofWords_congr fun i hi => by rw [w i hi]
+
+end StepsShift
+
+open StepsShift in
+/-- **`eqPowersF`, called with the word at `at_`, `rem` pairs at `xb` and the blocks of eight coefficients at `cubes` up to `ends`.** -/
+theorem stepOk_eqPowers (E : Env) {fs : List Code} (F : HasField fs)
+    (hE : fs[fEqPowers]? = some (eqPowersF fMul (UInt64.ofNat E.ends))) (d at_ rem xb cubes : Nat) :
+    StepOk E fs (.eqPowers d at_ rem xb cubes) := by
+  intro _ D s n t' h c pre
+  obtain ⟨hy, hat0, hat1, hrem, hd, hc1, hc2, hends, hxb, hcub⟩ := pre
+  obtain ⟨s1, n1, n2, h1, h2, -⟩ := exec_seq h
+  obtain ⟨-, rfl⟩ := exec_ops h1 (fun _ e => by cases e)
+  have m1 : (run [const r1 (.ofNat d), const r2 (.ofNat at_), ld64 r2 r2 0, movi r3 (Int32.ofNat rem), const r4 (.ofNat xb),
+      const r5 (.ofNat cubes)] s).mem = s.mem := by asm []
+  have e1 : (run [const r1 (.ofNat d), const r2 (.ofNat at_), ld64 r2 r2 0, movi r3 (Int32.ofNat rem), const r4 (.ofNat xb),
+      const r5 (.ofNat cubes)] s).reg 1 = adr d := by asm []
+  have e2 : (run [const r1 (.ofNat d), const r2 (.ofNat at_), ld64 r2 r2 0, movi r3 (Int32.ofNat rem), const r4 (.ofNat xb),
+      const r5 (.ofNat cubes)] s).reg 2 = get64 s.mem.byte (adr at_) := by asm []
+  have e3 : (run [const r1 (.ofNat d), const r2 (.ofNat at_), ld64 r2 r2 0, movi r3 (Int32.ofNat rem), const r4 (.ofNat xb),
+      const r5 (.ofNat cubes)] s).reg 3 = sext32To64 (Int32.ofNat rem) := by asm []
+  have e4 : (run [const r1 (.ofNat d), const r2 (.ofNat at_), ld64 r2 r2 0, movi r3 (Int32.ofNat rem), const r4 (.ofNat xb),
+      const r5 (.ofNat cubes)] s).reg 4 = adr xb := by asm []
+  have e5 : (run [const r1 (.ofNat d), const r2 (.ofNat at_), ld64 r2 r2 0, movi r3 (Int32.ofNat rem), const r4 (.ofNat xb),
+      const r5 (.ofNat cubes)] s).reg 5 = adr cubes := by asm []
+  have e10 : (run [const r1 (.ofNat d), const r2 (.ofNat at_), ld64 r2 r2 0, movi r3 (Int32.ofNat rem), const r4 (.ofNat xb),
+      const r5 (.ofNat cubes)] s).reg 10 = s.reg 10 := by asm []
+  generalize run [const r1 (.ofNat d), const r2 (.ofNat at_), ld64 r2 r2 0, movi r3 (Int32.ofNat rem), const r4 (.ofNat xb),
+      const r5 (.ofNat cubes)] s = s1 at *
+  rw [sext_ofNat _ hrem] at e3
+  obtain ⟨d', b, m, o, -, hf, hr, -, rfl⟩ := exec_call h2
+  rw [hE] at hf
+  cases hf
+  obtain ⟨u, rfl⟩ := hr.straight rfl
+  have hx : Exec fs d' (eqPowersF fMul (UInt64.ofNat E.ends)) s1.enter m u := hr
+  rw [eqPowersF_eq] at hx
+  obtain ⟨s2, _, _, hi, hrest, -⟩ := exec_seq hx
+  obtain ⟨-, rfl⟩ := exec_ops hi (fun _ e => absurd (congrArg List.length e) (by rw [List.length_singleton]; decide))
+  -- the frame and the places
+  obtain ⟨-, cf1, cf2⟩ := c
+  simp only [fp] at cf1 cf2
+  have tF : (s.reg 10 + 4096).toNat = (s.reg 10).toNat + 4096 := by
+    rw [UInt64.toNat_add]; simp only [UInt64.reduceToNat]; exact Nat.mod_eq_of_lt (by omega)
+  have hF : 0x200000000 + 32 ≤ (s.reg 10 + 4096).toNat ∧ (s.reg 10 + 4096).toNat ≤ 0x300000000 := by rw [tF]; omega
+  unfold Ok24 at hd
+  have tD : (adr d).toNat = d := toNat_adr (by omega)
+  have tS : (s.reg 10 + 4096 + 0xffffffffffffffe0).toNat = (s.reg 10).toNat + 4064 := by
+    rw [UInt64.toNat_add, tF]; simp only [UInt64.reduceToNat]; omega
+  have tT : (s.reg 10 + 4096 + 0xffffffffffffffe8).toNat = (s.reg 10).toNat + 4072 := by
+    rw [UInt64.toNat_add, tF]; simp only [UInt64.reduceToNat]; omega
+  have sSD : Sep (s.reg 10 + 4096 + 0xffffffffffffffe0) (adr d) := sep_nat tS tD (by omega) (by omega) (by omega)
+  -- the start: `d := 1`, the blocks' start in the frame
+  have i0 : (run epInit s1.enter).mem.byte =
+      put3 (put64 s1.enter.mem.byte (s1.enter.reg 10 + 0xffffffffffffffe0) (s1.enter.reg 5)) (s1.enter.reg 1) := by
+    asm [epInit, put3]
+  have i6 : (run epInit s1.enter).reg 6 = s1.enter.reg 1 := by asm [epInit]
+  have i7 : (run epInit s1.enter).reg 7 = s1.enter.reg 2 := by asm [epInit]
+  have i8 : (run epInit s1.enter).reg 8 = s1.enter.reg 3 := by asm [epInit]
+  have i9 : (run epInit s1.enter).reg 9 = s1.enter.reg 4 := by asm [epInit]
+  have i10 : (run epInit s1.enter).reg 10 = s1.enter.reg 10 := by asm [epInit]
+  rw [enter_mem, m1, show (10 : Reg) = fp from rfl, enter_fp, e10, enter_reg _ 5 (by decide), e5, enter_reg _ 1 (by decide), e1] at i0
+  rw [enter_reg _ 1 (by decide), e1] at i6
+  rw [enter_reg _ 2 (by decide), e2] at i7
+  rw [enter_reg _ 3 (by decide), e3] at i8
+  rw [enter_reg _ 4 (by decide), e4] at i9
+  rw [show (10 : Reg) = fp from rfl, enter_fp, e10] at i10
+  generalize run epInit s1.enter = s2 at *
+  let y := (get64 s.mem.byte (adr at_)).toNat
+  have I0 : EInv1 s.mem.byte d xb cubes y rem (s.reg 10 + 4096) 0 s2 := by
+    obtain ⟨c1, v1⟩ := put3_one (put64 s.mem.byte (s.reg 10 + 4096 + 0xffffffffffffffe0) (adr cubes)) (adr d)
+    refine ⟨i6, ?_, by rw [i8, Nat.sub_zero], by rw [i9, Nat.mul_zero, Nat.add_zero], i10, by rw [i0]; exact c1,
+      by rw [i0, v1, List.range_zero, List.foldl_nil], ?_, ?_⟩
+    · rw [i7, Nat.pow_zero, Nat.pow_one, Nat.mod_eq_of_lt hy]
+      exact UInt64.ofNat_toNat.symm
+    · rw [i0]
+      refine Eq.trans (get64_congr fun i hi => put3_out _ _ _ (sSD.apart _ (by
+        rw [show s.reg 10 + 4096 + 0xffffffffffffffe0 + i - (s.reg 10 + 4096 + 0xffffffffffffffe0) = i by grind]
+        exact UInt64.lt_iff_toNat_lt.mpr (by have := UInt64.lt_iff_toNat_lt.mp hi; simp only [UInt64.reduceToNat] at this ⊢; omega))))
+        (get64_put64 _ _ _)
+    · intro z z1 z2 _
+      rw [i0, put3_out _ _ _ z1, put64_apart]
+      rw [UInt64.lt_iff_toNat_lt] at z2 ⊢; simp only [UInt64.reduceToNat] at z2 ⊢; omega
+  -- the first part
+  obtain ⟨s3, _, _, hu, hrest', -⟩ := exec_seq hrest
+  have I1 : EInv1 s.mem.byte d xb cubes y rem (s.reg 10 + 4096) rem s3 := by
+    cases hu with
+    | skip hc =>
+      rw [holds_eq_r8, I0.r8, Nat.sub_zero] at hc
+      have : rem = 0 := by
+        have e := congrArg UInt64.toNat (beq_iff_eq.mp hc)
+        rw [toNat_adr (by omega)] at e
+        simpa using e
+      subst this
+      exact I0
+    | enter hc hl =>
+      rw [holds_eq_r8, I0.r8, Nat.sub_zero] at hc
+      have : rem ≠ 0 := fun e => by subst e; simp at hc
+      exact ep1_loop F s.mem.byte d xb cubes y rem _ ⟨hd.1, by omega⟩ hF hrem hxb (rem - 1) 0 (by omega) I0 hl
+  -- where the blocks start
+  obtain ⟨s4, _, _, hmid, hl2, -⟩ := exec_seq hrest'
+  obtain ⟨-, rfl⟩ := exec_ops hmid (fun _ e => by cases e)
+  have q9 : (run [ld64 r9 fp (-32), const r8 (UInt64.ofNat E.ends)] s3).reg 9 = adr cubes := by
+    rw [← I1.slot, ← I1.r10]; asm []
+  have q8 : (run [ld64 r9 fp (-32), const r8 (UInt64.ofNat E.ends)] s3).reg 8 = adr E.ends := by asm []
+  have qm : (run [ld64 r9 fp (-32), const r8 (UInt64.ofNat E.ends)] s3).mem = s3.mem := by asm []
+  have qr : ∀ q : Reg, q ≠ 8 → q ≠ 9 → (run [ld64 r9 fp (-32), const r8 (UInt64.ofNat E.ends)] s3).reg q = s3.reg q := fun q h8 h9 =>
+    run_reg q _ s3 (by simp [Insn.dst, ld64, const, r8, r9, Ne.symm h8, Ne.symm h9])
+  generalize run [ld64 r9 fp (-32), const r8 (UInt64.ofNat E.ends)] s3 = s4 at *
+  have I2 : EInv2 s.mem.byte d cubes E.ends (y ^ (2 ^ rem) % prime) (s.reg 10 + 4096)
+      ((List.range rem).foldl (epF s.mem.byte xb y) CommRingOps.one) 0 s4 := by
+    refine ⟨by rw [qr 6 (by decide) (by decide), I1.r6], ?_, q8, by rw [q9, Nat.mul_zero, Nat.add_zero],
+      by rw [qr 10 (by decide) (by decide), I1.r10], by rw [qm]; exact I1.c, by rw [qm, I1.v, List.range_zero, List.foldl_nil],
+      fun z z1 z2 z3 => by rw [qm]; exact I1.out z z1 z2 z3⟩
+    rw [qr 7 (by decide) (by decide), I1.r7, Nat.pow_zero, Nat.pow_one, Nat.mod_mod]
+  have IU := ep2_loop F s.mem.byte d cubes E.ends (y ^ (2 ^ rem) % prime) (s.reg 10 + 4096) _ ⟨hd.1, by omega⟩ hF hends hc1 hc2 hcub
+    ((E.ends - cubes) / 192 - 1) 0 (by omega) I2 hl2
+  -- what the step says
+  show canonAt (s1.leave u).mem.byte d ∧ elt (s1.leave u).mem.byte d = eqPowVal (get64 s.mem.byte (adr at_)).toNat
+      (fun j => elt s.mem.byte (xb + 48 * j)) (fun j => elt s.mem.byte (xb + 48 * j + 24))
+      (fun j m => elt s.mem.byte (cubes + 192 * j + 24 * m)) rem ((E.ends - cubes) / 192) ∧
+    Keeps s.mem.byte (s1.leave u).mem.byte (Within d 24)
+  rw [leave_mem, eqPowVal_eq]
+  refine ⟨IU.c, IU.v, fun z hz hw => IU.out z ?_ ?_ ?_⟩
+  · unfold Within at hw; rw [UInt64.lt_iff_toNat_lt]; simp only [UInt64.reduceToNat]; omega
+  · unfold InStack at hz
+    rw [UInt64.lt_iff_toNat_lt, sub_toNat, tS]
+    have := z.toNat_lt
+    simp only [UInt64.reduceToNat]
+    split <;> omega
+  · unfold InStack at hz
+    rw [UInt64.lt_iff_toNat_lt, sub_toNat, tT]
+    have := z.toNat_lt
+    simp only [UInt64.reduceToNat]
+    split <;> omega
+
+#assert_std_axioms SolanaLift.LastProof.stepOk_eqPowers
 
 end SolanaLift.LastProof
