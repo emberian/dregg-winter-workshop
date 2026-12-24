@@ -160,7 +160,7 @@ fn under<'a>(at: &str, path: &'a str) -> Option<&'a str> {
 fn looks(path: &str) -> bool {
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/network" | "/manifest" | "/state" | "/markets" | "/agents" | "/status" | "/next" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/network" | "/manifest" | "/state" | "/pool/buckets" | "/markets" | "/agents" | "/status" | "/next" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
@@ -170,6 +170,16 @@ fn looks(path: &str) -> bool {
         || tail("/child/").is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']))
         || tail("/layers/trips/").or(tail("/layers/orders/")).or(tail("/layers/swaps/")).is_some_and(named)
         || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// What of a look is passed on: `path`, and of `/pool/buckets` the two epochs it is asked for. No other look has a query. `None` when it does not name them.
+fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
+    if path != "/pool/buckets" {
+        return Some(path.into());
+    }
+    let (from, to) = query?.strip_prefix("from=")?.split_once("&to=")?;
+    let (from, to): (u64, u64) = (from.parse().ok()?, to.parse().ok()?);
+    Some(format!("{path}?from={from}&to={to}"))
 }
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
@@ -589,7 +599,10 @@ impl Front {
                 Err(r) => r,
             },
             Method::GET if looks(path) => match self.admit(who, What::Look) {
-                Ok(()) => self.look(path).await,
+                Ok(()) => match asked_for(path, req.uri().query()) {
+                    Some(of) => self.look(&of).await,
+                    None => refuse(StatusCode::BAD_REQUEST, "from=<epoch>&to=<epoch>"),
+                },
                 Err(r) => r,
             },
             Method::POST if shows(path) || takes(path) => {
@@ -901,12 +914,18 @@ mod tests {
     #[test]
     fn strangers_get_what_is_named_and_nothing_else() {
         let k = "ab".repeat(32);
-        for p in ["/network", "/manifest", "/state", "/status", "/next", "/faucet", "/names", "/names/whole", "/names/tables", "/names/letters/0", "/studio", "/studio/whole", &format!("/studio/proof/{}", "ab".repeat(50)), "/child/0", "/layers", "/layers/trips/0123456789abcdef", "/light/batch/0", &format!("/light/account/{k}")] {
+        for p in ["/network", "/manifest", "/state", "/pool/buckets", "/status", "/next", "/faucet", "/names", "/names/whole", "/names/tables", "/names/letters/0", "/studio", "/studio/whole", &format!("/studio/proof/{}", "ab".repeat(50)), "/child/0", "/layers", "/layers/trips/0123456789abcdef", "/light/batch/0", &format!("/light/account/{k}")] {
             assert!(looks(p), "{p}");
         }
         for p in ["/child/", "/child/00", "/layers/", "/layers/trips/", "/layers/trips/zz", "/peer", "/rpc", "/names/", "/names/key", "/names/letters/x", "/studio/", "/studio/proof/", "/studio/proof/../names", "/metrics", "/ready", "/v1/prover/lease", "/ticket-keys", "/", "", "/network/", "//network", "/light/batch/", "/light/batch/-1", "/light/batch/1/../2", "/light/account/zz", &format!("/light/account/{k}/x")] {
             assert!(!looks(p), "{p}");
         }
+        // Two epochs, and nothing a wallet could say of itself.
+        assert_eq!(asked_for("/pool/buckets", Some("from=3&to=+9")).as_deref(), Some("/pool/buckets?from=3&to=9"));
+        for q in [None, Some(""), Some("from=3"), Some("to=9&from=3"), Some("from=3&to=9&nullifier=00"), Some("from=3&to=-1")] {
+            assert!(asked_for("/pool/buckets", q).is_none(), "{q:?}");
+        }
+        assert_eq!(asked_for("/state", Some("from=3")).as_deref(), Some("/state"));
         for p in ["/explore", "/explore/vault", "/explore/moves", "/explore/moves/12", "/explore/batches/9", "/explore/batch/0", &format!("/explore/account/{k}"), "/explore/find/39nDt8LX"] {
             assert!(looks(p), "{p}");
         }
@@ -929,7 +948,7 @@ mod tests {
         for p in ["/submit", "/swap", "/renew", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana", "/names/key", "/names/ask"] {
             assert!(takes(p), "{p}");
         }
-        for p in ["/rpc", "/peer", "/v1/prover/submit", "/improve/", "/watchtower/preconf", "/light/routed-nullifier"] {
+        for p in ["/rpc", "/peer", "/v1/prover/submit", "/improve/", "/watchtower/preconf", "/pool/buckets"] {
             assert!(!takes(p), "{p}");
         }
         assert!(["/layers/trips", "/layers/orders", "/layers/trips/0123456789abcdef/vanish", "/layers/orders/0123456789abcdef/fill"].iter().all(|p| acts(p, b"").is_ok()));

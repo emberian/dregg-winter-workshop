@@ -31,6 +31,7 @@ use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Chain, Instruction, P
 use panzk_zkvm::solana_squared::fission::{Ask, Order};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, App, Called, Data, Pays};
+use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
 use panzk_zkvm::solana_squared::self_upgrade::{Candidates, Treasury, interface};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, NoteRecord, Offer, Opening, Owned, Spending};
 use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes, intent_notes, swap_binding};
@@ -786,9 +787,21 @@ fn notes_trade_and_leave(n: &Net) {
         json!({ "to": hex::encode(to), "lamports": lamports.to_string(), "fee": fee.to_string(), "spend": hex::encode(spend.to_bytes()), "change": record(&change) })
     };
     println!("  refused: the exit to another address: {}", n.post("/exit", &request([9; 32])).unwrap_err());
+    // Before and after, the wallet learns by whole epochs whether its note is spent: it takes the account from its proof, and names no note.
+    let spent = || {
+        let all = ask("GET", &format!("{}/pool/buckets?from=0&to={}", n.gateway, u64::MAX), None).unwrap();
+        let commitment = unhex(&all["account"]["commitment_hex"]);
+        let state = amm::View::nullifiers_of(&unhex(&all["notes_hex"]), &key_of(&commitment.try_into().unwrap())).unwrap();
+        let epochs: Vec<Vec<[u8; 32]>> = all["buckets"].as_array().unwrap().iter().map(|b| b.as_array().unwrap().iter().map(|x| unhex(x).try_into().unwrap()).collect()).collect();
+        let mut w = ObliviousSync::starting(amm::LADDER, num(&all["first_epoch"]));
+        w.absorb(&epochs, &state).unwrap();
+        w.history(&spend.nullifiers[0]).is_none()
+    };
+    assert!(!spent());
     let was = n.balances(&[home]);
     let done = n.post("/exit", &request(home)).unwrap();
     assert_eq!(num(&done["lamports"]), lamports);
+    assert!(spent());
     let (next, _) = n.still();
     n.paid_out(next - 1, &[(home, lamports)], &was);
 }

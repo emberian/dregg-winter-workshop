@@ -255,6 +255,18 @@ impl View {
         (n <= ANCHORS).then_some(View { notes, anchors, nullifiers: RoutedVerifier::from_bytes(b)? })
     }
 
+    /// What [`RoutedVerifier::commitment`] is in `shown` ([`Self::shown`]), when that is of the account whose commitment is `account`.
+    pub fn nullifiers_of(shown: &[u8], account: &Root) -> Option<Digest> {
+        let (growing, rest) = shown.split_at_checked(50)?;
+        let (n, rest) = rest.split_first_chunk::<2>()?;
+        let (anchors, rest) = rest.split_at_checked(32 * usize::from(u16::from_le_bytes(*n)))?;
+        let (head, rest) = rest.split_at_checked(32)?;
+        let (active, rest) = rest.split_at_checked(100)?;
+        let (open, closed) = rest.split_at_checked(66 * (LADDER.levels as usize + 1))?;
+        let nullifiers = digest50(b"solana-squared.routed-nullifiers/v2", &[head, &active[..50], &active[50..], open, closed]);
+        (short(&digest50(b"solana-squared.shielded/v3", &[growing, anchors, &nullifiers])) == *account).then_some(nullifiers)
+    }
+
     /// Close every nullifier epoch before `epoch`.
     pub(super) fn advance(&mut self, epoch: u64) -> Result<(), String> {
         self.nullifiers.advance_to(epoch).map_err(|e| format!("a rollover of the nullifiers: {e:?}"))
@@ -1173,6 +1185,11 @@ impl Shielded {
         &self.archive
     }
 
+    /// The state as [`View::shown`] shows it.
+    pub fn shown(&self) -> Vec<u8> {
+        self.view.shown()
+    }
+
     /// The roots notes may be spent under, newest last.
     pub fn anchors(&self) -> &[Hash] {
         &self.view.anchors
@@ -1738,6 +1755,57 @@ mod tests {
         // More than the note has, and nothing.
         assert!(s.leaving(&owned, &TO, 901, [3; 24]).is_err() && s.leaving(&owned, &TO, 0, [3; 24]).is_err());
         assert_eq!(left.proof.vk_digest, SPEND_KEY_SBF);
+    }
+
+    /// Wallets keep up with an account by whole epochs: what each asks for is said by when it last asked. One that was away for the whole
+    /// history and one that came back often have the same state, know their spent nullifiers from the others, and have for these the
+    /// openings that the account's operator would have made. An answer that lacks a nullifier, has another, or moves one to the next
+    /// epoch is not taken and leaves the wallet as it was.
+    #[test]
+    fn a_wallet_makes_its_own_openings_from_whole_epochs() {
+        let mut s = account();
+        let mut often = routed_nullifiers::ObliviousSync::starting(LADDER, 0);
+        let mut epochs: Vec<routed_nullifiers::Bucket> = Vec::new();
+        for (i, slot) in [0u64, 1, 3, 6, 7, 23].into_iter().enumerate() {
+            let nfs = [[0x20 + 2 * i as u8; 32], [0x21 + 2 * i as u8; 32]];
+            s = spent(&s, &nfs, slot);
+            s.view.add([[0x60 + i as u8; 32]]).unwrap();
+            s.view.close();
+            epochs.resize(s.key.epoch(slot) as usize + 1, vec![]);
+            epochs.last_mut().unwrap().extend(nfs);
+            // Slots 0 and 1, and 6 and 7, are one epoch: the wallet asks for that one again.
+            let state = View::nullifiers_of(&s.shown(), &s.commitment()).unwrap();
+            often.absorb(&epochs[often.from() as usize..], &state).unwrap();
+            assert_eq!((often.from(), often.epoch()), (s.key.epoch(slot), s.key.epoch(slot)));
+        }
+        let state = View::nullifiers_of(&s.shown(), &s.commitment()).unwrap();
+        assert_eq!(state, s.nullifiers().commitment());
+        assert!(View::nullifiers_of(&s.shown(), &account().commitment()).is_none());
+
+        let mut away = routed_nullifiers::ObliviousSync::starting(LADDER, 0);
+        let mut other = epochs.clone();
+        other[0].pop();
+        let mut swapped = epochs.clone();
+        swapped[3][0] = [0x99; 32];
+        let mut late = epochs.clone();
+        let moved = late[1].pop().unwrap();
+        late[2].push(moved);
+        for wrong in [&other[..], &swapped, &late, &epochs[1..], &epochs[..11], &[]] {
+            assert!(away.absorb(wrong, &state).is_err());
+            assert_eq!((away.from(), away.epoch()), (0, 0));
+        }
+        away.absorb(&epochs, &state).unwrap();
+        for w in [&mut often, &mut away] {
+            assert!(epochs.iter().flatten().all(|nf| w.history(nf).is_none()));
+            let fresh = [[0x41; 32], [0x42; 32]];
+            for nf in &fresh {
+                let (tx, now) = w.history(nf).unwrap();
+                s.nullifiers().accept_opened(&tx, &now).unwrap();
+                s.nullifiers().accept(&tx).unwrap();
+                let (theirs, _) = s.history(&[*nf], 23).unwrap();
+                assert_eq!((&tx.openings, &tx.roots), (&theirs[0].tx.openings, &theirs[0].tx.roots));
+            }
+        }
     }
 
     /// The receiver refuses a second spend of a nullifier in the active window and in the closed past, a stale history, another

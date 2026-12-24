@@ -27,6 +27,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /explore/find/<text>` | yes | What a batch number, an address, a digest, or a signature on Solana is of, or `null` |
 | `GET /light/account/<64 hex>` | yes | [An account with its proof](#an-account), or `null` when there is none, which nothing proves |
 | `GET /light/certified/<number>/<64 hex>` | no | An account under the state that the stakers' statement of that number certified, in a network of many producers |
+| `GET /pool/buckets?from=<epoch>&to=<epoch>` | yes | The shielded account's nullifiers, a list for each of these epochs, with the account's proof and its notes' state. `to` past the account's epoch means up to it. The request is of two epochs and says nothing of the asker's notes ([privacy](privacy.md#nullifiers-that-a-light-wallet-can-keep-up-with)) |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
 | `GET /agents`, `/light/agent/<64 hex>` | yes | The agents without keys, and one with the proof of its account |
 | `GET /names`, `/names/whole`, `/names/tables` | yes | The directory of handles: its root, with the account whose state has it; all of it; the tables for private look-ups. `private` in the first says which of the two a reader should use, by the directory's size alone |
@@ -44,7 +45,6 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /ticket-keys?seq=&round=&ticket=` | no | The members' keys of one ticket |
 | `GET /ws` | yes | A WebSocket of [events](#events) |
 | `POST /quote` | yes | `{sell, amount}` to `{pays}`: what the pool would pay now |
-| `POST /light/routed-nullifier` | no | `{nk_hex, born, horizon}`: that a nullifier was not spent, by openings |
 
 ### An account
 

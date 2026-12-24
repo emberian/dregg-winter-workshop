@@ -553,14 +553,6 @@ struct JudgeRequest {
 }
 
 #[derive(Deserialize)]
-struct NullifierRequest {
-    #[serde(alias = "nk", alias = "nkHex")]
-    nk_hex: String,
-    born: Num,
-    horizon: Num,
-}
-
-#[derive(Deserialize)]
 struct PromiseRequest {
     #[serde(alias = "instance", alias = "instanceHex")]
     instance_hex: String,
@@ -1199,6 +1191,10 @@ impl Server {
                 "/network" => self.asked(RpcRequest::GetNetwork).await,
                 "/next" => self.next().await,
                 "/state" => self.asked(RpcRequest::GetDeskState).await,
+                "/pool/buckets" => match query_num(q, "from").and_then(|from| Ok((from, query_num(q, "to")?))) {
+                    Ok((from, to)) => self.asked(RpcRequest::GetPoolBuckets { from, to }).await,
+                    Err(e) => bad(e),
+                },
                 "/markets" => self.asked(RpcRequest::GetMarkets).await,
                 "/agents" => self.agents().await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
                 // As the members' tickets' keys, these are checked by whoever seals to them.
@@ -1245,10 +1241,6 @@ impl Server {
             "/swap" => self.act(path, body, |b| parse(b).map(swap_action)).await,
             "/exit" => self.act(path, body, |b| parse(b).map(exit_action)).await,
             "/renew" => self.act(path, body, |b| parse(b).map(renew_action)).await,
-            "/light/routed-nullifier" => match parse::<NullifierRequest>(&body) {
-                Ok(r) => self.asked(RpcRequest::GetRoutedNullifierWitness { nk_hex: r.nk_hex, born: r.born.0, horizon: r.horizon.0 }).await,
-                Err(e) => bad(e),
-            },
             "/verifier/check" => match parse::<VerifierRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::JudgeVerifier { address_hex: r.address, verifier_hex: r.verifier, zolean_cert_hex: r.certificate, over: r.programs.map(|p| (p, r.same)) }).await,
                 Err(e) => bad(e),

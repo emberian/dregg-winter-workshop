@@ -2546,8 +2546,9 @@ pub enum RpcRequest {
         next_circuit_code_hex: String,
         zolean_cert_hex: String,
     },
-    /// Fetch horizon-routed nullifier interval gap openings (`routed_nullifiers::SpendTx`) for `(nk, born, horizon)`.
-    GetRoutedNullifierWitness { nk_hex: String, born: u64, horizon: u64 },
+    /// `GET /pool/buckets?from=<epoch>&to=<epoch>`: the shielded account's nullifiers by the epochs they were spent in, for wallets that keep up
+    /// with it by whole epochs and name no note ([`panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync`]).
+    GetPoolBuckets { from: u64, to: u64 },
     /// Submit an observed `Preconf` directly to a Watchtower.
     ReportPreconf { instance_hex: String, slot: u64, seq: u64, digest_hex: String, signature_hex: String },
     /// Peer protocol message tunnelled over `POST /peer`.

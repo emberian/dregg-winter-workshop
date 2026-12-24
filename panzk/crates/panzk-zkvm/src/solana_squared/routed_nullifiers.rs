@@ -26,7 +26,9 @@
 //! along any sequence of them no note is spent twice without a hash collision.
 //!
 //! Here the note key and its openings are in the clear ([`SpendTx`]): this is the ladder of a nullifier that is public already, as
-//! the one a `DRGPOOL5` spend publishes is (`shielded_amm`). A note whose key, birth epoch, slot and openings stay with its owner is
+//! the one a `DRGPOOL5` spend publishes is (`shielded_amm`). Its `born` is the account's first epoch in every spend
+//! ([`RoutedVerifier::accept`]), so the blocks it opens are the same for all spends of an epoch and say nothing of the note. A
+//! wallet that wants to know whether its own nullifiers were spent takes whole epochs ([`ObliviousSync`]) and names none. A note whose key, birth epoch, slot and openings stay with its owner is
 //! spent by one hiding proof of all the above ([`hiding`], Lean `PanZk.Pool.RoutedNullifiersSlab`).
 
 pub mod hiding;
@@ -661,6 +663,75 @@ impl RoutedArchive {
     /// Bytes of the full trees (100 per live leaf).
     pub fn leaf_bytes(&self) -> usize {
         self.trees.values().map(|t| t.live_leaves().len() * 100).sum()
+    }
+}
+
+// --- A wallet's copy, from what everybody is sent ---
+
+/// The nullifiers spent in one epoch, in the order they were spent: what whoever keeps the history hands out, whole, to anybody.
+pub type Bucket = Vec<[u8; 32]>;
+
+/// Every block of a ladder as a wallet keeps it, made from the [`Bucket`]s of its epochs alone.
+///
+/// What a wallet asks for is the epochs from [`Self::from`] on. That is a function of when it last asked and of nothing it owns, so
+/// whoever answers learns neither which notes it has nor which nullifier it is about to publish. It puts the nullifiers into the blocks
+/// of every level itself, as the validator did, and takes an answer only when that gives the validator's state
+/// ([`RoutedVerifier::commitment`]). Then it has the openings of any nullifier ([`Self::history`]) and asks nobody for them.
+#[derive(Clone, Debug)]
+pub struct ObliviousSync {
+    /// At the first moment of an epoch: all before it are closed, and in here.
+    closed: (RoutedVerifier, RoutedArchive),
+    /// The same with what the last answer had of the epoch under way.
+    now: (RoutedVerifier, RoutedArchive),
+}
+
+impl ObliviousSync {
+    /// A wallet that has nothing yet of a ladder whose first epoch is `epoch`.
+    pub fn starting(params: RoutedParams, epoch: u64) -> Self {
+        let new = (RoutedVerifier::starting(params, epoch), RoutedArchive::starting(params, epoch));
+        ObliviousSync { closed: new.clone(), now: new }
+    }
+
+    /// The epoch to ask from.
+    pub fn from(&self) -> u64 {
+        self.closed.0.epoch()
+    }
+
+    /// The epoch of the state it has.
+    pub fn epoch(&self) -> u64 {
+        self.now.0.epoch()
+    }
+
+    /// Take the buckets of the epochs from [`Self::from`] to the validator's, one an epoch, the last of them the epoch under way, when they
+    /// make the state that `commitment` is of. Otherwise nothing changes.
+    pub fn absorb(&mut self, buckets: &[Bucket], commitment: &Digest50) -> Result<(), String> {
+        let (last, before) = buckets.split_last().ok_or("no epoch")?;
+        let put = |(v, a): &mut (RoutedVerifier, RoutedArchive), nfs: &Bucket| {
+            nfs.iter().try_for_each(|nf| {
+                // Recording a nullifier reads nothing of its history.
+                let tx = SpendTx { nk: *nf, born: v.start(), horizon: v.epoch(), openings: vec![], roots: vec![] };
+                a.insert(&tx).and_then(|w| v.commit(&tx, &w)).map_err(|e| format!("a nullifier no validator recorded: {e:?}"))
+            })
+        };
+        let mut closed = self.closed.clone();
+        for nfs in before {
+            put(&mut closed, nfs)?;
+            closed.0.end_epoch().map_err(|e| format!("an epoch's end: {e:?}"))?;
+            closed.1.end_epoch();
+        }
+        let mut now = closed.clone();
+        put(&mut now, last)?;
+        if now.0.commitment() != *commitment {
+            return Err("not the nullifiers of the validator's state".into());
+        }
+        (self.closed, self.now) = (closed, now);
+        Ok(())
+    }
+
+    /// What shows `nf` unspent in the state it has ([`RoutedVerifier::accept_opened`]): `None` when it was spent.
+    pub fn history(&mut self, nf: &[u8; 32]) -> Option<(SpendTx, Opening)> {
+        let (v, a) = &mut self.now;
+        Some((a.spend(nf, v.start(), v.epoch())?, a.open_now(nf)?))
     }
 }
 

@@ -1202,25 +1202,15 @@ impl Common {
         Value::Array(l.collect())
     }
 
-    /// That the nullifier `nk` was not spent in the epochs from `born` to `horizon`, by openings against the closed blocks' roots.
-    fn nullifier_witness(&self, nk: &str, born: u64, horizon: u64) -> Result<Value, String> {
-        let (nk, notes) = (decode_hex_exact::<32>("nk_hex", nk)?, self.state().notes.as_ref().ok_or("no shielded account")?);
-        if born > horizon {
-            return Err("a birth after the horizon".into());
-        }
-        let tx = notes.archive().clone().spend(&nk, born, horizon).ok_or("spent, or a horizon that has not closed")?;
-        notes.nullifiers().accept_born_attested(&tx).map_err(|e| format!("not a history the account takes: {e:?}"))?;
-        let openings: Vec<Value> = tx
-            .openings
-            .iter()
-            .map(|o| {
-                let path: Vec<String> = o.siblings.iter().map(hex::encode).collect();
-                json!({ "slot": o.idx.to_string(), "lo": hex::encode(o.leaf.lo), "hi": hex::encode(o.leaf.hi), "siblings": path })
-            })
-            .collect();
+    /// The nullifiers of the shielded account by epoch, from epoch `from` to `to` or to the account's own where that comes first. All that is asked
+    /// is two epochs. The account, with its proof, and its notes' state show the nullifiers' commitment (`shielded_amm::View::nullifiers_of`).
+    fn buckets(&self, from: u64, to: u64) -> Result<Value, String> {
+        let (s, p) = (self.state(), self.env.pool.as_ref().ok_or("no shielded account")?);
+        let (notes, buckets) = (s.notes.as_ref().ok_or("no shielded account")?, s.buckets(from, to)?);
+        let (first, now) = (notes.nullifiers().start(), notes.nullifiers().epoch());
         Ok(json!({
-            "nk": hex::encode(nk), "born": born.to_string(), "horizon": horizon.to_string(), "epoch": notes.nullifiers().epoch().to_string(),
-            "firstEpoch": notes.nullifiers().start().to_string(), "roots": tx.roots.iter().map(hex::encode).collect::<Vec<_>>(), "openings": openings,
+            "account": self.account_proof(&p.notes)?, "first_epoch": first.to_string(), "epoch": now.to_string(), "from": from.to_string(), "to": to.min(now).to_string(),
+            "buckets": buckets.iter().map(|b| b.iter().map(hex::encode).collect()).collect::<Vec<Vec<String>>>(), "notes_hex": hex::encode(notes.shown()),
         }))
     }
 }
@@ -1530,7 +1520,7 @@ impl NodeCore {
             RpcRequest::GetStudio { whole } => c.studio(whole),
             RpcRequest::GetDoors { what } => c.doors(&what),
             RpcRequest::GetCertifiedAccount { number, account_key } => c.certified_account(number, &account_key),
-            RpcRequest::GetRoutedNullifierWitness { nk_hex, born, horizon } => c.nullifier_witness(&nk_hex, born, horizon),
+            RpcRequest::GetPoolBuckets { from, to } => c.buckets(from, to),
             RpcRequest::JudgeVerifier { address_hex, verifier_hex, zolean_cert_hex, over } => {
                 c.judge_verifier(address_hex.as_deref(), &verifier_hex, &zolean_cert_hex, over.as_ref().map(|o| (&o.0[..], &o.1[..])))
             }

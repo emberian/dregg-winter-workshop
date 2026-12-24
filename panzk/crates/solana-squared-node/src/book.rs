@@ -46,6 +46,7 @@ use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Exit, Proof, StepChain,
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
+use panzk_zkvm::solana_squared::routed_nullifiers::Bucket;
 use panzk_zkvm::solana_squared::self_upgrade;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Clearing, Hash, Intent, Offer, Opening, Shielded, ShieldedKey, Spend};
 use panzk_zkvm::solana_squared::shielded_note::{exit_binding, renew_binding, seal_paid, swap_binding, told_paid};
@@ -755,6 +756,18 @@ impl DeskState {
             }
             Some(_) => Err("an account of a key, or of tokens, which a message does not move here".into()),
         }
+    }
+
+    /// The shielded account's nullifiers, one bucket for each epoch from `from` to `to`, or to the account's own where that comes first.
+    pub fn buckets(&self, from: u64, to: u64) -> Result<Vec<Bucket>, String> {
+        let n = self.notes.as_ref().ok_or("no shielded account")?.nullifiers();
+        let to = to.min(n.epoch());
+        if from < n.start() || from > to {
+            return Err(format!("the account's epochs are {} to {}", n.start(), n.epoch()));
+        }
+        // They are in the order of their epochs.
+        let at = |e: u64| self.spent.partition_point(|x| x.1 < e);
+        Ok((from..=to).map(|e| self.spent[at(e)..at(e + 1)].iter().map(|x| x.0).collect()).collect())
     }
 
     /// Whether the parts agree that the ledger's root does not have.
@@ -3145,6 +3158,19 @@ mod tests {
         let (near, _) = who[2].offer(&t, false, SOL / 2, 1, until);
         t.batch(&[], vec![near], &[]);
         assert_eq!(t.state.cleared.as_ref().unwrap().left_out, [y.spend.made[0]]);
+
+        // Whole epochs of the account's nullifiers are all a wallet needs: by the state that the account's commitment is of, it knows the note that
+        // was taken back as spent and the one that still waits as unspent, and nobody is told which it asked about.
+        let notes = t.state.notes.as_ref().unwrap();
+        let (first, now) = (notes.nullifiers().start(), notes.nullifiers().epoch());
+        let state = amm::View::nullifiers_of(&notes.shown(), &short(&t.state.ledger.get(&pool.notes).unwrap().as_vk().unwrap().commitment)).unwrap();
+        let mut w = panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync::starting(amm::LADDER, first);
+        w.absorb(&t.state.buckets(w.from(), u64::MAX).unwrap(), &state).unwrap();
+        assert!(t.state.spent.iter().all(|(nf, _)| w.history(nf).is_none()));
+        let (tx, open) = w.history(&y.spend.nullifiers[0]).unwrap();
+        notes.nullifiers().accept_opened(&tx, &open).unwrap();
+        assert!(t.state.buckets(now + 1, u64::MAX).is_err());
+        println!("{} nullifiers in epochs {first} to {now}, {} bytes", t.state.spent.len(), 32 * t.state.spent.len());
     }
 
     #[test]

@@ -36,9 +36,9 @@ Things to know:
 
 ### Nullifiers that a light wallet can keep up with
 
-A spend is routed into one block of each level of a ladder of epochs. When a block's last epoch ends, a validator keeps only the root of its tree. A wallet shows that a note was not spent by one opening for each block between the note's birth and a recent horizon. A note younger than `2^m` epochs needs at most `2m` openings, for `m` up to the ladder's 8 levels (`RoutedNullifiers.cover_length_le`), and one more for each 256 epochs of its age after that (`cover_length_any`), and a note is spent once (`RoutedNullifiersStep.history_unique_spends`).
+A spend is routed into one block of each level of a ladder of epochs. When a block's last epoch ends, a validator keeps only the root of its tree. That a note was not spent is shown by one opening for each block between the account's first epoch and now, the same blocks for every spend of an epoch, so a spend does not say how old its note is. An account younger than `2^m` epochs needs at most `2m` openings, for `m` up to the ladder's 8 levels (`RoutedNullifiers.cover_length_le`), and one more for each 256 epochs of its age after that (`cover_length_any`), and a note is spent once (`RoutedNullifiersStep.history_unique_spends`).
 
-A node answers with those openings at `POST /light/routed-nullifier`. The request names the nullifier key, so ask your own node, or [through relays](operating.md#hide-who-asks).
+A wallet can make those openings itself. `GET /pool/buckets?from=&to=` has every nullifier of the epochs it asks for, 32 bytes each, and all it says of itself is when it last asked. It rebuilds the blocks and takes the answer only when they give the state that the account's proof has (`routed_nullifiers::ObliviousSync`). The node still sees your address: ask [through relays](operating.md#hide-who-asks) to hide it.
 
 The wallet of the web app does not do this yet. It reads every note's record and every nullifier from `GET /state` each time, and looks through them itself. The node does not learn which are yours by that. The answer has about 3.3 KB for each note and grows with all of them.
 

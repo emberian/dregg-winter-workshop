@@ -619,7 +619,7 @@ Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on
 | `GET /next` | The number and slot of the batch that takes what is sent now, and how many sealed orders wait for it, as a producer says |
 | `GET /slot-keys` | The members' keys of slot encryption for the next batch, each with its path to the root in the manifest |
 | `GET /light/account/<key>` | An account with its opening, the header's evidence, and what `ESCAPE` takes for it if the vault is wound out; for a Solana account that came down, its program, data and number too |
-| `POST /light/routed-nullifier` | That a nullifier was not spent, by openings against the closed epochs' roots |
+| `GET /pool/buckets?from=&to=` | The shielded account's nullifiers by epoch, with its proof. A wallet makes its own openings from them (`routed_nullifiers::ObliviousSync`) |
 | `POST /watchtower/preconf` (at a watchtower) | Takes a promise that somebody holds |
 | `GET /names`, `/names/whole`, `/names/tables`, `/names/letters/<from>`, `POST /names/key`, `/names/ask` | The directory of handles: its root with the ledger's account whose state has it; all of it, or private queries of two rows, which of the two by its size alone; the sealed payment links |
 | `GET /studio`, `/studio/whole`, `/studio/proof/<process>` | The studio's generative pieces, whose root is in the same account's state; and the proof of a mint that went through this node |
