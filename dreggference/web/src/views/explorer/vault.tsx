@@ -12,14 +12,14 @@ const stake = (n: string) => decimal(BigInt(n), 6) + " DREGG";
 
 function Alone(p: { chain: Chain; v: At & { read: true } }) {
   const v = () => p.v, wait = () => v().freezes_slot === null ? undefined : between(p.chain.status()?.l1_slot ?? v().slot, v().freezes_slot!, v().slot_ms);
-  return <Panel title="If the network stops" note={v().frozen ? "The vault is frozen for good. Everybody can leave with what the last settled batch says they have." : "What the vault program on Solana lets a holder do without the operator."}>
+  return <Panel title="If the network stops" note={v().frozen ? "The vault is frozen for good. What the last settled batch says of an account is what its holder can take out." : "What the vault program on Solana lets a holder do without the operator."}>
     <dl class="rights">
       <dt>Collect a withdrawal</dt><dd><b data-tone="good">Now.</b> Once a batch has settled, anybody can have Solana pay what it pays out. The SOL can only go to the address in the batch.</dd>
-      <Show when={!v().frozen} fallback={<><dt>Take the account's SOL</dt><dd><b data-tone="good">Now.</b> The holder signs where it should go, and shows the vault the account's path under the last settled state. The command is <code>solana-squared escape</code>.</dd>
+      <Show when={!v().frozen} fallback={<><dt>Take the account's SOL</dt><dd><b data-tone="good">Now.</b> The holder signs where it should go, and shows the vault the account's path under the last settled state. The command is <code>solana-squared escape</code>, for accounts under a key whose file you have. The wallet of this site cannot do it yet.</dd>
         <dt>Take back a deposit</dt><dd><b data-tone="good">Now,</b> if no batch had taken it in. Anybody can have Solana send it back.</dd></>}>
         <dt>Settle a batch</dt><dd><b data-tone="good">Now,</b> for whoever has the batch, its {v().settles_by === "proof" ? "signatures and its proof" : "signatures"}. It does not have to be the operator.</dd>
         <dt>Freeze the vault</dt><dd><Show when={wait() !== undefined} fallback="Never: this vault was opened without a time for it."><Show when={wait()! > 0} fallback={<b data-tone="bad">Now: no batch has settled for too long.</b>}><b>In {lasts(wait()!)},</b> on {day(Date.now() + wait()!)}, if no batch settles before then. Each batch starts the time again.</Show></Show></dd>
-        <dt>Take the account's SOL</dt><dd>After that. The holder signs where it should go, and shows the vault the account's path in the last settled state. Any node that kept that state can give the path. Deposits that no batch took go back.</dd></Show>
+        <dt>Take the account's SOL</dt><dd>After that. The holder signs where it should go, and shows the vault the account's path in the last settled state. Any node that kept that state can give the path. The wallet of this site cannot do it yet. Deposits that no batch took go back.</dd></Show>
     </dl></Panel>;
 }
 

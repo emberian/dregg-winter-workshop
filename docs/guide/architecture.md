@@ -71,9 +71,9 @@ The consensus rule is Ouroboros Samasika with certificates of the stake on top. 
 
 ## What you keep when everybody is gone
 
-If no batch settles for the lease and the wind time after it, anybody may freeze the vault, for good (`WIND_OUT`). Nothing is taken in or settled after that. Then:
+If no batch settles for the lease and the wind time after it, anybody may freeze the vault, for good (`WIND_OUT`). Nothing is taken in or settled after that. The last column is about the program and the command that this repository builds. **A vault goes by the program that is deployed under it, which may be older:** the Devnet network's was built before the row about accounts that were not made. There anybody can send such lamports to the key's address on Solana, where nobody can sign, so make your account soon after money comes to its address.
 
-| You have | You get it out by | Today |
+| You have | You get it out by | In today's source |
 |---|---|---|
 | An entry of the queue that no batch took | `solana-squared reclaim`, anybody | works |
 | An exit of a settled batch | `solana-squared claim`, anybody | works |
@@ -82,10 +82,14 @@ If no batch settles for the lease and the wind time after it, anybody may freeze
 | Lamports at a key's address whose account was not made | the same command, with `--number` if the address is of another number than 0 | works, unless somebody sent them to that address on Solana first, where nobody can sign |
 | A treasury with a floor | updates of its own circuit, none larger than the floor allows | in the program; no command yet |
 | A program's account that came down, up to two ledgers deep | landing it at its old address | in the program (`crossing::ESCAPE`) |
-| A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | in the program, as instructions 90 to 93 of `note_out.rs`; no command yet, and the vault that Lean emits does not have them |
+| A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | **no way out yet.** Instructions 90 to 93 of `note_out.rs` are for it, but they take the ledger's name from a field that is zero in every vault that `keygen` gives notes, so an owner's proof is refused. No command sends them, and the vault that Lean emits does not have them |
 | An account of a key in a child ledger | `solana-squared escape --below … --below-opening`: its opening in the child's state, and its key's signature for that child | works; the opening is a file from whoever keeps the child, and no command writes it. The children that this network's nodes keep have no accounts of keys |
 | Lamports at a Solana address in a child ledger | | no way out of a frozen vault: bring them up into the ledger while batches settle. Neither program can tell yet whether an address below has been paid (the model's `Moves.below` can) |
 | An account under ML-DSA device keys or a guarded wallet | | no way out: Solana checks neither signature |
+
+Solana opens an address with the rent of an account or more. To take out less than that, send the address the rest first: the command says how much. The fees that the ledger collected are nobody's, and stay in a frozen vault.
+
+**The web wallet cannot do any of this yet.** It has no page for it, and it does not give out the seed of its one-time keys, which `--one-time-key` asks for. It also makes no more than 1,024 updates of one account under one-time keys, and the last key is the one that the exit needs: open another account and move what you have before that.
 
 What you need for an exit is your account's record and its path under the last settled root. The light client has both at `GET /light/account/<hex>`, and any member or light client that kept the batches can give them.
 
