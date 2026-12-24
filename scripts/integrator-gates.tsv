@@ -62,7 +62,7 @@ semvm-shrink	panzk-zkvm	test:transparent_child	-	-	light	-	--nocapture
 sp-cleanup	dsig-sheetpan	lib	-	transition::	light	-	-
 sp-cleanup	dsig-sheetpan	test:cycle	-	-	light	-	--nocapture
 sp-hiding	dsig-slab	lib	-	keccak::hidden_tests	light	-	-
-sp-hiding	panzk-zkvm	test:cycle_terminal	-	tab_escrow_terminal_receipt tab_escrow_sealed_receipt	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-hiding	panzk-zkvm	test:cycle_terminal	-	tab_escrow_terminal_receipt tab_escrow_sealed_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-join	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests mixer_cycle_from_constant_leaf	light	-	--nocapture
 sp-join	panzk-zkvm	test:cycle_payment	-	-	light	-	-
 sp-lanes	dsig-sheetpan	lib	-	work::tests	light	-	-
