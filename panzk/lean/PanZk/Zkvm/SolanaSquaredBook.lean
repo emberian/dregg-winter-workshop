@@ -3,6 +3,7 @@ import PanZk.Zkvm.SolanaSquaredBook.BatchSpan
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 import PanZk.Zkvm.SolanaSquaredBook.L1Vault
 import PanZk.Zkvm.SolanaSquaredBook.WindOut
+import PanZk.Zkvm.SolanaSquaredBook.Follow
 import PanZk.Zkvm.SolanaSquaredBook.Boundary
 import PanZk.Zkvm.SolanaSquaredBook.MempoolBook
 import PanZk.Zkvm.SolanaSquaredBook.MempoolLive
@@ -34,6 +35,7 @@ import PanZk.Zkvm.SolanaSquaredBook.ChildSettles
   as many actions as they come to is of them and nothing else.
 * `MempoolLive`: key holders who say nothing stop no batch, every entry pays, runs or goes back, and whoever leaves such a vault needs Solana alone.
 * `WindOut`: the end of a vault whose committee is gone: it pays everybody, once, and locks nothing. An account under any key leaves by a proof under it.
+* `Follow`: what a holder keeps of the ledger, and that it pays them with nobody's help; and that whoever follows the batches from any server has the settled ledger or finds out that they do not.
 * `SettlerPay`: an exit for the work of settling a batch is paid to who did the work, whoever signs the settlement.
 * `OrderFill`: an order from another chain, filled by a deposit: it has one record, filled and delivered or expired and never delivered.
 * `Pays`: whom a batch pays is what its transactions' digests name.
