@@ -1307,7 +1307,7 @@ impl Server {
                 };
             }
             if let Some(p) = path.strip_prefix("/ledger/") {
-                return match p.split('/').take(crate::below::MOST_PROOFS + 1).map(root_of_hex).collect() {
+                return match p.split('/').take(dsig_solana_wire::wind_out::MAX_WAY + 1).map(root_of_hex).collect() {
                     Ok(path) => self.asked(RpcRequest::GetLedger { path }).await,
                     Err(e) => bad(e),
                 };

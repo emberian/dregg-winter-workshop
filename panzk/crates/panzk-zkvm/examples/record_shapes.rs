@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|fold|keys|root|root-key|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
+//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|orders|fold|keys|closing|root-key|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
 //!
 //! A verifier inside a book, or on L1, is emitted for proofs of one shape: where each run's words are in the transcript, the
 //! sponge's calls, the opening's numbers. This proves one statement of each shape with fixed seeds, records the native verifier,
@@ -10,18 +10,17 @@
 //! * `fp`: `fp_parallel_q22`, the grammars and the source table of the leaves that the registered fixed-point book verifies
 //!   (`source.txt`, `grammar0.txt`, `grammar3.txt`);
 //! * `static-reads`: `transparent_static_reads`, a child whose adjacent link has a group of several hosts;
-//! * `fold`: `verifier/fold`, a fold in the room of folds. It reads the rooms' descriptors, `verifier/<room>/verifier.desc`, so it is no default;
+//! * `fold`: `verifier/fold` and `verifier/closing`, a fold and a closing in their rooms, as children of others. It reads the rooms' descriptors, `verifier/<room>/verifier.desc`, so it is no default;
 //! * `l1`: `solana_squared_l1/<room>`, every room L1 checks proofs in. The room `floor` is recorded from the certificate in
 //!   `ARTIFACTS/zklean_vaultfloor*`.
 //! * `verifier`: `verifier/<room>`, proofs on the last proof's wire in two rooms, whose descriptors the one verifier reads;
 //! * `legs`: `verifier/cpmm`, a constant-product pool's proof in its room, which the same verifier reads;
-//! * `keys`: `verifier/keys.txt`, the hash of the names of the descriptors a fold takes children of, which its root has as a constant;
-//! * `root`: `solana_squared_l1/root`, a root of folds as L1 checks it. It reads `solana_squared_root.semstate`.
+//! * `keys`: `verifier/keys.txt`, the hash of the names of the descriptors of a tree of proofs, which the root has as a constant;
 //! * `orders`: `verifier/orders`, the orders of a transaction on a market;
-//! * `closing-keys` and `closing`: the same two of a closing (`step::closing`), a batch with the proofs of its claims: `verifier/closing-keys.txt`, and `solana_squared_l1/closing`.
-//! * `root-key`: `solana_squared_l1/root/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `root` writes.
+//! * `closing`: `solana_squared_l1/closing`, a root as L1 checks it: a closing (`step::closing`) with its keys in its program. It reads `solana_squared_closing_root.semstate`.
+//! * `root-key`: `solana_squared_l1/closing/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `closing` writes.
 //!
-//! These but `fold`, `keys` and `root` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! These but `orders`, `fold`, `keys` and `closing` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
 //! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
 //! wire (`solana_squared_l1/<room>-last`), which no job emits.
 
@@ -90,31 +89,22 @@ fn run() -> Result<(), Failed> {
                 let of = |name: &str| -> Result<Descriptor, Failed> { Ok(Descriptor::from_bytes(&std::fs::read(artifacts.join("sem_vm/verifier").join(name).join("verifier.desc"))?)?) };
                 let rooms = [of(fold::ROOMS[0])?, of(fold::ROOMS[1])?];
                 write("verifier/fold", &mut || Ok(fold::fold_book().shape_files(rooms.clone())?))?;
+                write(&format!("verifier/{}", closing::SHAPE), &mut || Ok(closing::closing_book().shape_files(rooms.clone())?))?;
             }
             "keys" => std::fs::write(artifacts.join("sem_vm/verifier/keys.txt"), fold::Keys::read(&artifacts.join("sem_vm/verifier"))?.digest().map(|w| w.to_string()).join(" ") + "\n")?,
-            "root" => {
-                let sem_vm = artifacts.join("sem_vm");
-                let keys = fold::Keys::read(&sem_vm.join("verifier"))?;
-                let root = fold::FoldBook::read_root(&sem_vm, &keys)?;
-                write(&format!("solana_squared_l1/{}", fold::ROOT), &mut || Ok(root.root_shape_files(&keys)?))?;
-            }
             "orders" => write("verifier/orders", &mut || Ok(orders::shape_files()?))?,
-            "closing-keys" => {
-                let dir = artifacts.join("sem_vm/verifier");
-                std::fs::write(dir.join("closing-keys.txt"), closing::ClosingKeys::read(&dir)?.digest().map(|w| w.to_string()).join(" ") + "\n")?;
-            }
             "closing" => {
                 let sem_vm = artifacts.join("sem_vm");
-                let keys = closing::ClosingKeys::read(&sem_vm.join("verifier"))?;
+                let keys = fold::Keys::read(&sem_vm.join("verifier"))?;
                 let root = closing::ClosingBook::read_root(&sem_vm, &keys)?;
-                write(&format!("solana_squared_l1/{}", closing::ROOT), &mut || Ok(root.root_shape_files(&keys, &closing::room())?))?;
+                write(&format!("solana_squared_l1/{}", closing::ROOT), &mut || Ok(root.root_shape_files(&keys)?))?;
             }
             "root-key" => {
                 let sem_vm = artifacts.join("sem_vm");
                 let keys = fold::Keys::read(&sem_vm.join("verifier"))?;
                 let rooms = sem_vm.join("solana_squared_l1");
-                let key = fold::FoldBook::read_root(&sem_vm, &keys)?.root_key(&keys, &l1::Programs::read(&rooms, fold::ROOT)?)?;
-                std::fs::write(rooms.join(fold::ROOT).join(fold::KEY_FILE), key.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
+                let key = closing::ClosingBook::read_root(&sem_vm, &keys)?.root_key(&keys, &l1::Programs::read(&rooms, closing::ROOT)?)?;
+                std::fs::write(rooms.join(closing::ROOT).join(closing::KEY_FILE), key.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
             }
             "l1" => {
                 for (name, room) in l1::ROOMS {

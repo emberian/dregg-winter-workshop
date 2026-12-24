@@ -1208,8 +1208,12 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         };
         let named = format!("{room}:{}", write(KEY_FILES, &crate::core::l1_key(&manifest, room)?)?);
         // A vault's keys are in its name, so it takes roots from its beginning on or never.
-        let root = crate::core::has_roots(manifest.bin_profile()).then(|| write(ROOT_FILES, &crate::core::root_key()?)).transpose()?;
-        manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root };
+        let (root, tree) = if crate::core::has_roots(manifest.bin_profile()) {
+            (Some(write(ROOT_FILES, &crate::core::root_key()?)?), Some(hex::encode(crate::book::address_of(&crate::core::tree_keys()?.digest()))))
+        } else {
+            (None, None)
+        };
+        manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root, tree };
     }
 
     let me = std::env::var("USER").unwrap_or_else(|_| "solana-squared".into());

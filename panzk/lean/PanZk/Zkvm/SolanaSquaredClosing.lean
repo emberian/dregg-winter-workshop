@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredFold
+import PanZk.Zkvm.SolanaSquaredBook.ClosedProgram
 
 /-!
 # A batch and the proofs of what it claims, as one proof
@@ -8,10 +9,10 @@ A batch's proof names by one digest what it leaves to be shown. A claim that an 
 market's run of orders, say. The book here verifies the proof of a batch, or of a fold of batches, and beside it the proofs of its claims, and
 states the same span with the claims that are left: with none, it is a proof of a batch without claims, and whoever checks it holds nothing else.
 
-It is made of the fold's parts (`SolanaSquaredFold`): the one verifier of every shape, the keys that name the batches' shapes, and the
-statement of a span. New are the lanes of the claims, one a claim, in the batch's order. A lane hashes its claim into a chain from
-zero, which has to end in the batch's digest, and either leaves the claim, hashing it into the chain of those left, or shows it (`provedProg`), or shows a
-market's leg with the legs of the orders it filled (`tradedProg`).
+It is made of the fold's parts (`SolanaSquaredFold`): the one verifier of every shape, the keys, which are the fold's own list, and the
+statement of a span. So a fold takes closings and a closing takes folds and closings, in any order and to any depth. New are the lanes of the claims, one a claim, in the batch's order. A
+lane hashes its claim into a chain from zero, which has to end in the batch's digest, and either leaves the claim, hashing it into the chain of those left, or shows it (`provedProg`), or shows a
+market's leg with the legs of the orders it filled (`tradedProg`), or the leg of a ledger inside this one by the proof of what that ledger did (`belowProg`).
 
 **A key that is a program** (`provenKey`) names what may be a proof under it: the hash of a list of descriptors' names, each of proofs of one
 program in one room; four words of terms; and the asset of its second port. A proof of one of those shapes takes the account's leg
@@ -22,7 +23,11 @@ program of this book, so a new program needs no new book here, and nobody's leav
 **Orders.** Who trades with a market signs an order and not its leg (`SolanaSquaredBook/SignedOrders`): what it is paid is known when the batch is made. A proof
 of that book shows the legs of all orders of one transaction on one market, and its outputs name them with what each was paid. The lane takes it with the
 market's leg after them, when the market's proof has the same orders with the same payments as its first and last output, in the same transaction and of the
-same asset. The shapes of the proofs of that book are in this book's keys: a batch's owners are safe only if whoever checks this knows them.
+same asset. The shape of the proofs of that book is the third of the keys: a batch's owners are safe only if whoever checks this knows them.
+
+**A ledger inside a ledger** is an account whose commitment is the ledger's root (`SolanaSquaredBook/ChildSettles`). Its key (`ledgerKey`) names these keys, so a leg of it is shown by any proof
+of the same tree that leaves nothing to be claimed: a batch of that ledger, a fold of its batches, or a closing over the legs of the ledgers inside it. The lane compares what L1 compares when it is
+shown such a proof itself (`LegFits`).
 
 **What is hidden from whom.** The proofs that are verified here hide nothing: whoever makes this proof is given a leg's whole proof, and learns what
 its maker does not hide by other means. Whoever receives a hiding proof of this run learns its statement.
@@ -33,32 +38,35 @@ namespace PanZk.Zkvm.SolanaSquared.Closing
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemDsl
 open PanZk.Zkvm.SemVmState
-open PanZk.Zkvm.SolanaSquared.Book (Word Dg DW readD allocD sameD hashD chainM dwAt keyDepth)
+open PanZk.Zkvm.SolanaSquared.Book (Word Dg DW readD allocD sameD hashD chainM dwAt keyDepth eqD muxD amountM)
 open PanZk.Zkvm.SolanaSquared.Fold
 
 set_option autoImplicit false
 
-/-! ## The regions' numbers: after the verifier's nine -/
+/-! ## The regions' numbers: after the verifier's nine, and those of claims last -/
 
 def entryId : Nat := 9
 def chainId : Nat := 10
-def leftId : Nat := 11
-def provedId : Nat := 12
-def doneId : Nat := 13
-def tradedId : Nat := 14
+def enteredId : Nat := 11
+def exitedId : Nat := 12
+def leftId : Nat := 13
+def provedId : Nat := 14
+def doneId : Nat := 15
+def tradedId : Nat := 16
+def belowId : Nat := 17
 
 /-! ## The lanes of claims -/
 
 /-- Call the lane of the next claim, whose number is the first word of cell `p`; its record starts two cells on. Carried are the chain of the
-claims so far, where it has to end, the chain of those left, the instance, and the hash of the names of the orders' proofs. -/
-def nextM (p : W .u64) (acc target left inst signers : DW) : SemM (W .u64) := do
+claims so far, where it has to end, the chain of those left, the instance, and the hash of the keys. -/
+def nextM (p : W .u64) (acc target left inst keys : DW) : SemM (W .u64) := do
   let t ← consReadW p.toConsPtr
-  let b ← constW (BitVec.ofNat 64 chainId)
+  let b ← constW (BitVec.ofNat 64 exitedId)
   requireLtW b t.1
   let q ← addKW p 2#64
-  callW t.1 q q (acc.wires ++ target.wires ++ left.wires ++ inst.wires ++ signers.wires)
+  callW t.1 q q (acc.wires ++ target.wires ++ left.wires ++ inst.wires ++ keys.wires)
 
-/-- `11`: a claim that is left. At `p`: its digest. -/
+/-- `13`: a claim that is left. At `p`: its digest. -/
 def leftProg : SemM (W .u64) := do
   let p ← arg0W
   let y ← readD p
@@ -155,7 +163,7 @@ def legM (p : W .u64) (inst : DW) : SemM LegW := do
   requireEqW g1 d1
   pure ⟨y, tx, key, a, o⟩
 
-/-- `12`: a leg that a proof shows (`legM`). -/
+/-- `14`: a leg that a proof shows (`legM`). -/
 def provedProg : SemM (W .u64) := do
   let p ← arg0W
   let l ← legM p (dwAt 14)
@@ -163,12 +171,15 @@ def provedProg : SemM (W .u64) := do
   let q ← addKW p 18#64
   nextM q acc (dwAt 6) (dwAt 10) (dwAt 14) (dwAt 18)
 
-/-- `14`: orders on a market, and the market's leg, which is the claim after theirs. At `p`: the proof of the orders' legs (`takenM`), and the market's leg (`legM`). The first proof goes
+/-- `16`: orders on a market, and the market's leg, which is the claim after theirs. At `p`: the proof of the orders' legs (`takenM`), and the market's leg (`legM`). The first proof goes
 from the chain of claims so far to the one with the orders' legs, for this instance. The two proofs have as many orders, of one digest, and the first says that they are of the
 leg's transaction, account and asset. -/
 def tradedProg : SemM (W .u64) := do
   let p ← arg0W
   let zero ← constW 0#64
+  let which ← consReadW p.toConsPtr
+  let orders ← constW (BitVec.ofNat 64 ordersKey)
+  requireEqW which.2 orders
   let o ← takenM p (dwAt 18) ⟨zero, zero, zero, zero⟩
   let pre ← fourM (fun i => wordM o (nameWords + i)) preAt
   sameD pre (dwAt 2)
@@ -193,7 +204,189 @@ def tradedProg : SemM (W .u64) := do
   let q ← addKW p 20#64
   nextM q acc (dwAt 6) (dwAt 10) (dwAt 14) (dwAt 18)
 
-/-- `13`: every claim had its lane. The result is a pointer to the digest of those left. -/
+/-! ## A ledger inside this one -/
+
+/-- `11`: the entries that a ledger inside this one took in, one a lane: at `p` three digests, to whom, the data, and `⟨1, lamports, 0, 0⟩`; `arg1` are left. Carried are the digest so far and the lamports so
+far. The last lane returns a cell with a pointer to the digest and the lamports. -/
+def enteredProg : SemM (W .u64) := do
+  let p ← arg0W
+  let n ← arg1W
+  let d : DW := dwAt 2
+  let s ← carryInW 4
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let self ← constW (BitVec.ofNat 64 enteredId)
+  let more ← neZeroW n
+  let r ← withGuard more (do
+    let to ← readD p
+    let p₁ ← addKW p 2#64
+    let data ← readD p₁
+    let p₂ ← addKW p 4#64
+    let x ← readD p₂
+    sameD x ⟨one, x.b, zero, zero⟩
+    amountM x.b
+    let e ← chainM d [to, data, x]
+    let s' ← s +w x.b
+    amountM s'
+    let p' ← addKW p 6#64
+    let n' ← n -w one
+    callNextW self p' n' (e.wires ++ [s']))
+  let last ← ~w more
+  let e ← withGuard last (do
+    let q ← allocD d
+    consAllocW q.fromHashPtr s)
+  muxW more r (⟨e.id⟩ : W .u64)
+
+/-- `12`: the exits that it paid, one a lane: at `p` four digests, to whom, the data, `⟨2, lamports, 0, 0⟩`, and what is owed after it. Carried are the digest so far, the lamports so far, what is owed of
+those that go on up (`owed`), the one account here that lamports may land in, and whether they may. -/
+def exitedProg : SemM (W .u64) := do
+  let p ← arg0W
+  let n ← arg1W
+  let d : DW := dwAt 2
+  let s ← carryInW 4
+  let up : DW := dwAt 7
+  let home : DW := dwAt 11
+  let may ← carryInW 13
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let two ← constW 2#64
+  let eight ← constW 8#64
+  let landing ← constW 17#64
+  let self ← constW (BitVec.ofNat 64 exitedId)
+  let more ← neZeroW n
+  let r ← withGuard more (do
+    let to ← readD p
+    let p₁ ← addKW p 2#64
+    let data ← readD p₁
+    let p₂ ← addKW p 4#64
+    let x ← readD p₂
+    let p₃ ← addKW p 6#64
+    let rest ← readD p₃
+    sameD x ⟨two, x.b, zero, zero⟩
+    amountM x.b
+    let lands ← eqD data ⟨landing, zero, zero, zero⟩
+    let there ← eqD to home
+    let m ← neZeroW may
+    let good ← there &&w m
+    let goes ← ~w lands
+    let ok ← goes ||w good
+    requireW ok
+    let w₁ ← hashD ⟨eight, x.b, zero, zero⟩ rest
+    let w₂ ← hashD data w₁
+    let w₃ ← hashD to w₂
+    let was ← muxD lands up w₃
+    sameD was up
+    let next ← muxD lands up rest
+    let e ← chainM d [to, data, x]
+    let s' ← s +w x.b
+    amountM s'
+    let p' ← addKW p 8#64
+    let n' ← n -w one
+    callNextW self p' n' (e.wires ++ [s'] ++ next.wires ++ home.wires ++ [may]))
+  let last ← ~w more
+  let e ← withGuard last (do
+    sameD up ⟨zero, zero, zero, zero⟩
+    let q ← allocD d
+    consAllocW q.fromHashPtr s)
+  muxW more r (⟨e.id⟩ : W .u64)
+
+/-- Where the key of a ledger's account starts: a block of its own. -/
+def ledgerHead : Dg := ⟨20#64, 0#64, 0#64, 0#64⟩
+
+/-- **The key of the account of a ledger inside another**: `program` is the digest of the step book and of the keys under which L1 checks proofs itself, and `keys` that of the keys here. It ends as `provenKey`
+does, so nobody signs for it. -/
+def ledgerKey (H : Book.Comp) (program keys : Dg) : Dg := Book.chainFrom H ledgerHead ([program, keys] ++ List.replicate keyDepth provenTail)
+
+/-- The proof of a span of a ledger. At `p`: where its part of the heap is, and the number of its key; and in the next cell where the keys' names are and how many. The keys are this proof's; the child is of a batch, a
+fold or a closing. -/
+def spanM (p : W .u64) (keys z : DW) : SemM Stated := do
+  let b ← consReadW p.toConsPtr
+  let q ← addKW p 1#64
+  let l ← consReadW q.toConsPtr
+  let _ ← namedM keys z b.2 l.1 l.2
+  let o ← childM b.1
+  let q ← keyM o b.2 l.1 l.2 keys
+  statementM o q
+
+/-- `17`: the leg of the account of a ledger inside this one. At `p`: the proof of what it did (`spanM`); the program's digest; the account; `(number, count)`; `(slot, i)`; where the accounts of the transaction are and
+how many, the account being the number `i` of them; `(h, _)`, the number of the account that lamports land in; where the entries are and how many; the same of the exits; and what is owed of those that go on up. -/
+def belowProg : SemM (W .u64) := do
+  let p ← arg0W
+  let inst : DW := dwAt 14
+  let keys : DW := dwAt 18
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let two ← constW 2#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let st ← spanM p keys z
+  let p₁ ← addKW p 2#64
+  let program ← readD p₁
+  let p₂ ← addKW p 4#64
+  let key ← readD p₂
+  let p₃ ← addKW p 6#64
+  let u ← consReadW p₃.toConsPtr
+  let p₄ ← addKW p 7#64
+  let w ← consReadW p₄.toConsPtr
+  let p₅ ← addKW p 8#64
+  let t ← consReadW p₅.toConsPtr
+  let p₆ ← addKW p 9#64
+  let h ← consReadW p₆.toConsPtr
+  let p₇ ← addKW p 10#64
+  let ds ← consReadW p₇.toConsPtr
+  let p₈ ← addKW p 11#64
+  let es ← consReadW p₈.toConsPtr
+  let p₉ ← addKW p 12#64
+  let up ← readD p₉
+  -- Which ledger it is, and that it leaves nothing.
+  let c13 ← constW 13#64
+  let name ← chainM z [inst, key, ⟨c13, zero, zero, zero⟩]
+  sameD st.inst name
+  sameD st.claims z
+  -- The accounts of the transaction.
+  requireLtW w.2 t.2
+  let i₂ ← w.2 +w w.2
+  let a ← t.1 +w i₂
+  let own ← readD a
+  sameD own key
+  requireLtW h.1 t.2
+  let h₂ ← h.1 +w h.1
+  let b ← t.1 +w h₂
+  let home ← readD b
+  let same ← eqD home key
+  let other ← ~w same
+  let pair ← eqW t.2 two
+  let may ← pair &&w other
+  let may ← muxW may one zero
+  -- What it took in and paid.
+  let k₁ ← constW (BitVec.ofNat 64 enteredId)
+  let r₁ ← callW k₁ ds.1 ds.2 (z.wires ++ [zero])
+  let e₁ ← consReadW r₁.toConsPtr
+  let d₁ ← readD e₁.1
+  sameD d₁ st.deposits
+  let k₂ ← constW (BitVec.ofNat 64 exitedId)
+  let r₂ ← callW k₂ es.1 es.2 (z.wires ++ [zero] ++ up.wires ++ home.wires ++ [may])
+  let e₂ ← consReadW r₂.toConsPtr
+  let d₂ ← readD e₂.1
+  sameD d₂ st.exits
+  let gain ← e₁.2 -w e₂.2
+  -- The transaction, the account's key, and the leg.
+  let c16 ← constW 16#64
+  let salt ← chainM z [st.deposits, st.exits, ⟨c16, u.1, zero, zero⟩]
+  let head ← hashD salt up
+  let start ← hashD z head
+  let k₃ ← constW (BitVec.ofNat 64 chainId)
+  let r₃ ← callW k₃ t.1 t.2 (start.wires ++ start.wires)
+  let e₃ ← consReadW r₃.toConsPtr
+  let tx ← readD e₃.1
+  let c20 ← constW 20#64
+  let c19 ← constW 19#64
+  let vk ← chainM ⟨c20, zero, zero, zero⟩ ([program, keys] ++ List.replicate keyDepth ⟨c19, zero, zero, zero⟩)
+  let y ← chainM z [tx, key, st.post, ⟨gain, zero, zero, zero⟩, st.pre, vk, inst, ⟨one, u.2, w.1, zero⟩]
+  let acc ← hashD (dwAt 2) y
+  let q ← addKW p 14#64
+  nextM q acc (dwAt 6) (dwAt 10) inst keys
+
+/-- `15`: every claim had its lane. The result is a pointer to the digest of those left. -/
 def doneProg : SemM (W .u64) := do
   sameD (dwAt 2) (dwAt 6)
   let l ← allocD (dwAt 10)
@@ -202,7 +395,7 @@ def doneProg : SemM (W .u64) := do
 /-! ## The entry -/
 
 /-- The entry: carried are the root before, the instance and the hash of the keys unless it is `fixed`. The heap starts as that of a fold of one child
-does, with cell `1` for where the claims' records are, cell `6` for the hash of the names of the orders' proofs and cell `8` for that of the batches', which make the keys' hash. The outputs are the child's with the digest of the claims left. -/
+does, with cell `1` for where the claims' records are. The outputs are the child's with the digest of the claims left. -/
 def closingProg (fixed : Option Dg) : SemM (W .u64) := do
   let pre : DW := dwAt 2
   let inst : DW := dwAt 6
@@ -210,25 +403,19 @@ def closingProg (fixed : Option Dg) : SemM (W .u64) := do
   let zero ← constW 0#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   let bound ← constW (BitVec.ofNat 64 actsBound)
-  let six ← constW 6#64
-  let signers ← readD six
-  let eight ← constW 8#64
-  let batches ← readD eight
-  let both ← chainM z [batches, signers]
-  sameD both keys
-  let _ ← itemsM chainId (kidCells * 1) z batches z
+  let _ ← itemsM chainId (kidCells * 1) z keys z
   let kc ← constW (BitVec.ofNat 64 (kidCells * 1))
   let kl ← consReadW kc.toConsPtr
   let bd ← consReadW (zero : W .u64).toConsPtr
   let p ← childM bd.1
-  let q ← keyM p bd.2 kl.1 kl.2 batches
+  let q ← keyM p bd.2 kl.1 kl.2 keys
   let st ← statementM p q
   sameD st.pre pre
   sameD st.inst inst
   requireLtW st.acts bound
   let cc ← constW 1#64
   let cl ← consReadW cc.toConsPtr
-  let r ← nextM cl.1 z st.claims z inst signers
+  let r ← nextM cl.1 z st.claims z inst keys
   let left ← readD r
   let post ← allocD st.post
   let s12 ← consAllocW st.exits.d zero
@@ -251,15 +438,18 @@ def closingProg (fixed : Option Dg) : SemM (W .u64) := do
 
 def entrySrc (fixed : Option Dg) : SemSrc := SemM.regionC entryId "ssq_closing" 1 (carried fixed) (closingProg fixed)
 def chainSrc : SemSrc := SemM.regionC chainId "ssq_fold_chain" 1 8 (chainProg chainId)
+def enteredSrc : SemSrc := SemM.regionC enteredId "ssq_below_entered" 1 5 enteredProg
+def exitedSrc : SemSrc := SemM.regionC exitedId "ssq_below_exited" 1 14 exitedProg
 def leftSrc : SemSrc := SemM.regionC leftId "ssq_claim_left" 1 20 leftProg
 def provedSrc : SemSrc := SemM.regionC provedId "ssq_claim_proved" 1 20 provedProg
 def doneSrc : SemSrc := SemM.regionC doneId "ssq_claims_done" 1 20 doneProg
 def tradedSrc : SemSrc := SemM.regionC tradedId "ssq_claims_traded" 1 20 tradedProg
+def belowSrc : SemSrc := SemM.regionC belowId "ssq_claim_below" 1 20 belowProg
 
 /-- The book. With no `fixed` keys their hash is in its statement; with keys fixed the statement is a span's, word for word. -/
 def closingBook (fixed : Option Dg) : SemBook :=
   { name := if fixed.isSome then "solana_squared_closing_root" else "solana_squared_closing", hashKind := .turboShake12, rootMode := .arenaHashPtr,
-    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc fixed, chainSrc, leftSrc, provedSrc, doneSrc, tradedSrc] }
+    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc fixed, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc] }
 
 /-- `ssq-closing-emit <dir>`: `solana_squared_closing`. `ssq-closing-emit <dir> <four words>`: `solana_squared_closing_root`, whose keys hash to the
 words. -/
@@ -273,6 +463,6 @@ def main (args : List String) : IO Unit := do
     writeBook dir "solana_squared_closing_root" (closingBook k) (foldAbi k)
   | _ => bad
 
-#assert_std_axioms leftProg provedProg tradedProg doneProg closingProg closingBook main
+#assert_std_axioms leftProg provedProg tradedProg doneProg enteredProg exitedProg belowProg closingProg closingBook main
 
 end PanZk.Zkvm.SolanaSquared.Closing

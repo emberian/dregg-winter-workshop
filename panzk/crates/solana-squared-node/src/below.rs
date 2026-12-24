@@ -8,17 +8,21 @@
 //!
 //! **Nobody has a ledger below in their hands.** Every node here does its acts itself and has its state, which it gives to whoever asks (`GET /ledger/<account>/<account>/…`). What an account below does, its
 //! holder signs, and the proof of the batch says that they did. So whoever runs one can leave acts out and no more than that, and when they are gone anybody makes the next batch from the state that a node
-//! has. It costs this network the check of a proof on L1 for each ledger that a batch is of: who settles pays for those ([`PROOF_FEE`]).
+//! has.
+//!
+//! **One proof.** What an act brings is a proof of what the ledger did, under the keys of the network's own folds, which has taken in the proofs of the ledgers inside that one. A prover takes it into the proof of the network's
+//! batch ([`panzk_zkvm::solana_squared::step::closing`]), so L1 checks what it checks of any batch, and is paid nothing for how many ledgers are inside. Such a proof leaves nothing to be claimed: whoever holds an account in a
+//! ledger inside signs with one-time keys, which the ledger's program reads itself.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dsig_solana_wire::claim_run::child::lands;
 use dsig_solana_wire::ledger_run::Crossing;
-use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc};
+use panzk_zkvm::solana_squared::evidence::{Proof, StepChain};
 use panzk_zkvm::solana_squared::step::child::{self, ChildLeg, Code, Settles};
-use panzk_zkvm::solana_squared::step::claims::{Claim, vk_of};
-use panzk_zkvm::solana_squared::step::{Batch, Ledger, Moves, Root, StepLeg, Transaction, narrow, wide};
+use panzk_zkvm::solana_squared::step::claims::Claim;
+use panzk_zkvm::solana_squared::step::{Batch, Ledger, Moves, Root, Signature, StepLeg, Transaction, narrow, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, net};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,10 +33,10 @@ use crate::config::decode_hex_exact;
 use crate::wire::MempoolAction;
 use crate::wire::{BinReader, BinWriter};
 
-/// Lamports of the fee for each proof of a ledger below that L1 has to check: what a check costs the network's purse, with what is lost to blocks that did not land.
-pub const PROOF_FEE: u64 = 1_200_000;
-/// Proofs that one act may have, its own and those inside it. Each is some hundred transactions on L1 before the batch can settle.
-pub const MOST_PROOFS: usize = 8;
+/// Lamports of the fee of an act that settles a ledger: a prover takes its proof into the batch's, which is as much work as folding two batches.
+pub const PROOF_FEE: u64 = 200_000;
+/// Ledgers that settle in one batch of a ledger. A prover takes in one after another.
+pub const MOST_INSIDE: usize = 4;
 /// Bytes of a state that a node reads.
 const MOST: usize = 64 << 20;
 
@@ -64,7 +68,8 @@ impl Out {
     }
 }
 
-/// The word of an account's holder in a transaction: what its state becomes, and the lamports it gains.
+/// The word of an account's holder in a transaction: what its state becomes, and the lamports it gains. In a ledger inside another it is signed with a one-time key; an account of the network itself may have an
+/// Ed25519 one, whose signature L1 reads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Word {
     pub account: Root,
@@ -101,8 +106,20 @@ pub enum Act {
         exits: Vec<Out>,
         fee: u64,
     },
+    /// The account goes over to its holder's next one-time key.
+    ChangeKey { account: Root, next: Root, auth_hex: String },
     /// A batch of a ledger inside that one.
     Settle(Box<Settle>),
+}
+
+impl Act {
+    /// The act without the proof that it brought, which the proof of the ledger's batch has taken in.
+    pub fn taken_in(self) -> Self {
+        match self {
+            Act::Settle(s) => Act::Settle(Box::new(Settle { proof_hex: String::new(), ..*s })),
+            a => a,
+        }
+    }
 }
 
 /// A batch of a ledger, settled in the one above it.
@@ -119,8 +136,7 @@ pub struct Settle {
     pub with: Vec<Word>,
     pub at: usize,
     pub fee: u64,
-    /// The proof of the batch for L1, and the digest of the key that it is under.
-    pub under_hex: String,
+    /// The proof of what the ledger did ([`panzk_zkvm::solana_squared::step::fold::Child::to_bytes`]). Of a ledger inside another it is empty once the other's proof has taken it in.
     pub proof_hex: String,
 }
 
@@ -146,7 +162,7 @@ pub type Below = BTreeMap<Root, Arc<Kept>>;
 #[derive(Clone)]
 pub struct Next {
     pub batch: Batch,
-    /// What shows the claims it leaves.
+    /// What shows the claims it leaves: each is the leg of a ledger inside it.
     pub shown: Vec<Proof>,
     pub after: Kept,
     pub entries: Vec<Crossing>,
@@ -170,6 +186,9 @@ impl Next {
     }
 
     fn act(&mut self, of: &StepChain, code: &Code, a: &Act) -> Result<(), String> {
+        if matches!(a, Act::Settle(_)) && self.shown.len() >= MOST_INSIDE {
+            return Err(format!("{MOST_INSIDE} ledgers settle in one batch of another at most"));
+        }
         match a {
             Act::Open { vk, commitment, number } => {
                 // A key that is there already is as good.
@@ -182,9 +201,17 @@ impl Next {
             Act::Move { salt, legs, exits, fee } => {
                 let read = legs.iter().map(Word::leg).collect::<Result<Vec<_>, _>>()?;
                 let (legs, shown): (Vec<_>, Vec<_>) = read.into_iter().unzip();
-                self.batch.transaction(&Transaction { salt: *salt, legs, exits: exits.iter().map(Out::crossing).collect(), fee: *fee, writes: vec![] }).map_err(why)?;
-                self.shown.extend(shown.into_iter().flatten());
-                Ok(())
+                if shown.iter().any(Option::is_some) {
+                    return Err("whoever holds an account in a ledger inside another signs with a one-time key: the ledger's program reads no other".into());
+                }
+                self.batch.transaction(&Transaction { salt: *salt, legs, exits: exits.iter().map(Out::crossing).collect(), fee: *fee, writes: vec![] }).map_err(why)
+            }
+            Act::ChangeKey { account, next, auth_hex } => {
+                let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
+                if !self.batch.may_change(account, next, by.nonce) {
+                    return Err(crate::holder::TAKEN.into());
+                }
+                self.batch.change_key(*account, *next, by).map_err(why)
             }
             Act::Settle(s) => s.run(of, code, &mut self.batch, &mut self.shown, &mut self.after.below),
         }
@@ -192,11 +219,6 @@ impl Next {
 }
 
 impl Settle {
-    /// Proofs that it has, its own among them.
-    pub fn proofs(&self) -> usize {
-        1 + self.acts.iter().map(|a| if let Act::Settle(s) = a { s.proofs() } else { 0 }).sum::<usize>()
-    }
-
     /// How many ledgers deep it goes, its own counted.
     pub fn depth(&self) -> usize {
         1 + self.acts.iter().map(|a| if let Act::Settle(s) = a { s.depth() } else { 0 }).max().unwrap_or(0)
@@ -224,14 +246,8 @@ impl Settle {
         let (legs, words): (Vec<_>, Vec<_>) = self.with.iter().map(Word::leg).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
         let t = settles.transaction(next.after.ledger.root(), legs, self.fee)?;
         batch.transaction(&t).map_err(why)?;
-        let leg = ChildLeg {
-            code: code.clone(),
-            settles,
-            under: decode_hex_exact("under_hex", &self.under_hex)?,
-            proof: words_of(&unhex("proof_hex", &self.proof_hex)?).ok_or("a proof that is not of whole words")?,
-            claims: next.batch.claims().to_vec(),
-            shown: next.shown,
-        };
+        let acts = next.batch.proving_tape().told().map_err(why)?.acts;
+        let leg = ChildLeg { code: *code, settles, acts, span: Arc::new(unhex("proof_hex", &self.proof_hex)?) };
         // As the transaction's claims are: a leg that the program does not read has one, in the legs' order.
         let mut words = words.into_iter();
         shown.extend(words.by_ref().take(self.at).flatten());
@@ -264,16 +280,6 @@ impl Next {
     pub fn claims(&self) -> &[Claim] {
         self.batch.claims()
     }
-}
-
-fn words_of(b: &[u8]) -> Option<Vec<u64>> {
-    let (w, rest) = b.as_chunks::<8>();
-    rest.is_empty().then(|| w.iter().map(|w| u64::from_le_bytes(*w)).collect())
-}
-
-/// The bytes of a proof's words, as an act has them.
-pub fn proof_hex(words: &[u64]) -> String {
-    hex::encode(words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())
 }
 
 impl Kept {
@@ -358,7 +364,7 @@ impl Told<'_> {
         json!({
             "address": hex::encode(address_of(&self.account)),
             "instance": hex::encode(address_of(&self.chain.instance())),
-            "code": code.keys.iter().map(hex::encode).collect::<Vec<_>>(),
+            "code": hex::encode(address_of(&code.tree)),
             "batches": dec(kept.batches),
             "commitment": hex::encode(wide(&kept.ledger.root())),
             "lamports": dec(self.lamports),
@@ -375,9 +381,4 @@ pub fn of_told(v: &Value) -> Result<Kept, String> {
     let k = Kept::read(&mut r).filter(|_| r.is_empty()).ok_or("not a ledger's state")?;
     let com: [u8; 50] = decode_hex_exact("a commitment", v["commitment"].as_str().unwrap_or(""))?;
     if narrow(&com) == Some(k.ledger.root()) { Ok(k) } else { Err("another state than its account above has".into()) }
-}
-
-/// The key of the account of the holder of the Ed25519 key `pk`.
-pub fn signer_vk(pk: &[u8; 32]) -> Root {
-    vk_of(&VkDesc::Signer(*pk))
 }

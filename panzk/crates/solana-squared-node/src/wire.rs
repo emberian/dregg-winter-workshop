@@ -8,6 +8,7 @@
 //! - Watchtower gossip (`Preconf`) and `Solana² Cipherclerk` / Web Desk light-client RPC payloads.
 
 use dsig_solana_wire::ledger_run::Crossing;
+use std::sync::Arc;
 use std::collections::BTreeMap;
 
 use dreggference_wire::pool5::DrgPool5Note;
@@ -933,8 +934,7 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
         }
         VkDesc::Child(code) => {
             w.u8(23);
-            w.u32(code.keys.len() as u32);
-            code.keys.iter().for_each(|k| w.fixed(k));
+            w.root(&code.tree);
         }
         VkDesc::PrivateStep(chain) => {
             w.u8(6);
@@ -976,7 +976,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         4 => VkDesc::FissionedPool(read_pool_key(r)?),
         5 => VkDesc::Shielded(read_shielded_key(r)?),
         6 => VkDesc::PrivateStep(r.fixed::<50>()?),
-        23 => VkDesc::Child(Code { keys: (0..r.u32().filter(|n| *n <= 8)?).map(|_| r.fixed()).collect::<Option<_>>()? }),
+        23 => VkDesc::Child(Code { tree: r.root()? }),
         20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, pieces: [r.fixed()?, r.fixed()?, r.fixed()?], moving: r.fixed()? }),
         8 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(1 << 8)?)?),
         7 => VkDesc::Bounty(read_bounty_terms(r)?),
@@ -1277,7 +1277,7 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         }
         Proof::Child(l) => {
             w.u8(CHILD);
-            write_child_leg(w, l)?;
+            write_child_leg(w, l);
         }
         Proof::Step(p) => {
             w.u8(13);
@@ -1375,9 +1375,8 @@ impl AcrossLeg {
 }
 
 /// The leg of a ledger below ([`crate::below`]). What shows its claims are signatures, and legs of the ledgers inside it.
-fn write_child_leg(w: &mut BinWriter, l: &ChildLeg) -> Result<(), String> {
-    w.u32(l.code.keys.len() as u32);
-    l.code.keys.iter().for_each(|k| w.fixed(k));
+fn write_child_leg(w: &mut BinWriter, l: &ChildLeg) {
+    w.root(&l.code.tree);
     let s = &l.settles;
     w.root(&s.key);
     w.u64(s.number);
@@ -1387,46 +1386,41 @@ fn write_child_leg(w: &mut BinWriter, l: &ChildLeg) -> Result<(), String> {
         w.u32(x.len() as u32);
         x.iter().for_each(|x| w.fixed(&x.to_bytes()));
     }
-    w.fixed(&l.under);
-    w.u64_slice(&l.proof);
-    w.u32(l.claims.len() as u32);
-    l.claims.iter().for_each(|c| write_claim(w, c));
-    w.u32(l.shown.len() as u32);
-    for p in &l.shown {
-        if !matches!(p, Proof::Signed { .. } | Proof::Child(_)) {
-            return Err("a claim of a ledger below that is no signature's and no ledger's".into());
-        }
-        write_claim_proof(w, p)?;
-    }
-    Ok(())
+    w.u64(l.acts);
+    w.bytes(&l.span);
 }
 
-/// `deep` ledgers may be inside this one.
-fn read_child_leg(r: &mut BinReader<'_>, deep: usize) -> Option<ChildLeg> {
+/// The most bytes of the proof of what a ledger inside did.
+pub(crate) const MOST_SPAN: usize = 1 << 20;
+
+fn read_child_leg(r: &mut BinReader<'_>) -> Option<ChildLeg> {
     fn all<'a, T>(r: &mut BinReader<'a>, most: u32, mut one: impl FnMut(&mut BinReader<'a>) -> Option<T>) -> Option<Vec<T>> {
         (0..r.u32().filter(|n| *n <= most)?).map(|_| one(r)).collect()
     }
     let crossing = |r: &mut BinReader<'_>| Some(Crossing::from_bytes(&r.fixed()?));
     Some(ChildLeg {
-        code: Code { keys: all(r, 8, BinReader::fixed)? },
+        code: Code { tree: r.root()? },
         settles: Settles { key: r.root()?, number: r.u64()?, touched: all(r, 16, BinReader::root)?, deposits: all(r, 64, crossing)?, exits: all(r, 64, crossing)? },
-        under: r.fixed()?,
-        proof: r.u64_vec(1 << 20)?,
-        claims: all(r, 256, read_claim)?,
-        shown: all(r, 256, |r| match *r.0.first()? {
-            0 => read_claim_proof(r),
-            CHILD if deep > 0 => {
-                r.u8()?;
-                read_child_leg(r, deep - 1).map(|l| Proof::Child(Box::new(l)))
-            }
-            _ => None,
-        })?,
+        acts: r.u64()?,
+        span: Arc::new(r.vec(MOST_SPAN)?),
     })
+}
+
+/// A leg of a ledger inside this one, as a prover's job has it.
+pub fn encode_child_leg(l: &ChildLeg) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    write_child_leg(&mut w, l);
+    w.finish()
+}
+
+pub fn decode_child_leg(b: &[u8]) -> Option<ChildLeg> {
+    let mut r = BinReader::new(b);
+    read_child_leg(&mut r).filter(|_| r.is_empty())
 }
 
 pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
     Some(match r.u8()? {
-        CHILD => Proof::Child(Box::new(read_child_leg(r, crate::below::MOST_PROOFS)?)),
+        CHILD => Proof::Child(Box::new(read_child_leg(r)?)),
         13 => {
             let (chain, message) = (r.fixed()?, r.vec(65_536)?);
             let called = (0..r.u32().filter(|n| *n <= 64)?).map(|_| r.root()).collect::<Option<_>>()?;
@@ -2466,18 +2460,28 @@ pub enum ProverJob {
         seq: u64,
         room_name: String,
         tape_wire_hex: String,
+        /// The claims that are legs of ledgers inside, by their places, and what shows each ([`encode_child_leg`]): the proof takes those in, and does not leave them.
+        #[serde(default)]
+        inside: Vec<(u32, String)>,
     },
-    /// One proof of two: of the batches from `first_seq` on, and of those from `mid_seq` to `last_seq`. For L1 where it names the key of roots, and else one that is folded further.
+    /// One proof of two: of the batches from `first_seq` on, and of those from `mid_seq` to `last_seq`. It is folded further, or a root is made of it.
     Fold {
         job_id: u64,
         first_seq: u64,
         mid_seq: u64,
         last_seq: u64,
-        #[serde(default)]
-        root_key: Option<String>,
         /// Of each what it says ([`encode_told`]) and the proof ([`panzk_zkvm::solana_squared::step::fold::Child::to_bytes`]).
         #[serde(with = "packed_halves")]
         halves: [(Vec<u8>, Vec<u8>); 2],
+    },
+    /// The proof by which L1 settles the batches from `first_seq` to `last_seq` at once, under the key of roots with this digest: of what they did, and of the proof of that, as [`Self::Fold`] has them.
+    Root {
+        job_id: u64,
+        first_seq: u64,
+        last_seq: u64,
+        root_key: String,
+        told_hex: String,
+        span_hex: String,
     },
     PermissionlessDaFallback {
         job_id: u64,

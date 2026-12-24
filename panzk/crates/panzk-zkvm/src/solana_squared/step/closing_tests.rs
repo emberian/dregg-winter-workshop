@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Swaps whose market's leg is shown by a proof, and whose buyer signed its own leg or an order, closed with the proofs into one that leaves no claim.
-use super::super::fold::ROOMS;
+//! Swaps whose market's leg is shown by a proof, and whose buyer signed its own leg or an order, and ledgers inside ledgers, closed with the proofs into one that leaves no claim.
+use dsig_solana_wire::claim_run::child::name;
+
+use super::super::child::{Code, entry, landing};
+use super::super::fold::{ROOMS, fold_book};
 use super::super::orders::{self, Filled, Order};
 use super::super::{Auth, Batch, Keys as Signers, Ledger, Moves, StepLeg, Transaction, ZERO, account, tx_of};
 use super::*;
@@ -22,8 +25,8 @@ fn descriptor(name: &str) -> Descriptor {
     Descriptor::from_bytes(&std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/verifier)", path.display()))).unwrap()
 }
 
-fn keys() -> ClosingKeys {
-    ClosingKeys { batches: Keys::new(descriptor("fold"), ROOMS.map(descriptor)), orders: vec![descriptor("orders").digest()] }
+fn keys() -> Keys {
+    Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), ROOMS.map(descriptor))
 }
 
 fn market() -> ProvenKey {
@@ -41,9 +44,10 @@ fn order(at: &Pool, ask: Ask, seed: u8) -> (crate::solana_squared::fission::Outc
     (out, ProvenLeg { key: market(), shape: descriptor("cpmm"), proof })
 }
 
-/// A swap, proved: the ledger's root before it, the batch's proof, the claim of the market's leg and the proof that shows it; and when the buyer signed an order, the proof of its leg.
+/// A swap, proved: the ledger's root before it, the ledger after, the batch's proof, the claim of the market's leg and the proof that shows it; and when the buyer signed an order, the proof of its leg.
 struct Swap {
     pre: Root,
+    after: Ledger,
     batch: Child,
     claim: Claim,
     leg: ProvenLeg,
@@ -96,8 +100,8 @@ fn swap(by_order: bool) -> Swap {
     b.transaction(&Transaction { salt, legs, fee: fee as u64, ..Transaction::default() }).unwrap();
     assert_eq!(b.claims().len(), 1 + by_order as usize);
     let claim = b.claims().last().unwrap().clone();
-    let (batch, _) = b.prove_child("small", [9; 32]).unwrap();
-    Swap { pre, batch, claim, leg, orders }
+    let (batch, after) = b.prove_child("small", [9; 32]).unwrap();
+    Swap { pre, after, batch, claim, leg, orders }
 }
 
 /// The roots, the instance and the outputs of a statement.
@@ -216,7 +220,7 @@ fn an_order_closes_with_the_market_that_filled_it() {
         assert!(matches!(taken(&o), Err(StepError::Refused)), "{what}");
     }
     // The keys are the receiver's: a program that says orders were signed is one of its choice.
-    let others = ClosingKeys { orders: vec![descriptor("cpmm").digest()], ..keys.clone() };
+    let others = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor("cpmm"), ROOMS.map(descriptor));
     assert!(matches!(book.run(&INST, &others, &s.batch, &[Shown::Traded(of, &s.claim, &s.leg)]), Err(StepError::Refused)));
 }
 
@@ -236,4 +240,216 @@ fn a_closed_swap_is_one_proof() {
     assert!(!ok(&s.pre, &s.batch.claims, &flows, &z));
     assert!(!ok(&s.pre, &[], &Flows::default(), &z));
     assert!(!ok(&s.pre, &[], &flows, &ClosingZk { acts: z.acts + 1, ..z.clone() }));
+}
+
+/// The accounts of the ledgers inside, each in the one above it.
+const IN: Root = [6, 6, 6, 6];
+const DEEP: Root = [61, 6, 6, 6];
+
+/// What a ledger inside is here: its legs are shown by proofs under these keys.
+fn code() -> Code {
+    Code { tree: keys().digest() }
+}
+
+/// A batch of the ledger at `key`, settled in the batch `b` of the one above by a transaction with the account of `who`, whose one-time key signs number `n` of its messages; `gets` is what that account gains, and
+/// the rest is the fee. The claim, and what shows it but the proof.
+fn settled(b: &mut Batch, key: Root, inside: &Batch, deposits: Vec<Crossing>, who: &Signers, n: u64, gets: i64, fee: u64) -> (Claim, Settles) {
+    let s = Settles { key, number: n, touched: vec![key, BUYER], deposits, exits: inside.exits().to_vec() };
+    let moves = Moves::lamports(gets);
+    let signature = who.sign(n, &b.leg_digest(&s.tx(), &BUYER, &ZERO, &moves).unwrap()).unwrap();
+    let leg = StepLeg { key: BUYER, commitment: ZERO, moves, auth: Auth::Signed(signature) };
+    let before = b.claims().len();
+    b.transaction(&s.transaction(inside.ledger().root(), vec![leg], fee).unwrap()).unwrap();
+    assert_eq!(b.claims().len(), before + 1, "the ledger's own leg alone is a claim");
+    (b.claims()[before].clone(), s)
+}
+
+/// The buyer pays 900 of its lamports into a ledger inside, and 40 come out of that at once, 30 for its account here and 10 for Solana. The proof of the ledger's batch shows the leg, and nothing is left. Every word
+/// that the lane reads is checked by the program itself; and a good proof of another batch, of another ledger of the same code, or of one that leaves a claim shows nothing.
+#[test]
+fn a_ledger_inside_closes_with_its_proof() {
+    let (book, keys, buyer) = (closing_book(), keys(), Signers::new([1; 32]));
+    let sol = [99, 1, 2, 3];
+    let empty = Ledger::genesis(vec![(BUYER, account(&buyer.vk(), &ZERO))], &[]).unwrap();
+    let above = Ledger::genesis(vec![(BUYER, account(&buyer.vk(), &ZERO)), (IN, account(&code().vk(), &empty.root()))], &[]).unwrap();
+    let mut b = Batch::new(INST, &above);
+    b.deposit(BUYER, 50_000).unwrap();
+    // What the ledger does. `signed`: its holder's leg is in the proof, and else a claim.
+    let inside = |inst: Root, n: u64, signed: bool| {
+        let mut c = Batch::new(inst, &empty);
+        c.deposit_back(BUYER, n, BUYER).unwrap();
+        let exits = vec![landing(BUYER, 30), Crossing::value(sol, 10)];
+        let (salt, moves) = ([4; 4], Moves::lamports(-40));
+        let digest = c.leg_digest(&tx_of(&salt, &exits, [BUYER].into_iter()), &BUYER, &ZERO, &moves).unwrap();
+        let auth = if signed { Auth::Signed(buyer.sign(0, &digest).unwrap()) } else { Auth::Claimed };
+        c.transaction(&Transaction { salt, legs: vec![StepLeg { key: BUYER, commitment: ZERO, moves, auth }], exits, ..Transaction::default() }).unwrap();
+        c
+    };
+    let one = name(&INST, &IN);
+    let c = inside(one, 900, true);
+    let (claim, settles) = settled(&mut b, IN, &c, vec![entry(BUYER, 900, &BUYER)], &buyer, 0, -875, 5);
+    assert_eq!(b.exits(), [Crossing::value(sol, 10)], "what lands stays here");
+    let proved = |c: Batch, seed: u8| c.prove_child("open", [seed; 32]).unwrap().0;
+    let by = BelowLeg { settles, program: Code::program(), span: proved(c, 11) };
+    let batch = proved(b, 12);
+    let shown = [Shown::Below(&claim, &by)];
+    let exec = book.run(&INST, &keys, &batch, &shown).unwrap();
+    for (r, lanes) in book.program.regions().iter().zip(&exec.activation_counts) {
+        println!("closing {:<20} {lanes:>6} lanes of {:>4} words", r.name, r.system.word_count);
+    }
+    let mut whole = stated(batch.statement());
+    whole.3[1..5].copy_from_slice(&ZERO);
+    assert_eq!(stated(&exec.statement), whole);
+
+    let heap = book.arena(&keys, &batch, &shown).unwrap();
+    let name_ = keys.digest();
+    let ok = |heap: Vec<u64>| book.execute(&INST, &name_, above.root(), heap).is_ok_and(|e| e.statement.outcome == SemOutcome::Ok);
+    assert!(ok(heap.clone()));
+    let at = 2 * heap[2] as usize + 4;
+    let [base, touched, deposits, exits] = [at, at + 16, at + 20, at + 22].map(|i| 2 * heap[i] as usize);
+    let out = base + 2 * heap[base + 9] as usize;
+    for (what, i) in [
+        ("where the proof is", at),
+        ("the number of its key", at + 1),
+        ("how many keys", at + 3),
+        ("the program", at + 4),
+        ("the account", at + 8),
+        ("the number of the settlement", at + 12),
+        ("the count", at + 13),
+        ("the slot", at + 14),
+        ("which account it is", at + 15),
+        ("how many accounts", at + 17),
+        ("the account that gets what lands", at + 18),
+        ("how many entries", at + 21),
+        ("how many exits", at + 23),
+        ("what is owed", at + 24),
+        ("an account", touched + 5),
+        ("an entry's receiver", deposits),
+        ("an entry's amount", deposits + 9),
+        ("an entry's kind", deposits + 10),
+        ("who lands", exits + 1),
+        ("that it lands", exits + 4),
+        ("what lands", exits + 9),
+        ("what is owed after the one that goes up", exits + 16 + 13),
+        ("what goes up", exits + 16 + 9),
+        ("the name in the out record", out + 1),
+        ("the root before", out + 4 + 4),
+        ("the root after", out + 4 + 11),
+        ("the ledger", out + 4 + 15),
+    ] {
+        let mut heap = heap.clone();
+        heap[i] ^= 1;
+        assert!(!ok(heap), "{what}");
+    }
+    // The orders' key for the ledger's: a proof of it is of no batch, whatever it says.
+    let mut other = heap.clone();
+    other[at + 1] = ORDERS_KEY as u64;
+    assert!(!ok(other));
+
+    for (what, c) in [("another batch", inside(one, 901, true)), ("another ledger", inside(name(&INST, &DEEP), 900, true)), ("a claim that is left", inside(one, 900, false))] {
+        let wrong = BelowLeg { span: proved(c, 13), ..by.clone() };
+        assert!(matches!(book.run(&INST, &keys, &batch, &[Shown::Below(&claim, &wrong)]), Err(StepError::Refused)), "{what}");
+    }
+}
+
+/// A ledger inside a ledger inside this one, over two batches: lamports go down both, and come up again to an account here and to Solana. The middle one's batch is closed over the proof of the lowest, and the first
+/// one's over that closing; two such are folded; and the fold states what the two batches did, with no claim, for whoever checks the one proof.
+#[test]
+fn ledgers_inside_ledgers_are_one_proof() {
+    let (book, keys, buyer) = (closing_book(), keys(), Signers::new([1; 32]));
+    let (sol, holder) = ([99, 1, 2, 3], account(&buyer.vk(), &ZERO));
+    let (one, two) = (name(&INST, &IN), name(&name(&INST, &IN), &DEEP));
+    let low = Ledger::genesis(vec![(BUYER, holder.clone())], &[]).unwrap();
+    let mid = Ledger::genesis(vec![(BUYER, holder.clone()), (DEEP, account(&code().vk(), &low.root()))], &[]).unwrap();
+    let top = Ledger::genesis(vec![(BUYER, holder), (IN, account(&code().vk(), &mid.root()))], &[]).unwrap();
+    let small = |b: Batch, seed: u8| b.prove_child("small", [seed; 32]).unwrap().0;
+    let closed = |what: &str, inst: &Root, batch: Batch, claim: Claim, settles: Settles, span: Child, seed: u8| {
+        let batch = batch.prove_child("open", [seed; 32]).unwrap().0;
+        let by = BelowLeg { settles, program: Code::program(), span };
+        let t = std::time::Instant::now();
+        let c = book.prove_child(inst, &keys, &batch, &[Shown::Below(&claim, &by)], [seed; 32]).unwrap();
+        println!("{what}: closed in {:.1?}, {} bytes", t.elapsed(), c.proof.proof.to_bytes().len());
+        assert!(c.claims.is_empty() && c.statement().outs[1..5] == ZERO);
+        c.holds().unwrap();
+        c
+    };
+
+    // Down: 5,000 come in, 900 of them go into the first ledger and 300 of those into the second.
+    let mut g = Batch::new(two, &low);
+    g.deposit_back(BUYER, 300, BUYER).unwrap();
+    let mut c = Batch::new(one, &mid);
+    c.deposit_back(BUYER, 900, BUYER).unwrap();
+    let (gc, gs) = settled(&mut c, DEEP, &g, vec![entry(BUYER, 300, &BUYER)], &buyer, 0, -300, 0);
+    let mut b = Batch::new(INST, &top);
+    b.deposit(BUYER, 5_000).unwrap();
+    let (cc, cs) = settled(&mut b, IN, &c, vec![entry(BUYER, 900, &BUYER)], &buyer, 0, -900, 0);
+    let ledgers = [b.ledger(), c.ledger(), g.ledger()].map(Clone::clone);
+    let inner = closed("the middle ledger", &one, c, gc, gs, small(g, 21), 22);
+    let first = closed("the first batch", &INST, b, cc, cs, inner, 23);
+
+    // Up: 100 of the lowest one's go through the middle to Solana, and 200 of the middle one's land here, less a fee of 5.
+    let leaves = |b: &mut Batch, n: u64, exits: Vec<Crossing>| {
+        let moves = Moves::lamports(-(exits.iter().map(|x| x.n as i64).sum::<i64>()));
+        let digest = b.leg_digest(&tx_of(&[5; 4], &exits, [BUYER].into_iter()), &BUYER, &ZERO, &moves).unwrap();
+        let leg = StepLeg { key: BUYER, commitment: ZERO, moves, auth: Auth::Signed(buyer.sign(n, &digest).unwrap()) };
+        b.transaction(&Transaction { salt: [5; 4], legs: vec![leg], exits, ..Transaction::default() }).unwrap();
+    };
+    let mut g = Batch::new(two, &ledgers[2]);
+    leaves(&mut g, 0, vec![Crossing::value(sol, 100)]);
+    let mut c = Batch::new(one, &ledgers[1]);
+    let (gc, gs) = settled(&mut c, DEEP, &g, vec![], &buyer, 1, 0, 0);
+    leaves(&mut c, 2, vec![landing(BUYER, 200)]);
+    let mut b = Batch::new(INST, &ledgers[0]);
+    let (cc, cs) = settled(&mut b, IN, &c, vec![], &buyer, 1, 195, 5);
+    assert_eq!(b.exits(), [Crossing::value(sol, 100)]);
+    let after = b.ledger().root();
+    let inner = closed("the middle ledger", &one, c, gc, gs, small(g, 24), 25);
+    let second = closed("the second batch", &INST, b, cc, cs, inner, 26);
+
+    let t = std::time::Instant::now();
+    let all = fold_book().prove_child(&INST, &keys, &[&first, &second], [27; 32]).unwrap();
+    println!("both batches: folded in {:.1?}", t.elapsed());
+    all.holds().unwrap();
+    let s = all.statement();
+    assert_eq!((s.pre_root, s.settled_root, s.outs[1..5].to_vec()), (top.root(), after, ZERO.to_vec()));
+    assert_eq!((all.deposits.len(), &all.exits[..]), (1, &[Crossing::value(sol, 100)][..]));
+    // A closing over the fold has nothing to show, and states the same.
+    assert_eq!(stated(&book.run(&INST, &keys, &all, &[]).unwrap().statement), stated(s));
+}
+
+/// A root over a fold of two batches that leave claims: its statement is the span's of the two, the machine that L1 runs takes the proof under the room's key, and refuses it with a word changed. A root of other
+/// keys makes no proof.
+#[test]
+fn a_root_is_checked_as_l1_checks() {
+    use super::super::l1::{Programs, tests::check_in};
+    let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
+    let keys = keys();
+    let root = ClosingBook::read_root(sem_vm, &keys).unwrap();
+    let first = swap(false);
+    // The batch of a swap, whose claim is left, and a tick after it.
+    let two = first.after.clone();
+    let mut t = Batch::new(INST, &two);
+    t.tick();
+    let second = t.prove_child("open", [32; 32]).unwrap().0;
+    let both = fold_book().prove_child(&INST, &keys, &[&first.batch, &second], [31; 32]).unwrap();
+    let left = vec![Shown::Left; both.claims.len()];
+    assert_eq!(both.claims.len(), 1);
+    let t = std::time::Instant::now();
+    let p = root.prove_l1(&INST, &keys, &both, &left, Opening1::EVERYDAY, [33; 32]).unwrap();
+    println!("proved in {:.1?}", t.elapsed());
+    let s = both.statement();
+    assert_eq!((&p.statement.args[..], p.statement.pre_root, p.statement.settled_root, &p.statement.outs), (&s.args[..4], s.pre_root, s.settled_root, &s.outs));
+    p.verify().unwrap();
+    let programs = Programs::read(&sem_vm.join("solana_squared_l1"), ROOT).unwrap();
+    let (key, words) = (p.key(&programs).unwrap(), p.words().unwrap());
+    println!("{} bytes for L1, a key of {} and a book of {}", 8 * words.len(), 8 * key.len(), 8 * programs.book.len());
+    println!("checked: {:?}", check_in(&key, &programs.book, &words, 1_300_000, None).unwrap());
+    for at in [words.len() / 5, words.len() / 2, words.len() - 9] {
+        let mut words = words.clone();
+        words[at] ^= 1;
+        assert!(check_in(&key, &programs.book, &words, 1_300_000, None).is_err(), "word {at}");
+    }
+    let others = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), [descriptor("open"), descriptor("small")]);
+    assert!(root.prove_l1(&INST, &others, &both, &left, Opening1::EVERYDAY, [33; 32]).is_err());
+    assert!(closing_book().prove_l1(&INST, &keys, &both, &left, Opening1::EVERYDAY, [33; 32]).is_err());
 }

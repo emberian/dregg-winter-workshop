@@ -1100,7 +1100,8 @@ fn escape_below(
             // The account's own name tells its run from the payer's others.
             let salt = dg(&name_along(&m.vault_address()?, &[way, &[at]].concat()))[0];
             // One secret makes other keys in each ledger, as in the network's own.
-            let keys = Holder::load(f, &dg(&name_along(&m.vault_address()?, way)))?.keys(a.as_vk().ok_or("not an account of a key")?)?;
+            let inst = way.iter().fold(m.step_chain()?, |of, k| panzk_zkvm::solana_squared::step::child::below(&of, &key_of(k))).instance();
+            let keys = Holder::load(f, &inst)?.keys(a.as_vk().ok_or("not an account of a key")?)?;
             (wind_out::ONE_TIME, None, Some(l1.record_onetime_escape_consent(salt, &key, &keys, recipient, way)?))
         }
     };

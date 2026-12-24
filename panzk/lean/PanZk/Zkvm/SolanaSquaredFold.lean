@@ -21,10 +21,10 @@ checks the fold is told the claims as whoever checks a batch is, and L1 settles 
 **The children's verifier** is the one of every shape (`TransparentMachine.machineBook`), once for all children: a child's part of
 the heap starts with the descriptor of its shape, whose name the verifier leaves before the child's statement (its *out record*).
 
-**The keys** are the names of the descriptors a fold takes children of, a list whose hash is a public word of the fold's
-statement. The first name is of proofs of this book, and a child under it must have the same keys in its statement; the others are
-of the step book's proofs, in each room. So the book names no shape and not itself, and a fold's keys are those of every fold below
-it. Whoever checks the root knows the list.
+**The keys** are the names of the descriptors that a tree of proofs is made of, one list whose hash is a public word of each proof in it that takes in others. The first name is of
+proofs of this book and the second of closings (`SolanaSquaredClosing`), and a child under either must have the same keys in its statement; the third is of proofs of orders, which are of no
+batch and no child here; the others are of the step book's proofs, in each room. So no book names a shape, itself or the other, and the keys of a proof are those of everything below it. Whoever checks
+the root knows the list.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Fold
@@ -110,8 +110,11 @@ def childM (base : W .u64) : SemM (W .u64) := do
   requireEqW out hd.2
   base +w out
 
-/-- The child with the out record at `p` is of the shape that key `j` names, of the `n` keys whose blocks start at `first`; and if
-that is the first, its keys are `keys`. The result is `p`, or for a fold `p` with the cells of the keys added, so that the
+/-- The number of the key that names the proofs of orders. A proof of it says nothing of a batch. -/
+def ordersKey : Nat := 2
+
+/-- The child with the out record at `p` is of the shape that key `j` names, of the `n` keys whose blocks start at `first`, and that is not the orders'; and if
+it is one of the first two, a fold's or a closing's, its keys are `keys`. The result is `p`, or for such a child `p` with the cells of the keys added, so that the
 outputs are at one place from it. -/
 def keyM (p j first n : W .u64) (keys : DW) : SemM (W .u64) := do
   requireLtW j n
@@ -120,14 +123,17 @@ def keyM (p j first n : W .u64) (keys : DW) : SemM (W .u64) := do
   let want ← readD c
   let name ← fourM (fun i => wordM p (0 + i)) 0
   sameD name want
-  let f ← isZeroW j
+  let two ← constW (BitVec.ofNat 64 ordersKey)
+  let o ← eqW j two
+  let batch ← ~w o
+  requireW batch
+  let f ← ltW j two
   let own ← fourM (fun i => wordM p (nameWords + i)) keysAt
   let a ← muxW f own.a keys.a
   let b ← muxW f own.b keys.b
   let c ← muxW f own.c keys.c
   let d ← muxW f own.d keys.d
   sameD ⟨a, b, c, d⟩ keys
-  let two ← constW 2#64
   let zero ← constW 0#64
   let s ← muxW f two zero
   p +w s
@@ -242,7 +248,7 @@ def kidsM (chain : Nat) (k : Common) : List Nat → Sofar → SemM Sofar
     let s' ← kidM chain k i s
     kidsM chain k rest s'
 
-/-- The words a fold carries: the root before, the instance and, if it is not `fixed`, the hash of the keys. -/
+/-- The words that a fold or a closing carries: the root before, the instance and, if it is not `fixed`, the hash of the keys. -/
 def carried (fixed : Option Dg) : Nat := if fixed.isSome then 8 else 12
 
 /-- The hash of the keys: a constant, or carried. -/
@@ -255,12 +261,12 @@ def keysM : Option Dg → SemM DW
     let d ← constW d.d
     pure ⟨a, b, c, d⟩
 
-/-- The entry of a fold of `n` children: carried are the root before, the instance and the hash of the keys unless it is `fixed`.
+/-- The entry of a fold of `n` children: carried are the root before, the instance and the hash of the keys.
 `chain` is the region of `chainProg`. The outputs are a state book's: a cell each, the last first. -/
-def foldProg (fixed : Option Dg) (n chain : Nat) : SemM (W .u64) := do
+def foldProg (n chain : Nat) : SemM (W .u64) := do
   let pre : DW := dwAt 2
   let inst : DW := dwAt 6
-  let keys ← keysM fixed
+  let keys : DW := dwAt 10
   let zero ← constW 0#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   let bound ← constW (BitVec.ofNat 64 actsBound)
@@ -293,12 +299,11 @@ def foldAbi (fixed : Option Dg) : StateAbi := ⟨carried fixed - 4, 13⟩
 def entryId : Nat := 9
 def chainId : Nat := 10
 
-/-- The fold of `n` children. With no `fixed` keys their hash is in its statement, so that it can be a child of itself. A *root* has
-them fixed, once the emitter knows the shapes: its statement is a span's, word for word, and is no child of a fold. -/
-def foldBook (fixed : Option Dg) (n : Nat) : SemBook :=
-  { name := if fixed.isSome then "solana_squared_root" else "solana_squared_fold", hashKind := .turboShake12, rootMode := .arenaHashPtr,
+/-- The fold of `n` children. The hash of its keys is in its statement, so that it can be a child of itself. -/
+def foldBook (n : Nat) : SemBook :=
+  { name := "solana_squared_fold", hashKind := .turboShake12, rootMode := .arenaHashPtr,
     srcs := TransparentMachine.machineBook.srcs ++
-      [SemM.regionC entryId "ssq_fold" 1 (carried fixed) (foldProg fixed n chainId), SemM.regionC chainId "ssq_fold_chain" 1 8 (chainProg chainId)] }
+      [SemM.regionC entryId "ssq_fold" 1 12 (foldProg n chainId), SemM.regionC chainId "ssq_fold_chain" 1 8 (chainProg chainId)] }
 
 /-! ## Emission -/
 
@@ -354,23 +359,15 @@ def writeBook (dir name : String) (book : SemBook) (abi : StateAbi) : IO Unit :=
   IO.FS.writeFile s!"{dir}/{name}.digest" (String.join (digest.map SemVmBookDigest.hexByte) ++ "\n")
   IO.println s!"{name}: {book.srcs.length} regions, {bytes.size} bytes"
 
-/-- Write the state book of a fold of `n` children. -/
-def write (dir name : String) (fixed : Option Dg) (n : Nat) : IO Unit := do
-  unless 0 < n && n * actsBound < 2 ^ 64 do throw (IO.userError s!"a fold of {n} children")
-  writeBook dir name (foldBook fixed n) (foldAbi fixed)
-
-/-- `ssq-fold-emit <dir> <n>`: `solana_squared_fold`. `ssq-fold-emit <dir> <n> <four words>`: `solana_squared_root`, whose keys hash to
-the words. -/
+/-- `ssq-fold-emit <dir> <n>`: the state book of a fold of `n` children, `solana_squared_fold`. -/
 def main (args : List String) : IO Unit := do
-  let bad {α : Type} : IO α := throw (IO.userError "usage: ssq-fold-emit <dir> <children> [<four words of the keys' hash>]")
-  let dir :: n :: keys := args | bad
-  let some n := n.toNat? | bad
-  match keys.mapM String.toNat? with
-  | some [] => write dir "solana_squared_fold" none n
-  | some [a, b, c, d] =>
-    write dir "solana_squared_root" (some ⟨BitVec.ofNat 64 a, BitVec.ofNat 64 b, BitVec.ofNat 64 c, BitVec.ofNat 64 d⟩) n
-  | _ => bad
+  match args with
+  | [dir, n] =>
+    let some n := n.toNat? | throw (IO.userError "usage: ssq-fold-emit <dir> <children>")
+    unless 0 < n && n * actsBound < 2 ^ 64 do throw (IO.userError s!"a fold of {n} children")
+    writeBook dir "solana_squared_fold" (foldBook n) (foldAbi none)
+  | _ => throw (IO.userError "usage: ssq-fold-emit <dir> <children>")
 
-#assert_std_axioms chainProg itemsM kidM kidsM foldProg foldBook shape write main
+#assert_std_axioms chainProg itemsM kidM kidsM foldProg foldBook shape main
 
 end PanZk.Zkvm.SolanaSquared.Fold

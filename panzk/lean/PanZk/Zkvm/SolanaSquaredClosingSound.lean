@@ -2,6 +2,8 @@
 import PanZk.Zkvm.SolanaSquaredClosing
 import PanZk.Zkvm.SolanaSquaredFoldSound
 import PanZk.Zkvm.SolanaSquaredBook.SignedOrders
+import PanZk.Zkvm.SolanaSquaredBook.ChildSettles
+import PanZk.Zkvm.SolanaSquaredBook.ClosedProgramWords
 
 /-!
 # What a batch closed with the proofs of its claims states
@@ -14,10 +16,11 @@ import PanZk.Zkvm.SolanaSquaredBook.SignedOrders
 * `ShownLeg`: the claim is a leg of an account whose key names the shapes of a program's proofs (`provenKey`); the one verifier returned on a part of the heap whose descriptor has one of
   those names (`Checked`; `checked_proof`: so the part holds the streams of a proof of that shape, or other words of its descriptor's name, which are given); and that proof's
   statement is of a run from the leg's commitment before to the one after, on the key's terms, that gained what the leg moves (`Gains`).
+* `Below`: the claim is the leg of the account of a ledger inside this one, and the one verifier returned on a proof under the same keys of what that ledger did, which leaves nothing to be claimed. What the lane
+  compares of the two is `LegFits`, what L1 compares when it is shown such a proof itself.
 * `closing_is_closed`: with the child's statement that of a run of the step book, the closing's is that of a step whose claims are shown but for those it leaves (`ClosedBy`).
 * `closing_settles`: who compares the outputs with a deposit list, an exit list and the claims it checked itself has a batch of the kernel, under any verifiers that take what the
-  proofs say. `closing_settles_alone`: with no claims left, under `provenBackend`, which takes one-time signatures, such proofs, and orders as a market filled them (`Ordered`), and
-  nothing else.
+  proofs say. What a tree of batches, folds and closings says, and that it settles alone when it leaves nothing, is in `SolanaSquaredClosingTree`.
 * `provenKey_is_not_one` (`SolanaSquaredClosingVenue`): nobody signs for an account whose key names programs.
 
 What is taken as given of a proof is what the soundness of its proof system gives (`Says`): that a checked part of the heap of the name `n` states what is so.
@@ -140,11 +143,11 @@ structure OrdersOf (S : Nat → Word) (inst acc mid : Dg) (count : Word) (tx mar
   asset : S (nameWords + (outsAt + 9)) = a
   slips : dgS S (nameWords + (outsAt + 10)) = slips
 
-/-- **Claims from the chain `acc` to `acc'` that two proofs show**: the legs of orders, by a proof of the orders' book, whose name is of the list that hashes to `signers`; and after them the leg
+/-- **Claims from the chain `acc` to `acc'` that two proofs show**: the legs of orders, by a proof of the orders' book, whose name is the third of the keys; and after them the leg
 of the market, by a proof that its key names, which has as many orders, of the same digest. -/
-def Traded (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (inst signers acc acc' : Dg) : Prop :=
+def Traded (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (inst keys acc acc' : Dg) : Prop :=
   ∃ (ns : List Dg) (name : Dg) (base : Word) (mid y tx key : Dg) (a count : Word) (slips : Dg) (S : Nat → Word),
-    chain H ns = signers ∧ ChainIn H Q Dg.zero ns ∧ name ∈ ns ∧ Checked CallOk mem base name ∧ OrdersOf (outOf mem base) inst acc mid count tx key a slips ∧
+    chain H ns = keys ∧ ChainIn H Q Dg.zero ns ∧ ns[ordersKey]? = some name ∧ Checked CallOk mem base name ∧ OrdersOf (outOf mem base) inst acc mid count tx key a slips ∧
     ShownLeg H Q CallOk mem inst y tx key a S ∧ S (nameWords + outsAt) = count ∧ dgS S (nameWords + (outsAt + 3)) = slips ∧ Q mid y ∧ acc' = H mid y
 
 /-- A record of a list of blocks is one of them. -/
@@ -160,21 +163,114 @@ theorem mem_blocksAt (mem : Heap) : ∀ (n j : Nat) (p : Word), j < n → recAt 
     rw [e]
     exact mem_blocksAt mem n j (p + 2#64) (by omega)
 
+/-- The record number `j` of a list of blocks. -/
+theorem blocksAt_get (mem : Heap) : ∀ (n j : Nat) (p : Word), j < n → (blocksAt mem p n)[j]? = some (recAt mem (p + BitVec.ofNat 64 (2 * j)))
+  | 0, _, _, h => absurd h (Nat.not_lt_zero _)
+  | n + 1, 0, p, _ => by
+    show some (recAt mem p) = some (recAt mem (p + 0#64))
+    rw [BitVec.add_zero]
+  | n + 1, j + 1, p, h => by
+    show (blocksAt mem (p + 2#64) n)[j]? = _
+    rw [blocksAt_get mem n j (p + 2#64) (by omega), BitVec.add_assoc, show 2 * (j + 1) = 2 + 2 * j by omega, BitVec.ofNat_add]
+
+theorem twice (j : Word) : j + j = BitVec.ofNat 64 (2 * j.toNat) := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
+
+/-! ## What the proof of a ledger inside this one shows -/
+
+/-- The words of the statement of a part of the heap from where a batch's outputs are, its key having the number `j`. -/
+def tailOf (mem : Heap) (base j : Word) : Nat → Word := heapStream mem (base + (mem (base + 4#64)).2 + if j.toNat < ordersKey then 2#64 else 0#64)
+
+/-- The part of the heap at `base` was checked, and is of a span of batches under the keys `l`, which hash to `keys`: its name is the one with the number `j`, not the orders'; and if it takes in proofs itself, its keys
+are the same. -/
+structure SpanChecked (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (keys : Dg) (l : List Dg) (base j : Word) : Prop where
+  names : chain H l = keys
+  asked : ChainIn H Q Dg.zero l
+  even : base.getLsbD 0 = false
+  low : base.toNat < 2 ^ 32
+  call : ∃ f f', CallOk ⟨0#64, 0#64, base, f, (mem (base + 4#64)).2, f', 0#64, []⟩
+  name : l[j.toNat]? = some (dgS (outOf mem base) 0)
+  batch : j ≠ BitVec.ofNat 64 ordersKey
+  same : j.toNat < ordersKey → dgS (outOf mem base) (nameWords + keysAt) = keys
+
+theorem SpanChecked.mono {C C' : SRec → Prop} (h : ∀ c, C c → C' c) {mem : Heap} {keys : Dg} {l : List Dg} {base j : Word} (k : SpanChecked H Q C mem keys l base j) :
+    SpanChecked H Q C' mem keys l base j :=
+  { k with call := let ⟨f, f', c⟩ := k.call; ⟨f, f', h _ c⟩ }
+
+/-- What that part states, with the entries `ds` and the exits `es` that were told of its digests. It counts under the keys. -/
+def saidAt (mem : Heap) (keys : Dg) (base j : Word) (ds es : List Crossing) : Said :=
+  ⟨keys, dgS (outOf mem base) (nameWords + instAt), dgS (outOf mem base) (nameWords + preAt), dgS (outOf mem base) (nameWords + settledAt), tailOf mem base j (nameWords + outsAt),
+    dgS (tailOf mem base j) (nameWords + (outsAt + 1)), ds, es⟩
+
+/-- The blocks of `ledgerKey` after its first. -/
+def ledgerBlocks (program keys : Dg) : List Dg := [program, keys] ++ List.replicate keyDepth provenTail
+
+/-- The key of a ledger's account by its code, which here is the hash of the keys. -/
+def ledgerVk (H : Comp) (program : Dg) (code : List Dg) : Dg := ledgerKey H program (code.headD Dg.zero)
+
+/-- **The claim `y` is the leg of a ledger inside this one, by a proof of what that ledger did.** The proof is under this one's own keys (`SpanChecked`), and leaves nothing to be claimed; the entries `ds` and the exits `es`
+are those that it states; and the leg `g` is the one that they make (`LegFits`), of the account whose key names the keys. The blocks that were hashed are given for what is owed (`ups_are_paid`). -/
+structure Below (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (inst keys y : Dg) (g : ChildLeg) (program : Dg) (ds es : List Crossing) (l : List Dg) (base j : Word) : Prop where
+  checked : SpanChecked H Q CallOk mem keys l base j
+  nothing : (saidAt mem keys base j ds es).claims = Dg.zero
+  entered : dgS (tailOf mem base j) (nameWords + (outsAt + 5)) = chain H (inBlocks ds) ∧ ChainIn H Q Dg.zero (inBlocks ds)
+  exited : dgS (tailOf mem base j) (nameWords + (outsAt + 9)) = chain H (outBlocks es) ∧ ChainIn H Q Dg.zero (outBlocks es)
+  code : g.code = [keys]
+  fits : LegFits H id inst g (saidAt mem keys base j ds es)
+  named : ChainIn H Q Dg.zero (childOf inst g.key)
+  key : ChainIn H Q ledgerHead (ledgerBlocks program keys)
+  ups : OwedIn H Q (es.filter fun x => !x.lands)
+  salt : Q (settleSalt H ds es g.number) (owed H (es.filter fun x => !x.lands))
+  tx : ChainIn H Q Dg.zero (H (settleSalt H ds es g.number) (owed H (es.filter fun x => !x.lands)) :: g.touched)
+  leg : y = chain H (g.blocks H (ledgerVk H program) inst (saidAt mem keys base j ds es))
+  asked : ChainIn H Q Dg.zero (g.blocks H (ledgerVk H program) inst (saidAt mem keys base j ds es))
+
+/-- A claim that one proof shows: a program's, or a ledger's. -/
+def ByOne (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (inst keys y : Dg) : Prop :=
+  ByProof H Q CallOk mem inst y ∨ ∃ g program ds es l base j, Below H Q CallOk mem inst keys y g program ds es l base j
+
+/-- What the lanes of entries establish, from the digest and the lamports they carry. -/
+def Entered (H : Comp) (Q : Asked) : RegionContract := fun mem _ _ cs ret => (cs.getD 4 0#64).toNat < lim →
+  ∃ l : List Crossing, (∀ x ∈ l, x.kind = kValue) ∧ ChainIn H Q (dgAt cs 0) (inBlocks l) ∧ recAt mem (mem ret).1 = chainFrom H (dgAt cs 0) (inBlocks l) ∧
+    ((mem ret).2.toNat : Int) = (cs.getD 4 0#64).toNat + total' l ∧ (mem ret).2.toNat < lim
+
+/-- What the lanes of exits establish: what is owed is of those that go on up, and the others are for the one account, if they may land. -/
+def Exited (H : Comp) (Q : Asked) : RegionContract := fun mem _ _ cs ret => (cs.getD 4 0#64).toNat < lim →
+  ∃ l : List Crossing, (∀ x ∈ l, x.kind = kValue) ∧ ChainIn H Q (dgAt cs 0) (outBlocks l) ∧ recAt mem (mem ret).1 = chainFrom H (dgAt cs 0) (outBlocks l) ∧
+    ((mem ret).2.toNat : Int) = (cs.getD 4 0#64).toNat + total' l ∧ (mem ret).2.toNat < lim ∧
+    dgAt cs 5 = owed H (l.filter fun x => !x.lands) ∧ OwedIn H Q (l.filter fun x => !x.lands) ∧
+    ∀ x ∈ l, x.lands = true → cs.getD 13 0#64 ≠ 0#64 ∧ x.to = dgAt cs 9
+
 /-! ## The contracts -/
 
 /-- The chain's lanes hash blocks; a lane of a claim walks the claims from there on; nothing is asked of another region. `D` is what is known of every call. -/
 def closingContracts (H : Comp) (Q : Asked) (book : SemBook) (D : Heap → SRec → Prop) : BookContracts book := fun k =>
   if k = chainId then Chained H Q
+  else if k = enteredId then Entered H Q
+  else if k = exitedId then Exited H Q
   else if k < chainId then fun _ _ _ _ _ => True
-  else fun mem _ _ cs ret => Walk H Q (ByProof H Q (D mem) mem (dgAt cs 12)) (Traded H Q (D mem) mem (dgAt cs 12) (dgAt cs 16)) (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (recAt mem ret)
+  else fun mem _ _ cs ret => Walk H Q (ByOne H Q (D mem) mem (dgAt cs 12) (dgAt cs 16)) (Traded H Q (D mem) mem (dgAt cs 12) (dgAt cs 16)) (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (recAt mem ret)
 
 theorem contracts_low {book : SemBook} {D : Heap → SRec → Prop} {k : Nat} (h : k < chainId) : closingContracts H Q book D k = fun _ _ _ _ _ => True := by
   unfold closingContracts
-  rw [ite_eq_right (by omega), ite_eq_left h]
+  have h' : k < 10 := h
+  rw [ite_eq_right (by omega), ite_eq_right (show k ≠ enteredId from fun e => by have : k = 11 := e; omega), ite_eq_right (show k ≠ exitedId from fun e => by have : k = 12 := e; omega), ite_eq_left h]
 
 theorem contracts_chain {book : SemBook} {D : Heap → SRec → Prop} : closingContracts H Q book D chainId = Chained H Q := by
   unfold closingContracts
   rw [ite_eq_left rfl]
+
+theorem contracts_entered {book : SemBook} {D : Heap → SRec → Prop} : closingContracts H Q book D enteredId = Entered H Q := rfl
+
+theorem contracts_exited {book : SemBook} {D : Heap → SRec → Prop} : closingContracts H Q book D exitedId = Exited H Q := rfl
+
+theorem contracts_lane {book : SemBook} {D : Heap → SRec → Prop} {k : Nat} (h : exitedId < k) : closingContracts H Q book D k = fun mem _ _ cs ret =>
+    Walk H Q (ByOne H Q (D mem) mem (dgAt cs 12) (dgAt cs 16)) (Traded H Q (D mem) mem (dgAt cs 12) (dgAt cs 16)) (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (recAt mem ret) := by
+  have h' : 12 < k := h
+  unfold closingContracts
+  rw [ite_eq_right (show k ≠ chainId from fun e => by have : k = 10 := e; omega), ite_eq_right (show k ≠ enteredId from fun e => by have : k = 11 := e; omega),
+    ite_eq_right (show k ≠ exitedId from fun e => by have : k = 12 := e; omega), ite_eq_right (show ¬ k < chainId from fun e => by have : k < 10 := e; omega)]
 
 /-- What is known of a call in a run of `book`: it derives, and it meets its region's contract. -/
 def Known (H : Comp) (Q : Asked) (book : SemBook) (sponge : SpongeRel) (mem : Heap) (c : SRec) : Prop :=
@@ -182,6 +278,18 @@ def Known (H : Comp) (Q : Asked) (book : SemBook) (sponge : SpongeRel) (mem : He
 
 theorem Known.chained {book : SemBook} {mem : Heap} (c : SRec) (h : Known H Q book sponge mem c) (hr : c.region = BitVec.ofNat 64 chainId) (hs : c.status = 0#64) :
     Chained H Q mem c.arg0 c.arg1 c.carry c.ret := by
+  have h := h.2 hs
+  rw [hr] at h
+  exact h
+
+theorem Known.entered {book : SemBook} {mem : Heap} (c : SRec) (h : Known H Q book sponge mem c) (hr : c.region = BitVec.ofNat 64 enteredId) (hs : c.status = 0#64) :
+    Entered H Q mem c.arg0 c.arg1 c.carry c.ret := by
+  have h := h.2 hs
+  rw [hr] at h
+  exact h
+
+theorem Known.exited {book : SemBook} {mem : Heap} (c : SRec) (h : Known H Q book sponge mem c) (hr : c.region = BitVec.ofNat 64 exitedId) (hs : c.status = 0#64) :
+    Exited H Q mem c.arg0 c.arg1 c.carry c.ret := by
   have h := h.2 hs
   rw [hr] at h
   exact h
@@ -226,14 +334,14 @@ section Lanes
 variable {book : SemBook} {mem : Heap} {V : Nat → Word} {g : W .mask}
 
 /-- What a lane of a claim establishes of the claims from it on, by the words it carries. -/
-def Rest_ (H : Comp) (Q : Asked) (book : SemBook) (sponge : SpongeRel) (mem : Heap) (inst signers target acc left out : Dg) : Prop :=
-  Walk H Q (ByProof H Q (BookSem book mem sponge) mem inst) (Traded H Q (BookSem book mem sponge) mem inst signers) target acc left out
+def Rest_ (H : Comp) (Q : Asked) (book : SemBook) (sponge : SpongeRel) (mem : Heap) (inst keys target acc left out : Dg) : Prop :=
+  Walk H Q (ByOne H Q (BookSem book mem sponge) mem inst keys) (Traded H Q (BookSem book mem sponge) mem inst keys) target acc left out
 
 /-- The call of the next claim's lane walks the rest. -/
-theorem nextM_bwp {n : Nat} {es : ESt} {p : W .u64} {acc target left inst signers : DW} (hp : p.id < n) (ha : acc.Lt n) (ht : target.Lt n) (hl : left.Lt n) (hi : inst.Lt n)
-    (hg : signers.Lt n) :
-    SemBWP mem sponge (Known H Q book sponge mem) V g true n es (nextM p acc target left inst signers) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧
-      Rest_ H Q book sponge mem (inst.v V) (signers.v V) (target.v V) (acc.v V) (left.v V) (recAt mem (V o.id))) := by
+theorem nextM_bwp {n : Nat} {es : ESt} {p : W .u64} {acc target left inst keys : DW} (hp : p.id < n) (ha : acc.Lt n) (ht : target.Lt n) (hl : left.Lt n) (hi : inst.Lt n)
+    (hg : keys.Lt n) :
+    SemBWP mem sponge (Known H Q book sponge mem) V g true n es (nextM p acc target left inst keys) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧
+      Rest_ H Q book sponge mem (inst.v V) (keys.v V) (target.v V) (acc.v V) (left.v V) (recAt mem (V o.id))) := by
   obtain ⟨_, _, _, _⟩ := ha
   obtain ⟨_, _, _, _⟩ := ht
   obtain ⟨_, _, _, _⟩ := hl
@@ -250,9 +358,9 @@ theorem nextM_bwp {n : Nat} {es : ESt} {p : W .u64} {acc target left inst signer
     rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
   intro o _ _ _ ⟨_, _, h5, _⟩
   have h5 := (h5 rfl).2 rfl
-  have gt : chainId < (V t.1.id).toNat := by rw [h2] at h3; exact h3
-  dsimp only [closingContracts] at h5
-  rw [ite_eq_right (by omega), ite_eq_right (by omega)] at h5
+  have gt : exitedId < (V t.1.id).toNat := by rw [h2] at h3; exact h3
+  dsimp only at h5
+  rw [contracts_lane gt] at h5
   exact ⟨by omega, by omega, h5⟩
 
 /-- What a lane of a claim has to give, by its carried wires. -/
@@ -277,7 +385,8 @@ theorem left_bwp (hs : IsComp H Q sponge) {es : ESt} :
 theorem namedM_bwp {n : Nat} {es : ESt} {names z : DW} {j first count : W .u64} (hz : z.Lt n) (hd : names.Lt n) (hj : j.id < n) (hf : first.id < n) (hc : count.id < n)
     (z0 : z.v V = Dg.zero) :
     SemBWP mem sponge (Known H Q book sponge mem) V g true n es (namedM names z j first count) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
-      ∃ l, chain H l = names.v V ∧ ChainIn H Q Dg.zero l ∧ o.v V ∈ l) := by
+      chain H (blocksAt mem (V first.id) (V count.id).toNat) = names.v V ∧ ChainIn H Q Dg.zero (blocksAt mem (V first.id) (V count.id).toNat) ∧
+      (blocksAt mem (V first.id) (V count.id).toNat)[(V j.id).toNat]? = some (o.v V)) := by
   obtain ⟨_, _, _, _⟩ := hz
   obtain ⟨_, _, _, _⟩ := hd
   unfold namedM
@@ -299,20 +408,17 @@ theorem namedM_bwp {n : Nat} {es : ESt} {names z : DW} {j first count : W .u64} 
   refine (readD_bwp (by wlt)).weaken ?_
   intro o _ _ _ ⟨_, ho, h9⟩
   obtain ⟨⟨c1, c2, _⟩, _⟩ := items_of_chained h3 (cur := z.v V) z0 rfl (d := names.v V) (by rw [← h6, h5, h4.1]; rfl) rfl
-  refine ⟨by omega, ho, _, c1, c2, ?_⟩
-  have two : V j.id + V j.id = BitVec.ofNat 64 (2 * (V j.id).toNat) := by
-    apply BitVec.eq_of_toNat_eq
-    rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-  have e : V c.id = V first.id + BitVec.ofNat 64 (2 * (V j.id).toNat) := by rw [h8, h7, two]
+  refine ⟨by omega, ho, c1, c2, ?_⟩
+  have e : V c.id = V first.id + BitVec.ofNat 64 (2 * (V j.id).toNat) := by rw [h8, h7, twice]
   rw [h9 rfl]
-  show recAt mem (V c.id) ∈ _
+  show _ = some (recAt mem (V c.id))
   rw [e]
-  exact mem_blocksAt mem _ _ _ h1
+  exact blocksAt_get mem _ _ _ h1
 
 /-- **A part of the heap that a lane takes in was checked**, and has one of the names. -/
 theorem takenM_bwp {n : Nat} {es : ESt} {p : W .u64} {names z : DW} (hp : p.id < n) (hd : names.Lt n) (hz : z.Lt n) (z0 : z.v V = Dg.zero) :
     SemBWP mem sponge (Known H Q book sponge mem) V g true n es (takenM p names z) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧
-      ∃ (l : List Dg) (base : Word) (name : Dg), chain H l = names.v V ∧ ChainIn H Q Dg.zero l ∧ name ∈ l ∧ Checked (BookSem book mem sponge) mem base name ∧
+      ∃ (l : List Dg) (base : Word) (name : Dg), chain H l = names.v V ∧ ChainIn H Q Dg.zero l ∧ l[(mem (V p.id)).2.toNat]? = some name ∧ Checked (BookSem book mem sponge) mem base name ∧
         heapStream mem (V o.id) = outOf mem base) := by
   unfold takenM
   bstep b h1
@@ -325,10 +431,11 @@ theorem takenM_bwp {n : Nat} {es : ESt} {p : W .u64} {names z : DW} (hp : p.id <
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, e1⟩
   have e1 := e1 rfl
-  obtain ⟨l, c1, c2, m⟩ := hw
+  obtain ⟨c1, c2, m⟩ := hw
+  rw [h1.2] at m
   have hS : heapStream mem (V o.id) = outOf mem (V b.1.id) := by rw [ho]; rfl
   rw [hS] at j1
-  refine .pure fun _ _ _ => ⟨by omega, by omega, l, V b.1.id, want.v V, c1, c2, m, ⟨ev, lt, ?_, j1.symm.trans e1⟩, hS⟩
+  refine .pure fun _ _ _ => ⟨by omega, by omega, _, V b.1.id, want.v V, c1, c2, m, ⟨ev, lt, ?_, j1.symm.trans e1⟩, hS⟩
   obtain ⟨f₁, f₂, c⟩ := call
   exact ⟨f₁, f₂, c.1⟩
 
@@ -410,7 +517,7 @@ theorem legM_bwp (hs : IsComp H Q sponge) {n : Nat} {es : ESt} {p : W .u64} {ins
   have hq : ChainIn H Q Dg.zero (legOf (tx.v V) (key.v V) (com.v V) (V x.1.id) (V x.2.id) (V w.1.id) (before.v V) (vk.v V) (inst.v V)
       (V u.1.id) (V u.2.id)) := hy.2
   rw [ek] at ey hq
-  exact .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt, by dlt, by wlt, by wlt⟩, com.v V, V x.1.id, V w.1.id, before.v V, V u.1.id, V u.2.id, l, terms.v V, base, name, ey, hq, hvk.2, c2, m, chk, hS,
+  exact .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt, by dlt, by wlt, by wlt⟩, com.v V, V x.1.id, V w.1.id, before.v V, V u.1.id, V u.2.id, l, terms.v V, base, name, ey, hq, hvk.2, c2, List.mem_of_getElem? m, chk, hS,
     ⟨j2.symm.trans e2, j3.symm.trans e3, j4.symm.trans e4, j5.symm.trans e5, j6.symm.trans e6⟩⟩
 
 /-- **The lane of a leg that a proof shows.** -/
@@ -425,7 +532,7 @@ theorem proved_bwp (hs : IsComp H Q sponge) {es : ESt} :
   refine (nextM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)).weaken ?_
   intro o _ _ _ ⟨_, _, w⟩
   rw [h3.1] at w
-  exact .show h3.2 ⟨_, _, _, _, h2⟩ w
+  exact .show h3.2 (.inl ⟨_, _, _, _, h2⟩) w
 
 set_option maxHeartbeats 2000000 in
 /-- **The lane of orders and the market that filled them.** -/
@@ -434,9 +541,15 @@ theorem traded_bwp (hs : IsComp H Q sponge) {es : ESt} :
   unfold tradedProg
   bstep p h1
   bstep zero h0
+  bstep which w1
+  bstep orders w2
+  bstep u0 w3
   have vz : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := dw0 h0
   refine SemBWP.step (takenM_bwp (by wlt) (by dlt) (by dlt) vz) ?_
   intro o _ _ _ ⟨_, _, ns, base, name, c1, c2, m, chk, hS⟩
+  have m : ns[ordersKey]? = some name := by
+    have e : (mem (V p.id)).2 = BitVec.ofNat 64 ordersKey := w1.2.symm.trans (w3.trans w2)
+    rw [e] at m; exact m
   refine SemBWP.step (fourM_bwp (by omega) nameWords preAt) ?_
   intro pre _ _ _ ⟨_, _, j1⟩
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
@@ -482,6 +595,485 @@ theorem traded_bwp (hs : IsComp H Q sponge) {es : ESt} :
   refine .stretch ⟨ns, name, base, mid.v V, l.y.v V, l.tx.v V, l.key.v V, V l.asset.id, V count.id, slips.v V, heapStream mem (V l.out.id), c1, c2, m, chk,
     ⟨j1.symm.trans e1, j3.symm, j2.symm.trans e2, j4.symm, j5.symm.trans e3.symm, j6.symm.trans e4.symm, j7.symm.trans e5.symm, j8.symm⟩, h3, j9.symm.trans e6, j10.symm.trans e7, h4.2, h4.1⟩ walk
 
+/-- A leg's amount, of two sums that are amounts. -/
+theorem toInt_sub {a b : Word} (ha : a.toNat < lim) (hb : b.toNat < lim) : (a - b).toInt = (a.toNat : Int) - b.toNat := by
+  have : lim = 2 ^ 62 := rfl
+  rw [BitVec.toInt_eq_toNat_cond, BitVec.toNat_sub]
+  split <;> omega
+
+theorem toNat_add_small {a b : Word} (ha : a.toNat < lim) (hb : b.toNat < lim) : (a + b).toNat = a.toNat + b.toNat := by
+  have : lim = 2 ^ 62 := rfl
+  rw [BitVec.toNat_add]; omega
+
+theorem total_cons (x : Crossing) (l : List Crossing) : total' (x :: l) = x.n.toNat + total' l := rfl
+
+/-- **The lanes of entries.** -/
+theorem entered_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word} {es : ESt} (hv : ∀ i < 5, V (2 + i) = cs.getD i 0#64) :
+    SemBWP mem sponge (Known H Q book sponge mem) V ⟨7⟩ true 8 es enteredProg (fun o _ _ => Entered H Q mem a0 a1 cs (V o.id)) := by
+  have hd : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hv 0 (by decide)) (hv 1 (by decide)) (hv 2 (by decide)) (hv 3 (by decide))
+  have hc : V 6 = cs.getD 4 0#64 := hv 4 (by decide)
+  clear hv
+  unfold Entered
+  rw [← hd, ← hc]
+  unfold enteredProg
+  bstep p h1
+  refine (SemBWP.of_semWP (wp_arg1W _ (by wlt))).step ?_
+  intro n _ _ _ ⟨_, _, _, _, h2⟩
+  refine (SemBWP.of_semWP (wp_carryInW _ _ (by wlt))).step ?_
+  intro s _ _ _ ⟨_, _, _, _, h3⟩
+  have h3 : V s.id = V 6 := by assumption
+  bstep zero h4
+  bstep one h5
+  bstep self h6
+  bstep more h7
+  refine bwp_withGuard_bind (by wlt) fun g₁ _ _ _ _ => ?_
+  bfrag readD_bwp (by wlt) with to i1
+  rename_i lto
+  bstep p₁ i2
+  bfrag readD_bwp (by wlt) with data i3
+  rename_i ldata
+  bstep p₂ i4
+  refine SemBWP.step (readD_bwp (by wlt)) ?_
+  intro x _ _ _ ⟨_, ⟨_, _, _, _⟩, i5⟩
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, i6⟩
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, i7⟩
+  refine SemBWP.step (chainM_bwp hs _ (by dlt) (by dall)) ?_
+  intro e _ _ _ ⟨_, ⟨_, _, _, _⟩, i8⟩
+  bstep s' i9
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, i10⟩
+  bstep p' i11
+  bstep n' i12
+  refine (bwp_callNextW (by wlt) (by wlt) (by wlt) ?_).weaken ?_
+  · intro w hw
+    simp only [DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hw
+    rcases hw with rfl | rfl | rfl | rfl | rfl <;> omega
+  intro next _ _ _ ⟨_, _, i13, _⟩
+  bstep last h8
+  refine bwp_withGuard_bind (by wlt) fun g₂ _ _ _ _ => ?_
+  bfrag allocD_bwp (by dlt) with q j1
+  refine (bwp_consAllocW (by wlt) (by wlt)).weaken ?_
+  intro c _ _ _ ⟨_, _, j2, _⟩
+  refine (SemBWP.of_semWP (wp_muxW (by wlt) (by wlt) (by wlt))).weaken ?_
+  intro o _ _ _ ⟨_, _, _, h9⟩ small
+  rw [h7, maskOf_getLsbD_zero] at h9
+  rw [h9]
+  by_cases z : V n.id = 0#64
+  · have on : (V last.id).getLsbD 0 = true := by rw [h8, h7, maskOf_not_eq, maskOf_getLsbD_zero]; simp [z]
+    have t : (true && (V last.id).getLsbD 0) = true := by rw [on]; rfl
+    have c' := j2 t
+    simp only [z, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ite_false]
+    refine ⟨[], fun _ m => absurd m List.not_mem_nil, trivial, by rw [c']; exact j1 t, ?_, ?_⟩
+    · rw [c']; show ((V s.id).toNat : Int) = _; rw [h3]; exact (Int.add_zero _).symm
+    · rw [c']; show (V s.id).toNat < _; rw [h3]; exact small
+  · have on : (V more.id).getLsbD 0 = true := by rw [h7, maskOf_getLsbD_zero]; simp [z]
+    have t : (true && (V more.id).getLsbD 0) = true := by rw [on]; rfl
+    simp only [ne_eq, z, not_false_eq_true, decide_true, ite_true]
+    have rest := (i13 t).entered _ h6 rfl
+    have x6 := i6 t
+    obtain ⟨x8, y8⟩ := i8 t
+    have xs : (V s'.id).toNat = (V 6).toNat + (V x.b.id).toNat := by rw [i9, h3]; exact toNat_add_small small (i7 t)
+    obtain ⟨l, kinds, qs, out, sum, few⟩ := rest (i10 t)
+    let X : Crossing := ⟨to.v V, V x.b.id, kValue, data.v V⟩
+    have bl : [to.v V, data.v V, x.v V] = X.blocks 1#64 := by
+      rw [x6]; show [_, _, (⟨V one.id, V x.b.id, V zero.id, V zero.id⟩ : Dg)] = _; rw [h4, h5]; rfl
+    simp only [List.map_cons, List.map_nil, bl] at x8 y8
+    have cons : inBlocks (X :: l) = X.blocks 1#64 ++ inBlocks l := rfl
+    change ChainIn H Q (e.v V) (inBlocks l) at qs
+    change _ = chainFrom H (e.v V) (inBlocks l) at out
+    change _ = ((V s'.id).toNat : Int) + total' l at sum
+    rw [x8] at qs out
+    refine ⟨X :: l, List.forall_mem_cons.2 ⟨rfl, kinds⟩, by rw [cons]; exact ChainIn.append.2 ⟨y8, qs⟩, by rw [cons, chainFrom_append]; exact out, ?_, few⟩
+    rw [sum, xs, total_cons]; show _ = _ + (((V x.b.id).toNat : Int) + _); omega
+
+set_option maxHeartbeats 1000000 in
+/-- **The lanes of exits.** -/
+theorem exited_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word} {es : ESt} (hv : ∀ i < 14, V (2 + i) = cs.getD i 0#64) :
+    SemBWP mem sponge (Known H Q book sponge mem) V ⟨16⟩ true 17 es exitedProg (fun o _ _ => Exited H Q mem a0 a1 cs (V o.id)) := by
+  have hd : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hv 0 (by decide)) (hv 1 (by decide)) (hv 2 (by decide)) (hv 3 (by decide))
+  have hu : DW.v V (dwAt 7) = dgAt cs 5 := Dg.ext (hv 5 (by decide)) (hv 6 (by decide)) (hv 7 (by decide)) (hv 8 (by decide))
+  have hh : DW.v V (dwAt 11) = dgAt cs 9 := Dg.ext (hv 9 (by decide)) (hv 10 (by decide)) (hv 11 (by decide)) (hv 12 (by decide))
+  have hc : V 6 = cs.getD 4 0#64 := hv 4 (by decide)
+  have hm : V 15 = cs.getD 13 0#64 := hv 13 (by decide)
+  clear hv
+  unfold Exited
+  rw [← hd, ← hc, ← hu, ← hh, ← hm]
+  unfold exitedProg
+  bstep p h1
+  refine (SemBWP.of_semWP (wp_arg1W _ (by wlt))).step ?_
+  intro n _ _ _ ⟨_, _, _, _, h2⟩
+  refine (SemBWP.of_semWP (wp_carryInW _ _ (by wlt))).step ?_
+  intro s _ _ _ ⟨_, _, _, _, h3⟩
+  have h3 : V s.id = V 6 := by assumption
+  refine (SemBWP.of_semWP (wp_carryInW _ _ (by wlt))).step ?_
+  intro may _ _ _ ⟨_, _, _, _, h3'⟩
+  have h3' : V may.id = V 15 := by assumption
+  bstep zero h4
+  bstep one h5
+  bstep two h5'
+  bstep eight h5''
+  bstep landing_ h5'''
+  bstep self h6
+  bstep more h7
+  refine bwp_withGuard_bind (by wlt) fun g₁ _ _ _ _ => ?_
+  bfrag readD_bwp (by wlt) with to i1
+  rename_i lto
+  bstep p₁ i2
+  bfrag readD_bwp (by wlt) with data i3
+  rename_i ldata
+  bstep p₂ i4
+  refine SemBWP.step (readD_bwp (by wlt)) ?_
+  intro x _ _ _ ⟨_, ⟨_, _, _, _⟩, i5⟩
+  bstep p₃ i4'
+  bfrag readD_bwp (by wlt) with rest i5'
+  rename_i lrest
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, i6⟩
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, i7⟩
+  refine SemBWP.step (eqD_bwp (by dlt) (by dlt)) ?_
+  intro lands _ _ _ ⟨_, _, k1⟩
+  refine SemBWP.step (eqD_bwp (by dlt) (by dlt)) ?_
+  intro there _ _ _ ⟨_, _, k2⟩
+  bstep m k3
+  bstep good k4
+  bstep goes k5
+  bstep ok k6
+  refine (SemBWP.of_semWP (wp_requireW (by wlt))).step ?_
+  intro _ _ _ _ ⟨_, _, k7⟩
+  refine SemBWP.step (hashD_bwp hs (by dlt) (by dlt)) ?_
+  intro w₁ _ _ _ ⟨_, _, k8⟩
+  refine SemBWP.step (hashD_bwp hs (by dlt) (by dlt)) ?_
+  intro w₂ _ _ _ ⟨_, _, k9⟩
+  refine SemBWP.step (hashD_bwp hs (by dlt) (by dlt)) ?_
+  intro w₃ _ _ _ ⟨_, _, k10⟩
+  refine SemBWP.step (muxD_bwp (by wlt) (by dlt) (by dlt)) ?_
+  intro was _ _ _ ⟨_, _, k11⟩
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, k12⟩
+  refine SemBWP.step (muxD_bwp (by wlt) (by dlt) (by dlt)) ?_
+  intro nx _ _ _ ⟨_, ⟨_, _, _, _⟩, k13⟩
+  refine SemBWP.step (chainM_bwp hs _ (by dlt) (by dall)) ?_
+  intro e _ _ _ ⟨_, ⟨_, _, _, _⟩, i8⟩
+  bstep s' i9
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, i10⟩
+  bstep p' i11
+  bstep n' i12
+  refine (bwp_callNextW (by wlt) (by wlt) (by wlt) ?_).weaken ?_
+  · intro w hw
+    simp only [DW.wires, dwAt, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hw
+    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> omega
+  intro next _ _ _ ⟨_, _, i13, _⟩
+  bstep last h8
+  refine bwp_withGuard_bind (by wlt) fun g₂ _ _ _ _ => ?_
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, j0⟩
+  bfrag allocD_bwp (by dlt) with q j1
+  refine (bwp_consAllocW (by wlt) (by wlt)).weaken ?_
+  intro c _ _ _ ⟨_, _, j2, _⟩
+  refine (SemBWP.of_semWP (wp_muxW (by wlt) (by wlt) (by wlt))).weaken ?_
+  intro o _ _ _ ⟨_, _, _, h9⟩ small
+  rw [h7, maskOf_getLsbD_zero] at h9
+  rw [h9]
+  by_cases z : V n.id = 0#64
+  · have on : (V last.id).getLsbD 0 = true := by rw [h8, h7, maskOf_not_eq, maskOf_getLsbD_zero]; simp [z]
+    have t : (true && (V last.id).getLsbD 0) = true := by rw [on]; rfl
+    have c' := j2 t
+    simp only [z, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ite_false]
+    refine ⟨[], fun _ m => absurd m List.not_mem_nil, trivial, by rw [c']; exact j1 t, ?_, ?_, (j0 t).trans (dw0 h4), trivial, fun _ m => absurd m List.not_mem_nil⟩
+    · rw [c']; show ((V s.id).toNat : Int) = _; rw [h3]; exact (Int.add_zero _).symm
+    · rw [c']; show (V s.id).toNat < _; rw [h3]; exact small
+  · have on : (V more.id).getLsbD 0 = true := by rw [h7, maskOf_getLsbD_zero]; simp [z]
+    have t : (true && (V more.id).getLsbD 0) = true := by rw [on]; rfl
+    simp only [ne_eq, z, not_false_eq_true, decide_true, ite_true]
+    have more_ := (i13 t).exited _ h6 rfl
+    have x6 := i6 t
+    obtain ⟨x8, y8⟩ := i8 t
+    obtain ⟨u1, v1⟩ := k8 t
+    obtain ⟨u2, v2⟩ := k9 t
+    obtain ⟨u3, v3⟩ := k10 t
+    have x12 := k12 t
+    have xs : (V s'.id).toNat = (V 6).toNat + (V x.b.id).toNat := by rw [i9, h3]; exact toNat_add_small small (i7 t)
+    obtain ⟨l, kinds, qs, out, sum, few, ow, oin, home⟩ := more_ (i10 t)
+    let X : Crossing := ⟨to.v V, V x.b.id, kValue, data.v V⟩
+    have bl : [to.v V, data.v V, x.v V] = X.blocks 2#64 := by
+      rw [x6]; show [_, _, (⟨V two.id, V x.b.id, V zero.id, V zero.id⟩ : Dg)] = _; rw [h4, h5']; rfl
+    simp only [List.map_cons, List.map_nil, bl] at x8 y8
+    have cons : outBlocks (X :: l) = X.blocks 2#64 ++ outBlocks l := rfl
+    change ChainIn H Q (e.v V) (outBlocks l) at qs
+    change _ = chainFrom H (e.v V) (outBlocks l) at out
+    change _ = ((V s'.id).toNat : Int) + total' l at sum
+    change nx.v V = _ at ow
+    change ∀ x ∈ l, x.lands = true → V may.id ≠ 0#64 ∧ x.to = DW.v V (dwAt 11) at home
+    rw [h3'] at home
+    rw [x8] at qs out
+    have land : DW.v V ⟨landing_, zero, zero, zero⟩ = Book.landing := by simp only [DW.v, h4, h5''']; rfl
+    rw [land] at k1
+    have lx : (V lands.id).getLsbD 0 = X.lands := k1
+    have eightv : DW.v V ⟨eight, x.b, zero, zero⟩ = ⟨8#64, X.n, X.kind, 0#64⟩ := by simp only [DW.v, h4, h5'']; rfl
+    rw [eightv] at u1 v1
+    rw [lx] at k11 k13
+    refine ⟨X :: l, List.forall_mem_cons.2 ⟨rfl, kinds⟩, by rw [cons]; exact ChainIn.append.2 ⟨y8, qs⟩, by rw [cons, chainFrom_append]; exact out, ?_, few, ?_⟩
+    · rw [sum, xs, total_cons]; show _ = _ + (((V x.b.id).toNat : Int) + _); omega
+    by_cases hl : X.lands = true
+    · rw [hl] at k13
+      have k13 : nx.v V = DW.v V (dwAt 7) := k13
+      have none_ : (X :: l).filter (fun x => !x.lands) = l.filter fun x => !x.lands := by rw [List.filter_cons]; simp [hl]
+      rw [none_]
+      refine ⟨k13.symm.trans ow, oin, List.forall_mem_cons.2 ⟨fun _ => ?_, home⟩⟩
+      have k7 := k7 t
+      rw [k6, k5, BitVec.getLsbD_or, BitVec.getLsbD_not, lx, hl, k4, BitVec.getLsbD_and, k2, k3, maskOf_getLsbD_zero, h3'] at k7
+      simp only [Nat.zero_lt_succ, decide_true, Bool.not_true, Bool.and_false, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq] at k7
+      exact ⟨k7.2, k7.1⟩
+    · have hl' : X.lands = false := by simpa using hl
+      rw [hl'] at k11 k13
+      have k11 : was.v V = w₃.v V := k11
+      have k13 : nx.v V = rest.v V := k13
+      have some_ : (X :: l).filter (fun x => !x.lands) = X :: l.filter fun x => !x.lands := by rw [List.filter_cons]; simp [hl']
+      rw [some_]
+      rw [u1] at u2 v2
+      rw [u2] at u3 v3
+      rw [← k13, ow] at u3 v1 v2 v3
+      exact ⟨x12.symm.trans (k11.trans u3), ⟨v1, v2, v3, oin⟩, List.forall_mem_cons.2 ⟨fun h => absurd h hl, home⟩⟩
+
+/-- **The proof of a span**: a part of the heap was checked that is one, and its statement is the result. -/
+theorem spanM_bwp {n : Nat} {es : ESt} {p : W .u64} {keys z : DW} (hp : p.id < n) (hk : keys.Lt n) (hz : z.Lt n) (z0 : z.v V = Dg.zero) :
+    SemBWP mem sponge (Known H Q book sponge mem) V g true n es (spanM p keys z) (fun o n' _ => n ≤ n' ∧
+      (o.pre.Lt n' ∧ o.post.Lt n' ∧ o.inst.Lt n' ∧ o.acts.id < n' ∧ o.claims.Lt n' ∧ o.deposits.Lt n' ∧ o.exits.Lt n') ∧
+      ∃ l base j, SpanChecked H Q (BookSem book mem sponge) mem (keys.v V) l base j ∧ StatedAt V (outOf mem base) (tailOf mem base j) o) := by
+  unfold spanM
+  bstep b h1
+  bstep q h2
+  bstep l h3
+  bfrag namedM_bwp (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) z0 with want hw
+  refine SemBWP.step (childM_bwp (by wlt)) ?_
+  intro o _ _ _ ⟨_, _, ev, lt, call, ho⟩
+  refine SemBWP.step (keyM_bwp (by omega) (by wlt) (by wlt) (by wlt) (by dlt)) ?_
+  intro q' _ _ _ ⟨_, _, num, nam, bat, own, hq⟩
+  refine (statementM_bwp (by omega) (by omega)).weaken ?_
+  intro st _ _ _ ⟨_, lts, sat⟩
+  obtain ⟨c1, c2, _⟩ := hw
+  have hS : heapStream mem (V o.id) = outOf mem (V b.1.id) := by rw [ho]; rfl
+  have hT : heapStream mem (V q'.id) = tailOf mem (V b.1.id) (V b.2.id) := by rw [hq, ho]; rfl
+  rw [hS] at nam own sat
+  rw [hT] at sat
+  refine ⟨by omega, lts, _, V b.1.id, V b.2.id, ⟨c1, c2, ev, lt, ?_, ?_, bat, own⟩, sat⟩
+  · obtain ⟨f₁, f₂, c⟩ := call
+    exact ⟨f₁, f₂, c.1⟩
+  · rw [nam, twice]
+    exact blocksAt_get mem _ _ _ num
+
+theorem two_of {mem : Heap} {p n : Word} (h : n = 2#64) : blocksAt mem p n.toNat = [recAt mem p, recAt mem (p + 2#64)] := by subst h; rfl
+
+theorem place_two {p i j : Word} (h : i.toNat < (2#64 : Word).toNat) (e : j = p + (i + i)) : (i = 0#64 ∧ j = p) ∨ (i = 1#64 ∧ j = p + 2#64) := by
+  have : i.toNat = 0 ∨ i.toNat = 1 := by have : (2#64 : Word).toNat = 2 := rfl; omega
+  rcases this with h | h
+  · obtain rfl : i = 0#64 := BitVec.eq_of_toNat_eq h
+    exact .inl ⟨rfl, e.trans (BitVec.add_zero p)⟩
+  · obtain rfl : i = 1#64 := BitVec.eq_of_toNat_eq h
+    exact .inr ⟨rfl, e⟩
+
+set_option maxHeartbeats 4000000 in
+/-- **The lane of a ledger inside this one.** -/
+theorem below_bwp (hs : IsComp H Q sponge) {es : ESt} :
+    SemBWP mem sponge (Known H Q book sponge mem) V ⟨22⟩ true 23 es belowProg (fun o _ _ => Lane_ H Q book sponge mem V (V o.id)) := by
+  unfold belowProg
+  bstep p h1
+  bstep zero h0
+  bstep one h2
+  bstep two h3
+  have vz : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := dw0 h0
+  refine SemBWP.step (spanM_bwp (by wlt) (by dlt) (by dlt) vz) ?_
+  intro st _ _ _ ⟨_, ⟨l1, l2, l3, l4, l5, l6, l7⟩, l, base, j, chk, sat⟩
+  bstep p₁ a1
+  bfrag readD_bwp (by wlt) with program a2
+  rename_i lprogram
+  bstep p₂ a3
+  bfrag readD_bwp (by wlt) with key a4
+  rename_i lkey
+  bstep p₃ a5
+  bstep u a6
+  bstep p₄ a7
+  bstep w a8
+  bstep p₅ a9
+  bstep t a10
+  bstep p₆ a11
+  bstep h a12
+  bstep p₇ a13
+  bstep ds a14
+  bstep p₈ a15
+  bstep xs a16
+  bstep p₉ a17
+  bfrag readD_bwp (by wlt) with up a18
+  rename_i lup
+  bstep c13 b1
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with name b2
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, b3⟩
+  have b3 := b3 rfl
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, b4⟩
+  have b4 := b4 rfl
+  bstep u1 c1
+  bstep i₂ c2
+  bstep a c3
+  bfrag readD_bwp (by wlt) with own c4
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, c5⟩
+  have c5 := c5 rfl
+  bstep u2 c6
+  bstep h₂ c7
+  bstep b c8
+  refine SemBWP.step (readD_bwp (by wlt)) ?_
+  intro home _ _ _ ⟨_, lhome, c9⟩
+  have c9 := c9 rfl
+  refine SemBWP.step (eqD_bwp (by dlt) (by dlt)) ?_
+  intro same _ _ _ ⟨_, _, c10⟩
+  bstep other c11
+  bstep pair c12
+  bstep may₀ c13'
+  bstep may c14
+  bstep k₁ d1
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) ?_).step ?_
+  · intro x hx
+    simp only [DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl <;> omega
+  intro r₁ _ _ _ ⟨_, _, d2, _⟩
+  have d2 := (d2 rfl).entered _ d1 rfl
+  bstep e₁ d3
+  bfrag readD_bwp (by wlt) with d₁ d4
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, d5⟩
+  have d5 := d5 rfl
+  bstep k₂ f1
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) ?_).step ?_
+  · obtain ⟨_, _, _, _⟩ := lup
+    obtain ⟨_, _, _, _⟩ := lhome
+    intro x hx
+    simp only [DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
+  intro r₂ _ _ _ ⟨_, _, f2, _⟩
+  have f2 := (f2 rfl).exited _ f1 rfl
+  bstep e₂ f3
+  bfrag readD_bwp (by wlt) with d₂ f4
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, f5⟩
+  have f5 := f5 rfl
+  bstep gain f6
+  bstep c16 g1
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with salt g2
+  bfrag hashD_bwp hs (by dlt) (by dlt) with head g3
+  refine SemBWP.step (hashD_bwp hs (by dlt) (by dlt)) ?_
+  intro start _ _ _ ⟨_, lstart, g4⟩
+  have g4 := g4 rfl
+  bstep k₃ g5
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) ?_).step ?_
+  · obtain ⟨_, _, _, _⟩ := lstart
+    intro x hx
+    simp only [DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
+  intro r₃ _ _ _ ⟨_, _, g6, _⟩
+  have g6 := (g6 rfl).chained _ g5 rfl
+  bstep e₃ g7
+  bfrag readD_bwp (by wlt) with tx g8
+  bstep c20 g9
+  bstep c19 g10
+  refine SemBWP.step (chainM_bwp hs _ (by dlt) (List.forall_mem_append.2 ⟨by dall, fun y hy => by
+    rw [List.eq_of_mem_replicate hy]; exact ⟨by wlt, by wlt, by wlt, by wlt⟩⟩)) ?_
+  intro vk _ _ _ ⟨_, _, g11⟩
+  have g11 := g11 rfl
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with y g12
+  bfrag hashD_bwp hs (by dlt) (by dlt) with acc g13
+  bstep q g14
+  refine (nextM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)).weaken ?_
+  intro o _ _ _ ⟨_, _, walk⟩
+  rw [g13.1] at walk
+  refine .show g13.2 (.inr ?_) walk
+  -- What was taken in and paid.
+  have zw : ∀ c : List (W .u64), dgAt (([zero, zero, zero, zero] ++ c).map fun x => V x.id) 0 = Dg.zero := fun c => vz
+  have small : (0#64 : Word).toNat < lim := by decide
+  obtain ⟨din, kd, qd, od, sd, fd⟩ := d2 (by show (V zero.id).toNat < lim; rw [h0]; exact small)
+  obtain ⟨xout, kx, qx, ox, sx, fx, ow, oin, lands⟩ := f2 (by show (V zero.id).toNat < lim; rw [h0]; exact small)
+  change ChainIn H Q (DW.v V ⟨zero, zero, zero, zero⟩) _ at qd qx
+  change _ = chainFrom H (DW.v V ⟨zero, zero, zero, zero⟩) _ at od ox
+  change _ = ((V zero.id).toNat : Int) + _ at sd sx
+  change up.v V = _ at ow
+  change ∀ x ∈ xout, x.lands = true → V may.id ≠ 0#64 ∧ x.to = home.v V at lands
+  rw [vz] at qd qx od ox
+  have zi : ((V zero.id).toNat : Int) = 0 := by rw [h0]; rfl
+  rw [zi, Int.zero_add] at sd sx
+  have dep : st.deposits.v V = chain H (inBlocks din) := by rw [← d5, d4, d3.1]; exact od
+  have exi : st.exits.v V = chain H (outBlocks xout) := by rw [← f5, f4, f3.1]; exact ox
+  -- The transaction.
+  simp only [List.map_cons, List.map_nil, vz, dwv, h0, h2, b1, g1] at b2 g2 g12
+  have c13v : DW.v V ⟨c13, zero, zero, zero⟩ = ⟨13#64, 0#64, 0#64, 0#64⟩ := by simp only [DW.v, b1, h0]
+  have esalt : salt.v V = settleSalt H din xout (V u.1.id) := by rw [g2.1, dep, exi]; rfl
+  rw [esalt, ow] at g3
+  rw [g3.1, vz] at g4
+  let touched : List Dg := blocksAt mem (V t.1.id) (V t.2.id).toNat
+  obtain ⟨t1, _, t3, _⟩ := g6
+  change _ = chainFrom H (start.v V) touched at t1
+  change ChainIn H Q (start.v V) touched at t3
+  have etx : tx.v V = chainFrom H (start.v V) touched := by rw [g8, g7.1]; exact t1
+  let g' : ChildLeg := ⟨key.v V, [DW.v V (dwAt 18)], V u.1.id, touched, V u.2.id, V w.1.id, V gain.id⟩
+  let S := saidAt mem (DW.v V (dwAt 18)) base j din xout
+  have etx' : tx.v V = g'.tx H S := by rw [etx, g4.1]; rfl
+  -- The account's key.
+  have headv : DW.v V ⟨c20, zero, zero, zero⟩ = ledgerHead := by simp only [DW.v, g9, h0]; rfl
+  have tailv : DW.v V ⟨c19, zero, zero, zero⟩ = provenTail := by simp only [DW.v, g10, h0]; rfl
+  rw [List.map_append, List.map_replicate, tailv, headv] at g11
+  simp only [List.map_cons, List.map_nil] at g11
+  have evk : vk.v V = ledgerVk H (program.v V) g'.code := g11.1
+  rw [etx', evk, sat.post, sat.pre] at g12
+  have own' : recAt mem (V a.id) = key.v V := c4.symm.trans c5
+  have ha : V a.id = V t.1.id + (V w.2.id + V w.2.id) := by rw [c3, c2]
+  have hb : V b.id = V t.1.id + (V h.1.id + V h.1.id) := by rw [c8, c7]
+  have mine : key.v V ∈ touched := by
+    refine List.mem_of_getElem? (i := (V w.2.id).toNat) ?_
+    show (blocksAt mem _ _)[_]? = _
+    rw [blocksAt_get mem _ _ _ c1, ← twice, ← ha, own']
+  have gn : (V gain.id).toInt = total' din - total' xout := by
+    have e1 : V e₁.2.id = (mem (V r₁.id)).2 := d3.2
+    have e2 : V e₂.2.id = (mem (V r₂.id)).2 := f3.2
+    rw [f6, e1, e2, toInt_sub fd fx, sd, sx]
+  refine ⟨g', program.v V, din, xout, l, base, j, chk, ?_, ⟨?_, qd⟩, ⟨?_, qx⟩, rfl, ⟨List.mem_singleton.2 rfl, ?_, ?_, gn, mine, ?_⟩, ?_, g11.2, oin, g3.2, ⟨g4.2, ?_⟩, g12.1, g12.2⟩
+  · exact sat.claims.symm.trans (b4.trans vz)
+  · exact sat.deposits.symm.trans dep
+  · exact sat.exits.symm.trans exi
+  · exact sat.inst.symm.trans (b3.trans b2.1)
+  · intro x m
+    rcases List.mem_append.1 m with m | m
+    · exact kd x m
+    · exact kx x m
+  · by_cases none_ : xout.filter Crossing.lands = []
+    · exact .inl none_
+    · refine .inr ⟨home.v V, ?_⟩
+      obtain ⟨x, hx⟩ := List.exists_mem_of_ne_nil _ none_
+      obtain ⟨hx, lx⟩ := List.mem_filter.1 hx
+      obtain ⟨ok, _⟩ := lands x hx lx
+      have on : (V may₀.id).getLsbD 0 = true := by
+        cases e : (V may₀.id).getLsbD 0 with
+        | true => rfl
+        | false => rw [c14, e] at ok; exact absurd h0 ok
+      rw [c13', BitVec.getLsbD_and, c12, maskOf_getLsbD_zero, c11, BitVec.getLsbD_not, c10, h3] at on
+      simp only [Nat.zero_lt_succ, decide_true, Bool.true_and, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at on
+      obtain ⟨n2, ne⟩ := on
+      have tw : touched = [recAt mem (V t.1.id), recAt mem (V t.1.id + 2#64)] := two_of n2
+      rw [n2] at c1 c6
+      refine ⟨ne, ?_, fun x m => (lands x (List.mem_filter.1 m).1 (List.mem_filter.1 m).2).2⟩
+      show touched = _ ∨ touched = _
+      rw [tw]
+      rcases place_two c1 ha with ⟨_, pa⟩ | ⟨_, pa⟩ <;> rcases place_two c6 hb with ⟨_, pb⟩ | ⟨_, pb⟩ <;> rw [pa] at own' <;> rw [pb] at c9
+      · exact absurd (c9.trans own') ne
+      · rw [own', ← c9]; exact .inl rfl
+      · rw [own', ← c9]; exact .inr rfl
+      · exact absurd (c9.trans own') ne
+  · exact b2.2
+  · rw [g4.1] at t3; exact t3
+
 /-- **The last lane**: the chain is where it has to end. -/
 theorem done_bwp {es : ESt} : SemBWP mem sponge (Known H Q book sponge mem) V ⟨22⟩ true 23 es doneProg (fun o _ _ => Lane_ H Q book sponge mem V (V o.id)) := by
   unfold doneProg
@@ -498,24 +1090,22 @@ end Lanes
 
 /-! ## The entry -/
 
-/-- What a run of the entry establishes, from the root `pre`, for the instance `inst` and the keys that hash to `keys`, when it returns `ret`: `keys` is the hash of the hash
-`batches` of the names the heap has as a fold's keys, and of `signers`; the child was checked as a fold checks its first; it starts at `pre`; each of its claims is shown, or left; and
-the result has the child's root and outputs, with the digest `left` of the claims left. -/
-structure ClosingRun (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (pre inst keys : Dg) (ret : Word) (batches signers left : Dg) : Prop where
-  both : chain H [batches, signers] = keys ∧ ChainIn H Q Dg.zero [batches, signers]
-  named : chain H (blocksAt mem (keysFirst mem 1) (keysCount mem 1).toNat) = batches ∧
+/-- What a run of the entry establishes, from the root `pre`, for the instance `inst` and the keys that hash to `keys`, when it returns `ret`: `keys` is the hash of the names the heap has;
+the child was checked as a fold checks its first; it starts at `pre`; each of its claims is shown, or left; and the result has the child's root and outputs, with the digest `left` of the claims left. -/
+structure ClosingRun (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (pre inst keys : Dg) (ret : Word) (left : Dg) : Prop where
+  named : chain H (blocksAt mem (keysFirst mem 1) (keysCount mem 1).toNat) = keys ∧
     ChainIn H Q Dg.zero (blocksAt mem (keysFirst mem 1) (keysCount mem 1).toNat)
-  kid : KidChecked CallOk mem inst batches (keysFirst mem 1) (keysCount mem 1) 0
+  kid : KidChecked CallOk mem inst keys (keysFirst mem 1) (keysCount mem 1) 0
   starts : (kidAt mem 0).pre = pre
-  walked : Walk H Q (ByProof H Q CallOk mem inst) (Traded H Q CallOk mem inst signers) (kidAt mem 0).claims Dg.zero Dg.zero left
+  walked : Walk H Q (ByOne H Q CallOk mem inst keys) (Traded H Q CallOk mem inst keys) (kidAt mem 0).claims Dg.zero Dg.zero left
   post : recAt mem (mem ret).1 = (kidAt mem 0).post
   outs : (List.range 13).map (spineWord mem (mem ret).2) = (⟨left, (kidAt mem 0).deposits, (kidAt mem 0).exits, (kidAt mem 0).acts⟩ : Ac).words
 
 set_option maxHeartbeats 2000000 in
 /-- **What a run of the entry establishes.** Carried are the root before (words 2 to 5), the instance (6 to 9) and, unless it is fixed, the hash of the keys (10 to 13). -/
-theorem closingProg_bwp (hs : IsComp H Q sponge) {book : SemBook} {mem : Heap} {V : Nat → Word} {es : ESt} (fixed : Option Dg) :
+theorem closingProg_bwp {book : SemBook} {mem : Heap} {V : Nat → Word} {es : ESt} (fixed : Option Dg) :
     SemBWP mem sponge (Known H Q book sponge mem) V ⟨2 + Fold.carried fixed⟩ true (3 + Fold.carried fixed) es (closingProg fixed) (fun r _ _ =>
-      ∃ batches signers left, ClosingRun H Q (BookSem book mem sponge) mem ((dwAt 2).v V) ((dwAt 6).v V) (fixed.getD ((dwAt 10).v V)) (V r.id) batches signers left) := by
+      ∃ left, ClosingRun H Q (BookSem book mem sponge) mem ((dwAt 2).v V) ((dwAt 6).v V) (fixed.getD ((dwAt 10).v V)) (V r.id) left) := by
   have hc : 8 ≤ Fold.carried fixed := by unfold Fold.carried; split <;> decide
   have hch : ∀ c, Known H Q book sponge mem c → c.region = BitVec.ofNat 64 chainId → c.status = 0#64 → Chained H Q mem c.arg0 c.arg1 c.carry c.ret :=
     fun c h => h.chained c
@@ -527,15 +1117,6 @@ theorem closingProg_bwp (hs : IsComp H Q sponge) {book : SemBook} {mem : Heap} {
   bstep zero h0
   bstep bound hb
   have zv : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := dw0 h0
-  bstep six b1
-  bfrag readD_bwp (by wlt) with signers b2
-  bstep eight b3
-  bfrag readD_bwp (by wlt) with batches b4
-  bfrag chainM_bwp hs _ (by dlt) (by dall) with both b5
-  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
-  intro _ _ _ _ ⟨_, b6⟩
-  have b6 := b6 rfl
-  simp only [List.map_cons, List.map_nil, zv] at b5
   refine SemBWP.step (itemsM_bwp (by dlt) (by dlt) (by dlt) chainId _) ?_
   intro kz _ _ _ ⟨_, _, f1, r1, g1, cs1, call1, z1, c1, d1, o1⟩
   obtain ⟨⟨kk1, kk2, _⟩, _⟩ := items_of_chained (hch _ call1 rfl rfl) (z1.trans zv) c1 d1 o1
@@ -545,7 +1126,7 @@ theorem closingProg_bwp (hs : IsComp H Q sponge) {book : SemBook} {mem : Heap} {
   refine SemBWP.step (childM_bwp (by omega)) ?_
   intro p _ _ _ ⟨_, _, ev, lt, call, hp⟩
   refine SemBWP.step (keyM_bwp (by omega) (by omega) (by omega) (by omega) (by dlt)) ?_
-  intro q _ _ _ ⟨_, _, num, nam, own, hq⟩
+  intro q _ _ _ ⟨_, _, num, nam, bat, own, hq⟩
   refine SemBWP.step (statementM_bwp (by omega) (by omega)) ?_
   intro st _ _ _ ⟨_, ⟨l1, l2, l3, l4, l5, l6, l7⟩, sat⟩
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
@@ -572,6 +1153,7 @@ theorem closingProg_bwp (hs : IsComp H Q sponge) {book : SemBook} {mem : Heap} {
   rw [hbase] at ev lt call
   rw [hkey, hcount] at num
   rw [hS, hkey, hfirst] at nam
+  rw [hkey] at bat
   rw [hS, hkey] at own
   rw [hb, sat.acts] at e3
   have e3 : (kidTail mem 0 (nameWords + outsAt)).toNat < actsBound := e3
@@ -592,7 +1174,7 @@ theorem closingProg_bwp (hs : IsComp H Q sponge) {book : SemBook} {mem : Heap} {
   bstep s1 e1'
   bstep s0 e0
   bstep ret er
-  refine .pure fun _ _ _ => ⟨batches.v V, signers.v V, left.v V, ⟨b5.1.symm.trans b6, b5.2⟩, ⟨kk1, kk2⟩, ⟨ev, lt, ?_, num, nam, own, sat.inst.symm.trans e2, e3⟩, sat.pre.symm.trans e1, ?_, ?_, ?_⟩
+  refine .pure fun _ _ _ => ⟨left.v V, ⟨kk1, kk2⟩, ⟨ev, lt, ?_, num, nam, bat, own, sat.inst.symm.trans e2, e3⟩, sat.pre.symm.trans e1, ?_, ?_, ?_⟩
   · obtain ⟨f₁, f₂, c⟩ := call
     exact ⟨f₁, f₂, c.1⟩
   · rw [zv, sat.claims] at walk
@@ -615,16 +1197,17 @@ theorem regionC_id {α : SemTy} (id : Nat) (name : String) (cost ncarry : Nat) (
 theorem entrySrc_id (fixed : Option Dg) : (entrySrc fixed).regionId = entryId := regionC_id ..
 theorem chainSrc_id : chainSrc.regionId = chainId := regionC_id ..
 
-theorem closingBook_ids (fixed : Option Dg) : (closingBook fixed).srcs.map (·.regionId) = List.range 15 := by
+theorem closingBook_ids (fixed : Option Dg) : (closingBook fixed).srcs.map (·.regionId) = List.range 18 := by
   show (machineBook.srcs ++ _).map (·.regionId) = _
   rw [List.map_append, ids]
-  simp only [List.map_cons, List.map_nil, entrySrc_id, chainSrc_id, show leftSrc.regionId = leftId from regionC_id .., show provedSrc.regionId = provedId from regionC_id ..,
+  simp only [List.map_cons, List.map_nil, entrySrc_id, chainSrc_id, show enteredSrc.regionId = enteredId from regionC_id ..,
+    show exitedSrc.regionId = exitedId from regionC_id .., show belowSrc.regionId = belowId from regionC_id .., show leftSrc.regionId = leftId from regionC_id .., show provedSrc.regionId = provedId from regionC_id ..,
     show doneSrc.regionId = doneId from regionC_id .., show tradedSrc.regionId = tradedId from regionC_id ..]
   rfl
 
 /-- The verifier in this book is the one verifier. -/
 theorem closingBook_is (fixed : Option Dg) : IsMachine (closingBook fixed) := by
-  have key := has_of (closingBook fixed) 15 (by decide) (closingBook_ids fixed)
+  have key := has_of (closingBook fixed) 18 (by decide) (closingBook_ids fixed)
   exact ⟨key 0 _ rfl, key 1 _ rfl, key 2 _ rfl, key 3 _ rfl, key 4 _ rfl, key 5 _ rfl, key 6 _ rfl, key 7 _ rfl, key 8 _ rfl⟩
 
 theorem closingBook_small (fixed : Option Dg) : ∀ src ∈ (closingBook fixed).srcs, src.regionId < 2 ^ 64 := fun s hm => by
@@ -632,9 +1215,10 @@ theorem closingBook_small (fixed : Option Dg) : ∀ src ∈ (closingBook fixed).
   rw [closingBook_ids, List.mem_range] at this
   exact Nat.lt_trans this (by decide)
 
-/-- A region of the book is one of the verifier's nine or of the six here. -/
+/-- A region of the book is one of the verifier's nine or of the nine here. -/
 theorem closingBook_cases {fixed : Option Dg} {src : SemSrc} (h : src ∈ (closingBook fixed).srcs) :
-    src.regionId < entryId ∨ src = entrySrc fixed ∨ src = chainSrc ∨ src = leftSrc ∨ src = provedSrc ∨ src = doneSrc ∨ src = tradedSrc := by
+    src.regionId < entryId ∨ src = entrySrc fixed ∨ src = chainSrc ∨ src = enteredSrc ∨ src = exitedSrc ∨ src = leftSrc ∨ src = provedSrc ∨ src = doneSrc ∨
+      src = tradedSrc ∨ src = belowSrc := by
   rcases List.mem_append.1 (show src ∈ machineBook.srcs ++ _ from h) with m | m
   · have := List.mem_map_of_mem (f := (·.regionId)) m
     rw [ids] at this
@@ -645,7 +1229,7 @@ theorem closingBook_cases {fixed : Option Dg} {src : SemSrc} (h : src ∈ (closi
     exact .inr m
 
 /-- A lane of a claim meets its contract when its program does over its carried wires. -/
-theorem lane_meets {fixed : Option Dg} {mem : Heap} {id : Nat} (hid : chainId < id) (name : String) (prog : SemM (W .u64))
+theorem lane_meets {fixed : Option Dg} {mem : Heap} {id : Nat} (hid : exitedId < id) (name : String) (prog : SemM (W .u64))
     (h : ∀ (V : Nat → Word) (es : ESt), SemBWP mem sponge (Known H Q (closingBook fixed) sponge mem) V ⟨22⟩ true 23 es prog (fun o _ _ => Lane_ H Q (closingBook fixed) sponge mem V (V o.id)))
     (a0 a1 fuelIn : Word) (cs : List Word) (rs : List Reply) (hcs : cs.length = (SemM.regionC id name 1 20 prog).ncarry)
     (hst : (evalSrc (SemM.regionC id name 1 20 prog) a0 a1 fuelIn cs rs).status = 0#64)
@@ -654,8 +1238,7 @@ theorem lane_meets {fixed : Option Dg} {mem : Heap} {id : Nat} (hid : chainId < 
       (evalSrc (SemM.regionC id name 1 20 prog) a0 a1 fuelIn cs rs).ret := by
   have own : closingContracts H Q (closingBook fixed) (fun m => BookSem (closingBook fixed) m sponge) id = fun mem _ _ cs ret =>
       Rest_ H Q (closingBook fixed) sponge mem (dgAt cs 12) (dgAt cs 16) (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (recAt mem ret) := by
-    unfold closingContracts
-    rw [ite_eq_right (by omega), ite_eq_right (by omega)]
+    rw [contracts_lane hid]
     rfl
   rw [regionC_id, own]
   refine meets_of_bwp (P := fun _ _ cs ret => Rest_ H Q (closingBook fixed) sponge mem (dgAt cs 12) (dgAt cs 16) (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (recAt mem ret)) id name 1 20 prog
@@ -668,7 +1251,7 @@ theorem lane_meets {fixed : Option Dg} {mem : Heap} {id : Nat} (hid : chainId < 
 theorem closingBook_known (hs : IsComp H Q sponge) (fixed : Option Dg) (mem : Heap) (r : SRec) (hder : BookSem (closingBook fixed) mem sponge r) :
     Known H Q (closingBook fixed) sponge mem r := by
   refine ⟨hder, records_meet _ (closingBook_small fixed) _ mem (fun src hsrc a0 a1 fuelIn cs rs hcs hst hlog => ?_) r hder⟩
-  rcases closingBook_cases hsrc with low | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases closingBook_cases hsrc with low | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · rw [contracts_low (Nat.lt_of_lt_of_le low (by decide))]; trivial
   · rw [entrySrc_id, contracts_low (by decide)]; trivial
   · have c := chain_region (chain := chainId) hs (closingBook fixed) (by decide) mem a0 a1 fuelIn cs rs hcs hst fun qr m => ⟨(hlog qr m).1, fun c e st => by
@@ -682,27 +1265,34 @@ theorem closingBook_known (hs : IsComp H Q sponge) (fixed : Option Dg) (mem : He
     rw [regionC_id, own] at c
     rw [chainSrc_id, contracts_chain]
     exact c
-  · exact lane_meets (by decide) _ _ (fun _ _ => left_bwp hs) a0 a1 fuelIn cs rs hcs hst hlog
-  · exact lane_meets (by decide) _ _ (fun _ _ => proved_bwp hs) a0 a1 fuelIn cs rs hcs hst hlog
-  · exact lane_meets (by decide) _ _ (fun _ _ => done_bwp) a0 a1 fuelIn cs rs hcs hst hlog
-  · exact lane_meets (by decide) _ _ (fun _ _ => traded_bwp hs) a0 a1 fuelIn cs rs hcs hst hlog
+  · have e : enteredSrc.regionId = enteredId := regionC_id ..
+    rw [e, contracts_entered]
+    exact meets_of_bwp (P := Entered H Q mem) enteredId _ 1 5 enteredProg (fun _ _ _ _ _ _ _ _ hv => entered_bwp hs hv) a0 a1 fuelIn cs rs hcs hst hlog
+  · have e : exitedSrc.regionId = exitedId := regionC_id ..
+    rw [e, contracts_exited]
+    exact meets_of_bwp (P := Exited H Q mem) exitedId _ 1 14 exitedProg (fun _ _ _ _ _ _ _ _ hv => exited_bwp hs hv) a0 a1 fuelIn cs rs hcs hst hlog
+  · exact lane_meets (id := leftId) (by decide) "ssq_claim_left" leftProg (fun _ _ => left_bwp hs) a0 a1 fuelIn cs rs hcs hst hlog
+  · exact lane_meets (id := provedId) (by decide) "ssq_claim_proved" provedProg (fun _ _ => proved_bwp hs) a0 a1 fuelIn cs rs hcs hst hlog
+  · exact lane_meets (id := doneId) (by decide) "ssq_claims_done" doneProg (fun _ _ => done_bwp) a0 a1 fuelIn cs rs hcs hst hlog
+  · exact lane_meets (id := tradedId) (by decide) "ssq_claims_traded" tradedProg (fun _ _ => traded_bwp hs) a0 a1 fuelIn cs rs hcs hst hlog
+  · exact lane_meets (id := belowId) (by decide) "ssq_claim_below" belowProg (fun _ _ => below_bwp hs) a0 a1 fuelIn cs rs hcs hst hlog
 
 /-- **What a proof of a run of the emitted book says** (`ClosingRun`), for a record of its entry that derives in the book's semantics with status `0`, carrying the
 root before, the instance and, unless it is fixed, the hash of the keys. -/
 theorem closingBook_run (hs : IsComp H Q sponge) (fixed : Option Dg) (mem : Heap) (r : SRec) (hder : BookSem (closingBook fixed) mem sponge r)
     (hreg : r.region = BitVec.ofNat 64 entryId) (hst : r.status = 0#64) :
-    ∃ batches signers left, ClosingRun H Q (BookSem (closingBook fixed) mem sponge) mem (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) r.ret batches signers left := by
+    ∃ left, ClosingRun H Q (BookSem (closingBook fixed) mem sponge) mem (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) r.ret left := by
   cases hder with
   | mk _ calls hruns hcalls =>
     obtain ⟨src, hsrc, hid, hclen, rs, hret, _, hstatus, hfilt, hlogOk⟩ := hruns
     have hz : src.regionId = entryId := by
       have e := congrArg BitVec.toNat (hid.trans hreg)
       rwa [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (closingBook_small fixed src hsrc), Nat.mod_eq_of_lt (by decide)] at e
-    have hsrc' : src = entrySrc fixed := has_of (closingBook fixed) 15 (by decide) (closingBook_ids fixed) entryId (entrySrc fixed) rfl src hsrc (by rw [hz])
+    have hsrc' : src = entrySrc fixed := has_of (closingBook fixed) 18 (by decide) (closingBook_ids fixed) entryId (entrySrc fixed) rfl src hsrc (by rw [hz])
     subst hsrc'
     have hlog : ∀ qr ∈ (evalSrc (entrySrc fixed) r.arg0 r.arg1 r.fuelIn r.carry rs).log, EnvLogOk mem sponge (Known H Q (closingBook fixed) sponge mem) qr :=
       fun qr hqr => ⟨hlogOk qr hqr, fun c hc => closingBook_known hs fixed mem c (hcalls c (by rw [← hfilt]; exact List.mem_filterMap.mpr ⟨qr, hqr, hc⟩))⟩
-    have key := meets_of_bwp (P := fun _ _ cs ret => ∃ batches signers left, ClosingRun H Q (BookSem (closingBook fixed) mem sponge) mem (dgAt cs 0) (dgAt cs 4) (keysOf fixed cs) ret batches signers left)
+    have key := meets_of_bwp (P := fun _ _ cs ret => ∃ left, ClosingRun H Q (BookSem (closingBook fixed) mem sponge) mem (dgAt cs 0) (dgAt cs 4) (keysOf fixed cs) ret left)
       entryId "ssq_closing" 1 (Fold.carried fixed) (closingProg fixed) (fun a0 a1 cs _ V es₁ _ _ hvc => by
         have hd : ∀ j (_ : j + 3 < Fold.carried fixed), DW.v V (dwAt (2 + j)) = dgAt cs j := fun j hj =>
           Dg.ext (hvc j (by omega)) (hvc (j + 1) (by omega)) (hvc (j + 2) (by omega)) (hvc (j + 3) (by omega))
@@ -712,7 +1302,7 @@ theorem closingBook_run (hs : IsComp H Q sponge) (fixed : Option Dg) (mem : Heap
           | none => exact hd 8 (by decide)
           | some d => rfl
         rw [← hd 0 (by omega), ← hd 4 (by omega), ← hk]
-        exact closingProg_bwp hs fixed)
+        exact closingProg_bwp fixed)
       r.arg0 r.arg1 r.fuelIn r.carry rs hclen (hstatus.trans hst) hlog
     rw [← hret]
     exact key
@@ -729,24 +1319,24 @@ theorem checked_proof (fixed : Option Dg) {mem : Heap} {dom : UInt8} {base : Wor
 /-! ## What it means for the ledger -/
 
 /-- The statement of a batch closed over some of its claims: the book runs from `pre` to `post`; each claim the run leaves is one that `By` has or is in the digest of
-those left; and the other outputs are the run's. -/
+those left; and the other outputs are the run's. Which claims there were nobody need have hashed as one list: a fold of closings has hashed those that they leave. -/
 def ClosedBy (H : Comp) (Q : Asked) (By : Dg → Prop) (inst pre post : Dg) (outs : List Word) : Prop :=
-  ∃ (x : Left) (l : List (Dg × Bool)), BookStep H Q pre inst post x ∧ zeroAc.In H Q x ∧ l.map (·.1) = x.claims ∧ (∀ y, (y, true) ∈ l → By y) ∧
+  ∃ (x : Left) (l : List (Dg × Bool)), BookStep H Q pre inst post x ∧ (ChainIn H Q Dg.zero (inBlocks x.deposits) ∧ ChainIn H Q Dg.zero (outBlocks x.exits)) ∧ l.map (·.1) = x.claims ∧ (∀ y, (y, true) ∈ l → By y) ∧
     ChainIn H Q Dg.zero (kept l) ∧ outs = ({ zeroAc.after H x with claims := chain H (kept l) } : Ac).words
 
 /-- **A closing states a step whose claims are shown, but for those it leaves**: with the child's statement that of a run of the step book, which the soundness of the
-child's proof gives (`Fold.kid_proof` says of which shape it is) and `Fold.proved_is_run` where the child is a fold. `one` and `some_` say what the proofs that show claims are taken to
+child's proof gives (`Fold.kid_proof` says of which shape it is). Where the child is a fold or a closing itself, see `closing_closed`. `one` and `some_` say what the proofs that show claims are taken to
 show (`ByProof.shown`, `Traded.shown`). -/
-theorem closing_is_closed (nb : ¬ Book.Broken H Q) {C : SRec → Prop} {mem : Heap} {pre inst keys batches signers left : Dg} {r : Word}
-    (run : ClosingRun H Q C mem pre inst keys r batches signers left) (child : IsRun H Q inst (kidAt mem 0).pre (kidAt mem 0).post (kidAt mem 0).outs) {By : Dg → Prop}
-    (one : ∀ y, ByProof H Q C mem inst y → By y)
-    (some_ : ∀ x x', Traded H Q C mem inst signers x x' → ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, By y) :
+theorem closing_is_closed (nb : ¬ Book.Broken H Q) {C : SRec → Prop} {mem : Heap} {pre inst keys left : Dg} {r : Word}
+    (run : ClosingRun H Q C mem pre inst keys r left) (child : IsRun H Q inst (kidAt mem 0).pre (kidAt mem 0).post (kidAt mem 0).outs) {By : Dg → Prop}
+    (one : ∀ y, ByOne H Q C mem inst keys y → By y)
+    (some_ : ∀ x x', Traded H Q C mem inst keys x x' → ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, By y) :
     ClosedBy H Q By inst pre (recAt mem (mem r).1) ((List.range 13).map (spineWord mem (mem r).2)) := by
   obtain ⟨x, step, xin, xo⟩ := child
   obtain ⟨o0, o1, o2, o3⟩ := outs_eq xo
   obtain ⟨l, by_, hc, e, hk, o⟩ := run.walked.walked one some_
   have ec : l.map (·.1) = x.claims := chain_eq nb hc xin.claims (e.trans o1.symm)
-  refine ⟨x, l, ?_, xin, ec, by_, hk, ?_⟩
+  refine ⟨x, l, ?_, ⟨xin.deposits, xin.exits⟩, ec, by_, hk, ?_⟩
   · rw [run.post, ← run.starts]; exact step
   · rw [run.outs, ← o0, ← o2, ← o3, o]
     simp [Ac.after, zeroAc, chain]
@@ -785,8 +1375,8 @@ theorem closing_settles {E : Type} [Nonempty E] {cfg : Config} {be : Backend E} 
   obtain ⟨o₁, o⟩ := List.append_inj o rfl
   obtain ⟨o₂, o₃⟩ := List.append_inj o rfl
   have k0 : kept l = cl := chain_eq nb hk hc (dg_of_words o₁)
-  have d0 := inBlocks_inj (chain_eq nb hin.deposits hd (dg_of_words o₂))
-  have e0 := outBlocks_inj (chain_eq nb hin.exits he (dg_of_words o₃))
+  have d0 := inBlocks_inj (chain_eq nb hin.1 hd (dg_of_words o₂))
+  have e0 := outBlocks_inj (chain_eq nb hin.2 he (dg_of_words o₃))
   have n0 : w64 x.acts = n := by rw [← o₀]; simp [Ac.after, zeroAc]
   have all : ∀ y ∈ x.claims, Held H Q be inst y := fun y m => by
     rcases shown_or_kept (el ▸ m) with m | m
@@ -832,9 +1422,9 @@ theorem ByProof.shown {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop
   obtain ⟨tx, key, a, S, com, d0, d1, before, nonce, slot, l, terms, base, name, e, h₁, h₂, h₃, m, c, rfl, g⟩ := h
   exact ⟨tx, key, com, d0, a, d1, before, _, nonce, slot, e, h₁, .inl ⟨_, l, terms, name, rfl, h₂, h₃, m, sound base name c, g⟩⟩
 
-/-- **A stretch of claims that two proofs show is of legs that are shown**: the orders' and the market's. `signed`: what the proofs under the names `signers` state is that orders were signed. -/
+/-- **A stretch of claims that two proofs show is of legs that are shown**: the orders' and the market's. `signed`: what a proof under the third of the keys `ns` states is that orders were signed. -/
 theorem Traded.shown (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap} (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base))
-    {ns : List Dg} (hns : ChainIn H Q Dg.zero ns) (signed : ∀ name ∈ ns, ∀ S, Says name S → OrdersSay H Q S) {inst x x' : Dg} (h : Traded H Q C mem inst (chain H ns) x x') :
+    {ns : List Dg} (hns : ChainIn H Q Dg.zero ns) (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → OrdersSay H Q S) {inst x x' : Dg} (h : Traded H Q C mem inst (chain H ns) x x') :
     ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, Shown_ H Q Says inst y := by
   obtain ⟨ns', name, base, mid, y, tx, key, a, count, slips, S, en, hns', m, chk, st, leg, hcount, hslips, q, ex⟩ := h
   obtain rfl : ns' = ns := chain_eq nb hns' hns en
@@ -894,33 +1484,7 @@ theorem provenBackend_proofs (Says : Dg → (Nat → Word) → Prop) (inst : Dg)
   fun tx key com d0 a d1 before vk nonce slot h =>
     ⟨(), by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inr h⟩⟩
 
-/-- **One proof settles a batch whose accounts are under signatures and programs.** Its receiver holds the proof's outputs, in which the digest of the claims is of nothing, and the
-entries and exits it told itself; and it knows the keys, the hash of the names `ns` of the orders' proofs among them. The state goes where the kernel's own actions take it
-under `provenBackend`: an account moves by its key's one-time signature, or by its order as a market filled it, or as a proof of the program that its key names states. The receiver holds
-no proof but this one, and hears of no claim. `sound` is what the soundness of the proofs checked inside gives, and `signed` what it gives of the orders' book (`ordersBook_semantics`). -/
-theorem closing_settles_alone {cfg : Config} (bc : BookCfg H Q cfg) {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap} {pre inst batches left : Dg} {ns : List Dg} {r n : Word}
-    {ds es : List Crossing} (hns : ChainIn H Q Dg.zero ns) (keys : ChainIn H Q Dg.zero [batches, chain H ns])
-    (run : ∃ b s, ClosingRun H Q C mem pre inst (chain H [batches, chain H ns]) r b s left) (child : IsRun H Q inst (kidAt mem 0).pre (kidAt mem 0).post (kidAt mem 0).outs)
-    (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base)) (signed : ∀ name ∈ ns, ∀ S, Says name S → OrdersSay H Q S)
-    (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
-    (outs : (List.range 13).map (spineWord mem (mem r).2) = n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words)))
-    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
-    Book.Broken H Q ∨ ∃ (acts : List (Action Unit)) (s' : L2State), applyAll cfg (provenBackend H Q Says inst) s acts = some s' ∧
-      rootOf H s' = recAt mem (mem r).1 ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
-  by_cases nb : Book.Broken H Q
-  · exact .inl nb
-  obtain ⟨b, sg, run⟩ := run
-  have two := chain_eq nb run.both.2 keys run.both.1
-  simp only [List.cons.injEq, and_true] at two
-  obtain ⟨_, rfl⟩ := two
-  have h := closing_is_closed nb run child (fun _ => ByProof.shown sound) (fun _ _ => Traded.shown nb sound hns signed)
-  rw [outs] at h
-  refine (closing_settles (cl := []) bc (provenBackend_sigs Says inst) (fun _ m => m.held (provenBackend_proofs Says inst)) trivial (fun _ m => absurd m List.not_mem_nil)
-    hd he h g w ri e nd).imp id ?_
-  rintro ⟨acts, s', run, _, _, _, e', len, ex⟩
-  exact ⟨acts, s', run, e', len, ex⟩
-
 #assert_std_axioms Walk.walked mem_blocksAt records_meet meets_of_bwp nextM_bwp left_bwp namedM_bwp takenM_bwp legM_bwp proved_bwp traded_bwp done_bwp closingProg_bwp closingBook_is
-  closingBook_known closingBook_run checked_proof closing_is_closed closing_settles ByProof.shown Traded.shown Shown_.held provenBackend_sigs provenBackend_proofs closing_settles_alone
+  closingBook_known closingBook_run checked_proof closing_is_closed closing_settles ByProof.shown Traded.shown Shown_.held provenBackend_sigs provenBackend_proofs entered_bwp exited_bwp spanM_bwp below_bwp
 
 end PanZk.Zkvm.SolanaSquared.Closing

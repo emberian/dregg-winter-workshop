@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Batches settled by one proof of their proofs (`solana_squared::step::fold`, Lean `SolanaSquaredFold`).
+//! Batches settled by one proof of their proofs, and ledgers inside a ledger in the same proof (`solana_squared::step::{fold, closing}`, Lean `SolanaSquaredClosingTree`).
 
-use panzk_zkvm::solana_squared::step::fold::{self, FoldBook, Keys as FoldKeys, fold_book};
+use panzk_zkvm::solana_squared::step::child::{self, Code, Settles, landing};
+use panzk_zkvm::solana_squared::step::closing::{self, BelowLeg, ClosingBook, Shown};
+use panzk_zkvm::solana_squared::step::fold::{self, Keys as FoldKeys, fold_book};
 
 use super::*;
 
@@ -15,7 +17,7 @@ impl L1 {
     }
 }
 
-/// Four batches of two rooms, 27 transactions, each proved by itself; two folds of them; and the root over the two folds, whose proof is
+/// Four batches of two rooms, 27 transactions, each proved by itself; two folds of them, and the fold of those; and the root over that, whose proof is
 /// all that L1 is given, with the certificate of the last batch and the digests of the others. The vault goes from the root before the first batch to the
 /// root after the last, has the digest of each, and every batch's exits are claimed under the one settlement. What is refused: a header that stops at a root in
 /// the middle, a batch left out, two in another order, another batch than the one that the last header names, and a check that is told one exit less.
@@ -23,7 +25,7 @@ impl L1 {
 fn a_fold_of_folds_settles() {
     let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
     let keys = FoldKeys::read(&sem_vm.join("verifier")).unwrap();
-    let root = FoldBook::read_root(sem_vm, &keys).unwrap();
+    let root = ClosingBook::read_root(sem_vm, &keys).unwrap();
     let (vault, bob) = (L1::vault_address(), addr(&users().bob));
     let id = solana_key(&vault.to_bytes());
     let genesis = step_ledger(id).ledger;
@@ -40,12 +42,13 @@ fn a_fold_of_folds_settles() {
         kids.push(kid);
     }
     let folds: Vec<fold::Child> = kids.chunks(2).zip(80..).map(|(k, seed)| fold_book().prove_child(&inst, &keys, &[&k[0], &k[1]], [seed; 32]).unwrap()).collect();
+    let all = fold_book().prove_child(&inst, &keys, &[&folds[0], &folds[1]], [85; 32]).unwrap();
     let t = Instant::now();
-    let proof = root.prove_l1(&inst, &keys, &[&folds[0], &folds[1]], Opening1::EVERYDAY, [90; 32]).unwrap();
+    let proof = root.prove_l1(&inst, &keys, &all, &[], Opening1::EVERYDAY, [90; 32]).unwrap();
     let proved = t.elapsed();
-    let programs = room_programs(fold::ROOT);
+    let programs = room_programs(closing::ROOT);
     let of_proof = proof.key(&programs).unwrap();
-    let kept = std::fs::read(sem_vm.join("solana_squared_l1").join(fold::ROOT).join(fold::KEY_FILE)).unwrap();
+    let kept = std::fs::read(sem_vm.join("solana_squared_l1").join(closing::ROOT).join(closing::KEY_FILE)).unwrap();
     assert!(kept == machine::bytes(&of_proof), "the key that was emitted is another than this proof's");
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&of_proof)].concat());
     let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &[digest]));
@@ -99,5 +102,71 @@ fn a_fold_of_folds_settles() {
         "a fold of folds: {} exits of four batches; proved in {proved:.1?}, {} bytes; {} units in {} transactions ({} written, {program} in the program, {weight} in the ring switch's weight, {openings} in the openings, at most {} a call; {} told, {} settled); a key of {} bytes",
         exits.len(), 8 * words.len(), opened.units + checked.units + told.units + settled.units, opened.calls + checked.calls + told.calls + 1,
         opened.units, checked.most, told.units, settled.units, 8 * key.words.len()
+    );
+}
+
+/// Alice sends 2,000,000 lamports into a ledger inside this one, and in the same batch of it 1,200,000 of them come out again: 200,000 for her account here and 1,000,000 for an address on L1. The proof that L1 is given has
+/// taken in the ledger's with the batch's. L1 checks it as it checks any batch without claims, hears of no ledger, and pays what came out. The same batch with the ledger's leg left is not taken.
+#[test]
+fn a_ledger_inside_settles_in_the_same_proof() {
+    let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
+    let keys = FoldKeys::read(&sem_vm.join("verifier")).unwrap();
+    let root = ClosingBook::read_root(sem_vm, &keys).unwrap();
+    let (vault, bob) = (L1::vault_address(), addr(&users().bob));
+    const INSIDE: Address = [0xC4; 32];
+    let code = Code { tree: keys.digest() };
+    let mut c = step_ledger(solana_key(&vault.to_bytes()));
+    let (start, inst) = ([1, 0, 0, 0], c.chain.instance());
+    let hers = (root_of(&A), step::account(&c.keys[0].vk(), &start));
+    let empty = StepLedger::genesis(vec![hers.clone()], &[]).unwrap();
+    c.ledger = StepLedger::genesis(vec![hers, (root_of(&INSIDE), step::account(&code.vk(), &empty.root()))], &[]).unwrap();
+    let genesis = c.ledger.commitment();
+
+    let signs = |b: &step::Batch, tx: &Root, moves: Moves| Auth::Signed(c.keys[0].sign(0, &b.leg_digest(tx, &root_of(&A), &start, &moves).unwrap()).unwrap());
+    let mut k = step::Batch::new(child::below(&c.chain, &root_of(&INSIDE)).instance(), &empty);
+    k.deposit_back(root_of(&A), 2_000_000, root_of(&A)).unwrap();
+    let out = vec![landing(root_of(&A), 200_000), Crossing::value(root_of(&bob), 1_000_000)];
+    let (salt, moves) = ([3, 0, 0, 0], Moves::lamports(-1_200_000));
+    let auth = signs(&k, &tx_of(&salt, &out, [root_of(&A)].into_iter()), moves);
+    k.transaction(&Transaction { salt, legs: vec![StepLeg { key: root_of(&A), commitment: start, moves, auth }], exits: out, ..Transaction::default() }).unwrap();
+    let mut b = c.batch();
+    b.deposit(root_of(&A), 5_000_000).unwrap();
+    let s = Settles { key: root_of(&INSIDE), number: 0, touched: vec![root_of(&INSIDE), root_of(&A)], deposits: vec![child::entry(root_of(&A), 2_000_000, &root_of(&A))], exits: k.exits().to_vec() };
+    let moves = Moves::lamports(-1_800_000);
+    let auth = signs(&b, &s.tx(), moves);
+    b.transaction(&s.transaction(k.ledger().root(), vec![StepLeg { key: root_of(&A), commitment: start, moves, auth }], 0).unwrap()).unwrap();
+    let claim = b.claims()[0].clone();
+    assert_eq!(b.claims().len(), 1);
+
+    let t = Instant::now();
+    let by = BelowLeg { settles: s, program: Code::program(), span: k.prove_child("open", [71; 32]).unwrap().0 };
+    let (batch, after) = b.prove_child("open", [72; 32]).unwrap();
+    let kids = t.elapsed();
+    let t = Instant::now();
+    let proof = root.prove_l1(&inst, &keys, &batch, &[Shown::Below(&claim, &by)], Opening1::EVERYDAY, [73; 32]).unwrap();
+    let proved = t.elapsed();
+    let left = root.prove_l1(&inst, &keys, &batch, &[Shown::Left], Opening1::EVERYDAY, [74; 32]).unwrap();
+    let programs = room_programs(closing::ROOT);
+    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+    let mut l = L1::open_with(&genesis, step_name(&c, &[digest]));
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    l.deposit(5_000_000, A);
+    let key = l.seal(&proof, &programs);
+    let words = left.words().unwrap();
+    let (check, _) = l.upload(&key, &words, 91);
+    l.check(&key, check, &words).unwrap();
+    assert_eq!(l.tell(check, &batch.deposits, &batch.exits, &[digest]).unwrap_err(), no(Unchecked::Claims));
+    let words = proof.words().unwrap();
+    let (check, opened) = l.upload(&key, &words, 92);
+    let (checked, _) = l.check(&key, check, &words).unwrap();
+    let told = l.tell(check, &batch.deposits, &batch.exits, &[digest]).unwrap();
+    let above = [Exit::pay(bob, 1_000_000)];
+    let good = header_of(&l, &genesis, after.commitment(), &above);
+    let mut settled = Spent::default();
+    settled.add(l.settle_with(&good, &l.certificate(&good, &[0, 1, 2]), true, &[check])).unwrap();
+    l.claim(&good, &above, 0, 1_000_000).unwrap();
+    println!(
+        "a batch with a ledger inside: two proofs in {kids:.1?}, one of both in {proved:.1?}, {} bytes; {} units in {} transactions",
+        8 * words.len(), opened.units + checked.units + told.units + settled.units, opened.calls + checked.calls + told.calls + 1
     );
 }

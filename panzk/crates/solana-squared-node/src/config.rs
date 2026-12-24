@@ -63,23 +63,33 @@ pub enum L1ExecutionKind {
         /// The digest of the sealed key of roots, under which L1 takes one proof of the proofs of many batches ([`crate::core::root_key`]). A network without one settles batch after batch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root: Option<String>,
+        /// The digest of the keys of folds and closings in hex ([`panzk_zkvm::solana_squared::step::fold::Keys::digest`]), which the root's program has as a constant and the key of a ledger inside this one names.
+        /// There with `root`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree: Option<String>,
     },
 }
 
 impl L1ExecutionKind {
     /// Of a vault that takes proofs in the room `room` alone.
     pub fn in_room(room: impl Into<String>) -> Self {
-        Self::L1ZkProof { room: room.into(), root: None }
+        Self::L1ZkProof { room: room.into(), root: None, tree: None }
     }
 
     /// The digests of the sealed keys that the vault takes proofs under, in the order of its name; none for one that takes no proofs.
     pub fn keys(&self) -> Result<Vec<[u8; 32]>, String> {
-        let Self::L1ZkProof { room, root } = self else { return Ok(vec![]) };
+        let Self::L1ZkProof { room, root, .. } = self else { return Ok(vec![]) };
         let (_, digest) = room.split_once(':').ok_or_else(|| {
             format!("execution.room {room:?} does not name its sealed key: write `<room>:<64 hex digits of the key's Keccak-256 digest>`")
         })?;
         let room = decode_hex_exact::<32>("execution.room key digest", digest)?;
         Ok([room].into_iter().chain(root.as_ref().map(|r| decode_hex_exact("execution.root", r)).transpose()?).collect())
+    }
+
+    /// The digest of the keys of folds and closings, where there are roots.
+    pub fn tree(&self) -> Result<Option<step::Root>, String> {
+        let Self::L1ZkProof { tree: Some(tree), .. } = self else { return Ok(None) };
+        decode_hex_exact::<32>("execution.tree", tree).map(|b| Some(dsig_solana_wire::claim_run::dg(&b)))
     }
 
     /// Whether batches settle here by roots too.

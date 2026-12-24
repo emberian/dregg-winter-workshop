@@ -53,7 +53,7 @@ use panzk_zkvm::solana_squared::routed_nullifiers::Bucket;
 use panzk_zkvm::solana_squared::self_upgrade;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Clearing, Hash, Intent, Offer, Opening, Shielded, ShieldedKey, Spend};
 use panzk_zkvm::solana_squared::shielded_note::{exit_binding, renew_binding, seal_paid, swap_binding, told_paid};
-use panzk_zkvm::solana_squared::step::child::{Code, L1Key};
+use panzk_zkvm::solana_squared::step::child::Code;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::settle::header_of;
@@ -182,8 +182,8 @@ pub struct Env {
     pub claimless: bool,
     /// L1 checks proofs of the batches, and then what they leave as well ([`crate::l1_shown`]).
     pub proved: bool,
-    /// What the ledgers inside this one are of ([`crate::below`]): the vault's own key of proofs, and the name of its room. Only where L1 checks proofs.
-    below: Option<(Code, String)>,
+    /// What a ledger inside this one, or inside one of those, is of; `None` where the vault takes no roots.
+    below: Option<Code>,
     /// Bytes of a batch's key set of slot encryption. Zero: the committee has no such keys.
     pub key_set: u64,
     /// What a proof for this vault has room for, where L1 checks proofs. A batch with more would never settle, nor any after it.
@@ -254,10 +254,7 @@ impl Env {
             house: None,
             claimless: m.execution != L1ExecutionKind::CommitteeFastPath,
             proved: matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }),
-            below: match &m.execution {
-                L1ExecutionKind::L1ZkProof { room, .. } => room.split_once(':').map(|(name, key)| Ok::<_, String>((Code { keys: vec![decode_hex_exact("the key of the vault's room", key)?] }, name.into()))).transpose()?,
-                _ => None,
-            },
+            below: m.execution.tree()?.map(|tree| Code { tree }),
             key_set: 0,
             room: match &m.execution {
                 L1ExecutionKind::L1ZkProof { room, .. } => Some(crate::core::room(crate::l1::room_name(room))?),
@@ -277,17 +274,20 @@ impl Env {
 
     /// What a ledger inside this one, or inside one of those, is of: the key of its account is of this.
     pub fn code_below(&self) -> Result<&Code, String> {
-        self.below.as_ref().map(|b| &b.0).ok_or_else(|| "ledgers under keys settle by their own proofs, where L1 checks proofs: this network's vault does not".into())
+        self.below.as_ref().ok_or_else(|| "ledgers inside a network settle in the proof by which L1 settles many batches, and this network's vault takes none".into())
     }
 
-    /// Have the key by which L1 checks the proofs of ledgers below.
-    pub(crate) fn know_key(&self) -> Result<(), String> {
-        let (code, room) = self.below.as_ref().ok_or("a network without ledgers below")?;
-        if code.keys.iter().all(|k| self.world.l1_keys.has(k)) {
-            return Ok(());
+    /// Have the keys of the proofs of what ledgers inside this one did.
+    fn know_tree(&mut self) -> Result<(), String> {
+        let code = self.code_below()?;
+        if self.world.tree.is_none() {
+            let keys = crate::core::tree_keys()?;
+            if keys.digest() != code.tree {
+                return Err("this program makes other proofs of what ledgers inside did than the network's".into());
+            }
+            self.world.tree = Some(keys);
         }
-        let [key, book] = crate::core::room_key(self.profile(), room)?;
-        if code.keys.contains(&self.world.l1_keys.add(L1Key { key, book })) { Ok(()) } else { Err("this program makes another key of the vault's room than the vault has".into()) }
+        Ok(())
     }
 
     /// Whether L1 can be shown the claims `claims`, where it takes nobody's word for them.
@@ -388,7 +388,7 @@ impl Env {
                     }
                 }
                 (Claim::Leg { key, .. }, Proof::Step(_)) => self.know_child(key),
-                (Claim::Leg { .. }, Proof::Child(_)) => self.know_key()?,
+                (Claim::Leg { .. }, Proof::Child(_)) => self.know_tree()?,
                 (_, Proof::Vault(_)) => self.know_floors()?,
                 (_, Proof::Bounty(_)) => self.know_ratchets()?,
                 (_, Proof::Agile(_) | Proof::AgileFirst(_)) => self.know_verifiers()?,
@@ -807,7 +807,7 @@ impl DeskState {
             return Err("children of a ledger that has none".into());
         }
         match &env.below {
-            Some((code, _)) => below::Kept::hold(&self.below, &self.ledger, code)?,
+            Some(code) => below::Kept::hold(&self.below, &self.ledger, code)?,
             None if self.below.is_empty() => {}
             None => return Err("ledgers below in a network that has none".into()),
         }
@@ -1940,19 +1940,18 @@ impl Work {
         Ok(())
     }
 
-    /// Settle a batch of a ledger under keys, by the proof it brings.
+    /// Settle a batch of a ledger inside this one, by the proof it brings.
     fn settle_below(&mut self, env: &Env, s: &below::Settle) -> Result<Value, String> {
-        let n = s.proofs();
-        if n > below::MOST_PROOFS {
-            return Err(format!("{n} ledgers in one act: {} at most", below::MOST_PROOFS));
-        }
         // Whoever has something deeper could not take it out of a frozen vault.
         if s.depth() > dsig_solana_wire::wind_out::MAX_WAY {
             return Err(format!("a ledger {} deep: {} at most", s.depth(), dsig_solana_wire::wind_out::MAX_WAY));
         }
-        let least = below::PROOF_FEE * n as u64;
-        if s.fee < least {
-            return Err(format!("L1 checks {n} proofs for it, and the fee for those is {least} lamports: it offers {}", s.fee));
+        if s.fee < below::PROOF_FEE {
+            return Err(format!("a prover takes its proof in, and the fee for that is {} lamports: it offers {}", below::PROOF_FEE, s.fee));
+        }
+        // Each is a proof more to be made before L1 has the batch.
+        if self.proofs.iter().filter(|p| matches!(p, Proof::Child(_))).count() >= below::MOST_INSIDE {
+            return Err(format!("{NO_ROOM} for a ledger inside: send it for the next"));
         }
         s.run(&env.of, env.code_below()?, &mut self.batch, &mut self.proofs, &mut self.state.below)?;
         let kept = &self.state.below[&s.account];

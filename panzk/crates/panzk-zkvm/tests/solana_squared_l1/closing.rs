@@ -3,7 +3,8 @@
 
 use panzk_zkvm::solana_squared::fission::{Ask, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::{Account as StepAccount, fission_child};
-use panzk_zkvm::solana_squared::step::closing::{self, ClosingBook, ClosingKeys, OrdersLegs, ProvenKey, ProvenLeg, Shown};
+use panzk_zkvm::solana_squared::step::closing::{self, ClosingBook, OrdersLegs, ProvenKey, ProvenLeg, Shown};
+use panzk_zkvm::solana_squared::step::fold::Keys as TreeKeys;
 use panzk_zkvm::solana_squared::step::orders::{self, Filled, Order};
 
 use super::*;
@@ -18,7 +19,7 @@ const TOKEN: u64 = 77;
 fn a_market_settles_by_one_proof() {
     let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
     let dir = sem_vm.join("verifier");
-    let keys = ClosingKeys::read(&dir).unwrap();
+    let keys = TreeKeys::read(&dir).unwrap();
     let root = ClosingBook::read_root(sem_vm, &keys).unwrap();
     let (vault, bob) = (L1::vault_address(), addr(&users().bob));
     let terms = Terms { fee: Rate { parts: 30, cap: 1 << 40 }, transfer: Rate { parts: 0, cap: 0 } };
@@ -77,9 +78,9 @@ fn a_market_settles_by_one_proof() {
     let (child, after) = b.prove_child("open", [63; 32]).unwrap();
     let kids = t.elapsed();
     let t = Instant::now();
-    let proof = root.prove_l1(&inst, &keys, &child, &[Shown::Traded(&order_legs, &last, &leg)], Opening1::COMMON, &closing::room(), [64; 32]).unwrap();
+    let proof = root.prove_l1(&inst, &keys, &child, &[Shown::Traded(&order_legs, &last, &leg)], Opening1::EVERYDAY, [64; 32]).unwrap();
     let proved = t.elapsed();
-    let left = root.prove_l1(&inst, &keys, &child, &[Shown::Left; 3], Opening1::COMMON, &closing::room(), [65; 32]).unwrap();
+    let left = root.prove_l1(&inst, &keys, &child, &[Shown::Left; 3], Opening1::EVERYDAY, [65; 32]).unwrap();
 
     let programs = room_programs(closing::ROOT);
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());

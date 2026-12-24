@@ -105,8 +105,6 @@ pub const CLAIMS_STUCK: u8 = 86;
 pub const CLAIMS_OPENED: u8 = 87;
 /// A leg under a book's key, by a finished check of a proof of it ([`crate::claim_run::proven_leg`]).
 pub const CLAIMS_PROVED: u8 = 89;
-/// A leg of a child ledger's account, by a finished check of the child's own batch ([`crate::claim_run::child`]).
-pub const CLAIMS_CHILD: u8 = 95;
 /// A leg of an account of private notes ([`crate::claim_run::shielded`]): begin it, go on with it, take a finished check of one of its proofs from the verifier's program,
 /// and show the leg of the pool that it gave an order.
 pub const CLAIMS_NOTES: u8 = 101;

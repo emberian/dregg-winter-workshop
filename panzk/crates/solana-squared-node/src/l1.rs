@@ -1802,8 +1802,6 @@ mod settling;
 pub use settling::{most_at_once, word_fits};
 use settling::{Check, Steps, Work};
 
-#[path = "l1_below.rs"]
-mod below;
 #[path = "l1_slab.rs"]
 mod slab;
 #[path = "l1_notes.rs"]

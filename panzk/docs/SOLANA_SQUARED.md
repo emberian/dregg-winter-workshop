@@ -223,12 +223,11 @@ documentation says what the program and the account have to be.
   (`GET /child/<number>`). So when whoever collected its messages is gone, the holder signs the way home and anybody makes the batch. What was run and not settled has not happened.
   `solana-squared localnet up --layers crossing_counter.so` shows it on a page.
   A vault of the first kind settles this. One that takes nobody's word has no Solana programs on its ledger, and settles the ledgers inside it as the next item says.
-* **Ledgers under keys, by their own proofs** (`step::child`, Lean `ChildSettles`). A batch of a child is a leg that the parent's proof leaves as a claim. Solana establishes it with `CLAIMS_CHILD`
-  (`claim_run::child`), from a check that it finished of the child's own proof, made for the same key as the parent's: the instance, the roots, the entries and the exits are the check's. The claims
-  that the child's batch leaves, legs of its own children among them, are established by the same calls in an account opened for the child's name where a vault's address would stand. So one book, one key
-  and one instruction serve every depth, at the price of one check a ledger. The salt of the parent's transaction is of all that the child took in and paid. An exit of the child is an exit of that
-  transaction, or with the data `LANDING` it is for the one other account in it. A node has it as `settle_below` (`solana-squared-node/src/below.rs`), does the child's acts itself and gives its state
-  (`GET /ledger/<account>/…`); `solana-squared ledger` runs one ([the guide](../../docs/guide/ledgers.md)). A program that checks the child's proof inside the parent's run would discharge the same claim.
+* **Ledgers under keys, in one proof** (`step::child`, `step::closing`, Lean `ChildSettles`, `SolanaSquaredClosingTree`). A batch of a child is a leg that the step book leaves as a claim. The closing takes the batch's proof
+  and beside it the child's, a proof under the same keys which leaves nothing, by the one verifier; compares the instance, the roots, the entries and the exits with the leg; and states the batch without the claim. The child's
+  own children went into its proof in the same way, so one program serves every depth, and Solana checks one proof and hears of no child. The key of a child's account names the program and the keys (`ledgerKey`). The salt of
+  the parent's transaction is of all that the child took in and paid. An exit of the child is an exit of that transaction, or with the data `LANDING` it is for the one other account in it. A node has it as `settle_below`
+  (`solana-squared-node/src/below.rs`), does the child's acts itself and gives its state (`GET /ledger/<account>/…`); `solana-squared ledger` runs one ([the guide](../../docs/guide/ledgers.md)).
 * **When the committee is gone**, and the vault is wound out (section 6, either kind), `crossing::ESCAPE` lands it out of the last settled state, following it through up to two instances further down, out of
   none of which more is paid than the ledger above it holds for it; and `crossing::RECLAIM` one that no batch took in. Both are anybody's.
 * **As what it became.** An account comes home with the owner it has then. Where that is another program than the one it left with, that program's accounts have to cross to this
@@ -704,7 +703,7 @@ network with Solana programs every member runs a message's programs again; nothi
 | `SolanaSquaredBook/Sound.settles`, `settles_with_claims` | An accepted run of the book is a run of the kernel between the two roots, given the claims | `step.rs`, `step/claims.rs`, `StepChain::verify` |
 | `SolanaSquaredBook/Liveness.deposit_never_blocks`, `Pays.step_pays` | No deposit blocks the queue; who signs a leg signs who is paid | `Batch::deposit`, `tx_of` |
 | `SemVmHiddenSolanaSquared.solanaSquared_hiding_proof_settles`, `hiding_settles_with_claims` | From the hiding proof's checks to the kernel, but for a stated share of the coins | `sem_vm`'s verifier |
-| `ChildSettles.every_ledger_runs`, `child_goes_by_its_batches`, `no_more_out_than_in` | A ledger settled in another by its own proof, at any depth: it runs, its account above moves by its batches alone, and it pays out no more than it took in | `claim_run::child` |
+| `SolanaSquaredClosingTree.tree_runs`, `a_ledgers_leg_is_its_own`, `ChildSettles.no_more_out_than_in` | A ledger settled in another inside its proof, at any depth: it runs, its account above moves by its batches alone, and it pays out no more than it took in | `step::closing` |
 | `FractalSolanaSquared.zoda_header_is_da_and_pcs`, `handoff_chain_from_anchor_unique` | The 144 bytes serve for the opening that a light client checks and as a commitment; one chain of rosters from an anchor | `batch.rs`, `operator.rs`, `step/settle.rs` |
 | `FractalSolanaSquared.broken_promise_is_convicted`, `History.at_settled`, `BlindSequencing.honest_operator_breaks_no_promise` | One promise convicts the operator that settled another batch, while the vault has its digest; the promise of a locked batch is always kept | `staking.rs` `slash`, `bridge_vault::settled_digest` |
 | `FractalSolanaSquared.honest_staker_convicted_only_by_forgery`, `capacity_law_on_burn` | The judge convicts an honest staker only by a forgery; value at risk against the bond | `operator.rs`, `staking.rs` |

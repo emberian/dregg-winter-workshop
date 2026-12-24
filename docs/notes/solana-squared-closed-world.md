@@ -70,9 +70,9 @@ the pieces are there (`accepted_binary`, the soundness of the opening and of the
 
 ## Three statements
 
-**A settlement of many batches is one of these.** A vault with the key of roots takes up to 64 batches by one proof of their proofs. `SolanaSquaredFoldSound.root_settles_on_l1`: if the proof's statement is that of a tree of folds of any
-depth over batches (`Proved`), then L1's settlement by it is what `BatchSpan.span_settles_on_l1` says of one run over all of them, with that theorem's words: some actions of the kernel lead from the vault's root to the one after the last batch, with all their
-entries and all their exits, on what L1 saw itself, and through the root that each batch left. For the vault it is one step of the model, with all the exits in it. What it takes for granted beyond a batch's proof is `Proved`: that a proof which a fold's program
+**A settlement of many batches is one of these.** A vault with the key of roots takes up to 64 batches by one proof of their proofs. `SolanaSquaredClosingTree.root_settles_on_l1`: if the proof is the root of a tree of
+batches, folds of them and closings that take in the proofs of markets, of orders and of ledgers inside, in any order and to any depth (`Proofs`, `tree_runs`), then some actions of the kernel lead from the vault's root to the one after the last batch, with all their
+entries and all their exits, on what L1 saw itself and on what the proof showed, and through the root that each batch left. Each leg of a ledger inside is of batches of which the same holds. For the vault it is one step of the model, with all the exits in it. What it takes for granted beyond a batch's proof is `Proofs`: that a proof which a fold's program
 accepted inside a circuit has a run behind it, also where the verifier's hash is the one computed there. `StraightlineTreeReduction` extracts the tree under the assumption `NodeSound`, which nobody has proved. The certificate that comes with it is the last batch's.
 Its header has a rolling hash over the digests of all batches before it, and the vault asks that the digests it is given come to that, so whoever signed it signed each of them, or two hashed inputs collide.
 

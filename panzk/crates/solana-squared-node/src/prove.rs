@@ -211,7 +211,9 @@ fn name_of(j: &ProverJob) -> String {
         ProverJob::L1TransparentSpan { first_seq, room_name, .. } => format!("batch {first_seq} for L1 in {}", crate::l1::room_name(room_name)),
         ProverJob::PermissionlessDaFallback { seq, .. } => format!("lapsed batch {seq}"),
         ProverJob::Child { seq, .. } => format!("batch {seq} to be folded"),
-        ProverJob::Fold { first_seq, last_seq, root_key, .. } => format!("batches {first_seq} to {last_seq} {}", if root_key.is_some() { "for L1, as one" } else { "folded" }),
+        ProverJob::Fold { first_seq, last_seq, .. } => format!("batches {first_seq} to {last_seq} folded"),
+        ProverJob::Root { first_seq, last_seq, .. } if first_seq == last_seq => format!("batch {first_seq} for L1, with the ledgers inside it"),
+        ProverJob::Root { first_seq, last_seq, .. } => format!("batches {first_seq} to {last_seq} for L1, as one"),
     }
 }
 
