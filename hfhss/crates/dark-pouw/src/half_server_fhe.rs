@@ -19,7 +19,7 @@
 //! * **Flooding** hides the ciphertext noise, which otherwise carries the helper's own earlier encryption noise
 //!   convolved with the earlier blinded table. The channel is statistical: one query leaks at most
 //!   `delta / (2 F + 1)` in total variation, where `delta` is the public worst-case bound on the unflooded noise and
-//!   `F` the flood radius. With `q ~ 2^54` and `M = 64` this is about `2^-20` per lookup, not negligible; the server
+//!   `F` the flood radius. With `q ~ 2^58`, `M = 64` and `n = 2048` the key switch alone makes this `2^-19` per lookup, not negligible; the server
 //!   accumulates the bound and refuses to exceed [`HalfParams::leak_budget_log2`].
 //! * **Re-randomisation** under `pk_h` hides the `a` part of the key switch, which is a public function of the
 //!   input ciphertext.
@@ -77,9 +77,13 @@ use crate::xof::{ds, Digest, FieldStream, SeedSource, Ts};
 
 /// Ciphertext modulus of the scalar sent to the helper is `2^HALF_WIRE_BITS`.
 pub const HALF_WIRE_BITS: u32 = 22;
-/// Key switching gadget `(2^11)^5 >= 2^55 > q`.
+/// Bits of a residue mod `Q_STREAM` on the wire.
+const Q_BITS: usize = (u64::BITS - Q_STREAM.leading_zeros()) as usize;
+/// Key switching gadget: `(2^11)^6 > q`, so every digit is at most `2^10`, which [`HalfParams::ks_noise_bound`] takes for granted
+/// (Lean `gadget_covers`).
 pub const HALF_Z_BITS: u32 = 11;
-pub const HALF_ELL: usize = 5;
+pub const HALF_ELL: usize = 6;
+const _: () = assert!(HALF_Z_BITS as usize * HALF_ELL > Q_BITS);
 /// Lower bound on the fraction of helper queries that are canaries, in permille.
 pub const HALF_CANARY_PERMILLE: usize = 10;
 /// Default cap on the accumulated noise-channel total variation of one request: `2^-8`.
@@ -184,17 +188,17 @@ impl HalfParams {
 
     /// Wire bytes of one helper answer.
     pub fn answer_bytes(&self) -> usize {
-        (2 * self.n * 54).div_ceil(8)
+        (2 * self.n * Q_BITS).div_ceil(8)
     }
 
     /// Wire bytes of the client's upload to the server: `pk_c`, `pk_h` (seeded `a`) and `ksk` (seeded `a`).
     pub fn server_upload_bytes(&self) -> usize {
-        32 + ((2 + HALF_ELL) * self.n * 54).div_ceil(8)
+        32 + ((2 + HALF_ELL) * self.n * Q_BITS).div_ceil(8)
     }
 
     /// Wire bytes of the client's ticket to the helper: `pk_c`, `pk_h` (seeded `a`) and the helper seed.
     pub fn helper_ticket_bytes(&self) -> usize {
-        96 + (2 * self.n * 54).div_ceil(8)
+        96 + (2 * self.n * Q_BITS).div_ceil(8)
     }
 
     fn gadget(&self) -> StreamParams {

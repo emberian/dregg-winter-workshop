@@ -80,6 +80,7 @@ import Hfhss.BonsaiPolicy
 import Hfhss.BonsaiSyndrome
 import Hfhss.RadioLock
 import Hfhss.PartialUplift
+import Hfhss.HalfServerFhe
 import Hfhss.C127SingleServerFhe
 import Hfhss.Dec5Cryptanalysis
 import Hfhss.ConsensusTicketSound
