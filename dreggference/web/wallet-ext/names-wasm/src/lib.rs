@@ -5,7 +5,7 @@
 //! * [`Desk`] looks names up, by the whole directory or by private queries, against the state of the directory's account, which `wallet.wasm` has checked under a
 //!   certified header; and it keeps the book of petnames. It has no secret but the keys of its queries.
 //!
-//! The module imports nothing: what it is given it can send nowhere. A request is JSON beside one blob of bytes, and so is an answer.
+//! The module imports four calls of a GPU, which take numbers and give numbers (`dreggference/web/webgpu-prover`): what it is given it can send nowhere. A request is JSON beside one blob of bytes, and so is an answer.
 
 use dsig_binfield::BinZkProfile;
 use oblivious_naming::job::Job;
@@ -16,6 +16,10 @@ use oblivious_naming::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[cfg(target_arch = "wasm32")]
+#[path = "../../../webgpu-prover/wasm/src/device.rs"]
+mod device;
 
 #[cfg(target_arch = "wasm32")]
 getrandom_02::register_custom_getrandom!(no_randomness);
@@ -305,7 +309,7 @@ mod exports {
     #[unsafe(no_mangle)]
     extern "C" fn ssq_prove(p: *mut u8, n: usize) -> u64 {
         let mut job = take(p, n);
-        let answer = super::prove(&job);
+        let answer = super::device::public_on_gpu(|| super::prove(&job));
         zeroize::Zeroize::zeroize(&mut job);
         give(match answer {
             Ok(b) => [&[0][..], &b].concat(),

@@ -111,7 +111,8 @@ from `pqtr-sched`.
   that come home: `solana-squared claim` does, for anybody.
 * The address of the wallet has room for one account on the ledger: a public one, for orders, or a Solana account, for messages. Whoever is
   first makes the account at an address. The wallet pays nothing into one that is not under its key.
-* The proof is made on the CPU. `../webgpu-prover` would save about a quarter of the time, and a GPU's driver would see the note that is spent.
+* In a page of ours the proof is made on the browser's cores, with a GPU for jobs on numbers that the proof's verifier has as well: a GPU's driver sees nothing of the note
+  ([which](../webgpu-prover/README.md#what-the-gpu-sees)). The extension has one thread and no GPU.
 * A spend takes one note. The wallet does not join two notes to make an amount.
 * The ledger chooses the proof's parameters, and the approval names them.
 * In the extension the prover holds the background's one thread until the proof is made, about a second, and the approval window stays in

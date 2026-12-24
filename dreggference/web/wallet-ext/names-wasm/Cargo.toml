@@ -9,7 +9,12 @@ description = "Handles of a Solana² ledger in a browser: registering one, looki
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# For shared memory (`wasm32-wasip1-threads`): the engine runs on the threads that `webgpu-prover/threads.ts` gives it.
+threads = ["dsig-field/wasm-threads"]
+
 [dependencies]
+dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
 oblivious-naming = { path = "../../../crates/oblivious-naming", default-features = false }
 dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
 hex = "0.4"

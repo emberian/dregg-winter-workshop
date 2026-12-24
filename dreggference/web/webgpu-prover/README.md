@@ -1,8 +1,7 @@
-# BinPcs proofs on the browser's GPU
+# BinPcs proofs on the browser's cores and GPU
 
-The parallel stages of a `BinPcs` prover run on WebGPU, on the user's device. The proof is the same bytes with the GPU and
-without, and the verifier is not changed. Proving a spend of a shielded note (`Pool5Spend`, the wallet's prover) takes 25 to 37
-percent less time on one thread, and committing to a large table is about nine times faster.
+A prover of the page runs on the threads that the browser has, and its parallel stages on WebGPU, all on the user's device. The proof is
+the same bytes with any of them, and the verifier is not changed.
 
 ## What the GPU does
 
@@ -21,6 +20,23 @@ device has.
 The sum-checks stay on the CPU. An opening folds its first five or six variables on tables of 32 or 64 positions, and what is
 left takes 2.5 ms for a table of 2^18 words. Each round would wait for the GPU once, and a round trip takes 1.5 ms or more.
 
+## What the threads do
+
+`threads.ts` is the host of a module that is built for `wasm32-wasip1-threads`: it starts the workers, answers `wasi.thread-spawn`, and gives Rust's
+standard library a clock, randomness and two variables. The engine's own pool (`dsig_field::par`) does the rest. Shared memory needs a page that is
+cross-origin isolated, as `solana-squared front` serves it. In any other a page fetches the module for one thread, which the extension has as well.
+
+`run.ts` puts the two together for a worker of the page: each proof has an instance, its threads and its memory for itself, and they go when the proof is
+made. When the GPU fails the proof is made again without it. A thread that stops says so on a channel, since whoever waits for it can say nothing, and
+the page then ends all of them.
+
+## What the GPU sees
+
+A GPU's driver sees what it is given. The coefficients of a committed table hold the witness. So a wallet's proofs give the GPU only jobs on numbers that
+the proof's verifier has as well (`device::WebGpu::PUBLIC`): the product and the rank of the check of an opening's coins, whose matrices are functions of the
+transcript's challenges (`UniformPlan::general_position` reads nothing of the table), and the grinding, whose state is the transcript's. That is most of
+what the GPU saves on a proof of this size. The studio's pieces have their codes made there too (`WebGpu::ALL`).
+
 ## What is checked
 
 * A wrong code or tree makes a proof its verifier refuses, where the queries open it. Elsewhere it is not in the proof.
@@ -28,26 +44,21 @@ left takes 2.5 ms for a table of 2^18 words. Each round would wait for the GPU o
   certified from below by the factors. One reported too low makes the prover try again.
 * A device that is lost, runs out of memory or does not answer throws a `GpuError`. Nothing is computed again on the CPU.
 
-These catch faults. The GPU and its driver see the coefficients of the committed table, which hold the witness, so use this on a
-device you trust with it. The shared buffer, and the
+These catch faults. The shared buffer, and the
 GPU's buffers that held the table, are zeroed after each job, and dropped when one fails. Copies a browser or a driver makes on
 the way are out of reach. The worker has no network code.
 
 ## Use it
 
-`dsig_binfield::pcs::with_code_device` runs a prover with a `BinCodeDevice`; `wasm/src/device.rs` is the one for WebGPU
-(`with_webgpu`). On the page's side, in the worker that runs the prover's module:
+```ts
+import { compiled, run } from "./run";
 
-```js
-import { GpuError, openGpu } from "./bridge.js";
-
-const gpu = await openGpu(deviceUrl);          // a GpuError when there is no hardware adapter
-const { exports } = await WebAssembly.instantiate(module, { ...imports, dregg_gpu: gpu.imports(() => exports.memory) });
-gpu.proving(() => exports.prove(...));
+const module = await compiled({ one: urlOfOneThread, threads: urlOfThreads });   // one of them is fetched
+const proof = await run(module, channelName, (exports, { gpu, threads }) => { … });
 ```
 
-`deviceUrl` serves `device.js` bundled with its shaders as text. The page must be cross-origin isolated. After a `GpuError` drop the
-module's instance.
+In Rust, `dsig_binfield::pcs::with_code_device` runs a prover with a `BinCodeDevice`; `wasm/src/device.rs` is the one for WebGPU. The host says that
+there is a GPU by calling `ssq_gpu`. `wallet-ext/module.sh` builds a prover's module both ways.
 
 ## Measure it
 
@@ -55,14 +66,34 @@ With Chrome, the web dependencies, and Playwright where Node finds it (`NODE_PAT
 
 ```sh
 ./build.sh
+node bench.mjs --only=spend --rounds=7          # the prover alone, warm; --trace prints its phases
 node bench.mjs --only=commit --rounds=9
-node bench.mjs --only=spend --rounds=11
 node bench.mjs --tamper
+node ../scripts/provers-check.mjs --rounds=5    # the page's workers, with all modules in ../src/wasm
 ```
 
-`--trace` prints the prover's phases. December 22, 2026, Chrome 161.0.8212.0 headless on an Apple M2 Max (adapter `apple`, `metal-3`,
-not a fallback), median and best in ms. Other work kept the machine's load above 100 on 12 cores, so read the ratios with
-care.
+December 24, 2026, Chrome 162 headless on an Apple M2 Max (12 cores, adapter `apple`, `metal-3`), the machine otherwise at a load of 10 to 20.
+
+What a visitor waits for once the module is there: a new worker, an instance of its own, the circuit read, the proof, and the check that the prover makes of it.
+Median of five, ms. The bytes are the same in each row, and the page's own thread is held for 6 to 14 ms at most.
+
+| Proof | 1 thread | 8 threads | 8 threads and GPU |
+|---|---|---|---|
+| A spend of a private note, 80 bits | 683 | 235 | 244 |
+| The same, 128 bits | 602 | 208 | 225 |
+| A spend for the program on Solana, 80 bits | 2,731 | 1,007 | 1,007 |
+| The same, 128 bits | 3,440 | 1,132 | 1,133 |
+
+The prover alone, warm:
+
+| `Pool5Spend` of a swap intent | Proof | CPU, 1 thread | CPU, 4 threads | GPU, 1 thread | GPU, 4 threads | GPU, 8 threads |
+|---|---|---|---|---|---|---|
+| Everyday80 | 104,312 B | 549 | 199 | 389 | 171 | 151 |
+| Standard128 | 177,272 B | 477 | 179 | 297 | 148 | 142 |
+
+So the threads give most of it, and the GPU helps most where there are few of them: with eight fast cores what it saves is what it takes to open the device.
+
+Commitments, December 22, on the same machine at a load above 100, median and best in ms: read the ratios with care.
 
 | Commitment | CPU, 1 thread | CPU, 4 threads | GPU, 1 thread | GPU, 4 threads |
 |---|---|---|---|---|
@@ -74,17 +105,8 @@ care.
 
 The parameters choose the rate for each size. The last two rows encode to the same length, 2^20 symbols.
 
-| `Pool5Spend` of a swap intent | Proof | CPU, 1 thread | CPU, 4 threads | GPU, 1 thread | GPU, 4 threads |
-|---|---|---|---|---|---|
-| Everyday80 | 104,152 B | 600.8 (584.7) | 298.1 (253.4) | 448.2 (441.3) | 254.9 (245.8) |
-| Standard128 | 177,640 B | 563.4 (522.9) | 260.8 (235.9) | 357.4 (325.0) | 206.1 (191.9) |
+The committed table of a spend is 2^15 words: its code and tree are about 20 of the 550 ms on one thread. The check of the coins is 245, and is
+where the GPU helps. What is left is mostly the word constraints' inner sum-check (`word inner` in the trace).
 
-The committed table of a spend is 2^15 words: its code and tree are about 25 of the 600 ms. The check of the coins was 270, and is
-where the GPU helps. What is left is mostly the word constraints' inner sum-check (`word inner` in the trace) and the first
-stage of the opening (`Gamma`).
-
-The modules are 3,443,655 bytes (1,299,888 gzipped) and, for threads, 3,508,844 (1,306,999). `device.js` with its 21,050 bytes of
-WGSL is 28,437 (9,605).
-
-The Solana verifier's proof of the same circuit (`dsig-solana-wire`) is another prover, over the tower basis with Keccak-256, and does
-not use this.
+The Solana verifier's proof of the same circuit (`dsig-solana-wire`) is another prover, over the tower basis with Keccak-256. It has the
+threads and makes no job for the GPU.

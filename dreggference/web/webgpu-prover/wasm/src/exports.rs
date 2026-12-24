@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 
 use crate::device::{WebGpu, with_webgpu};
-use crate::workload::{PROFILES, Table, check, intent, prove};
+use crate::workload::{PROFILES, Table, check, intent, job, prove};
 
 thread_local! {
     static ANSWER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -67,4 +67,10 @@ extern "C" fn check_spend(profile: usize) -> u32 {
         Ok(()) => 0,
         Err(e) => answer(Err(e)),
     }
+}
+
+/// The wallet's job of the spend, for the page's own prover (`scripts/provers-check.mjs`).
+#[unsafe(no_mangle)]
+extern "C" fn spend_job(profile: usize, l1: u32) -> u32 {
+    answer(Ok(job(PROFILES[profile], l1 != 0)))
 }

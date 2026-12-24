@@ -17,13 +17,13 @@ const rounds = Number(process.argv.find((a) => a.startsWith("--rounds="))?.slice
 const PROFILES = ["Everyday80", "Standard128"];
 
 const files = new Map([["/", ["text/html", '<!doctype html><link rel="icon" href="data:,">']]]);
-for (const [name, entry] of [["/bench-worker.js", "bench-worker.js"], ["/device.js", "device.js"], ["/thread.js", "thread.js"]]) {
+for (const [name, entry] of [["/bench-worker.js", "bench-worker.js"], ["/device.js", "device.js"], ["/thread.worker.ts", "thread.worker.ts"]]) {
   const { outputFiles } = await build({
     entryPoints: [resolve(here, entry)], bundle: true, format: "esm", minify: true, write: false, loader: { ".wgsl": "text" },
   });
   files.set(name, ["text/javascript", outputFiles[0].contents]);
 }
-for (const name of ["prover.wasm", "prover-threads.wasm"]) files.set("/" + name, ["application/wasm", await readFile(resolve(here, "dist", name))]);
+files.set("/prover.wasm", ["application/wasm", await readFile(resolve(here, "dist/prover.wasm"))]);
 console.log("bytes (gzip):", [...files].filter(([n]) => n !== "/").map(([n, [, b]]) => `${n.slice(1)} ${b.length} (${gzipSync(b).length})`).join(", "));
 
 const server = createServer((request, response) => {
@@ -67,7 +67,7 @@ try {
     provers[who]?.terminate();
     provers[who] = new Worker("/bench-worker.js", { type: "module" });
     return ask(who, "start", options);
-  }, [who, { url: count > 1 ? "/prover-threads.wasm" : "/prover.wasm", count, useGpu, trace: flags.has("--trace") }]);
+  }, [who, { count, useGpu, trace: flags.has("--trace") }]);
   const call = (who, name, args, tamper) => page.evaluate(([who, rest]) => ask(who, "call", rest), [who, { name, args, tamper }]);
   const answer = (who) => page.evaluate((who) => ask(who, "answer"), who);
   const good = async (who, r) => {
@@ -77,7 +77,7 @@ try {
 
   // The least code that goes to the GPU, in elements of GF(2^64).
   const LEAST = Number(process.argv.find((a) => a.startsWith("--least="))?.slice(8) ?? 2 ** 16);
-  const modes = [["CPU, 1 thread", 1, 0], ["CPU, 4 threads", 4, 0], ["GPU, 1 thread", 1, LEAST], ["GPU, 4 threads", 4, LEAST]];
+  const modes = [["CPU, 1 thread", 1, 0], ["CPU, 4 threads", 4, 0], ["GPU, 1 thread", 1, LEAST], ["GPU, 4 threads", 4, LEAST], ["GPU, 8 threads", 8, LEAST]];
   console.log(await browser.version(), await page.evaluate(() => navigator.userAgent));
   for (const [who, count, least] of modes) {
     const adapter = await start(who, count, least > 0);

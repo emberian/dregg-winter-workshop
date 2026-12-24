@@ -9,7 +9,8 @@
 //! * [`HeldNotes`]: that notes which are held are innocent, for one reader, without saying which notes.
 //!
 //! The module is apart from the wallet's because it is large: it is loaded when a job is approved, and dropped after it. It imports
-//! nothing, so it has no way to send what it is given anywhere.
+//! four calls of a GPU, which take numbers and give numbers (`dreggference/web/webgpu-prover`), so it has no way to send what it is
+//! given anywhere; and those calls get only what a proof's verifier has too (`device::WebGpu::PUBLIC`).
 
 use zeroize::Zeroize;
 
@@ -35,6 +36,10 @@ pub mod partition_key;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_split.rs"]
 #[allow(dead_code)]
 pub mod partition_split;
+
+#[cfg(target_arch = "wasm32")]
+#[path = "../../../webgpu-prover/wasm/src/device.rs"]
+pub mod device;
 
 pub mod credentials;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/pool5_joinsplit_poi.rs"]
@@ -242,7 +247,7 @@ mod exports {
     /// was proved ([`super::prove`]) or why nothing was.
     #[unsafe(no_mangle)]
     extern "C" fn ssq_prove(p: *mut u8, n: usize) -> u64 {
-        answered(p, n, super::prove)
+        answered(p, n, |b| super::device::public_on_gpu(|| super::prove(b)))
     }
 
     /// [`super::check`], answered as [`ssq_prove`] is: a byte, zero when the proof holds, and then nothing or why it does not.

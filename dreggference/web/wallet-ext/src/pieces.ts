@@ -25,8 +25,8 @@ export type Held = Piece & { mine: Mine | null };
 /** The traits by their numbers: the rarity, the light pixels in 256ths, the detail, the palette. */
 export const traitsOf = (word: string): number[] => [0, 8, 16, 24].map(at => Number(BigInt(word) >> BigInt(at) & 0xffn));
 
-/** What a proof was made on: the name of a GPU, or null for the processor alone. */
-export type Proved<T> = Answer<T> & { ms: number; checkMs: number; gpu: string | null };
+/** What a proof was made on: threads of the processor, and the name of a GPU or null. */
+export type Proved<T> = Answer<T> & { ms: number; checkMs: number; gpu: string | null; threads: number };
 export type Asked = { request: string | Record<string, unknown>; blob?: Uint8Array };
 /** The module, wherever it runs. */
 export interface Runner {

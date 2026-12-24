@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Build one of the provers' modules from its directory's sources and Cargo.lock: `prover-wasm`, `names-wasm` or `art-wasm`.
+#   nice wallet-ext/module.sh CRATE OUT_DIR [threads]
+# writes OUT_DIR/CRATE.wasm, for one thread, which the extension has; and with `threads` OUT_DIR/CRATE.threads.wasm as well, for shared memory, which a page fetches in its
+# place where the browser gives it threads (`webgpu-prover/run.ts`).
+set -euo pipefail
+CRATE="$1"; mkdir -p "$2"; OUT="$(cd "$2" && pwd)"; THREADS="${3:-}"
+cd "$(dirname "$0")/$CRATE-wasm"
+ROOT="$(cd ../../../.. && pwd)"
+# The linker exports every `no_mangle` function of the crates it links. The module's interface is these.
+case "$CRATE" in
+  prover) INTERFACE="ssq_alloc ssq_prove ssq_check ssq_gpu" ;;
+  names | art) INTERFACE="ssq_alloc ssq_free ssq_prove ssq_call ssq_gpu" ;;
+  *) echo "no such module: $CRATE" >&2; exit 2 ;;
+esac
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target/wallet-wasm}"
+REGISTRY="${CARGO_HOME:-$HOME/.cargo}"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+module() { # NAME TARGET FEATURES LINK CARGO_FEATURES EXPORTS
+  RUSTFLAGS="-C target-feature=+simd128,+bulk-memory $4 --remap-path-prefix=$ROOT=workshop --remap-path-prefix=$REGISTRY=cargo --remap-path-prefix=$(rustc --print sysroot)=rust" \
+    cargo build --release --locked --target "$2" -j"${CARGO_BUILD_JOBS:-4}" $5
+  for e in memory $INTERFACE $6; do printf '{"name":"%s","export":"%s","root":true}\n' "$e" "$e"; done | paste -sd, - | sed 's/.*/[&]/' > "$WORK/interface.json"
+  local features="--enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals $3" size packed
+  # shellcheck disable=SC2086
+  wasm-metadce $features -f "$WORK/interface.json" "$CARGO_TARGET_DIR/$2/release/solana2_$CRATE.wasm" -o "$WORK/$1" > /dev/null
+  # shellcheck disable=SC2086
+  wasm-opt $features -O3 "$WORK/$1" -o "$OUT/$1"
+  size="$(wc -c < "$OUT/$1" | tr -d ' ')"
+  # What a browser fetches (`scripts/pack.mjs`). Building dsig-slab for size takes a tenth off it, and a quarter more time a proof.
+  packed="$(node -e 'const z = require("node:zlib"), { constants: c } = z; console.log(z.brotliCompressSync(require("node:fs").readFileSync(process.argv[1]), { params: { [c.BROTLI_PARAM_LGWIN]: 24 } }).length)' "$OUT/$1")"
+  [ "$packed" -lt 1500000 ] || { echo "$1 is $packed bytes under Brotli, over 1,500,000" >&2; exit 1; }
+  ! grep -qa -e "$HOME" "$OUT/$1" || { echo "$1 names $HOME" >&2; exit 1; }
+  echo "$OUT/$1 $size bytes, $packed under Brotli"
+}
+
+module "$CRATE.wasm" wasm32-unknown-unknown "--zero-filled-memory --memory-packing" "" "" ""
+# `webgpu-prover/threads.ts` makes the memory, of these sizes.
+[ -z "$THREADS" ] || module "$CRATE.threads.wasm" wasm32-wasip1-threads "--enable-threads" \
+  "-C link-arg=--initial-memory=33554432 -C link-arg=--max-memory=1073741824" "--features threads" "_initialize wasi_thread_start"

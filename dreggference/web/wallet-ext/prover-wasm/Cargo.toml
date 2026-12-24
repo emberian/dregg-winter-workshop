@@ -12,6 +12,10 @@ crate-type = ["cdylib", "rlib"]
 test = false
 doctest = false
 
+[features]
+# For shared memory (`wasm32-wasip1-threads`): the engine runs on the threads that `webgpu-prover/threads.ts` gives it.
+threads = ["dsig-field/wasm-threads"]
+
 [dependencies]
 dregg-authmesh = { path = "../../../../identity/crates/dregg-authmesh" }
 dregg-tab = { path = "../../../../identity/crates/dregg-tab", default-features = false, features = ["alloc"] }
@@ -20,7 +24,7 @@ dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
 dsig-mldsa = { path = "../../../../dsig-v2/crates/dsig-mldsa" }
 dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
 dsig-slab = { path = "../../../../dsig-v2/crates/dsig-slab" }
-dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
+dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std", "tables-at-start"] }
 dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["std"] }
 zeroize = "1"
 

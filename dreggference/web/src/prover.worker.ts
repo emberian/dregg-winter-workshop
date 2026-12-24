@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The wallet's prover beside this page, one worker a proof.
-import { fetched, prover, serveProver } from "../wallet-ext/src/prover";
-import artModule from "./wasm/art.wasm?url";
-import namesModule from "./wasm/names.wasm?url";
-import proverModule from "./wasm/prover.wasm?url";
+// The wallet's prover beside this page, one worker a proof, on the browser's cores and GPU. The GPU gets nothing that the proof's verifier has not (`ssq_gpu`).
+import { type Exports, STOPPED, answered, moduleOf, serveProver } from "../wallet-ext/src/prover";
+import { compiled, run } from "../webgpu-prover/run";
+import { provers } from "./provers";
 
-serveProver(prover(() => fetched(proverModule), () => fetched(namesModule), () => fetched(artModule)));
+serveProver(async (job, stopped) => {
+  try {
+    return await run(await compiled(moduleOf(job, provers)), stopped, (exports, { gpu }) => {
+      const x = exports as unknown as Exports;
+      if (gpu) x.ssq_gpu();
+      return answered(x, job);
+    });
+  } catch (e) { throw e instanceof WebAssembly.RuntimeError ? new Error(STOPPED) : e; } finally { job.fill(0); }
+});

@@ -14,6 +14,8 @@ export class Desk {
     x = (await WebAssembly.instantiate(compiled, imports(() => x!.memory))).exports as unknown as Exports;
     return new Desk(x);
   }
+  /** Of an instance that is made already. */
+  static of(exports: WebAssembly.Exports): Desk { return new Desk(exports as unknown as Exports); }
   #put(b: Uint8Array): number {
     const p = this.#x.ssq_alloc(b.length);
     new Uint8Array(this.#x.memory.buffer, p, b.length).set(b);

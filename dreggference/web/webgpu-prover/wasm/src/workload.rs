@@ -6,8 +6,8 @@ use dsig_binfield::pcs::{commit, lane_evals, open, verify};
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinCommitment, BinExt, BinPcsParams, BinProverState, BinTarget, BinTranscript, BinZkProfile, Destination, GF2_64};
 use dsig_field::rng::XofRng;
-use solana2_prover::shielded_note::{Offer, Owned, Spending, intent_notes, note_asset, owner_of, swap_binding};
-use solana2_prover::shielded_spend::Spend;
+use solana2_prover::shielded_note::{Job, Offer, Owned, Spending, intent_notes, note_asset, owner_of, swap_binding, wide_circuit};
+use solana2_prover::shielded_spend::{Spend, l1_spend_key, spend_circuit};
 
 pub const PROFILES: [BinZkProfile; 2] = [BinZkProfile::Everyday80, BinZkProfile::Standard128];
 const SCOPE: [u8; 32] = [7; 32];
@@ -30,6 +30,13 @@ pub fn intent() -> Spending {
     let made = intent_notes(42, &owned, &offer, (owner, [16; 24])).expect("the note covers the offer");
     let binding = swap_binding(&SCOPE, &[17; 50], 1_000);
     Spending::new(SCOPE, binding, &owned, at, &tree, made, 0).expect("the note is in the tree")
+}
+
+/// The spend of [`intent`] as the wallet hands it to `prover.wasm`: for whoever checks it here, or with `l1` for the program on Solana that does.
+pub fn job(profile: BinZkProfile, l1: bool) -> Vec<u8> {
+    let circuit = if l1 { wide_circuit(&l1_spend_key().1) } else { *spend_circuit().digest50() };
+    let j = Job { profile, seed: [7; 32], circuit, spending: intent() };
+    j.to_bytes().expect("a profile of the wallet's").to_vec()
 }
 
 pub fn prove(s: &Spending, profile: BinZkProfile, seed: [u8; 32]) -> Result<Vec<u8>, String> {

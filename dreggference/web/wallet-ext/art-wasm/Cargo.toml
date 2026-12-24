@@ -9,6 +9,10 @@ description = "The Solana² wallet's studio of private generative pieces, for wa
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# For shared memory (`wasm32-wasip1-threads`): the engine runs on the threads that `webgpu-prover/threads.ts` gives it.
+threads = ["dsig-field/wasm-threads"]
+
 [dependencies]
 dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
 dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }

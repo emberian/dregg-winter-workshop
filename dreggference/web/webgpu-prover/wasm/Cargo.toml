@@ -9,12 +9,8 @@ description = "BinPcs commitments on the browser's GPU, and the measurements of 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[features]
-# Shared-memory build (`wasm32-wasip1-threads`): the CPU stages run on the page's worker pool.
-threads = ["dsig-field/wasm-threads"]
-
 [dependencies]
-dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
+dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["wasm-threads"] }
 dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
 dsig-slab = { path = "../../../../dsig-v2/crates/dsig-slab" }
 dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["std"] }

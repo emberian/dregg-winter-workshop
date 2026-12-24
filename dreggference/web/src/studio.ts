@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Where this page runs the studio's module: `studio.worker.ts`. The module is fetched when somebody opens the studio.
 import { Pieces, type Runner } from "../wallet-ext/src/pieces";
-import { fetched } from "../wallet-ext/src/prover";
+import { STOPPED } from "../wallet-ext/src/prover";
+import { type Compiled, compiled as compile } from "../webgpu-prover/run";
+import { provers } from "./provers";
 import type { FromWorker, ToWorker } from "./studio.worker";
-import artModule from "./wasm/art.wasm?url";
 
-let module: Promise<WebAssembly.Module> | undefined;
-const compiled = () => module ??= fetched(artModule).then(b => WebAssembly.compile(b)).catch(e => { module = undefined; throw e; });
+let module: Promise<Compiled> | undefined;
+const compiled = () => module ??= compile(provers.pieces).catch(e => { module = undefined; throw e; });
 const started = () => new Worker(new URL("./studio.worker.ts", import.meta.url), { type: "module" });
 
 let looks: Worker | undefined, asked = 0;
@@ -25,14 +26,15 @@ const runner: Runner = {
     return new Promise((resolve, reject) => { waits.set(id, { resolve, reject }); looking().postMessage({ id, module, ask: a } satisfies ToWorker); });
   },
   async prove(job) {
-    const module = await compiled(), w = started();
+    const module = await compiled(), w = started(), stopped = crypto.randomUUID(), told = new BroadcastChannel(stopped);
     try {
       return await new Promise((resolve, reject) => {
         w.onmessage = ({ data }: MessageEvent<FromWorker>) => { if ("error" in data) reject(new Error(data.error)); else resolve(data.answer as never); };
         w.onerror = () => reject(new Error("The prover did not start."));
-        w.postMessage({ id: 0, module, job } satisfies ToWorker);
+        told.onmessage = () => reject(new Error(STOPPED));
+        w.postMessage({ id: 0, module, job, stopped } satisfies ToWorker);
       });
-    } finally { w.terminate(); }
+    } finally { w.terminate(); told.close(); }
   },
 };
 /** One for the page. */

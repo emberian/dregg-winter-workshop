@@ -3,7 +3,7 @@
 //! measures and checks them with.
 
 #[cfg(target_arch = "wasm32")]
-pub mod device;
+pub use solana2_prover::device;
 #[cfg(target_arch = "wasm32")]
 mod exports;
 pub mod workload;

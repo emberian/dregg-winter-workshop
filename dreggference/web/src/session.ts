@@ -12,7 +12,7 @@ import { Desk } from "../wallet-ext/src/module";
 import { type Found, type Look, Names } from "../wallet-ext/src/names";
 import type { Held, Pieces, Proved, Secret } from "../wallet-ext/src/pieces";
 import { type Support, support } from "../wallet-ext/src/passkey";
-import { fetched, inWorker } from "../wallet-ext/src/prover";
+import { inWorker } from "../wallet-ext/src/prover";
 import type { SolanaSquaredWallet } from "../wallet-ext/src/provider";
 import { browserKey, sealedIn } from "../wallet-ext/src/vault";
 import type { Network, SeenPiece, Store } from "../wallet-ext/src/wallet";
@@ -21,7 +21,8 @@ import { type Chain, HOME, checker, walletBytes } from "./chain";
 import { plainly, said } from "./format";
 import { solanaWallets } from "./solana";
 import { bad, good } from "./ui";
-import namesModule from "./wasm/names.wasm?url";
+import { ahead, provers } from "./provers";
+import { alone, compiled } from "../webgpu-prover/run";
 
 /** Whether an account's address is given out only once Solana has settled a batch that has the account. Until then, SOL sent to the address is out of reach if the
  *  vault is frozen for good first (`docs/notes/solana-squared-closed-world.md`). `false` gives it out at once. */
@@ -63,7 +64,7 @@ const taking = (r: { name: string; account: string; replaces: string | null }) =
 const giving = (r: { piece: SeenPiece; to: string; level: string }) => ({ piece: r.piece, to: r.to, level: Number(r.level) });
 
 /** One for the page: it keeps the directory it read, and the book of whoever's wallet is open. */
-const names = new Names(async () => Desk.load(await fetched(namesModule)));
+const names = new Names(async () => Desk.of(await alone(await compiled(provers.names))));
 
 /** What the wallet's account is under where the ledger takes one-time keys. The wallet takes a moment to make them. */
 async function oneTimeKeyOf(wallet: SolanaSquaredWallet): Promise<string> {
@@ -163,6 +164,8 @@ export function createSession(chain: Chain) {
     const lists = listsOf = (vault: string) => listsAt(placeOf(vault, of.address) + (keeper ? "" : "beside/"), key, still);
     ledger = elsewhere() ? undefined : new Ledger(party(w, await checker(), network, of, showing, keeper !== undefined, setHanded, lists(network.vault)), names);
     setMe(of);
+    // Whoever is here on a network with private notes may soon wait for a proof about one.
+    if (keeper && network.notes) ahead("spends");
     // Reading them seals what an older page left in the clear, on every network of this site.
     if (keeper) for (const k of Object.keys(localStorage)) { const m = LISTS.exec(k); if (m?.[2] === of.address && !k.slice(m[0].length).includes("/")) await listsAt(m[0], key, still).get(k.slice(m[0].length)); }
     // The names that this user saved are read before anybody is looked up.

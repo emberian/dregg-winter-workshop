@@ -1,5 +1,5 @@
 // Build the extension from source: `node wallet-ext/build.mjs [OUT_DIR]` writes OUT_DIR/chrome and OUT_DIR/firefox, by default
-// under wallet-ext/dist. The WebAssembly modules are built by build.sh of wallet-wasm, prover-wasm, names-wasm and art-wasm (Rust, the Lean toolchain
+// under wallet-ext/dist. The WebAssembly modules are built by wallet-wasm/build.sh and module.sh (Rust, the Lean toolchain
 // of dsig-v2/lean, and Binaryen), or taken from `--wasm DIR`.
 import { execFileSync } from "node:child_process";
 import { copyFile, mkdir, rm } from "node:fs/promises";
@@ -12,7 +12,8 @@ const FILES = ["style.css", "popup.html", "confirm-intent.html", "origin-permiss
 export async function buildExtension(out = here + "dist", wasm) {
   await mkdir(out, { recursive: true });
   if (!wasm) {
-    for (const module of ["wallet", "prover", "names", "art"]) execFileSync(here + module + "-wasm/build.sh", [out], { stdio: "inherit" });
+    execFileSync(here + "wallet-wasm/build.sh", [out], { stdio: "inherit" });
+    for (const module of ["prover", "names", "art"]) execFileSync(here + "module.sh", [module, out], { stdio: "inherit" });
     wasm = out;
   }
   const dirs = {};

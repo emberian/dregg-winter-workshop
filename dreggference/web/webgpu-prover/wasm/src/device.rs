@@ -3,6 +3,8 @@
 //!
 //! An import that fails throws, so a proof the GPU could not finish ends there: nothing is computed again on the CPU.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use dsig_binfield::merkle::{BinDigest, MerkleKind};
 use dsig_binfield::pcs::{BinCodeDevice, CodeJob, with_code_device};
 use dsig_binfield::GF2_64;
@@ -35,6 +37,29 @@ pub struct WebGpu {
     pub least_code: usize,
     /// So do matrix jobs of fewer products.
     pub least_products: usize,
+}
+
+impl WebGpu {
+    /// Every job that is faster there. The GPU's driver then sees coefficients of the committed table, which hold the witness.
+    pub const ALL: Self = Self { least_code: 1 << 14, least_products: 1 << 22 };
+    /// Only jobs on numbers that the proof's verifier has as well: the matrices of the check that an opening's coins hide the witness, which are functions of the
+    /// transcript's challenges (`UniformPlan::general_position` reads nothing of the table), and the grinding, whose state is the transcript's. No code is made there.
+    pub const PUBLIC: Self = Self { least_code: usize::MAX, ..Self::ALL };
+}
+
+/// Whether the host has a GPU for [`public_on_gpu`].
+static HERE: AtomicBool = AtomicBool::new(false);
+
+/// The host says that the imports are answered by a GPU.
+#[unsafe(no_mangle)]
+extern "C" fn ssq_gpu() {
+    HERE.store(true, Relaxed);
+}
+
+/// Run a prover with the jobs of [`WebGpu::PUBLIC`] on the GPU, where the host has one.
+#[allow(dead_code)]
+pub fn public_on_gpu<R>(f: impl FnOnce() -> R) -> R {
+    if HERE.load(Relaxed) { with_webgpu(WebGpu::PUBLIC, f) } else { f() }
 }
 
 impl BinCodeDevice for WebGpu {

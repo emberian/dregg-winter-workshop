@@ -174,7 +174,7 @@ fn split(random: &str) -> Result<[[u8; 32]; 2], String> {
 fn on<R>(gpu: bool, f: impl FnOnce() -> R) -> R {
     #[cfg(target_arch = "wasm32")]
     if gpu {
-        return device::with_webgpu(device::WebGpu { least_code: 1 << 14, least_products: 1 << 22 }, f);
+        return device::with_webgpu(device::WebGpu::ALL, f);
     }
     let _ = gpu;
     f()
@@ -348,7 +348,7 @@ mod exports {
     #[unsafe(no_mangle)]
     extern "C" fn ssq_prove(p: *mut u8, n: usize) -> u64 {
         let mut job = take(p, n);
-        let answer = super::prove(&job);
+        let answer = super::device::public_on_gpu(|| super::prove(&job));
         zeroize::Zeroize::zeroize(&mut job);
         give(match answer {
             Ok(b) => [&[0][..], &b].concat(),
