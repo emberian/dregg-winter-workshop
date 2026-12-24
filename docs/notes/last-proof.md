@@ -146,7 +146,7 @@ is a row that copies three. Sixteen rows are public: `1`,
   `CWYZ26_AffineBaseFoldSound` as `verify_opening_sound` does for `GF(2^320)`. One side condition depends on the shape: `TwReg` of the code's
   table, decided by the kernel for folds 5, 4, 4, 3 (`TransparentOpeningTwRegShape`); the binary proof the last proof is of, folds 6, 5, 5 at
   rate `2^-8`, needs its own line there.
-* **Lean, the program** (`SolanaLift/LastProof`, `Wired.lean`): the whole check as sBPF, for a plan and a circuit's commitment.
+* **Lean, the program** (`SolanaLift/LastProof`, `Wired.lean`): the whole check as sBPF, for a plan and a circuit's commitment, which `SolanaLift.LastProof.Cap` makes from the rows (`circuitCap`: the fixed words' code on the first round's points and its tree; `capBytes_eq`: the transform and tasks that compute it give those bytes; `fixed_of_cells`: a table with the cells it commits to has `Fixed`).
 * **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover; circuits of `2^6` to `2^8` rows accepted (746,312 to 852,692 units), one of them with the calls of a transcript and two trees' messages in its rows, each with a changed bit in
   every word of the statement and about 200 places of the proof, all refused; a cell that is no digit, a value digit of the other parity, a quotient bit, a
   carry, a public word that is not the statement's, and rows that differ from the committed ones in one address are each stopped by the check meant for
