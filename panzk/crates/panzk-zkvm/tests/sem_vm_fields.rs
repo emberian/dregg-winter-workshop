@@ -167,7 +167,7 @@ fn words_outside_a_lanes_parts_have_no_commitment() {
             }
         }
     }
-    assert!(gaps > 0, "one of the books has a lane with a gap or an unused slot");
+    assert!(gaps + free > 0, "one of the books has a lane with a gap, an unused slot or a free word");
     println!("gap checks {gaps}, free words checked {free}");
 }
 
@@ -192,17 +192,26 @@ fn field_lanes_commit_their_body_and_their_live_limbs() {
             let block = 8 * fb.system.num_slots();
             assert_eq!(fb.body_words, r.ret0_word + 1, "{}", r.name);
             assert_eq!((fb.slot_base, r.system.word_count), (fb.body_words.next_multiple_of(block), fb.slot_base + block), "{}", r.name);
-            // The cuts are one of the three the layout tries, they hold the live ranges, and the
-            // coarsest commits under a third more than them. The committed table is as small as
-            // the exact extents make it.
+            // Each range is cut where some number of binary digits cuts it: it holds the live
+            // range and stays inside the lane's body and the slot block. A cut of two digits
+            // commits under a third more than the range.
             let (body, live) = cuts(prog, &tbl, k);
-            assert!([2, 3, usize::MAX].iter().any(|&d| fb.committed_ranges(d) == (body, live)), "{}", r.name);
-            let (exact, coarse) = (fb.committed_ranges(usize::MAX), fb.committed_ranges(2));
+            let digits = 1..=usize::BITS as usize;
+            assert!(digits.clone().any(|d| fb.committed_ranges(d).0 == body) && digits.clone().any(|d| fb.committed_ranges(d).1 == live), "{}", r.name);
+            let (exact, coarse, coarsest) = (fb.committed_ranges(usize::MAX), fb.committed_ranges(2), fb.committed_ranges(1));
             assert_eq!(exact, (fb.body_words, fb.live_slots), "{}", r.name);
-            assert!(exact.0 <= body && body <= coarse.0 && coarse.0 <= fb.slot_base && exact.1 <= live && live <= coarse.1, "{}", r.name);
+            assert!(exact.0 <= body && body <= coarsest.0 && coarsest.0 <= fb.slot_base, "{}", r.name);
+            assert!(exact.1 <= live && live <= coarsest.1 && coarsest.1 <= fb.system.num_slots(), "{}", r.name);
             assert!(3 * coarse.0 < 4 * exact.0 + 3 && 3 * coarse.1 < 4 * exact.1 + 3, "{}", r.name);
-            let acts = exec.activation_counts[k];
-            let lanes = if acts.is_power_of_two() { acts } else { acts + 1 };
+            // The lanes are the activations up to a cut, and one padding lane unless the cut is
+            // every lane.
+            let lanes = if tbl.shape.region_lane_vars[k] == Some(0) {
+                1
+            } else {
+                let cut = *tbl.layout.parts(seg)[0].last().unwrap();
+                assert!(exec.activation_counts[k] <= cut.live && tbl.layout.parts(seg)[1].last() == Some(&cut), "{}", r.name);
+                if cut.live == 1 << cut.vars { cut.live } else { cut.live + 1 }
+            };
             assert_eq!(tbl.layout.segment_data_bits(seg), 64 * (body + 5 * live) * lanes, "{}", r.name);
             assert!(tbl.layout.segment_data_bits(seg) < 64 * r.system.word_count * lanes, "{}", r.name);
         }

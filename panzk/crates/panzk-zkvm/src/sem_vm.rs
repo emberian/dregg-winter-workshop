@@ -97,8 +97,8 @@ use dsig_slab::word_ops::{
     WordCircuitBundle, WordSystem,
 };
 use dsig_slab::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
-use dsig_slab::layout::ReservedLayout;
-use dsig_slab::{Axis, CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
+use dsig_slab::layout::{MIN_TABLE_VARS, ReservedLayout};
+use dsig_slab::{Axis, CoProver, CoVerifier, Layout, Pad, SegId, SlabOpening, SlabProver, SlabVerifier};
 
 use crate::bundle::WordMulBinding;
 use crate::simd_jit::CompiledWordWitness;
@@ -829,8 +829,157 @@ fn cut_extent(n: usize, limit: usize, digits: usize) -> usize {
     m.min(limit)
 }
 
-/// The cuts [`SemVmProgram::build_plain_layout`] tries, coarsest first: binary digits per range.
+/// The cuts the hiding layout tries for a field block's ranges, coarsest first: binary digits per
+/// range.
 const CUT_DIGITS: [usize; 3] = [2, 3, usize::MAX];
+
+/// What an axis of `2^vars` entries commits when its live range is cut at `extent`, and in how
+/// many blocks: the entries up to the cut, and with `repeat` the padding instance after them.
+fn cut_cost(vars: usize, extent: usize, repeat: bool) -> (u64, u64) {
+    if extent == 1 << vars {
+        (extent as u64, 1)
+    } else {
+        ((extent + usize::from(repeat)) as u64, u64::from(extent.count_ones()) + u64::from(repeat))
+    }
+}
+
+/// The extents at which a live range `0 .. n` inside `0 .. limit` may be cut ([`cut_extent`]),
+/// least first: each commits more entries than the one before it, in fewer blocks. The first
+/// commits what the range itself does.
+fn cut_ladder(vars: usize, n: usize, limit: usize, repeat: bool) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for digits in (1..=(n.count_ones() as usize).max(1)).rev() {
+        let extent = cut_extent(n, limit, digits);
+        let (entries, blocks) = cut_cost(vars, extent, repeat);
+        while out.last().is_some_and(|&last| {
+            let (e, b) = cut_cost(vars, last, repeat);
+            entries <= e && blocks <= b
+        }) {
+            out.pop();
+        }
+        if out.last().is_none_or(|&last| blocks < cut_cost(vars, last, repeat).1) {
+            out.push(extent);
+        }
+    }
+    out
+}
+
+/// An axis of a segment of the plain table before its live range is cut.
+#[derive(Clone, Copy)]
+enum PlainAxis {
+    /// Whole, one entry, or a range committed as it is.
+    Fixed(Axis),
+    /// The entries past live range `range` of [`PlainCuts::ladders`] are zero.
+    Zero { vars: usize, range: usize },
+    /// The entries past the live range repeat the first of them, the padding instance.
+    Repeat { vars: usize, range: usize },
+}
+
+impl PlainAxis {
+    fn vars(&self) -> usize {
+        match *self {
+            PlainAxis::Fixed(a) => a.vars,
+            PlainAxis::Zero { vars, .. } | PlainAxis::Repeat { vars, .. } => vars,
+        }
+    }
+}
+
+/// The plain table's segments and the live ranges in them that may be committed past their end
+/// ([`SemVmProgram::build_plain_layout`]). Every cut of a range is a block of the tiling, each
+/// block of an axis is a piece for every block of the segment's other axes, and every piece costs
+/// the claim batch's verifier its weight in each claim on the segment.
+struct PlainCuts {
+    /// Per segment its name and its parts.
+    specs: Vec<(String, Vec<Vec<PlainAxis>>)>,
+    /// Per range its [`cut_ladder`].
+    ladders: Vec<Vec<usize>>,
+}
+
+impl PlainCuts {
+    fn extent(&self, range: usize, levels: &[usize]) -> usize {
+        self.ladders[range][levels[range]]
+    }
+
+    /// The bits segment `s` commits and its pieces, with every range at its level of its ladder.
+    fn cost(&self, s: usize, levels: &[usize]) -> (u64, u64) {
+        let (mut bits, mut pieces) = (0, 0);
+        for part in &self.specs[s].1 {
+            let (mut entries, mut blocks) = (64u64, 1u64);
+            for axis in part {
+                let (e, b) = match *axis {
+                    PlainAxis::Fixed(a) if a.pad == Pad::Only => (1, 1),
+                    PlainAxis::Fixed(a) => cut_cost(a.vars, a.live, a.pad == Pad::Repeat),
+                    PlainAxis::Zero { vars, range } => cut_cost(vars, self.extent(range, levels), false),
+                    PlainAxis::Repeat { vars, range } => cut_cost(vars, self.extent(range, levels), true),
+                };
+                entries *= e;
+                blocks *= b;
+            }
+            bits += entries;
+            pieces += blocks;
+        }
+        (bits, pieces)
+    }
+
+    /// The level of each range: the coarsest cuts under which the committed table is no larger
+    /// than the exact extents make it. Every range starts at its coarsest cut; while the table is
+    /// too large, the range goes one cut finer whose step frees the most bits for each piece it
+    /// adds (the first of those that tie).
+    fn settle(&self) -> Vec<usize> {
+        let segments = 0..self.specs.len();
+        let mut owner = vec![0; self.ladders.len()];
+        for (s, (_, parts)) in self.specs.iter().enumerate() {
+            for axis in parts.iter().flatten() {
+                if let PlainAxis::Zero { range, .. } | PlainAxis::Repeat { range, .. } = *axis {
+                    owner[range] = s;
+                }
+            }
+        }
+        let finest = vec![0; self.ladders.len()];
+        let exact: u64 = segments.clone().map(|s| self.cost(s, &finest).0).sum();
+        let room = 1u64 << (exact.max(1).next_power_of_two().trailing_zeros() as usize).max(MIN_TABLE_VARS);
+        let mut levels: Vec<usize> = self.ladders.iter().map(|l| l.len() - 1).collect();
+        let mut bits: u64 = segments.map(|s| self.cost(s, &levels).0).sum();
+        while bits > room {
+            let mut best: Option<(usize, u64, u64)> = None;
+            for range in 0..levels.len() {
+                if levels[range] == 0 {
+                    continue;
+                }
+                let (b0, p0) = self.cost(owner[range], &levels);
+                levels[range] -= 1;
+                let (b1, p1) = self.cost(owner[range], &levels);
+                levels[range] += 1;
+                let (freed, added) = (b0 - b1, p1 - p0);
+                if best.is_none_or(|(_, f, a)| u128::from(freed) * u128::from(a) > u128::from(f) * u128::from(added)) {
+                    best = Some((range, freed, added));
+                }
+            }
+            let Some((range, freed, _)) = best else { break };
+            levels[range] -= 1;
+            bits -= freed;
+        }
+        levels
+    }
+
+    /// The layout with every range cut at its level.
+    fn layout(&self, levels: &[usize]) -> Result<Layout, SemVmError> {
+        let cut = |vars: usize, extent: usize, repeat: bool| match (extent == 1 << vars, repeat) {
+            (true, _) => Axis::whole(vars),
+            (false, true) => Axis::repeat(vars, extent),
+            (false, false) => Axis::zero(vars, extent),
+        };
+        let axis = |a: &PlainAxis| match *a {
+            PlainAxis::Fixed(a) => a,
+            PlainAxis::Zero { vars, range } => cut(vars, self.extent(range, levels), false),
+            PlainAxis::Repeat { vars, range } => cut(vars, self.extent(range, levels), true),
+        };
+        let specs: Vec<Vec<Vec<Axis>>> = self.specs.iter().map(|(_, parts)| parts.iter().map(|p| p.iter().map(axis).collect()).collect()).collect();
+        let parts: Vec<Vec<&[Axis]>> = specs.iter().map(|p| p.iter().map(Vec::as_slice).collect()).collect();
+        let refs: Vec<(&str, &[&[Axis]])> = self.specs.iter().zip(&parts).map(|((n, _), p)| (n.as_str(), p.as_slice())).collect();
+        Layout::tiled_parts(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))
+    }
+}
 
 impl FieldBlock {
     fn block_words(&self) -> usize {
@@ -4203,34 +4352,46 @@ impl SemVmProgram {
     /// activations: the body's words, and the slot block as five limbs of eight words by the live
     /// slots at the block's index in the lane. What lies between and after them (the gap up to
     /// the aligned block, the slots' tails, the unused slots) is in no part: it reads zero and is
-    /// not committed. The two ranges are cut ([`FieldBlock::committed_ranges`]) as coarsely as
-    /// leaves the committed table no larger than their exact extents would make it: the first of
-    /// [`CUT_DIGITS`] that does. A coarser cut is fewer pieces for a few more committed zeros;
-    /// a table twice the size is never worth them.
+    /// not committed.
+    ///
+    /// The counts are cut as coarsely as leaves the committed table no larger than their exact
+    /// extents would make it ([`PlainCuts::settle`]): the words of a lane, the two ranges of a
+    /// field block, the lanes of a region, of its pointer segments and of its companions, the
+    /// sponge's instances and the arena's words. A coarser cut is fewer pieces for more committed
+    /// words; a table twice the size is never worth them. What a coarser cut commits past a count
+    /// is what the table already holds below it: a word of a lane that no row, record, effect or
+    /// port names is committed and unconstrained wherever it lies, and a lane, a sponge instance
+    /// or an arena word past the count is one more of those the rows hold of, as a larger count
+    /// would have made it. The ports of a pointer segment, the limbs of a slot and the 25 words
+    /// of a sponge state are not cut: the positions past them are read as zero.
     pub(crate) fn build_plain_layout(&self, shape: &SemTraceShape) -> Result<Layout, SemVmError> {
-        let exact = self.plain_layout_cut(shape, usize::MAX)?;
-        let cuts = shape.tiles.is_some() && self.regions.iter().zip(&shape.region_lane_vars).any(|(r, lv)| lv.is_some() && r.field.is_some());
-        if cuts {
-            for digits in CUT_DIGITS {
-                let layout = self.plain_layout_cut(shape, digits)?;
-                if layout.committed_vars() == exact.committed_vars() {
-                    return Ok(layout);
-                }
-            }
-        }
-        Ok(exact)
+        let cuts = self.plain_cuts(shape)?;
+        cuts.layout(&cuts.settle())
     }
 
-    /// [`Self::build_plain_layout`] with the field regions' ranges cut with at most `digits`
-    /// binary digits.
-    fn plain_layout_cut(&self, shape: &SemTraceShape, digits: usize) -> Result<Layout, SemVmError> {
+    /// The segments of [`Self::build_plain_layout`] with their live ranges uncut.
+    fn plain_cuts(&self, shape: &SemTraceShape) -> Result<PlainCuts, SemVmError> {
         let entry = self.entry_system(false);
         let tiles = shape.tiles.as_ref();
+        let ladders = core::cell::RefCell::new(Vec::new());
+        // An axis of `2^vars` entries with the live range `0 .. n`, which a cut may extend up to
+        // `limit`. Without counts every segment is whole (`seg` below).
+        let range = |vars: usize, n: usize, limit: usize, repeat: bool| -> PlainAxis {
+            if tiles.is_none() || vars == 0 {
+                return PlainAxis::Fixed(Axis { vars, live: 1 << vars, pad: Pad::Zero });
+            }
+            let mut ladders = ladders.borrow_mut();
+            ladders.push(cut_ladder(vars, n, limit, repeat));
+            let range = ladders.len() - 1;
+            if repeat { PlainAxis::Repeat { vars, range } } else { PlainAxis::Zero { vars, range } }
+        };
+        let lanes = |vars: usize, n: usize| range(vars, n, 1 << vars, true);
+        let fixed = PlainAxis::Fixed;
         // Axes of a segment of `vars` variables; whole without counts. Axes without variables drop.
-        let cut = |vars: usize, axes: Vec<Axis>| -> Result<Vec<Axis>, SemVmError> {
-            let axes = if tiles.is_some() { axes } else { vec![Axis::whole(vars - 6)] };
-            let axes: Vec<Axis> = axes.into_iter().filter(|a| a.vars > 0).collect();
-            if 6 + axes.iter().map(|a| a.vars).sum::<usize>() != vars {
+        let seg = |vars: usize, axes: Vec<PlainAxis>| -> Result<Vec<PlainAxis>, SemVmError> {
+            let axes = if tiles.is_some() { axes } else { vec![fixed(Axis::whole(vars - 6))] };
+            let axes: Vec<PlainAxis> = axes.into_iter().filter(|a| a.vars() > 0).collect();
+            if 6 + axes.iter().map(PlainAxis::vars).sum::<usize>() != vars {
                 return Err(SemVmError::Layout(format!("axes do not cover a segment of {vars} variables")));
             }
             Ok(axes)
@@ -4238,45 +4399,42 @@ impl SemVmProgram {
         let acts = |k: usize| tiles.map_or(0, |c| c.activations[k]);
         let host_axes = |host: &LinkHostSpec| {
             let pv = host.ports.len().max(1).next_power_of_two().trailing_zeros() as usize;
-            let lanes = host.region.map_or(1, acts);
-            cut(host.ptr_seg_vars(), vec![Axis::zero(pv, host.ports.len()), Axis::repeat(host.lane_vars, lanes)])
+            seg(host.ptr_seg_vars(), vec![fixed(Axis::zero(pv, host.ports.len())), lanes(host.lane_vars, host.region.map_or(1, acts))])
         };
-        let whole = |vars: usize| -> Vec<Axis> { (vars > 6).then(|| Axis::whole(vars - 6)).into_iter().collect() };
+        let whole = |vars: usize| -> Vec<PlainAxis> { (vars > 6).then(|| fixed(Axis::whole(vars - 6))).into_iter().collect() };
         // Each segment's parts: one, but for the lanes of a region with a field block.
-        let mut specs: Vec<(String, Vec<Vec<Axis>>)> = vec![("entry".into(), vec![whole(WordAndCo::segment_vars(&entry.sys))])];
+        let mut specs: Vec<(String, Vec<Vec<PlainAxis>>)> = vec![("entry".into(), vec![whole(WordAndCo::segment_vars(&entry.sys))])];
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             if let Some(lv) = *opt_lv {
                 let r = &self.regions[k];
                 let sys = &r.system;
-                let (vars, wv, lanes) = (SimdWordAndCo::segment_vars(sys, lv), sys.transparent_word_vars(), Axis::repeat(lv, acts(k)));
+                let (vars, wv, lanes) = (SimdWordAndCo::segment_vars(sys, lv), sys.transparent_word_vars(), lanes(lv, acts(k)));
                 let parts = match r.field.as_ref().filter(|_| tiles.is_some()) {
-                    None => vec![cut(vars, vec![Axis::zero(wv, sys.word_count), lanes])?],
+                    None => vec![seg(vars, vec![range(wv, sys.word_count, 1 << wv, false), lanes])?],
                     Some(fb) => {
                         let (limb_vars, sv) = (SLOT_WORD_STRIDE.trailing_zeros() as usize, fb.system.slot_vars);
                         let block_vars = wv.checked_sub(limb_vars + sv).ok_or_else(|| SemVmError::Layout(format!("r{k}: slot block larger than the lane")))?;
-                        let (body, live) = fb.committed_ranges(digits);
                         let slots = vec![
-                            Axis::zero(limb_vars, SLOT_LIMBS),
-                            Axis::zero(sv, live),
-                            Axis::only(block_vars, fb.slot_base / fb.block_words()),
+                            fixed(Axis::zero(limb_vars, SLOT_LIMBS)),
+                            range(sv, fb.live_slots, fb.system.num_slots(), false),
+                            fixed(Axis::only(block_vars, fb.slot_base / fb.block_words())),
                             lanes,
                         ];
-                        vec![cut(vars, vec![Axis::zero(wv, body), lanes])?, cut(vars, slots)?]
+                        vec![seg(vars, vec![range(wv, fb.body_words, fb.slot_base, false), lanes])?, seg(vars, slots)?]
                     }
                 };
                 specs.push((format!("r{k}"), parts));
             }
         }
         if let Some(a) = shape.arena {
-            specs.push(("arena".into(), vec![cut(6 + a.log_k, vec![Axis::zero(a.log_k, tiles.map_or(0, |c| c.arena_words))])?]));
+            specs.push(("arena".into(), vec![seg(6 + a.log_k, vec![range(a.log_k, tiles.map_or(0, |c| c.arena_words), 1 << a.log_k, false)])?]));
             for host in self.link_hosts(LinkKind::Arena, &entry, &shape.region_lane_vars) {
                 specs.push((host.ptr_seg.clone(), vec![host_axes(&host)?]));
             }
         }
         if let Some(lh) = shape.hash_log_instances {
-            let hashes = tiles.map_or(0, |c| c.hash_ops);
-            let axes = vec![Axis::zero(5, 25), Axis::repeat(lh, hashes), Axis::whole(1)];
-            specs.push(("keccak".into(), vec![cut(KeccakCo::vars(1usize << lh), axes)?]));
+            let axes = vec![fixed(Axis::zero(5, 25)), lanes(lh, tiles.map_or(0, |c| c.hash_ops)), fixed(Axis::whole(1))];
+            specs.push(("keccak".into(), vec![seg(KeccakCo::vars(1usize << lh), axes)?]));
             for host in self.link_hosts(LinkKind::Hash, &entry, &shape.region_lane_vars) {
                 specs.push((host.ptr_seg.clone(), vec![host_axes(&host)?]));
             }
@@ -4290,9 +4448,8 @@ impl SemVmProgram {
             }
         }
         for c in self.companions(&shape.region_lane_vars) {
-            let lanes = acts(c.region);
-            let axes = vec![Axis::zero(5, 25), Axis::repeat(c.lane_vars, lanes), Axis::whole(1)];
-            specs.push((c.seg(), vec![cut(KeccakCo::vars(1usize << c.lane_vars), axes)?]));
+            let axes = vec![fixed(Axis::zero(5, 25)), lanes(c.lane_vars, acts(c.region)), fixed(Axis::whole(1))];
+            specs.push((c.seg(), vec![seg(KeccakCo::vars(1usize << c.lane_vars), axes)?]));
         }
         if let Some(lm) = shape.intmul_log_n {
             specs.push(("intmul".into(), vec![whole(intmul_segment_vars(lm))]));
@@ -4301,9 +4458,7 @@ impl SemVmProgram {
         if shape.outerlab_pad {
             specs.push(("outerlab_pad".into(), vec![whole(OUTERLAB_MIN_BIT_VARS)]));
         }
-        let parts: Vec<Vec<&[Axis]>> = specs.iter().map(|(_, p)| p.iter().map(Vec::as_slice).collect()).collect();
-        let refs: Vec<(&str, &[&[Axis]])> = specs.iter().zip(&parts).map(|((n, _), p)| (n.as_str(), p.as_slice())).collect();
-        Layout::tiled_parts(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))
+        Ok(PlainCuts { specs, ladders: ladders.into_inner() })
     }
 
     /// The hosts of a pointer link: the entry (arena ports only) and every active region with
@@ -8395,6 +8550,102 @@ mod twist_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cuts of a live range: each commits more than the one before in fewer blocks, a cut
+    /// that commits no more than a finer one replaces it, and none passes the range's bound.
+    #[test]
+    fn a_range_is_cut_at_fewer_blocks_for_more_entries() {
+        assert_eq!(cut_ladder(8, 190, 256, false), [190, 192, 256]);
+        assert_eq!(cut_ladder(8, 137, 144, false), [137, 144]);
+        assert_eq!(cut_ladder(10, 992, 1024, true), [992, 1024]);
+        // 31 lanes and the padding lane are the 32 that the whole axis commits in one block.
+        assert_eq!(cut_ladder(5, 31, 32, true), [32]);
+        // 2304 is as many blocks as 2176 and more lanes: not a cut.
+        assert_eq!(cut_ladder(12, 2156, 4096, true), [2156, 2160, 2176, 4096]);
+        assert_eq!(cut_ladder(4, 16, 16, false), [16]);
+        for (vars, n, limit, repeat) in [(8, 190, 256, false), (12, 2156, 4096, true), (14, 13716, 16384, true), (7, 83, 96, false)] {
+            let ladder = cut_ladder(vars, n, limit, repeat);
+            assert_eq!(cut_cost(vars, ladder[0], repeat).0, cut_cost(vars, n, repeat).0);
+            assert!(ladder.iter().all(|&e| (n..=limit).contains(&e)));
+            for w in ladder.windows(2) {
+                let ((e0, b0), (e1, b1)) = (cut_cost(vars, w[0], repeat), cut_cost(vars, w[1], repeat));
+                assert!(e0 < e1 && b0 > b1, "{w:?}");
+            }
+        }
+    }
+
+    /// Two ranges that do not both fit their coarsest cuts: the one whose finer cut frees the
+    /// most for each piece it adds is cut finer, and the other stays coarse.
+    #[test]
+    fn a_table_without_room_cuts_finer_where_that_frees_most() {
+        let cuts = PlainCuts {
+            specs: vec![("a".into(), vec![vec![PlainAxis::Zero { vars: 7, range: 0 }]]), ("b".into(), vec![vec![PlainAxis::Zero { vars: 7, range: 1 }]])],
+            ladders: vec![cut_ladder(7, 96, 128, false), cut_ladder(7, 31, 128, false)],
+        };
+        assert_eq!(cuts.ladders, [vec![96, 128], vec![31, 32]]);
+        // 127 words fit `2^13` bits and 160 do not: 96 words in two blocks free 32 for one more
+        // piece, 31 in five would free one for four.
+        let levels = cuts.settle();
+        assert_eq!(levels, [0, 1]);
+        let (exact, layout) = (cuts.layout(&[0, 0]).unwrap(), cuts.layout(&levels).unwrap());
+        assert_eq!((exact.committed_vars(), exact.pieces(), exact.committed_data_bits()), (13, 7, 64 * 127));
+        assert_eq!((layout.committed_vars(), layout.pieces(), layout.committed_data_bits()), (13, 3, 64 * 128));
+        assert_eq!((layout.axes(SegId(0)), layout.axes(SegId(1))), (&[Axis::zero(7, 96)][..], &[Axis::zero(7, 32)][..]));
+        assert!(cuts.layout(&[1, 1]).unwrap().committed_vars() > 13);
+    }
+
+    /// A plain table whose counts are cut coarsely is the table of the exact counts in size, in
+    /// its logical positions and in what an honest run commits, in no more pieces, and a table
+    /// with room is cut in fewer.
+    #[test]
+    fn a_plain_table_is_cut_in_fewer_pieces_and_no_larger() {
+        let skewed = SemVmProgram::embedded_skewed_multi_region().unwrap();
+        let branch = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
+        let runs = [
+            (&skewed, skewed.execute(0, 0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321, 500, [0x1010, 0x2020, 0x3030, 0x4040], vec![]).unwrap()),
+            (&branch, branch.execute(0, 101, 6, 50, [1, 2, 3, 4], vec![]).unwrap()),
+        ];
+        let mut fewer = 0;
+        for (prog, exec) in &runs {
+            let shape = prog.compute_shape(exec, false, false);
+            let cuts = prog.plain_cuts(&shape).unwrap();
+            let exact = cuts.layout(&vec![0; cuts.ladders.len()]).unwrap();
+            let layout = prog.build_plain_layout(&shape).unwrap();
+            assert_eq!((layout.committed_vars(), layout.bit_vars()), (exact.committed_vars(), exact.bit_vars()));
+            assert_eq!(layout.segments(), exact.segments());
+            assert!(layout.pieces() <= exact.pieces() && layout.committed_data_bits() >= exact.committed_data_bits());
+            assert!(layout.committed_data_bits() <= 1 << layout.committed_vars());
+            fewer += usize::from(layout.pieces() < exact.pieces());
+            // Every cut holds its count.
+            for (k, lv) in shape.region_lane_vars.iter().enumerate() {
+                let Some(seg) = lv.and_then(|_| layout.id(&format!("r{k}"))) else { continue };
+                let lanes = layout.parts(seg)[0].last().unwrap();
+                assert!(lanes.vars == 0 || exec.activation_counts[k] <= lanes.live, "region {k}");
+            }
+            // The run's table is committed under the cuts as under the exact counts.
+            let table = prog.assemble_plain_table(exec, false).unwrap();
+            assert_eq!(table.layout, layout);
+        }
+        assert!(fewer > 0, "one of the tables has room for a coarser cut");
+    }
+
+    /// What the cuts make of the tables of the rooms L1 checks proofs in: each room's table under
+    /// its exact counts and as it is laid out, with the pieces of both
+    /// ([`Layout::tiling_shape`]). No proof is made.
+    #[test]
+    #[ignore = "a survey; prints"]
+    fn what_the_cuts_make_of_l1s_rooms() {
+        use crate::solana_squared::step::{l1, step_book};
+        for (name, room) in &l1::ROOMS {
+            let shape = step_book().shape_in_room(&room.counts().unwrap());
+            let cuts = step_book().plain_cuts(&shape).unwrap();
+            for (how, levels) in [("exact", vec![0; cuts.ladders.len()]), ("cut", cuts.settle())] {
+                let layout = cuts.layout(&levels).unwrap();
+                println!("ROOM {name} {how}: committed 2^{}, {} bits of data, {} pieces", layout.committed_vars(), layout.committed_data_bits(), layout.pieces());
+                println!("SHAPE {name} {how}: {}", layout.tiling_shape().iter().map(u64::to_string).collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
 
     #[test]
     fn deferred_opening_encoding_matches_eager_and_discharges_claims() {
