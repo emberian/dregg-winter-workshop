@@ -17,7 +17,8 @@ Two machines, one script:
   projects and the check of the whole workspace are built by the follower of scripts/check.py; the verdict reads them there.
 * forge, thread batch: checks out the commit the artifacts are of, builds the SBF programs whose sources
   changed and every test the light gates name, in one cargo call for each feature set, and runs each
-  executable once for all the gates that name its tests, when it or its data changed. A target that does
+  executable once for all the gates that name its tests, when it or its data changed. The tests see a
+  snapshot of the tree and of the executables (View), so while they run the loop builds what lanes ask for. A target that does
   not compile costs its own gates only; for a library, the files its errors name (then its crate's
   directory) come from the last commit in which it compiled, and the verdict names each substitution.
   After a batch, one of these when it is an hour old: the checks of the standalone workspaces, the wasm crates
@@ -775,6 +776,7 @@ err=$(mktemp); trap 'rm -f "$err"' EXIT
 "$rustc" "$@" 2> >(tee "$err" >&2); rc=$?
 [ "$rc" = 1 ] && [ -n "$name" ] && [ -n "$dir" ] || exit "$rc"
 wait
+rm -f "$dir/$name$extra"          # links to the last one that compiled stay what they are
 { echo '#!/bin/false not compiled'; cat "$err"; } > "$dir/$name$extra"; chmod +x "$dir/$name$extra"
 exit 0
 """
@@ -955,6 +957,7 @@ def heal(src, commit, libs, ws, d, rnd, swaps):
             blob = oid(good, p)
             if blob:
                 (src / p).parent.mkdir(parents=True, exist_ok=True)
+                (src / p).unlink(missing_ok=True)      # a new file: a View has the old one
                 (src / p).write_bytes(subprocess.run(["git", "cat-file", "blob", blob], env=dict(os.environ, GIT_DIR=str(GIT)),
                                                      capture_output=True, check=True).stdout)
             else:
@@ -1028,7 +1031,39 @@ def cause(why):
     return re.sub(r"0x[0-9a-f]+|[0-9a-f]{12,}|\d+", "#", re.sub(r"/\S*/", "", m[1]))[:110] if m else re.sub(r":\d+$", "", place)
 
 
-def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current"):
+class View:
+    """The batch's tree, executables and Solana programs as they are now, in hard links, mounted for a test over the paths
+    the tests were compiled with. What replaces a file there afterwards makes a new one and leaves the link alone: git, rsync,
+    cargo and sbf_build all do. On forge only, where the loop is root and may mount."""
+
+    def __init__(self, name):
+        self.at, debug = GATE / "views" / name, GATE / "target/debug"
+        shutil.rmtree(self.at, ignore_errors=True)
+        for d in ("debug/deps", "debug/examples", "sbf"):
+            (self.at / d).mkdir(parents=True)
+        subprocess.run(["cp", "-al", GATE / "src", self.at / "src"], check=True)
+        for d in ("", "deps", "examples"):
+            for x in os.scandir(debug / d) if (debug / d).is_dir() else []:
+                if x.is_file(follow_symlinks=False) and (not d or "." not in x.name):
+                    os.link(x.path, self.at / "debug" / d / x.name)
+        for x in (SBF / "current").glob("*.so"):
+            os.link(x, self.at / "sbf" / x.name)
+
+    def exe(self, x):
+        """Where the snapshot has an executable, for a caller outside the mount."""
+        x = Path(x)
+        return str(self.at / "debug" / x.relative_to(GATE / "target/debug")) if x.is_relative_to(GATE / "target/debug") else str(x)
+
+    def inside(self, cmd, cwd):
+        mount = (f"mount --bind {self.at}/src {GATE}/src && mount --bind {self.at}/debug {GATE}/target/debug && cd {shlex.quote(str(cwd))} "
+                 '&& exec bash -c "$1"')
+        return f"exec unshare -m bash -c {shlex.quote(mount)} _ {shlex.quote(cmd)}"
+
+    def drop(self):
+        shutil.rmtree(self.at, ignore_errors=True)
+
+
+def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None):
     env = {"RUST_TEST_THREADS": str(threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
            "CARGO_TARGET_DIR": str(GATE / "target")} | sbf_env(sbf)
@@ -1037,6 +1072,8 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current"):
     env |= dict(x.split("=", 1) for x in shlex.split(row) if "=" in x)
     cmd = "rc=0; " + "".join(f"echo '==== {Path(e).name}'; {shlex.quote(e)} {' '.join(map(shlex.quote, g['filters'].split() + g['args'].split()))} || rc=$?; "
                              for e in exes) + "exit $rc"
+    if view:
+        cmd = view.inside(cmd, src / g["dir"])
     rc, s, pk, oom = step(who, "gate", cmd, lg, mem, limit, src / g["dir"], env)
     text = lg.read_text(errors="replace")
     st = "oom" if oom else "timeout" if rc == 124 else "red" if rc else "green"
@@ -1054,13 +1091,13 @@ def mergeable(g):
     return len(g["exes"]) == 1 and not g.get("request") and set(g["args"].split()) <= {"--nocapture"}
 
 
-def run_merged(src, gs, lg, who):
+def run_merged(src, gs, lg, who, view):
     """One run of one executable for all the gates `gs` that name tests of it, so that a test two lanes
     name runs once and setup the tests share is made once. Returns {gate id: result} for each gate all of
     whose tests came to an end; a gate missing there has to be run by itself. So does one with a failed test
     whose output is not there: the harness prints that after the last test, and a run killed before it has none."""
     g0 = gs[0]
-    names = subprocess.run([g0["exes"][0], "--list", "--format", "terse"], cwd=src / g0["dir"], capture_output=True, text=True, timeout=120,
+    names = subprocess.run([view.exe(g0["exes"][0]), "--list", "--format", "terse"], cwd=src / g0["dir"], capture_output=True, text=True, timeout=120,
                            env=dict(os.environ, CARGO_MANIFEST_DIR=str(src / g0["dir"]))).stdout
     names = [l[:-6] for l in names.splitlines() if l.endswith(": test")]
     want = {g["id"]: {n for n in names if not g["filters"] or any(f in n for f in g["filters"].split())} for g in gs}
@@ -1071,7 +1108,7 @@ def run_merged(src, gs, lg, who):
         """Four tests at once; two after the memory ran out, now or the last time."""
         tries.append(cap)
         few = len(tries) > 1 or S["need"].get(key, 0) >= MEM_SUM * 1024 * 3 // 4
-        return run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], cap, MERGED_S, lg, who, 2 if few else 4)
+        return run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], cap, MERGED_S, lg, who, 2 if few else 4, view.at / "sbf", view)
     res = MEMORY.run(key, go)
     if res["status"] == "oom" and len(tries) == 1:       # it had all the memory at once: again, two at a time
         res = MEMORY.run(key, go)
@@ -1098,7 +1135,7 @@ def run_merged(src, gs, lg, who):
     return out
 
 
-def run_shared(src, gs, lg, who):
+def run_shared(src, gs, lg, who, view):
     """run_merged, in halves when the whole run does not fit in memory; the size that fitted is kept."""
     key = f"{gs[0]['name']} {gs[0]['targets'][0]} {gs[0]['env']}"
     size = S["fits"].get(key, len(gs))
@@ -1107,12 +1144,12 @@ def run_shared(src, gs, lg, who):
         part = gs[n:n + size]
         if len(part) < 2:
             continue
-        got = run_merged(src, part, lg.with_name(f"{lg.stem}-{n}{lg.suffix}"), who)
+        got = run_merged(src, part, lg.with_name(f"{lg.stem}-{n}{lg.suffix}"), who, view)
         if not got and len(part) > 3:
             S["fits"][key] = max(2, min(S["fits"].get(key, len(part)), len(part)) // 2)
             half = len(part) // 2
             for k, h in enumerate((part[:half], part[half:])):
-                got |= run_merged(src, h, lg.with_name(f"{lg.stem}-{n}-{k}{lg.suffix}"), who)
+                got |= run_merged(src, h, lg.with_name(f"{lg.stem}-{n}-{k}{lg.suffix}"), who, view)
         out |= got
     return out
 
@@ -1140,7 +1177,7 @@ def record(g, res, commit, batch, exesha, seq):
 
 
 def batch_loop():
-    last, tested = S["batches"][-1]["commit"] if S["batches"] else None, None
+    last, tested, then = S["batches"][-1]["commit"] if S["batches"] else None, None, []
     while True:
         try:
             # Always the newest commit; when its artifacts are not emitted yet, the last ones, and what fails
@@ -1151,6 +1188,21 @@ def batch_loop():
             reqs = list((LOOP / "requests").glob("*.json"))
             if reqs:                                             # answered first, by themselves
                 batch(pick, asked=True)
+                continue
+            # After the workspace's batch, beside its tests: the hourly checks. Then the standalone workspaces' batch.
+            if then and then[0] == "checks":
+                then.pop(0)
+                cargo_checks(pick, "batch")
+                continue
+            if TESTS[0] and TESTS[0].is_alive():
+                doing("batch", "waiting for requests, or for the tests to end")
+                TESTS[0].join(5)
+                continue
+            if then:
+                then.pop(0)
+                diff = changed(S["alone"], pick) if S["alone"] else None
+                if (diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)) and batch(pick, alone=True):
+                    S["alone"] = pick
                 continue
             if S["emitted"] and S["emitted"]["at"] != tested:
                 last, tested = None, S["emitted"]["at"]          # new artifacts: the same commit again
@@ -1174,13 +1226,7 @@ def batch_loop():
                 continue
             if batch(pick):
                 last = pick
-                # The standalone workspaces after the main one, whose tests do not wait for their builds.
-                diff = changed(S["alone"], pick) if S["alone"] else None
-                if FORGE and (diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)) and not any((LOOP / "requests").glob("*.json")):
-                    if batch(pick, alone=True):
-                        S["alone"] = pick
-                if FORGE and not any((LOOP / "requests").glob("*.json")):
-                    cargo_checks(pick, "batch")
+                then = ["checks", "alone"] if FORGE else []
         except Exception:
             log("batch: " + traceback.format_exc()[-2500:])
             doing("batch", "failed; see runner.log")
@@ -1189,7 +1235,7 @@ def batch_loop():
 
 def batch(c, wide=None, asked=False, alone=False):
     src, t0 = GATE / "src", time.time()
-    bid = time.strftime("%m%d-%H%M") + ("f" if wide else "r" if asked else "s" if alone else "")
+    bid = time.strftime("%m%d-%H%M%S" if asked else "%m%d-%H%M") + ("f" if wide else "r" if asked else "s" if alone else "")
     d = LOOP / "logs" / f"{bid}-{c[:9]}"
     d.mkdir(parents=True, exist_ok=True)
     t = {}
@@ -1206,6 +1252,7 @@ def batch(c, wide=None, asked=False, alone=False):
         to = f.relative_to(ROOT / "first-copies")
         if f.is_file() and not (ARTS / to).exists() and not ((src / to).exists() and file_sha(src / to) == file_sha(f)):
             (src / to).parent.mkdir(parents=True, exist_ok=True)
+            (src / to).unlink(missing_ok=True)
             shutil.copyfile(f, src / to)
     behind = None                            # the artifacts' commit, when Lean changed since
     if arts and S["emitted"].get("pending"):
@@ -1318,22 +1365,23 @@ def batch(c, wide=None, asked=False, alone=False):
     save()
     if asked:
         # From hard links, each in a thread: a request may name a test of many minutes, and the batches go on beside it.
-        runs = []
+        runs, view = [], View(bid) if light else None
         for g in light:
             with LOCK:
                 j = queue(g, c, bid, seq, behind) | {"request": g["request"]}
                 RUNNING.add(j["own"])
             Path(g["request"]).replace(Path(g["request"]).with_suffix(".taken"))
-            runs.append(threading.Thread(target=answer, args=(j, d / f"request-{len(runs)}-{g['name']}.log"), daemon=True))
+            runs.append(threading.Thread(target=answer, args=(j, d / f"request-{len(runs)}-{g['name']}.log", view), daemon=True))
             runs[-1].start()
         doing("batch", f"testing {c[:9]}: {len(runs)} requests")
         until = time.time() + 20
         for x in runs:
             x.join(max(0, until - time.time()))
+        threading.Thread(target=lambda: ([x.join() for x in runs], view and view.drop()), daemon=True).start()
         log(f"requests {bid} {c[:9]}: {len(runs)} started after {round(time.time() - t0)}s, {sum(x.is_alive() for x in runs)} still running")
         save()
         return True
-    # The light gates run from the target itself: nothing rebuilds it before this batch ends.
+    # The light gates run in a view, in a thread of their own, which ends the batch: the loop builds for requests meanwhile.
     note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}),
           "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {})}, c)
     together, alone = {}, []
@@ -1344,25 +1392,25 @@ def batch(c, wide=None, asked=False, alone=False):
         old = [S["gates"].get(g["id"], {}) for g in gs]
         return (not any(g.get("request") for g in gs), all(o.get("status") == "green" for o in old), min(o.get("ranat", 0) for o in old))
     work = sorted(list(together.values()) + alone, key=turn)
-    left, dropped = [len(light)], [0]
+    left, dropped, view = [len(light)], [0], View(bid) if light else None
 
     def one(i_gs):
         i, gs = i_gs
         got = {}
-        if FORGE and not asked and time.time() - t0 > BATCH_S and (fetch() != c or any((LOOP / "requests").glob("*.json"))):
+        if FORGE and not asked and time.time() - t0 > BATCH_S and fetch() != c:
             with LOCK:                       # the newest commit is waiting; these lead its batch
                 left[0] -= len(gs)
                 dropped[0] += len(gs)
             return
         if len(gs) > 1:
-            got = run_shared(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "batch")
+            got = run_shared(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "tests", view)
         for n, g in enumerate(gs):
             if FORGE and not asked and g["id"] not in got and time.time() - t0 > BATCH_S and fetch() != c:
                 with LOCK:                   # one by one takes minutes; the newest commit's batch goes first
                     left[0] -= 1
                     dropped[0] += 1
                 continue
-            res = got.get(g["id"]) or MEMORY.run(g["id"], lambda cap: run_gate(src, g, g["exes"], cap, LIGHT_S, d / f"gate-{i:03d}-{n}-{g['name']}.log", "batch", 4))
+            res = got.get(g["id"]) or MEMORY.run(g["id"], lambda cap: run_gate(src, g, g["exes"], cap, LIGHT_S, d / f"gate-{i:03d}-{n}-{g['name']}.log", "tests", 4, view.at / "sbf", view))
             long = res.pop("long", False) or res["status"] in ("oom", "timeout") or (g["id"] not in got and res["secs"] > SLOW_S)
             with LOCK:
                 if res["status"] == "oom" and FORGE and not g.get("request"):      # hbox has the memory
@@ -1373,7 +1421,7 @@ def batch(c, wide=None, asked=False, alone=False):
                 if long:
                     S["gates"].setdefault(g["id"], never(g, c, bid))["slow"] = True
                 if res["status"] in ("oom", "timeout") and not g.get("request"):
-                    S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind)
+                    S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind, view)
                 else:
                     old = sorted({(n, at) for (p, at), n in swaps.items() if under(p, g["closure"])})
                     if old:
@@ -1383,30 +1431,40 @@ def batch(c, wide=None, asked=False, alone=False):
                     record(g, res, c, bid, g["sha"], seq)
                 left[0] -= 1
             save(every=15)                   # who reads the state has each result while the batch still runs
-            doing("batch", f"testing {c[:9]}: {left[0]} of {len(light)} light gates to go, in {len(work)} runs")
-    doing("batch", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
-    with cf.ThreadPoolExecutor(LIGHT_JOBS) as ex:
-        for f in [ex.submit(one, x) for x in enumerate(work)]:
-            try:
-                f.result()
-            except Exception:
-                log("gate: " + traceback.format_exc()[-1500:])
-    t["tests"] = time.time() - t0 - sum(t.values())
-    with LOCK:
-        S["batches"] = (S["batches"] + [{"id": bid, "commit": c, "arts": arts, "at": time.time(), "secs": round(time.time() - t0),
-                                         "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "runs": len(work), "slow": len(slow), "wide": wide or asked or alone, "dropped": dropped[0],
-                                         "red": sum(1 for g in light if S["gates"].get(g["id"], {}).get("status") not in ("green", None)),
-                                         "swaps": [[p, g_, n] for (p, g_), n in swaps.items()], "dir": str(d)}])[-300:]
-    log(f"batch {bid} {c[:9]}: {round(time.time() - t0)}s {t} light {len(light)} slow {len(slow)} swaps {len(swaps)}")
-    save()
-    write_verdict()
+            doing("tests", f"testing {c[:9]}: {left[0]} of {len(light)} light gates to go, in {len(work)} runs")
+
+    def finish():
+        doing("tests", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
+        try:
+            with cf.ThreadPoolExecutor(LIGHT_JOBS) as ex:
+                for f in [ex.submit(one, x) for x in enumerate(work)]:
+                    try:
+                        f.result()
+                    except Exception:
+                        log("gate: " + traceback.format_exc()[-1500:])
+        finally:
+            view and view.drop()
+        t["tests"] = time.time() - t0 - sum(t.values())
+        with LOCK:
+            S["batches"] = (S["batches"] + [{"id": bid, "commit": c, "arts": arts, "at": time.time(), "secs": round(time.time() - t0),
+                                             "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "runs": len(work), "slow": len(slow), "wide": wide or alone, "dropped": dropped[0],
+                                             "red": sum(1 for g in light if S["gates"].get(g["id"], {}).get("status") not in ("green", None)),
+                                             "swaps": [[p, g_, n] for (p, g_), n in swaps.items()], "dir": str(d)}])[-300:]
+        log(f"batch {bid} {c[:9]}: {round(time.time() - t0)}s {t} light {len(light)} slow {len(slow)} swaps {len(swaps)}")
+        save()
+        doing("tests", "idle")
+    TESTS[0] = threading.Thread(target=finish, daemon=True)
+    TESTS[0].start()
     return True
+
+
+TESTS = [None]               # the thread that tests the last batch
 
 
 RUNNING = set()              # directories of HEAVY_BINS in use
 
 
-def queue(g, c, bid, seq, behind=None):
+def queue(g, c, bid, seq, behind=None, view=None):
     """What the slow loop needs to run a gate later: its description and hard links to its executables and
     to the Solana programs of the same commit, which stay as they are when the next batch replaces the
     names in the target and in sbf/current. LOCK is held."""
@@ -1418,21 +1476,21 @@ def queue(g, c, bid, seq, behind=None):
     for x in g["exes"]:
         to = HEAVY_BINS / own / Path(x).name
         if not to.exists():
-            os.link(x, to)
+            os.link(view.exe(x) if view else x, to)
     shutil.rmtree(HEAVY_BINS / own / "sbf", ignore_errors=True)
     (HEAVY_BINS / own / "sbf").mkdir()
-    for x in (SBF / "current").glob("*.so"):
+    for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
         os.link(x, HEAVY_BINS / own / "sbf" / x.name)
     return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind}
 
 
-def answer(j, lg):
+def answer(j, lg, view):
     """Run one request, queued as `j`, and leave its reply."""
     exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
     try:
         # It may use as much as any run, but counts for little: one that took the whole sum kept a batch's tests waiting for minutes.
         with MEMORY.share(3):
-            res = run_gate(GATE / "src", j, exes, f"{MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf")
+            res = run_gate(GATE / "src", j, exes, f"{MEM_SUM}G", HEAVY_S // 6, lg, "requests", 4, HEAVY_BINS / j["own"] / "sbf", view)
         if j["behind"] and res["status"] != "green":
             res["note"] = f"(on artifacts of {j['behind'][:9]}) " + res["note"]
     except Exception:
@@ -1615,6 +1673,7 @@ def run():
     for f in (LOOP / "requests").glob("*.taken"):         # the last loop did not live to answer these
         f.replace(f.with_suffix(".json"))
     HEAVY_BINS.mkdir(exist_ok=True)
+    shutil.rmtree(GATE / "views", ignore_errors=True)
     kept = {g["queued"].get("own") for g in S["gates"].values() if g.get("queued")}
     for f in HEAVY_BINS.iterdir():
         if f.name not in kept:
