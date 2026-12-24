@@ -1837,6 +1837,13 @@ def batch_loop():
 
 
 def batch(c, wide=None, asked=False, alone=False):
+    try:
+        return batch_of(c, wide, asked, alone)
+    finally:
+        BUSY.discard("the build")
+
+
+def batch_of(c, wide, asked, alone):
     src, t0 = GATE / "src", time.time()
     bid = time.strftime("%m%d-%H%M%S" if asked else "%m%d-%H%M") + ("f" if wide else "r" if asked else "s" if alone else "")
     d = LOOP / "logs" / f"{bid}-{c[:9]}"
@@ -1923,7 +1930,6 @@ def batch(c, wide=None, asked=False, alone=False):
             exe, err, libs, compiled = build(src, c, good, d, crates, ws, rnd == 2)
         finally:
             BUILDING.clear()
-            BUSY.discard("the build")
         if rnd == 2 or not libs:
             break
         tip = fetch()
@@ -1990,6 +1996,9 @@ def batch(c, wide=None, asked=False, alone=False):
         for g in slow:
             S["gates"].setdefault(g["id"], never(g, c, bid))
             S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind)
+    # Only now may the slow gates go on: a test starts the program that lies in the target, and one that an older build had queued met the new
+    # program there ("another ledger than the network's", 2026-12-24).
+    BUSY.discard("the build")
     save()
     if asks:
         # From hard links, each in a thread: a request may name a test of many minutes, and the batches go on beside it.
