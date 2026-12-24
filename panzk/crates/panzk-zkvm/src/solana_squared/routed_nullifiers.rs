@@ -9,7 +9,8 @@
 //!
 //! A spend built at horizon `h` shows that its note was unspent in `[born, h)` by one interval
 //! opening `lo < nf < hi` per block of [`cover`]`(L, born, h)` against the closed roots, at most
-//! `2 m` openings for an age below `2^m` (Lean `cover_length_le`). The epochs `[h, c]`, `c <= h + 1`,
+//! `2 m` openings for an age below `2^m`, `m <= L` (Lean `cover_length_le`), and one more for each `2^L` epochs of an age past that
+//! (`cover_length_any`). The epochs `[h, c]`, `c <= h + 1`,
 //! are checked against the level-0 value sets of the two active epochs, which the validator holds
 //! ([`RoutedVerifier`]). The block of level 0 of an epoch holds the same values as its set, so whoever has that block's root asks it
 //! instead ([`RoutedVerifier::accept_opened`]): the state's digest is of the sets' digests, not of the sets. The open block of every level `0..=L` is held as a root and a next free slot,

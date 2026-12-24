@@ -5,7 +5,8 @@
 //! statements knows none is left out. A [`ClaimBundle`] has one proof a claim, of the kinds [`super::super::evidence`] knows:
 //!
 //! * [`Claim::Evidence`]: the Solana accounts a transaction wrote. The proof is a [`SolanaProof`] of a message: conservation steps of
-//!   the built-in programs, or runs of deployed bytecode (Lean `callBook`, `settles_with_callbook`);
+//!   the built-in programs, or runs of deployed bytecode (Lean `callBook`, `settles_with_callbook`), or the message alone, which the receiver
+//!   runs again: that is what a network of `solana-squared-node` shows its members;
 //! * [`Claim::Leg`]: a leg under a key the program does not read. An Ed25519 key, a program's circuit with its owner's signature, or a
 //!   wallet of ML-DSA-65 devices, whose signatures are in the bundle or in one [`Aggregate`] of all of them; or a move of a
 //!   withdrawal gate with its language model's receipt ([`qwen_gate`](super::super::qwen_gate)); or the orders one pool took, with a

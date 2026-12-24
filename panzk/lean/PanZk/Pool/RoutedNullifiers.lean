@@ -18,6 +18,7 @@ the level-0 trees of the two active epochs, which are the only trees they hold i
 older block is a root (`View`).
 
 * `cover_length_le`: a note of age `h - born < 2^m` (`m ≤ L`) needs at most `2 m` openings.
+* `cover_length_any`: at any age, at most `2 L` and one more for each `2^L` epochs of it.
 * `cover_level_le`, `cover_stop_le`: every block of the cover is on the ladder and closed by `h`.
 * `meeting_block_unique`: an epoch of `[born, h)` lies in exactly one block of the cover.
 * That a note is spent once is stated where the trees are held as data, so that the collision is
@@ -365,6 +366,45 @@ theorem cover_length_le (L born h m : Nat) (hage : h - born < 2 ^ m) (hm : m ≤
     (cover L born h).length ≤ 2 * m := by
   have := up_length L 0 born h m (by simpa using hage) (Nat.zero_le _) (by omega)
   simp only [cover]
+  omega
+
+theorem up_length_any : ∀ (n ℓ q h : Nat),
+    (up n ℓ q h).length ≤ n + (ℓ + n) + (h - q * 2 ^ ℓ) / 2 ^ (ℓ + n)
+  | 0, ℓ, q, h => by
+    simp only [up, List.length_append, runOf_length, Nat.add_zero, Nat.zero_add]
+    have := down_length ℓ (q + (h - q * 2 ^ ℓ) / 2 ^ ℓ)
+      (h - (q + (h - q * 2 ^ ℓ) / 2 ^ ℓ) * 2 ^ ℓ)
+    omega
+  | n + 1, ℓ, q, h => by
+    have hs : ℓ + (n + 1) = ℓ + 1 + n := by omega
+    unfold up
+    rw [hs]
+    split
+    · refine Nat.le_trans (Nat.le_trans (down_length ℓ q (h - q * 2 ^ ℓ)) ?_) (Nat.le_add_right _ _)
+      omega
+    · split
+      · next hodd =>
+        have e : ((q + 1) / 2) * 2 ^ (ℓ + 1) = (q + 1) * 2 ^ ℓ :=
+          half_mul_pow (q + 1) ℓ (by omega)
+        have ih := up_length_any n (ℓ + 1) ((q + 1) / 2) h
+        rw [e] at ih
+        have hd : (h - (q + 1) * 2 ^ ℓ) / 2 ^ (ℓ + 1 + n) ≤ (h - q * 2 ^ ℓ) / 2 ^ (ℓ + 1 + n) :=
+          Nat.div_le_div_right (Nat.sub_le_sub_left (Nat.mul_le_mul_right _ (Nat.le_succ q)) h)
+        simp only [List.length_cons]
+        omega
+      · next hodd =>
+        have e : (q / 2) * 2 ^ (ℓ + 1) = q * 2 ^ ℓ := half_mul_pow q ℓ (by omega)
+        have ih := up_length_any n (ℓ + 1) (q / 2) h
+        rw [e] at ih
+        omega
+
+/-- At any age: at most `2 L` openings, and one more for each whole `2^L` epochs. A ladder is logarithmic in the age up to
+`2^L` epochs and linear after that. -/
+theorem cover_length_any (L born h : Nat) :
+    (cover L born h).length ≤ 2 * L + (h - born) / 2 ^ L := by
+  have := up_length_any L 0 born h
+  simp only [cover]
+  simp only [Nat.pow_zero, Nat.mul_one, Nat.zero_add] at this
   omega
 
 /-! ## 4. Trees, openings and the validator's view -/
@@ -781,7 +821,7 @@ theorem late_born_double_spend {Digest : Type} [DecidableEq Digest]
       subst this; simp [View.active]
     · intro i hi; simp [hc] at hi
 
-#assert_std_axioms cover_chain cover_length_le meeting_block_unique routed_complete
+#assert_std_axioms cover_chain cover_length_le cover_length_any meeting_block_unique routed_complete
   genesis_spend_accepted late_born_double_spend
 
 end PanZk.Pool.RoutedNullifiers

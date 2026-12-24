@@ -21,7 +21,8 @@
 //! whose price everybody trades. Two sides that nearly meet trade between what the pool asks and what it pays, beside an order of the least
 //! size. One proof shows that every intent that is spent has its payout note at one rate, and that every intent the leg names and does not
 //! spend ([`Swap::passed`]) would not be paid more than its limit and [`NEAR`] units. The first may be filled in part, and then the rest is its
-//! owner's again. So a batch leaves out nobody that it names and the price serves (Lean `PanZk.Pool.SwapClearBest`).
+//! owner's again. So a batch leaves out nobody that it names and the price serves (Lean `PanZk.Pool.SwapClearBest`). Which intents it names
+//! is the clearer's choice: nothing proves that one that waited was offered to it, and a ledger's node lists those that it saw and that were left out.
 //!
 //! **An intent that is not filled costs nothing.** It is a proof about a note that stays where it is. Its owner spends the note as if there had
 //! been no intent, at any time ([`Shielded::renew`], [`Shielded::exit`]), and whichever leg comes first has the nullifier (Lean
@@ -36,7 +37,8 @@
 //! `routed_nullifier(nf, l, e >> l)` into one block of each level `l` of a ladder. The account keeps the values of its two active
 //! epochs, one root per open block and a map of closed blocks' roots, not every nullifier there ever was. A leg that spends shows
 //! each nullifier unspent since the account's first epoch by at most `2 m` interval openings against closed roots, for an account
-//! younger than `2^m` epochs ([`Routed`]). Every spend names that first epoch as its note's birth: it is a lower bound of every
+//! younger than `2^m` epochs, `m` up to the ladder's [`LADDER_LEVELS`](super::shielded_note::LADDER_LEVELS), and by one more for each `2^8` epochs
+//! after that ([`Routed`], Lean `cover_length_any`). Every spend names that first epoch as its note's birth: it is a lower bound of every
 //! note's (Lean `bornOk`), so a spend cannot skip the block where its note was spent before (Lean `late_born_double_spend`), and
 //! all spends at one epoch open the same blocks, which says nothing of a note's age.
 //!

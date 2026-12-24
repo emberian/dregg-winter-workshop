@@ -76,6 +76,10 @@ pub struct WayOut {
 
 /// The nullifiers' ladder of every shielded account (`shielded_amm::LADDER`): runs of up to `2^8` epochs, blocks of up to `2^16`
 /// values.
+///
+/// These two numbers are the account's capacity. A spend puts two nullifiers into the open block of each level, and the block of the
+/// highest level takes those of `2^8` epochs. So an account takes about 32,000 spends in each `2^8` epochs; any more are refused until
+/// that block closes. And its spends show one opening more, of about 0.9 KB a nullifier, for each `2^8` epochs of the account's age.
 pub const LADDER_LEVELS: u32 = 8;
 pub const LADDER_DEPTH: usize = 16;
 

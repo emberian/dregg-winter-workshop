@@ -641,6 +641,12 @@ gives a vault that names its step ledger neither pool nor notes, and a committee
 
 ## 8. Lean and Rust
 
+The table pairs each theorem with the code it is about. It does not say that a network runs that code. These have no caller in
+`panzk/crates/solana-squared-node`, and run in the tests and demonstrations of `panzk-zkvm` alone: `mempool.rs`, `sealed_queue.rs`,
+`gate.rs`, `home.rs`, `clock.rs`, `simulator.rs`, `refutes`, `step/span.rs`, `step/closed.rs`, `step/l1_floor.rs`, `step/fold.rs`, and the
+proof of a span of draws in `samasika_span.rs`. So a network settles batch by batch, each with its own proof or a quorum's signatures. On a
+network with Solana programs every member runs a message's programs again; nothing proves them.
+
 | Theorem | Says | Rust |
 |---|---|---|
 | `SolanaSquaredL2.solanaSquared_zero_inflation`, `solanaSquared_bridged` | What the ledger holds changes by what the vault took in less what it paid, for every backend | `solana_squared.rs`, `State::apply` |

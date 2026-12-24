@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A gate account: it holds the lamports of one withdrawal and releases them on a verdict its own key proves
+//! A gate account: it holds the lamports of one withdrawal and releases them on a verdict its own key proves. The verdict is a threshold rule:
+//! three hidden units with weights written by hand over the amount, the vault's balance, whether the recipient is new and a hash of its address, the same for every gate,
+//! with one lock and one review for all ([`LOCK`], [`REVIEW`]). [`qwen_gate`](super::qwen_gate) is the gate with a language model and terms of its own.
+//!
+//! It is an account of the kernel's ledger alone. A step ledger, which every network of `solana-squared-node` is, refuses its proofs, since its
+//! circuits read the payee from a Solana message that a step ledger's transaction does not have
 //! (Lean `PanZk.Zkvm.InferenceGateCell`, `InferenceGateCircuit`, `InferenceGateComplete`).
 //!
 //! The account's commitment is the digest of a [`Cell`]. Its key ([`key_digest`]) is three circuits that Lean emits and proves

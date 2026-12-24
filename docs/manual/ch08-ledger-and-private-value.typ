@@ -91,7 +91,7 @@ To show that a note was not spent between its birth and a horizon, cover that st
 #example-box("Fourteen epochs in five openings")[
   A note is born in epoch 13 and is spent at horizon 27. The cover climbs to the largest blocks that fit and comes down again:
   $ [13,14) quad [14,16) quad [16,24) quad [24,26) quad [26,27) $
-  at levels 0, 1, 3, 1, 0. Five openings show fourteen epochs. A note younger than $2^m$ epochs never needs more than $2m$ (`cover_length_le`), as long as the ladder has $m$ levels. With twenty levels a note a million epochs old needs at most forty.
+  at levels 0, 1, 3, 1, 0. Five openings show fourteen epochs. A note younger than $2^m$ epochs never needs more than $2m$ (`cover_length_le`), as long as the ladder has $m$ levels. With twenty levels a note a million epochs old needs at most forty. The ledger's shielded account has eight levels, and past 256 epochs each further 256 cost one opening more (`cover_length_any`).
 ]
 
 The receiver holds the values of the two latest epochs in full and one root for each closed block. Every epoch of the stretch is in exactly one block (`meeting_block_unique`), so no spend can hide between two. A spend that names a *later* birth than its note's would skip the block that convicts it. The receiver therefore binds the birth to the note, and `late_born_double_spend` is the run that is accepted when it does not.

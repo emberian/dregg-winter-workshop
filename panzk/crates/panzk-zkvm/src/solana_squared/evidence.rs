@@ -6,7 +6,8 @@
 //! instruction, by a conservation step of a built-in program (`solana_slot::partial_zk`, all steps of
 //! the transaction under one proof) or by a proved run of deployed bytecode with what it invokes
 //! (`sbpf_zk_exec::cpi`). The accounts after are what the walk leaves, so nothing about them is taken
-//! from the prover. An account the message names must be among the action's writes, changed or not:
+//! from the prover. A network of `solana-squared-node` sends no such proof: each member of its committee gets the message with the accounts as they
+//! were, and runs the programs again itself ([`SolanaProof::run`]). An account the message names must be among the action's writes, changed or not:
 //! that is how its state before is known to be the ledger's.
 //!
 //! An account that is a verifier key's cannot sign. A message moves lamports out of one all the same
