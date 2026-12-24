@@ -644,38 +644,55 @@ theorem invokeViaSlot_isSome_iff (S : CapSys) (actor : PrincipalId) (slot : Nat)
 
 /-! ## What a transparent presentation rests on -/
 
-/-- **The assumption of a transparent presentation.** `verify p m s` is the verifier's signature
-check; `delegated p parent child` says principal `p` chose to issue `child` from `parent`.
+/-- A link as a verifier was shown it: the holder that tagged it, the grant before it, the grant it makes, and the tag. -/
+structure ShownLink (Sig : Type) where
+  signer : PrincipalId
+  parent : AuthGrant
+  child : AuthGrant
+  tag : Sig
 
-* `unforgeable`: a tag that verifies for `p` on a message was made by `p` signing that message
-  (`signed p m`). For the keyring `dregg-authmesh` ships this is existential unforgeability of
-  `ML-DSA-44` under chosen-message queries, taken as holding outright.
+/-- The links of a chain from `g`, each tagged by the holder of the grant before it. -/
+def shownLinks {Sig : Type} : AuthGrant → List (AuthGrant × Sig) → List (ShownLink Sig)
+  | _, [] => []
+  | g, (h, s) :: t => ⟨g.holder, g, h, s⟩ :: shownLinks h t
+
+/-- **The assumption of a transparent presentation**, of the links `shown` in it and no others. `verify p m s` is the verifier's
+signature check; `delegated p parent child` says principal `p` chose to issue `child` from `parent`.
+
+* `unforgeable`: a tag that was shown and verifies was made by its holder signing that message (`signed p m`). For the keyring
+  `dregg-authmesh` ships this is existential unforgeability of `ML-DSA-44` under chosen-message queries. Of every tag there could be
+  it is false: each message has tags that verify and that nobody made.
 * `signs_links_only_to_delegate`: a principal signs a link message only for a delegation it
   makes. Link messages carry their own domain label, so this is a statement about the signer.
-* `link_injective`: two links with the same message are the same link. `link_message` is a
-  50-byte TurboSHAKE256 digest of a length-framed encoding of both grants, so this is collision
-  resistance of that digest on those calls.
+* `apart`: a link that was shown and a delegation its signer made are the same link when their messages are. `link_message` is a
+  50-byte TurboSHAKE256 digest of a length-framed encoding of both grants, so this is that no two of these messages collide.
+  There are more pairs of grants than digests: of all pairs it is false.
 
 Nothing in Lean discharges these: they are the cryptographic assumptions, named once. -/
 structure TagsBind {Msg Sig : Type} (verify : PrincipalId → Msg → Sig → Bool)
     (signed : PrincipalId → Msg → Prop) (linkMsg : AuthGrant → AuthGrant → Msg)
-    (delegated : PrincipalId → AuthGrant → AuthGrant → Prop) : Prop where
-  unforgeable : ∀ p m s, verify p m s = true → signed p m
-  signs_links_only_to_delegate : ∀ p m, signed p m →
-    ∀ parent child, m = linkMsg parent child → ∃ parent' child', m = linkMsg parent' child' ∧
-      delegated p parent' child'
-  link_injective : ∀ a b a' b', linkMsg a b = linkMsg a' b' → a = a' ∧ b = b'
+    (delegated : PrincipalId → AuthGrant → AuthGrant → Prop) (shown : List (ShownLink Sig)) : Prop where
+  unforgeable : ∀ x ∈ shown, verify x.signer (linkMsg x.parent x.child) x.tag = true → signed x.signer (linkMsg x.parent x.child)
+  signs_links_only_to_delegate : ∀ x ∈ shown, signed x.signer (linkMsg x.parent x.child) →
+    ∃ parent child, linkMsg x.parent x.child = linkMsg parent child ∧ delegated x.signer parent child
+  apart : ∀ x ∈ shown, ∀ parent child, delegated x.signer parent child → linkMsg x.parent x.child = linkMsg parent child →
+    x.parent = parent ∧ x.child = child
 
-/-- A tag that verifies on a link message is a delegation its signer made. -/
+theorem TagsBind.mono {Msg Sig : Type} {verify : PrincipalId → Msg → Sig → Bool}
+    {signed : PrincipalId → Msg → Prop} {linkMsg : AuthGrant → AuthGrant → Msg}
+    {delegated : PrincipalId → AuthGrant → AuthGrant → Prop} {shown some_ : List (ShownLink Sig)}
+    (A : TagsBind verify signed linkMsg delegated shown) (sub : ∀ x ∈ some_, x ∈ shown) : TagsBind verify signed linkMsg delegated some_ :=
+  ⟨fun x m => A.unforgeable x (sub x m), fun x m => A.signs_links_only_to_delegate x (sub x m), fun x m => A.apart x (sub x m)⟩
+
+/-- A tag that was shown and verifies on a link message is a delegation its signer made. -/
 theorem TagsBind.link_delegated {Msg Sig : Type} {verify : PrincipalId → Msg → Sig → Bool}
     {signed : PrincipalId → Msg → Prop} {linkMsg : AuthGrant → AuthGrant → Msg}
-    {delegated : PrincipalId → AuthGrant → AuthGrant → Prop}
-    (A : TagsBind verify signed linkMsg delegated) {p : PrincipalId} {parent child : AuthGrant}
-    {s : Sig} (h : verify p (linkMsg parent child) s = true) : delegated p parent child := by
-  obtain ⟨parent', child', he, hd⟩ :=
-    A.signs_links_only_to_delegate p _ (A.unforgeable p _ s h) parent child rfl
-  obtain ⟨rfl, rfl⟩ := A.link_injective _ _ _ _ he
-  exact hd
+    {delegated : PrincipalId → AuthGrant → AuthGrant → Prop} {shown : List (ShownLink Sig)}
+    (A : TagsBind verify signed linkMsg delegated shown) {x : ShownLink Sig} (m : x ∈ shown)
+    (h : verify x.signer (linkMsg x.parent x.child) x.tag = true) : delegated x.signer x.parent x.child := by
+  obtain ⟨parent, child, he, hd⟩ := A.signs_links_only_to_delegate x m (A.unforgeable x m h)
+  obtain ⟨e₁, e₂⟩ := A.apart x m _ _ hd he
+  rw [e₁, e₂]; exact hd
 
 /-- What a verifier checked of a chain of tagged links from `g`: each link's tag verifies for the
 holder of the grant before it, and the link passes the linked attenuation check against it. -/
@@ -693,7 +710,7 @@ def Delegated (delegated : PrincipalId → AuthGrant → AuthGrant → Prop) :
   | g, h :: t => delegated g.holder g h ∧ Delegated delegated h t
 
 /-- **A chain whose links were checked was issued, hop by hop, and only narrows.** Under
-`TagsBind`, if every link of a chain from `root`'s own grant carries a tag that verifies for the
+`TagsBind` for the links of the chain, if every link of a chain from `root`'s own grant carries a tag that verifies for the
 holder before it and passes the linked attenuation check, then each hop was delegated by the
 holder of the grant before it, the chain is valid, and its last grant attenuates the root's own.
 The hypothesis `hc` is what `dregg-authmesh`'s chain walk establishes link by link; `A` is the
@@ -701,26 +718,26 @@ cryptographic assumption. -/
 theorem links_checked_sound {Msg Sig : Type} {verify : PrincipalId → Msg → Sig → Bool}
     {signed : PrincipalId → Msg → Prop} {linkMsg : AuthGrant → AuthGrant → Msg}
     {delegated : PrincipalId → AuthGrant → AuthGrant → Prop}
-    (A : TagsBind verify signed linkMsg delegated) (root : PrincipalId)
-    (links : List (AuthGrant × Sig))
+    (root : PrincipalId) (links : List (AuthGrant × Sig))
+    (A : TagsBind verify signed linkMsg delegated (shownLinks (AuthGrant.self root) links))
     (hc : LinksChecked verify linkMsg (AuthGrant.self root) links) :
     Delegated delegated (AuthGrant.self root) (links.map Prod.fst) ∧
       chainValid (AuthGrant.self root) (links.map Prod.fst) ∧
       Attenuates (chainLast (AuthGrant.self root) (links.map Prod.fst)) (AuthGrant.self root) := by
   have key : ∀ (links : List (AuthGrant × Sig)) (g : AuthGrant), g.sliceHi < 2 ^ 64 →
-      LinksChecked verify linkMsg g links →
+      TagsBind verify signed linkMsg delegated (shownLinks g links) → LinksChecked verify linkMsg g links →
       Delegated delegated g (links.map Prod.fst) ∧ chainValid g (links.map Prod.fst) := by
     intro links
     induction links with
-    | nil => intro g _ _; exact ⟨trivial, trivial⟩
+    | nil => intro g _ _ _; exact ⟨trivial, trivial⟩
     | cons hd tl ih =>
-      intro g _ hc
+      intro g _ A hc
       obtain ⟨h, s⟩ := hd
       obtain ⟨hv, ha, hcav, ht⟩ := hc
       obtain ⟨hatt, hh, _⟩ := (attenuatesWords_iff h g).mp ⟨ha, hcav⟩
-      obtain ⟨hd', hv'⟩ := ih h hh ht
-      exact ⟨⟨A.link_delegated hv, hd'⟩, ⟨hatt, hv'⟩⟩
-  obtain ⟨hd, hv⟩ := key links _ (self_sliceHi root) hc
+      obtain ⟨hd', hv'⟩ := ih h hh (A.mono fun _ m => List.mem_cons_of_mem _ m) ht
+      exact ⟨⟨A.link_delegated (x := ⟨g.holder, g, h, s⟩) List.mem_cons_self hv, hd'⟩, ⟨hatt, hv'⟩⟩
+  obtain ⟨hd, hv⟩ := key links _ (self_sliceHi root) A hc
   exact ⟨hd, hv, chainLast_attenuates _ _ hv⟩
 
 end PanZk.Authmesh

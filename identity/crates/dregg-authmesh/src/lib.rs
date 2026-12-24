@@ -17,8 +17,8 @@
 //! lists (`all`, `any`, `contains`, the hops of a chain), encode the bytes principals tag, and
 //! check tags.
 //!
-//! **What is assumed.** That a tag which verifies was made by its principal, and that two
-//! different links never share a message: `TagsBind` in `DecisionSound`, which for
+//! **What is assumed.** That each tag shown which verifies was made by its principal, and that no
+//! link shown shares its message with another one that its principal made: `TagsBind` in `DecisionSound`, which for
 //! [`Mldsa44Keyring`] is the unforgeability of ML-DSA-44 and collision resistance of the
 //! 50-byte TurboSHAKE256 digest. `links_checked_sound` says what a checked chain then is. A
 //! folded presentation rests instead on the soundness of its proof system and on

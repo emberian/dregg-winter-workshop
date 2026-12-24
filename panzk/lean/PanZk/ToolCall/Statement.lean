@@ -521,22 +521,23 @@ certificate of the capability's instance holds a record that establishes the cal
 was delegated by the holder before it.
 
 Who discharges each hypothesis: `A` is the cryptographic assumption of `PanZk.Authmesh`
-(unforgeable ML-DSA-44 tags, collision-free link digests); `hc` and `hlast` are the receiver's
+(the tags shown are not forged, and no two of the link messages in question have one digest); `hc` and `hlast` are the receiver's
 native chain walk; `hadmit` is the receiver evaluating `callClause`; `hw` is the soundness of the
 witnessed-call certificate's verifier (the certified-call book and the proof system), on top of
 the notary seats' signatures the receiver checked. -/
 theorem receiver_established {Msg Sig : Type} {verify : PrincipalId → Msg → Sig → Bool}
     {signed : PrincipalId → Msg → Prop} {linkMsg : AuthGrant → AuthGrant → Msg}
     {delegated : PrincipalId → AuthGrant → AuthGrant → Prop}
-    (A : TagsBind verify signed linkMsg delegated) (P : Primitives) (cap : Capability)
+    (P : Primitives) (cap : Capability)
     (a : CallAuth) (links : List (AuthGrant × Sig)) (statement : Bytes) (reveals : List Reveal)
+    (A : TagsBind verify signed linkMsg delegated (shownLinks (AuthGrant.self a.root) links))
     (hc : LinksChecked verify linkMsg (AuthGrant.self a.root) links)
     (hlast : chainLast (AuthGrant.self a.root) (links.map Prod.fst) = a.grant)
     (hadmit : callClause cap a = none)
     (hw : Witnessed P (cap.callInstance a.args statement reveals)) :
     Established P cap a (cap.callInstance a.args statement reveals) ∧
       Delegated delegated (AuthGrant.self a.root) (links.map Prod.fst) := by
-  obtain ⟨hd, hv, _⟩ := links_checked_sound A a.root links hc
+  obtain ⟨hd, hv, _⟩ := links_checked_sound a.root links A hc
   exact ⟨⟨⟨_, hv, hlast⟩, hadmit, ⟨statement, reveals, rfl⟩, hw⟩, hd⟩
 
 /-! ## The journal's meter -/
