@@ -1323,9 +1323,12 @@ def follow():
             last = now
             subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"CPUWeight={60 if now else 100}", "CPUQuota=1400%"])
         if not REPO:                                          # a check that outgrew its place goes on with less of the machine
-            for w in VIEWS.parent.iterdir():
-                for x, r in running(w):
-                    if r.get("began") and WEIGHTS.get(x.name) != (n := WEIGHT[size(r)]):
+            every = [(x, r) for w in VIEWS.parent.iterdir() for x, r in running(w)]
+            for x, r in every:
+                if r.get("began"):
+                    # A test that takes long is slower than hoped, not a script; and one that others wait for counts for each.
+                    n = min(2000, (WEIGHT[size(r)] if r["do"] == "run" else max(WEIGHT[size(r)], 80)) * (1 + sum(1 for _, q in every if q.get("leader") == r.get("id"))) * (4 if r.get("critical") else 1))
+                    if WEIGHTS.get(x.name) != n:
                         WEIGHTS[x.name] = n
                         subprocess.run([*SYSTEMCTL, "set-property", "--runtime", f"{x.name}.scope", f"CPUWeight={n}"], capture_output=True)
         time.sleep(10)
