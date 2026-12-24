@@ -1533,6 +1533,7 @@ def testing():
 
 
 RUNNING = set()              # directories of HEAVY_BINS in use
+BEGUN = []                   # when a slow gate began, and the GB it is known to need
 
 
 def queue(g, c, bid, seq, behind=None, view=None):
@@ -1608,7 +1609,9 @@ def slow_loop(who, heavy):
             # beside it the room of an emission too, which follows another for as long as main moves.
             beside = len(RUNNING)
             need = max(S["gates"][gid].get("peak", 0), S["need"].get(gid, 0)) // 1024 or HEAVY_GUESS // 1024
-            need += (EMIT_GB if beside else 12)
+            own_gb = need
+            # What the gates begun in the last minutes will take is not taken yet.
+            need += (EMIT_GB if beside else 12) + sum(gb for at, gb in BEGUN if time.time() - at < 300)
             if "the build" in BUSY or not FORGE and available_gb() < need:
                 doing(who, f"waiting for {'the build' if 'the build' in BUSY else 'memory'} ({available_gb()} GB available, {need} wanted; {len(q)} in the queue)")
                 time.sleep(10)
@@ -1618,6 +1621,7 @@ def slow_loop(who, heavy):
                 if not j or j["own"] in RUNNING or not FORGE and len(RUNNING) != beside:         # another worker took one meanwhile
                     continue
                 RUNNING.add(j["own"])
+                BEGUN[:] = BEGUN[-20:] + [(time.time(), own_gb)]
             exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
             if not all(map(os.path.exists, exes)) or sha("".join(map(file_sha, exes))) != j["sha"]:
                 with LOCK:
@@ -1774,6 +1778,13 @@ def run():
         if LOCK.acquire(timeout=5):                       # and keeps every result it has
             save()
         for k in list(KIDS):
+            try:                                          # with all in its own scope: a test's servers have groups of their own
+                cg = Path("/sys/fs/cgroup" + Path(f"/proc/{k}/cgroup").read_text().strip().split("::", 1)[1])
+                if re.fullmatch(r"(run-|dwwinteg-).*\.scope", cg.name):
+                    (cg / "cgroup.kill").write_text("1")
+                    continue
+            except (OSError, IndexError):
+                pass
             try:
                 os.killpg(k, signal.SIGTERM)
             except OSError:
