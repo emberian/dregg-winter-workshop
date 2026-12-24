@@ -22,9 +22,10 @@ words after written, exactly 12,862 gas less, the refund counter unchanged and o
 
 `weth9_root`: `TxCallCircuit.call_root` at this frame: for every state held by a trie with the
 published root before and every EIP-1559 transaction calling the address that holds WETH9's
-deployed bytes with `transfer` call data of the published words, Jaune's `Transaction.run`
-succeeds with the published gas and a receipt with the `Transfer` log, and a trie with the
-published root after holds the state after it; or Keccak-256 has a collision.
+deployed bytes with `transfer` call data of the published words, the witness spells openings
+(`CallOk`), and Jaune's `Transaction.run` succeeds with the published gas and a receipt with the
+`Transfer` log, and a trie with the published root after holds the state after it; or two of the
+byte strings the statement hashes have one Keccak-256 digest (`TxCallCircuit.callSeen`).
 -/
 
 namespace Dreggference.Evm.Weth9TxCall
@@ -308,10 +309,13 @@ def frame : FrameCircuit where
 `TxCallCircuit.call_root` at `frame`: for every Jaune `State` held by a trie with the published
 root before and every EIP-1559 transaction to `t` with no access list whose call data is
 `a9059cbb ‖ to ‖ wad` (public words 12 and 13) and whose other fields and signature are the
-published words and sender, on Prague through BPO2: Keccak-256 has a collision, or
-`Transaction.run` succeeds with the published gas used, adds it to the block output's gas
-counters, writes a receipt with status 1 and the one log `Transfer(sender, to & 2^160 − 1; wad)`,
-and a trie with the published root after holds the state after it.
+published words and sender, on Prague through BPO2: the witness spells openings `z` (`CallOk`),
+and either two of the byte strings `callSeen` lists (the openings' nodes, the state trie's, the
+three addresses, WETH9's code, the state's addresses and codes, the two balance slots, the token's
+storage trie and slots) have one Keccak-256 digest, or `Transaction.run` succeeds with the
+published gas used, adds it to the block output's gas counters, writes a receipt with status 1 and
+the one log `Transfer(sender, to & 2^160 − 1; wad)`, and a trie with the published root after holds
+the state after it.
 
 Who discharges the hypotheses: as `call_root`; the target holding WETH9's deployed bytes is part
 of the conclusion's premise through the target's account piece (its code hash is Keccak-256 of
@@ -331,14 +335,15 @@ theorem weth9_root (S : TxShape) (hS : S.ok frame = true) {pubIo : List (BitVec 
     (hB : pubNat pubIo 8 = block.baseFeePerGas) (hN : pubNat pubIo 9 = tx.nonce.toNat)
     (hG : pubNat pubIo 10 = tx.gasLimit)
     (T : Node) (hT : StateHolds.Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
-    Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+    ∃ z, CallOk frame S pubIo z ∧ (Clash (callSeen z T state snd t block.coinbase frame.code) ∨
+    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + pubNat pubIo 11)
         [⟨t, [Nat.toU256 transferTopic, snd.toU256, U256.and (Nat.toU256 mask160) (Nat.toU256 (pubNat pubIo 12))],
           (Nat.toU256 (pubNat pubIo 13)).toBytes⟩] ∧
       out'.blockGasUsed = bout.blockGasUsed + pubNat pubIo 11 ∧
       out'.cumulativeGasUsed = bout.cumulativeGasUsed + pubNat pubIo 11 ∧
-      ∃ U, StateHolds.Holds U r.state ∧ rootOf U = pubBytes pubIo 1 :=
+      ∃ U, StateHolds.Holds U r.state ∧ rootOf U = pubBytes pubIo 1) :=
   call_root frame S hS hsat hfork htype (by rw [hdata]; simp [calldataOf, pa, frame, List.range_succ]) hrec hblock hs ht hcb hval
     hF hP hB hN hG T hT hroot
 

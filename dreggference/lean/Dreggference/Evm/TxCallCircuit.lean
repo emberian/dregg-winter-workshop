@@ -41,10 +41,11 @@ rows of `PanZk.Zkvm.Word256Mul`.
 
 `call_root` states Jaune's run: on Prague, Osaka, BPO1 and BPO2, for every `State` held by a trie
 with the published root before and every EIP-1559 transaction with the published words whose
-call data is the published one and whose signature recovers to the published sender,
+call data is the published one and whose signature recovers to the published sender, the witness
+spells openings (`CallOk`: three account paths and one storage path per slot), and
 `Transaction.run` succeeds with the published gas used and a receipt with status 1 and the
-frame's logs, and every trie holding the state after it has the published root after; or
-Keccak-256 has a collision.
+frame's logs, and every trie holding the state after it has the published root after; or two of
+the byte strings the statement hashes have one Keccak-256 digest (`callSeen`).
 -/
 
 namespace Dreggference.Evm.TxCallCircuit
@@ -353,19 +354,15 @@ theorem sf_congr {S : Node} {f g : U256 → U256} (h : SF S f) (hfg : ∀ x, f x
   obtain ⟨h1, h2, h3⟩ := h
   exact ⟨h1, fun x hx => by rw [← hfg x] at hx ⊢; exact h2 x hx, fun k hk hn => h3 k hk fun x hx => hn x (by rwa [← hfg x])⟩
 
-theorem slotKey_inj {x y : U256} (h : slotKey x.toNat = slotKey y.toNat) (hc : ¬ Collision) : x = y := by
-  rw [slotKey_eq, slotKey_eq] at h
-  have hk := keyNibs_inj h
-  by_cases hb : x.toBytes = y.toBytes
-  · rw [← U256.toU256_toBytes x, ← U256.toU256_toBytes y, hb]
-  · exact absurd ⟨_, _, hb, hk⟩ hc
-
-/-- What a storage trie of `f` holds at a slot's key, without a collision. -/
-theorem sf_get {S : Node} {f : U256 → U256} (h : SF S f) (hc : ¬ Collision) (x : U256) :
+/-- What a storage trie of `f` holds at a slot's key: the slot's word, when the slot's bytes and
+those of every slot `f` holds a word at are among `Q` and no two byte strings of `Q` have one
+digest. -/
+theorem sf_get {S : Node} {f : U256 → U256} (h : SF S f) {Q : List Raw} (nb : ¬ Clash Q)
+    (hs : ∀ y, f y ≠ 0 → y.toBytes ∈ Q) {x : U256} (hx : x.toBytes ∈ Q) :
     S.get (slotKey x.toNat) = some (cell (f x).toNat) := by
-  by_cases hx : f x = 0
-  · rw [h.2.2 _ (slotKey_shape x).1 fun y hy e => hy (by rw [slotKey_inj e hc]; exact hx), hx]; rfl
-  · exact h.2.1 x hx
+  by_cases h0 : f x = 0
+  · rw [h.2.2 _ (slotKey_shape x).1 fun y hy e => hy (by rw [slot_eq_of_key nb (hs y hy) hx e]; exact h0), h0]; rfl
+  · exact h.2.1 x h0
 
 theorem rlp_beBytes_inj {a b : Nat} (ha : a < 2 ^ 256) (hb : b < 2 ^ 256)
     (h : rlpBytes (beBytes a) = rlpBytes (beBytes b)) : a = b := by
@@ -388,20 +385,28 @@ theorem sf_vals {S : Node} {f : U256 → U256} (h : SF S f) : Vals S := by
       omega
   · rw [h.2.2 k hl (fun x h0 hx' => hx ⟨x, h0, hx'⟩)] at hk; cases hk
 
-/-- **One slot write on a whole storage trie.** An opened path with the root of the storage
-trie of `f`, holding the word `b` at slot `x` and giving `P'` when `a ≠ 0` is written there:
-`f x = b`, and a storage trie of `f` with `x` set to `a` has `P'`'s root (no collision). -/
-theorem sf_write {S P P' : Node} {f : U256 → U256} (hS : SF S f) (hc : ¬ Collision)
+/-- **One slot write on a whole storage trie.** An opened path `P` with the root of the storage
+trie `S` of `f`, holding the word `b` at slot `x` and giving `P'` when `a ≠ 0` is written there,
+when `P`'s nodes, `S`'s, the slot's bytes and those of the slots `f` holds a word at are among `Q`
+and no two byte strings of `Q` have one digest: `f x = b`, and a storage trie of `f` with `x` set to
+`a` has `P'`'s root and is made of `P'`'s nodes and `S`'s. -/
+theorem sf_write {S P P' : Node} {f : U256 → U256} (hS : SF S f) {Q : List Raw} (nb : ¬ Clash Q)
+    (hPq : ∀ z ∈ P.nodes, z ∈ Q) (hSq : ∀ z ∈ S.nodes, z ∈ Q) (hfq : ∀ y, f y ≠ 0 → y.toBytes ∈ Q)
     (hwf : Wf true P) (hst : P.isStub = false) (hroot : rootOf P = rootOf S)
-    {x : U256} {b a : Nat} (hb : b < 2 ^ 256) (ha : a < 2 ^ 256) (ha0 : a ≠ 0)
+    {x : U256} (hxq : x.toBytes ∈ Q) {b a : Nat} (hb : b < 2 ^ 256) (ha : a < 2 ^ 256) (ha0 : a ≠ 0)
     (hg : P.get (slotKey x.toNat) = some (some (rlpBytes (beBytes b))))
     (hs : P.storeAll [(slotKey x.toNat, a)] = some P') :
-    (f x).toNat = b ∧ ∃ S', SF S' (fun y => if y = x then Nat.toU256 a else f y) ∧ rootOf S' = rootOf P' := by
+    (f x).toNat = b ∧ ∃ S', SF S' (fun y => if y = x then Nat.toU256 a else f y) ∧ rootOf S' = rootOf P' ∧
+      ∀ z ∈ S'.nodes, z ∈ P'.nodes ∨ z ∈ S.nodes := by
   obtain ⟨hk, hkn⟩ := slotKey_shape x
+  have nPS : ¬ Clash (P.nodes ++ S.nodes) := fun c =>
+    nb (c.mono fun z hz => (List.mem_append.mp hz).elim (hPq z) (hSq z))
+  have href : Refines P S :=
+    (refines_of_root hwf (canonRoot_wf hS.1 (by decide) (sf_vals hS)) hst hroot).resolve_right nPS
   rcases write_root hwf hst hS.1 (sf_vals hS) hroot hk hkn hg hs with hcol | ⟨hTg, hV⟩
-  · exact absurd hcol.collision hc
+  · exact absurd hcol nPS
   have hfx : (f x).toNat = b := by
-    have h1 := sf_get hS hc x
+    have h1 := sf_get hS nb hfq hxq
     rw [hTg] at h1
     unfold cell at h1
     split at h1
@@ -412,15 +417,24 @@ theorem sf_write {S P P' : Node} {f : U256 → U256} (hS : SF S f) (hc : ¬ Coll
   have hxa : (if x = x then Nat.toU256 a else f x) ≠ 0 := by
     rw [if_pos rfl]; intro h0; apply ha0
     rw [← U256.toNat_toU256_of_lt ha, h0]; rfl
-  refine ⟨hfx, S', ⟨hc', fun y hy0 => ?_, fun k hk' hno => ?_⟩, ?_⟩
+  have hP' : P.put (slotKey x.toNat) (rlpBytes (beBytes a)) = some P' := by
+    obtain ⟨P2, hP2, hP2s⟩ := Option.bind_eq_some_iff.mp hs
+    cases hP2s
+    unfold Node.store at hP2
+    rwa [if_neg ha0] at hP2
+  have hS' : S.put (slotKey x.toNat) (rlpBytes (beBytes a)) = some S' := by
+    unfold Node.store at hput
+    rwa [if_neg ha0] at hput
+  refine ⟨hfx, S', ⟨hc', fun y hy0 => ?_, fun k hk' hno => ?_⟩, ?_, nodes_put href hP' hS'⟩
   · rw [hget _ (slotKey_shape y).1]
     show _ = some (cell (if y = x then Nat.toU256 a else f y).toNat)
     by_cases hy : y = x
     · subst hy
       rw [if_pos rfl, if_pos rfl, if_neg ha0]
       unfold cell; rw [U256.toNat_toU256_of_lt ha, if_neg ha0]
-    · rw [if_neg (fun h => hy (slotKey_inj h hc)), if_neg hy]
-      exact hS.2.1 y (by simpa [hy] using hy0)
+    · have hfy : f y ≠ 0 := by simpa [hy] using hy0
+      rw [if_neg (fun h => hy (slot_eq_of_key nb (hfq y hfy) hxq h)), if_neg hy]
+      exact hS.2.1 y hfy
   · have hkx : slotKey x.toNat ≠ k := hno x hxa
     rw [hget k hk', if_neg (fun h => hkx h.symm)]
     refine hS.2.2 k hk' fun y hy e => ?_
@@ -431,13 +445,15 @@ theorem sf_write {S P P' : Node} {f : U256 → U256} (hS : SF S f) (hc : ¬ Coll
 
 /-! ## The slot chain, on values -/
 
-/-- The slot updates on values: each opened path has the chain's root, holds the slot's word
-before at its key and gives the next path once the word after (not zero) is written there. -/
-def SlotsV : List (Nat × Nat × Nat) → Raw → Raw → Prop
-  | [], r, r' => r' = r
-  | (x, b, a) :: as, r, r' => ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧ rootOf P = r ∧
+/-- The slot updates on values, on the opened paths `ps` (before and after each write): each path
+has the chain's root, holds the slot's word before at its key and gives the next path once the word
+after (not zero) is written there. -/
+def SlotsV : List (Nat × Nat × Nat) → List (Node × Node) → Raw → Raw → Prop
+  | [], [], r, r' => r' = r
+  | (x, b, a) :: as, (P, P') :: ps, r, r' => Wf true P ∧ P.isStub = false ∧ rootOf P = r ∧
       P.get (slotKey x) = some (some (rlpBytes (beBytes b))) ∧ P.storeAll [(slotKey x, a)] = some P' ∧
-      a ≠ 0 ∧ SlotsV as (rootOf P') r'
+      a ≠ 0 ∧ SlotsV as ps (rootOf P') r'
+  | _, _, _, _ => False
 
 /-- The words a frame reads at its slots. -/
 def readsV (as : List (Nat × Nat × Nat)) : List (U256 × U256) := as.map fun e => (Nat.toU256 e.1, Nat.toU256 e.2.1)
@@ -445,22 +461,48 @@ def readsV (as : List (Nat × Nat × Nat)) : List (U256 × U256) := as.map fun e
 /-- The words a frame writes at its slots. -/
 def writesV (as : List (Nat × Nat × Nat)) : List (U256 × U256) := as.map fun e => (Nat.toU256 e.1, Nat.toU256 e.2.2)
 
-/-- **The slot chain on a whole storage trie.** For distinct slots, from the storage trie of `f`
-with the chain's first root: `f` holds every word before, and a storage trie of `f` with the
-words after written in order has the chain's last root (no collision). -/
-theorem slots_sf : ∀ (as : List (Nat × Nat × Nat)) (r r' : Raw) (S : Node) (f : U256 → U256),
-    SF S f → rootOf S = r → ¬ Collision → (∀ e ∈ as, e.1 < 2 ^ 256 ∧ e.2.1 < 2 ^ 256 ∧ e.2.2 < 2 ^ 256) →
-    (as.map (·.1)).Nodup → SlotsV as r r' →
+/-- **The slot chain on a whole storage trie.** For distinct slots, from the storage trie `S` of
+`f` with the chain's first root, when the opened paths' nodes, `S`'s, the slots' bytes and those of
+the slots `f` holds a word at are among `Q` and no two byte strings of `Q` have one digest: `f`
+holds every word before, and a storage trie of `f` with the words after written in order has the
+chain's last root. -/
+theorem slots_sf {Q : List Raw} (nb : ¬ Clash Q) : ∀ (as : List (Nat × Nat × Nat)) (ps : List (Node × Node))
+    (r r' : Raw) (S : Node) (f : U256 → U256),
+    SF S f → rootOf S = r → (∀ z ∈ S.nodes, z ∈ Q) → (∀ y, f y ≠ 0 → y.toBytes ∈ Q) →
+    (∀ p ∈ ps, (∀ z ∈ p.1.nodes, z ∈ Q) ∧ ∀ z ∈ p.2.nodes, z ∈ Q) → (∀ e ∈ as, (Nat.toU256 e.1).toBytes ∈ Q) →
+    (∀ e ∈ as, e.1 < 2 ^ 256 ∧ e.2.1 < 2 ^ 256 ∧ e.2.2 < 2 ^ 256) →
+    (as.map (·.1)).Nodup → SlotsV as ps r r' →
     (∀ e ∈ as, f (Nat.toU256 e.1) = Nat.toU256 e.2.1) ∧
-      ∃ S', SF S' (Sym.applyPairs (writesV as) f) ∧ rootOf S' = r'
-  | [], r, r', S, f, hS, hr, _, _, _, h => ⟨fun _ he => absurd he List.not_mem_nil, S, hS, hr.trans h.symm⟩
-  | (x, b, a) :: as, r, r', S, f, hS, hr, hc, hlt, hnd, ⟨P, P', hwf, hst, hrt, hg, hs, ha0, hrest⟩ => by
+      ∃ S', SF S' (Sym.applyPairs (writesV as) f) ∧ rootOf S' = r' := by
+  intro as
+  induction as with
+  | nil =>
+    intro ps r r' S f hS hr _ _ _ _ _ _ h
+    cases ps with
+    | nil => exact ⟨fun _ he => absurd he List.not_mem_nil, S, hS, hr.trans h.symm⟩
+    | cons _ _ => exact False.elim h
+  | cons e as ih =>
+    intro ps r r' S f hS hr hSq hfq hpq hxq hlt hnd h
+    obtain ⟨x, b, a⟩ := e
+    cases ps with
+    | nil => exact False.elim h
+    | cons p ps =>
+    obtain ⟨P, P'⟩ := p
+    obtain ⟨hwf, hst, hrt, hg, hs, ha0, hrest⟩ := h
     obtain ⟨hx, hb, ha⟩ := hlt _ List.mem_cons_self
     have hxk : slotKey (Nat.toU256 x).toNat = slotKey x := by rw [U256.toNat_toU256_of_lt hx]
-    obtain ⟨hfx, S1, hS1, hr1⟩ := sf_write hS hc hwf hst (hrt.trans hr.symm) hb ha ha0
+    obtain ⟨hPq, hP'q⟩ := hpq (P, P') List.mem_cons_self
+    have hxb : (Nat.toU256 x).toBytes ∈ Q := hxq (x, b, a) List.mem_cons_self
+    obtain ⟨hfx, S1, hS1, hr1, hn1⟩ := sf_write hS nb hPq hSq hfq hwf hst (hrt.trans hr.symm) hxb hb ha ha0
       (by rw [hxk]; exact hg) (by rw [hxk]; exact hs)
     have hnd' := List.nodup_cons.mp hnd
-    obtain ⟨hreads, S2, hS2, hr2⟩ := slots_sf as _ r' S1 _ hS1 hr1 hc
+    obtain ⟨hreads, S2, hS2, hr2⟩ := ih ps _ r' S1 _ hS1 hr1
+      (fun z hz => (hn1 z hz).elim (hP'q z) (hSq z))
+      (fun y hy => by
+        by_cases hyx : y = Nat.toU256 x
+        · rw [hyx]; exact hxb
+        · exact hfq y (by simpa [hyx] using hy))
+      (fun p hp => hpq p (List.mem_cons_of_mem _ hp)) (fun e he => hxq e (List.mem_cons_of_mem _ he))
       (fun e he => hlt e (List.mem_cons_of_mem _ he)) hnd'.2 hrest
     refine ⟨fun e he => ?_, S2, hS2, hr2⟩
     rcases List.mem_cons.mp he with rfl | he
@@ -533,8 +575,8 @@ theorem slotsBody_sound (w : Nat → BitVec 64) : ∀ (us : List UpdateK)
     (es : List (List WWord × List WWord × List WWord)) (r : List WWord), us.length = es.length →
     (∀ U ∈ us, U.ok = true) → AccsOk es → r.length = 4 →
     SlabSound w (slotsBody us es r) (fun r' => r'.length = 4 ∧
-      SlotsV (accV w es) (wordBytes w (r.map (·.idx))) (wordBytes w (r'.map (·.idx))))
-  | [], [], r, _, _, _, hr => by unfold slotsBody; exact SlabSound.pure w r ⟨hr, rfl⟩
+      ∃ ps, SlotsV (accV w es) ps (wordBytes w (r.map (·.idx))) (wordBytes w (r'.map (·.idx))))
+  | [], [], r, _, _, _, hr => by unfold slotsBody; exact SlabSound.pure w r ⟨hr, [], rfl⟩
   | U :: us, e :: es, r, hl, hU, he, hr => by
     unfold slotsBody
     apply (allocPrivVec_sound w _).step; intro r' _
@@ -543,7 +585,7 @@ theorem slotsBody_sound (w : Nat → BitVec 64) : ∀ (us : List UpdateK)
     apply (slotKeyW_sound w e.1 h1).step; intro kw hkw
     apply (updateBodyK_sound w U (hU U List.mem_cons_self) _ kw st).step; intro _ hu
     refine (slotsBody_sound w us es r'.words (by simpa using hl) (fun U h => hU U (List.mem_cons_of_mem _ h))
-      (fun e h => he e (List.mem_cons_of_mem _ h)) r'.len_eq).weaken fun rEnd ⟨hle, hrest⟩ => ⟨hle, ?_⟩
+      (fun e h => he e (List.mem_cons_of_mem _ h)) r'.len_eq).weaken fun rEnd ⟨hle, ps, hrest⟩ => ⟨hle, ?_⟩
     obtain ⟨P, P', hwf, hst, hrt, hg, hs, hrt', _, ha0⟩ := hu
     obtain ⟨p0, p1, p2, p3⟩ := v16_parts r r'.words e.2.1 e.2.2
     rw [p0, fit4_eq _ hr] at hrt
@@ -551,7 +593,7 @@ theorem slotsBody_sound (w : Nat → BitVec 64) : ∀ (us : List UpdateK)
     rw [p2, fit4_eq _ h2] at hg
     rw [p3, fit4_eq _ h3] at hs ha0
     rw [hkw] at hg hs
-    refine ⟨P, P', hwf, hst, hrt, hg, hs, ha0, ?_⟩
+    refine ⟨(P, P') :: ps, hwf, hst, hrt, hg, hs, ha0, ?_⟩
     rw [hrt']; exact hrest
   | [], _ :: _, _, hl, _, _, _ => by simp at hl
   | _ :: _, [], _, hl, _, _, _ => by simp at hl
@@ -1087,6 +1129,8 @@ structure CallWit where
   P2' : Node
   P3 : Node
   P3' : Node
+  /-- The opened storage paths, one per slot, before and after its write. -/
+  ps : List (Node × Node)
 
 /-- **What an accepted `callCircuit F S` says.** -/
 structure CallOk (F : FrameCircuit) (S : TxShape) (pubIo : List (BitVec 64)) (z : CallWit) : Prop where
@@ -1102,7 +1146,7 @@ structure CallOk (F : FrameCircuit) (S : TxShape) (pubIo : List (BitVec 64)) (z 
   small : z.bs < 2 ^ 256 ∧ z.nt < 2 ^ 256 ∧ z.bt < 2 ^ 256 ∧ z.nc < 2 ^ 256 ∧ z.bc < 2 ^ 256
   accsSmall : ∀ e ∈ z.accs, e.1 < 2 ^ 256 ∧ e.2.1 < 2 ^ 256 ∧ e.2.2 < 2 ^ 256
   nodup : (z.accs.map (·.1)).Nodup
-  slots : SlotsV z.accs z.s0 z.sE
+  slots : SlotsV z.accs z.ps z.s0 z.sE
   snd : Step z.P1 z.P1' (pubBytes pubIo 0) z.R1 (keyOfNat (Sym.pubNat pubIo 2))
     (acctVal (Sym.pubNat pubIo 9) z.bs z.ss (kec []))
     (acctVal (Sym.pubNat pubIo 9 + 1) (z.bs - Sym.pubNat pubIo 11 * effPrice pubIo - Sym.pubNat pubIo 5) z.ss (kec []))
@@ -1176,7 +1220,7 @@ theorem callBody_sound (w : Nat → BitVec 64) (F : FrameCircuit) (S : TxShape) 
   apply (distinctW_sound w _ (fun x hx => by
     obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hx; simp [(hacc a ha).1])).step; intro _ hnd
   apply (slotsBody_sound w S.slots o.accs (wseg tA.words 2) (by rw [hUl, hoOk.len]) hU hacc
-    (wseg_length _ _ (by omega))).step; intro sE ⟨hsEl, hslots⟩
+    (wseg_length _ _ (by omega))).step; intro sE ⟨hsEl, ps, hslots⟩
   apply (addrKeyW_sound w _ (hc 2 (by decide))).step; intro ks hks
   apply (addrKeyW_sound w _ (hc 3 (by decide))).step; intro kt hkt
   apply (addrKeyW_sound w _ (hc 4 (by decide))).step; intro kc hkc
@@ -1235,7 +1279,7 @@ theorem callBody_sound (w : Nat → BitVec 64) (F : FrameCircuit) (S : TxShape) 
     wordBytes w ((wseg tA.words 2).map (·.idx)), wordBytes w (sE.map (·.idx)),
     linsVal w (Sym.chunk cA.words 0), linsVal w (Sym.chunk cA.words 1), pubBytes (cA.words.map (·.val w)) 2,
     pubBytes (cA.words.map (·.val w)) 3, accV w o.accs, linsVal w o.gas, linsVal w o.refund,
-    P1, P1', P2, P2', P3, P3'⟩, ?_⟩
+    P1, P1', P2, P2', P3, P3', ps⟩, ?_⟩
   have hsnd : Step P1 P1' (pubBytes (pub.words.map (·.val w)) 0) _ _ _ _ := ⟨w1, s1, s1', r1, r1', g1, u1⟩
   have htgt : Step P2 P2' _ _ _ _ _ := ⟨w2, s2, s2', r2, r2', g2, u2⟩
   have hcbs : Step P3 P3' _ (pubBytes (pub.words.map (·.val w)) 1) _ _ _ := ⟨w3, s3, s3', r3, r3', g3, u3⟩
@@ -1294,19 +1338,34 @@ theorem bytes_eq {a b : ByteArray} (h : a.data.toList = b.data.toList) : a = b :
   have : da = db := Array.ext' h
   rw [this]
 
-theorem code_eq_of_kec {acc : Account} {c : ByteArray} (h : kec acc.code.data.toList = kec c.data.toList)
-    (hc : ¬ Collision) : acc.code = c := by
-  by_cases he : acc.code.data.toList = c.data.toList
-  · exact bytes_eq he
-  · exact absurd ⟨_, _, he, h⟩ hc
+/-- An account whose code hashes to the hash of `c` holds `c`, when both codes are among `Q` and no
+two byte strings of `Q` have one digest. -/
+theorem code_eq_of_kec {Q : List Raw} (nb : ¬ Clash Q) {acc : Account} {c : ByteArray}
+    (ha : acc.code.data.toList ∈ Q) (hc : c.data.toList ∈ Q) (h : kec acc.code.data.toList = kec c.data.toList) :
+    acc.code = c :=
+  bytes_eq (kec_inj_in nb ha hc h)
+
+/-- What a call's statement hashes: the witness's opened account paths (each of the three pieces'
+before, and the first two's after, which the next piece's trie is made of), the trie before, the
+three addresses, the frame's code, the state's addresses and codes; then the opened storage paths
+before and after their writes, the slots the frame reads and writes, the storage trie Ethereum
+builds of the target's storage before, and the slots that storage holds words at. -/
+def callSeen (z : CallWit) (T : Node) (state : State) (snd t cb : Address) (code : ByteArray) : List Raw :=
+  (z.P1.nodes ++ z.P1'.nodes ++ z.P2.nodes ++ z.P2'.nodes ++ z.P3.nodes ++ T.nodes ++
+    [snd.toBytes, t.toBytes, cb.toBytes, code.data.toList] ++ addrBytes state ++ codeBytes state) ++
+  (z.ps.flatMap (fun p => p.1.nodes ++ p.2.nodes) ++ z.accs.map (fun e => (Nat.toU256 e.1).toBytes) ++
+    (storTrie (state.get t).storage).nodes ++ slotBytes (state.get t).storage)
 
 /-- **A call to lifted code between two state roots, as Jaune runs it.** Let a witness satisfy
 `callCircuit F S` with public words `pubIo`. On Prague, Osaka, BPO1 or BPO2, for every Jaune
 `State` held by a trie `T` whose root is the published root before, and every EIP-1559
 transaction to `t` with no access list whose fields, sender, block base fee and coinbase are the
 published words, whose call data is `F`'s selector and the published argument words, and whose
-signature recovers to the published sender: either two distinct byte strings have one
-Keccak-256 digest, or `Transaction.run` succeeds, uses the published gas, adds it to the block
+signature recovers to the published sender: the witness spells openings `z` (`CallOk`: the three
+account paths, one storage path per slot the frame touches), and either two of the byte strings
+the statement hashes have one Keccak-256 digest (`callSeen`: the openings' nodes, `T`'s, the three
+addresses, the frame's code, the state's addresses and codes, the touched slots, the target's
+storage trie and slots), or `Transaction.run` succeeds, uses the published gas, adds it to the block
 output's execution and cumulative gas, writes a receipt with status 1 and the frame's logs, and a
 trie with the published root after holds the state after it (the only one:
 `StateHolds.holds_unique`).
@@ -1332,17 +1391,56 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
     (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
     (hG : Sym.pubNat pubIo 10 = tx.gasLimit)
     (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
-    Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+    ∃ z, CallOk F S pubIo z ∧ (Clash (callSeen z T state snd t block.coinbase F.code) ∨
+    ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11)
         (F.logs t snd (Sym.pubNat pubIo 5) (pa pubIo F.nargs)) ∧
       out'.blockGasUsed = bout.blockGasUsed + Sym.pubNat pubIo 11 ∧
       out'.cumulativeGasUsed = bout.cumulativeGasUsed + Sym.pubNat pubIo 11 ∧
-      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1 := by
+      ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1) := by
   obtain ⟨z, ok⟩ := call_proved F S hS hsat
-  by_cases hcol : Collision
+  refine ⟨z, ok, ?_⟩
+  by_cases hcol : Clash (callSeen z T state snd t block.coinbase F.code)
   · exact .inl hcol
   right
+  have inA : ∀ x, x ∈ z.P1.nodes ∨ x ∈ z.P1'.nodes ∨ x ∈ z.P2.nodes ∨ x ∈ z.P2'.nodes ∨ x ∈ z.P3.nodes ∨
+      x ∈ T.nodes ∨ x = snd.toBytes ∨ x = t.toBytes ∨ x = block.coinbase.toBytes ∨ x = F.code.data.toList ∨
+      x ∈ addrBytes state ∨ x ∈ codeBytes state → x ∈ callSeen z T state snd t block.coinbase F.code := by
+    intro x hx
+    refine List.mem_append_left _ ?_
+    simp only [List.mem_append, List.mem_cons, List.mem_nil_iff, or_false]
+    rcases hx with h | h | h | h | h | h | h | h | h | h | h | h <;> simp [h]
+  have inPs : ∀ p ∈ z.ps, ∀ x, x ∈ p.1.nodes ∨ x ∈ p.2.nodes → x ∈ callSeen z T state snd t block.coinbase F.code :=
+    fun p hp x hx => List.mem_append_right _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
+      (List.mem_flatMap.2 ⟨p, hp, List.mem_append.2 hx⟩))))
+  have inAcc : ∀ e ∈ z.accs, (Nat.toU256 e.1).toBytes ∈ callSeen z T state snd t block.coinbase F.code :=
+    fun e he => List.mem_append_right _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _
+      (List.mem_map.2 ⟨e, he, rfl⟩))))
+  have inSto : ∀ x ∈ (storTrie (state.get t).storage).nodes, x ∈ callSeen z T state snd t block.coinbase F.code :=
+    fun x hx => List.mem_append_right _ (List.mem_append_left _ (List.mem_append_right _ hx))
+  have inSl : ∀ x ∈ slotBytes (state.get t).storage, x ∈ callSeen z T state snd t block.coinbase F.code :=
+    fun x hx => List.mem_append_right _ (List.mem_append_right _ hx)
+  generalize callSeen z T state snd t block.coinbase F.code = Q at hcol inA inPs inAcc inSto inSl
+  have nodesQ : ∀ A B : Node, (∀ x ∈ A.nodes, x ∈ Q) → (∀ x ∈ B.nodes, x ∈ Q) → ¬ Clash (A.nodes ++ B.nodes) :=
+    fun A B hA hB c => hcol (c.mono fun x hx => (List.mem_append.mp hx).elim (hA x) (hB x))
+  have qs : snd.toBytes ∈ Q := inA _ (by simp)
+  have qt : t.toBytes ∈ Q := inA _ (by simp)
+  have qc : block.coinbase.toBytes ∈ Q := inA _ (by simp)
+  have qF : F.code.data.toList ∈ Q := inA _ (by simp)
+  have hcodes : ∀ x ∈ codeBytes state, x ∈ Q := fun x hx => inA x (by simp [hx])
+  have qT : ∀ x ∈ T.nodes, x ∈ Q := fun x hx => inA x (by simp [hx])
+  have qP1 : ∀ x ∈ z.P1.nodes, x ∈ Q := fun x hx => inA x (by simp [hx])
+  have qP1' : ∀ x ∈ z.P1'.nodes, x ∈ Q := fun x hx => inA x (by simp [hx])
+  have qP2 : ∀ x ∈ z.P2.nodes, x ∈ Q := fun x hx => inA x (by simp [hx])
+  have qP2' : ∀ x ∈ z.P2'.nodes, x ∈ Q := fun x hx => inA x (by simp [hx])
+  have qP3 : ∀ x ∈ z.P3.nodes, x ∈ Q := fun x hx => inA x (by simp [hx])
+  have kdist : ∀ a b : Address, a.toBytes ∈ Q → b.toBytes ∈ Q → a ≠ b → addrKey a ≠ addrKey b :=
+    fun a b ha hb hab he => (addrKey_inj he).elim hab fun c => hcol (c.mono fun x hx => by
+      simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx
+      rcases hx with rfl | rfl
+      · exact ha
+      · exact hb)
   have ff : ForkFacts block.rules := forkFacts hfork
   have hsg := ff.stateGas
   have hto : tx.type.to? = some t := by rw [htype]; rfl
@@ -1350,8 +1448,6 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
   have hauth : tx.authorizationList = [] := by unfold Transaction.authorizationList; rw [htype]
   have hA := ok.admit
   have fee := ok.fee
-  have kdist : ∀ a b : Address, a ≠ b → addrKey a ≠ addrKey b := fun a b hab he =>
-    (addrKey_inj he).elim hab fun c => hcol c.collision
   have hts : t ≠ snd := fun h => hA.dst (by rw [hs, ht, h])
   have hsc : snd ≠ block.coinbase := fun h => hA.dsc (by rw [hs, hcb, h])
   have htc : t ≠ block.coinbase := fun h => hA.dtc (by rw [ht, hcb, h])
@@ -1365,38 +1461,45 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
   have hkc : (kec F.code.data.toList).length = 32 := kec_length _
   -- the three steps on the whole trie
   rcases step_root hT.1 (holds_vals hT) hroot (addrKey_shape snd).1 (addrKey_shape snd).2
-    (acctVal_small _ _ _ _ (by omega) (by omega) lss hk0) snd1 with hc | ⟨hTs, T1, c1, v1, r1, g1, _⟩
-  · exact absurd hc.collision hcol
-  have held : ∀ a : Address, ∀ v, T.get (addrKey a) = some (some v) →
+    (acctVal_small _ _ _ _ (by omega) (by omega) lss hk0) snd1 with hc | ⟨hTs, T1, c1, v1, r1, g1, n1⟩
+  · exact absurd hc (nodesQ _ _ qP1 qT)
+  have q1 : ∀ x ∈ T1.nodes, x ∈ Q := fun x hx => (n1 x hx).elim (qP1' x) (qT x)
+  have held : ∀ a : Address, a.toBytes ∈ Q → ∀ v, T.get (addrKey a) = some (some v) →
       ¬ (state.get a).isEmpty ∧ AcctHeld (state.get a) v := by
-    intro a v hv
+    intro a ha v hv
     by_cases he : (state.get a).isEmpty
-    · rw [(holds_empty hT he).resolve_right fun c => hcol c.collision] at hv; cases hv
+    · rw [holds_empty_in hcol hT he ha fun b hb => inA b (by simp [hb])] at hv; cases hv
     · obtain ⟨v', hv', hav⟩ := hT.2.2.1 a he
       rw [hv] at hv'; cases hv'
       exact ⟨he, hav⟩
   have hT1get : ∀ k, k.length = 64 → k ≠ addrKey snd → T1.get k = T.get k := fun k hk hne => by
     rw [g1 k hk, if_neg hne]
   rcases step_root c1 v1 r1 (addrKey_shape t).1 (addrKey_shape t).2
-    (acctVal_small _ _ _ _ snt fee.tFit lsE hkc) tgt1 with hc | ⟨hT1t, T2, c2, v2, r2, g2, _⟩
-  · exact absurd hc.collision hcol
-  rw [hT1get _ (addrKey_shape t).1 (kdist _ _ hts)] at hT1t
-  obtain ⟨htE, htH⟩ := held t _ hT1t
+    (acctVal_small _ _ _ _ snt fee.tFit lsE hkc) tgt1 with hc | ⟨hT1t, T2, c2, v2, r2, g2, n2⟩
+  · exact absurd hc (nodesQ _ _ qP2 q1)
+  have q2 : ∀ x ∈ T2.nodes, x ∈ Q := fun x hx => (n2 x hx).elim (qP2' x) (q1 x)
+  rw [hT1get _ (addrKey_shape t).1 (kdist _ _ qt qs hts)] at hT1t
+  obtain ⟨htE, htH⟩ := held t qt _ hT1t
   obtain ⟨htn, htb, hts0, htc0⟩ := acctHeld_fields snt sbt ls0 hkc htH
-  have hcodeT : (state.get t).code = F.code := code_eq_of_kec htc0 hcol
+  have hcodeT : (state.get t).code = F.code := code_eq_of_kec hcol (hcodes _ (mem_codeBytes state t)) qF htc0
   rcases step_root c2 v2 r2 (addrKey_shape block.coinbase).1 (addrKey_shape block.coinbase).2
     (acctVal_small _ _ _ _ snc fee.cbFit lsc lcc) cb1 with hc | ⟨hT2c, T3, c3, _, r3, g3, _⟩
-  · exact absurd hc.collision hcol
-  rw [g2 _ (addrKey_shape block.coinbase).1, if_neg (kdist _ _ (Ne.symm htc)),
-    hT1get _ (addrKey_shape _).1 (kdist _ _ hsc.symm)] at hT2c
-  obtain ⟨hsE, hsH⟩ := held snd _ hTs
+  · exact absurd hc (nodesQ _ _ qP3 q2)
+  rw [g2 _ (addrKey_shape block.coinbase).1, if_neg (kdist _ _ qc qt (Ne.symm htc)),
+    hT1get _ (addrKey_shape _).1 (kdist _ _ qc qs hsc.symm)] at hT2c
+  obtain ⟨hsE, hsH⟩ := held snd qs _ hTs
   obtain ⟨hsn, hsb, hss, hsc'⟩ := acctHeld_fields (by omega) sbs lss hk0 hsH
-  obtain ⟨hcE, hcH⟩ := held block.coinbase _ hT2c
+  obtain ⟨hcE, hcH⟩ := held block.coinbase qc _ hT2c
   obtain ⟨hcn, hcbl, hcs, hcc⟩ := acctHeld_fields snc sbc lsc lcc hcH
-  -- the target's storage
+  -- the target's storage: the trie Ethereum builds of it, and the slot chain on it
   obtain ⟨S0, hS0, hr0⟩ := hts0
-  obtain ⟨hrd, S', hS', hr'⟩ := slots_sf z.accs z.s0 z.sE S0 (fun x => (state.get t).storage.get x)
-    ((sf_iff _ _).mp hS0) hr0 hcol ok.accsSmall ok.nodup ok.slots
+  have hS0e : S0 = storTrie (state.get t).storage :=
+    storageTrie_unique hS0 (storageTrie_of _ fun c => hcol (c.mono inSl))
+  obtain ⟨hrd, S', hS', hr'⟩ := slots_sf hcol z.accs z.ps z.s0 z.sE S0 (fun x => (state.get t).storage.get x)
+    ((sf_iff _ _).mp hS0) hr0 (fun x hx => inSto x (by rw [← hS0e]; exact hx))
+    (fun y hy => inSl _ (mem_slotBytes (st := (state.get t).storage) hy))
+    (fun p hp => ⟨fun x hx => inPs p hp x (.inl hx), fun x hx => inPs p hp x (.inr hx)⟩)
+    inAcc ok.accsSmall ok.nodup ok.slots
   -- admission
   have hig := intrinsic_call ff htype hdata (by simp [pa, TxShape.ok_zps hS]) ok.zeros
   have hnmax : tx.nonce ≠ UInt64.max := fun h => hA.nonce (by rw [hN, h]; rfl)
@@ -1406,7 +1509,7 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
     hnmax (by rw [← hP, ← hF]; exact hA.prio) (by rw [← hB, ← hF]; exact hA.base)
     (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := fee.over; omega)
     (UInt64.toNat_inj.mp (by rw [hsn, hN])) (by rw [hsb, ← hG, ← hF, ← hval]; exact fee.cover)
-    (.inl (code_empty hsc' fun c => hcol c.collision))
+    (.inl (code_empty hsc' (code_pair_in hcol state hcodes snd)))
   rw [hig] at hadm
   have hpre : ¬ block.rules.isPrecompile t := fun h => by
     have := pre_small block.fork t h; have := hA.rcpBig; omega
@@ -1470,15 +1573,18 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
         rw [hcn', hcbal, hcc', hcc, hcn]
       by_cases hat : a = t
       · subst hat
-        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_pos rfl]
+        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ qt qc hac), if_pos rfl]
         refine ⟨_, rfl, z.sE, ⟨S', (sf_iff _ _).mpr (sf_congr hS' fun k => (htstor k).symm), hr'⟩, ?_⟩
         rw [htn', htn, htbal, htc'', htc0]
       by_cases has : a = snd
       · subst has
-        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_neg (kdist _ _ hat), if_pos rfl]
+        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ qs qc hac), if_neg (kdist _ _ qs qt hat), if_pos rfl]
         refine ⟨_, rfl, z.ss, hsstor' ▸ hss, ?_⟩
         rw [hnonce', hb', hscode', hsc', hsb, Nat.sub_zero, hval]
-      · rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_neg (kdist _ _ hat), if_neg (kdist _ _ has)]
+      · have haQ : a.toBytes ∈ Q := inA _ (by
+          have := mem_addrBytes (show ¬ (state.get a).isEmpty from hoth a has hat hac ▸ hne); simp [this])
+        rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ haQ qc hac), if_neg (kdist _ _ haQ qt hat),
+          if_neg (kdist _ _ haQ qs has)]
         rw [hoth a has hat hac] at hne ⊢
         exact hT.2.2.1 a hne
     · have hks : addrKey snd ≠ k := hnot snd hsnE
@@ -1495,6 +1601,6 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
       exact hnot a (by rw [hoth a has hat hac]; exact hne)
   exact ⟨T3, h3, r3⟩
 
-#assert_std_axioms call_root
+#assert_std_axioms sf_write slots_sf call_root
 
 end Dreggference.Evm.TxCallCircuit
