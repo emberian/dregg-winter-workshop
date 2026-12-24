@@ -22,10 +22,20 @@ For registered satisfaction fixtures, Rust recomputes Lean's expected results wi
 hash, codec and interpreter. The `every_pinned_descriptor_is_registered` test checks coverage of every canonical descriptor.
 Challenge-dependent and polynomial evaluation relations also require their protocol verifiers.
 Their pins and executable acceptance and rejection tests are listed in
-`crates/dsig-satkat/kat/protocol-tests.tsv` and run in Rust CI.
+`crates/dsig-satkat/kat/protocol-tests.tsv`. The batch integrator runs them (`../scripts/integrator-gates.tsv`).
 
-There are no exemptions except the tables pinned in `crates/dsig-piop/tests/law1_ast_gate.rs`, each
-with its reason documented inline:
+This is the rule, and Rust does not keep it everywhere yet. Two scanners look for what breaks it.
+
+**Word circuits**: `crates/dsig-slab/tests/slab_law1_ast_gate.rs` reads every Rust file of the repository and runs
+in the integrator's batches. Its `SLAB_LAW1_ALLOWLIST` names each file that still writes constraint rows in Rust
+(`Author`), with the number of places: circuits of `dsig-sheetpan`, `word_ivc` in `panzk-zkvm`, `cohort.rs` in
+`dreggference-wire`. These are open moves. A new place fails the test.
+
+**Descriptors**: `crates/dsig-piop/tests/law1_ast_gate.rs` reads `dsig-v2/crates` alone, not `panzk` or
+`dreggference`. It does not pass and nothing runs it: it goes by names such as `Region`, `Circuit` and `Expr`, and
+crates written since use them for other things (on 24 December 2026 it had 891 hits, among them the types of the
+Vulkan prover). Until it is repaired it shows nothing about this rule. The tables it exempts, each with its reason
+inline:
 - `IR_HOME` (3 files: `dsig-piop/src/ir.rs`, `ir/loader.rs`, `ir/loader/tests.rs`): IR types and pinned canonical dCBOR loaders.
 - `TAPE_HOME` (2 files, 23 items: `dsig-dark-coord/src/proof.rs` and `tape_loader.rs`): pinned Lean-emitted R1CS tape loader and collaborative prover glue.
 - `SCOPED_HOMES` (5 entries across 3 files, 73 items: `dsig-hypergraph/src/{open_hypergraph.rs, pancake_catena_weld.rs}` and `tests/open_hypergraph.rs`) and `SCOPED_COLLISIONS` (2 entries: `RegionBuilder::finish`, `Builder::finish`): open-hypergraph / region-descriptor compiler scaffolding.
@@ -33,10 +43,10 @@ with its reason documented inline:
 - `RECOMPILE_CHECK_ALLOWLIST` (1 file, 1 item: `dsig-certs/src/linear.rs::compile_descriptor`): deterministically recompiles a Lean manifest to check byte equality against the pinned `.dsig.cbor`.
 - `ENGINE_TEST_FIXTURES` (3 files: `dsig-binfield/src/ext.rs`, `dsig-field/src/sumcheck.rs`, `dsig-piop/src/sumcheck.rs`): low-level algebraic unit-test fixtures.
 - `VALUE_TYPES` (1 entry: `dsig-field/src/dcbor.rs::Cbor`): canonical dCBOR value codec.
-- `OPEN_MOVES` (1 file, 9 sites: `dsig-catena/src/lower.rs`): tracked migration of Catena runtime graphs to Lean-emitted regions.
+- `OPEN_MOVES` (empty): moves to Lean that this scanner tracks by name.
 - `FFI_TRANSMUTE_ALLOWLIST` (1 file: `dsig-vulkan/src/ffi.rs`): admits `transmute` only to cast the `dlsym` result to Vulkan's `vkGetInstanceProcAddr` type; covers no descriptor or IR rule.
 
-The gate is a `syn`/lexical lint over the Rust sources, not a semantic proof. Rust code that still
+Both are lexical lints over the Rust sources, not semantic proofs. Rust code that still
 builds relations outside the permanent homes is open work tracked item by item in
 [`notes/law1-inventory.md`](notes/law1-inventory.md); a new relation is never added to it.
 

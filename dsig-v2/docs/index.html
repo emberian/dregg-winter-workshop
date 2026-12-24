@@ -51,9 +51,9 @@
   <section class="panel-grid two-col" aria-label="Core problems solved">
     <article class="card">
       <div class="eyebrow">01 · Law #1 Assurance</div>
-      <h2>Rust never authors the relation.</h2>
+      <h2>Relations are authored in Lean.</h2>
       <p>
-        Hand-written circuit code drifts silently from paper proofs. In <code>dsig-v2</code>, constraint descriptors are authored and proved sound in Lean 4, emitted to canonical RFC 8949 dCBOR (<code>.dsig.cbor</code>), and pinned by TurboSHAKE256 digest. Rust checks the pin and interprets the descriptor—enforced by <code>law1_ast_gate.rs</code> and cross-language <code>dsig-satkat</code> mutation checks.
+        Hand-written circuit code drifts silently from paper proofs. In <code>dsig-v2</code>, constraint descriptors are authored and proved sound in Lean 4, emitted to canonical RFC 8949 dCBOR (<code>.dsig.cbor</code>), and pinned by TurboSHAKE256 digest. Rust checks the pin and interprets the descriptor, and <code>dsig-satkat</code> compares its verdicts with Lean's. Some word circuits are still written in Rust: <code>slab_law1_ast_gate.rs</code> lists each one and fails on a new one.
       </p>
     </article>
     <article class="card">
@@ -223,10 +223,10 @@
       </div>
       <div class="code-card">
         <div class="code-head">
-          <span>3. Enforce Law #1 lexical AST gate &amp; cross-language Lean/Rust descriptor KATs</span>
-          <button class="copy-btn" data-copy="cargo test --release -p dsig-piop --test law1_ast_gate && cargo test --release -p dsig-satkat --test sat_kat guardrail" type="button">Copy</button>
+          <span>3. Look for word circuits written in Rust &amp; compare descriptors across Lean and Rust</span>
+          <button class="copy-btn" data-copy="cargo test --release -p dsig-slab --test slab_law1_ast_gate && cargo test --release -p dsig-satkat --test sat_kat guardrail" type="button">Copy</button>
         </div>
-        <pre><code>cargo test --release -p dsig-piop --test law1_ast_gate &amp;&amp; cargo test --release -p dsig-satkat --test sat_kat guardrail</code></pre>
+        <pre><code>cargo test --release -p dsig-slab --test slab_law1_ast_gate &amp;&amp; cargo test --release -p dsig-satkat --test sat_kat guardrail</code></pre>
       </div>
     </div>
   </section>
@@ -253,7 +253,7 @@
         <ul class="plain-list">
           <li><strong>Hiding verifier refinement.</strong> The ideal-oracle Lean bounds cover validated eval checks through <code>SatEval</code>. Relating the Rust verifier to that model remains open.</li>
           <li><strong>End-to-end ZK composition:</strong> Component bijections (sumcheck, BitZ masked round) exist, but no single composed simulator covers Merkle salts + Fiat–Shamir on a shipped prover.</li>
-          <li><strong>Custodian setup &amp; remaining Rust circuits:</strong> <code>dsig-dark-coord</code> assumes caller-authenticated pairwise channels for initial tape seeds (no DKG). Only Catena lowering (<code>30/2,495</code> corpus) remains in <code>OPEN_MOVES</code> (<code>notes/law1-inventory.md</code>).</li>
+          <li><strong>Custodian setup &amp; remaining Rust circuits:</strong> <code>dsig-dark-coord</code> assumes caller-authenticated pairwise channels for initial tape seeds (no DKG). The word circuits that Rust still writes are listed in <code>crates/dsig-slab/tests/slab_law1_ast_gate.rs</code>.</li>
         </ul>
       </article>
     </div>
