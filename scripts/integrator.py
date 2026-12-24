@@ -627,8 +627,9 @@ CHECK_ROOT = GATE if FORGE else LEAN                 # the tree they read: its s
 CHECK_TARGET = GATE / "target-checks" if FORGE else ROOT / "target-head"
 
 
-def cargo_checks(c, who):
+def cargo_checks(c, who, view=None):
     """The step of CHECK_STEPS longest without a result, when one is due. True when one ran."""
+    inside = view.inside if view else lambda cmd, cwd: cmd
     src, sel = CHECK_ROOT / "src", []
     for n in CHECK_STEPS:
         old = S["cargo_at"].get(n, [None, 0])
@@ -645,17 +646,15 @@ def cargo_checks(c, who):
     d.mkdir(parents=True)
     (d / "rev").write_text(f"integrator {c}\n")
     doing(who, f"checking {sel[0]} at {c[:9]}")
-    if FORGE:                                        # the batch may have put older files in place of ones that do not compile
-        checkout(src, c)
     if sel == ["cargo:features"]:
-        got = {n: check(n, cmd, c, src, d / f"{re.sub(r'[^a-z0-9]+', '_', n)}.log", who, {"CARGO_TARGET_DIR": str(CHECK_TARGET)})
+        got = {n: check(n, inside(cmd, src), c, src, d / f"{re.sub(r'[^a-z0-9]+', '_', n)}.log", who, {"CARGO_TARGET_DIR": str(CHECK_TARGET)})
                for n, cmd in FEATURE_CHECKS}
     else:
         # The emitted artifacts are there already. On forge this step's scope holds the whole driver, on hbox each step inside has its own.
-        env = {"HBV_ROOT": str(CHECK_ROOT), "HBV_TARGET": str(CHECK_TARGET), "CARGO_BUILD_JOBS": "12" if FORGE else "4", "HBV_LEAN_THREADS": "4", "HBV_EMITTED": "1"}
+        env = {"HBV_ROOT": str(CHECK_ROOT), "HBV_TARGET": str(CHECK_TARGET), "CARGO_BUILD_JOBS": "6" if FORGE else "4", "HBV_LEAN_THREADS": "4", "HBV_EMITTED": "1"}
         shutil.copyfile(src / "scripts/hbox_verdict.sh", d / "driver.sh")
-        step(who, "checks", f"{'' if FORGE else 'env -u SWARM_BUILD_INNER '}bash {d}/driver.sh --on-hbox {d} {sel[0]}", d / "driver.log",
-             BUILD_MEM, 3600, src, env, "integ-build" if FORGE else "integ-lean", 12 if FORGE else 8)
+        step(who, "checks", inside(f"{'' if FORGE else 'env -u SWARM_BUILD_INNER '}bash {d}/driver.sh --on-hbox {d} {sel[0]}", src), d / "driver.log",
+             "8G" if FORGE else BUILD_MEM, 3600, src, env, "integ-checks" if FORGE else "integ-lean", 6 if FORGE else 8)
         got = steps_of(d, c)
     note(got, c)
     S["cargo_at"][sel[0]] = [c, time.time()]
@@ -1183,7 +1182,10 @@ def batch_loop():
             # After the workspace's batch, beside its tests: the hourly checks. Then the standalone workspaces' batch.
             if then and then[0] == "checks":
                 then.pop(0)
-                cargo_checks(pick, "batch")
+                if not (CHECKING[0] and CHECKING[0].is_alive()):      # minutes: in a thread, over a snapshot of its own
+                    checkout(GATE / "src", pick)
+                    CHECKING[0] = threading.Thread(target=checks_in, args=(pick, View("checks")), daemon=True)
+                    CHECKING[0].start()
                 continue
             if testing():
                 doing("batch", "waiting for requests, or for the tests to end")
@@ -1447,6 +1449,17 @@ def batch(c, wide=None, asked=False, alone=False):
     return True
 
 
+def checks_in(c, view):
+    try:
+        cargo_checks(c, "checks", view)
+    except Exception:
+        log("checks: " + traceback.format_exc()[-1500:])
+    finally:
+        view.drop()
+        doing("checks", "idle")
+
+
+CHECKING = [None]            # the thread of the hourly checks
 TESTS = [None]               # the thread that tests the last batch
 
 
