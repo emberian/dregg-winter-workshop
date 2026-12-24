@@ -285,11 +285,13 @@ export class Wallet {
   }
 
   async #sign(origin: string, r: PageRequest & { method: "sign" }): Promise<unknown> {
-    if (r.chain !== undefined && !(CHAINS as readonly string[]).includes(r.chain)) throw new Error("This wallet signs for Solana test networks only.");
     // A copy: what is reviewed is what is signed.
     const request = JSON.parse(JSON.stringify(r.request)) as typeof r.request;
     const kind = Object.keys(request)[0] ?? "";
     if (kind === "present") throw new Error("Not a request this wallet knows.");
+    // A Solana transaction does not say which cluster it is for, so whoever asks has to.
+    if ((kind === "transaction" || r.chain !== undefined) && !(CHAINS as readonly (string | undefined)[]).includes(r.chain))
+      throw new Error(r.chain === undefined ? "This wallet signs for Solana test networks only, and the site does not say which network the transaction is for." : "This wallet signs for Solana test networks only.");
     await this.#allow(origin, METHOD_OF[kind] ?? "signPqLeg");
     const { address } = await this.#unlocked(origin);
     if (r.account !== address) throw new Error("Unknown account.");
