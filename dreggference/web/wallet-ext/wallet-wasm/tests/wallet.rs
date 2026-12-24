@@ -773,7 +773,6 @@ fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
     assert!(review(&{ let mut o = update(json!({ "give": link("0") })); o["update"]["nonce"] = json!("1024"); o })["refused"].as_str().unwrap().contains("all its one-time keys"));
 }
 
-/// Into a contract with a bounty and out of one: the wallet signs its own part, and what it signs names the contract and which of the two pays.
 /// Something done with the agent at `[7; 32]`.
 fn deed(what: Value) -> Value {
     json!({ "agent": { "agent": hex(&[7; 32]), "deed": what } })
@@ -802,8 +801,10 @@ fn a_letter_to_an_agent_is_shown_and_signed_whole() {
     assert!(review(&update(deed(json!("fund"))))["refused"].as_str().unwrap().contains("no fee of its own"));
 }
 
+/// Into a contract with a bounty and out of one: the wallet signs its own part, and what it signs names the contract and which of the two pays.
 #[test]
 fn a_contract_is_named_in_what_the_wallet_signs() {
+    me();
     let mine = un(&ask(json!("oneTimeKey")).unwrap());
     let here = ask1("accountAt", json!({ "key": hex(&mine) })).unwrap();
     let mut digests = Vec::new();
