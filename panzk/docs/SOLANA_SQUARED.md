@@ -188,6 +188,10 @@ documentation says what the program and the account have to be.
 * **What Solana takes it on**: the batch's proof, and its own run of the program on the account (section 6). For a vault of the first kind, the committee's certificate.
 * **Further down.** An account that came down can go on into an instance settled on this ledger, by the bridge's instruction 5 there, and come back up by 6, in the
   transaction that settles that instance's batch. It keeps its number, so its digest is the same on every layer below Solana (`own_number_is_fresh`).
+  A node settles it as `SettleChild` (`solana-squared-node/src/child.rs`): the message of this ledger, the child's own messages, and the proof of its batch.
+  **Nobody operates a child.** Whether a batch of it settles is asked of the proof alone, and every node here does the child's messages again and has all of its state
+  (`GET /child/<number>`). So when whoever collected its messages is gone, the holder signs the way home and anybody makes the batch. What was run and not settled has not happened.
+  `solana-squared localnet up --layers crossing_counter.so` shows it on a page.
   A vault of the first kind settles this. One that takes nobody's word does not yet: the leg of the instance below is a proof of its batch, which Solana does not
   check among a batch's claims.
 * **When the committee is gone**, and the vault is wound out (section 6, either kind), `crossing::ESCAPE` lands it out of the last settled state, following it through up to two instances further down, out of
