@@ -230,30 +230,7 @@ deriving instance Hashable for Level
 deriving instance Hashable for Lit
 deriving instance Hashable for Expr
 
-/-- Decide `r`, which is `p ∧ q`, looking at `q` only when `p` holds. -/
-@[inline] def decBoth {p q r : Prop} (h : r ↔ p ∧ q) (dp : Decidable p) (dq : Unit → Decidable q) :
-    Decidable r :=
-  match dp with
-  | isFalse np => isFalse fun hr => np (h.1 hr).1
-  | isTrue hp => match dq () with
-    | isFalse nq => isFalse fun hr => nq (h.1 hr).2
-    | isTrue hq => isTrue (h.2 ⟨hp, hq⟩)
-
-/-- Equality of terms. Compiled code stops at a pair that is one object (`withPtrEq`), which in the
-terms of a certificate search is most pairs of equal terms. -/
-def decExpr (a b : Expr) : Decidable (a = b) :=
-  withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) a b fun _ =>
-    match a, b with
-    | .app f x, .app g y => decBoth (by simp) (decExpr f g) fun _ => decExpr x y
-    | .lam f x, .lam g y => decBoth (by simp) (decExpr f g) fun _ => decExpr x y
-    | .forallE f x, .forallE g y => decBoth (by simp) (decExpr f g) fun _ => decExpr x y
-    | .letE A v x, .letE B w y => decBoth (q := v = w ∧ x = y) (by simp) (decExpr A B) fun _ =>
-        decBoth .rfl (decExpr v w) fun _ => decExpr x y
-    | .proj s i x, .proj t j y =>
-      decBoth (p := s = t ∧ i = j) (by simp [and_assoc]) inferInstance fun _ => decExpr x y
-    | a, b => inferInstanceAs (Decidable (a = b))
-
-/-- Equality of contexts, likewise. -/
+/-- Equality of contexts, which stops at a pair that is one object, as `decExpr` does. -/
 def decCtx (Γ Δ : LCtx) : Decidable (Γ = Δ) :=
   withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) Γ Δ fun _ =>
     match Γ, Δ with
@@ -264,14 +241,17 @@ def decCtx (Γ Δ : LCtx) : Decidable (Γ = Δ) :=
         fun _ => decCtx Γ Δ
     | Γ, Δ => inferInstanceAs (Decidable (Γ = Δ))
 
-/-- A term in its context, as a table key. The hash reads the variables of the context, not their
-types and values. -/
+/-- A term in its context, as a table key, with its hash: a table asks for that again whenever it grows. The hash reads the variables of the
+context, not their types and values. -/
 structure Key where
   Γ : LCtx
   e : Expr
+  h : UInt64
 
-instance : BEq Key := ⟨fun a b => (decExpr a.e b.e).decide && (decCtx a.Γ b.Γ).decide⟩
-instance : Hashable Key := ⟨fun k => k.Γ.foldl (fun h d => mixHash h (hash d.id)) (hash k.e)⟩
+def Key.of (Γ : LCtx) (e : Expr) : Key := ⟨Γ, e, Γ.foldl (fun h d => mixHash h (hash d.id)) (hash e)⟩
+
+instance : BEq Key := ⟨fun a b => a.h == b.h && (decExpr a.e b.e).decide && (decCtx a.Γ b.Γ).decide⟩
+instance : Hashable Key := ⟨Key.h⟩
 
 /-- A closed term with a type of it, as a table key. -/
 structure PKey where
@@ -282,13 +262,26 @@ structure PKey where
 instance : BEq PKey := ⟨fun a b => (decExpr a.e b.e).decide && (decExpr a.A b.A).decide⟩
 instance : Hashable PKey := ⟨fun k => mixHash (hash k.e) (hash k.A)⟩
 
+/-- A term in its context at a type, as a table key, with its hash. -/
+structure CastKey where
+  Γ : LCtx
+  e : Expr
+  A : Expr
+  h : UInt64
+
+def CastKey.of (Γ : LCtx) (e A : Expr) : CastKey := ⟨Γ, e, A, mixHash (Key.of Γ e).h (hash A)⟩
+
+instance : BEq CastKey :=
+  ⟨fun a b => a.h == b.h && (decExpr a.e b.e).decide && (decExpr a.A b.A).decide && (decCtx a.Γ b.Γ).decide⟩
+instance : Hashable CastKey := ⟨CastKey.h⟩
+
 /-- The nodes of the certificate, typings by context and term, typings at a second type, and the closed
 typings an enclosing `let` binds, each with the node that reads it off the `let`: `named` finds those at
 a term's first type by the term alone (typing a second type may itself need the term). -/
 structure Typings where
   nodes : CertNodes := #[]
   tab : Std.HashMap Key (TyJ Nat) := {}
-  casts : Std.HashMap (Key × PKey) (TyJ Nat) := {}
+  casts : Std.HashMap CastKey (TyJ Nat) := {}
   shared : Std.HashMap PKey Nat := {}
   named : Std.HashMap Key (TyJ Nat) := {}
   deriving Inhabited
@@ -296,14 +289,14 @@ structure Typings where
 /-- Typings in a hash table, certificates in an array of nodes. A term `t : A` that an enclosing
 `let x : A := t` binds is typed by `x ≡ t : A` in every context under the `let`. -/
 def hashMemo : Memo Typings Nat Nat where
-  find? s Γ e := match s.tab[Key.mk Γ e]? with
+  find? s Γ e := match s.tab[Key.of Γ e]? with
     | some j => some j
-    | none => if s.named.isEmpty then none else s.named[Key.mk [] e]?
-  insert s Γ j := { s with tab := s.tab.insert ⟨Γ, j.e⟩ j }
-  findAt? s Γ e A := match s.shared[PKey.mk e A]? with
+    | none => if s.named.isEmpty then none else s.named[Key.of [] e]?
+  insert s Γ j := { s with tab := s.tab.insert (.of Γ j.e) j }
+  findAt? s Γ e A := match (if s.shared.isEmpty then none else s.shared[PKey.mk e A]?) with
     | some c => some ⟨c, e, A⟩
-    | none => s.casts[(Key.mk Γ e, PKey.mk e A)]?
-  insertAt s Γ j := { s with casts := s.casts.insert (⟨Γ, j.e⟩, ⟨j.e, j.A⟩) j }
+    | none => s.casts[CastKey.of Γ e A]?
+  insertAt s Γ j := { s with casts := s.casts.insert (.of Γ j.e j.A) j }
   ty n s := (s.nodes.size, { s with nodes := s.nodes.push (.inl n) })
   conv n s := (s.nodes.size, { s with nodes := s.nodes.push (.inr n) })
 
@@ -345,7 +338,7 @@ def proveUnder (T : TCtx) (S : Search) (n : Nat) (e A : Expr) :
     let c ← mkTy hashMemo (.ofDefEq (← mkConv hashMemo (.zetaFVar x)))
     modify fun s => { s with
       shared := s.shared.insert t c
-      named := if first then s.named.insert ⟨[], t.e⟩ ⟨c, t.e, t.A⟩ else s.named }
+      named := if first then s.named.insert (.of [] t.e) ⟨c, t.e, t.A⟩ else s.named }
     let r ← proveUnder T S n e A ts (.ldecl x t.A t.e :: Γ)
     return ⟨← mkTy hashMemo (.letE x jT.c j.c r.c), .letE t.A t.e (Expr.abstractAt x 0 r.e), A⟩
 

@@ -21,6 +21,7 @@ The `Prover` namespace at the end produces certificates (with fuel and search); 
 and is used only to build fixtures. Nothing in the checker calls it.
 -/
 import PanZk.ZkLean.ConvCert
+import PanZk.ZkLean.ExprFast
 
 namespace PanZk.ZkLean
 

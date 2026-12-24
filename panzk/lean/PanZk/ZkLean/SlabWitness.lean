@@ -92,8 +92,14 @@ structure St where
 
 abbrev M := StateT St (Except String)
 
-def kindIdx (k : List Atom) : M Nat :=
-  match factKinds.idxOf? k with
+/-- A kind of fact row by its place in `factKinds`. The place of a named kind is a closed term, looked up once. -/
+structure Kind where
+  idx : Option Nat
+
+instance : Coe (List Atom) Kind := ⟨fun k => ⟨factKinds.idxOf? k⟩⟩
+
+def kindIdx (k : Kind) : M Nat :=
+  match k.idx with
   | some i => pure i
   | none => throw "unknown kind"
 
@@ -189,24 +195,24 @@ def cells (cls : Nat) (g : Ref) (ps : List Ref) (a b c d : Nat) (ns : List Nat) 
   (#[Cell.n cls, Cell.r g] ++ ((ps ++ List.replicate (7 - ps.length) Ref.zero).map Cell.r).toArray ++
     #[Cell.n a, Cell.n b, Cell.n c, Cell.n d] ++ ((ns ++ List.replicate (4 - ns.length) 0).map Cell.n).toArray)
 
-def push (k : List Atom) (cs : Array Cell) : M Ref := do
+def push (k : Kind) (cs : Array Cell) : M Ref := do
   let i ← kindIdx k
   if let some r := (← get).rowMemo[(i, cs)]? then return r
   modifyGet fun s => (.priv s.priv.size,
     { s with priv := s.priv.push (cs, i), rowMemo := s.rowMemo.insert (i, cs) (.priv s.priv.size) })
 
-def fact (cls : Nat) (k : List Atom) (g : Ref) (ps : List Ref) (a b c : Nat) : M Ref := do
+def fact (cls : Nat) (k : Kind) (g : Ref) (ps : List Ref) (a b c : Nat) : M Ref := do
   if let some r := (← get).factMemo[(cls, g, a, b, c)]? then return r
   let r ← push k (cells cls g ps a b c 0 [])
   modify fun s => { s with factMemo := s.factMemo.insert (cls, g, a, b, c) r }
   return r
 
 /-- The row of `e : A`. -/
-def tyFact (k : List Atom) (g : Ref) (ps : List Ref) (e A : Nat) : M TyR :=
+def tyFact (k : Kind) (g : Ref) (ps : List Ref) (e A : Nat) : M TyR :=
   return ⟨← fact 1 k g ps e A 0, e, A⟩
 
 /-- The row of `a ≡ b : A`. -/
-def eqFact (k : List Atom) (g : Ref) (ps : List Ref) (a b A : Nat) : M EqR :=
+def eqFact (k : Kind) (g : Ref) (ps : List Ref) (a b A : Nat) : M EqR :=
   return ⟨← fact 0 k g ps a b A, a, b, A⟩
 
 /-- The public row of a fact with its handles `a` and `b`, created when the public facts are
@@ -279,7 +285,7 @@ partial def opRow (tag k hv cut he : Nat) : M (Ref × Nat) := do
   if let some r := (← get).opMemo[(tag, k, hv, cut, he)]? then return r
   let row := (← get).E.getD he #[]
   let fld := fun (j : Nat) => row.getD j 0
-  let put := fun (kind : List Atom) (ps : List Ref) (res : Nat) => do
+  let put := fun (kind : Kind) (ps : List Ref) (res : Nat) => do
     return (← push kind (cells 4 .zero ps he res hv 0 [tag, k, cut]), res)
   let sub := opRow tag k hv
   let r ← if tag ≤ 1 ∧ fld 8 ≤ cut then put kOpKeep [] he
@@ -700,9 +706,8 @@ def resolve (npub : Nat) : Cell → Nat
 /-- Flatten `cert : pf : goal` (closed, in `env`). The public fact rows are the facts the
 certificate uses, in the order it first uses them; or, when `pubSpecs` is not empty, exactly
 `pubSpecs` in that order (a fixed interface: the public prefix then does not depend on the proof,
-and a certificate using a fact outside it is refused). The tables returned satisfy their row
-programs. -/
-def flatten (env : Env) (goal : Expr) (cert : CertGraph) (minBitsF : Nat := 0)
+and a certificate using a fact outside it is refused). `Flat.replayed` evaluates the row programs on them. -/
+def flattenRows (env : Env) (goal : Expr) (cert : CertGraph) (minBitsF : Nat := 0)
     (pubSpecs : Array PubSpec := #[]) : Except String Flat := do
   let walk : M (Ctx × TyR) := do
     let nil ← ctxNil
@@ -751,9 +756,18 @@ def flatten (env : Env) (goal : Expr) (cert : CertGraph) (minBitsF : Nat := 0)
   let kF := Array.replicate pubF none ++ st.priv.map (fun p => some p.2) ++
     Array.replicate (capF - nF) (some padIdx) ++ #[some 0]
   let pubIo := (L.extract 0 pubL).flatten ++ (E.extract 0 pubE).flatten ++ (F.extract 0 pubF).flatten ++ #[goalH]
-  let f : Flat := ⟨sh, L, E, F, L.map (lvlKind · L), E.map exprKind, kF, pubIo, ifaceL, ifaceE, nF⟩
-  if let some (t, i) := f.replay then throw s!"{t} entry {i} does not satisfy its row program"
-  return f
+  return ⟨sh, L, E, F, L.map (lvlKind · L), E.map exprKind, kF, pubIo, ifaceL, ifaceE, nF⟩
+
+/-- The tables, when every entry satisfies its row program. -/
+def Flat.replayed (f : Flat) : Except String Flat :=
+  match f.replay with
+  | some (t, i) => throw s!"{t} entry {i} does not satisfy its row program"
+  | none => return f
+
+/-- `flattenRows`, with every row checked. -/
+def flatten (env : Env) (goal : Expr) (cert : CertGraph) (minBitsF : Nat := 0)
+    (pubSpecs : Array PubSpec := #[]) : Except String Flat := do
+  (← flattenRows env goal cert minBitsF pubSpecs).replayed
 
 /-! ### Closed typings worth sharing -/
 
@@ -821,7 +835,7 @@ def Flat.repeats (f : Flat) : Array (Nat × PanZk.ZkLean.Prover.PKey) := Id.run 
 
 /-- The tables of the closed statement `goal`, proved by `proof` under `let`s of the closed typings
 that `Flat.repeats` finds worth sharing: up to `step` more in each round, while the rows go down.
-Returns the fewest rows seen. -/
+Returns the fewest rows seen, which are the ones it checks. -/
 def proveFlat (env : Env) (fuel : Nat) (goal proof : Expr) (pubSpecs : Array PubSpec := #[])
     (base : Nat := 2 ^ 20) (step : Nat := 8) (rounds : Nat := 8) : Except String Flat := do
   let mut shared : List PanZk.ZkLean.Prover.PKey := []
@@ -829,14 +843,14 @@ def proveFlat (env : Env) (fuel : Nat) (goal proof : Expr) (pubSpecs : Array Pub
   for _ in [0:rounds] do
     let some cert := PanZk.ZkLean.Prover.proveShared env fuel proof goal shared base
       | throw "no certificate that the proof has the goal's type"
-    let f ← flatten env goal cert 0 pubSpecs
+    let f ← flattenRows env goal cert 0 pubSpecs
     if best.any (·.liveFacts + 50 ≤ f.liveFacts) then break
     if best.all (f.liveFacts < ·.liveFacts) then best := some f
     let more := f.repeats.toList.filter fun (gain, t) => gain ≥ 100 && !shared.contains t
     if more.isEmpty then break
     shared := shared ++ (more.take step).map (·.2)
   match best with
-  | some f => return f
+  | some f => f.replayed
   | none => throw "no rounds"
 
 def Flat.pubWords (f : Flat) : List (BitVec 64) := f.pubIo.toList.map (BitVec.ofNat 64)

@@ -134,6 +134,21 @@ def goalOf (e : Lean.Expr) : Option PanZk.ZkLean.Expr := match headOf e with
       (← fmOf inv')
   | _ => none
 
+/-- `f` of each of `xs`, in their order, at most `width` at a time. The statements have nothing to do with one another, and each takes minutes. -/
+def sideBySide {α β : Type} (width : Nat) (xs : Array α) (f : α → IO β) : IO (Array β) := do
+  let next ← IO.mkRef 0
+  let worker : IO (Array (Nat × β)) := do
+    let mut done := #[]
+    repeat
+      let i ← next.modifyGet fun i => (i, i + 1)
+      let some x := xs[i]? | break
+      done := done.push (i, ← f x)
+    return done
+  let workers ← (List.range (min width xs.size)).mapM fun _ => IO.asTask worker .dedicated
+  let mut all := #[]
+  for w in workers do all := all ++ (← IO.ofExcept w.get)
+  return (all.qsort (·.1 < ·.1)).map (·.2)
+
 /-- An interface file without the line that names the head. -/
 def headless (face : String) : List String := (face.splitOn "\n").filter (!·.startsWith "head ")
 
@@ -144,7 +159,8 @@ def run (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
   let lenv ← importModules #[{ module := ns }] {} (trustLevel := 1024)
   let priv := privNames lenv [ns, `PanZk.ZkLean.VaultFloor, `PanZk.ZkLean.VkRefinement]
-  if only.isNone || only == some "refusals" then
+  let refusals : IO Unit := do
+    unless only.isNone || only == some "refusals" do return
     let (direct, own) ← instanceOf lenv ns "direct_admitted" #[noneE]
     let (_, tree) ← instanceOf lenv ns "tree_admitted" #[noneE]
     refuse lenv iface priv "the proof about the tree offered for the chain" direct tree fuelOfRefusals
@@ -156,10 +172,10 @@ def run (args : List String) : IO UInt32 := do
     let (``AgileVerifier.CagedVerifier, ports :: rest) := headOf caged | throw (IO.userError "dead_caged is not about CagedVerifier")
     refuse lenv iface priv "the proof without a way out offered for the verifier that accepts nothing"
       (Lean.mkAppN (.const ``AgileVerifier.AdmitsVerifier []) (ports :: .const ``Nat.zero [] :: rest).toArray) dead fuelOfRefusals
-  let mut faces : List (Name × String) := []
+  let refused ← IO.asTask refusals .dedicated
   let (tree, _) ← instanceOf lenv ns "tree_admitted" #[noneE]
-  for (name, thm, args) in statements (tree.getAppArgs.extract 7 10).toList do
-    unless only.all (· == name) do continue
+  let todo := (statements (tree.getAppArgs.extract 7 10).toList).filter fun (name, _) => only.all (· == name)
+  let made ← sideBySide 4 todo.toArray fun (name, thm, args) => do
     let t₀ ← IO.monoMsNow
     let (goal, pf) ← instanceOf lenv ns thm args.toArray
     let x ← ok s!"export {name}" (exportTerm lenv iface priv goal pf fuel)
@@ -170,6 +186,10 @@ def run (args : List String) : IO UInt32 := do
     unless statementOk f.shape x.env f.pubWords do throw (IO.userError s!"{name}: statementOk refuses")
     let wit := zlwit f
     IO.println s!"{name}: {x.order.size} declared constants, {x.slots.length} private; rows L {f.L.size} E {f.E.size} F {f.F.size} (live facts {f.liveFacts}); pubIo {f.pubIo.size} words; zlwit {wit.utf8ByteSize} bytes; {(← IO.monoMsNow) - t₀} ms"
+    return (name, goal, x, f, wit)
+  IO.ofExcept refused.get
+  let mut faces : List (Name × String) := []
+  for (name, goal, x, f, wit) in made do
     put check s!"{out}/zklean_agile_{name}.zlwit" wit.toUTF8
     put check s!"{out}/zklean_agile_{name}.zlpub" (zlpub f).toUTF8
     let former := goal.getAppFn.constName
