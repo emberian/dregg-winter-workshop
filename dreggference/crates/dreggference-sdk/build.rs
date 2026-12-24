@@ -68,7 +68,13 @@ fn main() {
     fs::write(out.join("d12_room.rs"), bounds).unwrap();
     let transitions = run(&mut Command::new(build.join("bin/d12-ledger-vectors")));
     fs::write(out.join("d12_vectors.txt"), transitions).unwrap();
-    fs::copy(build.join("ir/Dreggference/D12Room.c"), out.join("D12Room.c")).unwrap();
+    // Lake may keep its outputs read-only and a copy has the mode of its source, so the copy of an
+    // earlier run in this OUT_DIR is removed and not written over.
+    let room = out.join("D12Room.c");
+    if room.exists() {
+        fs::remove_file(&room).unwrap();
+    }
+    fs::copy(build.join("ir/Dreggference/D12Room.c"), &room).unwrap();
 
     // Compile the whole output and let the C compiler compare the ABI the
     // Rust declares with Lean's own declarations.
