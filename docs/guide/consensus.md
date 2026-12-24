@@ -90,7 +90,7 @@ What erasing asks of you:
 
 A node writes what it promises, votes, releases or signs to `wal/`, with `fsync`, before it is sent. After a crash it answers as it did. So:
 
-* The log is as precious as the key. A voter that comes back with its key and without its log can sign twice, and lose its stake.
+* The log is as precious as the key. A voter that comes back with its key and without its log can sign twice. Two blocks of one slot or two certified statements of one number cost its stake. Two *votes* in one round cost nothing on Solana, which does not know the key of the votes: the nodes only print a warning. So that no two batches are locked for one number, and no orders of a second one opened, rests on two thirds of the stake voting by the rules, and no penalty stands behind it.
 * A second process on the same log stops at once. Do not work around that.
 * `solana-squared wal --dir <dir>/wal/committee-0 --records` reads a log while the node runs.
 

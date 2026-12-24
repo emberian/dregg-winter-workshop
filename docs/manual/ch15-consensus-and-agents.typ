@@ -16,7 +16,7 @@ Who may add the next block when nobody is in charge? And who may make the next m
 
 Producers stake on Solana. In every slot of the ledger each one draws a number in private, from its key and the epoch's seed, and compares it with a threshold made of its stake. At or below, it may make a block. The block carries a proof of the draw. Nobody knows beforehand whom to hold up.
 
-This is Ouroboros Samasika (`[BMRS20]`), the rule that lets somebody who was asleep for a year tell the real chain from a forged one by a short summary.
+This is Ouroboros Samasika (`[BMRS20]`), the rule by which, in its paper, somebody who was asleep for a year tells the real chain from a forged one by a short summary. Our nodes seldom come to that part of it. They keep to the last block that the stake certified, and one that was away for longer than 64 final blocks begins again at such a block. The rule for old forks decides only after a quorum was gone for four days or more, at a second a slot. On every other day the node takes the longest chain above the last lock.
 
 One slot in forty has a winner. That sounds wasteful. Try one in two: then two honest winners often build side by side before they have heard of each other, and side by side is worth nothing against somebody who builds in a line. With honest fraction $alpha$ of the stake, winning rate $f$ and delay $Delta$ in slots, honest slots that stand alone have to outnumber the rest:
 $ alpha (1 - f)^(Delta + 1) > 1 / 2. $

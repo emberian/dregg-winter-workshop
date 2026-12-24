@@ -35,8 +35,8 @@ Lean 4 mechanization of `crates/dark-ram/src/malicious_tree.rs`:
    - `minus_one_nonsquare_mod_m61` & `ext2M61_mul_inv_cancel`: proves `-1` is a quadratic non-residue
      modulo `M61 = 2^61 - 1` and `Ext2M61` has zero non-trivial zero divisors (`|Ext2M61| = M61^2 > 2^121`).
    - `stage1_preopen_selective_failure_immunity_and_forgery_bound`: proves that Stage-1 pre-open
-     MAC verification has **exact zero dependence** (`0.0` bits selective-failure leakage) on the
-     secret memory `db` and secret access index `idx`, and admits **at most `1` accepting key** out
+     MAC verification, a function of the errors and the key alone, reads neither the memory `db` nor the index
+     `idx` (that a custodian's errors do not depend on them in the protocol is not modelled), and admits **at most `1` accepting key** out
      of `M61^2` (`< 2^-121`) for any nonzero value tamper `dv ≠ 0`.
    - `tooth_value_dependent_abort_leaks_secret_bit`: negative tooth contrasting unauthenticated
      post-open value checks.
@@ -549,7 +549,9 @@ def stage1GuardedOpen {Addr : Type} (db : Addr → Fm61) (idx : Addr)
   if stage1PreOpenAccepts dv dm lam then some (db idx + dv) else none
 
 /-- **Theorem 3b (`stage1_preopen_selective_failure_immunity_and_forgery_bound`)**:
-    1. **Zero Selective-Failure Leakage (`0.0` bits)**: For ALL pairs of secret databases and secret
+    1. **The check reads no secret**: `stage1PreOpenAccepts` takes neither the database nor the index, so this
+       half holds by how the model is written. It does not say that the errors `dv`, `dm` which a corrupted
+       custodian causes in the protocol are independent of the index; here they are given. For ALL pairs of secret databases and secret
        addresses `(db₁, idx₁)` and `(db₂, idx₂)`, ALL adversary share/MAC shifts `(dv, dm)`, and ALL
        `Ext2M61` MAC keys `Λ`, the abort decision `(stage1GuardedOpen ...).isNone` is **identical**!
     2. **Unique Forgery Key (`≤ 1 / M61^2 < 2^-121`)**: For ANY nonzero value tamper `dv ≠ 0` and
