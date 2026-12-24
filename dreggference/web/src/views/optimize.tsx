@@ -9,7 +9,7 @@ import { hex, unhex } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol } from "../format";
 import type { Session } from "../session";
-import { Copy, type Fact, Facts, Go, Panel, doing } from "../ui";
+import { Copy, type Fact, Facts, Go, Outcome, Panel, doing } from "../ui";
 
 type Circuit = { circuit: string; rows: number; cost: string; steps: string; reads: string };
 type Offer = Circuit & { name: string; certificate: string };
@@ -64,7 +64,8 @@ function OfferRow(p: { chain: Chain; session: Session; contract: Contract; offer
   const claim = doing(async () => {
     const cert = await certificate(p.offer.certificate), won = prize();
     if (!session.me()) await session.start("new");
-    if (!session.view()?.account) await session.act(l => l.open());
+    // Where the wallet has a second account for this, the ledger sees to it.
+    if (chain.network()!.oneTime && !session.view()?.account) await session.act(l => l.open());
     await session.act(l => l.improve(p.contract.address, { circuit: p.offer.circuit, cost: BigInt(p.offer.cost), certificate: cert }));
     return `${sol(won)} is in your account, and the contract runs on ${rows(p.offer)}.`;
   });
@@ -74,6 +75,7 @@ function OfferRow(p: { chain: Chain; session: Session; contract: Contract; offer
     <p class="quote">{count(BigInt(p.offer.cost))} constraint rows, where the contract has {count(BigInt(p.contract.cost))}.</p>
     <div class="actions"><Go of={check} name="Ask the contract" busy="Checking the certificate…" quiet />
       <Show when={said_()?.taken}><Go of={claim} name={`Put it in force for ${sol(prize())}`} busy="Sending…" /></Show></div>
+    <Show when={!said_()?.taken}><Outcome of={claim} /></Show>
     <Show when={said_()}>{v => <Answer v={v()} taken="The contract would take it." not="The contract does not take it." asks={ASKS} who="The circuit has to" />}</Show>
   </li>;
 }
@@ -114,7 +116,7 @@ function Answer(p: { v: Judged & { ms: number; bytes: number }; taken: string; n
     <p class="where">{p.v.taken ? p.taken : p.not}</p>
     <table class="plain-table"><thead><tr><th scope="col">{p.who}</th><th scope="col">Lean</th><th scope="col">Result</th></tr></thead><tbody>
       <For each={p.v.asked}>{o => <tr data-bad={o.holds === false ? "" : undefined}><td>{p.asks[o.name] ?? o.name}</td><td class="mono">{o.name}</td><td>{o.holds === null ? p.v.taken ? o.shown : "Not proved" : (o.holds ? "Yes: " : "No: ") + o.shown}</td></tr>}</For></tbody></table>
-    <Show when={!p.v.taken && p.v.asked.every(o => o.holds !== false)}><p class="fine">{p.v.why}</p></Show>
+    <Show when={!p.v.taken && p.v.asked.every(o => o.holds !== false)}><p class="fine">{p.v.why?.includes("goal_expr_hash") ? "The certificate that comes with it is a proof of something else." : p.v.why}</p></Show>
     <p class="fine">{p.v.bytes ? `The node checked ${size(p.v.bytes)} of certificate and answered` : "The node answered"} in {(p.v.ms / 1000).toFixed(1)} seconds. Nothing was signed or sent.</p></div>;
 }
 
@@ -176,15 +178,25 @@ function Verifiers(p: { chain: Chain; session: Session; at: string }) {
   </>;
 }
 
+/** What contracts paid this wallet, on a network where that is an account of its own. */
+function Earned(p: { chain: Chain; session: Session }) {
+  const { chain, session } = p;
+  const [has, { refetch }] = createResource(() => session.me() && !chain.network()?.oneTime ? session.me()!.address + chain.state()?.batches : undefined, () => session.ledger().dealt().catch(() => undefined));
+  const take = doing(async () => { const said = await session.act(l => l.takeDealt()); void refetch(); return said || "It is on its way to your address on Solana."; });
+  return <Show when={has.latest !== undefined}><Panel title="Your account for contracts and agents" note="A second account of your wallet, which contracts pay into. Everybody can see it.">
+    <p class="amount">{sol(has.latest!)}</p>
+    <Go of={take} name="Take it out to Solana" busy="Sending…" quiet disabled={has.latest! <= 5_000n} /></Panel></Show>;
+}
+
 function Circuits(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p, [offers] = createResource(() => asked().then(o => ({ o }), e => ({ why: said(e) })));
   const all = () => chain.state()?.contracts ?? [];
-  /** The one that the address names, or one that still pays, or the last. */
-  const here = createMemo(() => all().find(c => c.address === p.at) ?? all().find(c => c.bounty !== "0" && c.rows !== "1") ?? all().at(-1));
+  /** The one that the address names, or the one that was here before, or the one with the most left to pay. */
+  const here = createMemo<Contract | undefined>(was => all().find(c => c.address === p.at) ?? all().find(c => c.address === was?.address) ?? all().reduce<Contract | undefined>((most, c) => most && BigInt(most.bounty) >= BigInt(c.bounty) ? most : c, undefined));
   const list = () => { const o = offers.latest; return o && "o" in o ? o.o : undefined; };
   const byCommittee = () => chain.status()?.settled_by !== "proof";
   return <>
-    <h2>A contract that pays for a cheaper circuit</h2>
+    <h2 class="part">A contract that pays for a cheaper circuit</h2>
     <p class="lead">This one is smaller, so you can read all of it. Every node evaluates its circuit for each payment. Whoever has a cheaper circuit that makes the same payments can put it in force, and is paid out of the bounty in the same transaction.</p>
     <Show when={here()} fallback={<p class="empty">This network has no such contract at the moment.</p>}>{c => <>
       <div class="columns">
@@ -200,6 +212,7 @@ function Circuits(p: { chain: Chain; session: Session; at: string }) {
           <p class="fine">“Before” and “after” are the lamports paid out so far, before and after the row. The next row begins where this one ends.</p>
         </Panel>
       </div>
+      <Earned chain={chain} session={session} />
       <Panel title="Offer it a circuit" note="Three of these are not improvements. Ask the contract about any of them: it takes no wallet.">
         <Show when={list()} fallback={<p class="empty" role="status">{(() => { const o = offers.latest; return o && "why" in o ? o.why : "Loading the circuits…"; })()}</p>}>
           {o => <ul class="rows-plain">{<For each={o().offers}>{x => <OfferRow chain={chain} session={session} contract={c()} offer={x} />}</For>}</ul>}</Show>

@@ -165,7 +165,7 @@ td[data-ruling=CLEAN] { color: var(--good); font-weight: 580; } td[data-ruling=S
 .tabs a { flex: none; padding: 8px 0; color: var(--soft); text-decoration: none; font-weight: 560; border-bottom: 2px solid transparent; }
 .tabs a:hover { color: var(--ink); } .tabs a[aria-current] { color: var(--ink); border-color: var(--act); }
 .search.small { margin: 16px 0 0; } .search.small .field > span:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.who { white-space: nowrap; } .search .go { display: contents; } .search .go .outcome { order: 1; }
+.who { white-space: nowrap; } .search .go { align-self: end; }
 .more { margin-top: 16px; }
 .told { margin: 0 0 4px; font-weight: 560; } .told .who:last-child { margin-left: 8px; font-weight: 400; }
 .under { display: block; margin-top: 2px; }
