@@ -859,7 +859,9 @@ impl Sequencer {
     /// when L1 has waited for half of the time after which the vault may be wound out. A batch is the block of a slot, so there is one a slot.
     fn due(&mut self, c: &Common) -> bool {
         let Some(d) = &self.draft else { return false };
-        let some = !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty();
+        // The block after the one in which an agent's letters were cut off draws for its episode, whoever has something to put into it.
+        let awaited = self.head.agents.values().any(|a| a.agent.cut.as_ref().is_some_and(|c| c.slot == self.head.ledger.slot));
+        let some = awaited || !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty();
         let quiet = c.l1.as_ref().is_some_and(|l| {
             let half = l.lease_slots.saturating_add(l.wind_slots) / 2;
             l.wind_slots != 0 && self.behind.is_empty() && l.seq == self.head.seq && c.l1_slot >= l.last_settled_slot.saturating_add(half)

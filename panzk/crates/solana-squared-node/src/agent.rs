@@ -128,7 +128,7 @@ impl Thoughts {
             let mut host = env.world.agents.clone();
             host.brains.extend(head.brains.iter().map(|(k, b)| (*k, b.clone())));
             // The last block's draw is in the state from the next batch on.
-            if let Some(d) = k.draw.or(env.drawn.filter(|_| c.slot + 1 == head.ledger.slot)) {
+            if let Some(d) = k.draw.or_else(|| env.draw_after(head).filter(|_| c.slot + 1 == head.ledger.slot)) {
                 host.draws.insert(c.slot + 1, wide(&d));
             }
             let made = k.agent.prove(&k.terms, &wide(&key), head.ledger.slot + 1, &host)?.ok_or("a mind without a proof")?;
@@ -360,7 +360,17 @@ impl Desk {
         let signed = word(&self.inst, &me, before, &of(wide(&account)), number, &account, lamports, (commitment, k.nonce, slot), keys.vk())?;
         let auth_hex = hex::encode(keys.sign(k.nonce, &signed).ok_or("no one-time key is left")?.to_bytes());
         let with = Some(AgentParty { account, new_commitment: commitment, auth_hex, signer_pubkey_hex: None });
-        self.submit(&MempoolAction::AgentMove { address_hex: agent.into(), what, number, with })
+        let done = self.submit(&MempoolAction::AgentMove { address_hex: agent.into(), what, number, with })?;
+        // The key has signed. Until the light client has the batch with it, the account looks as if it had not, and the next message would use it again.
+        for _ in 0..120 {
+            let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(&account))), None)?;
+            let now = Account::read(&mut &unhex("an account", text(&v, "account_hex")?)?[..]).and_then(|a| a.as_vk().map(|k| k.nonce));
+            if now.is_some_and(|n| n > k.nonce) {
+                return Ok(done);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Err("handed in, and in no batch that the light client has after a minute: look at the account before anything else is signed with its key".into())
     }
 
     /// Do for the agent `v` what can be done now.

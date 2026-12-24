@@ -154,8 +154,8 @@ pub struct Env {
     /// Whether the members vote for stake.
     stakers: bool,
     pub world: World,
-    /// The draw of the block before the batch that is being made, where the network has blocks and this node has that one.
-    pub drawn: Option<Root>,
+    /// The draw of the block before the batch that is being made.
+    pub drawn: Drawn,
     /// The Solana programs that run here, if any do.
     pub solana: Option<Chain>,
     pub pool: Option<PoolEnv>,
@@ -178,7 +178,30 @@ pub struct Env {
     admissions: PathBuf,
 }
 
+/// What a node knows of the draw of the last block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drawn {
+    /// One sequencer makes every batch, and nobody draws for one.
+    ByNobody,
+    /// The network has blocks, and this node does not have that one.
+    Unknown,
+    Block(Root),
+}
+
 impl Env {
+    /// What the last batch, after which the state is `state`, draws for the episodes that wait for it. Where nobody draws for a batch it is a digest of what the batch came to. Whoever
+    /// orders that batch can have another by ordering it otherwise, so there an agent takes the sequencer's word that it did not.
+    pub fn draw_after(&self, state: &DeskState) -> Option<Root> {
+        match self.drawn {
+            Drawn::Block(d) => Some(d),
+            Drawn::Unknown => None,
+            Drawn::ByNobody => {
+                let (inst, slot) = (wide(&self.inst), state.ledger.slot.to_le_bytes());
+                Some(short(&digest50_framed(b"solana-squared.agent-draw/v1", &[&inst, &slot, &state.ledger.commitment()])))
+            }
+        }
+    }
+
     pub fn new(m: &NetworkManifest, entropy: [u8; 32], floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
         let of = m.step_chain()?;
         let mut world = World::default();
@@ -197,7 +220,7 @@ impl Env {
             shares: m.shares(),
             stakers: m.producers.is_some(),
             world,
-            drawn: None,
+            drawn: Drawn::ByNobody,
             solana,
             pool: PoolEnv::of(m)?,
             markets: m.genesis_markets.as_ref().map(MarketsEnv::of).transpose()?,
@@ -1726,11 +1749,11 @@ fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
 fn draws(env: &mut Env, state: &mut DeskState) -> Result<(), String> {
     /// Draws that a node remembers, for batches whose legs are still to be checked.
     const DRAWS: usize = 1 << 12;
-    let last = state.ledger.slot;
+    let (last, drawn) = (state.ledger.slot, env.draw_after(state));
     for a in state.agents.values_mut() {
         let Some(c) = &a.agent.cut else { continue };
         if c.slot + 1 == last {
-            a.draw = Some(env.drawn.ok_or("an agent waits for a block's draw, which this node does not have")?);
+            a.draw = Some(drawn.ok_or("an agent waits for a block's draw, which this node does not have")?);
         }
         if let Some(d) = &a.draw {
             env.world.agents.draws.insert(c.slot + 1, wide(d));
@@ -2851,6 +2874,48 @@ mod tests {
         let (near, _) = who[2].offer(&t, false, SOL / 2, 1, until);
         t.batch(&[], vec![near], &[]);
         assert_eq!(t.state.cleared.as_ref().unwrap().left_out, [y.spend.made[0]]);
+    }
+
+    /// An agent's letters are cut off where one sequencer makes the batches: the next batch, even one with nothing in it, draws for the episode, and both nodes have the same draw.
+    #[test]
+    fn an_episode_is_drawn_for_where_nobody_draws_blocks() {
+        use panzk_zkvm::solana_squared::agent::Terms as AgentTerms;
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let env = |n: u8| Env::new(&made.manifest, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, &made.manifest).unwrap();
+        let mut t = Two { sequencer, member, state };
+        let user = SigningKey::from_bytes(&[0x61; 32]);
+        let me = user.verifying_key().to_bytes();
+        let vk = vk_of(&VkDesc::Signer(me));
+        let key = home_of(&vk, None, &PLAIN, 0);
+        let terms = AgentTerms { least: 5_000, reserve: SOL, epoch_cap: SOL, epoch_slots: 100, bounty: 5_000, room: 8, words: 16, lapse: 100, delay: 10 };
+        let mind = crate::agent::answers(256, 10);
+        let agent = crate::agent::home(&terms, &mind, 0);
+        let make = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: None };
+        let open = MempoolAction::CreateAccount { vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(me)) };
+        assert!(t.batch(&[], vec![open, make], &[]).results.iter().all(Result::is_ok));
+        t.batch(&[(address_of(&key), SOL)], vec![], &[]);
+        let with = |t: &Two, what: AgentAct, action: Move, lamports: i64| {
+            let nonce = t.state.ledger.get(&key).and_then(Account::as_vk).unwrap().nonce;
+            let m = crate::agent::word(&t.member.inst, &agent, &t.state.agents[&agent].agent, &action, 1, &key, lamports, (PLAIN, nonce, t.state.ledger.slot + 1), vk).unwrap();
+            let auth_hex = hex::encode(user.sign(&wide(&m)).to_bytes());
+            let with = Some(AgentParty { account: key, new_commitment: PLAIN, auth_hex, signer_pubkey_hex: Some(hex::encode(me)) });
+            MempoolAction::AgentMove { address_hex: hex::encode(address_of(&agent)), what, number: 1, with }
+        };
+        let letter = Letter { sender: wide(&key), words: vec![1, 7], fee: 5_000 };
+        let mail = with(&t, AgentAct::Mail { words: vec![1, 7], fee: 5_000 }, Move::Mail(letter), -5_000);
+        assert!(t.batch(&[], vec![mail], &[]).results[0].is_ok());
+        let cut = MempoolAction::AgentMove { address_hex: hex::encode(address_of(&agent)), what: AgentAct::Cut, number: 1, with: None };
+        assert!(t.batch(&[], vec![cut], &[]).results[0].is_ok());
+        // Its block, and the first batch in which the episode can be made.
+        t.batch(&[], vec![], &[]);
+        let crank = with(&t, AgentAct::Crank { shown_hex: None }, Move::Crank { keeper: wide(&key), shown: None }, 5_000);
+        let r = t.batch(&[], vec![crank], &[]);
+        assert!(r.results[0].is_ok(), "{:?}", r.results[0]);
+        assert_eq!((t.state.agents[&agent].agent.episode, t.state.agents[&agent].agent.cut.is_none()), (1, true));
+        assert_eq!(DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap().agents, t.state.agents);
     }
 
     #[test]
