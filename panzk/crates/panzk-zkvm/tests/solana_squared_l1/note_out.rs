@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A note of a shielded account leaves a vault whose committee is gone (Lean `PanZk.Zkvm.ShieldedFrozenExit`, `Moves.note`): its owner proves a spend for the slab
 //! verifier program that the account's key names, the vault reads the settled state in a run, and pays on that program's receipt. Both programs are the built ones
-//! (`DSIG_SOLANA_SBF_SO` names the verifier's), and the proofs are made here.
+//! (`DSIG_SOLANA_SBF_SO` names the verifier's), and the proofs are made here. The vault may be the Rust program or the one that Lean writes (`SOLANA_SQUARED_SBF_SO`): the test is one for both.
 use super::*;
 use dreggference_wire::pool5::DrgPool5Note;
 use dreggference_wire::pool5_banked::{BankedCircuit, banked_sbf_vk};
@@ -15,9 +15,31 @@ const VERIFIER: Pubkey = Pubkey::new_from_array([98; 32]);
 const NOTES: Address = [0xC5; 32];
 const TIER: u8 = 1;
 
+/// Whether the program refused with this error: `rust` is what the Rust program says, and `checks` are those of the program that Lean writes
+/// (`SolanaLift.Shown.Notes.Leaving`), whose error is the number of the check that failed and one.
+fn says(r: &TransactionResult, rust: &str, checks: &[u32]) -> bool {
+    r.as_ref().is_err_and(|e| {
+        let said = format!("{:?}", e.err);
+        let ok = said.ends_with(&format!(", {rust})")) || checks.iter().any(|c| said.ends_with(&format!(", Custom({}))", c + 1)));
+        if !ok {
+            println!("refused with {said}, not {rust} or a check of {checks:?}");
+        }
+        ok
+    })
+}
+
 /// Whether the program refused for this reason.
 fn no(r: &TransactionResult, why: No) -> bool {
-    r.as_ref().is_err_and(|e| format!("{:?}", e.err).ends_with(&format!("Custom({}))", why as u32)))
+    let checks: &[u32] = match why {
+        No::Ledger => &[1002],
+        No::Receipt => &[1063],
+        No::Order => &[1064],
+        // Outside the gap that is shown, or a gap of another tree.
+        No::Spent => &[971, 1042],
+        No::Amount => &[1066],
+        why => panic!("{why:?} is not asked here"),
+    };
+    says(r, &format!("Custom({})", why as u32), checks)
 }
 
 fn units(r: TransactionResult) -> u64 {
@@ -157,18 +179,23 @@ fn notes_leave_the_frozen_vault() {
     accounts.push((address, step::account(&step::claims::vk_of(&VkDesc::Shielded(key)), &s.commitment())));
     chain.ledger = StepLedger::genesis(accounts, &[]).unwrap();
     let genesis = chain.ledger.clone();
-    let name: Vec<u8> = inst.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut l = L1::open_with(&genesis.commitment(), name.try_into().unwrap());
+    // What the port has comes in by a batch that settles by its proof: the vault has the name of the instance and of the proof's key.
+    let mut b = chain.batch();
+    b.deposit(address, held).unwrap();
+    let (counts, programs) = room("small");
+    let (proof, last) = b.prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+    let mut l = L1::open_with(&genesis.commitment(), step_name(&chain, &[digest]));
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
     let so = std::env::var_os("DSIG_SOLANA_SBF_SO").map_or_else(|| root().join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"), Into::into);
     l.svm.add_program(VERIFIER, &std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))).unwrap();
     l.deposit(held, at(&address));
-    let mut b = chain.batch();
-    b.deposit(address, held).unwrap();
-    let r = l.open_run(1, &genesis).unwrap();
-    l.run_batch(r, &b.l1_items(SHOWN).unwrap()).unwrap();
-    let last = b.ledger().clone();
+    let (key_there, words) = (l.seal(&proof, &programs), proof.words().unwrap());
+    let (check, _) = l.upload(&key_there, &words, 50);
+    l.check(&key_there, check, &words).unwrap();
+    l.tell(check, &[entry(address, held)], &[], &[digest]).unwrap();
     let h = Header { inbox: 1, ..header_of(&l, &genesis.commitment(), last.commitment(), &[]) };
-    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
+    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check]).unwrap();
 
     // What each owner makes on its own device, and what anybody reads of the settled state.
     let (place, record) = (address[0] as u32, last.escape(&address, wind_out::ONE_TIME).unwrap()[1..].to_vec());
@@ -179,8 +206,8 @@ fn notes_leave_the_frozen_vault() {
         println!("a spend proved for Solana in {:?}", t.elapsed());
         x
     };
-    // The vault has the ledger's instance, and is shown what that is made of.
-    let of = [&[0][..], &chain.chain.shown(&World::default()).unwrap()].concat();
+    // The vault has a name of the ledger's instance and of the key, and is shown the key and what the instance is made of.
+    let of = [&[1][..], &digest, &chain.chain.shown(&World::default()).unwrap()].concat();
     let begun = |x: &Leaving| [of.clone(), x.shown(), s.key_shown(), record.clone()].concat();
     let ann_out = prove(&ann, 1_500_000, 7);
     let items = s.shown_unspent(&ann_out.nullifiers).unwrap();
@@ -189,13 +216,18 @@ fn notes_leave_the_frozen_vault() {
 
     // Not before the freeze.
     l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
-    assert!(bad_state(l.note_open(1, &begun(&ann_out))));
+    assert!(says(&l.note_open(1, &begun(&ann_out)), "InvalidAccountData", &[14]));
     l.wind_out().unwrap();
 
     // Under the scope of another ledger the spent note's nullifier would be one that no block has: a vault takes its own ledger's parts alone.
-    let mut other = begun(&ann_out);
-    other[1] ^= 1;
-    assert!(no(&l.note_open(1, &other), No::Ledger));
+    // Neither another key of its proofs, nor another step book, nor no key at all.
+    let shown = begun(&ann_out);
+    for at in [1, 33] {
+        let mut other = shown.clone();
+        other[at] ^= 1;
+        assert!(no(&l.note_open(1, &other), No::Ledger));
+    }
+    assert!(no(&l.note_open(1, &[&[0][..], &shown[33..]].concat()), No::Ledger));
 
     // A proof that has bob paid pays nobody else: the run for eve is whole, and the receipt is not its spend's.
     let to_eve = Leaving { to: eve, ..ann_out.clone() };
@@ -218,7 +250,7 @@ fn notes_leave_the_frozen_vault() {
     // The same note again: the proof is checked once more, the port has the lamports, and the vault has the nullifiers.
     let again = l.stage_proof(vk, 2, &ann_out.proof);
     let r = l.note_pay(2, place, bob, &ann_out.nullifiers, again);
-    assert!(r.as_ref().is_err_and(|e| format!("{:?}", e.err).contains("InvalidSeeds")), "{r:?}");
+    assert!(says(&r, "InvalidSeeds", &[22]), "{r:?}");
 
     // A note that was spent before the freeze: its nullifier is in the block of epoch 2, whatever is shown for it.
     let gone = Leaving { nullifiers: [spent, ann_out.nullifiers[1]], ..ann_out.clone() };
