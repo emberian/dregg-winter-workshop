@@ -236,6 +236,10 @@ def free_gb():
 UNITS = itertools.count(1)
 
 
+def available_gb():
+    return int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) >> 20
+
+
 def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, weight=None):
     """Run a bash command under swarm-build (in a reserved build slot when one is named, at
     another CPU weight than a lane's 50 when one is given). Returns (rc, seconds, peak MiB, killed at its cap)."""
@@ -581,8 +585,8 @@ def emit(commit, long=False):
     return bool(later) and not long
 
 
-BUSY = set() if FORGE else {"the first emission"}    # while it is not empty the slow loops start nothing: hbox's memory goes to
-                                                     # the emission and to the build, which replaces what they have queued
+BUSY = set()                 # what hbox's slow loops give way to: a build, which replaces what they have queued, and an emission, for memory
+EMIT_GB = 24                 # GB: what they leave free for an emission
 
 
 def lean_loop():
@@ -591,7 +595,6 @@ def lean_loop():
             c = fetch()
             e, src = S["emitted"], LEAN / "src"
             if e and e["commit"] == c and S["lean"]:
-                BUSY.discard("the first emission")
                 doing("lean", "idle")
                 time.sleep(30)
                 continue
@@ -602,7 +605,7 @@ def lean_loop():
             try:
                 later = emit(c)
             finally:
-                BUSY.difference_update({"the emission", "the first emission"})
+                BUSY.discard("the emission")
             if fetch() == c and not cargo_checks(c, "lean") and later:
                 emit(c, long=True)
         except Exception:
@@ -1543,11 +1546,13 @@ def slow_loop(who, heavy):
                 doing(who, "idle")
                 time.sleep(20)
                 continue
-            if BUSY:
-                doing(who, f"waiting for {' and '.join(sorted(BUSY))} to end ({len(q)} in the queue)")
+            gid = min(q)[-1]
+            # An emission follows another for as long as main moves, so a gate starts beside one when there is memory for both.
+            need = (S["gates"][gid].get("peak") or 16384) // 1024 + EMIT_GB
+            if "the build" in BUSY or BUSY and available_gb() < need:
+                doing(who, f"waiting for {' and '.join(sorted(BUSY))} ({available_gb()} GB of memory available, {need} wanted; {len(q)} in the queue)")
                 time.sleep(10)
                 continue
-            gid = min(q)[-1]
             with LOCK:
                 j = S["gates"].get(gid, {}).get("queued")
                 if not j:
