@@ -21,8 +21,8 @@ the fifteen counted cases; a binary proof that L1's check accepted is of no run.
 
 The program is the one that Lean writes (`emitted`), and the network that is up today does not run it. What this says is of the day on which it does.
 
-The table in `docs/notes/solana-squared-closed-world.md` has every field of `Assumes`, with where it is proved or what is missing. A field goes when its proof is there. `Whole/Fields.lean` has a world that meets
-all of them together, with a vault that ended and an entry that goes back.
+The table in `docs/notes/solana-squared-closed-world.md` has every field of `Assumes`, with where it is proved or what is missing. A field goes when its proof is there. `Whole/Witness.lean` has a world that meets
+all of them together, with a vault that ended and an entry that goes back; `Whole/Fields.lean` has what some of them fail of.
 -/
 
 namespace SolanaLift.SolanaSquared.Whole
@@ -307,6 +307,10 @@ theorem story_carried (a : Assumes s) (ok : ¬ Broke s) : Carries s.Story s.day 
       · have e : P'.v.root = P.v.root := (Classical.not_not.1 q).1
         exact tip.imp (e.trans ·) fun c => by show s.Certified P'.v.root; rw [e]; exact c
 
+/-- All that is so of this life at this moment, unless one of the three things happened. -/
+theorem Assumes.stands (a : Assumes s) (ok : ¬ Broke s) : StandsWith s.Story s.day (WasTold s.keccak) s.keccak s.asked s.program s.vaults s.runs.length s.now s.world :=
+  ((the_closed_world_stands a.emitted a.names a.life (story_carried a ok) a.few a.soon).resolve_left fun b => ok (.inl b)).resolve_left fun m => ok (.inr (.inl m))
+
 /-- **What a user of SolanaSquared has**, whoever sent whatever: the vault is safe, what it settled is final, and what is theirs they have out alone; or one of three things happened that nobody is known to be
 able to bring about. -/
 theorem solana_squared_holds (a : Assumes s) : Broke s ∨ Holds s := by
@@ -314,7 +318,7 @@ theorem solana_squared_holds (a : Assumes s) : Broke s ∨ Holds s := by
   · exact .inl ok
   refine .inr fun iv => ?_
   have nb : ¬ Broken turbo s.asked := fun b => ok (.inl b)
-  have st := ((the_closed_world_stands a.emitted a.names a.life (story_carried a ok) a.few a.soon).resolve_left nb).resolve_left fun m => ok (.inr (.inl m))
+  have st := a.stands ok
   obtain ⟨P, Bs, rent, more, at_, le, ⟨since, story⟩, early, books⟩ := st.vaults s.vault iv
   replace st := st.weaken (J' := fun V slot P => Since turbo s.asked s.native V slot P) And.left
   obtain ⟨⟨first, opened, waits⟩, g, gen, ⟨acts, l, run, u, i, homed⟩, tip⟩ := story rfl

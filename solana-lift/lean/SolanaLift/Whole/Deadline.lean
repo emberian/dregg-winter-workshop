@@ -1,0 +1,130 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Whole.Witness
+
+/-!
+# An entry comes back by two transactions, at a slot that its sender knew
+
+`solana_squared_holds` is of one moment, and says of each transaction by itself that it is taken. Here two follow one another. When a vault was ended by the first, what the statement takes for granted holds of the world after it
+(`Assumes.ended`), so the statement holds there too; and `an_entry_comes_back` draws from it what whoever sent an entry has, if no batch takes it: after the end of its window, the lease and the slots after it, one transaction ends
+the vault and one more pays. Nobody else has to do anything, and nobody can put the slot off.
+-/
+
+namespace SolanaLift.SolanaSquared.Whole
+open Trjitt Trjitt.Sbpf PanZk.Zkvm SolanaLift.SolanaSquared SolanaLift.Vault SolanaLift.Asm Kit Life Crossing
+open PanZk.Zkvm.SolanaSquared.Book (Dg Port Broken Since)
+open PanZk.Zkvm.HiddenSponge (turbo)
+open Dsig.Piop
+
+set_option autoImplicit false
+
+section
+variable {E ι M : Type} [LawfulIntegralDomain E]
+
+/-- The same deployment after one more transaction, at the slot `t`, which left the accounts `W`. -/
+def Setup.next (s : Setup E ι M) (t : Nat) (ns : List Passed) (data : List UInt8) (W : World) : Setup E ι M :=
+  { s with runs := ⟨s.world, W, t, s.later t, inputOf s.world s.program ns data⟩ :: s.runs, now := t, world := W }
+
+variable [DecidableEq E] {s : Setup E ι M}
+
+theorem Broke.next {t : Nat} {ns : List Passed} {data : List UInt8} {W : World} : Broke s → Broke (s.next t ns data W)
+  | .inl b => .inl b
+  | .inr (.inl ⟨r, hr, q⟩) => .inr (.inl ⟨r, List.mem_cons_of_mem _ hr, q⟩)
+  | .inr (.inr c) => .inr (.inr c)
+
+/-- **What is taken for granted still is, after the vault was ended**, at any slot at which it can be. The accounts are the same but for the vault's, and that is the same port, frozen. -/
+theorem Assumes.ended (a : Assumes s) (ok : ¬ Broke s) (one : s.runs.length + 1 < 2 ^ 36) (iv : IsVault (s.world s.vault) s.program) :
+    ∃ P Bs rent more first, s.Books s.world P Bs rent more ∧ s.OpenedAt first ∧ (∀ i sent, P.v.inbox ≤ i → P.sent[i]? = some sent → P.v.settledAt ≤ max (sent + (P.window + more)) first) ∧
+      (P.v.frozen = false → P.v.wind ≠ 0 → ∀ t, s.now ≤ t → t < 2 ^ 62 → P.v.settledAt + P.v.lease + P.v.wind < t → s.Fits t (freezeSlots s.vault) freezeData →
+        ∃ W, Assumes (s.next t (freezeSlots s.vault) freezeData W) ∧ IsVault (W s.vault) s.program ∧ (∀ k, k ≠ s.vault → W k = s.world k) ∧ ∃ P' Bs' rent', s.Books W P' Bs' rent' more ∧ P'.v = { P.v with frozen := true }) := by
+  have st := a.stands ok
+  obtain ⟨P, Bs, rent, more, slot, le, ⟨since, story⟩, early, bk⟩ := st.vaults s.vault iv
+  obtain ⟨⟨first, opened, waits⟩, -⟩ := story rfl
+  refine ⟨P, Bs, rent, more, first, bk, opened, fun j sent un hs => waits.untaken j sent un hs, fun live wind t on small late fits => ?_⟩
+  obtain ⟨⟨vm, k, En, hm, pays⟩, heard⟩ := fits
+  obtain ⟨host, Sv, -, -⟩ := a.up t on small
+  obtain ⟨W, P', Bs', rent', life, -, bk', e, -, same, full, iv', lams⟩ := anyone_freezes a.emitted a.names a.life (st.weaken (J' := fun V slot P => Since turbo s.asked s.native V slot P) And.left) a.few small on host Sv iv
+    (a.accounts _).1 le since early bk live wind late heard En hm pays
+  refine ⟨W, ?_, iv', same, P', Bs', rent', bk', e⟩
+  -- The run that ended it settled nothing: the slot of the last settlement is before it.
+  have rests : ∀ Q Q', (s.next t (freezeSlots s.vault) freezeData W).Took ⟨s.world, W, t, s.later t, inputOf s.world s.program (freezeSlots s.vault) freezeData⟩ Q Q' → ¬ Moved Q.v Q'.v := fun Q Q' ⟨_, _, _, _, _, _, _, b2, act⟩ => idle (p := Settle.patient Q _) (p' := Settle.patient Q' _) act fun z => by
+    have w := word_one b2.held.settled bk'.held.settled
+    rw [e] at w
+    have z : Q'.v.settledAt = t := z
+    have w : Q'.v.settledAt = P.v.settledAt := w
+    omega
+  exact
+    { emitted := a.emitted
+      names := a.names
+      system := a.system
+      life := life
+      few := one
+      soon := small
+      accounts := fun k => by
+        show Full (W k) ∧ ∀ z, (W k).hw aLamports = some z → z.toNat < 2 ^ 62
+        by_cases h : k = s.vault
+        · subst h; exact ⟨full, fun z hz => (a.accounts _).2 z (lams.symm.trans hz)⟩
+        · rw [same k h]; exact a.accounts k
+      up := fun u hu lt => let ⟨h1, h2, h3, h4⟩ := a.up u (Nat.le_trans on hu) lt; ⟨h1, h2, h3, h4⟩
+      genesis := fun r hr was is => by
+        rcases List.mem_cons.1 hr with rfl | hr
+        · exact absurd iv was
+        · exact a.genesis r hr was is
+      shown := fun r hr Q Q' took m => by
+        rcases List.mem_cons.1 hr with rfl | hr
+        · exact absurd m (rests Q Q' took)
+        · exact (a.shown r hr Q Q' took m).imp Broke.next id
+      certified := fun r hr Q Q' took m => by
+        rcases List.mem_cons.1 hr with rfl | hr
+        · exact absurd m (rests Q Q' took)
+        · exact (a.certified r hr Q Q' took m).imp Broke.next id
+      carried := a.carried
+      third := a.third
+      votes := a.votes
+      signs := a.signs }
+
+/-- **An entry that no batch took comes back by two transactions that nobody else has to agree to**, from a vault that was opened to end some day. `sent` is the slot that the entry counts from; its sender knew it when it sent, and the
+window, the lease, the slots after it, the key holders' slots `more` and the vault's `first` slot stand in the vault. At any slot `t` past them all, `freezeSlots` ends the vault; at any slot `u` from then on, `reclaimSlots` gives
+the entry's lamports to whom it names. The entry's record `E` has to be there still, and `by_` is who paid for it. Or one of the three things happened that `Broke` says. -/
+theorem an_entry_comes_back (a : Assumes s) (one : s.runs.length + 1 < 2 ^ 36) (iv : IsVault (s.world s.vault) s.program) :
+    Broke s ∨ ∃ P Bs rent more first, s.Books s.world P Bs rent more ∧ s.OpenedAt first ∧ ∀ (i : Nat) (to : Dg) (n sent : Nat) (E by_ : Dg), P.v.frozen = false → P.v.wind ≠ 0 →
+      P.v.inbox ≤ i → P.v.deposits[i]? = some (to, n) → P.sent[i]? = some sent → At s.day s.program s.vault .entry i E → (s.world E).own s.program → (s.world E).w dKind ≠ some (.ofNat kAccount) → s.PaidBy E dPayer by_ →
+      s.Apart to → s.Apart by_ → ∀ t, s.now ≤ t → t < 2 ^ 62 → max (sent + (P.window + more)) first + P.v.lease + P.v.wind < t → s.Fits t (freezeSlots s.vault) freezeData →
+      ∃ W, let s' := s.next t (freezeSlots s.vault) freezeData W; Assumes s' ∧ ∀ u, t ≤ u → u < 2 ^ 62 → s'.Fits u (reclaimSlots s.vault E to by_) reclaimData →
+        Broke s' ∨ s'.Does u (reclaimSlots s.vault E to by_) reclaimData (s'.Gets to n 0) := by
+  by_cases ok : Broke s
+  · exact .inl ok
+  obtain ⟨P, Bs, rent, more, first, bk, opened, waits, ends⟩ := a.ended ok one iv
+  refine .inr ⟨P, Bs, rent, more, first, bk, opened, fun i to n sent E by_ live wind un is hs at_E own kind paid to_ from_ t on small late fits => ?_⟩
+  have before := waits i sent un hs
+  obtain ⟨W, a', iv', same, P', Bs', rent', bk', e⟩ := ends live wind t on small (by omega) fits
+  refine ⟨W, a', fun u hu small' fits' => ?_⟩
+  rcases solana_squared_holds a' with b | h
+  · exact .inl b
+  refine .inr ?_
+  -- The record is as it was, and says of the port that the statement gives what it said of this one.
+  have EV : E ≠ s.vault := fun z => by
+    have h1 := ((bk.recs E).says at_E own).1
+    rw [z] at h1
+    exact names_apart .entry vaultTag_ (by simp [otherNames]) (Option.some.inj (h1.symm.trans iv.tag))
+  have wE : W E = s.world E := same E EV
+  obtain ⟨P2, B2, r2, m2, f2, g, l, acts, b2, -, -, -, gets⟩ := h iv'
+  have o := gets u hu small'
+  have own2 : (W E).own s.program := by rw [wE]; exact own
+  obtain ⟨-, r1⟩ := (bk.recs E).says at_E own
+  obtain ⟨-, r3⟩ := (b2.recs E).says at_E own2
+  obtain ⟨y1, n1, i1, w1, z1, v1, e1⟩ := EntryRec.back r1
+  obtain ⟨y2, n2, i2, w2, z2, v2, e2⟩ := EntryRec.back r3
+  have v2 : (W E).w dAmount = some z2 := v2
+  have w2 : ∀ j, j < 4 → (W E).w (dBack + 8 * j) = some (y2 j) := w2
+  rw [wE] at v2 w2
+  have here : P2.v.deposits[i]? = some (to, n) := by
+    rw [i2, ← is, i1, dg4_congr fun j hj => Option.some.inj ((w2 j hj).symm.trans (w1 j hj)), ← e2, ← e1]
+    cases v1.symm.trans v2; rfl
+  have b2 : BooksOf s.day s.keccak s.asked s.program W s.vault P2 B2 r2 m2 := b2
+  exact o.entry ((held_frozen b2.held bk'.held).trans (by rw [e])) i to n E by_ (by rw [word_one b2.held.inbox bk'.held.inbox, e]; exact un) here (EntryRec.fresh r3) at_E own2 (by show (W E).w dKind ≠ _; rw [wE]; exact kind)
+    (by obtain ⟨y, h1, h2⟩ := paid; exact ⟨y, fun j hj => by show (W E).w _ = _; rw [wE]; exact h1 j hj, h2⟩) to_ from_ fits'
+end
+
+end SolanaLift.SolanaSquared.Whole
+
+#assert_std_axioms SolanaLift.SolanaSquared.Whole.Assumes.ended SolanaLift.SolanaSquared.Whole.an_entry_comes_back
