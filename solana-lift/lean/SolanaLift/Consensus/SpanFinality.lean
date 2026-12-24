@@ -19,8 +19,9 @@ execution changed, unless a SHA-256 collision, a lattice relation between root r
 BLAKE3 compression collision is exhibited: `Finality.received_roots_are_execution` on the chain
 `Solana.SpanReceipt.receive_span_sound` gives.
 
-Who discharges the hypotheses: `run` through `trusted`, `canonical`, `noCollision`, `discipline`
-and `fin` as in `Finality.received_roots_are_execution`; `parent`: the receiver, which holds the
+Who discharges the hypotheses: `run` through `trusted`, `canonical`, `noCollision` and `discipline`
+as in `Finality.received_roots_are_execution`, and `fin` as there: it is no check of the receiver's,
+but that the cluster finalized the hash which Svm's own run comes to at the tip; `parent`: the receiver, which holds the
 checkpoint's bank hash as its parent; `ok`: the receiver's evaluation (`panzk-zkvm`
 `solana_slot::span`); `cert`, `banks`, `hE` as in `Solana.SpanReceipt.receive_span_sound`; `len`:
 the receiver counts the span's links and its tip.

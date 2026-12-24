@@ -8,6 +8,14 @@ import PanZk.Bushel.EscrowCell
 program `escrowCell reg`), stated in the escrow's own terms: `Escrow.step` on an `Escrow.St`
 and an `Escrow.Call`, and the check after a call through the escrow's sequence number and the
 name of the object it is (`Escrow.named`, `escrow_named`).
+
+**What it moves.** Words. The theorem says that every account is as before except the cell's data, so
+the asset and the units that a step moves are result words in the cell, and no lamport or token moves
+by this program. Of the class's ways to pay, the payee's `voucher` on a chain that the payer pinned and
+the payer's `expire` can be called. `settle` and `release` cannot (see below), so an escrow that one party
+holds stays held until it expires. A refinement does not show such a thing, for a step that is never
+enabled refines anything: that would take a theorem that from every open escrow the parties' own keys
+have a finite run after which it is closed or fully drawn.
 -/
 
 namespace SolanaLift.Compile.Bushel

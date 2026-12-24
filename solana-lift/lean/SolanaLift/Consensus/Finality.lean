@@ -42,7 +42,11 @@ Who discharges each hypothesis:
   a `u64` signature count and a 2048-byte lattice hash; the loader checks the last three for a
   captured bank.
 * `within` (`Limits` per block): the loader, as in `executeBlock_step`.
-* `fin`: the evidence the receiver checks (votes or a certificate).
+* `fin`: that the cluster finalized, at this slot, the bank hash that Svm's own run of the blocks comes
+  to (`(final b h os).hash`). No receiver can check it, for none runs the blocks. It says that the
+  specification and the cluster agree on this slot's hash, and the evidence for it is a replay of that
+  slot. What a receiver does check is that its receipt's own last hash is finalized: `fin'`, and for
+  Alpenglow `received`. So these theorems turn agreement on one hash into agreement on every account.
 * `safe`: the consensus assumption, by `Consensus.signed_safe`, `Consensus.tower_safe` or
   `Consensus.alpenglow_safe`.
 -/
