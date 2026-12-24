@@ -30,6 +30,7 @@ Things to know:
 * **The clearer learns the offers** and cannot take from them (`ShieldedPublicLiquidity.every_owner_is_paid`).
 * **An exit names its address and amount** on Solana.
 * **Few users hide little.** The set you hide in is the notes of the account.
+* **That the proof tells nothing more is argued, and proved only of a model.** Lean proves that a masked opening shows the same for any two witnesses, for a model of the opening under conditions on its masks. That the prover you run is that model is not proved; it checks the conditions each time it makes a proof.
 
 ### Nullifiers that a light wallet can keep up with
 

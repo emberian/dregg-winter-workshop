@@ -237,7 +237,7 @@ The middle column names selected declarations and the conclusions to look for. E
     [`no_dual_spend_window_across_anchors` gives equality of domains for two enabled transitions in a reachable migration state.],
     [`one_phase_migration_double_spends` enables both domains when the destination goes live while the source remains live. Who authenticates the freeze?],
     [*6* · `panzk`, `dsig-v2`\ `SemVmRefine`, `UniformZkVerifySound`],
-    [`compile_refines` relates satisfying traces to evaluation. `uniformZkVerify_sound_extracts_sat` obtains a satisfying member when acceptance mass exceeds the specified bound under its binding and list hypotheses.],
+    [`compile_refines` relates satisfying traces to evaluation. `uniformZkVerify_sound_extracts_sat` obtains a satisfying member when acceptance mass exceeds the specified bound under its list hypotheses and a binding hypothesis, which also assumes the soundness of the multiplier and of the lookups.],
     [One accepted receipt gives no measurement of that mass. Where are the verifier coins, replies and initial heap bound?],
     [*7* · `panzk`\ `ZkLean`],
     [`rankedTable_sound` lifts local validity through ranked dependencies. `zkHolSemVm_exports_sound` derives a checked export relative to the DAG's axioms.],
