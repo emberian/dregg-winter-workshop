@@ -80,27 +80,33 @@ def built (z : Size) : Out × Nat × List Con := core z (pubCount z)
 def circuit (z : Size) : Circuit := ofCons (vcTables z) (pubCount z) (built z).2.1 (built z).2.2
 
 /-- The digest of the signed message and the holder's key a trace of `circuit z` holds. -/
-def traceE (z : Size) (w : Nat → BitVec 64) : List UInt8 := digest w (built z).1.e
+def traceE (z : Size) (w : Nat → BitVec 64) : List UInt8 := digest w (built z).1.doc.e
 def traceX (z : Size) (w : Nat → BitVec 64) : List UInt8 := key w (built z).1.x
 def traceY (z : Size) (w : Nat → BitVec 64) : List UInt8 := key w (built z).1.y
 
 /-- **Soundness of the emitted circuit**: a trace satisfying `circuit z` with the public words of a
 statement `s` the verifier has checked (`StmtOk`) establishes `Holds z s` of the digest and key it
 holds. -/
-theorem circuit_sound (z : Size) (s : Stmt) (L L0 L1 : Nat) (hok : StmtOk z s L L0 L1) (w : Nat → BitVec 64)
-    (h : (circuit z).Sat (s.pubIo z) w) : Holds z s (traceE z w) (traceX z w) (traceY z w) := by
+theorem circuit_sound (z : Size) (s : Stmt) (hok : StmtOk z s) (w : Nat → BitVec 64)
+    (h : (circuit z).Sat (s.pubIo z) w) : ∃ o, Holds z s (traceE z w) (traceX z w) (traceY z w) o := by
   obtain ⟨⟨_, hpub⟩, hc⟩ := ofCons_sat h
-  refine core_sound (T := vcTables z) z s L L0 L1 rfl rfl rfl (fun i hi => ?_) hok (pubCount z) hc
+  refine core_sound (T := vcTables z) z s rfl rfl rfl rfl (fun i hi => ?_) hok (pubCount z) hc
   rw [hpub i hi, Stmt.pubIo, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi]
   rfl
 
 /-! ## Running it -/
 
+/-- The words of a text the prover fills: the padded message, the padded text, the open backslashes, the fillers' lengths, the document's length, and
+for base64url the number of characters with the remainder `b64Len` asks for. -/
+def TextOut.inputs (t : TextOut) (b64 : Bool) (h : Shape) : List Nat :=
+  (List.range (16 * h.K)).map (t.msg + ·) ++ (List.range h.W).map (t.P + ·) ++ (List.range h.W).map (t.esc + ·) ++ (List.range h.V).map (t.gaps + ·) ++ [t.L] ++
+    if b64 then [t.chars, t.chars + 1] else []
+
 /-- The words the prover fills besides the public ones, in the order it gives them. -/
 def inputs (z : Size) : List Nat :=
   let o := (built z).1
-  (List.range (16 * z.K)).map (o.msg + ·) ++ (List.range 4).map (o.busSalt + ·) ++ (List.range 12).map (o.macs + ·) ++
-    o.items.flatMap fun i => (List.range (16 * z.Ki)).map (i.msg + ·) ++ [i.place, i.place + 1]
+  (List.range 4).map (o.busSalt + ·) ++ (List.range 12).map (o.macs + ·) ++ o.doc.inputs z.b64 z.doc ++
+    o.items.flatMap fun i => i.text.inputs z.b64 z.item ++ [i.place, i.place + 1] ++ if z.b64 then [] else [i.head]
 
 def calls (z : Size) : List ArxCall :=
   [.arx 32 Dsig.Curves.Sha256Arx.prog (group ((built z).2.2.filterMap Con.sha?))]
@@ -112,8 +118,9 @@ def srcBase (X : Src) : Nat := (X 0).getD 0
 def mapText (z : Size) : String :=
   let o := (built z).1
   let line := fun (n : String) (v : List Nat) => n ++ " " ++ String.intercalate " " (v.map toString) ++ "\n"
-  line "size" [if z.b64 then 1 else 0, z.K, z.Q, z.Ki, z.Qi] ++ line "words" [(built z).2.1] ++
-    line "regions" (lens z) ++ line "e" [o.e] ++ line "x" [srcBase o.x] ++ line "y" [srcBase o.y] ++
+  let sh := fun h : Shape => [h.K, h.Q, h.r, h.V, h.gb]
+  line "size" ([if z.b64 then 1 else 0] ++ sh z.doc ++ sh z.item) ++ line "words" [(built z).2.1] ++
+    line "regions" (lens z) ++ line "e" [o.doc.e] ++ line "x" [srcBase o.x] ++ line "y" [srcBase o.y] ++
     line "macs" [o.macs] ++ line "inputs" [(inputs z).length]
 
 def emit1 (dir name : String) (z : Size) : IO Unit := do
@@ -125,7 +132,7 @@ def emit1 (dir name : String) (z : Size) : IO Unit := do
   IO.FS.writeBinFile s!"{dir}/{name}.slcl" (Dsig.Compiler.SlabCall.encode c)
   IO.FS.writeBinFile s!"{dir}/{name}.slrn" (encodeRun c ins.zipIdx ds)
   IO.FS.writeFile s!"{dir}/{name}.map" (mapText z)
-  IO.println s!"{name}: {c.base.numWords} words, {c.base.andRows.length} rows, {c.base.shoutReads.length} reads, {((built z).2.2.filterMap Con.sha?).length} compressions"
+  IO.println s!"{name}: {pubCount z} public words, {c.base.numWords} words, {c.base.andRows.length} rows, {c.base.shoutReads.length} reads, {((built z).2.2.filterMap Con.sha?).length} compressions"
 
 #assert_std_axioms circuit_sound
 

@@ -32,7 +32,7 @@ use dsig_slab::blinded_port::{digest50_pub_words, turboshake12_commit_trace};
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 use dsig_solana_wire::ledger_run::Crossing;
 
-use super::credentials::{Admission, CredentialPolicy, ScopedActionBook, Standing, claim, scope_id};
+use super::credentials::{Admission, ScopedActionBook, Standing, Venue, claim, scope_id};
 use super::routed_nullifiers::{Block, RoutedArchive, closing, cover};
 use super::shielded_amm::{LADDER, Opening, Routed, View};
 use super::shielded_note::{Hash, Owned, Spending, exit_binding, exit_notes, note_asset, scope};
@@ -78,7 +78,7 @@ pub struct CellKey {
     pub epsilon: u32,
     /// The highest price a unit may have.
     pub cap: i16,
-    pub policy: CredentialPolicy,
+    pub policy: Venue,
     /// The issuer's era.
     pub era: u64,
     /// Where what is not spent goes.
@@ -106,7 +106,7 @@ impl CellKey {
     }
 
     pub fn sound(&self) -> bool {
-        self.cap > 0 && self.budget() > 0 && self.freezes < self.deadline && self.epoch_slots != 0 && self.policy.association.is_none()
+        self.cap > 0 && self.budget() > 0 && self.freezes < self.deadline && self.epoch_slots != 0 && self.policy.policy.association.is_none()
     }
 
     /// What the asker pays in (Lean `Cell.budget`).
@@ -131,7 +131,7 @@ pub fn epoch_of(scope: &Hash) -> [u64; 2] {
 
 /// The scope in which a credential enrols once.
 pub fn enrol_scope(key: &CellKey, scope: &Hash) -> Hash {
-    scope_id(&key.policy.venue, b"dispatch", epoch_of(scope)[0])
+    scope_id(&key.policy.policy.venue, b"dispatch", epoch_of(scope)[0])
 }
 
 /// What an enrolment's presentation is for: this cell, this plant.
@@ -328,7 +328,7 @@ impl Move {
                     let standing = Standing { heartbeats: std::slice::from_ref(word), wheel: None, era: key.era, slot, sets: None };
                     claim(&key.policy, &standing, &mut s.book, b"dispatch", window, &enrol_subject(scope, plant), admission).map_err(|e| e.to_string())?;
                 } else {
-                    s.book.act(&enrol_scope(key, scope), &admission.presentation.statement.scope_tag).map_err(|e| e.to_string())?;
+                    s.book.act(&enrol_scope(key, scope), &admission.presentation.outputs().0).map_err(|e| e.to_string())?;
                 }
                 s.plants.push(*plant);
                 0

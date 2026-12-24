@@ -30,7 +30,7 @@ use dsig_field::keccak::digest50_framed;
 use hyper::{Method, StatusCode};
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
 use panzk_zkvm::solana_squared::credentials::{
-    Admission, CredentialPolicy, Issuer, Refused, ScopedActionBook, Sets, Standing, admit_spend, claim, door_scope, scope_id,
+    Admission, CredentialPolicy, Issuer, Refused, ScopedActionBook, Sets, Standing, Venue, admit_spend, claim, door_scope, scope_id,
 };
 use panzk_zkvm::solana_squared::shielded_amm::{Frontier, Spend};
 use panzk_zkvm::solana_squared::shielded_note;
@@ -189,7 +189,7 @@ struct Person {
 
 /// The door before the shielded pool.
 struct Gate {
-    policy: CredentialPolicy,
+    venue: Venue,
     /// The shielded account's.
     scope: Hash,
     clean: CleanAssociationTree,
@@ -205,10 +205,10 @@ struct Gate {
 }
 
 impl Gate {
-    fn new(policy: CredentialPolicy, scope: Hash) -> Result<Self, String> {
+    fn new(venue: Venue, scope: Hash) -> Result<Self, String> {
         let (clean, bad) = (CleanAssociationTree::new(SETS_DEPTH).map_err(why)?, BadDepositGapTree::new(SETS_DEPTH).map_err(why)?);
         let roots = [clean.root()].into();
-        Ok(Gate { policy, scope, clean, bad, clean_list: vec![], bad_list: vec![], roots, apart: HashMap::new(), tree: Frontier::default(), read: 0 })
+        Ok(Gate { venue, scope, clean, bad, clean_list: vec![], bad_list: vec![], roots, apart: HashMap::new(), tree: Frontier::default(), read: 0 })
     }
 
     fn take(&mut self, cm: Hash) -> Result<(), String> {
@@ -279,8 +279,8 @@ pub struct Service {
     people: Vec<Person>,
     attestation: IssuerRootAttestation,
     heartbeats: Vec<IssuerEraHeartbeat>,
-    faucet: CredentialPolicy,
-    polls: CredentialPolicy,
+    faucet: Venue,
+    polls: Venue,
     poll: PollConfig,
     votes: Vec<u64>,
     book: ScopedActionBook,
@@ -305,7 +305,7 @@ impl Service {
         let mut issuer = Issuer::new(load_secret_32(&c.issuer_key_file)?, SCHEMA, before)?;
         let PqVerifierKey::MlDsa44 { public_key: key } = issuer.key() else { return Err("an issuer signs with ML-DSA-44".into()) };
         let inst: Vec<u8> = of.inst.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let policy = |name: &[u8], must_show, shown, association| CredentialPolicy {
+        let venue = |name: &[u8], must_show, shown, association| Venue::from(CredentialPolicy {
             venue: subject(b"solana-squared.credential-venue/v1", &[&inst, name]),
             issuer: issuer.key(),
             schema_id: SCHEMA,
@@ -314,12 +314,12 @@ impl Service {
             range: (18, 150),
             association,
             profile: PROFILE,
-        };
+        });
         let person = [0, 0, 1, 0, 0, 0];
-        let (faucet, polls) = (policy(b"faucet", 0b100, person, None), policy(b"poll", 0b100, person, None));
+        let (faucet, polls) = (venue(b"faucet", 0b100, person, None), venue(b"poll", 0b100, person, None));
         let gate = if c.gated_pool {
             let notes = of.notes.ok_or("credentials.gated_pool: this network has no shielded pool")?;
-            Some(Gate::new(policy(b"pool", 0b110, [0, c.region, 1, 0, 0, 0], Some(SETS_DEPTH)), shielded_note::scope(&of.inst, &notes))?)
+            Some(Gate::new(venue(b"pool", 0b110, [0, c.region, 1, 0, 0, 0], Some(SETS_DEPTH)), shielded_note::scope(&of.inst, &notes))?)
         } else {
             None
         };
@@ -378,16 +378,16 @@ impl Service {
     }
 
     fn faucet_scope(&self, day: u64) -> Hash {
-        scope_id(&self.faucet.venue, b"faucet", day)
+        scope_id(&self.faucet.policy.venue, b"faucet", day)
     }
 
     fn poll_scope(&self) -> Hash {
-        scope_id(&self.polls.venue, b"poll", self.poll.id)
+        scope_id(&self.polls.policy.venue, b"poll", self.poll.id)
     }
 
     /// Where a credential can still act in this era.
     fn scopes(&self) -> Vec<Hash> {
-        let door = self.gate.as_ref().map(|g| door_scope(&g.policy, self.issuer.era()));
+        let door = self.gate.as_ref().map(|g| door_scope(&g.venue.policy, self.issuer.era()));
         [self.faucet_scope(self.issuer.era()), self.poll_scope()].into_iter().chain(door).collect()
     }
 
@@ -522,7 +522,7 @@ impl Service {
             // By which of the last roots it is, it says itself. The bad set is always the one of now.
             let by = a.innocence.as_ref().map(|i| i.association[0].0.clean_assoc_root).filter(|r| g.roots.contains(r));
             let sets = Sets { clean_root: by.unwrap_or_else(|| g.clean.root()), bad_gap_root: g.bad.root() };
-            return admit_spend(&g.policy, &self.standing(Some(sets)), &g.scope, &spend, &a).map(drop).map_err(|e| e.to_string());
+            return admit_spend(&g.venue, &self.standing(Some(sets)), &g.scope, &spend, &a).map(drop).map_err(|e| e.to_string());
         }
         if trades {
             return Err("This pool takes a trade only with a credential's admission.".into());
@@ -557,7 +557,7 @@ impl Service {
                 "signature": signature_hex(&h.signature),
             },
             "revoked_commit": revoked,
-            "venues": { "faucet": policy(&self.faucet), "poll": policy(&self.polls), "pool": self.gate.as_ref().map(|g| policy(&g.policy)) },
+            "venues": { "faucet": policy(&self.faucet.policy), "poll": policy(&self.polls.policy), "pool": self.gate.as_ref().map(|g| policy(&g.venue.policy)) },
             "faucet": { "window": dec(era), "lamports": null, "acted": self.book.count(&self.faucet_scope(era)) },
             "poll": {
                 "id": dec(self.poll.id), "question": self.poll.question, "options": self.poll.options, "tally": self.votes,
@@ -702,7 +702,7 @@ impl Desk {
         let faucet = self.faucet.as_ref().filter(|_| r.kind == "faucet").ok_or("nothing is paid for such a claim here")?;
         let (a, window) = (admission(&r.admission)?, r.window.0);
         // Whoever was paid is told so before the faucet is asked.
-        self.with(move |s| if s.book.has(&s.faucet_scope(window), &a.presentation.statement.scope_tag) { Err(Refused::AlreadyActed.to_string()) } else { Ok(()) }).await?;
+        self.with(move |s| if s.book.has(&s.faucet_scope(window), &a.presentation.outputs().0) { Err(Refused::AlreadyActed.to_string()) } else { Ok(()) }).await?;
         let sent = self.http.post(format!("{faucet}/credentials/claim")).timeout(PAYS).header("content-type", "application/json").body(body).send().await;
         let told = sent.map_err(|_| "the faucet does not answer")?.bytes().await.map_err(|_| "the faucet's answer broke off")?;
         let mut told: Value = serde_json::from_slice(&told).map_err(|_| "the faucet's answer is none")?;

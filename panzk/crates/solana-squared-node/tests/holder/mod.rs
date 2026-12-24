@@ -2,7 +2,7 @@
 //! What the holder of a credential makes of the JSON under `/credentials`, and of nothing else.
 
 use dsig_binfield::BinZkProfile;
-use panzk_zkvm::solana_squared::credentials::{Admission, Credential, CredentialPolicy, present, scope_id};
+use panzk_zkvm::solana_squared::credentials::{Admission, Credential, CredentialPolicy, Presentation, present, scope_id};
 use panzk_zkvm::tab::{PqSignature, PqVerifierKey};
 use panzk_zkvm::uniform_blind_vc::{IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH};
 use serde_json::Value;
@@ -60,5 +60,5 @@ pub fn credential(told: &Value, tree: &Value, slot: u64, attrs: [u64; 6], blind:
 /// An admission to one act: `kind` in `window`, for `subject`.
 pub fn act(p: &CredentialPolicy, c: &Credential, kind: &[u8], window: u64, subject: &[u8; 32], seed: u8) -> Result<Admission, String> {
     let presentation = present(p, c, &scope_id(&p.venue, kind, window), subject, None, [seed; 32])?;
-    Ok(Admission { presentation, innocence: None })
+    Ok(Admission { presentation: Presentation::UniformBlind(presentation), innocence: None })
 }

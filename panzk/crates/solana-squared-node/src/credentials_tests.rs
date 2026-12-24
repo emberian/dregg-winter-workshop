@@ -47,7 +47,7 @@ fn a_credential_is_paid_once_a_day_and_votes_once_also_after_a_restart() {
     assert!(s.enroll(CHILD.0, ALICE.1).unwrap_err().contains("blinding factor"));
     let (alice, child, bob) = (held(&s, 0, ALICE), held(&s, 1, CHILD), held(&s, 2, BOB));
     let told = s.describe();
-    assert_eq!((policy(&told, "faucet"), policy(&told, "poll")), (s.faucet.clone(), s.polls.clone()));
+    assert_eq!((policy(&told, "faucet"), policy(&told, "poll")), (s.faucet.policy.clone(), s.polls.policy.clone()));
     assert_eq!((&told["enrolled"], &told["venues"]["pool"], &told["revoked_commit"]), (&json!(3), &Value::Null, &Value::Null));
 
     // The faucet asks, and nothing is written down until it has paid.
@@ -193,7 +193,7 @@ fn a_gated_pool_takes_a_trade_only_of_a_note_that_is_shown_innocent() {
     println!("in hex: the spend {} bytes, its admission {}", 2 * spend.len(), 2 * a.len());
 
     assert_eq!(s.admit(&swap(&spend), None), Err("This pool takes a trade only with a credential's admission.".into()));
-    assert!(s.admit(&swap(&spend), Some(b"SQAD1")).unwrap_err().contains("not an admission"));
+    assert!(s.admit(&swap(&spend), Some(b"SQAD2")).unwrap_err().contains("not an admission"));
     s.admit(&swap(&spend), Some(&a)).unwrap();
     // Of another region: she has no proof that says otherwise, and another policy's is refused.
     assert!(shown(&bob, &told, 2).is_ok_and(|b| s.admit(&swap(&spend), Some(&b.to_bytes().unwrap())) == Err(Refused::Attribute(1).to_string())));

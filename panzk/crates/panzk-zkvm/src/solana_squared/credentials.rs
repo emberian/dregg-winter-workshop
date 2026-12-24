@@ -3,12 +3,17 @@
 //!
 //! A venue of a ledger (a pool of shielded cash, a batch auction, a faucet, a poll, an agent's quota) names a [`CredentialPolicy`]:
 //! an issuer and a schema, the attributes that must be shown with what they must be, bounds on the first attribute, and whether the
-//! note that is spent must be innocent by the venue's association sets. Whoever comes hands in an [`Admission`], and [`admit`] is what
-//! a receiver checks of it (Lean `Admits`, `admitted_holds_credential`):
+//! note that is spent must be innocent by the venue's association sets. A [`Venue`] is that with the kinds of credential it takes. Whoever comes hands in
+//! an [`Admission`], and [`admit`] is what a receiver checks of it (Lean `Door.Admits`, `door_sound`):
 //!
-//! * a [`UniformBlindVcPresentation`], a hiding proof of Lean `uniformBlindVcCircuit 5 5 2`: a credential of the issuer's tree of
+//! * a [`Presentation`] of one of the kinds. All of them come to one [`Admitted`]: a tag that is one a credential a scope, and a port that commits to the
+//!   credential's attributes.
+//! * of the venue's own issuer, a [`UniformBlindVcPresentation`], a hiding proof of Lean `uniformBlindVcCircuit 5 5 2`: a credential of the issuer's tree of
 //!   this era, with the attributes the policy asks for, and its tag for the venue's scope, which the issuer has not revoked. Of an
 //!   attribute that the policy does not ask to see the statement has a zero (Lean `hidden_attributes_not_in_statement`);
+//! * of an issuer that does nothing new, a `standard_vc` presentation of an SD-JWT or an mDL: a document of the policy's form that the issuer signed, whose
+//!   own key signed for this venue, scope and subject, with the claims asked for and good in the venue's era ([`StandardPolicy`], Lean
+//!   `admitted_holds_standard`). No length of anything that is hidden is in the statement (Lean `lengths_hidden`);
 //! * with association ([`Innocence`]), for a spend of a shielded note: a JoinSplit proof of the spend's own nullifiers, whose memo
 //!   is the presentation's `DRGLINK/BUS/v1` port, and an association proof of each of its links. The note that is spent is then in
 //!   the clean set and outside the bad one, and its owner named the credential (Lean `gated_trade_sound`). Nobody learns which note.
@@ -35,10 +40,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::shielded_spend::Spend;
 use super::{Digest, shielded_note, shielded_spend};
 use crate::bushel_host::digest50;
+use crate::standard_vc::{self, Claim, Format, ITEMS, Num, Profile, Request};
 use crate::tab::{PqVerifierKey, TabSigner};
 use crate::uniform_blind_vc::{
     DEFAULT_EMERGENCY_REVOCATION_DEPTH, EmergencyRevocationTicket, EmergencyRevocationWheel, EraLeaseVerificationPolicy, IssuerEraHeartbeat,
-    IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, UniformBlindVcCircuit, UniformBlindVcError, issuer_pk_digest, vc_attr_leaf,
+    IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcPresentation, issuer_pk_digest, vc_attr_leaf,
     vc_scope_nullifier,
 };
 use shielded_note::Hash;
@@ -168,21 +174,127 @@ pub struct Admitted {
     pub port: Hash,
 }
 
-/// What a receiver checks of `a`, handed in at a venue under `policy` for `subject` in `scope` (Lean `Admits`). `spent` is the spend it
+/// What a venue asks of whoever comes with a credential of a standard format (Lean `StandardPolicy`): an issuer that does nothing new, whose key and
+/// whose documents' form are the profile. *Enrolled* are the credentials it has signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandardPolicy {
+    pub profile: Profile,
+    /// The claims to open. The salt of the first makes the credential's tags, so a venue opens the same first claim always.
+    pub claims: [Claim; ITEMS],
+    /// The cell of the first claim's form with the issuer's salt.
+    pub salt: String,
+    /// The cells of the document with its last and its first moment. The credential has to be good in some moment of the venue's era.
+    pub until: String,
+    pub from: Option<String>,
+    /// Tags that the issuer or the venue has revoked, in their scopes. The issuer can compute a credential's.
+    pub revoked: BTreeSet<Hash>,
+}
+
+const DAY: u64 = 86_400;
+
+/// The day `days` after 1970-01-01, as the number `YYYYMMDD`.
+fn date(days: u64) -> u64 {
+    // Howard Hinnant's `civil_from_days`.
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    (yoe + era * 400 + u64::from(m <= 2)) * 10_000 + m * 100 + d
+}
+
+impl StandardPolicy {
+    /// What a presentation at `venue` in `scope` for `subject` is asked, in the era `era`, which is a day since 1970. Whoever comes that day is asked
+    /// the same.
+    pub fn request(&self, venue: &Venue, scope: &Hash, subject: &Hash, era: u64) -> Option<Request> {
+        let doc = &self.profile.doc;
+        let nums = |cell: &str, last: bool| match self.profile.format {
+            Format::SdJwt if last => Num::numeral(doc, cell, era * DAY, 9_999_999_999),
+            Format::SdJwt => Num::numeral(doc, cell, 0, era * DAY + DAY - 1),
+            Format::Mdl if last => Num::date(doc, cell, date(era) * 1_000_000, 9999_12_31_23_59_59),
+            Format::Mdl => Num::date(doc, cell, 0, date(era) * 1_000_000 + 23_59_59),
+        };
+        Some(Request {
+            claims: self.claims.clone(),
+            nums: [nums(&self.until, true)?, self.from.as_ref().map_or(Some(Num::none()), |c| nums(c, false))?, Num::none()],
+            salt: self.salt.clone(),
+            issuer_epoch: 0,
+            scope: *scope,
+            leaf_holder: venue.policy.venue,
+            eff_budget: u64::MAX,
+            eff_ops: u64::MAX,
+            bus_schema: PORT_SCHEMA,
+            context: [&b"solana-squared.credential/standard/v1"[..], &venue.digest(), scope, subject].concat(),
+        })
+    }
+
+    fn digest(&self) -> Digest {
+        let claims: Vec<u8> = self.claims.iter().flat_map(|c| [&self.profile.schema_id(&c.form).to_le_bytes()[..], &c.num.to_bytes()].concat()).collect();
+        let cells: Vec<u8> = [&self.salt, &self.until, self.from.as_ref().unwrap_or(&String::new())].iter().flat_map(|n| [n.as_bytes(), &[0]].concat()).collect();
+        digest50(b"solana-squared.standard-policy/v1", &[&claims, &cells])
+    }
+}
+
+/// A venue's door (Lean `Door`): what it asks, and of which kinds of credential. The policy's name, association sets and proof profile are those of
+/// every kind; the rest of it is asked of a credential of its own issuer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Venue {
+    pub policy: CredentialPolicy,
+    /// Whether it takes credentials of the policy's issuer.
+    pub uniform_blind: bool,
+    pub sd_jwt: Option<StandardPolicy>,
+    pub mdl: Option<StandardPolicy>,
+}
+
+impl From<CredentialPolicy> for Venue {
+    /// A venue that takes its own issuer's credentials alone.
+    fn from(policy: CredentialPolicy) -> Self {
+        Venue { policy, uniform_blind: true, sd_jwt: None, mdl: None }
+    }
+}
+
+impl Venue {
+    pub fn digest(&self) -> Digest {
+        let one = |p: &Option<StandardPolicy>| p.as_ref().map_or(Vec::new(), |p| p.digest().to_vec());
+        digest50(b"solana-squared.venue/v1", &[&self.policy.digest(), &[self.uniform_blind as u8], &one(&self.sd_jwt), &one(&self.mdl)])
+    }
+
+    /// What a holder of an SD-JWT or an mDL hands in, once the presentation is proved.
+    pub fn standard(format: Format, p: &standard_vc::Presentation) -> Presentation {
+        let shown = StandardShown { scope_tag: p.scope_tag, bus_port_commit: p.bus_port_commit, proof: p.to_bytes() };
+        match format {
+            Format::SdJwt => Presentation::StandardSdJwt(shown),
+            Format::Mdl => Presentation::StandardMdl(shown),
+        }
+    }
+}
+
+/// What a receiver checks of `a`, handed in at a venue for `subject` in `scope` (Lean `Door.Admits`, `door_sound`). `spent` is the spend it
 /// comes with, if the venue's spends are gated.
-pub fn admit(policy: &CredentialPolicy, s: &Standing<'_>, scope: &Hash, subject: &Hash, a: &Admission, spent: Option<Spent<'_>>) -> Result<Admitted, Refused> {
-    let admitted = shown(policy, s, scope, subject, a)?;
-    if let Some(depth) = policy.association {
+pub fn admit(venue: &Venue, s: &Standing<'_>, scope: &Hash, subject: &Hash, a: &Admission, spent: Option<Spent<'_>>) -> Result<Admitted, Refused> {
+    let admitted = shown(venue, s, scope, subject, a)?;
+    if let Some(depth) = venue.policy.association {
         let no = Refused::Innocence;
         let (sets, spent, i) = (s.sets.ok_or(no("the venue has no association sets"))?, spent.ok_or(no("no spend"))?, a.innocence.as_ref().ok_or(no("none was handed in"))?);
-        i.check(depth, &sets, &spent, &admitted.port, policy.profile)?;
+        i.check(depth, &sets, &spent, &admitted.port, venue.policy.profile)?;
     }
     Ok(admitted)
 }
 
 /// The presentation's part of [`admit`]: the credential, and nothing of a note.
-fn shown(policy: &CredentialPolicy, s: &Standing<'_>, scope: &Hash, subject: &Hash, a: &Admission) -> Result<Admitted, Refused> {
-    let st = &a.presentation.statement;
+fn shown(venue: &Venue, s: &Standing<'_>, scope: &Hash, subject: &Hash, a: &Admission) -> Result<Admitted, Refused> {
+    match &a.presentation {
+        Presentation::UniformBlind(p) if venue.uniform_blind => shown_uniform_blind(&venue.policy, s, scope, subject, p),
+        Presentation::StandardSdJwt(p) => shown_standard(venue, Format::SdJwt, s, scope, subject, p),
+        Presentation::StandardMdl(p) => shown_standard(venue, Format::Mdl, s, scope, subject, p),
+        Presentation::UniformBlind(_) => Err(Refused::Kind),
+    }
+}
+
+/// A credential of the policy's own issuer (Lean `Admits`, `admitted_holds_credential`).
+fn shown_uniform_blind(policy: &CredentialPolicy, s: &Standing<'_>, scope: &Hash, subject: &Hash, p: &UniformBlindVcPresentation) -> Result<Admitted, Refused> {
+    let st = &p.statement;
     let heartbeat = s.heartbeats.iter().rev().find(|h| h.era == s.era && h.cred_root == st.cred_root).ok_or(Refused::Stale)?;
     if st.scope != *scope || st.scope_tag == [0; 32] {
         return Err(Refused::Scope);
@@ -211,11 +323,29 @@ fn shown(policy: &CredentialPolicy, s: &Standing<'_>, scope: &Hash, subject: &Ha
         context: &bound,
         expected_profile: policy.profile,
     };
-    circuit.verify_with_era_lease(&a.presentation, &lease).map_err(|e| match e {
+    circuit.verify_with_era_lease(p, &lease).map_err(|e| match e {
         UniformBlindVcError::EmergencyRevoked { .. } => Refused::Revoked,
         e => Refused::Credential(format!("{e:?}")),
     })?;
     Ok(Admitted { tag: st.scope_tag, port: st.bus_port_commit })
+}
+
+/// A credential of a standard format (Lean `AdmitsStandard`, `admitted_holds_standard`): the statement is made here, of the venue's own request, and all of
+/// the presentation is checked, the circuit, both signatures and the links between them.
+fn shown_standard(venue: &Venue, format: Format, s: &Standing<'_>, scope: &Hash, subject: &Hash, p: &StandardShown) -> Result<Admitted, Refused> {
+    let policy = match format {
+        Format::SdJwt => &venue.sd_jwt,
+        Format::Mdl => &venue.mdl,
+    };
+    let policy = policy.as_ref().filter(|p| p.profile.format == format).ok_or(Refused::Kind)?;
+    if policy.revoked.contains(&p.scope_tag) {
+        return Err(Refused::Revoked);
+    }
+    let bad = |e: String| Refused::Credential(e);
+    let request = policy.request(venue, scope, subject, s.era).ok_or_else(|| bad("the venue's policy names a cell that its form does not have".into()))?;
+    let presentation = standard_vc::Presentation::from_bytes(&p.proof, p.scope_tag, p.bus_port_commit).map_err(|e| bad(e.to_string()))?;
+    let out = standard_vc::verify(&policy.profile, &request, venue.policy.profile, &presentation).map_err(|e| bad(format!("{e:?}")))?;
+    Ok(Admitted { tag: out.scope_tag, port: out.bus_port_commit })
 }
 
 // --- One act a credential a scope ---
@@ -275,20 +405,20 @@ impl ScopedActionBook {
 /// An act that a credential does once in the window `window` of `kind` at the venue: a faucet's payment, a vote, a call of an agent.
 /// `subject` is what is done and for whom, and the proof is bound to it. The book has the tag afterwards.
 pub fn claim(
-    policy: &CredentialPolicy, s: &Standing<'_>, book: &mut ScopedActionBook, kind: &[u8], window: u64, subject: &Hash, a: &Admission,
+    venue: &Venue, s: &Standing<'_>, book: &mut ScopedActionBook, kind: &[u8], window: u64, subject: &Hash, a: &Admission,
 ) -> Result<Admitted, Refused> {
-    let scope = scope_id(&policy.venue, kind, window);
+    let scope = scope_id(&venue.policy.venue, kind, window);
     // Before the proof is checked: whoever sends one that acted is told so, and costs a lookup.
-    if book.has(&scope, &a.presentation.statement.scope_tag) {
+    if book.has(&scope, &a.presentation.outputs().0) {
         return Err(Refused::AlreadyActed);
     }
-    let admitted = shown(policy, s, &scope, subject, a)?;
+    let admitted = shown(venue, s, &scope, subject, a)?;
     book.act(&scope, &admitted.tag)?;
     Ok(admitted)
 }
 
 /// Admit a spend of a shielded note at a gated venue: an intent of a swap, or any other spend the venue takes. The subject is the
 /// spend's first nullifier.
-pub fn admit_spend(policy: &CredentialPolicy, s: &Standing<'_>, scope: &Hash, spend: &Spend, a: &Admission) -> Result<Admitted, Refused> {
-    admit(policy, s, &door_scope(policy, s.era), &spend.nullifiers[0], a, Some(Spent { scope, spend }))
+pub fn admit_spend(venue: &Venue, s: &Standing<'_>, scope: &Hash, spend: &Spend, a: &Admission) -> Result<Admitted, Refused> {
+    admit(venue, s, &door_scope(&venue.policy, s.era), &spend.nullifiers[0], a, Some(Spent { scope, spend }))
 }

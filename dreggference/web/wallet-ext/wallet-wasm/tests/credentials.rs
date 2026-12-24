@@ -155,7 +155,7 @@ fn a_venue_gets_what_it_asks_of_a_credential_and_the_review_says_so() {
 
     let (bytes, told) = proved(&request, 1);
     let a = Admission::from_bytes(&bytes).unwrap();
-    let st = a.presentation.statement;
+    let st = a.presentation.uniform_blind().expect("of the venue's own issuer").statement;
     let scope = scope_id(&VENUE, b"faucet", 20_446);
     assert_eq!((h32(&told["scope"]), h32(&told["subject"])), (scope, claim_subject(b"faucet", 20_446, &to)));
     assert_eq!((st.scope, st.scope_tag), (scope, h32(&told["tag"])));
@@ -264,12 +264,13 @@ fn a_gated_swap_is_proved_with_its_admission_and_of_a_note_the_venue_takes() {
     let out = parts(&out);
     let (spend, a) = (Spend::from_bytes(&out[0]).unwrap(), Admission::from_bytes(&out[1]).unwrap());
     assert_eq!((spend.nullifiers[0], spend.anchor), (h32(&told["nullifier"]), h32(&told["root"])));
-    let (st, i) = (a.presentation.statement, a.innocence.as_ref().expect("the venue asks for it"));
+    let p = a.presentation.uniform_blind().expect("of the venue's own issuer");
+    let (st, i) = (p.statement, a.innocence.as_ref().expect("the venue asks for it"));
     assert_eq!((i.ownership.nf0, i.ownership.nf1), (spend.nullifiers[0], spend.nullifiers[1]));
     assert_eq!((st.scope, st.disclosed_attrs), (scope_id(&VENUE, b"door", ERA), [0, 756, 1, 0, 0, 0]));
     let (clean, bad) = trees(&sets).unwrap();
     let roots = solana2_prover::credentials::Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
-    let check = |roots: &_, memo: &_| i.check_held(6, roots, &i.ownership.pool_scope, &spend.anchor, memo, a.presentation.profile);
+    let check = |roots: &_, memo: &_| i.check_held(6, roots, &i.ownership.pool_scope, &spend.anchor, memo, p.profile);
     assert_eq!(check(&roots, &st.bus_port_commit), Ok(spend.nullifiers[0]));
     assert!(check(&roots, &[9; 32]).is_err(), "it names this credential");
     assert!(check(&solana2_prover::credentials::Sets { bad_gap_root: [9; 32], ..roots }, &st.bus_port_commit).is_err());

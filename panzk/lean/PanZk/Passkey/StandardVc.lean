@@ -1,4 +1,4 @@
-import PanZk.Passkey.VcDecode
+import PanZk.Passkey.VcPad
 
 /-!
 # A circuit for credentials whose issuer does nothing new: SD-JWT and ISO 18013-5 mDL
@@ -8,21 +8,22 @@ without showing it. The circuit is the same for both formats; `Size.b64` says wh
 text is base64url of JSON (an SD-JWT, RFC 9901) or the CBOR itself (an mDL's mobile security
 object).
 
-**The issuer's template.** One issuer writes all its credentials of one type the same way: the same
+**The issuer's form.** One issuer writes all its credentials of one type the same way: the same
 members in the same order, with the holder's values at the same places. The verifier knows that
-text with its holes (the *template*) and gives it to the circuit as public words: for each byte, a
-literal or "free", and which free bytes are inside a JSON string. The circuit checks that the signed text
-agrees with the template at its literal bytes and is plain where marked (`Fits`). What such a text means as
-JSON or CBOR is not stated in Lean here: `PanZk.WitnessedCall.parse_render` says it for JSON templates
-whose holes are string values, and this module does not yet connect `Fits` to it. The public words show
-the lengths of the holes. A template is data: one circuit serves every issuer.
+text with a cell for each value (`Form`), and gives it to the circuit as public words. A cell has a width. A value
+of a fixed length fills its cell; a value of any other length sits at the right end of a cell that is wide
+enough, behind a filler of `0` characters. So everything has a public place in this *padded* text, and the public words are
+a function of the form: they say how wide the cells are and nothing of how long the values in them are. The
+trace holds the lengths of the fillers, takes the fillers out, and checks that what is left is what the issuer
+signed (`readText`). The lengths of the signed text, of its blocks and of its padding are words of the trace.
 
 **What a satisfying trace establishes** (`core_sound`):
 * the SHA-256 digest `e` of the signed message, whose first blocks (a JWT's header, the same for all of an
   issuer's credentials) are hashed outside and enter as a public midstate;
-* the signed text is base64url of a document that fits the template;
+* the signed text is base64url of a document that is the form with its cells filled, where a string's cell
+  holds bytes that cannot end the string;
 * for each opened claim, a disclosure (an SD-JWT's `[salt, name, value]`, an mDL's
-  `IssuerSignedItem`) that fits its own template and whose SHA-256 digest is written in the
+  `IssuerSignedItem`) that fills its own form and whose SHA-256 digest is written in the
   document at one of the public digest places; which place is not public;
 * numbers read from the document (issue and expiry times) and from the opened claims (an integer, or
   a date `YYYY-MM-DD` read as `YYYYMMDD`) lie in public ranges;
@@ -33,9 +34,17 @@ the lengths of the holes. A template is data: one circuit serves every issuer.
   salt, and of the holder's key: the holder cannot choose them, so one credential has one pseudonym
   per scope.
 
+What such a document says as JSON or CBOR is `PanZk.Passkey.StandardVcMeaning`.
+
 The two ECDSA verifications (the issuer's on `e`, the holder's on a public digest) are not part of this
 circuit: they are `dsig-sidecar` copies tied to this trace by the MAC link
 (`PanZk.Passkey.StandardVcPresentation.presentation_sound`).
+
+**An mDL's lengths.** CBOR writes the length of a value before it. The security object has no value of the
+person: it is digests, a key and dates, each of a length the standard fixes, so its length is that of its form
+and is public, in the head of the signed structure. A signed item has two lengths that depend on its value, that of a
+text in the text's head and that of the item in the byte string around it. Both are cells here, and the
+circuit checks them against the lengths it holds.
 -/
 
 namespace PanZk.Passkey.StandardVc
@@ -52,39 +61,120 @@ open PanZk.Pool.CoReceiptFill (busPortLinkTag turboShake1Block32_eq_hash32Lo)
 
 set_option autoImplicit false
 
-/-! ## Sizes and the public statement -/
+/-! ## Sizes -/
+
+/-- The capacity for one text. -/
+structure Shape where
+  /-- SHA-256 blocks of its message after the public midstate. -/
+  K : Nat
+  /-- Groups of twelve bytes. -/
+  Q : Nat
+  /-- Bits of the message's length. -/
+  r : Nat
+  /-- Values of a hidden length. -/
+  V : Nat
+  /-- Bits of a filler's length. -/
+  gb : Nat
+  deriving DecidableEq, Repr
 
 /-- The capacity of a circuit. -/
 structure Size where
   /-- The signed text and the disclosures are base64url. -/
   b64 : Bool
-  /-- SHA-256 blocks of the signed message after the public midstate. -/
-  K : Nat
-  /-- Groups of twelve document bytes. -/
-  Q : Nat
-  /-- SHA-256 blocks of a disclosure. -/
-  Ki : Nat
-  /-- Groups of twelve bytes of a decoded disclosure. -/
-  Qi : Nat
+  doc : Shape
+  item : Shape
   deriving DecidableEq, Repr
 
-/-- Words of the document. -/
-def Size.W (z : Size) : Nat := 3 * z.Q
-def Size.Wi (z : Size) : Nat := 3 * z.Qi
-/-- Words of the signed text. -/
-def Size.nc (z : Size) : Nat := if z.b64 then 4 * z.Q else 3 * z.Q
-def Size.nci (z : Size) : Nat := if z.b64 then 4 * z.Qi else 3 * z.Qi
+/-- Words of a document. -/
+def Shape.W (h : Shape) : Nat := 3 * h.Q
+/-- Words of a set of places in a document. -/
+def Shape.bw (h : Shape) : Nat := (h.W + 15) / 16
+/-- Words of the text a document is written as. -/
+def Shape.nc (h : Shape) (b64 : Bool) : Nat := if b64 then 4 * h.Q else 3 * h.Q
 
 /-- SD-JWT: up to 2,048 bytes of signed message after the header's whole blocks, a payload of up to
-1,476 bytes, disclosures of up to 183 characters. -/
-def sdJwtSize : Size := ⟨true, 32, 123, 3, 12⟩
-/-- mDL: a security object of up to 2,496 bytes and signed items of up to 183 bytes. -/
-def mdlSize : Size := ⟨false, 40, 208, 3, 16⟩
+1,476 bytes, disclosures of up to 183 characters; two values of hidden lengths in each. -/
+def sdJwtSize : Size := ⟨true, ⟨32, 123, 11, 2, 7⟩, ⟨3, 12, 8, 2, 7⟩⟩
+/-- mDL: a security object of up to 2,496 bytes and signed items of up to 183 bytes, one text of a hidden length in each item. -/
+def mdlSize : Size := ⟨false, ⟨40, 208, 12, 0, 0⟩, ⟨3, 16, 8, 1, 7⟩⟩
+
+/-! ## Forms -/
+
+/-- A part of a document as its issuer writes it. -/
+inductive Cell where
+  /-- A byte that is the same in every credential. -/
+  | lit (c : UInt8)
+  /-- The inside of a JSON string or a part of it, of `width` bytes, or of at most `width` when `any`. -/
+  | text (width : Nat) (any : Bool)
+  /-- The digits of a JSON number, likewise. -/
+  | digits (width : Nat) (any : Bool)
+  /-- `width` bytes of a CBOR item whose head is literal, or the length byte of the byte string around it. -/
+  | raw (width : Nat)
+  /-- A CBOR text with its head, of at most `width` bytes together. -/
+  | cborText (width : Nat)
+  deriving DecidableEq, Repr
+
+abbrev Form := List Cell
+
+def Cell.width : Cell → Nat
+  | .lit _ => 1 | .text n _ => n | .digits n _ => n | .raw n => n | .cborText n => n
+
+/-- The longest filler of a cell whose value has a hidden length. A text may be empty; a number and a CBOR head are not. -/
+def Cell.most : Cell → Option Nat
+  | .text n true => some n
+  | .digits n true => some (n - 1)
+  | .cborText n => some (n - 1)
+  | _ => none
+
+/-- What stands at one place of a padded text. -/
+inductive Pad where
+  | lit (c : UInt8)
+  | text
+  | digits
+  | raw
+  deriving DecidableEq, Repr
+
+def Cell.pads : Cell → List Pad
+  | .lit c => [.lit c]
+  | .text n _ => List.replicate n .text
+  | .digits n _ => List.replicate n .digits
+  | .raw n => List.replicate n .raw
+  | .cborText n => List.replicate n .raw
+
+def Form.pads (F : Form) : List Pad := F.flatMap Cell.pads
+def Form.len (F : Form) : Nat := F.pads.length
+
+/-- Where a value of a hidden length has its cell, and its longest filler. -/
+structure Gap where
+  start : Nat
+  most : Nat
+  deriving DecidableEq, Repr
+
+/-- The cells of values of hidden lengths, from the place `o` on. -/
+def Form.gapsFrom : Form → Nat → List Gap
+  | [], _ => []
+  | c :: r, o => match c.most with
+    | some m => ⟨o, m⟩ :: Form.gapsFrom r (o + c.width)
+    | none => Form.gapsFrom r (o + c.width)
+
+/-- The `v`th; past the last, an empty one at the end. -/
+def Form.gap (F : Form) (v : Nat) : Gap := (F.gapsFrom 0).getD v ⟨F.len, 0⟩
 
 /-- A byte template: `some v` is a literal, `none` a free byte. -/
 abbrev Lits := Nat → Option UInt8
 
-/-- A number read from twenty bytes at `off`: the digits `act` marks, in `[lo, hi]`. -/
+/-- The literal bytes of the padded text; zero past its end. -/
+def Form.lits (F : Form) : Lits := fun p => match F.pads[p]? with
+  | some (.lit c) => some c
+  | some _ => none
+  | none => some 0
+
+/-- The places inside strings. -/
+def Form.strs (F : Form) (p : Nat) : Bool := F.pads[p]? = some .text
+
+/-! ## The public statement -/
+
+/-- A number read from twenty bytes of a padded text at `off`: the digits `act` marks, in `[lo, hi]`. -/
 structure Num where
   off : Nat
   act : Nat → Bool
@@ -93,23 +183,17 @@ structure Num where
 
 /-- An opened claim. -/
 structure Item where
-  /-- Length of the hashed text. -/
-  len : Nat
-  lits : Lits
-  plain : Nat → Bool
+  form : Form
   num : Num
 
 structure Stmt where
   /-- The message words of the `a` blocks hashed outside. -/
   pre : Nat → UInt32
   a : Nat
-  /-- The message bytes after them: `start` literal bytes `head`, then `textLen` bytes of signed text. -/
-  start : Nat
-  head : Nat → UInt8
-  textLen : Nat
-  lits : Lits
-  plain : Nat → Bool
-  /-- Where the document holds digests. -/
+  /-- The message bytes between them and the signed text. -/
+  head : List UInt8
+  form : Form
+  /-- Where the padded document holds digests. -/
   slots : Nat → Nat
   xOff : Nat
   yOff : Nat
@@ -142,22 +226,6 @@ def slotBits : Nat := 6
 def offBits : Nat := 12
 def itemOffBits : Nat := 8
 
-def Stmt.msgLen (s : Stmt) : Nat := s.start + s.textLen
-
-/-- The blocks a message of `L` bytes takes. -/
-def blocksOf (L : Nat) : Nat := (L + 8) / 64 + 1
-
-/-- The literal bytes of the message: what comes before the signed text, and SHA-256's padding. -/
-def Stmt.msgLits (s : Stmt) : Lits := fun p =>
-  if p < s.start then some (s.head p)
-  else if p < s.msgLen then none
-  else if p < 64 * (blocksOf (64 * s.a + s.msgLen) - s.a) then
-    some (padByte (64 * s.a + s.msgLen) (blocksOf (64 * s.a + s.msgLen)) (64 * s.a + p))
-  else none
-
-def Item.msgLits (i : Item) : Lits := fun p =>
-  if p < i.len then none else if p < 64 * blocksOf i.len then some (padByte i.len (blocksOf i.len) p) else none
-
 /-! ## Public words -/
 
 /-- Four bytes as a word. -/
@@ -169,6 +237,14 @@ def packLits (l : Lits) (j : Nat) : BitVec 64 :=
   packBytes (fun p => (l p).getD 0) j ||| (packBytes (fun p => if (l p).isSome then 255 else 0) j) <<< 32
 
 def packMask (act : Nat → Bool) (j : Nat) : BitVec 64 := packBytes (fun p => if act p then 255 else 0) j
+
+/-- The number whose bits below `n` are `f`. -/
+def bitsNat (f : Nat → Bool) : Nat → Nat
+  | 0 => 0
+  | n + 1 => bitsNat f n + (f n).toNat * 2 ^ n
+
+/-- Sixty-four places of a set as a word. -/
+def packBits (f : Nat → Bool) (j : Nat) : BitVec 64 := BitVec.ofNat 64 (bitsNat (fun i => f (64 * j + i)) 64)
 
 /-- A block of public words. -/
 abbrev Region := Nat × (Nat → BitVec 64)
@@ -199,27 +275,35 @@ theorem regionWord_at : ∀ (rs : List Region) (k j : Nat) (r : Region), rs[k]? 
 def numWords (n : Num) (j : Nat) : BitVec 64 :=
   BitVec.ofNat 64 (if j = 0 then n.off else if j = 1 then n.lo else n.hi)
 
-def oneHot (J j : Nat) : BitVec 64 := if j = J then BitVec.allOnes 64 else 0#64
+/-- The words of a form, for a message whose text starts at `start` after `a` blocks. -/
+def sheetRegions (h : Shape) (F : Form) (start a : Nat) : List Region :=
+  [(h.W, packLits F.lits),
+   (h.bw, packBits F.strs),
+   (h.V, fun v => BitVec.ofNat 64 (F.gap v).most),
+   (h.V * h.bw, fun j => packBits (fun p => decide ((F.gap (j / h.bw)).start ≤ p)) (j % h.bw)),
+   (3, fun j => BitVec.ofNat 64 (if j = 0 then F.len else if j = 1 then start else 512 * a))]
+
+/-- Whether the first value of a hidden length is a CBOR text; its place and its width. -/
+def Form.cborCell (F : Form) : Option (Nat × Nat) :=
+  let rec go : Form → Nat → Option (Nat × Nat)
+    | [], _ => none
+    | .cborText n :: _, o => some (o, n)
+    | c :: r, o => go r (o + c.width)
+  go F 0
+
+def cborWords (F : Form) (j : Nat) : BitVec 64 := match F.cborCell with
+  | some (o, n) => if j = 0 then BitVec.allOnes 64 else BitVec.ofNat 64 (if j = 1 then o else n)
+  | none => 0#64
 
 def itemRegions (z : Size) (i : Item) : List Region :=
-  [(16 * z.Ki, packLits i.msgLits),
-   (z.Ki, oneHot (blocksOf i.len - 1)),
-   (z.nci, packMask fun p => decide (p < i.len)),
-   (z.Wi, packLits i.lits),
-   (z.Wi, packMask i.plain),
-   (3, numWords i.num),
-   (5, packMask i.num.act)]
+  sheetRegions z.item i.form 0 0 ++ [(3, numWords i.num), (5, packMask i.num.act), (3, cborWords i.form)]
 
 /-- The public words, in order. -/
 def Stmt.regions (z : Size) (s : Stmt) : List Region :=
-  [(16 * z.K, packLits s.msgLits),
-   (z.K, oneHot (blocksOf (64 * s.a + s.msgLen) - s.a - 1)),
-   (z.nc, packMask fun p => decide (p < s.textLen)),
-   (z.W, packLits s.lits),
-   (z.W, packMask s.plain),
-   (2 ^ slotBits, fun j => BitVec.ofNat 64 (s.slots j)),
+  [(16, packLits fun p => s.head[p]?)] ++ sheetRegions z.doc s.form s.head.length s.a ++
+  [(2 ^ slotBits, fun j => BitVec.ofNat 64 (s.slots j)),
    (8, fun j => BitVec.ofNat 64 (vget (iterW s.pre s.a shaH0) j).toNat),
-   (4, fun j => BitVec.ofNat 64 (if j = 0 then s.start else if j = 1 then s.xOff else if j = 2 then s.yOff else s.saltOff)),
+   (3, fun j => BitVec.ofNat 64 (if j = 0 then s.xOff else if j = 1 then s.yOff else s.saltOff)),
    (3, numWords (s.nums 0)), (5, packMask (s.nums 0).act),
    (3, numWords (s.nums 1)), (5, packMask (s.nums 1).act),
    (3, numWords (s.nums 2)), (5, packMask (s.nums 2).act)] ++
@@ -235,9 +319,9 @@ def Stmt.regions (z : Size) (s : Stmt) : List Region :=
 
 /-- The regions' lengths, which depend on the size alone. -/
 def lens (z : Size) : List Nat :=
-  let it := [16 * z.Ki, z.Ki, z.nci, z.Wi, z.Wi, 3, 5]
-  [16 * z.K, z.K, z.nc, z.W, z.W, 2 ^ slotBits, 8, 4, 3, 5, 3, 5, 3, 5] ++ it ++ it ++
-    [4, 2, 4, 4, 4, 3, 4, 8, 8, 8]
+  let sh := fun h : Shape => [h.W, h.bw, h.V, h.V * h.bw, 3]
+  let it := sh z.item ++ [3, 5, 3]
+  [16] ++ sh z.doc ++ [2 ^ slotBits, 8, 3, 3, 5, 3, 5, 3, 5] ++ it ++ it ++ [4, 2, 4, 4, 4, 3, 4, 8, 8, 8]
 
 theorem regions_lens (z : Size) (s : Stmt) : (s.regions z).map (·.1) = lens z := rfl
 
@@ -257,9 +341,20 @@ def credSecretTag : List UInt8 :=
   [0x44, 0x52, 0x47, 0x56, 0x43, 0x2F, 0x43, 0x53, 0x45, 0x43, 0x2F, 0x76, 0x31]
 
 /-- The table of digest places. -/
-def slotTable (z : Size) : ShoutTableDecl := ⟨slotBits, 1, .witnessSlice (R z 5)⟩
+def slotTable (z : Size) : ShoutTableDecl := ⟨slotBits, 1, .witnessSlice (R z 6)⟩
 
-def vcTables (z : Size) : Tables := tables ++ [slotTable z]
+/-- The head of a CBOR text of `m` bytes, head and text together: its bytes and their mask as a template word. No text has zero or
+twenty-five; those entries have bit 0 set. -/
+def headWord (m : Nat) : BitVec 64 :=
+  if m = 0 ∨ m = 25 then 1#64
+  else if m ≤ 24 then BitVec.ofNat 64 ((95 + m) * 2 ^ 24 + 0xFF000000 * 2 ^ 32)
+  else BitVec.ofNat 64 (0x78 * 2 ^ 24 + (m - 2) * 2 ^ 16 + 0xFFFF0000 * 2 ^ 32)
+
+/-- Entry 0 constrains nothing, for a claim without a CBOR text. -/
+def headTable : ShoutTableDecl :=
+  ⟨8, 1, .publicTable ((List.range 256).map fun m => [if m = 0 then 0#64 else headWord m])⟩
+
+def vcTables (z : Size) : Tables := tables ++ [slotTable z, headTable]
 
 /-- A mask with bytes `0 .. 42` of forty-four. -/
 def mask43 (j : Nat) : SlabLin := packMask (fun p => decide (p < 43)) j |> SlabLin.const
@@ -270,16 +365,102 @@ def field (z : Size) (J : Src) (o : Nat) : G Src :=
     let V ← window o 11 offBits J
     let C ← gate V mask43 65 11
     let D ← b64Dec C 11
-    emit [.row (SlabAndRow.eqLin (D.lin 8 .id) SlabLin.zero)]
+    -- the thirty-third byte; above its thirty-two bits a word of `b64Dec` holds what its shifts left there
+    emit [.row ⟨D.lin 8 .id, ones32, SlabLin.zero⟩]
     pure D
   else window o 8 offBits J
 
+/-- The words of `gate`. -/
+def gateW (X : Src) (A : Nat → SlabLin) (s : UInt8) (m : Nat) : G Nat :=
+  words m fun b j => [.row (muxRow (A j) (X.lin j .id) (SlabLin.const (rep s)) (SlabLin.word (b + j)))]
+
+/-- The fillers of the first `v` values of hidden lengths, whose lengths are the words from `g`: none longer than it may be, all
+of `0` characters. -/
+def fillers (h : Shape) (P : Src) (g most cuts : Nat) : Nat → G Unit
+  | 0 => pure ()
+  | v + 1 => do
+    fillers h P g most cuts v
+    liftM (assertLeW ⟨g + v⟩ ⟨most + v⟩)
+    let C := at' (cuts + v * h.bw) h.bw
+    let F ← up (g + v) h.bw h.gb C
+    emit ((List.range h.W).map fun j =>
+      .row ⟨(P.lin j .id).xor (SlabLin.const (rep 48)), (spread C 0 j).xor (spread F 0 j), SlabLin.zero⟩)
+
+/-- The padded text without the fillers of the first `v` values, the last one first. -/
+def dropAll (h : Shape) (g cuts : Nat) : Nat → Src → G Src
+  | 0, X => pure X
+  | v + 1, X => do
+    let Y ← drop (g + v) h.W h.gb (at' (cuts + v * h.bw) h.bw) X
+    dropAll h g cuts v Y
+
+/-- Word `a` and the first `v` words from `g`. -/
+def total (g a : Nat) : Nat → G Nat
+  | 0 => pure a
+  | v + 1 => do
+    let b ← total g a v
+    add b (g + v)
+
+/-- Characters of the text of a document of as many bytes as word `L` says: `t` with `3 t + r = 4 L + 2`, `r < 3`. -/
+def b64Len (L : Nat) : G Nat := do
+  let t ← words 1 fun b _ => [.row ⟨SlabLin.word b, SlabLin.const (~~~ 0xFFFF#64), SlabLin.zero⟩]
+  let r ← words 1 fun b _ => [.row ⟨SlabLin.word b, SlabLin.const (~~~ 3#64), SlabLin.zero⟩,
+    .row ⟨bitMask b 0, bitMask b 1, SlabLin.zero⟩]
+  let t3 ← words 1 fun b _ => [.row (addRow1 (sll t 0) (sll t 1) (sll t 1) (sll t 2) b)]
+  let s ← add t3 r
+  emit [.row (SlabAndRow.eqLin (SlabLin.word s) ((sll L 2).xor (SlabLin.const 2#64)))]
+  pure t
+
+/-- The length of the text a document of word `L` bytes is written as. -/
+def charsOf (b64 : Bool) (L : Nat) : G Nat := if b64 then b64Len L else pure L
+
+/-- The text after what comes before it in its block. -/
+def textFrom (shift : Bool) (start nc : Nat) (Y : Src) : G Src := if shift then window start nc 6 Y else pure Y
+
 /-- The document a text of `Q` groups writes. -/
-def decode (b64 : Bool) (X : Src) (act : Nat) (Q : Nat) : G Src :=
-  if b64 then do
-    let C ← gate X (Src.id (at' act (4 * Q))) 65 (4 * Q)
-    b64Dec C (4 * Q)
-  else pure X
+def decode (b64 : Bool) (X : Src) (Q : Nat) : G Src := if b64 then b64Dec X (4 * Q) else pure X
+
+/-- A text that was read. -/
+structure TextOut where
+  /-- Its digest, eight words. -/
+  e : Nat
+  /-- The padded text. -/
+  P : Nat
+  /-- The document as it was signed or hashed. -/
+  J : Src
+  /-- The prover's inputs: the message, the fillers' lengths, the document's length, and for base64url two words of `b64Len`. -/
+  msg : Nat
+  gaps : Nat
+  L : Nat
+  chars : Nat
+  /-- Where a backslash is open in a string (`strCheck`). -/
+  esc : Nat
+
+/-- Read a text whose form is in the public words `S`, whose SHA-256 chain starts at `hv`. With `shift`, the text starts inside a block. -/
+def readText (b64 : Bool) (h : Shape) (S : Nat → Nat) (hv : Nat → Nat) (shift : Bool) : G TextOut := do
+  let M ← words (16 * h.K) fun _ _ => []
+  let P ← words h.W fun _ _ => []
+  let g ← words h.V fun _ _ => []
+  let L ← words 1 fun _ _ => []
+  -- the padded text
+  emit (litRows (at' P h.W) (S 0 + ·) h.W)
+  fillers h (at' P h.W) g (S 2) (S 3) h.V
+  let H := at' (S 1) h.bw
+  let y ← gateW (at' P h.W) (spread H 0) 48 h.W
+  let esc ← strCheck y h.W H
+  let n ← total g L h.V
+  emit [.row (SlabAndRow.eqLin (SlabLin.word n) (SlabLin.word (S 4)))]
+  -- the message
+  let t ← charsOf b64 L
+  let l ← add (S 4 + 1) t
+  let N ← words 1 fun b _ => [.row (addRow1 (sll l 3) (sll (S 4 + 2) 0) (sll l 4) (sll (S 4 + 2) 1) b)]
+  let out ← hashText hv M h.K h.r l N (if b64 then 65 else 0)
+  let X ← textFrom shift (S 4 + 1) (h.nc b64) out.2
+  let J ← decode b64 X h.Q
+  -- the two are one
+  let D ← dropAll h g (S 3) h.V (at' P h.W)
+  emit ((List.range h.W).map fun j =>
+    .row ⟨(D.lin j .id).xor (J.lin j .id), ones32, SlabLin.zero⟩)
+  pure ⟨out.1, P, J, M, g, L, t, esc⟩
 
 /-- Two words of a stream as one 64-bit word. -/
 def pairLin (X : Src) (j : Nat) : SlabLin :=
@@ -296,29 +477,44 @@ def numIn (X : Src) (r d bits : Nat) : G Nat := do
   liftM (assertLeW ⟨n⟩ ⟨r + 2⟩)
   pure n
 
-/-- What opening a claim gives: its decoded bytes and its number. -/
+/-- What opening a claim gives: its padded text and its number. -/
 structure Opened where
-  bytes : Src
+  text : TextOut
   num : Nat
-  /-- Its message words, private place index and offset (the prover's inputs). -/
-  msg : Nat
+  /-- Its private place, index and offset, and the length of its CBOR text (the prover's inputs). -/
   place : Nat
+  head : Nat
+
+/-- The lengths CBOR writes in a signed item: `D8 18 58 n` before its `n` bytes, and the head of the text whose cell the public words
+from `c` name. -/
+def cborLengths (t : TextOut) (c : Nat) : G Nat := do
+  let k := 0xD8185800 - 4
+  let s ← words 1 fun b _ => [.row (addRow1 (sll t.L 0) (SlabLin.const (BitVec.ofNat 64 k)) (sll t.L 1)
+    (SlabLin.const (BitVec.ofNat 64 (2 * k))) b)]
+  emit [.row ⟨(t.J.lin 0 .id).xor (SlabLin.word s), ones32, SlabLin.zero⟩]
+  let m ← words 1 fun _ _ => []
+  let v ← add m t.gaps
+  emit [.row ⟨(SlabLin.word v).xor (SlabLin.word (c + 2)), SlabLin.word c, SlabLin.zero⟩]
+  let i ← words 1 fun b _ => [.row ⟨SlabLin.word m, SlabLin.word c, SlabLin.word b⟩]
+  let e ← words 1 fun b _ => [.read ⟨3, SlabLin.word i, [SlabLin.word b]⟩]
+  let D ← window (c + 1) 1 itemOffBits t.J
+  emit (litRows D (e + ·) 1)
+  emit [.row ⟨SlabLin.word e, SlabLin.const 1#64, SlabLin.zero⟩]
+  pure m
+
+def lengthsOf (b64 : Bool) (t : TextOut) (c : Nat) : G Nat := if b64 then pure 0 else cborLengths t c
 
 /-- Open a claim whose regions start at region `r`. -/
-def openItem (z : Size) (J : Src) (h0 r : Nat) : G Opened := do
-  let M ← words (16 * z.Ki) fun _ _ => []
-  emit (litRows (at' M (16 * z.Ki)) (R z r + ·) (16 * z.Ki))
-  let e ← hashSel (h0 + ·) M z.Ki (R z (r + 1) + ·)
-  let I ← decode z.b64 (at' M (z.nci)) (R z (r + 2)) z.Qi
-  emit (litRows I (R z (r + 3) + ·) z.Wi)
-  plainCheck I (at' (R z (r + 4)) z.Wi) z.Wi
+def openItem (z : Size) (doc : Src) (h0 r : Nat) : G Opened := do
+  let t ← readText z.b64 z.item (fun i => R z (r + i)) (h0 + ·) false
   let p ← words 2 fun _ _ => []
   emit [.read ⟨2, SlabLin.word p, [SlabLin.word (p + 1)]⟩]
-  let D ← field z J (p + 1)
+  let D ← field z doc (p + 1)
   emit ((List.range 8).map fun j =>
-    .row ⟨(D.lin j .id).xor (SlabLin.word (e + j)), SlabLin.const 0xFFFFFFFF#64, SlabLin.zero⟩)
-  let n ← numIn I (R z (r + 5)) (R z (r + 6)) itemOffBits
-  pure ⟨I, n, M, p⟩
+    .row ⟨(D.lin j .id).xor (SlabLin.word (t.e + j)), SlabLin.const 0xFFFFFFFF#64, SlabLin.zero⟩)
+  let n ← numIn (at' t.P z.item.W) (R z (r + 5)) (R z (r + 6)) itemOffBits
+  let m ← lengthsOf z.b64 t (R z (r + 7))
+  pure ⟨t, n, p, m⟩
 
 /-- A vector of consecutive words. -/
 def vec (b n : Nat) : WVec n := ⟨allocRangeWords b n, allocRangeWords_length b n⟩
@@ -331,52 +527,47 @@ def hash1 {n : Nat} (tag : List UInt8) (msg : WVec n) : G (WVec 4) := do
 
 /-- The word indices the MAC link reads and the prover fills. -/
 structure Out where
-  /-- The digest of the signed message, and the holder's key, eight words each, four bytes a word. -/
-  e : Nat
+  doc : TextOut
+  /-- The holder's key, eight words each, four bytes a word. -/
   x : Src
   y : Src
-  msg : Nat
   items : List Opened
   busSalt : Nat
   /-- Six mask words per link. -/
   macs : Nat
 
 def credential (z : Size) (I : Src) (x y : Src) (n0 n1 m0 m1 m2 salt : Nat) : G Unit := do
-  let S ← window (R z 7 + 3) 8 itemOffBits I
+  let S ← window (R z 8 + 2) 8 itemOffBits I
   let s ← pairs S 4
   let kx ← pairs x 4
   let ky ← pairs y 4
   let blind ← hash1 credSecretTag ((vec s 4 ++w vec kx 4) ++w vec ky 4)
-  let zero ← words 1 fun b _ => [.row (SlabAndRow.eqLin (SlabLin.word b) SlabLin.zero)]
+  let z0 ← words 1 fun b _ => [.row (SlabAndRow.eqLin (SlabLin.word b) SlabLin.zero)]
   let hb : WVec 3 := ⟨blind.words.take 3, by simp [blind.len_eq]⟩
-  let attrs : WVec 6 := ⟨[⟨n0⟩, ⟨n1⟩, ⟨m0⟩, ⟨m1⟩, ⟨m2⟩, ⟨zero⟩], rfl⟩
-  let leaf ← hash1 vcAttrTag (((vec (R z 29) 2 ++w vec (R z 28) 4) ++w attrs) ++w hb)
-  let tag ← hash1 vcScopeTag ((vec (R z 29) 1 ++w hb) ++w vec (R z 30) 4)
-  liftM (assertEqVec tag (vec (R z 31) 4))
+  let attrs : WVec 6 := ⟨[⟨n0⟩, ⟨n1⟩, ⟨m0⟩, ⟨m1⟩, ⟨m2⟩, ⟨z0⟩], rfl⟩
+  let leaf ← hash1 vcAttrTag (((vec (R z 32) 2 ++w vec (R z 31) 4) ++w attrs) ++w hb)
+  let tag ← hash1 vcScopeTag ((vec (R z 32) 1 ++w hb) ++w vec (R z 33) 4)
+  liftM (assertEqVec tag (vec (R z 34) 4))
   let bus ← hash1 busPortLinkTag
-    (((vec (R z 33 + 2) 1 ++w leaf) ++w (vec (R z 32) 4 ++w vec (R z 33) 2)) ++w vec salt 4)
-  liftM (assertEqVec bus (vec (R z 34) 4))
+    (((vec (R z 36 + 2) 1 ++w leaf) ++w (vec (R z 35) 4 ++w vec (R z 36) 2)) ++w vec salt 4)
+  liftM (assertEqVec bus (vec (R z 37) 4))
 
 /-- The circuit over the public words `0 .. pubCount z - 1`. -/
 def core (z : Size) : G Out := do
-  let M ← words (16 * z.K) fun _ _ => []
   let salt ← words 4 fun _ _ => []
   let macs ← words 12 fun _ _ => []
-  emit (litRows (at' M (16 * z.K)) (R z 0 + ·) (16 * z.K))
-  let e ← hashSel (R z 6 + ·) M z.K (R z 1 + ·)
-  let X ← window (R z 7) z.nc 6 (at' M (16 * z.K))
-  let J ← decode z.b64 X (R z 2) z.Q
-  emit (litRows J (R z 3 + ·) z.W)
-  plainCheck J (at' (R z 4) z.W) z.W
-  let x ← field z J (R z 7 + 1)
-  let y ← field z J (R z 7 + 2)
-  let m0 ← numIn J (R z 8) (R z 9) offBits
-  let m1 ← numIn J (R z 10) (R z 11) offBits
-  let m2 ← numIn J (R z 12) (R z 13) offBits
+  let t ← readText z.b64 z.doc (fun i => R z (1 + i)) (R z 7 + ·) true
+  emit (litRows (at' t.msg 16) (R z 0 + ·) 16)
+  let P := at' t.P z.doc.W
+  let x ← field z P (R z 8)
+  let y ← field z P (R z 8 + 1)
+  let m0 ← numIn P (R z 9) (R z 10) offBits
+  let m1 ← numIn P (R z 11) (R z 12) offBits
+  let m2 ← numIn P (R z 13) (R z 14) offBits
   let h0 ← words 8 fun b i => [.row (SlabAndRow.eqLin (SlabLin.word (b + i)) (h0L i))]
-  let i0 ← openItem z J h0 14
-  let i1 ← openItem z J h0 21
-  credential z i0.bytes x y i0.num i1.num m0 m1 m2 salt
-  pure ⟨e, x, y, M, [i0, i1], salt, macs⟩
+  let i0 ← openItem z P h0 15
+  let i1 ← openItem z P h0 23
+  credential z (at' i0.text.P z.item.W) x y i0.num i1.num m0 m1 m2 salt
+  pure ⟨t, x, y, [i0, i1], salt, macs⟩
 
 end PanZk.Passkey.StandardVc

@@ -65,10 +65,46 @@ pub struct Innocence {
     pub association: [(Pool5PoiPublic, SlabCircuitProof); 2],
 }
 
+/// A presentation of a credential of a standard format: its outputs, and its proofs as `standard_vc::Presentation` writes them. Who
+/// only carries it needs none of the code that checks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandardShown {
+    pub scope_tag: Hash,
+    pub bus_port_commit: Hash,
+    pub proof: Vec<u8>,
+}
+
+/// A presentation of a credential of one of the kinds a venue may take (Lean `CredentialGate.Presentation`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Presentation {
+    /// Of an issuer that keeps a tree (`UniformBlindVcCircuit`).
+    UniformBlind(UniformBlindVcPresentation),
+    /// Of an SD-JWT signed with ES256 (RFC 9901).
+    StandardSdJwt(StandardShown),
+    /// Of an ISO/IEC 18013-5 mobile document.
+    StandardMdl(StandardShown),
+}
+
+impl Presentation {
+    /// The credential's tag in the scope, and its port. They are the same two hashes for every kind, and nothing is known of them before the proof
+    /// is checked.
+    pub fn outputs(&self) -> (Hash, Hash) {
+        match self {
+            Presentation::UniformBlind(p) => (p.statement.scope_tag, p.statement.bus_port_commit),
+            Presentation::StandardSdJwt(p) | Presentation::StandardMdl(p) => (p.scope_tag, p.bus_port_commit),
+        }
+    }
+
+    pub fn uniform_blind(&self) -> Option<&UniformBlindVcPresentation> {
+        if let Presentation::UniformBlind(p) = self { Some(p) } else { None }
+    }
+}
+
 /// What whoever comes to a venue hands in.
 #[derive(Clone, Debug)]
 pub struct Admission {
-    pub presentation: UniformBlindVcPresentation,
+    pub presentation: Presentation,
     pub innocence: Option<Innocence>,
 }
 
@@ -95,6 +131,8 @@ pub enum Refused {
     Attribute(usize),
     /// Another scope than the venue's, or no tag.
     Scope,
+    /// The venue takes no credentials of this kind.
+    Kind,
     /// The venue asks for innocence and the admission has none, or it is of another spend, other sets or another credential.
     Innocence(&'static str),
     AlreadyActed,
@@ -109,6 +147,7 @@ impl core::fmt::Display for Refused {
             Refused::Range => f.write_str("The proof does not show what this venue asks of the first attribute."),
             Refused::Attribute(i) => write!(f, "The proof does not show attribute {i} as this venue asks."),
             Refused::Scope => f.write_str("The proof is for another place than this."),
+            Refused::Kind => f.write_str("This venue does not take this kind of credential."),
             Refused::Innocence(e) => write!(f, "The note is not shown innocent: {e}"),
             Refused::AlreadyActed => f.write_str("This credential has already acted in this scope"),
         }
@@ -300,12 +339,14 @@ pub fn admission_for_spend(
         (Some(_), None) => return Err("The venue asks for the note's innocence.".into()),
         (Some(_), Some((clean, bad))) => Some(Innocence::prove(spending, seed, clean, bad, &port, policy.profile, e2)?),
     };
-    Ok(Admission { presentation, innocence })
+    Ok(Admission { presentation: Presentation::UniformBlind(presentation), innocence })
 }
 
 // --- Bytes ---
 
-const MAGIC: &[u8; 5] = b"SQAD1";
+const MAGIC: &[u8; 5] = b"SQAD2";
+/// The most bytes of a standard presentation.
+const STANDARD: usize = 4 << 20;
 
 fn put_blob(out: &mut Vec<u8>, b: &[u8]) {
     out.extend((b.len() as u32).to_le_bytes());
@@ -394,10 +435,24 @@ impl Innocence {
 }
 
 impl Admission {
-    /// `SQAD1`, the presentation in its own form (`UVP1`), and a byte that says whether innocence follows ([`Innocence::to_bytes`]).
+    /// `SQAD2`, the kind, the presentation (`UVP1`; or the two outputs and `SVP1`), and a byte that says whether innocence follows
+    /// ([`Innocence::to_bytes`]).
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut out = MAGIC.to_vec();
-        put_blob(&mut out, &self.presentation.to_wire_bytes().map_err(|e| format!("{e:?}"))?);
+        let (kind, standard) = match &self.presentation {
+            Presentation::UniformBlind(p) => {
+                out.push(0);
+                put_blob(&mut out, &p.to_wire_bytes().map_err(|e| format!("{e:?}"))?);
+                (0, None)
+            }
+            Presentation::StandardSdJwt(p) => (1, Some(p)),
+            Presentation::StandardMdl(p) => (2, Some(p)),
+        };
+        if let Some(p) = standard {
+            out.push(kind);
+            out.extend([p.scope_tag, p.bus_port_commit].concat());
+            put_blob(&mut out, &p.proof);
+        }
         out.push(self.innocence.is_some() as u8);
         if let Some(i) = &self.innocence {
             i.put(&mut out);
@@ -410,7 +465,16 @@ impl Admission {
         if take(b, MAGIC.len())? != MAGIC {
             return None;
         }
-        let presentation = UniformBlindVcPresentation::from_wire_bytes(take_blob(b)?).ok()?;
+        let standard = |b: &mut &[u8]| {
+            let shown = StandardShown { scope_tag: take_hash(b)?, bus_port_commit: take_hash(b)?, proof: take_blob(b)?.to_vec() };
+            (shown.proof.len() <= STANDARD).then_some(shown)
+        };
+        let presentation = match take(b, 1)? {
+            [0] => Presentation::UniformBlind(UniformBlindVcPresentation::from_wire_bytes(take_blob(b)?).ok()?),
+            [1] => Presentation::StandardSdJwt(standard(b)?),
+            [2] => Presentation::StandardMdl(standard(b)?),
+            _ => return None,
+        };
         let innocence = match take(b, 1)? {
             [0] => None,
             [1] => Some(Innocence::read(b)?),

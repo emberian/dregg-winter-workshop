@@ -47,7 +47,7 @@ mod bushel_host {
 }
 
 use credentials::{
-    Admission, Credential, CredentialPolicy, GatedSpend, HeldCheck, HeldNotes, Innocence, Presenting, Sets, admission_for_spend, context, door, door_scope,
+    Admission, Credential, CredentialPolicy, GatedSpend, HeldCheck, HeldNotes, Innocence, Presentation, Presenting, Sets, admission_for_spend, context, door, door_scope,
     no_grants, present, trees,
 };
 use shielded_note::{Hash, Job};
@@ -108,7 +108,8 @@ fn prove_spend(job: &Job) -> Result<Vec<u8>, String> {
 
 /// The bytes of `a`, once the credential's proof and signatures hold at the venue for `scope` and `subject`.
 fn checked(a: &Admission, policy: &CredentialPolicy, scope: &Hash, subject: &Hash) -> Result<Vec<u8>, String> {
-    let att = &a.presentation.issuer_attestation;
+    let presentation = a.presentation.uniform_blind().ok_or("This prover makes presentations of the venue's own issuer's credentials alone.")?;
+    let att = &presentation.issuer_attestation;
     let asked = VerificationPolicy {
         expected_issuer_vk: &policy.issuer,
         freshness: IssuerFreshnessPolicy::ExactCredRoot { expected_cred_root: att.cred_root, min_issuer_epoch: att.issuer_epoch },
@@ -119,13 +120,13 @@ fn checked(a: &Admission, policy: &CredentialPolicy, scope: &Hash, subject: &Has
         expected_profile: policy.profile,
     };
     let circuit = UniformBlindVcCircuit::load().map_err(|e| format!("{e:?}"))?;
-    circuit.verify_at_context(&a.presentation, &asked).map_err(|e| format!("The credential's proof does not hold: {e:?}"))?;
+    circuit.verify_at_context(presentation, &asked).map_err(|e| format!("The credential's proof does not hold: {e:?}"))?;
     a.to_bytes()
 }
 
 fn prove_presentation(mut p: Presenting) -> Result<Vec<u8>, String> {
     let made = present(&p.policy, &p.credential, &p.scope, &p.subject, None, p.entropy);
-    let answer = made.and_then(|presentation| checked(&Admission { presentation, innocence: None }, &p.policy, &p.scope, &p.subject));
+    let answer = made.and_then(|presentation| checked(&Admission { presentation: Presentation::UniformBlind(presentation), innocence: None }, &p.policy, &p.scope, &p.subject));
     p.entropy.zeroize();
     forget(&mut p.credential);
     answer
@@ -145,7 +146,7 @@ fn prove_gated(mut g: GatedSpend) -> Result<Vec<u8>, String> {
         let admission = checked(&a, policy, &door_scope(policy, era), &s.nullifier())?;
         if let (Some(i), Some((clean, bad))) = (&a.innocence, &sets) {
             let roots = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
-            i.check_held(clean.depth(), &roots, &s.scope, &s.root, &a.presentation.statement.bus_port_commit, policy.profile).map_err(|e| e.to_string())?;
+            i.check_held(clean.depth(), &roots, &s.scope, &s.root, &a.presentation.outputs().1, policy.profile).map_err(|e| e.to_string())?;
         }
         Ok(framed(&[prove_spend(&g.spend)?, admission]))
     })();

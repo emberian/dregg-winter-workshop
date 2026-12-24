@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Authmesh.UniformBlindVcSlabEmit
 import PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit
+import PanZk.Passkey.StandardVcOnce
 
 /-!
 # A venue's door: who may come in, and one act a credential a scope (`panzk_zkvm::solana_squared::credentials`)
@@ -570,8 +571,8 @@ def SybilBreak (pol : CredentialPolicy) (credLeaves : Pool) (scope : List (BitVe
   (∃ a ∈ acts, HashFailsAt pol.dCred a.tree a.leaf a.held.slot) ∨
   (∃ a ∈ acts, ∃ b ∈ acts, TraceCollision [(vcAttrTag, a.leafWords), (vcAttrTag, b.leafWords)])
 
-private theorem length_le_of_nodup_of_subset :
-    ∀ (l l' : List Nat), l.Nodup → (∀ x ∈ l, x ∈ l') → l.length ≤ l'.length
+private theorem length_le_of_nodup_of_subset {α : Type} [DecidableEq α] :
+    ∀ (l l' : List α), l.Nodup → (∀ x ∈ l, x ∈ l') → l.length ≤ l'.length
   | [], _, _, _ => Nat.zero_le _
   | x :: l, l', hnd, hsub => by
     obtain ⟨hx, hnd'⟩ := List.nodup_cons.1 hnd
@@ -598,14 +599,9 @@ private theorem nodup_map_of_nodup_map {α β γ : Type} (f : α → β) (g : α
     have hg : g a = g b := hinj a (List.mem_cons_self ..) b (List.mem_cons_of_mem _ hb) hfb.symm
     exact ha (List.mem_map.2 ⟨b, hb, hg.symm⟩)
 
-/-- **The acts of a scope are no more than the credentials enrolled.** `acts` are presentations a gate admitted in `scope`, against
-trees that `credLeaves` has grown from, and the book took all of their tags. Then they are at most as many as the slots of
-`credLeaves` that hold a credential, whatever addresses they came from: two of them at one slot would be one credential, with one
-blinding factor and so one tag. The exception is a failure of the hash at calls of theirs (`SybilBreak`). -/
-theorem sybil_bound_by_enrolled_humans (pol : CredentialPolicy)
-    (hpk : pol.issuerPkDigest.length = 4) (credLeaves : Pool) (scope : List (BitVec 64))
-    (acts : List (Act pol credLeaves scope)) (b b' : Book)
-    (hbook : Book.actAll scope b (acts.map (·.tag)) = some b') :
+/-- Acts with different tags are at different slots that hold a credential. -/
+theorem enrolled_bound (pol : CredentialPolicy) (hpk : pol.issuerPkDigest.length = 4) (credLeaves : Pool) (scope : List (BitVec 64))
+    (acts : List (Act pol credLeaves scope)) (htags : (acts.map (·.tag)).Nodup) :
     acts.length ≤ enrolledCount pol.dCred credLeaves ∨ SybilBreak pol credLeaves scope acts := by
   by_cases hbreak : SybilBreak pol credLeaves scope acts
   · exact Or.inr hbreak
@@ -615,7 +611,6 @@ theorem sybil_bound_by_enrolled_humans (pol : CredentialPolicy)
     rcases a.held.henrolled with h | h
     · exact a.hgrows _ _ h
     · exact absurd (Or.inl ⟨a, ha, h⟩) hbreak
-  have htags : (acts.map (·.tag)).Nodup := (Book.actAll_nodup scope _ b b' hbook).1
   have hinj : ∀ x ∈ acts, ∀ y ∈ acts, x.held.slot = y.held.slot → x.tag = y.tag := by
     intro x hx y hy hslot
     have hleaf : x.leaf = y.leaf := by
@@ -646,6 +641,365 @@ theorem sybil_bound_by_enrolled_humans (pol : CredentialPolicy)
   have hle := length_le_of_nodup_of_subset _ _ hslots hsub
   rw [List.length_map] at hle
   exact hle
+
+/-- **The acts of a scope are no more than the credentials enrolled.** `acts` are presentations a gate admitted in `scope`, against
+trees that `credLeaves` has grown from, and the book took all of their tags. Then they are at most as many as the slots of
+`credLeaves` that hold a credential, whatever addresses they came from: two of them at one slot would be one credential, with one
+blinding factor and so one tag. The exception is a failure of the hash at calls of theirs (`SybilBreak`). -/
+theorem sybil_bound_by_enrolled_humans (pol : CredentialPolicy)
+    (hpk : pol.issuerPkDigest.length = 4) (credLeaves : Pool) (scope : List (BitVec 64))
+    (acts : List (Act pol credLeaves scope)) (b b' : Book)
+    (hbook : Book.actAll scope b (acts.map (·.tag)) = some b') :
+    acts.length ≤ enrolledCount pol.dCred credLeaves ∨ SybilBreak pol credLeaves scope acts :=
+  enrolled_bound pol hpk credLeaves scope acts (Book.actAll_nodup scope _ b b' hbook).1
+
+/-! ## A credential whose issuer does nothing new
+
+An SD-JWT and an mDL come with no tree. What the issuer has *enrolled* is what it has signed: a credential is a message with the
+issuer's P-256 signature, and the venue's policy has that key. The policy also has the form of the issuer's documents, which claims are
+opened, and the ranges of the numbers in them, among which are the credential's own first and last day. The issuer can compute a
+credential's tags, for it chose the salt and signed the holder's key, and revokes one in an era as it does its own credentials. -/
+
+open PanZk.Passkey.StandardVc
+  (Size Stmt Num StmtOk Readable Holds Opening SameForms encode encode_inj blind_once presentation_sound circuit traceE traceX traceY
+   take docNums itemCount)
+open PanZk.Passkey.ZkPasskeySound PanZk.Passkey.SidecarPasskeySound
+open Dsig.Sha256 (sha256 beNat)
+
+/-- What a venue asks of whoever comes with a credential of a standard format. -/
+structure StandardPolicy where
+  z : Size
+  /-- The request: the issuer's key and the form of its documents, the claims to open with their ranges, and whom the port names. Its
+  scope, its numbers' ranges, the digest the holder signs and its outputs are of each presentation. -/
+  ask : Stmt
+  /-- The ranges of the document's numbers at a slot: not yet expired, already valid. -/
+  nums : BitVec 64 → Nat → Num
+
+/-- The request at `slot` in `scope`, for a holder who is to sign the digest `e`. -/
+def StandardPolicy.request (pol : StandardPolicy) (scope : List (BitVec 64)) (slot : BitVec 64) (e : Nat → UInt8) : Stmt :=
+  { pol.ask with nums := pol.nums slot, scope := scope, holderE := e }
+
+/-- What the gate compares of a statement: it is the venue's own request with two outputs, and the issuer has not revoked its tag. -/
+structure AdmitsStandard (pol : StandardPolicy) (era : Era) (scope : List (BitVec 64)) (slot : BitVec 64) (e : Nat → UInt8)
+    (s : Stmt) : Prop where
+  hrequest : s = (pol.request scope slot e).out s.scopeTag s.busPortCommit
+  hok : StmtOk pol.z s
+  hreadable : Readable pol.z s
+  hunrevoked : s.scopeTag ∉ era.revoked
+
+/-- The message whose digest the issuer signs: the header and the document's text. -/
+def message (pol : StandardPolicy) (s : Stmt) (o : Opening) : List UInt8 := s.header ++ encode pol.z.b64 (o.text pol.z s)
+
+/-- What an admitted presentation shows of whoever made it: a document of the issuer's form with the claims asked for, which the issuer
+signed and whose own key signed the digest `s.holderE`, and `s.scopeTag` its tag. The document, the claims, the key, both signatures and every
+length are in no statement. -/
+structure HeldStandard (pol : StandardPolicy) (s : Stmt) : Type where
+  opening : Opening
+  x : List UInt8
+  y : List UInt8
+  holds : Holds pol.z s (sha256 (message pol s opening)) x y opening
+  signed : ∃ r t, Dsig.Emit.P256.ecdsaP256Verify (beNat (take s.issuerX 32), beNat (take s.issuerY 32))
+    (beNat (sha256 (message pol s opening))) r t = true
+  device : ∃ r t, Dsig.Emit.P256.ecdsaP256Verify (beNat x, beNat y) (beNat (take s.holderE 32)) r t = true
+
+/-- The proofs of a presentation, as what each establishes: a trace of the credential circuit, two copies of the P-256 circuit, and the equal blocks the
+two links show. -/
+structure StandardProofs {F : Type} (pack128 : (Nat → Bool) → F) (z : Size) (s : Stmt) where
+  w : Nat → BitVec 64
+  issuer : Nat → Dsig.Curves.P256.K
+  holder : Nat → Dsig.Curves.P256.K
+  hsat : (circuit z).Sat (s.pubIo z) w
+  hissuer : Dsig.Sidecar.P256.circuit.Holds issuer
+  hholder : Dsig.Sidecar.P256.circuit.Holds holder
+  hlinkI : blocksOf768 pack128 (interfaceBits (take s.issuerX 32) (take s.issuerY 32) (traceE z w)) =
+    blocksOf768 pack128 (linkedBits issuer)
+  hlinkH : blocksOf768 pack128 (interfaceBits (traceX z w) (traceY z w) (take s.holderE 32)) =
+    blocksOf768 pack128 (linkedBits holder)
+
+/-- **An admitted presentation is of a document the issuer signed that fits the policy.** -/
+theorem admitted_holds_standard (hG : Dsig.Curves.P256.GroupLaw) {F : Type} (pack128 : (Nat → Bool) → F)
+    (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
+    (pol : StandardPolicy) (era : Era) (scope : List (BitVec 64)) (slot : BitVec 64) (e : Nat → UInt8) (s : Stmt)
+    (hadm : AdmitsStandard pol era scope slot e s) (P : StandardProofs pack128 pol.z s) : Nonempty (HeldStandard pol s) := by
+  obtain ⟨o, H, hi, hh⟩ := presentation_sound hG pack128 hpack pol.z s hadm.hok P.w P.hsat P.hissuer P.hholder P.hlinkI P.hlinkH
+  have he : traceE pol.z P.w = sha256 (message pol s o) := H.digest
+  rw [he] at H hi
+  exact ⟨⟨o, _, _, H, hi, hh⟩⟩
+
+/-- The tag is the credential's, and the port commits to its attributes. -/
+theorem HeldStandard.outputs {pol : StandardPolicy} {s : Stmt} (h : HeldStandard pol s) :
+    s.scopeTag = vcScopeNullifier s.schemaId (h.opening.blind s h.x h.y) s.scope ∧
+      ∃ busSalt : List (BitVec 64), busSalt.length = 4 ∧ s.busPortCommit = vcBusCommit s.busSchema
+        (vcAttrLeaf s.schemaId s.issuerEpoch s.issuerPkDigest h.opening.attrs (h.opening.blind s h.x h.y))
+        s.leafHolder s.effBudget s.effOps busSalt := h.holds.outputs
+
+/-- **What the signed document of an SD-JWT says**: the policy's form, as JSON, with the credential's values in its holes; and so of each
+claim that is opened. -/
+theorem HeldStandard.reads_json {pol : StandardPolicy} {s : Stmt} (h : HeldStandard pol s) (hok : StmtOk pol.z s) (hr : Readable pol.z s)
+    (hb : pol.z.b64 = true) :
+    (∀ T, PanZk.Passkey.JsonText.read (s.form.json 0) = some T → ∃ σ, PanZk.Passkey.JsonText.Good σ (s.form.json 0) ∧
+      PanZk.Passkey.JsonText.read (PanZk.Passkey.JsonText.bytes (h.opening.text pol.z s)) = some (T.fill σ)) ∧
+    ∀ i, i < itemCount → ∀ T, PanZk.Passkey.JsonText.read ((s.items i).form.json 0) = some T →
+      ∃ σ, PanZk.Passkey.JsonText.Good σ ((s.items i).form.json 0) ∧
+        PanZk.Passkey.JsonText.read (PanZk.Passkey.JsonText.bytes (h.opening.claim pol.z s i)) = some (T.fill σ) := by
+  obtain ⟨j1, j2⟩ := hr.json hb
+  refine ⟨fun T hT => ?_, fun i hi T hT => ?_⟩
+  · obtain ⟨σ, -, hg, -, hread⟩ := PanZk.Passkey.StandardVc.json_meaning hok.form h.holds.filled _ j1 fun m hm p hp ha => by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+      rcases hm with rfl | rfl | rfl
+      · exact (h.holds.nums 0 (by decide)).1 p hp ha
+      · exact (h.holds.nums 1 (by decide)).1 p hp ha
+      · exact (h.holds.nums 2 (by decide)).1 p hp ha
+    exact ⟨σ, hg, hread T hT⟩
+  · have hit : PanZk.Passkey.StandardVc.ItemOk pol.z (s.items i) := by
+      obtain h | h : i = 0 ∨ i = 1 := by unfold itemCount at hi; omega
+      · subst h; exact hok.item0
+      · subst h; exact hok.item1
+    have hI := h.holds.items i hi
+    obtain ⟨σ, -, hg, -, hread⟩ := PanZk.Passkey.StandardVc.json_meaning hit.form hI.filled _ (j2 i hi) fun m hm p hp ha => by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+      subst hm; exact hI.num.1 p hp ha
+    exact ⟨σ, hg, hread T hT⟩
+
+/-- **What an mDL's signed document says**: the policy's form, as CBOR, with the credential's digests, key and dates in it; and each signed item that is
+opened is its form with the credential's bytes and text in it. -/
+theorem HeldStandard.reads_cbor {pol : StandardPolicy} {s : Stmt} (h : HeldStandard pol s) (hok : StmtOk pol.z s) (hr : Readable pol.z s)
+    (hb : pol.z.b64 = false) :
+    (∀ T, PanZk.Passkey.CborText.read (s.form.cbor 0) = some T → ∃ σ,
+      PanZk.Passkey.CborText.read (PanZk.Passkey.CborText.bytes (h.opening.text pol.z s)) = some (T.fill σ)) ∧
+    ∀ i, i < itemCount → ∃ B, PanZk.Passkey.StandardVc.ItemForm (s.items i).form B ∧
+      ∀ T, PanZk.Passkey.CborText.read (B.cbor 4) = some T →
+        ∃ σ, PanZk.Passkey.CborText.readItem (h.opening.claim pol.z s i) = some (T.fill σ) := by
+  obtain ⟨-, c1, c2⟩ := hr.cbor hb
+  refine ⟨fun T hT => ?_, fun i hi => ?_⟩
+  · obtain ⟨σ, -, hread⟩ := PanZk.Passkey.StandardVc.cbor_meaning hok.form h.holds.filled c1
+    exact ⟨σ, hread T hT⟩
+  · have hit : PanZk.Passkey.StandardVc.ItemOk pol.z (s.items i) := by
+      obtain h | h : i = 0 ∨ i = 1 := by unfold itemCount at hi; omega
+      · subst h; exact hok.item0
+      · subst h; exact hok.item1
+    have hI := h.holds.items i hi
+    obtain ⟨-, B, hB⟩ := c2 i hi
+    refine ⟨B, hB, fun T hT => ?_⟩
+    obtain ⟨σ, -, hread⟩ := PanZk.Passkey.StandardVc.item_meaning hit.form hI.filled (hit.cbor hb).1 hB (hI.cbor hb)
+    exact ⟨σ, hread T hT⟩
+
+/-- One act of a scope that a gate took of a standard credential. -/
+structure StandardAct (pol : StandardPolicy) (scope : List (BitVec 64)) where
+  slot : BitVec 64
+  e : Nat → UInt8
+  s : Stmt
+  hrequest : s = (pol.request scope slot e).out s.scopeTag s.busPortCommit
+  hok : StmtOk pol.z s
+  hreadable : Readable pol.z s
+  held : HeldStandard pol s
+
+def StandardAct.message {pol : StandardPolicy} {scope : List (BitVec 64)} (a : StandardAct pol scope) : List UInt8 :=
+  CredentialGate.message pol a.s a.held.opening
+def StandardAct.claim {pol : StandardPolicy} {scope : List (BitVec 64)} (a : StandardAct pol scope) : List UInt8 :=
+  a.held.opening.claim pol.z a.s 0
+
+/-- What the bound is up to. An act whose message is none that the issuer signed, though its prover had a signature of the issuer's on its digest
+(`StandardProofs.issuer`): a forged signature, or a second message with the digest of a signed one. Or two acts of one document that opened two different first claims, whose digests are both in
+it: the issuer wrote two claims of that name into one credential, or two texts have one SHA-256 digest. -/
+def StandardBreak (pol : StandardPolicy) (scope : List (BitVec 64)) (signed : List (List UInt8)) (acts : List (StandardAct pol scope)) : Prop :=
+  (∃ a ∈ acts, a.message ∉ signed) ∨ ∃ a ∈ acts, ∃ b ∈ acts, a.message = b.message ∧ a.claim ≠ b.claim
+
+theorem StandardAct.same {pol : StandardPolicy} {scope : List (BitVec 64)} (a b : StandardAct pol scope) :
+    SameForms a.s b.s ∧ a.s.header = b.s.header ∧ a.s.schemaId = b.s.schemaId ∧ a.s.scope = b.s.scope := by
+  have ha := a.hrequest; have hb := b.hrequest
+  rw [ha, hb]; exact ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, rfl⟩
+
+/-- **Two acts of one credential have one tag**, whatever each showed and wherever its prover put the fillers. -/
+theorem StandardAct.tag_once {pol : StandardPolicy} {scope : List (BitVec 64)} (a b : StandardAct pol scope)
+    (hm : a.message = b.message) (hc : a.claim = b.claim) : a.s.scopeTag = b.s.scopeTag := by
+  obtain ⟨hf, hh, hsch, hsc⟩ := a.same b
+  have ht : a.held.opening.text pol.z a.s = b.held.opening.text pol.z b.s := by
+    unfold StandardAct.message CredentialGate.message at hm
+    rw [hh] at hm
+    exact encode_inj _ (List.append_cancel_left hm)
+  rw [a.held.outputs.1, b.held.outputs.1, hsch, hsc]
+  exact congrArg (fun z => vcScopeNullifier b.s.schemaId z b.s.scope)
+    (blind_once a.hok a.hreadable b.hok b.hreadable hf a.held.holds b.held.holds ht hc)
+
+/-- **The acts of a scope are no more than the credentials the issuer signed.** -/
+theorem standard_bound (pol : StandardPolicy) (scope : List (BitVec 64)) (signed : List (List UInt8))
+    (acts : List (StandardAct pol scope)) (htags : (acts.map (·.s.scopeTag)).Nodup) :
+    acts.length ≤ signed.length ∨ StandardBreak pol scope signed acts := by
+  by_cases hbreak : StandardBreak pol scope signed acts
+  · exact .inr hbreak
+  left
+  have hinj : ∀ x ∈ acts, ∀ y ∈ acts, x.message = y.message → x.s.scopeTag = y.s.scopeTag := fun x hx y hy hm => by
+    by_cases hc : x.claim = y.claim
+    · exact x.tag_once y hm hc
+    · exact absurd (.inr ⟨x, hx, y, hy, hm, hc⟩) hbreak
+  have hnd := nodup_map_of_nodup_map (·.message) (·.s.scopeTag) acts htags hinj
+  have hle := length_le_of_nodup_of_subset _ signed hnd fun m hm => by
+    obtain ⟨a, ha, rfl⟩ := List.mem_map.1 hm
+    by_cases h : a.message ∈ signed
+    · exact h
+    · exact absurd (.inl ⟨a, ha, h⟩) hbreak
+  rwa [List.length_map] at hle
+
+/-! ## One door -/
+
+/-- The kinds of credential a venue may take. -/
+inductive Kind where
+  | uniformBlind
+  | standardSdJwt
+  | standardMdl
+  deriving DecidableEq, Repr
+
+/-- A venue's door: which kinds it takes, and what it asks of each. -/
+structure Door where
+  takes : Kind → Bool
+  uniform : CredentialPolicy
+  sdJwt : StandardPolicy
+  mdl : StandardPolicy
+
+/-- What is handed in at a door. -/
+inductive Presentation where
+  | uniformBlind (s : Statement)
+  | standardSdJwt (s : Stmt)
+  | standardMdl (s : Stmt)
+
+/-- What a receiver keeps of a presentation it took: the same two words of 32 bytes for every kind. -/
+structure Admitted where
+  scopeTag : List (BitVec 64)
+  busPortCommit : List (BitVec 64)
+
+def Presentation.admitted : Presentation → Admitted
+  | .uniformBlind s => ⟨s.scopeTag, s.busPortCommit⟩
+  | .standardSdJwt s => ⟨s.scopeTag, s.busPortCommit⟩
+  | .standardMdl s => ⟨s.scopeTag, s.busPortCommit⟩
+
+/-- What the gate compares, by kind. `e` is the digest a device signs for this door, scope and subject. -/
+def Door.Admits (d : Door) (era : Era) (scope : List (BitVec 64)) (slot : BitVec 64) (e : Nat → UInt8) : Presentation → Prop
+  | .uniformBlind s => d.takes .uniformBlind = true ∧ CredentialGate.Admits d.uniform era scope slot s
+  | .standardSdJwt s => d.takes .standardSdJwt = true ∧ AdmitsStandard d.sdJwt era scope slot e s
+  | .standardMdl s => d.takes .standardMdl = true ∧ AdmitsStandard d.mdl era scope slot e s
+
+/-- What the proofs of a presentation establish, by kind. -/
+def Door.Proved {F : Type} (pack128 : (Nat → Bool) → F) (d : Door) : Presentation → Prop
+  | .uniformBlind s => ∃ w, (uniformBlindVcCircuit d.uniform.dCred d.uniform.dReg d.uniform.hops).Sat s.words w
+  | .standardSdJwt s => Nonempty (StandardProofs pack128 d.sdJwt.z s)
+  | .standardMdl s => Nonempty (StandardProofs pack128 d.mdl.z s)
+
+/-- One act of a scope that a door took. -/
+inductive DoorAct (d : Door) (credLeaves : Pool) (scope : List (BitVec 64)) where
+  | uniformBlind (a : Act d.uniform credLeaves scope)
+  | standardSdJwt (a : StandardAct d.sdJwt scope)
+  | standardMdl (a : StandardAct d.mdl scope)
+
+def DoorAct.tag {d : Door} {credLeaves : Pool} {scope : List (BitVec 64)} : DoorAct d credLeaves scope → List (BitVec 64)
+  | .uniformBlind a => a.tag
+  | .standardSdJwt a => a.s.scopeTag
+  | .standardMdl a => a.s.scopeTag
+
+def DoorAct.kind {d : Door} {credLeaves : Pool} {scope : List (BitVec 64)} : DoorAct d credLeaves scope → Kind
+  | .uniformBlind _ => .uniformBlind
+  | .standardSdJwt _ => .standardSdJwt
+  | .standardMdl _ => .standardMdl
+
+/-- The attribute leaf of the credential behind an act. -/
+def DoorAct.leaf {d : Door} {credLeaves : Pool} {scope : List (BitVec 64)} : DoorAct d credLeaves scope → List (BitVec 64)
+  | .uniformBlind a => a.leaf
+  | .standardSdJwt a => vcAttrLeaf a.s.schemaId a.s.issuerEpoch a.s.issuerPkDigest a.held.opening.attrs (a.held.opening.blind a.s a.held.x a.held.y)
+  | .standardMdl a => vcAttrLeaf a.s.schemaId a.s.issuerEpoch a.s.issuerPkDigest a.held.opening.attrs (a.held.opening.blind a.s a.held.x a.held.y)
+
+/-- **What a door knows of whoever it let in.** For every kind: the kind is one the door takes; whoever made the presentation holds a credential of
+that kind (`Held`, `HeldStandard`) whose tag in the scope is the one kept; the tag is not revoked; and where the kind has a port, the port
+commits to that credential's attribute leaf. -/
+theorem door_sound (hG : Dsig.Curves.P256.GroupLaw) {F : Type} (pack128 : (Nat → Bool) → F)
+    (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
+    (d : Door) (hdCred : 2 * d.uniform.dCred < 64) (hdReg : 2 * d.uniform.dReg < 64) (credLeaves regLeaves : Pool)
+    (hcred : ∀ j leaf, credLeaves j = some leaf → leaf.length = 4)
+    (hreg : ∀ j leaf, regLeaves j = some leaf → leaf.length = 4)
+    (era : Era) (hcredRoot : era.credRoot = pool5Root d.uniform.dCred credLeaves)
+    (hregRoot : era.regRoot = pool5Root d.uniform.dReg regLeaves)
+    (scope : List (BitVec 64)) (slot : BitVec 64) (e : Nat → UInt8) (p : Presentation)
+    (hadm : d.Admits era scope slot e p) (hp : d.Proved pack128 p) :
+    ∃ a : DoorAct d credLeaves scope, d.takes a.kind = true ∧ a.tag = p.admitted.scopeTag ∧ a.tag ∉ era.revoked ∧
+      ((a.kind = .uniformBlind → d.uniform.port = true) →
+        ∃ (busSchema : BitVec 64) (holder : List (BitVec 64)) (budget ops : BitVec 64) (busSalt : List (BitVec 64)), busSalt.length = 4 ∧
+          p.admitted.busPortCommit = vcBusCommit busSchema a.leaf holder budget ops busSalt) := by
+  cases p with
+  | uniformBlind s =>
+    obtain ⟨ht, hadm⟩ := hadm
+    obtain ⟨w, hsat⟩ := hp
+    obtain ⟨h, -, hbus, -⟩ := admitted_holds_credential d.uniform hdCred hdReg credLeaves regLeaves hcred hreg era hcredRoot hregRoot
+      scope slot s hadm w hsat
+    refine ⟨.uniformBlind ⟨era.issuerEpoch, s.scopeTag, credLeaves, fun _ _ h => h, h⟩, ht, rfl, hadm.hunrevoked, fun hport => ?_⟩
+    obtain ⟨busSchema, busSalt, h1, h2⟩ := hbus (hport rfl)
+    exact ⟨busSchema, _, _, _, busSalt, h1, h2⟩
+  | standardSdJwt s =>
+    obtain ⟨ht, hadm⟩ := hadm
+    obtain ⟨P⟩ := hp
+    obtain ⟨h⟩ := admitted_holds_standard hG pack128 hpack d.sdJwt era scope slot e s hadm P
+    obtain ⟨busSalt, h1, h2⟩ := h.outputs.2
+    exact ⟨.standardSdJwt ⟨slot, e, s, hadm.hrequest, hadm.hok, hadm.hreadable, h⟩, ht, rfl, hadm.hunrevoked,
+      fun _ => ⟨_, _, _, _, busSalt, h1, h2⟩⟩
+  | standardMdl s =>
+    obtain ⟨ht, hadm⟩ := hadm
+    obtain ⟨P⟩ := hp
+    obtain ⟨h⟩ := admitted_holds_standard hG pack128 hpack d.mdl era scope slot e s hadm P
+    obtain ⟨busSalt, h1, h2⟩ := h.outputs.2
+    exact ⟨.standardMdl ⟨slot, e, s, hadm.hrequest, hadm.hok, hadm.hreadable, h⟩, ht, rfl, hadm.hunrevoked,
+      fun _ => ⟨_, _, _, _, busSalt, h1, h2⟩⟩
+
+section
+variable {d : Door} {credLeaves : Pool} {scope : List (BitVec 64)}
+
+def uniformActs (l : List (DoorAct d credLeaves scope)) : List (Act d.uniform credLeaves scope) :=
+  l.filterMap fun | .uniformBlind a => some a | _ => none
+def sdJwtActs (l : List (DoorAct d credLeaves scope)) : List (StandardAct d.sdJwt scope) :=
+  l.filterMap fun | .standardSdJwt a => some a | _ => none
+def mdlActs (l : List (DoorAct d credLeaves scope)) : List (StandardAct d.mdl scope) :=
+  l.filterMap fun | .standardMdl a => some a | _ => none
+
+theorem acts_split : ∀ l : List (DoorAct d credLeaves scope), l.length = (uniformActs l).length + (sdJwtActs l).length + (mdlActs l).length
+  | [] => rfl
+  | a :: l => by
+    have := acts_split l
+    cases a <;> simp only [uniformActs, sdJwtActs, mdlActs, List.filterMap_cons, List.length_cons] at this ⊢ <;> omega
+
+private theorem nodup_filterMap {α β γ : Type} (f : α → Option β) (g : α → γ) (g' : β → γ) (hf : ∀ a b, f a = some b → g' b = g a) :
+    ∀ l : List α, (l.map g).Nodup → ((l.filterMap f).map g').Nodup
+  | [], _ => List.nodup_nil
+  | a :: l, h => by
+    rw [List.map_cons, List.nodup_cons] at h
+    have ih := nodup_filterMap f g g' hf l h.2
+    cases ha : f a with
+    | none => rw [List.filterMap_cons_none ha]; exact ih
+    | some b =>
+      rw [List.filterMap_cons_some ha, List.map_cons, List.nodup_cons]
+      refine ⟨fun hm => h.1 ?_, ih⟩
+      obtain ⟨b', hb', e⟩ := List.mem_map.1 hm
+      obtain ⟨a', ha', hfa⟩ := List.mem_filterMap.1 hb'
+      exact List.mem_map.2 ⟨a', ha', by rw [← hf a' b' hfa, e, hf a b ha]⟩
+
+end
+
+/-- **The acts of a scope at a door are no more than the credentials there are**: those in the issuer's tree, and those that the issuers of the
+two standard kinds have signed (`signedSdJwt`, `signedMdl`). A book took all the tags of `acts`. The exceptions are failures at the acts' own
+values: of the hash (`SybilBreak`), or of a signature or an issuer (`StandardBreak`). -/
+theorem door_sybil_bound (d : Door) (hpk : d.uniform.issuerPkDigest.length = 4) (credLeaves : Pool) (scope : List (BitVec 64))
+    (signedSdJwt signedMdl : List (List UInt8)) (acts : List (DoorAct d credLeaves scope)) (b b' : Book)
+    (hbook : Book.actAll scope b (acts.map (·.tag)) = some b') :
+    acts.length ≤ enrolledCount d.uniform.dCred credLeaves + signedSdJwt.length + signedMdl.length ∨
+      SybilBreak d.uniform credLeaves scope (uniformActs acts) ∨ StandardBreak d.sdJwt scope signedSdJwt (sdJwtActs acts) ∨
+      StandardBreak d.mdl scope signedMdl (mdlActs acts) := by
+  have htags := (Book.actAll_nodup scope _ b b' hbook).1
+  have t1 : ((uniformActs acts).map (·.tag)).Nodup := nodup_filterMap _ _ _ (fun a b h => by cases a <;> simp at h; subst h; rfl) acts htags
+  have t2 : ((sdJwtActs acts).map (·.s.scopeTag)).Nodup := nodup_filterMap _ _ _ (fun a b h => by cases a <;> simp at h; subst h; rfl) acts htags
+  have t3 : ((mdlActs acts).map (·.s.scopeTag)).Nodup := nodup_filterMap _ _ _ (fun a b h => by cases a <;> simp at h; subst h; rfl) acts htags
+  rcases enrolled_bound d.uniform hpk credLeaves scope _ t1 with h1 | h1
+  · rcases standard_bound d.sdJwt scope signedSdJwt _ t2 with h2 | h2
+    · rcases standard_bound d.mdl scope signedMdl _ t3 with h3 | h3
+      · left; have := acts_split acts; omega
+      · exact .inr (.inr (.inr h3))
+    · exact .inr (.inr (.inl h2))
+  · exact .inr (.inl h1)
 
 /-! ## Two scopes of one credential -/
 
@@ -734,6 +1088,13 @@ end PanZk.Zkvm.CredentialGate
   PanZk.Zkvm.CredentialGate.Book.act_other_scope
   PanZk.Zkvm.CredentialGate.Book.actAll_nodup
   PanZk.Zkvm.CredentialGate.sybil_bound_by_enrolled_humans
+  PanZk.Zkvm.CredentialGate.admitted_holds_standard
+  PanZk.Zkvm.CredentialGate.HeldStandard.reads_json
+  PanZk.Zkvm.CredentialGate.HeldStandard.reads_cbor
+  PanZk.Zkvm.CredentialGate.StandardAct.tag_once
+  PanZk.Zkvm.CredentialGate.standard_bound
+  PanZk.Zkvm.CredentialGate.door_sound
+  PanZk.Zkvm.CredentialGate.door_sybil_bound
   PanZk.Zkvm.CredentialGate.swapAt_elsewhere
   PanZk.Zkvm.CredentialGate.swapAt_swapAt
   PanZk.Zkvm.CredentialGate.unlinkable_across_scopes

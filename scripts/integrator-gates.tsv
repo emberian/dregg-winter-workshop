@@ -527,6 +527,7 @@ keyless-agent	panzk-zkvm	lib	-	solana_squared::agent::	light	-	--nocapture
 keyless-agent	solana-squared-node	test:samasika_consensus	-	agent::strangers_run_an_agent agent::five_producers_check_what_a_network_thought	light	-	--nocapture
 keyless-agent	solana-squared-node	lib	-	front::tests	light	-	-
 tracepack	dsig-binfield	lib	-	trace192::	light	-	-
+credentials	panzk-zkvm	test:standard_vc	-	-	light	-	--nocapture
 credentials	panzk-zkvm	test:solana_squared_credentials	-	-	light	-	--nocapture
 credentials	solana-squared-node	lib	-	credentials::	light	-	-
 credentials	solana-squared-node	test:credentials_http	-	-	heavy	-	--nocapture --test-threads=1

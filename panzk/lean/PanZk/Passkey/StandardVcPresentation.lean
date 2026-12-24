@@ -12,7 +12,7 @@ a credential the issuer signed whose holder signed the public digest, with every
 Who discharges the hypotheses is as in `PanZk.Passkey.SidecarPasskeySound`: `hblocks` is equality of the linked
 blocks, which equal revealed MACs give except for the challenges `MacLink.mac_reps_sound` counts; that each
 proof's MACs are those of its committed bits, and the proof systems' own soundness, are not stated here.
-`GroupLaw` is `DsigReal.P256Group.groupLaw`. What the documents mean as JSON or CBOR is not stated.
+`GroupLaw` is `DsigReal.P256Group.groupLaw`. What the documents say as JSON or CBOR is `PanZk.Passkey.StandardVcMeaning`.
 -/
 
 namespace PanZk.Passkey.StandardVc
@@ -37,20 +37,20 @@ theorem signed_of_link (hG : Dsig.Curves.P256.GroupLaw) {F : Type} (pack128 : (N
 /-- **Soundness of a presentation.** -/
 theorem presentation_sound (hG : Dsig.Curves.P256.GroupLaw) {F : Type} (pack128 : (Nat → Bool) → F)
     (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
-    (z : Size) (s : Stmt) (L L0 L1 : Nat) (hok : StmtOk z s L L0 L1) (w : Nat → BitVec 64)
+    (z : Size) (s : Stmt) (hok : StmtOk z s) (w : Nat → BitVec 64)
     (h : (circuit z).Sat (s.pubIo z) w) {issuer holder : Nat → Dsig.Curves.P256.K}
     (hi : Dsig.Sidecar.P256.circuit.Holds issuer) (hh : Dsig.Sidecar.P256.circuit.Holds holder)
     (li : blocksOf768 pack128 (interfaceBits (take s.issuerX 32) (take s.issuerY 32) (traceE z w)) =
       blocksOf768 pack128 (linkedBits issuer))
     (lh : blocksOf768 pack128 (interfaceBits (traceX z w) (traceY z w) (take s.holderE 32)) =
       blocksOf768 pack128 (linkedBits holder)) :
-    Holds z s (traceE z w) (traceX z w) (traceY z w) ∧
+    ∃ o, Holds z s (traceE z w) (traceX z w) (traceY z w) o ∧
     (∃ r t, Dsig.Emit.P256.ecdsaP256Verify (beNat (take s.issuerX 32), beNat (take s.issuerY 32))
       (beNat (traceE z w)) r t = true) ∧
     ∃ r t, Dsig.Emit.P256.ecdsaP256Verify (beNat (traceX z w), beNat (traceY z w))
       (beNat (take s.holderE 32)) r t = true := by
-  have H := circuit_sound z s L L0 L1 hok w h
-  exact ⟨H, signed_of_link hG pack128 hpack _ _ _ (length_take _ _) (length_take _ _) H.len.1 hi li,
+  obtain ⟨o, H⟩ := circuit_sound z s hok w h
+  exact ⟨o, H, signed_of_link hG pack128 hpack _ _ _ (length_take _ _) (length_take _ _) H.len.1 hi li,
     signed_of_link hG pack128 hpack _ _ _ H.len.2.1 H.len.2.2 (length_take _ _) hh lh⟩
 
 #assert_std_axioms presentation_sound

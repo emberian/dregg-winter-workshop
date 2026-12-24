@@ -8,10 +8,11 @@
 //! This module builds the public words from a [`Profile`] and a [`Request`], ties the trace to two
 //! hidden ES256 signatures and carries the proofs.
 //!
-//! * **[`Profile`]**: how one issuer writes one credential type, as a template ([`Template`]): the
-//!   literal bytes of the signed document and its holes. It is data the verifier gets from the issuer's
-//!   published type metadata or a sample credential. The verifier learns the holes' lengths, and
-//!   which profile was used.
+//! * **[`Profile`]**: how one issuer writes one credential type, as a [`Form`]: the literal bytes of the
+//!   signed document and a cell for each value. It is data the verifier gets from the issuer's
+//!   published type metadata or a sample credential. A value of a hidden length has a cell that is wide
+//!   enough, and the statement has the cell's width: the verifier learns which profile was used, and no
+//!   length (Lean `StandardVcMeaning.lengths_hidden`).
 //! * **[`Request`]**: which claims to open, the ranges their numbers must lie in, the validity
 //!   window, the scope of the pseudonym, and the bus port, as in [`crate::uniform_blind_vc`].
 //! * **Signatures**: the issuer's on the message digest, and the holder's on a digest the verifier
@@ -39,6 +40,7 @@ use dsig_slab::slab_circuit::{
 };
 
 use crate::uniform_blind_vc::{UNIFORM_VC_ATTRS, vc_attr_leaf, vc_bus_port_commit, vc_scope_nullifier};
+use crate::wire::{WireError, WireReader, WireWriter};
 
 /// Opened claims, numbers read from the document, and places a digest may stand.
 pub const ITEMS: usize = 2;
@@ -102,66 +104,250 @@ pub fn base64url_decode(text: &[u8]) -> Option<Vec<u8>> {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Templates
+// Forms
 // ------------------------------------------------------------------------------------------------
 
-/// What a hole of a template holds.
+/// A part of a document as its issuer writes it (Lean `Cell`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hole {
-    /// Characters inside a JSON string: printable ASCII other than `"` and `\` (Lean `Plain`), checked in
-    /// the circuit, so a value cannot close its string.
-    Plain,
-    /// Any bytes: a CBOR byte or text string of the hole's length, or a decimal numeral that the request
-    /// reads as a number.
+pub enum Cell {
+    /// A byte that is the same in every credential.
+    Lit(u8),
+    /// The inside of a JSON string or a part of it: `width` bytes, or at most `width` when `any`. The circuit checks that it cannot
+    /// end its string.
+    Text { width: usize, any: bool },
+    /// The digits of a JSON number, likewise. The request reads them as a number.
+    Digits { width: usize, any: bool },
+    /// Bytes of a CBOR item whose head is literal, or the length byte of the byte string around it.
+    Raw { width: usize },
+    /// A CBOR text with its head, of at most `width` bytes together.
+    CborText { width: usize },
+}
+
+/// What stands at one place of a padded text (Lean `Pad`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pad {
+    Lit(u8),
+    Text,
+    Digits,
     Raw,
 }
 
-/// The bytes of a document as an issuer writes it, with its holes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Template {
-    /// Per byte, a literal or a hole's kind.
-    bytes: Vec<Result<u8, Hole>>,
-    holes: Vec<(String, usize, usize)>,
+/// The character fillers are made of.
+const FILL: u8 = b'0';
+
+impl Cell {
+    fn width(self) -> usize {
+        match self {
+            Cell::Lit(_) => 1,
+            Cell::Text { width, .. } | Cell::Digits { width, .. } | Cell::Raw { width } | Cell::CborText { width } => width,
+        }
+    }
+
+    /// The longest filler of a cell whose value has a hidden length.
+    fn most(self) -> Option<usize> {
+        match self {
+            Cell::Text { width, any: true } => Some(width),
+            Cell::Digits { width, any: true } | Cell::CborText { width } => Some(width.saturating_sub(1)),
+            _ => None,
+        }
+    }
+
+    fn pad(self) -> Pad {
+        match self {
+            Cell::Lit(b) => Pad::Lit(b),
+            Cell::Text { .. } => Pad::Text,
+            Cell::Digits { .. } => Pad::Digits,
+            Cell::Raw { .. } | Cell::CborText { .. } => Pad::Raw,
+        }
+    }
 }
 
-impl Template {
+/// How many bytes of `b` are inside a JSON string that began before it: up to its first quote that no backslash takes. `None` when it does not
+/// end, or has a control byte.
+fn string_len(b: &[u8]) -> Option<usize> {
+    let mut open = false;
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'"' if !open => return Some(i),
+            0..32 => return None,
+            _ => open = c == b'\\' && !open,
+        }
+    }
+    None
+}
+
+/// A document as its issuer writes it, each part with its name if it has one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Form {
+    cells: Vec<(Cell, Option<String>)>,
+}
+
+/// A document put into a form: every value at the right end of its cell.
+struct Filled {
+    padded: Vec<u8>,
+    /// The fillers' lengths.
+    gaps: Vec<usize>,
+}
+
+impl Form {
     pub fn new() -> Self {
         Self::default()
     }
 
+    fn cell(mut self, name: impl Into<String>, cell: Cell) -> Self {
+        self.cells.push((cell, Some(name.into())));
+        self
+    }
+
     pub fn lit(mut self, bytes: impl AsRef<[u8]>) -> Self {
-        self.bytes.extend(bytes.as_ref().iter().map(|&b| Ok(b)));
+        self.cells.extend(bytes.as_ref().iter().map(|&b| (Cell::Lit(b), None)));
         self
     }
 
-    /// A hole of `len` bytes, found again by its name.
-    pub fn hole(mut self, name: impl Into<String>, len: usize, kind: Hole) -> Self {
-        self.holes.push((name.into(), self.bytes.len(), len));
-        self.bytes.extend(core::iter::repeat_n(Err(kind), len));
-        self
+    /// `width` bytes inside a string.
+    pub fn text(self, name: impl Into<String>, width: usize) -> Self {
+        self.cell(name, Cell::Text { width, any: false })
     }
 
+    /// Any number of bytes inside a string, up to `width`.
+    pub fn text_up_to(self, name: impl Into<String>, width: usize) -> Self {
+        self.cell(name, Cell::Text { width, any: true })
+    }
+
+    pub fn digits(self, name: impl Into<String>, width: usize) -> Self {
+        self.cell(name, Cell::Digits { width, any: false })
+    }
+
+    pub fn digits_up_to(self, name: impl Into<String>, width: usize) -> Self {
+        self.cell(name, Cell::Digits { width, any: true })
+    }
+
+    pub fn raw(self, name: impl Into<String>, width: usize) -> Self {
+        self.cell(name, Cell::Raw { width })
+    }
+
+    /// A CBOR text of up to `width` bytes with its head.
+    pub fn cbor_text_up_to(self, name: impl Into<String>, width: usize) -> Self {
+        self.cell(name, Cell::CborText { width })
+    }
+
+    /// The length of the padded text.
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.cells.iter().map(|c| c.0.width()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.len() == 0
     }
 
-    /// Where a hole starts, and its length.
+    /// Each cell with its place in the padded text.
+    fn placed(&self) -> impl Iterator<Item = (usize, Cell)> + '_ {
+        self.cells.iter().scan(0, |at, c| {
+            let here = *at;
+            *at += c.0.width();
+            Some((here, c.0))
+        })
+    }
+
+    /// Where a cell is in the padded text, and its width.
     pub fn find(&self, name: &str) -> Option<(usize, usize)> {
-        self.holes.iter().find(|h| h.0 == name).map(|h| (h.1, h.2))
+        let i = self.cells.iter().position(|c| c.1.as_deref() == Some(name))?;
+        self.placed().nth(i).map(|(at, c)| (at, c.width()))
     }
 
-    /// Whether `doc` is this template with its holes filled.
-    pub fn fits(&self, doc: &[u8]) -> bool {
-        doc.len() == self.bytes.len()
-            && doc.iter().zip(&self.bytes).all(|(&d, t)| match t {
-                Ok(b) => *b == d,
-                Err(Hole::Plain) => (32..128).contains(&d) && d != b'"' && d != b'\\',
-                Err(Hole::Raw) => true,
-            })
+    fn pads(&self) -> Vec<Pad> {
+        self.cells.iter().flat_map(|c| core::iter::repeat_n(c.0.pad(), c.0.width())).collect()
+    }
+
+    /// The cells of values of hidden lengths: place and longest filler (Lean `Form.gapsFrom`).
+    fn gaps(&self) -> Vec<(usize, usize)> {
+        self.placed().filter_map(|(at, c)| c.most().map(|m| (at, m))).collect()
+    }
+
+    /// The place and width of the text of a hidden length in a CBOR item (Lean `Form.cborCell`).
+    fn cbor_cell(&self) -> Option<(usize, usize)> {
+        self.placed().find_map(|(at, c)| if let Cell::CborText { width } = c { Some((at, width)) } else { None })
+    }
+
+    /// `doc` in the cells of this form, if it is of it.
+    fn fill(&self, mut doc: &[u8]) -> Option<Filled> {
+        let (mut padded, mut gaps) = (Vec::with_capacity(self.len()), Vec::new());
+        for &(cell, _) in &self.cells {
+            let len = match cell {
+                Cell::Text { any: true, .. } => string_len(doc)?,
+                Cell::Digits { any: true, .. } => doc.iter().take_while(|b| b.is_ascii_digit()).count(),
+                Cell::CborText { .. } => match *doc.first()? {
+                    b @ 0x60..0x78 => 1 + (b - 0x60) as usize,
+                    0x78 => 2 + usize::from(*doc.get(1).filter(|n| **n >= 24)?),
+                    _ => return None,
+                },
+                _ => cell.width(),
+            };
+            let (value, rest) = doc.split_at_checked(len)?;
+            let ok = match cell {
+                Cell::Lit(b) => value == [b],
+                Cell::Text { .. } => string_len(&[value, b"\""].concat()) == Some(len),
+                Cell::Digits { .. } => len > 0 && value.iter().all(u8::is_ascii_digit),
+                Cell::Raw { .. } | Cell::CborText { .. } => true,
+            };
+            let gap = cell.width().checked_sub(len).filter(|_| ok)?;
+            if cell.most().is_some() {
+                gaps.push(gap);
+            }
+            padded.resize(padded.len() + gap, FILL);
+            padded.extend_from_slice(value);
+            doc = rest;
+        }
+        doc.is_empty().then_some(Filled { padded, gaps })
+    }
+
+    /// What a verifier checks of a JSON form (Lean `JsonOk`, `Form.Once`, and that `JsonText.lex` takes it): a string's cell is inside a string and
+    /// a number's is outside; no two strings' cells touch; a value of a hidden length ends at a byte it cannot have; and the digits of each number's cell
+    /// are read by one of `nums`.
+    fn json_ok(&self, nums: &[&Num]) -> bool {
+        // `None` outside a string, and in one whether a backslash is open.
+        let mut string: Option<bool> = None;
+        let mut before = None;
+        for (i, (at, cell)) in self.placed().enumerate() {
+            let next = match self.cells.get(i + 1) {
+                Some((Cell::Lit(b), _)) => Some(*b),
+                _ => None,
+            };
+            let ok = match cell {
+                Cell::Lit(b) => {
+                    string = match (string, b) {
+                        (None, b'"') => Some(false),
+                        (None, _) => None,
+                        (Some(false), b'"') => None,
+                        (Some(open), _) => Some(b == b'\\' && !open),
+                    };
+                    b >= 32 || string.is_none()
+                }
+                Cell::Text { any, .. } => string == Some(false) && !matches!(before, Some(Cell::Text { .. })) && next.is_some_and(|b| !any || b == b'"'),
+                Cell::Digits { width, any } => {
+                    string.is_none()
+                        && width > 0
+                        && (!any || next.is_some_and(|b| !b.is_ascii_digit()))
+                        && nums.iter().any(|n| n.off <= at && at + width <= n.off + NUM_WINDOW && (0..width).all(|j| n.act(at + j - n.off)))
+                }
+                Cell::Raw { .. } | Cell::CborText { .. } => false,
+            };
+            if !ok {
+                return false;
+            }
+            before = Some(cell);
+        }
+        string.is_none()
+    }
+
+    /// What a verifier checks of the form of a CBOR document; of a signed item, that it is `D8 18 58`, its length, and an item in which at most one
+    /// text is of a hidden length (Lean `Form.Cbor`, `ItemForm`, `CborOk`).
+    fn cbor_ok(&self, item: bool) -> bool {
+        let cells: Vec<Cell> = self.cells.iter().map(|c| c.0).collect();
+        let texts = cells.iter().filter(|c| matches!(c, Cell::CborText { .. })).count();
+        let kinds = cells.iter().all(|c| matches!(c, Cell::Lit(_) | Cell::Raw { .. } | Cell::CborText { width: 1..256 }));
+        let head = [Cell::Lit(0xD8), Cell::Lit(0x18), Cell::Lit(0x58), Cell::Raw { width: 1 }];
+        kinds && texts <= usize::from(item) && (!item || cells.starts_with(&head) && self.len() <= 256 && self.gaps().iter().all(|g| 4 + g.1 <= self.len()))
     }
 }
 
@@ -175,8 +361,8 @@ pub struct Profile {
     /// `Sig_structure` up to the security object.
     pub header: Vec<u8>,
     /// The signed document: the JWT's payload, or the mobile security object.
-    pub doc: Template,
-    /// Holes of `doc` that hold disclosure digests, and the holder key's coordinates.
+    pub doc: Form,
+    /// Cells of `doc` that hold disclosure digests, and the holder key's coordinates.
     pub digests: Vec<String>,
     pub key_x: String,
     pub key_y: String,
@@ -200,20 +386,25 @@ impl Profile {
         shake32(&m)
     }
 
-    /// The schema of the outputs: this profile and the template of the first opened claim, whose salt seeds the
+    /// The schema of the outputs: this profile and the form of the first opened claim, whose salt seeds the
     /// pseudonym. Two requests that open different first claims have different pseudonyms, so a scope's
     /// policy must fix this value.
-    pub fn schema_id(&self, first: &Template) -> u64 {
-        let mut m = b"DRGVC/SCHEMA/v1".to_vec();
+    pub fn schema_id(&self, first: &Form) -> u64 {
+        let mut m = b"DRGVC/SCHEMA/v2".to_vec();
         m.push(self.format as u8);
         m.extend_from_slice(&self.issuer_pk_digest());
         for t in [&self.doc, first] {
-            m.extend_from_slice(&(t.len() as u64).to_le_bytes());
-            for b in &t.bytes {
-                m.extend_from_slice(&match b {
-                    Ok(b) => [0, *b],
-                    Err(k) => [1 + *k as u8, 0],
-                });
+            m.extend_from_slice(&(t.cells.len() as u64).to_le_bytes());
+            for (c, _) in &t.cells {
+                let (kind, value) = match *c {
+                    Cell::Lit(b) => (0, b as u32),
+                    Cell::Text { width, any } => (1 + any as u8, width as u32),
+                    Cell::Digits { width, any } => (3 + any as u8, width as u32),
+                    Cell::Raw { width } => (5, width as u32),
+                    Cell::CborText { width } => (6, width as u32),
+                };
+                m.push(kind);
+                m.extend_from_slice(&value.to_le_bytes());
             }
         }
         m.extend_from_slice(&self.header);
@@ -227,7 +418,7 @@ fn shake32(m: &[u8]) -> [u8; 32] {
     out
 }
 
-/// A number read from up to [`NUM_WINDOW`] bytes of a document, and its range.
+/// A number read from up to [`NUM_WINDOW`] bytes of a padded document, and its range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Num {
     pub off: usize,
@@ -243,15 +434,15 @@ impl Num {
         Self { off: 0, digits: Vec::new(), lo: 0, hi: 0 }
     }
 
-    /// The digits of a hole that is a decimal numeral.
-    pub fn numeral(t: &Template, hole: &str, lo: u64, hi: u64) -> Option<Self> {
-        let (off, len) = t.find(hole)?;
+    /// The digits of a cell that is a decimal numeral. Where its length is hidden, the filler reads as leading zeros.
+    pub fn numeral(t: &Form, cell: &str, lo: u64, hi: u64) -> Option<Self> {
+        let (off, len) = t.find(cell)?;
         (len <= 19).then(|| Self { off, digits: vec![true; len], lo, hi })
     }
 
-    /// A date or time in a hole (`1990-05-17`, `2026-12-23T18:00:00Z`) read as its digits in order.
-    pub fn date(t: &Template, hole: &str, lo: u64, hi: u64) -> Option<Self> {
-        let (off, len) = t.find(hole)?;
+    /// A date or time in a cell (`1990-05-17`, `2026-12-23T18:00:00Z`) read as its digits in order.
+    pub fn date(t: &Form, cell: &str, lo: u64, hi: u64) -> Option<Self> {
+        let (off, len) = t.find(cell)?;
         let digits: Vec<bool> = b"0000-00-00T00:00:00Z".iter().take(len).map(|&b| b == b'0').collect();
         (len == 10 || len == 20).then_some(Self { off, digits, lo, hi })
     }
@@ -273,13 +464,18 @@ impl Num {
     fn words(&self) -> [u64; 3] {
         [self.off as u64, self.lo, self.hi]
     }
+
+    /// Its place, its range and which bytes are its digits.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        self.words().iter().flat_map(|w| w.to_le_bytes()).chain((0..NUM_WINDOW).map(|p| self.act(p) as u8)).collect()
+    }
 }
 
-/// A claim to open: the template of its disclosure and the range of its number. A claim whose value is
-/// revealed, or must equal a given one, has it as a literal of the template.
+/// A claim to open: the form of its disclosure and the range of its number. A claim whose value is
+/// revealed, or must equal a given one, has it as literals of the form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
-    pub template: Template,
+    pub form: Form,
     pub num: Num,
 }
 
@@ -289,7 +485,7 @@ pub struct Request {
     pub claims: [Claim; ITEMS],
     /// Numbers of the document: expiry, start of validity, issue time.
     pub nums: [Num; DOC_NUMS],
-    /// The hole of the first claim's template with the issuer's salt; its first 32 bytes from there seed
+    /// The cell of the first claim's form with the issuer's salt; its first 32 bytes from there seed
     /// the pseudonym.
     pub salt: String,
     pub issuer_epoch: u64,
@@ -422,14 +618,34 @@ pub fn mso_header(len: usize) -> Vec<u8> {
 // The circuit
 // ------------------------------------------------------------------------------------------------
 
+/// The capacity for one text (Lean `Shape`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    k: usize,
+    q: usize,
+    r: usize,
+    v: usize,
+    gb: usize,
+}
+
+impl Shape {
+    /// Words of a document.
+    fn w(self) -> usize {
+        3 * self.q
+    }
+
+    /// Words of a set of places in it.
+    fn bw(self) -> usize {
+        self.w().div_ceil(16)
+    }
+}
+
 /// The Lean `Size` and the places `standard-vc-emit` wrote (`.map`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Map {
     b64: bool,
-    k: usize,
-    q: usize,
-    ki: usize,
-    qi: usize,
+    doc: Shape,
+    item: Shape,
     words: usize,
     regions: Vec<usize>,
     e: usize,
@@ -446,13 +662,15 @@ impl Map {
             l.split(' ').map(|v| v.parse().ok()).collect()
         };
         let size = line("size")?;
+        let shape = |i: usize| match size.get(i..i + 5)? {
+            &[k, q, r, v, gb] => Some(Shape { k, q, r, v, gb }),
+            _ => None,
+        };
         let one = |n: &str| line(n)?.first().copied();
         Some(Self {
             b64: *size.first()? == 1,
-            k: *size.get(1)?,
-            q: *size.get(2)?,
-            ki: *size.get(3)?,
-            qi: *size.get(4)?,
+            doc: shape(1)?,
+            item: shape(6)?,
             words: one("words")?,
             regions: line("regions")?,
             e: one("e")?,
@@ -466,10 +684,6 @@ impl Map {
     /// Where public region `k` starts (Lean `R`).
     fn region(&self, k: usize) -> usize {
         self.regions[..k].iter().sum()
-    }
-
-    fn text_words(&self, q: usize) -> usize {
-        if self.b64 { 4 * q } else { 3 * q }
     }
 }
 
@@ -519,24 +733,18 @@ impl StandardVcCircuit {
 }
 
 /// The public regions of Lean `Stmt.regions`.
-const REGIONS: usize = 38;
+const REGIONS: usize = 41;
 
-/// The bytes of one hashed text and SHA-256's padding, as template bytes.
-fn padded(prefix: &[u8], text: usize, hashed_before: usize, blocks: usize) -> Option<(Vec<Option<u8>>, usize)> {
-    let len = prefix.len() + text;
-    let total = hashed_before + len;
-    let end = (total + 8) / 64 + 1;
-    let own = end - hashed_before / 64;
-    if own > blocks {
-        return None;
+/// A hashed text with SHA-256's padding, to `blocks` blocks. `before` bytes were hashed outside.
+fn message(mut b: Vec<u8>, before: usize, blocks: usize) -> impl Iterator<Item = u64> {
+    let total = before + b.len();
+    b.push(0x80);
+    while (before + b.len()) % 64 != 56 {
+        b.push(0);
     }
-    let mut out: Vec<Option<u8>> = prefix.iter().map(|&b| Some(b)).collect();
-    out.resize(len, None);
-    out.push(Some(0x80));
-    out.resize(64 * own - 8, Some(0));
-    out.extend((8 * total as u64).to_be_bytes().map(Some));
-    out.resize(64 * blocks, None);
-    Some((out, own))
+    b.extend((8 * total as u64).to_be_bytes());
+    b.resize(64 * blocks, 0);
+    be32(b.into_iter())
 }
 
 fn be32(bytes: impl Iterator<Item = u8>) -> impl Iterator<Item = u64> {
@@ -557,11 +765,9 @@ fn pack_mask(words: usize, act: impl Fn(usize) -> bool) -> Vec<u64> {
     be32((0..4 * words).map(|p| if act(p) { 255 } else { 0 })).collect()
 }
 
-/// A document template's literal bytes; past its end, zeros when the text is base64url (Lean `LenOk.zero`).
-fn doc_lits(t: &Template, words: usize, b64: bool) -> Vec<Option<u8>> {
-    let mut l: Vec<Option<u8>> = t.bytes.iter().map(|b| b.ok()).collect();
-    l.resize(4 * words, b64.then_some(0));
-    l
+/// Lean `packBits`.
+fn pack_bits(words: usize, f: impl Fn(usize) -> bool) -> Vec<u64> {
+    (0..words).map(|j| (0..64).filter(|i| f(64 * j + i)).fold(0, |w, i| w | 1 << i)).collect()
 }
 
 fn text_len(b64: bool, len: usize) -> usize {
@@ -573,81 +779,85 @@ fn words32(b: &[u8; 32]) -> [u64; 4] {
 }
 
 impl StandardVcCircuit {
-    /// The public words of a statement (Lean `Stmt.pubIo`), after the checks of Lean `StmtOk`.
+    /// The public words of a form whose text starts `start` bytes into a block, after `before` bytes (Lean `sheetRegions`), after the checks of Lean `FormOk`.
+    fn sheet(&self, h: Shape, f: &Form, start: usize, before: usize) -> Result<Vec<Vec<u64>>, StandardVcError> {
+        let bad = StandardVcError::Statement;
+        let (len, gaps, pads) = (f.len(), f.gaps(), f.pads());
+        let text = start + text_len(self.map.b64, len);
+        if len > 4 * h.w() || (text + 8) / 64 + 1 > h.k || text >= 1 << h.r || before + text >= 1 << 16 {
+            return Err(bad("a document is longer than the circuit's"));
+        }
+        if gaps.len() > h.v || gaps.iter().any(|g| g.1 >= 1 << h.gb) {
+            return Err(bad("more or wider values of hidden lengths than the circuit's"));
+        }
+        let gap = |v: usize| gaps.get(v).copied().unwrap_or((len, 0));
+        let mut lits: Vec<Option<u8>> = pads.iter().map(|p| if let Pad::Lit(b) = p { Some(*b) } else { None }).collect();
+        lits.resize(4 * h.w(), Some(0));
+        Ok(vec![
+            pack_lits(&lits, h.w()),
+            pack_bits(h.bw(), |p| pads.get(p) == Some(&Pad::Text)),
+            (0..h.v).map(|v| gap(v).1 as u64).collect(),
+            (0..h.v).flat_map(|v| pack_bits(h.bw(), move |p| gap(v).0 <= p)).collect(),
+            vec![len as u64, start as u64, 8 * before as u64],
+        ])
+    }
+
+    /// The public words of a statement (Lean `Stmt.pubIo`), after the checks of Lean `StmtOk` and `Readable`. They are a function of the profile, the
+    /// request and the outputs.
     fn pub_io(&self, p: &Profile, r: &Request, o: &Outputs, holder_digest: &[u8; 32]) -> Result<Vec<u64>, StandardVcError> {
         let m = &self.map;
         let bad = StandardVcError::Statement;
+        let first = &r.claims[0].form;
+        let readable = if m.b64 {
+            p.doc.json_ok(&r.nums.each_ref()) && r.claims.iter().all(|c| c.form.json_ok(&[&c.num]))
+        } else {
+            p.doc.cbor_ok(false) && r.claims.iter().all(|c| c.form.cbor_ok(true))
+        };
+        if !readable {
+            return Err(bad("a form that is no JSON or CBOR with its cells inside values"));
+        }
         let before = p.header.len() / 64 * 64;
         let (outside, head) = p.header.split_at(before);
-        let (w, wi) = (3 * m.q, 3 * m.qi);
-        let text = text_len(m.b64, p.doc.len());
-        if p.doc.len() > 4 * w {
-            return Err(bad("the document is longer than the circuit's"));
-        }
-        let (msg, own) = padded(head, text, before, m.k).ok_or(bad("the signed message is longer than the circuit's"))?;
         let mut h = dsig_realcrypto::sha256::H0;
         for b in outside.chunks_exact(64) {
             compress(&mut h, b.try_into().unwrap());
         }
-        let offset = |t: &Template, name: &str, len: usize, why: &'static str| {
-            t.find(name).filter(|f| f.1 >= len && f.0 < 4096).map(|f| f.0).ok_or(bad(why))
-        };
+        let offset = |t: &Form, name: &str, len: usize, why: &'static str| t.find(name).filter(|f| f.1 >= len && f.0 < 4096).map(|f| f.0).ok_or(bad(why));
         let written = if m.b64 { 43 } else { 32 };
         if p.digests.is_empty() || p.digests.len() > SLOTS {
             return Err(bad("between 1 and 64 digest places"));
         }
         let mut slots = Vec::with_capacity(SLOTS);
         for d in &p.digests {
-            slots.push(offset(&p.doc, d, written, "a digest hole")? as u64);
+            slots.push(offset(&p.doc, d, written, "a digest's cell")? as u64);
         }
         slots.resize(SLOTS, slots[0]);
         let num = |n: &Num, cap: usize| {
             if n.digits.len() > NUM_WINDOW || n.digits.iter().filter(|&&d| d).count() > 19 || n.off >= cap || n.lo > n.hi {
                 return Err(bad("a number's window or range"));
             }
-            Ok((n.words().to_vec(), pack_mask(NUM_WINDOW / 4, |p| n.act(p))))
+            Ok([n.words().to_vec(), pack_mask(NUM_WINDOW / 4, |p| n.act(p))])
         };
-        let one_hot = |j: usize, n: usize| (0..n).map(|i| if i == j { u64::MAX } else { 0 }).collect::<Vec<_>>();
-        let salt = offset(&r.claims[0].template, &r.salt, 1, "the salt's hole")?;
-        if salt + 32 > r.claims[0].template.len() || salt >= 256 {
+        let salt = offset(first, &r.salt, 1, "the salt's cell")?;
+        // The salt's bytes are at the same places in every opening, whatever the lengths around them (Lean `blind_once`).
+        if salt + 32 > first.len() || salt >= 256 {
             return Err(bad("32 bytes from the salt on"));
         }
-        let nc = m.text_words(m.q);
-        let mut regions: Vec<Vec<u64>> = vec![
-            pack_lits(&msg, 16 * m.k),
-            one_hot(own - 1, m.k),
-            pack_mask(nc, |p| p < text),
-            pack_lits(&doc_lits(&p.doc, w, m.b64), w),
-            pack_mask(w, |q| p.doc.bytes.get(q) == Some(&Err(Hole::Plain))),
-            slots,
-            h.iter().map(|&x| x as u64).collect(),
-            vec![
-                head.len() as u64,
-                offset(&p.doc, &p.key_x, written, "the key's x hole")? as u64,
-                offset(&p.doc, &p.key_y, written, "the key's y hole")? as u64,
-                salt as u64,
-            ],
-        ];
+        let (x, y) = (offset(&p.doc, &p.key_x, written, "the key's x cell")?, offset(&p.doc, &p.key_y, written, "the key's y cell")?);
+        if x.max(y) + 43 > p.doc.len() {
+            return Err(bad("the key at the very end of the document"));
+        }
+        let head_lits: Vec<Option<u8>> = head.iter().map(|&b| Some(b)).collect();
+        let mut regions = vec![pack_lits(&head_lits, 16)];
+        regions.extend(self.sheet(m.doc, &p.doc, head.len(), before)?);
+        regions.extend([slots, h.iter().map(|&x| x as u64).collect(), vec![x as u64, y as u64, salt as u64]]);
         for n in &r.nums {
-            let (a, b) = num(n, 4096)?;
-            regions.extend([a, b]);
+            regions.extend(num(n, 4096)?);
         }
         for c in &r.claims {
-            let len = text_len(m.b64, c.template.len());
-            if c.template.len() > 4 * wi {
-                return Err(bad("a disclosure is longer than the circuit's"));
-            }
-            let (msg, own) = padded(&[], len, 0, m.ki).ok_or(bad("a disclosure is longer than the circuit's"))?;
-            let (a, b) = num(&c.num, 256)?;
-            regions.extend([
-                pack_lits(&msg, 16 * m.ki),
-                one_hot(own - 1, m.ki),
-                pack_mask(m.text_words(m.qi), |p| p < len),
-                pack_lits(&doc_lits(&c.template, wi, m.b64), wi),
-                pack_mask(wi, |q| c.template.bytes.get(q) == Some(&Err(Hole::Plain))),
-                a,
-                b,
-            ]);
+            regions.extend(self.sheet(m.item, &c.form, 0, 0)?);
+            regions.extend(num(&c.num, 256)?);
+            regions.push(c.form.cbor_cell().map_or(vec![0; 3], |(at, width)| vec![u64::MAX, at as u64, width as u64]));
         }
         regions.extend([
             words32(&o.issuer_pk_digest).to_vec(),
@@ -667,12 +877,42 @@ impl StandardVcCircuit {
         Ok(regions.concat())
     }
 
+    /// The prover's words of one text, in the order of Lean `TextOut.inputs`: `doc` is what `f` was filled with, `before` how many bytes were hashed outside
+    /// and `head` those between them and the text.
+    fn text_inputs(&self, h: Shape, form: &Form, f: &Filled, doc: &[u8], before: usize, head: &[u8]) -> Vec<u64> {
+        let b64 = self.map.b64;
+        let text = if b64 { base64url(doc).into_bytes() } else { doc.to_vec() };
+        let mut out: Vec<u64> = message([head, &text].concat(), before, h.k).collect();
+        let mut padded = f.padded.clone();
+        padded.resize(4 * h.w(), 0);
+        out.extend(be32(padded.iter().copied()));
+        // Where a backslash is open in a string (Lean `strCheck`).
+        let (pads, mut open) = (form.pads(), false);
+        let esc: Vec<u8> = padded
+            .iter()
+            .enumerate()
+            .map(|(p, &c)| {
+                open = pads.get(p) == Some(&Pad::Text) && c == b'\\' && !open;
+                (open as u8) << 7
+            })
+            .collect();
+        out.extend(be32(esc.into_iter()));
+        out.extend((0..h.v).map(|v| f.gaps.get(v).copied().unwrap_or(0) as u64));
+        out.push(doc.len() as u64);
+        if b64 {
+            // `3 t + r = 4 L + 2`.
+            let n = 4 * doc.len() as u64 + 2;
+            out.extend([n / 3, n % 3]);
+        }
+        out
+    }
+
     /// The equations of both links, at the table positions of `plan`.
     fn link(&self, plan: &SlabCircuitPlan<'_>, links: &[([u8; 40], [u128; REPS]); 2]) -> LinearBitsCo {
         let m = &self.map;
         // Bit `k` of a 32-byte big-endian number held four bytes to a word from `base`.
         let number = |base: usize| (0..256).map(move |k| (base + 7 - k / 32, k % 32));
-        let sides = [[m.region(35), m.region(36), m.e], [m.x, m.y, m.region(37)]];
+        let sides = [[m.region(38), m.region(39), m.e], [m.x, m.y, m.region(40)]];
         let (mut forms, mut header) = (Vec::new(), Vec::new());
         for (l, ((challenge, macs), side)) in links.iter().zip(sides).enumerate() {
             let shared: Vec<usize> = side.into_iter().flat_map(number).map(|(w, b)| plan.bit_position(w, b)).collect();
@@ -732,6 +972,64 @@ impl Presentation {
             + self.signatures.iter().map(P256LinkedProof::byte_len).sum::<usize>()
             + 2 * 16 * REPS
     }
+
+    const MAGIC: &'static [u8; 4] = b"SVP1";
+
+    /// `SVP1`, the tier, the holder's message, the four proofs each after its length, and the MACs. The outputs are not in it: whoever carries
+    /// it has them beside it.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.raw(Self::MAGIC);
+        w.u8(self.tier.id());
+        match &self.holder {
+            HolderMessage::KeyBindingJwt { aud, iat } => {
+                w.u8(0);
+                w.blob(aud.as_bytes());
+                w.u64(*iat);
+            }
+            HolderMessage::WebAuthn { rp_id, origin, authenticator_data, client_data_json } => {
+                w.u8(1);
+                [rp_id.as_bytes(), origin.as_bytes(), authenticator_data, client_data_json].iter().for_each(|b| w.blob(b));
+            }
+            HolderMessage::MdocDevice { doc_type } => {
+                w.u8(2);
+                w.blob(doc_type.as_bytes());
+            }
+        }
+        [self.proof.to_bytes(), self.link.to_bytes(), self.signatures[0].to_bytes(), self.signatures[1].to_bytes()].iter().for_each(|b| w.blob(b));
+        self.macs.iter().flatten().for_each(|m| w.u128(*m));
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8], scope_tag: [u8; 32], bus_port_commit: [u8; 32]) -> Result<Self, WireError> {
+        const TEXT: usize = 1 << 12;
+        const PROOF: usize = 1 << 21;
+        let bad = WireError::Invalid;
+        let mut r = WireReader::new(b.strip_prefix(Self::MAGIC).ok_or(bad("a standard presentation"))?)?;
+        let tier = BinZkProfile::from_id(r.u8()?).ok_or(bad("a proof profile"))?;
+        let text = |r: &mut WireReader<'_>| String::from_utf8(r.blob(TEXT)?.to_vec()).map_err(|_| bad("a text"));
+        let holder = match r.u8()? {
+            0 => HolderMessage::KeyBindingJwt { aud: text(&mut r)?, iat: r.u64()? },
+            1 => HolderMessage::WebAuthn {
+                rp_id: text(&mut r)?,
+                origin: text(&mut r)?,
+                authenticator_data: r.blob(TEXT)?.to_vec(),
+                client_data_json: r.blob(TEXT)?.to_vec(),
+            },
+            2 => HolderMessage::MdocDevice { doc_type: text(&mut r)? },
+            _ => return Err(bad("a holder's message")),
+        };
+        let proof = SlabCircuitProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a circuit's proof"))?;
+        let link = LinkProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a link's proof"))?;
+        let mut signature = || P256LinkedProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a signature's proof"));
+        let signatures = [signature()?, signature()?];
+        let mut macs = [[0u128; REPS]; 2];
+        for m in macs.iter_mut().flatten() {
+            *m = u128::from_le_bytes(r.arr()?);
+        }
+        r.end()?;
+        Ok(Self { tier, scope_tag, bus_port_commit, holder, proof, link, signatures, macs })
+    }
 }
 
 /// A presentation waiting for the holder's signature on [`Pending::challenge`].
@@ -742,7 +1040,9 @@ pub struct Pending<'a> {
     credential: &'a Credential,
     pub outputs: Outputs,
     bus_salt: [u8; 32],
-    items: [Vec<u8>; ITEMS],
+    /// The document and the opened claims in their forms, and the claims' bytes.
+    filled: Filled,
+    items: [(Vec<u8>, Filled); ITEMS],
     slots: [usize; ITEMS],
     key: ([u8; 32], [u8; 32]),
     e: [u8; 32],
@@ -752,13 +1052,10 @@ pub struct Pending<'a> {
 fn holder_challenge(p: &Profile, r: &Request, o: &Outputs) -> [u8; 32] {
     let mut m = CHALLENGE_TAG.to_vec();
     m.extend_from_slice(&o.issuer_pk_digest);
-    m.extend_from_slice(&p.schema_id(&r.claims[0].template).to_le_bytes());
-    m.extend_from_slice(&p.schema_id(&r.claims[1].template).to_le_bytes());
+    m.extend_from_slice(&p.schema_id(&r.claims[0].form).to_le_bytes());
+    m.extend_from_slice(&p.schema_id(&r.claims[1].form).to_le_bytes());
     for n in r.nums.iter().chain(r.claims.iter().map(|c| &c.num)) {
-        for w in n.words() {
-            m.extend_from_slice(&w.to_le_bytes());
-        }
-        m.extend((0..NUM_WINDOW).map(|p| n.act(p) as u8));
+        m.extend(n.to_bytes());
     }
     for w in [o.schema_id, o.issuer_epoch, o.eff_budget, o.eff_ops, o.bus_schema] {
         m.extend_from_slice(&w.to_le_bytes());
@@ -774,7 +1071,7 @@ impl Request {
     fn outputs(&self, p: &Profile, scope_tag: [u8; 32], bus_port_commit: [u8; 32]) -> Outputs {
         Outputs {
             issuer_pk_digest: p.issuer_pk_digest(),
-            schema_id: p.schema_id(&self.claims[0].template),
+            schema_id: p.schema_id(&self.claims[0].form),
             issuer_epoch: self.issuer_epoch,
             scope: self.scope,
             scope_tag,
@@ -809,33 +1106,32 @@ impl<'a> Pending<'a> {
         let circuit = StandardVcCircuit::get(profile.format)?;
         let b64 = circuit.map.b64;
         let doc = &credential.doc;
-        if !profile.doc.fits(doc) {
-            return Err(StandardVcError::Credential("the signed document does not fit the profile"));
-        }
+        let filled = cred(profile.doc.fill(doc), "the signed document is not of the profile's form")?;
+        let padded = &filled.padded;
         let read32 = |off: usize| -> Option<[u8; 32]> {
-            if b64 { base64url_decode(doc.get(off..off + 43)?)?.try_into().ok() } else { doc.get(off..off + 32)?.try_into().ok() }
+            if b64 { base64url_decode(padded.get(off..off + 43)?)?.try_into().ok() } else { padded.get(off..off + 32)?.try_into().ok() }
         };
         let place = |name: &str| profile.doc.find(name).map(|h| h.0);
         let digests: Vec<Option<[u8; 32]>> = profile.digests.iter().map(|d| place(d).and_then(read32)).collect();
-        let mut items: [Vec<u8>; ITEMS] = Default::default();
+        let mut items = Vec::with_capacity(ITEMS);
         let mut slots = [0usize; ITEMS];
         let mut attrs = [0u64; UNIFORM_VC_ATTRS];
         for (i, (text, claim)) in credential.disclosures.iter().zip(&request.claims).enumerate() {
             let d = sha256(text);
             slots[i] = cred(digests.iter().position(|x| *x == Some(d)), "a disclosure's digest is not in the document")?;
-            items[i] = if b64 { cred(base64url_decode(text), "a disclosure is not base64url")? } else { text.clone() };
-            if !claim.template.fits(&items[i]) {
-                return Err(StandardVcError::Credential("a disclosure does not fit the request"));
-            }
-            attrs[i] = cred(claim.num.read(&items[i]), "a claim is out of its range")?;
+            let bytes = if b64 { cred(base64url_decode(text), "a disclosure is not base64url")? } else { text.clone() };
+            let item = cred(claim.form.fill(&bytes), "a disclosure is not of the request's form")?;
+            attrs[i] = cred(claim.num.read(&item.padded), "a claim is out of its range")?;
+            items.push((bytes, item));
         }
         for (i, n) in request.nums.iter().enumerate() {
-            attrs[ITEMS + i] = cred(n.read(doc), "the credential is outside the validity the request asks")?;
+            attrs[ITEMS + i] = cred(n.read(&filled.padded), "the credential is outside the validity the request asks")?;
         }
         let x = cred(place(&profile.key_x).and_then(read32), "the holder key's x")?;
         let y = cred(place(&profile.key_y).and_then(read32), "the holder key's y")?;
-        let salt = cred(request.claims[0].template.find(&request.salt), "the salt's hole")?.0;
-        let salt = cred(items[0].get(salt..salt + 32), "32 bytes from the salt on")?;
+        let items: [(Vec<u8>, Filled); ITEMS] = items.try_into().ok().expect("as many claims");
+        let salt = cred(request.claims[0].form.find(&request.salt), "the salt's cell")?.0;
+        let salt = cred(items[0].1.padded.get(salt..salt + 32), "32 bytes from the salt on")?;
         let blind = cred_blind(salt, &x, &y);
         let mut bus_salt = [0u8; 32];
         rng.fill(&mut bus_salt);
@@ -846,7 +1142,7 @@ impl<'a> Pending<'a> {
         outputs.scope_tag = vc_scope_nullifier(outputs.schema_id, &blind, &outputs.scope);
         outputs.bus_port_commit =
             vc_bus_port_commit(outputs.bus_schema, &leaf, &outputs.leaf_holder, outputs.eff_budget, outputs.eff_ops, &bus_salt);
-        Ok(Self { circuit, profile, request, credential, outputs, bus_salt, items, slots, key: (x, y), e })
+        Ok(Self { circuit, profile, request, credential, outputs, bus_salt, filled, items, slots, key: (x, y), e })
     }
 
     /// What the holder's device signs, wrapped as a [`HolderMessage`].
@@ -868,26 +1164,18 @@ impl<'a> Pending<'a> {
         });
         // The inputs, in the order of Lean `inputs`.
         let mut values = pub_io.clone();
-        let text = |b: &[u8]| if m.b64 { base64url(b).into_bytes() } else { b.to_vec() };
-        let before = self.profile.header.len() / 64 * 64;
-        let message = |hashed: Vec<u8>, before: usize, blocks: usize| {
-            let total = before + hashed.len();
-            let mut b = hashed;
-            b.push(0x80);
-            while (before + b.len()) % 64 != 56 {
-                b.push(0);
-            }
-            b.extend((8 * total as u64).to_be_bytes());
-            b.resize(64 * blocks, 0);
-            be32(b.into_iter())
-        };
-        values.extend(message([&self.profile.header[before..], &text(&self.credential.doc)].concat(), before, m.k));
         values.extend(words32(&self.bus_salt));
         values.extend(masks.iter().flatten().flat_map(|&b| [b as u64, (b >> 64) as u64]));
-        let slot_base = m.region(5);
-        for i in 0..ITEMS {
-            values.extend(message(text(&self.items[i]), 0, m.ki));
+        let before = self.profile.header.len() / 64 * 64;
+        values.extend(c.text_inputs(m.doc, &self.profile.doc, &self.filled, &self.credential.doc, before, &self.profile.header[before..]));
+        let slot_base = m.region(6);
+        for (i, (bytes, item)) in self.items.iter().enumerate() {
+            let form = &self.request.claims[i].form;
+            values.extend(c.text_inputs(m.item, form, item, bytes, 0, &[]));
             values.extend([self.slots[i] as u64, pub_io[slot_base + self.slots[i]]]);
+            if !m.b64 {
+                values.push(form.cbor_cell().map_or(0, |(_, width)| (width - item.gaps[0]) as u64));
+            }
         }
         if values.len() != pub_io.len() + m.inputs {
             return Err(StandardVcError::Descriptor("the inputs are not this circuit's"));

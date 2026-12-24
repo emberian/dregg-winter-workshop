@@ -2,14 +2,18 @@
 //! `solana_squared::credentials`: a credential opens a venue's door and says nothing else, a spent note is shown innocent without
 //! saying which, and a credential acts once in a scope, from whatever address.
 
+mod issuers;
+
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree};
 use dsig_binfield::BinZkProfile;
+use dsig_field::rng::XofRng;
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
 use panzk_zkvm::solana_squared::credentials::{
-    Admission, Credential, CredentialPolicy, Issuer, Refused, ScopedActionBook, Sets, Standing, admission_for_spend, admit_spend, claim, door_scope, present,
+    Admission, Credential, CredentialPolicy, Issuer, Refused, Presentation, ScopedActionBook, Sets, Standing, StandardPolicy, Venue, admission_for_spend, admit_spend, claim, door_scope, present,
     scope_id,
 };
 use panzk_zkvm::solana_squared::shielded_note::{Owned, Spending, note_asset, owner_of};
+use panzk_zkvm::standard_vc::{self, Format, HolderMessage, Pending};
 use panzk_zkvm::uniform_blind_vc::IssuerEraHeartbeat;
 
 const E80: BinZkProfile = BinZkProfile::Everyday80;
@@ -42,13 +46,14 @@ fn standing<'a>(heartbeats: &'a [IssuerEraHeartbeat], issuer: &'a Issuer, sets: 
 
 fn shown(p: &CredentialPolicy, c: &Credential, kind: &[u8], window: u64, subject: &[u8; 32], seed: u8) -> Admission {
     let presentation = present(p, c, &scope_id(&p.venue, kind, window), subject, None, [seed; 32]).unwrap();
-    Admission { presentation, innocence: None }
+    Admission { presentation: Presentation::UniformBlind(presentation), innocence: None }
 }
 
 #[test]
 fn a_credential_acts_once_in_a_scope_from_any_address_and_says_nothing_else() {
     let mut issuer = Issuer::new([3; 32], SCHEMA, 40).unwrap();
     let p = policy(&issuer, None);
+    let venue = Venue::from(p.clone());
     let alice = enrolled(&mut issuer, ADULT_HERE, 0xA11CE);
     let child = enrolled(&mut issuer, [17, 756, 1, 0, 0, 0], 0xC41D);
     let abroad = enrolled(&mut issuer, [40, 840, 1, 0, 0, 0], 0xAB0AD);
@@ -61,8 +66,8 @@ fn a_credential_acts_once_in_a_scope_from_any_address_and_says_nothing_else() {
 
     // The faucet of day 9 pays whoever Alice names.
     let a = shown(&p, &alice, b"faucet", 9, &to_alice, 1);
-    let st = a.presentation.statement;
-    let took = claim(&p, &s, &mut book, b"faucet", 9, &to_alice, &a).unwrap();
+    let st = a.presentation.uniform_blind().unwrap().statement;
+    let took = claim(&venue, &s, &mut book, b"faucet", 9, &to_alice, &a).unwrap();
     assert_eq!(took.tag, alice.tag(&scope_id(&p.venue, b"faucet", 9)));
     // What the receiver saw of her: the region and that she is a person, as the venue asks, and a zero for everything else.
     assert_eq!((st.disclose_mask, st.disclosed_attrs), (0b110, [0, 756, 1, 0, 0, 0]));
@@ -73,14 +78,14 @@ fn a_credential_acts_once_in_a_scope_from_any_address_and_says_nothing_else() {
 
     // A second payment that day, to another address and by another proof, is the same credential's.
     let b = shown(&p, &alice, b"faucet", 9, &to_mallory, 2);
-    let refused = claim(&p, &s, &mut book, b"faucet", 9, &to_mallory, &b).unwrap_err();
+    let refused = claim(&venue, &s, &mut book, b"faucet", 9, &to_mallory, &b).unwrap_err();
     assert_eq!((refused.clone(), refused.to_string()), (Refused::AlreadyActed, "This credential has already acted in this scope".to_string()));
     // Nor does the first proof pay somebody else: it is bound to whom it named.
     let mut other = ScopedActionBook::default();
-    assert!(matches!(claim(&p, &s, &mut other, b"faucet", 9, &to_mallory, &a), Err(Refused::Credential(_))));
+    assert!(matches!(claim(&venue, &s, &mut other, b"faucet", 9, &to_mallory, &a), Err(Refused::Credential(_))));
     // Day 10 and a poll are other scopes: she acts in each, under tags that have nothing in common with the first.
-    let day10 = claim(&p, &s, &mut book, b"faucet", 10, &to_alice, &shown(&p, &alice, b"faucet", 10, &to_alice, 3)).unwrap();
-    let poll = claim(&p, &s, &mut book, b"poll", 1, &[1; 32], &shown(&p, &alice, b"poll", 1, &[1; 32], 4)).unwrap();
+    let day10 = claim(&venue, &s, &mut book, b"faucet", 10, &to_alice, &shown(&p, &alice, b"faucet", 10, &to_alice, 3)).unwrap();
+    let poll = claim(&venue, &s, &mut book, b"poll", 1, &[1; 32], &shown(&p, &alice, b"poll", 1, &[1; 32], 4)).unwrap();
     assert!(took.tag != day10.tag && took.tag != poll.tag && day10.tag != poll.tag);
     assert_eq!(book.count(&scope_id(&p.venue, b"faucet", 9)), 1);
     assert_eq!(ScopedActionBook::from_bytes(&book.to_bytes()), Some(book.clone()));
@@ -89,31 +94,32 @@ fn a_credential_acts_once_in_a_scope_from_any_address_and_says_nothing_else() {
     assert!(present(&p, &child, &scope_id(&p.venue, b"faucet", 9), &[0; 32], None, [5; 32]).unwrap_err().contains("first attribute"));
     let lax = CredentialPolicy { range: (0, 150), ..p.clone() };
     let c = shown(&lax, &child, b"faucet", 9, &[0xC4; 32], 6);
-    assert_eq!(claim(&p, &s, &mut book, b"faucet", 9, &[0xC4; 32], &c), Err(Refused::Range));
+    assert_eq!(claim(&venue, &s, &mut book, b"faucet", 9, &[0xC4; 32], &c), Err(Refused::Range));
     // Somebody of another region cannot show this one.
     let elsewhere = CredentialPolicy { shown: [0, 840, 1, 0, 0, 0], ..p.clone() };
     let d = shown(&elsewhere, &abroad, b"faucet", 9, &[0xAB; 32], 7);
-    assert_eq!(claim(&p, &s, &mut book, b"faucet", 9, &[0xAB; 32], &d), Err(Refused::Attribute(1)));
+    assert_eq!(claim(&venue, &s, &mut book, b"faucet", 9, &[0xAB; 32], &d), Err(Refused::Attribute(1)));
 
     // The issuer revokes Alice for day 11 before she comes.
     let day11 = scope_id(&p.venue, b"faucet", 11);
     let e = shown(&p, &alice, b"faucet", 11, &to_alice, 8);
     issuer.revoke(alice.slot, &[day11]).unwrap();
     let s = standing(&heartbeats, &issuer, None);
-    assert_eq!(claim(&p, &s, &mut book, b"faucet", 11, &to_alice, &e), Err(Refused::Revoked));
+    assert_eq!(claim(&venue, &s, &mut book, b"faucet", 11, &to_alice, &e), Err(Refused::Revoked));
     // In the next era she is in no tree, and a proof against the old one is stale.
     issuer.advance(41).unwrap();
     assert_eq!((issuer.enrolled(), issuer.credential(alice.slot).unwrap()), (2, None));
     let later = [issuer.word().unwrap().1];
     let s = standing(&later, &issuer, None);
     let f = shown(&p, &alice, b"faucet", 12, &to_alice, 9);
-    assert_eq!(claim(&p, &s, &mut book, b"faucet", 12, &to_alice, &f), Err(Refused::Stale));
+    assert_eq!(claim(&venue, &s, &mut book, b"faucet", 12, &to_alice, &f), Err(Refused::Stale));
 }
 
 #[test]
 fn a_gated_spend_shows_its_note_innocent_without_saying_which() {
     let mut issuer = Issuer::new([4; 32], SCHEMA, 40).unwrap();
     let p = policy(&issuer, Some(6));
+    let venue = Venue::from(p.clone());
     let alice = enrolled(&mut issuer, ADULT_HERE, 0xA11CE);
     let heartbeats = [issuer.word().unwrap().1];
 
@@ -146,7 +152,7 @@ fn a_gated_spend_shows_its_note_innocent_without_saying_which() {
     let sets = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
     let s = standing(&heartbeats, &issuer, Some(sets));
     let a = admission_for_spend(&p, &alice, 40, &spending, seed, Some((&clean, &bad)), [0xE1; 32]).unwrap();
-    let took = admit_spend(&p, &s, &pool_scope, &spend, &a).unwrap();
+    let took = admit_spend(&venue, &s, &pool_scope, &spend, &a).unwrap();
     assert_eq!(took.tag, alice.tag(&door_scope(&p, 40)));
     assert_ne!(took.port, [0; 32]);
     // What was handed in has neither the note's place nor its commitment.
@@ -154,23 +160,99 @@ fn a_gated_spend_shows_its_note_innocent_without_saying_which() {
     let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
     assert!(!has(&mine.commitment()) && !has(&mine.owner_root) && has(&spend.nullifiers[0]));
     let again = Admission::from_bytes(&bytes).unwrap();
-    assert_eq!(admit_spend(&p, &s, &pool_scope, &spend, &again), Ok(took));
+    assert_eq!(admit_spend(&venue, &s, &pool_scope, &spend, &again), Ok(took));
 
     // Without the notes' innocence nobody trades here, and another credential's admission is not this spend's.
     let bare = Admission { innocence: None, ..a.clone() };
-    assert!(matches!(admit_spend(&p, &s, &pool_scope, &spend, &bare), Err(Refused::Innocence(_))));
+    assert!(matches!(admit_spend(&venue, &s, &pool_scope, &spend, &bare), Err(Refused::Innocence(_))));
     let bob = enrolled(&mut issuer, [50, 756, 1, 0, 0, 0], 0xB0B);
     let both = [heartbeats[0].clone(), issuer.word().unwrap().1];
     let s2 = standing(&both, &issuer, Some(sets));
     let b = admission_for_spend(&p, &bob, 40, &spending, seed, Some((&clean, &bad)), [0xE2; 32]).unwrap();
-    assert!(admit_spend(&p, &s2, &pool_scope, &spend, &b).is_ok(), "a later tree of the era, beside the earlier one");
+    assert!(admit_spend(&venue, &s2, &pool_scope, &spend, &b).is_ok(), "a later tree of the era, beside the earlier one");
     let stolen = Admission { presentation: b.presentation.clone(), innocence: a.innocence.clone() };
-    assert_eq!(admit_spend(&p, &s2, &pool_scope, &spend, &stolen), Err(Refused::Innocence("it does not name this credential")));
+    assert_eq!(admit_spend(&venue, &s2, &pool_scope, &spend, &stolen), Err(Refused::Innocence("it does not name this credential")));
 
     // The publisher finds Alice's deposit bad. What she proved before is by sets that are no longer the venue's, and she has no new proof.
     bad.sanction_deposit(at.into()).unwrap();
     let now = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
     let s3 = standing(&heartbeats, &issuer, Some(now));
-    assert_eq!(admit_spend(&p, &s3, &pool_scope, &spend, &a), Err(Refused::Innocence("it is by other sets than the venue's are now")));
+    assert_eq!(admit_spend(&venue, &s3, &pool_scope, &spend, &a), Err(Refused::Innocence("it is by other sets than the venue's are now")));
     assert!(admission_for_spend(&p, &alice, 40, &spending, seed, Some((&clean, &bad)), [0xE3; 32]).unwrap_err().contains("bad set"));
+}
+
+/// The day of the venue: 2026-12-23.
+const TODAY: u64 = 20_810;
+
+/// A venue that takes its own issuer's credentials, and an SD-JWT and an mDL of others, each with an adult's date of birth.
+fn open_to_all(issuer: &Issuer, state: &issuers::Key, rng: &mut XofRng) -> Venue {
+    let standard = |profile, request: standard_vc::Request, until: &str, from: &str| StandardPolicy {
+        profile, claims: request.claims, salt: request.salt, until: until.into(), from: Some(from.into()), revoked: Default::default(),
+    };
+    let ((sp, sr, ..), (mp, mr, ..)) = (issuers::sd_jwt(rng, state, issuers::ADA), issuers::mdl(rng, state, issuers::ADA));
+    Venue { policy: policy(issuer, None), uniform_blind: true, sd_jwt: Some(standard(sp, sr, "exp", "iat")), mdl: Some(standard(mp, mr, "validUntil", "validFrom")) }
+}
+
+/// What the holder of a standard credential hands in for `subject` in `scope`.
+fn standard(venue: &Venue, format: Format, c: &standard_vc::Credential, key: &issuers::Key, scope: &[u8; 32], subject: &[u8; 32], rng: &mut XofRng) -> Admission {
+    let policy = if format == Format::SdJwt { &venue.sd_jwt } else { &venue.mdl }.as_ref().unwrap();
+    let request = policy.request(venue, scope, subject, TODAY).unwrap();
+    let pending = Pending::new(&policy.profile, &request, c, rng).unwrap();
+    let device = HolderMessage::KeyBindingJwt { aud: "https://venue.example".into(), iat: TODAY * 86_400 };
+    let signature = key.sign(&device.digest(&pending.challenge()).unwrap(), rng);
+    let proved = pending.prove(device, &signature, venue.policy.profile, rng).unwrap();
+    Admission { presentation: Venue::standard(format, &proved), innocence: None }
+}
+
+/// One door takes three kinds of credential. Of each it keeps a tag and a port, and each acts once in a scope, whatever it is and whoever is paid.
+#[test]
+fn an_sd_jwt_and_an_mdl_come_in_by_the_door_of_the_venues_own_credentials() {
+    let mut rng = XofRng::from_seed([9; 32]);
+    let (mut issuer, state) = (Issuer::new([3; 32], SCHEMA, TODAY).unwrap(), issuers::Key::new(&mut rng));
+    let venue = open_to_all(&issuer, &state, &mut rng);
+    let alice = enrolled(&mut issuer, ADULT_HERE, 0xA11CE);
+    let heartbeats = [issuer.word().unwrap().1];
+    let s = standing(&heartbeats, &issuer, None);
+    let mut book = ScopedActionBook::default();
+    let scope = scope_id(&venue.policy.venue, b"faucet", 9);
+    let (home, elsewhere) = ([0xA1; 32], [0xE7; 32]);
+    let (_, _, jwt, jwt_key) = issuers::sd_jwt(&mut rng, &state, issuers::BEA);
+    let (_, _, mdl, mdl_key) = issuers::mdl(&mut rng, &state, issuers::BEA);
+
+    let own = shown(&venue.policy, &alice, b"faucet", 9, &home, 1);
+    let sd = standard(&venue, Format::SdJwt, &jwt, &jwt_key, &scope, &home, &mut rng);
+    let md = standard(&venue, Format::Mdl, &mdl, &mdl_key, &scope, &home, &mut rng);
+    let mut took = Vec::new();
+    for a in [&own, &sd, &md] {
+        let again = Admission::from_bytes(&a.to_bytes().unwrap()).unwrap();
+        assert_eq!(again.presentation, a.presentation);
+        took.push(claim(&venue, &s, &mut book, b"faucet", 9, &home, &again).unwrap());
+    }
+    assert_eq!(book.count(&scope), 3);
+    assert!(took[0].tag != took[1].tag && took[1].tag != took[2].tag && took[1].port != [0; 32] && took[2].port != [0; 32]);
+
+    // For another address, by another proof: the same credential, and the same tag.
+    for (format, c, key) in [(Format::SdJwt, &jwt, &jwt_key), (Format::Mdl, &mdl, &mdl_key)] {
+        let b = standard(&venue, format, c, key, &scope, &elsewhere, &mut rng);
+        assert_eq!(claim(&venue, &s, &mut book, b"faucet", 9, &elsewhere, &b), Err(Refused::AlreadyActed));
+    }
+    // A proof is for its address, its kind and a venue that asks what this one asks.
+    let mut fresh = ScopedActionBook::default();
+    assert!(matches!(claim(&venue, &s, &mut fresh, b"faucet", 9, &elsewhere, &sd), Err(Refused::Credential(_))));
+    let Presentation::StandardSdJwt(p) = &sd.presentation else { panic!("an SD-JWT") };
+    let as_mdl = Admission { presentation: Presentation::StandardMdl(p.clone()), innocence: None };
+    assert!(matches!(claim(&venue, &s, &mut fresh, b"faucet", 9, &home, &as_mdl), Err(Refused::Credential(_))));
+    let closed = Venue::from(venue.policy.clone());
+    assert_eq!(claim(&closed, &s, &mut fresh, b"faucet", 9, &home, &sd), Err(Refused::Kind));
+    let mut tagged = sd.clone();
+    if let Presentation::StandardSdJwt(p) = &mut tagged.presentation {
+        p.scope_tag[0] ^= 1;
+    }
+    assert!(matches!(claim(&venue, &s, &mut fresh, b"faucet", 9, &home, &tagged), Err(Refused::Credential(_))), "a tag is not the holder's to choose");
+    let mut revoked = venue.clone();
+    revoked.sd_jwt.as_mut().unwrap().revoked.insert(took[1].tag);
+    assert_eq!(claim(&revoked, &s, &mut fresh, b"faucet", 9, &home, &sd), Err(Refused::Revoked));
+    // Past the credential's last day there is nothing to show.
+    let late = venue.sd_jwt.as_ref().unwrap().request(&venue, &scope, &home, TODAY + 400).unwrap();
+    assert!(Pending::new(&venue.sd_jwt.as_ref().unwrap().profile, &late, &jwt, &mut rng).is_err());
 }

@@ -4,7 +4,7 @@
 use dsig_dark_coord::dark_dispatch::{DispatchCustodian, Plant, Provider, certify_balance};
 
 use super::*;
-use crate::solana_squared::credentials::{Credential, Issuer, present};
+use crate::solana_squared::credentials::{Credential, CredentialPolicy, Issuer, Presentation, present};
 use crate::solana_squared::shielded_note::owner_of;
 use crate::solana_squared::step::tx_of;
 
@@ -42,7 +42,7 @@ fn key(issuer: &Issuer) -> CellKey {
     let policy = CredentialPolicy {
         venue: [0x5A; 32], issuer: issuer.key(), schema_id: 7, must_show: 0b10, shown: [0, 42, 0, 0, 0, 0], range: (1, 9), association: None, profile: P,
     };
-    CellKey { demand: [[1, 0], [0, 1], [1, 0]], epsilon: 9, cap: 10, policy, era: 40, asker: [6; 4], freezes: 100, deadline: 200, epoch_slots: 1_000 }
+    CellKey { demand: [[1, 0], [0, 1], [1, 0]], epsilon: 9, cap: 10, policy: policy.into(), era: 40, asker: [6; 4], freezes: 100, deadline: 200, epoch_slots: 1_000 }
 }
 
 /// An operator of grid 42 who is enrolled.
@@ -51,8 +51,8 @@ fn operator(issuer: &mut Issuer, blind: u64) -> u64 {
 }
 
 fn enrol(c: &Cell, who: &Credential, word: &IssuerEraHeartbeat, plant: Digest, seed: u8) -> Move {
-    let presentation = present(&c.key.policy, who, &enrol_scope(&c.key, &c.scope()), &enrol_subject(&c.scope(), &plant), None, [seed; 32]).unwrap();
-    Move::Enroll { plant, admission: Box::new(Admission { presentation, innocence: None }), word: Box::new(word.clone()) }
+    let presentation = present(&c.key.policy.policy, who, &enrol_scope(&c.key, &c.scope()), &enrol_subject(&c.scope(), &plant), None, [seed; 32]).unwrap();
+    Move::Enroll { plant, admission: Box::new(Admission { presentation: Presentation::UniformBlind(presentation), innocence: None }), word: Box::new(word.clone()) }
 }
 
 #[test]
