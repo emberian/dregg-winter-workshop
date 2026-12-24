@@ -29,13 +29,13 @@ Keep a provider's API key in a file that only its owner reads and name the file 
 ```sh
 export SOLANA_SQUARED_L1_RPC_URL=https://devnet.helius-rpc.com HELIUS_API_KEY_FILE=~/.helius-key
 scripts/emit-all --for solana-squared-node panzk/solana-squared-l1     # what they are compiled from: localnet.md says what you need
-(cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
+scripts/vault-program HEAD --out vault.so     # publish what it says: the commit, the toolchain and the hash
 cargo build --release --locked -p solana-squared-node
 
 # 1. The program. About 3 SOL of rent, and as much again until the deploy is over.
 solana -ud -k <deployer.json> program deploy --program-id <program.json> \
   --upgrade-authority <deployer.json> --with-compute-unit-price 1000 --max-sign-attempts 20 \
-  dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
+  vault.so
 
 # 2. Keys and manifest.
 solana-squared keygen --out-dir <dir> --l1-rpc-url https://api.devnet.solana.com \
@@ -53,6 +53,8 @@ solana-squared localnet up --dir <dir> --on-cluster
 # 5. A user's whole way, checked.
 solana-squared journey --dir <dir> --payer-key <dir>/keys/payer.key
 ```
+
+**Anybody can check which source a vault runs.** `scripts/vault-program <commit> --at <program address>` builds the program of a commit and compares it with the bytes at the address. A plain `cargo build-sbf` cannot be compared like that: it orders functions by the directory that it runs in. `scripts/vault-program` makes the same file in every directory, for one toolchain version and one kind of machine (Linux or a Mac).
 
 Back up `<dir>/keys` after step 2: nothing makes these keys again. The committee's `committee-<i>.master.key` files are different. Once a member has handed over, every copy of its file has to be gone too: [why](consensus.md#keys-that-forget).
 

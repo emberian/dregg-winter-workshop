@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Build the vault's program from a commit so that whoever builds the same commit gets the same file, and compare it with one that runs.
+#
+#   scripts/vault-program [<commit>] [--out <file>]                build it (HEAD), and say its size and sha256
+#   scripts/vault-program [<commit>] --is <sha256>                 and whether it has that hash: exit 1 if not
+#   scripts/vault-program [<commit>] --at <program address> [url]  and whether it is what runs there (Devnet)
+#
+# Cargo names a crate by its path, and the compiler orders functions by those names, so `cargo build-sbf` in two checkouts makes two files of one source. Here the crates that the
+# program is made of are the members of one workspace, where their paths are relative, and the registry's path is written out of the messages. What still has to be the same is the
+# version of the toolchain, which this prints, and the kind of machine: a Mac's compiler writes shorter paths into the messages than Linux's.
+set -euo pipefail
+cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+P=solana-squared-sbf rev=HEAD out= is= at= url=https://api.devnet.solana.com
+while [ $# -gt 0 ]; do
+  case $1 in
+    --out) out=$2; shift 2 ;;
+    --is) is=$2; shift 2 ;;
+    --at) at=$2; shift 2; if [ $# -gt 0 ]; then url=$1; shift; fi ;;
+    -*) sed -n '3,12p' "$0"; exit 2 ;;
+    *) rev=$1; shift ;;
+  esac
+done
+rev=$(git rev-parse "$rev^{commit}")
+T=$(mktemp -d "${TMPDIR:-/tmp}/vault-program.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+mkdir "$T/crates" "$T/src"
+# The program's crate and every crate of the repository that it is made of.
+todo=$P done=
+while [ -n "$todo" ]; do
+  c=${todo%% *}; todo=${todo#"$c"}; todo=${todo# }
+  case " $done " in *" $c "*) continue ;; esac
+  done="$done $c"
+  git archive "$rev" "dsig-v2/crates/$c" | tar -xf - -C "$T/src"
+  mv "$T/src/dsig-v2/crates/$c" "$T/crates/$c"
+  # Of its dependencies, not of what its tests need besides.
+  more=$(awk '/^\[/ { on = $0 == "[dependencies]" } on && match($0, /path = "\.\.\/[a-z0-9-]+"/) { print substr($0, RSTART + 11, RLENGTH - 12) }' "$T/crates/$c/Cargo.toml" | tr '\n' ' ')
+  todo="$todo $more"; todo=${todo# }; todo=${todo% }
+done
+# Tests, and what they need, are no part of the file; the profile and the workspace are the root's.
+for c in $done; do
+  awk '/^\[/ { off = $0 ~ /^\[(workspace|profile\.|dev-dependencies|\[)/ } !off' "$T/crates/$c/Cargo.toml" > "$T/toml"
+  mv "$T/toml" "$T/crates/$c/Cargo.toml"
+  rm -rf "$T/crates/$c/tests" "$T/crates/$c/examples" "$T/crates/$c/benches"
+done
+{
+  printf '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n\n'
+  git show "$rev:Cargo.toml" | awk '/^\[/ { on = $0 ~ /^\[workspace\.(package|lints)/ } on'
+  git show "$rev:dsig-v2/crates/$P/Cargo.toml" | awk '/^\[/ { on = $0 ~ /^\[profile\./ } on'
+} > "$T/Cargo.toml"
+git show "$rev:dsig-v2/crates/$P/Cargo.lock" > "$T/Cargo.lock"
+cargo build-sbf --version
+( cd "$T" && RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=registry" cargo build-sbf --manifest-path "crates/$P/Cargo.toml" --sbf-out-dir "$T/out" --arch v3 -- -j "${JOBS:-4}" ) >&2
+# What the program is built of has the versions of its lock file. (What the workspace adds to it are options of the crates that the program does not take.)
+names() { awk '/^name = / { n = $3 } /^version = / { print n, $3 }' | sort; }
+gone=$(comm -23 <(git show "$rev:dsig-v2/crates/$P/Cargo.lock" | names) <(names < "$T/Cargo.lock"))
+[ -z "$gone" ] || { echo "the build does not have, of the program's lock file: $gone" >&2; exit 1; }
+so=$T/out/solana_squared_sbf.so
+sum() { if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+[ -z "$out" ] || cp "$so" "$out"
+echo "commit $rev"; echo "bytes  $(wc -c < "$so" | tr -d ' ')"; echo "sha256 $(sum "$so")"
+if [ -n "$at" ]; then
+  solana -u "$url" program dump "$at" "$T/there.so" > /dev/null
+  is=$(sum "$T/there.so"); echo "there  $is"
+fi
+if [ -n "$is" ]; then
+  if [ "$is" = "$(sum "$so")" ]; then echo same; else echo different; exit 1; fi
+fi
