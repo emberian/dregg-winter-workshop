@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.LastProof.Steps
+import SolanaLift.LastProof.Wired
 
 /-!
 # `SolanaLift.LastProof.StepsLoops` — the contracts of the steps whose functions loop
@@ -238,6 +239,350 @@ theorem stepOk_dot (E : Env) {fs : List Code} (F : HasField fs) (hf : fs[fDotExt
   rw [leave_mem]
   exact ⟨cq, eq, fun z _ hz => fq z (by rwa [within_iff d 24 z (by decide)] at hz)⟩
 
-#assert_std_axioms SolanaLift.LastProof.stepOk_dot
+/-! ## The stack frame -/
+
+theorem heap_apart8 {y S : UInt64} (hS : S.toNat + 8 ≤ y.toNat) : ¬ (y - S < 8) := by
+  rw [UInt64.lt_iff_toNat_lt, sub_toNat]
+  simp only [UInt64.reduceToNat]
+  split <;> omega
+
+/-- A byte of a word below the heap is in the stack. -/
+theorem stack_byte {z S : UInt64} (hS1 : 0x200000000 ≤ S.toNat) (hS2 : S.toNat + 8 ≤ 0x300000000) (h : z - S < 8) : InStack z := by
+  rw [UInt64.lt_iff_toNat_lt, sub_toNat] at h
+  simp only [UInt64.reduceToNat] at h
+  have := z.toNat_lt
+  unfold InStack
+  split at h <;> omega
+
+/-- The bytes of an element in the heap, past a word stored below it. -/
+theorem heap_word (b : Bytes) {S : UInt64} (v : UInt64) {A : Nat} (hA : Ok24 A) (hS : S.toNat + 8 ≤ 0x300000000) :
+    ∀ i, i < 6 → ∀ j, j < 4 → b (adr A + cOf i + j) = put64 b S v (adr A + cOf i + j) := by
+  intro i hi j hj
+  unfold Ok24 at hA
+  have hA' : (adr A).toNat = A := toNat_adr (by omega)
+  refine (put64_apart b (heap_apart8 ?_)).symm
+  rw [word_byte (adr A) (by rw [hA']; omega) i hi j hj, hA']
+  omega
+
+theorem heap_elt (b : Bytes) {S : UInt64} (v : UInt64) {A : Nat} (hA : Ok24 A) (hS : S.toNat + 8 ≤ 0x300000000) :
+    eltAt (put64 b S v) (adr A) = eltAt b (adr A) ∧ (Canon b (adr A) → Canon (put64 b S v) (adr A)) :=
+  ⟨(eltAt_congr (heap_word b v hA hS)).symm, canon_congr (heap_word b v hA hS)⟩
+
+theorem sub8 {f : UInt64} (h : 8 ≤ f.toNat) : (f + 18446744073709551608).toNat = f.toNat - 8 := by
+  rw [UInt64.toNat_add]; simp only [UInt64.reduceToNat]; have := f.toNat_lt; omega
+
+theorem sub16 {f : UInt64} (h : 16 ≤ f.toNat) : (f + 18446744073709551600).toNat = f.toNat - 16 := by
+  rw [UInt64.toNat_add]; simp only [UInt64.reduceToNat]; have := f.toNat_lt; omega
+
+theorem exec_unless {fs : List Code} {D n : Nat} {c : Cond} {b : Code} {s t : St} (h : Exec fs D (.unless c b) s n t) :
+    (c.holds s = true ∧ t = s) ∨ (c.holds s = false ∧ ∃ m, Exec fs D b s m t) := by
+  cases h with
+  | skip hc => exact .inl ⟨hc, rfl⟩
+  | enter hc hb => exact .inr ⟨hc, _, hb⟩
+
+theorem holds_eq0r (r : Reg) (u : St) : Cond.holds ⟨.eq, r, .imm 0⟩ u = (u.reg r == 0) := by
+  simp [Cond.holds, Src.val, evalJcc64, show sext32To64 0 = 0 by decide]
+
+theorem andi_next (d : Reg) (i : Int32) (s : St) : step (andi d i) s = s.set d (s.reg d &&& sext32To64 i) := (rfl)
+
+theorem toNat_addw {x y : UInt64} (h : x.toNat + y.toNat < 2 ^ 64) : (x + y).toNat = x.toNat + y.toNat := by
+  rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt h
+
+/-! ## Six words of 32 bits at an element -/
+
+/-- Six words stored at the words of the element at `A`. -/
+def put6 (b : Bytes) (A : UInt64) (w : Nat → UInt64) : Bytes :=
+  put32 (put32 (put32 (put32 (put32 (put32 b (A + cOf 0) (w 0)) (A + cOf 1) (w 1)) (A + cOf 2) (w 2)) (A + cOf 3) (w 3))
+    (A + cOf 4) (w 4)) (A + cOf 5) (w 5)
+
+theorem put6_out (b : Bytes) (A : UInt64) (w : Nat → UInt64) (z : UInt64) (hz : ¬ (z - A < 24)) : put6 b A w z = b z := by
+  unfold put6
+  rw [put32_apart _ (out_far (cOf_le 5) hz), put32_apart _ (out_far (cOf_le 4) hz), put32_apart _ (out_far (cOf_le 3) hz),
+    put32_apart _ (out_far (cOf_le 2) hz), put32_apart _ (out_far (cOf_le 1) hz), put32_apart _ (out_far (cOf_le 0) hz)]
+
+theorem put6_word (b : Bytes) (A : UInt64) (w : Nat → UInt64) (l : Nat) (hl : l < 6) :
+    get32 (put6 b A w) (A + cOf l) = w l &&& 0xffffffff := by
+  unfold put6
+  have far (j : Nat) (hj : j < 6) (hne : j ≠ l) {b' : Bytes} {v : UInt64} :
+      get32 (put32 b' (A + cOf j) v) (A + cOf l) = get32 b' (A + cOf l) :=
+    get32_put32_far (cOf_far A j l hj hl hne)
+  rcases (by omega : l = 0 ∨ l = 1 ∨ l = 2 ∨ l = 3 ∨ l = 4 ∨ l = 5) with rfl | rfl | rfl | rfl | rfl | rfl
+  · rw [far 5 (by decide) (by decide), far 4 (by decide) (by decide), far 3 (by decide) (by decide), far 2 (by decide) (by decide),
+      far 1 (by decide) (by decide), get32_put32]
+  · rw [far 5 (by decide) (by decide), far 4 (by decide) (by decide), far 3 (by decide) (by decide), far 2 (by decide) (by decide),
+      get32_put32]
+  · rw [far 5 (by decide) (by decide), far 4 (by decide) (by decide), far 3 (by decide) (by decide), get32_put32]
+  · rw [far 5 (by decide) (by decide), far 4 (by decide) (by decide), get32_put32]
+  · rw [far 5 (by decide) (by decide), get32_put32]
+  · rw [get32_put32]
+
+/-- Six residues stored are the canonical element of them. -/
+theorem put6_elt (b : Bytes) (A : UInt64) (w : Nat → UInt64) (hw : ∀ l, l < 6 → (w l).toNat < p) :
+    Canon (put6 b A w) A ∧ eltAt (put6 b A w) A = ofWords (fun l => (w l).toNat) := by
+  have e : ∀ l, l < 6 → wd (put6 b A w) A l = (w l).toNat := fun l hl => by
+    unfold wd; rw [put6_word b A w l hl, and_low _ (by have := hw l hl; rw [p_eq] at this; omega)]
+  exact ⟨fun l hl => by rw [e l hl]; exact hw l hl, ofWords_congr fun l hl => by rw [e l hl]⟩
+
+/-! ## Sums of words -/
+
+def bsum (g : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | k + 1 => bsum g k + g k
+
+theorem bsum_le (g : Nat → Nat) (c N : Nat) (hg : ∀ j, j < N → g j ≤ c) : ∀ k, k ≤ N → bsum g k ≤ k * c
+  | 0, _ => Nat.zero_le _
+  | k + 1, hk => by
+    have h1 := bsum_le g c N hg k (by omega)
+    have h2 := hg k (by omega)
+    show bsum g k + g k ≤ (k + 1) * c
+    rw [Nat.succ_mul]
+    omega
+
+theorem bsum_stable (g : Nat → Nat) (K : Nat) (hg : ∀ j, K ≤ j → g j = 0) : ∀ d, bsum g (K + d) = bsum g K
+  | 0 => rfl
+  | d + 1 => by
+    show bsum g (K + d) + g (K + d) = _
+    rw [bsum_stable g K hg d, hg _ (by omega), Nat.add_zero]
+
+theorem sumTo_ofWords (g : Nat → Nat → Nat) : ∀ n, sumTo (fun j => ofWords (g j)) n = ofWords (fun l => bsum (fun j => g j l) n)
+  | 0 => ofWords_zero.symm
+  | n + 1 => by
+    show CommRingOps.add (sumTo (fun j => ofWords (g j)) n) (ofWords (g n)) = _
+    rw [sumTo_ofWords g n, ofWords_add]
+    rfl
+
+/-! ## `word` -/
+
+/-- The six registers `wordF` sums in. -/
+def accR : Nat → Reg
+  | 0 => 0
+  | 1 => 1
+  | 2 => 2
+  | 3 => 6
+  | 4 => 7
+  | _ => 8
+
+def wordAdds : List Insn := [ld32 r9 r3 0, add r0 r9, ld32 r9 r3 4, add r1 r9, ld32 r9 r3 8, add r2 r9, ld32 r9 r3 12, add r6 r9,
+  ld32 r9 r3 16, add r7 r9, ld32 r9 r3 20, add r8 r9]
+
+def wordEnd : List Insn := [ld64 r9 fp (-8), modp r0, st32 r9 0 r0, modp r1, st32 r9 4 r1, modp r2, st32 r9 8 r2, modp r6, st32 r9 12 r6,
+  modp r7, st32 r9 16 r7, modp r8, st32 r9 20 r8]
+
+theorem wordF_eq : wordF = .seq (.ops [st64 fp (-8) r1, ld64 r4 r2 0, movi r0 0, movi r1 0, movi r2 0, movi r6 0, movi r7 0, movi r8 0])
+    (.seq (.unless ⟨.eq, r4, .imm 0⟩ (.loop (.seq (.ops [mov r9 r4, andi r9 1])
+      (.seq (.unless ⟨.eq, r9, .imm 0⟩ (.ops wordAdds)) (.ops [rsh r4 1, addi r3 24]))) ⟨.ne, r4, .imm 0⟩))
+    (.ops wordEnd)) := rfl
+
+theorem run_acc (is : List Insn) (u : St) (h : ∀ l, l < 6 → is.all (fun i => i.dst != some (accR l)) = true) :
+    ∀ l, l < 6 → (run is u).reg (accR l) = u.reg (accR l) := fun l hl => run_reg _ is u (h l hl)
+
+theorem wordAdds_acc (u : St) : ∀ l, l < 6 → (run wordAdds u).reg (accR l) = u.reg (accR l) + get32 u.mem.byte (u.reg 3 + cOf l) := by
+  intro l hl
+  rcases (by omega : l = 0 ∨ l = 1 ∨ l = 2 ∨ l = 3 ∨ l = 4 ∨ l = 5) with rfl | rfl | rfl | rfl | rfl | rfl <;>
+    asm [wordAdds, accR, cOf, ld32]
+
+/-- **`word`**: the sum of the powers at `powers + 24 j` over the set bits `j` of the word at `a`, canonical, at `d`, and no byte changed
+outside its 24 and the stack. -/
+theorem stepOk_word (E : Env) {fs : List Code} (hf : fs[fWord]? = some wordF) (d a powers : Nat) : StepOk E fs (.word d a powers) := by
+  intro _ D s n t h ctx pre
+  obtain ⟨hd, ha8, ha3, hpw⟩ := pre
+  obtain ⟨-, cf1, cf2⟩ := ctx
+  have cf1' : 0x200000000 ≤ (s.reg 10).toNat := cf1
+  have cf2' : (s.reg 10).toNat + 4096 * 64 ≤ 0x300000000 := cf2
+  clear cf1 cf2
+  obtain ⟨s1, n1, n2, h1, h2, -⟩ := exec_seq h
+  obtain ⟨-, e1⟩ := exec_ops h1 (fun _ e => by cases e)
+  have m1 : s1.mem = s.mem := by rw [e1]; asm []
+  have q1 : s1.enter.reg 1 = adr d := by rw [enter_reg _ _ (by decide), e1]; asm []
+  have q2 : s1.enter.reg 2 = adr a := by rw [enter_reg _ _ (by decide), e1]; asm []
+  have q3 : s1.enter.reg 3 = adr powers := by rw [enter_reg _ _ (by decide), e1]; asm []
+  have q10 : s1.reg 10 = s.reg 10 := by rw [e1]; asm []
+  have qf : (s1.enter.reg 10).toNat = (s.reg 10).toNat + 4096 := by
+    have := fp_enter (s := s1) (by rw [show s1.reg fp = s.reg 10 from q10]; omega)
+    rw [show s1.reg fp = s.reg 10 from q10] at this
+    exact this
+  have qm : s1.enter.mem = s.mem := by rw [enter_mem, m1]
+  clear e1 h1
+  obtain ⟨d', body, m, o, rfl, hb, hr, -, rfl⟩ := exec_call h2
+  rw [hf] at hb
+  cases hb
+  obtain ⟨t', rfl⟩ := hr.straight rfl
+  have hx : Exec fs d' wordF s1.enter m t' := hr
+  rw [wordF_eq] at hx
+  obtain ⟨u0, _, _, hu0, hrest, -⟩ := exec_seq hx
+  obtain ⟨-, eu0⟩ := exec_ops hu0 (fun _ e => by cases e)
+  obtain ⟨v, _, _, hun, hend, -⟩ := exec_seq hrest
+  obtain ⟨-, ev⟩ := exec_ops hend (fun _ e => by cases e)
+  clear hx hrest hu0 hend hr h2 h
+  -- the frame's word
+  obtain ⟨S, hS⟩ : ∃ S, S = s1.enter.reg 10 + 18446744073709551608 := ⟨_, rfl⟩
+  have hSn : S.toNat = (s.reg 10).toNat + 4088 := by rw [hS, sub8 (by omega), qf]; omega
+  have hS8 : S.toNat + 8 ≤ 0x300000000 := by omega
+  have um : u0.mem.byte = put64 s.mem.byte S (adr d) := by rw [eu0, hS]; asm [qm, q1]
+  have u4 : u0.reg 4 = get64 s.mem.byte (adr a) := by
+    have : u0.reg 4 = get64 (put64 s.mem.byte S (adr d)) (adr a) := by rw [eu0, hS]; asm [qm, q1, q2]
+    rw [this]
+    refine get64_put64_far fun i hi => heap_apart8 ?_
+    have hi' := UInt64.lt_iff_toNat_lt.mp hi
+    simp only [UInt64.reduceToNat] at hi'
+    rw [UInt64.toNat_add, toNat_adr (by omega)]
+    omega
+  have u3 : u0.reg 3 = adr (powers + 24 * 0) := by rw [eu0]; asm [q3, Nat.add_zero]
+  have u10 : u0.reg 10 = s1.enter.reg 10 := by rw [eu0]; asm []
+  have uacc : ∀ l, l < 6 → u0.reg (accR l) = 0 := by
+    intro l hl
+    rcases (by omega : l = 0 ∨ l = 1 ∨ l = 2 ∨ l = 3 ∨ l = 4 ∨ l = 5) with rfl | rfl | rfl | rfl | rfl | rfl <;>
+      (rw [eu0]; asm [accR])
+  clear eu0
+  show canonAt (s1.leave t').mem.byte d ∧ elt (s1.leave t').mem.byte d = sumTo (fun j => if (get64 s.mem.byte (adr a)).toNat.testBit j
+    then elt s.mem.byte (powers + 24 * j) else CommRingOps.zero) 64 ∧ Keeps s.mem.byte (s1.leave t').mem.byte (Within d 24)
+  rw [leave_mem]
+  -- what the loop sums
+  generalize hW : (get64 s.mem.byte (adr a)).toNat = W at u4 ⊢
+  have hW64 : W < 2 ^ 64 := by rw [← hW]; exact UInt64.toNat_lt _
+  let g : Nat → Nat → Nat := fun l j => if W.testBit j then wd s.mem.byte (adr (powers + 24 * j)) l else 0
+  have gle : ∀ l, l < 6 → ∀ j, j < 64 → g l j ≤ 2013265920 := by
+    intro l hl j hj
+    show (if W.testBit j then _ else 0) ≤ _
+    split
+    · have := (hpw j hj).2 l hl; rw [p_eq] at this; omega
+    · exact Nat.zero_le _
+  let B := put64 s.mem.byte S (adr d)
+  have hwd : ∀ j, j < 64 → ∀ l, l < 6 → wd B (adr (powers + 24 * j)) l = wd s.mem.byte (adr (powers + 24 * j)) l := by
+    intro j hj l hl
+    unfold wd
+    exact congrArg UInt64.toNat (get32_congr fun i hi => heap_word s.mem.byte (adr d) (hpw j hj).1 hS8 l hl i hi).symm
+  let R : St → Prop := fun v => ∃ K, K ≤ 64 ∧ W / 2 ^ K = 0 ∧ (∀ l, l < 6 → (v.reg (accR l)).toNat = bsum (g l) K) ∧
+    v.mem.byte = B ∧ v.reg 10 = s1.enter.reg 10
+  let I : St → Prop := fun u => ∃ k, k < 64 ∧ W / 2 ^ k ≠ 0 ∧ (u.reg 4).toNat = W / 2 ^ k ∧ u.reg 3 = adr (powers + 24 * k) ∧
+    (∀ l, l < 6 → (u.reg (accR l)).toNat = bsum (g l) k) ∧ u.mem.byte = B ∧ u.reg 10 = s1.enter.reg 10
+  have step : ∀ u m v, I u → Exec fs d' (.seq (.ops [mov r9 r4, andi r9 1])
+      (.seq (.unless ⟨.eq, r9, .imm 0⟩ (.ops wordAdds)) (.ops [rsh r4 1, addi r3 24]))) u m v →
+      (Cond.holds ⟨.ne, r4, .imm 0⟩ v = false → R v) ∧ (Cond.holds ⟨.ne, r4, .imm 0⟩ v = true → I v) := by
+    intro u m' v ⟨k, hk, hWk, hr4, hr3, racc, rm, hr10⟩ hb
+    obtain ⟨w1, _, _, hw1, hb2, -⟩ := exec_seq hb
+    obtain ⟨-, ew1⟩ := exec_ops hw1 (fun _ e => by cases e)
+    obtain ⟨w2, _, _, hw2, hv, -⟩ := exec_seq hb2
+    obtain ⟨-, ev⟩ := exec_ops hv (fun _ e => by cases e)
+    have a9 : w1.reg 9 = u.reg 4 &&& 1 := by rw [ew1]; asm [andi_next]
+    have a3 : w1.reg 3 = u.reg 3 := by rw [ew1]; asm [andi_next]
+    have a4 : w1.reg 4 = u.reg 4 := by rw [ew1]; asm [andi_next]
+    have a10 : w1.reg 10 = u.reg 10 := by rw [ew1]; asm [andi_next]
+    have am : w1.mem = u.mem := by rw [ew1]; asm [andi_next]
+    have aacc := run_acc [mov r9 r4, andi r9 1] u (by decide)
+    rw [← ew1] at aacc
+    clear ew1 hw1 hb hb2
+    have bit : ((u.reg 4 &&& 1).toNat = 0 ↔ W.testBit k = false) := by
+      rw [UInt64.toNat_and, show (1 : UInt64).toNat = 1 from rfl, Nat.and_one_is_mod, hr4, Nat.testBit_eq_decide_div_mod_eq]
+      have := Nat.mod_lt (W / 2 ^ k) (show 0 < 2 by decide)
+      constructor
+      · intro e; simp only [decide_eq_false_iff_not]; omega
+      · intro e; simp only [decide_eq_false_iff_not] at e; omega
+    -- after the sum of the round
+    have w2s : w2.reg 3 = u.reg 3 ∧ w2.reg 4 = u.reg 4 ∧ w2.reg 10 = u.reg 10 ∧ w2.mem = u.mem ∧
+        ∀ l, l < 6 → (w2.reg (accR l)).toNat = bsum (g l) (k + 1) := by
+      rcases exec_unless hw2 with ⟨hc, rfl⟩ | ⟨hc, m2, hadd⟩
+      · rw [holds_eq0r, a9] at hc
+        have z : (u.reg 4 &&& 1) = 0 := by simpa using hc
+        have nb := bit.mp (by rw [z]; rfl)
+        refine ⟨a3, a4, a10, am, fun l hl => ?_⟩
+        rw [aacc l hl, racc l hl]
+        show bsum (g l) k = bsum (g l) k + (if W.testBit k then _ else 0)
+        rw [nb]
+        rfl
+      · rw [holds_eq0r, a9] at hc
+        have z : (u.reg 4 &&& 1) ≠ 0 := by simpa using hc
+        have nb : W.testBit k = true := by
+          cases e : W.testBit k
+          · exact absurd (UInt64.toNat_inj.mp ((bit.mpr e).trans rfl)) z
+          · rfl
+        obtain ⟨-, ea⟩ := exec_ops hadd (fun _ e => by cases e)
+        rw [ea]
+        have k3 : (run wordAdds w1).reg 3 = w1.reg 3 := by asm [wordAdds, ld32]
+        have k4 : (run wordAdds w1).reg 4 = w1.reg 4 := by asm [wordAdds, ld32]
+        have k10 : (run wordAdds w1).reg 10 = w1.reg 10 := by asm [wordAdds, ld32]
+        have km : (run wordAdds w1).mem = w1.mem := by asm [wordAdds, ld32]
+        refine ⟨k3.trans a3, k4.trans a4, k10.trans a10, km.trans am, fun l hl => ?_⟩
+        rw [wordAdds_acc w1 l hl, aacc l hl, a3, am, rm, hr3]
+        have rd : (get32 B (adr (powers + 24 * k) + cOf l)).toNat = wd s.mem.byte (adr (powers + 24 * k)) l :=
+          hwd k hk l hl
+        have hb1 := bsum_le (g l) 2013265920 64 (gle l hl) k (by omega)
+        have hlt : (get32 B (adr (powers + 24 * k) + cOf l)).toNat < 2013265921 := by
+          rw [rd]; have := (hpw k hk).2 l hl; rw [p_eq] at this; exact this
+        rw [toNat_addw (by rw [racc l hl]; omega), racc l hl, rd]
+        show _ = bsum (g l) k + (if W.testBit k then _ else 0)
+        rw [nb]
+        rfl
+    obtain ⟨b3, b4, b10, bm, bacc⟩ := w2s
+    have v4 : (v.reg 4).toNat = W / 2 ^ (k + 1) := by
+      have : v.reg 4 = w2.reg 4 >>> 1 := by rw [ev]; asm [rsh_next]
+      rw [this, UInt64.toNat_shiftRight, b4, hr4, Nat.shiftRight_eq_div_pow]
+      simp only [UInt64.reduceToNat, Nat.reduceMod, Nat.pow_one]
+      rw [Nat.div_div_eq_div_mul, Nat.pow_succ]
+    have v3 : v.reg 3 = adr (powers + 24 * (k + 1)) := by
+      rw [ev]; asm []; rw [b3, hr3, adr_step]
+    have v10 : v.reg 10 = s1.enter.reg 10 := by rw [ev]; asm []; rw [b10, hr10]
+    have vm : v.mem.byte = B := by rw [ev]; asm []; rw [bm, rm]
+    have vacc := run_acc [rsh r4 1, addi r3 24] w2 (by decide)
+    rw [← ev] at vacc
+    rw [holds_ne0r]
+    refine ⟨fun hc0 => ?_, fun hc1 => ?_⟩
+    · have z : v.reg 4 = 0 := by simpa using hc0
+      refine ⟨k + 1, by omega, by rw [← v4, z]; rfl, fun l hl => by rw [vacc l hl, bacc l hl], vm, v10⟩
+    · have z : v.reg 4 ≠ 0 := by simpa using hc1
+      have nz : W / 2 ^ (k + 1) ≠ 0 := fun e => z (UInt64.toNat_inj.mp (by rw [v4, e]; rfl))
+      have hk1 : k + 1 < 64 := by
+        refine Nat.lt_of_not_le fun hge => nz (Nat.div_eq_of_lt ?_)
+        exact Nat.lt_of_lt_of_le hW64 (Nat.pow_le_pow_right (by decide) hge)
+      exact ⟨k + 1, hk1, nz, v4, v3, fun l hl => by rw [vacc l hl, bacc l hl], vm, v10⟩
+  have hR : R v := by
+    rcases exec_unless hun with ⟨hc, ev0⟩ | ⟨hc, ml, hl⟩
+    · rw [holds_eq0r] at hc
+      have z : u0.reg 4 = 0 := by simpa using hc
+      have : W = 0 := by rw [← hW, ← u4, z]; rfl
+      rw [ev0]
+      refine ⟨0, by omega, by simp [this], fun l hl => by rw [uacc l hl]; rfl, um, u10⟩
+    · rw [holds_eq0r] at hc
+      have z : u0.reg 4 ≠ 0 := by simpa using hc
+      have : W ≠ 0 := fun e => z (by rw [u4]; exact UInt64.toNat_inj.mp (by rw [hW, e]; rfl))
+      exact loop_inv I R step _ _ _ hl ⟨0, by omega, by rw [Nat.pow_zero, Nat.div_one]; exact this,
+        by rw [u4, hW, Nat.pow_zero, Nat.div_one], u3,
+        fun l hl => by rw [uacc l hl]; rfl, um, u10⟩
+  obtain ⟨K, hK, hWK, vacc, vm, v10⟩ := hR
+  -- the six words stored
+  have tm : t'.mem.byte = put6 B (adr d) (fun l => v.reg (accR l) % 2013265921) := by
+    have hB : get64 B S = adr d := get64_put64 _ _ _
+    rw [ev]; asm [wordEnd, put6, accR, cOf, st32, modp_next, vm, v10, ← hS, hB]
+  have stable : ∀ l, l < 6 → bsum (g l) 64 = bsum (g l) K := by
+    intro l hl
+    have := bsum_stable (g l) K (fun j hj => by
+      show (if W.testBit j then _ else 0) = 0
+      rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (Nat.lt_of_div_eq_zero (Nat.two_pow_pos K) hWK)
+        (Nat.pow_le_pow_right (by decide) hj))]
+      rfl) (64 - K)
+    rwa [Nat.add_sub_cancel' hK] at this
+  have hw : ∀ l, l < 6 → (v.reg (accR l) % 2013265921).toNat < p := fun l _ => by
+    rw [UInt64.toNat_mod, show (2013265921 : UInt64).toNat = 2013265921 from rfl, p_eq]
+    exact Nat.mod_lt _ (by decide)
+  obtain ⟨tc, te⟩ := put6_elt B (adr d) _ hw
+  rw [tm]
+  refine ⟨tc, ?_, fun z hz hw' => ?_⟩
+  · show eltAt _ (adr d) = _
+    rw [te]
+    have e2 : sumTo (fun j => if W.testBit j then elt s.mem.byte (powers + 24 * j) else CommRingOps.zero) 64 =
+        sumTo (fun j => ofWords (fun l => g l j)) 64 := by
+      refine sumTo_congr 64 fun j _ => ?_
+      show _ = ofWords (fun l => if W.testBit j then _ else 0)
+      cases W.testBit j
+      · exact ofWords_zero.symm
+      · rfl
+    rw [e2, sumTo_ofWords]
+    refine ofWords_congr fun l hl => ?_
+    rw [UInt64.toNat_mod, show (2013265921 : UInt64).toNat = 2013265921 from rfl, vacc l hl, ← stable l hl, p_eq, Nat.mod_mod]
+  · rw [within_iff d 24 z (by decide)] at hw'
+    rw [put6_out _ _ _ z hw']
+    exact put64_apart _ fun h => hz (stack_byte (by omega) hS8 h)
+
+#assert_std_axioms SolanaLift.LastProof.stepOk_dot SolanaLift.LastProof.stepOk_word
 
 end SolanaLift.LastProof
