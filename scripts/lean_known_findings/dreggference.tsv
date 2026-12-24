@@ -19,6 +19,8 @@ premise never established	Dreggference.Evm.Erc8551.Verifier.Clash
 premise never established	Dreggference.Evm.Jsp2TreeCall.JExit
 premise never established	Dreggference.Evm.Jsp2TreeCall.sibOk
 premise never established	Dreggference.Evm.KeccakSlab.Run.Nibbles
+premise never established	Dreggference.Evm.MarketEvidence.Apart
+premise never established	Dreggference.Evm.MarketEvidence.Evidence
 premise never established	Dreggference.Evm.NodeTmpl.CallsHold
 premise never established	Dreggference.Evm.P3EqTable.In
 premise never established	Dreggference.Evm.P3ExitTape.dummyBit
@@ -97,6 +99,7 @@ premise never established	Dreggference.Evm.Seg.SegChain
 premise never established	Dreggference.Evm.SegStack.Plain
 premise never established	Dreggference.Evm.StateHolds.AcctHeld
 premise never established	Dreggference.Evm.StateSuffixRel
+premise never established	Dreggference.Evm.StateTrie.Clash
 premise never established	Dreggference.Evm.Sym.CallCode
 premise never established	Dreggference.Evm.Sym.CallEnds
 premise never established	Dreggference.Evm.Sym.CallMatch
@@ -104,6 +107,7 @@ premise never established	Dreggference.Evm.Sym.CallTree.AllSound
 premise never established	Dreggference.Evm.Sym.Final
 premise never established	Dreggference.Evm.Sym.FrameEnd.Res
 premise never established	Dreggference.Evm.Sym.FrameGas.Meters
+premise never established	Dreggference.Evm.Sym.Gate.On
 premise never established	Dreggference.Evm.Sym.InputsHold
 premise never established	Dreggference.Evm.Sym.KeyFrame.Accepted
 premise never established	Dreggference.Evm.Sym.KeyTree.Accepted
@@ -137,7 +141,9 @@ premise never established	Dreggference.Evm.TxSig.RecoverAgrees
 premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.OfEnd
 premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.Rest
 premise never established	Dreggference.Evm.Weth9Block.AcctAt
+premise never established	Dreggference.Evm.Weth9Block.StepsRun
 premise never established	Dreggference.Evm.Weth9Block.Writes
+premise never established	Dreggference.Evm.Weth9BlockCircuit.Moves
 premise never established	Dreggference.Evm.Weth9Tx.StorageOf
 premise never established	Dreggference.Evm.Wp.Ran
 premise never established	Dreggference.Finality.EthCycle.Claimed
