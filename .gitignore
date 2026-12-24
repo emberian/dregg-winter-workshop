@@ -197,6 +197,10 @@ dreggference/web/public/*.wasm
 /solana-lift/artifacts/spl_token_transfer_checked_lanes.forms
 /solana-lift/artifacts/spl_token_transfer_lattice.slbc
 /solana-lift/artifacts/spl_token_transfer.wprg
+/solana-lift/artifacts/escrow_cell.so
+/solana-lift/artifacts/escrow_cell.so.stepbound
+/solana-lift/artifacts/capability_cell.so
+/solana-lift/artifacts/capability_cell.so.stepbound
 /dsig-v2/crates/dsig-keccak-gkr/artifacts/lean_verdicts.txt
 /dsig-v2/crates/dsig-lastproof/artifacts/wired-6.plan
 /dsig-v2/crates/dsig-lastproof/artifacts/wired-7.plan

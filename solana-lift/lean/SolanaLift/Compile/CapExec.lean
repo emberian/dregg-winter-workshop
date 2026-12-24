@@ -61,8 +61,8 @@ theorem cap_named (kc : Svm.Pubkey) (st : Cap.St) (res : List Word) :
     cell made for the capability's root, under its slice, needs the capability presented with
     that call, which no cell's program reads yet.
 
-    Hypotheses, and who discharges them: `h` and `hB`, the emitter `solana-lift-cell cap` (it
-    evaluates both equations when it writes the ELF and its bound); `rc`, `certifyRuntime` on
+    Hypotheses, and who discharges them: `h` and `hB`, the emitter `solana-lift-cell cap`, run
+    by the job `solift/cells` of `scripts/artifacts.tsv` (it evaluates both equations when it writes the ELF and its bound); `rc`, `certifyRuntime` on
     the ELF's bytes; `prog`, `call`, `hpk`, `hpd`, `hdata`, `hix`, `hck`, the transaction
     (program id, accounts, keys, data) and transaction loading; `rules`, the transaction's
     writable flag, the deployment (the program owns the cell), the runtime's growth accounting

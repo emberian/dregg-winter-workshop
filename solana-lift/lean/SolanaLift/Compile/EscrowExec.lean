@@ -84,8 +84,8 @@ theorem escrow_named (kc : Svm.Pubkey) (st : Escrow.St) (res : List Word) :
     pin here pins the chain the call states, and that it is the cell's `chainId` (`pin_chain`)
     does not follow from it.
 
-    Hypotheses, and who discharges them: `h` and `hB`, the emitter `solana-lift-cell escrow` (it
-    evaluates both equations when it writes the ELF and its bound); `rc`, `certifyRuntime` on
+    Hypotheses, and who discharges them: `h` and `hB`, the emitter `solana-lift-cell escrow`, run
+    by the job `solift/cells` of `scripts/artifacts.tsv` (it evaluates both equations when it writes the ELF and its bound); `rc`, `certifyRuntime` on
     the ELF's bytes; `prog`, `call`, `hpk`, `hpd`, `hdata`, `hix`, `hck`, the transaction
     (program id, accounts, keys, data) and transaction loading; `rules`, the transaction's
     writable flag, the deployment (the program owns the cell), the runtime's growth accounting
