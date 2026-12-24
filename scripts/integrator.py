@@ -1191,10 +1191,13 @@ def build(src, commit, gates, d, crates, ws, last):
                             exe[key] = e["executable"]
             if rc == 0:
                 break
-            if killed and jobs > 2:           # out of memory: what was compiled stays, the rest with fewer at once
-                jobs //= 2
-                continue
             text = lg.read_text(errors="replace")
+            # Out of memory, its own or the machine's, whose guard ends the largest compiler: what was compiled stays, the rest with fewer at once. It
+            # is no compile error: on 2026-12-24 a library was put down as not compiling because rustc had been ended.
+            if killed and jobs > 2 or k < 6 and re.search(r"\(signal: (9|15), SIG", text):
+                jobs = max(2, jobs // 2)
+                time.sleep(0 if killed else 60)
+                continue
             blocks = [b.strip() for b in re.split(r"\n(?=error|warning)", "\n" + text) if b.strip().startswith("error")]
             blocks = [b for b in blocks if "could not compile" not in b.split("\n")[0]]
             new = {(m[1], m[2] or "lib", m[3] or "") for m in FAILED.finditer(text)} - said.keys()
