@@ -1298,7 +1298,7 @@ impl NodeCore {
                 let id = cfg.prover_id.unwrap_or(0);
                 (PeerId::Prover(id), Role::Prover(Box::new(Worker::new(id))))
             }
-            RoleKind::Watchtower => (PeerId::Watchtower(0), Role::Watchtower(Box::new(Tower::open(replay)))),
+            RoleKind::Watchtower => (PeerId::Watchtower(0), Role::Watchtower(Box::new(Tower::open(replay, &handoff.instance, &cfg.wal_dir.join("faults"))?))),
             RoleKind::LightClient => (PeerId::LightClient(0), Role::LightClient(Box::default())),
         };
         Ok(NodeCore { role: cfg.role, peer_id, wal, common, of })

@@ -165,6 +165,13 @@ impl Records {
         self.done(Step::Removed)
     }
 
+    /// Have no record `name` any more. A stop on the way leaves it whole, or gone.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        let live = self.dir.join(name);
+        reclaim(&live, &self.dir.join(format!("{name}{OLD}")))?;
+        if there(fs::remove_file(&live))?.is_some() { sync_dir(&self.dir) } else { Ok(()) }
+    }
+
     /// The record `name`. One that does not read is an error, and never as if there were none.
     pub fn get(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
         let path = self.dir.join(name);

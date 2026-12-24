@@ -126,6 +126,8 @@ struct Sim {
     frames: Option<u32>,
     /// What a node refused of a batch's part.
     refused: Vec<(PeerId, String)>,
+    /// So many of the next evidences for L1 are lost on their way.
+    evidence_lost: u32,
 }
 
 impl Sim {
@@ -178,7 +180,7 @@ impl Sim {
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
-            keep: false, silent: BTreeSet::new(), letters: vec![], heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![],
+            keep: false, silent: BTreeSet::new(), letters: vec![], heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], evidence_lost: 0,
         };
         let t = Instant::now();
         let n = stakes.len() as u32;
@@ -398,6 +400,10 @@ impl Sim {
             }
             NodeEffect::SubmitL1(a) => {
                 if self.apart.contains(&p) {
+                    return;
+                }
+                if self.evidence_lost > 0 && matches!(a, L1Action::Slash { .. }) {
+                    self.evidence_lost -= 1;
                     return;
                 }
                 let r = self.l1.execute_action(&a);
@@ -1610,7 +1616,7 @@ fn whoever_was_away_for_long_comes_back() {
 }
 
 /// A producer that signs two blocks for a slot it won loses its stake by its two signatures. The network goes on, with one chain,
-/// though it had 400 of the 1,000: what a quorum is measured against is the stake that is left.
+/// though it had 400 of the 1,000: what a quorum is measured against is the stake that is left. The first evidence never reaches L1, and the watchtower goes down after it.
 #[test]
 fn two_blocks_for_one_slot_cost_the_stake() {
     let mut s = Sim::new();
@@ -1620,10 +1626,14 @@ fn two_blocks_for_one_slot_cost_the_stake() {
     s.doubles = Some(load_ed25519_signing_key(s.made.keys_dir.join("operator.key")).unwrap());
     let has = |s: &Sim| s.l1.observe_vault().unwrap().stakers.iter().find(|x| x.key == me).map(|x| x.bonded);
     assert_eq!(has(&s), Some(STAKES[0] * BOND));
+    s.evidence_lost = 1;
+    s.until("evidence that is lost", 200_000, |s| s.evidence_lost == 0);
+    s.doubles = None;
+    s.nodes.insert(PeerId::Watchtower(0), None);
+    s.up(PeerId::Watchtower(0));
     s.until("the stake to be taken", 200_000, |s| has(s).is_none());
     assert_eq!(s.l1.observe_vault().unwrap().staked, before.staked - STAKES[0] * BOND);
     assert!(s.alerts.iter().any(|a| a.1 == "two_blocks"));
-    s.doubles = None;
     let n = s.settled();
     s.until("more batches and one chain", 60_000, |s| s.settled() >= n + 3 && s.agree());
     check_chain(&s);

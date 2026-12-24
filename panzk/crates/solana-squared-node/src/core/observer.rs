@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The roles that hold no promise of their own: the prover, the watchtower and the light client.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::path::Path;
 
 use dsig_solana_wire::bridge_vault::abandoned;
-use dsig_solana_wire::samasika::Preconf;
+use dsig_solana_wire::samasika::{Block as SignedBlock, Preconf};
 
 use crate::l1::Evidence;
 use panzk_zkvm::solana_squared::operator::{Fault, judge, signed_by};
@@ -17,9 +18,10 @@ use super::{
 };
 use crate::book::flows_of;
 use crate::config::L1ExecutionKind;
+use crate::durable::Records;
 
-/// Slots of L1 after which two statements are shown there again, and how often: L1 may not have had them, or not what every stake behind the staker owes for them, or
-/// this node may have lacked the statement before.
+/// Slots of L1 after which a fault is shown there again, and how often at least: L1 may not have had it, or not what every stake behind the staker owes for it, or
+/// this node may have lacked the statement before. After that it is shown for as long as the staker has something to lose.
 const AGAIN: u64 = 150;
 const TIMES: u32 = 4;
 /// Slots of L1 for which a certified batch is left to who made it, before a prover settles it: some minutes, and many times what a settlement takes. No more than half of a lease, which is
@@ -213,20 +215,104 @@ pub(super) struct Tower {
     /// The slot in which it last showed L1 the operator's promises.
     shown: Option<u64>,
     wound: Option<u64>,
-    /// The producers it has shown L1 for two blocks, with the slot.
-    fined: BTreeSet<([u8; 32], u64)>,
-    /// Two statements of one number, by who signed both; the slot of L1 in which it last showed them there, and how often it did.
-    twice: BTreeMap<[u8; 32], ([Signed; 2], u64, u32)>,
+    /// What stakers signed twice, one fault of each kind a staker.
+    faults: BTreeMap<([u8; 32], &'static str), Shown>,
+    /// The same on the disk, until nobody can lose anything by it any more: who saw it tells it once.
+    records: Option<Records>,
+}
+
+/// Two signatures of one staker that convict it.
+#[derive(Clone, Copy)]
+enum Twice {
+    /// Two blocks for one slot.
+    Blocks([(SignedBlock, [u8; 64]); 2]),
+    /// Two statements of one number.
+    Statements([Signed; 2]),
+}
+
+struct Shown {
+    twice: Twice,
+    /// The slot of L1 in which this node last showed it there, and how often it did.
+    at: u64,
+    times: u32,
+    over: bool,
+}
+
+impl Twice {
+    const BLOCKS: &'static str = "blocks";
+    const STATEMENTS: &'static str = "statements";
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Twice::Blocks(_) => Self::BLOCKS,
+            Twice::Statements(_) => Self::STATEMENTS,
+        }
+    }
+
+    fn to_bytes(self) -> Vec<u8> {
+        match self {
+            Twice::Blocks(said) => said.iter().flat_map(|(b, s)| [&b.to_bytes()[..], s].concat()).collect(),
+            Twice::Statements(said) => said.iter().flat_map(|s| s.to_bytes()).collect(),
+        }
+    }
+
+    fn from_bytes(kind: &str, b: &[u8]) -> Option<Self> {
+        let (one, two) = b.split_at_checked(b.len() / 2)?;
+        let block = |b: &[u8]| {
+            let (b, s) = b.split_last_chunk::<64>()?;
+            Some((SignedBlock::from_bytes(b)?, *s))
+        };
+        match kind {
+            Self::BLOCKS => Some(Twice::Blocks([block(one)?, block(two)?])),
+            Self::STATEMENTS => Some(Twice::Statements([Signed::from_bytes(one)?, Signed::from_bytes(two)?])),
+            _ => None,
+        }
+    }
+
+    /// Whether `staker` signed both of `instance`, and they are a fault.
+    fn convicts(&self, instance: &[u8; 32], staker: &[u8; 32]) -> bool {
+        match self {
+            Twice::Blocks([a, b]) => {
+                a.0.instance == *instance && b.0.instance == *instance && a.0.slot == b.0.slot && a.0 != b.0 && [a, b].iter().all(|(m, s)| signed_by(staker, &m.to_bytes(), s))
+            }
+            Twice::Statements([a, b]) => {
+                let (one, two) = (&a.named.statement, &b.named.statement);
+                a.staker == *staker && b.staker == *staker && one.instance == *instance && one.conflicts(two) && a.holds() && b.holds()
+            }
+        }
+    }
+}
+
+fn record_of(staker: &[u8; 32], kind: &str) -> String {
+    format!("{}-{kind}", hex::encode(staker))
+}
+
+/// Whether `staker` still has a stake that a conviction takes, as far as L1's tables say.
+fn at_risk(l1: &L1VaultSnapshot, staker: &[u8; 32]) -> bool {
+    l1.stakers.iter().any(|s| s.key == *staker) || l1.voters.iter().any(|v| v.key == *staker && v.weights.iter().any(|w| w.1 > 0))
 }
 
 impl Tower {
-    /// With the promises that are in its log.
-    pub(super) fn open(replay: ReplayState) -> Self {
+    /// With the promises that are in its log, and the faults that are in `dir`.
+    pub(super) fn open(replay: ReplayState, instance: &[u8; 32], dir: &Path) -> Result<Self, String> {
+        let bad = |e: std::io::Error| format!("the faults this watchtower was told: {e}");
+        let records = Records::open(dir).map_err(bad)?;
         let mut t = Tower::default();
+        for name in records.names().map_err(bad)? {
+            let bytes = records.get(&name).map_err(bad)?.unwrap_or_default();
+            let read = || {
+                let (staker, kind) = name.split_once('-')?;
+                let staker = <[u8; 32]>::try_from(hex::decode(staker).ok()?).ok()?;
+                Some((staker, Twice::from_bytes(kind, &bytes).filter(|f| f.convicts(instance, &staker))?))
+            };
+            let (staker, twice) = read().ok_or_else(|| format!("{}: not a fault this node wrote", dir.join(&name).display()))?;
+            t.faults.insert((staker, twice.kind()), Shown { twice, at: 0, times: 0, over: false });
+        }
+        t.records = Some(records);
         for (p, sig) in replay.watchtower_preconfs {
             t.take(p, sig);
         }
-        t
+        Ok(t)
     }
 
     pub(super) fn status(&self) -> Value {
@@ -288,7 +374,7 @@ impl Tower {
     pub(super) fn look(&mut self, c: &mut Common) -> Result<Effects, String> {
         let operator = c.operator()?;
         let Some(l1) = &c.l1 else { return Ok(vec![]) };
-        let (mut out, now) = (self.show_twice(c), c.l1_slot);
+        let (mut out, now) = (self.show_faults(c), c.l1_slot);
         // Once a fault. If L1 still has the stake a quarter of a lease later, the transaction was lost.
         let (held, lost) = (l1.bonded.saturating_add(l1.unbonding) > 0, |at: u64| now > at + (l1.lease_slots / 4).max(1));
         if let Some(a) = self.conviction(operator, l1, &mut out).filter(|_| held && self.shown.is_none_or(lost)) {
@@ -306,53 +392,72 @@ impl Tower {
 
     /// Two statements of one number with one staker's signature take its stake.
     fn two_statements(&mut self, c: &Common, signed: &[String]) -> Result<Effects, String> {
-        let read = |s: &String| Signed::from_bytes(&unhex("a statement", s)?).filter(Signed::holds).ok_or("not a signed statement".to_string());
-        let [a, b]: [Signed; 2] = signed.iter().map(read).collect::<Result<Vec<_>, _>>()?.try_into().map_err(|_| "not two statements")?;
-        let (one, two) = (a.named.statement, b.named.statement);
-        if a.staker != b.staker || one.instance != c.env.instance || !one.conflicts(&two) || !c.chain.as_ref().is_some_and(|k| k.has_staked(&a.staker)) {
+        let read = |s: &String| Signed::from_bytes(&unhex("a statement", s)?).ok_or("not a signed statement".to_string());
+        let said: [Signed; 2] = signed.iter().map(read).collect::<Result<Vec<_>, _>>()?.try_into().map_err(|_| "not two statements")?;
+        let (staker, number) = (said[0].staker, said[0].named.statement.number);
+        if !c.chain.as_ref().is_some_and(|k| k.has_staked(&staker)) {
             return Err("no fault of a staker".into());
         }
-        if self.twice.contains_key(&a.staker) {
-            return Ok(vec![]);
-        }
-        self.twice.insert(a.staker, ([a, b], 0, 0));
-        let mut out = vec![alert("two_statements", format!("staker {} signed two statements of number {}", hex::encode(a.staker), one.number))];
-        out.extend(self.show_twice(c));
-        Ok(out)
-    }
-
-    fn show_twice(&mut self, c: &Common) -> Effects {
-        let mut out = vec![];
-        for (staker, (said, at, times)) in &mut self.twice {
-            if *times >= TIMES || (*times > 0 && c.l1_slot < *at + AGAIN) {
-                continue;
-            }
-            (*at, *times) = (c.l1_slot, *times + 1);
-            let before = said[0].named.statement.number.checked_sub(1).and_then(|n| c.finals.as_ref()?.statement(n));
-            let evidence = Evidence::TwoStatements(said.map(|s| (s.named.statement, s.signature)), before);
-            out.push(NodeEffect::SubmitL1(L1Action::Slash { staker: *staker, evidence }));
-        }
-        out
+        self.fault(c, staker, Twice::Statements(said), || alert("two_statements", format!("staker {} signed two statements of number {number}", hex::encode(staker))))
     }
 
     /// Two blocks for one slot with one producer's signature take its stake.
     fn two_blocks(&mut self, c: &Common, blocks: &[String]) -> Result<Effects, String> {
         let read = |b: &String| Block::from_bytes(&unhex("a block", b)?).ok_or("not a block".to_string());
         let [a, b]: [Block; 2] = blocks.iter().map(read).collect::<Result<Vec<_>, _>>()?.try_into().map_err(|_| "not two blocks")?;
-        let chain = c.chain.as_ref().ok_or("this network has one sequencer")?;
-        let said = [&a, &b].map(|b| (signed_block(&c.env.instance, &b.header), b.signature));
-        let by = a.producer;
-        if a.producer != b.producer || !chain.is_producer(&by) || said[0].0.slot != said[1].0.slot || said[0].0 == said[1].0 {
+        let (by, slot) = (a.producer, a.slot());
+        if a.producer != b.producer || !c.chain.as_ref().ok_or("this network has one sequencer")?.is_producer(&by) {
             return Err("no fault of a producer".into());
         }
-        if !said.iter().all(|(s, sig)| signed_by(&by, &s.to_bytes(), sig)) {
-            return Err("not the producer's signatures".into());
-        }
-        if !self.fined.insert((by, said[0].0.slot)) {
+        let said = [&a, &b].map(|b| (signed_block(&c.env.instance, &b.header), b.signature));
+        self.fault(c, by, Twice::Blocks(said), || alert("two_blocks", format!("producer {} signed two blocks for slot {slot}", hex::encode(by))))
+    }
+
+    /// Keep a fault that is new, on the disk before anything else, and show it to L1.
+    fn fault(&mut self, c: &Common, staker: [u8; 32], twice: Twice, says: impl FnOnce() -> NodeEffect) -> Result<Effects, String> {
+        let of = (staker, twice.kind());
+        if self.faults.contains_key(&of) {
             return Ok(vec![]);
         }
-        let detail = format!("producer {} signed two blocks for slot {}", hex::encode(by), said[0].0.slot);
-        Ok(vec![NodeEffect::SubmitL1(L1Action::Slash { staker: by, evidence: Evidence::TwoBlocks(said) }), alert("two_blocks", detail)])
+        if !twice.convicts(&c.env.instance, &staker) {
+            return Err("two signatures that are no fault".into());
+        }
+        let mut out = vec![says()];
+        // With a disk that takes nothing it is shown all the same, for as long as this node runs.
+        if let Some(Err(e)) = self.records.as_mut().map(|r| r.put(&record_of(&staker, of.1), &twice.to_bytes())) {
+            out.push(alert("disk", format!("a fault that this node was told is not on its disk: {e}")));
+        }
+        self.faults.insert(of, Shown { twice, at: 0, times: 0, over: false });
+        out.extend(self.show_faults(c));
+        Ok(out)
+    }
+
+    /// Show L1 the faults it may not have taken yet.
+    fn show_faults(&mut self, c: &Common) -> Effects {
+        let mut out = vec![];
+        for ((staker, kind), f) in &mut self.faults {
+            if f.over || (f.times > 0 && c.l1_slot < f.at + AGAIN) {
+                continue;
+            }
+            if f.times >= TIMES && !c.l1.as_ref().is_some_and(|l| at_risk(l, staker)) {
+                // It stays known here, so that nobody who still tells it has it shown again.
+                f.over = true;
+                if let Some(Err(e)) = self.records.as_ref().map(|r| r.remove(&record_of(staker, kind))) {
+                    out.push(alert("disk", format!("a fault that is dealt with stays on this node's disk: {e}")));
+                }
+                continue;
+            }
+            (f.at, f.times) = (c.l1_slot, f.times.saturating_add(1));
+            let evidence = match &f.twice {
+                Twice::Blocks(said) => Evidence::TwoBlocks(*said),
+                Twice::Statements(said) => {
+                    let before = said[0].named.statement.number.checked_sub(1).and_then(|n| c.finals.as_ref()?.statement(n));
+                    Evidence::TwoStatements(said.map(|s| (s.named.statement, s.signature)), before)
+                }
+            };
+            out.push(NodeEffect::SubmitL1(L1Action::Slash { staker: *staker, evidence }));
+        }
+        out
     }
 
     fn strip(&self, c: &Common, msg: &WireMsg) -> Result<Effects, String> {
@@ -445,5 +550,38 @@ impl Follower {
             WireMsg::PreconfGossip { .. } => Ok(vec![]),
             _ => Err("not a message for a light client".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    fn two_blocks(key: &SigningKey) -> Twice {
+        let of = |digest| {
+            let b = SignedBlock { instance: [7; 32], slot: 40, digest };
+            (b, key.sign(&b.to_bytes()).to_bytes())
+        };
+        Twice::Blocks([of([1; 32]), of([2; 32])])
+    }
+
+    /// A watchtower that goes down after it was told of a fault has it when it starts again, and one that L1 has nothing to take for any more is gone from the disk.
+    #[test]
+    fn a_fault_outlives_the_watchtower() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, open) = (SigningKey::from_bytes(&[1; 32]), || Tower::open(ReplayState::default(), &[7; 32], dir.path()).unwrap());
+        let (who, fault) = (key.verifying_key().to_bytes(), two_blocks(&key));
+        assert!(fault.convicts(&[7; 32], &who) && !fault.convicts(&[8; 32], &who) && !fault.convicts(&[7; 32], &[9; 32]));
+        let mut t = open();
+        assert!(t.faults.is_empty());
+        t.records.as_mut().unwrap().put(&record_of(&who, fault.kind()), &fault.to_bytes()).unwrap();
+        drop(t);
+        let t = open();
+        let kept = &t.faults[&(who, Twice::BLOCKS)];
+        assert_eq!((kept.twice.to_bytes(), kept.times), (fault.to_bytes(), 0));
+        t.records.as_ref().unwrap().remove(&record_of(&who, fault.kind())).unwrap();
+        drop(t);
+        assert!(open().faults.is_empty());
     }
 }
