@@ -180,6 +180,49 @@ pub enum WakeupKind {
     SelfScheduledWakeup,
 }
 
+impl WakeupKind {
+    /// What a step of this kind that spends `proposed` leaves: the epoch's spending, the vault's free balance and, for mail, the escrow.
+    /// An error when the agent does not pay for it (`CommonsMindDecide.mail64`, `spend64`). It is a comparison of a few numbers, so a
+    /// keeper asks it before it has a worker think, and a host before it recomputes a thought.
+    pub fn paid(
+        &self,
+        spec: &CommonsMindSpec,
+        vault_free: u64,
+        epoch_spent: u64,
+        proposed: u64,
+    ) -> Result<(u64, u64, Option<u64>), CommonsMindError> {
+        match *self {
+            WakeupKind::ExternalMail { mail_gas_escrow } => {
+                match dww_cm_mail(mail_gas_escrow, spec.min_mail_gas, proposed) {
+                    0 => Ok((
+                        epoch_spent,
+                        vault_free,
+                        Some(dww_cm_mail_after(mail_gas_escrow, spec.min_mail_gas)),
+                    )),
+                    1 => Err(CommonsMindError::MailPumpRejected("external mail cannot draw from UserVault treasury")),
+                    _ => Err(CommonsMindError::MailPumpRejected("insufficient escrowed mail gas")),
+                }
+            }
+            WakeupKind::SelfScheduledWakeup => {
+                match dww_cm_spend(epoch_spent, proposed, spec.max_epoch_spend, vault_free, spec.floor_reserve) {
+                    0 => Ok((
+                        dww_cm_spent_after(epoch_spent, proposed),
+                        dww_cm_free_after(vault_free, proposed),
+                        None,
+                    )),
+                    1 => Err(CommonsMindError::EpochSpendCapExceeded { epoch_spent, proposed, max_epoch_spend: spec.max_epoch_spend }),
+                    2 => Err(CommonsMindError::InsufficientVaultFree { proposed, vault_free }),
+                    // Refusal 3 comes only after the balance covers the spend.
+                    _ => Err(CommonsMindError::FloorReserveBreach {
+                        next_vault_free: dww_cm_free_after(vault_free, proposed),
+                        floor_reserve: spec.floor_reserve,
+                    }),
+                }
+            }
+        }
+    }
+}
+
 /// Keyless Solana `UserVault` PDA treasury descriptor (`dreggference_wire::pay_channel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeylessVaultTreasury {
@@ -766,7 +809,14 @@ impl KeeperStepBundle {
     /// 1. `spec` spatial layout and keyless `UserVault` match;
     /// 2. `blind_frame` structure, target, active prefix (`spec.floor_prefix`), and pre/post root
     ///    alignment; `pre_tree_root` is the state's current root and `epoch` the current epoch;
-    /// 3. `canonical_prompt` binding over the host's sealed inbox root, plus substrate-specific
+    /// 3. The step is paid for ([`WakeupKind::paid`]): `ExternalMail` cannot draw from `UserVault`
+    ///    (`proposed_spend == 0`) and deducts `min_mail_gas` from `mail_gas_escrow`
+    ///    (`CommonsMindDecide.mail64`); for `SelfScheduledWakeup` (`CommonsMindDecide.spend64`,
+    ///    `CLOSURE` Theorem 2) `epoch_spent + proposed_spend <= max_epoch_spend`,
+    ///    `proposed_spend <= vault.free_balance`, and
+    ///    `vault.free_balance - proposed_spend >= floor_reserve`. Nothing a step
+    ///    carries is read before that;
+    /// 4. `canonical_prompt` binding over the host's sealed inbox root, plus substrate-specific
     ///    anti-grinding checks:
     ///    - `DreggWorkerScanSlash`: `CommonsMindDecide.openEnvelope64` over the seal slot and
     ///      beacon against the host's, the beacon following the seal, the exact
@@ -775,12 +825,7 @@ impl KeeperStepBundle {
     ///    - `ThresholdDeferredNotary`: matching `(episode_seq, lease_holder)`, `lease_bond >= min_lease_bond`,
     ///      the canonical HTTP/1.1 request, and `ThresholdSessionAttestation::verify(&spec.notary_committee, &wire)`;
     ///    - `OpenWeightsProved`: the same envelope, the thought counted by its tokens;
-    ///    - every substrate: `verifier.verify_cognition` accepts the evidence;
-    /// 4. Anti-mail-pump rule (`CommonsMindDecide.mail64`): `ExternalMail` cannot draw from
-    ///    `UserVault` (`proposed_spend == 0`) and deducts `min_mail_gas` from `mail_gas_escrow`;
-    /// 5. `SelfScheduledWakeup` (`CommonsMindDecide.spend64`): `CLOSURE` Theorem 2
-    ///    `epoch_spent + proposed_spend <= max_epoch_spend`, `proposed_spend <= vault.free_balance`,
-    ///    and `vault.free_balance - proposed_spend >= floor_reserve`.
+    /// 5. `verifier.verify_cognition` accepts the evidence. It may recompute the thought, so it is asked last.
     pub fn validate_envelope(
         &self,
         spec: &CommonsMindSpec,
@@ -813,6 +858,9 @@ impl KeeperStepBundle {
         if self.sealed_inbox_root != anchor.inbox.sealed_inbox_root {
             return Err(CommonsMindError::AnchorMismatch("sealed inbox root is not the host's sealed inbox"));
         }
+
+        let (next_epoch_spent, next_vault_free, next_mail_gas_escrow) =
+            self.wakeup.paid(spec, vault.free_balance, epoch_spent, self.proposed_spend)?;
 
         let canonical_prompt = spec.canonical_prompt_digest(
             &self.cortex_pre_root,
@@ -901,54 +949,6 @@ impl KeeperStepBundle {
             }
         }
         verifier.verify_cognition(spec, &canonical_prompt, &self.cognition)?;
-
-        let proposed = self.proposed_spend;
-        let (next_epoch_spent, next_vault_free, next_mail_gas_escrow) = match self.wakeup {
-            WakeupKind::ExternalMail { mail_gas_escrow } => {
-                match dww_cm_mail(mail_gas_escrow, spec.min_mail_gas, proposed) {
-                    0 => (
-                        epoch_spent,
-                        vault.free_balance,
-                        Some(dww_cm_mail_after(mail_gas_escrow, spec.min_mail_gas)),
-                    ),
-                    1 => {
-                        return Err(CommonsMindError::MailPumpRejected(
-                            "external mail cannot draw from UserVault treasury",
-                        ));
-                    }
-                    _ => return Err(CommonsMindError::MailPumpRejected("insufficient escrowed mail gas")),
-                }
-            }
-            WakeupKind::SelfScheduledWakeup => {
-                match dww_cm_spend(epoch_spent, proposed, spec.max_epoch_spend, vault.free_balance, spec.floor_reserve) {
-                    0 => (
-                        dww_cm_spent_after(epoch_spent, proposed),
-                        dww_cm_free_after(vault.free_balance, proposed),
-                        None,
-                    ),
-                    1 => {
-                        return Err(CommonsMindError::EpochSpendCapExceeded {
-                            epoch_spent,
-                            proposed,
-                            max_epoch_spend: spec.max_epoch_spend,
-                        });
-                    }
-                    2 => {
-                        return Err(CommonsMindError::InsufficientVaultFree {
-                            proposed,
-                            vault_free: vault.free_balance,
-                        });
-                    }
-                    // Refusal 3 comes only after the balance covers the spend.
-                    _ => {
-                        return Err(CommonsMindError::FloorReserveBreach {
-                            next_vault_free: dww_cm_free_after(vault.free_balance, proposed),
-                            floor_reserve: spec.floor_reserve,
-                        });
-                    }
-                }
-            }
-        };
 
         if let Some(terms) = &self.pay_channel_terms {
             let reservation = terms.reservation().map_err(|e| {
@@ -1286,6 +1286,16 @@ impl CommonsMindState {
         if bundle.episode_seq != self.episode_seq {
             return Err(CommonsMindError::InvalidLifecycle("episode sequence mismatch"));
         }
+        // What the step says of the state is compared before its evidence is read.
+        match bundle.wakeup {
+            WakeupKind::ExternalMail { mail_gas_escrow } if mail_gas_escrow != self.mail_gas_escrow => {
+                return Err(CommonsMindError::MailPumpRejected("bundle escrow does not match state escrow"));
+            }
+            WakeupKind::SelfScheduledWakeup if !self.self_wakeup_pending => {
+                return Err(CommonsMindError::InvalidLifecycle("self wakeup was not scheduled by a prior episode"));
+            }
+            _ => {}
+        }
         let check = bundle.validate_envelope(spec, vault, &self.anchor(inbox), verifier)?;
         let frontier = matches!(bundle.cognition, CognitionEvidence::ThresholdDeferredNotary(_));
         if frontier {
@@ -1296,20 +1306,10 @@ impl CommonsMindState {
             }
         }
         let next_mail_gas_escrow = match bundle.wakeup {
-            WakeupKind::ExternalMail { mail_gas_escrow } => {
-                if mail_gas_escrow != self.mail_gas_escrow {
-                    return Err(CommonsMindError::MailPumpRejected("bundle escrow does not match state escrow"));
-                }
-                Some(check.next_mail_gas_escrow.ok_or(CommonsMindError::MailPumpRejected(
-                    "external mail step without an escrow remainder",
-                ))?)
-            }
-            WakeupKind::SelfScheduledWakeup => {
-                if !self.self_wakeup_pending {
-                    return Err(CommonsMindError::InvalidLifecycle("self wakeup was not scheduled by a prior episode"));
-                }
-                None
-            }
+            WakeupKind::ExternalMail { .. } => Some(check.next_mail_gas_escrow.ok_or(
+                CommonsMindError::MailPumpRejected("external mail step without an escrow remainder"),
+            )?),
+            WakeupKind::SelfScheduledWakeup => None,
         };
         // Last fallible action: `execute` checks the holder before it changes the batch.
         if frontier {
@@ -2105,6 +2105,13 @@ mod tests {
         refused(other_page.validate_envelope(&spec, &vault, &anchor(0), &ACCEPT), "cortex");
         let refuse = HostVerdict { reject_cognition: true, canary_refuters: Vec::new() };
         assert!(matches!(good.validate_envelope(&spec, &vault, &anchor(0), &refuse), Err(CommonsMindError::VerifierRejected(_))));
+        // Nobody's thought is read, or recomputed, for a step that is not paid for.
+        for (wakeup, spend) in [(WakeupKind::SelfScheduledWakeup, 9), (WakeupKind::ExternalMail { mail_gas_escrow: 0 }, 0)] {
+            assert!(matches!(
+                mk(wakeup, spend, seed).validate_envelope(&spec, &vault, &anchor(0), &refuse),
+                Err(CommonsMindError::EpochSpendCapExceeded { .. } | CommonsMindError::MailPumpRejected(_))
+            ));
+        }
 
         // The verifier's two decisions, as a host without weights would call them.
         decide_open_worker(&spec, Some(100)).unwrap();

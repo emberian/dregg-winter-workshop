@@ -252,15 +252,17 @@ mod tests {
         v["records"].as_array().unwrap().iter().map(|r| r["outcome"]["refused"]["code"].as_u64()).collect()
     }
 
-    /// The route's episode under the notes host with a ten-unit slice: two notes witnessed and the
-    /// third refused for budget; under another host every call refused for scope and nothing
+    /// The route's episode under the notes host with a five-unit slice: one note witnessed and the
+    /// others refused for budget; under another host every call refused for scope and nothing
     /// reaches the server. A fresh receiver accepts both, and the credential is in neither reply.
+    /// (Two witnessed calls in one run are `tests/open_agent_tool_episode.rs`'s: each is a proof of a
+    /// TLS session, which is what these tests take their time for.)
     #[test]
     fn route_episode_inside_and_outside_the_agents_grant() {
-        let inside = episode(&json!({"action": "episode", "mail": "hello", "scope": "host", "cap": 10})).unwrap();
-        assert_eq!(refusals(&inside), [None, None, Some(4)], "{inside}");
-        assert_eq!(inside["server_reached"], 2);
-        assert_eq!(inside["spent"], 10);
+        let inside = episode(&json!({"action": "episode", "mail": "hello", "scope": "host", "cap": 5})).unwrap();
+        assert_eq!(refusals(&inside), [None, Some(4), Some(4)], "{inside}");
+        assert_eq!(inside["server_reached"], 1);
+        assert_eq!(inside["spent"], 5);
         assert_eq!(inside["receiver"]["accepted"], true, "{}", inside["receiver"]);
         assert_eq!(inside["credential_returned"], false);
 

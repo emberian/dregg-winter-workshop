@@ -31,7 +31,7 @@ use panzk_zkvm::bushel_host::Digest50;
 use panzk_zkvm::commons_mind::{
     constitution_digest, sealed_inbox_root, CognitionEvidence, CognitionSubstrate,
     CommonsMindError, CommonsMindSpec, CommonsMindState, ConstitutionMode, HostInboxAnchor,
-    KeeperStepCheck, KeylessVaultTreasury, NotaryAccessStructure, VerifiedBeacon, WakeupKind,
+    KeeperStepCheck, KeylessVaultTreasury, NotaryAccessStructure, OpenPrompt, VerifiedBeacon, WakeupKind,
 };
 use panzk_zkvm::prefix_umem::{BitPrefix, PrefixRadixUmem, UmemRegionSlot};
 use panzk_zktls::threshold_notary::NotaryCommittee;
@@ -40,7 +40,7 @@ use serde_json::{json, Map, Value};
 
 use super::{bad_request, hex, ms_since, str_field};
 use crate::bonsai_engine::synth_bonsai_model;
-use crate::open_agent::{floor_page, BondedWorker, OpenAgent, OpenHost, OpenModel, OpenWorker};
+use crate::open_agent::{floor_page, BondedWorker, OpenAgent, OpenHost, OpenModel, OpenWorker, Thinker};
 use crate::receipt_pq::ReceiptPqKey;
 
 /// Genesis free balance of the keyless `UserVault`.
@@ -169,6 +169,15 @@ fn refusal_string(e: &CommonsMindError) -> String {
     format!("{}: {e}", error_variant(e))
 }
 
+/// The worker a keeper does not ask.
+struct NoThought;
+
+impl Thinker for NoThought {
+    fn think(&self, _: &CommonsMindSpec, _: &Digest50, _: &Digest50, _: &OpenPrompt, _: usize) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+        Ok((Vec::new(), Vec::new()))
+    }
+}
+
 /// What one sealed/beaconed keeper turn did.
 struct Turn {
     result: Result<KeeperStepCheck, CommonsMindError>,
@@ -282,9 +291,12 @@ impl Lab {
         let keeper_beacon = if reroll { random32() } else { host_beacon };
         let keeper_view =
             HostInboxAnchor { beacon: Some(VerifiedBeacon { slot: beacon_slot, value: keeper_beacon }), ..inbox };
+        // Nobody thinks for a step the agent will not pay for: that one is submitted without a thought, and refused for its payment.
         let worker = OpenWorker { weights: &self.weights, key: &self.worker_key };
+        let state = &self.agent.state;
+        let paid = wakeup.paid(&self.agent.spec, self.agent.vault.free_balance, state.epoch_spent(), proposed_spend).is_ok();
         let bundle = self.agent.keeper_step(
-            &worker,
+            if paid { &worker as &dyn Thinker } else { &NoThought },
             self.worker_bond_id,
             777,
             &keeper_view,
