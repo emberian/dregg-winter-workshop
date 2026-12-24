@@ -114,7 +114,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "unbuilt": []}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "unbuilt": [], "large": {}}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -270,7 +270,7 @@ def available_gb():
 
 STARTING, STARTED = threading.Lock(), []     # (when, GB, scope) of the steps that run on forge
 AHEAD = {}                   # scope -> (since when, whether a build or a request) it waits for memory on forge: what is behind it does not begin there for so long
-AHEAD_S = 90                 # but no longer than this, for other tenants may hold what it waits for; a build or a request, before which nothing goes, 240
+AHEAD_S = 180                # but no longer than this, for other tenants may hold what it waits for; a build or a request, before which nothing goes, 240
 SMALL_GB = 1                 # and nothing that takes no more than this waits for them: on 2026-12-24 a dozen requests in a row held a batch to ten gates in six minutes
 GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
 LIGHT = set()                # scopes of the batch's own runs that have begun on forge: LIGHT_JOBS at most. One that waits for memory holds no place:
@@ -283,9 +283,10 @@ class TimeUp(Exception):
     """The batch's time ran out while a run of it waited for memory."""
 
 
-def ahead(first=False):
-    """Something waits that goes before a gate that is green, or, with `first`, before one that is not: a build or a request. STARTING is held."""
-    return any(time.time() - at < (240 if top else AHEAD_S) and (top or not first) for at, top in AHEAD.values())
+def ahead(since=None):
+    """Something waits that goes before a gate that is green, or before one that is not and waits `since` then: a build, a request, or another that is not
+    green and waits longer. Else the smaller ones take turns, and one of five gigabytes never finds them free together. STARTING is held."""
+    return any(time.time() - at < (240 if top else AHEAD_S) and (top or since is None or at < since) for at, top in AHEAD.values())
 
 
 def guard():
@@ -349,7 +350,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
                 avail, want = available_gb() - sum(gb for _, gb, _ in STARTED), FORGE_LEAVE_GB + own + more
                 top = who in ("batch", "requests")
                 asked = top or who == "tests" and getattr(PRESSING, "on", False)
-                if avail >= want and (top or own <= SMALL_GB or not ahead(first=asked)) and (who != "tests" or len(LIGHT) < LIGHT_JOBS):
+                if avail >= want and (top or own <= SMALL_GB or not ahead(AHEAD.get(unit, (time.time(),))[0] if asked else None)) and (who != "tests" or len(LIGHT) < LIGHT_JOBS):
                     STARTED.append((time.time(), own, unit))
                     if who == "tests":
                         LIGHT.add(unit)
@@ -1380,8 +1381,8 @@ def unmet(filters, args, ran):
     return f"no test ran for: {' '.join(miss)}" if miss else "" if ran else "no test ran"
 
 
-def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None):
-    env = {"RUST_TEST_THREADS": str(threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
+def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None, at_once=None):
+    env = {"RUST_TEST_THREADS": str(at_once or threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
            "CARGO_TARGET_DIR": str(GATE / "target")} | sbf_env(sbf)
     row = re.sub(r"/home/(ember/mdpool|hbox/lanes)/dww-integ/", f"{ROOT}/", g["env"])
@@ -1495,11 +1496,15 @@ def run_merged(src, gs, lg, who, view):
             del S["need"][k]
 
     def go(cap):
-        """Four tests at once; two after the memory ran out, now or the last time."""
+        """Four tests at once; two after the memory ran out, now or the last time, and on forge of an executable that once took over 3 GB."""
         tries.append(cap)
         few = len(tries) > 1 or S["need"].get(key, 0) >= MEM_SUM * 1024 * 3 // 4
-        return run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], cap, MERGED_S, lg, who, 2 if few else 4, view.at / "sbf", view)
+        return run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], cap, MERGED_S, lg, who, 2 if few else 4, view.at / "sbf", view,
+                        at_once=2 if FORGE and max(S["large"].get(name, 0), guess) > 3 << 10 else None)
+    name = f"{g0['name']} {g0['targets'][0]}"
     res = MEMORY.run(key, go, guess)
+    with LOCK:
+        S["large"][name] = max(S["large"].get(name, 0), guess, res["peak"] or 0)
     if res["status"] == "oom" and len(tries) == 1:       # it had all the memory at once: again, two at a time
         res = MEMORY.run(key, go, guess)
     text = lg.read_text(errors="replace")
