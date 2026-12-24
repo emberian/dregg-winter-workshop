@@ -5369,8 +5369,9 @@ impl SemVmProgram {
     /// The table of `exec` in the shape of a run with the counts `room`, none of which `exec` exceeds: runs of many lengths in one
     /// shape, so that one key checks the proofs of all. The rest of the room is padding, as the rest of a power of two is.
     pub fn assemble_with_room(&self, exec: &SemExecution, room: &SemTileCounts) -> Result<SemPlainTable, SemVmError> {
-        if !SemTileCounts::of(exec).fits(room) {
-            return Err(SemVmError::Prove("a run larger than the room for it".into()));
+        let run = SemTileCounts::of(exec);
+        if !run.fits(room) {
+            return Err(SemVmError::Prove(format!("a run larger than the room for it: {run:?} for {room:?}")));
         }
         self.assemble_in(exec, self.shape_of(room, true, false, false))
     }

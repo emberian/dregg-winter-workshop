@@ -48,11 +48,11 @@ pub fn room(name: &str) -> Option<Room> {
     L1_ROOMS.iter().find(|r| r.0 == name && ROOMS.contains(&name)).map(|r| r.1)
 }
 
-/// The counts that every fold's proof is padded to when it is to be a child. They hold a fold of any two children, the largest of
-/// which are two folds in this room: measured, `[2, 34_804, 4_016, 7_214, 36, 45_724, 223_088, 1_988, 6, 1, 27]` lanes and 2,902,504 words.
+/// The counts that every fold's proof is padded to when it is to be a child. They hold a fold of any two children: of most regions two folds take the most,
+/// `[2, 31_642, 4_010, 7_214, 36, 45_710, 197_796, 1_988, 6, 1, 26]` lanes and 2,649,276 words, and of the words' region two batches of the room `open`, 2,350.
 /// A lane of the last region hashes one block of the children's claims, deposits, exits or keys. The table has `2^32` bits.
 pub fn fold_room() -> SemTileCounts {
-    SemTileCounts { activations: vec![2, 40_960, 4_096, 7_680, 36, 49_152, 229_376, 2_048, 6, 1, 1_024], arena_words: 3 << 20, hash_ops: 2_048 }
+    SemTileCounts { activations: vec![2, 40_960, 4_096, 7_680, 36, 49_152, 229_376, 4_096, 6, 1, 1_024], arena_words: 3 << 20, hash_ops: 2_048 }
 }
 
 /// The room of L1 whose proofs are a root's ([`FoldBook::prove_l1`]).
@@ -646,6 +646,30 @@ mod tests {
         println!("a fold of a fold of folds: {:?} lanes, a heap of {}, {} hashes", exec.activation_counts, exec.arena_words.len(), exec.hash_ops.len());
         assert_eq!(spans(&exec.statement), spans(&span.whole().run().unwrap().statement));
         assert_eq!(exec.statement.args[4..], keys.digest());
+    }
+
+    /// The room of folds holds a fold of any two children: batches of the two rooms in each order, and folds.
+    #[test]
+    fn the_room_holds_any_two_children() {
+        let (book, keys, room) = (fold_book(), keys(), fold_room());
+        let (_, kids, _) = children(INST, &[(0, "small"), (1, "small"), (0, "open"), (1, "open"), (0, "small"), (0, "open")]);
+        let mut small = vec![];
+        let mut holds = |what: &str, two: [&Child; 2]| {
+            let c = SemTileCounts::of(&book.run(&INST, &keys, &two).unwrap());
+            println!("{what}: {:?}, {} words, {} hashes", c.activations, c.arena_words, c.hash_ops);
+            if !c.fits(&room) {
+                small.push(what.to_string());
+            }
+        };
+        for i in 0..5 {
+            holds(["small, small", "small, open", "open, open", "open, small", "small, open"][i], [&kids[i], &kids[i + 1]]);
+        }
+        let fold = |i: usize| book.prove_child(&INST, &keys, &[&kids[i], &kids[i + 1]], [i as u8 + 50; 32]).unwrap();
+        let (left, right) = (fold(1), fold(3));
+        holds("fold, fold", [&left, &right]);
+        holds("small, fold", [&kids[0], &left]);
+        holds("fold, open", [&left, &kids[3]]);
+        assert!(small.is_empty(), "the room is too small for {small:?}");
     }
 
     /// A child goes from who proves it to who folds it as bytes, and is read as what the reader knows that it has to say. Of two batches it is what two children of one each say, folded or proved
