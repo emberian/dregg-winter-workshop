@@ -1026,8 +1026,16 @@ def run_merged(src, gs, lg, who):
     names = [l[:-6] for l in names.splitlines() if l.endswith(": test")]
     want = {g["id"]: {n for n in names if not g["filters"] or any(f in n for f in g["filters"].split())} for g in gs}
     filters = [] if any(not g["filters"] for g in gs) else sorted({f for g in gs for f in g["filters"].split()})
-    res = MEMORY.run(f"{g0['name']} {g0['targets'][0]} {g0['env']}",
-                     lambda cap: run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], cap, MERGED_S, lg, who, 4))
+    key, tries = f"{g0['name']} {g0['targets'][0]} {g0['env']}", []
+
+    def go(cap):
+        """Four tests at once; two after the memory ran out, now or the last time."""
+        tries.append(cap)
+        few = len(tries) > 1 or S["need"].get(key, 0) >= MEM_SUM * 1024 * 3 // 4
+        return run_gate(src, g0 | {"filters": " ".join(filters), "args": ""}, g0["exes"], cap, MERGED_S, lg, who, 2 if few else 4)
+    res = MEMORY.run(key, go)
+    if res["status"] == "oom" and len(tries) == 1:       # it had all the memory at once: again, two at a time
+        res = MEMORY.run(key, go)
     text = lg.read_text(errors="replace")
     # Not anchored: a test may print without a newline before its line. A test that runs its own binary
     # again prints the child's line first; the last one counts.
