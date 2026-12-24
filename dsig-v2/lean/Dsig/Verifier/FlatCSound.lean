@@ -62,8 +62,9 @@ and strategy (`rows_sequence`). No instance of `BatchCounted`, `hplan` or `hopen
   ends in the value the theorem calls the returned claim, that it drew the theorem's number of
   challenges, and that the run's claim descriptors (seven words per claim, written by Rust
   `flat_run`) name that claim at the segment's selector. For word rows this is
-  `FlatCCount.wordRows_counted` (from `WordRowsCRun.receive_model_out`, which states the first two);
-  for the wiring, the multiplier and the hash prover it is not written.
+  `FlatCCount.wordRows_counted` and for the wiring `FlatCCountWiring.wiring_counted` (each from its
+  receiver's `receive_model_out`, which states the first two); for the multiplier and the hash
+  prover it is not written.
 * `BatchCounted`. Its count is `ClaimBatchCRun.receive_sound` at the environment the runs'
   challenges fix (`T` the logical table `(decode w).logical W` of the committed `W`); the link is
   that `FlatCModel.batchRun` starts on the collected claims' values and points (it does, by
