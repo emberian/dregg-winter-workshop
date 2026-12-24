@@ -513,7 +513,7 @@ def lake_exes(job):
     if job["kind"] == "lean":
         return [(job["dir"], job["target"])]
     cmd = f"{job['target']} {job['args']}"
-    return [(os.path.normpath(Path(job["dir"]) / (m[1] or ".")), m[2]) for m in re.finditer(r"(?:cd (\S+) && )?lake build -q ([\w/-]+)", cmd)]
+    return [(os.path.normpath(Path(job["dir"]) / (m[1] or ".")), m[2]) for m in re.finditer(r"(?:cd ([^\s;]+)(?: &&|;) )?lake build -q ([\w/-]+)", cmd)]
 
 
 def outputs_sig(src, job):
