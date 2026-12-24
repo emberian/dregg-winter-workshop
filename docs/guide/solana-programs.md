@@ -123,4 +123,8 @@ Your program has to be:
 
 An account may have 10,048 bytes at most when it crosses. `dsig-v2/crates/solana-crossing/src/lib.rs` has the whole contract, and `crossing-counter-sbf` is the smallest program that keeps it.
 
-A ledger runs a program if its manifest names it: `keygen --solana-program <address>=<its .so>`. That needs the `committee-fast-path` kind of vault. No public network runs programs today. The counter and the caller above are run by the tests, which lay their accounts and the vault program's address into a chain of their own (`crossing-counter-sbf` has that address compiled in, and the caller has no instruction that makes its own account).
+A ledger runs a program if its manifest names it: `keygen --solana-program <address>=<its .so>`. That needs the `committee-fast-path` kind of vault. No public network runs programs today.
+
+**Tokens cannot be used below on any network you can start.** A manifest takes programs of SBPF version 3 only, and the token program that Solana runs is of version 0. The crossing of token accounts is written and tested without a node. And where Solana runs a batch again, a program below cannot invoke the token program: only a message's own instructions move tokens, so an exchange that pays out by a call would not settle.
+
+The counter and the caller above are run by the tests, which lay their accounts and the vault program's address into a chain of their own (`crossing-counter-sbf` has that address compiled in, and the caller has no instruction that makes its own account).

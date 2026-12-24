@@ -80,7 +80,7 @@ export function About(p: { chain: Chain }) {
     <p>Consecutive batches can be proved as one. The largest proof we have settled this way in tests carries 1,032 actions in 380 KB and costs Solana about 75 million compute units, only a little more than one small batch here.</p>
     <Tested />
     <h3>A proof verifies other proofs</h3>
-    <p>Our verifier is itself a program that we can prove. One proof can show that two earlier proofs were verified, so whoever checks it needs neither of them. Repeat that, and any number of batches ends in one proof.</p>
+    <p>Our verifier is itself a program that we can prove. One proof can show that two earlier proofs were verified, so whoever checks it needs neither of them. That is as far as it goes today: a proof of two batches cannot itself be one of the two. Once it can, any number of batches will end in one proof.</p>
     <Tested>The program that verifies two proofs is still too large for the vault to check.</Tested>
     <h3>Program accounts move between layers</h3>
     <p>An account that belongs to a Solana program can move here, be used by the same deployed program bytecode, and move back with its new data. Its address on Solana stays locked meanwhile, so it is never live in two places. It can go on into a child network and return from there.</p>
