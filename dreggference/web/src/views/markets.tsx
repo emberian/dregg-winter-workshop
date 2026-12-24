@@ -67,6 +67,8 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
   // Whether orders are sealed here is the network's to say, before there is a wallet. They are paid from the open account: whoever checks notes at the door of the pool could
   // not look at a sealed payment.
   const seals = () => p.chain.network()?.sealers != null;
+  /** Who could read a sealed order before its time: whoever has enough of the keys. The network lists the holders' keys and not who they are. */
+  const early = () => { const s = p.chain.status()?.sealed; return s ? ` Any ${s.threshold} of the ${s.seats} keys open it, and this page cannot tell whether one person holds that many.` : ""; };
   const [private_, setPrivate] = createSignal(false), [shut, setShut] = createSignal(true), closed = () => shut() && seals(), pays = () => private_() && !sell() && !closed();
   // The node answers with what an order would get, and so reads it. One that will be sealed is not shown to it.
   const [quote] = createResource(() => { const n = many(), l = levels(); return n && l && p.chain.network() && !closed() ? { b: basket(), s: sell(), n, l, at: p.of.slot } : undefined; },
@@ -98,8 +100,8 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
         <Choice name="What" of={runs().map(r => [r.join("-"), bundle(hall(), r)] as const)} value={what()} set={setWhat} />
         <div class="pair"><Field name={basket()[0] === basket()[1] ? "How many" : "How many bundles"} value={lots()} set={setLots} numeric />
           <Field name={sell() ? "Take at least, for each" : "Pay at most, for each"} unit="SOL" value={limit()} set={setLimit} numeric /></div>
-        <Show when={seals()}><Choice name="Who can read it" of={[["shut", "Nobody until the batch closes"], ["open", "Everybody at once"]]} value={shut() ? "shut" : "open"} set={v => setShut(v === "shut")} /></Show>
-        <Show when={closed()}><p class="fine">Your order is encrypted on this device and goes in the last slot of the batch. The network's producers open it together, when no other order can come in. Until then everybody sees only that your account sent one: not what it buys or sells, how much, or at what limit.</p></Show>
+        <Show when={seals()}><Choice name="Who can read it" of={[["shut", "Sealed until the batch closes"], ["open", "Everybody at once"]]} value={shut() ? "shut" : "open"} set={v => setShut(v === "shut")} /></Show>
+        <Show when={closed()}><p class="fine">Your order is encrypted on this device and goes in the last slot of the batch. The network's producers open it together, when no other order can come in. Until then everybody sees only that your account sent one: not what it buys or sells, how much, or at what limit. Whoever makes that batch can leave your order out, and can then read it like the others.{early()}</p></Show>
         <Show when={!sell() && !closed()}><Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={private_() ? "note" : "open"} set={v => setPrivate(v === "note")} /></Show>
         <Show when={pays()}><p class="fine">A proof made on this device pays from one of your <a href="#/cash">private notes</a>. Everybody sees the order and that the goods are for your account, and not which note paid.</p></Show>
         <p class="quote" role="status">{say()}</p>

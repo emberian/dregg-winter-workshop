@@ -11,7 +11,8 @@ import { Go } from "./elsewhere";
 import { Seen, onDevnet } from "./links";
 
 const Here = (p: { children?: JSX.Element }) => <p class="standing">Runs on this network. {p.children}</p>;
-const Tested = (p: { children?: JSX.Element }) => <p class="standing">Built and tested, not active on this vault. {p.children}</p>;
+/** `by` is a filter of `scripts/integrator-gates.tsv`: the test that did what the text says. `scripts/check_docs.py` looks for it there. */
+const Tested = (p: { by?: string; children?: JSX.Element }) => <p class="standing">{p.children ?? "Built and tested, not active on this vault."}</p>;
 /** Where `need` runs: here, on another network of this site, or in tests alone. */
 const Standing = (p: { chain: Chain; need: keyof Runs; hash: string; there: string }) => <Show when={p.chain.runs()[p.need]} fallback={<Show when={p.chain.other(p.need)} fallback={<Tested />}>{o =>
   <p class="standing">Runs on {o().name}, the other network of this site. <Go chain={p.chain} need={p.need} hash={p.hash}>{p.there}</Go></p>}</Show>}><Here><a href={p.hash}>{p.there}</a></Here></Show>;
@@ -35,7 +36,7 @@ const ByStake = (p: { of: Producers; sealed: Sealed | null; proves: boolean }) =
   <ol>
     <li><strong>A producer wins a slot.</strong> In each slot every producer draws in private, and more stake wins more often. About one slot in 40 has a winner. Nobody else knows who it is until its batch is out, so nobody knows whom to hold up. The batch comes with a proof that the slot was won, which the others check before they vote.</li>
     <li><strong>The producers vote on the batch.</strong> A vote weighs as much as the stake behind it. When more than two thirds of the stake has voted for one batch twice, that batch is locked: no other can take its place. If two producers won at nearly the same time, those who saw both vote for the same one, by a fixed rule.</li>
-    <Show when={p.sealed}>{s => <li><strong>Sealed orders open.</strong> An order can be sent encrypted. The lock is what makes the producers release their keys, and any {s().threshold} of the {s().seats} keys open the orders. So the place of an order in the batch was fixed before anybody could read it, unless producers with more than a third of the stake agreed to read it early.</li>}</Show>
+    <Show when={p.sealed}>{s => <li><strong>Sealed orders open.</strong> An order can be sent encrypted. The lock is what makes the producers release their keys, and any {s().threshold} of the {s().seats} keys open the orders. So the place of an order in the batch was fixed before anybody could read it, unless producers with more than a third of the stake agreed to read it early. An order that the batch's producer left out is opened by the same keys.</li>}</Show>
     <li><strong>The batch becomes final.</strong> Each producer runs the batch itself and signs the result. With the signatures of more than two thirds of the stake it is final, and only then can it settle on Solana.</li>
   </ol>
   <p>A producer that is away loses nothing, and its slots stay empty. One that signs two batches for one slot, or two results for one batch, loses its stake: those two signatures are all that Solana needs to see.</p>
@@ -55,6 +56,8 @@ export function About(p: { chain: Chain }) {
   const passed = () => { const c = checks.latest; if (!c || c.made_slot === null || c.slot_ms === null) return;
     const after = (slot: number) => "+" + lasts(Math.max(0, (slot - c.made_slot!) * c.slot_ms!));
     return { seq: c.seq, steps: [["Made", "0 s", "signed by the committee"], ["Proof on its way", after(c.first_slot), `${count(Math.round(c.proof_bytes / 1000))} kB, in ${count(c.transactions)} transactions`], ["Settled", after(c.slot), "the vault has the new state root"]] as const }; };
+  /** Batches that settled at once by one proof of their proofs, if any of the newest did. */
+  const [together] = createResource(() => chain.network()?.vault, () => asked<Home>(chain.node(), "/explore").then(h => h.newest.find(b => b.settled && b.settled.seq > b.settled.first)?.settled ?? undefined, () => undefined));
   const millions = () => { const c = checks.latest; return c ? Math.round(c.units / 1e6) + " million" : undefined; };
   const room = () => record.latest?.room, days = () => { const v = record.latest; return v?.slot_ms ? Math.round((v.lease_slots + v.wind_slots) * v.slot_ms / 86_400_000) : undefined; };
   const proves = () => chain.status()?.settled_by === "proof", many = () => chain.producers();
@@ -97,7 +100,8 @@ export function About(p: { chain: Chain }) {
 
     <h2>Limits to know about</h2>
     <ul>
-      <Show when={proves()}><li><strong>Nothing is private.</strong> Balances, amounts, and who paid whom are public. The proofs show that a batch is correct. They hide nothing.</li></Show>
+      <li><strong>{chain.runs().notes ? "Public accounts are public." : "Nothing is private."}</strong> Balances, amounts, and who paid whom can be read by everybody, for good.{proves() ? " The proof of a batch shows that it is correct, and hides nothing." : ""}</li>
+      <Show when={chain.runs().notes}><li><strong>Private notes hide whose they are and which one was spent.</strong> Everybody still sees what goes into them and out of them, and what all private swaps of a batch come to together. The nodes that make and check a batch see each offer in it, and while few people use notes, there are few to hide among. <a href="#/docs/privacy">Who sees what</a></li></Show>
       <li><strong>It is restarted now and then.</strong> Improvements to the protocol come here as a new vault, and balances do not carry over to it. When that has happened, this site says so.</li>
       <li><strong>Batches settle one at a time.</strong> Right now a new payment settles on Solana in {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)}.</li>
       <Show when={!onDevnet(chain)}><li><strong>If the machine goes, everything goes.</strong> The vault is on a Solana that runs beside the network, so nothing here can be withdrawn without it.</li></Show>
@@ -115,10 +119,10 @@ export function About(p: { chain: Chain }) {
     <Standing chain={chain} need="layers" hash="#/layers" there="Send an account into a child network" />
     <h3>Many batches share one proof</h3>
     <p>Consecutive batches can be proved as one. The largest proof we have settled this way in tests carries 1,032 actions in 380 KB and costs Solana about 75 million compute units, only a little more than one small batch here.</p>
-    <Tested />
+    <Tested by="span::ten_batches_settle_by_one_proof" />
     <h3>A proof verifies other proofs</h3>
-    <p>Our verifier is itself a program that we can prove. One proof can show that two earlier proofs were verified, so whoever checks it needs neither of them. That is as far as it goes today: a proof of two batches cannot itself be one of the two. Once it can, any number of batches will end in one proof.</p>
-    <Tested>The program that verifies two proofs is still too large for the vault to check.</Tested>
+    <p>Our verifier is itself a program that we can prove. One proof shows that two earlier proofs were verified, and it can be one of the two for the next. So the batches that wait for Solana can be proved one by one, by people who do not know each other, and up to 64 of them end in a single proof. Solana checks that one, for the price of one batch. In a test four batches settled this way by a proof of 317 KB, for 67 million compute units. That the proofs inside a proof are sound rests on an assumption about hash functions that are computed in a proof. It is not one of our theorems.</p>
+    <Show when={together()} fallback={<Tested by="root::a_fold_of_folds_settles">Built and tested. None of the last batches on this network settled this way.</Tested>}>{t => <Here>Batches {count(t().first)} to <a href={"#/ledger/" + t().seq}>{count(t().seq)}</a> settled at once.</Here>}</Show>
     <h3>Program accounts move between layers</h3>
     <p>An account that belongs to a Solana program can move here, be used by the same deployed program bytecode, and move back with its new data. Its address on Solana stays locked meanwhile, so it is never live in two places. It can go on into a child network and return from there.</p>
     <Standing chain={chain} need="layers" hash="#/layers" there="Take a program's account down and home" />
@@ -141,7 +145,7 @@ export function About(p: { chain: Chain }) {
     </Chapter>
     <Chapter title={<>What is different about the proofs</>}>
     <ul>
-      <li><strong>Hash-based, with no trusted setup.</strong> The proofs and your account's signatures rest on hash functions, not on elliptic curves, so they are designed to hold against quantum computers. The parts on Solana itself, its wallets and the committee's signatures, still use Ed25519.</li>
+      <li><strong>Hash-based, with no trusted setup.</strong> {n().oneTime ? "The proofs and your account's signatures rest" : "The proofs rest"} on hash functions, not on elliptic curves, so they are designed to hold against quantum computers. {n().oneTime ? "The parts on Solana itself, its wallets and the committee's signatures, still use Ed25519." : "Your public account on this network does not: it signs with Ed25519, as a Solana wallet does, and so do the parts on Solana itself and the committee."}</li>
       <li><strong>The batch program is written in Lean 4.</strong> Lean compiles it, and Lean's kernel checks our theorems about it: a batch conserves SOL, deposits are taken in order, an exit is paid once. The node and the vault program around it are Rust. They are tested against the Lean, not proved, and nobody outside has audited them.</li>
       <li><strong>Anyone can prove a batch.</strong> A batch's data is public, and a proof counts the same whoever makes it. {proves() ? "The vault" : "A vault that settles by proof"} rejects a wrong one from anybody.</li>
     </ul>

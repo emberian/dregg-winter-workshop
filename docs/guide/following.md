@@ -64,7 +64,7 @@ You still trust the manifest to be of the network you mean, and the RPC to tell 
 
 ## Leave with what you kept
 
-When no batch has settled for longer than the vault's lease and wind time together, about a month on the public network, anybody can close the vault for good. Solana then pays each account to its holder. It has to be shown the account's record and its path to the last settled state. You can have that from three places:
+When no batch has settled for longer than the vault's lease and wind time together, 18.6 days on the public network at Devnet's 0.24 s a slot, anybody can close the vault for good. Solana then pays each account to its holder. It has to be shown the account's record and its path to the last settled state. You can have that from three places:
 
 | Where from | |
 |---|---|

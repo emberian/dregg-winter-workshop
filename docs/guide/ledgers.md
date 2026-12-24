@@ -81,7 +81,7 @@ Run `ledger serve` for the same account with any key that has lamports in the ne
 
 ## When the network is gone
 
-Solana's vault can be frozen once nothing has settled for its lease and a month more, and pays everybody out after that ([Architecture and trust](architecture.md)). What you have in a ledger, at any depth, leaves by your own signature. No operator is asked for anything:
+Solana's vault can be frozen once nothing has settled for its lease and wind time, 18.6 days on the public network, and pays everybody out after that ([Architecture and trust](architecture.md)). What you have in a ledger, at any depth, leaves by your own signature. No operator is asked for anything:
 
 ```sh
 solana-squared escape --manifest network.toml --payer-key fees.json --address <your account> \

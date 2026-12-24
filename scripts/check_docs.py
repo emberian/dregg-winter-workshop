@@ -10,6 +10,7 @@
 * In PAGES an identifier in backquotes, with an underscore or a dot in it, is a word of the sources, and a path in backquotes is a path of the tree.
   Names of other projects are in ELSEWHERE. A line that names a revision speaks of that revision and is left alone.
 * A piece of source that a page shows, between `// <shown: name>` and `// </shown>`, is on the page as it is in the source (SHOWN).
+* What the page `How it works` of the web app calls tested names the test, and scripts/integrator-gates.tsv has it.
 * FIGURES has every figure of the public network that a page repeats, with the query it is an answer to. A page that loses one has to lose its row.
 
 The commands in docs/guide are parsed by the program itself (`cargo test -p solana-squared-node guide_`), and so are the paths of docs/guide/http-api.md.
@@ -46,6 +47,9 @@ FIGURES = [
     ("docs/manual/ch08-ledger-and-private-value.typ", r"some (\d+) transactions", "transactions", 0.05),
     ("docs/manual/ch08-ledger-and-private-value.typ", r"\[([\d.]+) million on Devnet", "million_units", 0.02),
     ("docs/manual/ch22-operations.typ", r"about ([\d,]+) lamports on Devnet", "fees", 0.05),
+    ("docs/guide/following.md", r"wind time together, ([\d.]+) days on the public network", "days_to_freeze", 0.05),
+    ("docs/guide/ledgers.md", r"wind time, ([\d.]+) days on the public network", "days_to_freeze", 0.05),
+    ("docs/notes/solana-squared-devnet.md", r"slots after the lease: ([\d.]+) days without a batch", "days_to_freeze", 0.05),
     # What the page says until it has read the index, from which it takes the rest itself.
     ("dreggference/web/src/views/about.tsx", r'"about (\d+) million"', "million_units", 0.05),
 ]
@@ -132,6 +136,13 @@ def shown():
     return red
 
 
+def tested():
+    """What the page `How it works` calls tested names a test that the integrator runs."""
+    page = "dreggference/web/src/views/about.tsx"
+    gates, by = read("scripts/integrator-gates.tsv").split(), re.findall(r'<Tested by="([^"]+)"', read(page))
+    return [f"{page}: no line of scripts/integrator-gates.tsv runs {t}" for t in by if t not in gates]
+
+
 def names(files):
     words, stems, named = set(), set(), set()
     for f in files:
@@ -198,6 +209,8 @@ def live(node):
         "fees": middle("fees"),
         # The 45 bytes before the program are the loader's own.
         "program_bytes": program["space"] - 45,
+        # Without a batch, until anybody may freeze the vault.
+        "days_to_freeze": (vault["lease_slots"] + vault["wind_slots"]) * vault["slot_ms"] / 86_400_000,
     }
     print(f"{len(settled)} batches of {node}: {true}")
     red = []
@@ -230,7 +243,7 @@ def main():
             files = [f for f in git("ls-tree", "-r", "--name-only", REV).split("\n") if f]
         else:
             files = [f for f in git("ls-files").split("\n") if f and os.path.isfile(os.path.join(ROOT, f))]
-        red = links(files) + shown() + names(files)
+        red = links(files) + shown() + tested() + names(files)
     print("\n".join(red) if red else "the documentation agrees")
     sys.exit(1 if red else 0)
 
