@@ -1175,7 +1175,10 @@ def batch_loop():
             if FORGE and (LOOP / "emitted.json").exists():        # the Mac brought hbox's artifacts
                 S["emitted"] = json.loads((LOOP / "emitted.json").read_text())
             reqs = list((LOOP / "requests").glob("*.json"))
-            if reqs:                                             # answered first, by themselves
+            # While a batch's tests run, requests have builds of their own; the next batch takes with it those that wait then, so
+            # that no number of them keeps main from being judged.
+            testing = TESTS[0] and TESTS[0].is_alive()
+            if reqs and (testing or pick == last or not S["emitted"]):
                 batch(pick, asked=True)
                 continue
             # After the workspace's batch, beside its tests: the hourly checks. Then the standalone workspaces' batch.
@@ -1183,7 +1186,7 @@ def batch_loop():
                 then.pop(0)
                 cargo_checks(pick, "batch")
                 continue
-            if TESTS[0] and TESTS[0].is_alive():
+            if testing:
                 doing("batch", "waiting for requests, or for the tests to end")
                 TESTS[0].join(5)
                 continue
@@ -1285,8 +1288,8 @@ def batch(c, wide=None, asked=False, alone=False):
             del S["gates"][k]
     crates = {g["crate"] for g in good if g["manifest"] == "Cargo.toml" and not g.get("request")}
     good = [g for g in good if g.get("request")] if asked else [
-        g for g in good if (f"{g['crate']} {g['features']}" if g["features"] else None) == wide and not g.get("request")
-        and (not FORGE or g["crate"].startswith("path:") == alone)]
+        g for g in good if (not (wide or alone) if g.get("request") else (f"{g['crate']} {g['features']}" if g["features"] else None) == wide
+                            and (not FORGE or g["crate"].startswith("path:") == alone))]
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
     rnd = 0
     while True:
@@ -1344,30 +1347,28 @@ def batch(c, wide=None, asked=False, alone=False):
             with LOCK:
                 old["commit"], old["seq"] = c, seq
     slow = [g for g in run if (not FORGE or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
-    light = [g for g in run if g not in slow]
-    light.sort(key=lambda g: (not g.get("request"), S["gates"].get(g["id"], {}).get("status") == "green",
+    asks = [g for g in run if g.get("request")]
+    light = [g for g in run if g not in slow and g not in asks]
+    light.sort(key=lambda g: (S["gates"].get(g["id"], {}).get("status") == "green",
                               -S["gates"].get(g["id"], {}).get("secs", 60)))
     with LOCK:
         for g in slow:
             S["gates"].setdefault(g["id"], never(g, c, bid))
             S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind)
     save()
-    if asked:
+    if asks:
         # From hard links, each in a thread: a request may name a test of many minutes, and the batches go on beside it.
-        runs, view = [], View(bid) if light else None
-        for g in light:
+        runs, seen = [], View(f"{bid}-asked")
+        for g in asks:
             with LOCK:
                 j = queue(g, c, bid, seq, behind) | {"request": g["request"]}
                 RUNNING.add(j["own"])
             Path(g["request"]).replace(Path(g["request"]).with_suffix(".taken"))
-            runs.append(threading.Thread(target=answer, args=(j, d / f"request-{len(runs)}-{g['name']}.log", view), daemon=True))
+            runs.append(threading.Thread(target=answer, args=(j, d / f"request-{len(runs)}-{g['name']}.log", seen), daemon=True))
             runs[-1].start()
-        doing("batch", f"testing {c[:9]}: {len(runs)} requests")
-        until = time.time() + 20
-        for x in runs:
-            x.join(max(0, until - time.time()))
-        threading.Thread(target=lambda: ([x.join() for x in runs], view and view.drop()), daemon=True).start()
-        log(f"requests {bid} {c[:9]}: {len(runs)} started after {round(time.time() - t0)}s, {sum(x.is_alive() for x in runs)} still running")
+        threading.Thread(target=lambda: ([x.join() for x in runs], seen.drop()), daemon=True).start()
+        log(f"requests {bid} {c[:9]}: {len(runs)} started after {round(time.time() - t0)}s")
+    if asked:
         save()
         return True
     # The light gates run in a view, in a thread of their own, which ends the batch: the loop builds for requests meanwhile.
@@ -1376,10 +1377,10 @@ def batch(c, wide=None, asked=False, alone=False):
     together, alone = {}, []
     for g in light:
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else alone.append([g])
-    # Requests; then runs with a gate that is not green or has not run; then the ones longest untested.
+    # First runs with a gate that is not green or has not run; then the ones longest untested.
     def turn(gs):
         old = [S["gates"].get(g["id"], {}) for g in gs]
-        return (not any(g.get("request") for g in gs), all(o.get("status") == "green" for o in old), min(o.get("ranat", 0) for o in old))
+        return (all(o.get("status") == "green" for o in old), min(o.get("ranat", 0) for o in old))
     work = sorted(list(together.values()) + alone, key=turn)
     left, dropped, view = [len(light)], [0], View(bid) if light else None
 
