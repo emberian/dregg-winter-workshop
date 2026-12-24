@@ -194,13 +194,127 @@ def rootPowerF : Code :=
 
 /-! ## The program -/
 
-/-- What the main program is made with: its code so far, the heap in use, and the account's part it has read to. -/
+/-- The four functions of the field, by the program's numbers. -/
+inductive FOp where
+  | mul
+  | mulAdd
+  | add
+  | sub
+  deriving DecidableEq, Repr
+
+def FOp.fn : FOp → Nat
+  | .mul => fMul
+  | .mulAdd => fMulAdd
+  | .add => fAdd
+  | .sub => fSub
+
+/-- The program's input: the number of accounts, then the first account, whose data starts `96` bytes in. -/
+def input : Nat := 0x400000000
+def accountData : Nat := input + 96
+def statementAt : Nat := accountData + 64
+
+/-- What `fQueries + i` finds and leaves in the heap. -/
+structure Places where
+  /-- The table `eq(α, ·)` of the round. -/
+  table : Nat
+  /-- The rows' values, an element each. -/
+  values : Nat
+  /-- The rows' points of the code, a word each. -/
+  points : Nat
+  /-- The drawn places, a word each: `place · 2^8 + number + 1`. -/
+  drawn : Nat
+  /-- The rows' nodes, for `fMerge`. -/
+  nodes : Nat
+  deriving Repr
+
+/-- The tree of the circuit's words: its commitment in the program, and room for the rows' nodes in it. -/
+structure Second where
+  cap : Nat
+  nodes : Nat
+  deriving Repr
+
+/-- One piece of the main program, by what it does: `Step.code` is its code. The main program is these pieces one after another, so what is
+proved of each step's code is proved of the program in that order (`SolanaLift.LastProof.Steps`). -/
+inductive Step where
+  /-- The element at `d` becomes `o` of those at `d`, `a` and `b`. -/
+  | op (o : FOp) (d a b : Nat)
+  /-- `roundF deg`, function `f`: the claim at `claim` against the round's `deg` elements at `cs`, at the challenge at `z`. -/
+  | round (f deg claim cs z : Nat)
+  /-- `fWord`: the word at `a` at the powers of `β` at `powers`, to `d`. -/
+  | word (d a powers : Nat)
+  /-- The element `v` (a number below `p`), to `d`. -/
+  | number (d v : Nat)
+  | copy (d a : Nat)
+  /-- End the program unless the elements at `a` and `b` are equal. -/
+  | same (a b : Nat)
+  /-- The transcript takes in the `len` bytes at `a`. -/
+  | take (a len : Nat)
+  /-- End the program unless the `count` elements at `a` are canonical. -/
+  | canon (a count : Nat)
+  /-- The challenge the transcript's digest gives, to `d`. -/
+  | challenge (d : Nat)
+  /-- The transcript steps. -/
+  | next
+  /-- The table `eq(x, ·)` of the `count` elements at `x`, to `t`. -/
+  | eqTable (t x count : Nat)
+  /-- The monomials of the `count` elements at `x`, to `t`. -/
+  | monomials (t x count : Nat)
+  /-- `Σ_i a_i b_i` of `count` elements, to `d`. -/
+  | dot (d a b count : Nat)
+  /-- `shiftF`, function `f`, on the pair at `d` and the table at `t`. -/
+  | shift (f d t amount count : Nat)
+  /-- `eqPowersF` at the point whose word is at `at_`, to `d`. -/
+  | eqPowers (d at_ rem xb cubes : Nat)
+  /-- Where the siblings read together start. -/
+  | setPool (v : Nat)
+  /-- The transcript starts as the words `ws`. -/
+  | name (ws : List UInt64)
+  /-- End the program unless the transcript's first word has its `g` low bits zero. -/
+  | grind (g : Nat)
+  /-- `queriesF p i cap at_ final w second`, function `f`. -/
+  | queries (f i cap at_ final : Nat) (w : Places) (second : Option Second)
+  /-- Function `f`, whose code is `body`'s one after another. -/
+  | part (f : Nat) (body : List Step)
+  /-- End the program unless the last sibling read is the end of the account's data. -/
+  | poolEnd
+  /-- `sol_log_compute_units_`, in a program for measuring. -/
+  | mark
+  deriving Repr, Inhabited
+
+/-- The code of a step. -/
+def Step.code : Step → Code
+  | .op o d a b => .seq [const r1 (.ofNat d), const r2 (.ofNat a), const r3 (.ofNat b)] (.call o.fn)
+  | .round f _ claim cs z => .seq [const r1 (.ofNat claim), const r2 (.ofNat cs), const r3 (.ofNat z)] (.call f)
+  | .word d a powers => .seq [const r1 (.ofNat d), const r2 (.ofNat a), const r3 (.ofNat powers)] (.call fWord)
+  | .number d v => .ops [const r1 (.ofNat d), const r0 (.ofNat v), st64 r1 0 r0, movi r0 0, st64 r1 8 r0, st64 r1 16 r0]
+  | .copy d a => .ops ([const r1 (.ofNat d), const r2 (.ofNat a)] ++ (List.range 3).flatMap fun i => [ld64 r0 r2 (i16 (8 * i)), st64 r1 (i16 (8 * i)) r0])
+  | .same a b => .seq [const r1 (.ofNat a), const r2 (.ofNat b)] <|
+      .all <| (List.range 3).map fun i => .seq [ld64 r0 r1 (i16 (8 * i)), ld64 r3 r2 (i16 (8 * i))] (require ⟨.eq, r0, .reg r3⟩)
+  | .take a len => .seq [const r1 (.ofNat a), const r2 (.ofNat len)] (.call fTake)
+  | .canon a count => .seq [const r2 (.ofNat a), const r3 (.ofNat count)] (.call fCanon)
+  | .challenge d => .seq [const r1 (.ofNat d)] (.call fChallenge)
+  | .next => .call fNext
+  | .eqTable t x count => .seq [const r1 (.ofNat t), const r2 (.ofNat x), movi r3 (Int32.ofNat count)] (.call fEqTable)
+  | .monomials t x count => .seq [const r1 (.ofNat t), const r2 (.ofNat x), movi r3 (Int32.ofNat count)] (.call fMonomials)
+  | .dot d a b count => .seq [const r1 (.ofNat d), const r2 (.ofNat a), const r3 (.ofNat b), movi r4 (Int32.ofNat count)] (.call fDotExt)
+  | .shift f d t amount count => .seq [const r1 (.ofNat d), const r2 (.ofNat t), movi r3 (Int32.ofNat amount), movi r4 (Int32.ofNat count)] (.call f)
+  | .eqPowers d at_ rem xb cubes => .seq [const r1 (.ofNat d), const r2 (.ofNat at_), ld64 r2 r2 0, movi r3 (Int32.ofNat rem),
+      const r4 (.ofNat xb), const r5 (.ofNat cubes)] (.call fEqPowers)
+  | .setPool v => .ops [const r1 (.ofNat pool), const r0 (.ofNat v), st64 r1 0 r0]
+  | .name ws => .ops (const r1 (.ofNat state) :: (ws.zipIdx.flatMap fun (v, i) => [const r0 v, st64 r1 (i16 (8 * i)) r0]))
+  | .grind g => .seq [const r1 (.ofNat state), ld64 r0 r1 0, const r2 (.ofNat (2 ^ g - 1)), and r0 r2] (require ⟨.eq, r0, .imm 0⟩)
+  | .queries f .. => .call f
+  | .part f _ => .call f
+  | .poolEnd => .seq [const r1 (.ofNat pool), ld64 r0 r1 0, const r1 (.ofNat accountData), ld64 r2 r1 (-8), add r2 r1] (require ⟨.eq, r0, .reg r2⟩)
+  | .mark => .ops [.callSyscall 0x52ba5096]
+
+/-- What the main program is made with: its steps so far, the heap in use, and the account's part it has read to. -/
 structure Build where
-  code : Array Code := #[]
+  steps : Array Step := #[]
   next : Nat := heap + 128
   /-- Log the units left at each `mark`, which a program for measuring does. -/
   marks : Bool := false
-  /-- Where the check is cut: at each cut the pieces of code before it, and the heap in use there. -/
+  /-- Where the check is cut: at each cut the steps before it, and the heap in use there. -/
   cuts : Array (Nat × Nat) := #[]
   /-- The most of the heap that was ever in use. -/
   top : Nat := heap + 128
@@ -210,14 +324,14 @@ structure Build where
 
 abbrev Gen := StateM Build
 
-def put (c : Code) : Gen Unit := modify fun b => { b with code := b.code.push c }
+def put (s : Step) : Gen Unit := modify fun b => { b with steps := b.steps.push s }
 
 /-- The end of a part of the check: `sol_log_compute_units_` in a program for measuring, nothing in any other. -/
-def mark : Gen Unit := do if (← get).marks then put (.ops [.callSyscall 0x52ba5096])
+def mark : Gen Unit := do if (← get).marks then put .mark
 
 /-- The check is cut here, if the plan says so. -/
 def cutAt (p : Plan) (c : Cut) : Gen Unit := do
-  if p.cuts.contains c then modify fun b => { b with cuts := b.cuts.push (b.code.size, b.next) }
+  if p.cuts.contains c then modify fun b => { b with cuts := b.cuts.push (b.steps.size, b.next) }
 
 /-- Room for `n` elements of `E`. -/
 def room (n : Nat) : Gen Nat := modifyGet fun b => (b.next, { b with next := b.next + 24 * n, top := max b.top (b.next + 24 * n) })
@@ -240,18 +354,17 @@ def withRoomsAt {α : Type} (at_ count : Nat) (g : Gen α) : Gen α := do
 
 /-- `g` as a function of its own, called here: its code is of calls with addresses, so it is the same there as here. -/
 def inFunction {α : Type} (g : Gen α) : Gen α := do
-  let before := (← get).code
-  modify fun b => { b with code := #[] }
+  let before := (← get).steps
+  modify fun b => { b with steps := #[] }
   let a ← g
-  modify fun b => { b with code := before.push (.call (b.partsAt + b.parts.size)), parts := b.parts.push (.all b.code.toList) }
+  modify fun b =>
+    { b with steps := before.push (.part (b.partsAt + b.parts.size) b.steps.toList), parts := b.parts.push (.all (b.steps.toList.map Step.code)) }
   return a
 
-def at3 (f d a b : Nat) : Gen Unit := put (.seq [const r1 (.ofNat d), const r2 (.ofNat a), const r3 (.ofNat b)] (.call f))
-
 /-- `a · b`, at `d`. `d` may be either factor's place but not both's. -/
-def mulTo (d a b : Nat) : Gen Unit := if d = b then at3 fMul d b a else at3 fMul d a b
-def addTo (d a b : Nat) : Gen Unit := at3 fAdd d a b
-def subTo (d a b : Nat) : Gen Unit := at3 fSub d a b
+def mulTo (d a b : Nat) : Gen Unit := if d = b then put (.op .mul d b a) else put (.op .mul d a b)
+def addTo (d a b : Nat) : Gen Unit := put (.op .add d a b)
+def subTo (d a b : Nat) : Gen Unit := put (.op .sub d a b)
 
 def fMulNew (a b : Nat) : Gen Nat := do let d ← room 1; mulTo d a b; return d
 def fAddNew (a b : Nat) : Gen Nat := do let d ← room 1; addTo d a b; return d
@@ -259,24 +372,22 @@ def fSubNew (a b : Nat) : Gen Nat := do let d ← room 1; subTo d a b; return d
 
 def constant (v : Nat) : Gen Nat := do
   let d ← room 1
-  put (.ops [const r1 (.ofNat d), const r0 (.ofNat v), st64 r1 0 r0, movi r0 0, st64 r1 8 r0, st64 r1 16 r0])
+  put (.number d v)
   return d
 
-def copyTo (d a : Nat) : Gen Unit :=
-  put (.ops ([const r1 (.ofNat d), const r2 (.ofNat a)] ++ (List.range 3).flatMap fun i => [ld64 r0 r2 (i16 (8 * i)), st64 r1 (i16 (8 * i)) r0]))
+def copyTo (d a : Nat) : Gen Unit := put (.copy d a)
 
 /-- End the program unless the two elements are equal. -/
-def same (a b : Nat) : Gen Unit := put <| .seq [const r1 (.ofNat a), const r2 (.ofNat b)] <|
-  .all <| (List.range 3).map fun i => .seq [ld64 r0 r1 (i16 (8 * i)), ld64 r3 r2 (i16 (8 * i))] (require ⟨.eq, r0, .reg r3⟩)
+def same (a b : Nat) : Gen Unit := put (.same a b)
 
 /-- The transcript takes in the bytes at `a`. -/
-def take (a len : Nat) : Gen Unit := put (.seq [const r1 (.ofNat a), const r2 (.ofNat len)] (.call fTake))
+def take (a len : Nat) : Gen Unit := put (.take a len)
 /-- Every word of the elements at `a` is below `p`. -/
-def canonical (a count : Nat) : Gen Unit := put (.seq [const r2 (.ofNat a), const r3 (.ofNat count)] (.call fCanon))
+def canonical (a count : Nat) : Gen Unit := put (.canon a count)
 /-- The challenge the digest gives as it is. -/
-def challengeTo (d : Nat) : Gen Unit := put (.seq [const r1 (.ofNat d)] (.call fChallenge))
+def challengeTo (d : Nat) : Gen Unit := put (.challenge d)
 /-- A challenge after another. -/
-def drawTo (d : Nat) : Gen Unit := do put (.call fNext); challengeTo d
+def drawTo (d : Nat) : Gen Unit := do put .next; challengeTo d
 
 /-- `Π (1 - a_i - b_i + 2 a_i b_i)`, over the elements at `a` and at `b`. -/
 def eqOf (one a b count : Nat) : Gen Nat := do
@@ -305,29 +416,6 @@ def eqPowersExt (one z xb count : Nat) : Gen Nat := do
     copyTo y' y
     mulTo y y y'
   return d
-
-/-- The program's input: the number of accounts, then the first account, whose data starts `96` bytes in. -/
-def input : Nat := 0x400000000
-def accountData : Nat := input + 96
-def statementAt : Nat := accountData + 64
-
-/-- What `fQueries + i` finds and leaves in the heap. -/
-structure Places where
-  /-- The table `eq(α, ·)` of the round. -/
-  table : Nat
-  /-- The rows' values, an element each. -/
-  values : Nat
-  /-- The rows' points of the code, a word each. -/
-  points : Nat
-  /-- The drawn places, a word each: `place · 2^8 + number + 1`. -/
-  drawn : Nat
-  /-- The rows' nodes, for `fMerge`. -/
-  nodes : Nat
-
-/-- The tree of the circuit's words: its commitment in the program, and room for the rows' nodes in it. -/
-structure Second where
-  cap : Nat
-  nodes : Nat
 
 /-- The rows of round `i`, whose part of the proof is at `at_`: a byte a row, the number of the draw it answers, then the rows, each with
 its own siblings. The places are drawn first, eight to a digest. A row's place with its number is more than that of the row before, so
@@ -405,8 +493,8 @@ structure Begun where
 def startG (p : Plan) (name : List UInt64) (len pr : Nat) : Gen Begun := do
   let one ← constant 1
   let naught ← constant 0
-  put (.ops [const r1 (.ofNat pool), const r0 (.ofNat (pr + p.bytes)), st64 r1 0 r0])
-  put (.ops (const r1 (.ofNat state) :: (name.zipIdx.flatMap fun (v, i) => [const r0 v, st64 r1 (i16 (8 * i)) r0])))
+  put (.setPool (pr + p.bytes))
+  put (.name name)
   take statementAt len
   let cap := 32 <<< (p.rounds[0]!).cap
   take pr cap
@@ -432,7 +520,7 @@ def roundsG (f at_ rounds count claim z : Nat) : Gen Unit := do
   for i in [0:rounds] do
     take (at_ + 24 * count * i) (24 * count)
     challengeTo (z + 24 * i)
-    at3 f claim (at_ + 24 * count * i) (z + 24 * i)
+    put (.round f count claim (at_ + 24 * count * i) (z + 24 * i))
 
 /-- The cells' check, from the claim zero at `claim`: its point, and where the table's value there lies. -/
 def cellsG (p : Plan) (s : Begun) (pr claim : Nat) : Gen (Nat × Nat) := do
@@ -499,9 +587,9 @@ def openingG (p : Plan) (pr cap0 capAt claim : Nat) : Gen Opened := do
     for j in [0:rd.k] do
       take a 48
       challengeTo (x + 24 * (start + j))
-      at3 fRound2 claim a (x + 24 * (start + j))
+      put (.round fRound2 2 claim a (x + 24 * (start + j)))
       a := a + 48
-    put (.seq [const r1 (.ofNat table), const r2 (.ofNat (x + 24 * start)), movi r3 (Int32.ofNat rd.k)] (.call fEqTable))
+    put (.eqTable table (x + 24 * start) rd.k)
     let points ← room ((rd.t + 2) / 3)
     let next := a
     let ood ← room 1
@@ -519,11 +607,13 @@ def openingG (p : Plan) (pr cap0 capAt claim : Nat) : Gen Opened := do
       take final (24 <<< p.fin)
       a := final + (24 <<< p.fin)
     take a 8
-    put (.seq [const r1 (.ofNat state), ld64 r0 r1 0, const r2 (.ofNat (2 ^ p.grind - 1)), and r0 r2] (require ⟨.eq, r0, .imm 0⟩))
+    put (.grind p.grind)
     a := a + 8
-    fs := fs ++ [queriesF p i cap a final ⟨table, wvalues, points, drawn, nodes⟩ (if i = 0 then some second else none)]
+    let w : Places := ⟨table, wvalues, points, drawn, nodes⟩
+    let sec := if i = 0 then some second else none
+    fs := fs ++ [queriesF p i cap a final w sec]
     mark
-    put (.call (fQueries + i))
+    put (.queries (fQueries + i) i cap a final w sec)
     mark
     if (p.rounds[i + 1]?).isSome then
       let g ← room 1
@@ -545,13 +635,13 @@ def openingG (p : Plan) (pr cap0 capAt claim : Nat) : Gen Opened := do
   let start := p.bound p.rounds.length
   canonical finals (2 * p.fin)
   for j in [0:p.fin] do
-    if j = 0 then put (.call fNext)
+    if j = 0 then put .next
     take (finals + 48 * j) 48
     challengeTo (x + 24 * (start + j))
-    at3 fRound2 claim (finals + 48 * j) (x + 24 * (start + j))
-  put (.seq [const r1 (.ofNat table), const r2 (.ofNat (x + 24 * start)), movi r3 (Int32.ofNat p.fin)] (.call fMonomials))
+    put (.round fRound2 2 claim (finals + 48 * j) (x + 24 * (start + j)))
+  put (.monomials table (x + 24 * start) p.fin)
   let sent ← room 1
-  put (.seq [const r1 (.ofNat sent), const r2 (.ofNat final), const r3 (.ofNat table), movi r4 (Int32.ofNat (2 ^ p.fin))] (.call fDotExt))
+  put (.dot sent final table (2 ^ p.fin))
   return ⟨x, sent, batches, fs, spare⟩
 
 /-- The pairs `(1 - x_i, 2 x_i - 1)`. -/
@@ -583,8 +673,7 @@ def closingG (p : Plan) (s : Begun) (o : Opened) (xb weight claim : Nat) : Gen N
     let e ← room 1
     let by3 := (n - start) / 3
     for q in (List.range count).reverse do
-      put (.seq [const r1 (.ofNat e), const r2 (.ofNat (points + 8 * q)), ld64 r2 r2 0, movi r3 (Int32.ofNat ((n - start) % 3)),
-        const r4 (.ofNat (xb + 48 * start)), const r5 (.ofNat (cubes + 192 * (threes - by3)))] (.call fEqPowers))
+      put (.eqPowers e (points + 8 * q) ((n - start) % 3) (xb + 48 * start) (cubes + 192 * (threes - by3)))
       addTo acc acc e
       mulTo acc acc g
     let o ← eqPowersExt one ood (xb + 48 * start) (n - start)
@@ -594,7 +683,7 @@ def closingG (p : Plan) (s : Begun) (o : Opened) (xb weight claim : Nat) : Gen N
   mulTo o.sent o.sent weight
   same o.sent claim
   -- The last sibling read is the end of the account's data, whose length is the word before it.
-  put (.seq [const r1 (.ofNat pool), ld64 r0 r1 0, const r1 (.ofNat accountData), ld64 r2 r1 (-8), add r2 r1] (require ⟨.eq, r0, .reg r2⟩))
+  put .poolEnd
   return cubes + 192 * threes
 
 /-! ## The check in several calls

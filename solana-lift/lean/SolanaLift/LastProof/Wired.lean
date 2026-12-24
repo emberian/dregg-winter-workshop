@@ -57,12 +57,12 @@ def wordF : Code :=
   .ops (ld64 r9 fp (-8) :: (List.range 6).flatMap fun l => [modp (acc l), st32 r9 (i16 (4 * l)) (acc l)])
 
 /-- `d := d + a b`. -/
-def mulAddTo (d a b : Nat) : Gen Unit := at3 fMulAdd d a b
+def mulAddTo (d a b : Nat) : Gen Unit := put (.op .mulAdd d a b)
 
 /-- The table `eq(x, ·)` of the `count` coordinates at `x`. -/
 def eqTableNew (x count : Nat) : Gen Nat := do
   let t ← room (2 ^ count)
-  put (.seq [const r1 (.ofNat t), const r2 (.ofNat x), movi r3 (Int32.ofNat count)] (.call fEqTable))
+  put (.eqTable t x count)
   return t
 
 /-- `x_0 + β^128 x_1 + β^256 x_2`. -/
@@ -209,12 +209,12 @@ def shiftTableG (one naught count : Nat) (a : Nat → Option Nat) (b : Nat → N
 def shiftTo (p : Plan) (one naught f table amount count : Nat) : Gen Unit := do
   copyTo f one
   copyTo (f + 24) naught
-  put (.seq [const r1 (.ofNat f), const r2 (.ofNat table), movi r3 (Int32.ofNat amount), movi r4 (Int32.ofNat count)] (.call (fShift p)))
+  put (.shift (fShift p) f table amount count)
 
 /-- `Σ_i a_i b_i` over `count` elements. -/
 def dotNew (a b count : Nat) : Gen Nat := do
   let d ← room 1
-  put (.seq [const r1 (.ofNat d), const r2 (.ofNat a), const r3 (.ofNat b), movi r4 (Int32.ofNat count)] (.call fDotExt))
+  put (.dot d a b count)
   return d
 
 /-- The lane rho and pi bring to lane `i`, and the places rho turns a lane by. -/
@@ -282,7 +282,7 @@ def hashWeightsG (p : Plan) (one naught gamma x xb blocks zh kappa : Nat) : Gen 
   -- word `5 y + c` for the words of column `c`; and the columns before and after
   let plane ← room 5
   for y in [1:5] do
-    put (.seq [const r1 (.ofNat (plane + 24 * y)), const r2 (.ofNat columns), const r3 (.ofNat (block (5 * y))), movi r4 5] (.call fDotExt))
+    put (.dot (plane + 24 * y) columns (block (5 * y)) 5)
   let before ← room 1
   let after ← room 1
   copyTo before naught
@@ -310,7 +310,7 @@ def hashWeightsG (p : Plan) (one naught gamma x xb blocks zh kappa : Nat) : Gen 
   let chi ← dotNew lanes hs 25
   let chis ← room 5
   for y in [1:5] do
-    put (.seq [const r1 (.ofNat (chis + 24 * y)), const r2 (.ofNat columns), const r3 (.ofNat (hs + 24 * 5 * y)), movi r4 5] (.call fDotExt))
+    put (.dot (chis + 24 * y) columns (hs + 24 * 5 * y) 5)
   -- The fixed cells of word 31: the kinds and the last block's flag, by the low and the high three coordinates of the place.
   let low ← eqTableNew xp 3
   let high ← eqTableNew (xp + 72) 3
@@ -516,7 +516,7 @@ def mainG (p : Plan) (name : List UInt64) (capAt : Nat) : Gen (List Code × Nat)
   for i in [0:3] do copyTo (columns + 24 * i) (eqxi + 24 * i)
   let bits ← room 1
   for j in [0:statementWords] do
-    put (.seq [const r1 (.ofNat bits), const r2 (.ofNat (statementAt + 8 * j)), const r3 (.ofNat powers)] (.call fWord))
+    put (.word bits (statementAt + 8 * j) powers)
     mulAddTo (columns + 24 * (j % 3)) (eqxi + 24 * (3 + j / 3)) bits
   let pub ← comb3New b128 b256 columns (columns + 24) (columns + 48)
   mark
@@ -587,7 +587,7 @@ def mainG (p : Plan) (name : List UInt64) (capAt : Nat) : Gen (List Code × Nat)
   let ofWords ← room 1
   copyTo ofWords s.naught
   for i in [0:3] do
-    put (.seq [const r1 (.ofNat t), const r2 (.ofNat low), const r3 (.ofNat (block i)), movi r4 (Int32.ofNat (32 - i))] (.call fDotExt))
+    put (.dot t low (block i) (32 - i))
     mulAddTo ofWords (gam (9 + i)) t
   mulTo ofWords ofWords along
   mulAddTo weight ofWords (← eqOf one (a + 24 * 5) xr k)
@@ -662,12 +662,12 @@ structure Made where
 def verifier (p : Plan) (cap : ByteArray) (marks : Bool := false) : Made :=
   let name := circuitName p cap
   let ((qs, ends), b) := (mainG p name rootTable.size).run { marks, partsAt := fParts p }
-  let pieces (from_ to : Nat) : Code := .all (b.code.toList.drop from_ |>.take (to - from_))
+  let pieces (from_ to : Nat) : Code := .all ((b.steps.toList.drop from_ |>.take (to - from_)).map Step.code)
   let used := b.cuts.foldl (fun m c => max m (c.2 - heap)) 0
   let starts := 0 :: b.cuts.toList.map (·.1)
-  let main : Code := if b.cuts.isEmpty then pieces 0 b.code.size
+  let main : Code := if b.cuts.isEmpty then pieces 0 b.steps.size
     else inCalls name statementBytes used ((starts.zip b.cuts.toList).map fun (s, c) => (pieces s c.1, c.2 - heap))
-      (pieces (starts.getLast?.getD 0) b.code.size) marks
+      (pieces (starts.getLast?.getD 0) b.steps.size) marks
   ⟨[.seq main [movi r0 0], productF false, addF, subF, dotBaseF, dotExtF fMulAdd, canonF, tableF true fMul fSub, tableF false fMul fSub,
     hornerBaseF, eqPowersF fMul (.ofNat ends), takeF, nextF, challengeF, pathF, roundF 3, roundF 2, wordF, rootPowerF, productF true, roundF 6, mergeF, roundF 4] ++
     qs ++ [roundF (p.nch + 1), roundF 5, shiftF] ++ b.parts.toList, rootTable ++ cap, b.top - heap, if b.cuts.isEmpty then none else some (stateBytes statementBytes used)⟩
