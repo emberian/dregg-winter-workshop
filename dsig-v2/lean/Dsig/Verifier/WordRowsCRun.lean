@@ -943,12 +943,17 @@ stay at `2 ^ 58` entries, which every run the Rust arena finishes does (`Arena`'
 `Vec<u64>`). Hypotheses and who discharges them: `h2` (`GF(2^64)` and its extensions have
 characteristic two); `hrecv`, `receive`'s own first check (it refuses at once otherwise; it
 bounds the lane variables by 64 and checks the linear rows' statement). The prover strategy and
-the challenges are arbitrary. -/
-theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
-    (receive (H := Model env) (⟨[], 0, true⟩ : St F)).s.length < 2 ^ 59 ∧
+the challenges are arbitrary.
+
+The last conjunct is what the run hands on: its scratch list ends in the returned value `val env`,
+after `2 N + nLin + 1 + nIn` challenges. -/
+theorem receive_model_out (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
+    ((receive (H := Model env) (⟨[], 0, true⟩ : St F)).s.length < 2 ^ 59 ∧
     ((receive (H := Model env) (⟨[], 0, true⟩ : St F)).ok = true → outerCheck env ∧ innerCheck env) ∧
     ((receive (H := Model env) (⟨[], 0, true⟩ : St F)).s.length ≤ 2 ^ 58 →
-      outerCheck env ∧ innerCheck env → (receive (H := Model env) (⟨[], 0, true⟩ : St F)).ok = true) := by
+      outerCheck env ∧ innerCheck env → (receive (H := Model env) (⟨[], 0, true⟩ : St F)).ok = true)) ∧
+    (∃ pre, (receive (H := Model env) (⟨[], 0, true⟩ : St F)).s = pre ++ [val env]) ∧
+      (receive (H := Model env) (⟨[], 0, true⟩ : St F)).d = 2 * nAll env + nLin env + 1 + nIn env := by
   have hwd : ∀ i, Ops.word (Model env) i = Ops.word (WordRowsCSound.Model (plainEnv env)) i := fun _ => rfl
   have hr := hrecv
   rw [recvOk_words hwd] at hr
@@ -1162,6 +1167,11 @@ theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
     rw [e5, e4, s3]; simp
   simp only [List.length_append, List.length_singleton] at l11L
   have hA : t9.s.length + 1 + tl11.length + tl11L.length + 1 < 2 ^ 59 := by omega
+  refine ⟨?_, ⟨t9.s ++ [val env] ++ tl11 ++ tl11L, ?_⟩, by
+    simp only [push_def, assertZero_def]; rw [d9, s8.2.1, d6]⟩
+  rotate_left
+  · rw [get_len0 t9 _ (by omega)]
+    simp [push_def, assertZero_def, List.getD_eq_getElem?_getD]
   -- the scratch list's length, and the guard after the step weights
   split
   rotate_left
@@ -1225,9 +1235,17 @@ theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
   rw [last9, hlast8]
   simp [outerCheck, innerCheck, gam3]
 
+/-- **What the compiled receiver accepts** (`receive_model_out`'s first part). -/
+theorem receive_model (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
+    (receive (H := Model env) (⟨[], 0, true⟩ : St F)).s.length < 2 ^ 59 ∧
+    ((receive (H := Model env) (⟨[], 0, true⟩ : St F)).ok = true → outerCheck env ∧ innerCheck env) ∧
+    ((receive (H := Model env) (⟨[], 0, true⟩ : St F)).s.length ≤ 2 ^ 58 →
+      outerCheck env ∧ innerCheck env → (receive (H := Model env) (⟨[], 0, true⟩ : St F)).ok = true) :=
+  (receive_model_out env h2 hrecv).1
+
 end run
 
-#assert_std_axioms eqVec_mod eqVec_u64 focusPt_getD vec_low vec_high focusProd_eq focusEq_eq focusAddEqMul_eq rowVarsOf_words recvOk_words dynHom focusPt_split constStage weightStage eqJ_model eqRun_model receive_model
+#assert_std_axioms receive_model_out eqVec_mod eqVec_u64 focusPt_getD vec_low vec_high focusProd_eq focusEq_eq focusAddEqMul_eq rowVarsOf_words recvOk_words dynHom focusPt_split constStage weightStage eqJ_model eqRun_model receive_model
   focus_hom focus_frame
 
 end Dsig.Verifier.WordRowsCRun

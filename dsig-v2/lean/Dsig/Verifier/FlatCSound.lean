@@ -49,24 +49,21 @@ The counting rules (`count_at`, `any_count`, `open_count`) are unconditional. `c
 hypotheses hold and the count is computed.
 
 `flat_count`, `flat_batched_count`, `flat_opening_count` and `flat_sound` are conditional on the
-hypotheses below. **No instance of `RunCounted`, `BatchCounted`, `hplan` or `hopen` exists, here
-or elsewhere in the tree, at a `Game` in which a run accepts**: these four theorems have not been
-applied to any proof. (A `Game` whose one run refuses its statement would meet `RunCounted` with
-`X = 0`; it would show only that the definitions are not contradictory, and is not given.) The
-first instance worth having is a word-rows-only plan: `RunCounted` from
-`WordRowsCRunSound.receive_sound` and the link below, `hplan` from `SlabCircuit.wordSys`.
+hypotheses below. `Dsig.Verifier.FlatCCount` discharges `RunCounted` for a run of word rows, at the
+layout its caller writes, and applies `flat_count` to a sequence of one such run for every statement
+and strategy (`rows_sequence`). No instance of `BatchCounted`, `hplan` or `hopen` exists yet.
 
 ## The hypotheses, and who would discharge each
 
 * `RunCounted` (per run). Its count is the receiver's theorem
   (`WordRowsCRunSound.receive_sound_lanes`, `IntMulCReceiveSound.receive_count`,
   `ArxCPosSound.receive_sound_full`, `WiringCRunSound.receive_sound`) at the environment the
-  earlier challenges fix. What is missing is the link from the sequence's terms to the theorem's:
-  that `FlatCModel.runOf`'s scratch list ends in the value the theorem calls the returned claim,
-  that it drew the theorem's number of challenges, and that the run's claim descriptors (seven
-  words per claim, written by Rust `flat_run`) name that claim at the segment's selector. The
-  receivers' final lists and draw counts are established inside the proofs of their
-  `receive_model` theorems and are not stated as lemmas. Owner: the receivers' lane.
+  earlier challenges fix, linked to the sequence's terms: that `FlatCModel.runOf`'s scratch list
+  ends in the value the theorem calls the returned claim, that it drew the theorem's number of
+  challenges, and that the run's claim descriptors (seven words per claim, written by Rust
+  `flat_run`) name that claim at the segment's selector. For word rows this is
+  `FlatCCount.wordRows_counted` (from `WordRowsCRun.receive_model_out`, which states the first two);
+  for the wiring, the multiplier and the hash prover it is not written.
 * `BatchCounted`. Its count is `ClaimBatchCRun.receive_sound` at the environment the runs'
   challenges fix (`T` the logical table `(decode w).logical W` of the committed `W`); the link is
   that `FlatCModel.batchRun` starts on the collected claims' values and points (it does, by
