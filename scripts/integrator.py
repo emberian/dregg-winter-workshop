@@ -1599,7 +1599,11 @@ def run_merged(src, gs, lg, who, view):
     out = {}
     for g in gs:
         mine = want[g["id"]]
-        if res["status"] == "timeout" and (mine & long) - end.keys():      # its own test kept the run to its limit: to the slow loop
+        # Its own test kept the run to its limit, or it stood behind one that did and has had no verdict for an hour: to the slow loop. Such a gate
+        # was to run by itself after that, and by then the batch's time was up: 21 of them had no verdict for two hours, in five batches.
+        was = S["gates"].get(g["id"], {})
+        stale = was.get("status") not in ("green", "red") or time.time() - was.get("ranat", 0) > 3600
+        if res["status"] == "timeout" and ((mine & long) - end.keys() or stale and not mine <= end.keys()):
             out[g["id"]] = {k: res[k] for k in ("status", "secs", "peak", "log")} | {"note": "", "why": []}
             continue
         if not mine <= end.keys() or any(end[n] == "FAILED" and n not in said for n in mine):
