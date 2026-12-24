@@ -8,12 +8,12 @@
 //! with the Lean-emitted integer model; its keeper proves one episode's thought on the mail and
 //! the host accepts the step on the certificate. Every token of the thought is an intent of the
 //! plan: a note to the stand-in notes service (pqtlsn's offline TLS server for
-//! `notes.example.test`), titled by the intent, its text the thought or the mail. A broker that
+//! `notes.example.test`), titled by the intent, its text the thought or the mail. A desk that
 //! holds the agent's notes account makes the episode (`ToolDesk::episode`): the calls the grant
 //! admits are witnessed by the pqtlsn notary in the episode's run, the others are journaled with
 //! their clause. A fresh receiver replays the keeper step on its own copy of the agent, reads the
 //! episode from it under the pinned plan, and checks the journal and receipts
-//! (`keygate_witness::verify_episode`).
+//! ([`verify_episode`]).
 //!
 //! Request: `{"action": "episode", "mail": TEXT, "scope": "host" | "call" | "other_host",
 //! "cap": UNITS, "beacon": 0..255}` (all optional; mail is read as tokens of the model's
@@ -28,12 +28,6 @@ use std::sync::OnceLock;
 use dregg_authmesh::{GrantScope, HostId};
 use dregg_toolcall::{shapes, Capability, Intent, Outcome, Source, ToolPlan};
 use dreggference_wire::tab_voucher::vault::UserVault;
-use keygate_broker::toolcall::{Owner, ToolDesk, ToolRow};
-use keygate_broker::{Broker, BrokerOptions, Caller};
-use keygate_core::config::Config;
-use keygate_core::secret::SecretBytes;
-use keygate_core::Namespace;
-use keygate_witness::{verify_episode, EpisodePins, PqtlsnWitness, StandIn};
 use panzk_zkvm::commons_mind::{
     clear_infer, constitution_digest, proved_pin, sealed_inbox_root, CognitionSubstrate, CommonsMindSpec,
     CommonsMindState, ConstitutionMode, HostInboxAnchor, KeylessVaultTreasury, NotaryAccessStructure,
@@ -45,12 +39,14 @@ use serde_json::{json, Value};
 
 use super::hex;
 use crate::open_agent::{floor_page, tool_episode, OpenAgent, ProvedHost};
+use crate::tool_desk::witness::{verify_episode, EpisodePins, PqtlsnWitness, StandIn};
+use crate::tool_desk::{Owner, ToolDesk, ToolRow};
 
 const STAND_IN_HOST: &str = "notes.example.test";
 const STAND_IN_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"id\":\"note-1\",\"saved\":true}";
-/// The agent's notes account's key, which only the lab's broker holds.
-const SECRET: &str = "lab-agent-notes-credential-held-by-the-broker";
+/// The agent's notes account's key, which only the lab's desk holds.
+const SECRET: &str = "lab-agent-notes-credential-held-by-the-desk";
 const HOST: HostId = *b"dregg-lab-toolcall-episode-desk!";
 const KEEPER: u64 = 777;
 const AGENT: u64 = 1;
@@ -166,16 +162,7 @@ pub fn episode(body: &Value) -> Result<Value, String> {
     agent.apply(&ProvedHost { model }, inbox, &step).map_err(|e| e.to_string())?;
     let episode = tool_episode(&agent.spec, &plan, &step, 0).ok_or("the step is not an open-weights step of this plan")?;
 
-    // The broker holds the agent's notes account and makes the episode.
-    let state = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let config = "[broker]\ndeployment = \"development\"\nretention_s = 600\n\n\
-        [services.notes]\norigin = \"https://notes.example.test\"\nmethods = [\"POST\"]\nbuffered_paths = [\"/v1/notes\"]\n";
-    Broker::init_state(state.path()).map_err(|e| e.to_string())?;
-    let broker = Broker::open(state.path(), Config::parse(config).map_err(|e| e.to_string())?, BrokerOptions::default())
-        .map_err(|e| e.to_string())?;
-    broker
-        .set(Namespace::Service, "notes", SecretBytes::new(SECRET.as_bytes().to_vec()), false, false, Caller { uid: None })
-        .map_err(|e| e.to_string())?;
+    // The desk holds the agent's notes account and makes the episode.
     let servers = StandIn::new(STAND_IN_HOST, STAND_IN_RESPONSE);
     let witness = PqtlsnWitness {
         connect: Box::new(servers.connector()),
@@ -184,10 +171,10 @@ pub fn episode(body: &Value) -> Result<Value, String> {
         seat: PqtlsnWitness::seat_from_seed(&dregg_toolcall::keccak(b"dregg.lab.toolcalls.seat.v1", &[])),
     };
     let seats = witness.seat_pins();
-    let mut desk = ToolDesk::new(broker, HOST, Box::new(witness));
-    desk.register(ToolRow { capability: notes.clone(), row: "notes".into(), pinned: BTreeMap::new(), owner: Owner::Agent(AGENT) })
-        .map_err(|e| e.message)?;
-    let answers = desk.episode(&plan, &episode).map_err(|e| e.message)?;
+    let mut desk = ToolDesk::new(HOST, Box::new(witness));
+    desk.register(ToolRow { capability: notes.clone(), credential: format!("Bearer {SECRET}").into_bytes().into(), pinned: BTreeMap::new(), owner: Owner::Agent(AGENT) })
+        .map_err(|e| e.to_string())?;
+    let answers = desk.episode(&plan, &episode).map_err(|e| e.to_string())?;
     let journal = desk.journal();
     let receipts: Vec<Option<Vec<u8>>> = answers.iter().map(|a| a.receipt.clone()).collect();
     let credential_returned = answers.iter().any(|a| {

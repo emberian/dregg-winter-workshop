@@ -46,6 +46,7 @@ pub mod sketch_pir;
 pub mod slot_clock;
 pub mod stream_dispute;
 pub mod stream_failover;
+pub mod tool_desk;
 pub mod verifiable_math;
 pub mod verified_receipt;
 pub mod worker_discovery;

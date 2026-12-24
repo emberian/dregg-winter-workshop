@@ -23,8 +23,7 @@
 //!   `DRGSNAP1` snapshots even on the very first restore.
 //! * `DTIK0001` ticks and `DVCH0001` settlement vouchers are emitted and checked through the one
 //!   shared `dregg-tab` Keccak-256 PayWord core expected by `dreggference-program` (`DRGTAB01`),
-//!   `dreggference-node`, and `keygate` (`TAG_RELEASE_TAB_TICK = 4`): zero per-tick Ed25519
-//!   signatures.
+//!   and `dreggference-node`: zero per-tick Ed25519 signatures.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,25 +92,21 @@ pub const QUORUM_FLOOR_MESSAGE_LEN: usize = 17 + 32 + 8 + 32 + 32 + 1;
 /// `DRGSNAP2/COMMIT/v1 (18) || chan_nym (32) || epoch (8 LE) || msg_digest (32) || challenge_nonce (32) || vendor (1)`.
 pub const QUORUM_COMMIT_MESSAGE_LEN: usize = 18 + 32 + 8 + 32 + 32 + 1;
 /// Packed wire length of [`QuorumEnclaveKey`]
-/// (`vendor (1) || ed448 (57) || mldsa87 (2,592)`).
-pub const QUORUM_ENCLAVE_KEY_LEN: usize = 1 + ENCLAVE_ED448_PK_LEN + ENCLAVE_MLDSA87_PK_LEN;
+/// (`vendor (1) || mldsa87 (2,592)`).
+pub const QUORUM_ENCLAVE_KEY_LEN: usize = 1 + ENCLAVE_MLDSA87_PK_LEN;
 /// Packed wire length of [`QuorumFloorAttestation`] (`vendor (1) || enclave_key_id (32) ||
-/// chan_nym (32) || epoch (8) || msg_digest (32) || challenge_nonce (32) || ed448_sig (114) ||
+/// chan_nym (32) || epoch (8) || msg_digest (32) || challenge_nonce (32) ||
 /// mldsa87_sig (4,627)`).
-pub const QUORUM_ATTESTATION_LEN: usize =
-    1 + 32 + 32 + 8 + 32 + 32 + ENCLAVE_ED448_SIG_LEN + ENCLAVE_MLDSA87_SIG_LEN;
-/// RFC 8032 Ed448 verifying key length of a quorum enclave identity.
-pub const ENCLAVE_ED448_PK_LEN: usize = dregg_id::ed448::PUBLIC_KEY_LEN;
-/// RFC 8032 Ed448 signature length of a quorum enclave countersignature.
-pub const ENCLAVE_ED448_SIG_LEN: usize = dregg_id::ed448::SIGNATURE_LEN;
+pub const QUORUM_ATTESTATION_LEN: usize = 1 + 32 + 32 + 8 + 32 + 32 + ENCLAVE_MLDSA87_SIG_LEN;
 /// FIPS 204 ML-DSA-87 verifying key length of a quorum enclave identity.
 pub const ENCLAVE_MLDSA87_PK_LEN: usize = 2592;
 /// FIPS 204 ML-DSA-87 signature length of a quorum enclave countersignature.
 pub const ENCLAVE_MLDSA87_SIG_LEN: usize = 4627;
 /// Domain of [`QuorumEnclaveKey::key_id`].
-pub const SNAP2_ENCLAVE_KEY_DOMAIN: &[u8] = b"DRGSNAP2/ENCLAVE-KEY/v2";
-/// RFC 8032 / FIPS 204 context string both legs of an enclave countersignature are made under.
-pub const SNAP2_ENCLAVE_SIG_CTX: &[u8] = b"DRGSNAP2/ENCLAVE-SIG/v2";
+pub const SNAP2_ENCLAVE_KEY_DOMAIN: &[u8] = b"DRGSNAP2/ENCLAVE-KEY/v3";
+/// FIPS 204 context string of an enclave countersignature. A signature made under the `v2` context
+/// was one leg of an Ed448 pair and does not verify here.
+pub const SNAP2_ENCLAVE_SIG_CTX: &[u8] = b"DRGSNAP2/ENCLAVE-SIG/v3";
 /// Exact encoded byte length of an inner idle `QSAGBLT1` [`BeltLatchState`] (`49 B`).
 pub const BELT_LATCH_IDLE_LEN: usize = BELT_LATCH_IDLE_BYTES;
 /// Exact encoded byte length of an inner latched `QSAGBLT1` [`BeltLatchState`] (`125 B`).
@@ -226,64 +221,44 @@ impl TeeVendor {
     }
 }
 
-/// Trusted enclave attestation signing identity paired with its hardware vendor class: a hybrid
-/// RFC 8032 Ed448 + FIPS 204 ML-DSA-87 key pair, and a countersignature is accepted only when
-/// **both** legs verify. Ed25519 (a 256-bit curve the December 2026 NSA advisory flags) is not
-/// accepted; the lattice leg keeps a floor quorum unforgeable even against a quantum adversary,
-/// and the Ed448 leg keeps it unforgeable if ML-DSA falls.
+/// Trusted enclave attestation signing identity paired with its hardware vendor class: a FIPS 204
+/// ML-DSA-87 key. No classical signature is carried or accepted, so the floor quorum rests on
+/// ML-DSA-87 alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuorumEnclaveKey {
     pub vendor: TeeVendor,
-    pub ed448: [u8; ENCLAVE_ED448_PK_LEN],
     /// Encoded ML-DSA-87 verifying key.
     pub mldsa87: [u8; ENCLAVE_MLDSA87_PK_LEN],
 }
 
 impl QuorumEnclaveKey {
-    /// `SHA-256(SNAP2_ENCLAVE_KEY_DOMAIN || vendor || ed448 || mldsa87)`: the identity an attestation
-    /// names, committing to the vendor class and both verifying keys.
+    /// `SHA-256(SNAP2_ENCLAVE_KEY_DOMAIN || vendor || mldsa87)`: the identity an attestation names,
+    /// committing to the vendor class and the verifying key.
     pub fn key_id(&self) -> [u8; 32] {
         let mut m = Vec::with_capacity(SNAP2_ENCLAVE_KEY_DOMAIN.len() + QUORUM_ENCLAVE_KEY_LEN);
         m.extend_from_slice(SNAP2_ENCLAVE_KEY_DOMAIN);
         m.push(self.vendor as u8);
-        m.extend_from_slice(&self.ed448);
         m.extend_from_slice(&self.mldsa87);
         sha256(&m)
     }
 
-    /// Both verifying keys decode: Ed448 strictly (canonical, not small-order) and ML-DSA-87 at its
-    /// exact encoded length.
-    pub fn is_well_formed(&self) -> bool {
-        dregg_id::ed448::Ed448VerifyingKey::from_bytes(self.ed448).is_ok() && mldsa87_vk(&self.mldsa87).is_some()
-    }
-
-    /// Verify both legs of a countersignature over `msg` under [`SNAP2_ENCLAVE_SIG_CTX`].
-    pub fn verify(
-        &self,
-        msg: &[u8],
-        ed448_sig: &[u8; ENCLAVE_ED448_SIG_LEN],
-        mldsa87_sig: &[u8; ENCLAVE_MLDSA87_SIG_LEN],
-    ) -> bool {
-        let ed_ok = dregg_id::ed448::Ed448VerifyingKey::from_bytes(self.ed448)
-            .and_then(|vk| {
-                vk.verify_ctx_strict(SNAP2_ENCLAVE_SIG_CTX, msg, &dregg_id::ed448::Ed448Signature::from_bytes(*ed448_sig))
-            })
-            .is_ok();
-        let ml_ok = (|| {
-            let vk = mldsa87_vk(&self.mldsa87)?;
-            let enc = ml_dsa::EncodedSignature::<ml_dsa::MlDsa87>::try_from(&mldsa87_sig[..]).ok()?;
-            let sig = ml_dsa::Signature::<ml_dsa::MlDsa87>::decode(&enc)?;
-            Some(vk.verify_with_context(msg, SNAP2_ENCLAVE_SIG_CTX, &sig))
-        })()
-        .unwrap_or(false);
-        ed_ok & ml_ok
+    /// Verify a countersignature over `msg` under [`SNAP2_ENCLAVE_SIG_CTX`].
+    pub fn verify(&self, msg: &[u8], mldsa87_sig: &[u8; ENCLAVE_MLDSA87_SIG_LEN]) -> bool {
+        let Ok(vk) = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(&self.mldsa87[..]) else {
+            return false;
+        };
+        let Ok(sig) = ml_dsa::EncodedSignature::<ml_dsa::MlDsa87>::try_from(&mldsa87_sig[..]) else {
+            return false;
+        };
+        ml_dsa::Signature::<ml_dsa::MlDsa87>::decode(&sig).is_some_and(|sig| {
+            ml_dsa::VerifyingKey::<ml_dsa::MlDsa87>::decode(&vk).verify_with_context(msg, SNAP2_ENCLAVE_SIG_CTX, &sig)
+        })
     }
 
     pub fn encode(&self) -> [u8; QUORUM_ENCLAVE_KEY_LEN] {
         let mut out = [0u8; QUORUM_ENCLAVE_KEY_LEN];
         out[0] = self.vendor as u8;
-        out[1..1 + ENCLAVE_ED448_PK_LEN].copy_from_slice(&self.ed448);
-        out[1 + ENCLAVE_ED448_PK_LEN..].copy_from_slice(&self.mldsa87);
+        out[1..].copy_from_slice(&self.mldsa87);
         out
     }
 
@@ -293,18 +268,12 @@ impl QuorumEnclaveKey {
         }
         Some(Self {
             vendor: TeeVendor::from_u8(bytes[0])?,
-            ed448: bytes[1..1 + ENCLAVE_ED448_PK_LEN].try_into().ok()?,
-            mldsa87: bytes[1 + ENCLAVE_ED448_PK_LEN..].try_into().ok()?,
+            mldsa87: bytes[1..].try_into().ok()?,
         })
     }
 }
 
-fn mldsa87_vk(pk: &[u8]) -> Option<ml_dsa::VerifyingKey<ml_dsa::MlDsa87>> {
-    let enc = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(pk).ok()?;
-    Some(ml_dsa::VerifyingKey::decode(&enc))
-}
-
-/// Hybrid enclave countersignature over
+/// ML-DSA-87 enclave countersignature over
 /// `DRGSNAP2/FLOOR/v1 || chan_nym || epoch_le8 || msg_digest || challenge_nonce || vendor`
 /// (or the `DRGSNAP2/COMMIT/v1` message), by the enclave whose [`QuorumEnclaveKey::key_id`] is
 /// `enclave_key_id`.
@@ -318,7 +287,6 @@ pub struct QuorumFloorAttestation {
     /// Fresh 32-byte client-supplied challenge nonce binding this floor/commit response to the
     /// live query (prevents replaying historical signed floor responses if local WAL is lost).
     pub challenge_nonce: [u8; 32],
-    pub ed448_signature: [u8; ENCLAVE_ED448_SIG_LEN],
     pub mldsa87_signature: [u8; ENCLAVE_MLDSA87_SIG_LEN],
 }
 
@@ -331,8 +299,7 @@ impl QuorumFloorAttestation {
         out[65..73].copy_from_slice(&self.epoch.to_le_bytes());
         out[73..105].copy_from_slice(&self.msg_digest);
         out[105..137].copy_from_slice(&self.challenge_nonce);
-        out[137..137 + ENCLAVE_ED448_SIG_LEN].copy_from_slice(&self.ed448_signature);
-        out[137 + ENCLAVE_ED448_SIG_LEN..].copy_from_slice(&self.mldsa87_signature);
+        out[137..].copy_from_slice(&self.mldsa87_signature);
         out
     }
 
@@ -347,8 +314,7 @@ impl QuorumFloorAttestation {
             epoch: u64::from_le_bytes(bytes[65..73].try_into().ok()?),
             msg_digest: bytes[73..105].try_into().ok()?,
             challenge_nonce: bytes[105..137].try_into().ok()?,
-            ed448_signature: bytes[137..137 + ENCLAVE_ED448_SIG_LEN].try_into().ok()?,
-            mldsa87_signature: bytes[137 + ENCLAVE_ED448_SIG_LEN..].try_into().ok()?,
+            mldsa87_signature: bytes[137..].try_into().ok()?,
         })
     }
 }
@@ -416,8 +382,7 @@ pub fn quorum_commit_message(
 /// Verify a `chan_nym`-keyed distinct-vendor quorum monotone floor response (`DRGSNAP2/FLOOR/v1`)
 /// bound to a fresh non-zero `challenge_nonce`.
 ///
-/// Requires valid hybrid countersignatures (strict RFC 8032 Ed448 **and** FIPS 204 ML-DSA-87, see
-/// [`QuorumEnclaveKey`]) from at least `2` distinct hardware vendors in `trusted_enclaves` bound to
+/// Requires valid FIPS 204 ML-DSA-87 countersignatures (see [`QuorumEnclaveKey`]) from at least `2` distinct hardware vendors in `trusted_enclaves` bound to
 /// `(chan_nym, challenge_nonce)`, and returns `max(epoch)` over
 /// all **validly verified** responses (preventing signature-poisoning DoS/rollback).
 ///
@@ -453,7 +418,7 @@ pub fn verify_quorum_floor(
             &att.challenge_nonce,
             att.vendor,
         );
-        if key.verify(&msg, &att.ed448_signature, &att.mldsa87_signature) {
+        if key.verify(&msg, &att.mldsa87_signature) {
             seen_keys.insert(att.enclave_key_id);
             vendors.insert(att.vendor);
             max_epoch = max_epoch.max(att.epoch);
@@ -503,7 +468,7 @@ pub fn verify_quorum_commit(
             &att.challenge_nonce,
             att.vendor,
         );
-        if key.verify(&msg, &att.ed448_signature, &att.mldsa87_signature) {
+        if key.verify(&msg, &att.mldsa87_signature) {
             seen_keys.insert(att.enclave_key_id);
             vendors.insert(att.vendor);
         }
@@ -966,7 +931,7 @@ pub struct Session {
     /// and L1 transaction signer, checked by `VerifyingKey::from_bytes` in `dreggference-node`'s
     /// pool open), an external constraint; it never signs inside this module. Value it authorizes
     /// is gated by the conjunctive ML-DSA-44 leg (`ANON_POOL_PQ_LEG_DOMAIN` in
-    /// `keygate`/`dreggference-node`), not by this key or the passkey alone.
+    /// `dreggference-node`), not by this key or the passkey alone.
     key: SigningKey,
     vault_key: Option<Zeroizing<[u8; 32]>>,
     belt_wal_key: Option<Zeroizing<[u8; 32]>>,
@@ -1169,11 +1134,6 @@ impl Session {
     /// set mid-session is refused.
     pub fn pin_quorum_enclaves(&mut self, enclaves: Vec<QuorumEnclaveKey>) -> Result<(), String> {
         one_enclave_per_vendor(&enclaves)?;
-        for k in &enclaves {
-            if !k.is_well_formed() {
-                return Err("pinned quorum enclave key is not a valid Ed448 + ML-DSA-87 key pair".into());
-            }
-        }
         if enclaves.len() < ENCLAVE_QUORUM {
             return Err("pinned quorum enclaves must span at least 2 distinct TEE vendors".into());
         }

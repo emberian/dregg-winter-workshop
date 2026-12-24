@@ -2187,9 +2187,6 @@ dependencies = [
  "hyper-util",
  "iroh",
  "irpc",
- "keygate-broker",
- "keygate-core",
- "keygate-witness",
  "libc",
  "litesvm",
  "p256 0.13.2",
@@ -2197,6 +2194,11 @@ dependencies = [
  "panzk-passkey-wasm",
  "panzk-zktls",
  "panzk-zkvm",
+ "pqtlsn-crypto",
+ "pqtlsn-mpc",
+ "pqtlsn-test-support",
+ "pqtlsn-tls",
+ "pqtlsn-wire",
  "rand_core 0.6.4",
  "rayon",
  "serde",
@@ -2634,6 +2636,7 @@ version = "0.1.0"
 dependencies = [
  "dsig-field",
  "dsig-vulkan",
+ "lean-c-link",
 ]
 
 [[package]]
@@ -4252,121 +4255,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "keygate"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "clap",
- "hex",
- "keygate-broker",
- "keygate-core",
- "libc",
- "ring",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "keygate-broker"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "bytes",
- "dregg-authmesh",
- "dregg-belt",
- "dregg-id",
- "dregg-mldsa44",
- "dregg-tab",
- "dregg-toolcall",
- "dreggference-wire",
- "dsig-agg",
- "dsig-certs",
- "dsig-field",
- "hex",
- "http-body-util",
- "hyper",
- "hyper-util",
- "keygate-core",
- "keygate-solana-policy",
- "libc",
- "p256 0.13.2",
- "reqwest 0.12.28",
- "ring",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "keygate-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "chacha20poly1305 0.10.1",
- "dregg-authmesh",
- "dregg-id",
- "getrandom 0.2.17",
- "hex",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "toml",
- "url",
- "zeroize",
-]
-
-[[package]]
-name = "keygate-solana-policy"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "dregg-authmesh",
- "dregg-mldsa44",
- "dregg-tab",
- "dreggference-wire",
- "dsig-field",
- "dsig-mldsa",
- "panzk-passkey",
- "ring",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "zeroize",
-]
-
-[[package]]
-name = "keygate-witness"
-version = "0.1.0"
-dependencies = [
- "dregg-authmesh",
- "dregg-mldsa44",
- "dregg-toolcall",
- "dsig-mldsa",
- "keygate-broker",
- "keygate-core",
- "panzk-zktls",
- "pqtlsn-crypto",
- "pqtlsn-mpc",
- "pqtlsn-test-support",
- "pqtlsn-tls",
- "pqtlsn-wire",
- "tempfile",
-]
-
-[[package]]
 name = "konst"
 version = "0.2.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5491,7 +5379,6 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "dregg-belt",
- "dregg-id",
  "dregg-tab",
  "dreggference-wire",
  "dsig-realcrypto",
@@ -10048,7 +9935,6 @@ dependencies = [
  "dregg-belt",
  "dsig-field",
  "dsig-realcrypto",
- "keygate-solana-policy",
  "ml-dsa",
  "panzk-zkvm",
  "pqtr-core",

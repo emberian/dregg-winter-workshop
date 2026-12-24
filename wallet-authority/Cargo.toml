@@ -13,8 +13,6 @@ dsig-field = { workspace = true, features = ["std"] }
 dsig-realcrypto.workspace = true
 # The durable latch under one-time leaves and voucher nonces.
 dregg-belt = { workspace = true, features = ["std"] }
-# `ceil_bps_floor`, the one rounding of slippage and drawdown floors.
-keygate-solana-policy.workspace = true
 # Solana's message parser and fee, stripped ML-DSA-65 approvals and their aggregate, the ledger's legs.
 panzk-zkvm.workspace = true
 # Guardians' and clock authorities' schedules, and WOTS+C, at the revision `panzk-zkvm` uses.

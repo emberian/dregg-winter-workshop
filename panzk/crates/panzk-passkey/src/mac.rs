@@ -83,6 +83,13 @@ pub fn all_forms(a: &[[u128; BLOCKS]; REPS], shared: &[Lin], mask: &[Lin]) -> Ve
     a.iter().enumerate().flat_map(|(r, ar)| mac_forms(ar, shared, &mask[128 * r..128 * (r + 1)])).collect()
 }
 
+/// The words the linear coprocessor of a link absorbs before its batch weights: the link challenge,
+/// then each revealed MAC.
+pub fn link_header(link: &[u8; 40], macs: &[u128; REPS]) -> Vec<Vec<u64>> {
+    let link = link.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    core::iter::once(link).chain(macs.iter().map(|&m| vec![m as u64, (m >> 64) as u64])).collect()
+}
+
 /// Every MAC's value, under the mask `b` (MAC `r`'s mask is `b[r]`).
 pub fn all_macs(a: &[[u128; BLOCKS]; REPS], x: &[bool], b: &[u128; REPS]) -> [u128; REPS] {
     core::array::from_fn(|r| mac(&a[r], x, b[r]))

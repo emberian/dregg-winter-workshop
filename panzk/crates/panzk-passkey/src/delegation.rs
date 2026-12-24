@@ -28,9 +28,9 @@
 //! `credentialId`, `commitment_blind`, nor any `WebAuthn prf` secret appears in the bundle.
 //!
 //! A verified bundle proves a classical ES256 (P-256) assertion and nothing post-quantum. It is
-//! one leg of an authorization, not a custody root on its own: `keygate` admits a delegation
-//! (a root custody action) only when the same `challenge` is also signed by the post-quantum
-//! ML-DSA-44 key enrolled with the pinned root (`keygate_solana_policy::passkey::verify_root_authorization`).
+//! one leg of an authorization, not a custody root on its own: whoever admits a
+//! delegation as a root custody action must also require the same `challenge` signed by the
+//! post-quantum ML-DSA-44 key enrolled with the pinned root. This crate does not check that leg.
 //!
 //! **The scope is an Authmesh grant** (`PanZk.Passkey.DelegationGrant`). A
 //! [`ChannelDelegationScope`] is the public statement of the grant
@@ -396,7 +396,7 @@ pub fn drgtab_chain_id(
 
 /// Canonical `184`-byte `DRGTAB01` post-quantum PayWord voucher attachment backed directly by
 /// [`dregg_tab::TabTickVoucher`] (`DVCH0001`), byte-compatible with `dreggference-wire`'s
-/// `TabEscrow` settlement and `keygate` `TAG_RELEASE_TAB_TICK = 4`:
+/// `TabEscrow` settlement:
 ///
 /// ```text
 /// voucher (108 B: "DVCH0001" || tab_id || allowance_id || tick_le4 || preimage)
@@ -505,7 +505,7 @@ impl TabVoucherBinding {
 }
 
 /// Self-contained unlinkable passkey-to-`DRGTAB01` delegation bundle (`DRGDEL02`) ready for
-/// verification by `dreggference-node`, `keygate`, or another browser client.
+/// verification by `dreggference-node` or another browser client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DelegationBundle {
     pub profile: PasskeyProfile,

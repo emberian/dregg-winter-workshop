@@ -69,7 +69,7 @@ pub enum ResponseForm {
     EventStream,
 }
 
-/// The HTTP methods in operation-bit order (`PanZk.ToolCall.methods`, keygate's `METHODS`).
+/// The HTTP methods in operation-bit order (`PanZk.ToolCall.methods`).
 pub fn methods() -> [&'static str; 6] {
     ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
 }

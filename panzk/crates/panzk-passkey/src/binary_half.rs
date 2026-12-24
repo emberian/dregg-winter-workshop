@@ -274,7 +274,7 @@ pub struct BinaryHalf {
 }
 
 impl BinaryHalf {
-    /// Build the compact zero-knowledge binary half for `stmt` in pinned-key `keygate` mode,
+    /// Build the compact zero-knowledge binary half for `stmt` in pinned-key mode,
     /// deduplicating redundant input wires (`s0` SHA-256 block/chaining wires, `d0` suffix DFA
     /// input wires, and `prog` load-response / constant input words) directly to `mem0` and
     /// upstream coprocessor outputs before constant propagation.

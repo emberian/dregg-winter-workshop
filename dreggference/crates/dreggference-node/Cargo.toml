@@ -37,12 +37,14 @@ bs58 = "0.5"
 dark-3pc-core = { workspace = true }
 dark-pouw = { workspace = true }
 dregg-authmesh = { workspace = true }
-# The lab's tool calls (protocol_lab::toolcalls): the capabilities and records, keygate's tool
-# desk, and its pqtlsn witness with a stand-in service.
+# Tool calls (`tool_desk`): the capabilities and records, and the pqtlsn prover that witnesses a call,
+# with an offline TLS server for the lab's stand-in service.
 dregg-toolcall = { workspace = true }
-keygate-broker = { workspace = true }
-keygate-core = { workspace = true }
-keygate-witness = { workspace = true }
+pqtlsn-crypto = { workspace = true }
+pqtlsn-mpc = { workspace = true }
+pqtlsn-test-support = { workspace = true }
+pqtlsn-tls = { workspace = true }
+pqtlsn-wire = { workspace = true }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
 dregg-onion = { workspace = true }
 checkpoint-relay = { path = "../../../consensus" }

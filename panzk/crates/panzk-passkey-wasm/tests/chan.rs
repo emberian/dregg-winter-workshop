@@ -918,7 +918,7 @@ fn belt_latch_belt_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idempote
     let nym_2 = sess.chan_nym(&channel_pda_2).unwrap();
     assert_ne!(nym, nym_2);
 
-    // 3 distinct TEE vendors (`AMD SEV-SNP`, `Intel TDX`, `AWS Nitro`), each a hybrid Ed448 + ML-DSA-87 enclave.
+    // 3 distinct TEE vendors (`AMD SEV-SNP`, `Intel TDX`, `AWS Nitro`), each an ML-DSA-87 enclave.
     let sk_sev = Enclave::new(TeeVendor::AmdSevSnp, 0xA1);
     let sk_tdx = Enclave::new(TeeVendor::IntelTdx, 0xB2);
     let sk_nitro = Enclave::new(TeeVendor::AwsNitro, 0xC3);
@@ -942,8 +942,8 @@ fn belt_latch_belt_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idempote
         sk.attest(vendor, chan_nym, ep, dig, challenge_nonce, &msg)
     };
 
-    // Hybrid enforcement: a quote whose Ed448 leg or whose ML-DSA-87 leg alone is broken is not
-    // counted, and an Ed25519-era 33 B enclave key no longer decodes.
+    // A quote whose signature is broken, or was made under the context the Ed448 pairs used, is not
+    // counted, and neither an Ed25519-era 33 B enclave key nor a 2,650 B Ed448 pair decodes.
     {
         let hy_nonce = [0xD7u8; 32];
         let good = [
@@ -951,25 +951,22 @@ fn belt_latch_belt_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idempote
             sign_floor(&sk_nitro, TeeVendor::AwsNitro, nym, 4, [0x44; 32], hy_nonce),
         ];
         assert_eq!(verify_quorum_floor(&nym, &hy_nonce, &trusted, &good), Ok(4));
-        let mut ed_broken = good.clone();
-        ed_broken[0].ed448_signature[3] ^= 1;
-        assert!(verify_quorum_floor(&nym, &hy_nonce, &trusted, &ed_broken).is_err(), "Ed448 leg is mandatory");
+        let mut old_context = good.clone();
+        let msg = quorum_floor_message(&nym, 4, &[0x44; 32], &hy_nonce, TeeVendor::IntelTdx);
+        old_context[0].mldsa87_signature = sk_tdx.sign(&msg, b"DRGSNAP2/ENCLAVE-SIG/v2");
+        assert!(verify_quorum_floor(&nym, &hy_nonce, &trusted, &old_context).is_err());
         let mut ml_broken = good.clone();
         ml_broken[1].mldsa87_signature[100] ^= 1;
-        assert!(verify_quorum_floor(&nym, &hy_nonce, &trusted, &ml_broken).is_err(), "ML-DSA-87 leg is mandatory");
+        assert!(verify_quorum_floor(&nym, &hy_nonce, &trusted, &ml_broken).is_err(), "a broken signature is not counted");
         // a quote naming a pinned key id under another vendor class is not counted
         let mut wrong_vendor = good.clone();
         wrong_vendor[0].vendor = TeeVendor::AmdSevSnp;
         assert!(verify_quorum_floor(&nym, &hy_nonce, &trusted, &wrong_vendor).is_err());
         assert!(QuorumEnclaveKey::decode(&[1u8; 33]).is_none());
+        assert!(QuorumEnclaveKey::decode(&[1u8; 2650]).is_none());
         let rt = QuorumFloorAttestation::decode(&good[0].encode()).unwrap();
         assert_eq!(rt, good[0]);
         assert_eq!(QuorumEnclaveKey::decode(&trusted[2].encode()).unwrap(), trusted[2]);
-        // a small-order Ed448 key (the identity, y = 1) cannot be pinned
-        let mut weak = trusted.to_vec();
-        weak[0].ed448 = [0u8; 57];
-        weak[0].ed448[0] = 1;
-        assert!(Session::new(9, [0x42; 32]).unwrap().pin_quorum_enclaves(weak).is_err());
         // Two enclaves of one vendor: {SNP, TDX} could commit and {second TDX, Nitro} answer for the
         // floor without ever having seen it, so neither the pin nor a floor check takes such a set.
         let sk_tdx_2 = Enclave::new(TeeVendor::IntelTdx, 0xE2);
@@ -1018,7 +1015,7 @@ fn belt_latch_belt_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idempote
     //    Honest Intel TDX's valid epoch 10 quote MUST still win (`Ok(10)`, NOT `Ok(9)`)!
     let poison_nonce = [0xD1u8; 32];
     let mut junk_tdx = sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 0, [0x00; 32], poison_nonce);
-    junk_tdx.ed448_signature[0] ^= 0xFF; // garbage Ed448 leg
+    junk_tdx.mldsa87_signature[0] ^= 0xFF;
     let poisoned_floor_quotes = [
         junk_tdx,
         sign_floor(&sk_tdx, TeeVendor::IntelTdx, nym, 10, [0xAA; 32], poison_nonce),
@@ -1032,7 +1029,7 @@ fn belt_latch_belt_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idempote
     );
     // Same seen_keys poisoning resistance on `verify_quorum_commit`:
     let mut junk_commit_tdx = sign_commit(&sk_tdx, TeeVendor::IntelTdx, nym, 10, [0xAA; 32], poison_nonce);
-    junk_commit_tdx.mldsa87_signature[17] ^= 0x80; // garbage ML-DSA-87 leg
+    junk_commit_tdx.mldsa87_signature[17] ^= 0x80;
     let poisoned_commit_quotes = [
         junk_commit_tdx,
         sign_commit(&sk_tdx, TeeVendor::IntelTdx, nym, 10, [0xAA; 32], poison_nonce),
@@ -1622,10 +1619,9 @@ fn wasm_pool_delegation_bundle_verify_enforces_pinned_depth_pool_id_and_base() {
 
 use panzk_passkey_wasm::chan::TeeVendor;
 
-/// A hybrid Ed448 + ML-DSA-87 TEE quorum enclave identity (the producer side of `DRGSNAP2`).
+/// An ML-DSA-87 TEE quorum enclave identity (the producer side of `DRGSNAP2`).
 struct Enclave {
     vendor: TeeVendor,
-    ed: dregg_id::ed448::Ed448SigningKey,
     ml: ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa87>,
 }
 
@@ -1633,7 +1629,6 @@ impl Enclave {
     fn new(vendor: TeeVendor, seed: u8) -> Self {
         Self {
             vendor,
-            ed: dregg_id::ed448::Ed448SigningKey::from_seed([seed; 57]),
             ml: ml_dsa::ExpandedSigningKey::from_seed(&ml_dsa::Seed::from([seed ^ 0x5a; 32])),
         }
     }
@@ -1641,9 +1636,12 @@ impl Enclave {
     fn public(&self) -> panzk_passkey_wasm::chan::QuorumEnclaveKey {
         panzk_passkey_wasm::chan::QuorumEnclaveKey {
             vendor: self.vendor,
-            ed448: *self.ed.verifying_key().as_bytes(),
             mldsa87: self.ml.verifying_key().encode().as_slice().try_into().unwrap(),
         }
+    }
+
+    fn sign(&self, msg: &[u8], context: &[u8]) -> [u8; 4627] {
+        self.ml.sign_deterministic(msg, context).unwrap().encode().as_slice().try_into().unwrap()
     }
 
     fn attest(
@@ -1663,8 +1661,7 @@ impl Enclave {
             epoch,
             msg_digest,
             challenge_nonce,
-            ed448_signature: self.ed.sign_ctx(SNAP2_ENCLAVE_SIG_CTX, msg).unwrap().to_bytes(),
-            mldsa87_signature: self.ml.sign_deterministic(msg, SNAP2_ENCLAVE_SIG_CTX).unwrap().encode().as_slice().try_into().unwrap(),
+            mldsa87_signature: self.sign(msg, SNAP2_ENCLAVE_SIG_CTX),
         }
     }
 }

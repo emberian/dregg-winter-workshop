@@ -63,14 +63,6 @@ SUBREPOS: tuple[SubrepoSpec, ...] = (
         description="Semantic zkVM, VOLEitH, XOR-AND spine coprocessor, ZK WebAuthn passkeys, and PQ zkTLS",
     ),
     SubrepoSpec(
-        name="keygate",
-        upstream_repo=f"{GITHUB_ORG}/keygate.git",
-        upstream_branch="main",
-        deps=("dsig-v2",),
-        kind="rust",
-        description="Capability-membrane secret custody broker and deterministic Solana signing policy engine",
-    ),
-    SubrepoSpec(
         name="aikwua",
         upstream_repo=f"{GITHUB_ORG}/aikwua.git",
         upstream_branch="main",

@@ -5,7 +5,7 @@
 //! agent's tool calls through its pinned plan: every token is an intent that appends a note to
 //! the notes service (pqtlsn-test-support's offline TLS server for `notes.example.test`), under
 //! the agent's own tool grant of ten units a slice at five a note. The keeper hands the episode to
-//! keygate's desk, which computes the calls itself, makes the admitted ones through the notary
+//! the tool desk, which computes the calls itself, makes the admitted ones through the notary
 //! in the episode's run and journals the refused one with its clause. A fresh receiver replays the
 //! keeper step on its own copy of the agent, reads the episode from it, and accepts the journal
 //! and receipts; a journal with a call dropped, an outcome changed, or a call of another episode
@@ -22,13 +22,9 @@ use std::collections::BTreeMap;
 use dregg_authmesh::{GrantScope, HostId};
 use dregg_toolcall::{Capability, Clause, Intent, Outcome, Source, ToolPlan, shapes};
 use dreggference_node::open_agent::{floor_page, tool_episode, OpenAgent, ProvedHost};
+use dreggference_node::tool_desk::witness::{verify_episode, EpisodePins, PqtlsnWitness, Rejected, StandIn};
+use dreggference_node::tool_desk::{Owner, ToolDesk, ToolRow};
 use dreggference_wire::tab_voucher::vault::UserVault;
-use keygate_broker::toolcall::{Owner, ToolDesk, ToolRow};
-use keygate_broker::{Broker, BrokerOptions, Caller};
-use keygate_core::config::Config;
-use keygate_core::secret::SecretBytes;
-use keygate_core::Namespace;
-use keygate_witness::{verify_episode, EpisodePins, PqtlsnWitness, Rejected, StandIn};
 use panzk_zkvm::bushel_host::{AuthCtx, AuthGrant};
 use panzk_zkvm::cell::{Cell, Class};
 use panzk_zkvm::commons_mind::{
@@ -39,10 +35,9 @@ use panzk_zkvm::commons_mind::{
 use panzk_zkvm::prefix_umem::{BitPrefix, PrefixRadixUmem, UmemRegionSlot};
 use panzk_zktls::threshold_notary::NotaryCommittee;
 
-/// The agent's notes account's API key, which only the broker holds.
+/// The agent's notes account's API key, which only the desk holds.
 const SECRET: &str = "sk-agent-notes-4d1c88a0e7b2";
-const HOST: HostId = *b"keygate-agent-episode-deploymnt!";
-const OPERATOR: Caller = Caller { uid: Some(0) };
+const HOST: HostId = *b"dregg-agent-episode-deployment!!";
 const RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"id\":\"note-1\",\"saved\":true}";
 const KEEPER: u64 = 777;
@@ -52,7 +47,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 fn now() -> u64 {
-    keygate_core::unix_time().unwrap()
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
 fn model() -> clear_infer::Model {
@@ -160,13 +155,7 @@ fn an_operatorless_agents_episode_of_tool_calls_is_sealed_and_a_fresh_receiver_c
     assert_eq!(episode.thought.len(), 3);
     eprintln!("thought {:?}", episode.thought);
 
-    // The broker holds the agent's notes account; its desk serves the capability as the agent's own.
-    let dir = tempfile::tempdir().unwrap();
-    let config = "[broker]\ndeployment = \"development\"\nretention_s = 600\n\n\
-        [services.notes]\norigin = \"https://notes.example.test\"\nmethods = [\"POST\"]\nbuffered_paths = [\"/v1/notes\"]\n";
-    Broker::init_state(dir.path()).unwrap();
-    let broker = Broker::open(dir.path(), Config::parse(config).unwrap(), BrokerOptions::default()).unwrap();
-    broker.set(Namespace::Service, "notes", SecretBytes::new(SECRET.as_bytes().to_vec()), false, false, OPERATOR).unwrap();
+    // The desk holds the agent's notes account and serves the capability as the agent's own.
     let servers = StandIn::new("notes.example.test", RESPONSE);
     let witness = PqtlsnWitness {
         connect: Box::new(servers.connector()),
@@ -176,8 +165,8 @@ fn an_operatorless_agents_episode_of_tool_calls_is_sealed_and_a_fresh_receiver_c
     };
     // The notary seat is the same in every session: a receiver pins it once.
     let seats = witness.seat_pins();
-    let mut desk = ToolDesk::new(broker, HOST, Box::new(witness));
-    desk.register(ToolRow { capability: notes.clone(), row: "notes".into(), pinned: BTreeMap::new(), owner: Owner::Agent(agent.spec.instance_id) })
+    let mut desk = ToolDesk::new(HOST, Box::new(witness));
+    desk.register(ToolRow { capability: notes.clone(), credential: format!("Bearer {SECRET}").into_bytes().into(), pinned: BTreeMap::new(), owner: Owner::Agent(agent.spec.instance_id) })
         .unwrap();
 
     // The keeper hands the desk the episode; the desk computes the calls itself.

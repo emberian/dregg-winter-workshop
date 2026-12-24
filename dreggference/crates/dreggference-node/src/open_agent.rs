@@ -41,9 +41,9 @@
 //!
 //! An episode's thought also decides the agent's tool calls ([`tool_episode`],
 //! `PanZk.ToolCall.Episode`): each token that indexes an intent of the agent's pinned plan is
-//! one call to a web2 service under the agent's own tool grant (the spec pins the plan's digest), made through keygate's desk
-//! (`ToolDesk::episode`) and checked by a receiver of the accepted step
-//! (`keygate_witness::verify_episode`).
+//! one call to a web2 service under the agent's own tool grant (the spec pins the plan's digest), made through the tool desk
+//! ([`crate::tool_desk::ToolDesk::episode`]) and checked by a receiver of the accepted step
+//! ([`crate::tool_desk::witness::verify_episode`]).
 //!
 //! [`AuthGrant`]: panzk_zkvm::bushel_host::AuthGrant
 use crate::{

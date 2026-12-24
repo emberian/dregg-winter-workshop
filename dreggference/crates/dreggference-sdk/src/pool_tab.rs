@@ -81,10 +81,10 @@ pub fn pool_payword_chain(
 /// The payer's side of one anonymous-pool-funded `DRGTAB01` escrow: its terms, its address and the
 /// `PayWord` chain its ticks run over.
 ///
-/// `terms` is what custody issues: `keygate_broker::anon_tab` asks the broker for the chain's
-/// `pay_root` and checks the open against the owner's tab policy before returning them. From the
-/// terms alone this derives the escrow address the pool's open claim must name, and from a claim
-/// naming it, the `OPEN_ANON_POOL_TAB` instruction.
+/// `terms` is what custody issues: whoever holds the chain's seed names its `pay_root`, after
+/// checking the open against the owner's tab policy. From the terms alone this derives the escrow
+/// address the pool's open claim must name, and from a claim naming it, the `OPEN_ANON_POOL_TAB`
+/// instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolTabSession {
     pub terms: PoolTabTerms,

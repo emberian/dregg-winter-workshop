@@ -75,7 +75,7 @@ pub const LAB_ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/lab/naming/directory", "the lab directory as published: roots, epoch, and each occupied slot's key"),
     ("POST", "/v1/lab/ble/demo", "DRGBLE1 depth-12 ternary Cuckoo BLE: register, encrypt, prove, decrypt, roommate isolation"),
     ("POST", "/v1/lab/grants/step", "Authmesh grants: delegate, narrow, present a chain for a call; refusals name the clause"),
-    ("POST", "/v1/lab/toolcalls/step", "Tool calls under a bench grant: keygate releases the credential into one pqtlsn-witnessed call; refusals name the clause"),
+    ("POST", "/v1/lab/toolcalls/step", "Tool calls under a bench grant: the desk releases the credential into one pqtlsn-witnessed call; refusals name the clause"),
     ("POST", "/v1/lab/lair/step", "PrefixRadixUmem blind frames, Soonvar pipelining + LVar narrowing, reactive triggers, RatchetOptimize trials"),
     ("POST", "/v1/lab/poa/step", "Public Operatorless Agent (CommonsMind) state machine steps"),
     ("POST", "/v1/lab/zolean/prove", "reflective tactic runs on the SemVm prover with negative traps"),

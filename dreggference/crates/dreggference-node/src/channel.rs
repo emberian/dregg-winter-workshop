@@ -1209,7 +1209,7 @@ pub fn pool_pq_key_id(pq_key: &PoolPqKey) -> [u8; 32] {
     sha256(&[pq_key])
 }
 
-/// Domain tag of the conjunctive ML-DSA-44 leg message (matching `keygate-solana-policy`).
+/// Domain tag of the conjunctive ML-DSA-44 leg message.
 pub const ANON_POOL_PQ_LEG_DOMAIN: &[u8] = b"DRGPOOL/ANON-PQ-LEG/v1";
 
 /// Canonical message signed by the per-deposit ML-DSA-44 key (empty FIPS 204 context) for an anonymous-pool open:

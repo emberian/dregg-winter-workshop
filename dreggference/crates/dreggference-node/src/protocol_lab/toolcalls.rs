@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `POST /v1/lab/toolcalls/step`: the agent of the grants bench calls web2 services under the
-//! grant the bench's chain gives it, through keygate's tool desk, witnessed by pqtlsn.
+//! grant the bench's chain gives it, through the tool desk ([`crate::tool_desk`]), witnessed by pqtlsn.
 //!
 //! The capabilities are `PanZk.ToolCall.Shapes` ([`dregg_toolcall::shapes`]): a model API, a git
 //! host's issue comment and issues query, a mail API, and a notes service. A capability is an
@@ -21,7 +21,7 @@
 //!   `[{"name", "value", "view": "shown" | "hidden"}]`. The reply is the call's record (its
 //!   outcome witnessed or refused with the clause of `callClause`), the record's digest and the
 //!   four words the agent's journal publishes, and for a witnessed call the notary's receipt, the
-//!   response, and a fresh receiver's verdict ([`keygate_witness::verify_call`]).
+//!   response, and a fresh receiver's verdict ([`verify_call`]).
 //! - `journal`: every record so far, refusals included, in order.
 //! - `reset`: a new desk (empty meters and journal) and a new run.
 //! - `episode` (`mail`, `scope`, `cap`, `beacon`): an operatorless agent's episode of tool calls,
@@ -37,28 +37,24 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use dregg_authmesh::{HostId, PrincipalGenesis};
 use dregg_toolcall::{CallRecord, Capability, HoleView, Outcome, SlotFill, presentation_action, shapes};
-use keygate_broker::toolcall::{Owner, Presented, ToolAnswer, ToolDesk, ToolRequest, ToolRow};
-use keygate_broker::{Broker, BrokerOptions, Caller};
-use keygate_core::config::Config;
-use keygate_core::secret::SecretBytes;
-use keygate_core::Namespace;
-use keygate_witness::{verify_call, Evidence, Pins, PqtlsnWitness, StandIn};
 use serde_json::{json, Value};
 
 use super::grants::{self, Bench};
 use super::{bad_request, hex, str_field};
+use crate::tool_desk::witness::{verify_call, Evidence, Pins, PqtlsnWitness, StandIn};
+use crate::tool_desk::{Owner, Presented, ToolAnswer, ToolDesk, ToolRequest, ToolRow};
 
 /// The host the stand-in answers for, and what it answers.
 const STAND_IN_HOST: &str = "notes.example.test";
 const STAND_IN_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"id\":\"note-1\",\"saved\":true}";
-/// The service rows of the lab's broker and the capability names they serve.
-const ROWS: [(&str, &str, &str); 5] = [
-    ("model-messages", "anthropic", "https://api.anthropic.com"),
-    ("git-issue-comment", "github", "https://api.github.com"),
-    ("git-issues-query", "github", "https://api.github.com"),
-    ("mail-send", "resend", "https://api.resend.com"),
-    ("notes-append", "notes", "https://notes.example.test"),
+/// The capabilities the lab's desk serves, each with the account whose credential it uses.
+const CAPABILITIES: [(&str, &str); 5] = [
+    ("model-messages", "anthropic"),
+    ("git-issue-comment", "github"),
+    ("git-issues-query", "github"),
+    ("mail-send", "resend"),
+    ("notes-append", "notes"),
 ];
 /// The bench's owner of every account, and its agent.
 const OWNER: u64 = 1;
@@ -70,7 +66,6 @@ struct Lab {
     runs: u64,
     index: u64,
     prev: [u8; 32],
-    _state: tempfile::TempDir,
 }
 
 fn now_unix() -> u64 {
@@ -79,38 +74,21 @@ fn now_unix() -> u64 {
 
 impl Lab {
     fn new(b: &Bench, runs: u64) -> Result<Self, String> {
-        let state = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let mut config = String::from("[broker]\ndeployment = \"development\"\nretention_s = 600\n");
-        let mut seen = Vec::new();
-        for (_, row, origin) in ROWS {
-            if !seen.contains(&row) {
-                seen.push(row);
-                config.push_str(&format!("\n[services.{row}]\norigin = \"{origin}\"\nmethods = [\"POST\"]\nbuffered_paths = [\"/\"]\n"));
-            }
-        }
-        Broker::init_state(state.path()).map_err(|e| e.to_string())?;
-        let cfg = Config::parse(&config).map_err(|e| e.to_string())?;
-        let broker = Broker::open(state.path(), cfg, BrokerOptions::default()).map_err(|e| e.to_string())?;
-        for row in seen {
-            let secret = format!("lab-{row}-credential-held-by-the-broker");
-            broker
-                .set(Namespace::Service, row, SecretBytes::new(secret.into_bytes()), false, false, Caller { uid: None })
-                .map_err(|e| e.to_string())?;
-        }
         let stand_in = StandIn::new(STAND_IN_HOST, STAND_IN_RESPONSE);
         let stand_in_root = stand_in.root.clone();
         let witness = PqtlsnWitness { connect: Box::new(stand_in.connector()), roots: vec![stand_in_root.clone()], now_unix: Box::new(now_unix),
             seat: PqtlsnWitness::seat_from_seed(&dregg_toolcall::keccak(b"dregg.lab.toolcalls.seat.v1", &[])),
         };
-        let mut desk = ToolDesk::new(broker, HOST_ID, Box::new(witness));
+        let mut desk = ToolDesk::new(HOST_ID, Box::new(witness));
         let owner = PrincipalGenesis::of_key(b.member_key(OWNER).ok_or("the bench has no owner")?).pin();
         let shapes = shapes::all();
-        for (name, row, _) in ROWS {
+        for (name, account) in CAPABILITIES {
             let cap = shapes.iter().find(|(n, _)| *n == name).map(|(_, c)| c.clone()).ok_or("a capability is missing")?;
-            desk.register(ToolRow { capability: cap, row: row.into(), pinned: pinned(name), owner: Owner::Principal(owner) }).map_err(|e| e.message)?;
+            let credential = format!("Bearer lab-{account}-credential-held-by-the-desk").into_bytes().into();
+            desk.register(ToolRow { capability: cap, credential, pinned: pinned(name), owner: Owner::Principal(owner) }).map_err(|e| e.to_string())?;
         }
         let run: [u8; 32] = dregg_toolcall::keccak(b"dregg.lab.toolcalls.run.v1", &runs.to_le_bytes());
-        Ok(Lab { desk, stand_in_root, run, runs, index: 0, prev: [0; 32], _state: state })
+        Ok(Lab { desk, stand_in_root, run, runs, index: 0, prev: [0; 32] })
     }
 }
 
@@ -237,8 +215,8 @@ fn call(b: &Bench, lab: &mut Lab, body: &Value) -> Result<Value, String> {
     };
     let answer: ToolAnswer = match lab.desk.call(request, b.era()) {
         Ok(a) => a,
-        Err(refusal) => {
-            return Ok(json!({"outcome": "failed", "error": refusal.message, "journal_len": lab.desk.journal().len()}));
+        Err(why) => {
+            return Ok(json!({"outcome": "failed", "error": why.to_string(), "journal_len": lab.desk.journal().len()}));
         }
     };
     let mut out = json!({"record": record_json(b, &answer.record), "journal_len": lab.desk.journal().len()});

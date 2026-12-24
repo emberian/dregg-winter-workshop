@@ -6,10 +6,10 @@ mod common;
 use std::time::Instant;
 
 use common::*;
-use panzk_zkvm::solana_squared::evidence::tx_digest;
+use panzk_zkvm::solana_squared::evidence::{home, tx_digest};
 use panzk_zkvm::solana_squared::pq_wallet::{Aggregate, DeviceKeys, Proven};
 use panzk_zkvm::solana_squared::{
-    Account, Action, Backend, Deposit, Exec, Key, LegStatement, NATIVE, Refused, Rules, State as Ledger, SvmStatement, net, solana_key,
+    Account, Action, Backend, Deposit, Exec, Key, LegStatement, NATIVE, Refused, Rules, State as Ledger, SvmStatement, net,
 };
 use wallet_authority::recovery::exit_digest;
 use wallet_authority::settle::*;
@@ -426,8 +426,8 @@ impl Backend<()> for Nobody {
 fn a_ledger_checks_turns_as_legs() {
     const COIN: u64 = 7;
     let mut h = Home::new();
-    let key = solana_key(&WALLET);
     let vk = h.charter.digest();
+    let key = home(&vk, None, &h.state.commitment(), 0);
     let deposits = [Deposit::value(1_000_000, key), Deposit { asset: COIN, ..Deposit::value(500_000, key) }];
     let rules = Rules {
         bridged: &|a| a == NATIVE || a == COIN,
@@ -436,15 +436,16 @@ fn a_ledger_checks_turns_as_legs() {
         deposits: &deposits,
         empty: [0; 50],
         place: None,
-        names: &|_| Some(vec![solana_key(&WALLET)]),
+        names: &|_| Some(vec![key]),
         handover_tx: &|_, _, _| [0; 50],
+        home: &home,
     };
     let names = |a: &Asset| (*a == Asset::Spl(USDC)).then_some(COIN);
     let ring = h.ring.clone();
     let be = |proven| AuthorityBackend::new(&Nobody, &ring, &names, proven);
     let genesis = [
         Action::Register(vk),
-        Action::Create { key, vk, floor: None, commitment: h.state.commitment(), admission: None },
+        Action::Create { vk, floor: None, commitment: h.state.commitment(), number: 0, admission: None },
         Action::Deposit,
         Action::Deposit,
     ];

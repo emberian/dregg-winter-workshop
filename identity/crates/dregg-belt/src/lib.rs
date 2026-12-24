@@ -6,7 +6,7 @@
 //! messages under one.
 //!
 //! [`BeltLatchState`] is the record (`no_std` + `alloc`, for the browser vault), and [`FsBeltWal`]
-//! (feature `std`) the file it lives in for the keygate broker. Who may bind which epoch is the
+//! (feature `std`) the file it lives in for a native signer. Who may bind which epoch is the
 //! caller's rule; this crate keeps what was bound.
 //!
 //! [`jorts_keccak`] is a hash signature whose one-time leaves are epochs of this latch, and

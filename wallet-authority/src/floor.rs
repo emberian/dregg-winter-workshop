@@ -2,13 +2,22 @@
 //! The state of a wallet, and the floor under what it holds: of each asset, what left in the last window and every
 //! allowance still live are together within a cap.
 
-use keygate_solana_policy::ceil_bps_floor;
-
 use crate::effect::{Asset, Party, SemanticEffect};
 use crate::policy::{AssetLimit, Charter, Keys, Limits};
 use crate::recovery::Seat;
 use crate::wire::Wire;
 use crate::{Digest, Refusal};
+
+const BPS: u128 = 10_000;
+
+/// `ceil(x * (10_000 - bps) / 10_000)`, the one rounding of the slippage and drawdown floors: what is
+/// left of `x` after a loss of `bps`, rounded against the spender. Exact for every `x`, since the
+/// quotient and the remainder of `x` are scaled apart. `None` for `bps` over 10,000.
+fn ceil_bps_floor(x: u128, bps: u16) -> Option<u128> {
+    let keep = BPS.checked_sub(bps.into())?;
+    let whole = (x / BPS).checked_mul(keep)?;
+    whole.checked_add((x % BPS * keep).div_ceil(BPS))
+}
 
 /// Which gate signed a spend. A cold one is under no cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,5 +312,20 @@ impl State {
         }
         (self.limits, self.high_water) = (limits, 0);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ceil_bps_floor;
+
+    #[test]
+    fn a_floor_rounds_up_and_does_not_overflow() {
+        assert_eq!(ceil_bps_floor(1_000_000, 50), Some(995_000));
+        assert_eq!(ceil_bps_floor(1, 1), Some(1));
+        assert_eq!(ceil_bps_floor(10_001, 1), Some(10_000));
+        assert_eq!(ceil_bps_floor(u128::MAX, 0), Some(u128::MAX));
+        assert_eq!(ceil_bps_floor(u128::MAX, 10_000), Some(0));
+        assert_eq!(ceil_bps_floor(7, 10_001), None);
     }
 }
