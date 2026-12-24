@@ -16,6 +16,7 @@ namespace PanZk.ZkLean.HolographicVault
 open PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.SemBookWP
 open PanZk.ZkLean PanZk.ZkLean.SemVmBook PanZk.ZkLean.SemVmBookSound PanZk.ZkLean.HolographicEnv
+open PanZk.ZkLean.KernelPrelude (k bitsE indexE)
 open PanZk.ZkLean.VaultFloorEnv hiding entries
 open PanZk.ZkLean.VkRefinement (Wire Gate Gates CircuitDesc)
 open PanZk.ZkLean.VaultFloor (FloorSpec Claim Bits bitsOf VaultAdmits)
