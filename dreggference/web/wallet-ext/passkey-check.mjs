@@ -28,7 +28,7 @@ const page_ = `import { installEmbedded } from "./src/embedded.ts"; import { sup
     const { wallet, keeper } = installEmbedded({ wasm: "/wallet.wasm", prover: "/prover.wasm", style, network: () => networks[window.at] });
     window.keeper = keeper;
     window.connect = async silent => { const { accounts } = await wallet.features["standard:connect"].connect({ silent }); return accounts[0]?.address; };
-    window.seen = async () => { const [account] = wallet.accounts, f = wallet.features; return { address: account.address, device: hex(f["solanasquared:signPqLeg"].device(account)), account: hex(await f["solanasquared:oneTime"].key(account)), pays: hex((await f["solanasquared:receive"].address(0n)).address) }; };
+    window.seen = async () => { const [account] = wallet.accounts, f = wallet.features; return { address: account.address, device: hex(f["solanasquared:signPqLeg"].device(account).digest), account: hex(await f["solanasquared:oneTime"].key(account)), pays: hex((await f["solanasquared:receive"].address(0n)).address) }; };
     window.sign = async text => { const [s] = await wallet.features["solana:signMessage"].signMessage({ account: wallet.accounts[0], message: new TextEncoder().encode(text) }); return { key: hex(wallet.accounts[0].publicKey), signature: hex(s.signature) }; };
   });`;
 const bundled = (await build({ stdin: { contents: page_, resolveDir: here, loader: "ts" }, bundle: true, write: false, format: "iife", target: "es2022" })).outputFiles[0].text;
@@ -57,6 +57,7 @@ async function embedded() {
     const open = which => page.evaluate(async w => { await window.keeper.passkey(w); await window.connect(false); return window.seen(); }, which);
 
     const mine = await open("new");
+    for (const [k, v] of Object.entries(mine)) assert(v.length >= 32, k + " is not there");
     const { signature, key: pk } = await page.evaluate(() => window.sign("hello"));
     assert(ed25519.verify(un(signature), new TextEncoder().encode("hello"), un(pk)));
     const [credential, ...none] = await key.held();

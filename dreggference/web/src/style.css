@@ -117,6 +117,7 @@ button.text { min-height: 0; padding: 0; border: 0; background: none; color: var
 .choice button[aria-pressed=true] { border-color: var(--act); background: var(--well); color: var(--ink); }
 .quote { margin: 0; font-variant-numeric: tabular-nums; }
 .go { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.go + .go { margin-top: 8px; }
 .outcome { flex: 1 1 14em; margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 .outcome:empty { display: none; }
 .outcome[data-is=done] { color: var(--good); } .outcome[data-is=failed] { color: var(--bad); }
