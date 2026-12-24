@@ -27,7 +27,10 @@ a private overlay on the newest snapshot, at the tree's own path so that cargo a
 writes your files into it, runs in a cgroup with its own memory cap and time limit, and throws the overlay away.
 Nothing it does reaches the tree or another check. Ending this command ends the check.
 
-  scripts/check.py deploy | stop        install this on hbox and (re)start the follower; stop it by its PID file
+From a checkout of trjitt the same command (by its path here) checks that repository's Lean: `lean <file>`, and
+`run '<command>'` in its tree.
+
+  scripts/check.py deploy | stop [trjitt]        install this on hbox and (re)start the follower; stop it by its PID file
 """
 import contextlib
 import fcntl
@@ -49,8 +52,23 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import integrator as I
 
-W = Path("/home/hbox/lanes/dww-check")
-GENS, VIEWS, CODE, LOGS = W / "gens", W / "views", W / "code", W / "logs"
+BASE = Path("/home/hbox/lanes/dww-check")
+CODE = BASE / "code"
+# The other repositories it serves, each with a Lean tree alone: where from, what one build makes, the default cap in GB.
+OTHERS = {"trjitt": ("https://github.com/emberian/trjitt.git", 20,
+                     "Trjitt libleansvm_jit trjitt trjitt-check-env trjitt-emit-direct-rdna2 trjitt-decompile trjitt-slot-spec trjitt-simd8-image trjitt-analyze")}
+
+
+def serve_repo(name):
+    """This process works for one repository: this one (""), or one of OTHERS, whose trees are under its name."""
+    global REPO, W, GENS, VIEWS, LOGS
+    REPO, W = name, BASE / name if name else BASE
+    # What checks write is on the plain disk: overlays take a file system's one rename lock at each copy, and
+    # twenty of them on the image stood in line for it behind btrfs's own commits.
+    GENS, VIEWS, LOGS = W / "gens", BASE.with_name("dww-check-views") / (name or "workshop"), W / "logs"
+
+
+serve_repo("")
 SLICE, SLICE_GB, FLOOR_GB = "dwwcheck.slice", 80, 25
 CARGO = "nightly-2026-09-17-x86_64-unknown-linux-gnu"     # cargo alone; rustc is the pinned one
 
@@ -61,7 +79,7 @@ CARGO = "nightly-2026-09-17-x86_64-unknown-linux-gnu"     # cargo alone; rustc i
 def tool_env():
     h = "/home/hbox"
     e = {"HOME": h, "USER": "hbox", "LANG": "C.UTF-8", "TERM": "dumb",
-         "PATH": f"{W}/bin:" + ":".join(f"{h}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
+         "PATH": f"{BASE}/bin:" + ":".join(f"{h}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                  ".local/share/solana/install/active_release/bin")) + ":/usr/local/bin:/usr/bin:/bin",
          "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", "MATHLIB_CACHE_DIR": str(W / "cache/mathlib")}
     return e | I.BUILD_ENV | {"CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(I.SBF / "current")
@@ -152,15 +170,17 @@ def anon_gb(v):
 
 def admit(v, req):
     """Start when the box has the memory: what is available, with what the ZFS cache would give back, less what
-    the checks of the last minute have yet to grow to (4 GB each), leaves 14 GB."""
+    the checks of the last minute have yet to grow to (4 GB each), leaves 14 GB. A file or a type check needs only
+    6 GB free now and does not wait behind the others."""
+    quick = req["do"] in ("lean", "cargo")
     said = False
-    with open(W / "admit.lock", "a") as f:
+    with open(W / f"admit-{quick:d}.lock", "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         while True:
             growing = sum(max(0, 4 - anon_gb(x)) for x, r in running() if x != v and time.time() - r.get("began", 0) < 60)
             avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
             arc = int(re.search(r"^size +\d+ +(\d+)", Path("/proc/spl/kstat/zfs/arcstats").read_text(), re.M)[1]) / 2**30
-            if avail + max(0, arc - 16) - growing > 14:
+            if avail + max(0, arc - 16) - (0 if quick else growing) > (6 if quick else 14):
                 break
             if not said:
                 print("check: waiting for memory (a few other checks have it)", flush=True)
@@ -180,7 +200,7 @@ def serve():
     if min(free_gb("/"), free_gb(W)) < FLOOR_GB // (1 if free_gb("/") < FLOOR_GB else 2):
         print(f"check: {free_gb('/')} GB free on / and {free_gb(W)} GB in the image: nothing starts below the floor. Tell ember.")
         return 75
-    VIEWS.mkdir(exist_ok=True)
+    VIEWS.mkdir(parents=True, exist_ok=True)
     v = VIEWS / f"dwwcheck-{time.strftime('%H%M%S')}-{os.getpid()}"
     new = VIEWS / f".{v.name}"
     new.mkdir()
@@ -208,7 +228,7 @@ def serve():
     req |= {"gen": str(gen), "info": info}
     (v / "req.json").write_text(json.dumps(req))
     # Root mounts the overlay in a mount namespace of the scope's own, then becomes this user again.
-    inner = 'set -e; mount -t overlay overlay -o "lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$3"; '
+    inner = 'set -e; mount -t overlay overlay -o "volatile,lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$3"; '
     if req["do"] == "run" and req["kind"] == "rust" and any(GENS.glob("lean-*.json")):
         # A command may build a Lean program and then test it: the Lean tree's builds appear in the Rust one.
         lean, known, keep_lean = newest("lean")
@@ -217,11 +237,13 @@ def serve():
                 (v / f"lake{i}{x}").mkdir()
             at = shlex.quote(str(W / "rust/src" / d / ".lake"))
             inner += (f'install -d -o {os.getuid()} -g {os.getgid()} {at}; mount -t overlay overlay -o '
-                      + shlex.quote(f"lowerdir={lean}/src/{d}/.lake,upperdir={v}/lake{i}u,workdir={v}/lake{i}w") + f' {at}; ')
+                      + shlex.quote(f"volatile,lowerdir={lean}/src/{d}/.lake,upperdir={v}/lake{i}u,workdir={v}/lake{i}w") + f' {at}; ')
     inner += 'shift 3; exec "$@"'
-    argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, 100,
+    # A file or a type check is short and someone waits for it: before the follower (2000 at most), whose work all
+    # checks share, and that before a test or a command.
+    argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, 5000 if req["do"] in ("lean", "cargo") else 200,
                  ["unshare", "-m", "--propagation", "private", "bash", "-c", inner, "_", str(gen), str(v), str(W / req["kind"]),
-                  *as_user(["python3", "-I", str(CODE / "check.py"), "_work", str(v)])])
+                  *as_user(["python3", "-I", str(CODE / "check.py"), "_work", REPO, str(v)])])
     p, hung = subprocess.Popen(argv, stdin=subprocess.DEVNULL, cwd="/", start_new_session=True), []
 
     def hang_up():
@@ -331,7 +353,7 @@ def commands(req, src):
                 if d == d.parent:
                     raise RuntimeError(f"{f} is in no Lake project")
                 d = d.parent
-            out.append((src / d, ["lake", "lean", str(Path(f).relative_to(d))]))
+            out.append((src / d, ["lake", "--log-level=error", "lean", str(Path(f).relative_to(d))]))
         return out
     if req["do"] == "cargo":
         a = req["args"]
@@ -340,11 +362,16 @@ def commands(req, src):
     return [(src, ["cargo", "test", "--locked", *req["crate"], *req["target"], *req["args"], "--", *req["filters"], *req["after"]])]
 
 
+BUILT = []                                                    # cargo compiled something in this attempt
+
+
 def pass_on(pipe, src, cwd, lost):
     """A command's output to the caller, without cargo's progress and its remarks on the workspace's manifests;
     the files it says it cannot read are put in `lost`, relative to the tree."""
     remark = False
     for b in iter(pipe.readline, b""):
+        if re.match(rb"\s+(Compiling|Checking) ", b):
+            BUILT.append(True)
         remark = b.strip() != b"" if remark else re.match(rb"warning: (missing `\[lints\]`|unused workspace dependency|.*\(manifest\) generated)", b)
         if remark or re.match(rb"\s+(Compiling|Checking|Blocking|Fresh|Locking|Adding|Running) ", b):
             continue
@@ -381,6 +408,7 @@ def work(v):
         lost = set()
         for attempt in (1, 2):
             lost.clear()
+            BUILT.clear()
             rc, todo = 0, []
             try:
                 res["laid"] = lay(v, req, src, at)
@@ -407,6 +435,9 @@ def work(v):
             head, behind = tip()
             res |= {"status": "green" if rc == 0 else "timeout" if rc == 124 else "red", "rc": rc if rc > 0 else 128 - rc, "commit": at, "behind": None if req["at"] else behind}
             res["lost"] = sorted(lost)
+            if res["status"] == "green" and req["do"] in ("cargo", "test") and res["laid"] and not BUILT:
+                res["note"] = ("NOTHING WAS COMPILED: none of your files is part of what this checks, so the answer is main's, not yours"
+                               + (" (a #[cfg(test)] module needs `test`, or `cargo <crate> --tests`)" if req["do"] == "cargo" else ""))
             if res["status"] != "red" or lost or attempt == 2 or req["at"] or head == at or req["do"] == "run":
                 break
             print(f"check: red against {at[:9]}; main is at {head[:9]} now, trying there", flush=True)
@@ -454,7 +485,7 @@ def emitted(p):
 # ---------------------------------------------------------------------------------------------
 # hbox: the follower
 # ---------------------------------------------------------------------------------------------
-STATE = {"good": None, "rust": {}, "lean": {}, "stepped": {}, "tests": 0}
+STATE = {"good": None, "rust": {}, "lean": {}, "stepped": {}, "tests": 0, "all_at": 0}
 
 
 LEAVING = []
@@ -471,7 +502,7 @@ def keep_state():
         (W / "state.json.new").replace(W / "state.json")
 
 
-def step(name, cmd, cwd, mem, limit_s, weight=50, env=None, share=None):
+def step(name, cmd, cwd, mem, limit_s, weight=1000, env=None, share=None):
     """A follower's build in the service's slice. (exit code, seconds, its log). With `share`, that is called every
     two minutes meanwhile, to snapshot what is built so far: cargo and Lake take a tree caught in the middle of a
     build as they take one after a crash, and build again what was not finished."""
@@ -522,7 +553,7 @@ def failed(lg):
 
 
 def rust_loop():
-    src, done, turn = W / "rust/src", None, 0
+    src, done = W / "rust/src", None
     while True:
         try:
             c = fetch()
@@ -539,9 +570,9 @@ def rust_loop():
                 snapshot("rust", c, {"red": red, "good": STATE["good"]})
             share()
             log(f"rust {c[:9]}: libraries {s} s, red {red}")
-            # Then one of the two longer builds, in turn, so that the next commit waits for one alone.
-            turn += 1
-            if turn % 2 == 0:
+            # Then the tests' build, which checks start from; every 45 minutes the check of all targets instead, for the verdict.
+            if time.time() - STATE["all_at"] > 2700 and STATE["tests"]:
+                STATE["all_at"] = time.time()
                 rc, s, lg = step("rust-all", "cargo check --locked --workspace --all-targets --keep-going", src, 32, 3600)
                 STATE["rust"] = {"status": "red" if rc else "green", "secs": s, "peak": 0, "log": str(lg), "commit": c, "red": failed(lg)}
             else:
@@ -560,6 +591,32 @@ def rust_loop():
             done = now
         except Exception:
             log("rust: " + traceback.format_exc()[-1500:])
+            time.sleep(30)
+
+
+def one_project_loop(targets):
+    """A repository that is one Lake project: the tip of main built, again and again. A build that has not ended in
+    40 minutes is left where it is (Lake keeps each module it finished) and goes on at the newer tip."""
+    src, done = W / "lean/src", None
+    while True:
+        try:
+            c = fetch()
+            if c == done:
+                time.sleep(10)
+                continue
+            I.checkout(src, c)
+
+            def share():
+                snapshot("lean", c, {"red": ["the whole build"] if STATE["lean"].get(".", {}).get("status") == "red" else [], "projects": ["."]})
+            share()
+            rc, s, lg = step("lean", f"timeout 40m lake build {targets}", src, 32, 3000, weight=100, share=share, env=threads(4))
+            STATE["lean"]["."] = {"status": "green" if rc == 0 else "unfinished" if rc == 124 else "red", "secs": s, "peak": 0, "log": str(lg), "commit": c}
+            share()
+            log(f"lean {c[:9]}: {STATE['lean']['.']['status']} {s} s")
+            keep_state()
+            done = None if rc == 124 else c
+        except Exception:
+            log("lean: " + traceback.format_exc()[-1500:])
             time.sleep(30)
 
 
@@ -588,17 +645,19 @@ def lean_loop():
                     snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src)})
                 time.sleep(10)
                 continue
-            p = min(todo, key=lambda n: STATE["stepped"].get(n, 0))
+            p = min(todo, key=lambda n: (STATE["stepped"].get(n, 0), n not in ("dsig-v2/lean", "panzk/lean")))
             STATE["stepped"][p] = time.time()
             d = LOGS / "lean" / f"{time.strftime('%m%d-%H%M%S')}-{c[:9]}"
             d.mkdir(parents=True)
             shutil.copyfile(src / "scripts/hbox_verdict.sh", d / "driver.sh")
+            def share():
+                snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src)})
             # The project's own step of the whole-tree verdict: every library and program it declares.
             rc, s, lg = step("lean", f"bash {d}/driver.sh --on-hbox {d} lean:{p}", src, 48, 3 * 3600,
-                             env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": "10", "SWARM_BUILD_INNER": "1"})
+                             env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": "10", "SWARM_BUILD_INNER": "1"}, share=share)
             got = I.steps_of(d, c).get(f"lean:{p}") or {"status": "red", "secs": s, "peak": 0, "log": str(lg), "commit": c}
             STATE["lean"][p] = got
-            snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src)})
+            share()
             log(f"lean {c[:9]}: {p} {got['status']} {got['secs']} s, {len(todo) - 1} more to build")
             keep_state()
         except Exception:
@@ -624,8 +683,8 @@ def follow():
         if d.suffix != ".json" and not d.with_name(d.name + ".json").exists():
             subprocess.run(["sudo", "-n", "btrfs", "-q", "subvolume", "delete", str(d)], stdout=subprocess.DEVNULL)
     log("the follower starts")
-    for f in (rust_loop, lean_loop):
-        threading.Thread(target=f, daemon=True).start()
+    for f, a in [(one_project_loop, (OTHERS[REPO][2],))] if REPO else [(rust_loop, ()), (lean_loop, ())]:
+        threading.Thread(target=f, args=a, daemon=True).start()
     while True:
         time.sleep(600)
         for d in (LOGS / "lean").glob("*"):
@@ -634,6 +693,8 @@ def follow():
 
 
 def status():
+    if REPO:
+        print(f"{REPO}:")
     print(f"load {os.getloadavg()[0]:.0f}; free: {free_gb('/')} GB on /, {free_gb(W)} GB in the image")
     for kind in ("rust", "lean"):
         for j in sorted(GENS.glob(f"{kind}-*.json"))[-1:]:
@@ -651,8 +712,13 @@ SSH = ["ssh", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "
 
 
 def ask(argv):
-    root = Path(__file__).resolve().parent.parent
-    here = Path.cwd()
+    root, here, repo = Path(__file__).resolve().parent.parent, Path.cwd(), ""
+    for d in [Path(x).parent for x in argv if x.startswith("/")] + [here]:      # another repository's checkout
+        url = subprocess.run(["git", "-C", str(d), "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
+        name = os.path.basename(url).removesuffix(".git")
+        if name in OTHERS:
+            repo, root = name, Path(subprocess.run(["git", "-C", str(d), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip())
+            break
 
     def rel(p):
         q = Path(os.path.normpath(here / p))
@@ -664,7 +730,11 @@ def ask(argv):
         after, argv = argv[argv.index("--") + 1:], argv[: argv.index("--")]
     req = {"do": argv[0], "files": [], "dirs": [], "gone": [], "patches": [], "at": "", "kind": "rust", "args": [], "after": after, "found": [], "filters": [], "crate": [], "target": [],
            "lane": os.environ.get("SWARM_LANE", ""), "jobs": 6, "mem": 12 if argv[0] in ("test", "run") else 8, "limit": 20 if argv[0] in ("test", "run") else 10,
-           "asked": time.time(), "what": shlex.join(argv)}
+           "asked": time.time(), "what": shlex.join(argv), "repo": repo}
+    if repo:
+        req |= {"kind": "lean", "mem": OTHERS[repo][1], "limit": 30}
+        if req["do"] not in ("lean", "run"):
+            raise SystemExit(f"check: {repo} has a Lean tree here: `lean <file>` or `run '<command>'`")
     lay_, rest, a = [], [], argv[1:]
     while a:
         x = a.pop(0)
@@ -679,6 +749,8 @@ def ask(argv):
             req[x[2:]] = a.pop(0)
         elif x in ("--mem", "--limit", "--jobs"):
             req[x[2:]] = int(a.pop(0))
+        elif x.startswith("-") and req["do"] in ("lean", "run"):
+            raise SystemExit(f"check: no option {x} (a `run` sees the Lean projects' builds as it is; `scripts/check.py --help`)")
         else:
             rest.append(x)
     if not rest or req["do"] not in ("lean", "cargo", "test", "run") or req["limit"] > 60 or req["mem"] > 40:
@@ -741,7 +813,7 @@ def ask(argv):
 
 def send(req, data):
     """One check: its exit code, or the artifacts the tree lacks. stdin stays open: the check ends when this command does."""
-    p = subprocess.Popen([*SSH, f"python3 -I {CODE}/check.py _serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    p = subprocess.Popen([*SSH, f"python3 -I {CODE}/check.py _serve {req['repo']}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     lost = None
     try:
         p.stdin.write(json.dumps(req | {"tar": len(data)}).encode() + b"\n" + data)
@@ -758,18 +830,19 @@ def send(req, data):
         return p.wait() or 130
 
 
-def stop():
-    r = subprocess.run([*SSH, f"p=$(cat {W}/follow.pid 2>/dev/null) && ps -o args= -p $p | grep -q 'check.py _follow' && kill $p && while kill -0 $p 2>/dev/null; do sleep 0.3; done && echo stopped $p; true"], capture_output=True, text=True)
+def stop(repo=""):
+    w = BASE / repo
+    r = subprocess.run([*SSH, f"p=$(cat {w}/follow.pid 2>/dev/null) && ps -o args= -p $p | grep -q 'check.py _follow' && kill $p && while kill -0 $p 2>/dev/null; do sleep 0.3; done && echo stopped $p; true"], capture_output=True, text=True)
     print(r.stdout + r.stderr, end="")
 
 
-def deploy():
-    here = Path(__file__).resolve().parent
-    subprocess.run([*SSH, f"mkdir -p {CODE} {LOGS}/lean {W}/bin {W}/cache {W}/extra {VIEWS} {GENS} {W}/.cargo"], check=True)
+def deploy(repo=""):
+    here, w = Path(__file__).resolve().parent, BASE / repo
+    subprocess.run([*SSH, f"mkdir -p {CODE} {BASE}/bin {BASE}/.cargo {w}/logs/lean {w}/cache {w}/extra {w}/gens"], check=True)
     subprocess.run(["rsync", "-c", str(here / "check.py"), str(here / "integrator.py"), f"hbox:{CODE}/"], check=True)
-    subprocess.run([*SSH, f"python3 -I {CODE}/check.py _setup"], check=True)
-    stop()
-    r = subprocess.run([*SSH, f"cd {W} && {{ nohup setsid python3 -I {CODE}/check.py _follow > {LOGS}/follow.out 2>&1 < /dev/null & echo $! > follow.pid; }}; sleep 2; ps -o pid=,args= -p $(cat follow.pid); cat {LOGS}/follow.out"],
+    subprocess.run([*SSH, f"python3 -I {CODE}/check.py _setup {repo}"], check=True)
+    stop(repo)
+    r = subprocess.run([*SSH, f"cd {w} && {{ nohup setsid python3 -I {CODE}/check.py _follow {repo} > {w}/logs/follow.out 2>&1 < /dev/null & echo $! > follow.pid; }}; sleep 2; ps -o pid=,args= -p $(cat follow.pid); cat {w}/logs/follow.out"],
                        capture_output=True, text=True)
     print(r.stdout + r.stderr, end="")
 
@@ -777,9 +850,11 @@ def deploy():
 def setup():
     """What the trees need beside themselves: a clone, a cargo that can unite features, its configuration."""
     if not (W / "repo.git").exists():
-        url = subprocess.run(["git", "--git-dir", str(I.ROOT / "repo.git"), "remote", "get-url", "origin"], capture_output=True, text=True, check=True).stdout.strip()
+        url = OTHERS[REPO][0] if REPO else subprocess.run(["git", "--git-dir", str(I.ROOT / "repo.git"), "remote", "get-url", "origin"], capture_output=True, text=True, check=True).stdout.strip()
         subprocess.run(["git", "clone", "-q", "--bare", "--single-branch", "--branch", "main", url, str(W / "repo.git")], check=True)
         subprocess.run(["git", "--git-dir", str(W / "repo.git"), "config", "remote.origin.fetch", "+refs/heads/main:refs/heads/main"], check=True)
+    if REPO:
+        return
     tc = Path("/home/hbox/.rustup/toolchains")
     (W / "bin/cargo").write_text(f'#!/bin/sh\n# `cargo +toolchain` is rustup\'s; any other call is the cargo that has -Zfeature-unification.\n'
                                  f'case "$1" in +*) exec /home/hbox/.cargo/bin/cargo "$@" ;; esac\nexec {tc}/{CARGO}/bin/cargo "$@"\n')
@@ -793,13 +868,15 @@ def setup():
 
 
 if __name__ == "__main__":
-    I.GIT = W / "repo.git" if sys.argv[1:2] and sys.argv[1].startswith("_") else I.GIT
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "--help"
+    cmd, more = sys.argv[1] if len(sys.argv) > 1 else "--help", sys.argv[2:]
     if cmd == "status":
-        sys.exit(subprocess.run([*SSH, f"python3 -I {CODE}/check.py _status"]).returncode)
+        sys.exit(max(subprocess.run([*SSH, f"python3 -I {CODE}/check.py _status {r}"]).returncode for r in ("", *OTHERS)))
     f = {"_serve": serve, "_work": work, "_follow": follow, "_status": status, "_setup": setup, "deploy": deploy, "stop": stop}.get(cmd)
     if f:
-        rc = f(*sys.argv[2:])
+        if cmd.startswith("_"):
+            serve_repo(more.pop(0) if more and more[0] in ("", *OTHERS) else "")
+            I.GIT = W / "repo.git"
+        rc = f(*more)
         sys.stdout.flush()
         os._exit(rc or 0)                                     # not waiting for the thread that listens for a hang-up
     if cmd in ("-h", "--help"):

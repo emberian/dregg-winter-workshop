@@ -118,7 +118,7 @@ A red on `main` is fixed forward by whoever can.
   a time limit; the last line names the verdict and the commit it was against, and `--help` has the rest (`--as` for
   your version of a file that also holds another lane's edits, `--patch`, `--at <rev>`, `--mem`). Main may itself be
   red in a crate you need: the answer says so and names the last commit that was not. An artifact you emitted is a
-  path like any other (`--with`); the view has the integrator's last ones.
+  path like any other (`--with`); the view has the integrator's last ones, and asks this checkout for one it lacks.
 * On the Mac: `cargo check --locked -j4 -p <crate> --lib`, and one single-file `lake env lean -M 8000` at
   a time, when this checkout compiles. Nothing heavier.
 * A `cargo test` binary's time includes debug assertions; `--profile measure` leaves them out.
