@@ -4,7 +4,8 @@ import { For, Show, createMemo, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
 import { TOKEN, TOKEN_PLACES, count, decimal, sol, some, token, units } from "../format";
 import type { Session } from "../session";
-import type { Claim, ClaimsToOpen } from "../../wallet-ext/src/ledger";
+import type { ClaimsToOpen } from "../../wallet-ext/src/ledger";
+import type { Claim } from "../../wallet-ext/src/wallet";
 import { type ClaimMarket, type ClaimWatch, type Markets, U64 } from "../../wallet-ext/src/node";
 import { Choice, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
 import { Activity } from "./cash";
@@ -38,12 +39,14 @@ function asks(m: ClaimMarket, w: ClaimWatch): string {
 }
 
 export function ClaimsView(p: { chain: Chain; session: Session; of: Markets; ready: boolean }) {
-  const [at, setAt] = createSignal(p.of.claims[0]?.of.address ?? ""), m = () => p.of.claims.find(c => c.of.address === at()) ?? p.of.claims[0];
-  const [opens, setOpens] = createSignal(false);
-  // Those that are not over first, and then by name.
-  const list = createMemo(() => [...p.of.claims].sort((a, b) => Number(a.outcome !== null) - Number(b.outcome !== null) || a.name.localeCompare(b.name)));
+  const [at, setAt] = createSignal((p.of.claims.find(c => c.outcome === null) ?? p.of.claims[0])?.of.address ?? ""), m = () => p.of.claims.find(c => c.of.address === at()) ?? p.of.claims[0];
+  const [opens, setOpens] = createSignal(false), [past, setPast] = createSignal(false);
+  // Those that are over are behind a button, but for the one that is looked at.
+  const list = createMemo(() => p.of.claims.filter(c => past() || c.outcome === null || c.of.address === m()?.of.address).sort((a, b) => Number(a.outcome !== null) - Number(b.outcome !== null) || a.name.localeCompare(b.name)));
+  const hidden = () => p.of.claims.length - list().length;
   return <>
-    <div class="pick-venue"><Choice name="Claims" of={[...list().map(c => [c.of.address, c.outcome ? `${c.name} (over)` : c.name] as const), ["", "Open your own"] as const]} value={opens() || !m() ? "" : m()!.of.address} set={v => { setOpens(v === ""); if (v) setAt(v); }} /></div>
+    <div class="pick-venue"><Choice name="Claims" of={[...list().map(c => [c.of.address, c.outcome ? `${c.name} (over)` : c.name] as const), ["", "Open your own"] as const]} value={opens() || !m() ? "" : m()!.of.address} set={v => { setOpens(v === ""); if (v) setAt(v); }} />
+      <Show when={past() || hidden()}><p class="fine"><button type="button" class="text" onClick={() => setPast(!past())}>{past() ? "Hide those that are over" : `Show ${some(hidden(), "market")} that ${hidden() === 1 ? "is" : "are"} over`}</button></p></Show></div>
     <Show when={!opens() && m()} fallback={<Open session={p.session} of={p.of} opened={a => { setAt(a); setOpens(false); }} />}>{m => <One chain={p.chain} session={p.session} of={m()} ready={p.ready} slot={BigInt(p.of.slot)} />}</Show>
   </>;
 }
@@ -106,6 +109,9 @@ function Open(p: { session: Session; of: Markets; opened: (address: string) => v
 
 function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolean; slot: bigint }) {
   const m = () => p.of, address = () => m().of.address, over = () => m().outcome !== null;
+  /** Batches until the last one that it looks at. One is made when somebody sends something, and not by the clock. */
+  const left = () => { const last = [m().watch, ...(m().watch.given ? [m().watch.given!.watch] : [])].reduce((a, w) => BigInt(w.until) > a ? BigInt(w.until) : a, 0n) - p.slot; return last > 0n ? last : 0n; };
+  const early = () => m().watch.asks.of === "touches" && !m().watch.given;
   const [mine, { refetch }] = createResource(() => p.session.me() ? [address(), m().notes, m().sets, p.session.me()!.publicKey] as const : undefined, ([a]) => p.session.ledger().claimsIn(a).catch(e => ({ error: (e as Error).message })));
   const legs = createMemo(() => { const l = good(mine.latest) ?? []; return m().of.legs.map((name, leg) => ({ name, leg, notes: l.filter((c: Claim) => c.leg === leg).map((c: Claim) => BigInt(c.amount)) })); });
   const most = (l: readonly bigint[]) => l.reduce((a, b) => b > a ? b : a, 0n), sum = (l: readonly bigint[]) => l.reduce((a, b) => a + b, 0n);
@@ -115,6 +121,8 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
 
   const [sets, setSets] = createSignal("1"), [from, setFrom] = createSignal<"open" | "note">("open");
   const many = () => { const n = units(sets(), 0); return n && n < 1_000_000n ? n : undefined; };
+  /** Whether the public account has less than the sets cost with the fee. */
+  const short = () => { const a = good(p.session.view()?.account), n = many(); return from() === "open" && !!n && !!a && BigInt(a.lamports) < n * BigInt(m().of.q) + 5_000n; };
   const make = doing(async () => {
     const n = many();
     if (!n) throw new Error("Enter a whole number of sets.");
@@ -126,7 +134,7 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
     const n = units(back(), 0);
     if (!n || n > whole()) throw new Error(`You can give back up to ${some(Number(whole()), "set")}.`);
     const said = await p.session.act(l => l.claimBack(address(), n));
-    void refetch(); return said;
+    await refetch(); return said;
   });
 
   return <div class="columns">
@@ -142,6 +150,7 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
           ["Sets made", `${count(BigInt(m().sets))}, for ${sol(BigInt(m().sets) * BigInt(m().of.q))}`],
           ...(m().outcome ? [["It came to", m().outcome!.number === null ? "nothing: its batches were not made in time, and each leg is paid an even part" : came(m(), m().outcome!.number!)] as [string, string]] : []),
         ]} />
+        <Show when={!over()}><p class="standing">{left() === 0n ? "It ends with one of the next batches." : <>It ends after {some(Number(left()), "more batch", "more batches")}{early() ? ", or sooner if the price gets there" : ""}.</>} The network makes a batch when somebody sends something, so while nobody does, this market stands still. Anything you do here, such as making or giving back one set, takes it one batch on.</p></Show>
       </Panel>
       <Panel title="What one of each leg is paid" note={`Every row adds up to ${sol(m().of.q)}, the price of a set. That much is there from the start, so whoever is owed is paid.`}>
         <Show when={!bad(table.latest)} fallback={<p class="empty">{bad(table.latest)}</p>}>
@@ -158,14 +167,15 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
           <Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={from()} set={setFrom} />
           <p class="fine">{from() === "note" ? "Everybody sees that sets were made, and neither who paid nor who has the legs." : "Everybody sees that your account paid for sets, and not who has the legs."} The proof is made on this device.</p>
           <Show when={many()}>{n => <p class="quote">It costs <b>{sol(n() * BigInt(m().of.q))}</b> and a fee of 0.000005 SOL. All legs of a set can be given back for the same at any time.</p>}</Show>
-          <Show when={p.ready || (from() === "note" && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={make} name="Make them" busy="Proving on this device…" /></Show>
+          <Show when={p.ready || (from() === "note" && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={make} name={short() ? "Not enough SOL" : "Make them"} busy="Proving on this device…" disabled={short()} /></Show>
         </div>
       </Panel></Show>
       <Panel title="Your claims" note="Only this wallet can read whose they are, until you redeem one.">
         <Show when={p.session.me()} fallback={<p class="empty">Open a wallet to have claims.</p>}>
           <Show when={!bad(mine.latest)} fallback={<p class="empty">{bad(mine.latest)}</p>}>
             <Show when={legs().some(l => l.notes.length)} fallback={<p class="empty">{mine.loading ? "Looking through the notes…" : "You have none here."}</p>}>
-              <ul class="log"><For each={legs().filter(l => l.notes.length)}>{l => <Leg session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} done={() => void refetch()} />}</For></ul>
+              <ul class="log"><For each={legs().filter(l => l.notes.length)}>{l => <Leg session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} reading={mine.loading} done={() => void refetch()} />}</For></ul>
+              <Show when={!over()}><p class="fine">The ledger ends the market {left() === 0n ? "with one of the next batches" : `after ${some(Number(left()), "more batch", "more batches")}`}. Then you can redeem them here.</p></Show>
               <Show when={whole() > 0n}><div class="form"><Field name={`Give sets back, up to ${count(whole())}`} value={back()} set={setBack} numeric /><Go of={giveBack} name={`Give back for ${sol(m().of.q)} each`} busy="Proving on this device…" quiet /></div></Show>
             </Show>
           </Show>
@@ -177,19 +187,19 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
 }
 
 /** What the wallet has of one leg, and what can be done with it. A payment is of one note. */
-function Leg(p: { session: Session; of: ClaimMarket; leg: number; name: string; has: bigint; most: bigint; done: () => void }) {
+function Leg(p: { session: Session; of: ClaimMarket; leg: number; name: string; has: bigint; most: bigint; reading: boolean; done: () => void }) {
   const each = () => p.of.outcome ? BigInt(p.of.outcome.pays[p.leg] ?? "0") : undefined;
   const [to, setTo] = createSignal(""), [amount, setAmount] = createSignal("1");
   const redeem = doing(async () => { const said = await p.session.act(l => l.claimPaid(p.of.of.address, p.leg, p.most, p.of.outcome!.number)); p.done(); return said; });
   const pay = doing(async () => {
     const n = units(amount(), 0);
     if (!n || n > p.most) throw new Error(`One payment takes up to ${count(p.most)}.`);
-    if (!/^[0-9a-f]+$/i.test(to().trim())) throw new Error("Enter a payment address: whoever is paid finds theirs under Private cash.");
+    if (!/^[0-9a-f]+$/i.test(to().trim())) throw new Error("Enter a payment address: whoever is paid finds theirs under Swap, Receive.");
     const said = await p.session.act(l => l.claimTo(p.of.of.address, p.leg, n, to().trim().toLowerCase())); p.done(); return said;
   });
   return <li><strong>{count(p.has)} of {p.name}</strong>
     <Show when={each() !== undefined}><span>{each() ? `worth ${sol(p.has * each()!)}` : "paid nothing"}</span>
-      <Show when={each()}><Go of={redeem} name={`Redeem ${count(p.most)}`} busy="Proving on this device…" /><p class="fine">Redeeming pays your account, so everybody sees that it held {count(p.most)} of {p.name}.</p></Show></Show>
+      <Show when={each()}><Go of={redeem} name={`Redeem ${count(p.most)}`} busy="Proving on this device…" disabled={p.reading} /><p class="fine">Redeeming pays your account, so everybody sees that it held {count(p.most)} of {p.name}.</p></Show></Show>
     <details><summary>Pay some of it on</summary><div class="form"><Field name="How many" value={amount()} set={setAmount} numeric /><Field name="Payment address" value={to()} set={setTo} area />
       <Go of={pay} name="Pay it on" busy="Proving on this device…" quiet /><p class="fine">The ledger shows neither which leg it was, how many, nor to whom.</p></div></details></li>;
 }

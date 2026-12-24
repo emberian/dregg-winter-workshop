@@ -61,12 +61,14 @@ const Swatch = (p: { of: Palette }) => <svg viewBox="0 0 16 1" preserveAspectRat
 
 function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; room: () => number | undefined; minted: () => void }) {
   const { session } = p, [draft, setDraft] = createSignal<Draft>(), [before, setBefore] = createSignal<readonly Draft[]>([]), [shown, setShown] = createSignal(true), [open, setOpen] = createSignal(false);
-  const [drawn, setDrawn] = createSignal<{ pixels: Uint8Array; traits: number[]; process: string }>(), [small, setSmall] = createSignal<(Uint8Array | undefined)[]>([]), [trouble, setTrouble] = createSignal("");
+  const [drawn, setDrawn] = createSignal<{ of: Draft; pixels: Uint8Array; traits: number[]; process: string }>(), [small, setSmall] = createSignal<(Uint8Array | undefined)[]>([]), [trouble, setTrouble] = createSignal("");
   const [made, setMade] = createSignal<Proved<{ process: string; proofBytes: number }>>();
+  let chosen = 0;
   const secretOf = async (d: Draft): Promise<Secret> => ({ ...d, seed: await seedOf(d.seed) });
-  const change = (to: Partial<Draft>) => setDraft(d => d && { ...d, ...to });
-  const next = async () => { const was = draft(), d = await another(was?.kind ?? fresh(1)[0]! % KINDS.length); batch(() => { if (was) setBefore(b => [...b, was].slice(-30)); setDraft(d); }); };
-  const back = () => batch(() => { const b = before(); setDraft(b.at(-1)); setBefore(b.slice(0, -1)); });
+  const change = (to: Partial<Draft>) => { chosen++; setDraft(d => d && { ...d, ...to }); };
+  /** Drawing another takes a moment. Whoever chooses something meanwhile keeps what they chose and see. */
+  const next = async () => { const was = draft(), from = ++chosen, d = await another(was?.kind ?? fresh(1)[0]! % KINDS.length); if (from === chosen) batch(() => { if (was) setBefore(b => [...b, was].slice(-30)); setDraft(d); }); };
+  const back = () => batch(() => { chosen++; const b = before(); setDraft(b.at(-1)); setBefore(b.slice(0, -1)); });
   let turn = 0;
   createEffect(on(draft, async d => {
     if (!d) return;
@@ -75,7 +77,7 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
     try {
       const s = await secretOf(d), now = await studio.draw(s);
       if (mine !== turn) return;
-      batch(() => { setDrawn(now); setTrouble(""); });
+      batch(() => { setDrawn({ ...now, of: d }); setTrouble(""); });
       // The same seed by each program, for the buttons.
       const each = await Promise.all(KINDS.map((_, kind) => studio.draw({ ...s, kind }).then(x => x.pixels)));
       if (mine === turn) setSmall(each);
@@ -102,7 +104,7 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
       <div class="actions"><button type="button" disabled={busy()} onClick={() => void next()}>Draw another</button><button type="button" disabled={busy() || !before().length} onClick={back}>Back</button></div></div>
     <div class="easel-side"><h1>Studio</h1>
       <p class="lead">Draw a picture from a secret, and mint it with a proof of how it was made. The secret stays in this browser.</p>
-      <Show when={mine()} fallback={<fieldset disabled={busy()}>
+      <Show when={mine()} fallback={<fieldset disabled={busy() || !draft()}>
         <div class="kinds" role="group" aria-label="Process"><For each={KINDS}>{(k, i) => <button type="button" aria-pressed={draft()?.kind === i()} onClick={() => change({ kind: i() })}><Picture of={small()[i()]} what="" />{k}</button>}</For></div>
         <p class="fine">{ABOUT[draft()?.kind ?? 0]![0]}</p>
         <div class="palettes" role="group" aria-label="Palette"><For each={palettes.error ? [] : palettes()}>{(x, i) => <button type="button" aria-pressed={draft()?.palette === i()} aria-label={x.name} title={x.name} onClick={() => change({ palette: i() })}><Swatch of={x} /></button>}</For></div>
@@ -111,7 +113,7 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
           <label><input type="radio" name="sees" checked={shown()} onChange={() => setShown(true)} /><span><strong>Show the picture</strong><small>Everybody sees it. Nobody is shown the seed it came from.</small></span></label>
           <label><input type="radio" name="sees" checked={!shown()} onChange={() => setShown(false)} /><span><strong>Keep the picture private</strong><small>Only its holder sees it. Everybody can check that this program drew it.</small></span></label></div>
         <Show when={!busy()} fallback={<ol class="progress" role="status"><li data-is={made() ? "done" : "now"}>{made() ? `Proved on this device in ${took(made()!.ms)}` : `Proving on this device, ${count(seconds())} s`}</li><li data-is={made() ? "now" : "later"}>Waiting for the network to take it into a batch</li></ol>}>
-          <button type="button" class="primary big" disabled={!drawn() || full()} onClick={() => void mint.start()}>{session.me() ? "Mint it" : "Open a free wallet and mint it"}</button></Show>
+          <button type="button" class="primary big" disabled={!drawn() || drawn()!.of !== draft() || full()} onClick={() => void mint.start()}>{session.me() ? "Mint it" : "Open a free wallet and mint it"}</button></Show>
         <Outcome of={mint} />
         <p class="fine"><Show when={p.room()}>{n => <>{full() ? `All ${count(n())} places on this network are taken, and none can be minted now. ` : `Minting is free. ${count(n() - p.all().length)} of ${count(n())} places are left on this network. `}</>}</Show>
           <Show when={!open()}><button type="button" class="text" onClick={() => setOpen(true)}>Show the seed</button></Show></p>

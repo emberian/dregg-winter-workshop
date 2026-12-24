@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The markets of a network that runs, in the built app in Chromium: test money, an order to the pool, one to an order book, an offer of one's own, and a
 // bundle in the hall that is cleared, checked in the browser and taken out, and two goods sold together. Where the network has whom to seal orders to, the hall's are sealed,
-// and nobody reads them at the node before their batch closes. What the page says is held against what the node says to this script.
-//   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--site URL | --dist DIR] [--shots DIR]
+// and nobody reads them at the node before their batch closes. Then a market of claims: opened, sets made and
+// given back, ended by the ledger, and a leg redeemed. What the page says is held against what the node says to this script.
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--site URL | --dist DIR] [--shots DIR] [--browser webkit|firefox] [--width 390]
 // The network is one of `solana-squared localnet up`, whose light client is at URL. With --site it is the app that is served there, and else the one built in DIR.
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
@@ -11,7 +12,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { preview } from "vite";
 
-const { chromium } = createRequire(import.meta.url)("playwright");
+const playwright = createRequire(import.meta.url)("playwright");
 const root = fileURLToPath(new URL("..", import.meta.url)), arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
 const NODE = arg("--node"), shots = arg("--shots"), dist = arg("--dist") ?? join(root, "dist");
 if (!NODE) throw new Error("Name the network's light client with --node.");
@@ -22,9 +23,9 @@ const ask = async path => { const v = await (await fetch(NODE + path)).json(); i
 const until = async (what, f, within = 300_000) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, 200))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in time"); };
 
 const server = arg("--site") ? undefined : await preview({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", build: { outDir: dist }, preview: { port: 0, strictPort: false } });
-const SITE = arg("--site") ?? "http://127.0.0.1:" + server.httpServer.address().port, browser = await chromium.launch();
+const SITE = arg("--site") ?? "http://127.0.0.1:" + server.httpServer.address().port, browser = await playwright[arg("--browser") ?? "chromium"].launch();
 try {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const context = await browser.newContext({ viewport: { width: Number(arg("--width") ?? 1280), height: 900 } });
   context.setDefaultTimeout(300_000);
   await context.addInitScript(node => { localStorage.setItem("solana2/node", node); }, NODE);
   const page = await context.newPage(), errors = [];
@@ -127,9 +128,43 @@ try {
   await until("the offer's end", async () => (await ask("/markets")).books.every(b => b.house));
   step("an offer rested in a book of the account's own, and was taken out");
 
+  // A market of claims that the visitor opens. Nobody says its number: the ledger ends it when the batch that it looks at is settled.
+  {
+    await page.getByRole("button", { name: "Claims and loans", exact: true }).click();
+    await page.getByRole("button", { name: "Open your own", exact: true }).click();
+    const opens = panel("Open a market"), asked = "Does it fall, " + Date.now().toString(36).slice(-5);
+    await opens.getByLabel("Begins after").fill("10"); await opens.getByLabel("Looks at").fill("1"); await opens.getByLabel(/Its name/).fill(asked);
+    await opens.getByRole("button", { name: "Open it", exact: true }).click();
+    const claim = async () => (await ask("/markets")).claims.find(c => c.name === asked);
+    await until("the market is open", claim);
+    await page.getByRole("button", { name: asked, exact: true }).click();
+    await panel(asked).waitFor();
+    await panel("Make sets").getByLabel("How many sets").fill("12");
+    await said(panel("Make sets"), "Make them", /12 of each leg/);
+    const own = panel("Your claims");
+    await own.getByText("12 of It is not").waitFor(); await own.getByText("12 of It is", { exact: true }).waitFor();
+    await shot("claims");
+    step("a market of its own, twelve sets of it, and only this wallet knows whose they are");
+    // Each set that comes back is a batch, until the one that the market looks at is over.
+    let back = 0;
+    while ((await claim()).outcome === null && back < 11) {
+      const before = BigInt((await claim()).sets);
+      await own.getByRole("button", { name: /^Give back for/ }).click();
+      await until("a set comes back", async () => { const c = await claim(); return BigInt(c.sets) < before || c.outcome !== null; });
+      if (BigInt((await claim()).sets) < before) back++;
+    }
+    const over = await until("the ledger ends the market", async () => { const c = await claim(); return c.outcome && c; });
+    assert.deepEqual([over.outcome.number, over.outcome.pays], ["0", ["100000000", "0"]]);
+    back = 12 - Number(over.sets);
+    await own.getByRole("button", { name: new RegExp(`^Redeem ${12 - back}$`) }).click();
+    await until("the leg is paid", async () => await own.getByText(/of It is not/).count() === 0);
+    await shot("claims-over");
+    step(`${back} sets came back, the ledger ended the market with nobody's word, and the leg was paid`);
+  }
+
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: 900 });
-    for (const m of ["Bundle hall", "Concentrated pool", "Order books"]) {
+    for (const m of ["Bundle hall", "Concentrated pool", "Order books", "Claims and loans"]) {
       await page.getByRole("button", { name: m, exact: true }).click();
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${m} is wider than ${width}`);
       await shot(`${width}-${m.replace(/ /g, "-").toLowerCase()}`);

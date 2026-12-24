@@ -13,10 +13,10 @@ import { type Found, type Look, Names } from "../wallet-ext/src/names";
 import type { Held, Pieces, Proved, Secret } from "../wallet-ext/src/pieces";
 import { type Support, support } from "../wallet-ext/src/passkey";
 import { inWorker } from "../wallet-ext/src/prover";
-import type { SolanaSquaredWallet } from "../wallet-ext/src/provider";
+import { type SolanaSquaredWallet, approved } from "../wallet-ext/src/provider";
 import { browserKey, sealedIn } from "../wallet-ext/src/vault";
-import type { Network, SeenPiece, Store } from "../wallet-ext/src/wallet";
-import { encode, hex, unhex } from "../wallet-ext/src/wire";
+import type { Network, Store } from "../wallet-ext/src/wallet";
+import { hex } from "../wallet-ext/src/wire";
 import { type Chain, HOME, checker, walletBytes } from "./chain";
 import { plainly, said } from "./format";
 import { solanaWallets } from "./solana";
@@ -41,28 +41,6 @@ const KEPT = "This browser has a wallet that did not open. Its key is still here
 
 export type Me = { address: string; publicKey: string };
 
-/** What the wallet signs or proves, by the kind of request (`wallet-wasm/src/intent.rs`). */
-async function approved(wallet: SolanaSquaredWallet, request: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const account = wallet.accounts[0], f = wallet.features;
-  if (!account) throw new Error("The wallet is locked.");
-  const [kind, body] = Object.entries(request)[0] as [string, never];
-  const answer = kind === "shieldedSwap" ? await f["solanasquared:shielded"].swap({ account, ...body as object } as never)
-    : kind === "shieldedRenew" ? await f["solanasquared:shielded"].renew({ account, ...body as object } as never)
-    : kind === "shieldedExit" ? await f["solanasquared:shielded"].exit({ account, ...body as object, to: unhex((body as { to: string }).to) } as never)
-    : kind === "shieldedBasket" ? await f["solanasquared:shielded"].basket({ account, ...body as object } as never)
-    : kind === "collect" ? await f["solanasquared:signSeveral"].sign({ account, request })
-    : kind === "update" ? await f["solanasquared:oneTime"].sign({ account, update: body as Record<string, unknown> })
-    : kind === "name" ? { spend: await f["solanasquared:names"].take({ account, ...taking(body) }) }
-    : kind === "piece" ? { spend: await f["solanasquared:pieces"].give({ account, ...giving(body) }) }
-    : kind === "transaction" ? (await f["solana:signTransaction"].signTransaction({ account, transaction: unhex((body as { transaction: string }).transaction), chain: f["solanasquared:verifyZodaLight"].network()?.rpc.includes("devnet") ? "solana:devnet" : "solana:localnet" }))[0]
-    : (await f["solanasquared:signPqLeg"].signPqLeg({ account, request }))[0];
-  return encode(answer) as Record<string, unknown>;
-}
-
-const taking = (r: { name: string; account: string; replaces: string | null }) => ({ name: r.name, address: r.account, ...(r.replaces === null ? {} : { replaces: r.replaces }) });
-
-const giving = (r: { piece: SeenPiece; to: string; level: string }) => ({ piece: r.piece, to: r.to, level: Number(r.level) });
-
 /** One for the page: it keeps the directory it read, and the book of whoever's wallet is open. */
 const names = new Names(async () => Desk.of(await alone(await compiled(provers.names))));
 
@@ -78,7 +56,7 @@ const pinsOf = ({ bridge, vault, chain, instance, solana, programs, sealers }: N
 /** The ledger as anybody reads it. */
 function reader(core: Core, network: Network): Ledger {
   const nobody = async () => { throw new Error("Connect the wallet first."); };
-  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, oneTimeKey: nobody, receive: nobody, letters: nobody, pieces: nobody, readsLetters: () => false }, names);
+  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, claims: nobody, oneTimeKey: nobody, receive: nobody, letters: nobody, pieces: nobody, readsLetters: () => false }, names);
 }
 
 /** Where this page keeps what a wallet did on a network: the network's vault, and the wallet's address. The seeds of its links are in it. */
@@ -105,6 +83,7 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
     },
     // A site sees no notes until the user says so in the wallet.
     holdings: async of => shows() ? [...await wallet.features["solanasquared:shielded"].notes(of)] : [],
+    claims: async of => { if (!ours && !shows()) throw new Error("Show your notes on the page Swap first. Your claims are among them."); return [...await wallet.features["solanasquared:shielded"].claims(of)]; },
     oneTimeKey: () => key ??= oneTimeKeyOf(wallet).catch(e => { key = undefined; throw e; }),
     letters: letters => wallet.features["solanasquared:names"].letters(letters), readsLetters: () => ours || shows(),
     pieces: async pieces => wallet.features["solanasquared:pieces"].held(pieces),
@@ -207,6 +186,8 @@ export function createSession(chain: Chain) {
     if (typeof from === "object" && mine) { localStorage.setItem(SAVED, mine); setSaved(mine); }
   }
 
+  /** Read once more what is there now. A reading that is under way may have begun before what was just done was noted, and would leave it "under way" until the next batch. */
+  async function again(): Promise<void> { await reading; await refresh(); }
   function refresh(): Promise<void> {
     return reading ??= (async () => {
       if (!ledger || !wallet) return;
@@ -246,7 +227,7 @@ export function createSession(chain: Chain) {
     const now = chain.state()?.batches + "/" + chain.status()?.vault?.seq;
     if (!ledger || now === seen || document.visibilityState !== "visible" || Date.now() - touched > 5 * 60_000) return;
     seen = now;
-    void refresh();
+    void again();
   }
 
   const asset = () => chain.state()?.of?.asset ?? null;
@@ -254,7 +235,7 @@ export function createSession(chain: Chain) {
   async function act(run: (l: Ledger) => Promise<Entry>): Promise<string> {
     // The list says what is under way as soon as it is.
     const l = mine(), going = run(l), early = setTimeout(() => void refresh(), 150);
-    try { return plainly((await going).detail, asset()); } finally { clearTimeout(early); await refresh(); }
+    try { return plainly((await going).detail, asset()); } finally { clearTimeout(early); await again(); }
   }
 
   /** Where a Solana account is. It takes no wallet. */
@@ -345,7 +326,7 @@ export function createSession(chain: Chain) {
     hasExtension: () => extension() !== undefined && !keeper,
     holds,
     backup: () => { if (!keeper) throw new Error("The extension keeps the recovery code."); return keeper.backup(); },
-    async show() { setShowing(true); try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); await refresh(); } catch (e) { setShowing(false); throw e; } },
+    async show() { setShowing(true); try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); await again(); } catch (e) { setShowing(false); throw e; } },
     /** Links and payments to names that nobody has taken, on the other networks of this site: signing out takes the only way to get them back. */
     async openElsewhere(): Promise<{ name: string; count: number; lamports: bigint }[]> {
       const lists = listsOf, here = chain.network()?.vault;

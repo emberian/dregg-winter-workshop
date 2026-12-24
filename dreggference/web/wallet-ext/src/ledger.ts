@@ -9,7 +9,7 @@ import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
-import type { Holding, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
+import type { Claim, Holding, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
 import { address32, base58, hex, unhex } from "./wire.ts";
 import { type WayOut, withPage } from "./wayout.ts";
 
@@ -117,6 +117,8 @@ export interface Party {
   /** Have the user approve a request, and get what it was signed or proved to. */
   approve(request: Record<string, unknown>): Promise<Record<string, unknown>>;
   holdings(of: ShieldedAccount): Promise<Holding[]>;
+  /** The wallet's own claims in a market whose claims add up. */
+  claims(of: Record<string, unknown>): Promise<Claim[]>;
   /** What the wallet's account is under on a network that takes one-time keys. */
   oneTimeKey(): Promise<string>;
   /** A payment address of the wallet. */
@@ -979,7 +981,7 @@ export class Ledger {
   /** What this wallet has in the market at `address`: its notes, each of one leg. */
   async claimsIn(address: string): Promise<Claim[]> {
     const { node } = await this.#pinned();
-    return this.wallet.core.call<Claim[]>({ claimHoldings: { of: await this.#claims(node, address), pins: await this.wallet.pins() } });
+    return this.wallet.claims(await this.#claims(node, address));
   }
   /** An act on a market of claims: `ask` is what the wallet shows and proves, and `make` what the node is sent of its answer. */
   #onClaims(title: string, address: string, ask: (of: Record<string, unknown>, at: { nonce: string; slot: string }) => Promise<Record<string, unknown>>, make: (s: ClaimProofs, me: string) => Record<string, unknown>,
@@ -1268,8 +1270,6 @@ const CLAIMS_WAIT = 2_000n;
 export type ClaimsToOpen = { name: string; reads: "tokens_for_sol" | "lamports_for_token"; legs: string[]; q: bigint;
   shape: { kind: "ranges"; cuts: U64[] } | { kind: "loan"; unit: U64; owed: U64[] };
   watch: { every: bigint; count: number; asks: { of: "last" | "mean" } | { of: "touches"; up: boolean; level: U64 } } };
-/** A note of this wallet in a market of claims, by the leg's place. */
-export type Claim = { leg: number; amount: string; commitment: string };
 /** What the wallet answers to an act on such a market: the records of what it makes, and the proofs in the order that the act has them. */
 type ClaimProofs = { records: unknown[]; nonce: string; signatures: string[]; change: unknown; proofs?: string[] };
 /** A note's record as the node's own actions have it. */

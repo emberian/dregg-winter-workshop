@@ -59,6 +59,7 @@ export type PageRequest =
   | { method: "oneTimeKey" }
   | { method: "receive"; nonce: string }
   | { method: "notes"; of: ShieldedAccount }
+  | { method: "claims"; of: Record<string, unknown> }
   | { method: "letters"; letters: readonly { number: string; envelope: string }[] }
   | { method: "pieces"; pieces: readonly SeenPiece[] }
   | { method: "requestDisclosure"; about: DisclosureRequest }
@@ -71,6 +72,8 @@ export type SeenPiece = { number: string; record: string; envelope: string };
 
 /** A shielded account as everybody sees it (`wallet-wasm/src/spend.rs` `Shielded`): bytes in hex or as `Uint8Array`, numbers as decimal strings or `bigint`. */
 export type ShieldedAccount = Record<string, unknown>;
+/** A note of this wallet in a market of claims, by the leg's place. */
+export type Claim = { leg: number; amount: string; commitment: string };
 /** One of this wallet's notes in it. */
 export type Holding = { commitment: string; leafIndex: string; asset: string; amount: string; spent: boolean };
 
@@ -294,6 +297,10 @@ export class Wallet {
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
         return this.holdings(r.of);
+      case "claims":
+        await this.#allow(origin, "viewNotes");
+        await this.#unlocked(origin);
+        return this.claims(r.of);
       // What is in a link goes to whoever has it, so a site is told of them as it is of notes.
       case "letters":
         await this.#allow(origin, "viewNotes");
@@ -354,7 +361,7 @@ export class Wallet {
     try {
       const shown = await this.ask<string>("intent", { origin, review, network: name, proves, presents }, undefined, proves ? work : undefined);
       if (review.refused !== null && (presents || gated) && !this.own && origin !== OWN) throw new Error(DECLINED);
-      if (review.refused !== null) throw new Error(presents || gated ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
+      if (review.refused !== null) throw new Error(presents || gated || this.own || origin === OWN ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);
       const authorize = () => this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown, random: random() } });
       // Where it goes now. The batch may have moved on while the user read.
@@ -417,6 +424,8 @@ export class Wallet {
   /** The pieces of the studio among `pieces` that this wallet holds. */
   async pieces(pieces: readonly SeenPiece[]): Promise<Mine[]> { return this.core.call({ pieces: { pieces: pieces.map(({ number, record, envelope }) => ({ number, record, envelope })) } }); }
 
+  /** What it has of a market whose claims add up, among the notes that the market has. */
+  async claims(of: Record<string, unknown>): Promise<Claim[]> { return this.core.call({ claimHoldings: { of, pins: await this.pins() } }); }
   async holdings(of: ShieldedAccount): Promise<Holding[]> { return this.core.call({ holdings: { of, pins: await this.pins() } }); }
   async receive(nonce: bigint): Promise<string> { return this.core.call<{ address: string }>({ address: { nonce: String(nonce) } }).address; }
 

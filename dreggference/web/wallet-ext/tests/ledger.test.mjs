@@ -23,7 +23,7 @@ function played(net, list = []) {
     throw new Error("not played: " + JSON.stringify(r).slice(0, 200));
   } };
   const wallet = { core, account: { address: base58, publicKey: ME }, network: async () => network, pins: async () => ({}), lists: () => ({ get: async k => structuredClone(store.get(k)), set: async (k, v) => { store.set(k, structuredClone(v)); } }),
-    approve: async () => ({ signature: "aa" }), holdings: async () => [], oneTimeKey: async () => h(32), readsLetters: () => false, letters: async () => [] };
+    approve: async () => ({ signature: "aa" }), holdings: async () => [], claims: async () => [], oneTimeKey: async () => h(32), readsLetters: () => false, letters: async () => [] };
   globalThis.fetch = async (url, init) => {
     const { pathname, port } = new URL(url), say = ok => new Response(JSON.stringify({ ok }));
     if (port === "1") {

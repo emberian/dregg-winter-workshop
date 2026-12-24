@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Names and the studio, in Chromium, against a site as it is served (`solana-squared front`):
+// Names and the studio, in Chromium or another of Playwright's browsers, against a site as it is served (`solana-squared front`):
 //   ana  opens an account and takes a name.
 //   ben  looks her up by it, saves her, makes a piece only its holder sees, checks its proof, proves one trait of it to a gallery, and gives it to her by her name.
 //   eve  has no wallet. She looks names up, sees no picture, and checks the proof of the piece and the gallery's file.
 // Every request that leaves ben's and eve's pages is kept. No name that was looked up, and no seed is in any of them.
-//   NODE_PATH=~/tools/playwright/node_modules node scripts/studio-check.mjs --site https://HOST [--node https://HOST/play/node] [--shots DIR] [--chrome] [--minutes 10]
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/studio-check.mjs --site https://HOST [--node https://HOST/play/node] [--shots DIR] [--chrome | --browser webkit|firefox] [--width 390] [--minutes 10]
 // `--node` is the network that they look at, where the site has several.
 // `--chrome` is the installed Chrome, which has the machine's GPU.
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 
-const { chromium } = createRequire(import.meta.url)("playwright");
+const playwright = createRequire(import.meta.url)("playwright");
 const arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
 const SITE = arg("--site")?.replace(/\/$/, ""), shots = arg("--shots"), PATIENCE = Number(arg("--minutes") ?? 10) * 60_000;
 if (!SITE) throw new Error("Name the site with --site.");
@@ -19,9 +19,9 @@ if (shots) await mkdir(shots, { recursive: true });
 const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(7) + " s  " + s);
 const until = async (what, f, within = PATIENCE) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, 250))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in " + within / 1000 + " s"); };
 
-const browser = await chromium.launch(process.argv.includes("--chrome") ? { channel: "chrome", args: ["--enable-unsafe-webgpu"] } : {}), errors = [];
+const browser = await playwright[arg("--browser") ?? "chromium"].launch(process.argv.includes("--chrome") ? { channel: "chrome", args: ["--enable-unsafe-webgpu"] } : {}), errors = [];
 async function person(who, at, phone = false) {
-  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 820 } : { width: 1280, height: 900 }, acceptDownloads: true });
+  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 820 } : { width: Number(arg("--width") ?? 1280), height: 900 }, acceptDownloads: true });
   context.setDefaultTimeout(60_000);
   await context.addInitScript(() => { if (navigator.clipboard) navigator.clipboard.writeText = async t => { window.copied = t; }; });
   if (arg("--node")) await context.addInitScript(n => { if (!localStorage.getItem("solana2/node")) localStorage.setItem("solana2/node", n); }, arg("--node"));
@@ -32,7 +32,7 @@ async function person(who, at, phone = false) {
   page.on("pageerror", e => errors.push(who + ": " + e));
   // A site with several networks opens on its first. The names and the studio may be on another.
   const list = await fetch(SITE + "/networks").then(r => r.json(), () => undefined), has = list?.ok?.find(n => n.network.studio);
-  if (has) { await page.goto(SITE + "/"); await page.evaluate(u => localStorage.setItem("solana2/node", u), SITE + has.at); await page.goto("about:blank"); }
+  if (has) { await page.goto(SITE + "/"); await page.evaluate(u => localStorage.setItem("solana2/node", u), SITE + has.at); await page.goto(SITE + "/solana2.svg"); }
   const press = (name, in_ = page) => in_.getByRole("button", { name, exact: true }).first().click();
   const go = path => page.goto(SITE + "/#/" + path);
   const shot = async name => { if (shots) await page.screenshot({ path: `${shots}/${who}-${name}.png`, fullPage: true }); };
