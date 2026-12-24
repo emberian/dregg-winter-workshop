@@ -2,10 +2,10 @@
 // Markets whose claims add up: a loan nobody can be liquidated of, a price in tranches, ranges, and a forecast.
 import { For, Show, createMemo, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
-import { TOKEN, count, sol, some, token, units } from "../format";
+import { TOKEN, TOKEN_PLACES, count, decimal, sol, some, token, units } from "../format";
 import type { Session } from "../session";
-import type { Claim } from "../../wallet-ext/src/ledger";
-import type { ClaimMarket, ClaimWatch, Markets } from "../../wallet-ext/src/node";
+import type { Claim, ClaimsToOpen } from "../../wallet-ext/src/ledger";
+import { type ClaimMarket, type ClaimWatch, type Markets, U64 } from "../../wallet-ext/src/node";
 import { Choice, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
 import { Activity } from "./cash";
 
@@ -39,10 +39,69 @@ function asks(m: ClaimMarket, w: ClaimWatch): string {
 
 export function ClaimsView(p: { chain: Chain; session: Session; of: Markets; ready: boolean }) {
   const [at, setAt] = createSignal(p.of.claims[0]?.of.address ?? ""), m = () => p.of.claims.find(c => c.of.address === at()) ?? p.of.claims[0];
-  return <Show when={m()} fallback={<p class="empty">This network has no markets of claims.</p>}>{m => <>
-    <div class="pick-venue"><Choice name="Claims" of={p.of.claims.map(c => [c.of.address, c.name] as const)} value={m().of.address} set={setAt} /></div>
-    <One chain={p.chain} session={p.session} of={m()} ready={p.ready} slot={BigInt(p.of.slot)} />
-  </>}</Show>;
+  const [opens, setOpens] = createSignal(false);
+  // Those that are not over first, and then by name.
+  const list = createMemo(() => [...p.of.claims].sort((a, b) => Number(a.outcome !== null) - Number(b.outcome !== null) || a.name.localeCompare(b.name)));
+  return <>
+    <div class="pick-venue"><Choice name="Claims" of={[...list().map(c => [c.of.address, c.outcome ? `${c.name} (over)` : c.name] as const), ["", "Open your own"] as const]} value={opens() || !m() ? "" : m()!.of.address} set={v => { setOpens(v === ""); if (v) setAt(v); }} /></div>
+    <Show when={!opens() && m()} fallback={<Open session={p.session} of={p.of} opened={a => { setAt(a); setOpens(false); }} />}>{m => <One chain={p.chain} session={p.session} of={m()} ready={p.ready} slot={BigInt(p.of.slot)} />}</Show>
+  </>;
+}
+
+/** A market of one's own on the pool's price. */
+function Open(p: { session: Session; of: Markets; opened: (address: string) => void }) {
+  type Kind = "touch" | "ranges" | "loan";
+  const now = () => { const r = BigInt(p.of.clmm.sqrtPrice); return r ? (1_000_000_000n << 128n) / (r * r) : 0n; };
+  const near = (percent: bigint) => decimal(now() * percent / 100n / 10_000n, TOKEN_PLACES - 4).replaceAll(",", "");
+  const [kind, setKind] = createSignal<Kind>("touch"), [name, setName] = createSignal(""), [level, setLevel] = createSignal(near(95n)), [cuts, setCuts] = createSignal([90n, 100n, 110n].map(near).join(", "));
+  const [owed, setOwed] = createSignal([6n, 8n].map(near).join(", ")), [price, setPrice] = createSignal("0.1"), [ahead, setAhead] = createSignal("10"), [times, setTimes] = createSignal("10"), [every, setEvery] = createSignal("1");
+  const whole = (text: string, what: string, least: bigint, most: bigint) => { const n = units(text, 0); if (n === undefined || n < least || n > most) throw new Error(`${what}: a whole number from ${least} to ${most}.`); return n; };
+  /** Amounts of the token, each over the one before. */
+  const rising = (text: string, what: string) => {
+    const l = text.split(",").map(x => units(x.trim(), TOKEN_PLACES));
+    if (!l.length || l.length > 8 || l.some((n, i) => !n || i > 0 && n <= l[i - 1]!)) throw new Error(`${what}: up to eight amounts with commas between, each over the one before.`);
+    return l as bigint[];
+  };
+  const made = (): ClaimsToOpen => {
+    const q = units(price(), 9), watch = { every: whole(every(), "Slots between", 1n, 1_000n), count: Number(whole(times(), "How many batches", 1n, 64n)) };
+    if (!q || q > 100_000_000_000n) throw new Error("A set costs more than nothing, and 100 SOL at most.");
+    const of = (title: string, legs: string[], shape: ClaimsToOpen["shape"], asks: ClaimsToOpen["watch"]["asks"]): ClaimsToOpen => {
+      const named = name().trim() || title;
+      if (new TextEncoder().encode(named).length > 48) throw new Error("The name is too long: 48 letters at most.");
+      return { name: named, reads: "tokens_for_sol", legs, q, shape, watch: { ...watch, asks } };
+    };
+    if (kind() === "touch") {
+      const at = units(level(), TOKEN_PLACES);
+      if (!at || at === now()) throw new Error("Enter a price that is not the one now.");
+      return of(`Whether SOL is ever at ${token(at)}`, ["It is not", "It is"], { kind: "ranges", cuts: [new U64(1n)] }, { of: "touches", up: at > now(), level: new U64(at) });
+    }
+    if (kind() === "ranges") {
+      const l = rising(cuts(), "The prices"), t = l.map(x => decimal(x, TOKEN_PLACES));
+      return of("Where the price is", [`Under ${t[0]}`, ...t.slice(1).map((x, i) => `${t[i]} to ${x}`), `${t.at(-1)} and over`], { kind: "ranges", cuts: l.map(x => new U64(x)) }, { of: "mean" });
+    }
+    const l = rising(owed(), "What is owed");
+    return of("A loan on SOL", [...l.map((_, i) => l.length === 1 ? "Lender" : `Lender ${i + 1}`), "Borrower"], { kind: "loan", unit: new U64(1_000_000_000n), owed: l.map(x => new U64(x)) }, { of: "mean" });
+  };
+  const open = doing(async () => {
+    const of = made(), start = whole(ahead(), "Begins after", 3n, 10_000n);
+    let at = "";
+    const said = await p.session.act(l => l.openClaims(of, start, a => { at = a; }));
+    if (at) p.opened(at);
+    return said;
+  });
+  return <div class="columns"><div class="wide"><Panel title="Open a market" note="It is on the price of the concentrated pool, which every node reads in the ledger's own state. Nobody can say another number, and you neither: once it is open it is everybody's. It costs nothing to open.">
+    <div class="form">
+      <Choice name="What it asks" of={[["touch", "Whether a price is reached"], ["ranges", "Where the price is"], ["loan", "A loan on SOL"]]} value={kind()} set={setKind} />
+      <Show when={kind() === "touch"}><Field name={`The price of one SOL. It is ${token(now())} now`} unit={TOKEN} value={level()} set={setLevel} numeric /></Show>
+      <Show when={kind() === "ranges"}><Field name={`Prices of one SOL between the ranges. It is ${token(now())} now`} unit={TOKEN} value={cuts()} set={setCuts} /></Show>
+      <Show when={kind() === "loan"}><Field name="What the lenders of a set are owed: the first, the first two, and so on" unit={TOKEN} value={owed()} set={setOwed} help={`A set is the collateral. ${price() || "0"} SOL is ${token(now() * (units(price(), 9) ?? 0n) / 1_000_000_000n)} now. What is over goes to the borrower.`} /></Show>
+      <Field name="A set costs" unit="SOL" value={price()} set={setPrice} numeric />
+      <div class="pair"><Field name="Begins after" unit="batches" value={ahead()} set={setAhead} numeric /><Field name="Looks at" unit="batches" value={times()} set={setTimes} numeric /></div>
+      <Field name="Slots from one look to the next" value={every()} set={setEvery} numeric help={kind() === "touch" ? "It ends at the first look that finds the price there." : "Its number is the mean of all of them, so whoever moves the pool for one batch moves it by a part."} />
+      <Field name="Its name, if you want another" value={name()} set={setName} />
+      <Show when={p.session.me()} fallback={<p class="empty">Open a wallet first.</p>}><Go of={open} name="Open it" busy="Waiting for its batch…" /></Show>
+    </div></Panel></div>
+    <div class="stack"><Activity session={p.session} /></div></div>;
 }
 
 function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolean; slot: bigint }) {

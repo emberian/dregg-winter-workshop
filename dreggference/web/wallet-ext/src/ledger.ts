@@ -929,6 +929,20 @@ export class Ledger {
       return { seq, detail: detail(told) };
     });
   }
+  /** Open a market of claims on the pool's price. Its first slot is `ahead` of the next batch, and `at` is told its address. Nobody signs for it, and it costs nothing. */
+  openClaims(of: ClaimsToOpen, ahead: bigint, at: (address: string) => void): Promise<Entry> {
+    return this.#do("Market opened", async () => {
+      const { node, n } = await this.#pinned(), before = await node.state();
+      const { address_hex } = await this.#venue<{ address_hex: string }>(node, async () => {
+        const from = BigInt((await node.next()).slot) + ahead, { every, count, asks } = of.watch;
+        const watch = { from: new U64(from), every: new U64(every), count, ...asks };
+        return { act: "claims", of: { do: "open", of: { ...of, q: new U64(of.q), watch, deadline: new U64(from + every * BigInt(count) + CLAIMS_WAIT) } } };
+      });
+      const { seq } = await this.#at(node, n, before.slot);
+      at(address_hex);
+      return { seq, detail: `"${of.name}" is open to everybody.` };
+    });
+  }
   /** Pay for sets of claims and have a note of each leg, or let the payment address in its place of `to` have it. `note`: a shielded note pays. */
   async claimSets(address: string, sets: bigint, to: (string | null)[], note = false): Promise<Entry> {
     if (!note) await this.#mine();
@@ -1182,6 +1196,12 @@ export class Ledger {
   }
 }
 
+/** Slots after its last one in which a market can still be settled, before each leg is paid an even part. */
+const CLAIMS_WAIT = 2_000n;
+/** A market of claims that somebody opens (`ClaimsConfig` of the node). */
+export type ClaimsToOpen = { name: string; reads: "tokens_for_sol" | "lamports_for_token"; legs: string[]; q: bigint;
+  shape: { kind: "ranges"; cuts: U64[] } | { kind: "loan"; unit: U64; owed: U64[] };
+  watch: { every: bigint; count: number; asks: { of: "last" | "mean" } | { of: "touches"; up: boolean; level: U64 } } };
 /** A note of this wallet in a market of claims, by the leg's place. */
 export type Claim = { leg: number; amount: string; commitment: string };
 /** What the wallet answers to an act on such a market: the records of what it makes, and the proofs in the order that the act has them. */
