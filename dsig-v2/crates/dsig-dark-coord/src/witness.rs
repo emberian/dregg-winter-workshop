@@ -1,4 +1,4 @@
-//! Base-witness filling for the pinned Lean circuits (`tape_loader::PinnedWitness`).
+//! Base-witness filling for the pinned Lean circuits (`tape_loader::PinnedBatch`).
 //!
 //! The circuits' rows come only from the pinned bytes; this module computes the values of their
 //! base wires, as words of a [`Circuit`] (cleartext or 3-party shares), in the order the Lean

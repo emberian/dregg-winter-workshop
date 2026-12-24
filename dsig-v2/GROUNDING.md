@@ -37,7 +37,7 @@ crates written since use them for other things (on 24 December 2026 it had 891 h
 Vulkan prover). Until it is repaired it shows nothing about this rule. The tables it exempts, each with its reason
 inline:
 - `IR_HOME` (3 files: `dsig-piop/src/ir.rs`, `ir/loader.rs`, `ir/loader/tests.rs`): IR types and pinned canonical dCBOR loaders.
-- `TAPE_HOME` (2 files, 23 items: `dsig-dark-coord/src/proof.rs` and `tape_loader.rs`): pinned Lean-emitted R1CS tape loader and collaborative prover glue.
+- `TAPE_HOME` (2 files, 21 items: `dsig-dark-coord/src/proof.rs` and `tape_loader.rs`): pinned Lean-emitted R1CS tape loader and collaborative prover glue.
 - `SCOPED_HOMES` (5 entries across 3 files, 73 items: `dsig-hypergraph/src/{open_hypergraph.rs, pancake_catena_weld.rs}` and `tests/open_hypergraph.rs`) and `SCOPED_COLLISIONS` (2 entries: `RegionBuilder::finish`, `Builder::finish`): open-hypergraph / region-descriptor compiler scaffolding.
 - `AUTHORING_ALLOWLIST` (18 files, 43 items): explicit witness/statement/fixture helpers listed with per-item justifications.
 - `RECOMPILE_CHECK_ALLOWLIST` (1 file, 1 item: `dsig-certs/src/linear.rs::compile_descriptor`): deterministically recompiles a Lean manifest to check byte equality against the pinned `.dsig.cbor`.
