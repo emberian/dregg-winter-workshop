@@ -1007,14 +1007,19 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         return Err("two networks at one place".into());
     }
     let ports = also.iter().flat_map(|a| std::iter::once(&a.node).chain(&a.faucet).chain(&a.solana).chain(&a.explorer).chain(&a.sequencer)).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
+    let confines = crate::confine::confines();
     // It stays up for as long as this runs.
     let (_running, stop) = watch::channel(false);
     for_strangers(&c.bind_addr, cfg!(debug_assertions))?;
     let first = Arc::new(site(&c.web_root)?);
     let apps = also.iter().map(|a| Ok((a.at.clone(), match &a.web_root { Some(root) => Arc::new(site(root)?), None => first.clone() }))).collect::<Result<Vec<_>, String>>()?;
     let listener = std::net::TcpListener::bind(&c.bind_addr).and_then(|l| l.set_nonblocking(true).map(|()| l)).map_err(|e| format!("{}: {e}", c.bind_addr))?;
-    crate::confine::may_listen(listener.local_addr().map_err(|e| e.to_string())?.ip(), &c.behind, cfg!(target_os = "linux"))?;
-    crate::confine::confine(&ports)?;
+    crate::confine::may_listen(listener.local_addr().map_err(|e| e.to_string())?.ip(), &c.behind, confines)?;
+    if confines {
+        crate::confine::confine(&ports)?;
+    } else {
+        eprintln!("not confined, for this system has no Landlock 4 (Linux 6.7): it serves this machine alone");
+    }
     eprintln!("serving {} files and {} at http://{}", apps.iter().map(|(_, a)| a.len()).sum::<usize>(), also.iter().map(|a| a.node.as_str()).collect::<Vec<_>>().join(" and "), c.bind_addr);
     let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().build().map_err(|e| e.to_string())?;
     let sockets: usize = also.iter().map(|a| 2 * a.limits.all_sockets).sum();

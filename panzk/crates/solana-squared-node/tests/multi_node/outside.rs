@@ -145,6 +145,10 @@ fn a_stranger_proves_and_stakes_by_the_front_alone() {
 
     let me = Keypair::new();
     std::fs::write(file("staker.json"), serde_json::to_string(&me.to_bytes().to_vec()).unwrap()).unwrap();
+    let (ok, said) = run(&["stake", "--manifest", &url, "--staker-key", &file("staker.json")]);
+    assert!(!ok && said.contains("has no SOL"), "{said}");
+    let (ok, said) = run(&["stake", "--manifest", &format!("{url}/nowhere"), "--staker-key", &file("staker.json")]);
+    assert!(!ok && said.contains("shows no manifest"), "{said}");
     n.l1.rpc.call("requestAirdrop", json!([me.pubkey().to_string(), 1_000_000_000])).unwrap();
     // The operator fills the faucet, which pays the fee of what it gives.
     let faucet = Pubkey::new_from_array(hex::decode(&n.m().faucet_pubkey_hex).unwrap().try_into().unwrap());
@@ -153,6 +157,7 @@ fn a_stranger_proves_and_stakes_by_the_front_alone() {
     let stake = |more: &[&str]| run(&[&["stake", "--manifest", &url, "--staker-key", &file("staker.json")], more].concat());
     let (ok, said) = stake(&[]);
     assert!(ok && said.contains(&format!("has {bond} at stake")), "{said}");
+    assert!(said.find("days at 0.4 s a slot") < said.find("at stake") && said.contains("days at"), "whoever stakes is told first how long it takes to leave: {said}");
     assert_eq!((n.see().staked, n.see().bonded), (vault.staked + bond, vault.bonded), "it is in the table, and no part of the operator's");
     let again = ask("POST", &format!("{url}/faucet/stake"), Some(&json!({ "to": hex::encode(me.pubkey().to_bytes()) }))).unwrap_err();
     assert!(again.contains("has given this address its bond"), "{again}");

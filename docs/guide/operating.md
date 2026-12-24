@@ -131,7 +131,7 @@ The vault takes no batch that leaves an entry behind for longer than its window 
 
 ## Face strangers
 
-One process faces the outside: `solana-squared front`. It serves the built web app at `/` and, under `/node`, what a browser needs of the light client. It has no key. When it begins to listen it has given up all files and all TCP ports but its own few, by Landlock, and it does not start on a kernel without version 4 of that. On another system than Linux it serves only the machine it runs on: an address of 127.0.0.1 and no proxy. Nor does a test build (one with debug assertions) start at any address but this machine's own: what others use is built with `--release`.
+One process faces the outside: `solana-squared front`. It serves the built web app at `/` and, under `/node`, what a browser needs of the light client. It has no key. When it begins to listen it has given up all files and all TCP ports but its own few, by Landlock, which needs version 4 of that, in Linux 6.7 and later. On an older kernel, that of WSL among them, and on another system it serves only the machine it runs on: an address of 127.0.0.1 and no proxy. Nor does a test build (one with debug assertions) start at any address but this machine's own: what others use is built with `--release`.
 
 ```sh
 (cd dreggference/web && npm ci && npm run build:wasm && VITE_SOLANA2_NODE=node npm run build)

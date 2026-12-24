@@ -253,6 +253,31 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
 
 // --- 2. A committee that shrinks ---
 
+/// `localnet up --on-cluster` on a network of which some nodes have ended starts those, and the others run on as they are. On one whose vault nobody has opened it starts nothing.
+#[test]
+fn what_has_ended_starts_again_beside_what_runs() {
+    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    let alice = user(60);
+    n.open_account(&alice);
+    n.still();
+    let nodes: Vec<String> = n.of.processes.iter().map(|p| p.name.clone()).filter(|p| p != "l1-server").collect();
+    let pids = || nodes.iter().map(|p| (p.clone(), n.of.pid(p))).collect::<std::collections::BTreeMap<_, _>>();
+    let (before, ended) = (pids(), ["sequencer", "committee-1", "light-client"]);
+    ended.iter().for_each(|p| n.of.kill(p).unwrap());
+    let on_cluster = |dir: &Path| localnet_up(&LocalnetOptions { on_cluster: true, binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()), ..LocalnetOptions::new(dir) });
+    on_cluster(&n.of.dir).unwrap();
+    for (name, pid) in pids() {
+        assert_eq!(pid != before[&name], ended.contains(&name.as_str()), "{name}: {:?}, then {pid:?}", before[&name]);
+    }
+    n.deposit(&addr(&alice), 1_000_000);
+    assert_eq!(n.shown(&key_of(&addr(&alice))).lamports, 1_000_000);
+
+    let other = tempfile::tempdir().unwrap();
+    generate_cluster_configs(&KeygenOptions { base_port: free_ports(), l1_rpc_url: Some(n.m().l1_rpc_url.clone()), ..KeygenOptions::new(other.path()) }).unwrap();
+    let why = on_cluster(other.path()).err().expect("nobody opened its vault");
+    assert!(why.contains("there is no vault") && !other.path().join("pids").exists(), "{why}");
+}
+
 /// Four members of whom three sign. Without one the network goes on; without two it stops, and goes on when one is back. Then two are gone for good, with the
 /// provers and with the sequencer, whose last batch is certified and never reached L1. The vault ends in the state before that batch, and everything goes
 /// home by the operator's program and one light client, which was restarted when nobody was left to tell it anything.

@@ -3,7 +3,21 @@
 //! connection but those to some ports. The keys of a network's nodes are files of the same user on the same machine, and those nodes take each other's word on
 //! ports beside it. A process in such a domain cannot trace one outside of it either.
 
-/// From here on this thread and those it starts open no file, and connect to `ports` alone. Call it before there are others.
+/// Whether this system can confine a process: Linux with version 4 of Landlock, which 6.7 has.
+#[cfg(target_os = "linux")]
+pub fn confines() -> bool {
+    const VERSION: libc::c_ulong = 1;
+    // SAFETY: with no attributes, of no size, the call only says which version there is.
+    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u64>(), 0usize, VERSION) >= 4 }
+}
+
+/// Only Linux has a way for it that needs no rights.
+#[cfg(not(target_os = "linux"))]
+pub fn confines() -> bool {
+    false
+}
+
+/// From here on this thread and those it starts open no file, and connect to `ports` alone. Call it before there are others, and where [`confines`].
 #[cfg(target_os = "linux")]
 pub fn confine(ports: &[u16]) -> Result<(), String> {
     /// `linux/landlock.h`: `struct landlock_ruleset_attr` as version 4 has it, and `struct landlock_net_port_attr`.
@@ -17,19 +31,12 @@ pub fn confine(ports: &[u16]) -> Result<(), String> {
         allowed: u64,
         port: u64,
     }
-    const VERSION: libc::c_ulong = 1;
     const NET_PORT: libc::c_int = 2;
     const CONNECT: u64 = 1 << 1;
     /// Every access to a file that version 4 knows: to run, write, read, list, remove, make, link and cut one.
     const FILES: u64 = (1 << 15) - 1;
 
     let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
-    let none = std::ptr::null::<Ruleset>();
-    // SAFETY: with no attributes, of no size, the call only says which version there is.
-    let version = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, none, 0usize, VERSION) };
-    if version < 4 {
-        return Err("this kernel cannot confine a process (Landlock 4, Linux 6.7)".into());
-    }
     let all = Ruleset { files: FILES, net: CONNECT };
     // SAFETY: the attributes are the kernel's struct and outlive the call.
     let rules = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &raw const all, size_of::<Ruleset>(), 0 as libc::c_ulong) };
@@ -54,11 +61,9 @@ pub fn confine(ports: &[u16]) -> Result<(), String> {
     Ok(())
 }
 
-/// Only Linux has a way for it that needs no rights.
 #[cfg(not(target_os = "linux"))]
 pub fn confine(_: &[u16]) -> Result<(), String> {
-    eprintln!("not confined, for this system is not Linux: it serves this machine alone");
-    Ok(())
+    Err("this system cannot confine a process".into())
 }
 
 /// Whether a process that listens at `at`, behind the proxies `behind`, may do so on a system that can confine none: it is reached from this machine alone.
