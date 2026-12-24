@@ -90,7 +90,7 @@ const IR_HOME: &[&str] = &[
 
 /// The dark-coord R1CS tape (`Lin`, `QuadRow`, `MulStep`, `Tape`): the items that define it and
 /// prove over it, and the items of the pinned loader, its only constructor (rows only from the
-/// Lean-emitted bytes, instantiated as `R1csSubst.instTape` and placed as `R1csPlace.place` do),
+/// Lean-emitted bytes, placed as `R1csPlace.place` does),
 /// as (file, items, reason). An item is a free function or a type by name, or `Type::method` for
 /// a method of an `impl` or `trait` block ([`tape_items`]). The authoring rules are waived only
 /// inside those items; the rest of each file is scanned, so a new function there that builds,
@@ -117,8 +117,6 @@ const TAPE_HOME: &[(&str, &[&str], &str)] = &[
     (
         "dsig-dark-coord/src/tape_loader.rs",
         &[
-            "LoadedCircuit::instantiate",
-            "Pinned::build_tape",
             "PinnedFba::build_tape",
             "ProvedClearingRelation::build_tape",
             "batch_tape",
@@ -2747,8 +2745,8 @@ fn planted_tape_home_violations_fire() {
     let base = real.lines().count();
     // A second item under an allowlisted name is two items of that name, which the allowlist
     // check refuses (a tape-home item must be unique).
-    let twin = format!("{real}\ntrait Twin {{ fn build_tape(&self, t: &mut Tape); }}\nimpl<W: PinnedWitness> Twin for Pinned<'_, W> {{\n    fn build_tape(&self, t: &mut Tape) {{\n        t.rows.clear();\n    }}\n}}\n");
-    let named = tape_items(&tokens(&lex(&twin))).into_iter().filter(|(n, _, _)| n == "Pinned::build_tape").count();
+    let twin = format!("{real}\ntrait Twin {{ fn build_tape(&self, t: &mut Tape); }}\nimpl<W: PinnedBatch> Twin for PinnedFba<'_, W> {{\n    fn build_tape(&self, t: &mut Tape) {{\n        t.rows.clear();\n    }}\n}}\n");
+    let named = tape_items(&tokens(&lex(&twin))).into_iter().filter(|(n, _, _)| n == "PinnedFba::build_tape").count();
     assert_eq!(named, 2, "a colliding build_tape must show as a second item");
     for (src, rule) in cases {
         let planted = format!("{real}\n{src}\n");
