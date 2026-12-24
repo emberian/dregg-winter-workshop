@@ -911,6 +911,15 @@ def build(src, commit, gates, d, crates, ws, last):
         own = g["features"] or g["manifest"] == "Cargo.toml" and g["crate"] not in crates      # a request for another crate
         groups.setdefault((g["manifest"], g["features"], g["crate"] if own else ""), []).append(g)
 
+    def target_of(man):
+        """A library that is also a cdylib has no hash in its file's name: built by its own workspace and by one that depends on it, in one
+        target, each writes over the other's, and the second then links two builds of what is under it. Such a workspace has its own target."""
+        if man == "Cargo.toml":
+            return GATE / "target"
+        root = Workspace.of(src, man, commit).root
+        both = any({"cdylib", "rlib"} <= set(t["crate_types"]) or {"cdylib", "lib"} <= set(t["crate_types"]) for t in root["targets"]) if root else False
+        return GATE / (f"target-own/{Path(man).parent.name}" if both else "target-standalone")
+
     def group(n, man, feat, one, gs):
         what = man if man != "Cargo.toml" else one or f"{len(crates)} crates"
         want = {tuple(t) for g in gs for t in g["targets"]}
@@ -950,7 +959,7 @@ def build(src, commit, gates, d, crates, ws, last):
                 f" --config profile.test.package.{c}.incremental=true" for c in QUICK if c in ws.member)
             cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
             rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
-                                BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
+                                BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(target_of(man))},
                                 "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=(100 if testing() else 400) if FORGE else 250)
             secs, peak = secs + s, max(peak, pk)
             if not Path(f"{lg}.json").exists():
