@@ -39,6 +39,7 @@ const CLONE = "git clone https://github.com/emberian/dregg-winter-workshop && cd
 const LOCAL = `(cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
 cargo run --release -p solana-squared-node --bin solana-squared -- localnet up --dir net --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so`;
 const PROVE = "cargo run --release -p solana-squared-node --bin solana-squared -- prove --sequencer <the operator's URL> --vault <vault> --key-file prover.key";
+const PRODUCERS = "cargo run --release -p solana-squared-node --bin solana-squared -- localnet up --profile samasika --dir net4 --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so";
 const PRODUCE = "cargo run --release -p solana-squared-node --bin solana-squared -- keygen --out-dir net --producers 40,25,20,10,5";
 
 export function Build(p: { chain: Chain; session: Session }) {
@@ -64,7 +65,7 @@ export function Build(p: { chain: Chain; session: Session }) {
     </Panel>
     <Panel title="Read the network over HTTP" note="The node answers JSON with the evidence, so that you can check it instead of trusting it. This site's own Explorer does.">
       <table class="plain-table"><thead><tr><th scope="col">Request</th><th scope="col">Answer</th></tr></thead><tbody>
-        <For each={[["/network", "What a client pins: the vault, the program, the committee"], ["/state", "The last batch's header, its signatures and a sample of its data"], ["/light/batch/0", "One batch with all of its data"], ["/status", "What is certified, what Solana has settled, what the vault holds"]] as const}>{([at, what]) => <tr><td><a href={HOME + at} target="_blank" rel="noopener" class="mono">{at}</a></td><td>{what}</td></tr>}</For>
+        <For each={[["/network", "What a client pins: the vault, the program, the committee"], ["/state", "The last batch's header, its signatures and a sample of its data"], ["/light/batch/0", "One batch with all of its data"], ["/status", "What is certified, what Solana has settled, what the vault holds, who makes batches, what became of sealed orders"]] as const}>{([at, what]) => <tr><td><a href={HOME + at} target="_blank" rel="noopener" class="mono">{at}</a></td><td>{what}</td></tr>}</For>
         <tr><td class="mono">/light/account/&lt;hex&gt;</td><td>An account, with its path under the last batch</td></tr></tbody></table>
       <p class="fine"><a href="#/docs/http-api">Every request and action</a></p>
     </Panel>
@@ -77,7 +78,9 @@ export function Build(p: { chain: Chain; session: Session }) {
       <p class="fine">It asks a network's operator for batches and proves them, on the processor, or on a graphics card if you build it with <code>--features vulkan</code> and add <code>--gpu</code>. A batch takes one to two seconds on a desktop graphics card. The network's operator has to register your prover's key first, and this network accepts no outside provers yet.</p>
       <Code text={PROVE} what="the command" />
       <h3>Staking and block production</h3>
-      <p class="fine">With several producers, each stakes, and a lottery weighted by stake picks who makes the next block. This network has a single operator, so there is nothing to stake here. This makes the keys of a network with five producers:</p>
+      <p class="fine">With several producers, each stakes, and a lottery weighted by stake picks who makes the next batch. {chain.producers() ? <>This network works that way: <a href="#/node">its producers and their stakes</a>. It takes batches only from the producers it was started with.</> : "This network has a single operator, so there is nothing to stake here."} This starts one with four producers on your machine:</p>
+      <Code text={PRODUCERS} what="the command" />
+      <p class="fine">This makes only the keys of a network with five producers, to run on machines of your choice:</p>
       <Code text={PRODUCE} what="the command" />
       <p class="fine">Guides: <a href="#/docs/localnet">a local network</a>, <a href="#/docs/operating">a public one</a>, <a href="#/docs/provers">provers</a>, <a href="#/docs/monitoring">monitoring and recovery</a>.</p>
     </Panel>

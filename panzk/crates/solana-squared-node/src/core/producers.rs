@@ -991,6 +991,12 @@ impl Chain {
         self.first
     }
 
+    /// Whether this node checked the proof that the slot of `b`, a block it holds, was won. It takes no block without that but the one it began at ([`Self::anchor`]), which it took on
+    /// the certificate of the stake.
+    pub fn has_checked(&self, b: &Block) -> bool {
+        self.first == 0 || b.seq > self.first
+    }
+
     /// The first block whose proof this node still has.
     pub fn proved_from(&self) -> u64 {
         self.proved

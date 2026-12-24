@@ -616,6 +616,7 @@ impl Seat {
             _ => vec![],
         };
         let blind = slots::unsealed(&batch, opened, slotted);
+        c.keep_course(seq, super::standing::Course::of(&batch.root(), &blind));
         c.know_draw(seq);
         let made = assemble(&mut c.env, &pre, &public, &blind, false)?;
         if made.header != settled.header {

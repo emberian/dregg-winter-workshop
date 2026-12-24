@@ -380,6 +380,8 @@ pub(super) struct Follower {
     whole: u64,
     /// The pass through the batches after those, from the last settled one down: where it is, and the lowest that was not there.
     pass: Option<(u64, Option<u64>)>,
+    /// When it last asked what opened a batch ([`super::standing`]).
+    pub(super) opened_ms: u64,
 }
 
 impl Follower {
@@ -430,6 +432,7 @@ impl Follower {
                 }
                 Ok(vec![])
             }
+            WireMsg::OpenedBatch { batch_wire_hex, lock_cert_hex, slot_part_hex } => self.on_opened(c, batch_wire_hex, lock_cert_hex, slot_part_hex.as_deref()),
             WireMsg::PreconfGossip { .. } => Ok(vec![]),
             _ => Err("not a message for a light client".into()),
         }

@@ -4,12 +4,15 @@
 //!
 //! `<number>.batch` is a batch as it was published, and stays. `<number>.state` is the state after it, and stays until L1 has settled a later one. A file is
 //! there whole or not at all. What is read is checked again like what comes from a peer, so a file that went bad is as one that is missing.
+//!
+//! `<number>.orders` is what became of the batch's sealed orders ([`super::standing`]), which this node checked when it wrote it. It stays.
 
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::Strip;
+use super::standing::Course;
 use crate::l1_shown::Shown;
 use super::{BinReader, BinWriter, decode_availability, encode_availability, read_op_cert, write_op_cert};
 use dsig_solana_wire::bridge_vault::Header;
@@ -86,6 +89,14 @@ impl Shelf {
     pub(super) fn get(&self, seq: u64) -> Option<Strip> {
         let s = Strip::of_file(&fs::read(self.path(seq, "batch")).ok()?).filter(|s| s.header.seq == seq)?;
         Some(Strip { state: fs::read(self.path(seq, "state")).ok(), ..s })
+    }
+
+    pub(super) fn put_course(&self, seq: u64, c: &Course) -> Result<(), String> {
+        self.write(&self.path(seq, "orders"), &serde_json::to_vec(c).map_err(|e| e.to_string())?)
+    }
+
+    pub(super) fn course(&self, seq: u64) -> Option<Course> {
+        serde_json::from_slice(&fs::read(self.path(seq, "orders")).ok()?).ok()
     }
 
     /// The numbers of the states that are here, in order.

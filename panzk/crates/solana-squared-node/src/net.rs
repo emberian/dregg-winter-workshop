@@ -669,7 +669,8 @@ impl Server {
         }
     }
 
-    /// The number and the slot of the batch that an action sent now goes into. An account's signature is for one slot, and the last certified state may be behind.
+    /// The number and the slot of the batch that an action sent now goes into, and where the sealed orders for it stand. An account's signature is for one slot, and the last
+    /// certified state may be behind.
     async fn next(&self) -> Reply {
         let status = if self.gateway() {
             let (_, b) = self.forward(Method::GET, "/status", Vec::new()).await;
@@ -679,7 +680,7 @@ impl Server {
         };
         let number = |k: &str| status.as_ref()?.get(k)?.as_u64().map(|n| n.to_string());
         match (number("next_seq"), number("next_slot")) {
-            (Some(seq), Some(slot)) => answer(RpcResponse::Ok(json!({ "seq": seq, "slot": slot }))),
+            (Some(seq), Some(slot)) => answer(RpcResponse::Ok(json!({ "seq": seq, "slot": slot, "sealed_round": status.as_ref().map(|s| &s["sealed_round"]) }))),
             _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "the sequencer does not say which batch is next"),
         }
     }

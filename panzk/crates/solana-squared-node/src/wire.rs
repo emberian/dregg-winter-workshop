@@ -2126,6 +2126,16 @@ pub enum WireMsg {
         #[serde(default)]
         body: Option<BodyWire>,
     },
+    /// A locked batch with what opened its orders under slot encryption, for a light client, which checks both. The orders are public once they are open.
+    OpenedBatch {
+        batch_wire_hex: String,
+        lock_cert_hex: String,
+        /// `None` where it had no such order.
+        slot_part_hex: Option<String>,
+    },
+    FetchOpened {
+        seq: u64,
+    },
     /// The producers' stakes under a root that L1 had when an epoch began: place, key and stake of each.
     FetchStakes {
         root: Root,

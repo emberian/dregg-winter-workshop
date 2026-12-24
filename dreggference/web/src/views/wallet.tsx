@@ -45,7 +45,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
     <Activity chain={chain} session={session} />
     </div><div class="under">
     <Show when={session.me() && !session.elsewhere()}><Settings session={session} /></Show>
-    <p class="notice">This is a test network on Solana Devnet, and SOL here has no value. One operator runs it. <a href="#/about">How it works, and what you trust</a></p>
+    <p class="notice">This is a test network on Solana Devnet, and SOL here has no value. {chain.producers() ? `${chain.producers()!.list.length} producers with a stake on Solana make its batches.` : "One operator runs it."} <a href="#/about">How it works, and what you trust</a></p>
     </div></div>;
 }
 

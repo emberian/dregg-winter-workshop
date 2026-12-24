@@ -443,7 +443,11 @@ cargo build --release -p solana-squared-node
 target/release/solana-squared localnet up --dir /tmp/ssq --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 target/release/solana-squared localnet status --dir /tmp/ssq
 target/release/solana-squared localnet down --dir /tmp/ssq
+# In place of one sequencer, four producers with stakes of 30, 25, 25 and 20, a block about every 16 seconds, and sealed orders.
+target/release/solana-squared localnet up --profile samasika --dir /tmp/ssq4 --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 ```
+
+`localnet up` takes `keygen`'s `--producers`, `--slot-orders`, `--seats`, `--slot-len`, `--max-seqs` and `--no-pool` too, and they go before what a profile says.
 
 | Role (`--role`) | Holds | Does |
 |---|---|---|
@@ -519,6 +523,13 @@ moved away once all it pays is claimed.
 **Running it.** `/health` answers while a node runs. `/ready` answers 200 when it can do its work, and 503 with the reasons when L1 has gone quiet, the vault is
 frozen or holds less than it owes, or a light client lacks the settled state; `rollout.sh` waits for it at each host. `/status` is JSON and `/metrics` the same for Prometheus.
 
+**Who made a batch, and what became of its orders** (`core/standing.rs`). Each node says what it checked itself, and `null` where it did not. `/status` has `producers`: their stakes in the
+table that counts for the next certificate, what of it is needed, the last eight blocks with slot, producer and whether this node checked the proof of the slot (a node that began again at a
+certified block took that one on the certificate), and the last final block with its signers and their stake. `sealed` has the seats, the threshold, and for the last eight batches how many
+orders were locked, opened, void (nothing makes the ciphertext) and empty (it opens to no action). `/light/batch/<seq>` has the same of its batch as `block`, `final` and `sealed`. A producer
+sends each batch that it opened with its key part to the light clients (`OpenedBatch`), and a light client that lacks one asks (`FetchOpened`). It takes it for a batch that it has seen locked, and reads the
+orders by the key part as the members do. The round that is being filled is a producer's own to say: `sealed_round` in its `/status`, and in `/next`, which a light client passes on.
+
 ```sh
 solana-squared check --config sequencer.toml          # before a start: manifest, keys and who can read them, log, port, vault, the payer's lamports
 solana-squared status --manifest network.toml         # every node: ready or why not; fails when one is not (--json for all of it)
@@ -578,6 +589,7 @@ Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on
 | `POST /renew` | A shielded note into a new one of its owner. It takes back an offer of the note that waits |
 | `POST /submit` | Any action. The operator's receipt, with its promise when the bond covers it |
 | `GET /ticket-keys?seq=&round=&ticket=` | The members' keys for a ticket, which the wallet checks against their registered roots |
+| `GET /next` | The number and slot of the batch that takes what is sent now, and how many sealed orders wait for it, as a producer says |
 | `GET /slot-keys` | The members' keys of slot encryption for the next batch, each with its path to the root in the manifest |
 | `GET /light/account/<key>` | An account with its opening, the header's evidence, and what `ESCAPE` takes for it if the vault is wound out; for a Solana account that came down, its program, data and number too |
 | `POST /light/routed-nullifier` | That a nullifier was not spent, by openings against the closed epochs' roots |

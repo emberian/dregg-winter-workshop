@@ -4,9 +4,11 @@ import { Show, createSignal } from "solid-js";
 import { type Chain, HOME, LOCAL } from "../chain";
 import { said } from "../format";
 import { Copy, Facts, Panel, type Fact } from "../ui";
+import { Finality, ProducersPanel, SealedOrders } from "./producers";
 
 const RUN = `cargo build --release -p solana-squared-node --bin solana-squared
 target/release/solana-squared localnet up --dir net --program solana_squared_sbf.so`;
+const MANY = "target/release/solana-squared localnet up --profile samasika --dir net --program solana_squared_sbf.so";
 const ONION = "solana-squared onion-gateway --route route.toml";
 
 function Address(p: { chain: Chain }) {
@@ -17,7 +19,8 @@ function Address(p: { chain: Chain }) {
 }
 
 const Start = () => <Panel title="Run a network here" note="It starts Solana with the vault program, a sequencer, four committee members, two provers, a watchtower and a light client, each as a process.">
-  <pre>{RUN}</pre><p class="fine">The light client then answers at <Copy text={LOCAL} what="the address" head={30} tail={0} />. The program is built by <code>cargo build-sbf</code> in <code>dsig-v2/crates/solana-squared-sbf</code>.</p></Panel>;
+  <pre>{RUN}</pre><p class="fine">The light client then answers at <Copy text={LOCAL} what="the address" head={30} tail={0} />. The program is built by <code>cargo build-sbf</code> in <code>dsig-v2/crates/solana-squared-sbf</code>.</p>
+  <h3>With four producers</h3><p class="note">In place of one sequencer, this starts four producers with stakes of their own on that Solana. They draw for the right to make each batch, vote on it by stake, and take sealed orders. A batch comes about every 16 seconds.</p><pre>{MANY}</pre></Panel>;
 
 export function Offline(p: { chain: Chain }) {
   const why = () => { const l = p.chain.link(); return l.is === "down" ? l.why : undefined; };
@@ -25,7 +28,7 @@ export function Offline(p: { chain: Chain }) {
     <h1>The network does not answer</h1>
     <p class="banner" role="alert">{why()} <span class="mono">{p.chain.url()}</span></p>
     <Show when={p.chain.stranger()}><p><button type="button" onClick={() => p.chain.accept()}>Use the network that is there now</button></p></Show>
-    <div class="columns"><Panel title="Another node" class="wide" note="This page tries again by itself."><Address chain={p.chain} /></Panel><Show when={HOME === LOCAL} fallback={<Panel title="What you can do"><p class="empty">The network behind this page is a test that one operator runs. It may come back by itself. Until it does, nothing here can be sent or withdrawn. Your keys stay in this browser.</p></Panel>}><Start /></Show></div>
+    <div class="columns"><Panel title="Another node" class="wide" note="This page tries again by itself."><Address chain={p.chain} /></Panel><Show when={HOME === LOCAL} fallback={<Panel title="What you can do"><p class="empty">The network behind this page is a test network. It may come back by itself. Until it does, nothing here can be sent or withdrawn. Your keys stay in this browser.</p></Panel>}><Start /></Show></div>
   </Show>;
 }
 
@@ -33,14 +36,17 @@ export function NodePage(p: { chain: Chain }) {
   const s = () => p.chain.status(), up = () => p.chain.link().is === "up";
   return <>
     <h1>The node this page reads</h1>
-    <div class="columns">
-      <Panel title="Address" class="wide" note="This page reads the network from one node and checks what it says: signatures, data and accounts. A node can still withhold something, such as an account.">
+    <div class="columns"><div class="stack wide">
+      <Panel title="Address" note="This page reads the network from one node and checks what it says: signatures, data and accounts. A node can still withhold something, such as an account.">
         <Address chain={p.chain} />
         <Facts of={[["Now", up() ? "Answers" : p.chain.link().is === "down" ? (p.chain.link() as { why: string }).why : "Connecting", up() ? "good" : "bad"],
-          ...(s() ? [["Role", s()!.role], ["Certified up to", s()!.certified_seq === null ? "no batch yet" : "batch " + s()!.certified_seq], ["Solana slot", s()!.l1_slot.toLocaleString("en-US")],
+          ...(s() ? [["Role", s()!.role], ["Batches made by", s()!.producers ? s()!.producers!.list.length + " producers, by stake" : "one sequencer"], ["Certified up to", s()!.certified_seq === null ? "no batch yet" : "batch " + s()!.certified_seq], ["Solana slot", s()!.l1_slot.toLocaleString("en-US")],
             ["Solana answered", s()!.l1?.error ?? (s()!.l1?.answered_ms_ago == null ? "not yet" : s()!.l1!.answered_ms_ago + " ms before"), s()!.l1?.error ? "bad" : undefined]] as Fact[] : [])]} />
       </Panel>
-      <div class="stack"><Start /><Panel title="Hide who is asking" note="Run this on your computer and enter its address on the left. Requests then go through two relays: the node does not learn who asks, and the relays do not learn what."><pre>{ONION}</pre></Panel></div>
+      <Show when={s()?.producers}>{of => <ProducersPanel of={of()} />}</Show>
+      <Show when={s()?.sealed}>{of => <SealedOrders of={of()} now={p.chain.round()} many={!!s()?.producers} />}</Show>
+      </div>
+      <div class="stack"><Show when={s()?.producers}>{of => <Finality of={of()} />}</Show><Start /><Panel title="Hide who is asking" note="Run this on your computer and enter its address on the left. Requests then go through two relays: the node does not learn who asks, and the relays do not learn what."><pre>{ONION}</pre></Panel></div>
     </div>
   </>;
 }

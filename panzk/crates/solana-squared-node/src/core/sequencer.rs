@@ -303,6 +303,8 @@ pub(super) struct Sequencer {
     key_asks: Vec<(u64, u64, u8, u32)>,
     keys_ms: u64,
     strips: BTreeMap<u64, WireMsg>,
+    /// The last locked batches with what opened their orders under slot encryption, for light clients.
+    opened: BTreeMap<u64, WireMsg>,
     checkpoints: u32,
     /// Where there are many producers.
     turn: Option<Turn>,
@@ -438,6 +440,7 @@ impl Sequencer {
             key_asks: vec![],
             keys_ms: 0,
             strips: BTreeMap::new(),
+            opened: BTreeMap::new(),
             checkpoints: 0,
             turn,
             begun: Some(begun),
@@ -510,7 +513,21 @@ impl Sequencer {
             "prices": { "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin },
             "purse": self.purse.map(|p| p.left(c.now_ms)).map(|(ready, next_ms)| json!({ "batches": ready, "next_ms": next_ms })),
             "promised_lamports": self.open.to_string(), "load_bps": self.load(),
-            "headroom_lamports": self.desk.map_or(0, |d| d.headroom()).to_string(),
+            "headroom_lamports": self.desk.map_or(0, |d| d.headroom()).to_string(), "sealed_round": c.slots.as_ref().map(|_| self.sealed_round(c)),
+        })
+    }
+
+    /// Where the sealed orders stand for the next batch that this node opens: the round that they are sealed to, whether it takes them now, how many it has that are in no batch, how
+    /// many are in the batch that is proposed or locked, and whether that one is locked.
+    fn sealed_round(&self, c: &Common) -> Value {
+        let seq = self.head.seq;
+        let made = self.turn.as_ref().and_then(|t| t.making.as_ref()?.body.as_ref()).filter(|b| b.blind.lane.seq == seq).map(|b| &b.blind);
+        let held = || c.bodies.as_ref()?.get(&c.chain.as_ref()?.block(seq)?.batch).map(|b| &b.blind);
+        let proposed = self.flight.as_ref().map(|f| &f.p.blind).or_else(held).or(made);
+        json!({
+            "seq": seq, "round": proposed.map_or(self.round(c), |b| b.lane.round), "takes": self.open_round(c),
+            "waiting": self.blind.values().filter(|o| o.slotted()).count(), "proposed": proposed.map(|b| b.slotted().count()),
+            "locked": self.flight.as_ref().is_some_and(|f| f.p.lock.is_some()),
         })
     }
 
@@ -1417,6 +1434,7 @@ impl Sequencer {
             part = Some(hex::encode(slots::encode_part(&p)));
         }
         let blind = slots::unsealed(&f.p.blind, opened, slotted);
+        c.keep_course(lane.seq, super::standing::Course::of(&f.p.blind.root(), &blind));
         let public = PublicPart::from_bytes(&f.p.public)?;
         c.know_draw(self.head.seq);
         let a = assemble(&mut c.env, &self.head, &public, &blind, true)?;
@@ -1531,6 +1549,11 @@ impl Sequencer {
         // Where there are many producers the chain has it.
         self.last = Some((f.p.blind, lock)).filter(|_| self.turn.is_none());
         self.keys.retain(|k, _| k.0 > seq);
+        if c.slots.is_some() {
+            let m = WireMsg::OpenedBatch { batch_wire_hex: how.batch_wire_hex.clone(), lock_cert_hex: how.lock_cert_hex.clone(), slot_part_hex: how.slot_part_hex.clone() };
+            out.extend(mine.then(|| to_all(BroadcastTarget::AllLightClients, m.clone())));
+            keep(&mut self.opened, seq, m);
+        }
         if let Some(b) = block {
             // This node has the lock and has made the header, so it says so with its stake.
             out.extend(c.opened(&b, &a.header));
@@ -1904,6 +1927,7 @@ impl Sequencer {
                 }
                 self.take(c)
             }
+            WireMsg::FetchOpened { seq } => Ok(self.opened.get(&seq).map(|m| send(from, m.clone())).into_iter().collect()),
             WireMsg::PublishDaStrip { .. } if self.turn.is_some() => {
                 let s = Strip::read(&msg)?;
                 let seq = s.header.seq;

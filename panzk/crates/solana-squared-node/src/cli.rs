@@ -292,6 +292,27 @@ pub enum LocalnetAction {
         gpu: bool,
         #[arg(long, value_enum, default_value_t = ExecutionArg::CommitteeFastPath)]
         execution: ExecutionArg,
+        /// A network by its name. What the options below say goes before what the name does.
+        #[arg(long, value_enum, default_value_t = Profile::OneSequencer)]
+        profile: Profile,
+        /// As `keygen`'s: the stakes of many producers. They are the committee then, and `--committee-size` and `--fault-bound` say nothing.
+        #[arg(long, value_delimiter = ',')]
+        producers: Vec<u64>,
+        /// As `keygen`'s: orders are sealed to a round of the members, with no ticket reserved first.
+        #[arg(long)]
+        slot_orders: bool,
+        /// As `keygen`'s.
+        #[arg(long)]
+        seats: Option<u32>,
+        /// As `keygen`'s: slots of L1, which are 0.4 seconds here, in one of the ledger's.
+        #[arg(long)]
+        slot_len: Option<u64>,
+        /// As `keygen`'s: batches until the network ends.
+        #[arg(long)]
+        max_seqs: Option<u64>,
+        /// As `keygen`'s: begin without a public pool, a shielded account and a faucet.
+        #[arg(long)]
+        no_pool: bool,
         /// As `keygen`'s.
         #[arg(long = "solana-program", value_parser = program_entry)]
         programs: Vec<ProgramEntry>,
@@ -323,6 +344,41 @@ pub enum LocalnetAction {
     },
 }
 
+impl LocalnetAction {
+    /// What `up` starts.
+    fn options(self) -> Option<LocalnetOptions> {
+        let LocalnetAction::Up {
+            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, on_cluster, layers, name,
+            no_agent: _,
+        } = self
+        else {
+            return None;
+        };
+        let named = profile.of(LocalnetOptions::new(dir));
+        Some(LocalnetOptions {
+            committee_size,
+            fault_bound,
+            provers,
+            base_port,
+            program,
+            gpu,
+            execution: execution.into(),
+            programs,
+            program_id: program_id.map(|k| k.to_bytes()),
+            on_cluster,
+            producers: if producers.is_empty() { named.producers.clone() } else { producers },
+            slot_orders: slot_orders || named.slot_orders,
+            seats: seats.unwrap_or(named.seats),
+            slot_len: slot_len.unwrap_or(named.slot_len),
+            max_seqs: max_seqs.unwrap_or(named.max_seqs),
+            pool: !no_pool,
+            layers,
+            name,
+            ..named
+        })
+    }
+}
+
 /// The room that `keygen` makes a vault for whose batches L1 checks proofs of: the smallest that takes every kind of entry of L1's queue. A vault whose proofs
 /// had no room for one kind would stop for good at the first of it.
 pub(crate) const ROOM: &str = "open";
@@ -334,6 +390,28 @@ pub enum ExecutionArg {
     StepLedgerRun,
     /// L1 checks a proof of each batch.
     L1Proof,
+}
+
+/// The networks that `localnet up` knows by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Profile {
+    /// One sequencer makes every batch, and a committee locks and certifies it.
+    OneSequencer,
+    /// Four producers with stakes of their own on L1. Each draws in private for the slots, and the stake certifies the blocks. Orders are sealed to keys that no third of
+    /// the stake holds enough of.
+    Samasika,
+}
+
+impl Profile {
+    /// `o` as this network has it. Of the four stakes any one may be away: the others are more than two thirds. A slot of the ledger is one of L1's, so
+    /// there is a block about every 16 seconds, and it has 1.6 seconds to reach the others, who are on this machine. Five seats leave each producer one key to sealed orders,
+    /// and three of the four open them.
+    fn of(self, o: LocalnetOptions) -> LocalnetOptions {
+        match self {
+            Profile::OneSequencer => o,
+            Profile::Samasika => LocalnetOptions { producers: vec![30, 25, 25, 20], slot_orders: true, seats: 5, slot_len: 1, max_seqs: 2_048, ..o },
+        }
+    }
 }
 
 fn l1_address(s: &str) -> Result<Pubkey, String> {
@@ -447,24 +525,10 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             l1_server(&bind_addr, &program, manifest.as_deref(), bootstrap_keys_dir.as_deref())
         }
         Commands::Localnet { action } => match action {
-            LocalnetAction::Up { dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, programs, program_id, on_cluster, no_agent, layers, name } => {
-                let execution: L1ExecutionKind = execution.into();
-                let seeds = !no_agent && !on_cluster && execution == L1ExecutionKind::CommitteeFastPath;
-                let net = localnet_up(&LocalnetOptions {
-                    committee_size,
-                    fault_bound,
-                    provers,
-                    base_port,
-                    program,
-                    gpu,
-                    execution,
-                    programs,
-                    program_id: program_id.map(|k| k.to_bytes()),
-                    on_cluster,
-                    layers,
-                    name,
-                    ..LocalnetOptions::new(dir)
-                })?;
+            up @ LocalnetAction::Up { .. } => {
+                let LocalnetAction::Up { no_agent, on_cluster, execution, .. } = &up else { unreachable!() };
+                let seeds = !no_agent && !on_cluster && *execution == ExecutionArg::CommitteeFastPath;
+                let net = localnet_up(&up.options().ok_or("no network to start")?)?;
                 for p in &net.processes {
                     println!("{:<14} {}", p.name, p.url);
                 }
@@ -1111,6 +1175,12 @@ pub struct LocalnetOptions {
     /// As [`KeygenOptions`] has them.
     pub programs: Vec<ProgramEntry>,
     pub program_id: Option<[u8; 32]>,
+    pub producers: Vec<u64>,
+    pub slot_orders: bool,
+    pub seats: u32,
+    pub slot_len: u64,
+    pub max_seqs: u64,
+    pub pool: bool,
     /// L1 is a cluster that runs already, with the vault open, and not a process of this localnet.
     pub on_cluster: bool,
     /// The counter's program: the ledger runs it, and [`crate::layers`] shows it going from layer to layer.
@@ -1135,6 +1205,12 @@ impl LocalnetOptions {
             execution: k.execution,
             programs: k.programs,
             program_id: k.program_id,
+            producers: k.producers,
+            slot_orders: k.slot_orders,
+            seats: k.seats,
+            slot_len: k.slot_len,
+            max_seqs: k.max_seqs,
+            pool: k.pool,
             on_cluster: false,
             layers: None,
             name: None,
@@ -1389,6 +1465,12 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             programs,
             program_id,
             layers: o.layers.is_some(),
+            producers: o.producers.clone(),
+            slot_orders: o.slot_orders,
+            seats: o.seats,
+            slot_len: o.slot_len,
+            max_seqs: o.max_seqs,
+            pool: o.pool,
             ..made
         })?;
     }

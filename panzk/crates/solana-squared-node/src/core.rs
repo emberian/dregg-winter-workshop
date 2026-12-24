@@ -32,6 +32,7 @@ mod observer;
 mod producers;
 mod sequencer;
 mod shelf;
+mod standing;
 mod voter;
 
 use dsig_solana_wire::samasika::{Tip, drawn_with, epoch_of};
@@ -83,6 +84,7 @@ use finals::News;
 use observer::{Follower, Tower, Worker};
 use sequencer::Sequencer;
 use shelf::Shelf;
+use standing::Course;
 
 pub use bodies::Body;
 pub use finals::{Certified, Finals, Named, Signed};
@@ -397,6 +399,8 @@ struct Common {
     views: BTreeMap<u64, View>,
     /// Where a member and a light client keep the batches.
     shelf: Option<Shelf>,
+    /// What became of the sealed orders of the last batches that this node opened or was shown.
+    courses: BTreeMap<u64, Course>,
 }
 
 impl Common {
@@ -965,12 +969,16 @@ impl Common {
         self.check_strip(&s)?;
         let exits = flows_of(&s.data).ok_or("published data that is no batch's")?.1;
         let accounts = accounts_of(&s.data).ok_or("published data that is no batch's")?;
-        Ok(json!({
+        let mut v = json!({
             "seq": seq.to_string(), "handoffs_hex": hex::encode(packed_walk(self.walk(s.header.epoch))?), "header_hex": hex::encode(s.header.to_bytes()), "cert_hex": cert_to_hex(&s.cert), "data_hex": hex::encode(&s.data),
             "availability_hex": hex::encode(encode_availability(&s.availability)), "settled": self.last_settled().is_some_and(|l| l >= seq),
             "exits": exits.iter().map(|e| json!({ "recipient_hex": hex::encode(e.recipient), "lamports": e.amount.to_string(), "kind": e.kind, "what_hex": hex::encode(wide(&e.data).split_at(32).0) })).collect::<Vec<_>>(),
             "accounts": accounts.iter().map(|(k, h)| json!({ "address_hex": hex::encode(k), "owner_hex": hex::encode(h.owner), "data_hex": hex::encode(&h.data) })).collect::<Vec<_>>(),
-        }))
+        });
+        for (k, x) in self.made_json(seq) {
+            v[k] = x;
+        }
+        Ok(v)
     }
 
     /// Statement `number` with its certificate, and the account at `key` in the state after its batch, for whoever shows them to another instance.
@@ -1247,6 +1255,7 @@ impl NodeCore {
             gather_ms: cfg.gather_ms,
             views: BTreeMap::new(),
             shelf: matches!(cfg.role, RoleKind::Committee | RoleKind::LightClient).then(|| Shelf::open(cfg.wal_dir.join("batches"))).transpose()?,
+            courses: BTreeMap::new(),
         };
         if let (Some(k), Some(f)) = (&mut common.chain, &mut common.finals) {
             k.checks = common.bodies.is_some();
@@ -1298,7 +1307,11 @@ impl NodeCore {
                     Role::Committee(s) => s.tick(c, wal)?,
                     Role::Prover(w) => w.tick(c)?,
                     Role::Watchtower(t) => t.look(c)?,
-                    Role::LightClient(f) => f.tick(c, None),
+                    Role::LightClient(f) => {
+                        let mut out = f.tick(c, None);
+                        out.extend(f.ask_opened(c));
+                        out
+                    }
                 });
                 Ok(out)
             }
@@ -1506,7 +1519,7 @@ impl NodeCore {
                 json!({ "length": s.chain_length, "locked": k.locked(), "slot": s.global_slot, "slot_now": slot, "epoch": s.epoch, "min_window_density": s.min_window_density,
                         "tip_hex": hex::encode(&wide(&k.tip().root())[..32]) })
             }),
-            "final_blocks": c.finals.as_ref().map(Finals::done), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
+            "final_blocks": c.finals.as_ref().map(Finals::done), "producers": c.producers_json(), "sealed": c.sealed_json(), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
         let more = match &self.of {
             Role::Sequencer(s) => s.status(c),

@@ -2,11 +2,12 @@
 // A certified batch as a node keeps it: its header, its certificate, and the published data, which is the tape the ledger's
 // program ran on (`solana_squared::step`, `Batch::perform` and its neighbours write it). Read here into what the batch did.
 import { unhex } from "../wallet-ext/src/wire";
+import type { Made } from "./chain";
 import { Reader, concat } from "./format";
 
 /** `GET /light/batch/<seq>`. */
 export type RawBatch = { seq: string; handoffs_hex: string; header_hex: string; cert_hex: string; data_hex: string; availability_hex: string; settled: boolean;
-  exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[]; accounts: { address_hex: string; owner_hex: string; data_hex: string }[] };
+  exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[]; accounts: { address_hex: string; owner_hex: string; data_hex: string }[] } & Made;
 
 export type Header = { instance: string; epoch: bigint; seq: bigint; prevState: string; postState: string; zoda: string; inbox: bigint; inboxChain: string; exitsRoot: string; exitsTotal: bigint };
 /** `bridge_vault::Header`. */

@@ -16,6 +16,16 @@ export const LOCAL = "http://127.0.0.1:18902";
 /** Where this page's own node is: a path is one of the page's own server. */
 export const HOME = new URL(import.meta.env.VITE_SOLANA2_NODE as string | undefined ?? LOCAL, location.href).href.replace(/\/$/, "");
 
+/** Of one batch: who made it in which slot, by whose stake it is final, and what became of its sealed orders. `null` where the node does not know. */
+export type Block = { seq: number; slot: number; producer: number | null; producer_hex: string; slot_proof_checked: boolean; final: boolean };
+export type Final = { seq: number; signers: number[]; signed: string | null; needed: string | null; total: string | null };
+export type Orders = { locked: number; opened: number; void: number; empty: number };
+export type Made = { block: Block | null; final: Final | null; sealed: Orders | null };
+export type Producers = { list: { key_hex: string; stake: string | null; seats: number | null }[]; total: string | null; needed: string | null; others: string | null; blocks: Block[]; final: Final | null; final_on_l1: number | null };
+export type Sealed = { seats: number; threshold: number; sealed_across_rounds: boolean; batches: (Orders & { seq: number })[] };
+/** What a producer says of the sealed orders for the batch that is being made. */
+export type Round = { seq: number; round: number; takes: boolean; waiting: number; proposed: number | null; locked: boolean };
+
 /** What a network has beside accounts that pay, as its node says in `GET /network`. */
 const PARTS = ["notes", "markets", "agents", "contracts", "layers", "names", "studio", "proved"] as const;
 export type Runs = Record<typeof PARTS[number], boolean>;
@@ -46,6 +56,8 @@ export type Status = {
   vault: { seq: number; inbox: number; deposits_waiting: number; frozen: boolean; staked: number; bonded: number; convicted: boolean;
     wind_slots_left: number | null; held_lamports: string; owed_lamports: string | null; solvent: boolean | null } | null;
   l1?: { answered_ms_ago: number | null; error: string | null };
+  /** `null` where one sequencer makes the batches, and where no orders are sealed to a round. */
+  producers: Producers | null; sealed: Sealed | null;
 };
 /** Seconds that a batch takes to be checked on Solana, one after another: measured on this Devnet network, until this page has seen for itself. */
 const SETTLES = 6;
@@ -71,7 +83,7 @@ export function createChain() {
   const [runs, setRuns] = createSignal<Runs>(runsOf({})), [networks, setNetworks] = createSignal<readonly Place[]>([]);
   const [light, setLight] = createSignal<Light | { error: string }>();
   const [batches, setBatches] = createSignal<readonly (Checked | { seq: number; error: string })[]>([]);
-  const [seen, setSeen] = createSignal<readonly Seen[]>([]);
+  const [seen, setSeen] = createSignal<readonly Seen[]>([]), [round, setRound] = createSignal<Round | null>();
   /** Seconds a batch takes to settle, as this page saw it last. */
   const [pace, setPace] = createSignal(SETTLES);
   /** Whether the network of this page's own server is a new one since this browser was here last, and no account was opened on it from here yet. */
@@ -91,6 +103,8 @@ export function createChain() {
       lastSettled = { at: Date.now(), waited: (s.certified_seq ?? -1) >= s.vault.seq };
     }
     setStatus(s);
+    // The node asks a producer for this. When none answers, the rest is still there.
+    if (s.sealed) void asked<{ sealed_round: Round | null }>(node, "/next").then(n => n.sealed_round, () => null).then(r => { if (mine === run) setRound(r); });
     if (s.certified_seq === null ? state() : state()?.batches === String(s.certified_seq + 1)) return;
     const next = await node.state(), core = await checker(), from = performance.now();
     if (mine !== run) return;
@@ -124,7 +138,7 @@ export function createChain() {
   async function follow(at: string) {
     const mine = ++run;
     let node: Node, n: Network | undefined, socket: WebSocket | undefined, wake: (() => void) | undefined;
-    setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined); setNetwork(undefined); setStatus(undefined); setState(undefined); setLight(undefined); setBatches([]);
+    setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined); setNetwork(undefined); setStatus(undefined); setState(undefined); setLight(undefined); setBatches([]); setRound(undefined);
     try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
     // Whoever serves this page chooses its node too, so a pin of that one protects nobody from them: a new network there is taken, and said.
     const ours = node.url === new Node(HOME).url || new URL(node.url).origin === location.origin;
@@ -134,7 +148,7 @@ export function createChain() {
       const ws = socket = new WebSocket(node.url.replace(/^http/, "ws") + "/ws");
       ws.onmessage = ({ data }) => {
         const e = JSON.parse(String(data)) as { event: string; seq?: number; kind?: string; detail?: string };
-        if (e.event === "batch_certified") note(`The committee certified batch ${e.seq}`, e.seq);
+        if (e.event === "batch_certified") note(`The ${status()?.producers ? "producers" : "committee"} certified batch ${e.seq}`, e.seq);
         else if (e.event === "watchtower_alert") note(`Watchtower: ${e.detail}`);
         wake?.();
       };
@@ -175,7 +189,9 @@ export function createChain() {
     go(to: string, hash = location.hash) { localStorage.setItem(NODE, to); location.hash = hash; location.reload(); },
     /** Whether Solana has settled batch `seq`, and about how many seconds are left if not. */
     settles(seq: number): { done: boolean; seconds: number } { const v = status()?.vault?.seq ?? 0; return { done: v > seq, seconds: Math.max(1, seq - v + 1) * pace() }; },
-    url, link, network, status, state, light, batches, seen, stranger, restarted, batch,
+    /** Who makes the batches, where that is not one sequencer. */
+    producers: () => status()?.producers ?? undefined,
+    url, link, network, status, state, light, batches, seen, stranger, restarted, round, batch,
     /** This browser has an account on the new network. */
     arrived() { localStorage.removeItem(RESTARTED); setRestarted(false); },
     node: () => new Node(url()),

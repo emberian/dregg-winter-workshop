@@ -3,7 +3,7 @@
 // `docs/notes/proof-size.md` and `docs/notes/last-proof.md`. Whether a part runs here is read from the network (`Chain.runs`), and where it does not the page says which network of this site
 // has it. What no network of this site can have yet says so itself: change it when that changes.
 import { type JSX, Show, createResource } from "solid-js";
-import { type Chain, type Checked, type Place, type Runs, checker } from "../chain";
+import { type Chain, type Checked, type Place, type Producers, type Runs, type Sealed, checker } from "../chain";
 import { about, base58, count, decimal, short } from "../format";
 import { type Fact, Facts, Panel } from "../ui";
 import { Go } from "./elsewhere";
@@ -25,20 +25,36 @@ const ByCommittee = (p: { chain: Chain; of: { committeeSize: number; quorum: num
   <Show when={p.proved}>{to => <p class="standing">Runs on {to().name}, the other network of this site. <button type="button" class="text" onClick={() => p.chain.go(to().url, "#/about")}>Read about it there</button></p>}</Show>
 </>;
 
+/** For a network whose producers win the right to make a batch by their stake. */
+const ByStake = (p: { of: Producers; sealed: Sealed | null; proves: boolean }) => <>
+  <h2>Who makes the batches</h2>
+  <p>No single sequencer does. {count(p.of.list.length)} producers each have a stake on Solana, in the vault's own token, and <a href="#/node">their shares are here</a>. Solana's clock divides time into slots.</p>
+  <ol>
+    <li><strong>A producer wins a slot.</strong> In each slot every producer draws in private, and more stake wins more often. About one slot in 40 has a winner. Nobody else knows who it is until its batch is out, so nobody knows whom to hold up. The batch comes with a proof that the slot was won, which the others check before they vote.</li>
+    <li><strong>The producers vote on the batch.</strong> A vote weighs as much as the stake behind it. When more than two thirds of the stake has voted for one batch twice, that batch is locked: no other can take its place. If two producers won at nearly the same time, those who saw both vote for the same one, by a fixed rule.</li>
+    <Show when={p.sealed}>{s => <li><strong>Sealed orders open.</strong> An order can be sent encrypted. The lock is what makes the producers release their keys, and any {s().threshold} of the {s().seats} keys open the orders. So the place of an order in the batch was fixed before anybody could read it, unless producers with more than a third of the stake agreed to read it early.</li>}</Show>
+    <li><strong>The batch becomes final.</strong> Each producer runs the batch itself and signs the result. With the signatures of more than two thirds of the stake it is final, and only then can it settle on Solana.</li>
+  </ol>
+  <p>A producer that is away loses nothing, and its slots stay empty. One that signs two batches for one slot, or two results for one batch, loses its stake: those two signatures are all that Solana needs to see.</p>
+  <Show when={!p.proves}><h2>What Solana checks</h2>
+    <p>The vault program checks the producers' signatures and adds up their stakes, and it checks that no more SOL leaves than came in. It takes the producers' word that the payments were correct. A vault can check a proof of each batch instead, and then needs nobody's word for the payments. This one does not.</p></Show>
+</>;
+
 export function About(p: { chain: Chain }) {
   const { chain } = p, n = () => chain.network()!, vault = () => chain.status()?.vault;
   const [committee] = createResource(() => chain.network()?.anchor, async a => (await checker()).call<{ committeeSize: number; quorum: number }>({ anchor: { anchor: a } }));
   const last = () => chain.batches().find((b): b is Checked => !("error" in b) && chain.settles(b.seq).done);
-  const proves = () => chain.status()?.settled_by === "proof";
+  const proves = () => chain.status()?.settled_by === "proof", many = () => chain.producers();
   return <div class="narrow text">
     <h1>Solana²</h1>
-    <p class="lead">Solana² is a validity rollup on Solana, built so that rollups can settle inside rollups. Your SOL sits in a vault program on Solana. Payments run here, in batches, and every batch settles with {proves() ? "a proof that the vault program verifies on-chain" : "the signatures of a committee, or on another vault with a proof"}.</p>
-    <Show when={proves()} fallback={<ByCommittee chain={chain} of={committee()} proved={chain.networks().find(n => n.url !== chain.url() && n.runs.proved)} />}>
+    <p class="lead">Solana² is a validity rollup on Solana, built so that rollups can settle inside rollups. Your SOL sits in a vault program on Solana. Payments run here, in batches, and every batch settles with {proves() ? "a proof that the vault program verifies on-chain" : many() ? "the signatures of its producers, or on another vault with a proof" : "the signatures of a committee, or on another vault with a proof"}.</p>
+    <Show when={many()}>{of => <ByStake of={of()} sealed={chain.status()?.sealed ?? null} proves={proves()} />}</Show>
+    <Show when={proves()} fallback={<Show when={!many()}><ByCommittee chain={chain} of={committee()} proved={chain.networks().find(n => n.url !== chain.url() && n.runs.proved)} /></Show>}>
       <p>On this Devnet network you can <a href="#/wallet">open an account and get test SOL</a>, send it by link, deposit from Phantom or any other Solana wallet, and withdraw back to Solana in under a minute. Every batch is in the <a href="#/ledger">Explorer</a>, and any Solana program can <a href="#/build">read a balance from here</a>.</p>
 
       <h2>How a batch settles</h2>
       <ol>
-        <li><strong>You sign a payment.</strong> Your account signs with a hash-based one-time key. The sequencer puts the payment into the next batch, usually within 5 seconds.</li>
+        <li><strong>You sign a payment.</strong> Your account signs with a hash-based one-time key. {many() ? "The producer that wins the next slot puts the payment into its batch." : "The sequencer puts the payment into the next batch, usually within 5 seconds."}</li>
         <li><strong>The batch is proved.</strong> The prover runs the whole batch and outputs one proof of under 300 KB. It shows that every payment was signed by its account, that deposits were taken in order, that no SOL was created or lost, and that the old state root leads to the new one.</li>
         <li><strong>Solana verifies the proof.</strong> The vault program checks it in about 150 transactions and 65 million compute units, for 0.0008 SOL in fees. A batch with one payment costs the same as a full one of 48 actions.</li>
         <li><strong>The vault moves to the new state root.</strong> That takes 4 to 6 seconds from the first of those transactions. The network then pays out the withdrawals in the batch, usually within a few seconds more.</li>
@@ -88,34 +104,41 @@ export function About(p: { chain: Chain }) {
       <li><strong>The batch program is written in Lean 4.</strong> Lean compiles it, and Lean's kernel checks our theorems about it: a batch conserves SOL, deposits are taken in order, an exit is paid once. The node and the vault program around it are Rust. They are tested against the Lean, not proved, and nobody outside has audited them.</li>
       <li><strong>Anyone can prove a batch.</strong> A batch's data is public, and a proof counts the same whoever makes it. The vault rejects a wrong one from anybody.</li>
     </ul>
-    <p class="standing">On this network one operator makes all the proofs, because the vault also asks for signatures from a committee whose keys that operator holds. <a href="#/build">Run a network or a prover yourself</a>.</p>
+    <p class="standing">{many() ? "On this network the vault also asks for the signatures of more than two thirds of the producers' stake." : "On this network one operator makes all the proofs, because the vault also asks for signatures from a committee whose keys that operator holds."} <a href="#/build">Run a network or a prover yourself</a>.</p>
 
     <h2>The last proof: 65 million compute units down to 2.5 million</h2>
     <p>Our batch proofs are fast to make but expensive for Solana to verify, because their arithmetic has no cheap instruction there. One multiplication takes 1,241 compute units. The last proof fixes that. It is a second proof, in arithmetic that costs Solana 138 units a multiplication, and it shows that the batch's proof was verified. The vault then checks only the last one.</p>
     <div class="scroll"><table>
       <thead><tr><th scope="col">What Solana verifies</th><th scope="col">Compute units</th><th scope="col">Proof</th><th scope="col">Where</th></tr></thead>
       <tbody>
-        <tr><td>The batch's proof</td><td class="n">65.3 million</td><td class="n">under 300 KB</td><td>This network</td></tr>
+        <tr><td>The batch's proof</td><td class="n">65.3 million</td><td class="n">under 300 KB</td><td>{proves() ? "This network" : "Our proof-settled Devnet network"}</td></tr>
         <tr><td>The last proof, for a batch of 28 actions</td><td class="n">2.53 million</td><td class="n">210 KB</td><td>Solana's runtime on our test machine</td></tr>
       </tbody></table></div>
     <p class="standing">In development. A real batch's last proof verifies in three calls, but no vault has settled a batch with one yet. Making it takes over a minute.</p>
 
     <h2>What you trust on this network</h2>
-    <p>{onDevnet(chain) ? "This is a test network on Solana Devnet, and its SOL has no value." : "This is a test network whose Solana is a runtime on the operator's machine. It runs the same vault program as on Devnet, its SOL is made up, and it begins anew when it restarts."} {proves() ? "The proofs stop anybody, the operator included, from settling a batch that breaks the rules. For the rest you rely on the operator:" : "One operator holds every key of the committee, so you rely on it for everything:"}</p>
-    <ul>
+    <p>{onDevnet(chain) ? "This is a test network on Solana Devnet, and its SOL has no value." : many() ? "This is a test network whose Solana is a runtime on one machine. It runs the same vault program as on Devnet, and its SOL is made up." : "This is a test network whose Solana is a runtime on the operator's machine. It runs the same vault program as on Devnet, its SOL is made up, and it begins anew when it restarts."} {many() ? proves() ? "The proofs stop anybody, all producers together included, from settling a batch that breaks the rules. For the rest you rely on others:" : "You rely on the producers, and on who runs the vault program:" : proves() ? "The proofs stop anybody, the operator included, from settling a batch that breaks the rules. For the rest you rely on the operator:" : "One operator holds every key of the committee, so you rely on it for everything:"}</p>
+    <Show when={!many()} fallback={<ul>
+      <Show when={!proves()}><li><strong>More than two thirds of the stake decides.</strong> Producers who hold that much could together settle a batch that breaks the rules, and Solana would accept it.</li></Show>
+      <li><strong>A third of the stake can stop it.</strong> While producers with a third or more are away, no batch becomes final, and nothing settles on Solana.</li>
+      <li><strong>Nobody has shown that the producers are different people.</strong> The network lists their keys and stakes. If one person started all of them, as the command for a test network does, you rely on that person.</li>
+      <li><strong>Whoever makes a batch chooses what goes into it.</strong> It can leave your payment out. The next batch is probably another producer's.</li>
+      <li><strong>The vault program can be replaced</strong> by whoever holds its upgrade key, if it was deployed with one.</li>
+      <li><strong>The security level is a test one.</strong> <Show when={proves()}>The proofs target 80 bits. </Show>There has been no outside audit.</li>
+    </ul>}><ul>
       <li><strong>It chooses what goes into a batch.</strong> It runs the only sequencer. It can delay a payment, leave it out, or stop.</li>
       <li><strong>It can replace the vault program.</strong> It holds the upgrade key, and could use it to take the SOL in the vault.</li>
       <li><strong>It holds all {committee() ? committee()!.committeeSize : 4} committee keys.</strong> {committee() ? committee()!.quorum : 3} of them sign that a batch's data was published. Without that data nobody else can take over.</li>
       <li><strong>It serves this site,</strong> with the wallet in it. {onDevnet(chain) ? "When Solana's public Devnet server is too busy, the wallet also reads Solana through the operator." : "The wallet reads this network's Solana through the operator."}</li>
       <li><strong>The security level is a test one.</strong> <Show when={proves()}>The proofs target 80 bits. </Show>There has been no outside audit.</li>
-    </ul>
+    </ul></Show>
 
     <h2>Limits to know about</h2>
     <ul>
       <Show when={proves()}><li><strong>Nothing is private.</strong> Balances, amounts, and who paid whom are public. The proofs show that a batch is correct. They hide nothing.</li></Show>
       <li><strong>It is restarted now and then.</strong> Improvements to the protocol come here as a new vault, and balances do not carry over to it. When that has happened, this site says so.</li>
       <li><strong>Batches settle one at a time.</strong> Right now a new payment settles on Solana in {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)}.</li>
-      <Show when={vault()?.wind_slots_left != null}><li><strong>If the operator disappears,</strong> anybody can freeze the vault after about a month without a batch. Accounts can then be withdrawn on Solana from the last settled state, without the operator.</li></Show>
+      <Show when={vault()?.wind_slots_left != null}><li><strong>If the {many() ? "producers disappear" : "operator disappears"},</strong> anybody can freeze the vault {many() ? `once ${count(vault()!.wind_slots_left!)} more of Solana's slots pass without a batch` : "after about a month without a batch"}. Accounts can then be withdrawn on Solana from the last settled state, without {many() ? "them" : "the operator"}.</li></Show>
     </ul>
     <Panel title={onDevnet(chain) ? "On Solana Devnet" : "On this network's Solana"}><Facts of={[["Vault", <Seen chain={chain} of={base58(n().vault)} is="address"><span class="mono">{base58(n().vault)}</span></Seen>], ["Program", <Seen chain={chain} of={base58(n().bridge)} is="address"><span class="mono">{base58(n().bridge)}</span></Seen>],
       ...(vault() ? [["SOL held", decimal(BigInt(vault()!.held_lamports), 9)], ["Batches settled", count(vault()!.seq)]] as Fact[] : [])]} /></Panel>
