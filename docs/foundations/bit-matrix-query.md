@@ -1,6 +1,6 @@
 # What if we commit before the first affine fold?
 
-**Follow-up.** The [row argument](row-argument.md) rules out the mixed lane disclosure for generic hiding. The [measured experiment](../WORKSHOP_STATE.md) batches the word claim separately.
+**Follow-up.** The [row argument](row-argument.md) rules out the mixed lane disclosure for generic hiding. The [measured experiment](../notes/workshop-state-2026-12-15.md) batches the word claim separately.
 
 Start at the [slab](../../dsig-v2/crates/dsig-slab/src/zk.rs) boundary.
 A seeded Quarter spend runs three coprocessors. Word operations, wiring

@@ -11,13 +11,21 @@ Reads the tree of <rev> alone, so other people's edits in the checkout do not ma
   * a Lean job whose emitter no lakefile of its project declares;
   * a tracked file of a kind that only jobs write (.slbc, .wprog, ...), which no job writes and no file names: a leftover.
 An include in a macro_rules! is followed when its one parameter is the literal its uses give.
+
+scripts/check-artifacts --jobs-for <crate>... [--at <rev>]   prints instead the jobs that a clone needs before it can build
+these crates: those that write a file which a module of theirs, or of a crate they are built with, includes outside of its
+tests; and the same for the crates that such a job itself builds. `scripts/emit-all --for <crate>` runs them.
 """
 import fnmatch, os, re, subprocess, sys
 
 top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
 if top:                                  # a bare repository has none, and needs none
     os.chdir(top)
-rev = subprocess.run(["git", "rev-parse", "--verify", "--quiet", (sys.argv[1] if len(sys.argv) > 1 else "HEAD") + "^{commit}"], capture_output=True, text=True).stdout.strip()
+args, wanted = sys.argv[1:], None
+if args[:1] == ["--jobs-for"]:
+    n = args.index("--at") if "--at" in args else len(args)
+    args, wanted = args[n + 1:], args[1:n]
+rev = subprocess.run(["git", "rev-parse", "--verify", "--quiet", (args[0] if args else "HEAD") + "^{commit}"], capture_output=True, text=True).stdout.strip()
 if not rev:
     sys.exit(f"check-artifacts: no commit {sys.argv[1:]}")
 git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True, errors="replace").stdout
@@ -99,6 +107,78 @@ def paths(src, m, f):
     macro = re.findall(r"macro_rules!\s*(\w+)", src[:m.start()])
     uses = re.findall(re.escape(macro[-1]) + r'!\s*[({\[]\s*"([^"]+)"\s*[)}\]]', src) if macro else []
     return [os.path.normpath(out.replace("\0", u)).lstrip("/") for u in uses]
+plain = lambda src: re.sub(r'r(#+)".*?"\1|^\s*//.*?$', "", src, flags=re.M | re.S)       # raw strings quote code; comments too
+
+def jobs_for(names):
+    import functools, tomllib
+    cat = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    @functools.cache
+    def read(p):                                                                 # one Git for the thousand files that this reads
+        cat.stdin.write(f"{rev}:{p}\n".encode()); cat.stdin.flush()
+        size = int(cat.stdout.readline().split()[-1])
+        return cat.stdout.read(size + 1)[:-1].decode(errors="replace")
+    toml = functools.cache(lambda p: tomllib.loads(read(p)) if p in tracked else {})
+    at = {}                                                                      # a crate's name: its directory
+    for m in git("grep", "-l", r"^\[package\]", rev, "--", "Cargo.toml", "*/Cargo.toml").splitlines():
+        m = m.split(":", 1)[1]
+        at.setdefault(toml(m)["package"]["name"], os.path.dirname(m))
+    shared = toml("Cargo.toml")["workspace"]["dependencies"]
+    def built_with(d):
+        t = toml(f"{d}/Cargo.toml")
+        for part in (t, *t.get("target", {}).values()):
+            for n, s in [*part.get("dependencies", {}).items(), *part.get("build-dependencies", {}).items()]:
+                under = d
+                if isinstance(s, dict) and s.get("workspace"):
+                    s, under = shared.get(n, {}), ""
+                if isinstance(s, dict) and "path" in s:
+                    yield os.path.normpath(os.path.join(under, s["path"]))
+    def modules(f, seen):
+        """The file and all that its `mod` lines name, but for tests."""
+        if f in seen or f not in tracked:
+            return seen
+        seen.add(f)
+        for attrs, m in re.findall(r"((?:#\[[^\n]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", plain(read(f))):
+            if "cfg(test)" in attrs:
+                continue
+            here, named = os.path.dirname(f), re.search(r'#\[path = "([^"]+)"\]', attrs)
+            if named:
+                modules(os.path.normpath(f"{here}/{named[1]}"), seen)
+                continue
+            inner = here if f in roots or f.endswith("/mod.rs") else f[:-3]
+            modules(f"{inner}/{m}.rs", seen), modules(f"{inner}/{m}/mod.rs", seen)
+        return seen
+    out, done, todo, roots = set(), set(), [], set()
+    def want(name, *more):
+        if name not in at:
+            sys.exit(f"check-artifacts: no crate {name}")
+        todo.append((at[name], more))
+    for n in names:
+        want(n)
+    while todo:
+        d, more = todo.pop()
+        if (d, more) in done:
+            continue
+        done.add((d, more))
+        todo += [(x, ()) for x in built_with(d)]
+        roots = {f"{d}/{toml(f'{d}/Cargo.toml').get('lib', {}).get('path', 'src/lib.rs')}", f"{d}/src/main.rs", f"{d}/build.rs", *more, *(f for f in tracked if f.startswith(f"{d}/src/bin/"))}
+        for f in {f for r in roots for f in modules(r, set())}:
+            src = plain(read(f))
+            src = re.split(r"#\[cfg\(test\)\]\s*mod \w+ \{", src)[0]
+            for j in {made(p) for m in inc.finditer(src) for p in paths(src, m, f) if p not in tracked} - {None}:
+                new = {j, *before(j, set())} - out
+                out |= new
+                for k in new:                                                    # what such a job builds is to be built too
+                    for c in re.findall(r"cargo (?:run|test|build)[^&|;]*", jobs[k]["cmd"]):
+                        name = re.search(r" -p (\S+)", c)
+                        path = re.search(r"--manifest-path (?:@SRC@/)?(\S+)/Cargo\.toml", c)
+                        name = name[1] if name else toml(f"{path[1]}/Cargo.toml")["package"]["name"] if path else None
+                        if name:
+                            want(name, *(f"{at[name]}/examples/{x}.rs" for x in re.findall(r"--example (\S+)", c)))
+    return [n for n in jobs if n in out]
+if wanted is not None:
+    print("\n".join(jobs_for(wanted)))
+    sys.exit()
+
 text = git("grep", "-I", "-l", "-E", r"include_(bytes|str)!", rev, "--", "*.rs")
 files = [x.split(":", 1)[1] for x in text.splitlines()]
 blobs = subprocess.run(["git", "cat-file", "--batch"], input="".join(f"{rev}:{f}\n" for f in files).encode(), capture_output=True).stdout
@@ -107,7 +187,7 @@ for f in files:
     end = blobs.index(b"\n", at)
     size = int(blobs[at:end].split()[-1])
     src, at = blobs[end + 1:end + 1 + size].decode(errors="replace"), end + size + 2
-    src = re.sub(r'r(#+)".*?"\1|^\s*//.*?$', "", src, flags=re.M | re.S)       # raw strings quote code; comments too
+    src = plain(src)
     for m in inc.finditer(src):
         bad += [f"{f}: includes {p}, which is neither tracked nor written by a job" for p in paths(src, m, f) if not there(p)]
 

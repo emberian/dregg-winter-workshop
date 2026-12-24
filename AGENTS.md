@@ -1,10 +1,14 @@
-# Returning to the workshop
+# Where things stand
 
-For the December 15 work, the [window handoffs](docs/notes/workshop-2026-12-15.md)
-separate each window's contribution from work it can now use. Check
-`scripts/board show`, your inbox and the current sources for changes since
-that snapshot. The [Manual](docs/manual/dregg-manual.pdf) explains the
-constructions. Its closing experiment is an acceptance plan.
+The public work is Solana² (SolanaSquared): https://solsqrd.dregg.pro/, a network on Solana Devnet at `/node` and a
+Playground at `/play/node`. What it is and how to run a node, a prover or a program on it: [docs/guide](docs/guide/README.md).
+The constructions: the [Manual](docs/manual/dregg-manual.pdf).
+
+* What is red on `main`, and since when: `~/.dww-xbus/integrator/verdict.txt`.
+* Does my change check: `scripts/check.py` (section "Builds").
+* Who works on what: `node ~/.dww-xbus/xbus.mjs status`, and your inbox there. Lock a shared file before you edit it.
+* What lanes left open and what they ask ember: `~/.dww-xbus/root/open.md`.
+* What has landed since you last looked: `git log origin/main`. A note with a date in its name is a record of that day.
 
 # What is in this tree: look before you build
 

@@ -94,6 +94,6 @@ Keep the six-bit first fold as a control. Even **free** later trees leave
 circuit proof. That exceeds 79 kB before opening overhead. To beat it,
 change what authenticates the first projection. The [mixed matrix query](../foundations/row-argument.md)
 exposes another bank measurement when opened by sending the lanes.
-The [separate challenge](../WORKSHOP_STATE.md) avoids that identity. To
+The [separate challenge](workshop-state-2026-12-15.md) avoids that identity. To
 reach 54,000 B with the same circuit, the entire opening including all
 new commitments and hiding messages must fit in 32,328 B.

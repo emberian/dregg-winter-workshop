@@ -36,7 +36,7 @@ data.extend(account.to_bytes());                 // the Solana² account
 data.extend([0u8; 18]);
 data.extend(refund_to.to_bytes());               // who gets it back if no batch ever takes it`;
 
-const CLONE = "git clone https://github.com/emberian/dregg-winter-workshop && cd dregg-winter-workshop && scripts/emit-all panzk/solana-squared-l1";
+const CLONE = "git clone https://github.com/emberian/dregg-winter-workshop && cd dregg-winter-workshop && scripts/emit-all --for solana-squared-node panzk/solana-squared-l1";
 const LOCAL = `(cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
 cargo run --release -p solana-squared-node --bin solana-squared -- localnet up --dir net --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so`;
 const PROVE = "cargo run --release -p solana-squared-node --bin solana-squared -- prove --sequencer <the operator's URL> --vault <vault> --key-file prover.key";

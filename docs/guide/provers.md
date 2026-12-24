@@ -5,8 +5,8 @@ A prover needs a key and nothing else: no address, no log, no Solana account. It
 ## Prove for a network
 
 ```sh
+scripts/emit-all --for solana-squared-node panzk/solana-squared-l1     # localnet.md says what you need for it
 cargo build --release --locked -p solana-squared-node
-scripts/emit-all panzk/solana-squared-l1
 
 target/release/solana-squared prove \
   --sequencer https://<the operator's sequencer> \

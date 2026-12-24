@@ -81,7 +81,7 @@ Of the 1,392 B median reduction, 696 B is already available in the
 model by retuning the current code. The larger lists matter to earlier
 claim composition. The 57-draw row is a numerical screen. The 56-draw row has a
 conditional Lean bound and three verified native spends, with the
-[wire and rank checks](../WORKSHOP_STATE.md).
+[wire and rank checks](workshop-state-2026-12-15.md).
 All three retain the assumed proximity theorem, 18 grinding bits with nine
 credited, 64-round envelope and independent uniform sampling. The new map passed the 365-rank test on the three spends and a
 fixed-coin joint batch test on a small word-and-wiring instance. The script checked the permutation, counts and inequalities.

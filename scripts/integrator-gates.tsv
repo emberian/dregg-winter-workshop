@@ -6,6 +6,7 @@
 # DSIG_VULKAN_REQUIRE_GPU=1 sends a line to hbox, which has the GPU; a test that needs one fails where there is none.
 # Every filter has to name a test that is there: scripts/gate_census.py --filters says which do not, and without
 # arguments how many tests no line reaches.
+# A test that no machine of ours can run is a line too: `#cannot-run`, lane, crate, target, filters, the reason. The verdict lists them.
 # Edit your own lines under xbus lock file:scripts/integrator-gates.tsv.
 authmesh	dregg-authmesh	lib	-	tests::	light	-	-
 authmesh	panzk-zkvm	lib	-	agent_continuation::	light	-	-
@@ -532,6 +533,7 @@ zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zklean_upgrade_gate_trace	
 zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zklean_floor_gates_bushel_upgrades	heavy	-	--nocapture
 agile-machine	panzk-zkvm	lib	-	agile_verifier::	light	-	-
 agile-account	panzk-zkvm	lib	-	solana_squared::agile::	light	-	-
+#cannot-run	agile-account	solana-squared-node	test:multi_node_e2e	agile::an_account_outlives_its_verifiers	its eight certificates passed 22.7 GB of memory without one run finishing: the admission of the chain's verifier has 262,144 rows of facts, that of the two-round protocol 524,288
 structured	dsig-slab	test:structured_kernels	-	-	light	-	-
 structured	dsig-catena	test:slab_kernels	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	--nocapture
 structured	dsig-catena	test:wregion_exact64	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
@@ -613,3 +615,41 @@ census	dragons-breath-core	all	-	-	light	-	-
 census	panzk-voleith	all	-	-	light	-	-
 census	panzk-xorand	all	-	-	light	-	-
 census	panzk-passkey-wasm	all	-	-	light	-	-
+zolean-forgeries	panzk-zkvm	lib	-	zolean::tests:: zolean::search::tests:: zolean::runtime_bundle_ zklean::tests::	light	-	-
+zolean-forgeries	panzk-zkvm	lib	-	zolean::native::tests:: zolean::lean_ffi::	light	-	-
+zkhol-kernel	panzk-zkvm	lib	-	zkhol:: floor_hol::tests::	light	-	-
+bushel-host	panzk-zkvm	lib	-	bushel_host::tests::	light	-	-
+bushel-host	panzk-zkvm	lib	-	bushel_host::op_bond::tests:: bushel_host::pay_vault::tests::	light	-	-
+bushel-tabs	panzk-zkvm	lib	-	tab::tests::	light	-	-
+bushel-caps	panzk-zkvm	lib	-	cap_fold::tests::	light	-	-
+bushel-receipts	panzk-zkvm	lib	-	co_receipt::tests:: residual_membrane::tests:: soonvar:: defeasible_intent::tests::	light	-	-
+bushel-lair	panzk-zkvm	lib	-	lair::	light	-	-
+bushel-umem	panzk-zkvm	lib	-	prefix_umem catena_umem::tests:: mmr::tests::	light	-	-
+semvm-experiments	panzk-zkvm	lib	-	captp_vat::tests::	light	-	-
+semvm-experiments	panzk-zkvm	lib	-	rv64im_gpt::tests::	light	-	-
+semvm-experiments	panzk-zkvm	lib	-	eqsat_cfg::tests::	light	-	-
+semvm-experiments	panzk-zkvm	lib	-	anchor_powercall::	light	-	-
+semvm-experiments	panzk-zkvm	lib	-	dag_pcd::tests:: gigacircuit_ram::tests:: fixed_point_recursion::	light	-	-
+semvm-experiments	panzk-zkvm	lib	-	proof_compiler::tests::	light	-	-
+semvm-experiments	panzk-zkvm	lib	-	zkml_oracle::tests:: dark_batch::tests:: spine_sheetpan::tests:: bundle::tests:: layerless_bridge::tests:: pool5_cell_port::tests::	light	-	-
+spined	panzk-zkvm	lib	-	spined::tests:: spined::journal::tests::	light	-	-
+word-ivc	panzk-zkvm	lib	-	word_ivc::calls::tests:: word_ivc::arena::projection::tests:: fresh_seed_tests:: sbpf_zk_exec::address::tests:: solana_slot::account_proof::tests::	light	-	-
+zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	a_daemon_takes_the_interface	light	-	-
+zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zkhol_floor_gates zklean_floor_checker	heavy	-	-
+vk-refine	panzk-zkvm	test:zklean_vk_refinement	-	vk_refinement_costs vk_admission_witness_shapes	light	-	-
+vk-refine	panzk-zkvm	test:zklean_vk_refinement	-	vk_registry_admits_by_proof vk_admission_one	heavy	-	-
+semvm	panzk-zkvm	test:sem_vm_chacha	-	-	light	-	-
+semvm	panzk-zkvm	test:sem_vm_payment	-	-	light	-	-
+semvm	panzk-zkvm	test:hosted_block_solver	-	-	light	-	-
+semvm	panzk-zkvm	test:hiding_attacks	-	the_hiding_sponge the_oblivious_entry	light	-	-
+semvm	panzk-zkvm	test:cycle_tab	-	tab_escrow_cycle	light	-	-
+bushel-caps	panzk-zkvm	test:stateless_gap_clock_wheel_lease	-	-	light	-	-
+bushel-caps	panzk-zkvm	test:uniform_blind_vc_bench	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:authority_plans	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:evidence_plans	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:hol_diamond	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:hol_library	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:hol_call	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:upgrade_publication	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:proof_repository	-	-	light	-	-
+bushel-umem	panzk-zkvm	test:pool5_joinsplit_poi	-	poi_inclusion_exclusion	light	-	-

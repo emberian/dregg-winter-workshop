@@ -1,6 +1,6 @@
 # A row permutation changes which Quarter messages can be hidden
 
-**Follow-up.** The [row argument](row-argument.md) rules out the mixed lane disclosure for generic hiding. The [measured experiment](../WORKSHOP_STATE.md) batches the word claim separately.
+**Follow-up.** The [row argument](row-argument.md) rules out the mixed lane disclosure for generic hiding. The [measured experiment](../notes/workshop-state-2026-12-15.md) batches the word claim separately.
 
 Pair adjacent rows and fold the five remaining row variables by ordinary
 partial sumcheck. On the [Quarter](recursive-proof-budget.md#where-bilinear-compression-helps)

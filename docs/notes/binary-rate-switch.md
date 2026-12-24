@@ -1,6 +1,6 @@
 # A binary WHIR transition for Quarter
 
-These costs use the unshortened layout. [Shortening](../WORKSHOP_STATE.md) lowers the clear projection to 18,240 B and the second-tree break-even cost to 15,920 B, holding the leaf saving fixed.
+These costs use the unshortened layout. [Shortening](workshop-state-2026-12-15.md) lowers the clear projection to 18,240 B and the second-tree break-even cost to 15,920 B, holding the leaf saving fixed.
 
 **Keep the first projection clear at this size.** On the experimental
 [32-row layout](../foundations/row-argument.md), sending the 512-element

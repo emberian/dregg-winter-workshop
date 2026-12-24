@@ -28,9 +28,9 @@ has another, for everybody: wallets read it. A manifest with a query in its `l1_
 
 ```sh
 export SOLANA_SQUARED_L1_RPC_URL=https://devnet.helius-rpc.com HELIUS_API_KEY_FILE=~/.helius-key
+scripts/emit-all --for solana-squared-node panzk/solana-squared-l1     # what the node is compiled from, and the verifiers that the keys are made of
 (cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
 cargo build --release --locked -p solana-squared-node
-scripts/emit-all panzk/solana-squared-l1     # the verifiers that the keys are made of
 
 # 1. The program. The deploy key pays about 2.7 SOL of rent, and 2.7 more until the deploy is over.
 solana -ud -k <deployer.json> program deploy --program-id <program.json> --upgrade-authority <deployer.json> \

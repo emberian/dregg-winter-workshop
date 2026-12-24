@@ -26,9 +26,9 @@ Keep a provider's API key in a file that only its owner reads and name the file 
 
 ```sh
 export SOLANA_SQUARED_L1_RPC_URL=https://devnet.helius-rpc.com HELIUS_API_KEY_FILE=~/.helius-key
+scripts/emit-all --for solana-squared-node panzk/solana-squared-l1     # what they are compiled from: localnet.md says what you need
 (cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
 cargo build --release --locked -p solana-squared-node
-scripts/emit-all panzk/solana-squared-l1
 
 # 1. The program. About 3 SOL of rent, and as much again until the deploy is over.
 solana -ud -k <deployer.json> program deploy --program-id <program.json> \
