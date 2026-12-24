@@ -93,6 +93,8 @@ export type OneTimeFeature = { readonly [OneTime]: {
   readonly version: "1.0.0";
   /** What the wallet's account is under in a ledger whose proof checks the signatures. */
   readonly key: (account: WalletAccount) => Promise<Uint8Array>;
+  /** Note that a page of the wallet's own made that account, which was not there, so that nothing was signed for it. Of another site it says nothing. */
+  readonly made: (account: WalletAccount) => Promise<void>;
   /** Sign an update of it: lamports to L1, into a link, or out of one. The wallet keeps count of its keys. */
   readonly sign: (input: { account: WalletAccount; update: Record<string, unknown> }) => Promise<SignedUpdate>;
 } };
@@ -196,6 +198,7 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
       } },
       [OneTime]: { version: "1.0.0" as const,
         key: async account => { own(account); return unhex(await transport.request({ method: "oneTimeKey" }) as string); },
+        made: async account => { own(account); await transport.request({ method: "madeOneTime" }); },
         sign: async ({ account, update }) => {
           const r = await transport.request({ method: "sign", account: own(account).address, request: { update } }) as { auth: string[]; from: string; to: string | null; slot: string; tx: string; paid?: Record<string, unknown> | null; change?: Record<string, unknown> | null };
           return { auth: r.auth.map(unhex), from: r.from, to: r.to, slot: r.slot, tx: r.tx, paid: r.paid ?? null, change: r.change ?? null };

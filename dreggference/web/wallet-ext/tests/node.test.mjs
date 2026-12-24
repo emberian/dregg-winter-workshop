@@ -47,7 +47,7 @@ test("the wallet keeps which one-time keys signed, in each vault, before it give
   const kept = new Map([["network", net(h("aa", 32))]]), told = [], signed = [];
   let slot = "7", fails = false;
   // A module that takes the first nonce from the account's on that it is not told of, as `plan` does.
-  const next = (now, l) => l.reduce((n, x) => BigInt(x) >= n ? BigInt(x) + 1n : n, BigInt(now)).toString();
+  const next = (now, l = []) => l.reduce((n, x) => BigInt(x) >= n ? BigInt(x) + 1n : n, BigInt(now)).toString();
   const core = { open() {}, takeJob: () => undefined, call(r) {
     if (r === "account") return { address: "me" };
     if (r.oneTimeKeyIn) return "key of " + r.oneTimeKeyIn.vault;
@@ -56,7 +56,7 @@ test("the wallet keeps which one-time keys signed, in each vault, before it give
     if (r.review) return { title: "", effects: [], shown: "s", refused: null };
     if (r.authorize) {
       const u = r.authorize.request.update, link = u.what.give?.link, vault = r.authorize.pins.vault;
-      told.push([u.slot, [...u.signed], link && [...link.signed]]);
+      told.push([u.slot, u.signed && [...u.signed], link && [...link.signed ?? []]]);
       const uses = [{ account: "at key of " + vault, nonce: next(u.nonce, u.signed), digest: "d" + u.slot + u.salt }];
       if (link) uses.push({ account: "link " + link.seed + vault, nonce: next(link.nonce, link.signed), digest: "l" + u.slot });
       signed.push(...uses);
@@ -69,12 +69,13 @@ test("the wallet keeps which one-time keys signed, in each vault, before it give
   globalThis.fetch = async () => new Response(JSON.stringify({ ok: { seq: "1", slot } }));
   try {
     const sign = (nonce, salt, what = { leave: { to: "x" } }) => wallet.approve({ update: { nonce, salt, what, slot: "0" } }), give = { give: { link: { seed: "5e", nonce: "0" } } };
+    await wallet.madeOneTime();
     await sign("3", "x"); slot = "8"; await sign("3", "x"); slot = "9"; await sign("3", "x", give); slot = "10"; await sign("3", "x", give);
     assert.deepEqual(told, [["7", [], undefined], ["8", ["3"], undefined], ["9", ["3", "4"], []], ["10", ["3", "4", "5"], ["0"]]], "the slot is the node's when the user has said yes");
     // Two at once, and another network at the same nonce.
     await Promise.all([sign("3", "y"), sign("3", "z")]);
     kept.set("network", net(h("bb", 32))); await sign("3", "x");
-    assert.deepEqual(told.at(-1), ["10", [], undefined], "in another vault nothing was signed yet");
+    assert.deepEqual(told.at(-1), ["10", undefined, undefined], "of an account in another vault, which it did not make, the wallet does not say that nothing was signed");
     const keys = signed.map(u => u.account + "/" + u.nonce);
     assert.equal(new Set(keys).size, keys.length, "no one-time key has signed twice");
     // What cannot be kept is not given.

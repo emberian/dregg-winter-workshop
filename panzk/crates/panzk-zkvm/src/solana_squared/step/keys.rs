@@ -48,18 +48,19 @@ pub struct Plan {
     pub leg: u64,
 }
 
-/// What a holder signs next, whose account is at the nonce `now`: Lean `Signs`, so no one-time key signs two messages. `signed` are the nonces that it knows it signed for. `None`: the generation has
-/// none left for this.
+/// What a holder signs next, whose account is at the nonce `now` (Lean `planned`): so that no one-time key signs two messages (`Signs`, `planned_leg_is_new`). `signed` are the nonces that were signed for, by a holder who has the list since the
+/// account was made; without a list (`None`) it does not know, also where the ledger has seen nothing yet. `None` comes back where the generation has none left for this.
 ///
 /// * A leg has a nonce of its own, though it be the same payment again: nobody took the last one, and the ledger takes this.
 /// * A change of key is one message for each `choice` of the next key, for a nonce that signs nothing else. So it may be signed again and again, by whoever has the secret.
-/// * When the account has gone past what was signed here, somebody else holds the secret too, on another device say, and may have signed what nobody took. Then the key changes, and nothing that was signed
-///   before counts. Two who do that at once begin at places of the new key that they draw (`draw`).
-pub fn plan(now: u64, signed: &[u64], choice: u32, draw: u64) -> Option<Plan> {
-    let of = now / GENERATION;
+/// * Whoever has no list, or finds that the account has gone past it, is not alone with the secret: it was on another device, say, which may have signed what nobody took. Then the key changes, and nothing
+///   that was signed before counts. Two who do that at once begin at places of the new key that they draw (`draw`).
+pub fn plan(now: u64, signed: Option<&[u64]>, choice: u32, draw: u64) -> Option<Plan> {
+    let (of, whole) = (now / GENERATION, signed.is_some());
+    let signed = signed.unwrap_or_default();
     let after = |g: u64| signed.iter().copied().filter(|n| n / GENERATION == g && place_of(*n) < CHANGE_PLACES).max().map(|n| n + 1);
     let next = after(of).map_or(now, |n| n.max(now));
-    let known = now <= signed.iter().max().map_or(0, |n| n + 1);
+    let known = whole && now <= signed.iter().max().map_or(0, |n| n + 1);
     let changing = signed.iter().any(|n| *n >= now && n / GENERATION == of && place_of(*n) >= CHANGE_PLACES);
     if known && !changing && !due(next) {
         return Some(Plan { change: None, leg: next });

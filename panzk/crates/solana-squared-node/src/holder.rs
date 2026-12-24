@@ -6,7 +6,8 @@
 //! think of it, and no account comes to its last one-time key.
 //!
 //! A one-time key signs one message ([`plan`]). In each network the secret makes other keys, and what they signed for is kept: beside the secret's file, in `<file>.signed`, a line for each nonce with the
-//! network before it, written before the signature is given to anybody. Where that file is lost, or the secret is somewhere else too, the account changes its key before anything else.
+//! network before it, written before the signature is given to anybody. Whoever makes the account in a network notes that there ([`Holder::opened`]): before that nothing was signed. Where neither is in
+//! the file, or the account has gone past it, the secret was somewhere else too, and the account changes its key before anything else.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -25,21 +26,30 @@ use crate::wire::MempoolAction;
 /// How the ledger says that a key or its change has another's place: whoever signs has [`CHOICES`] keys to choose from.
 pub const TAKEN: &str = "another has the place of this key or of the change to it: sign the change to your next choice";
 
+/// In place of a nonce: the account was made in that network by whoever has the file.
+const OPENED: &str = "opened";
+
 /// The nonces that were signed for, in the ledger of one network.
 #[derive(Clone)]
 enum Signed {
+    /// Of a secret that nobody else has.
     Here(Arc<Mutex<Vec<u64>>>),
     File(PathBuf),
 }
 
 impl Signed {
-    /// Let `f` choose the next, by those there are, and keep them.
-    fn next<T>(&self, inst: &Root, f: impl FnOnce(&[u64]) -> Result<(Vec<u64>, T), String>) -> Result<T, String> {
+    /// Let `f` choose the next, by those there are, and keep them. It gets none where nobody knows whether something was signed.
+    fn next<T>(&self, inst: &Root, f: impl FnOnce(Option<&[u64]>) -> Result<(Vec<u64>, T), String>) -> Result<T, String> {
+        self.keep(inst, |had| f(had).map(|(more, t)| (more.iter().map(u64::to_string).collect(), t)))
+    }
+
+    /// Add the words that `f` makes of the nonces there are.
+    fn keep<T>(&self, inst: &Root, f: impl FnOnce(Option<&[u64]>) -> Result<(Vec<String>, T), String>) -> Result<T, String> {
         match self {
             Signed::Here(l) => {
                 let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
-                let (more, t) = f(&l)?;
-                l.extend(more);
+                let (more, t) = f(Some(&l))?;
+                l.extend(more.iter().filter_map(|n| n.parse::<u64>().ok()));
                 Ok(t)
             }
             Signed::File(path) => {
@@ -50,14 +60,17 @@ impl Signed {
                 file.lock().map_err(why)?;
                 let (mut text, name) = (String::new(), hex::encode(&wide(inst)[..32]));
                 file.read_to_string(&mut text).map_err(why)?;
-                let mut had = vec![];
+                let mut had: Option<Vec<u64>> = None;
                 for line in text.lines() {
                     let (of, n) = line.split_once(' ').ok_or_else(|| format!("{}: not a line of it: {line}", path.display()))?;
                     if of == name {
-                        had.push(n.parse().map_err(|_| format!("{}: not a nonce: {n}", path.display()))?);
+                        let had = had.get_or_insert_default();
+                        if n != OPENED {
+                            had.push(n.parse().map_err(|_| format!("{}: not a nonce: {n}", path.display()))?);
+                        }
                     }
                 }
-                let (more, t) = f(&had)?;
+                let (more, t) = f(had.as_deref())?;
                 file.write_all(more.iter().map(|n| format!("{name} {n}\n")).collect::<String>().as_bytes()).map_err(why)?;
                 file.sync_all().map_err(why)?;
                 if new && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -109,6 +122,11 @@ impl Holder {
         let seed = seed_of(&secret, inst);
         let first = Keys::new(seed).vk();
         Holder { seed, inst: *inst, signed, first, account: home_of(&first, None, &PLAIN, 0) }
+    }
+
+    /// Note that this holder has made the account, which was not there: so nothing was signed for it.
+    pub fn opened(&self) -> Result<(), String> {
+        self.signed.keep(&self.inst, |had| Ok((if had.is_none() { vec![OPENED.into()] } else { vec![] }, ())))
     }
 
     /// The keys that the account has as the ledger says it is.
@@ -223,7 +241,7 @@ mod tests {
     }
 
     /// **A payment that misses its batch is signed with the next one-time key, as often as it takes, and the account goes on.** The file knows it after a restart. Without the file the account has another
-    /// key first.
+    /// key first, also when no payment of it ever reached the ledger: the one that was lost was signed with the first key.
     #[test]
     fn what_was_signed_is_not_signed_again() {
         let (dir, inst) = (tempfile::tempdir().unwrap(), [7; 4]);
@@ -231,6 +249,7 @@ mod tests {
         crate::config::write_secret_0600(&path, &[9; 32]).unwrap();
         let h = Holder::load(&path, &inst).unwrap();
         let ledger = at(&h, 0, &[]);
+        h.opened().unwrap();
         let lost: Vec<u64> = (0..5).map(|_| h.turn(ledger.get(&h.account).unwrap().as_vk().unwrap(), 0).unwrap().nonce).collect();
         assert_eq!(lost, [0, 1, 2, 3, 4]);
         let again = Holder::load(&path, &inst).unwrap();
@@ -239,5 +258,13 @@ mod tests {
         std::fs::remove_file(dir.path().join("user.key.signed")).unwrap();
         let (after, turn) = taken(&again, &ledger, 0, 4).unwrap();
         assert!(turn.change.is_some() && nonce(&after, &h) > 1_024);
+        // Another device, with the secret and no list, before the ledger has had anything; and what that one noted says nothing of another network.
+        let elsewhere = dir.path().join("copy.key");
+        crate::config::write_secret_0600(&elsewhere, &[9; 32]).unwrap();
+        let copy = Holder::load(&elsewhere, &inst).unwrap();
+        let (after, turn) = taken(&copy, &at(&copy, 0, &[]), 0, 5).unwrap();
+        assert!(turn.change.is_some() && nonce(&after, &copy) > 1_024);
+        let other = Holder::load(&elsewhere, &[8; 4]).unwrap();
+        assert!(other.turn(at(&other, 0, &[]).get(&other.account).unwrap().as_vk().unwrap(), 0).unwrap().change.is_some());
     }
 }

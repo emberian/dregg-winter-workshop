@@ -13,6 +13,8 @@ the wallet, and everything it signs counts, taken or not, in every ledger that i
   it has the same secrets in two instances, and then the first is false: `tooth_one_tree_in_two_instances`.
 * `the_next_is_taken`, `a_new_holder_changes_its_key`: and it is never stuck. Whatever it signed and nobody took, the ledger takes a leg for its next nonce, or a change of key, as long as the generation
   has one left; and one who does not know what was signed takes the last nonce but one, which signs changes of key alone (`changeKeys`), and then has keys that nothing was signed with.
+* `planned`: what a wallet signs next, of the nonces that it has a list of (`step::keys::plan`, which the web wallet and the command line sign by). `planned_leg_is_new`: never a leg for a nonce of its
+  list. `without_a_list_the_key_changes`: whoever has no list signs a change of key first, also where the ledger has seen nothing of the account.
 * `tried_again_is_done_once`: an update that is signed again for a later batch is the same transaction, so of two tries that both reach the ledger one is taken.
 -/
 
@@ -175,6 +177,113 @@ theorem a_new_holder_changes_its_key {cfg : Config} (bc : BookCfg H Q cfg) {inst
   simp only [firstOfNext, generation, keyDepth] at e ⊢
   omega
 
+/-! ## What a wallet signs next -/
+
+/-- The first place of a generation that a holder signs no leg with: those from here to the way out are for its change of key, one for each next key it may choose. -/
+def changePlaces : Nat := legKeys + 1 - 16
+/-- The place from which a holder changes its key, long before it has to. -/
+def changeFrom : Nat := 768
+/-- How far into a new key a holder begins, at most. -/
+def jump : Nat := 256
+
+/-- The nonce after the last leg that a list has in the generation `g`; `0` where it has none. -/
+def afterLeg (g : Nat) : List Nat → Nat
+  | [] => 0
+  | n :: l => if n / 2 ^ keyDepth = g ∧ n % 2 ^ keyDepth < changePlaces then max (n + 1) (afterLeg g l) else afterLeg g l
+
+/-- The nonce after the newest of a list. -/
+def afterAll : List Nat → Nat
+  | [] => 0
+  | n :: l => max (n + 1) (afterAll l)
+
+/-- Where the legs of the generation `g` go on that a list has, or where a holder begins in it who has none there. -/
+def legIn (g : Nat) (l : List Nat) (draw : Nat) : Nat := if afterLeg g l = 0 then g * 2 ^ keyDepth + draw % jump else afterLeg g l
+
+/-- What a holder signs next, whose account is at `now`: a change of key, if one is due, and a leg. `signed` is its list of the nonces that were signed for since the account was made, if it has one. A change
+is for the `choice`th next key, and where the new key begins is drawn. -/
+def planned (now : Nat) (signed : Option (List Nat)) (choice draw : Nat) : Option (Option Nat × Nat) :=
+  let l := signed.getD []
+  let g := now / 2 ^ keyDepth
+  let next := max (afterLeg g l) now
+  let change := g * 2 ^ keyDepth + (legKeys - choice)
+  let leg := legIn (g + 1) l draw
+  if signed.isSome ∧ now ≤ afterAll l ∧ (∀ n ∈ l, now ≤ n → n / 2 ^ keyDepth = g → n % 2 ^ keyDepth < changePlaces) ∧ next % 2 ^ keyDepth < changeFrom then some (none, next)
+  else if choice < 16 ∧ now ≤ change ∧ leg / 2 ^ keyDepth = g + 1 ∧ leg % 2 ^ keyDepth < changePlaces then some (some change, leg)
+  else none
+
+theorem afterLeg_past {g : Nat} : ∀ {l : List Nat} {n : Nat}, n ∈ l → n / 2 ^ keyDepth = g → n % 2 ^ keyDepth < changePlaces → n < afterLeg g l
+  | m :: l, n, h, e, p => by
+    simp only [afterLeg]
+    rcases List.mem_cons.1 h with rfl | h
+    · rw [ite_eq_left ⟨e, p⟩]; omega
+    · have := afterLeg_past h e p
+      split <;> omega
+
+/-- It is of that generation, where there is one. -/
+theorem afterLeg_of {g : Nat} : ∀ {l : List Nat}, afterLeg g l ≠ 0 → afterLeg g l / 2 ^ keyDepth = g
+  | [], h => absurd rfl h
+  | n :: l, h => by
+    simp only [afterLeg] at h ⊢
+    split
+    · rename_i c
+      by_cases z : afterLeg g l = 0
+      · rw [z, Nat.max_eq_left (Nat.zero_le _)]
+        simp only [keyDepth, changePlaces, legKeys] at c ⊢; omega
+      · have := afterLeg_of z
+        rcases Nat.le_total (n + 1) (afterLeg g l) with le | le
+        · rw [Nat.max_eq_right le]; exact this
+        · rw [Nat.max_eq_left le]
+          simp only [keyDepth, changePlaces, legKeys] at c ⊢; omega
+    · rename_i c
+      rw [ite_eq_right c] at h
+      exact afterLeg_of h
+
+/-- **A wallet signs no leg for a nonce of its list**, whatever became of what it signed. -/
+theorem planned_leg_is_new {now : Nat} {signed : Option (List Nat)} {choice draw : Nat} {p : Option Nat × Nat} (h : planned now signed choice draw = some p) : p.2 ∉ signed.getD [] := by
+  intro mem
+  simp only [planned] at h
+  split at h
+  · rename_i c
+    obtain rfl := Option.some.inj h
+    generalize signed.getD [] = l at *
+    have of : max (afterLeg (now / 2 ^ keyDepth) l) now / 2 ^ keyDepth = now / 2 ^ keyDepth := by
+      rcases Nat.le_total (afterLeg (now / 2 ^ keyDepth) l) now with le | le
+      · rw [Nat.max_eq_right le]
+      · rw [Nat.max_eq_left le]
+        by_cases z : afterLeg (now / 2 ^ keyDepth) l = 0
+        · rw [z] at le ⊢; rw [Nat.le_zero.1 le]
+        · exact afterLeg_of z
+    have := afterLeg_past mem of (Nat.lt_trans c.2.2.2 (by decide))
+    dsimp only at this; omega
+  · split at h
+    · rename_i c
+      obtain rfl := Option.some.inj h
+      generalize signed.getD [] = l at *
+      have past := afterLeg_past mem c.2.2.1 c.2.2.2
+      dsimp only [legIn] at past
+      split at past <;> omega
+    · cases h
+
+/-- **Whoever has no list changes the key first**: what it signs is a change of key, for a place that signs no leg, and then a leg with the next key. So it is wherever the account is, at nonce 0 too: that the
+ledger has seen nothing does not say that nothing was signed. -/
+theorem without_a_list_the_key_changes {now choice draw : Nat} {p : Option Nat × Nat} (h : planned now none choice draw = some p) :
+    ∃ c, p.1 = some c ∧ c / 2 ^ keyDepth = now / 2 ^ keyDepth ∧ changePlaces ≤ c % 2 ^ keyDepth ∧ p.2 / 2 ^ keyDepth = now / 2 ^ keyDepth + 1 := by
+  simp only [planned, Option.isSome_none, Bool.false_eq_true, false_and, ite_false] at h
+  split at h
+  · rename_i c
+    obtain rfl := Option.some.inj h
+    refine ⟨_, rfl, ?_, ?_, c.2.2.1⟩
+    · have := c.1; simp only [keyDepth, legKeys]; omega
+    · have := c.1; simp only [keyDepth, legKeys, changePlaces]; omega
+  · cases h
+
+/-- And there is something to sign, as long as the account's key is not at its end. -/
+theorem without_a_list_there_is_a_next (now draw : Nat) (left : now % 2 ^ keyDepth ≤ legKeys) : (planned now none 0 draw).isSome := by
+  have d : draw % jump < 256 := Nat.mod_lt _ (by decide)
+  simp only [planned, Option.isSome_none, Bool.false_eq_true, false_and, ite_false, Option.getD_none, legIn, afterLeg, ite_true]
+  rw [ite_eq_left (by simp only [keyDepth, legKeys, changePlaces] at left ⊢; omega)]
+  rfl
+
 /-- **Tried again, done once.** What a holder signs again for a later batch is a leg of the same transaction, whose digest says nothing of the nonce or the slot. When a try is taken, the ledger refuses the
 others, whatever verifiers it has and whenever they come. -/
 theorem tried_again_is_done_once {cfg : Config} {be : Backend P} : ∀ (acts : List (Action P)) {s m t : L2State} {e again : Exec P}, apply cfg be s (.exec e) = some m → applyAll cfg be m acts = some t →
@@ -212,6 +321,7 @@ where
       | refund d => obtain ⟨_, _, rfl⟩ := refund_some e; exact m
       | tick => obtain rfl := (Option.some.inj e).symm; exact m
 
-#assert_std_axioms Signs.once one_message_a_key keys_were_made one_message_a_key_in_its_keys nextOf_ge nextOf_new the_next_is_taken a_new_holder_changes_its_key tried_again_is_done_once
+#assert_std_axioms Signs.once one_message_a_key keys_were_made one_message_a_key_in_its_keys nextOf_ge nextOf_new the_next_is_taken a_new_holder_changes_its_key planned_leg_is_new
+  without_a_list_the_key_changes without_a_list_there_is_a_next tried_again_is_done_once
 
 end PanZk.Zkvm.SolanaSquared.Book

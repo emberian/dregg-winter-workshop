@@ -57,6 +57,7 @@ export type PageRequest =
   | { method: "verifyZodaLight"; package: string }
   | { method: "verifyRecovery"; recovery: Record<string, unknown> }
   | { method: "oneTimeKey" }
+  | { method: "madeOneTime" }
   | { method: "receive"; nonce: string }
   | { method: "notes"; of: ShieldedAccount }
   | { method: "claims"; of: Record<string, unknown> }
@@ -283,6 +284,8 @@ export class Wallet {
     switch (r.method) {
       // As public as the address: anybody sees what an account of the ledger is under.
       case "oneTimeKey": await this.#unlocked(origin); return this.oneTimeKey();
+      // Another site's word for it is not taken: its account gets its next key first, which is right whoever made it.
+      case "madeOneTime": await this.#unlocked(origin); if (this.own) await this.madeOneTime(); return null;
       case "verifyZodaLight": {
         const pinned = (await this.network())?.anchor;
         if (!pinned) throw new Error("No committee is pinned in the wallet's settings.");
@@ -402,15 +405,24 @@ export class Wallet {
   }
 
   /** Tell `update` for which nonces the wallet signed in its account, and in a link's. The module takes one that nothing was signed for (`step/keys.rs` `plan`): a one-time key signs one message, and what
-   *  no batch took is signed again with the next. */
+   *  no batch took is signed again with the next. Of an account that this wallet did not make it knows nothing until it has signed: the account gets its next key first. */
   async #knows(update: Record<string, unknown>): Promise<SignedFor> {
     const vault = (await this.network())?.vault, all = (await this.store.get("signed") ?? {}) as SignedFor;
     if (!vault) throw new Error("No network is pinned.");
-    const of = (account: string) => Object.keys(all[vault + "/" + account] ?? {});
+    const of = (account: string) => { const l = all[vault + "/" + account]; return l && Object.keys(l); };
     update.signed = of(this.core.call<string>({ accountAt: { key: await this.oneTimeKey() } }));
     const link = Object.values(update.what as Record<string, { link?: Record<string, unknown> } | null>)[0]?.link;
     if (link) link.signed = of(this.core.call<{ address: string }>({ link: { vault, seed: link.seed } }).address);
     return all;
+  }
+
+  /** The wallet has made its account under one-time keys in the pinned network, which had none there: so nothing was signed for it. */
+  madeOneTime(): Promise<void> {
+    return this.#write(() => alone(async () => {
+      const all = (await this.store.get("signed") ?? {}) as SignedFor, account = this.core.call<string>({ accountAt: { key: await this.oneTimeKey() } });
+      all[(await this.network())!.vault + "/" + account] ??= {};
+      await this.store.set("signed", all);
+    }));
   }
 
   /** Keep what the keys signed, before anybody is given it. */

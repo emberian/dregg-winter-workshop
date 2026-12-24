@@ -57,7 +57,7 @@ const pinsOf = ({ bridge, vault, chain, instance, solana, programs, sealers }: N
 /** The ledger as anybody reads it. */
 function reader(core: Core, network: Network): Ledger {
   const nobody = async () => { throw new Error("Connect the wallet first."); };
-  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, claims: nobody, oneTimeKey: nobody, receive: nobody, letters: nobody, pieces: nobody, readsLetters: () => false }, names);
+  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, claims: nobody, oneTimeKey: nobody, madeOneTime: nobody, receive: nobody, letters: nobody, pieces: nobody, readsLetters: () => false }, names);
 }
 
 /** Where this page keeps what a wallet did on a network: the network's vault, and the wallet's address. The seeds of its links are in it. */
@@ -86,6 +86,7 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
     holdings: async of => shows() ? [...await wallet.features["solanasquared:shielded"].notes(of)] : [],
     claims: async of => { if (!ours && !shows()) throw new Error("Show your notes on the page Swap first. Your claims are among them."); return [...await wallet.features["solanasquared:shielded"].claims(of)]; },
     oneTimeKey: () => key ??= oneTimeKeyOf(wallet).catch(e => { key = undefined; throw e; }),
+    madeOneTime: async () => { const account = wallet.accounts[0]; if (account) await wallet.features["solanasquared:oneTime"].made(account); },
     letters: letters => wallet.features["solanasquared:names"].letters(letters), readsLetters: () => ours || shows(),
     pieces: async pieces => wallet.features["solanasquared:pieces"].held(pieces),
     receive: async nonce => hex((await wallet.features["solanasquared:receive"].address(nonce)).address),

@@ -896,21 +896,23 @@ fn a_payment_is_signed_again_with_the_next_one_time_key() {
 fn a_holder_has_a_next() {
     use super::{CHANGE_PLACES, JUMP, Plan, plan, plan_shared};
     let leg = |leg| Some(Plan { change: None, leg });
-    assert_eq!((plan(0, &[], 0, 9), plan(0, &[0, 1], 0, 9), plan(2, &[0, 1], 0, 9)), (leg(0), leg(2), leg(2)));
+    assert_eq!((plan(0, Some(&[]), 0, 9), plan(0, Some(&[0, 1]), 0, 9), plan(2, Some(&[0, 1]), 0, 9)), (leg(0), leg(2), leg(2)));
+    // Who has no list does not know that nothing was signed, though the ledger has seen nothing: its first message is a change of key.
+    assert_eq!(plan(0, None, 0, 5), Some(Plan { change: Some(1_022), leg: 1_029 }));
     // Somebody else has signed; the draw says where the next key begins.
-    assert_eq!(plan(3, &[0, 1], 0, JUMP + 9), Some(Plan { change: Some(1_022), leg: 1_033 }));
+    assert_eq!(plan(3, Some(&[0, 1]), 0, JUMP + 9), Some(Plan { change: Some(1_022), leg: 1_033 }));
     // The change was lost: it is the same one, and the leg after it another.
-    assert_eq!(plan(3, &[0, 1, 1_022, 1_033], 0, 77), Some(Plan { change: Some(1_022), leg: 1_034 }));
-    assert_eq!(plan(3, &[0, 1, 1_022, 1_033], 1, 77), Some(Plan { change: Some(1_021), leg: 1_034 }));
-    assert_eq!(plan(1_035, &[0, 1, 1_022, 1_033, 1_034], 0, 77), leg(1_035));
+    assert_eq!(plan(3, Some(&[0, 1, 1_022, 1_033]), 0, 77), Some(Plan { change: Some(1_022), leg: 1_034 }));
+    assert_eq!(plan(3, Some(&[0, 1, 1_022, 1_033]), 1, 77), Some(Plan { change: Some(1_021), leg: 1_034 }));
+    assert_eq!(plan(1_035, Some(&[0, 1, 1_022, 1_033, 1_034]), 0, 77), leg(1_035));
     // By many tries that were lost the change comes sooner.
     let tries: Vec<u64> = (0..768).collect();
-    assert_eq!(plan(0, &tries, 0, 0), Some(Plan { change: Some(1_022), leg: 1_024 }));
-    assert_eq!((plan(1_010, &[1_009], 0, 0).unwrap().change, plan(1_023, &[1_022], 0, 0)), (Some(1_022), None));
+    assert_eq!(plan(0, Some(&tries), 0, 0), Some(Plan { change: Some(1_022), leg: 1_024 }));
+    assert_eq!((plan(1_010, Some(&[1_009]), 0, 0).unwrap().change, plan(1_023, Some(&[1_022]), 0, 0)), (Some(1_022), None));
     // Any account, whatever is lost: what is signed is new, or a change.
     let (mut now, mut signed) = (0, vec![]);
     for i in 0..5_000u64 {
-        let p = plan(now, &signed, 0, i * 7).unwrap();
+        let p = plan(now, Some(&signed), 0, i * 7).unwrap();
         assert!(!signed.contains(&p.leg) && p.leg >= now && p.leg % 1_024 < CHANGE_PLACES && p.change.is_none_or(|c| c % 1_024 == 1_022 && c >= now));
         signed.extend(p.change);
         signed.push(p.leg);

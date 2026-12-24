@@ -147,6 +147,8 @@ export interface Party {
   claims(of: Record<string, unknown>): Promise<Claim[]>;
   /** What the wallet's account is under on a network that takes one-time keys. */
   oneTimeKey(): Promise<string>;
+  /** Note that the wallet has made that account, which was not there. */
+  madeOneTime(): Promise<void>;
   /** A payment address of the wallet. */
   receive(nonce: bigint): Promise<string>;
   /** The payment links among `letters` that are for this wallet. */
@@ -505,23 +507,25 @@ export class Ledger {
     if (n.oneTime) return this.#mine();
     const at = await this.dealsAt();
     let a = await this.#account(at);
-    if (!a && earns) {
+    const made = !a;
+    if (!a) {
       await this.#make(node, n, await this.wallet.oneTimeKey(), null);
       a = await this.#appears(() => this.#account(at)) ?? null;
-    } else if (!a || BigInt(a.lamports) < needs) {
+    }
+    if (a && !earns && (made || BigInt(a.lamports) < needs)) {
       for (let tries = 1; ; tries++) {
-        const from = await this.#mine(), s = await node.state(), some = BigInt(from.lamports) / 4n, short = needs - BigInt(a?.lamports ?? 0), lamports = some > short ? some : short;
+        const from = await this.#mine(), s = await node.state(), some = BigInt(from.lamports) / 4n, short: bigint = needs - BigInt(a.lamports), lamports = some > short ? some : short;
         this.#checked(n, s);
         if (!lamports || lamports + FEE > BigInt(from.lamports)) throw new Error("Your public account has not enough SOL for this.");
         const salt = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
         // Both accounts sign: the new one that it is paid, and the public one that it pays.
-        const paid = await this.wallet.approve({ update: { nonce: a?.nonce ?? "0", commitment: a?.commitment ?? PLAIN_STATE, key: a?.under ?? null, lamports, fee: 0n, what: { earn: { contract: here } }, slot: 0n, salt } }) as { auth: string[]; change: Change | null; slot: string };
+        const paid = await this.wallet.approve({ update: { nonce: a.nonce ?? "0", commitment: a.commitment ?? PLAIN_STATE, key: a.under ?? null, lamports, fee: 0n, what: { earn: { contract: here } }, slot: 0n, salt } }) as { auth: string[]; change: Change | null; slot: string };
         const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: from.nonce, slot: paid.slot, state: { same: from.commitment },
           deltas: [{ asset: "0", delta: -(lamports + FEE) }], tx: { step: { salt, exits: [], keys: [here, at] } } } });
         const { slot } = await node.next();
         try {
           const { seq } = await node.submit(changed(paid.change, { kind: "transfer_or_exit", salt: words(salt), from: words(here), from_new_commitment: words(from.commitment.slice(0, 64)), to: words(at), to_new_commitment: words(PLAIN),
-          to_new_vk: a ? null : words(await this.wallet.oneTimeKey()), exit_recipient_hex: null, lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: [signed.signature, ...paid.auth].join(","), signer_pubkey_hex: me }));
+          to_new_vk: null, exit_recipient_hex: null, lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: [signed.signature, ...paid.auth].join(","), signer_pubkey_hex: me }));
           await this.#until(node, n, BigInt(seq));
           await this.#note(crypto.randomUUID(), { title: "Set aside for contracts and agents", status: "done", seq: String(seq), moved: String(-(lamports + FEE)),
             detail: "It is in a second account of your wallet, which contracts and agents are dealt with from. The page of contracts shows it, and sends what is left to Solana." });
@@ -560,7 +564,7 @@ export class Ledger {
     const make = { kind: "create_account", vk: words(under), commitment: words(PLAIN), number: new U64(0n), signer_pubkey_hex: signer };
     for (let tries = 1; ; tries++) {
       const { slot } = await node.next();
-      try { const { seq } = await node.submit(make); await this.#until(node, n, BigInt(seq)); return seq; } catch (e) { if (!full(e) || tries === 5) throw e; await this.#after(node, slot); }
+      try { const { seq } = await node.submit(make); if (!signer) await this.wallet.madeOneTime(); await this.#until(node, n, BigInt(seq)); return seq; } catch (e) { if (!full(e) || tries === 5) throw e; await this.#after(node, slot); }
     }
   }
 
@@ -950,7 +954,12 @@ export class Ledger {
           const s = await this.wallet.approve({ rangeBurn: { at: m.clmm.address, range: id, acts: r.acts, liquidity, of: r.liquidity } });
           return { act: "burn_range", range: new U64(id), liquidity: new U64(liquidity), signature_hex: s.signature };
         });
-        await this.#appears(async () => BigInt((await mine()).r.acts) > BigInt(was.acts) || null);
+        const then = await this.#appears(async () => {
+          const r = (await this.#markets(node)).clmm.ranges.find(r => r.id === id);
+          return r ? BigInt(r.acts) > BigInt(was.acts) ? "owed" : null : "gone";
+        });
+        // Of a range that came to nothing there is nothing to collect.
+        if (then === "gone") return { seq: String((await this.#checked(n, await node.state()))!.seq), moved: "0", detail: "The range came to nothing." };
       }
       const before = await node.state();
       const { takes } = await this.#venue<{ takes: { lamports: string; tokens: string } }>(node, async () => {

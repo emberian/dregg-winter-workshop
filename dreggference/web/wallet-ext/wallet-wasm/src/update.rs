@@ -85,7 +85,8 @@ record! {
         commitment: Hex<50>,
         /// The key that the ledger has the account under. Without it, the first.
         key: Option<H32>,
-        /// The nonces of the account that the wallet signed for, in this network, whatever became of it. As the slot is, it is no part of what is shown.
+        /// The nonces of the account that the wallet signed for, in this network, whatever became of it; none where it does not know of all, since it did not make the account. As the slot is, it is no
+        /// part of what is shown.
         signed: Option<Vec<Num>>,
         /// Which of the account's next keys it goes over to when that is due: another where the ledger has no place for the first. As the slot is, it is no part of what is shown.
         choice: Option<Num>,
@@ -253,7 +254,7 @@ impl Update {
         self.whole()?;
         let at_link = |l: &Link| Ok::<_, String>(account(&solana_key(&step::account_at(&link_keys(&pins.vault.as_ref().ok_or(NO_VAULT)?.0, &l.seed.0).vk())), &me.public_key.0));
         // The number of the wallet's part where the next key begins is drawn when it signs, and is in nothing that is said here.
-        let next = plan(self.nonce.0, &nonces(&self.signed), 0, 0).ok_or("the account has one one-time key left, which takes its lamports out of a ledger that has ended")?;
+        let next = plan(self.nonce.0, self.signed.is_some().then(|| nonces(&self.signed)).as_deref(), 0, 0).ok_or("the account has one one-time key left, which takes its lamports out of a ledger that has ended")?;
         let (n, fee) = (sol(self.lamports.0), effect(Level::Pay, "Fee", sol(self.fee.0)));
         let (title, mut effects) = match &self.what {
             What::Leave { to } => {
@@ -327,7 +328,7 @@ impl Update {
         let (mut auth, mut uses, mut change) = (Vec::new(), Vec::new(), None);
         let now = later.as_deref().unwrap_or(&*first);
         let choice = u32::try_from(self.choice.map_or(0, |c| c.0)).map_err(|_| "not a choice")?;
-        let plan = plan(self.nonce.0, &nonces(&self.signed), choice, draw(0)).ok_or("The account has one one-time key left, which takes its lamports out of a ledger that has ended.")?;
+        let plan = plan(self.nonce.0, self.signed.is_some().then(|| nonces(&self.signed)).as_deref(), choice, draw(0)).ok_or("The account has one one-time key left, which takes its lamports out of a ledger that has ended.")?;
         let next = if let Some(n) = plan.change {
             let at = short(&here);
             let next = now.next(self.nonce.0, choice).ok_or("an account that has counted to its end")?;
