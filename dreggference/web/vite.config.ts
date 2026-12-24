@@ -7,6 +7,8 @@ const shaders = (): Plugin => ({ name: "wgsl", transform: (code, id) => id.endsW
 const headers = { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp" };
 
 export default defineConfig({
+  // The front has one page for each network, at its network's place. The page asks for its files beside itself, wherever that is.
+  base: "./",
   plugins: [shaders(), solid({ hot: false })],
   // The documentation is `docs/guide`, and the Build page shows a function of the caller program: both are above this directory.
   server: { host: "127.0.0.1", port: 5173, strictPort: true, headers, fs: { allow: [".", "../../docs/guide", "../../dsig-v2/crates/solana-squared-caller-sbf/src"] } },

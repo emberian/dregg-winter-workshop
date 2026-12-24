@@ -26,7 +26,7 @@ export function gateChecks() {
   };
 }
 export async function artifact(name: string): Promise<Uint8Array> {
-  const r = await fetch("/gate/" + name, { credentials: "omit", mode: "same-origin" });
+  const r = await fetch("gate/" + name, { credentials: "omit", mode: "same-origin" });
   if (!r.ok) throw Error("Missing " + name + ".");
   return new Uint8Array(await r.arrayBuffer());
 }

@@ -13,8 +13,12 @@ import walletModule from "./wasm/wallet.wasm?url";
 
 /** Where `solana-squared localnet up` serves wallets. */
 export const LOCAL = "http://127.0.0.1:18902";
-/** Where this page's own node is: a path is one of the page's own server. */
-export const HOME = new URL(import.meta.env.VITE_SOLANA2_NODE as string | undefined ?? LOCAL, location.href).href.replace(/\/$/, "");
+/** Where on its server this page is: `solana-squared front` has a page for each network, `/` for the first and `/play/` for one at `/play`, and each is of its own network's commit. */
+const PLACE = new URL(".", location.href).href;
+/** Where this page's own node is: a path is one beside the page. */
+export const HOME = new URL(import.meta.env.VITE_SOLANA2_NODE as string | undefined ?? LOCAL, PLACE).href.replace(/\/$/, "");
+/** The page of the network at `node`, if that is one of this site's. A page signs what the nodes of its commit take, so it serves no other network of the site. */
+const pageOf = (node: string): string | undefined => node.startsWith(location.origin + "/") && HOME.startsWith(location.origin + "/") ? node.replace(/node\/?$/, "") : undefined;
 
 /** Of one batch: who made it in which slot, by whose stake it is final, and what became of its sealed orders. `null` where the node does not know. */
 export type Block = { seq: number; slot: number; producer: number | null; producer_hex: string; slot_proof_checked: boolean; final: boolean };
@@ -40,7 +44,7 @@ async function places(): Promise<Place[]> {
   const r = await fetch("/networks", { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(20_000) });
   if (!r.ok || !r.headers.get("content-type")?.includes("json")) return [];
   const v = await r.json() as { ok?: { at: string; network: Record<string, unknown> | null }[] };
-  return (v.ok ?? []).flatMap(({ at, network: n }) => n && typeof n.name === "string" ? [{ url: new URL(at, home).href, name: n.name, runs: runsOf(n), vault: String(n.vault) }] : []);
+  return (v.ok ?? []).flatMap(({ at, network: n }) => n && typeof n.name === "string" ? [{ url: new URL(at, home.origin).href, name: n.name, runs: runsOf(n), vault: String(n.vault) }] : []);
 }
 
 /** Whether a URL is of the machine that reads it. */
@@ -75,8 +79,16 @@ export const checker = () => keyless ??= walletBytes().then(b => Core.load(b)).c
 const PINS = "solana2/pins", NODE = "solana2/node", RESTARTED = "solana2/restarted/";
 const pins = (): Record<string, string> => JSON.parse(localStorage.getItem(PINS) ?? "{}") as Record<string, string>;
 
+/** The node that this page begins with. An address with a place in it is of that place's network. The site's front door leads to the network of the last visit. */
+function begin(): string {
+  const last = localStorage.getItem(NODE) ?? HOME, page = pageOf(last);
+  if (page === undefined || page === PLACE) return last;
+  if (PLACE === location.origin + "/") location.replace(page + location.hash); else localStorage.setItem(NODE, HOME);
+  return HOME;
+}
+
 export function createChain() {
-  const [url, setUrl] = createSignal(localStorage.getItem(NODE) ?? HOME);
+  const [url, setUrl] = createSignal(begin());
   const [link, setLink] = createSignal<{ is: "connecting" | "up" } | { is: "down"; why: string }>({ is: "connecting" });
   const [network, setNetwork] = createSignal<Network>(), [stranger, setStranger] = createSignal<string>();
   const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<NodeState>();
@@ -196,8 +208,12 @@ export function createChain() {
     other: (what: keyof Runs) => networks().find(p => p.url !== url() && p.runs[what]),
     /** The network of this site whose vault's name begins with `tag`, as a link has it. `null` where there is none now: it is of another site, or was replaced by a new vault. */
     placed: (tag: string): Place | null => networks().find(p => p.vault.startsWith(tag)) ?? null,
-    /** Go to another network of this site. The wallet of this page is of one network at a time, so the page begins anew. */
-    go(to: string, hash = location.hash) { localStorage.setItem(NODE, to); location.hash = hash; location.reload(); },
+    /** Go to another network of this site, which has a page of its own. */
+    go(to: string, hash = location.hash) {
+      const page = pageOf(to) ?? PLACE;
+      localStorage.setItem(NODE, to);
+      if (page === PLACE) { location.hash = hash; location.reload(); } else location.assign(page + hash);
+    },
     /** Whether Solana has settled batch `seq`, and about how many seconds are left if not. */
     settles(seq: number): { done: boolean; seconds: number } { const v = status()?.vault?.seq ?? 0; return { done: v > seq, seconds: Math.max(1, seq - v + 1) * pace() }; },
     /** Who makes the batches, where that is not one sequencer. */

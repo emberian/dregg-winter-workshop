@@ -29,7 +29,7 @@ A network on this machine, from the repository's root:
     cargo build --release --locked -p solana-squared-node --bin solana-squared
     target/release/solana-squared localnet up --dir net --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 
-`VITE_SOLANA2_NODE` names another node at build time, and the page's Node view does so at run time. To hide who asks, give it the address of
+`VITE_SOLANA2_NODE` names another node at build time (`node` is the one beside the page, wherever the page is), and the page's Node view does so at run time. To hide who asks, give it the address of
 `solana-squared onion-gateway`.
 
 ## Check it

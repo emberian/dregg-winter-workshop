@@ -55,8 +55,7 @@ const ICONS: Record<string, string> = { wallet: "M4 7h14a2 2 0 0 1 2 2v8a2 2 0 0
 const Icon = (p: { of: string }) => <svg class="icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d={ICONS[p.of] ?? ICONS.more!} fill="none" stroke="currentColor" stroke-width={p.of === "more" ? 3 : 1.7} stroke-linecap="round" stroke-linejoin="round" /></svg>;
 /** The pages that another network of this site has and this one does not. */
 const beside = (chain: Chain) => ["cash", "markets", "agents", "optimize", "studio", "names", "credentials"].filter(v => !chain.runs()[NEEDS[v]!] && chain.other(NEEDS[v]!));
-// The site is one page, and what comes after # says which part of it. Whoever wrote the part as a path is taken there.
-if (!["/", "/index.html"].includes(location.pathname)) history.replaceState(null, "", "/#" + location.pathname);
+// The site is one page, and what comes after # says which part of it.
 const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/"); return { view, at: rest.join("/") }; };
 
 function App() {
@@ -85,7 +84,7 @@ function App() {
   return <>
     <a class="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById("main")!.focus(); }}>Skip to content</a>
     <header class="top">
-      <a class="brand" href="#/"><img src="/solana2.svg" width="28" height="28" alt="" /><span>Solana²</span></a>
+      <a class="brand" href="#/"><img src="solana2.svg" width="28" height="28" alt="" /><span>Solana²</span></a>
       <nav aria-label="Main"><For each={first()}>{id => <a href={"#/" + id} aria-current={view() === id && !nowhere() ? "page" : undefined}><Icon of={id} />{NAMES[id]}</a>}</For>
         <Show when={rest().length}><details class="menu" ref={more}><summary data-here={(!nowhere() && rest().includes(view())) || undefined}><Icon of="more" />More</summary>
           <div><For each={rest()}>{id => <a href={"#/" + id} aria-current={view() === id && !nowhere() ? "page" : undefined}>{NAMES[id]}<small>{FOR[id]}</small></a>}</For></div></details></Show></nav>

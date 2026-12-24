@@ -71,7 +71,7 @@ client. The nodes, the faucet and the front are user services of the machine tha
 
 ```sh
 # The app, for a node on its own server.
-(cd dreggference/web && npm ci && npm run build:wasm && VITE_SOLANA2_NODE=/node npm run build)
+(cd dreggference/web && npm ci && npm run build:wasm && VITE_SOLANA2_NODE=node npm run build)
 
 # <dir>/front.toml
 bind_addr = "<address on the private network>:47931"
@@ -198,7 +198,7 @@ committee, on a Solana runtime beside its nodes. Markets, layers, contracts, nam
 * `solana-squared bounty keep` keeps a contract open to improvements. Its principal is a multiple of what the circuit pays at a time, and the site needs `contracts/` from `bounty offers`.
 * It has no agent. An agent waits for the draws of blocks, which producers make, and a network of producers whose gap between two blocks is longer than the vault's window (100 slots there) while a
   deposit waits stops settling for good.
-* The wallet's module and the nodes have to be of commits that sign the same: rebuild both together.
+* The wallet's module and the nodes have to be of commits that sign the same. So the Playground has a page of its own, at `/play/`, of its nodes' commit (`web_root` of its `[[also]]`), and one of the two networks can be renewed without the other.
 
 ## What it costs
 

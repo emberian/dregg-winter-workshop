@@ -134,7 +134,7 @@ The vault takes no batch that leaves an entry behind for longer than its window 
 One process faces the outside: `solana-squared front`. It serves the built web app at `/` and, under `/node`, what a browser needs of the light client. It has no key. When it begins to listen it has given up all files and all TCP ports but its own few, by Landlock, and it does not start on a kernel without version 4 of that. On another system than Linux it serves only the machine it runs on: an address of 127.0.0.1 and no proxy. Nor does a test build (one with debug assertions) start at any address but this machine's own: what others use is built with `--release`.
 
 ```sh
-(cd dreggference/web && npm ci && npm run build:wasm && VITE_SOLANA2_NODE=/node npm run build)
+(cd dreggference/web && npm ci && npm run build:wasm && VITE_SOLANA2_NODE=node npm run build)
 solana-squared front --config <dir>/front.toml
 ```
 
@@ -166,7 +166,7 @@ all_sockets = 500
 
 * **Name your proxy in `behind`, and nothing else.** The front takes the last address in `X-Forwarded-For`, and only from a connection of an address listed there. Without it every visitor shares the proxy's limits. An IPv6 visitor is counted by its /64, and the actions and payments of a whole /48 are those of four visitors.
 * `node`, `faucet`, `explorer` and `sequencer` need an IP address and a port. A confined process can look up no name.
-* **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes a `faucet`, a `solana` and `[also.limits]` of its own. Its paths are under `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: a network with a pool has a faucet in its node.
+* **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes a `faucet`, a `solana`, a `web_root` and `[also.limits]` of its own. Its page is at `/<a word>/` and its node at `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. A wallet signs what the nodes of its own commit take: a network whose nodes are of another commit than the first one's has the web app of that commit in its `web_root`. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: a network with a pool has a faucet in its node.
 * The web app is read once, at the start. A new build is a new directory and a restart.
 * **The proxy before it** ends TLS, passes WebSockets and says who asks. Its limit on a body has to be above the front's largest, 8 MiB, or an improvement of a contract stops there with an answer that the page cannot read. With Caddy:
 

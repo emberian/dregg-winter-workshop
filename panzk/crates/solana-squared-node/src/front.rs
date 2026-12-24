@@ -10,7 +10,8 @@
 //! each episode ([`crate::agent::Thoughts`]).
 //!
 //! **More networks.** One site can have several ([`FrontConfig::also`]): the first is at `/node`, another at `/<its place>/node`, and `GET /networks` says which there are.
-//! They share nothing but the web app and the address: each has limits of its own.
+//! They share nothing but the address: each has limits of its own, and its page at its place, `/` or `/<its place>/`. A page signs what the nodes of its own commit take, so networks
+//! of different commits are on one site when each has the page of its commit ([`Also::web_root`]).
 //!
 //! **Limits.** Each address (of IPv6, each /64) has a number of looks, actions, sockets and faucet payments, and the 65,536 of a /48, which one customer can have, have as many actions and payments
 //! together as [`NETWORK`] addresses. All of them together have a number of actions a
@@ -80,8 +81,11 @@ pub struct FrontConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Also {
-    /// Its place: `/programs` has the network under `/programs/node`.
+    /// Its place: `/programs` has the network under `/programs/node`, and its page at `/programs/`.
     pub at: String,
+    /// The web app of this network's commit, where that is another than the first network's.
+    #[serde(default)]
+    pub web_root: Option<PathBuf>,
     pub node: String,
     #[serde(default)]
     pub faucet: Option<String>,
@@ -529,9 +533,12 @@ fn site(root: &Path) -> Result<HashMap<String, File>, String> {
 
 type Kept = Arc<tokio::sync::Mutex<Option<(Instant, StatusCode, Bytes)>>>;
 
-/// The web app, and the networks it shows by their places, of which the first one's is empty.
+/// The files of a web app, by their paths in it.
+type App = Arc<HashMap<String, File>>;
+
+/// The networks by their places, of which the first one's is empty, and the web app at each place.
 struct Site {
-    files: HashMap<String, File>,
+    apps: Vec<(String, App)>,
     networks: Vec<(String, Arc<Front>)>,
 }
 
@@ -795,14 +802,25 @@ impl Front {
 }
 
 impl Site {
+    /// The app that has `path`, its place, and the path in it. The first one's place is empty and has what no other has.
+    fn app<'a>(&self, path: &'a str) -> Option<(&str, &App, &'a str)> {
+        self.apps.iter().filter_map(|(at, app)| Some((at.as_str(), app, path.strip_prefix(at.as_str()).filter(|p| p.is_empty() || p.starts_with('/'))?))).max_by_key(|(at, ..)| at.len())
+    }
+
     fn file(&self, path: &str, asked: &HeaderMap) -> Reply {
-        let Some(f) = self.files.get(if path == "/" { "/index.html" } else { path }) else {
-            // The app takes whoever asks for a part of the site by its path there, or says that there is no such page. A file that is not here is only that.
-            let page = self.files.get("/index.html").filter(|_| path.rsplit('/').next().is_some_and(|last| !last.contains('.')));
-            let mut r = Response::new(Full::new(page.map_or(Bytes::from_static(b"Not found.\n"), |p| p.body.clone())));
-            *r.status_mut() = StatusCode::NOT_FOUND;
-            r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(page.map_or("text/plain; charset=utf-8", |p| p.mime)));
+        let Some((at, app, path)) = self.app(path) else { return refuse(StatusCode::NOT_FOUND, "no such thing here") };
+        let Some(f) = app.get(if path == "/" { "/index.html" } else { path }) else {
+            // The app is one page, whose parts are behind its `#`: whoever asks for a part by its path is sent there, and the app says if it has none. A file that is not here is only that.
+            let part = path.trim_start_matches('/');
+            let to = (part.rsplit('/').next().is_some_and(|last| !last.contains('.')) && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_/".contains(&b)))
+                .then(|| if part.is_empty() { format!("{at}/") } else { format!("{at}/#/{part}") });
+            let mut r = Response::new(Full::new(if to.is_some() { Bytes::new() } else { Bytes::from_static(b"Not found.\n") }));
+            *r.status_mut() = if to.is_some() { StatusCode::TEMPORARY_REDIRECT } else { StatusCode::NOT_FOUND };
+            r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
             r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            if let Some(to) = to.and_then(|t| HeaderValue::from_str(&t).ok()) {
+                r.headers_mut().insert(header::LOCATION, to);
+            }
             return guarded(r);
         };
         let packed = f.br.as_ref().filter(|_| takes_brotli(asked));
@@ -973,7 +991,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         let u = u.trim_end_matches('/').to_string();
         if u.starts_with("http://") { Ok(u) } else { Err(format!("{u}: a node on this machine or its private network, as http://<host>:<port>")) }
     };
-    let mut also = vec![Also { at: String::new(), node: c.node, faucet: c.faucet, solana: c.solana, explorer: c.explorer, sequencer: c.sequencer, limits: c.limits }];
+    let mut also = vec![Also { at: String::new(), web_root: None, node: c.node, faucet: c.faucet, solana: c.solana, explorer: c.explorer, sequencer: c.sequencer, limits: c.limits }];
     also.extend(c.also);
     for (n, a) in also.iter_mut().enumerate() {
         a.node = plain(&a.node)?;
@@ -992,18 +1010,19 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     // It stays up for as long as this runs.
     let (_running, stop) = watch::channel(false);
     for_strangers(&c.bind_addr, cfg!(debug_assertions))?;
-    let files = site(&c.web_root)?;
+    let first = Arc::new(site(&c.web_root)?);
+    let apps = also.iter().map(|a| Ok((a.at.clone(), match &a.web_root { Some(root) => Arc::new(site(root)?), None => first.clone() }))).collect::<Result<Vec<_>, String>>()?;
     let listener = std::net::TcpListener::bind(&c.bind_addr).and_then(|l| l.set_nonblocking(true).map(|()| l)).map_err(|e| format!("{}: {e}", c.bind_addr))?;
     crate::confine::may_listen(listener.local_addr().map_err(|e| e.to_string())?.ip(), &c.behind, cfg!(target_os = "linux"))?;
     crate::confine::confine(&ports)?;
-    eprintln!("serving {} files and {} at http://{}", files.len(), also.iter().map(|a| a.node.as_str()).collect::<Vec<_>>().join(" and "), c.bind_addr);
+    eprintln!("serving {} files and {} at http://{}", apps.iter().map(|(_, a)| a.len()).sum::<usize>(), also.iter().map(|a| a.node.as_str()).collect::<Vec<_>>().join(" and "), c.bind_addr);
     let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().build().map_err(|e| e.to_string())?;
     let sockets: usize = also.iter().map(|a| 2 * a.limits.all_sockets).sum();
     let networks = also.into_iter().map(|a| {
         let front = Front::new(&a, &c.behind, http.clone(), stop.clone());
         (a.at, Arc::new(front))
     });
-    let site = Arc::new(Site { files, networks: networks.collect() });
+    let site = Arc::new(Site { apps, networks: networks.collect() });
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))?.block_on(async {
         let listener = TcpListener::from_std(listener).map_err(|e| e.to_string())?;
         for (_, f) in &site.networks {
@@ -1224,10 +1243,10 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let ours = IpAddr::from([127, 0, 0, 1]);
         // Nobody listens there: a request that is let through is answered with 502.
-        let a = Also { at: String::new(), node: "http://127.0.0.1:9".into(), faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+        let a = Also { at: String::new(), web_root: None, node: "http://127.0.0.1:9".into(), faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let front = Arc::new(Front::new(&a, &[ours], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
-        let site = Arc::new(Site { files: HashMap::new(), networks: vec![(String::new(), front.clone())] });
+        let site = Arc::new(Site { apps: vec![], networks: vec![(String::new(), front.clone())] });
         let listener = TcpListener::bind((ours, 0)).await.unwrap();
         let at = listener.local_addr().unwrap();
         tokio::spawn(listen_to_each(listener, 64, |_| usize::MAX, move |from, req| site.clone().serve(from, req)));
@@ -1320,11 +1339,23 @@ mod tests {
         names.sort_unstable();
         assert_eq!(names, ["/assets/a.wasm", "/index.html"]);
         assert_eq!(s["/assets/a.wasm"].mime, "application/wasm");
-        // A part of the site by its path is the app, which says where it is or that there is none. A file that is not here is not.
-        let here = Site { files: s, networks: vec![] };
-        for (path, mime) in [("/explorer", "text/html; charset=utf-8"), ("/ledger/12", "text/html; charset=utf-8"), ("/assets/b.wasm", "text/plain; charset=utf-8"), ("/robots.txt", "text/plain; charset=utf-8")] {
+        // Whoever asks for a part of the site by its path is sent to it in the app. A file that is not here is not. A path is written back only if it has nothing that means something in an address.
+        let file = |body: &'static str| File { mime: "text/html; charset=utf-8", body: Bytes::from_static(body.as_bytes()), br: None };
+        let play = HashMap::from([("/index.html".to_string(), file("of the playground")), ("/assets/b.js".to_string(), file("b"))]);
+        let here = Site { apps: vec![(String::new(), Arc::new(s)), ("/play".into(), Arc::new(play))], networks: vec![] };
+        let says = |path: &str| { let r = here.file(path, &HeaderMap::new()); (r.status().as_u16(), r.headers().get(header::LOCATION).map(|l| l.to_str().unwrap().to_string())) };
+        for (path, to) in [("/explorer", "/#/explorer"), ("/ledger/12", "/#/ledger/12"), ("/play", "/play/"), ("/play/ledger/12", "/play/#/ledger/12"), ("/playing", "/#/playing"), ("//evil", "/#/evil")] {
+            assert_eq!(says(path), (307, Some(to.to_string())), "{path}");
+        }
+        for path in ["/assets/b.wasm", "/robots.txt", "/play/assets/a.wasm", "/assets/b.js", "/a%0d%0ab", "/a?b"] {
+            assert_eq!(says(path), (404, None), "{path}");
+        }
+        // Each place has the page of its own network, and what is under a digest there is kept as at the first.
+        let (at, app, path) = here.app("/play/assets/b.js").unwrap();
+        assert_eq!((at, app.len(), path), ("/play", 2, "/assets/b.js"));
+        for path in ["/", "/assets/a.wasm", "/play/", "/play/assets/b.js"] {
             let r = here.file(path, &HeaderMap::new());
-            assert_eq!((r.status(), r.headers()[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::NOT_FOUND, mime), "{path}");
+            assert_eq!((r.status(), r.headers()[header::CACHE_CONTROL].to_str().unwrap().contains("immutable")), (StatusCode::OK, path.contains("/assets/")), "{path}");
         }
     }
 
@@ -1334,7 +1365,7 @@ mod tests {
         for (name, body) in [("index.html", "x"), ("a.wasm", "plain"), ("a.wasm.br", "packed"), ("alone.br", "z")] {
             std::fs::write(dir.path().join(name), body).unwrap();
         }
-        let s = Site { files: site(dir.path()).unwrap(), networks: vec![] };
+        let s = Site { apps: vec![(String::new(), Arc::new(site(dir.path()).unwrap()))], networks: vec![] };
         let get = async |path: &str, takes: &str| {
             let mut h = HeaderMap::new();
             h.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(takes).unwrap());
