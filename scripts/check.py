@@ -1469,7 +1469,9 @@ def quote(line):
     age = I.git("rev-list", "--count", f"{json.loads(js[-1].read_text())['commit']}..refs/heads/main").strip() if js else ""
     ahead = sum(min(r["est"], 1800) for r in rs if size(r) == kind and not r.get("began")) + sum(max(30, r["est"] - time.time() + r["began"]) for r in rs if size(r) == kind and r.get("began"))
     n = places(kind)
-    if SECOND and req["do"] == "test" and not (js and json.loads(js[-1].read_text()).get("tests")):
+    lg = LOGS / "rust-tests.log"
+    built = SECOND and js and lg.exists() and "Executable unittests" in lg.read_text(errors="replace") and lg.stat().st_mtime < json.loads(js[-1].read_text())["at"]
+    if SECOND and req["do"] == "test" and not (built or js and json.loads(js[-1].read_text()).get("tests")):
         n = 0                                                 # its test build is not there yet: a test would compile everything
     print(json.dumps({"wait": 1e9 if not n or not js else 0 if same < n else ahead / n, "est": req["est"], "behind": age, "mine": any(topic(r) == topic(req) and r["lane"] == req["lane"] for r in rs)}))
 
