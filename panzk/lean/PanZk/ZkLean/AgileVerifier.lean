@@ -30,12 +30,16 @@ state is committed (`com`), how the state is read as port values (`view`) and wh
 `Refines code spec` is the statement about a proof system alone, with no cell in it: `code` is sound and
 complete for what the program `spec` accepts. `Proofs.admits_of_refines` puts it under any cell that admits
 `spec`. `Migrates` is the statement about a verifier of a change of layout: the new root opens to a state that
-reads the same at every port.
+reads the same at every port. `ParetoEquiv` is the statement about two verifiers of one message that take the
+same steps: programs that anybody runs write each one's states and proofs as the other's, so that neither has a
+step whose proof only its author can make. `AdmitsVerifier` alone does not say that: its way out exists, and a
+proof of it need not show how it is found.
 
 Three implementations of one identity (two assets and a guard key) are admitted with no label:
 `direct` opens a hash chain and checks each port; `tree` opens a tree of another layout; and `fold` is a
 protocol of two rounds for what `tree` checks, which combines the ports' equations with the challenges in a
 loop and errs on at most one challenge a round (`Proofs.fold_refines`).
+`direct` and `tree` take the same steps (`Proofs.pareto_a_b`).
 
 Everything exported applies recursors directly, and the proofs of the namespace `Proofs` stay private in
 an export (`PanZk.ZkLean.LeanExport`).
@@ -273,19 +277,24 @@ def Wins (acc : (Nat → Nat → Nat) → (Nat → Nat) → Prop) (rounds : Nat)
 
 /-! ### The 64-bit unit
 
-Operation `0` adds, `1` subtracts, `2` and `3` are the low and the high word of a product and `4` compares.
-The others (the bitwise ones, the shifts, the carry-less products) are bound only to give a word. -/
+Operation `0` adds, `1` subtracts, `2` and `3` are the low and the high word of a product, `4` compares, `5`, `6` and `7` are the exclusive or,
+the and and the or of the bits, `8` and `9` shift left and right, `10` and `11` are the low and the high word of the carry-less product, and
+`12` rotates left. Each law is an equation between sums and products of numbers, so a kernel proof computes with every operation. -/
 
 def Lt (a b : Nat) : Prop := Exists fun d => Nat.succ (add a d) = b
 
 def Le (a b : Nat) : Prop := Exists fun d => add a d = b
 
-/-- `2 ^ 64`. -/
-def two64 : Nat :=
-  Nat.rec (motive := fun _ => Nat) (Nat.succ Nat.zero) (fun _ r => add r r)
-    (num (.b0 (.b0 (.b0 (.b0 (.b0 (.b0 (.b1 .nil))))))))
+/-- `2 ^ n`. -/
+def pow2 (n : Nat) : Nat := Nat.rec (motive := fun _ => Nat) (Nat.succ Nat.zero) (fun _ r => add r r) n
 
-def Lawful (alu : Nat → Nat → Nat → Nat) : Prop :=
+def sixtyFour : Nat := num (.b0 (.b0 (.b0 (.b0 (.b0 (.b0 (.b1 .nil)))))))
+
+/-- `2 ^ 64`. -/
+def two64 : Nat := pow2 sixtyFour
+
+/-- The sum, the difference, the two words of the product and the comparison. -/
+def Arith (alu : Nat → Nat → Nat → Nat) : Prop :=
   And (∀ o a b, Lt (alu o a b) two64)
     (And (∀ a b, Lt a two64 → Lt b two64 → Exists fun q => add (alu Nat.zero a b) (mul q two64) = add a b)
       (And (∀ a b, Lt a two64 → Lt b two64 → Le b a → add (alu (Nat.succ Nat.zero) a b) b = a)
@@ -294,6 +303,50 @@ def Lawful (alu : Nat → Nat → Nat → Nat) : Prop :=
           (∀ a b, Lt a two64 → Lt b two64 →
             Either (And (alu (Nat.succ (Nat.succ (Nat.succ (Nat.succ Nat.zero)))) a b = Nat.succ Nat.zero) (Lt a b))
               (And (alu (Nat.succ (Nat.succ (Nat.succ (Nat.succ Nat.zero)))) a b = Nat.zero) (Le b a))))))
+
+/-- `f` works on two words bit by bit. Where only the first has a bit the result has `x`, where only the second `y`, where both `z`, and where
+neither none. -/
+def Bitwise (f : Nat → Nat → Nat) (x y z : Nat) : Prop :=
+  And (f Nat.zero Nat.zero = Nat.zero)
+    (∀ a b, Lt (add a a) two64 → Lt (add b b) two64 →
+      And (f (add a a) (add b b) = add (f a b) (f a b))
+        (And (f (Nat.succ (add a a)) (add b b) = add (add (f a b) (f a b)) x)
+          (And (f (add a a) (Nat.succ (add b b)) = add (add (f a b) (f a b)) y)
+            (f (Nat.succ (add a a)) (Nat.succ (add b b)) = add (add (f a b) (f a b)) z))))
+
+/-- By an amount below 64, `shl` shifts a word left and keeps the low 64 bits, `shr` shifts it right, and `rotl` puts the bits that leave on the
+left back on the right. -/
+def Shifts (shl shr rotl : Nat → Nat → Nat) : Prop :=
+  And (∀ a k, Lt a two64 → Lt k sixtyFour → Exists fun q => add (shl a k) (mul q two64) = mul a (pow2 k))
+    (And (∀ a k, Lt a two64 → Lt k sixtyFour → Exists fun r => And (Lt r (pow2 k)) (add (mul (shr a k) (pow2 k)) r = a))
+      (∀ a k j, Lt a two64 → add k (Nat.succ j) = sixtyFour →
+        Exists fun hi => Exists fun lo => And (Lt lo (pow2 (Nat.succ j)))
+          (And (add (mul hi (pow2 (Nat.succ j))) lo = a) (rotl a k = add (mul lo (pow2 k)) hi))))
+
+/-- An amount of 64 more is the same amount. -/
+def Cyclic (f : Nat → Nat → Nat) : Prop := ∀ a b, f a (add b sixtyFour) = f a b
+
+/-- `lo` and `hi` are the two words of the carry-less product, bit by bit of the second operand: twice the product for a bit more, and the
+first operand added without carries (`xor`) where the bit is set. -/
+def Carryless (xor lo hi : Nat → Nat → Nat) : Prop :=
+  And (∀ a, And (lo a Nat.zero = Nat.zero) (hi a Nat.zero = Nat.zero))
+    (∀ a b, Lt a two64 → Lt (add b b) two64 →
+      And
+        (Exists fun c => And (add (lo a (add b b)) (mul c two64) = add (lo a b) (lo a b)) (hi a (add b b) = add (add (hi a b) (hi a b)) c))
+        (And (lo a (Nat.succ (add b b)) = xor (lo a (add b b)) a) (hi a (Nat.succ (add b b)) = hi a (add b b))))
+
+def Lawful (alu : Nat → Nat → Nat → Nat) : Prop :=
+  And (Arith alu)
+    (And (Bitwise (alu (num (.b1 (.b0 (.b1 .nil))))) (Nat.succ Nat.zero) (Nat.succ Nat.zero) Nat.zero)
+      (And (Bitwise (alu (num (.b0 (.b1 (.b1 .nil))))) Nat.zero Nat.zero (Nat.succ Nat.zero))
+        (And (Bitwise (alu (num (.b1 (.b1 (.b1 .nil))))) (Nat.succ Nat.zero) (Nat.succ Nat.zero) (Nat.succ Nat.zero))
+          (And
+            (Shifts (alu (num (.b0 (.b0 (.b0 (.b1 .nil)))))) (alu (num (.b1 (.b0 (.b0 (.b1 .nil)))))) (alu (num (.b0 (.b0 (.b1 (.b1 .nil)))))))
+            (And (Cyclic (alu (num (.b0 (.b0 (.b0 (.b1 .nil)))))))
+              (And (Cyclic (alu (num (.b1 (.b0 (.b0 (.b1 .nil)))))))
+                (And (Cyclic (alu (num (.b0 (.b0 (.b1 (.b1 .nil)))))))
+                  (Carryless (alu (num (.b1 (.b0 (.b1 .nil))))) (alu (num (.b0 (.b1 (.b0 (.b1 .nil))))))
+                    (alu (num (.b1 (.b1 (.b0 (.b1 .nil))))))))))))))
 
 /-! ### What a cell asks of an implementation -/
 
@@ -432,6 +485,89 @@ def Migrates (code : Code) (vk : Tms) (rounds : Nat) (bound : Bits) (com : Tm) (
           Wins
             (fun ms cs => Acc H alu sg ex code (look H alu sg ex vk zeros) (pair (root H alu sg ex com s) post) zeros zeros ms cs)
             rounds noMsgs zeros)
+
+section Pareto
+
+variable (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
+  (ex : Nat → (Nat → Nat → Nat) → Nat)
+
+/-- The holder of each key that signed `d` gave a signature of `d'`: that of the key at port `i` is the words `2i` and `2i + 1` of `g`. -/
+def Resigned (p : Ports) (view : Tms) (s : Nat → Nat) (d d' : Nat) (g : Nat → Nat) : Prop :=
+  ∀ i, Nat.rec (motive := fun _ => Prop) True
+    (fun k _ => Nat.rec (motive := fun _ => Prop) True
+      (fun k _ => Nat.rec (motive := fun _ => Prop)
+        (Signed sg (look H alu sg ex view s i) d →
+          sg (look H alu sg ex view s i) d' (g (add i i)) (g (Nat.succ (add i i))) = Nat.succ Nat.zero)
+        (fun k _ => Nat.rec (motive := fun _ => Prop)
+          (Signed sg (look H alu sg ex view s i) d →
+            sg (look H alu sg ex view s i) d' (g (add i i)) (g (Nat.succ (add i i))) = Nat.succ Nat.zero)
+          (fun _ _ => True) k) k) k) (kindAt p i)
+
+/-- What a translator of proofs reads. Tape 0 is the state before the step, 1 the step's two roots and its context as the first verifier has
+them, 2 what comes in, 3 what goes out, 4 the signatures given of the second verifier's step, and 5 the message that the first verifier took. -/
+def seen (s : Nat → Nat) (pre post ctx : Nat) (inn out g m : Nat → Nat) : Nat → Nat → Nat :=
+  tapes s (head pre post ctx) inn out g (single m)
+
+/-- The state after the step in the second layout. `nxt` computes it before anything is signed. -/
+def landed (com : Tm) (nxt : Tms) (s : Nat → Nat) (post ctx : Nat) (inn out m : Nat → Nat) : Nat → Nat :=
+  tab H alu sg ex (seen s (root H alu sg ex com s) post ctx inn out zeros m) nxt zeros
+
+/-- **Every step of one verifier is a step of another, by programs that anybody runs.** `to` writes a state of the first layout in the second:
+with its invariant, and reading the same at every port. Two states with one root go to one root and read the same. And whenever the first
+verifier takes a message `m` for a step from the state `s`, the second takes the message that `wit` computes, for the step from `to s` to the
+state that `nxt` computes, once every holder who signed the first step has signed the second; and that state is `to` of the one the first step
+ends in. Otherwise a block that a commitment hashed has a second preimage. -/
+def Follows (p : Ports) (code : Code) (vk : Nat → Nat) (com : Tm) (view : Tms) (inv : Fm) (code' : Code) (vk' : Nat → Nat) (com' : Tm)
+    (view' : Tms) (inv' : Fm) (to nxt wit : Tms) : Prop :=
+  ∀ s : Nat → Nat, holds H alu sg ex inv s →
+    And (holds H alu sg ex inv' (look H alu sg ex to s))
+      (And (∀ i, look H alu sg ex view s i = look H alu sg ex view' (look H alu sg ex to s) i)
+        (And
+          (∀ s₁ : Nat → Nat, holds H alu sg ex inv s₁ → root H alu sg ex com s₁ = root H alu sg ex com s →
+            Either
+              (And (root H alu sg ex com' (look H alu sg ex to s₁) = root H alu sg ex com' (look H alu sg ex to s))
+                (∀ i, look H alu sg ex view s₁ i = look H alu sg ex view s i))
+              (Clash H alu sg ex com s))
+          (∀ (post ctx : Nat) (inn out m : Nat → Nat),
+            Acc H alu sg ex code vk (head (root H alu sg ex com s) post ctx) inn out (single m) zeros →
+              Either
+                (And
+                  (∀ g : Nat → Nat,
+                    Resigned H alu sg ex p view s (dig H p ctx (root H alu sg ex com s) post inn out)
+                      (dig H p ctx (root H alu sg ex com' (look H alu sg ex to s))
+                        (root H alu sg ex com' (landed H alu sg ex com nxt s post ctx inn out m)) inn out) g →
+                    Acc H alu sg ex code' vk'
+                      (head (root H alu sg ex com' (look H alu sg ex to s))
+                        (root H alu sg ex com' (landed H alu sg ex com nxt s post ctx inn out m)) ctx)
+                      inn out (single (tab H alu sg ex (seen s (root H alu sg ex com s) post ctx inn out g m) wit zeros)) zeros)
+                  (∀ s₂ : Nat → Nat, post = root H alu sg ex com s₂ →
+                    Either
+                      (root H alu sg ex com' (landed H alu sg ex com nxt s post ctx inn out m) =
+                        root H alu sg ex com' (look H alu sg ex to s₂))
+                      (Clash H alu sg ex com s₂)))
+                (Clash H alu sg ex com s))))
+
+end Pareto
+
+/-- **The statement about two verifiers of one message that do the same**, with the programs that show it. Each one's steps are the other's
+(`Follows`): `to`, `nxt` and `wit` take a state, the state after a step and a proof from the first to the second, and `back`, `nxt'` and `wit'`
+from the second to the first. And going there and back is the root that it was. So whoever has a proof for one computes a proof for the other
+from what is public and from the signatures of the same holders: no step of the second needs a word that only its author has. -/
+def ParetoEquiv (ports : Ports) (code : Code) (vk : Tms) (com : Tm) (view : Tms) (inv : Fm) (code' : Code) (vk' : Tms) (com' : Tm)
+    (view' : Tms) (inv' : Fm) (to nxt wit back nxt' wit' : Tms) : Prop :=
+  ∀ (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
+      (ex : Nat → (Nat → Nat → Nat) → Nat),
+    Lawful alu →
+      And
+        (Follows H alu sg ex ports code (look H alu sg ex vk zeros) com view inv code' (look H alu sg ex vk' zeros) com' view' inv' to nxt wit)
+        (And
+          (Follows H alu sg ex ports code' (look H alu sg ex vk' zeros) com' view' inv' code (look H alu sg ex vk zeros) com view inv back nxt'
+            wit')
+          (And
+            (∀ s : Nat → Nat, holds H alu sg ex inv s →
+              root H alu sg ex com (look H alu sg ex back (look H alu sg ex to s)) = root H alu sg ex com s)
+            (∀ s : Nat → Nat, holds H alu sg ex inv' s →
+              root H alu sg ex com' (look H alu sg ex to (look H alu sg ex back s)) = root H alu sg ex com' s)))
 
 end
 
@@ -1048,6 +1184,186 @@ theorem migrate_same (com : Tm) (view : Tms) (inv : Fm) :
       (fun _ _ h => inl (Exists.intro s (And.intro (eqS h) (And.intro (fun _ => rfl) hi))))
       (Exists.intro (root H alu sg ex com s) (Exists.intro zeros rfl))
 
+/-! ### The chain's verifier and the tree's do the same
+
+The programs that take one's states and proofs to the other's read the state before the step from tape 0, the message that was taken from tape
+5 and the new signature of the key's holder from the words 4 and 5 of tape 4. -/
+
+local notation "toB" => Tms.cons T(n0, n2) (Tms.cons T(n0, n0) (Tms.cons T(n0, n1) Tms.nil))
+local notation "nxtB" => Tms.cons T(n5, n5) (Tms.cons T(n5, n3) (Tms.cons T(n5, n4) Tms.nil))
+local notation "witB" =>
+  Tms.cons T(n0, n0) (Tms.cons T(n0, n1) (Tms.cons T(n0, n2) (Tms.cons T(n5, n3) (Tms.cons T(n5, n4) (Tms.cons T(n5, n5)
+    (Tms.cons T(n4, n4) (Tms.cons T(n4, n5) Tms.nil)))))))
+local notation "toA" => Tms.cons T(n0, n1) (Tms.cons T(n0, n2) (Tms.cons T(n0, n0) Tms.nil))
+local notation "nxtA" => Tms.cons T(n5, n3) (Tms.cons T(n5, n4) (Tms.cons T(n5, n5) Tms.nil))
+local notation "witA" =>
+  Tms.cons T(n0, n1) (Tms.cons T(n0, n2) (Tms.cons T(n0, n0) (Tms.cons T(n5, n3) (Tms.cons T(n5, n4) (Tms.cons T(n5, n5)
+    (Tms.cons T(n4, n4) (Tms.cons T(n4, n5) Tms.nil)))))))
+
+/-- **Every step of the chain's verifier is one of the tree's.** -/
+theorem follows_a_b (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
+    (ex : Nat → (Nat → Nat → Nat) → Nat) :
+    Follows H alu sg ex wPorts directCode zeros comA viewA Fm.tt treeCode zeros comB viewB Fm.tt toB nxtB witB :=
+  fun s _ =>
+    And.intro True.intro
+      (And.intro
+        (fun i => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewB s (look H alu sg ex toB s) i) rfl
+          (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewB s (look H alu sg ex toB s) (S i)) rfl
+            (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewB s (look H alu sg ex toB s) (S (S i))) rfl
+              (fun _ _ => rfl) i) i) i)
+        (And.intro
+          (fun s₁ _ e =>
+            node H (s Z) (H (s one) (H (s two) Z)) (s₁ Z) (H (s₁ one) (H (s₁ two) Z)) (eqS e)
+              (Either
+                (And (root H alu sg ex comB (look H alu sg ex toB s₁) = root H alu sg ex comB (look H alu sg ex toB s))
+                  (∀ i, look H alu sg ex viewA s₁ i = look H alu sg ex viewA s i))
+                (Clash H alu sg ex comA s))
+              (fun e0 => node H (s one) (H (s two) Z) (s₁ one) (H (s₁ two) Z) (andR e0)
+                (Either
+                  (And (root H alu sg ex comB (look H alu sg ex toB s₁) = root H alu sg ex comB (look H alu sg ex toB s))
+                    (∀ i, look H alu sg ex viewA s₁ i = look H alu sg ex viewA s i))
+                  (Clash H alu sg ex comA s))
+                (fun e1 => node H (s two) Z (s₁ two) Z (andR e1)
+                  (Either
+                    (And (root H alu sg ex comB (look H alu sg ex toB s₁) = root H alu sg ex comB (look H alu sg ex toB s))
+                      (∀ i, look H alu sg ex viewA s₁ i = look H alu sg ex viewA s i))
+                    (Clash H alu sg ex comA s))
+                  (fun e2 => inl (And.intro
+                    (eqT (congrArg (fun x => H (H x (s₁ one)) (s₁ two)) (eqS (andL e0)))
+                      (eqT (congrArg (fun x => H (H (s Z) x) (s₁ two)) (eqS (andL e1)))
+                        (congrArg (fun x => H (H (s Z) (s one)) x) (eqS (andL e2)))))
+                    (fun i => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewA s₁ s i) (eqS (andL e0))
+                      (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewA s₁ s (S i)) (eqS (andL e1))
+                        (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewA viewA s₁ s (S (S i))) (eqS (andL e2))
+                          (fun _ _ => rfl) i) i) i)))
+                  (fun w => inr (inr (inl (inr (inl (inr (inr w))))))))
+                (fun w => inr (inr (inl (inr (inr w))))))
+              (fun w => inr (inr (inr w))))
+          (fun post ctx inn out m h =>
+            node H (s Z) (H (s one) (H (s two) Z)) (m Z) (H (m one) (H (m two) Z)) (eqS (andL h)) _
+              (fun e0 => node H (s one) (H (s two) Z) (m one) (H (m two) Z) (andR e0) _
+                (fun e1 => node H (s two) Z (m two) Z (andR e1) _
+                  (fun e2 => inl (And.intro
+                    (fun g re => And.intro (And.intro rfl rfl) (And.intro
+                      (And.intro (eqT (congrArg (fun t => add t (inn Z)) (andL e0)) (andL (andL (andR (andR h)))))
+                        (eqT (congrArg (fun t => add t (inn one)) (andL e1)) (andR (andL (andR (andR h))))))
+                      ((andR (andR (andR h)))
+                        (Either (And (out Z = Z) (And (out one = Z) (m five = s two)))
+                          (sg (s two)
+                            (dig H wPorts ctx (root H alu sg ex comB (look H alu sg ex toB s))
+                              (root H alu sg ex comB (landed H alu sg ex comA nxtB s post ctx inn out m)) inn out)
+                            (g four) (g five) = one))
+                        (fun l => inl (And.intro (andL l) (And.intro (andL (andR l)) (eqT (andR (andR l)) (eqS (andL e2))))))
+                        (fun sgn => inr (re two (Exists.intro (m six) (Exists.intro (m seven)
+                          (Eq.rec (motive := fun x _ => sg x (dig H wPorts ctx (root H alu sg ex comA s) post inn out) (m six) (m seven) = one)
+                            sgn (eqS (andL e2))))))))))
+                    (fun s₂ hp =>
+                      node H (s₂ Z) (H (s₂ one) (H (s₂ two) Z)) (m three) (H (m four) (H (m five) Z))
+                        (eqT (eqS hp) (eqS (andL (andR h))))
+                        (Either
+                          (root H alu sg ex comB (landed H alu sg ex comA nxtB s post ctx inn out m) =
+                            root H alu sg ex comB (look H alu sg ex toB s₂))
+                          (Clash H alu sg ex comA s₂))
+                        (fun f0 => node H (s₂ one) (H (s₂ two) Z) (m four) (H (m five) Z) (andR f0)
+                          (Either
+                            (root H alu sg ex comB (landed H alu sg ex comA nxtB s post ctx inn out m) =
+                              root H alu sg ex comB (look H alu sg ex toB s₂))
+                            (Clash H alu sg ex comA s₂))
+                          (fun f1 => node H (s₂ two) Z (m five) Z (andR f1)
+                            (Either
+                              (root H alu sg ex comB (landed H alu sg ex comA nxtB s post ctx inn out m) =
+                                root H alu sg ex comB (look H alu sg ex toB s₂))
+                              (Clash H alu sg ex comA s₂))
+                            (fun f2 => inl
+                              (eqT (congrArg (fun x => H (H x (m four)) (m five)) (eqS (andL f0)))
+                                (eqT (congrArg (fun x => H (H (s₂ Z) x) (m five)) (eqS (andL f1)))
+                                  (congrArg (fun x => H (H (s₂ Z) (s₂ one)) x) (eqS (andL f2))))))
+                            (fun w => inr (inr (inl (inr (inl (inr (inr w))))))))
+                          (fun w => inr (inr (inl (inr (inr w))))))
+                        (fun w => inr (inr (inr w))))))
+                  (fun w => inr (inr (inl (inr (inl (inr (inr w))))))))
+                (fun w => inr (inr (inl (inr (inr w))))))
+              (fun w => inr (inr (inr w))))))
+
+/-- **And every step of the tree's verifier is one of the chain's.** -/
+theorem follows_b_a (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (sg : Nat → Nat → Nat → Nat → Nat)
+    (ex : Nat → (Nat → Nat → Nat) → Nat) :
+    Follows H alu sg ex wPorts treeCode zeros comB viewB Fm.tt directCode zeros comA viewA Fm.tt toA nxtA witA :=
+  fun s _ =>
+    And.intro True.intro
+      (And.intro
+        (fun i => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewA s (look H alu sg ex toA s) i) rfl
+          (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewA s (look H alu sg ex toA s) (S i)) rfl
+            (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewA s (look H alu sg ex toA s) (S (S i))) rfl
+              (fun _ _ => rfl) i) i) i)
+        (And.intro
+          (fun s₁ _ e =>
+            node H (H (s one) (s two)) (s Z) (H (s₁ one) (s₁ two)) (s₁ Z) (eqS e)
+              (Either
+                (And (root H alu sg ex comA (look H alu sg ex toA s₁) = root H alu sg ex comA (look H alu sg ex toA s))
+                  (∀ i, look H alu sg ex viewB s₁ i = look H alu sg ex viewB s i))
+                (Clash H alu sg ex comB s))
+              (fun e0 => node H (s one) (s two) (s₁ one) (s₁ two) (andL e0)
+                (Either
+                  (And (root H alu sg ex comA (look H alu sg ex toA s₁) = root H alu sg ex comA (look H alu sg ex toA s))
+                    (∀ i, look H alu sg ex viewB s₁ i = look H alu sg ex viewB s i))
+                  (Clash H alu sg ex comB s))
+                (fun e1 => inl (And.intro
+                  (eqT (congrArg (fun x => H x (H (s₁ two) (H (s₁ Z) Z))) (eqS (andL e1)))
+                    (eqT (congrArg (fun x => H (s one) (H x (H (s₁ Z) Z))) (eqS (andR e1)))
+                      (congrArg (fun x => H (s one) (H (s two) (H x Z))) (eqS (andR e0)))))
+                  (fun i => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewB s₁ s i) (eqS (andL e1))
+                    (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewB s₁ s (S i)) (eqS (andR e1))
+                      (fun i _ => Nat.rec (motive := fun i => SameAt H alu sg ex viewB viewB s₁ s (S (S i))) (eqS (andR e0))
+                        (fun _ _ => rfl) i) i) i)))
+                (fun w => inr (inl (inr (inr w)))))
+              (fun w => inr (inr (inr w))))
+          (fun post ctx inn out m h =>
+            node H (H (s one) (s two)) (s Z) (H (m Z) (m one)) (m two) (eqS (andL (andL h))) _
+              (fun e0 => node H (s one) (s two) (m Z) (m one) (andL e0) _
+                (fun e1 => inl (And.intro
+                  (fun g re => And.intro rfl (And.intro rfl (And.intro
+                    (And.intro (eqT (congrArg (fun t => add t (inn Z)) (andL e1)) (andL (andL (andR h))))
+                      (eqT (congrArg (fun t => add t (inn one)) (andR e1)) (andR (andL (andR h)))))
+                    ((andR (andR h))
+                      (Either (And (out Z = Z) (And (out one = Z) (m five = s Z)))
+                        (sg (s Z)
+                          (dig H wPorts ctx (root H alu sg ex comA (look H alu sg ex toA s))
+                            (root H alu sg ex comA (landed H alu sg ex comB nxtA s post ctx inn out m)) inn out)
+                          (g four) (g five) = one))
+                      (fun l => inl (And.intro (andL l) (And.intro (andL (andR l)) (eqT (andR (andR l)) (eqS (andR e0))))))
+                      (fun sgn => inr (re two (Exists.intro (m six) (Exists.intro (m seven)
+                        (Eq.rec (motive := fun x _ => sg x (dig H wPorts ctx (root H alu sg ex comB s) post inn out) (m six) (m seven) = one)
+                          sgn (eqS (andR e0)))))))))))
+                  (fun s₂ hp =>
+                    node H (H (s₂ one) (s₂ two)) (s₂ Z) (H (m three) (m four)) (m five) (eqT (eqS hp) (eqS (andR (andL h))))
+                      (Either
+                        (root H alu sg ex comA (landed H alu sg ex comB nxtA s post ctx inn out m) =
+                          root H alu sg ex comA (look H alu sg ex toA s₂))
+                        (Clash H alu sg ex comB s₂))
+                      (fun f0 => node H (s₂ one) (s₂ two) (m three) (m four) (andL f0)
+                        (Either
+                          (root H alu sg ex comA (landed H alu sg ex comB nxtA s post ctx inn out m) =
+                            root H alu sg ex comA (look H alu sg ex toA s₂))
+                          (Clash H alu sg ex comB s₂))
+                        (fun f1 => inl
+                          (eqT (congrArg (fun x => H x (H (m four) (H (m five) Z))) (eqS (andL f1)))
+                            (eqT (congrArg (fun x => H (s₂ one) (H x (H (m five) Z))) (eqS (andR f1)))
+                              (congrArg (fun x => H (s₂ one) (H (s₂ two) (H x Z))) (eqS (andR f0))))))
+                        (fun w => inr (inl (inr (inr w)))))
+                      (fun w => inr (inr (inr w))))))
+                (fun w => inr (inl (inr (inr w)))))
+              (fun w => inr (inr (inr w))))))
+
+/-- **The chain's verifier and the tree's do the same**, by programs that read a state, a message and a signature. -/
+theorem pareto_a_b : ParetoEquiv wPorts directCode Tms.nil comA viewA Fm.tt treeCode Tms.nil comB viewB Fm.tt toB nxtB witB toA nxtA witA :=
+  fun H alu sg ex _ =>
+    And.intro (follows_a_b H alu sg ex) (And.intro (follows_b_a H alu sg ex) (And.intro (fun _ _ => rfl) (fun _ _ => rfl)))
+
+theorem pareto_b_a : ParetoEquiv wPorts treeCode Tms.nil comB viewB Fm.tt directCode Tms.nil comA viewA Fm.tt toA nxtA witA toB nxtB witB :=
+  fun H alu sg ex _ =>
+    And.intro (follows_b_a H alu sg ex) (And.intro (follows_a_b H alu sg ex) (And.intro (fun _ _ => rfl) (fun _ _ => rfl)))
+
 /-! ### The verifier nobody satisfies -/
 
 /-- It is caged: the statement without the way out holds of it. -/
@@ -1060,6 +1376,6 @@ end Proofs
 
 #assert_std_axioms Proofs.direct_admitted Proofs.tree_admitted Proofs.fold_refines Proofs.admits_of_refines
   Proofs.fold_admitted Proofs.attested_admits Proofs.attested_admitted Proofs.migrate_a_b Proofs.migrate_b_a
-  Proofs.migrate_same Proofs.dead_caged
+  Proofs.migrate_same Proofs.dead_caged Proofs.follows_a_b Proofs.follows_b_a Proofs.pareto_a_b Proofs.pareto_b_a
 
 end PanZk.ZkLean.AgileVerifier

@@ -831,6 +831,70 @@ impl CircuitDesc {
         Ok(())
     }
 
+    /// Whether [`Self::solve`] finds the wires of every update there is: for all `input` and `output` below `2^64` between which the gates hold for some
+    /// numbers, those numbers are the ones that it finds, and each is below `2^64`.
+    ///
+    /// Lean's `Accepts` says that there are wires. A product of two private wires that is a constant has them if the constant has the factors, and the ends do
+    /// not say which; a constant product past `2^64` has one that no word holds. So this looks at one row with its input known, whatever it is: a gate
+    /// fixes its third wire from two, by a sum, a difference, a product or a quotient by a number that is not zero, and each wire keeps the bounds that follow. It
+    /// refuses circuits that `solve` would manage for the updates that somebody makes. It says yes of none that it would not, nor of one whose wires have
+    /// numbers past those that [`Self::wires_of`] writes.
+    pub fn is_direct(&self) -> bool {
+        if self.bounded().is_err() || self.named().wits.last().is_some_and(|i| *i >= u8::MAX.into()) {
+            return false;
+        }
+        if self.rows == 0 {
+            return true;
+        }
+        const WORD: u128 = u64::MAX as u128;
+        let named = self.named();
+        let slots = self.slots(&named);
+        // Every pin is at most the last one if no row goes down: `input + x = output` says so.
+        let rises = self.gates.iter().any(|g| matches!(g, Gate::Add(Wire::Inp, _, Wire::Out) | Gate::Add(_, Wire::Inp, Wire::Out)));
+        if self.rows > 1 && !rises {
+            return false;
+        }
+        // `c - a`, with no number in between if `c` is always the smaller.
+        let less = |c: (u128, u128), a: (u128, u128)| c.1.checked_sub(a.0).map_or((1, 0), |most| (c.0.saturating_sub(a.1), most));
+        // Of each wire, the least and the most that it can be, once it is known.
+        let mut out = (self.rows == 1).then_some((0, WORD));
+        let mut wits: Vec<Option<(u128, u128)>> = vec![None; named.wits.len()];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (mul, wires) in &slots {
+                let known = wires.map(|s| match s {
+                    Slot::Inp => Some((0, WORD)),
+                    Slot::Out => out,
+                    Slot::Wit(k) => wits[k],
+                    Slot::Lit(n) => Some((n.into(), n.into())),
+                });
+                let (at, found) = match (known, mul) {
+                    ([Some(a), Some(b), None], false) => (2, Some((a.0 + b.0, a.1 + b.1))),
+                    ([Some(a), Some(b), None], true) => (2, Some((a.0 * b.0, a.1 * b.1))),
+                    ([Some(a), None, Some(c)], false) => (1, Some(less(c, a))),
+                    ([None, Some(b), Some(c)], false) => (0, Some(less(c, b))),
+                    ([Some(a), None, Some(c)], true) => (1, (a.0 > 0).then(|| (c.0.div_ceil(a.1), c.1 / a.0))),
+                    ([None, Some(b), Some(c)], true) => (0, (b.0 > 0).then(|| (c.0.div_ceil(b.1), c.1 / b.0))),
+                    _ => continue,
+                };
+                let Some((least, most)) = found else { continue };
+                // Two gates that no number satisfies together: there is no update.
+                if least > most || matches!(wires[at], Slot::Out) && least > WORD {
+                    return false;
+                }
+                match wires[at] {
+                    Slot::Out => out = Some((least, most.min(WORD))),
+                    Slot::Wit(k) if most <= WORD => wits[k] = Some((least, most)),
+                    // It is a word if another gate says so.
+                    _ => continue,
+                }
+                changed = true;
+            }
+        }
+        out.is_some() && wits.iter().all(Option::is_some)
+    }
+
     /// The assignment that `(input, output)` forces: a gate with enough known wires fixes the
     /// others, and a pin is shared by its two rows. A gate that cannot hold is
     /// [`VkError::Violated`], a wire no gate fixes [`VkError::Undetermined`], and a wire forced to
@@ -1352,6 +1416,73 @@ mod tests {
         let top = u64::from(u32::MAX);
         assert_eq!(isqrt_vk().solve(top * top, top), Err(VkError::TooLarge));
         assert!(isqrt_vk().solve(top * top - 1, top - 1).is_ok());
+    }
+
+    /// Of small circuits of every shape: one that is direct is solved wherever some small wires hold, by those wires.
+    #[test]
+    fn what_is_direct_is_solved() {
+        let wires = [Wire::Inp, Wire::Out, Wire::Wit(0), Wire::Wit(1), Wire::Lit(0), Wire::Lit(1), Wire::Lit(3)];
+        let gate = |n: usize| {
+            let w = |k: usize| wires[n / k % 7];
+            if n % 2 == 0 { Gate::Add(w(2), w(14), w(98)) } else { Gate::Mul(w(2), w(14), w(98)) }
+        };
+        let (mut direct, mut solved) = (0, 0);
+        for a in 0..686 {
+            // The second gate steps through all of them in an order that has nothing to do with the first.
+            for k in 0..4 {
+                for rows in [1, 2] {
+                    let c = CircuitDesc { rows, gates: vec![gate(a), gate((a * 5 + k * 57 + 11) % 686)] };
+                    if !c.is_direct() {
+                        continue;
+                    }
+                    direct += 1;
+                    let v: u64 = if rows == 1 { 7 } else { 4 };
+                    let all = |n: u32| (0..v.pow(n)).map(move |x| [x % v, x / v % v, x / v / v % v, x / v / v / v]);
+                    for (i, o) in (0..v * v).map(|x| (x / v, x % v)) {
+                        let pins = if rows == 1 { vec![vec![i, o]] } else { (0..v).map(|m| vec![i, m, o]).collect() };
+                        for (p, x) in pins.iter().flat_map(|p| all(2 * rows as u32).map(move |x| (p, x))) {
+                            let w = c.assign(p.clone(), |j, n| x[(2 * j + n) as usize]).unwrap();
+                            if c.check(i, o, &w).is_ok() {
+                                assert_eq!(c.solve(i, o), Ok(w), "{c:?} from {i} to {o}");
+                                solved += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("{direct} direct circuits, {solved} updates");
+        assert!(direct > 100 && solved > 100);
+    }
+
+    #[test]
+    fn a_direct_circuit_has_words_for_wires() {
+        let one = |g: Vec<Gate>| CircuitDesc { rows: 1, gates: g };
+        let (i, o, w, n) = (Wire::Inp, Wire::Out, Wire::Wit, Wire::Lit);
+        for (c, is) in [
+            (one(vec![Gate::Mul(n(1_000_000), n(5), w(0)), Gate::Add(i, w(0), o)]), true),
+            (CircuitDesc { rows: 1 << 20, gates: vec![Gate::Mul(n(1_000_000), n(5), w(0)), Gate::Add(i, w(0), o)] }, true),
+            (CircuitDesc { rows: 1 << 40, gates: vec![Gate::Mul(n(1_000_000), n(5), w(0)), Gate::Add(i, w(0), o)] }, false),
+            (one(vec![Gate::Add(i, w(254), o)]), true),
+            (one(vec![Gate::Add(i, w(255), o)]), false),
+            // Up to what the third wire says, with the two others taking the rest.
+            (one(vec![Gate::Add(i, w(0), o), Gate::Add(w(0), w(1), n(9))]), true),
+            // The same in two rows leaves open how much each pays.
+            (CircuitDesc { rows: 2, gates: vec![Gate::Add(i, w(0), o), Gate::Add(w(0), w(1), n(9))] }, false),
+            (one(vec![Gate::Mul(w(0), w(1), n(6))]), false),
+            (one(vec![Gate::Add(w(0), w(0), n(6))]), false),
+            (one(vec![Gate::Mul(w(0), n(0), n(0))]), false),
+            // `2^65`; and one that has room until the first payment.
+            (one(vec![Gate::Mul(n(1 << 63), n(4), w(0))]), false),
+            (one(vec![Gate::Add(i, n(u64::MAX), w(0))]), false),
+            // No number is three more than itself, nor both a third of one and at least one.
+            (one(vec![Gate::Add(w(0), n(3), n(1))]), false),
+            (one(vec![Gate::Mul(n(3), w(0), n(1)), Gate::Mul(w(0), w(1), n(1))]), false),
+            // The way down, where a pin in the middle may be more than both ends.
+            (CircuitDesc { rows: 2, gates: vec![Gate::Mul(i, n(3), o)] }, false),
+        ] {
+            assert_eq!(c.is_direct(), is, "{c:?}");
+        }
     }
 
     #[test]

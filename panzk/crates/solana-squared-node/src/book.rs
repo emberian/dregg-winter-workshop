@@ -38,6 +38,7 @@ use panzk_zkvm::solana_squared::atomic::BookMove;
 use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
 use panzk_zkvm::solana_squared::blind_seq::{Committee, Payload, Registration, SealedOrder};
 use panzk_zkvm::solana_squared::certified::Weights;
+use panzk_zkvm::agile_verifier::{Impl, Translation};
 use panzk_zkvm::solana_squared::agile::{self, AgileLeg, Held as Cell, Statements};
 use panzk_zkvm::solana_squared::bounty::{self, BountyLeg, Contract, Obligation, Ratchets, obligations};
 use panzk_zkvm::solana_squared::economics::{Prices, Usage, quote, trace_bits};
@@ -332,19 +333,28 @@ impl Env {
         Ok(())
     }
 
-    /// The name here of the two statements about verifiers.
+    /// The name here of the statements about verifiers.
     pub fn verifier_statements(&mut self) -> Result<Digest, String> {
         self.know_verifiers()?;
         Ok(self.world.verifiers.as_ref().ok_or("no statements about verifiers")?.borrow().digest())
     }
 
-    /// What the identity in `t` asks of the verifier `by`, and whether `cert` shows it: why not, if it does not.
-    pub fn judge_verifier(&mut self, t: &agile::Terms, by: &panzk_zkvm::agile_verifier::Impl, cert: &[u8]) -> Result<(Vec<agile::Obligation>, Option<String>), String> {
+    /// What the identity in `t` asks of the verifier `by`, and whether `cert` shows it: why not, if it does not. With `over`, also what an improvement on the
+    /// verifier there asks of these programs, and whether the certificate beside them shows that.
+    pub fn judge_verifier(
+        &mut self, t: &agile::Terms, by: &Impl, cert: &[u8], over: Option<(&Impl, &Translation, &[u8])>,
+    ) -> Result<(Vec<agile::Obligation>, Option<String>), String> {
         self.know_verifiers()?;
         let mut asked = agile::obligations(t, by);
+        if let Some((now, programs, _)) = over {
+            asked.extend(agile::improvement(t, now, by, programs));
+        }
         let not = match asked.iter().find(|o| o.holds == Some(false)) {
             Some(o) => Some(format!("{}: {}", o.name, o.shown)),
-            None => self.world.verifiers.as_ref().ok_or("no statements about verifiers")?.borrow_mut().admits(&t.identity, by, cert).err(),
+            None => {
+                let mut s = self.world.verifiers.as_ref().ok_or("no statements about verifiers")?.borrow_mut();
+                s.admits(&t.identity, by, cert).and_then(|()| over.map_or(Ok(()), |(now, programs, same)| s.equivalent(&t.identity, now, by, programs, same))).err()
+            }
         };
         if not.is_none() {
             for o in asked.iter_mut().filter(|o| o.holds.is_none()) {
@@ -578,7 +588,8 @@ impl Seats {
 pub struct Evolving {
     pub terms: agile::Terms,
     pub held: Cell,
-    pub state: Vec<panzk_zkvm::agile_verifier::Cell>,
+    /// What the root opens to, if that is public.
+    pub state: Option<Vec<panzk_zkvm::agile_verifier::Cell>>,
 }
 
 /// An intent that waits, and the last slot of a swap that may fill it. Its owner's note is not spent.
@@ -760,7 +771,7 @@ impl DeskState {
             let mut b = Vec::new();
             c.terms.write(&mut b);
             c.held.write(&mut b);
-            agile::write_words(&mut b, &c.state);
+            agile::write_shown(&mut b, c.state.as_deref());
             w.bytes(&b);
         }
         w.bytes(&serde_json::to_vec(&(&self.window, &self.cleared)).expect("a window is JSON"));
@@ -805,7 +816,7 @@ impl DeskState {
             let cells = (0..r.u32()?)
                 .map(|_| {
                     let (k, mut b) = (r.root()?, r.slice(MOST_VERIFIER)?);
-                    let c = Evolving { terms: agile::Terms::read(&mut b)?, held: Cell::read(&mut b)?, state: agile::read_words(&mut b)? };
+                    let c = Evolving { terms: agile::Terms::read(&mut b)?, held: Cell::read(&mut b)?, state: agile::read_shown(&mut b)? };
                     b.is_empty().then_some((k, c))
                 })
                 .collect::<Option<_>>()?;
@@ -1374,15 +1385,16 @@ impl Work {
                 let vk = vk_of(&VkDesc::Agile(Box::new(first.terms.clone())));
                 self.register(vk);
                 let key = self.batch.create(vk, Some(short(&first.terms.floor_digest())), short(&held.commitment()), 0).map_err(why)?;
-                self.state.cells.insert(key, Evolving { terms: first.terms.clone(), held, state: first.state.clone() });
+                self.state.cells.insert(key, Evolving { terms: first.terms.clone(), held, state: (first.terms.store == agile::Store::Opened).then(|| first.state.clone()) });
                 self.proofs.push(Proof::AgileFirst(Box::new(first)));
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
-            MempoolAction::AgileMove { address_hex, salt, move_hex, exits, fee, other, other_new_commitment, auth_hex, signer_pubkey_hex } => {
+            MempoolAction::AgileMove { address_hex, salt, move_hex, shown_hex, exits, fee, other, other_new_commitment, auth_hex, signer_pubkey_hex } => {
                 let action = agile::Move::from_bytes(&unhex("a move", move_hex)?).ok_or("not a move of such an account")?;
                 let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
                 let c = self.state.cells.get(&key).cloned().ok_or("no such account there")?;
-                let after = c.held.after(&c.terms, &c.state, &action)?;
+                let shown = c.state.or(crate::agile::state_of(shown_hex)?);
+                let after = c.held.after(&c.terms, shown.as_deref(), &action)?;
                 let amount = |n: i128| i64::try_from(n).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount");
                 let lamports = amount(net(&after.gains, NATIVE))?;
                 let mut tokens = after.gains.iter().filter(|g| g.0 != NATIVE && g.1 != 0);
@@ -1391,7 +1403,7 @@ impl Work {
                     return Err("two assets beside lamports in one step".into());
                 }
                 let mut legs = vec![leg(key, short(&after.held.commitment()), lamports, token, Auth::Claimed)];
-                let mut proofs = vec![Proof::Agile(Box::new(AgileLeg { terms: c.terms.clone(), before: c.held, state: c.state.clone(), action: action.clone() }))];
+                let mut proofs = vec![Proof::Agile(Box::new(AgileLeg { terms: c.terms.clone(), before: c.held, state: shown, action }))];
                 let gone = exits.iter().map(|e| e.1 as i128).sum::<i128>() + *fee as i128;
                 if let Some(k) = other {
                     let (auth, shown) = authority(auth_hex, signer_pubkey_hex.as_deref())?;
@@ -1401,8 +1413,7 @@ impl Work {
                 }
                 let exits = exits.iter().map(|(to, n)| Ok(Crossing::value(key_of(&decode_hex_exact("an exit's address", to)?), *n))).collect::<Result<Vec<_>, String>>()?;
                 self.run(&Transaction { salt: *salt, legs, exits, fee: *fee, ..Transaction::default() }, proofs)?;
-                let state = action.leaves().map_or(c.state, <[_]>::to_vec);
-                self.state.cells.insert(key, Evolving { terms: c.terms, held: after.held, state });
+                self.state.cells.insert(key, Evolving { terms: c.terms, held: after.held, state: after.state });
                 Ok(json!({ "gained": lamports.to_string() }))
             }
             MempoolAction::BountyCreate { terms_hex, circuit_code_hex, statement_words, zolean_cert_hex } => {

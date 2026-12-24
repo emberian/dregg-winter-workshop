@@ -10,7 +10,8 @@ are exported, that types only the sorts `Prop`, `Type` and `Type 1`:
 
 * `agile_consistent_below_three`: none proves `∀ P : Prop, P`.
 * `agile_admits_consistent_below_three`: **one that proves the statement `AdmitsVerifier` about a verifier makes Lean's `AdmitsVerifier` about it true**;
-* `agile_caged_below_three`, `agile_refines_below_three`, `agile_migrates_below_three`: and so for `CagedVerifier`, `Refines` and `Migrates`.
+* `agile_caged_below_three`, `agile_refines_below_three`, `agile_migrates_below_three`, `agile_pareto_below_three`: and so for `CagedVerifier`,
+  `Refines`, `Migrates` and `ParetoEquiv`.
 
 So the kernel proof is about the verifier, its key, the commitment and the view themselves and not only about a term. `agile_admits_of_certificate`
 is the same for a certificate that lists only such sorts. None has a hypothesis besides: the sets are `KernelSets.threeUniverses`.
@@ -22,7 +23,7 @@ open PanZk.ZkLean PanZk.ZkLean.KernelPrelude PanZk.ZkLean.AgileVerifierEnv PanZk
 open PanZk.ZkLean.KernelModel hiding entries val constVal
 open PanZk.ZkLean.KernelConsistency (Below)
 open PanZk.ZkLean.VaultFloor (Bits)
-open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Ports Lbls AdmitsVerifier CagedVerifier Refines Migrates)
+open PanZk.ZkLean.AgileVerifier (Tm Fm Code Tms Ports Lbls AdmitsVerifier CagedVerifier Refines Migrates ParetoEquiv)
 
 set_option autoImplicit false
 
@@ -88,6 +89,13 @@ theorem v_goalMigratesE (com' : Tm) (view' : Tms) (inv' : Fm) : V (vals M) ℓ �
   v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_const (t := Migrates) rfl) (v_codeE code)) (v_tmsE vk)) (v_index rounds))
     (v_bitsE bound)) (v_tmE com)) (v_tmsE view)) (v_fmE inv)) (v_tmE com')) (v_tmsE view')) (v_fmE inv')
 
+theorem v_goalParetoE (code' : Code) (vk' : Tms) (com' : Tm) (view' : Tms) (inv' : Fm) (to nxt wit back nxt' wit' : Tms) :
+    V (vals M) ℓ ρ (goalParetoE ports code vk com view inv code' vk' com' view' inv' to nxt wit back nxt' wit') σ
+      (ParetoEquiv ports code vk com view inv code' vk' com' view' inv' to nxt wit back nxt' wit') :=
+  v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app (v_app
+    (v_const (t := ParetoEquiv) rfl) (v_portsE ports)) (v_codeE code)) (v_tmsE vk)) (v_tmE com)) (v_tmsE view)) (v_fmE inv)) (v_codeE code'))
+    (v_tmsE vk')) (v_tmE com')) (v_tmsE view')) (v_fmE inv')) (v_tmsE to)) (v_tmsE nxt)) (v_tmsE wit)) (v_tmsE back)) (v_tmsE nxt')) (v_tmsE wit')
+
 end Goals
 
 /-! ## Derivations -/
@@ -122,11 +130,18 @@ theorem agile_refines_below_three {spec : Code} (h : EqIn (Below 3) ⟨env, lps�
     Refines code vk rounds bound spec :=
   of_model KernelSets.threeUniverses (by decide) (fun _ => v_goalRefinesE code vk rounds bound spec) h
 
-/-- And for a change of layout. -/
+/-- For a change of layout. -/
 theorem agile_migrates_below_three {com' : Tm} {view' : Tms} {inv' : Fm}
     (h : EqIn (Below 3) ⟨env, lps⟩ [] pf pf (goalMigratesE code vk rounds bound com view inv com' view' inv')) :
     Migrates code vk rounds bound com view inv com' view' inv' :=
   of_model KernelSets.threeUniverses (by decide) (fun _ => v_goalMigratesE code vk rounds bound com view inv com' view' inv') h
+
+/-- And for two verifiers that do the same: whoever has a proof for one can compute a proof for the other, by the programs in the statement. -/
+theorem agile_pareto_below_three {code' : Code} {vk' : Tms} {com' : Tm} {view' : Tms} {inv' : Fm} {to nxt wit back nxt' wit' : Tms}
+    (h : EqIn (Below 3) ⟨env, lps⟩ [] pf pf (goalParetoE ports code vk com view inv code' vk' com' view' inv' to nxt wit back nxt' wit')) :
+    ParetoEquiv ports code vk com view inv code' vk' com' view' inv' to nxt wit back nxt' wit' :=
+  of_model KernelSets.threeUniverses (by decide)
+    (fun _ => v_goalParetoE ports code vk com view inv code' vk' com' view' inv' to nxt wit back nxt' wit') h
 
 /-- A certificate that lists only sorts below three and is accepted at the statement makes it true. -/
 theorem agile_admits_of_certificate {ct : TyCert} (hs : sortsT (fun u => decide (Below 3 u)) ct = true)
@@ -137,6 +152,6 @@ theorem agile_admits_of_certificate {ct : TyCert} (hs : sortsT (fun u => decide 
 end Below
 
 #assert_std_axioms agileModel agile_consistent_below_three agile_admits_consistent_below_three agile_caged_below_three agile_refines_below_three
-  agile_migrates_below_three agile_admits_of_certificate
+  agile_migrates_below_three agile_pareto_below_three agile_admits_of_certificate
 
 end PanZk.ZkLean.AgileVerifierConsistency

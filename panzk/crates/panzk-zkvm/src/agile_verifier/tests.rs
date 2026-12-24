@@ -50,21 +50,17 @@ impl<'a> S<'a> {
         l
     }
 
-    /// A word, or what it is when it has no room in a cell.
-    fn word(&self) -> Result<Cell, Overflow> {
+    fn number(&self) -> Num {
         let digits = self.atom().strip_prefix("0x").expect("hexadecimal");
-        let mut c = Cell::ZERO;
+        let mut c = Num::ZERO;
         for (i, d) in digits.bytes().rev().enumerate() {
-            let d = (d as char).to_digit(16).expect("a digit") as u64;
-            if d != 0 {
-                *c.0.get_mut(i / 16).ok_or(Overflow)? |= d << (4 * (i % 16));
-            }
+            c.0[i / 16] |= ((d as char).to_digit(16).expect("a digit") as u64) << (4 * (i % 16));
         }
-        Ok(c)
+        c
     }
 
     fn cell(&self) -> Cell {
-        self.word().expect("a cell")
+        self.number().cell().expect("a cell")
     }
 
     fn cells(&self) -> Vec<Cell> {
@@ -187,7 +183,7 @@ fn vectors(kind: &str) -> Vec<(&'static str, Vec<S<'static>>)> {
 struct Toy;
 
 impl Interp for Toy {
-    fn h(&self, a: &Cell, b: &Cell) -> Cell {
+    fn h(&self, a: &Num, b: &Num) -> Cell {
         const A: [u64; 4] = [0x2545f4914f6cdd1d, 0x27bb2ee687b0b0fd, 0x14057b7ef767814f, 0x5851f42d4c957f2d];
         const B: [u64; 4] = [0xd6e8feb86659fd93, 0x9e3779b97f4a7c15, 0xda942042e4dd58b5, 0x369dea0f31a53f85];
         // Sums and products of the low 256 bits.
@@ -205,26 +201,26 @@ impl Interp for Toy {
                 add(sum, std::array::from_fn(|i| if i == at { t as u64 } else if i == at + 1 { (t >> 64) as u64 } else { 0 }))
             })
         };
-        let t = add(add(mul(a.0, A), mul(b.0, B)), [0x3c6ef372fe94f82b, 0, 0, 0]);
+        let t = add(add(mul(a.low().0, A), mul(b.low().0, B)), [0x3c6ef372fe94f82b, 0, 0, 0]);
         let mut h = add(t, [t[2], t[3], 0, 0]);
         h[3] &= u64::MAX >> 1;
         Cell(h)
     }
 
-    fn sig(&self, k: &Cell, m: &Cell, r: &Cell, s: &Cell) -> Cell {
+    fn sig(&self, k: &Num, m: &Num, r: &Num, s: &Num) -> Cell {
         let [k, m, r, s] = [k, m, r, s].map(|c| c.0[0]);
         Cell::from((k.wrapping_add(m.wrapping_mul(3)).wrapping_add(r.wrapping_mul(5)) == s) as u64)
     }
 
     fn ext(&self, k: u64, tapes: &Tapes) -> Cell {
-        Cell::from((tapes.word(&Cell::from(5), &Cell::ZERO) == Cell::from(42 + k)) as u64)
+        Cell::from((tapes.word(&Num::from(5), &Num::ZERO) == Cell::from(42 + k)) as u64)
     }
 }
 
 /// A machine whose registers are `regs`, the most recent first.
 fn machine<'a>(tapes: &'a Tapes, regs: &[Cell]) -> Machine<'a, Toy> {
     let mut m = Machine::new(&Toy, tapes);
-    m.regs.extend(regs.iter().rev());
+    m.regs.extend(regs.iter().rev().map(|c| Num::from(*c)));
     m
 }
 
@@ -242,8 +238,7 @@ fn the_unit_is_lean_s() {
 fn terms_formulas_and_programs_are_lean_s() {
     for (line, v) in vectors("eval") {
         let [_, tapes, regs, t, r] = &v[..] else { panic!("{line}") };
-        // A value with no room in a cell is an overflow, and nothing else is.
-        assert_eq!(machine(&Tapes::Each(tapes.tapes()), &regs.cells()).eval(&t.tm()), r.word(), "{line}");
+        assert_eq!(machine(&Tapes::Each(tapes.tapes()), &regs.cells()).eval(&t.tm()), Ok(r.number()), "{line}");
     }
     for (line, v) in vectors("check") {
         let [_, tapes, regs, f, r] = &v[..] else { panic!("{line}") };
@@ -255,11 +250,11 @@ fn terms_formulas_and_programs_are_lean_s() {
         let mut m = machine(&tapes, &regs.cells());
         assert_eq!(m.go(&c.code()), Ok(r.truth()), "{line}");
         let after = after.cells();
-        assert_eq!((0..after.len() as u64).map(|r| m.reg(r)).collect::<Vec<_>>(), after, "{line}");
+        assert_eq!((0..after.len() as u64).map(|r| m.reg(r).unwrap().cell().unwrap()).collect::<Vec<_>>(), after, "{line}");
     }
     for (line, v) in vectors("root") {
         let [_, t, state, r] = &v[..] else { panic!("{line}") };
-        assert_eq!(root(&Toy, &t.tm(), &state.cells()), r.word(), "{line}");
+        assert_eq!(root(&Toy, &t.tm(), &state.cells()), r.number().cell(), "{line}");
     }
 }
 
@@ -443,33 +438,76 @@ fn run(code: &Code) -> Verdict {
     accepts(&Toy, code, &[], 0, &Statement { roots: [HIGH; 2], ctx: Cell::ZERO, inn: &[], out: &[], seed: Cell::ZERO }, &[])
 }
 
+/// `2^k`.
+fn power(k: usize) -> Tm {
+    Tm::Lit(Bits([vec![false; k], vec![true]].concat()))
+}
+
 #[test]
 fn what_does_not_fit_is_neither_taken_nor_refused() {
     let high = || at(1, 0);
-    // Each is true of the numbers.
+    let top = || power(1023);
+    // Past a word there is room: these are true of the numbers, and the last false of them and true of their low 256 bits.
+    for f in [Fm::Eq(times(high(), high()), power(510)), Fm::Eq(plus(high(), high()), power(256)), Fm::Eq(power(1023), top())] {
+        assert_eq!(run(&Code::Assert(f)), Verdict::Accept);
+    }
+    assert_eq!(run(&Code::Assert(Fm::Eq(plus(high(), high()), n(0)))), Verdict::Reject);
+    // Past the machine each is true of the numbers, and never taken.
     for f in [
-        Fm::Eq(times(high(), high()), times(high(), high())),
-        Fm::Eq(plus(high(), high()), plus(high(), high())),
-        Fm::Eq(Tm::Lit(Bits([vec![false; 256], vec![true]].concat())), Tm::Lit(Bits([vec![false; 256], vec![true]].concat()))),
-        Fm::And(Box::new(Fm::Tt), Box::new(Fm::Eq(times(high(), n(2)), times(n(2), high())))),
+        Fm::Eq(times(top(), top()), times(top(), top())),
+        Fm::Eq(plus(top(), top()), plus(top(), top())),
+        Fm::Eq(power(1024), power(1024)),
+        Fm::And(Box::new(Fm::Tt), Box::new(Fm::Eq(times(top(), n(2)), times(n(2), top())))),
+        Fm::Eq(plus(top(), top()), n(0)),
+        Fm::Eq(Tm::Reg(MAX_NUMERAL + 1), n(0)),
     ] {
+        assert!(!has_room(&Code::Assert(f.clone())));
         assert_eq!(run(&Code::Assert(f)), Verdict::Overflow);
     }
-    // False of the numbers and true of their low 256 bits.
-    assert_eq!(run(&Code::Assert(Fm::Eq(plus(high(), high()), n(0)))), Verdict::Overflow);
     // The number of an operation is not cut to a word: 2^64 has no meaning, and is not the sum.
     let op = Bits::of(&Cell([0, 1, 0, 0]));
     assert_eq!(run(&Code::Assert(Fm::Eq(Tm::Op(op, Box::new(n(1)), Box::new(n(2))), n(3)))), Verdict::Overflow);
     // An overflow that is only written into a register, and one after a failed assertion.
-    let lost = Code::Set(times(high(), high()));
+    let lost = Code::Set(times(top(), top()));
     assert_eq!(run(&lost), Verdict::Overflow);
     assert_eq!(run(&seq([Code::Assert(Fm::Eq(n(0), n(1))), lost])), Verdict::Overflow);
     // What the numbers never needed is not computed: Lean says true and false of these.
-    let over = || Box::new(Fm::Eq(times(high(), high()), n(0)));
+    let over = || Box::new(Fm::Eq(times(top(), top()), n(0)));
     assert_eq!(run(&Code::Assert(Fm::Or(Box::new(Fm::Tt), over()))), Verdict::Accept);
     assert_eq!(run(&Code::Assert(Fm::And(Box::new(Fm::Eq(n(0), n(1))), over()))), Verdict::Reject);
-    // The largest that fits does.
-    assert_eq!(run(&Code::Assert(Fm::Eq(plus(high(), n(1)), plus(n(1), high())))), Verdict::Accept);
+}
+
+/// A program that overflows on some tapes and not on these is told apart from one that never does.
+#[test]
+fn room_is_for_every_tape() {
+    // The balance, four times by itself: 1,280 bits of a large one, and 1 of the zero that is there.
+    let word = || at(5, 0);
+    let fifth = Code::Assert(Fm::Eq(times(times(times(times(word(), word()), word()), word()), word()), n(0)));
+    assert_eq!(run(&fifth), Verdict::Accept);
+    assert!(!has_room(&fifth));
+    // A register that a loop squares, seven turns of it and nine.
+    let squares = |turns: u64| seq([Code::Set(n(4)), Code::Loop(Bits::of(&Cell::from(turns)), Box::new(Code::Set(times(Tm::Reg(0), Tm::Reg(0)))))]);
+    for turns in 0..12 {
+        assert_eq!(has_room(&squares(turns)), turns <= 8, "{turns}");
+        // The number is 2^(2^(turns + 1)), of one bit more.
+        assert_eq!(run(&squares(turns)), if turns <= 8 { Verdict::Accept } else { Verdict::Overflow }, "{turns}");
+    }
+    for im in [direct(), implementation(tree_code(), 0, 0, tree_com(), [1, 2, 0]), fold()] {
+        assert!(im.has_room());
+        assert!(!Impl { com: plus(at(0, 0), at(0, 1)), ..im.clone() }.has_room(), "a root is a word");
+        assert!(!Impl { inv: Fm::Eq(power(1024), power(1024)), ..im }.has_room());
+    }
+}
+
+/// Registers past those that a statement can name are forgotten, and no other.
+#[test]
+fn a_long_run_keeps_the_registers_it_can_name() {
+    let tapes = Tapes::Each(vec![]);
+    let mut m = Machine::new(&Toy, &tapes);
+    let count = Code::Loop(Bits::of(&Cell::from(5_000)), Box::new(Code::Set(plus(Tm::Reg(0), n(1)))));
+    assert_eq!(m.go(&count), Ok(true));
+    assert!((0..=MAX_NUMERAL).all(|r| m.reg(r) == Ok(Num::from(5_000 - r))));
+    assert!(m.reg(MAX_NUMERAL + 1).is_err() && m.regs.len() <= 2 * KEPT);
 }
 
 #[test]
@@ -478,6 +516,7 @@ fn a_run_ends() {
     assert_eq!(run(&forever(10)), Verdict::Accept);
     for k in [30, 63, 64, 255, 300] {
         assert_eq!(run(&forever(k)), Verdict::Overflow, "2^{k} turns");
+        assert!(!has_room(&forever(k)));
     }
 }
 
@@ -599,7 +638,7 @@ fn step(im: &Impl, state: impl Fn([Cell; 3]) -> Vec<Cell>, old: [Cell; 2], new: 
     let roots = [old, new].map(|b| root(&Production, &im.com, &state(words(b))).expect("a root"));
     let tapes = Tapes::Each(vec![vec![], roots.into_iter().chain([CONTEXT]).collect(), inn.to_vec(), said.to_vec()]);
     let digest = Machine::new(&Production, &tapes).eval(&step_digest()).expect("a digest");
-    let sig = key.sign(&digest.to_be_bytes()).to_bytes();
+    let sig = key.sign(&digest.low().to_be_bytes()).to_bytes();
     let half = |i: usize| Cell::from_be_bytes(sig[32 * i..32 * (i + 1)].try_into().expect("half a signature"));
     (roots, [words(old), words(new)].concat().into_iter().chain([half(0), half(1)]).collect())
 }
@@ -627,7 +666,7 @@ fn a_signed_step_is_taken_and_its_signature_is_of_that_step() {
 }
 
 #[test]
-fn an_honest_proof_of_fold_is_taken_while_its_balances_are_words() {
+fn an_honest_proof_of_fold_is_taken_whatever_its_balances_are() {
     let im = fold();
     let verdict = |old: Cell, new: Cell, inn: Cell, out: Cell| {
         let (inn, out) = ([inn], [out]);
@@ -639,5 +678,6 @@ fn an_honest_proof_of_fold_is_taken_while_its_balances_are_words() {
     assert_eq!(verdict(most, Cell::from(u64::MAX - 40), Cell::ZERO, Cell::from(40)), Verdict::Accept);
     assert_eq!(verdict(most, Cell::from(u64::MAX - 39), Cell::ZERO, Cell::from(40)), Verdict::Reject);
     let vast = Cell([0, 0, 0, 1 << 8]);
-    assert_eq!(verdict(vast, vast, Cell::ZERO, Cell::ZERO), Verdict::Overflow);
+    assert_eq!(verdict(vast, vast, Cell::ZERO, Cell::ZERO), Verdict::Accept);
+    assert_eq!(verdict(vast, vast, Cell::ONE, Cell::ZERO), Verdict::Reject);
 }

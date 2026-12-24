@@ -25,6 +25,7 @@ const SAYS: Record<string, [title: string, what: string]> = {
 };
 /** What `ParetoRatchetFloor.Ratchets` asks, in the words of the page. */
 const ASKS: Record<string, string> = {
+  "Wires from the counts": "Leaves nothing for the owner to guess: every private wire follows from the two counts",
   "Within old new": "Makes every payment that the circuit in force makes",
   "Within new old": "Makes no other payment",
   "cost new < cost old": "Has fewer constraint rows",
@@ -84,7 +85,8 @@ function OfferRow(p: { chain: Chain; session: Session; contract: Contract; offer
 
 type Program = { name: string; bytes: string; steps: string; rounds: number; certificate: string };
 type Way = { from: string; to: string; by: string; certificate: string };
-type Programs = { statements: string; verifiers: Program[]; backdoors: Program[]; moves: Way[] };
+/** `moves` is what the holder signs. `improvements` have the programs that take one verifier's states and proofs to the other's, and nobody signs them. */
+type Programs = { statements: string; verifiers: Program[]; backdoors: Program[]; moves: Way[]; improvements: Way[] };
 const programs = async (): Promise<Programs> => { const r = await fetch(FILES + "verifiers.json"); if (!r.ok || !r.headers.get("content-type")?.includes("json")) throw new Error("This site has no verifiers to offer."); return await r.json() as Programs; };
 
 const VERIFIERS: Record<string, [title: string, layout: string, how: string]> = {
@@ -104,6 +106,11 @@ const OWES: Record<string, string> = {
   "Cage: Floor at an asset": "Creates and destroys no money",
   "Cage: Floor at a guard": "Lets money out only for the owner's signature on that payment",
   "FireExit": "Always lets the owner take everything out",
+  "Room for every run": "Computes with no number that is too large for the machine",
+  "steps new < steps old": "Takes fewer steps",
+  "rounds = 0": "Takes a proof of one message, as the one in force does",
+  "Follows old new": "Takes every step that the one in force takes, by a proof that anybody computes from the old one",
+  "Follows new old": "Takes no other step",
 };
 const PORTS = (c: Evolving | undefined): Fact[] => {
   const ports = c?.ports ?? [{ kind: "asset", asset: "0", cap: null }, { kind: "asset", asset: "1", cap: null }, { kind: "guard", asset: null, cap: null }] as Evolving["ports"];
@@ -124,19 +131,20 @@ function VerifierRow(p: { chain: Chain; session: Session; cell: Evolving | undef
   const { chain, session } = p, [verdict, setVerdict] = createSignal<Judged & { of: string; ms: number; bytes: number }>();
   const now = () => (p.cell?.address ?? "") + (p.cell?.by.digest ?? ""), said_ = () => { const v = verdict(); return v?.of === now() ? v : undefined; };
   const inForce = () => p.cell?.by.bytes === p.of.bytes;
-  const way = () => p.all.moves.find(m => m.from === p.cell?.by.name && m.to === p.of.name);
-  const prize = () => { const c = p.cell; if (!c) return 0n; const saved = BigInt(c.by.steps) - BigInt(p.of.steps), whole = saved > 0n ? saved * BigInt(c.reward) : 0n; return whole < BigInt(c.bounty) ? whole : BigInt(c.bounty); };
+  const way = () => p.all.improvements.find(m => m.from === p.cell?.by.name && m.to === p.of.name);
+  const prize = () => { const c = p.cell; if (!c?.state || !way()) return 0n; const saved = BigInt(c.by.steps) - BigInt(p.of.steps), whole = saved > 0n ? saved * BigInt(c.reward) : 0n; return whole < BigInt(c.bounty) ? whole : BigInt(c.bounty); };
   const check = doing(async () => {
     const cert = await certificate(p.of.certificate), of = now(), from = performance.now();
-    const v = await chain.node().judgeVerifier(p.cell?.address, p.of.bytes, cert);
-    setVerdict({ ...v, of, ms: performance.now() - from, bytes: cert.length / 2 });
+    const w = way(), same = w && await certificate(w.certificate);
+    const v = await chain.node().judgeVerifier(p.cell?.address, p.of.bytes, cert, w && same ? { programs: w.by, same } : undefined);
+    setVerdict({ ...v, of, ms: performance.now() - from, bytes: (cert.length + (same?.length ?? 0)) / 2 });
   });
   const put = doing(async () => {
-    const w = way(), c = p.cell; if (!w || !c) throw new Error("There is no change of layout from the verifier in force to this one.");
-    const [cert, carries] = await Promise.all([certificate(p.of.certificate), certificate(w.certificate)]), won = prize();
+    const w = way(), c = p.cell; if (!w || !c) throw new Error("There is no improvement from the verifier in force to this one.");
+    const [cert, same] = await Promise.all([certificate(p.of.certificate), certificate(w.certificate)]), won = prize();
     if (!session.me()) await session.start("new");
     if (!session.view()?.account) await session.act(l => l.open());
-    await session.act(l => l.evolve(c.address, { bytes: p.of.bytes, steps: BigInt(p.of.steps), layout: p.of.name === "chain" ? "chain" : "tree", by: w.by, certificate: cert, carries }));
+    await session.act(l => l.evolve(c.address, { bytes: p.of.bytes, steps: BigInt(p.of.steps), programs: w.by, certificate: cert, same }));
     return `It is in force. ${sol(won)} is in your account. The address, the balances and the key are what they were.`;
   });
   const [title, layout, how] = p.door ? [DOORS[p.of.name]?.[0] ?? p.of.name, "", DOORS[p.of.name]?.[1] ?? ""] : VERIFIERS[p.of.name] ?? [p.of.name, "", ""];
@@ -145,7 +153,7 @@ function VerifierRow(p: { chain: Chain; session: Session; cell: Evolving | undef
     <p class="note">{how}</p>
     <Show when={!p.door}><p class="quote">{layout}. At most {count(BigInt(p.of.steps))} steps{p.of.rounds ? `, ${p.of.rounds} rounds` : ""}.</p></Show>
     <div class="actions"><Show when={!inForce()} fallback={<p class="note">This one is in force.</p>}><Go of={check} name={p.door ? "Try to install it" : "Check it"} busy="Checking…" quiet /></Show>
-      <Show when={!p.door && said_()?.taken && p.cell}><Show when={prize() > 0n} fallback={<p class="fine">It takes no fewer steps than the one in force, so only the owner can put it in force, with a signature.</p>}><Go of={put} name={`Put it in force for ${sol(prize())}`} busy="Sending…" /></Show></Show></div>
+      <Show when={!p.door && said_()?.taken && p.cell}><Show when={prize() > 0n} fallback={<p class="fine">Only the owner can put it in force, with a signature. Nobody is paid for that.</p>}><Go of={put} name={`Put it in force for ${sol(prize())}`} busy="Sending…" /></Show></Show></div>
     <Show when={said_()}>{v => <Answer v={v()} taken="The account would take it." not="The account refuses it." asks={OWES} who="The verifier has to show that it" />}</Show>
   </li>;
 }
@@ -155,21 +163,23 @@ function Verifiers(p: { chain: Chain; session: Session; at: string }) {
   const list = () => { const o = files_.latest; return o && "o" in o ? o.o : undefined; }, none = () => { const o = files_.latest; return o && "why" in o ? o.why : "Loading the verifiers…"; };
   const cells = () => p.chain.state()?.cells ?? [], cell = createMemo(() => cells().find(c => c.address === p.at) ?? cells().find(c => c.by.name === "chain" && c.bounty !== "0") ?? cells().at(-1));
   const held = () => cell()?.ports.map((x, i) => [x, i] as const).filter(([x]) => x.kind === "asset" && x.reads).map(([x]): Fact => [x.asset === "0" ? "SOL" : "Token " + x.asset, x.asset === "0" ? sol(String(BigInt("0x" + x.reads))) : count(BigInt("0x" + x.reads))]) ?? [];
+  const waiting = () => cell()?.ports.filter(x => x.kind === "asset").flatMap((x, i): Fact[] => { const n = cell()!.inbox[i]!; return n === "0" ? [] : [[x.asset === "0" ? "SOL paid in" : `Token ${x.asset} paid in`, `${x.asset === "0" ? sol(n) : count(BigInt(n))}, until the next step takes it`]]; }) ?? [];
   return <>
     <div class="columns">
       <Panel title="What the account is" side={<Show when={cell()}>{c => <Copy text={base58(c().address)} what="the account's address" />}</Show>} note="Fixed when it is made. Nothing can change it.">
         <Facts of={[...PORTS(cell()), ["Way out", "The owner can always take everything out"], ["Outside trust permitted", cell()?.permitted.length ? cell()!.permitted.join(", ") : "None"]]} />
+        <Show when={cell()?.store === "committed"}><p class="fine">The state of this account is not public. The network has its root, and the owner signs for each new one.</p></Show>
         <p class="fine">There is no program here, no way of writing the balances down, and no kind of proof. Those can all be replaced.</p>
       </Panel>
-      <Panel title="What checks it now" note="Can be replaced at any time, by whoever can prove that the replacement is as safe.">
+      <Panel title="What checks it now" note="The owner can replace it with any that is proved safe. Anybody can replace it with one that is proved to do the same in fewer steps.">
         <Show when={cell()} fallback={<p class="empty">This network has no such account. You can still check the verifiers below.</p>}>{c => <Facts of={[
           ["Verifier", VERIFIERS[c().by.name ?? ""]?.[0] ?? "Another program"], ["How the balances are stored", VERIFIERS[c().by.name ?? ""]?.[1] ?? "Another layout"],
           ["Program", <><Copy text={c().by.digest} what="the program's digest" /> {size(c().by.size)}</>], ["State root", <Copy text={c().root} what="the state's root" />],
           ["Work to check one step", `at most ${count(BigInt(c().by.steps))} machine steps`], ["Trusts", c().by.labels.length ? "Outside checker " + c().by.labels.join(", ") : "Nothing outside"],
-          ...held(), ...(c().bounty !== "0" ? [["Paid for each step saved", `${sol(c().reward)}, with ${sol(c().bounty)} left`] as Fact] : [])]} />}</Show>
+          ...held(), ...waiting(), ...(c().bounty !== "0" ? [["Paid for each step saved", `${sol(c().reward)}, with ${sol(c().bounty)} left`] as Fact] : [])]} />}</Show>
       </Panel>
     </div>
-    <Panel title="Replace the verifier" note="Each of these checks the same account in a different way. A certificate proves that the new verifier keeps every rule on the left. A second one proves that the balances and the key carry over.">
+    <Panel title="Replace the verifier" note="Each of these checks the same account in a different way. A certificate proves that the new verifier keeps every rule on the left. For an improvement, a second one proves that small public programs turn every state and every proof of the old verifier into one of the new.">
       <Show when={list()} fallback={<p class="empty" role="status">{none()}</p>}>{o => <ul class="rows-plain"><For each={o().verifiers}>{x => <VerifierRow chain={p.chain} session={p.session} cell={cell()} of={x} all={o()} />}</For></ul>}</Show>
     </Panel>
     <Panel title="Try to install a back door" note="Four verifiers that would harm the account. The node runs each one, finds a step that it wrongly accepts or refuses, and names the rule that it breaks.">
@@ -249,7 +259,8 @@ export function Optimize(p: { chain: Chain; session: Session; at: string }) {
       <p>From it follows, for any number of replacements, that no money appears or vanishes, that nothing leaves without the owner's signature, and that the owner has a way out. The exceptions are named: somebody finds a collision in the hash function, or gets one of the few challenges that a protocol with rounds loses to.</p>
       <p><a href={LEAN + "AgileVerifier.lean"} target="_blank" rel="noopener">The statement</a> · <a href={LEAN + "AgileVerifierChain.lean"} target="_blank" rel="noopener">What follows, and why each back door is refused</a> · <a href={LEAN + "AgileVerifierMachine.lean"} target="_blank" rel="noopener">The machine</a></p>
       <h3>What you still trust</h3>
-      <p><Show when={byCommittee()} fallback="Solana checks every batch of this network by a proof.">The members of this network's committee check the certificates, and Solana takes the word of a quorum of them. {p.chain.producers() ? "They are its producers, and a quorum is more than two thirds of their stake." : "On this test network one operator holds all of their keys."}</Show> A certificate says that the owner's way out exists. It does not say that it is quick to compute, so a replacement needs the owner's signature unless the account was made to pay for fewer steps.</p>
+      <p><Show when={byCommittee()} fallback="Solana checks every batch of this network by a proof.">The members of this network's committee check the certificates, and Solana takes the word of a quorum of them. {p.chain.producers() ? "They are its producers, and a quorum is more than two thirds of their stake." : "On this test network one operator holds all of their keys."}</Show> This certificate says that the owner's way out exists. It does not say that anybody can find it: a verifier can ask for a number that only its author knows. So another verifier needs the owner's signature, and earns nothing.</p>
+      <p>Whoever wants the prize without that signature shows more. A second certificate, of <code>ParetoEquiv</code>, is about programs that are published with the new verifier. They compute its proofs from the old ones, so the owner needs nothing that the author has kept.</p>
     </Panel>
     </></Show>
     <Circuits chain={p.chain} session={p.session} at={p.at} />

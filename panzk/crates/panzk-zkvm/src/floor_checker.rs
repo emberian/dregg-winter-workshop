@@ -211,6 +211,15 @@ impl ZkLeanFace {
     /// Decode the code of a statement from its `ZLPUB` public words `pub_io` over this interface
     /// (without requiring a legacy per-statement circuit shape).
     pub fn statement_code_pub(&self, pub_io: &[u64]) -> Result<CodeTerm, ZkLeanError> {
+        self.statement_code(&self.shape_of(pub_io)?, pub_io)
+    }
+
+    /// The whole goal of a statement from its `ZLPUB` public words: `head` at however many arguments it has.
+    pub fn goal_pub(&self, pub_io: &[u64]) -> Result<CodeTerm, ZkLeanError> {
+        self.goal(&self.shape_of(pub_io)?, pub_io)
+    }
+
+    fn shape_of(&self, pub_io: &[u64]) -> Result<[usize; 6], ZkLeanError> {
         let bad = |m: &'static str| Err(ZkLeanError::Artifact(m));
         let nl = self.l.len();
         let nf = self.f.len();
@@ -221,13 +230,19 @@ impl ZkLeanFace {
         if !ne.is_multiple_of(10) {
             return bad("public words of another shape");
         }
-        let shape = [0, 0, 0, nl / 4, ne / 10, nf / 17];
-        self.statement_code(&shape, pub_io)
+        Ok([0, 0, 0, nl / 4, ne / 10, nf / 17])
     }
 
     /// Decode the code of a statement over this interface: the public words `pub_io` of shape
     /// `[_, _, _, pubL, pubE, pubF]` must extend the prefix, and their goal must be `head code`.
     pub fn statement_code(&self, shape: &[usize; 6], pub_io: &[u64]) -> Result<CodeTerm, ZkLeanError> {
+        match self.goal(shape, pub_io)? {
+            CodeTerm::App(f, code) if *f == CodeTerm::Const(self.head, vec![]) => Ok(*code),
+            _ => Err(ZkLeanError::Artifact("the goal is not the floor's statement about one closed code term")),
+        }
+    }
+
+    fn goal(&self, shape: &[usize; 6], pub_io: &[u64]) -> Result<CodeTerm, ZkLeanError> {
         let bad = |m: &'static str| Err(ZkLeanError::Artifact(m));
         let [_, _, _, pub_l, pub_e, pub_f] = *shape;
         let (nl, ne) = (pub_l * 4, pub_e * 10);
@@ -244,10 +259,7 @@ impl ZkLeanFace {
         if g < (self.e.len() / 10) as u64 {
             return bad("the goal is an interface expression");
         }
-        match decode_term(ew, lw, g) {
-            Some(CodeTerm::App(f, code)) if *f == CodeTerm::Const(self.head, vec![]) => Ok(*code),
-            _ => bad("the goal is not the floor's statement about one closed code term"),
-        }
+        decode_term(ew, lw, g).ok_or(ZkLeanError::Artifact("the goal is not a closed code term"))
     }
 }
 

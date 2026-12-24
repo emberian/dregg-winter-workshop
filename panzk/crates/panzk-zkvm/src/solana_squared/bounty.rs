@@ -14,6 +14,11 @@
 //! The first circuit is admitted for the floor in the terms by a proof of `VaultAdmits` when the account is made ([`Proof::Floor`](super::evidence::Proof)).
 //! No other circuit needs one: what `VaultAdmits` asks it asks of the updates a circuit accepts, and those stay (Lean `keeps_floor`).
 //!
+//! **What a circuit in force has.** Its owner finds the wires of every payment it accepts: they follow from the two counts by the gates
+//! ([`CircuitDesc::is_direct`]). A certificate says that there are wires. It is there also for a circuit that asks for two factors of a number, which
+//! nobody finds in it, and for one that asks for a number past `2^64`, which no wire holds; with one of them in force the principal could not leave. So the
+//! ledger takes neither as the first circuit nor as an improvement, whatever comes with it.
+//!
 //! **What a certificate does not say.** Who found the circuit. Whoever sees a certificate before it is in a batch, the sequencer for one, can hand it
 //! in for themselves.
 
@@ -126,6 +131,7 @@ impl Contract {
                 (Contract { released, principal, ..c }, -(*lamports as i128))
             }
             Move::Improve { next, .. } => {
+                direct(next)?;
                 let prize = terms.prize(self, &Measure::of(next));
                 (Contract { circuit: next.clone(), bounty: self.bounty - prize, ..c }, -(prize as i128))
             }
@@ -139,6 +145,15 @@ impl Contract {
         self.circuit.wires_of(&w).map_err(|e| e.to_string())
     }
 }
+
+/// An error if there may be payments that `c` accepts and whose wires nobody can work out.
+pub fn direct(c: &CircuitDesc) -> Result<(), String> {
+    if c.is_direct() { Ok(()) } else { Err(format!("{DIRECT}: {UNKNOWN}")) }
+}
+
+/// What [`direct`] asks, by the name that [`obligations`] has for it.
+const DIRECT: &str = "Wires from the counts";
+const UNKNOWN: &str = "a payment can need a private wire that the counts before and after do not give";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Move {
@@ -251,7 +266,7 @@ pub struct Obligation {
     pub shown: String,
 }
 
-/// What can be seen of `Ratchets (Step.mk old new)` without a proof: the costs, and a payment that one of the two takes and the other
+/// What the ledger asks of the wires of `new`, and what can be seen of `Ratchets (Step.mk old new)` without a proof: the costs, and a payment that one of the two takes and the other
 /// does not if one of the few tried is such. It decides nothing that a proof has not to show.
 pub fn obligations(old: &CircuitDesc, new: &CircuitDesc) -> Vec<Obligation> {
     let (a, b) = (Measure::of(old), Measure::of(new));
@@ -270,7 +285,9 @@ pub fn obligations(old: &CircuitDesc, new: &CircuitDesc) -> Vec<Obligation> {
             None => Obligation { name, holds: None, shown: "for a proof to show".into() },
         }
     };
+    let known = new.is_direct();
     vec![
+        Obligation { name: DIRECT, holds: Some(known), shown: if known { "every private wire follows from the counts".into() } else { UNKNOWN.into() } },
         within("Within old new", old, new, "the circuit in force makes it, and the new one cannot"),
         within("Within new old", new, old, "the new circuit makes it, and the one in force does not"),
         cost("cost new < cost old", b.cost, a.cost, b.cost < a.cost, "constraint rows"),
@@ -434,6 +451,46 @@ mod tests {
         assert_eq!(one.after(&t, &improve(pay(5, 4))).unwrap().1, 0);
     }
 
+    /// `pay(20, 1)`, and two numbers of at least two whose product is `n`.
+    fn asks_for_factors(n: u64) -> CircuitDesc {
+        let mut c = pay(20, 1);
+        c.gates.extend([
+            Gate::Add(Wire::Wit(1), Wire::Lit(2), Wire::Wit(3)),
+            Gate::Add(Wire::Wit(2), Wire::Lit(2), Wire::Wit(4)),
+            Gate::Mul(Wire::Wit(3), Wire::Wit(4), Wire::Lit(n)),
+        ]);
+        c
+    }
+
+    /// `pay(20, 1)`, and a private wire that is `2^65`.
+    fn asks_for_no_word() -> CircuitDesc {
+        let mut c = pay(20, 1);
+        c.gates.push(Gate::Mul(Wire::Lit(1 << 63), Wire::Lit(4), Wire::Wit(1)));
+        c
+    }
+
+    /// Both accept the payments of the circuit in force for fewer rows, and Lean's `Ratchets` holds of them. One has wires that its author knows, and the other
+    /// has wires among the numbers and none among the words.
+    #[test]
+    fn a_circuit_whose_payments_nobody_can_make_is_no_improvement() {
+        let (p, q) = (4_294_967_291_u64, 4_294_967_279_u64);
+        let (t, c) = (terms(100), full(pay(5, 4)));
+        for next in [asks_for_factors(p * q), asks_for_no_word()] {
+            let (a, b) = (Measure::of(&c.circuit), Measure::of(&next));
+            assert!(b.cost < a.cost && b.steps <= a.steps && b.reads <= a.reads);
+            let bad: Vec<_> = obligations(&c.circuit, &next).into_iter().filter(|o| o.holds == Some(false)).map(|o| o.name).collect();
+            assert_eq!(bad, [DIRECT], "what a look at the statement shows is all in order");
+            assert!(full(next.clone()).wires(PAYS).is_err(), "the owner has no payment");
+            assert!(c.after(&t, &improve(next)).unwrap_err().contains("do not give"));
+        }
+        // The author has one.
+        let c = asks_for_factors(p * q);
+        let w = c.assign(vec![40, 40 + PAYS], |_, i| [PAYS, p - 2, q - 2, p, q][i as usize]).unwrap();
+        c.check(40, 40 + PAYS, &w).unwrap();
+        let (code, wires) = (c.code(), c.wires_of(&w).unwrap());
+        satisfied(&Circuit::read(&code).unwrap(), 40, 40 + PAYS, &mut Reader(&wires)).map_err(|_| "satisfied").unwrap();
+    }
+
     #[test]
     fn what_an_improvement_lacks_is_named() {
         let why = |old: &CircuitDesc, new: &CircuitDesc| {
@@ -448,7 +505,7 @@ mod tests {
         let more = why(&pay(5, 4), &over());
         assert_eq!(more[0].0, "Within new old");
         assert_eq!(more[0].1, "a payment of 20000001 lamports: the new circuit makes it, and the one in force does not");
-        assert_eq!(names(why(&pay(5, 4), &dead())), ["Within old new"]);
+        assert_eq!(names(why(&pay(5, 4), &dead())), ["Within old new"], "it has no private wire to find");
         assert_eq!(names(why(&pay(5, 4), &pay(5, 1))), ["Within old new", "Within new old"]);
     }
 

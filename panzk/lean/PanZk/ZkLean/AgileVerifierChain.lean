@@ -9,7 +9,7 @@ About the statements of `PanZk.ZkLean.AgileVerifier`, none of this exported:
 
 * `alu64_lawful`: the 64-bit unit of the machine (`alu64`: wrapping sum, difference and product, the high
   word of a product, comparison, the bitwise operations, shifts, a rotation and the carry-less product) is
-  `Lawful`. So a statement proved for every lawful unit is about this one.
+  `Lawful`, with a law for each of the thirteen. So a statement proved for every lawful unit is about this one.
 * What has no proof, whatever the kernel is shown: the verifier that accepts nothing (`dead_verifier_refuted`),
   the one that does not check the assets' equations (`minting_verifier_refuted`), the one whose signature is
   not over the step (`leaky_auth_refuted`), an external verifier the identity does not permit
@@ -27,6 +27,16 @@ About the statements of `PanZk.ZkLean.AgileVerifier`, none of this exported:
   of the identity's ports and by changes of layout that read the same at every port, or a second preimage
   or a bad challenge is named at the step that used it. What is assumed is the labels of the verifiers in
   the chain (`LobCost`), and nothing when they have none.
+* A replacement is one of two things. An `upgrade` is signed by the holder of every key, and is carried by a
+  verifier of the change of layout. An `improve` is signed by nobody: it comes with programs that take every
+  state and every proof of the verifier in force to the new one's, and back (`Equivalent`, which is
+  `ParetoEquiv`). `existential_exit_ransom_counterexample` is why admission and a carried layout are not enough
+  without a signature: the tree's verifier that also asks for two factors of a number is admitted whenever the
+  number has two, and its layout is the tree's, yet every proof that it takes has the factors in it, and
+  nobody learns them from a certificate. `paretoEquiv_eliminates_ransom`: after an `improve`, whoever has a
+  proof for the old verifier computes one for the new by a program that is in the move, with the signatures
+  of the same holders. `pareto_lock_is_public`: so an `improve` to the verifier that asks for the factors has
+  them in its own programs, for everybody.
 -/
 
 namespace PanZk.ZkLean.AgileVerifier
@@ -67,8 +77,13 @@ theorem le_iff {a b : Nat} : Le a b ↔ a ≤ b := by
 
 /-! ## The 64-bit unit -/
 
+/-- The carry-less product of `a` with the low `n` bits of `b`. -/
+def clmulTo (a : Nat) : Nat → Nat → Nat
+  | 0, _ => 0
+  | n + 1, b => 2 * clmulTo a n (b / 2) ^^^ (if b % 2 = 1 then a else 0)
+
 /-- The carry-less product of two words, 127 bits. -/
-def clmul (a b : Nat) : Nat := (List.range 64).foldl (fun acc i => if b.testBit i then acc ^^^ (a <<< i) else acc) 0
+def clmul (a b : Nat) : Nat := clmulTo a 64 b
 
 def op64 (o : Nat) (a b : BitVec 64) : BitVec 64 :=
   match o with
@@ -90,11 +105,11 @@ def op64 (o : Nat) (a b : BitVec 64) : BitVec 64 :=
 /-- **The 64-bit unit of the machine**: operation `o` on the low words of two cells. -/
 def alu64 (o a b : Nat) : Nat := (op64 o (BitVec.ofNat 64 a) (BitVec.ofNat 64 b)).toNat
 
-theorem pow2_eq (n : Nat) : Nat.rec (motive := fun _ => Nat) (Nat.succ Nat.zero) (fun _ r => add r r) n = 2 ^ n := by
+theorem pow2_eq (n : Nat) : pow2 n = 2 ^ n := by
   induction n with
   | zero => rfl
   | succ n ih =>
-    show add _ _ = _
+    show add (pow2 n) (pow2 n) = _
     rw [ih, add_eq, Nat.pow_succ]
     omega
 
@@ -108,20 +123,20 @@ theorem num_b1 (r : Bits) : num (.b1 r) = num r + num r + 1 := by
   rw [add_eq]
   rfl
 
-theorem two64_eq : two64 = 2 ^ 64 := by
+theorem sixtyFour_eq : sixtyFour = 64 := by
   have z : num .nil = 0 := rfl
+  unfold sixtyFour
+  simp only [num_b0, num_b1, z]
+
+theorem two64_eq : two64 = 2 ^ 64 := by
   unfold two64
-  generalize hk : num (.b0 (.b0 (.b0 (.b0 (.b0 (.b0 (.b1 .nil))))))) = k
-  have h : k = 64 := by
-    rw [← hk]
-    simp only [num_b0, num_b1, z]
-  subst h
+  rw [sixtyFour_eq]
   exact pow2_eq 64
 
 theorem alu64_lt (o a b : Nat) : alu64 o a b < 2 ^ 64 := (op64 o _ _).isLt
 
-/-- **The machine's unit is lawful.** -/
-theorem alu64_lawful : Lawful alu64 := by
+/-- The sum, the difference, the product and the comparison of the machine's unit. -/
+theorem alu64_arith : Arith alu64 := by
   refine ⟨fun o a b => ?_, fun a b ha hb => ?_, fun a b ha hb hle => ?_, fun a b ha hb => ?_, fun a b ha hb => ?_⟩
   · rw [lt_iff, two64_eq]
     exact alu64_lt o a b
@@ -161,6 +176,237 @@ theorem alu64_lawful : Lawful alu64 := by
     · exact .inl ⟨by simp [h], h⟩
     · exact .inr ⟨by simp [h], by omega⟩
 
+/-! ## Bit by bit -/
+
+theorem tb_even (a i : Nat) : (2 * a).testBit (i + 1) = a.testBit i := by
+  rw [Nat.testBit_succ, Nat.mul_div_cancel_left a (by decide)]
+
+theorem tb_odd (a i : Nat) : (2 * a + 1).testBit (i + 1) = a.testBit i := by
+  rw [Nat.testBit_succ, show (2 * a + 1) / 2 = a by omega]
+
+theorem tb_even0 (a : Nat) : (2 * a).testBit 0 = false := by
+  rw [Nat.testBit_zero]
+  exact decide_eq_false (by omega)
+
+theorem tb_odd0 (a : Nat) : (2 * a + 1).testBit 0 = true := by
+  rw [Nat.testBit_zero]
+  exact decide_eq_true (by omega)
+
+theorem bits_xor (a b : Nat) :
+    2 * a ^^^ 2 * b = 2 * (a ^^^ b) ∧ (2 * a + 1) ^^^ 2 * b = 2 * (a ^^^ b) + 1 ∧ 2 * a ^^^ (2 * b + 1) = 2 * (a ^^^ b) + 1 ∧
+      (2 * a + 1) ^^^ (2 * b + 1) = 2 * (a ^^^ b) + 0 := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;>
+  · apply Nat.eq_of_testBit_eq
+    intro i
+    cases i <;> simp [Nat.testBit_xor, tb_even, tb_odd]
+
+theorem bits_and (a b : Nat) :
+    2 * a &&& 2 * b = 2 * (a &&& b) ∧ (2 * a + 1) &&& 2 * b = 2 * (a &&& b) + 0 ∧ 2 * a &&& (2 * b + 1) = 2 * (a &&& b) + 0 ∧
+      (2 * a + 1) &&& (2 * b + 1) = 2 * (a &&& b) + 1 := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;>
+  · apply Nat.eq_of_testBit_eq
+    intro i
+    cases i <;> simp [Nat.testBit_and, tb_even, tb_odd]
+
+theorem bits_or (a b : Nat) :
+    2 * a ||| 2 * b = 2 * (a ||| b) ∧ (2 * a + 1) ||| 2 * b = 2 * (a ||| b) + 1 ∧ 2 * a ||| (2 * b + 1) = 2 * (a ||| b) + 1 ∧
+      (2 * a + 1) ||| (2 * b + 1) = 2 * (a ||| b) + 1 := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;>
+  · apply Nat.eq_of_testBit_eq
+    intro i
+    cases i <;> simp [Nat.testBit_or, tb_even, tb_odd]
+
+theorem alu_xor {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) : alu64 5 a b = a ^^^ b := by
+  show (BitVec.ofNat 64 a ^^^ BitVec.ofNat 64 b).toNat = _
+  rw [BitVec.toNat_xor, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+
+theorem alu_and {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) : alu64 6 a b = a &&& b := by
+  show (BitVec.ofNat 64 a &&& BitVec.ofNat 64 b).toNat = _
+  rw [BitVec.toNat_and, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+
+theorem alu_or {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) : alu64 7 a b = a ||| b := by
+  show (BitVec.ofNat 64 a ||| BitVec.ofNat 64 b).toNat = _
+  rw [BitVec.toNat_or, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+
+/-! ## Shifts -/
+
+theorem amount (b : Nat) : (BitVec.ofNat 64 (b + 64)).toNat % 64 = (BitVec.ofNat 64 b).toNat % 64 := by
+  rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  omega
+
+theorem alu_cyclic (o a b : Nat) (ho : o = 8 ∨ o = 9 ∨ o = 12) : alu64 o a (b + 64) = alu64 o a b := by
+  rcases ho with rfl | rfl | rfl
+  · show (BitVec.ofNat 64 a <<< ((BitVec.ofNat 64 (b + 64)).toNat % 64)).toNat = (BitVec.ofNat 64 a <<< ((BitVec.ofNat 64 b).toNat % 64)).toNat
+    rw [amount]
+  · show (BitVec.ofNat 64 a >>> ((BitVec.ofNat 64 (b + 64)).toNat % 64)).toNat = (BitVec.ofNat 64 a >>> ((BitVec.ofNat 64 b).toNat % 64)).toNat
+    rw [amount]
+  · show ((BitVec.ofNat 64 a).rotateLeft ((BitVec.ofNat 64 (b + 64)).toNat % 64)).toNat = ((BitVec.ofNat 64 a).rotateLeft ((BitVec.ofNat 64 b).toNat % 64)).toNat
+    rw [amount]
+
+theorem small {k : Nat} (hk : k < 64) : (BitVec.ofNat 64 k).toNat % 64 = k := by
+  rw [BitVec.toNat_ofNat]
+  omega
+
+theorem alu_shl {a k : Nat} (ha : a < 2 ^ 64) (hk : k < 64) : alu64 8 a k = a * 2 ^ k % 2 ^ 64 := by
+  show (BitVec.ofNat 64 a <<< ((BitVec.ofNat 64 k).toNat % 64)).toNat = _
+  rw [small hk, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.shiftLeft_eq]
+
+theorem alu_shr {a k : Nat} (ha : a < 2 ^ 64) (hk : k < 64) : alu64 9 a k = a / 2 ^ k := by
+  show (BitVec.ofNat 64 a >>> ((BitVec.ofNat 64 k).toNat % 64)).toNat = _
+  rw [small hk, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.shiftRight_eq_div_pow]
+
+theorem alu_rotl {a k j : Nat} (ha : a < 2 ^ 64) (hk : k + (j + 1) = 64) :
+    alu64 12 a k = a % 2 ^ (j + 1) * 2 ^ k + a / 2 ^ (j + 1) := by
+  have hk' : k < 64 := by omega
+  show ((BitVec.ofNat 64 a).rotateLeft ((BitVec.ofNat 64 k).toNat % 64)).toNat = _
+  rw [small hk', BitVec.rotateLeft_def, BitVec.toNat_or, BitVec.toNat_shiftLeft, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha,
+    Nat.mod_eq_of_lt hk', Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, show 64 - k = j + 1 by omega]
+  -- `a = hi * 2 ^ (j + 1) + lo`: the low part goes up by `k` and stays below `2 ^ 64`, and the high part is below `2 ^ k`.
+  have hp : (2 : Nat) ^ 64 = 2 ^ (j + 1) * 2 ^ k := by rw [← Nat.pow_add, Nat.add_comm, hk]
+  have hlo : a % 2 ^ (j + 1) < 2 ^ (j + 1) := Nat.mod_lt _ (Nat.two_pow_pos _)
+  have hhi : a / 2 ^ (j + 1) < 2 ^ k := by
+    rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), Nat.mul_comm, ← hp]
+    exact ha
+  have e : a * 2 ^ k % 2 ^ 64 = a % 2 ^ (j + 1) * 2 ^ k := by
+    rw [hp, Nat.mul_mod_mul_right]
+  rw [e, Nat.mul_comm (a % 2 ^ (j + 1))]
+  exact (Nat.two_pow_add_eq_or_of_lt hhi _).symm
+
+/-! ## The carry-less product -/
+
+theorem clmulTo_more (a : Nat) : ∀ n b, b < 2 ^ n → clmulTo a (n + 1) b = clmulTo a n b
+  | 0, b, h => by
+    have : b = 0 := by omega
+    subst this
+    simp [clmulTo]
+  | n + 1, b, h => by
+    rw [clmulTo, clmulTo_more a n (b / 2) (by rw [Nat.pow_succ] at h; omega), clmulTo]
+
+theorem clmulTo_lt {a : Nat} (ha : a < 2 ^ 64) : ∀ n b, clmulTo a n b < 2 ^ (n + 64)
+  | 0, _ => Nat.two_pow_pos _
+  | n + 1, b => by
+    have ih := clmulTo_lt ha n (b / 2)
+    have big : (2 : Nat) ^ 64 ≤ 2 ^ (n + 1 + 64) := Nat.pow_le_pow_right (by decide) (by omega)
+    refine Nat.xor_lt_two_pow ?_ ?_
+    · rw [show n + 1 + 64 = (n + 64) + 1 by omega, Nat.pow_succ]
+      omega
+    · split
+      · omega
+      · exact Nat.two_pow_pos _
+
+theorem clmul_zero (a : Nat) : clmul a 0 = 0 := by
+  have : ∀ n, clmulTo a n 0 = 0 := by
+    intro n
+    induction n with
+    | zero => rfl
+    | succ n ih => simp [clmulTo, ih]
+  exact this 64
+
+theorem clmul_even (a : Nat) {b : Nat} (hb : 2 * b < 2 ^ 64) : clmul a (2 * b) = 2 * clmul a b := by
+  show clmulTo a 64 (2 * b) = 2 * clmulTo a 64 b
+  rw [clmulTo, Nat.mul_div_cancel_left b (by decide : 0 < 2), clmulTo_more a 63 b (by omega)]
+  simp
+
+theorem clmul_odd (a : Nat) {b : Nat} (hb : 2 * b < 2 ^ 64) : clmul a (2 * b + 1) = 2 * clmul a b ^^^ a := by
+  show clmulTo a 64 (2 * b + 1) = 2 * clmulTo a 64 b ^^^ a
+  rw [clmulTo, show (2 * b + 1) / 2 = b by omega, clmulTo_more a 63 b (by omega)]
+  simp
+
+theorem clmul_lt {a : Nat} (ha : a < 2 ^ 64) (b : Nat) : clmul a b < 2 ^ 128 := clmulTo_lt ha 64 b
+
+theorem alu_clmul {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) :
+    alu64 10 a b = clmul a b % 2 ^ 64 ∧ alu64 11 a b = clmul a b / 2 ^ 64 := by
+  constructor
+  · show (BitVec.ofNat 64 (clmul (BitVec.ofNat 64 a).toNat (BitVec.ofNat 64 b).toNat)).toNat = _
+    rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+  · show (BitVec.ofNat 64 (clmul (BitVec.ofNat 64 a).toNat (BitVec.ofNat 64 b).toNat / 2 ^ 64)).toNat = _
+    rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+    have := clmul_lt ha b
+    exact Nat.mod_eq_of_lt (by omega)
+
+theorem xor_low (x : Nat) {a : Nat} (ha : a < 2 ^ 64) : (x ^^^ a) % 2 ^ 64 = x % 2 ^ 64 ^^^ a ∧ (x ^^^ a) / 2 ^ 64 = x / 2 ^ 64 := by
+  constructor
+  · rw [Nat.xor_mod_two_pow, Nat.mod_eq_of_lt ha]
+  · rw [← Nat.shiftRight_eq_div_pow, Nat.shiftRight_xor_distrib, Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt ha, Nat.xor_zero]
+
+/-! ## The laws of the other operations -/
+
+/-- An operation of the unit that is `f` on words, where `f` goes bit by bit. -/
+theorem alu64_bitwise {o x y z : Nat} {f : Nat → Nat → Nat} (hf : ∀ a b, a < 2 ^ 64 → b < 2 ^ 64 → alu64 o a b = f a b) (h0 : f 0 0 = 0)
+    (h : ∀ a b, f (2 * a) (2 * b) = 2 * f a b ∧ f (2 * a + 1) (2 * b) = 2 * f a b + x ∧ f (2 * a) (2 * b + 1) = 2 * f a b + y ∧
+      f (2 * a + 1) (2 * b + 1) = 2 * f a b + z) : Bitwise (alu64 o) x y z := by
+  refine ⟨by rw [hf 0 0 (Nat.two_pow_pos 64) (Nat.two_pow_pos 64)]; exact h0, fun a b ha hb => ?_⟩
+  rw [lt_iff, add_eq, two64_eq] at ha hb
+  obtain ⟨e1, e2, e3, e4⟩ := h a b
+  have ta : a + a = 2 * a := by omega
+  have tb : b + b = 2 * b := by omega
+  simp only [add_eq, Nat.succ_eq_add_one]
+  rw [hf (a + a) (b + b) ha hb, hf (a + a + 1) (b + b) (by omega) hb, hf (a + a) (b + b + 1) ha (by omega),
+    hf (a + a + 1) (b + b + 1) (by omega) (by omega), hf a b (by omega) (by omega), ta, tb, e1, e2, e3, e4]
+  refine ⟨by omega, by omega, by omega, by omega⟩
+
+theorem alu64_shifts : Shifts (alu64 8) (alu64 9) (alu64 12) := by
+  refine ⟨fun a k ha hk => ?_, fun a k ha hk => ?_, fun a k j ha hk => ?_⟩
+  · rw [lt_iff, two64_eq] at ha
+    rw [lt_iff, sixtyFour_eq] at hk
+    refine ⟨a * 2 ^ k / 2 ^ 64, ?_⟩
+    rw [add_eq, mul_eq, mul_eq, two64_eq, pow2_eq, alu_shl ha hk]
+    generalize a * 2 ^ k = t
+    omega
+  · rw [lt_iff, two64_eq] at ha
+    rw [lt_iff, sixtyFour_eq] at hk
+    refine ⟨a % 2 ^ k, ?_, ?_⟩
+    · rw [lt_iff, pow2_eq]
+      exact Nat.mod_lt _ (Nat.two_pow_pos k)
+    · rw [add_eq, mul_eq, pow2_eq, alu_shr ha hk]
+      exact Nat.div_add_mod' a (2 ^ k)
+  · rw [lt_iff, two64_eq] at ha
+    rw [add_eq, sixtyFour_eq] at hk
+    refine ⟨a / 2 ^ (j + 1), a % 2 ^ (j + 1), ?_, ?_, ?_⟩
+    · rw [lt_iff, pow2_eq]
+      exact Nat.mod_lt _ (Nat.two_pow_pos _)
+    · rw [add_eq, mul_eq, pow2_eq]
+      exact Nat.div_add_mod' a (2 ^ (j + 1))
+    · rw [add_eq, mul_eq, pow2_eq]
+      exact alu_rotl ha hk
+
+theorem alu64_cyclic (o : Nat) (ho : o = 8 ∨ o = 9 ∨ o = 12) : Cyclic (alu64 o) := fun a b => by
+  rw [add_eq, sixtyFour_eq]
+  exact alu_cyclic o a b ho
+
+theorem alu64_carryless : Carryless (alu64 5) (alu64 10) (alu64 11) := by
+  refine ⟨fun a => ⟨?_, ?_⟩, fun a b ha hb => ?_⟩
+  · show (BitVec.ofNat 64 (clmul (BitVec.ofNat 64 a).toNat (BitVec.ofNat 64 0).toNat)).toNat = 0
+    rw [show (BitVec.ofNat 64 0).toNat = 0 from rfl, clmul_zero]
+    rfl
+  · show (BitVec.ofNat 64 (clmul (BitVec.ofNat 64 a).toNat (BitVec.ofNat 64 0).toNat / 2 ^ 64)).toNat = 0
+    rw [show (BitVec.ofNat 64 0).toNat = 0 from rfl, clmul_zero]
+    rfl
+  · rw [lt_iff, two64_eq] at ha
+    rw [lt_iff, add_eq, two64_eq] at hb
+    have tb : b + b = 2 * b := by omega
+    obtain ⟨l0, h0⟩ := alu_clmul ha (show b < 2 ^ 64 by omega)
+    obtain ⟨l1, h1⟩ := alu_clmul ha hb
+    obtain ⟨l2, h2⟩ := alu_clmul ha (show b + b + 1 < 2 ^ 64 by omega)
+    have ev := clmul_even a (b := b) (by omega)
+    have od := clmul_odd a (b := b) (by omega)
+    have lo := xor_low (2 * clmul a b) ha
+    simp only [add_eq, mul_eq, Nat.succ_eq_add_one, two64_eq]
+    rw [l0, h0, l1, h1, l2, h2, tb, ev, od]
+    refine ⟨⟨2 * (clmul a b % 2 ^ 64) / 2 ^ 64, ?_, ?_⟩, ?_, ?_⟩
+    · omega
+    · omega
+    · rw [lo.1, alu_xor (Nat.mod_lt _ (Nat.two_pow_pos 64)) ha]
+    · rw [lo.2]
+
+/-- **The machine's unit is lawful**: each of its thirteen operations is what the laws say. -/
+theorem alu64_lawful : Lawful alu64 :=
+  ⟨alu64_arith,
+    alu64_bitwise (o := 5) (f := fun a b => a ^^^ b) (fun _ _ ha hb => alu_xor ha hb) rfl bits_xor,
+    alu64_bitwise (o := 6) (f := fun a b => a &&& b) (fun _ _ ha hb => alu_and ha hb) rfl bits_and,
+    alu64_bitwise (o := 7) (f := fun a b => a ||| b) (fun _ _ ha hb => alu_or ha hb) rfl bits_or,
+    alu64_shifts, alu64_cyclic 8 (.inl rfl), alu64_cyclic 9 (.inr (.inl rfl)), alu64_cyclic 12 (.inr (.inr rfl)), alu64_carryless⟩
+
 /-! ## Identities and implementations, as records -/
 
 /-- A reading of the symbols. -/
@@ -194,11 +440,24 @@ structure Mig where
   rounds : Nat
   bound : Bits
 
+/-- The programs that take the states and the proofs of one implementation to another's (`to`, `nxt`, `wit`), and back. -/
+structure Translation where
+  to : Tms
+  nxt : Tms
+  wit : Tms
+  back : Tms
+  nxt' : Tms
+  wit' : Tms
+
 def Admits (id : Identity) (im : Impl) : Prop :=
   AdmitsVerifier id.ports id.exit id.permitted im.code im.vk im.rounds im.bound im.com im.view im.inv im.labels
 
 def Carries (mg : Mig) (a b : Impl) : Prop :=
   Migrates mg.code mg.vk mg.rounds mg.bound a.com a.view a.inv b.com b.view b.inv
+
+/-- Two implementations of one message take the same steps, by the programs of `t`. -/
+def Equivalent (id : Identity) (a b : Impl) (t : Translation) : Prop :=
+  ParetoEquiv id.ports a.code a.vk a.com a.view a.inv b.code b.vk b.com b.view b.inv t.to t.nxt t.wit t.back t.nxt' t.wit'
 
 /-! ## What admission refuses -/
 
@@ -242,6 +501,18 @@ theorem authd_all (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) 
   · cases exit
     · exact ⟨0, 0, rfl⟩
     · trivial
+  · trivial
+
+/-- Under a signature check that takes nothing, nobody has signed anything, so nobody has a second step to sign. -/
+theorem resigned_unsigned (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (ex : Nat → (Nat → Nat → Nat) → Nat) (p : Ports) (view : Tms)
+    (s : Nat → Nat) (d d' : Nat) (g : Nat → Nat) : Resigned H alu (fun _ _ _ _ => 0) ex p view s d d' g := by
+  intro i
+  generalize kindAt p i = k
+  rcases k with _ | _ | _ | _ | k
+  · trivial
+  · trivial
+  · exact fun ⟨_, _, h⟩ => absurd h.symm (Nat.succ_ne_zero 0)
+  · exact fun ⟨_, _, h⟩ => absurd h.symm (Nat.succ_ne_zero 0)
   · trivial
 
 local notation "Z" => Nat.zero
@@ -599,6 +870,15 @@ inductive Event where
   /-- A replacement of the verifier: the new one, the verifier of the change of layout, the new root and
   the transcript that verifier accepted. -/
   | upgrade (new : Impl) (mg : Mig) (post : Nat) (msgs : Nat → Nat → Nat) (chals : Nat → Nat)
+  /-- A replacement that nobody signs: the new verifier, the programs by which it does what the old one does, and the state that the
+  root held opens to. -/
+  | improve (new : Impl) (t : Translation) (shown : Nat → Nat)
+
+/-- The verifier that an event puts in force. -/
+def Event.puts : Event → Option Impl
+  | .step _ _ _ _ _ => none
+  | .upgrade new _ _ _ _ => some new
+  | .improve new _ _ => some new
 
 /-- A cell as a chain holds it. -/
 structure Cell where
@@ -621,19 +901,32 @@ def Took (code : Code) (vk : Tms) (rounds : Nat) (hd inn out : Nat → Nat) (msg
   accOf I code vk hd inn out (pushT (msgs rounds) (played rounds noMsgs zeros msgs chals).1)
     (played rounds noMsgs zeros msgs chals).2
 
+/-- The holder of each key that a state reads signed `ctx`. -/
+def Consents (id : Identity) (im : Impl) (s : Nat → Nat) (ctx : Nat) : Prop :=
+  ∀ i, kindAt id.ports i = 2 ∨ kindAt id.ports i = 3 → Signed I.sg (look I.H I.alu I.sg I.ex im.view s i) ctx
+
 /-- **The chain's rule.** A step is taken when the verifier in force accepts a transcript from the root held
-to the new one, in the context of how many events the cell has had: no two steps have one context. A replacement is taken when the new implementation is admitted for the identity, the change
-of layout to it is one that carries, and its verifier accepts a transcript from the root held to the new
-one. Nobody's key is asked. -/
+to the new one, in the context of how many events the cell has had: no two steps have one context. An upgrade
+is taken when the new implementation is admitted for the identity, the change of layout to it is one that
+carries, its verifier accepts a transcript from the root held to the new one, and the holder of every key
+that a state behind the root reads has signed it. An improvement is taken from anybody: the new
+implementation is admitted, both take one message, the two are `Equivalent` by the programs shown, and the
+new root is of the state that `to` makes of a state behind the old one. -/
 inductive Run (id : Identity) (start : Cell) : List Event → Cell → Prop where
   | nil : Run id start [] start
   | step {es : List Event} {c : Cell} {post : Nat} {inn out : Nat → Nat} {msgs : Nat → Nat → Nat} {chals : Nat → Nat} :
       Run id start es c → Took I c.impl.code c.impl.vk c.impl.rounds (head c.root post es.length) inn out msgs chals →
       Run id start (es ++ [.step post inn out msgs chals]) ⟨c.impl, post⟩
-  | upgrade {es : List Event} {c : Cell} {new : Impl} {mg : Mig} {post : Nat} {msgs : Nat → Nat → Nat} {chals : Nat → Nat} :
+  | upgrade {es : List Event} {c : Cell} {new : Impl} {mg : Mig} {post : Nat} {msgs : Nat → Nat → Nat} {chals : Nat → Nat}
+      {shown : Nat → Nat} {ctx : Nat} :
       Run id start es c → Admits id new → Carries mg c.impl new →
       Took I mg.code mg.vk mg.rounds (pair c.root post) zeros zeros msgs chals →
+      c.root = root I.H I.alu I.sg I.ex c.impl.com shown → Consents I id c.impl shown ctx →
       Run id start (es ++ [.upgrade new mg post msgs chals]) ⟨new, post⟩
+  | improve {es : List Event} {c : Cell} {new : Impl} {t : Translation} {shown : Nat → Nat} :
+      Run id start es c → Admits id new → Equivalent id c.impl new t → c.impl.rounds = 0 → new.rounds = 0 →
+      c.root = root I.H I.alu I.sg I.ex c.impl.com shown → holds I.H I.alu I.sg I.ex c.impl.inv shown →
+      Run id start (es ++ [.improve new t shown]) ⟨new, root I.H I.alu I.sg I.ex new.com (look I.H I.alu I.sg I.ex t.to shown)⟩
 
 /-- **What the identity says of a history**, with no verifier, key or root in it: each step is within the
 floor of the ports, read through the layout of the moment, and each replacement reads the same at every
@@ -649,6 +942,9 @@ inductive Tracks (id : Identity) (g : Impl) (s₀ : Nat → Nat) : List Event �
       {chals : Nat → Nat} : Tracks id g s₀ es im s →
       (∀ i, look I.H I.alu I.sg I.ex im.view s i = look I.H I.alu I.sg I.ex new.view s' i) →
       Tracks id g s₀ (es ++ [.upgrade new mg post msgs chals]) new s'
+  | improve {es : List Event} {im new : Impl} {t : Translation} {s s' shown : Nat → Nat} : Tracks id g s₀ es im s →
+      (∀ i, look I.H I.alu I.sg I.ex im.view s i = look I.H I.alu I.sg I.ex new.view s' i) →
+      Tracks id g s₀ (es ++ [.improve new t shown]) new s'
 
 /-- What a step's verifier is sound for. -/
 def stepGoal (id : Identity) (im : Impl) (s : Nat → Nat) (post ctx : Nat) (inn out : Nat → Nat) : Prop :=
@@ -679,8 +975,7 @@ inductive Excused (id : Identity) (g : Impl) (s₀ : Nat → Nat) : List Event �
 anywhere this is `True` twice. -/
 def LobCost (g : Impl) (es : List Event) : Prop :=
   Holds I.H I.alu I.sg I.ex (vkOf I g.vk) g.labels ∧
-    ∀ new mg post msgs chals, Event.upgrade new mg post msgs chals ∈ es →
-      Holds I.H I.alu I.sg I.ex (vkOf I new.vk) new.labels
+    ∀ e ∈ es, ∀ new, e.puts = some new → Holds I.H I.alu I.sg I.ex (vkOf I new.vk) new.labels
 
 variable {I}
 
@@ -690,8 +985,9 @@ theorem run_admits {id : Identity} {g : Impl} {r₀ : Nat} (hg : Admits id g) {e
     Admits id c.impl ∧ Holds I.H I.alu I.sg I.ex (vkOf I c.impl.vk) c.impl.labels := by
   induction run with
   | nil => exact ⟨hg, cost.1⟩
-  | step _ _ ih => exact ih ⟨cost.1, fun n m p ms cs h => cost.2 n m p ms cs (List.mem_append_left _ h)⟩
-  | upgrade _ ha _ _ _ => exact ⟨ha, cost.2 _ _ _ _ _ (List.mem_append_right _ (List.mem_singleton.2 rfl))⟩
+  | step _ _ ih => exact ih ⟨cost.1, fun e h => cost.2 e (List.mem_append_left _ h)⟩
+  | upgrade _ ha _ _ _ _ _ => exact ⟨ha, cost.2 _ (List.mem_append_right _ (List.mem_singleton.2 rfl)) _ rfl⟩
+  | improve _ ha _ _ _ _ _ _ => exact ⟨ha, cost.2 _ (List.mem_append_right _ (List.mem_singleton.2 rfl)) _ rfl⟩
 
 /-- **Every chain of replacements keeps the identity.** From a first verifier admitted for the identity and a
 first state with its invariant: after any run, the verifier in force is admitted for the same identity, and
@@ -708,7 +1004,7 @@ theorem genealogy_chain_sound (hl : Lawful I.alu) {id : Identity} {g : Impl} {s�
   induction run with
   | nil => exact Or.inl ⟨s₀, rfl, h₀, .nil⟩
   | @step es c post inn out msgs chals run' took ih =>
-    have cost' : LobCost I g es := ⟨cost.1, fun n m p ms cs h => cost.2 n m p ms cs (List.mem_append_left _ h)⟩
+    have cost' : LobCost I g es := ⟨cost.1, fun e h => cost.2 e (List.mem_append_left _ h)⟩
     obtain ⟨⟨_, adm⟩, lbl⟩ := run_admits hg run' cost'
     rcases ih cost' with ⟨s, hr, hi, tr⟩ | ex
     · obtain ⟨cage, _⟩ := adm I.H I.alu I.sg I.ex hl lbl
@@ -720,8 +1016,8 @@ theorem genealogy_chain_sound (hl : Lawful I.alu) {id : Identity} {g : Impl} {s�
         · exact Or.inr (.later _ (.clash tr cl))
       · exact Or.inr (.luckyStep tr l)
     · exact Or.inr (.later _ ex)
-  | @upgrade es c new mg post msgs chals run' ha hc took ih =>
-    have cost' : LobCost I g es := ⟨cost.1, fun n m p ms cs h => cost.2 n m p ms cs (List.mem_append_left _ h)⟩
+  | @upgrade es c new mg post msgs chals shown ctx run' ha hc took _ _ ih =>
+    have cost' : LobCost I g es := ⟨cost.1, fun e h => cost.2 e (List.mem_append_left _ h)⟩
     rcases ih cost' with ⟨s, hr, hi, tr⟩ | ex
     · have snd := (hc I.H I.alu I.sg I.ex hl s hi).1 post
       rw [hr] at took
@@ -730,6 +1026,14 @@ theorem genealogy_chain_sound (hl : Lawful I.alu) {id : Identity} {g : Impl} {s�
         · exact Or.inl ⟨s', hp, hi', .upgrade tr hsame⟩
         · exact Or.inr (.later _ (.clash tr cl))
       · exact Or.inr (.luckyUpgrade tr l)
+    · exact Or.inr (.later _ ex)
+  | @improve es c new t shown run' ha he _ _ opens _ ih =>
+    have cost' : LobCost I g es := ⟨cost.1, fun e h => cost.2 e (List.mem_append_left _ h)⟩
+    rcases ih cost' with ⟨s, hr, hi, tr⟩ | ex
+    · obtain ⟨lands, same, bound, _⟩ := (he I.H I.alu I.sg I.ex hl).1 s hi
+      rcases either_iff.1 (bound shown ‹_› (opens.symm.trans hr)) with ⟨e, _⟩ | cl
+      · exact Or.inl ⟨_, e, lands, .improve tr same⟩
+      · exact Or.inr (.later _ (.clash tr cl))
     · exact Or.inr (.later _ ex)
 
 /-! ### The way out, as the chain takes it -/
@@ -828,18 +1132,52 @@ theorem stay_carries (a b : Impl) (hc : a.com = b.com) (hv : a.view = b.view) (h
   rw [← hc, ← hv, ← hi]
   exact Proofs.migrate_same _ _ _
 
+/-- The programs between the chain's layout and the tree's. A translator reads the state before the step from tape 0, the message that was
+taken from tape 5, and the holder's signature of the new step from the words 4 and 5 of tape 4. -/
+def chainToTree : Translation :=
+  ⟨Tms.cons T(n0, n2) (Tms.cons T(n0, n0) (Tms.cons T(n0, n1) Tms.nil)),
+   Tms.cons T(n5, n5) (Tms.cons T(n5, n3) (Tms.cons T(n5, n4) Tms.nil)),
+   Tms.cons T(n0, n0) (Tms.cons T(n0, n1) (Tms.cons T(n0, n2) (Tms.cons T(n5, n3) (Tms.cons T(n5, n4) (Tms.cons T(n5, n5)
+     (Tms.cons T(n4, n4) (Tms.cons T(n4, n5) Tms.nil))))))),
+   Tms.cons T(n0, n1) (Tms.cons T(n0, n2) (Tms.cons T(n0, n0) Tms.nil)),
+   Tms.cons T(n5, n3) (Tms.cons T(n5, n4) (Tms.cons T(n5, n5) Tms.nil)),
+   Tms.cons T(n0, n1) (Tms.cons T(n0, n2) (Tms.cons T(n0, n0) (Tms.cons T(n5, n3) (Tms.cons T(n5, n4) (Tms.cons T(n5, n5)
+     (Tms.cons T(n4, n4) (Tms.cons T(n4, n5) Tms.nil)))))))⟩
+
+def treeToChain : Translation :=
+  ⟨chainToTree.back, chainToTree.nxt', chainToTree.wit', chainToTree.to, chainToTree.nxt, chainToTree.wit⟩
+
+/-- **The chain's verifier and the tree's take the same steps**, either way. -/
+theorem chain_tree_equivalent : Equivalent wallet directImpl treeImpl chainToTree := Proofs.pareto_a_b
+theorem tree_chain_equivalent : Equivalent wallet treeImpl directImpl treeToChain := Proofs.pareto_b_a
+
+/-- In a wallet the one key is at the third port. -/
+theorem wallet_consents {im : Impl} {s : Nat → Nat} {ctx : Nat} (h : Signed I.sg (look I.H I.alu I.sg I.ex im.view s 2) ctx) :
+    Consents I wallet im s ctx := by
+  intro i hi
+  rcases i with _ | _ | _ | i
+  · rcases hi with e | e
+    · exact absurd (show (1 : Nat) = 2 from e) (by decide)
+    · exact absurd (show (1 : Nat) = 3 from e) (by decide)
+  · rcases hi with e | e
+    · exact absurd (show (1 : Nat) = 2 from e) (by decide)
+    · exact absurd (show (1 : Nat) = 3 from e) (by decide)
+  · exact h
+  · rcases hi with e | e
+    · exact absurd (show (0 : Nat) = 2 from e) (by decide)
+    · exact absurd (show (0 : Nat) = 3 from e) (by decide)
+
 /-- **The chain's rule is taken**: under any reading of the symbols, a cell that starts under `direct` is
-moved to the tree's layout and then to `fold`, by two replacements nobody signs. -/
-theorem replaced_twice (s₀ : Nat → Nat) :
+moved to the tree's layout by an improvement that nobody signs, and then put under `fold` by an upgrade that
+the holder of its key signs. -/
+theorem replaced_twice (s₀ : Nat → Nat) (ctx : Nat) (signed : Signed I.sg (s₀ 2) ctx) :
     ∃ (es : List Event) (c : Cell),
       Run I wallet ⟨directImpl, root I.H I.alu I.sg I.ex chainCom s₀⟩ es c ∧ c.impl = foldImpl ∧ es.length = 2 :=
   ⟨_, _,
-    .upgrade (post := root I.H I.alu I.sg I.ex treeCom (push (s₀ 2) (push (s₀ 0) (push (s₀ 1) zeros))))
-        (msgs := fun _ => zeros) (chals := zeros)
-      (.upgrade (post := root I.H I.alu I.sg I.ex treeCom (push (s₀ 2) (push (s₀ 0) (push (s₀ 1) zeros))))
-          (msgs := fun _ => push (s₀ 0) (push (s₀ 1) (push (s₀ 2) zeros))) (chals := zeros)
-        .nil tree_admits chain_to_tree ⟨rfl, rfl⟩)
-      fold_admits (stay_carries _ _ rfl rfl rfl) rfl,
+    .upgrade (post := root I.H I.alu I.sg I.ex treeCom (look I.H I.alu I.sg I.ex chainToTree.to s₀)) (msgs := fun _ => zeros) (chals := zeros)
+        (shown := look I.H I.alu I.sg I.ex chainToTree.to s₀) (ctx := ctx)
+      (.improve (shown := s₀) .nil tree_admits chain_tree_equivalent rfl rfl rfl trivial)
+      fold_admits (stay_carries _ _ rfl rfl rfl) rfl rfl (wallet_consents signed),
     rfl, rfl⟩
 
 /-! ### What an asset port holds through all of it -/
@@ -849,21 +1187,25 @@ def inflow (i : Nat) : List Event → Nat
   | [] => 0
   | .step _ inn _ _ _ :: es => inn i + inflow i es
   | .upgrade _ _ _ _ _ :: es => inflow i es
+  | .improve _ _ _ :: es => inflow i es
 
 def outflow (i : Nat) : List Event → Nat
   | [] => 0
   | .step _ _ out _ _ :: es => out i + outflow i es
   | .upgrade _ _ _ _ _ :: es => outflow i es
+  | .improve _ _ _ :: es => outflow i es
 
 theorem inflow_append (i : Nat) : ∀ es es' : List Event, inflow i (es ++ es') = inflow i es + inflow i es'
   | [], _ => by simp [inflow]
   | .step _ _ _ _ _ :: es, es' => by simp [inflow, inflow_append i es es', Nat.add_assoc]
   | .upgrade _ _ _ _ _ :: es, es' => by simp [inflow, inflow_append i es es']
+  | .improve _ _ _ :: es, es' => by simp [inflow, inflow_append i es es']
 
 theorem outflow_append (i : Nat) : ∀ es es' : List Event, outflow i (es ++ es') = outflow i es + outflow i es'
   | [], _ => by simp [outflow]
   | .step _ _ _ _ _ :: es, es' => by simp [outflow, outflow_append i es es', Nat.add_assoc]
   | .upgrade _ _ _ _ _ :: es, es' => by simp [outflow, outflow_append i es es']
+  | .improve _ _ _ :: es, es' => by simp [outflow, outflow_append i es es']
 
 /-- **An asset is conserved whatever verifies the cell and however its state is written**: over any history
 the identity allows, what an asset port held at first and everything that came in is what it holds now and
@@ -886,11 +1228,106 @@ theorem asset_conserved {id : Identity} {g : Impl} {s₀ : Nat → Nat} {es : Li
     rw [inflow_append, outflow_append, ← hsame i]
     simp only [inflow, outflow, Nat.add_zero]
     exact ih
+  | @improve es im new t s s' shown _ hsame ih =>
+    rw [inflow_append, outflow_append, ← hsame i]
+    simp only [inflow, outflow, Nat.add_zero]
+    exact ih
 
 end Chain
+
+/-! ## Why a replacement that nobody signs asks for more than admission
+
+`AdmitsVerifier` says that from every state a step out has a proof. It does not say who can find one. -/
+
+/-- The tree's verifier, which also asks for two numbers, each at least two, whose product is `n`. -/
+def lockedCode (n : Bits) : Code :=
+  Code.assert (Fm.and (Fm.and (opensTreeAt n5) (Fm.and (assetsAt n5) (guardAt n5)))
+    (Fm.eq
+      (Tm.mul (Tm.add T(n5, Bits.b0 (Bits.b0 (Bits.b0 (Bits.b1 Bits.nil)))) L(n2))
+        (Tm.add T(n5, Bits.b1 (Bits.b0 (Bits.b0 (Bits.b1 Bits.nil)))) L(n2)))
+      (Tm.lit n)))
+
+def lockedImpl (n : Bits) : Impl := ⟨lockedCode n, .nil, 0, n0, treeCom, treeView, .tt, .nil⟩
+
+/-- What it takes, the tree's verifier takes, and the message has the two factors at its words 8 and 9. -/
+theorem locked_took {I : Interp} {n : Bits} {vk hd inn out m : Nat → Nat}
+    (h : Acc I.H I.alu I.sg I.ex (lockedCode n) vk hd inn out (single m) zeros) :
+    Acc I.H I.alu I.sg I.ex treeCode vk hd inn out (single m) zeros ∧ (m 8 + 2) * (m 9 + 2) = num n := by
+  obtain ⟨tree, lock⟩ := h
+  have lock : mul (add (m 8) 2) (add (m 9) 2) = num n := lock
+  rw [mul_eq, add_eq, add_eq] at lock
+  exact ⟨tree, lock⟩
+
+/-- It is admitted for the wallet whenever the number has two such factors: the proof of the step out has them. -/
+theorem locked_admits (n : Bits) (x y : Nat) (hf : (x + 2) * (y + 2) = num n) : Admits wallet (lockedImpl n) := by
+  refine ⟨fun _ _ h => (absurd_iff.1 h).elim, fun H alu sg ex _ _ => ⟨?_, ?_⟩⟩
+  · exact fun s post ctx inn out hi m h =>
+      Proofs.tree_cage H alu sg ex s post ctx inn out hi m (locked_took (I := ⟨H, alu, sg, ex⟩) h).1
+  · intro s ctx _
+    refine ⟨zeros, push (s 1) (push (s 2) zeros), H (H 0 0) (s 0), Proofs.wallet_leaves H alu sg ex treeView s, fun au => ?_⟩
+    obtain ⟨r, t, ht⟩ := au 2
+    refine ⟨push (s 1) (push (s 2) (push (s 0) (push 0 (push 0 (push (s 0) (push r (push t (push x (push y zeros))))))))),
+      ⟨⟨rfl, rfl⟩, ⟨?_, ?_⟩, fun _ _ g => g ht⟩, ?_⟩
+    · exact (PanZk.ZkLean.VkRefinement.Proofs.zero_add (s 1)).symm
+    · exact (PanZk.ZkLean.VkRefinement.Proofs.zero_add (s 2)).symm
+    · show mul (add x 2) (add y 2) = num n
+      rw [mul_eq, add_eq, add_eq]
+      exact hf
+
+/-- **Admission and a carried layout do not say that the holders can go on.** For every number with two factors,
+the verifier that asks for them is admitted for the wallet, and the tree's layout is carried to it as it is.
+Yet every proof that it takes has two factors of the number in it. A certificate of its admission shows that
+they exist and not what they are: whoever put this verifier in force without the holders' word, on those two
+statements, would be the only one who can make the cell take a step. -/
+theorem existential_exit_ransom_counterexample (n : Bits) (x y : Nat) (hf : (x + 2) * (y + 2) = num n) :
+    Admits wallet (lockedImpl n) ∧ Carries stay treeImpl (lockedImpl n) ∧
+      ∀ (I : Interp) (vk hd inn out m : Nat → Nat),
+        Acc I.H I.alu I.sg I.ex (lockedImpl n).code vk hd inn out (single m) zeros → (m 8 + 2) * (m 9 + 2) = num n :=
+  ⟨locked_admits n x y hf, stay_carries _ _ rfl rfl rfl, fun _ _ _ _ _ _ h => (locked_took h).2⟩
+
+/-- **After an improvement nobody needs its author.** Two implementations are `Equivalent` by the programs of `t`,
+which are in the move for everybody. Then whoever has a message that the first takes for a step from a state `s`
+computes, with `t.wit`, a message that the second takes for the same step from `t.to s`, once every holder who
+signed the first step has signed the second; or a block that the first commitment hashed has a second preimage.
+Nothing in it comes from the proof of the equivalence. -/
+theorem paretoEquiv_eliminates_ransom {I : Interp} (hl : Lawful I.alu) {id : Identity} {a b : Impl} {t : Translation}
+    (he : Equivalent id a b t) {s : Nat → Nat} (hi : holds I.H I.alu I.sg I.ex a.inv s) {post ctx : Nat} {inn out m : Nat → Nat}
+    (took : Acc I.H I.alu I.sg I.ex a.code (vkOf I a.vk) (head (root I.H I.alu I.sg I.ex a.com s) post ctx) inn out (single m) zeros) :
+    (∀ g : Nat → Nat,
+        Resigned I.H I.alu I.sg I.ex id.ports a.view s (dig I.H id.ports ctx (root I.H I.alu I.sg I.ex a.com s) post inn out)
+          (dig I.H id.ports ctx (root I.H I.alu I.sg I.ex b.com (look I.H I.alu I.sg I.ex t.to s))
+            (root I.H I.alu I.sg I.ex b.com (landed I.H I.alu I.sg I.ex a.com t.nxt s post ctx inn out m)) inn out) g →
+        Acc I.H I.alu I.sg I.ex b.code (vkOf I b.vk)
+          (head (root I.H I.alu I.sg I.ex b.com (look I.H I.alu I.sg I.ex t.to s))
+            (root I.H I.alu I.sg I.ex b.com (landed I.H I.alu I.sg I.ex a.com t.nxt s post ctx inn out m)) ctx)
+          inn out (single (tab I.H I.alu I.sg I.ex (seen s (root I.H I.alu I.sg I.ex a.com s) post ctx inn out g m) t.wit zeros)) zeros) ∨
+      Clash I.H I.alu I.sg I.ex a.com s := by
+  obtain ⟨_, _, _, steps⟩ := (he I.H I.alu I.sg I.ex hl).1 s hi
+  rcases either_iff.1 (steps post ctx inn out m took) with ⟨h, _⟩ | c
+  · exact .inl h
+  · exact .inr c
+
+/-- **An improvement to the verifier that asks for the factors has them in the open.** Whatever programs show the
+tree's verifier and that one `Equivalent`, the program `wit` among them, run on the step of the empty wallet in
+which nothing moves, writes two factors of the number: under the machine's unit, a hash without second
+preimages and no signature, all of which everybody can run. -/
+theorem pareto_lock_is_public (n : Bits) (t : Translation) (he : Equivalent wallet treeImpl (lockedImpl n) t) :
+    (tab hashInj alu64 (fun _ _ _ _ => 0) (fun _ _ => 0)
+          (seen zeros (hashInj (hashInj 0 0) 0) (hashInj (hashInj 0 0) 0) 0 zeros zeros zeros zeros) t.wit zeros 8 + 2) *
+        (tab hashInj alu64 (fun _ _ _ _ => 0) (fun _ _ => 0)
+          (seen zeros (hashInj (hashInj 0 0) 0) (hashInj (hashInj 0 0) 0) 0 zeros zeros zeros zeros) t.wit zeros 9 + 2) =
+      num n := by
+  have took : Acc hashInj alu64 (fun _ _ _ _ => 0) (fun _ _ => 0) treeCode zeros
+      (head (hashInj (hashInj 0 0) 0) (hashInj (hashInj 0 0) 0) 0) zeros zeros (single zeros) zeros :=
+    ⟨⟨rfl, rfl⟩, ⟨rfl, rfl⟩, fun _ f _ => f ⟨rfl, rfl, rfl⟩⟩
+  rcases paretoEquiv_eliminates_ransom (I := ⟨hashInj, alu64, fun _ _ _ _ => 0, fun _ _ => 0⟩) alu64_lawful he (s := zeros) trivial took
+    with h | c
+  · exact (locked_took (I := ⟨hashInj, alu64, fun _ _ _ _ => 0, fun _ _ => 0⟩) (h zeros (resigned_unsigned _ _ _ _ _ _ _ _ _))).2
+  · exact (no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ c).elim
 
 #assert_std_axioms alu64_lawful no_clash dead_verifier_refuted minting_verifier_refuted leaky_auth_refuted
   unpermitted_label_refuted relabelled_refuted dig_binds sound_located bad_few lucky_count run_admits genealogy_chain_sound wins_played way_out
   direct_admits tree_admits fold_admits chain_to_tree tree_to_chain stay_carries replaced_twice asset_conserved
+  chain_tree_equivalent tree_chain_equivalent existential_exit_ransom_counterexample paretoEquiv_eliminates_ransom pareto_lock_is_public
 
 end PanZk.ZkLean.AgileVerifier

@@ -179,6 +179,7 @@ def interfaces (lenv : Environment) : IO (List Interface) := do
   let none : Lean.Expr := .const (agile ++ `Lbls.nil) []
   let direct ← statementOf lenv (agile ++ `Proofs.direct_admitted) [none]
   let moved ← statementOf lenv (agile ++ `Proofs.migrate_a_b) []
+  let same ← statementOf lenv (agile ++ `Proofs.pareto_a_b) []
   return [
     { stem := "floor", iface := floorKernel ++ [upgrade ++ `FloorStatement], marks := [[], upgradeCtors], goals := about `FloorStatement },
     { stem := "floor_weak", iface := floorKernel ++ [upgrade ++ `WeakFloorStatement], marks := [[], upgradeCtors], goals := about `WeakFloorStatement },
@@ -188,9 +189,10 @@ def interfaces (lenv : Environment) : IO (List Interface) := do
     { stem := "vaultfloor_weak", iface := vaultKernel ++ [vault ++ `WeakVaultAdmits], goals := [("dead", dead)] },
     { stem := "ratchet", iface := vaultKernel ++ [ratchet ++ `Ratchets], goals := [("steps", steps)] },
     { stem := "ratchet_weak", iface := vaultKernel ++ [ratchet ++ `WeakRatchets], goals := [("regress", regress)] },
-    -- One environment for the four statement formers of `zklean-agile-emit`.
+    -- One environment for the five statement formers of `zklean-agile-emit`.
     { stem := "agile", iface := [``Eq, ``rfl, ``congrArg, ``And, ``Exists, ``True, ``Nat, vault ++ `num] ++
-        [`AdmitsVerifier, `CagedVerifier, `Refines, `Migrates].map (agile ++ ·), goals := [("direct", direct), ("migrate_a_b", moved)] }]
+        [`AdmitsVerifier, `CagedVerifier, `Refines, `Migrates, `ParetoEquiv].map (agile ++ ·),
+      goals := [("direct", direct), ("migrate_a_b", moved), ("pareto_a_b", same)] }]
 
 /-! ## Expressions of every form -/
 

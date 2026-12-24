@@ -6,19 +6,18 @@
 //! is not interactive. The Lean theorem `accepts_took` says what an accepted proof is, and `genealogy_chain_sound` what a cell keeps when
 //! each of its steps is one.
 //!
-//! **What this machine says of the Lean one.** Lean computes with the natural numbers. Here a word is a [`Cell`], and a sum, a product or
-//! a literal that has no room in one ends the run as [`Verdict::Overflow`], as does a run of more than [`MAX_STEPS`] steps. For words
-//! that are cells and an [`Interp`] whose functions are those of the Lean `Interp`:
+//! **What this machine says of the Lean one.** Lean computes with the natural numbers. Here a word of a tape is a [`Cell`] of 256 bits,
+//! and a run computes with a [`Num`] of 1,024. A sum, a product or a literal that has no room in one ends the run as
+//! [`Verdict::Overflow`], as does a run of more than [`MAX_STEPS`] steps. For an [`Interp`] whose functions are those of the Lean
+//! `Interp`:
 //!
 //! * [`Verdict::Accept`] here implies `accepts = true` there;
 //! * [`Verdict::Reject`] here implies `accepts = false` there: the two agree on every run that does not overflow.
 //!
-//! An overflow is neither. The vectors of `artifacts/agile_kat.txt`, which `panzk/lean/AgileKatEmit.lean` writes from the Lean
-//! functions, are the test of it.
-//!
-//! A challenge is 128 bits, so a verifier may multiply words by challenges and stay within a cell. `fold`, the wallet's protocol of two
-//! rounds, adds two products of a port's sum (a balance and a flow) and a challenge: it cannot overflow while each sum is below
-//! `2^127`, as sums of 64-bit balances and flows are.
+//! An overflow is neither, and what is proved in Lean of a verifier does not say that it has none: a program that asserts of a product
+//! past the machine that it is itself is true there and is never taken here. [`Impl::has_room`] says it: it bounds the bits of every
+//! number and the steps of every run from the program alone, so a verifier that passes agrees with Lean on every run there is. The
+//! vectors of `artifacts/agile_kat.txt`, which `panzk/lean/AgileKatEmit.lean` writes from the Lean functions, are the test of the rest.
 //!
 //! The syntax mirrors the Lean constructors one for one, and [`AgileNames`] reads it from kernel terms and writes it back.
 
@@ -62,30 +61,6 @@ impl Cell {
     pub fn as_u64(&self) -> Option<u64> {
         (self.0[1..] == [0; 3]).then_some(self.0[0])
     }
-
-    pub fn checked_add(&self, b: &Cell) -> Result<Cell, Overflow> {
-        let mut carry = 0;
-        let sum = std::array::from_fn(|i| {
-            let t = self.0[i] as u128 + b.0[i] as u128 + carry;
-            carry = t >> 64;
-            t as u64
-        });
-        if carry == 0 { Ok(Cell(sum)) } else { Err(Overflow) }
-    }
-
-    pub fn checked_mul(&self, b: &Cell) -> Result<Cell, Overflow> {
-        let mut wide = [0u64; 8];
-        for i in 0..4 {
-            let mut carry = 0;
-            for j in 0..4 {
-                let t = self.0[i] as u128 * b.0[j] as u128 + wide[i + j] as u128 + carry;
-                wide[i + j] = t as u64;
-                carry = t >> 64;
-            }
-            wide[i + 4] = carry as u64;
-        }
-        if wide[4..] == [0; 4] { Ok(Cell(std::array::from_fn(|i| wide[i]))) } else { Err(Overflow) }
-    }
 }
 
 impl From<u64> for Cell {
@@ -98,6 +73,75 @@ impl std::fmt::Debug for Cell {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let [a, b, c, d] = self.0;
         write!(f, "0x{d:016x}{c:016x}{b:016x}{a:016x}")
+    }
+}
+
+/// The limbs of a [`Num`].
+const LIMBS: usize = 16;
+
+/// A number of a run: 1,024 bits, the least significant limb first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Num([u64; LIMBS]);
+
+impl Num {
+    pub const ZERO: Num = Num([0; LIMBS]);
+    pub const BITS: usize = 64 * LIMBS;
+
+    /// Its low 256 bits.
+    pub fn low(&self) -> Cell {
+        Cell(std::array::from_fn(|i| self.0[i]))
+    }
+
+    /// The number as a word, if it is one.
+    pub fn cell(&self) -> Result<Cell, Overflow> {
+        if self.0[4..].iter().all(|l| *l == 0) { Ok(self.low()) } else { Err(Overflow) }
+    }
+
+    /// The number, if it is below `2^64`.
+    pub fn as_u64(&self) -> Option<u64> {
+        self.0[1..].iter().all(|l| *l == 0).then_some(self.0[0])
+    }
+
+    /// How many limbs it takes.
+    fn len(&self) -> usize {
+        self.0.iter().rposition(|l| *l != 0).map_or(0, |i| i + 1)
+    }
+
+    pub fn checked_add(&self, b: &Num) -> Result<Num, Overflow> {
+        let mut carry = 0;
+        let sum = std::array::from_fn(|i| {
+            let t = self.0[i] as u128 + b.0[i] as u128 + carry;
+            carry = t >> 64;
+            t as u64
+        });
+        if carry == 0 { Ok(Num(sum)) } else { Err(Overflow) }
+    }
+
+    pub fn checked_mul(&self, b: &Num) -> Result<Num, Overflow> {
+        let (n, m) = (self.len(), b.len());
+        let mut wide = [0u64; 2 * LIMBS];
+        for i in 0..n {
+            let mut carry = 0;
+            for j in 0..m {
+                let t = self.0[i] as u128 * b.0[j] as u128 + wide[i + j] as u128 + carry;
+                wide[i + j] = t as u64;
+                carry = t >> 64;
+            }
+            wide[i + m] = carry as u64;
+        }
+        if wide[LIMBS..] == [0; LIMBS] { Ok(Num(std::array::from_fn(|i| wide[i]))) } else { Err(Overflow) }
+    }
+}
+
+impl From<Cell> for Num {
+    fn from(c: Cell) -> Self {
+        Num(std::array::from_fn(|i| c.0.get(i).copied().unwrap_or(0)))
+    }
+}
+
+impl From<u64> for Num {
+    fn from(n: u64) -> Self {
+        Cell::from(n).into()
     }
 }
 
@@ -115,12 +159,17 @@ impl Bits {
     }
 
     /// The number (Lean `bitsVal`).
-    pub fn value(&self) -> Result<Cell, Overflow> {
-        let mut c = Cell::ZERO;
+    pub fn number(&self) -> Result<Num, Overflow> {
+        let mut c = Num::ZERO;
         for (i, _) in self.0.iter().enumerate().filter(|(_, b)| **b) {
             *c.0.get_mut(i / 64).ok_or(Overflow)? |= 1 << (i % 64);
         }
         Ok(c)
+    }
+
+    /// The number as a word.
+    pub fn value(&self) -> Result<Cell, Overflow> {
+        self.number()?.cell()
     }
 }
 
@@ -198,6 +247,27 @@ pub struct Mig {
     pub bound: Bits,
 }
 
+/// Programs that take the states and the proofs of one verifier of one message to another's. Each reads what Lean `seen` lays out: tape 0
+/// the state before a step, 1 the two roots and the context as the first verifier has them, 2 what comes in, 3 what goes out, 4 the
+/// signatures given of the second verifier's step (that of the key at port `i` at the words `2i` and `2i + 1`), and 5 the message that the
+/// first verifier took. `to` reads a state on every tape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Way {
+    /// A state, in the second layout.
+    pub to: Tms,
+    /// The state after a step, in the second layout. It is computed before anything is signed.
+    pub nxt: Tms,
+    /// The message by which the second verifier takes the step.
+    pub wit: Tms,
+}
+
+/// The programs of Lean `ParetoEquiv`, from a verifier to another and back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Translation {
+    pub there: Way,
+    pub back: Way,
+}
+
 /* ------------------------------------------ the symbols ------------------------------------------ */
 
 /// What a term reads: words by the number of a tape and a place on it, zero past the end of either.
@@ -209,8 +279,8 @@ pub enum Tapes {
 }
 
 impl Tapes {
-    pub fn word(&self, t: &Cell, i: &Cell) -> Cell {
-        let at = |c: &Cell| c.as_u64().and_then(|n| usize::try_from(n).ok());
+    pub fn word(&self, t: &Num, i: &Num) -> Cell {
+        let at = |c: &Num| c.as_u64().and_then(|n| usize::try_from(n).ok());
         let tape = match self {
             Tapes::Each(l) => at(t).and_then(|t| l.get(t)),
             Tapes::Own(s) => Some(s),
@@ -221,13 +291,13 @@ impl Tapes {
 
 /// A reading of the symbols (Lean `Interp`).
 pub trait Interp {
-    fn h(&self, a: &Cell, b: &Cell) -> Cell;
+    fn h(&self, a: &Num, b: &Num) -> Cell;
     /// Operation `o` of the 64-bit unit.
-    fn alu(&self, o: u64, a: &Cell, b: &Cell) -> Cell {
-        alu64(o, a, b)
+    fn alu(&self, o: u64, a: &Num, b: &Num) -> Cell {
+        alu64(o, &a.low(), &b.low())
     }
     /// One when `(r, s)` signs `m` under `k`.
-    fn sig(&self, k: &Cell, m: &Cell, r: &Cell, s: &Cell) -> Cell;
+    fn sig(&self, k: &Num, m: &Num, r: &Num, s: &Num) -> Cell;
     /// External verifier `k`'s answer.
     fn ext(&self, k: u64, tapes: &Tapes) -> Cell;
 }
@@ -258,21 +328,30 @@ pub fn alu64(o: u64, a: &Cell, b: &Cell) -> Cell {
     })
 }
 
-/// The reading a ledger runs. A block is hashed with BLAKE3 under a tag. A key is an Ed25519 public key, a message the 32 bytes of its
+/// The reading a ledger runs. A block is hashed with BLAKE3 under a tag, and one with a number that is no word under another. A key is an Ed25519 public key, a message the 32 bytes of its
 /// cell, and a signature its two halves, all big-endian. No external verifier answers.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Production;
 
 const BLOCK_TAG: &[u8; 8] = b"SSQAGILE";
+const WIDE_TAG: &[u8; 8] = b"SSQAGWDE";
 
 impl Interp for Production {
-    fn h(&self, a: &Cell, b: &Cell) -> Cell {
+    fn h(&self, a: &Num, b: &Num) -> Cell {
         let mut h = blake3::Hasher::new();
-        h.update(BLOCK_TAG).update(&a.to_be_bytes()).update(&b.to_be_bytes());
+        if let (Ok(a), Ok(b)) = (a.cell(), b.cell()) {
+            h.update(BLOCK_TAG).update(&a.to_be_bytes()).update(&b.to_be_bytes());
+        } else {
+            h.update(WIDE_TAG);
+            for l in a.0.iter().rev().chain(b.0.iter().rev()) {
+                h.update(&l.to_be_bytes());
+            }
+        }
         Cell::from_be_bytes(h.finalize().as_bytes())
     }
 
-    fn sig(&self, k: &Cell, m: &Cell, r: &Cell, s: &Cell) -> Cell {
+    fn sig(&self, k: &Num, m: &Num, r: &Num, s: &Num) -> Cell {
+        let [Ok(k), Ok(m), Ok(r), Ok(s)] = [k, m, r, s].map(Num::cell) else { return Cell::ZERO };
         let mut rs = [0; 64];
         rs[..32].copy_from_slice(&r.to_be_bytes());
         rs[32..].copy_from_slice(&s.to_be_bytes());
@@ -290,9 +369,25 @@ impl Interp for Production {
 pub struct Machine<'a, I> {
     interp: &'a I,
     tapes: &'a Tapes,
-    /// The most recent last.
-    regs: Vec<Cell>,
+    /// The most recent last. Only those that a program can name are kept: [`KEPT`] and at most as many before them.
+    regs: Vec<Num>,
     left: u64,
+}
+
+/// The registers that a term can name.
+const KEPT: usize = MAX_NUMERAL as usize + 1;
+
+/// The `r`th most recent of `regs`, or `none` past the first.
+fn recent<T: Copy>(regs: &[T], r: u64, none: T) -> Result<T, Overflow> {
+    let r = usize::try_from(r).ok().filter(|r| *r < KEPT).ok_or(Overflow)?;
+    Ok(regs.len().checked_sub(r + 1).map_or(none, |i| regs[i]))
+}
+
+fn push<T>(regs: &mut Vec<T>, x: T) {
+    if regs.len() == 2 * KEPT {
+        regs.drain(..KEPT);
+    }
+    regs.push(x);
 }
 
 impl<'a, I: Interp> Machine<'a, I> {
@@ -300,10 +395,9 @@ impl<'a, I: Interp> Machine<'a, I> {
         Machine { interp, tapes, regs: Vec::new(), left: MAX_STEPS }
     }
 
-    /// The `r`th most recent register, zero past the first.
-    pub fn reg(&self, r: u64) -> Cell {
-        let r = usize::try_from(r).ok();
-        r.and_then(|r| self.regs.len().checked_sub(r)?.checked_sub(1)).map_or(Cell::ZERO, |i| self.regs[i])
+    /// The `r`th most recent register, zero past the first. No program that a statement has names one past [`MAX_NUMERAL`].
+    pub fn reg(&self, r: u64) -> Result<Num, Overflow> {
+        recent(&self.regs, r, Num::ZERO)
     }
 
     fn spend(&mut self, steps: u64) -> Result<(), Overflow> {
@@ -312,32 +406,32 @@ impl<'a, I: Interp> Machine<'a, I> {
     }
 
     /// Lean `Tm.eval`.
-    pub fn eval(&mut self, t: &Tm) -> Result<Cell, Overflow> {
+    pub fn eval(&mut self, t: &Tm) -> Result<Num, Overflow> {
         self.spend(1)?;
         Ok(match t {
-            Tm::Lit(b) => b.value()?,
-            Tm::Reg(r) => self.reg(*r),
+            Tm::Lit(b) => b.number()?,
+            Tm::Reg(r) => self.reg(*r)?,
             Tm::Rd(t, i) => {
                 let (t, i) = (self.eval(t)?, self.eval(i)?);
-                self.tapes.word(&t, &i)
+                self.tapes.word(&t, &i).into()
             }
             Tm::Hash(a, b) => {
                 let (a, b) = (self.eval(a)?, self.eval(b)?);
-                self.interp.h(&a, &b)
+                self.interp.h(&a, &b).into()
             }
             Tm::Add(a, b) => self.eval(a)?.checked_add(&self.eval(b)?)?,
             Tm::Mul(a, b) => self.eval(a)?.checked_mul(&self.eval(b)?)?,
             Tm::Op(o, a, b) => {
                 let o = o.value()?.as_u64().ok_or(Overflow)?;
                 let (a, b) = (self.eval(a)?, self.eval(b)?);
-                self.interp.alu(o, &a, &b)
+                self.interp.alu(o, &a, &b).into()
             }
             Tm::Sig(k, m, r, s) => {
                 self.spend(SIGNATURE_STEPS)?;
                 let (k, m, r, s) = (self.eval(k)?, self.eval(m)?, self.eval(r)?, self.eval(s)?);
-                self.interp.sig(&k, &m, &r, &s)
+                self.interp.sig(&k, &m, &r, &s).into()
             }
-            Tm::Ext(k) => self.interp.ext(*k, self.tapes),
+            Tm::Ext(k) => self.interp.ext(*k, self.tapes).into(),
         })
     }
 
@@ -358,7 +452,7 @@ impl<'a, I: Interp> Machine<'a, I> {
         Ok(match c {
             Code::Set(e) => {
                 let e = self.eval(e)?;
-                self.regs.push(e);
+                push(&mut self.regs, e);
                 true
             }
             Code::Assert(f) => self.check(f)?,
@@ -375,6 +469,91 @@ impl<'a, I: Interp> Machine<'a, I> {
             }
         })
     }
+}
+
+/* ------------------------------------------ the room of a program ------------------------------------------ */
+
+/// A run on every tape at once: of each number, the most bits that it can have. It spends what the longest run does.
+struct Bounds {
+    regs: Vec<usize>,
+    left: u64,
+}
+
+impl Bounds {
+    fn new() -> Self {
+        Bounds { regs: Vec::new(), left: MAX_STEPS }
+    }
+
+    fn spend(&mut self, steps: u64) -> Result<(), Overflow> {
+        self.left = self.left.checked_sub(steps).ok_or(Overflow)?;
+        Ok(())
+    }
+
+    fn tm(&mut self, t: &Tm) -> Result<usize, Overflow> {
+        self.spend(1)?;
+        let bits = match t {
+            Tm::Lit(b) => b.0.iter().rposition(|b| *b).map_or(0, |i| i + 1),
+            Tm::Reg(r) => recent(&self.regs, *r, 0)?,
+            Tm::Rd(a, b) | Tm::Hash(a, b) => {
+                (self.tm(a)?, self.tm(b)?);
+                256
+            }
+            Tm::Add(a, b) => match (self.tm(a)?, self.tm(b)?) {
+                (0, n) | (n, 0) => n,
+                (a, b) => a.max(b) + 1,
+            },
+            Tm::Mul(a, b) => match (self.tm(a)?, self.tm(b)?) {
+                (0, _) | (_, 0) => 0,
+                (a, b) => a + b,
+            },
+            Tm::Op(o, a, b) => {
+                o.number()?.as_u64().ok_or(Overflow)?;
+                (self.tm(a)?, self.tm(b)?);
+                64
+            }
+            Tm::Sig(k, m, r, s) => {
+                self.spend(SIGNATURE_STEPS)?;
+                (self.tm(k)?, self.tm(m)?, self.tm(r)?, self.tm(s)?);
+                256
+            }
+            Tm::Ext(_) => 256,
+        };
+        if bits <= Num::BITS { Ok(bits) } else { Err(Overflow) }
+    }
+
+    fn fm(&mut self, f: &Fm) -> Result<(), Overflow> {
+        self.spend(1)?;
+        match f {
+            Fm::Tt => Ok(()),
+            Fm::Eq(a, b) => self.tm(a).and(self.tm(b)).map(|_| ()),
+            Fm::And(f, g) | Fm::Or(f, g) => self.fm(f).and_then(|()| self.fm(g)),
+        }
+    }
+
+    fn code(&mut self, c: &Code) -> Result<(), Overflow> {
+        self.spend(1)?;
+        match c {
+            Code::Set(t) => {
+                let bits = self.tm(t)?;
+                push(&mut self.regs, bits);
+                Ok(())
+            }
+            Code::Assert(f) => self.fm(f),
+            Code::Seq(c, d) => self.code(c).and_then(|()| self.code(d)),
+            Code::Loop(n, c) => (0..n.number()?.as_u64().ok_or(Overflow)?).try_for_each(|_| self.code(c)),
+        }
+    }
+}
+
+/// Whether each of `l`, one after another on any tapes, is a word (what [`look`] and a translator write).
+pub fn are_words(l: &[Tm]) -> bool {
+    let mut b = Bounds::new();
+    l.iter().all(|t| b.tm(t).is_ok_and(|n| n <= 256))
+}
+
+/// Whether no run of `code` overflows, whatever words are on the tapes.
+pub fn has_room(code: &Code) -> bool {
+    Bounds::new().code(code).is_ok()
 }
 
 /// What a verifier says of a proof.
@@ -402,7 +581,8 @@ pub struct Statement<'a> {
 
 /// The transcript after a message: its length, then its words.
 fn absorb<I: Interp>(interp: &I, t: &Cell, m: &[Cell]) -> Cell {
-    m.iter().fold(interp.h(t, &Cell::from(m.len() as u64)), |t, w| interp.h(&t, w))
+    let h = |a: Cell, b: Cell| interp.h(&a.into(), &b.into());
+    m.iter().fold(h(*t, Cell::from(m.len() as u64)), |t, w| h(t, *w))
 }
 
 /// The transcripts after each of the first `n` messages (Lean `fsState`): the seed and the messages so far, hashed.
@@ -444,11 +624,15 @@ pub fn accepts<I: Interp>(interp: &I, code: &Code, vk: &[Cell], rounds: u64, st:
     }
 }
 
+/// The words that the terms `l` compute from `tapes` (Lean `tab`, with no register set).
+fn table<I: Interp>(interp: &I, l: &[Tm], tapes: &Tapes) -> Result<Vec<Cell>, Overflow> {
+    let mut m = Machine::new(interp, tapes);
+    l.iter().map(|t| m.eval(t)?.cell()).collect()
+}
+
 /// What the terms `view` read off `state` (Lean `look`).
 pub fn look<I: Interp>(interp: &I, view: &[Tm], state: &[Cell]) -> Result<Vec<Cell>, Overflow> {
-    let own = Tapes::Own(state.to_vec());
-    let mut m = Machine::new(interp, &own);
-    view.iter().map(|t| m.eval(t)).collect()
+    table(interp, view, &Tapes::Own(state.to_vec()))
 }
 
 /// The words of a verifier's key (Lean `vkOf`).
@@ -458,10 +642,50 @@ pub fn key<I: Interp>(interp: &I, vk: &[Tm]) -> Result<Vec<Cell>, Overflow> {
 
 /// The commitment `com` to `state` (Lean `root`).
 pub fn root<I: Interp>(interp: &I, com: &Tm, state: &[Cell]) -> Result<Cell, Overflow> {
-    Machine::new(interp, &Tapes::Own(state.to_vec())).eval(com)
+    Machine::new(interp, &Tapes::Own(state.to_vec())).eval(com)?.cell()
+}
+
+/// What a translator reads (Lean `seen`): the step `st` of the first verifier from `state`, by the message `m`, and the signatures `given` of the
+/// second verifier's step.
+fn seen(state: &[Cell], st: &Statement<'_>, given: &[Cell], m: &[Cell]) -> Tapes {
+    Tapes::Each(vec![state.to_vec(), st.roots.into_iter().chain([st.ctx]).collect(), st.inn.to_vec(), st.out.to_vec(), given.to_vec(), m.to_vec()])
+}
+
+impl Way {
+    /// `state` in the second layout.
+    pub fn state<I: Interp>(&self, interp: &I, state: &[Cell]) -> Result<Vec<Cell>, Overflow> {
+        look(interp, &self.to, state)
+    }
+
+    /// The state after the step `st` from `state`, which the first verifier takes by `m`, in the second layout (Lean `landed`).
+    pub fn landed<I: Interp>(&self, interp: &I, state: &[Cell], st: &Statement<'_>, m: &[Cell]) -> Result<Vec<Cell>, Overflow> {
+        table(interp, &self.nxt, &seen(state, st, &[], m))
+    }
+
+    /// The message by which the second verifier takes that step, once `given` has the signatures of its digest.
+    pub fn message<I: Interp>(&self, interp: &I, state: &[Cell], st: &Statement<'_>, given: &[Cell], m: &[Cell]) -> Result<Vec<Cell>, Overflow> {
+        table(interp, &self.wit, &seen(state, st, given, m))
+    }
+
+    /// Whether every state and message of the first verifier has one here.
+    pub fn has_room(&self) -> bool {
+        [&self.to, &self.nxt, &self.wit].into_iter().all(|l| are_words(l))
+    }
+}
+
+impl Translation {
+    /// The same programs for the two verifiers the other way round.
+    pub fn turned(self) -> Self {
+        Translation { there: self.back, back: self.there }
+    }
 }
 
 impl Impl {
+    /// Whether nothing that a ledger runs of this verifier overflows, whatever the state and the proof: what it says is what Lean's machine says.
+    pub fn has_room(&self) -> bool {
+        has_room(&self.code) && [&self.vk[..], &self.view, std::slice::from_ref(&self.com)].into_iter().all(are_words) && Bounds::new().fm(&self.inv).is_ok()
+    }
+
     /// Whether this verifier takes the step.
     pub fn accepts<I: Interp>(&self, interp: &I, st: &Statement<'_>, proof: &[Vec<Cell>]) -> Verdict {
         key(interp, &self.vk).map_or(Verdict::Overflow, |vk| accepts(interp, &self.code, &vk, self.rounds, st, proof))
@@ -469,6 +693,10 @@ impl Impl {
 }
 
 impl Mig {
+    pub fn has_room(&self) -> bool {
+        has_room(&self.code) && are_words(&self.vk)
+    }
+
     /// Whether this verifier takes the change of layout from the first root to the second. Nothing comes in or goes out, and there is
     /// no context: a program that reads one reads zero.
     pub fn accepts<I: Interp>(&self, interp: &I, roots: [Cell; 2], seed: Cell, proof: &[Vec<Cell>]) -> Verdict {

@@ -34,12 +34,26 @@ theorem d_within : V (vals M) ℓ ρ withinBody σ @AgileVerifier.Within := by
   delta withinBody AgileVerifier.Within; den
 theorem d_lt : V (vals M) ℓ ρ ltBody σ @AgileVerifier.Lt := by
   delta ltBody AgileVerifier.Lt; den
+theorem d_pow2 : V (vals M) ℓ ρ pow2Body σ @AgileVerifier.pow2 := by
+  delta pow2Body AgileVerifier.pow2; den
+theorem d_sixtyFour : V (vals M) ℓ ρ sixtyFourBody σ @AgileVerifier.sixtyFour := by
+  delta sixtyFourBody AgileVerifier.sixtyFour; den
 theorem d_two64 : V (vals M) ℓ ρ two64Body σ @AgileVerifier.two64 := by
   delta two64Body AgileVerifier.two64; den
 theorem d_mul : V (vals M) ℓ ρ mulBody σ @VkRefinement.mul := by
   delta mulBody VkRefinement.mul; den
 theorem d_le : V (vals M) ℓ ρ leBody σ @AgileVerifier.Le := by
   delta leBody AgileVerifier.Le; den
+theorem d_arith : V (vals M) ℓ ρ arithBody σ @AgileVerifier.Arith := by
+  delta arithBody AgileVerifier.Arith; den
+theorem d_bitwise : V (vals M) ℓ ρ bitwiseBody σ @AgileVerifier.Bitwise := by
+  delta bitwiseBody AgileVerifier.Bitwise; den
+theorem d_shifts : V (vals M) ℓ ρ shiftsBody σ @AgileVerifier.Shifts := by
+  delta shiftsBody AgileVerifier.Shifts; den
+theorem d_cyclic : V (vals M) ℓ ρ cyclicBody σ @AgileVerifier.Cyclic := by
+  delta cyclicBody AgileVerifier.Cyclic; den
+theorem d_carryless : V (vals M) ℓ ρ carrylessBody σ @AgileVerifier.Carryless := by
+  delta carrylessBody AgileVerifier.Carryless; den
 theorem d_lawful : V (vals M) ℓ ρ lawfulBody σ @AgileVerifier.Lawful := by
   delta lawfulBody AgileVerifier.Lawful; den
 theorem d_pushT : V (vals M) ℓ ρ pushTBody σ @AgileVerifier.pushT := by
@@ -128,5 +142,15 @@ theorem d_carried : V (vals M) ℓ ρ carriedBody σ @AgileVerifier.Carried := b
   delta carriedBody AgileVerifier.Carried; den
 theorem d_migrates : V (vals M) ℓ ρ migratesBody σ @AgileVerifier.Migrates := by
   delta migratesBody AgileVerifier.Migrates; den
+theorem d_resigned (hN : 0 < N) : V (vals M) ℓ ρ resignedBody σ @AgileVerifier.Resigned := by
+  delta resignedBody AgileVerifier.Resigned; den
+theorem d_seen : V (vals M) ℓ ρ seenBody σ @AgileVerifier.seen := by
+  delta seenBody AgileVerifier.seen; den
+theorem d_landed : V (vals M) ℓ ρ landedBody σ @AgileVerifier.landed := by
+  delta landedBody AgileVerifier.landed; den
+theorem d_follows : V (vals M) ℓ ρ followsBody σ @AgileVerifier.Follows := by
+  delta followsBody AgileVerifier.Follows; den
+theorem d_paretoEquiv : V (vals M) ℓ ρ paretoEquivBody σ @AgileVerifier.ParetoEquiv := by
+  delta paretoEquivBody AgileVerifier.ParetoEquiv; den
 
 end PanZk.ZkLean.AgileVerifierModel

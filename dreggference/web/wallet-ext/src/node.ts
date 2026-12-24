@@ -49,9 +49,10 @@ export type Contract = { address: string; owner: string; unit: string; count: st
   rows: string; cost: string; steps: string; reads: string; released: string; principal: string; bounty: string };
 /** A verifier: a program of a small word machine, its rounds, and how a state is committed. `name` is of those that the node knows. */
 export type Verifier = { digest: string; name: "chain" | "tree" | "rounds" | null; steps: string; rounds: string; size: number; bytes: string; labels: string[] };
-/** An account whose verifier can be replaced (`solana_squared::agile`): what it is for good, what verifies it now, and its state as each port reads it. */
+/** An account whose verifier can be replaced (`solana_squared::agile`): what it is for good, what verifies it now, its state as each port reads it, and what was
+ * paid in and waits, of each asset. Of one that is committed the state is not public, and its stewards sign for each new root. */
 export type Evolving = { address: string; ports: { kind: "asset" | "action" | "guard" | "meter" | "none"; cap: string | null; asset: string | null; reads: string | null }[]; exit: string; permitted: string[];
-  reward: string; bounty: string; first: string; identity: string; by: Verifier; root: string; state: string[] };
+  reward: string; bounty: string; first: string; identity: string; by: Verifier; root: string; state: string[] | null; terms: string; store: "opened" | "committed"; inbox: string[]; stewards: string[] };
 /** What a contract says to a circuit offered to it: each thing that the statement asks, and whether the certificate shows it. */
 export type Judged = { taken: boolean; why: string | null; asked: { name: string; holds: boolean | null; shown: string }[] };
 /** An order that waits in the hall, or the house's word on what it will offer. Prices are lamports for a lot of the whole basket. */
@@ -128,8 +129,9 @@ export class Node {
   lamports(address: string, to: string): Promise<{ signature: string; lamports: string; above: string }> { return this.#ask("/faucet", JSON.stringify({ address, to })); }
   /** Whether a contract would take a circuit. It signs nothing and changes nothing. */
   judge(address: string, circuit: string, certificate: string): Promise<Judged> { return this.#ask("/improve/check", JSON.stringify({ address, circuit, certificate })); }
-  /** Whether an account's identity would take a verifier; with no address, whether a wallet's would. It signs nothing and changes nothing. */
-  judgeVerifier(address: string | undefined, verifier: string, certificate: string): Promise<Judged & { verifier: Verifier }> { return this.#ask("/verifier/check", JSON.stringify({ address: address ?? null, verifier, certificate })); }
+  /** Whether an account's identity would take a verifier; with no address, whether a wallet's would. With the programs of an improvement and their certificate,
+   * whether the account would take it from anybody. It signs nothing and changes nothing. */
+  judgeVerifier(address: string | undefined, verifier: string, certificate: string, over?: { programs: string; same: string }): Promise<Judged & { verifier: Verifier }> { return this.#ask("/verifier/check", JSON.stringify({ address: address ?? null, verifier, certificate, ...over })); }
   /** What the network's venues ask of a credential, and what is to be had there. */
   async credentials(): Promise<NodeDesk> {
     const d = await this.#ask<NodeDesk | null>("/credentials");

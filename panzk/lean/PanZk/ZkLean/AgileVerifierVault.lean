@@ -411,6 +411,13 @@ theorem treasury_metered {I : Interp} {cap : Nat} {g : Impl} {s₀ : Nat → Nat
     · rcases List.mem_append.1 h with h | h
       · exact ih.2 _ _ _ _ _ h
       · cases List.mem_singleton.1 h
+  | @improve es im new t s s' shown _ hsame ih =>
+    refine ⟨?_, fun post' inn' out' msgs' chals' h => ?_⟩
+    · rw [outflow_append, ← hsame 0, ih.1]
+      simp only [outflow, Nat.add_zero]
+    · rcases List.mem_append.1 h with h | h
+      · exact ih.2 _ _ _ _ _ h
+      · cases List.mem_singleton.1 h
 
 /-! ## The ratchet -/
 

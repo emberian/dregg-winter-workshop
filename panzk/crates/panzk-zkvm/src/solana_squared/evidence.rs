@@ -1696,6 +1696,7 @@ impl<'a> Verifier<'a> {
         if floors.interface().digest() != terms.admits || of != terms.floor || circuit.digest() != terms.genesis {
             return Err("a certificate of another circuit or floor".into());
         }
+        super::bounty::direct(&circuit)?;
         floors.admit(&of, &circuit, cert).map(|_| ()).map_err(|e| format!("{e:?}"))
     }
 

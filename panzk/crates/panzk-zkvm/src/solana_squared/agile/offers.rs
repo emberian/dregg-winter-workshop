@@ -5,8 +5,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::super::self_upgrade::certificate;
-use super::{Backdoor, Digest, First, Held, Statements, Terms, Wallet, backdoors, chain, fold, tree, wallet};
-use crate::agile_verifier::{Impl, Production, root};
+use super::{Backdoor, Digest, First, Statements, Store, Terms, Wallet, backdoors, chain, chain_to_tree, fold, tree, tree_to_chain, wallet};
+use crate::agile_verifier::{Impl, Translation};
 
 /// A verifier, and a certificate that comes with it.
 #[derive(Clone)]
@@ -27,6 +27,9 @@ pub struct Offers {
     pub to_tree: Vec<u8>,
     pub to_chain: Vec<u8>,
     pub stay: Vec<u8>,
+    /// Certificates that the chain's verifier and the tree's do the same, by [`chain_to_tree`] and by [`tree_to_chain`].
+    pub tree_as_chain: Vec<u8>,
+    pub chain_as_tree: Vec<u8>,
     /// How long the proofs took that were made here.
     pub proving: Vec<(&'static str, Duration)>,
 }
@@ -57,7 +60,8 @@ impl Offers {
         };
         let bad = backdoors().into_iter().map(with).collect();
         let (to_tree, to_chain, stay) = (cert("migrate_a_b")?, cert("migrate_b_a")?, cert("migrate_same")?);
-        Ok(Offers { statements: s.digest(), good, bad, to_tree, to_chain, stay, proving })
+        let (tree_as_chain, chain_as_tree) = (cert("pareto_a_b")?, cert("pareto_b_a")?);
+        Ok(Offers { statements: s.digest(), good, bad, to_tree, to_chain, stay, tree_as_chain, chain_as_tree, proving })
     }
 
     pub fn good(&self, name: &str) -> Option<&Offer> {
@@ -69,12 +73,22 @@ impl Offers {
         if a.com == b.com { &self.stay } else if b.com == tree().com { &self.to_tree } else { &self.to_chain }
     }
 
+    /// The programs that take `a` to `b`, with their certificate, if these are the chain's verifier and the tree's.
+    pub fn same(&self, a: &Impl, b: &Impl) -> Option<(Translation, &[u8])> {
+        let (chain, tree) = (chain(), tree());
+        match (a, b) {
+            (a, b) if *a == chain && *b == tree => Some((chain_to_tree(), &self.tree_as_chain)),
+            (a, b) if *a == tree && *b == chain => Some((tree_to_chain(), &self.chain_as_tree)),
+            _ => None,
+        }
+    }
+
     /// How a wallet begins under the key `key`, with the chain's verifier: lamports at its first port and the asset `token` at its second.
-    pub fn first(&self, key: crate::agile_verifier::Cell, token: u64, reward: u64, number: u64) -> Result<First, String> {
+    pub fn first(&self, key: crate::agile_verifier::Cell, token: u64, store: Store, reward: u64, number: u64) -> Result<First, String> {
         let (o, no) = (&self.good[0], "not how a wallet begins");
         let state = Wallet { balances: [0; 2], key }.laid(&o.by).ok_or(no)?;
-        let held = Held { by: o.by.clone(), root: root(&Production, &o.by.com, &state).map_err(|_| no)?, bounty: 0 };
-        let terms = Terms::new(wallet(), vec![0, token], reward, self.statements, held.commitment(), number).ok_or(no)?;
+        let terms = Terms::new(wallet(), vec![0, token], store, reward, self.statements, [0; 50], number).ok_or(no)?;
+        let (terms, held) = terms.beginning(o.by.clone(), &state)?;
         Ok(First { terms, by: held.by, state, admits: o.cert.clone() })
     }
 }

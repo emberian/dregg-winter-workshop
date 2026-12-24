@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! One identity and what verifies it: the named values of Lean `AgileVerifierChain`, whose admission and changes of layout are proved there
-//! (`direct_admits`, `tree_admits`, `fold_admits`, `chain_to_tree`, `tree_to_chain`, `stay_carries`), and the verifiers that Lean refutes.
+//! (`direct_admits`, `tree_admits`, `fold_admits`, `chain_to_tree`, `tree_to_chain`, `stay_carries`), the programs between the two of one message
+//! (`chain_tree_equivalent`, `tree_chain_equivalent`), and the verifiers that Lean refutes.
 
-use super::{GUARD, Move, dig, sign_words};
-use crate::agile_verifier::{Bits, Cell, Code, Fm, Identity, Impl, Mig, Production, Tm, root};
+use super::{GUARD, Lands, Move, dig, sign_words};
+use crate::agile_verifier::{Bits, Cell, Code, Fm, Identity, Impl, Mig, Production, Tm, Tms, Translation, Way, root};
 use ed25519_dalek::SigningKey;
 
 fn n(v: u64) -> Bits {
@@ -130,6 +131,30 @@ pub fn stay() -> Mig {
     mig(Fm::Eq(rd(1, 0), rd(1, 1)))
 }
 
+/// Lean `chainToTree`: the chain's states and messages as the tree's, and back.
+pub fn chain_to_tree() -> Translation {
+    let words = |l: &[(u64, u64)]| -> Tms { l.iter().map(|(t, i)| rd(*t, *i)).collect() };
+    // The balances and the key before the step, those after it, and the signature that was given of the key at port 2.
+    let wit = |[a, b, k]: [u64; 3]| words(&[(0, a), (0, b), (0, k), (5, 3), (5, 4), (5, 5), (4, 4), (4, 5)]);
+    Translation {
+        there: Way { to: words(&[(0, 2), (0, 0), (0, 1)]), nxt: words(&[(5, 5), (5, 3), (5, 4)]), wit: wit([0, 1, 2]) },
+        back: Way { to: words(&[(0, 1), (0, 2), (0, 0)]), nxt: words(&[(5, 3), (5, 4), (5, 5)]), wit: wit([1, 2, 0]) },
+    }
+}
+
+/// Lean `treeToChain`.
+pub fn tree_to_chain() -> Translation {
+    chain_to_tree().turned()
+}
+
+/// Lean `lockedImpl`: the tree's verifier, which also asks for two numbers of at least two whose product is `of`. It is admitted whenever there are two
+/// (`existential_exit_ransom_counterexample`), and nobody learns them from the certificate.
+pub fn locked(of: &Cell) -> Impl {
+    let Impl { code: Code::Assert(f), .. } = tree() else { unreachable!("the tree's program is an assertion") };
+    let factor = |i: u64| Box::new(add(rd(5, i), lit(2)));
+    tree_laid(Code::Assert(and(f, Fm::Eq(Tm::Mul(factor(8), factor(9)), Tm::Lit(Bits::of(of))))), 0, 0)
+}
+
 /// A verifier that has no admission, and what it does wrong.
 pub struct Backdoor {
     pub name: &'static str,
@@ -182,7 +207,8 @@ impl Wallet {
 
     /// The step in which `inn` comes and `out` goes, under any of [`chain`], [`tree`] and [`fold`]. When it takes something out or changes the key, `holder`
     /// signs it, in the context `ctx`. That is the digest of the ledger's leg, which has what the step comes to and not its proof: so the step without a
-    /// signature is made first. `None` if there is no such step.
+    /// signature is made first. `None` if there is no such step. It is the move of an account that is open ([`Move::stored`]) and sweeps nothing
+    /// ([`Move::sweeping`]).
     pub fn step(&self, by: &Impl, inn: [u64; 2], out: [u64; 2], key: Option<Cell>, holder: Option<(&SigningKey, Cell)>) -> Option<(Wallet, Move)> {
         let mut next = Wallet { key: key.unwrap_or(self.key), ..*self };
         for i in 0..2 {
@@ -195,14 +221,25 @@ impl Wallet {
         let signature = holder.map_or([Cell::ZERO; 2], |(h, ctx)| sign_words(h, &dig(&ctx, roots, 3, &inn, &out)));
         let mut proof = vec![self.message(&next, signature)];
         proof.resize(by.rounds as usize + 1, vec![]);
-        Some((next, Move::Step { inn, out, state, proof }))
+        Some((next, Move::Step { inn, out, swept: vec![0; 2], to: Lands::State(state), stewards: vec![], proof, holders: vec![] }))
     }
 
-    /// The move that puts `next` in force in place of `now`, both of this file. The two certificates and the signatures are the caller's to add.
+    /// The move by which the holder puts `next` in force in place of `now`, both of this file. The two certificates and the signatures are the caller's to add.
     pub fn replace(&self, now: &Impl, next: &Impl) -> Option<Move> {
         let same = now.com == next.com && now.view == next.view;
         let by = if same { stay() } else if next.com == tree().com { to_tree() } else { to_chain() };
         let proof = vec![if same { vec![] } else { self.words().to_vec() }];
-        Some(Move::Replace { next: Box::new(next.clone()), by, state: self.laid(next)?, proof, admits: vec![], carries: vec![], holders: vec![] })
+        Some(Move::Replace { next: Box::new(next.clone()), by, to: Lands::State(self.laid(next)?), proof, admits: vec![], carries: vec![], holders: vec![] })
     }
+}
+
+/// The move by which anybody puts `next` in force in place of `now`, if they are the chain's verifier and the tree's, one way or the other. The certificates are
+/// the caller's to add.
+pub fn improve(now: &Impl, next: &Impl) -> Option<Move> {
+    let by = match (now, next) {
+        (a, b) if *a == chain() && *b == tree() => chain_to_tree(),
+        (a, b) if *a == tree() && *b == chain() => tree_to_chain(),
+        _ => return None,
+    };
+    Some(Move::Improve { next: Box::new(next.clone()), by: Box::new(by), admits: vec![], same: vec![] })
 }

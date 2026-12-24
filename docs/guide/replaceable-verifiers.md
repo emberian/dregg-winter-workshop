@@ -31,9 +31,41 @@ Related statements:
 
 * `Refines code spec` is about a proof system alone, with no account in it. `admits_of_refines` puts it under any account that admits `spec`.
 * `Migrates` is about a change of layout: the new root opens to a state that reads the same at every port.
+* `ParetoEquiv` is about two verifiers of one message and six programs. The programs take every state and every accepted proof of one to the other, and back, with the signatures of the same holders.
 * `genealogy_chain_sound` is about any number of replacements. The state that opens the last root was reached from the first by steps within the floor, or a bad challenge or a second preimage is named at the step that used it.
 
 **What is proved about the proof.** A derivation in the exported environment that types only `Prop`, `Type` and `Type 1` makes the Lean statement true (`agile_admits_consistent_below_three`). It rests on a set model of those three universes and on no hypothesis.
+
+## Who may replace a verifier
+
+An admission says that the way out *has* a proof. It does not say that anybody can find it: a verifier that also asks for two factors of a number is admitted whenever the number has them (`existential_exit_ransom_counterexample`), and the certificate hides them. So the ledger has two moves:
+
+| | Signed by | Certificates | Earns |
+|---|---|---|---|
+| Replacement | The holders of all the keys | `AdmitsVerifier`, `Migrates` | Nothing. The new verifier may do something else within the floor |
+| Improvement | Nobody | `AdmitsVerifier`, `ParetoEquiv` | The account's reward for each step saved, out of its bounty |
+
+An improvement publishes its programs. The ledger runs the first of them on the account's state, and whoever has a proof for the old verifier runs the others to have one for the new (`paretoEquiv_eliminates_ransom`). An improvement to the verifier that asks for the factors would have them in its own programs (`pareto_lock_is_public`). Both verifiers take a proof of one message.
+
+Lean's statement is about numbers of any size, and a machine has 1,024 bits for each. The ledger bounds every run of a verifier before it takes it, and refuses one that could go past that.
+
+**Who sees the state.** An account is made either way, for good:
+
+* *Opened*: every move shows the state that its root opens to.
+* *Committed*: the ledger has the root alone. The stewards sign for each new one, so nobody holds a root that he did not agree to. The first stewards are the keys of the account, and a step that all of them sign, with any new ones, changes them. The flows of each asset are public either way, and a verifier whose proof opens the state shows it.
+
+**Paying in.** Anybody pays into the account's inbox, which is outside the root. A step takes what waits there into the balance. What the ledger has of an asset is what the port reads, what waits, and for lamports the bounty.
+
+```sh
+solana-squared agile offers  --artifacts <dir> --out offers
+solana-squared agile create  --network net/network.toml --artifacts <dir> --kept <certificates> --holder-key owner.key --reward 1000 [--committed]
+solana-squared agile fund    --network net/network.toml --address <address> --key payer.seed --lamports 5000000 [--bounty]
+solana-squared agile sweep   --network net/network.toml --address <address> --holder-key owner.key
+solana-squared agile replace --network net/network.toml --address <address> --offers offers --name rounds --holder-key owner.key
+solana-squared agile improve --network net/network.toml --address <address> --offers offers --name tree --key me.seed
+```
+
+`agile offers` proves the certificates. They are much larger than those of a floor: by the count of their facts `AdmitsVerifier` of the smallest verifier takes some 50 GB, and `ParetoEquiv` more than 100. Nobody has made one yet, so no network has an account of this kind.
 
 ## Floors for a treasury
 
@@ -58,6 +90,7 @@ The first run makes four certificates and takes minutes and about 10 GB. The nex
 A contract with a bounty pays whoever makes its circuit cheaper. The certificate is of `Ratchets`: the new circuit accepts the same updates, has fewer constraint rows, and no more gates or private wires. No owner signs, since nothing that anybody could want to keep has changed.
 
 * The floor proof about the first circuit does for all that follow (`ParetoBountyAccount.keeps_floor`).
+* A certificate says that every payment has private wires, and not that the owner can find them. So the ledger takes a circuit only if they all follow from the counts before and after, gate by gate, in 64-bit words (`DirectCircuit.direct`, `owner_finds_the_way_out`). Without that, a stranger's improvement could lock the owner out (`locked_ratchets`).
 * Prizes never come out of the principal (`books`), and going there in more steps earns nothing more (`prizes_bounded`).
 * **What is paid into a bounty comes out as a prize or not at all.** Nobody can take it back, the owner and whoever paid it included. Nodes refuse a bounty of more than the reward for every row that the circuit in force has, since the rest could not leave (`surplus_stays`). What nobody finds an improvement for stays too. They also refuse a principal that the circuit's payments cannot take out.
 * A certificate does not say who found the circuit. Whoever sees it before it is in a batch, the sequencer for one, can hand it in as their own.
@@ -101,7 +134,7 @@ lake env lean -M 8000 PanZk/ZkLean/VaultFloor.lean
 
 ```sh
 scripts/emit-all panzk/zklean-vaultfloor     # the floors
-cd panzk/lean && lake build zklean-agile-emit && .lake/build/bin/zklean-agile-emit <dir>   # verifiers
+scripts/emit-all panzk/zklean-agile          # verifiers
 ```
 
 **4. Prove and verify.** `ZoleanCert` in `panzk/crates/panzk-zkvm/src/zolean.rs`: `prove_zklean_zk` makes a hiding certificate, `prove_zklean_zk_padded` one whose size says nothing of the proof's, and `verify_closed` checks one against an environment and a goal. A certificate of a floor is about 1.1 MB and took 11 to 146 seconds to make.

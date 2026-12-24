@@ -4,8 +4,8 @@ import PanZk.ZkLean.LeanExport
 /-!
 # PanZk.ZkLean.ExportFiles — what the programs that export statements have in common
 
-Which constants of a module are private, a theorem at given arguments, the files a statement is written to, and the check that ZkLean
-refuses a proof offered for a statement that is not its own. The programs are `ZkLean*Emit.lean`. Nothing here is trusted.
+Which constants of a module are private, a theorem at given arguments, the files a statement is written to, the check that ZkLean
+refuses a proof offered for a statement that is not its own, and an exported environment as Lean source (`envSource`). The programs are `ZkLean*Emit.lean`. Nothing here is trusted.
 -/
 
 namespace PanZk.ZkLean.ExportFiles
@@ -62,5 +62,98 @@ def refuse (lenv : Environment) (iface priv : List Name) (what : String) (goal p
   match PanZk.ZkLean.Prover.proveM x.env [] fuel [] x.proof x.goal with
   | some _ => throw (IO.userError s!"ZkLean accepted {what}")
   | none => IO.println s!"{what}: refused"
+
+/-! ## An environment as Lean source
+
+A module that says what an exported environment means has the environment as terms (`PanZk.ZkLean.AgileVerifierEnv`). `envSource` writes them, and
+`putEnvSource` puts them in the module's file. -/
+
+/-- The parts of a constant's name after the module that has it, run together: `TmLit` for `PanZk.ZkLean.AgileVerifier.Tm.lit`. `other` has the names
+of those that are called something else. -/
+def shortName (other : List (Name × String)) (n : Name) : String :=
+  match other.lookup n with
+  | some s => s
+  | none =>
+    let parts := if (`PanZk.ZkLean).isPrefixOf n then n.components.drop 3 else n.components
+    String.join (parts.map (·.toString.capitalize))
+
+partial def levelSource : ZLevel → String
+  | .zero => ".zero"
+  | .succ l => s!"(.succ {levelSource l})"
+  | .max a b => s!"(.max {levelSource a} {levelSource b})"
+  | .imax a b => s!"(.imax {levelSource a} {levelSource b})"
+  | .param n => s!"(.param {n})"
+
+def listSource (l : List String) : String := s!"[{", ".intercalate l}]"
+
+/-- A term in the notation of such a file: `Pi`, `L`, `v` and `⬝`, with `k` for a constant at no universes. As an argument (`arg`) it is in brackets,
+unless it is one word. -/
+partial def exprSource (name : Nat → String) (arg : Bool) (e : ZExpr) : String :=
+  let sub := exprSource name true
+  let br (s : String) := if arg then s!"({s})" else s
+  match e with
+  | .bvar i => br s!"v {i}"
+  | .fvar x => br s!".fvar {x}"
+  | .sort .zero => "propS"
+  | .sort (.succ .zero) => "typeS"
+  | .sort u => br s!".sort {levelSource u}"
+  | .const c [] => br s!"k {name c}"
+  | .const c us => br s!".const {name c} {listSource (us.map levelSource)}"
+  | .app f a => br s!"{exprSource name (f matches .lam .. | .forallE .. | .letE ..) f} ⬝ {sub a}"
+  | .lam t b => br s!"L {sub t} {sub b}"
+  | .forallE t b => br s!"Pi {sub t} {sub b}"
+  | .letE t x b => br s!".letE {sub t} {sub x} {sub b}"
+  | .lit (.natVal n) => br s!".lit (.natVal {n})"
+  | .proj s i e => br s!".proj {name s} {i} {sub e}"
+
+/-- `s` after `start` in lines of at most 148 characters, broken at spaces, with `indent` before each but the first. -/
+def fill (start indent s : String) : String := Id.run do
+  let mut out := start
+  let mut col := start.length
+  for w in s.splitOn " " do
+    let n := w.length
+    if col == start.length then (out, col) := (out ++ w, col + n)
+    else if col + 1 + n ≤ 148 then (out, col) := (out ++ " " ++ w, col + 1 + n)
+    else (out, col) := (out ++ "\n" ++ indent ++ w, indent.length + n)
+  return out
+
+/-- The declarations of `x` before `below`, which is another module's: a number `iX` for the name of each, the value `xBody` of each definition, and the
+list `entries`, newest first, which ends with `rest`. -/
+def envSource (x : Exported) (below : List ConstInfo) (rest : String) (other : List (Name × String) := []) : Except String String := do
+  let consts := x.env.consts
+  let own := consts.take (consts.length - below.length)
+  unless own ++ below == consts do throw s!"the environment does not start with {rest}"
+  let names := x.order.toList.map fun (n, i) => (i, shortName other n)
+  let short (c : Nat) := (names.lookup c).getD s!"?{c}"
+  let name (c : Nat) := "i" ++ short c
+  let body (c : Nat) := (short c).decapitalize ++ "Body"
+  for ci in consts do
+    let s := name ci.name
+    if (consts.filter (name ·.name == s)).length != 1 then throw s!"{s} is the name of two constants"
+  let abbrevs := (own.map (·.name)).toArray.qsort (· < ·) |>.toList.map fun c => s!"@[match_pattern] abbrev {name c} : Nat := {c}\n"
+  let bodies := own.reverse.filterMap fun ci => match ci.kind with
+    | .defn e => some (fill "" "  " s!"def {body ci.name} : Expr := {exprSource name false e}" ++ "\n")
+    | _ => none
+  let kind (c : Nat) : ConstKind → String
+    | .defn _ => s!".defn {body c}"
+    | .thm e => s!".thm {exprSource name true e}"
+    | .induct i => s!".induct ⟨{i.nparams}, {i.nindices}, {listSource (i.ctors.map name)}, {listSource (i.block.map name)}, {i.isRec}, {levelSource i.resultLevel}, {i.fieldProp}⟩"
+    | .ctor i k p f => s!".ctor {name i} {k} {p} {f}"
+    | .recursor r =>
+      let rules := r.rules.map fun u => s!"⟨{name u.ctor}, {u.nfields}, {exprSource name true u.rhs}⟩"
+      s!".recursor ⟨{name r.ind}, {r.nparams}, {r.nmotives}, {r.nminors}, {r.nindices}, {listSource rules}, {r.largeElim}⟩"
+  let entries := own.map fun ci => fill "   " "     " s!"⟨{name ci.name}, {ci.lparams}, {exprSource name true ci.type}, {kind ci.name ci.kind}⟩"
+  return "/-! ## Names -/\n\n" ++ String.join abbrevs ++ "\n/-! ## Declarations -/\n\n" ++
+    "local notation \"Pi\" => Expr.forallE\nlocal notation \"L\" => Expr.lam\nlocal notation \"v\" => Expr.bvar\nlocal infixl:90 \" ⬝ \" => Expr.app\n\n" ++
+    "/-! The values of the definitions. -/\n\n" ++ String.join bodies ++
+    "\n/-- The declarations, newest first. -/\ndef entries : List ConstInfo :=\n  [" ++ ((",\n".intercalate entries).drop 3).toString ++ s!"] ++ {rest}\n"
+
+/-- Put what `envSource` wrote in the file `path`, from its heading of names to its `env`. With `check`, it must be there. -/
+def putEnvSource (check : Bool) (path source : String) : IO Unit := do
+  let (start, stop) := ("/-! ## Names -/\n", "\ndef env : Env :=")
+  let text ← IO.FS.readFile path
+  let [before, after] := text.splitOn start | throw (IO.userError s!"{path} has no one heading of names")
+  let _ :: after@(_ :: _) := after.splitOn stop | throw (IO.userError s!"{path} has no env")
+  put check path (before ++ source ++ stop ++ stop.intercalate after).toUTF8
 
 end PanZk.ZkLean.ExportFiles

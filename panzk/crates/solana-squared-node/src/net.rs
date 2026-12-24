@@ -503,13 +503,18 @@ struct QuoteRequest {
     amount: Num,
 }
 
-/// What an identity would say to a verifier and its certificate. With no address it is a wallet's.
+/// What an identity would say to a verifier and its certificate. With no address it is a wallet's. With `programs` and `same`, their certificate, what it would say
+/// to an improvement.
 #[derive(Deserialize)]
 struct VerifierRequest {
     #[serde(default)]
     address: Option<String>,
     verifier: String,
     certificate: String,
+    #[serde(default)]
+    programs: Option<String>,
+    #[serde(default)]
+    same: String,
 }
 
 /// What a contract with a bounty would say to a circuit and its certificate.
@@ -1153,7 +1158,7 @@ impl Server {
                 Err(e) => bad(e),
             },
             "/verifier/check" => match parse::<VerifierRequest>(&body) {
-                Ok(r) => self.asked(RpcRequest::JudgeVerifier { address_hex: r.address, verifier_hex: r.verifier, zolean_cert_hex: r.certificate }).await,
+                Ok(r) => self.asked(RpcRequest::JudgeVerifier { address_hex: r.address, verifier_hex: r.verifier, zolean_cert_hex: r.certificate, over: r.programs.map(|p| (p, r.same)) }).await,
                 Err(e) => bad(e),
             },
             "/improve/check" => match parse::<JudgeRequest>(&body) {

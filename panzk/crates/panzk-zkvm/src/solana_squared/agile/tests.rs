@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::super::{Delta, solana_key};
-use super::probe::{CONSERVES, EXITS, GUARDS, WITHIN};
+use super::family::improve;
+use super::probe::{CONSERVES, EXITS, FEWER, FOLLOWS, FOLLOWS_BACK, GUARDS, ONE_MESSAGE, ROOM, WITHIN};
 use super::*;
+use crate::agile_verifier::Num;
 
 fn owner() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
@@ -11,9 +13,14 @@ fn key_of(k: &SigningKey) -> Cell {
     Cell::from_be_bytes(&k.verifying_key().to_bytes())
 }
 
+/// The terms of a wallet that began empty under the chain's verifier.
+fn terms_of(store: Store, reward: u64) -> Terms {
+    let state = Wallet { balances: [0; 2], ..rich() }.laid(&chain()).unwrap();
+    Terms::new(wallet(), vec![NATIVE, 9], store, reward, [3; 50], [0; 50], 0).unwrap().beginning(chain(), &state).unwrap().0
+}
+
 fn terms(reward: u64) -> Terms {
-    let first = Held { root: root(&Production, &chain().com, &Wallet { balances: [0; 2], ..rich() }.laid(&chain()).unwrap()).unwrap(), by: chain(), bounty: 0 };
-    Terms::new(wallet(), vec![NATIVE, 9], reward, [3; 50], first.commitment(), 0).unwrap()
+    terms_of(Store::Opened, reward)
 }
 
 /// An account begins empty, under the verifier and in the state that its address names.
@@ -22,10 +29,29 @@ fn an_account_begins_as_its_terms_say() {
     let state = |balances| Wallet { balances, ..rich() }.laid(&chain()).unwrap();
     let f = First { terms: terms(0), by: chain(), state: state([0; 2]), admits: vec![1, 2] };
     assert_eq!(f.held().unwrap().commitment(), f.terms.first);
-    assert_eq!(First::from_bytes(&f.to_bytes()), Some(f.clone()));
+    same_bytes(&f, First::to_bytes, First::from_bytes);
     let bad = backdoors().remove(1).by;
     assert!(First { by: bad, ..f.clone() }.held().unwrap_err().contains("not how the terms say"));
-    assert!(First { state: state([1, 0]), ..f }.held().unwrap_err().contains("begins with something"));
+    assert!(First { state: state([1, 0]), ..f.clone() }.held().unwrap_err().contains("begins with something"));
+    // In a committed account the key of that first state is the steward, and the address is another.
+    let c = First { terms: terms_of(Store::Committed, 0), ..f.clone() };
+    assert_eq!((c.held().unwrap().stewards, f.held().unwrap().stewards), (vec![rich().key], vec![]));
+    assert_ne!(c.terms.digest(), f.terms.digest());
+    assert!(First { terms: Terms { store: Store::Committed, ..f.terms.clone() }, ..f }.held().unwrap_err().contains("not how the terms say"));
+    // Without a key there would be nobody to sign for its root.
+    let keyless = Identity { ports: vec![(ASSET, Bits::default())], exit: 0, permitted: vec![] };
+    let of = |store| Terms::new(keyless.clone(), vec![NATIVE], store, 0, [3; 50], [0; 50], 0).unwrap().beginning(chain(), &state([0; 2]));
+    assert!(of(Store::Opened).is_ok());
+    assert!(of(Store::Committed).err().unwrap().contains("only its stewards open"));
+}
+
+/// `x` is its bytes: none of their beginnings is one, and neither are they with one more.
+#[track_caller]
+fn same_bytes<T: PartialEq + std::fmt::Debug>(x: &T, to: impl Fn(&T) -> Vec<u8>, of: impl Fn(&[u8]) -> Option<T>) {
+    let b = to(x);
+    assert_eq!(of(&b).as_ref(), Some(x));
+    assert!((0..b.len()).all(|n| of(&b[..n]).is_none()), "a prefix");
+    assert_eq!(of(&[&b[..], &[0]].concat()), None);
 }
 
 fn rich() -> Wallet {
@@ -34,7 +60,7 @@ fn rich() -> Wallet {
 
 fn held(w: &Wallet, by: Impl) -> (Held, Vec<Cell>) {
     let state = w.laid(&by).unwrap();
-    (Held { root: root(&Production, &by.com, &state).unwrap(), by, bounty: 0 }, state)
+    (Held { root: root(&Production, &by.com, &state).unwrap(), by, bounty: 0, inbox: vec![0; 2], stewards: vec![] }, state)
 }
 
 fn all() -> [Impl; 3] {
@@ -45,7 +71,7 @@ const CTX: Cell = Cell([9, 9, 9, 9]);
 
 /// The account after `m`, if the verifier in force takes it in the context [`CTX`].
 fn taken_(now: &Held, t: &Terms, state: &[Cell], m: &Move) -> Result<After, String> {
-    let a = now.after(t, state, m)?;
+    let a = now.after(t, Some(state), m)?;
     now.takes(m, a.held.root, CTX).map(|()| a)
 }
 
@@ -56,20 +82,24 @@ fn why(r: Result<After, String>) -> String {
 #[test]
 fn a_verifier_is_its_bytes() {
     for i in all().into_iter().chain(backdoors().into_iter().map(|b| b.by)) {
-        let b = impl_bytes(&i);
-        assert_eq!(impl_of(&b), Some(i.clone()));
+        same_bytes(&i, impl_bytes, impl_of);
         assert!(writable(&i));
-        for n in 0..b.len() {
-            assert_eq!(impl_of(&b[..n]), None, "a prefix is no verifier");
-        }
-        assert_eq!(impl_of(&[&b[..], &[0]].concat()), None);
     }
     for m in [to_tree(), to_chain(), stay()] {
-        assert_eq!(mig_of(&mig_bytes(&m)), Some(m));
+        same_bytes(&m, mig_bytes, mig_of);
     }
-    let (t, mut w) = (terms(4), vec![]);
-    t.write(&mut w);
-    assert_eq!(Terms::read(&mut &w[..]), Some(t));
+    for t in [chain_to_tree(), tree_to_chain()] {
+        same_bytes(&t, translation_bytes, translation_of);
+    }
+    let whole = |mut b: &[u8]| Terms::read(&mut b).filter(|_| b.is_empty());
+    let bytes = |t: &Terms| {
+        let mut w = vec![];
+        t.write(&mut w);
+        w
+    };
+    for store in [Store::Opened, Store::Committed] {
+        same_bytes(&terms_of(store, 4), bytes, whole);
+    }
     // Nesting is bounded, so that nobody makes a reader run out of stack.
     let deep = [vec![2; 100_000], vec![0; 10]].concat();
     assert_eq!(read_code(&mut &deep[..], DEEPEST), None);
@@ -91,8 +121,8 @@ fn the_verifier_changes_and_the_account_does_not() {
         }
         let before = readings(&t, &now.by, &state).unwrap();
         let m = w.replace(&now.by, next).unwrap();
-        let a = now.after(&t, &state, &m).unwrap();
-        assert_eq!((a.gains, a.needs), (vec![(NATIVE, 0)], vec![(2, w.key)]), "nothing moves, and the holder signs");
+        let a = now.after(&t, Some(&state), &m).unwrap();
+        assert_eq!((a.gains, a.needs), (vec![], vec![(2, w.key)]), "nothing moves, and the holder signs");
         (now, state) = (a.held, w.laid(next).unwrap());
         assert_eq!(readings(&t, &now.by, &state).unwrap(), before);
         assert_eq!(now.by, *next);
@@ -112,15 +142,21 @@ fn a_step_outside_the_floor_has_no_proof() {
         assert!(why(taken_(&now, &t, &state, &thief)).contains("does not take"));
         let (_, one) = rich().step(&by, [0; 2], [1, 0], None, Some((&owner(), CTX))).unwrap();
         let (_, five) = rich().step(&by, [0; 2], [5, 0], None, None).unwrap();
-        let (Move::Step { proof, .. }, Move::Step { inn, out, state: s5, proof: p5, .. }) = (one, five) else { unreachable!() };
-        let mut p5 = p5;
-        p5[0][6..].copy_from_slice(&proof[0][6..]);
-        assert!(why(taken_(&now, &t, &state, &Move::Step { inn, out, state: s5, proof: p5})).contains("does not take"));
+        let (Move::Step { proof: p1, .. }, mut five) = (one, five) else { unreachable!() };
+        if let Move::Step { proof, .. } = &mut five {
+            proof[0][6..].copy_from_slice(&p1[0][6..]);
+        }
+        assert!(why(taken_(&now, &t, &state, &five)).contains("does not take"));
         // A root that nobody can open, and a state that is not the one before.
-        let (_, m) = rich().step(&by, [5, 0], [0; 2], None, None).unwrap();
-        assert!(why(now.after(&t, &[Cell::ONE; 3], &m)).contains("not the state"));
-        let Move::Step { inn, out, proof, .. } = m else { unreachable!() };
-        assert!(why(taken_(&now, &t, &state, &Move::Step { inn, out, proof, state: vec![Cell::ONE; 3]})).contains("does not take"));
+        let (_, mut m) = rich().step(&by, [5, 0], [0; 2], None, None).unwrap();
+        assert!(why(now.after(&t, Some(&[Cell::ONE; 3]), &m)).contains("not the state"));
+        assert!(why(now.after(&t, None, &m)).contains("without the state"));
+        let Move::Step { to, .. } = &mut m else { unreachable!() };
+        *to = Lands::Root(Cell::ONE);
+        assert!(why(taken_(&now, &t, &state, &m)).contains("a root without its state"));
+        let Move::Step { to, .. } = &mut m else { unreachable!() };
+        *to = Lands::State(vec![Cell::ONE; 3]);
+        assert!(why(taken_(&now, &t, &state, &m)).contains("does not take"));
     }
 }
 
@@ -130,8 +166,9 @@ fn the_two_rounds_do_not_mix_the_assets() {
     let (t, by) = (terms(0), fold());
     let (now, state) = held(&rich(), by.clone());
     let to = Wallet { balances: [rich().balances[0] + 1, rich().balances[1] - 1], ..rich() };
-    let state_ = to.laid(&by).unwrap();
-    let m = Move::Step { inn: vec![Cell::ZERO; 3], out: vec![Cell::ZERO; 3], state: state_, proof: vec![rich().message(&to, [Cell::ZERO; 2]), vec![], vec![]]};
+    let (_, mut m) = rich().step(&by, [0; 2], [0; 2], None, None).unwrap();
+    let Move::Step { to: lands, proof, .. } = &mut m else { unreachable!() };
+    (*lands, proof[0]) = (Lands::State(to.laid(&by).unwrap()), rich().message(&to, [Cell::ZERO; 2]));
     assert!(why(taken_(&now, &t, &state, &m)).contains("does not take"));
 }
 
@@ -140,17 +177,32 @@ fn a_replacement_that_changes_the_money_has_no_proof() {
     let t = terms(0);
     let (now, state) = held(&rich(), chain());
     let more = Wallet { balances: [1_001, 20], ..rich() };
-    let Some(Move::Replace { next, by, proof, .. }) = rich().replace(&now.by, &tree()) else { unreachable!() };
-    let m = Move::Replace { next, by, state: more.laid(&tree()).unwrap(), proof, admits: vec![], carries: vec![], holders: vec![] };
-    assert!(why(now.after(&t, &state, &m)).contains("change of layout"));
+    let mut m = rich().replace(&now.by, &tree()).unwrap();
+    let Move::Replace { to, .. } = &mut m else { unreachable!() };
+    *to = Lands::State(more.laid(&tree()).unwrap());
+    assert!(why(now.after(&t, Some(&state), &m)).contains("change of layout"));
 }
 
-fn leg(t: &Terms, before: &Held, state: &[Cell], action: Move, tx: u8) -> (AgileLeg, LegStatement) {
+fn leg(t: &Terms, before: &Held, state: Option<&[Cell]>, action: Move, tx: u8) -> (AgileLeg, LegStatement) {
     let a = before.after(t, state, &action).unwrap();
     let deltas = a.gains.iter().map(|(asset, d)| Delta { asset: *asset, delta: *d as i64 }).collect();
     let st = LegStatement { tx: [tx; 50], key: solana_key(&[3; 32]), nonce: 4, slot: 8, before: before.commitment(), after: a.held.commitment(), deltas };
-    (AgileLeg { terms: t.clone(), before: before.clone(), state: state.to_vec(), action }, st)
+    (AgileLeg { terms: t.clone(), before: before.clone(), state: state.map(<[_]>::to_vec), action }, st)
 }
+
+/// Whether the ledger takes the leg, with no certificates at hand.
+fn check(l: &AgileLeg, st: &LegStatement) -> Result<(), String> {
+    l.check(None, &|d| *d, st, &st.digest())
+}
+
+/// The leg signed by these, each at the place it has.
+fn signed(l: &AgileLeg, st: &LegStatement, by: &[(u16, &SigningKey)]) -> AgileLeg {
+    let sigs = by.iter().map(|(at, k)| (*at, k.sign(&st.digest()).to_bytes())).collect();
+    AgileLeg { action: l.action.clone().signed(sigs), ..l.clone() }
+}
+
+/// What a leg lacks when everything but its certificates is in order.
+const UNCERTIFIED: &str = "no statements about verifiers";
 
 /// A verifier's signature is over the context, and the context is the ledger's leg with its transaction.
 #[test]
@@ -158,13 +210,12 @@ fn a_payment_goes_to_whom_its_holder_named() {
     let t = terms(0);
     for by in all() {
         let (now, state) = held(&rich(), by.clone());
-        let check = |l: &AgileLeg, st: &LegStatement| l.check(None, &|d| *d, st, &st.digest());
         let step = |h| rich().step(&by, [0; 2], [30, 0], None, h).unwrap().1;
-        let (l, st) = leg(&t, &now, &state, step(None), 1);
+        let (l, st) = leg(&t, &now, Some(&state), step(None), 1);
         assert!(check(&l, &st).unwrap_err().contains("does not take"));
         let l = AgileLeg { action: step(Some((&owner(), context(&st.digest())))), ..l };
         check(&l, &st).unwrap();
-        assert_eq!(AgileLeg::from_bytes(&l.to_bytes()), Some(l.clone()));
+        same_bytes(&l, AgileLeg::to_bytes, AgileLeg::from_bytes);
         // The same step and signature in a transaction that pays somebody else, and once more when the state is back.
         for other in [LegStatement { tx: [2; 50], ..st.clone() }, LegStatement { nonce: 5, ..st.clone() }] {
             assert!(check(&l, &other).unwrap_err().contains("does not take"));
@@ -173,35 +224,438 @@ fn a_payment_goes_to_whom_its_holder_named() {
         lie.deltas[0].delta += 1;
         assert!(check(&l, &lie).unwrap_err().contains("does not move"));
         // What comes in needs nobody.
-        let (l, st) = leg(&t, &now, &state, rich().step(&by, [9, 0], [0; 2], None, None).unwrap().1, 1);
+        let (l, st) = leg(&t, &now, Some(&state), rich().step(&by, [9, 0], [0; 2], None, None).unwrap().1, 1);
         check(&l, &st).unwrap();
         // A replacement has its holder's signature, and then lacks only its certificates.
-        let (mut l, st) = leg(&t, &now, &state, rich().replace(&by, &fold()).unwrap(), 1);
-        assert_eq!(AgileLeg::from_bytes(&l.to_bytes()), Some(l.clone()));
+        let (l, st) = leg(&t, &now, Some(&state), rich().replace(&by, &fold()).unwrap(), 1);
         assert!(check(&l, &st).unwrap_err().contains("holder of the key at port 2"));
-        if let Move::Replace { holders, .. } = &mut l.action {
-            *holders = vec![(2, owner().sign(&st.digest()).to_bytes())];
-        }
-        assert_eq!(check(&l, &st).unwrap_err(), "no statements about verifiers");
+        assert!(check(&signed(&l, &st, &[(2, &SigningKey::from_bytes(&[8; 32]))]), &st).unwrap_err().contains("holder of the key at port 2"));
+        let l = signed(&l, &st, &[(2, &owner())]);
+        same_bytes(&l, AgileLeg::to_bytes, AgileLeg::from_bytes);
+        assert_eq!(check(&l, &st).unwrap_err(), UNCERTIFIED);
     }
 }
 
+/* ------------------------------------------ who puts a verifier in force, and for what ------------------------------------------ */
+
+const REWARD: u64 = 100;
+
+/// The rich wallet under `by`, in an account that pays for fewer steps and has a bounty.
+fn rewarded(by: Impl) -> (Terms, Held, Vec<Cell>) {
+    let (h, state) = held(&rich(), by);
+    (terms(REWARD), Held { bounty: 1_000_000, ..h }, state)
+}
+
+/// The tree's verifier, which also asks for the factors of a product of two primes.
+fn asks_for_factors() -> ([u64; 2], Impl) {
+    let [p, q] = [18_446_744_073_709_551_557_u64, 18_446_744_073_709_551_533];
+    ([p, q], locked(&Num::from(p).checked_mul(&Num::from(q)).unwrap().cell().unwrap()))
+}
+
+/// Whatever the reward, the bounty and the steps: the certificates of a replacement do not say that anybody can take a step of the new verifier.
 #[test]
-fn fewer_steps_are_paid_for_and_need_no_holder() {
+fn a_replacement_that_nobody_signs_is_refused() {
+    let (_, lock) = asks_for_factors();
+    for (from, to) in [(chain(), tree()), (fold(), tree()), (fold(), lock.clone()), (tree(), chain())] {
+        let (t, now, state) = rewarded(from.clone());
+        let (l, st) = leg(&t, &now, Some(&state), rich().replace(&from, &to).unwrap(), 1);
+        assert!(check(&l, &st).unwrap_err().contains("holder of the key at port 2"));
+        // With the holder it is taken as far as the certificates, and pays nothing.
+        assert_eq!(check(&signed(&l, &st, &[(2, &owner())]), &st).unwrap_err(), UNCERTIFIED);
+        let a = now.after(&t, Some(&state), &l.action).unwrap();
+        assert_eq!((a.gains, a.held.bounty), (vec![], now.bounty));
+        // A leg that takes the prize for it is not what the account does.
+        let prize = LegStatement { deltas: vec![Delta { asset: NATIVE, delta: -1 }], ..st };
+        assert!(check(&l, &prize).unwrap_err().contains("does not move"));
+    }
+    // An account with no key has nobody to sign.
+    let keyless = Identity { ports: vec![(ASSET, Bits::default()), (ASSET, Bits::default())], exit: 0, permitted: vec![] };
+    let state = rich().laid(&chain()).unwrap();
+    let t = Terms { identity: keyless, ..terms(REWARD) };
+    assert!(why(held(&rich(), chain()).0.after(&t, Some(&state), &rich().replace(&chain(), &tree()).unwrap())).contains("nobody to sign"));
+}
+
+/// It takes fewer steps than the two rounds, the chain with some useless work takes more than it, and Lean admits it.
+#[test]
+fn a_verifier_that_asks_for_what_its_author_knows_is_no_improvement() {
+    let ([p, q], lock) = asks_for_factors();
+    assert!(steps(&lock.code) < steps(&fold().code));
+    let as_ = |next: &Impl, by| Move::Improve { next: Box::new(next.clone()), by: Box::new(by), admits: vec![], same: vec![] };
+    let (t, now, state) = rewarded(fold());
+    assert!(why(now.after(&t, Some(&state), &as_(&lock, chain_to_tree()))).contains("of one message"));
+
+    // From a verifier of one message the ledger comes to the statement, and the probe shows why it does not hold of these programs.
+    let Code::Assert(f) = chain().code else { unreachable!() };
+    let idle = (0..8).fold(f, |f, _| Fm::And(Box::new(f), Box::new(Fm::Eq(Tm::Lit(Bits::default()), Tm::Lit(Bits::default())))));
+    let slow = Impl { code: Code::Assert(idle), ..chain() };
+    let bad = |by: &Translation| improvement(&t, &slow, &lock, by).into_iter().filter(|o| o.holds == Some(false)).map(|o| o.name).collect::<Vec<_>>();
+    assert_eq!(bad(&chain_to_tree()), [FOLLOWS]);
+    assert_eq!(improvement(&t, &slow, &tree(), &chain_to_tree()).iter().filter(|o| o.holds == Some(false)).count(), 0);
+    let (_, now, state) = rewarded(slow.clone());
+    let (l, st) = leg(&t, &now, Some(&state), as_(&lock, chain_to_tree()), 1);
+    assert_eq!(check(&l, &st).unwrap_err(), UNCERTIFIED);
+    // Programs with the factors in them do make its proofs, and then everybody has the factors.
+    let mut told = chain_to_tree();
+    told.there.wit.extend([p, q].map(|n| Tm::Lit(Bits::of(&Cell::from(n - 2)))));
+    assert_eq!(bad(&told), Vec::<&str>::new());
+}
+
+/// What the improver earns is the steps saved; and the ledger finds the state itself.
+#[test]
+fn an_improvement_is_paid_for_and_needs_no_holder() {
     let s = all().map(|i| steps(&i.code));
     println!("steps: chain {}, tree {}, two rounds {}", s[0], s[1], s[2]);
     assert!(s[1] < s[0] && s[1] < s[2]);
-    let t = terms(100);
-    let (mut now, state) = held(&rich(), chain());
-    now = now.after(&t, &state, &Move::Fund { bounty: 1_000_000 }).unwrap().held;
-    let a = now.after(&t, &state, &rich().replace(&chain(), &tree()).unwrap()).unwrap();
-    let prize = 100 * (s[0] - s[1]) as u64;
+    let (t, now, state) = rewarded(chain());
+    let m = improve(&chain(), &tree()).unwrap();
+    let a = now.after(&t, Some(&state), &m).unwrap();
+    let prize = REWARD * (s[0] - s[1]) as u64;
     assert_eq!((a.gains, a.needs, a.held.bounty), (vec![(NATIVE, -(prize as i128))], vec![], 1_000_000 - prize));
-    // One that costs more is for the holder to want, and earns nothing.
-    let a = now.after(&t, &state, &rich().replace(&chain(), &fold()).unwrap()).unwrap();
-    assert_eq!((a.gains, a.needs), (vec![(NATIVE, 0)], vec![(2, rich().key)]));
-    // Without a reward in the terms the holder signs every one.
-    assert_eq!(now.after(&terms(0), &state, &rich().replace(&chain(), &tree()).unwrap()).unwrap().needs.len(), 1);
+    assert_eq!((a.state, a.held.root), (rich().laid(&tree()), held(&rich(), tree()).0.root));
+    let (l, st) = leg(&t, &now, Some(&state), m.clone(), 1);
+    same_bytes(&l, AgileLeg::to_bytes, AgileLeg::from_bytes);
+    assert_eq!(check(&l, &st).unwrap_err(), UNCERTIFIED);
+    // A bounty that does not reach pays what it has.
+    let poor = Held { bounty: 7, ..now.clone() }.after(&t, Some(&state), &m).unwrap();
+    assert_eq!((poor.gains, poor.held.bounty), (vec![(NATIVE, -7)], 0));
+
+    // Without a reward there is none; nor for a verifier of as many steps, or for one that has its work elsewhere.
+    assert!(why(now.after(&terms(0), Some(&state), &m)).contains("no reward"));
+    let to = |next: Impl| Move::Improve { next: Box::new(next), by: Box::new(chain_to_tree()), admits: vec![], same: vec![] };
+    assert!(why(now.after(&t, Some(&state), &to(chain()))).contains("fewer steps"));
+    let hidden = (0..20).fold(Fm::Tt, |f, _| Fm::And(Box::new(f), Box::new(Fm::Tt)));
+    assert!(why(now.after(&t, Some(&state), &to(Impl { inv: hidden, ..tree() }))).contains("fewer steps"));
+    // Nor of the two rounds, though the tree takes fewer steps.
+    let (t, two, s2) = rewarded(fold());
+    assert!(why(two.after(&t, Some(&s2), &to(tree()))).contains("of one message"));
+}
+
+/// Another program than the certified one is another statement, and a state that is not the account's is none.
+#[test]
+fn an_improvement_is_from_the_state_there_is() {
+    let (t, now, state) = rewarded(chain());
+    let m = improve(&chain(), &tree()).unwrap();
+    for shown in [None, Some(vec![Cell::ONE; 3]), Wallet { balances: [1_001, 20], ..rich() }.laid(&chain()), rich().laid(&tree())] {
+        assert!(why(now.after(&t, shown.as_deref(), &m)).contains("the state that the root opens to"));
+    }
+    // The balances the other way round. The ledger computes another root than the certified programs have, and there is no certificate of these.
+    let Move::Improve { next, mut by, .. } = m else { unreachable!() };
+    by.there.to.swap(1, 2);
+    let bad = improvement(&t, &chain(), &tree(), &by).into_iter().filter(|o| o.holds == Some(false)).map(|o| o.name).collect::<Vec<_>>();
+    assert_eq!(bad, [FOLLOWS]);
+    let m = Move::Improve { next, by, admits: vec![], same: vec![] };
+    assert_ne!(now.after(&t, Some(&state), &m).unwrap().held.root, held(&rich(), tree()).0.root);
+}
+
+/// The statement is about numbers. These verifiers do what the tree's does, in Lean, and here take nothing or not everything.
+#[test]
+fn a_verifier_that_the_machine_has_no_room_for_is_not_put_in_force() {
+    let big = || Box::new(Tm::Lit(Bits([vec![false; 1023], vec![true]].concat())));
+    let word = || Box::new(Tm::Rd(Box::new(Tm::Lit(Bits::of(&Cell::from(5)))), Box::new(Tm::Lit(Bits::default()))));
+    let square = |t: Box<Tm>| Box::new(Tm::Mul(t.clone(), t));
+    let Code::Assert(f) = tree().code else { unreachable!() };
+    for t in [square(big()), square(square(square(word())))] {
+        let next = Impl { code: Code::Assert(Fm::And(Box::new(f.clone()), Box::new(Fm::Eq((*t).clone(), *t)))), ..tree() };
+        // Under a verifier with as much idle work, so that the steps are not what refuses it.
+        let idle = (0..40).fold(f.clone(), |f, _| Fm::And(Box::new(f), Box::new(Fm::Eq(Tm::Lit(Bits::default()), Tm::Lit(Bits::default())))));
+        let slow = Impl { code: Code::Assert(idle), ..tree() };
+        let (t, now, state) = rewarded(slow.clone());
+        let m = Move::Improve { next: Box::new(next.clone()), by: Box::new(chain_to_tree()), admits: vec![], same: vec![] };
+        assert!(why(now.after(&t, Some(&state), &m)).contains("no room"));
+        assert!(why(now.after(&t, Some(&state), &rich().replace(&slow, &next).unwrap())).contains("no room"));
+        let empty = Wallet { balances: [0; 2], ..rich() }.laid(&next).unwrap();
+        assert!(terms(0).beginning(next.clone(), &empty).err().unwrap().contains("no room"));
+        assert!(obligations(&t, &next).iter().any(|o| o.name == ROOM && o.holds == Some(false)));
+    }
+    // A translator whose message is no word for some states.
+    let (t, now, state) = rewarded(chain());
+    let Move::Improve { next, mut by, .. } = improve(&chain(), &tree()).unwrap() else { unreachable!() };
+    by.there.wit.push(Tm::Add(word(), word()));
+    assert!(why(now.after(&t, Some(&state), &Move::Improve { next, by, admits: vec![], same: vec![] })).contains("no room"));
+}
+
+/// Whoever had a proof for the verifier in force has one for the next, by the programs in the move and the same holder's signature.
+#[test]
+fn the_programs_of_an_improvement_make_its_proofs() {
+    let t = terms(REWARD);
+    let k = owner();
+    let sign = |_: usize, d: &Cell| Some(sign_words(&k, d));
+    for (was, is) in [(chain(), tree()), (tree(), chain())] {
+        let Some(Move::Improve { by, .. }) = improve(&was, &is) else { unreachable!() };
+        let (now, state) = held(&rich(), was.clone());
+        let (then, _) = held(&rich(), is.clone());
+        let made = |way: &Way, m: &Move, sign: &dyn Fn(usize, &Cell) -> Option<[Cell; 2]>| {
+            let (s, m) = translated(&t, way, [&was, &is], &state, m, CTX, sign)?;
+            taken_(&then, &t, &s, &m).map(|a| (a, m))
+        };
+        let new = Cell::from_be_bytes(&SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes());
+        for (inn, out, key, holder) in [([7, 1], [0, 0], None, None), ([0, 0], [30, 20], None, Some((&k, CTX))), ([4, 0], [0, 1], Some(new), Some((&k, CTX)))] {
+            let (after, m) = rich().step(&was, inn, out, key, holder).unwrap();
+            let old = taken_(&now, &t, &state, &m).unwrap();
+            let (a, m) = made(&by.there, &m, &sign).unwrap();
+            assert_eq!((a.state, &a.gains), (after.laid(&is), &old.gains));
+            // It is the step that the wallet makes for the verifier by itself.
+            let own = rich().step(&is, inn, out, key, Some((&k, CTX))).unwrap().1;
+            assert_eq!(m, own);
+        }
+        // The programs do not sign: with the signature of the step before, or none, a payment has no proof.
+        let (_, m) = rich().step(&was, [0, 0], [30, 10], None, Some((&k, CTX))).unwrap();
+        let Move::Step { proof, .. } = &m else { unreachable!() };
+        let stale = [proof[0][6], proof[0][7]];
+        let (none, old) = (|_: usize, _: &Cell| None, |_: usize, _: &Cell| Some(stale));
+        let without: [&dyn Fn(usize, &Cell) -> Option<[Cell; 2]>; 2] = [&none, &old];
+        for sign in without {
+            assert!(made(&by.there, &m, sign).err().unwrap().contains("does not take"));
+        }
+        // One word elsewhere, in any of the three, and some step has none.
+        for (l, i) in (0..3).flat_map(|l| (0..3).map(move |i| (l, i))) {
+            let mut way = by.there.clone();
+            [&mut way.to, &mut way.nxt, &mut way.wit][l][i] = Tm::Lit(Bits::default());
+            assert!(made(&way, &m, &sign).is_err(), "program {l}, word {i}");
+        }
+        let other = Translation { there: by.back.clone(), back: by.there.clone() };
+        let bad = improvement(&t, &was, &is, &other).into_iter().filter(|o| o.holds == Some(false)).map(|o| o.name).collect::<Vec<_>>();
+        assert!(bad.contains(&FOLLOWS) && bad.contains(&FOLLOWS_BACK), "{bad:?}");
+    }
+    let rounds = improvement(&t, &chain(), &fold(), &chain_to_tree());
+    assert_eq!(rounds.into_iter().filter(|o| o.holds == Some(false)).map(|o| o.name).collect::<Vec<_>>(), [FEWER, ONE_MESSAGE]);
+}
+
+/* ------------------------------------------ an account whose state is not public ------------------------------------------ */
+
+/// A step of the wallet `w` as a committed account has it, whose stewards after it are `stewards`.
+fn private(w: &Wallet, t: &Terms, by: &Impl, inn: [u64; 2], out: [u64; 2], key: Option<Cell>, stewards: &[Cell], ctx: Option<Cell>) -> (Wallet, Move) {
+    let k = owner();
+    let (next, m) = w.step(by, inn, out, key, ctx.map(|c| (&k, c))).unwrap();
+    (next, m.stored(t, by, stewards).unwrap())
+}
+
+#[test]
+fn the_root_of_a_committed_account_moves_with_its_stewards() {
+    let t = terms_of(Store::Committed, REWARD);
+    let (us, them) = (rich().key, SigningKey::from_bytes(&[9; 32]));
+    let (now, state) = held(&rich(), chain());
+    let now = Held { stewards: vec![us], bounty: 1_000_000, ..now };
+    // A payment, which its verifier and its steward each ask a signature for.
+    let pay = |ctx| private(&rich(), &t, &chain(), [0; 2], [30, 0], None, &[us], ctx).1;
+    let (l, st) = leg(&t, &now, None, pay(None), 1);
+    let l = AgileLeg { action: pay(Some(context(&st.digest()))), ..l };
+    assert!(check(&l, &st).unwrap_err().contains("the signature of steward 0"));
+    let l = signed(&l, &st, &[(0, &owner())]);
+    check(&l, &st).unwrap();
+    same_bytes(&l, AgileLeg::to_bytes, AgileLeg::from_bytes);
+    // No leg that has the state is taken.
+    assert!(check(&AgileLeg { state: Some(state.clone()), ..l.clone() }, &st).unwrap_err().contains("only its root public"));
+    let open = rich().step(&chain(), [5, 0], [0; 2], None, None).unwrap().1;
+    assert!(why(now.after(&t, None, &open)).contains("only its root public"));
+
+    // A stranger's proof that he pays in is good for the verifier. It would leave a root that only he can open.
+    let (l, st) = leg(&t, &now, None, private(&rich(), &t, &chain(), [5, 0], [0; 2], None, &[us], None).1, 1);
+    now.takes(&l.action, now.after(&t, None, &l.action).unwrap().held.root, CTX).unwrap();
+    assert!(check(&signed(&l, &st, &[(0, &them)]), &st).unwrap_err().contains("steward 0"));
+
+    // A second steward comes in with both signatures, and nobody goes without his own.
+    let new = Cell::from_be_bytes(&them.verifying_key().to_bytes());
+    let turn = |from: &Held, to: &[Cell]| leg(&t, from, None, private(&rich(), &t, &chain(), [0; 2], [0; 2], None, to, None).1, 1);
+    let (l, st) = turn(&now, &[us, new]);
+    for by in [&[(0, &owner())][..], &[(1, &them)], &[(0, &them), (1, &owner())]] {
+        assert!(check(&signed(&l, &st, by), &st).unwrap_err().contains("the signature of steward"));
+    }
+    check(&signed(&l, &st, &[(0, &owner()), (1, &them)]), &st).unwrap();
+    let two = now.after(&t, None, &l.action).unwrap().held;
+    for (left, one) in [(new, (0, &owner())), (us, (1, &them)), (us, (0, &them))] {
+        let (l, st) = turn(&two, &[left]);
+        assert!(check(&signed(&l, &st, &[one]), &st).unwrap_err().contains("the signature of steward"));
+        check(&signed(&l, &st, &[(0, &owner()), (1, &them)]), &st).unwrap();
+    }
+    assert!(why(now.after(&t, None, &turn_to(&t, &[]))).contains("only its stewards open"));
+    assert!(why(now.after(&t, None, &turn_to(&t, &[us, us]))).contains("only its stewards open"));
+
+    // A replacement is the stewards' to sign too, and an improvement shows the state.
+    let m = rich().replace(&chain(), &tree()).unwrap().stored(&t, &tree(), &[]).unwrap();
+    let (l, st) = leg(&t, &two, None, m, 1);
+    assert!(check(&signed(&l, &st, &[(0, &owner())]), &st).unwrap_err().contains("steward 1"));
+    assert_eq!(check(&signed(&l, &st, &[(0, &owner()), (1, &them)]), &st).unwrap_err(), UNCERTIFIED);
+    let m = improve(&chain(), &tree()).unwrap();
+    assert!(why(two.after(&t, None, &m)).contains("without the state"));
+    let a = two.after(&t, Some(&state), &m).unwrap();
+    assert_eq!((a.state, a.held.root, a.held.stewards), (None, held(&rich(), tree()).0.root, two.stewards));
+}
+
+fn turn_to(t: &Terms, stewards: &[Cell]) -> Move {
+    private(&rich(), t, &chain(), [0; 2], [0; 2], None, stewards, None).1
+}
+
+/// A deposit by anybody waits outside the root, and one step takes it, once.
+#[test]
+fn what_is_paid_in_waits_for_a_step() {
+    for store in [Store::Opened, Store::Committed] {
+        let t = terms_of(store, 0);
+        let (now, state) = held(&rich(), chain());
+        let us = if store == Store::Committed { vec![rich().key] } else { vec![] };
+        let (now, state) = (Held { stewards: us.clone(), ..now }, (store == Store::Opened).then_some(state));
+        let (l, st) = leg(&t, &now, state.as_deref(), Move::Deposit { amounts: vec![40, 3] }, 1);
+        check(&l, &st).unwrap();
+        same_bytes(&l, AgileLeg::to_bytes, AgileLeg::from_bytes);
+        let after = now.after(&t, state.as_deref(), &l.action).unwrap();
+        assert_eq!((after.held.root, &after.held.inbox, &after.gains), (now.root, &vec![40, 3], &vec![(NATIVE, 40), (9, 3)]));
+        let now = after.held;
+        // 45 come in, of which 40 waited.
+        let sweep = |w: &Wallet, inn, swept: [u64; 2]| private(w, &t, &chain(), inn, [0; 2], None, &us, None).1.sweeping(swept.to_vec());
+        let (l, st) = leg(&t, &now, state.as_deref(), sweep(&rich(), [45, 0], [40, 0]), 1);
+        assert_eq!(st.deltas.iter().map(|d| (d.asset, d.delta)).collect::<Vec<_>>(), [(NATIVE, 5), (9, 0)]);
+        if store == Store::Committed {
+            assert!(check(&l, &st).unwrap_err().contains("steward 0"));
+        }
+        check(&signed(&l, &st, &[(0, &owner())]), &st).unwrap();
+        let swept = now.after(&t, state.as_deref(), &l.action).unwrap();
+        assert_eq!(swept.held.inbox, [0, 3]);
+        // The leg does not move it again, and it is not there again.
+        let twice = LegStatement { deltas: vec![Delta { asset: NATIVE, delta: 45 }], ..st };
+        assert!(check(&l, &twice).unwrap_err().contains("does not move"));
+        let rich_ = Wallet { balances: [1_045, 20], ..rich() };
+        assert!(why(swept.held.after(&t, swept.state.as_deref(), &sweep(&rich_, [40, 0], [40, 0]))).contains("more than waits"));
+        assert!(why(now.after(&t, state.as_deref(), &sweep(&rich(), [39, 0], [40, 0]))).contains("more than comes in"));
+        assert!(why(now.after(&t, state.as_deref(), &Move::Deposit { amounts: vec![1] })).contains("not an amount for each"));
+        assert!(why(now.after(&t, state.as_deref(), &Move::Deposit { amounts: vec![u64::MAX, 0] })).contains("more of an asset"));
+    }
+}
+
+/// **What a reader checks**: along a history, what the ledger moved is what the port reads, what waits and the bounty.
+#[test]
+fn the_ledger_has_what_the_account_says() {
+    for store in [Store::Opened, Store::Committed] {
+        let t = terms_of(store, REWARD);
+        let mut w = Wallet { balances: [0; 2], ..rich() };
+        let (terms, mut now) = Terms { first: [0; 50], ..t.clone() }.beginning(chain(), &w.laid(&chain()).unwrap()).unwrap();
+        assert_eq!(terms, t);
+        let mut ledger = BTreeMap::from([(NATIVE, 0_i128), (9, 0)]);
+        let mut seed = 0x9e37_79b9_u64;
+        let mut draw = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut seen = [0; 6];
+        for _ in 0..300 {
+            let laid = w.laid(&now.by).unwrap();
+            let kind = draw(6) as usize;
+            let mut next = w;
+            let m = match kind {
+                0 => Move::Fund { bounty: draw(5_000) },
+                1 => Move::Deposit { amounts: vec![draw(100), draw(9)] },
+                // In, with some of what waits.
+                2 => {
+                    let swept = [draw(now.inbox[0] + 1), draw(now.inbox[1] + 1)];
+                    let (n, m) = w.step(&now.by, [swept[0] + draw(50), swept[1]], [0; 2], None, None).unwrap();
+                    next = n;
+                    m.sweeping(swept.to_vec())
+                }
+                // Out, with all that waits.
+                3 => {
+                    let [a, b] = [now.inbox[0], now.inbox[1]];
+                    let out = [draw(w.balances[0] + a + 1), draw(w.balances[1] + b + 1)];
+                    let (n, m) = w.step(&now.by, [a, b], out, None, Some((&owner(), CTX))).unwrap();
+                    next = n;
+                    m.sweeping(vec![a, b])
+                }
+                4 => w.replace(&now.by, &all()[draw(3) as usize]).unwrap(),
+                _ => match improve(&now.by, &tree()) {
+                    Some(m) => m,
+                    None => continue,
+                },
+            };
+            let layout = if let Move::Replace { next, .. } = &m { (**next).clone() } else { now.by.clone() };
+            let m = m.stored(&t, &layout, &now.stewards).unwrap();
+            let shown = (store == Store::Opened || kind == 5).then_some(&laid[..]);
+            let a = now.after(&t, shown, &m).unwrap();
+            now.takes(&m, a.held.root, CTX).unwrap();
+            for (asset, n) in &a.gains {
+                *ledger.get_mut(asset).unwrap() += n;
+            }
+            (now, w) = (a.held, next);
+            let state = w.laid(&now.by).unwrap();
+            assert_eq!(a.state, (store == Store::Opened).then(|| state.clone()));
+            assert_eq!(root(&Production, &now.by.com, &state).unwrap(), now.root);
+            assert_eq!(now.holds(&t, &state).unwrap(), ledger.iter().map(|(a, n)| (*a, *n as u128)).collect());
+            seen[kind] += 1;
+        }
+        assert!(seen.iter().all(|n| *n > 3), "{seen:?}");
+    }
+}
+
+/* ------------------------------------------ with the certificates ------------------------------------------ */
+
+/// What a receiver makes of its own verifiers and programs is word for word what Lean states of them.
+#[test]
+fn the_statements_are_lean_s() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts");
+    if !dir.join("zklean_agile_pareto_a_b.zlpub").exists() {
+        println!("no statements in {}: nothing is checked here", dir.display());
+        return;
+    }
+    let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let face = |of: &str| ZkLeanFace::parse(&text(&format!("zklean_agile{of}.zlface"))).unwrap();
+    let (a, m, p) = (face(""), face("_migrates"), face("_pareto"));
+    let of = Formers { names: AgileNames::parse(&text("zklean_agile.zlnames")).unwrap(), admits: a.head, migrates: m.head, pareto: p.head };
+    let lean = |face: &ZkLeanFace, name: &str| face.goal_pub(&crate::zklean::parse_zlpub(&text(&format!("zklean_agile_{name}.zlpub"))).unwrap()).unwrap();
+    let id = wallet();
+    for (name, i) in [("direct", chain()), ("tree", tree()), ("fold", fold())] {
+        assert_eq!(of.admits(&id, &i).unwrap(), lean(&a, name), "{name}");
+    }
+    for (name, by, x, y) in [("migrate_a_b", to_tree(), chain(), tree()), ("migrate_b_a", to_chain(), tree(), chain()), ("migrate_same", stay(), tree(), fold())] {
+        assert_eq!(of.migrates(&by, &x, &y).unwrap(), lean(&m, name), "{name}");
+    }
+    for (name, by, x, y) in [("pareto_a_b", chain_to_tree(), chain(), tree()), ("pareto_b_a", tree_to_chain(), tree(), chain())] {
+        assert_eq!(of.pareto(&id, &x, &y, &by).unwrap(), lean(&p, name), "{name}");
+        assert_ne!(of.pareto(&id, &x, &y, &by.turned()).unwrap(), lean(&p, name), "{name}");
+    }
+    // A number that no kernel term writes is refused, and does not end the receiver.
+    let far = Impl { com: Tm::Reg(5_000), ..tree() };
+    assert!(of.admits(&id, &far).is_err() && of.migrates(&stay(), &far, &tree()).is_err() && of.pareto(&id, &chain(), &far, &chain_to_tree()).is_err());
+}
+
+/// The statements and the certificates that `scripts/emit-all panzk/zklean-agile` and a prover left, if they are here.
+fn certified() -> Option<(Statements, Offers)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("artifacts");
+    if !dir.join("zklean_agile_pareto_a_b.zlwit").exists() {
+        println!("no statements in {}: nothing is checked here", dir.display());
+        return None;
+    }
+    let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| root.join("../../../target/solana-squared-certs"), Into::into);
+    Some((Statements::read(&dir).unwrap(), Offers::load(&dir, Some(&kept)).unwrap()))
+}
+
+/// Of the certificates that there are, an improvement takes the one of its own two verifiers and its own programs.
+#[test]
+#[ignore = "proves the certificates that nobody has kept, which takes more memory than most machines have"]
+fn an_improvement_is_certified() {
+    let Some((mut s, o)) = certified() else { return };
+    let (t, now, state) = rewarded(chain());
+    let t = Terms { statements: s.digest(), ..t };
+    let with = |by: Translation, next: &Impl, admits: &[u8], same: &[u8]| Move::Improve { next: Box::new(next.clone()), by: Box::new(by), admits: admits.to_vec(), same: same.to_vec() };
+    let mut try_ = |now: &Held, state: &[Cell], m: Move| {
+        let (l, st) = leg(&t, now, Some(state), m, 1);
+        l.check(Some(&mut s), &|d| *d, &st, &st.digest())
+    };
+    let (by, same) = o.same(&chain(), &tree()).unwrap();
+    let admits = &o.good("tree").unwrap().cert;
+    try_(&now, &state, with(by.clone(), &tree(), admits, same)).unwrap();
+    // The certificate of the change of layout, of the way back, and none.
+    for same in [&o.to_tree[..], &o.chain_as_tree, &[]] {
+        assert!(try_(&now, &state, with(by.clone(), &tree(), admits, same)).unwrap_err().contains("ParetoEquiv"));
+    }
+    assert!(try_(&now, &state, with(by.clone(), &tree(), &o.good("chain").unwrap().cert, same)).unwrap_err().contains("AdmitsVerifier"));
+    // The balances the other way round.
+    let mut turned = by.clone();
+    turned.there.to.swap(1, 2);
+    assert!(try_(&now, &state, with(turned, &tree(), admits, same)).unwrap_err().contains("ParetoEquiv"));
+    // A replacement with a holder's signature has the certificate of the change of layout.
+    let Some(Move::Replace { next, by, to, proof, .. }) = rich().replace(&chain(), &tree()) else { unreachable!() };
+    let m = Move::Replace { next, by, to, proof, admits: admits.clone(), carries: o.to_tree.clone(), holders: vec![] };
+    let (l, st) = leg(&t, &now, Some(&state), m, 1);
+    assert!(l.check(Some(&mut s), &|d| *d, &st, &st.digest()).unwrap_err().contains("holder of the key"));
+    signed(&l, &st, &[(2, &owner())]).check(Some(&mut s), &|d| *d, &st, &st.digest()).unwrap();
 }
 
 /// A run takes no more steps than the count says.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What can be seen of `AdmitsVerifier` without a proof: the verifier is run on steps that no account of the identity may make.
+//! What can be seen of `AdmitsVerifier` without a proof: the verifier is run on steps that no account of the identity may make. And of `ParetoEquiv`: the
+//! programs of an improvement are run on steps that the verifier in force takes.
 //!
 //! A step that it takes and the floor does not allow refutes the statement, and is shown. A verifier that takes none of the few tried here may still be
 //! bad: only a certificate says that it is not, and nothing here decides what one has not to show.
@@ -7,8 +8,8 @@
 use ed25519_dalek::SigningKey;
 
 use super::family::Wallet;
-use super::{ASSET, GUARD, Terms, dig, sign_words};
-use crate::agile_verifier::{Cell, Code, Fm, Impl, Machine, Production, Statement, Tapes, Tm, Verdict, fs_challenges, key, root};
+use super::{ASSET, GUARD, Held, Store, Terms, dig, sign_words, steps, steps_beside, translated};
+use crate::agile_verifier::{Cell, Code, Fm, Impl, Machine, Production, Statement, Tapes, Tm, Translation, Verdict, Way, fs_challenges, key, root};
 
 /// One of the things that the statement asks of a verifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +25,11 @@ pub const WITHIN: &str = "Within labels permitted";
 pub const CONSERVES: &str = "Cage: Floor at an asset";
 pub const GUARDS: &str = "Cage: Floor at a guard";
 pub const EXITS: &str = "FireExit";
+pub const FEWER: &str = "steps new < steps old";
+pub const ONE_MESSAGE: &str = "rounds = 0";
+pub const FOLLOWS: &str = "Follows old new";
+pub const FOLLOWS_BACK: &str = "Follows new old";
+pub const ROOM: &str = "Room for every run";
 
 /// The holder of the key in the states that are tried. It guards nothing.
 fn holder() -> SigningKey {
@@ -61,7 +67,7 @@ fn dead(c: &Code) -> bool {
 fn asked(c: &Code, m: &mut Machine<'_, Production>, out: &mut Vec<Cell>) {
     fn tm(t: &Tm, m: &mut Machine<'_, Production>, out: &mut Vec<Cell>) {
         if let Tm::Sig(_, d, _, _) = t {
-            out.extend(m.eval(d));
+            out.extend(m.eval(d).and_then(|d| d.cell()));
         }
     }
     fn fm(f: &Fm, m: &mut Machine<'_, Production>, out: &mut Vec<Cell>) {
@@ -163,5 +169,53 @@ pub fn obligations(t: &Terms, by: &Impl) -> Vec<Obligation> {
             guards = not(GUARDS, "a signature that the holder gave for a payment of 1 lets out a payment of 5: it is not over the step".into());
         }
     }
-    vec![within, conserves, guards, exits]
+    vec![within, conserves, guards, exits, room(by.has_room())]
+}
+
+/// The statement is about numbers, and a machine has only so much room for them.
+fn room(ok: bool) -> Obligation {
+    let shown = if ok { "no number that it computes is too large for the machine" } else { "it computes with numbers that the machine has no room for, and would not end" };
+    Obligation { name: ROOM, holds: Some(ok), shown: shown.into() }
+}
+
+/// A step that `was` takes and that `is` does not take of what the programs `way` make of it, if one of a few tried is such.
+fn lost(t: &Terms, way: &Way, was: &Impl, is: &Impl) -> Option<&'static str> {
+    let (k, t) = (holder(), &Terms { store: Store::Opened, ..t.clone() });
+    let w = Wallet { balances: [5, 7], key: Cell::from_be_bytes(&k.verifying_key().to_bytes()) };
+    let tries = [("a deposit", [3, 0], [0, 0], None), ("a payment that its holder signed", [0, 0], [2, 7], None), ("a change of the key", [0, 0], [0, 0], Some(Cell::ONE))];
+    let bad = |inn, out, key| -> Option<bool> {
+        let ctx = Cell::ONE;
+        let (_, m) = w.step(was, inn, out, key, Some((&k, ctx)))?;
+        let held = |by: &Impl, s: &[Cell]| Some(Held { root: root(&Production, &by.com, s).ok()?, by: by.clone(), bounty: 0, inbox: vec![0; 2], stewards: vec![] });
+        let takes = |by: &Impl, s: &[Cell], m| {
+            let h = held(by, s)?;
+            Some(h.after(t, Some(s), m).is_ok_and(|a| h.takes(m, a.held.root, ctx).is_ok()))
+        };
+        let state = w.laid(was)?;
+        if !takes(was, &state, &m)? {
+            return Some(false);
+        }
+        let Ok((state, m)) = translated(t, way, [was, is], &state, &m, ctx, &|_, d| Some(sign_words(&k, d))) else { return Some(true) };
+        Some(!takes(is, &state, &m)?)
+    };
+    tries.into_iter().find(|(_, inn, out, key)| bad(*inn, *out, *key) == Some(true)).map(|t| t.0)
+}
+
+/// What the ledger asks of `next` as an improvement on `now` by the programs `by`, beside what [`obligations`] has, and what a look at it shows.
+pub fn improvement(t: &Terms, now: &Impl, next: &Impl, by: &Translation) -> Vec<Obligation> {
+    let (a, b) = (steps(&now.code), steps(&next.code));
+    let fewer = b < a && steps_beside(next) <= steps_beside(now);
+    let one = now.rounds == 0 && next.rounds == 0;
+    let ports = t.identity.ports.iter().map(|p| p.0).eq([ASSET, ASSET, GUARD]);
+    let follows = |name, way, was, is| match (ports && one).then(|| lost(t, way, was, is)).flatten() {
+        Some(what) => Obligation { name, holds: Some(false), shown: format!("{what} has a proof before, and the programs that come with it make none of it after") },
+        None => Obligation { name, holds: None, shown: "for a proof to show".into() },
+    };
+    vec![
+        Obligation { name: FEWER, holds: Some(fewer), shown: format!("{b} steps, where the verifier in force takes {a}") },
+        Obligation { name: ONE_MESSAGE, holds: Some(one), shown: if one { "both take a proof of one message".into() } else { "one of the two asks for more than one message, and there is no statement about such a pair".into() } },
+        follows(FOLLOWS, &by.there, now, next),
+        follows(FOLLOWS_BACK, &by.back, next, now),
+        room(by.there.has_room()),
+    ]
 }

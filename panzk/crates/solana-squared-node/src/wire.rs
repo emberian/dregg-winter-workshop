@@ -1939,6 +1939,9 @@ pub enum MempoolAction {
         salt: Root,
         /// [`agile::Move::to_bytes`].
         move_hex: String,
+        /// What the root before opens to ([`agile::write_words`]), of an improvement of an account whose state is not public.
+        #[serde(default)]
+        shown_hex: String,
         #[serde(default)]
         exits: Vec<(String, u64)>,
         #[serde(default)]
@@ -2448,10 +2451,12 @@ pub enum RpcRequest {
     /// `GET /studio`: the studio's commitment, with the account whose state it is in. With `whole`, its pieces too.
     GetStudio { whole: bool },
     /// What the identity of an account asks of a verifier, and whether the certificate shows it. Changes nothing. With no address the identity is a wallet's.
+    /// `over` has the programs of an improvement on the verifier in force ([`agile::translation_bytes`]) and their certificate.
     JudgeVerifier {
         address_hex: Option<String>,
         verifier_hex: String,
         zolean_cert_hex: String,
+        over: Option<(String, String)>,
     },
     /// What the statement of an improvement asks of a circuit offered to a contract, and whether the certificate shows it. Changes nothing.
     JudgeImprovement {

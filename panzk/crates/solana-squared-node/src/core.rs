@@ -104,7 +104,9 @@ fn verifier(by: &panzk_zkvm::agile_verifier::Impl) -> Value {
 /// An account whose verifier can be replaced, as wallets read it.
 fn cell(k: &Root, c: &crate::book::Evolving) -> Value {
     let (dec, words) = (crate::book::dec, |l: &[panzk_zkvm::agile_verifier::Cell]| l.iter().map(|w| hex::encode(w.to_be_bytes())).collect::<Vec<_>>());
-    let reads = agile::readings(&c.terms, &c.held.by, &c.state).unwrap_or_default();
+    let reads = c.state.as_ref().and_then(|s| agile::readings(&c.terms, &c.held.by, s).ok()).unwrap_or_default();
+    let mut terms = Vec::new();
+    c.terms.write(&mut terms);
     let mut assets = c.terms.assets.iter();
     let ports: Vec<Value> = c.terms.identity.ports.iter().enumerate().map(|(i, p)| json!({
         "kind": match p.0 { agile::ASSET => "asset", agile::ACTION => "action", agile::GUARD => "guard", 0 => "none", _ => "meter" },
@@ -114,7 +116,9 @@ fn cell(k: &Root, c: &crate::book::Evolving) -> Value {
     json!({
         "address": hex::encode(crate::book::address_of(k)), "ports": ports, "exit": dec(c.terms.identity.exit), "permitted": c.terms.identity.permitted.iter().map(|l| dec(l.0)).collect::<Vec<_>>(),
         "reward": dec(c.terms.reward), "bounty": dec(c.held.bounty), "first": hex::encode(c.terms.first), "identity": hex::encode(c.terms.digest()),
-        "by": verifier(&c.held.by), "root": hex::encode(c.held.root.to_be_bytes()), "state": words(&c.state),
+        "by": verifier(&c.held.by), "root": hex::encode(c.held.root.to_be_bytes()), "state": c.state.as_deref().map(words), "terms": hex::encode(terms),
+        "store": match c.terms.store { agile::Store::Opened => "opened", agile::Store::Committed => "committed" },
+        "inbox": c.held.inbox.iter().copied().map(dec).collect::<Vec<_>>(), "stewards": words(&c.held.stewards),
     })
 }
 
@@ -1064,17 +1068,23 @@ impl Common {
         })
     }
 
-    /// Whether an identity would take a verifier on a certificate, and what of the statement holds.
-    fn judge_verifier(&mut self, address: Option<&str>, verifier_hex: &str, cert: &str) -> Result<Value, String> {
-        let terms = match address {
+    /// Whether an identity would take a verifier on a certificate, and what of the statement holds. With the programs of an improvement and their certificate,
+    /// whether the account would take it from anybody.
+    fn judge_verifier(&mut self, address: Option<&str>, verifier_hex: &str, cert: &str, over: Option<(&str, &str)>) -> Result<Value, String> {
+        let (terms, now) = match address {
             Some(a) => {
                 let key = panzk_zkvm::solana_squared::step::claims::key_of(&decode_hex_exact("address_hex", a)?);
-                self.state().cells.get(&key).ok_or("no such account there")?.terms.clone()
+                let c = self.state().cells.get(&key).ok_or("no such account there")?;
+                (c.terms.clone(), c.held.by.clone())
             }
-            None => agile::Terms::new(agile::wallet(), vec![0, 1], 0, self.env.verifier_statements()?, [0; 50], 0).ok_or("a wallet")?,
+            None => (agile::Terms::new(agile::wallet(), vec![0, 1], agile::Store::Opened, 0, self.env.verifier_statements()?, [0; 50], 0).ok_or("a wallet")?, agile::chain()),
         };
+        let over = over.map(|(by, same)| -> Result<_, String> {
+            Ok((agile::translation_of(&crate::book::unhex("the programs", by)?).ok_or("not the programs of an improvement")?, crate::book::unhex("a certificate", same)?))
+        });
+        let over = over.transpose()?;
         let by = agile::impl_of(&crate::book::unhex("a verifier", verifier_hex)?).filter(agile::writable).ok_or("not a verifier")?;
-        let (asked, not) = self.env.judge_verifier(&terms, &by, &crate::book::unhex("a certificate", cert)?)?;
+        let (asked, not) = self.env.judge_verifier(&terms, &by, &crate::book::unhex("a certificate", cert)?, over.as_ref().map(|(by, same)| (&now, by, &same[..])))?;
         let asked: Vec<Value> = asked.iter().map(|o| json!({ "name": o.name, "holds": o.holds, "shown": o.shown })).collect();
         Ok(json!({ "taken": not.is_none(), "why": not, "asked": asked, "verifier": verifier(&by) }))
     }
@@ -1494,7 +1504,9 @@ impl NodeCore {
             RpcRequest::GetStudio { whole } => c.studio(whole),
             RpcRequest::GetCertifiedAccount { number, account_key } => c.certified_account(number, &account_key),
             RpcRequest::GetRoutedNullifierWitness { nk_hex, born, horizon } => c.nullifier_witness(&nk_hex, born, horizon),
-            RpcRequest::JudgeVerifier { address_hex, verifier_hex, zolean_cert_hex } => c.judge_verifier(address_hex.as_deref(), &verifier_hex, &zolean_cert_hex),
+            RpcRequest::JudgeVerifier { address_hex, verifier_hex, zolean_cert_hex, over } => {
+                c.judge_verifier(address_hex.as_deref(), &verifier_hex, &zolean_cert_hex, over.as_ref().map(|o| (&o.0[..], &o.1[..])))
+            }
             RpcRequest::JudgeImprovement { address_hex, next_circuit_code_hex, zolean_cert_hex } => c.judge(&address_hex, &next_circuit_code_hex, &zolean_cert_hex),
             RpcRequest::SubmitAction { action } => match &mut self.of {
                 Role::Sequencer(s) => return s.submit(c, req_id, action),

@@ -3,21 +3,25 @@ import PanZk.ZkLean.ExportFiles
 import PanZk.ZkLean.AgileVerifierEnv
 import PanZk.ZkLean.EnvGrounded
 
-/-! `zklean-agile-emit [--check] [--only NAME] OUTDIR`: export the statements about a cell's verifier (`PanZk.ZkLean.AgileVerifier`) through
+/-! `zklean-agile-emit [--check] [--only NAME] OUTDIR`, `zklean-agile-emit [--check] --env FILE`: export the statements about a cell's verifier (`PanZk.ZkLean.AgileVerifier`) through
 ZkLean. `statements` lists them. For each `NAME`:
 
 * `zklean_agile_NAME.zlwit`: its witness tables (`ZLWIT` v1);
 * `zklean_agile_NAME.zlpub`: its public words (`ZLPUB` v1).
 
-The four statement formers are over one environment, `AgileVerifierEnv.env`, about which `PanZk.ZkLean.AgileVerifierConsistency` proves that a
+The five statement formers are over one environment, `AgileVerifierEnv.env`, about which `PanZk.ZkLean.AgileVerifierConsistency` proves that a
 derivation of a statement makes it true. An interface file names the constant at the head of its goals, so there is one for each former:
-`zklean_agile.zlface` for `AdmitsVerifier`, `zklean_agile_{caged,refines,migrates}.zlface` for the others. They differ in the line `head` and in
+`zklean_agile.zlface` for `AdmitsVerifier`, `zklean_agile_{caged,refines,migrates,pareto}.zlface` for the others. They differ in the line `head` and in
 nothing else. `zklean_agile.zlnames` has the ids of the constants.
 
 Every constant of the namespaces `Proofs` is private. Before anything is written, the exported environment is compared with
-`AgileVerifierEnv.env` and each goal with `goalE`, `goalCagedE`, `goalRefinesE` or `goalMigratesE` of its arguments; each statement is checked with
-`statementOk`; and ZkLean must refuse the proof of one implementation offered for another's statement and a proof of `CagedVerifier` offered for
-`AdmitsVerifier`. With `--check` nothing is written: every file must exist with exactly these bytes. -/
+`AgileVerifierEnv.env` and each goal with `goalE`, `goalCagedE`, `goalRefinesE`, `goalMigratesE` or `goalParetoE` of its arguments; each statement is
+checked with `statementOk`; and ZkLean must refuse the proof of one implementation offered for another's statement, a proof of `CagedVerifier` offered
+for `AdmitsVerifier`, a proof about one pair of verifiers offered for the pair the other way round, and a proof with the programs of a pair offered for
+the same pair with those programs exchanged. With `--check` nothing is written: every file must exist with exactly these bytes.
+
+With `--env FILE` it exports the statement formers alone and writes the names, the values and `entries` of `AgileVerifierEnv` into `FILE`, which is that
+module's source. -/
 
 open Lean
 open PanZk.ZkLean
@@ -33,7 +37,7 @@ def ns : Name := `PanZk.ZkLean.AgileVerifier
 /-- The statement formers, with the interface file of each. -/
 def formers : List (Name × String) :=
   [(ns ++ `AdmitsVerifier, "zklean_agile"), (ns ++ `CagedVerifier, "zklean_agile_caged"), (ns ++ `Refines, "zklean_agile_refines"),
-   (ns ++ `Migrates, "zklean_agile_migrates")]
+   (ns ++ `Migrates, "zklean_agile_migrates"), (ns ++ `ParetoEquiv, "zklean_agile_pareto")]
 
 def iface : List Name :=
   [``Eq, ``rfl, ``congrArg, ``And, ``Exists, ``True, ``Nat, ``PanZk.ZkLean.VaultFloor.num] ++ formers.map (·.1)
@@ -51,6 +55,8 @@ def statements (tree : List Lean.Expr) : List (String × String × List Lean.Exp
    ("migrate_a_b", "migrate_a_b", []),
    ("migrate_b_a", "migrate_b_a", []),
    ("migrate_same", "migrate_same", tree),
+   ("pareto_a_b", "pareto_a_b", []),
+   ("pareto_b_a", "pareto_b_a", []),
    ("dead_caged", "dead_caged", [noneE]),
    ("attested", "attested_admitted", [])]
 
@@ -132,6 +138,9 @@ def goalOf (e : Lean.Expr) : Option PanZk.ZkLean.Expr := match headOf e with
   | (``AgileVerifier.Migrates, [c, vk, n, b, com, view, inv, com', view', inv']) =>
     return goalMigratesE (← codeOf c) (← tmsOf vk) (← natOf n) (← bitsOf b) (← tmOf com) (← tmsOf view) (← fmOf inv) (← tmOf com') (← tmsOf view')
       (← fmOf inv')
+  | (``AgileVerifier.ParetoEquiv, [p, c, vk, com, view, inv, c', vk', com', view', inv', to, nxt, wit, back, nxt', wit']) =>
+    return goalParetoE (← portsOf p) (← codeOf c) (← tmsOf vk) (← tmOf com) (← tmsOf view) (← fmOf inv) (← codeOf c') (← tmsOf vk') (← tmOf com')
+      (← tmsOf view') (← fmOf inv') (← tmsOf to) (← tmsOf nxt) (← tmsOf wit) (← tmsOf back) (← tmsOf nxt') (← tmsOf wit')
   | _ => none
 
 /-- `f` of each of `xs`, in their order, at most `width` at a time. The statements have nothing to do with one another, and each takes minutes. -/
@@ -155,23 +164,38 @@ def headless (face : String) : List String := (face.splitOn "\n").filter (!·.st
 def run (args : List String) : IO UInt32 := do
   let check := args.contains "--check"
   let only := (args.dropWhile (· != "--only")).drop 1 |>.head?
+  let envFile := (args.dropWhile (· != "--env")).drop 1 |>.head?
   let out := (args.filter (fun a => !a.startsWith "--" && some a != only)).headD "."
   initSearchPath (← findSysroot)
   let lenv ← importModules #[{ module := ns }] {} (trustLevel := 1024)
   let priv := privNames lenv [ns, `PanZk.ZkLean.VaultFloor, `PanZk.ZkLean.VkRefinement]
+  if let some file := envFile then
+    let x ← ok "export the statement formers" (exportTerm lenv iface priv (.const ``True []) (.const ``True.intro []) fuel)
+    putEnvSource check file (← ok file (envSource x KernelPrelude.prelude "prelude" [(ns ++ `holds, "InvHolds")]))
+    IO.println s!"{file}: {x.order.size} declared constants"
+    return 0
   let refusals : IO Unit := do
     unless only.isNone || only == some "refusals" do return
     let (direct, own) ← instanceOf lenv ns "direct_admitted" #[noneE]
     let (_, tree) ← instanceOf lenv ns "tree_admitted" #[noneE]
     refuse lenv iface priv "the proof about the tree offered for the chain" direct tree fuelOfRefusals
     let (caged, dead) ← instanceOf lenv ns "dead_caged" #[noneE]
+    let (pair, there) ← instanceOf lenv ns "pareto_a_b" #[]
+    let (rev, back) ← instanceOf lenv ns "pareto_b_a" #[]
     -- At that depth the search finds what there is to find.
-    for (what, goal, pf) in [("the chain", direct, own), ("the verifier that accepts nothing", caged, dead)] do
+    for (what, goal, pf) in [("the chain", direct, own), ("the verifier that accepts nothing", caged, dead), ("the pair", pair, there),
+        ("the pair the other way round", rev, back)] do
       let x ← ok what (exportTerm lenv iface priv goal pf fuelOfRefusals)
       if (PanZk.ZkLean.Prover.proveM x.env [] fuelOfRefusals [] x.proof x.goal).isNone then throw (IO.userError s!"no certificate of the own proof about {what}")
     let (``AgileVerifier.CagedVerifier, ports :: rest) := headOf caged | throw (IO.userError "dead_caged is not about CagedVerifier")
     refuse lenv iface priv "the proof without a way out offered for the verifier that accepts nothing"
       (Lean.mkAppN (.const ``AgileVerifier.AdmitsVerifier []) (ports :: .const ``Nat.zero [] :: rest).toArray) dead fuelOfRefusals
+    refuse lenv iface priv "the proof about the tree and the chain offered for the chain and the tree" pair back fuelOfRefusals
+    refuse lenv iface priv "the proof about the chain and the tree offered for the tree and the chain" rev there fuelOfRefusals
+    let args := pair.getAppArgs
+    unless pair.getAppFn.constName == ``AgileVerifier.ParetoEquiv && args.size == 17 do throw (IO.userError "pareto_a_b is not about ParetoEquiv")
+    refuse lenv iface priv "the proof about a pair offered for the pair with its programs exchanged"
+      (Lean.mkAppN pair.getAppFn (args.extract 0 11 ++ args.extract 14 17 ++ args.extract 11 14)) there fuelOfRefusals
   let refused ← IO.asTask refusals .dedicated
   let (tree, _) ← instanceOf lenv ns "tree_admitted" #[noneE]
   let todo := (statements (tree.getAppArgs.extract 7 10).toList).filter fun (name, _) => only.all (· == name)
