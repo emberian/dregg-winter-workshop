@@ -4,14 +4,11 @@ import PanZk.Zkvm.TransparentMachineDigestSound
 /-! # The child's duplex, from the chain that replays it
 
 `replay_sound`: a status-`0` record of region `replaySrc` on the call words `k ..< n`, the state `st` and the word addresses
-`a` and `q` gives `TransparentReplay.ReplaysFrom` on the heap's words from `a` and from `q`, under the schedule those call
-words are.
+`a` and `q` gives `Duplexed` for the calls those words are: each absorbs the next words from `a` on, and the next `17` words
+from `q` on are the first of its state when it is drawn from.
 
 A lane reads its call word, absorbs that many words with the pad, permutes, compares the drawn words when the call is
-drawn from, and calls the next lane, or `finishSrc` after the last call (`ReplayLane`, `tri_replayProg`); `finishSrc`
-compares the 25 words after the drawn ones with the state (`finish_words`). The chain carries addresses where
-`ReplaysFrom` counts words, so its induction goes through `replaysFrom_shift`: the relation on streams advanced to the
-position is the relation at the position. -/
+drawn from, and calls the next lane on the advanced addresses while calls are left (`ReplayLane`, `tri_replayProg`). -/
 
 namespace PanZk.Zkvm.TransparentMachine
 
@@ -19,85 +16,17 @@ open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.SpTri
 open PanZk.Zkvm.SemVmQueryPhase
 open PanZk.Zkvm.TransparentRun (heapStream)
-open PanZk.Zkvm.TransparentReplay (PermStep padBlock ReplaysFrom maskOf_bit toNat_small)
-open PanZk.Zkvm.TransparentOpeningClimb (Ids tri_thenK tri_constI tri_xorI tri_andI tri_addI tri_notI tri_ltuI tri_eqI
+open PanZk.Zkvm.TransparentReplay (PermStep padBlock maskOf_bit toNat_small)
+open PanZk.Zkvm.TransparentOpeningClimb (Ids tri_thenK tri_constI tri_xorI tri_andI tri_addI tri_ltuI tri_eqI
   tri_bit0I tri_shiftI tri_addKI tri_neqI tri_trapI tri_callNextI tri_permI getD_mem_of zip_getD_mem take_getD getD_d)
 open PanZk.Zkvm.TransparentOpeningSponge (ids_mono)
-open PanZk.Zkvm.TransparentOpeningLeaf (tri_arenaWordsDynI not_maskOf)
+open PanZk.Zkvm.TransparentOpeningLeaf (tri_arenaWordsDynI)
 
 set_option autoImplicit false
-
-/-- **`ReplaysFrom` on advanced streams.** The relation depends on the streams from its position on alone. -/
-theorem replaysFrom_shift (sponge : Sponge) (A A' Q Q' : Nat → BitVec 64) : ∀ (calls : List (Nat × Bool))
-    (st : List (BitVec 64)) (a a' s s' : Nat), (∀ i, A (a + i) = A' (a' + i)) → (∀ i, Q (17 * s + i) = Q' (17 * s' + i)) →
-    ReplaysFrom sponge A Q calls st a s → ReplaysFrom sponge A' Q' calls st a' s'
-  | [], _, _, _, _, _, _, hQ, h => fun i hi => (hQ i).symm.trans (h i hi)
-  | (len, sq) :: rest, st, a, a', s, s', hA, hQ, ⟨st', hp, hd, hr⟩ => by
-    refine ⟨st', ?_, fun hs i hi => (hQ i).symm.trans (hd hs i hi),
-      replaysFrom_shift sponge A A' Q Q' rest st' _ _ _ _ (fun i => ?_) (fun i => ?_) hr⟩
-    · rwa [← show (fun i => A (a + i)) = fun i => A' (a' + i) from funext hA]
-    · rw [Nat.add_assoc, Nat.add_assoc]; exact hA _
-    · rw [Nat.mul_add, Nat.mul_add, Nat.add_assoc, Nat.add_assoc]; exact hQ _
-
-/-! ## The finish -/
-
-theorem tri_callCI (E : Env) (I : List Nat) (c k a0 a1 : Nat) (cs : List Nat) (hc : c ∈ I) (hk : k ∈ I) (h0 : a0 ∈ I)
-    (h1 : a1 ∈ I) (hcs : ∀ x ∈ cs, x ∈ I) :
-    Tri E (fun n _ => Ids I n) (SP.callC c k a0 a1 cs) (fun _ n _ => Ids I n ∧
-      ((E.w c).getLsbD 0 = true → Called E (E.w k) (E.w a0) (E.w a1) (cs.map E.w))) :=
-  tri_conseq E (tri_callC E _ c k a0 a1 cs) (fun _ _ h => h) fun a n _ ⟨hI, hn, hsat⟩ =>
-    ⟨fun x hx => by have := hI x hx; omega, fun hb => by
-      obtain ⟨f, rep, hmem, hst, -⟩ := hsat (hI c hc) (hI k hk) (hI a0 h0) (hI a1 h1) (fun x hx => hI x (hcs x hx)) hb
-      exact ⟨f, rep, hmem, hst⟩⟩
-
-/-- The body of `finishSrc`. -/
-def finishProg : SP Nat := do
-  let one ← SP.const 1#64
-  let at_ ← SP.arg0
-  let st ← (List.range 25).mapM SP.carryIn
-  SP.trapIf (← neqWords (← arenaWordsDyn one at_ 25) st)
-  pure one
-
-theorem finishSrc_eq : finishSrc = SP.regionC (replayId + 1) "verifier_replay_finish" 1 25 finishProg := rfl
 
 theorem carried_mem (N : Nat) (h : 27 ≤ N) : ∀ x ∈ (List.range 25).map (2 + ·), x ∈ List.range N := fun x hx => by
   obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hx
   simp only [List.mem_range] at hj ⊢; omega
-
-theorem tri_finishProg (E : Env) : Tri E (fun n _ => Ids (List.range 27) n) finishProg
-    (fun _ _ _ => ∀ i < 25, word E.heap ((E.w 0).toNat + i) = E.w (2 + i)) := by
-  unfold finishProg
-  rw [carryIns_eq]
-  simp only [SP.arg0, pure_bind]
-  refine tri_thenK E (tri_constI E _ 1#64) fun one => ?_
-  refine tri_thenK E (tri_arenaWordsDynI E _ one 0 25 (by simp) (by simp)) fun ws => ?_
-  refine tri_thenK E (tri_neqI E _ ws _ fun x hx => by
-    rcases List.mem_append.mp hx with hx | hx
-    · simp [hx]
-    · simp only [List.mem_append, List.mem_cons, carried_mem 27 (by omega) x hx, or_true]) fun bad => ?_
-  refine tri_thenK E (tri_trapI E _ bad (by simp)) fun _ => ?_
-  refine tri_ret E _ fun _ _ _ => ?_
-  rintro h_trap h_bad ⟨h_l, h_ws⟩ h_one i hi
-  have := h_bad h_trap _ (zip_getD_mem ws ((List.range 25).map (2 + ·)) i (by omega) (by simpa using hi))
-  rw [carry_getD 25 i 0 hi, h_ws (by rw [h_one]; rfl) i hi] at this
-  exact this
-
-attribute [local irreducible] SP.regionC in
-theorem finish_words (b : SemBook) (heap : Heap) (sponge : Sponge) (hsrc : Has b (replayId + 1) finishSrc) (q : Nat)
-    (hq : q < 2 ^ 64) (st : List (BitVec 64)) (r : SRec) (hder : BookSem b heap sponge r)
-    (hreg : r.region = BitVec.ofNat 64 (replayId + 1)) (hs : r.status = 0#64) (h0 : r.arg0 = BitVec.ofNat 64 q)
-    (hc : r.carry = st) : ∀ i < 25, word heap (q + i) = st.getD i 0#64 := by
-  obtain ⟨-, E, hE1, -, -, -, htri⟩ := region_tri b heap sponge (replayId + 1) "verifier_replay_finish" 1 25 finishProg
-    (fun src hs hid => (hsrc src hs hid).trans finishSrc_eq) r hder hreg hs
-  let Hin : Prop := ∀ i < 2 + 25, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64
-  obtain ⟨_, _, _, ⟨hw, hin⟩, -⟩ := htri (fun n _ => Ids (List.range 27) n ∧ Hin) (fun _ _ _ => _ ∧ Hin)
-    (tri_frame E (tri_finishProg E) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
-    fun hin => ⟨fun x hx => List.mem_range.mp hx, hin⟩
-  intro i hi
-  have := hw i hi
-  rw [(hin 0 (by omega)).trans h0, toNat_small q hq, hE1, hin (2 + i) (by omega),
-    getD_append_ge _ _ _ _ (by simp), hc] at this
-  simpa using this
 
 /-! ## A lane -/
 
@@ -132,9 +61,6 @@ def replayProg : SP Nat := do
   let sNext ← SP.add sCur (← SP.and sq (← SP.const 17#64))
   let k1 ← SP.addK k 1#64
   let more ← SP.ltu k1 n
-  let last ← SP.not more
-  let fin ← SP.addK self 1#64
-  let _ ← SP.callC last fin sNext one out
   let _ ← SP.callNext more self k1 n (out ++ [aNext, sNext])
   pure one
 
@@ -153,17 +79,15 @@ def PadAt (E : Env) (st msg : List Nat) (blkLen dom30 hi80 i a : Nat) : Prop :=
 
 /-- **What a lane of the replay establishes**, on the call word at the word address `E.w 0`: the call's permutation step on
 the words at the address `E.w 27`, its first `17` words at the address `E.w 28` when it is drawn from, and the call of the
-next lane on the advanced addresses, or after the last call that of the finish. -/
+next lane on the advanced addresses while calls are left. -/
 def ReplayLane (E : Env) : Prop :=
   let d := word E.heap (E.w 0).toNat
-  let s' := E.w 28 + if d.getLsbD 8 then 17#64 else 0#64
   d.toNat % 256 ≤ 16 →
   ∃ st', PermStep E.sponge (padBlock ((List.range 25).map fun i => E.w (2 + i))
       (fun i => word E.heap ((E.w 27).toNat + i)) (d.toNat % 256)) st' ∧
     (d.getLsbD 8 = true → ∀ i < 17, word E.heap ((E.w 28).toNat + i) = st'.getD i 0#64) ∧
     ((E.w 0 + 1#64).toNat < (E.w 1).toNat → Called E (BitVec.ofNat 64 replayId) (E.w 0 + 1#64) (E.w 1)
-      (st' ++ [E.w 27 + BitVec.ofNat 64 (d.toNat % 256), s'])) ∧
-    (¬ (E.w 0 + 1#64).toNat < (E.w 1).toNat → Called E (BitVec.ofNat 64 (replayId + 1)) s' 1#64 st')
+      (st' ++ [E.w 27 + BitVec.ofNat 64 (d.toNat % 256), E.w 28 + if d.getLsbD 8 then 17#64 else 0#64]))
 
 theorem and_ff (d : BitVec 64) : d &&& 0xFF#64 = BitVec.ofNat 64 (d.toNat % 256) := by
   apply BitVec.eq_of_toNat_eq
@@ -269,16 +193,12 @@ theorem tri_replayProg (E : Env) : Tri E (fun n _ => Ids (List.range 29) n) repl
   refine tri_thenK E (tri_addI E _ (2 + 26) adv (by simp) (by simp)) fun sN => ?_
   refine tri_thenK E (tri_addKI E _ 0 1#64 (by simp)) fun k1 => ?_
   refine tri_thenK E (tri_ltuI E _ k1 1 (by simp) (by simp)) fun more => ?_
-  refine tri_thenK E (tri_notI E _ more (by simp)) fun last => ?_
-  refine tri_thenK E (tri_addKI E _ self 1#64 (by simp)) fun fin => ?_
-  refine tri_thenK E (tri_callCI E _ last fin sN one out (by simp) (by simp) (by simp) (by simp)
-    fun x hx => by simp [hx]) fun _ => ?_
   refine tri_thenK E (tri_callNextI E _ more self k1 1 (out ++ [aN, sN]) (by simp) (by simp) (by simp) (by simp)
     fun x hx => by
       simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hx
       rcases hx with hx | rfl | rfl <;> simp [*]) fun _ => ?_
   refine tri_ret E _ fun _ _ _ => ?_
-  rintro h_next h_fin h_finId h_last h_more h_k1 h_sN h_adv h_17 h_aN h_trap h_badS h_bad ⟨_, h_dr⟩
+  rintro h_next h_more h_k1 h_sN h_adv h_17 h_aN h_trap h_badS h_bad ⟨_, h_dr⟩
     ⟨h_ol, rep, h_rep, h_out⟩ ⟨h_il, h_inp⟩ ⟨h_ml, h_msg⟩ h_sq h_d8 h_len h_ff ⟨h_dl, h_d⟩ h_self h_hi h_dom _ h_one
   have hb1 : (E.w one).getLsbD 0 = true := by rw [h_one]; rfl
   have hd : E.w (ds.getD 0 z) = word E.heap (E.w 0).toNat := by
@@ -307,7 +227,7 @@ theorem tri_replayProg (E : Env) : Tri E (fun n _ => Ids (List.range 29) n) repl
     rw [h_sN, h_adv, hsq, h_17, PanZk.Zkvm.TransparentReplay.maskOf_and]
   have hmap : out.map E.w = (List.range 25).map fun i => rep.getD i 0#64 := map_eq_range E.w out 0 25 h_ol _ h_out
   rw [h_k1] at h_more
-  refine ⟨(List.range 25).map fun i => rep.getD i 0#64, ⟨rep, h_rep, rfl⟩, fun hs i hi => ?_, fun hlt => ?_, fun hge => ?_⟩
+  refine ⟨(List.range 25).map fun i => rep.getD i 0#64, ⟨rep, h_rep, rfl⟩, fun hs i hi => ?_, fun hlt => ?_⟩
   · have hb : (E.w sq).getLsbD 0 = true := by rw [hsq, maskOf_bit, hs]
     rw [h_badS, BitVec.getLsbD_and, hb, Bool.true_and] at h_trap
     obtain ⟨h_drl, h_dr⟩ : dr.length = 17 ∧ _ := ⟨‹_›, h_dr hb⟩
@@ -319,8 +239,6 @@ theorem tri_replayProg (E : Env) : Tri E (fun n _ => Ids (List.range 29) n) repl
     rw [h_self, h_k1, List.map_append, hmap] at this
     simp only [List.map_cons, List.map_nil] at this
     rwa [h_aN, hsN, hlen] at this
-  · have := h_fin (by rw [h_last, h_more, not_maskOf, maskOf_bit]; simpa using hge)
-    rwa [h_finId, h_self, h_one, hsN, hmap] at this
 
 /-! ## Along the chain -/
 
@@ -331,17 +249,16 @@ theorem wordsOf_cons (heap : Heap) (k n : Nat) (h : k < n) : wordsOf heap k n = 
   exact congrArg (word heap) (by simp only [Nat.succ_eq_add_one]; omega)
 
 attribute [local irreducible] SP.regionC in
-theorem replay_chain (b : SemBook) (heap : Heap) (sponge : Sponge) (hsrc : Has b replayId replaySrc)
-    (hfin : Has b (replayId + 1) finishSrc) :
+theorem replay_chain (b : SemBook) (heap : Heap) (sponge : Sponge) (hsrc : Has b replayId replaySrc) :
     ∀ r : SRec, BookSem b heap sponge r → r.region = BitVec.ofNat 64 replayId → r.status = 0#64 →
       ∀ (k n a q : Nat) (st : List (BitVec 64)), k < n → n < 2 ^ 60 → st.length = 25 →
         (∀ w ∈ wordsOf heap k n, (callOf w).1 ≤ 16) → a + 16 * (n - k) < 2 ^ 60 → q + 17 * (n - k) < 2 ^ 60 →
         r.arg0 = BitVec.ofNat 64 k → r.arg1 = BitVec.ofNat 64 n →
         r.carry = st ++ [BitVec.ofNat 64 a, BitVec.ofNat 64 q] →
-        ReplaysFrom sponge (fun i => word heap (a + i)) (fun i => word heap (q + i)) ((wordsOf heap k n).map callOf) st 0 0 := by
+        Duplexed sponge heap ((wordsOf heap k n).map callOf) st a q := by
   refine region_ind b heap sponge replayId "verifier_replay" 1 27 replayProg
     (fun src hs hid => (hsrc src hs hid).trans replaySrc_eq) _ ?_
-  intro r _ _ _ E hE1 hE2 _ hder hIH htri k n a q st hkn hn hst hcalls ha hq ha0 ha1 hc
+  intro r _ _ _ E hE1 hE2 _ _ hIH htri k n a q st hkn hn hst hcalls ha hq ha0 ha1 hc
   let Hin : Prop := ∀ i < 2 + 27, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64
   obtain ⟨_, _, _, ⟨hlane, hin⟩, -⟩ := htri (fun n _ => Ids (List.range 29) n ∧ Hin)
     (fun _ _ _ => ReplayLane E ∧ Hin) (tri_frame E (tri_replayProg E) (fun _ _ => Hin) fun _ _ _ _ _ _ h => h)
@@ -359,42 +276,30 @@ theorem replay_chain (b : SemBook) (heap : Heap) (sponge : Sponge) (hsrc : Has b
     toNat_small (k + 1) (by omega), toNat_small n (by omega), ← BitVec.ofNat_add] at hlane
   rw [wordsOf_cons heap k n hkn] at hcalls ⊢
   have hle : (word heap k).toNat % 256 ≤ 16 := hcalls _ List.mem_cons_self
-  obtain ⟨st', hperm, hdraw, hnext, hlast⟩ := hlane hle
+  obtain ⟨st', hperm, hdraw, hnext⟩ := hlane hle
   have hs' : (BitVec.ofNat 64 q + if (word heap k).getLsbD 8 then 17#64 else 0#64) =
       BitVec.ofNat 64 (q + if (word heap k).getLsbD 8 then 17 else 0) := by
     rw [BitVec.ofNat_add]; split <;> rfl
   have hq' : (if (word heap k).getLsbD 8 then 17 else 0) ≤ 17 := by split <;> omega
-  rw [hs'] at hnext hlast
-  rw [List.map_cons]
-  refine ⟨st', ?_, fun h i hi => ?_, ?_⟩
-  · simpa only [Nat.zero_add] using hperm
-  · simpa only [Nat.mul_zero, Nat.zero_add] using hdraw h i hi
-  · have hmul : 17 * (if (word heap k).getLsbD 8 then 1 else 0) = if (word heap k).getLsbD 8 then 17 else 0 := by
-      split <;> rfl
-    refine replaysFrom_shift sponge (fun i => word heap (a + (word heap k).toNat % 256 + i)) _
-      (fun i => word heap (q + (if (word heap k).getLsbD 8 then 17 else 0) + i)) _ _ st' 0 _ 0 _
-      (fun i => congrArg (word heap) ?_) (fun i => congrArg (word heap) ?_) ?_
+  rw [hs'] at hnext
+  refine ⟨st', hperm, hdraw, ?_⟩
+  by_cases hlt : k + 1 < n
+  · obtain ⟨f, rep, hmem, hst0⟩ := hnext hlt
+    refine hIH _ _ _ _ _ _ hmem rfl hst0 (k + 1) n _ _ st' hlt hn (permStep_length hperm)
+      (fun w hw => hcalls w (List.mem_cons_of_mem _ hw)) ?_ ?_ rfl rfl rfl
     · omega
-    · simp only [Nat.zero_add, hmul]; omega
-    · generalize (if (word heap k).getLsbD 8 then 17 else 0) = c at hq' hnext hlast ⊢
-      by_cases hlt : k + 1 < n
-      · obtain ⟨f, rep, hmem, hst0⟩ := hnext hlt
-        exact hIH _ _ _ _ _ _ hmem rfl hst0 (k + 1) n _ _ st' hlt hn (permStep_length hperm)
-          (fun w hw => hcalls w (List.mem_cons_of_mem _ hw)) (by omega) (by omega) rfl rfl rfl
-      · obtain ⟨f, rep, hmem, hst0⟩ := hlast hlt
-        have hnil : wordsOf heap (k + 1) n = [] := by
-          unfold wordsOf; rw [show n - (k + 1) = 0 by omega]; rfl
-        rw [hnil]
-        intro i hi
-        have := finish_words b heap sponge hfin _ (by omega) st' _ (hder _ _ _ _ _ _ hmem) rfl hst0 rfl rfl i hi
-        simpa only [Nat.mul_zero, Nat.zero_add] using this
+    · omega
+  · have hnil : wordsOf heap (k + 1) n = [] := by
+      unfold wordsOf; rw [show n - (k + 1) = 0 by omega]; rfl
+    rw [hnil]
+    trivial
 
 /-- **The child's duplex**, for every book, heap and sponge. -/
 theorem replay_sound (b : SemBook) (heap : Heap) (sponge : Sponge) : ReplaySound b heap sponge :=
-  fun hsrc hfin k n a q st r hkn hn hst hcalls ha hq hr =>
-    replay_chain b heap sponge hsrc hfin r hr.derives hr.region hr.status k n a q st hkn hn hst hcalls ha hq hr.arg0
+  fun hsrc k n a q st r hkn hn hst hcalls ha hq hr =>
+    replay_chain b heap sponge hsrc r hr.derives hr.region hr.status k n a q st hkn hn hst hcalls ha hq hr.arg0
       hr.arg1 hr.carry
 
-#assert_std_axioms replaysFrom_shift finish_words tri_padBodyI tri_replayProg replay_chain replay_sound
+#assert_std_axioms tri_padBodyI tri_replayProg replay_chain replay_sound
 
 end PanZk.Zkvm.TransparentMachine

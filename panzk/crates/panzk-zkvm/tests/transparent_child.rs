@@ -12,7 +12,6 @@ use panzk_zkvm::sem_vm::{SemOutcome, SemVmError, SemVmProgram};
 use panzk_zkvm::transparent_child::{
     EXPORT_WORDS, RunCursor, TransparentChild, TransparentChildTrace, q22_leaf_child, run_book_on_trace, static_reads_child,
 };
-use panzk_zkvm::verifier_machine::Descriptor;
 
 fn fixture() -> &'static (TransparentChild<'static>, TransparentChildTrace) {
     static FIXTURE: OnceLock<(TransparentChild<'static>, TransparentChildTrace)> = OnceLock::new();
@@ -590,69 +589,4 @@ fn whole_book_runs_the_opening_on_the_leaf() {
     }
     eprintln!("{} changed runs failed to trap", failures.len());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-/// The verifier that reads a child's shape from its heap (Lean `TransparentMachine.machineBook`) accepts two children of
-/// different programs and shapes, each by its descriptor, with regions that are the same but for the openings', whose
-/// parameters are the plan row's. It returns where the descriptor's name is. It stops when a word of what it reads is
-/// changed: of the descriptor, of a stream, of a register, of the name.
-#[test]
-fn one_verifier_reads_the_shape_of_its_child() {
-    /// The verifier's own regions; the opening's follow (Lean `openingId`).
-    const OWN: usize = 8;
-    let mut own: Vec<Vec<(String, usize, usize)>> = Vec::new();
-    let mut names = BTreeSet::new();
-    for (dir, (child, trace)) in [(static_reads_dir(), static_reads()), (fixture_dir(), fixture())] {
-        let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e} (scripts/emit-all panzk)"));
-        let book = SemVmProgram::from_lean_book_bytes(&read("verifier.sembook")).unwrap();
-        let descriptor = Descriptor::from_bytes(&read("verifier.desc")).unwrap();
-        own.push(book.regions()[..OWN].iter().map(|r| (r.name.clone(), r.system.word_count, r.arena_ports.len())).collect());
-        let mut arena = opening_arena(&dir, child, trace, &child.proof.opening.pcs).unwrap();
-        let block = descriptor.main_block(trace, &trace.exports().0, &arena).unwrap();
-        arena.resize(arena.len().next_multiple_of(8), 0);
-        let at = arena.len();
-        arena.extend(block);
-        let run = |arena: Vec<u64>| book.execute(0, 0, at as u64 / 2, 1 << 40, [0; 4], arena);
-        let exec = run(arena.clone()).unwrap();
-        assert_eq!(exec.statement.outcome, SemOutcome::Ok, "{}", dir.display());
-        let out = at + 2 * exec.statement.ret0 as usize;
-        assert_eq!(arena[out..out + 4], descriptor.digest(), "the name is where the run says");
-        names.insert(descriptor.digest());
-
-        let words = |book: &SemVmProgram, lanes: &[usize]| book.regions().iter().zip(lanes).map(|(r, n)| r.system.word_count * n).sum::<usize>();
-        for (r, n) in book.regions().iter().zip(&exec.activation_counts) {
-            eprintln!("{:<40} lanes {n:>6} words/lane {:>5} reads {:>3} perms {:>2}", r.name, r.system.word_count, r.arena_ports.len(), r.aligned_ports.len());
-        }
-        let shaped = SemVmProgram::from_lean_book_bytes(&read("transparent_runs.sembook")).unwrap();
-        let (heap, d) = trace.arena(&trace.exports().0, &opening_arena(&dir, child, trace, &child.proof.opening.pcs).unwrap());
-        let (n, shaped_exec) = (heap.len(), shaped.execute(0, d, 0, 1 << 40, [0; 4], heap).unwrap());
-        for (r, n) in shaped.regions().iter().zip(&shaped_exec.activation_counts) {
-            eprintln!("shaped {:<33} lanes {n:>6} words/lane {:>5} reads {:>3} perms {:>2}", r.name, r.system.word_count, r.arena_ports.len(), r.aligned_ports.len());
-        }
-        eprintln!(
-            "{}: {} region words and a heap of {} where the shape is read, {} and {n} where it is compiled in; descriptor {} words",
-            dir.display(),
-            words(&book, &exec.activation_counts),
-            arena.len(),
-            words(&shaped, &shaped_exec.activation_counts),
-            read("verifier.desc").len() / 8,
-        );
-
-        // The head has the words' places: the calls, the absorbed words, the drawn ones, the segments, the first register.
-        let head = |i: usize| arena[at + i] as usize;
-        for (what, w) in [
-            ("a call", at + head(2)),
-            ("an absorbed word", at + head(4) + 700),
-            ("a drawn word", at + head(5) + 40),
-            ("a segment's record", at + 2 * head(6)),
-            ("a register", at + 2 * head(8) + 8 * 5),
-            ("the name", out + 1),
-        ] {
-            let mut changed = arena.clone();
-            changed[w] ^= 1 << 3;
-            assert!(!matches!(run(changed), Ok(e) if e.statement.outcome == SemOutcome::Ok), "{}: {what} was changed", dir.display());
-        }
-    }
-    assert_eq!(own[0], own[1], "the verifier's own regions know no shape");
-    assert_eq!(names.len(), 2);
 }

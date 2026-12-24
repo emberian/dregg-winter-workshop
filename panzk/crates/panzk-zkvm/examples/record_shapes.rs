@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `record_shapes ARTIFACTS [q22|static-reads|fold|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
+//! `record_shapes ARTIFACTS [q22|static-reads|verifier|fold|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
 //!
 //! A verifier inside a book, or on L1, is emitted for proofs of one shape: where each run's words are in the transcript, the
 //! sponge's calls, the opening's numbers. This proves one statement of each shape with fixed seeds, records the native verifier,
@@ -11,8 +11,9 @@
 //! * `fold`: `solana_squared_fold`, a batch of the folded form;
 //! * `l1`: `solana_squared_l1/<room>`, every room L1 checks proofs in. The room `floor` is recorded from the certificate in
 //!   `ARTIFACTS/zklean_vaultfloor*`.
+//! * `verifier`: `verifier/<room>`, proofs on the last proof's wire in two rooms, whose descriptors the one verifier reads.
 //!
-//! These four are the default, and the job `panzk/recorded-shapes` of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! These five are the default, and the job `panzk/recorded-shapes` of `scripts/artifacts.tsv`: a change of the proof format or of a
 //! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
 //! wire (`solana_squared_l1/<room>-last`), which no job emits.
 
@@ -57,7 +58,7 @@ fn run() -> Result<(), Failed> {
     let artifacts = std::path::PathBuf::from(args.next().ok_or("the artifacts directory")?);
     let mut families: Vec<String> = args.collect();
     if families.is_empty() {
-        families = ["q22", "static-reads", "fold", "l1"].map(String::from).into();
+        families = ["q22", "static-reads", "verifier", "fold", "l1"].map(String::from).into();
     }
     let write = |dir: &str, made: &mut dyn FnMut() -> Result<Files, Failed>| -> Result<(), Failed> {
         let now = Instant::now();
@@ -83,6 +84,11 @@ fn run() -> Result<(), Failed> {
                     write(&format!("solana_squared_l1/{name}"), &mut || Ok(room.shape_files()?))?;
                 }
                 write(&format!("solana_squared_l1/{}", l1_floor::ROOM), &mut || floor(&artifacts))?;
+            }
+            "verifier" => {
+                for (name, room) in l1::ROOMS.into_iter().filter(|r| ["small", "large"].contains(&r.0)) {
+                    write(&format!("verifier/{name}"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;
+                }
             }
             "last" => {
                 for (name, room) in l1::ROOMS.into_iter().filter(|r| ["small", "large"].contains(&r.0)) {

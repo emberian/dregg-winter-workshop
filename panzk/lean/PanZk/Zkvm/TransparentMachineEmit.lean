@@ -1,49 +1,71 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.TransparentEmit
-import PanZk.Zkvm.TransparentMachineIs
+import PanZk.Zkvm.TransparentMachineChild
+import PanZk.Zkvm.LastProofHashing
+import PanZk.Zkvm.SemVmLinkChecks
 
-/-! # Emitting the verifier's book, and the descriptor of a child
+/-! # Emitting the verifier, and the descriptor of a proof's shape
 
-The book is `machineBook` for a row of the plan table. A child's descriptor is of its verifier's programs
-(`TransparentEmit.Steps`, with the binding step last), whatever shape they are of. -/
+The book is `machineBook`, one for every shape. `childOf dir` is the child of the shape in `dir`, the files that a last
+proof's emitter reads (`LastProofHashing.emit`): the programs of its runs, its opening's, its duplex calls and its trees. -/
 
 namespace PanZk.Zkvm.TransparentMachine
 
-open PanZk.Zkvm.SemVmRegionsEmit
+open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.TransparentRun
 open Dsig.BinField
 
 set_option autoImplicit false
 
-/-- **The descriptor of the child whose verifier is `B`**, of which `describes` holds. -/
-def descriptorOf (B : TransparentEmit.Built) : Option (List Nat) := do
-  let segs ← (B.steps.map (·.prog) ++ [B.op.bind]).mapM (lower 2)
-  let count (s w : Nat) (n : Nat) : Load bin320 → Nat
-    | .word s' off => if s' = s then max n (off + w) else n
-    | .const _ => n
-  let exports := segs.foldl (fun n g => g.loads.foldl (count 2 5) n) 0
-  let D ← descriptor B.calls segs
-    { absorbed := TransparentEmit.absorbedWords B.calls, drawn := TransparentEmit.drawnWords B.calls + 25, exports }
-  -- What `machine_sound` takes of a descriptor.
-  guard (describes (D.map (BitVec.ofNat 64)) B.calls segs)
-  return D
+/-- The words of stream `s` that segments load. -/
+def loaded (segs : List (Seg bin192)) (s : Nat) : Nat :=
+  segs.foldl (fun n g => g.loads.foldl (fun n l => match l with
+    | .word s' off => if s' = s then max n (off + 3) else n
+    | .const _ => n) n) 0
 
-/-- `verifier.desc`, the descriptor of the child-shape directory `dir`, and `verifier.sembook`, the book for the row of the
-child's opening. -/
-def emit (dir : String) : IO Unit := do
-  let P ← TransparentEmit.buildSteps bin320 dir
-  let B ← P.withOpening
-  let some d := descriptorOf B | throw (IO.userError "the child's verifier has no descriptor")
-  let bytes := d.foldl (init := ByteArray.empty) fun b w => (List.range 8).foldl (init := b) fun b i => b.push (w >>> (8 * i)).toUInt8
-  IO.FS.writeBinFile s!"{dir}/verifier.desc" bytes
-  let book := machineBook B.op.row P.desc
-  -- What `machineBook_is` takes of the opening's regions.
-  unless numbered (TransparentOpening.openingBook B.op.row P.desc openingId).srcs do
-    throw (IO.userError "the opening's regions are not numbered after the verifier's")
-  let regs := book.regions
-  unless regs.all fun r => decide (SemVmLinks.RegionWF book r) do
+/-- **The child of the shape in `dir`.** -/
+def childOf (dir : String) : IO Child := do
+  let { verifier, places, words, .. } ← SolanaSquared.Fold.shape bin192 dir
+  let sh ← LastProofSteps.openingShape dir
+  let start := verifier.openStart
+  let runs := verifier.steps.map (·.prog)
+  -- The values the opening is given come after every word of the exports that a run reads.
+  let g := ((LastProofSteps.streamWords runs []).getD 2 0 + 24) / 25 * 25
+  let op := LastProofSteps.opening sh verifier.rootPos verifier.rootLen g start.cur start.epos verifier.claimOff verifier.claimVars
+  unless op.cur.apos == verifier.close.cur.apos && op.cur.sblocks == verifier.close.cur.sblocks do
+    throw (IO.userError s!"the opening ends at {repr op.cur}, the transcript at {repr verifier.close.cur}")
+  unless op.calls == verifier.allCalls.drop start.ncalls do
+    throw (IO.userError "the opening's duplex calls are not the native verifier's")
+  let some segs := (runs ++ [op.prog]).mapM (lower 2) | throw (IO.userError "a program has no lowering")
+  return {
+    calls := verifier.allCalls, segs
+    sponges := TransparentOpeningNative.sponges bin192 sh, aliases := TransparentOpeningNative.aliases bin192 sh
+    lanes := start.cur.apos
+    wiring := places.wiring.map fun (i, w) => (places.header + i, w)
+    stated := (List.range words).map (places.header + ·)
+    exports := loaded segs 2 }
+
+def bytesOf (d : List Nat) : ByteArray :=
+  d.foldl (init := ByteArray.empty) fun b w => (List.range 8).foldl (init := b) fun b i => b.push (w >>> (8 * i)).toUInt8
+
+/-- `verifier.desc` of the shape in `dir`: a descriptor of which `describes` holds. -/
+def emitChild (dir : String) : IO Unit := do
+  let c ← childOf dir
+  let some d := descriptor c | throw (IO.userError "the child has no descriptor")
+  unless describes (d.map (BitVec.ofNat 64)) c do throw (IO.userError "the descriptor does not read as the child")
+  IO.FS.writeBinFile s!"{dir}/verifier.desc" (bytesOf d)
+  let gates := (c.segs.map (·.gates.length)).sum
+  IO.println s!"{dir}: {d.length} words, {c.calls.length} calls, {c.sponges.length} sponges, {c.segs.length} programs of {gates} gates and {(c.segs.map (·.loads.length)).sum} loads"
+
+/-- `verifier.sembook`. -/
+def emitBook (dir : String) : IO Unit := do
+  let regs := machineBook.regions
+  unless regs.all fun r => decide (SemVmLinks.RegionWF machineBook r) do
     throw (IO.userError "the widths of the book's ports do not agree")
-  IO.FS.writeBinFile s!"{dir}/verifier.sembook" (encodeSemBookWith book regs)
-  B.writePlans dir
-  IO.println s!"{dir}: descriptor {d.length} words, book of {book.srcs.length} regions"
+  IO.FS.writeBinFile s!"{dir}/verifier.sembook" (encodeSemBookWith machineBook regs)
+
+/-- `panzk-verifier-emit <dir> <shape dir>..`: the verifier to `dir`, and to each shape's directory its descriptor. -/
+def main (args : List String) : IO Unit :=
+  match args with
+  | dir :: shapes => do emitBook dir; shapes.forM emitChild
+  | [] => throw (IO.userError "usage: panzk-verifier-emit <dir> <shape dir>..")
 
 end PanZk.Zkvm.TransparentMachine

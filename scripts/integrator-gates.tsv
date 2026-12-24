@@ -688,3 +688,5 @@ census-gpu	dsig-slab	lib	vulkan	a_bank_step_proof_made_on_the_gpu	heavy	DSIG_VUL
 census-gpu	panzk-zkvm	test:sbpf_cpi_join	vulkan	proves_on_the_gpu	light	DSIG_VULKAN_REQUIRE_GPU=1	--ignored --nocapture --test-threads=1
 census	panzk-zkvm	test:slot_receive	lean-native	mainnet_span_is_received	heavy	SOLANA_SPAN_ROOT=/tank/lanes/solspan/capture	--ignored --nocapture
 census	panzk-zkvm	test:solana_fold	-	light_fold_into_one_receipt	heavy	-	--ignored --nocapture
+generic-verifier	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::one_verifier_reads	light	-	--nocapture
+generic-verifier	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::what_a_verified_proof_costs	heavy	-	--nocapture --ignored

@@ -13,7 +13,7 @@ namespace PanZk.Zkvm.TransparentMachine
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.TransparentRun (heapStream extAt)
-open PanZk.Zkvm.TransparentReplay (PermStep padBlock ReplaysFrom)
+open PanZk.Zkvm.TransparentReplay (PermStep padBlock)
 open Dsig.BinField
 
 set_option autoImplicit false
@@ -24,11 +24,14 @@ abbrev Sponge := List (BitVec 64) → Prop
 /-- Word `t` of the heap. -/
 def word (heap : Heap) (t : Nat) : BitVec 64 := heapStream heap 0#64 t
 
-/-- The field value whose five words are the heap's from word `t`. -/
-def valueAt (heap : Heap) (t : Nat) : BinExt320 := extAt (F := bin320) (fun _ => word heap) 0 t
+/-- The value of `GF(2^192)` whose three words are the heap's from word `t`. -/
+def valueAt (heap : Heap) (t : Nat) : bin192.E := extAt (F := bin192) (fun _ => word heap) 0 t
+
+/-- The value whose first word is the heap's word `t`, the others zero. -/
+def aloneAt (heap : Heap) (t : Nat) : bin192.E := bin192.ofLimbs [(word heap t).toNat, 0, 0]
 
 /-- The register file whose register `0` is at cell `file`. -/
-def fileAt (heap : Heap) (file : Nat) (i : Nat) : BinExt320 := valueAt heap (2 * file + 8 * i)
+def fileAt (heap : Heap) (file : Nat) (i : Nat) : bin192.E := valueAt heap (2 * file + 4 * i)
 
 /-- In the book `b` the region `rid` is `src` alone. -/
 def Has (b : SemBook) (rid : Nat) (src : SemSrc) : Prop :=
@@ -79,9 +82,9 @@ theorem gateOf_word (g : Gate) (h : g.fits = true) : gateOf (BitVec.ofNat 64 g.w
   rw [bit 57, bit 58, bit 59, bit 60, toNat_bit k _ e4, toNat_bit s _ e5, toNat_bit t _ e6, toNat_bit z _ e7]
   exact congr (congr (congrArg _ e1) e2) e3
 
-/-- The word address a load's word names, from the main block's word `main` and the arena's word `arena`. -/
-def loadAt (main arena : Nat) (w : BitVec 64) : Nat :=
-  (if w.getLsbD 62 then arena else main) + w.toNat % 2 ^ 48
+/-- The value a load's word names, in the main block whose first word is `main`. -/
+def loadVal (heap : Heap) (main : Nat) (w : BitVec 64) : bin192.E :=
+  if w.getLsbD 62 then aloneAt heap (main + w.toNat % 2 ^ 48) else valueAt heap (main + w.toNat % 2 ^ 48)
 
 /-- The registers the gates of a list take. -/
 def taken (gs : List Gate) : Nat := (gs.filter (!·.z)).length
@@ -105,36 +108,90 @@ def DigestSound (b : SemBook) (heap : Heap) (sponge : Sponge) : Prop :=
 /-- The duplex call a word of the call table is. -/
 def callOf (w : BitVec 64) : Nat × Bool := (w.toNat % 256, w.getLsbD 8)
 
-/-- **The child's duplex**: the calls at the words `k ..< n`, on the words from `a` on, draw the words from `q` on, block by
-block, and leave the state in the 25 words after them (`TransparentReplay.ReplaysFrom`). -/
+/-- **The duplex calls `calls`** from the state `st`, on the heap's words from `a` on: each call absorbs its block, and if it is
+drawn from, the next `17` words from `q` on are the first of its state. -/
+def Duplexed (sponge : Sponge) (heap : Heap) : List (Nat × Bool) → List (BitVec 64) → Nat → Nat → Prop
+  | [], _, _, _ => True
+  | (len, sq) :: rest, st, a, q =>
+    ∃ st', PermStep sponge (padBlock st (fun i => word heap (a + i)) len) st' ∧
+      (sq = true → ∀ i < 17, word heap (q + i) = st'.getD i 0#64) ∧
+      Duplexed sponge heap rest st' (a + len) (q + if sq then 17 else 0)
+
+/-- **The child's duplex**: the calls at the words `k ..< n`. -/
 def ReplaySound (b : SemBook) (heap : Heap) (sponge : Sponge) : Prop :=
-  Has b replayId replaySrc → Has b (replayId + 1) finishSrc →
+  Has b replayId replaySrc →
     ∀ (k n a q : Nat) (st : List (BitVec 64)) (r : SRec), k < n → n < 2 ^ 60 → st.length = 25 →
       (∀ w ∈ wordsOf heap k n, (callOf w).1 ≤ 16) → a + 16 * (n - k) < 2 ^ 60 → q + 17 * (n - k) < 2 ^ 60 →
       Ran b heap sponge replayId k n (st ++ [BitVec.ofNat 64 a, BitVec.ofNat 64 q]) r →
-        ReplaysFrom sponge (fun i => word heap (a + i)) (fun i => word heap (q + i)) ((wordsOf heap k n).map callOf) st 0 0
+        Duplexed sponge heap ((wordsOf heap k n).map callOf) st a q
+
+/-- The state `st` with `17` words of a message absorbed. -/
+def fullBlock (st : List (BitVec 64)) (blk : Nat → BitVec 64) : List (BitVec 64) :=
+  (List.range 25).map fun i => st.getD i 0#64 ^^^ if i < 17 then blk i else 0#64
+
+/-- The state `st` with a message's last `len < 17` words absorbed and its end: the domain word `dom` after them, and the last bit
+of the rate. -/
+def lastBlock (st : List (BitVec 64)) (blk : Nat → BitVec 64) (len : Nat) (dom : BitVec 64) : List (BitVec 64) :=
+  (List.range 25).map fun i =>
+    st.getD i 0#64 ^^^ ((if i < len then blk i else 0#64) ^^^ (if i = len then dom else 0#64) ^^^
+      (if i = 16 then 0x8000000000000000#64 else 0#64))
+
+/-- **A sponge** from the state `st`, with `m` full blocks and a last one of `len` words to absorb from the heap's word `a` on: the `17`
+words after the message are the first of the last state. -/
+def Sponged (sponge : Sponge) (heap : Heap) (len : Nat) (dom : BitVec 64) : Nat → List (BitVec 64) → Nat → Prop
+  | 0, st, a => ∃ st', PermStep sponge (lastBlock st (fun i => word heap (a + i)) len dom) st' ∧
+      ∀ i < 17, word heap (a + len + i) = st'.getD i 0#64
+  | m + 1, st, a => ∃ st', PermStep sponge (fullBlock st fun i => word heap (a + i)) st' ∧ Sponged sponge heap len dom m st' (a + 17)
+
+/-- The words of a sponge's message, and its domain, from its descriptor. -/
+def lenOf (w : BitVec 64) : Nat := w.toNat % 2 ^ 32
+def domOf (w : BitVec 64) : BitVec 64 := w >>> 32
+
+/-- The sponges with the descriptors `ds`, one after another from the heap's word `a`. -/
+def SpongedAll (sponge : Sponge) (heap : Heap) : List (BitVec 64) → Nat → Prop
+  | [], _ => True
+  | d :: ds, a => Sponged sponge heap (lenOf d % 17) (domOf d) (lenOf d / 17) (List.replicate 25 0#64) a ∧
+      SpongedAll sponge heap ds (a + lenOf d + 17)
+
+/-- The words the sponges with the descriptors `ds` take. -/
+def spongeWords (ds : List (BitVec 64)) : Nat := (ds.map fun d => lenOf d + 17).sum
+
+/-- **The trees' sponges**, whose descriptors are the words `k ..< n`. -/
+def TreesSound (b : SemBook) (heap : Heap) (sponge : Sponge) : Prop :=
+  Has b treesId treesSrc → ∀ (k n a : Nat) (r : SRec), k < n → n < 2 ^ 60 → a + spongeWords (wordsOf heap k n) < 2 ^ 60 →
+    Ran b heap sponge treesId k n (List.replicate 25 0#64 ++ [BitVec.ofNat 64 a, 0#64]) r →
+      SpongedAll sponge heap (wordsOf heap k n) a
+
+/-- **The columns**: bit `u` of the word `cols + 64 l + b` is bit `b` of word `l` of the value `u` from `lanes`. -/
+def ColumnsSound (b : SemBook) (heap : Heap) (sponge : Sponge) : Prop :=
+  Has b columnsId columnsSrc → ∀ (lanes cols : Nat) (r : SRec), lanes < 2 ^ 60 → cols < 2 ^ 60 → 2 ∣ cols →
+    Ran b heap sponge columnsId 0 1 [BitVec.ofNat 64 lanes, BitVec.ofNat 64 cols] r →
+      ∀ l < 3, ∀ b < 64, ∀ u < 64, (word heap (cols + 64 * l + b)).getLsbD u = (word heap (lanes + 3 * u + l)).getLsbD b
 
 /-- **The loads** at the cells `p ..< n` give the registers from the cell `pr` on the values their words name. -/
 def LoadsSound (b : SemBook) (heap : Heap) (sponge : Sponge) : Prop :=
-  Has b loadsId loadsSrc → ∀ (p n main arena pr : Nat) (r : SRec), p < n → n < 2 ^ 60 → main < 2 ^ 60 → arena < 2 ^ 60 →
-    4 ∣ pr → pr + 8 * (n - p) < 2 ^ 60 →
-    Ran b heap sponge loadsId p n [BitVec.ofNat 64 main, BitVec.ofNat 64 arena, BitVec.ofNat 64 pr] r →
-      r.ret = BitVec.ofNat 64 (pr + 8 * (n - p)) ∧
-        ∀ j < 2 * (n - p), valueAt heap (2 * pr + 8 * j) = valueAt heap (loadAt main arena (word heap (2 * p + j)))
+  Has b loadsId loadsSrc → ∀ (p n main pr : Nat) (r : SRec), p < n → n < 2 ^ 60 → main < 2 ^ 60 → 2 ∣ pr →
+    pr + 4 * (n - p) < 2 ^ 60 →
+    Ran b heap sponge loadsId p n [BitVec.ofNat 64 main, BitVec.ofNat 64 pr] r →
+      r.ret = BitVec.ofNat 64 (pr + 4 * (n - p)) ∧
+        ∀ j < 2 * (n - p), valueAt heap (2 * pr + 4 * j) = loadVal heap main (word heap (2 * p + j))
 
 /-- **The gates** at the cells `p ..< n` hold of the register file at `file`, the first at register `i`. -/
 def GatesSound (b : SemBook) (heap : Heap) (sponge : Sponge) : Prop :=
-  Has b gatesId gatesSrc → ∀ (p n file i : Nat) (r : SRec), p < n → n < 2 ^ 60 → file < 2 ^ 58 → i + 2 * (n - p) < 2 ^ 57 → 4 ∣ file →
-    Ran b heap sponge gatesId p n [BitVec.ofNat 64 file, BitVec.ofNat 64 (file + 4 * i)] r →
+  Has b gatesId gatesSrc → ∀ (p n file i : Nat) (r : SRec), p < n → n < 2 ^ 60 → file < 2 ^ 58 → i + 2 * (n - p) < 2 ^ 57 → 2 ∣ file →
+    Ran b heap sponge gatesId p n [BitVec.ofNat 64 file, BitVec.ofNat 64 (file + 2 * i)] r →
       let gs := (wordsOf heap (2 * p) (2 * n)).map gateOf
-      r.ret = BitVec.ofNat 64 (file + 4 * (i + taken gs)) ∧ GatesHold (F := bin320) (fileAt heap file) i gs
+      r.ret = BitVec.ofNat 64 (file + 2 * (i + taken gs)) ∧ GatesHold (F := bin192) (fileAt heap file) i gs
 
-/-- **The word checks** at the cells `p ..< n`: the word each names in the block from word `main` is its second word. -/
+/-- **The word checks** at the cells `p ..< n` of the block from word `main`: the word each names is its second word, or the word that
+one names. -/
 def WordsSound (b : SemBook) (heap : Heap) (sponge : Sponge) : Prop :=
   Has b wordsId wordsSrc → ∀ (p n main : Nat) (r : SRec), p < n → n < 2 ^ 60 → main < 2 ^ 60 →
-    (∀ j < n - p, (word heap (2 * (p + j))).toNat < 2 ^ 60) →
     Ran b heap sponge wordsId p n [BitVec.ofNat 64 main] r →
-      ∀ j < n - p, word heap (main + (word heap (2 * (p + j))).toNat) = word heap (2 * (p + j) + 1)
+      ∀ j < n - p,
+        let t := word heap (2 * (p + j))
+        let w := word heap (2 * (p + j) + 1)
+        word heap (main + t.toNat % 2 ^ 48) = if t.getLsbD 62 then word heap (main + w.toNat % 2 ^ 48) else w
 
 #assert_std_axioms gateOf_word
 

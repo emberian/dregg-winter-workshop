@@ -85,6 +85,12 @@ root = "SsqL1Emit"
 name = "ssq-lastproof-emit"
 root = "SsqLastProofEmit"
 
+# The verifier of transparent proofs of every shape, and the descriptor of each shape's directory:
+# `lake exe panzk-verifier-emit <dir> <shape dir>..`.
+[[lean_exe]]
+name = "panzk-verifier-emit"
+root = "VerifierEmit"
+
 [[lean_exe]]
 name = "panzk-passkey-emit"
 root = "PasskeyEmit"

@@ -3,25 +3,32 @@ import PanZk.Zkvm.TransparentMachine
 import PanZk.Zkvm.TransparentReplay
 import PanZk.Zkvm.TransparentOpening
 
-/-! # One book that verifies a child of any shape
+/-! # One book that verifies a transparent proof of any shape
 
 The regions here hold no word of a child's shape. They read it from the heap, as a **descriptor**: the child's duplex
-calls and its verifier's rows (`TransparentMachine.lower`), whose hash the run states. A child's part of the heap is a
-*main block* from cell `base` and the opening's arena. The main block starts with the descriptor and goes on with the
-child's streams and the register files; every position in it is a word of the descriptor, relative to `base`.
+calls, its verifier's rows (`TransparentMachine.lower`), and the sponges of its opening's trees; its hash is what the run
+states. The child is a proof over `GF(2^192)`, its opening by canopies and paths (`TransparentOpeningNative`), and its
+verifier the programs that also the last proof checks (`LastProofHashing.opening` and `TransparentEmit.Steps`).
 
-* region `0` (`entrySrc`), on the descriptor's cell in the main block and `base`: reads the descriptor's head, and calls the regions below;
+A child's part of the heap is a *main block* from cell `base`: the descriptor, the child's streams, the out record and the
+register files. Every position in it is a word of the descriptor, relative to `base`.
+
+* region `0` (`entrySrc`), on the descriptor's cell in the main block and `base`: reads the descriptor's head, and calls the
+  regions below;
 * region `1` (`digestSrc`), a chain: the duplex of the descriptor's blocks, whose last state starts with the four words
   that the main block's *out record* has;
-* regions `2`, `3` (`replaySrc`, `finishSrc`): the child's duplex over its absorbed words, one call a lane, the calls read
-  from the descriptor;
+* region `2` (`replaySrc`): the child's duplex over its absorbed words, one call a lane;
+* region `3` (`treesSrc`): the sponges of the opening's trees, one block a lane;
 * region `4` (`segsSrc`), a chain over the segments of the program, each a call of
 * region `5` (`loadsSrc`), two loads a lane; region `6` (`gatesSrc`), two gates a lane; region `7` (`wordsSrc`), one word
   check a lane;
-* from region `8` on the child's opening, whose program is a function of the row of the plan table alone.
+* region `8` (`columnsSrc`): the columns of the 64 values the opening absorbs first, 64 bits of them a lane.
 
-A segment's registers are four cells each, from a cell that is a multiple of four: a value's five words and three that
-nothing reads. -/
+A segment's registers are two cells each, from an even cell: a value's three words and one that nothing reads.
+
+**Products.** A value of `GF(2^192)` is a polynomial of degree below three over `GF(2^64)`. The product of two has degree
+below five, so in `GF(2^320)`, whose modulus has degree five, it is their product as polynomials, and its remainder modulo
+`Y^3 + Y + 1` is a sum of its words (`reduce3`). -/
 
 namespace PanZk.Zkvm.TransparentMachine
 
@@ -32,11 +39,12 @@ set_option autoImplicit false
 
 def digestId : Nat := 1
 def replayId : Nat := 2
+def treesId : Nat := 3
 def segsId : Nat := 4
 def loadsId : Nat := 5
 def gatesId : Nat := 6
 def wordsId : Nat := 7
-def openingId : Nat := 8
+def columnsId : Nat := 8
 
 /-! ## The chains -/
 
@@ -100,64 +108,120 @@ def replaySrc : SemSrc :=
     let sNext ← SP.add sCur (← SP.and sq (← SP.const 17#64))
     let k1 ← SP.addK k 1#64
     let more ← SP.ltu k1 n
-    let last ← SP.not more
-    let fin ← SP.addK self 1#64
-    let _ ← SP.callC last fin sNext one out
     let _ ← SP.callNext more self k1 n (out ++ [aNext, sNext])
     pure one
 
-/-- The state after the last call is the 25 words after the drawn ones, where the opening's transcript starts: word
-address `arg0`. -/
-def finishSrc : SemSrc :=
-  SP.regionC (replayId + 1) "verifier_replay_finish" 1 25 do
-    let one ← SP.const 1#64
-    let at_ ← SP.arg0
+/-- A lane is a block of a sponge. `arg0` the word address of the sponge's descriptor, `arg1` that of the last one's end;
+carried the state, the word address of the sponge's message and how many words of it are absorbed. A descriptor is the
+message's words, and its domain byte from bit `32` on. After a message are the `17` words the sponge gives, and then the next
+sponge's message. -/
+def treesSrc : SemSrc :=
+  SP.regionC treesId "verifier_trees" 1 27 do
+    let one ← SP.const 1#64; let z ← SP.const 0#64
+    let hi80 ← SP.const 0x8000000000000000#64
+    let c17 ← SP.const 17#64
+    let self ← SP.const (BitVec.ofNat 64 treesId)
+    let k ← SP.arg0; let n ← SP.arg1
     let st ← (List.range 25).mapM SP.carryIn
-    SP.trapIf (← neqWords (← arenaWordsDyn one at_ 25) st)
+    let a ← SP.carryIn 25; let c ← SP.carryIn 26
+    let desc := (← arenaWordsDyn one k 1).getD 0 z
+    let len ← SP.and desc (← SP.const 0xFFFFFFFF#64)
+    let dom ← SP.shr desc 32
+    let left ← SP.sub len c
+    let last ← SP.ltu left c17
+    let msg ← arenaWordsDyn one (← SP.add a c) 17
+    let mut permIn : List Nat := []
+    for i in List.range 25 do
+      if i < 17 then
+        let ic ← SP.const (BitVec.ofNat 64 i)
+        let mw ← SP.and (← SP.ltu ic left) (msg.getD i z)
+        let pw ← SP.and (← SP.eq ic left) dom
+        let x ← SP.xor (st.getD i z) (← SP.xor mw pw)
+        permIn := permIn ++ [← if i = 16 then do SP.xor x (← SP.and last hi80) else pure x]
+      else
+        permIn := permIn ++ [st.getD i z]
+    let out ← SP.perm permIn
+    let at_ ← SP.add a len
+    let gives ← arenaWordsDyn last at_ 17
+    SP.trapIf (← SP.and last (← neqWords gives (out.take 17)))
+    let on ← SP.not last
+    let st' ← out.mapM fun x => SP.and on x
+    let a' ← SP.mux last (← SP.add at_ c17) a
+    let c' ← SP.and on (← SP.add c c17)
+    let k' ← SP.add k (← SP.and last one)
+    let more ← SP.ltu k' n
+    let _ ← SP.callNext more self k' n (st' ++ [a', c'])
     pure one
 
-/-- The five words of the register whose cell is `p`, a multiple of four. -/
-def readReg (en p : Nat) : SP (List Nat) := do
-  let c1 ← SP.const 1#64; let c2 ← SP.const 2#64
-  let (w0, w1) ← SP.consRead en p
-  let (w2, w3) ← SP.consRead en (← SP.xor p c1)
-  let (w4, _) ← SP.consRead en (← SP.xor p c2)
-  pure [w0, w1, w2, w3, w4]
+/-- A lane has the 64 columns of word `arg0` of the 64 values from word address `lanes`: bit `u` of column `b` is bit `b` of
+value `u`'s word. They are the words from address `cols + 64 arg0` on, `cols` even. -/
+def columnsSrc : SemSrc :=
+  SP.regionC columnsId "verifier_columns" 1 2 do
+    let one ← SP.const 1#64; let three ← SP.const 3#64
+    let self ← SP.const (BitVec.ofNat 64 columnsId)
+    let l ← SP.arg0
+    let lanes ← SP.carryIn 0; let cols ← SP.carryIn 1
+    let a ← SP.add lanes l
+    let xs ← (List.range 64).mapM fun u => do
+      return (← arenaWordsDyn one (← SP.addK a (BitVec.ofNat 64 (3 * u))) 1).getD 0 0
+    let ys ← transpose64 xs
+    let c ← SP.add cols (← SP.shl l 6)
+    SP.trapIf (← neqWords ys (← readCells one (← SP.shr c 1) 32))
+    let l1 ← SP.addK l 1#64
+    let more ← SP.ltu l1 three
+    let _ ← SP.callNext more self l1 one [lanes, cols]
+    pure one
 
-/-- Two loads a lane. `arg0` the cell of their words, `arg1` the last's end; carried the word address of the main block and
-of the opening's arena, and the cell of the next register. A load's word is a word address in the block, or with bit `62`
-one in the arena. The chain returns the cell after its last register. -/
+/-- The three words of the register whose cell is `p`, an even one. -/
+def readReg (en p : Nat) : SP (List Nat) := do
+  let c1 ← SP.const 1#64
+  let (w0, w1) ← SP.consRead en p
+  let (w2, _) ← SP.consRead en (← SP.xor p c1)
+  pure [w0, w1, w2]
+
+/-- Two loads a lane. `arg0` the cell of their words, `arg1` the last's end; carried the word address of the main block and the
+cell of the next register. A load's word is a word address in the block, of a value's three words, or with bit `62` of its
+first, the others zero. The chain returns the cell after its last register. -/
 def loadsSrc : SemSrc :=
-  SP.regionC loadsId "verifier_loads" 1 3 do
-    let one ← SP.const 1#64; let four ← SP.const 4#64
+  SP.regionC loadsId "verifier_loads" 1 2 do
+    let one ← SP.const 1#64; let two ← SP.const 2#64
     let self ← SP.const (BitVec.ofNat 64 loadsId)
     let p ← SP.arg0; let n ← SP.arg1
-    let main ← SP.carryIn 0; let arena ← SP.carryIn 1; let pr ← SP.carryIn 2
+    let main ← SP.carryIn 0; let pr ← SP.carryIn 1
     let lo ← SP.const 0xFFFFFFFFFFFF#64
     let (x, y) ← SP.consRead one p
     let mut r := pr
     let mut bads : List Nat := []
     for w in [x, y] do
-      let from_ ← SP.mux (← SP.shr w 62) arena main
-      let ws ← arenaWordsDyn one (← SP.add from_ (← SP.and w lo)) 5
-      bads := bads ++ [← neqWords ws (← readReg one r)]
-      r ← SP.add r four
+      let more ← SP.not (← SP.bit0 (← SP.shr w 62))
+      let ws ← arenaWordsDyn one (← SP.add main (← SP.and w lo)) 3
+      let w1 ← SP.and more (ws.getD 1 0)
+      let w2 ← SP.and more (ws.getD 2 0)
+      bads := bads ++ [← neqWords [ws.getD 0 0, w1, w2] (← readReg one r)]
+      r ← SP.add r two
     SP.trapIf (← orAll bads)
     let p1 ← SP.addK p 1#64
     let more ← SP.ltu p1 n
-    let ret ← SP.callNext more self p1 n [main, arena, r]
+    let ret ← SP.callNext more self p1 n [main, r]
     SP.mux more ret r
+
+/-- The words of the remainder modulo `Y^3 + Y + 1` of a polynomial of degree below five. -/
+def reduce3 (p : List Nat) : SP (List Nat) := do
+  let r0 ← SP.xor (p.getD 0 0) (p.getD 3 0)
+  let r1 ← SP.xor (← SP.xor (p.getD 1 0) (p.getD 3 0)) (p.getD 4 0)
+  let r2 ← SP.xor (p.getD 2 0) (p.getD 4 0)
+  pure [r0, r1, r2]
 
 /-- Two gates a lane. `arg0` the cell of their words, `arg1` the last's end; carried the cell of register `0` and of the
 next register. A gate's word has `x`, `y`, `w` in nineteen bits each, then `κ`, `s`, `t`, `z`. The chain returns the cell
 after its last register. -/
 def gatesSrc : SemSrc :=
   SP.regionC gatesId "verifier_gates" 1 2 do
-    let one ← SP.const 1#64; let four ← SP.const 4#64
+    let one ← SP.const 1#64; let two ← SP.const 2#64; let zr ← SP.const 0#64
     let self ← SP.const (BitVec.ofNat 64 gatesId)
     let p ← SP.arg0; let n ← SP.arg1
     let file ← SP.carryIn 0; let pr ← SP.carryIn 1
-    let field ← SP.const 0x1FFFFC#64
+    let field ← SP.const 0xFFFFE#64
     let (u, v) ← SP.consRead one p
     let mut r := pr
     let mut bads : List Nat := []
@@ -165,9 +229,9 @@ def gatesSrc : SemSrc :=
       let opnd := fun (sh : PanZk.Zkvm.WordCompile.ShiftOp) => do
         readReg one (← SP.add file (← SP.and (← SP.shift g sh) field))
       let flag := fun (i : UInt8) => do SP.bit0 (← SP.shr g i)
-      let x ← opnd (.sll 2)
-      let y ← opnd (.srl 17)
-      let w ← opnd (.srl 36)
+      let x ← opnd (.sll 1)
+      let y ← opnd (.srl 18)
+      let w ← opnd (.srl 37)
       let s ← flag 58; let t ← flag 59; let z ← flag 60
       let k ← SP.and (← SP.shr g 57) one
       -- What of `y` and of `w` is in the product, and what is added to it.
@@ -178,55 +242,67 @@ def gatesSrc : SemSrc :=
       let f ← (x.zip y1).mapM fun (a, b) => SP.xor a b
       let f0 ← SP.xor (f.getD 0 0) k
       let h0 ← SP.xor (w1.getD 0 0) one'
-      let prod ← SP.extToWords (← SP.extMul (← SP.extFromWords (f.set 0 f0)) (← SP.extFromWords (w1.set 0 h0)))
+      let prod ← SP.extToWords (← SP.extMul (← SP.extFromWords [f0, f.getD 1 0, f.getD 2 0, zr, zr])
+        (← SP.extFromWords [h0, w1.getD 1 0, w1.getD 2 0, zr, zr]))
       let yw ← ((y.zip y1).zip (w.zip w1)).mapM fun ((a, a1), (b, b1)) => do SP.xor (← SP.xor a a1) (← SP.xor b b1)
-      let val ← (prod.zip yw).mapM fun (a, b) => SP.xor a b
+      let val ← ((← reduce3 prod).zip yw).mapM fun (a, b) => SP.xor a b
       let at_ ← SP.mux z file r
       bads := bads ++ [← neqWords val (← readReg one at_)]
-      r ← SP.add r (← SP.and (← SP.not z) four)
+      r ← SP.add r (← SP.and (← SP.not z) two)
     SP.trapIf (← orAll bads)
     let p1 ← SP.addK p 1#64
     let more ← SP.ltu p1 n
     let ret ← SP.callNext more self p1 n [file, r]
     SP.mux more ret r
 
-/-- One word check a lane: `arg0` the cell of a word address in the main block and the word there, `arg1` the last's end;
-carried the word address of the block. -/
+/-- One word check a lane: `arg0` the cell of a word address in the main block and a word, `arg1` the last's end; carried the
+word address of the block. The block's word at the address is the word, or, with bit `62` of the address, the block's word
+at the word. -/
 def wordsSrc : SemSrc :=
   SP.regionC wordsId "verifier_words" 1 1 do
     let one ← SP.const 1#64
     let self ← SP.const (BitVec.ofNat 64 wordsId)
     let p ← SP.arg0; let n ← SP.arg1
     let main ← SP.carryIn 0
+    let lo ← SP.const 0xFFFFFFFFFFFF#64
     let (t, w) ← SP.consRead one p
-    let v ← arenaWordsDyn one (← SP.add main t) 1
-    SP.trapIf (← neqWords v [w])
+    let v ← arenaWordsDyn one (← SP.add main (← SP.and t lo)) 1
+    let same ← SP.bit0 (← SP.shr t 62)
+    let u ← arenaWordsDyn same (← SP.add main (← SP.and w lo)) 1
+    let want ← SP.mux same (u.getD 0 0) w
+    SP.trapIf (← neqWords v [want])
     let p1 ← SP.addK p 1#64
     let more ← SP.ltu p1 n
     let _ ← SP.callNext more self p1 n [main]
     pure one
 
-/-- A lane is a segment. `arg0` its record's cell, `arg1` the last's end; carried the main block's cell, the arena's, and
-the cell of its register `0`. The record is three pairs of cells in the block, first and end: of the loads, of the gates
-and of the word checks. -/
+/-- A lane is a segment. `arg0` its record's cell, `arg1` the last's end; carried the main block's cell and the cell of its
+register `0`. The record is three pairs of cells in the block, first and end: of the loads, of the gates and of the word
+checks. -/
 def segsSrc : SemSrc :=
-  SP.regionC segsId "verifier_segments" 1 3 do
+  SP.regionC segsId "verifier_segments" 1 2 do
     let one ← SP.const 1#64
     let self ← SP.const (BitVec.ofNat 64 segsId)
-    let p ← SP.arg0; let n ← SP.arg1
-    let main ← SP.carryIn 0; let arena ← SP.carryIn 1; let file ← SP.carryIn 2
-    let rec_ ← readCells one p 3
-    let at_ := fun i => SP.add main (rec_.getD i 0)
-    let w ← SP.shl main 1; let aw ← SP.shl arena 1
-    let r1 ← SP.callC one (← SP.const (BitVec.ofNat 64 loadsId)) (← at_ 0) (← at_ 1) [w, aw, file]
+    let rec_ ← readCells one 0 3
+    let w ← SP.shl 2 1
+    let kl ← SP.const (BitVec.ofNat 64 loadsId)
+    let a0 ← SP.add 2 (rec_.getD 0 0)
+    let a1 ← SP.add 2 (rec_.getD 1 0)
+    let r1 ← SP.callC one kl a0 a1 [w, 3]
     let g ← SP.ltu (rec_.getD 2 0) (rec_.getD 3 0)
-    let r2 ← SP.callC g (← SP.const (BitVec.ofNat 64 gatesId)) (← at_ 2) (← at_ 3) [file, r1]
+    let kg ← SP.const (BitVec.ofNat 64 gatesId)
+    let a2 ← SP.add 2 (rec_.getD 2 0)
+    let a3 ← SP.add 2 (rec_.getD 3 0)
+    let r2 ← SP.callC g kg a2 a3 [3, r1]
     let r ← SP.mux g r2 r1
     let c ← SP.ltu (rec_.getD 4 0) (rec_.getD 5 0)
-    let _ ← SP.callC c (← SP.const (BitVec.ofNat 64 wordsId)) (← at_ 4) (← at_ 5) [w]
-    let p1 ← SP.addK p 4#64
-    let more ← SP.ltu p1 n
-    let _ ← SP.callNext more self p1 n [main, arena, r]
+    let kw ← SP.const (BitVec.ofNat 64 wordsId)
+    let a4 ← SP.add 2 (rec_.getD 4 0)
+    let a5 ← SP.add 2 (rec_.getD 5 0)
+    let _ ← SP.callC c kw a4 a5 [w]
+    let p1 ← SP.addK 0 4#64
+    let more ← SP.ltu p1 1
+    let _ ← SP.callNext more self p1 1 [2, r]
     pure one
 
 /-! ## The entry -/
@@ -234,33 +310,12 @@ def segsSrc : SemSrc :=
 /-- The descriptor's first word, less its number of blocks. -/
 def magic : Nat := 0x5356443100000000
 
-/-- The words of a descriptor's head. Cells are in the main block. -/
-structure Head where
-  blocks : Nat
-  /-- The descriptor's own cell. -/
-  self : Nat
-  /-- Word addresses: the calls, first and end; the absorbed words; the drawn ones. -/
-  calls : Nat × Nat
-  absorbed : Nat
-  drawn : Nat
-  /-- Cells: the segments' records, first and end; the first register; the out record. -/
-  segs : Nat × Nat
-  file : Nat
-  out : Nat
-  /-- For whoever lays a block out: the word address of the exports, and the block's end, a cell. -/
-  exports : Nat
-  stop : Nat
-  deriving Repr
-
-def Head.words (h : Head) : List Nat :=
-  [magic + h.blocks, h.self, h.calls.1, h.calls.2, h.absorbed, h.drawn, h.segs.1, h.segs.2, h.file, h.out, h.exports, h.stop, 0, 0, 0, 0]
-
 /-- `arg0` the descriptor's cell in the main block, `arg1` the block's cell. Returns the out record's cell in the block. -/
 def entrySrc : SemSrc :=
   SP.region 0 "verifier" 1 do
     let one ← SP.const 1#64; let z ← SP.const 0#64
     let at_ ← SP.add 1 0
-    let h ← readCells one at_ 5
+    let h ← readCells one at_ 8
     let mask ← SP.const 0xFFFFFFFF#64
     let blocks ← SP.and (h.getD 0 0) mask
     let high ← SP.xor (h.getD 0 0) blocks
@@ -279,23 +334,21 @@ def entrySrc : SemSrc :=
     let _ ← SP.callC one kr c0 c1 (List.replicate 25 z ++ [a, q])
     let s0 ← SP.add 1 (h.getD 6 0); let s1 ← SP.add 1 (h.getD 7 0); let f ← SP.add 1 (h.getD 8 0)
     let ks ← SP.const (BitVec.ofNat 64 segsId)
-    let _ ← SP.callC one ks s0 s1 [1, z, f]
-    let ko ← SP.const (BitVec.ofNat 64 openingId)
-    let _ ← SP.callC one ko z z []
+    let _ ← SP.callC one ks s0 s1 [1, f]
+    let t0 ← SP.add main2 (h.getD 11 0); let t1 ← SP.add main2 (h.getD 12 0); let t ← SP.add main2 (h.getD 13 0)
+    let kt ← SP.const (BitVec.ofNat 64 treesId)
+    let _ ← SP.callC one kt t0 t1 (List.replicate 25 z ++ [t, z])
+    let l ← SP.add main2 (h.getD 14 0); let c ← SP.add main2 (h.getD 15 0)
+    let kc ← SP.const (BitVec.ofNat 64 columnsId)
+    let _ ← SP.callC one kc z one [l, c]
     pure (h.getD 9 0)
 
-/-- The verifier's regions before the opening's. -/
-def machineSrcs : List SemSrc :=
-  [entrySrc, digestSrc, replaySrc, finishSrc, segsSrc, loadsSrc, gatesSrc, wordsSrc]
-
-/-- **The verifier** of children whose table is opened by the row `r` with the descriptor words `desc`. -/
-def machineBook (r : Dsig.ConcreteSecurity.BinPcsPlan.Row) (desc : List Nat) : SemBook :=
+/-- **The verifier** of transparent proofs over `GF(2^192)`. -/
+def machineBook : SemBook :=
   { name := "verifier", hashKind := .turboShake12, rootMode := .retWord,
-    srcs := machineSrcs ++ (TransparentOpening.openingBook r desc openingId).srcs }
+    srcs := [entrySrc, digestSrc, replaySrc, treesSrc, segsSrc, loadsSrc, gatesSrc, wordsSrc, columnsSrc] }
 
-/-! ## The descriptor -/
-
-def upTo (k n : Nat) : Nat := (n + k - 1) / k * k
+/-! ## A gate's word -/
 
 /-- A gate's word. -/
 def Gate.word (g : Gate) : Nat :=
@@ -303,72 +356,5 @@ def Gate.word (g : Gate) : Nat :=
 
 /-- Whether a gate's registers fit its word. -/
 def Gate.fits (g : Gate) : Bool := g.x < 2 ^ 19 && g.y < 2 ^ 19 && g.w < 2 ^ 19
-
-/-- The registers a segment takes. -/
-def Seg.registers {F : ChallengeField} (s : Seg F) : Nat := s.loads.length + (s.gates.filter (!·.z)).length
-
-/-- Streams a child's program reads: the absorbed words, the drawn ones and the state after them, the exports, and the
-opening's arena (stream `3`). The first three have these many words. -/
-structure Streams3 where
-  absorbed : Nat
-  drawn : Nat
-  exports : Nat
-
-/-- **The descriptor** of a child: its duplex calls up to the opening and its verifier's segments, as the words of the
-main block's start. `none` when a gate's register does not fit, or a constant is not found. -/
-def descriptor (calls : List (Nat × Bool)) (segs : List (Seg bin320)) (n : Streams3) : Option (List Nat) := do
-  guard (segs.all fun s => s.gates.all (·.fits) && s.loads.length % 2 == 0 && s.gates.length % 2 == 0)
-  -- Segments with the same gates have one copy of them.
-  let shared := segs.foldl (init := (#[] : Array (List Gate))) fun acc s => if acc.contains s.gates then acc else acc.push s.gates
-  let consts := segs.foldl (init := (#[] : Array bin320.E)) fun acc s => s.loads.foldl (init := acc) fun acc l => match l with
-    | .const c => if acc.contains c then acc else acc.push c
-    | .word .. => acc
-  let sum (l : List Nat) := l.foldl (· + ·) 0
-  -- Cells of the parts.
-  let callsAt := 8
-  let segsAt := callsAt + upTo 2 calls.length / 2
-  let loadsAt := segsAt + 4 * segs.length
-  let gatesAt := loadsAt + sum (segs.map (·.loads.length / 2))
-  let wordsAt := gatesAt + sum (shared.toList.map (·.length / 2))
-  let constsAt := wordsAt + sum (segs.map (·.words.length))
-  let len := upTo 16 (2 * constsAt + 5 * consts.size)
-  -- What follows the descriptor.
-  let absorbedAt := len
-  let drawnAt := absorbedAt + upTo 2 n.absorbed
-  let exportsAt := drawnAt + upTo 2 n.drawn
-  let out := upTo 2 ((exportsAt + upTo 2 n.exports) / 2)
-  let file := upTo 4 (out + 2)
-  let stop := file + 4 * sum (segs.map (·.registers))
-  let origin (s off : Nat) : Option Nat := match s with
-    | 0 => if off < n.absorbed then some (absorbedAt + off) else none
-    | 1 => if off < n.drawn then some (drawnAt + off) else none
-    | 2 => if off < n.exports then some (exportsAt + off) else none
-    | _ => none
-  let load : Load bin320 → Option Nat
-    | .const c => (consts.findIdx? (· == c)).map fun i => 2 * constsAt + 5 * i
-    | .word 3 off => some (2 ^ 62 + off)
-    | .word s off => origin s off
-  let head : Head :=
-    { blocks := len / 16, self := 0, calls := (2 * callsAt, 2 * callsAt + calls.length), absorbed := absorbedAt, drawn := drawnAt,
-      segs := (segsAt, loadsAt), file, out, exports := exportsAt, stop }
-  let mut out : Array Nat := (head.words ++ calls.map fun (c : Nat × Bool) => c.1 + if c.2 then 256 else 0).toArray
-  let pad (a : Array Nat) (cell : Nat) : Array Nat := a ++ Array.replicate (2 * cell - a.size) 0
-  out := pad out segsAt
-  let mut l := loadsAt
-  let mut w := wordsAt
-  let starts := shared.toList.foldl (init := (#[], gatesAt)) fun (acc, c) g => (acc.push c, c + g.length / 2)
-  for s in segs do
-    let g ← (shared.findIdx? (· == s.gates)).bind (starts.1[·]?)
-    out := out ++ #[l, l + s.loads.length / 2, g, g + s.gates.length / 2, w, w + s.words.length, 0, 0]
-    l := l + s.loads.length / 2
-    w := w + s.words.length
-  for s in segs do out := out ++ (← s.loads.mapM load).toArray
-  for g in shared do out := out ++ (g.map Gate.word).toArray
-  for s in segs do
-    for (st, off, x) in s.words do out := out ++ #[← origin st off, x.toNat]
-  for c in consts do out := out ++ (c.val.map (·.val)).toArray
-  out := pad out (len / 2)
-  guard (out.size == len)
-  return out.toList
 
 end PanZk.Zkvm.TransparentMachine

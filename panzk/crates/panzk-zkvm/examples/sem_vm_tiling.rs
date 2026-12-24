@@ -1,7 +1,7 @@
 //! Where the bits of a `sem_vm` table go (`dsig-v2/notes/tiling.md`, section 1).
 //!
 //! `cargo run --profile test -p panzk-zkvm --example sem_vm_tiling [tree|merkle] [sizes...]`
-//! `cargo run --profile test -p panzk-zkvm --example sem_vm_tiling child [q22|static-reads|fold]...`: the book that verifies a
+//! `cargo run --profile test -p panzk-zkvm --example sem_vm_tiling child [q22|static-reads]...`: the book that verifies a
 //! transparent proof, run on one, region by region.
 //!
 //! For each workload, every segment of the plain table and of the hiding layout
@@ -12,11 +12,8 @@
 //! committed table is the dense table of their pieces; the hiding layout is not tiled, so its
 //! axes are read from the segment names, and the size of a tiling of it is an estimate.
 
-use dsig_binfield::{BinTarget, Destination};
 use dsig_slab::{Layout, Pad, SegId};
-use panzk_zkvm::sem_vm::{HashSpongeKind, SemBinPcsPolicy, SemExecution, SemOutcome, SemVmProgram};
-use panzk_zkvm::solana_squared::step::{fold, step_book};
-use panzk_zkvm::verifier_machine::Descriptor;
+use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmProgram};
 use panzk_zkvm::transparent_child::{TransparentChild, q22_leaf_child, static_reads_child};
 
 /// What the entries of an axis past its live extent hold.
@@ -320,8 +317,8 @@ fn merkle_path(arena: &mut Vec<u64>, depth: usize) -> (u64, u64) {
     (leaf_ptr, next)
 }
 
-/// What the verifier of the transparent proof `child` costs, region by region: the book emitted for its shape
-/// (`transparent_runs.sembook` of `dir`, where there is one), and the one that reads the shape from its heap.
+/// What the verifier of the transparent proof `child` costs, region by region, by the book emitted for its shape
+/// (`transparent_runs.sembook` of `dir`).
 fn child_report(dir: &str, child: &TransparentChild<'_>) {
     let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm")).join(dir);
     let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{}: {e}", dir.join(name).display()));
@@ -349,19 +346,8 @@ fn child_report(dir: &str, child: &TransparentChild<'_>) {
         }
         report(book, &prog, &exec);
     };
-    if dir.join("transparent_runs.sembook").exists() {
-        let (arena, descriptor) = trace.arena(&exports, &opening);
-        run("transparent_runs.sembook", (arena, descriptor, 0));
-    }
-    if dir.join("verifier.sembook").exists() {
-        let descriptor = Descriptor::from_bytes(&read("verifier.desc")).expect("the child's descriptor");
-        let block = descriptor.main_block(&trace, &exports, &opening).expect("the child's main block");
-        let mut arena = opening.clone();
-        arena.resize(arena.len().next_multiple_of(8), 0);
-        let main = arena.len() as u64 / 2;
-        arena.extend(block);
-        run("verifier.sembook", (arena, 0, main));
-    }
+    let (arena, descriptor) = trace.arena(&exports, &opening);
+    run("transparent_runs.sembook", (arena, descriptor, 0));
 }
 
 fn main() {
@@ -370,11 +356,6 @@ fn main() {
         for a in &args[1..] {
             match a.as_str() {
                 "q22" => child_report("transparent_q22", &q22_leaf_child().expect("the q22 leaf")),
-                "fold" => {
-                    let c = fold::form::child().expect("the fold's child");
-                    let child = TransparentChild { program: step_book(), statement: c.statement, policy: SemBinPcsPolicy::new(BinTarget::Everyday80, Destination::Chain), proof: c.proof };
-                    child_report("solana_squared_fold", &child);
-                }
                 "static-reads" => child_report("transparent_static_reads", &static_reads_child().expect("the static-reads child")),
                 other => panic!("no child {other}"),
             }
