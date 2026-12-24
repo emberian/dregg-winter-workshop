@@ -416,7 +416,8 @@ fn the_guide_s_client_signs_what_the_node_checks() {
     }
 }
 
-/// However many accounts somebody makes, the next one is given something, and the house's quotes are paid from elsewhere.
+/// After eight thousand accounts, six times as many as whole gifts would have been enough for, the next one is still given a hundred times the fee of an
+/// order. The house's quotes are paid from elsewhere.
 #[test]
 fn the_house_s_gifts_shrink_with_their_purse() {
     let (n, ..) = two();
@@ -427,14 +428,15 @@ fn the_house_s_gifts_shrink_with_their_purse() {
     assert_eq!(with(2 * left), Some(GIVES));
     assert_eq!(with(2 * left + 2), Some(GIVES.map(|n| n / 2)));
     assert_eq!(with(8 * left), Some(GIVES.map(|n| n / 4)));
-    // The purse as the gifts take it, until it has given a thousand times a thousand.
-    let (mut left, mut gifts) = (e.gifts, 0u64);
-    while gifts < 1_000_000 {
+    // The purse as the gifts take it.
+    let mut left = e.gifts;
+    for _ in 0..8_000 {
         let halvings = (0..).find(|k| left >= e.gifts >> k >> 1).unwrap();
         let gift = GIVES[0] >> halvings;
-        assert!(gift != 0 && gift <= left);
-        (left, gifts) = (left - gift, gifts + 1);
+        assert!((100 * 5_000..=left).contains(&gift), "{gift} of {left}");
+        left -= gift;
     }
+    assert!(6 * (e.gifts / GIVES[0]) < 8_000);
     assert_eq!(n.has(&holding(&e.house, 0), NATIVE)[0], 1_000 * i128::from(SOL));
 }
 

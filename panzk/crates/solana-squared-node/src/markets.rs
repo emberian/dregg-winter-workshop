@@ -258,8 +258,9 @@ impl MarketsEnv {
     }
 
     /// What the house gives the next account: lamports and tokens. Anybody makes as many accounts as they like, so once an account is no limit, and the
-    /// gift goes with what is left: [`GIVES`], and half as much each time that half of the purse is gone. Whoever comes late gets less, and not nothing.
-    /// A deposit from L1 to the purse fills it again.
+    /// gift goes with what is left: [`GIVES`], and half as much each time that half of the purse is gone. So the purse
+    /// of a new network lasts for some 20,000 accounts, where the whole gift each time would have emptied it at 1,333, and the last ones get next to nothing:
+    /// while accounts are free that is delay and no cure. A deposit from L1 to the purse fills it again.
     pub(crate) fn gives(&self, l: &Ledger) -> Option<[u64; 2]> {
         let left = l.get(&holding(&self.house, GIFTS)).map_or(0, |a| net(&a.holds(), NATIVE));
         let (mut of, mut gift) = (self.gifts, GIVES);
