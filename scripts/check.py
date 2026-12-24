@@ -1174,7 +1174,7 @@ def layer_loop():
             (top / x).mkdir(parents=True)
         inner = 'set -e; mount -t overlay overlay -o "volatile,userxattr,lowerdir=$1,upperdir=$2/u,workdir=$2/w" "$3"; shift 3; exec "$@"'
         with open(LOGS / f"{name}.out", "w") as out:
-            return subprocess.run(scope(f"dwwfollow-{name}-{os.getpid()}-{int(time.time())}", 14, 7200, 100, [*NEW_MOUNTS, "bash", "-c", inner, "_", ":".join(stack), str(top), str(W / "rust"), *argv]),
+            return subprocess.run(scope(f"dwwfollow-{name}-{os.getpid()}-{int(time.time())}", 14, 7200, 1000, [*NEW_MOUNTS, "bash", "-c", inner, "_", ":".join(stack), str(top), str(W / "rust"), *argv]),
                                   stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
     lib = {}
     while True:
@@ -1205,7 +1205,7 @@ def layer_loop():
                 lib = {k: got[k] for k in ("red", "closure", "dir", "errors")}
                 STATE["good"] = STATE["good"] if got["red"] else c
             n = GENS / f"rust-{stamp}-{c[:9]}.json"
-            n.with_suffix(".new").write_text(json.dumps({"commit": c, "at": time.time(), "layers": stack, "good": STATE["good"], **(lib or got)}))
+            n.with_suffix(".new").write_text(json.dumps({"commit": c, "at": time.time(), "layers": stack, "good": STATE["good"], "tests": done.get("tests") is not None or stage == "tests", **(lib or got)}))
             n.with_suffix(".new").replace(n)
             done[stage] = mark
             log(f"rust {c[:9]}: {stage} exit {got['rc']}, {round(time.time() - t0)} s, {len(stack)} layers, red {got['red'][:6]}")
@@ -1418,6 +1418,8 @@ def quote(line):
     age = I.git("rev-list", "--count", f"{json.loads(js[-1].read_text())['commit']}..refs/heads/main").strip() if js else ""
     ahead = sum(min(r["est"], 1800) for r in rs if size(r) == kind and not r.get("began")) + sum(max(30, r["est"] - time.time() + r["began"]) for r in rs if size(r) == kind and r.get("began"))
     n = places(kind)
+    if SECOND and req["do"] == "test" and not (js and json.loads(js[-1].read_text()).get("tests")):
+        n = 0                                                 # its test build is not there yet: a test would compile everything
     print(json.dumps({"wait": 1e9 if not n or not js else 0 if same < n else ahead / n, "est": req["est"], "behind": age, "mine": any(topic(r) == topic(req) and r["lane"] == req["lane"] for r in rs)}))
 
 
