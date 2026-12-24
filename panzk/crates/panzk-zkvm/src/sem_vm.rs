@@ -5164,6 +5164,12 @@ impl SemVmProgram {
         self.assemble_in(exec, self.shape_of(room, true, false, false))
     }
 
+    /// The shape of the tables [`Self::assemble_with_room`] makes in `room`.
+    #[cfg(test)]
+    pub(crate) fn shape_in_room(&self, room: &SemTileCounts) -> SemTraceShape {
+        self.shape_of(room, true, false, false)
+    }
+
     fn assemble_in(&self, exec: &SemExecution, shape: SemTraceShape) -> Result<SemPlainTable, SemVmError> {
         let entry = self.entry_system(false);
         let layout = self.build_plain_layout(&shape)?;

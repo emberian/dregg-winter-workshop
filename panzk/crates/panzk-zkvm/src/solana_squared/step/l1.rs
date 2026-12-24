@@ -451,6 +451,27 @@ pub(super) fn shape_is(name: &str, files: Vec<(&'static str, String)>) {
     }
 }
 
+/// The proof the emitter read of the room `name` was of the form of the runs of `program` in `room`, of which `exec` is the one it
+/// recorded: the table's layout, the opening's numbers and the statement. No proof is made, so this is for rooms whose proofs are
+/// large. What a verifier of that form reads and draws is recorded again for the smaller rooms ([`shape_is`]), and L1's check of a
+/// proof in the room itself fails when a word is not where the emitter saw it.
+#[cfg(test)]
+pub(super) fn form_is(name: &str, program: &'static SemVmProgram, exec: &SemExecution, room: &SemTileCounts) {
+    let read = |file: &str| {
+        let path = room_at(name).join(file);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let form = crate::transparent_child::Form::of(program, &super::fold::policy().over::<BinExt192>(), &exec.statement, &program.shape_in_room(room)).unwrap();
+    let text = read("shape.txt");
+    let [first, after, last] = &form.shape;
+    let rest = text.split_once('\n').expect("a comment").1.strip_prefix(first.as_str()).expect("the first lines of shape.txt");
+    assert!(rest.contains(&format!("\n{after}")) && rest.ends_with(&format!("\n{last}")), "{name}/shape.txt: scripts/emit-all panzk/solana-squared-l1");
+    let (from, words) = &form.header;
+    let header = read("header.txt");
+    let emitted = header.lines().skip(1 + from).take(words.len()).map(|l| u64::from_str_radix(l.split_once(" 0x").unwrap().1, 16).unwrap());
+    assert!(emitted.eq(words.iter().copied()), "{name}/header.txt: scripts/emit-all panzk/solana-squared-l1");
+}
+
 #[cfg(test)]
 #[path = "l1_tests.rs"]
 pub(super) mod tests;

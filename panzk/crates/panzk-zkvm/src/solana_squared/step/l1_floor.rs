@@ -47,7 +47,7 @@ mod tests {
 
     use super::super::super::self_upgrade::interface;
     use super::super::super::vault::{FloorInterface, FloorSpec};
-    use super::super::l1::shape_is;
+    use super::super::l1::form_is;
     use super::*;
     use crate::vk_refine::CircuitDesc;
     use crate::zklean::{ZkLeanTables, parse_zlpub};
@@ -108,11 +108,11 @@ mod tests {
         assert!((1..=2).contains(&first(3)));
     }
 
-    /// The shape the emitter reads is the room's.
+    /// The proof the emitter reads is of the room's form.
     #[test]
-    fn the_shape_is_the_rooms() {
+    fn the_form_is_the_rooms() {
         let face = interface(&artifacts()).unwrap();
         let (_, _, wit) = statement(&face, "zklean_vaultfloor_fixed");
-        shape_is(ROOM, shape_files(face.env(), &wit).unwrap());
+        form_is(ROOM, zklean_semvm_program(), &wit.execute(face.env()).unwrap().0, &room());
     }
 }

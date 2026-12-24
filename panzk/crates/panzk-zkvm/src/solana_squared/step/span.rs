@@ -181,12 +181,13 @@ mod tests {
         assert_eq!(span.batches().last().unwrap().post, at.root());
     }
 
-    /// The shape the emitter reads of the room for spans is that room's.
+    /// The proof the emitter reads of the room for spans is of that room's form.
     #[test]
-    fn the_shape_is_the_rooms() {
-        use super::super::l1::{ROOMS, shape_is};
+    fn the_form_is_the_rooms() {
+        use super::super::l1::{ROOMS, form_is};
         let room = ROOMS.iter().find(|r| r.0 == "span").unwrap().1;
-        shape_is("span", room.shape_files().unwrap());
+        let exec = room.full().unwrap().run().unwrap();
+        form_is("span", super::super::step_book(), &exec, &SemTileCounts::of(&exec));
     }
 
     /// A batch left out, one twice, one of another instance: refused when it is added, and a tape made with one anyway does not run.
