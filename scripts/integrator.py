@@ -1275,6 +1275,11 @@ def batch(c, wide=None, asked=False, alone=False):
         if len(gs) > 1:
             got = run_merged(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "batch")
         for n, g in enumerate(gs):
+            if FORGE and not asked and g["id"] not in got and time.time() - t0 > BATCH_S and S["head"] != c:
+                with LOCK:                   # one by one takes minutes; the newest commit's batch goes first
+                    left[0] -= 1
+                    dropped[0] += 1
+                continue
             res = got.get(g["id"]) or MEMORY.run(g["id"], lambda cap: run_gate(src, g, g["exes"], cap, LIGHT_S, d / f"gate-{i:03d}-{n}-{g['name']}.log", "batch", 4))
             long = res.pop("long", False) or res["status"] in ("oom", "timeout") or (g["id"] not in got and res["secs"] > SLOW_S)
             with LOCK:
