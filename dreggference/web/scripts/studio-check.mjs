@@ -36,7 +36,14 @@ async function person(who, at, phone = false) {
     if (await locator.first().isVisible()) return true;
     const no = page.locator(".outcome[data-is=failed]:not(:empty)"); if (await no.count()) { await shot("fails"); throw new Error(`${who}: ${what}: the page says: ${await no.first().innerText()}`); }
   });
-  const opens = async () => { await go(""); await press("Open an account here"); await shows(page.locator(".balance"), "an account"); };
+  // Where notes hold the money, the page of the markets makes the public account and puts test money into it.
+  const opens = async () => {
+    await go("");
+    const here = page.getByRole("button", { name: "Open an account here", exact: true }), wallet = page.getByRole("button", { name: "Open wallet", exact: true });
+    await here.or(wallet).first().waitFor();
+    if (await here.count()) { await press("Open an account here"); return shows(page.locator(".balance"), "an account"); }
+    await go("markets"); await press("Get test money"); await shows(page.getByText("3 SOL", { exact: true }), "test money");
+  };
   return { who, page, sent, press, go, shot, shows, opens };
 }
 /** Neither as text, nor in hex, nor as the bytes themselves. */
@@ -51,13 +58,13 @@ try {
   step("ana and ben have accounts");
 
   await ana.go("names");
-  await ana.page.getByLabel("Name").nth(1).fill(name); await ana.press("Take it");
+  await ana.page.locator("section[aria-label=\"Take a name\"] input").first().fill(name); await ana.press("Take it");
   await ana.shows(ana.page.getByText("It is yours."), "her name"); await ana.shot("1-has-a-name");
   step(`ana is @${name}`);
 
   // --- Looking her up ---
   await eve.go("names");
-  const ask = async (u, who) => { await u.page.getByLabel("Name").first().fill("@" + who); await u.press("Look it up"); await u.shows(u.page.locator(".answer"), "an answer"); return looks(u); };
+  const ask = async (u, who) => { await u.page.locator("section[aria-label=\"Look somebody up\"] input").first().fill("@" + who); await u.press("Look it up"); await u.shows(u.page.locator(".answer"), "an answer"); return looks(u); };
   await ask(eve, name); await eve.shows(eve.page.locator(".who strong", { hasText: "@" + name }), "ana"); await eve.shot("1-finds-ana");
   // The same requests, for a name that is there and for one that is not.
   await eve.page.reload(); const there = await ask(eve, name); await eve.page.reload(); const gone = await ask(eve, other);

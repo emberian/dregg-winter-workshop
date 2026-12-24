@@ -131,7 +131,11 @@ export class Node {
   /** Whether an account's identity would take a verifier; with no address, whether a wallet's would. It signs nothing and changes nothing. */
   judgeVerifier(address: string | undefined, verifier: string, certificate: string): Promise<Judged & { verifier: Verifier }> { return this.#ask("/verifier/check", JSON.stringify({ address: address ?? null, verifier, certificate })); }
   /** What the network's venues ask of a credential, and what is to be had there. */
-  credentials(): Promise<NodeDesk> { return this.#ask("/credentials"); }
+  async credentials(): Promise<NodeDesk> {
+    const d = await this.#ask<NodeDesk | null>("/credentials");
+    if (!d) throw new Error("This network has no credentials.");
+    return d;
+  }
   /** The issuer's list, whole. */
   issuerList(): Promise<NodeTree> { return this.#ask("/credentials/tree"); }
   /** The gated pool's association sets, whole. */
@@ -155,7 +159,11 @@ export class Node {
     throw r.status === 409 ? new Changed(why) : new Error("The node: " + why);
   }
   /** One of the node's `MempoolAction`s, answered with a receipt. */
-  submit(action: Record<string, unknown>): Promise<Receipt> { const body = actionJson(action); return this.#ask(body.length > 400_000 ? "/improve" : "/submit", body); }
+  submit(action: Record<string, unknown>): Promise<Receipt> {
+    // What has certificates in it has a way of its own through the front, with room for them; and an account's small moves go with the others.
+    const body = actionJson(action), certified = action.kind === "bounty_improve" || action.kind === "agile_create" || action.kind === "agile_move" && body.length > 400_000;
+    return this.#ask(certified ? "/improve" : "/submit", body);
+  }
 }
 
 type Info = { lamports: number; owner: string; data: [string, "base64"] } | null;

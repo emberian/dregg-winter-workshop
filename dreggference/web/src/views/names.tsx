@@ -109,6 +109,6 @@ export function Names(p: { chain: Chain; session: Session }) {
           <Match when={f().of === null}><p>Nobody has <strong>@{f().name}</strong>. The directory shows the two names around the gap where it would be.</p></Match>
           <Match when={true}><p>Nobody has taken a name on this network yet, says the node.</p></Match></Switch></div><Seen of={f().how} /></>}</Show>
       </Panel></div>
-      <div class="stack"><Show when={session.view()?.account} fallback={<Panel title="Take a name"><p class="empty">A name goes with an account. <a href="#/">Open yours first</a>.</p></Panel>}><YourName chain={p.chain} session={session} /></Show>
+      <div class="stack"><Show when={session.view()?.account} fallback={<Panel title="Take a name"><p class="empty">A name goes with an account. <a href={p.chain.runs().notes ? "#/crossing" : "#/"}>Open yours first</a>.</p></Panel>}><YourName chain={p.chain} session={session} /></Show>
         <Show when={session.me()}><Panel title="People you saved" note="What you call them is kept in this browser. A name that looks like one of these is refused, and you are warned when a saved name has another owner."><People session={session} pick={pick} pay="Look up" /></Panel></Show></div></div></>;
 }

@@ -231,8 +231,8 @@ impl Update {
                 vec![effect(Level::Pay, "Pays", n), info("The contract", account(&solana_key(&contract.0), &me.public_key.0)), fee],
             ),
             What::Earn { contract } => (
-                "Be paid by a contract",
-                vec![effect(Level::Receive, "Receives", n), info("From the contract", account(&solana_key(&contract.0), &me.public_key.0))],
+                "Be paid",
+                vec![effect(Level::Receive, "Receives", n), info("From", account(&solana_key(&contract.0), &me.public_key.0))],
             ),
             What::Agent { agent, deed } => {
                 if self.fee.0 != 0 {

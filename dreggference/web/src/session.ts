@@ -280,7 +280,7 @@ export function createSession(chain: Chain) {
     /** Whether the account's address may be given out, and about how many seconds are left if not. */
     addressReady: (): { done: boolean; seconds: number } => !ADDRESS_AFTER_SETTLEMENT ? { done: true, seconds: 0 } : since() === undefined ? { done: false, seconds: 0 } : chain.settles(since()!),
     /** The address of the wallet's account here, in hex. */
-    accountKey: () => mine().here(),
+    accountKey: () => mine().here(), dealsAt: () => mine().dealsAt(),
     /** Whether the wallet is the extension, which has a window of its own. */
     hasExtension: () => extension() !== undefined && !keeper,
     holds,

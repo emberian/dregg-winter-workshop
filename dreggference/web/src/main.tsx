@@ -46,7 +46,11 @@ const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/,
 
 function App() {
   const chain = createChain(), session = createSession(chain), [route, setRoute] = createSignal(read());
-  const view = () => NAMES[route().view] ? route().view : views(chain)[0]!;
+  const view = () => {
+    const v = NAMES[route().view] ? route().view : chain.network()?.oneTime === false ? "cash" : "wallet";
+    // Each network has one of the two for its money, and a link to the other's leads there.
+    return v === "wallet" && chain.network()?.oneTime === false ? "cash" : v;
+  };
   /** What this page needs and the network does not have. */
   const lacks = () => { const need = NEEDS[view()]; return need && !chain.runs()[need] ? need : undefined; };
   addEventListener("hashchange", () => { setRoute(read()); scrollTo(0, 0); });
@@ -57,7 +61,7 @@ function App() {
   createEffect(() => { if (view() !== "docs") document.title = NAMES[view()] + " - Solana²"; });
   const open = doing(() => session.start("new"));
   // Not every network has an issuer of credentials.
-  const [issues] = createResource(() => chain.network()?.vault, () => chain.node().credentials().then(() => true, () => false));
+  const [issues] = createResource(() => chain.runs().names && chain.network()?.vault, () => chain.node().credentials().then(() => true, () => false));
   const light = () => { const l = chain.state()?.batches; return l && l !== "0" ? "batch " + count(BigInt(l) - 1n) : "no batches yet"; };
   return <>
     <a class="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById("main")!.focus(); }}>Skip to content</a>

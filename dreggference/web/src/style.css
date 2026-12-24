@@ -183,7 +183,7 @@ td[data-ruling=CLEAN] { color: var(--good); font-weight: 580; } td[data-ruling=S
 .picture { display: block; width: 100%; aspect-ratio: 1; image-rendering: pixelated; border-radius: 6px; background: var(--well); }
 .covered { display: grid; place-items: center; padding: 12px; border: 1px dashed var(--line); color: var(--soft); font-size: 13px; text-align: center; }
 .easel { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; }
-.easel .facts { grid-template-columns: minmax(0, 1fr) auto; }
+.easel .facts { grid-template-columns: minmax(5.5em, auto) minmax(0, 1fr); }
 .easel .settings, .panel > .settings { margin-top: 16px; }
 .easel .actions { margin-top: 16px; }
 .picture + .facts { margin-top: 16px; }

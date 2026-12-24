@@ -75,10 +75,12 @@ function One(p: { chain: Chain; session: Session; a: Agent }) {
   /** The visitor's own account, opened and with something in it. */
   const ready = async (needs: bigint) => {
     if (!session.me()) await session.start("new");
+    await session.refresh();
     if (!session.view()?.account) await session.act(l => l.open());
-    setMine(await session.accountKey());
+    setMine(await session.dealsAt());
     const has = () => { const v = session.view()?.account; return v && !("error" in v) ? BigInt(v.lamports) : 0n; };
-    if (has() < needs) await session.act(l => l.faucet());
+    // Where notes hold the money, the account that deals with agents is made out of the public one.
+    if (has() < (needs || (chain.runs().notes ? 1_000_000n : 0n))) await session.act(l => chain.runs().markets ? l.gift() : l.faucet());
   };
   const send = doing(async () => {
     const n = units(asks(), 9), fee = BigInt(a().least_fee);
