@@ -57,19 +57,37 @@ pub fn confine(ports: &[u16]) -> Result<(), String> {
 /// Only Linux has a way for it that needs no rights.
 #[cfg(not(target_os = "linux"))]
 pub fn confine(_: &[u16]) -> Result<(), String> {
-    eprintln!("not confined: this system is not Linux");
+    eprintln!("not confined, for this system is not Linux: it serves this machine alone");
     Ok(())
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use std::net::{TcpListener, TcpStream};
+/// Whether a process that listens at `at`, behind the proxies `behind`, may do so on a system that can confine none: it is reached from this machine alone.
+pub fn may_listen(at: std::net::IpAddr, behind: &[std::net::IpAddr], confines: bool) -> Result<(), String> {
+    if confines || at.is_loopback() && behind.is_empty() {
+        return Ok(());
+    }
+    Err("this system cannot confine a process, so what strangers can reach does not run on it (Linux 6.7 or later does). For this machine alone, listen on 127.0.0.1 and name no proxy".into())
+}
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn strangers_are_served_by_a_confined_process_alone() {
+        let [here, here6, all, net] = ["127.0.0.1", "::1", "0.0.0.0", "10.0.0.7"].map(|a| a.parse().unwrap());
+        assert!([here, here6].into_iter().all(|a| super::may_listen(a, &[], false).is_ok()));
+        assert!([all, net].into_iter().all(|a| super::may_listen(a, &[], false).is_err() && super::may_listen(a, &[], true).is_ok()));
+        // A proxy on this machine brings strangers.
+        assert!(super::may_listen(here, &[here], false).is_err() && super::may_listen(here, &[here], true).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_confined_thread_reads_no_file_and_reaches_the_named_ports_alone() {
-        let (one, other) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (one, other) = (bind(), bind());
         let (one, other) = (one.local_addr().unwrap(), other.local_addr().unwrap());
         std::thread::spawn(move || {
+            use std::net::TcpStream;
             assert!(std::fs::read("/etc/hostname").is_ok() && TcpStream::connect(other).is_ok());
             super::confine(&[one.port()]).unwrap();
             for r in [std::fs::read("/etc/hostname").map(drop), std::fs::read_dir("/").map(drop), std::fs::write("/tmp/confined", "x"), TcpStream::connect(other).map(drop)] {

@@ -33,7 +33,7 @@ use crate::deploy::role_config;
 use crate::l1::{L1Adapter as _, SolanaRpcL1Client, associated_token_address, sealed_key_digest, vault_address};
 
 #[derive(Debug, Parser)]
-#[command(name = "solana-squared", about = "Makes, runs and looks after a SolanaSquared network")]
+#[command(name = "solana-squared", version = crate::BUILD, about = "Makes, runs and looks after a SolanaSquared network")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,

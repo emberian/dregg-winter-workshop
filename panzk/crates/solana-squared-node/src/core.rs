@@ -1569,7 +1569,7 @@ impl NodeCore {
     pub fn status(&self) -> Value {
         let c = &self.common;
         let mut v = json!({
-            "role": self.role.as_str(), "peer": self.peer_id, "epoch": c.terms.as_ref().map_or(c.com.roster.epoch, |t| t.last().epoch), "next_entry_signed_by": c.terms.as_ref().map(Terms::signers), "epoch_ends": c.terms.as_ref().map(|t| c.env.shares.numbers(t.last().epoch).end), "certified_seq": c.views.last_key_value().map(|v| *v.0),
+            "role": self.role.as_str(), "build": crate::BUILD, "peer": self.peer_id, "epoch": c.terms.as_ref().map_or(c.com.roster.epoch, |t| t.last().epoch), "next_entry_signed_by": c.terms.as_ref().map(Terms::signers), "epoch_ends": c.terms.as_ref().map(|t| c.env.shares.numbers(t.last().epoch).end), "certified_seq": c.views.last_key_value().map(|v| *v.0),
             "l1_seq": c.l1.as_ref().map(|l| l.seq), "l1_slot": c.l1_slot, "wal_records": self.wal.next_seq(), "wal_bytes": self.wal.bytes(),
             "chain": c.chain.as_ref().map(|k| {
                 let (s, slot) = (k.tip().summary, k.slot(c.l1_slot));

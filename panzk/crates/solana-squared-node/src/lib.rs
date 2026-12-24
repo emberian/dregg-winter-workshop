@@ -60,3 +60,9 @@ pub mod terms;
 pub mod vault_program;
 pub mod wal;
 pub mod wire;
+
+/// Of which commit this program is, as whoever built it said (`SSQ_COMMIT`).
+pub const BUILD: &str = match option_env!("SSQ_COMMIT") {
+    Some(commit) => commit,
+    None => "a build that names no commit",
+};
