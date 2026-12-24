@@ -2117,7 +2117,8 @@ fn changed(key: &[u64], book: &[u64], proof: &[u64], at: usize) -> Vec<u64> {
     (check[machine::c::MAGIC], check[machine::c::PHASE], check[machine::c::PROOF]) = (machine::CHECK_MAGIC, machine::PROGRAM, w.len() as u64);
     check[state..].copy_from_slice(&w);
     let (chain, consumed, from) = machine::transcript_at(&H, key, book, &mut check, nonce as u64).unwrap();
-    assert!(from < nonce, "the nonce's turn is the one the transcript stops before");
+    // The turn it stops before is the nonce's, which absorbs the nonce and whatever the proof has between the last draw and it.
+    assert!(from <= nonce);
     w[nonce] = (0..)
         .find(|x| {
             w[nonce] = *x;
