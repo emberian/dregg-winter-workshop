@@ -1856,7 +1856,7 @@ fn envelope_binding_bytes(
 }
 
 /// Causal bit-by-bit witness solver for `mul_rows`-free Lean `WPRG` v1 circuits.
-/// Reads every constraint strictly from the decoded Lean `WordCircuitBundle`.
+/// Reads every constraint strictly from the `WordCircuitBundle` that Lean's bytes decode to.
 fn solve_causal_lean_wprg_witness(
     bundle: &WordCircuitBundle,
     inputs: &[u64; 25],

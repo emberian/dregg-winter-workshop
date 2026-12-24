@@ -1,0 +1,50 @@
+# Names that scripts/check_cited_names.py does not ask for. One a line; what follows the name is for the reader.
+#
+# Of other projects:
+BitVec.sshiftRight                              Lean's own library
+Bank::new_from_parent                           agave
+Entry::is_tick                                  agave
+MerkleTree::try_new_with_len                    agave
+MigrationStatus::should_have_alpenglow_ticks    agave
+VoteInstruction::TowerSync                      agave
+pqtr_sched::Master                              pqtr
+target_a::c_generic_heap_harness                pancake
+#
+# Dead: the Rust was removed or renamed and the Lean comment still names it. Whoever next changes such a Lean file corrects the comment and takes the line
+# out; a change of these comments alone would build most of dsig-v2/lean again. Nothing is added here.
+ArxCo::region_vars                                           ArxSkipSound.lean
+BurnGovernor::burn_ref_fp                                    ChainBlock.lean, DpwtForkChoice.lean
+BurnGovernor::next_burn_ema_fp                               ChainBlock.lean, DpwtForkChoice.lean
+ChainState::required_target                                  ChainBlock.lean
+ChainState::work_per_burned_unit                             ChainBlock.lean, ConsensusTicketSound.lean, DpwtForkChoice.lean
+DepositTerms::encode_184                                     UnimodularPool5Bridge.lean
+DepositTerms::terms_tag                                      UnimodularPool5Bridge.lean
+Fft32::layers_portable                                       SparseDealing.lean
+JointRoundParams::round_entry                                ThreeCustodianNoise.lean
+Local::in_step_v                                             DispatchLocal.lean, DispatchLocalSound.lean
+Lower::alloc_ranged                                          WeldGadgets.lean, WeldRegion.lean
+Lower::word_op                                               WeldGadgets.lean, WeldRegion.lean
+Party::auth_open_pair                                        AuthenticatedShares.lean
+Query::evaluate_at                                           CycleDegree.lean, CycleSound.lean, UnifiedDyn.lean
+SingleServerProfile::standard128_4layer_flooded60            singleServerN2048P21.lean
+SlottedEGraph::extract_hypergraph                            Extract.lean
+SqueezeCheckSpec::eval_weight_lifted                         KeyWeight.lean
+TranscriptCheckSpec::eval_public_target_lifted               KeyWeight.lean
+TranscriptCheckSpec::eval_weight_lifted                      KeyWeight.lean
+Wiring::eval_weight_at_rho                                   TransparentWiring.lean
+Wiring::fix_subword                                          WiringForms.lean
+Wiring::weights_in                                           TransparentWiring.lean
+cmlwe_hints::pack_i16                                        BernsteinAndEveryday80.lean
+dark_pouw::chain::asert_scale_target                         ChainBlock.lean
+dsig_field::poly::fold_low                                   HonestRounds.lean
+dsig_keccak_gkr::lift_block_point                            Tiling.lean
+dsig_slab::intmul::cubic_step                                Compose.lean, IntMulSound.lean
+dsig_slab::word_ops::prove_product_rows                      ArxSkipSound.lean
+gadgets::emit_sumcheck_deg2_rows                             Chain.lean
+p3_native_hiding::make_rows                                  P3HidingFast.lean
+p3_native_hiding::tests::s03_tape_at_a_fixed_seed            P3HidingRunMain.lean
+p3_native_wire::prove_terms                                  P3HidingMaps.lean
+skip::final_weights                                          ArxC.lean, ArxSkipSound.lean
+ternary_bonsai::construct_hadamard_hypergraph                Bonsai.lean
+transparent_child::pointer_link_parameters                   TransparentLinks.lean
+zku1_sub::tests::write_kats                                  Zku1SemVmVerifier.lean

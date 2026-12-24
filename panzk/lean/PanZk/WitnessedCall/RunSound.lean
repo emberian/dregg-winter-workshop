@@ -125,8 +125,8 @@ on the advice listed at its position with `CallFacts` of the record it returned,
 record holds the fold of their roots from the starting words.
 
 Who discharges the hypotheses: `hsem`, `SemVmLinkChecks.trace_sound_real` for an accepted proof of
-`runBook`; `hentry`, `hok`, the statement's entry region and outcome
-(`witnessed_call::run::check_run_statement`). The anchor gate is `runBook_anchors`. -/
+`runBook`; `hentry`, `hok`, the statement's entry region and outcome,
+which whoever verifies compares (`run_sealed`). The anchor gate is `runBook_anchors`. -/
 theorem runBook_sound (mem : Heap) (rec : SRec)
     (hsem : BookSem runBook mem realSponge rec) (hentry : rec.region = BitVec.ofNat 64 58)
     (hok : rec.status = 0#64) :
@@ -252,12 +252,14 @@ outcome `Ok`, `arg1` the number of calls and the settled root `runRoot t ds` giv
 transcript (`Transcript.Sealed realPrimitives t`: witnesses under which every call satisfies
 `Holds realPrimitives`), or a located hash break between the execution and the verifier (`RunBreak`).
 
-Who discharges the hypotheses:
-* the verifier's Rust, on public data: `hd` (per call: the signed statement parsed with pqtlsn's
+Who discharges the hypotheses. No one Rust function does: the checks below are made one after the other by the test
+`tests/witnessed_run.rs` of `panzk-zkvm`, and `hcarry` by none, since that test looks for a carried commitment anywhere in a later
+layout and not at the hole that the carry names.
+* the verifier, on public data: `hd` (per call: the signed statement parsed with pqtlsn's
   functions and its signatures checked by `verify_signed_statement`, the server identity, the
   record commitments, the template's layout, the reveals), `hchain` (`run::check_chain`),
   `hcarry` (each carry's two commitments in the public templates and reveals), and `hentry`,
-  `hok`, `hn`, `hroot` (`run::check_run_statement`, which recomputes `runRoot` as
+  `hok`, `hn`, `hroot` (the statement against `runRoot`, which is
   `run::run_settled_root` over `call_settled_root` of each call); `hlen`, one data item a call;
 * the proof system: `hsem` over `realSponge`, `SemVmLinkChecks.trace_sound_real` for an accepted
   proof of `runBook` (`prove_sembook_sound`'s premise; the book's anchor gate is the theorem

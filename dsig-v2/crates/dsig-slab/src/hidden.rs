@@ -43,7 +43,7 @@
 //! Padded messages, the `w'`, `t'` and `z` of the products, and the opening's view of the linear
 //! queries. With each pad used once, the padded messages are uniform and independent of the
 //! witness; for two witnesses and fixed verifier coins, shifting the pads by the difference of the
-//! clear messages maps one view onto the other (Lean `padded_view_simulator`; Rust
+//! clear messages maps one view onto the other (Lean `HiddenAlgebra.view_shift`; Rust
 //! `the_pads_of_one_witness_explain_the_view_of_another`). The queries' values are functions of
 //! that view. The rest is the opening's own zero knowledge for linear queries.
 

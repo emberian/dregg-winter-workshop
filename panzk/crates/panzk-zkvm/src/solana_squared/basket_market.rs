@@ -21,7 +21,7 @@
 //!
 //! **An open market** has no roster (Lean `PanZk.Zkvm.BasketStores`). Its orders are opened when they are paid for, and a batch is resolved with
 //! every deposit that waits for it or not at all: so nobody chooses who takes part, nobody signs, and nobody is passed over (Lean
-//! `open_market_fills_all`). It has no venue. Who resolves a batch still chooses among fills that are worth the same to orders at their own limit.
+//! `open_market_passes_nobody`). It has no venue. Who resolves a batch still chooses among fills that are worth the same to orders at their own limit.
 //!
 //! **Stores.** In a step ledger an account holds lamports and one other asset. So a market of many goods has a [`Store`] for each: an account
 //! that moves only by what a leg of the market in the same transaction leaves to its stores ([`super::fission::Book::settle`]). What the market and its
