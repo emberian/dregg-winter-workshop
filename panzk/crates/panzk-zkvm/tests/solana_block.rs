@@ -1205,9 +1205,11 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
         load()
     );
 
-    // Slots per second over the second half of the finishes (the workers all busy by then), with
-    // each slot received and without; the first sets the lag runs' intervals.
-    let half = slots / 2;
+    // Slots per second over the last finishes (the workers all busy by then), with each slot received
+    // and without; the first sets the lag runs' intervals. The workers finish about together, so what is
+    // counted starts and ends at a whole round of them: half a round more counts slots in no time.
+    let half = (slots / 2).next_multiple_of(workers);
+    assert!(half < slots && slots.is_multiple_of(workers), "two rounds of the {workers} workers at least, and whole ones");
     let throughput = |receive: bool| {
         let mark = service_mark();
         reset_peak();
