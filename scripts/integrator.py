@@ -71,6 +71,7 @@ BUILD_MEM, BUILD_JOBS = ("19G", 13) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that has not run
 WIDE_S = 3600                                        # hbox starts a batch this often while heavy gates wait
+ALONE_S = 1800                                       # forge builds the standalone workspaces at most this often: minutes, while requests wait
 FEATURES_S = 4 * 3600                                # gates of a feature set are built this often
 GATES = "scripts/integrator-gates.tsv"
 # No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
@@ -828,7 +829,7 @@ def build(src, commit, gates, d, crates, ws, last):
         what = man if man != "Cargo.toml" else one or f"{len(crates)} crates"
         want = {tuple(t) for g in gs for t in g["targets"]}
         pick = [one] if one else sorted(crates) if man == "Cargo.toml" else []
-        said, secs, peak, jobs = {}, 0, 0, BUILD_JOBS if man == "Cargo.toml" else 4
+        said, secs, peak, jobs = {}, 0, 0, BUILD_JOBS if man == "Cargo.toml" else 10 if FORGE else 4
 
         def leave_out(c, kind, name):
             """Without this target; for a library, without its crate and, unless only its tests fail, what is built from it."""
@@ -1240,7 +1241,7 @@ def batch_loop():
             if then:
                 then.pop(0)
                 diff = changed(S["alone"], pick) if S["alone"] else None
-                if (diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)) and batch(pick, alone=True):
+                if time.time() - max((b["at"] for b in S["batches"] if b["id"].endswith("s")), default=0) > ALONE_S and (diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)) and batch(pick, alone=True):
                     S["alone"] = pick
                 continue
             if S["emitted"] and rev() != tested:
