@@ -162,6 +162,12 @@ impl<L: Level> WarmSlotProver<L> {
         rng: &mut XofRng,
     ) -> Result<Self, String> {
         let e = |err: dsig_sidecar::sidecar::SidecarError| format!("{err:?}");
+        // The stream's steps are written together, so the first answers for the format of all.
+        #[cfg(feature = "lean-native")]
+        {
+            let bank = first_capture.bank()?;
+            super::written_by_this_lean(first_capture.slot, 0, &bank.shape, &bank.slcl)?;
+        }
         let t_lay = Instant::now();
         let ranks = first_capture.ranks()?;
         let epoch_num = first_capture.slot / 432_000;

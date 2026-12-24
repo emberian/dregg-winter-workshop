@@ -421,10 +421,11 @@ fn ledgers_inside_ledgers_are_one_proof() {
 /// keys makes no proof.
 #[test]
 fn a_root_is_checked_as_l1_checks() {
-    use super::super::l1::{Programs, tests::check_in};
+    use super::super::fold::{FoldBook, ROOT};
+    use super::super::l1::{Opening1, Programs, tests::check_in};
     let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
     let keys = keys();
-    let root = ClosingBook::read_root(sem_vm, &keys).unwrap();
+    let root = FoldBook::read_root(sem_vm, &keys).unwrap();
     let first = swap(false);
     // The batch of a swap, whose claim is left, and a tick after it.
     let two = first.after.clone();
@@ -432,10 +433,9 @@ fn a_root_is_checked_as_l1_checks() {
     t.tick();
     let second = t.prove_child("open", [32; 32]).unwrap().0;
     let both = fold_book().prove_child(&INST, &keys, &[&first.batch, &second], [31; 32]).unwrap();
-    let left = vec![Shown::Left; both.claims.len()];
     assert_eq!(both.claims.len(), 1);
     let t = std::time::Instant::now();
-    let p = root.prove_l1(&INST, &keys, &both, &left, Opening1::EVERYDAY, [33; 32]).unwrap();
+    let p = root.prove_l1(&INST, &keys, &both, Opening1::EVERYDAY, [33; 32]).unwrap();
     println!("proved in {:.1?}", t.elapsed());
     let s = both.statement();
     assert_eq!((&p.statement.args[..], p.statement.pre_root, p.statement.settled_root, &p.statement.outs), (&s.args[..4], s.pre_root, s.settled_root, &s.outs));
@@ -450,6 +450,6 @@ fn a_root_is_checked_as_l1_checks() {
         assert!(check_in(&key, &programs.book, &words, 1_300_000, None).is_err(), "word {at}");
     }
     let others = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), [descriptor("open"), descriptor("small")]);
-    assert!(root.prove_l1(&INST, &others, &both, &left, Opening1::EVERYDAY, [33; 32]).is_err());
-    assert!(closing_book().prove_l1(&INST, &keys, &both, &left, Opening1::EVERYDAY, [33; 32]).is_err());
+    assert!(root.prove_l1(&INST, &others, &both, Opening1::EVERYDAY, [33; 32]).is_err());
+    assert!(fold_book().prove_l1(&INST, &keys, &both, Opening1::EVERYDAY, [33; 32]).is_err());
 }

@@ -183,6 +183,19 @@ fn from_dirs(var: &str, name: &str) -> Option<Vec<u8>> {
     dirs.split(':').map(|d| std::path::Path::new(d).join(name)).find(|p| p.is_file()).map(|p| std::fs::read(p).unwrap())
 }
 
+/// The slot's own bank step `stem` under `$SOLANA_BLOCK_DIR`: its circuit, vector and run order. With
+/// `lean-native` a tree-opened one has to be what this tree's Lean writes, so that no layout of an
+/// earlier day is measured.
+fn own_step(slot: u64, stem: &str) -> Option<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> {
+    let at = |ext: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{stem}.{ext}"));
+    let (slcl, vec, slrn) = (at("slcl")?, at("vec")?, at("slrn"));
+    #[cfg(feature = "lean-native")]
+    if stem == "solana_bank_step_open" {
+        panzk_zkvm::solana_slot::written_by_this_lean(slot, 0, &at("shape").unwrap_or_default(), &slcl).unwrap();
+    }
+    Some((slcl, vec, slrn))
+}
+
 /// The epoch's key table and the slot's fast certificate: the epoch proved once on the 644 key
 /// copies of the rank map, the certificate on that proof's committed table; a fresh receiver
 /// takes the keys from the epoch's stakes in the carrier's `SOLCAP01` sidecar, the bits, signature
@@ -646,11 +659,10 @@ fn bank_proof(slcl: &[u8], vec: &[u8], slrn: Option<&[u8]>) -> (f64, f64, usize,
 /// 482,658,242's compressions by its price per compression.
 fn bank(slot: u64, rows: &mut Vec<Row>) {
     let th = threads() as f64;
-    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
     let own = [("solana_bank_step_open", "Solana.OpenStep.stepCircuit_step", "changed chunks opened"), ("solana_bank_step", "Solana.Step.stepCircuit_step", "every image hashed whole")]
         .into_iter()
-        .find_map(|(stem, st, how)| Some((at(&format!("{stem}.slcl"))?, at(&format!("{stem}.vec"))?, at(&format!("{stem}.slrn")), st, how)));
-    if let Some((slcl, vec, slrn, statement, how)) = own {
+        .find_map(|(stem, st, how)| Some((own_step(slot, stem)?, st, how)));
+    if let Some(((slcl, vec, slrn), statement, how)) = own {
         let (p, v, b, mb, arx, words, w) = bank_proof(&slcl, &vec, slrn.as_deref());
         rows.push(Row {
             part: "bank: lattice hash and bank hash",
@@ -1018,12 +1030,11 @@ fn stream(work: &SlotWork, slots: usize, workers: usize, interval: f64, receive:
 #[ignore = "needs the slot's bank step in SOLANA_BLOCK_DIR"]
 fn bank_step_witness_check_time() {
     let slot = slot();
-    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
-    let stem = ["solana_bank_step_open", "solana_bank_step"].into_iter().find(|s| at(&format!("{s}.slcl")).is_some()).expect("the slot's bank step");
-    let (slcl, vec) = (at(&format!("{stem}.slcl")).unwrap(), at(&format!("{stem}.vec")).unwrap());
+    let (stem, (slcl, vec, slrn)) =
+        ["solana_bank_step_open", "solana_bank_step"].into_iter().find_map(|stem| Some((stem, own_step(slot, stem)?))).expect("the slot's bank step");
     let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
     let (index, values, _) = placed(&vec);
-    let good = bank_witness(&circuit, &index, &values, at(&format!("{stem}.slrn")).as_deref());
+    let good = bank_witness(&circuit, &index, &values, slrn.as_deref());
     let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| good[i]).collect();
     for _ in 0..3 {
         let t = std::time::Instant::now();
@@ -1056,8 +1067,7 @@ fn bank_step_witness_check_time() {
 #[ignore = "needs the slot's bank step in SOLANA_BLOCK_DIR"]
 fn bank_step_prover_time() {
     let slot = slot();
-    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/solana_bank_step_open.{name}"));
-    let (slcl, vec, slrn) = (at("slcl").expect("the slot's bank step"), at("vec").unwrap(), at("slrn"));
+    let (slcl, vec, slrn) = own_step(slot, "solana_bank_step_open").expect("the slot's bank step");
     let t = Instant::now();
     let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
     println!("  bank step: {} words, {} bytes, loaded in {:?}", circuit.num_words(), slcl.len(), t.elapsed());
@@ -1090,12 +1100,11 @@ fn bank_step_prover_time() {
 #[ignore = "needs the slot's bank step in SOLANA_BLOCK_DIR"]
 fn bank_step_prover_names_the_failing_row_and_instance() {
     let slot = slot();
-    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
-    let stem = ["solana_bank_step_open", "solana_bank_step"].into_iter().find(|s| at(&format!("{s}.slcl")).is_some()).expect("the slot's bank step");
-    let (slcl, vec) = (at(&format!("{stem}.slcl")).unwrap(), at(&format!("{stem}.vec")).unwrap());
+    let (slcl, vec, slrn) =
+        ["solana_bank_step_open", "solana_bank_step"].into_iter().find_map(|stem| own_step(slot, stem)).expect("the slot's bank step");
     let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
     let (index, values, _) = placed(&vec);
-    let good = bank_witness(&circuit, &index, &values, at(&format!("{stem}.slrn")).as_deref());
+    let good = bank_witness(&circuit, &index, &values, slrn.as_deref());
     let io_of = |w: &[u64]| -> Vec<u64> { circuit.pub_io_words().iter().map(|&i| w[i]).collect() };
     // The first of `candidates` whose bit 0 flipped `check_witness` refuses as `want` says.
     let flipped = |candidates: Vec<usize>, want: fn(&SlabCircuitError) -> bool| -> (Vec<u64>, SlabCircuitError) {
@@ -1149,10 +1158,7 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
     let cert = BlsCertificate::new::<FpBls381>(n, profile, dsig_sidecar::Destination::Offchain).unwrap();
 
     let (_, sigs) = wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{slot}.wire")));
-    let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
-    let own = ["solana_bank_step_open", "solana_bank_step"]
-        .into_iter()
-        .find_map(|stem| Some((at(&format!("{stem}.slcl"))?, at(&format!("{stem}.vec"))?, at(&format!("{stem}.slrn")))));
+    let own = ["solana_bank_step_open", "solana_bank_step"].into_iter().find_map(|stem| own_step(slot, stem));
     let (slcl, vec, slrn) = match own {
         Some(sv) => sv,
         None => (

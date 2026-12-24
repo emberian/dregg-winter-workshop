@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|orders|fold|keys|closing|root-key|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
+//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|orders|fold|keys|root|root-key|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
 //!
 //! A verifier inside a book, or on L1, is emitted for proofs of one shape: where each run's words are in the transcript, the
 //! sponge's calls, the opening's numbers. This proves one statement of each shape with fixed seeds, records the native verifier,
@@ -17,10 +17,10 @@
 //! * `legs`: `verifier/cpmm`, a constant-product pool's proof in its room, which the same verifier reads;
 //! * `keys`: `verifier/keys.txt`, the hash of the names of the descriptors of a tree of proofs, which the root has as a constant;
 //! * `orders`: `verifier/orders`, the orders of a transaction on a market;
-//! * `closing`: `solana_squared_l1/closing`, a root as L1 checks it: a closing (`step::closing`) with its keys in its program. It reads `solana_squared_closing_root.semstate`.
-//! * `root-key`: `solana_squared_l1/closing/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `closing` writes.
+//! * `root`: `solana_squared_l1/root`, a root as L1 checks it: a fold of one proof with its keys in its program. It reads `solana_squared_root.semstate`;
+//! * `root-key`: `solana_squared_l1/root/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `root` writes.
 //!
-//! These but `orders`, `fold`, `keys` and `closing` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! These but `orders`, `fold`, `keys`, `root` and `root-key` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
 //! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
 //! wire (`solana_squared_l1/<room>-last`), which no job emits.
 
@@ -93,18 +93,18 @@ fn run() -> Result<(), Failed> {
             }
             "keys" => std::fs::write(artifacts.join("sem_vm/verifier/keys.txt"), fold::Keys::read(&artifacts.join("sem_vm/verifier"))?.digest().map(|w| w.to_string()).join(" ") + "\n")?,
             "orders" => write("verifier/orders", &mut || Ok(orders::shape_files()?))?,
-            "closing" => {
+            "root" => {
                 let sem_vm = artifacts.join("sem_vm");
                 let keys = fold::Keys::read(&sem_vm.join("verifier"))?;
-                let root = closing::ClosingBook::read_root(&sem_vm, &keys)?;
-                write(&format!("solana_squared_l1/{}", closing::ROOT), &mut || Ok(root.root_shape_files(&keys)?))?;
+                let root = fold::FoldBook::read_root(&sem_vm, &keys)?;
+                write(&format!("solana_squared_l1/{}", fold::ROOT), &mut || Ok(root.root_shape_files(&keys)?))?;
             }
             "root-key" => {
                 let sem_vm = artifacts.join("sem_vm");
                 let keys = fold::Keys::read(&sem_vm.join("verifier"))?;
                 let rooms = sem_vm.join("solana_squared_l1");
-                let key = closing::ClosingBook::read_root(&sem_vm, &keys)?.root_key(&keys, &l1::Programs::read(&rooms, closing::ROOT)?)?;
-                std::fs::write(rooms.join(closing::ROOT).join(closing::KEY_FILE), key.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
+                let key = fold::FoldBook::read_root(&sem_vm, &keys)?.root_key(&keys, &l1::Programs::read(&rooms, fold::ROOT)?)?;
+                std::fs::write(rooms.join(fold::ROOT).join(fold::KEY_FILE), key.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
             }
             "l1" => {
                 for (name, room) in l1::ROOMS {

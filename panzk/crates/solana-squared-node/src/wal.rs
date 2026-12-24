@@ -30,6 +30,9 @@ pub enum WalError {
     Io { path: PathBuf, source: std::io::Error },
     #[error("corrupt wal frame at byte offset {offset}: {reason}")]
     Corrupt { offset: u64, reason: String },
+    /// The record arrived whole, by its checksum, and is not one that this program writes.
+    #[error("record {seq} of the log was written by another version of this program, which this one cannot read. The log is not damaged: go on with the version that wrote it, and do not delete it, for a node without its log can sign twice")]
+    Foreign { seq: u64 },
     #[error("{0}: another process of this node has the log")]
     Held(PathBuf),
     #[error("wal frame payload too large ({0} bytes)")]
@@ -567,10 +570,7 @@ fn scan(raw: &[u8]) -> Result<(Vec<WalRecord>, usize), WalError> {
                 reason: format!("out-of-order frame seq {seq}, expected {expected_seq}"),
             });
         }
-        let rec = WalRecord::from_bytes(payload).ok_or_else(|| WalError::Corrupt {
-            offset: offset as u64,
-            reason: format!("malformed record payload in frame {seq}"),
-        })?;
+        let rec = WalRecord::from_bytes(payload).ok_or(WalError::Foreign { seq })?;
         records.push(rec);
         offset += FRAME_HEADER_BYTES + len;
         expected_seq += 1;
@@ -902,6 +902,22 @@ mod tests {
         mid_corrupt[FRAME_HEADER_BYTES + 2] ^= 0x01;
         fs::write(&wal_path, &mid_corrupt).unwrap();
         assert!(matches!(Wal::open(tmp.path()), Err(WalError::Corrupt { .. })));
+    }
+
+    /// A record that is whole and that this program does not know is another version's, and the log is left as it is.
+    #[test]
+    fn a_log_of_another_version_is_called_that_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = Wal::open(dir.path()).unwrap();
+        wal.append(&sample_records()[0]).unwrap();
+        let path = wal.path().to_path_buf();
+        drop(wal);
+        let payload = [&sample_records()[1].to_bytes()[..], &[7; 32]].concat();
+        let mut b = fs::read(&path).unwrap();
+        b.extend([&FRAME_MAGIC[..], &(payload.len() as u32).to_le_bytes(), &1u64.to_le_bytes(), &frame_checksum(1, &payload), &payload].concat());
+        fs::write(&path, &b).unwrap();
+        assert!(matches!(Wal::open(dir.path()), Err(WalError::Foreign { seq: 1 })));
+        assert_eq!(fs::read(&path).unwrap(), b);
     }
 
     /// A filesystem may give a file its new length before its data: whatever part of the last append did not arrive, the log opens with what was there before it.

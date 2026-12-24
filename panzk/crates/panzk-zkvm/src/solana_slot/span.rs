@@ -1050,6 +1050,8 @@ impl SpanCapture {
                     .ok_or(format!("block {slot}'s wire is not SVMWIRE1 transactions with their signers and signatures"))?,
             );
             let b = c.bank()?;
+            #[cfg(feature = "lean-native")]
+            super::written_by_this_lean(slot, slot - self.first, &b.shape, &b.slcl)?;
             let key = StepKey::emitted(&b.shape, b.slcl).map_err(|e| format!("block {slot}: {e}"))?;
             banks.push(BankStep { shape: b.shape, key, values: b.values, slrn: b.slrn });
             if slot != self.tip_slot() {

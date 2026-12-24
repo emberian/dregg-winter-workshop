@@ -70,11 +70,13 @@ A settlement costs the same whatever is in it, and Solana takes one after anothe
 |---|---|---|
 | a batch to be folded | a proof of one batch, in a form that another proof can check. Where ledgers inside the network settled in it, it takes in their proofs too | 2 |
 | a fold | one proof of two such proofs, whose batches follow one another. It has the same form, so it is folded again | 8 |
-| a root | a proof of one such proof, in the form that Solana checks | 16 |
+| a root | a proof of one such proof, in the form that Solana checks | 8 |
 
 A root settles all the batches under it, 64 at most, with 256 exits between them, by one transaction and the certificate of the last. The headers name the batches before them, so that certificate is of all.
 
 The sequencer decides by itself, and there is nothing to set. It measures how long a settlement and each kind of proof take. A batch is proved alone if Solana would come to it before it could be under a root, and is folded otherwise. A root is begun when Solana will need it by the time it is made, over the first proof that there is then, so that it has as many batches under it as could be folded until that moment. A batch in which a [ledger inside the network](ledgers.md) settled always goes this way, by a root of its own if it comes alone. When Solana would wait and nothing is ready, the next batch is proved alone after all: one of the operator's provers that takes a fold and does nothing holds up the others for its lease, which is twice as long as such a fold has taken here, and for 30 seconds at least. A root that nobody has made in four times what one takes is given up: its batches settle one by one, and no other is begun for ten times as long as was lost. Those in which a ledger inside settled have no other way, and wait for the next root.
+
+A batch may also come too late. Solana's vault takes none that leaves a deposit behind which has waited out the vault's window, whenever the batch was made. It asks that of the last batch of a settlement alone, so the sequencer sees to it that a root goes far enough, and a network whose provers were away gets through. That works for as long as the batch that took the oldest deposit in is among the next 64.
 
 Any two neighbours can be folded, so provers who know nothing of each other work side by side, and a batch that is late keeps back nobody but itself. A job has all that a fold needs: the two proofs and what they say, about a megabyte. The sequencer checks a fold as it checks any proof.
 

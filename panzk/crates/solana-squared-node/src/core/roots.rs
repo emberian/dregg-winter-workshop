@@ -14,6 +14,12 @@
 //! A root is begun when L1 will need it by the time it is made, so that it has as much under it as could be folded until then. If L1 is about to wait for a batch that nothing is ready for, that one is
 //! proved alone after all: a batch that is late, or a prover that is gone, holds up nobody else for longer than a proof.
 //!
+//! **How far a settlement has to go.** The vault takes no batch that leaves an entry of L1's queue behind which has waited out the vault's window, whenever that batch was made and certified. So a batch
+//! that L1 comes to late may never settle by itself, and nothing after it would. But the vault asks that of the last batch of a settlement alone. So this node, which sees the queue, knows how far the
+//! next settlement has to go (`takes` of [`Roots::plan`]), and what is before that is joined whatever else was decided of it. Nothing is sent that does not go so far. **So as long as the batch that took
+//! what L1 asks for is among the 64 that settle at once, and of the same epoch, a network that fell behind gets through**, however long it was away
+//! (`a_network_that_fell_behind_gets_through`).
+//!
 //! What has been folded keeps the proofs that it was made of until L1 has settled them. So a fold can be taken apart when its first batch settled by itself.
 //!
 //! Every proof is of what this node knows the batches to have done ([`Told`]), and was checked before it comes here. Nothing here is on the disk: after a restart the batches that L1 waits for are proved
@@ -76,7 +82,7 @@ pub struct Pace {
 
 impl Default for Pace {
     fn default() -> Self {
-        Pace { proofs: [2_500, 2_000, 3_000, 16_000, 28_000], settles: 2_000 }
+        Pace { proofs: [2_500, 2_000, 3_000, 16_000, 15_000], settles: 2_000 }
     }
 }
 
@@ -248,11 +254,12 @@ impl Roots {
     }
 
     /// Decide what is still open at `now`, when `provers` ask for work and have `ahead_ms` of it before them, and say what is to be proved, the first of it first. `alone`: whether there is the proof
-    /// by which a batch settles alone; `busy`: what provers have in hand.
-    pub fn plan(&mut self, now_ms: u64, l1: L1, provers: u64, ahead_ms: u64, busy: &[Task], alone: impl Fn(u64) -> bool) -> Vec<Task> {
+    /// by which a batch settles alone; `busy`: what provers have in hand; `takes`: the least batch that a settlement which L1 has in so many milliseconds goes up to, if L1 is to take it.
+    pub fn plan(&mut self, now_ms: u64, l1: L1, provers: u64, ahead_ms: u64, busy: &[Task], alone: impl Fn(u64) -> bool, takes: impl Fn(u64) -> u64) -> Vec<Task> {
         if let Some((first, lost)) = self.making().map(|r| (r.part.first, now_ms.saturating_sub(r.since_ms))).filter(|r| r.1 > PATIENCE * self.pace.root()) {
             self.missed(now_ms, first, lost);
         }
+        let far = if self.most > 1 { self.reach(l1, alone(l1.next), takes) } else { l1.next };
         let folds = self.most > 1 && now_ms >= self.rests_until_ms;
         let (pace, provers) = (self.pace, provers.max(1));
         let (mut at, mut seq, mut tasks) = (l1.busy_ms, l1.next, vec![]);
@@ -287,7 +294,7 @@ impl Roots {
         }
 
         if let Some((first, at)) = front.filter(|_| self.making().is_none()) {
-            self.begin(now_ms, first, at, busy);
+            self.begin(now_ms, first, at, busy, far);
         }
         if let Some(r) = self.making() {
             tasks.push(Task::Root { first: r.part.first, last: r.part.last });
@@ -301,6 +308,34 @@ impl Roots {
         }
         tasks.extend(self.folds(busy));
         tasks
+    }
+
+    /// How far the settlement from the batch L1 waits for has to go, at least; that batch itself when it may settle alone. What does not go so far is given up, and what is before that is joined.
+    fn reach(&mut self, l1: L1, alone: bool, takes: impl Fn(u64) -> u64) -> u64 {
+        let (next, pace) = (l1.next, self.pace);
+        let lands = l1.busy_ms + pace.settles;
+        if let Some(i) = self.roots.iter().position(|r| r.part.first == next) {
+            if self.roots[i].part.last >= takes(lands) {
+                return next;
+            }
+            let p = self.roots.remove(i).part;
+            self.parts.insert(p.first, p);
+        } else if takes(lands + if alone { 0 } else { pace.of(&Task::Alone(next)) }) <= next {
+            return next;
+        }
+        // By the time that a root is there L1 asks for more, and for more yet while something is still to be folded.
+        let far = takes(lands + pace.root()).max(next);
+        let joined = takes(lands + 3 * pace.root()).max(far);
+        self.batches.range_mut(next..=joined).for_each(|b| b.1.how = How::Joined);
+        // Two that are more than one settlement has room for are not folded: the later one is taken apart until they are.
+        while let Some(p) = self.parts.get(&next).filter(|p| p.last < far)
+            && let Some(q) = self.parts.get(&(p.last + 1)).filter(|q| p.epoch == q.epoch && q.of.is_some() && p.with(q, self.most).is_none())
+        {
+            let (at, of) = (q.first, q.of.clone());
+            self.parts.remove(&at);
+            of.iter().flat_map(|of| of.iter()).for_each(|x| drop(self.parts.insert(x.first, x.clone())));
+        }
+        far
     }
 
     /// Nobody made the root at the batch `first` in `lost` milliseconds. It may be that nobody can: that no prover has the memory, or that the two proofs do not fit. Whatever it is, L1 waits for that batch, so
@@ -318,7 +353,8 @@ impl Roots {
     }
 
     /// Begin the root at the batch `first`, if it is time: L1 comes to that in `at` milliseconds. Or give that batch up to be proved alone, when L1 would wait and nothing is there.
-    fn begin(&mut self, now_ms: u64, first: u64, at: u64, busy: &[Task]) {
+    /// `far`: how far this settlement has to go, and then there is no other way.
+    fn begin(&mut self, now_ms: u64, first: u64, at: u64, busy: &[Task], far: u64) {
         let pace = self.pace;
         if at > pace.root() {
             return;
@@ -326,7 +362,8 @@ impl Roots {
         let inside = |p: &Part| self.batches.range(p.first..=p.last).any(|b| b.1.inside);
         // They are through sooner together than one after another, or have no other way.
         if let Some(p) = self.parts.get(&first)
-            && (inside(p) || p.batches() > 1 && p.batches() * pace.settles >= pace.root() - at)
+            && p.last >= far
+            && (inside(p) || far > first || p.batches() > 1 && p.batches() * pace.settles >= pace.root() - at)
         {
             let part = p.clone();
             self.parts.remove(&first);
@@ -335,7 +372,7 @@ impl Roots {
         }
         // Whoever folds it with the next has it soon.
         let folded = busy.iter().any(|t| matches!(t, Task::Fold { first: f, .. } if *f == first) && self.says(t).is_some());
-        if at <= pace.of(&Task::Alone(first)) && !folded {
+        if at <= pace.of(&Task::Alone(first)) && !folded && far <= first {
             self.leave(first);
         }
     }
@@ -432,8 +469,7 @@ impl Roots {
         self.batches.contains_key(&seq)
     }
 
-    /// Whether the batch `seq` settles alone, as far as is decided.
-    #[cfg(test)]
+    /// Whether the batch `seq` settles alone, as far as is decided. One that does not may have the proof for it all the same, and L1 would not take it.
     pub fn is_alone(&self, seq: u64) -> bool {
         self.batches.get(&seq).is_none_or(|b| b.how != How::Joined)
     }

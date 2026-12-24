@@ -60,7 +60,7 @@ solana-squared journey --dir <dir> --payer-key <dir>/keys/payer.key
 
 Back up `<dir>/keys` after step 2: nothing makes these keys again. The committee's `committee-<i>.master.key` files are different. Once a member has handed over, every copy of its file has to be gone too: [why](consensus.md#keys-that-forget).
 
-Away from a checkout, `SSQ_L1_DIR` names the directory of the verifier that the proofs' key is made of (`panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1`). Beside that directory, and by the same names as in the checkout, it needs `verifier/*/verifier.desc` and `solana_squared_closing_root.semstate`, with which proofs of batches that wait are folded: a sequencer and a prover do not start without them. `deploy-systemd` and `scripts/release-node` bring them along.
+Away from a checkout, `SSQ_L1_DIR` names the directory of the verifier that the proofs' key is made of (`panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1`). Beside that directory, and by the same names as in the checkout, it needs `verifier/*/verifier.desc` and `solana_squared_root.semstate`, with which proofs of batches that wait are folded: a sequencer and a prover do not start without them. `deploy-systemd` and `scripts/release-node` bring them along.
 
 ## Check a node before it starts
 
@@ -255,7 +255,9 @@ A network keeps its ledger for life. The ledger's name, which every account's ow
 
 **Where `check` finds nothing: replace the binary and restart.** Nodes go on from their logs.
 
-**Where it names another ledger or key, and you want only a fix**, build the fix on the network's own commit: check that commit out, apply the fix, run `scripts/emit-all` there, and build. The books, the room's verifier (`SSQ_L1_DIR`) and the binary have to be of that one tree. Write down which commit a network was made with, beside its keys.
+**Where it says that another version wrote the log**, the new build keeps its records in another form, and no node of it goes on from yours. Nothing is damaged. Keep the log and the old build: a node without its log can sign twice.
+
+**Where it names another ledger, key or version, and you want only a fix**, build the fix on the network's own commit: check that commit out, apply the fix, run `scripts/emit-all` there, and build. The books, the room's verifier (`SSQ_L1_DIR`) and the binary have to be of that one tree. Write down which commit a network was made with, beside its keys.
 
 **Where you want the new book, that is a new network.** Nothing moves a vault to another book: its state, its sealed key and its accounts' signatures are the old one's. The two run side by side until everybody has moved:
 

@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::{BinTarget, BinZkProfile, Destination};
 
-use super::l1::{ROOMS as L1_ROOMS, Room};
+use super::l1::{L1Proof, Opening1, Programs, ROOMS as L1_ROOMS, Room, shape_files_of_run};
 use super::last_wire::{LastOpening, LastWireProof};
 use super::{Batch, FUEL, LIMIT, Ledger, ProvingTape, Root, StepError, batch_statement, chain, step_book};
 use crate::sem_vm::{
@@ -62,10 +62,26 @@ pub fn fold_room() -> SemTileCounts {
     SemTileCounts { activations: vec![2, 40_960, 5_120, 7_680, 48, 53_248, 229_376, 4_096, 6, 1, 1_024], arena_words: 3 << 20, hash_ops: 2_048 }
 }
 
-/// The files that folds and roots are made with ([`Keys::read`], [`super::closing::ClosingBook::read_root`]), in the directory of all programs.
-pub fn files() -> Vec<std::path::PathBuf> {
-    SHAPES.iter().chain(&ROOMS).map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc")).chain([super::closing::ROOT_BOOK.into()]).collect()
+/// The counts of a root's proof, which is of one child and is no child itself: half as much of all that checks a child, so half the time and half the memory. They hold any child
+/// (`the_room_holds_any_two_children`).
+pub fn root_room() -> SemTileCounts {
+    let mut room = fold_room();
+    let lists = room.activations.len() - 1;
+    room.activations[..lists].iter_mut().for_each(|n| *n = n.div_ceil(2));
+    room.arena_words /= 2;
+    room
 }
+
+/// The room of L1 whose proofs are a root's ([`FoldBook::prove_l1`]).
+pub const ROOT: &str = "root";
+/// The file of its key beside its verifier, for a network of `Everyday80` ([`FoldBook::root_key`]).
+pub const KEY_FILE: &str = "key.words";
+
+/// The files that folds and roots are made with ([`Keys::read`], [`FoldBook::read_root`]), in the directory of all programs.
+pub fn files() -> Vec<std::path::PathBuf> {
+    SHAPES.iter().chain(&ROOMS).map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc")).chain([ROOT_BOOK.into()]).collect()
+}
+const ROOT_BOOK: &str = "solana_squared_root.semstate";
 
 /// The directories of the first three descriptors, beside those of the rooms.
 const SHAPES: [&str; FIRST_ROOM] = ["fold", super::closing::SHAPE, super::closing::ORDERS];
@@ -259,9 +275,13 @@ impl Keys {
     }
 }
 
-/// The fold's program ([`fold_book`]), whose keys' digest is in its statement. What L1 checks is a closing over a fold ([`super::closing::ClosingBook::read_root`]).
+/// A fold's program: the fold, whose keys' digest is in its statement ([`fold_book`]), or a *root*, which is of one child and has them in the program
+/// ([`FoldBook::read_root`]). A root's statement is a batch's, word for word but for where its run starts, so L1 settles by it as it settles a batch, over whatever tree of
+/// batches, folds and closings there is; and it is no child of anything.
 pub struct FoldBook {
     program: SemVmProgram,
+    fixed: Option<Root>,
+    children: usize,
 }
 
 /// What the batches of a fold took in and paid, all of them, in order: what its receiver is told.
@@ -287,6 +307,12 @@ fn blocks(kind: u64, l: &[Crossing]) -> Vec<Root> {
     l.iter().flat_map(|x| x.blocks(kind)).collect()
 }
 
+/// A small batch that leaves no claim, and its instance: any does for a shape.
+pub(super) fn any_batch() -> Result<(Root, Child), StepError> {
+    let batch = room(ROOMS[0]).ok_or(StepError::Shape("no room of a fold"))?.full()?;
+    Ok((batch.inst, batch.prove_child(ROOMS[0], [1; 32])?.0))
+}
+
 /// Two small batches, one after the other, of an instance: any two do for a shape.
 fn first_two() -> Result<(Root, Child, Child), StepError> {
     let first = room(ROOMS[0]).ok_or(StepError::Shape("no room of a fold"))?.full()?;
@@ -302,13 +328,30 @@ pub fn fold_book() -> &'static FoldBook {
     BOOK.get_or_init(|| {
         let program = SemVmProgram::from_lean_state_book_bytes(include_bytes!("../../../artifacts/sem_vm/solana_squared_fold.semstate")).expect("the emitted fold loads");
         assert_eq!(program.state_abi(), Some(StateAbi { nargs: 8, nouts: 13 }));
-        FoldBook { program }
+        FoldBook { program, fixed: None, children: CHILDREN }
     })
 }
 
 impl FoldBook {
+    /// The root that Lean emitted for `keys` (`artifacts/sem_vm/solana_squared_root.semstate`). Which keys it has is in the program, whose digest a receiver pins; under others a run of it is refused.
+    /// Proofs refer to their program, so it is kept until the process ends.
+    pub fn read_root(sem_vm: &std::path::Path, keys: &Keys) -> Result<&'static Self, String> {
+        let path = sem_vm.join(ROOT_BOOK);
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-root)", path.display()))?;
+        let program = SemVmProgram::from_lean_state_book_bytes(&bytes).map_err(|e| format!("{e:?}"))?;
+        if program.state_abi() != Some(StateAbi { nargs: 4, nouts: 13 }) {
+            return Err(format!("{}: not a root", path.display()));
+        }
+        Ok(Box::leak(Box::new(FoldBook { program, fixed: Some(keys.digest()), children: 1 })))
+    }
+
     pub fn program(&self) -> &SemVmProgram {
         &self.program
+    }
+
+    /// The public arguments of a run for the instance `inst` under `keys`.
+    fn args(&self, inst: &Root, keys: &Root) -> Vec<u64> {
+        if self.fixed.is_some() { inst.to_vec() } else { [*inst, *keys].concat() }
     }
 
     /// The run's heap (Lean `kidCells`): four cells a child, its base and the number of its key and then, of its claims, deposits and
@@ -335,13 +378,16 @@ impl FoldBook {
     }
 
     fn execute(&self, inst: &Root, keys: &Root, pre: Root, heap: Vec<u64>) -> Result<SemExecution, SemVmError> {
-        self.program.execute_with_args(ENTRY, 0, 0, &[*inst, *keys].concat(), FUEL, pre, heap)
+        self.program.execute_with_args(ENTRY, 0, 0, &self.args(inst, keys), FUEL, pre, heap)
     }
 
     /// The run on `children`, one after the other, of the instance `inst`.
     fn run(&self, inst: &Root, keys: &Keys, children: &[&Child]) -> Result<SemExecution, StepError> {
-        if children.len() != CHILDREN {
+        if children.len() != self.children {
             return Err(StepError::Shape("not as many children as the fold has"));
+        }
+        if self.fixed.is_some_and(|k| k != keys.digest()) {
+            return Err(StepError::Shape("a root of other keys"));
         }
         let exec = self.execute(inst, &keys.digest(), children[0].statement().pre_root, self.arena(keys, children)?)?;
         if exec.statement.outcome != SemOutcome::Ok {
@@ -387,6 +433,29 @@ impl FoldBook {
         Ok(self.prove_in(&inst, &keys, &[&one, &two], opening, room_of, [3; 32])?.proof.files()?)
     }
 
+    /// Prove for L1 what `child` says of the instance `inst`: a proof in the room [`ROOT`], which L1 settles as it settles a batch's. Of a root alone.
+    pub fn prove_l1(&'static self, inst: &Root, keys: &Keys, child: &Child, opening: Opening1, entropy: [u8; 32]) -> Result<L1Proof, StepError> {
+        if self.fixed.is_none() {
+            return Err(StepError::Shape("a fold that is no root"));
+        }
+        Ok(L1Proof::of(&self.program, self.run(inst, keys, &[child])?, opening, &root_room(), entropy)?)
+    }
+
+    /// The key under which L1 checks a root, given its room's programs: read off a proof of one, as every key is off a proof of its room.
+    ///
+    /// It is at [`Opening1::EVERYDAY`], the target of the proofs under it. [`Opening1::COMMON`] would be a fifth smaller and say less: it bounds each round by `2^-128`, counts the grinding whole and grants an
+    /// adversary no queries, which is 58 queries at this rate; 80 bits against `2^40` quantum queries are `2^-168` a round with half of the grinding, and 85.
+    pub fn root_key(&'static self, keys: &Keys, programs: &Programs) -> Result<Vec<u64>, StepError> {
+        let (inst, child) = any_batch()?;
+        Ok(self.prove_l1(&inst, keys, &child, Opening1::EVERYDAY, [4; 32])?.key(programs)?)
+    }
+
+    /// What `ssq-l1-emit` reads of the room [`ROOT`]. The shape is of the room's counts, so any batch has it.
+    pub fn root_shape_files(&'static self, keys: &Keys) -> Result<Vec<(&'static str, String)>, StepError> {
+        let (inst, child) = any_batch()?;
+        shape_files_of_run(&self.program, self.run(&inst, keys, &[&child])?, &root_room())
+    }
+
     /// Check that batches of `inst` take the ledger under `pre` to one under `f.post`, leave the claims whose digests are `claims` and have the
     /// flows `by`, all in order; `keys` is [`Keys::digest`]. The claims are still to be checked; with none, nothing is.
     #[allow(clippy::too_many_arguments)]
@@ -396,7 +465,7 @@ impl FoldBook {
         }
         let mut statement = batch_statement(inst, pre, &f.post, f.acts, &chain(claims), [&by.deposits, &by.exits], [FUEL, f.ret0, f.fuel_out]);
         statement.entry_region = ENTRY;
-        statement.args.extend(keys);
+        statement.args = self.args(inst, keys);
         self.program.verify(&statement, &f.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
     }
 }
@@ -634,6 +703,13 @@ mod tests {
         holds("closing, fold", [&left_closed, &right]);
         holds("small, closing", [&kids[0], &left_closed]);
         assert!(small.is_empty(), "the room is too small for {small:?}");
+        // What a run on one of them takes is half of what one on two alike takes, but for the lists: a root's room has that.
+        let root = FoldBook::read_root(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm")), &keys).unwrap();
+        for (what, c) in [("small", &kids[0]), ("open", &kids[2]), ("fold", &left), ("closing", &left_closed)] {
+            let c = SemTileCounts::of(&root.run(&INST, &keys, &[c]).unwrap());
+            println!("a root of {what}: {:?}, {} words, {} hashes", c.activations, c.arena_words, c.hash_ops);
+            assert!(c.fits(&root_room()), "a root's room is too small for {what}");
+        }
     }
 
     /// A child goes from who proves it to who folds it as bytes, and is read as what the reader knows that it has to say. Of two batches it is what two children of one each say, folded or proved

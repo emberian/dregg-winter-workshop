@@ -395,12 +395,12 @@ def doneProg : SemM (W .u64) := do
 
 /-! ## The entry -/
 
-/-- The entry: carried are the root before, the instance and the hash of the keys unless it is `fixed`. The heap starts as that of a fold of one child
+/-- The entry: carried are the root before, the instance and the hash of the keys. The heap starts as that of a fold of one child
 does, with cell `1` for where the claims' records are. The outputs are the child's with the digest of the claims left. -/
-def closingProg (fixed : Option Dg) : SemM (W .u64) := do
+def closingProg : SemM (W .u64) := do
   let pre : DW := dwAt 2
   let inst : DW := dwAt 6
-  let keys ← keysM fixed
+  let keys : DW := dwAt 10
   let zero ← constW 0#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   let bound ← constW (BitVec.ofNat 64 actsBound)
@@ -437,7 +437,7 @@ def closingProg (fixed : Option Dg) : SemM (W .u64) := do
 
 /-! ## The book -/
 
-def entrySrc (fixed : Option Dg) : SemSrc := SemM.regionC entryId "ssq_closing" 1 (carried fixed) (closingProg fixed)
+def entrySrc : SemSrc := SemM.regionC entryId "ssq_closing" 1 12 closingProg
 def chainSrc : SemSrc := SemM.regionC chainId "ssq_fold_chain" 1 8 (chainProg chainId)
 def enteredSrc : SemSrc := SemM.regionC enteredId "ssq_below_entered" 1 5 enteredProg
 def exitedSrc : SemSrc := SemM.regionC exitedId "ssq_below_exited" 1 14 exitedProg
@@ -447,22 +447,15 @@ def doneSrc : SemSrc := SemM.regionC doneId "ssq_claims_done" 1 20 doneProg
 def tradedSrc : SemSrc := SemM.regionC tradedId "ssq_claims_traded" 1 20 tradedProg
 def belowSrc : SemSrc := SemM.regionC belowId "ssq_claim_below" 1 20 belowProg
 
-/-- The book. With no `fixed` keys their hash is in its statement; with keys fixed the statement is a span's, word for word. -/
-def closingBook (fixed : Option Dg) : SemBook :=
-  { name := if fixed.isSome then "solana_squared_closing_root" else "solana_squared_closing", hashKind := .turboShake12, rootMode := .arenaHashPtr,
-    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc fixed, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc] }
+/-- The book. The hash of its keys is in its statement, as in a fold's. -/
+def closingBook : SemBook :=
+  { name := "solana_squared_closing", hashKind := .turboShake12, rootMode := .arenaHashPtr,
+    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc] }
 
-/-- `ssq-closing-emit <dir>`: `solana_squared_closing`. `ssq-closing-emit <dir> <four words>`: `solana_squared_closing_root`, whose keys hash to the
-words. -/
+/-- `ssq-closing-emit <dir>`: `solana_squared_closing`. -/
 def main (args : List String) : IO Unit := do
-  let bad {α : Type} : IO α := throw (IO.userError "usage: ssq-closing-emit <dir> [<four words of the keys' hash>]")
-  let dir :: keys := args | bad
-  match keys.mapM String.toNat? with
-  | some [] => writeBook dir "solana_squared_closing" (closingBook none) (foldAbi none)
-  | some [a, b, c, d] =>
-    let k := some ⟨BitVec.ofNat 64 a, BitVec.ofNat 64 b, BitVec.ofNat 64 c, BitVec.ofNat 64 d⟩
-    writeBook dir "solana_squared_closing_root" (closingBook k) (foldAbi k)
-  | _ => bad
+  let [dir] := args | throw (IO.userError "usage: ssq-closing-emit <dir>")
+  writeBook dir "solana_squared_closing" closingBook (foldAbi none)
 
 #assert_std_axioms leftProg provedProg tradedProg doneProg enteredProg exitedProg belowProg closingProg closingBook main
 

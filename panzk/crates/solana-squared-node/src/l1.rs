@@ -171,6 +171,11 @@ impl L1VaultSnapshot {
         self.pending_deposits.iter().find(|d| d.index >= inbox).map(|d| now as i64 - d.since as i64)
     }
 
+    /// How many entries a batch has to have taken in, of all that there ever were, for the vault to take it at the slot `now`: it leaves none behind that has waited for longer than the window.
+    pub fn asks(&self, now: u64) -> u64 {
+        self.pending_deposits.iter().filter(|d| now > d.since.saturating_add(self.window)).map(|d| d.index + 1).max().unwrap_or(0)
+    }
+
     /// The chain's tip.
     pub fn tip(&self) -> Result<Tip, String> {
         crate::config::decode_hex_exact("tip_hex", &self.tip_hex).map(|b| Tip::from_bytes(&b))

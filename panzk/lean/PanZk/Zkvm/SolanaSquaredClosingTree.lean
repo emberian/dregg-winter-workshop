@@ -195,30 +195,30 @@ theorem Runs.unfold {inst pre post : Dg} {outs : List Word} (h : Runs H Q Says i
 
 variable {sponge : SpongeRel}
 
-/-- **A tree of proofs under the keys `ns`**, as what its root states: of a batch; of a run of the fold's book over children of which each is such a tree; or of a run of the closing's book over such a child, where what the
+/-- **A tree of proofs under the keys `ns`**, as what its root states: of a batch; of a run of a fold's book, or of a root's, which is the fold of one with its keys in the program, over children of which each is such a tree; or of a run of the closing's book over such a child, where what the
 proofs of programs and orders state is so (`Says`), and each proof of a ledger inside that it took in is such a tree again. -/
-inductive Proofs (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (sponge : SpongeRel) (ns : List Dg) (n : Nat) : Dg → Dg → Dg → List Word → Prop
-  | batch {inst pre post : Dg} {outs : List Word} : IsRun H Q inst pre post outs → Proofs H Q Says sponge ns n inst pre post outs
-  | fold (mem : Heap) (r : SRec) : BookSem (foldBook n) mem sponge r → r.region = BitVec.ofNat 64 Fold.entryId → r.status = 0#64 →
-      (∀ i < n, Proofs H Q Says sponge ns n (dgAt r.carry 4) (kidAt mem i).pre (kidAt mem i).post (kidAt mem i).outs) →
-      Proofs H Q Says sponge ns n (dgAt r.carry 4) (dgAt r.carry 0) (recAt mem (mem r.ret).1) ((List.range 13).map (spineWord mem (mem r.ret).2))
-  | closing (fixed : Option Dg) (mem : Heap) (r : SRec) : BookSem (closingBook fixed) mem sponge r → r.region = BitVec.ofNat 64 entryId → r.status = 0#64 → keysOf fixed r.carry = chain H ns →
-      Proofs H Q Says sponge ns n (dgAt r.carry 4) (kidAt mem 0).pre (kidAt mem 0).post (kidAt mem 0).outs →
-      (∀ base name, Checked (BookSem (closingBook fixed) mem sponge) mem base name → Says name (outOf mem base)) →
-      (∀ g program ds es l base j, Below H Q (BookSem (closingBook fixed) mem sponge) mem (dgAt r.carry 4) (chain H ns) (chain H (g.blocks H (ledgerVk H program) (dgAt r.carry 4) (saidAt mem (chain H ns) base j ds es)))
+inductive Proofs (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (sponge : SpongeRel) (ns : List Dg) : Dg → Dg → Dg → List Word → Prop
+  | batch {inst pre post : Dg} {outs : List Word} : IsRun H Q inst pre post outs → Proofs H Q Says sponge ns inst pre post outs
+  | fold (fixed : Option Dg) (n : Nat) (mem : Heap) (r : SRec) : 0 < n → BookSem (foldBook fixed n) mem sponge r → r.region = BitVec.ofNat 64 Fold.entryId → r.status = 0#64 →
+      (∀ i < n, Proofs H Q Says sponge ns (dgAt r.carry 4) (kidAt mem i).pre (kidAt mem i).post (kidAt mem i).outs) →
+      Proofs H Q Says sponge ns (dgAt r.carry 4) (dgAt r.carry 0) (recAt mem (mem r.ret).1) ((List.range 13).map (spineWord mem (mem r.ret).2))
+  | closing (mem : Heap) (r : SRec) : BookSem closingBook mem sponge r → r.region = BitVec.ofNat 64 entryId → r.status = 0#64 → dgAt r.carry 8 = chain H ns →
+      Proofs H Q Says sponge ns (dgAt r.carry 4) (kidAt mem 0).pre (kidAt mem 0).post (kidAt mem 0).outs →
+      (∀ base name, Checked (BookSem closingBook mem sponge) mem base name → Says name (outOf mem base)) →
+      (∀ g program ds es l base j, Below H Q (BookSem closingBook mem sponge) mem (dgAt r.carry 4) (chain H ns) (chain H (g.blocks H (ledgerVk H program) (dgAt r.carry 4) (saidAt mem (chain H ns) base j ds es)))
           g program ds es l base j →
-        Proofs H Q Says sponge ns n (saidAt mem (chain H ns) base j ds es).inst (saidAt mem (chain H ns) base j ds es).pre (saidAt mem (chain H ns) base j ds es).post
+        Proofs H Q Says sponge ns (saidAt mem (chain H ns) base j ds es).inst (saidAt mem (chain H ns) base j ds es).pre (saidAt mem (chain H ns) base j ds es).post
           (saidOuts H (saidAt mem (chain H ns) base j ds es))) →
-      Proofs H Q Says sponge ns n (dgAt r.carry 4) (dgAt r.carry 0) (recAt mem (mem r.ret).1) ((List.range 13).map (spineWord mem (mem r.ret).2))
+      Proofs H Q Says sponge ns (dgAt r.carry 4) (dgAt r.carry 0) (recAt mem (mem r.ret).1) ((List.range 13).map (spineWord mem (mem r.ret).2))
 
 /-- **A tree of proofs says that every ledger in it ran**, whatever its shape and depth, unless two blocks that were hashed collide. `signed`: what a proof under the third key states is that orders were signed
 (`ordersBook_semantics`). -/
 theorem tree_runs (hs : IsComp H Q sponge) (nb : ¬ Book.Broken H Q) {ns : List Dg} (hns : ChainIn H Q Dg.zero ns) (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → OrdersSay H Q S)
-    {n : Nat} (hn : 0 < n) {inst pre post : Dg} {outs : List Word} (t : Proofs H Q Says sponge ns n inst pre post outs) : Runs H Q Says inst pre post outs := by
+    {inst pre post : Dg} {outs : List Word} (t : Proofs H Q Says sponge ns inst pre post outs) : Runs H Q Says inst pre post outs := by
   induction t with
   | batch h => exact .fold (run_closed h)
-  | fold mem r hder hreg hst _ ih =>
-    have run := foldBook_run hs n mem r hder hreg hst
+  | fold fixed n mem r hn hder hreg hst _ ih =>
+    have run := foldBook_run hs fixed n mem r hder hreg hst
     rw [run.post, run.outs]
     refine .fold (fold_closed nb (fun e => ?_) run.linked fun k hk => ?_)
     · have := congrArg List.length e
@@ -226,8 +226,8 @@ theorem tree_runs (hs : IsComp H Q sponge) (nb : ¬ Book.Broken H Q) {ns : List 
       omega
     · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hk
       exact (ih i (List.mem_range.mp hi)).unfold
-  | closing fixed mem r hder hreg hst hkeys _ sound _ ih below =>
-    obtain ⟨left, run⟩ := closingBook_run hs fixed mem r hder hreg hst
+  | closing mem r hder hreg hst hkeys _ sound _ ih below =>
+    obtain ⟨left, run⟩ := closingBook_run hs mem r hder hreg hst
     rw [hkeys] at run
     refine .fold (closing_closed nb run ih.unfold (fun y h => ?_) fun x x' h => ?_)
     · rcases h with h | ⟨g, program, ds, es, l, base, j, b⟩

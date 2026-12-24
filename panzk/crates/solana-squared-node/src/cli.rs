@@ -85,7 +85,7 @@ pub enum Commands {
         #[arg(long)]
         wind_slots: Option<u64>,
         /// Slots the operator has to settle the next batch, and an idle one's longest time between two. An entry of L1's queue may wait for no longer, or no batch settles any
-        /// more, so on a cluster it is at least 9000. [default: 100, and 216000 with `--l1-rpc-url`]
+        /// more, so on a cluster it is at least 9000. [default: 100, 3000 for a vault that checks proofs, and 216000 with `--l1-rpc-url`]
         #[arg(long)]
         lease_slots: Option<u64>,
         /// Slots a bond waits before its operator has it back. [default: 50, and 216000 with `--l1-rpc-url`]
@@ -535,7 +535,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, gated_pool } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
-            let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [LEASE_SLOTS, UNBOND_SLOTS, WIND_SLOTS] };
+            let execution: L1ExecutionKind = execution.into();
+            let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution), UNBOND_SLOTS, WIND_SLOTS] };
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -544,7 +545,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 base_port,
                 l1_rpc_url,
                 gpu,
-                execution: execution.into(),
+                execution,
                 programs,
                 program_id: program_id.map(|k| k.to_bytes()),
                 exit_verifier: exit_verifier.map(|k| k.to_bytes()),
@@ -751,6 +752,8 @@ pub(crate) const ROOT_FILES: [&str; 2] = ["l1-root-key.words", "l1-root-circuits
 /// Slots of L1 within which a batch is expected after the last, the window a stake waits out that nothing is drawn with any more, and the slots past the lease after which a vault
 /// that no batch settles in may be frozen for good, by anybody.
 const LEASE_SLOTS: u64 = 100;
+/// The lease of a vault that checks proofs, on a Solana of one's own: it is the vault's window as well, and what waits for that long has to be proved and folded within it. Ten minutes where a slot takes 200 ms.
+const PROVING_LEASE_SLOTS: u64 = 3_000;
 const UNBOND_SLOTS: u64 = 50;
 /// Slots of L1 in one of the ledger's: a second where L1's take 200 ms, 1.2 s at the 0.24 s of Devnet and 2 s at 0.4 s. Lean `designDelay` is four of the ledger's.
 const SLOT_LEN: u64 = 5;
@@ -873,6 +876,11 @@ impl KeygenOptions {
             gated_pool: false,
         }
     }
+}
+
+/// The lease on a Solana of one's own.
+pub fn own_lease(execution: &L1ExecutionKind) -> u64 {
+    if matches!(execution, L1ExecutionKind::L1ZkProof { .. }) { PROVING_LEASE_SLOTS } else { LEASE_SLOTS }
 }
 
 /// The most producers whose ports leave one for the explorer.
@@ -1520,7 +1528,7 @@ fn ending(args: &str) -> bool {
 
 /// Whether the process with this command line is one that a localnet in `dir` started. A number in an old file may be anybody's by now.
 fn ours(args: &str, dir: &Path) -> bool {
-    args.contains("solana-squared") && [" l1-server ", " node ", " layers ", " explorer ", " faucet "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
+    [" l1-server ", " node ", " layers ", " explorer ", " faucet "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
 }
 
 fn canonical(dir: &Path) -> Result<PathBuf, String> {

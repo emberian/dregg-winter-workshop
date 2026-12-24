@@ -11,7 +11,8 @@
 //! block 482,658,310's footer: every block's `consensus/solcap/mainnet/block-<slot>.{wire,entries}`,
 //! the tip's `opening.json`, the footer of the block before the span, the carrier's footer and
 //! stakes, the epoch's key copies; and every block's bank step under a directory of
-//! `$SOLANA_BLOCK_DIR` (`solana-consensus-emit <dir>/<slot> replay block-<slot>.bank`).
+//! `$SOLANA_BLOCK_DIR` (`solana-consensus-emit <dir> replay-span block-<slot>.bank ...`, the span's
+//! blocks in order: a later step reads the old sides an earlier one wrote).
 //!
 //! ```sh
 //! DSIG_THREADS=1 SOLANA_SPAN_ROOT=... SOLANA_BLOCK_DIR=... cargo test --locked -p panzk-zkvm --features lean-native \
