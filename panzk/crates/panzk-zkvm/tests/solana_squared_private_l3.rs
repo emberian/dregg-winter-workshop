@@ -4,11 +4,17 @@
 
 mod private_kit;
 
+use std::time::Instant;
+
+use dsig_binfield::BinZkProfile;
 use panzk_zkvm::sbpf_zk_exec::host::pinned_sbpf_host_program;
 use panzk_zkvm::sbpf_zk_exec::pinned_sbpf_zk_exec_sparse_program;
 use panzk_zkvm::sem_vm::{ArenaShape, CondSClkEnvelope, EnvelopeBucket, SemExecution, SemVmProgram};
+use panzk_zkvm::solana_squared::evidence::StepChain;
 use panzk_zkvm::solana_squared::private_l3::tier::{TIERS, Tier};
 use panzk_zkvm::solana_squared::private_l3::{self, world::Performed};
+use panzk_zkvm::solana_squared::shielded_amm::Opening;
+use panzk_zkvm::solana_squared::solana_key;
 use panzk_zkvm::solana_squared::step::{Batch, Ledger, Root, step_book};
 use private_kit::Kit;
 
@@ -116,5 +122,23 @@ fn a_tier_holds_its_transactions_and_its_statements_tell_no_length() {
             seen.push(format!("{all:?}"));
         }
         assert!(seen[0] == seen[1] && seen[1] == seen[2], "{}", t.name);
+    }
+}
+
+/// What a batch of each tier costs, which is what the tier costs and no matter what is in it. `PRIVATE_TIERS` says which, by their numbers; the large ones need a large machine.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_tier_costs() {
+    let child = StepChain { id: solana_key(&[7; 32]), profile: BinZkProfile::Everyday80, solana: None, floors: None };
+    let which = std::env::var("PRIVATE_TIERS").unwrap_or("0".into());
+    for n in which.split(',').map(|x| x.parse::<u8>().unwrap()) {
+        let l = Ledger::genesis(Kit::new(64).genesis(), &[]).unwrap();
+        let b = Batch::new(child.instance(), &l);
+        let t = Instant::now();
+        let (leg, _) = private_l3::prove(&child, n, b, 0, &[], vec![], vec![], 1, Opening { exits: vec![], keys: vec![] }, [n + 1; 32]).unwrap();
+        let took = t.elapsed();
+        let peak = std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find(|l| l.starts_with("VmHWM")).unwrap_or("").to_string();
+        let bytes = leg.proof_bytes();
+        println!("{}: proved in {took:.2?} on {} threads, peak so far {peak}; {} bytes: batch, runs, runtime, host {bytes:?}", TIERS[n as usize].name, std::thread::available_parallelism().map_or(0, |n| n.get()), bytes.iter().sum::<usize>());
     }
 }
