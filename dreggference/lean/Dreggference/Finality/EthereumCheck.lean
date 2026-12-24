@@ -7,15 +7,15 @@ import Dsig.Bls12381.Pairing
 # Deciding `EthereumChain` on recorded beacon-API data
 
 * `bootCheck root b` and `stepCheck s u` decide every field of `EthereumChain.Boot` and of
-  `EthereumChain.Step` but the aggregate signature fact `signed`, and return the store
+  `EthereumChain.Step` but the signing committee's fact `signed`, and return the store
   `initialize_light_client_store` and `apply_light_client_update` give. `bootCheck_sound`,
-  `stepCheck_sound`: an accepted bootstrap is a `Boot`; an accepted update together with the
-  signature fact (for any `agg`) is a `Step`. `bootCheck_complete`, `stepCheck_complete`: they
+  `stepCheck_sound`: an accepted bootstrap is a `Boot`; an accepted update together with a
+  committee and its signature fact (for any `agg`) is a `Step` signed by that committee. `bootCheck_complete`, `stepCheck_complete`: they
   accept every `Boot` and `Step`.
 * `signedBy n s u c` decides the signature fact for the intended instance `bls`
   (`Dsig.Bls12381.blsVerify`) with the committee `c` the caller supplies, which must be the one
   whose root the store names for the update's signature period. `chainCheck` and `receiptCheck`
-  run the three in order; `receiptCheck_sound` gives `Receipt bls`.
+  run the three in order; `receiptCheck_sound` gives `Receipt bls` with those committees.
 * Decoders of the beacon API's `LightClientBootstrap` and `LightClientUpdate` JSON (Fulu) into
   `Bootstrap` and `Update`, keeping the 512 keys beside each committee root: the store and the
   relation hold roots, the signature check needs keys.
@@ -111,15 +111,15 @@ theorem knownOk_sound {s : State} {u : Update} (h : knownOk s u = true) :
   simpa [knownOk, e, sq, p] using h
 
 /-- **An accepted update with its signature fact is a step.** For every aggregate fact `agg`
-and network `n`: if `stepCheck` accepts `u` from `s` with result `t`, and some committee whose
-root the store names for the signature period satisfies `agg` on the update's signing root,
-participants and signature, then `Step agg n s u t`. The signature fact is the caller's:
+and network `n`: if `stepCheck` accepts `u` from `s` with result `t`, and the committee `c`, whose
+root the store names for the signature period, satisfies `agg` on the update's signing root,
+participants and signature, then `Step agg n s u c t`. The signature fact is the caller's:
 `signedBy` decides it for `bls`. -/
-theorem stepCheck_sound {agg : Aggregate} {n : Network} {s t : State} {u : Update}
+theorem stepCheck_sound {agg : Aggregate} {n : Network} {s t : State} {u : Update} {c : Committee}
     (h : stepCheck s u = some t)
-    (signed : ∃ c : Committee, signer s u = some (c.root sha) ∧
+    (signed : signer s u = some (c.root sha) ∧
       agg (u.signingRoot n).toList (participants c u.bits) u.signature) :
-    Step agg n s u t := by
+    Step agg n s u c t := by
   unfold stepCheck at h
   split at h
   · next ok =>
@@ -133,7 +133,7 @@ theorem stepCheck_sound {agg : Aggregate} {n : Network} {s t : State} {u : Updat
 
 /-- `stepCheck` accepts every step. -/
 theorem stepCheck_complete {agg : Aggregate} {n : Network} {s t : State} {u : Update}
-    (h : Step agg n s u t) : stepCheck s u = some t := by
+    {c : Committee} (h : Step agg n s u c t) : stepCheck s u = some t := by
   have hn : nextOk u = true := by
     unfold nextOk
     split
@@ -148,8 +148,7 @@ theorem stepCheck_complete {agg : Aggregate} {n : Network} {s t : State} {u : Up
       · simp [p]
     · rfl
   have hs : (signer s u).isSome = true := by
-    obtain ⟨c, e, _⟩ := h.signed
-    rw [e]; rfl
+    rw [h.signed.1]; rfl
   have ok : stepOk s u = true := by
     simp only [stepOk, Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h.attested, h.finalized⟩, h.order⟩, h.relevant⟩, h.finalBranch⟩, hn⟩, hk⟩,
@@ -165,9 +164,9 @@ def signedBy (n : Network) (s : State) (u : Update) (c : Committee) : Bool :=
     Dsig.Bls12381.blsVerify (u.signingRoot n).toList (participants c u.bits) u.signature
 
 theorem step_bls {n : Network} {s t : State} {u : Update} {c : Committee}
-    (h : stepCheck s u = some t) (sig : signedBy n s u c = true) : Step bls n s u t := by
+    (h : stepCheck s u = some t) (sig : signedBy n s u c = true) : Step bls n s u c t := by
   simp only [signedBy, Bool.and_eq_true, decide_eq_true_eq] at sig
-  exact stepCheck_sound h ⟨c, sig.1, sig.2⟩
+  exact stepCheck_sound h sig
 
 /-- Updates in order, each with the committee the caller holds for its signature period. -/
 def chainCheck (n : Network) : State → List (Update × Committee) → Option State
@@ -178,7 +177,7 @@ def chainCheck (n : Network) : State → List (Update × Committee) → Option S
     | none => none
 
 theorem chainCheck_sound {n : Network} {ps : List (Update × Committee)} :
-    ∀ {s t : State}, chainCheck n s ps = some t → Chain bls n s (ps.map Prod.fst) t := by
+    ∀ {s t : State}, chainCheck n s ps = some t → Chain bls n s ps t := by
   induction ps with
   | nil =>
     intro s t h
@@ -204,13 +203,13 @@ def receiptCheck (n : Network) (root : Word) (b : Bootstrap) (ps : List (Update 
 /-- **An accepted bootstrap and chain of updates is a receipt under `bls`.** -/
 theorem receiptCheck_sound {n : Network} {root : Word} {b : Bootstrap}
     {ps : List (Update × Committee)} {t : State} (h : receiptCheck n root b ps = some t) :
-    Receipt bls n root (ps.map Prod.fst) t := by
+    Receipt bls n root b ps t := by
   unfold receiptCheck at h
   cases hb : bootCheck root b with
   | none => rw [hb] at h; cases h
   | some s =>
     rw [hb] at h
-    exact ⟨b, s, bootCheck_sound hb, chainCheck_sound h⟩
+    exact ⟨s, bootCheck_sound hb, chainCheck_sound h⟩
 
 /-! ## Ethereum mainnet -/
 

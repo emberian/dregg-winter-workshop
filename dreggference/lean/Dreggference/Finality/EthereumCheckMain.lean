@@ -12,7 +12,7 @@ file's `checkpoint`, else the bootstrap header's own root (said so in the output
 `signedBy` (`Dsig.Bls12381.blsVerify`) with the committee whose root the store names for the
 signature period: the bootstrap's, then each update's next committee. It carries the proof terms
 `bootCheck_sound` and `step_bls` give, so it prints a receipt only holding a value of
-`Receipt bls mainnet root updates t`.
+`Receipt bls mainnet root bootstrap updates t`, each update with the committee that signed it.
 -/
 
 namespace Dreggference.Finality.EthereumCheckMain
@@ -54,9 +54,9 @@ def hold (held : Held) (u : Update) (keys : Option Committee) : Held :=
   | _, _ => held
 
 /-- `stepCheck` and `signedBy` on each update, extending the chain from `s0`. -/
-def proveSteps (s0 : State) : Nat → Held → (done : List Update) → (s : State) →
+def proveSteps (s0 : State) : Nat → Held → (done : List (Update × Committee)) → (s : State) →
     Chain bls mainnet s0 done s → List (Update × Option Committee) →
-    IO (Option (Held × {p : List Update × State // Chain bls mainnet s0 p.1 p.2}))
+    IO (Option (Held × {p : List (Update × Committee) × State // Chain bls mainnet s0 p.1 p.2}))
   | _, held, done, s, chain, [] => pure (some (held, ⟨(done, s), chain⟩))
   | i, held, done, s, chain, (u, keys) :: rest => do
     match hm : stepCheck s u with
@@ -70,7 +70,7 @@ def proveSteps (s0 : State) : Nat → Held → (done : List Update) → (s : Sta
       if hs : signedBy mainnet s u c = true then
         let t1 ← IO.monoMsNow
         IO.println s!"{describe i u}, {outcome t}, BLS accepted in {t1 - t0} ms"
-        proveSteps s0 (i + 1) (hold held u keys) (done ++ [u]) t
+        proveSteps s0 (i + 1) (hold held u keys) (done ++ [(u, c)]) t
           (Chain.snoc chain (step_bls hm hs)) rest
       else
         let t1 ← IO.monoMsNow
@@ -98,7 +98,7 @@ def run (args : List String) : IO UInt32 := do
   let some (held, ⟨(us, t), chain⟩) ←
       proveSteps s0 1 #[(b.current, keys)] [] s0 (Chain.nil s0) (updates.take blsCount)
     | return 1
-  have _ : Receipt bls mainnet root us t := ⟨b, s0, bootCheck_sound hb, chain⟩
+  have _ : Receipt bls mainnet root b us t := ⟨s0, bootCheck_sound hb, chain⟩
   IO.println s!"receipt: Receipt bls mainnet over {us.length} updates; slot {t.slot} (period {period t.slot}), {outcome t}"
   -- Updates past `--bls K`: every check but the aggregate signature.
   let mut held := held

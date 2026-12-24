@@ -492,7 +492,7 @@ theorem step_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
     (hr : ∀ r ∈ stepRows dom e0, r.Sat w) (hs : ∀ x ∈ stepInsts, ShaSat w x)
     {c : Committee} {σ : Bytes} (hc : c.root sha = wordOf w signerG)
     (ha : agg (wordOf w msgG).toList (participants c (bitsOf w)) σ) :
-    Step agg n (stateOf w sIn) (updateOf w σ) (stateOf w sOut) := by
+    Step agg n (stateOf w sIn) (updateOf w σ) c (stateOf w sOut) := by
   have rC : ∀ r ∈ constAll dom e0, r.Sat w := fun r h => hr r (by
     simp only [stepRows, List.mem_append, h, true_or])
   have rK : ∀ r ∈ chunksAll, r.Sat w := fun r h => hr r (by
@@ -769,7 +769,7 @@ theorem step_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
   · show Quorum.quorum (bitsOf w) = true
     rw [Quorum.quorum_iff, count_bits]
     omega
-  · refine ⟨c, ?_, ?_⟩
+  · refine ⟨?_, ?_⟩
     · rw [hc, oSigner]
       unfold signer period
       rw [uG, sSlot]
@@ -932,7 +932,7 @@ theorem stepCircuit_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat
     (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (h : (stepCircuit dom e0).Sat pubIo w)
     {c : Committee} {σ : Bytes} (hc : c.root sha = wordOf w signerG)
     (ha : agg (wordOf w msgG).toList (participants c (bitsOf w)) σ) :
-    Step agg n (stateOf w sIn) (updateOf w σ) (stateOf w sOut) :=
+    Step agg n (stateOf w sIn) (updateOf w σ) c (stateOf w sOut) :=
   step_sound agg n dom e0 hdom he0 h.1.2.2.1 (h.2 _ (List.mem_singleton_self _)) hc ha
 
 /-- The program the recursive cycle registers: the rows, then each compression as the rows of
@@ -966,7 +966,7 @@ theorem stepBlocked_sound (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat
     (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (h : cb.Sat pubIo w)
     {c : Committee} {σ : Bytes} (hc : c.root sha = wordOf (fun i => w (place i)) signerG)
     (ha : agg (wordOf (fun i => w (place i)) msgG).toList (participants c (bitsOf fun i => w (place i))) σ) :
-    Step agg n (stateOf (fun i => w (place i)) sIn) (updateOf (fun i => w (place i)) σ)
+    Step agg n (stateOf (fun i => w (place i)) sIn) (updateOf (fun i => w (place i)) σ) c
       (stateOf (fun i => w (place i)) sOut) := by
   have h1 := (formBlock_sat shaBlock _ cb hb pubIo w).1 h
   have h2 := rename_sound place blockedWords (stepSlab dom e0) rfl pubIo w h1
@@ -1077,29 +1077,35 @@ def bootCircuit : SlabArxCircuit where
 
 /-! ## A receipt from traces -/
 
-/-- Update traces from the store `s` to the store `t`: each satisfies the circuit's rows and
-compressions with its claim, starts from the store the previous one ended in, and the first
-starts from `s`. -/
+/-- Update traces from the store `s` to the store `t`: each, with the signature `σ` and the
+committee `c` of its claim, satisfies the circuit's rows and compressions and its claim, starts
+from the store the previous one ended in, and the first starts from `s`. -/
 inductive Traces (agg : Aggregate) (dom : Word) (e0 : Nat) :
-    State → List ((Nat → BitVec 64) × Bytes) → State → Prop
+    State → List ((Nat → BitVec 64) × Bytes × Committee) → State → Prop
   | nil (s : State) : Traces agg dom e0 s [] s
-  | cons {s t : State} {w : Nat → BitVec 64} {σ : Bytes} {rest : List ((Nat → BitVec 64) × Bytes)}
+  | cons {s t : State} {w : Nat → BitVec 64} {σ : Bytes} {c : Committee}
+      {rest : List ((Nat → BitVec 64) × Bytes × Committee)}
       (start : stateOf w sIn = s) (rows : ∀ r ∈ stepRows dom e0, r.Sat w)
       (insts : ∀ x ∈ stepInsts, ShaSat w x)
-      (claim : ∃ c : Committee, c.root sha = wordOf w signerG ∧
+      (claim : c.root sha = wordOf w signerG ∧
         agg (wordOf w msgG).toList (participants c (bitsOf w)) σ)
-      (tail : Traces agg dom e0 (stateOf w sOut) rest t) : Traces agg dom e0 s ((w, σ) :: rest) t
+      (tail : Traces agg dom e0 (stateOf w sOut) rest t) :
+      Traces agg dom e0 s ((w, σ, c) :: rest) t
 
-/-- **Traces are a chain of steps.** -/
+/-- The update a trace holds, with the committee of its claim. -/
+def signedOf (p : (Nat → BitVec 64) × Bytes × Committee) : Update × Committee :=
+  (updateOf p.1 p.2.1, p.2.2)
+
+/-- **Traces are a chain of steps**, each signed by the committee of its trace's claim. -/
 theorem chain_of_traces {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
     (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0 : 32 * e0 + 1 < 2 ^ 64)
-    {s t : State} {ts : List ((Nat → BitVec 64) × Bytes)} (h : Traces agg dom e0 s ts t) :
-    Chain agg n s (ts.map fun p => updateOf p.1 p.2) t := by
+    {s t : State} {ts : List ((Nat → BitVec 64) × Bytes × Committee)}
+    (h : Traces agg dom e0 s ts t) :
+    Chain agg n s (ts.map signedOf) t := by
   induction h with
   | nil s => exact Chain.nil s
   | cons start rows insts claim _ ih =>
-    obtain ⟨c, hc, ha⟩ := claim
-    have st := step_sound _ n dom e0 hdom he0 rows insts hc ha
+    have st := step_sound _ n dom e0 hdom he0 rows insts claim.1 claim.2
     rw [start] at st
     exact Chain.cons st ih
 
@@ -1107,9 +1113,9 @@ theorem chain_of_traces {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
 theorem receipt_of_traces {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
     (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0 : 32 * e0 + 1 < 2 ^ 64)
     {wb : Nat → BitVec 64} (br : ∀ r ∈ bootRows, r.Sat wb) (bi : ∀ x ∈ bootInsts, ShaSat wb x)
-    {t : State} {ts : List ((Nat → BitVec 64) × Bytes)}
+    {t : State} {ts : List ((Nat → BitVec 64) × Bytes × Committee)}
     (h : Traces agg dom e0 (stateOf wb sOut) ts t) :
-    Receipt agg n (wordOf wb rootG) (ts.map fun p => updateOf p.1 p.2) t :=
-  ⟨bootstrapOf wb, stateOf wb sOut, boot_sound wb br bi, chain_of_traces hdom he0 h⟩
+    Receipt agg n (wordOf wb rootG) (bootstrapOf wb) (ts.map signedOf) t :=
+  ⟨stateOf wb sOut, boot_sound wb br bi, chain_of_traces hdom he0 h⟩
 
 end Dreggference.Finality.EthStep

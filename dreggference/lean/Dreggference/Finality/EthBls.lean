@@ -52,7 +52,7 @@ theorem stepCircuit_bls (hE : Dsig.Bls12381.EndoG1) (n : Network) (dom : Word) (
     (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (h : (stepCircuit dom e0).Sat pubIo w)
     {c : Committee} {σ : Bytes} (hc : c.root sha = wordOf w signerG)
     (ha : Dsig.Sidecar.Bls.Accepts (wordOf w msgG).toList (participants c (bitsOf w)) σ) :
-    Step bls n (stateOf w sIn) (updateOf w σ) (stateOf w sOut) :=
+    Step bls n (stateOf w sIn) (updateOf w σ) c (stateOf w sOut) :=
   stepCircuit_sound bls n dom e0 hdom he0 pubIo w h hc (Dsig.Sidecar.Bls.accepts_sound hE ha)
 
 open Dsig.Sidecar Dsig.Sidecar.Bls Dsig.Bls12381

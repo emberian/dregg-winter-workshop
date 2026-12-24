@@ -13,9 +13,10 @@ bootstrap proof (`EthStep.bootCircuit`) opens from a trusted block root.
 
 * `registered_step`: every application of the registered relation whose published words carry
   an aggregate claim that holds is an `EthereumChain.Step` between the stores its state words
-  hold.
+  hold, signed by the committee of the claim.
 * `chain_of_executed`, `receipt_of_executed`: applications from the bootstrap's store, each with
-  its claim, are an `EthereumChain.Receipt` from the trusted root.
+  its claim, are an `EthereumChain.Receipt` from the trusted root and the bootstrap the bootstrap
+  proof holds, its updates each with the committee of its claim.
 * `decided`: a receipt the receiver decides, with the entries it retains (each update's claim
   words and the store after it; their rolling digest is the receipt's), is that `Receipt`, or the
   rolling digest has a located clash, or the failure event of `CycleSound.adaptive`.
@@ -116,7 +117,7 @@ theorem stepBlocked_shape {dom : Word} {e0 : Nat} {c : Circuit} (h : stepBlocked
 blocked update circuit as `Program::from_lean_slbc(bytes, 34)` reads it (its flat rows, one
 program block per uniform block, ports `slbcPorts c.base 34 34`), every application of the
 registered relation from state words `s` to `t` publishing `x`, whose aggregate claim holds, is a
-`Step agg n` from the store `s` holds to the store `t` holds.
+`Step agg n` from the store `s` holds to the store `t` holds, signed by the claim's committee.
 
 Who discharges the hypotheses: `h` the emitter (`eth-step-emit` writes the circuit
 `stepBlocked dom e0` returns) and `hPs` the loader (one block per uniform block of the circuit it
@@ -132,7 +133,7 @@ theorem registered_step (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
     (hrel : PanZk.Zkvm.CycleLanes.Hashed.Relation hf (withBlocks (flatOf c.base) Ps)
       (slbcPorts c.base 34 34) [] s x t)
     (claim : Claimed agg x) :
-    ∃ u, Step agg n (store s) u (store t) := by
+    ∃ u cm, Step agg n (store s) u cm (store t) := by
   obtain ⟨hmul, hrd, hcalls, hblk, hpub⟩ := stepBlocked_shape h
   have hports : slbcPorts c.base 34 34 =
       ⟨List.range 34, (List.range 34).map (58 + ·), (List.range 24).map (34 + ·), []⟩ := by
@@ -178,7 +179,7 @@ theorem registered_step (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
     rw [stateOf_window, ← hout]
     exact congrArg store <| List.map_congr_left fun j hj => fix (sOut + j) (by simp [sOut] at hj ⊢; omega)
   rw [hs, ht] at st
-  exact ⟨_, st⟩
+  exact ⟨_, _, st⟩
 
 /-! ## Applications from the bootstrap's store are a `Receipt` -/
 
@@ -197,14 +198,14 @@ theorem chain_of_executed (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0 :
     (h : stepBlocked dom e0 = some c) (hPs : ∀ b ∈ c.base.blocks, ∃ P ∈ Ps, ∃ k s0, pblockOf k s0 b = some P)
     {s t : List (BitVec 64)} {es : List Entry} (exec : Executed (Registered c Ps hf) s es t)
     (claims : ∀ q ∈ es, Claimed agg q.pub) :
-    ∃ us, us.length = es.length ∧ Chain agg n (store s) us (store t) := by
+    ∃ ps, ps.length = es.length ∧ Chain agg n (store s) ps (store t) := by
   induction exec with
   | nil => exact ⟨[], rfl, Chain.nil _⟩
   | @push es' m t' x _ rel ih =>
-    obtain ⟨us, len, ch⟩ := ih fun q hq => claims q (List.mem_cons_of_mem _ hq)
+    obtain ⟨ps, len, ch⟩ := ih fun q hq => claims q (List.mem_cons_of_mem _ hq)
     have cx : Claimed agg x := claims ⟨x, t'⟩ List.mem_cons_self
-    obtain ⟨u, st⟩ := registered_step agg n dom e0 hdom he0 h Ps hPs hf rel cx
-    refine ⟨us ++ [u], ?_, Chain.snoc ch st⟩
+    obtain ⟨u, cm, st⟩ := registered_step agg n dom e0 hdom he0 h Ps hPs hf rel cx
+    refine ⟨ps ++ [(u, cm)], ?_, Chain.snoc ch st⟩
     simp only [List.length_append, List.length_cons, List.length_nil, len]
 
 /-- **A bootstrap trace and applications from its store, each with its claim, are a receipt**
@@ -217,9 +218,10 @@ theorem receipt_of_executed (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0
     {s t : List (BitVec 64)} (hs0 : s = (List.range 34).map fun j => wb (sOut + j))
     {es : List Entry} (exec : Executed (Registered c Ps hf) s es t)
     (claims : ∀ q ∈ es, Claimed agg q.pub) :
-    ∃ us, us.length = es.length ∧ Receipt agg n (wordOf wb rootG) us (store t) := by
-  obtain ⟨us, len, ch⟩ := chain_of_executed hdom he0 h hPs exec claims
-  refine ⟨us, len, bootstrapOf wb, store s, ?_, ch⟩
+    ∃ ps, ps.length = es.length ∧
+      Receipt agg n (wordOf wb rootG) (bootstrapOf wb) ps (store t) := by
+  obtain ⟨ps, len, ch⟩ := chain_of_executed hdom he0 h hPs exec claims
+  refine ⟨ps, len, store s, ?_, ch⟩
   rw [hs0, ← stateOf_window]
   exact boot_sound wb br bi
 
@@ -256,8 +258,8 @@ theorem decided {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
     (want : List Entry) (len : want.length = PanZk.Zkvm.CycleCounter.value count)
     (pinned : rolling H (L s0) want = f.digest)
     (claims : ∀ q ∈ want, Claimed agg q.pub) :
-    (e.start a s0 ∧ ∃ us, us.length = want.length ∧
-      Receipt agg n (wordOf wb rootG) us (store f.state)) ∨
+    (e.start a s0 ∧ ∃ ps, ps.length = want.length ∧
+      Receipt agg n (wordOf wb rootG) (bootstrapOf wb) ps (store f.state)) ∨
     (∃ s es, e.start a s ∧ Executed (Registered c Ps hf) s es f.state ∧
       (Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0))) ∨
     Failure A (Registered c Ps hf) (fun _ _ _ _ => False) L H G k play κ count coins := by
