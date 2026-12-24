@@ -1590,8 +1590,7 @@ def render(states):
     for m, at in sorted(locks.items()):
         o.append(f"Cargo.lock behind its manifests, resolved in the loop's tree only ({at}): {m}")
     red = [x for x in g.values() if x["status"] not in ("green", "never-run")]
-    by, late = {}, [x for x in red if x.get("behind")]
-    red = [x for x in red if not x.get("behind")]
+    by, late = {}, sum(1 for x in red if x.get("behind"))
     for x in red:                                # the gates by what is behind them
         for w in x.get("why") or [["", "", x["note"] or x["status"]]]:
             k = cause(w) if w[1] else re.sub(r"\s+", " ", w[2])[:150]
@@ -1604,7 +1603,7 @@ def render(states):
         fixers = {}
     steps = [(n, x) for n, x in sorted(lean.items()) if x["status"] != "green"]
     progs = [(n, x) for n, x in sorted(sbf_.items()) if x["status"] == "red"]
-    o.append(f"Not green: {len(steps)} whole-project steps, {len(emit_)} emit jobs, {len(progs)} programs, and {len(red)} gates with {len(by)} causes; {len(late)} gates failed on artifacts older than their commit.")
+    o.append(f"Not green: {len(steps)} whole-project steps, {len(emit_)} emit jobs, {len(progs)} programs, and {len(red)} gates with {len(by)} causes; {late} of the gates ran on artifacts older than their commit.")
     o += [f"  {x['status']} since {x['since'][:9]}: {n}, at {x['commit'][:9]}, {x['secs']}s  {x['host']}:{x['log']}" for n, x in steps]
     o += [f"  emit red since {x['since'][:9]}: {n}  hbox:{x['log']}" for n, x in sorted(emit_.items())]
     o += [f"  program red since {x['since'][:9]}: {n}  {x['log']}" for n, x in progs]
@@ -1612,12 +1611,9 @@ def render(states):
         o.append("Causes (tests, gates, since; what failed and where; the first test, gates, its log):")
     for k, c in sorted(by.items(), key=lambda kc: -len(kc[1]["tests"])):
         x, w = c["x"], c["w"]
-        o.append(f"  {len(c['tests'])} tests, {len(c['gates'])} gates, {x['status']} since {x['sincebatch']} ({str(x['since'])[:9]}), last run at {str(x['commit'])[:9]}: {w[2][:200]} [{w[1]}]")
+        o.append(f"  {len(c['tests'])} tests, {len(c['gates'])} gates, {x['status']} since {x['sincebatch']} ({str(x['since'])[:9]}), last run at {str(x['commit'])[:9]}{' on artifacts of ' + x['behind'][:9] if x.get('behind') else ''}: {w[2][:200]} [{w[1]}]")
         who = sorted({f for key, f in fixers.items() if key in k or key in w[2] or any(key in t for t in c["tests"])})
         o.append(f"      fixer: {', '.join(who) or 'none yet'}; {w[0] or x['status']}; " + ", ".join(sorted(c["gates"])[:3]) + f"; {x['host']}:{x['log']}")
-    if late:
-        o.append("Failed on artifacts older than their commit, judged again when hbox has emitted:")
-        o += ["  " + " ".join(x["line"].split("\t")[1:5])[:120] + f": {x['commit'][:9]} on artifacts of {x['behind'][:9]}; {x['host']}:{x['log']}" for x in late]
     det = ["status\tcommit\tsecs\tpeak MiB\tslow\thost\tgate"]
     for x in sorted(g.values(), key=lambda x: -x["secs"]):
         det.append(f"{x['status']}\t{str(x['commit'])[:9]}\t{x['secs']}\t{x['peak']}\t{'slow' if x.get('slow') else ''}\t{x['host']}\t" + " ".join(x["line"].split("\t")))
