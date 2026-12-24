@@ -118,7 +118,8 @@ try {
       for (const p of opened) if (!p.isClosed() && await p.locator("h1", { hasText: title }).count().catch(() => 0)) {
         opened.splice(opened.indexOf(p), 1);
         const text = await p.locator("main").innerText();
-        await p.getByRole("button", { name: press, exact: true }).click();
+        // The window goes with its answer, sometimes before the click is done.
+        await p.getByRole("button", { name: press, exact: true }).click().catch(e => { if (!p.isClosed()) throw e; });
         return text;
       }
     });

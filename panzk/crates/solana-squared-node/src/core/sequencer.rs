@@ -28,11 +28,11 @@ use serde_json::to_value;
 
 use super::producers::{Draws, Making, made_by};
 use super::{
-    Body, Digest, opening_of,     BlindBatch, BlindCert, Block, BroadcastTarget, Certificate, Common, DeskState, Effects, Hash, KEPT, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState,
+    Body, Digest, opening_of,     BlindBatch, BlindCert, Block, BroadcastTarget, Certificate, Common, DeskState, Effects, KEPT, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState,
     RoleConfig, RpcResponse, SlotProof, Strip, Value, View, Wal, WalRecord, WireMsg, WsEvent, alert, cert_message, decode_hex_exact, digest_of, digest50_framed, json, keep,
     lane_of_hex, send, signed_by, strip_message, to_all, unhex, why,
 };
-use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicItem, PublicPart, account_of, assemble, blind_fee, blind_fee_message};
+use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicItem, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
@@ -71,13 +71,6 @@ fn desks(a: &MempoolAction) -> bool {
         a,
         MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. }
     )
-}
-
-/// The note of a swap's intent, as its spend names it.
-fn intent_of(a: &MempoolAction) -> Option<Hash> {
-    let MempoolAction::ShieldedSwap { spend_wire_hex, .. } = a else { return None };
-    // The root, two nullifiers, and the first note it makes (`Spend::to_bytes`).
-    decode_hex_exact("an intent", spend_wire_hex.get(192..256)?).ok()
 }
 
 /// Whoever waits for a batch.
@@ -585,7 +578,7 @@ impl Sequencer {
                         return Ok(());
                     }
                     // The price is another than when these intents were offered last. A batch is made for them alone if it reaches one.
-                    self.put_window(c)?;
+                    self.put_window(c, |_| true)?;
                     if !self.draft.as_ref().is_some_and(|d| d.clears(&c.env)) {
                         self.waiting.retain(|w| w.req_id.is_some());
                         self.draft = Some(Draft::new(&mut c.env, &self.head, &entries)?);
@@ -600,10 +593,11 @@ impl Sequencer {
         }
     }
 
-    /// Offer the intents that wait to the draft. It is done before anything that trades: a clearing that does not name them says so.
-    fn put_window(&mut self, c: &mut Common) -> Result<(), String> {
+    /// Offer the intents that wait to the draft, those that `which`. Before anything that trades it is all of them: a clearing that does not name them
+    /// says so.
+    fn put_window(&mut self, c: &mut Common, which: impl Fn(&MempoolAction) -> bool) -> Result<(), String> {
         let draft = self.draft.as_mut().ok_or("no draft")?;
-        for action in &self.window {
+        for action in self.window.iter().filter(|a| which(a)) {
             let of = intent_of(action);
             if self.waiting.iter().any(|w| intent_of(&w.action) == of) {
                 continue;
@@ -685,8 +679,11 @@ impl Sequencer {
 
     fn act(&mut self, c: &mut Common, req_id: Option<u64>, action: MempoolAction) -> Result<(), String> {
         let desk = desks(&action);
-        if matches!(action, MempoolAction::ShieldedSwap { .. } | MempoolAction::FissionOrder { .. }) {
-            self.put_window(c)?;
+        match (&action, spends(&action)) {
+            (MempoolAction::ShieldedSwap { .. } | MempoolAction::FissionOrder { .. }, _) => self.put_window(c, |_| true)?,
+            // Its owner spends the note of an intent that waits. The batch names the intent, and so takes it out of the window.
+            (_, Some(nfs)) => self.put_window(c, |a| spends(a).is_some_and(|x| x.iter().any(|n| nfs.contains(n))))?,
+            _ => {}
         }
         let draft = self.draft.as_mut().ok_or("no draft")?;
         let item = draft.items().len();

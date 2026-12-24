@@ -74,7 +74,9 @@ function LastClearing(p: { of: Cleared }) {
     ["Not filled", c().passed.length ? `${c().passed.length}: the proof shows that the price was not past their limits` : "none"],
     ...(c().leftOut.length ? [["Left out", `${some(c().leftOut.length, "offer")} waited, and the batch does not say why`, "bad"] as Fact] : []),
   ];
-  return <Panel title="Last private batch" note="Everybody sees this. Who traded, each amount and each limit stay between the trader and the nodes that make the batch."><Facts of={facts()} /></Panel>;
+  return <Panel title="Last private batch" note={c().filled === 1
+    ? "Everybody sees this. Only one offer was filled, so what the pool traded is its amount. Whose it was, and its limit, are not shown."
+    : "Everybody sees this. Who traded, each amount and each limit stay between the traders and the nodes that make the batch."}><Facts of={facts()} /></Panel>;
 }
 
 export function Activity(p: { session: Session }) {

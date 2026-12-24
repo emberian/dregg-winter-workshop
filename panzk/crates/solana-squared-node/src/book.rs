@@ -837,6 +837,22 @@ struct Work {
     gone: Vec<([u8; 32], Held)>,
 }
 
+/// The note of a swap's intent, as its spend names it.
+pub fn intent_of(a: &MempoolAction) -> Option<Hash> {
+    let MempoolAction::ShieldedSwap { spend_wire_hex, .. } = a else { return None };
+    // The root, two nullifiers, and the first note it makes (`Spend::to_bytes`).
+    decode_hex_exact("an intent", spend_wire_hex.get(192..256)?).ok()
+}
+
+/// The nullifiers of a spend of shielded notes.
+pub fn spends(a: &MempoolAction) -> Option<[Hash; 2]> {
+    let (MempoolAction::ShieldedSwap { spend_wire_hex: x, .. } | MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. }) = a
+    else {
+        return None;
+    };
+    Some([decode_hex_exact("a nullifier", x.get(64..128)?).ok()?, decode_hex_exact("a nullifier", x.get(128..192)?).ok()?])
+}
+
 struct Swap {
     item: usize,
     intent: Intent,
@@ -1582,9 +1598,7 @@ impl Draft {
 
     /// Whether `a` is an intent of the window.
     fn waited(&self, a: &MempoolAction) -> bool {
-        let MempoolAction::ShieldedSwap { spend_wire_hex, .. } = a else { return false };
-        let spend = unhex("a spend", spend_wire_hex).ok().and_then(|b| Spend::from_bytes(&b));
-        spend.is_some_and(|x| self.w.state.window.iter().any(|r| r.intent == x.made[0]))
+        intent_of(a).is_some_and(|x| self.w.state.window.iter().any(|r| r.intent == x))
     }
 
     /// Whether the intents so far would be filled now, any of them.
@@ -2342,6 +2356,8 @@ mod tests {
         // This one wants a fifth more than the pool's price.
         offers.push(who[8].offer(&t, false, SOL, fair(false, SOL) / 5 * 6, until));
         let (waits, high) = (offers[8].0.clone(), offers[8].1.spend.made[0]);
+        // What the sequencer reads of a spend without taking it apart.
+        assert_eq!((intent_of(&waits), spends(&waits)), (Some(high), Some(offers[8].1.spend.nullifiers)));
         let had = who[8].notes(&t, NATIVE);
         let before = t.state.pool.unwrap();
         let clock = std::time::Instant::now();
