@@ -1,6 +1,6 @@
 //! Browser WASM `DRGPOOL5` + `ShieldedCoReceipt` + `FaceIdPrfCustody` wallet lifecycle,
 //! `DRGDISC2` padded FIPS 203 `ML-KEM-1024` note discovery (ephemeral 16-bit blinded FMD hints),
-//! and in-WASM `pool5SpendCircuit` (`d = 12` production `11,993`-word and `d = 2` fast `5,092`-word)
+//! and in-WASM `pool5SpendCircuit` (`d = 12` production `11,993`-word and `d = 2` fast `5,093`-word)
 //! `dsig-solana-wire` HVZK prover and local self-verifier.
 //!
 //! # Zero-IndexedDB-Secret Architecture
@@ -80,7 +80,7 @@ static JS_VK_CACHE_D2: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Pool5DepthMode {
-    /// Fast depth-2 4-ary pool (`16` leaves, `5,092` words, `5,060` AND rows, `word_vars = 13`).
+    /// Fast depth-2 4-ary pool (`16` leaves, `5,093` words, `5,060` AND rows, `word_vars = 13`).
     FastD2 = 2,
     /// Production depth-12 4-ary pool (`16,777,216` leaves, `11,993` words, `12,080` AND rows, `word_vars = 14`).
     ProductionD12 = 12,
@@ -110,7 +110,7 @@ impl Pool5DepthMode {
 const _: () = {
     assert!(Pool5DepthMode::ProductionD12.expected_words() == POOL5_DEPTH12_WORDS);
     assert!(POOL5_DEPTH12_WORDS == 11_993);
-    assert!(Pool5DepthMode::FastD2.expected_words() == 5_092);
+    assert!(Pool5DepthMode::FastD2.expected_words() == 5_093);
     assert!(POOL5_MEMO_FIXED_LEN == 151);
 };
 
@@ -999,7 +999,7 @@ impl WasmPool5Vault {
         discovered
     }
 
-    /// Synthesize the exact `pool5SpendCircuit` witness (`11,993` words for `d = 12`, `5,092` words
+    /// Synthesize the exact `pool5SpendCircuit` witness (`11,993` words for `d = 12`, `5,093` words
     /// for `d = 2`) using this vault's in-memory `sk_spend`, generate the `dsig-solana-wire` HVZK
     /// proof bytes (`Everyday80` or `Standard128`), locally verify the proof before returning, and
     /// zeroize the witness trace.
