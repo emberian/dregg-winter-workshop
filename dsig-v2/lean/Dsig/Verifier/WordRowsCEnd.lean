@@ -25,8 +25,8 @@ hypothesis `OpsSound`, and ends `WordRowsCRunSound.receive_sound_lanes` at a cha
   the challenge field. The returned claim's value is stated as the model reads it (`val`, the prover's
   last message), as `receive_sound_lanes` has it.
 
-`OpsSound` describes the transparent arena: in the hiding mode a handle holds a carried value,
-not a field element, and nothing here describes that mode. -/
+The hiding mode's arena holds carried values: `Dsig.Verifier.HidEnd` reads `OpsSound` of them
+under a mask bank. -/
 
 namespace Dsig.Verifier.WordRowsCEnd
 
@@ -334,25 +334,25 @@ evaluation, `env` the model's environment (the statement's words, a zero test tr
 the domain's nodes, the prover's messages, the challenges), `A` what the arena holds at its end.
 
 * `word`: `wr_word` reads the words `env.w`.
-* `isZero`: `wr_is_zero` is `env.isZ` of the handle's value. The theorems hold for every test
+* `isZero`: `wr_is_zero` of a public handle is `env.isZ` of its value. The theorems hold for every test
   `env.isZ` true only of zero; the transparent arena's test is exact, which is such a test.
 * `calls`: if the evaluation did not fail, every call of the paired run met its `Call` clause.
 * `done`: if the evaluation did not fail, the scratch list ends at the run's last token (the
   driver's check `t == arena.scratch().len()`).
 
 Who discharges it: the Rust arena (`word_rows_lean.rs` over `intmul_lean::Arena`, transparent mode)
-and its driver `word_rows_lean::receive`. `OpsSound` describes the non-hiding arena. -/
+and its driver `word_rows_lean::receive`. -/
 structure OpsSound : Prop where
   word : ∀ i, cWord cx i = env.w i
-  isZero : ∀ h, cIsZero cx h = env.isZ (A.val h)
+  isZero : ∀ h, A.pub h → cIsZero cx h = env.isZ (A.val h)
   calls : A.ok = true → (run cx env A).g
   done : A.ok = true → A.scr.length = (run cx env A).t.toNat
 
 /-- Where its handles agree, the paired run branches on the zero test as `wr_wiring_receive` does. -/
-theorem pair_isZero (hs : OpsSound cx env A) (p : Pair cx env A) (hp : p.g) :
+theorem pair_isZero (hs : OpsSound cx env A) (p : Pair cx env A) (hp : p.g) (hpub : A.pub p.a) :
     Ops.isZero p = cIsZero cx p.a := by
   show env.isZ p.v = _
-  rw [hs.isZero, p.agree hp]
+  rw [hs.isZero _ hpub, p.agree hp]
 
 /-- The paired run reads the words `wr_word` reads. -/
 theorem pair_word (hs : OpsSound cx env A) (i : UInt64) :

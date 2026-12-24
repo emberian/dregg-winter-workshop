@@ -36,8 +36,8 @@ stated at the calls the receiver makes:
   two, the paired run branches as `cb_receive` does wherever its handles agree
   (`pair_isZero`, `pair_word`), so its calls are the ones `cb_receive` makes.
 
-`OpsSound` describes the transparent arena: in the hiding mode a handle holds a carried value,
-not a field element, and nothing here describes that mode.
+The hiding mode's arena holds carried values: `Dsig.Verifier.HidEnd` reads `OpsSound` of them
+under a mask bank.
 
 ## The results
 
@@ -92,11 +92,14 @@ theorem no_universal_hom {F : Type} [LawfulIntegralDomain F] (cx : UInt64) (env 
 
 /-- What the Rust arena holds at the end of an evaluation: the value of each handle (in the
 transparent mode `Arena::public`; a handle that names no value fails the evaluation), the scratch
-list of handles, and whether the evaluation did not fail (`!Arena::failed`). -/
+list of handles, whether the evaluation did not fail (`!Arena::failed`), and which handles name
+public values (every one in the transparent mode; a carried value of the hiding mode is never
+tested as zero). -/
 structure Arena (F : Type) where
   val : UInt64 → F
   scr : List UInt64
   ok : Bool
+  pub : UInt64 → Prop
 
 /-- The value Rust hands on as the reduced claim's: its scratch list's last entry. -/
 def Arena.last {F : Type} (A : Arena F) : F := A.val (A.scr.getD (A.scr.length - 1) 0)
@@ -336,7 +339,7 @@ the claims' points, the prover's messages, the challenges), `A` what the arena h
 `t0` the token `cb_receive` is given over the claims' values `vs`.
 
 * `word`: `cb_word` reads the words `env.w`.
-* `isZero`: `cb_is_zero` is `env.isZ` of the handle's value. The theorems hold for every test
+* `isZero`: `cb_is_zero` of a public handle is `env.isZ` of its value. The theorems hold for every test
   `env.isZ` true only of zero; the transparent arena's test is exact, which is such a test.
 * `calls`: if the evaluation did not fail, every call of the paired run met its `Call` clause,
   and Rust's scratch list began as `vs` (`start`).
@@ -344,20 +347,19 @@ the claims' points, the prover's messages, the challenges), `A` what the arena h
   driver's check `t == arena.scratch().len()`).
 
 Who discharges it: the Rust arena (`claim_batch_lean.rs` over `intmul_lean::Arena`, transparent
-mode) and its driver. Lean does not see Rust; this is the one place the dependence is stated.
-`OpsSound` describes the non-hiding arena. -/
+mode) and its driver. Lean does not see Rust; this is the one place the dependence is stated. -/
 structure OpsSound (t0 : UInt64) (vs : List F) (K : UInt64) (defer : Bool) : Prop where
   word : ∀ i, cWord cx i = env.w i
-  isZero : ∀ h, cIsZero cx h = env.isZ (A.val h)
+  isZero : ∀ h, A.pub h → cIsZero cx h = env.isZ (A.val h)
   calls : A.ok = true → (run cx env A t0 vs K defer).g
   done : A.ok = true → A.scr.length = (run cx env A t0 vs K defer).t.toNat
 
 /-- Where its handles agree, the paired run branches on the zero test as `cb_receive` does. -/
 theorem pair_isZero {t0 : UInt64} {vs : List F} {K : UInt64} {defer : Bool}
-    (hs : OpsSound cx env A t0 vs K defer) (p : Pair cx env A) (hp : p.g) :
+    (hs : OpsSound cx env A t0 vs K defer) (p : Pair cx env A) (hp : p.g) (hpub : A.pub p.a) :
     Ops.isZero p = cIsZero cx p.a := by
   show env.isZ p.v = _
-  rw [hs.isZero, p.agree hp]
+  rw [hs.isZero _ hpub, p.agree hp]
 
 /-- The paired run reads the words `cb_word` reads. -/
 theorem pair_word {t0 : UInt64} {vs : List F} {K : UInt64} {defer : Bool}

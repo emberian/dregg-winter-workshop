@@ -24,8 +24,8 @@ claims read from Rust's scratch list.
   scratch list reads as the model's.
 * `receive_sound_ops`: `receive_sound_slots_tab`'s count over `GF(2^320)` with that acceptance.
 
-`OpsSound` describes the transparent arena: in the hiding mode a handle holds a carried value,
-not a field element, and nothing here describes that mode. -/
+The hiding mode's arena holds carried values: `Dsig.Verifier.HidEnd` reads `OpsSound` of them
+under a mask bank. -/
 
 namespace Dsig.Verifier.ArxCEnd
 

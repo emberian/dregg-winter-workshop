@@ -14,8 +14,9 @@ recorded so far.
 * `BH`, `BH.eval b`: a handle and its value under the bank `b`; `BH.lift` applies a function of
   field values pointwise (carried when an argument is), so `eval_lift` holds for every operation.
 * `HSt`: the scratch list, the challenges drawn, the verdict of the public checks, the queries.
-* `wiHid`, `wrHid`, `cbHid`, `imHid`, `axHid`: the hiding instances. A received value is `pad v s`, from
-  the environment's wire values and bank slots `Ph` (`hrecv`); the log absorbs the wire values.
+* `wiHid`, `wrHid`, `cbHid`, `imHid`, `axHid`: the hiding instances. A received value is `pad v s`, or
+  public, from the environment's wire values and bank slots `Ph` (`hrecv`); the log absorbs the
+  wire values.
 * `toWi b`, `toWr b`, `toCb b`, `toIm b`, `toAx b`: the clear state the hiding state stands for under the
   bank `b`: the scratch list evaluated, the verdict joined with every query's value being zero.
 * `wiring_hid`, `wordRows_hid`, `claimBatch_hid`, `intMul_hid`, `arx_hid`: **the hiding run of the same
@@ -28,8 +29,14 @@ claims' values as the mode binds them). For a product of two carried values the 
 proof's padded product wire, whose public part is that wire; this model's `mul` takes no token,
 so its public part is the product of the public parts. That enters only the log's absorbed
 words, never a verdict or a value under the bank; the products' values are what the product check
-(`Dsig.Verifier.SealCModel.check_binds`) binds. `isZero` answers `false` in both instances (its
-contract allows it), so the clear environment's zero test is `false`. -/
+(`Dsig.Verifier.SealCModel.check_binds`) binds.
+
+The wiring, the word rows and the claim batch skip work at a zero (`isZero`). They ask it only of
+products and sums of the point's coordinates, which are public, and the Rust arena answers exactly
+for a public value. So the instances take the bank `b` and their test is the exact one of the
+value under it (`zeroB`); on a public handle no bank enters it. A message sent in the clear (the
+multiplier's columns, the claim batch's last value) has no slot in `Ph` and is received public
+(`BH.wire`). -/
 
 namespace Dsig.Verifier.FlatCHid
 
@@ -111,20 +118,40 @@ theorem eval_getH (b : Nat → F) (l : List (BH F)) (i : Nat) :
   rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_map]
   cases l[i]? <;> rfl
 
-/-- A wire value and its bank slot, padded. -/
-def padv (b : Nat → F) (p : F × Nat) : F := add p.1 (b p.2)
+/-- A received wire value: padded by its bank slot, or public when the message is sent in the clear
+(the multiplier's columns, the claim batch's last value). -/
+def BH.wire (p : F × Option Nat) : BH F :=
+  match p.2 with
+  | some s => BH.pad p.1 s
+  | none => BH.pub p.1
+
+/-- A received wire value under the bank. -/
+def padv (b : Nat → F) (p : F × Option Nat) : F :=
+  match p.2 with
+  | some s => add p.1 (b s)
+  | none => p.1
+
+theorem eval_wire (b : Nat → F) (p : F × Option Nat) : (BH.wire p).eval b = padv b p := by
+  obtain ⟨v, s⟩ := p; cases s <;> rfl
+
+/-- The exact zero test. -/
+noncomputable def zeroB (v : F) : Bool := @decide (v = zero) (Classical.propDecidable _)
+
+theorem zeroB_ok (v : F) (h : zeroB v = true) : v = zero := @of_decide_eq_true _ (Classical.propDecidable _) h
 
 /-- Received value `i` of the message `l` (wire values with their slots), public zero past it. -/
-def rcv (l : List (F × Nat)) (i : Nat) : BH F :=
+def rcv (l : List (F × Option Nat)) (i : Nat) : BH F :=
   match l[i]? with
-  | some p => BH.pad p.1 p.2
+  | some p => BH.wire p
   | none => BH.pub zero
 
-theorem eval_rcv (b : Nat → F) (l : List (F × Nat)) (i : Nat) :
+theorem eval_rcv (b : Nat → F) (l : List (F × Option Nat)) (i : Nat) :
     (rcv l i).eval b = (l.map (padv b)).getD i zero := by
   unfold rcv
   rw [List.getD_eq_getElem?_getD, List.getElem?_map]
-  cases l[i]? <;> rfl
+  cases l[i]? with
+  | none => rfl
+  | some p => exact eval_wire b p
 
 /-- Every query's value under the bank is zero. -/
 noncomputable def qsOk (b : Nat → F) (qs : List (BH F)) : Bool :=
@@ -160,7 +187,7 @@ def hpush (t : Sh (HSt F) F) (h : BH F) : Sh (HSt F) F := { t with st := { t.st 
 
 /-- Receive the next `k` values of message `tag` (wire values and slots `Ph`): pushed padded, their
 wire values absorbed. -/
-def hrecv (lim : Limbs F) (ch : List F) (Ph : List F → Nat → List (F × Nat)) (t : Sh (HSt F) F)
+def hrecv (lim : Limbs F) (ch : List F) (Ph : List F → Nat → List (F × Option Nat)) (t : Sh (HSt F) F)
     (tag k : UInt64) : Sh (HSt F) F :=
   let l := (List.range k.toNat).map fun i => rcv (Ph (ch.take t.st.d) tag.toNat) i
   ⟨{ t.st with s := t.st.s ++ l }, t.log ++ absorbVals lim (l.map (·.pubv))⟩
@@ -175,11 +202,11 @@ noncomputable def hassert (t : Sh (HSt F) F) (h : BH F) : Sh (HSt F) F :=
   if h.car then { t with st := { t.st with qs := t.st.qs ++ [h] } }
   else { t with st := { t.st with ok := t.st.ok && @decide (h.pubv = zero) (Classical.propDecidable _) } }
 
-/-- The clear message of `Ph` under the bank: each received value `v + b(s)`. -/
-def clearP (b : Nat → F) (Ph : List F → Nat → List (F × Nat)) (c : List F) (tag : Nat) : List F :=
+/-- The clear message of `Ph` under the bank: each padded value `v + b(s)`, each public one itself. -/
+def clearP (b : Nat → F) (Ph : List F → Nat → List (F × Option Nat)) (c : List F) (tag : Nat) : List F :=
   (Ph c tag).map (padv b)
 
-theorem recv_eval (b : Nat → F) (lim : Limbs F) (ch : List F) (Ph : List F → Nat → List (F × Nat))
+theorem recv_eval (b : Nat → F) (lim : Limbs F) (ch : List F) (Ph : List F → Nat → List (F × Option Nat))
     (t : Sh (HSt F) F) (tag k : UInt64) :
     (hrecv lim ch Ph t tag k).st.s.map (BH.eval b) = t.st.s.map (BH.eval b) ++
       (List.range k.toNat).map fun i => (clearP b Ph (ch.take t.st.d) tag.toNat).getD i zero := by
@@ -218,10 +245,10 @@ variable {F : Type} [LawfulCommRing F]
 open Dsig.Verifier.WiringC (RecvOps)
 
 /-- The handles of the wiring's hiding instance. -/
-def WiB (_ : WiringCDyn.Env F) (_ : List F → Nat → List (F × Nat)) (_ : Limbs F) : Type := BH F
+def WiB (_ : WiringCDyn.Env F) (_ : List F → Nat → List (F × Option Nat)) (_ : Limbs F) (_ : Nat → F) : Type := BH F
 
-noncomputable instance wiHid (env : WiringCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) :
-    RecvOps (WiB env Ph lim) (Sh (HSt F) F) where
+noncomputable instance wiHid (env : WiringCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F) :
+    RecvOps (WiB env Ph lim b) (Sh (HSt F) F) where
   mul a c := BH.lift2 a c mul
   add a c := BH.lift2 a c add
   zero := BH.pub zero
@@ -232,16 +259,15 @@ noncomputable instance wiHid (env : WiringCDyn.Env F) (Ph : List F → Nat → L
   push := hpush
   get t i := getH t.st.s i.toNat
   len t := UInt64.ofNat t.st.s.length
-  isZero _ := false
+  isZero h := zeroB (BH.eval b h)
   addEqMul a h b n i := BH.lift2 a h fun x y => add x (mul y (eqVec (WiringCSound.vec env.ch b n) i.toNat))
   recv := hrecv lim env.ch Ph
   draw := hdraw env.ch
   assertZero := hassert
 
-/-- The clear environment under the bank `b`: each received value `v + b(s)`, the zero test
-`false`. -/
-def wiClear (env : WiringCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (b : Nat → F) : WiringCDyn.Env F :=
-  { env with isZ := fun _ => false, isZ_ok := fun _ h => absurd h (by simp), P := clearP b Ph }
+/-- The clear environment under the bank `b`: each padded value `v + b(s)`, the zero test exact. -/
+noncomputable def wiClear (env : WiringCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (b : Nat → F) : WiringCDyn.Env F :=
+  { env with isZ := zeroB, isZ_ok := zeroB_ok, P := clearP b Ph }
 
 /-- The clear state a hiding state stands for under the bank. -/
 noncomputable def toWi (b : Nat → F) (t : Sh (HSt F) F) : WiringCDyn.St F :=
@@ -252,8 +278,8 @@ theorem toWi_assert (b : Nat → F) (t : Sh (HSt F) F) (h : BH F) :
       (t.st.ok && qsOk b t.st.qs) && @decide (h.eval b = zero) (Classical.propDecidable _)⟩ := by
   unfold toWi; rw [assert_s, assert_d, assert_ok]
 
-theorem wiringHid (env : WiringCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F) :
-    WiringCRecv.RHom (H₁ := WiB env Ph lim) (H₂ := WiringCDyn.Model (wiClear env Ph b)) (BH.eval b) (toWi b) :=
+theorem wiringHid (env : WiringCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F) :
+    WiringCRecv.RHom (H₁ := WiB env Ph lim b) (H₂ := WiringCDyn.Model (wiClear env Ph b)) (BH.eval b) (toWi b) :=
   { mul := fun a c => eval_lift2 b a c _
     add := fun a c => eval_lift2 b a c _
     zero := rfl
@@ -274,9 +300,9 @@ theorem wiringHid (env : WiringCDyn.Env F) (Ph : List F → Nat → List (F × N
     assertZero := fun t h => toWi_assert b t h }
 
 /-- **The wiring's hiding run, under the bank, is its clear model run.** -/
-theorem wiring_hid (env : WiringCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F)
+theorem wiring_hid (env : WiringCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F)
     (t : Sh (HSt F) F) (bw nB : UInt64) :
-    toWi b (WiringC.receive (H := WiB env Ph lim) t bw nB) =
+    toWi b (WiringC.receive (H := WiB env Ph lim b) t bw nB) =
       WiringC.receive (H := WiringCDyn.Model (wiClear env Ph b)) (toWi b t) bw nB :=
   WiringCRecv.receive_hom (wiringHid env Ph lim b) t bw nB
 
@@ -292,9 +318,9 @@ open Dsig.Verifier.WordRowsC (RecvOps)
 
 /-- The wiring operations on handles at the challenges `ch` and words `w` (what word rows'
 `strideSum` runs over its scratch list). -/
-def WbH (_ : List F) (_ : UInt64 → UInt64) : Type := BH F
+def WbH (_ : List F) (_ : UInt64 → UInt64) (_ : Nat → F) : Type := BH F
 
-noncomputable instance wbOps (ch : List F) (w : UInt64 → UInt64) : WiringC.Ops (WbH ch w) (List (BH F)) where
+noncomputable instance wbOps (ch : List F) (w : UInt64 → UInt64) (b : Nat → F) : WiringC.Ops (WbH ch w b) (List (BH F)) where
   mul a c := BH.lift2 a c mul
   add a c := BH.lift2 a c add
   zero := BH.pub zero
@@ -305,13 +331,12 @@ noncomputable instance wbOps (ch : List F) (w : UInt64 → UInt64) : WiringC.Ops
   push t h := t ++ [@id (BH F) h]
   get t i := getH t i.toNat
   len t := UInt64.ofNat t.length
-  isZero _ := false
+  isZero h := zeroB (BH.eval b h)
   addEqMul a h b n i := BH.lift2 a h fun x y => add x (mul y (eqVec (WiringCSound.vec ch b n) i.toNat))
 
 /-- `wbOps` under the bank is the wiring's model at the same challenges and words. -/
 theorem wbHom (ch : List F) (w : UInt64 → UInt64) (b : Nat → F) :
-    WiringCRecord.Hom (H₁ := WbH ch w) (T₁ := List (BH F)) (H₂ := WiringCSound.Model (⟨ch, w, fun _ => false,
-        fun _ h => absurd h (by simp)⟩ : WiringCSound.Env F)) (BH.eval b) (List.map (BH.eval b)) :=
+    WiringCRecord.Hom (H₁ := WbH ch w b) (T₁ := List (BH F)) (H₂ := WiringCSound.Model (⟨ch, w, zeroB, zeroB_ok⟩ : WiringCSound.Env F)) (BH.eval b) (List.map (BH.eval b)) :=
   { mul := fun a c => eval_lift2 b a c _
     add := fun a c => eval_lift2 b a c _
     zero := rfl
@@ -326,10 +351,10 @@ theorem wbHom (ch : List F) (w : UInt64 → UInt64) (b : Nat → F) :
     addEqMul := fun a h _ _ _ => eval_lift2 b a h _ }
 
 /-- The handles of the word rows' hiding instance. -/
-def WrB (_ : WordRowsCDyn.Env F) (_ : List F → Nat → List (F × Nat)) (_ : Limbs F) : Type := BH F
+def WrB (_ : WordRowsCDyn.Env F) (_ : List F → Nat → List (F × Option Nat)) (_ : Limbs F) (_ : Nat → F) : Type := BH F
 
-noncomputable instance wrHid (env : WordRowsCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) :
-    RecvOps (WrB env Ph lim) (Sh (HSt F) F) where
+noncomputable instance wrHid (env : WordRowsCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F) :
+    RecvOps (WrB env Ph lim b) (Sh (HSt F) F) where
   mul a c := BH.lift2 a c mul
   add a c := BH.lift2 a c add
   zero := BH.pub zero
@@ -340,10 +365,10 @@ noncomputable instance wrHid (env : WordRowsCDyn.Env F) (Ph : List F → Nat →
   push := hpush
   get t i := getH t.st.s i.toNat
   len t := UInt64.ofNat t.st.s.length
-  isZero _ := false
+  isZero h := zeroB (BH.eval b h)
   addEqMul a h b n i := BH.lift2 a h fun x y => add x (mul y (eqVec (WiringCSound.vec env.ch b n) i.toNat))
   strideSum t zb K wb n base stride count :=
-    { t with st := { t.st with s := (WiringC.strideSum (H := WbH env.ch env.w) t.st.s zb K wb n base stride count) } }
+    { t with st := { t.st with s := (WiringC.strideSum (H := WbH env.ch env.w b) t.st.s zb K wb n base stride count) } }
   recv := hrecv lim env.ch Ph
   draw := hdraw env.ch
   assertZero := hassert
@@ -351,8 +376,8 @@ noncomputable instance wrHid (env : WordRowsCDyn.Env F) (Ph : List F → Nat →
   inv h := BH.lift1 h LawfulField.inv
 
 /-- The clear environment under the bank `b`. -/
-def wrClear (env : WordRowsCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (b : Nat → F) : WordRowsCDyn.Env F :=
-  { env with isZ := fun _ => false, isZ_ok := fun _ h => absurd h (by simp), P := clearP b Ph }
+noncomputable def wrClear (env : WordRowsCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (b : Nat → F) : WordRowsCDyn.Env F :=
+  { env with isZ := zeroB, isZ_ok := zeroB_ok, P := clearP b Ph }
 
 /-- The clear state a hiding state stands for under the bank. -/
 noncomputable def toWr (b : Nat → F) (t : Sh (HSt F) F) : WordRowsCDyn.St F :=
@@ -363,8 +388,8 @@ theorem toWr_assert (b : Nat → F) (t : Sh (HSt F) F) (h : BH F) :
       (t.st.ok && qsOk b t.st.qs) && @decide (h.eval b = zero) (Classical.propDecidable _)⟩ := by
   unfold toWr; rw [assert_s, assert_d, assert_ok]
 
-theorem wordRowsHid (env : WordRowsCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F) :
-    WordRowsCRecv.RHom (H₁ := WrB env Ph lim) (H₂ := WordRowsCDyn.Model (wrClear env Ph b)) (BH.eval b) (toWr b) :=
+theorem wordRowsHid (env : WordRowsCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F) :
+    WordRowsCRecv.RHom (H₁ := WrB env Ph lim b) (H₂ := WordRowsCDyn.Model (wrClear env Ph b)) (BH.eval b) (toWr b) :=
   { mul := fun a c => eval_lift2 b a c _
     add := fun a c => eval_lift2 b a c _
     zero := rfl
@@ -388,19 +413,19 @@ theorem wordRowsHid (env : WordRowsCDyn.Env F) (Ph : List F → Nat → List (F 
     assertZero := fun t h => toWr_assert b t h
     node := fun _ => rfl
     inv := by
-      have h : BH.eval b (WordRowsCRecv.invArg (WrB env Ph lim)) =
+      have h : BH.eval b (WordRowsCRecv.invArg (WrB env Ph lim b)) =
           WordRowsCRecv.invArg (WordRowsCDyn.Model (wrClear env Ph b)) := by
         show BH.eval b (BH.lift2 (BH.lift2 (BH.pub (env.nd 2)) (BH.pub (env.nd 2)) mul) (BH.pub (env.nd 2)) add) = _
         rw [eval_lift2, eval_lift2]; rfl
       exact (eval_lift1 b _ LawfulField.inv).trans (congrArg LawfulField.inv h) }
 
 /-- **The word rows' hiding run, under the bank, is its clear model run.** -/
-theorem wordRows_hid (env : WordRowsCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F)
+theorem wordRows_hid (env : WordRowsCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F)
     (t : Sh (HSt F) F) :
-    toWr b (WordRowsC.receive (H := WrB env Ph lim) t) =
+    toWr b (WordRowsC.receive (H := WrB env Ph lim b) t) =
       WordRowsC.receive (H := WordRowsCDyn.Model (wrClear env Ph b)) (toWr b t) :=
   WordRowsCRecv.receive_hom (wordRowsHid env Ph lim b)
-    (WordRowsCRun.recvOk_words (H₁ := WrB env Ph lim) (H₂ := WordRowsCDyn.Model (wrClear env Ph b)) fun _ => rfl) t
+    (WordRowsCRun.recvOk_words (H₁ := WrB env Ph lim b) (H₂ := WordRowsCDyn.Model (wrClear env Ph b)) fun _ => rfl) t
 
 end wordRows
 
@@ -413,10 +438,10 @@ variable {F : Type} [LawfulCommRing F]
 open Dsig.Verifier.ClaimBatchC (RecvOps)
 
 /-- The handles of the claim batch's hiding instance. -/
-def CbB (_ : ClaimBatchCDyn.Env F) (_ : List F → Nat → List (F × Nat)) (_ : Limbs F) : Type := BH F
+def CbB (_ : ClaimBatchCDyn.Env F) (_ : List F → Nat → List (F × Option Nat)) (_ : Limbs F) (_ : Nat → F) : Type := BH F
 
-noncomputable instance cbHid (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) :
-    RecvOps (CbB env Ph lim) (Sh (HSt F) F) where
+noncomputable instance cbHid (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F) :
+    RecvOps (CbB env Ph lim b) (Sh (HSt F) F) where
   mul a c := BH.lift2 a c mul
   add a c := BH.lift2 a c add
   zero := BH.pub zero
@@ -427,7 +452,7 @@ noncomputable instance cbHid (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat �
   push := hpush
   get t i := getH t.st.s i.toNat
   len t := UInt64.ofNat t.st.s.length
-  isZero _ := false
+  isZero h := zeroB (BH.eval b h)
   recv := hrecv lim env.ch Ph
   draw := hdraw env.ch
   assertZero := hassert
@@ -435,8 +460,8 @@ noncomputable instance cbHid (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat �
   absorbWord t _ w := { t with log := t.log ++ [.absorb w] }
 
 /-- The clear environment under the bank `b`. -/
-def cbClear (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (b : Nat → F) : ClaimBatchCDyn.Env F :=
-  { env with isZ := fun _ => false, isZ_ok := fun _ h => absurd h (by simp), P := clearP b Ph }
+noncomputable def cbClear (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (b : Nat → F) : ClaimBatchCDyn.Env F :=
+  { env with isZ := zeroB, isZ_ok := zeroB_ok, P := clearP b Ph }
 
 /-- The clear state a hiding state stands for under the bank. -/
 noncomputable def toCb (b : Nat → F) (t : Sh (HSt F) F) : ClaimBatchCDyn.St F :=
@@ -447,8 +472,8 @@ theorem toCb_assert (b : Nat → F) (t : Sh (HSt F) F) (h : BH F) :
       (t.st.ok && qsOk b t.st.qs) && @decide (h.eval b = zero) (Classical.propDecidable _)⟩ := by
   unfold toCb; rw [assert_s, assert_d, assert_ok]
 
-theorem claimBatchHid (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F) :
-    ClaimBatchCRecv.RHom (H₁ := CbB env Ph lim) (H₂ := ClaimBatchCDyn.Model (cbClear env Ph b)) (BH.eval b) (toCb b) :=
+theorem claimBatchHid (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F) :
+    ClaimBatchCRecv.RHom (H₁ := CbB env Ph lim b) (H₂ := ClaimBatchCDyn.Model (cbClear env Ph b)) (BH.eval b) (toCb b) :=
   { mul := fun a c => eval_lift2 b a c _
     add := fun a c => eval_lift2 b a c _
     zero := rfl
@@ -469,9 +494,9 @@ theorem claimBatchHid (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat → List
     absorbWord := fun _ _ _ => rfl }
 
 /-- **The claim batch's hiding run, under the bank, is its clear model run.** -/
-theorem claimBatch_hid (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F)
+theorem claimBatch_hid (env : ClaimBatchCDyn.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F)
     (b : Nat → F) (t : Sh (HSt F) F) (K : UInt64) (defer : Bool) :
-    toCb b (ClaimBatchC.receive (H := CbB env Ph lim) t K defer) =
+    toCb b (ClaimBatchC.receive (H := CbB env Ph lim b) t K defer) =
       ClaimBatchC.receive (H := ClaimBatchCDyn.Model (cbClear env Ph b)) (toCb b t) K defer :=
   ClaimBatchCRecv.receive_hom (claimBatchHid env Ph lim b) t K defer
 
@@ -496,9 +521,9 @@ theorem vecH_eval (bk : Nat → F) (s : List (BH F)) (b n : Nat) :
   exact eval_getH bk s (b + k)
 
 /-- The handles of the multiplier's hiding instance. -/
-def ImB (_ : IntMulCSound.Env F) (_ : List F → Nat → List (F × Nat)) (_ : Limbs F) : Type := BH F
+def ImB (_ : IntMulCSound.Env F) (_ : List F → Nat → List (F × Option Nat)) (_ : Limbs F) : Type := BH F
 
-noncomputable instance imHid (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) :
+noncomputable instance imHid (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) :
     IntMulC.Ops (ImB env Ph lim) (Sh (HSt F) F) where
   mul a c := BH.lift2 a c mul
   add a c := BH.lift2 a c add
@@ -519,10 +544,10 @@ noncomputable instance imHid (env : IntMulCSound.Env F) (Ph : List F → Nat →
   assertZero := hassert
 
 /-- The clear environment under the bank `b`. -/
-def imClear (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (b : Nat → F) : IntMulCSound.Env F :=
+def imClear (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F × Option Nat)) (b : Nat → F) : IntMulCSound.Env F :=
   { env with P := clearP b Ph }
 
-theorem weight_clear (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (b : Nat → F) (o : UInt64) :
+theorem weight_clear (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F × Option Nat)) (b : Nat → F) (o : UInt64) :
     IntMulCSound.weight (imClear env Ph b) o = IntMulCSound.weight env o := by
   unfold IntMulCSound.weight; rfl
 
@@ -535,7 +560,7 @@ theorem toIm_assert (b : Nat → F) (t : Sh (HSt F) F) (h : BH F) :
       (t.st.ok && qsOk b t.st.qs) && @decide (h.eval b = zero) (Classical.propDecidable _)⟩ := by
   unfold toIm; rw [assert_s, assert_d, assert_ok]
 
-theorem intMulHid (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F) :
+theorem intMulHid (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F) :
     IntMulCRecord.Hom (H₁ := ImB env Ph lim) (H₂ := IntMulCSound.Model (imClear env Ph b)) (BH.eval b) (toIm b) :=
   { mul := fun a c => eval_lift2 b a c _
     add := fun a c => eval_lift2 b a c _
@@ -566,7 +591,7 @@ theorem intMulHid (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F ×
     assertZero := fun t h => toIm_assert b t h }
 
 /-- **The multiplier's hiding run, under the bank, is its clear model run.** -/
-theorem intMul_hid (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F)
+theorem intMul_hid (env : IntMulCSound.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F)
     (t : Sh (HSt F) F) :
     toIm b (IntMulC.receive (H := ImB env Ph lim) t) =
       IntMulC.receive (H := IntMulCSound.Model (imClear env Ph b)) (toIm b t) :=
@@ -600,9 +625,9 @@ theorem getD_vec_append (l : List F) (x y n i : Nat) (hi : i < n) :
     simp [ArxCSound.vec, hi]
 
 /-- The handles of the hash prover's hiding instance. -/
-def AxB (_ : ArxCSound.Env F) (_ : List F → Nat → List (F × Nat)) (_ : Limbs F) : Type := BH F
+def AxB (_ : ArxCSound.Env F) (_ : List F → Nat → List (F × Option Nat)) (_ : Limbs F) : Type := BH F
 
-noncomputable instance axHid (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) :
+noncomputable instance axHid (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) :
     ArxC.Ops (AxB env Ph lim) (Sh (HSt F) F) where
   mul a c := BH.lift2 a c mul
   add a c := BH.lift2 a c add
@@ -635,7 +660,7 @@ noncomputable instance axHid (env : ArxCSound.Env F) (Ph : List F → Nat → Li
 
 /-- The clear environment under the bank `b`: the `k`-th message is `Ph`'s `k`-th, each value
 `v + b(s)`. -/
-def axClear (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (b : Nat → F) : ArxCSound.Env F :=
+def axClear (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Option Nat)) (b : Nat → F) : ArxCSound.Env F :=
   { env with P := clearP b Ph }
 
 /-- The clear state a hiding state stands for under the bank. -/
@@ -648,7 +673,7 @@ theorem toAx_assert (b : Nat → F) (t : Sh (HSt F) F) (h : BH F) :
   have hn : (hassert t h).st.n = t.st.n := by unfold hassert; split <;> rfl
   unfold toAx; rw [assert_s, assert_d, assert_ok, hn]
 
-theorem arxHid (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F) :
+theorem arxHid (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F) :
     ArxCRecord.Hom (H₁ := AxB env Ph lim) (H₂ := ArxCSound.Model (axClear env Ph b)) (BH.eval b) (toAx b) :=
   { mul := fun a c => eval_lift2 b a c _
     add := fun a c => eval_lift2 b a c _
@@ -710,7 +735,7 @@ theorem arxHid (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Nat))
       · rfl }
 
 /-- **The hash prover's hiding run, under the bank, is its clear model run.** -/
-theorem arx_hid (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Nat)) (lim : Limbs F) (b : Nat → F)
+theorem arx_hid (env : ArxCSound.Env F) (Ph : List F → Nat → List (F × Option Nat)) (lim : Limbs F) (b : Nat → F)
     (t : Sh (HSt F) F) :
     toAx b (ArxC.receive (H := AxB env Ph lim) t) =
       ArxC.receive (H := ArxCSound.Model (axClear env Ph b)) (toAx b t) :=

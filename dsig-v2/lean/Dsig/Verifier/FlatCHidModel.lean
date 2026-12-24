@@ -34,11 +34,14 @@ proves as a word claim.
   `SealCModel`; so with acceptance and every query zero, each run's padded product wire is the
   product of its factors, or that run's `e` is the one value `SealCModel.check_binds` names.
 
+The model's token carries the bank `b` its zero test reads (`FlatCHid.zeroB`).
+
 What the model does not carry: the products inside the receivers. A hiding receiver's `mul` of two
 carried values is, in the Rust, the proof's padded product wire; here it is the product (a `mul`
 takes no token). `products_bind` is what says each wire is the product of its factors except at
 one value of `e`; that the factors the check reads are the receiver's own is the glue's
-(`dsig-slab` `hidden::Recorder::factor`). -/
+(`dsig-slab` `hidden::Recorder::factor`), a clause of `Dsig.Verifier.FlatCHidEnd.RunSound`. That
+module takes an evaluation of the Rust to this model's acceptance. -/
 
 namespace Dsig.Verifier.FlatCHidModel
 
@@ -95,19 +98,19 @@ structure HFlatEnv (F : Type) [LawfulField F] where
   im : Nat → IntMulCSound.Env F
   ax : Nat → ArxCSound.Env F
   wi : Nat → WiringCDyn.Env F
-  Ph : Nat → List F → Nat → List (F × Nat)
+  Ph : Nat → List F → Nat → List (F × Option Nat)
   se : Nat → SealEnv F
   cbw : UInt64 → UInt64
-  cbPh : List F → Nat → List (F × Nat)
+  cbPh : List F → Nat → List (F × Option Nat)
   cbch : List F
   lam : F
 
 /-- The clear environment under the bank `b`: the same words and challenges, each received value
-`v + b(s)`, the zero tests `false`. -/
-def HFlatEnv.clear (E : HFlatEnv F) (b : Nat → F) : FlatCModel.FlatEnv F :=
+`v + b(s)`, the zero tests exact. -/
+noncomputable def HFlatEnv.clear (E : HFlatEnv F) (b : Nat → F) : FlatCModel.FlatEnv F :=
   ⟨E.w, E.lim, fun k => wrClear (E.wr k) (E.Ph k) b, fun k => imClear (E.im k) (E.Ph k) b,
     fun k => axClear (E.ax k) (E.Ph k) b,
-    fun k => wiClear (E.wi k) (E.Ph k) b, E.cbw, fun _ => false, fun _ h => absurd h (by simp),
+    fun k => wiClear (E.wi k) (E.Ph k) b, E.cbw, zeroB, zeroB_ok,
     clearP b E.cbPh, E.cbch⟩
 
 /-- The claim batch's environment on the claims' points `pts` (its messages are `cbPh`, read by
@@ -126,10 +129,10 @@ structure HRunOut (F : Type) where
 
 /-- **Run `k`** of kind `kind` in the hiding mode: the compiled receiver at its hiding instance
 from an empty scratch list. -/
-noncomputable def hrunOf (E : HFlatEnv F) (k kind a b : UInt64) : HRunOut F :=
+noncomputable def hrunOf (E : HFlatEnv F) (b : Nat → F) (k kind a bb : UInt64) : HRunOut F :=
   if kind = 0 then
     let env := E.wr k.toNat
-    let r := WordRowsC.receive (H := WrB env (E.Ph k.toNat) E.lim) (⟨HSt.init, []⟩ : Sh (HSt F) F)
+    let r := WordRowsC.receive (H := WrB env (E.Ph k.toNat) E.lim b) (⟨HSt.init, []⟩ : Sh (HSt F) F)
     ⟨r.log, r.st.ok, r.st.s, drawnOf env.ch r.st.d, r.st.qs⟩
   else if kind = 1 then
     let env := E.im k.toNat
@@ -141,7 +144,7 @@ noncomputable def hrunOf (E : HFlatEnv F) (k kind a b : UInt64) : HRunOut F :=
     ⟨r.log, r.st.ok, r.st.s, drawnOf env.ch r.st.d, r.st.qs⟩
   else if kind = 3 then
     let env := E.wi k.toNat
-    let r := WiringC.receive (H := WiB env (E.Ph k.toNat) E.lim) (⟨HSt.init, []⟩ : Sh (HSt F) F) a b
+    let r := WiringC.receive (H := WiB env (E.Ph k.toNat) E.lim b) (⟨HSt.init, []⟩ : Sh (HSt F) F) a bb
     ⟨r.log, r.st.ok, r.st.s, drawnOf env.ch r.st.d, r.st.qs⟩
   else ⟨[], false, [], [], []⟩
 
@@ -180,14 +183,14 @@ structure HFlatSt (F : Type) where
 def HFlatSt.init : HFlatSt F := ⟨[], true, [], [], 0, 0, 0, 0, [], [], [], none, false⟩
 
 /-- The hiding claim batch on the claims `cs` (not deferred, its rounds padded). -/
-noncomputable def hbatchRun (E : HFlatEnv F) (cs : List (List F × BH F)) : Sh (HSt F) F :=
-  ClaimBatchC.receive (H := CbB (E.cbEnv (cs.flatMap (·.1))) E.cbPh E.lim)
+noncomputable def hbatchRun (E : HFlatEnv F) (b : Nat → F) (cs : List (List F × BH F)) : Sh (HSt F) F :=
+  ClaimBatchC.receive (H := CbB (E.cbEnv (cs.flatMap (·.1))) E.cbPh E.lim b)
     (⟨⟨cs.map (·.2), 0, true, [], 0⟩, []⟩ : Sh (HSt F) F) (UInt64.ofNat cs.length) false
 
 /-- The hiding claim batch's effect. -/
-noncomputable def hbatchSt (E : HFlatEnv F) (t : HFlatSt F) : HFlatSt F :=
+noncomputable def hbatchSt (E : HFlatEnv F) (b : Nat → F) (t : HFlatSt F) : HFlatSt F :=
   if t.claims.all (fun c => c.1.length == (E.cbw 1).toNat) then
-    let r := hbatchRun E t.claims
+    let r := hbatchRun E b t.claims
     { t with log := t.log ++ r.log, ok := t.ok && r.st.ok, qs := t.qs ++ r.st.qs,
              reduced := some ((drawnOf E.cbch r.st.d).drop 1, getH r.st.s (r.st.s.length - 1)) }
   else { t with ok := false }
@@ -197,15 +200,15 @@ noncomputable def foldOf (E : HFlatEnv F) (qs : List (BH F)) : Sh (HSt F) F :=
   SealC.fold (SeB (fun i => if i = 0 then UInt64.ofNat qs.length else 0) (fun _ => []) E.lam
     (fun _ _ => BH.pub zero) qs E.lim) (⟨HSt.init, []⟩ : Sh (HSt F) F)
 
-/-- The tokens of the hiding model at `E`. -/
-abbrev HTk (_ : HFlatEnv F) : Type := HFlatSt F
+/-- The tokens of the hiding model at `E`; `b` is the bank its zero test reads. -/
+abbrev HTk (_ : HFlatEnv F) (_ : Nat → F) : Type := HFlatSt F
 
-noncomputable instance hmodel (E : HFlatEnv F) : FlatC.Ops (HTk E) where
+noncomputable instance hmodel (E : HFlatEnv F) (b : Nat → F) : FlatC.Ops (HTk E b) where
   word := E.w
   absorbWord t w := { t with log := t.log ++ [.absorb w] }
   align t := { t with aligned := true }
-  run t k kind a b base sends prods :=
-    let r := hrunOf E k kind a b
+  run t k kind a bb base sends prods :=
+    let r := hrunOf E b k kind a bb
     { t with log := t.log ++ r.log, ok := t.ok && r.ok, s := r.s, ch := r.ch, qs := t.qs ++ r.qs,
              k := k.toNat, base := base, sends := sends, prods := prods }
   sealRun t :=
@@ -213,7 +216,7 @@ noncomputable instance hmodel (E : HFlatEnv F) : FlatC.Ops (HTk E) where
     { t with log := t.log ++ r.log, ok := t.ok && r.st.ok, qs := t.qs ++ r.st.qs }
   claim t j b n b' n' sel m := { t with claims := t.claims ++ [hclaimOf t.s t.ch j b n b' n' sel m] }
   batch t := { t with ok := false }
-  hbatch t _ := hbatchSt E t
+  hbatch t _ := hbatchSt E b t
   fold t _ :=
     let r := foldOf E t.qs
     { t with log := t.log ++ r.log, ok := t.ok && r.st.ok, fin := r.st.qs }
@@ -223,10 +226,10 @@ noncomputable instance hmodel (E : HFlatEnv F) : FlatC.Ops (HTk E) where
 
 section loops
 
-variable (E : HFlatEnv F)
+variable (E : HFlatEnv F) (b : Nat → F)
 
 theorem absorbFrom_eq (o e i : UInt64) (t : HFlatSt F) :
-    FlatC.absorbFrom (T := HTk E) o e i t =
+    FlatC.absorbFrom (T := HTk E b) o e i t =
       { t with log := t.log ++ ((idx i e).map fun j => .absorb (E.w (o + j))) } := by
   rw [FlatC.absorbFrom, idx]
   by_cases h : i < e
@@ -244,7 +247,7 @@ def hclaimAt (s : List (BH F)) (ch : List F) (o j : UInt64) : List F × BH F :=
   hclaimOf s ch (E.w q) (E.w (q + 1)) (E.w (q + 2)) (E.w (q + 3)) (E.w (q + 4)) (E.w (q + 5)) (E.w (q + 6))
 
 theorem claimsFrom_eq (o c j : UInt64) (t : HFlatSt F) :
-    FlatC.claimsFrom (T := HTk E) o c j t =
+    FlatC.claimsFrom (T := HTk E b) o c j t =
       { t with claims := t.claims ++ (idx j c).map (hclaimAt E t.s t.ch o) } := by
   rw [FlatC.claimsFrom, idx]
   by_cases h : j < c
@@ -266,7 +269,7 @@ structure HRunRes (F : Type) where
 /-- Run `k`'s result, its record at word `o`. -/
 noncomputable def hrunRes (o k : UInt64) : HRunRes F :=
   let h := E.w (o + 6)
-  let r := hrunOf E k (E.w o) (E.w (o + 1)) (E.w (o + 2))
+  let r := hrunOf E b k (E.w o) (E.w (o + 1)) (E.w (o + 2))
   let se := sealOf E k.toNat (E.w (o + 3)) (E.w (o + 4)) (E.w (o + 5))
   let oc := o + 7 + h
   ⟨r, se, (.absorb k :: (idx 0 h).map fun j => .absorb (E.w (o + 7 + j))) ++ r.log ++ se.log,
@@ -284,22 +287,22 @@ def Same (t u : HFlatSt F) : Prop :=
     t.fin = u.fin ∧ t.reduced = u.reduced ∧ t.aligned = u.aligned
 
 theorem runAt_eq (o k : UInt64) (t : HFlatSt F) :
-    Same (FlatC.runAt (T := HTk E) o k t) (hrunApply (hrunRes E o k) t) := by
+    Same (FlatC.runAt (T := HTk E b) o k t) (hrunApply (hrunRes E b o k) t) := by
   simp only [FlatC.runAt, FlatC.rd]
   rw [claimsFrom_eq, absorbFrom_eq]
   simp only [FlatC.Ops.word, FlatC.Ops.absorbWord, FlatC.Ops.run, FlatC.Ops.sealRun, hrunApply, hrunRes,
     List.append_assoc, List.cons_append, List.nil_append, Same, and_self]
 
 theorem runsFrom_same (oT n k : UInt64) (t u : HFlatSt F) (hs : Same t u) :
-    Same (FlatC.runsFrom (T := HTk E) oT n k t)
-      ((idx k n).foldl (fun t k => hrunApply (hrunRes E (E.w (oT + k)) k) t) u) := by
+    Same (FlatC.runsFrom (T := HTk E b) oT n k t)
+      ((idx k n).foldl (fun t k => hrunApply (hrunRes E b (E.w (oT + k)) k) t) u) := by
   rw [FlatC.runsFrom, idx]
   by_cases h : k < n
   · simp only [h, ↓reduceDIte, List.foldl_cons]
-    have hr : FlatC.rd (HTk E) (oT + k) = E.w (oT + k) := rfl
+    have hr : FlatC.rd (HTk E b) (oT + k) = E.w (oT + k) := rfl
     rw [hr]
     apply runsFrom_same oT n (k + 1)
-    obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := runAt_eq E (E.w (oT + k)) k t
+    obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := runAt_eq E b (E.w (oT + k)) k t
     obtain ⟨g1, g2, g3, g4, g5, g6, g7, g8, g9⟩ := hs
     simp only [hrunApply] at h1 h2 h3 h4 h5 h6 h7 h8 h9
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
@@ -341,7 +344,7 @@ theorem init_to : (⟨HSt.init, []⟩ : Sh (HSt F) F) = ⟨HSt.init, []⟩ := rf
 hold and its queries are zero, the clear run accepts; its scratch list evaluates to the clear
 one; it drew the same challenges. -/
 theorem hrun_clear (k kind a bb : UInt64) :
-    let h := hrunOf E k kind a bb
+    let h := hrunOf E b k kind a bb
     let c := FlatCModel.runOf (E.clear b) k kind a bb
     (h.ok && qsOk b h.qs) = true → c.ok = true ∧ c.s = h.s.map (BH.eval b) ∧ c.ch = h.ch := by
   intro h c
@@ -387,7 +390,7 @@ theorem qsOk_app (l₁ l₂ : List (BH F)) : qsOk b (l₁ ++ l₂) = (qsOk b l�
 the product check's public checks hold and all their queries are zero, the clear run accepts and
 its claims are the hiding claims under the bank. -/
 theorem run_rel (o k : UInt64) :
-    let hr := hrunRes E o k
+    let hr := hrunRes E b o k
     let cr := runRes (E.clear b) o k
     ((hr.out.ok && hr.chk.st.ok) && qsOk b (hr.out.qs ++ hr.chk.st.qs)) = true →
       cr.out.ok = true ∧ cr.claims = hr.claims.map (evalC b) := by
@@ -409,10 +412,10 @@ theorem run_rel (o k : UInt64) :
 
 /-- Every run's hiding result, in order. -/
 noncomputable def hruns : List (HRunRes F) :=
-  (idx 0 (E.w 2)).map fun k => hrunRes E (E.w (3 + E.w 1 + k)) k
+  (idx 0 (E.w 2)).map fun k => hrunRes E b (E.w (3 + E.w 1 + k)) k
 
 theorem runs_rel_list (l : List UInt64) (oT : UInt64) :
-    let hs := l.map fun k => hrunRes E (E.w (oT + k)) k
+    let hs := l.map fun k => hrunRes E b (E.w (oT + k)) k
     let cs := l.map fun k => runRes (E.clear b) ((E.clear b).w (oT + k)) k
     hs.all (fun hr => hr.out.ok && hr.chk.st.ok) = true →
       qsOk b (hs.flatMap fun hr => hr.out.qs ++ hr.chk.st.qs) = true →
@@ -439,14 +442,14 @@ variable (E : HFlatEnv F) (b : Nat → F)
 
 /-- The state after binding and running, before the end. -/
 noncomputable def hmid : HFlatSt F :=
-  (hruns E).foldl (fun t rr => hrunApply rr t)
+  (hruns E b).foldl (fun t rr => hrunApply rr t)
     ⟨(idx 0 (E.w 1)).map (fun j => .absorb (E.w (3 + j))), true, [], [], 0, 0, 0, 0, [], [], [], none, false⟩
 
 theorem hmid_spec :
-    (hmid E).claims = (hruns E).flatMap (·.claims) ∧
-      (hmid E).ok = (hruns E).all (fun rr => rr.out.ok && rr.chk.st.ok) ∧
-      (hmid E).qs = (hruns E).flatMap (fun rr => rr.out.qs ++ rr.chk.st.qs) := by
-  obtain ⟨h1, h2, h3, -, -⟩ := fold_hruns (hruns E)
+    (hmid E b).claims = (hruns E b).flatMap (·.claims) ∧
+      (hmid E b).ok = (hruns E b).all (fun rr => rr.out.ok && rr.chk.st.ok) ∧
+      (hmid E b).qs = (hruns E b).flatMap (fun rr => rr.out.qs ++ rr.chk.st.qs) := by
+  obtain ⟨h1, h2, h3, -, -⟩ := fold_hruns (hruns E b)
     (⟨(idx 0 (E.w 1)).map (fun j => .absorb (E.w (3 + j))), true, [], [], 0, 0, 0, 0, [], [], [], none, false⟩ :
       HFlatSt F)
   exact ⟨by rw [hmid, h1, List.nil_append], by rw [hmid, h2, Bool.true_and], by rw [hmid, h3, List.nil_append]⟩
@@ -455,28 +458,34 @@ theorem same_refl (t : HFlatSt F) : Same t t := ⟨rfl, rfl, rfl, rfl, rfl, rfl,
 
 /-- The hiding ending: the hiding claim batch, the bank fold, the transcript aligned. -/
 noncomputable def hfinish (t : HFlatSt F) : HFlatSt F :=
-  FlatC.Ops.align (T := HTk E) (FlatC.Ops.fold (T := HTk E) (hbatchSt E t) 0)
+  FlatC.Ops.align (T := HTk E b) (FlatC.Ops.fold (T := HTk E b) (hbatchSt E b t) 0)
 
 theorem finish_same (t u : HFlatSt F) (h : Same t u) :
-    (hfinish E t).ok = (hfinish E u).ok ∧ (hfinish E t).qs = (hfinish E u).qs ∧
-      (hfinish E t).fin = (hfinish E u).fin := by
+    (hfinish E b t).ok = (hfinish E b u).ok ∧ (hfinish E b t).qs = (hfinish E b u).qs ∧
+      (hfinish E b t).fin = (hfinish E b u).fin := by
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
   simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, hbatchSt, h1, h2, h5, h6]
   refine ⟨?_, ?_, ?_⟩ <;> split <;> rfl
 
-/-- **The hiding sequence at the model**, on words it runs with the hiding ending: the binding
-words, every run with its product check, then the hiding claim batch and the bank fold. -/
-theorem verify_hid_eq (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2) :
-    let r := FlatC.verify (T := HTk E) HFlatSt.init
-    r.ok = (hfinish E (hmid E)).ok ∧ r.qs = (hfinish E (hmid E)).qs ∧ r.fin = (hfinish E (hmid E)).fin := by
-  intro r
-  have hr : r = FlatC.Ops.align (T := HTk E) (FlatC.finish (T := HTk E) (E.w 0) (3 + E.w 1 + E.w 2)
-      (FlatC.runsFrom (T := HTk E) (3 + E.w 1) (E.w 2) 0
-        (FlatC.absorbFrom (T := HTk E) 3 (E.w 1) 0 HFlatSt.init))) := by
-    simp only [r, FlatC.verify, hw, Bool.not_true, Bool.false_eq_true, ↓reduceIte, FlatC.rd]
+/-- The hiding ending keeps the claims and hands on the claim batch's reduced claim. -/
+theorem finish_same_out (t u : HFlatSt F) (h : Same t u) :
+    (hfinish E b t).claims = u.claims ∧ (hfinish E b t).reduced = (hfinish E b u).reduced := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, hbatchSt, h1, h2, h5, h6, h8]
+  refine ⟨?_, ?_⟩ <;> split <;> rfl
+
+/-- **The hiding sequence at the model is its ending on the state the runs leave**, on words it
+runs with the hiding ending. -/
+theorem verify_hid_state (hw : FlatC.wordsOk (HTk E b) = true) (h2 : E.w 0 = 2) :
+    ∃ t, Same t (hmid E b) ∧ FlatC.verify (T := HTk E b) HFlatSt.init = hfinish E b t := by
+  have hr : FlatC.verify (T := HTk E b) HFlatSt.init =
+      FlatC.Ops.align (T := HTk E b) (FlatC.finish (T := HTk E b) (E.w 0) (3 + E.w 1 + E.w 2)
+        (FlatC.runsFrom (T := HTk E b) (3 + E.w 1) (E.w 2) 0
+          (FlatC.absorbFrom (T := HTk E b) 3 (E.w 1) 0 HFlatSt.init))) := by
+    simp only [FlatC.verify, hw, Bool.not_true, Bool.false_eq_true, ↓reduceIte, FlatC.rd]
     rfl
-  have hf : ∀ t : HFlatSt F, FlatC.Ops.align (T := HTk E) (FlatC.finish (T := HTk E) (E.w 0)
-      (3 + E.w 1 + E.w 2) t) = hfinish E t := by
+  have hf : ∀ t : HFlatSt F, FlatC.Ops.align (T := HTk E b) (FlatC.finish (T := HTk E b) (E.w 0)
+      (3 + E.w 1 + E.w 2) t) = hfinish E b t := by
     intro t
     have hb1 : (E.w 0 == 1) = false := by rw [h2]; decide
     have hb2 : (E.w 0 == 2) = true := by rw [h2]; decide
@@ -485,12 +494,22 @@ theorem verify_hid_eq (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2) :
   rw [hr, hf, absorbFrom_eq]
   let A : HFlatSt F := { (HFlatSt.init : HFlatSt F) with
     log := HFlatSt.init.log ++ ((idx 0 (E.w 1)).map fun j => .absorb (E.w (3 + j))) }
-  have hs := runsFrom_same E (3 + E.w 1) (E.w 2) 0 A A (same_refl A)
-  obtain ⟨e1, e2, e3⟩ := finish_same E _ _ hs
-  have hm : (idx 0 (E.w 2)).foldl (fun t k => hrunApply (hrunRes E (E.w (3 + E.w 1 + k)) k) t) A = hmid E := by
+  have hs := runsFrom_same E b (3 + E.w 1) (E.w 2) 0 A A (same_refl A)
+  have hm : (idx 0 (E.w 2)).foldl (fun t k => hrunApply (hrunRes E b (E.w (3 + E.w 1 + k)) k) t) A = hmid E b := by
     simp only [hmid, hruns, List.foldl_map, A, HFlatSt.init, List.nil_append]
-  rw [hm] at e1 e2 e3
-  exact ⟨e1, e2, e3⟩
+  rw [hm] at hs
+  exact ⟨_, hs, rfl⟩
+
+/-- **The hiding sequence at the model**, on words it runs with the hiding ending: the binding
+words, every run with its product check, then the hiding claim batch and the bank fold. -/
+theorem verify_hid_eq (hw : FlatC.wordsOk (HTk E b) = true) (h2 : E.w 0 = 2) :
+    let r := FlatC.verify (T := HTk E b) HFlatSt.init
+    r.ok = (hfinish E b (hmid E b)).ok ∧ r.qs = (hfinish E b (hmid E b)).qs ∧ r.fin = (hfinish E b (hmid E b)).fin := by
+  intro r
+  obtain ⟨t, hs, hr⟩ := verify_hid_state E b hw h2
+  have h := finish_same E b t _ hs
+  rw [← hr] at h
+  exact h
 
 end ending
 
@@ -510,19 +529,19 @@ verifier with the batched ending accepts (`FlatCModel.verify_spec`, ending `1`).
 `hw` is the compiled `wordsOk`, which `verify` checks itself; `h2` the hiding ending; `hq` is
 what the bank fold's word claim gives except on one event of `λ` (`fin_binds`), and the bank is
 what the opening proves. About the definition that runs, at its hiding model. -/
-theorem verify_hid_clear (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
-    (hok : (FlatC.verify (T := HTk E) HFlatSt.init).ok = true)
-    (hq : qsOk b (FlatC.verify (T := HTk E) HFlatSt.init).qs = true) :
+theorem verify_hid_clear (hw : FlatC.wordsOk (HTk E b) = true) (h2 : E.w 0 = 2)
+    (hok : (FlatC.verify (T := HTk E b) HFlatSt.init).ok = true)
+    (hq : qsOk b (FlatC.verify (T := HTk E b) HFlatSt.init).qs = true) :
     let E' := E.clear b
     let cs := (runs E').flatMap (·.claims)
     (runs E').all (·.out.ok) = true ∧ pointsOk E' cs = true ∧ (batchRun E' cs).st.ok = true := by
   intro E' cs
-  obtain ⟨e1, e2, -⟩ := verify_hid_eq E hw h2
-  obtain ⟨m1, m2, m3⟩ := hmid_spec E
+  obtain ⟨e1, e2, -⟩ := verify_hid_eq E b hw h2
+  obtain ⟨m1, m2, m3⟩ := hmid_spec E b
   rw [e1] at hok
   rw [e2] at hq
   simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, hbatchSt] at hok hq
-  by_cases hp : (hmid E).claims.all (fun c => c.1.length == (E.cbw 1).toNat) = true
+  by_cases hp : (hmid E b).claims.all (fun c => c.1.length == (E.cbw 1).toNat) = true
   · simp only [hp, ↓reduceIte, Bool.and_eq_true] at hok hq
     rw [qsOk_app, Bool.and_eq_true] at hq
     obtain ⟨⟨hmo, hbo⟩, -⟩ := hok
@@ -530,27 +549,27 @@ theorem verify_hid_clear (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
     have hrl := runs_rel_list E b (idx 0 (E.w 2)) (3 + E.w 1) (by rw [m2] at hmo; exact hmo)
       (by rw [m3] at hq1; exact hq1)
     have hall : (runs E').all (·.out.ok) = true := hrl.1
-    have hcs : cs = (hmid E).claims.map (evalC b) := by rw [m1]; exact hrl.2
+    have hcs : cs = (hmid E b).claims.map (evalC b) := by rw [m1]; exact hrl.2
     refine ⟨hall, ?_, ?_⟩
     · rw [hcs]
       simp only [pointsOk, List.all_map]
       exact hp
     · rw [hcs]
-      have hpts : ((hmid E).claims.map (evalC b)).flatMap (·.1) = (hmid E).claims.flatMap (·.1) := by
-        induction (hmid E).claims with
+      have hpts : ((hmid E b).claims.map (evalC b)).flatMap (·.1) = (hmid E b).claims.flatMap (·.1) := by
+        induction (hmid E b).claims with
         | nil => rfl
         | cons c l ih => simp only [List.map_cons, List.flatMap_cons, ih]; rfl
-      have hvals : ((hmid E).claims.map (evalC b)).map (·.2) = ((hmid E).claims.map (·.2)).map (BH.eval b) := by
+      have hvals : ((hmid E b).claims.map (evalC b)).map (·.2) = ((hmid E b).claims.map (·.2)).map (BH.eval b) := by
         simp only [List.map_map]; rfl
       simp only [batchRun]
       rw [hpts, hvals, List.length_map]
-      have W := FlatFS.claimBatch_st (E'.cbEnv ((hmid E).claims.flatMap (·.1))) E.lim
-        (⟨⟨((hmid E).claims.map (·.2)).map (BH.eval b), 0, true⟩, []⟩ : Sh (ClaimBatchCDyn.St F) F)
-        (UInt64.ofNat (hmid E).claims.length) false
-      have e := claimBatch_hid (E.cbEnv ((hmid E).claims.flatMap (·.1))) E.cbPh E.lim b
-        (⟨⟨(hmid E).claims.map (·.2), 0, true, [], 0⟩, []⟩ : Sh (HSt F) F) (UInt64.ofNat (hmid E).claims.length) false
-      have hb : (toCb b (hbatchRun E (hmid E).claims)).ok = true := by
-        show ((hbatchRun E (hmid E).claims).st.ok && qsOk b (hbatchRun E (hmid E).claims).st.qs) = true
+      have W := FlatFS.claimBatch_st (E'.cbEnv ((hmid E b).claims.flatMap (·.1))) E.lim
+        (⟨⟨((hmid E b).claims.map (·.2)).map (BH.eval b), 0, true⟩, []⟩ : Sh (ClaimBatchCDyn.St F) F)
+        (UInt64.ofNat (hmid E b).claims.length) false
+      have e := claimBatch_hid (E.cbEnv ((hmid E b).claims.flatMap (·.1))) E.cbPh E.lim b
+        (⟨⟨(hmid E b).claims.map (·.2), 0, true, [], 0⟩, []⟩ : Sh (HSt F) F) (UInt64.ofNat (hmid E b).claims.length) false
+      have hb : (toCb b (hbatchRun E b (hmid E b).claims)).ok = true := by
+        show ((hbatchRun E b (hmid E b).claims).st.ok && qsOk b (hbatchRun E b (hmid E b).claims).st.qs) = true
         rw [hbo, hq2]; rfl
       exact (congrArg ClaimBatchCDyn.St.ok W).trans ((congrArg ClaimBatchCDyn.St.ok e).symm.trans hb)
   · simp only [hp, Bool.false_eq_true, ↓reduceIte, Bool.false_and] at hok
@@ -680,11 +699,11 @@ coefficients the transcript fixed before drawing `λ`: at most `n - 1` values
 compiled `wordsOk`, which `verify` checks itself; `h2` the hiding ending; `hlen` that the number
 of queries fits a word, which every run's arena bounds. About the definition that runs, at its
 hiding model; the products' wires are bound by `SealCModel.check_binds` (module doc). -/
-theorem verify_hid_spec (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
-    (hok : (FlatC.verify (T := HTk E) HFlatSt.init).ok = true)
-    (hfin : qsOk b (FlatC.verify (T := HTk E) HFlatSt.init).fin = true)
-    (hlen : (FlatC.verify (T := HTk E) HFlatSt.init).qs.length < 2 ^ 64) :
-    let qs := (FlatC.verify (T := HTk E) HFlatSt.init).qs
+theorem verify_hid_spec (hw : FlatC.wordsOk (HTk E b) = true) (h2 : E.w 0 = 2)
+    (hok : (FlatC.verify (T := HTk E b) HFlatSt.init).ok = true)
+    (hfin : qsOk b (FlatC.verify (T := HTk E b) HFlatSt.init).fin = true)
+    (hlen : (FlatC.verify (T := HTk E b) HFlatSt.init).qs.length < 2 ^ 64) :
+    let qs := (FlatC.verify (T := HTk E b) HFlatSt.init).qs
     let E' := E.clear b
     let cs := (runs E').flatMap (·.claims)
     ((runs E').all (·.out.ok) = true ∧ pointsOk E' cs = true ∧ (batchRun E' cs).st.ok = true) ∨
@@ -694,12 +713,12 @@ theorem verify_hid_spec (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
   by_cases hall : ∀ i < qs.length, (getH qs i).eval b = zero
   · exact Or.inl (verify_hid_clear E b hw h2 hok (qsOk_of_all b qs hall))
   · refine Or.inr ⟨by simpa using hall, ?_⟩
-    obtain ⟨e1, e2, e3⟩ := verify_hid_eq E hw h2
+    obtain ⟨e1, e2, e3⟩ := verify_hid_eq E b hw h2
     rw [e1] at hok
     rw [e3] at hfin
     rw [e2] at hlen
-    show SealCModel.psum (fun i => (getH (FlatC.verify (T := HTk E) HFlatSt.init).qs i).eval b) E.lam
-      (FlatC.verify (T := HTk E) HFlatSt.init).qs.length = zero
+    show SealCModel.psum (fun i => (getH (FlatC.verify (T := HTk E b) HFlatSt.init).qs i).eval b) E.lam
+      (FlatC.verify (T := HTk E b) HFlatSt.init).qs.length = zero
     rw [e2]
     simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, Bool.and_eq_true] at hok hfin hlen ⊢
     exact foldOf_zero E b _ hlen hok.2 hfin
@@ -806,9 +825,9 @@ value `SealCModel.check_binds` names, fixed before `e` is drawn. Hypotheses: `hw
 `verify_hid_clear`; `hws` that run `k`'s slot arithmetic does not wrap (the caller's shape: the
 slots are bank slots). About the definition that runs, at its hiding model; that the factors are
 the receiver's own is the glue's (`hidden::Recorder::factor`). -/
-theorem products_bind (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
-    (hok : (FlatC.verify (T := HTk E) HFlatSt.init).ok = true)
-    (hq : qsOk b (FlatC.verify (T := HTk E) HFlatSt.init).qs = true)
+theorem products_bind (hw : FlatC.wordsOk (HTk E b) = true) (h2 : E.w 0 = 2)
+    (hok : (FlatC.verify (T := HTk E b) HFlatSt.init).ok = true)
+    (hq : qsOk b (FlatC.verify (T := HTk E b) HFlatSt.init).qs = true)
     (k : UInt64) (hk : k ∈ idx 0 (E.w 2)) :
     let o := E.w (3 + E.w 1 + k)
     let env := sealEnvAt E b k.toNat (E.w (o + 3)) (E.w (o + 4)) (E.w (o + 5))
@@ -819,23 +838,23 @@ theorem products_bind (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
       W = ab ∨ env.e = mul (sub (mul (env.fac j 1) (env.bank (s + 1)))
         (add (SealCModel.m env 1 j) (env.bank (s + 2)))) (LawfulField.inv (sub W ab)) := by
   intro o env hws j hj
-  obtain ⟨e1, e2, -⟩ := verify_hid_eq E hw h2
-  obtain ⟨-, m2, m3⟩ := hmid_spec E
+  obtain ⟨e1, e2, -⟩ := verify_hid_eq E b hw h2
+  obtain ⟨-, m2, m3⟩ := hmid_spec E b
   rw [e1] at hok
   rw [e2] at hq
   simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, hbatchSt] at hok hq
-  have hmo : (hmid E).ok = true ∧ qsOk b (hmid E).qs = true := by
-    by_cases hp : (hmid E).claims.all (fun c => c.1.length == (E.cbw 1).toNat) = true
+  have hmo : (hmid E b).ok = true ∧ qsOk b (hmid E b).qs = true := by
+    by_cases hp : (hmid E b).claims.all (fun c => c.1.length == (E.cbw 1).toNat) = true
     · simp only [hp, ↓reduceIte, Bool.and_eq_true] at hok hq
       rw [qsOk_app, Bool.and_eq_true] at hq
       exact ⟨hok.1.1, hq.1⟩
     · simp only [hp, Bool.false_eq_true, ↓reduceIte, Bool.false_and] at hok
   rw [m2, List.all_eq_true] at hmo
   obtain ⟨hall, hqs⟩ := hmo
-  have hrr : hrunRes E o k ∈ hruns E := List.mem_map.2 ⟨k, hk, rfl⟩
+  have hrr : hrunRes E b o k ∈ hruns E b := List.mem_map.2 ⟨k, hk, rfl⟩
   have hck := hall _ hrr
   rw [Bool.and_eq_true] at hck
-  have hqk : qsOk b (hrunRes E o k).chk.st.qs = true := by
+  have hqk : qsOk b (hrunRes E b o k).chk.st.qs = true := by
     rw [m3] at hqs
     unfold qsOk at hqs ⊢
     rw [List.all_eq_true] at hqs ⊢
@@ -843,7 +862,7 @@ theorem products_bind (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2)
     exact hqs q (List.mem_flatMap.2 ⟨_, hrr, List.mem_append_right _ hqm⟩)
   have hse := se_check E b k.toNat (E.w (o + 3)) (E.w (o + 4)) (E.w (o + 5)) (⟨HSt.init, []⟩ : Sh (HSt F) F)
   have hok' : (SealC.check (SealCModel.Model env) (⟨[], true⟩ : SealCModel.Tok env)).ok = true := by
-    have hc : ((hrunRes E o k).chk.st.ok && qsOk b (hrunRes E o k).chk.st.qs) = true := by
+    have hc : ((hrunRes E b o k).chk.st.ok && qsOk b (hrunRes E b o k).chk.st.qs) = true := by
       rw [hck.2, hqk]; rfl
     exact (congrArg SealCModel.St.ok hse).symm.trans hc
   exact SealCModel.check_binds env hws hok' j hj
@@ -865,62 +884,45 @@ theorem fold_hruns_log (rs : List (HRunRes F)) (t : HFlatSt F) :
     rw [ih]
     simp only [hrunApply, List.append_assoc]
 
-theorem hfinish_log (t : HFlatSt F) : ∃ rest, (hfinish E t).log = t.log ++ rest := by
+theorem hfinish_log (t : HFlatSt F) : ∃ rest, (hfinish E b t).log = t.log ++ rest := by
   simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, hbatchSt]
   split
-  · exact ⟨(hbatchRun E t.claims).log ++ (foldOf E (t.qs ++ (hbatchRun E t.claims).st.qs)).log,
+  · exact ⟨(hbatchRun E b t.claims).log ++ (foldOf E (t.qs ++ (hbatchRun E b t.claims).st.qs)).log,
       by simp only [List.append_assoc]⟩
   · exact ⟨_, rfl⟩
 
-theorem finish_same_log (t u : HFlatSt F) (h : Same t u) : (hfinish E t).log = (hfinish E u).log := by
+theorem finish_same_log (t u : HFlatSt F) (h : Same t u) : (hfinish E b t).log = (hfinish E b u).log := by
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
   simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, hbatchSt, h1, h2, h5, h6]
   split <;> rfl
 
 /-- **The hiding run's log starts with the binding words absorbed** (the same words as the clear
 environment's `bindLog`: the binding depends on the flat words alone). -/
-theorem verify_hid_log_bind (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2) :
-    ∃ rest, (FlatC.verify (T := HTk E) HFlatSt.init).log = FlatCModel.bindLog (E.clear b) ++ rest := by
-  have hr : FlatC.verify (T := HTk E) HFlatSt.init =
-      FlatC.Ops.align (T := HTk E) (FlatC.finish (T := HTk E) (E.w 0) (3 + E.w 1 + E.w 2)
-        (FlatC.runsFrom (T := HTk E) (3 + E.w 1) (E.w 2) 0
-          (FlatC.absorbFrom (T := HTk E) 3 (E.w 1) 0 HFlatSt.init))) := by
-    simp only [FlatC.verify, hw, Bool.not_true, Bool.false_eq_true, ↓reduceIte, FlatC.rd]
-    rfl
-  have hf : ∀ t : HFlatSt F, FlatC.Ops.align (T := HTk E) (FlatC.finish (T := HTk E) (E.w 0)
-      (3 + E.w 1 + E.w 2) t) = hfinish E t := by
-    intro t
-    have hb1 : (E.w 0 == 1) = false := by rw [h2]; decide
-    have hb2 : (E.w 0 == 2) = true := by rw [h2]; decide
-    simp only [FlatC.finish, hb1, hb2, Bool.false_eq_true, ↓reduceIte, hfinish]
-    rfl
-  rw [hr, hf, absorbFrom_eq]
-  let A : HFlatSt F := { (HFlatSt.init : HFlatSt F) with
-    log := HFlatSt.init.log ++ ((idx 0 (E.w 1)).map fun j => .absorb (E.w (3 + j))) }
-  have hs := runsFrom_same E (3 + E.w 1) (E.w 2) 0 A A (same_refl A)
-  rw [finish_same_log E _ _ hs]
-  obtain ⟨rest, hrest⟩ := hfinish_log E
-    ((idx 0 (E.w 2)).foldl (fun t k => hrunApply (hrunRes E (E.w (3 + E.w 1 + k)) k) t) A)
+theorem verify_hid_log_bind (hw : FlatC.wordsOk (HTk E b) = true) (h2 : E.w 0 = 2) :
+    ∃ rest, (FlatC.verify (T := HTk E b) HFlatSt.init).log = FlatCModel.bindLog (E.clear b) ++ rest := by
+  obtain ⟨t, hs, hr⟩ := verify_hid_state E b hw h2
+  rw [hr, finish_same_log E b _ _ hs]
+  obtain ⟨rest, hrest⟩ := hfinish_log E b (hmid E b)
+  have hfl := fold_hruns_log (hruns E b)
+    (⟨(idx 0 (E.w 1)).map (fun j => .absorb (E.w (3 + j))), true, [], [], 0, 0, 0, 0, [], [], [], none, false⟩ :
+      HFlatSt F)
   rw [hrest]
-  have hfl := fold_hruns_log ((idx 0 (E.w 2)).map fun k => hrunRes E (E.w (3 + E.w 1 + k)) k) A
-  rw [List.foldl_map] at hfl
-  rw [hfl]
-  exact ⟨_, by simp only [A, HFlatSt.init, List.nil_append, List.append_assoc]; rfl⟩
+  exact ⟨(hruns E b).flatMap (·.log) ++ rest, by rw [hmid, hfl, List.append_assoc]; rfl⟩
 
 /-- **The hiding verifier's transcript absorbs what the caller lays in the binding**: as
 `FlatCModel.verify_absorbs`, for the hiding sequence. `h` is the caller's layout of the binding
 words (`zk::uniform_statement_words`), a condition on the flat words alone. -/
-theorem verify_hid_absorbs (hw : FlatC.wordsOk (HTk E) = true) (h2 : E.w 0 = 2) (o : Nat) (ws : List UInt64)
+theorem verify_hid_absorbs (hw : FlatC.wordsOk (HTk E b) = true) (h2 : E.w 0 = 2) (o : Nat) (ws : List UInt64)
     (h : FlatCModel.StmtAt (E.clear b) o ws) :
     ∃ pre post : List (TOp F),
-      (FlatC.verify (T := HTk E) HFlatSt.init).log = pre ++ ws.map TOp.absorb ++ post ∧ pre.length = o := by
+      (FlatC.verify (T := HTk E b) HFlatSt.init).log = pre ++ ws.map TOp.absorb ++ post ∧ pre.length = o := by
   obtain ⟨rest, hr⟩ := verify_hid_log_bind E b hw h2
   obtain ⟨pre, post, he, hp⟩ := FlatCModel.bindLog_slice (E.clear b) o ws h
   exact ⟨pre, post ++ rest, by rw [hr, he]; simp only [List.append_assoc], hp⟩
 
 end hidlog
 
-#assert_std_axioms hrun_clear run_rel runs_rel_list verify_hid_eq verify_hid_clear foldOf_zero verify_hid_spec
+#assert_std_axioms hrun_clear run_rel runs_rel_list finish_same_out verify_hid_state verify_hid_eq verify_hid_clear foldOf_zero verify_hid_spec
   se_check products_bind verify_hid_log_bind verify_hid_absorbs
 
 end Dsig.Verifier.FlatCHidModel

@@ -154,13 +154,13 @@ layout's offset. Hypotheses: `hw` the compiled `wordsOk`; `h2` the hiding ending
 digest's width; `h` the Rust layout (of the flat words, which the clear environment shares). About
 the definition that runs, at its hiding model. -/
 theorem hiding_absorbs_pub (E : FlatCHidModel.HFlatEnv F) (b : Nat → F)
-    (hw : FlatC.wordsOk (FlatCHidModel.HTk E) = true) (h2 : E.w 0 = 2)
+    (hw : FlatC.wordsOk (FlatCHidModel.HTk E b) = true) (h2 : E.w 0 = 2)
     (htag mtag : List UInt8) (plan : List UInt64) (rows pad masks : UInt64) (shapes lay : List UInt64)
     (digest : List UInt8) (hd : digest.length = 50) (pub : List UInt64) (ctx : List UInt8)
     (profile : UInt64) (root : List UInt64)
     (h : BindingIs (E.clear b) (hidingBinding htag mtag plan rows pad masks shapes lay digest pub ctx profile root))
     (i : Nat) (hi : i < pub.length) :
-    (FlatC.verify (T := FlatCHidModel.HTk E) FlatCHidModel.HFlatSt.init).log[
+    (FlatC.verify (T := FlatCHidModel.HTk E b) FlatCHidModel.HFlatSt.init).log[
         hidingOffset htag mtag plan shapes lay + 8 + i]? = some (.absorb pub[i]) := by
   obtain ⟨pre, post, he, hp⟩ := FlatCHidModel.verify_hid_absorbs E b hw h2 _ _
     (hiding_binding_stmtAt (E.clear b) htag mtag plan rows pad masks shapes lay digest pub ctx profile root h)

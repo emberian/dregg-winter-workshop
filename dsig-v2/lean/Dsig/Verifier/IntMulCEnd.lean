@@ -27,9 +27,8 @@ list reads as the model's.
   the flat sequence.
 
 `isZero` has no clause: the receiver's run does not depend on its answer
-(`IntMulCRecord.receive_hom` holds of instances that disagree on it). `OpsSound` describes the
-transparent arena: in the hiding mode a handle holds a carried value, not a field element, and
-nothing here describes that mode. -/
+(`IntMulCRecord.receive_hom` holds of instances that disagree on it). The hiding mode's
+arena holds carried values: `Dsig.Verifier.HidEnd` reads `OpsSound` of them under a mask bank. -/
 
 namespace Dsig.Verifier.IntMulCEnd
 
