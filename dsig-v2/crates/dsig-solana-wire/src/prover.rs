@@ -11,6 +11,7 @@ extern crate std;
 use std::vec;
 use std::vec::Vec;
 
+use dsig_field::laps::{self, Laps, Parts};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
@@ -504,6 +505,7 @@ fn build_stage0_cache<P: ProverTier>(
         let mut blocks: Vec<_> = code_m.chunks_mut(block_m).zip(&mut kept).zip(sub_roots.chunks_mut(st_count * d)).collect();
         let a_task = if keep_code_w { 1 } else { n_blocks.div_ceil(MASK_BLOCKS) };
         let layers = Layers::new(dom, 0, m);
+        let parts = Parts::<3>::new(laps::enabled());
         par::for_each_aligned_chunk_mut(&mut blocks, 1, a_task, |first, part| {
             let mut scratch = vec![P::F::ZERO; if keep_code_w { 0 } else { block_m }];
             for (k, ((cm, cw), sr)) in part.iter_mut().enumerate() {
@@ -511,11 +513,12 @@ fn build_stage0_cache<P: ProverTier>(
                 let cw = cw.as_deref_mut().unwrap_or(&mut scratch);
                 cm.copy_from_slice(p_m_coeffs);
                 cw.copy_from_slice(omega_coeffs);
-                layers.encode(u, 1, words_mut(cm, 1));
-                layers.encode(u, P::F::LIMBS, words_mut(cw, P::F::LIMBS));
-                hash_stage0_block_subtrees::<P>(cm, cw, u, leaves_per_block, subtree_h, salts_seed, sr);
+                parts.of(0, || layers.encode(u, 1, words_mut(cm, 1)));
+                parts.of(1, || layers.encode(u, P::F::LIMBS, words_mut(cw, P::F::LIMBS)));
+                parts.of(2, || hash_stage0_block_subtrees::<P>(cm, cw, u, leaves_per_block, subtree_h, salts_seed, sr));
             }
         });
+        parts.say("wire", ["stage 0: the witness's code", "stage 0: the mask's code", "stage 0: leaves with their salts, and four levels over them"]);
     }
 
     let mut levels = Vec::with_capacity(height - subtree_h + 1);
@@ -1418,6 +1421,7 @@ fn run_outer_zerocheck<P: ProverTier>(
     let mut eq_tau_b = vec![P::F::ZERO; batch_count];
     fill_eq_table_f(&tau_b, &mut eq_tau_b);
 
+    let mut laps = Laps::start("wire");
     let active_rows = batch_count << rv_s;
     let mut row_u64 = vec![[0u64; 3]; active_rows];
     let mut e_row = vec![P::F::ZERO; active_rows];
@@ -1435,6 +1439,7 @@ fn run_outer_zerocheck<P: ProverTier>(
     let mut r_outer = Vec::with_capacity(outer_vars);
     let mut eq_j: Vec<P::F> = eq_tau_j.to_vec();
 
+    laps.lap("outer zerocheck: the rows' words");
     // Round s = 0 (j_0): exact `(da & db)` identity since `(va & vb) ^ vc == 0` on every row.
     {
         let mut acc = [P::F::ZERO; 32];
@@ -1626,6 +1631,7 @@ fn run_outer_zerocheck<P: ProverTier>(
         eq_j = fold_ext_vec(&eq_j, r_s);
     }
 
+    laps.lap("outer zerocheck: six bit rounds");
     // Materialize the compact `2^{rv_total + 1}` folded tables after all 6 bit rounds.
     let mut eq_r_j = [P::F::ZERO; 64];
     fill_eq_table_f(&r_outer[0..6], &mut eq_r_j);
@@ -1656,6 +1662,7 @@ fn run_outer_zerocheck<P: ProverTier>(
         c_tbl[rb1_base | i] = mle_u64_with_eq_f(blind_words[2 * quad_stride + i], &eq_r_j);
     }
 
+    laps.lap("outer zerocheck: tables");
     for _ in 6..outer_vars {
         let g = sums(e_tbl.len() / 2, |k| {
             let (e0, e1) = (e_tbl[2 * k], e_tbl[2 * k + 1]);
@@ -1723,6 +1730,7 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     /// Rows of a task that makes their terms' products, and tasks of which these are held at once.
     const ROWS: usize = 1 << 8;
     const TASKS: usize = 16;
+    let mut laps = Laps::start("wire");
     let half_words = 1usize << wv_total;
     let mut eq_r_j = [P::F::ZERO; 64];
     fill_eq_table_f(r_j, &mut eq_r_j);
@@ -1872,6 +1880,7 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
         g_pairs.push(g_shi.to_vec());
     }
 
+    laps.lap("inner sum-check: words gathered by shift");
     // Run bit-folding rounds `0..6` directly on `(f_pairs, g_pairs)`.
     let n = mask.d.len();
     let mut rho = Vec::with_capacity(n);
@@ -1983,6 +1992,7 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
         mle_u64_with_eq_f(word, &eq_rho_j)
     });
 
+    laps.lap("inner sum-check: six bit rounds and the words' tables");
     // Remaining `wv_total + 1` inner sumcheck rounds (`k = 6..n`).
     for k in 6..n {
         let [f0, f2] = quad_round_msg(&w_tbl, &m_tbl);
@@ -2021,7 +2031,9 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
     let wv_s = vk.wprg.word_vars_for_tier(tier.tag());
     let wv_total = wv_s + log_b;
     let params = P::params(tier, wv_total).ok_or(SlbcProveError::BatchSize)?;
+    let mut laps = Laps::start("wire");
     let mut rows = Some(host_rows(&vk));
+    laps.lap("the key's rows");
     for inst in 0..batch_count {
         let w = witnesses[inst];
         assert_eq!(w.len(), vk.wprg.num_words);
@@ -2034,6 +2046,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         }
     }
 
+    laps.lap("the witness held to the rows");
     let (pub_blocks, statements_root) = encode_batched_statements(pub_words_batch);
     let rv_s = vk.row_vars();
     let rv_total = rv_s + log_b;
@@ -2104,6 +2117,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         }
         let omega: Vec<P::F> = (0..(1usize << m)).map(|_| P::next_elem(&mut rng)).collect();
         let salts_seed = rng.next_seed32();
+        laps.lap("stage 0: digest of the witness, blinds, masks and the mask's word");
 
         // The Stage-0 codewords and the upper Merkle tree, once for the commitment and the openings.
         // `code_w` is kept only up to `code_w_limit` bytes.
@@ -2112,6 +2126,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         mobius_gf64(&mut p_m_coeffs);
         let mut omega_coeffs = omega.clone();
         xor_transform_f(&mut omega_coeffs);
+        laps.lap("stage 0: coefficients");
 
         let n_leaves0 = params.stage0_leaves();
         let (code_m, code_w_opt, upper_tree) = build_stage0_cache::<P>(
@@ -2131,6 +2146,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             Some(omega_coeffs)
         };
         let root0 = upper_tree.root();
+        laps.lap("stage 0: both codes and their tree");
 
         // Assemble the proof header + batched public I/O blocks.
         let mut proof = Vec::with_capacity(if P::DIGEST_BYTES == 48 { 280_000 } else { 120_000 });
@@ -2185,6 +2201,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             mv,
             quad_stride,
         );
+        laps.lap("outer zerocheck: rounds over the rows");
         for f in finals {
             P::push_elem(f, &mut proof);
         }
@@ -2333,6 +2350,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             r_gkr_k = cur_z[depth..].to_vec();
         }
 
+        laps.lap("lookups");
         // 3. Batched Public I/O challenges.
         let mut tau_j_pub = [P::F::ZERO; 6];
         t.fill_chal(&h, &mut tau_j_pub);
@@ -2391,6 +2409,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             &mask,
             zk_lambda,
         );
+        laps.lap("inner sum-check: rounds over the words");
         P::push_elem(seg_val, &mut proof);
         t.absorb_elems(&h, TAG_SEG_VAL, &[seg_val]);
         #[cfg(test)]
@@ -2427,6 +2446,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         let alpha_rs = t.challenge_nonzero(&h);
         let zk_mu = t.challenge_nonzero(&h);
 
+        laps.lap("opening: ring switch");
         // 6. Interleaved mask fold + Lockstep BaseFold sumcheck & Merkle commitments.
         let mut w_rs = vec![P::F::ZERO; 1usize << m];
         let active_y = 1usize << (wv_total + 1);
@@ -2476,6 +2496,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         drop(omega);
         drop(t_mask);
 
+        laps.lap("opening: weights, and the mask joined");
         let total_folds = params.total_folds();
         let mut inner_trees: Vec<(Vec<P::F>, MerkleTree<P>)> = Vec::with_capacity(params.num_trees - 1);
         let mut tree_idx = 0usize;
@@ -2509,10 +2530,12 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             drop(t_vals);
             w_rs = fold_ext_vec(&w_rs, r);
             if step + 1 == next_commit_step && tree_idx + 1 < params.num_trees {
+                laps.lap("opening: rounds before a tree");
                 tree_idx += 1;
                 let mut coeffs = p_gamma.clone();
                 xor_transform_f(&mut coeffs);
                 let committed = code_of(&coeffs, high, &dom, step + 1, d0 - step - 1);
+                laps.lap("opening: a folded code");
                 let n_inner_leaves = committed.len() / 4;
                 let d_bytes = P::DIGEST_BYTES;
                 let mut leaves = vec![0u8; n_inner_leaves * d_bytes];
@@ -2529,6 +2552,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                 proof.extend_from_slice(&root_t[..P::DIGEST_BYTES]);
                 t.absorb_bytes(&h, TAG_BF_ROOT, &root_t[..P::DIGEST_BYTES]);
                 inner_trees.push((committed, tree));
+                laps.lap("opening: a folded code's tree");
                 next_commit_step += params.fold_schedule[tree_idx];
             }
         }
@@ -2541,10 +2565,12 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         }
         t.absorb_bytes(&h, TAG_BF_FINAL, &proof[fc_start..]);
 
+        laps.lap("opening: last rounds");
         // 7. PoW grinding + streaming Stage-0 & inner Octopus openings.
         let pow_nonce = grind_pow_generic(t.state_slice(), P::T::pow_domain(), params.pow_bits);
         proof.extend_from_slice(&pow_nonce.to_le_bytes());
         assert!(t.check_pow(&h, params.pow_bits, pow_nonce));
+        laps.lap("opening: grinding");
 
         let mut q_buf = [0u32; MAX_QUERIES_S128];
         let unique_q = t.sample_queries(&h, params.stage0_leaves(), params.queries, &mut q_buf);
@@ -2586,6 +2612,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             stage_tree.emit_octopus_siblings(&next_active, &mut proof);
             active = next_active;
         }
+        laps.lap("opening: queries and paths");
 
         return Ok(ProvedSlab {
             proof_bytes: proof,

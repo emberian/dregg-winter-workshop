@@ -1820,13 +1820,14 @@ fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_
     let hash = params.merkle_hash();
     let leaves = 1usize << (d - params.fold_schedule[0]);
     let mut nodes = par::fill_vec(2 * leaves, [0u8; BIN_DIGEST_BYTES], 1 << 12, |_, _| {});
+    let parts = dsig_field::laps::Parts::<1>::new(trace_enabled());
     let code0 = {
         let leaf_out = tile::Out::new(&mut nodes[leaves..]);
         let hash_part = |off: usize, part: &[GF2_64]| {
             assert!(off.is_multiple_of(f0) && part.len().is_multiple_of(f0), "whole fibers");
             // SAFETY: the parts of the last pass are disjoint, and so are their leaves.
             let out = unsafe { leaf_out.range(off / f0, part.len() / f0) };
-            hash.hash_leaves_gf64_at(0, off / f0, part, f0, out);
+            parts.of(0, || hash.hash_leaves_gf64_at(0, off / f0, part, f0, out));
         };
         fft_passes(code0, d, low, 0, &luts, Some(CodeHook { unit: f0, see: &hash_part }), |n, align, min_units, pass| {
             // SAFETY: the pass writes every word of each chunk it is given, and the chunks tile `0..n`.
@@ -1836,7 +1837,10 @@ fn commit_tables(params: &BinPcsParams, words: &[u64]) -> (Buf<GF2_64>, Buf<GF2_
         })
     };
     dsig_field::traffic::stream(0, 2 * leaves * hash.digest_bytes());
+    parts.say("pcs", ["commit: leaves, hashed in the transform's last pass"]);
+    trace.lap(format_args!("commit: transform layers 0..{low} and the leaves"));
     let tree0 = hash.tree_of_leaves(0, nodes);
+    trace.lap(format_args!("commit: the tree over the leaves"));
     (coeffs, code0, tree0)
 }
 

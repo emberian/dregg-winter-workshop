@@ -321,7 +321,10 @@ pub mod opcount {
 #[cfg_attr(not(target_os = "solana"), inline)]
 pub fn gf64_mul(a: u64, b: u64) -> u64 {
     #[cfg(feature = "opcount")]
-    opcount::bump(&opcount::GF64_MUL);
+    {
+        opcount::bump(&opcount::GF64_MUL);
+        dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, 1);
+    }
     let (a0, a1) = (a, a >> 32);
     let (b0, b1) = (b, b >> 32);
     let p0 = gf32_mul(a0, b0);
@@ -472,7 +475,10 @@ impl PreMulGf64 {
         #[cfg(feature = "opcount")]
         opcount::bump(&opcount::GF64_PRE);
         #[cfg(feature = "opcount")]
-        opcount::bump(&opcount::GF64_MUL);
+        {
+            opcount::bump(&opcount::GF64_MUL);
+            dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, 1);
+        }
         let b1 = b >> 32;
         let p0 = pre_gf32_mul(&self.logs[0], b);
         let p1 = pre_gf32_mul(&self.logs[1], b1);

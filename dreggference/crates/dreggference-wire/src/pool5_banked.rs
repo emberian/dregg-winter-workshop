@@ -175,7 +175,9 @@ fn loaded(circuit: BankedCircuit, depth: usize) -> Option<&'static Loaded> {
     let slot = circuit.slot(depth)?;
     let art = circuit.artifact(depth)?;
     Some(LOADED[slot].get_or_init(|| {
+        let mut laps = dsig_field::laps::Laps::start("spend");
         let slbc = crate::pool5_joinsplit::inflate_gz(art.slbc_gz, art.raw_len);
+        laps.lap("the circuit inflated");
         let (payload, digest) = dsig_solana_wire::prover::encode_slbc_vk_payload_for_sbf(&slbc)
             .expect("a banked Lean pool circuit lowers to the SLIR verifier");
         assert!(payload.len() <= dsig_solana_wire::keccak::SBF_VK_SINGLE_HASH_LIMIT);
@@ -185,6 +187,7 @@ fn loaded(circuit: BankedCircuit, depth: usize) -> Option<&'static Loaded> {
             map.banked_words(),
             "bank map and SLBC agree on the banked trace length"
         );
+        laps.lap("Solana's key made of the circuit");
         Loaded { key: (payload, digest), map }
     }))
 }
@@ -250,6 +253,7 @@ pub fn prove_banked_sbf(
     if !matches!(tier, SolanaSecurityTier::Everyday80 | SolanaSecurityTier::Standard128) {
         return None;
     }
+    let mut laps = dsig_field::laps::Laps::start("spend");
     let map = bank_map(circuit, depth)?;
     for words in pub_words {
         if words.iter().any(|&(i, _)| map.pos(i as usize) != i as usize) {
@@ -260,14 +264,17 @@ pub fn prove_banked_sbf(
         .iter()
         .map(|t| banked_witness(circuit, depth, t))
         .collect::<Option<_>>()?;
+    laps.lap("the witness in the key's form");
     let refs: Vec<&[u64]> = witnesses.iter().map(|w| w.as_slice()).collect();
     let (vk, digest) = banked_sbf_vk(circuit, depth)?;
     let proved =
         dsig_solana_wire::prover::prove_solana_slab_batch_for_sbf(vk, &refs, pub_words, tier, entropy);
+    laps.lap("the proof for Solana");
     if proved.vk_digest != digest {
         return None;
     }
     dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk, &proved, tier).ok()?;
+    laps.lap("the proof checked where it is made");
     Some(proved)
 }
 

@@ -25,6 +25,7 @@ pub mod ext5;
 pub mod field;
 pub mod fp;
 pub mod keccak;
+pub mod laps;
 #[cfg(feature = "alloc")]
 pub mod libra;
 #[cfg(feature = "std")]

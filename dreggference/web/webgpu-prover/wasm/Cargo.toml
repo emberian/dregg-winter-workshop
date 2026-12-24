@@ -9,6 +9,10 @@ description = "BinPcs commitments on the browser's GPU, and the measurements of 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Count field products and permutations by phase (`examples/spend_phases.rs`).
+opcount = ["dsig-field/opcount", "dreggference-wire/opcount"]
+
 [dependencies]
 dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["wasm-threads"] }
 dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }

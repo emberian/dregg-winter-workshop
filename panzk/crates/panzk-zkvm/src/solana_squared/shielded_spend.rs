@@ -12,6 +12,7 @@ use dreggference_wire::pool_spend::QuadStep;
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, Pool5InputWitness, Pool5SpendPublic, Pool5SpendWitness};
 use dreggference_wire::pool5_banked::{BankedCircuit, bank_map, banked_sbf_vk, banked_slbc, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
+use dsig_field::laps::Laps;
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
@@ -28,7 +29,10 @@ pub fn spend_circuit() -> &'static LoadedSlabCircuit {
     static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
     C.get_or_init(|| {
         let slbc = banked_slbc(BankedCircuit::Spend, POOL5_QUAD_DEPTH).expect("the spend circuit is emitted at this depth");
-        LoadedSlabCircuit::from_slbc_bytes(slbc).expect("the spend circuit loads")
+        let mut laps = Laps::start("spend");
+        let circuit = LoadedSlabCircuit::from_slbc_bytes(slbc).expect("the spend circuit loads");
+        laps.lap("the circuit read");
+        circuit
     })
 }
 
@@ -151,11 +155,14 @@ impl Spend {
     /// [`Self::check_for`] where the notes are of `asset` and `out` of that is taken out.
     pub fn check_of(&self, scope: &Hash, of: (&Hash, u64), binding: &Hash, profile: BinZkProfile, l1: bool) -> Result<(), String> {
         let words = self.words_of(scope, of, binding);
-        match (&self.proof, l1) {
+        let mut laps = Laps::start("spend");
+        let checked = match (&self.proof, l1) {
             (Proven::Here(p), false) => checked::slab(spend_circuit(), &words, binding, profile, p).map_err(|e| format!("a spend: {e}")),
             (p @ Proven::OnL1(_), true) => p.check_l1(l1_spend_key(), &words, profile).map_err(|e| format!("a spend: {e}")),
             _ => Err("a spend in another form than the account's key asks for".into()),
-        }
+        };
+        laps.lap("the proof checked as a receiver does");
+        checked
     }
 }
 
@@ -186,6 +193,7 @@ impl Spending {
 
     /// Prove it, for the program on Solana where `l1` says so.
     pub fn prove_for(&self, profile: BinZkProfile, seed: [u8; 32], l1: bool) -> Result<Spend, String> {
+        let mut laps = Laps::start("spend");
         let (owned, asset) = (&self.owned, self.owned.note.asset_id);
         let (mut rng, key, guard, dummy) = self.made_with(seed);
         let empty = QuadStep { position: 0, siblings: [[0; 32]; 3] };
@@ -206,6 +214,7 @@ impl Spending {
         };
         let (st, flat) = w.build_statement_and_trace().map_err(|e| format!("{e:?}"))?;
         let flat = Zeroizing::new(flat);
+        laps.lap("the statement and the witness");
         if l1 {
             let entropy = bytes(&std::array::from_fn(|_| rng.next_u64()));
             let public = placed(&st.public_words());
@@ -213,8 +222,10 @@ impl Spending {
             return Ok(Spend { anchor: self.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof: Proven::OnL1(p.proof_bytes) });
         }
         let trace = bank_map(BankedCircuit::Spend, POOL5_QUAD_DEPTH).and_then(|m| m.bank(&flat)).ok_or("the spend's trace")?;
+        laps.lap("the witness in the circuit's form");
         let proof = prove_slab_circuit(spend_circuit(), &st.public_words(), &trace, &self.binding, profile, Destination::Offchain, &mut rng)
             .map_err(|e| format!("a spend: {e:?}"))?;
+        laps.lap("the proof");
         Ok(Spend { anchor: self.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof: Proven::Here(proof) })
     }
 }
