@@ -102,4 +102,19 @@ def write : Stm := writeAsks ++
   .unless (eq (band (shr (w8 (at_ yMark)) (band (at_ yI) 63)) 1) 1)
     (copyN (acct 1 + lit aData + shl (at_ yFrom) 3 + at_ yAt) (ixd + 13) (at_ yN) ++ .st .b8 (at_ yMark) 0 (bor (w8 (at_ yMark)) (shl 1 (band (at_ yI) 63))))
 
+/-- The account of an earlier check becomes that of a new one, for a proof that the same payer calls by a greater number, under the same key: whose it is and the key's own numbers stay, and all else of the words
+before the proof is zero as in a new account. A transaction that names the proof that is there does nothing, and one that names an earlier one is refused. Data: what the payer calls the proof, 8 bytes, and how
+many words it has, 4 bytes. Accounts: payer (signer), check. The account becomes as long as the proof needs, by no more than an instruction may; its payer has seen to the rent. -/
+def again : Stm :=
+  let c := acct 1
+  .all [
+    must 760 (eq (at_ countAt) 2), must 761 (eq ixl 13), opened (acct 0) c, must 762 (le (w8 c (Settle.cw cId)) (w8 ixd 1)),
+    .unless (eq (w8 c (Settle.cw cId)) (w8 ixd 1)) <| .all [
+      put yW (shr (w8 c aLen) 3), must 763 (le (w8 c (Settle.cw cProof)) (at_ yW)), put yBase (at_ yW - w8 c (Settle.cw cProof)), must 763 (le (lit cLen) (at_ yBase)),
+      put yN (w4 ixd 9), put yFrom (w8 c (Settle.cw cFrom)), must 764 (lt (at_ yFrom) (at_ yN)), must 764 (le (at_ yN - at_ yFrom) (lit (maxPieces * piece / 8))),
+      -- What it grows by is zero when the instruction begins.
+      put yLen (shl (at_ yBase + at_ yN) 3), must 765 (le (at_ yLen) (w8 c aLen + lit growth)), .st .b8 c aLen (at_ yLen),
+      zero (8 * (cAbsorbed - cPhase)) c (Settle.cw cPhase), fillZero (c + lit (Settle.cw cMarks)) (shl (at_ yBase - lit cMarks) 3),
+      .st .b8 c (Settle.cw cProof) (at_ yN), .st .b8 c (Settle.cw cId) (w8 ixd 1)]]
+
 end SolanaLift.Crank

@@ -16,7 +16,7 @@ open SolanaLift.Asm SolanaLift.Vault Kit
 
 set_option autoImplicit false
 
-def handlers : List (Nat × Stm) := [(45, open_), (46, write), (47, crank)]
+def handlers : List (Nat × Stm) := [(45, open_), (46, write), (47, crank), (105, again)]
 
 /-- The operations, by their numbers. -/
 def opFns : List Fn := [
