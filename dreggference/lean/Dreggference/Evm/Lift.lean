@@ -40,7 +40,13 @@ def Expr.eval (store : Word → Word) (key : Word) : Expr → Word
 -- argument. Only the exact right shift eliminates that dependency.
 theorem selector_shift (s : BitVec 32) (key : Word) :
     (((s.zeroExtend 256 <<< 224) ||| (key >>> 32)) >>> 224) = s.zeroExtend 256 := by
-  bv_decide
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have high : key.getLsbD (32 + (224 + i)) = false := BitVec.getLsbD_of_ge _ _ (by omega)
+  by_cases h : i < 32
+  · simp [high, hi, show 224 + i < 256 by omega]
+  · have low : s.getLsbD i = false := BitVec.getLsbD_of_ge _ _ (by omega)
+    simp [high, low, hi]
 
 private def eq (a b : Expr) : Expr := match a, b with
   | .lit x, .lit y => .lit (if x = y then 1 else 0)
