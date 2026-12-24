@@ -516,7 +516,7 @@ fn settle(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         // the vault's: its address says so.
         let at = (h.inbox - 1).to_le_bytes();
         let own = Address::find_program_address(&[DEPOSIT_SEED, vault.address().as_ref(), &at], id).0;
-        if last.address() != &own || r.len() < DEPOSIT_LEN || r[D_CHAIN..D_SUM] != h.inbox_chain {
+        if last.address() != &own || !last.owned_by(id) || r.len() < DEPOSIT_LEN || r[D_CHAIN..D_SUM] != h.inbox_chain {
             return Err(STATE);
         }
         rd_u64(&r, D_SUM)
