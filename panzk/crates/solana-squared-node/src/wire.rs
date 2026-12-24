@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use dreggference_wire::pool5::DrgPool5Note;
 use dsig_binfield::{TensorZodaPlan, ZodaSampleProof, ZodaSecurityTarget};
+use dsig_realcrypto::mlkem_diversified::CT_BYTES;
 use dsig_slab::slab_circuit::SlabCircuitProof;
 use dsig_solana_wire::bridge_vault::{HEADER_BYTES, HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff, Header};
 use panzk_zkvm::sem_vm::SemVmZkProof;
@@ -1724,6 +1725,14 @@ pub struct ShieldedRecordWire {
     /// ([`panzk_zkvm::solana_squared::shielded_note::seal_paid`]).
     #[serde(default)]
     pub sealed_hex: Option<String>,
+}
+
+impl ShieldedRecordWire {
+    /// Whether it is as long as a record is. Every node keeps it for good and sends it on with the state, whatever is in it.
+    pub fn sized(&self) -> bool {
+        let is = |s: &str, bytes: usize| s.len() == 2 * bytes && s.bytes().all(|c| c.is_ascii_hexdigit());
+        is(&self.commitment_hex, 32) && is(&self.ciphertext_hex, CT_BYTES) && is(&self.body_hex, 40) && self.sealed_hex.as_deref().is_none_or(|s| is(s, 16))
+    }
 }
 
 /// A Solana message with its signatures.

@@ -1744,6 +1744,17 @@ fn circuit_of(code_hex: &str) -> Result<Digest, String> {
     Ok(digest50_framed(b"panzk.vk-refine.circuit", &[&unhex("a circuit's code", code_hex)?]))
 }
 
+/// The records of notes that come with an action.
+fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
+    match a {
+        MempoolAction::ShieldedSwap { payout, change, .. } => std::iter::once(payout).chain(change).collect(),
+        MempoolAction::ShieldedExit { change, .. } => change.iter().collect(),
+        MempoolAction::ShieldedRenew { kept, change, .. } => kept.iter().chain(change).collect(),
+        MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } => n.change.iter().collect(),
+        _ => vec![],
+    }
+}
+
 /// The spend is of notes that are there and not spent, and its proof is of it.
 pub(crate) fn fresh(s: &DeskState, notes: &Shielded, spend: &Spend, out: u64, binding: &Hash, profile: BinZkProfile) -> Result<(), String> {
     if spend.nullifiers.iter().any(|n| s.spent.iter().any(|x| x.0 == *n)) {
@@ -1899,6 +1910,9 @@ impl Draft {
 
     /// Take an action into the batch, or say why it cannot be and change nothing.
     pub fn offer(&mut self, env: &mut Env, item: PublicItem) -> Result<(), String> {
+        if !records_of(&item.action).iter().all(|r| r.sized()) {
+            return Err("a note's record of another size than one has".into());
+        }
         for k in touches(env, &item.action) {
             if self.held.contains(&k) {
                 return Err("the account already moves in this batch: send it for the next".into());
@@ -2477,7 +2491,7 @@ mod tests {
     use crate::cli::{KeygenOptions, generate_cluster_configs};
     use crate::config::load_ed25519_signing_key;
     use dreggference_wire::pool5::pool5_pk_prf;
-    use dsig_realcrypto::mlkem_diversified::Wallet;
+    use dsig_realcrypto::mlkem_diversified::{CT_BYTES, Wallet};
     use panzk_zkvm::solana_squared::shielded_amm::NoteRecord;
 
     use panzk_zkvm::solana_squared::step::Keys;
@@ -3036,7 +3050,7 @@ mod tests {
         let (slot, notes) = (t.state.ledger.slot + 1, t.state.notes.clone().unwrap());
         let offer = Offer { sell: false, amount: SOL, least: 1, owner: address.owner_root(), salt_in: [1; 24], salt_out: [2; 24] };
         let x = notes.intend(&owned[0].1, offer, [3; 24], slot + 5, t.member.profile(), [4; 32]).unwrap();
-        let record = |cm: &Hash| ShieldedRecordWire { commitment_hex: hex::encode(cm), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None };
+        let record = |cm: &Hash| ShieldedRecordWire { commitment_hex: hex::encode(cm), leaf_index: 0, ciphertext_hex: "11".repeat(CT_BYTES), body_hex: "22".repeat(40), sealed_hex: None };
         let swap = |x: &Intent| MempoolAction::ShieldedSwap {
             sell: x.offer.sell,
             amount: x.offer.amount,
@@ -3068,6 +3082,14 @@ mod tests {
             (SealedOrder { ticket: 0, payer: me, ciphertext, bits, tip: 7, fee_signature: user.sign(&fee).to_bytes(), fee, void: None, signature: [0; 64] }, lamports)
         };
         let inst = t.member.inst;
+        // Whoever sends a longer record would have every node keep it.
+        let grown: [fn(&mut ShieldedRecordWire); 3] = [|r| r.ciphertext_hex.push_str("00"), |r| r.body_hex.push_str("00"), |r| r.sealed_hex = Some("00".repeat(17))];
+        for grow in grown {
+            let mut long = swap(&x);
+            let MempoolAction::ShieldedSwap { change: Some(r), .. } = &mut long else { unreachable!() };
+            grow(r);
+            assert!(Draft::new(&mut t.sequencer, &t.state, &[]).unwrap().offer(&mut t.sequencer, long.into()).unwrap_err().contains("record"));
+        }
         // One more swap of the same note, and an order with another's signature, are refused and change nothing.
         let (garbage, fee) = sealed(1, slot, &inst);
         let a = t.batch(&[], vec![swap(&x), swap(&x), trade([1; 64]), trade(signature)], &[Unsealed { order: garbage, holds: None, void: false }]);
