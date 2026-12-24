@@ -1,5 +1,9 @@
-//! Zero-knowledge `ZkSlab` upgrade gate for symbolic 64-bit `BisimUpTo` stateful refinements
-//! (`new_vk <=_f floor_spec`) with ready-exit liveness (`VC_Exit_Live`).
+//! A hiding proof of one joint trace of two fixed vaults: a private limit at most the public floor, and
+//! `num_rows` private transitions, each a step of both machines with the same observation.
+//!
+//! It is called an upgrade gate and admits no upgrade. No verification key, program or class is in its
+//! statement, and a finite trace on which two machines agree is no simulation. For an account the gate is
+//! Lean `PanZk.ZkLean.UpgradeFloor`.
 //!
 //! Mirrors the kernel-checked Lean 4 module `Dsig.Coalgebra.SymbolicBisimUpTo`:
 //! * A 1-word 64-bit floor vault (`state = [bal]`, spend cap `floor_limit`, overflow-free deposit,

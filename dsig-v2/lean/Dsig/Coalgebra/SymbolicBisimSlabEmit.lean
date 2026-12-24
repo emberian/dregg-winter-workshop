@@ -4,9 +4,15 @@ import Dsig.Compiler.SlabKeccak
 import Dsig.Coalgebra.SymbolicBisimUpTo
 
 /-!
-# `Dsig.Coalgebra.SymbolicBisimSlabEmit` — the 64-bit split-vault upgrade gate as a `SlabCircuit`
+# `Dsig.Coalgebra.SymbolicBisimSlabEmit` — one joint trace of two fixed vaults as a `SlabCircuit`
 
-`upgradeGateCircuit numRows chain` is the `SLBC` v1 circuit of the symbolic upgrade gate:
+`upgradeGateCircuit numRows chain` is an `SLBC` v1 circuit about two machines that are written here,
+`oldVaultStep` and `splitVaultStep`. A proof shows that whoever made it knows a limit at most the floor
+and `numRows` transitions, each a step of both machines with one observation. It admits no upgrade: no
+key, program or class is in its statement, and transitions on which two machines agree are not a
+simulation. That the second machine refines the first for all calls is a theorem about these two
+(`SymbolicBisimUpTo`), which the circuit does not check. An account's upgrade is admitted by
+`PanZk.ZkLean.UpgradeFloor`. `exit_live` is a private word that the rows pin to 1.
 
 * words `0 ..< 8`: `floor_limit, init_old_bal, new_limit, limit_slack, init_hot, init_cold,
   exit_live, final_exit_payout`;
