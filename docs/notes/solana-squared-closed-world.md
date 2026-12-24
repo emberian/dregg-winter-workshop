@@ -130,7 +130,7 @@ hand over the definitions, and the handlers' by running the program's text on sy
   its legs go on from an account that is there. So does what waits in an instance below, which the model pays and neither program does. And a wallet does not yet show such an address as one to pay to
   only when a settled batch has its account. The program that Lean writes has no instruction for a key's consent, so not this one either.
 * **That a claim can always be shown.** A batch that takes an entry in leaves a claim that L1 has to establish within its limits. That it can, for every message that anybody can post, is tested and not proved.
-* **The node**, which has no definition in Lean: what it puts in a batch, when, and what it tells L1. Both defects of the settlement were there or in what it assumed. It also has no hand-over to a next
-  committee: the keys of this one end after `max-seqs` batches, and with them the settlement.
+* **The node**, which has no definition in Lean: what it puts in a batch, when, and what it tells L1. Both defects of the settlement were there or in what it assumed. That includes the
+  hand-over: `CommitteeHandover` says what a quorum's signatures of the next entry do, and that honest members who are up give theirs is the program's to do. The nodes of the public network did it on 23 December.
 * **The web app, the wallet, the faucet and the front.**
 * **Stakers**: their certificates are in the vault's Rust alone; `Samasika` proves the rule of the chain and not that the program applies it.

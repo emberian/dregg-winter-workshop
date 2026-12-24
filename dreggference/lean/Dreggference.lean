@@ -101,7 +101,7 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   hashed along the two paths collide.
 - `Dreggference.ObliviousNaming`: the name directory. The registration circuit (`obliviousNameCircuit_sound`), one entry a
   key and forced inclusion (`zero_reveal_name_syntax_and_gap_uniqueness_sound`), batches (`applyBatch_preserves_inv`),
-  privacy in ideal models (`directory_zone_non_enumerable_pRHL` for salted names, `pir_query_zero_leak_pRHL` for a
+  privacy in ideal models (`directory_zone_non_enumerable_pRHL` for salted names, `one_time_pad_query_pRHL` for a
   one-time pad) and the petname book.
 - `Dreggference.ObliviousNamingCheck`: the compiled witness check decides the naming circuit's `Sat` on its emitted bytes.
 - `Dreggference.ObliviousNamingLookup`: what the holder of the directory's digest learns from an opened answer

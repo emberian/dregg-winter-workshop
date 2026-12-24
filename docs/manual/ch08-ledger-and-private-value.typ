@@ -41,17 +41,17 @@ The vault is an account of a program on Solana. Whoever opened it chose what it 
   [Accounts], [Any key, notes, programs of Solana.], [One-time hash keys, whose signatures the proof checks.],
 )
 
-The proof is dear on Solana for one reason. It is over a binary field, and a product there takes 1,241 units, because the machine has no instruction for it. The *last proof* says over a prime field that the first proof was checked. A product then takes 138 units in the program that Lean writes. A real batch of 28 actions was checked with 2.53 million units in three calls. No vault has settled by one yet. Making it takes over a minute and about 23 GB of memory (`docs/notes/last-proof.md`).
+The proof is dear on Solana for one reason. It is over a binary field, and a product there takes 1,241 units, because the machine has no instruction for it. The *last proof* says over a prime field that the first proof was checked. A product then takes 138 units in the program that Lean writes. A real batch of 28 actions was checked with 2.53 million units in three calls. One batch has been settled by one, on a Solana on a test machine; no vault of a network takes them yet. Making it takes over a minute and about 23 GB of memory (`docs/notes/last-proof.md`).
 
 == Leaving without the operator
 
-Mara's morning needs two guarantees. Neither may rest on anybody who burned down.
+Mara's morning needs two guarantees and one copy. None of the three may rest on anybody who burned down.
 
 *Entries.* Anybody can put an entry in the vault's queue on Solana: a deposit, a message, an account. No batch settles that leaves behind an entry older than the vault's window. So an entry counted from slot $t$ is taken in, or can be had back, from slot
 $ t + "window" + "lease" + "wind" $
 on (`Boundary.taken_or_returned`). A crowd of entries does not stop the batches, since each is counted from a gap after the one before (`many_entries_stop_nobody`).
 
-*The end.* When no batch has settled for the lease and the wind time after it, anybody may freeze the vault, for good. From then on nothing is taken in. The vault holds at least the deposits that no batch took, the settled exits that nobody claimed, and what every account of the last settled ledger still has, all together (`WindOut.windout_solvent`). Mara shows the path from the settled root to her account and signs where the lamports go. Jo does the same. If the batch with the payment never settled, Mara leaves with 40 and Jo with nothing, because that is what the last settled state says.
+*The end.* When no batch has settled for the lease and the wind time after it, anybody may freeze the vault, for good. From then on nothing is taken in. The vault holds at least the deposits that no batch took, the settled exits that nobody claimed, and what every account of the last settled ledger still has, all together (`WindOut.windout_solvent`). The root alone is not enough. To show the path from it to her account Mara needs the ledger under it, which was published with every batch. The vault does not keep it. Here it burned with the operator and the committee, so she has it from whoever followed the network elsewhere: a light client of a friend, or her own, or the batches that a stranger saved. That somebody has it is no theorem of ours. `windout_solvent` begins with the settled ledger in hand. With the path she signs where the lamports go. Jo does the same. If the batch with the payment never settled, Mara leaves with 40 and Jo with nothing, because that is what the last settled state says.
 
 #counterexample-box(
   "A frozen vault that paid twice",

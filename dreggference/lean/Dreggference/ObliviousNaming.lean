@@ -27,7 +27,7 @@ shows that the hidden name is well formed, so no later step publishes the name.
    transaction, drain, batch and epoch (`Reachable.inv`); a key is registered at most once, and an
    epoch does not close over an overdue queue item.
 3. **Privacy in ideal models**: `directory_zone_non_enumerable_pRHL` for salted names under a uniform
-   salt, `pir_query_zero_leak_pRHL` for a query under a one-time pad. Neither is a statement about a
+   salt, `one_time_pad_query_pRHL` for a query under a one-time pad. Neither is a statement about a
    hash or about RLWE. The key of a global handle can be tested against a dictionary of guesses
    (`globalHandle_dictionary_test`).
 4. **Petnames**: a local book in which skeletons, owners and name keys are each unique.
@@ -2301,7 +2301,7 @@ def maskedPirQueryDist (q : Nat) (hq : 0 < q) (delta queryVal : Nat) : Dist q (F
 
 /-- In the one-time-pad model `maskedPirQueryDist`, queries for any two buckets have one distribution. This
 is not a proof about RLWE. -/
-theorem pir_query_zero_leak_pRHL (q : Nat) (hq : 0 < q) (delta bucket₀ bucket₁ : Nat) :
+theorem one_time_pad_query_pRHL (q : Nat) (hq : 0 < q) (delta bucket₀ bucket₁ : Nat) :
     PrhlTriple q
       (maskedPirQueryDist q hq delta bucket₀)
       (fun r : Fin q => r)
@@ -2569,7 +2569,7 @@ end Dreggference.ObliviousNaming
   Dreggference.ObliviousNaming.bucket_contains_witnessing_leaf
   Dreggference.ObliviousNaming.finAddShift_injective
   Dreggference.ObliviousNaming.directory_zone_non_enumerable_pRHL
-  Dreggference.ObliviousNaming.pir_query_zero_leak_pRHL
+  Dreggference.ObliviousNaming.one_time_pad_query_pRHL
   Dreggference.ObliviousNaming.addPetname_preserves_all_three_unique
   Dreggference.ObliviousNaming.addPetname_preserves_unique_skeletons
   Dreggference.ObliviousNaming.tooth_coordinator_censorship_bypassed_by_l1_forced_box
