@@ -864,7 +864,7 @@ mod host {
         v2[4] = 2;
         v2.splice(32..32, 0u32.to_le_bytes());
         assert_eq!(encode_slbc_vk_payload(&v2).err(), Some(SlbcError::Malformed));
-        c0.pub_words = vec![0; 65];
+        c0.pub_words = vec![0; MAX_SLBC_PUB + 1];
         assert_eq!(encode_slbc_vk_payload(&c0.encode()).err(), Some(SlbcError::Unsupported));
     }
 

@@ -2155,7 +2155,8 @@ def batch_of(c, wide, asked, alone):
         g["older"] = older(g, c, behind, outputs, swaps)
         named = {os.path.normpath(os.path.join(g["dir"], v.split("=", 1)[1])) for v in shlex.split(g["env"]) if "=" in v}
         g["absent"] = [o for o in absent if under(o.rstrip("/"), g["closure"])][:9]
-        g["waits"] = sorted(o for o in aged if o in named or g.get("cmd") and under(o.rstrip("/"), g["closure"]))
+        # A crate whose tests run a Solana program that Lean writes has it in its own directory, and names it nowhere.
+        g["waits"] = sorted(o for o in aged if o in named or o.endswith(".so") and under(o, [g["dir"]]) or g.get("cmd") and under(o.rstrip("/"), g["closure"]))
         lack = [n for p, n in lean_exes(g["env"]) if FORGE and not (src / lean_exe_path(p, n)).is_file()]
         if lack:
             record(g, {"status": "no-artifact-yet", "secs": 0, "peak": 0, "log": "", "note": f"hbox has not sent the Lean program {', '.join(lack)}"}, c, bid, None, 0)
