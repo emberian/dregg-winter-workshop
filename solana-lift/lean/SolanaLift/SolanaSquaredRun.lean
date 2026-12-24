@@ -496,20 +496,21 @@ inductive Received (H : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig)
         (bpfExecute (executeInstrN (free + 1) env) env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false)
 
 /-- **The writes of an applied action are the runtime's.** `runsOf` are the executions a proof consists of, and `receives`
-what its receiver checks. Then for any action the kernel took on evidence of runs, of a message signed here or of one that an entry of the
+what the receiver of this one checks. Then for any action the kernel took on it as evidence of runs, of a message signed here or of one that an entry of the
 queue ordered, there is a table `t₀` whose accounts at
 the written positions the ledger held, and an outcome of `Svm.bpfExecute` started from it once the fee was charged, a
 success, whose accounts there are the ones written; or a block of the proof's executions is broken. -/
 theorem applied_bytecode_is_run {cfg : Config} {be : Backend P} {env : ExecEnv} {r : Reading} (runsOf : P → List (BookRun H))
-    (receives : ∀ sv p, be.bytecode sv p = true ∨ be.ordered sv p = true → ∃ name ws t₀ o, Received H env r sv (runsOf p) name ws t₀ o)
-    {s s' : L2State} {e : Exec P} {proof : P} (ev : e.evidence = .bytecode proof ∨ e.evidence = .ordered proof) (some_ : e.writes ≠ [])
+    {s s' : L2State} {e : Exec P} {proof : P}
+    (receives : ∀ sv, be.bytecode sv proof = true ∨ be.ordered sv proof = true → ∃ name ws t₀ o, Received H env r sv (runsOf proof) name ws t₀ o)
+    (ev : e.evidence = .bytecode proof ∨ e.evidence = .ordered proof) (some_ : e.writes ≠ [])
     (h : PanZk.Zkvm.SolanaSquared.apply cfg be s (.exec e) = some s') :
     (∃ name ws t₀ o, Received H env r (statementOf s e) (runsOf proof) name ws t₀ o ∧ o.result = .ok () ∧
       e.writes = writesOf r (changes name t₀ o.txn ws) ∧ ∀ i ∈ ws, get (name i) s.accounts = some (r.account (acct t₀ i))) ∨
       SomeBroken (runsOf proof) := by
   obtain ⟨_, evid, _⟩ := PanZk.Zkvm.SolanaSquared.clear_some (PanZk.Zkvm.SolanaSquared.exec_clears h).2
   have acc := evid.resolve_left some_
-  obtain ⟨name, ws, t₀, o, rec⟩ := receives _ _ (ev.imp (fun q => by rw [q] at acc; exact acc) fun q => by rw [q] at acc; exact acc)
+  obtain ⟨name, ws, t₀, o, rec⟩ := receives _ (ev.imp (fun q => by rw [q] at acc; exact acc) fun q => by rw [q] at acc; exact acc)
   refine (all_proved (runsOf proof)).imp_left fun pf => ⟨name, ws, t₀, o, rec, ?_⟩
   cases rec with
   | mk mem callees states charged before after =>

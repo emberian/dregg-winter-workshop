@@ -73,10 +73,7 @@ theorem applyAll_ran {cfg : Config} {env : ExecEnv} {r : Reading} {be : Backend 
       | inr runs =>
         refine ⟨s, runs, rfl, rfl, ?_⟩
         exact applied_bytecode_is_run (fun p => p.elim (fun _ => []) id)
-          (fun sv p hp => by
-            cases p with
-            | inl p => rcases hp with hp | hp <;> cases hp
-            | inr l => classical rcases hp with hp | hp <;> exact of_decide_eq_true hp) ev some_ e₁
+          (fun sv hp => by classical rcases hp with hp | hp <;> exact of_decide_eq_true hp) ev some_ e₁
     | cons b pre =>
       simp only [List.cons_append, List.cons.injEq] at q
       obtain ⟨rfl, q⟩ := q
