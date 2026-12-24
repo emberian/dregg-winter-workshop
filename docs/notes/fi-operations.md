@@ -4,7 +4,9 @@
 `reach-bridge`, `relay-guard`, `dreggference-p3` and the `dreggfi-*` units this runbook drives were removed; read it
 beside revision `30062aeaf`, which has the relay and units, or `818992368`, which also has the Ethereum prover.
 
-[Application](https://fi-demo.dregg.pro/) · [Native buyer](buy-confidential.md) · [Encrypted worker](confidential-operator.md) · [Collection and recovery](inference-sponsor.md)
+`fi-demo.dregg.pro` answers `410 Gone`, and so do the links to it below. The site that is up is [Solana² on Devnet](https://solsqrd.dregg.pro/) ([runbook](solana-squared-devnet.md)).
+
+[Native buyer](buy-confidential.md) · [Encrypted worker](confidential-operator.md) · [Collection and recovery](inference-sponsor.md)
 
 All amounts use test assets. Choose a settlement network in the header.
 Both networks support payments and confidential Bonsai inference. A switch

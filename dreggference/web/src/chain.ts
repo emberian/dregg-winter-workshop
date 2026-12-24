@@ -38,7 +38,7 @@ let keyless: Promise<Core> | undefined;
 /** The module with no keys in it. */
 export const checker = () => keyless ??= walletBytes().then(b => Core.load(b)).catch(e => { keyless = undefined; throw e; });
 
-const PINS = "solana2/pins", NODE = "solana2/node";
+const PINS = "solana2/pins", NODE = "solana2/node", RESTARTED = "solana2/restarted";
 const pins = (): Record<string, string> => JSON.parse(localStorage.getItem(PINS) ?? "{}") as Record<string, string>;
 
 export function createChain() {
@@ -51,6 +51,8 @@ export function createChain() {
   const [seen, setSeen] = createSignal<readonly Seen[]>([]);
   /** Seconds a batch takes to settle, as this page saw it last. */
   const [pace, setPace] = createSignal(SETTLES);
+  /** Whether the network of this page's own server is a new one since this browser was here last, and no account was opened on it from here yet. */
+  const [restarted, setRestarted] = createSignal(false);
   let run = 0, lastSettled: { at: number; waited: boolean } | undefined;
 
   const note = (text: string, seq?: number) => setSeen(l => [{ at: Date.now(), text, ...(seq !== undefined && { seq }) }, ...l].slice(0, 40));
@@ -99,8 +101,12 @@ export function createChain() {
   async function follow(at: string) {
     const mine = ++run;
     let node: Node, n: Network | undefined, socket: WebSocket | undefined, wake: (() => void) | undefined;
-    setLink({ is: "connecting" }); setStranger(undefined); setNetwork(undefined); setStatus(undefined); setState(undefined); setLight(undefined); setBatches([]);
+    setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined); setNetwork(undefined); setStatus(undefined); setState(undefined); setLight(undefined); setBatches([]);
     try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
+    // Whoever serves this page chooses its node too, so a pin of that one protects nobody from them: a new network there is taken, and said.
+    const ours = node.url === new Node(HOME).url;
+    /** Another network came to this page's own server while the page was open. The page of now goes with it. */
+    const replaced = async () => ours && n !== undefined && await node.network().then(v => (v as Partial<Network>).anchor !== undefined && (v as Partial<Network>).anchor !== n!.anchor, () => false);
     const listen = () => {
       const ws = socket = new WebSocket(node.url.replace(/^http/, "ws") + "/ws");
       ws.onmessage = ({ data }) => {
@@ -118,14 +124,17 @@ export function createChain() {
           // This page and the wallet in it go on asking the address the user gave, which may be a gateway, whatever the node calls itself.
           const got = readNetwork({ ...await node.network(), sequencer: node.url }), known = pins()[node.url];
           if (mine !== run) return;
-          if (known !== undefined && known !== got.anchor) { setStranger(got.anchor); setLink({ is: "down", why: "This address served another network before. Its vault and committee are not the ones this page pinned." }); return; }
+          if (known !== undefined && known !== got.anchor && ours) localStorage.setItem(RESTARTED, got.vault);
+          else if (known !== undefined && known !== got.anchor) { setStranger(got.anchor); setLink({ is: "down", why: "This address served another network before. Its vault and committee are not the ones this page pinned." }); return; }
           localStorage.setItem(PINS, JSON.stringify({ ...pins(), [node.url]: got.anchor }));
+          setRestarted(ours && localStorage.getItem(RESTARTED) === got.vault);
           setNetwork(n = got);
           listen();
         }
         await look(node, mine, n);
         if (mine === run) setLink({ is: "up" });
       } catch (e) { if (mine === run) setLink({ is: "down", why: said(e) }); }
+      if (mine === run && (link().is === "down" || light()?.hasOwnProperty("error")) && await replaced()) { location.reload(); return; }
       await new Promise<void>(r => { const t = setTimeout(r, document.visibilityState === "visible" ? 1500 : 10_000); wake = () => { clearTimeout(t); r(); }; });
     }
     socket?.close();
@@ -135,7 +144,10 @@ export function createChain() {
   return {
     /** Whether Solana has settled batch `seq`, and about how many seconds are left if not. */
     settles(seq: number): { done: boolean; seconds: number } { const v = status()?.vault?.seq ?? 0; return { done: v > seq, seconds: Math.max(1, seq - v + 1) * pace() }; },
-    url, link, network, status, state, light, batches, seen, stranger, batch, node: () => new Node(url()),
+    url, link, network, status, state, light, batches, seen, stranger, restarted, batch,
+    /** This browser has an account on the new network. */
+    arrived() { localStorage.removeItem(RESTARTED); setRestarted(false); },
+    node: () => new Node(url()),
     /** Read another node from now on. */
     use(text: string) { const at = baseUrl(text, "node's address"); localStorage.setItem(NODE, at); setUrl(at); void follow(at); },
     /** Pin the network that is at this address now. */

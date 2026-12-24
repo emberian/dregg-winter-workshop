@@ -1,5 +1,7 @@
 # Operating the confidential Bonsai worker
 
+**Retired, 2026-12-22.** The markets and the site that this describes are wound down ([record](fi-operations.md)); links to `fi-demo.dregg.pro` answer `410 Gone`.
+
 15 December 2026 · One to four paid Ternary-Bonsai-2-2B R1 tokens per lease
 
 The [native buyer](../../dreggference/crates/dreggference-node/examples/confidential_buyer.rs)

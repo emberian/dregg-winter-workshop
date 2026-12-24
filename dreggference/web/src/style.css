@@ -86,6 +86,7 @@ button.text { min-height: 0; padding: 0; border: 0; background: none; color: var
 .ways button[aria-expanded=true] { border-color: var(--act); background: var(--well); }
 .banner { margin: 16px 0; padding: 12px 16px; background: var(--bad-ground); color: var(--bad); border-radius: 7px; overflow-wrap: anywhere; }
 .banner .mono { margin-left: 6px; }
+.banner.news { background: var(--sheet); color: inherit; border: 1px solid var(--line); }
 
 .form { display: grid; gap: 12px; }
 .form .fine { margin: 0; }

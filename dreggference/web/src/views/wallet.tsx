@@ -23,7 +23,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
       <Match when={!session.me() && !session.opening()}><Begin chain={chain} session={session} /></Match>
       <Match when={session.trouble() && !session.view()}><h1>Your account</h1><p class="banner" role="alert">{session.trouble()}</p><p><button type="button" onClick={() => void session.refresh()}>Try again</button></p></Match>
       <Match when={bad(session.view()?.account)}>{e => <><h1>Your account</h1><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void session.refresh()}>Try again</button></p></>}</Match>
-      <Match when={session.view()?.account === null}><h1>Your account is not open yet</h1><Open session={session} /></Match>
+      <Match when={session.view()?.account === null}><h1>{chain.restarted() ? "Open your account again" : "Your account is not open yet"}</h1><Restarted chain={chain} /><Open chain={chain} session={session} /></Match>
       <Match when={account() && !account()!.mine}><h1>Your account</h1><p class="banner" role="alert">This account is under a key that is not this wallet's, so it cannot pay from here. Do not send SOL to it.</p></Match>
       <Match when={account()}>{a => <>
         <h1 class="balance-of">Balance</h1>
@@ -34,7 +34,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
           <Match when={way() === "send"}><Send session={session} /></Match>
           <Match when={way() === "add"}><Add chain={chain} session={session} /></Match>
           <Match when={way() === "withdraw"}><Withdraw chain={chain} session={session} /></Match>
-          <Match when={way() === "request"}><Request session={session} /></Match>
+          <Match when={way() === "request"}><Request chain={chain} session={session} /></Match>
         </Switch>
       </>}</Match>
     </Switch>
@@ -47,27 +47,32 @@ export function Wallet(p: { chain: Chain; session: Session }) {
     </div></div>;
 }
 
+/** To whoever had an account on the network that was here before. */
+const Restarted = (p: { chain: Chain }) => <Show when={p.chain.restarted()}><p class="banner news" role="status">This test network was restarted with a new vault since you were here. The balances of the old one did not carry over, so everybody starts again with test SOL. Old payment links are empty.</p></Show>;
+
 /** Open the account, if there is none, and have the faucet pay it. */
-async function opened(session: Session, tell: (what: string) => void): Promise<void> {
-  if (session.view()?.account !== null) return;
+async function opened(chain: Chain, session: Session, tell: (what: string) => void): Promise<void> {
+  if (session.view()?.account !== null) { if (good(session.view()?.account)) chain.arrived(); return; }
   tell("Opening your account…");
   await session.act(x => x.open());
+  chain.arrived();
   tell("Getting test SOL…");
   await session.act(x => x.faucet());
 }
 
 function Begin(p: { chain: Chain; session: Session }) {
-  const { session } = p, [step, setStep] = createSignal("Making your keys…"), [code, setCode] = createSignal(""), [restoring, setRestoring] = createSignal(false);
-  const run = (from: Parameters<Session["start"]>[0]) => async () => { setStep("Making your keys…"); await session.start(from); await opened(session, setStep); };
+  const { chain, session } = p, [step, setStep] = createSignal("Making your keys…"), [code, setCode] = createSignal(""), [restoring, setRestoring] = createSignal(false);
+  const run = (from: Parameters<Session["start"]>[0]) => async () => { setStep("Making your keys…"); await session.start(from); await opened(chain, session, setStep); };
   const fresh = doing(run("new")), again = doing(async () => run({ code: code() })());
   return <>
     <h1>Open an account</h1>
-    <p class="lead">Send SOL by link in seconds, deposit from Phantom or any Solana wallet, and withdraw to Solana in under a minute. A new account gets 0.02 test SOL.</p>
+    <Restarted chain={chain} />
+    <p class="lead">Solana² is a validity rollup on Solana: payments run here, and Solana checks a proof of every batch. Send SOL by link in seconds, deposit from Phantom or any Solana wallet, and withdraw to Solana in under a minute. A new account gets 0.02 test SOL.</p>
     <Show when={session.trouble()}><p class="banner" role="alert">{session.trouble()}</p></Show>
     <Show when={!session.hasExtension()} fallback={<Panel title="With the Solana² Cipherclerk" note="The extension is installed in this browser. It shows you each request before it signs."><Go of={fresh} name="Connect the extension" busy={step()} /></Panel>}>
       <div class="options">
         <Panel title="With a Solana wallet" note="You sign a message once. Your account is then there wherever you use that wallet, and you can add and withdraw SOL with it.">
-          <PickWallet session={session} name={w => "Continue with " + w} then={async () => { await session.start("solana"); await opened(session, setStep); }} /></Panel>
+          <PickWallet session={session} name={w => "Continue with " + w} then={async () => { await session.start("solana"); await opened(chain, session, setStep); }} /></Panel>
         <Panel title="Without a wallet" note="The account's keys are kept in this browser. A recovery code opens it elsewhere.">
           <Go of={fresh} name="Open an account here" busy={step()} />
           <Show when={restoring()} fallback={<p class="fine"><button type="button" class="text" onClick={() => setRestoring(true)}>I have a recovery code</button></p>}>
@@ -78,8 +83,8 @@ function Begin(p: { chain: Chain; session: Session }) {
   </>;
 }
 
-function Open(p: { session: Session }) {
-  const [step, setStep] = createSignal(""), go = doing(() => opened(p.session, setStep));
+function Open(p: { chain: Chain; session: Session }) {
+  const [step, setStep] = createSignal(""), go = doing(() => opened(p.chain, p.session, setStep));
   return <><p class="lead">Opening it is free. The faucet then sends you test SOL, which takes about ten seconds.</p><Go of={go} name="Open it and get test SOL" busy={step()} /></>;
 }
 
@@ -165,12 +170,15 @@ function Withdraw(p: { chain: Chain; session: Session }) {
   </Panel>;
 }
 
-function Request(p: { session: Session }) {
+/** Until the account's address may be given out. */
+const NotYet = (p: { session: Session }) => <>Solana is still settling the batch that has your new account, {about(p.session.addressReady().seconds)} left. SOL should not be sent to the account before that.</>;
+
+function Request(p: { chain: Chain; session: Session }) {
   const [amount, setAmount] = createSignal(""), [key] = createResource(() => p.session.me()?.address, () => p.session.accountKey());
   const link = () => { const n = units(amount(), 9); return key() && (amount() === "" || n) ? askFor(key()!, n ? decimal(n, 9).replaceAll(",", "") : undefined) : undefined; };
   return <Panel title="Request SOL" note="Send the link or show the code. Anybody with a Solana wallet can pay it, straight into your account here, and needs no account of their own.">
-    <div class="form"><Field name="Amount, if you want to set one" unit="SOL" value={amount()} set={setAmount} numeric />
-      <Show when={link()} fallback={<p class="outcome" data-is="failed">{key() ? "Enter an amount of SOL, or none." : ""}</p>}>{l => <><Code2D text={l()} what="The request as a QR code" /><div class="actions"><CopyButton text={l()} name="Copy the link" primary /></div></>}</Show></div>
+    <Show when={p.session.addressReady().done} fallback={<p class="empty" role="status"><NotYet session={p.session} /></p>}><div class="form"><Field name="Amount, if you want to set one" unit="SOL" value={amount()} set={setAmount} numeric />
+      <Show when={link()} fallback={<p class="outcome" data-is="failed">{key() ? "Enter an amount of SOL, or none." : ""}</p>}>{l => <><Code2D text={l()} what="The request as a QR code" /><div class="actions"><CopyButton text={l()} name="Copy the link" primary /></div></>}</Show></div></Show>
   </Panel>;
 }
 
@@ -213,8 +221,9 @@ function Activity(p: { chain: Chain; session: Session }) {
 function Settings(p: { session: Session }) {
   const { session } = p, [code, setCode] = createSignal<string>(), [leaving, setLeaving] = createSignal(false), [key] = createResource(() => session.me()?.address, () => session.accountKey().catch(() => undefined));
   const show = doing(async () => { setCode(await session.backup()); }), leave = doing(async () => { await session.disconnect(); setCode(undefined); setLeaving(false); });
+  const unopened = () => session.view()?.links.filter(l => !l.taken) ?? [], empties = doing(async () => { for (const l of unopened()) await session.act(x => x.take(l.seed)); await leave.start(); });
   return <details class="settings"><summary>Wallet settings</summary>
-    <Facts of={[["Account here", key() ? <Copy text={base58(key()!)} what="your account's address" head={12} tail={8} /> : "–"], ["Address on Devnet", <Copy text={session.me()!.address} what="this wallet's Devnet address" head={12} tail={8} />]]} />
+    <Facts of={[["Account here", !key() ? "–" : session.addressReady().done ? <Copy text={base58(key()!)} what="your account's address" head={12} tail={8} /> : <NotYet session={session} />], ["Address on Devnet", <Copy text={session.me()!.address} what="this wallet's Devnet address" head={12} tail={8} />]]} />
     <Show when={!session.hasExtension()} fallback={<p class="fine">The keys and the recovery code are with the Solana² Cipherclerk extension.</p>}>
       <h3>Recovery code</h3>
       <Show when={code()} fallback={<><p class="fine">It opens this account in any browser. Without it, clearing this site's data loses the account, unless you opened it with a Solana wallet.</p><Go of={show} name="Show the recovery code" quiet /></>}>
@@ -222,7 +231,8 @@ function Settings(p: { session: Session }) {
     </Show>
     <h3>Sign out</h3>
     <Show when={leaving()} fallback={<button type="button" onClick={() => setLeaving(true)}>Sign out of this browser</button>}>
-      <p class="fine">This removes the keys and the activity list from this browser, with any links not opened yet. You need the recovery code or your Solana wallet to come back.</p>
-      <div class="actions"><Go of={leave} name="Sign out" /><button type="button" onClick={() => setLeaving(false)}>Stay</button></div></Show>
+      <p class="fine">This removes the keys and the activity list from this browser. You need the recovery code or your Solana wallet to come back.</p>
+      <Show when={unopened().length}><p class="fine">You have {some(unopened().length, "link", "links")} that nobody has opened, with {sol(unopened().reduce((n, l) => n + BigInt(l.lamports), 0n))}. Whoever has a link can still open it after you sign out. Only this browser can take the SOL back, so do that now if you want it in your account.</p></Show>
+      <div class="actions"><Show when={unopened().length}><Go of={empties} name="Take it back and sign out" busy="Taking it back…" /></Show><Go of={leave} name="Sign out" quiet={unopened().length > 0} /><button type="button" onClick={() => setLeaving(false)}>Stay</button></div></Show>
   </details>;
 }

@@ -4,9 +4,9 @@ a messy winter workshop that definitely isn't Santa's
 
 # Dregg Winter Workshop
 
-[Solana² documentation](docs/guide/README.md) · [DreggOS Manual (PDF)](docs/manual/dregg-manual.pdf) · [Follow a stipend through the system](docs/manual/one-turn.md) · [Compiled-Lean trust boundary](docs/notes/compiled-lean-trust.md) · [Archived crates](docs/ARCHIVED_CRATES.md) · [Working rules for agents](AGENTS.md)
+[Solana² on Devnet](https://solsqrd.dregg.pro/) · [Solana² documentation](docs/guide/README.md) · [DreggOS Manual (PDF)](docs/manual/dregg-manual.pdf) · [Follow a stipend through the system](docs/manual/one-turn.md) · [Compiled-Lean trust boundary](docs/notes/compiled-lean-trust.md) · [Archived crates](docs/ARCHIVED_CRATES.md) · [Working rules for agents](AGENTS.md)
 
-A monorepo (~1.52M lines of Lean 4 across 17 Lake projects and ~1.49M lines of Rust across ~110 crates) for a transparent post-quantum proof stack, a region-linking semantic zkVM (`SemVM`), in-circuit Lean 4 and HOL4 kernel checkers (`.zolean` / `ZkHol`) for proof-carrying contract and verifier evolution, verified lifters and sBPF/EVM/RISC-V compilers, and the `Solana²` validity-proved ledger and privacy/DeFi stack built atop them.
+A monorepo (~1.52M lines of Lean 4 across 17 Lake projects and ~1.49M lines of Rust across ~110 crates) for a transparent post-quantum proof stack, a region-linking semantic zkVM (`SemVM`), in-circuit Lean 4 and HOL4 kernel checkers (`.zolean` / `ZkHol`) for proof-carrying contract and verifier evolution, verified lifters and sBPF/EVM/RISC-V compilers, and the `Solana²` validity rollup and privacy/DeFi stack built atop them.
 
 It is a working research and engineering tree. Part of it is an end-to-end mechanized spine where Lean 4 owns the circuits, bytecodes, verifiers and transition theorems and emits or compiles what runs; part of it is host networking, prover acceleration and browser clients; and part of it is earlier-generation exploratory Rust kept in-tree as design material for future rebuilds. This file indexes what lives where and how the layers interlock as of **23 December 2026**.
 

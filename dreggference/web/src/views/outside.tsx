@@ -8,7 +8,7 @@ import { short, sol } from "../format";
 import type { Session } from "../session";
 import { Outcome, doing } from "../ui";
 
-const onPhone = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
+export const onPhone = () => /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
 
 /** A button for each Solana wallet in this browser, or where to get to one. `then` runs once it is connected. */
 export function PickWallet(p: { session: Session; name?: (w: string) => string; then?: () => Promise<void>; quiet?: boolean }) {

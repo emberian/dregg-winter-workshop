@@ -103,6 +103,9 @@ export class Ledger {
   /** The address of the wallet's account in the ledger. */
   async here(): Promise<string> { return (await this.#pinned()).here; }
 
+  /** What anybody's account holds, by the last header: `null` where there is none. It takes no wallet. */
+  async holds(address: string): Promise<string | null> { return (await this.#account(address))?.lamports ?? null; }
+
   // --- What there is ---
 
   /** The node's state, if it is the one that the committee signed last. */

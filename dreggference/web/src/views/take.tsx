@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The two pages that people send each other: a payment that waits for whoever opens it, and a request to be paid from Solana.
-import { Match, Show, Switch, createResource, createSignal } from "solid-js";
+import { Match, Show, Switch, createEffect, createResource, createSignal, on } from "solid-js";
 import { address32 } from "../../wallet-ext/src/wire";
 import { type Chain, checker } from "../chain";
 import { about, said, short, sol, units } from "../format";
 import type { Session } from "../session";
-import { Field, Go, doing } from "../ui";
-import { Seen, askedFor } from "./links";
-import { Connected, DevnetFirst, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
+import { Code2D, Field, Go, doing } from "../ui";
+import { Seen, askedFor, payCode } from "./links";
+import { Connected, DevnetFirst, PickWallet, onPhone, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
 /** Somebody was sent a link. */
 export function Take(p: { chain: Chain; session: Session; seed: string }) {
@@ -38,6 +38,22 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
   </div>;
 }
 
+/** Pay with a wallet app: by its camera from another screen, or by a press on the phone that has it. It is offered where the network answers such requests. */
+function ByPhone(p: { chain: Chain; session: Session; address: string; lamports: bigint }) {
+  const at = () => payCode(p.chain.node().url, p.address, p.lamports);
+  const [answers] = createResource(() => at()?.asks, asks => fetch(asks, { credentials: "omit", signal: AbortSignal.timeout(10_000) }).then(r => r.ok, () => false));
+  // The page hears of the payment as everybody does: the account holds more.
+  const [holds, { refetch }] = createResource(() => answers.latest ? p.address : undefined, a => p.session.holds(address32(a)).then(x => x === null ? undefined : BigInt(x), () => undefined));
+  const [first, setFirst] = createSignal<bigint>();
+  createEffect(() => { const n = holds.latest; if (n !== undefined && first() === undefined) setFirst(n); });
+  createEffect(on(() => p.chain.state()?.batches, () => { if (answers.latest) void refetch(); }, { defer: true }));
+  const came = () => { const n = holds.latest, f = first(); return n !== undefined && f !== undefined && n > f ? n - f : undefined; };
+  return <Show when={answers.latest && at()}>{x => <>
+    <Show when={onPhone()} fallback={<><p class="or">Or scan this with the wallet app on your phone. It has to be set to Devnet.</p><Code2D text={x().code} what="The request as a Solana Pay code" /></>}>
+      <p class="or">Or pay in the wallet app that this phone opens. It has to be set to Devnet.</p><p><a class="button" href={x().code}>Open my wallet app</a></p></Show>
+    <Show when={came()}>{n => <p class="outcome" data-is="done" role="status">{sol(n())} has arrived in their account.</p>}</Show></>}</Show>;
+}
+
 /** Somebody is asked to pay from their Solana wallet into an account here. */
 export function Ask(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p, asked = () => askedFor(p.at), [typed, setTyped] = createSignal(""), [paid, setPaid] = createSignal<{ n: bigint; signature: string }>();
@@ -60,7 +76,7 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
       <Match when={there.latest}>
         <h1>Pay {lamports() ? sol(lamports()!) : "SOL"} to {short(asked()!.address, 4, 4)}</h1>
         <p class="lead">You pay with an ordinary transaction from your Solana wallet, on Devnet. It arrives in their Solana² account.</p>
-        <Show when={session.solana.outside()} fallback={<PickWallet session={session} name={w => "Connect " + w} />}>
+        <Show when={session.solana.outside()} fallback={<><PickWallet session={session} name={w => "Connect " + w} /><Show when={lamports()}>{n => <ByPhone chain={chain} session={session} address={asked()!.address} lamports={n()} />}</Show></>}>
           <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}><Connected session={session} />
             <Show when={!lamports()}><Field name="Amount" unit="SOL" value={typed()} set={setTyped} numeric help={most() !== undefined ? `Up to ${sol(most()!)}` : undefined} /></Show>
             <DevnetFirst session={session} chain={chain} />

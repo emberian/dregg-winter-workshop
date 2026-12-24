@@ -92,7 +92,7 @@ export function About(p: { chain: Chain }) {
     <h2>Limits to know about</h2>
     <ul>
       <Show when={proves()}><li><strong>Nothing is private.</strong> Balances, amounts, and who paid whom are public. The proofs show that a batch is correct. They hide nothing.</li></Show>
-      <li><strong>It will be restarted.</strong> The committee's keys are good for 131,072 batches, about a week if batches run without a break. A restart is a new vault, and balances here do not carry over.</li>
+      <li><strong>It is restarted now and then.</strong> Improvements to the protocol come here as a new vault, and balances do not carry over to it. When that has happened, this site says so.</li>
       <li><strong>Batches settle one at a time.</strong> Right now a new payment settles on Solana in {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)}.</li>
       <Show when={vault()?.wind_slots_left != null}><li><strong>If the operator disappears,</strong> anybody can freeze the vault after about a month without a batch. Accounts can then be withdrawn on Solana from the last settled state, without the operator.</li></Show>
     </ul>

@@ -23,7 +23,11 @@ const Docs = lazy(() => import("./views/docs"));
 
 const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", crossing: "Move SOL", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", gate: "Withdrawals that a model approves", optimize: "Contracts", node: "Node", take: "A payment for you", ask: "A request for SOL" };
 /** A ledger that Solana checks by a proof has accounts under one-time keys, and no pool and no notes. */
-const views = (chain: Chain): readonly string[] => chain.network()?.oneTime === false ? ["cash", "crossing", "ledger", "optimize", "build", "about", "docs"] : ["wallet", "ledger", "optimize", "build", "about", "docs"];
+const views = (chain: Chain): readonly string[] => {
+  const all = chain.network()?.oneTime === false ? ["cash", "crossing", "ledger", "optimize", "build", "about", "docs"] : ["wallet", "ledger", "optimize", "build", "about", "docs"];
+  // Contracts are in the menu where there is one to work with. The page is there under its address either way.
+  return chain.state()?.contracts?.length || chain.state()?.cells?.length ? all : all.filter(v => v !== "optimize");
+};
 const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/"); return { view, at: rest.join("/") }; };
 
 function App() {

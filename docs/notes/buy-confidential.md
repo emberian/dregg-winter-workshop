@@ -1,5 +1,7 @@
 # Buy confidential Bonsai tokens on Solana Devnet or Ethereum Sepolia
 
+**Retired, 2026-12-22.** The markets and the site that this describes are wound down ([record](fi-operations.md)); links to `fi-demo.dregg.pro` answer `410 Gone`.
+
 For a private local purchase with automatic worker recovery, see [buy-local](compute-automatic.md). It accepts local text or exact token IDs and uses fixture funds.
 
 Choose **1–64 paid tokens**. Your computer runs Ternary Bonsai 2B on

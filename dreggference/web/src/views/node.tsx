@@ -34,7 +34,7 @@ export function NodePage(p: { chain: Chain }) {
   return <>
     <h1>The node this page reads</h1>
     <div class="columns">
-      <Panel title="Address" class="wide" note="This page reads the ledger from one node and checks what it says: signatures, data and accounts. A node can still withhold something, such as an account.">
+      <Panel title="Address" class="wide" note="This page reads the network from one node and checks what it says: signatures, data and accounts. A node can still withhold something, such as an account.">
         <Address chain={p.chain} />
         <Facts of={[["Now", up() ? "Answers" : p.chain.link().is === "down" ? (p.chain.link() as { why: string }).why : "Connecting", up() ? "good" : "bad"],
           ...(s() ? [["Role", s()!.role], ["Certified up to", s()!.certified_seq === null ? "no batch yet" : "batch " + s()!.certified_seq], ["Solana slot", s()!.l1_slot.toLocaleString("en-US")],

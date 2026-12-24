@@ -14,8 +14,14 @@ import { encode, hex, unhex } from "../wallet-ext/src/wire";
 import { type Chain, checker } from "./chain";
 import { plainly, said } from "./format";
 import { solanaWallets } from "./solana";
-import { bad } from "./ui";
+import { bad, good } from "./ui";
 import walletModule from "./wasm/wallet.wasm?url";
+
+/** Whether an account's address is given out only once Solana has settled a batch that has the account. Until then, SOL sent to the address is out of reach if the
+ *  vault is frozen for good first (`docs/notes/solana-squared-closed-world.md`). `false` gives it out at once. */
+const ADDRESS_AFTER_SETTLEMENT = true;
+/** The vault for which a Solana wallet's signature made the keys in this browser. For another vault it makes other keys. */
+const SIGNED_FOR = "solana2/signed-for";
 
 export type Me = { address: string; publicKey: string };
 
@@ -73,6 +79,8 @@ export function createSession(chain: Chain) {
   /** Since when each exit could be paid out. */
   const waits = new Map<string, number>();
   let wallet: SolanaSquaredWallet | undefined, ledger: Ledger | undefined, touched = Date.now(), reading: Promise<void> | undefined, seen = "";
+  /** The first batch in which this page saw the account. */
+  const [since, setSince] = createSignal<number>();
   for (const e of ["pointerdown", "keydown"]) addEventListener(e, () => { touched = Date.now(); }, { passive: true });
 
   function mine(): Ledger {
@@ -88,7 +96,7 @@ export function createSession(chain: Chain) {
     }
     return wallet;
   }
-  function left() { ledger = undefined; setMe(undefined); setView(undefined); setShowing(false); setTrouble(undefined); }
+  function left() { ledger = undefined; setMe(undefined); setView(undefined); setSince(undefined); setShowing(false); setTrouble(undefined); }
 
   /** Use the wallet that there is: the extension, which asks the user, or this browser's. Whether there was one. */
   async function connect(silent = false): Promise<boolean> {
@@ -106,6 +114,9 @@ export function createSession(chain: Chain) {
   }
   /** On a visit: whoever has been here is let in without a question. */
   async function resume(): Promise<void> {
+    // The Solana wallet signs again for a new network. Going on with the old keys would open an account here that it finds in no other browser.
+    const made = localStorage.getItem(SIGNED_FOR);
+    if (made !== null && made !== chain.network()?.vault) { setOpening(false); return; }
     try { if (!me()) await connect(true); } catch (e) { setTrouble(said(e)); } finally { setOpening(false); }
   }
   /** Open a wallet in this page: a new one, that of a recovery code, or the one that goes with the connected Solana wallet. */
@@ -115,6 +126,7 @@ export function createSession(chain: Chain) {
     if (from === "solana") await keeper.keep(await solana.seed(chain.network()!.vault));
     else if (from === "new") { if (!await keeper.exists() || trouble()) await keeper.keep(); }
     else await keeper.restore(from.code);
+    if (from === "solana") localStorage.setItem(SIGNED_FOR, chain.network()!.vault); else localStorage.removeItem(SIGNED_FOR);
     await connect();
   }
 
@@ -127,6 +139,8 @@ export function createSession(chain: Chain) {
       // One look that fails takes nothing from the page: it shows what it had, and says that it is not of now.
       try {
         const now = await ledger.overview(), had = view(), kept = <K extends "account" | "solana">(k: K) => bad(now[k]) !== undefined && had && bad(had[k]) === undefined ? had[k] : now[k];
+        const there = good(now.account);
+        if (there && since() === undefined) setSince(Number(there.seq));
         setView({ ...now, account: kept("account"), solana: kept("solana") }); setTrouble(had && bad(now.account));
         // Solana was slow to answer: ask it again soon, and not only when a batch comes.
         if (bad(now.solana)) setTimeout(() => void refresh(), 5_000);
@@ -177,6 +191,13 @@ export function createSession(chain: Chain) {
     return reader(await checker(), network).payment(seed);
   }
 
+  /** What anybody's account holds. It takes no wallet. */
+  async function holds(address: string): Promise<string | null> {
+    const network = chain.network();
+    if (!network) throw new Error("There is no network yet.");
+    return reader(await checker(), network).holds(address);
+  }
+
   /** Pay SOL on Solana into an account here, by the connected Solana wallet. It takes no account. */
   async function payIn(address: string, lamports: bigint): Promise<string> {
     const network = chain.network(), by = solana.outside();
@@ -188,10 +209,13 @@ export function createSession(chain: Chain) {
     asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, ledger: mine,
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
     overdue: (id: string) => { view(); return Date.now() - (waits.get(id) ?? Infinity) > 10_000; },
+    /** Whether the account's address may be given out, and about how many seconds are left if not. */
+    addressReady: (): { done: boolean; seconds: number } => !ADDRESS_AFTER_SETTLEMENT ? { done: true, seconds: 0 } : since() === undefined ? { done: false, seconds: 0 } : chain.settles(since()!),
     /** The address of the wallet's account here, in hex. */
     accountKey: () => mine().here(),
     /** Whether the wallet is the extension, which has a window of its own. */
     hasExtension: () => extension() !== undefined && !keeper,
+    holds,
     backup: () => { if (!keeper) throw new Error("The extension keeps the recovery code."); return keeper.backup(); },
     async show() { setShowing(true); try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); await refresh(); } catch (e) { setShowing(false); throw e; } },
     async disconnect() { if (keeper) await keeper.remove(); else await wallet?.features["standard:disconnect"].disconnect(); left(); },

@@ -79,7 +79,7 @@ function Batch(p: { chain: Chain; seq: number }) {
     <Show when={!got.error} fallback={<p class="banner" role="alert">{said(got.error)}</p>}><Show when={got()} fallback={<p class="empty">Reading and checking it…</p>}>{b => <>
       <p class="lead">{settled() ? "Settled on Solana." : <>Not settled on Solana yet: {about(p.chain.settles(p.seq).seconds)} left.</>} {b().signers} committee members signed it. This browser checked all {size(b().raw.data_hex.length / 2)} of its data in {ms(b().ms)}.</p>
       <div class="columns">
-        <Panel title="What happened" class="wide"><For each={b().steps.filter(s => s.items.length)} fallback={<p class="empty">No payments. The batch only moved the ledger's clock.</p>}>{s => <div class="step">
+        <Panel title="What happened" class="wide"><For each={b().steps.filter(s => s.items.length)} fallback={<p class="empty">No payments. The batch only moved the network's clock.</p>}>{s => <div class="step">
           <Show when={s.digest}>{d => <p class="step-of">Transaction <Copy text={d()} what="the transaction's digest" head={10} tail={6} /></p>}</Show><ul class="items"><For each={s.items}>{i => <Line of={i} pool={pool()} />}</For></ul></div>}</For></Panel>
         <Panel title="Header"><Facts of={[["State before", <Key of={b().header.prevState} />], ["State after", <Key of={b().header.postState} />], ["Data commitment", <Copy text={b().header.zoda} what="the 144-byte commitment" head={8} tail={6} />],
           ["Deposits taken so far", count(b().header.inbox)], ["Pays out on Solana", sol(b().header.exitsTotal)], ["Withdrawals root", <Key of={b().header.exitsRoot} />], ["Epoch", b().header.epoch.toString()]] as Fact[]} /></Panel>
