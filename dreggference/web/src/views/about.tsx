@@ -111,7 +111,7 @@ export function About(p: { chain: Chain }) {
         <div><b>Solana²</b>, which can hold the state root of
           <div><b>a child network</b>, and so on</div></div></div></div>
     <h3>A child network settles in one payment</h3>
-    <p>A child network runs its own batches and settles each by one proof inside a batch of its parent. It can never withdraw more SOL than its account holds, whatever it proves. Solana sees none of it, and pays nothing extra for it. So far this works only in a vault that settles by signatures: there Solana takes the signers' word for the child's proof too. A vault that settles by proof does not take child networks yet.</p>
+    <p>A child network runs its own batches and settles each by one proof inside a batch of its parent. It can never withdraw more SOL than its account holds, whatever it proves. Where a vault settles by signatures, Solana sees none of this and takes the signers' word for the child's proof too. Where it settles by proof, Solana checks the child's proof beside the batch's own, for the price of another batch. {proves() && !chain.runs().layers ? "This network is older than that part and takes no child networks." : ""}</p>
     <Standing chain={chain} need="layers" hash="#/layers" there="Send an account into a child network" />
     <h3>Many batches share one proof</h3>
     <p>Consecutive batches can be proved as one. The largest proof we have settled this way in tests carries 1,032 actions in 380 KB and costs Solana about 75 million compute units, only a little more than one small batch here.</p>
