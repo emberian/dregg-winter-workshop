@@ -89,11 +89,16 @@ fn setup() -> Setup {
     Setup { world, chain, node, devices, keyset, alice, bob }
 }
 
+/// The devices' signatures of a leg's statement, as a wallet of `keyset` shows them.
+fn signed(st: &LegStatement, keyset: &Keyset, signers: &[(u8, &Device)]) -> Proof {
+    let approval = signers.iter().map(|(at, d)| (*at, d.sign(&st.digest()))).collect();
+    Proof::PqSigned { desc: VkDesc::PqWallet(keyset.clone()), approval }
+}
+
 /// A leg of the wallet with the devices' signatures in it.
 fn signed_leg(p: &Proposer<'_>, m: &[u8], keyset: &Keyset, signers: &[(u8, &Device)], after: Digest, deltas: Vec<Delta>) -> Leg<Proof> {
     let st = p.leg_statement(m, solana_key(&wallet(keyset)), after, deltas.clone()).unwrap();
-    let approval = signers.iter().map(|(at, d)| (*at, d.sign(&st.digest()))).collect();
-    Leg { key: solana_key(&wallet(keyset)), commitment: after, deltas, proof: Proof::PqSigned { desc: VkDesc::PqWallet(keyset.clone()), approval } }
+    Leg { key: solana_key(&wallet(keyset)), commitment: after, deltas, proof: signed(&st, keyset, signers) }
 }
 
 /// A leg of the wallet without them, and the signatures its aggregate is proved from.
@@ -167,7 +172,7 @@ fn a_wallet_of_devices_signs_its_legs_or_a_batch_proves_them() {
         let m = message(p.chain(), 2, &addr(&alice), &[transfer(addr(&alice), true, at, 1_000)]);
         let st = p.leg_statement(&m, solana_key(&at), [2; 50], lamports(1_000)).unwrap();
         let be = Verifier::new(&w, &w.chains[&chain]);
-        let accepts = |keyset: &Keyset, signers: &[(u8, &Device)]| be.leg(&vk, &st, &signed_leg(&p, &m, keyset, signers, [2; 50], lamports(1_000)).proof);
+        let accepts = |keyset: &Keyset, signers: &[(u8, &Device)]| be.leg(&vk, &st, &signed(&st, keyset, signers));
         assert!(accepts(&keyset, &[(0, &dev[0]), (2, &dev[2])]));
         assert!(accepts(&keyset, &[(2, &dev[2]), (1, &dev[1]), (0, &dev[0])]));
         assert!(!accepts(&keyset, &[(0, &dev[0]), (0, &dev[0])]));

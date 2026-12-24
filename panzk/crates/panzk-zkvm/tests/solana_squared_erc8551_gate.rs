@@ -174,15 +174,15 @@ fn a_drain_is_held_and_not_called_clean() {
     let held = proved(&p, &m, at, Move::Settle, &cell, &after, 0).expect("the verdict has a proof");
     let lie = GateProof { paid: cell.amount, ..held.clone() };
     assert_eq!(refused(send(&mut p, pay.clone(), vec![leg(at, &clean, cell.amount, lie)])), Refused::Leg);
-    // Nor does an ordinary withdrawal's clean proof, of another gate.
+    // Nor does an ordinary withdrawal's clean proof: this account's in this transaction, had it held that withdrawal.
     let other = ordinary();
-    let (w2, mut n2) = setup(&other);
-    let at2 = gate_of(&other);
-    let p2 = n2.propose(&w2, vec![]);
     let (after2, paid2) = gate::moved(&other, Move::Settle, 0);
-    let m2 = transfer(&p2, 1, at2, RECIPIENT, paid2);
-    let clean2 = proved(&p2, &m2, at2, Move::Settle, &other, &after2, paid2).expect("clean there");
-    assert_eq!(refused(send(&mut p, m2, vec![leg(at2, &after2, paid2, clean2)])), Refused::Leg);
+    let m2 = transfer(&p, 3, at, RECIPIENT, paid2);
+    let st = p.leg_statement(&m2, solana_key(&at), after2.commitment(), gate::deltas_of(paid2)).unwrap();
+    let there = LegStatement { before: other.commitment(), ..st };
+    let clean2 = gate::prove(&there, Move::Settle, &other, &m2, E80, [7; 32]).expect("clean there");
+    gate::verify(&there, &clean2, E80).expect("clean there");
+    assert_eq!(refused(send(&mut p, m2, vec![leg(at, &after2, paid2, clean2)])), Refused::Leg);
 
     // The control: held, and paid once the review is over.
     send(&mut p, m, vec![leg(at, &after, 0, held)]).unwrap();
