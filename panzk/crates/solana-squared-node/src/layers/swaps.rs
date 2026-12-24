@@ -24,7 +24,7 @@ use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::step::claims::{ClaimBundle, discharge, vk_of};
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::{Auth, Batch, Ledger, Moves, Root, StepLeg, Transaction, asset_of, mint_entry, tx_of, wide};
-use panzk_zkvm::solana_squared::{Account, Digest, VkAccount, net, solana_key};
+use panzk_zkvm::solana_squared::{Account, Digest, NATIVE, VkAccount, net, solana_key};
 use serde_json::{Value, json};
 
 use super::{Desk, MOST, fresh_name, hex32, lock};
@@ -87,7 +87,8 @@ impl Net {
         let holder = |who: usize, port| Account::Vk(VkAccount { vk: wide(&vk_of(&VkDesc::Signer(addr(&people[who])))), floor: None, commitment: wide(&PLAIN), port, nonce: 0 });
         // Alice has the tickets, all in the first network, and Bo the coins, all in the second.
         let supply = [5u64, 10_000][i];
-        let has = |who: usize| if who == i { vec![(asset(i), i128::from(supply))] } else { vec![] };
+        // The step ledger has an account's lamports before its asset.
+        let has = |who: usize| if who == i { vec![(NATIVE, 0), (asset(i), i128::from(supply))] } else { vec![] };
         let of = mint([101, 102][i]);
         let accounts = vec![(at(0), holder(0, has(0))), (at(1), holder(1, has(1))), (of, Account::Mint { lamports: 0, asset: asset(i), supply, data: wide(&PLAIN) })];
         let ledger = Ledger::genesis(accounts, &[mint_entry(&of)]).map_err(why)?;
