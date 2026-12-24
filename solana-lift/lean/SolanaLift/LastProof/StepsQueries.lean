@@ -298,7 +298,7 @@ theorem adr_shl (a k : Nat) (hk : k < 64) (h : a * 2 ^ k < 2 ^ 64) : adr a <<< U
     adr_toNat h, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (a := k) (by omega), Nat.mod_eq_of_lt (a := k) (by omega), Nat.shiftLeft_eq,
     Nat.mod_eq_of_lt h]
 
-theorem shaN_succ' : ∀ (n : Nat) (d : List UInt8), shaN (n + 1) d = sha (shaN n d)
+private theorem shaN_succ' : ∀ (n : Nat) (d : List UInt8), shaN (n + 1) d = sha (shaN n d)
   | 0, _ => rfl
   | n + 1, d => by
     show shaN (n + 1) (sha d) = sha (shaN n (sha d))

@@ -140,7 +140,7 @@ theorem get32_hi (b : Bytes) (a : UInt64) : get32 b (a + 4) = get64 b a >>> 32 :
   omega
 
 /-- A number as an element: itself, then five zero words. -/
-theorem natToRing_words : ∀ n : Nat, (natToRing n : Ext) = ofWords (fun i => if i = 0 then n else 0)
+private theorem natToRing_words : ∀ n : Nat, (natToRing n : Ext) = ofWords (fun i => if i = 0 then n else 0)
   | 0 => by
     show (CommRingOps.zero : Ext) = _
     rw [← ofWords_zero]
