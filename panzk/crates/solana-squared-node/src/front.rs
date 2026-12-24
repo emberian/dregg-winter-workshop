@@ -79,7 +79,7 @@ impl Default for Limits {
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
 const KINDS: [&str; 7] = ["create_account", "transfer_or_exit", "fission_order", "message", "bounty_fund", "agent_create", "agent_move"];
-/// The largest action: a transfer with two one-time signatures in hex is 67 KB and a spend of notes 210 KB. An admission to a gated pool has four proofs beside its spend; nobody has measured it.
+/// The largest action: a transfer with two one-time signatures in hex is 67 KB and a spend of notes 210 KB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.
 const MOST: usize = 2 << 20;
 /// The largest improvement of a contract: a certificate of 1.2 MB in hex. The sequencer checks one in some seconds.
 const MOST_IMPROVEMENT: usize = 4 << 20;

@@ -13,7 +13,12 @@
 //! every lamport that a settled batch pays ([`Faucet::pays_out`]). An exit costs its owner as much in the ledger as this costs here. If the process stops, anybody can
 //! still ask, the wallet among them.
 //!
-//! What it paid is in a file, a line each, that is read at the start: so a restart pays nobody twice.
+//! **Claims.** `POST /credentials/claim` pays whoever has a credential ([`crate::credentials`]), once a day each, whatever account it names and wherever it asks from. The
+//! sequencer passes the claim on, and this process asks the node back whether it is good, as it asks it for accounts: so nobody is paid for having come here past the
+//! sequencer. All of it goes to the account in the ledger, since that is the address the credential's proof names.
+//!
+//! What it paid is in a file, a line each, that is read at the start: so a restart pays nobody twice. A line has the account that was paid, or the tag of the
+//! credential on that day.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -25,10 +30,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode};
+use panzk_zkvm::solana_squared::credentials::Refused;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::{NetworkManifest, decode_hex_exact};
+use crate::credentials::{CLAIM_BYTES, ClaimRequest};
 use crate::l1::{L1Adapter as _, SolanaRpcL1Client, Unlanded};
 use crate::net::{Reply, refuse, reply};
 
@@ -166,25 +173,48 @@ impl Faucet {
 
     /// Pay the account `who` of the ledger, and `to` on L1.
     fn pay(&self, who: [u8; 32], to: [u8; 32]) -> Result<Value, String> {
+        self.once(who, "the faucet has paid this account", who, to, self.o.above)
+    }
+
+    /// Pay the account that a credential's claim names, once a day. The node checks the claim and says the credential's tag of the day.
+    fn claim(&self, body: &[u8]) -> Result<Value, String> {
+        let r: ClaimRequest = serde_json::from_slice(body).map_err(|e| format!("the request: {e}"))?;
+        let to = decode_hex_exact::<32>("to", &r.to)?;
+        let asked = ureq::post(&format!("{}/credentials/check", self.node)).timeout(Duration::from_secs(60)).set("content-type", "application/json").send_bytes(body);
+        let said: Value = match asked {
+            Ok(a) | Err(ureq::Error::Status(_, a)) => a.into_json().map_err(|e| format!("the node: {e}"))?,
+            Err(e) => return Err(format!("the node: {e}")),
+        };
+        if let Some(e) = said["error"].as_str() {
+            return Err(e.into());
+        }
+        let tag = decode_hex_exact::<32>("the node's answer", said["ok"]["tag"].as_str().unwrap_or(""))?;
+        // What L1 cannot bring into the ledger comes back here: nobody may have a key for that address there.
+        let paid = self.once(tag, &Refused::AlreadyActed.to_string(), to, self.me, 0)?;
+        Ok(json!({ "tag": hex::encode(tag), "paid": paid }))
+    }
+
+    /// Pay the account `who`, and `above` lamports to `to` on L1, unless something was paid under `mark` before: then the answer is `twice`.
+    fn once(&self, mark: [u8; 32], twice: &str, who: [u8; 32], to: [u8; 32], above: u64) -> Result<Value, String> {
         let _one = self.pays.lock().unwrap_or_else(|e| e.into_inner());
-        if self.paid().to.contains_key(&who) {
-            return Err("the faucet has paid this account".into());
+        if self.paid().to.contains_key(&mark) {
+            return Err(twice.into());
         }
         if !self.has_account(&who)? {
             return Err("open the account first: there is none at this address".into());
         }
-        if self.l1.balance(&self.me)? < self.o.here + self.o.above + FLOOR {
+        if self.l1.balance(&self.me)? < self.o.here + above + FLOOR {
             return Err("the faucet is empty".into());
         }
-        self.paid().begin(who, self.o.daily, now())?;
-        let signature = self.l1.give(&who, &to, self.o.here, self.o.above).map_err(|e| match e {
+        self.paid().begin(mark, self.o.daily, now())?;
+        let signature = self.l1.give(&who, &to, self.o.here, above).map_err(|e| match e {
             Unlanded::Refused(e) => {
-                self.paid().undo(who);
+                self.paid().undo(mark);
                 format!("Solana did not take the payment: {e}")
             }
             Unlanded::Unanswered(e) => format!("Solana has not said that it took the payment, and it still may: {e}"),
         })?;
-        Ok(json!({ "signature": signature, "lamports": self.o.here.to_string(), "above": self.o.above.to_string() }))
+        Ok(json!({ "signature": signature, "lamports": self.o.here.to_string(), "above": above.to_string() }))
     }
 
     /// Have L1 pay what each batch pays, as soon as that has settled, for as long as the process runs.
@@ -266,6 +296,13 @@ impl Faucet {
                     },
                     Err(why) => refuse(StatusCode::BAD_REQUEST, why),
                 }
+            }
+            (Method::POST, "/credentials/claim") => {
+                let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), CLAIM_BYTES).collect()).await else {
+                    return refuse(StatusCode::BAD_REQUEST, "a body that is no claim");
+                };
+                let body = body.to_bytes();
+                done(tokio::task::spawn_blocking(move || self.claim(&body)).await.unwrap_or_else(|e| Err(e.to_string())))
             }
             _ => refuse(StatusCode::NOT_FOUND, "no such thing here"),
         }
