@@ -158,7 +158,7 @@ if [ $BUILD = 1 ]; then
       [ "${K[$i]}" = lean ] && [ "${D[$i]}" = "$p" ] || continue
       dup=0; for e in "${exes[@]}"; do [ "$e" = "${T[$i]}" ] && dup=1; done; [ $dup = 1 ] || exes+=("${T[$i]}")
     done
-    echo "emit-all: lake build ${exes[*]} in $p"
+    echo "emit-all: lake build ${exes[*]} in $p"; began=$SECONDS
     blog="$LOGS/build-$(tr '/' '_' <<<"$p").log"
     if ! (cd "$REPO/$p" && lake build -q --log-level=error "${exes[@]}") > "$blog" 2>&1; then
       # Lake built what it could. An executable it could not build is not up to date (a failed
@@ -172,6 +172,7 @@ if [ $BUILD = 1 ]; then
         fi
       done
     fi
+    echo "emit-all: built in $((SECONDS - began)) s"
   done
 fi
 
@@ -254,7 +255,7 @@ for i in "${!N[@]}"; do
   if [ "${K[$i]}" = lean ] && ! after_cmd "$i"; then FIRST+=("$i"); fi
 done
 
-declare -A STATE=() PIDOF=()
+declare -A STATE=() PIDOF=() BEGAN=()
 for i in "${!N[@]}"; do STATE[$i]=wait; done
 failed=()
 while :; do
@@ -263,7 +264,7 @@ while :; do
     case ${STATE[$i]} in
       run)
         if ! kill -0 "${PIDOF[$i]}" 2>/dev/null; then
-          if wait "${PIDOF[$i]}"; then STATE[$i]=ok; echo "emit-all: ok   ${N[$i]}"; settle_outputs "$i"
+          if wait "${PIDOF[$i]}"; then STATE[$i]=ok; echo "emit-all: ok   ${N[$i]} ($((SECONDS - BEGAN[$i])) s)"; settle_outputs "$i"
           else STATE[$i]=fail; failed+=("${N[$i]}"); echo "emit-all: FAIL ${N[$i]} (log $LOGS/$(tr '/' '_' <<<"${N[$i]}").log)" >&2; fi
         else running=$((running + 1)); fi ;;
       wait) pending=$((pending + 1)) ;;
@@ -293,7 +294,7 @@ while :; do
     fi
     if [ $blocked = 1 ]; then STATE[$i]=skip; failed+=("${N[$i]} (after a failed job)"); echo "emit-all: SKIP ${N[$i]}" >&2; continue; fi
     [ $ready = 1 ] || continue
-    run_job "$i" & PIDOF[$i]=$!; STATE[$i]=run; running=$((running + 1))
+    BEGAN[$i]=$SECONDS; run_job "$i" & PIDOF[$i]=$!; STATE[$i]=run; running=$((running + 1))
   done
   sleep 1
 done
