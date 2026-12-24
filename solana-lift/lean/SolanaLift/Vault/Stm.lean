@@ -44,11 +44,32 @@ def E.need : E → Nat
   | .ld _ a _ => a.need
   | .bin _ a b => max a.need (b.need + 1)
 
+/-- The low half of a word as an immediate, and whether the machine, which extends its sign, reads the word from it. -/
+def half (v : UInt64) : Int32 := v.toUInt32.toInt32
+def isShort (v : UInt64) : Bool := sext32To64 (half v) == v
+
+/-- A constant into a register: one slot where it is short, two where it is not. -/
+def litCode (r : Reg) (v : UInt64) : Insn := if isShort v then movi r (half v) else const r v
+
+/-- A short constant, as an immediate. -/
+def E.imm? : E → Option Int32
+  | .lit v => if isShort v then some (half v) else none
+  | _ => none
+
+/-- The operation with a short constant for its second word. The machine's own subtraction of an immediate is the other way round. -/
+def Bop.imm? (op : Bop) (b : E) : Option (AluOp × Int32) :=
+  match op, b with
+  | .sub, .lit v => (E.lit (0 - v)).imm?.map (.add, ·)
+  | .sub, _ => none
+  | op, b => b.imm?.map (op.alu, ·)
+
 /-- `e` into register `k`; those above `k` are free. -/
 def E.code (k : Nat) : E → List Insn
-  | .lit v => [const (.ofNat k) v]
+  | .lit v => [litCode (.ofNat k) v]
   | .ld w a o => a.code k ++ [.ldx w (.ofNat k) (.ofNat k) (.ofNat o)]
-  | .bin op a b => a.code k ++ b.code (k + 1) ++ [.alu64Reg op.alu (.ofNat k) (.ofNat (k + 1))]
+  | .bin op a b => a.code k ++ match op.imm? b with
+    | some (o, i) => [.alu64Imm o (.ofNat k) i]
+    | none => b.code (k + 1) ++ [.alu64Reg op.alu (.ofNat k) (.ofNat (k + 1))]
 
 /-- A comparison of two words. -/
 structure Test where
@@ -84,15 +105,19 @@ def Stm.all : List Stm → Stm
   | [s] => s
   | s :: ss => .seq s (.all ss)
 
-def Test.code (t : Test) : List Insn := t.a.code 1 ++ t.b.code 2
-def Test.cond (t : Test) : Cond := ⟨t.op, r1, .reg r2⟩
+def Test.code (t : Test) : List Insn := t.a.code 1 ++ match t.b.imm? with
+  | some _ => []
+  | none => t.b.code 2
+def Test.cond (t : Test) : Cond := ⟨t.op, r1, match t.b.imm? with
+  | some i => .imm i
+  | none => .reg r2⟩
 
 /-- The arguments, each into its register. -/
 def argsCode (k : Nat) : List E → List Insn
   | [] => []
   | e :: es => e.code k ++ argsCode (k + 1) es
 
-def refuseCode (n : Nat) : Code := .ops [const r1 (refuseAt + .ofNat n), ld64 r1 r1 0, const r2 0, .alu64Reg .div r1 r2]
+def refuseCode (n : Nat) : Code := .ops [const r1 (refuseAt + .ofNat n), ld64 r1 r1 0, movi r2 0, .alu64Reg .div r1 r2]
 
 def Stm.code : Stm → Code
   | .skip => .ops []

@@ -368,12 +368,58 @@ theorem rg_ne {a b : Nat} (ha : a < 11) (hb : b < 11) (n : a ≠ b) : rg a ≠ r
 
 theorem Bop.eval (op : Bop) (a b : UInt64) : evalAlu64 .v3 op.alu false a b = some (op.val a b) := by cases op <;> rfl
 
+theorem short_eq {v : UInt64} (h : isShort v = true) : sext32To64 (half v) = v := eq_of_beq h
+
+theorem litCode_raw (r : Reg) (v : UInt64) (s : Regs × GuestMem) : rawStep (litCode r v) s = some (s.1.set r v, s.2) := by
+  unfold litCode
+  split
+  · rename_i h
+    show some (s.1.set r (sext32To64 (half v)), s.2) = _
+    rw [short_eq h]
+  · rfl
+
+theorem E.imm?_val {e : E} {i : Int32} (h : e.imm? = some i) (g : GuestMem) : e.val g = some (sext32To64 i) := by
+  cases e with
+  | lit v =>
+    simp only [E.imm?] at h
+    split at h
+    · rename_i s; cases h; rw [short_eq s]; rfl
+    · cases h
+  | _ => cases h
+
+/-- An operation with an immediate is the operation, on what the immediate says. -/
+theorem Bop.imm?_val {op : Bop} {b : E} {o : AluOp} {i : Int32} (h : op.imm? b = some (o, i)) (g : GuestMem) :
+    ∃ y, b.val g = some y ∧ ∀ x, evalAlu64 .v3 o true x (sext32To64 i) = some (op.val x y) := by
+  cases op with
+  | sub =>
+    cases b with
+    | lit v =>
+      simp only [Bop.imm?, Option.map_eq_some_iff, Prod.mk.injEq] at h
+      obtain ⟨j, hj, rfl, rfl⟩ := h
+      have e := Option.some.inj (E.imm?_val hj g)
+      refine ⟨v, rfl, fun x => ?_⟩
+      show some (x + sext32To64 j) = some (x - v)
+      rw [← e]; congr 1; grind
+    | _ => cases h
+  | _ =>
+    simp only [Bop.imm?, Option.map_eq_some_iff, Prod.mk.injEq] at h
+    obtain ⟨j, hj, rfl, rfl⟩ := h
+    exact ⟨_, E.imm?_val hj g, fun x => rfl⟩
+
+theorem Bop.imm?_op {op : Bop} {b : E} {o : AluOp} {i : Int32} (h : op.imm? b = some (o, i)) : (o != .div && o != .mod) = true := by
+  cases op with
+  | sub =>
+    cases b with
+    | lit v => simp only [Bop.imm?, Option.map_eq_some_iff, Prod.mk.injEq] at h; obtain ⟨_, _, rfl, _⟩ := h; rfl
+    | _ => cases h
+  | _ => simp only [Bop.imm?, Option.map_eq_some_iff, Prod.mk.injEq] at h; obtain ⟨_, _, rfl, _⟩ := h; rfl
+
 /-- The value of an expression comes to its register, and the registers below it stay. -/
 theorem E.raw (g : GuestMem) : ∀ (e : E) (k : Nat) (R : Regs), k + e.need < 10 →
     match e.val g with
     | some v => ∃ R', rawRun (e.code k) (R, g) = some (R', g) ∧ R' (rg k) = v ∧ ∀ q, q < k → R' (rg q) = R (rg q)
     | none => rawRun (e.code k) (R, g) = none
-  | .lit v, k, R, hk => ⟨_, rfl, Regs.set_self _ _ _, fun q hq => Regs.set_ne _ _ (rg_ne (by omega) (by omega) (by omega))⟩
+  | .lit v, k, R, hk => ⟨_, by simp only [E.code, rawRun, litCode_raw, Option.bind_some]; rfl, Regs.set_self _ _ _, fun q hq => Regs.set_ne _ _ (rg_ne (by omega) (by omega) (by omega))⟩
   | .ld w a o, k, R, hk => by
     have ih := E.raw g a k R hk
     simp only [E.val, E.code, raw_append]
@@ -400,6 +446,15 @@ theorem E.raw (g : GuestMem) : ∀ (e : E) (k : Nat) (R : Regs), k + e.need < 10
       obtain ⟨R', e1, e2, e3⟩ := ih
       have ih2 := E.raw g b (k + 1) R' hk'.2
       simp only [Option.bind_some, e1]
+      cases hi : op.imm? b with
+      | some oi =>
+        obtain ⟨o, i⟩ := oi
+        obtain ⟨y, hy, ho⟩ := Bop.imm?_val hi g
+        simp only [hy, Option.map_some, rawRun, rawStep]
+        rw [show R' (UInt8.ofNat k) = x from e2, ho]
+        exact ⟨_, by simp; rfl, Regs.set_self _ _ _, fun q hq => (Regs.set_ne _ _ (rg_ne (by omega) (by omega) (by omega))).trans (e3 q hq)⟩
+      | none =>
+      simp only [raw_append]
       cases eb : b.val g with
       | none => rw [eb] at ih2; simp only [Option.map_none]; rw [ih2]; rfl
       | some y =>
@@ -440,8 +495,13 @@ theorem E.closed (e : E) : ∀ (k : Nat) (d : List Reg) (is : List Insn), k + e.
   induction e with
   | lit v =>
     intro k d is hk c
-    show (decide (rg k < 11) && Vault.closed (rg k :: d) is) = true
-    rw [lt (by omega), c]; rfl
+    show Vault.closed d (litCode (rg k) v :: is) = true
+    unfold litCode
+    split
+    · show (decide (rg k < 11) && true && true && true && Vault.closed (rg k :: d) is) = true
+      rw [lt (by omega), c]; rfl
+    · show (decide (rg k < 11) && Vault.closed (rg k :: d) is) = true
+      rw [lt (by omega), c]; rfl
   | ld w a o ih =>
     intro k d is hk c
     simp only [E.code, List.append_assoc]
@@ -455,6 +515,20 @@ theorem E.closed (e : E) : ∀ (k : Nat) (d : List Reg) (is : List Insn), k + e.
     intro k d is hk c
     simp only [E.need] at hk
     simp only [E.code, List.append_assoc]
+    cases hi : op.imm? b with
+    | some oi =>
+      obtain ⟨o, i⟩ := oi
+      refine iha k d _ (by omega) ?_
+      have cc : Vault.closed (rg k :: rg k :: d) is = true := closed_mono is (fun r m => by
+        rcases List.mem_cons.1 m with e | m
+        · exact e ▸ List.mem_cons_self
+        · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ m)) c
+      have ho := Bop.imm?_op hi
+      rw [Bool.and_eq_true] at ho
+      show (decide (rg k < 11) && o != .div && o != .mod && (o == .mov || known (rg k :: d) (rg k)) && Vault.closed (rg k :: rg k :: d) is) = true
+      rw [lt (by omega), ho.1, ho.2, known_head (by omega), cc, Bool.or_true]; rfl
+    | none =>
+    simp only [List.append_assoc]
     refine iha k d _ (by omega) (ihb (k + 1) _ _ (by omega) ?_)
     have h1 : known (rg (k + 1) :: rg k :: d) (rg k) = true := known_mono (fun r m => List.mem_cons_of_mem _ m) (known_head (by omega) d)
     have cc : Vault.closed (rg k :: rg (k + 1) :: rg k :: d) is = true := closed_mono is (fun r m => by
@@ -588,13 +662,13 @@ theorem jump_goes (P : Loaded prog fs) (c : Cond) (o : Int16) {vm : VmState} (sz
     simp only [stepInsn, k, ite_false]
     exact ⟨_, rfl, ⟨sz, rfl, rfl⟩, rfl⟩
 
-theorem refuse_dies (P : Loaded prog fs) (r : Nat) {vm : VmState} (sz : vm.regs.size = 11) (A : At prog vm.pc (flat [const r1 (refuseAt + .ofNat r), ld64 r1 r1 0, const r2 0, .alu64Reg .div r1 r2]))
+theorem refuse_dies (P : Loaded prog fs) (r : Nat) {vm : VmState} (sz : vm.regs.size = 11) (A : At prog vm.pc (flat [const r1 (refuseAt + .ofNat r), ld64 r1 r1 0, movi r2 0, .alu64Reg .div r1 r2]))
     (n : Nat) : Dies prog h n vm := by
   -- The last of the four is no step of `rawRun`'s kind for `closed`; the first three are, and then the machine divides by zero.
-  have A' : At prog vm.pc (flat [const r1 (refuseAt + .ofNat r), ld64 r1 r1 0, const r2 0] ++ slots (.alu64Reg .div r1 r2)) := A
-  have k := raw_goes (h := h) P [const r1 (refuseAt + .ofNat r), ld64 r1 r1 0, const r2 0] [] rfl sz A'.left (regsOf vm) (fun _ _ => rfl)
+  have A' : At prog vm.pc (flat [const r1 (refuseAt + .ofNat r), ld64 r1 r1 0, movi r2 0] ++ slots (.alu64Reg .div r1 r2)) := A
+  have k := raw_goes (h := h) P [const r1 (refuseAt + .ofNat r), ld64 r1 r1 0, movi r2 0] [] rfl sz A'.left (regsOf vm) (fun _ _ => rfl)
   revert k
-  generalize e : rawRun [const r1 (refuseAt + .ofNat r), ld64 r1 r1 0, const r2 0] (regsOf vm, vm.mem) = x
+  generalize e : rawRun [const r1 (refuseAt + .ofNat r), ld64 r1 r1 0, movi r2 0] (regsOf vm, vm.mem) = x
   cases x with
   | none => exact fun k => k n
   | some x =>
@@ -604,7 +678,7 @@ theorem refuse_dies (P : Loaded prog fs) (r : Nat) {vm : VmState} (sz : vm.regs.
     have hi : prog.insns[w.pc]? = some (some (.alu64Reg .div r1 r2)) := by rw [t.pc]; exact A'.right.head
     have z : w.getReg 2 = 0 := by
       rw [q 2 (by decide)]
-      simp only [rawRun, const, ld64, rawStep, Option.bind_some, Option.bind_eq_some_iff, Option.map_eq_some_iff] at e
+      simp only [rawRun, const, movi, ld64, rawStep, evalAlu64, Option.map_some, Option.bind_some, Option.bind_eq_some_iff, Option.map_eq_some_iff] at e
       obtain ⟨_, ⟨_, _, rfl⟩, _, e, e'⟩ := e
       exact Regs.set_self _ _ _
     rcases ready (h := h) P.size hi with ⟨v, e⟩ | k
@@ -616,10 +690,15 @@ theorem refuse_dies (P : Loaded prog fs) (r : Nat) {vm : VmState} (sz : vm.regs.
 /-- A comparison: the machine is past both words, with them in its first two registers. -/
 theorem test_goes (P : Loaded prog fs) {t : Test} (ok : t.a.ok 1 = true ∧ t.b.ok 2 = true) {vm : VmState} (sz : vm.regs.size = 11) (A : At prog vm.pc (flat t.code)) :
     match t.val vm.mem with
-    | some b => Goes prog h 0 vm fun w => To vm (vm.pc + (flat t.code).length) w ∧ w.mem = vm.mem ∧ evalJcc64 t.op (w.getReg r1) (w.getReg r2) = b
+    | some b => Goes prog h 0 vm fun w => To vm (vm.pc + (flat t.code).length) w ∧ w.mem = vm.mem ∧
+        evalJcc64 t.cond.op (w.getReg t.cond.dst) (match t.cond.src with | .reg r => w.getReg r | .imm i => sext32To64 i) = b
     | none => ∀ n, Dies prog h n vm := by
   simp only [E.ok, Bool.and_eq_true, decide_eq_true_eq] at ok
-  have c : closed [] t.code = true := t.a.closed 1 [] _ ok.1.1 (by have := t.b.closed 2 [rg 1] [] ok.2.1 rfl; rwa [List.append_nil] at this)
+  have c : closed [] t.code = true := by
+    refine t.a.closed 1 [] _ ok.1.1 ?_
+    split
+    · rfl
+    · have := t.b.closed 2 [rg 1] [] ok.2.1 rfl; rwa [List.append_nil] at this
   have k := raw_goes (h := h) P t.code [] c sz A (regsOf vm) (fun _ _ => rfl)
   have e1 := t.a.raw vm.mem 1 (regsOf vm) ok.1.1
   simp only [Test.val]
@@ -632,13 +711,24 @@ theorem test_goes (P : Loaded prog fs) {t : Test} (ok : t.a.ok 1 = true ∧ t.b.
     have e2 := t.b.raw vm.mem 2 R1 ok.2.1
     rw [a1] at k
     simp only [Option.bind_some] at k ⊢
+    cases hi : t.b.imm? with
+    | some i =>
+      rw [E.imm?_val hi vm.mem]
+      rw [hi] at k
+      refine k.weaken (Nat.le_refl _) fun w ⟨a, m, q⟩ => ⟨by simpa only [Test.code, hi] using a, m, ?_⟩
+      simp only [Test.cond, hi]
+      rw [q r1 (by decide), show R1 r1 = x from a2]
+    | none =>
+    rw [hi] at k
+    simp only at k
     cases eb : t.b.val vm.mem with
     | none => rw [eb] at e2; rw [e2] at k; exact k
     | some y =>
       rw [eb] at e2
       obtain ⟨R2, b1, b2, b3⟩ := e2
       rw [b1] at k
-      refine k.weaken (Nat.le_refl _) fun w ⟨a, m, q⟩ => ⟨a, m, ?_⟩
+      refine k.weaken (Nat.le_refl _) fun w ⟨a, m, q⟩ => ⟨by simpa only [Test.code, hi] using a, m, ?_⟩
+      simp only [Test.cond, hi]
       rw [q r1 (by decide), q r2 (by decide), show R2 r1 = x from (b3 1 (by omega)).trans a2, show R2 r2 = y from b2]
 
 /-! ### Statements -/
