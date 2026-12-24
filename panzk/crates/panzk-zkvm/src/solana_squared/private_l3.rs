@@ -350,6 +350,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_digests_of_zeros_are_of_trees_over_zeros() {
+        use private_runtime::Host;
+        use private_runtime::data::{Data, MAX_DEPTH, PAGE, ZEROS};
+        let h = world::Native;
+        let page = Data::whole(8 * PAGE as u64, &[0; PAGE]).digest(&h, 0, 0).expect("a page that is shown");
+        let levels: Vec<_> = std::iter::successors(Some(page), |d| Some(h.join(d, d))).take(MAX_DEPTH + 1).collect();
+        assert_eq!(levels, ZEROS);
+    }
+
+    #[test]
     fn no_two_proofs_have_a_seed() {
         let of = [&b"run"[..], b"runtime", b"host", b"batch"];
         let seeds: std::collections::BTreeSet<_> = of.iter().flat_map(|w| (0..200).map(move |i| seed_of(&[7; 32], w, i))).chain([[7; 32]]).collect();
