@@ -52,7 +52,7 @@ A stake that leaves is at risk until the second epoch after is over. At one seco
 
 ## Sealed orders
 
-`keygen --slot-orders` has the members register keys of slot encryption. A network of many producers always has them. The construction is Construction S: one short ciphertext to the whole committee, under lattice keys.
+`keygen --slot-orders` has the members register keys of slot encryption. A network of many producers always has them. In a network of one sequencer they end with the first epoch: the committee hands over to itself with new keys for its votes and none for sealed orders, and from then on such an order is refused. The construction is Construction S: one short ciphertext to the whole committee, under lattice keys.
 
 1. The sender reads `slot_orders` in `/status` (the round and the root of the batch before) and the members' keys at `GET /slot-keys`, and checks each key against the root in the manifest.
 2. It seals the order: about 2.3 kB beside its content for four members, 3.5 kB at 128 seats. A payer has one order a round.
