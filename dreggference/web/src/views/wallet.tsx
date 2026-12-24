@@ -103,20 +103,19 @@ function Begin(p: { chain: Chain; session: Session; then: () => Promise<void> })
   const run = (from: Parameters<Session["start"]>[0]) => async () => { await session.start(from); void p.then(); };
   const fresh = doing(run("new")), again = doing(async () => run({ code: code() })()), has = () => session.solana.found().length > 0;
   const byPasskey = async (from: "passkey" | "my passkey") => { await session.start(from); void p.then(); };
-  const bySolana = () => <div class="option"><h3>With a Solana wallet</h3><p class="fine">You sign a message once. Your account is then there wherever you use that wallet, and you can add and withdraw SOL with it.</p>
-    <PickWallet session={session} name={w => "Continue with " + w} then={async () => { await session.start("solana"); void p.then(); }} /></div>;
-  const here = () => <div class="option"><h3>Without a wallet</h3><p class="fine">The account's keys are kept in this browser. A recovery code opens it elsewhere.</p>
-    <Go of={fresh} name="Open an account here" busy="Making your keys…" quiet={has()} /></div>;
+  // First is what works for this visitor at once: the passkey that opened their account here, the Solana wallet in this browser, the passkeys of this device, or a key in this browser.
+  const passkeys = () => session.passkeys() !== "no", first = () => session.waits() ? "passkey" : has() ? "solana" : session.passkeys() === "yes" ? "passkey" : "here";
+  const bySolana = () => <div class="option"><PickWallet session={session} quiet={first() !== "solana"} name={w => "Continue with " + w} then={async () => { await session.start("solana"); void p.then(); }} />
+    <Show when={has()}><p class="fine">You sign a message once. The account is then there wherever you use that wallet.</p></Show></div>;
+  const here = () => <div class="option"><Go of={fresh} name="Open an account here" busy="Making your keys…" quiet={first() !== "here"} />
+    <p class="fine">Its key stays in this browser. A recovery code, which you save, opens it elsewhere.</p></div>;
+  const key = () => <Show when={passkeys()}><div class="option"><ByPasskey session={session} name={session.waits() ? "Open my account" : "Open an account with a passkey"} busy="Waiting for your passkey…" quiet={first() !== "passkey"} then={byPasskey} />
+    <p class="fine">{session.waits() ? "This browser remembers which passkey opens your account, and none of its keys." : "Your face, fingerprint or security key opens it on every device that has the passkey, and no browser keeps a key. If you lose the passkey, the account is lost too."}</p></div></Show>;
   return <>
     <p class="fine">It is free, and the faucet pays 0.02 test SOL into a new one: three accounts a day from one internet connection.</p>
     <Show when={session.trouble()}><p class="banner" role="alert">{session.trouble()}</p></Show>
     <Show when={!session.hasExtension()} fallback={<><p class="fine">The Solana² Cipherclerk is installed in this browser. It shows you each request before it signs.</p><Go of={fresh} name="Connect the extension" busy="Waiting for the extension…" /></>}>
-      <Show when={session.passkeys() !== "no"}><div class="option"><h3>{session.waits() ? "With your passkey" : "With a passkey"}</h3><p class="fine">{session.waits() ? "This browser remembers which passkey opens your account, and none of its keys."
-        : "Your face, your fingerprint or a security key is the account. There is no code to write down, and this browser keeps no key."}</p>
-        <ByPasskey session={session} name={session.waits() ? "Open my account" : "Open an account with a passkey"} busy="Waiting for your passkey…" then={byPasskey} />
-        <Show when={!session.waits()}><p class="fine">The passkey opens the account wherever you have it, and Apple, Google and most password managers carry it to your other devices. If you lose it, the account is lost too.</p></Show></div></Show>
-      {/* What works in this browser at once is first. */}
-      <Show when={has()} fallback={<>{here()}{bySolana()}</>}>{bySolana()}{here()}</Show>
+      <Switch fallback={<>{here()}{key()}{bySolana()}</>}><Match when={first() === "passkey"}>{key()}{here()}{bySolana()}</Match><Match when={first() === "solana"}>{bySolana()}{key()}{here()}</Match></Switch>
       <div class="option"><Show when={restoring()} fallback={<button type="button" class="text" onClick={() => setRestoring(true)}>I have a recovery code</button>}>
         <form class="form" onInput={again.clear} onSubmit={e => { e.preventDefault(); void again.start(); }}><Field name="Recovery code" value={code()} set={setCode} area /><Go of={again} name="Open it" busy="Making your keys…" quiet /></form></Show></div>
     </Show>

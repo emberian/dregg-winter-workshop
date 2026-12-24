@@ -303,7 +303,7 @@ tr[data-here] td { font-weight: 600; }
 .sheet, .panel > .sheet { margin: auto; }
 .sheet::backdrop { background: #06100ccc; }
 .sheet > div { display: grid; gap: 14px; padding: 20px; } .sheet header { display: flex; align-items: center; justify-content: space-between; } .sheet h2 { font-size: 19px; }
-.option { padding-top: 14px; border-top: 1px solid var(--line); } .sheet header + .option { padding-top: 0; border-top: 0; } .option h3 { margin: 0 0 4px; font-size: 15px; } .option .fine { margin: 0 0 12px; }
+.option { padding-top: 14px; border-top: 1px solid var(--line); } .sheet header + .option { padding-top: 0; border-top: 0; } .option .fine { margin: 8px 0 0; font-size: 13.5px; } .option .outcome:not(:empty) { margin-top: 8px; }
 .close { width: 32px; min-height: 32px; padding: 0; border: 0; border-radius: 10px; background: none; color: var(--soft); font-size: 20px; line-height: 1; } .close:hover { background: var(--well); color: var(--ink); }
 .toasts { position: fixed; right: 20px; bottom: 20px; z-index: 6; display: grid; gap: 10px; width: min(360px, calc(100vw - 24px)); pointer-events: none; }
 .toast { padding: 12px 14px; border: 1px solid var(--line); border-radius: 16px; background: var(--raised); box-shadow: 0 10px 28px #0005; pointer-events: auto; animation: arrive .18s ease-out; }

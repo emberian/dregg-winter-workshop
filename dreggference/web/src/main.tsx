@@ -7,29 +7,29 @@ import { type Chain, type Runs, createChain } from "./chain";
 import { count, short } from "./format";
 import { createSession } from "./session";
 import { Outcome, doing } from "./ui";
-import { About } from "./views/about";
-import { Agents } from "./views/agents";
-import { Build } from "./views/build";
 import { Cash } from "./views/cash";
-import { Credentials } from "./views/credentials";
 import { Crossing } from "./views/crossing";
 import { Elsewhere, Playground } from "./views/elsewhere";
-import { Gate } from "./views/gate";
 import { Keys } from "./views/keys";
-import { Layers } from "./views/layers";
-import { Ledger } from "./views/ledger";
 import { Names } from "./views/names";
 import { Tagged, onDevnet } from "./views/links";
-import { Markets } from "./views/markets";
 import { NodePage, Offline } from "./views/node";
-import { Optimize } from "./views/optimize";
-import { Studio } from "./views/studio";
 import { Toasts } from "./views/toasts";
 import { Ask, Take } from "./views/take";
 import { Wallet } from "./views/wallet";
 
-/** The text of the documentation is fetched by who reads it. */
+/** What a page needs is fetched by who opens it. The money's pages are there from the start. */
 const Docs = lazy(() => import("./views/docs"));
+const Agents = lazy(() => import("./views/agents").then(m => ({ default: m.Agents })));
+const Credentials = lazy(() => import("./views/credentials").then(m => ({ default: m.Credentials })));
+const Gate = lazy(() => import("./views/gate").then(m => ({ default: m.Gate })));
+const Layers = lazy(() => import("./views/layers").then(m => ({ default: m.Layers })));
+const Markets = lazy(() => import("./views/markets").then(m => ({ default: m.Markets })));
+const Optimize = lazy(() => import("./views/optimize").then(m => ({ default: m.Optimize })));
+const Studio = lazy(() => import("./views/studio").then(m => ({ default: m.Studio })));
+const Ledger = lazy(() => import("./views/ledger").then(m => ({ default: m.Ledger })));
+const About = lazy(() => import("./views/about").then(m => ({ default: m.About })));
+const Build = lazy(() => import("./views/build").then(m => ({ default: m.Build })));
 
 const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Swap", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", playground: "Playground", gate: "Withdrawals that a model approves", optimize: "Contracts", credentials: "Credentials", node: "Node", keys: "Your wallet", take: "A payment for you", ask: "A request for SOL" };
 /** What a page needs its network to have. */
