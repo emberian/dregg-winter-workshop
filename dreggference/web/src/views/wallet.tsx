@@ -162,7 +162,7 @@ function Send(p: { chain: Chain; session: Session; gate: Gate }) {
       <Show when={!to().trim() || (found()?.payment && !found()?.warning)}><Amount name="You send" value={amount()} set={setAmount} most={spendable(p.session)} /></Show>
       <Show when={names()}><Field name="To" value={to()} set={write} placeholder="@name, or empty to make a link" help="Looking a name up does not tell the network which one" /></Show>
       <Show when={found()}>{f => <Who session={p.session} of={f()} changed={() => void find.start()} />}</Show>
-      <Show when={!to().trim()}><Lines of={[["Goes to", "whoever opens the link first"], ["Ready in", "a few seconds, or minutes when the network is busy"], ["Settled on Solana", p.gate.settles() + " later"], ["Fee", sol(FEE)]]} /></Show>
+      <Show when={!to().trim()}><Lines of={[["Goes to", "whoever opens the link first"], ["Ready in", "seconds, or minutes if it is busy"], ["Settled on Solana", p.gate.settles() + " later"], ["Fee", sol(FEE)]]} /></Show>
       <Do gate={p.gate} pays><Switch>
         <Match when={!to().trim()}><Go of={go} name="Make the link" busy="Making it, a few seconds…" /></Match>
         <Match when={!found()}><Go of={find} name="Look it up" busy="Checking it against the ledger…" /></Match>

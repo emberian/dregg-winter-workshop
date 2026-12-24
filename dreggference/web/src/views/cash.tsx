@@ -82,8 +82,8 @@ function Do(p: { session: Session; hand: Hand; needs?: boolean; children: JSX.El
   const empty = () => p.needs !== false && p.hand.held(true) === 0n && p.hand.held(false) === 0n;
   return <Switch fallback={p.children}>
     <Match when={p.session.opening()}><div class="go"><button type="button" class="primary" disabled>Reading your wallet…</button></div></Match>
-    <Match when={!p.session.me()}><Go of={open} name="Open a wallet to start" busy="Making your keys…" />
-      <Show when={!p.session.hasExtension() && p.session.passkeys() !== "no"}><ByPasskey session={p.session} name={p.session.waits() ? "Open my wallet" : "Open a wallet with a passkey"} then={from => p.session.start(from)} /></Show></Match>
+    <Match when={!p.session.me()}><Go of={open} name="Open a wallet to start" busy="Making your keys…" quiet={p.session.waits()} />
+      <Show when={!p.session.hasExtension() && p.session.passkeys() !== "no"}><ByPasskey session={p.session} name={p.session.waits() ? "Open my wallet" : "Open a wallet with a passkey"} quiet={!p.session.waits()} then={from => p.session.start(from)} /></Show></Match>
     <Match when={p.needs !== false && p.hand.held(true) === undefined}><Go of={p.hand.show} name="Show my balance" busy="Looking for your notes…" /></Match>
     <Match when={empty() && p.hand.add()}>{add => <div class="go"><button type="button" class="primary" onClick={() => add()()}>Add SOL first</button></div>}</Match>
     <Match when={empty()}><Go of={p.hand.test} name={`Get test SOL and ${TOKEN}`} busy="Paying them to you, a few seconds…" /></Match>
