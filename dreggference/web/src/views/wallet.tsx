@@ -37,6 +37,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
       <Switch fallback={<><h1 class="balance-of">Balance</h1><p class="balance"><span class="skeleton" aria-label="Reading your account" /></p></>}>
         <Match when={session.elsewhere()}><h1>Your account</h1><p class="lead">Your wallet is on another network, so its account here is not shown.</p></Match>
         <Match when={!session.me() && !session.opening()}><h1>Send SOL with a link</h1>
+          <Show when={session.trouble()}>{e => <p class="banner" role="alert">{e()}</p>}</Show>
           <p class="lead">Whoever opens the link has the SOL in seconds. Payments run on Solana², and Solana checks a proof of every batch.</p></Match>
         <Match when={none()}><h1>{chain.restarted() ? "Open your account again" : "Your account is not open yet"}</h1><p class="lead">Opening it is free. The faucet then sends you test SOL, which takes about ten seconds.</p></Match>
         <Match when={other()}><h1>Your account</h1><p class="banner" role="alert">This account is under a key that is not this wallet's, so it cannot pay from here. Do not send SOL to it.</p></Match>
