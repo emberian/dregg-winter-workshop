@@ -465,4 +465,5 @@ import PanZk.Bushel.UnimodularPool5Bridge
 import PanZk.Zkvm.BasketMarket
 import PanZk.Zkvm.PartitionMarket
 import PanZk.Zkvm.ShieldedDispatch
+import PanZk.Zkvm.DispatchCredit
 import PanZk.Zkvm.BasketStores
