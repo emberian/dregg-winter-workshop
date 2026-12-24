@@ -114,9 +114,10 @@ theorem ran_cite {adv b ret : BitVec 64} (h : Called (Ran H Q mem) 8#64 adv b re
     (Spec := fun adv b ret => readHash4 mem ret = rowFact mem adv ∧ CiteCtxRow H Q (Ran H Q mem) mem adv b)
     (fun a0 a1 f rs => zlCheckCiteAndCtxSrc_eval_sound H Q mem _ a0 a1 f rs) h
 
-theorem ran_reflect {ref cmd ret : BitVec 64} (h : Called (Ran H Q mem) 15#64 ref cmd ret) :
-    ReflectSpec (Ran H Q mem) mem ref cmd ret :=
-  ran_region (k := 15) rfl (by decide) (zlReflectUpgradeSrc_eval_sound mem _ _) h
+theorem ran_reflect {ref a1 ret : BitVec 64} (h : Called (Ran H Q mem) 15#64 ref a1 ret) :
+    ReflectSpec (Ran H Q mem) mem ref ret :=
+  ran_region (k := 15) rfl (by decide) (Spec := fun ref _ ret => ReflectSpec (Ran H Q mem) mem ref ret)
+    (zlReflectSrc_eval_sound mem _ _) h
 
 /-- **Every climb of a run climbs.** By induction on the depth in the state word. -/
 theorem ran_climb : ∀ (n : Nat) {cur st ret : BitVec 64}, ((mem st).1 &&& 0xFFFF#64).toNat = n →

@@ -17,8 +17,8 @@ collision/preimage escape clause to trace-scoped finite-query predicates (`Colli
 * `PanZk.ZkLean.ZkLeanBookSound`: the region contracts of `zkLeanSemBook`, their refinement of the typing
   judgment (`*_refines_kernel`), and the whole book: `zkLeanSemBook_regions_sound` (an accepted
   certificate without ports types its goal over the committed environment, or a hash event occurred
-  among the blocks of the run and the statement) and `zkLeanSemBook_trace_typed` (the same from a
-  committed trace).
+  among the blocks of the run and the statement), `zkLeanSemBook_reflect_built_sound` (the same for a goal
+  that the receiver knows by the digests of its arguments) and `zkLeanSemBook_trace_typed` (from a committed trace).
 * `PanZk.ZkLean.ZkHolBookSound` (`ZkHolBookSoundSem`, `ZkHolBookSoundContracts`, `ZkHolRegionsCore`,
   `ZkHolRegionsNode`, `ZkHolRegionsMemo`, `ZkHolRegionsStep`): trace-scoped 12-region whole-book
   soundness `zkHolSemBook_regions_sound` establishing `PanZk.HolMeta.Deriv`.
@@ -41,5 +41,6 @@ collision/preimage escape clause to trace-scoped finite-query predicates (`Colli
   PanZk.ZkLean.SemVmBookSound.zlCheckBindIotaSrc_refines_kernel
   PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_regions_sound
   PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_reflect_sound
+  PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_reflect_built_sound
   PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_trace_typed
   PanZk.ZkLean.SemVmBookSound.zkHolSemBook_regions_sound

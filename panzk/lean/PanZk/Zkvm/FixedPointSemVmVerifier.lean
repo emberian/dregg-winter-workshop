@@ -484,8 +484,8 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
     ← SP.ltu certQrom reqQrom, ← SP.ltu certRbr reqRbr, ← SP.ltu lirQPow reqRbr,
     ← SP.isZero (← SP.ltu z childCops)]
 
-  -- Reject malformed lengths before reading a relocated subarena.
-  if opening.isSome then SP.trapIf badPlan
+  -- A plan out of bounds ends the run here, before its lengths address the arena.
+  SP.trapIf badPlan
 
   -- 3. `params_digest` (`0x2D`) & `binpcs_opening_stmt_digest` (`0x2E`) reconstruction in-circuit!
   let descLen ← SP.addK nFolds (BitVec.ofNat 64 descHeaderWords)
@@ -670,7 +670,7 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
     SP.mux isFirst (cPost.getD k z) tail
 
   SP.trapIf (← orAll [← SP.isZero okRec, ← SP.isZero okVpF, ← SP.isZero okStLen,
-    badStBytes, badBook, badOutcome, badRecPin, badPlan, badOpen, badChain,
+    badStBytes, badBook, badOutcome, badRecPin, badOpen, badChain,
     badMode])
 
   let vpMid ← ts12Al (vpAcc.getD 0 z) (vpAcc.getD 1 z) (vpAcc.getD 2 z) (vpAcc.getD 3 z) cs0 cs1 cs2 cs3

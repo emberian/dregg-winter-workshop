@@ -513,9 +513,9 @@ def main (args : List String) : IO Unit := do
     let gs ← PanZk.Zkvm.FpPcs.readGrammars grammarPath row
     PanZk.Zkvm.FpPcs.emit dest row 8 false true
     -- Both HOL proofs use the same parameters, grammar included, and different
-    -- Shift(0) origins. UpgradeCode::FLOOR_CODE.pack_cmd(true) is checked in Rust.
+    -- Shift(0) origins. A reflected certificate enters `R_15` with second argument 0.
     let book := if pair then PanZk.Zkvm.FpPcs.inlineBook row [row] .holPair positional gs
-      else PanZk.Zkvm.FpPcs.inlineBook row [] (.upgrade 67174913) positional gs
+      else PanZk.Zkvm.FpPcs.inlineBook row [] (.upgrade 0) positional gs
     PanZk.Zkvm.FpPcs.writeBook dest book
     return
   let linked := args.head? == some "--linked"

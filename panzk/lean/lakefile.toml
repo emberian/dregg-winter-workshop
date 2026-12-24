@@ -154,7 +154,7 @@ root = "PaymentBook"
 # Emitters at the package root that no executable target named before.
 [[lean_lib]]
 name = "PanZkTools"
-roots = ["Pool5EvmPortsEmit", "Pool5Emit", "ZkLeanSlabEmit", "ZkLeanUpgradeEmit", "ZkLeanVkRefineEmit", "ZkLeanVaultFloorEmit", "ZkLeanAgileVerifierEmit", "Jsp2PlanEmit"]
+roots = ["Pool5EvmPortsEmit", "Pool5Emit", "ZkLeanSlabEmit", "ZkLeanUpgradeEmit", "ZkLeanVkRefineEmit", "ZkLeanVaultFloorEmit", "ZkLeanAgileVerifierEmit", "ZoleanGenesisEmit", "Jsp2PlanEmit"]
 
 # Every Pool5 program dreggference-wire ships (crates/dreggference-wire/artifacts):
 # `lake exe pool5-emit OUTDIR`, then compare each with its gzip-compressed copy.
@@ -190,6 +190,12 @@ root = "ZkLeanVkRefineEmit"
 [[lean_exe]]
 name = "zklean-vaultfloor-emit"
 root = "ZkLeanVaultFloorEmit"
+
+# The environment roots and goal hashes that receivers of .zolean proofs pin (PanZk.ZkLean.HolographicEnv), and the environments
+# themselves for other kernels: `scripts/zolean-genesis.sh OUTDIR` runs it and con-ron and nanoda on what it writes.
+[[lean_exe]]
+name = "zolean-genesis-emit"
+root = "ZoleanGenesisEmit"
 
 # The statements about a cell's verifier, PanZk.ZkLean.AgileVerifier (crates/panzk-zkvm/artifacts):
 # `lake exe zklean-agile-emit OUTDIR`.

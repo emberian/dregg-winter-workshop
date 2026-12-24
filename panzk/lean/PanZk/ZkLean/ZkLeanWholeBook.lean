@@ -25,8 +25,10 @@ hypotheses) and are outside it.
 `env` (`EnvEntry.Says`, which mentions no hash) and an equation between the header's root and the one computed from
 the entries (`envStatementRoot`).
 
-`zkLeanSemBook_reflect_sound` is the same for a run entered at `R_15`: the goal is then
-`floor (mk aS aE aN aX)` for the four action codes that the command word selects.
+`zkLeanSemBook_reflect_sound` is the same for a run entered at `R_15`: the goal is then the constant that the header names
+applied to closed constructor normal forms with the hashes that the header names. `zkLeanSemBook_reflect_built_sound` is the
+receiver's form: it computes the goal hash from a constant and one digest for each argument (`reflGoalHash`), looks at nothing
+else of the header, and learns that a goal of this constant and of normal forms with these digests holds.
 -/
 
 namespace PanZk.ZkLean.SemVmBookSound
@@ -218,22 +220,22 @@ theorem zkLeanSemBook_regions_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
   rw [hdw, hEnv.root] at hs
   exact hs
 
-/-- **Whole-book soundness at `R_15`**: an accepting run that reflects an upgrade command proves
-`floor (mk aS aE aN aX)`, for the constructors that the header's table gives the command's four action
-codes, and that code term is a closed constructor normal form of the environment. -/
+/-- **Whole-book soundness at `R_15`**: an accepting run that reflects its goal proves `former a₁ … aₙ`, for the constant
+and the number of arguments in the header at `rec.arg0`, and each argument is a closed constructor normal form of the
+environment with the hash that the header has for its position. -/
 theorem zkLeanSemBook_reflect_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hsem : BookSem zkLeanSemBook mem (SemSponge H) rec)
     (hentry : rec.region = 15#64) (hok : rec.status = 0#64)
     (env : Env) {d : Nat} (tree : MerkleTree H d) (entries : List EnvEntry) (count : BitVec 64)
     (stmt : List Block64) (hEnv : EnvStatement H (· ∈ stmt) env tree entries count (readHash4 mem (mem rec.arg0).1))
     (hClosed : nPort mem (reflBundle mem rec.arg0) = 0#64) :
-    let acts := upgradeActs rec.arg1
-    let code := codeTerm (mem (rec.arg0 + 2#64)).1.toNat (actCtor mem rec.arg0 acts.1).toNat (actCtor mem rec.arg0 acts.2.1).toNat
-      (actCtor mem rec.arg0 acts.2.2.1).toNat (actCtor mem rec.arg0 acts.2.2.2).toNat
     ∃ traceBlocks : List Block64, (∀ x ∈ traceBlocks, TraceQueriedSponge zkLeanSemBook mem H x rec) ∧
       (HashEvent H (fun x => x ∈ traceBlocks ∨ x ∈ stmt) ∨
-        (isCtorNF env code = true ∧
-          ∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf (.app (.const (mem (rec.arg0 ^^^ 1#64)).2.toNat []) code))) := by
-  intro acts code
+        ∃ args : List Expr, args.length = reflArity mem rec.arg0 ∧
+          HashOf H (fun x => x ∈ traceBlocks ∨ x ∈ stmt) (Expr.mkApps (.const (reflFormer mem rec.arg0) []) args)
+            (readHash4 mem ((mem rec.arg0).1 + 4#64)) ∧
+          (∀ i (hi : i < args.length), isCtorNF env args[i] = true ∧
+            HashOf H (fun x => x ∈ traceBlocks ∨ x ∈ stmt) args[i] (reflArg mem rec.arg0 i)) ∧
+          ∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf (Expr.mkApps (.const (reflFormer mem rec.arg0) []) args)) := by
   obtain ⟨blocks, hqd, hscoped⟩ := bookSem_extract_spongeQueries hsem
   refine ⟨blocks, hqd, ?_⟩
   let Q : Block64 → Prop := fun x => x ∈ blocks ∨ x ∈ stmt
@@ -248,8 +250,7 @@ theorem zkLeanSemBook_reflect_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
   have hS := ran_reflect hcall
   have hR : RootSpec H Q (Ran H Q mem) mem (mem rec.arg0).1 1#64 rec.ret :=
     ran_region (k := 0) rfl (by decide) (Spec := fun a0 a1 ret => RootSpec H Q (Ran H Q mem) mem a0 a1 ret)
-      (zlRootSrc_eval_sound H Q mem _) hS.2.2.2.2
-  have hSQ : ∀ x ∈ stmt, Q x := fun _ h => Or.inr h
+      (zlRootSrc_eval_sound H Q mem _) hS.root
   rcases collisionAmong_or_injOn H Q with hC | hInj
   · exact Or.inl (Or.inl hC)
   by_cases hZ : ZeroPreimageAmong H Q
@@ -259,8 +260,45 @@ theorem zkLeanSemBook_reflect_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
   refine Or.inr ?_
   obtain ⟨F, hNat, _⟩ := runFacts_of_root (hEnv.mono fun _ h => Or.inr h) hClosed hR hInj hZ hN
   obtain ⟨pf, goal, hhash, ht⟩ := goal_of_root F hNat hR
-  obtain ⟨h1, h2, _⟩ := reflect_sound hInj F.envLeaf F.lvls F.exprs (fun _ _ _ hc => ran_openEntry hc) ⟨goal, hhash⟩ hS
-  exact ⟨h2, pf, hhash.inj hInj h1 ▸ ht⟩
+  obtain ⟨args, h1, h2, h3, _⟩ :=
+    reflect_sound hInj F.envLeaf F.lvls F.exprs (fun _ _ _ hc => ran_openEntry hc) ⟨goal, hhash⟩ hS
+  exact ⟨args, h1, h2, h3, pf, hhash.inj hInj h2 ▸ ht⟩
+
+/-- **Whole-book soundness at `R_15` for a goal the receiver names by digests.** The receiver has entries that are true of
+`env`, a constant `former` and one digest for each argument. It computes the environment root from the entries and the goal
+hash from the constant and the digests, and finds both in the certificate's header. An accepted closed run then gives closed
+constructor normal forms `a₁ … aₙ` of `env` with these digests and a closed term of `former a₁ … aₙ`, or one of the three
+events among the blocks of the run and of that computation. The receiver has no argument in hand, and the reflection header
+is not in the statement: the run's own is one for this goal, or it is one of the events. -/
+theorem zkLeanSemBook_reflect_built_sound (H : Sponge64) (mem : Heap) (rec : SRec)
+    (hsem : BookSem zkLeanSemBook mem (SemSponge H) rec) (hentry : rec.region = 15#64) (hok : rec.status = 0#64)
+    (env env₀ : Env) (d : Nat) (hd : d < 30) (entries : List EnvEntry) (hsays : ∀ en ∈ entries, en.Says env)
+    (count : BitVec 64) (hRoot : readHash4 mem (mem rec.arg0).1 = envStatementRoot H env₀ d entries count)
+    (former : Nat) (hformer : former < 2 ^ 64) (digests : List Hash256)
+    (hGoal : readHash4 mem ((mem rec.arg0).1 + 4#64) = reflGoalHash H former digests)
+    (hClosed : nPort mem (reflBundle mem rec.arg0) = 0#64) :
+    ∃ traceBlocks : List Block64, (∀ x ∈ traceBlocks, TraceQueriedSponge zkLeanSemBook mem H x rec) ∧
+      (HashEvent H (fun x => x ∈ traceBlocks ∨
+          x ∈ envStatementBlocks H env₀ d entries count ++ reflGoalBlocks H former digests) ∨
+        ∃ args : List Expr, args.length = digests.length ∧
+          (∀ i (hi : i < args.length) (hd : i < digests.length), isCtorNF env args[i] = true ∧
+            HashOf H (fun x => x ∈ traceBlocks ∨
+              x ∈ envStatementBlocks H env₀ d entries count ++ reflGoalBlocks H former digests) args[i] digests[i]) ∧
+          ∃ pf : Expr, LowTyped ⟨env, []⟩ [] pf (Expr.mkApps (.const former []) args)) := by
+  have hE := (envStatement_built H env₀ hd hsays count).mono fun x hx =>
+    List.mem_append_left (reflGoalBlocks H former digests) hx
+  rw [← hRoot] at hE
+  obtain ⟨blocks, hqd, h⟩ := zkLeanSemBook_reflect_sound H mem rec hsem hentry hok env _ _ count _ hE hClosed
+  refine ⟨blocks, hqd, ?_⟩
+  rcases h with h | ⟨args, _, hhash, hargs, ht⟩
+  · exact Or.inl h
+  rcases collisionAmong_or_injOn H (fun x => x ∈ blocks ∨
+      x ∈ envStatementBlocks H env₀ d entries count ++ reflGoalBlocks H former digests) with hC | hInj
+  · exact Or.inl (Or.inl hC)
+  rw [hGoal] at hhash
+  obtain ⟨hf, hlen, hds⟩ := spine_of_goalHash hInj hformer (fun b hb => Or.inr (List.mem_append_right _ hb)) hhash
+  rw [hf] at ht
+  exact Or.inr ⟨args, hlen, fun i hi hd => ⟨(hargs i hi).1, hds i hi hd⟩, ht⟩
 
 /-- **Whole-book soundness for a statement the receiver builds.** The receiver has entries that are true of `env` and a
 goal, computes the environment root and the goal hash from them, and finds both in the header. An accepted closed run then
@@ -295,5 +333,6 @@ end PanZk.ZkLean.SemVmBookSound
 #assert_std_axioms
   PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_regions_sound
   PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_reflect_sound
+  PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_reflect_built_sound
   PanZk.ZkLean.SemVmBookSound.envStatement_built
   PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_built_env_sound

@@ -26,12 +26,17 @@ An `EnvRoot` commits to a Lean environment in six 64-bit words. A `DeclTyping` l
   Suppose a tree has $2^(14)$ leaves. To cite the types of `Nat.add_comm` and `Nat.succ_le_succ` the witness supplies two typing leaves and two 14-step paths. `R_2` checks the openings with the help of `R_1`, which climbs the tree. `R_0` checks the outer commitment, including depth byte `0x0e`. Sibling hashes summarize the other 16,382 entries. The checker never reads their bodies. Adding a third citation costs another opening. Enlarging the tree can lengthen every path.
 ]
 
-A path authenticates the declaration under the selected root. How did the receiver come to accept that root? The two loaders in `zolean_export.rs` make different assumptions.
+A path authenticates the declaration under the selected root. How did the receiver come to accept that root? Lean computes the roots that receivers pin. `zolean-genesis-emit` lowers the public constants of an interface, has `checkDecl` admit each, and publishes the type of every constant, the value of every definition and the rules of every recursor at the levels 0 and 1. `EnvEntry.check` compares each entry with the environment before `holographicEnvRoot` hashes it. For the treasury's floor the Lean kernel evaluates that comparison (`HolographicVault.entries_ok`). The environment is also printed as a `lean4export` file, and nothing is written unless `con-ron`, in the mode its own soundness theorem covers, and `nanoda` accept it without an axiom.
 
-- `from_trusted_lean_export` accepts the library bodies. The standard axiom policy admits `propext`, `Classical.choice` and `Quot.sound` and rejects `sorryAx`. A prefix loader can stop before the theorem under test. Otherwise a producer might simply cite the requested result.
-- `from_untrusted_export_checked` checks the bodies of `#DEF`, `#THM` and `#OPAQUE` against the preceding prefix, executing each witness with the universe parameters set to zero. It checks safe, single, non-nested inductives, constructor results and positivity. For `#REC` it checks the parent and rule count. The right-hand sides and the generality of the zero-level instantiation remain separate obligations. The custom-inductive entry below checks a restricted block with its recursor rules.
+The theorem for a receiver starts from what it can see (`HolographicEnv.receiver_sound`). It computes a settled root from its entries and its goal and finds it in the public output of an accepted run. Then the goal has a closed term over the environment, or the blocks of the run and of that computation contain one of the hash events below. The header is private and no assumption is made of it: `R_0` compares all six words of both digests, so the settled root fixes them. It fixes the bus accumulator too, and a run with a port would have needed a hash equal to zero to match that of a closed proof. `envTable_opens_iff` says which leaves a run can open under the root: those of the entries and no others.
 
-Within a derivation, every premise has a lower rank than its conclusion. A cycle would require a strictly decreasing sequence back to its starting rank. For reflected values the checker also requires constructor normal form (`isCtorNF`) with registered constructors. A reducible expression and its computed value can therefore require different evidence.
+A prover builds the same tree in Rust. An interface file gives a `HolographicEnv`, and `genesis_env` returns it only if its root is the pinned one. The loader `from_trusted_lean_export` makes an environment of any export file, with `propext`, `Classical.choice` and `Quot.sound` admitted by their types and `sorryAx` refused. It checks no body and no recursor, so its root is worth what the kernel that accepted the file is worth.
+
+Within a derivation, every premise has a lower rank than its conclusion. A cycle would require a strictly decreasing sequence back to its starting rank.
+
+Some receivers have to know which terms a goal is about. The statement that admits an upgrade is a constant applied to closed terms, such as a program and its key, and the receiver holds a digest of each. A certificate entered at `R_15` answers that. A header names the constant, the number of arguments (up to twelve) and a hash for each. The region takes the arguments off the goal one at a time, reads two fields of each argument's certified row, its normal-form bit and its hash, and calls `R_0` on the same goal in the same run. It opens no argument, so a program of any size costs two table lookups. The bit says that the argument is built from registered constructors alone (`isCtorNF`). A redex, a `let`, a variable or a constant with a definition does not have it, even when it computes to a term that does, and the run stops.
+
+The receiver does not need the header. It computes the goal's hash from the constant and the digests, and an accepted run then gives constructor normal forms with those digests for which the goal has a proof, or one of the events of `zkLeanSemBook_regions_sound` below (`zkLeanSemBook_reflect_built_sound`; in Rust, `ZoleanCert::verify_reflected`). The upgrade gate of `MetaBushel` is the case of one argument. Its host works out the code that a command asks for, hashes it, and installs it when the certificate is about that hash.
 
 == A typechecker cut into regions
 
@@ -53,7 +58,7 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
     [`R_11`], [`check_bind_iota`], [Binder rules and recursor $iota$-reduction.],
     [`R_12`–`R_13`], [`open_entry`, `get_premise`], [Open a table entry and fetch a lower-ranked premise.],
     [`R_14`], [`check_nat_mul`], [Kernel `Nat` arithmetic on 64-bit literals.],
-    [`R_15`], [`reflect_upgrade`], [The reflected upgrade-policy statement used by `MetaBushel`.],
+    [`R_15`], [`reflect_goal`], [The goal is a named constant applied to closed constructor normal forms with named hashes.],
     [`R_16`], [`check_lvl_list_eq`], [Equality of universe instantiation lists.],
     [`R_17`–`R_23`], [`ind_*`, `custom_ind_root`], [User-declared inductive blocks (see the custom-inductive section).],
   )),
@@ -99,7 +104,7 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
     let row2 = (
       ("R_8", "check_cite_and_ctx", 2), ("R_9", "check_eq_struct", 2), ("R_10", "check_cong_subst_app", 2),
       ("R_11", "check_bind_iota", 2), ("R_12", "open_entry", 2), ("R_13", "get_premise", 2),
-      ("R_14", "check_nat_mul", 2), ("R_15", "reflect_upgrade", 2), ("R_16", "check_lvl_list_eq", 1),
+      ("R_14", "check_nat_mul", 2), ("R_15", "reflect_goal", 2), ("R_16", "check_lvl_list_eq", 1),
     )
     let y2 = 2.55
     for (i, r) in row2.enumerate() {

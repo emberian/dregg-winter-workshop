@@ -1,3 +1,4 @@
+import PanZk.ZkLean.ZkLeanRegionsBus
 import PanZk.ZkLean.ZkLeanRegionsExpr
 
 /-!
@@ -7,7 +8,8 @@ What an accepting run of the root checked, over any predicate on calls: the head
 root is the commitment to the bundle's Merkle root and depth, the three certified tables were built
 at the bundle's depths, the goal is the type of a closed typing fact and its expression hashes to the
 header's goal hash, and the returned record is the settled root. For a certificate without ports the
-port root is zero and no bus commitment enters the settled root (`zlSettledRoot`).
+port root is zero and no bus commitment enters the settled root (`zlSettledRoot`); for one with ports the settled root holds the
+accumulator that the chain of `R_3` returned (`zlSettledAcc`).
 -/
 
 namespace PanZk.ZkLean.SemVmBookSound
@@ -38,6 +40,41 @@ def zlSettledRoot (H : Sponge64) (er : Hash256) (er4 er5 d : BitVec 64) (gh : Ha
   let bg := H (domZoleanGoal, gh.1, gh.2.1, gh.2.2.1, gh.2.2.2, gh4, gh5, mode)
   H (bph.1, bph.2.1, bph.2.2.1, bph.2.2.2, bg.1, bg.2.1, bg.2.2.1, bg.2.2.2)
 
+/-- The settled root with the bus accumulator `acc`. -/
+def zlSettledAcc (H : Sponge64) (er : Hash256) (er4 er5 d : BitVec 64) (acc : BusAcc) (gh : Hash256) (gh4 gh5 mode : BitVec 64) : Hash256 :=
+  let p := H (domZoleanPre, er.1, er.2.1, er.2.2.1, er.2.2.2, er4, er5, d)
+  let bp := H (p.1, p.2.1, p.2.2.1, p.2.2.2, acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2)
+  let bph := H (bp.1, bp.2.1, bp.2.2.1, bp.2.2.2, acc.2.1, acc.2.2, d, 0#64)
+  let bg := H (domZoleanGoal, gh.1, gh.2.1, gh.2.2.1, gh.2.2.2, gh4, gh5, mode)
+  H (bph.1, bph.2.1, bph.2.2.1, bph.2.2.2, bg.1, bg.2.1, bg.2.2.1, bg.2.2.2)
+
+/-- The accumulator of no ports. -/
+def zeroAcc : BusAcc := (zeroHash256, 0#64, 0#64)
+
+theorem zlSettledAcc_zero (H : Sponge64) (er : Hash256) (er4 er5 d : BitVec 64) (gh : Hash256) (gh4 gh5 mode : BitVec 64) :
+    zlSettledAcc H er er4 er5 d zeroAcc gh gh4 gh5 mode = zlSettledRoot H er er4 er5 d gh gh4 gh5 mode := rfl
+
+/-- The blocks hashed in forming `zlSettledAcc`. -/
+def zlSettledBlocks (H : Sponge64) (er : Hash256) (er4 er5 d : BitVec 64) (acc : BusAcc) (gh : Hash256) (gh4 gh5 mode : BitVec 64) :
+    List Block64 :=
+  let p := H (domZoleanPre, er.1, er.2.1, er.2.2.1, er.2.2.2, er4, er5, d)
+  let bp := H (p.1, p.2.1, p.2.2.1, p.2.2.2, acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2)
+  let bph := H (bp.1, bp.2.1, bp.2.2.1, bp.2.2.2, acc.2.1, acc.2.2, d, 0#64)
+  let bg := H (domZoleanGoal, gh.1, gh.2.1, gh.2.2.1, gh.2.2.2, gh4, gh5, mode)
+  [(domZoleanPre, er.1, er.2.1, er.2.2.1, er.2.2.2, er4, er5, d), (p.1, p.2.1, p.2.2.1, p.2.2.2, acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2),
+    (bp.1, bp.2.1, bp.2.2.1, bp.2.2.2, acc.2.1, acc.2.2, d, 0#64), (domZoleanGoal, gh.1, gh.2.1, gh.2.2.1, gh.2.2.2, gh4, gh5, mode),
+    (bph.1, bph.2.1, bph.2.2.1, bph.2.2.2, bg.1, bg.2.1, bg.2.2.1, bg.2.2.2)]
+
+/-- Words 4 and 5 of the 48-byte environment root whose first four are `lo`: a second hash, with the depth in the low byte. -/
+def envRootHi (H : Sponge64) (d count : BitVec 64) (root lo : Hash256) : BitVec 64 × BitVec 64 :=
+  let h := H (domEnvRoot ^^^ 1#64, root.1, root.2.1, root.2.2.1, root.2.2.2, count, d, lo.1)
+  (h.1, (h.2.1 &&& 0xFFFFFFFFFFFFFF00#64) ||| (d &&& 0xFF#64))
+
+/-- Words 4 and 5 of the 48-byte goal digest whose first four are `gh`. -/
+def goalHashHi (H : Sponge64) (gh : Hash256) : BitVec 64 × BitVec 64 :=
+  let h := H (domZoleanGoal ^^^ 1#64, gh.1, gh.2.1, gh.2.2.1, gh.2.2.2, 0#64, 0#64, 0#64)
+  (h.1, h.2.1)
+
 /-- What `R_0` checks and returns. -/
 structure RootSpec (H : Sponge64) (Q : Block64 → Prop) (CallOk : SRec → Prop) (mem : Heap) (hdr mode ret : BitVec 64) : Prop where
   small : hi32 (hdrBundle mem hdr) = 0#64
@@ -62,13 +99,53 @@ structure RootSpec (H : Sponge64) (Q : Block64 → Prop) (CallOk : SRec → Prop
     factCls (readHash4 mem p) = 1#64 ∧ factG (readHash4 mem p) = emptyCtxSentinel ∧
     Called CallOk 12#64 (factB (readHash4 mem p)) (hdrBundle mem hdr) e ∧
     readHash4 mem (e + 2#64) = readHash4 mem (hdr + 4#64)
-  settled : nPort mem (hdrBundle mem hdr) = 0#64 → readHash4 mem ret =
+  settledAcc : ∃ acc : BusAcc,
+    (nPort mem (hdrBundle mem hdr) = 0#64 → acc = zeroAcc) ∧
+    (nPort mem (hdrBundle mem hdr) ≠ 0#64 → ∃ st r, Called CallOk 3#64 (packW 0#64 (nPort mem (hdrBundle mem hdr))) st r ∧
+      acc = busAccAt mem (mem r).2 (mem (r ^^^ 1#64)).1) ∧
+    (readHash4 mem ret = zlSettledAcc H (readHash4 mem hdr) (mem (hdr + 2#64)).1 (mem (hdr + 2#64)).2
+      ((mem (hdrBundle mem hdr + 10#64)).1 &&& 0xFF#64) acc (readHash4 mem (hdr + 4#64)) (mem (hdr + 6#64)).1 (mem (hdr + 6#64)).2 mode) ∧
+    ∀ x ∈ zlSettledBlocks H (readHash4 mem hdr) (mem (hdr + 2#64)).1 (mem (hdr + 2#64)).2
+      ((mem (hdrBundle mem hdr + 10#64)).1 &&& 0xFF#64) acc (readHash4 mem (hdr + 4#64)) (mem (hdr + 6#64)).1 (mem (hdr + 6#64)).2 mode, Q x
+  envHi : mem (hdr + 2#64) = envRootHi H ((mem (hdrBundle mem hdr + 10#64)).1 &&& 0xFF#64) (mem (hdr + 2#64 ^^^ 1#64)).1
+    (readHash4 mem (hdrBundle mem hdr)) (readHash4 mem hdr)
+  goalHi : mem (hdr + 6#64) = goalHashHi H (readHash4 mem (hdr + 4#64))
+
+/-- Without ports the settled root is `zlSettledRoot`. -/
+theorem RootSpec.settled {H : Sponge64} {Q : Block64 → Prop} {CallOk : SRec → Prop} {mem : Heap} {hdr mode ret : BitVec 64}
+    (h : RootSpec H Q CallOk mem hdr mode ret) (hz : nPort mem (hdrBundle mem hdr) = 0#64) : readHash4 mem ret =
     zlSettledRoot H (readHash4 mem hdr) (mem (hdr + 2#64)).1 (mem (hdr + 2#64)).2 ((mem (hdrBundle mem hdr + 10#64)).1 &&& 0xFF#64)
-      (readHash4 mem (hdr + 4#64)) (mem (hdr + 6#64)).1 (mem (hdr + 6#64)).2 mode
+      (readHash4 mem (hdr + 4#64)) (mem (hdr + 6#64)).1 (mem (hdr + 6#64)).2 mode := by
+  obtain ⟨acc, h0, _, hs, _⟩ := h.settledAcc
+  rw [h0 hz] at hs
+  exact hs
 
 theorem scoped_hash {H : Sponge64} {Q : Block64 → Prop} {i0 i1 i2 i3 i4 i5 i6 i7 o0 o1 o2 o3 : BitVec 64}
     (h : ScopedSemSponge H Q ([i0, i1, i2, i3, i4, i5, i6, i7] ++ [o0, o1, o2, o3])) :
     Q (i0, i1, i2, i3, i4, i5, i6, i7) ∧ (o0, o1, o2, o3) = H (i0, i1, i2, i3, i4, i5, i6, i7) := h
+
+/-- The five hashes of the settled root, as the region's log has them. -/
+theorem settled_of_hashes {H : Sponge64} {Q : Block64 → Prop} {er gh : Hash256} {er4 er5 d gh4 gh5 mode : BitVec 64} {acc : BusAcc}
+    {p0 p1 p2 p3 b0 b1 b2 b3 c0 c1 c2 c3 g0 g1 g2 g3 r0 r1 r2 r3 : BitVec 64}
+    (h1 : ScopedSemSponge H Q ([domZoleanPre, er.1, er.2.1, er.2.2.1, er.2.2.2, er4, er5, d] ++ [p0, p1, p2, p3]))
+    (h2 : ScopedSemSponge H Q ([p0, p1, p2, p3, acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2] ++ [b0, b1, b2, b3]))
+    (h3 : ScopedSemSponge H Q ([b0, b1, b2, b3, acc.2.1, acc.2.2, d, 0#64] ++ [c0, c1, c2, c3]))
+    (h4 : ScopedSemSponge H Q ([domZoleanGoal, gh.1, gh.2.1, gh.2.2.1, gh.2.2.2, gh4, gh5, mode] ++ [g0, g1, g2, g3]))
+    (h5 : ScopedSemSponge H Q ([c0, c1, c2, c3, g0, g1, g2, g3] ++ [r0, r1, r2, r3])) :
+    (r0, r1, r2, r3) = zlSettledAcc H er er4 er5 d acc gh gh4 gh5 mode ∧
+      ∀ x ∈ zlSettledBlocks H er er4 er5 d acc gh gh4 gh5 mode, Q x := by
+  obtain ⟨q1, e1⟩ := scoped_hash h1
+  obtain ⟨q2, e2⟩ := scoped_hash h2
+  obtain ⟨q3, e3⟩ := scoped_hash h3
+  obtain ⟨q4, e4⟩ := scoped_hash h4
+  obtain ⟨q5, e5⟩ := scoped_hash h5
+  constructor
+  · unfold zlSettledAcc
+    simp only [← e1, ← e2, ← e3, ← e4]
+    exact e5
+  · unfold zlSettledBlocks
+    simp only [← e1, ← e2, ← e3, ← e4, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true]
+    exact ⟨q1, q2, q3, q4, q5⟩
 
 theorem zlRootSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
     (mem : Heap) (CallOk : SRec → Prop) (hdr mode fuelIn : BitVec 64) (rs : List Reply)
@@ -85,7 +162,7 @@ theorem zlRootSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
   zl_words
   clear hok hlog
   refine ⟨hn1, hn3, (scoped_hash hhash192).1, ?_, ?_, ?_, ⟨_, _, _, hcall236⟩, ?_, ?_,
-    ⟨v319, v336, ⟨_, _, hcall288⟩, hn34, hn35, ⟨_, _, hcall304⟩, ?_⟩, ?_⟩
+    ⟨v319, v336, ⟨_, _, hcall288⟩, hn34, hn35, ⟨_, _, hcall304⟩, ?_⟩, ?_, ?_, ?_⟩
   · obtain ⟨e0, e1, e2, e3⟩ := hn13
     exact (hash256_of_words (u := (v202, v203, v204, v205)) (v := readHash4 mem hdr) e0 e1 e2 e3).symm.trans
       (scoped_hash hhash192).2
@@ -105,25 +182,27 @@ theorem zlRootSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
     exact (hash256_of_words (u := zeroHash256) (v := readHash4 mem (hdrBundle mem hdr + 8#64)) e0 e1 e2 e3).symm
   · obtain ⟨e0, e1, e2, e3⟩ := hn36
     exact hash256_of_words e0 e1 e2 e3
-  · intro hz
-    have hz : (mem ((mem (hdr + 2#64 ^^^ 1#64)).2 + 10#64)).2 >>> 48 = 0#64 := hz
-    zl_fire [hz] at halloc273 hhash327 hhash328
-    rw [readHash4_of_alloc halloc332.1 halloc332.2]
-    simp only [halloc273.1, halloc273.2, halloc272.1, halloc272.2] at hhash327 hhash328
-    have h1 := (scoped_hash hhash326).2
-    have h2 := (scoped_hash hhash327).2
-    have h3 := (scoped_hash hhash328).2
-    have h4 := (scoped_hash hhash330).2
-    have h5 := (scoped_hash hhash331).2
-    rw [h5]
-    unfold zlSettledRoot
-    dsimp only [readHash4]
-    change _ = H ((H _).1, _)
-    rw [show H (domZoleanPre, _) = _ from h1.symm]
-    dsimp only
-    rw [show H (v361, _) = _ from h2.symm]
-    dsimp only
-    rw [show H (v365, _) = _ from h3.symm, show H (domZoleanGoal, _) = _ from h4.symm]
+  · have fin : ∀ acc : BusAcc, ScopedSemSponge H Q ([v361, v362, v363, v364, acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2] ++
+          [v365, v366, v367, v368]) →
+        ScopedSemSponge H Q ([v365, v366, v367, v368, acc.2.1, acc.2.2, (mem ((mem (hdr + 2#64 ^^^ 1#64)).2 + 10#64)).1 &&& 0xFF#64, 0#64] ++
+          [v369, v370, v371, v372]) → _ := fun acc g2 g3 =>
+      settled_of_hashes (er := readHash4 mem hdr) (gh := readHash4 mem (hdr + 4#64)) (acc := acc) hhash326 g2 g3 hhash330 hhash331
+    by_cases hz : (mem ((mem (hdr + 2#64 ^^^ 1#64)).2 + 10#64)).2 >>> 48 = 0#64
+    · zl_fire [hz] at halloc273 hhash327 hhash328
+      simp only [halloc273.1, halloc273.2, halloc272.1, halloc272.2] at hhash327 hhash328
+      have h := fin zeroAcc hhash327 hhash328
+      exact ⟨zeroAcc, fun _ => rfl, fun hn => absurd hz hn, (readHash4_of_alloc halloc332.1 halloc332.2).trans h.1, h.2⟩
+    · zl_fire [hz] at hhash327 hhash328 he32
+      have h := fin (busAccAt mem (mem v300).2 (mem (v300 ^^^ 1#64)).1) hhash327 hhash328
+      exact ⟨_, fun h0 => absurd h0 hz, fun _ => ⟨_, _, ⟨_, _, he32⟩, rfl⟩, (readHash4_of_alloc halloc332.1 halloc332.2).trans h.1, h.2⟩
+  · have h := (scoped_hash hhash203).2
+    rw [hn13.1] at h
+    refine Prod.ext (hn14.trans (congrArg Prod.fst h)) (hn15.trans ?_)
+    rw [show v216 = _ from congrArg (fun t : Hash256 => t.2.1) h]
+    rfl
+  · have h := (scoped_hash hhash318).2
+    rw [hn36.1, hn36.2.1, hn36.2.2.1, hn36.2.2.2] at h
+    exact Prod.ext (hn37.trans (congrArg Prod.fst h)) (hn38.trans (congrArg (fun t : Hash256 => t.2.1) h))
 
 end PanZk.ZkLean.SemVmBookSound
 

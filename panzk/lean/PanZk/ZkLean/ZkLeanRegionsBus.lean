@@ -36,6 +36,14 @@ def busNext (H : Sponge64) (acc : BusAcc) (dirSlot schema : BitVec 64) (c : Dige
   let m := H (f.1 ^^^ (domDrgLinkA ^^^ 1#64), f.2.1, c.w4, c.w5, dirSlot, schema, c.lo.1, c.lo.2.2.1)
   (n, m.1, m.2.1)
 
+/-- The last block hashed for the first four words of `busNext`. -/
+def busNextBlock (H : Sponge64) (acc : BusAcc) (dirSlot schema : BitVec 64) (c : Digest48) : Block64 :=
+  let f := H (acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2, acc.2.1, acc.2.2, dirSlot, schema)
+  (f.1, f.2.1, f.2.2.1, f.2.2.2, c.lo.1, c.lo.2.1, c.lo.2.2.1, c.lo.2.2.2)
+
+theorem busNext_lo (H : Sponge64) (acc : BusAcc) (dirSlot schema : BitVec 64) (c : Digest48) :
+    (busNext H acc dirSlot schema c).1 = H (busNextBlock H acc dirSlot schema c) := rfl
+
 /-- The port record of slot `i`: `(dirSlot, schema, c4, c5)`, the witness at `+ 2`, the salt at `+ 4`. -/
 abbrev portPtr (mem : Heap) (arr i : BitVec 64) : BitVec 64 := (mem (arr + i)).2
 
@@ -62,6 +70,7 @@ def BusStepSpec (H : Sponge64) (Q : Block64 → Prop) (CallOk : SRec → Prop) (
     ∃ st' lo' hi', readHash4 mem st' = (arr, lo', hi', gh) ∧
       busAccAt mem lo' hi' =
         busNext H (busAccAt mem (mem st).2 (mem (st ^^^ 1#64)).1) (mem p).1 (mem p).2 (portCommit H mem p) ∧
+      Q (busNextBlock H (busAccAt mem (mem st).2 (mem (st ^^^ 1#64)).1) (mem p).1 (mem p).2 (portCommit H mem p)) ∧
       Called CallOk 3#64 (packW (i + 1#64) n) st' ret)
 
 theorem hash256_words {a0 a1 a2 a3 : BitVec 64} {h : Hash256} (e : (a0, a1, a2, a3) = h) :
@@ -103,7 +112,7 @@ theorem zlBusPortChainSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
     have f3 : H (v86 ^^^ (domDrgLinkA ^^^ 1#64), v87, v68, v69, (mem p).1, (mem p).2, v60, v62) = (v95, v96, v97, v98) := by
       rw [← hn9, ← hn10]; exact he15.2.symm
     refine ⟨⟨hn1, fun h => ?_, by rw [hC]; exact hn9.symm, by rw [hC]; exact hn10.symm, ?_⟩,
-      v101, v99, v100, readHash4_of_alloc he21.1 he21.2, ?_, ⟨_, _, he23⟩⟩
+      v101, v99, v100, readHash4_of_alloc he21.1 he21.2, ?_, ?_, ⟨_, _, he23⟩⟩
     · have h' : (mem (mem ((mem st).1 + (a0 &&& 4294967295#64))).2).1 &&& 1#64 = 0#64 := h
       zl_fire [h'] at hn2
       exact hash256_of_words hn2.1 hn2.2.1 hn2.2.2.1 hn2.2.2.2
@@ -118,6 +127,11 @@ theorem zlBusPortChainSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
       rw [f1]
       dsimp only
       rw [f2, f3, he17.1, he17.2, he19.1]
+    · rw [hC]
+      unfold busAccAt busNextBlock
+      dsimp only [readHash4] at f1 ⊢
+      rw [f1]
+      exact he13.1
   · refine ⟨fun _ => ?_, fun h => absurd h hlt⟩
     zl_fire [hlt]
 
@@ -131,7 +145,7 @@ def busFold (H : Sponge64) (mem : Heap) (arr : BitVec 64) : Nat → Nat → BusA
     busFold H mem arr (i + 1) k (busNext H acc (mem p).1 (mem p).2 (portCommit H mem p))
 
 /-- The contract of `R_3`: every port from `lo32 a0` on is checked, and the returned state holds the
-fold of their commitments. -/
+fold of their commitments, whose first four words are the hash of a block of `Q` if there was a port. -/
 def BusChainSpec (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (a0 st ret : BitVec 64) : Prop :=
   let i := (lo32 a0).toNat
   let n := (hi32 a0).toNat
@@ -139,7 +153,8 @@ def BusChainSpec (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (a0 st ret :
   let gh := (mem (st ^^^ 1#64)).2
   (∀ j : Nat, i ≤ j → j < n → BusPortOk H Q mem (BitVec.ofNat 64 j) (portPtr mem arr (BitVec.ofNat 64 j)) (readHash4 mem gh)) ∧
   ∃ lo' hi', readHash4 mem ret = (arr, lo', hi', gh) ∧
-    busAccAt mem lo' hi' = busFold H mem arr i (n - i) (busAccAt mem (mem st).2 (mem (st ^^^ 1#64)).1)
+    busAccAt mem lo' hi' = busFold H mem arr i (n - i) (busAccAt mem (mem st).2 (mem (st ^^^ 1#64)).1) ∧
+    (i < n → ∃ x, Q x ∧ (busAccAt mem lo' hi').1 = H x)
 
 /-- With no port left the chain returns its state. -/
 theorem busChain_done {H : Sponge64} {Q : Block64 → Prop} {CallOk : SRec → Prop} {mem : Heap} {a0 st ret : BitVec 64}
@@ -147,7 +162,7 @@ theorem busChain_done {H : Sponge64} {Q : Block64 → Prop} {CallOk : SRec → P
     BusChainSpec H Q mem a0 st ret := by
   have hlt : ¬ (lo32 a0).toNat < (hi32 a0).toNat := Nat.not_lt.mpr hge
   rw [hstep.1 hlt]
-  refine ⟨fun j hj hjn => absurd (Nat.lt_of_le_of_lt hj hjn) hlt, _, _, rfl, ?_⟩
+  refine ⟨fun j hj hjn => absurd (Nat.lt_of_le_of_lt hj hjn) hlt, _, _, rfl, ?_, fun h => absurd h hlt⟩
   rw [Nat.sub_eq_zero_of_le hge]; rfl
 
 /-- **The chain contract is inductive along the tail call**, which has one port less to go. -/
@@ -157,7 +172,7 @@ theorem busChain_tail {H : Sponge64} {Q : Block64 → Prop} {CallOk : SRec → P
       (hi32 a0').toNat - (lo32 a0').toNat = (hi32 a0).toNat - (lo32 a0).toNat - 1 → BusChainSpec H Q mem a0' st' ret') :
     BusChainSpec H Q mem a0 st ret := by
   obtain ⟨_, hcont⟩ := hstep
-  obtain ⟨hport, st', lo', hi', hst, hacc, hc⟩ := hcont hlt
+  obtain ⟨hport, st', lo', hi', hst, hacc, hq, hc⟩ := hcont hlt
   have hn := hi32_bound a0
   have hi1 : (lo32 a0 + 1#64).toNat = (lo32 a0).toNat + 1 := by
     rw [BitVec.toNat_add]; change ((lo32 a0).toNat + 1) % 2 ^ 64 = _; omega
@@ -175,13 +190,18 @@ theorem busChain_tail {H : Sponge64} {Q : Block64 → Prop} {CallOk : SRec → P
   have s3 : (mem (st' ^^^ 1#64)).1 = hi' := congrArg (fun h : Hash256 => h.2.2.1) hst
   have s4 : (mem (st' ^^^ 1#64)).2 = (mem (st ^^^ 1#64)).2 := congrArg (fun h : Hash256 => h.2.2.2) hst
   rw [s1, s2, s3, s4, hacc] at hr
-  obtain ⟨hall, lo'', hi'', hret, hfold⟩ := hr
-  refine ⟨fun j hj hjn => ?_, lo'', hi'', hret, ?_⟩
+  obtain ⟨hall, lo'', hi'', hret, hfold, hlast⟩ := hr
+  refine ⟨fun j hj hjn => ?_, lo'', hi'', hret, ?_, fun _ => ?_⟩
   · by_cases h : j = (lo32 a0).toNat
     · subst h; rw [bv64_ofNat_toNat]; exact hport
     · exact hall j (by omega) hjn
   · have hk : (hi32 a0).toNat - (lo32 a0).toNat = ((hi32 a0).toNat - ((lo32 a0).toNat + 1)) + 1 := by omega
     rw [hfold, hk, busFold, bv64_ofNat_toNat]
+  · by_cases h : (lo32 a0).toNat + 1 < (hi32 a0).toNat
+    · exact hlast h
+    · refine ⟨_, hq, ?_⟩
+      rw [hfold, show (hi32 a0).toNat - ((lo32 a0).toNat + 1) = 0 by omega]
+      rfl
 
 end PanZk.ZkLean.SemVmBookSound
 

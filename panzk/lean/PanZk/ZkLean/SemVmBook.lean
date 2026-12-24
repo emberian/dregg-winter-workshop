@@ -2680,106 +2680,53 @@ def zlRootSrc : SemSrc := SP.region 0 "zklean_root" 2 do
   let (st0, st1, st2, st3) ← hash8 one bph0 bph1 bph2 bph3 bg0 bg1 bg2 bg3
   SP.hashAlloc one st0 st1 st2 st3
 
-/-- **`R_15: reflect_upgrade`** (`cost = 2`, "Animating the Ghosts" Composition #2):
-1. Runs an in-VM upgrade transformation on `synthCmdWord` (`arg1`: `opMode = 1` transforms
-   iterative `spendIter` `act = 4` into O(1) batch `spendBatch` `act = 3` and enforces `onExpired = refuse`;
-   `opMode = 0` evaluates `(aS, aE, aN, aX)` directly);
-2. Reflects the synthesized `CodeTerm` into `ZkLean`'s `exprRoot`, **explicitly enforcing closed
-   constructor normal form `isCtorNF == 1` (Fable `T3`)** and verifying the exact constructor spine
-   `Code.mk aS aE aN aX` and goal `FloorStatement code`;
-3. Calls `R_0: zklean_root` (`modeFlag = 1`) in the **same `sem_vm` transaction** to verify the
-   hidden ZK proof of `FloorStatement code` (`Refines ∧ Live`)! -/
-def zlReflectUpgradeSrc : SemSrc := SP.region 15 "reflect_upgrade" 2 do
+/-- How many arguments a goal that `R_15` reflects may have. -/
+def reflectMax : Nat := 12
+
+/-- One position of `R_15`, counted from the outside: position `j` is the `j`th argument from the end. While `j < n` the
+handle `cur` must be an application whose argument is a closed constructor normal form with the hash at `refPtr + 2 + 2 j`;
+the result is the handle of its function. From `n` on the handle passes unchanged. -/
+def reflectArg (one openEntId refPtr n bundlePtr : Nat) (cur j : Nat) : SP Nat := do
+  let on ← SP.ltu (← SP.const (BitVec.ofNat 64 j)) n
+  let app ← SP.call on openEntId cur bundlePtr
+  let (mApp, _, kids, _) ← SP.hashRead on app
+  requireEqWhen on (← SP.and mApp (← SP.const 0xFF#64)) (← SP.const 4#64)
+  let (fIdx, argIdx) ← split32 kids
+  let arg ← SP.call on openEntId argIdx bundlePtr
+  let (mArg, _) ← SP.consRead on arg
+  -- the whole word above the tag, `fv` and `lp` bits: normal form, no bound variable, no free variable
+  requireEqWhen on (← SP.shr mArg 10) one
+  let got ← SP.hashRead on (← SP.addK arg 2#64)
+  let want ← SP.hashRead on (← SP.addK refPtr (BitVec.ofNat 64 (2 * j + 2)))
+  requireHashEqWhen on got want
+  SP.mux on fIdx cur
+
+/-- **`R_15: reflect_goal`** (`cost = 2`): the goal of a certificate is a named constant applied to closed constructor
+normal forms with named hashes. The header at `arg0` is `(zlHdrPtr, n, goalIdx, formerId)` followed by the hashes of the `n`
+arguments, the last argument first, `1 ≤ n ≤ 12`. No argument is opened: `R_6` and `R_7` have checked its normal-form bit
+and its hash. The goal is the one that the root region, called in the same run with mode `1`, checks. -/
+def zlReflectSrc : SemSrc := SP.region 15 "reflect_goal" 2 do
   let one ← SP.const 1#64
   let rootId ← SP.const 0#64
   let openEntId ← SP.const 12#64
   let m8 ← SP.const 0xFF#64
   let refPtr ← SP.arg0
-  let cmdWord ← SP.arg1
-  -- Unpack `cmdWord = opMode | (inS << 8) | (inE << 16) | (inN << 24) | (inX << 32)`:
-  let opMode ← SP.and cmdWord m8
-  let inS ← SP.and (← SP.shr cmdWord 8) m8
-  let inE ← SP.and (← SP.shr cmdWord 16) m8
-  let inN ← SP.and (← SP.shr cmdWord 24) m8
-  let inX ← SP.and (← SP.shr cmdWord 32) m8
-  let isOpt ← SP.eq opMode one
-  let isRaw ← SP.isZero opMode
-  requireMask (← SP.or isRaw isOpt)
-  -- In-VM upgrade transform: when `isOpt` and `inN == 4 (spendIter)`, emit `effN = 3 (spendBatch)` and `effX = 0 (refuse)`!
-  let z ← SP.const 0#64
-  let nIsIter ← SP.eq inN (← SP.const 4#64)
-  let optN ← SP.mux nIsIter (← SP.const 3#64) inN
-  let effS := inS
-  let effE := inE
-  let effN ← SP.mux isOpt optN inN
-  let effX ← SP.mux isOpt z inX
-  -- Read reflection header: `(zlHeaderPtr, codeExprIdx, goalExprIdx, floorHeadConstId)` + ctor id table:
-  let (zlHdrPtr, codeIdx, goalIdx, floorHeadId) ← SP.hashRead one refPtr
-  let (codeMkId, act0Id, act1Id, act2Id) ← SP.hashRead one (← SP.addK refPtr 2#64)
-  let (act3Id, act4Id, _, _) ← SP.hashRead one (← SP.addK refPtr 4#64)
+  let (zlHdrPtr, n, goalIdx, formerId) ← SP.hashRead one refPtr
+  requireLt (← SP.subK n 1#64) (← SP.const (BitVec.ofNat 64 reflectMax))
   let (_, _, _, bundlePtr) ← SP.hashRead one (← SP.addK zlHdrPtr 2#64)
-  -- Map `eff ∈ 0..4` to expected `Act` constructor constant ID:
-  let mapAct (actCode : Nat) : SP Nat := do
-    requireLt actCode (← SP.const 5#64)
-    let c0 ← SP.eq actCode z
-    let c1 ← SP.eq actCode one
-    let c2 ← SP.eq actCode (← SP.const 2#64)
-    let c3 ← SP.eq actCode (← SP.const 3#64)
-    SP.mux c0 act0Id (← SP.mux c1 act1Id (← SP.mux c2 act2Id (← SP.mux c3 act3Id act4Id)))
-  let expIdS ← mapAct effS
-  let expIdE ← mapAct effE
-  let expIdN ← mapAct effN
-  let expIdX ← mapAct effX
-  -- Open `E[codeIdx]` and enforce Fable `T3` Closed Constructor Normal Form (`isCtorNF == 1`, `rng == 0`, `fv == 0`, `lp == 0`)!
-  let cData ← SP.call one openEntId codeIdx bundlePtr
-  let (mCode, _, kidsCode, _) ← SP.hashRead one cData
-  requireEq (← SP.and mCode m8) (← SP.const 4#64)
-  requireEq (← SP.and (← SP.shr mCode 10) one) one -- `isCtorNF == 1`!
-  requireEq (← SP.shr mCode 16) z                  -- `bvarRange == 0` and `fvb == 0`!
-  let (ap3Idx, argXIdx) ← split32 kidsCode
-  let ap3D ← SP.call one openEntId ap3Idx bundlePtr
-  let (mAp3, _, kidsAp3, _) ← SP.hashRead one ap3D
-  requireEq (← SP.and mAp3 m8) (← SP.const 4#64)
-  let (ap2Idx, argNIdx) ← split32 kidsAp3
-  let ap2D ← SP.call one openEntId ap2Idx bundlePtr
-  let (mAp2, _, kidsAp2, _) ← SP.hashRead one ap2D
-  requireEq (← SP.and mAp2 m8) (← SP.const 4#64)
-  let (ap1Idx, argEIdx) ← split32 kidsAp2
-  let ap1D ← SP.call one openEntId ap1Idx bundlePtr
-  let (mAp1, _, kidsAp1, _) ← SP.hashRead one ap1D
-  requireEq (← SP.and mAp1 m8) (← SP.const 4#64)
-  let (mkIdx, argSIdx) ← split32 kidsAp1
-  -- Verify constructor leaves `Code.mk`, `aS`, `aE`, `aN`, `aX` (each already authenticated as `ConstKind.ctor` in `EnvRoot` by `isCtorNF == 1`!):
-  let checkCtorLeaf (eIdx expId : Nat) : SP Unit := do
-    let d ← SP.call one openEntId eIdx bundlePtr
-    let (m, cid, _, _) ← SP.hashRead one d
-    requireEq (← SP.and m m8) (← SP.const 3#64)
-    requireEq (← SP.and (← SP.shr m 10) one) one
-    requireEq cid expId
-  checkCtorLeaf mkIdx codeMkId
-  checkCtorLeaf argSIdx expIdS
-  checkCtorLeaf argEIdx expIdE
-  checkCtorLeaf argNIdx expIdN
-  checkCtorLeaf argXIdx expIdX
-  -- Verify `E[goalIdx] = .app (.const floorHeadId []) E[codeIdx]`:
-  let gData ← SP.call one openEntId goalIdx bundlePtr
-  let (mGoal, _, kidsGoal, _) ← SP.hashRead one gData
-  requireEq (← SP.and mGoal m8) (← SP.const 4#64)
-  let (headIdx, gArgIdx) ← split32 kidsGoal
-  requireEq gArgIdx codeIdx
+  let headIdx ← (List.range reflectMax).foldlM (reflectArg one openEntId refPtr n bundlePtr) goalIdx
   let hData ← SP.call one openEntId headIdx bundlePtr
-  let (mHead, headCid, _, auxHead) ← SP.hashRead one hData
+  let (mHead, headId, _, auxHead) ← SP.hashRead one hData
   requireEq (← SP.and mHead m8) (← SP.const 3#64)
-  requireEq headCid floorHeadId
+  requireEq headId formerId
   let (_, headUlst) ← split32 auxHead
   let headLvl ← SP.call one openEntId (← SP.or headUlst (← SP.const 0x100000000#64)) bundlePtr
   let (mHeadLvl, _) ← SP.consRead one headLvl
   requireEq (← SP.and mHeadLvl m8) (← SP.const 5#64)
-  -- Verify `goalIdx` is the exact goal checked by `R_0: zklean_root` (`zlHdrPtr + 4` holds `zlGoalHash`):
+  let gData ← SP.call one openEntId goalIdx bundlePtr
   let gHash ← SP.hashRead one (← SP.addK gData 2#64)
   let zlGoalHash ← SP.hashRead one (← SP.addK zlHdrPtr 4#64)
   requireHashEq gHash zlGoalHash
-  -- Call `R_0: zklean_root` (`modeFlag = 1`) in the SAME `sem_vm` transaction!
   SP.call one rootId zlHdrPtr one
 
 /-- **The 24-Region Narrow Ragged `ZkLeanSemVm` Book (`zklean_semvm.sembook`).**
@@ -2806,7 +2753,7 @@ def zkLeanSemBook : SemBook :=
       zlOpenEntrySrc,        -- R_12
       zlGetPremiseSrc,       -- R_13
       zlCheckNatMulSrc,      -- R_14
-      zlReflectUpgradeSrc,   -- R_15
+      zlReflectSrc,          -- R_15
       zlCheckLvlListEqSrc    -- R_16
     ] ++ PanZk.ZkLean.InductiveKernelCheck.indCheckSemBookRegions }
 

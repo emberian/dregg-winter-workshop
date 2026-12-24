@@ -3,8 +3,8 @@ import PanZk.ToolCall.Shapes
 
 /-! # `PanZk.ToolCall.Episode` — an operatorless agent's tool calls in one episode, sealed
 
-An operatorless agent (`CommonsMind`, `panzk-zkvm`'s `commons_mind` and `dreggference-node`'s
-`open_agent`) has no key and no operator. One episode of it is one keeper step: the host seals the
+An operatorless agent (`panzk-zkvm`'s `commons_mind` and `dreggference-node`'s `open_agent`; on a
+ledger, `PanZk.Zkvm.SovereignAgent`, whose `carriers_choose_nothing` is about these episodes) has no key and no operator. One episode of it is one keeper step: the host seals the
 agent's mail, a beacon fixes the seed, and the thought is a function of the prompt and the seed
 (proved, or signed by a bonded worker). Nobody chooses it. This file says which tool calls that
 thought makes and what a sealed run of them establishes.
