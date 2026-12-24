@@ -6,7 +6,7 @@
 //! account here. A deposit to an address with no account would make one that nobody can spend from, where the ledger runs no programs.
 //!
 //! **A bond for strangers.** `POST /faucet/stake` gives an address the vault's least bond of the network's test token, once, so that anybody can stake. The address has a token account already,
-//! which its owner opened. These payments have a file of their own beside the other, `<ledger>.stakes`, and their own number for each day.
+//! which its owner opened. Where stakes vote it gives none ([`NetworkManifest::holders`]). These payments have a file of their own beside the other, `<ledger>.stakes`, and their own number for each day.
 //!
 //! **Solana for wallets.** `POST /solana` makes one of the calls of Solana's RPC that a wallet needs ([`CALLS`]) with the provider's key, which stays here. Wallets
 //! ask the public RPC first and come here when it has no room for them. It costs the provider's account, so a day has [`CALLS_A_DAY`] of them, beside what the front
@@ -48,6 +48,7 @@ use crate::credentials::Owed;
 use crate::l1::{Fate, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, Unlanded};
 use crate::net::{Reply, refuse, reply};
 
+pub(crate) const VOTES: &str = "this is a network of many producers, whose stakes vote, and it has no way yet to learn the key of a new one: a stake that never votes would hold it up";
 /// Kept for the fees of the faucet itself.
 const FLOOR: u64 = 10_000_000;
 const DAY: u64 = 86_400;
@@ -55,18 +56,20 @@ const DAY: u64 = 86_400;
 const LOOKS_BACK: u64 = 64;
 const ASKS: u32 = 5;
 /// What a wallet and the pages ask Solana, and nothing that lists or searches.
-const CALLS: [&str; 9] = [
-    "getAccountInfo", "getBalance", "getLatestBlockhash", "getMinimumBalanceForRentExemption", "getSignatureStatuses", "getSignaturesForAddress", "getTransaction",
+const CALLS: [&str; 10] = [
+    "getAccountInfo", "getMultipleAccounts", "getBalance", "getLatestBlockhash", "getMinimumBalanceForRentExemption", "getSignatureStatuses", "getSignaturesForAddress", "getTransaction",
     "sendTransaction", "simulateTransaction",
 ];
 pub(crate) const CALLS_A_DAY: u32 = 100_000;
+/// Accounts that one call names: the batches that one settlement can be of, whose record is with one of them. Each counts as a call.
+const MOST_NAMED: usize = crate::l1::MOST_ACCOUNTS;
 /// The most of an account's data that one call brings: more than any account that crosses to a vault has. Solana's have up to ten megabytes, and whoever asks names the account.
 const MOST_DATA: u64 = 64 << 10;
 /// The largest request: a transaction of 4,096 bytes in base 64, with its call.
 pub(crate) const CALL_BYTES: usize = 8 << 10;
 
-/// A call of Solana's RPC by a wallet: its method and its parameters, if it is one of [`CALLS`].
-fn wallet_call(body: &[u8]) -> Result<(String, Value), &'static str> {
+/// A call of Solana's RPC by a wallet: its method and its parameters, if it is one of [`CALLS`], and for how many it counts.
+fn wallet_call(body: &[u8]) -> Result<(String, Value, u32), &'static str> {
     #[derive(Deserialize)]
     struct Call {
         method: String,
@@ -78,14 +81,18 @@ fn wallet_call(body: &[u8]) -> Result<(String, Value), &'static str> {
     if !CALLS.contains(&c.method.as_str()) || c.params.len() > 2 || accounts {
         return Err("not a call that this network makes for wallets");
     }
-    if c.method == "getAccountInfo" && !c.params.is_empty() {
+    let named = if c.method == "getMultipleAccounts" { c.params.first().and_then(Value::as_array).map_or(0, Vec::len) } else { 1 };
+    if !(1..=MOST_NAMED).contains(&named) {
+        return Err("no accounts, or more than one call names");
+    }
+    if matches!(c.method.as_str(), "getAccountInfo" | "getMultipleAccounts") && !c.params.is_empty() {
         c.params.resize(2, json!({}));
         let slice = c.params[1].as_object_mut().ok_or("a call whose settings are none")?.entry("dataSlice").or_insert_with(|| json!({ "offset": 0, "length": MOST_DATA }));
         if slice["length"].as_u64().is_none_or(|n| n > MOST_DATA) {
             return Err("more of an account than this network reads for wallets");
         }
     }
-    Ok((c.method, c.params.into()))
+    Ok((c.method, c.params.into(), named as u32))
 }
 
 /// The account and the lamports of `/pay/<account>/<lamports>`, the account as Solana writes an address.
@@ -220,6 +227,8 @@ struct Faucet {
     l1: SolanaRpcL1Client,
     node: String,
     me: [u8; 32],
+    /// Whether a stake is a vote, on a network of many producers.
+    votes: bool,
     /// The picture that a wallet shows beside a request to pay.
     icon: String,
     o: FaucetOptions,
@@ -308,6 +317,9 @@ impl Faucet {
 
     /// Give `to` the least bond of the network's token.
     fn stake(&self, to: [u8; 32]) -> Result<Value, String> {
+        if self.votes {
+            return Err(VOTES.into());
+        }
         let bond = self.l1.observe_vault()?.min_bond;
         let can = || {
             if self.l1.dregg(&to)?.is_none() {
@@ -426,7 +438,7 @@ impl Faucet {
     }
 
     /// Make a wallet's call, and answer as Solana does.
-    fn call(&self, method: &str, params: Value) -> Value {
+    fn call(&self, method: &str, params: Value, counts: u32) -> Value {
         {
             let mut c = self.calls.lock().unwrap_or_else(|e| e.into_inner());
             let day = now() / DAY;
@@ -436,8 +448,9 @@ impl Faucet {
             if c.1 >= CALLS_A_DAY {
                 return json!({ "error": { "code": 429, "message": "this network has asked Solana all it may today" } });
             }
-            c.1 += 1;
-            if c.1 == CALLS_A_DAY / 2 {
+            let before = c.1;
+            c.1 += counts;
+            if before < CALLS_A_DAY / 2 && c.1 >= CALLS_A_DAY / 2 {
                 eprintln!("wallets have asked for half of the {CALLS_A_DAY} calls of Solana that a day has");
             }
         }
@@ -501,7 +514,7 @@ impl Faucet {
                     return refuse(StatusCode::BAD_REQUEST, "a body that is no request");
                 };
                 match wallet_call(&body.to_bytes()) {
-                    Ok((method, params)) => match tokio::task::spawn_blocking(move || self.call(&method, params)).await {
+                    Ok((method, params, counts)) => match tokio::task::spawn_blocking(move || self.call(&method, params, counts)).await {
                         Ok(v) => reply(StatusCode::OK, v.to_string().into_bytes(), true),
                         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
                     },
@@ -530,7 +543,7 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     let stakes = Paid::open(Path::new(&beside))?;
     // The site is where the node is, without the node's path.
     let site = m.public_url.as_deref().map_or("", |u| u.trim_end_matches('/').trim_end_matches("/node"));
-    let icon = format!("{site}/solana2.svg");
+    let (icon, votes) = (format!("{site}/solana2.svg"), m.producers.is_some());
     let (node, network, key) = (m.light_client_url.trim_end_matches('/').to_string(), m, o.key_file.clone());
     // It pays into a vault, so it is of the vault's network or it does not begin.
     let open = move || {
@@ -542,7 +555,7 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     let l1 = tokio::task::spawn_blocking(open).await.map_err(|e| e.to_string())??;
     let listener = tokio::net::TcpListener::bind(&o.bind_addr).await.map_err(|e| format!("{}: {e}", o.bind_addr))?;
     eprintln!("{} pays at http://{}/faucet", solana_address::Address::new_from_array(me), o.bind_addr);
-    let f = Arc::new(Faucet { l1, node, me, icon, o, paid: Mutex::new(paid), stakes: Mutex::new(stakes), pays: Mutex::new(()), calls: Mutex::default() });
+    let f = Arc::new(Faucet { l1, node, me, votes, icon, o, paid: Mutex::new(paid), stakes: Mutex::new(stakes), pays: Mutex::new(()), calls: Mutex::default() });
     let pays = f.clone();
     std::thread::Builder::new().name("pays-out".into()).spawn(move || pays.pays_out()).map_err(|e| e.to_string())?;
     let settles = f.clone();
@@ -557,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_wallet_has_its_calls_and_no_others() {
-        let (method, params) = wallet_call(br#"{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["a",{"commitment":"confirmed"}]}"#).unwrap();
+        let (method, params, _) = wallet_call(br#"{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["a",{"commitment":"confirmed"}]}"#).unwrap();
         assert_eq!((method.as_str(), params.as_array().unwrap().len()), ("getBalance", 2));
         assert!(wallet_call(br#"{"method":"getLatestBlockhash"}"#).is_ok());
         // Of an account of any size it brings the beginning.
@@ -565,6 +578,11 @@ mod tests {
             assert_eq!(wallet_call(b.as_bytes()).unwrap().1[1]["dataSlice"], json!({ "offset": 0, "length": MOST_DATA }), "{b}");
         }
         assert_eq!(wallet_call(br#"{"method":"getAccountInfo","params":["a",{"dataSlice":{"offset":5,"length":8}}]}"#).unwrap().1[1]["dataSlice"]["length"], 8);
+        // The records of a settlement of many batches, each counted.
+        let many = |n: usize| wallet_call(json!({ "method": "getMultipleAccounts", "params": [vec!["a"; n], { "encoding": "base64" }] }).to_string().as_bytes());
+        let (_, params, counts) = many(64).unwrap();
+        assert_eq!((counts, &params[1]["dataSlice"]), (64, &json!({ "offset": 0, "length": MOST_DATA })));
+        assert!(many(0).is_err() && many(MOST_NAMED + 1).is_err());
         for b in [r#"{"method":"getProgramAccounts","params":["a"]}"#, r#"{"method":"requestAirdrop","params":["a",1]}"#, r#"[{"method":"getBalance"}]"#, r#"{"method":"getBalance","params":[1,2,3]}"#, "x", r#"{"method":"getAccountInfo","params":["a",{"dataSlice":{"offset":0,"length":10000000}}]}"#,
             r#"{"method":"getAccountInfo","params":["a",null]}"#, r#"{"method":"simulateTransaction","params":["a",{"accounts":{"addresses":["a"]}}]}"#] {
             assert!(wallet_call(b.as_bytes()).is_err(), "{b}");

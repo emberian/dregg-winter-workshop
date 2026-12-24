@@ -354,6 +354,7 @@ pub fn run(ops: Ops) -> Result<(), String> {
             let m = NetworkManifest::load(&by.manifest)?;
             let behind = behind.map(|k| k.to_bytes());
             if l1.staker(&me)?.is_none() {
+                not_a_vote(&m)?;
                 has_tokens(&l1, &m, &me, amount.unwrap_or(m.min_bond))?;
                 return said(first_stake(&l1, &m, &me, amount, behind)?);
             }
@@ -806,12 +807,15 @@ fn has_tokens<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, me: &[u8; 32],
     }
 }
 
+/// Stakes are the votes on a network of producers, and no node knows a key that a new one would vote with: it would count in the total and vote for nothing, and with a third of the total nothing is
+/// final any more.
+fn not_a_vote(m: &NetworkManifest) -> Result<(), String> {
+    if m.producers.is_some() { Err(crate::faucet::VOTES.into()) } else { Ok(()) }
+}
+
 /// The first stake of somebody who has none in this vault.
 pub(crate) fn first_stake<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, me: &[u8; 32], amount: Option<u64>, behind: Option<[u8; 32]>) -> Result<String, String> {
-    // Stakes are the votes there, and no node knows a key that this one would vote with: it would count in the total and vote for nothing, and with a third of the total nothing is final any more.
-    if m.producers.is_some() {
-        return Err("this is a network of many producers, whose stakes vote, and it has no way yet to learn the key of a new one: a stake that never votes would hold it up".into());
-    }
+    not_a_vote(m)?;
     let to = behind.unwrap_or(*me);
     let units = l1.stake_behind(amount.unwrap_or(l1.observe_vault()?.min_bond), &[0; 4], &to)?;
     Ok(format!("{} has {} at stake, behind {} ({units} units)", Pubkey::new_from_array(*me), staker(l1, me)?.bonded, Pubkey::new_from_array(to)))

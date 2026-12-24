@@ -18,12 +18,12 @@ function played(net, list = []) {
     if (r.accountAt) return HERE;
     if (r.verifyLight) return { seq: String(net.batches - 1), postState: "s", signers: 3, soundnessBits: 80 };
     if (r.verifyAccount) return { mine: true, held: null, plain: false, nonce: "1", commitment: h(50), lamports: "9000000" };
-    if (r.exits) return r.exits.of.exits.flatMap((x, index) => x.to === r.exits.to ? [{ index, claimed: false }] : []);
-    if (r.places) return { vault: base58, batch: base58 };
+    if (r.exits) return r.exits.of.exits.flatMap((x, index) => x.to === r.exits.to ? [index] : []);
+    if (r.places) return { vault: base58, records: [base58] };
     throw new Error("not played: " + JSON.stringify(r).slice(0, 200));
   } };
   const wallet = { core, account: { address: base58, publicKey: ME }, network: async () => network, pins: async () => ({}), lists: () => ({ get: async k => structuredClone(store.get(k)), set: async (k, v) => { store.set(k, structuredClone(v)); } }),
-    approve: async () => ({ signature: "aa" }), holdings: async () => [], claims: async () => [], oneTimeKey: async () => h(32), readsLetters: () => false, letters: async () => [] };
+    approve: async () => ({ signature: "aa" }), holdings: async () => [], claims: async () => [], oneTimeKey: async () => h(32), madeOneTime: async () => {}, readsLetters: () => false, letters: async () => [] };
   globalThis.fetch = async (url, init) => {
     const { pathname, port } = new URL(url), say = ok => new Response(JSON.stringify({ ok }));
     if (port === "1") {

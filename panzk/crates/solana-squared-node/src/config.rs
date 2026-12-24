@@ -387,17 +387,18 @@ impl NetworkManifest {
         if self.sealer_pubkey_hex.is_empty() { Ok(None) } else { decode_hex_exact("sealer_pubkey_hex", &self.sealer_pubkey_hex).map(Some) }
     }
 
-    /// Who holds `$DREGG` from the start, and how much: the operator or every producer, to stake, and the faucet, for whoever else wants to.
+    /// Who holds `$DREGG` from the start, and how much: the operator, to stake, and the faucet, for whoever else wants to. Where stakes vote, every producer and nobody else: a bond says
+    /// nothing of a key to vote with, so a third of the table in the hands of strangers would end the network for good. What anybody else has there, a producer gave it.
     pub(crate) fn holders(&self) -> Result<Vec<([u8; 32], u64)>, String> {
         /// Bonds that a holder can put up one after another.
         const BONDS: u64 = 5;
         /// Strangers whom the faucet can give a bond.
         const STRANGERS: u64 = 10_000;
         let of = |n: u64, times: u64| n.checked_mul(times).ok_or_else(|| "a stake that is too large".to_string());
-        let mut all: Vec<([u8; 32], u64)> = match &self.producers {
-            None => vec![(self.operator_pubkey()?, of(self.min_bond, BONDS)?)],
-            Some(p) => p.keys()?.into_iter().zip(&p.list).map(|(k, e)| Ok((k, of(e.stake, BONDS)?))).collect::<Result<_, String>>()?,
-        };
+        if let Some(p) = &self.producers {
+            return p.keys()?.into_iter().zip(&p.list).map(|(k, e)| Ok((k, of(e.stake, BONDS)?))).collect();
+        }
+        let mut all = vec![(self.operator_pubkey()?, of(self.min_bond, BONDS)?)];
         if !self.faucet_pubkey_hex.is_empty() {
             all.push((decode_hex_exact("faucet_pubkey_hex", &self.faucet_pubkey_hex)?, of(self.min_bond, STRANGERS)?));
         }
