@@ -49,6 +49,9 @@ dependencies = [
 [[package]]
 name = "dsig-field"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "dsig-solana-wire"
