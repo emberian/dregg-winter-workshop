@@ -92,9 +92,17 @@ impl L1 {
         self.send_in(&[self.ix(accounts, [&[note_out::OPEN][..], &salt.to_le_bytes(), begun].concat())], false, 1_400_000)
     }
 
+    /// An item is in the transaction, or, when it has no room for it, in an account.
     fn note_item(&mut self, salt: u64, item: &[u8]) -> TransactionResult {
-        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.note_run(salt))];
-        self.send_in(&[self.ix(accounts, [&[note_out::ITEMS, 0][..], item].concat())], false, 1_400_000)
+        let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.note_run(salt))];
+        if item.len() <= 3_000 {
+            return self.send_in(&[self.ix(accounts, [&[note_out::ITEMS, 0][..], item].concat())], false, 1_400_000);
+        }
+        let from = Pubkey::new_from_array([0xF7; 32]);
+        let lamports = self.svm.minimum_balance_for_rent_exemption(item.len());
+        self.svm.set_account(from, SvmAccount { lamports, data: item.to_vec(), owner: Pubkey::default(), executable: false, rent_epoch: u64::MAX }).unwrap();
+        accounts.push(ro(from));
+        self.send_in(&[self.ix(accounts, [&[note_out::ITEMS, 1][..], &0u32.to_le_bytes(), &(item.len() as u32).to_le_bytes()].concat())], false, 1_400_000)
     }
 
     /// A run that reads all of `items`: the units of each call, the first of them the opening.
@@ -136,7 +144,14 @@ fn notes_leave_the_frozen_vault() {
     let leaves: Vec<[u8; 32]> = [&ann, &ben, &cat].iter().map(|o| o.note.commitment()).collect();
     // The third note was spent in epoch 2, and somebody's in epoch 5, where the account was when the ledger ended.
     let spent = made.nullifier(&cat).unwrap();
-    let s = Shielded::restore(key, inst, address, 0, &leaves, made.anchors().to_vec(), &[(spent, 2), ([0x99; 32], 5)], 5).unwrap();
+    // It keeps as many roots as an account may: the vault reads them all.
+    let older = (made.anchors().len()..note_out::ANCHORS).map(|i| {
+        let mut a = [0xA7; 32];
+        a[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        a
+    });
+    let anchors: Vec<[u8; 32]> = older.chain(made.anchors().iter().copied()).collect();
+    let s = Shielded::restore(key, inst, address, 0, &leaves, anchors, &[(spent, 2), ([0x99; 32], 5)], 5).unwrap();
 
     let mut accounts: Vec<(Root, Account)> = chain.ledger.accounts().map(|(k, a)| (*k, a.clone())).collect();
     accounts.push((address, step::account(&step::claims::vk_of(&VkDesc::Shielded(key)), &s.commitment())));

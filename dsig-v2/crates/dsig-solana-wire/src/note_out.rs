@@ -34,8 +34,11 @@ pub type D50 = [u8; 50];
 /// The top level of the nullifiers' ladder and the depth of a block's tree (the engine's `LADDER_LEVELS`, `LADDER_DEPTH`).
 pub const LEVELS: u32 = 8;
 pub const TREE: usize = 16;
-/// Roots a note may be spent under, at most.
-pub const ANCHORS: usize = 32;
+/// Roots a note may be spent under: the account keeps the last ones, one a leg, and an offer that waits is good while its root is kept. The engine keeps as many.
+pub const ANCHORS: usize = 256;
+/// Bytes of the notes' state with every root, as [`NoteOut::items`] reads it. More than a transaction has: an account brings them.
+pub const STATE_LEN: usize = 50 + 2 + 32 * ANCHORS + 32 + 2 * 50 + 66 * (LEVELS as usize + 1) + 32;
+const _: () = assert!(ANCHORS <= u16::MAX as usize && STATE_LEN <= crate::crossing::MAX_DATA);
 
 /// Begin a run ([`NoteOut::open`]). Data: a salt of eight bytes, then `open`'s. Accounts: payer (signer), the frozen vault, the run, system program.
 pub const OPEN: u8 = 90;
@@ -393,12 +396,12 @@ impl NoteOut {
     }
 
     /// The notes' state, which is what the account's commitment is of (the engine's `View::commitment`). Data: the digest of the notes' tree as
-    /// it grows; how many roots a note may be spent under (one byte), and each; of the nullifiers (the engine's `RoutedVerifier::commitment`)
+    /// it grows; how many roots a note may be spent under (two bytes), and each; of the nullifiers (the engine's `RoutedVerifier::commitment`)
     /// the ladder's levels and its trees' depth, the first epoch and the current one, the digests of the two active epochs' values, the open
     /// block of each level (its number, root and next free slot), and the root of the map of closed blocks.
     fn state(&mut self, r: &mut Reader<'_>) -> Res {
         let notes = shape(r.take(50))?;
-        let n = shape(r.u8())? as usize;
+        let n = u16::from_le_bytes(shape(r.take(2))?.try_into().expect("2 bytes")) as usize;
         if n > ANCHORS {
             return Err(Refused::Shape);
         }
@@ -626,7 +629,7 @@ mod tests {
                 let (run, root) = if l == 0 { (1u64, tree(&gaps(&self.epochs[1])).0) } else { (0, fresh) };
                 [&run.to_le_bytes()[..], &root, &2u64.to_le_bytes()].concat()
             }).collect();
-            [&[3; 50][..], &[self.anchors.len() as u8], self.anchors.as_flattened(), &head, &[4; 50], &[5; 50], &open, &self.closed().0].concat()
+            [&[3; 50][..], &(self.anchors.len() as u16).to_le_bytes(), self.anchors.as_flattened(), &head, &[4; 50], &[5; 50], &open, &self.closed().0].concat()
         }
 
         /// The map of closed blocks, with the block of epoch 0 below two branches: its root, and what shows the block in it.
@@ -772,15 +775,28 @@ mod tests {
         // A root the state does not keep; a state the account is not at, in each of its parts.
         let notes = w.notes();
         assert_eq!(w.open(400, &[0x54; 32], &NFS).unwrap().items(&Stand, &notes), Err(Refused::Anchor));
-        for at in [0, 51, 52, 51 + 96, 51 + 96 + 16, 51 + 96 + 24, 51 + 96 + 32, 51 + 96 + 82, 51 + 96 + 132, 51 + 96 + 140, notes.len() - 1] {
+        for at in [0, 52, 53, 52 + 96, 52 + 96 + 16, 52 + 96 + 24, 52 + 96 + 32, 52 + 96 + 82, 52 + 96 + 132, 52 + 96 + 140, notes.len() - 1] {
             let mut other = notes.clone();
             other[at] ^= 1;
             assert_eq!(w.open(400, &[0x52; 32], &NFS).unwrap().items(&Stand, &other), Err(Refused::State), "byte {at} of the state");
         }
         let mut fewer = notes.clone();
         fewer[50] = 2;
-        fewer.drain(51 + 64..51 + 96);
+        fewer.drain(52 + 64..52 + 96);
         assert_eq!(w.open(400, &[0x52; 32], &NFS).unwrap().items(&Stand, &fewer), Err(Refused::State));
+    }
+
+    /// An account that keeps all the roots it may is read, under its oldest and its newest; one with a root more is not.
+    #[test]
+    fn every_root_an_account_may_keep_is_read() {
+        let of = |n: usize| World::new(1_000, [vec![], vec![]], (0..n as u32).map(|i| { let mut a = [0x51; 32]; a[..4].copy_from_slice(&i.to_le_bytes()); a }).collect());
+        let w = of(ANCHORS);
+        assert_eq!(w.notes().len(), STATE_LEN);
+        for a in [&w.anchors[0], &w.anchors[ANCHORS - 1]] {
+            w.open(400, a, &NFS).unwrap().items(&Stand, &w.notes()).unwrap();
+        }
+        let more = of(ANCHORS + 1);
+        assert_eq!(more.open(400, &more.anchors[1], &NFS).unwrap().items(&Stand, &more.notes()), Err(Refused::Shape));
     }
 
     #[test]

@@ -78,8 +78,8 @@ use crate::bushel_host::digest50;
 pub const SLOTS: usize = 16;
 /// The nullifiers' ladder ([`super::shielded_note::LADDER_LEVELS`], [`super::shielded_note::LADDER_DEPTH`]).
 pub const LADDER: RoutedParams = RoutedParams { levels: LADDER_LEVELS, depth: LADDER_DEPTH };
-/// Roots a note may be spent under: the last ones, one a leg. An offer that waits is good while the account keeps its root.
-pub const ANCHORS: usize = 256;
+/// Roots a note may be spent under: the last ones, one a leg. An offer that waits is good while the account keeps its root. A frozen vault reads as many.
+pub use dsig_solana_wire::note_out::ANCHORS;
 const NOTE_TAG: &[u8] = b"DRGPN5\x01";
 
 fn salt_words(s: &[u8; 24]) -> [u64; 3] {
@@ -201,10 +201,10 @@ impl View {
         short(&digest50(b"solana-squared.shielded/v3", &[&self.growing(), self.anchors.as_flattened(), &self.nullifiers.commitment()]))
     }
 
-    /// What the commitment is of, as a frozen vault reads it (`dsig_solana_wire::note_out`): the digest of the notes' tree, how many roots
-    /// and each, and of the nullifiers what their digest is of ([`RoutedVerifier::committed`]).
+    /// What the commitment is of, as a frozen vault reads it (`dsig_solana_wire::note_out`): the digest of the notes' tree, how many roots,
+    /// in two bytes, and each, and of the nullifiers what their digest is of ([`RoutedVerifier::committed`]).
     pub fn shown(&self) -> Vec<u8> {
-        [&self.growing()[..], &[self.anchors.len() as u8], self.anchors.as_flattened(), &self.nullifiers.committed().concat()].concat()
+        [&self.growing()[..], &(self.anchors.len() as u16).to_le_bytes(), self.anchors.as_flattened(), &self.nullifiers.committed().concat()].concat()
     }
 
     /// Close every nullifier epoch before `epoch`.
@@ -1494,8 +1494,34 @@ mod tests {
         for (born, age) in [(0, 256), (5, 3_000), (255, 1_025), (4_097, 70_000)] {
             same(born, born + age);
         }
-        assert_eq!((note_out::LEVELS, note_out::TREE, note_out::ANCHORS), (LADDER_LEVELS, LADDER_DEPTH, ANCHORS));
+        assert_eq!((note_out::LEVELS, note_out::TREE), (LADDER_LEVELS, LADDER_DEPTH));
         assert_eq!(account().key_shown().len(), note_out::KEY);
+    }
+
+    /// An account that had more legs than it keeps roots: the vault reads its state whole, takes a spend under the oldest root that is kept, and none under the
+    /// one before it.
+    #[test]
+    fn a_frozen_vault_reads_an_account_that_keeps_all_its_roots() {
+        let mut s = account();
+        let mut roots = Vec::new();
+        for i in 0..=ANCHORS as u32 {
+            let mut cm = [0x60; 32];
+            cm[..4].copy_from_slice(&i.to_le_bytes());
+            s.view.add([cm]).unwrap();
+            s.view.close();
+            roots.push(s.view.notes.root());
+        }
+        assert_eq!(s.anchors(), &roots[1..]);
+        let (state, record) = settled(&s, 1_000);
+        let fresh: [Hash; 2] = [[0x41; 32], [0x42; 32]];
+        let items = s.shown_unspent(&fresh).unwrap();
+        assert_eq!(items[0].len(), note_out::STATE_LEN);
+        let read = |anchor: &Hash| {
+            let begun = [&TO[..], &400u64.to_le_bytes(), anchor, fresh.as_flattened(), &[0x31; 96], &s.key_shown(), &record].concat();
+            let mut run = open(&s, &state, &begun).unwrap();
+            items.iter().try_for_each(|i| run.items(&HostBlake3, i)).map(|()| run.whole())
+        };
+        assert_eq!((read(&roots[1]), read(&roots[ANCHORS]), read(&roots[0])), (Ok(true), Ok(true), Err(Refused::Anchor)));
     }
 
     /// A note of lamports leaves: its owner's proof for Solana is of the statement the vault computes from what it is shown, under the
