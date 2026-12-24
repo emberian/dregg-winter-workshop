@@ -700,12 +700,10 @@ census-gpu	dsig-slab	lib	vulkan	a_bank_step_proof_made_on_the_gpu	heavy	DSIG_VUL
 census-gpu	panzk-zkvm	test:sbpf_cpi_join	vulkan	proves_on_the_gpu	light	DSIG_VULKAN_REQUIRE_GPU=1	--ignored --nocapture --test-threads=1
 census	panzk-zkvm	test:slot_receive	lean-native	mainnet_span_is_received	heavy	SOLANA_SPAN_ROOT=/tank/lanes/solspan/capture	--ignored --nocapture
 census	panzk-zkvm	test:solana_fold	-	light_fold_into_one_receipt	heavy	-	--ignored --nocapture
-<<<<<<< /Users/ember/claude-tmp/opus-fix-engine-solana-squared/tee/mine/scripts/integrator-gates.tsv
 tee	dragons-breath-condenser	lib	-	tee_triad::	light	-	-
 tee	dragons-breath-wasm	lib	-	triad	light	-	-
 identity	dregg-id	lib	-	-	light	-	-
 identity	dregg-id	test:kat_and_parity	-	-	light	-	-
-=======
 generic-verifier	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::one_verifier_reads	light	-	--nocapture
 generic-verifier	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::what_a_verified_proof_costs	heavy	-	--nocapture --ignored
 census	dreggference-node	bin:dreggference-node	-	tests::	light	-	-
@@ -772,4 +770,3 @@ census	dreggference-sdk	test:solana_origin	-	competing_at_deadline finality:: op
 census	dreggference-sdk	test:stage_packets	-	compact_prelude_grows_the_full_stage_before_freezing_only_the_prefix extra_write_uses_packet_slack packets_of_three_proof_sizes stage_boundaries_and_growth verifying_key_packets	light	-	-
 census	dreggference-sdk	test:uniform_meter	-	distinct_rate_and_state_addresses	light	-	-
 web-wallet	tree:dreggference/web	tsc	-	-	light	-	-
->>>>>>> /Users/ember/claude-tmp/opus-fix-engine-solana-squared/tee/new
