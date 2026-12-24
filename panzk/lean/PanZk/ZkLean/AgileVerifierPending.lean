@@ -162,8 +162,108 @@ theorem deferred_then_settled (s₀ : Nat → Nat) (ctx : Nat) (signed : Signed 
     (defer_any_root (mg := toTree) tree_admits chain_tree_equivalent rfl rfl chain_to_tree _) tree_admits chain_to_tree
     ⟨rfl, rfl⟩ rfl (wallet_consents signed)⟩
 
+/-! ### Where no two blocks have one hash
+
+`Excused` and the theorems on one step say "or a block of the commitment has a second preimage" (`Clash`), and of a hash that gives fewer bits than it takes nearly every block has one, whoever knows it. So that half says
+something only of a hash without two blocks alike, and there it is gone (`no_clash`). A machine's own hash is read as one: `SolanaSquaredBook/ClosedProgramMeaning` does so (`bookH`), and names the two asked blocks with one
+digest that it takes otherwise. Here are the theorems for such a hash, with a bad challenge as the only excuse, and for verifiers of one message none. -/
+
+/-- No two blocks have one hash. -/
+def OneToOne (I : Interp) : Prop := ∀ a b a' b', I.H a b = I.H a' b' → a = a' ∧ b = b'
+
+/-- **A challenge of an accepted transcript was one of the few bad ones**, at a step or a replacement of this history: `Excused` without its first case. -/
+inductive Lucked (I : Interp) (id : Identity) (g : Impl) (s₀ : Nat → Nat) : List Event → Prop where
+  | step {es : List Event} {im : Impl} {s : Nat → Nat} {post : Nat} {inn out : Nat → Nat} {msgs : Nat → Nat → Nat} {chals : Nat → Nat} : Tracks I id g s₀ es im s →
+      Lucky (accOf I im.code im.vk (head (root I.H I.alu I.sg I.ex im.com s) post es.length) inn out) (num im.bound) (stepGoal I id im s post es.length inn out) im.rounds noMsgs zeros msgs chals →
+      Lucked I id g s₀ (es ++ [.step post inn out msgs chals])
+  | upgrade {es : List Event} {im new : Impl} {mg : Mig} {s : Nat → Nat} {post : Nat} {msgs : Nat → Nat → Nat} {chals : Nat → Nat} : Tracks I id g s₀ es im s →
+      Lucky (accOf I mg.code mg.vk (pair (root I.H I.alu I.sg I.ex im.com s) post) zeros zeros) (num mg.bound) (moveGoal I im new s post) mg.rounds noMsgs zeros msgs chals →
+      Lucked I id g s₀ (es ++ [.upgrade new mg post msgs chals])
+  | later {es : List Event} (e : Event) : Lucked I id g s₀ es → Lucked I id g s₀ (es ++ [e])
+
+theorem Excused.lucked (one : OneToOne I) {id : Identity} {g : Impl} {s₀ : Nat → Nat} {es : List Event} (x : Excused I id g s₀ es) : Lucked I id g s₀ es := by
+  induction x with
+  | clash _ c => exact absurd c (no_clash _ _ _ one _ _)
+  | luckyStep t l => exact .step t l
+  | luckyUpgrade t l => exact .upgrade t l
+  | later e _ ih => exact .later e ih
+
+/-- The verifiers of this history take one message: the first, each that was put in force, and those of the changes of layout. -/
+def OneMessage (g : Impl) (es : List Event) : Prop :=
+  g.rounds = 0 ∧ ∀ e ∈ es, (∀ new, e.puts = some new → new.rounds = 0) ∧ ∀ new mg post msgs chals, e = .upgrade new mg post msgs chals → mg.rounds = 0
+
+theorem OneMessage.before {g : Impl} {es : List Event} {e : Event} (h : OneMessage g (es ++ [e])) : OneMessage g es := ⟨h.1, fun x m => h.2 x (List.mem_append_left _ m)⟩
+
+theorem Tracks.oneMessage {id : Identity} {g im : Impl} {s₀ s : Nat → Nat} {es : List Event} (t : Tracks I id g s₀ es im s) (h : OneMessage g es) : im.rounds = 0 := by
+  induction t with
+  | nil => exact h.1
+  | step _ _ ih => exact ih h.before
+  | upgrade _ _ _ => exact (h.2 _ (List.mem_append_right _ (List.mem_singleton.2 rfl))).1 _ rfl
+  | improve _ _ _ => exact (h.2 _ (List.mem_append_right _ (List.mem_singleton.2 rfl))).1 _ rfl
+
+/-- **Whoever draws no challenge is not lucky.** -/
+theorem Lucked.none {id : Identity} {g : Impl} {s₀ : Nat → Nat} {es : List Event} (x : Lucked I id g s₀ es) : ¬ OneMessage g es := by
+  induction x with
+  | step t l => intro h; rw [t.oneMessage h.before] at l; exact l
+  | upgrade t l => intro h; rw [(h.2 _ (List.mem_append_right _ (List.mem_singleton.2 rfl))).2 _ _ _ _ _ rfl] at l; exact l
+  | later _ _ ih => exact fun h => ih h.before
+
+/-- **Every history of replacements, deferred or not, keeps the identity**, where no two blocks have one hash: the verifier in force is admitted, and a state with the invariant of the one that the root is written for opens the root and
+was reached from the first by the history that the identity allows; or a challenge was a bad one, at a named place, which is no outcome when all verifiers take one message. -/
+theorem history_kept (one : OneToOne I) (hl : Lawful I.alu) {id : Identity} {g : Impl} {s₀ : Nat → Nat} (hg : Admits id g) (h₀ : holds I.H I.alu I.sg I.ex g.inv s₀) {es : List Event} {c : Cell'}
+    (run : Run' I id ⟨g, g, root I.H I.alu I.sg I.ex g.com s₀⟩ es c) (cost : LobCost I g es) :
+    Admits id c.impl ∧
+      ((∃ s, c.root = root I.H I.alu I.sg I.ex c.written.com s ∧ holds I.H I.alu I.sg I.ex c.written.inv s ∧ Tracks I id g s₀ es c.written s) ∨ (¬ OneMessage g es ∧ Lucked I id g s₀ es)) :=
+  have h := deferred_chain_sound hl hg h₀ run cost
+  ⟨h.1, h.2.elim .inl fun x => .inr ⟨(x.lucked one).none, x.lucked one⟩⟩
+
+/-- The same of the chain without deferrals (`genealogy_chain_sound`). -/
+theorem genealogy_kept (one : OneToOne I) (hl : Lawful I.alu) {id : Identity} {g : Impl} {s₀ : Nat → Nat} (hg : Admits id g) (h₀ : holds I.H I.alu I.sg I.ex g.inv s₀) {es : List Event} {c : Cell}
+    (run : Run I id ⟨g, root I.H I.alu I.sg I.ex g.com s₀⟩ es c) (cost : LobCost I g es) :
+    Admits id c.impl ∧
+      ((∃ s, c.root = root I.H I.alu I.sg I.ex c.impl.com s ∧ holds I.H I.alu I.sg I.ex c.impl.inv s ∧ Tracks I id g s₀ es c.impl s) ∨ (¬ OneMessage g es ∧ Lucked I id g s₀ es)) :=
+  have h := genealogy_chain_sound hl hg h₀ run cost
+  ⟨h.1, h.2.elim .inl fun x => .inr ⟨(x.lucked one).none, x.lucked one⟩⟩
+
+/-- **After an improvement nobody needs its author**, where no two blocks have one hash: whoever has a proof for the old verifier, and the signatures of the new step, has one for the new by the programs of the move. -/
+theorem ransom_eliminated (one : OneToOne I) (hl : Lawful I.alu) {id : Identity} {a b : Impl} {t : Translation}
+    (he : Equivalent id a b t) {s : Nat → Nat} (hi : holds I.H I.alu I.sg I.ex a.inv s) {post ctx : Nat} {inn out m : Nat → Nat}
+    (took : Acc I.H I.alu I.sg I.ex a.code (vkOf I a.vk) (head (root I.H I.alu I.sg I.ex a.com s) post ctx) inn out (single m) zeros) (g : Nat → Nat)
+    (signed : Resigned I.H I.alu I.sg I.ex id.ports a.view s (dig I.H id.ports ctx (root I.H I.alu I.sg I.ex a.com s) post inn out)
+      (dig I.H id.ports ctx (root I.H I.alu I.sg I.ex b.com (look I.H I.alu I.sg I.ex t.to s))
+        (root I.H I.alu I.sg I.ex b.com (landed I.H I.alu I.sg I.ex a.com t.nxt s post ctx inn out m)) inn out) g) :
+    Acc I.H I.alu I.sg I.ex b.code (vkOf I b.vk)
+      (head (root I.H I.alu I.sg I.ex b.com (look I.H I.alu I.sg I.ex t.to s))
+        (root I.H I.alu I.sg I.ex b.com (landed I.H I.alu I.sg I.ex a.com t.nxt s post ctx inn out m)) ctx)
+      inn out (single (tab I.H I.alu I.sg I.ex (seen s (root I.H I.alu I.sg I.ex a.com s) post ctx inn out g m) t.wit zeros)) zeros :=
+  ((paretoEquiv_eliminates_ransom hl he hi took).resolve_right (no_clash _ _ _ one _ _)) g signed
+
+/-- **The holders' first move after a deferral, and the next step**, where no two blocks have one hash: the state behind the root held reads the same at every port in the new layout, and the step from there is within the floor; or a
+challenge of one of the two transcripts was a bad one. -/
+theorem pending_step_kept (one : OneToOne I) (hl : Lawful I.alu) {id : Identity} {old new : Impl} {mg : Mig} (ha : Admits id new)
+    (lbl : Holds I.H I.alu I.sg I.ex (vkOf I new.vk) new.labels) (hc : Carries mg old new) {s : Nat → Nat}
+    (hi : holds I.H I.alu I.sg I.ex old.inv s) {mid post ctx : Nat} {inn out : Nat → Nat} {msgs msgs' : Nat → Nat → Nat}
+    {chals chals' : Nat → Nat}
+    (moved : Took I mg.code mg.vk mg.rounds (pair (root I.H I.alu I.sg I.ex old.com s) mid) zeros zeros msgs chals)
+    (took : Took I new.code new.vk new.rounds (head mid post ctx) inn out msgs' chals') :
+    (∃ s₁, mid = root I.H I.alu I.sg I.ex new.com s₁ ∧ holds I.H I.alu I.sg I.ex new.inv s₁ ∧
+        (∀ i, look I.H I.alu I.sg I.ex old.view s i = look I.H I.alu I.sg I.ex new.view s₁ i) ∧
+        ((∃ s₂, post = root I.H I.alu I.sg I.ex new.com s₂ ∧ holds I.H I.alu I.sg I.ex new.inv s₂ ∧
+            Floor I.H I.alu I.sg I.ex id.ports new.view (dig I.H id.ports ctx mid post inn out) s₁ s₂ inn out) ∨
+          Lucky (accOf I new.code new.vk (head mid post ctx) inn out) (num new.bound) (stepGoal I id new s₁ post ctx inn out)
+            new.rounds noMsgs zeros msgs' chals')) ∨
+      Lucky (accOf I mg.code mg.vk (pair (root I.H I.alu I.sg I.ex old.com s) mid) zeros zeros) (num mg.bound)
+        (moveGoal I old new s mid) mg.rounds noMsgs zeros msgs chals := by
+  rcases pending_migration_step_sound hl ha lbl hc hi moved took with ⟨s₁, h1, h2, h3, h4 | c | l⟩ | c | l
+  · exact .inl ⟨s₁, h1, h2, h3, .inl h4⟩
+  · exact absurd c (no_clash _ _ _ one _ _)
+  · exact .inl ⟨s₁, h1, h2, h3, .inr l⟩
+  · exact absurd c (no_clash _ _ _ one _ _)
+  · exact .inr l
+
 end
 
+#assert_std_axioms Lucked.none history_kept genealogy_kept ransom_eliminated pending_step_kept
 #assert_std_axioms run'_run run'_admits deferred_chain_sound defer_any_root deferred_way_out pending_migration_step_sound
   deferred_then_settled
 
