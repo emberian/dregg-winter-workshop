@@ -13,11 +13,13 @@ fn told(b: &mut Both, data: Vec<u8>) -> Result<Vec<u8>, Option<u64>> {
     b.send(&[], accounts.clone(), data.clone(), &[])?;
     let limit = Instruction { program_id: COMPUTE_BUDGET, accounts: vec![], data: [&[2][..], &1_400_000u32.to_le_bytes()].concat() };
     let ix = Instruction { program_id: PROGRAM, accounts, data };
-    let [rust, lean] = [&mut b.rust, &mut b.lean].map(|svm| {
+    let payer = b.payer.insecure_clone();
+    let [rust, lean, older @ ..] = b.each().map(|svm| {
         svm.expire_blockhash();
-        svm.send_transaction(Transaction::new_signed_with_payer(&[limit.clone(), ix.clone()], Some(&b.payer.pubkey()), &[&b.payer], svm.latest_blockhash())).unwrap().return_data.data
+        svm.send_transaction(Transaction::new_signed_with_payer(&[limit.clone(), ix.clone()], Some(&payer.pubkey()), &[&payer], svm.latest_blockhash())).unwrap().return_data.data
     });
     assert_eq!(rust, lean);
+    assert_eq!(older, [&rust[..], &lean]);
     Ok(lean)
 }
 

@@ -11,7 +11,7 @@ use dsig_solana_wire::wire::*;
 pub fn both() -> Both {
     let mut b = Both::new();
     let so = std::env::var("LEAN_NODE_VAULT_SO").unwrap_or_else(|_| format!("{}/artifacts/vault_node.so", env!("CARGO_MANIFEST_DIR")));
-    b.lean.add_program(PROGRAM, &std::fs::read(so).unwrap()).unwrap();
+    b.lean_is(&std::fs::read(so).unwrap());
     b
 }
 

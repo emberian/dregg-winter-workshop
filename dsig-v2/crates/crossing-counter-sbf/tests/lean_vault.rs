@@ -53,6 +53,12 @@ const COMPUTE_BUDGET: Address = Address::new_from_array([
     3, 6, 70, 111, 229, 33, 23, 50, 255, 236, 173, 186, 114, 195, 155, 231, 188, 140, 229, 187, 197, 247, 18, 107, 44, 67, 155, 58, 64, 0, 0, 0,
 ]);
 
+/// Where the two programs are, unless a variable says otherwise.
+const RUST: (&str, &str) = ("SOLANA_SQUARED_SBF_SO", "../solana-squared-sbf/target/deploy/solana_squared_sbf.so");
+const LEAN: (&str, &str) = ("LEAN_VAULT_SO", "artifacts/vault_handlers.so");
+/// The features by which an account is a region of its own: `virtual_address_space_adjustments` and `account_data_direct_mapping`.
+const LAYOUT: [Address; 2] = [Address::from_str_const("7VgiehxNxu53KdxgLspGQY8myE6f7UokaWa4jsGcaSz"), Address::from_str_const("CR3dVN2Yoo95Y96kLSTaziWDAQT2MNEpiWh5cqVq2pNE")];
+
 fn rw(k: Address) -> AccountMeta {
     AccountMeta::new(k, false)
 }
@@ -73,6 +79,9 @@ fn word(b: &[u8], at: usize) -> u64 {
 struct Both {
     rust: LiteSVM,
     lean: LiteSVM,
+    /// Both again, on a chain that hands a program its accounts as Solana did before `virtual_address_space_adjustments` and `account_data_direct_mapping`: in one copied buffer.
+    /// `SolanaLift.Layout` proves that a run in today's layout is the same run in that one.
+    older: [LiteSVM; 2],
     payer: Keypair,
     vault: Address,
     /// Whether to print what each took, and to ask that every fault is a check's: a mutant may have an account end before the field that is read.
@@ -81,15 +90,25 @@ struct Both {
 
 impl Both {
     fn new() -> Self {
-        let chain = |var: &str, or: &str| {
+        let chain = |var: &str, or: &str, older: bool| {
             let so = std::env::var(var).unwrap_or_else(|_| format!("{}/{or}", env!("CARGO_MANIFEST_DIR")));
-            let mut svm = LiteSVM::new().with_mainnet_features().with_builtins().with_precompiles().with_sigverify(true);
+            let mut features = LiteSVM::mainnet_feature_set();
+            if older {
+                LAYOUT.iter().for_each(|f| features.deactivate(f));
+            }
+            let mut svm = LiteSVM::new().with_feature_set(features).with_builtins().with_precompiles().with_sigverify(true);
             svm.add_program(PROGRAM, &std::fs::read(so).unwrap()).unwrap();
             svm
         };
         let payer = Keypair::new_from_array([2; 32]);
         let (vault, bump) = Address::find_program_address(&[v::VAULT_SEED, payer.pubkey().as_ref(), &[0; 32]], &PROGRAM);
-        let mut both = Both { rust: chain("SOLANA_SQUARED_SBF_SO", "../solana-squared-sbf/target/deploy/solana_squared_sbf.so"), lean: chain("LEAN_VAULT_SO", "artifacts/vault_handlers.so"), payer, vault, quiet: false };
+        let mut both = Both {
+            rust: chain(RUST.0, RUST.1, false),
+            lean: chain(LEAN.0, LEAN.1, false),
+            older: [chain(RUST.0, RUST.1, true), chain(LEAN.0, LEAN.1, true)],
+            payer, vault,
+            quiet: false,
+        };
         both.put(both.payer.pubkey(), SYSTEM, 10_000_000_000, vec![]);
         let mut b = vec![0; v::VAULT_SPACE];
         b[..8].copy_from_slice(v::VAULT_SEED);
@@ -101,13 +120,25 @@ impl Both {
         both
     }
 
+    /// Every chain that there is.
+    fn each(&mut self) -> [&mut LiteSVM; 4] {
+        let [rust, lean] = &mut self.older;
+        [&mut self.rust, &mut self.lean, rust, lean]
+    }
+    /// Another Lean program in the place of this one.
+    fn lean_is(&mut self, so: &[u8]) {
+        for svm in [&mut self.lean, &mut self.older[1]] {
+            svm.add_program(PROGRAM, so).unwrap();
+        }
+    }
+
     fn put(&mut self, k: Address, owner: Address, lamports: u64, data: Vec<u8>) {
-        for svm in [&mut self.rust, &mut self.lean] {
+        for svm in self.each() {
             svm.set_account(k, Account { lamports, data: data.clone(), owner, executable: false, rent_epoch: u64::MAX }).unwrap();
         }
     }
     fn clock(&mut self, slot: u64, time: i64) {
-        for svm in [&mut self.rust, &mut self.lean] {
+        for svm in self.each() {
             svm.set_sysvar(&Clock { slot, unix_timestamp: time, ..Default::default() });
         }
     }
@@ -133,6 +164,19 @@ impl Both {
             svm.send_transaction(Transaction::new_signed_with_payer(&ixs, Some(&signers[0].pubkey()), &signers, svm.latest_blockhash()))
         };
         let (rust, lean) = (run(&mut self.rust), run(&mut self.lean));
+        let ran = [run(&mut self.older[0]), run(&mut self.older[1])];
+        let [older_rust, older_lean] = &mut self.older;
+        for (which, now, chain, older, before) in [("rust", &rust, &self.rust, &ran[0], older_rust), ("lean", &lean, &self.lean, &ran[1], older_lean)] {
+            let strayed = both_layouts(which, &ixs.last().unwrap().data, now, older);
+            for k in accounts.iter().map(|a| a.pubkey).chain([self.payer.pubkey(), self.vault]) {
+                let [x, y] = [chain, &*before].map(|svm| svm.get_account(&k).filter(|a| a.lamports != 0));
+                if strayed {
+                    before.set_account(k, x.unwrap_or_default()).unwrap();
+                } else {
+                    assert!(x == y, "{k}: now {x:?}\nin the older layout {y:?}");
+                }
+            }
+        }
         let said = |r: &litesvm::types::TransactionResult| r.as_ref().map_or_else(|e| format!("{:?}\n{}", e.err, e.meta.logs.join("\n")), |m| format!("{} units", m.compute_units_consumed));
         let given = || accounts.iter().enumerate().filter_map(|(i, a)| accounts[..i].iter().position(|b| b.pubkey == a.pubkey).map(|j| (j, i))).collect::<Vec<_>>();
         assert_eq!(rust.is_ok(), lean.is_ok(), "instruction {:?}\ngiven twice: {:?}\nrust: {}\nlean: {}", ixs.last().unwrap().data, given(), said(&rust), said(&lean));
@@ -157,4 +201,17 @@ impl Both {
             }
         }
     }
+}
+
+/// What goes through in today's layout goes through in the older one, and tells and costs the same (`SolanaLift.Layout.program_follows`). Whether the run went through in the older layout alone, as one does
+/// that reads past the end of an account's data (`the_layouts_differ`).
+fn both_layouts(which: &str, data: &[u8], now: &litesvm::types::TransactionResult, older: &litesvm::types::TransactionResult) -> bool {
+    let tag = data.first().unwrap_or(&0);
+    match (now, older) {
+        (Ok(a), Ok(b)) => assert_eq!((&a.logs, &a.return_data, a.compute_units_consumed), (&b.logs, &b.return_data, b.compute_units_consumed), "{which} {tag}"),
+        (Ok(_), Err(e)) => panic!("{which} {tag}: it goes through, and in the older layout {e:?}"),
+        (Err(e), Ok(_)) => println!("in the older layout alone: {which} {tag}, now {:?}", e.err),
+        _ => (),
+    }
+    now.is_err() && older.is_ok()
 }

@@ -30,7 +30,7 @@ pub fn opening(b: &Both) -> Vec<AccountMeta> {
 pub fn node() -> Both {
     let mut b = Both::new();
     let so = std::env::var("LEAN_NODE_VAULT_SO").unwrap_or_else(|_| format!("{}/artifacts/vault_node.so", env!("CARGO_MANIFEST_DIR")));
-    b.lean.add_program(PROGRAM, &std::fs::read(so).unwrap()).unwrap();
+    b.lean_is(&std::fs::read(so).unwrap());
     b
 }
 /// The account that its payer made, with something in it past its first word.

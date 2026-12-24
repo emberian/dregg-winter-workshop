@@ -38,7 +38,7 @@ pub fn new() -> Both {
 /// The counters' program, a counter, and the vault's record that this program's accounts cross.
 pub fn counters(b: &mut Both) {
     let so = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/crossing_counter.so")).unwrap();
-    for svm in [&mut b.rust, &mut b.lean] {
+    for svm in b.each() {
         svm.add_program(COUNTERS, &so).unwrap();
     }
     b.put(alice().pubkey(), SYSTEM, 1_000_000_000, vec![]);

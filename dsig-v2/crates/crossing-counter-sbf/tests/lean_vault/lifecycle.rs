@@ -67,7 +67,7 @@ fn a_vaults_whole_life() {
     let circuit: [u8; 32] = key.name;
 
     let mut b = vault(Kind::Committee, &circuit);
-    for svm in [&mut b.rust, &mut b.lean] {
+    for svm in b.each() {
         svm.add_program(CHECKER, &artifact("wired-9.so")).unwrap();
     }
     let rent = b.get(&b.vault).lamports;
