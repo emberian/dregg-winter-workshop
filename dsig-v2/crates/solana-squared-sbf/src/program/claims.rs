@@ -183,6 +183,27 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             let of = *stage.owner().as_array();
             shielded::spent(h, m, &crate::keccak::SolKeccak256, &of, &stage.try_borrow()?, data[0]).map_err(refused)
         }
+        // Data: how many bytes of the memory tell of the leg (`u32`). Accounts: payer (signer), claims, the check of the child's batch; and when that batch leaves claims, the account
+        // in which this program established them. Whose the last two are does not matter.
+        (CLAIMS_CHILD, [payer, claims, check, below @ ..]) if data.len() == 4 && below.len() < 2 => {
+            if !check.owned_by(id) {
+                return Err(STATE);
+            }
+            let owned = claims.owned_by(id);
+            let mut d = claims.try_borrow_mut()?;
+            let c = check.try_borrow()?;
+            let shown = match below {
+                [b] if b.owned_by(id) => Some(b.try_borrow()?),
+                [] => None,
+                _ => return Err(STATE),
+            };
+            let shown = match &shown {
+                Some(b) => Some(claim_run::head(b).ok_or(STATE)?),
+                None => None,
+            };
+            let (h, m) = opened(payer, owned, &mut d)?;
+            claim_run::child::leg(h, m, rd_u32(data, 0) as usize, super::semvm::words(&c)?, shown).map_err(refused)
+        }
         // Data: the index of the signatures' instruction, then what the call of `claim_run` reads. Accounts: payer (signer), claims,
         // instructions sysvar.
         (CLAIMS_LEG | CLAIMS_CONSENT | CLAIMS_BEGIN, [payer, claims, sysvar]) if !data.is_empty() => {
