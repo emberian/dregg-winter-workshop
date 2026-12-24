@@ -498,6 +498,7 @@ atomic-step	panzk-zkvm	lib	-	solana_squared::atomic::	light	-	-
 last-proof	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::the_streams_are	light	-	--nocapture
 zolean-ratchet	panzk-zkvm	test:zklean_ratchet	-	a_cheaper_circuit the_way_back	heavy	-	--nocapture
 zolean-ratchet	panzk-zkvm	lib	-	an_interface_that_defines_a_constant_by_itself	light	-	-
+agile-machine	panzk-zkvm	lib	-	agile_verifier::	light	-	-
 structured	dsig-slab	test:structured_kernels	-	-	light	-	-
 structured	dsig-catena	test:slab_kernels	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	--nocapture
 structured	dsig-catena	test:wregion_exact64	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
