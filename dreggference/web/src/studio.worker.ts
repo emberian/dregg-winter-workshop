@@ -36,6 +36,6 @@ self.onmessage = async ({ data }: MessageEvent<ToWorker>) => {
       return tell({ id, answer: d.call(data.ask.request, data.ask.blob) });
     }
     const { job, stopped } = data, { answer, ...how } = await run(module, stopped, (x, used) => made(x, used, job)), { check } = job;
-    tell({ id, answer: { ...answer, ...how, checkMs: check ? checked(await alone(module), job, check, answer.blob) : 0 } });
+    tell({ id, answer: { ...answer, ...how, checkMs: check ? await run(module, stopped, x => checked(x, job, check, answer.blob), false) : 0 } });
   } catch (e) { tell({ id, error: e instanceof WebAssembly.RuntimeError ? "The module stopped. Nothing was sent." : e instanceof Error ? e.message : String(e) }); }
 };

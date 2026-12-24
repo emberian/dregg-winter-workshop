@@ -882,3 +882,6 @@ census	panzk-passkey	test:binary_half	-	a_system_refuses_a_statement_it_was_not_
 census	panzk-passkey	test:cdj_xorand	-	accepting_a_rejected_text_needs_a_false_transition_row the_circuit_agrees_with_the_automaton_on_the_vectors_and_their_mutations the_suffix_circuit_agrees_with_the_emitted_circuit	light	-	-
 census	panzk-voleith	example:sealed_decision	-	equilibrium::	light	-	-
 census	panzk-zktls	lib	-	byte_class_gadgets_decide_every_byte_at_every_position word_record_limits_cover_header_and_circuit_boundaries	light	-	-
+webprover	dsig-solana-wire	lib	std	prover::	light	-	-
+webprover	dsig-slab	lib	-	native::	light	-	-
+webprover	solana-squared-node	lib	-	front::tests	light	-	-

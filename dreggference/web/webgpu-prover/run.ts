@@ -38,10 +38,11 @@ const single = async (module: WebAssembly.Module, calls: (memory: () => WebAssem
 export const alone = async ({ module, shared }: Compiled): Promise<WebAssembly.Exports> =>
   shared ? (await withThreads(module, 1, () => NO_GPU, "")).exports : single(module, () => NO_GPU);
 
-/** Call `f` with an instance made for it alone, which goes with its memory and its threads. Where the GPU fails, `f` is called again with an instance that has none. */
-export async function run<T>({ module, shared }: Compiled, stopped: string, f: (exports: WebAssembly.Exports, used: Used) => T): Promise<T> {
+/** Call `f` with an instance made for it alone, which goes with its memory and its threads. Where the GPU fails, `f` is called again with an instance that has none.
+ *  What makes no proof asks for no GPU. */
+export async function run<T>({ module, shared }: Compiled, stopped: string, f: (exports: WebAssembly.Exports, used: Used) => T, proves = true): Promise<T> {
   // The device opens while the threads start. Its calls are made by `f`, when both are there.
-  const opening = openGpu(device).catch(() => undefined);
+  const opening = proves ? openGpu(device).catch(() => undefined) : Promise.resolve(undefined);
   const once = async (opened: Promise<Gpu | undefined>) => {
     const threads = shared ? cores() : 1;
     let gpu: Gpu | undefined;
