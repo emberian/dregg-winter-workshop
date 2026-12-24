@@ -22,6 +22,8 @@ Decide these. The vault keeps them for good.
 
 ## Open the vault
 
+`bootstrap` makes the vault's token for tests, and all of it is the operator's. The bonds and stakes of such a network show that slashing works. They are worth nothing, so they deter nobody.
+
 Keep a provider's API key in a file that only its owner reads and name the file in `HELIUS_API_KEY_FILE`. It is sent only to `*.helius-rpc.com`, and no error message has it. `SOLANA_SQUARED_L1_RPC_URL` is the RPC of this machine's own nodes. The manifest has another URL, which wallets read, and a manifest whose URL has a query in it is refused.
 
 ```sh

@@ -633,7 +633,7 @@ pub(crate) const KEY_FILES: [&str; 2] = ["l1-key.words", "l1-circuits.words"];
 /// that no batch settles in may be frozen for good, by anybody.
 const LEASE_SLOTS: u64 = 100;
 const UNBOND_SLOTS: u64 = 50;
-/// Slots of L1 in one of the ledger's: a second, at Solana's 200 ms. Lean `designDelay` is four of the ledger's.
+/// Slots of L1 in one of the ledger's: a second where L1's take 200 ms, 1.2 s at the 0.24 s of Devnet and 2 s at 0.4 s. Lean `designDelay` is four of the ledger's.
 const SLOT_LEN: u64 = 5;
 const MAX_SEQS: u64 = 256;
 const NAME: &str = "Solana² localnet";

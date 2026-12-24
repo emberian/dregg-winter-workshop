@@ -74,7 +74,7 @@ pub const MIN_CLAIM_GRACE_SLOTS: u64 = 150;
 /// Minimum open-term lifetime at the current chain slot, for direct and pool-funded escrows.
 pub const MIN_TAB_TERM_SLOTS: u64 = 8;
 /// Longest span from the open to the escrow's last claim slot ([`OpenPqTabArgs::last_claim_slot`],
-/// `1,512,000` slots = `~7 d`). Opening an escrow locks the worker's unbonding stake until that
+/// `1,512,000` slots: 7 days at 0.4 s a slot, 4.2 days at the 0.24 s of Devnet). Opening an escrow locks the worker's unbonding stake until that
 /// slot plus the receipt dispute horizon, and anyone may open one to any worker, so the span is
 /// bounded to bound how long a stranger can hold a worker's stake.
 pub const MAX_TAB_HORIZON_SLOTS: u64 = 1_512_000;
