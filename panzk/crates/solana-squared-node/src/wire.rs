@@ -2528,6 +2528,9 @@ pub enum RpcRequest {
     /// `GET /state?leaves=<n>&spent=<n>&records=<n>`: the same without that many of the first commitments, nullifiers and payments of the shielded account. These
     /// lists only grow, so a wallet that has read them once asks for the rest.
     GetDeskStateSince { leaves: usize, spent: usize, records: usize },
+    /// `GET /light/notes?leaves=<n>&spent=<n>&records=<n>`: the public history of the account of private notes, without that much of each list's beginning
+    /// ([`crate::note_history`]), and in a frozen vault that of the state it ended in.
+    GetNoteHistory { had: [usize; 3] },
     /// `POST /quote { sell, amount }`.
     QuoteAmm { sell: bool, amount: u64 },
     /// The other venues, and what an order there would come to.

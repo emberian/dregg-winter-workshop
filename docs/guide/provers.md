@@ -9,17 +9,20 @@ scripts/emit-all --for solana-squared-node panzk/solana-squared-l1     # localne
 cargo build --release --locked -p solana-squared-node
 
 target/release/solana-squared prove \
-  --sequencer https://<the operator's sequencer> \
-  --vault <the vault's address> \
+  --sequencer https://<host>/node \
   --key-file prover.key
 ```
 
-The key file is made if there is none, and the command prints its public key. The operator adds that key to `prover_keys` in `sequencer.toml` and restarts the sequencer. Until then the sequencer refuses the prover. The public Devnet network takes no outside provers yet.
+The key file is made if there is none, and the command prints its public key. Nobody has to know that key: a network that `keygen` made since 24 December 2026 takes proofs from everybody (`any_prover` in its manifest), through its public address if its [front](operating.md#face-strangers) names the sequencer. The public Devnet network of 23 December does not.
+
+**A stranger's proof helps and never holds up.** The sequencer gives a stranger a batch that none of the network's own provers has at that moment, and those may take the same batch beside it. So a batch settles by whichever proof is there first, and where the network's own provers are gone, by the strangers'. What strangers send that is no proof is looked at three times in the length of a lease, 30 seconds, and then the batch is the network's own provers' until the lease is over.
+
+An operator can name provers in `prover_keys`. Those are waited for like the network's own.
 
 | Flag | |
 |---|---|
-| `--sequencer` | More than once for a network of many producers, which are asked in turn |
-| `--vault` | Base58 or hex |
+| `--sequencer` | The network's public address, or its sequencer's. More than once for a network of many producers, which are asked in turn |
+| `--vault` | Base58 or hex. Without it, the vault that the first address names |
 | `--gpu` | Prove on a graphics card, in a build with the `vulkan` feature |
 | `--threads` | How many threads to prove on. By default, as many as the machine has cores, and each keeps a core to itself while the prover runs |
 | `--idle-s` | Stop after so many seconds without a job |

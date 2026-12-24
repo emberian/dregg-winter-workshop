@@ -55,6 +55,11 @@ impl Net {
     }
 
     /// A client of `url` with the network's payer, and its operator.
+    /// All of the vault's token that there is at first.
+    fn supply(&self) -> u64 {
+        self.manifest.holders().unwrap().iter().map(|h| h.1).sum()
+    }
+
     fn client(&self, url: &str) -> SolanaRpcL1Client {
         let m = NetworkManifest { l1_rpc_url: url.into(), ..self.manifest.clone() };
         SolanaRpcL1Client::from_manifest(&m, Some(&self.keys.join("payer.key")), Some(&self.keys.join("operator.key"))).unwrap()
@@ -131,7 +136,7 @@ fn a_committee_vault_over_http() {
     let s = l.observe_vault().unwrap();
     assert_eq!(s, local.observe_vault().unwrap());
     assert!(!s.convicted && !s.frozen && s.pending_deposits.is_empty());
-    assert_eq!((s.staked, s.bonded, s.dregg_supply, s.finder_dregg), (bond, bond, 5 * bond, 0));
+    assert_eq!((s.staked, s.bonded, s.dregg_supply, s.finder_dregg), (bond, bond, n.supply(), 0));
     assert_eq!(s.roster.to_handoff().unwrap(), n.manifest.handoff().unwrap());
     assert_eq!(s.state, n.manifest.genesis_ledger().unwrap().commitment());
     assert_eq!((s.vault_lamports, s.wind_slots, s.execution), (s.rent_exempt_minimum, n.manifest.wind_slots, [0; 32]));
@@ -208,7 +213,7 @@ fn a_committee_vault_over_http() {
     let slash = slash(Evidence::Equivocation([n.promise(1), n.promise(2)]));
     l.execute_action(&slash).unwrap();
     let s = l.observe_vault().unwrap();
-    assert_eq!((s.convicted, s.bonded, s.staked, s.finder_dregg, s.dregg_supply), (true, 0, 0, bond / 10, 5 * bond - (bond - bond / 10)));
+    assert_eq!((s.convicted, s.bonded, s.staked, s.finder_dregg, s.dregg_supply), (true, 0, 0, bond / 10, n.supply() - (bond - bond / 10)));
     assert!(l.execute_action(&slash).is_err());
 
     // All of it can be read again from the transactions alone, by whoever has the vault's address: in order, once, and from any point on.
@@ -298,7 +303,7 @@ fn an_operator_that_is_away_keeps_its_stake() {
     let other = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(key)), None).unwrap();
     other.execute_action(&settle(&h, n.certify(&h, &[1, 2, 3]))).unwrap();
     let s = l.observe_vault().unwrap();
-    assert_eq!((s.seq, s.bonded, s.staked, s.finder_dregg, s.dregg_supply), (1, bond, bond, 0, 5 * bond));
+    assert_eq!((s.seq, s.bonded, s.staked, s.finder_dregg, s.dregg_supply), (1, bond, bond, 0, n.supply()));
     assert!(other.stake(bond, &[1; 4]).unwrap_err().contains("no operator key"));
     l.stake(bond, &[7; 4]).unwrap();
     l.unstake(2 * bond).unwrap();

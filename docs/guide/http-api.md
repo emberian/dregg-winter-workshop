@@ -19,6 +19,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /status` | yes | How the node stands: [fields](#status) |
 | `GET /next` | yes | `{seq, slot}` of the batch that an action sent now goes into. An account signs for one slot, so ask right before |
 | `GET /health` | yes | The process runs |
+| `GET /light/notes?leaves=<n>&spent=<n>&records=<n>` | yes | The public history of the account of private notes, without that much of each list: with it an owner takes a note out of [a frozen vault](monitoring.md#the-end-of-a-vault) |
 | `GET /light/batch/<number>` | yes | One batch with all of its published data |
 | `GET /explore` | yes | The index of the [explorer](operating.md#an-explorer): the newest 50 batches, each with what it did and how it settled, and totals. 404 where nobody keeps one |
 | `GET /explore/batches/<number>`, `/explore/batch/<number>` | yes | The 50 batches before that one; and one batch with every transaction on Solana that wrote, checked and settled its proof, the deposits it took in and the payouts of its withdrawals |
@@ -97,6 +98,7 @@ One JSON object a message, by its `event`:
 |---|---|---|
 | `POST /submit` | some kinds | Any [action](#actions). Answers with the operator's receipt at once |
 | `POST /faucet` | yes | Test lamports or notes for an address |
+| `POST /faucet/stake` | yes | The least bond of the network's test token, for `{"to": <a Solana address in hex>}` that has a token account for it: once |
 | `GET`, `POST /pay/<account>/<lamports>` | yes | A transaction request of [Solana Pay](https://github.com/solana-foundation/pay/blob/main/typescript/packages/solana-pay/spec/SPEC.md): a wallet that scans `solana:https://<host>/node/pay/…` posts `{account}` and has the deposit to sign, in base 64. The faucet's process answers it, and `GET /faucet` says `pay` where it does |
 | `POST /swap` | yes | A shielded offer. Answers when its batch is certified, or `{waits, until, met}` when no batch filled it yet. `met` is true where the pool alone would have paid its limit and the node found no one price for the whole batch |
 | `POST /exit` | yes | A shielded exit to Solana |
@@ -171,13 +173,13 @@ An agent can also offer money for a call of a service outside. That part is a li
 
 ## Provers and peers
 
-`GET /v1/prover/lease` and `POST /v1/prover/submit` are in [Provers](provers.md#the-requests). `POST /peer` is between the nodes of a network, with the network's `auth_token`. `POST /rpc` takes the same requests as the paths above as one JSON object with a `method` (`RpcRequest`). The front passes none of them.
+`GET /v1/prover/lease` and `POST /v1/prover/submit` are in [Provers](provers.md#the-requests). The front passes these two, signed by the prover, where its configuration names the sequencer. `POST /peer` is between the nodes of a network, with the network's `auth_token`. `POST /rpc` takes the same requests as the paths above as one JSON object with a `method` (`RpcRequest`). The front passes neither of those two.
 
 ## Limits
 
 | | |
 |---|---|
 | Body of a request to a node | 16 MiB |
-| Body of a request through the front | 2 MiB, 8 MiB at `/names/ask`, `/improve` and `/verifier/check` |
+| Body of a request through the front | 2 MiB, 8 MiB for a proof and at `/names/ask`, `/improve` and `/verifier/check` |
 | Through the front | [by address, with 429 and `Retry-After`](operating.md#face-strangers) |
 | A look that many want at once | asked of the node once a second |

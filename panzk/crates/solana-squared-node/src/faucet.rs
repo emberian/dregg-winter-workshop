@@ -5,6 +5,9 @@
 //! the ledger under a key, once, and only so much in a day: one transaction on L1 gives lamports to the address there, for fees, and deposits the rest for the
 //! account here. A deposit to an address with no account would make one that nobody can spend from, where the ledger runs no programs.
 //!
+//! **A bond for strangers.** `POST /faucet/stake` gives an address the vault's least bond of the network's test token, once, so that anybody can stake. The address has a token account already,
+//! which its owner opened. These payments have a file of their own beside the other, `<ledger>.stakes`, and their own number for each day.
+//!
 //! **Solana for wallets.** `POST /solana` makes one of the calls of Solana's RPC that a wallet needs ([`CALLS`]) with the provider's key, which stays here. Wallets
 //! ask the public RPC first and come here when it has no room for them. It costs the provider's account, so a day has [`CALLS_A_DAY`] of them, beside what the front
 //! lets one address have. A wallet that asks here has the operator's word for what Solana says; its transactions are signed, and nobody can change one.
@@ -221,6 +224,8 @@ struct Faucet {
     icon: String,
     o: FaucetOptions,
     paid: Mutex<Paid>,
+    /// Bonds of test tokens.
+    stakes: Mutex<Paid>,
     /// One payment at a time.
     pays: Mutex<()>,
     /// The day, and the calls made for wallets in it.
@@ -231,9 +236,13 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+fn held(paid: &Mutex<Paid>) -> std::sync::MutexGuard<'_, Paid> {
+    paid.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Faucet {
     fn paid(&self) -> std::sync::MutexGuard<'_, Paid> {
-        self.paid.lock().unwrap_or_else(|e| e.into_inner())
+        held(&self.paid)
     }
 
     /// What it gives, and that it answers requests to pay (`/pay`), so that a page need not try.
@@ -283,45 +292,75 @@ impl Faucet {
 
     /// Pay the account `who`, and `above` lamports to `to` on L1, unless something was paid under `mark` before: then the answer is `twice`.
     fn once(&self, mark: [u8; 32], twice: &str, who: [u8; 32], to: [u8; 32], above: u64) -> Result<Value, String> {
+        let can = || {
+            if !self.has_account(&who)? {
+                return Err("open the account first: there is none at this address".into());
+            }
+            self.has_lamports(self.o.here + above)
+        };
+        let signature = self.makes(&self.paid, mark, twice, can, |sends| self.l1.give(&who, &to, self.o.here, above, sends))?;
+        Ok(json!({ "signature": signature, "lamports": self.o.here.to_string(), "above": above.to_string() }))
+    }
+
+    fn has_lamports(&self, n: u64) -> Result<(), String> {
+        if self.l1.balance(&self.me)? < n + FLOOR { Err("the faucet is empty".into()) } else { Ok(()) }
+    }
+
+    /// Give `to` the least bond of the network's token.
+    fn stake(&self, to: [u8; 32]) -> Result<Value, String> {
+        let bond = self.l1.observe_vault()?.min_bond;
+        let can = || {
+            if self.l1.dregg(&to)?.is_none() {
+                return Err("open a token account for the network's token first: `solana-squared stake` does".into());
+            }
+            if self.l1.dregg(&self.me)?.is_none_or(|n| n < bond) {
+                return Err("the faucet has no more of the network's token".into());
+            }
+            self.has_lamports(0)
+        };
+        let signature = self.makes(&self.stakes, to, "the faucet has given this address its bond", can, |sends| self.l1.give_dregg_to(&to, bond, sends))?;
+        Ok(json!({ "signature": signature, "amount": bond.to_string() }))
+    }
+
+    /// Make the payment `pay`, which `can` be made, unless `paid` has one under `mark`: then the answer is `twice`. Its signature.
+    fn makes<S>(&self, paid: &Mutex<Paid>, mark: [u8; 32], twice: &str, can: impl FnOnce() -> Result<(), String>, pay: S) -> Result<String, String>
+    where
+        S: FnOnce(&mut dyn FnMut(&str, &Hash) -> Result<(), &'static str>) -> Result<String, Unlanded>,
+    {
         let _one = self.pays.lock().unwrap_or_else(|e| e.into_inner());
-        if self.settle(mark) == Fate::Open {
+        if self.settle(paid, mark) == Fate::Open {
             return Err("this payment was sent, and Solana has not said yet whether it has it: ask again in a minute".into());
         }
-        if self.paid().to.contains_key(&mark) {
+        if held(paid).to.contains_key(&mark) {
             return Err(twice.into());
         }
-        if !self.has_account(&who)? {
-            return Err("open the account first: there is none at this address".into());
-        }
-        if self.l1.balance(&self.me)? < self.o.here + above + FLOOR {
-            return Err("the faucet is empty".into());
-        }
-        self.paid().may(&mark, self.o.daily, now())?;
-        let sends = |signature: &str, hash: &Hash| {
-            let mut paid = self.paid();
+        can()?;
+        held(paid).may(&mark, self.o.daily, now())?;
+        let mut sends = |signature: &str, hash: &Hash| {
+            let mut paid = held(paid);
             if !paid.to.contains_key(&mark) {
                 paid.begin(mark, self.o.daily, now())?;
             }
             paid.sends(mark, signature, hash)
         };
-        let signature = self.l1.give(&who, &to, self.o.here, above, sends).map_err(|e| match e {
+        let signature = pay(&mut sends).map_err(|e| match e {
             Unlanded::Refused(e) | Unlanded::Expired(e) => {
-                self.paid().undo(mark);
+                held(paid).undo(mark);
                 format!("Solana did not take the payment, and you may ask again: {e}")
             }
             Unlanded::Unanswered(e) => format!("Solana has not said that it took the payment, and it still may: {e}"),
         })?;
-        self.paid().done(mark);
-        Ok(json!({ "signature": signature, "lamports": self.o.here.to_string(), "above": above.to_string() }))
+        held(paid).done(mark);
+        Ok(signature)
     }
 
-    /// Ask L1 what became of the payment under `mark`, where that is open, and write it down. A payment that is not open has landed, or was never made. One at a time with [`Self::once`].
-    fn settle(&self, mark: [u8; 32]) -> Fate {
-        let Some((signature, hash)) = self.paid().open.get(&mark).cloned() else { return Fate::Landed };
+    /// Ask L1 what became of the payment under `mark`, where that is open, and write it down. A payment that is not open has landed, or was never made. One at a time with [`Self::makes`].
+    fn settle(&self, paid: &Mutex<Paid>, mark: [u8; 32]) -> Fate {
+        let Some((signature, hash)) = held(paid).open.get(&mark).cloned() else { return Fate::Landed };
         let fate = self.l1.rpc.fate(&signature, &hash).unwrap_or(Fate::Open);
         match fate {
-            Fate::Landed => self.paid().done(mark),
-            Fate::Never => self.paid().undo(mark),
+            Fate::Landed => held(paid).done(mark),
+            Fate::Never => held(paid).undo(mark),
             Fate::Open => {}
         }
         fate
@@ -330,10 +369,12 @@ impl Faucet {
     /// Settle every open payment, once a minute, for as long as the process runs.
     fn settles(&self) {
         loop {
-            let open: Vec<_> = self.paid().open.keys().copied().collect();
-            for mark in open {
-                let _one = self.pays.lock().unwrap_or_else(|e| e.into_inner());
-                self.settle(mark);
+            for paid in [&self.paid, &self.stakes] {
+                let open: Vec<_> = held(paid).open.keys().copied().collect();
+                for mark in open {
+                    let _one = self.pays.lock().unwrap_or_else(|e| e.into_inner());
+                    self.settle(paid, mark);
+                }
             }
             std::thread::sleep(Duration::from_secs(60));
         }
@@ -430,6 +471,19 @@ impl Faucet {
                     Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
                 }
             }
+            (Method::POST, "/faucet/stake") => {
+                #[derive(Deserialize)]
+                struct Staker {
+                    to: String,
+                }
+                let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), 1024).collect()).await else {
+                    return refuse(StatusCode::BAD_REQUEST, "a body that is no request");
+                };
+                match serde_json::from_slice::<Staker>(&body.to_bytes()).map_err(|e| e.to_string()).and_then(|a| decode_hex_exact::<32>("to", &a.to)) {
+                    Ok(to) => done(tokio::task::spawn_blocking(move || self.stake(to)).await.unwrap_or_else(|e| Err(e.to_string()))),
+                    Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
+                }
+            }
             // Solana Pay has its fields at the top of the answer, and an error under `message`.
             (Method::GET, path) if asked_for(path).is_some() => reply(StatusCode::OK, json!({ "label": "Solana²", "icon": self.icon }).to_string().into_bytes(), true),
             (Method::POST, path) if let Some((to, lamports)) = asked_for(path) => {
@@ -470,6 +524,9 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     let m = NetworkManifest::load(&o.network)?;
     let me = crate::config::load_ed25519_signing_key(&o.key_file)?.verifying_key().to_bytes();
     let paid = Paid::open(&o.ledger)?;
+    let mut beside = o.ledger.clone().into_os_string();
+    beside.push(".stakes");
+    let stakes = Paid::open(Path::new(&beside))?;
     // The site is where the node is, without the node's path.
     let site = m.public_url.as_deref().map_or("", |u| u.trim_end_matches('/').trim_end_matches("/node"));
     let icon = format!("{site}/solana2.svg");
@@ -484,7 +541,7 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     let l1 = tokio::task::spawn_blocking(open).await.map_err(|e| e.to_string())??;
     let listener = tokio::net::TcpListener::bind(&o.bind_addr).await.map_err(|e| format!("{}: {e}", o.bind_addr))?;
     eprintln!("{} pays at http://{}/faucet", solana_address::Address::new_from_array(me), o.bind_addr);
-    let f = Arc::new(Faucet { l1, node, me, icon, o, paid: Mutex::new(paid), pays: Mutex::new(()), calls: Mutex::default() });
+    let f = Arc::new(Faucet { l1, node, me, icon, o, paid: Mutex::new(paid), stakes: Mutex::new(stakes), pays: Mutex::new(()), calls: Mutex::default() });
     let pays = f.clone();
     std::thread::Builder::new().name("pays-out".into()).spawn(move || pays.pays_out()).map_err(|e| e.to_string())?;
     let settles = f.clone();

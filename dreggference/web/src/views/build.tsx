@@ -42,7 +42,7 @@ data.extend(refund_to.to_bytes());               // who gets it back if no batch
 const CLONE = "git clone https://github.com/emberian/dregg-winter-workshop && cd dregg-winter-workshop && scripts/emit-all --for solana-squared-node panzk/solana-squared-l1";
 const LOCAL = `(cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
 cargo run --release -p solana-squared-node --bin solana-squared -- localnet up --dir net --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so`;
-const PROVE = "cargo run --release -p solana-squared-node --bin solana-squared -- prove --sequencer <the operator's URL> --vault <vault> --key-file prover.key";
+const PROVE = "cargo run --release -p solana-squared-node --bin solana-squared -- prove --key-file prover.key --sequencer ";
 const PRODUCERS = "cargo run --release -p solana-squared-node --bin solana-squared -- localnet up --profile samasika --dir net4 --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so";
 const PRODUCE = "cargo run --release -p solana-squared-node --bin solana-squared -- keygen --out-dir net --producers 40,25,20,10,5";
 
@@ -83,10 +83,10 @@ export function Build(p: { chain: Chain; session: Session }) {
       <p class="fine">All of it on one machine, with a Solana of its own. Your copy of this site then reads it at 127.0.0.1.</p>
       <Code text={LOCAL} what="the commands" />
       <h3>A prover</h3>
-      <p class="fine">It asks a network's operator for batches and proves them, on the processor, or on a graphics card if you build it with <code>--features vulkan</code> and add <code>--gpu</code>. A batch takes one to two seconds on a desktop graphics card. The network's operator has to register your prover's key first, and this network accepts no outside provers yet.</p>
-      <Code text={PROVE} what="the command" />
+      <p class="fine">It asks a network's operator for batches and proves them, on the processor, or on a graphics card if you build it with <code>--features vulkan</code> and add <code>--gpu</code>. A batch takes one to two seconds on a desktop graphics card. {chain.runs().provers ? "This network takes proofs from anybody. Your prover makes a key for itself, and nobody has to register it. Its batches settle sooner by it, and go on without it." : "This network accepts no outside provers."}</p>
+      <Code text={PROVE + (chain.runs().provers ? chain.url() : "<a network's address>")} what="the command" />
       <h3>Staking and block production</h3>
-      <p class="fine">With several producers, each stakes, and a lottery weighted by stake picks who makes the next batch. {chain.producers() ? <>This network works that way: <a href="#/node">its producers and their stakes</a>. It takes batches only from the producers it was started with.</> : "This network has a single operator, so there is nothing to stake here."} This starts one with four producers on your machine:</p>
+      <p class="fine">With several producers, each stakes, and a lottery weighted by stake picks who makes the next batch. {chain.producers() ? <>This network works that way: <a href="#/node">its producers and their stakes</a>. It takes batches only from the producers it was started with.</> : "This network has a single operator, so a stake decides nothing here."} This starts one with four producers on your machine:</p>
       <Code text={PRODUCERS} what="the command" />
       <p class="fine">This makes only the keys of a network with five producers, to run on machines of your choice:</p>
       <Code text={PRODUCE} what="the command" />

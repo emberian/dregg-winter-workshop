@@ -10,13 +10,18 @@
 //! * `POST /v1/prover/submit` takes a [`ProverOutput`] and answers `{"ok": …}` when the proof is accepted, or `{"error": …}` with what is wrong with it.
 //!
 //! A job is leased, and a prover that is gone loses it to the next that asks when the lease is over. Asking again does not make a lease longer.
+//! **Who may.** The provers in the sequencer's `prover_keys` are the operator's: a job that one of them has nobody else is given. With `any_prover` in the manifest every other key may prove as well. Such a stranger gets a
+//! job that none of the network's own has, and one of those still gets it beside it, so strangers make a batch sooner or leave it as it is.
+//!
 //! The sequencer checks what it gets as the committee and L1 do ([`crate::l1_proof`]), so the worst that a prover can do is to waste its own
 //! lease; it is then passed over for that batch while others ask.
 //!
 //! Every request is signed ([`sign_request`]) for one vault, method, target and body, at one time. The answers are not encrypted here: a job
 //! has the batch before it is published, so whoever runs the sequencer outside one machine puts TLS or an SSH tunnel in front.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dsig_binfield::BinZkProfile;
@@ -36,6 +41,10 @@ pub const LEASE_PATH: &str = "/v1/prover/lease";
 pub const SUBMIT_PATH: &str = "/v1/prover/submit";
 /// The number of the first prover outside. The network's own have the numbers of its cluster.
 pub const OUTSIDE: u32 = 1 << 16;
+/// The number of the first prover that nobody named: those in a sequencer's `prover_keys` have the ones before it.
+pub const STRANGE: u32 = 1 << 20;
+/// Strangers whose numbers are remembered.
+const MOST_STRANGERS: usize = 4_096;
 /// How long the sequencer holds a request for which there is no job.
 pub const MOST_WAIT: Duration = Duration::from_secs(25);
 /// How far the clocks of a prover and the sequencer may be apart.
@@ -52,6 +61,11 @@ pub struct Lease {
     /// The network's, as its manifest names it.
     pub profile: String,
     pub job: Option<ProverJob>,
+}
+
+/// Whether nobody named this prover. The sequencer lends it a job that none of the network's own has, and does not wait for it.
+pub fn is_stranger(id: u32) -> bool {
+    id >= STRANGE
 }
 
 fn message(vault: &[u8; 32], method: &str, target: &str, at_ms: u64, body: &[u8; 32]) -> [u8; 50] {
@@ -73,11 +87,39 @@ fn sign_at(key: &SigningKey, vault: &[u8; 32], method: &str, target: &str, body:
     format!("{SCHEME}{}:{at}:{}:{}", hex::encode(key.verifying_key().to_bytes()), body.to_hex(), hex::encode(sig))
 }
 
-/// The provers outside that a sequencer takes proofs from, by their keys.
+/// The provers outside that a sequencer takes proofs from.
 #[derive(Clone, Debug, Default)]
 pub struct Outsiders {
     pub vault: [u8; 32],
+    /// Those it knows, by their keys.
     pub keys: Vec<[u8; 32]>,
+    /// Whether any other key may prove too.
+    pub any: bool,
+    strangers: Arc<Mutex<Strangers>>,
+}
+
+/// Numbers for keys that nobody named, in the order in which they came.
+#[derive(Debug, Default)]
+struct Strangers {
+    of: HashMap<[u8; 32], u32>,
+    came: u32,
+}
+
+impl Strangers {
+    fn number(&mut self, key: [u8; 32]) -> u32 {
+        if let Some(n) = self.of.get(&key) {
+            return *n;
+        }
+        if self.of.len() >= MOST_STRANGERS {
+            // The older half is forgotten: one of them that asks again is somebody new.
+            let from = STRANGE + self.came - MOST_STRANGERS as u32 / 2;
+            self.of.retain(|_, n| *n >= from);
+        }
+        let n = STRANGE + self.came;
+        self.came = (self.came + 1) % (u32::MAX - STRANGE);
+        self.of.insert(key, n);
+        n
+    }
 }
 
 /// Who asks, and the BLAKE3 digest that the body has to have.
@@ -99,13 +141,13 @@ impl Asker {
 
 impl Outsiders {
     /// Those a sequencer's configuration names: Ed25519 keys, in hex or as a Solana address.
-    pub fn of(vault: [u8; 32], keys: &[String]) -> Result<Self, String> {
+    pub fn of(vault: [u8; 32], keys: &[String], any: bool) -> Result<Self, String> {
         let one = |s: &String| {
             let s = s.trim();
             let b58 = || bs58::decode(s).into_vec().ok().and_then(|v| v.try_into().ok());
             decode_hex_exact("prover_keys", s).ok().or_else(b58).ok_or_else(|| format!("prover_keys: {s:?} is no public key"))
         };
-        Ok(Outsiders { vault, keys: keys.iter().map(one).collect::<Result<_, _>>()? })
+        Ok(Outsiders { vault, keys: keys.iter().map(one).collect::<Result<_, _>>()?, any, strangers: Arc::default() })
     }
 
     /// Read before the body is: a stranger's is not taken.
@@ -117,7 +159,10 @@ impl Outsiders {
         let parts: Vec<&str> = authorization.and_then(|a| a.strip_prefix(SCHEME)).ok_or("a prover signs its requests")?.split(':').collect();
         let [key, at, body, sig] = parts[..] else { return Err("not a prover's signature".into()) };
         let key: [u8; 32] = decode_hex_exact("the key", key)?;
-        let i = self.keys.iter().position(|k| *k == key).ok_or("no prover of this network")?;
+        let named = self.keys.iter().position(|k| *k == key);
+        if named.is_none() && !self.any {
+            return Err("no prover of this network".into());
+        }
         let at: u64 = at.parse().map_err(|_| "not a time")?;
         if now.abs_diff(at) > SKEW_MS {
             return Err(format!("signed {} s away from this clock", now.abs_diff(at) / 1_000));
@@ -126,7 +171,8 @@ impl Outsiders {
         if !signed_by(&key, &message(&self.vault, method, target, at, &body), &sig) {
             return Err("not the key's signature of this request".into());
         }
-        Ok(Asker { id: OUTSIDE + i as u32, body })
+        let id = named.map_or_else(|| self.strangers.lock().unwrap_or_else(|e| e.into_inner()).number(key), |i| OUTSIDE + i as u32);
+        Ok(Asker { id, body })
     }
 }
 
@@ -304,7 +350,7 @@ mod tests {
     #[test]
     fn a_request_is_its_signers_for_one_vault_target_body_and_time() {
         let (key, vault, now) = (SigningKey::from_bytes(&[7; 32]), [3; 32], 1_000_000);
-        let all = Outsiders::of(vault, &[hex::encode([9; 32]), bs58::encode(key.verifying_key().to_bytes()).into_string()]).unwrap();
+        let all = Outsiders::of(vault, &[hex::encode([9; 32]), bs58::encode(key.verifying_key().to_bytes()).into_string()], false).unwrap();
         let a = sign_at(&key, &vault, "POST", SUBMIT_PATH, b"proof", now);
         let who = all.asker_at(Some(&a), "POST", SUBMIT_PATH, now + SKEW_MS).unwrap();
         assert_eq!(who.id, OUTSIDE + 1);
@@ -319,6 +365,24 @@ mod tests {
         let other = a.replace(&*blake3::hash(b"proof").to_hex(), &blake3::hash(b"other").to_hex());
         assert!(no(&all, Some(&other), "POST", SUBMIT_PATH, now).contains("signature"));
         assert!(no(&all, None, "POST", SUBMIT_PATH, now).contains("signs"));
-        assert!(Outsiders::of(vault, &["not a key".into()]).is_err());
+        assert!(Outsiders::of(vault, &["not a key".into()], false).is_err());
+        // Where any key may prove, one that nobody named has a number of its own, the same each time, and still signs for itself.
+        let open = Outsiders { any: true, keys: vec![[9; 32]], ..all.clone() };
+        let stranger = open.asker_at(Some(&a), "POST", SUBMIT_PATH, now).unwrap();
+        let b = sign_at(&SigningKey::from_bytes(&[8; 32]), &vault, "POST", SUBMIT_PATH, b"proof", now);
+        let next = open.asker_at(Some(&b), "POST", SUBMIT_PATH, now).unwrap();
+        assert!(is_stranger(stranger.id) && is_stranger(next.id) && next.id != stranger.id && !is_stranger(who.id));
+        assert_eq!(open.asker_at(Some(&a), "POST", SUBMIT_PATH, now), Ok(stranger));
+        assert!(no(&open, Some(&a), "GET", SUBMIT_PATH, now).contains("signature"));
+    }
+
+    #[test]
+    fn a_crowd_of_strangers_is_forgotten_from_its_oldest() {
+        let mut s = Strangers::default();
+        let key = |n: u32| std::array::from_fn(|i| if i < 4 { n.to_le_bytes()[i] } else { 0 });
+        let numbers: std::collections::BTreeSet<u32> = (0..3 * MOST_STRANGERS as u32).map(|n| s.number(key(n))).collect();
+        assert_eq!(numbers.len(), 3 * MOST_STRANGERS, "no number twice");
+        assert!(s.of.len() <= MOST_STRANGERS && s.number(key(3 * MOST_STRANGERS as u32 - 1)) == *numbers.last().unwrap());
+        assert!(!numbers.contains(&s.number(key(0))));
     }
 }

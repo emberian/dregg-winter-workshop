@@ -17,6 +17,46 @@ const STEPS_AT_ONCE: usize = 12;
 /// What a call works for: its compute units less those that it does not count.
 const COUNTED: u32 = 1_250_000;
 
+/// What a check is made by: a settlement's calls, or a holder's, one after another.
+trait By<R: L1Rpc> {
+    fn l1(&self) -> &VaultClient<R>;
+    /// The beginning of an account, after all that this did.
+    fn head(&self, account: &Pubkey) -> Result<Option<Vec<u8>>, String>;
+    /// Whether L1 took all of them.
+    fn send_all(&mut self, all: &[Call]) -> Result<bool, String>;
+}
+
+impl<R: L1Rpc> By<R> for Settling<'_, R> {
+    fn l1(&self) -> &VaultClient<R> {
+        self.l1
+    }
+
+    fn head(&self, account: &Pubkey) -> Result<Option<Vec<u8>>, String> {
+        self.now(account, wire::STAGE_STATE_OFF)
+    }
+
+    fn send_all(&mut self, all: &[Call]) -> Result<bool, String> {
+        self.sent_all(all, false)
+    }
+}
+
+/// A client whose every call is confirmed before the next.
+struct Direct<'a, R>(&'a VaultClient<R>);
+
+impl<R: L1Rpc> By<R> for Direct<'_, R> {
+    fn l1(&self) -> &VaultClient<R> {
+        self.0
+    }
+
+    fn head(&self, account: &Pubkey) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.0.rpc.data_prefix(account, wire::STAGE_STATE_OFF)?.filter(|h| !h.is_empty()))
+    }
+
+    fn send_all(&mut self, all: &[Call]) -> Result<bool, String> {
+        all.iter().try_for_each(|c| self.0.send(&c.instructions, &[self.0.payer()?], c.units).map(drop)).map(|()| true)
+    }
+}
+
 fn salt(p: &ProvedSlab) -> [u8; 32] {
     HostKeccak256.keccak256(&p.proof_bytes)
 }
@@ -96,62 +136,74 @@ impl<R: L1Rpc> VaultClient<R> {
         let of = [l1_spend_key(), l1_clear_key()].into_iter().find(|k| k.1 == c.proof.vk_digest).ok_or("a proof of a circuit that this node does not know")?;
         self.seal_circuit(&c.verifier, of.0, &of.1)
     }
-}
 
-impl<R: L1Rpc> Settling<'_, R> {
     fn stage(&self, c: &SlabCheck) -> Result<Pubkey, String> {
-        let (by, salt) = (self.l1.payer()?.pubkey(), salt(&c.proof));
+        let (by, salt) = (self.payer()?.pubkey(), salt(&c.proof));
         Ok(Pubkey::find_program_address(&[wire::STAGE_SEED, by.as_ref(), &salt], &Pubkey::new_from_array(c.verifier)).0)
     }
 
-    /// Have the proof checked, from wherever its account is: whether it is, and where. Pieces go one after another, for the program takes them in order.
-    pub(super) fn checked(&mut self, c: &SlabCheck) -> Result<Option<Pubkey>, String> {
-        let (l1, p, at) = (self.l1, &c.proof, self.stage(c)?);
-        let (payer, key) = (l1.payer()?, l1.circuit_of(c)?);
-        let ix = |accounts: Vec<AccountMeta>, data: Vec<u8>| Instruction { program_id: Pubkey::new_from_array(c.verifier), accounts, data };
-        let own = || vec![signer(payer), rw(at)];
-        for i in 0..2 * MOST_CALLS as u32 {
-            let head = self.now(&at, wire::STAGE_STATE_OFF)?;
-            let call = match &head {
-                None => {
-                    let data = [&[wire::OP_INIT_STAGE][..], &salt(p), &p.statements_root, &p.batch_count.to_le_bytes(), &[p.security_tier], &(p.proof_bytes.len() as u32).to_le_bytes()].concat();
-                    Call::new(vec![ix(vec![signer(payer), ro(key), rw(at), ro(SYSTEM)], data)], CALL_UNITS)
-                }
-                Some(h) => {
-                    let written = u32::from_le_bytes(bytes_at(h, wire::STAGE_WRITTEN)?) as usize;
-                    match h[wire::STAGE_PHASE] {
-                        wire::PHASE_VERIFIED => return Ok(Some(at)),
-                        wire::PHASE_WRITING if written < p.proof_bytes.len() => {
-                            // The proof is between the check's state and its scratch, so the account has its whole size before the first piece. Each step has another number, so
-                            // that no two transactions are one, and an attempt that sends them again does no harm.
-                            if written == 0 {
-                                let size = wire::slab_stage_size(h[wire::STAGE_TIER], h[wire::STAGE_LAYOUT], p.proof_bytes.len(), wire::stage_tail_len(h)).ok_or("a stage of no size")?;
-                                let steps: Vec<Instruction> = (1..size.div_ceil(wire::MAX_RESIZE_STEP) as u32).map(|i| ix(own(), [&[wire::OP_WRITE_STAGE][..], &i.to_le_bytes()].concat())).collect();
-                                let grown: Vec<Call> = steps.chunks(STEPS_AT_ONCE).map(|s| Call::new(s.to_vec(), CALL_UNITS)).collect();
-                                if !self.sent_all(&grown, false)? {
-                                    return Ok(None);
-                                }
-                            }
-                            let end = p.proof_bytes.len().min(written + CHUNK);
-                            Call::new(vec![ix(own(), [&[wire::OP_WRITE_STAGE][..], &(written as u32).to_le_bytes(), &p.proof_bytes[written..end]].concat())], CALL_UNITS)
-                        }
-                        wire::PHASE_WRITING => Call::new(vec![ix(vec![signer(payer), ro(key), rw(at)], vec![wire::OP_FREEZE_STAGE])], HEAVY_UNITS),
-                        // Each asks for other units than the one before, or L1 would take the two for one transaction.
-                        _ => Call::new(vec![ix(vec![ro(key), rw(at)], [&[wire::OP_VERIFY_CRANK, u8::MAX][..], &COUNTED.to_le_bytes()].concat())], HEAVY_UNITS - i),
-                    }
-                }
-            };
-            if !self.sent_all(&[call], false)? {
-                return Ok(None);
+    /// Have a proof checked beside no settlement: the account in which it is.
+    pub(super) fn check_proof(&self, c: &SlabCheck) -> Result<Pubkey, String> {
+        let key = self.circuit_of(c)?;
+        checked(&mut Direct(self), key, c)?.ok_or_else(|| "Solana did not take the check of a proof".into())
+    }
+}
+
+/// Have the proof checked, from wherever its account is: whether it is, and where. Pieces go one after another, for the program takes them in order.
+fn checked<R: L1Rpc>(by: &mut impl By<R>, key: Pubkey, c: &SlabCheck) -> Result<Option<Pubkey>, String> {
+    let (p, at, payer) = (&c.proof, by.l1().stage(c)?, by.l1().payer()?.pubkey());
+    let signer = |_: ()| AccountMeta::new(payer, true);
+    let ix = |accounts: Vec<AccountMeta>, data: Vec<u8>| Instruction { program_id: Pubkey::new_from_array(c.verifier), accounts, data };
+    let own = || vec![signer(()), rw(at)];
+    for i in 0..2 * MOST_CALLS as u32 {
+        let head = by.head(&at)?;
+        let call = match &head {
+            None => {
+                let data = [&[wire::OP_INIT_STAGE][..], &salt(p), &p.statements_root, &p.batch_count.to_le_bytes(), &[p.security_tier], &(p.proof_bytes.len() as u32).to_le_bytes()].concat();
+                Call::new(vec![ix(vec![signer(()), ro(key), rw(at), ro(SYSTEM)], data)], CALL_UNITS)
             }
+            Some(h) => {
+                let written = u32::from_le_bytes(bytes_at(h, wire::STAGE_WRITTEN)?) as usize;
+                match h[wire::STAGE_PHASE] {
+                    wire::PHASE_VERIFIED => return Ok(Some(at)),
+                    wire::PHASE_WRITING if written < p.proof_bytes.len() => {
+                        // The proof is between the check's state and its scratch, so the account has its whole size before the first piece. Each step has another number, so
+                        // that no two transactions are one, and an attempt that sends them again does no harm.
+                        if written == 0 {
+                            let size = wire::slab_stage_size(h[wire::STAGE_TIER], h[wire::STAGE_LAYOUT], p.proof_bytes.len(), wire::stage_tail_len(h)).ok_or("a stage of no size")?;
+                            let steps: Vec<Instruction> = (1..size.div_ceil(wire::MAX_RESIZE_STEP) as u32).map(|i| ix(own(), [&[wire::OP_WRITE_STAGE][..], &i.to_le_bytes()].concat())).collect();
+                            let grown: Vec<Call> = steps.chunks(STEPS_AT_ONCE).map(|s| Call::new(s.to_vec(), CALL_UNITS)).collect();
+                            if !by.send_all(&grown)? {
+                                return Ok(None);
+                            }
+                        }
+                        let end = p.proof_bytes.len().min(written + CHUNK);
+                        Call::new(vec![ix(own(), [&[wire::OP_WRITE_STAGE][..], &(written as u32).to_le_bytes(), &p.proof_bytes[written..end]].concat())], CALL_UNITS)
+                    }
+                    wire::PHASE_WRITING => Call::new(vec![ix(vec![signer(()), ro(key), rw(at)], vec![wire::OP_FREEZE_STAGE])], HEAVY_UNITS),
+                    // Each asks for other units than the one before, or L1 would take the two for one transaction.
+                    _ => Call::new(vec![ix(vec![ro(key), rw(at)], [&[wire::OP_VERIFY_CRANK, u8::MAX][..], &COUNTED.to_le_bytes()].concat())], HEAVY_UNITS - i),
+                }
+            }
+        };
+        if !by.send_all(&[call])? {
+            return Ok(None);
         }
-        Err(format!("a proof whose check does not end after {} calls", 2 * MOST_CALLS))
+    }
+    Err(format!("a proof whose check does not end after {} calls", 2 * MOST_CALLS))
+}
+
+impl<R: L1Rpc> Settling<'_, R> {
+    /// The same beside this settlement.
+    pub(super) fn checked(&mut self, c: &SlabCheck) -> Result<Option<Pubkey>, String> {
+        let key = self.l1.circuit_of(c)?;
+        checked(self, key, c)
     }
 
     /// The instructions that close the finished checks: their rent goes back to who paid it.
     pub(super) fn unchecked(&self, checks: &[SlabCheck]) -> Result<Vec<Instruction>, String> {
         let payer = self.l1.payer()?;
-        let close = |c: &SlabCheck| Ok(Instruction { program_id: Pubkey::new_from_array(c.verifier), accounts: vec![signer(payer), rw(self.stage(c)?)], data: vec![wire::OP_CLOSE_STAGE] });
+        let close = |c: &SlabCheck| Ok(Instruction { program_id: Pubkey::new_from_array(c.verifier), accounts: vec![signer(payer), rw(self.l1.stage(c)?)], data: vec![wire::OP_CLOSE_STAGE] });
         checks.iter().map(close).collect()
     }
 }

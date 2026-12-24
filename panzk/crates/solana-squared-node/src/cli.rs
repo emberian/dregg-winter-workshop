@@ -141,15 +141,15 @@ pub enum Commands {
         #[arg(long)]
         gpu: bool,
     },
-    /// Prove for a network from outside it: ask its sequencer for jobs, prove them, check the proofs and send them back. It needs a key that the
-    /// sequencer's `prover_keys` names, and has no other state; stop it at any time, and its job goes to another.
+    /// Prove for a network from outside it: ask its sequencer for jobs, prove them, check the proofs and send them back. It has a key
+    /// and no other state; stop it at any time, and its job goes to another. A network that takes provers from everywhere (`any_prover`) needs to know nothing of the key.
     Prove {
-        /// The sequencer, `https://…` or the near end of a tunnel to it. Of a network with many producers each one's, which are asked in turn.
+        /// The network's address, `https://<host>/node`, or its sequencer's. Of a network with many producers each one's, which are asked in turn.
         #[arg(long = "sequencer", required = true)]
         sequencers: Vec<String>,
-        /// The vault's address, base58 or hex.
+        /// The vault's address, base58 or hex. Without it the first server's word is taken for which vault the network has.
         #[arg(long)]
-        vault: String,
+        vault: Option<String>,
         /// Made if there is none; its public key is printed.
         #[arg(long)]
         key_file: PathBuf,
@@ -583,8 +583,17 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             if !key_file.exists() {
                 write_secret_0600(&key_file, &fresh_secret()?)?;
             }
-            let b58 = || bs58::decode(&vault).into_vec().ok().and_then(|v| v.try_into().ok());
-            let vault = crate::config::decode_hex_exact("vault", &vault).ok().or_else(b58).ok_or("--vault is no address")?;
+            let vault = match vault {
+                Some(v) => {
+                    let b58 = || bs58::decode(&v).into_vec().ok().and_then(|v| v.try_into().ok());
+                    crate::config::decode_hex_exact("vault", &v).ok().or_else(b58).ok_or("--vault is no address")?
+                }
+                None => {
+                    let v = NetworkManifest::load(&sequencers[0])?.vault_address()?;
+                    println!("vault  {}, as {} has it", Pubkey::new_from_array(v), sequencers[0]);
+                    v
+                }
+            };
             let all = sequencers.iter().map(|s| crate::prove::Outside::new(s, vault, &key_file)).collect::<Result<Vec<_>, _>>()?;
             println!("prover {}", all[0].address());
             crate::prove::run(&all, gpu, idle_s.map(Duration::from_secs))
@@ -1117,9 +1126,11 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         operator_tokens_hex: hex::encode(associated_token_address(&operator, &mint)),
         finder_tokens_hex: hex::encode(associated_token_address(&finder, &mint)),
         finder_pubkey_hex: hex::encode(finder),
+        faucet_pubkey_hex: hex::encode(faucet),
         studio_key_hex: hex::encode(crate::names::studio().key.digest()),
         sealer_pubkey_hex: hex::encode(public(&secret("payer.key")?)),
         operator_pubkey_hex: hex::encode(operator),
+        any_prover: true,
         lease_slots: o.lease_slots,
         unbond_slots: o.unbond_slots,
         min_bond: MIN_BOND,

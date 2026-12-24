@@ -12,7 +12,7 @@
 //! as a prover behind a NAT, gets its jobs in the answers to its polls. `from` is what the sender says: votes, headers, releases and
 //! promises carry their own signatures, and `auth_token` keeps strangers from the endpoint.
 //!
-//! **Provers outside.** `GET /v1/prover/lease` and `POST /v1/prover/submit`, signed by a key that the sequencer's `prover_keys` has ([`crate::prove`]).
+//! **Provers outside.** `GET /v1/prover/lease` and `POST /v1/prover/submit`, signed by the prover's key: one that the sequencer's `prover_keys` has, or any with `any_prover` ([`crate::prove`]).
 //!
 //! **Wallets.** `/network`, `/state`, `/next`, `/quote`, `/faucet`, `/swap`, `/renew` and `/exit` take and give the JSON of the Solana² Cipherclerk and the
 //! web desk: bytes in hex, 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
@@ -630,7 +630,7 @@ fn query<'a>(q: Option<&'a str>, name: &str) -> Result<&'a str, String> {
     q.unwrap_or("").split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v).ok_or_else(|| format!("no {name} in the query"))
 }
 
-fn query_num<T: std::str::FromStr>(q: Option<&str>, name: &str) -> Result<T, String> {
+pub(crate) fn query_num<T: std::str::FromStr>(q: Option<&str>, name: &str) -> Result<T, String> {
     query(q, name)?.parse().map_err(|_| format!("{name} is not a number of its size"))
 }
 
@@ -1218,6 +1218,10 @@ impl Server {
                     (Ok(leaves), Ok(spent), Ok(records)) => self.asked(RpcRequest::GetDeskStateSince { leaves, spent, records }).await,
                     _ => self.asked(RpcRequest::GetDeskState).await,
                 },
+                "/light/notes" => {
+                    let had = ["leaves", "spent", "records"].map(|n| query_num(q, n).unwrap_or(0));
+                    self.asked(RpcRequest::GetNoteHistory { had }).await
+                }
                 "/pool/buckets" => match query_num(q, "from").and_then(|from| Ok((from, query_num(q, "to")?))) {
                     Ok((from, to)) => self.asked(RpcRequest::GetPoolBuckets { from, to }).await,
                     Err(e) => bad(e),
@@ -1498,9 +1502,10 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         _ => return Err("onion_bind_addr and onion_key_file go together".into()),
     };
     let onion_addr = onion.as_ref().map(|(l, _)| l.local_addr()).transpose().map_err(|e| e.to_string())?;
-    let provers = Outsiders::of(manifest.vault_address()?, if role == RoleKind::Sequencer { &cfg.prover_keys } else { &[] })?;
-    if !provers.keys.is_empty() && cfg.auth_token.is_none() {
-        return Err("prover_keys are for provers outside the network, and without an auth_token everybody outside is a peer".into());
+    let makes = role == RoleKind::Sequencer;
+    let provers = Outsiders::of(manifest.vault_address()?, if makes { &cfg.prover_keys } else { &[] }, makes && manifest.any_prover)?;
+    if (provers.any || !provers.keys.is_empty()) && cfg.auth_token.is_none() {
+        return Err("prover_keys, and any_prover in the manifest, are for provers outside the network, and without an auth_token everybody outside is a peer".into());
     }
     let http = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).timeout(ANSWER_TIMEOUT).build().map_err(|e| format!("the HTTP client: {e}"))?;
     let credentials = match &cfg.credentials {

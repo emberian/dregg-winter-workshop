@@ -1276,6 +1276,13 @@ impl Common {
         crate::claims::notes(m, &at, self.notes.iter().flat_map(|n| n.of_market(s.seq, at)), self.notes.as_ref().is_some_and(|n| n.whole(s.seq)))
     }
 
+    /// What makes the account of private notes again as the ledger here has it, without the first `had` of each list.
+    fn note_history(&self, had: [usize; 3]) -> Result<Value, String> {
+        let s = self.state();
+        let (made, kept) = (s.notes.as_ref().ok_or("this network has no private notes")?, self.notes.as_ref().ok_or("a light client and the sequencer keep the notes' payments")?);
+        Ok(crate::note_history::Told::of(s.seq, made, &s.leaves, &s.spent, kept.before(s.seq), had).json())
+    }
+
     /// The state as wallets read it, without the first `leaves` commitments, `spent` nullifiers and `records` payments of the shielded account.
     fn desk_state(&self, [leaves, spent, records]: [usize; 3]) -> Value {
         let (s, dec) = (self.state(), |n: u64| Value::String(n.to_string()));
@@ -1821,6 +1828,7 @@ impl NodeCore {
             RpcRequest::GetNetwork => c.manifest.cipherclerk_network_json(),
             RpcRequest::GetDeskState => Ok(c.desk_state([0; 3])),
             RpcRequest::GetDeskStateSince { leaves, spent, records } => Ok(c.desk_state([leaves, spent, records])),
+            RpcRequest::GetNoteHistory { had } => c.note_history(had),
             RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
             RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),
             // A market's records are in no state.

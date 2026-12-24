@@ -827,9 +827,9 @@ pub type SolanaRpcL1Client = VaultClient<HttpRpc>;
 impl<R: L1Rpc> VaultClient<R> {
     /// A driver of the manifest's vault. Without a payer it only observes.
     pub fn new(rpc: Arc<R>, manifest: &NetworkManifest, payer: Option<Arc<Keypair>>, operator: Option<Arc<Keypair>>) -> Result<Self, String> {
-        // Of many producers each stakes under its own key.
+        // Whoever stakes does it under its own key, and out of its own tokens.
         let mint = manifest.dregg_mint()?;
-        let own = operator.as_ref().map(|k| k.pubkey().to_bytes()).filter(|_| manifest.producers.is_some());
+        let own = operator.as_ref().map(|k| k.pubkey().to_bytes());
         let staker = own.map_or_else(|| manifest.operator_pubkey(), Ok)?;
         let tokens = own.map_or_else(|| manifest.operator_tokens(), |k| Ok(associated_token_address(&k, &mint)))?;
         Ok(VaultClient {
@@ -1019,6 +1019,38 @@ impl<R: L1Rpc> VaultClient<R> {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Where `of` has its `$DREGG`.
+    pub fn tokens_of(&self, of: &Address) -> Address {
+        associated_token_address(of, &self.mint.to_bytes())
+    }
+
+    /// How much `$DREGG` is in that account. `None`: there is no such account yet.
+    pub fn dregg(&self, of: &Address) -> Result<Option<u64>, String> {
+        let at = Pubkey::new_from_array(self.tokens_of(of));
+        self.account(&at)?.map(|a| if a.owner == TOKEN.to_bytes() { u64_at(&a.data, 64) } else { Err(format!("{at} is no token account")) }).transpose()
+    }
+
+    /// Open the token account of the client's payer, which pays its rent.
+    pub fn open_tokens(&self) -> Result<(), String> {
+        let payer = self.payer()?;
+        let me = payer.pubkey();
+        let accounts = vec![signer(payer), rw(Pubkey::new_from_array(self.tokens_of(&me.to_bytes()))), ro(me), ro(self.mint), ro(SYSTEM), ro(TOKEN)];
+        // The one of the two that is good also when the account is there.
+        self.send(&[Instruction { program_id: ASSOCIATED_TOKEN, accounts, data: vec![1] }], &[payer], CALL_UNITS).map(drop)
+    }
+
+    /// Give `amount` of the payer's `$DREGG` to `to`, which has an account for it. `sends` as in [`Self::give`].
+    pub fn give_dregg_to(&self, to: &Address, amount: u64, mut sends: impl FnMut(&str, &Hash) -> Result<(), &'static str>) -> Result<String, Unlanded> {
+        let payer = self.payer().map_err(Unlanded::Refused)?;
+        let at = |k: &Address| rw(Pubkey::new_from_array(self.tokens_of(k)));
+        // SPL Token `Transfer`.
+        let pays = Instruction { program_id: TOKEN, accounts: vec![at(&payer.pubkey().to_bytes()), at(to), signer(payer)], data: [&[3][..], &amount.to_le_bytes()].concat() };
+        let blockhash = self.rpc.latest_blockhash().map_err(Unlanded::Refused)?;
+        let tx = signed_tx(&[pays], &[payer], CALL_UNITS, blockhash).map_err(Unlanded::Refused)?;
+        sends(&tx.signatures[0].to_string(), &blockhash).map_err(|e| Unlanded::Refused(e.into()))?;
+        self.rpc.submit(&tx).map(|_| tx.signatures[0].to_string())
     }
 
     /// Take `amount` of the client's stake out of the table.
@@ -1727,6 +1759,9 @@ use settling::{Check, Steps, Work};
 mod below;
 #[path = "l1_slab.rs"]
 mod slab;
+#[path = "l1_notes.rs"]
+mod notes;
+pub use notes::NoteOut;
 
 #[cfg(feature = "last-proof")]
 #[path = "l1_last_proof.rs"]

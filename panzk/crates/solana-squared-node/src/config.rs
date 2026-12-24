@@ -139,6 +139,9 @@ pub struct NetworkManifest {
     /// Who owns the account `finder_tokens_hex`, which a slash's bounty goes to.
     #[serde(default)]
     pub finder_pubkey_hex: String,
+    /// Whose key `solana-squared faucet` pays with. It holds the test tokens that strangers stake. Empty: the network has none for them.
+    #[serde(default)]
+    pub faucet_pubkey_hex: String,
     /// Who sealed the key of the proofs on L1, the first to settle. Whoever else settles goes by that account and need not pay the rent of one. Empty: each seals its own.
     #[serde(default)]
     pub sealer_pubkey_hex: String,
@@ -146,6 +149,9 @@ pub struct NetworkManifest {
     /// The key the operator's wins of a slot are drawn with, 32 bytes. Empty for one that draws no slot.
     #[serde(default)]
     pub operator_vrf_hex: String,
+    /// Whoever makes batches takes proofs from provers under any key, whom it does not have to know. None of them has a job in the way of the network's own ([`crate::prove`]).
+    #[serde(default)]
+    pub any_prover: bool,
     pub lease_slots: u64,
     pub unbond_slots: u64,
     pub min_bond: u64,
@@ -355,15 +361,21 @@ impl NetworkManifest {
         if self.sealer_pubkey_hex.is_empty() { Ok(None) } else { decode_hex_exact("sealer_pubkey_hex", &self.sealer_pubkey_hex).map(Some) }
     }
 
-    /// Who holds `$DREGG` to stake from the start, and how much: the operator, or every producer.
+    /// Who holds `$DREGG` from the start, and how much: the operator or every producer, to stake, and the faucet, for whoever else wants to.
     pub(crate) fn holders(&self) -> Result<Vec<([u8; 32], u64)>, String> {
         /// Bonds that a holder can put up one after another.
         const BONDS: u64 = 5;
-        let of = |n: u64| n.checked_mul(BONDS).ok_or_else(|| "a stake that is too large".to_string());
-        match &self.producers {
-            None => Ok(vec![(self.operator_pubkey()?, of(self.min_bond)?)]),
-            Some(p) => p.keys()?.into_iter().zip(&p.list).map(|(k, e)| Ok((k, of(e.stake)?))).collect(),
+        /// Strangers whom the faucet can give a bond.
+        const STRANGERS: u64 = 10_000;
+        let of = |n: u64, times: u64| n.checked_mul(times).ok_or_else(|| "a stake that is too large".to_string());
+        let mut all: Vec<([u8; 32], u64)> = match &self.producers {
+            None => vec![(self.operator_pubkey()?, of(self.min_bond, BONDS)?)],
+            Some(p) => p.keys()?.into_iter().zip(&p.list).map(|(k, e)| Ok((k, of(e.stake, BONDS)?))).collect::<Result<_, String>>()?,
+        };
+        if !self.faucet_pubkey_hex.is_empty() {
+            all.push((decode_hex_exact("faucet_pubkey_hex", &self.faucet_pubkey_hex)?, of(self.min_bond, STRANGERS)?));
         }
+        Ok(all)
     }
 
     pub fn operator_pubkey(&self) -> Result<[u8; 32], String> {
@@ -533,6 +545,8 @@ impl NetworkManifest {
             // What it has beside accounts that pay. A node that does not say has it not.
             "names": true,
             "studio": true,
+            // Whether a stranger's prover is given batches.
+            "provers": self.any_prover,
             "markets": self.genesis_markets.is_some(),
             "credentials": self.genesis_credentials.is_some(),
             // Their legs are claims, which only a committee takes so far. An agent waits for the draws of blocks too, which producers make.

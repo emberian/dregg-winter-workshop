@@ -59,6 +59,17 @@ solana-squared release --manifest network.toml --payer-key <key> --staker <its a
 
 After that slot anybody can send `release`, which pays the token account that the staker named. Both work in a frozen vault too. `stake --amount` adds to a stake that is there, and `--behind` has it stand behind another staker. The amounts are in the token's least units.
 
+### A stake of your own
+
+Anybody can put up a stake, with a Solana key that has 0.05 SOL for rent and fees:
+
+```sh
+solana-squared stake   --manifest https://<host>/node --staker-key <your key>     # the least bond, which the faucet gives you once
+solana-squared unstake --manifest https://<host>/node --staker-key <your key>
+```
+
+**In a network of one sequencer such a stake decides nothing.** The committee certifies the batches there, and the operator's own bond stands behind the promises. Yours is in the table on Solana, is paid back when you take it out, and earns nothing. In a network of many producers the command refuses, for the reason above.
+
 ## Sealed orders
 
 `keygen --slot-orders` has the members register keys of slot encryption. A network of many producers always has them. In a network of one sequencer they end with the first epoch: the committee hands over to itself with new keys for its votes and none for sealed orders, and from then on such an order is refused. The construction is Construction S: one short ciphertext to the whole committee, under lattice keys.

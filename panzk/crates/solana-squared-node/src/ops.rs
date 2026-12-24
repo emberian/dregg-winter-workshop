@@ -27,10 +27,11 @@ use sha2::{Digest as _, Sha256, Sha512};
 use solana_address::Address as Pubkey;
 use solana_signer::Signer as _;
 
-use crate::book::{Held, PLAIN, accounts_of, flows_of};
+use crate::book::{Held, PLAIN, PoolEnv, accounts_of, flows_of};
+use crate::note_history::{self, History, Told};
 use crate::holder::Holder;
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
-use crate::l1::{L1Action, L1Adapter as _, L1Rpc, MOST_ACCOUNTS, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
+use crate::l1::{L1Action, L1Adapter as _, L1Rpc, MOST_ACCOUNTS, NoteOut, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
 use crate::wal::{Wal, WalRecord};
 
 #[derive(Debug, Subcommand)]
@@ -136,13 +137,17 @@ pub enum Ops {
         index: Option<u64>,
     },
     /// Take an account out of a frozen vault: a Solana account to its address, or lamports to where their holder says. Lamports that came to a key's address before its account was made
-    /// go the same way.
+    /// go the same way. With `--notes`, the private notes of lamports of a wallet, one after another.
     Escape {
         #[command(flatten)]
         by: Payer,
         /// The account's address in the network.
-        #[arg(long, value_parser = address)]
-        address: Pubkey,
+        #[arg(long, value_parser = address, required_unless_present = "notes")]
+        address: Option<Pubkey>,
+        /// The private notes of the wallet whose recovery code it is, all of them, to `--to`. Each is paid by a transaction that names neither the note nor the wallet; that they go to one address in
+        /// one hour, everybody sees.
+        #[arg(long, requires_all = ["to", "recovery_code"], conflicts_with_all = ["address", "below", "kept"])]
+        notes: bool,
         /// Where its lamports go (default: the same address on L1, which needs nobody's word).
         #[arg(long, value_parser = address)]
         to: Option<Pubkey>,
@@ -171,14 +176,15 @@ pub enum Ops {
         #[arg(long, conflicts_with_all = ["from", "below"])]
         kept: Option<PathBuf>,
     },
-    /// Add to a stake that is there, or have it stand behind another staker. The amount goes out of the staker's token account, and the stake comes back to that one.
+    /// Put up a stake, add to one that is there, or have it stand behind another staker. The amount goes out of the staker's token account, and the stake comes back to that one. Whoever has no
+    /// `$DREGG` on a test network gets a bond of it from the network's faucet, once.
     Stake {
         #[command(flatten)]
         by: StakeKey,
-        /// In the token's least units. Zero changes only behind whom it stands.
+        /// In the token's least units (default: the vault's least bond for a new stake). Zero changes only behind whom it stands.
         #[arg(long)]
-        amount: u64,
-        /// The staker it stands behind from now on (default: as it was).
+        amount: Option<u64>,
+        /// The staker it stands behind from now on (default: as it was, and a new one behind itself).
         #[arg(long, value_parser = address)]
         behind: Option<Pubkey>,
     },
@@ -204,7 +210,7 @@ pub enum Ops {
 pub struct StakeKey {
     #[arg(long)]
     manifest: PathBuf,
-    /// The key that the stake is under: the operator's (`keys/operator.key`), or a producer's.
+    /// The key that the stake is under, which also pays: anybody's Solana key.
     #[arg(long)]
     staker_key: PathBuf,
 }
@@ -337,11 +343,22 @@ pub fn run(ops: Ops) -> Result<(), String> {
             Ok(())
         }
         Ops::Reclaim { by, index } => reclaim(&by, index),
-        Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept } => {
+        Ops::Escape { by, notes: true, to, recovery_code, from, .. } => escape_notes(&by, to.ok_or("--to")?, &recovery_code.ok_or("--recovery-code")?, from),
+        Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept, notes: false } => {
+            let at = at.ok_or("--address")?;
             let way = below.split('/').filter(|p| !p.is_empty()).map(|p| address(p).map(|k| k.to_bytes())).collect::<Result<Vec<_>, _>>()?;
             escape(&by, at, to, signer_key.as_deref(), one_time_key.as_deref(), recovery_code.as_deref(), number, &way, below_state.as_deref(), from, kept.as_deref())
         }
-        Ops::Stake { by, amount, behind } => said(by.open().and_then(|(l1, me)| stake(&l1, &me, amount, behind.map(|k| k.to_bytes())))?),
+        Ops::Stake { by, amount, behind } => {
+            let (l1, me) = by.open()?;
+            let m = NetworkManifest::load(&by.manifest)?;
+            let behind = behind.map(|k| k.to_bytes());
+            if l1.staker(&me)?.is_none() {
+                has_tokens(&l1, &m, &me, amount.unwrap_or(m.min_bond))?;
+                return said(first_stake(&l1, &m, &me, amount, behind)?);
+            }
+            said(stake(&l1, &me, amount.ok_or("--amount: how much is added, or 0")?, behind)?)
+        }
         Ops::Unstake { by, amount } => said(by.open().and_then(|(l1, me)| unstake(&l1, &me, amount))?),
         Ops::Release { by, staker } => said(by.open().and_then(|(_, l1)| release(&l1, &staker.to_bytes()))?),
     }
@@ -747,8 +764,42 @@ fn nothing_owed<R: L1Rpc>(l1: &VaultClient<R>, who: &[u8; 32]) -> Result<Staker,
     Ok(s)
 }
 
+/// See that `me` has `amount` to stake: open its token account, and ask the network's faucet for a bond.
+fn has_tokens<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, me: &[u8; 32], amount: u64) -> Result<(), String> {
+    let has = l1.dregg(me)?;
+    if has.is_some_and(|n| n >= amount) {
+        return Ok(());
+    }
+    if has.is_none() {
+        l1.open_tokens().map_err(|e| format!("opening your token account: {e}"))?;
+    }
+    let url = m.public_url.as_ref().unwrap_or(&m.light_client_url).trim_end_matches('/');
+    let asked = ureq::post(&format!("{url}/faucet/stake")).timeout(std::time::Duration::from_secs(120)).send_json(json!({ "to": hex::encode(me) }));
+    let said = match asked {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r.into_json::<Value>().map_err(|e| format!("the faucet at {url}: {e}"))?,
+        Err(e) => return Err(format!("the faucet at {url}: {e}")),
+    };
+    if let Some(e) = said["error"].as_str() {
+        return Err(format!("the faucet at {url}: {e}"));
+    }
+    match l1.dregg(me)? {
+        Some(n) if n >= amount => Ok(()),
+        n => Err(format!("{} has {}, and the stake is {amount}", Pubkey::new_from_array(*me), n.unwrap_or(0))),
+    }
+}
+
+/// The first stake of somebody who has none in this vault.
+pub(crate) fn first_stake<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, me: &[u8; 32], amount: Option<u64>, behind: Option<[u8; 32]>) -> Result<String, String> {
+    // Stakes are the votes there, and no node knows a key that this one would vote with: it would count in the total and vote for nothing, and with a third of the total nothing is final any more.
+    if m.producers.is_some() {
+        return Err("this is a network of many producers, whose stakes vote, and it has no way yet to learn the key of a new one: a stake that never votes would hold it up".into());
+    }
+    let to = behind.unwrap_or(*me);
+    let units = l1.stake_behind(amount.unwrap_or(l1.observe_vault()?.min_bond), &[0; 4], &to)?;
+    Ok(format!("{} has {} at stake, behind {} ({units} units)", Pubkey::new_from_array(*me), staker(l1, me)?.bonded, Pubkey::new_from_array(to)))
+}
+
 pub(crate) fn stake<R: L1Rpc>(l1: &VaultClient<R>, me: &[u8; 32], amount: u64, behind: Option<[u8; 32]>) -> Result<String, String> {
-    // The first stakes are `bootstrap`'s. One of somebody of whom no node knows a key to vote counts in the total and votes for nothing.
     let s = nothing_owed(l1, me)?;
     let to = behind.unwrap_or(s.to);
     let units = l1.stake_behind(amount, &s.vrf, &to)?;
@@ -806,6 +857,18 @@ fn reclaim(by: &Payer, only: Option<u64>) -> Result<(), String> {
     })
 }
 
+/// The secrets of a wallet of the web app, each by its label, from the wallet's recovery code: 72 hex digits, of which the last eight are of the others (`Keys::new` in `wallet-wasm/src/keys.rs`).
+fn secrets_of(code: &str) -> Result<impl Fn(&str) -> [u8; 32] + use<>, String> {
+    let digits: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    let all: [u8; 36] = hex::decode(digits).ok().and_then(|b| b.try_into().ok()).ok_or("a recovery code has 72 digits, 0-9 and a-f")?;
+    let (seed, check) = all.split_at(32);
+    if Sha256::new().chain_update(b"solana2-backup/v1").chain_update(seed).finalize()[..4] != *check {
+        return Err("the recovery code has a mistake in it".into());
+    }
+    let seed: [u8; 32] = seed.try_into().expect("32 bytes");
+    Ok(move |label: &str| Sha512::new().chain_update(b"solana2-wallet/v1/").chain_update(label).chain_update(seed).finalize()[..32].try_into().expect("32 bytes"))
+}
+
 /// The key of an account's holder.
 enum HolderKey {
     Signer(SigningKey),
@@ -816,14 +879,7 @@ enum HolderKey {
 impl HolderKey {
     /// The one of the two accounts of a wallet of the web app that is at `key` in the network of `vault`, by the wallet's recovery code: 72 hex digits, of which the last eight are of the others (`wallet-ext/src/vault.ts`).
     fn of_code(code: &str, vault: &[u8; 32], key: &Root) -> Result<Self, String> {
-        let digits: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
-        let all: [u8; 36] = hex::decode(digits).ok().and_then(|b| b.try_into().ok()).ok_or("a recovery code has 72 digits, 0-9 and a-f")?;
-        let (seed, check) = all.split_at(32);
-        if Sha256::new().chain_update(b"solana2-backup/v1").chain_update(seed).finalize()[..4] != *check {
-            return Err("the recovery code has a mistake in it".into());
-        }
-        // `Keys::new` of the wallet (`wallet-wasm/src/keys.rs`).
-        let derive = |label: &str| -> [u8; 32] { Sha512::new().chain_update(b"solana2-wallet/v1/").chain_update(label).chain_update(seed).finalize()[..32].try_into().expect("32 bytes") };
+        let derive = secrets_of(code)?;
         let all = [HolderKey::OneTime(seed_in("one-time", vault, &derive("one-time"))), HolderKey::Signer(SigningKey::from_bytes(&derive("ed25519")))];
         all.into_iter().find(|h| home_of(&h.vk(), None, &PLAIN, 0) == *key).ok_or_else(|| "this address is of no account of the wallet with this recovery code".into())
     }
@@ -927,6 +983,44 @@ fn escape(
 /// An account of the ledger that `way` leads to leaves the frozen vault. The network's light client opens the first ledger's account, that ledger's state opens the rest, and the holder signs for the ledger the account is in:
 /// the same key at the same address in the network, or in another ledger, has not signed. L1 checks all of it, so a node that tells something else has it refused.
 #[allow(clippy::too_many_arguments)]
+fn escape_notes(by: &Payer, to: Pubkey, code: &Path, from: Option<String>) -> Result<(), String> {
+    let secret = secrets_of(&std::fs::read_to_string(code).map_err(|e| format!("{}: {e}", code.display()))?)?;
+    let keys = note_history::Keys::new(secret("drgpool5-spend"), &secret("drgpool5-view"));
+    let (m, l1) = by.open()?;
+    let m = asked_at(m, from);
+    let vault = l1.observe_vault()?;
+    if !vault.frozen {
+        return Err("the vault is not frozen: leave by an exit".into());
+    }
+    let pool = PoolEnv::of(&m)?.ok_or("this network has no private notes")?;
+    let v = account(&m, &pool.notes_address)?;
+    let raw = |name: &Value| hex::decode(name.as_str().ok_or("the settled ledger has no account of private notes")?).map_err(|e| e.to_string());
+    let held = raw(&v["account_hex"])?;
+    let a = Account::read(&mut &held[..]);
+    let commitment = a.as_ref().and_then(Account::as_vk).and_then(|a| narrow(&a.commitment)).ok_or("not the account of private notes")?;
+    let told: Told = serde_json::from_value(ask(&format!("{}/light/notes", base(&m.light_client_url)), None, LOOK)?).map_err(|e| format!("the notes' history: {e}"))?;
+    let history = History::of(&told)?;
+    let s = history.account(&pool, m.step_chain()?.instance(), &commitment)?;
+    // The opening after its kind, as every account's.
+    let record = raw(&v["escape"]["one_time"])?.split_off(1);
+    let mine = history.unspent(&keys, &s, pool.shielded.asset);
+    if mine.is_empty() {
+        return Err(format!("no unspent note of lamports of this wallet is among the {} of the settled ledger", s.notes()));
+    }
+    println!("{} notes, of {} lamports together", mine.len(), mine.iter().map(|o| o.note.amount).sum::<u64>());
+    let (key, to_) = (s.key_shown(), to.to_bytes());
+    let verifier = pool.shielded.out.ok_or("notes that have no way out of a frozen vault")?.verifier;
+    each(&mine, |o| {
+        let n = o.note.amount;
+        has_room(&l1, &to_, n)?;
+        let salt = crate::cli::fresh_secret()?[..24].try_into().expect("24 bytes");
+        let leaving = s.leave(o, &to_, n, salt, crate::cli::fresh_secret()?)?;
+        let unspent = s.shown_unspent(&leaving.nullifiers)?;
+        let units = l1.pay_note(&m, &NoteOut { leaving: &leaving, verifier, key: &key, record: &record, place: pool.notes[0] as u32, unspent: &unspent })?;
+        Ok(format!("a note of {n} lamports went to {to} ({units} units)"))
+    })
+}
+
 fn escape_below(
     m: &NetworkManifest, l1: &SolanaRpcL1Client, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>, way: &[[u8; 32]], state: Option<&Path>,
 ) -> Result<(), String> {

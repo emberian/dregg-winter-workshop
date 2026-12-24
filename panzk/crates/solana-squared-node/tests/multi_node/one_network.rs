@@ -16,16 +16,19 @@ fn accounts_sealed_orders_and_private_notes_settle_by_proofs() {
     let events = Events::of(&n.sequencer);
     let (alice, bob) = (user(60), user(61));
     timed("deposits, transfers and a sealed order", || a_sealed_order_is_opened_and_paid(&n, &events, &alice, &bob));
-    timed("a public account pays into a note", || pays_into_notes(&n, &alice));
+    timed("a public account pays into a note", || {
+        let sk = [0x51; 32];
+        pays_into_notes(&n, &alice, &Notes { sk, wallet: Wallet::from_seed(&[0x52; 32], &pool5_pk_prf(&sk)) });
+    });
     timed("trades of notes", || notes_trade_and_leave(&n));
     let s = n.see();
     assert!(!s.frozen && s.seq > 8, "{} batches, each by its proof", s.seq);
 }
 
-fn pays_into_notes(n: &Net, alice: &SigningKey) {
+/// 9,000,000 lamports of `alice` go into a note of `w`.
+pub(super) fn pays_into_notes(n: &Net, alice: &SigningKey, w: &Notes) {
     let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
-    let (a, sk) = (account_of(alice), [0x51; 32]);
-    let w = Notes { sk, wallet: Wallet::from_seed(&[0x52; 32], &pool5_pk_prf(&sk)) };
+    let a = account_of(alice);
     let (had, held) = (n.shown(&a), n.shown(&env.notes));
     let (note, r): (DrgPool5Note, _) = amm::pay_to(&w.payee(1), NATIVE, 9_000_000, &[0x53; 32]).unwrap();
     let make = |slot: u64, amount: u64| {

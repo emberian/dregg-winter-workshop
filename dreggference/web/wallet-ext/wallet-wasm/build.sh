@@ -23,6 +23,8 @@ wasm-metadce $FEATURES -f "$WORK/interface.json" "$LINKED" -o "$WORK/wallet.wasm
 # shellcheck disable=SC2086
 wasm-opt $FEATURES -Oz --zero-filled-memory --memory-packing -Oz "$WORK/wallet.wasm" -o "$OUT/wallet.wasm"
 SIZE="$(wc -c < "$OUT/wallet.wasm" | tr -d ' ')"
-[ "$SIZE" -lt 860000 ] || { echo "wallet.wasm is $SIZE bytes, over 860,000" >&2; exit 1; }
+# Every visitor fetches it, packed (`scripts/pack.mjs`), before the page can sign anything.
+PACKED="$(node -e 'const z = require("node:zlib"), { constants: c } = z; console.log(z.brotliCompressSync(require("node:fs").readFileSync(process.argv[1]), { params: { [c.BROTLI_PARAM_LGWIN]: 24 } }).length)' "$OUT/wallet.wasm")"
+[ "$PACKED" -lt 340000 ] || { echo "wallet.wasm is $PACKED bytes under Brotli, over 340,000" >&2; exit 1; }
 ! grep -qa -e "$HOME" "$OUT/wallet.wasm" || { echo "wallet.wasm names $HOME" >&2; exit 1; }
-echo "$OUT/wallet.wasm $SIZE bytes"
+echo "$OUT/wallet.wasm $SIZE bytes, $PACKED under Brotli"

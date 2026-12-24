@@ -314,6 +314,74 @@ fn a_network_of_proofs_ends_well_without_its_sequencer() {
     assert_eq!(end.vault_lamports, end.rent_exempt_minimum, "nothing of anybody's is left");
 }
 
+/// A network whose L1 checks a proof of each batch has an owner's private note in it. Every machine of the operator's is gone for good, and the vault is frozen. The owner has their recovery code, a stranger's
+/// follower and somebody's lamports for fees: the note is paid to the address they name, once, and a second try finds nothing. Another wallet's code finds nothing at all, and a follower that is told
+/// another history does not take it.
+#[test]
+fn a_private_note_leaves_a_dead_network_by_its_recovery_code() {
+    use sha2::{Digest as _, Sha512};
+    // The recovery code of the seed 1, 2, …, 32, and the same wallet's keys of notes (`wallet-wasm/src/keys.rs`).
+    let code = "010203-040506-070809-0a0b0c-0d0e0f-101112-131415-161718-191a1b-1c1d1e-1f20bd-90f9f0";
+    let seed: [u8; 32] = std::array::from_fn(|i| i as u8 + 1);
+    let secret = |label: &str| -> [u8; 32] { Sha512::new().chain_update(b"solana2-wallet/v1/").chain_update(label).chain_update(seed).finalize()[..32].try_into().unwrap() };
+    let sk = secret("drgpool5-spend");
+    let owner = Notes { sk, wallet: Wallet::from_seed(&secret("drgpool5-view"), &pool5_pk_prf(&sk)) };
+
+    let n = Net::up(L1ExecutionKind::L1ZkProof { room: "open".into() });
+    let dir = tempfile::tempdir().unwrap();
+    let f = Follower::of(&[&n.gateway], &dir.path().join("follower"));
+    let alice = user(60);
+    n.open_account(&alice);
+    n.deposit(&address_of(&account_of(&alice)), 20_000_000);
+    one_network::pays_into_notes(&n, &alice, &owner);
+    let (next, _) = n.still();
+    f.has(next);
+    until("the follower to have the notes' history", || (f.get("/status").unwrap()["notes_seq"] == next).then_some(()));
+    let (mine, theirs) = (f.get("/light/notes").unwrap(), n.node_says("/light/notes"));
+    assert_eq!((&mine["leaves"], &mine["anchors"], &mine["spent"], &mine["records"]), (&theirs["leaves"], &theirs["anchors"], &theirs["spent"], &theirs["records"]));
+
+    for p in ["sequencer", "committee-0", "committee-1", "committee-2", "committee-3", "prover-0", "prover-1", "watchtower", "light-client", "explorer"] {
+        n.of.kill(p).unwrap();
+    }
+    let s = n.see();
+    n.l1.warp_slots_rpc(s.lease_slots + s.wind_slots + 1).unwrap();
+    let home = addr(&user(70));
+    n.l1.airdrop_rpc(&home, RENT).unwrap();
+    let had = n.l1.balance(&home).unwrap();
+    let file = |name: &str, what: &str| {
+        write_secret_0600(&dir.path().join(name), &[0; 32]).unwrap();
+        std::fs::write(dir.path().join(name), what).unwrap();
+        dir.path().join(name).to_string_lossy().into_owned()
+    };
+    let manifest = dir.path().join("follower/network.toml").to_string_lossy().into_owned();
+    let to = Pubkey::new_from_array(home).to_string();
+    let leaves = |code: &str| {
+        let args = ["escape", "--manifest", &manifest, "--payer-key", &n.file("keys/payer.key"), "--notes", "--recovery-code", code, "--to", &to, "--from", &f.url];
+        n.tool(&args)
+    };
+    let mine = file("code", code);
+    let (ok, said) = leaves(&mine);
+    assert!(!ok && said.contains("not frozen"), "{said}");
+    n.pays("wind-out", &[]);
+    until("the follower to see the end", || (f.get("/status").unwrap()["vault"]["frozen"] == true).then_some(()));
+    // The code of 32 zeros.
+    let zeros = {
+        use sha2::Sha256;
+        let check = Sha256::new().chain_update(b"solana2-backup/v1").chain_update([0; 32]).finalize();
+        format!("{}{}", "00".repeat(32), hex::encode(&check[..4]))
+    };
+    let (ok, said) = leaves(&file("another", &zeros));
+    assert!(!ok && said.contains("no unspent note"), "{said}");
+    let t = Instant::now();
+    let (ok, said) = leaves(&mine);
+    println!("{said}  in {:.1?}", t.elapsed());
+    assert!(ok, "{said}");
+    assert_eq!(n.l1.balance(&home).unwrap() - had, 9_000_000);
+    let (ok, said) = leaves(&mine);
+    assert!(!ok && said.contains("left the vault already"), "{said}");
+    assert_eq!(n.l1.balance(&home).unwrap() - had, 9_000_000, "once");
+}
+
 impl Net {
     /// What the network's light client answers.
     #[track_caller]

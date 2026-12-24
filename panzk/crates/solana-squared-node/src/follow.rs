@@ -30,15 +30,16 @@ use panzk_zkvm::solana_squared::batch::{Availability, Place};
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, follow};
 use panzk_zkvm::solana_squared::step::claims::key_of;
 use panzk_zkvm::solana_squared::step::settle::header_of;
-use panzk_zkvm::solana_squared::step::{Ledger, Root};
+use panzk_zkvm::solana_squared::step::{Ledger, Root, narrow};
 use serde_json::{Value, json};
 
-use crate::book::{Held, accounts_of, address_of, flows_of, unhex};
-use crate::config::NetworkManifest;
+use crate::book::{Held, PoolEnv, accounts_of, address_of, flows_of, unhex};
+use crate::config::{NetworkManifest, decode_hex_exact};
 use crate::core::{Headed, unpacked_walk, vault_json};
 use crate::durable::Records;
 use crate::l1::{L1Adapter as _, L1VaultSnapshot, SolanaRpcL1Client, is_local, rpc_url};
-use crate::net::{Reply, refuse, reply};
+use crate::net::{Reply, query_num, refuse, reply};
+use crate::note_history::{Kept, Told};
 use crate::wire::{BinReader, BinWriter, decode_availability, encode_availability, read_op_cert, write_op_cert};
 
 /// How often Solana is asked, a public RPC and one of this machine.
@@ -187,6 +188,9 @@ struct Follower {
     batches: Records,
     marks: Records,
     at: At,
+    /// The history of the account of private notes, where the network has one ([`crate::note_history`]).
+    notes: Kept,
+    pool: Option<(PoolEnv, Root)>,
     /// Solana's vault was last seen to have the state that the batches before this one make.
     agreed: u64,
     /// The number that the ledger on the disk is of.
@@ -200,6 +204,7 @@ struct Follower {
 
 const STEPS: &str = "steps";
 const LEDGER: &str = "ledger";
+const NOTES: &str = "notes";
 
 fn disk(e: std::io::Error) -> String {
     format!("this follower's disk: {e}")
@@ -215,7 +220,11 @@ impl Follower {
         let steps = marks.get(STEPS).ok().flatten().and_then(|b| crate::terms::read_steps(&b)).filter(|s| follow(&anchor, s).is_some()).unwrap_or_default();
         let at = At { next: 0, inbox_chain: [0; 32], ledger: m.genesis_ledger()?, held: BTreeMap::new() };
         let sources = urls.iter().map(|u| Source { url: u.trim_end_matches('/').into(), trouble: None, lied: 0 }).collect();
-        let mut f = Follower { m, anchor, steps, batches, marks, at, agreed: 0, marked: 0, l1: None, l1_trouble: None, sources, wrong: None };
+        // It goes by no step book, so the name of the ledger is the manifest's.
+        let named: [u8; 32] = decode_hex_exact("step_instance_hex", &m.step_instance_hex)?;
+        let pool = PoolEnv::of(&m)?.map(|p| (p, dsig_solana_wire::claim_run::dg(&named)));
+        let notes = marks.get(NOTES).ok().flatten().and_then(|b| Kept::from_bytes(&b)).unwrap_or_default();
+        let mut f = Follower { m, anchor, steps, batches, marks, at, notes, pool, agreed: 0, marked: 0, l1: None, l1_trouble: None, sources, wrong: None };
         f.reload(u64::MAX)?;
         Ok(f)
     }
@@ -373,6 +382,28 @@ impl Follower {
         of.account(&self.anchor, &self.at.ledger, self.at.held.get(&address_of(key)), key)
     }
 
+    /// How much of the notes' history is here, if the ledger has gone on since: what a server is asked for.
+    fn lacks_notes(&self) -> Option<[usize; 3]> {
+        (self.pool.is_some() && self.notes.seq() != Some(self.at.next)).then(|| self.notes.had())
+    }
+
+    /// Take the notes' history that a server told, when it is of the ledger that is here. `false`: it is of an earlier or a later one, and another time will do.
+    fn take_notes(&mut self, t: &Told) -> Result<bool, String> {
+        let Some((pool, inst)) = self.pool.as_ref().filter(|_| t.seq == self.at.next) else { return Ok(false) };
+        let a = self.at.ledger.get(&pool.notes).and_then(|a| a.as_vk()).and_then(|a| narrow(&a.commitment)).ok_or("the ledger has no account of private notes")?;
+        self.notes.take(t, pool, *inst, &a)?;
+        self.marks.put(NOTES, &self.notes.to_bytes()).map_err(disk)?;
+        Ok(true)
+    }
+
+    fn note_history(&self, had: [usize; 3]) -> Result<Value, String> {
+        let none = || match self.pool {
+            Some(_) => format!("the history of the private notes after {} batches is not here", self.at.next),
+            None => "this network has no private notes".into(),
+        };
+        self.notes.told(self.at.next, had).map(|t| t.json()).ok_or_else(none)
+    }
+
     fn batch(&self, seq: u64) -> Result<Value, String> {
         let b = self.kept(seq).ok_or_else(|| format!("no batch {seq} here"))?;
         let settled = self.l1.as_ref().is_some_and(|(l, _)| l.seq > seq);
@@ -384,7 +415,7 @@ impl Follower {
         let settled = Some(&self.at.ledger).filter(|_| l1.is_some_and(|l| l.seq == self.at.next));
         json!({
             "role": "follower", "certified_seq": self.at.next.checked_sub(1), "l1_seq": l1.map(|l| l.seq), "l1_slot": l1.map(|l| l.slot), "agreed_seq": self.agreed,
-            "shows_settled": l1.is_some_and(|l| l.seq <= self.at.next), "behind": self.behind(),
+            "notes_seq": self.notes.seq(), "shows_settled": l1.is_some_and(|l| l.seq <= self.at.next), "behind": self.behind(),
             "vault": l1.map(|l| vault_json(l, l.slot, settled)),
             "l1": { "answered_ms_ago": self.l1.as_ref().map(|(_, t)| t.elapsed().as_millis() as u64), "error": self.l1_trouble },
             "sources": self.sources.iter().map(|s| json!({ "url": s.url, "trouble": s.trouble, "gave_wrong": s.lied })).collect::<Vec<_>>(),
@@ -515,6 +546,33 @@ impl Shared {
         }
     }
 
+    /// Have the notes' history after the last batch here, from the first server that has it. What one tells is judged by the ledger, and what is no good is asked for again from the beginning.
+    fn notes(&self) {
+        let Some(had) = self.lock().lacks_notes() else { return };
+        for (_, url) in self.order() {
+            for [l, s, r] in [had, [0; 3]] {
+                let Ok(Said::Got(v)) = get(&self.agent, &format!("{url}/light/notes?leaves={l}&spent={s}&records={r}")) else { break };
+                let Ok(told) = serde_json::from_value::<Told>(v) else { break };
+                let mut f = self.lock();
+                let kept = f.notes.clone();
+                if [l, s, r] == [0; 3] {
+                    f.notes = Kept::default();
+                }
+                match f.take_notes(&told) {
+                    Ok(true) => return,
+                    Ok(false) => {
+                        f.notes = kept;
+                        return;
+                    }
+                    Err(e) => {
+                        f.notes = kept;
+                        eprintln!("{url}: the notes' history that it gave is not this network's: {e}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Look at Solana, and then for what is new.
     fn look(&self, l1: &SolanaRpcL1Client) {
         match l1.observe_vault() {
@@ -550,9 +608,10 @@ impl Shared {
                 (s.lied, s.trouble) = (s.lied + 1, Some(e));
             }
         }
+        self.notes();
     }
 
-    fn answer(&self, path: &str) -> Result<Value, (StatusCode, String)> {
+    fn answer(&self, path: &str, query: Option<&str>) -> Result<Value, (StatusCode, String)> {
         let no = |e| (StatusCode::BAD_REQUEST, e);
         let f = self.lock();
         match path {
@@ -560,26 +619,27 @@ impl Shared {
             "/ready" => f.behind().map_or_else(|| Ok(json!("ready")), |e| Err((StatusCode::SERVICE_UNAVAILABLE, e))),
             "/manifest" => serde_json::to_value(f.m.for_strangers()).map_err(|e| no(e.to_string())),
             "/network" => f.m.as_named().map_err(no),
+            "/light/notes" => f.note_history(["leaves", "spent", "records"].map(|n| query_num(query, n).unwrap_or(0))).map_err(no),
             _ => {
                 if let Some(n) = path.strip_prefix("/light/batch/") {
                     return f.batch(n.parse().map_err(|_| no("a batch's number".into()))?).map_err(no);
                 }
                 let key = path.strip_prefix("/light/account/").ok_or((StatusCode::NOT_FOUND, "no such thing here".to_string()))?;
-                let key: [u8; 32] = crate::config::decode_hex_exact("an account", key).map_err(no)?;
+                let key: [u8; 32] = decode_hex_exact("an account", key).map_err(no)?;
                 f.account(&key_of(&key)).map_err(no)
             }
         }
     }
 
     async fn serve(self: Arc<Self>, req: Request<Incoming>) -> Reply {
-        let path = req.uri().path().to_string();
+        let (path, query) = (req.uri().path().to_string(), req.uri().query().map(str::to_owned));
         if req.method() == Method::GET && path == "/health" {
             return reply(StatusCode::OK, json!({ "ok": { "status": "ready", "role": "follower" } }).to_string().into_bytes(), true);
         }
         if req.method() != Method::GET || !asked(&path) {
             return refuse(StatusCode::NOT_FOUND, "a follower answers what a light client is asked of batches and accounts, and nothing else");
         }
-        match tokio::task::spawn_blocking(move || self.answer(&path)).await {
+        match tokio::task::spawn_blocking(move || self.answer(&path, query.as_deref())).await {
             Ok(Ok(v)) => reply(StatusCode::OK, json!({ "ok": v }).to_string().into_bytes(), true),
             Ok(Err((s, why))) => refuse(s, &why),
             Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "it broke off"),
@@ -589,7 +649,7 @@ impl Shared {
 
 /// Whether `GET <path>` is a question that a follower answers. Each is one of the network's own light client, with the same answer.
 pub fn asked(path: &str) -> bool {
-    matches!(path, "/status" | "/ready" | "/manifest" | "/network")
+    matches!(path, "/status" | "/ready" | "/manifest" | "/network" | "/light/notes")
         || path.strip_prefix("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || path.strip_prefix("/light/account/").is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
 }

@@ -49,6 +49,7 @@ pub mod l1;
 pub mod l1_proof;
 pub mod l1_shown;
 pub mod names;
+pub mod note_history;
 pub mod names_desk;
 pub mod markets;
 pub mod layers;

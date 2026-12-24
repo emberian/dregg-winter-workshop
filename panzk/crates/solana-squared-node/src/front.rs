@@ -2,8 +2,9 @@
 //! `solana-squared front`: what strangers reach of a network. It serves a built web app at `/` and, under `/node`, what a browser needs of the node that
 //! serves wallets: to look, to hand in an action, and to ask the faucet. It holds no key and no state, and it is the one process with a public address.
 //!
-//! **Named or not there.** A request is passed on when [`looks`] or [`acts`] names it. `/peer`, `/rpc`, `/metrics`, the provers' paths and what a node
-//! may add later answer 404 here. An action goes on only if it is of a kind in [`KINDS`]: none of them costs the sequencer more than some hashes, the check of
+//! **Named or not there.** A request is passed on when [`looks`] or [`acts`] names it. `/peer`, `/rpc`, `/metrics` and what a node
+//! may add later answer 404 here. Provers reach the sequencer through it, by the two paths of [`crate::prove`], where the configuration says which node that is ([`FrontConfig::sequencer`]).
+//! An action goes on only if it is of a kind in [`KINDS`]: none of them costs the sequencer more than some hashes, the check of
 //! one proof and one run of the ledger's program. One costs more: a crank of an agent whose mind is a brain, with no thought shown, has the producer run and prove that brain, once for
 //! each episode ([`crate::agent::Thoughts`]).
 //!
@@ -41,6 +42,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::net::{Reply, refuse, reply, websocket};
+use crate::prove;
 use crate::wire::WsEvent;
 
 /// `front.toml`.
@@ -60,6 +62,9 @@ pub struct FrontConfig {
     /// Who keeps the index of the explorer ([`crate::explorer`]), where the node does not pass `/explore` on to it itself.
     #[serde(default)]
     pub explorer: Option<String>,
+    /// The sequencer, for provers outside: they sign for themselves, and it says who may ([`crate::config::NetworkManifest::any_prover`]).
+    #[serde(default)]
+    pub sequencer: Option<String>,
     /// Proxies whose word on who asks is taken.
     #[serde(default)]
     pub behind: Vec<IpAddr>,
@@ -85,6 +90,9 @@ pub struct Also {
     /// Who keeps the index of the explorer ([`crate::explorer`]), where the node does not pass `/explore` on to it itself.
     #[serde(default)]
     pub explorer: Option<String>,
+    /// The sequencer, for provers outside.
+    #[serde(default)]
+    pub sequencer: Option<String>,
     #[serde(default)]
     pub limits: Limits,
 }
@@ -109,14 +117,16 @@ pub struct Limits {
     pub all_keys: u32,
     pub queries: u32,
     pub all_queries: u32,
-    /// Open sockets for events of one address, and of all.
+    /// Proofs that one address may send in ten minutes. A batch has two.
+    pub proofs: u32,
+    /// Open sockets for events of one address, and of all; and as many requests of provers that wait for a job.
     pub sockets: usize,
     pub all_sockets: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { looks: 200, actions: 20, all_actions: 60, solana: 40, solana_day: 5_000, faucet: 3, keys: 6, all_keys: 12, queries: 120, all_queries: 240, sockets: 4, all_sockets: 500 }
+        Limits { looks: 200, actions: 20, all_actions: 60, solana: 40, solana_day: 5_000, faucet: 3, keys: 6, all_keys: 12, queries: 120, all_queries: 240, proofs: 200, sockets: 4, all_sockets: 500 }
     }
 }
 
@@ -150,6 +160,8 @@ const MOST: usize = 2 << 20;
 const KEY: &str = "/names/key";
 /// The largest improvement of a contract or replacement of a verifier: two certificates of 1.2 MB in hex. The sequencer checks one in some seconds.
 const MOST_IMPROVEMENT: usize = 8 << 20;
+/// The largest proof of a prover outside: that for the committee has the proofs of the batch's claims beside it.
+const MOST_PROOF: usize = 8 << 20;
 /// Improvements at once, of everybody.
 const IMPROVEMENTS: usize = 4;
 /// Bodies that one address may be sending at once, a browser having six connections to a host, and together of no more bytes than the largest that is taken.
@@ -182,7 +194,7 @@ fn under<'a>(at: &str, path: &'a str) -> Option<&'a str> {
 fn looks(path: &str) -> bool {
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/network" | "/manifest" | "/state" | "/pool/buckets" | "/markets" | "/agents" | "/status" | "/next" | "/slot-keys" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/markets" | "/agents" | "/status" | "/next" | "/slot-keys" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
@@ -209,14 +221,19 @@ fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
     match path {
         "/pool/buckets" => numbers(&["from", "to"]),
         // All of it is an answer to any question about it.
-        "/state" => Some(numbers(&["leaves", "spent", "records"]).unwrap_or_else(|| path.into())),
+        "/state" | "/light/notes" => Some(numbers(&["leaves", "spent", "records"]).unwrap_or_else(|| path.into())),
         _ => Some(path.into()),
     }
 }
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 fn takes(path: &str) -> bool {
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+}
+
+/// Whether a prover outside asks this of the sequencer.
+fn proves(method: &Method, path: &str) -> bool {
+    matches!((method, path), (&Method::GET, prove::LEASE_PATH) | (&Method::POST, prove::SUBMIT_PATH))
 }
 
 /// Whether `POST /node<path>` is a step of what [`crate::layers`] shows.
@@ -243,7 +260,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
-        "/faucet" | "/swap" | "/renew" | "/exit" | "/improve/check" | "/verifier/check" | "/market" => Ok(()),
+        "/faucet" | "/faucet/stake" | "/swap" | "/renew" | "/exit" | "/improve/check" | "/verifier/check" | "/market" => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         p if shows(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
@@ -286,12 +303,13 @@ enum What {
     Faucet,
     Key,
     Query,
+    Proof,
 }
 
 const SPAN: fn(What) -> Duration = |w| match w {
     What::Look => Duration::from_secs(10),
     What::Solana => Duration::from_secs(10),
-    What::Act | What::Key | What::Query => Duration::from_secs(600),
+    What::Act | What::Key | What::Query | What::Proof => Duration::from_secs(600),
     What::Faucet | What::SolanaDay => Duration::from_secs(86_400),
 };
 
@@ -302,7 +320,8 @@ struct Known {
     all: Option<Bucket>,
     all_keys: Option<Bucket>,
     all_queries: Option<Bucket>,
-    sockets: HashMap<IpAddr, usize>,
+    /// Of each address, for events, or with `true` for a prover's job.
+    sockets: HashMap<(IpAddr, bool), usize>,
     /// Bodies that are being sent, by address and by network as in `each`, and the bytes set aside for all of them.
     bodies: HashMap<(IpAddr, bool), (usize, usize)>,
     bytes: usize,
@@ -329,12 +348,13 @@ impl Known {
             What::Solana => (l.solana, "you ask Solana too often: wait some seconds"),
             What::SolanaDay => (l.solana_day, "you have asked Solana all that one address may in a day here"),
             What::Act => (l.actions, "too many actions from your address: wait some minutes"),
+            What::Proof => (l.proofs, "too many proofs from your address: wait some minutes"),
             What::Query => (l.queries, "too many look-ups from your address: wait some minutes"),
             What::Key => (l.keys, "too many keys for private look-ups from your address: wait some minutes"),
             What::Faucet => (l.faucet, "too many requests to the faucet from your address: come back tomorrow"),
         };
         let mut all = match what {
-            What::Look | What::Solana | What::SolanaDay => None,
+            What::Look | What::Solana | What::SolanaDay | What::Proof => None,
             What::Key => Some((&mut self.all_keys, l.all_keys)),
             What::Query => Some((&mut self.all_queries, l.all_queries)),
             What::Act | What::Faucet => Some((&mut self.all, l.all_actions)),
@@ -507,6 +527,7 @@ struct Front {
     faucet: Option<String>,
     solana: Option<String>,
     explorer: Option<String>,
+    sequencer: Option<String>,
     behind: Vec<IpAddr>,
     limits: Limits,
     http: reqwest::Client,
@@ -517,10 +538,24 @@ struct Front {
     stop: watch::Receiver<bool>,
 }
 
+/// What a node answers `req` with this body.
+async fn answered(req: reqwest::RequestBuilder, body: Bytes) -> (StatusCode, Bytes) {
+    let failed = |why: &str| (StatusCode::BAD_GATEWAY, Bytes::from(serde_json::json!({ "error": why }).to_string()));
+    let Ok(mut r) = req.header(header::CONTENT_TYPE, "application/json").body(body).send().await else { return failed("the node does not answer") };
+    let (status, mut out) = (r.status(), Vec::new());
+    loop {
+        match r.chunk().await {
+            Ok(Some(c)) if out.len() + c.len() <= MOST_ANSWER => out.extend_from_slice(&c),
+            Ok(None) => return (status, out.into()),
+            _ => return failed("the node's answer broke off"),
+        }
+    }
+}
+
 /// One of an address's sockets, until it is dropped.
 struct Seat {
     front: Arc<Front>,
-    who: IpAddr,
+    who: (IpAddr, bool),
 }
 
 impl Drop for Seat {
@@ -542,6 +577,7 @@ impl Front {
             faucet: a.faucet.clone(),
             solana: a.solana.clone(),
             explorer: a.explorer.clone(),
+            sequencer: a.sequencer.clone(),
             behind: behind.to_vec(),
             limits: a.limits,
             http,
@@ -563,7 +599,7 @@ impl Front {
 
     fn base(&self, path: &str) -> &str {
         match path {
-            "/faucet" => self.faucet.as_ref(),
+            "/faucet" | "/faucet/stake" => self.faucet.as_ref(),
             p if p.starts_with("/pay/") => self.faucet.as_ref(),
             "/solana" => self.solana.as_ref().or(self.faucet.as_ref()),
             p if p.starts_with("/explore") => self.explorer.as_ref(),
@@ -573,18 +609,7 @@ impl Front {
     }
 
     async fn ask(&self, method: Method, path: &str, body: Bytes, wait: Duration) -> (StatusCode, Bytes) {
-        let failed = |why: &str| (StatusCode::BAD_GATEWAY, Bytes::from(serde_json::json!({ "error": why }).to_string()));
-        let base = self.base(path);
-        let sent = self.http.request(method, format!("{base}{path}")).timeout(wait).header(header::CONTENT_TYPE, "application/json").body(body).send().await;
-        let Ok(mut r) = sent else { return failed("the node does not answer") };
-        let (status, mut out) = (r.status(), Vec::new());
-        loop {
-            match r.chunk().await {
-                Ok(Some(c)) if out.len() + c.len() <= MOST_ANSWER => out.extend_from_slice(&c),
-                Ok(None) => return (status, out.into()),
-                _ => return failed("the node's answer broke off"),
-            }
-        }
+        answered(self.http.request(method, format!("{}{path}", self.base(path))).timeout(wait), body).await
     }
 
     /// A look, asked of the node once for all who want it within [`FRESH`].
@@ -615,22 +640,57 @@ impl Front {
         passed(status, b)
     }
 
-    fn listen(self: &Arc<Self>, who: IpAddr, req: &mut Request<Incoming>) -> Reply {
-        {
-            let mut k = self.known();
-            let (all, mine) = (k.sockets.values().sum::<usize>(), k.sockets.get(&who).copied().unwrap_or(0));
-            if mine >= self.limits.sockets || all >= self.limits.all_sockets {
-                return refuse(StatusCode::TOO_MANY_REQUESTS, "too many sockets");
-            }
-            k.sockets.insert(who, mine + 1);
+    fn seat(self: &Arc<Self>, who: IpAddr, proves: bool) -> Result<Seat, Reply> {
+        let (mut k, who) = (self.known(), (who, proves));
+        let (all, mine) = (k.sockets.iter().filter(|(w, _)| w.1 == proves).map(|(_, n)| n).sum::<usize>(), k.sockets.get(&who).copied().unwrap_or(0));
+        if mine >= self.limits.sockets || all >= self.limits.all_sockets {
+            return Err(refuse(StatusCode::TOO_MANY_REQUESTS, if proves { "too many provers wait here" } else { "too many sockets" }));
         }
-        let seat = Seat { front: self.clone(), who };
-        websocket(req, self.events.subscribe(), self.stop.clone(), seat)
+        k.sockets.insert(who, mine + 1);
+        Ok(Seat { front: self.clone(), who })
+    }
+
+    fn listen(self: &Arc<Self>, who: IpAddr, req: &mut Request<Incoming>) -> Reply {
+        match self.seat(who, false) {
+            Ok(seat) => websocket(req, self.events.subscribe(), self.stop.clone(), seat),
+            Err(r) => r,
+        }
+    }
+
+    /// What a prover outside asks of the sequencer, as it signed it. The sequencer judges the signature before it reads the body, and so does nobody here.
+    async fn prover(self: &Arc<Self>, to: &str, who: IpAddr, req: Request<Incoming>) -> Reply {
+        let submits = *req.method() == Method::POST;
+        let _seat = match self.admit(who, if submits { What::Proof } else { What::Look }).and_then(|()| if submits { Ok(None) } else { self.seat(who, true).map(Some) }) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let Some(said) = req.headers().get(header::AUTHORIZATION).cloned() else { return refuse(StatusCode::UNAUTHORIZED, "a prover signs its requests") };
+        let (method, target) = (req.method().clone(), req.uri().path_and_query().map_or("", |t| t.as_str()).split_once("/node").map_or("", |t| t.1).to_string());
+        let says = req.headers().get(header::CONTENT_LENGTH).map(|v| v.to_str().ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX));
+        let bytes = says.unwrap_or(if submits { MOST_PROOF } else { 0 });
+        if bytes > MOST_PROOF {
+            return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that is too large");
+        }
+        if let Err(why) = self.known().open(who, bytes) {
+            return busy(why);
+        }
+        let _body = Body { front: self.clone(), who, bytes };
+        let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), MOST_PROOF).collect()).await {
+            Ok(Ok(b)) => b.to_bytes(),
+            Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that broke off, or is too large"),
+            Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come"),
+        };
+        let wait = if submits { ACT } else { prove::MOST_WAIT + LOOK };
+        let (status, b) = answered(self.http.request(method, format!("{to}{target}")).timeout(wait).header(header::AUTHORIZATION, said), body).await;
+        passed(status, b)
     }
 
     /// `<place>/node<path>`.
     async fn serve(self: Arc<Self>, path: &str, peer: IpAddr, mut req: Request<Incoming>) -> Reply {
         let who = who(peer, req.headers(), &self.behind);
+        if let Some(to) = self.sequencer.as_ref().filter(|_| proves(req.method(), path)) {
+            return self.prover(to, who, req).await;
+        }
         match *req.method() {
             Method::OPTIONS => reply(StatusCode::NO_CONTENT, Vec::new(), true),
             Method::GET if path == "/ws" => match self.admit(who, What::Look) {
@@ -677,7 +737,7 @@ impl Front {
                     "/credentials/enroll" => What::Faucet,
                     "/solana" => What::Solana,
                     p if p.starts_with("/pay/") => What::Solana,
-                    "/faucet" => What::Faucet,
+                    "/faucet" | "/faucet/stake" => What::Faucet,
                     _ => What::Act,
                 };
                 // The sequencer works on one for seconds. Whoever still sends one keeps nobody from this.
@@ -879,11 +939,11 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         let u = u.trim_end_matches('/').to_string();
         if u.starts_with("http://") { Ok(u) } else { Err(format!("{u}: a node on this machine or its private network, as http://<host>:<port>")) }
     };
-    let mut also = vec![Also { at: String::new(), node: c.node, faucet: c.faucet, solana: c.solana, explorer: c.explorer, limits: c.limits }];
+    let mut also = vec![Also { at: String::new(), node: c.node, faucet: c.faucet, solana: c.solana, explorer: c.explorer, sequencer: c.sequencer, limits: c.limits }];
     also.extend(c.also);
     for (n, a) in also.iter_mut().enumerate() {
         a.node = plain(&a.node)?;
-        for u in a.faucet.iter_mut().chain(&mut a.solana).chain(&mut a.explorer) {
+        for u in a.faucet.iter_mut().chain(&mut a.solana).chain(&mut a.explorer).chain(&mut a.sequencer) {
             *u = plain(u)?;
         }
         let name = a.at.strip_prefix('/').unwrap_or("");
@@ -894,7 +954,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     if also.iter().enumerate().any(|(n, a)| also[..n].iter().any(|b| b.at == a.at)) {
         return Err("two networks at one place".into());
     }
-    let ports = also.iter().flat_map(|a| std::iter::once(&a.node).chain(&a.faucet).chain(&a.solana).chain(&a.explorer)).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
+    let ports = also.iter().flat_map(|a| std::iter::once(&a.node).chain(&a.faucet).chain(&a.solana).chain(&a.explorer).chain(&a.sequencer)).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
     // It stays up for as long as this runs.
     let (_running, stop) = watch::channel(false);
     for_strangers(&c.bind_addr, cfg!(debug_assertions))?;
@@ -904,7 +964,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     crate::confine::confine(&ports)?;
     eprintln!("serving {} files and {} at http://{}", files.len(), also.iter().map(|a| a.node.as_str()).collect::<Vec<_>>().join(" and "), c.bind_addr);
     let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(2)).no_proxy().build().map_err(|e| e.to_string())?;
-    let sockets: usize = also.iter().map(|a| a.limits.all_sockets).sum();
+    let sockets: usize = also.iter().map(|a| 2 * a.limits.all_sockets).sum();
     let networks = also.into_iter().map(|a| {
         let front = Front::new(&a, &c.behind, http.clone(), stop.clone());
         (a.at, Arc::new(front))
@@ -1022,6 +1082,11 @@ mod tests {
         for p in ["/explorer", "/explore/", "/explore/batch/", "/explore/batch/x", "/explore/account/zz", "/explore/find/", "/explore/find/a/b", "/explore/find/..", &format!("/explore/find/{}", "a".repeat(101))] {
             assert!(!looks(p), "{p}");
         }
+        // A prover's two requests, each by its own method, and nothing beside them.
+        assert!(proves(&Method::GET, "/v1/prover/lease") && proves(&Method::POST, "/v1/prover/submit"));
+        for (m, p) in [(Method::POST, "/v1/prover/lease"), (Method::GET, "/v1/prover/submit"), (Method::GET, "/v1/prover/"), (Method::POST, "/peer")] {
+            assert!(!proves(&m, p) && !looks(p) && !takes(p), "{p}");
+        }
         assert!(looks("/markets") && !looks("/markets/quote") && acts("/market", b"{}").is_ok());
         assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok() && acts("/submit", br#"{"kind":"shield","notes":[]}"#).is_ok() && acts("/submit", br#"{"kind":"name","tx_hex":""}"#).is_ok() && acts("/submit", br#"{"kind":"piece","given_hex":""}"#).is_ok());
         for p in ["/credentials", "/credentials/tree", "/credentials/sets"] {
@@ -1119,7 +1184,7 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let ours = IpAddr::from([127, 0, 0, 1]);
         // Nobody listens there: a request that is let through is answered with 502.
-        let a = Also { at: String::new(), node: "http://127.0.0.1:9".into(), faucet: None, solana: None, explorer: None, limits: Limits::default() };
+        let a = Also { at: String::new(), node: "http://127.0.0.1:9".into(), faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let front = Arc::new(Front::new(&a, &[ours], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
         let site = Arc::new(Site { files: HashMap::new(), networks: vec![(String::new(), front.clone())] });

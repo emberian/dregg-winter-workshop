@@ -22,7 +22,7 @@ Decide these. The vault keeps them for good.
 
 ## Open the vault
 
-`bootstrap` makes the vault's token for tests, and all of it is the operator's. The bonds and stakes of such a network show that slashing works. They are worth nothing, so they deter nobody.
+`bootstrap` makes the vault's token for tests. The operator has five bonds of it, and the faucet ten thousand for whoever asks. The bonds and stakes of such a network show that slashing works. They are worth nothing, so they deter nobody.
 
 Keep a provider's API key in a file that only its owner reads and name the file in `HELIUS_API_KEY_FILE`. It is sent only to `*.helius-rpc.com`, and no error message has it. `SOLANA_SQUARED_L1_RPC_URL` is the RPC of this machine's own nodes. The manifest has another URL, which wallets read, and a manifest whose URL has a query in it is refused.
 
@@ -117,8 +117,10 @@ In `sequencer.toml`:
 |---|---|---|
 | `gather_ms` | 200 | How long a batch stays open after its first request, and as long again for each batch that waits for Solana. Devnet has 4,000 |
 | `round_timeout_ms` | 1,500 | How long a round of votes may take |
-| `prover_keys` | none | Public keys of [provers outside the network](provers.md) |
+| `prover_keys` | none | Public keys of provers outside that the network waits for as for its own |
 | `[purse]` `burst`, `every_ms`, `settle_lamports` | 50, 240,000, 1,750,000 | Batches that the operator settles for nothing |
+
+`any_prover = true` in `network.toml`, as `keygen` writes it, has the sequencer take proofs from [provers under any key](provers.md).
 
 **The purse.** A batch costs its settler the same whatever is in it, and a deposit of one lamport asks for one. The sequencer gives away `burst` batches at once and one more every `every_ms`. Strangers can make it settle at most `burst + t / every` batches by time `t` (`SettlingPurse.spent_is_bounded`), and there is a batch after `every` at the latest (`nobody_waits_longer`). A batch takes what its proof has room for, in the room `open` four deposits and 20 transactions, so with nothing left to give away whoever comes behind 400 deposits waits for 101 batches, almost seven hours (`waits_for_those_ahead`). After a restart the purse is full again. A batch that has `settle_lamports` for its settler is made at once and takes nothing out. With the defaults that is at most 0.06 SOL of fees in the first hour and 0.014 in each later one. Solana also keeps the rent of a batch's record, 782,800 lamports, until all it pays is claimed; a stranger can leave an exit that nobody is able to claim, and then the total is 0.11 and 0.026. `keygen` writes the section for a network whose Solana is not local.
 
@@ -140,6 +142,7 @@ web_root = "<the built app>"
 node = "http://127.0.0.1:<port of the light client>"
 faucet = "http://127.0.0.1:<port of the faucet>"
 explorer = "http://127.0.0.1:<port of the explorer>"
+sequencer = "http://127.0.0.1:<port of the sequencer>"     # for provers outside
 behind = ["<address of the proxy that ends TLS, as the front sees it>"]
 
 [limits]            # these are the defaults
@@ -153,12 +156,13 @@ keys = 6            # keys for private look-ups of names of one address in ten m
 all_keys = 12       # and of everybody in a minute
 queries = 120       # private look-ups of one address in ten minutes
 all_queries = 240   # and of everybody in a minute
-sockets = 4         # open sockets of one address
+proofs = 200        # proofs of one address in ten minutes
+sockets = 4         # open sockets of one address, and as many of its provers that wait for a batch
 all_sockets = 500
 ```
 
 * **Name your proxy in `behind`, and nothing else.** The front takes the last address in `X-Forwarded-For`, and only from a connection of an address listed there. Without it every visitor shares the proxy's limits. An IPv6 visitor is counted by its /64, and the actions and payments of a whole /48 are those of four visitors.
-* `node`, `faucet` and `explorer` need an IP address and a port. A confined process can look up no name.
+* `node`, `faucet`, `explorer` and `sequencer` need an IP address and a port. A confined process can look up no name.
 * **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes a `faucet`, a `solana` and `[also.limits]` of its own. Its paths are under `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: a network with a pool has a faucet in its node.
 * The web app is read once, at the start. A new build is a new directory and a restart.
 * **The proxy before it** ends TLS, passes WebSockets and says who asks. Its limit on a body has to be above the front's largest, 8 MiB, or an improvement of a contract stops there with an answer that the page cannot read. With Caddy:
@@ -176,7 +180,7 @@ all_sockets = 500
       }
   }
   ```
-* A request may have 2 MiB, and more where [the limits](http-api.md) say so. A path that the front does not name answers 404: `/peer`, `/rpc`, `/metrics`, `/ready` and the provers' paths are not reachable through it.
+* A request may have 2 MiB, and more where [the limits](http-api.md) say so. A path that the front does not name answers 404: `/peer`, `/rpc`, `/metrics` and `/ready` are not reachable through it. Of the sequencer it passes the two requests of provers and nothing else.
 
 ## A faucet
 
@@ -186,6 +190,8 @@ solana-squared faucet --network <dir>/network.toml --key-file <dir>/keys/faucet.
 ```
 
 `bootstrap` prints the address of `faucet.key`. Nothing is on it until somebody sends lamports there, or until you run `bootstrap` again with `--faucet-lamports <lamports>`.
+
+It also gives an address that asks the least bond of the network's test token, once and 50 times a day, so that anybody can [stake](consensus.md#a-stake-of-your-own).
 
 The faucet pays each account once, `--here` 20,000,000 lamports in the ledger and `--above` 3,000,000 on Solana, and at most `--daily` 50 in a day. The same process claims every exit of a settled batch, so whoever withdraws may close the page, and passes a wallet's calls of Solana to the operator's provider when the public server refuses them.
 

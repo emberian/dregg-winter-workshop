@@ -10,6 +10,7 @@ const IS: Record<keyof Runs, string> = {
   markets: "A network has markets from its first batch, and its committee checks their orders.",
   agents: "An agent's moves are checked by a network's committee.",
   proved: "Solana checks a proof of each batch.",
+  provers: "A network that takes proofs from strangers says so in its manifest.",
   contracts: "A contract that takes improvements from strangers is checked by a network's committee.",
   names: "Names are in a directory that a network keeps, and this one keeps none yet.",
   studio: "Pieces are in a collection that a network keeps, and this one keeps none yet.",

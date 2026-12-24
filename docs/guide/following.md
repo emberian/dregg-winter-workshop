@@ -60,7 +60,7 @@ You still trust the manifest to be of the network you mean, and the RPC to tell 
 
 ## What it answers
 
-`GET /light/account/<address in hex>`, `/light/batch/<number>`, `/manifest`, `/network`, `/status`, `/ready` and `/health`, as in the [reference](http-api.md). A follower knows accounts and batches. It does not know what only the nodes keep beside the ledger, such as names, private notes and markets, and it takes no actions.
+`GET /light/account/<address in hex>`, `/light/batch/<number>`, `/light/notes`, `/manifest`, `/network`, `/status`, `/ready` and `/health`, as in the [reference](http-api.md). A follower knows accounts and batches, and, in a network that has them, the public history of the private notes: every note's commitment, every nullifier and every sealed payment. It checks that history against the ledger, and an owner needs it to leave. It does not know what only the nodes keep beside the ledger, such as names and markets, and it takes no actions.
 
 ## Leave with what you kept
 
@@ -84,7 +84,14 @@ solana-squared escape   --manifest devnet.toml --payer-key solana.json \
 
 A network keeps the keys it began with, so leave with a build of a version that makes them. For the Devnet vault `BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK` that is the commit `bfbc7db51`; later ones make other one-time keys of a recovery code, and say that the address is not the wallet's.
 
-`--payer-key` is any Solana key with some SOL for fees. `--recovery-code` is a file with the recovery code of your web wallet; for another account name its key with `--signer-key` or `--one-time-key`. A Solana account of the ledger needs no key: it goes to its own address. A wallet that a passkey opens has no recovery code, and no command takes its account out yet.
+`--payer-key` is any Solana key with some SOL for fees. `--recovery-code` is a file with the recovery code of your web wallet; for another account name its key with `--signer-key` or `--one-time-key`. A Solana account of the ledger needs no key: it goes to its own address.
+
+Private notes leave by the recovery code alone, all of them that hold lamports:
+
+```sh
+solana-squared escape --manifest network.toml --payer-key solana.json \
+  --notes --recovery-code code.txt --to <a Solana address> --from <a follower>
+``` A wallet that a passkey opens has no recovery code, and no command takes its account out yet.
 
 What a settled batch paid out and nobody claimed: `solana-squared claim --seq <batch> --from <a follower>`. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone).
 
