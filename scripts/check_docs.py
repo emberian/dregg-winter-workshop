@@ -155,7 +155,8 @@ def names(files):
                         red.append(f"{page}:{n}: no file `{said}`")
                 elif re.fullmatch(r"(?:[A-Za-z]\w*/)*[A-Za-z]\w*(?:(?:\.|::)[A-Za-z]\w*)*'?", said) and re.search(r"[a-z0-9]_[a-z]|[A-Z]\w*\.[a-z]\w*", said):
                     for part in re.split(r"[./:]+", said.rstrip("'")):
-                        if part and part not in words and part not in stems:
+                        # The page on monitoring leaves out what every metric's name begins with.
+                        if part and part not in words and part not in stems and "solana_squared_" + part not in words:
                             red.append(f"{page}:{n}: no source has `{said}`" + ("" if part == said else f" ({part})"))
                             break
     return red
