@@ -98,7 +98,7 @@ proof can enforce those choices once they have been made explicit.
 
 The book develops a computer. One part of it is a network that anybody can use: *Solana²*, a ledger that settles on Solana. A vault program there holds the funds and one state root. Payments run in batches. On the public Devnet network the vault takes the state after a batch only with a proof that it checks itself. Around it are a wallet, an explorer, a faucet and a node that anybody can start.
 
-It carries the three questions into practice. *Validity* is the batch's proof. *Ordering* is a sequencer and a committee, or producers drawn by stake. *Recovery* is the rule that a vault whose operators are gone pays everybody out of its last settled state.
+It carries the three questions into practice. *Validity* is the batch's proof. *Ordering* is a sequencer and a committee, or producers drawn by stake. *Recovery* is the rule that a vault whose operators are gone pays everybody out of its last settled state, to whoever still has that state's data.
 
 #manual-table(
   (92pt, 1fr, 1fr),
