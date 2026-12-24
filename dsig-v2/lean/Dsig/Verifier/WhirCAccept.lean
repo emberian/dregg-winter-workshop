@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dsig.Verifier.WhirCRound
+import Dsig.Verifier.WhirCRoundCmp
 
 /-! # The compiled WHIR verifier accepts only what the protocol's verifier accepts
 
@@ -8,8 +8,11 @@ words, claims and a proof, the protocol's verifier `Dsig.Crypto.Whir.whirVerifyA
 the data names (`trOf`), for every choice of round words that the opened leaves are values of
 (`OpensTo`).
 
-* `OpensTo g maskW`: round `i`'s word `g i` has, on each opened fiber, the values the proof's
-  opening holds, and the mask word has the opening's mask values.
+* `OpensTo g maskW`: round `i`'s word `g i` has, on each opened fiber, the values of the opened
+  leaf (`OpensWhole`: the values the proof's opening holds; `OpensCmp`: in a last round whose leaves
+  are sent without their pivot values, the leaf the verifier recovers, `recoveredOf`), and the mask
+  word has the opening's mask values.
+* `virt_cmp`: a recovered leaf folds to the final polynomial's value at the fiber's point.
 * `roundsScript_flat`, `vrun_rounds`, `stR`: the protocol's script and the verifier's state, round
   by round.
 * `fvOf_eq_virt`: under `OpensTo`, the value the code computes for an opened fiber is the
@@ -32,17 +35,49 @@ variable {F Dg S : Type} [LawfulField F] [DecidableEq F] [DecidableEq Dg]
 variable (W : World F Dg S) (words : List UInt64) (claims : List (List F × F)) (pf : Proof F Dg)
 variable (E : List F) (Wd : List UInt64)
 
-/-- **The round words are what the openings hold.** For every round `i` and every opened fiber
-(the `j`-th of the round's sorted fiber indices), the word `g i` has at the fiber's `2^k` points
-the values of the proof's opening, and in the round with a mask claim the mask word has the
-opening's mask value at the fiber. -/
-def OpensTo (g : Nat → Nat → F) (maskW : Nat → F) : Prop :=
-  ∀ i, i < nR words → ∀ j, j < (qsOf words Wd i).length →
+/-- Round `i`'s leaves are opened whole: every round before the last, round `0`, and the last
+round unless the hash mode sends its leaves without their pivot values. -/
+def wholeB (i : Nat) : Bool :=
+  decide (i + 1 < nR words) || decide (i = 0) || !compressed (V W words claims pf)
+
+/-- **A round's word is what its opening of whole leaves holds.** For every opened fiber (the
+`j`-th of the round's sorted fiber indices), the word `f` has at the fiber's `2^k` points the values
+of the proof's opening, and in the round with a mask claim the mask word has the opening's mask
+value at the fiber. -/
+def OpensWhole (f maskW : Nat → F) (i : Nat) : Prop :=
+  ∀ j, j < (qsOf words Wd i).length →
     (∀ s, s < 2 ^ kN words i →
-      g i ((qsOf words Wd i).getD j 0 + s * 2 ^ (dN words i - kN words i))
+      f ((qsOf words Wd i).getD j 0 + s * 2 ^ (dN words i - kN words i))
         = pextM W pf (if i = 0 then 6 else 5) (UInt64.ofNat i) (UInt64.ofNat (j * 2 ^ kN words i + s)))
     ∧ (maskN words i = 1 →
         maskW ((qsOf words Wd i).getD j 0) = pextM W pf 5 (UInt64.ofNat i) (UInt64.ofNat j))
+
+/-- The leaf the verifier recovers for the `j`-th opened fiber of round `i`, when the leaves are
+sent without their pivot values: the sent values, and at the pivot the value that makes the fold
+the final polynomial's value at the fiber's point (`recover_folded_leaf`). -/
+def recoveredOf (i j : Nat) : List F :=
+  recoverL
+    (foldWts (rsOf words E i)
+      (LawfulField.inv (ringPow (genN W words claims pf (dN words i)) ((qsOf words Wd i).getD j 0)))
+      (LawfulField.inv (ringPow (genN W words claims pf (dN words i)) (2 ^ (dN words i - kN words i)))))
+    (fun s => pextM W pf 5 (UInt64.ofNat i) (UInt64.ofNat (j * (2 ^ kN words i - 1) + s)))
+    (UniPoly.evalCoeffs (finOf W words pf)
+      ((paramsW W words claims pf).fiberPoint i ((qsOf words Wd i).getD j 0)))
+
+/-- **A round's word is the leaves recovered from its opening**: on every opened fiber it has the
+values of the recovered leaf. -/
+def OpensCmp (f : Nat → F) (i : Nat) : Prop :=
+  ∀ j, j < (qsOf words Wd i).length → ∀ s, s < 2 ^ kN words i →
+    f ((qsOf words Wd i).getD j 0 + s * 2 ^ (dN words i - kN words i))
+      = (recoveredOf W words claims pf E Wd i j).getD s zero
+
+/-- **The round words are what the openings hold**: each round's word has, on every opened fiber,
+the values of the opened leaf (whole, or recovered in a last round whose leaves are sent without
+their pivot values), and the mask word has the mask values. -/
+def OpensTo (g : Nat → Nat → F) (maskW : Nat → F) : Prop :=
+  ∀ i, i < nR words →
+    if wholeB W words claims pf i = true then OpensWhole W words pf Wd (g i) maskW i
+    else OpensCmp W words claims pf E Wd (g i) i
 
 /-! ## The script and the run, round by round -/
 
@@ -117,12 +152,13 @@ theorem rsOf_len (i : Nat) : (rsOf words E i).length = kN words i := by simp [rs
 
 /-- **The code's value of an opened fiber is the protocol's**, when the round's word has the
 opened values on the fiber. -/
-theorem fvOf_eq_virt (g : Nat → Nat → F) (maskW : Nat → F) (hopen : OpensTo W words pf Wd g maskW)
-    (i : Nat) (hi : i < nR words) (hkd : kN words i ≤ dN words i) (j : Nat)
+theorem fvOf_eq_virt (g : Nat → Nat → F) (maskW : Nat → F) (i : Nat)
+    (hopen : OpensWhole W words pf Wd (g i) maskW i)
+    (hkd : kN words i ≤ dN words i) (j : Nat)
     (hj : j < (qsOf words Wd i).length) :
     fvOf W words claims pf E Wd i j
       = virtOf W words claims pf E maskW i (g i) ((qsOf words Wd i).getD j 0) := by
-  obtain ⟨hval, hmask⟩ := hopen i hi j hj
+  obtain ⟨hval, hmask⟩ := hopen j hj
   have hleaf : sl (openedOf W words pf i (qsOf words Wd i).length) (j * 2 ^ kN words i) (2 ^ kN words i)
       = (List.range (2 ^ (rsOf words E i).length)).map fun s =>
           g i ((qsOf words Wd i).getD j 0 + s * 2 ^ (dN words i - (rsOf words E i).length)) := by
@@ -205,8 +241,8 @@ structure RoundsInv (g : Nat → Nat → F) (maskW : Nat → F) (n : Nat) (σ wa
 
 /-- **A round before the last advances the invariant**: from the code's new claim and weights'
 sum, given as `roundCheck_model` states them. -/
-theorem inv_next (g : Nat → Nat → F) (maskW : Nat → F) (hopen : OpensTo W words pf Wd g maskW)
-    (n : Nat) (hn : n + 1 < nR words) (hkd : kN words n ≤ dN words n) (σ wacc σ' w' : F)
+theorem inv_next (g : Nat → Nat → F) (maskW : Nat → F) (n : Nat)
+    (hopen : OpensWhole W words pf Wd (g n) maskW n) (hn : n + 1 < nR words) (hkd : kN words n ≤ dN words n) (σ wacc σ' w' : F)
     (hinv : RoundsInv W words claims pf E Wd g maskW n σ wacc)
     (hpw : pwOf words Wd n = 0)
     (hσ : σ' = add (sigmaAfter W words pf E n σ)
@@ -224,7 +260,7 @@ theorem inv_next (g : Nat → Nat → F) (maskW : Nat → F) (hopen : OpensTo W 
     rw [← map_getD_range (qsOf words Wd n) 0 (virtOf W words claims pf E maskW n (g n))]
     apply List.map_congr_left
     intro j hj
-    exact fvOf_eq_virt W words claims pf E Wd g maskW hopen n (by omega) hkd j (List.mem_range.mp hj)
+    exact fvOf_eq_virt W words claims pf E Wd g maskW n hopen hkd j (List.mem_range.mp hj)
   have hlen : ((List.range n).flatMap (rsOf words E) ++ rsOf words E n).length = offN words (n + 1) := by
     rw [← flat_rs_succ, flat_rs_len]
   rw [hlen] at hst
@@ -241,14 +277,15 @@ theorem inv_next (g : Nat → Nat → F) (maskW : Nat → F) (hopen : OpensTo W 
     simp [midState, hpw]
   · intro h; omega
 
-/-- **The last round completes the invariant.** -/
-theorem inv_last (g : Nat → Nat → F) (maskW : Nat → F) (hopen : OpensTo W words pf Wd g maskW)
-    (n : Nat) (hn : n + 1 = nR words) (hkd : kN words n ≤ dN words n) (σ wacc σ' w' : F)
+/-- **The last round completes the invariant**, when every opened fiber of the round's word has
+the final polynomial's value at the fiber's point. -/
+theorem inv_last_virt (g : Nat → Nat → F) (maskW : Nat → F)
+    (n : Nat) (hn : n + 1 = nR words) (σ wacc σ' w' : F)
     (hinv : RoundsInv W words claims pf E Wd g maskW n σ wacc)
     (hpw : pwOf words Wd n = 0)
     (hσ : σ' = sigmaAfter W words pf E n σ) (hw' : w' = wacc)
-    (hfin : ∀ j, j < (qsOf words Wd n).length →
-      fvOf W words claims pf E Wd n j
+    (hvirt : ∀ j, j < (qsOf words Wd n).length →
+      virtOf W words claims pf E maskW n (g n) ((qsOf words Wd n).getD j 0)
         = UniPoly.evalCoeffs (finOf W words pf)
             ((paramsW W words claims pf).fiberPoint n ((qsOf words Wd n).getD j 0))) :
     RoundsInv W words claims pf E Wd g maskW (n + 1) σ' w' := by
@@ -262,9 +299,8 @@ theorem inv_last (g : Nat → Nat → F) (maskW : Nat → F) (hopen : OpensTo W 
     obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hq
     have e : (qsOf words Wd n)[j] = (qsOf words Wd n).getD j 0 := by
       rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj, Option.getD_some]
-    rw [e, decide_eq_true_eq,
-      ← fvOf_eq_virt W words claims pf E Wd g maskW hopen n (by omega) hkd j hj]
-    exact hfin j hj
+    rw [e, decide_eq_true_eq]
+    exact hvirt j hj
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · rw [hst]; simp [midState, hpw, hall]
   · rw [hst, hσ]; rfl
@@ -272,6 +308,68 @@ theorem inv_last (g : Nat → Nat → F) (maskW : Nat → F) (hopen : OpensTo W 
   · rw [hst, flat_rs_succ]; rfl
   · intro h; omega
   · intro _; rw [hst]; rfl
+
+/-- **The last round completes the invariant**, for leaves opened whole. -/
+theorem inv_last (g : Nat → Nat → F) (maskW : Nat → F) (n : Nat)
+    (hopen : OpensWhole W words pf Wd (g n) maskW n) (hn : n + 1 = nR words) (hkd : kN words n ≤ dN words n) (σ wacc σ' w' : F)
+    (hinv : RoundsInv W words claims pf E Wd g maskW n σ wacc)
+    (hpw : pwOf words Wd n = 0)
+    (hσ : σ' = sigmaAfter W words pf E n σ) (hw' : w' = wacc)
+    (hfin : ∀ j, j < (qsOf words Wd n).length →
+      fvOf W words claims pf E Wd n j
+        = UniPoly.evalCoeffs (finOf W words pf)
+            ((paramsW W words claims pf).fiberPoint n ((qsOf words Wd n).getD j 0))) :
+    RoundsInv W words claims pf E Wd g maskW (n + 1) σ' w' :=
+  inv_last_virt W words claims pf E Wd g maskW n hn σ wacc σ' w' hinv hpw hσ hw' fun j hj => by
+    rw [← fvOf_eq_virt W words claims pf E Wd g maskW n hopen hkd j hj]
+    exact hfin j hj
+
+/-- **A recovered leaf folds to the final polynomial's value.** In a round after the first, when
+the round's word has the recovered leaves on its opened fibers, every opened fiber's value is the
+final polynomial at the fiber's point: the leaf was solved for exactly that, and the fold's weights
+add up to one, so one of them is not zero. -/
+theorem virt_cmp (h2 : (add one one : F) ≠ zero) (g : Nat → Nat → F) (maskW : Nat → F) (i : Nat)
+    (hopen : OpensCmp W words claims pf E Wd (g i) i) (hi0 : i ≠ 0)
+    (hkd : kN words i ≤ dN words i) (j : Nat) (hj : j < (qsOf words Wd i).length) :
+    virtOf W words claims pf E maskW i (g i) ((qsOf words Wd i).getD j 0)
+      = UniPoly.evalCoeffs (finOf W words pf)
+          ((paramsW W words claims pf).fiberPoint i ((qsOf words Wd i).getD j 0)) := by
+  have hm : ¬ maskN words i = 1 := by
+    unfold maskN
+    simp [hi0]
+  have hk : (rsOf words E i).length = kN words i := rsOf_len words E i
+  have hL : (recoveredOf W words claims pf E Wd i j).length = 2 ^ (rsOf words E i).length := by
+    unfold recoveredOf
+    rw [recoverL_length, foldWts_length]
+  have hleaf : ((List.range (2 ^ kN words i)).map fun s =>
+      g i ((qsOf words Wd i).getD j 0 + s * 2 ^ (dN words i - kN words i)))
+      = recoveredOf W words claims pf E Wd i j := by
+    apply List.ext_getElem
+    · rw [hL, hk]; simp
+    · intro s h1 h2'
+      simp only [List.length_map, List.length_range] at h1
+      simp only [List.getElem_map, List.getElem_range]
+      rw [hopen j hj s h1, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2', Option.getD_some]
+  have hfold := foldLeaf_fiber ((qsOf words Wd i).getD j 0) (rsOf words E i)
+    (genN W words claims pf (dN words i)) (dN words i) (g i) (by rw [hk]; exact hkd)
+  rw [hk] at hfold
+  rw [hleaf, foldLeaf_wdot _ _ _ _ hL] at hfold
+  have hrec : wdot
+      (foldWts (rsOf words E i)
+        (LawfulField.inv (ringPow (genN W words claims pf (dN words i)) ((qsOf words Wd i).getD j 0)))
+        (LawfulField.inv (ringPow (genN W words claims pf (dN words i)) (2 ^ (dN words i - kN words i)))))
+      (recoveredOf W words claims pf E Wd i j)
+      = UniPoly.evalCoeffs (finOf W words pf)
+          ((paramsW W words claims pf).fiberPoint i ((qsOf words Wd i).getD j 0)) := by
+    unfold recoveredOf
+    apply wdot_recoverL
+    rw [foldWts_length, foldWts_sum h2]
+    exact fun h => LawfulIntegralDomain.zero_ne_one h.symm
+  have h3 := (List.cons.inj hfold).1
+  unfold virtOf
+  simp only [hm, ↓reduceIte]
+  rw [← h3]
+  exact hrec
 
 /-! ## The code's checks -/
 
@@ -369,8 +467,7 @@ theorem roundsTok_live (c0 w0 ra fb : UInt64) (t : Tok F Dg S) : ∀ n, n ≤ 54
 
 /-- **The rounds keep the invariant.** -/
 theorem rounds_inv (hW : EmbHom W) (hrf : RootFrame W words claims pf)
-    (hw : wordsOk (V W words claims pf) = true)
-    (hcmp : compressed (V W words claims pf) = false ∨ nR words = 1)
+    (hw : wordsOk (V W words claims pf) = true) (h2 : (add one one : F) ≠ zero)
     (c0 w0 ra fb : UInt64) (pre : List F) (wpre : List UInt64)
     (hE : E.length = od0 words + 1 + ((List.range (nR words)).map (coinsN words)).sum)
     (hWd : Wd.length = ((List.range (nR words)).map fun j => grindsN words + tN words j).sum)
@@ -378,12 +475,12 @@ theorem rounds_inv (hW : EmbHom W) (hrf : RootFrame W words claims pf)
     (hra : ra.toNat = pre.length + E.length)
     (hfb : fb.toNat = pre.length + E.length + (rAllOf words E).length)
     (t3 : Tok F Dg S) (σ0 w0' : F) (hlaid : Laid W words pf E Wd pre wpre t3 σ0 w0')
-    (hinv0 : ∀ g maskW, OpensTo W words pf Wd g maskW → RoundsInv W words claims pf E Wd g maskW 0 σ0 w0') :
+    (hinv0 : ∀ g maskW, OpensTo W words claims pf E Wd g maskW → RoundsInv W words claims pf E Wd g maskW 0 σ0 w0') :
     ∀ n, n ≤ nR words →
       (roundsTok W words claims pf c0 w0 ra fb (UInt64.ofNat n) t3).err = 0 →
       ∃ σ wacc, Laid W words pf E Wd pre wpre (roundsTok W words claims pf c0 w0 ra fb (UInt64.ofNat n) t3) σ wacc
         ∧ (1 ≤ n → (roundsTok W words claims pf c0 w0 ra fb (UInt64.ofNat n) t3).s.length < cap)
-        ∧ ∀ g maskW, OpensTo W words pf Wd g maskW → RoundsInv W words claims pf E Wd g maskW n σ wacc := by
+        ∧ ∀ g maskW, OpensTo W words claims pf E Wd g maskW → RoundsInv W words claims pf E Wd g maskW n σ wacc := by
   obtain ⟨_, hr54, _, _, _, _, _, _, _, _, hrd, _⟩ := wordsOk_nat W words claims pf hw
   intro n
   induction n with
@@ -402,26 +499,54 @@ theorem rounds_inv (hW : EmbHom W) (hrf : RootFrame W words claims pf)
       have htl : tn.err = 0 := Classical.byContradiction fun h => hd ((dead_iff W words claims pf tn).mpr h)
       obtain ⟨σ, wacc, ⟨xs, ys, hs, hws, hwc⟩, _, hinv⟩ := ih (by omega) htl
       have hin : ((0 : UInt64) + UInt64.ofNat n).toNat = n := toNat_zero_add_ofNat n (by omega)
-      have hwhole : ((0 : UInt64) + UInt64.ofNat n).toNat + 1 < nR words ∨ (0 : UInt64) + UInt64.ofNat n = 0
-          ∨ compressed (V W words claims pf) = false := by
-        rcases hcmp with h | h
-        · exact Or.inr (Or.inr h)
-        · have hn0 : n = 0 := by omega
-          subst hn0
-          exact Or.inr (Or.inl (by simp))
-      obtain ⟨_, hpw, xs', σ', w', ys', hs', hws', hwc', hsc', hbr⟩ :=
-        rnd_roundCheck W words claims pf E Wd hW hrf hw c0 w0 ra fb (0 + UInt64.ofNat n) tn pre xs wpre ys σ wacc
-          hE hWd hs hws hwc hc0 hw0 hra hfb (by rw [hin]; omega) hwhole hl
-      rw [hin] at hpw hbr
-      refine ⟨σ', w', ⟨xs', ys', hs', hws', hwc'⟩, fun _ => hsc', fun g maskW hopen => ?_⟩
       have hkd := (hrd n (by omega)).2.1
-      by_cases hlast : n + 1 < nR words
-      · rw [ite_eq_left hlast] at hbr
-        exact inv_next W words claims pf E Wd g maskW hopen n hlast hkd σ wacc σ' w' (hinv g maskW hopen) hpw
-          hbr.1 hbr.2
-      · rw [ite_eq_right hlast] at hbr
-        exact inv_last W words claims pf E Wd g maskW hopen n (by omega) hkd σ wacc σ' w' (hinv g maskW hopen) hpw
-          hbr.1 hbr.2.1 hbr.2.2
+      by_cases hwb : wholeB W words claims pf n = true
+      · -- leaves opened whole
+        have hwhole : ((0 : UInt64) + UInt64.ofNat n).toNat + 1 < nR words ∨ (0 : UInt64) + UInt64.ofNat n = 0
+            ∨ compressed (V W words claims pf) = false := by
+          unfold wholeB at hwb
+          simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at hwb
+          rcases hwb with (h | h) | h
+          · exact Or.inl (by rw [hin]; exact h)
+          · subst h; exact Or.inr (Or.inl (by simp))
+          · exact Or.inr (Or.inr h)
+        obtain ⟨_, hpw, xs', σ', w', ys', hs', hws', hwc', hsc', hbr⟩ :=
+          rnd_roundCheck W words claims pf E Wd hW hrf hw c0 w0 ra fb (0 + UInt64.ofNat n) tn pre xs wpre ys σ wacc
+            hE hWd hs hws hwc hc0 hw0 hra hfb (by rw [hin]; omega) hwhole hl
+        rw [hin] at hpw hbr
+        refine ⟨σ', w', ⟨xs', ys', hs', hws', hwc'⟩, fun _ => hsc', fun g maskW hopen => ?_⟩
+        have hopen' : OpensWhole W words pf Wd (g n) maskW n := by
+          have h := hopen n (by omega)
+          rw [ite_eq_left hwb] at h
+          exact h
+        by_cases hlast : n + 1 < nR words
+        · rw [ite_eq_left hlast] at hbr
+          exact inv_next W words claims pf E Wd g maskW n hopen' hlast hkd σ wacc σ' w' (hinv g maskW hopen) hpw
+            hbr.1 hbr.2
+        · rw [ite_eq_right hlast] at hbr
+          exact inv_last W words claims pf E Wd g maskW n hopen' (by omega) hkd σ wacc σ' w' (hinv g maskW hopen) hpw
+            hbr.1 hbr.2.1 hbr.2.2
+      · -- the last round's leaves sent without their pivot values
+        have hnw : ¬ n + 1 < nR words ∧ n ≠ 0 ∧ compressed (V W words claims pf) = true := by
+          unfold wholeB at hwb
+          simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', not_or] at hwb
+          exact ⟨hwb.1.1, hwb.1.2, by simpa using hwb.2⟩
+        have hi0 : (0 : UInt64) + UInt64.ofNat n ≠ 0 := by
+          intro h
+          have h' := congrArg UInt64.toNat h
+          rw [hin] at h'
+          exact hnw.2.1 h'
+        obtain ⟨hpw, xs', ys', hs', hws', hwc', hsc'⟩ :=
+          rnd_roundCheck_cmp W words claims pf E Wd hrf hw c0 w0 ra fb (0 + UInt64.ofNat n) tn pre xs wpre ys σ wacc
+            hE hWd hs hws hwc hc0 hw0 hra hfb (by rw [hin]; omega) (by rw [hin]; exact hnw.1) hi0 hnw.2.2 hl
+        rw [hin] at hpw hs'
+        refine ⟨_, _, ⟨xs', ys', hs', hws', hwc'⟩, fun _ => hsc', fun g maskW hopen => ?_⟩
+        have hopen' : OpensCmp W words claims pf E Wd (g n) n := by
+          have h := hopen n (by omega)
+          rw [ite_eq_right hwb] at h
+          exact h
+        exact inv_last_virt W words claims pf E Wd g maskW n (by omega) σ wacc _ _ (hinv g maskW hopen) hpw rfl rfl
+          (fun j hj => virt_cmp W words claims pf E Wd h2 g maskW n hopen' hnw.2.1 hkd j hj)
 
 theorem sl_full {α : Type} (l : List α) : sl l 0 l.length = l := by simp [sl]
 
@@ -518,13 +643,13 @@ the openings are values of. -/
 theorem checks_accepts (hW : EmbHom W) (hrf : RootFrame W words claims pf)
     (hw : wordsOk (V W words claims pf) = true) (hcl : claimsOk (V W words claims pf) = true)
     (hK : claims.length < 2 ^ 64) (hpt : ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
-    (hcmp : compressed (V W words claims pf) = false ∨ nR words = 1)
+    (h2 : (add one one : F) ≠ zero)
     (tc : Tok F Dg S) (pre : List F) (wpre : List UInt64)
     (hs : tc.s = pre ++ E) (hws : tc.ws = wpre ++ Wd) (hscap : pre.length < cap) (hwcap : tc.ws.length < cap)
     (hE : E.length = od0 words + 1 + ((List.range (nR words)).map (coinsN words)).sum)
     (hWd : Wd.length = ((List.range (nR words)).map fun j => grindsN words + tN words j).sum)
     (hl : (checks (H := V W words claims pf) (UInt64.ofNat pre.length) (UInt64.ofNat wpre.length) tc).err = 0)
-    (g : Nat → Nat → F) (maskW : Nat → F) (hopen : OpensTo W words pf Wd g maskW) :
+    (g : Nat → Nat → F) (maskW : Nat → F) (hopen : OpensTo W words claims pf E Wd g maskW) :
     Whir.whirVerifyAt (paramsW W words claims pf) ⟨g 0, maskW, claims⟩ (trOf W words pf E Wd g) = true := by
   obtain ⟨hr1, hr54, hnm, hm64, hfv16, hfd1, _, _, hod, _, hrd, hoff⟩ := wordsOk_nat W words claims pf hw
   have hc : cap < 2 ^ 33 := by decide
@@ -623,7 +748,7 @@ theorem checks_accepts (hW : EmbHom W) (hrf : RootFrame W words claims pf)
     · rw [hws3, hws2, hws1, hws, List.append_nil]
     · rw [hws3, hws2, hws1]
       exact hwcap
-  have hinv0 : ∀ g maskW, OpensTo W words pf Wd g maskW →
+  have hinv0 : ∀ g maskW, OpensTo W words claims pf E Wd g maskW →
       RoundsInv W words claims pf E Wd g maskW 0
         (Whir.combine one (E.getD (od0 words) zero)
           (claims.map (·.2) ++ (List.range (od0 words)).map fun j => pextM W pf 0 0 (UInt64.ofNat j)))
@@ -654,7 +779,7 @@ theorem checks_accepts (hW : EmbHom W) (hrf : RootFrame W words claims pf)
     · intro h; omega
   -- the rounds
   obtain ⟨σ, wacc, ⟨xs4, ys4, hs4, _, _⟩, hsc4, hinv⟩ :=
-    rounds_inv W words claims pf E Wd hW hrf hw hcmp (UInt64.ofNat pre.length) (UInt64.ofNat wpre.length)
+    rounds_inv W words claims pf E Wd hW hrf hw h2 (UInt64.ofNat pre.length) (UInt64.ofNat wpre.length)
       (Ops.len (H := V W words claims pf) tc)
       (Ops.len (H := V W words claims pf) (chk1 W words claims pf (UInt64.ofNat pre.length) tc)) pre wpre
       hE hWd hc0 hw0 hra hfb (chk3 W words claims pf (UInt64.ofNat pre.length) tc) _ _ hlaid hinv0
@@ -688,20 +813,19 @@ its transcript's replay drew, the protocol's verifier `whirVerifyAt` accepts, on
 statement's words name and the claims, the run of the proof's messages and those coins, for every
 choice of round words that the proof's openings are values of.
 
-Two things are taken as premises: that `rootCheck`, when it ends live, only pushed words and
-digests (`RootFrame`), and that the last round's leaves are opened whole (`compressed` off, or a
-single round). What an accepted opening says of a committed word, beyond the values it holds, is
-not part of this statement. -/
+One thing is taken as a premise: that `rootCheck`, when it ends live, only pushed words and
+digests (`RootFrame`). The field has odd characteristic. What an accepted opening says of a
+committed word, beyond the values it holds, is not part of this statement. -/
 theorem verifyC_accepts (hW : EmbHom W) (hrf : RootFrame W words claims pf)
     (hK : claims.length < 2 ^ 64) (hpt : ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
-    (hcmp : compressed (V W words claims pf) = false ∨ nR words = 1)
+    (h2 : (add one one : F) ≠ zero)
     (t₀ : Tok F Dg S) (hscap : t₀.s.length < cap)
     (hwcap : t₀.ws.length + ((List.range (nR words)).map fun j => grindsN words + tN words j).sum < cap)
     (hl : (verifyC (H := V W words claims pf) t₀).err = 0) :
     ∃ (E : List F) (Wd : List UInt64),
       (coins (H := V W words claims pf) t₀).s = t₀.s ++ E
       ∧ (coins (H := V W words claims pf) t₀).ws = t₀.ws ++ Wd
-      ∧ ∀ (g : Nat → Nat → F) (maskW : Nat → F), OpensTo W words pf Wd g maskW →
+      ∧ ∀ (g : Nat → Nat → F) (maskW : Nat → F), OpensTo W words claims pf E Wd g maskW →
           Whir.whirVerifyAt (paramsW W words claims pf) ⟨g 0, maskW, claims⟩ (trOf W words pf E Wd g) = true := by
   unfold verifyC at hl
   have hw : wordsOk (V W words claims pf) = true := by
@@ -727,7 +851,7 @@ theorem verifyC_accepts (hW : EmbHom W) (hrf : RootFrame W words claims pf)
   have hcl2 := checks_live W words claims pf hw _ _ _ hl'
   obtain ⟨_, E, Wd, Zd, hs, hws, _, _, hE, hWd⟩ := coins_shape W words claims pf hw t₀ hcl2
   refine ⟨E, Wd, hs, hws, fun g maskW hopen => ?_⟩
-  exact checks_accepts W words claims pf E Wd hW hrf hw hcl hK hpt hcmp _ t₀.s t₀.ws hs hws hscap
+  exact checks_accepts W words claims pf E Wd hW hrf hw hcl hK hpt h2 _ t₀.s t₀.ws hs hws hscap
     (by rw [hws, List.length_append, hWd]; exact hwcap) hE hWd hl' g maskW hopen
 
 end model
