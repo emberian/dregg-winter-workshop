@@ -2220,7 +2220,8 @@ def render(states):
     for k, c in sorted(by.items(), key=lambda kc: -len(kc[1]["tests"])):
         x, w = c["x"], c["w"]
         o.append(f"  {len(c['tests'])} tests, {len(c['gates'])} gates, {x['status']} since {x['sincebatch']} ({str(x['since'])[:9]}), last run at {str(x['commit'])[:9]}{' on artifacts of ' + x['behind'][:9] if x.get('behind') else ''}: {w[2][:200]} [{w[1]}]")
-        who = sorted({owner(f) for key, f in fixers.items() if key in k or key in w[2] or any(key in t for t in c["tests"])})
+        who = sorted({owner(f) for key, f in fixers.items() if key in k or key in w[2] or any(key in t for t in c["tests"])
+                      or any(key == f"lane:{n.split()[0]}" for n in c["gates"])})      # who reads all the reds of a lane's gates
         o.append(f"      fixer: {', '.join(who) or 'none yet'}; {w[0] or x['status']}; " + ", ".join(sorted(c["gates"])[:3]) + f"; {x['host']}:{x['log']}")
     det = ["status\tcommit\tran on older\tsecs\tpeak MiB\tslow\thost\tgate"]
     for x in sorted(g.values(), key=lambda x: -x["secs"]):
