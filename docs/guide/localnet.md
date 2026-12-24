@@ -18,7 +18,7 @@ sh -c "$(curl -sSfL https://release.anza.xyz/v4.5.0/install)"
 cargo install --locked cargo-build-sbf --version 4.0.0
 ```
 
-A network on one machine runs in 4 GB of memory; emitting and building the files takes up to 12 GB for each job at a time: [what machine it takes](operating.md#what-machine-it-takes).
+A network on one machine runs in 4 GB of memory; emitting and building the files takes 14 GB: [what machine it takes](operating.md#what-machine-it-takes).
 
 Git holds none of the generated files. Emit those that the node is compiled from, and the verifiers that it loads:
 
@@ -28,7 +28,7 @@ cd dregg-winter-workshop
 scripts/emit-all --run solana-squared-node
 ```
 
-The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took an hour and forty minutes for it, on eight threads of a desktop of 2020 (Core i7-10700KF) with other builds beside it, under a limit of 14 GB of memory: 42 minutes for the Lean projects and the rest for the jobs. Some jobs take 12 GB of memory by themselves. Up to four run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
+The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took an hour and forty minutes for it, on eight threads of a desktop of 2020 (Core i7-10700KF) with other builds beside it, under a limit of 14 GB of memory: 42 minutes for the Lean projects and the rest for the jobs. The keys of roots, which came to it the same day, take seven more, and the node 12 to 22. The clone then has 29 GB, and the tools in your home directory 10. To take in two hours of changes to `main` took half an hour. Up to four jobs run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
 
 `--run` finds the jobs from the crate's own sources, and from the list in its `Cargo.toml` of what its programs read when they run. `--for` leaves the latter out: that is enough for a network that settles by signatures, and to [follow](following.md) one. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
 
@@ -112,6 +112,8 @@ npm ci
 npm run build:wasm
 npm run dev        # http://127.0.0.1:5173
 ```
+
+The modules took half an hour to build on the same machine, the first time.
 
 ## A network that stays
 
