@@ -142,7 +142,7 @@ async function withNothing() {
   await dora.press("Send"); await dora.page.getByLabel("Amount").fill("0.005");
   await dora.press("Make the link");
   const link = await dora.copied("Copy the link");
-  assert.match(link, /#\/take\/[0-9a-f]{64}$/); assert(link.startsWith(SITE));
+  assert.match(link, /#\/take\/[0-9a-f]{64}\/[0-9a-f]{8}$/); assert(link.startsWith(SITE));
   await dora.holding("0.014995");
   await dora.shot("2-has-a-link");
   step("dora has an account without a wallet, and made a link of 0.005 SOL");
@@ -170,7 +170,7 @@ async function withNothing() {
   step("ben signed out, and came back by his recovery code");
   await ben.press("Request"); await ben.page.getByLabel("Amount, if you want to set one").fill("0.002");
   const request = await ben.copied("Copy the link");
-  assert.match(request, /#\/ask\/[1-9A-HJ-NP-Za-km-z]{32,44}\/0\.002$/);
+  assert.match(request, /#\/ask\/[1-9A-HJ-NP-Za-km-z]{32,44}\/0\.002\/[0-9a-f]{8}$/);
   await ben.shot("3-asks");
 
   await funded;

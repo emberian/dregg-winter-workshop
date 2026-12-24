@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Nobody loses the key of their wallet, in Chromium, on a site with two networks (Devnet, whose accounts are under one-time keys, and the Playground):
 //   no page takes it out of the browser before it has shown its recovery code and was told that the visitor has it; the code brings the account back; and a wallet that does not open
-//   is not written over by a new one.
+//   is not written over by a new one. After signing out the browser holds nothing of the wallet: no list of what it did and no seed of a link.
 //   node scripts/keys-check.mjs https://HOST [directory for screenshots]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed. It opens an account at each of two widths, so it takes two of the three requests to the faucet that an address has in a day.
 import assert from "node:assert/strict";
@@ -22,7 +22,8 @@ await Promise.all([390, 1280].map(async w => { const c = await b.newContext({ vi
   assert.equal(await p.locator("header").getByRole("button").count(), 0, "nothing in the header takes a key away"); await p.getByRole("link", { name: /^Your wallet/ }).click(); await p.getByRole("heading", { level: 1, name: "Your wallet" }).waitFor();
   await press("Sign out of this browser"); await p.locator("p.code").waitFor(); const code = (await p.locator("p.code").innerText()).trim(); assert.match(code, /^([0-9a-f]{6}-){11}[0-9a-f]{6}$/);
   await p.getByText("for Solana² Devnet and Playground").waitFor(); assert(await p.getByRole("button", { name: "Sign out", exact: true }).isDisabled()); await shot("asks"); assert.equal(await key(), mine); say("it names both networks, shows the code, and waits for a yes");
-  await p.getByLabel("I have saved the recovery code").check(); await press("Sign out"); await p.getByText("No wallet is open").waitFor(); assert.equal(await key(), undefined); say("out");
+  await p.getByLabel("I have saved the recovery code").check(); await press("Sign out"); await p.getByText("No wallet is open").waitFor(); assert.equal(await key(), undefined);
+  await p.waitForTimeout(3000); const left = await p.evaluate(() => Object.keys(localStorage)); assert.deepEqual(left.filter(k => !/^solana2\/(pins|node|restarted\/)|^solana2-cipherclerk\/2\/oneTime$/.test(k)), [], "nothing of the wallet stays: no address, no list, no seed of a link"); say("out");
   await p.evaluate(() => { localStorage["solana2/node"] = location.origin + "/node"; }); await p.goto(SITE + "/#/"); await p.reload(); await press("I have a recovery code"); await p.getByLabel("Recovery code").fill(code); await press("Open it"); await p.getByRole("button", { name: "Withdraw" }).waitFor({ timeout: 40000 }); say("the code brings the Devnet account back");
   // A key made by a Solana wallet for Devnet opens on the Playground as it is.
   await p.evaluate(async () => { const v = (await (await fetch("/node/network")).json()).ok.vault; localStorage["solana2/signed-for"] = v; localStorage["solana2/node"] = location.origin + "/play/node"; }); const now = await key(); await p.reload(); await p.getByRole("link", { name: /^Your wallet/ }).waitFor(); say("a key that a Solana wallet made for one network is open on the other too");

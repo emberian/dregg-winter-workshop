@@ -32,7 +32,7 @@ export type Runs = Record<typeof PARTS[number], boolean>;
 const runsOf = (raw: Record<string, unknown>) => ({ ...Object.fromEntries(PARTS.map(p => [p, raw[p] === true])), notes: raw.notes === true || raw.oneTime === false,
   proved: raw.settledBy === undefined ? raw.oneTime === true : raw.settledBy === "proof" }) as Runs;
 /** A network that this site shows. */
-export type Place = { url: string; name: string; runs: Runs };
+export type Place = { url: string; name: string; runs: Runs; vault: string };
 /** The networks of this site (`solana-squared front`). A server that has one network and no such list says so with anything that is no JSON. */
 async function places(): Promise<Place[]> {
   const home = new URL(HOME);
@@ -40,7 +40,7 @@ async function places(): Promise<Place[]> {
   const r = await fetch("/networks", { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(20_000) });
   if (!r.ok || !r.headers.get("content-type")?.includes("json")) return [];
   const v = await r.json() as { ok?: { at: string; network: Record<string, unknown> | null }[] };
-  return (v.ok ?? []).flatMap(({ at, network: n }) => n && typeof n.name === "string" ? [{ url: new URL(at, home).href, name: n.name, runs: runsOf(n) }] : []);
+  return (v.ok ?? []).flatMap(({ at, network: n }) => n && typeof n.name === "string" ? [{ url: new URL(at, home).href, name: n.name, runs: runsOf(n), vault: String(n.vault) }] : []);
 }
 
 /** Whether a URL is of the machine that reads it. */
@@ -188,6 +188,8 @@ export function createChain() {
     runs, networks,
     /** The network of this site, other than this one, that has `what`. */
     other: (what: keyof Runs) => networks().find(p => p.url !== url() && p.runs[what]),
+    /** The network of this site whose vault's name begins with `tag`, as a link has it. `null` where there is none now: it is of another site, or was replaced by a new vault. */
+    placed: (tag: string): Place | null => networks().find(p => p.vault.startsWith(tag)) ?? null,
     /** Go to another network of this site. The wallet of this page is of one network at a time, so the page begins anew. */
     go(to: string, hash = location.hash) { localStorage.setItem(NODE, to); location.hash = hash; location.reload(); },
     /** Whether Solana has settled batch `seq`, and about how many seconds are left if not. */

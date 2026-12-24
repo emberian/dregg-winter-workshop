@@ -14,6 +14,8 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
   const { chain, session } = p, ok = () => /^[0-9a-f]{64}$/.test(p.seed);
   const [holds, { refetch }] = createResource(() => ok() && chain.state() ? { seed: p.seed, batches: chain.state()!.batches } : undefined, ({ seed }) => session.payment(seed).then(n => ({ n }), e => ({ error: said(e) })));
   const there = () => { const h = holds.latest; return h && "n" in h && h.n !== null && h.n !== "0" ? h.n : undefined; };
+  /** A link from before links named their network may be of another one of this site. */
+  const elsewhere = () => chain.networks().find(n => n.url !== chain.url());
   const [taken, setTaken] = createSignal<string>();
   const take = async (from: "new" | "solana") => {
     const n = there();
@@ -32,6 +34,7 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
         <Go of={go} name={`Take ${sol(n())}`} busy="Taking it, a few seconds…" disabled={session.opening()} />
         <Show when={!session.me() && !session.opening() && !session.hasExtension() && session.solana.found().length}><p class="or">Or put it into the account of your Solana wallet:</p><PickWallet session={session} quiet then={() => take("solana")} /></Show></>}</Match>
       <Match when={holds.latest && "error" in holds.latest && holds.latest.error}>{e => <><h1>This payment cannot be looked up</h1><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void refetch()}>Try again</button></p></>}</Match>
+      <Match when={holds.latest && "n" in holds.latest && holds.latest.n === null}><h1>Nothing is at this link</h1><p class="lead">No batch of {chain.network()?.name} has a payment for it. If it was made a moment ago, it appears here by itself. It may also be of <Show when={elsewhere()} fallback="a network that was restarted since.">{to => <>another network: <button type="button" class="text" onClick={() => chain.go(to().url)}>look on {to().name}</button>.</>}</Show></p><p><a class="button" href="#/">Open your account</a></p></Match>
       <Match when={holds.latest}><h1>This link is empty</h1><p class="lead">Somebody has taken the SOL already, or the sender took it back.</p><p><a class="button" href="#/">Open your account</a></p></Match>
     </Switch>
     <p class="notice">This is SOL on a test network and has no value. <a href="#/about">How it works</a></p>
@@ -72,7 +75,7 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
       <Match when={!asked()}><h1>This link is incomplete</h1><p class="lead">Part of it is missing. Ask whoever sent it to copy it again.</p></Match>
       <Match when={paid()}>{x => <><h1>You paid {sol(x().n)}</h1><p class="lead">Solana has it, and it reaches their account within a few seconds. <Seen chain={chain} of={x().signature} is="tx">See the transaction</Seen></p></>}</Match>
       <Match when={there.latest && "error" in there.latest && there.latest.error}>{e => <><h1>The account cannot be looked up</h1><p class="banner" role="alert">{e()}</p></>}</Match>
-      <Match when={there.latest && "ok" in there.latest && !there.latest.ok}><h1>Nobody has this account</h1><p class="lead">SOL sent to it would be lost, so this page does not send any. Ask for a new link.</p></Match>
+      <Match when={there.latest && "ok" in there.latest && !there.latest.ok}><h1>Nobody has this account on {chain.network()?.name}</h1><p class="lead">SOL sent to it would be lost, so this page does not send any. Ask for a new link.</p></Match>
       <Match when={there.latest}>
         <h1>Pay {lamports() ? sol(lamports()!) : "SOL"} to {short(asked()!.address, 4, 4)}</h1>
         <p class="lead">You pay with an ordinary transaction from your Solana wallet, on Devnet. It arrives in their Solana² account.</p>

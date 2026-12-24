@@ -4,12 +4,13 @@
 import { For, Match, Show, Switch, createResource, createSignal } from "solid-js";
 import type { Entry } from "../../wallet-ext/src/ledger";
 import { Solana } from "../../wallet-ext/src/node";
+import { address32 } from "../../wallet-ext/src/wire";
 import { type Chain, asked } from "../chain";
 import { about, ago, base58, decimal, plainly, said, short, sol, some, units } from "../format";
 import type { Session } from "../session";
 import { Code2D, Copy, CopyButton, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
 import { RecoveryCode, SignOut } from "./keys";
-import { Seen, askFor, linkTo } from "./links";
+import { Seen, askFor, linkTo, onDevnet } from "./links";
 import { People, To, Waits, Who, YourName, addressed } from "./names";
 import { Connected, DevnetFirst, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
@@ -31,9 +32,9 @@ export function Wallet(p: { chain: Chain; session: Session }) {
         <h1 class="balance-of">Balance</h1>
         <p class="balance">{decimal(BigInt(a().lamports), 9)} <span>SOL</span></p>
         <Show when={session.trouble()}><p class="outcome" data-is="failed" role="alert">Not up to date: {session.trouble()}</p></Show>
-        <div class="ways" role="group" aria-label="What to do"><For each={WAYS}>{([v, name]) => <button type="button" aria-expanded={way() === v} onClick={() => setWay(way() === v ? undefined : v)}>{name}</button>}</For></div>
+        <div class="ways" role="group" aria-label="What to do"><For each={WAYS.filter(([v]) => v !== "name" || chain.runs().names)}>{([v, name]) => <button type="button" aria-expanded={way() === v} onClick={() => setWay(way() === v ? undefined : v)}>{name}</button>}</For></div>
         <Switch>
-          <Match when={way() === "send"}><Send session={session} /></Match>
+          <Match when={way() === "send"}><Send chain={chain} session={session} /></Match>
           <Match when={way() === "add"}><Add chain={chain} session={session} /></Match>
           <Match when={way() === "withdraw"}><Withdraw chain={chain} session={session} /></Match>
           <Match when={way() === "request"}><Request chain={chain} session={session} /></Match>
@@ -46,7 +47,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
     <Activity chain={chain} session={session} />
     </div><div class="under">
     <Show when={session.me() && !session.elsewhere()}><Settings chain={chain} session={session} /></Show>
-    <p class="notice">This is a test network on Solana Devnet, and SOL here has no value. {chain.producers() ? `${chain.producers()!.list.length} producers with a stake on Solana make its batches.` : "One operator runs it."} <a href="#/about">How it works, and what you trust</a></p>
+    <p class="notice">{onDevnet(chain) ? "This is a test network on Solana Devnet" : "This is a test network"}, and SOL here has no value. {chain.producers() ? `${chain.producers()!.list.length} producers with a stake on Solana make its batches.` : "One operator runs it."} <a href="#/about">How it works, and what you trust</a></p>
     </div></div>;
 }
 
@@ -70,7 +71,7 @@ function Begin(p: { chain: Chain; session: Session }) {
   return <>
     <h1>Open an account</h1>
     <Restarted chain={chain} />
-    <p class="lead">Solana² is a validity rollup on Solana: payments run here, and Solana checks a proof of every batch. Send SOL by link in seconds, deposit from Phantom or any Solana wallet, and withdraw to Solana in under a minute. A new account gets 0.02 test SOL.</p>
+    <p class="lead">Solana² is a validity rollup on Solana: payments run here, and Solana checks a proof of every batch. Send SOL by link in seconds, deposit from Phantom or any Solana wallet, and withdraw to Solana in under a minute. The faucet gives a new account 0.02 test SOL, to three accounts a day from one internet connection.</p>
     <Show when={session.trouble()}><p class="banner" role="alert">{session.trouble()}</p></Show>
     <Show when={!session.hasExtension()} fallback={<Panel title="With the Solana² Cipherclerk" note="The extension is installed in this browser. It shows you each request before it signs."><Go of={fresh} name="Connect the extension" busy={step()} /></Panel>}>
       <div class="options">
@@ -102,7 +103,7 @@ const Amount = (p: { value: string; set: (v: string) => void; most?: bigint | un
   <Field name="Amount" unit="SOL" value={p.value} set={p.set} numeric help={p.most !== undefined && p.most > 0n ? <>Up to {sol(p.most)}. <button type="button" class="text" onClick={e => { e.preventDefault(); p.set(decimal(p.most!, 9).replaceAll(",", "")); }}>Use all</button></> : undefined} />;
 const spendable = (session: Session) => { const n = BigInt(good(session.view()?.account)?.lamports ?? 0) - FEE; return n > 0n ? n : 0n; };
 
-function Send(p: { session: Session }) {
+function Send(p: { chain: Chain; session: Session }) {
   const [amount, setAmount] = createSignal(""), [made, setMade] = createSignal<string>();
   const [to, setTo] = createSignal(""), [found, setFound] = createSignal<Awaited<ReturnType<Session["find"]>>>();
   const write = (v: string) => { setTo(v); setFound(undefined); };
@@ -126,9 +127,10 @@ function Send(p: { session: Session }) {
     setAmount("");
   });
   const step = () => !to().trim() ? go : found() ? pay : find;
-  return <Panel title="Send" note="To somebody's name, or as a link with a QR code that anybody can open, with or without an account. You can take it back until it is taken.">
+  const names = () => p.chain.runs().names;
+  return <Panel title="Send" note={`${names() ? "To somebody's name, or as" : "As"} a link with a QR code that anybody can open, with or without an account. You can take it back until it is taken.`}>
     <Show when={made()} fallback={<><form class="form" onInput={() => { go.clear(); pay.clear(); }} onSubmit={e => { e.preventDefault(); void step().start(); }}>
-      <Field name="To" value={to()} set={write} placeholder="@name, or empty to make a link" help="Looking a name up does not tell the network which one" />
+      <Show when={names()}><Field name="To" value={to()} set={write} placeholder="@name, or empty to make a link" help="Looking a name up does not tell the network which one" /></Show>
       <Show when={found()}>{f => <Who session={p.session} of={f()} changed={() => void find.start()} />}</Show>
       <Show when={!to().trim() || (found()?.payment && !found()?.warning)}><Amount value={amount()} set={setAmount} most={spendable(p.session)} /></Show>
       <Switch>
@@ -137,12 +139,12 @@ function Send(p: { session: Session }) {
         <Match when={found()?.payment && !found()?.warning}><Go of={pay} name={`Send to @${found()!.name}`} busy="Sending it, a few seconds…" /></Match>
       </Switch></form>
       <Show when={pay.state().is === "done" && !to()}><p class="outcome" data-is="done" role="status">{(pay.state() as { text: string }).text}</p></Show>
-      <People session={p.session} pick={n => { write("@" + n); void find.start(); }} /></>}>
-      {seed => <div class="form"><Share seed={seed()} /><p class="fine">The link is the money. Send it privately, to one person. It stays in the list below.</p><p class="fine"><button type="button" class="text" onClick={() => setMade(undefined)}>Make another</button></p></div>}</Show>
+      <Show when={names()}><People session={p.session} pick={n => { write("@" + n); void find.start(); }} /></Show></>}>
+      {seed => <div class="form"><Share chain={p.chain} seed={seed()} /><p class="fine">The link is the money. Send it privately, to one person. It stays in the list below.</p><p class="fine"><button type="button" class="text" onClick={() => setMade(undefined)}>Make another</button></p></div>}</Show>
   </Panel>;
 }
-function Share(p: { seed: string }) {
-  const link = () => linkTo(p.seed);
+function Share(p: { chain: Chain; seed: string }) {
+  const link = () => linkTo(p.chain, p.seed);
   return <><Code2D text={link()} what="The link as a QR code" /><div class="actions"><CopyButton text={link()} name="Copy the link" primary />
     <Show when={typeof navigator.share === "function"}><button type="button" onClick={() => void navigator.share({ url: link() }).catch(() => {})}>Share…</button></Show></div></>;
 }
@@ -186,6 +188,7 @@ function Withdraw(p: { chain: Chain; session: Session }) {
     if (!to().trim()) throw new Error(who.named() ? "Look the name up first." : "Enter the Solana address to pay.");
     const least = rent()?.least;
     if (least !== undefined && n < least) throw new Error(`Withdraw ${sol(least)} or more. Solana does not open an address with less.`);
+    if (address32(to()) === await session.accountKey()) throw new Error("That is your account here and not an address on Solana, where nobody could spend the SOL.");
     await session.act(x => x.withdraw(n, to()));
     setAmount("");
     return "On its way. It usually arrives within half a minute, and you can close this page.";
@@ -193,7 +196,7 @@ function Withdraw(p: { chain: Chain; session: Session }) {
   return <Panel title="Withdraw to Solana" note={<>Solana pays it once it has checked the proof of its batch, {about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds)} from now.</>}>
     <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}>
       <Amount value={amount()} set={setAmount} most={spendable(session)} />
-      <To session={session} of={{ ...who, text: () => typed() ? who.text() : own(), write: v => { setTyped(true); who.write(v); } }} name="Solana address" placeholder="An address on Devnet, or @name" />
+      <To session={session} of={{ ...who, text: () => typed() ? who.text() : own(), write: v => { setTyped(true); who.write(v); } }} name="Solana address" placeholder={chain.runs().names ? "An address on Devnet, or @name" : "An address on Devnet"} />
       <Show when={!session.solana.outside() && session.solana.found().length}><PickWallet session={session} quiet name={w => `Use my ${w} address`} /></Show>
       <Go of={go} name="Withdraw" busy="Sending it, a few seconds…" />
     </form>
@@ -201,11 +204,11 @@ function Withdraw(p: { chain: Chain; session: Session }) {
 }
 
 /** Until the account's address may be given out. */
-const NotYet = (p: { session: Session }) => <>Solana is still settling the batch that has your new account, {about(p.session.addressReady().seconds)} left. SOL should not be sent to the account before that.</>;
+const NotYet = (p: { session: Session }) => <>Solana is still settling the batch that has your new account, {about(p.session.addressReady().seconds)} left. Ask for SOL after that.</>;
 
 function Request(p: { chain: Chain; session: Session }) {
   const [amount, setAmount] = createSignal(""), [key] = createResource(() => p.session.me()?.address, () => p.session.accountKey());
-  const link = () => { const n = units(amount(), 9); return key() && (amount() === "" || n) ? askFor(key()!, n ? decimal(n, 9).replaceAll(",", "") : undefined) : undefined; };
+  const link = () => { const n = units(amount(), 9); return key() && (amount() === "" || n) ? askFor(p.chain, key()!, n ? decimal(n, 9).replaceAll(",", "") : undefined) : undefined; };
   return <Panel title="Request SOL" note="Send the link or show the code. Anybody with a Solana wallet can pay it, straight into your account here, and needs no account of their own.">
     <Show when={p.session.addressReady().done} fallback={<p class="empty" role="status"><NotYet session={p.session} /></p>}><div class="form"><Field name="Amount, if you want to set one" unit="SOL" value={amount()} set={setAmount} numeric />
       <Show when={link()} fallback={<p class="outcome" data-is="failed">{key() ? "Enter an amount of SOL, or none." : ""}</p>}>{l => <><Code2D text={l()} what="The request as a QR code" /><div class="actions"><CopyButton text={l()} name="Copy the link" primary /></div></>}</Show></div></Show>
@@ -227,7 +230,7 @@ function Waiting(p: { chain: Chain; session: Session }) {
     <For each={links()}>{x => {
       const back = doing(async () => { await p.session.act(l => l.take(x.seed)); });
       return <li><strong>{sol(x.lamports)}</strong><div><Show when={x.name} fallback={<><span>Link not opened yet</span><small>Whoever has the link can take it</small></>}>{n => <><span>Sent to @{n()}</span><small>Not taken yet</small></>}</Show></div>
-        <div class="actions"><Show when={!x.name}><CopyButton text={linkTo(x.seed)} name="Copy the link" /></Show><Go of={back} name="Take it back" busy="Taking it back…" quiet /></div></li>;
+        <div class="actions"><Show when={!x.name}><CopyButton text={linkTo(p.chain, x.seed)} name="Copy the link" /></Show><Go of={back} name="Take it back" busy="Taking it back…" quiet /></div></li>;
     }}</For>
   </ul></Panel></Show>;
 }
@@ -253,6 +256,7 @@ function Settings(p: { chain: Chain; session: Session }) {
   const { session } = p, [key] = createResource(() => session.me()?.address, () => session.accountKey().catch(() => undefined));
   return <details class="settings"><summary>Wallet settings</summary>
     <Facts of={[["Account here", !key() ? "–" : session.addressReady().done ? <Copy text={base58(key()!)} what="your account's address" head={12} tail={8} /> : <NotYet session={session} />], ["Address on Devnet", <Copy text={session.me()!.address} what="this wallet's Devnet address" head={12} tail={8} />]]} />
+    <p class="fine">The account here is not an address on Solana: SOL sent to it by an ordinary transfer is lost. Use Request to be paid into it.</p>
     <Show when={!session.hasExtension()} fallback={<p class="fine">The keys and the recovery code are with the Solana² Cipherclerk extension.</p>}>
       <RecoveryCode session={session} />
     </Show>

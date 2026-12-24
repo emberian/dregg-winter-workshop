@@ -19,7 +19,7 @@ import { Keys } from "./views/keys";
 import { Layers } from "./views/layers";
 import { Ledger } from "./views/ledger";
 import { Names } from "./views/names";
-import { onDevnet } from "./views/links";
+import { Tagged, onDevnet } from "./views/links";
 import { Markets } from "./views/markets";
 import { NodePage, Offline } from "./views/node";
 import { Optimize } from "./views/optimize";
@@ -50,6 +50,8 @@ const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/,
 
 function App() {
   const chain = createChain(), session = createSession(chain), [route, setRoute] = createSignal(read());
+  /** An address that no page has. */
+  const nowhere = () => route().view !== "" && !NAMES[route().view];
   const view = () => {
     const v = NAMES[route().view] ? route().view : chain.network()?.oneTime === false ? "cash" : "wallet";
     // Each network has one of the two for its money, and a link to the other's leads there.
@@ -62,7 +64,7 @@ function App() {
   // Whoever has been here before finds their wallet open.
   createEffect(on(() => chain.network()?.vault, v => { if (v) void session.resume(); }));
   // A page of the documentation has a title of its own.
-  createEffect(() => { if (view() !== "docs") document.title = NAMES[view()] + " - Solana²"; });
+  createEffect(() => { if (view() !== "docs") document.title = (nowhere() ? "No such page" : NAMES[view()]) + " - Solana²"; });
   // On a phone the row of pages is longer than the screen: it shows the one that is open.
   let row: HTMLElement | undefined;
   createEffect(on(() => [view(), views(chain).length], () => queueMicrotask(() => {
@@ -77,7 +79,7 @@ function App() {
     <a class="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById("main")!.focus(); }}>Skip to content</a>
     <header class="top" classList={{ long: views(chain).length > 7 }}>
       <a class="brand" href="#/"><img src="/solana2.svg" width="26" height="26" alt="" />Solana²</a>
-      <nav aria-label="Main" ref={row}><For each={issues() ? [...views(chain).slice(0, -2), "credentials", ...views(chain).slice(-2)] : views(chain)}>{id => <a href={"#/" + id} aria-current={view() === id ? "page" : undefined}>{NAMES[id]}</a>}</For></nav>
+      <nav aria-label="Main" ref={row}><For each={issues() ? [...views(chain).slice(0, -2), "credentials", ...views(chain).slice(-2)] : views(chain)}>{id => <a href={"#/" + id} aria-current={view() === id && !nowhere() ? "page" : undefined}>{NAMES[id]}</a>}</For></nav>
       <Show when={chain.networks().length > 1}><label class="which"><span class="unseen">Network</span><select onChange={e => chain.go(e.currentTarget.value, "#/")}>
         <Show when={!chain.networks().some(n => n.url === chain.url())}><option selected>{chain.network()?.name ?? "Another node"}</option></Show>
         <For each={chain.networks()}>{n => <option value={n.url} selected={n.url === chain.url()}>{n.name}</option>}</For></select></label></Show>
@@ -92,6 +94,7 @@ function App() {
       <Show when={chain.restarted() && chain.network()?.oneTime === false}><div class="banner news" role="status">{chain.network()!.name} began anew since you were here. What you had on it, balances, names and pieces, is gone. Your wallet is still in this browser. <button type="button" class="text" onClick={() => chain.arrived()}>All right</button></div></Show>
       <Show when={chain.status()?.vault?.frozen}><p class="banner" role="alert">This vault is closed for good, because no batch settled for too long. Nothing more can be sent here. Accounts can leave for Solana as the last settled batch has them, with the command <code>solana-squared escape</code>.</p></Show>
       <Switch>
+        <Match when={nowhere()}><h1>There is no such page</h1><p class="lead">The site has changed, or part of the address is missing. The menu has every page.</p></Match>
         <Match when={view() === "gate"}><Gate /></Match>
         <Match when={view() === "node"}><NodePage chain={chain} /></Match>
         <Match when={view() === "docs"}><Docs at={route().at} /></Match>
@@ -99,8 +102,8 @@ function App() {
         <Match when={chain.network() && lacks()}>{need => <Elsewhere chain={chain} name={NAMES[view()]!} need={need()} />}</Match>
         <Match when={!chain.state()}><Offline chain={chain} /></Match>
         <Match when={view() === "keys"}><Keys chain={chain} session={session} /></Match>
-        <Match when={view() === "take" && route().at}>{seed => <Take chain={chain} session={session} seed={seed()} />}</Match>
-        <Match when={view() === "ask" && route().at}>{at => <Ask chain={chain} session={session} at={at()} />}</Match>
+        <Match when={view() === "take" && route().at}>{at => <Tagged chain={chain} tag={at().split("/")[1]}><Take chain={chain} session={session} seed={at().split("/")[0]!} /></Tagged>}</Match>
+        <Match when={view() === "ask" && route().at}>{at => <Tagged chain={chain} tag={at().split("/")[2]}><Ask chain={chain} session={session} at={at()} /></Tagged>}</Match>
         <Match when={view() === "optimize"}><Optimize chain={chain} session={session} at={route().at} /></Match>
         <Match when={view() === "markets"}><Markets chain={chain} session={session} /></Match>
         <Match when={view() === "agents"}><Agents chain={chain} session={session} at={route().at} /></Match>

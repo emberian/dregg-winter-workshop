@@ -103,7 +103,7 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
     notes.replaceChildren(...live.length ? live.map(n => el("li", "", el("strong", "", of(n.asset, n.amount)), el("code", "", " note " + n.leafIndex))) : [el("li", "quiet", "No shielded notes of yours.")]);
     exits.replaceChildren(...o.exits.map(x => el("div", "exit", el("span", "", `${sol(x.lamports)}, batch ${x.seq}: ` + (x.claimed ? "claimed on Solana" : x.settled ? "settled on Solana" : "not settled yet")),
       ...x.settled && !x.claimed ? [button("Claim", "", async () => { try { await send({ do: "claim", id: x.id }); } catch (e) { problem.textContent = said(e); } await refresh(); })] : [])));
-    links.replaceChildren(...o.links.filter(l => !l.taken).map(l => el("div", "exit", el("span", "", `${sol(l.lamports)} in a link that nobody has opened`), copies(site(n) + l.seed),
+    links.replaceChildren(...o.links.filter(l => !l.taken).map(l => el("div", "exit", el("span", "", `${sol(l.lamports)} in a link that nobody has opened`), copies(site(n) + l.seed + (site(n) && "/" + n.vault.slice(0, 8))),
       button("Take it back", "", async () => { try { await send({ do: "take", seed: l.seed }); } catch (e) { problem.textContent = said(e); } await refresh(); }))));
     list.replaceChildren(...o.activity.slice(0, 8).map(e => el("li", e.status, el("strong", "", e.title), el("span", "quiet", (e.status === "working" ? " under way" : e.status === "failed" ? " not done" : " done") + (e.seq === undefined ? "" : ", batch " + e.seq)), el("p", "", e.detail))));
     const none = a === null, plain = !!a && "held" in a && (a.plain || a.held !== null);
@@ -129,7 +129,7 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
   const withdraw = act("Take SOL back to Solana", n.oneTime ? [take, home] : [take], "Withdraw", async () => ({ do: "withdraw", amount: units(take[1].value, 9), ...n.oneTime ? { address: home[1].value } : {} }), refresh);
   const sum = text("SOL", "giveAmount"), found_ = text("The link, or the code at its end", "link");
   const give = act("Send by link", [sum], "Make the link", async () => ({ do: "give", amount: units(sum[1].value, 9) }), refresh);
-  const grab = act("Take a payment", [found_], "Take it", async () => { const seed = found_[1].value.trim().match(/[0-9a-f]{64}$/)?.[0]; if (!seed) throw new Error("That is no payment link."); return { do: "take", seed }; }, refresh);
+  const grab = act("Take a payment", [found_], "Take it", async () => { const seed = found_[1].value.trim().match(/[0-9a-f]{64}(?=\/[0-9a-f]{8}$|$)/)?.[0]; if (!seed) throw new Error("That is no payment link."); return { do: "take", seed }; }, refresh);
 
   const where = text("Address of an account", "crossing"), found = el("dl", "crossing");
   const crossing = el("section", "act", el("h3", "", "Where is an account?"), el("p", "quiet", "A Solana account can live on Solana or on the ledger, on one at a time."), where[0], el("div", "row", button("Look", "", async () => {
