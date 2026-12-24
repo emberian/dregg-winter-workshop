@@ -9,7 +9,7 @@ import SolanaLift.Vault.ProgramLife
 `handled_foot`: whoever sends one, with whatever accounts, each account of the transaction is as it was, but the account of claims, which is still this program's under its name, or is nobody's now, or got its name.
 So the books of every vault are what they were, and the closed world of the program (`ProgramWorld`) has these instructions among its own.
 
-What an account of claims means is not in here, nor that no other instruction writes one.
+That no other instruction makes or writes one is `ProgramWorld.claims_are_of_runs`; what one means is `Says`.
 -/
 
 namespace SolanaLift.Shown
@@ -200,15 +200,13 @@ theorem own_same (B : Began g0 g c A L D l) {j low : Nat} (hj : j < c) (hl : low
   exact ⟨y, fun i hi => (word_same B hj hj K (by have : aOwner = 40 := rfl; have : aData = 88 := rfl; omega) hl).trans (a i hi), b⟩
 
 theorem tag_is : tag = Settle.claimsTag := by decide +kernel
-theorem tag_other : Settle.claimsTag ∈ 0 :: otherNames ++ strangeNames := by simp [otherNames]
 
 /-- **A run that wrote behind the account's name.** -/
-theorem named_foot (B : Began g0 g c A L D l) (W : Whole g D l) {j : Nat} (hj : j < c) (own : (Acc.mk g (A j)).own (progOf g D l)) (tg : (Acc.mk g (A j)).w 0 = some Settle.claimsTag)
+theorem named_foot (by_ : ByClaims g) (B : Began g0 g c A L D l) (W : Whole g D l) {j : Nat} (hj : j < c) (own : (Acc.mk g (A j)).own (progOf g D l)) (tg : (Acc.mk g (A j)).w 0 = some Settle.claimsTag)
     (K : Keeps (wrote_ (A j) (L j) 8) g g') : FootAny Tx g g' c A D l := fun S V i hi => by
   by_cases e : A i = A j
   · rw [e]
-    refine .kept _ own tg (.other tag_other claims_apart.1) (fun e => absurd e claims_apart.2) (.inr ⟨own_same B hj (Nat.le_refl _) K own, ?_, fun e => absurd e claims_apart.1, unkind tag_other⟩)
-    exact (word_same B hj hj K (o := aData + 0) (by omega) (Nat.le_refl _)).trans tg
+    exact .claims by_ own (.inr tg) (.inr ⟨own_same B hj (Nat.le_refl _) K own, (word_same B hj hj K (o := aData + 0) (by omega) (Nat.le_refl _)).trans tg⟩)
   · exact other_left B W hi hj (Nat.le_refl _) e K S _ V _
 
 /-- The word that says which instruction it is stays. -/
@@ -228,7 +226,7 @@ theorem tag_owned {low : Nat} (P : Placed C len headLen) (K : Known_ known C len
 theorem opened_runs : sweepsOf [0, 1] (fun _ => []) opened 400 (fun who o => sets (who 1 + 1) o && named (who 1 + 1) Settle.claimsTag o) = true := by decide +kernel
 
 /-- One that begins with `opened`, and after that writes where it may. -/
-theorem body_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {b : Stm} (hb : b.safe known headLen 8 fine = true) {n : Nat}
+theorem body_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {b : Stm} (hb : b.safe known headLen 8 fine = true) {n : Nat}
     (r : (Stm.seq opened b).eval S statements (n + 1) 1 g = .ok g') : TagSame g g' ∧ FootAny Tx g g' c A D l := by
   obtain ⟨m, r1, r2⟩ := Res.bind_ok r
   have two : 2 ≤ c := at_least (N := 2) B (by decide) rfl r1
@@ -240,7 +238,7 @@ theorem body_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
   obtain ⟨own, tg⟩ := named_ok W B H e0 eb p.lt says.2
   obtain ⟨K, P, ts, k⟩ := found_ B W H (mem_regionsOf.2 (.inl rfl)) e0 eb p says.1
   obtain ⟨-, k'⟩ := safe_ok T parts_safe.1 P (calls_fine parts_safe.2 P) (n + 1) 1 b hb K r2
-  refine ⟨fun x hx => ?_, named_foot B W p.lt own tg (wrote_in k k')⟩
+  refine ⟨fun x hx => ?_, named_foot by_ B W p.lt own tg (wrote_in k k')⟩
   exact tag_owned P K k' (ts x hx)
 
 /-! ### It is closed -/
@@ -248,14 +246,16 @@ theorem body_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
 def closes_ (r : Nat) (o : Trail) : Bool := named r Settle.claimsTag o && gone_ r o
 theorem close_runs : sweepsOf [0, 1] (fun _ => []) close_ 4000 (fun who o => loose [0, 1] who closes_ o) = true := by decide +kernel
 
-theorem close_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) (nz : progOf g D l ≠ Dg.zero) {n : Nat} (r : close_.eval S statements (n + 1) 1 g = .ok g') :
+theorem close_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : close_.eval S statements (n + 1) 1 g = .ok g') :
     TagSame g g' ∧ FootAny Tx g g' c A D l := by
   have two : 2 ≤ c := by obtain ⟨m, r1, -⟩ := Res.bind_ok r; exact at_least (N := 2) B (by decide) rfl r1
   have lt : ∀ i ∈ [0, 1], i < c := by intro i hi; simp only [List.mem_cons, List.not_mem_nil, or_false] at hi; omega
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H, -, -⟩ := sweepsOf_ok T Y B (by decide) lt close_runs r
   refine ⟨loose_tag H e0 says, foot_any B W lt q H e0 eb ex says fun j hj wj s S' V => ?_⟩
   simp only [closes_, Bool.and_eq_true] at s
-  exact other_did W B H e0 eb (placeIn (who := who) B e0 eb (lt j hj) hj wj) nz (by simp [otherNames]) claims_apart.1 s.1 (by simp [s.2]) S' V
+  have p := placeIn (who := who) B e0 eb (lt j hj) hj wj
+  obtain ⟨own, tg⟩ := named_ok W B H e0 eb p.lt s.1
+  exact .claims by_ own (.inr tg) (.inl (gone_ok W B H e0 eb p.lt p.there s.2))
 
 /-! ### It is opened -/
 
@@ -264,7 +264,7 @@ def unnamed (r : Nat) (o : Trail) : Bool := ([⟨.eq, .old .b8 r (aData + 0), .l
 theorem open_runs : sweepsOf [0, 2] (fun _ => []) openStart 400 (fun who o => sets (who 2 + 1) o && ours (who 2 + 1) o && unnamed (who 2 + 1) o) = true := by decide +kernel
 
 /-- **An account of the program whose data begins with zero gets the name of one of claims**, and every other is as it was. -/
-theorem open_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : open_.eval S statements (n + 1) 1 g = .ok g') : TagSame g g' ∧ FootAny Tx g g' c A D l := by
+theorem open_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : open_.eval S statements (n + 1) 1 g = .ok g') : TagSame g g' ∧ FootAny Tx g g' c A D l := by
   obtain ⟨m2, r12, r3⟩ := Res.bind_ok r
   obtain ⟨m1, r1, r2⟩ := Res.bind_ok r12
   have three : 3 ≤ c := at_least (N := 3) B (by decide) rfl r1
@@ -308,23 +308,24 @@ theorem open_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
   refine ⟨fun x hx => tag_owned P K1 (k2.trans k3) (ts x hx), fun S V i hi => ?_⟩
   by_cases e : A i = A (who 2)
   · rw [e]
-    exact .claims own zero (own_same B p.lt (Nat.zero_le _) K own) (tag_is ▸ tg)
+    exact .claims by_ own (.inl zero) (.inr ⟨own_same B p.lt (Nat.zero_le _) K own, tag_is ▸ tg⟩)
   · exact other_left B W hi p.lt (Nat.zero_le _) e K S _ V _
 
 /-- **What every instruction on an account of claims does**: whatever is sent, each account of the transaction is as it was, but for the one of claims, which is this program's still under its name, or was closed,
 or got its name. -/
-theorem handled_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) (nz : progOf g D l ≠ Dg.zero) {x : Nat × Stm} (hx : x ∈ handled) {n : Nat}
+theorem handled_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {x : Nat × Stm} (hx : x ∈ handled) (at_x : wd g tagAt = some (.ofNat x.1)) {n : Nat}
     (r : x.2.eval S statements (n + 1) 1 g = .ok g') : TagSame g g' ∧ FootAny Tx g g' c A D l := by
+  have by_ : ByClaims g := ⟨x, hx, at_x⟩
   by_cases h1 : x.1 = 51
   · have : x = (51, open_) := by
       simp only [handled, List.mem_cons, List.not_mem_nil, or_false] at hx
       rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | rfl | exact absurd h1 (by decide)
-    subst this; exact open_foot T Y B W r
+    subst this; exact open_foot by_ T Y B W r
   by_cases h2 : x.1 = 58
   · have : x = (58, close_) := by
       simp only [handled, List.mem_cons, List.not_mem_nil, or_false] at hx
       rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | rfl | exact absurd h2 (by decide)
-    subst this; exact close_foot T Y B W nz r
+    subst this; exact close_foot by_ T Y B W r
   have safe := List.all_eq_true.mp bodies_safe x (List.mem_filter.2 ⟨hx, by simp [h1, h2]⟩)
   obtain ⟨op, s⟩ := x
   dsimp only at safe r
@@ -334,7 +335,7 @@ theorem handled_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l)
     split at e
     · rename_i a b' 
       split at e
-      · rename_i ea; cases e; subst ea; exact body_foot T Y B W safe r
+      · rename_i ea; cases e; subst ea; exact body_foot by_ T Y B W safe r
       · cases e
     · cases e
   · cases safe

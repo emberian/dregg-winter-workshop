@@ -5,8 +5,8 @@ import SolanaLift.Vault.Accounts
 # What a run did to each account that it was given
 
 `Did` is all that anybody else's books have to know of a handler's run, of one account: it is as it was and has no less, or nothing was in it (`left`); it was this program's under a name, and still is or is
-nobody's now (`kept`); it was nobody's and was made under a name (`made`); of these two a vault's record has no less than it had, and one that was made has lamports; or it was given to this program, or by it, and has no data (`given`, `back`); or it became a check (`check`), or an account of claims
-(`claims`).
+nobody's now (`kept`); it was nobody's and was made under a name (`made`); of these two a vault's record has no less than it had, and one that was made has lamports; or it was given to this program, or by it, and has no data (`given`, `back`); or it became a check (`check`), or an account of claims, or was one
+(`claims`), and only an instruction of those does that.
 A name of a vault's record comes with the vault: `AtName`.
 
 `foot_after` reads that off the last state of a handler, for all accounts of the transaction, by a check that is decided (`tidy`). `Setting` is what the runtime does for a run.
@@ -19,6 +19,9 @@ set_option autoImplicit false
 
 def vaultTag_ : UInt64 := Kit.word "SSQVAULT"
 
+/-- The instruction that runs is one of those on an account of claims. -/
+def ByClaims (g : GuestMem) : Prop := ∃ x ∈ Shown.handled, wd g tagAt = some (.ofNat x.1)
+
 section
 variable (S : Runtime) (T : Acc → Prop) (I V k : Dg)
 
@@ -26,6 +29,8 @@ variable (S : Runtime) (T : Acc → Prop) (I V k : Dg)
 structure AtName (u : UInt64) : Prop where
   vault : u = vaultTag_ → k = V
   record : ∀ t : Kind, u = Kit.word t.tag → ∃ n, At S I V t n k
+  /-- And it is not that of an account of claims. -/
+  plain : u ≠ Settle.claimsTag
 
 def Funded (x : Acc) : Prop := ∃ n, x.hw aLamports = some n ∧ n ≠ 0
 /-- `y` has no fewer lamports than `x`. -/
@@ -40,7 +45,7 @@ inductive Did (x y : Acc) : Prop where
   | given (signed : ∃ s, x.g.load .b1 (.ofNat (x.a + aSigner)) = some s ∧ s ≠ 0) (none_ : y.len = 0)
   | back (own : x.own I) (none_ : x.len = 0) (after : y.nobodys ∨ y.len = 0)
   | check (own : x.own I) (zero : x.w 0 = some 0) (own' : y.own I) (tag : y.w 0 = some Settle.checkTag) (told : T y)
-  | claims (own : x.own I) (zero : x.w 0 = some 0) (own' : y.own I) (tag : y.w 0 = some Settle.claimsTag)
+  | claims (by_ : ByClaims x.g) (own : x.own I) (was : x.w 0 = some 0 ∨ x.w 0 = some Settle.claimsTag) (after : y.nobodys ∨ y.own I ∧ y.w 0 = some Settle.claimsTag)
 end
 
 /-- What the runtime does for a run from `g` to `g'`; the vault is account `v`. -/
@@ -66,7 +71,7 @@ def Foot (S : Runtime) (T : Acc → Prop) (g g' : GuestMem) (c : Nat) (A : Nat �
 
 def kinds : List Kind := [.entry, .batch, .places, .went]
 /-- The names of this program's records that are at none of a vault's numbered addresses. -/
-def otherNames : List UInt64 := [vaultTag_, Settle.checkTag, shellTag, Settle.claimsTag]
+def otherNames : List UInt64 := [vaultTag_, Settle.checkTag, shellTag]
 /-- Those that a handler makes at such an address. -/
 def strangeNames : List UInt64 := [Kit.word "JSP2REV1", shellTag]
 
@@ -81,16 +86,19 @@ theorem tags_apart (t u : Kind) (e : Kit.word t.tag = Kit.word u.tag) : t = u :=
 theorem others_apart : vaultTag_ ≠ Settle.checkTag ∧ vaultTag_ ≠ shellTag ∧ Settle.checkTag ≠ shellTag ∧ Kit.word "JSP2REV1" ≠ vaultTag_ ∧ Kit.word "JSP2REV1" ≠ Settle.checkTag := by decide +kernel
 
 theorem claims_apart : Settle.claimsTag ≠ vaultTag_ ∧ Settle.claimsTag ≠ Settle.checkTag := by decide +kernel
+theorem claims_check : (0 :: otherNames ++ strangeNames).all (· != Settle.claimsTag) = true ∧ (kinds.all fun t => Kit.word t.tag != Settle.claimsTag) = true := by decide +kernel
+theorem claims_kind (t : Kind) : Kit.word t.tag ≠ Settle.claimsTag := bne_iff_ne.1 (List.all_eq_true.mp claims_check.2 t (kinds_all t))
+theorem claims_other {u : UInt64} (h : u ∈ 0 :: otherNames ++ strangeNames) : u ≠ Settle.claimsTag := bne_iff_ne.1 (List.all_eq_true.mp claims_check.1 u h)
 
 /-- Such a name is of no kind of record. -/
 theorem unkind {p : Kind → Prop} {u : UInt64} (h : u ∈ 0 :: otherNames ++ strangeNames) (t : Kind) (e : u = Kit.word t.tag) : p t := absurd e.symm (names_apart t u h)
 
 /-- The name of a kind of record, and where that is. -/
 theorem AtName.kind {I V k : Dg} {t : Kind} {n : Nat} (h : At S I V t n k) : AtName S I V k (Kit.word t.tag) :=
-  ⟨fun e => absurd e (names_apart t _ (by simp [otherNames])), fun u e => by obtain rfl := tags_apart t u e; exact ⟨n, h⟩⟩
+  ⟨fun e => absurd e (names_apart t _ (by simp [otherNames])), fun u e => by obtain rfl := tags_apart t u e; exact ⟨n, h⟩, claims_kind t⟩
 theorem AtName.other {I V k : Dg} {u : UInt64} (h : u ∈ 0 :: otherNames ++ strangeNames) (ne : u ≠ vaultTag_) : AtName S I V k u :=
-  ⟨fun e => absurd e ne, fun t e => absurd e.symm (names_apart t u h)⟩
-theorem AtName.vault_ {I V : Dg} : AtName S I V V vaultTag_ := ⟨fun _ => rfl, fun t e => absurd e.symm (names_apart t _ (by simp [otherNames]))⟩
+  ⟨fun e => absurd e ne, fun t e => absurd e.symm (names_apart t u h), claims_other h⟩
+theorem AtName.vault_ {I V : Dg} : AtName S I V V vaultTag_ := ⟨fun _ => rfl, fun t e => absurd e.symm (names_apart t _ (by simp [otherNames])), claims_apart.1.symm⟩
 
 /-! ## Lamports that are no fewer -/
 

@@ -360,7 +360,10 @@ theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ I V
         · exact absurd iv'.own (no.not_own nz)
         · exact absurd z len_
       | check own zero own' tag told => exact absurd (is_ tag) apart.2
-      | claims own zero own' tag => exact absurd (is_ tag) claims_apart.1
+      | claims by_ own was after =>
+        rcases after with no | ⟨-, z⟩
+        · exact absurd iv'.own (no.not_own nz)
+        · exact absurd (is_ z) claims_apart.1
     · rw [tn.rest k fun i hi e => q ⟨i, hi, e⟩] at iv'; exact st.begun k iv'
   refine ⟨u.mem, m, B, Wm, ⟨n, hr⟩, En, ?_⟩
   rcases all with clash | ⟨P', Bs', ps, step, mine, held', seat', -, right', beside, foot⟩

@@ -50,6 +50,8 @@ theorem Acc.Like.refl (x : Acc) : x.Like x := ⟨fun _ _ => rfl, rfl, fun _ _ =>
 theorem Acc.Like.len_ {x y : Acc} (h : x.Like y) : y.len = x.len := by unfold Acc.len; rw [h.len]
 theorem Acc.Like.own_ {x y : Acc} (h : x.Like y) {I : Dg} : y.own I ↔ x.own I :=
   ⟨fun ⟨z, a, b⟩ => ⟨z, fun j hj => (h.owner j hj).symm.trans (a j hj), b⟩, fun ⟨z, a, b⟩ => ⟨z, fun j hj => (h.owner j hj).trans (a j hj), b⟩⟩
+theorem Acc.Like.trans_ {x y z : Acc} (h : x.Like y) (k : y.Like z) : x.Like z :=
+  ⟨fun j hj => (k.owner j hj).trans (h.owner j hj), k.len.trans h.len, fun o ho => (k.data o (by rw [h.len_]; exact ho)).trans (h.data o ho), fun o ho => (k.byte o (by rw [h.len_]; exact ho)).trans (h.byte o ho)⟩
 theorem Acc.Like.nobodys_ {x y : Acc} (h : x.Like y) : y.nobodys ↔ x.nobodys :=
   forall_congr' fun j => forall_congr' fun hj => by rw [h.owner j hj]
 

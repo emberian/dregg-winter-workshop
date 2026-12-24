@@ -266,11 +266,18 @@ theorem did_spares {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (bx : x.a < 2 ^
     · exact names_apart t 0 (by simp) (Option.some.inj ((r.says a own).1.symm.trans zero))
     · exact absurd (Option.some.inj (zero.symm.trans v.tag)) apart.1
     · exact absurd (Option.some.inj (tag.symm.trans v.tag)) apart.2
-  | claims own zero own' tag =>
+  | claims by_ own was after =>
     refine ⟨fun r => void fun t n a => ?_, fun _ n => absurd own (n.not_own nz), fun _ v _ => ?_, fun _ v => ?_⟩
-    · exact names_apart t 0 (by simp) (Option.some.inj ((r.says a own).1.symm.trans zero))
-    · exact absurd (Option.some.inj (zero.symm.trans v.tag)) apart.1
-    · exact absurd (Option.some.inj (tag.symm.trans v.tag)) claims_apart.1
+    · have e := (r.says a own).1
+      rcases was with z | z
+      · exact names_apart t 0 (by simp) (Option.some.inj (e.symm.trans z))
+      · exact claims_kind t (Option.some.inj (e.symm.trans z))
+    · rcases was with z | z
+      · exact absurd (Option.some.inj (z.symm.trans v.tag)) apart.1
+      · exact absurd (Option.some.inj (z.symm.trans v.tag)) claims_apart.1
+    · rcases after with n | ⟨-, z⟩
+      · exact absurd v.own (n.not_own nz)
+      · exact absurd (Option.some.inj (z.symm.trans v.tag)) claims_apart.1
 
 /-- A check that the program has afterwards was told some exits, if that was so before. -/
 theorem did_checks {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (tl : ∀ {x y : Acc}, x.Like y → Tx x → Tx y) (d : Did S' Tx I V' k x y) (h : x.own I → x.w 0 = some Settle.checkTag → Tx x)
@@ -289,7 +296,27 @@ theorem did_checks {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (tl : ∀ {x y 
     · exact absurd own' (n.not_own nz)
     · omega
   | check own zero own'' tag told => exact told
-  | claims own zero own'' tag => exact absurd (Option.some.inj (tag.symm.trans tag')) claims_apart.2
+  | claims by_ own was after =>
+    rcases after with n | ⟨-, z⟩
+    · exact absurd own' (n.not_own nz)
+    · exact absurd (Option.some.inj (z.symm.trans tag')) claims_apart.2
+
+/-- **An account of claims after a run of any other instruction was one before, with the same data.** -/
+theorem did_claims {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (d : Did S' Tx I V' k x y) (no : ¬ ByClaims x.g) (own' : y.own I) (tag' : y.w 0 = some Settle.claimsTag) (long : 8 ≤ y.len) : x.own I ∧ x.Like y := by
+  cases d with
+  | left like more => exact ⟨like.own_.1 own', like⟩
+  | kept u own tag here told after =>
+    rcases after with ⟨-, n⟩ | ⟨-, w, -⟩
+    · exact absurd own' (n.not_own nz)
+    · exact absurd (Option.some.inj (w.symm.trans tag')) here.plain
+  | made u _ own tag here other => exact absurd (Option.some.inj (tag.symm.trans tag')) here.plain
+  | given signed none_ => omega
+  | back own none_ after =>
+    rcases after with n | n
+    · exact absurd own' (n.not_own nz)
+    · omega
+  | check own zero own'' tag told => exact absurd (Option.some.inj (tag'.symm.trans tag)) claims_apart.2
+  | claims by_ own was after => exact absurd by_ no
 
 /-- **An account at the address of a record has lamports after a run**, if it had some when it was this program's before. -/
 theorem did_paid {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (price : Priced S') (d : Did S' Tx I V' k x y) {t : Kind} (was : x.own I → x.w 0 = some (Kit.word t.tag) ∧ x.len ≠ 0 ∧ Funded x)
@@ -314,7 +341,10 @@ theorem did_paid {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (price : Priced S
   | given s none_ => obtain ⟨s, h1, h2⟩ := s; exact (signed s h1 h2).elim
   | back own none_ after => exact absurd none_ (was own).2.1
   | check own zero own' tag told => exact absurd (Option.some.inj ((was own).1.symm.trans zero)) (names_apart t 0 (by simp))
-  | claims own zero own' tag => exact absurd (Option.some.inj ((was own).1.symm.trans zero)) (names_apart t 0 (by simp))
+  | claims by_ own was' after =>
+    rcases was' with z | z
+    · exact absurd (Option.some.inj ((was own).1.symm.trans z)) (names_apart t 0 (by simp))
+    · exact absurd (Option.some.inj ((was own).1.symm.trans z)) (claims_kind t)
 
 /-- Less than eight bytes make no name. -/
 theorem no_name {u : UInt64} (h : u.toNat < 2 ^ 56) : u ≠ Settle.checkTag := fun e => by
@@ -510,7 +540,10 @@ theorem vault_stays {S : Runtime} (nz : I ≠ Dg.zero) (d : Did S Tx I V V x y) 
   | given s none_ => obtain ⟨s, h1, h2⟩ := s; exact (signed s h1 h2).elim
   | back own none_ after => exact absurd (iv.len.symm.trans none_) (by decide)
   | check own zero own' tag told => exact absurd (Option.some.inj (zero.symm.trans iv.tag)) (by decide +kernel)
-  | claims own zero own' tag => exact absurd (Option.some.inj (zero.symm.trans iv.tag)) (by decide +kernel)
+  | claims by_ own was after =>
+    rcases was with z | z
+    · exact absurd (Option.some.inj (z.symm.trans iv.tag)) (by decide +kernel)
+    · exact absurd (Option.some.inj (z.symm.trans iv.tag)) claims_apart.1
 end
 
 /-- The instructions: with a vault that was open before, the one that begins one, three without, and those of the claims, which have none. -/
@@ -529,12 +562,31 @@ theorem sorts : ∀ x ∈ handlers, (∃ v, (x.1, v) ∈ onVault) ∨ x = (Life.
     | exact .inl ⟨3, by decide⟩
     | exact .inl ⟨4, by decide⟩
 
-/-- **One run**: every vault's books are right after it, or it met a clash. -/
-theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) (hd : Handled Tx K Q N) (ck : Checked_ Tx) {rs : List Past_} {h : SyscallHandler} {vm v : VmState} {k : Nat}
+/-- What a run does to the accounts of claims: unless its instruction is one of theirs, each that is there afterwards was there, with the same data. -/
+def ClaimsStay (I : Dg) (W W' : World) (by_ : Prop) : Prop := by_ ∨ ∀ k, (W' k).own I → (W' k).w 0 = some Settle.claimsTag → 8 ≤ (W' k).len → (W k).own I ∧ (W k).Like (W' k)
+
+theorem Turn.claims {m g' : GuestMem} {c D l : Nat} {A : Nat → Nat} (tn : Turn S₀ S K I Vs Q W W' m g' c A D l) (nz : I ≠ Dg.zero) (F : ∀ i, i < c → ∃ S' V', Did S' Tx I V' (keyOf_ m A i) ⟨m, A i⟩ ⟨g', A i⟩) : ClaimsStay I W W' (ByClaims m) := by
+  by_cases b : ByClaims m
+  · exact .inl b
+  refine .inr fun k own tag long => ?_
+  by_cases h : ∃ i, i < c ∧ k = keyOf_ m A i
+  · obtain ⟨i, hi, rfl⟩ := h
+    obtain ⟨S', V', d⟩ := F i hi
+    rw [tn.after i hi] at own tag long ⊢
+    obtain ⟨o, lk⟩ := did_claims nz d b own tag long
+    have g_ := (tn.given_ i hi).1
+    exact ⟨g_.own_.1 o, g_.trans_ lk⟩
+  · have e := tn.rest k fun i hi e => h ⟨i, hi, e⟩
+    rw [e] at own tag long ⊢
+    exact ⟨own, .refl _⟩
+
+/-- **One run**: every vault's books are right after it and the accounts of claims are its instruction's or as they were, or it met a clash. The run's instruction is the one that some memory `m` names, which the
+walk of its accounts leaves. -/
+theorem ran_feet {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) (hd : Handled Tx K Q N) (ck : Checked_ Tx) {rs : List Past_} {h : SyscallHandler} {vm v : VmState} {k : Nat}
     (car : Carries J S₀ K Q N I (⟨W, W', now, S, vm.mem⟩ :: rs))
     (st : StandsWith J S₀ Tx K Q I Vs n clock W) (hn : n < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (V : Entry vm) (F : Flat vm.mem) (run : Accepts out.prog h k vm v)
     (turn : ∀ {m : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks S vm.mem m → Began vm.mem m c A L D l → Turn S₀ S K I Vs Q W W' m v.mem c A D l) (begun : ∀ k, IsVault (W' k) I → Vs k) :
-    Met S₀ K Q I (⟨W, W', now, S, vm.mem⟩ :: rs) ∨ StandsWith J S₀ Tx K Q I Vs (n + 1) now W' := by
+    Met S₀ K Q I (⟨W, W', now, S, vm.mem⟩ :: rs) ∨ StandsWith J S₀ Tx K Q I Vs (n + 1) now W' ∧ ∃ m, Walks S vm.mem m ∧ ClaimsStay I W W' (ByClaims m) := by
   have T := host.tidy; have Y := host.system
   obtain ⟨i, m0, m, tag, F1, h0, e1, K1, t, x, hx, rfl, g', r, fin⟩ := vault_runs b host.answers V F run
   obtain ⟨c, A, L, D, l, K0, wk⟩ := walked F h0
@@ -552,8 +604,9 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
   have eI := tn.prog
   have W0 := tn.whole
   -- Without a vault.
-  have plain_ : TagSame m g' ∧ FootAny Tx m g' c A D l → StandsWith J S₀ Tx K Q I Vs (n + 1) now W' := fun ⟨s, ft⟩ => by
+  have plain_ : TagSame m g' ∧ FootAny Tx m g' c A D l → StandsWith J S₀ Tx K Q I Vs (n + 1) now W' ∧ ∃ m, Walks S vm.mem m ∧ ClaimsStay I W W' (ByClaims m) := fun ⟨s, ft⟩ => by
     rw [ends s] at tn
+    refine ⟨?_, m, wks, tn.claims (Tx := Tx) nz fun i hi => by obtain ⟨S', V', d, -⟩ := foot_far (S₀ := S₀) ft eI Dg.zero i hi; exact ⟨S', V', d⟩⟩
     refine st.next on tn.sound begun (fun _ => False) (fun V hV _ k => tn.spares B lv nz st.sound hV (fun i hi => foot_far ft eI V i hi) k) (fun _ h => h.elim) (fun k => tn.told st ck.like nz (fun i hi => ?_) k)
       (tn.paid lv st nz host.price fun i hi => ⟨Dg.zero, by have := ft S Dg.zero i hi; rwa [eI] at this⟩)
     obtain ⟨S', V', d, -⟩ := foot_far (S₀ := S₀) ft eI Dg.zero i hi
@@ -592,7 +645,8 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
     · exact .inl ⟨_, List.mem_cons_self, m, c, A, L, D, l, v', P, Bs, rent, more, wks, B, lt, bk, clash⟩
     rw [ends same] at tn
     have foot' : ∀ i, i < c → Did S Tx I (keyOf_ m A v') (keyOf_ m A i) ⟨m, A i⟩ ⟨g', A i⟩ := fun i hi => by have := foot i hi; rwa [eI] at this
-    refine .inr (st.next on tn.sound begun (· = keyOf_ m A v') (fun U hU ne k => tn.spares B lv nz st.sound hU (fun i hi => ⟨S, _, foot' i hi, fun u a => ⟨fun t n e => ?_, fun e => ?_⟩⟩) k) (fun U e => ?_)
+    refine .inr ⟨?_, m, wks, tn.claims (Tx := Tx) nz fun i hi => ⟨S, _, foot' i hi⟩⟩
+    refine (st.next on tn.sound begun (· = keyOf_ m A v') (fun U hU ne k => tn.spares B lv nz st.sound hU (fun i hi => ⟨S, _, foot' i hi, fun u a => ⟨fun t n e => ?_, fun e => ?_⟩⟩) k) (fun U e => ?_)
       (fun k => tn.told st ck.like nz (fun i hi => ⟨S, _, foot' i hi⟩) k) (tn.paid lv st nz host.price fun i hi => ⟨_, foot' i hi⟩))
     · obtain ⟨n', a'⟩ := a.record t e
       exact fun a2 => ne (names.two hU hV a2 ((at_iff d).1 a')).1
@@ -630,7 +684,8 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
       rcases rest_ i hi with e | ⟨a, b⟩
       · rw [key e, e]; exact .made vaultTag_ no iv.own iv.tag AtName.vault_ others_apart.1 (unkind (by simp [otherNames]))
       · exact .left a b
-    refine .inr (st.next on tn.sound begun (· = keyOf_ m A 1) (fun U hU ne k => tn.spares B lv nz st.sound hU (fun i hi => ⟨S, _, foot i hi, fun u a => ⟨fun t n e => ?_, fun e => ?_⟩⟩) k) (fun U e => ?_)
+    refine .inr ⟨?_, m, wks, tn.claims (Tx := Tx) nz fun i hi => ⟨S, _, foot i hi⟩⟩
+    refine (st.next on tn.sound begun (· = keyOf_ m A 1) (fun U hU ne k => tn.spares B lv nz st.sound hU (fun i hi => ⟨S, _, foot i hi, fun u a => ⟨fun t n e => ?_, fun e => ?_⟩⟩) k) (fun U e => ?_)
       (fun k => tn.told st ck.like nz (fun i hi => ⟨S, _, foot i hi⟩) k) (tn.paid lv st nz host.price fun i hi => ⟨_, foot i hi⟩))
     · obtain ⟨n', a'⟩ := a.record t e
       exact fun a2 => ne (names.two hU hV a2 ((at_iff host.derives).1 a')).1
@@ -666,7 +721,15 @@ theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I
   · exact .inr (plain_ (check_close_foot T Y B W0 (by rw [eI]; exact nz) r))
   · exact .inr (plain_ (take_foot T Y B W0 r (ck.taken T B r)))
   · exact .inr (plain_ (back_foot T Y B W0 (by rw [eI]; exact nz) r))
-  · exact .inr (plain_ (Shown.handled_foot T Y B W0 (by rw [eI]; exact nz) ck' r))
+  · exact .inr (plain_ (Shown.handled_foot T Y B W0 ck' (by rw [at_val] at t; exact t) r))
+
+/-- **One run**: every vault's books are right after it, or it met a clash. -/
+theorem ran_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) (hd : Handled Tx K Q N) (ck : Checked_ Tx) {rs : List Past_} {h : SyscallHandler} {vm v : VmState} {k : Nat}
+    (car : Carries J S₀ K Q N I (⟨W, W', now, S, vm.mem⟩ :: rs))
+    (st : StandsWith J S₀ Tx K Q I Vs n clock W) (hn : n < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (V : Entry vm) (F : Flat vm.mem) (run : Accepts out.prog h k vm v)
+    (turn : ∀ {m : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks S vm.mem m → Began vm.mem m c A L D l → Turn S₀ S K I Vs Q W W' m v.mem c A D l) (begun : ∀ k, IsVault (W' k) I → Vs k) :
+    Met S₀ K Q I (⟨W, W', now, S, vm.mem⟩ :: rs) ∨ StandsWith J S₀ Tx K Q I Vs (n + 1) now W' :=
+  (ran_feet b names hd ck car st hn ht on host V F run turn begun).imp id (·.1)
 
 /-- **Anything else that happens** leaves the books as they are. -/
 theorem other_stands (names : Names S₀ I Vs) (ck : Checked_ Tx) (st : StandsWith J S₀ Tx K Q I Vs n clock W) (on : clock ≤ now) (sound : ∀ k, Sound (W' k))
@@ -735,6 +798,36 @@ theorem life_stands {out : Assembled} (b : build = .ok out) (names : Names S₀ 
   | other was on sound owned made quiet ih =>
     intro hn ht
     exact (ih car hn (by omega)).imp id fun st => other_stands names ck st on sound owned made quiet
+
+/-- **Every account of claims is what an instruction of theirs left.** At each moment of a life, an account of the program under that name has the data that it had after some run of that life whose instruction is
+one of `Shown.handled`: no other instruction of the program, and nothing else that happens on Solana, makes such an account or writes one. Or a run of that life met a clash. -/
+theorem claims_are_of_runs {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) (hd : Handled Tx K Q N) (ck : Checked_ Tx) {rs : List Past_} (life : Life S₀ K Q I Vs out rs clock W) :
+    rs.length < 2 ^ 36 → clock < 2 ^ 62 → Met S₀ K Q I rs ∨ ∀ k, (W k).own I → (W k).w 0 = some Settle.claimsTag → 8 ≤ (W k).len →
+      ∃ r ∈ rs, (∃ m, Walks r.runtime r.input m ∧ ByClaims m) ∧ (r.after k).own I ∧ (r.after k).Like (W k) := by
+  induction life with
+  | deployed now sound none_ free => exact fun _ _ => .inr fun k own _ _ => absurd own (none_ k)
+  | ran was on host V F run turn begun ih =>
+    intro hn ht
+    rw [List.length_cons] at hn
+    rcases ih (by omega) (by omega) with ⟨r, hr, q⟩ | old
+    · exact .inl ⟨r, List.mem_cons_of_mem _ hr, q⟩
+    rcases life_stands b names hd ck was (since_carried _) (by omega) (by omega) with ⟨r, hr, q⟩ | st
+    · exact .inl ⟨r, List.mem_cons_of_mem _ hr, q⟩
+    rcases ran_feet b names hd ck (since_carried _) st (by omega) ht on host V F run turn begun with q | ⟨-, m, wks, by_ | stay⟩
+    · exact .inl q
+    · exact .inr fun k own _ _ => ⟨_, List.mem_cons_self, ⟨m, wks, by_⟩, own, .refl _⟩
+    · refine .inr fun k own tag long => ?_
+      obtain ⟨o, lk⟩ := stay k own tag long
+      obtain ⟨r, hr, w, o', lk'⟩ := old k o ((lk.data 0 (by rw [← lk.len_]; exact long)).symm.trans tag) (by rw [← lk.len_]; exact long)
+      exact ⟨r, List.mem_cons_of_mem _ hr, w, o', lk'.trans_ lk⟩
+  | @other _ _ _ U U' was on sound owned made quiet ih =>
+    intro hn ht
+    refine (ih hn (by omega)).imp id fun old k own tag long => ?_
+    by_cases h : (U k).own I ∧ (U k).len ≠ 0 ∧ Funded (U k)
+    · obtain ⟨lk, -⟩ := owned k h.1 h.2.1 h.2.2
+      obtain ⟨r, hr, w, o', lk'⟩ := old k h.1 ((lk.data 0 (by rw [← lk.len_]; exact long)).symm.trans tag) (by rw [← lk.len_]; exact long)
+      exact ⟨r, hr, w, o', lk'.trans_ lk⟩
+    · exact absurd (Option.some.inj ((made k h own long).symm.trans tag)) (by decide +kernel)
 
 /-- **Whatever anybody sends to the program, and whatever else happens on Solana, every vault of it is the model's.** At each moment of a life that began when the program was deployed, for every address `V` with
 a vault of the program: the account there is a port `P` that the model's instructions led to, the last of them no later than now, and every account there is that is at an address of one of `V`'s records says
@@ -836,5 +929,5 @@ theorem first_day (nz : I ≠ Dg.zero) (out : Assembled) : ∃ (S₀ : Runtime) 
   cases there
 
 end
-#assert_std_axioms first_day the_program_is_the_models every_vault_is_solvent the_closed_world the_closed_world_stands
+#assert_std_axioms claims_are_of_runs first_day the_program_is_the_models every_vault_is_solvent the_closed_world the_closed_world_stands
 end SolanaLift.Vault

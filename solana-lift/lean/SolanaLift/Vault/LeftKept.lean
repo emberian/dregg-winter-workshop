@@ -284,7 +284,7 @@ theorem ports_other : portsTag ≠ vaultTag_ ∧ portsTag ≠ Settle.checkTag :=
 theorem portAt_ok (W : Whole g D l) (B : Began g0 g c A L D l) {o : Trail} (H : Holds ε U o.at_.sym g') {j : Nat} (p : Place ε U g A D l c j) (hP : rProg ∈ U) (evs : ∀ e ∈ o.evs, e.holds S ε U) {V : Dg} (r : Rec S K Q (progOf g D l) V P Bs (keyOf_ g A j) ⟨g, A j⟩)
     (made : (Acc.mk g (A j)).nobodys → (Acc.mk g' (A j)).own (progOf g D l) → ∀ {t : Kind} {n : Nat}, At S (progOf g D l) V t n (keyOf_ g A j) → (Acc.mk g' (A j)).w 0 = some (Kit.word t.tag)) (h : portAt (j + 1) o = true) :
     (∀ {t : Kind} {n : Nat}, ¬ At S (progOf g D l) V t n (keyOf_ g A j)) ∧ Did S Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
-  have here : AtName S (progOf g D l) V (keyOf_ g A j) portsTag := ⟨fun e => absurd e ports_other.1, fun t e => absurd e.symm (ports_apart t)⟩
+  have here : AtName S (progOf g D l) V (keyOf_ g A j) portsTag := ⟨fun e => absurd e ports_other.1, fun t e => absurd e.symm (ports_apart t), by decide +kernel⟩
   simp only [portAt, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
   rcases h with ⟨e, tg⟩ | ⟨⟨x, tg⟩, hk⟩
   · obtain ⟨no, own⟩ := made_own W B H p hP evs e
