@@ -25,10 +25,9 @@ import Dsig.Tooth
 * `settles_with_claims`: the same as a receiver meets it. It holds the deposits it made, the exits it pays and a bundle of
   discharges, one a claim; it checks each and compares three digests. `settles`: a run with no claims, where it looks at no
   action and at no other proof.
-* `book_claim_unrefuted`, `fractal_book_settlement`: a recursion over runs of the book. The first says that a tree over runs
-  of one action each is an honest claim that no opened state refutes (`proven_claim_unrefuted` for this book, with the
-  court of `Court.lean`); the second says the tree of `fractal_settlement_sound` over runs of any length is one run of the
-  kernel, from its first state to its last.
+* `book_claim_unrefuted`: a tree over runs of the book of one action each is an honest claim, that no opened state refutes
+  (`proven_claim_unrefuted` for this book, with the court of `Court.lean`). `chain_runs`: over runs of any length, one after
+  another, it is one run of the kernel.
 
 Every one of them holds unless the blocks `Q` that were compressed are `Broken`.
 -/
@@ -511,7 +510,6 @@ theorem settles_two [Nonempty P] (bc : BookCfg H Q cfg) {inst pre mid post : Dg}
 section Recursion
 variable [Nonempty P]
 open PanZk.Zkvm.FixedPointSemVmVerifier
-open PanZk.Zkvm.FractalSolanaSquared (fractalTree fractal_settlement_sound fractalTree_verified)
 
 /-- A header whose words are the ones its root reads. -/
 structure HeaderIn (H : Comp) (Q : Asked) (h : Header) : Prop where
@@ -641,26 +639,6 @@ theorem book_claim_unrefuted {Vk : Type} [DecidableEq Vk] (bc : BookCfg H Q cfg)
   obtain ⟨steps, s', run, kept, hd, run', e'⟩ := chain_claim nb bc sigs chain leaves hs e
   exact .inr ⟨all, ⟨cl.preState, steps⟩, s', rfl, run, hd, run', e', fun i t ht =>
     by rw [← e]; exact (book_court_never_slashes_honest run kept i ht).resolve_left nb⟩
-
-/-- **Nested settlement over the step book.** The settlement tree of `2 ^ (k + 1)` batches between the headers `hd lo`,
-`hd (lo + 1)`, …, each proved by the book and of any number of actions: what `fractal_settlement_sound` says of the tree,
-`AllLeavesSound` included, and the kernel runs from a state under the first header to one
-under the last. -/
-theorem fractal_book_settlement {Vk : Type} [DecidableEq Vk] (bc : BookCfg H Q cfg) {inst : Dg} (sigs : TakesSigs H Q be inst) (selfVk leafVk : Vk)
-    (budget : FixedPointSecurityBudget) (plan : UniformPlanConfig) (hplan : uniformPlanGuard budget plan = true) (hd : Nat → Header) (k lo : Nat)
-    (leaves : ∀ x ∈ (fractalTree selfVk leafVk budget plan hd (k + 1) lo).leafTransitions, ∃ y, BookLeaf H Q cfg be inst x y)
-    {s : L2State} (hs : Kept H Q s) (e : header (commit H) s = hd lo) :
-    let t := fractalTree selfVk leafVk budget plan hd (k + 1) lo
-    t.leafTransitions.length = 2 ^ (k + 1) ∧ FixedPointTree.AllLeavesSound leafVk budget t ∧
-      (Broken H Q ∨ ∃ (acts : List (Action P)) (s' : L2State), applyAll cfg be s acts = some s' ∧
-        header (commit H) s' = hd (lo + 2 ^ (k + 1))) := by
-  intro t
-  obtain ⟨_, h₂, h₃, chain⟩ := fractal_settlement_sound selfVk leafVk budget plan hd hplan k lo
-  refine ⟨h₂, h₃, ?_⟩
-  by_cases nb : Broken H Q
-  · exact .inl nb
-  obtain ⟨acts, s', run, _, e'⟩ := chain_runs nb bc sigs chain leaves hs e
-  exact .inr ⟨acts, s', run, e'⟩
 
 end Recursion
 
@@ -861,7 +839,7 @@ def stepBookDigest : List UInt8 :=
   Dsig.Emit.turboShake256List stepStateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
 
 #assert_std_axioms run_refines step_refines solanaSquaredStepBook_regions solanaSquaredStepBook_semantics solanaSquaredStepBook_sound settles_with_claims settles settles_two
-  chain_runs chain_claim book_claim_unrefuted fractal_book_settlement tooth_unbalanced_execution_refused tooth_exit_beyond_the_vault tooth_port_overdrawn
+  chain_runs chain_claim book_claim_unrefuted tooth_unbalanced_execution_refused tooth_exit_beyond_the_vault tooth_port_overdrawn
   tooth_mint_of_the_bridged_asset tooth_an_account_at_anothers_address tooth_register_twice tooth_an_unregistered_mint a_run
   bookCfg_ok sigBackend_ok
 

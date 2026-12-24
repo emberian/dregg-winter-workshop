@@ -5,19 +5,12 @@ import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
 
 /-!
-# SolanaSquared inside SolanaSquared: nested settlement, hierarchy conservation, the ZODA header,
-# committee hand-offs and stakers' bonds
+# A hierarchy of instances conserves, the ZODA header, committee hand-offs and stakers' bonds
 
-1. **Nested settlement** (`fractalTree`, `fractal_settlement_sound`). A child SolanaSquared
-   instance settles on its parent as a verifier-key account under the parent's own key: the parent
-   checks the child's batch proof as a `recFold` node of the fixed-point verifier
-   (`FixedPointSemVmSpec`), not by running the child's sBPF. `fractalTree k` is the binary tree of
-   `2 ^ k` consecutive batches in which every internal node joins two children under one `selfVk`
-   (the Join kind of `CycleSound`). Its root statement keeps the 15-word arity at every depth, every
-   leaf ran `leafVk` with outcome `Ok` under the budget's plan guard, and the leaf transitions
-   compose from the first state to the last.
+1. That a ledger below another is settled by its own proof, at any depth, is `SolanaSquaredBook/ChildSettles`, over the step book. Nothing here says it.
 
-2. **Conservation across the hierarchy** (`Inst`, `fractal_conservation_all_depths`). An instance
+2. **Conservation across the hierarchy** (`Inst`, `fractal_conservation_all_depths`), of a model of escrows with no ledger's
+   program in it. An instance
    is either `live` (it runs the registered program and settles proofs, so its parent knows its
    balances) or `foreign` (halted, uncooperative, or registered under another key; it reports
    whatever it likes). Every parent keeps an `escrowedBalance` port per child slot and clamps each
@@ -70,106 +63,6 @@ import Dsig.Tactics.StdAxioms
 namespace PanZk.Zkvm.FractalSolanaSquared
 
 set_option autoImplicit false
-
-/-! ## 1. Nested settlement as one fixed-point tree -/
-
-section Nesting
-
-open PanZk.Zkvm.FixedPointSemVmVerifier
-
-set_option linter.unusedSectionVars false
-
-variable {Vk State : Type} [DecidableEq Vk] [DecidableEq State]
-
-/-- The settlement tree of the `2 ^ k` consecutive batches `lo, lo + 1, …` of a child instance
-whose frontier after batch `i` is `s i`: a leaf per batch under `leafVk`, and above them binary
-joins under the parent's own key `selfVk`, each stating the frontier pair it covers. -/
-def fractalTree (selfVk leafVk : Vk) (budget : FixedPointSecurityBudget) (plan : UniformPlanConfig)
-    (s : Nat → State) : Nat → Nat → FixedPointTree Vk State
-  | 0, lo => .baseLeaf leafVk 0 plan (s lo) (s (lo + 1))
-  | k + 1, lo =>
-      .recFold selfVk 0 plan ⟨selfVk, leafVk, budget, s lo, s (lo + 2 ^ (k + 1))⟩
-        [fractalTree selfVk leafVk budget plan s k lo,
-         fractalTree selfVk leafVk budget plan s k (lo + 2 ^ k)]
-
-variable (selfVk leafVk : Vk) (budget : FixedPointSecurityBudget) (plan : UniformPlanConfig)
-  (s : Nat → State)
-
-theorem fractalTree_preState (k lo : Nat) :
-    (fractalTree selfVk leafVk budget plan s k lo).preState = s lo := by
-  cases k <;> rfl
-
-theorem fractalTree_postState (k lo : Nat) :
-    (fractalTree selfVk leafVk budget plan s k lo).postState = s (lo + 2 ^ k) := by
-  cases k <;> rfl
-
-theorem fractalTree_childStepValid (hplan : uniformPlanGuard budget plan = true) (k lo : Nat) :
-    FixedPointTree.childStepValid selfVk leafVk budget
-      (fractalTree selfVk leafVk budget plan s k lo) = true := by
-  cases k <;> simp [fractalTree, FixedPointTree.childStepValid, hplan]
-
-theorem fractalTree_verified (hplan : uniformPlanGuard budget plan = true) :
-    ∀ (k lo : Nat), FixedPointTree.TreeVerified (fractalTree selfVk leafVk budget plan s k lo)
-  | 0, _ => by simp [fractalTree, FixedPointTree.TreeVerified]
-  | k + 1, lo => by
-    have hpow : lo + 2 ^ k + 2 ^ k = lo + 2 ^ (k + 1) := by rw [Nat.pow_succ]; omega
-    simp only [fractalTree, FixedPointTree.TreeVerified]
-    refine ⟨by trivial, by trivial, ?_, ?_⟩
-    · simp only [FixedPointTree.childrenChainOk, fractalTree_preState, fractalTree_postState,
-        hpow, decide_true, Bool.and_self]
-    · intro c hc
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
-      rcases hc with rfl | rfl
-      · exact ⟨fractalTree_childStepValid selfVk leafVk budget plan s hplan k lo,
-          fractalTree_verified hplan k lo⟩
-      · exact ⟨fractalTree_childStepValid selfVk leafVk budget plan s hplan k (lo + 2 ^ k),
-          fractalTree_verified hplan k (lo + 2 ^ k)⟩
-
-theorem fractalTree_depth : ∀ (k lo : Nat), (fractalTree selfVk leafVk budget plan s k lo).depth = k
-  | 0, _ => by simp [fractalTree, FixedPointTree.depth]
-  | k + 1, lo => by
-    simp only [fractalTree, FixedPointTree.depth, List.map_cons, List.map_nil, List.foldl_cons,
-      List.foldl_nil] at *
-    rw [fractalTree_depth k lo, fractalTree_depth k (lo + 2 ^ k)]
-    simp only [Nat.zero_max, Nat.max_self]
-    omega
-
-theorem fractalTree_leaves : ∀ (k lo : Nat),
-    (fractalTree selfVk leafVk budget plan s k lo).leafTransitions.length = 2 ^ k
-  | 0, _ => by simp [fractalTree, FixedPointTree.leafTransitions]
-  | k + 1, lo => by
-    simp only [fractalTree, FixedPointTree.leafTransitions, List.flatMap_cons, List.flatMap_nil,
-      List.append_nil, List.length_append]
-    rw [fractalTree_leaves k lo, fractalTree_leaves k (lo + 2 ^ k), Nat.pow_succ]
-    omega
-
-/-- **Nested settlement.** For every depth `k + 1`, the binary settlement tree of `2 ^ (k + 1)`
-batches has depth `k + 1`, one leaf per batch, every leaf run under
-`leafVk` with outcome `Ok` and the budget's plan guard, and leaf transitions that compose from the
-first frontier to the last. -/
-theorem fractal_settlement_sound (hplan : uniformPlanGuard budget plan = true) (k lo : Nat) :
-    let t := fractalTree selfVk leafVk budget plan s (k + 1) lo
-    t.depth = k + 1 ∧
-    t.leafTransitions.length = 2 ^ (k + 1) ∧
-    FixedPointTree.AllLeavesSound leafVk budget t ∧
-    ChainTransitions t.leafTransitions (s lo) (s (lo + 2 ^ (k + 1))) := by
-  intro t
-  have h := fixed_point_semvm_verifier_sound
-    (fractalTree_verified selfVk leafVk budget plan s hplan (k + 1) lo)
-  exact ⟨fractalTree_depth selfVk leafVk budget plan s (k + 1) lo,
-    fractalTree_leaves selfVk leafVk budget plan s (k + 1) lo, h.1, h.2⟩
-
-/-- The deployed `Qrom148` plan at `2^20` bit variables passes the guard, so the nested settlement
-holds at every depth under it. -/
-theorem fractal_settlement_qrom148 (k lo : Nat) :
-    let t := fractalTree selfVk leafVk FixedPointSecurityBudget.qrom148Cone20 qrom148UniformPlan20 s
-      (k + 1) lo
-    FixedPointTree.AllLeavesSound leafVk FixedPointSecurityBudget.qrom148Cone20 t ∧
-    ChainTransitions t.leafTransitions (s lo) (s (lo + 2 ^ (k + 1))) :=
-  let h := fractal_settlement_sound selfVk leafVk _ _ s qrom148UniformPlan20_passes k lo
-  ⟨h.2.2.1, h.2.2.2⟩
-
-end Nesting
 
 /-! ## 2. Conservation across a hierarchy of instances -/
 
@@ -528,7 +421,7 @@ pays the first and rejects the second. -/
 
 end Hierarchy
 
-#assert_std_axioms fractal_settlement_sound fractal_settlement_qrom148 Inst.decompose
+#assert_std_axioms Inst.decompose
   Inst.apply_preserves Inst.run_preserves fractal_conservation_all_depths
   tooth_trusting_self_reported_supply_mints tooth_trusting_self_report_double_sells
 
