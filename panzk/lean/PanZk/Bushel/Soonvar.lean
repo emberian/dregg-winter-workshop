@@ -439,15 +439,14 @@ def propagateBrokenOnce (reg : MembraneRegistry) (entries : List SoonEntry) : Li
         | none => e
     | _ => e
 
-/-- Iterate `propagateBrokenOnce` `k` times (`k = entries.length` achieves fixed point on any DAG). -/
+/-- Iterate `propagateBrokenOnce` `k` times. -/
 def propagateBroken (reg : MembraneRegistry) : Nat → List SoonEntry → List SoonEntry
   | 0, entries => entries
   | k + 1, entries => propagateBroken reg k (propagateBrokenOnce reg entries)
 
-/-- `ClockWheel` Expiry & Transitive Cascade:
-Marks every unresolved `Soonvar` with `expiryEra < nowEra` as `.broken (.expired nowEra)` AND
-transitively propagates `.broken (.upstreamBroken cause)` / `.broken (.membraneRevoked m)` across
-all dependent `Soonvar` chains while preserving `settledIds` permanently. -/
+/-- The expiry sweep: every unresolved `Soonvar` with `expiryEra < nowEra` breaks as `.expired nowEra`, and then,
+in one pass for each entry, those on a revoked membrane or with a broken dependency break too. What is still open
+afterwards is `evict_open`; what had settled stays settled, `evict_settled_refused`. -/
 def evictExpiredAndCascade (tbl : SoonTable) (reg : MembraneRegistry) (nowEra : BitVec 64) :
     SoonTable :=
   let expiredPass := tbl.entries.map fun e =>
@@ -507,11 +506,54 @@ theorem resolve_prevents_second_resolve {tbl tbl' : SoonTable} {reg reg2 : Membr
           simp [resolve]
         · cases h1
 
-/-- Monotonic `settledIds` across `evictExpiredAndCascade`: expiry eviction never erases
-resolved replay nullifiers. -/
-theorem evictExpiredAndCascade_preserves_settledIds (tbl : SoonTable) (reg : MembraneRegistry)
-    (nowEra : BitVec 64) :
-    (tbl.evictExpiredAndCascade reg nowEra).settledIds = tbl.settledIds := rfl
+private theorem open_of_propagateOnce {reg : MembraneRegistry} {es : List SoonEntry} {e : SoonEntry}
+    {b : IntervalBound} (h : e ∈ propagateBrokenOnce reg es) (hb : e.state = .narrowing b) :
+    e ∈ es ∧ ∀ m ∈ e.membranes, reg.revoked m = false := by
+  unfold propagateBrokenOnce at h
+  obtain ⟨x, hx, rfl⟩ := List.mem_map.1 h
+  revert hb
+  split
+  · split
+    · intro hb; cases hb
+    · next hm =>
+      split
+      · intro hb; cases hb
+      · exact fun _ => ⟨hx, fun m hmem => by simpa using List.find?_eq_none.1 hm m hmem⟩
+  · next hs => exact fun hb => absurd hb (hs _)
+
+private theorem open_of_propagate {reg : MembraneRegistry} {e : SoonEntry} {b : IntervalBound}
+    (hb : e.state = .narrowing b) : ∀ (k : Nat) (es : List SoonEntry), e ∈ propagateBroken reg k es →
+      e ∈ es ∧ (0 < k → ∀ m ∈ e.membranes, reg.revoked m = false)
+  | 0, _, h => ⟨h, fun k => absurd k (Nat.lt_irrefl 0)⟩
+  | k + 1, es, h =>
+    let ⟨h1, h2⟩ := open_of_propagateOnce (open_of_propagate hb k (propagateBrokenOnce reg es) h).1 hb
+    ⟨h1, fun _ => h2⟩
+
+/-- **What the expiry sweep leaves open is in time and on live membranes.** An entry still narrowing after the sweep
+at `nowEra` is one the table had, has not expired, and rests on no revoked membrane. -/
+theorem evict_open {tbl : SoonTable} {reg : MembraneRegistry} {nowEra : BitVec 64} {e : SoonEntry}
+    {b : IntervalBound} (h : e ∈ (tbl.evictExpiredAndCascade reg nowEra).entries) (hb : e.state = .narrowing b) :
+    e ∈ tbl.entries ∧ nowEra.toNat ≤ e.header.expiryEra.toNat ∧ ∀ m ∈ e.membranes, reg.revoked m = false := by
+  unfold evictExpiredAndCascade at h
+  obtain ⟨h1, h2⟩ := open_of_propagate hb _ _ h
+  have live := h2 (List.length_pos_of_mem h1)
+  obtain ⟨x, hx, rfl⟩ := List.mem_map.1 h1
+  cases hs : x.state with
+  | resolved _ _ => simp [hs] at hb
+  | broken _ => simp [hs] at hb
+  | narrowing c =>
+    simp only [hs] at hb live ⊢
+    split at hb
+    · cases hb
+    · next late =>
+      simp only [late, ↓reduceIte] at live ⊢
+      exact ⟨hx, Nat.le_of_not_lt late, live⟩
+
+/-- **A settled identifier settles once, whatever expires.** After any sweep, `resolve` refuses it. -/
+theorem evict_settled_refused {tbl : SoonTable} {sid : SoonId} (h : sid ∈ tbl.settledIds)
+    (reg reg2 : MembraneRegistry) (nowEra now2 : BitVec 64) (hdr : SoonPortHeader) (v : Int) (c : Digest48) (p : Bool) :
+    (tbl.evictExpiredAndCascade reg nowEra).resolve reg2 sid hdr now2 v c p = none := by
+  simp [resolve, evictExpiredAndCascade, h]
 
 end SoonTable
 
@@ -764,7 +806,8 @@ end PanZk.Bushel.Soonvar
   PanZk.Bushel.Soonvar.IntervalBound.triggersLowerGuard_sound
   PanZk.Bushel.Soonvar.SoonTable.resolve_requires_dependencies
   PanZk.Bushel.Soonvar.SoonTable.resolve_prevents_second_resolve
-  PanZk.Bushel.Soonvar.SoonTable.evictExpiredAndCascade_preserves_settledIds
+  PanZk.Bushel.Soonvar.SoonTable.evict_open
+  PanZk.Bushel.Soonvar.SoonTable.evict_settled_refused
   PanZk.Bushel.Soonvar.SlidingReactionBitmap512.isSeen_markSeen_in_window
   PanZk.Bushel.Soonvar.ReactiveTrigger.fireOnEvent_stays_active_and_blocks_replay
   PanZk.Bushel.Soonvar.tooth_duplicate_soon_id_overwrite_refused

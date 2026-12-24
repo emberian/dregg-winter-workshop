@@ -351,7 +351,6 @@ premise never established	Solana.SlotReceipt.BatchReceived
 premise never established	Solana.SpanSeamSound.Covers
 premise never established	Solana.Votor.Canonical
 premise never established	Solana.Votor.HonestVotes
-proof[definitional-claim]	PanZk.Bushel.Soonvar.SoonTable.evictExpiredAndCascade_preserves_settledIds
 proof[unused-hypothesis]	PanZk.Passkey.GlueSound.hasFlag_ad
 proof[unused-hypothesis]	PanZk.Passkey.GlueSound.testBit_of_flagBit_one
 proof[unused-hypothesis]	PanZk.Passkey.GlueSound.testBit_of_flagBit_zero
