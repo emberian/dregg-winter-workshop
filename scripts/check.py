@@ -1319,18 +1319,26 @@ def lean_loop():
             for p in I.lean_projects(src):
                 old = STATE["lean"].get(p)
                 diff = I.changed(old and old["commit"], c)
-                if diff is None or any(I.under(x, I.lean_deps(src, p)) for x in diff):
+                if diff is None or old["status"] == "oom" or any(I.under(x, I.lean_deps(src, p)) for x in diff):      # ended for memory: no verdict yet
                     todo.append(p)
                 else:
                     old["commit"] = c
+            if todo and all(STATE["lean"].get(n, {}).get("status") == "oom" and time.time() - STATE["stepped"].get(n, 0) < 600 for n in todo):
+                time.sleep(10)                                # only what the machine had no room for a moment ago
+                continue
             if not todo:
                 keep_state()
                 if json.loads((sorted(GENS.glob("lean-*.json")) or [None])[-1].read_text())["commit"] != c:
                     snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src), "lean": STATE["lean"]})
                 time.sleep(10)
                 continue
-            # The two most others and most checks import come round half an hour sooner.
-            p = min(todo, key=lambda n: STATE["stepped"].get(n, time.time() - 1200) - 1800 * (n in ("dsig-v2/lean", "panzk/lean")))
+            # The two most others and most checks import come round half an hour sooner; one that is not green, an hour, so that its fix
+            # is seen, but not again within ten minutes.
+            def turn(n):
+                at = STATE["stepped"].get(n, time.time() - 1200)
+                bad = STATE["lean"].get(n, {}).get("status", "green") != "green" and time.time() - at > 600
+                return at - 1800 * (n in ("dsig-v2/lean", "panzk/lean")) - 3600 * bad
+            p = min(todo, key=turn)
             STATE["stepped"][p] = time.time()
             d = LOGS / "lean" / f"{time.strftime('%m%d-%H%M%S')}-{c[:9]}"
             d.mkdir(parents=True)
