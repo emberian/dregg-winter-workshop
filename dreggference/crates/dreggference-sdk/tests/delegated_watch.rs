@@ -1,7 +1,7 @@
 //! Delegation experiment. Bushel checks capability turns in a local Lair.
 //! The observer can recommend collection on one lease. Only the controller
 //! holds the pending request and reserves an attempt, with no transaction.
-#[path = "support/observer.rs"]
+#[path = "../support/observer.rs"]
 mod observer;
 
 use dreggference_sdk::{

@@ -1,5 +1,5 @@
 //! A valid issuer signature cannot replace the buyer's model and policy checks.
-#[path = "../../../../../dreggference-sdk/tests/support/observer.rs"]
+#[path = "../../../../../dreggference-sdk/support/observer.rs"]
 mod observer;
 
 use super::super::{InferenceMeter, InferencePolicy, RegisteredWorkerCache, VrfServerCommitment};

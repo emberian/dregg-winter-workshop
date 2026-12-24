@@ -3,7 +3,7 @@
 //! There is no native predecessor-validity decision in append_receipt.
 use dsig_sheetpan::transition::{HashPort, State, Transition, TransitionPorts};
 use dsig_slab::word_ops::{
-    BitAndEntry as E, ShiftOp as S, WordLin as L, WordSystem, add32_pair_witness,
+    BitAndEntry, ShiftOp as S, WordLin as L, WordSystem, add32_pair_witness,
 };
 use panzk_xorand::blake3::{IV, MSG_PERMUTATION};
 const DOMAIN: u64 = 0x424c4b3343484e4b;
@@ -25,7 +25,7 @@ pub fn state(cv: [u32; 8], counter: u64, phase: u64) -> State {
 }
 pub struct Builder {
     pub words: Vec<u64>,
-    pub rows: Vec<E>,
+    pub rows: Vec<BitAndEntry>,
     hashes: Vec<HashPort>,
 }
 impl Builder {
@@ -43,7 +43,7 @@ impl Builder {
     }
     fn linear(&mut self, l: L) -> usize {
         let i = self.input(l.eval(&self.words));
-        self.rows.push(E {
+        self.rows.push(BitAndEntry {
             a: L::zero(),
             b: L::zero(),
             c: l.xor_with(&L::word(i)),
@@ -52,7 +52,7 @@ impl Builder {
     }
     fn and(&mut self, a: L, b: L) -> usize {
         let i = self.input(a.eval(&self.words) & b.eval(&self.words));
-        self.rows.push(E {
+        self.rows.push(BitAndEntry {
             a,
             b,
             c: L::word(i),
@@ -118,7 +118,7 @@ pub fn build(
         packed[0], packed[1], packed[2], packed[3], counter, phase, dom, zero,
     ]);
     // No transition beyond the sixteenth compression is admitted.
-    b.rows.push(E {
+    b.rows.push(BitAndEntry {
         a: L::word(phase),
         b: L::from_const(!0xffff),
         c: L::zero(),
@@ -156,7 +156,7 @@ pub fn build(
     v[15] = flags;
     let mut m = block.map(|x| {
         let i = b.input(x as u64);
-        b.rows.push(E {
+        b.rows.push(BitAndEntry {
             a: L::word(i),
             b: L::from_const(!0xffff_ffff),
             c: L::zero(),

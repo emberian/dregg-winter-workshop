@@ -502,6 +502,7 @@ fast-gate	dsig-binfield	lib	-	pcs:: pcs_plan::	light	-	-
 fast-gate	dsig-slab	lib	-	binext_mul adjacent_link keccak_in_place hidden::	light	-	-
 fast-gate	dsig-slab	lib	-	word_and_co ragged_outer word_ops::tests::the_ word_ops::tests::a_ word_ops::tests::lean_wprg_word_and_mul_codec_roundtrip_and_negative_checks	light	-	-
 fast-gate	dsig-slab	test:slab	-	-	light	-	-
+word-rows	dsig-slab	test:slab_law1_ast_gate	-	-	light	-	-
 descriptors	dsig-piop	test:lean_kat	-	-	light	-	-
 descriptors	dsig-piop	test:piop_verifier_kat	-	-	light	-	-
 descriptors	dsig-piop	test:piop_zk_verifier_kat	-	-	light	-	-

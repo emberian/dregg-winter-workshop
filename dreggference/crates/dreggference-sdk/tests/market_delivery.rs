@@ -4,7 +4,7 @@
 #[allow(dead_code)]
 #[path = "../examples/market_courier.rs"]
 mod courier;
-#[path = "support/observer.rs"]
+#[path = "../support/observer.rs"]
 mod observer;
 #[path = "support/watch_authority.rs"]
 mod watch_authority;

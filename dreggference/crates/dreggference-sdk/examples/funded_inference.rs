@@ -8,7 +8,7 @@ mod escrow;
 mod http;
 #[path = "funded_inference/model.rs"]
 mod model;
-#[path = "../tests/support/observer.rs"]
+#[path = "../support/observer.rs"]
 mod observer;
 #[path = "funded_inference/worker.rs"]
 mod worker;

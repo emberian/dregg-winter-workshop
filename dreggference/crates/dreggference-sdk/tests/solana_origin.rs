@@ -24,7 +24,7 @@ use solana_signer::Signer;
 
 #[path = "support/named_forward.rs"]
 mod named_forward;
-#[path = "support/observer.rs"]
+#[path = "../support/observer.rs"]
 mod observer;
 #[path = "support/origin_ipc.rs"]
 mod origin_ipc;

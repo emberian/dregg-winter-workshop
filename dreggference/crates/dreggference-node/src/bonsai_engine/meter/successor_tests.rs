@@ -1,6 +1,6 @@
 //! Exercise the controller, the two private journals and the post-departure
 //! auditor together. The SDK service_network example checks pool settlement.
-#[path = "../../../../dreggference-sdk/tests/support/observer.rs"]
+#[path = "../../../../dreggference-sdk/support/observer.rs"]
 mod observer;
 
 use super::{

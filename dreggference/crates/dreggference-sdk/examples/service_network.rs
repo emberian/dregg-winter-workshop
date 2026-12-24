@@ -9,7 +9,7 @@ mod escrow;
 mod grant;
 #[path = "funded_inference/model.rs"]
 mod model;
-#[path = "../tests/support/observer.rs"]
+#[path = "../support/observer.rs"]
 mod observer;
 #[path = "service_network/operator.rs"]
 mod operator;

@@ -884,7 +884,7 @@ mod tests {
     mod observer {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../dreggference-sdk/tests/support/observer.rs"
+            "/../dreggference-sdk/support/observer.rs"
         ));
     }
 

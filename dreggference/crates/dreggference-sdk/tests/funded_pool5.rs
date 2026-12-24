@@ -226,7 +226,7 @@ use dreggference_wire::{
 };
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
 
-#[path = "support/observer.rs"]
+#[path = "../support/observer.rs"]
 mod observer;
 #[path = "support/funded_service.rs"]
 mod service;

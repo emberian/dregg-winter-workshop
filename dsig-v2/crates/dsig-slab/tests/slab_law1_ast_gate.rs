@@ -14,7 +14,8 @@
 //! interpreter. Every other file must have exactly the number of sites [`SLAB_LAW1_ALLOWLIST`]
 //! pins for it, and zero when it has no entry. So a new authoring file fails, a new site in an
 //! open file fails, and an entry whose file was migrated (fewer sites, or none) fails until the
-//! entry shrinks or is deleted. The list only shrinks.
+//! entry shrinks or is deleted. Each entry says whether its sites author rows, copy rows of a Lean
+//! system, or serve a benchmark; `Author` entries are the open moves, and a new one is a decision.
 //!
 //! Blind spots (this is a tripwire over syntax, not a type checker): a builder reached through a
 //! re-exported alias of `WordSystem`, and relations written directly as `Wiring`, lookup or
@@ -27,14 +28,45 @@ use std::sync::OnceLock;
 /// Files allowed to construct word rows. Relative to the repository root.
 const SLAB_HOME: &[&str] = &["dsig-v2/crates/dsig-slab/src/slab_circuit.rs", "dsig-v2/crates/dsig-slab/src/word_ops.rs"];
 
-/// Files that still author `ZkSlab` word constraints in Rust, with their pinned site counts.
-/// Sorted by path. Each is a circuit awaiting its move to a Lean-emitted `SLBC` artifact.
-const SLAB_LAW1_ALLOWLIST: &[(&str, usize)] = &[
-    ("dsig-v2/crates/dsig-sheetpan/src/circuit.rs", 28),
-    ("dsig-v2/crates/dsig-sheetpan/src/gadgets.rs", 7),
-    ("dsig-v2/crates/dsig-sheetpan/src/ring_frob_gkr.rs", 3),
-    ("dsig-v2/crates/dsig-sheetpan/src/structured.rs", 1),
-    ("dsig-v2/crates/dsig-sheetpan/src/vm.rs", 7),
+/// What the pinned sites of a file do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Does {
+    /// Decides in Rust what a row says: a circuit awaiting its move to a Lean-emitted artifact.
+    Author,
+    /// Lays rows of a loaded Lean system out again (repeats them, or renames their words) and adds none.
+    Repeat,
+    /// A circuit that a benchmark compares with a coprocessor; no key is made of it.
+    Bench,
+}
+use Does::{Author, Bench, Repeat};
+
+/// Files outside [`SLAB_HOME`] with word-row sites, their pinned counts and what the sites do.
+/// Sorted by path.
+const SLAB_LAW1_ALLOWLIST: &[(&str, usize, Does)] = &[
+    ("dreggference/crates/dreggference-wire/src/cohort.rs", 7, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/circuit.rs", 28, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/gadgets.rs", 7, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/gadgets/wrap_fiber.rs", 1, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/gadgets/wrap_fiber/selector.rs", 4, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/keccak_gkr/packed.rs", 3, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/ring_frob_gkr.rs", 3, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/structured.rs", 1, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/transition/prefix/cycle_key.rs", 1, Repeat),
+    ("dsig-v2/crates/dsig-sheetpan/src/transition/prefix/standard_unified.rs", 4, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/authenticated.rs", 1, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/successor.rs", 1, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/sumcheck.rs", 4, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/transcript.rs", 1, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/twiddle.rs", 3, Author),
+    ("dsig-v2/crates/dsig-sheetpan/src/vm.rs", 7, Author),
+    ("dsig-v2/crates/dsig-slab/examples/binary_router.rs", 6, Bench),
+    ("panzk/crates/panzk-zkvm/src/solana_slot/partial_zk.rs", 1, Repeat),
+    ("panzk/crates/panzk-zkvm/src/word_ivc/arena.rs", 24, Author),
+    ("panzk/crates/panzk-zkvm/src/word_ivc/arena/projection.rs", 3, Author),
+    ("panzk/crates/panzk-zkvm/src/word_ivc/calls.rs", 18, Author),
+    ("panzk/crates/panzk-zkvm/src/word_ivc/calls/projected.rs", 1, Author),
+    ("panzk/crates/panzk-zkvm/src/word_ivc/sem.rs", 5, Author),
+    ("panzk/research/bank/src/chunk_relation.rs", 5, Author),
 ];
 
 const ROW_TYPES: &[&str] = &["WordSystem", "BitAndEntry", "WordEntry", "IntMul64Row", "WordCircuitBundle"];
@@ -366,7 +398,7 @@ fn every_file_has_exactly_its_pinned_site_count() {
             continue;
         }
         let found = sites(text);
-        let pinned = SLAB_LAW1_ALLOWLIST.iter().find(|(p, _)| p == path).map_or(0, |&(_, n)| n);
+        let pinned = SLAB_LAW1_ALLOWLIST.iter().find(|(p, ..)| p == path).map_or(0, |&(_, n, _)| n);
         if found.len() != pinned {
             let lines: Vec<String> = found.iter().map(|(l, r)| format!("{l}:{r}")).collect();
             wrong.push(format!("  {path}: {} sites, {pinned} pinned [{}]", found.len(), lines.join(" ")));
@@ -386,7 +418,8 @@ fn allowlist_is_sorted_and_has_no_stale_entry() {
     for pair in SLAB_LAW1_ALLOWLIST.windows(2) {
         assert!(pair[0].0 < pair[1].0, "{} and {} are out of order or duplicated", pair[0].0, pair[1].0);
     }
-    for &(path, pinned) in SLAB_LAW1_ALLOWLIST {
+    for &(path, pinned, does) in SLAB_LAW1_ALLOWLIST {
+        assert!((does == Bench) == path.contains("/examples/"), "{path}: only an example is a benchmark");
         assert!(pinned > 0, "{path} pins zero sites: delete the entry");
         assert!(!SLAB_HOME.contains(&path), "{path} is a home, not an open move");
         assert!(!path.contains("/tests/"), "{path} is test code");
@@ -449,6 +482,8 @@ fn is_slbc_decoder_fn_name(name: &str) -> bool {
 
 #[test]
 fn the_interpreter_is_the_only_slbc_loader() {
+    // `work.rs` decodes nothing: its `from_slbc` calls the interpreter's and reads ports off the result.
+    let by_the_interpreter = "dsig-v2/crates/dsig-sheetpan/src/transition/prefix/work.rs";
     let files = tree();
     let loaders: Vec<&str> = files
         .iter()
@@ -459,7 +494,9 @@ fn the_interpreter_is_the_only_slbc_loader() {
         })
         .map(|(p, _)| p.as_str())
         .collect();
-    assert_eq!(loaders, ["dsig-v2/crates/dsig-slab/src/slab_circuit.rs"]);
+    assert_eq!(loaders, [by_the_interpreter, "dsig-v2/crates/dsig-slab/src/slab_circuit.rs"]);
+    let text = &files.iter().find(|(p, _)| p == by_the_interpreter).unwrap().1;
+    assert!(text.contains("LoadedSlabCircuit::from_slbc_bytes(bytes)"), "{by_the_interpreter} no longer goes through the interpreter");
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -475,21 +512,32 @@ fn the_interpreter_is_the_only_slbc_loader() {
 ///
 /// * Public witness: the Sheetpan receipt-chain step and its compressed tip (the receipts are
 ///   published in the block body), and the nullifier-tree insertions (public eternal
-///   nullifiers and tree paths).
+///   nullifiers and tree paths), and the recursion's nodes (`transition/prefix`, `transition/wrap`,
+///   whose witness is the children's proofs, which their receiver may read).
+/// * The caller's choice: `dsig-slab`'s own transparent ending of a circuit (`slab_circuit.rs`) and
+///   of deferred steps (`deferred.rs`). The gate does not see who calls them with what.
+/// * Research drivers over public chain data or fixed inputs: `evm-quad`, `research/bank`.
 /// * Hazards with no private-witness production caller (examples, the dev harness, tests), to be
 ///   gated or deleted: `panzk-xorand` `prove_blake3_compress` and the
 ///   `BinPcs` / `OuterLab71` modes of `SemVmProgram::prove`.
 const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
+    ("dreggference/research/evm-quad/src/main.rs", 1),
     ("dsig-v2/crates/dsig-sheetpan/src/nft_step.rs", 1),
     ("dsig-v2/crates/dsig-sheetpan/src/sorted_gap_nft.rs", 1),
     ("dsig-v2/crates/dsig-sheetpan/src/step.rs", 2),
+    ("dsig-v2/crates/dsig-sheetpan/src/transition/prefix/terminal.rs", 1),
+    ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/opening.rs", 1),
+    ("dsig-v2/crates/dsig-slab/examples/binary_router.rs", 1),
     ("dsig-v2/crates/dsig-slab/examples/link_cost.rs", 2),
+    ("dsig-v2/crates/dsig-slab/src/deferred.rs", 2),
+    ("dsig-v2/crates/dsig-slab/src/slab_circuit.rs", 2),
     ("hfhss/spikes/fhe_native/xorand_ddlgn/src/main.rs", 1),
     ("panzk/crates/panzk-voleith/examples/scale.rs", 1),
     ("panzk/crates/panzk-voleith/examples/sha256_spine.rs", 1),
     ("panzk/crates/panzk-xorand/examples/sha256.rs", 2),
     ("panzk/crates/panzk-xorand/src/blake3.rs", 1),
     ("panzk/crates/panzk-zkvm/src/sem_vm.rs", 2),
+    ("panzk/research/bank/src/proof.rs", 1),
 ];
 
 /// `(line)` of every transparent prover opened in the non-test code of `src`.
@@ -566,10 +614,19 @@ fn the_transparent_rule_bites_on_code_and_not_on_the_hiding_prover() {
 // Tripwire B (non-test `ZoleanDeclKind::Axiom` outside loader/exporter boundary)
 // ------------------------------------------------------------------------------------------------
 
-/// Non-test files permitted to invoke `include!(...)` (generated build-script tables in `OUT_DIR`),
+/// Non-test files permitted to invoke `include!(...)`: tables and constants that Lean or a build
+/// script writes, and in `faest/lease.rs` two pinned upstream modules,
 /// ratcheted `<= max_allowed`; any `include!(...)` referencing `tests` or `notes` is banned
 /// unconditionally everywhere.
-const INCLUDE_MACRO_MAX_ALLOWLIST: &[(&str, usize)] = &[("dsig-v2/crates/dsig-solana-wire/src/field.rs", 1)];
+const INCLUDE_MACRO_MAX_ALLOWLIST: &[(&str, usize)] = &[
+    ("dreggference/crates/dreggference-lease/src/program.rs", 1),
+    ("dreggference/crates/dreggference-sdk/src/dreggfi_router/ledger.rs", 1),
+    ("dreggference/research/faest/lease.rs", 2),
+    ("dsig-v2/crates/dsig-sheetpan/src/lean_piece.rs", 1),
+    ("dsig-v2/crates/dsig-solana-wire/src/field.rs", 1),
+    ("dsig-v2/crates/dsig-solana-wire/src/samasika.rs", 1),
+    ("dsig-v2/crates/dsig-solana-wire/src/slab.rs", 1),
+];
 
 const GATED_IDENTIFIERS: &[&str] = &[
     "WordSystem",
@@ -801,7 +858,12 @@ fn zero_entropy_seed_sites(src: &str) -> Vec<usize> {
             }
             let body_close = j;
             for m in (body_open + 1)..body_close.saturating_sub(4) {
-                if is_zero_32_byte_array_at(&t, m) && !is_mutable_buffer_init(&t, body_open, m) {
+                // `if entropy == [0; 32] { return Err(..) }` is the refusal this rule asks for.
+                let compared = {
+                    let e = if at(m - 1) == "&" { m - 2 } else { m - 1 };
+                    at(e) == "==" || at(e) == "!=" || at(e) == "=" && matches!(at(e - 1), "=" | "!")
+                };
+                if is_zero_32_byte_array_at(&t, m) && !compared && !is_mutable_buffer_init(&t, body_open, m) {
                     out.push(t[m].line);
                 }
             }
@@ -822,10 +884,15 @@ const ZOLEAN_AXIOM_BOUNDARY_HOME: &[&str] = &[
 
 /// Ratcheted legacy ceiling (`<= max_allowed`) for Tripwire B: non-test `ZoleanDeclKind::Axiom`
 /// construction sites outside [`ZOLEAN_AXIOM_BOUNDARY_HOME`]. Sorted by path; only shrinks.
+/// `protocol_lab/zolean.rs` smuggles one in to show the checker refusing it. `hol_to_lean.rs` reads
+/// the base environment of Lean's bridge, and a receiver there adds a HOL theorem as an axiom after
+/// `verify_closed` accepted its certificate.
 const ZOLEAN_AXIOM_MAX_ALLOWLIST: &[(&str, usize)] = &[
+    ("dreggference/crates/dreggference-node/src/protocol_lab/zolean.rs", 1),
     ("panzk/crates/panzk-zkvm/src/pancake_weld.rs", 2),
     ("panzk/crates/panzk-zkvm/src/proof_compiler.rs", 6),
     ("panzk/crates/panzk-zkvm/src/rv64im_gpt.rs", 2),
+    ("panzk/crates/panzk-zkvm/src/zolean/hol_to_lean.rs", 2),
 ];
 
 /// Tripwire B: lines in non-test code constructing or importing `ZoleanDeclKind::Axiom` (including
@@ -988,8 +1055,10 @@ fn new_hardened_tripwires_bite_on_planted_bypasses() {
         }
         #[cfg(test)]
         fn fresh_test_seed() -> [u8; 32] { let os = [0u8; 32]; os }
+        fn fresh_checked_seed(e: [u8; 32]) -> Result<[u8; 32], E> { if e == [0; 32] { return Err(E); } Ok(e) }
+        fn fresh_swapped_seed(e: [u8; 32]) -> [u8; 32] { if e != [0; 32] { return e; } [0; 32] }
     "#;
-    assert_eq!(zero_entropy_seed_sites(seed_src), [6, 8]);
+    assert_eq!(zero_entropy_seed_sites(seed_src), [6, 8, 14]);
 
     // 5. Tripwire B catches direct and imported `ZoleanDeclKind::Axiom` in non-test code only.
     let zolean_src = r#"

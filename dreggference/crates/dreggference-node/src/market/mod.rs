@@ -139,12 +139,8 @@ fn tier() -> SolanaSecurityTier {
     }
 }
 #[allow(dead_code)]
-mod observer {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../dreggference-sdk/tests/support/observer.rs"
-    ));
-}
+#[path = "../../../dreggference-sdk/support/observer.rs"]
+mod observer;
 use dreggference_node::{
     bonsai_engine::meter::{InferencePolicy, WorkerJournal},
     market_network::{self, Deployment},

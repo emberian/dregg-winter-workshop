@@ -63,7 +63,7 @@ impl Wallet {
     }
 }
 
-#[path = "observer.rs"]
+#[path = "../../support/observer.rs"]
 mod observer;
 
 pub fn approve(
