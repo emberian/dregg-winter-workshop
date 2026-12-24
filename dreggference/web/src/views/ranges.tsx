@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Liquidity between two prices of the concentrated pool: put some in, see what it is and what it earned, take it out.
-import { For, Show, createResource, createSignal } from "solid-js";
+import { Show, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
 import { TOKEN, decimal, sol, token, units } from "../format";
 import type { Session } from "../session";
 import type { Markets, PoolRange } from "../../wallet-ext/src/node";
-import { Field, Go, Panel, bad, doing, good } from "../ui";
+import { Field, Go, Panel, Rows, bad, doing, good } from "../ui";
 
 /** Lamports for a million base units, which is one token, from a pool's square root in Q64.64. */
 export const priceOf = (root: string): bigint => { const r = BigInt(root); return r * r * 1_000_000n >> 128n; };
@@ -47,7 +47,7 @@ export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: 
         <p class="fine">You get back another mix than you put in when the price has moved. That can be worth less than keeping the two, even with the fees.</p>
       </div>
     </Panel>
-    <Show when={mine().length}><Panel title="Your ranges"><ul class="log"><For each={mine()}>{r => <Mine session={p.session} of={r} in={BigInt(r.lower) <= BigInt(p.of.clmm.sqrtPrice) && BigInt(p.of.clmm.sqrtPrice) < BigInt(r.upper)} />}</For></ul></Panel></Show>
+    <Show when={mine().length}><Panel title="Your ranges"><ul class="log"><Rows each={mine()} by={r => r.id}>{r => <Mine session={p.session} of={r} in={BigInt(r.lower) <= BigInt(p.of.clmm.sqrtPrice) && BigInt(p.of.clmm.sqrtPrice) < BigInt(r.upper)} />}</Rows></ul></Panel></Show>
   </>;
 }
 

@@ -8,7 +8,7 @@ import type { Cleared } from "../../wallet-ext/src/node";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
 import { ByPasskey, Locked } from "./passkey";
-import { Choice, Copy, type Doing, type Fact, Facts, Field, Go, Lines, Panel, Sum, Tabs, Turn, bad, doing, good } from "../ui";
+import { Choice, Copy, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good, type Doing, type Fact } from "../ui";
 
 /** Lamports the network takes for a payment into notes. */
 const FEE = 5_000n;
@@ -96,9 +96,9 @@ function Waits(p: { session: Session }) {
   const all = () => p.session.view()?.waiting ?? [], amounts = (w: { sell: boolean; amount: string; least: string }) => w.sell ? [token(BigInt(w.amount)), sol(BigInt(w.least))] : [sol(BigInt(w.amount)), token(BigInt(w.least))];
   const one = (id: string) => doing(() => p.session.act(x => x.renew(id)));
   return <Show when={all().length}><Panel title="Waiting offers">
-    <ul class="log"><For each={all()}>{w => { const back = one(w.id); return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
+    <ul class="log"><Rows each={all()} by={w => w.id}>{w => { const back = one(w.id); return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
       <span>{w.over ? "over" : `until slot ${w.until}`}</span><p>{w.over ? "No batch fills it any more. Your note was never spent." : "Your note is not spent. Each batch tries again when the price moves."}</p>
-      <Go of={back} name="Take back" busy="Proving on this device…" quiet /></li>; }}</For></ul>
+      <Go of={back} name="Take back" busy="Proving on this device…" quiet /></li>; }}</Rows></ul>
   </Panel></Show>;
 }
 

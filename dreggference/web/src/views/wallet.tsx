@@ -9,7 +9,7 @@ import { type Chain, asked } from "../chain";
 import { type Home, live } from "../explorer";
 import { about, ago, base58, count, decimal, lasts, plainly, said, short, sol, some, units } from "../format";
 import type { Session } from "../session";
-import { Code2D, Copy, CopyButton, Facts, Field, Go, Lines, Outcome, Panel, Sheet, Sum, Tabs, bad, doing, good } from "../ui";
+import { Code2D, Copy, CopyButton, Facts, Field, Go, Lines, Outcome, Panel, Rows, Sheet, Sum, Tabs, bad, doing, good } from "../ui";
 import { did, took } from "./explorer/batches";
 import { RecoveryCode, SignOut, Unsaved } from "./keys";
 import { Seen, askFor, linkTo, onDevnet } from "./links";
@@ -253,19 +253,19 @@ function Request(p: { chain: Chain; session: Session; gate: Gate }) {
 function Waiting(p: { chain: Chain; session: Session }) {
   const exits = () => p.session.view()?.exits.filter(x => !x.claimed) ?? [], links = () => p.session.view()?.links.filter(l => !l.taken) ?? [], letters = () => p.session.view()?.letters ?? [];
   return <Show when={exits().length + links().length + letters().length}><Panel title="In progress"><ul class="rows">
-    <For each={letters()}>{l => <Waits session={p.session} of={l} />}</For>
-    <For each={exits()}>{x => {
+    <Rows each={letters()} by={l => l.number}>{l => <Waits session={p.session} of={l} />}</Rows>
+    <Rows each={exits()} by={x => x.id}>{x => {
       const at = () => p.chain.settles(Number(x.seq)), claim = doing(async () => { await p.session.act(l => l.claim(x.id, p.session.solana.outside())); });
       return <li><strong>{sol(x.lamports)}</strong><div><span>To {short(base58(x.to), 4, 4)} on Solana</span>
         <Show when={x.settled || at().done} fallback={<small>Step 1 of 2: Solana is checking the proof of <a href={"#/ledger/" + x.seq}>batch {x.seq}</a>, {about(at().seconds)} left</small>}>
           <small>Step 2 of 2: the proof is checked, and the payout is on its way</small></Show></div>
         <Show when={x.settled && p.session.overdue(x.id)}><Go of={claim} name="Pay it out" busy="Waiting for Solana…" quiet /></Show></li>;
-    }}</For>
-    <For each={links()}>{x => {
+    }}</Rows>
+    <Rows each={links()} by={x => x.id}>{x => {
       const back = doing(async () => { await p.session.act(l => l.take(x.seed)); }), tell = doing(async () => { await p.session.act(l => l.tell(x.id)); });
       return <li><strong>{sol(x.lamports)}</strong><div><Show when={x.name} fallback={<><span>Link not opened yet</span><small>Whoever has the link can take it</small></>}>{n => <><span>{x.untold ? "Paid" : "Sent"} to @{n()}</span><small>{x.untold ? "They were not told, so they cannot take it yet" : "Not taken yet"}</small></>}</Show></div>
         <div class="actions"><Show when={!x.name}><CopyButton text={linkTo(p.chain, x.seed)} name="Copy the link" /></Show><Show when={x.untold}><Go of={tell} name="Tell them" busy="Telling them, a few seconds…" /></Show><Go of={back} name="Take it back" busy="Taking it back…" quiet /></div></li>;
-    }}</For>
+    }}</Rows>
   </ul></Panel></Show>;
 }
 

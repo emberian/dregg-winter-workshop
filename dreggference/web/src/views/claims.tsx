@@ -7,7 +7,7 @@ import type { Session } from "../session";
 import type { ClaimsToOpen } from "../../wallet-ext/src/ledger";
 import type { Claim } from "../../wallet-ext/src/wallet";
 import { type ClaimMarket, type ClaimOrder, type ClaimWatch, type ClaimsEnded, type Markets, U64 } from "../../wallet-ext/src/node";
-import { Choice, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
+import { Choice, Facts, Field, Go, Panel, Rows, bad, doing, good } from "../ui";
 import { Activity } from "./cash";
 
 const number = (m: ClaimMarket, n: string | bigint) => m.reads === "tokens_for_sol" ? `${token(n)} for one SOL` : `${sol(n)} for one ${TOKEN}`;
@@ -175,7 +175,7 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
         <Show when={p.session.me()} fallback={<p class="empty">Open a wallet to have claims.</p>}>
           <Show when={!bad(mine.latest)} fallback={<p class="empty">{bad(mine.latest)}</p>}>
             <Show when={legs().some(l => l.notes.length)} fallback={<p class="empty">{mine.loading ? "Looking through the notes…" : "You have none here."}</p>}>
-              <ul class="log"><For each={legs().filter(l => l.notes.length)}>{l => <Leg session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} reading={mine.loading || giveBack.state().is === "busy"} done={() => void refetch()} />}</For></ul>
+              <ul class="log"><Rows each={legs().filter(l => l.notes.length)} by={l => String(l.leg)}>{l => <Leg session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} reading={mine.loading || giveBack.state().is === "busy"} done={() => void refetch()} />}</Rows></ul>
               <Show when={!over()}><p class="fine">The ledger ends the market {left() === 0n ? "with one of the next batches" : `after ${some(Number(left()), "more batch", "more batches")}`}. Then you can redeem them here.</p></Show>
               <Show when={whole() > 0n}><div class="form"><Field name={`Give sets back, up to ${count(whole())}`} value={back()} set={setBack} numeric /><Go of={giveBack} name={`Give back for ${sol(m().of.q)} each`} busy="Proving on this device…" quiet /></div></Show>
             </Show>
@@ -231,7 +231,7 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
       </div>
     </Show>
     <Show when={hall().waiting.length}><h3>Waiting</h3><ul class="log"><For each={hall().waiting}>{w => <li><strong>{order(w)}</strong><span>{w.owner === me() ? "yours, " : ""}{p.over ? `goes back from slot ${w.late}` : `batch ${w.batch}`}</span></li>}</For></ul></Show>
-    <Show when={mine().length}><h3>Yours to take out</h3><ul class="log"><For each={mine()}>{d => <Ended session={p.session} of={p.of} end={d} done={p.done} />}</For></ul></Show>
+    <Show when={mine().length}><h3>Yours to take out</h3><ul class="log"><Rows each={mine()} by={d => d.deposit}>{d => <Ended session={p.session} of={p.of} end={d} done={p.done} />}</Rows></ul></Show>
     <Show when={hall().last}>{r => <><h3>Last prices, batch {r().batch}</h3><Facts of={legs().map((name, i) => [name, `${sol(r().prices[i] ?? "0")}, ${(Number(r().prices[i] ?? 0) * 100 / Number(p.of.of.q)).toFixed(0)}%`] as [string, string])} />
       <p class="fine">{r().sets === "0" ? "No sets were made for it." : r().sets.startsWith("-") ? `${some(-Number(r().sets), "set")} went back to the market.` : `${some(Number(r().sets), "set")} made for it.`}</p></>}</Show>
   </Panel>;

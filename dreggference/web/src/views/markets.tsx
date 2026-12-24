@@ -6,7 +6,7 @@ import { TOKEN, count, decimal, dial, ms, short, size, sol, some, token, units }
 import type { Session } from "../session";
 import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All, VenueProof } from "../../wallet-ext/src/node";
-import { Bar, Choice, Facts, Field, Go, Lines, Panel, Sum, Tabs, Turn, bad, doing, good } from "../ui";
+import { Bar, Choice, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good } from "../ui";
 import { Activity } from "./cash";
 import { Ranges, priceOf, rootOf } from "./ranges";
 import { ClaimsView } from "./claims";
@@ -279,8 +279,8 @@ function Rest(p: { session: Session; ready: boolean; own: All["books"][number] |
     <div class="pair"><Field name="Amount" unit={TOKEN} value={qty()} set={setQty} numeric /><Field name="Price" unit={`SOL for one ${TOKEN}`} value={price()} set={setPrice} numeric /></div>
     <Show when={holds()}>{h => <p class="fine">The book holds {h()} of yours until then.</p>}</Show>
     <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={go} name="Leave the offer" busy="Waiting for the batch…" /></Show>
-    <Show when={mine().length}><ul class="log"><For each={mine()}>{s => { const b = back(s.i); return <li><strong>{s.ask ? "Sells" : "Buys"} {token(s.qty)} at {decimal(BigInt(s.price), 9)}</strong><span>place {s.i + 1}</span>
-      <p>{s.owed === "0" ? "Nobody has taken any of it." : `Paid for what was taken: ${s.ask ? sol(s.owed) : token(s.owed)}.`}</p><Go of={b} name="Take it out" quiet /></li>; }}</For></ul></Show>
+    <Show when={mine().length}><ul class="log"><Rows each={mine()} by={s => `${s.i}/${s.seq}`}>{s => { const b = back(s.i); return <li><strong>{s.ask ? "Sells" : "Buys"} {token(s.qty)} at {decimal(BigInt(s.price), 9)}</strong><span>place {s.i + 1}</span>
+      <p>{s.owed === "0" ? "Nobody has taken any of it." : `Paid for what was taken: ${s.ask ? sol(s.owed) : token(s.owed)}.`}</p><Go of={b} name="Take it out" quiet /></li>; }}</Rows></ul></Show>
   </div>;
 }
 

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // One account, one life that moves: SOL between Solana and the ledger, what is on its way home, and where an account is now.
-import { For, Match, Show, Switch, createSignal } from "solid-js";
+import { Match, Show, Switch, createSignal } from "solid-js";
 import type { Crossing as Where } from "../../wallet-ext/src/ledger";
 import type { Chain } from "../chain";
 import { base58, count, money, size, sol, units } from "../format";
 import type { Session } from "../session";
-import { Copy, type Fact, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
+import { Copy, Facts, Field, Go, Panel, Rows, bad, doing, good, type Fact } from "../ui";
 import { Activity } from "./cash";
 
 export function Crossing(p: { chain: Chain; session: Session }) {
@@ -49,10 +49,10 @@ export function Crossing(p: { chain: Chain; session: Session }) {
         </Panel>
       </div>
       <Show when={session.view()?.exits.length}><Panel title="On the way to Solana">
-        <ul class="exits"><For each={session.view()!.exits}>{x => { const claim = doing(async () => { await session.act(l => l.claim(x.id)); }); return <li>
+        <ul class="exits"><Rows each={session.view()!.exits} by={x => x.id}>{x => { const claim = doing(async () => { await session.act(l => l.claim(x.id)); }); return <li>
           <strong>{sol(x.lamports)}</strong>
           <span class="quiet">{x.claimed ? "Paid out on Solana" : x.settled ? "Settled, and ready to be paid out" : <>Solana has not settled <a href={"#/ledger/" + x.seq}>batch {x.seq}</a> yet</>}</span>
-          <Show when={x.settled && !x.claimed}><Show when={x.ofNote}><small>A private note paid this. If you have it paid out, your wallet signs for that on Solana, and everybody there sees your address beside the one that is paid. Anybody else can ask instead, and whoever is paid can too.</small></Show><Go of={claim} name={x.ofNote ? "Pay it out, and be seen beside it" : "Pay it out"} quiet={x.ofNote} /></Show></li>; }}</For></ul>
+          <Show when={x.settled && !x.claimed}><Show when={x.ofNote}><small>A private note paid this. If you have it paid out, your wallet signs for that on Solana, and everybody there sees your address beside the one that is paid. Anybody else can ask instead, and whoever is paid can too.</small></Show><Go of={claim} name={x.ofNote ? "Pay it out, and be seen beside it" : "Pay it out"} quiet={x.ofNote} /></Show></li>; }}</Rows></ul>
       </Panel></Show>
     </Show>
     <div class="columns"><Lookup chain={p.chain} session={session} /><Activity session={session} /></div>

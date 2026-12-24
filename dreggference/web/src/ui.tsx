@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The few parts that every view is made of.
-import { type Accessor, For, type JSX, Show, createEffect, createSignal } from "solid-js";
+import { type Accessor, For, type JSX, Show, createEffect, createMemo, createSignal, mergeProps } from "solid-js";
 import { encode } from "uqr";
 import { eitherWay } from "../wallet-ext/src/wire";
 import { said, short } from "./format";
@@ -15,6 +15,10 @@ export function Panel(p: { title: string; note?: JSX.Element; side?: JSX.Element
     {p.children}
   </section>;
 }
+/** A list whose rows can do something. Each batch brings new objects for the same things, and `For` would make every row anew: what a press was doing, and what it failed with, would go with the old
+ *  one. Here a row stays for as long as something in the list has its name `by`, and shows what that is now. */
+export const Rows = <T extends object>(p: { each: readonly T[]; by: (x: T) => string; children: (x: T) => JSX.Element }) =>
+  <For each={[...new Set(p.each.map(x => p.by(x)))]}>{name => { const now = createMemo<T>(had => p.each.find(x => p.by(x) === name) ?? had!); return p.children(mergeProps(now) as T); }}</For>;
 export type Fact = [name: string, value: JSX.Element, tone?: "good" | "bad" | "quiet"];
 export const Facts = (p: { of: readonly Fact[] }) => <dl class="facts"><For each={p.of}>{([name, value, tone]) => <><dt>{name}</dt><dd data-tone={tone}>{value}</dd></>}</For></dl>;
 
