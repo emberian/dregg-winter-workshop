@@ -1084,14 +1084,15 @@ LOW_GB = 45 if FORGE else 60     # with less free on /, a batch first clears wha
 
 def clear_stale(names):
     """What cargo and rustc wrote in this loop's targets for versions of our crates (`names`) that nothing builds any more: incremental state that
-    no build touched for three hours, and of each crate the files beyond its newest four versions when they are older than six. What was still
-    wanted is built again. Called where no cargo of this loop works in them: by the batch thread, before its build. What a View or a queued gate
+    no build touched for three hours, and of each crate the files beyond its newest four versions when they are older than six; with less than
+    two thirds of LOW_GB free, one hour, three versions and one hour. What was still wanted is built again. Called where no cargo of this loop works in them: by the batch thread, before its build. What a View or a queued gate
     needs it has under links of its own."""
     now, gone = time.time(), 0
+    idle, keep, age = (3, 4, 6) if free_gb() > LOW_GB * 2 // 3 else (1, 3, 1)
     ours = {n.replace("-", "_") for n in names}
     for t in [GATE / "target", GATE / "target-standalone", *(GATE / "target-own").glob("*")]:
         for x in (t / "debug/incremental").glob("*"):
-            if now - x.stat().st_mtime > 3 * 3600:
+            if now - x.stat().st_mtime > idle * 3600:
                 gone += sum(f.stat().st_size for f in x.rglob("*") if f.is_file())
                 shutil.rmtree(x, ignore_errors=True)
         by = {}
@@ -1100,8 +1101,8 @@ def clear_stale(names):
             if m and m[1] in ours:
                 by.setdefault(m[1], {}).setdefault(m[2], []).append(f)
         for v in by.values():
-            for fs in sorted(v.values(), key=lambda fs: -max(f.stat().st_mtime for f in fs))[4:]:
-                if now - max(f.stat().st_mtime for f in fs) > 6 * 3600:
+            for fs in sorted(v.values(), key=lambda fs: -max(f.stat().st_mtime for f in fs))[keep:]:
+                if now - max(f.stat().st_mtime for f in fs) > age * 3600:
                     for f in fs:
                         gone += f.stat().st_size
                         f.unlink()
@@ -1702,7 +1703,7 @@ def batch(c, wide=None, asked=False, alone=False):
         g for g in good if (not (wide or alone or g["crate"].startswith("path:")) if g.get("request") else (f"{g['crate']} {g['features']}" if g["features"] else None) == wide
                             and (not FORGE or g["crate"].startswith("path:") == alone))]
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
-    if free_gb() < LOW_GB and time.time() - S.get("cleared", 0) > 3600:
+    if free_gb() < LOW_GB and time.time() - S.get("cleared", 0) > 1200:
         S["cleared"] = time.time()
         doing("batch", "clearing builds that are gone")
         clear_stale(ws.member)
