@@ -330,7 +330,8 @@ class Memory:
         if res["status"] == "oom":
             S["need"][key] = MEM_SUM * 1024
         elif res["peak"]:                            # a run that was stopped has none
-            S["need"][key] = max(res["peak"], 300)
+            # It comes down slowly: the parts of one executable's gates share a key, and the smallest must not set the largest one's cap.
+            S["need"][key] = max(res["peak"], 300, min(S["need"].get(key, 0), MEM_SUM * 1024 * 3 // 4) * 9 // 10)
         return res
 
 
