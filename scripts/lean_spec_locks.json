@@ -51,7 +51,17 @@
       "hfhss/lean",
       "dreggference/lean",
       "dragons-breath/lean",
-      "veil"
+      "veil",
+      "solana-lift/lean",
+      "rvlift/lean",
+      "rvlift/sail-bridge",
+      "consensus",
+      "aikwua/lean",
+      "activities",
+      "docs",
+      "dsig-v2/lean-real",
+      "dsig-v2/lean-proximity",
+      "hfhss/lean-real"
     ],
     "tokens": [
       "sorry",
@@ -82,46 +92,22 @@
         "reason": "Pairs the opaque `evalStrings` with the unsafe evaluator above; audit tooling only."
       },
       {
-        "file": "dreggference/lean/Dreggference/D12Chain.lean",
-        "token": "admit",
-        "max": 5,
-        "reason": "`admit` is the D12 room admission decision `D12Room.admit` (def at D12Room.lean) and its uses, not the tactic. Renaming the decision removes this entry."
-      },
-      {
-        "file": "dreggference/lean/Dreggference/D12Ledger.lean",
-        "token": "admit",
-        "max": 6,
-        "reason": "`admit` is the D12 room admission decision `D12Room.admit` (def at D12Room.lean) and its uses, not the tactic. Renaming the decision removes this entry."
-      },
-      {
-        "file": "dreggference/lean/Dreggference/D12Room.lean",
-        "token": "admit",
-        "max": 3,
-        "reason": "`admit` is the D12 room admission decision `D12Room.admit` (def at D12Room.lean) and its uses, not the tactic. Renaming the decision removes this entry."
-      },
-      {
-        "file": "dreggference/lean/Dreggference/R1Circulation.lean",
-        "token": "admit",
-        "max": 2,
-        "reason": "`admit` is a local hypothesis name (`have admit : admitSpend ...`), not the tactic."
-      },
-      {
-        "file": "dreggference/lean/Dreggference/Evm/TxCallCircuit.lean",
-        "token": "admit",
-        "max": 2,
-        "reason": "`admit` is a structure field (`admit : AdmitOk pubIo ...`, the envelope's admission fact) and its use `ok.admit`, not the tactic. Renaming the field removes this entry."
-      },
-      {
-        "file": "panzk/lean/PanZk/Bushel/ProofRepository.lean",
-        "token": "admit",
-        "max": 5,
-        "reason": "`admit` is the binder name of the entry-admission predicate (`(admit : Entry \u2192 Prop)`), not the tactic."
-      },
-      {
         "file": "panzk/lean/PanZk/Native/Words.lean",
         "token": "@[extern]",
         "max": 3,
         "reason": "Native accelerators for compiled executables: `ts12`, `readWord`, `writeWord` run C (panzk_ts12, panzk_read_word, panzk_write_word) in compiled code; the kernel and every proof use the Lean bodies (`hashSpec` and the ByteArray reads/writes), so the C must agree with them."
+      },
+      {
+        "file": "solana-lift/lean/SolanaLift/Path/CutRun.lean",
+        "token": "unsafe",
+        "max": 1,
+        "reason": "Meta-level `evalExpr` of the code bytes inside the #cut_path command; runs at elaboration, and the kernel checks the theorem the command adds."
+      },
+      {
+        "file": "solana-lift/lean/SolanaLift/Path/CutRun.lean",
+        "token": "implemented_by",
+        "max": 1,
+        "reason": "Pairs the opaque `readCode` with the unsafe evaluator above; elaboration tooling only."
       }
     ]
   },
@@ -317,6 +303,30 @@
     {
       "package": "veil",
       "module": "ClosedWorld.SovereignAgent"
+    },
+    {
+      "package": "solana-lift/lean",
+      "module": "SolanaLift.+"
+    },
+    {
+      "package": "rvlift/lean",
+      "module": "RvLift"
+    },
+    {
+      "package": "rvlift/sail-bridge",
+      "module": "SailBridge.+"
+    },
+    {
+      "package": "dsig-v2/lean-real",
+      "module": "DsigReal"
+    },
+    {
+      "package": "dsig-v2/lean-proximity",
+      "module": "DsigProximity"
+    },
+    {
+      "package": "hfhss/lean-real",
+      "module": "HfhssReal"
     }
   ],
   "kat_exes": [

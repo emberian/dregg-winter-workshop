@@ -3,10 +3,10 @@ Axiom gate for `scripts/check_lean_spec_lock.py --axioms`.
 
 Run from a Lean package root after it is built:
 
-    lake env lean --run <repo>/scripts/lean_axiom_gate/AxiomGate.lean <RootModule> [<prefix>...]
+    lake env lean --run <repo>/scripts/lean_axiom_gate/AxiomGate.lean <RootModule>[,<RootModule>...] [<prefix>...]
 
-Imports `<RootModule>`, then reads every theorem owned by a module whose name starts with one of
-the prefixes (default: the root module's first component) and looks up its axiom closure. The
+Imports the root modules, then reads every theorem owned by a module whose name starts with one of
+the prefixes (default: the root modules' first components) and looks up its axiom closure. The
 closure comes from `exportedAxiomsExt`, the table `lake` writes into each `.olean`, so this is the
 same set `#print axioms` prints, without re-walking proof terms. Fails if any theorem depends on
 anything outside `propext`, `Classical.choice`, `Quot.sound` (so `sorryAx` and
@@ -30,11 +30,11 @@ def ownedBy (env : Environment) (prefixes : List String) (n : Name) : Bool :=
 
 public def main (args : List String) : IO UInt32 := do
   let root :: rest := args
-    | IO.eprintln "usage: AxiomGate <RootModule> [<module prefix>...]"; return 2
-  let rootName := root.toName
-  let prefixes := if rest.isEmpty then [rootName.getRoot.toString] else rest
+    | IO.eprintln "usage: AxiomGate <RootModule>[,<RootModule>...] [<module prefix>...]"; return 2
+  let roots := (root.splitOn ",").map String.toName
+  let prefixes := if rest.isEmpty then (roots.map (·.getRoot.toString)).eraseDups else rest
   initSearchPath (← findSysroot)
-  let env ← importModules #[{ module := rootName }] {} (trustLevel := 1024)
+  let env ← importModules (roots.toArray.map fun m => { module := m }) {} (trustLevel := 1024)
   let s := exportedAxiomsExt.getState (asyncMode := .mainOnly) env
   let owned := env.constants.toList.filterMap fun (n, info) =>
     if info matches .thmInfo _ && ownedBy env prefixes n then some n else none
@@ -46,7 +46,7 @@ public def main (args : List String) : IO UInt32 := do
   let bad := (results.filterMap fun (n, axs) =>
     let off := axs.filter fun a => !allowed.contains a
     if off.isEmpty then none else some (n, off)).toArray
-  IO.println s!"axiom-gate {root}: {checked} theorems under {prefixes}, {bad.size} with disallowed axioms"
+  IO.println s!"axiom-gate {roots.length} root(s): {checked} theorems under {prefixes}, {bad.size} with disallowed axioms"
   for (n, off) in bad.qsort (fun a b => Name.lt a.1 b.1) do
     IO.println s!"  DISALLOWED {n}: {off.toList}"
   if checked == 0 then

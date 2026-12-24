@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Spec-lock, Lean anti-cheat and protected-constructions gate.
 
-    python3 scripts/check_lean_spec_lock.py --check              # all source gates (+ MetaM artifact gate on built trees)
+    python3 scripts/check_lean_spec_lock.py --check              # the source gates; needs no build
     python3 scripts/check_lean_spec_lock.py --lock <relpath>...  # record/refresh a spec hash
+    python3 scripts/check_lean_spec_lock.py --built <pkg>        # every gate below that names this package (built tree)
     python3 scripts/check_lean_spec_lock.py --axioms [<root>...] # #print-axioms gate (built trees)
     python3 scripts/check_lean_spec_lock.py --artifacts [<pkg>.] # MetaM kernel-type artifact->semantics gate (built trees)
     python3 scripts/check_lean_spec_lock.py --self-test          # negative-probe self-test of MetaM ArtifactGate
@@ -20,7 +21,8 @@ State lives in scripts/lean_spec_locks.json:
 * ``anticheat``: the proof directories scanned, the forbidden tokens, and the baseline exceptions
   as ``{file, token, max, reason}``. A file may hold at most ``max`` occurrences of ``token``; any
   other occurrence anywhere fails. Comments and string literals are stripped first, so prose that
-  says "no sorry" is not a hit. Exceptions are added by hand with a reason, never by this script;
+  says "no sorry" is not a hit. ``admit`` is counted where a tactic stands, since it is also a good name
+  for a rule or a hypothesis. Exceptions are added by hand with a reason, never by this script;
   ``--tighten`` only lowers ``max`` (or drops an entry) when occurrences went away.
   ``@[extern]`` is counted (against ``max``) only on a declaration with a Lean body, where the proofs
   see the body and compiled code runs the C, and for ``attribute [extern ...]``.
@@ -39,7 +41,8 @@ State lives in scripts/lean_spec_locks.json:
   crate root, so a file that is present but no longer compiled also fails. An entry may carry
   ``module_declaration: "pending"`` only while a restored module awaits its crate-root wiring lane;
   that explicit marker degrades the check to file existence/non-emptiness for that one file.
-* ``axiom_roots``: Lean packages and root modules for ``--axioms``. That mode needs built
+* ``axiom_roots``: Lean packages and root modules for ``--axioms`` (``X.+`` is every module under ``X``,
+  for a library without a module that imports the rest). That mode needs built
   ``.olean`` files, so it is separate from ``--check``; it runs
   ``scripts/lean_axiom_gate/AxiomGate.lean`` and fails if any theorem under the root depends on an
   axiom outside ``propext``, ``Classical.choice``, ``Quot.sound``.
@@ -51,6 +54,12 @@ State lives in scripts/lean_spec_locks.json:
 * ``kat_exes``: Lean executables that run the known-answer and falsifier checks compiled (they are
   not theorems; as ``#guard`` they cost the build minutes of interpreter time). ``--kats`` runs
   ``lake exe <exe>`` in each package and fails on a nonzero exit.
+* ``artifact_theorems``: theorems whose type must speak of the emitted artifact and of its specification;
+  ``--artifacts`` reads the type in the built package (``scripts/lean_artifact_gate/ArtifactGate.lean``).
+
+``--built <pkg>`` runs the last four for one package. ``scripts/hbox_verdict.sh`` runs it at the end of each
+Lean project's step, so the follower on hbox and a whole-tree verdict both do. A gate that finds nothing to
+read fails there. ``--check`` only looks whether the lists name packages and modules that exist, and says so.
 """
 
 from __future__ import annotations
@@ -262,6 +271,16 @@ def extern_site(raw: str, text: str, at: int) -> dict:
     }
 
 
+# `admit` as a tactic: first on its line or after what a tactic follows, and nothing applied to it.
+ADMIT_BEFORE_RX = re.compile(r"(?:^|[;·(]|<;>|=>|(?<![\w.'])by)[ \t]*$", re.M)
+ADMIT_AFTER_RX = re.compile(r"[ \t]*(?:$|[;)\]}]|<;>)", re.M)
+
+
+def is_admit_tactic(text: str, start: int, end: int) -> bool:
+    line = text.rfind("\n", 0, start) + 1
+    return bool(ADMIT_BEFORE_RX.search(text[line:start]) and ADMIT_AFTER_RX.match(text, end))
+
+
 def scan(state: dict) -> tuple[Counter, list[dict]]:
     """Token hits per (file, token), and every `@[extern]` site. An `@[extern "s"]` on a bodiless
     `opaque` is an interface operation, checked against `extern_interfaces` and never counted; one on
@@ -287,6 +306,8 @@ def scan(state: dict) -> tuple[Counter, list[dict]]:
                 text = strip_lean(raw)
                 for m in rx.finditer(text):
                     tok = m.group("w") if m.groupdict().get("w") else f"@[{m.group('a')}]"
+                    if tok == "admit" and not is_admit_tactic(text, m.start(), m.end()):
+                        continue
                     if tok == "@[extern]":
                         site = extern_site(raw, text, m.start())
                         site["file"] = rel(p)
@@ -534,8 +555,8 @@ def trust_table(state: dict, sites: list[dict]) -> str:
         f"{len(ifaces)} Lean modules that `lean-c-link` compiles to C, each a bodiless "
         "`@[extern \"<symbol>\", never_extract] opaque` that a `#[no_mangle]` Rust function supplies. The gate "
         "accepts an `@[extern]` in the Lean projects only on such an operation and only when it is listed here "
-        "by name and symbol (no counts), and refuses `@[extern]` on a declaration with a Lean body, and "
-        "`implemented_by`, as before. Adding an operation is a reviewed edit of the module's list, with the "
+        "by name and symbol (no counts). It refuses `@[extern]` on a declaration with a Lean body, and "
+        "`implemented_by`, outside the exceptions that `anticheat` names one by one with a reason. Adding an operation is a reviewed edit of the module's list, with the "
         "Rust function and the model operation it must equal, in the commit that adds it.",
         "",
         "Every theorem named `*_model`, `receive_sound` or `*_mle` about these modules (and every other theorem "
@@ -657,7 +678,15 @@ def run_axioms(state: dict, only: list[str]) -> list[str]:
             return [f"axioms: no axiom_roots entry matches {only}"]
     for r in roots:
         pkg = REPO / r["package"]
-        cmd = [lake_bin, "env", "lean", *LEAN_MEM_CAP, "--run", str(AXIOM_GATE), r["module"], *r.get("prefixes", [])]
+        mods = [r["module"]]
+        if r["module"].endswith(".+"):
+            top = r["module"][:-2]
+            files = sorted((pkg / Path(*top.split("."))).rglob("*.lean"))
+            mods = [".".join(f.relative_to(pkg).with_suffix("").parts) for f in files]
+            if not mods:
+                errors.append(f"axioms: {r['package']} has no module under {top}")
+                continue
+        cmd = [lake_bin, "env", "lean", *LEAN_MEM_CAP, "--run", str(AXIOM_GATE), ",".join(mods), *r.get("prefixes", [])]
         proc = subprocess.run(cmd, cwd=pkg, capture_output=True, text=True)
         out = (proc.stdout + proc.stderr).strip()
         print(out)
@@ -722,11 +751,9 @@ def run_artifact_self_test() -> list[str]:
     return []
 
 
-def check_artifact_theorems(
-    state: dict,
-    only: list[str] | None = None,
-    require_built: bool = False,
-) -> tuple[list[str], int]:
+def check_artifact_theorems(state: dict, only: list[str] | None = None, read: bool = False) -> tuple[list[str], int]:
+    """The list's errors, and with ``read`` those of the theorems' types in the built packages with
+    how many types were read; an entry whose package is not built is then an error."""
     entries = state.get("artifact_theorems", [])
     if only:
         entries = [
@@ -764,7 +791,7 @@ def check_artifact_theorems(
             continue
         by_pkg.setdefault(pkg, []).append(entry)
 
-    if errors:
+    if errors or not read:
         return errors, 0
 
     lake_bin = find_lake()
@@ -772,33 +799,16 @@ def check_artifact_theorems(
     for pkg, pkg_entries in sorted(by_pkg.items()):
         pkg_dir = REPO / pkg
         olean_root = pkg_dir / ".lake" / "build" / "lib" / "lean"
-        built_entries: list[dict] = []
-        missing_oleans: list[str] = []
-        for e in pkg_entries:
-            olean_p = olean_root / Path(*e["module"].split(".")).with_suffix(".olean")
-            if olean_p.is_file():
-                built_entries.append(e)
-            else:
-                missing_oleans.append(rel(olean_p))
-        if missing_oleans:
-            if require_built:
-                uniq_missing = list(dict.fromkeys(missing_oleans))
-                errors.append(
-                    f"artifact-gate: {pkg} missing compiled .olean(s): {', '.join(uniq_missing)} "
-                    "(build Lean package first)"
-                )
-                continue
-            print(
-                f"artifact-gate: {pkg}: {len(pkg_entries) - len(built_entries)} manifest entries schema-valid "
-                f"(skipping .olean MetaM check on unbuilt module(s) on this host; run --artifacts on built tree)"
-            )
-        if not built_entries:
+        missing = [m for m in dict.fromkeys(e["module"] for e in pkg_entries)
+                   if not (olean_root / Path(*m.split(".")).with_suffix(".olean")).is_file()]
+        if missing:
+            errors.append(f"artifact-gate: {pkg}: not built: {', '.join(missing)} (build the package first)")
             continue
         if lake_bin is None:
             errors.append(f"artifact-gate: `lake` binary not found to inspect {pkg}/.lake/build")
             continue
-        mods = list(dict.fromkeys(e["module"] for e in built_entries))
-        triples = [f"{e['theorem']}:{e['artifact_const']}:{e['target_const']}" for e in built_entries]
+        mods = list(dict.fromkeys(e["module"] for e in pkg_entries))
+        triples = [f"{e['theorem']}:{e['artifact_const']}:{e['target_const']}" for e in pkg_entries]
         cmd = [lake_bin, "env", "lean", *LEAN_MEM_CAP, "--run", str(ARTIFACT_GATE), ",".join(mods), *triples]
         proc = subprocess.run(cmd, cwd=pkg_dir, capture_output=True, text=True)
         out = (proc.stdout + proc.stderr).strip()
@@ -807,7 +817,7 @@ def check_artifact_theorems(
         if proc.returncode != 0:
             errors.append(f"artifact-gate: {pkg} MetaM verification failed (rc={proc.returncode})")
         else:
-            checked += len(built_entries)
+            checked += len(pkg_entries)
     return errors, checked
 
 
@@ -816,7 +826,8 @@ def check_artifact_theorems(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--check", action="store_true", help="spec locks + anti-cheat scan + protected constructions + artifact gate")
+    ap.add_argument("--check", action="store_true", help="spec locks + anti-cheat scan + protected constructions + trust table")
+    ap.add_argument("--built", metavar="PKG", help="the axiom, artifact, statement and known-answer gates of one built package")
     ap.add_argument("--lock", nargs="+", metavar="RELPATH", help="record the SHA-256 of these Lean spec files")
     ap.add_argument("--axioms", nargs="*", metavar="ROOT", help="run the axiom gate on built trees (all axiom_roots if none named)")
     ap.add_argument("--artifacts", nargs="*", metavar="TARGET", help="run the MetaM artifact->semantics gate on built trees")
@@ -843,6 +854,7 @@ def main() -> int:
         return 0
     if (
         not args.check
+        and args.built is None
         and args.axioms is None
         and args.artifacts is None
         and not args.self_test
@@ -862,8 +874,7 @@ def main() -> int:
         errors += check_extern_interfaces(state, sites)
         errors += check_trust_table(state, sites)
         errors += check_constructions(state)
-        art_errors, art_checked = check_artifact_theorems(state, require_built=False)
-        errors += art_errors
+        errors += check_artifact_theorems(state)[0]
         for s in slack:
             print(s)
         print(
@@ -872,12 +883,26 @@ def main() -> int:
             f"extern interfaces: {len(state.get('extern_interfaces', {}))} modules / "
             f"{sum(len(m['ops']) for m in state.get('extern_interfaces', {}).values())} operations, "
             f"constructions: {len(state['protected_constructions'])} entries, "
-            f"artifact-theorems: {len(state.get('artifact_theorems', []))} manifest ({art_checked} .olean-verified)"
+            f"artifact-theorems: {len(state.get('artifact_theorems', []))} named, none read here (--built reads them)"
         )
+    if args.built:
+        pkg = args.built.rstrip("/")
+        named = lambda key: any(e["package"] == pkg for e in state.get(key, []))  # noqa: E731
+        if named("axiom_roots"):
+            errors += run_axioms(state, [pkg])
+        if named("artifact_theorems"):
+            errors += run_artifact_self_test()
+            art_errors, art_read = check_artifact_theorems(state, only=[pkg], read=True)
+            errors += art_errors
+            print(f"artifact-theorems: {art_read} read in {pkg}")
+        if named("kat_exes"):
+            errors += run_kats(state, [pkg])
+        if named("statement_roots"):
+            errors += run_statements(state, [pkg], False)
     if args.axioms is not None:
         errors += run_axioms(state, args.axioms)
     if args.artifacts is not None:
-        art_errors, _ = check_artifact_theorems(state, only=args.artifacts, require_built=True)
+        art_errors, _ = check_artifact_theorems(state, only=args.artifacts, read=True)
         errors += art_errors
     if args.kats is not None:
         errors += run_kats(state, args.kats)
