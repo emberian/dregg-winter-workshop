@@ -40,9 +40,30 @@ set_option autoImplicit false
 minimal big-endian bytes. -/
 def cell (v : Nat) : Option Raw := if v = 0 then none else some (rlpBytes (beBytes v))
 
-/-- `ST` is the storage trie of the storage `st`: every slot's word is held at the slot's key. -/
+/-- `ST` is the storage trie of the storage `st`: every slot with a nonzero word holds it at the
+slot's key, and nothing is held at a key no such slot hashes to. (A slot with a zero word may share
+its key with one that has a word: Keccak-256 is not injective on 32 bytes. What the trie holds at
+its key is then the other slot's word; `storageOf_get` reads it without a collision.) -/
 def StorageOf (ST : Node) (st : U256 → U256) : Prop :=
-  ∀ slot : U256, ST.get (slotKey slot.toNat) = some (cell (st slot).toNat)
+  (∀ slot : U256, st slot ≠ 0 → ST.get (slotKey slot.toNat) = some (cell (st slot).toNat)) ∧
+    ∀ k, k.length = 64 → (∀ slot : U256, st slot ≠ 0 → slotKey slot.toNat ≠ k) → ST.get k = some none
+
+theorem slotKey_len (x : U256) : (slotKey x.toNat).length = 64 := by
+  rw [TrieKey.slotKey_eq, TrieKey.keyNibs_length, kec_length]
+
+theorem slot_inj {x y : U256} (h : slotKey x.toNat = slotKey y.toNat) (hc : ¬ Collision) : x = y := by
+  rw [TrieKey.slotKey_eq, TrieKey.slotKey_eq] at h
+  have hk := TrieKey.keyNibs_inj h
+  by_cases hb : x.toBytes = y.toBytes
+  · rw [← U256.toU256_toBytes x, ← U256.toU256_toBytes y, hb]
+  · exact absurd ⟨_, _, hb, hk⟩ hc
+
+/-- What a storage trie holds at a slot's key, without a collision. -/
+theorem storageOf_get {ST : Node} {st : U256 → U256} (hST : StorageOf ST st) (hc : ¬ Collision) (slot : U256) :
+    ST.get (slotKey slot.toNat) = some (cell (st slot).toNat) := by
+  by_cases h0 : st slot = 0
+  · rw [hST.2 _ (slotKey_len slot) fun y hy e => hy (by rw [slot_inj e hc]; exact h0), h0]; rfl
+  · exact hST.1 slot h0
 
 theorem readAfter_one (k : List Nat) (v : Nat) (g : List Nat → Option (Option Raw)) (k' : List Nat) :
     readAfter [(k, v)] g k' =
@@ -114,10 +135,10 @@ theorem beBytes_inj {a b : Nat} (h : rlpBytes (beBytes a) = rlpBytes (beBytes b)
   rw [← big_beBytes a, ← big_beBytes b, this]
 
 /-- A storage trie holding a nonzero word `x` at a slot's key reads `x` there. -/
-theorem read_of_get {ST : Node} {st : U256 → U256} (hST : StorageOf ST st) (slot : U256) {x : Nat}
-    (hx : x < 2 ^ 256) (hg : ST.get (slotKey slot.toNat) = some (some (rlpBytes (beBytes x)))) :
+theorem read_of_get {ST : Node} {st : U256 → U256} (hST : StorageOf ST st) (hc : ¬ Collision) (slot : U256)
+    {x : Nat} (hx : x < 2 ^ 256) (hg : ST.get (slotKey slot.toNat) = some (some (rlpBytes (beBytes x)))) :
     (st slot).toNat = x := by
-  have h := hST slot
+  have h := storageOf_get hST hc slot
   rw [hg] at h
   unfold cell at h
   split at h
@@ -627,11 +648,11 @@ theorem tx_root (UA UB : UpdateK) (AU : AcctUpdate)
   -- the run
   have hreadA : (storeOf ctx s (Nat.toU256 (pubNat ((exWords pub.words rest.words).map (·.val w)) 4))).toNat =
       pubNat ((exWords pub.words rest.words).map (·.val w)) 6 := by
-    refine read_of_get hstore _ (pubNat_lt _ _) ?_
+    refine read_of_get hstore hcol _ (pubNat_lt _ _) ?_
     rw [U256.toNat_toU256_of_lt (pubNat_lt _ _)]; exact hSTa
   have hreadB : (storeOf ctx s (Nat.toU256 (pubNat ((exWords pub.words rest.words).map (·.val w)) 5))).toNat =
       pubNat ((exWords pub.words rest.words).map (·.val w)) 7 := by
-    refine read_of_get hstore _ (pubNat_lt _ _) ?_
+    refine read_of_get hstore hcol _ (pubNat_lt _ _) ?_
     rw [U256.toNat_toU256_of_lt (pubNat_lt _ _)]; exact hSTb
   have hEl : (exWords pub.words rest.words).length = transferSpec.size := by
     rw [transferSpec_size]; exact hexl

@@ -188,9 +188,9 @@ theorem cell_inj {x y : Nat} (h : cell x = cell y) (hx : x < 2 ^ 256) (hy : y < 
   · exact beBytes_inj (Option.some.inj h) hx hy
 
 /-- A storage trie holding `cell x` at a slot's key reads `x` there, zero included. -/
-theorem read_of_cell {ST : Node} {st : U256 → U256} (hST : StorageOf ST st) (slot : U256) {x : Nat}
-    (hx : x < 2 ^ 256) (hg : ST.get (slotKey slot.toNat) = some (cell x)) : (st slot).toNat = x := by
-  have h := hST slot
+theorem read_of_cell {ST : Node} {st : U256 → U256} (hST : StorageOf ST st) (hc : ¬ Collision) (slot : U256)
+    {x : Nat} (hx : x < 2 ^ 256) (hg : ST.get (slotKey slot.toNat) = some (cell x)) : (st slot).toNat = x := by
+  have h := storageOf_get hST hc slot
   rw [hg] at h
   exact cell_inj (Option.some.inj h).symm (U256.toNat_lt _) hx
 
@@ -454,9 +454,9 @@ theorem chain_from (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs AU.k
       rcases eq_of_root hST hSTv hX hXv hSTr with hc' | rfl
       · exact absurd hc' hcol
       have hra : (storeOf ctx s (Nat.toU256 (slotAt slots t.a))).toNat = cur t.a :=
-        read_of_cell hstore _ (hcur _ ha) (by rw [U256.toNat_toU256_of_lt hka]; exact hXk _ ha)
+        read_of_cell hstore hcol _ (hcur _ ha) (by rw [U256.toNat_toU256_of_lt hka]; exact hXk _ ha)
       have hrb : (storeOf ctx s (Nat.toU256 (slotAt slots t.b))).toNat = cur t.b :=
-        read_of_cell hstore _ (hcur _ hb) (by rw [U256.toNat_toU256_of_lt hkb]; exact hXk _ hb)
+        read_of_cell hstore hcol _ (hcur _ hb) (by rw [U256.toNat_toU256_of_lt hkb]; exact hXk _ hb)
       obtain ⟨e', hrun, hst, hgas, hrefund⟩ := hruns ctx hcode args hargs hcd hpr hnet hsen hstat s hs hm
         hv hc hw ht hG hra hrb (horig _) (horig _) (hcold _) (hcold _)
       refine ⟨e', _, _, _, _, hrun, hst, hgas, hrefund, fun ST' hST' hST'g T' hT'c hT'g => ?_⟩
@@ -538,8 +538,8 @@ theorem chain_of_block (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs 
   have hcell : ∀ s ∈ slots, ST0.get (slotKey s.slot) = some (cell s.first) := by
     intro s hs
     have hk := U256.toNat_toU256_of_lt (hslot s hs).1
-    have hrd := read_of_get hst0 (Nat.toU256 s.slot) (hslot s hs).2.1 (by rw [hk]; exact hfirst s hs)
-    have := hst0 (Nat.toU256 s.slot)
+    have hrd := read_of_get hst0 hcol (Nat.toU256 s.slot) (hslot s hs).2.1 (by rw [hk]; exact hfirst s hs)
+    have := storageOf_get hst0 hcol (Nat.toU256 s.slot)
     rwa [hk, hrd] at this
   have := chain_from AU hAk hAn hcol slots (fun s hs => (hslot s hs).1) hdist ST0 T0 S' r' hWend hAend
     steps (fun j => (slots.getD j default).first) ST0 T0 hST0 hST0v hT0 hT0v

@@ -1031,4 +1031,69 @@ theorem batchKey_sound (bs : ByteArray) {c : Dsig.Compiler.SlabCall.Circuit} (h 
 #assert_std_axioms batchKey_sound
 
 
+/-! ## The batch between the tries Ethereum builds -/
+
+theorem code_ne : code.size ≠ 0 := by decide +kernel
+
+/-- A transfer moves only the token's storage: a state in which no present account is empty keeps
+that, when the token holds WETH9's code. -/
+theorem noEmpty_run1 {tok : Address} {st : State} (h : StateInv.NoEmpty st) (hc : (st.get tok).code = code)
+    (t : Xfer) : StateInv.NoEmpty (run1 tok st t) ∧ ((run1 tok st t).get tok).code = code := by
+  unfold run1
+  refine ⟨fun a acc ha => ?_, by rw [State.get_set_self]; exact hc⟩
+  rw [State.getElem?_set] at ha
+  split at ha
+  · split at ha
+    · cases ha
+    · cases ha
+      intro he
+      exact code_ne (by rw [← hc]; exact he.1)
+  · exact h a acc ha
+
+theorem noEmpty_runs (tok : Address) : ∀ (ts : List Xfer) (st : State), StateInv.NoEmpty st →
+    (st.get tok).code = code → StateInv.NoEmpty (runs tok ts st)
+  | [], _, h, _ => h
+  | t :: ts, st, h, hc => noEmpty_runs tok ts _ (noEmpty_run1 h hc t).1 (noEmpty_run1 h hc t).2
+
+/-- **What a receiver that accepts a batch's seventeen public words holds.** Whatever bytes `bs` a
+receiver is sent, a witness of the circuit it computes from them (`batchKey bs = .ok c`) with public
+words `pubIo` gives posted words `f` with the public digest and count, and the openings the witness
+spells, such that for every Ethereum state `st` in which no present account is empty (EIP-161) and
+whose trie, the one Ethereum builds (`stateTrie`), has the public root before: the account at the
+public address holds WETH9's deployed bytes, the posted transfers run those bytes to success, in
+order, each on the storage the ones before left (`Weth9.Batch`), and the trie Ethereum builds of the
+state with the token's storage so moved, everything else as it was (`runs`), has the public root
+after; or two of the byte strings the statement hashes (both states' addresses, slots and codes,
+`stateBytes`; the openings' and the state trie's nodes and the touched keys, `batchSeen`) have one
+Keccak-256 digest.
+
+What this leaves to the caller: who signed the transfers, their nonces and fees (the batch is the
+token's frames, not whole transactions). -/
+theorem batch_state (bs : ByteArray) {c : Dsig.Compiler.SlabCall.Circuit} (h : batchKey bs = .ok c)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w) :
+    ∃ (f : Nat → BitVec 64) (m n : Nat) (Lg : List AcctLog) (Pb Pa : Node),
+      Posted f m n ∧ digestOf (chunksOf m n) f = pubBytes pubIo 3 ∧ pubIo.getD 16 0 = BitVec.ofNat 64 n ∧
+      Opened (pubBytes pubIo 0) Pb Lg ∧ Closed Pb Pa Lg ∧ rootOf Pa = pubBytes pubIo 1 ∧
+      ∀ st : State, StateInv.NoEmpty st → rootOf (stateTrie st) = pubBytes pubIo 0 →
+        Clash (stateBytes st ++ stateBytes (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st) ++
+          batchSeen Lg Pb (stateTrie st) st (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st)) ∨
+        ((st.get (Sym.pubNat pubIo 2).toAddress).code = code ∧
+          Batch (tokenStore st (Sym.pubNat pubIo 2).toAddress) (xfers f m n)
+            (tokenStore (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st) (Sym.pubNat pubIo 2).toAddress) ∧
+          rootOf (stateTrie (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st)) = pubBytes pubIo 1) := by
+  obtain ⟨f, m, n, Lg, Pb, Pa, hp, hd, hn, ho, hcl, hr1, hall⟩ := batchKey_sound bs h hsat
+  refine ⟨f, m, n, Lg, Pb, Pa, hp, hd, hn, ho, hcl, hr1, fun st hne hr0 => ?_⟩
+  by_cases nb : Clash (stateBytes st ++ stateBytes (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st) ++
+      batchSeen Lg Pb (stateTrie st) st (runs (Sym.pubNat pubIo 2).toAddress (xfers f m n) st))
+  · exact .inl nb
+  right
+  have hH := holds_of st hne fun c => nb (c.mono fun x hx => List.mem_append_left _ (List.mem_append_left _ hx))
+  rcases hall (stateTrie st) st hH hr0 with c | ⟨hcode, hB, _, hU⟩
+  · exact absurd (c.mono fun x hx => List.mem_append_right _ hx) nb
+  have hne' := noEmpty_runs _ (xfers f m n) st hne hcode
+  exact ⟨hcode, hB, hU _ (holds_of _ hne' fun c =>
+    nb (c.mono fun x hx => List.mem_append_left _ (List.mem_append_right _ hx)))⟩
+
+#assert_std_axioms batch_state
+
 end Dreggference.Evm.Weth9BlockCircuit
