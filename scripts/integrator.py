@@ -1330,6 +1330,15 @@ def never(g, c, bid):
             "seq": 0, "secs": 0, "peak": 0, "note": "", "log": ""}
 
 
+def older(g, commit, behind, outputs, swaps):
+    """What a result of this gate at `commit` is not about: what was taken from an older commit among the things it reads.
+    A green with such a remark is a green of that mixture and not of the commit, and is counted apart from the greens."""
+    said = [f"{n}'s code of {at[:9]}" for n, at in sorted({(n, at) for (p, at), n in swaps.items() if under(p, g["closure"])})]
+    if behind and any(under(o, g["closure"]) for o in outputs):
+        said.append(f"artifacts of {behind[:9]}")
+    return ", ".join(said)
+
+
 def record(g, res, commit, batch, exesha, seq, begun=None):
     with LOCK:
         old = S["gates"].get(g["id"], {})
@@ -1340,11 +1349,11 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
         S["gates"][g["id"]] = {"line": g["line"], "lane": g["lane"], "commit": commit, "batch": batch, "exe": exesha, "seq": seq,
                                "slow": old.get("slow", False), "queued": False,
                                "since": old.get("since", commit) if keep else commit,
-                               "sincebatch": old.get("sincebatch", batch) if keep else batch, "ranat": time.time(), "begun": begun or 0, **res}
+                               "sincebatch": old.get("sincebatch", batch) if keep else batch, "ranat": time.time(), "begun": begun or 0, "older": g.get("older", ""), **res}
         if g.get("request"):
             (LOOP / "replies").mkdir(exist_ok=True)
             (LOOP / "replies" / Path(g["request"]).name).write_text(json.dumps(
-                {"lane": g["lane"], "ask": g["line"], "commit": commit, **res}))
+                {"lane": g["lane"], "ask": g["line"], "commit": commit, "older": g.get("older", ""), **res}))
             Path(g["request"]).unlink(missing_ok=True)
             S["gates"].pop(g["id"], None)
 
@@ -1537,6 +1546,7 @@ def batch(c, wide=None, asked=False, alone=False):
     run, seq, shas = [], S["artseq"], {}
     waits = set((S["emitted"] or {}).get("pending") or [])
     late = [o for j in art_jobs(src) if j["name"] in waits for o in j["outputs"].split()] if waits else []
+    outputs = [o for j in art_jobs(src) for o in j["outputs"].split()] if behind else []
     for g in good:
         ks = [(g["pid"], g["features"]) + tuple(x) for x in g["targets"]]
         miss = [k for k in ks if k not in exe]
@@ -1547,6 +1557,7 @@ def batch(c, wide=None, asked=False, alone=False):
             continue
         g["exes"] = [exe[k] for k in ks]
         g["late"] = any(under(o, g["closure"]) for o in late)
+        g["older"] = older(g, c, behind, outputs, swaps)
         used = g["exes"] + [x for x in on_tank(g["env"]) if Path(x).is_file()]
         for x in used:
             if x not in shas:
@@ -1566,7 +1577,7 @@ def batch(c, wide=None, asked=False, alone=False):
             run.append(g)
         elif not old.get("queued"):
             with LOCK:
-                old["commit"], old["seq"] = c, seq
+                old["commit"], old["seq"], old["older"] = c, seq, g["older"]
     slow = [g for g in run if (not FORGE or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
     asks = [g for g in run if g.get("request")]
     light = [g for g in run if g not in slow and g not in asks]
@@ -1637,9 +1648,8 @@ def batch(c, wide=None, asked=False, alone=False):
                 if res["status"] in ("oom", "timeout") and not g.get("request"):
                     S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind, view)
                 else:
-                    old = sorted({(n, at) for (p, at), n in swaps.items() if under(p, g["closure"])})
-                    if old:
-                        res["note"] = "WITH OLDER CODE, " + ", ".join(f"{n}'s of {at[:9]}" for n, at in old) + f", because it does not compile at {c[:9]}. " + res["note"]
+                    if g["older"]:
+                        res["note"] = f"WITH {g['older']}, and the rest of {c[:9]}. " + res["note"]
                     if behind and res["status"] != "green":
                         res["behind"] = behind
                         lagging(g, res, behind)
@@ -1711,7 +1721,7 @@ def queue(g, c, bid, seq, behind=None, view=None):
     (HEAVY_BINS / own / "sbf").mkdir()
     for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
         os.link(x, HEAVY_BINS / own / "sbf" / x.name)
-    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False)}
+    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False), "older": g.get("older", "")}
 
 
 def asked_gb(crate, target, filters, rows):
@@ -1851,11 +1861,45 @@ def owner(who):
     return who
 
 
+def repo_git(*a):
+    """Git in the loop's mirror, or on the Mac in the checkout this file lies in."""
+    at = GIT if GIT.is_dir() else Path(__file__).resolve().parent.parent
+    r = subprocess.run(["git", "-C", str(at), *a], capture_output=True, text=True, timeout=120)
+    return r.stdout if r.returncode in (0, 1) else ""
+
+
+COVER = {}
+
+
+def cover(rev):
+    """What the gate list of a commit leaves out: [(package, its #[test] lines)] of the crates that no gate names, and the rows
+    `#cannot-run`, of tests that are in no gate because no machine of ours can run them, with the reason."""
+    if rev not in COVER:
+        rows = repo_git("show", f"{rev}:{GATES}").splitlines()
+        if not rows:
+            return [], []
+        named = {l.split("\t")[1] for l in rows if l.count("\t") > 1}
+        name = {}
+        for l in repo_git("grep", "-E", "^name *= *\"", rev, "--", "*Cargo.toml").splitlines():      # the first of a manifest is its package's
+            p, _, x = l.split(":", 1)[1].partition(":")
+            name.setdefault(str(Path(p).parent), x.split('"')[1])
+        n = {}
+        for l in repo_git("grep", "-c", "-E", r"^[[:space:]]*#\[(tokio::)?test[](]", rev, "--", "*.rs").splitlines():
+            p, k = l.split(":", 1)[1].rsplit(":", 1)
+            d = next((str(d) for d in Path(p).parents if str(d) in name), None)
+            if d and name[d] not in named and f"path:{d}" not in named:
+                n[name[d]] = n.get(name[d], 0) + int(k)
+        COVER.clear()
+        COVER[rev] = sorted(n.items(), key=lambda x: -x[1]), [l.split("\t")[1:] for l in rows if l.startswith("#cannot-run\t")]
+    return COVER[rev]
+
+
 def render(states):
     """The verdict of one machine's state or of both: {machine: (state, what its threads do, load, free GB)}."""
     o, g, lean, emit_, sbf_, locks = [], {}, {}, {}, {}, {}
     heads = [st["head"] for st, *_ in states.values() if st.get("head")]
     o.append(f"Written {time.strftime('%m-%d %H:%M:%S %Z')}. origin/main is {(heads or ['?'])[-1][:9]}.")
+    tip = (heads or [""])[-1]
     for h, (st, now, load, free) in states.items():
         g |= {k: x | {"host": h} for k, x in st["gates"].items()}
         lean |= {k: x | {"host": h} for k, x in st["lean"].items() if x.get("at", 0) >= lean.get(k, {}).get("at", 0)}      # both machines have some
@@ -1866,12 +1910,19 @@ def render(states):
         if b:
             o.append(f"{h}, load {load:.0f}, {free} GB free. Last batch {b['id']}: {b['commit'][:9]}, artifacts of {str(b['arts'])[:9]}, {b['secs']}s ("
                      + ", ".join(f"{k} {v}s" for k, v in b["stages"].items()) + f"), {b['ran']} gates in {b.get('runs', b['ran'])} runs, {b.get('dropped', 0)} of them left to the next, {b['slow']} queued for the slow loop.")
+            n = repo_git("rev-list", "--count", f"{b['commit']}..{tip}").strip()
+            o.append(f"  that batch ended {round((time.time() - b['at']) / 60)} min ago; main has gone {n or '?'} commits further.")
             o += [f"  substituted: {p} from {at[:9]}, because {n} did not compile" for p, at, n in b["swaps"]]
         o.append(f"  {h} now: " + "; ".join(f"{k} (since {v[0]}): {v[1]}" for k, v in sorted(now.items())))
     cnt = {}
     for x in g.values():
-        cnt[x["status"]] = cnt.get(x["status"], 0) + 1
+        k = "green in part on older code or artifacts" if x["status"] == "green" and x.get("older") else x["status"]
+        cnt[k] = cnt.get(k, 0) + 1
     o.append(f"Gates: {len(g)}; " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) + f"; {sum(1 for x in g.values() if x.get('queued'))} waiting in the slow loops.")
+    bare, cannot = cover(tip) if tip else ([], [])
+    if bare:
+        o.append(f"Crates with tests and no gate: {len(bare)}, with {sum(n for _, n in bare)} tests: " + ", ".join(f"{c} {n}" for c, n in bare))
+    o += [f"Cannot run anywhere of ours, so unproved: {' '.join(x[1:-1])} ({x[0]}): {x[-1]}" for x in cannot]
     for m, at in sorted(locks.items()):
         o.append(f"Cargo.lock behind its manifests, resolved in the loop's tree only ({at}): {m}")
     red = [x for x in g.values() if x["status"] not in ("green", "never-run", "no-artifact-yet")]
@@ -1901,9 +1952,9 @@ def render(states):
         o.append(f"  {len(c['tests'])} tests, {len(c['gates'])} gates, {x['status']} since {x['sincebatch']} ({str(x['since'])[:9]}), last run at {str(x['commit'])[:9]}{' on artifacts of ' + x['behind'][:9] if x.get('behind') else ''}: {w[2][:200]} [{w[1]}]")
         who = sorted({owner(f) for key, f in fixers.items() if key in k or key in w[2] or any(key in t for t in c["tests"])})
         o.append(f"      fixer: {', '.join(who) or 'none yet'}; {w[0] or x['status']}; " + ", ".join(sorted(c["gates"])[:3]) + f"; {x['host']}:{x['log']}")
-    det = ["status\tcommit\tsecs\tpeak MiB\tslow\thost\tgate"]
+    det = ["status\tcommit\tran on older\tsecs\tpeak MiB\tslow\thost\tgate"]
     for x in sorted(g.values(), key=lambda x: -x["secs"]):
-        det.append(f"{x['status']}\t{str(x['commit'])[:9]}\t{x['secs']}\t{x['peak']}\t{'slow' if x.get('slow') else ''}\t{x['host']}\t" + " ".join(x["line"].split("\t")))
+        det.append(f"{x['status']}\t{str(x['commit'])[:9]}\t{x.get('older') or '-'}\t{x['secs']}\t{x['peak']}\t{'slow' if x.get('slow') else ''}\t{x['host']}\t" + " ".join(x["line"].split("\t")))
     return "\n".join(o) + "\n", "\n".join(det) + "\n"
 
 
@@ -2009,6 +2060,7 @@ def run():
 HOME = Path(os.path.expanduser("~"))
 ST = HOME / ".dww-xbus/integrator"
 ME = "opus-integration-cycle-2"
+STILL_S = 3600                                       # without a finished batch while main moves: said on the bus, once in as long
 NAMES = ("integrator", ME, "opus-integration-cycle", "opus-batch-integrator")      # what lanes write to
 
 
@@ -2111,7 +2163,7 @@ def replies(h):
                    capture_output=True, timeout=40, check=True)
     for n in ssh(h, f"ls {lp}/replies", timeout=30).stdout.split():
         r = json.loads(ssh(h, f"cat {lp}/replies/{n}", timeout=30).stdout)
-        bus("send", ME, r["lane"], f"integrator: '{r['ask']}' on {r['commit'][:9]}: {r['status']} in {r['secs']}s. {r['note'][:300]} log {h}:{r['log']}")
+        bus("send", ME, r["lane"], f"integrator: '{r['ask']}' on {r['commit'][:9]}: {r['status']}{' (in part on ' + r['older'] + ')' if r.get('older') else ''} in {r['secs']}s. {r['note'][:300]} log {h}:{r['log']}")
         ssh(h, f"rm -f {lp}/replies/{n}", timeout=30)
 
 
@@ -2122,7 +2174,7 @@ def mac():
     threading.Thread(target=relay_loop, daemon=True).start()
     busf, off = HOME / ".dww-xbus/xbus.jsonl", ST / "bus-offset"
     pos = int(off.read_text()) if off.exists() and int(off.read_text()) <= busf.stat().st_size else busf.stat().st_size
-    posted, inbox, away, owed = None, ROOTS["dregg-forge"] / "loop/requests", {}, []
+    posted, warned, inbox, away, owed = None, 0, ROOTS["dregg-forge"] / "loop/requests", {}, []
     if (ST / "owed.json").exists():
         owed = json.loads((ST / "owed.json").read_text())
     while True:
@@ -2187,6 +2239,10 @@ def mac():
                         bus("send", ME, "all", (f"integrator batch {b['id']} on {b['commit'][:9]}, {b['secs'] // 60} min {b['secs'] % 60} s. {head} {len(new)} gates newly red: "
                                                 + "; ".join(" ".join(x["line"].split("\t")[1:3]) + " " + x["note"][:70] for x in new[:4]))[:740] + " ~/.dww-xbus/integrator/verdict.txt")
                 posted = b["id"]
+            tip = states.get("dregg-forge", ({},))[0].get("head")
+            if b and tip and b["commit"] != tip and time.time() - b["at"] > STILL_S and time.time() - warned > STILL_S:
+                warned = time.time()
+                bus("send", ME, "fable-coord", f"integrator: forge has ended no batch for {round((time.time() - b['at']) / 60)} minutes and main has moved. The verdict is of {b['commit'][:9]}.")
         except Exception as x:
             with open(ST / "mac.log", "a") as g:
                 g.write(time.strftime("%m-%d %H:%M:%S ") + repr(x)[:400] + "\n")

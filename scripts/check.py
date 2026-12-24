@@ -1649,7 +1649,7 @@ def of_main(root, crate, target, filters):
         for g in gates:
             f = g["line"].split("\t")
             # Every test these filters match, one of the gate's filters matches too.
-            if len(f) == 8 and f[1] == crate and f[2] == target and f[3] == "-" and g["status"] == "green" and g["commit"] \
+            if len(f) == 8 and f[1] == crate and f[2] == target and f[3] == "-" and g["status"] == "green" and not g.get("older") and g["commit"] \
                     and (f[4] == "-" or all(any(x in y for x in f[4].split()) for y in filters)):
                 moved = git("diff", "--name-only", g["commit"], "origin/main").split()
                 if git("cat-file", "-t", g["commit"]).strip() == "commit" and not any(not re.search(r"\.(md|txt|tsv|py|sh)$", x) or x.startswith("scripts/artifacts") for x in moved):
