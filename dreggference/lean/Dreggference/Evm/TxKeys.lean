@@ -502,7 +502,11 @@ def wordsRun (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env :
   | .eff op args out k, e, w =>
     let vs := args.map (·.eval env)
     let w := match obsKey env.ctx op vs, out with
-      | some key, [i] => { w with obs := setAt w.obs i (BlockLog.view e.world.state key) }
+      | some key, [i] =>
+        let oc : ByteArray := match key with
+          | .acct a => (e.world.state.get a).code
+          | .slot _ _ => .empty
+        { w with obs := setAt w.obs i (BlockLog.view e.world.state key), ocode := setAt w.ocode i oc }
       | _, _ => w
     match effRun env.ctx op vs e with
     | .ok (e', _) => wordsRun sub env k e' w

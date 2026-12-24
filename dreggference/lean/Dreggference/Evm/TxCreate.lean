@@ -506,14 +506,15 @@ def InitEnd.Holds (block : BlockContext) (st : State) (a : Transaction.Admitted)
   | .halted => ∃ reason e, Frame.run (crunning block st a tx) = .ok (.halted reason e)
 
 /-- **What the init frame does, on every state**: for every state the creation is admitted on
-(with an admission meeting `A`) without a collision at the new address, and every view `g` the
+(with an admission meeting `A`) without a collision at the new address, among whose codes the
+frame compares with words (`seen`) no two have one Keccak-256 digest, and every view `g` the
 frame's accesses `evs` replay to from the view of the world the init code starts on (`cworld`), the
 init frame's run (Jaune's `Frame.run` of `crunning`, running the transaction's data) ends as `o`
 says. -/
 def InitRuns (block : BlockContext) (tx : Jaune.Transaction) (A : Transaction.Admitted → Prop)
-    (evs : List Acc) (o : InitEnd) : Prop :=
+    (evs : List Acc) (o : InitEnd) (seen : State → Transaction.Admitted → List (List UInt8)) : Prop :=
   ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted) (g : Key → Val),
-    ¬ Collision → Transaction.admit block st bout tx index = .ok a → A a →
+    ¬ Clash (seen st a) → Transaction.admit block st bout tx index = .ok a → A a →
     accountHasCodeOrNonce (charged block st a tx) (newAddr a tx) = false →
     Acc.steps (view (cworld block st a tx).state) evs = some g → o.Holds block st a tx g
 
@@ -552,8 +553,9 @@ theorem storOk_charged {block : BlockContext} {st : State} {bout : BlockOutput}
 
 /-- What the new address's words before the creation say: no nonce and no code means no collision,
 and, outside `X`, no storage. -/
-theorem newAddr_fresh (hc : ¬ Collision) {block : BlockContext} {st : State} {bout : BlockOutput}
+theorem newAddr_fresh {block : BlockContext} {st : State} {bout : BlockOutput}
     {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted}
+    (hc : ¬ Clash [((charged block st a tx).get (newAddr a tx)).code.data.toList, []])
     (hsg : block.rules.stateGas = none) (hadm : Transaction.admit block st bout tx index = .ok a)
     (hI : StateInv.StateOk X st) (hX : ¬ X (newAddr a tx)) {Wn : AcctW}
     (hv : view (charged block st a tx) (.acct (newAddr a tx)) = .acct Wn) (hWn : Wn.nonce = 0 ∧ Wn.code = kec []) :
@@ -579,8 +581,10 @@ that runs as `o` says on every state (`InitRuns`), with the creation's accesses 
 preparation, the new address's words `Wn`, the init frame with the set-up, the value transfer, its
 accesses `evs` and the deposit's write of `Wf` with the output's code hash, then the refund and the
 fee) consistent in themselves with net reads `reads` and surviving writes `writes` (`Acc.net`):
-unless Keccak-256 has a collision, on every state with `StateOk X` and the read words and every block
-output holding `m`, `Transaction.run` at index `m.txs` succeeds, leaves an output holding `m` with
+on every state with `StateOk X` and the read words and every block output holding `m`, among whose
+`seen` (the sender's code, the empty code, and once admitted the new address's code after
+preparation and the frame's `rs`) no two byte strings collide, `Transaction.run` at index `m.txs`
+succeeds, leaves an output holding `m` with
 the gas the settlement computes (`InitEnd.top`: a failed deposit is a halt) and one more receipt,
 and the view after it is the view before updated by `writes`.
 
@@ -595,14 +599,14 @@ ends (words; the set-up gave it one); `hsg`, `hto`, the fork and the transaction
 logs' deposit events (`BlockLog.depOf`, a computation on published words). -/
 def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address) (m : OutW) (p : Nat)
     (S Wn Sf Cf Wf : AcctW) (evs : List Acc) (o : InitEnd) (A : Transaction.Admitted → Prop)
-    (reads writes : List (Key × Val)) (D' : Bytes)
+    (rs : State → Transaction.Admitted → List (List UInt8)) (reads writes : List (Key × Val)) (D' : Bytes)
     (hsg : block.rules.stateGas = none) (hto : tx.type.to? = none)
     (hN : computeContractAddress snd tx.nonce = N) (hX : ¬ X N)
     (hWn : Wn.nonce = 0 ∧ Wn.code = kec []) (hWf : Wf.nonce ≠ 0)
-    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → m.Holds bout →
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Clash [(st.get snd).code.data.toList, []] → m.Holds bout →
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
-    (hR : InitRuns block tx A evs o)
+    (hR : InitRuns block tx A evs o rs)
     (hnet : Acc.net (createAcc block tx snd N p S Wn Sf Cf Wf evs o) = some (reads, writes))
     (hSf : credit Sf ((o.top block.rules).left block.rules tx.gasLimit
       (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
@@ -615,7 +619,12 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
   pre := m.Holds
   post := (m.tx ((o.top block.rules).used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2)
     (getTotalBlobGas tx) D').Holds
-  run := fun hc st bout hI hr hG => by
+  seen := fun st bout => [] :: (st.get snd).code.data.toList ::
+    match Transaction.admit block st bout tx m.txs with
+    | .ok a => ((charged block st a tx).get (newAddr a tx)).code.data.toList :: rs st a
+    | .error _ => []
+  run := fun st bout hI hr hG hc => by
+    try simp only [] at hc
     have hall := (Acc.net_iff _ (view st) (upd (view st) writes)).mpr ⟨reads, writes, hnet, hr, rfl⟩
     simp only [createAcc] at hall
     obtain ⟨hvS, h1⟩ := steps_rd hall
@@ -627,7 +636,9 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
     obtain ⟨hvCf, h5⟩ := steps_rd h4
     rw [steps_wr] at h5
     have hfin := steps_nil h5
-    obtain ⟨a, hadm, has, hap, hA'⟩ := hadmit st bout hc hG (acctW_of_view hvS)
+    obtain ⟨a, hadm, has, hap, hA'⟩ := hadmit st bout
+      (noPair hc (List.mem_cons_of_mem _ (List.mem_cons_self ..)) (List.mem_cons_self ..)) hG (acctW_of_view hvS)
+    simp only [hadm] at hc
     subst has
     obtain rfl : N = newAddr a tx := hN.symm
     have hup : upfront block a tx = tx.gasLimit * p + blobFee block tx := by rw [upfront, hap]
@@ -636,7 +647,9 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
     have hvc := view_charged hsg hadm (acctW_of_view hvS)
     rw [hup] at hvc
     rw [← hvc] at hvN hfr h3
-    obtain ⟨hcol, hn0, hs0⟩ := newAddr_fresh hc hsg hadm hI hX hvN hWn
+    obtain ⟨hcol, hn0, hs0⟩ := newAddr_fresh
+      (noPair hc (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))) (List.mem_cons_self ..))
+      hsg hadm hI hX hvN hWn
     -- the world the init code starts on
     have hsetup := view_createSetUp (w := (ccheckpoint block st a tx).world) hvN hn0 hs0
     rw [steps_wr, steps_append] at hfr
@@ -655,11 +668,13 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
       · have := congrArg AcctW.nonce h; simp [emptyW, charge1] at this
       · have := congrArg AcctW.nonce h; simp [emptyW] at this
     have hworld : view (cworld block st a tx).state = g0 := by
-      refine view_transfer hc hok (transfer_bal (newAddr a tx) hsg hadm _ hbal) ?_
+      refine view_transfer hok (transfer_bal (newAddr a tx) hsg hadm _ hbal) ?_
       rw [xferAcc_message, hsetup]
       exact hx0
     rw [← hworld] at hevs
-    have hho := hR st bout m.txs a g2 hc hadm hA' hcol hevs
+    have hho := hR st bout m.txs a g2
+      (fun cl => hc (cl.mono fun x hx => List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx))))
+      hadm hA' hcol hevs
     have hrules : (Transaction.intrinsicGas block.rules tx 0).2 = a.calldataFloorGasCost := hfl
     cases o with
     | finished out gl rf L =>
@@ -704,7 +719,7 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
               (e.recordTouch block.rules true (newAddr a tx)).substate.touchedAccounts := rfl
           rw [hsd', settleSelfDestructs_nil, hfin, hws, hwt]
           simp only [hap] at hvCf hSf hCf ⊢
-          rw [view_sweep hc _ _ _ (sweepNeeds_settle hc hsw hvSf hvCf hSf hCf), view_settle hc hvSf hvCf hSf hCf]
+          rw [view_sweep _ _ _ (sweepNeeds_settle hsw hvSf hvCf hSf hCf), view_settle hvSf hvCf hSf hCf]
       · obtain ⟨reason, sg, tr, hs⟩ := settle_create_nodeposit (st := st) (a := a) (tx := tx) hsg
           (e := e) (out := out) (by rw [hgl]; exact hd)
         have hx : (Frame.run (crunning block st a tx) >>= Jaune.settle (cframe block st a tx)) = .ok (.halt reason sg tr) := by
@@ -719,7 +734,7 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
           rw [← hvc] at hvSf hvCf hfin
           rw [hst, hfin]
           simp only [hap] at hvCf hSf hCf ⊢
-          exact view_settle hc hvSf hvCf hSf hCf
+          exact view_settle hvSf hvCf hSf hCf
     | reverted gl =>
       obtain ⟨out, e, hrun, hgl⟩ := hho
       obtain ⟨tr, hx⟩ : ∃ tr, (Frame.run (crunning block st a tx) >>= Jaune.settle (cframe block st a tx)) =
@@ -736,7 +751,7 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
         rw [← hvc] at hvSf hvCf hfin
         rw [hst, hfin]
         simp only [hgl, hap] at hvCf hSf hCf ⊢
-        exact view_settle hc hvSf hvCf hSf hCf
+        exact view_settle hvSf hvCf hSf hCf
     | halted =>
       obtain ⟨reason, e, hrun⟩ := hho
       obtain ⟨sg, tr, hx⟩ : ∃ sg tr, (Frame.run (crunning block st a tx) >>= Jaune.settle (cframe block st a tx)) =
@@ -753,7 +768,7 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
         rw [← hvc] at hvSf hvCf hfin
         rw [hst, hfin]
         simp only [hap] at hvCf hSf hCf ⊢
-        exact view_settle hc hvSf hvCf hSf hCf
+        exact view_settle hvSf hvCf hSf hCf
 
 /-- A colliding creation's accesses: the sender's words read and charged, the new address's words
 read, then the refund (none: the whole gas limit is used) and the fee. -/
@@ -776,7 +791,7 @@ def collideStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address
     (S Wn Sf Cf : AcctW) (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val))
     (hsg : block.rules.stateGas = none) (hto : tx.type.to? = none)
     (hN : computeContractAddress snd tx.nonce = N) (hWn : Wn.nonce ≠ 0 ∨ Wn.code ≠ kec [])
-    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → m.Holds bout →
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Clash [(st.get snd).code.data.toList, []] → m.Holds bout →
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
     (hnet : Acc.net (collideAcc block tx snd N p S Wn Sf Cf) = some (reads, writes))
@@ -790,7 +805,8 @@ def collideStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address
   pre := m.Holds
   post := (m.tx (RootEnd.halted.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2)
     (getTotalBlobGas tx) m.deps).Holds
-  run := fun hc st bout _ hr hG => by
+  seen := fun st _ => [[], (st.get snd).code.data.toList]
+  run := fun st bout _ hr hG hc => by
     have hall := (Acc.net_iff _ (view st) (upd (view st) writes)).mpr ⟨reads, writes, hnet, hr, rfl⟩
     simp only [collideAcc] at hall
     obtain ⟨hvS, h1⟩ := steps_rd hall
@@ -801,7 +817,8 @@ def collideStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address
     obtain ⟨hvCf, h5⟩ := steps_rd h4
     rw [steps_wr] at h5
     have hfin := steps_nil h5
-    obtain ⟨a, hadm, has, hap, _⟩ := hadmit st bout hc hG (acctW_of_view hvS)
+    obtain ⟨a, hadm, has, hap, _⟩ := hadmit st bout
+      (noPair hc (List.mem_cons_of_mem _ (List.mem_cons_self ..)) (List.mem_cons_self ..)) hG (acctW_of_view hvS)
     subst has
     obtain rfl : N = newAddr a tx := hN.symm
     have hup : upfront block a tx = tx.gasLimit * p + blobFee block tx := by rw [upfront, hap]
@@ -834,7 +851,7 @@ def collideStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address
     · simp only [RootEnd.left, RootEnd.used, hfl] at hvSf hvCf hfin hSf hCf
       rw [hst, hfin]
       simp only [hap] at hvCf hSf hCf ⊢
-      exact view_settle hc hvSf hvCf hSf hCf
+      exact view_settle hvSf hvCf hSf hCf
 
 #assert_std_axioms createStmt collideStmt
 

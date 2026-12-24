@@ -30,7 +30,8 @@ with root `rootOf P'`, and by no trie with another root; or two of the byte stri
 statements hash have one Keccak-256 digest (`blockSeen`, `StateTrie.Clash`). `block_root`: for every parent state held by a trie with root `r0`, statements for every
 operation of the block body that fit the log, with `after` the log's last entries: `Block.runBody`
 succeeds and the state after it is held by a trie whose root is `rootOf P'`, and every trie
-holding it has that root; or Keccak-256 has a collision.
+holding it has that root; or two of the byte strings the block's statements hash collide
+(`blockSeen` of the parent's state and the state after the body, and `Stmts.seenAlong`).
 -/
 
 namespace Dreggference.Evm.BlockTrie
@@ -846,17 +847,22 @@ theorem state_after {L : List AcctLog} {r0 : Raw} {P P' : Node} (ho : Opened r0 
 
 #assert_std_axioms acct_before before_agrees opened_refines state_after_in state_after
 
+/-- The state Jaune's run of a block body ends in (the parent's when the run fails). -/
+def bodyState (fork : Fork) (parent : BlockChain) (blk : Block) : State :=
+  match Block.runBody fork parent blk with
+  | .ok q => q.state
+  | .error _ => parent.state
+
 /-- **A block between two state roots, every touched key opened once.** Let a block's
 transactions decode to `txs`, and let `ss` be statements for every operation of its body that fit
 the log from its `before` entries (`hfit`, `hP0`), whose `after` entries are the log's last
 entries (`hlast`). Let `P` be the openings of the touched accounts and slots under `r0`
 (`Opened`), and `P'` the writes after (`Closed`). Then for every parent whose state is held by a
-trie with root `r0`, either two distinct byte strings have one Keccak-256 digest, or
+trie with root `r0`, either two of the byte strings the block's statements hash have one
+Keccak-256 digest (`blockSeen` of the parent's state and the state after the body, and what the
+operations' statements hash along Jaune's fold, `Stmts.seenAlong`), or
 `Block.runBody` succeeds, a trie with root `rootOf P'` holds the state after it, and every trie
 holding that state has root `rootOf P'`.
-
-The operations' statements (`BlockLog.OpStmt.run`) assume that no two byte strings anywhere have one
-digest; until they name what they hash, so does this theorem.
 
 Who discharges the hypotheses: `hdec` is Jaune's decoding of the block; `ss`, `hfit`, `hP0` and
 `hlast` are the block statement's operations and their consistency (`BlockLog`); `ho` and `hcl`
@@ -872,17 +878,22 @@ theorem block_root {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List
     (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = r0)
     (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
     (hI : StateInv.StateOk X parent.state) :
-    Collision ∨ ∃ q T', Block.runBody fork parent blk = .ok q ∧ Holds T' q.state ∧ rootOf T' = rootOf P' ∧
+    Clash (blockSeen L P T0 parent.state (bodyState fork parent blk) ++ ss.seenAlong (Body.Prefix.init parent.state)) ∨
+      ∃ q T', Block.runBody fork parent blk = .ok q ∧ Holds T' q.state ∧ rootOf T' = rootOf P' ∧
       ∀ U, Holds U q.state → rootOf U = rootOf P' := by
-  by_cases hc : Collision
+  by_cases hc : Clash (blockSeen L P T0 parent.state (bodyState fork parent blk) ++
+    ss.seenAlong (Body.Prefix.init parent.state))
   · exact .inl hc
   right
-  have nb : ∀ Q, ¬ Clash Q := fun _ c => hc c.collision
-  have hq := covers_blockSeen L P T0 parent.state parent.state
-  have hbef := before_agrees (nb _) ho hT0 (opened_refines_in (nb _) ho hT0 hr0 hq.opened hq.honest) hq
-  obtain ⟨q, hq', hv⟩ := runBody_view hdec ss (before L) P0 hfit hP0 hbef hc hR hI
+  have nb1 : ¬ Clash (blockSeen L P T0 parent.state (bodyState fork parent blk)) := fun c => hc (c.append_left _)
+  have hq := covers_blockSeen L P T0 parent.state (bodyState fork parent blk)
+  have hbef := before_agrees nb1 ho hT0 (opened_refines_in nb1 ho hT0 hr0 hq.opened hq.honest) hq
+  rcases runBody_view hdec ss (before L) P0 hfit hP0 hbef hR hI with hcl | ⟨q, hq', hv⟩
+  · exact absurd (hcl.append_right _) hc
   rw [upd_after hbef hlast] at hv
-  obtain ⟨T', hH, hroot, hU⟩ := state_after_in (nb (blockSeen L P T0 parent.state q.state)) ho hcl hT0 hr0
+  have hst : bodyState fork parent blk = q.state := by simp only [bodyState, hq']
+  rw [hst] at nb1
+  obtain ⟨T', hH, hroot, hU⟩ := state_after_in nb1 ho hcl hT0 hr0
     (covers_blockSeen ..) (coversAfter_blockSeen ..) hv
   exact ⟨q, T', hq', hH, hroot, hU⟩
 

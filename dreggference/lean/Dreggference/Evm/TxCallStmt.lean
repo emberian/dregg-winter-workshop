@@ -109,8 +109,9 @@ theorem frameRuns_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {snd 
     (hF : FrameRuns t code tx.data snd tx.value.toU256 reads R)
     (hgas : R.gas ≤ tx.gasLimit - (Transaction.intrinsicGas block.rules tx 0).1) :
     RootRuns block tx t code (fun a => a.sender = snd ∧ t ≠ a.sender) (frameAcc t reads R.writes)
-      (.finished (tx.gasLimit - (Transaction.intrinsicGas block.rules tx 0).1 - R.gas) R.refund R.logs) := by
-  intro st bout index a g hc hadm ⟨hsnd, hts⟩ hcode hs
+      (.finished (tx.gasLimit - (Transaction.intrinsicGas block.rules tx 0).1 - R.gas) R.refund R.logs)
+      (fun _ _ => []) := by
+  intro st bout index a g _ hadm ⟨hsnd, hts⟩ hcode hs
   replace hs : Acc.steps (view (entryState block st a tx t).world.state) _ = some g := hs
   rw [arunning_nil] at hcode
   subst hsnd
@@ -194,7 +195,7 @@ def callStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (hts : t ≠ snd)
     (hF : FrameRuns t code tx.data snd tx.value.toU256 reads R)
     (hgas : R.gas ≤ tx.gasLimit - (Transaction.intrinsicGas block.rules tx 0).1)
-    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → m.Holds bout →
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Clash [(st.get snd).code.data.toList, []] → m.Holds bout →
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p)
     (hacc : Acc.net (txAcc block tx snd t p S T Sf Cf (frameAcc t reads R.writes)
@@ -207,7 +208,7 @@ def callStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
         (p - block.baseFeePerGas)).toU256 ≠ emptyW)
     (hdep : depOf R.logs m.deps = .ok D') :
     TxStmt X block tx m.txs :=
-  rootStmt snd t code m p S T Sf Cf _ _ (fun a => a.sender = snd ∧ t ≠ a.sender) rs ws D' hsg hto hauth hpre
+  rootStmt snd t code m p S T Sf Cf _ _ (fun a => a.sender = snd ∧ t ≠ a.sender) _ rs ws D' hsg hto hauth hpre
     (.inl hne) hdel hTc
     (fun st bout hc hG hS => by
       obtain ⟨a, h1, h2, h3⟩ := hadmit st bout hc hG hS

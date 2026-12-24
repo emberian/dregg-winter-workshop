@@ -83,8 +83,12 @@ theorem finalized_run {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest
     ((∃ s es, e'.start a' s ∧ Executed (Registered c Ps hf) s es f'.state ∧
         (Clash H' (L' s) (L' l0) es want ∨ (s ≠ l0 ∧ L' s = L' l0))) ∨
       Failure A' (Registered c Ps hf) (fun _ _ _ _ => False) L' H' G' k' play' κ' count' coins') ∨
-    Dreggference.Finality.Ssz.Collision ∨
-    ∃ h : LightHeader, b.final h.beacon ∧ h.checked Dreggference.Finality.Ssz.sha ∧
+    (∃ ps : List (Dreggference.Finality.EthereumChain.Update × Dreggference.Finality.Ssz.Committee),
+      ps.length = want.length ∧
+    (Dreggference.Finality.Ssz.Clash
+        (Dreggference.Finality.EthereumChain.receiptSeen hon cp (Dreggference.Finality.EthStep.bootstrapOf wb) ps) ∨
+    let h := Dreggference.Finality.EthereumChain.finalHeader (Dreggference.Finality.EthStep.bootstrapOf wb) ps
+    b.final h.beacon ∧ h.checked Dreggference.Finality.Ssz.sha ∧
       h.beacon.slot.toNat = (store f'.state).slot ∧ h.execution.stateRoot.toList = root s0 ∧
       ∃ es, es.length = value count ∧ rolling H (L s0) es = f.digest ∧
         ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
@@ -93,10 +97,10 @@ theorem finalized_run {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest
           ChainClash S block s0 es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
             q.executionGasUsed = p.executionGasUsed + gasOf gas es ∧
             q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas es ∧
-            ∀ U, Holds U q.state → rootOf U = root f.state := by
+            ∀ U, Holds U q.state → rootOf U = root f.state)) := by
   rcases Dreggference.Finality.EthCycle.decided hdom he0 hc hPs lres lok br bi hs0 want len pinned claims with
-    ⟨_, _, _, lc⟩ | other | fail
-  · exact .inr (TxAnchor.anchored hon trusted anchor lc hR res ok clean start link)
+    ⟨_, ps, hlen, lc⟩ | other | fail
+  · exact .inr ⟨ps, hlen, TxAnchor.anchored hon trusted anchor lc hR res ok clean start link⟩
   · exact .inl (.inl other)
   · exact .inl (.inr fail)
 

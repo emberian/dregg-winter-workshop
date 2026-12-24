@@ -78,7 +78,7 @@ def plainStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (hauth : tx.authorizationList = []) (hblob : TxEnvelope.blobFee block tx = 0)
     (hpre : ¬ block.rules.isPrecompile t)
     (hts : t ≠ snd) (hsc : snd ≠ block.coinbase) (htc : t ≠ block.coinbase)
-    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Collision → m.Holds bout →
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Clash [(st.get snd).code.data.toList, []] → m.Holds bout →
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ max a.intrinsicGas a.calldataFloorGasCost = gu)
     (hnmax : tx.nonce ≠ UInt64.max) (hSn : S.nonce = tx.nonce.toNat) (hTc : T.code = kec [])
@@ -93,16 +93,19 @@ def plainStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     (.acct block.coinbase, .acct ⟨C.nonce, C.balance + gu * (p - block.baseFeePerGas), C.code⟩)]
   pre := m.Holds
   post := (m.tx gu (getTotalBlobGas tx) m.deps).Holds
-  run := fun hc st bout _ hr hG => by
+  seen := fun st _ => [[], (st.get snd).code.data.toList, (st.get t).code.data.toList]
+  run := fun st bout _ hr hG hc => by
     have rS : acctW (st.get snd) = S := by
       have := hr _ (List.mem_cons_self ..); simpa [view] using this
     have rT : acctW (st.get t) = T := by
       have := hr _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)); simpa [view] using this
     have rC : acctW (st.get block.coinbase) = C := by
       have := hr _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))); simpa [view] using this
-    obtain ⟨a, hadm, haS, haP, haG⟩ := hadmit st bout hc hG rS
+    obtain ⟨a, hadm, haS, haP, haG⟩ := hadmit st bout
+      (noPair hc (List.mem_cons_of_mem _ (List.mem_cons_self ..)) (List.mem_cons_self ..)) hG rS
     have hTcode : (st.get t).code.size = 0 :=
-      code_size_of_kec (by rw [show kec (st.get t).code.data.toList = T.code from congrArg AcctW.code rT, hTc]) hc
+      code_size_of_kec (by rw [show kec (st.get t).code.data.toList = T.code from congrArg AcctW.code rT, hTc])
+        (noPair hc (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))) (List.mem_cons_self ..))
     obtain ⟨r, out', hrun, hgs, hn', hb', hcode', _, htb', htn', htc', hcb', hcn', hcc', hoth, hstorage,
       hrec, _, hblk, _⟩ :=
       TxPlain.plain_transfer hsg hto hauth hpre hadm hTcode (haS ▸ hts) (haS ▸ hsc) htc
@@ -685,6 +688,7 @@ def tmplCore {pubIo : List (BitVec 64)} (ok : TmplOk pubIo)
     writes := writesOf pubIo snd t block.coinbase
     pre := P.pre
     post := P.post
+    seen := P.seen
     run := by
       have hw : P.writes = writesOf pubIo snd t block.coinbase := by
         simp only [P, plainStmt, writesOf, ok.sAfter, ok.tAfter, ok.cAfter, hval, hB]

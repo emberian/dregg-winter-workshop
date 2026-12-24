@@ -40,7 +40,8 @@ root before and `BlockTrie.Closed` with the public root after.
 `block_state`: with `BlockTrie.block_root`, for every parent state held by a trie with the
 public root before and statements for the block's operations that fit the log, Jaune's
 `Block.runBody` succeeds and every trie holding the state after has the public root after; or
-Keccak-256 has a collision.
+two of the byte strings the block's statements hash collide, among the openings the witness
+spells.
 -/
 
 namespace Dreggference.Evm.BlockState
@@ -801,7 +802,10 @@ theorem state_proved (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} 
 witness of the block's state circuit, every parent state held by a trie whose root is the
 circuit's public root before, and statements for every operation of the block body that fit the
 log the circuit's input words name (`BlockS.log`) from its entries before, whose writes end at
-its entries after: either two distinct byte strings have one Keccak-256 digest, or Jaune's
+its entries after: the witness spells the openings `P` of the touched accounts and slots under
+the public root before, with their log `L`, and either two of the byte strings the block's
+statements hash have one Keccak-256 digest (`BlockTrie.blockSeen` of the parent's state and the
+state after the body, and what the operations' statements hash along the fold), or Jaune's
 `Block.runBody` succeeds, a trie holds the state after it, and every trie holding that state has
 the circuit's public root after.
 
@@ -820,11 +824,15 @@ theorem block_state (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {
     (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0)
     (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
     (hI : StateInv.StateOk X parent.state) :
-    Collision ∨ ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
-      ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1 := by
+    ∃ (L : List AcctLog) (P : Node), Opened (pubBytes pubIo 0) P L ∧
+      (Clash (BlockTrie.blockSeen L P T0 parent.state (BlockTrie.bodyState fork parent blk) ++
+        ss.seenAlong (Body.Prefix.init parent.state)) ∨
+      ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
+        ∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) := by
   obtain ⟨L, P, P', ho, hcl, hr', hbe, haf⟩ := state_proved B hB hsat
   rw [← hbe] at hfit hlast
   rw [← haf] at hlast
+  refine ⟨L, P, ho, ?_⟩
   rcases block_root hdec ss P0 L hfit hP0 hlast ho hcl T0 hT0 hr0 hR hI with hc | ⟨q, T', hq, hH, _, hU⟩
   · exact .inl hc
   · exact .inr ⟨q, hq, ⟨T', hH⟩, fun U hU' => (hU U hU').trans hr'⟩

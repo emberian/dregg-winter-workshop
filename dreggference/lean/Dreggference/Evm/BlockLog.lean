@@ -15,12 +15,14 @@ account and storage slot read once before the block and written once after it.
 **Views.** What a state trie holds of a state, key by key (`view`): at `.acct a` the account's
 nonce, balance and code hash (`AcctW`; the storage root is a function of the slots), at
 `.slot a x` the word of slot `x` of `a` (zero when absent). `holds_congr`: two states with one
-view are held by the same tries, unless Keccak-256 has a collision.
+view are held by the same tries, unless two of their codes have one Keccak-256 digest.
 
 **What an operation's statement exposes** (`OpStmt`): its reads and writes as `(key, word)` lists,
 and a predicate on the block output before and after it (gas counters and the other non-state
-parts of Jaune's `Body.Prefix`). Its one field `run`: for every prefix whose state has the read
-words at the read keys and whose block output meets `pre`, `Body.step` succeeds, the output meets
+parts of Jaune's `Body.Prefix`), and what it hashes on each prefix (`seen`: the codes its proof
+compares with code hashes). Its one field `run`: for every prefix whose state has the read
+words at the read keys, whose block output meets `pre`, and among whose `seen` no two byte strings
+have one Keccak-256 digest, `Body.step` succeeds, the output meets
 `post`, and the view after is the view before updated by the writes (`upd`). This is a frame
 condition: the operation changes nothing outside its writes, and what it writes depends on the
 state only through its reads. `TxStmt` is the same for one transaction, stated on
@@ -32,7 +34,8 @@ in order. `Stmts.Fits`: each operation's reads are what the log says at its posi
 write before it, or the `before` entry), and each `post` gives the next `pre`.
 
 * `fold_view`: such statements make Jaune's fold succeed, and the view after it is the view
-  before updated by all writes in order.
+  before updated by all writes in order; or two of what the statements hash on the prefixes the
+  fold reaches collide (`Stmts.seenAlong`).
 * `runBody_view`: the same for `Block.runBody`, the whole body of a block.
 * `upd_after`: the writes in order and the `after` entries (one per key, the last write) update a
   view the same way when the `after` entries are the log's last entries.
@@ -173,10 +176,16 @@ theorem code_eq_in {Q : List Raw} (nb : ¬ Clash Q) {c c' : ByteArray} (hq : c.d
   simp only at he
   rw [Array.toList_inj.mp he]
 
-theorem code_eq_of_kec {c c' : ByteArray} (h : kec c.data.toList = kec c'.data.toList) (hc : ¬ Collision) :
-    c = c' :=
-  code_eq_in (Q := [c.data.toList, c'.data.toList]) (fun cl => hc cl.collision) (List.mem_cons_self ..)
-    (List.mem_cons_of_mem _ (List.mem_cons_self ..)) h
+/-- Two members of a list without a collision do not collide. -/
+theorem noPair {Q : List Raw} (nb : ¬ Clash Q) {a b : Raw} (ha : a ∈ Q) (hb : b ∈ Q) : ¬ Clash [a, b] :=
+  fun c => nb (c.mono fun x hx => by
+    rcases List.mem_cons.mp hx with rfl | hx
+    · exact ha
+    · rw [List.mem_singleton.mp hx]; exact hb)
+
+theorem code_eq_of_kec {c c' : ByteArray} (h : kec c.data.toList = kec c'.data.toList)
+    (hc : ¬ Clash [c.data.toList, c'.data.toList]) : c = c' :=
+  code_eq_in hc (List.mem_cons_self ..) (List.mem_cons_of_mem _ (List.mem_cons_self ..)) h
 
 theorem isEmpty_congr_in {Q : List Raw} (nb : ¬ Clash Q) {x y : Account} (hx : x.code.data.toList ∈ Q)
     (hy : y.code.data.toList ∈ Q) (h : acctW x = acctW y) : x.isEmpty ↔ y.isEmpty := by
@@ -184,9 +193,9 @@ theorem isEmpty_congr_in {Q : List Raw} (nb : ¬ Clash Q) {x y : Account} (hx : 
   obtain ⟨hn, hb, hk⟩ := h
   exact TxEnvelope.isEmpty_iff_fields (U256.toNat_inj _ _ hb) (UInt64.toNat_inj.mp hn) (code_eq_in nb hx hy hk)
 
-theorem isEmpty_congr {x y : Account} (h : acctW x = acctW y) (hc : ¬ Collision) : x.isEmpty ↔ y.isEmpty :=
-  isEmpty_congr_in (Q := [x.code.data.toList, y.code.data.toList]) (fun cl => hc cl.collision)
-    (List.mem_cons_self ..) (List.mem_cons_of_mem _ (List.mem_cons_self ..)) h
+theorem isEmpty_congr {x y : Account} (h : acctW x = acctW y) (hc : ¬ Clash [x.code.data.toList, y.code.data.toList]) :
+    x.isEmpty ↔ y.isEmpty :=
+  isEmpty_congr_in hc (List.mem_cons_self ..) (List.mem_cons_of_mem _ (List.mem_cons_self ..)) h
 
 /-- An account is empty exactly when its words are the empty account's, when its code and the empty
 code are among `Q` and `Q` holds no collision. -/
@@ -205,9 +214,17 @@ theorem acctW_empty_iff_in {Q : List Raw} (nb : ¬ Clash Q) {x : Account} (hx : 
     have hcode : x.code = ByteArray.empty := code_eq_in (c' := .empty) nb hx h0 hk
     refine ⟨by rw [hcode]; rfl, UInt64.toNat_inj.mp hn, U256.toNat_inj _ _ (by rw [hb]; rfl)⟩
 
-theorem acctW_empty_iff {x : Account} (hc : ¬ Collision) : x.isEmpty ↔ acctW x = emptyW :=
-  acctW_empty_iff_in (Q := [x.code.data.toList, []]) (fun cl => hc cl.collision) (List.mem_cons_self ..)
-    (List.mem_cons_of_mem _ (List.mem_cons_self ..))
+theorem acctW_empty_iff {x : Account} (hc : ¬ Clash [x.code.data.toList, []]) : x.isEmpty ↔ acctW x = emptyW :=
+  acctW_empty_iff_in hc (List.mem_cons_self ..) (List.mem_cons_of_mem _ (List.mem_cons_self ..))
+
+/-- An empty account has the empty account's words. -/
+theorem acctW_of_isEmpty {x : Account} (he : x.isEmpty) : acctW x = emptyW := by
+  obtain ⟨h1, h2, h3⟩ := he
+  have hd : x.code.data.toList = [] := by
+    rcases x with ⟨_, _, _, ⟨d⟩⟩
+    apply List.eq_nil_of_length_eq_zero
+    rw [Array.length_toList]; exact h1
+  simp [acctW, emptyW, h2, h3, hd]; rfl
 
 theorem storageTrie_congr {S : Node} {s s' : Storage} (h : ∀ x, (s.get x).toNat = (s'.get x).toNat)
     (hS : StorageTrie S s) : StorageTrie S s' := by
@@ -227,18 +244,20 @@ theorem acctHeld_congr {x y : Account} {v : Raw} (h : acctW x = acctW y)
   obtain ⟨hn, hb, hk⟩ := h
   exact ⟨r, storageRootOf_congr hs hr, by rw [hn, hb, hk]⟩
 
-/-- **Two states with one view are held by the same tries**, unless Keccak-256 has a
-collision. -/
-theorem holds_congr {st st' : State} (h : view st = view st') (hc : ¬ Collision) {T : Node}
-    (hT : Holds T st) : Holds T st' := by
+/-- **Two states with one view are held by the same tries**, unless two of their codes have one
+Keccak-256 digest. -/
+theorem holds_congr {st st' : State} (h : view st = view st') (nb : ¬ Clash (codeBytes st ++ codeBytes st'))
+    {T : Node} (hT : Holds T st) : Holds T st' := by
+  have hc : ∀ a, ¬ Clash [(st.get a).code.data.toList, (st'.get a).code.data.toList] := fun a =>
+    noPair nb (List.mem_append_left _ (mem_codeBytes st a)) (List.mem_append_right _ (mem_codeBytes st' a))
   have ha : ∀ a, acctW (st.get a) = acctW (st'.get a) := fun a => by
     have := congrFun h (.acct a); simpa [view] using this
   have hs : ∀ a x, ((st.get a).storage.get x).toNat = ((st'.get a).storage.get x).toNat := fun a x => by
     have := congrFun h (.slot a x); simpa [view] using this
   refine ⟨hT.1, fun a he => ?_, fun a hne => ?_, fun k hk hn => hT.2.2.2 k hk fun a hne => hn a fun h' =>
-    hne ((isEmpty_congr (ha a) hc).mpr h')⟩
-  · exact storageTrie_congr (hs a) (hT.2.1 a ((isEmpty_congr (ha a) hc).mpr he))
-  · have hne' : ¬ (st.get a).isEmpty := fun h' => hne ((isEmpty_congr (ha a) hc).mp h')
+    hne ((isEmpty_congr (ha a) (hc a)).mpr h')⟩
+  · exact storageTrie_congr (hs a) (hT.2.1 a ((isEmpty_congr (ha a) (hc a)).mpr he))
+  · have hne' : ¬ (st.get a).isEmpty := fun h' => hne ((isEmpty_congr (ha a) (hc a)).mp h')
     obtain ⟨v, hv, hav⟩ := hT.2.2.1 a hne'
     exact ⟨v, hv, acctHeld_congr (ha a) (hs a) hav⟩
 
@@ -246,18 +265,20 @@ theorem holds_congr {st st' : State} (h : view st = view st') (hc : ¬ Collision
 
 /-! ## What an operation's statement exposes -/
 
-/-- **An operation's statement**, as the block needs it: the words it reads and writes, and what
-it needs of the block output before it (`pre`) and gives after it (`post`). `run`: unless
-Keccak-256 has a collision, for every prefix whose state has the read words at the read keys and
-whose block output meets `pre`, `Body.step` succeeds, the output after meets `post`, and the view
-after is the view before updated by the writes. -/
+/-- **An operation's statement**, as the block needs it: the words it reads and writes, what it
+needs of the block output before it (`pre`) and gives after it (`post`), and what its proof hashes
+on a prefix (`seen`). `run`: for every prefix whose state has the read words at the read keys,
+whose block output meets `pre`, and among whose `seen` no two byte strings have one Keccak-256
+digest, `Body.step` succeeds, the output after meets `post`, and the view after is the view before
+updated by the writes. -/
 structure OpStmt (X : Address → Prop) (block : BlockContext) (op : BodyOperation) where
   reads : List (Key × Val)
   writes : List (Key × Val)
   pre : BlockOutput → Prop
   post : BlockOutput → Prop
-  run : ¬ Collision → ∀ p : Body.Prefix, StateOk X p.state → (∀ e ∈ reads, view p.state e.1 = e.2) →
-    pre p.toBlockOutput →
+  seen : Body.Prefix → List Raw
+  run : ∀ p : Body.Prefix, StateOk X p.state → (∀ e ∈ reads, view p.state e.1 = e.2) →
+    pre p.toBlockOutput → ¬ Clash (seen p) →
     ∃ p', Body.step block p op = .ok p' ∧ post p'.toBlockOutput ∧ view p'.state = upd (view p.state) writes
 
 /-- **A transaction's statement**: as `OpStmt`, on Jaune's `Transaction.run`. This is what a
@@ -270,8 +291,9 @@ structure TxStmt (X : Address → Prop) (block : BlockContext) (tx : Jaune.Trans
   writes : List (Key × Val)
   pre : BlockOutput → Prop
   post : BlockOutput → Prop
-  run : ¬ Collision → ∀ (st : State) (bout : BlockOutput), StateOk X st → (∀ e ∈ reads, view st e.1 = e.2) →
-    pre bout →
+  seen : State → BlockOutput → List Raw
+  run : ∀ (st : State) (bout : BlockOutput), StateOk X st → (∀ e ∈ reads, view st e.1 = e.2) →
+    pre bout → ¬ Clash (seen st bout) →
     ∃ r out', Transaction.run block st bout tx index = .ok (r, out') ∧ post out' ∧
       view r.state = upd (view st) writes
 
@@ -282,8 +304,9 @@ def TxStmt.op {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (s :
   writes := s.writes
   pre := s.pre
   post := s.post
-  run := fun hc p hI hr hp => by
-    obtain ⟨r, out', hrun, hpost, hv⟩ := s.run hc p.state p.toBlockOutput hI hr hp
+  seen := fun p => s.seen p.state p.toBlockOutput
+  run := fun p hI hr hp hc => by
+    obtain ⟨r, out', hrun, hpost, hv⟩ := s.run p.state p.toBlockOutput hI hr hp hc
     refine ⟨Body.Prefix.ofBlockOutput r.state out', ?_, hpost, hv⟩
     simp only [Body.step, Body.stepWith, hrun, bind, Except.bind, pure, Except.pure]
 
@@ -298,6 +321,15 @@ def Stmts.writes {block : BlockContext} : {ops : List BodyOperation} → Stmts X
   | _, .nil => []
   | _, .cons s ss => s.writes ++ ss.writes
 
+/-- What the statements hash along Jaune's fold from the prefix `p`: each statement's `seen` on the
+prefix the fold has reached before its operation, as far as the fold goes. -/
+def Stmts.seenAlong {block : BlockContext} : {ops : List BodyOperation} → Stmts X block ops → Body.Prefix → List Raw
+  | _, .nil, _ => []
+  | _, @Stmts.cons _ _ op _ s ss, p => s.seen p ++
+    match Body.step block p op with
+    | .ok p' => ss.seenAlong p'
+    | .error _ => []
+
 /-- **The log fits the statements**: from the entries `cur` (the `before` entries, then the
 writes so far) and a block output meeting `P`, each statement's `pre` holds, its reads are the
 log's last entries at their keys, and the rest fit the log extended by its writes from its
@@ -310,39 +342,43 @@ def Stmts.Fits {block : BlockContext} : {ops : List BodyOperation} → Stmts X b
 
 /-! ## The fold -/
 
-/-- **Operations with statements that fit the log run as one statement.** Unless Keccak-256 has
-a collision: if the statements fit the log `cur` from `P`, and the prefix's output meets `P` and
-its state agrees with `cur`'s entries, Jaune's fold of `Body.step` over the operations succeeds,
-and the view after it is the view before updated by every write in order.
+/-- **Operations with statements that fit the log run as one statement.** If the statements fit
+the log `cur` from `P`, and the prefix's output meets `P` and its state agrees with `cur`'s
+entries: two of what the statements hash along the fold collide (`Stmts.seenAlong`), or Jaune's
+fold of `Body.step` over the operations succeeds, and the view after it is the view before updated
+by every write in order.
 
 Who discharges the hypotheses: `hfit` is the block statement's consistency between operations
 (each read is the last write before it, or the block's `before` entry; each `post` gives the next
 `pre`); `hP` is the block output the fold starts from; `hcur` is the block's openings before it
 (`BlockTrie`). -/
-theorem fold_view {block : BlockContext} (hc : ¬ Collision) (hR : Rules block.rules) :
+theorem fold_view {block : BlockContext} (hR : Rules block.rules) :
     ∀ {ops : List BodyOperation} (ss : Stmts X block ops) (cur : List (Key × Val)) (P : BlockOutput → Prop)
       (p : Body.Prefix), StateOk X p.state → ss.Fits cur P → P p.toBlockOutput →
       (∀ k v, look cur k = some v → view p.state k = v) →
-      ∃ q, ops.foldlM (Body.step block) p = .ok q ∧ view q.state = upd (view p.state) ss.writes
-  | _, .nil, _, _, p, _, _, _, _ => ⟨p, rfl, rfl⟩
+      Clash (ss.seenAlong p) ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧ view q.state = upd (view p.state) ss.writes
+  | _, .nil, _, _, p, _, _, _, _ => .inr ⟨p, rfl, rfl⟩
   | _, .cons s ss, cur, P, p, hI, hfit, hP, hcur => by
     obtain ⟨hpre, hreads, hrest⟩ := hfit
-    obtain ⟨p', hstep, hpost, hv⟩ := s.run hc p hI (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hP)
+    by_cases hc : Clash (s.seen p)
+    · exact .inl (by simp only [Stmts.seenAlong]; exact hc.append_left _)
+    obtain ⟨p', hstep, hpost, hv⟩ := s.run p hI (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hP) hc
     have hcur' : ∀ k v, look (cur ++ s.writes) k = some v → view p'.state k = v := by
       rw [hv]; exact agree_append hcur
-    obtain ⟨q, hq, hqv⟩ := fold_view hc hR ss (cur ++ s.writes) s.post p'
-      (Dreggference.Evm.StateInv.Body.step_ok hR hI hstep) hrest hpost hcur'
-    refine ⟨q, ?_, ?_⟩
+    rcases fold_view hR ss (cur ++ s.writes) s.post p'
+      (Dreggference.Evm.StateInv.Body.step_ok hR hI hstep) hrest hpost hcur' with hcl | ⟨q, hq, hqv⟩
+    · exact .inl (by simp only [Stmts.seenAlong, hstep]; exact hcl.append_right _)
+    refine .inr ⟨q, ?_, ?_⟩
     · simp only [List.foldlM_cons, hstep, bind, Except.bind, hq]
     · rw [hqv, hv, Stmts.writes, upd_append]
 
-/-- **A block body as one statement.** Unless Keccak-256 has a collision: for a block whose
+/-- **A block body as one statement.** For a block whose
 transactions decode to `txs` under its fork's rules, statements for every operation of its body
 (`Body.operations`: the pre-execution system calls, the transactions, the withdrawals, the
 request calls, the access-list steps) that fit the log from its `before` entries, starting from
 the empty block output, over a parent whose state agrees with the `before` entries: Jaune's
 `Block.runBody` succeeds, and the view of the state after is the parent's updated by every write
-in order.
+in order; or two of what the statements hash along the fold collide.
 
 Who discharges the hypotheses: `hdec` is the block's decoding (Jaune's own, run on the block);
 `ss` are the operations' statements (`TxStmt.op` for transactions; `withdrawalsStmt` for
@@ -354,11 +390,13 @@ theorem runBody_view {fork : Fork} {parent : BlockChain} {blk : Block} {txs : Li
     (ss : Stmts X (initBlockContext fork parent blk.header)
       (Body.operations (initBlockContext fork parent blk.header) txs blk.ommers blk.withdrawals))
     (before : List (Key × Val)) (P : BlockOutput → Prop) (hfit : ss.Fits before P) (hP : P BlockOutput.init)
-    (hbefore : ∀ k v, look before k = some v → view parent.state k = v) (hc : ¬ Collision)
+    (hbefore : ∀ k v, look before k = some v → view parent.state k = v)
     (hR : Rules (initBlockContext fork parent blk.header).rules) (hI : StateOk X parent.state) :
-    ∃ q, Block.runBody fork parent blk = .ok q ∧ view q.state = upd (view parent.state) ss.writes := by
-  obtain ⟨q, hq, hv⟩ := fold_view hc hR ss before P (Body.Prefix.init parent.state) hI hfit hP hbefore
-  refine ⟨q, ?_, hv⟩
+    Clash (ss.seenAlong (Body.Prefix.init parent.state)) ∨
+      ∃ q, Block.runBody fork parent blk = .ok q ∧ view q.state = upd (view parent.state) ss.writes := by
+  rcases fold_view hR ss before P (Body.Prefix.init parent.state) hI hfit hP hbefore with hc | ⟨q, hq, hv⟩
+  · exact .inl hc
+  refine .inr ⟨q, ?_, hv⟩
   rw [Block.runBody_eq_runStreaming]
   simp only [Body.runStreaming, hdec, bind, Except.bind, hq]
 
@@ -482,11 +520,11 @@ theorem memValid_iff_keys : ∀ (t : List (List (Key × Val) × List (Key × Val
 /-! ## Code hashes
 
 A key's word holds an account's code as Keccak-256 of its bytes: the hash of no code is the code
-of no bytes, unless Keccak-256 has a collision. A plain transfer's statement on these views is
+of no bytes, unless that code and the empty one collide. A plain transfer's statement on these views is
 `TxPlainTmpl.plainStmt`. -/
 
-theorem code_size_of_kec {acc : Account} (h : kec acc.code.data.toList = kec []) (hc : ¬ Collision) :
-    acc.code.size = 0 := by
+theorem code_size_of_kec {acc : Account} (h : kec acc.code.data.toList = kec [])
+    (hc : ¬ Clash [acc.code.data.toList, []]) : acc.code.size = 0 := by
   rw [code_eq_of_kec (c' := .empty) h hc]; rfl
 
 theorem kec_code_of_size {c : ByteArray} (h : c.size = 0) : kec c.data.toList = kec [] := by
@@ -601,7 +639,8 @@ def withdrawalsStmt (block : BlockContext) (ws : List Withdrawal) (index : Nat) 
   writes := wdWrites cur ws
   pre := Q
   post := Q
-  run := fun _ p hI hr hQp => by
+  seen := fun _ => []
+  run := fun p hI hr hQp _ => by
     refine ⟨_, rfl, hQ _ _ _ hQp, ?_⟩
     refine view_processWithdrawals ws cur p.state hI hok fun w hw => ?_
     have := hr _ (List.mem_map_of_mem (f := fun w => (Key.acct w.address, Val.acct (cur w.address))) hw)

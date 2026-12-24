@@ -28,6 +28,7 @@ transaction's accesses from the root's accessed sets.
 
 namespace Dreggference.Evm.Sym
 open Jaune Dreggference.Evm.BlockLog Dreggference.Evm.StateTrie
+open Dreggference.Finality.History (Raw)
 set_option autoImplicit false
 
 /-! ## The warm replay, one access at a time -/
@@ -231,16 +232,100 @@ leaves no account empty and whose accesses (transfer, then its own) replay on th
 checkpoint's world to `g` and on its checkpoint's warm view to `wc` is settled by `sub` to a result
 whose gas left and refund are its published ending `cend`, and a settled success leaves the world
 whose view is `g` and accessed sets whose warm view is `wc`. -/
-def ChildOkW (subOk : Nat → Frame → Prop) (sub : Nat → Frame → Option (Except Fault Frame.Result))
-    (subAcc : Nat → Frame → List Acc) (cend : Nat → Frame → Nat × Int) (block : BlockContext) : Prop :=
+def ChildOkW (Q : List Raw) (subOk : Nat → Frame → Prop) (sub : Nat → Frame → Option (Except Fault Frame.Result))
+    (subAcc : Nat → Frame → List Acc) (subCodes : Nat → Frame → List Raw) (cend : Nat → Frame → Nat × Int)
+    (block : BlockContext) : Prop :=
   ∀ (i : Nat) (child : Frame) (Wc We : AcctW) (g : Key → Val) (wc : Key → Bool), child.message.kind = .call →
-    child.message.context.block = block → subOk i child → XferOk child.message Wc We →
+    child.message.context.block = block → subOk i child → (∀ x ∈ subCodes i child, x ∈ Q) → XferOk child.message Wc We →
     Acc.steps (view child.checkpoint.world.state) (xferAcc child.message Wc We ++ subAcc i child) = some g →
     Acc.wsteps (warmOf child.checkpoint.substate) (xferAcc child.message Wc We ++ subAcc i child) = some wc →
     ∃ x, sub i child = some x ∧
       (∀ r, x = .ok r → r.gasLeft = (cend i child).1 ∧ refundOf r = (cend i child).2) ∧
       ∀ r, x = .ok r → r.failed = false →
         (∃ w, resWorld r = some w ∧ view w.state = g) ∧ ∃ u, resSub r = some u ∧ warmOf u = wc
+
+/-! ## The codes a frame's run compares with words
+
+A frame's proof reads an account's code only through its code hash; where its run needs the code
+itself (a call's code address, `EXTCODESIZE`, `EXTCODEHASH`), the words publish the bytes, and the
+walk uses that the published bytes and the code of the account in the world the instruction runs in
+do not collide. `Tree.codes` lists those byte strings along the run: at each such instruction the
+account's code in its world and the published code, and the children's lists. -/
+
+/-- The codes a call's outcome contributes: the child's (`subCodes`) and the frame's after it
+resumes (`go`), or the frame's after a call that settles at once. -/
+def callCodes (subCodes : Nat → Frame → List Raw) (sub : Nat → Frame → Option (Except Fault Frame.Result))
+    (rules : ForkRules) (i : Nat) (go : Frame.State → List Raw) : MessageOp.Outcome → List Raw
+  | .done (.error _) => []
+  | .done (.ok s) => go s
+  | .spawn child p => subCodes i child ++
+    match sub i child with
+    | none => []
+    | some x =>
+      match resumeCaller rules child p x with
+      | .error _ => []
+      | .ok s => go s
+
+/-- **The codes a frame's run compares with words**, along the run of `t` from `e` (as `Tree.acc`
+walks it): at an observing instruction of an account's code, that account's code in the world the
+instruction runs in and the published code (`Words.ocode`); at a call, the code address's code in
+the caller's world and the published code (`Words.ccode`), and the child's (`subCodes`). -/
+def Tree.codes (subCodes : Nat → Frame → List Raw) (sub : Nat → Frame → Option (Except Fault Frame.Result))
+    (wd : Words) (env : Env) : Tree → Frame.State → List Raw
+  | .charge n k, e =>
+    if n ≤ e.machine.gasLeft then k.codes subCodes sub wd env (setGas e (e.machine.gasLeft - n)) else []
+  | .grow n sz rs k, e =>
+    if (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) ≤ e.machine.gasLeft then
+      k.codes subCodes sub wd env
+        (setGas e (e.machine.gasLeft - (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2)))))
+    else []
+  | .growR n w b len sz rs k, e =>
+    if (n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+        expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))) ≤ e.machine.gasLeft then
+      k.codes subCodes sub wd env (setGas e (e.machine.gasLeft - (n + w * ceilDiv (len.eval env).toNat 32 +
+        b * (len.eval env).toNat + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat)))))
+    else []
+  | .sload key k, e =>
+    match effStep env.ctx .sload [key.eval env] e with
+    | .ok e' => k.codes subCodes sub wd env e'
+    | .error _ => []
+  | .sstore key val k, e =>
+    match effStep env.ctx .sstore [key.eval env, val.eval env] e with
+    | .ok e' => k.codes subCodes sub wd env e'
+    | .error _ => []
+  | .log topics data k, e =>
+    if env.ctx.isStatic then []
+    else k.codes subCodes sub wd env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩)
+  | .logR topics h x l k, e =>
+    if env.ctx.isStatic then []
+    else k.codes subCodes sub wd env (e.addLog ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env h x l⟩)
+  | .branch c nz z, e =>
+    if c.eval env = 0 then z.codes subCodes sub wd env e else nz.codes subCodes sub wd env e
+  | .guard c d k, e => if decide (c.eval env ≠ 0) = d then k.codes subCodes sub wd env e else []
+  | .eff op args out k, e =>
+    match effRun env.ctx op (args.map (·.eval env)) e with
+    | .error _ => []
+    | .ok (e', _) =>
+      (match obsKey env.ctx op (args.map (·.eval env)), out with
+       | some (.acct a), [i] => [(e.world.state.get a).code.data.toList, (wd.ocode i).data.toList]
+       | _, _ => []) ++
+      k.codes subCodes sub wd env e'
+  | .extcopy args msize _ k, e =>
+    match PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy with
+    | .error _ => []
+    | .ok s => k.codes subCodes sub wd env (strip s)
+  | .call op args msize input i _ k, e =>
+    let vs := args.map (·.eval env)
+    (e.world.state.get (vs.getD 1 0).toAddress).code.data.toList :: (wd.ccode i).data.toList ::
+      callCodes subCodes sub env.ctx.block.rules i (fun s => k.codes subCodes sub wd env (strip s))
+        (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op)
+  | .callR op args msize h i k, e =>
+    let vs := args.map (·.eval env)
+    (e.world.state.get (vs.getD 1 0).toAddress).code.data.toList :: (wd.ccode i).data.toList ::
+      callCodes subCodes sub env.ctx.block.rules i (fun s => k.codes subCodes sub wd env (strip s))
+        (MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0)
+          ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))) op)
+  | _, _ => []
 
 /-! ## The fused walk -/
 
@@ -269,15 +354,17 @@ theorem resWarm_keep {cp : Substate} {r : Frame.Result} {wc : Key → Bool}
 memory range), its outcome `o` on the bare state `b` (the caller's world), the meter's gauge after it
 `cm`, and the condition `cond` the state the caller resumes with is checked against (the status word
 and return data). -/
-theorem acc_gas_call (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub : Nat → Frame → Option (Except Fault Frame.Result)}
-    {subAcc : Nat → Frame → List Acc} {cend : Nat → Frame → Nat × Int} {wd : Words} {env : Env} {orig : U256 → U256}
-    (hp : Priced env.ctx.block.rules) (hch : ChildOkW subOk sub subAcc cend env.ctx.block)
+theorem acc_gas_call {Q : List Raw} (nb : ¬ Clash Q) (h0 : ([] : Raw) ∈ Q)
+    {subOk : Nat → Frame → Prop} {sub : Nat → Frame → Option (Except Fault Frame.Result)}
+    {subAcc : Nat → Frame → List Acc} {subCodes : Nat → Frame → List Raw} {cend : Nat → Frame → Nat × Int}
+    {wd : Words} {env : Env} {orig : U256 → U256}
+    (hp : Priced env.ctx.block.rules) (hch : ChildOkW Q subOk sub subAcc subCodes cend env.ctx.block)
     {op : MessageOp} {vs : List U256} {i : Nat} {k : Tree} {G : Gauge} {cm : Option Gauge} {e b : Frame.State}
     {g : Key → Val} {w' : Key → Bool} {o : MessageOp.Outcome} {cond : Frame.State → Prop} [DecidablePred cond]
     (ih : ∀ (G : Gauge) (e : Frame.State) (g : Key → Val) (w' : Key → Bool),
       k.Linked subOk sub wd env e → Acc.steps (view e.world.state) (k.acc subAcc sub wd env orig G e) = some g →
       Acc.wsteps (warmOf e.substate) (k.acc subAcc sub wd env orig G e) = some w' →
-      k.GasRest sub env orig cend G e →
+      k.GasRest sub env orig cend G e → (∀ x ∈ k.codes subCodes sub wd env e, x ∈ Q) →
       k.GasMatch sub env orig cend G e ∧ k.Observed sub env e ∧ k.ChildEnds sub env cend e ∧
         k.runWith sub env e ≠ .fault ∧
         ∀ out s, k.runWith sub env e = .finished out s → view s.world.state = g ∧ warmOf s.substate = w')
@@ -317,7 +404,9 @@ theorem acc_gas_call (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
     (hr : CallMatch sub env cend i (fun s => k.GasRest sub env orig cend (cm.getD G) s) o)
     (hpost : CallPost b o) (hb : b.world = e.world)
     (hsubp : CallSubPost (callSub env.ctx.block.rules e.world.state (vs.getD 1 0).toAddress e.substate) o)
-    (hctx : ∀ child p, o = .spawn child p → child.message.context.block = env.ctx.block) :
+    (hctx : ∀ child p, o = .spawn child p → child.message.context.block = env.ctx.block)
+    (hq : ∀ x ∈ (e.world.state.get (vs.getD 1 0).toAddress).code.data.toList :: (wd.ccode i).data.toList ::
+      callCodes subCodes sub env.ctx.block.rules i (fun s => k.codes subCodes sub wd env (strip s)) o, x ∈ Q) :
     (CallWords env vs i e ∧
       CallMatch sub env cend i (fun s => ∀ G', cm = some G' → k.GasMatch sub env orig cend G' s) o) ∧
     (match (generalizing := false) o with
@@ -353,14 +442,16 @@ theorem acc_gas_call (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
   obtain ⟨hcv, hs⟩ := steps_callReads hs
   have hW : acctW (e.world.state.get (vs.getD 1 0).toAddress) = wd.code i := by
     simp only [view, Val.acct.injEq] at hcv; exact hcv
+  have hq1 := hq _ (List.mem_cons_self ..)
+  have hq2 := hq _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))
   have hcode : (e.world.state.get (vs.getD 1 0).toAddress).code = wd.ccode i :=
-    code_eq_of_kec ((congrArg AcctW.code hW).trans hkc.symm) hc
+    code_eq_of_kec ((congrArg AcctW.code hW).trans hkc.symm) (noPair nb hq1 hq2)
   have hdlw : delegateOf env.ctx.block.rules e.world.state (vs.getD 1 0).toAddress =
       delegateW env.ctx.block.rules wd i := by
     unfold delegateOf delegateW; rw [hcode]
   have hemp : env.gas.empty i = decide ((e.world.state.get (vs.getD 1 0).toAddress).isEmpty) := by
     rw [hemp', ← hW]
-    exact decide_eq_decide.mpr (acctW_empty_iff hc).symm
+    exact decide_eq_decide.mpr (acctW_empty_iff (noPair nb hq1 h0)).symm
   have hdel : (env.gas.dcold i).isSome =
       (delegateOf env.ctx.block.rules e.world.state (vs.getD 1 0).toAddress).isSome := by
     rw [hdlw]; exact hdel'
@@ -418,6 +509,7 @@ theorem acc_gas_call (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
     have hwu : (strip s).substate = callSub env.ctx.block.rules e.world.state (vs.getD 1 0).toAddress e.substate := hsubp
     rw [← hwu] at hwcs
     obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hk hs hwcs hr
+      (fun x hx => hq x (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx)))
     refine ⟨⟨hcw, hf1, hf2, fun G' hG => by rw [hG] at hm; exact hm⟩, ⟨hloc, ho⟩, hce, ?_, ?_⟩ <;>
       simp only [if_pos hloc]
     · exact hf
@@ -432,7 +524,8 @@ theorem acc_gas_call (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
     have hw1m := hw1
     rw [wsteps_xferAcc] at hw1m
     rw [← hsubp] at hw1
-    obtain ⟨x, hx, hgx, hwld⟩ := hch i child (wd.caller i) (wd.callee i) g1 wc hkind (hctx child p rfl) hsubOk hxok hs1 hw1
+    obtain ⟨x, hx, hgx, hwld⟩ := hch i child (wd.caller i) (wd.callee i) g1 wc hkind (hctx child p rfl) hsubOk
+      (fun y hy => hq y (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_append_left _ hy)))) hxok hs1 hw1
     obtain ⟨⟨r, rfl⟩, hafter⟩ := hres _ hx
     obtain ⟨hgl, hrf⟩ := hgx r rfl
     rw [hx] at hs2 hw2
@@ -473,6 +566,8 @@ theorem acc_gas_call (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
         rw [hww, resWarm_keep (by rw [hsubp]; exact Acc.wsteps_mono _ _ _ hw1m) (fun hf => (hwld r rfl hf).2), hsubp]
         exact hw2
       obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hk hview hwarm (hr _ hx s' hrc)
+        (fun y hy => hq y (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_append_right _
+          (by simp only [hx, hrc]; exact hy)))))
       refine ⟨⟨hcw, hf1, hcg, hcr, fun x' hx' s h => ?_⟩,
         ⟨.ok r, hx, fun s h => (by rw [hrc] at h; cases h; exact ⟨hloc, ho⟩)⟩,
         fun x' hx' => (by
@@ -485,8 +580,8 @@ theorem acc_gas_call (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
       · exact hv
 
 /-- **A frame's accesses replaying on the view and on the warm view settle its gas words, its
-observations, its children's endings and its world.** Unless Keccak-256 has a collision, under rules
-with EIP-2929 access and one gas dimension: along the linked run of a metered tree `t` from `e`, with
+observations, its children's endings and its world.** Unless two of the codes the run compares
+with words collide (`Tree.codes`, among `Q`), under rules with EIP-2929 access and one gas dimension: along the linked run of a metered tree `t` from `e`, with
 the gauge `G` threaded as the meter threads it, if the frame's accesses replay on the view of `e`'s
 world to `g` and on the warm view of `e`'s accessed sets to `w'`, the residual gas words hold
 (`Tree.GasRest`) and the children are settled as `ChildOkW` says, then the gas words are the run's
@@ -499,13 +594,15 @@ Who discharges the hypotheses: `hs`, `hw`, the block's read/write table (the fra
 rows, words and warmth); `hl`, the frame-to-table links, the code table and the call records; `hr`,
 the table's first reads (original words), the callee's account words and the call records; `hmt`,
 the receiver evaluating `Tree.metered`; `hch`, the children's own statements (`KeyTree.acc_view`). -/
-theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub : Nat → Frame → Option (Except Fault Frame.Result)}
-    {subAcc : Nat → Frame → List Acc} {cend : Nat → Frame → Nat × Int} {wd : Words} {env : Env} {orig : U256 → U256}
-    (hp : Priced env.ctx.block.rules) (hch : ChildOkW subOk sub subAcc cend env.ctx.block) :
+theorem Tree.acc_gas {Q : List Raw} (nb : ¬ Clash Q) (h0 : ([] : Raw) ∈ Q)
+    {subOk : Nat → Frame → Prop} {sub : Nat → Frame → Option (Except Fault Frame.Result)}
+    {subAcc : Nat → Frame → List Acc} {subCodes : Nat → Frame → List Raw} {cend : Nat → Frame → Nat × Int}
+    {wd : Words} {env : Env} {orig : U256 → U256}
+    (hp : Priced env.ctx.block.rules) (hch : ChildOkW Q subOk sub subAcc subCodes cend env.ctx.block) :
     ∀ (t : Tree) (G : Gauge) (e : Frame.State) (g : Key → Val) (w' : Key → Bool), t.metered = true →
       t.Linked subOk sub wd env e → Acc.steps (view e.world.state) (t.acc subAcc sub wd env orig G e) = some g →
       Acc.wsteps (warmOf e.substate) (t.acc subAcc sub wd env orig G e) = some w' →
-      t.GasRest sub env orig cend G e →
+      t.GasRest sub env orig cend G e → (∀ x ∈ t.codes subCodes sub wd env e, x ∈ Q) →
       t.GasMatch sub env orig cend G e ∧ t.Observed sub env e ∧ t.ChildEnds sub env cend e ∧
         t.runWith sub env e ≠ .fault ∧
         ∀ out s, t.runWith sub env e = .finished out s → view s.world.state = g ∧ warmOf s.substate = w' := by
@@ -514,12 +611,13 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
   intro t
   induction t with
   | charge n k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered] at hmt
     simp only [Tree.acc] at hs hw
+    simp only [Tree.codes] at hq
     by_cases hn : n ≤ e.machine.gasLeft
-    · rw [if_pos hn] at hs hw
-      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt (hl hn) hs hw (hr hn)
+    · rw [if_pos hn] at hs hw hq
+      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt (hl hn) hs hw (hr hn) hq
       refine ⟨fun _ => hm, fun _ => ho, fun _ => hce, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
       · exact hf
       · exact hv
@@ -528,12 +626,13 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
       · intro h; cases h
       · intro _ _ h; cases h
   | grow n sz rs k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered] at hmt
     simp only [Tree.acc] at hs hw
+    simp only [Tree.codes] at hq
     by_cases hn : (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) ≤ e.machine.gasLeft
-    · rw [if_pos hn] at hs hw
-      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt (hl hn) hs hw (hr hn)
+    · rw [if_pos hn] at hs hw hq
+      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt (hl hn) hs hw (hr hn) hq
       refine ⟨fun _ => hm, fun _ => ho, fun _ => hce, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
       · exact hf
       · exact hv
@@ -542,13 +641,14 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
       · intro h; cases h
       · intro _ _ h; cases h
   | growR n w b len sz rs k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered] at hmt
     simp only [Tree.acc] at hs hw
     by_cases hn : (n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
         expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))) ≤ e.machine.gasLeft
-    · rw [if_pos hn] at hs hw
-      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt (hl hn) hs hw (hr hn)
+    · simp only [Tree.codes] at hq
+      rw [if_pos hn] at hs hw hq
+      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt (hl hn) hs hw (hr hn) hq
       refine ⟨fun _ => hm, fun _ => ho, fun _ => hce, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
       · exact hf
       · exact hv
@@ -557,7 +657,7 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
       · intro h; cases h
       · intro _ _ h; cases h
   | sload key k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered] at hmt
     simp only [Tree.acc] at hs hw
     rw [steps_touch] at hs
@@ -570,10 +670,11 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
       · intro _ _ h; cases h
     | ok e' =>
       rw [he] at hs hw
+      simp only [Tree.codes, he] at hq
       obtain ⟨_, hs'⟩ := steps_rd hs
       rw [← effStep_state he (by intro h; cases h)] at hs'
       rw [wsteps_rd, ← effStep_sload_warm hacc he] at hw
-      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ e' g w' hmt (hl e' he) hs' hw (hr e' he)
+      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ e' g w' hmt (hl e' he) hs' hw (hr e' he) hq
       refine ⟨⟨hwk.symm, fun e'' h G' hG => ?_⟩, fun e'' h => (by rw [he] at h; cases h; exact ho),
         fun e'' h => (by rw [he] at h; cases h; exact hce), ?_, ?_⟩
       · rw [he] at h; cases h; rw [hG] at hm; exact hm
@@ -581,7 +682,7 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
       · exact hf
       · exact hv
   | sstore key val k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered] at hmt
     obtain ⟨hor, hr⟩ := hr
     simp only [Tree.acc] at hs hw
@@ -600,7 +701,8 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
     | ok e' =>
       rw [he, steps_wr, ← view_setStorageValue, ← effStep_sstore_state he] at hs
       rw [he, wsteps_wr, ← effStep_sstore_warm hp he] at hw
-      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ e' g w' hmt (hl e' he) hs hw (hr e' he)
+      simp only [Tree.codes, he] at hq
+      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ e' g w' hmt (hl e' he) hs hw (hr e' he) hq
       refine ⟨fun hst => ⟨hwk.symm, hcur', hor hst, fun e'' h G' hG => ?_⟩,
         fun e'' h => (by rw [he] at h; cases h; exact ho), fun e'' h => (by rw [he] at h; cases h; exact hce), ?_, ?_⟩
       · rw [he] at h; cases h; rw [hG] at hm; exact hm
@@ -608,7 +710,7 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
       · exact hf
       · exact hv
   | log topics data k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered] at hmt
     simp only [Tree.acc] at hs hw
     cases hst : env.ctx.isStatic with
@@ -620,12 +722,13 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
     | false =>
       simp only [hst, Bool.false_eq_true, ite_false] at hs hw
       rw [← warmOf_addLog e ⟨env.ctx.recipient, topics.map (·.eval env), data.bytes env⟩] at hw
-      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt (hl hst) hs hw (hr hst)
+      simp only [Tree.codes, hst, Bool.false_eq_true, ite_false] at hq
+      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt (hl hst) hs hw (hr hst) hq
       refine ⟨fun _ => hm, fun _ => ho, fun _ => hce, ?_, ?_⟩ <;> simp only [Tree.runWith, hst, Bool.false_eq_true, ite_false]
       · exact hf
       · exact hv
   | logR topics hm x l k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered] at hmt
     simp only [Tree.acc] at hs hw
     cases hst : env.ctx.isStatic with
@@ -637,33 +740,36 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
     | false =>
       simp only [hst, Bool.false_eq_true, ite_false] at hs hw
       rw [← warmOf_addLog e ⟨env.ctx.recipient, topics.map (·.eval env), Mem.range env hm x l⟩] at hw
-      obtain ⟨hm', ho, hce, hf, hv⟩ := ih _ _ g w' hmt (hl hst) hs hw (hr hst)
+      simp only [Tree.codes, hst, Bool.false_eq_true, ite_false] at hq
+      obtain ⟨hm', ho, hce, hf, hv⟩ := ih _ _ g w' hmt (hl hst) hs hw (hr hst) hq
       refine ⟨fun _ => hm', fun _ => ho, fun _ => hce, ?_, ?_⟩ <;> simp only [Tree.runWith, hst, Bool.false_eq_true, ite_false]
       · exact hf
       · exact hv
   | branch c nz z ihnz ihz =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered, Bool.and_eq_true] at hmt
     simp only [Tree.acc] at hs hw
     simp only [Tree.Linked] at hl
     simp only [Tree.GasRest] at hr
+    simp only [Tree.codes] at hq
     simp only [Tree.GasMatch, Tree.Observed, Tree.ChildEnds, Tree.runWith]
-    by_cases h0 : c.eval env = 0
-    · rw [if_pos h0] at hs hw hl hr ⊢; rw [if_pos h0, if_pos h0, if_pos h0]
-      exact ihz G e g w' hmt.2 hl hs hw hr
-    · rw [if_neg h0] at hs hw hl hr ⊢; rw [if_neg h0, if_neg h0, if_neg h0]
-      exact ihnz G e g w' hmt.1 hl hs hw hr
+    by_cases hz0 : c.eval env = 0
+    · rw [if_pos hz0] at hs hw hl hr hq ⊢; rw [if_pos hz0, if_pos hz0, if_pos hz0]
+      exact ihz G e g w' hmt.2 hl hs hw hr hq
+    · rw [if_neg hz0] at hs hw hl hr hq ⊢; rw [if_neg hz0, if_neg hz0, if_neg hz0]
+      exact ihnz G e g w' hmt.1 hl hs hw hr hq
   | guard c d k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered] at hmt
     obtain ⟨hd, hl⟩ := hl
     simp only [Tree.acc, if_pos hd] at hs hw
-    obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ e g w' hmt hl hs hw hr
+    simp only [Tree.codes, if_pos hd] at hq
+    obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ e g w' hmt hl hs hw hr hq
     refine ⟨hm, ⟨hd, ho⟩, hce, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hd]
     · exact hf
     · exact hv
   | eff op args out k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered, Bool.and_eq_true] at hmt
     obtain ⟨hsh, hmt⟩ := hmt
     have hsh' : effMetered op (args.map (Expr.eval env)).length out.length = true := by
@@ -690,6 +796,7 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
       obtain ⟨e', outs⟩ := p
       rw [he] at hs hw
       dsimp only at hs hw
+      simp only [Tree.codes, he] at hq
       obtain ⟨hlink, hk⟩ := hl e' outs he
       have hwst := effRun_state he hop
       rw [← effRun_warm hacc hsh' he] at hw
@@ -706,12 +813,23 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
         | some key =>
           rcases out with _ | ⟨i, _ | ⟨i', rest⟩⟩
           · simp only [hkey] at hlink hs hw; exact ⟨hlink, by simpa using hs, by simpa using hw⟩
-          · simp only [hkey, List.cons_append, List.nil_append] at hlink hs hw
+          · simp only [hkey, List.cons_append, List.nil_append] at hlink hs hw hq
             obtain ⟨hrd, hs'⟩ := steps_rd hs
             rw [wsteps_rd] at hw
-            exact ⟨by rw [effRun_obs hc hkey hrd hlink he]; rfl, hs', hw⟩
+            have hobs : ∀ a : Address, key = .acct a →
+                ¬ Clash [(e.world.state.get a).code.data.toList, (wd.ocode i).data.toList, []] := by
+              intro a ha cl
+              subst ha
+              exact nb (cl.mono fun x hx => by
+                simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx
+                rcases hx with rfl | rfl | rfl
+                · exact hq _ (List.mem_cons_self ..)
+                · exact hq _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))
+                · exact h0)
+            exact ⟨by rw [effRun_obs hobs hkey hrd hlink he]; rfl, hs', hw⟩
           · simp only [hkey] at hlink hs hw; exact ⟨hlink, by simpa using hs, by simpa using hw⟩
       obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ e' g w' hmt hk hout.2.1 hout.2.2 (hr e' outs he)
+        (fun x hx => hq x (List.mem_append_right _ hx))
       refine ⟨⟨hc1, hc2, fun e'' outs' h G' hG => ?_⟩, fun e'' outs' h => (by rw [he] at h; cases h; exact ⟨hout.1, ho⟩),
         fun e'' outs' h => (by rw [he] at h; cases h; exact hce), ?_, ?_⟩
       · rw [he] at h; cases h; rw [hG] at hm; exact hm
@@ -719,7 +837,7 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
       · exact hf
       · exact hv
   | extcopy args msize j k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
     obtain ⟨hlen, hmt⟩ := hmt
     simp only [Tree.acc, List.cons_append] at hs hw
@@ -740,12 +858,13 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
     | ok s =>
       rw [he] at hs hw
       dsimp only at hs hw
+      simp only [Tree.codes, he] at hq
       obtain ⟨hcp, hk⟩ := hl s he
       have hw0 := stepCore_state he (by intro h; cases h)
       have hws : (strip s).world.state = e.world.state := hw0
       rw [← hws] at hs
       rw [← extcopy_warm hacc (by rw [List.length_map]; exact hlen) he] at hw
-      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt hk hs hw (hr s he)
+      obtain ⟨hm, ho, hce, hf, hv⟩ := ih _ _ g w' hmt hk hs hw (hr s he) hq
       refine ⟨⟨hcj, fun s' h G' hG => ?_⟩, fun s' h => (by rw [he] at h; cases h; exact ⟨hcp, ho⟩),
         fun s' h => (by rw [he] at h; cases h; exact hce), ?_, ?_⟩
       · rw [he] at h; cases h; rw [hG] at hm; exact hm
@@ -753,27 +872,29 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
       · exact hf
       · exact hv
   | call op args msize input i n k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
     obtain ⟨hlen, hmt⟩ := hmt
     obtain ⟨⟨m, hm⟩, hcc, hl⟩ := hl
     simp only [Tree.acc, hm, List.append_assoc] at hs hw
     simp only [Tree.GasMatch, Tree.Observed, Tree.ChildEnds, Tree.runWith]
-    exact acc_gas_call hc hp hch (fun G e g w' => ih G e g w' hmt) hl hs hw hcc hr
+    simp only [Tree.codes] at hq
+    exact acc_gas_call nb h0 hp hch (fun G e g w' => ih G e g w' hmt) hl hs hw hcc hr
       (step_callPost hsg hm _) rfl (step_callSub hp (n := args.length) hlen _ (by simp [bareCall, Frame.State.withMachine]))
-      (fun _ _ h => (MessageOp.step_spawn_context h).1)
+      (fun _ _ h => (MessageOp.step_spawn_context h).1) hq
   | callR op args msize hm' i k ih =>
-    intro G e g w' hmt hl hs hw hr
+    intro G e g w' hmt hl hs hw hr hq
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
     obtain ⟨hlen, hmt⟩ := hmt
     obtain ⟨⟨m, hm⟩, hcc, hl⟩ := hl
     simp only [Tree.acc, hm, List.append_assoc] at hs hw
     simp only [Tree.GasMatch, Tree.Observed, Tree.ChildEnds, Tree.runWith]
-    exact acc_gas_call hc hp hch (fun G e g w' => ih G e g w' hmt) hl hs hw hcc hr
+    simp only [Tree.codes] at hq
+    exact acc_gas_call nb h0 hp hch (fun G e g w' => ih G e g w' hmt) hl hs hw hcc hr
       (step_callPost hsg hm _) rfl (step_callSub hp (n := args.length) hlen _ (by simp [bareCall, Frame.State.withMachine]))
-      (fun _ _ h => (MessageOp.step_spawn_context h).1)
+      (fun _ _ h => (MessageOp.step_spawn_context h).1) hq
   | ret d len =>
-    intro G e g w' _ hl hs hw _
+    intro G e g w' _ hl hs hw _ _
     simp only [Tree.acc] at hs hw
     have h1 := steps_nil hs
     have h2 := wsteps_nil hw
@@ -781,12 +902,12 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
     · intro h; cases h
     · intro _ _ h; cases h; exact ⟨h1.symm, h2.symm⟩
   | revert d len =>
-    intro G e g w' _ hl hs hw _
+    intro G e g w' _ hl hs hw _ _
     refine ⟨trivial, trivial, trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
     · intro h; cases h
     · intro _ _ h; cases h
   | stop =>
-    intro G e g w' _ hl hs hw _
+    intro G e g w' _ hl hs hw _ _
     simp only [Tree.acc] at hs hw
     have h1 := steps_nil hs
     have h2 := wsteps_nil hw
@@ -795,12 +916,12 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
     · intro _ _ h; cases h; exact ⟨h1.symm, h2.symm⟩
   | selfdestruct _ _ => intro _ _ _ _ _ hl; exact hl.elim
   | invalid =>
-    intro G e g w' _ hl hs hw _
+    intro G e g w' _ hl hs hw _ _
     refine ⟨trivial, trivial, trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
     · intro h; cases h
     · intro _ _ h; cases h
   | retR hm x l =>
-    intro G e g w' _ hl hs hw _
+    intro G e g w' _ hl hs hw _ _
     simp only [Tree.acc] at hs hw
     have h1 := steps_nil hs
     have h2 := wsteps_nil hw
@@ -808,7 +929,7 @@ theorem Tree.acc_gas (hc : ¬ Collision) {subOk : Nat → Frame → Prop} {sub :
     · intro h; cases h
     · intro _ _ h; cases h; exact ⟨h1.symm, h2.symm⟩
   | revertR _ _ _ =>
-    intro G e g w' _ hl hs hw _
+    intro G e g w' _ hl hs hw _ _
     refine ⟨trivial, trivial, trivial, ?_, ?_⟩ <;> simp only [Tree.runWith]
     · intro h; cases h
     · intro _ _ h; cases h
@@ -841,6 +962,20 @@ noncomputable def KeyTree.acc : KeyTree → Frame.Running → Option (List Acc)
 noncomputable def KeyTree.accAt : List KeyTree → Nat → Frame.Running → Option (List Acc)
   | [], _, _ => none
   | k :: ks, i, cr => if k.call = i then k.acc cr else KeyTree.accAt ks i cr
+end
+
+mutual
+/-- **The codes a call tree's frames compare with words**: each frame's `Tree.codes` along its
+linked run, a child's from the statement published for its call. -/
+noncomputable def KeyTree.codes : KeyTree → Frame.Running → List Raw
+  | .node k kids, cr => ((k.stmt cr).map fun (t, env) =>
+      t.codes (fun i child => match enter child with
+          | .done _ => []
+          | .run cr' => KeyTree.codesAt kids i cr')
+        (CallTree.sub (KeyTree.toCalls kids)) k.words env (strip cr.state)).getD []
+noncomputable def KeyTree.codesAt : List KeyTree → Nat → Frame.Running → List Raw
+  | [], _, _ => []
+  | k :: ks, i, cr => if k.call = i then k.codes cr else KeyTree.codesAt ks i cr
 end
 
 /-- A key tree's root frame's published gas words. -/
@@ -915,8 +1050,9 @@ theorem KeyTree.accAt_of_linked : ∀ (ks : List KeyTree) (i : Nat) (cr : Frame.
       exact KeyTree.accAt_of_linked ks i cr h
 
 mutual
-/-- **A call tree's accesses replaying on the view and the warm view settle every frame.** Unless
-Keccak-256 has a collision, under rules with EIP-2929 access and one gas dimension: for a running
+/-- **A call tree's accesses replaying on the view and the warm view settle every frame.** Unless two
+of the codes its frames compare with words collide (`KeyTree.codes`, among `Q`), under rules with
+EIP-2929 access and one gas dimension: for a running
 frame a key tree applies to, if the tree's frames are linked (with their gas rows and residual gas
 words) and its accesses replay on the view of the frame's world to `g` and on the warm view of the
 frame's accessed sets to `w'`, the call tree's result is neither `off` nor a fault, where it finishes
@@ -924,12 +1060,14 @@ the view of its world is `g` and the warm view of its accessed sets is `w'`, and
 root's published ending says (`FrameEnd.Res`: finished, reverted or halted, with the published gas
 left and refund). Every frame's gas words that a price reads of warmth, storage or cold accounts are
 its run's (`Tree.acc_gas`), so its meter is its gas (`SymMeter.Tree.meter_runWith`). -/
-theorem KeyTree.acc_view (hc : ¬ Collision) : ∀ (T : KeyTree) (cr : Frame.Running) (evs : List Acc)
+theorem KeyTree.acc_view {Q : List Raw} (nb : ¬ Clash Q) (h0 : ([] : Raw) ∈ Q) :
+    ∀ (T : KeyTree) (cr : Frame.Running) (evs : List Acc)
     (g : Key → Val) (w' : Key → Bool), Priced cr.context.block.rules → T.Linked cr → T.acc cr = some evs →
     Acc.steps (view cr.state.world.state) evs = some g → Acc.wsteps (warmOf cr.state.substate) evs = some w' →
+    (∀ x ∈ T.codes cr, x ∈ Q) →
     ∃ r, T.toCall.res cr = some r ∧ r ≠ .off ∧ r ≠ .fault ∧
       (∀ out s, r = .finished out s → view s.world.state = g ∧ warmOf s.substate = w') ∧ T.gw.fend.Res r
-  | .node k kids, cr, evs, g, w', hp, hl, ha, hs, hw => by
+  | .node k kids, cr, evs, g, w', hp, hl, ha, hs, hw, hTq => by
     simp only [KeyTree.acc] at ha
     obtain ⟨⟨t, env⟩, hst, hev⟩ := Option.map_eq_some_iff.mp ha
     subst hev
@@ -937,16 +1075,19 @@ theorem KeyTree.acc_view (hc : ¬ Collision) : ∀ (T : KeyTree) (cr : Frame.Run
     have hp' : Priced env.ctx.block.rules := by rw [henv]; exact hp
     have hsg' : env.ctx.block.rules.stateGas = none := hp'.stateGas
     obtain ⟨hlk, hM, hGR⟩ := hl t env hst
-    have hch : ChildOkW (fun i child => match enter child with
+    have hch : ChildOkW Q (fun i child => match enter child with
           | .done _ => True
           | .run cr' => KeyTree.LinkedAt kids i cr')
         (CallTree.sub (KeyTree.toCalls kids))
         (fun i child => match enter child with
           | .done _ => []
           | .run cr' => (KeyTree.accAt kids i cr').getD [])
+        (fun i child => match enter child with
+          | .done _ => []
+          | .run cr' => KeyTree.codesAt kids i cr')
         (KeyTree.cend kids) env.ctx.block := by
-      intro i child Wc We g' wc' hk hblk hx hok hs' hw'
-      dsimp only at hs' hw' hx
+      intro i child Wc We g' wc' hk hblk hx hcq hok hs' hw'
+      dsimp only at hs' hw' hx hcq
       rw [wsteps_xferAcc] at hw'
       cases hen : enter child with
       | done x =>
@@ -958,7 +1099,7 @@ theorem KeyTree.acc_view (hc : ¬ Collision) : ∀ (T : KeyTree) (cr : Frame.Run
         · subst hr; simp [KeyTree.cend, hen]
         · subst hr
           obtain ⟨w, ht, hw⟩ := enter_done_world hk hen hf
-          exact ⟨w, hw, view_transfer hc hok ht hs'⟩
+          exact ⟨w, hw, view_transfer hok ht hs'⟩
         · subst hr
           obtain ⟨u, hu, hwu⟩ := enter_done_warm hk hen hf
           exact ⟨u, hu, hwu.trans hwc.symm⟩
@@ -969,12 +1110,13 @@ theorem KeyTree.acc_view (hc : ¬ Collision) : ∀ (T : KeyTree) (cr : Frame.Run
         rw [hfa, Option.getD_some, steps_append] at hs'
         rw [hfa, Option.getD_some, ← enter_run_warm hen] at hw'
         obtain ⟨g1, hs1, hs2⟩ := Option.bind_eq_some_iff.mp hs'
-        have hv1 := view_transfer hc hok (enter_run_world hk hen) hs1
+        have hv1 := view_transfer hok (enter_run_world hk hen) hs1
         have hpc : Priced cr'.context.block.rules := by
           rw [(enter_run hen).2.1, hblk]; exact hp'
         rw [← hv1] at hs2
         obtain ⟨r, hr, hoff, hfault, hfin, fe, hfe, hfr⟩ :=
-          KeyTree.accAt_view hc kids i cr' evs' g' wc' hpc hx hfa hs2 hw'
+          KeyTree.accAt_view nb h0 kids i cr' evs' g' wc' hpc hx hfa hs2 hw'
+            (fun y hy => hcq y (by rw [hen]; exact hy))
         have hsub : ∀ x, Res.settled child r = some x → CallTree.sub (KeyTree.toCalls kids) i child = some x := by
           intro x hx'; simp only [CallTree.sub, hen, hr, Option.bind_some]; exact hx'
         have hgas : ∀ x, Res.settled child r = some x → ∀ res, x = .ok res →
@@ -1003,43 +1145,47 @@ theorem KeyTree.acc_view (hc : ¬ Collision) : ∀ (T : KeyTree) (cr : Frame.Run
         | fault => exact absurd rfl hfault
         | off => exact absurd rfl hoff
     obtain ⟨hGM, ho, hce, hf, hv⟩ :=
-      Tree.acc_gas hc hp' hch t k.gw.gauge0 (strip cr.state) g w' hM.1 hlk hs hw hGR
+      Tree.acc_gas nb h0 hp' hch t k.gw.gauge0 (strip cr.state) g w' hM.1 hlk hs hw hGR
+        (fun y hy => hTq y (by simp only [KeyTree.codes, hst, Option.map_some, Option.getD_some]; exact hy))
     obtain ⟨hg0, hr0, _⟩ := KeyFrame.stmt_gauge hst
     have hmo := Tree.meter_runWith _ env hp' k.gw.orig (KeyTree.cend kids) t k.gw.gauge0 (strip cr.state) hM.1
       hg0.symm hr0.symm hGM hce
     have hoff := Tree.runWith_ne_off _ env t _ ho
     exact ⟨_, by rw [KeyTree.toCall_res]; simp only [KeyTree.stmt, hst, Option.map_some], hoff, hf, hv,
       FrameGas.res hsg' hM hmo hoff⟩
-theorem KeyTree.accAt_view (hc : ¬ Collision) : ∀ (ks : List KeyTree) (i : Nat) (cr : Frame.Running)
+theorem KeyTree.accAt_view {Q : List Raw} (nb : ¬ Clash Q) (h0 : ([] : Raw) ∈ Q) :
+    ∀ (ks : List KeyTree) (i : Nat) (cr : Frame.Running)
     (evs : List Acc) (g : Key → Val) (w' : Key → Bool), Priced cr.context.block.rules →
     KeyTree.LinkedAt ks i cr → KeyTree.accAt ks i cr = some evs →
     Acc.steps (view cr.state.world.state) evs = some g → Acc.wsteps (warmOf cr.state.substate) evs = some w' →
+    (∀ x ∈ KeyTree.codesAt ks i cr, x ∈ Q) →
     ∃ r, CallTree.resAt (KeyTree.toCalls ks) i cr = some r ∧ r ≠ .off ∧ r ≠ .fault ∧
       (∀ out s, r = .finished out s → view s.world.state = g ∧ warmOf s.substate = w') ∧
       ∃ fe, KeyTree.endAt ks i cr = some fe ∧ fe.Res r
-  | [], _, _, _, _, _, _, h, _, _, _ => h.elim
-  | k :: ks, i, cr, evs, g, w', hp, hl, ha, hs, hw => by
+  | [], _, _, _, _, _, _, h, _, _, _, _ => h.elim
+  | k :: ks, i, cr, evs, g, w', hp, hl, ha, hs, hw, hcq => by
     simp only [KeyTree.LinkedAt] at hl
     simp only [KeyTree.accAt] at ha
+    simp only [KeyTree.codesAt] at hcq
     simp only [KeyTree.toCalls, CallTree.resAt, KeyTree.endAt]
     rw [KeyTree.idx_toCall]
     by_cases hi : k.call = i
-    · rw [if_pos hi] at hl ha ⊢
+    · rw [if_pos hi] at hl ha hcq ⊢
       rw [if_pos hi]
       obtain ⟨hst, hk⟩ := hl
-      obtain ⟨r, hr, h1, h2, h3, h4⟩ := KeyTree.acc_view hc k cr evs g w' hp hk ha hs hw
+      obtain ⟨r, hr, h1, h2, h3, h4⟩ := KeyTree.acc_view nb h0 k cr evs g w' hp hk ha hs hw hcq
       refine ⟨r, hr, h1, h2, h3, k.gw.fend, ?_, h4⟩
       cases hs' : k.stmt cr with
       | none => exact absurd hs' hst
       | some _ => simp only [Option.isSome_some, ite_true]
-    · rw [if_neg hi] at hl ha ⊢
+    · rw [if_neg hi] at hl ha hcq ⊢
       rw [if_neg hi]
-      exact KeyTree.accAt_view hc ks i cr evs g w' hp hl ha hs hw
+      exact KeyTree.accAt_view nb h0 ks i cr evs g w' hp hl ha hs hw hcq
 end
 
 /-- **A transaction's root frame is its call tree's result, its world and accessed sets are the
-replay of its accesses, and it ends as published.** Unless Keccak-256 has a collision, under rules
-with EIP-2929 access and one gas dimension: for a call tree of accepted keys whose frames are linked
+replay of its accesses, and it ends as published.** Unless two of the codes its frames compare
+with words collide (`KeyTree.codes`, among `Q`), under rules with EIP-2929 access and one gas dimension: for a call tree of accepted keys whose frames are linked
 (with their gas rows and residual gas words), if its accesses (frame granularity, `KeyTree.acc`)
 replay on the view of the root frame's world to `g` and on the warm view of its accessed sets to
 `w'`, then Jaune's `Frame.run` of the root equals the call tree's result, where it finishes the view
@@ -1054,13 +1200,13 @@ callees' account words, the call records' child endings); `ha`, `hs`, `hw`, the 
 table, which checks the accesses the frames publish as memory over the view and the warmth over the
 accessed sets (`Acc.net_iff` reduces the words to the transaction's net reads and surviving writes);
 `hp`, the fork. -/
-theorem keyTree_acc_run (hc : ¬ Collision) (T : KeyTree) (hacc : T.Accepted) (cr : Frame.Running)
-    {evs : List Acc} {g : Key → Val} {w' : Key → Bool} (hp : Priced cr.context.block.rules) (hl : T.Linked cr)
-    (ha : T.acc cr = some evs) (hs : Acc.steps (view cr.state.world.state) evs = some g)
-    (hw : Acc.wsteps (warmOf cr.state.substate) evs = some w') :
+theorem keyTree_acc_run {Q : List Raw} (nb : ¬ Clash Q) (h0 : ([] : Raw) ∈ Q) (T : KeyTree) (hacc : T.Accepted)
+    (cr : Frame.Running) {evs : List Acc} {g : Key → Val} {w' : Key → Bool} (hp : Priced cr.context.block.rules)
+    (hl : T.Linked cr) (ha : T.acc cr = some evs) (hs : Acc.steps (view cr.state.world.state) evs = some g)
+    (hw : Acc.wsteps (warmOf cr.state.substate) evs = some w') (hq : ∀ x ∈ T.codes cr, x ∈ Q) :
     ∃ r, T.toCall.res cr = some r ∧ Res.of (Frame.run cr) = r ∧
       (∀ out s, r = .finished out s → view s.world.state = g ∧ warmOf s.substate = w') ∧ T.gw.fend.Res r := by
-  obtain ⟨r, hr, hoff, _, hv, hfe⟩ := KeyTree.acc_view hc T cr evs g w' hp hl ha hs hw
+  obtain ⟨r, hr, hoff, _, hv, hfe⟩ := KeyTree.acc_view nb h0 T cr evs g w' hp hl ha hs hw hq
   exact ⟨r, hr, (keyTree_sound T hacc cr r hr).eq hoff, hv, hfe⟩
 
 #assert_std_axioms KeyTree.acc_view KeyTree.accAt_view keyTree_acc_run

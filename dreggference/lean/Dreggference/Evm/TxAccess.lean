@@ -55,6 +55,9 @@ structure Words where
   ccode : Nat → ByteArray := fun _ => .empty
   /-- The account word of the address call `i`'s code delegates to, where it delegates. -/
   dlg : Nat → AcctW := fun _ => emptyW
+  /-- The code an observing instruction `i` of an account's code (`EXTCODESIZE`, `EXTCODEHASH`)
+  reads: the bytes whose Keccak-256 is the table's code hash. -/
+  ocode : Nat → ByteArray := fun _ => .empty
 
 /-- A view with one key set. -/
 def setV (f : Key → Val) (k : Key) (v : Val) : Key → Val := fun x => if x = k then v else f x

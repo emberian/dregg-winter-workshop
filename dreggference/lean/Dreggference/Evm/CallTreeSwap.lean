@@ -16,7 +16,7 @@ whenever the two states' views (`BlockLog.view`) agree at the key the instructio
   (`TransactionContext.originalState`, which a frame's context carries).
 * `stepCore_reState`: every plain instruction but `SSTORE` reads the world's state only at
   `rdKey` (the account of `BALANCE`, `EXTCODESIZE`, `EXTCODEHASH`, `EXTCODECOPY`; the recipient of
-  `SELFBALANCE`; the slot of `SLOAD`), unless Keccak-256 has a collision. `effStep_reState`,
+  `SELFBALANCE`; the slot of `SLOAD`), unless the two states' codes there collide. `effStep_reState`,
   `effRun_reState`, `extcopy_reState`: the tree's bare-machine forms, in either original state.
 * `effStep_sstore_reState`: `SSTORE` reads the world's state and the original state only at its
   slot, and writes that slot.
@@ -140,11 +140,11 @@ structure AcctSame (S S0 : State) (a : Address) : Prop where
   code : (S.get a).code = (S0.get a).code
   empty : (S.get a).isEmpty ↔ (S0.get a).isEmpty
 
-theorem acctSame_of_view (hc : ¬ Collision) {S S0 : State} {a : Address}
+theorem acctSame_of_view {S S0 : State} {a : Address} (hc : CodesApart S S0 a)
     (h : view S (.acct a) = view S0 (.acct a)) : AcctSame S S0 a := by
   have hw := acctW_eq_of_view h
-  refine ⟨U256.toNat_inj _ _ (congrArg AcctW.balance hw), code_eq_of_kec (congrArg AcctW.code hw) hc, ?_⟩
-  rw [acctW_empty_iff hc, acctW_empty_iff hc, hw]
+  refine ⟨U256.toNat_inj _ _ (congrArg AcctW.balance hw), code_eq_of_kec (congrArg AcctW.code hw) hc.pair, ?_⟩
+  rw [acctW_empty_iff hc.left, acctW_empty_iff hc.right, hw]
 
 /-- The states `S` and `S0` agree where an instruction reads the world's state at `x`. -/
 def RdSame (S S0 : State) : Option Key → Prop
@@ -152,11 +152,11 @@ def RdSame (S S0 : State) : Option Key → Prop
   | some (.slot a k) => (S.get a).storage.get k = (S0.get a).storage.get k
   | none => True
 
-theorem rdSame_of_view (hc : ¬ Collision) {S S0 : State} {x : Option Key}
+theorem rdSame_of_view {S S0 : State} {x : Option Key} (hc : ∀ a, x = some (.acct a) → CodesApart S S0 a)
     (h : ∀ k, x = some k → view S k = view S0 k) : RdSame S S0 x := by
   rcases x with _ | ⟨a⟩ | ⟨a, k⟩
   · trivial
-  · exact acctSame_of_view hc (h _ rfl)
+  · exact acctSame_of_view (hc a rfl) (h _ rfl)
   · have := h _ rfl
     simp only [view, Val.word.injEq] at this
     exact U256.toNat_inj _ _ this
@@ -430,11 +430,11 @@ structure AcctEq (S S0 : State) (a : Address) : Prop where
   bal : (S.get a).balance = (S0.get a).balance
   code : (S.get a).code = (S0.get a).code
 
-theorem acctEq_of_view (hc : ¬ Collision) {S S0 : State} {a : Address}
+theorem acctEq_of_view {S S0 : State} {a : Address} (hc : CodesApart S S0 a)
     (h : view S (.acct a) = view S0 (.acct a)) : AcctEq S S0 a := by
   have hw := acctW_eq_of_view h
   exact ⟨UInt64.toNat_inj.1 (congrArg AcctW.nonce hw), U256.toNat_inj _ _ (congrArg AcctW.balance hw),
-    code_eq_of_kec (congrArg AcctW.code hw) hc⟩
+    code_eq_of_kec (congrArg AcctW.code hw) hc.pair⟩
 
 theorem isEmpty_congr {x y : Account} (h1 : x.nonce = y.nonce) (h2 : x.balance = y.balance)
     (h3 : x.code = y.code) : x.isEmpty ↔ y.isEmpty := by
@@ -960,8 +960,9 @@ theorem origAt_of_replays {L : List Acc} {E1 E2 O1 O2 : State} {g1 g2 : Key → 
 /-! ## A child's entry on another state -/
 
 /-- **A value transfer's accesses replaying on two states' views pin the accounts it reads.** -/
-theorem xferAcc_acctEq (hc : ¬ Collision) {m : Message} {Wc We : AcctW} {S S0 : State} {rest rest' : List Acc}
-    {g g' : Key → Val} (h : Acc.steps (view S) (xferAcc m Wc We ++ rest) = some g)
+theorem xferAcc_acctEq {m : Message} {Wc We : AcctW} {S S0 : State} {rest rest' : List Acc}
+    {g g' : Key → Val} (hc : CodesApart S S0 m.context.caller ∧ CodesApart S S0 m.context.recipient)
+    (h : Acc.steps (view S) (xferAcc m Wc We ++ rest) = some g)
     (h0 : Acc.steps (view S0) (xferAcc m Wc We ++ rest') = some g') :
     (m.transfersValue ∧ m.context.value ≠ 0 → AcctEq S S0 m.context.caller) ∧
       (m.transfersValue ∧ m.context.value ≠ 0 → AcctEq S S0 m.context.recipient) := by
@@ -981,7 +982,7 @@ theorem xferAcc_acctEq (hc : ¬ Collision) {m : Message} {Wc We : AcctW} {S S0 :
     · simp only [setV, if_neg (show Key.acct m.context.recipient ≠ Key.acct m.context.caller from
         fun h => hrc (Key.acct.inj h))] at a2 b2
       rw [a2, b2]
-  exact ⟨fun hx => acctEq_of_view hc (key hx).1, fun hx => acctEq_of_view hc (key hx).2⟩
+  exact ⟨fun hx => acctEq_of_view hc.1 (key hx).1, fun hx => acctEq_of_view hc.2 (key hx).2⟩
 
 /-- **A call child that runs code is entered on another state as on its own.** For a call child
 whose accesses (transfer, then its own) replay on the views of its checkpoint's world and of a
@@ -990,8 +991,11 @@ state `Sc`, with the transfer leaving neither account empty: if the child runs c
 state `xferSt` leaves on `Sc` and original state `O`, and the view of that state is the replay's
 after the transfer. Who discharges the hypotheses: the read/write table (`hs`, `hs0`); the
 frame's links (`hok`, `Tree.Linked`). -/
-theorem enter_run_re (hc : ¬ Collision) {child : Frame} {cr : Frame.Running} (hk : child.message.kind = .call)
-    (O Sc : State) {Wc We : AcctW} {rest rest' : List Acc} {g g0 : Key → Val} (hok : XferOk child.message Wc We)
+theorem enter_run_re {child : Frame} {cr : Frame.Running} (hk : child.message.kind = .call)
+    (O Sc : State) {Wc We : AcctW} {rest rest' : List Acc} {g g0 : Key → Val}
+    (hc : CodesApart Sc child.checkpoint.world.state child.message.context.caller ∧
+      CodesApart Sc child.checkpoint.world.state child.message.context.recipient)
+    (hok : XferOk child.message Wc We)
     (hs : Acc.steps (view Sc) (xferAcc child.message Wc We ++ rest) = some g)
     (hs0 : Acc.steps (view child.checkpoint.world.state) (xferAcc child.message Wc We ++ rest') = some g0)
     (hen : enter child = .run cr) :
@@ -1018,7 +1022,7 @@ theorem enter_run_re (hc : ¬ Collision) {child : Frame} {cr : Frame.Running} (h
   have ht2 : child.message.transfer { child.checkpoint.world with state := Sc } =
       .ok { cr.state.world with state := xferSt child.message Sc } := by
     rw [transfer_reState _ _ Sc hcE hrE, ht]
-  exact view_transfer hc hok ht2 hgx
+  exact view_transfer hok ht2 hgx
 
 #assert_std_axioms enter_re xferAcc_acctEq enter_run_re
 

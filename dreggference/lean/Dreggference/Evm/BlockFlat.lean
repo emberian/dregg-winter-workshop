@@ -47,25 +47,29 @@ open Dreggference.Evm.BlockStateTable Dreggference.Evm.BlockTrie
 open Dsig.Piop.MemCheck (Valid)
 set_option autoImplicit false
 
-/-- **The block output after the fold holds the last words.** Unless Keccak-256 has a collision:
-for statements from the words `m` to `e` that fit the log `cur`, a prefix whose output holds `m`
-and whose state agrees with `cur`, every result of Jaune's fold of `Body.step` over the operations
-holds `e`. -/
-theorem OutStmts.fold_out {block : BlockContext} (hc : ¬ Collision) (hR : StateInv.Rules block.rules) :
+/-- **The block output after the fold holds the last words.** For statements from the words `m`
+to `e` that fit the log `cur`, a prefix whose output holds `m`, whose state agrees with `cur`, and
+along which no two of what the statements hash collide (`Stmts.seenAlong`), every result of
+Jaune's fold of `Body.step` over the operations holds `e`. -/
+theorem OutStmts.fold_out {block : BlockContext} (hR : StateInv.Rules block.rules) :
     ∀ {m e : OutW} {ops : List BodyOperation} (c : OutStmts X block m ops e) (cur : List (Key × Val))
       (p q : Body.Prefix), StateInv.StateOk X p.state → c.stmts.Fits cur m.Holds → m.Holds p.toBlockOutput →
-      (∀ k v, look cur k = some v → view p.state k = v) →
+      (∀ k v, look cur k = some v → view p.state k = v) → ¬ Clash (c.stmts.seenAlong p) →
       ops.foldlM (Body.step block) p = .ok q → e.Holds q.toBlockOutput
-  | _, _, _, .nil _, _, p, q, _, _, hm, _, hq => by
+  | _, _, _, .nil _, _, p, q, _, _, hm, _, _, hq => by
     cases hq; exact hm
-  | _, _, _, .cons s _ hpost c, cur, p, q, hI, hfit, hm, hcur, hq => by
+  | _, _, _, .cons s _ hpost c, cur, p, q, hI, hfit, hm, hcur, hc, hq => by
     obtain ⟨hpre, hreads, hrest⟩ := hfit
-    obtain ⟨p', hstep, hp', hv⟩ := s.run hc p hI (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hm)
+    simp only [OutStmts.stmts, Stmts.seenAlong] at hc
+    obtain ⟨p', hstep, hp', hv⟩ := s.run p hI (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hm)
+      (fun cl => hc (cl.append_left _))
+    simp only [hstep] at hc
     rw [List.foldlM_cons, hstep] at hq
     have hcur' : ∀ k v, look (cur ++ s.writes) k = some v → view p'.state k = v := by
       rw [hv]; exact agree_append hcur
-    exact OutStmts.fold_out hc hR c (cur ++ s.writes) p' q (StateInv.Body.step_ok hR hI hstep)
-      ((c.stmts.fits_iff _ _).2 ⟨((c.stmts.fits_iff _ _).1 hrest).1, c.chained⟩) (hpost _ hp') hcur' hq
+    exact OutStmts.fold_out hR c (cur ++ s.writes) p' q (StateInv.Body.step_ok hR hI hstep)
+      ((c.stmts.fits_iff _ _).2 ⟨((c.stmts.fits_iff _ _).1 hrest).1, c.chained⟩) (hpost _ hp') hcur'
+      (fun cl => hc (cl.append_right _)) hq
 
 #assert_std_axioms OutStmts.fold_out
 
@@ -75,8 +79,12 @@ Jaune decodes to `txs`, statements for every operation of its body that start fr
 block output's words and chain (`c : OutStmts … OutW.init … e`), operations' records whose
 read/write table checks (`hv`, the state circuit's entries before and after as its first and last
 entries) and of which each statement's reads and writes are part (`hops`), and every parent state a
-trie with the circuit's public root before holds: either two distinct byte strings have one
-Keccak-256 digest, or Jaune's `Block.runBody` succeeds, a trie holds the state after it, every
+trie with the circuit's public root before holds: the witness spells the openings `P` of the
+touched accounts and slots under the root before, with their log `L`, and either two of the byte
+strings the block's statements hash have one Keccak-256 digest (`BlockTrie.blockSeen` of the
+parent's state and of the state after the body, and what the operations' statements hash along
+Jaune's fold, `Stmts.seenAlong`: the codes each compares with words), or Jaune's
+`Block.runBody` succeeds, a trie holds the state after it, every
 trie holding that state has the circuit's public root after, and the block output after it holds
 the chained words `e` (the block's gas used `e.gas`, blob gas used `e.blob`, `e.txs` receipts,
 the deposits `e.deps` and the requests `e.reqs`).
@@ -184,39 +192,46 @@ theorem block_flat (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w
     (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0)
     (hR : StateInv.Rules (initBlockContext fork parent blk.header).rules)
     (hI : StateInv.StateOk X parent.state) :
-    Collision ∨ ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
-      (∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) ∧ e.Holds q.toBlockOutput ∧
-      StateInv.StateOk X q.state := by
-  rcases block_state_table B hB hsat hdec c.stmts OutW.init.Holds OutW.init_holds c.chained ops hops hv T0 hT0
-      hr0 hR hI with hc | ⟨q, hq, hT', hU⟩
+    ∃ (L : List AcctLog) (P : Node), Opened (pubBytes pubIo 0) P L ∧
+      (Clash (blockSeen L P T0 parent.state (bodyState fork parent blk) ++
+        c.stmts.seenAlong (Body.Prefix.init parent.state)) ∨
+      ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
+        (∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) ∧ e.Holds q.toBlockOutput ∧
+        StateInv.StateOk X q.state) := by
+  obtain ⟨L, P, P', ho, hcl, hr', hbe, haf⟩ := state_proved B hB hsat
+  refine ⟨L, P, ho, ?_⟩
+  by_cases hc : Clash (blockSeen L P T0 parent.state (bodyState fork parent blk) ++
+    c.stmts.seenAlong (Body.Prefix.init parent.state))
   · exact .inl hc
-  by_cases hc : Collision
-  · exact .inl hc
-  have hq' := hq
-  rw [Block.runBody_eq_runStreaming] at hq'
-  simp only [Body.runStreaming, hdec, bind, Except.bind] at hq'
-  have hIq : StateInv.StateOk X q.state := StateInv.Body.fold_ok hR _ hI hq'
-  refine .inr ⟨q, hq, hT', hU, ?_, hIq⟩
-  -- the fold that `Block.runBody` runs, from the parent's state
+  right
+  -- the log the statements fit, and its last entries
   have hb : (((B.log w).flatMap entBefore).map (·.1)).Nodup := by
-    obtain ⟨L, P, P', ho, _, _, hbe, _⟩ := state_proved B hB hsat
     rw [← hbe]; exact Dreggference.Evm.BlockTrie.before_keys_nodup ho.addrs ho.slots
-  obtain ⟨hmv, _⟩ := memValid_of_valid _ _ ops hb hv
+  obtain ⟨hmv, hlastT⟩ := memValid_of_valid _ _ ops hb hv
   have hfit : c.stmts.Fits ((B.log w).flatMap entBefore) OutW.init.Holds :=
     (c.stmts.fits_iff _ _).2 ⟨memValid_of_sub _ _ _ hops hmv, c.chained⟩
-  obtain ⟨L, P, P', ho, _, _, hbe, _⟩ := state_proved B hB hsat
-  have href : Refines P T0 := by
-    rcases refines_of_root ho.wf (canonRoot_wf hT0.1 (by decide) (holds_vals hT0)) ho.open_
-        (ho.root.trans hr0.symm) with h | h
-    · exact h
-    · exact absurd h.collision hc
-  have hbefore : ∀ k v, look ((B.log w).flatMap entBefore) k = some v → view parent.state k = v := by
-    rw [← hbe]
-    exact before_agrees (Q := blockSeen L P T0 parent.state parent.state) (fun c => hc c.collision) ho hT0 href
-      (covers_blockSeen ..)
-  rw [Block.runBody_eq_runStreaming] at hq
-  simp only [Body.runStreaming, hdec, bind, Except.bind] at hq
-  exact OutStmts.fold_out hc hR c _ (Body.Prefix.init parent.state) q hI hfit OutW.init_holds hbefore hq
+  have hw : c.stmts.writes = ops.flatMap recWrites := by
+    rw [writes_eq_trace, flatMap_snd_of_forall₂ hops, trace_writes]
+  have hlast : ∀ k, look ((B.log w).flatMap entBefore ++ c.stmts.writes) k = look ((B.log w).flatMap entAfter) k :=
+    fun k => by rw [hw, ← hlastT k, lookup_eq_look _ (by rw [keys_after]; exact hb)]
+  rw [← hbe] at hfit hlast
+  rw [← haf] at hlast
+  rcases block_root hdec c.stmts OutW.init.Holds L hfit OutW.init_holds hlast ho hcl T0 hT0 hr0 hR hI with
+    hc' | ⟨q, T', hq, hH, _, hU⟩
+  · exact absurd hc' hc
+  have hqf := hq
+  rw [Block.runBody_eq_runStreaming] at hqf
+  simp only [Body.runStreaming, hdec, bind, Except.bind] at hqf
+  have hIq : StateInv.StateOk X q.state := StateInv.Body.fold_ok hR _ hI hqf
+  refine ⟨q, hq, ⟨T', hH⟩, fun U hU' => (hU U hU').trans hr', ?_, hIq⟩
+  -- the fold that `Block.runBody` runs, from the parent's state
+  have nb1 : ¬ Clash (blockSeen L P T0 parent.state (bodyState fork parent blk)) := fun cl => hc (cl.append_left _)
+  have hqv := covers_blockSeen L P T0 parent.state (bodyState fork parent blk)
+  have href : Refines P T0 := opened_refines_in nb1 ho hT0 hr0 hqv.opened hqv.honest
+  have hbefore : ∀ k v, look (before L) k = some v → view parent.state k = v :=
+    before_agrees nb1 ho hT0 href hqv
+  exact OutStmts.fold_out hR c _ (Body.Prefix.init parent.state) q hI hfit OutW.init_holds hbefore
+    (fun cl => hc (cl.append_right _)) hqf
 
 #assert_std_axioms block_flat
 

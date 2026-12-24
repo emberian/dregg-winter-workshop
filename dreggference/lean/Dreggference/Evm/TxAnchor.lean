@@ -35,7 +35,7 @@ open Dreggference.Evm.StateTrie Dreggference.Evm.StateHolds
 open Dreggference.Evm.TxCycle
 open PanZk.Zkvm.CycleCounter (value)
 open PanZk.Zkvm.CycleSound
-open Dreggference.Finality.EthereumChain (Aggregate Network Beacon Honest Update)
+open Dreggference.Finality.EthereumChain (Aggregate Network Beacon Honest Update Bootstrap finalHeader receiptSeen)
 open Dreggference.Finality.Ssz (LightHeader)
 set_option autoImplicit false
 
@@ -57,8 +57,9 @@ the same 32 bytes). -/
 theorem anchored {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg n b)
     {cp : Dreggference.Finality.Ssz.Header} {lroot : Dreggference.Finality.Ssz.Word}
     (trusted : b.final cp) (anchor : cp.root Dreggference.Finality.Ssz.sha = lroot)
-    {us : List Update} {lt : Dreggference.Finality.EthereumChain.State}
-    (lc : Dreggference.Finality.EthereumChain.Receipt agg n lroot us lt)
+    {bs : Bootstrap} {ps : List (Update × Dreggference.Finality.Ssz.Committee)}
+    {lt : Dreggference.Finality.EthereumChain.State}
+    (lc : Dreggference.Finality.EthereumChain.Receipt agg n lroot bs ps lt)
     {N : Names} {gas : List PanZk.Zkvm.CycleCounter.Word → Nat}
     {R : List PanZk.Zkvm.CycleCounter.Word → List PanZk.Zkvm.CycleCounter.Word →
       List PanZk.Zkvm.CycleCounter.Word → Prop}
@@ -68,8 +69,9 @@ theorem anchored {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg 
     (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
     {s0 : List PanZk.Zkvm.CycleCounter.Word} (start : ∀ s, e.start a s → s = s0)
     (link : root s0 = lt.stateRoot.toList) :
-    Dreggference.Finality.Ssz.Collision ∨
-    ∃ h : LightHeader, b.final h.beacon ∧ h.checked Dreggference.Finality.Ssz.sha ∧
+    Dreggference.Finality.Ssz.Clash (receiptSeen hon cp bs ps) ∨
+    let h := finalHeader bs ps
+    b.final h.beacon ∧ h.checked Dreggference.Finality.Ssz.sha ∧
       h.beacon.slot.toNat = lt.slot ∧ h.execution.stateRoot.toList = root s0 ∧
       ∃ es, es.length = value count ∧ rolling H (L s0) es = f.digest ∧
         ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
@@ -80,10 +82,10 @@ theorem anchored {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg 
             q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas es ∧
             ∀ U, Holds U q.state → rootOf U = root f.state := by
   rcases Dreggference.Finality.EthereumChain.receipt_final hon trusted anchor lc with
-    ⟨h, hf, hc, _, hs, he⟩ | col
+    ⟨hf, hc, _, hs, he⟩ | col
   · obtain ⟨s, es, st, len, roll, run⟩ := receipt hR res ok clean
     obtain rfl := start s st
-    refine .inr ⟨h, hf, hc, hs, by rw [he, link], es, len, roll, fun block p ops hn T hT hroot => ?_⟩
+    refine .inr ⟨hf, hc, hs, by rw [he, link], es, len, roll, fun block p ops hn T hT hroot => ?_⟩
     rcases run block p ops hn T hT (by rw [hroot, he, link]) with hcol | ⟨q, hq, hg, hcg, _, all⟩
     · exact .inl hcol
     · exact .inr ⟨q, hq, hg, hcg, all⟩
@@ -98,8 +100,9 @@ operations the words name) is the block statement's (`Recording.lean` reads it, 
 theorem anchored_header {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg n b)
     {cp : Dreggference.Finality.Ssz.Header} {lroot : Dreggference.Finality.Ssz.Word}
     (trusted : b.final cp) (anchor : cp.root Dreggference.Finality.Ssz.sha = lroot)
-    {us : List Update} {lt : Dreggference.Finality.EthereumChain.State}
-    (lc : Dreggference.Finality.EthereumChain.Receipt agg n lroot us lt)
+    {bs : Bootstrap} {ps : List (Update × Dreggference.Finality.Ssz.Committee)}
+    {lt : Dreggference.Finality.EthereumChain.State}
+    (lc : Dreggference.Finality.EthereumChain.Receipt agg n lroot bs ps lt)
     {N : Names} {gas : List PanZk.Zkvm.CycleCounter.Word → Nat}
     {R : List PanZk.Zkvm.CycleCounter.Word → List PanZk.Zkvm.CycleCounter.Word →
       List PanZk.Zkvm.CycleCounter.Word → Prop}
@@ -110,8 +113,9 @@ theorem anchored_header {agg : Aggregate} {n : Network} {b : Beacon} (hon : Hone
     {s0 : List PanZk.Zkvm.CycleCounter.Word} (start : ∀ s, e.start a s → s = s0)
     (link : root s0 = lt.stateRoot.toList)
     (hd : Jaune.Header) (hend : root f.state = (List.range 32).reverse.map fun i => (hd.stateRoot.toNat / 256 ^ i).toUInt8) :
-    Dreggference.Finality.Ssz.Collision ∨
-    ∃ h : LightHeader, b.final h.beacon ∧ h.checked Dreggference.Finality.Ssz.sha ∧
+    Dreggference.Finality.Ssz.Clash (receiptSeen hon cp bs ps) ∨
+    let h := finalHeader bs ps
+    b.final h.beacon ∧ h.checked Dreggference.Finality.Ssz.sha ∧
       h.beacon.slot.toNat = lt.slot ∧ h.execution.stateRoot.toList = root s0 ∧
       ∃ es, es.length = value count ∧ rolling H (L s0) es = f.digest ∧
         ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
@@ -120,9 +124,9 @@ theorem anchored_header {agg : Aggregate} {n : Network} {b : Beacon} (hon : Hone
           ChainClash S block s0 es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
             ∀ U, Holds U q.state →
               rootOf U = (List.range 32).reverse.map fun i => (hd.stateRoot.toNat / 256 ^ i).toUInt8 := by
-  rcases anchored hon trusted anchor lc hR res ok clean start link with col | ⟨h, hf, hc, hs, hr, es, len, roll, run⟩
+  rcases anchored hon trusted anchor lc hR res ok clean start link with col | ⟨hf, hc, hs, hr, es, len, roll, run⟩
   · exact .inl col
-  refine .inr ⟨h, hf, hc, hs, hr, es, len, roll, fun block p ops hn T hT hroot => ?_⟩
+  refine .inr ⟨hf, hc, hs, hr, es, len, roll, fun block p ops hn T hT hroot => ?_⟩
   rcases run block p ops hn T hT hroot with hcol | ⟨q, hq, _, _, all⟩
   · exact .inl hcol
   · exact .inr ⟨q, hq, fun U hU => (all U hU).trans hend⟩

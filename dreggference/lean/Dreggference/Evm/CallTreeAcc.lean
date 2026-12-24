@@ -18,8 +18,8 @@ What one instruction does to the world:
 * `effStep_sstore_state`, `view_setStorageValue`: `SSTORE` sets one slot of the recipient, and
   the view changes at that slot's key alone.
 * `obsKey`, `ObsLink`, `effRun_obs`: `BALANCE`, `SELFBALANCE`, `EXTCODESIZE`, `EXTCODEHASH` and
-  `SLOAD` return a function of one key's word in the view (for code, of code whose Keccak-256 is
-  the account's code hash, unless Keccak-256 has a collision).
+  `SLOAD` return a function of one key's word in the view (for code, of the code the words
+  publish, whose Keccak-256 is the account's code hash, unless it and the account's code collide).
 * `xferAcc`, `view_transfer`: a message's value transfer is two reads and two writes of account
   words, provided neither account is left empty (`XferOk`).
 * `step_callPost`: without state gas, `CALL`, `CALLCODE`, `DELEGATECALL` and `STATICCALL` keep the
@@ -232,23 +232,24 @@ def obsKey (ctx : CallContext) : PlainOp → List U256 → Option Key
   | .sload, [k] => some (.slot ctx.recipient k)
   | _, _ => none
 
-/-- **The word an observing instruction returns, given the word its key holds.** `BALANCE` and
-`SELFBALANCE`: the balance. `SLOAD`: the slot's word. `EXTCODESIZE` and `EXTCODEHASH`: of some code
-whose Keccak-256 is the account's code hash (the block's code table), its size, and its hash or zero
-for an empty account. -/
-def ObsLink : PlainOp → Val → U256 → Prop
-  | .balance, .acct w, o | .selfbalance, .acct w, o => o = w.balance.toU256
-  | .extcodesize, .acct w, o => ∃ c : ByteArray, kec c.data.toList = w.code ∧ o = c.size.toU256
-  | .extcodehash, .acct w, o =>
-    ∃ c : ByteArray, kec c.data.toList = w.code ∧ o = if w = emptyW then 0 else ByteArray.keccak 0 c.size c
-  | .sload, .word v, o => o = v.toU256
-  | _, _, _ => False
+/-- **The word an observing instruction returns, given the word its key holds** and the code the
+words publish for it (`c`). `BALANCE` and `SELFBALANCE`: the balance. `SLOAD`: the slot's word.
+`EXTCODESIZE` and `EXTCODEHASH`: the published code's Keccak-256 is the account's code hash (the
+block's code table), and the word is its size, or its hash (zero for an empty account). -/
+def ObsLink : PlainOp → Val → ByteArray → U256 → Prop
+  | .balance, .acct w, _, o | .selfbalance, .acct w, _, o => o = w.balance.toU256
+  | .extcodesize, .acct w, c, o => kec c.data.toList = w.code ∧ o = c.size.toU256
+  | .extcodehash, .acct w, c, o =>
+    kec c.data.toList = w.code ∧ o = if w = emptyW then 0 else ByteArray.keccak 0 c.size c
+  | .sload, .word v, _, o => o = v.toU256
+  | _, _, _, _ => False
 
-/-- **An observing instruction returns the word its key's view and link give.** Unless
-Keccak-256 has a collision. -/
-theorem effRun_obs (hc : ¬ Collision) {ctx : CallContext} {op : PlainOp} {vs : List U256} {key : Key}
-    {e e' : Frame.State} {outs : List U256} {W : Val} {o : U256}
-    (hk : obsKey ctx op vs = some key) (hv : view e.world.state key = W) (hl : ObsLink op W o)
+/-- **An observing instruction returns the word its key's view and link give**, unless the code of
+the account it reads, the published code and the empty code collide. -/
+theorem effRun_obs {ctx : CallContext} {op : PlainOp} {vs : List U256} {key : Key}
+    {e e' : Frame.State} {outs : List U256} {W : Val} {c : ByteArray} {o : U256}
+    (hc : ∀ a : Address, key = .acct a → ¬ Clash [(e.world.state.get a).code.data.toList, c.data.toList, []])
+    (hk : obsKey ctx op vs = some key) (hv : view e.world.state key = W) (hl : ObsLink op W c o)
     (h : effRun ctx op vs e = .ok (e', outs)) : outs = [o] := by
   cases op <;> simp only [obsKey, reduceCtorEq] at hk
   all_goals rcases vs with _ | ⟨a, _ | ⟨_, _⟩⟩ <;> simp only [obsKey, reduceCtorEq, Option.some.injEq] at hk
@@ -259,13 +260,19 @@ theorem effRun_obs (hc : ¬ Collision) {ctx : CallContext} {op : PlainOp} {vs : 
   all_goals subst hv
   all_goals simp only [view, ObsLink] at hl
   · rw [hl, acctW]; simp [toU256_toNat]
-  · obtain ⟨c, hcd, rfl⟩ := hl
-    rw [code_eq_of_kec hcd.symm hc]
-  · obtain ⟨c, hcd, rfl⟩ := hl
-    have hcode := code_eq_of_kec hcd.symm hc
+  · obtain ⟨hcd, rfl⟩ := hl
+    have h3 := hc _ rfl
+    rw [code_eq_of_kec hcd.symm fun cl => h3 (cl.mono fun x hx => by
+      simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx ⊢; rcases hx with h | h <;> simp [h])]
+  · obtain ⟨hcd, rfl⟩ := hl
+    have h3 := hc _ rfl
+    have hcode := code_eq_of_kec hcd.symm fun cl => h3 (cl.mono fun x hx => by
+      simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx ⊢; rcases hx with h | h <;> simp [h])
+    have h0 : ¬ Clash [(e.world.state.get a.toAddress).code.data.toList, []] := fun cl => h3 (cl.mono fun x hx => by
+      simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx ⊢; rcases hx with h | h <;> simp [h])
     by_cases he : (e.world.state.get a.toAddress).isEmpty
-    · rw [if_pos he, if_pos ((acctW_empty_iff hc).mp he)]
-    · rw [if_neg he, if_neg (fun h => he ((acctW_empty_iff hc).mpr h)), hcode]
+    · rw [if_pos he, if_pos ((acctW_empty_iff h0).mp he)]
+    · rw [if_neg he, if_neg (fun h => he ((acctW_empty_iff h0).mpr h)), hcode]
   · rw [hl, acctW]; simp [toU256_toNat]
   · rw [hl, toU256_toNat]
 
@@ -288,14 +295,14 @@ def XferOk (m : Message) (Wc We : AcctW) : Prop :=
     { Wc with balance := (Wc.balance.toU256 - m.context.value).toNat } ≠ emptyW ∧
     { We with balance := (We.balance.toU256 + m.context.value).toNat } ≠ emptyW
 
-theorem not_isEmpty_of_acctW (hc : ¬ Collision) {x : Account} {W : AcctW} (h : acctW x = W) (hW : W ≠ emptyW) :
-    ¬ x.isEmpty := fun he => hW (h ▸ (acctW_empty_iff hc).mp he)
+theorem not_isEmpty_of_acctW {x : Account} {W : AcctW} (h : acctW x = W) (hW : W ≠ emptyW) :
+    ¬ x.isEmpty := fun he => hW (h ▸ acctW_of_isEmpty he)
 
-theorem view_setBalance_acct {st : State} {a : Address} {v : U256} {W : AcctW} (hc : ¬ Collision)
+theorem view_setBalance_acct {st : State} {a : Address} {v : U256} {W : AcctW}
     (hW : { acctW (st.get a) with balance := v.toNat } = W) (hne : W ≠ emptyW) :
     view (st.setBalance a v) = setV (view st) (.acct a) (.acct W) := by
   have hne' : ¬ ((st.get a).withBalance v).isEmpty :=
-    not_isEmpty_of_acctW hc (by rw [acctW_withBalance]; exact hW) hne
+    not_isEmpty_of_acctW (by rw [acctW_withBalance]; exact hW) hne
   rw [view_setBalance hne', hW]
 
 theorem steps_rdwr2 {f g : Key → Val} {c r : Key} {Wc Wc' We We' : Val}
@@ -308,10 +315,9 @@ theorem steps_rdwr2 {f g : Key → Val} {c r : Key} {Wc Wc' We We' : Val}
     · simp [h1, h2] at h
   · simp [h1] at h
 
-/-- **A value transfer updates the view as its accesses say.** Unless Keccak-256 has a collision:
-if the transfer's accesses replay on the view of the world it moves value in, the view of the world
-after it is the replay's. -/
-theorem view_transfer (hc : ¬ Collision) {m : Message} {w w' : World} {Wc We : AcctW} {g : Key → Val}
+/-- **A value transfer updates the view as its accesses say.** If the transfer's accesses replay on
+the view of the world it moves value in, the view of the world after it is the replay's. -/
+theorem view_transfer {m : Message} {w w' : World} {Wc We : AcctW} {g : Key → Val}
     (hok : XferOk m Wc We) (ht : m.transfer w = .ok w') (hr : Acc.steps (view w.state) (xferAcc m Wc We) = some g) :
     view w'.state = g := by
   unfold Message.transfer at ht
@@ -333,12 +339,12 @@ theorem view_transfer (hc : ¬ Collision) {m : Message} {w w' : World} {Wc We : 
         have hbal : w.state.balance m.context.caller = Wc.balance.toU256 := by
           rw [State.balance, ← hWc, acctW]; simp [toU256_toNat]
         have hv1 := view_setBalance_acct (st := w.state) (a := m.context.caller)
-          (v := w.state.balance m.context.caller - m.context.value) hc (by rw [hbal, hWc]) hne1
+          (v := w.state.balance m.context.caller - m.context.value) (by rw [hbal, hWc]) hne1
         rw [← hv1] at hWe
         simp only [view, Val.acct.injEq] at hWe
         show view ((w.state.setBalance m.context.caller (w.state.balance m.context.caller - m.context.value)).addBalance
           m.context.recipient m.context.value) = _
-        rw [State.addBalance, view_setBalance_acct hc (W := { We with balance :=
+        rw [State.addBalance, view_setBalance_acct (W := { We with balance :=
           (We.balance.toU256 + m.context.value).toNat }) (by
             rw [State.balance, ← hWe]; simp [acctW, toU256_toNat, State.balance]) hne2, hv1]
   · simp only [hx, ↓reduceIte, Except.ok.injEq] at ht hr
@@ -790,21 +796,39 @@ theorem acctW_eq_of_view {S S0 : State} {a : Address} (h : view S (.acct a) = vi
     acctW (S.get a) = acctW (S0.get a) := by
   simp only [view, Val.acct.injEq] at h; exact h
 
-theorem callAgree_of_view (hc : ¬ Collision) {rules : ForkRules} {ctx : CallContext} {op : MessageOp}
+/-- Two states' codes at an address and the empty code do not collide. -/
+abbrev CodesApart (S S0 : State) (a : Address) : Prop :=
+  ¬ Clash [(S.get a).code.data.toList, (S0.get a).code.data.toList, []]
+
+theorem CodesApart.pair {S S0 : State} {a : Address} (h : CodesApart S S0 a) :
+    ¬ Clash [(S.get a).code.data.toList, (S0.get a).code.data.toList] := fun cl =>
+  h (cl.mono fun x hx => by simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx ⊢; rcases hx with h | h <;> simp [h])
+
+theorem CodesApart.left {S S0 : State} {a : Address} (h : CodesApart S S0 a) :
+    ¬ Clash [(S.get a).code.data.toList, []] := fun cl =>
+  h (cl.mono fun x hx => by simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx ⊢; rcases hx with h | h <;> simp [h])
+
+theorem CodesApart.right {S S0 : State} {a : Address} (h : CodesApart S S0 a) :
+    ¬ Clash [(S0.get a).code.data.toList, []] := fun cl =>
+  h (cl.mono fun x hx => by simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx ⊢; rcases hx with h | h <;> simp [h])
+
+theorem callAgree_of_view {rules : ForkRules} {ctx : CallContext} {op : MessageOp}
     {vs : List U256} {S S0 : State}
+    (hc : ∀ a, Key.acct a ∈ callKeys rules ctx op vs S0 → CodesApart S S0 a)
     (hv : ∀ k ∈ callKeys rules ctx op vs S0, view S k = view S0 k) :
     CallAgree rules op (vs.getD 1 0).toAddress ctx.recipient (vs.getD 2 0) S S0 := by
   have hto := acctW_eq_of_view (hv _ (List.mem_cons_self ..))
+  have hcto := hc _ (List.mem_cons_self ..)
   refine ⟨?_, fun hde d hd => ?_, ?_, fun hm hv0 => ?_⟩
-  · exact code_eq_of_kec (congrArg AcctW.code hto) hc
+  · exact code_eq_of_kec (congrArg AcctW.code hto) hcto.pair
   · have hk : Key.acct d ∈ callKeys rules ctx op vs S0 := by
       unfold callKeys
       apply List.mem_cons_of_mem
       apply List.mem_append_left
       simp only [hde, ite_true, hd, Option.map_some, Option.toList_some]
       exact List.mem_singleton_self _
-    exact code_eq_of_kec (congrArg AcctW.code (acctW_eq_of_view (hv _ hk))) hc
-  · rw [acctW_empty_iff hc, acctW_empty_iff hc, hto]
+    exact code_eq_of_kec (congrArg AcctW.code (acctW_eq_of_view (hv _ hk))) (hc _ hk).pair
+  · rw [acctW_empty_iff hcto.left, acctW_empty_iff hcto.right, hto]
   · have hk : Key.acct ctx.recipient ∈ callKeys rules ctx op vs S0 := by
       unfold callKeys
       apply List.mem_cons_of_mem
@@ -813,8 +837,8 @@ theorem callAgree_of_view (hc : ¬ Collision) {rules : ForkRules} {ctx : CallCon
       exact List.mem_singleton_self _
     exact U256.toNat_inj _ _ (congrArg AcctW.balance (acctW_eq_of_view (hv _ hk)))
 
-/-- **A call instruction reads the world only at `callKeys`.** Unless Keccak-256 has a collision,
-without state gas: for `CALL`, `CALLCODE`, `DELEGATECALL` and `STATICCALL` on a frame state whose
+/-- **A call instruction reads the world only at `callKeys`.** Unless the two states' codes at an
+account of `callKeys` and the empty code collide, without state gas: for `CALL`, `CALLCODE`, `DELEGATECALL` and `STATICCALL` on a frame state whose
 stack is exactly the call's operands (a tree's `bareCall`), replacing the world's state by any
 state `S` whose view agrees with it at `callKeys` (the code address, the account its code
 delegates to, and the caller for a nonzero value transfer) gives the same outcome with the world's
@@ -822,9 +846,11 @@ state replaced: the same halt, the same frame state going on, or the same child 
 same checkpoint and pending return. So the reads `Tree.acc` records at a call are everything the
 call instruction reads of the world before its child runs. Who discharges `hv`: the block's
 read/write table, on which those reads replay. -/
-theorem step_swap (hc : ¬ Collision) {ctx : CallContext} (hsg : ctx.block.rules.stateGas = none)
+theorem step_swap {ctx : CallContext} (hsg : ctx.block.rules.stateGas = none)
     {op : MessageOp} {n : Nat} (hop : callArity op = some n) (s : Frame.State) (O S : State)
     (hn : s.machine.stack.length = n)
+    (hc : ∀ a, Key.acct a ∈ callKeys ctx.block.rules ctx op s.machine.stack s.world.state →
+      CodesApart S s.world.state a)
     (hv : ∀ k ∈ callKeys ctx.block.rules ctx op s.machine.stack s.world.state, view S k = view s.world.state k) :
     MessageOp.step (reCtx O ctx) (reState S s) op = reStateOut O S (MessageOp.step ctx s op) := by
   have h := callAgree_of_view hc hv
@@ -1080,7 +1106,7 @@ def Tree.Linked (subOk : Nat → Frame → Prop) (sub : Nat → Frame → Option
   | .eff op args out k, e =>
     op ≠ .sstore ∧ ∀ e' outs, effRun env.ctx op (args.map (·.eval env)) e = .ok (e', outs) →
       (match obsKey env.ctx op (args.map (·.eval env)), out with
-       | some _, [i] => ObsLink op (wd.obs i) (env.obs i)
+       | some _, [i] => ObsLink op (wd.obs i) (wd.ocode i) (env.obs i)
        | _, _ => outs = out.map env.obs) ∧ k.Linked subOk sub wd env e'
   | .extcopy args msize j k, e =>
     let vs := args.map (·.eval env)

@@ -171,11 +171,12 @@ def SysEnd.Holds (block : BlockContext) (st : State) (target : Address) (code : 
       ((∃ out e, x = .reverted out e) ∨ ∃ r e, x = .halted r e)
 
 /-- **What a system call's frame does, on every state.** For every state whose contract `target`
-has the code `code`, and every view `g` the frame's accesses `evs` replay to from the state's view,
-the frame ends as `o` says. -/
+has the code `code`, among whose codes the frame compares with words (`seen`) no two collide, and
+every view `g` the frame's accesses `evs` replay to from the state's view, the frame ends as `o`
+says. -/
 def SysRuns (block : BlockContext) (target : Address) (code : ByteArray) (data : Bytes) (evs : List Acc)
-    (o : SysEnd) : Prop :=
-  ∀ (st : State) (g : Key → Val), ¬ Collision → st.getCode target = code →
+    (o : SysEnd) (seen : State → List (List UInt8)) : Prop :=
+  ∀ (st : State) (g : Key → Val), ¬ Clash (seen st) → st.getCode target = code →
     Acc.steps (view st) evs = some g → o.Holds block st target code data g
 
 /-- **A system call's accesses on the block's view**: the contract's account read, then the
@@ -185,8 +186,9 @@ def sysAcc (target : Address) (T : AcctW) (evs : List Acc) (o : SysEnd) : List A
 
 /-- The view and the system frame's ending, from the accesses. -/
 theorem sys_view {block : BlockContext} {target : Address} {code : ByteArray} {data : Bytes} {T : AcctW}
-    {evs : List Acc} {o : SysEnd} {reads writes : List (Key × Val)} (hc : ¬ Collision) {st : State}
-    (hTc : T.code = kec code.data.toList) (hR : SysRuns block target code data evs o)
+    {evs : List Acc} {o : SysEnd} {reads writes : List (Key × Val)} {seen : State → List (List UInt8)} {st : State}
+    (hc : ¬ Clash ((st.get target).code.data.toList :: code.data.toList :: seen st))
+    (hTc : T.code = kec code.data.toList) (hR : SysRuns block target code data evs o seen)
     (hnet : Acc.net (sysAcc target T evs o) = some (reads, writes)) (hr : ∀ e ∈ reads, view st e.1 = e.2) :
     st.getCode target = code ∧ ∃ g1, o.Holds block st target code data g1 ∧
       upd (view st) writes = if o.keep then g1 else view st := by
@@ -194,14 +196,17 @@ theorem sys_view {block : BlockContext} {target : Address} {code : ByteArray} {d
   simp only [sysAcc] at hall
   obtain ⟨hvT, h1⟩ := steps_rd hall
   obtain ⟨g1, hev, h2⟩ := steps_frame h1
-  have hcode := getCode_of_view hc hvT hTc
-  exact ⟨hcode, g1, hR st g1 hc hcode hev, steps_nil h2⟩
+  have hcode := getCode_of_view (fun cl => hc (cl.mono fun x hx => by
+    simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx ⊢; rcases hx with h | h <;> simp [h])) hvT hTc
+  exact ⟨hcode, g1, hR st g1 (fun cl => hc (cl.mono fun x hx => List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx)))
+    hcode hev, steps_nil h2⟩
 
 /-- **A pre-execution system call inhabits `OpStmt`.** For a system frame that runs as `o` says on
 every state (`SysRuns`) and the call's accesses (`sysAcc`) consistent in themselves with net reads
-`reads` and surviving writes `writes`: unless Keccak-256 has a collision, on every prefix whose
-state has the read words, `Body.step` of the system call succeeds and the view after is the view
-before updated by `writes`.
+`reads` and surviving writes `writes`: on every prefix whose state has the read words, among whose
+`seen` (the contract's code in the state, `code`, and the frame's `seen`) no two byte strings
+collide, `Body.step` of the system call succeeds and the view after is the view before updated by
+`writes`.
 
 Who discharges the hypotheses: `hR`, the system frame's statement (a frame circuit of the lifted
 system contract, or a call tree, as for a transaction's top-level frame); `hnet`, the block's
@@ -211,18 +216,19 @@ history-storage contracts' code and addresses); `hsg`, the fork; `hdata`, the ca
 operation (the parent beacon block root, or the parent hash); `hQ`, that the block-output
 predicate does not read the access-list builder. -/
 def sysStmt {block : BlockContext} (target : Address) (dataE : Except TransitionError Bytes) (index : Nat)
-    (data : Bytes) (code : ByteArray) (T : AcctW) (evs : List Acc) (o : SysEnd)
+    (data : Bytes) (code : ByteArray) (T : AcctW) (evs : List Acc) (o : SysEnd) (seen : State → List (List UInt8))
     (reads writes : List (Key × Val)) (Q : BlockOutput → Prop)
     (hsg : block.rules.stateGas = none) (hdata : dataE = .ok data) (hpre : ¬ block.rules.isPrecompile target)
     (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
-    (hR : SysRuns block target code data evs o) (hnet : Acc.net (sysAcc target T evs o) = some (reads, writes))
+    (hR : SysRuns block target code data evs o seen) (hnet : Acc.net (sysAcc target T evs o) = some (reads, writes))
     (hQ : ∀ o b, Q o → Q { o with blockAccessListBuilder := b }) :
     OpStmt X block (.systemCall target dataE index) where
   reads := reads
   writes := writes
   pre := Q
   post := Q
-  run := fun hc p _ hr hQp => by
+  seen := fun p => (p.state.get target).code.data.toList :: code.data.toList :: seen p.state
+  run := fun p _ hr hQp hc => by
     obtain ⟨hcode, g1, hho, hv⟩ := sys_view hc hTc hR hnet hr
     subst hdata
     cases o with
@@ -259,8 +265,8 @@ def reqAfter (R : List Bytes) (type : UInt8) (out : Bytes) : List Bytes :=
 
 /-- **A request call inhabits `OpStmt`.** For a request contract's frame that finishes with
 output `out` on every state its accesses replay on (`SysRuns` with `.finished`), with the call's
-accesses consistent in themselves: unless Keccak-256 has a collision, on every prefix whose state
-has the read words and whose block output holds the words `m` (`BlockLog.OutW.Holds`),
+accesses consistent in themselves: on every prefix whose state has the read words, among whose
+`seen` no two byte strings collide, and whose block output holds the words `m` (`BlockLog.OutW.Holds`),
 `Body.step` of the request call succeeds (the contract has code and its frame did not fail, so
 `SystemCall.runChecked` succeeds), the output holds `m` with `[type] ++ out` appended to the
 requests when `out` is not empty, and the view after is the view before updated by `writes`.
@@ -268,17 +274,19 @@ requests when `out` is not empty, and the view after is the view before updated 
 Who discharges the hypotheses: as in `sysStmt` (the withdrawal-request and consolidation
 contracts' code and addresses); `hne`, that the contract has code. -/
 def requestStmt {block : BlockContext} (type : UInt8) (target : Address) (index : Nat) (code : ByteArray)
-    (T : AcctW) (evs : List Acc) (rf : Nat) (out : Bytes) (reads writes : List (Key × Val)) (m : OutW)
+    (T : AcctW) (evs : List Acc) (rf : Nat) (out : Bytes) (seen : State → List (List UInt8))
+    (reads writes : List (Key × Val)) (m : OutW)
     (hsg : block.rules.stateGas = none) (hpre : ¬ block.rules.isPrecompile target) (hne : code.size ≠ 0)
     (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
-    (hR : SysRuns block target code [] evs (.finished rf out))
+    (hR : SysRuns block target code [] evs (.finished rf out) seen)
     (hnet : Acc.net (sysAcc target T evs (.finished rf out)) = some (reads, writes)) :
     OpStmt X block (.requestCall type target index) where
   reads := reads
   writes := writes
   pre := m.Holds
   post := { m with reqs := reqAfter m.reqs type out }.Holds
-  run := fun hc p _ hr hp => by
+  seen := fun p => (p.state.get target).code.data.toList :: code.data.toList :: seen p.state
+  run := fun p _ hr hp hc => by
     obtain ⟨hcode, g1, ⟨e, hrun, hve, hrf⟩, hv⟩ := sys_view hc hTc hR hnet hr
     obtain ⟨res, hres, hst, herr, hout⟩ := sys_finished (data := []) hsg hdel hpre hrun hrf
     rw [← hcode] at hres
@@ -320,7 +328,8 @@ def depositStmt (block : BlockContext) (m : OutW) : OpStmt X block .depositReque
   writes := []
   pre := m.Holds
   post := { m with reqs := depAfter m.reqs m.deps }.Holds
-  run := fun _ p _ _ hp => by
+  seen := fun _ => []
+  run := fun p _ _ hp _ => by
     let p' : Body.Prefix := { p with
       requests := if m.deps.length > 0 then p.requests ++ [depositRequestType ++ m.deps] else p.requests }
     refine ⟨p', ?_, ⟨hp.gas, hp.blob, hp.keys, (parseDepositRequests_congr rfl).trans hp.deps, ?_⟩, rfl⟩
@@ -337,7 +346,8 @@ def buildStmt (block : BlockContext) (Q : BlockOutput → Prop)
   writes := []
   pre := Q
   post := Q
-  run := fun _ p _ _ hp =>
+  seen := fun _ => []
+  run := fun p _ _ hp _ =>
     ⟨{ p with blockAccessList := match block.rules.blockAccessListRules with
         | none => []
         | some _ => p.blockAccessListBuilder.build }, rfl, hQ p.toBlockOutput _ hp, rfl⟩
@@ -349,7 +359,8 @@ def limitStmt (block : BlockContext) (Q : BlockOutput → Prop) : OpStmt X block
   writes := []
   pre := fun o => Q o ∧ checkBlockAccessListGasLimit block.rules block.gasLimit o.blockAccessList = .ok ()
   post := Q
-  run := fun _ p _ _ hp => by
+  seen := fun _ => []
+  run := fun p _ _ hp _ => by
     have h2 : checkBlockAccessListGasLimit block.rules block.gasLimit p.blockAccessList = .ok () := hp.2
     refine ⟨p, ?_, hp.1, rfl⟩
     simp only [Body.step, Body.stepWith, h2, bind, Except.bind, pure, Except.pure]

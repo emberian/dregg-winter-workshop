@@ -22,7 +22,9 @@ are the empty account's (absent from the map: no refund, no storage) or to one t
 not momentarily erase. `authAcc ws` are the tuples' accesses on the view: each authority's words
 read, and the words `delW` written where the tuple applies.
 
-`authLoop`: unless Keccak-256 has a collision, on every input whose checkpoint has no empty account
+`authLoop`: unless two of the codes the loop compares with the tuples' words collide (`authCodes`:
+each authority's code where its tuple runs, and the code its words publish), on every input whose
+checkpoint has no empty account
 in its map and whose view replays `authAcc ws`, the loop returns the checkpoint `authApply ws` (the authorities warm, the delegations
 written) with the refund `authRefund`, and the view of its world is the replay's.
 
@@ -60,6 +62,9 @@ structure AuthW where
   addr : Address
   before : AcctW
   set : Option Address := none
+  /-- The authority's code before the tuple, as the tuple's words publish it: the bytes whose
+  Keccak-256 is `before`'s code hash. -/
+  code : ByteArray := .empty
 
 /-- **What each authorization tuple does**, on published words: `ws` are the recovered authorities
 in order. -/
@@ -70,23 +75,25 @@ inductive Auths (cid : UInt64) : List Authorization → List AuthW → Prop
       ((auth.chainId != cid.toU256 && auth.chainId != 0) = true ∨ auth.nonce = UInt64.max ∨
         ∃ d, recoverAuthority auth = .error (.invalidSignature d)) →
       Auths cid rest ws → Auths cid (auth :: rest) ws
-  /-- Recovered to `a`, whose words `W` make it skip: its nonce is not the tuple's, or its code
-  `C` is neither empty nor a designator. -/
-  | read {auth : Authorization} {rest : List Authorization} {ws : List AuthW} {a : Address} {W : AcctW} :
+  /-- Recovered to `a`, whose words `W` and published code `C` make it skip: its nonce is not the
+  tuple's, or its code is neither empty nor a designator. -/
+  | read {auth : Authorization} {rest : List Authorization} {ws : List AuthW} {a : Address} {W : AcctW}
+      {C : ByteArray} :
       (auth.chainId != cid.toU256 && auth.chainId != 0) = false → auth.nonce ≠ UInt64.max →
       recoverAuthority auth = .ok a →
-      (W.nonce ≠ auth.nonce.toNat ∨ ∃ C : ByteArray, W.code = kec C.data.toList ∧ ¬ (C.isEmpty = true ∨ isValidDelegation C)) →
-      Auths cid rest ws → Auths cid (auth :: rest) (⟨a, W, none⟩ :: ws)
+      (W.nonce ≠ auth.nonce.toNat ∨ (W.code = kec C.data.toList ∧ ¬ (C.isEmpty = true ∨ isValidDelegation C))) →
+      Auths cid rest ws → Auths cid (auth :: rest) (⟨a, W, none, C⟩ :: ws)
   /-- Recovered to `a`, whose words `W` let it apply: the tuple's nonce, code empty or a
   designator. Either `W` are the empty account's words (the authority is absent from the state's
   map: no refund is paid and it holds no storage), or the code write leaves the account nonempty
   (the tuple's address is not zero, or the account has a nonce or a balance). -/
-  | apply {auth : Authorization} {rest : List Authorization} {ws : List AuthW} {a : Address} {W : AcctW} :
+  | apply {auth : Authorization} {rest : List Authorization} {ws : List AuthW} {a : Address} {W : AcctW}
+      {C : ByteArray} :
       (auth.chainId != cid.toU256 && auth.chainId != 0) = false → auth.nonce ≠ UInt64.max →
       recoverAuthority auth = .ok a → W.nonce = auth.nonce.toNat →
-      (∃ C : ByteArray, W.code = kec C.data.toList ∧ (C.isEmpty = true ∨ isValidDelegation C)) →
+      (W.code = kec C.data.toList ∧ (C.isEmpty = true ∨ isValidDelegation C)) →
       (auth.address ≠ 0 ∨ W.nonce ≠ 0 ∨ W.balance ≠ 0 ∨ W = emptyW) →
-      Auths cid rest ws → Auths cid (auth :: rest) (⟨a, W, some auth.address⟩ :: ws)
+      Auths cid rest ws → Auths cid (auth :: rest) (⟨a, W, some auth.address, C⟩ :: ws)
 
 /-- The write of an applied tuple. -/
 def AuthW.wr (e : AuthW) : List Acc :=
@@ -106,6 +113,15 @@ def authApply : List AuthW → Frame.State → Frame.State
   | e :: ws, c => authApply ws (match e.set with
     | none => c.addAccessedAddress e.addr
     | some tgt => (c.addAccessedAddress e.addr).writeDelegation e.addr tgt)
+
+/-- The codes the loop compares with the tuples' words: at each tuple, the authority's code in the
+checkpoint the tuple runs on, and the code the tuple's words publish. -/
+def authCodes : List AuthW → Frame.State → List (List UInt8)
+  | [], _ => []
+  | e :: ws, c => (c.world.state.get e.addr).code.data.toList :: e.code.data.toList ::
+    authCodes ws (match e.set with
+      | none => c.addAccessedAddress e.addr
+      | some tgt => (c.addAccessedAddress e.addr).writeDelegation e.addr tgt)
 
 /-- What one tuple adds to the authorization refund `r`: `perAuthorizationIntrinsic −
 perAuthBaseCost` when it applies to an authority whose words are not the empty account's (one in
@@ -292,12 +308,13 @@ theorem authApply_balance : ∀ (ws : List AuthW) (c : Frame.State) (x : Address
 theorem authRefund_cons (rules : ForkRules) (e : AuthW) (ws : List AuthW) (r : U256) :
     authRefund rules (e :: ws) r = authRefund rules ws (if e.set.isSome then authAdd rules e.before r else r) := rfl
 
-theorem authRefund_apply (rules : ForkRules) (a : Address) (W : AcctW) (x : Address) (ws : List AuthW) (r : U256) :
-    authRefund rules (⟨a, W, some x⟩ :: ws) r = authRefund rules ws (authAdd rules W r) := by
-  rw [authRefund_cons, if_pos (show (AuthW.set ⟨a, W, some x⟩).isSome = true from rfl)]
+theorem authRefund_apply (rules : ForkRules) (a : Address) (W : AcctW) (x : Address) (C : ByteArray)
+    (ws : List AuthW) (r : U256) :
+    authRefund rules (⟨a, W, some x, C⟩ :: ws) r = authRefund rules ws (authAdd rules W r) := by
+  rw [authRefund_cons, if_pos (show (AuthW.set ⟨a, W, some x, C⟩).isSome = true from rfl)]
 
-theorem authApply_apply (a : Address) (W : AcctW) (x : Address) (ws : List AuthW) (c : Frame.State) :
-    authApply (⟨a, W, some x⟩ :: ws) c = authApply ws ((c.addAccessedAddress a).writeDelegation a x) := rfl
+theorem authApply_apply (a : Address) (W : AcctW) (x : Address) (C : ByteArray) (ws : List AuthW) (c : Frame.State) :
+    authApply (⟨a, W, some x, C⟩ :: ws) c = authApply ws ((c.addAccessedAddress a).writeDelegation a x) := rfl
 
 theorem nonce_lt {n : UInt64} (hnm : n ≠ UInt64.max) : n.toNat + 1 < 2 ^ 64 := by
   have h1 := n.toNat_lt_size
@@ -305,8 +322,9 @@ theorem nonce_lt {n : UInt64} (hnm : n ≠ UInt64.max) : n.toNat + 1 < 2 ^ 64 :=
   have h6 : UInt64.size = 2 ^ 64 := rfl
   omega
 
-theorem step_apply {cid : UInt64} (hc : ¬ Collision) {auth : Authorization} {input : TopLevel.Input}
+theorem step_apply {cid : UInt64} {auth : Authorization} {input : TopLevel.Input}
     {r0 : U256} {a : Address} {W : AcctW} {C : ByteArray}
+    (hc : ¬ Clash [(input.checkpoint.world.state.get a).code.data.toList, C.data.toList])
     (hcid : input.message.context.block.chainId = cid)
     (hch : (auth.chainId != cid.toU256 && auth.chainId != 0) = false) (hnm : auth.nonce ≠ UInt64.max)
     (hrec : recoverAuthority auth = .ok a) (hW : acctW (input.checkpoint.world.state.get a) = W)
@@ -331,24 +349,26 @@ theorem step_apply {cid : UInt64} (hc : ¬ Collision) {auth : Authorization} {in
   · rw [if_neg (show ¬ AccountExists (input.checkpoint.addAccessedAddress a).world.state a from
       fun h => hWe (hex.mp h)), if_neg hWe]
 
-/-- **The authorization loop on the view.** Unless Keccak-256 has a collision: for an input whose
-block has chain id `cid`, tuples doing as `ws` says (`Auths`), and a checkpoint with no empty
+/-- **The authorization loop on the view.** Unless two of the codes the loop compares with the
+tuples' words collide (`authCodes`, among `Q`): for an input whose block has chain id `cid`, tuples doing as `ws` says (`Auths`), and a checkpoint with no empty
 account in its state's map (`NoEmpty`, which the block keeps between operations and preparation
 keeps: `noEmpty_charged`) whose view replays the tuples' accesses `authAcc ws` to `g`, the loop
 returns the checkpoint `authApply ws` with the
 refund `authRefund` added, and the view of its world is `g`. -/
-theorem authLoop {cid : UInt64} (hc : ¬ Collision) {auths : List Authorization} {ws : List AuthW}
+theorem authLoop {cid : UInt64} {Q : List (List UInt8)} (nb : ¬ Clash Q) (h0 : ([] : List UInt8) ∈ Q)
+    {auths : List Authorization} {ws : List AuthW}
     (hsk : Auths cid auths ws) : ∀ (input : TopLevel.Input) (r0 : U256) (g : Key → Val),
       input.message.context.block.chainId = cid → NoEmpty input.checkpoint.world.state →
       Acc.steps (view input.checkpoint.world.state) (authAcc ws) = some g →
+      (∀ x ∈ authCodes ws input.checkpoint, x ∈ Q) →
       TopLevel.authorizationLoop auths input r0 =
         .ok ({ input with checkpoint := authApply ws input.checkpoint },
           authRefund input.message.context.block.rules ws r0) ∧
       view (authApply ws input.checkpoint).world.state = g := by
   induction hsk with
-  | nil => intro input r0 g _ _ hs; exact ⟨rfl, (steps_nil hs).symm⟩
+  | nil => intro input r0 g _ _ hs _; exact ⟨rfl, (steps_nil hs).symm⟩
   | @pass auth rest ws hs hrest ih =>
-    intro input r0 g hcid hI hv
+    intro input r0 g hcid hI hv hq
     have hstep : TopLevel.authorizationStep auth input r0 = .ok (input, r0) := by
       unfold TopLevel.authorizationStep
       simp only [hcid]
@@ -357,9 +377,12 @@ theorem authLoop {cid : UInt64} (hc : ¬ Collision) {auths : List Authorization}
       · split <;> first | rfl | rw [if_pos h]
       · split <;> first | rfl | (split <;> first | rfl | rw [h])
     simp only [TopLevel.authorizationLoop, hstep, bind, Except.bind]
-    exact ih input r0 g hcid hI hv
-  | @read auth rest ws a W hch hnm hrec hskip hrest ih =>
-    intro input r0 g hcid hI hv
+    exact ih input r0 g hcid hI hv hq
+  | @read auth rest ws a W C hch hnm hrec hskip hrest ih =>
+    intro input r0 g hcid hI hv hq
+    simp only [authCodes] at hq
+    have hcC : ¬ Clash [(input.checkpoint.world.state.get a).code.data.toList, C.data.toList] :=
+      noPair nb (hq _ (List.mem_cons_self ..)) (hq _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)))
     obtain ⟨hva, hv'⟩ := steps_rd hv
     have hW : acctW (input.checkpoint.world.state.get a) = W := acctW_of_view hva
     have hstep : TopLevel.authorizationStep auth input r0 =
@@ -367,33 +390,39 @@ theorem authLoop {cid : UInt64} (hc : ¬ Collision) {auths : List Authorization}
       unfold TopLevel.authorizationStep
       simp only [hcid, hch, Bool.false_eq_true, ite_false, hnm, hrec]
       have hacc : (input.checkpoint.addAccessedAddress a).world.state.get a = input.checkpoint.world.state.get a := rfl
-      rcases hskip with hn | ⟨C, hC, hnC⟩
+      rcases hskip with hn | ⟨hC, hnC⟩
       · have : ((input.checkpoint.addAccessedAddress a).world.state.get a).nonce ≠ auth.nonce := by
           intro h; apply hn; rw [← hW, ← h]; rfl
         split
         · rfl
         · rw [if_pos (by simpa using this)]
       · have hcode : (input.checkpoint.world.state.get a).code = C :=
-          code_eq_of_kec (by rw [← hC, ← hW]; rfl) hc
+          code_eq_of_kec (by rw [← hC, ← hW]; rfl) hcC
         rw [if_pos (by rw [hacc, hcode]; exact hnC)]
     simp only [TopLevel.authorizationLoop, hstep, bind, Except.bind]
     exact ih { input with checkpoint := input.checkpoint.addAccessedAddress a } r0 g hcid hI hv'
-  | @apply auth rest ws a W hch hnm hrec hWn hcode hne hrest ih =>
-    intro input r0 g hcid hI hv
+      (fun x hx => hq x (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx)))
+  | @apply auth rest ws a W C hch hnm hrec hWn hcode hne hrest ih =>
+    intro input r0 g hcid hI hv hq
+    simp only [authCodes] at hq
+    have hq1 := hq _ (List.mem_cons_self ..)
+    have hcC : ¬ Clash [(input.checkpoint.world.state.get a).code.data.toList, C.data.toList] :=
+      noPair nb hq1 (hq _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)))
+    have hc0 : ¬ Clash [(input.checkpoint.world.state.get a).code.data.toList, []] := noPair nb hq1 h0
     obtain ⟨hva, hv'⟩ := steps_rd hv
     simp only [AuthW.wr, List.cons_append, List.nil_append] at hv'
     rw [steps_wr] at hv'
     have hW : acctW (input.checkpoint.world.state.get a) = W := acctW_of_view hva
-    obtain ⟨C, hC, hCok⟩ := hcode
+    obtain ⟨hC, hCok⟩ := hcode
     have hex : AccountExists input.checkpoint.world.state a ↔ W ≠ emptyW := by
-      rw [StateInv.NoEmpty.exists_iff hI a, acctW_empty_iff hc, hW]
-    have hstep := step_apply (r0 := r0) hc hcid hch hnm hrec hW hex hWn hCok hC
+      rw [StateInv.NoEmpty.exists_iff hI a, acctW_empty_iff hc0, hW]
+    have hstep := step_apply (r0 := r0) hcC hcid hch hnm hrec hW hex hWn hCok hC
     have hn : W.nonce + 1 < 2 ^ 64 := by rw [hWn]; exact nonce_lt hnm
     have hview : view ((input.checkpoint.addAccessedAddress a).writeDelegation a auth.address).world.state =
         setV (view input.checkpoint.world.state) (.acct a) (.acct (delW W auth.address)) := by
       rw [writeDelegation_state]
       by_cases hWe : W = emptyW
-      · have hemp : (input.checkpoint.world.state.get a).isEmpty := (acctW_empty_iff hc).mpr (hW.trans hWe)
+      · have hemp : (input.checkpoint.world.state.get a).isEmpty := (acctW_empty_iff hc0).mpr (hW.trans hWe)
         rw [hWe]
         exact view_delegate_nil (StateInv.NoEmpty.storage_of_empty hI hemp)
       · refine view_delegate hva hn ?_
@@ -408,7 +437,7 @@ theorem authLoop {cid : UInt64} (hc : ¬ Collision) {auths : List Authorization}
     exact ih { input with checkpoint := (input.checkpoint.addAccessedAddress a).writeDelegation a auth.address }
       _ g hcid (by rw [writeDelegation_state]; exact noEmpty_delegate hI a auth.address) (by
         show Acc.steps (view ((input.checkpoint.addAccessedAddress a).writeDelegation a auth.address).world.state) _ = _
-        rw [hview]; exact hv')
+        rw [hview]; exact hv') (fun x hx => hq x (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx)))
 
 #assert_std_axioms view_delegate authApply_balance authLoop
 
@@ -581,13 +610,15 @@ theorem arunning_world (block : BlockContext) (st : State) (a : Transaction.Admi
 fork without state gas, for an admitted call to `t` whose tuples do as `ws` says (`Auths`; none
 when there are no tuples), on a fork with delegation when there are tuples, whose code designates
 `dl` (or nothing) after the tuples, with `pc` saying whether the target is a precompile Jaune
-runs at entry: unless Keccak-256 has a collision, on every state with no empty account in its map
+runs at entry: unless two of the codes the tuples' loop compares with their words collide
+(`authCodes` on the checkpoint after preparation, among `Q`), on every state with no empty account in its map
 (`NoEmpty`, from the block's invariant) whose view after preparation
 replays the tuples' accesses, the top level runs `arunning` (or the precompile on it) and settles
 it with `atop`, with the authorization refund `authR`. -/
 theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
     {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {dl : Option Address}
-    {ws : List AuthW} {g : Key → Val} (hc : ¬ Collision) (hI : NoEmpty st)
+    {ws : List AuthW} {g : Key → Val} {Q : List (List UInt8)} (nb : ¬ Clash Q) (h0 : ([] : List UInt8) ∈ Q)
+    (hq : ∀ x ∈ authCodes ws (prepared block st a tx t).input.checkpoint, x ∈ Q) (hI : NoEmpty st)
     (hsg : block.rules.stateGas = none)
     (hsk : Auths block.chainId tx.authorizationList ws)
     (hen : tx.authorizationList ≠ [] → block.rules.delegationEnabled = true)
@@ -613,9 +644,9 @@ theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
       have hd : (prepared block st a tx t).input.message.context.block.rules.delegationEnabled = true := hen hnil
       rw [if_neg (by simp [hl, hd])]
       rw [show (prepared block st a tx t).input.authorizationList = tx.authorizationList from rfl,
-        (authLoop hc hsk (prepared block st a tx t).input 0 g rfl
+        (authLoop nb h0 hsk (prepared block st a tx t).input 0 g rfl
           (by rw [show (prepared block st a tx t).input.checkpoint.world.state = charged block st a tx from
-            checkpoint_world_state ..]; exact noEmpty_charged hI) hv).1]
+            checkpoint_world_state ..]; exact noEmpty_charged hI) hv hq).1]
       rfl
   have hprep : TopLevel.prepare (prepared block st a tx t).input =
       .ok (.frame (atop block st a tx t ws dl).message (atop block st a tx t ws dl).checkpoint (authR block.rules ws)) := by
