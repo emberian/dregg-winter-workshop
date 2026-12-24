@@ -401,6 +401,19 @@ fn settling_entries() -> Case {
     settling(settle::Kind::Entries)
 }
 
+fn opening_a_check() -> Case {
+    let (b, accounts, data) = crank::to_open();
+    plain(b, accounts, data)
+}
+fn writing_a_proof() -> Case {
+    let (b, accounts, data) = crank::to_write();
+    plain(b, accounts, data)
+}
+fn going_on_with_a_check() -> Case {
+    let (b, accounts, data) = crank::to_go_on();
+    plain(b, accounts, data)
+}
+
 macro_rules! each {
     ($($f:ident $n:expr;)*) => { $(#[test] fn $f() { mutants(stringify!($f), super::$f, $n) })* };
 }
@@ -408,5 +421,6 @@ mod each {
     use super::mutants;
     each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; escaping_from_below 250; reclaiming 700;
         opening 700; depositing 700; calling 700; claiming 700; paying_the_settler 700; freezing 700; giving_a_deposit_back 700; closing_a_record 700; leaving 400; handing_over 700;
-        a_last_proofs_word_taken 700; telling_deposits 700; telling_exits 700; making_it_the_vaults 700; closing_a_check 700; settling_by_a_committee 700; settling_by_stakers 700; settling_entries 700; }
+        a_last_proofs_word_taken 700; telling_deposits 700; telling_exits 700; making_it_the_vaults 700; closing_a_check 700; settling_by_a_committee 700; settling_by_stakers 700; settling_entries 700;
+        opening_a_check 700; writing_a_proof 700; going_on_with_a_check 700; }
 }

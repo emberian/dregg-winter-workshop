@@ -117,8 +117,9 @@ hand over the definitions, and the handlers' by running the program's text on sy
   keys. Those have no theorem, so none is about that program as a whole. It is tested: beside the Rust program by `node::` and `out::` of `tests/lean_vault`, and under `solana-squared-node`, where a
   committee's vault is opened, settled, paid out of, handed over and slashed, and five producers certify their chain on it.
 * **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. It runs against the build that is deployed for all but `TAKE`, by which a batch settles on a
-  last proof: only the Rust program built with `last-proof` has that. How a batch's proof is checked on Devnet (`CHECK_*`) is not compared, for the Lean program does not have it. Its instructions that Lean does not have are `INVOKE`, `READ`, `RUN_*`,
-  `CHECK_OPEN`/`WRITE`/`CRANK`, the claims on notes and on child ledgers (`CLAIMS_CHILD`, `CLAIMS_NOTES`,
+  last proof: only the Rust program built with `last-proof` has that. How a batch's proof is checked on Devnet (`CHECK_OPEN`/`WRITE`/`CRANK`, `SolanaLift.Crank`) is in `Vault/NodeProgram` alone, and is compared there; that a check
+  which came to its end says what the key's program says of the proof (`Crank.Meaning.Good`) is a definition and no theorem yet. Its instructions that Lean does not have are `INVOKE`, `READ`, `RUN_*`,
+  the claims on notes and on child ledgers (`CLAIMS_CHILD`, `CLAIMS_NOTES`,
   `CLAIMS_NOTES_GO`, `CLAIMS_SPENT`, `CLAIMS_POOL`), `MOVER` and those of tokens. The other `CLAIMS_*` are written (`SolanaLift.Shown`) and are in `Vault/NodeProgram` too: their functions, the interpreter of a program's
   bytecode among them, write only the heap and the claims account behind its name (`Shown.parts_safe`, `safe_ok`). That such an account has the digest of what `L1Claims.Call.finds` says is tested against the Rust program
   and not proved. `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.

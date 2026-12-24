@@ -19,7 +19,7 @@ solana-crossing = { path = "../solana-crossing" }
 [dev-dependencies]
 dsig-field = { path = "../dsig-field" }
 dsig-lastproof = { path = "../dsig-lastproof" }
-dsig-solana-wire = { path = "../dsig-solana-wire" }
+dsig-solana-wire = { path = "../dsig-solana-wire", features = ["std"] }
 litesvm = { version = "0.18.3", features = ["precompiles"] }
 solana-account = "4.7"
 solana-address = { version = ">=2.7.0, <2.9" }

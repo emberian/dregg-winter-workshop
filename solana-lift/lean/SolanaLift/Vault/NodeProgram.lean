@@ -5,6 +5,7 @@ import SolanaLift.Vault.OutFrozen
 import SolanaLift.Vault.Written
 import SolanaLift.Vault.Consent
 import SolanaLift.Shown.Program
+import SolanaLift.Crank.Program
 
 /-!
 # The vault's program with every instruction that Lean has, for a node's L1
@@ -14,10 +15,15 @@ staker. This program is that table and the instructions that have no such proof 
 `Vault.handlers` when it is proved, and when none is left this file goes.
 
 `joined` puts modules together that were each written as if their functions came right after the vault's own: it moves the functions of each to numbers of their own, and the calls with them.
+
+The check of a proof (`SolanaLift.Crank`) brings functions that are machine code and not statements (`Fn`), and tables that the program reads from address zero on. The word of an account that an instruction was not given
+is zero, and what is read there is the first logarithms and no longer a fault. Every instruction asks how many accounts it has; one that forgot would find an account that did not sign, whose owner is neither the System program nor
+this one, and to which nothing can be written (`nobody_there`).
 -/
 
 namespace SolanaLift.Vault.Node
 open SolanaLift.Asm SolanaLift.Vault Kit
+open SolanaLift.Crank (Fn)
 
 set_option autoImplicit false
 
@@ -30,14 +36,29 @@ def renumbered (f : Nat → Nat) : Stm → Stm
   | .ite t a b => .ite t (renumbered f a) (renumbered f b)
   | s => s
 
+def renumberedCode (f : Nat → Nat) : Code → Code
+  | .call n => .call (f n)
+  | .seq a b => .seq (renumberedCode f a) (renumberedCode f b)
+  | .unless c b => .unless c (renumberedCode f b)
+  | .loop b c => .loop (renumberedCode f b) c
+  | .ite c a b => .ite c (renumberedCode f a) (renumberedCode f b)
+  | c => c
+
+def renumberedFn (f : Nat → Nat) : Fn → Fn
+  | .stm s => .stm (renumbered f s)
+  | .asm c => .asm (renumberedCode f c)
+
 /-- Instructions with the functions that they share, which call those numbers from `fHandlers` on, and the vault's own below. -/
 structure Module where
-  functions : List Stm
+  functions : List Fn
   instructions : List (Nat × Stm)
+
+/-- One whose functions are statements. -/
+def Module.of (functions : List Stm) (instructions : List (Nat × Stm)) : Module := ⟨functions.map .stm, instructions⟩
 
 def Module.moved (m : Module) (by_ : Nat) : Module :=
   let f (n : Nat) : Nat := if n < fHandlers then n else n + by_
-  ⟨m.functions.map (renumbered f), m.instructions.map fun (op, s) => (op, renumbered f s)⟩
+  ⟨m.functions.map (renumberedFn f), m.instructions.map fun (op, s) => (op, renumbered f s)⟩
 
 /-- The modules one after another. Of two instructions with one opcode the later stands. -/
 def joined (l : List Module) : Module :=
@@ -45,10 +66,10 @@ def joined (l : List Module) : Module :=
     let m := m.moved all.functions.length
     ⟨all.functions ++ m.functions, (all.instructions.filter fun x => !(m.instructions.map (·.1)).contains x.1) ++ m.instructions⟩) ⟨[], []⟩
 
-def modules : List Module := [⟨[], Vault.handlers⟩, ⟨Stakers.functions, Stakers.instructions⟩, ⟨Out.parts, [(Life.opEscape, Out.escape), (Out.opUnmade, Out.unmade), (Out.opBelow, Out.below)]⟩,
-  ⟨[], Written.instructions⟩, ⟨[], Consent.instructions⟩, ⟨Shown.functions, Shown.instructions⟩]
+def modules : List Module := [.of [] Vault.handlers, .of Stakers.functions Stakers.instructions, .of Out.parts [(Life.opEscape, Out.escape), (Out.opUnmade, Out.unmade), (Out.opBelow, Out.below)],
+  .of [] Written.instructions, .of [] Consent.instructions, .of Shown.functions Shown.instructions, ⟨Crank.parts.map (·.2), Crank.handlers⟩]
 
-example : Shown.fBase = fHandlers := rfl
+example : Shown.fBase = fHandlers ∧ Crank.fCook = fHandlers := ⟨rfl, rfl⟩
 
 def all : Module := joined modules
 
@@ -58,7 +79,7 @@ def main : Stm := .all <| [accounts, must 7 (ne ixl 0), put tagAt (w1 ixd)] ++
   (all.instructions.zipIdx.map fun ((op, _), i) => .unless (ne (at_ tagAt) (lit op)) (.call (firstHandler + i))) ++
   [need 8 (all.instructions.map fun (op, _) => eq (at_ tagAt) (lit op))]
 
-def statements : List Stm := [main] ++ (Vault.statements.take fHandlers).drop 1 ++ all.functions ++ all.instructions.map (·.2)
+def functions : List Fn := (main :: (Vault.statements.take fHandlers).drop 1).map .stm ++ all.functions ++ all.instructions.map (.stm ·.2)
 
 /-- The calls that a statement makes. -/
 def calls : Stm → List Nat
@@ -67,8 +88,26 @@ def calls : Stm → List Nat
   | .unless _ s | .loop s _ => calls s
   | _ => []
 
+def callsCode : Code → List Nat
+  | .call n => [n]
+  | .seq a b | .ite _ a b => callsCode a ++ callsCode b
+  | .unless _ b | .loop b _ => callsCode b
+  | _ => []
+
+def callsFn : Fn → List Nat
+  | .stm s => calls s
+  | .asm c => callsCode c
+
+def codes : List Code := functions.mapIdx Fn.code
+
+/-- The first bytes of the tables, read as an account, have no signature and an owner other than the System program. -/
+def nobody_there : Bool := Crank.tables.get! 1 == 0 && (List.range 32).any fun i => Crank.tables.get! (aOwner + i) != 0
+
 def build : Except String Assembled :=
-  if !(statements.all fun s => (calls s).all (· < statements.length)) then .error "a call of a function that is not there" else
-  if !(all.instructions.map (·.1)).Nodup then .error "two instructions with one opcode" else buildOf statements
+  if !(functions.all fun s => (callsFn s).all (· < functions.length)) then .error "a call of a function that is not there" else
+  if !(all.instructions.map (·.1)).Nodup then .error "two instructions with one opcode" else
+  if !Crank.tablesTested then .error "a table is not what it must be" else
+  if !nobody_there then .error "the tables begin with an account that signed, or the System's" else
+  if !(functions.all Fn.ok && codes.all fun c => c.size < 32767) then .error "an expression or a jump does not fit" else assemble codes Crank.tables
 
 end SolanaLift.Vault.Node
