@@ -1,0 +1,494 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Vault.Begun
+import SolanaLift.Vault.OneRuntime
+
+/-!
+# A life with a vault in it
+
+The theorems over `Life` have premises about the runtime, the addresses and the accounts. `a_whole_life` meets them all at once: on one chain, whose runtime is `OneRuntime`'s, from accounts that are written down, a vault is opened, takes
+an entry of five lamports, ends when nobody settled it, and gives them back to whom the entry names. Each of the four is a run of the file that is deployed, and the premises of the next are what the one before left.
+
+Of the premises one is left standing, `Enough`: that a machine has units enough for a transaction of one of these four instructions.
+-/
+
+namespace SolanaLift.Vault
+open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit PanZk.Zkvm.SolanaSquared.Book Crossing Life
+open PanZk.Zkvm.HiddenSponge (turbo)
+
+set_option autoImplicit false
+
+/-! ## A chain -/
+
+/-- An address of three seeds: what the first and the last begin with, and two words that no other account here has. -/
+def addrOf : List (List UInt8) → Option Dg
+  | [a, _, c, [b]] => if b = 255 then some ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ else none
+  | _ => none
+
+/-- The chain in the slot `t`, with the hash `K`. -/
+def chainAt (K : List UInt8 → Nat → UInt64) (t : UInt64) : Chain where
+  hash := K
+  derive _ := addrOf
+  slot := t
+  stamp := List.replicate 32 0
+  stamped := rfl
+  rate := 3480
+  years := 0x4000000000000000
+  known := .inr rfl
+  priced := ⟨by decide, by decide⟩
+
+theorem wordIn_low {bs : List UInt8} : leB 8 (wordIn bs .b8 0) = (List.range 8).map fun i => bs.getD i 0 := by
+  refine List.map_congr_left fun i hi => ?_
+  have hi := List.mem_range.1 hi
+  have := word_byte (fun a => bs.getD a.toNat 0) (.ofNat 0) hi
+  rw [ofNat_add, Nat.zero_add, lit_toNat (by omega)] at this
+  exact this
+
+theorem leB_get {k i : Nat} {v : UInt64} (h : i < k) : (leB k v).getD i 0 = (v >>> .ofNat (8 * i)).toUInt8 := by
+  rw [List.getD_eq_getElem?_getD]; simp [leB, h]
+theorem leB_past {k i : Nat} {v : UInt64} (h : k ≤ i) : (leB k v).getD i 0 = 0 := by
+  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [leB_length]; exact h)]; rfl
+
+/-- The word that `k` bytes of a small number begin with is the number. -/
+theorem wordIn_leB {k : Nat} {v : UInt64} (hk : k ≤ 8) (h : v.toNat < 2 ^ (8 * k)) : wordIn (leB k v) .b8 0 = v := by
+  refine leB_inj ?_
+  rw [wordIn_low]
+  refine List.map_congr_left fun i hi => ?_
+  have hi := List.mem_range.1 hi
+  by_cases q : i < k
+  · exact leB_get q
+  · rw [leB_past (by omega)]
+    apply UInt8.toNat_inj.mp
+    rw [UInt64.toNat_toUInt8, UInt64.toNat_shiftRight, lit_toNat (by omega), Nat.mod_eq_of_lt (show 8 * i < 64 by omega), Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt (Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) (by omega)))]; rfl
+
+section
+variable {K : List UInt8 → Nat → UInt64} {t t' : UInt64} {I P x : Dg} {a k c : List UInt8}
+
+theorem addr_is (d : Derived ((chainAt K t).run I) P [a, k, c] x) : x = ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ := by
+  obtain ⟨b, h⟩ := derived_finds d
+  have h := Chain.find_derives h
+  have h : (if b = 255 then some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ : Dg) else none) = some x := h
+  split at h
+  · exact (Option.some.inj h).symm
+  · cases h
+
+theorem finds_first : (chainAt K t).find P [a, k, c] = some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩, 255) := by
+  have one : ((chainAt K t).derive P ([a, k, c] ++ [[UInt8.ofNat (255 - 0)]])).map (·, UInt8.ofNat (255 - 0)) = some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩, 255) := by
+    show ((if (255 : UInt8) = 255 then some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ : Dg) else none).map fun x => (x, (255 : UInt8))) = _
+    rw [ite_eq_left rfl]; rfl
+  unfold Chain.find
+  rw [show List.range 255 = 0 :: (List.range 254).map (· + 1) from List.range_succ_eq_map, List.findSome?_cons, one]
+
+/-- What the chain derives does not depend on the slot. -/
+theorem derived_same {seeds : List (List UInt8)} : Derived ((chainAt K t).run I) P seeds x → Derived ((chainAt K t').run I) P seeds x := fun ⟨g, g', p, l, h1, h2, h3, h4, h5⟩ => by
+  refine ⟨g, g', p, l, h1, h2, h3, ?_, h5⟩
+  obtain ⟨-, F, h⟩ := run_some h4
+  exact run_goes F (by rw [does_find] at h ⊢; exact h)
+
+/-- Six words put one after another. -/
+theorem six_words {g g' : GuestMem} (F : Flat g) {p : Nat} {v1 v2 v3 v4 v5 v6 : UInt64} (s : p + (leB 8 v1 ++ (leB 8 v2 ++ (leB 8 v3 ++ (leB 8 v4 ++ (leB 8 v5 ++ leB 8 v6))))).length < 2 ^ 64)
+    (h : fill (leB 8 v1 ++ (leB 8 v2 ++ (leB 8 v3 ++ (leB 8 v4 ++ (leB 8 v5 ++ leB 8 v6))))) p g = some g') :
+    wd g' p = some v1 ∧ wd g' (p + 8) = some v2 ∧ wd g' (p + 16) = some v3 ∧ wd g' (p + 24) = some v4 ∧ wd g' (p + 32) = some v5 ∧ wd g' (p + 40) = some v6 := by
+  have go : ∀ (x y : List UInt8) (v : UInt64) (o : Nat), x.length = o → leB 8 v1 ++ (leB 8 v2 ++ (leB 8 v3 ++ (leB 8 v4 ++ (leB 8 v5 ++ leB 8 v6)))) = x ++ (leB 8 v ++ y) → wd g' (p + o) = some v := fun x y v o l e => by
+    rw [e] at h s; rw [← l]; exact fill_word F s h
+  refine ⟨go [] (leB 8 v2 ++ (leB 8 v3 ++ (leB 8 v4 ++ (leB 8 v5 ++ leB 8 v6)))) v1 0 rfl (List.nil_append _).symm, go (leB 8 v1) (leB 8 v3 ++ (leB 8 v4 ++ (leB 8 v5 ++ leB 8 v6))) v2 8 (leB_length _ _) rfl,
+    go (leB 8 v1 ++ leB 8 v2) (leB 8 v4 ++ (leB 8 v5 ++ leB 8 v6)) v3 16 ?_ ?_, go (leB 8 v1 ++ leB 8 v2 ++ leB 8 v3) (leB 8 v5 ++ leB 8 v6) v4 24 ?_ ?_, go (leB 8 v1 ++ leB 8 v2 ++ leB 8 v3 ++ leB 8 v4) (leB 8 v6) v5 32 ?_ ?_,
+    go (leB 8 v1 ++ leB 8 v2 ++ leB 8 v3 ++ leB 8 v4 ++ leB 8 v5) [] v6 40 ?_ ?_⟩ <;> simp only [List.length_append, leB_length, List.append_assoc, List.append_nil]
+
+/-- **An address that the chain has for three seeds is found**: there is a memory in which a program asks for it. -/
+theorem there_is (ha : a.length < 2 ^ 20) (hk : k.length < 2 ^ 20) (hc : c.length < 2 ^ 20) : Derived ((chainAt K t).run I) P [a, k, c] ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ := by
+  have i0 : input = 17179869184 := rfl
+  have h0 : heap = 12884901888 := rfl
+  have cs : slices = heap + 304 := rfl
+  have cn : slices = 12884902192 := rfl
+  -- The program's address and the seeds lie in the input, and the slices in the heap say where.
+  obtain ⟨bs, ebs⟩ : ∃ bs, bs = dgB P ++ (a ++ (k ++ c)) := ⟨_, rfl⟩
+  have short : bs.length < 2 ^ 31 := by rw [ebs]; simp only [List.length_append, dgB_length]; omega
+  have F := mem_flat short
+  have p1 := mem_part (a := []) (b := dgB P) (c := a ++ (k ++ c)) (by rw [← ebs]; exact short)
+  have p2 := mem_part (a := dgB P) (b := a) (c := k ++ c) (by rw [← ebs]; exact short)
+  have p3 := mem_part (a := dgB P ++ a) (b := k) (c := c) (by rw [show (dgB P ++ a) ++ (k ++ c) = bs by rw [ebs, List.append_assoc]]; exact short)
+  have p4 := mem_part (a := dgB P ++ a ++ k) (b := c) (c := []) (by rw [show (dgB P ++ a ++ k) ++ (c ++ []) = bs by rw [ebs]; simp only [List.append_assoc, List.append_nil]]; exact short)
+  rw [show ([] : List UInt8) ++ (dgB P ++ (a ++ (k ++ c))) = bs from ebs.symm] at p1
+  rw [← ebs] at p2
+  rw [show (dgB P ++ a) ++ (k ++ c) = bs by rw [ebs, List.append_assoc]] at p3
+  rw [show (dgB P ++ a ++ k) ++ (c ++ []) = bs by rw [ebs]; simp only [List.append_assoc, List.append_nil]] at p4
+  simp only [List.length_append, dgB_length, List.length_nil, Nat.add_zero] at p1 p2 p3 p4
+  have hp : ∀ i, i < 32768 → (memOf (memWith bs)).rd (.ofNat (heap + i)) := fun i hi => by
+    refine .inr (.inr (.inl ?_))
+    rw [lit_toNat (by omega)]
+    show _ ∧ _ < _ + (Array.replicate 32768 (0 : UInt8)).size
+    rw [Array.size_replicate]; omega
+  let l : List (UInt64 × UInt64) := [(.ofNat (input + 32), .ofNat a.length), (.ofNat (input + (32 + a.length)), .ofNat k.length), (.ofNat (input + (32 + a.length + k.length)), .ofNat c.length)]
+  let w : List UInt8 := leB 8 (.ofNat (input + 32)) ++ (leB 8 (.ofNat a.length) ++ (leB 8 (.ofNat (input + (32 + a.length))) ++ (leB 8 (.ofNat k.length) ++ (leB 8 (.ofNat (input + (32 + a.length + k.length))) ++ leB 8 (.ofNat c.length)))))
+  have wl : w.length = 48 := by simp only [w, List.length_append, leB_length]
+  obtain ⟨g, hg⟩ := write_goes (l := w) F (a := .ofNat slices) (fun i hi => by rw [ofNat_add, cs, Nat.add_assoc]; exact hp _ (by omega)) (.inr (by rw [lit_toNat (by omega)]; omega))
+  obtain ⟨Kg, -⟩ := write_ok F hg
+  obtain ⟨hf, s⟩ := write_fill hg
+  rw [lit_toNat (by omega)] at Kg hf s
+  rw [wl] at Kg
+  have Fg := Kg.flat
+  obtain ⟨w1, w2, w3, w4, w5, w6⟩ := six_words F s hf
+  have tell : Tell g (.ofNat slices) l := fun i y hy => by
+    rw [ofNat_add, ofNat_add]
+    match i, hy with
+    | 0, hy => cases hy; exact ⟨w1, w2⟩
+    | 1, hy => cases hy; exact ⟨w3, w4⟩
+    | 2, hy => cases hy; exact ⟨w5, w6⟩
+    | i + 3, hy => simp [l] at hy
+  have far : ∀ {p n : Nat}, input ≤ p → p + n < 2 ^ 40 → bytesAt g (.ofNat p) n = bytesAt (memWith bs) (.ofNat p) n := fun h1 h2 => Kg.bytes (by rw [lit_toNat (by omega)]; intro y hy; cases List.mem_singleton.1 hy; simp only; omega) (by rw [lit_toNat (by omega)]; omega)
+  have bytes : l.map (fun y => bytesAt g y.1 y.2.toNat) = [a, k, c] := by
+    simp only [l, List.map_cons, List.map_nil]
+    rw [lit_toNat (by omega), lit_toNat (by omega), lit_toNat (by omega), far (by omega) (by omega), far (by omega) (by omega), far (by omega) (by omega), p2.1, p3.1, p4.1]
+  have prog : dgOf g (.ofNat input) = P := by
+    have := (far (p := input) (n := 32) (by omega) (by omega)).trans p1.1
+    rw [bytes_dg] at this; exact dgB_inj this
+  have rp : Readable g (.ofNat input) 32 := by unfold Readable; rw [Kg.rd]; exact p1.2
+  have found := finds_first (K := K) (t := t) (P := P) (a := a) (k := k) (c := c)
+  obtain ⟨m, h1⟩ := write_goes (l := dgB ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩) Fg (a := .ofNat pdaAt) (fun i hi => by
+    rw [dgB_length] at hi; rw [Kg.rd, ofNat_add, show pdaAt = heap + 1016 from rfl, Nat.add_assoc]; exact hp _ (by omega)) (.inr (by decide))
+  have Km := (write_ok Fg h1).1
+  obtain ⟨g', h2⟩ := write_goes (l := [255]) Km.flat (a := .ofNat bumpAt) (fun i hi => by
+    rw [Km.rd, Kg.rd, ofNat_add, show bumpAt = heap + 1008 from rfl, Nat.add_assoc]; exact hp _ (by simp only [List.length_singleton] at hi; omega)) (.inr (by decide))
+  have h3 : (write (dgB ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩) (.ofNat pdaAt) g).bind (write [255] (.ofNat bumpAt)) = some g' := by rw [h1]; exact h2
+  refine ⟨g, g', .ofNat input, l, prog, tell, bytes, run_goes Fg ?_, (found_put Fg pda_apart h3).2.1⟩
+  rw [does_find, tell.read Fg, Option.bind_some, ite_eq_left rp, prog, bytes, found]
+  exact h3
+end
+
+/-! ## Its accounts -/
+
+/-- An account that is written down: its owner, its lamports and its data. -/
+def accWith (o : Dg) (lam : UInt64) (d : List UInt8) : Acc := ⟨memWith (List.replicate 40 0 ++ (dgB o ++ (leB 8 lam ++ (leB 8 (.ofNat d.length) ++ d)))), input⟩
+
+section
+variable {o : Dg} {lam : UInt64} {d : List UInt8}
+
+theorem accWith_bytes (hd : d.length < 2 ^ 20) {a b c : List UInt8} (e : d = a ++ (b ++ c)) : bytesAt (accWith o lam d).g (.ofNat ((accWith o lam d).a + (aData + a.length))) b.length = b := by
+  have short : (List.replicate 40 0 ++ (dgB o ++ (leB 8 lam ++ (leB 8 (.ofNat d.length) ++ d)))).length < 2 ^ 31 := by simp only [List.length_append, List.length_replicate, dgB_length, leB_length]; omega
+  have cut : List.replicate 40 0 ++ (dgB o ++ (leB 8 lam ++ (leB 8 (.ofNat d.length) ++ d))) = (List.replicate 40 0 ++ dgB o ++ leB 8 lam ++ leB 8 (.ofNat d.length) ++ a) ++ (b ++ c) := by simp only [List.append_assoc]; rw [← e]
+  have p := (mem_part (by rw [← cut]; exact short)).1
+  rw [← cut] at p
+  simp only [List.length_append, List.length_replicate, dgB_length, leB_length] at p
+  exact p
+
+theorem accWith_is (hd : d.length < 2 ^ 20) : Full (accWith o lam d) ∧ (accWith o lam d).hw aLamports = some lam ∧ (accWith o lam d).hw aLen = some (.ofNat d.length) ∧
+    (∃ y : Nat → UInt64, (∀ j, j < 4 → (accWith o lam d).hw (aOwner + 8 * j) = some (y j)) ∧ dg4 y = o) ∧ ∀ i, i + 8 ≤ d.length → ∃ x, (accWith o lam d).w i = some x := by
+  have short : (List.replicate 40 0 ++ (dgB o ++ (leB 8 lam ++ (leB 8 (.ofNat d.length) ++ d)))).length < 2 ^ 31 := by simp only [List.length_append, List.length_replicate, dgB_length, leB_length]; omega
+  have F := mem_flat short
+  have i0 : input = 17179869184 := rfl
+  have a1 : aOwner = 40 := rfl
+  have a5 : aData = 88 := rfl
+  have p1 := mem_part (a := List.replicate 40 0) (b := dgB o) (c := leB 8 lam ++ (leB 8 (.ofNat d.length) ++ d)) short
+  have c2 : List.replicate 40 0 ++ (dgB o ++ (leB 8 lam ++ (leB 8 (.ofNat d.length) ++ d))) = (List.replicate 40 0 ++ dgB o) ++ (leB 8 lam ++ (leB 8 (.ofNat d.length) ++ d)) := by simp only [List.append_assoc]
+  have p2 := mem_part (by rw [← c2]; exact short)
+  have c3 : List.replicate 40 0 ++ (dgB o ++ (leB 8 lam ++ (leB 8 (.ofNat d.length) ++ d))) = (List.replicate 40 0 ++ dgB o ++ leB 8 lam) ++ (leB 8 (.ofNat d.length) ++ d) := by simp only [List.append_assoc]
+  have p3 := mem_part (by rw [← c3]; exact short)
+  have p4 := mem_part (a := List.replicate 40 0) (b := dgB o ++ (leB 8 lam ++ (leB 8 (.ofNat d.length) ++ d))) (c := []) (by rw [List.append_nil]; exact short)
+  rw [← c2] at p2; rw [← c3] at p3; rw [List.append_nil] at p4
+  simp only [List.length_append, List.length_replicate, dgB_length, leB_length] at p1 p2 p3 p4
+  have len : (accWith o lam d).hw aLen = some (.ofNat d.length) := word_of F p3.1 p3.2
+  have ln : (accWith o lam d).len = d.length := by unfold Acc.len; rw [len]; exact lit_toNat (by omega)
+  refine ⟨⟨F, ⟨Nat.le_refl _, by show input < _; decide⟩, by rw [ln]; exact Nat.le_trans (Nat.le_of_lt hd) (by decide), by rw [ln]; intro i hi; exact p4.2 i (by omega)⟩, word_of F p2.1 p2.2, len, ?_, fun i hi => ?_⟩
+  · obtain ⟨y, y1, y2⟩ := words_of (g := (accWith o lam d).g) (p := input + 40) F fun j hj => ⟨_, load_word F (w := .b8) fun k hk => by simp only [size] at hk; rw [ofNat_add, Nat.add_assoc, ← ofNat_add]; exact p1.2 (8 * j + k) (by omega)⟩
+    refine ⟨y, fun j hj => by have := y1 j hj; rwa [Nat.add_assoc] at this, y2.trans ?_⟩
+    have := p1.1; rw [bytes_dg] at this; exact dgB_inj this
+  · refine ⟨_, load_word F (w := .b8) fun k hk => ?_⟩
+    simp only [size] at hk
+    have := p4.2 (48 + i + k) (by omega)
+    rw [ofNat_add] at this ⊢
+    rwa [show input + 40 + (48 + i + k) = input + (aData + i) + k by omega] at this
+
+theorem accWith_nobodys (hd : d.length < 2 ^ 20) : (accWith Dg.zero lam d).nobodys := by
+  obtain ⟨-, -, -, ⟨y, y1, y2⟩, -⟩ := accWith_is (o := Dg.zero) (lam := lam) hd
+  intro j hj
+  rw [y1 j hj]
+  simp only [dg4, Dg.zero, Dg.mk.injEq] at y2
+  obtain ⟨h0, h1, h2, h3⟩ := y2
+  rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl
+  · exact congrArg some (UInt64.toBitVec_inj.1 h0)
+  · exact congrArg some (UInt64.toBitVec_inj.1 h1)
+  · exact congrArg some (UInt64.toBitVec_inj.1 h2)
+  · exact congrArg some (UInt64.toBitVec_inj.1 h3)
+end
+
+/-- The program's address, who opens the vault, who sends the entry, whom it names, and the bonds' account. -/
+def progK : Dg := ⟨9, 0, 0, 0⟩
+def openerK : Dg := ⟨5, 0, 0, 0⟩
+def senderK : Dg := ⟨6, 0, 0, 0⟩
+def backK : Dg := ⟨8, 0, 0, 0⟩
+def bondK : Dg := ⟨4, 0, 0, 0⟩
+def tokenK : Dg := ⟨0x93a165d7e1f6dd06, 0xac79ebce46e1cbd9, 0x91375b5fed85b41c, 0xa900ff7e85f58c3a⟩
+
+/-- The terms: a lease and an end of one slot each, a window and a gap of one, a step ledger that is named, and batches of entries alone. -/
+def openTerms : List UInt8 := [.ofNat Life.opOpen] ++ (List.replicate 230 0 ++ (leB 8 1 ++ (leB 8 0 ++ (leB 8 1 ++ (leB 8 1 ++ (leB 8 1 ++ (List.replicate 24 0 ++ (leB 8 1 ++ (List.replicate 42 0 ++ ([1] ++ (leB 8 0 ++ (leB 8 1 ++ leB 8 1))))))))))))
+theorem openTerms_fit : openTerms.length = openLen ∧ termsFit openTerms = true ∧ (wordIn openTerms .b8 iLease).toNat = 1 ∧ (wordIn openTerms .b8 iWind).toNat = 1 ∧ (openTerms.drop iNamespace).take 32 = List.replicate 32 0 ∧
+    ∀ j, j < 4 → wordIn openTerms .b8 (iMint + 8 * j) = 0 := by decide +kernel
+
+/-- The vault's address. -/
+def vaultK : Dg := ⟨(wordIn (tagB "SSQVAULT") .b8 0).toBitVec, (wordIn (List.replicate 32 0) .b8 0).toBitVec, 7, 7⟩
+/-- The bonds' account holds nothing yet, of the mint of the terms, for the vault. -/
+def bondData : List UInt8 := List.replicate 32 0 ++ (dgB vaultK ++ (List.replicate 44 0 ++ ([1] ++ List.replicate 56 0)))
+theorem bondData_length : bondData.length = 165 := by simp only [bondData, List.length_append, List.length_replicate, dgB_length, List.length_singleton]
+
+/-- All accounts on the first day: two people with lamports, the bonds' account, and nobody else. -/
+def firstDay : World := fun k => if k = openerK ∨ k = senderK then accWith Dg.zero (2 ^ 40) [] else if k = bondK then accWith tokenK 1000 bondData else accWith Dg.zero 0 []
+
+/-- The address of a record of the vault: its last two words are of no account here. -/
+theorem at_is {K : List UInt8 → Nat → UInt64} {t : UInt64} {I V x : Dg} {k : Kind} {n : Nat} (a : At ((chainAt K t).run I) I V k n x) : x = ⟨(word k.tag).toBitVec, (UInt64.ofNat n).toBitVec, 7, 7⟩ := by
+  obtain ⟨lt, d⟩ := a
+  have small : n < 2 ^ 64 := Nat.lt_of_lt_of_le lt (by cases k <;> decide)
+  have h := addr_is d
+  rw [show wordIn (tagB k.tag) .b8 0 = word k.tag from wordIn_leB (k := 8) (by decide) (word k.tag).toNat_lt, wordIn_leB (by cases k <;> decide) (by rw [lit_toNat small]; exact lt)] at h
+  exact h
+
+theorem vaultK_is : vaultK = ⟨(word "SSQVAULT").toBitVec, 0, 7, 7⟩ := by
+  unfold vaultK
+  rw [show wordIn (tagB "SSQVAULT") .b8 0 = word "SSQVAULT" from wordIn_leB (k := 8) (by decide) (word "SSQVAULT").toNat_lt, show wordIn (List.replicate 32 0) .b8 0 = 0 by decide +kernel]; rfl
+
+theorem names_hold (K : List UInt8 → Nat → UInt64) (t : UInt64) : Names ((chainAt K t).run progK) progK (· = vaultK) where
+  prog := by decide
+  one := fun _ _ _ _ _ a b => (at_is a).trans (at_is b).symm
+  two := fun {V V'} hV hV' {k k' n n' x} a b => by
+    have e := (at_is a).symm.trans (at_is b)
+    simp only [Dg.mk.injEq, UInt64.toBitVec_inj, and_true] at e
+    obtain ⟨e1, e2⟩ := e
+    have small : ∀ {k : Kind} {n : Nat}, n < k.bound → n < 2 ^ 64 := fun {k n} lt => Nat.lt_of_lt_of_le lt (by cases k <;> decide)
+    have := congrArg UInt64.toNat e2
+    rw [lit_toNat (small a.1), lit_toNat (small b.1)] at this
+    exact ⟨hV.trans hV'.symm, tags_apart _ _ e1, this⟩
+
+/-- Who has another third word than 7 is no vault and no record. -/
+theorem nowhere (K : List UInt8 → Nat → UInt64) (t : UInt64) {k : Dg} (h : k.c ≠ 7) : Nowhere ((chainAt K t).run progK) progK (· = vaultK) k := fun U hU => by
+  subst hU
+  exact ⟨fun e => h (by rw [e]; rfl), fun k' n a => h (by rw [at_is a])⟩
+
+/-- Each day's runtime is a host for the first day's addresses. -/
+theorem host_at (K : List UInt8 → Nat → UInt64) (cost : UInt32 → VmState → Int64) (t : UInt64) : Host ((chainAt K 1).run progK) ((chainAt K t).run progK) K progK (handlerOf ((chainAt K t).run progK) cost) t.toNat where
+  tidy := run_tidy
+  system := run_system
+  hashes := run_hashes
+  answers := answers_handlerOf _ _
+  clock := fun _ h => run_tells h
+  price := run_priced
+  derives := fun _ _ => ⟨derived_same, derived_same⟩
+
+/-- The bonds' account is as the program asks it. -/
+theorem bonds_hold : Bonds (accWith tokenK 1000 bondData) vaultK openTerms := by
+  have hd : bondData.length < 2 ^ 20 := by rw [bondData_length]; decide
+  obtain ⟨-, -, len, ⟨y, y1, y2⟩, there⟩ := accWith_is (o := tokenK) (lam := 1000) hd
+  have F := (accWith_is (o := tokenK) (lam := 1000) hd).1.flat
+  have bl := bondData_length
+  -- Any of its bytes, by where they are.
+  have part : ∀ {a b c : List UInt8} {n : Nat}, a.length = n → bondData = a ++ (b ++ c) → bytesAt (accWith tokenK 1000 bondData).g (.ofNat ((accWith tokenK 1000 bondData).a + (aData + n))) b.length = b := fun h e => by rw [← h]; exact accWith_bytes hd e
+  refine ⟨fun j w hw => ?_, by rw [len, bl]; rfl, fun j hj => ?_, ?_, ?_, ?_, ?_⟩
+  · have hj : j < 4 := (List.getElem?_eq_some_iff.1 hw).1
+    rw [y1 j hj]
+    simp only [dg4, tokenK, Dg.mk.injEq] at y2
+    obtain ⟨h0, h1, h2, h3⟩ := y2
+    rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> cases hw
+    · exact congrArg some (UInt64.toBitVec_inj.1 h0)
+    · exact congrArg some (UInt64.toBitVec_inj.1 h1)
+    · exact congrArg some (UInt64.toBitVec_inj.1 h2)
+    · exact congrArg some (UInt64.toBitVec_inj.1 h3)
+  · rw [openTerms_fit.2.2.2.2.2 j hj]
+    obtain ⟨x, hx⟩ := there (8 * j) (by omega)
+    rw [hx]
+    have e : bondData = List.replicate (8 * j) 0 ++ (List.replicate 8 0 ++ (List.replicate (24 - 8 * j) 0 ++ (dgB vaultK ++ (List.replicate 44 0 ++ ([1] ++ List.replicate 56 0))))) := by
+      rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> rfl
+    have p := part (List.length_replicate ..) e
+    rw [List.length_replicate, bytes_word, wAt_load F hx] at p
+    exact congrArg some (leB_inj (p.trans rfl))
+  · obtain ⟨z, z1, z2⟩ := words_of (g := (accWith tokenK 1000 bondData).g) (p := (accWith tokenK 1000 bondData).a + (aData + 32)) F fun j hj => by
+      obtain ⟨x, hx⟩ := there (32 + 8 * j) (by omega); exact ⟨x, by rw [Nat.add_assoc, Nat.add_assoc]; exact hx⟩
+    refine ⟨z, fun j hj => by have := z1 j hj; rwa [Nat.add_assoc, Nat.add_assoc] at this, z2.trans ?_⟩
+    have p := part (a := List.replicate 32 0) (b := dgB vaultK) (List.length_replicate ..) rfl
+    rw [dgB_length, bytes_dg] at p; exact dgB_inj p
+  · exact part (a := List.replicate 32 0 ++ (dgB vaultK ++ List.replicate 8 0)) (b := [0, 0, 0, 0]) (c := List.replicate 32 0 ++ ([1] ++ List.replicate 56 0)) (by simp only [List.length_append, List.length_replicate, dgB_length]) (by simp only [bondData, List.append_assoc]; rfl)
+  · exact part (a := List.replicate 32 0 ++ (dgB vaultK ++ List.replicate 44 0)) (b := [1]) (c := List.replicate 56 0) (by simp only [List.length_append, List.length_replicate, dgB_length]) (by simp only [bondData, List.append_assoc])
+  · exact part (a := List.replicate 32 0 ++ (dgB vaultK ++ (List.replicate 44 0 ++ ([1] ++ List.replicate 20 0)))) (b := [0, 0, 0, 0]) (c := List.replicate 32 0) (by simp only [List.length_append, List.length_replicate, dgB_length, List.length_singleton])
+      (by simp only [bondData, List.append_assoc]; rfl)
+
+/-! ## The four transactions -/
+
+/-- **A machine has units enough** for a transaction of the four instructions, of no more than four accounts: there is one at its entry with this input, whose run does not end for want of them. That is so of Solana's, whose budget is
+1,400,000, by the measurements of the tests, and is not proved. -/
+def Enough (out : Assembled) (h : UInt64 → SyscallHandler) : Prop :=
+  ∀ (t : UInt64) (W : World) (ns : List Passed) (data : List UInt8) (op : Nat), Allowed W ns → ns.length ≤ 4 → data.length ≤ openLen → op ∈ [Life.opOpen, Life.opDeposit, Life.opFreeze, Life.opReclaim] → data[0]? = some (.ofNat op) →
+    ∃ vm k, Entry vm ∧ vm.mem = inputOf W progK ns data ∧ Affords out.prog (h t) k vm
+
+theorem firstDay_is {k : Dg} (h : k ≠ bondK) : ∃ lam, firstDay k = accWith Dg.zero lam [] ∧ lam.toNat ≤ 2 ^ 40 := by
+  unfold firstDay
+  rw [show (if k = bondK then accWith tokenK 1000 bondData else accWith Dg.zero 0 []) = accWith Dg.zero 0 [] from ite_eq_right h]
+  split
+  · exact ⟨_, rfl, by decide⟩
+  · exact ⟨_, rfl, by decide⟩
+theorem firstDay_bond : firstDay bondK = accWith tokenK 1000 bondData := by
+  unfold firstDay; rw [ite_eq_right (by decide), ite_eq_left rfl]
+theorem firstDay_full (k : Dg) : Full (firstDay k) := by
+  by_cases h : k = bondK
+  · rw [h, firstDay_bond]; exact (accWith_is (by rw [bondData_length]; decide)).1
+  · obtain ⟨lam, e, -⟩ := firstDay_is h; rw [e]; exact (accWith_is (by decide)).1
+theorem firstDay_plain {k : Dg} (h : k ≠ bondK) : (firstDay k).nobodys ∧ (firstDay k).hw aLen = some 0 ∧ ∃ lam, (firstDay k).hw aLamports = some lam ∧ lam.toNat ≤ 2 ^ 40 := by
+  obtain ⟨lam, e, le⟩ := firstDay_is h
+  rw [e]
+  exact ⟨accWith_nobodys (by decide), (accWith_is (o := Dg.zero) (lam := lam) (d := []) (by decide)).2.2.1, lam, (accWith_is (o := Dg.zero) (lam := lam) (d := []) (by decide)).2.1, le⟩
+theorem firstDay_rich {k : Dg} (h : k = openerK ∨ k = senderK) : (firstDay k).hw aLamports = some ((2 : UInt64) ^ 40) := by
+  unfold firstDay; rw [ite_eq_left h]; exact (accWith_is (o := Dg.zero) (lam := 2 ^ 40) (d := []) (by decide)).2.1
+
+theorem firstDay_none (k : Dg) : ¬ (firstDay k).own progK := fun o => by
+  by_cases h : k = bondK
+  · rw [h, firstDay_bond] at o
+    obtain ⟨-, -, -, ⟨y, y1, y2⟩, -⟩ := accWith_is (o := tokenK) (lam := 1000) (d := bondData) (by rw [bondData_length]; decide)
+    obtain ⟨z, z1, z2⟩ := o
+    have : dg4 y = dg4 z := dg4_congr fun j hj => Option.some.inj ((y1 j hj).symm.trans (z1 j hj))
+    exact absurd (y2.symm.trans (this.trans z2)) (by decide)
+  · exact (firstDay_plain h).1.not_own (by decide) o
+theorem firstDay_free {K : List UInt8 → Nat → UInt64} {V : Dg} {t : Kind} {n : Nat} {k : Dg} (a : At ((chainAt K 1).run progK) progK V t n k) : (firstDay k).nobodys :=
+  (firstDay_plain (fun e => by have := at_is a; rw [e] at this; have c := congrArg Dg.c this; exact absurd (show (0 : BitVec 64) = 7 from c) (by decide))).1
+
+/-- The first day is one. -/
+theorem firstDay_life (K : List UInt8 → Nat → UInt64) (Q : Asked) (out : Assembled) : Life ((chainAt K 1).run progK) K Q progK (· = vaultK) out [] 0 firstDay :=
+  .deployed 0 (fun k => ⟨(firstDay_full k).flat, (firstDay_full k).low.1, (firstDay_full k).low.2⟩) firstDay_none fun _ _ _ _ _ a => firstDay_free a
+
+/-- Four accounts that are four, each whole. -/
+theorem four_allowed {W : World} {a b c d : Dg} {s1 w1 s2 w2 s3 w3 s4 w4 : Bool} (ab : a ≠ b) (ac : a ≠ c) (ad : a ≠ d) (bc : b ≠ c) (bd : b ≠ d) (cd : c ≠ d) (fa : Full (W a)) (fb : Full (W b)) (fc : Full (W c)) (fd : Full (W d)) :
+    Allowed W [.new a s1 w1, .new b s2 w2, .new c s3 w3, .new d s4 w4] := by
+  have only : ∀ {j : Nat} {x : Dg} {s w : Bool}, ([.new a s1 w1, .new b s2 w2, .new c s3 w3, .new d s4 w4] : List Passed)[j]? = some (Passed.new x s w) → j = 0 ∧ x = a ∨ j = 1 ∧ x = b ∨ j = 2 ∧ x = c ∨ j = 3 ∧ x = d := fun {j x s w} e => by
+    match j, e with
+    | 0, e => cases e; exact .inl ⟨rfl, rfl⟩
+    | 1, e => cases e; exact .inr (.inl ⟨rfl, rfl⟩)
+    | 2, e => cases e; exact .inr (.inr (.inl ⟨rfl, rfl⟩))
+    | 3, e => cases e; exact .inr (.inr (.inr ⟨rfl, rfl⟩))
+    | j + 4, e => simp at e
+  refine ⟨by show 4 ≤ 32; decide, fun i j x _ _ _ _ p q => ?_, fun i j e => ?_, fun i x s w e => ?_⟩
+  · rcases only p with ⟨rfl, hp⟩ | ⟨rfl, hp⟩ | ⟨rfl, hp⟩ | ⟨rfl, hp⟩ <;> rcases only q with ⟨rfl, hq⟩ | ⟨rfl, hq⟩ | ⟨rfl, hq⟩ | ⟨rfl, hq⟩ <;>
+      first | rfl | (exfalso; rw [hp] at hq; first | exact ab hq | exact ab hq.symm | exact ac hq | exact ac hq.symm | exact ad hq | exact ad hq.symm | exact bc hq | exact bc hq.symm | exact bd hq | exact bd hq.symm | exact cd hq | exact cd hq.symm)
+  · match i, e with
+    | 0, e | 1, e | 2, e | 3, e => cases e
+    | i + 4, e => simp at e
+  · rcases only e with ⟨-, rfl⟩ | ⟨-, rfl⟩ | ⟨-, rfl⟩ | ⟨-, rfl⟩ <;> assumption
+
+/-- The address of the vault's first entry. -/
+def entryK : Dg := ⟨(word "SSQDEPST").toBitVec, 0, 7, 7⟩
+theorem entryK_at (K : List UInt8 → Nat → UInt64) (t : UInt64) : At ((chainAt K t).run progK) progK vaultK .entry 0 entryK := by
+  refine ⟨by decide, ?_⟩
+  have h := there_is (K := K) (t := t) (I := progK) (P := progK) (a := tagB "SSQDEPST") (k := dgB vaultK) (c := leB 8 (.ofNat 0)) (by decide) (by rw [dgB_length]; decide) (by decide)
+  rwa [show wordIn (tagB "SSQDEPST") .b8 0 = word "SSQDEPST" from wordIn_leB (k := 8) (by decide) (word "SSQDEPST").toNat_lt, wordIn_leB (k := 8) (by decide) (by decide)] at h
+
+set_option maxHeartbeats 1600000 in
+/-- **There is a life in which a vault opens, takes five lamports, ends, and gives them back**: by four runs of the emitted file, on one chain, for any hash. So the premises of the theorems over `Life` are met together, and by a
+world that has a vault. `Q` is what the ledger's hash was asked of, for which it is enough that it has what these inputs open. -/
+theorem a_whole_life {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (Nt : Native Unit) (cost : UInt32 → VmState → Int64) (enough : Enough out fun t => handlerOf ((chainAt K t).run progK) cost) (Q : Asked)
+    (heard : ∀ (t : UInt64) (W : World) (ns : List Passed) (data : List UInt8), Heard ((chainAt K t).run progK) Q (inputOf W progK ns data)) :
+    ∃ (rs : List Past_) (W : World) (P : Port) (Bs : List (List Exit)) (rent more : Nat), rs.length = 4 ∧ Life ((chainAt K 1).run progK) K Q progK (· = vaultK) out rs 5 W ∧ BooksOf ((chainAt K 1).run progK) K Q progK W vaultK P Bs rent more ∧
+      ∃ y y', (firstDay backK).hw aLamports = some y ∧ (W backK).hw aLamports = some y' ∧ y.toNat + 5 ≤ y'.toNat := by
+  have names := names_hold K 1
+  have life0 := firstDay_life K Q out
+  have st0 : Stands ((chainAt K 1).run progK) (WasTold K) K Q Nt progK (· = vaultK) ([] : List Past_).length 0 firstDay :=
+    ⟨fun k => ⟨(firstDay_full k).flat, (firstDay_full k).low.1, (firstDay_full k).low.2⟩, fun k iv => absurd iv.own (firstDay_none k), fun V iv => absurd iv.own (firstDay_none V), fun _ _ _ _ _ _ a => firstDay_free a, fun k o => absurd o (firstDay_none k),
+      fun _ _ _ _ k _ o => absurd o (firstDay_none k)⟩
+  have host := fun t => host_at K cost t
+  have cheap : (perByte 3480 0x4000000000000000).toNat < 2 ^ 40 := by decide
+  have cv : (vaultCost (perByte 3480 0x4000000000000000)).toNat ≤ 2 ^ 30 := by decide
+  have ce : (Life.entryCost (perByte 3480 0x4000000000000000)).toNat ≤ 2 ^ 30 := by decide
+  have big : ((2 : UInt64) ^ 40).toNat = 2 ^ 40 := by decide
+  have apart : ∀ {k : Dg}, k.c ≠ 7 → Nowhere ((chainAt K 1).run progK) progK (· = vaultK) k := nowhere K 1
+  have v7 : vaultK.c = 7 := rfl
+  have ne7 : ∀ {k : Dg}, k.c ≠ 7 → k ≠ vaultK := fun h e => h (by rw [e]; rfl)
+  have vo := openTerms_fit
+  -- The vault opens, in slot 1.
+  have nv : vaultK ≠ bondK := (ne7 (by decide)).symm
+  obtain ⟨vm1, k1, en1, hm1, pay1⟩ := enough 1 firstDay (openSlots openerK vaultK bondK) openTerms Life.opOpen (four_allowed (ne7 (by decide)) (by decide) (by decide) nv (ne7 (by decide)).symm (by decide) (firstDay_full _) (firstDay_full _) (firstDay_full _) (firstDay_full _)) (by decide) (Nat.le_of_eq vo.1) (by decide) rfl
+  obtain ⟨W1, P1, rent1, more1, life1, st1, iv1, bk1, since1, early1, ⟨root, window, gap, eP⟩, same1, ⟨a1, a2, a3, a4, a5⟩, fullV1, others1⟩ := anyone_opens b names (Nt := Nt) life0 st0 (Nat.zero_le _) (host 1) run_serves run_pays run_rents cheap
+    (who := openerK) (V := vaultK) (bond := bondK) (data := openTerms) rfl (fun U hU t n a => by
+      have := at_is a; rw [vaultK_is] at this
+      exact names_apart t vaultTag_ (by simp [otherNames]) (UInt64.toBitVec_inj.1 (congrArg Dg.a this)).symm) vo.1 rfl vo.2.1
+    (by rw [vo.2.2.2.2.1]; exact there_is (by decide) (by rw [dgB_length]; decide) (by decide)) ⟨ne7 (by decide), by decide, by decide, nv, (ne7 (by decide)).symm, by decide⟩ (apart (by decide)) (apart (by decide))
+    ⟨(firstDay_plain (by decide)).1, (firstDay_plain (by decide)).2.1⟩ ⟨(firstDay_plain nv).1, (firstDay_plain nv).2.1⟩ (by rw [firstDay_bond]; exact bonds_hold) (firstDay_rich (.inl rfl)) (by rw [big]; exact Nat.le_trans cv (by decide))
+    (fun x _ => firstDay_full x) (fun x hx z hz => by
+      obtain ⟨-, -, l, l1, l2⟩ := firstDay_plain (k := x) (hx.elim (fun e => by rw [e]; decide) fun e => by rw [e]; exact nv)
+      cases l1.symm.trans hz; omega) (heard 1 _ _ _) en1 hm1 pay1
+  subst eP
+  have e6 : entryK ≠ vaultK := fun e => by rw [vaultK_is] at e; exact absurd (congrArg Dg.a e) (by decide +kernel)
+  have untouched : ∀ {k : Dg}, k ≠ openerK → k ≠ vaultK → k ≠ bondK → k ≠ Dg.zero → W1 k = firstDay k := fun h1 h2 h3 h4 => same1 _ h1 h2 h3 h4
+  have wE : W1 entryK = firstDay entryK := untouched (by decide +kernel) e6 (by decide +kernel) (by decide +kernel)
+  have wS : W1 senderK = firstDay senderK := untouched (by decide) (ne7 (by decide)) (by decide) (by decide)
+  have fz : Full (W1 Dg.zero) := (others1 _ (.inr (.inr rfl))).2
+  have lamV : ∀ z, (W1 vaultK).hw aLamports = some z → z.toNat ≤ 2 ^ 40 + 2 ^ 30 := fun z hz => by
+    cases a4.symm.trans hz
+    obtain ⟨-, -, l, l1, l2⟩ := firstDay_plain nv
+    cases l1.symm.trans a3
+    have a5 : a2.toNat ≤ a1.toNat + (vaultCost (perByte 3480 0x4000000000000000)).toNat := a5
+    omega
+  -- Five lamports go in, in slot 2.
+  have ns2 : (senderK ≠ vaultK) := ne7 (by decide)
+  obtain ⟨vm2, k2, en2, hm2, pay2⟩ := enough 2 W1 (depositSlots senderK vaultK entryK) (depositData 5 Dg.zero backK) Life.opDeposit (four_allowed ns2 (by decide +kernel) (by decide) e6.symm (ne7 (by decide)).symm (by decide +kernel)
+    (wS ▸ firstDay_full _) fullV1 (wE ▸ firstDay_full _) fz) (by decide) (by rw [depositData_length]; decide) (by decide) rfl
+  obtain ⟨W2, P2, Bs2, rent2, life2, st2, iv2, bk2, eP2, ⟨s2, le2, since2, early2⟩, own2, kind2, paid2, same2, fullV2, fullE2, fullS2, ⟨b1, b2, b3, b4, b5⟩, ⟨c1, c2, c3, c4, c5⟩, ⟨d1, d2, d3⟩⟩ :=
+    anyone_deposits b names (Nt := Nt) life1 st1 (by show 1 < _; decide) (by decide) (by decide) (host 2) run_serves run_pays run_rents cheap iv1 (Nat.le_refl _) since1 early1 bk1 rfl
+      (who := senderK) (E := entryK) (to := Dg.zero) (back := backK) (n := 5) (by decide) (by show 0 + 5 < _; decide) (entryK_at K 1) (by rw [wE]; exact ⟨(firstDay_plain (by decide +kernel)).1, (firstDay_plain (by decide +kernel)).2.1⟩)
+      (apart (by decide)) (apart (by decide)) (by decide) (by rw [wS]; exact ⟨(firstDay_plain (by decide)).1, (firstDay_plain (by decide)).2.1⟩) (by rw [wS]; exact firstDay_rich (.inr rfl))
+      (by rw [big, show (5 : UInt64).toNat = 5 from rfl]; exact Nat.le_trans (Nat.add_le_add_left ce _) (by decide))
+      (fun x hx => by
+        rcases hx with rfl | rfl | rfl | rfl
+        · rw [wS]; exact firstDay_full _
+        · exact fullV1
+        · rw [wE]; exact firstDay_full _
+        · exact fz)
+      (fun x hx z hz => by
+        rcases hx with rfl | rfl | rfl
+        · rw [wS, firstDay_rich (.inr rfl)] at hz; cases hz; rw [big]; decide
+        · have := lamV z hz; omega
+        · rw [wE] at hz
+          obtain ⟨-, -, l, l1, l2⟩ := firstDay_plain (k := entryK) (by decide +kernel)
+          cases l1.symm.trans hz; omega) (heard 2 _ _ _) en2 hm2 pay2
+  subst eP2
+  -- Nobody settles, and in slot 4 somebody ends it.
+  obtain ⟨vm3, k3, en3, hm3, pay3⟩ := enough 4 W2 (freezeSlots vaultK) freezeData Life.opFreeze ⟨by show 1 ≤ 32; decide, fun i j x _ _ _ _ p q => by
+    cases i with
+    | zero => cases j with
+      | zero => rfl
+      | succ j => simp [freezeSlots] at q
+    | succ i => simp [freezeSlots] at p, fun i j e => by cases i <;> simp [freezeSlots] at e, fun i x s w e => by
+    cases i with
+    | zero => cases e; exact fullV2
+    | succ i => simp [freezeSlots] at e⟩ (by show 1 ≤ 4; decide) (by decide) (by decide) rfl
+  obtain ⟨W3, P3, Bs3, rent3, life3, st3, bk3, eP3, ⟨s3, le3, since3, early3⟩, same3, fullV3, iv3, lam3⟩ := anyone_freezes b names life2 st2 (by show 2 < _; decide) (by decide) (by decide) (host 4) run_serves iv2 fullV2 le2 since2 early2 bk2 rfl
+    (by show (wordIn openTerms .b8 iWind).toNat ≠ 0; rw [vo.2.2.2.1]; decide) (by show 1 + (wordIn openTerms .b8 iLease).toNat + (wordIn openTerms .b8 iWind).toNat < 4; rw [vo.2.2.1, vo.2.2.2.1]; decide) (heard 4 _ _ _) en3 hm3 pay3
+  have xE : W3 entryK = W2 entryK := same3 _ e6
+  have xS : W3 senderK = W2 senderK := same3 _ ns2
+  have xB : W3 backK = firstDay backK := (same3 _ (ne7 (by decide))).trans ((same2 _ (by decide) (ne7 (by decide)) (by decide +kernel) (by decide)).trans (untouched (by decide) (ne7 (by decide)) (by decide) (by decide)))
+  -- And in slot 5 the five go back.
+  have se : (reclaimSlots vaultK entryK backK senderK) = [.new vaultK false true, .new entryK false true, .new backK false true, .new senderK false true] := by unfold reclaimSlots; rw [ite_eq_right (by decide)]
+  have whole3 : ∀ x, x = vaultK ∨ x = entryK ∨ x = backK ∨ x = senderK → Full (W3 x) := fun x hx => by
+    rcases hx with rfl | rfl | rfl | rfl
+    · exact fullV3
+    · rw [xE]; exact fullE2
+    · rw [xB]; exact firstDay_full _
+    · rw [xS]; exact fullS2
+  obtain ⟨vm4, k4, en4, hm4, pay4⟩ := enough 5 W3 (reclaimSlots vaultK entryK backK senderK) reclaimData Life.opReclaim (by
+    rw [se]; exact four_allowed e6.symm (ne7 (by decide)).symm (ne7 (by decide)).symm (by decide +kernel) (by decide +kernel) (by decide) (whole3 _ (.inl rfl)) (whole3 _ (.inr (.inl rfl))) (whole3 _ (.inr (.inr (.inl rfl)))) (whole3 _ (.inr (.inr (.inr rfl)))))
+    (by rw [se]; decide) (by decide) (by decide) rfl
+  obtain ⟨yp, yp1, yp2⟩ := paid2
+  obtain ⟨W4, P4, Bs4, rent4, y, y', life4, bk4, hy, hy', le4⟩ := anyone_reclaims b names life3 st3 (by show 3 < _; decide) (by decide) (by decide) (host 5) run_serves iv3 le3 since3 early3 bk3 (by rw [eP3]) (i := 0) (n := 5) (to := backK) (E := entryK) (who := senderK)
+    (by rw [eP3]; rfl) (by rw [eP3]; exact Nat.zero_le _) (by rw [eP3]; exact List.not_mem_nil) (entryK_at K 1) (by rw [xE]; exact own2) (by rw [xE, kind2]; decide) ⟨fun j hj => by rw [xE]; exact yp1 j hj, yp2⟩ ⟨apart (by decide), apart (by decide)⟩ whole3
+    (fun x hx z hz => by
+      rcases hx with rfl | rfl | rfl | rfl
+      · rw [lam3] at hz; cases b4.symm.trans hz
+        have := lamV b1 b3
+        have : (5 : UInt64).toNat = 5 := rfl
+        omega
+      · rw [xE] at hz; cases c4.symm.trans hz
+        rw [wE] at c3
+        obtain ⟨-, -, l, l1, l2⟩ := firstDay_plain (k := entryK) (by decide +kernel)
+        cases l1.symm.trans c3
+        have c5 : c2.toNat ≤ c1.toNat + (Life.entryCost (perByte 3480 0x4000000000000000)).toNat := c5
+        omega
+      · rw [xB] at hz
+        obtain ⟨-, -, l, l1, l2⟩ := firstDay_plain (k := backK) (by decide)
+        cases l1.symm.trans hz; omega
+      · rw [xS] at hz; cases d2.symm.trans hz
+        rw [big] at d3; omega) (heard 5 _ _ _) en4 hm4 pay4
+  exact ⟨_, W4, P4, Bs4, rent4, more1, rfl, life4, bk4, y, y', by rw [← xB]; exact hy, hy', le4⟩
+#assert_std_axioms a_whole_life
+end SolanaLift.Vault

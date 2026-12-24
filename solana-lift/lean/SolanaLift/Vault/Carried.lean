@@ -444,7 +444,8 @@ theorem anyone_freezes {out : Assembled} (b : build = .ok out) (names : Names S�
     (live : P.v.frozen = false) (ends : P.v.wind ≠ 0) (late : P.v.settledAt + P.v.lease + P.v.wind < now) (heard : Heard S Q (inputOf W I (freezeSlots V) freezeData))
     {vm : VmState} (E : Entry vm) (hm : vm.mem = inputOf W I (freezeSlots V) freezeData) {k : Nat} (pays : Affords out.prog h k vm) :
     ∃ W' P' Bs' rent', Life S₀ K Q I Vs out (⟨W, S, inputOf W I (freezeSlots V) freezeData⟩ :: rs) now W' ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now W' ∧ BooksOf S₀ K Q I W' V P' Bs' rent' more ∧
-      P'.v = { P.v with frozen := true } ∧ (∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧ (∀ k, k ≠ V → W' k = W k) ∧ Full (W' V) := by
+      P'.v = { P.v with frozen := true } ∧ (∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧ (∀ k, k ≠ V → W' k = W k) ∧ Full (W' V) ∧
+      IsVault (W' V) I ∧ (W' V).hw aLamports = (W V).hw aLamports := by
   have only : ∀ {j : Nat} {x : Dg} {s w : Bool}, (freezeSlots V)[j]? = some (Passed.new x s w) → j = 0 ∧ x = V ∧ s = false := fun {j x s w} e => by
     cases j with
     | zero => cases e; exact ⟨rfl, rfl, rfl⟩
@@ -492,7 +493,25 @@ theorem anyone_freezes {out : Assembled} (b : build = .ok out) (names : Names S�
     | true => rfl
     | false => rw [f] at e; exact absurd (show (if false = true then (1 : UInt64) else 0) = 1 from e) (by decide)
   refine ⟨_, P', Bs', rent', next, still, bk', ?_, on', fun k hk => after_not fun j s w e => hk (only e).2.1, by
-    exact full_after N d B En (j := 0) rfl (by rw [stays.len, iv.len]; exact Nat.le_add_right _ _) (by rw [stays.len]; decide)⟩
+    exact full_after N d B En (j := 0) rfl (by rw [stays.len, iv.len]; exact Nat.le_add_right _ _) (by rw [stays.len]; decide), stays, by
+    -- One byte of it was written, and that is of its data.
+    obtain ⟨-, -, -, -, -, alone, -⟩ := Life.freeze_acts (H := turbo) (Q := Q) (N := Nt) (vault := V) T B (Stm.eval_le (Nat.le_succ n) hr) held
+    obtain ⟨j, x, s, w, h1, -, -, sh, -⟩ := began_shows N d B (i := 0) Nat.zero_lt_one
+    obtain ⟨-, rfl, -⟩ := only h1
+    obtain ⟨lk, lam⟩ := sh.like B.flat full
+    obtain ⟨z, hz, -⟩ := bk.held.lamports
+    have hz' : m.load .b8 (.ofNat (headOf W (freezeSlots x) 0 + aLamports)) = some z := lam.trans hz
+    have rd := (load_some B.flat hz').1
+    have sm := B.small (i := 0) Nat.zero_lt_one
+    have i0 : input = 17179869184 := rfl
+    have h0 : heap = 12884901888 := rfl
+    have a3 : aLamports = 72 := rfl
+    have a5 : aData = 88 := rfl
+    rw [after_at N (j := 0) rfl]
+    refine Eq.trans (show wd g' (headOf W (freezeSlots x) 0 + aLamports) = wd m (headOf W (freezeSlots x) 0 + aLamports) from ?_) lam
+    refine (load_word En.flat (w := .b8) (by unfold Readable; rw [En.rd]; exact rd)).trans (Eq.trans (congrArg some (wordOf_congr fun k hk => ?_)) (load_word B.flat rd).symm)
+    simp only [size] at hk
+    refine alone _ ?_ ?_ <;> rw [ofNat_add, lit_toNat (by omega)] <;> omega⟩
   rcases step with rfl | act
   · rw [live] at shut_; cases shut_
   · obtain ⟨v', sent', window', gap'⟩ := P'
