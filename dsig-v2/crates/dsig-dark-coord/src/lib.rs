@@ -1,5 +1,6 @@
-//! Private coordination: three custodians clear an auction, a dispatch or an equilibrium over
-//! replicated shares and prove the public result (`dark_fba`, `dark_dispatch`, `cce`, `committee`);
+//! Private coordination: three custodians clear an auction or a dispatch over replicated shares and prove
+//! the public result (`dark_fba`, `dark_dispatch`, `committee`), and in this crate's tests also an
+//! equilibrium (`cce`, which no program can link yet);
 //! a `(t, N)` committee releases a key or an escrow on a condition (`sec_gated_release`,
 //! `gate_slot`); post-quantum adaptor signatures and payment hops (`pq_adaptor_sig`, `pq_ptlc`); a
 //! sequential beacon (`pq_vdf`); uniform-price clearing of one book or several coupled ones over

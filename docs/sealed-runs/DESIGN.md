@@ -435,8 +435,8 @@ In order of what can be written now:
    the reduction, as the gadget does it with its 130-bit product.
 4. **ChaCha20 and SHA-256**: need the packed 32-bit addition (section 5.1), a change to the region
    compiler and its proofs, which `lane-structure` is working in now.
-5. **The parser**: `http11_header_value_byte` and `json_string_byte` exist as word circuits of the
-   older crate; pqtlsn's own extractor (`pqtlsn-sol-extract`) is the one to match.
+5. **The parser**: `printable_word` and `json_string_word` exist as word circuits of the
+   older crate, eight bytes to a word; pqtlsn's own extractor (`pqtlsn-sol-extract`) is the one to match.
 
 ## 7. Proposals for the pqtlsn session
 
