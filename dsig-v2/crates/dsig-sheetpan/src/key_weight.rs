@@ -79,10 +79,19 @@ struct Cx<'a> {
     words: &'a [u64],
 }
 
-type Shared = std::collections::HashMap<(bool, u64, u64), u64, std::hash::BuildHasherDefault<Mix>>;
+/// The products and the sums made, each by its two operands packed in a word, the smaller first. A handle
+/// has 32 bits: a key whose evaluation makes more is refused ([`Tape::new`]).
+#[derive(Default)]
+struct Shared {
+    products: Made,
+    sums: Made,
+}
 
-/// A multiply-rotate hash of handles and constants: they are made in this process from a
-/// registered key, so a keyed hash buys nothing.
+type Made = std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<Mix>>;
+
+/// A hash of handles and constants: they are made in this process from a registered key, so a
+/// keyed hash buys nothing. Both halves of each product are used, so that handles that differ
+/// in their high bits alone go to different places.
 #[derive(Default)]
 struct Mix(u64);
 
@@ -97,7 +106,8 @@ impl std::hash::Hasher for Mix {
         self.write_u64(u64::from_le_bytes(b));
     }
     fn write_u64(&mut self, x: u64) {
-        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        let p = u128::from(self.0 ^ x) * 0x9e37_79b9_7f4a_7c15;
+        self.0 = p as u64 ^ (p >> 64) as u64;
     }
     fn finish(&self) -> u64 {
         self.0
@@ -147,7 +157,8 @@ impl Arena {
         self.xfrob.resize(64, NONE);
         self.ypow.clear();
         self.ypow.resize(5 * 320, NONE);
-        self.made_by.clear();
+        self.made_by.products.clear();
+        self.made_by.sums.clear();
         self.consts_by.clear();
     }
     /// The next handle: a value, or in recording the step `ins` reserving `size` handles.
@@ -255,6 +266,13 @@ impl Arena {
         let slot = ((b as usize) < self.coords).then(|| b as usize * (MONO_BITS as usize + 1) + n as usize);
         self.table(false, slot, b, n) + (i & ((1 << n) - 1))
     }
+    /// The handle of the product or the sum of `a` and `b`, and whether it is new, the next one.
+    fn shared(&mut self, product: bool, a: u64, b: u64) -> (u64, bool) {
+        let next = if self.rec.is_some() { self.made } else { self.vals.len() } as u32;
+        let made = if product { &mut self.made_by.products } else { &mut self.made_by.sums };
+        let h = *made.entry(a.min(b) << 32 | a.max(b)).or_insert(next);
+        (h as u64, h == next)
+    }
     /// The product; a factor that is the handle of zero or one gives a handle already made.
     fn mul(&mut self, a: u64, b: u64) -> u64 {
         let z = zero(self);
@@ -265,18 +283,16 @@ impl Arena {
         } else if b == z + 1 {
             a
         } else {
-            let key = (true, a.min(b), a.max(b));
-            if let Some(&h) = self.made_by.get(&key) {
+            let (h, new) = self.shared(true, a, b);
+            if !new {
                 return h;
             }
-            let h = if self.rec.is_some() {
+            if self.rec.is_some() {
                 self.emit(Ins::Mul(a as u32, b as u32), 1)
             } else {
                 let v = self.get(a) * self.get(b);
                 self.make(v)
-            };
-            self.made_by.insert(key, h);
-            h
+            }
         }
     }
     /// The sum; a term that is the handle of zero gives the other.
@@ -287,18 +303,16 @@ impl Arena {
         } else if b == z {
             a
         } else {
-            let key = (false, a.min(b), a.max(b));
-            if let Some(&h) = self.made_by.get(&key) {
+            let (h, new) = self.shared(false, a, b);
+            if !new {
                 return h;
             }
-            let h = if self.rec.is_some() {
+            if self.rec.is_some() {
                 self.emit(Ins::Add(a as u32, b as u32), 1)
             } else {
                 let v = self.get(a) ^ self.get(b);
                 self.make(v)
-            };
-            self.made_by.insert(key, h);
-            h
+            }
         }
     }
     /// The handle at `slot` of `cache`, made from `value` on first use in this evaluation.
@@ -613,7 +627,7 @@ impl Code {
     /// proved in (`PanZk.Zkvm.KeyWeightCSound.fits_sound`: `Key.Fits compact`).
     /// Records the steps of `sp_correction` and `sp_weight`, and refuses the key unless
     /// replaying them at a point drawn from the key gives what the compiled code computes there
-    /// directly. `priors` is how many prior claims the key's unified argument takes
+    /// directly. Neither run needs the other, so they are made side by side. `priors` is how many prior claims the key's unified argument takes
     /// (`UnifiedStepCo::prior_claims`); their scales precede the regions'.
     pub(crate) fn new(
         layout: &Layout,
@@ -621,7 +635,6 @@ impl Code {
         priors: usize,
         nq: usize,
         zw: usize,
-        arena: &mut Arena,
     ) -> Result<Self, String> {
         if zw >= 256 {
             return Err("the transcript ladder is wider than the proof covers".into());
@@ -636,7 +649,7 @@ impl Code {
             unsafe { [sp_correction(at, nq as u64, zw as u64), sp_weight(at, nq as u64, zw as u64)] }
         };
         {
-            let mut c = Cx { arena: &mut *arena, words: &words };
+            let mut c = Cx { arena: &mut Arena::default(), words: &words };
             let at = &mut c as *mut Cx<'_> as usize as u64;
             if unsafe { sp_small(at) } != 1 {
                 return Err("the key is outside the bounds the compiled weight is proved under".into());
@@ -649,12 +662,23 @@ impl Code {
                 return Err(refused(refusal, spec, zw));
             }
         }
-        arena.reset(&[], coords, true);
-        let out = run(arena);
-        let Some((ins, consts)) = arena.rec.take() else {
-            return Err("recording ended early".into());
-        };
-        let tape = Tape::new(ins, consts, coords, out)?;
+        let mut rng = dsig_field::rng::SplitMix64::new(words.iter().fold(0x6b77, |h, &w| (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        let point: Vec<E> = (0..coords).map(|_| E(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
+        let (tape, direct) = dsig_field::par::join(
+            || {
+                let mut arena = Arena::default();
+                arena.reset(&[], coords, true);
+                let out = run(&mut arena);
+                let (ins, consts) = arena.rec.take().ok_or("recording ended early")?;
+                Tape::new(ins, consts, coords, out)
+            },
+            || {
+                let mut arena = Arena::default();
+                arena.reset(&point, coords, false);
+                run(&mut arena).map(|h| arena.get(h))
+            },
+        );
+        let tape = tape?;
         if dsig_slab::slab::trace_enabled() {
             let products = tape.steps.iter().filter(|s| matches!(s, Step::Mul(..))).count();
             eprintln!(
@@ -663,10 +687,6 @@ impl Code {
                 tape.regs
             );
         }
-        let mut rng = dsig_field::rng::SplitMix64::new(words.iter().fold(0x6b77, |h, &w| (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
-        let point: Vec<E> = (0..coords).map(|_| E(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
-        arena.reset(&point, coords, false);
-        let direct = run(arena).map(|h| arena.get(h));
         if tape.replay(&mut vec![], &point) != direct {
             return Err("the recorded evaluation differs from the compiled code".into());
         }

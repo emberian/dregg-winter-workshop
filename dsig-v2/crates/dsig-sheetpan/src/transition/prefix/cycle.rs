@@ -1383,20 +1383,16 @@ impl Cycle {
                         return Err("a recursive key did not reproduce its registration".into());
                     }
                 }
-                let mut arena = crate::key_weight::Arena::default();
-                let mut code = |k: Option<&Key>| -> Result<Option<crate::key_weight::Code>, String> {
-                    k.map(|k| {
-                        let priors = super::standard_claims::PRIORS;
-                        crate::key_weight::Code::new(&k.layout, &k.spec, priors, next.query.len(), form.lift, &mut arena)
-                    })
-                        .transpose()
-                };
-                let codes = [
-                    code(Some(&base))?,
-                    code(Some(&step))?,
-                    code(join_key.as_ref())?,
-                    code(shared_key.as_ref())?,
-                ];
+                // A key's evaluation is recorded without the others'.
+                let keys = [Some(&base), Some(&step), join_key.as_ref(), shared_key.as_ref()];
+                let draws = next.query.len();
+                let mut codes = dsig_field::par::map_range(keys.len(), 1, |i| {
+                    let code = |k: &Key| crate::key_weight::Code::new(&k.layout, &k.spec, super::standard_claims::PRIORS, draws, form.lift);
+                    keys[i].map(code).transpose()
+                })
+                .into_iter();
+                let mut code = || codes.next().expect("a code a key");
+                let codes = [code()?, code()?, code()?, code()?];
                 let maps = Maps {
                     codes,
                     regs: std::sync::Mutex::new(vec![]),
