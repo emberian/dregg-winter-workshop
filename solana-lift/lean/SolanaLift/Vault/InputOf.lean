@@ -21,9 +21,10 @@ inductive Passed where
 
 def flag (b : Bool) : UInt8 := if b then 1 else 0
 
-/-- The header and the data of the account `x` with the address `k`, and room to grow. -/
+/-- The header and the data of the account `x` with the address `k`, room to grow, and the epoch of its rent, which the runtime gives as the last there is. The fourth byte says whether it can be executed, as the account's own header
+does. -/
 def accBytes (x : Acc) (k : Dg) (s w : Bool) : List UInt8 :=
-  [0xff, flag s, flag w, 0, 0, 0, 0, 0] ++ (dgB k ++ (bytesAt x.g (.ofNat (x.a + aOwner)) (48 + x.len) ++ List.replicate (stride x.len - 88 - x.len) 0))
+  [0xff, flag s, flag w, (memOf x.g).byte (.ofNat (x.a + 3)), 0, 0, 0, 0] ++ (dgB k ++ (bytesAt x.g (.ofNat (x.a + aOwner)) (48 + x.len) ++ (List.replicate (stride x.len - 96 - x.len) 0 ++ List.replicate 8 0xff)))
 def slotBytes (W : World) : Passed → List UInt8
   | .new k s w => accBytes (W k) k s w
   | .again j => [.ofNat j, 0, 0, 0, 0, 0, 0, 0]
@@ -101,7 +102,7 @@ section
 variable {W : World} {I : Dg} {ns : List Passed} {data : List UInt8}
 
 theorem accBytes_length (x : Acc) (k : Dg) (s w : Bool) : (accBytes x k s w).length = stride x.len := by
-  have : 88 + x.len ≤ stride x.len := by simp only [stride]; omega
+  have : 96 + x.len ≤ stride x.len := by simp only [stride]; omega
   simp only [accBytes, List.length_append, dgB_length, bytesAt_length', List.length_replicate, List.length_cons, List.length_nil]; omega
 
 /-- The places: of an account, where the one after the first `k` begins. -/
@@ -182,7 +183,7 @@ theorem input_shows (N : Allowed W ns) (d : data.length < 2 ^ 20) {k : Nat} {x :
   have gr : growth = 10240 := rfl
   have i0 : input = 17179869184 := rfl
   have lo := fu.low
-  have st : 88 + (W x).len + growth ≤ stride (W x).len := by simp only [stride]; omega
+  have st : 96 + (W x).len + growth ≤ stride (W x).len := by simp only [stride]; omega
   unfold inputOf
   rw [e] at short F ⊢
   rw [← at_]
@@ -200,10 +201,10 @@ theorem input_shows (N : Allowed W ns) (d : data.length < 2 ^ 20) {k : Nat} {x :
     simp only [bytesAt, List.length_singleton, List.range_one, List.map_cons, List.map_nil, List.cons.injEq, and_true] at h1
     rw [show UInt64.ofNat (input + a.length + p.length) + UInt64.ofNat 0 = .ofNat (input + a.length + p.length) by simp] at h1
     simp only [wordOf, h1]
-  obtain ⟨k1, -⟩ := piece [0xff, flag s, flag w, 0, 0, 0, 0, 0] (dgB x) _ rfl
-  obtain ⟨m1, m2⟩ := piece ([0xff, flag s, flag w, 0, 0, 0, 0, 0] ++ dgB x) (bytesAt (W x).g (.ofNat ((W x).a + aOwner)) (48 + (W x).len)) (List.replicate (stride (W x).len - 88 - (W x).len) 0) (by simp only [accBytes, List.append_assoc])
-  obtain ⟨z1, -⟩ := piece ([0xff, flag s, flag w, 0, 0, 0, 0, 0] ++ dgB x ++ bytesAt (W x).g (.ofNat ((W x).a + aOwner)) (48 + (W x).len)) (List.replicate (stride (W x).len - 88 - (W x).len) 0) []
-    (by simp only [accBytes, List.append_assoc, List.append_nil])
+  obtain ⟨k1, -⟩ := piece [0xff, flag s, flag w, (memOf (W x).g).byte (.ofNat ((W x).a + 3)), 0, 0, 0, 0] (dgB x) _ rfl
+  obtain ⟨m1, m2⟩ := piece ([0xff, flag s, flag w, (memOf (W x).g).byte (.ofNat ((W x).a + 3)), 0, 0, 0, 0] ++ dgB x) (bytesAt (W x).g (.ofNat ((W x).a + aOwner)) (48 + (W x).len)) (List.replicate (stride (W x).len - 96 - (W x).len) 0 ++ List.replicate 8 0xff) (by simp only [accBytes, List.append_assoc])
+  obtain ⟨z1, -⟩ := piece ([0xff, flag s, flag w, (memOf (W x).g).byte (.ofNat ((W x).a + 3)), 0, 0, 0, 0] ++ dgB x ++ bytesAt (W x).g (.ofNat ((W x).a + aOwner)) (48 + (W x).len)) (List.replicate (stride (W x).len - 96 - (W x).len) 0) (List.replicate 8 0xff)
+    (by simp only [accBytes, List.append_assoc])
   simp only [List.length_append, List.length_cons, List.length_nil, dgB_length, bytesAt_length', List.length_replicate] at k1 m1 m2 z1
   refine ⟨byte1 [] _ 0xff rfl, (byte1 [0xff] _ (flag s) rfl).trans (congrArg some (flag_word s)), (byte1 [0xff, flag s] _ (flag w) rfl).trans (congrArg some (flag_word w)), ?_, fun o h1 h2 => ?_, fun o h1 h2 => ?_⟩
   · rw [bytes_dg] at k1; exact dgB_inj k1
@@ -214,7 +215,7 @@ theorem input_shows (N : Allowed W ns) (d : data.length < 2 ^ 20) {k : Nat} {x :
     have r := m2 (o - 40) hi
     rw [ofNat_add, show input + a.length + (0 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 32) + (o - 40) = input + a.length + o by omega] at r
     exact ⟨this, r⟩
-  · have hi : o - 88 - (W x).len < stride (W x).len - 88 - (W x).len := by omega
+  · have hi : o - 88 - (W x).len < stride (W x).len - 96 - (W x).len := by omega
     have := congrArg (fun l : List UInt8 => l[o - 88 - (W x).len]?) z1
     simp only [bytesAt, List.getElem?_map, List.getElem?_range hi, Option.map_some, List.getElem?_replicate, hi, ite_true, Option.some.injEq] at this
     rwa [ofNat_add, show input + a.length + (0 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 32 + (48 + (W x).len)) + (o - 88 - (W x).len) = input + a.length + o by omega] at this

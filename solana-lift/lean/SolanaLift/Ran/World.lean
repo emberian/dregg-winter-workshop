@@ -177,15 +177,19 @@ theorem shows_zero (sx : Sound x) (h : ShowsA x a) (z : a.data.AllZero) (long : 
   rw [this]
 end
 
+/-- What is before the owner: whether the account can be executed, in the fourth byte, where a header has it. -/
+def front (x : Bool) : List UInt8 := [0, 0, 0, Vault.flag x, 0, 0, 0, 0] ++ List.replicate 32 0
+theorem front_length (x : Bool) : (front x).length = 40 := rfl
+
 /-- The bytes of an account's header and data. -/
-def headed (a : Svm.Account) : List UInt8 := List.replicate 40 0 ++ (a.owner.bytes.data.toList ++ (leB 8 (.ofNat a.lamports) ++ (leB 8 (.ofNat a.data.size) ++ a.data.data.toList)))
+def headed (a : Svm.Account) : List UInt8 := front a.executable ++ (a.owner.bytes.data.toList ++ (leB 8 (.ofNat a.lamports) ++ (leB 8 (.ofNat a.data.size) ++ a.data.data.toList)))
 
 /-- **An account in a memory of its own.** One that is longer than any may be is not shown. -/
 def accOf (a : Svm.Account) : Acc := ⟨memWith (if a.data.size ≤ Svm.maxPermittedDataLength then headed a else []), input⟩
 
 theorem headed_length (a : Svm.Account) : (headed a).length = 88 + a.data.size := by
   have : a.owner.bytes.data.size = 32 := a.owner.size_eq
-  simp only [headed, List.length_append, List.length_replicate, leB_length, Array.length_toList, this]
+  simp only [headed, List.length_append, front_length, leB_length, Array.length_toList, this]
   show 40 + (32 + (8 + (8 + a.data.size))) = _
   omega
 
@@ -213,7 +217,7 @@ theorem accOf_shows {a : Svm.Account} (h1 : a.lamports < 2 ^ 64) (h2 : a.data.si
   · -- The owner's words.
     have at_ : ∀ i, i < 8 → (headed a)[40 + (8 * j + i)]? = some (a.owner.bytes.get! (8 * j + i)) := fun i hi => by
       unfold headed
-      rw [List.getElem?_append_right (by rw [List.length_replicate]; omega), List.length_replicate, List.getElem?_append_left (by rw [ow]; omega), show 40 + (8 * j + i) - 40 = 8 * j + i by omega, List.getElem?_eq_getElem (by rw [ow]; omega)]
+      rw [List.getElem?_append_right (by rw [front_length]; omega), front_length, List.getElem?_append_left (by rw [ow]; omega), show 40 + (8 * j + i) - 40 = 8 * j + i by omega, List.getElem?_eq_getElem (by rw [ow]; omega)]
       refine congrArg some ?_
       show _ = a.owner.bytes.data[8 * j + i]!
       rw [getElem!_pos _ _ (by have : a.owner.bytes.data.size = 32 := a.owner.size_eq; omega), Array.getElem_toList]
@@ -228,10 +232,10 @@ theorem accOf_shows {a : Svm.Account} (h1 : a.lamports < 2 ^ 64) (h2 : a.data.si
     have hi : i < 8 := by simpa [Vault.bytesAt] using hi
     simp only [Vault.bytesAt, List.getElem_map, List.getElem_range]
     exact (by_ i hi).1.symm
-  · have := word (List.replicate 40 0 ++ a.owner.bytes.data.toList) (leB 8 (.ofNat a.data.size) ++ a.data.data.toList) (.ofNat a.lamports) (by simp only [headed, List.append_assoc])
-    rw [List.length_append, List.length_replicate, ow] at this; exact this
-  · have := word (List.replicate 40 0 ++ (a.owner.bytes.data.toList ++ leB 8 (.ofNat a.lamports))) a.data.data.toList (.ofNat a.data.size) (by simp only [headed, List.append_assoc])
-    rw [List.length_append, List.length_append, List.length_replicate, ow, leB_length] at this; exact this
+  · have := word (front a.executable ++ a.owner.bytes.data.toList) (leB 8 (.ofNat a.data.size) ++ a.data.data.toList) (.ofNat a.lamports) (by simp only [headed, List.append_assoc])
+    rw [List.length_append, front_length, ow] at this; exact this
+  · have := word (front a.executable ++ (a.owner.bytes.data.toList ++ leB 8 (.ofNat a.lamports))) a.data.data.toList (.ofNat a.data.size) (by simp only [headed, List.append_assoc])
+    rw [List.length_append, List.length_append, front_length, ow, leB_length] at this; exact this
   · have h3 : 88 + o < (headed a).length := by rw [headed_length]; omega
     obtain ⟨h5, h6⟩ := mem_byte short h3
     have a5 : aData = 88 := rfl
@@ -240,7 +244,7 @@ theorem accOf_shows {a : Svm.Account} (h1 : a.lamports < 2 ^ 64) (h2 : a.data.si
     rw [a5, h5]
     have h7 : (headed a)[88 + o]? = some (a.data.get! o) := by
       unfold headed
-      rw [List.getElem?_append_right (by rw [List.length_replicate]; omega), List.length_replicate, List.getElem?_append_right (by rw [ow]; omega), ow, List.getElem?_append_right (by rw [leB_length]; omega), leB_length,
+      rw [List.getElem?_append_right (by rw [front_length]; omega), front_length, List.getElem?_append_right (by rw [ow]; omega), ow, List.getElem?_append_right (by rw [leB_length]; omega), leB_length,
         List.getElem?_append_right (by rw [leB_length]; omega), leB_length, show 88 + o - 40 - 32 - 8 - 8 = o by omega, List.getElem?_eq_getElem (by exact ho)]
       refine congrArg some ?_
       show _ = a.data.data[o]!
