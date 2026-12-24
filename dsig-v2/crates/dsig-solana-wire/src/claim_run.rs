@@ -108,7 +108,7 @@ pub enum Refused {
     Shape,
     /// No signature of the statement by the key.
     Signature,
-    /// Not this ledger's configuration, or a program it does not have.
+    /// Not this ledger's configuration, or another program than the one that is to go on.
     Chain,
     /// The program of a key does not take the state before to the state after.
     Program,
@@ -1307,9 +1307,9 @@ impl<'a> Tx<'a> {
                 _ => return Err(Refused::Message),
             };
             let bridged = *program == BRIDGE;
-            // Whoever pays signs, or has a leg that names this transaction.
+            // Whoever pays signs, or has a leg that names this transaction. That it does neither is to be read in the message, so it is the message's fault ([`stuck`]).
             if self.call(&src).is_none() && !may {
-                return Err(Refused::Signature);
+                return Err(Refused::Rule);
             }
             self.pay(src, from, amount)?;
             if let Some((index, key)) = to {
@@ -1327,8 +1327,9 @@ impl<'a> Tx<'a> {
         } else if *program == COMPUTE_BUDGET {
             // Read with the fee.
         } else {
+            // One that the ledger does not have, whoever brings what.
             if self.h.program[..self.h.programs as usize].iter().all(|p| *bytes(p) != *program) {
-                return Err(Refused::Chain);
+                return Err(Refused::Message);
             }
             // Whoever goes on has to bring the program.
             return match prog.filter(|p| *bytes(&p.key) == *program) {

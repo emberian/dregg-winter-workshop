@@ -413,6 +413,36 @@ fn a_settler_has_no_choice() {
     n.batch(&one, 2);
 }
 
+/// `POST` looks at who signs a message and at nothing that it asks for. One that no ledger here could carry out goes back to who sent it, like any that stops, and the entry behind it is taken.
+#[test]
+fn what_no_ledger_carries_out_goes_back() {
+    let mut n = Net::new();
+    let (ann, ben, shop) = (person(1), person(2), [0x5A; 32]);
+    n.deposit(&ann, 5_000_000);
+    let me = at(&ann);
+    let asks = |n: &Net, nonce, ix: Instruction| message(&n.chain, nonce, &me, &[ix]);
+    let bad = [
+        // Lamports of somebody who does not sign; a program that the ledger does not have; the bridge, asked for something that it does not do, and for too little of what it does.
+        asks(&n, 0, transfer(at(&ben), false, shop, 1_000)),
+        asks(&n, 1, Instruction { program: [0x77; 32], accounts: vec![(me, true, true)], data: vec![1] }),
+        asks(&n, 2, Instruction { program: BRIDGE_PROGRAM, accounts: vec![(me, true, true)], data: vec![200] }),
+        asks(&n, 3, Instruction { program: BRIDGE_PROGRAM, accounts: vec![], data: panzk_zkvm::solana_squared::evidence::exit_data(1_000, &shop) }),
+    ];
+    for m in &bad {
+        n.post(&ann, 50_000, m);
+    }
+    let good = n.pays(&ann, 9, shop, 1_000_000);
+    n.post(&ann, 50_000, &good);
+    let mut one = n.reader();
+    // The deposit and a bad one, two bad ones, a bad one and the good one.
+    for back in [1, 2, 1] {
+        let (next, _, exits, _) = n.batch(&one, 2);
+        assert_eq!(exits.len(), back);
+        one = next.after;
+    }
+    assert_eq!((n.l.vault_u64(l1::V_INBOX), one.account(&shop).unwrap().lamports), (6, 1_000_000));
+}
+
 /// What an action costs in this kind of vault, in a batch that has as many people act as its room has a place for.
 #[test]
 #[ignore = "a survey; prints"]

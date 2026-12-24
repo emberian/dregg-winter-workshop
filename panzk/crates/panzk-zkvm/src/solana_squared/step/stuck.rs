@@ -87,7 +87,7 @@ pub(super) fn ways(
     let len = (message.len() as u16).to_le_bytes();
     let of = |why: u8, rest: Vec<u8>| StuckProof { data: [&front(why)[..], &len, &rest].concat(), message: message.to_vec(), ..Default::default() };
     let mut all = vec![of(stuck::NOT_OURS, vec![])];
-    let (Ok(written), Ok(exits)) = (ledger_accounts(c, message, &[]), super::super::evidence::exits_of(message)) else {
+    let Ok(written) = ledger_accounts(c, message, &[]) else {
         return if room.is_none() { all } else { vec![] };
     };
     let keys: Vec<Root> = written.iter().map(|k| short(&solana_key(k))).collect();
@@ -101,10 +101,13 @@ pub(super) fn ways(
             all.push(of(stuck::BLOCKED, [&[at][..], &le(&rec), &le(&ledger.acc.siblings(place(k)))].concat()));
         }
     }
-    let owed: Vec<_> = exits.iter().map(|e| e.crossing()).collect();
-    let tx = tx_of(&what, &owed, keys.iter().copied());
-    if ledger.is_done(&tx) {
-        all.push(of(stuck::DONE, le(&ledger.done.siblings(place(&tx)))));
+    // One with an instruction for the bridge that is none asks for no exits. It never ran, and stops where it is carried out.
+    if let Ok(exits) = super::super::evidence::exits_of(message) {
+        let owed: Vec<_> = exits.iter().map(|e| e.crossing()).collect();
+        let tx = tx_of(&what, &owed, keys.iter().copied());
+        if ledger.is_done(&tx) {
+            all.push(of(stuck::DONE, le(&ledger.done.siblings(place(&tx)))));
+        }
     }
     let Some(room) = room else { return all };
     // Carried out.
