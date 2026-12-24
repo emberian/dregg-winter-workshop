@@ -19,7 +19,7 @@ use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::FloorSpec;
 use panzk_zkvm::solana_squared::{Account, NATIVE, net};
-use panzk_zkvm::vk_refine::{CircuitDesc, Gate, Wire};
+use panzk_zkvm::vk_refine::{CircuitDesc, Gate, VkError, Wire};
 use serde_json::{Value, json};
 
 use crate::book::{PLAIN, address_of, unhex};
@@ -245,6 +245,12 @@ impl Desk {
     fn fund(&self, keys: &Keys, contract: &str, principal: u64, bounty: u64) -> Result<Value, String> {
         let (from, to, salt) = (home_of(&keys.vk(), None, &PLAIN, 0), key_of(&decode_hex_exact("a contract's address", contract)?), salt()?);
         let all = i64::try_from(principal as u128 + bounty as u128).map_err(|_| "an amount")?;
+        if principal != 0 {
+            let c = self.contract(contract)?;
+            let circuit = crate::book::circuit("the circuit in force", text(&c, "circuit")?)?;
+            let most = num(&c, "unit")?.saturating_mul(num(&c, "count")?);
+            comes_out(&circuit, num(&c, "released")?, num(&c, "principal")?.saturating_add(principal), most)?;
+        }
         self.act("/submit", |slot| {
             Ok(MempoolAction::BountyFund {
                 address_hex: contract.into(),
@@ -280,6 +286,18 @@ impl Desk {
         self.fund(keys, &at, principal, bounty)?;
         Ok(Some(at))
     }
+}
+
+/// Whether the owner can take all of `principal` out, by payments of `most` lamports and one of what is then left. A circuit that pays one amount alone
+/// would keep the rest for good, until somebody pays in what is missing.
+fn comes_out(circuit: &CircuitDesc, released: u64, principal: u64, most: u64) -> Result<(), String> {
+    let left = principal.checked_rem(most).ok_or("a contract that pays nothing")?;
+    let last = (released.checked_add(principal - left), released.checked_add(principal));
+    let (Some(before), Some(after)) = last else { return Err("an amount".into()) };
+    if left != 0 && matches!(circuit.solve(before, after), Err(VkError::Violated(_))) {
+        return Err(format!("the circuit makes no payment of {left} lamports, so they could not be taken out: the principal has to be a multiple of {most}"));
+    }
+    Ok(())
 }
 
 pub(crate) fn salt() -> Result<Root, String> {
@@ -355,6 +373,7 @@ pub fn run(cmd: BountyCmd) -> Result<(), String> {
         BountyCmd::Keep { at, offers: dir, artifacts, owner_key, key, reward, principal, bounty, most } => {
             let (d, o, by, keys) = (Desk::new(&at)?, offers(&dir)?, owner(&owner_key)?, Keys::new(load_secret_32(&key)?));
             let (mine, first) = (hex::encode(by.verifying_key().to_bytes()), text(&o["genesis"], "circuit")?.to_string());
+            comes_out(&crate::book::circuit("the first circuit", &first)?, 0, principal, num(&o, "unit")?.saturating_mul(num(&o, "count")?))?;
             loop {
                 match d.kept(&o, &dir, &artifacts, &by, &keys, (&mine, &first), reward, principal, bounty, most) {
                     Ok(Some(made)) => println!("{made} is open to improvements"),
@@ -415,5 +434,24 @@ pub fn run(cmd: BountyCmd) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&Desk::new(&at)?.ask("/state", None)?["contracts"]).expect("JSON"));
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_principal_goes_in_that_cannot_come_out() {
+        let gates = vec![Gate::Mul(Wire::Lit(1_000_000), Wire::Lit(5), Wire::Wit(0)), Gate::Add(Wire::Inp, Wire::Wit(0), Wire::Out)];
+        let c = CircuitDesc { rows: 4, gates };
+        let most = 20_000_000;
+        for n in [0, most, 5 * most] {
+            comes_out(&c, 3 * most, n, most).unwrap();
+        }
+        for n in [1, 2_000_000, most - 1, most + 1] {
+            assert!(comes_out(&c, 0, n, most).unwrap_err().contains("multiple of 20000000"), "{n}");
+        }
+        assert!(comes_out(&c, 0, 1, 0).is_err() && comes_out(&c, u64::MAX, most, most).is_err());
     }
 }
