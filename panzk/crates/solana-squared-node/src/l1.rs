@@ -72,6 +72,9 @@ pub struct L1VaultSnapshot {
     /// before or after the rest: whoever goes by it compares its root with `table_root`.
     pub stakers: Vec<Stake>,
     pub tables: Vec<EpochTable>,
+    /// What the stakers' accounts say of who was in each of those tables. It makes the table unless somebody who was in it has given its place up or paid for another's conviction since:
+    /// whoever goes by it compares the root.
+    pub stood: Vec<(u64, Vec<Stake>)>,
     /// Whose certificates count for how much, by those tables, and the last statement that the stake certified on L1 with the epoch whose table certifies the
     /// next. `None`: the vault goes by a committee.
     pub voters: Vec<Voter>,
@@ -210,6 +213,9 @@ fn had(s: &Staker, e: u64) -> Option<u64> {
     }
     s.convicted_in.checked_sub(e).filter(|i| *i < samasika::SNAPSHOTS).map(|_| s.weights[(e % samasika::SNAPSHOTS) as usize])
 }
+
+/// Everybody in the table of stakes, the weights by the tables of the last epochs, and who was in each of those.
+type Staked = (Vec<Stake>, Vec<Voter>, Vec<(u64, Vec<Stake>)>);
 
 pub fn table_of(stakers: &[Stake]) -> StakeTable {
     let mut t = StakeTable::default();
@@ -763,7 +769,7 @@ pub struct VaultClient<R> {
     /// The staker whose stake a snapshot tells of.
     staker: Address,
     /// Where there are many producers: who was in the table with this root.
-    stakers: Option<Mutex<(([u8; 32], u64), Vec<Stake>, Vec<Voter>)>>,
+    stakers: Option<Mutex<(([u8; 32], u64), Staked)>>,
     finder_tokens: Pubkey,
     /// Pays for transactions and signs the ones anybody may send.
     payer: Option<Arc<Keypair>>,
@@ -859,25 +865,31 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Everybody whose stake is in the table, which has the root `root`, and the weights by the tables of `epochs`. They are looked up when the root or the last epoch is
     /// another than last time: a stake that moves behind another counts there from the next epoch on.
-    fn stakers(&self, root: &[u8; 32], epochs: &std::ops::Range<u64>) -> Result<(Vec<Stake>, Vec<Voter>), String> {
-        let Some(last) = &self.stakers else { return Ok((vec![], vec![])) };
+    fn stakers(&self, root: &[u8; 32], epochs: &std::ops::Range<u64>) -> Result<Staked, String> {
+        let Some(last) = &self.stakers else { return Ok(Staked::default()) };
         let mut last = last.lock().map_err(|_| "a thread stopped while it read the stakers")?;
         if last.0 == (*root, epochs.end) {
-            return Ok((last.1.clone(), last.2.clone()));
+            return Ok(last.1.clone());
         }
         let (mut all, mut voters) = (vec![], vec![]);
+        let mut stood: Vec<(u64, Vec<Stake>)> = epochs.clone().map(|e| (e, vec![])).collect();
         for (at, a) in self.rpc.owned(&self.program(), samasika::STAKER_LEN)? {
             // The program has other vaults' stakers too.
             let Some(s) = Staker::from_bytes(&a.data).filter(|s| self.staker_address(&s.key) == at) else { continue };
+            let with = |bonded: u64| Stake { key: s.key, vrf: s.vrf, bonded, place: s.place };
             if s.bonded > 0 {
-                all.push(Stake { key: s.key, vrf: s.vrf, bonded: s.bonded, place: s.place });
+                all.push(with(s.bonded));
+            }
+            for (e, list) in &mut stood {
+                list.extend(s.stood_at(*e).filter(|b| b.stake > 0).map(|b| with(b.stake)));
             }
             voters.push(Voter { key: s.key, weights: epochs.clone().filter_map(|e| Some((e, s.weight_at(e)?))).collect() });
         }
-        if ledger_run::bytes(&table_of(&all).root()) == *root {
-            *last = ((*root, epochs.end), all.clone(), voters.clone());
+        let found = (all, voters, stood);
+        if ledger_run::bytes(&table_of(&found.0).root()) == *root {
+            *last = ((*root, epochs.end), found.clone());
         }
-        Ok((all, voters))
+        Ok(found)
     }
 
     /// Stake `amount` more of the client's `$DREGG` under its key, for wins drawn with `vrf`, all of its stake behind `to`: whose certificates it counts for. Another staker may take the place a new one asked for: then it asks again.
@@ -1422,7 +1434,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         let staker = staker.and_then(|a| Staker::from_bytes(&a.data).filter(|_| a.owner == self.program_id)).unwrap_or_default();
         let now = samasika::slot_at(word(vault::V_GENESIS)?, word(vault::V_SLOT_LEN)?, slot).map(samasika::epoch_of).filter(|_| self.stakers.is_some());
         let begun = now.map_or(0..0, |e| (e + 1).saturating_sub(samasika::SNAPSHOTS)..e + 1);
-        let (stakers, voters) = self.stakers(&ledger_run::bytes(&samasika::table(&v).root), &begun)?;
+        let (stakers, voters, stood) = self.stakers(&ledger_run::bytes(&samasika::table(&v).root), &begun)?;
         let certified = vault::of_stakers(&v).then(|| CertifiedWire { statement_hex: hex::encode(finality::last(&v, self.vault_address).to_bytes()), table_epoch: finality::table_epoch(&v) });
         let tables = begun.filter_map(|epoch| samasika::table_at(&v, epoch).map(|t| EpochTable { epoch, root: t.root, total: t.total, left: samasika::left_at(&v, epoch).unwrap_or(t.total) })).collect();
         let (staked, held) = (samasika::table(&v), u64_at(&bond.ok_or("no bond account on this L1")?.data, 64)?);
@@ -1452,6 +1464,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             staked: staked.total,
             stakers,
             tables,
+            stood,
             voters,
             certified,
             staker: self.staker,

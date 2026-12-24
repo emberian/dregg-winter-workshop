@@ -489,8 +489,8 @@ impl Chain {
         self.clock.and_then(|(genesis, len)| slot_at(genesis, len, l1))
     }
 
-    /// What L1 says: its clock, and who has staked. It has the roots of the last epochs' tables, and a node that was not there while one stood cannot tell
-    /// what was in it.
+    /// What L1 says: its clock, and who has staked. It has the roots of the last epochs' tables, and the stakers' accounts say what each had in them. Where
+    /// that makes another table, since somebody who was in it has left for good, a node that was not there while it stood cannot tell what was in it.
     /// `Some`: the root of one it lacks, which any other node may tell it ([`Self::told_stakes`]).
     pub fn observe(&mut self, l1: &L1VaultSnapshot) -> Result<Option<Root>, String> {
         self.clock = Some((l1.genesis, l1.slot_len));
@@ -520,6 +520,14 @@ impl Chain {
             if wide(&now.root)[..32] == l1.table_root && now.total == l1.staked {
                 self.known.push(now);
             }
+        }
+        for t in &l1.tables {
+            if self.tables.get(&t.epoch).is_some_and(|k| k.is(t)) || self.known.iter().any(|k| k.is(t)) {
+                continue;
+            }
+            let was = l1.stood.iter().find(|s| s.0 == t.epoch).map(|s| Table::new(table_of(&s.1)));
+            // Before the last, which is the table of now.
+            was.filter(|k| k.is(t)).into_iter().for_each(|k| self.known.insert(0, k));
         }
         self.fill(&l1.tables)
     }

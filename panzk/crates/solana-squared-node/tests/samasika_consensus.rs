@@ -26,7 +26,7 @@ use solana_squared_node::book::{blind_payload, transfer_bits};
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, generate_cluster_configs};
 use solana_squared_node::config::{NetworkManifest, RoleConfig, load_ed25519_signing_key, load_solana_keypair};
 use solana_squared_node::core::{Block, BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job, vrf_secret};
-use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter, table_of};
+use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot, table_of};
 use panzk_zkvm::solana_squared::slot_encrypt::{Release, VoidProof};
 use solana_squared_node::slots::{Asks, Given, Payer, SlotSender, decode_part, encode_part, encode_slot_keys, slot_fees};
 use solana_squared_node::wire::{BinWriter, MempoolAction, PeerId, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, write_sealed_order};
@@ -903,6 +903,17 @@ fn epochs(s: &mut Sim, step: &dyn Fn(&str, &Sim)) {
         s.until("the epoch's blocks to be final", 60_000, |s| s.producer(0).last_certified().unwrap().number >= n);
         step(&format!("epoch {e}: {batches} batches, all final"), s);
     }
+    // The stake moves again. Who starts from the manifest then has never seen the table of epoch 2, and nobody else need have: the stakers' accounts say what it was.
+    s.as_producer(4).unstake(BOND).unwrap();
+    let seen = s.l1.observe_vault().unwrap();
+    assert!(s.table() != later && seen.tables.iter().any(|t| t.root == later.root()));
+    let (dir, handoff) = (tempfile::tempdir().unwrap(), s.manifest.handoff().unwrap());
+    let observes = |name: &str, seen: &L1VaultSnapshot| {
+        let mut c = solana_squared_node::core::Chain::open(s.manifest.producers.as_ref().unwrap(), (handoff.instance, handoff.epoch), s.manifest.bin_profile(), dir.path().join(name)).unwrap();
+        c.observe(seen).unwrap()
+    };
+    assert_eq!(observes("by the accounts", &seen), None);
+    assert_eq!(observes("without them", &L1VaultSnapshot { stood: vec![], ..seen }), Some(later.root()));
 }
 
 /// A chain from the start whose blocks are at the slots that `at` takes, signed with the key of producer `by`. Nobody won its slots.
