@@ -269,8 +269,8 @@ def available_gb():
 
 
 STARTING, STARTED = threading.Lock(), []     # (when, GB, scope) of the steps that run on forge
-AHEAD = {}                   # scope -> (since when, whether a build or a request) it waits for memory on forge: what is behind it does not begin there for so long
-AHEAD_S = 180                # but no longer than this, for other tenants may hold what it waits for; a build or a request, before which nothing goes, 240
+AHEAD = {}                   # scope -> (since when, whether a build or a request) it waits for memory on forge. The first of them keeps others from beginning
+CLAIMS = 45, 120             # for the first 45 of every 120 seconds: a claim of 6 GB can be half a gigabyte short for minutes, with one small test running
 SMALL_GB = 1                 # and nothing that takes no more than this waits for them: on 2026-12-24 a dozen requests in a row held a batch to ten gates in six minutes
 GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
 LIGHT = set()                # scopes of the batch's own runs that have begun on forge: LIGHT_JOBS at most. One that waits for memory holds no place:
@@ -284,9 +284,12 @@ class TimeUp(Exception):
 
 
 def ahead(since=None):
-    """Something waits that goes before a gate that is green, or before one that is not and waits `since` then: a build, a request, or another that is not
-    green and waits longer. Else the smaller ones take turns, and one of five gigabytes never finds them free together. STARTING is held."""
-    return any(time.time() - at < (240 if top else AHEAD_S) and (top or since is None or at < since) for at, top in AHEAD.values())
+    """The first of what waits claims what comes free: before a gate that is green, or before one that is not and waits `since` then. First are builds
+    and requests, then what is not green, the longest waiting before the others. STARTING is held."""
+    if not AHEAD:
+        return False
+    at, top = min(AHEAD.values(), key=lambda x: (not x[1], x[0]))
+    return (top or since is None or at < since) and (time.time() - at) % CLAIMS[1] < CLAIMS[0]
 
 
 def guard():
@@ -2059,7 +2062,7 @@ def may_name(rq, f):
 
 def asked_gb(rq, rows):
     """GB a request is likely to take: the most that a gate took whose tests it may name, here or on hbox (`known`, which the Mac writes in it);
-    6 when one of the gates file's `rows` that it may name is heavy and has run nowhere; or else 3."""
+    4 when one of the gates file's `rows` that it may name is heavy and has run nowhere; or else 3."""
     most = rq.get("known") or 0
 
     def same(f):
@@ -2068,7 +2071,7 @@ def asked_gb(rq, rows):
         if same(x["line"].split("\t")):
             most = max(most, x.get("peak") or 0)
     if not rq.get("known") and any(same(r["line"].split("\t")) and r.get("class") == "heavy" for r in rows if not r.get("request") and not r.get("bad")):
-        most = max(most, 6 << 10)
+        most = max(most, 4 << 10)
     return -(-most // 1024) or 3
 
 
