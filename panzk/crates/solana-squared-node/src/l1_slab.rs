@@ -12,6 +12,8 @@ use crate::l1_shown::SlabCheck;
 
 /// Calls that a check may take. A spend takes some forty.
 const MOST_CALLS: usize = 256;
+/// Steps by which an account grows in one transaction.
+const STEPS_AT_ONCE: usize = 12;
 /// What a call works for: its compute units less those that it does not count.
 const COUNTED: u32 = 1_250_000;
 
@@ -108,7 +110,6 @@ impl<R: L1Rpc> Settling<'_, R> {
         let (payer, key) = (l1.payer()?, l1.circuit_of(c)?);
         let ix = |accounts: Vec<AccountMeta>, data: Vec<u8>| Instruction { program_id: Pubkey::new_from_array(c.verifier), accounts, data };
         let own = || vec![signer(payer), rw(at)];
-        let mut last = None;
         for _ in 0..2 * MOST_CALLS {
             let head = self.now(&at, wire::STAGE_STATE_OFF)?;
             let call = match &head {
@@ -124,15 +125,17 @@ impl<R: L1Rpc> Settling<'_, R> {
                             let end = p.proof_bytes.len().min(written + CHUNK);
                             Call::new(vec![ix(own(), [&[wire::OP_WRITE_STAGE][..], &(written as u32).to_le_bytes(), &p.proof_bytes[written..end]].concat())], CALL_UNITS)
                         }
-                        // All of it is written, and the account may still have to grow to its size.
-                        wire::PHASE_WRITING if last.is_some() && last == Some(written) => {
-                            let mut all: Vec<Instruction> = (0..12).map(|i: u32| ix(own(), [&[wire::OP_WRITE_STAGE][..], &(u32::MAX - i).to_le_bytes()].concat())).collect();
-                            all.push(ix(vec![signer(payer), ro(key), rw(at)], vec![wire::OP_FREEZE_STAGE]));
-                            Call::new(all, HEAVY_UNITS)
-                        }
+                        // All of it is written. The account has the state before the proof and scratch after it, and grew a step with each piece: the steps that are left, each
+                        // of another number, so that no two transactions are one. An attempt that sends them again does no harm.
                         wire::PHASE_WRITING => {
-                            last = Some(written);
-                            Call::new((0..12).map(|i: u32| ix(own(), [&[wire::OP_WRITE_STAGE][..], &(u32::MAX - i).to_le_bytes()].concat())).collect(), CALL_UNITS)
+                            let size = wire::slab_stage_size(h[wire::STAGE_TIER], h[wire::STAGE_LAYOUT], p.proof_bytes.len(), wire::stage_tail_len(h)).ok_or("a stage of no size")?;
+                            let left = size.div_ceil(wire::MAX_RESIZE_STEP).saturating_sub(1 + p.proof_bytes.len().div_ceil(CHUNK)) as u32;
+                            let steps: Vec<Instruction> = (0..left).map(|i| ix(own(), [&[wire::OP_WRITE_STAGE][..], &i.to_le_bytes()].concat())).collect();
+                            let grown: Vec<Call> = steps.chunks(STEPS_AT_ONCE).map(|s| Call::new(s.to_vec(), CALL_UNITS)).collect();
+                            if !self.sent_all(&grown, false)? {
+                                return Ok(None);
+                            }
+                            Call::new(vec![ix(vec![signer(payer), ro(key), rw(at)], vec![wire::OP_FREEZE_STAGE])], HEAVY_UNITS)
                         }
                         _ => Call::new(vec![ix(vec![ro(key), rw(at)], [&[wire::OP_VERIFY_CRANK, u8::MAX][..], &COUNTED.to_le_bytes()].concat())], HEAVY_UNITS),
                     }

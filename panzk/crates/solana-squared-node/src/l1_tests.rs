@@ -883,10 +883,11 @@ fn accounts_and_private_notes_settle_by_proofs() {
     let fee = 5_000;
     let nonce = state.ledger.get(&alice).unwrap().as_vk().unwrap().nonce;
     let salt = amm::shield_salt(&mine.map(|o| o.note), nonce);
-    let slot = |l: &InMemoryLiteSvmL1| { let s = l.observe_vault().unwrap(); s.slot_at(s.slot + n.manifest.slot_len).unwrap() };
+    // What is signed is for the ledger's next slot, as a node's `next_slot` says it.
+    let slot = |s: &DeskState| s.ledger.slot + 1;
     let leg = Claim::Leg {
         tx: tx_of(&salt, &[], [alice, p.notes].into_iter()), key: alice, commitment: plain, moves: Moves::lamports(-((9 * SOL + fee) as i64)),
-        before: plain, vk: keys.vk(), nonce, slot: slot(&l),
+        before: plain, vk: keys.vk(), nonce, slot: slot(&state),
     };
     let shield = MempoolAction::Shield {
         from: alice, from_new_commitment: plain, fee, signer_pubkey_hex: None, records: vec![],
@@ -901,7 +902,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
     let blank = ShieldedRecordWire {
         commitment_hex: "00".repeat(32), leaf_index: 0, ciphertext_hex: "11".repeat(dsig_realcrypto::mlkem_diversified::CT_BYTES), body_hex: "22".repeat(40), sealed_hex: None,
     };
-    let until = slot(&l) + 1_000;
+    let until = slot(&state) + 1_000;
     let swaps = mine.iter().enumerate().map(|(i, o)| {
         let offer = Offer { sell: false, amount: o.note.amount - SOL, least: 1, owner: o.note.owner_root, salt_in: [0x40 + i as u8; 24], salt_out: [0x50 + i as u8; 24] };
         let x = state.notes.as_ref().unwrap().intend_to(o, offer, (o.note.owner_root, [0x60 + i as u8; 24]), until, env.profile(), [i as u8; 32]).unwrap();
