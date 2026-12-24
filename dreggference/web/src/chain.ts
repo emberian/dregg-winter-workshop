@@ -72,7 +72,7 @@ let keyless: Promise<Core> | undefined;
 /** The module with no keys in it. */
 export const checker = () => keyless ??= walletBytes().then(b => Core.load(b)).catch(e => { keyless = undefined; throw e; });
 
-const PINS = "solana2/pins", NODE = "solana2/node", RESTARTED = "solana2/restarted";
+const PINS = "solana2/pins", NODE = "solana2/node", RESTARTED = "solana2/restarted/";
 const pins = (): Record<string, string> => JSON.parse(localStorage.getItem(PINS) ?? "{}") as Record<string, string>;
 
 export function createChain() {
@@ -164,11 +164,11 @@ export function createChain() {
           // This page and the wallet in it go on asking the address the user gave, which may be a gateway, whatever the node calls itself.
           const raw = await node.network() as Record<string, unknown>, got = readNetwork({ ...raw, rpc: reachable(String(raw.rpc), node.url), sequencer: node.url }), known = pins()[node.url];
           if (mine !== run) return;
-          if (known !== undefined && known !== got.anchor && ours) localStorage.setItem(RESTARTED, got.vault);
+          if (known !== undefined && known !== got.anchor && ours) localStorage.setItem(RESTARTED + got.vault, "1");
           else if (known !== undefined && known !== got.anchor) { setStranger(got.anchor); setLink({ is: "down", why: "This address served another network before. Its vault and committee are not the ones this page pinned." }); return; }
           localStorage.setItem(PINS, JSON.stringify({ ...pins(), [node.url]: got.anchor }));
           setRuns(runsOf(raw));
-          setRestarted(ours && localStorage.getItem(RESTARTED) === got.vault);
+          setRestarted(ours && localStorage.getItem(RESTARTED + got.vault) !== null);
           setNetwork(n = got);
           listen();
         }
@@ -196,7 +196,7 @@ export function createChain() {
     producers: () => status()?.producers ?? undefined,
     url, link, network, status, state, light, seen, stranger, restarted, round, batch,
     /** This browser has an account on the new network. */
-    arrived() { localStorage.removeItem(RESTARTED); setRestarted(false); },
+    arrived() { localStorage.removeItem(RESTARTED + network()?.vault); setRestarted(false); },
     node: () => new Node(url()),
     /** Read another node from now on. */
     use(text: string) { const at = baseUrl(text, "node's address"); localStorage.setItem(NODE, at); setUrl(at); void follow(at); },

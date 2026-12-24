@@ -88,6 +88,7 @@ function App() {
       <Outcome of={open} />
       <Show when={chain.link().is === "down" && chain.state()}><p class="banner" role="status">The network does not answer at the moment. This page keeps trying, and shows what it read last.</p></Show>
       <Show when={session.elsewhere()}>{name => <p class="banner" role="alert">Your wallet is set to {name()}, and this page reads {chain.network()?.name}. Open the wallet, choose “Another node”, and enter {chain.url()}.</p>}</Show>
+      <Show when={chain.restarted() && chain.network()?.oneTime === false}><div class="banner news" role="status">{chain.network()!.name} began anew since you were here. What you had on it, balances, names and pieces, is gone. Your wallet is still in this browser. <button type="button" class="text" onClick={() => chain.arrived()}>All right</button></div></Show>
       <Show when={chain.status()?.vault?.frozen}><p class="banner" role="alert">This vault is closed for good, because no batch settled for too long. Nothing more can be sent here. Accounts can leave for Solana as the last settled batch has them, with the command <code>solana-squared escape</code>.</p></Show>
       <Switch>
         <Match when={view() === "gate"}><Gate /></Match>
