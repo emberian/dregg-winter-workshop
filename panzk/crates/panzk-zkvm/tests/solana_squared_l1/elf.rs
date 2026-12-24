@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Deployed programs as the execution book has them. Included by tests of the library, too.
-use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, cpi::Program, sbpf_raw};
+// Deployed programs as the execution book has them. Included by tests of the library, too: the module above
+// brings `sbpf_zk_exec`, for a library that names itself links its own dev-dependency beside itself, and what
+// it exports to Lean is there twice.
+use super::sbpf_zk_exec::{SbpfVersion, cpi::Program, sbpf_raw};
 use solana_program_runtime::solana_sbpf::{elf::Executable, program::BuiltinProgram, vm::Config};
 
 /// A deployed ELF as the runtime's loader leaves it. Calls name their target by a hash there; the

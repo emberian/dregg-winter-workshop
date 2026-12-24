@@ -416,7 +416,7 @@ mod tests {
     use super::super::claims::message_tx;
     use super::*;
     use crate::sbpf_zk_exec::cpi::{Program, Programs, Reserved, SYSTEM_PROGRAM, execute};
-    use crate::sbpf_zk_exec::{SbpfVersion, sbpf_raw as op, syscall_number as number};
+    use crate::sbpf_zk_exec::{self, SbpfVersion, sbpf_raw as op, syscall_number as number};
     use crate::solana_slot::account_proof::AccountInfoSnapshot;
 
     const RUNNER: Address = [0x51; 32];
@@ -737,7 +737,6 @@ mod tests {
     }
 
     mod elf {
-        use crate as panzk_zkvm;
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/solana_squared_l1/elf.rs"));
     }
 

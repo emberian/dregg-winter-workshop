@@ -16,7 +16,7 @@ use panzk_zkvm::solana_squared::evidence::{
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem, discharge, solana_run, solana_transaction, vk_of};
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, BatchZk, Ledger, Moves, Root, StepLeg, Transaction, l1_claims, wide};
 use panzk_zkvm::solana_squared::{Account, solana_key};
-use panzk_zkvm::sbpf_zk_exec::SbpfVersion;
+use panzk_zkvm::sbpf_zk_exec::{self, SbpfVersion};
 use panzk_zkvm::sbpf_zk_exec::cpi::{self, Program, Programs, RENT, Reserved, derive_address};
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 

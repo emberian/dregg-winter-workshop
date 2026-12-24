@@ -23,7 +23,7 @@ use dsig_solana_wire::samasika::{self, Block, Preconf, Staker, Strip, Tip};
 use ed25519_dalek::{Signer as _, SigningKey};
 use litesvm::{LiteSVM, types::TransactionResult};
 use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, Reserved};
-use panzk_zkvm::sbpf_zk_exec::SbpfVersion;
+use panzk_zkvm::sbpf_zk_exec::{self, SbpfVersion};
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID as TOKEN, SYSTEM_PROGRAM_ID as SYSTEM};
 use panzk_zkvm::solana_squared::batch::{

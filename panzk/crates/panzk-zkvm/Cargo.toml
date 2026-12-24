@@ -131,6 +131,8 @@ solana-program-runtime = "4.3.2"
 solana-signer = "3.0.1"
 solana-transaction = { version = "4.1.5", features = ["wincode"] }
 # Enable deterministic fixed-seed ZK provers for integration tests only (never production builds).
+# Nothing under `src/` (nor a file it includes) may say `panzk_zkvm::`, behind an alias either: rustc then links this
+# second copy into the unit tests, and with `lean-native` its export to Lean (`panzk_rust_ts12`) is defined twice.
 panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-testing", "test-keyring", "devnet"] }
 
 [features]
