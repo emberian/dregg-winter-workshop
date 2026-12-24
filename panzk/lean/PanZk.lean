@@ -473,7 +473,9 @@ import PanZk.Bushel.UnimodularClearing
 import PanZk.Bushel.UnimodularCommittee
 import PanZk.Bushel.UnimodularPool5Bridge
 import PanZk.Zkvm.BasketMarket
+import PanZk.Zkvm.MarketRule
 import PanZk.Zkvm.PartitionMarket
+import PanZk.Zkvm.MarketPortfolio
 import PanZk.Zkvm.ShieldedDispatch
 import PanZk.Zkvm.DispatchCredit
 import PanZk.Zkvm.BasketStores

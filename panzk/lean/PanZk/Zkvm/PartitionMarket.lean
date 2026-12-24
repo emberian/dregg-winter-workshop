@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.BasketMarket
+import PanZk.Zkvm.MarketRule
 import PanZk.Pool.PoolSpendSlabEmit
 
 /-!
@@ -16,7 +17,9 @@ always paid for, by money that is there: nobody owes the market anything, and no
 * `note_is_redeemed`, `every_note_has_an_exit`: a leg is paid whenever its owner comes, whatever the others did; from the deadline on that
   waits for nobody.
 * `outcome_unique`, `evidence_or_failure`: a market has one outcome, from its rule's evidence in time or else `failure`, which pays too.
-  `median_between_honest`: what a median of sources says.
+* `settlement`, `payout_is_of_state`, `anyone_settles`: **the outcome is a function of the states of chains** where the rule has no signers (`MarketRule`). Whoever shows
+  them settles the market, two who show different parts of them do not settle it at two numbers, and the hoard is what that outcome pays. `tooth_signers_choose_the_payout`: a
+  rule of signers has none of this.
 * `markets_apart`: a market of a ledger is solvent whatever its neighbours come to.
 * `prices_are_a_distribution`, `batch_settles_against_hoard`, `batch_is_surplus_optimal`: a batch of a `BasketMarket` whose sets are made and
   taken back here clears at prices that add up to a set's, and no fills with any other number of sets were worth more.
@@ -31,6 +34,7 @@ open PanZk.Bushel.UnimodularClearing (UnimodularOrder VenueFacility WalrasianCer
   totalPrimalWelfare totalOrderPayment totalIndirectUtility walrasian_certificate_sound orders_weak_duality_le
   innerProd_aggAlloc_eq_payments)
 open PanZk.Pool.PoolSpend (hash32Lo TraceCollision)
+open PanZk.Zkvm.SolanaSquared.MarketRule (Rule Seen View Part says_iff_eval says_unique eval_mono)
 
 set_option autoImplicit false
 
@@ -311,65 +315,6 @@ def Basis.guarded {Ω : Type} {K Q : Nat} (b : Basis Ω K Q) (fail : Basis Unit 
   pay | .valid ω => b.pay ω | .failure => fail.pay ()
   unity | .valid ω => b.unity ω | .failure => fail.unity ()
 
-/-- Who a number is read from. Each comes with evidence the receiver checks. -/
-inductive Source where
-  /-- The price of a leg in a batch of a market of this ledger. -/
-  | auction (market batch leg : Nat)
-  /-- A word of an account of another chain, under that chain's finality. -/
-  | chain (chain account word : Nat)
-  /-- A theorem: that the statement `goal` holds of the number. -/
-  | proof (goal : Nat)
-  /-- A key's word. -/
-  | signer (key : Nat)
-  deriving DecidableEq, Repr
-
-/-- How a market takes its number from sources. -/
-inductive Rule where
-  | read (s : Source)
-  /-- A median of the words of at least `quorum` of the sources. -/
-  | median (quorum : Nat) (of : List Source)
-  /-- Two rules that say the same. -/
-  | both (a b : Rule)
-
-/-- `m` is one of the numbers, and at most half are on either side. -/
-def IsMedian (m : Nat) (l : List Nat) : Prop := m ∈ l ∧ 2 * l.countP (· < m) ≤ l.length ∧ 2 * l.countP (m < ·) ≤ l.length
-
-/-- `Rule.Says R r x`: by `r` the number is `x`, when `R s y` is that source `s` was read as `y`. -/
-def Rule.Says (R : Source → Nat → Prop) : Rule → Nat → Prop
-  | .read s, x => R s x
-  | .median quorum of, x => ∃ words : List (Source × Nat), (words.map (·.1)).Nodup ∧ quorum ≤ words.length ∧
-      (∀ w ∈ words, w.1 ∈ of ∧ R w.1 w.2) ∧ IsMedian x (words.map (·.2))
-  | .both a b, x => a.Says R x ∧ b.Says R x
-
-/-- **A median is between words of good sources** when fewer than half are not good, whatever the bad ones say. -/
-theorem median_between_honest {m : Nat} {words : List (Source × Nat)} (honest : Source → Bool) (h : IsMedian m (words.map (·.2)))
-    (few : 2 * words.countP (fun w => !honest w.1) < words.length) :
-    (∃ w ∈ words, honest w.1 = true ∧ w.2 ≤ m) ∧ ∃ w ∈ words, honest w.1 = true ∧ m ≤ w.2 := by
-  obtain ⟨_, below, above⟩ := h
-  rw [List.countP_map, List.length_map] at below above
-  have one : ∀ p : Source × Nat → Bool, 2 * words.countP (fun w => !p w) ≤ words.length → ∃ w ∈ words, honest w.1 = true ∧ p w = true := by
-    intro p hp
-    refine Classical.byContradiction fun no => ?_
-    have h₁ : words.countP p ≤ words.countP fun w => !honest w.1 := List.countP_mono_left fun w hw pw => by
-      cases e : honest w.1 with
-      | false => rfl
-      | true => exact absurd ⟨w, hw, e, pw⟩ no
-    have h₂ := List.length_eq_countP_add_countP p (l := words)
-    have h₃ : words.countP (fun w => !p w) = words.countP (fun a => decide ¬ p a = true) :=
-      List.countP_congr fun w _ => by cases p w <;> simp
-    omega
-  constructor
-  · obtain ⟨w, hw, good, le⟩ := one (fun w => decide (w.2 ≤ m)) (by
-      refine Nat.le_trans (Nat.le_of_eq ?_) above
-      congr 1
-      exact List.countP_congr fun w _ => by simp)
-    exact ⟨w, hw, good, of_decide_eq_true le⟩
-  · obtain ⟨w, hw, good, le⟩ := one (fun w => decide (m ≤ w.2)) (by
-      refine Nat.le_trans (Nat.le_of_eq ?_) below
-      congr 1
-      exact List.countP_congr fun w _ => by simp)
-    exact ⟨w, hw, good, of_decide_eq_true le⟩
-
 /-! ## The account -/
 
 /-- What a market is under, for good: its legs, its rule and its slots are in its key. -/
@@ -380,6 +325,7 @@ structure Market (Ω : Type) where
   basis : Basis Ω K Q
   /-- What the legs are paid when nobody could say. -/
   fail : Basis Unit K Q
+  /-- How the number is taken from the states of chains (`MarketRule`). -/
   rule : Rule
   /-- The outcome a number is. -/
   decode : Nat → Ω
@@ -425,8 +371,8 @@ def State.empty {Ω : Type} : State Ω := ⟨[], 0, 0, none⟩
 /-- One note of `m` of each leg. -/
 def oneOfEach (K m : Nat) : List Note := (List.range K).map fun i => ⟨i, m⟩
 
-/-- One act on a market at slot `now`; `R` is what sources were read as. -/
-inductive Step {Ω : Type} (R : Source → Nat → Prop) (M : Market Ω) (now : Nat) : State Ω → State Ω → Prop
+/-- One act on a market at slot `now`; `R` is what is known of the chains, and the words of signers. -/
+inductive Step {Ω : Type} (R : Seen) (M : Market Ω) (now : Nat) : State Ω → State Ω → Prop
   /-- `m * Q` of money in, and `m` of each leg out. -/
   | split (s : State Ω) (m : Nat) (early : s.outcome = none) :
       Step R M now s ⟨s.notes ++ oneOfEach M.K m, s.sets + m, s.hoard + m * M.Q, s.outcome⟩
@@ -447,7 +393,7 @@ inductive Step {Ω : Type} (R : Source → Nat → Prop) (M : Market Ω) (now : 
   | redeem (s : State Ω) (l r : List Note) (n : Note) (ω : Outcome Ω) (there : s.notes = l ++ n :: r) (known : s.outcome = some ω) :
       Step R M now s ⟨l ++ r, s.sets, s.hoard - n.amount * M.pays.pay ω n.leg, s.outcome⟩
 
-inductive Runs {Ω : Type} (R : Source → Nat → Prop) (M : Market Ω) : State Ω → State Ω → Prop
+inductive Runs {Ω : Type} (R : Seen) (M : Market Ω) : State Ω → State Ω → Prop
   | refl (s : State Ω) : Runs R M s s
   | step {s t u : State Ω} (now : Nat) (h : Step R M now s t) (r : Runs R M t u) : Runs R M s u
 
@@ -504,7 +450,7 @@ structure Sound {Ω : Type} (M : Market Ω) (s : State Ω) : Prop where
   covered : ∀ ω, s.outcome = none ∨ s.outcome = some ω → s.hoard = claims M ω s.notes
 
 section
-variable {Ω : Type} {R : Source → Nat → Prop} {M : Market Ω}
+variable {Ω : Type} {R : Seen} {M : Market Ω}
 
 theorem empty_sound : Sound M .empty :=
   ⟨nofun, fun _ => ⟨fun _ _ => rfl, by simp [State.empty]⟩, fun _ _ => rfl⟩
@@ -635,19 +581,76 @@ theorem evidence_or_failure {now : Nat} {s : State Ω} (first : s.outcome = none
 
 end
 
+/-! ## The settlement -/
+
+section
+variable {Ω : Type} {R R' : Seen} {V : View} {M : Market Ω}
+
+/-- What a market's outcome is by the history `V` of the chains: the number of its rule, or that nobody showed it in time. -/
+def ByState (M : Market Ω) (V : View) (ω : Outcome Ω) : Prop := ω = .failure ∨ ∃ x, M.rule.eval V = some x ∧ ω = .valid (M.decode x)
+
+theorem Step.by_state {now : Nat} {s t : State Ω} (h : Step R M now s t) (p : M.rule.Proved) (part : Part R.view V)
+    (before : ∀ ω, s.outcome = some ω → ByState M V ω) : ∀ ω, t.outcome = some ω → ByState M V ω := by
+  cases h with
+  | resolve x _ _ _ says => exact fun ω e => .inr ⟨x, eval_mono part ((says_iff_eval p x).1 says), (Option.some.inj e).symm⟩
+  | unwind => exact fun ω e => .inl (Option.some.inj e).symm
+  | _ => exact before
+
+theorem Runs.by_state {s t : State Ω} (h : Runs R M s t) (p : M.rule.Proved) (part : Part R.view V) (before : ∀ ω, s.outcome = some ω → ByState M V ω) :
+    ∀ ω, t.outcome = some ω → ByState M V ω := by
+  induction h with
+  | refl => exact before
+  | step _ h _ ih => exact ih (h.by_state p part before)
+
+/-- **The settlement of a market without signers.** Let `V` be the history of the chains and let whoever acted know any part of it. When the market has an outcome, it is
+the number that its rule makes of `V`, or `failure`; what the legs of a set are paid is what they cost; and the hoard is what the notes are paid, to the atom. -/
+theorem settlement {s : State Ω} (h : Runs R M .empty s) (p : M.rule.Proved) (part : Part R.view V) {ω : Outcome Ω} (known : s.outcome = some ω) :
+    ByState M V ω ∧ total M.K (M.pays.pay ω) = M.Q ∧ s.hoard = claims M ω s.notes :=
+  ⟨h.by_state p part (fun _ e => nomatch e) ω known, M.pays.unity ω, hoard_is_claims h ω (.inr known)⟩
+
+/-- **What a leg is paid is a function of the chains.** Two runs of one market by people who knew different parts of one history, each settled by evidence, pay every leg
+the same. -/
+theorem payout_is_of_state {s t : State Ω} (h : Runs R M .empty s) (h' : Runs R' M .empty t) (p : M.rule.Proved) (part : Part R.view V) (part' : Part R'.view V)
+    {a b : Ω} (known : s.outcome = some (.valid a)) (known' : t.outcome = some (.valid b)) (i : Nat) : M.pays.pay (.valid a) i = M.pays.pay (.valid b) i := by
+  obtain ⟨x, hx, ex⟩ := (settlement h p part known).1.resolve_left nofun
+  obtain ⟨y, hy, ey⟩ := (settlement h' p part' known').1.resolve_left nofun
+  rw [ex, ey, Option.some.inj (hx.symm.trans hy)]
+
+/-- **Whoever knows enough of the chains settles the market**: nobody's signature is asked for, and nobody can say another number after. -/
+theorem anyone_settles {K : View} {now x : Nat} {s : State Ω} (p : M.rule.Proved) (part : Part K R.view) (h : M.rule.eval K = some x) (first : s.outcome = none)
+    (open_ : M.opens ≤ now) (intime : now < M.deadline) :
+    Step R M now s ⟨s.notes, s.sets, s.hoard, some (.valid (M.decode x))⟩ ∧ ∀ t ω, Step R M now s t → t.outcome = some ω → ω = .valid (M.decode x) := by
+  have says := (says_iff_eval p x).2 (eval_mono part h)
+  refine ⟨.resolve s x first open_ intime says, fun t ω h' e => ?_⟩
+  rcases (evidence_or_failure first).1 t ω h' e with ⟨_, _, y, sy, rfl⟩ | ⟨late, _⟩
+  · rw [says_unique (.refl _) (.refl _) p sy says]
+  · omega
+
+/-- **Signers can pay a leg all or nothing on one history**: a market whose rule is of signers has no such theorem. -/
+theorem tooth_signers_choose_the_payout : ∃ (M : Market Bool) (R : Seen) (s t : State Bool), Runs R M .empty s ∧ Runs R M .empty t ∧
+    s.outcome = some (.valid true) ∧ t.outcome = some (.valid false) ∧ M.pays.pay (.valid true) 0 ≠ M.pays.pay (.valid false) 0 := by
+  let M : Market Bool := ⟨2, 10, by decide, escrow 10, even 10 (by decide), .signers 1 [7], fun n => n == 1, 0, 5⟩
+  let R : Seen := ⟨fun _ _ => none, fun _ _ => True⟩
+  have one : M.rule.Says R 1 := ⟨[(7, 1)], by decide, by decide, by simp [R], by decide⟩
+  have zero : M.rule.Says R 0 := ⟨[(7, 0)], by decide, by decide, by simp [R], by decide⟩
+  exact ⟨M, R, _, _, .step 1 (.resolve .empty 1 rfl (by decide) (by decide) one) (.refl _),
+    .step 1 (.resolve .empty 0 rfl (by decide) (by decide) zero) (.refl _), rfl, rfl, by decide⟩
+
+end
+
 /-! ## Many markets -/
 
 /-- One act on one market of a ledger. -/
-def LedgerStep {Ω : Type} (R : Source → Nat → Prop) (Ms : Nat → Market Ω) (s t : Nat → State Ω) : Prop :=
+def LedgerStep {Ω : Type} (R : Seen) (Ms : Nat → Market Ω) (s t : Nat → State Ω) : Prop :=
   ∃ (now m : Nat), Step R (Ms m) now (s m) (t m) ∧ ∀ k, k ≠ m → t k = s k
 
-inductive LedgerRuns {Ω : Type} (R : Source → Nat → Prop) (Ms : Nat → Market Ω) : (Nat → State Ω) → (Nat → State Ω) → Prop
+inductive LedgerRuns {Ω : Type} (R : Seen) (Ms : Nat → Market Ω) : (Nat → State Ω) → (Nat → State Ω) → Prop
   | refl (s : Nat → State Ω) : LedgerRuns R Ms s s
   | step {s t u : Nat → State Ω} (h : LedgerStep R Ms s t) (r : LedgerRuns R Ms t u) : LedgerRuns R Ms s u
 
 /-- **Markets do not touch each other.** What a ledger does to a market is a run of that market alone, so its hoard is its own claims whatever
 the others are, hold or come to. -/
-theorem markets_apart {Ω : Type} {R : Source → Nat → Prop} {Ms : Nat → Market Ω} {s t : Nat → State Ω} (h : LedgerRuns R Ms s t) (m : Nat) :
+theorem markets_apart {Ω : Type} {R : Seen} {Ms : Nat → Market Ω} {s t : Nat → State Ω} (h : LedgerRuns R Ms s t) (m : Nat) :
     Runs R (Ms m) (s m) (t m) := by
   induction h with
   | refl => exact .refl _
@@ -854,14 +857,15 @@ theorem tooth_a_price_no_belief_has : (8 + 2 = 10) ∧ ¬ Fair twoTranches fun i
 
 /-! ## Runs of a market -/
 
-/-- A loan of `300` for sets of `100` atoms worth `price` for `50`: the lender's leg and the borrower's. The price is a median of three. -/
+/-- A loan of `300` for sets of `100` atoms worth `price` for `50`: the lender's leg and the borrower's. The price is a
+pool's, read under the ledger's own roots: the last of four. -/
 def loan : Market Nat where
   K := 2
   Q := 100
   worth := by decide
   basis := termLoan 100 50 300
   fail := even 100 (by decide)
-  rule := .median 3 [.signer 1, .signer 2, .signer 3]
+  rule := .path (MarketRule.overPool .last)
   decode := id
   opens := 1000
   deadline := 2000
@@ -873,18 +877,18 @@ theorem loan_table : [Outcome.valid 200, .valid 150, .valid 100, .valid 0, .fail
 /-- A forecast of a number up to `40`, by quadratic bumps over four cells: six legs, and at `25` three of them pay. -/
 theorem forecast_table : (List.range 6).map ((spline 1000 4 10 2 (by decide) (by decide)).pay 25) = [0, 0, 125, 750, 125, 0] := by decide
 
-/-- **A market from its first set to its last note.** Two sets are made, one leaves again, the sources say `200`, `210` and `90000`, and at their median
-the lender and then the borrower are paid all there is. -/
-theorem loan_run : ∃ s, Runs (fun s x => (s, x) ∈ [(Source.signer 1, 200), (.signer 2, 90000), (.signer 3, 210)]) loan .empty s ∧
-    s.hoard = 0 ∧ s.notes = [] ∧ s.outcome = some (.valid 210) := by
-  let words : List (Source × Nat) := [(.signer 1, 200), (.signer 2, 90000), (.signer 3, 210)]
-  have says : loan.rule.Says (fun s x => (s, x) ∈ words) 210 :=
-    ⟨words, by decide, by decide, by decide, by unfold IsMedian; decide⟩
+/-- What the pool's price was, in units that the loan counts in: `200` at the end. -/
+def loanSeen : View := fun f t => if f = MarketRule.poolFeed then [(10, 90000), (11, 210), (12, 190), (13, 200)].lookup t |>.map (fun n => n * 2 ^ 32) else none
+
+/-- **A market from its first set to its last note.** Two sets are made, one leaves again, somebody shows the pool's price, and at it the lender and then the borrower
+are paid all there is. Nobody signed the price. -/
+theorem loan_run : ∃ s, Runs ⟨loanSeen, fun _ _ => False⟩ { loan with rule := .path { MarketRule.overPool .last with read := .whole ⟨32, 64⟩ } } .empty s ∧
+    s.hoard = 0 ∧ s.notes = [] ∧ s.outcome = some (.valid 200) := by
   refine ⟨_, .step 1 (.split .empty 2 rfl) <| .step 2 (.merge _ 1 (oneOfEach 2 1) (by decide) (by decide)) <|
-    .step 1500 (.resolve _ 210 rfl (by decide) (by decide) says) <|
+    .step 1500 (.resolve _ 200 rfl (by decide) (by decide) (show MarketRule.Path.eval _ _ = _ by decide +kernel)) <|
     .step 9000 (.redeem _ [] [⟨1, 1⟩] ⟨0, 1⟩ _ rfl rfl) <| .step 9001 (.redeem _ [] [] ⟨1, 1⟩ _ rfl rfl) <| .refl _, by decide, rfl, rfl⟩
 
-#assert_std_axioms every_basis_is_cumulative ofWeights_near loan_comes_to bumps_total spline_local median_between_honest Step.sound hoard_is_claims
+#assert_std_axioms every_basis_is_cumulative ofWeights_near loan_comes_to bumps_total spline_local settlement payout_is_of_state anyone_settles tooth_signers_choose_the_payout Step.sound hoard_is_claims
   hoard_solvent_all_outcomes note_is_redeemed every_note_has_an_exit set_leaves_any_time outcome_unique evidence_or_failure markets_apart leg_asset_names_leg
   prices_are_a_distribution batch_settles_against_hoard batch_is_surplus_optimal fair_prices_add_up categorical_prices_are_fair
   tooth_a_price_no_belief_has loan_table forecast_table loan_run
