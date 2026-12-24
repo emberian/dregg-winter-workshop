@@ -1,19 +1,15 @@
-//! Anti-kleptographic post-quantum meter enrollment and 2-of-2 co-committed deterministic signing.
+//! The enrollment of a meter and its attestation of a batch, as in Lean `Aikwua.AntiKleptoPq`.
 //!
-//! Mirrors `Aikwua.AntiKleptoPq` in Lean:
-//!
-//! 1. **[`EnrolledStaticPk`]**: pre-enrolls a FIPS 204 ML-DSA-65 public key (`1952 B`,
-//!    `dsig_realcrypto::mldsa65`) into its static registry tuple `(tr, Com(A), t_1)` committed
-//!    in one leaf. Pre-enrolling `(tr, Com(A), t_1)` eliminates 165 of 175 Keccak-f
-//!    permutations per signature (`ExpandA`: 150 SHAKE128 perms + `tr = SHAKE256(pk)`: 15 perms),
-//!    cutting dynamic Keccak work by 17.5x down to 10 permutations (`Mu`, `SampleInBall`,
-//!    `Commitment`).
-//! 2. **[`HostBoundaryDiode`] + [`CoCommittedPqMeter`]**: replaces unilateral randomized `ES256`
-//!    (vulnerable to Young–Yung kleptographic nonce exfiltration) with a 2-of-2 deterministic
-//!    post-quantum attestation over `(sk, host_nonce_commit, batch_commit, epoch, meter_id)`.
-//!    For fixed inputs the output is unique (zero subliminal bits; `subliminal_channel_capacity_zero`),
-//!    and inside the hiding ZK state-chain proof both raw telemetry samples and key preimages
-//!    remain private witness.
+//! 1. **[`EnrolledStaticPk`]**: a meter is a secret `sk`, enrolled by one hash of it
+//!    ([`EnrolledStaticPk::pk_leaf`]). The leaf also has the digests `(tr, Com(A), t_1)` of a FIPS 204 ML-DSA-65
+//!    public key. No signature under that key is made or checked anywhere: the digests are there for a
+//!    verifier of signatures that is not built, which would save the 165 of 175 Keccak-f permutations
+//!    that depend on the key alone ([`measure_mldsa65_keccak_sites`] counts them).
+//! 2. **[`HostBoundaryDiode`] and [`co_committed_attest`]**: the attestation is a keyed hash of
+//!    `(sk, host_nonce_commit, batch_commit, epoch, meter_id)`, in place of a randomized `ES256` signature, whose
+//!    nonce a meter can use to leak (Young and Yung). For fixed inputs there is one tag
+//!    (`subliminal_channel_capacity_zero`). That is of the tag alone: the meter also chooses the salt of the
+//!    public `next_state_commit`, and can leak through it.
 
 use dsig_field::keccak::{keccak_f, shake256_parts, turboshake256};
 use dsig_realcrypto::mldsa65::{self, K, L, PK_BYTES};
@@ -98,8 +94,8 @@ pub struct EnrolledStaticPk {
 }
 
 impl EnrolledStaticPk {
-    /// Deterministically derive a test ML-DSA-65 public key + enclave secret from `(meter_id, seed)`
-    /// and pre-enroll `(tr, Com(A), t_1)`.
+    /// A meter for tests: its secret, and bytes in the place of an ML-DSA-65 public key, are hashes of
+    /// `(meter_id, seed)`. The bytes are the public half of no key that anybody has.
     pub fn enroll_from_seed(meter_id: u32, seed: [u8; 32]) -> Self {
         let mut pk = [0u8; PK_BYTES];
         shake256_parts(&[b"AKW3-PK", &meter_id.to_le_bytes(), &seed], &mut pk);
@@ -212,8 +208,8 @@ pub fn batch_commit(meter_id: u32, epoch: u64, samples: &[Sample]) -> Digest4 {
     batch_blocks(meter_id, epoch, &batch_words(samples)).1
 }
 
-/// Deterministic 2-of-2 anti-kleptographic PQ attestation tag (`Aikwua.AntiKleptoPq.coCommittedAttest`):
-/// uniquely determined by `(sk, host_nonce_commit, batch_commit, epoch, meter_id)` (0 subliminal bits).
+/// The attestation of a batch (`Aikwua.AntiKleptoPq.coCommittedAttest`): a keyed hash, so there is one for
+/// `(sk, host_nonce_commit, batch_commit, epoch, meter_id)`.
 pub fn co_committed_attest(
     sk: MeterSecret,
     host_nonce_commit: Digest4,

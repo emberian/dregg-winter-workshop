@@ -4,11 +4,12 @@
 //! (theorem `stateChain_sound`) with `dsig-slab`'s hiding prover:
 //!
 //! * **Zero raw telemetry disclosure**: all 128 private samples (`power_i`, `link_i`), previous
-//!   and next cumulative energy and high-link totals, blinding salts, and pre-enrolled PQ key
-//!   preimages (`tr, Com(A), t_1, sk`) are private words of the trace.
-//! * **Anti-kleptographic 2-of-2 PQ binding**: binds every epoch's private batch commitment to the
-//!   host boundary diode's `host_nonce_commit` and the meter's pre-enrolled `enrolled_pk_leaf`
-//!   with zero unilateral meter randomness (`Aikwua.AntiKleptoPq.subliminal_channel_capacity_zero`).
+//!   and next cumulative energy and high-link totals, blinding salts, and the preimage of the
+//!   meter's leaf (`tr, Com(A), t_1, sk`) are private words of the trace.
+//! * **Attestation**: each epoch's tag is a keyed hash that binds the private batch commitment to the
+//!   host boundary diode's `host_nonce_commit` and the secret under `enrolled_pk_leaf`. There is one tag
+//!   for these inputs (`Aikwua.AntiKleptoPq.subliminal_channel_capacity_zero`); the salt of the next
+//!   state's commitment is the meter's to choose.
 //! * **Two tiers** ([`SecurityTier`]): `Everyday80` by default, `Standard128` as the reference
 //!   (`Aikwua.SecurityTiers`).
 

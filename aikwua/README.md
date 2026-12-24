@@ -13,7 +13,11 @@ The telemetry proof system ships with two security tiers, whose opening schedule
 ## Construction
 
 ### Anti-Kleptographic PQ Enrollment (`lean/Aikwua/AntiKleptoPq.lean`, `crates/aikwua-telemetry/src/pq_meter.rs`)
-Rather than unilateral randomized ECDSA (`ES256`, which exposes a 256-bit/batch nonce subliminal channel), each meter enrolls a static FIPS 204 ML-DSA-65 public-key leaf `(tr, Com(A), t_1)` paired with its enclave secret `sk` (`enrolled_pk_leaf`), eliminating `165 / 175` Keccak-f permutations (`17.5×` dynamic reduction, `staticPk_keccak_reduction`). Each epoch's attestation is deterministically co-committed with a fresh host boundary-diode challenge (`host_nonce_commit`), giving unique attestation tags (`subliminal_channel_capacity_zero`).
+A meter that signs with randomized ECDSA (`ES256`) can hide 256 bits a batch in its nonces. Here a meter has a 192-bit secret `sk` and is enrolled by a hash of it (`enrolled_pk_leaf`), and each epoch's attestation is a keyed hash of the batch, the epoch and a host boundary-diode challenge (`host_nonce_commit`). For fixed inputs there is one tag (`subliminal_channel_capacity_zero`).
+
+**No signature is made or checked.** The leaf also has twelve words for a static FIPS 204 ML-DSA-65 key, `(tr, Com(A), t_1)`, beside the secret, for a verifier of such signatures that is not built. `enroll_from_seed`, which the tests and the benchmark use, fills the key's bytes from a seed, so nobody has a signing half of it. What enrolling those words would save that verifier is counted: 165 of the 175 Keccak-f permutations of a signature's check depend on the key alone (`staticPk_keccak_reduction`).
+
+**The meter still has a channel.** It chooses the salt of each `next_state_commit`, which is public. A meter that means to leak can choose the salt so that the commitment says something, and nothing here limits that. Closing it takes a salt that the host has a part in.
 
 ### Hiding Cumulative ZK State Chain (`lean/Aikwua/StateChain*.lean`, `crates/aikwua-telemetry/src/state_chain.rs`)
 A Lean-emitted word circuit (`crates/aikwua-telemetry/artifacts/state_chain.slbc`, 189,537 B, 4,041 words) proves an epoch transition `S_{e-1} -> S_e` with `dsig-slab`'s hiding prover. `H` is `TurboSHAKE256` over a tag and 64-bit words, 32 bytes out, one block a call:
@@ -68,7 +72,7 @@ RUSTFLAGS='-C target-cpu=native' cargo run --release --manifest-path crates/aikw
 
 | Path | Role |
 | --- | --- |
-| `crates/aikwua-telemetry/` | Hiding cumulative state-chain prover/verifier (`EpochLedger`), PQ meter enrollment, emitted circuits, tests, and `prove_batch` |
+| `crates/aikwua-telemetry/` | Hiding cumulative state-chain prover/verifier (`EpochLedger`), meter enrollment, emitted circuits, tests, and `prove_batch` |
 | `lean/Aikwua/` | `Envelope`, `EnvelopeDescriptor`, `AntiKleptoPq`, `SecurityTiers`, `StateChain`, and `StateChainSlab` |
 | `lean/Emit.lean`, `lean/Axioms.lean` | Emitter (`aikwua-emit`) and axiom check |
 | `notes/`, `probe/` | Landscape synthesis (`landscape-and-mapping.md`), cited topic surveys (`survey-*.md`), and witness-encryption / garbled-RAM probes |
@@ -76,7 +80,7 @@ RUSTFLAGS='-C target-cpu=native' cargo run --release --manifest-path crates/aikw
 ## Assumptions & Scope
 
 - **The proof system is `dsig-slab`'s:** the Lean theorems here are about the circuit (`Sat stateChainCircuit ⇒ StateChainSpec`), multi-epoch induction, tag uniqueness and the opening's rows. That an accepted proof has a satisfying trace, and that it hides it, are statements about the prover and verifier in `dsig-v2`.
-- **ML-DSA-65 enrollment vs. external signature check:** `EnrolledStaticPk` binds `(tr, Com(A), t_1)` and `sk` inside the state chain with deterministic 2-of-2 attestation; verifying an external FIPS 204 ML-DSA-65 signature over the enrolled leaf in-circuit is a separate composition.
+- **What identifies a meter:** whoever knows `sk` can attest for it. The verifier learns that the prover knew the secret under `enrolled_pk_leaf`; who enrolled that leaf, and where the secret is, is outside the proof.
 - **Physical measurement boundary:** Cryptographic proofs establish that reported batches stayed inside the declared envelope; non-extraction of the meter secret `sk`, sensor calibration, and complete physical coverage remain hardware and deployment premises.
 - **Illustrative envelope constants:** The `power <= 200` / max-4-run `link > 64` rule demonstrates exact automaton-to-specification semantics; empirical workload separation is not measured here.
 

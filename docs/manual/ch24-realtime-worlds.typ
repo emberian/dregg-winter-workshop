@@ -279,10 +279,12 @@ The naive design installs a tamper-resistant meter that signs each batch of read
 
 Deterministic signing in the style of RFC 6979 looks like a fix, but determinism that only the signer can check is a promise rather than a property. An outside verifier cannot recompute $k$ without the secret key, so a subverted meter can still choose freely and nobody can tell.
 
-The meter commits to an attestation computed from exactly five inputs. They are the enrolled secret key, a fresh nonce commitment from a host-side boundary diode, the commitment to the private batch, the epoch and the meter identity. The proof checks that the tag equals their hash. With all five fixed there is no remaining choice of tag. Fresh unpredictable host randomness also prevents the meter from tabulating future tags in advance.
+The meter commits to an attestation computed from exactly five inputs. They are the enrolled secret key, a fresh nonce commitment from a host-side boundary diode, the commitment to the private batch, the epoch and the meter identity. The proof checks that the tag equals their hash. With all five fixed there is no remaining choice of tag. Fresh unpredictable host randomness also prevents the meter from tabulating future tags in advance. The tag is a keyed hash and no signature: whoever knows the meter's secret can make it.
+
+This closes the tag and leaves another way out. Each epoch the meter also publishes the commitment to its next state, under a blinding salt that it chooses itself. A meter that means to leak can try salts until the commitment spells what it wants to say. Closing that takes a salt that the host has a part in, which the construction does not have.
 
 #invariant-box(
-  "Zero subliminal capacity of the co-committed attestation",
+  "One attestation for fixed inputs",
   [For fixed key, host nonce commitment, batch commitment, epoch and meter identity, any two valid co-committed attestations are equal. A contrasting theorem exhibits a randomized signing relation that accepts two distinct signatures on the same message, the one bit of choice from which a Young–Yung channel is built.],
   src: "Aikwua/AntiKleptoPq.lean (subliminal_channel_capacity_zero, randomized_signing_admits_subliminal_choice)",
 )
@@ -349,9 +351,11 @@ The circuit checks each of the 128 samples against the envelope, keeping the cur
   caption: [The `aikwua` state chain. Each transition uses a private batch and a committed host nonce. The tag is unique for those fixed inputs and the enrolled key, meter and epoch.],
 ) <fig-aikwua-chain>
 
-=== Paying for post-quantum keys once
+=== What a verifier of post-quantum signatures would save
 
-A post-quantum signature key is large, and recomputing what depends only on the key every epoch wastes most of the circuit. An ML-DSA-65 public key (`K = 6`, `L = 5`) is 1,952 bytes. Expanding its matrix $A$ costs 150 `SHAKE128` permutations, and hashing the key into `tr` costs 15 more; only 10 permutations per signature depend on the message. `aikwua` enrolls the static leaf (`tr`, a commitment to $A$, and $t_1$) once per meter and lets every epoch refer to the leaf, cutting dynamic Keccak work from 175 permutations to 10, a factor of 17.5. The exact counts are a decided Lean identity.
+A post-quantum signature key is large, and recomputing what depends only on the key every epoch wastes most of the circuit. An ML-DSA-65 public key (`K = 6`, `L = 5`) is 1,952 bytes. Expanding its matrix $A$ costs 150 `SHAKE128` permutations, and hashing the key into `tr` costs 15 more; only 10 permutations per signature depend on the message. A leaf that already has `tr`, a commitment to $A$, and $t_1$ would leave a verifier 10 permutations of 175, a factor of 17.5. The counts are a decided Lean identity.
+
+The meter's leaf has room for these words, beside the secret that identifies it. The verifier they are for is not built: no epoch makes or checks an ML-DSA signature, and the crate's tests fill the words from a seed.
 
 #invariant-box(
   "State-chain soundness with explicit extraction",
@@ -363,4 +367,4 @@ Two tiers exist. `Everyday80` (80-bit QROM security at $2^40$ queries) produces 
 
 Where did the samples come from? The proof starts with the supplied batch. A meter fed invented low readings can still compute an accurate total for that batch. A physical installation needs a trusted path from the sensor, independent control of the host nonce and a policy for missing intervals. Tag uniqueness also leaves the choice of inputs and other outputs outside its scope.
 
-The Lean theorems here cover the circuit, multi-epoch accounting and tag uniqueness. That an accepted proof has a satisfying trace, and that it hides the trace, are statements about the slab prover and verifier. Checking an external ML-DSA-65 signature on the enrolled leaf inside the circuit is a separate composition.
+The Lean theorems here cover the circuit, multi-epoch accounting and tag uniqueness. That an accepted proof has a satisfying trace, and that it hides the trace, are statements about the slab prover and verifier.
