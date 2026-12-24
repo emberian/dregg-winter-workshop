@@ -281,7 +281,7 @@ theorem vec_focus_rho (ch : List F) (mu pb v sel n : UInt64) (hmn : mu.toNat + n
 
 /-- **The final checks.** From block `i`, whose entries start at `p0 + eB i` (block `j`'s claim and
 value at `p0 + eB j + 4 v_j` and the entry after, `claims j`, `vals j`) and whose challenges at
-`dB i`, `checkBlocks` extends the list, and if it leaves the verdict true then the verdict was true
+`dB i`, `checkBlocks` extends the list, draws nothing, and if it leaves the verdict true then the verdict was true
 and every block's claim is its value times `(decode w).weightAt r (fullB j)`. Hypotheses: `Char2 F`;
 `hw`, `hok` (Rust's checks, the module documentation); `hv`, `hn64`, `hnB` (from `recvOk`); the
 layout of the list as `recvBlocks_model` leaves it. -/
@@ -294,7 +294,8 @@ theorem checkBlocks_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok
       (∀ j, i.toNat ≤ j → j < nB.toNat →
         t.s.getD (p0 + eB env bw j + 4 * vB env bw j) zero = claims j ∧
         t.s.getD (p0 + eB env bw j + 4 * vB env bw j + 1) zero = vals j) →
-      (∃ mid, (checkBlocks (H := Model env) (muOf (Model env)) (env.w 0) bw nB i p pb t).s = t.s ++ mid) ∧
+      ((∃ mid, (checkBlocks (H := Model env) (muOf (Model env)) (env.w 0) bw nB i p pb t).s = t.s ++ mid) ∧
+        (checkBlocks (H := Model env) (muOf (Model env)) (env.w 0) bw nB i p pb t).d = t.d) ∧
       ((checkBlocks (H := Model env) (muOf (Model env)) (env.w 0) bw nB i p pb t).ok = true →
         t.ok = true ∧ ∀ j, i.toNat ≤ j → j < nB.toNat →
           claims j = mul ((decode env.w).weightAt (rOf env (muOf (Model env)).toNat)
@@ -307,7 +308,7 @@ theorem checkBlocks_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok
   | 0, i, p, pb, t, hm, hi, _, _, _, _, _ => by
     have h : ¬ i < nB := fun h => by have := UInt64.lt_iff_toNat_lt.1 h; omega
     rw [checkBlocks, dite_eq_right_of_eq_false (eq_false h)]
-    exact ⟨⟨[], by simp⟩, fun hok' => ⟨hok', fun j hj1 hj2 => by omega⟩, fun _ hok' _ => hok'⟩
+    exact ⟨⟨⟨[], by simp⟩, rfl⟩, fun hok' => ⟨hok', fun j hj1 hj2 => by omega⟩, fun _ hok' _ => hok'⟩
   | m + 1, i, p, pb, t, hm, hi, hp, hpb, hlen, hcov, hent => by
     have h : i < nB := UInt64.lt_iff_toNat_lt.2 (by omega)
     have hi1 : (i + 1).toNat = i.toNat + 1 := toNat_succ' h
@@ -395,8 +396,8 @@ theorem checkBlocks_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok
           simp only
           rw [getD_append_left' _ _ _ (by omega), getD_append_left' _ _ _ (by omega)]
           exact this)
-      obtain ⟨⟨mid, hmid⟩, hcheck, hcomp⟩ := ih
-      refine ⟨⟨tl ++ mid, by rw [hmid]; simp⟩, fun hok' => ?_, fun hfit hok' hcl' => ?_⟩
+      obtain ⟨⟨⟨mid, hmid⟩, hd⟩, hcheck, hcomp⟩ := ih
+      refine ⟨⟨⟨tl ++ mid, by rw [hmid]; simp⟩, hd⟩, fun hok' => ?_, fun hfit hok' hcl' => ?_⟩
       · obtain ⟨hok2, hrest⟩ := hcheck hok'
         simp only [Bool.and_eq_true, isZeroB_iff] at hok2
         refine ⟨hok2.1, fun j hj1 hj2 => ?_⟩
@@ -411,7 +412,7 @@ theorem checkBlocks_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok
         rw [hcl' i.toNat (Nat.le_refl _) (by omega), LawfulCommRing.mul_comm]
         exact add_self_char2 h2 _
     · rw [WiringCSound.ite_f _ _ hg, assertZero_def]
-      refine ⟨⟨[], by simp⟩, fun hok' => ?_, fun hfit _ _ => ?_⟩
+      refine ⟨⟨⟨[], by simp⟩, rfl⟩, fun hok' => ?_, fun hfit _ _ => ?_⟩
       · simp only [one_def, isZeroB_one, Bool.and_false, Bool.false_eq_true] at hok'
       · exfalso
         apply hg
@@ -532,11 +533,12 @@ returns; and if it accepts, then at `r`, the first `μ` challenges, the shares p
 `target(r) + Σ_B s_B = 0`, and every block's compressed rounds from its share along its challenges
 end at `weightAt r (ρ_B ‖ bits(sel_B)) · value_B`. Hypotheses: `Char2 F`; `hw`, `hok` (Rust's
 `check_evaluable` and `validate_bounds`); `hrecv` (`receive`'s own first check); `hch` (the
-challenge list holds the `μ + Σ_B v_B` challenges the run draws). -/
-theorem receive_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (decode env.w).ok)
+challenge list holds the `μ + Σ_B v_B` challenges the run draws). The last conjunct: it draws exactly
+those. -/
+theorem receive_model_out (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (decode env.w).ok)
     (bw nB : UInt64) (hrecv : recvOk (H := Model env) bw nB = true)
     (hch : dB env bw (decode env.w).mu nB.toNat ≤ env.ch.length) :
-    (∃ mid, (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).s
+    ((∃ mid, (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).s
         = mid ++ (List.range nB.toNat).map (valB env bw (decode env.w).mu)) ∧
     ((receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).ok = true →
       add ((decode env.w).target (rOf env (decode env.w).mu)) (sumTo (share env (decode env.w).mu) nB.toNat)
@@ -552,7 +554,8 @@ theorem receive_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (
         scRunC (Qb env bw (decode env.w).mu j) 2 [] (share env (decode env.w).mu j) (rhoB env bw (decode env.w).mu j)
           = mul ((decode env.w).weightAt (rOf env (decode env.w).mu)
               (fullB env bw (decode env.w).bitVars (decode env.w).mu j)) (valB env bw (decode env.w).mu j)) →
-      (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).ok = true) := by
+      (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).ok = true)) ∧
+    (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).d = dB env bw (decode env.w).mu nB.toNat := by
   obtain ⟨hmuE, hmu64⟩ := muOf_mu env hw hok
   have hmuN : (muOf (Model env)).toNat = (decode env.w).mu := by rw [hmuE]; exact u_ofNat (by omega)
   have hbits : (decode env.w).bitVars = (env.w 0).toNat := rfl
@@ -639,7 +642,7 @@ theorem receive_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (
   -- the final checks
   have hmuP : (muOf (Model env)).toNat = dB env bw (muOf (Model env)).toNat (UInt64.toNat 0) := by
     simp [dB, psum]
-  obtain ⟨⟨mid6, hmid6⟩, hchk⟩ := checkBlocks_model h2 env hw hok bw nB hv' hn64' hnB' S3.length
+  obtain ⟨⟨⟨mid6, hmid6⟩, hd6⟩, hchk⟩ := checkBlocks_model h2 env hw hok bw nB hv' hn64' hnB' S3.length
     (by rw [hL3]; omega)
     (fun j => scRunC (Qb env bw μ j) 2 [] (share env μ j) (rhoB env bw μ j)) (valB env bw μ) nB.toNat 0
     (Ops.len (H := Model env) (⟨S3, μ, true && isZeroB X⟩ : St F)) (muOf (Model env)) R5 (by simp) (by simp)
@@ -649,7 +652,7 @@ theorem receive_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (
       simp only [Nat.sub_zero] at this
       exact this)
   generalize hR6 : checkBlocks (H := Model env) (muOf (Model env)) (env.w 0) bw nB 0
-    (Ops.len (H := Model env) (⟨S3, μ, true && isZeroB X⟩ : St F)) (muOf (Model env)) R5 = R6 at hmid6 hchk
+    (Ops.len (H := Model env) (⟨S3, μ, true && isZeroB X⟩ : St F)) (muOf (Model env)) R5 = R6 at hmid6 hd6 hchk
   -- the values
   rw [pushValues_model env bw nB S3.length (by rw [hL3]; omega) (valB env bw μ) nB.toNat 0 _ R6 (by simp) (by simp)
     (by rw [hp4]; rfl) (by rw [hmid6, List.length_append, r4]; omega)
@@ -661,7 +664,7 @@ theorem receive_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (
       have := (r5 j (Nat.zero_le _) hj).2
       simp only [Nat.sub_zero] at this
       exact this)]
-  refine ⟨⟨R6.s, by simp⟩, fun hok7 => ?_, fun hfit htgt hcl' => ?_⟩
+  refine ⟨⟨⟨R6.s, by simp⟩, fun hok7 => ?_, fun hfit htgt hcl' => ?_⟩, by rw [hd6, r2]⟩
   · obtain ⟨hok5, hcl⟩ := hchk.1 hok7
     rw [r1] at hok5
     simp only [Bool.true_and, isZeroB_iff] at hok5
@@ -671,6 +674,29 @@ theorem receive_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (
     exact this
   · refine hchk.2 (by simp at hfit; omega) (by rw [r1]; simp only [Bool.true_and, isZeroB_iff]; exact hX ▸ htgt)
       (fun j _ hj => by rw [hμ]; exact hcl' j hj)
+
+/-- `receive_model_out` without the count of draws. -/
+theorem receive_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (decode env.w).ok)
+    (bw nB : UInt64) (hrecv : recvOk (H := Model env) bw nB = true)
+    (hch : dB env bw (decode env.w).mu nB.toNat ≤ env.ch.length) :
+    (∃ mid, (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).s
+        = mid ++ (List.range nB.toNat).map (valB env bw (decode env.w).mu)) ∧
+    ((receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).ok = true →
+      add ((decode env.w).target (rOf env (decode env.w).mu)) (sumTo (share env (decode env.w).mu) nB.toNat)
+          = zero ∧
+      ∀ j, j < nB.toNat →
+        scRunC (Qb env bw (decode env.w).mu j) 2 [] (share env (decode env.w).mu j) (rhoB env bw (decode env.w).mu j)
+          = mul ((decode env.w).weightAt (rOf env (decode env.w).mu)
+              (fullB env bw (decode env.w).bitVars (decode env.w).mu j)) (valB env bw (decode env.w).mu j)) ∧
+    ((receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).s.length < 2 ^ 58 →
+      add ((decode env.w).target (rOf env (decode env.w).mu)) (sumTo (share env (decode env.w).mu) nB.toNat)
+          = zero →
+      (∀ j, j < nB.toNat →
+        scRunC (Qb env bw (decode env.w).mu j) 2 [] (share env (decode env.w).mu j) (rhoB env bw (decode env.w).mu j)
+          = mul ((decode env.w).weightAt (rOf env (decode env.w).mu)
+              (fullB env bw (decode env.w).bitVars (decode env.w).mu j)) (valB env bw (decode env.w).mu j)) →
+      (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).ok = true) :=
+  (receive_model_out h2 env hw hok bw nB hrecv hch).1
 
 /-- **The verdict, as an equivalence**: when the run's scratch list ends below `2^58` entries, the
 compiled receiver accepts exactly when the target check and every block's final check hold.
@@ -691,6 +717,6 @@ theorem receive_iff (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (de
 
 end run
 
-#assert_std_axioms recvBlocks_model checkBlocks_model pushValues_model receive_model receive_iff
+#assert_std_axioms recvBlocks_model checkBlocks_model pushValues_model receive_model_out receive_model receive_iff
 
 end Dsig.Verifier.WiringCRun
