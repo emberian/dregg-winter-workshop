@@ -246,6 +246,9 @@ def places(kind, short_waits=False):
     return {"short": 4, "medium": 3 if short_waits else 4, "long": 3}[kind]
 
 
+# All that may run at once, those that outgrew their size among them, before one more of this size begins. Nothing bounded that until 2026-12-24:
+# 26 ran on fourteen cores, a third of the time some of them stood still for memory, and nine of forty were stopped at their time limit, their work lost.
+MOST = {"short": 16, "medium": 13, "long": 12, "critical": 18}
 KEEP_S = 900                                                  # a question whose caller went away keeps its place this long
 WEIGHTS = {}                                                  # as the follower last set them
 WEIGHT = {"short": 600, "medium": 100, "long": 20}            # the follower's builds, which all share, have 300
@@ -611,7 +614,6 @@ def wait_turn(v, req, lock):
                 line = sorted((r for _, r in every.values() if size(r) == kind and not r.get("began") and not r["leader"] and not r.get("replaced") and "born" in r
                                and not (r["left"] and not any(q["leader"] == r["id"] for _, q in every.values())) and r.get("held") != "soon"), key=urgency)
                 busy = [r for _, r in every.values() if r.get("began") and size(r | {"began": None}) == kind and size(r) == kind]
-                late = sum(1 for _, r in every.values() if r.get("began") and size(r) == "long")
                 here = places(kind, any(size(r) == "short" and not r.get("began") and not r["leader"] and not r["left"] for _, r in every.values()))
                 line = [r for r in line if r["critical"] == req["critical"]]     # those have two places of each size beside the others
                 pos = next((i for i, r in enumerate(line) if r["id"] == req["id"]), len(line))
@@ -622,7 +624,7 @@ def wait_turn(v, req, lock):
                 # As earlyoom counts it: under 12 GB, with swap full, it ends compilers. What ZFS holds is not free to it.
                 # And a view may write 7 GB: on 2026-12-24 those of twenty checks took 47, and / fell from 60 GB free to 41 in half an hour.
                 room = free_gb("/") >= FLOOR_GB + 7 and avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if SECOND else {"short": 15, "medium": 19, "long": 24})[kind] + (0 if req["critical"] else claimed()) or bool(os.environ.get("CHECK_TRIAL"))
-                full = kind == "medium" and sum(1 for _, r in every.values() if r.get("began") and size(r) != "long") >= 14 or kind == "long" and late >= 16 and not req["critical"]
+                full = sum(1 for _, r in every.values() if r.get("began")) >= (MOST["critical"] if req["critical"] else MOST[kind])
                 why = "soon" if o == "soon" else "line" if pos or sum(1 for r in busy if r["critical"] == req["critical"]) >= (2 if req["critical"] else here) or full else "" if room else "memory"
                 if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 8:
                     why = "line"
