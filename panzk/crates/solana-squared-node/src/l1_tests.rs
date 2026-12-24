@@ -768,20 +768,12 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let s = l.observe_vault().unwrap();
     assert_eq!((s.seq, s.inbox, s.pending_deposits.len()), (1, 5, 0));
 
-<<<<<<< HEAD
-    // What went back is its sender's, and the address is home.
-    // It is less than Solana opens an address with, and nobody adds to it: her address has something already.
-    let ann = Keypair::new_from_array([0x71; 32]).pubkey().to_bytes();
-    l.airdrop(&ann, l.rpc.rent_exempt_minimum(0).unwrap()).unwrap();
-    let had = l.balance(&ann).unwrap();
-=======
     // What went back is its sender's, once something is at the sender's address, and the address is home.
     l.airdrop(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes(), l.rpc.rent_exempt_minimum(0).unwrap()).unwrap();
     let had = l.balance(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes()).unwrap();
->>>>>>> base
     assert_eq!(a.exits.len(), 2);
     l.execute_action(&L1Action::ClaimExit { header: a.header, exits: a.exits.clone(), index: 0 }).unwrap();
-    assert!(l.balance(&ann).unwrap() >= had + 50_000);
+    assert!(l.balance(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes()).unwrap() >= had + 50_000);
     l.execute_action(&L1Action::LandAccount { header: a.header, exits: a.exits.clone(), index: 1, owner: [0; 32], data: vec![] }).unwrap();
     // The next batch settles, and so does one with a message again.
     l.warp_slots(n.manifest.slot_len).unwrap();
