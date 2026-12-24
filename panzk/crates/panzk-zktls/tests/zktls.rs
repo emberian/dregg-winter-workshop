@@ -39,7 +39,7 @@ fn word_spine_chacha20_poly1305_tls13_176b_roundtrip_and_falsifiers() {
     let (word_count, word_entries, n_poly, bit_vars) = word_chacha_poly_stats(&aad, &ct).unwrap();
     assert_eq!(n_poly, 13);
     assert!(word_count <= 1024, "176B word-spine fits in <= 1024 words (got {word_count})");
-    assert_eq!(bit_vars, 18, "176B word-spine fits in a 2^18-bit table (got 2^{bit_vars})");
+    assert_eq!(bit_vars, 17, "176B word-spine fits in a 2^17-bit table (got 2^{bit_vars})");
     eprintln!(
         "[word-spine 176B] word_count={word_count}, word_entries={word_entries}, poly_steps={n_poly}, table=2^{bit_vars}"
     );

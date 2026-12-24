@@ -8,7 +8,8 @@ Reads the tree of <rev> alone, so other people's edits in the checkout do not ma
   * an output of a job that is tracked: a copy that goes stale when its emitter changes;
   * an output .gitignore does not name;
   * a job that comes after, or reads an output of, a job that is not there or that it does not name in `after`;
-  * a Lean job whose emitter no lakefile of its project declares.
+  * a Lean job whose emitter no lakefile of its project declares;
+  * a tracked file of a kind that only jobs write (.slbc, .wprog, ...), which no job writes and no file names: a leftover.
 An include in a macro_rules! is followed when its one parameter is the literal its uses give.
 """
 import fnmatch, os, re, subprocess, sys
@@ -67,6 +68,15 @@ for n, j in jobs.items():
         lake = "".join(show(f"{j['dir']}/{f}") for f in ("lakefile.toml", "lakefile.lean") if f"{j['dir']}/{f}" in tracked)
         if not re.search(r'(name = "|lean_exe [«"]?)' + re.escape(j["target"]) + r'\b', lake):
             bad.append(f"{n}: {j['dir']} declares no executable {j['target']}")
+
+# Kinds of files that come from an emitter alone: every extension of an output but those that people and tools write too.
+shared = {"", ".bin", ".bls", ".cbor", ".gz", ".hex", ".in", ".js", ".json", ".key", ".map", ".ndjson", ".rs", ".so", ".tsv", ".txt", ".wasm"}
+kinds = {os.path.splitext(o)[1] for o in maker} - shared
+left = {t: os.path.basename(t) for t in tracked if os.path.splitext(t)[1] in kinds and not made(t)}
+if left:
+    said = subprocess.run(["git", "grep", "-h", "-o", "-I", "-F", "-f", "-", rev, "--", ":!*SHA256SUMS"], input="\n".join(sorted(set(left.values()))) + "\n",
+                          capture_output=True, text=True, errors="replace").stdout.split("\n")
+    bad += [f"{t}: tracked, written by no job, and no file names it" for t, b in left.items() if b not in said]
 
 crate = {}
 def crate_of(p):
