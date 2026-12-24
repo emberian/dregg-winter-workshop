@@ -164,7 +164,9 @@ fn a_committee_vault_over_http() {
     let payer = l.payer().unwrap().pubkey().to_bytes();
     let had = l.balance(&payer).unwrap();
     refused(l.execute_action(&claim(0)), "InsufficientFundsForRent");
-    assert_eq!((l.balance(&exits[0].recipient).unwrap(), l.balance(&payer).unwrap()), (0, had));
+    // This server tries nothing out before it sends it, so the refusal costs the fee.
+    assert_eq!((l.balance(&exits[0].recipient).unwrap(), had - l.balance(&payer).unwrap()), (0, 5_000));
+    let had = l.balance(&payer).unwrap();
     l.execute_action(&claim(2)).unwrap();
     assert!(l.balance(&payer).unwrap() > had + 900_000, "who settled it has the million, less the fee");
     let least = l.rpc.rent_exempt_minimum(0).unwrap();
@@ -766,7 +768,8 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let s = l.observe_vault().unwrap();
     assert_eq!((s.seq, s.inbox, s.pending_deposits.len()), (1, 5, 0));
 
-    // What went back is its sender's, and the address is home.
+    // What went back is its sender's, once something is at the sender's address, and the address is home.
+    l.airdrop(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes(), l.rpc.rent_exempt_minimum(0).unwrap()).unwrap();
     let had = l.balance(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes()).unwrap();
     assert_eq!(a.exits.len(), 2);
     l.execute_action(&L1Action::ClaimExit { header: a.header, exits: a.exits.clone(), index: 0 }).unwrap();
