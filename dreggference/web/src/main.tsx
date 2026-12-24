@@ -13,7 +13,7 @@ import { Build } from "./views/build";
 import { Cash } from "./views/cash";
 import { Credentials } from "./views/credentials";
 import { Crossing } from "./views/crossing";
-import { Elsewhere } from "./views/elsewhere";
+import { Elsewhere, Playground } from "./views/elsewhere";
 import { Gate } from "./views/gate";
 import { Layers } from "./views/layers";
 import { Ledger } from "./views/ledger";
@@ -29,19 +29,22 @@ import { Wallet } from "./views/wallet";
 /** The text of the documentation is fetched by who reads it. */
 const Docs = lazy(() => import("./views/docs"));
 
-const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", gate: "Withdrawals that a model approves", optimize: "Contracts", credentials: "Credentials", node: "Node", take: "A payment for you", ask: "A request for SOL" };
+const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", playground: "Playground", gate: "Withdrawals that a model approves", optimize: "Contracts", credentials: "Credentials", node: "Node", take: "A payment for you", ask: "A request for SOL" };
 /** What a page needs its network to have. */
 const NEEDS: Partial<Record<string, keyof Runs>> = { cash: "notes", crossing: "notes", markets: "markets", agents: "agents", layers: "layers", optimize: "contracts", studio: "studio", names: "names" };
-/** The pages of a network, and those that another network of this site has. The money comes first: in accounts under one-time keys, or in private notes. */
+/** The pages of a network, and one that leads to what another network of this site has beside them. The money comes first: in accounts under one-time keys, or in private notes. */
 const views = (chain: Chain): readonly string[] => {
-  const has = chain.runs(), s = chain.state(), all = [...(chain.network()?.oneTime === false ? [] : ["wallet"]), "cash", "crossing", "markets", "agents", "layers", "optimize", "studio", "names", "ledger", "build", "about", "docs"];
+  const has = chain.runs(), s = chain.state(), all = [...(chain.network()?.oneTime === false ? [] : ["wallet"]), "cash", "crossing", "markets", "agents", "layers", "optimize", "studio", "names", "playground", "ledger", "build", "about", "docs"];
   return all.filter(v => {
+    if (v === "playground") return beside(chain).length > 0;
     const need = NEEDS[v];
     // Contracts are in the menu where there is one to work with. The page is there under its address either way.
     if (v === "optimize" && has.contracts && !s?.contracts?.length && !s?.cells?.length) return false;
-    return !need || has[need] || chain.other(need) !== undefined;
+    return !need || has[need];
   });
 };
+/** The pages that another network of this site has and this one does not. */
+const beside = (chain: Chain) => ["cash", "markets", "agents", "layers", "optimize", "studio", "names"].filter(v => !chain.runs()[NEEDS[v]!] && chain.other(NEEDS[v]!));
 const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/"); return { view, at: rest.join("/") }; };
 
 function App() {
@@ -59,6 +62,12 @@ function App() {
   createEffect(on(() => chain.network()?.vault, v => { if (v) void session.resume(); }));
   // A page of the documentation has a title of its own.
   createEffect(() => { if (view() !== "docs") document.title = NAMES[view()] + " - Solana²"; });
+  // On a phone the row of pages is longer than the screen: it shows the one that is open.
+  let row: HTMLElement | undefined;
+  createEffect(on(() => [view(), views(chain).length], () => queueMicrotask(() => {
+    const a = row?.querySelector<HTMLElement>("[aria-current]");
+    if (row && a) row.scrollLeft = a.offsetLeft - row.offsetLeft - (row.clientWidth - a.offsetWidth) / 2;
+  })));
   const open = doing(() => session.start("new"));
   // Not every network has an issuer of credentials.
   const [issues] = createResource(() => chain.runs().names && chain.network()?.vault, () => chain.node().credentials().then(() => true, () => false));
@@ -67,13 +76,13 @@ function App() {
     <a class="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById("main")!.focus(); }}>Skip to content</a>
     <header class="top" classList={{ long: views(chain).length > 7 }}>
       <a class="brand" href="#/"><img src="/solana2.svg" width="26" height="26" alt="" />Solana²</a>
-      <nav aria-label="Main"><For each={issues() ? [...views(chain).slice(0, -2), "credentials", ...views(chain).slice(-2)] : views(chain)}>{id => <a href={"#/" + id} aria-current={view() === id ? "page" : undefined}>{NAMES[id]}</a>}</For></nav>
+      <nav aria-label="Main" ref={row}><For each={issues() ? [...views(chain).slice(0, -2), "credentials", ...views(chain).slice(-2)] : views(chain)}>{id => <a href={"#/" + id} aria-current={view() === id ? "page" : undefined}>{NAMES[id]}</a>}</For></nav>
       <Show when={chain.networks().length > 1}><label class="which"><span class="unseen">Network</span><select onChange={e => chain.go(e.currentTarget.value, "#/")}>
         <Show when={!chain.networks().some(n => n.url === chain.url())}><option selected>{chain.network()?.name ?? "Another node"}</option></Show>
         <For each={chain.networks()}>{n => <option value={n.url} selected={n.url === chain.url()}>{n.name}</option>}</For></select></label></Show>
       <a class="where-now" href="#/node" data-link={chain.link().is}>{chain.link().is === "connecting" ? "Connecting…" : chain.link().is === "down" ? "No connection" : <><Show when={chain.networks().length < 2}><span>{chain.network()?.name}</span></Show> <small>{light()}</small></>}</a>
       <Show when={chain.network()?.oneTime === false}><Show when={session.me()} fallback={<button type="button" class="primary" disabled={open.state().is === "busy"} onClick={() => void open.start()}>Open wallet</button>}>
-        {me => <button type="button" title={me().address} onClick={() => void session.disconnect()}>Sign out {short(me().address, 4, 4)}</button>}</Show></Show>
+        {me => <button type="button" title={me().address} onClick={() => void session.disconnect()}>Sign out <span class="wide-only">{short(me().address, 4, 4)}</span></button>}</Show></Show>
     </header>
     <main id="main" tabindex="-1">
       <Outcome of={open} />
@@ -84,6 +93,7 @@ function App() {
         <Match when={view() === "gate"}><Gate /></Match>
         <Match when={view() === "node"}><NodePage chain={chain} /></Match>
         <Match when={view() === "docs"}><Docs at={route().at} /></Match>
+        <Match when={view() === "playground" && chain.networks().length}><Playground chain={chain} pages={beside(chain).map(v => [v, NAMES[v]!, NEEDS[v]!] as const)} /></Match>
         <Match when={chain.network() && lacks()}>{need => <Elsewhere chain={chain} name={NAMES[view()]!} need={need()} />}</Match>
         <Match when={!chain.state()}><Offline chain={chain} /></Match>
         <Match when={view() === "take" && route().at}>{seed => <Take chain={chain} session={session} seed={seed()} />}</Match>

@@ -197,7 +197,7 @@ function Circuits(p: { chain: Chain; session: Session; at: string }) {
   const byCommittee = () => chain.status()?.settled_by !== "proof";
   return <>
     <h2 class="part">A contract that pays for a cheaper circuit</h2>
-    <p class="lead">This one is smaller, so you can read all of it. Every node evaluates its circuit for each payment. Whoever has a cheaper circuit that makes the same payments can put it in force, and is paid out of the bounty in the same transaction.</p>
+    <p class="lead">You can read all of it below. Every node evaluates its circuit for each payment. Whoever has a cheaper circuit that makes the same payments can put it in force, and is paid out of the bounty in the same transaction.</p>
     <Show when={here()} fallback={<p class="empty">This network has no such contract at the moment.</p>}>{c => <>
       <div class="columns">
         <Panel title="The contract" side={<Copy text={base58(c().address)} what="the contract's address" />}>

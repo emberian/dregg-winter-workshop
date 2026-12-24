@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // For somebody who writes Solana programs or wants to run a part of a network: what Solana can read of this one, how to pay into it, and the commands.
 import { For, Show, createResource, createSignal } from "solid-js";
-import { type Chain, HOME } from "../chain";
+import type { Chain } from "../chain";
 import { base58, count, sol } from "../format";
 import { type Said, ask } from "../reading";
 import type { Session } from "../session";
@@ -53,14 +53,14 @@ export function Build(p: { chain: Chain; session: Session }) {
   const read = doing(async () => { setFound(undefined); const a = address().trim() || example(); if (!a) throw new Error("Enter an account's address."); setAddress(a); setFound(await ask(chain, a)); });
   return <>
     <h1>Build with Solana²</h1>
-    <p class="lead">Your Solana program can read any balance here, checked against the state root in the vault, and can pay SOL into any account here. Solana programs do not run on this network yet. <a href="#/docs">The documentation</a> has all of it, for programs and for operators.</p>
+    <p class="lead">Your Solana program can read any balance here, checked against the state root in the vault, and can pay SOL into any account here. {n().programs.length ? "This network runs some Solana programs too, and their accounts move in and out." : "Solana programs do not run on this network yet."} <a href="#/docs">The documentation</a> has all of it, for programs and for operators.</p>
     <Panel title="Read a balance from Solana" note="The vault program takes an account's Merkle path, checks it against the settled state root, and returns the balance. Try it now. You need no wallet, because this only simulates the transaction.">
       <form class="form" onSubmit={e => { e.preventDefault(); void read.start(); }}>
         <Field name="Account" value={address()} set={v => { setAddress(v); setFound(undefined); }} placeholder={example() || "An account's address"} />
         <div class="actions"><Go of={read} name="Ask Solana" busy="Asking Solana…" disabled={!address().trim() && !example()} /><Show when={session.me()}><button type="button" onClick={() => void session.accountKey().then(k => { setAddress(base58(k)); setFound(undefined); })}>Use my account</button></Show></div></form>
       <Show when={found()}>{f => <div class="answer"><Facts of={[["Balance", sol(f().lamports)], ["Updates signed", count(f().nonce)], ["As of batch", count(f().batches - 1n)], ["Cost", `${count(f().units)} compute units, ${count(f().path)} bytes of instruction data`]]} /></div>}</Show>
       <h3>From your program</h3>
-      <Code text={calls(base58(n().vault), base58(n().bridge), HOME)} what="the call" />
+      <Code text={calls(base58(n().vault), base58(n().bridge), chain.url())} what="the call" />
       <p class="fine"><a href="#/docs/solana-programs">Every field of the answer, calls into Solana² and out of it, and accounts that cross</a></p>
     </Panel>
     <Panel title="Pay into an account from Solana" note="A deposit is one instruction of about 11,000 compute units. The next batch credits it, usually within 10 seconds. Solana also holds about 0.0009 SOL of rent for the deposit's record, and returns it to the payer after the batch has settled.">
@@ -69,7 +69,7 @@ export function Build(p: { chain: Chain; session: Session }) {
     </Panel>
     <Panel title="Read the network over HTTP" note="The node answers JSON with the evidence, so that you can check it instead of trusting it. This site's own Explorer does.">
       <table class="plain-table"><thead><tr><th scope="col">Request</th><th scope="col">Answer</th></tr></thead><tbody>
-        <For each={[["/network", "What a client pins: the vault, the program, the committee"], ["/state", "The last batch's header, its signatures and a sample of its data"], ["/light/batch/0", "One batch with all of its data"], ["/status", "What is certified, what Solana has settled, what the vault holds, who makes batches, what became of sealed orders"]] as const}>{([at, what]) => <tr><td><a href={HOME + at} target="_blank" rel="noopener" class="mono">{at}</a></td><td>{what}</td></tr>}</For>
+        <For each={[["/network", "What a client pins: the vault, the program, the committee"], ["/state", "The last batch's header, its signatures and a sample of its data"], ["/light/batch/0", "One batch with all of its data"], ["/status", "What is certified, what Solana has settled, what the vault holds, who makes batches, what became of sealed orders"]] as const}>{([at, what]) => <tr><td><a href={chain.url() + at} target="_blank" rel="noopener" class="mono">{at}</a></td><td>{what}</td></tr>}</For>
         <tr><td class="mono">/light/account/&lt;hex&gt;</td><td>An account, with its path under the last batch</td></tr></tbody></table>
       <p class="fine"><a href="#/docs/http-api">Every request and action</a></p>
     </Panel>

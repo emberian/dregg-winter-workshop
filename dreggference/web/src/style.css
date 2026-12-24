@@ -275,6 +275,8 @@ tr[data-here] td { font-weight: 600; }
   .window input { width: 4.4em; padding: 6px; } .window :is(th, td) { padding-right: 6px; } .window td button { padding: 3px 7px; font-size: 13px; }
   .plain-table, .plain-table :is(tbody, tr, td) { display: block; } .plain-table thead { display: none; } .plain-table td { padding: 8px 0 0; } .plain-table td + td { padding: 0 0 8px; border: 0; }
 }
+/* On a phone the button to the wallet has the place of the batch's number. That the network is gone is still said. */
+@media (max-width: 760px) { .top:has(> button) .where-now[data-link=up] { display: none; } .top { column-gap: 8px; } .top .which select { max-width: 122px; } }
 /* Six pages do not fit a phone: the row scrolls, and the page does not. */
 @media (max-width: 760px) { .top nav { max-width: 100%; overflow-x: auto; scrollbar-width: none; } .top nav a { flex: none; } }
 /* A table whose rows are read one by one on a phone: each has its cells below each other, with their column's name where it helps. */
