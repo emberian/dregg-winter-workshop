@@ -8,9 +8,13 @@
 //! environment entry that declares the translated statement. The environment it goes into has the entries of
 //! [`base_env`]; certificates of the CIC book over it are ordinary closed ones.
 //!
-//! `PanZk.ZkHol.HolToLeanBridge.hol4Run_admits` is the statement about the run: the declared proposition has a proof
+//! `PanZk.ZkHol.HolToLeanBridge.hol4Run_admits` is the statement about an accepted run: `trSeq` of its sequent has a proof
 //! term in the environment before the declaration. The twenty axioms are theorems there, over equality
-//! and a choice function (`HolBaseSound`), so admitting one more HOL4 theorem assumes nothing more.
+//! and a choice function (`HolBaseSound`), so the HOL theory adds no assumption. Three things are assumed of this receiver:
+//! that a certificate it accepts is of such a run (the proof system); that [`translate`], which is not the Lean function,
+//! computes `trSeq` (the test compares the two on `PanZk.ZkHol.HolToLeanCases`, and no theorem says it of every sequent); and
+//! that each constant that [`LeanNames`] gives is declared in the environment at the translated type (`Carriers.Ok`), which is
+//! for whoever writes the names to see to.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -127,6 +131,12 @@ fn base_term(b: &mut Builder, ws: &mut std::slice::Iter<'_, &'static str>) -> u3
             let name = b.name(&comps.iter().map(String::as_str).collect::<Vec<_>>());
             let ty = base_type(b, ws);
             b.konst(name, ty)
+        }
+        "f" => {
+            let comps = name_of(word(ws));
+            let name = b.name(&comps.iter().map(String::as_str).collect::<Vec<_>>());
+            let ty = base_type(b, ws);
+            b.fvar(name, ty)
         }
         "@" => {
             let (f, x) = (base_term(b, ws), base_term(b, ws));
@@ -500,25 +510,6 @@ mod tests {
 
     const PROFILE: BinZkProfile = BinZkProfile::Standard128;
     const TARGET: BinTarget = BinTarget::Qrom128;
-    const LEAN: &str = include_str!("../../../../lean/PanZk/ZkHol/HolToLeanPins.lean");
-
-    fn sexp(t: &Translated, e: u32) -> String {
-        match t.exprs[e as usize] {
-            ZoleanExprKind::Bvar(i) => format!("b{i}"),
-            ZoleanExprKind::Const { const_id, .. } => format!("c{const_id}"),
-            ZoleanExprKind::Sort(ZERO) => "Prop".into(),
-            ZoleanExprKind::App(f, a) => format!("({} {})", sexp(t, f), sexp(t, a)),
-            ZoleanExprKind::Lam(a, b) => format!("(fun {} {})", sexp(t, a), sexp(t, b)),
-            ZoleanExprKind::ForallE(a, b) => format!("(pi {} {})", sexp(t, a), sexp(t, b)),
-            k => panic!("unexpected {k:?}"),
-        }
-    }
-
-    /// The literal that `HolToLeanPins.lean` checks against `trSeq`.
-    fn pin(name: &str) -> &'static str {
-        let rest = LEAN.split_once(&format!("def {name} : String := \"")).expect("the pin").1;
-        rest.split_once('"').unwrap().0
-    }
 
     /// `⊢ (λp. (λy. y) p) = (λp. p)` over `bool`.
     fn beta_abs(b: &mut Builder) -> u32 {
@@ -532,31 +523,58 @@ mod tests {
         b.abs_thm(step, p)
     }
 
+    /// [`translate`] is `trSeq` on every case that `HolToLeanCases.lean` writes: each clause of the translation, at a dozen types,
+    /// the base's constants at other types than their own, and hypotheses in their order.
     #[test]
     fn hol_to_lean_agrees_with_the_lean_translation() {
-        let mut b = Builder::new();
-        let step = beta_abs(&mut b);
-        let dag = b.finish();
-        let s = &dag.steps[step as usize];
-        let t = translate(&dag.w, s.hyps, s.concl, &LeanNames::default()).unwrap();
-        assert_eq!(sexp(&t, t.root), pin("betaAbsSexp"));
-
-        // `q ⊢ (c : A → num) = c`
-        let mut b = Builder::new();
-        let (bo, a) = (b.bool_ty(), b.ty_var("A"));
-        let (num, q, c) = (b.name(&["num"]), b.name(&["q"]), b.name(&["c"]));
-        let num_ty = b.ty_op0(num);
-        let fun = b.arrow(a, num_ty);
-        let (q, c) = (b.konst(q, bo), b.konst(c, fun));
-        let (hyps, concl) = (b.hlist(&[q]), b.eq(c, c));
-        let mut names = LeanNames::default();
-        names.ty_vars.insert("A".into(), 10);
-        names.ty_ops.insert((vec!["num".into()], 0), 11);
-        names.consts.insert((vec!["q".into()], bo), 12);
-        assert!(translate(&b.peek(), hyps, concl, &names).is_err(), "c has no constant yet");
-        names.consts.insert((vec!["c".into()], fun), 13);
-        let t = translate(&b.peek(), hyps, concl, &names).unwrap();
-        assert_eq!(sexp(&t, t.root), pin("hypSexp"));
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/zolean/hol_to_lean_cases.txt");
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e} (scripts/emit-all panzk/zolean)"));
+        let text: &'static str = Box::leak(text.into_boxed_str());
+        let (mut b, mut names, mut cases) = (Builder::new(), LeanNames::default(), 0);
+        for line in text.lines() {
+            let words: Vec<&'static str> = line.split(' ').collect();
+            let id = |i: usize| words[i].parse::<u64>().unwrap();
+            match words[..2] {
+                ["name", "v"] => {
+                    names.ty_vars.insert(words[2].into(), id(3));
+                    names.ty_var_elems.insert(words[2].into(), id(4));
+                }
+                ["name", "o"] => {
+                    let op = (name_of(words[2]), id(3) as usize);
+                    names.ty_ops.insert(op.clone(), id(4));
+                    names.ty_op_elems.insert(op, id(5));
+                }
+                ["name", kind] => {
+                    let ty = base_type(&mut b, &mut words[4..].iter());
+                    let of = if kind == "c" { &mut names.consts } else { &mut names.fvars };
+                    assert!(of.insert((name_of(words[3]), ty), id(2)).is_none(), "two constants for one name: {line}");
+                }
+                ["case", _] => {
+                    let mut ws = words[1..].iter();
+                    let mut hyps = Vec::new();
+                    while ws.as_slice()[0] != "|-" {
+                        hyps.push(base_term(&mut b, &mut ws));
+                    }
+                    ws.next();
+                    let concl = base_term(&mut b, &mut ws);
+                    assert_eq!(ws.next(), Some(&"=>"));
+                    let hyps = b.hlist(&hyps);
+                    let ours = translate(&b.peek(), hyps, concl, &names).unwrap_or_else(|e| panic!("{e:?}: {line}"));
+                    let mut rows = Rows::default();
+                    let root = rows.base_expr(&mut ws);
+                    assert_eq!(ws.next(), None, "{line}");
+                    let lean = Translated { levels: levels(), exprs: rows.exprs, root };
+                    assert_eq!(ours.expr_hash().unwrap(), lean.expr_hash().unwrap(), "{line}");
+                    cases += 1;
+                }
+                _ => panic!("not a case: {line}"),
+            }
+        }
+        assert!(cases >= 100, "{cases} cases");
+        // A name that nobody gave a constant is refused.
+        let (bo, q) = (b.bool_ty(), b.name(&["nobody"]));
+        let (q, none) = (b.konst(q, bo), b.hlist(&[]));
+        assert!(translate(&b.peek(), none, q, &names).is_err());
     }
 
     #[test]

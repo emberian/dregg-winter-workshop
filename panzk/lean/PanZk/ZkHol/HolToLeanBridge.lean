@@ -16,7 +16,8 @@ collision among the blocks hashed by the run and the statement, or a preimage of
 `trSeq K V hyps concl` and declares a theorem constant of that type. The type is a closed proposition with a proof in the
 environment before the declaration, which is what Lean asks of a theorem, and in the environment after it the
 constant proves it. Certificates of the CIC book over the new environment are ordinary closed ones
-(`zkLeanSemBook_regions_sound`). `panzk_zkvm::zolean::hol_to_lean` is this receiver.
+(`zkLeanSemBook_regions_sound`). `panzk_zkvm::zolean::hol_to_lean` is this receiver, with a translation
+of its own in place of `trSeq`; `HolToLeanCases` writes the sequents on which its test compares the two.
 -/
 
 namespace PanZk.ZkHol.HolToLeanBridge

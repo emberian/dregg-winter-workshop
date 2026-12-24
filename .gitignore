@@ -843,6 +843,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/witnessed_call_value_commit.sembook
 /panzk/crates/panzk-zkvm/artifacts/zolean/zkhol_semvm.sembook
 /panzk/crates/panzk-zkvm/artifacts/zolean/hol_base.txt
+/panzk/crates/panzk-zkvm/artifacts/zolean/hol_to_lean_cases.txt
 /panzk/crates/panzk-zkvm/artifacts/zolean/zklean_semvm.sembook
 /panzk/crates/panzk-zkvm/artifacts/zolean/zolean_genesis.txt
 /panzk/crates/panzk-zkvm/artifacts/zolean/zolean_statement_vectors.txt
