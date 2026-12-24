@@ -5,7 +5,7 @@ use dsig_binfield::BinZkProfile;
 use ed25519_dalek::{Signer as _, SigningKey};
 
 use super::super::l1_claims::{digest, rehearse, script};
-use super::super::{Batch, Keys, Ledger, account, claims::stripped};
+use super::super::{Batch, Ledger, account, claims::stripped};
 use super::*;
 use crate::solana_squared::evidence::VkDesc;
 use crate::solana_squared::{Account, NATIVE, net};
