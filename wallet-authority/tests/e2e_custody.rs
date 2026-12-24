@@ -9,7 +9,7 @@ use common::*;
 use panzk_zkvm::solana_squared::evidence::{home, tx_digest};
 use panzk_zkvm::solana_squared::pq_wallet::{Aggregate, DeviceKeys, Proven};
 use panzk_zkvm::solana_squared::{
-    Account, Action, Backend, Deposit, Exec, Key, LegStatement, NATIVE, Refused, Rules, State as Ledger, SvmStatement, net,
+    Account, Action, Backend, Deposit, Exec, Key, LegStatement, NATIVE, Refused, Rules, State as Ledger, SvmStatement, net, solana_key,
 };
 use wallet_authority::recovery::exit_digest;
 use wallet_authority::settle::*;
@@ -426,8 +426,16 @@ impl Backend<()> for Nobody {
 fn a_ledger_checks_turns_as_legs() {
     const COIN: u64 = 7;
     let mut h = Home::new();
-    let vk = h.charter.digest();
-    let key = home(&vk, None, &h.state.commitment(), 0);
+    let made = |number| on_ledger(h.charter.clone(), keys(&h.devices[..3]), limits(), T0, number).unwrap();
+    let ((charter, state), (twin, same)) = (made(0), made(1));
+    // Anybody may make a second account of the wallet's key and first state. It has another address.
+    assert_eq!((twin.ledger_key(), same.commitment()), (charter.ledger_key(), state.commitment()));
+    (h.charter, h.state) = (charter, state);
+    let vk = h.charter.ledger_key();
+    let me = h.charter.solana.unwrap();
+    let (key, twin_key) = (solana_key(&me), solana_key(&twin.solana.unwrap()));
+    assert_ne!(key, twin_key);
+    const TO_TWIN: Digest = [8; 50];
     let deposits = [Deposit::value(1_000_000, key), Deposit { asset: COIN, ..Deposit::value(500_000, key) }];
     let rules = Rules {
         bridged: &|a| a == NATIVE || a == COIN,
@@ -436,7 +444,7 @@ fn a_ledger_checks_turns_as_legs() {
         deposits: &deposits,
         empty: [0; 50],
         place: None,
-        names: &|_| Some(vec![key]),
+        names: &|tx| Some(vec![if *tx == TO_TWIN { twin_key } else { key }]),
         handover_tx: &|_, _, _| [0; 50],
         home: &home,
     };
@@ -446,6 +454,7 @@ fn a_ledger_checks_turns_as_legs() {
     let genesis = [
         Action::Register(vk),
         Action::Create { vk, floor: None, commitment: h.state.commitment(), number: 0, admission: None },
+        Action::Create { vk, floor: None, commitment: h.state.commitment(), number: 1, admission: None },
         Action::Deposit,
         Action::Deposit,
     ];
@@ -457,34 +466,51 @@ fn a_ledger_checks_turns_as_legs() {
         let leg = AuthorityLeg { charter: h.charter.clone(), before: h.state.clone(), envelope: e }.leg(key, a.provisional().commitment(), deltas);
         Ok(Exec { tx, writes: vec![], evidence: None, legs: vec![leg], exits, fee })
     };
-    let payload = usdc(SHOP, 700);
+    let pay = |amount| solana(&[token_ix(12, amount, &[WALLET_USDC, USDC, SHOP, me], Some(6))], me);
+    let payload = pay(700);
     let Payload::Solana(message) = &payload else { unreachable!() };
     let tx = tx_digest(message);
     let e = h.envelope(Turn::Spend { hot: true, payload: payload.clone(), quote: None }, &[2], &[]).unwrap();
     let good = exec(&h, e.clone(), tx, vec![(COIN, 700)], 5_000).unwrap();
 
-    let refused = |x: &Exec<LedgerProof<()>>| ledger.apply(&rules, &be(Proven::default()), &Action::Exec(x.clone())).unwrap_err();
+    // The kernel says that the leg is refused, and the backend why.
+    let refused = |x: &Exec<LedgerProof<()>>| {
+        let be = be(Proven::default());
+        assert_eq!(ledger.apply(&rules, &be, &Action::Exec(x.clone())).unwrap_err(), Refused::Leg);
+        let leg = &x.legs[0];
+        let LedgerProof::Authority(l) = &leg.proof else { unreachable!() };
+        let account = ledger.accounts.get(&leg.key).unwrap().and_then(Account::as_vk).unwrap();
+        be.claims(&vk, &account.states(x.tx, ledger.slot, leg), l).map(|claims| claims.len())
+    };
     // More than the turn moves, another state after, another transaction, a turn that was not signed.
     let mut bad = good.clone();
     bad.legs[0].deltas.iter_mut().for_each(|d| d.delta *= 2);
     (bad.exits[0].1, bad.fee) = (1_400, 10_000);
-    assert_eq!(refused(&bad), Refused::Leg);
+    assert_eq!(refused(&bad), Err(Refusal::Leg("it moves something else than the turn does")));
     let mut bad = good.clone();
     bad.legs[0].commitment = [1; 50];
-    assert_eq!(refused(&bad), Refused::Leg);
+    assert_eq!(refused(&bad), Err(Refusal::Leg("the wallet's state after")));
     let bad = Exec { tx: [1; 50], ..good.clone() };
-    assert_eq!(refused(&bad), Refused::Leg);
+    assert_eq!(refused(&bad), Err(Refusal::Leg("another transaction than the one signed for")));
     let mut bad = good.clone();
     let LedgerProof::Authority(l) = &mut bad.legs[0].proof else { unreachable!() };
     l.envelope.approval.clear();
-    assert_eq!(refused(&bad), Refused::Leg);
+    assert_eq!(refused(&bad), Err(Refusal::GateClosed));
+    // A freeze goes in any transaction, but not to the account's twin: not as it was signed, and not under the twin's charter.
+    let freeze = h.envelope(Turn::Freeze, &[0], &[]).unwrap();
+    let mut bad = exec(&h, freeze, TO_TWIN, vec![], 0).unwrap();
+    bad.legs[0].key = twin_key;
+    assert_eq!(refused(&bad), Err(Refusal::Leg("another account than the charter's")));
+    let LedgerProof::Authority(l) = &mut bad.legs[0].proof else { unreachable!() };
+    l.charter = twin;
+    assert!(matches!(refused(&bad), Err(Refusal::Approval(_))));
     // Over the hot cap there is no leg to be made; and one with a stripped signature needs the batch's aggregate.
-    let over = h.envelope(Turn::Spend { hot: true, payload: usdc(SHOP, 1_001), quote: None }, &[2], &[]).unwrap();
+    let over = h.envelope(Turn::Spend { hot: true, payload: pay(1_001), quote: None }, &[2], &[]).unwrap();
     assert!(matches!(exec(&h, over, tx, vec![], 0), Err(Refusal::TxCap { .. })));
     let digest = h.state.signing_digest(&h.charter, &e.turn).unwrap();
     let (proof, signature) = h.devices[2].strip(&digest);
     let stripped = exec(&h, Envelope { approval: vec![(2, proof)], ..e.clone() }, tx, vec![(COIN, 700)], 5_000).unwrap();
-    assert_eq!(refused(&stripped), Refused::Leg);
+    assert_eq!(refused(&stripped), Ok(1), "nothing but the signature left to prove");
     let claims = h.state.admit(&h.charter, &h.ring, &Envelope { approval: vec![(2, h.devices[2].strip(&digest).0)], ..e.clone() }).unwrap().claims().to_vec();
     let proven = Aggregate::prove(&h.ring, &claims, &[signature], [5; 32]).unwrap().proven(&h.ring, &claims).unwrap();
     let by_proof = ledger.apply(&rules, &be(proven), &Action::Exec(stripped)).unwrap();

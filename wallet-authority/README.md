@@ -73,8 +73,10 @@ vetoes. A charter chooses the number.
 ## Settlement
 
 * **A ledger that checks turns** (`settle::AuthorityBackend`): the wallet is a SolanaSquared account whose key is its
-  charter's digest, and a turn is a `Leg`, signed or stripped. The receiver runs the turn, floor included. The backend
-  wraps the ledger's own; `solana_squared::evidence::Verifier` does not include it yet.
+  charter's digest without the Solana address (`Charter::ledger_key`), since the ledger derives the address from the key
+  and the first state; `settle::on_ledger` makes the charter with it. A turn is a `Leg`, signed or stripped. The receiver
+  runs the turn, floor included. The backend wraps the ledger's own; `solana_squared::evidence::Verifier` does not include
+  it yet.
 * **A chain that checks one signature** (`settle::VoucherMember`, `Combiner`): each committee member checks the turn on
   its own copy of the wallet, binds the turn's number to its lock on disk, and then gives a share. The combiner can
   withhold a voucher and cannot make one. `ThresholdScheme` is where a threshold signature goes. The one implemented

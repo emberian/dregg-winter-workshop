@@ -118,7 +118,7 @@ pub struct State {
 }
 
 impl State {
-    /// A new wallet under `charter`.
+    /// A new wallet under `charter`. It does not depend on the charter's Solana address, which on a ledger is derived from it.
     pub fn genesis(charter: &Charter, keys: Keys, limits: Limits, clock: u64) -> Result<Self, Refusal> {
         charter.validate()?;
         keys.validate()?;
@@ -139,7 +139,7 @@ impl State {
             exit: None,
             high_water: 0,
             turns: 0,
-            history: charter.digest(),
+            history: charter.ledger_key(),
         })
     }
 

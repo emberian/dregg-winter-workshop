@@ -66,13 +66,21 @@ impl Charter {
         checks.iter().find(|c| !c.0).map_or(Ok(()), |c| Err(Refusal::Charter(c.1)))
     }
 
-    /// What the wallet goes by, and the key of its account on a ledger that checks its turns.
+    /// What the wallet goes by: all of the charter. Its signers sign this, so what they sign is for one account.
     pub fn digest(&self) -> Digest {
         let mut w = Wire::default();
-        w.raw(&self.name);
+        w.raw(&self.ledger_key());
         w.option(self.solana.as_ref(), |w, a| {
             w.raw(a);
         });
+        w.digest(b"wallet-authority.charter/v1")
+    }
+
+    /// The key of the wallet's account on a ledger that checks its turns: all of the charter but the address there, which
+    /// the ledger derives from this key ([`crate::settle::on_ledger`]).
+    pub fn ledger_key(&self) -> Digest {
+        let mut w = Wire::default();
+        w.raw(&self.name);
         w.option(self.evm.as_ref(), |w, a| {
             w.raw(a);
         });
@@ -83,7 +91,7 @@ impl Charter {
         });
         w.u8(self.need_clocks).u64(self.tick).raw(&self.recovery.digest());
         w.list(&self.haven, |w, p| p.write(w));
-        w.digest(b"wallet-authority.charter/v1")
+        w.digest(b"wallet-authority.ledger-key/v1")
     }
 }
 

@@ -2,7 +2,7 @@
 //! Two ways a turn reaches a chain.
 //!
 //! * A ledger of SolanaSquared, whose accounts' keys are what a proof is checked under: the wallet is an account whose
-//!   key is its charter's digest, and a turn is a [`Leg`] of it, which [`AuthorityBackend`] checks.
+//!   key is [`Charter::ledger_key`], and a turn is a [`Leg`] of it, which [`AuthorityBackend`] checks.
 //! * A chain that checks one signature. A committee holds a threshold key for the wallet's address there. Each member
 //!   checks the turn itself, binds the turn's number to it on disk, and only then gives its share.
 
@@ -11,19 +11,31 @@ use std::path::PathBuf;
 
 use dregg_belt::{FsBeltWal, LedgerCheckpoint};
 use dsig_realcrypto::mldsa65;
-use panzk_zkvm::solana_squared::evidence::tx_digest;
+use panzk_zkvm::solana_squared::evidence::{home, tx_digest};
 use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, Proven, SigClaim};
 use panzk_zkvm::solana_squared::{Asset as LedgerAsset, Backend, Delta, Key, Leg, LegStatement, NATIVE, SvmStatement, solana_key};
 
 use crate::effect::{Asset, Payload, SemanticEffect, effects_digest};
 use crate::floor::State;
-use crate::policy::Charter;
+use crate::policy::{Charter, Keys, Limits};
 use crate::quorum::latch;
 use crate::turn::{Admission, ColdAct, Envelope, Turn};
 use crate::wire::Wire;
 use crate::{Digest, Refusal};
 
 // --- A ledger that checks turns ---
+
+/// A wallet whose Solana address is its account on a ledger: `charter` with that address in place of whatever it has, and
+/// the first state. `Action::Create` with [`Charter::ledger_key`], no floor, the state's commitment and `number` makes
+/// the account there.
+pub fn on_ledger(mut charter: Charter, keys: Keys, limits: Limits, clock: u64, number: u64) -> Result<(Charter, State), Refusal> {
+    // Neither the key nor the first state has the address in it.
+    charter.solana = Some([0; 32]);
+    let state = State::genesis(&charter, keys, limits, clock)?;
+    let at = home(&charter.ledger_key(), None, &state.commitment(), number);
+    charter.solana = Some(at[..32].try_into().expect("32 bytes"));
+    Ok((charter, state))
+}
 
 /// The proof of a leg: a turn of the wallet, or what the ledger's other accounts use.
 #[derive(Clone, Debug)]
@@ -80,7 +92,7 @@ impl AuthorityLeg {
 
     /// Whether the turn is one of the account's that states `st`, but for the claims it returns.
     pub fn check(&self, keys: &DeviceKeys, names: AssetNames<'_>, vk: &Digest, st: &LegStatement) -> Result<Admission, Refusal> {
-        if self.charter.digest() != *vk {
+        if self.charter.ledger_key() != *vk {
             return Err(Refusal::Leg("another wallet's charter"));
         }
         if self.before.commitment() != st.before {
@@ -90,7 +102,8 @@ impl AuthorityLeg {
             return Err(Refusal::Leg("another transaction than the one signed for"));
         }
         // The signers sign the turn and not `st`, which names the state before: else whoever may take a turn makes a cold
-        // approval stale. The turn holds the wallet's charter, so the charter has one account.
+        // approval stale. What they sign holds the whole charter, the account's address with it, so it is for one account even
+        // where others have the same key.
         if self.charter.solana.is_none_or(|a| solana_key(&a) != st.key) {
             return Err(Refusal::Leg("another account than the charter's"));
         }
