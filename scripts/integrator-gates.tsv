@@ -903,4 +903,5 @@ webprover	dsig-solana-wire	lib	std	prover::code_tests prover::lanes prover::hash
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::the_program_checks_its_children	light	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::folds_fold solana_squared::step::fold::tests::a_folds_receiver_holds_one_proof solana_squared::step::fold::tests::a_root_is_checked_as_l1_checks	heavy	-	--nocapture
 ssq-fold	panzk-zkvm	test:solana_squared_e2e	-	root::a_fold_of_folds_settles	heavy	-	--nocapture
+closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::orders::tests::owners_get_what_they_signed_for	light	-	-
 private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture

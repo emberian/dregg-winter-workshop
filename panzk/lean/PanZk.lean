@@ -177,6 +177,7 @@ import PanZk.Zkvm.SemVmHiddenTiled
 import PanZk.Zkvm.SemVmHiddenSponge
 import PanZk.Zkvm.SemVmHiddenRows
 import PanZk.Zkvm.SemVmHiddenSolanaSquared
+import PanZk.Zkvm.SolanaSquaredClosingVenue
 import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
 import PanZk.Zkvm.ProofFission.OrderbookSound

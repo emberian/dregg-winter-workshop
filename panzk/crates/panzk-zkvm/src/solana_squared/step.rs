@@ -39,12 +39,14 @@
 pub mod child;
 pub mod claims;
 pub mod closed;
+pub mod closing;
 pub mod fold;
 mod keys;
 pub mod l1;
 pub mod l1_claims;
 pub mod l1_floor;
 pub mod last_wire;
+pub mod orders;
 mod replay;
 pub mod settle;
 pub mod span;

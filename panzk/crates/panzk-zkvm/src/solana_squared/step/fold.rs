@@ -117,6 +117,11 @@ impl Keys {
         Keys([own].into_iter().chain(rooms).collect())
     }
 
+    /// The descriptor of the key with the number `key`.
+    pub(super) fn get(&self, key: usize) -> Option<&Descriptor> {
+        self.0.get(key)
+    }
+
     /// Those that Lean emitted, from the directory of all (`artifacts/sem_vm/verifier`).
     pub fn read(dir: &std::path::Path) -> Result<Self, String> {
         let of = |name: &str| {
@@ -127,7 +132,7 @@ impl Keys {
         Ok(Self::new(of("fold")?, [of(ROOMS[0])?, of(ROOMS[1])?]))
     }
 
-    fn names(&self) -> Vec<Root> {
+    pub(super) fn names(&self) -> Vec<Root> {
         const { assert!(DIGEST_WORDS == 4) };
         self.0.iter().map(Descriptor::digest).collect()
     }

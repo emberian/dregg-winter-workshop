@@ -20,22 +20,22 @@ variable {H : Comp} {Q : Asked} {P : Permutation} {sponge : SpongeRel}
 A region's proof takes its calls to meet the step book's contracts. Here a call to a new region meets that region's; but a new region takes eight carried
 words, fifteen or twenty-nine, and no call of the step book passes as many. -/
 
-/-- The op makes no call of eight, fifteen or twenty-nine carried words, and reads no lane. -/
-def oldCall : SOp → Bool
-  | .call _ _ _ _ cs _ | .callRow0 _ _ _ _ cs => cs.length != 8 && cs.length != 15 && cs.length != 29
+/-- The op makes no call but of as many carried words as `few` takes, and reads no lane. -/
+def callsOf (few : Nat → Bool) : SOp → Bool
+  | .call _ _ _ _ cs _ | .callRow0 _ _ _ _ cs => few cs.length
   | .look .. | .peek .. => false
   | _ => true
 
-theorem estep_calls {es : ESt} {op : SOp} (h : oldCall op = true) (all : ∀ qr ∈ es.log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29)) :
-    ∀ qr ∈ (estep es op).log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := by
-  have one : ∀ {q : Query} {r : Reply} {l : List (Query × Reply)}, l = es.log ++ [(q, r)] → (∀ c, callRec (q, r) = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29)) →
-      ∀ qr ∈ l, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := by
+theorem estep_calls {few : Nat → Bool} {es : ESt} {op : SOp} (h : callsOf few op = true) (all : ∀ qr ∈ es.log, ∀ c, callRec qr = some c → few c.carry.length = true) :
+    ∀ qr ∈ (estep es op).log, ∀ c, callRec qr = some c → few c.carry.length = true := by
+  have one : ∀ {q : Query} {r : Reply} {l : List (Query × Reply)}, l = es.log ++ [(q, r)] → (∀ c, callRec (q, r) = some c → few c.carry.length = true) →
+      ∀ qr ∈ l, ∀ c, callRec qr = some c → few c.carry.length = true := by
     rintro q r l rfl hq qr m
     rcases List.mem_append.1 m with m | m
     · exact all qr m
     · rw [List.mem_singleton.1 m]; exact hq
-  have none_ : ∀ {q : Query} {r : Reply}, callRec (q, r) = none → ∀ c, callRec (q, r) = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := fun e c h => by rw [e] at h; cases h
-  cases op <;> simp only [oldCall, Bool.and_eq_true, bne_iff_ne, ne_eq, Bool.false_eq_true] at h
+  have none_ : ∀ {q : Query} {r : Reply}, callRec (q, r) = none → ∀ c, callRec (q, r) = some c → few c.carry.length = true := fun e c h => by rw [e] at h; cases h
+  cases op <;> simp only [callsOf, Bool.false_eq_true] at h
   case call =>
     simp only [estep, callOp]
     split
@@ -71,14 +71,14 @@ theorem estep_calls {es : ESt} {op : SOp} (h : oldCall op = true) (all : ∀ qr 
       · exact none_ rfl
     · exact all
 
-theorem estepX_calls {p : ESt × List Dsig.BinField.BinExt320} {op : SOp} (h : oldCall op = true)
-    (all : ∀ qr ∈ p.1.log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29)) : ∀ qr ∈ (estepX p op).1.log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := by
+theorem estepX_calls {few : Nat → Bool} {p : ESt × List Dsig.BinField.BinExt320} {op : SOp} (h : callsOf few op = true)
+    (all : ∀ qr ∈ p.1.log, ∀ c, callRec qr = some c → few c.carry.length = true) : ∀ qr ∈ (estepX p op).1.log, ∀ c, callRec qr = some c → few c.carry.length = true := by
   cases op <;> first | exact all | exact estep_calls h all
 
-theorem evalSrc_calls (src : SemSrc) (h : src.ops.all oldCall = true) (a0 a1 fuel : Word) (cs : List Word) (rs : List Reply) :
-    ∀ qr ∈ (evalSrc src a0 a1 fuel cs rs).log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := by
-  have go : ∀ (ops : List SOp) (p : ESt × List Dsig.BinField.BinExt320), ops.all oldCall = true → (∀ qr ∈ p.1.log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29)) →
-      ∀ qr ∈ (ops.foldl estepX p).1.log, ∀ c, callRec qr = some c → ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29) := by
+theorem evalSrc_calls {few : Nat → Bool} (src : SemSrc) (h : src.ops.all (callsOf few) = true) (a0 a1 fuel : Word) (cs : List Word) (rs : List Reply) :
+    ∀ qr ∈ (evalSrc src a0 a1 fuel cs rs).log, ∀ c, callRec qr = some c → few c.carry.length = true := by
+  have go : ∀ (ops : List SOp) (p : ESt × List Dsig.BinField.BinExt320), ops.all (callsOf few) = true → (∀ qr ∈ p.1.log, ∀ c, callRec qr = some c → few c.carry.length = true) →
+      ∀ qr ∈ (ops.foldl estepX p).1.log, ∀ c, callRec qr = some c → few c.carry.length = true := by
     intro ops
     induction ops with
     | nil => exact fun _ _ a => a
@@ -88,11 +88,15 @@ theorem evalSrc_calls (src : SemSrc) (h : src.ops.all oldCall = true) (a0 a1 fue
       exact ih _ h.2 (estepX_calls h.1 a)
   exact go src.ops _ h fun _ m => absurd m List.not_mem_nil
 
+/-- Not eight, fifteen or twenty-nine. -/
+def oldCall : SOp → Bool := callsOf fun n => n != 8 && n != 15 && n != 29
+
 /-- What the closed book says of a call that passes other than eight words, fifteen or twenty-nine is what the step book says. -/
-theorem call_lifts {mem : Heap} {c : SRec} (h : ContractCallOk (closedContracts H Q P) mem c) (n : ((c.carry.length ≠ 8 ∧ c.carry.length ≠ 15) ∧ c.carry.length ≠ 29)) :
+theorem call_lifts {mem : Heap} {c : SRec} (h : ContractCallOk (closedContracts H Q P) mem c) (n : (c.carry.length != 8 && c.carry.length != 15 && c.carry.length != 29) = true) :
     ContractCallOk (stepContracts H Q) mem c := by
   intro ok
   have h := h ok
+  simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at n
   dsimp only [closedContracts] at h
   split at h
   · exact absurd h.1 n.1.1

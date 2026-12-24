@@ -343,19 +343,21 @@ def shape (F : Dsig.BinField.ChallengeField) (dir : String) : IO (Shape F) := do
   let at_ : Places := ⟨header, free.map fun (i, k) => (i, run.cur.apos + 2 + W.valuePlace k)⟩
   return { verifier := B, places := at_, bitsAt := close.epos, words }
 
-/-- Write the state book of a fold of `n` children to `<dir>/<name>.semstate`, and the digest that names it in a statement to
-`<dir>/<name>.digest`. -/
-def write (dir name : String) (fixed : Option Dg) (n : Nat) : IO Unit := do
-  unless 0 < n && n * actsBound < 2 ^ 64 do throw (IO.userError s!"a fold of {n} children")
-  let book := foldBook fixed n
+/-- Write the state book `book` to `<dir>/<name>.semstate`, and the digest that names it in a statement to `<dir>/<name>.digest`. -/
+def writeBook (dir name : String) (book : SemBook) (abi : StateAbi) : IO Unit := do
   let regs := book.regions
   unless regs.all fun r => decide (SemVmLinks.RegionWF book r) do
-    throw (IO.userError "the widths of the fold's ports do not agree")
-  let bytes := encodeStateBook book (foldAbi fixed)
+    throw (IO.userError s!"{name}: the widths of its ports do not agree")
+  let bytes := encodeStateBook book abi
   IO.FS.writeBinFile s!"{dir}/{name}.semstate" bytes
   let digest := Dsig.Emit.turboShake256List bytes.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
   IO.FS.writeFile s!"{dir}/{name}.digest" (String.join (digest.map SemVmBookDigest.hexByte) ++ "\n")
-  IO.println s!"{name}, of {n}: {book.srcs.length} regions, {bytes.size} bytes"
+  IO.println s!"{name}: {book.srcs.length} regions, {bytes.size} bytes"
+
+/-- Write the state book of a fold of `n` children. -/
+def write (dir name : String) (fixed : Option Dg) (n : Nat) : IO Unit := do
+  unless 0 < n && n * actsBound < 2 ^ 64 do throw (IO.userError s!"a fold of {n} children")
+  writeBook dir name (foldBook fixed n) (foldAbi fixed)
 
 /-- `ssq-fold-emit <dir> <n>`: `solana_squared_fold`. `ssq-fold-emit <dir> <n> <four words>`: `solana_squared_root`, whose keys hash to
 the words. -/

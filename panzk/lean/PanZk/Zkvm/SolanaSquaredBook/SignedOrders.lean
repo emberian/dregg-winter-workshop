@@ -1,0 +1,519 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredBook.ClosedStep
+import PanZk.Zkvm.SolanaSquaredBook.Signature
+
+/-!
+# Orders that their owners signed, as one proof
+
+An owner trades with a market by a leg of its own account, and cannot sign that leg: what the market pays is known when the batch is made. It signs an
+*order* with its one-time key: which market, which way, how much, the least it takes, the fee it pays the maker of the batch, and until when. Its leg then
+moves what the order was paid, or, unfilled, the fee alone.
+
+The book here checks the legs of all orders of one transaction on one market. Its statement is of a stretch of a batch's claims: from the chain of claims before
+them to the chain after (as roots), for the instance; its outputs are how many orders, the transaction, the market's account, its asset, and the digest of the orders
+each with what it was paid, which is what a venue's proof has as its last output (`ProofFission`). Who holds both proofs compares the two.
+
+* `ordersBook_semantics`: an accepted run is of some orders, one or more, each of which `Filled.Good` holds, whose legs make the one chain of the other.
+* `Filled.Good.takes`: what an owner is sure of: its key signed an order for this ledger, this market and this count of its account, and its leg moves no more than the order says: the
+  amount for the least it takes or more, and the fee, or the fee alone.
+-/
+
+namespace PanZk.Zkvm.SolanaSquared.Book
+
+open PanZk.Zkvm.SemVmRegionsEmit
+open PanZk.Zkvm.SemVmRefine
+open PanZk.Zkvm.SemDsl
+open PanZk.Zkvm.SemBookWP
+open PanZk.Zkvm.SemVmState
+
+set_option autoImplicit false
+
+/-! ## An order -/
+
+/-- An order of the owner of the account `key`, whose key is `vk`, with what it was paid: `sell` is one for the market's token against lamports and zero for lamports against the
+token; `com` is the account's commitment, which a trade leaves as it is; the leg is for the count `nonce` and in the slot `slot`. -/
+structure Filled where
+  key : Dg
+  com : Dg
+  vk : Dg
+  nonce : Word
+  slot : Word
+  sell : Word
+  amount : Word
+  least : Word
+  paid : Word
+  fee : Word
+  last : Word
+
+/-- What the owner signs: the ledger, the account, the market's account; the asset, the way, the amount and the least it takes; the fee, the last slot and the count. -/
+def Filled.blocks (o : Filled) (inst pool : Dg) (asset : Word) : List Dg :=
+  [inst, o.key, pool, ⟨asset, o.sell, o.amount, o.least⟩, ⟨o.fee, o.last, o.nonce, 20#64⟩]
+
+/-- The lamports and the tokens that come into the owner's account. -/
+def Filled.lamports (o : Filled) : Word := (if o.paid = 0#64 then 0#64 else if o.sell.getLsbD 0 then o.paid else 0#64 - o.amount) - o.fee
+def Filled.tokens (o : Filled) : Word := if o.paid = 0#64 then 0#64 else if o.sell.getLsbD 0 then 0#64 - o.amount else o.paid
+
+/-- The owner's leg in the transaction `tx`. -/
+def Filled.leg (o : Filled) (tx inst : Dg) (asset : Word) : List Dg := legOf tx o.key o.com o.lamports asset o.tokens o.com o.vk inst o.nonce o.slot
+
+/-- The order with what it was paid, as a venue's proof has it. -/
+def Filled.slip (o : Filled) : Dg := ⟨o.sell, o.amount, o.least, o.paid⟩
+
+/-- What the book checks of an order: its numbers are amounts; when it is paid something, that is the least it takes or more; it is in time; and the account's key signed it. -/
+structure Filled.Good (H : Comp) (Q : Asked) (inst pool : Dg) (asset : Word) (o : Filled) : Prop where
+  way : o.sell.toNat < 2
+  amount : o.amount.toNat < lim
+  paid : o.paid.toNat < lim
+  fee : o.fee.toNat < lim
+  enough : o.paid ≠ 0#64 → o.least.toNat ≤ o.paid.toNat
+  time : o.slot.toNat ≤ o.last.toNat
+  place : o.nonce.toNat % 2 ^ keyDepth < legKeys
+  hashed : ChainIn H Q Dg.zero (o.blocks inst pool asset)
+  signed : ∃ s path, SigOk H Q o.vk o.nonce.toNat (chain H (o.blocks inst pool asset)) s path
+
+/-! ## The program -/
+
+/-- What all orders of a run are of, at the start of the heap: the transaction, the market's account, `(asset, _)`, `(where the orders are, how many)`. -/
+def txAt (mem : Heap) : Dg := recAt mem 0#64
+def poolAt (mem : Heap) : Dg := recAt mem 2#64
+def assetAt (mem : Heap) : Word := (mem 4#64).1
+
+/-- `3`: one order. At `p`: the account, its commitment, its key, `(count, slot)`, `(way, amount)`, `(least, paid)`, `(fee, last slot)`, `(the signature's salt, signature)`, `(siblings of
+the one-time key, _)`. Carried are the chain of claims, the instance, the digest of the orders so far and how many. -/
+def signedOrderProg : SemM (W .u64) := do
+  let p ← arg0W
+  let n ← arg1W
+  let acc : DW := dwAt 2
+  let inst : DW := dwAt 6
+  let fills : DW := dwAt 10
+  let cnt ← carryInW 12
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let two ← constW 2#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let four ← constW 4#64
+  let tx ← readD zero
+  let pool ← readD two
+  let (asset, _) ← consReadW four.toConsPtr
+  let key ← readD p
+  let p₁ ← addKW p 2#64
+  let com ← readD p₁
+  let p₂ ← addKW p 4#64
+  let vk ← readD p₂
+  let p₃ ← addKW p 6#64
+  let (nonce, slot) ← consReadW p₃.toConsPtr
+  let p₄ ← addKW p 7#64
+  let (sell, amount) ← consReadW p₄.toConsPtr
+  let p₅ ← addKW p 8#64
+  let (least, paid) ← consReadW p₅.toConsPtr
+  let p₆ ← addKW p 9#64
+  let (fee, last) ← consReadW p₆.toConsPtr
+  let p₇ ← addKW p 10#64
+  let (salt, sig) ← consReadW p₇.toConsPtr
+  let p₈ ← addKW p 11#64
+  let (ksib, _) ← consReadW p₈.toConsPtr
+  requireLtW sell two
+  amountM amount
+  amountM paid
+  amountM fee
+  requireLeW slot last
+  -- What it is paid, and for what.
+  let some_ ← neZeroW paid
+  let lo ← muxW some_ least zero
+  requireLeW lo paid
+  let s ← bit0W sell
+  let out ← zero -w amount
+  let i₀ ← muxW s paid out
+  let i₁ ← muxW s out paid
+  let g₀ ← muxW some_ i₀ zero
+  let d1 ← muxW some_ i₁ zero
+  let d0 ← g₀ -w fee
+  -- The order, signed; and the leg.
+  let tag ← constW 20#64
+  let m ← chainM z [inst, key, pool, ⟨asset, sell, amount, least⟩, ⟨fee, last, nonce, tag⟩]
+  signedM m vk nonce salt sig ksib zero legKeys
+  let y ← chainM z [tx, key, com, ⟨d0, asset, d1, zero⟩, com, vk, inst, ⟨one, nonce, slot, zero⟩]
+  let acc' ← hashD acc y
+  let fills' ← hashD fills ⟨sell, amount, least, paid⟩
+  let cnt' ← cnt +w one
+  let n' ← n -w one
+  let carry := acc'.wires ++ inst.wires ++ fills'.wires ++ [cnt']
+  let more ← neZeroW n'
+  let r ← withGuard more (do
+    let three ← constW 3#64
+    let p' ← addKW p 12#64
+    callNextW three p' n' carry)
+  let done ← ~w more
+  let e ← withGuard done (callW four zero zero carry)
+  muxW more r e
+
+/-- `4`: the chain of claims after the orders, and the outputs. -/
+def signedEndProg : SemM (W .u64) := do
+  let acc : DW := dwAt 2
+  let fills : DW := dwAt 10
+  let cnt ← carryInW 12
+  let zero ← constW 0#64
+  let two ← constW 2#64
+  let four ← constW 4#64
+  let tx ← readD zero
+  let pool ← readD two
+  let (asset, _) ← consReadW four.toConsPtr
+  let root ← allocD acc
+  let c13 ← consAllocW fills.d zero
+  let c12 ← consAllocW fills.c c13.fromConsPtr
+  let c11 ← consAllocW fills.b c12.fromConsPtr
+  let c10 ← consAllocW fills.a c11.fromConsPtr
+  let c9 ← consAllocW asset c10.fromConsPtr
+  let c8 ← consAllocW pool.d c9.fromConsPtr
+  let c7 ← consAllocW pool.c c8.fromConsPtr
+  let c6 ← consAllocW pool.b c7.fromConsPtr
+  let c5 ← consAllocW pool.a c6.fromConsPtr
+  let c4 ← consAllocW tx.d c5.fromConsPtr
+  let c3 ← consAllocW tx.c c4.fromConsPtr
+  let c2 ← consAllocW tx.b c3.fromConsPtr
+  let c1 ← consAllocW tx.a c2.fromConsPtr
+  let c0 ← consAllocW cnt c1.fromConsPtr
+  let ret ← consAllocW root.fromHashPtr c0.fromConsPtr
+  pure ret.fromConsPtr
+
+/-- `0`: carried are the chain of claims before, and the instance. -/
+def signedEntryProg : SemM (W .u64) := do
+  let pre : DW := dwAt 2
+  let inst : DW := dwAt 6
+  let zero ← constW 0#64
+  let five ← constW 5#64
+  let (p, n) ← consReadW five.toConsPtr
+  let three ← constW 3#64
+  callW three p n (pre.wires ++ inst.wires ++ [zero, zero, zero, zero, zero])
+
+def signedEntrySrc : SemSrc := SemM.regionC 0 "ssq_orders" 1 8 signedEntryProg
+def signedOrderSrc : SemSrc := SemM.regionC 3 "ssq_order" 1 13 signedOrderProg
+def signedEndSrc : SemSrc := SemM.regionC 4 "ssq_orders_end" 1 13 signedEndProg
+
+/-- **The book of the orders of one transaction on one market.** Regions `1` and `2` are the step book's: of a tree's path, and of a one-time signature's chains. -/
+def ordersBook : SemBook where
+  name := "solana_squared_orders"
+  hashKind := .turboShake12
+  rootMode := .arenaHashPtr
+  srcs := [signedEntrySrc, climbSrc, sigSrc, signedOrderSrc, signedEndSrc]
+
+/-- The instance; the count, the transaction, the market's account, its asset and the digest of the orders. -/
+def ordersAbi : StateAbi := ⟨4, 14⟩
+
+/-! ## What its regions establish -/
+
+/-- The last region's result: the chain `acc`, and the outputs. -/
+def OrdersEnd (mem : Heap) (acc fills : Dg) (cnt ret : Word) : Prop :=
+  recAt mem (mem ret).1 = acc ∧
+    (List.range 14).map (spineWord mem (mem ret).2) = cnt :: ((txAt mem).words ++ ((poolAt mem).words ++ (assetAt mem :: fills.words)))
+
+/-- Some orders, one or more, each good; their legs are the claims after the chain `acc`, and their slips after `fills`. -/
+def OrdersFrom (H : Comp) (Q : Asked) (mem : Heap) (inst acc fills : Dg) (cnt ret : Word) : Prop :=
+  ∃ l : List Filled, l ≠ [] ∧ (∀ o ∈ l, o.Good H Q inst (poolAt mem) (assetAt mem)) ∧ (∀ o ∈ l, ChainIn H Q Dg.zero (o.leg (txAt mem) inst (assetAt mem))) ∧
+    ChainIn H Q acc (l.map fun o => chain H (o.leg (txAt mem) inst (assetAt mem))) ∧ ChainIn H Q fills (l.map Filled.slip) ∧
+    OrdersEnd mem (chainFrom H acc (l.map fun o => chain H (o.leg (txAt mem) inst (assetAt mem)))) (chainFrom H fills (l.map Filled.slip)) (cnt + w64 l.length) ret
+
+def ordersContracts (H : Comp) (Q : Asked) : BookContracts ordersBook
+  | 0, mem, _, _, cs, ret => cs.length = 8 ∧ OrdersFrom H Q mem (dgAt cs 4) (dgAt cs 0) Dg.zero 0#64 ret
+  | 1, mem, a0, a1, cs, ret => stepContracts H Q 1 mem a0 a1 cs ret
+  | 2, mem, a0, a1, cs, ret => stepContracts H Q 2 mem a0 a1 cs ret
+  | 3, mem, _, _, cs, ret => cs.length = 13 ∧ OrdersFrom H Q mem (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (cs.getD 12 0#64) ret
+  | _ + 4, mem, _, _, cs, ret => cs.length = 13 ∧ OrdersEnd mem (dgAt cs 0) (dgAt cs 8) (cs.getD 12 0#64) ret
+
+variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
+
+/-- A region of the step book whose calls pass nine words each meets its contract here. -/
+theorem step_region_here {src : SemSrc} (id : src.regionId = 1 ∨ src.regionId = 2) (calls : src.ops.all (callsOf (· == 9)) = true)
+    (h : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) src) : RegionSatisfiesContract ordersBook sponge (ordersContracts H Q) src := by
+  intro mem a0 a1 fuel cs rs hcs st log
+  have key := h mem a0 a1 fuel cs rs hcs st fun qr m => ⟨(log qr m).1, fun c e ok => by
+    have nine := evalSrc_calls src calls a0 a1 fuel cs rs qr m c e
+    have nine : c.carry.length = 9 := by simpa using nine
+    have h := (log qr m).2 c e ok
+    generalize c.region.toNat = k at h ⊢
+    match k, h with
+    | 0, h => exact absurd (nine.symm.trans h.1) (by decide)
+    | 1, h => exact h
+    | 2, h => exact h
+    | 3, h => exact absurd (nine.symm.trans h.1) (by decide)
+    | _ + 4, h => exact absurd (nine.symm.trans h.1) (by decide)⟩
+  rcases id with id | id <;> rw [id] at key ⊢ <;> exact key
+
+theorem signedEnd_region : RegionSatisfiesContract ordersBook sponge (ordersContracts H Q) signedEndSrc := by
+  apply regionSatisfiesContract_of_bwp
+  intro mem a0 a1 cs hcs V es₁ _ _ hvc
+  have ha : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
+  have hf : DW.v V (dwAt 10) = dgAt cs 8 := Dg.ext (hvc 8 (by decide)) (hvc 9 (by decide)) (hvc 10 (by decide)) (hvc 11 (by decide))
+  have hc : V 14 = cs.getD 12 0#64 := hvc 12 (by decide)
+  clear hvc
+  show SemBWP mem sponge _ V _ true _ es₁ signedEndProg (fun r _ _ => cs.length = 13 ∧ OrdersEnd mem (dgAt cs 0) (dgAt cs 8) (cs.getD 12 0#64) (V r.id))
+  rw [← ha, ← hf, ← hc]
+  unfold signedEndProg
+  dsimp only [W.fromConsPtr, W.fromHashPtr, W.toConsPtr]
+  refine (SemBWP.of_semWP (wp_carryInW _ _ (by wlt))).step ?_
+  intro cnt _ _ _ ⟨_, _, _, _, c0⟩
+  bstep zero h0
+  bstep two h2
+  bstep four h4
+  refine SemBWP.step (readD_bwp (by wlt)) ?_
+  intro tx _ _ _ ⟨_, ⟨_, _, _, _⟩, e1⟩
+  have e1 : tx.v V = recAt mem (V zero.id) := e1 rfl
+  refine SemBWP.step (readD_bwp (by wlt)) ?_
+  intro pool _ _ _ ⟨_, ⟨_, _, _, _⟩, e2⟩
+  have e2 : pool.v V = recAt mem (V two.id) := e2 rfl
+  bstep a e3
+  bfrag allocD_bwp (by dlt) with root e4
+  bstep c13 k13
+  bstep c12 k12
+  bstep c11 k11
+  bstep c10 k10
+  bstep c9 k9
+  bstep c8 k8
+  bstep c7 k7
+  bstep c6 k6
+  bstep c5 k5
+  bstep c4 k4
+  bstep c3 k3
+  bstep c2 k2
+  bstep c1 k1
+  bstep c0' k0
+  bstep ret kr
+  refine .pure fun _ _ _ => ⟨hcs, ?_, ?_⟩
+  · rw [kr]; exact e4
+  · have tx' : txAt mem = tx.v V := by rw [e1, h0]; rfl
+    have pool' : poolAt mem = pool.v V := by rw [e2, h2]; rfl
+    have a' : assetAt mem = V a.1.id := by rw [e3.1]; show _ = (mem (V four.id)).1; rw [h4]; rfl
+    rw [kr, tx', pool', a', ← show V cnt.id = V 14 by assumption]
+    simp only [List.range, List.range.loop, List.map_cons, List.map_nil, spineWord, spinePtr, k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13]
+    rfl
+
+theorem signedEntry_region : RegionSatisfiesContract ordersBook sponge (ordersContracts H Q) signedEntrySrc := by
+  apply regionSatisfiesContract_of_bwp
+  intro mem a0 a1 cs hcs V es₁ _ _ hvc
+  have ha : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
+  have hi : DW.v V (dwAt 6) = dgAt cs 4 := Dg.ext (hvc 4 (by decide)) (hvc 5 (by decide)) (hvc 6 (by decide)) (hvc 7 (by decide))
+  clear hvc
+  show SemBWP mem sponge _ V _ true _ es₁ signedEntryProg (fun r _ _ => cs.length = 8 ∧ OrdersFrom H Q mem (dgAt cs 4) (dgAt cs 0) Dg.zero 0#64 (V r.id))
+  rw [← ha, ← hi]
+  unfold signedEntryProg
+  dsimp only
+  bstep zero h0
+  bstep five h5
+  bstep x e1
+  bstep three h3
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) ?_).weaken ?_
+  · intro w hw
+    simp only [DW.wires, dwAt, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hw
+    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> omega
+  intro r _ _ _ ⟨_, _, c, _⟩
+  have c := c rfl rfl
+  dsimp only at c
+  rw [h3] at c
+  have c : OrdersFrom H Q mem (DW.v V (dwAt 6)) (DW.v V (dwAt 2)) (DW.v V ⟨zero, zero, zero, zero⟩) (V zero.id) (V r.id) := c.2
+  rw [dw0 h0, h0] at c
+  exact ⟨hcs, c⟩
+
+set_option maxHeartbeats 4000000 in
+/-- **A lane of an order.** -/
+theorem signedOrder_region (hs : IsComp H Q sponge) : RegionSatisfiesContract ordersBook sponge (ordersContracts H Q) signedOrderSrc := by
+  apply regionSatisfiesContract_of_bwp
+  intro mem a0 a1 cs hcs V es₁ _ _ hvc
+  have ha : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
+  have hi : DW.v V (dwAt 6) = dgAt cs 4 := Dg.ext (hvc 4 (by decide)) (hvc 5 (by decide)) (hvc 6 (by decide)) (hvc 7 (by decide))
+  have hf : DW.v V (dwAt 10) = dgAt cs 8 := Dg.ext (hvc 8 (by decide)) (hvc 9 (by decide)) (hvc 10 (by decide)) (hvc 11 (by decide))
+  have hc : V 14 = cs.getD 12 0#64 := hvc 12 (by decide)
+  clear hvc
+  show SemBWP mem sponge _ V _ true _ es₁ signedOrderProg (fun r _ _ => cs.length = 13 ∧ OrdersFrom H Q mem (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (cs.getD 12 0#64) (V r.id))
+  rw [← ha, ← hi, ← hf, ← hc]
+  unfold signedOrderProg
+  dsimp only
+  bstep p hp
+  refine (SemBWP.of_semWP (wp_arg1W _ (by wlt))).step ?_
+  intro n _ _ _ ⟨_, _, _, _, hn⟩
+  refine (SemBWP.of_semWP (wp_carryInW _ _ (by wlt))).step ?_
+  intro cnt _ _ _ ⟨_, _, _, _, hcnt⟩
+  bstep zero h0
+  bstep one h1
+  bstep two h2
+  bstep four h4
+  bfrag readD_bwp (by wlt) with tx i1
+  bfrag readD_bwp (by wlt) with pool i2
+  bstep a i3
+  bfrag readD_bwp (by wlt) with key i4
+  bstep p₁ i5
+  bfrag readD_bwp (by wlt) with com i6
+  bstep p₂ i7
+  bfrag readD_bwp (by wlt) with vk i8
+  bstep p₃ i9
+  bstep u i10
+  bstep p₄ i11
+  bstep o i12
+  bstep p₅ i13
+  bstep w i14
+  bstep p₆ i15
+  bstep f i16
+  bstep p₇ i17
+  bstep g i18
+  bstep p₈ i19
+  bstep k i20
+  bstep u1 r1
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, r2⟩
+  have r2 := r2 rfl
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, r3⟩
+  have r3 := r3 rfl
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, r4⟩
+  have r4 := r4 rfl
+  refine (SemBWP.of_semWP (wp_requireLeW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_, _, r5⟩
+  have r5 := r5 rfl
+  bstep some_ m1
+  bstep lo m2
+  refine (SemBWP.of_semWP (wp_requireLeW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_, _, r6⟩
+  have r6 := r6 rfl
+  bstep s m3
+  bstep out m4
+  bstep i₀ m5
+  bstep i₁ m6
+  bstep g₀ m7
+  bstep d1 m8
+  bstep d0 m9
+  bstep tag m10
+  have vz : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := dw0 h0
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with m q1
+  refine SemBWP.step (signedM_bwp (C := ordersContracts H Q) rfl rfl hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 (by decide)) ?_
+  intro _ _ _ _ ⟨_, q2⟩
+  obtain ⟨place, sg, path, sok⟩ := q2 rfl
+  bfrag chainM_bwp hs _ (by dlt) (by dall) with y q3
+  bfrag hashD_bwp hs (by dlt) (by dlt) with acc' q4
+  bfrag hashD_bwp hs (by dlt) (by dlt) with fills' q5
+  rename_i hacc _ _ _ _ hfills
+  bstep cnt' q6
+  bstep n' q7
+  bstep more q8
+  have hcar : ∀ {N : Nat}, cnt'.id < N → acc'.Lt N → fills'.Lt N → 10 ≤ N → ∀ x ∈ acc'.wires ++ DW.wires (dwAt 6) ++ fills'.wires ++ [cnt'], x.id < N := by
+    intro N h₁ ⟨_, _, _, _⟩ ⟨_, _, _, _⟩ _ x hx
+    simp only [DW.wires, dwAt, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> omega
+  refine bwp_withGuard_bind (by wlt) fun g₁ _ _ _ _ => ?_
+  bstep three t1
+  bstep p' t2
+  refine (bwp_callNextW (by wlt) (by wlt) (by wlt) (hcar (by wlt) (by dlt) (by dlt) (by omega))).weaken ?_
+  intro r _ _ _ ⟨_, _, t3, _⟩
+  bstep done t4
+  refine bwp_withGuard_bind (by wlt) fun g₂ _ _ _ _ => ?_
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) (hcar (by wlt) (by dlt) (by dlt) (by omega))).weaken ?_
+  intro e _ _ _ ⟨_, _, t5, _⟩
+  refine (SemBWP.of_semWP (wp_muxW (by wlt) (by wlt) (by wlt))).weaken ?_
+  intro ret _ _ _ ⟨_, _, _, t6⟩
+  refine ⟨hcs, ?_⟩
+  -- The order.
+  have tx' : tx.v V = txAt mem := by rw [i1, h0]; rfl
+  have pool' : pool.v V = poolAt mem := by rw [i2, h2]; rfl
+  have asset' : V a.1.id = assetAt mem := by rw [i3.1]; show (mem (V four.id)).1 = _; rw [h4]; rfl
+  let F : Filled := ⟨key.v V, com.v V, vk.v V, V u.1.id, V u.2.id, V o.1.id, V o.2.id, V w.1.id, V w.2.id, V f.1.id, V f.2.id⟩
+  simp only [List.map_cons, List.map_nil, vz, dwv, tx', pool', asset', m10, h0, h1] at q1 q3
+  rw [m1, maskOf_getLsbD_zero] at m2 m7 m8
+  rw [m3, maskOf_getLsbD_zero] at m5 m6
+  rw [h0] at m2 m4 m7 m8
+  have sw : ∀ {α : Type} (x y : α), (if decide (V w.2.id ≠ 0#64) = true then x else y) = if V w.2.id = 0#64 then y else x := fun x y => by
+    by_cases h : V w.2.id = 0#64 <;> simp [h]
+  have e0 : V d0.id = F.lamports := by rw [m9, m7, sw, m5, m4]; rfl
+  have e1 : V d1.id = F.tokens := by rw [m8, sw, m6, m4]; rfl
+  rw [e0, e1] at q3
+  have em : m.v V = chain H (F.blocks (DW.v V (dwAt 6)) (poolAt mem) (assetAt mem)) := q1.1
+  have ey : y.v V = chain H (F.leg (txAt mem) (DW.v V (dwAt 6)) (assetAt mem)) := q3.1
+  have good : F.Good H Q (DW.v V (dwAt 6)) (poolAt mem) (assetAt mem) := by
+    refine ⟨by rw [h2] at r1; exact r1, r2, r3, r4, fun nz => ?_, r5, place, q1.2, ⟨sg, path, by rw [← em]; exact sok⟩⟩
+    have nz' : V w.2.id ≠ 0#64 := nz
+    rw [m2, sw, ite_eq_right nz'] at r6
+    exact r6
+  have hq : ChainIn H Q Dg.zero (F.leg (txAt mem) (DW.v V (dwAt 6)) (assetAt mem)) := q3.2
+  rw [ey] at q4
+  have slip : DW.v V ⟨o.1, o.2, w.1, w.2⟩ = F.slip := rfl
+  rw [slip] at q5
+  rw [q8, maskOf_getLsbD_zero] at t6
+  have hcnt' : V cnt.id = V 14 := by assumption
+  by_cases last : V n'.id = 0#64
+  · have off : (V done.id).getLsbD 0 = true := by rw [t4, q8, maskOf_not_eq, maskOf_getLsbD_zero]; simp [last]
+    have t5 := t5 (by rw [off]; rfl) rfl
+    dsimp only at t5
+    rw [h4] at t5
+    have fin : OrdersEnd mem (acc'.v V) (fills'.v V) (V cnt'.id) (V e.id) := t5.2
+    have er : V ret.id = V e.id := by rw [t6]; simp [last]
+    rw [er]
+    refine ⟨[F], by simp, fun x m => by rw [List.mem_singleton.1 m]; exact good, fun x m => by rw [List.mem_singleton.1 m]; exact hq, ⟨q4.2, trivial⟩, ⟨q5.2, trivial⟩, ?_⟩
+    rw [q4.1, q5.1, q6, h1, hcnt'] at fin
+    exact fin
+  · have on : (V more.id).getLsbD 0 = true := by rw [q8, maskOf_getLsbD_zero]; simp [last]
+    have t3 := t3 (by rw [on]; rfl) rfl
+    dsimp only at t3
+    rw [t1] at t3
+    have rest : OrdersFrom H Q mem (DW.v V (dwAt 6)) (acc'.v V) (fills'.v V) (V cnt'.id) (V r.id) := t3.2
+    have er : V ret.id = V r.id := by rw [t6]; simp [last]
+    rw [er]
+    obtain ⟨l, _, all, legs, c1, c2, fin⟩ := rest
+    rw [q4.1] at c1 fin
+    rw [q5.1] at c2 fin
+    refine ⟨F :: l, by simp, List.forall_mem_cons.2 ⟨good, all⟩, List.forall_mem_cons.2 ⟨hq, legs⟩, ⟨q4.2, c1⟩, ⟨q5.2, c2⟩, ?_⟩
+    have count : V 14 + w64 (F :: l).length = V cnt'.id + w64 l.length := by
+      rw [q6, h1, hcnt', List.length_cons, Nat.add_comm l.length 1]
+      simp only [w64, BitVec.ofNat_add, BitVec.add_assoc]
+    rw [count]
+    exact fin
+
+/-! ## The book -/
+
+theorem ordersBook_anchors_ok : checkBookAnchors ordersBook 0 = true := by
+  apply PanZk.Zkvm.SemBookLookFree.checkBookAnchors_of_noLook <;> decide +kernel
+
+theorem ordersBook_regions (hs : IsComp H Q sponge) : ∀ src ∈ ordersBook.srcs, RegionSatisfiesContract ordersBook sponge (ordersContracts H Q) src := by
+  intro src m
+  simp only [ordersBook, List.mem_cons, List.not_mem_nil, or_false] at m
+  rcases m with rfl | rfl | rfl | rfl | rfl
+  · exact signedEntry_region
+  · exact step_region_here (.inl (by decide +kernel)) (by decide +kernel) (climb_region hs)
+  · exact step_region_here (.inr (by decide +kernel)) (by decide +kernel) (sig_region hs)
+  · exact signedOrder_region hs
+  · exact signedEnd_region
+
+/-- What a statement of the book says: `outs` are of some orders, one or more, on the account `pool` in the transaction `tx`, each good; and `post` is the chain `pre` with their
+legs. -/
+def OrdersSaid (H : Comp) (Q : Asked) (inst pre post : Dg) (outs : List Word) : Prop :=
+  ∃ (tx pool : Dg) (asset : Word) (l : List Filled), l ≠ [] ∧ (∀ o ∈ l, o.Good H Q inst pool asset) ∧ (∀ o ∈ l, ChainIn H Q Dg.zero (o.leg tx inst asset)) ∧
+    ChainIn H Q pre (l.map fun o => chain H (o.leg tx inst asset)) ∧ post = chainFrom H pre (l.map fun o => chain H (o.leg tx inst asset)) ∧
+    ChainIn H Q Dg.zero (l.map Filled.slip) ∧ outs = w64 l.length :: (tx.words ++ (pool.words ++ (asset :: (chain H (l.map Filled.slip)).words)))
+
+/-- **An accepted run of the book's semantics** from region `0` with status `0`: its public words say so (`OrdersSaid`). -/
+theorem ordersBook_semantics (hs : IsComp H Q sponge) (mem : Heap) (rec : SRec) (sem : BookSem ordersBook mem sponge rec) (entry : rec.region = 0#64) (ok : rec.status = 0#64) :
+    OrdersSaid H Q (dgAt rec.carry 4) (dgAt rec.carry 0) (recAt mem (mem rec.ret).1) ((List.range 14).map (spineWord mem (mem rec.ret).2)) := by
+  obtain ⟨l, ne, good, legs, c1, c2, e1, e2⟩ :=
+    (prove_sembook_sound ordersBook 0 ordersBook_anchors_ok sponge (ordersContracts H Q) (ordersBook_regions hs) mem rec sem entry ok).2
+  refine ⟨txAt mem, poolAt mem, assetAt mem, l, ne, good, legs, c1, e1, c2, ?_⟩
+  rw [e2, BitVec.zero_add]
+  rfl
+
+/-- **What an owner is sure of.** Unfilled, its account loses the fee and nothing else. Filled, it loses the amount of what it gives and the fee, and has the least it takes or more of
+what it gets. The amounts are the signed words of its leg. -/
+theorem Filled.Good.takes {inst pool : Dg} {asset : Word} {o : Filled} (g : o.Good H Q inst pool asset) :
+    (o.lamports = 0#64 - o.fee ∧ o.tokens = 0#64) ∨
+      (o.least.toNat ≤ o.paid.toNat ∧ ((o.sell = 1#64 ∧ o.lamports = o.paid - o.fee ∧ o.tokens = 0#64 - o.amount) ∨
+        (o.sell = 0#64 ∧ o.lamports = 0#64 - o.amount - o.fee ∧ o.tokens = o.paid))) := by
+  by_cases h : o.paid = 0#64
+  · exact .inl (by simp [Filled.lamports, Filled.tokens, h])
+  · refine .inr ⟨g.enough h, ?_⟩
+    have way := g.way
+    have : o.sell = 0#64 ∨ o.sell = 1#64 := by
+      rcases (show o.sell.toNat = 0 ∨ o.sell.toNat = 1 by omega) with e | e
+      · exact .inl (BitVec.eq_of_toNat_eq e)
+      · exact .inr (BitVec.eq_of_toNat_eq e)
+    rcases this with e | e
+    · exact .inr ⟨e, by simp [Filled.lamports, h, e], by simp [Filled.tokens, h, e]⟩
+    · exact .inl ⟨e, by simp [Filled.lamports, h, e], by simp [Filled.tokens, h, e]⟩
+
+#assert_std_axioms step_region_here signedEnd_region signedEntry_region signedOrder_region ordersBook_regions ordersBook_semantics Filled.Good.takes
+
+end PanZk.Zkvm.SolanaSquared.Book

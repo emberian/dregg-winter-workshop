@@ -869,44 +869,50 @@ theorem word_stream (mem : Heap) (m i : Nat) : TransparentMachine.word mem (2 * 
   unfold TransparentMachine.word heapStream
   rw [show (2 * m + i) / 2 = m + i / 2 by omega, show (2 * m + i) % 2 = i % 2 by omega, BitVec.zero_add, BitVec.ofNat_add]
 
-/-- **A checked child is a proof of the shape its key names.** Let `D` be the descriptor of a child `c` whose name is the key of
-the checked child `i`. Then either the fold read other words of the same name, which are given; or the child's part of the heap
-holds the streams of a proof of the shape `c`, whose statement is what the fold read as the child's. -/
-theorem kid_proof (fixed : Option Dg) (n : Nat) {mem : Heap} {dom : UInt8} {inst keys : Dg} {first cnt : Word} {i : Nat}
-    (h : KidChecked (fun c => BookSem (foldBook fixed n) mem (realSponge 12 dom) c) mem inst keys first cnt i)
-    (D : List Word) (c : Child) (hD : describes D c = true)
-    (hname : recAt mem (first + (kidKey mem i + kidKey mem i)) = dgS (fun j => (nameOf 12 D).getD j 0#64) 0) :
-    (readBy mem (kidBase mem i).toNat ≠ D ∧ nameOf 12 (readBy mem (kidBase mem i).toNat) = nameOf 12 D) ∨
-      ∃ S : Streams, IsProof c S ∧ ∀ j w, c.stated[j]? = some w → kidStream mem i (nameWords + j) = S 0 w := by
-  obtain ⟨f, f', hc⟩ := h.call
-  have hb : (kidBase mem i) = BitVec.ofNat 64 (kidBase mem i).toNat := (BitVec.ofNat_toNat ..).symm ▸ (by simp)
-  have hsum : BitVec.ofNat 64 ((kidBase mem i).toNat + (kidOut mem i).toNat) = kidBase mem i + kidOut mem i := by
+/-- **A part of the heap that the verifier returned on holds a proof of the shape its out record names**, in any book that has the one verifier. The part starts at the
+even cell `base`, and `D` is the descriptor of a child `c` whose name the out record has. Then either the run read other words of the same name, which are given; or the
+part holds the streams of a proof of the shape `c`, whose statement is what the out record has after the name. -/
+theorem called_proof {b : SemBook} (hb : IsMachine b) {mem : Heap} {dom : UInt8} {base out : Word} (even : base.getLsbD 0 = false) (low : base.toNat < 2 ^ 32)
+    (call : ∃ f f', BookSem b mem (realSponge 12 dom) ⟨0#64, 0#64, base, f, out, f', 0#64, []⟩) {D : List Word}
+    (name : dgS (heapStream mem (base + out)) 0 = dgS (fun j => (nameOf 12 D).getD j 0#64) 0) (c : Child) (hD : describes D c = true) :
+    (readBy mem base.toNat ≠ D ∧ nameOf 12 (readBy mem base.toNat) = nameOf 12 D) ∨
+      ∃ S : Streams, IsProof c S ∧ ∀ j w, c.stated[j]? = some w → heapStream mem (base + out) (nameWords + j) = S 0 w := by
+  obtain ⟨f, f', hc⟩ := call
+  have hbase : base = BitVec.ofNat 64 base.toNat := by simp
+  have hsum : BitVec.ofNat 64 (base.toNat + out.toNat) = base + out := by
     rw [BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.ofNat_toNat]; simp
-  have hw : ∀ w, TransparentMachine.word mem (2 * ((kidBase mem i).toNat + (kidOut mem i).toNat) + w) = kidStream mem i w :=
-    fun w => by rw [word_stream, hsum]; rfl
-  have h2 : 2 ∣ (kidBase mem i).toNat := by
-    have e := h.even
-    rw [BitVec.getLsbD, Nat.testBit_zero, decide_eq_false_iff_not] at e
+  have hw : ∀ w, TransparentMachine.word mem (2 * (base.toNat + out.toNat) + w) = heapStream mem (base + out) w :=
+    fun w => by rw [word_stream, hsum]
+  have h2 : 2 ∣ base.toNat := by
+    rw [BitVec.getLsbD, Nat.testBit_zero, decide_eq_false_iff_not] at even
     omega
-  have nm := h.name.trans hname
-  simp only [dgS, Dg.mk.injEq] at nm
-  rcases machine_sound (foldBook fixed n) (foldBook_is fixed n) mem dom (kidBase mem i).toNat (Nat.lt_trans h.low (by decide)) h2 _
-      ⟨hc, rfl, rfl, hb, rfl, rfl⟩ D c hD (fun j hj => by
+  simp only [dgS, Dg.mk.injEq] at name
+  rcases machine_sound b hb mem dom base.toNat (Nat.lt_trans low (by decide)) h2 _
+      ⟨hc, rfl, rfl, hbase, rfl, rfl⟩ D c hD (fun j hj => by
         rw [hw]
         have : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
         rcases this with rfl | rfl | rfl | rfl
-        · exact nm.1
-        · exact nm.2.1
-        · exact nm.2.2.1
-        · exact nm.2.2.2) with a | ⟨S, hS, hst⟩
+        · exact name.1
+        · exact name.2.1
+        · exact name.2.2.1
+        · exact name.2.2.2) with a | ⟨S, hS, hst⟩
   · exact Or.inl a
   · refine Or.inr ⟨S, hS, fun j w hj => ?_⟩
     rw [← hst j w hj, Nat.add_assoc, hw]
     rfl
 
+/-- **A checked child is a proof of the shape its key names** (`called_proof`): `D` is the descriptor of a child `c` whose name is the key of the checked child `i`. -/
+theorem kid_proof (fixed : Option Dg) (n : Nat) {mem : Heap} {dom : UInt8} {inst keys : Dg} {first cnt : Word} {i : Nat}
+    (h : KidChecked (fun c => BookSem (foldBook fixed n) mem (realSponge 12 dom) c) mem inst keys first cnt i)
+    (D : List Word) (c : Child) (hD : describes D c = true)
+    (hname : recAt mem (first + (kidKey mem i + kidKey mem i)) = dgS (fun j => (nameOf 12 D).getD j 0#64) 0) :
+    (readBy mem (kidBase mem i).toNat ≠ D ∧ nameOf 12 (readBy mem (kidBase mem i).toNat) = nameOf 12 D) ∨
+      ∃ S : Streams, IsProof c S ∧ ∀ j w, c.stated[j]? = some w → kidStream mem i (nameWords + j) = S 0 w :=
+  called_proof (foldBook_is fixed n) h.even h.low h.call (h.name.trans hname) c hD
+
 end Regions
 
 #assert_std_axioms kids_linked fold_is_run folded_is_run chain_region childM_bwp keyM_bwp keysM_bwp itemsM_bwp statementM_bwp
-  items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run foldBook_is foldBook_run proved_is_run kid_proof
+  items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run foldBook_is foldBook_run proved_is_run called_proof kid_proof
 
 end PanZk.Zkvm.SolanaSquared.Fold
