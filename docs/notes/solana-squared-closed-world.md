@@ -59,7 +59,7 @@ what crosses. This is an invariant of every step of `apply`. `Ideal` has no step
   memory has every fact that one way through a handler needs, and the runtime answers its calls, the handler ends well. The runtime lays out the accounts that a transaction names (`Vault/InputOf`), the walk goes through them
   (`Vault/Given.starts`), and `Vault/Carried.one_more` has the run as one more step of the program's life, with its `Turn` proved, after which the vault's books are those of a port that one move of the model led to. So `anyone_opens` a
   vault, on terms that a check of the instruction's bytes takes, `anyone_deposits`, `anyone_freezes` a vault whose time is over, and `anyone_reclaims`: an entry that no batch took goes back to whom it names, who has that much more
-  afterwards. `anyone_settles`: **strangers do not stop a settler.** Whoever holds a finished check of the next batch, which takes what is due and which pays no more than what came in, settles it, in a vault that takes batches of
+  afterwards; `anyone_claims` an exit of a settled batch, and by `anyone_escapes` an account of a frozen vault's last state is paid at its own address. `anyone_settles`: **strangers do not stop a settler.** Whoever holds a finished check of the next batch, which takes what is due and which pays no more than what came in, settles it, in a vault that takes batches of
   entries alone. Lamports that somebody sent to the address of an account that is to be made stop none of them.
 
   `Vault/Witness.a_whole_life` shows that the premises are met together, by a world with a vault: on one chain, for any hash, a vault opens, takes five lamports, ends and gives them back, by four runs of the emitted file.
@@ -69,7 +69,7 @@ what crosses. This is an invariant of every step of `apply`. `Ideal` has no step
 
   What they do not say. **That the units of a transaction are enough** is a premise of each (`Affords`), measured by the tests and not proved: the compiler's theorem says that a run ends well or for want of units, and counts neither.
   A settlement where the stakers certify or a committee signs has no such theorem, for its signatures and the chain's tip are not gone through, and the life that was shown has no settled batch in it. Two settlers can hold checks of two next batches:
-  the first that lands makes the other's one of the past. An exit and an account's way out go through as handlers (`claim_accepted`, `escape_accepted`) and are not yet transactions. Nothing is said of an exit to whoever settled, of an account of a
+  the first that lands makes the other's one of the past. Nothing is said of an exit to whoever settled, of an account of a
   key, or of an account's way home; nor that the record of an entry which nobody closed is still there. After the program the runtime asks once more: an address that has nothing yet cannot be paid less than what an empty account must
   hold, so a small payment to one waits until somebody funds it. `Life` has that run all the same.
 
