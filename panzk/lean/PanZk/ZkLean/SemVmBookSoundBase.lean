@@ -883,6 +883,112 @@ elab "sop_close" : tactic => withMainContext do
 
 end HypSimpElab
 
+/-! ## Packed arguments, and guards read as propositions -/
+
+/-- Bit `i` of a 64-bit literal below `2 ^ i` is clear. -/
+theorem getLsbD_ofNat_false_of_lt {n i : Nat} (hi : i < 64) (h : n < 2 ^ i) :
+    (BitVec.ofNat 64 n).getLsbD i = false := by
+  rw [BitVec.getLsbD_ofNat]
+  simp only [hi, decide_true, Bool.true_and, Nat.testBit_lt_two_pow h]
+
+/-- Bit `i` of the low-`k`-bit mask. -/
+theorem getLsbD_mask_pow2 (k i : Nat) (_hk : k ≤ 64) (hi : i < 64) :
+    (BitVec.ofNat 64 (2 ^ k - 1)).getLsbD i = decide (i < k) := by
+  rw [BitVec.getLsbD_ofNat]
+  simp only [hi, decide_true, Bool.true_and, Nat.testBit_two_pow_sub_one]
+
+/-- The three fields of a word `kind | depth << 8 | base << 16`. -/
+theorem pack_kind_depth_base (kind depth baseIdx : Nat)
+    (hk : kind < 4) (hd : depth < 30) (hb : baseIdx < 2 ^ 31) :
+    let a0 := (BitVec.ofNat 64 kind ||| ((BitVec.ofNat 64 depth) <<< 8)) ||| ((BitVec.ofNat 64 baseIdx) <<< 16)
+    (a0 &&& 0xFF#64) = BitVec.ofNat 64 kind ∧
+    ((a0 >>> 8) &&& 0xFF#64) = BitVec.ofNat 64 depth ∧
+    ((a0 >>> 16) &&& 0xFFFFFFFF#64) = BitVec.ofNat 64 baseIdx := by
+  dsimp only
+  have hm8 : (0xFF#64 : BitVec 64) = BitVec.ofNat 64 (2 ^ 8 - 1) := by decide
+  have hm32 : (0xFFFFFFFF#64 : BitVec 64) = BitVec.ofNat 64 (2 ^ 32 - 1) := by decide
+  refine ⟨?_, ?_, ?_⟩
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [hm8]
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft,
+      getLsbD_mask_pow2 8 i (by decide) hi, hi, decide_true, Bool.true_and]
+    by_cases h8 : i < 8
+    · have h16 : i < 16 := by omega
+      simp [h8, h16]
+    · have hpow : 4 < 2 ^ i :=
+        Nat.lt_of_lt_of_le (by decide : 4 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) (by omega))
+      rw [getLsbD_ofNat_false_of_lt hi (Nat.lt_trans hk hpow)]
+      simp [h8]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [hm8]
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or,
+      BitVec.getLsbD_shiftLeft, getLsbD_mask_pow2 8 i (by decide) hi]
+    by_cases h8 : i < 8
+    · have h8i : 8 + i < 64 := by omega
+      have hge8 : ¬ (8 + i < 8) := by omega
+      have hlt16 : 8 + i < 16 := by omega
+      have hpow8 : 4 < 2 ^ (8 + i) :=
+        Nat.lt_of_lt_of_le (by decide : 4 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) (by omega))
+      rw [getLsbD_ofNat_false_of_lt h8i (Nat.lt_trans hk hpow8)]
+      simp [h8, h8i, hge8, hlt16]
+    · have hpow : 30 < 2 ^ i :=
+        Nat.lt_of_lt_of_le (by decide : 30 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) (by omega))
+      rw [getLsbD_ofNat_false_of_lt hi (Nat.lt_trans hd hpow)]
+      simp [h8]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [hm32]
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or,
+      BitVec.getLsbD_shiftLeft, getLsbD_mask_pow2 32 i (by decide) hi]
+    by_cases h32 : i < 32
+    · have h16i : 16 + i < 64 := by omega
+      have hge8 : ¬ (16 + i < 8) := by omega
+      have hge16 : ¬ (16 + i < 16) := by omega
+      have hpow16 : 4 < 2 ^ (16 + i) :=
+        Nat.lt_of_lt_of_le (by decide : 4 < 2 ^ 16) (Nat.pow_le_pow_right (by decide) (by omega))
+      have hpowD : 30 < 2 ^ (8 + i) :=
+        Nat.lt_of_lt_of_le (by decide : 30 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) (by omega))
+      have hSub8 : 16 + i - 8 = 8 + i := by omega
+      rw [getLsbD_ofNat_false_of_lt h16i (Nat.lt_trans hk hpow16), hSub8,
+          getLsbD_ofNat_false_of_lt (by omega) (Nat.lt_trans hd hpowD)]
+      simp [h32, h16i, hge8, hge16]
+    · have hpow : 2 ^ 31 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
+      rw [getLsbD_ofNat_false_of_lt hi (Nat.lt_of_lt_of_le hb hpow)]
+      simp [h32]
+
+/-- The two fields of `kind | i << 16`, the argument of a table's lane at row `i`. -/
+theorem table_arg {kind i : Nat} (hk : kind < 4) (hi : i < 2 ^ 31) :
+    (BitVec.ofNat 64 kind ||| BitVec.ofNat 64 i <<< 16) &&& 0xFF#64 = BitVec.ofNat 64 kind ∧
+    ((BitVec.ofNat 64 kind ||| BitVec.ofNat 64 i <<< 16) >>> 16) &&& 0xFFFFFFFF#64 = BitVec.ofNat 64 i := by
+  have h := pack_kind_depth_base kind 0 i hk (by decide) hi
+  dsimp only at h
+  rw [show BitVec.ofNat 64 kind ||| BitVec.ofNat 64 0 <<< 8 = BitVec.ofNat 64 kind by simp] at h
+  exact ⟨h.1, h.2.2⟩
+
+theorem maskOf_eq_zero_iff (b : Bool) : maskOf b = 0#64 ↔ b = false := by
+  cases b <;> simp [maskOf]
+
+theorem maskOf_and_maskOf (a b : Bool) : maskOf a &&& maskOf b = maskOf (a && b) := by
+  cases a <;> cases b <;> decide
+
+/-- Reads the guard and mux wires `sop_prune_wires` leaves as propositions about heap words, and
+drops what the guards already decide. -/
+macro "zl_words" : tactic => `(tactic|
+  simp only [muxVal64, isZeroMask64, neZeroMask64, ltuMask64, maskOf_or_maskOf, maskOf_not_eq,
+    maskOf_and_maskOf, maskOf_getLsbD_zero, maskOf_eq_zero_iff,
+    BitVec.xor_eq_zero_iff, decide_eq_true_eq, decide_eq_false_iff_not, Bool.or_eq_true, Bool.and_eq_true,
+    Bool.not_eq_true', Bool.not_eq_false', ne_eq] at *)
+
+/-- Rewrites with the listed facts wherever they decide a guard. -/
+syntax "zl_fire" "[" Lean.Parser.Tactic.simpLemma,* "]" (Lean.Parser.Tactic.location)? : tactic
+macro_rules
+  | `(tactic| zl_fire [$hs,*] $[$l]?) => `(tactic|
+      simp only [$hs,*, BitVec.reduceEq, ↓reduceIte, not_true_eq_false, not_false_eq_true, decide_true,
+        decide_false, Bool.true_and, Bool.and_true, Bool.false_and, Bool.and_false, Bool.true_or, Bool.or_true,
+        Bool.false_or, Bool.or_false, Bool.not_true, Bool.not_false, Bool.false_eq_true,
+        true_and, and_true, false_and, and_false,
+        true_or, or_true, false_or, or_false, forall_const, false_implies, imp_false,
+        true_implies, implies_true] $[$l]?)
+
 end PanZk.ZkLean.SemVmBookSound
 
 #assert_std_axioms

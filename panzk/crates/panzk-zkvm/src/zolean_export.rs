@@ -11038,8 +11038,8 @@ mod tests {
             .execute(&base_env.holo)
             .expect("R_23 permits large elimination on 1-ctor Prop CustomPropUnit");
 
-        // Ensure `zklean_semvm_program` has 24 regions (`R_0..R_23`).
-        assert_eq!(zklean_semvm_program().regions().len(), 24);
+        // Ensure `zklean_semvm_program` has 25 regions (`R_0..R_24`).
+        assert_eq!(zklean_semvm_program().regions().len(), 25);
     }
 
     #[test]

@@ -4,8 +4,8 @@ import PanZk.ZkLean.ZkLeanRegionsRoot
 /-!
 # `PanZk.ZkLean.ZkLeanTablesOk`: an accepted root certifies the tables and names the environment
 
-`R_0` calls the table builder at the bundle's depths, and the builder calls a certifying region at
-every slot below the table's count and compares what it returns with the slot. So every slot of the
+`R_0` calls `R_4` at the first row of each table, and `R_4` calls a certifying region at every slot
+below the table's count, one lane a slot, and compares what it returns with the slot. So every slot of the
 level and expression tables is a checked row (`lvlTable_ok`, `exprTable_ok`), every slot of the cut
 table is the record of some fact region (`cuts_derived`), and every environment leaf the run opened is
 an entry of the tree that the header's root commits to (`envLeafSound_of_tree`).
@@ -70,104 +70,6 @@ theorem cnt16_lt (x : BitVec 64) : (x &&& 0xFFFF#64).toNat < 65536 := by
   rw [BitVec.toNat_and, show (0xFFFF#64 : BitVec 64).toNat = 2 ^ 16 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]
   omega
 
-section Tables
-variable {H : Sponge64} {Q : Block64 → Prop} {mem : Heap} {b : BitVec 64}
-
-/-- A derivable record without a trap carries nothing: it is a call in the sense of `Called`. -/
-theorem ran_called {c : SRec} (h : Ran H Q mem c) (hs : c.status = 0#64) :
-    Called (Ran H Q mem) c.region c.arg0 c.arg1 c.ret := by
-  obtain ⟨r, a0, a1, f, ret, f', st, cs⟩ := c
-  dsimp only at hs ⊢
-  subst hs
-  have hcs : cs = [] := by
-    cases h with
-    | mk _ calls hruns _ =>
-      obtain ⟨src, hsrc, _, hcl, _⟩ := hruns
-      have hnc : src.ncarry = 0 := by simpa using List.all_eq_true.mp zkLeanSemBook_ncarry src hsrc
-      exact List.eq_nil_of_length_eq_zero (hcl.trans hnc)
-  subst hcs
-  exact ⟨f, f', h⟩
-
-/-- Every slot of table `kind` below its count is certified by a call the run made. -/
-theorem slots_certified (kind : Nat) (hk : kind < 4) {ret : BitVec 64} (depth cnt : Nat)
-    (hD : depth = if kind = 0 then (((mem (b + 10#64)).1 >>> 8) &&& 0xFF#64).toNat
-      else if kind = 1 then (((mem (b + 10#64)).1 >>> 16) &&& 0xFF#64).toNat
-      else if kind = 2 then (((mem (b + 10#64)).1 >>> 24) &&& 0xFF#64).toNat
-      else (((mem (b + 10#64)).1 >>> 32) &&& 0xFF#64).toNat)
-    (hC : cnt = if kind = 0 then ((mem (b + 10#64)).2 &&& 0xFFFF#64).toNat
-      else if kind = 1 then (((mem (b + 10#64)).2 >>> 16) &&& 0xFFFF#64).toNat
-      else if kind = 2 then (((mem (b + 10#64)).2 >>> 32) &&& 0xFFFF#64).toNat
-      else ((mem (b + 10#64)).2 >>> 48).toNat)
-    (h : Called (Ran H Q mem) 4#64 (BitVec.ofNat 64 kind ||| (BitVec.ofNat 64 depth) <<< 8) b ret) :
-    ∀ i < cnt, ZkLeanTableSlotCertified mem b (Ran H Q mem) kind cnt i 0#64 := by
-  have hfz := (zlBuildTableTree_freezes_certifiedTable mem b (Ran H Q mem)
-    (fun c hr hs hc => by
-      have hc' := ran_called hc hs
-      rw [hr] at hc'
-      exact ran_tree hc')
-    0#64 kind hk (mem (b + 10#64)).1 (mem (b + 10#64)).2 rfl depth cnt hD hC (ran_tree h)).2.2
-  exact fun i hi => hfz i hi
-
-theorem lvlTable_ok (h : nLvl mem b ≠ 0 →
-    ∃ r, Called (Ran H Q mem) 4#64 ((((mem (b + 10#64)).1 >>> 8) &&& 0xFF#64) <<< 8) b r) : LvlTableOk H Q mem b := by
-  intro i hi
-  obtain ⟨r, hr⟩ := h (by omega)
-  have hs := slots_certified (H := H) (Q := Q) 0 (by decide) (((mem (b + 10#64)).1 >>> 8) &&& 0xFF#64).toNat (nLvl mem b) rfl rfl
-    (by rw [bv64_ofNat_toNat, show (BitVec.ofNat 64 0 : BitVec 64) = 0#64 from rfl, BitVec.zero_or]; exact hr) i hi hi
-  obtain ⟨hreg, hix, f1, cp, f2, hc, _, hD, hH⟩ := hs.1 rfl
-  rw [hreg] at hc
-  have hcert := ran_lvl ⟨f1, f2, hc⟩
-  unfold LvlCert at hcert
-  have hidx : (lo32 (mem (mem ((mem (mem (b + 11#64)).1).1 + BitVec.ofNat 64 i)).2).1).toNat = i := by
-    have : i < 65536 := Nat.lt_trans hi (cnt16_lt _)
-    refine (congrArg BitVec.toNat hix).trans ?_
-    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-  simp only [↓reduceIte] at hcert hD hH
-  rw [hidx, hD, hH] at hcert
-  exact hcert.mono fun c p hlt hop => openLvl (ran_openEntry hop) hlt
-
-theorem exprTable_ok (h : ∃ r, Called (Ran H Q mem) 4#64 (1#64 ||| (((mem (b + 10#64)).1 >>> 16) &&& 0xFF#64) <<< 8) b r) :
-    ExprTableOk H Q (EnvLeaf H Q (Ran H Q mem) mem b) mem b := by
-  intro i hi
-  obtain ⟨r, hr⟩ := h
-  have hs := slots_certified (H := H) (Q := Q) 1 (by decide) (((mem (b + 10#64)).1 >>> 16) &&& 0xFF#64).toNat (nExpr mem b) rfl rfl
-    (by rw [bv64_ofNat_toNat]; exact hr) i hi hi
-  obtain ⟨hreg, hix, f1, cp, f2, hc, _, hD, hH⟩ := hs.2.1 rfl
-  have hcert : ExprCert H Q (Ran H Q mem) mem (mem ((mem (mem (b + 11#64)).1).2 + BitVec.ofNat 64 i)).2 b cp := by
-    rcases hreg with hreg | hreg <;> rw [hreg] at hc
-    · exact ran_leaf ⟨f1, f2, hc⟩
-    · exact ran_node ⟨f1, f2, hc⟩
-  unfold ExprCert at hcert
-  have hidx : (lo32 (mem (mem ((mem (mem (b + 11#64)).1).2 + BitVec.ofNat 64 i)).2).1).toNat = i := by
-    have : i < 65536 := Nat.lt_trans hi (cnt16_lt _)
-    refine (congrArg BitVec.toNat hix).trans ?_
-    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-  rw [hidx] at hcert
-  replace hcert := hD ▸ hH ▸ hcert
-  refine hcert.mono (fun c p hlt hop => ?_) (fun c p hlt hop => openLvl (ran_openEntry hop) hlt)
-  have := (ran_openEntry hop).2.1 (hi32_of_lt hlt)
-  rwa [lo32_of_lt hlt] at this
-
-/-- A fact record the run derived: some fact region returned it. -/
-def Derived (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (b : BitVec 64) (r : Hash256) : Prop :=
-  ∃ reg adv ret, FactRegion reg ∧ Called (Ran H Q mem) reg adv b ret ∧ readHash4 mem ret = r
-
-/-- **Every slot of the cut table holds a derived record.** -/
-theorem cuts_derived (h : nCut mem b ≠ 0 →
-      ∃ r, Called (Ran H Q mem) 4#64 (2#64 ||| (((mem (b + 10#64)).1 >>> 24) &&& 0xFF#64) <<< 8) b r) :
-    ∀ i : BitVec 64, i.toNat < nCut mem b → Derived H Q mem b (readHash4 mem (cutPtr mem b i)) := by
-  intro i hi
-  obtain ⟨r, hr⟩ := h (by omega)
-  have hs := slots_certified (H := H) (Q := Q) 2 (by decide) (((mem (b + 10#64)).1 >>> 24) &&& 0xFF#64).toNat (nCut mem b) rfl rfl
-    (by rw [bv64_ofNat_toNat]; exact hr) i.toNat hi hi
-  obtain ⟨hreg, f1, fp, f2, hc, _, hF⟩ := hs.2.2 rfl
-  simp only [bv64_ofNat_toNat] at hF
-  exact ⟨_, _, fp, hreg, ⟨f1, f2, hc⟩, hF⟩
-
-end Tables
-
-/-! ## The environment -/
-
 theorem meta_unpack {x y : BitVec 64} (hx : x.toNat < 256) :
     (x ||| (y &&& 0xFF#64) <<< 8) &&& 0xFF#64 = x ∧ (x ||| (y &&& 0xFF#64) <<< 8) >>> 8 = y &&& 0xFF#64 := by
   have hm8 : (0xFF#64 : BitVec 64) = BitVec.ofNat 64 (2 ^ 8 - 1) := by decide
@@ -193,6 +95,105 @@ theorem meta_unpack {x y : BitVec 64} (hx : x.toNat < 256) :
       have h2 : ¬ i + 8 < 8 := by omega
       simp [h8, h1, h2]
     · simp [h8]
+
+section Tables
+variable {H : Sponge64} {Q : Block64 → Prop} {mem : Heap} {b : BitVec 64}
+
+/-- A derivable record without a trap carries nothing: it is a call in the sense of `Called`. -/
+theorem ran_called {c : SRec} (h : Ran H Q mem c) (hs : c.status = 0#64) :
+    Called (Ran H Q mem) c.region c.arg0 c.arg1 c.ret := by
+  obtain ⟨r, a0, a1, f, ret, f', st, cs⟩ := c
+  dsimp only at hs ⊢
+  subst hs
+  have hcs : cs = [] := by
+    cases h with
+    | mk _ calls hruns _ =>
+      obtain ⟨src, hsrc, _, hcl, _⟩ := hruns
+      have hnc : src.ncarry = 0 := by simpa using List.all_eq_true.mp zkLeanSemBook_ncarry src hsrc
+      exact List.eq_nil_of_length_eq_zero (hcl.trans hnc)
+  subst hcs
+  exact ⟨f, f', h⟩
+
+/-- **Every slot of a table below its count is certified** by a call the run made, when the root called for the table: at row 0,
+with a word above the kind that `R_4` does not read. -/
+theorem slots_certified {kind : Nat} (hk : kind < 3) {x ret : BitVec 64}
+    (h : Called (Ran H Q mem) 4#64 (BitVec.ofNat 64 kind ||| (x &&& 0xFF#64) <<< 8) b ret) :
+    ∀ i < tableCount mem b kind, SlotCertified mem b (Ran H Q mem) kind (BitVec.ofNat 64 i) := by
+  have hkn : (BitVec.ofNat 64 kind).toNat = kind := by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  obtain ⟨hkind, hrest⟩ := meta_unpack (x := BitVec.ofNat 64 kind) (y := x) (by rw [hkn]; omega)
+  have hidx : ((BitVec.ofNat 64 kind ||| (x &&& 0xFF#64) <<< 8) >>> 16) &&& 0xFFFFFFFF#64 = BitVec.ofNat 64 0 := by
+    have hx : (x &&& 0xFF#64).toNat < 256 := by
+      rw [BitVec.toNat_and]; exact Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
+    have h0 : (BitVec.ofNat 64 kind ||| (x &&& 0xFF#64) <<< 8) >>> 16 = 0#64 := by
+      apply BitVec.eq_of_toNat_eq
+      have := congrArg BitVec.toNat hrest
+      rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at this ⊢
+      show _ = 0
+      omega
+    rw [h0]; decide
+  have hcnt : tableCount mem b kind < 65536 := by
+    unfold tableCount; split
+    · exact cnt16_lt _
+    · split <;> exact cnt16_lt _
+  exact fun i hi => table_certified (fun h => ran_table h) hk hcnt _ 0 rfl (by decide) hkind hidx h i (Nat.zero_le i) hi
+
+theorem lvlTable_ok (h : nLvl mem b ≠ 0 →
+    ∃ r, Called (Ran H Q mem) 4#64 ((((mem (b + 10#64)).1 >>> 8) &&& 0xFF#64) <<< 8) b r) : LvlTableOk H Q mem b := by
+  intro i hi
+  obtain ⟨r, hr⟩ := h (by omega)
+  have hs := slots_certified (H := H) (Q := Q) (kind := 0) (by decide) (x := (mem (b + 10#64)).1 >>> 8)
+    (by rw [show (BitVec.ofNat 64 0 : BitVec 64) = 0#64 from rfl, BitVec.zero_or]; exact hr) i hi
+  obtain ⟨hreg, hix, cp, hc, _, hD, hH⟩ := hs.1 rfl
+  rw [hreg] at hc
+  have hcert := ran_lvl hc
+  unfold LvlCert at hcert
+  have hidx : (lo32 (mem (mem ((mem (mem (b + 11#64)).1).1 + BitVec.ofNat 64 i)).2).1).toNat = i := by
+    have : i < 65536 := Nat.lt_trans hi (cnt16_lt _)
+    refine (congrArg BitVec.toNat hix).trans ?_
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  simp only [↓reduceIte] at hcert hD hH
+  rw [hidx, hD, hH] at hcert
+  exact hcert.mono fun c p hlt hop => openLvl (ran_openEntry hop) hlt
+
+theorem exprTable_ok (h : ∃ r, Called (Ran H Q mem) 4#64 (1#64 ||| (((mem (b + 10#64)).1 >>> 16) &&& 0xFF#64) <<< 8) b r) :
+    ExprTableOk H Q (EnvLeaf H Q (Ran H Q mem) mem b) mem b := by
+  intro i hi
+  obtain ⟨r, hr⟩ := h
+  have hs := slots_certified (H := H) (Q := Q) (kind := 1) (by decide) (x := (mem (b + 10#64)).1 >>> 16) hr i hi
+  obtain ⟨hreg, hix, cp, hc, _, hD, hH⟩ := hs.2.1 rfl
+  have hcert : ExprCert H Q (Ran H Q mem) mem (mem ((mem (mem (b + 11#64)).1).2 + BitVec.ofNat 64 i)).2 b cp := by
+    rcases hreg with hreg | hreg <;> rw [hreg] at hc
+    · exact ran_leaf hc
+    · exact ran_node hc
+  unfold ExprCert at hcert
+  have hidx : (lo32 (mem (mem ((mem (mem (b + 11#64)).1).2 + BitVec.ofNat 64 i)).2).1).toNat = i := by
+    have : i < 65536 := Nat.lt_trans hi (cnt16_lt _)
+    refine (congrArg BitVec.toNat hix).trans ?_
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  rw [hidx] at hcert
+  replace hcert := hD ▸ hH ▸ hcert
+  refine hcert.mono (fun c p hlt hop => ?_) (fun c p hlt hop => openLvl (ran_openEntry hop) hlt)
+  have := (ran_openEntry hop).2.1 (hi32_of_lt hlt)
+  rwa [lo32_of_lt hlt] at this
+
+/-- A fact record the run derived: some fact region returned it. -/
+def Derived (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (b : BitVec 64) (r : Hash256) : Prop :=
+  ∃ reg adv ret, FactRegion reg ∧ Called (Ran H Q mem) reg adv b ret ∧ readHash4 mem ret = r
+
+/-- **Every slot of the cut table holds a derived record.** -/
+theorem cuts_derived (h : nCut mem b ≠ 0 →
+      ∃ r, Called (Ran H Q mem) 4#64 (2#64 ||| (((mem (b + 10#64)).1 >>> 24) &&& 0xFF#64) <<< 8) b r) :
+    ∀ i : BitVec 64, i.toNat < nCut mem b → Derived H Q mem b (readHash4 mem (cutPtr mem b i)) := by
+  intro i hi
+  obtain ⟨r, hr⟩ := h (by omega)
+  have hs := slots_certified (H := H) (Q := Q) (kind := 2) (by decide) (x := (mem (b + 10#64)).1 >>> 24) hr i.toNat hi
+  obtain ⟨hreg, fp, hc, _, hF⟩ := hs.2.2 rfl
+  simp only [bv64_ofNat_toNat] at hF
+  exact ⟨_, _, fp, hreg, hc, hF⟩
+
+end Tables
+
+/-! ## The environment -/
 
 theorem meta_inj {x x' y y' : BitVec 64} (hx : x.toNat < 256) (hx' : x'.toNat < 256)
     (h : x ||| (y &&& 0xFF#64) <<< 8 = x' ||| (y' &&& 0xFF#64) <<< 8) : x = x' ∧ y &&& 0xFF#64 = y' &&& 0xFF#64 := by

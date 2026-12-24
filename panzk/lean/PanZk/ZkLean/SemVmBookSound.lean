@@ -25,7 +25,7 @@ collision/preimage escape clause to trace-scoped finite-query predicates (`Colli
 -/
 
 #assert_std_axioms
-  PanZk.ZkLean.SemVmBookSound.zlBuildTableTreeSrc_eval_sound
+  PanZk.ZkLean.SemVmBookSound.zlCheckTableSrc_eval_sound
   PanZk.ZkLean.SemVmBookSound.zlCheckStructuralSrc_eval_sound
   PanZk.ZkLean.SemVmBookSound.zlCheckNatMulSrc_row
   PanZk.ZkLean.SemVmBookSound.zlCheckDefeqSrc_eval_sound

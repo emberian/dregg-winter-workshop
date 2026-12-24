@@ -2,7 +2,7 @@
 
 An account of the ledger belongs to a verifier. Usually a verifier can be replaced only by a key that somebody holds, and then that somebody can take everything. Here an account can also say what every later verifier must keep, and take a new one on a proof that it does.
 
-The proof is checked by `.zolean`: Lean 4's kernel rules as a program of the VM, in 24 regions, so that a zero-knowledge proof can say "this theorem has a proof in Lean". 
+The proof is checked by `.zolean`: Lean 4's kernel rules as a program of the VM, in 25 regions, so that a zero-knowledge proof can say "this theorem has a proof in Lean". 
 
 ## An identity that names no verifier
 

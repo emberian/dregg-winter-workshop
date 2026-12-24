@@ -4740,14 +4740,14 @@ impl ZoleanSmoothBucket {
         };
         let mut region_lane_vars: Vec<u8> =
             exec.activation_counts.iter().map(|&c| raw_lv(c)).collect();
-        if region_lane_vars.len() == 24 {
-            // `zkLeanSemBook` (24 regions `R_0..R_23`):
-            // - Control/rare & custom-inductive regions `{0, 3, 14, 15, 16, 17..23}` quantized to coarse 3-bit tiers `{3, 6, 9, ...}`
+        if region_lane_vars.len() == 25 {
+            // `zkLeanSemBook` (25 regions `R_0..R_24`):
+            // - Control/rare, custom-inductive & port regions `{0, 3, 14, 15, 16, 17..24}` quantized to coarse 3-bit tiers `{3, 6, 9, ...}`
             // - Judgement rule regions `{8, 9, 10, 11}` in 2-bit tiers, at most two tiers below the largest
             // - Table/AST/lookup regions `{1, 2, 4, 5, 6, 7, 12, 13}` unified in 2-bit tiers!
             let own = [8usize, 9, 10, 11].map(|k| region_lane_vars[k]);
             region_lane_vars[8..12].copy_from_slice(&lean_rule_tiers(own));
-            for k in [0usize, 3, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] {
+            for k in [0usize, 3, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] {
                 region_lane_vars[k] = quant3(region_lane_vars[k]);
             }
             for k in [1usize, 2, 4, 5, 6, 7, 12, 13] {

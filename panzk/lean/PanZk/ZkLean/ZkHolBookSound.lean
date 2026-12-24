@@ -387,7 +387,7 @@ theorem zkHolSemBook_all_regions_satisfy (H : Sponge64) (QRun : Block64 → Prop
   · exact zhRootSrc_satisfies H QRun
   · exact zlMerkleClimbSrc_satisfies H QRun
   · exact zlMerkleOpenSrc_satisfies H QRun
-  · exact zhBuildTreeSrc_satisfies H QRun
+  · exact zhCheckTableSrc_satisfies H QRun
   · exact zhNodeSrc_satisfies H QRun
   · exact zhSortSrc_satisfies H QRun
   · exact zhMemoSrc_satisfies H QRun

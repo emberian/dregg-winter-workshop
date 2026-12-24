@@ -65,29 +65,4 @@ theorem lo32_of_lt {x : BitVec 64} (h : x.toNat < 2 ^ 32) : lo32 x = x := by
   rw [BitVec.toNat_and, show (0xFFFFFFFF#64 : BitVec 64).toNat = 2 ^ 32 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]
   omega
 
-theorem maskOf_eq_zero_iff (b : Bool) : maskOf b = 0#64 ↔ b = false := by
-  cases b <;> simp [maskOf]
-
-theorem maskOf_and_maskOf (a b : Bool) : maskOf a &&& maskOf b = maskOf (a && b) := by
-  cases a <;> cases b <;> decide
-
-/-- Reads the guard and mux wires `sop_prune_wires` leaves as propositions about heap words, and
-drops what the guards already decide. -/
-macro "zl_words" : tactic => `(tactic|
-  simp only [muxVal64, isZeroMask64, neZeroMask64, ltuMask64, maskOf_or_maskOf, maskOf_not_eq,
-    maskOf_and_maskOf, maskOf_getLsbD_zero, maskOf_eq_zero_iff,
-    BitVec.xor_eq_zero_iff, decide_eq_true_eq, decide_eq_false_iff_not, Bool.or_eq_true, Bool.and_eq_true,
-    Bool.not_eq_true', Bool.not_eq_false', ne_eq] at *)
-
-/-- Rewrites with the listed facts wherever they decide a guard. -/
-syntax "zl_fire" "[" Lean.Parser.Tactic.simpLemma,* "]" (Lean.Parser.Tactic.location)? : tactic
-macro_rules
-  | `(tactic| zl_fire [$hs,*] $[$l]?) => `(tactic|
-      simp only [$hs,*, BitVec.reduceEq, ↓reduceIte, not_true_eq_false, not_false_eq_true, decide_true,
-        decide_false, Bool.true_and, Bool.and_true, Bool.false_and, Bool.and_false, Bool.true_or, Bool.or_true,
-        Bool.false_or, Bool.or_false, Bool.not_true, Bool.not_false, Bool.false_eq_true,
-        true_and, and_true, false_and, and_false,
-        true_or, or_true, false_or, or_false, forall_const, false_implies, imp_false,
-        true_implies, implies_true] $[$l]?)
-
 end PanZk.ZkLean.SemVmBookSound

@@ -26,7 +26,7 @@ proof-carrying `.zolean` theorem certificates native inside `sem_vm`:
    Links private proof witnesses across separate `.zolean` ZKPs via salted 48-byte
    `TurboShake12("DRGLINK/BUS/v1" || ...)` commitments (`modusPonens_busLink48_sound_on`,
    non-vacuous trace-scoped `SpongeInjOn` / `CollisionAmong` security).
-5. **Narrow Ragged `zkLeanSemBook` (24 Regions) & Universal Rule-Hiding `zkHolSemBook` (12 Regions):**
+5. **Narrow Ragged `zkLeanSemBook` (25 Regions) & Universal Rule-Hiding `zkHolSemBook` (12 Regions):**
    Compiled directly by `SemVmRegionsEmit.SemReg.compile` into canonical `SVB6` `.sembook` artifacts
    with narrow specialized lanes (`R_eq_struct` = `27` words vs `284` words/fact in `SlabEmit.lean`
    — `10.5×` shrink!, and universal `zkhol_semvm.sembook` vs `7.97 MB` unrolled `zkhol_upgrade.slbc`).
@@ -375,7 +375,7 @@ def exprBounded64 : Expr → Prop
 /-! ## 4. Binary Merkle Trees (`EnvRoot`, `lvlRoot`, `exprRoot`, `cutRoot`, `portRoot`) -/
 
 /-- Binary Merkle tree of depth `d` covering `2^d` leaves (`left` covers `0 .. 2^(d-1)-1`,
-`right` covers `2^(d-1) .. 2^d-1`, matching `R_4: build_table_tree`). -/
+`right` covers `2^(d-1) .. 2^d-1`, matching `R_24: port_tree`). -/
 inductive MerkleTree (H : Sponge64) : Nat → Type where
   | leaf (h : Hash256) : MerkleTree H 0
   | branch {d : Nat} (l r : MerkleTree H d) : MerkleTree H (d + 1)
@@ -952,12 +952,14 @@ def mkBusPortChainSrc (regId : Nat) (nm : String) : SemSrc := SP.region regId nm
 /-- **`R_3: bus_port_chain`** (`cost = 1`): 384-bit (`6`-word) bus-port chain for `zkLeanSemBook`. -/
 def zlBusPortChainSrc : SemSrc := mkBusPortChainSrc 3 "bus_port_chain"
 
-/-- **`R_4: build_table_tree`** (`cost = 1`): bottom-up binary Merkle tree builder for all four
-in-VM certified tables (`kind = 0` `lvlRoot`, `1` `exprRoot`, `2` `cutRoot`, `3` `portRoot`),
-enforcing `depth < 30`, `fullDepth < 30`, `depth <= fullDepth`, and `cnt <= (1 << fullDepth)`.
-Eliminates Fable `T2`: no `initial_arena` cell can enter any certified table without passing its
-dedicated rule region (`R_5..R_11, R_14`). -/
-def zlBuildTableTreeSrc : SemSrc := SP.region 4 "build_table_tree" 1 do
+/-- **`R_4: check_table`** (`cost = 1`, no hash): certifies row `idx` of a table and calls itself for the next one, so a table
+of `n` rows is `n` lanes. `arg0 = kind | idx << 16` with `kind = 0` the levels, `1` the expressions, `2` the cut facts (bits
+`8 .. 16` are not read); `arg1` is the bundle.
+
+The row's item names the rule region that certifies it (`R_5`; `R_6` or `R_7`; `R_8 .. R_11` or `R_14`), which is called, and
+what that returns is compared with the record the table holds at `idx`. So no advice cell is read as a certified row that no
+rule region passed. -/
+def zlCheckTableSrc : SemSrc := SP.region 4 "check_table" 1 do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let selfId ← SP.const 4#64
@@ -967,127 +969,89 @@ def zlBuildTableTreeSrc : SemSrc := SP.region 4 "build_table_tree" 1 do
   let a0 ← SP.arg0
   let bundlePtr ← SP.arg1
   let kind ← SP.and a0 m8
-  let dShift ← SP.shr a0 8
-  let depth ← SP.and dShift m8
-  let bShift ← SP.shr a0 16
-  let baseIdx ← SP.and bShift m32
-  let isBranch ← SP.neZero depth
-  let isLeaf ← SP.isZero depth
-  requireLt depth (← SP.const 30#64)
+  let idx ← SP.and (← SP.shr a0 16) m32
   let k0 ← SP.eq kind z
   let k1 ← SP.eq kind one
-  let two ← SP.const 2#64
-  let three ← SP.const 3#64
-  let k2 ← SP.eq kind two
-  let k3 ← SP.eq kind three
+  let k2 ← SP.eq kind (← SP.const 2#64)
   let k01 ← SP.or k0 k1
-  let k23 ← SP.or k2 k3
-  let kValid ← SP.or k01 k23
-  requireMask kValid
-  -- Read `depthsWord` and `countsWord` unconditionally and enforce `cnt <= (1 << fullDepth)` (`C-01`):
-  let b10 ← SP.addK bundlePtr 10#64
-  let (depthsWord, countsWord) ← SP.consRead one b10
-  let lvlDepth ← SP.and (← SP.shr depthsWord 8) m8
-  let exprDepth ← SP.and (← SP.shr depthsWord 16) m8
-  let cutDepth ← SP.and (← SP.shr depthsWord 24) m8
-  let portDepth ← SP.and (← SP.shr depthsWord 32) m8
+  requireMask (← SP.or k01 k2)
+  let (_, countsWord) ← SP.consRead one (← SP.addK bundlePtr 10#64)
   let nL ← SP.and countsWord m16
   let nE ← SP.and (← SP.shr countsWord 16) m16
   let nCut ← SP.and (← SP.shr countsWord 32) m16
-  let nPorts ← SP.shr countsWord 48
-  let fullD01 ← SP.mux k1 exprDepth lvlDepth
-  let fullD23 ← SP.mux k3 portDepth cutDepth
-  let fullDepth ← SP.mux k23 fullD23 fullD01
-  let cnt01 ← SP.mux k1 nE nL
-  let cnt23 ← SP.mux k3 nPorts nCut
-  let cnt ← SP.mux k23 cnt23 cnt01
-  let fullCap ← pow2Lt30 fullDepth
-  requireMask (← leMask depth fullDepth)
-  requireMask (← leMask cnt fullCap)
-  -- Branch case (`depth > 0`):
-  let d1 ← SP.subK depth 1#64
-  let half ← pow2Shift5 d1
-  let rightBase ← SP.add baseIdx half
-  let d1Sh ← SP.shl d1 8
-  let kd ← SP.or kind d1Sh
-  let lBaseSh ← SP.shl baseIdx 16
-  let rBaseSh ← SP.shl rightBase 16
-  let lArg ← SP.or kd lBaseSh
-  let rArg ← SP.or kd rBaseSh
-  let lPtr ← SP.call isBranch selfId lArg bundlePtr
-  -- Non-port tables certify a dense prefix. Each reached left child starts at
-  -- its parent's index, but the right child may be entirely out of range.
-  -- Port padding contributes to the Merkle root and must still be hashed.
-  let needRight ← SP.or k3 (← SP.ltu rightBase cnt)
-  let rPtr ← SP.call (← SP.and isBranch needRight) selfId rArg bundlePtr
-  let brPort ← SP.and isBranch k3
-  let (l0, l1, l2, l3) ← SP.hashRead brPort lPtr
-  let (r0, r1, r2, r3) ← SP.hashRead brPort rPtr
-  let (bp0, bp1, bp2, bp3) ← hash8 brPort l0 l1 l2 l3 r0 r1 r2 r3
-  let brHashPtr ← SP.hashAlloc brPort bp0 bp1 bp2 bp3
-  let brOutPtr ← SP.mux k3 brHashPtr one
-  -- Leaf case (`depth == 0`):
-  let b11 ← SP.addK bundlePtr 11#64
-  let (arrsPtr, _) ← SP.consRead isLeaf b11
-  let (lvlArr, exprArr) ← SP.consRead isLeaf arrsPtr
-  let arrs1 ← SP.addK arrsPtr 1#64
-  let (cutArr, portArr) ← SP.consRead isLeaf arrs1
-  let arr01 ← SP.mux k1 exprArr lvlArr
-  let arr23 ← SP.mux k3 portArr cutArr
-  let arr ← SP.mux k23 arr23 arr01
-  let inB ← SP.ltu baseIdx cnt
-  let act ← SP.and isLeaf inB
-  let padPort ← SP.and (← SP.and isLeaf (← SP.not inB)) k3
-  let padPtr ← SP.hashAlloc padPort z z z z
-  let elemCell ← SP.add arr baseIdx
-  let (regId, itemPtr) ← SP.consRead act elemCell
-  let act0 ← SP.and act k0
-  let act1 ← SP.and act k1
-  let act01 ← SP.or act0 act1
-  let act2 ← SP.and act k2
-  let act3 ← SP.and act k3
-  -- Kind 0 (`Level`: `regId == 5`) & Kind 1 (`Expr`: `regId ∈ {6, 7}`):
-  -- Certify rule region AND pin `certTableArr[baseIdx]` (8 words at even `tabDPtr`) via `PointerLinkCo` (0 sponge hashes, Fable `T2` closed!):
-  requireEqWhen act0 regId (← SP.const 5#64)
+  let cnt ← SP.mux k2 nCut (← SP.mux k1 nE nL)
+  requireLt idx cnt
+  -- The row's item: the rule region that certifies it and that region's argument.
+  let (arrsPtr, _) ← SP.consRead one (← SP.addK bundlePtr 11#64)
+  let (lvlArr, exprArr) ← SP.consRead k01 arrsPtr
+  let (cutArr, _) ← SP.consRead k2 (← SP.addK arrsPtr 1#64)
+  let arr ← SP.mux k2 cutArr (← SP.mux k1 exprArr lvlArr)
+  let (regId, itemPtr) ← SP.consRead one (← SP.add arr idx)
+  requireEqWhen k0 regId (← SP.const 5#64)
   let isR6 ← SP.eq regId (← SP.const 6#64)
   let isR7 ← SP.eq regId (← SP.const 7#64)
-  requireWhen act1 (← SP.or isR6 isR7)
-  let (itemHdr, _) ← SP.consRead act01 itemPtr
-  let itemIdx ← SP.and itemHdr m32
-  requireEqWhen act01 itemIdx baseIdx
-  let cert01Pair ← SP.call act01 regId itemPtr bundlePtr
-  let (dPtr01, hPtr01) ← SP.consRead act01 cert01Pair
-  let (lvlCertArr, exprCertArr) ← SP.consRead act01 (← SP.addK bundlePtr 2#64)
-  let certArr01 ← SP.mux k1 exprCertArr lvlCertArr
-  let (_, tabDPtr) ← SP.consRead act01 (← SP.add certArr01 baseIdx)
-  requireEqWhen act01 (← SP.bit0 tabDPtr) z
-  requireHashEqWhen act01 (← SP.hashRead act01 dPtr01) (← SP.hashRead act01 tabDPtr)
-  requireHashEqWhen act01 (← SP.hashRead act01 hPtr01) (← SP.hashRead act01 (← SP.addK tabDPtr 2#64))
-  -- Kind 2 (`FactCut`: `regId ∈ {8, 9, 10, 11, 14}`): pin `cutCertArr[baseIdx]` (4 words at even `tabFPtr`) via `PointerLinkCo`!
+  requireWhen k1 (← SP.or isR6 isR7)
   let isR8 ← SP.eq regId (← SP.const 8#64)
   let isR9 ← SP.eq regId (← SP.const 9#64)
   let isR10 ← SP.eq regId (← SP.const 10#64)
   let isR11 ← SP.eq regId (← SP.const 11#64)
   let isR14 ← SP.eq regId (← SP.const 14#64)
-  let okFactReg ← SP.or (← SP.or (← SP.or isR8 isR9) (← SP.or isR10 isR11)) isR14
-  requireWhen act2 okFactReg
-  let factRecPtr ← SP.call act2 regId itemPtr bundlePtr
-  let (cutCertArr, _) ← SP.consRead act2 (← SP.addK bundlePtr 3#64)
-  let (_, tabFPtr) ← SP.consRead act2 (← SP.add cutCertArr baseIdx)
-  requireEqWhen act2 (← SP.bit0 tabFPtr) z
-  requireHashEqWhen act2 (← SP.hashRead act2 factRecPtr) (← SP.hashRead act2 tabFPtr)
-  -- Kind 3 (`BusPort` Merkle leaf from `portArr`):
-  let (dirSlot, schema, _, _) ← SP.hashRead act3 itemPtr
-  let slotOf ← SP.shr dirSlot 1
-  requireEqWhen act3 slotOf baseIdx
-  let ip2 ← SP.addK itemPtr 2#64
-  let (pw0, pw1, pw2, pw3) ← SP.hashRead act3 ip2
+  requireWhen k2 (← SP.or (← SP.or (← SP.or isR8 isR9) (← SP.or isR10 isR11)) isR14)
+  let (itemHdr, _) ← SP.consRead k01 itemPtr
+  requireEqWhen k01 (← SP.and itemHdr m32) idx
+  let cert ← SP.call one regId itemPtr bundlePtr
+  -- A level or an expression comes back as two records, a fact as one.
+  let (dPtr, hPtr) ← SP.consRead k01 cert
+  let (lvlCertArr, exprCertArr) ← SP.consRead k01 (← SP.addK bundlePtr 2#64)
+  let (cutCertArr, _) ← SP.consRead k2 (← SP.addK bundlePtr 3#64)
+  let certArr ← SP.mux k2 cutCertArr (← SP.mux k1 exprCertArr lvlCertArr)
+  let (_, tabPtr) ← SP.consRead one (← SP.add certArr idx)
+  requireEq (← SP.bit0 tabPtr) z
+  let recPtr ← SP.mux k2 cert dPtr
+  requireHashEq (← SP.hashRead one recPtr) (← SP.hashRead one tabPtr)
+  requireHashEqWhen k01 (← SP.hashRead k01 hPtr) (← SP.hashRead k01 (← SP.addK tabPtr 2#64))
+  let next ← SP.addK idx 1#64
+  let _ ← SP.call (← SP.ltu next cnt) selfId (← SP.or kind (← SP.shl next 16)) bundlePtr
+  return one
+
+/-- **`R_24: port_tree`** (`cost = 1`): the Merkle root of the bus ports, bottom up. `arg0 = depth << 8 | base << 16`: the node
+over the `2 ^ depth` slots from `base`. A slot below the count is the hash of its port, which must name the slot; a slot past
+the count is zero. -/
+def zlPortTreeSrc : SemSrc := SP.region 24 "port_tree" 1 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let selfId ← SP.const 24#64
+  let m8 ← SP.const 0xFF#64
+  let m32 ← SP.const 0xFFFFFFFF#64
+  let a0 ← SP.arg0
+  let bundlePtr ← SP.arg1
+  let depth ← SP.and (← SP.shr a0 8) m8
+  let baseIdx ← SP.and (← SP.shr a0 16) m32
+  requireLt depth (← SP.const 30#64)
+  let isBranch ← SP.neZero depth
+  let isLeaf ← SP.isZero depth
+  let d1 ← SP.subK depth 1#64
+  let kd ← SP.shl d1 8
+  let rightBase ← SP.add baseIdx (← pow2Shift5 d1)
+  let lPtr ← SP.call isBranch selfId (← SP.or kd (← SP.shl baseIdx 16)) bundlePtr
+  let rPtr ← SP.call isBranch selfId (← SP.or kd (← SP.shl rightBase 16)) bundlePtr
+  let (l0, l1, l2, l3) ← SP.hashRead isBranch lPtr
+  let (r0, r1, r2, r3) ← SP.hashRead isBranch rPtr
+  let (n0, n1, n2, n3) ← hash8 isBranch l0 l1 l2 l3 r0 r1 r2 r3
+  let brPtr ← SP.hashAlloc isBranch n0 n1 n2 n3
+  let (_, countsWord) ← SP.consRead isLeaf (← SP.addK bundlePtr 10#64)
+  let inB ← SP.ltu baseIdx (← SP.shr countsWord 48)
+  let act ← SP.and isLeaf inB
+  let (arrsPtr, _) ← SP.consRead act (← SP.addK bundlePtr 11#64)
+  let (_, portArr) ← SP.consRead act (← SP.addK arrsPtr 1#64)
+  let (_, itemPtr) ← SP.consRead act (← SP.add portArr baseIdx)
+  let (dirSlot, schema, _, _) ← SP.hashRead act itemPtr
+  requireEqWhen act (← SP.shr dirSlot 1) baseIdx
+  let (pw0, pw1, pw2, pw3) ← SP.hashRead act (← SP.addK itemPtr 2#64)
   let dBus ← SP.const domDrgLinkB
-  let (pl0, pl1, pl2, pl3) ← hash8 act3 dBus dirSlot schema pw0 pw1 pw2 pw3 z
-  let portLeafPtr ← SP.hashAlloc act3 pl0 pl1 pl2 pl3
-  let leafPortOut ← SP.mux inB portLeafPtr padPtr
-  let leafOutPtr ← SP.mux k3 leafPortOut one
-  SP.mux isBranch brOutPtr leafOutPtr
+  let (pl0, pl1, pl2, pl3) ← hash8 act dBus dirSlot schema pw0 pw1 pw2 pw3 z
+  let leafPtr ← SP.hashAlloc isLeaf (← SP.and act pl0) (← SP.and act pl1) (← SP.and act pl2) (← SP.and act pl3)
+  SP.mux isBranch brPtr leafPtr
 
 /-- **`R_12: open_entry`** (`cost = 1`, **0 sponge hashes!**): looks up an already rule-certified
 `Expr` (`hiBit == 0` in `exprCertArr`) or `Level` (`hiBit == 1` in `lvlCertArr`) via `PointerLinkCo`,
@@ -2642,7 +2606,7 @@ def zlRootSrc : SemSrc := SP.region 0 "zklean_root" 2 do
   let hasCut ← SP.neZero nCut
   let _ ← SP.call hasCut buildId (← SP.or (← SP.const 2#64) (← SP.shl cutDepth 8)) bundlePtr
   let hasPort ← SP.neZero nPorts
-  let gotPPtr ← SP.call hasPort buildId (← SP.or (← SP.const 3#64) (← SP.shl portDepth 8)) bundlePtr
+  let gotPPtr ← SP.call hasPort (← SP.const 24#64) (← SP.shl portDepth 8) bundlePtr
   let gotP ← SP.hashRead hasPort gotPPtr
   requireHashEqWhen hasPort gotP expPortRoot
   requireHashEqWhen (← SP.not hasPort) zeroH expPortRoot
@@ -2742,7 +2706,7 @@ def zkLeanSemBook : SemBook :=
       zlMerkleClimbSrc,      -- R_1
       zlMerkleOpenSrc,       -- R_2
       zlBusPortChainSrc,     -- R_3
-      zlBuildTableTreeSrc,   -- R_4
+      zlCheckTableSrc,       -- R_4
       zlCheckLvlSrc,         -- R_5
       zlCheckExprLeafSrc,    -- R_6
       zlCheckExprNodeSrc,    -- R_7
@@ -2755,7 +2719,9 @@ def zkLeanSemBook : SemBook :=
       zlCheckNatMulSrc,      -- R_14
       zlReflectSrc,          -- R_15
       zlCheckLvlListEqSrc    -- R_16
-    ] ++ PanZk.ZkLean.InductiveKernelCheck.indCheckSemBookRegions }
+    ] ++ PanZk.ZkLean.InductiveKernelCheck.indCheckSemBookRegions ++ [
+      zlPortTreeSrc          -- R_24
+    ] }
 
 /-! ### 7b. Universal Rule-Hiding `zkHolSemBook` Regions (`R_0 .. R_10`) -/
 
@@ -3441,75 +3407,54 @@ def zhStepSrc : SemSrc := SP.region 7 "hol_step" 1 do
     (← SP.hashAlloc r10 (← SP.or thDepth (← SP.shl aux 16)) axPath bundlePtr z)
   SP.hashAlloc one hyps concl z z
 
-/-- **`R_3 (HOL): hol_build_tree`** (`cost = 1`, **0 sponge hashes!**): binary divide-and-conquer
-certifier pinning every entry `0 .. cnt - 1` of `nodeCertArr` (`kind = 0` -> `R_4`),
-`memoCertArr` (`kind = 1` -> `R_6`), `stepCertArr` (`kind = 2` -> `R_7`), and
-`envCertArr` (`kind = 3` -> `R_9`) via `PointerLinkCo`, enforcing `depth < 30`, `fullDepth < 30`,
-`depth <= fullDepth`, and `cnt <= (1 << fullDepth)` (`C-01` & Fable `T2` closed!). -/
-def zhBuildTreeSrc : SemSrc := SP.region 3 "hol_build_tree" 1 do
+/-- **`R_3 (HOL): hol_check_table`** (`cost = 1`, no hash): certifies row `idx` of a table and calls itself for the next one, so
+a table of `n` rows is `n` lanes. `arg0 = kind | idx << 16` with `kind = 0` the nodes (`R_4`), `1` the memo rows (`R_6`), `2` the
+steps (`R_7`), `3` the environment's entries (`R_9`) (bits `8 .. 16` are not read); `arg1` is the bundle. The row's item is given
+to the table's rule region, and what that returns is compared with the record the table holds at `idx`. -/
+def zhCheckTableSrc : SemSrc := SP.region 3 "hol_check_table" 1 do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let selfId ← SP.const 3#64
   let m8 ← SP.const 0xFF#64
-  let m16 ← SP.const 0xFFFF#64
   let m32 ← SP.const 0xFFFFFFFF#64
   let a0 ← SP.arg0
   let bundlePtr ← SP.arg1
   let kind ← SP.and a0 m8
-  let depth ← SP.and (← SP.shr a0 8) m8
-  let baseIdx ← SP.and (← SP.shr a0 16) m32
-  let isBranch ← SP.neZero depth
-  let isLeaf ← SP.isZero depth
-  requireLt depth (← SP.const 30#64)
-  let (depthsWord, countsWord) ← SP.consRead one (← SP.addK bundlePtr 13#64)
-  let nodeDepth ← SP.and (← SP.shr depthsWord 8) m8
-  let memoDepth ← SP.and (← SP.shr depthsWord 16) m8
-  let stepDepth ← SP.and (← SP.shr depthsWord 24) m8
-  let envDepth ← SP.and (← SP.shr depthsWord 32) m8
-  let nA ← holCountA countsWord
-  let nM ← holCountM countsWord
-  let nS ← holCountS countsWord
-  let nE ← holCountE depthsWord
+  let idx ← SP.and (← SP.shr a0 16) m32
   let k0 ← SP.isZero kind
   let k1 ← SP.eq kind one
   let k2 ← SP.eq kind (← SP.const 2#64)
   let k3 ← SP.eq kind (← SP.const 3#64)
   requireMask (← SP.or (← SP.or k0 k1) (← SP.or k2 k3))
-  let fullDepth ← SP.mux k0 nodeDepth (← SP.mux k1 memoDepth (← SP.mux k2 stepDepth envDepth))
+  let (depthsWord, countsWord) ← SP.consRead one (← SP.addK bundlePtr 13#64)
+  let nA ← holCountA countsWord
+  let nM ← holCountM countsWord
+  let nS ← holCountS countsWord
+  let nE ← holCountE depthsWord
   let cnt ← SP.mux k0 nA (← SP.mux k1 nM (← SP.mux k2 nS nE))
-  let fullCap ← pow2Lt30 fullDepth
-  requireMask (← leMask depth fullDepth)
-  requireMask (← leMask cnt fullCap)
-  let d1 ← SP.subK depth 1#64
-  let half ← pow2Shift5 d1
-  let kd ← SP.or kind (← SP.shl d1 8)
-  let rBase ← SP.add baseIdx half
-  let callR ← SP.and isBranch (← SP.ltu rBase cnt)
-  let _ ← SP.call isBranch selfId (← SP.or kd (← SP.shl baseIdx 16)) bundlePtr
-  let _ ← SP.call callR selfId (← SP.or kd (← SP.shl rBase 16)) bundlePtr
-  let (arrsPtr, _) ← SP.consRead isLeaf (← SP.addK bundlePtr 14#64)
-  let (nodeArr, memoArr) ← SP.consRead isLeaf arrsPtr
-  let (stepArr, envArr) ← SP.consRead isLeaf (← SP.addK arrsPtr 1#64)
+  requireLt idx cnt
+  let (arrsPtr, _) ← SP.consRead one (← SP.addK bundlePtr 14#64)
+  let (nodeArr, memoArr) ← SP.consRead one arrsPtr
+  let (stepArr, envArr) ← SP.consRead one (← SP.addK arrsPtr 1#64)
   let arr ← SP.mux k0 nodeArr (← SP.mux k1 memoArr (← SP.mux k2 stepArr envArr))
   let expReg ← SP.mux k0 (← SP.const 4#64) (← SP.mux k1 (← SP.const 6#64) (← SP.mux k2 (← SP.const 7#64) (← SP.const 9#64)))
-  let inB ← SP.ltu baseIdx cnt
-  let act ← SP.and isLeaf inB
-  let (regId, itemPtr) ← SP.consRead act (← SP.add arr baseIdx)
-  requireEqWhen act regId expReg
-  let (itemHdr, _) ← SP.consRead act itemPtr
-  requireEqWhen act (← SP.and itemHdr m32) baseIdx
-  let certPtr ← SP.call act regId itemPtr bundlePtr
-  let (nodeCertArr, memoCertArr) ← SP.consRead act (← SP.addK bundlePtr 2#64)
-  let (stepCertArr, envCertArr) ← SP.consRead act (← SP.addK bundlePtr 3#64)
+  let (regId, itemPtr) ← SP.consRead one (← SP.add arr idx)
+  requireEq regId expReg
+  let (itemHdr, _) ← SP.consRead one itemPtr
+  requireEq (← SP.and itemHdr m32) idx
+  let certPtr ← SP.call one regId itemPtr bundlePtr
+  let (nodeCertArr, memoCertArr) ← SP.consRead one (← SP.addK bundlePtr 2#64)
+  let (stepCertArr, envCertArr) ← SP.consRead one (← SP.addK bundlePtr 3#64)
   let certArr ← SP.mux k0 nodeCertArr (← SP.mux k1 memoCertArr (← SP.mux k2 stepCertArr envCertArr))
-  let (_, tabPtr) ← SP.consRead act (← SP.add certArr baseIdx)
-  requireEqWhen act (← SP.bit0 tabPtr) z
-  let actNode ← SP.and act k0
-  let actFlat ← SP.and act (← SP.not k0)
-  let (nHdrPtr, nSemPtr) ← SP.consRead actNode certPtr
-  requireHashEqWhen actNode (← SP.hashRead actNode nHdrPtr) (← SP.hashRead actNode tabPtr)
-  requireHashEqWhen actNode (← SP.hashRead actNode nSemPtr) (← SP.hashRead actNode (← SP.addK tabPtr 2#64))
-  requireHashEqWhen actFlat (← SP.hashRead actFlat certPtr) (← SP.hashRead actFlat tabPtr)
+  let (_, tabPtr) ← SP.consRead one (← SP.add certArr idx)
+  requireEq (← SP.bit0 tabPtr) z
+  -- A node comes back as two records, the others as one.
+  let (nHdrPtr, nSemPtr) ← SP.consRead k0 certPtr
+  let recPtr ← SP.mux k0 nHdrPtr certPtr
+  requireHashEq (← SP.hashRead one recPtr) (← SP.hashRead one tabPtr)
+  requireHashEqWhen k0 (← SP.hashRead k0 nSemPtr) (← SP.hashRead k0 (← SP.addK tabPtr 2#64))
+  let next ← SP.addK idx 1#64
+  let _ ← SP.call (← SP.ltu next cnt) selfId (← SP.or kind (← SP.shl next 16)) bundlePtr
   return one
 
 /-- **`R_11 (HOL): hol_bus_port_chain`** (`cost = 1`): 384-bit (`6`-word) bus-port chain for `zkHolSemBook`. -/
@@ -3636,7 +3581,7 @@ def zkHolSemBook : SemBook :=
       zhRootSrc,        -- R_0
       zlMerkleClimbSrc, -- R_1
       zlMerkleOpenSrc,  -- R_2
-      zhBuildTreeSrc,   -- R_3
+      zhCheckTableSrc,  -- R_3
       zhNodeSrc,        -- R_4
       zhSortSrc,        -- R_5
       zhMemoSrc,        -- R_6

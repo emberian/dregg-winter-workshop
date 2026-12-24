@@ -2,7 +2,7 @@ import PanZk.ZkLean.ZkLeanEnv
 import PanZk.ZkLean.ZkLeanRegionsBus
 import PanZk.ZkLean.ZkLeanRegionsCite
 import PanZk.ZkLean.ZkLeanRegionsReflect
-import PanZk.ZkLean.ZkLeanBuildTreeSound
+import PanZk.ZkLean.ZkLeanCheckTableSound
 
 /-!
 # `PanZk.ZkLean.ZkLeanRun`: the region theorems, over a run of the book
@@ -11,7 +11,7 @@ The region theorems hold over any predicate on calls. Here the predicate is the 
 `Ran` says that a record is derivable in `BookSem zkLeanSemBook`, so every call a region made is
 again a record the region theorems speak about. The recursive regions are then closed by their own
 measures: the climb by its depth, the bus chain by the ports left, a list comparison by its handle,
-the table builder by its depth.
+a table by the rows left.
 -/
 
 namespace PanZk.ZkLean.SemVmBookSound
@@ -32,7 +32,7 @@ set_option maxRecDepth 8192
 abbrev Ran (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) : SRec → Prop :=
   BookSem zkLeanSemBook mem (ScopedSemSponge H Q)
 
-theorem zkLeanSemBook_ids : (zkLeanSemBook.srcs.map fun s => s.regionId) = List.range 24 := by decide +kernel
+theorem zkLeanSemBook_ids : (zkLeanSemBook.srcs.map fun s => s.regionId) = List.range 25 := by decide +kernel
 
 theorem zkLeanSemBook_ncarry : zkLeanSemBook.srcs.all (fun s => s.ncarry == 0) = true := by decide +kernel
 
@@ -43,11 +43,11 @@ theorem src_at {src : SemSrc} (hsrc : src ∈ zkLeanSemBook.srcs) {r : BitVec 64
   have hid : (zkLeanSemBook.srcs.map fun s => s.regionId)[i]? = some src.regionId := by
     rw [List.getElem?_map, List.getElem?_eq_getElem hi, he]; rfl
   rw [zkLeanSemBook_ids] at hid
-  have hlen : zkLeanSemBook.srcs.length = 24 := by
+  have hlen : zkLeanSemBook.srcs.length = 25 := by
     have := congrArg List.length zkLeanSemBook_ids
     rwa [List.length_map, List.length_range] at this
-  have hi24 : i < 24 := hlen ▸ hi
-  rw [List.getElem?_range hi24] at hid
+  have hi25 : i < 25 := hlen ▸ hi
+  rw [List.getElem?_range hi25] at hid
   have : i = src.regionId := Option.some.inj hid
   have hr' : r.toNat = i := by
     rw [← hr, BitVec.toNat_ofNat, ← this, Nat.mod_eq_of_lt (by omega)]
@@ -73,7 +73,7 @@ theorem ran_eval {r a0 a1 f ret f' : BitVec 64} {cs : List (BitVec 64)} (h : Ran
     exact List.mem_filterMap.mpr ⟨qr, hqr, hc⟩
 
 /-- `ran_eval` at a region named by its source. -/
-theorem ran_region {k : Nat} {src : SemSrc} (hsrc : zkLeanSemBook.srcs[k]? = some src) (hk : k < 24)
+theorem ran_region {k : Nat} {src : SemSrc} (hsrc : zkLeanSemBook.srcs[k]? = some src) (hk : k < 25)
     {Spec : BitVec 64 → BitVec 64 → BitVec 64 → Prop}
     (hev : ∀ a0 a1 f rs, (evalSrc src a0 a1 f [] rs).status = 0#64 →
       (∀ qr ∈ (evalSrc src a0 a1 f [] rs).log, EnvLogOk mem (ScopedSemSponge H Q) (Ran H Q mem) qr) →
@@ -174,10 +174,14 @@ theorem ran_lvlList {b : BitVec 64} (hL : LvlTableOk H Q mem b) : ∀ (n : Nat) 
     refine lvlListEq_step hL (fun _ _ hc => ran_openEntry hc) (fun a r hlt hc => ih _ ?_ rfl hc) hs
     rw [← hn]; exact hlt
 
-/-- Every activation of the table builder is valid over the run. -/
-theorem ran_tree {a0 b ret : BitVec 64} (h : Called (Ran H Q mem) 4#64 a0 b ret) : ValidBuildTableTree mem a0 b (Ran H Q mem) :=
-  ran_region (k := 4) rfl (by decide) (Spec := fun a0 b _ => ValidBuildTableTree mem a0 b (Ran H Q mem))
-    (zlBuildTableTreeSrc_eval_sound mem _ _) h
+/-- Every lane of `R_4` in a run certifies its row and called for the next. -/
+theorem ran_table {a0 b ret : BitVec 64} (h : Called (Ran H Q mem) 4#64 a0 b ret) : CheckTableSpec mem a0 b (Ran H Q mem) :=
+  ran_region (k := 4) rfl (by decide) (Spec := fun a0 b _ => CheckTableSpec mem a0 b (Ran H Q mem))
+    (zlCheckTableSrc_eval_sound mem _ _) h
+
+theorem ran_portTree {a0 b ret : BitVec 64} (h : Called (Ran H Q mem) 24#64 a0 b ret) :
+    PortTreeSpec H Q (Ran H Q mem) mem a0 b ret :=
+  ran_region (k := 24) rfl (by decide) (zlPortTreeSrc_eval_sound H Q mem _) h
 
 end Runs
 
@@ -188,4 +192,5 @@ end PanZk.ZkLean.SemVmBookSound
   PanZk.ZkLean.SemVmBookSound.ran_open
   PanZk.ZkLean.SemVmBookSound.ran_bus
   PanZk.ZkLean.SemVmBookSound.ran_lvlList
-  PanZk.ZkLean.SemVmBookSound.ran_tree
+  PanZk.ZkLean.SemVmBookSound.ran_table
+  PanZk.ZkLean.SemVmBookSound.ran_portTree

@@ -1,5 +1,4 @@
 import PanZk.ZkLean.ZkHolBookSoundSem
-import PanZk.ZkLean.ZkLeanBuildTreeSound
 
 /-!
 # `PanZk.ZkLean.ZkHolBookSoundContracts`: 12-Region `zkHolSemBook` Contracts & Table Lookup Theorems
@@ -1240,21 +1239,15 @@ def zkHolContracts (H : Sponge64) (QRun : Block64 → Prop) : BookContracts zkHo
           readHash4 mem (mem (reqPtr ^^^ 1#64)).1
   | 3, mem, a0, bundlePtr, [], _ =>
       let kind := (a0 &&& 0xFF#64).toNat
-      let depth := ((a0 >>> 8) &&& 0xFF#64).toNat
-      let baseIdx := ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat
+      let idx := ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat
       let (depthsWord, countsWord) := mem (bundlePtr + 13#64)
-      let fullDepth :=
-        if kind = 0 then ((depthsWord >>> 8) &&& 0xFF#64).toNat
-        else if kind = 1 then ((depthsWord >>> 16) &&& 0xFF#64).toNat
-        else if kind = 2 then ((depthsWord >>> 24) &&& 0xFF#64).toNat
-        else ((depthsWord >>> 32) &&& 0xFF#64).toNat
       let cnt :=
         if kind = 0 then (countsWord &&& 0xFFFFF#64).toNat
         else if kind = 1 then ((countsWord >>> 20) &&& 0xFFFFFF#64).toNat
         else if kind = 2 then (countsWord >>> 44).toNat
         else (depthsWord >>> 40).toNat
-      kind < 4 ∧ depth < 30 ∧ fullDepth < 30 ∧ depth ≤ fullDepth ∧ cnt ≤ 2 ^ fullDepth ∧
-      (∀ i, baseIdx ≤ i → i < min cnt (baseIdx + 2 ^ depth) →
+      kind < 4 ∧
+      (∀ i, idx ≤ i → i < cnt →
         (kind = 0 → NodeEntryCert H QRun mem bundlePtr i) ∧
         (kind = 1 → MemoEntryCert mem bundlePtr i) ∧
         (kind = 2 → StepEntryCert H QRun mem bundlePtr i) ∧

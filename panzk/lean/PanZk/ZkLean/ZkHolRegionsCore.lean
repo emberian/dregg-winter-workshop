@@ -194,64 +194,6 @@ elab "sop_mux_facts" : tactic => withMainContext do
 
 end PruneWiresElab
 
-theorem pack_kind_depth_base (kind depth baseIdx : Nat)
-    (hk : kind < 4) (hd : depth < 30) (hb : baseIdx < 2 ^ 31) :
-    let a0 := (BitVec.ofNat 64 kind ||| ((BitVec.ofNat 64 depth) <<< 8)) ||| ((BitVec.ofNat 64 baseIdx) <<< 16)
-    (a0 &&& 0xFF#64) = BitVec.ofNat 64 kind ∧
-    ((a0 >>> 8) &&& 0xFF#64) = BitVec.ofNat 64 depth ∧
-    ((a0 >>> 16) &&& 0xFFFFFFFF#64) = BitVec.ofNat 64 baseIdx := by
-  dsimp only
-  have hm8 : (0xFF#64 : BitVec 64) = BitVec.ofNat 64 (2 ^ 8 - 1) := by decide
-  have hm32 : (0xFFFFFFFF#64 : BitVec 64) = BitVec.ofNat 64 (2 ^ 32 - 1) := by decide
-  refine ⟨?_, ?_, ?_⟩
-  · apply BitVec.eq_of_getLsbD_eq; intro i hi
-    rw [hm8]
-    simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft,
-      getLsbD_mask_pow2 8 i (by decide) hi, hi, decide_true, Bool.true_and]
-    by_cases h8 : i < 8
-    · have h16 : i < 16 := by omega
-      simp [h8, h16]
-    · have hpow : 4 < 2 ^ i :=
-        Nat.lt_of_lt_of_le (by decide : 4 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) (by omega))
-      rw [getLsbD_ofNat_false_of_lt hi (Nat.lt_trans hk hpow)]
-      simp [h8]
-  · apply BitVec.eq_of_getLsbD_eq; intro i hi
-    rw [hm8]
-    simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or,
-      BitVec.getLsbD_shiftLeft, getLsbD_mask_pow2 8 i (by decide) hi]
-    by_cases h8 : i < 8
-    · have h8i : 8 + i < 64 := by omega
-      have hge8 : ¬ (8 + i < 8) := by omega
-      have hlt16 : 8 + i < 16 := by omega
-      have hpow8 : 4 < 2 ^ (8 + i) :=
-        Nat.lt_of_lt_of_le (by decide : 4 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) (by omega))
-      rw [getLsbD_ofNat_false_of_lt h8i (Nat.lt_trans hk hpow8)]
-      simp [h8, h8i, hge8, hlt16]
-    · have hpow : 30 < 2 ^ i :=
-        Nat.lt_of_lt_of_le (by decide : 30 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) (by omega))
-      rw [getLsbD_ofNat_false_of_lt hi (Nat.lt_trans hd hpow)]
-      simp [h8]
-  · apply BitVec.eq_of_getLsbD_eq; intro i hi
-    rw [hm32]
-    simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or,
-      BitVec.getLsbD_shiftLeft, getLsbD_mask_pow2 32 i (by decide) hi]
-    by_cases h32 : i < 32
-    · have h16i : 16 + i < 64 := by omega
-      have hge8 : ¬ (16 + i < 8) := by omega
-      have hge16 : ¬ (16 + i < 16) := by omega
-      have hpow16 : 4 < 2 ^ (16 + i) :=
-        Nat.lt_of_lt_of_le (by decide : 4 < 2 ^ 16) (Nat.pow_le_pow_right (by decide) (by omega))
-      have hpowD : 30 < 2 ^ (8 + i) :=
-        Nat.lt_of_lt_of_le (by decide : 30 < 2 ^ 8) (Nat.pow_le_pow_right (by decide) (by omega))
-      have hSub8 : 16 + i - 8 = 8 + i := by omega
-      rw [getLsbD_ofNat_false_of_lt h16i (Nat.lt_trans hk hpow16), hSub8,
-          getLsbD_ofNat_false_of_lt (by omega) (Nat.lt_trans hd hpowD)]
-      simp [h32, h16i, hge8, hge16]
-    · have hpow : 2 ^ 31 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-      rw [getLsbD_ofNat_false_of_lt hi (Nat.lt_of_lt_of_le hb hpow)]
-      simp [h32]
-
-
 /-- `R_11 (HOL): zhFoldBusSrc` satisfies its contract (`True`). -/
 theorem zhFoldBusSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     RegionSatisfiesContract zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun) zhFoldBusSrc :=
@@ -770,229 +712,136 @@ open PanZk.OpenTheory
 open PanZk.HolMeta
 open PanZk.ZkHol
 
-/-- `R_3 (HOL): zhBuildTreeSrc` satisfies its divide-and-conquer table-pinning contract. -/
-theorem zhBuildTreeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
-    RegionSatisfiesContract zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun) zhBuildTreeSrc := by
+/-- A masked count is below `2 ^ 24`. -/
+theorem count_lt24 {x m : BitVec 64} {i n : Nat} (hn : n ≤ (x &&& m).toNat) (hi : i < n) (hm : m.toNat < 2 ^ 24 := by decide) :
+    i < 2 ^ 24 := by
+  have : (x &&& m).toNat ≤ m.toNat := by rw [BitVec.toNat_and]; exact Nat.and_le_right
+  omega
+
+/-- `R_3 (HOL)`: a lane certifies its table from its row on. Its own row is certified by the call it makes, the rest by the
+contract of the lane it calls for. -/
+theorem zhCheckTableSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
+    RegionSatisfiesContract zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun) zhCheckTableSrc := by
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
-    zhBuildTreeSrc rfl (by decide +kernel)
-  intro mem a0 bundlePtr fuelIn
+    zhCheckTableSrc rfl (by decide +kernel)
+  intro mem a0 b fuelIn
   sop_bvcgen (kernel)
   sop_norm_traps
-  have hkValid : (a0 &&& 0xFF#64) = 0#64 ∨ (a0 &&& 0xFF#64) = 1#64 ∨
-      (a0 &&& 0xFF#64) = 2#64 ∨ (a0 &&& 0xFF#64) = 3#64 := by
-    have h := ‹((decide (_ = 0#64) || decide (_ = 1#64)) || (decide (_ = 2#64) || decide (_ = 3#64))) = true›
-    simp +zetaDelta only [Bool.or_eq_true, decide_eq_true_eq] at h
-    rcases h with (h | h) | (h | h)
-    · exact Or.inl h
-    · exact Or.inr (Or.inl h)
-    · exact Or.inr (Or.inr (Or.inl h))
-    · exact Or.inr (Or.inr (Or.inr h))
-  simp only [zkHolContracts, show zhBuildTreeSrc.regionId = 3 from rfl]
-  have hDepthLt30 : ((a0 >>> 8) &&& 0xFF#64).toNat < 30 := ‹_ < 30›
-  -- The full depth and count words are mux chains over the kind (`v52`, `v55`); `v78` is
-  -- `pow2Shift5Val v52`.
-  have hfd : v52.toNat < 30 := ‹v52.toNat < _›
-  have hdLe : v10.toNat ≤ v52.toNat := of_decide_eq_true ‹decide (v10.toNat ≤ v52.toNat) = true›
-  have hcnt : v55.toNat ≤ 2 ^ v52.toNat := by
-    have h := of_decide_eq_true ‹decide (v55.toNat ≤ v78.toNat) = true›
-    rwa [show v78.toNat = 2 ^ v52.toNat from pow2Shift5Val_toNat hfd] at h
-  rcases hkValid with hk | hk | hk | hk
-  all_goals
-    have hkNat : (a0 &&& 0xFF#64).toNat = _ := congrArg BitVec.toNat hk
-    simp (config := { decide := true }) only [hkNat, BitVec.reduceToNat, ↓reduceIte]
-    refine ⟨by decide, hDepthLt30, ?_, ?_, ?_, ?_⟩
-    · simpa +zetaDelta [muxVal64, isZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, hk,
-        shiftOp_srl, UInt8.reduceToNat] using hfd
-    · simpa +zetaDelta [muxVal64, isZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, hk,
-        shiftOp_srl, UInt8.reduceToNat] using hdLe
-    · simpa +zetaDelta [muxVal64, isZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, hk,
-        shiftOp_srl, UInt8.reduceToNat] using hcnt
-    intro i hBaseLe hIMin
-    have hILtCnt : i < _ := Nat.lt_of_lt_of_le hIMin (Nat.min_le_left _ _)
-    have hILtSpan : i < ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 2 ^ ((a0 >>> 8) &&& 0xFF#64).toNat :=
-      Nat.lt_of_lt_of_le hIMin (Nat.min_le_right _ _)
-    have hCnt24 : i < 2 ^ 24 := by
-      have h := hILtCnt
-      first
-        | (rw [BitVec.toNat_and, show (0xFFFFF#64 : BitVec 64).toNat = 2 ^ 20 - 1 by decide,
-               Nat.and_two_pow_sub_one_eq_mod] at h; omega)
-        | (rw [BitVec.toNat_and, show (0xFFFFFF#64 : BitVec 64).toNat = 2 ^ 24 - 1 by decide,
-               Nat.and_two_pow_sub_one_eq_mod] at h; omega)
-        | (rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at h;
-           have := (mem (bundlePtr + 13#64)).2.isLt; have := (mem (bundlePtr + 13#64)).1.isLt; omega)
-    by_cases hd0 : ((a0 >>> 8) &&& 0xFF#64) = 0#64
-    · -- Leaf case (`depth = 0`):
-      have hdZero : ((a0 >>> 8) &&& 0xFF#64).toNat = 0 := by rw [hd0]; rfl
-      rw [hdZero, Nat.pow_zero] at hILtSpan
-      have hIEqBase : i = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat := by omega
-      subst hIEqBase
-      have hInB : ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat < _ := hILtCnt
-      have hbBv : BitVec.ofNat 64 ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat =
-          ((a0 >>> 16) &&& 0xFFFFFFFF#64) := bv64_ofNat_toNat _
-      -- Unlock active leaf checks for this `kind`:
-      have hD10 : v10 = 0#64 := hd0
-      have hK8 : v8 = _ := hk
-      have hIn54 : v12.toNat < v55.toNat := by
-        simpa +zetaDelta [muxVal64, isZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, hk,
-          shiftOp_srl, UInt8.reduceToNat] using hInB
-      sop_fire
-      sop_prune_lets_lit
-      simp (config := { decide := true }) only [muxVal64, isZeroMask64, ltuMask64, BitVec.getLsbD_and, maskOf_getLsbD_zero,
-        maskOf_getElem_zero, hk, hd0, hInB, decide_true, decide_false, Bool.true_and, Bool.and_true,
-        ↓reduceIte, reduceCtorEq] at *
-      have hCallLeaf := ‹ContractCallOk (zkHolContracts H QRun) mem _› rfl
-      refine ⟨fun hk0 => ?_, fun hk1 => ?_, fun hk2 => ?_, fun hk3 => ?_⟩
-      · first
-        | (exfalso; omega)
-        | (have hReg := (‹_ = 4#64› : _ = (4#64 : BitVec 64))
-           rw [hReg] at hCallLeaf
-           simp only [zkHolContracts, BitVec.reduceToNat] at hCallLeaf
-           obtain ⟨hdrOut, semOut, hPair, hHdr, hBuildNode⟩ := hCallLeaf
-           have hMyIdx : ((readHash4 mem _).1 &&& 0xFFFFFFFF#64).toNat = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat :=
-             congrArg BitVec.toNat ‹(_ &&& 0xFFFFFFFF#64) = ((a0 >>> 16) &&& 0xFFFFFFFF#64)›
-           rw [hMyIdx, hbBv] at hBuildNode
-           obtain ⟨h0, h1, h2, h3⟩ := ‹(mem (mem _).1).1 = _ ∧ _›
-           obtain ⟨s0, s1, s2, s3⟩ := ‹(mem (mem _).2).1 = _ ∧ _›
-           have hEqH : readHash4 mem _ = readHash4 mem _ := hash256_of_words h0 h1 h2 h3
-           have hEqS : readHash4 mem _ = readHash4 mem _ := hash256_of_words s0 s1 s2 s3
-           rw [hPair] at hEqH hEqS
-           exact hBuildNode (hEqH.symm.trans hHdr) hEqS.symm)
-      · first
-        | (exfalso; omega)
-        | (have hReg := (‹_ = 6#64› : _ = (6#64 : BitVec 64))
-           rw [hReg] at hCallLeaf
-           simp only [zkHolContracts, BitVec.reduceToNat] at hCallLeaf
-           obtain ⟨hCertH, hBuildMemo⟩ := hCallLeaf
-           have hMyIdx : ((readHash4 mem _).1 &&& 0xFFFFFFFF#64).toNat = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat :=
-             congrArg BitVec.toNat ‹(_ &&& 0xFFFFFFFF#64) = ((a0 >>> 16) &&& 0xFFFFFFFF#64)›
-           rw [hMyIdx, hbBv] at hBuildMemo
-           obtain ⟨e0, e1, e2, e3⟩ := ‹_ ∧ _ ∧ _ ∧ _›
-           have hEqT : readHash4 mem _ = readHash4 mem _ := hash256_of_words e0 e1 e2 e3
-           exact hBuildMemo (hEqT.symm.trans hCertH) rfl)
-      · first
-        | (exfalso; omega)
-        | (have hReg := (‹_ = 7#64› : _ = (7#64 : BitVec 64))
-           rw [hReg] at hCallLeaf
-           simp only [zkHolContracts, BitVec.reduceToNat] at hCallLeaf
-           obtain ⟨hCertH, hBuildStep⟩ := hCallLeaf
-           have hMyIdx : ((readHash4 mem _).1 &&& 0xFFFFFFFF#64).toNat = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat :=
-             congrArg BitVec.toNat ‹(_ &&& 0xFFFFFFFF#64) = ((a0 >>> 16) &&& 0xFFFFFFFF#64)›
-           rw [hMyIdx, hbBv] at hBuildStep
-           obtain ⟨e0, e1, e2, e3⟩ := ‹_ ∧ _ ∧ _ ∧ _›
-           have hEqT : readHash4 mem _ = readHash4 mem _ := hash256_of_words e0 e1 e2 e3
-           exact hBuildStep (hEqT.symm.trans hCertH) rfl)
-      · first
-        | (exfalso; omega)
-        | (have hReg := (‹_ = 9#64› : _ = (9#64 : BitVec 64))
-           rw [hReg] at hCallLeaf
-           simp only [zkHolContracts, BitVec.reduceToNat] at hCallLeaf
-           obtain ⟨hCertH, hBuildEnv⟩ := hCallLeaf
-           have hMyIdx : ((readHash4 mem _).1 &&& 0xFFFFFFFF#64).toNat = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat :=
-             congrArg BitVec.toNat ‹(_ &&& 0xFFFFFFFF#64) = ((a0 >>> 16) &&& 0xFFFFFFFF#64)›
-           rw [hMyIdx, hbBv] at hBuildEnv
-           obtain ⟨e0, e1, e2, e3⟩ := ‹_ ∧ _ ∧ _ ∧ _›
-           have hEqT : readHash4 mem _ = readHash4 mem _ := hash256_of_words e0 e1 e2 e3
-           exact hBuildEnv (hEqT.symm.trans hCertH))
-    · -- Branch case (`0 < depth < 30`):
-      have hdPos : 0 < ((a0 >>> 8) &&& 0xFF#64).toNat := by
-        by_cases hz : ((a0 >>> 8) &&& 0xFF#64).toNat = 0
-        · exact absurd (BitVec.eq_of_toNat_eq hz) hd0
-        · omega
-      have hd1Eq : ((a0 >>> 8) &&& 0xFF#64) - 1#64 =
-          BitVec.ofNat 64 (((a0 >>> 8) &&& 0xFF#64).toNat - 1) := by
-        apply BitVec.eq_of_toNat_eq
-        simp only [BitVec.toNat_sub, BitVec.toNat_ofNat]
-        omega
-      have hd1Lt30 : (((a0 >>> 8) &&& 0xFF#64) - 1#64).toNat < 30 := by
-        rw [hd1Eq, BitVec.toNat_ofNat]; omega
-      have hHalfNat : (pow2Shift5Val (((a0 >>> 8) &&& 0xFF#64) - 1#64)).toNat =
-          2 ^ (((a0 >>> 8) &&& 0xFF#64).toNat - 1) := by
-        rw [pow2Shift5Val_toNat hd1Lt30, hd1Eq, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-      have hBaseLt24 : ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat < 2 ^ 24 := by omega
-      have hPow29 : 2 ^ (((a0 >>> 8) &&& 0xFF#64).toNat - 1) ≤ 2 ^ 28 :=
-        Nat.pow_le_pow_right (by decide) (by omega)
-      have hPowSplit : 2 ^ ((a0 >>> 8) &&& 0xFF#64).toNat =
-          2 ^ (((a0 >>> 8) &&& 0xFF#64).toNat - 1) + 2 ^ (((a0 >>> 8) &&& 0xFF#64).toNat - 1) := by
-        have hSucc : (((a0 >>> 8) &&& 0xFF#64).toNat - 1) + 1 = ((a0 >>> 8) &&& 0xFF#64).toNat := by omega
-        conv => lhs; rw [← hSucc, Nat.pow_succ]
-        omega
-      by_cases hLeft : i < ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 2 ^ (((a0 >>> 8) &&& 0xFF#64).toNat - 1)
-      · -- Left half `[baseIdx, baseIdx + 2^(depth - 1))`:
-        have hBrDec : decide (((ShiftOp.eval (.srl 8) a0) &&& 0xFF#64) ≠ 0#64) = true :=
-          decide_eq_true hd0
-        have hLCall := (‹(decide (((ShiftOp.eval (.srl 8) a0) &&& 0xFF#64) ≠ 0#64) = true) →
-          ContractCallOk (zkHolContracts H QRun) mem _› hBrDec) rfl
-        dsimp +zetaDelta only [zkHolContracts, shiftOp_srl, shiftOp_sll] at hLCall
-        change zkHolContracts H QRun 3 mem
-          (((a0 &&& 0xFF#64) ||| ((((a0 >>> 8) &&& 0xFF#64) - 1#64) <<< 8)) |||
-            (((a0 >>> 16) &&& 0xFFFFFFFF#64) <<< 16))
-          bundlePtr [] v114 at hLCall
-        simp only [zkHolContracts] at hLCall
-        have hLArgEq :
-            (((a0 &&& 0xFF#64) ||| ((((a0 >>> 8) &&& 0xFF#64) - 1#64) <<< 8)) |||
-              (((a0 >>> 16) &&& 0xFFFFFFFF#64) <<< 16)) =
-            ((BitVec.ofNat 64 (a0 &&& 0xFF#64).toNat |||
-              ((BitVec.ofNat 64 (((a0 >>> 8) &&& 0xFF#64).toNat - 1)) <<< 8)) |||
-              ((BitVec.ofNat 64 ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat) <<< 16)) := by
-          rw [bv64_ofNat_toNat, ← hd1Eq, bv64_ofNat_toNat]
-        obtain ⟨pk, pd, pb⟩ := pack_kind_depth_base (a0 &&& 0xFF#64).toNat
-          (((a0 >>> 8) &&& 0xFF#64).toNat - 1) ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat
-          (by rw [hkNat]; decide) (by omega) (by omega)
-        rw [hLArgEq, pk, pd, pb] at hLCall
-        have hkN : (BitVec.ofNat 64 (a0 &&& 0xFF#64).toNat).toNat = (a0 &&& 0xFF#64).toNat := by
-          rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by rw [hkNat]; decide)]
-        have hdN : (BitVec.ofNat 64 (((a0 >>> 8) &&& 0xFF#64).toNat - 1)).toNat =
-            ((a0 >>> 8) &&& 0xFF#64).toNat - 1 := by
-          rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-        have hbN : (BitVec.ofNat 64 ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat).toNat =
-            ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat := by
-          rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-        rw [hkN, hdN, hbN, hkNat] at hLCall
-        simpa using hLCall.2.2.2.2.2 i hBaseLe (Nat.lt_min.mpr ⟨hILtCnt, hLeft⟩)
-      · -- Right half `[baseIdx + 2^(depth - 1), min cnt (baseIdx + 2^depth))`:
-        let rBaseNat := ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 2 ^ (((a0 >>> 8) &&& 0xFF#64).toNat - 1)
-        have hrBaseLtCnt := Nat.lt_of_le_of_lt (show rBaseNat ≤ i by omega) hILtCnt
-        have hrBaseEq : (((a0 >>> 16) &&& 0xFFFFFFFF#64) +
-            pow2Shift5Val (((a0 >>> 8) &&& 0xFF#64) - 1#64)).toNat = rBaseNat := by
-          rw [BitVec.toNat_add, hHalfNat]
-          exact Nat.mod_eq_of_lt (by omega)
-        have hCallRTrue : (decide (v10 ≠ 0#64) && decide (v109.toNat < v55.toNat)) = true := by
-          simp only [Bool.and_eq_true, decide_eq_true_eq]
-          refine ⟨hd0, ?_⟩
-          rw [show v109.toNat = rBaseNat from hrBaseEq]
-          simpa +zetaDelta [muxVal64, isZeroMask64, maskOf_getLsbD_zero, maskOf_getElem_zero, hk,
-            shiftOp_srl, UInt8.reduceToNat] using hrBaseLtCnt
-        have hRCall := (‹(_ && _) = true → ContractCallOk (zkHolContracts H QRun) mem _› hCallRTrue) rfl
-        dsimp +zetaDelta only [zkHolContracts, shiftOp_srl, shiftOp_sll] at hRCall
-        change zkHolContracts H QRun 3 mem
-          (((a0 &&& 0xFF#64) ||| ((((a0 >>> 8) &&& 0xFF#64) - 1#64) <<< 8)) |||
-            ((((a0 >>> 16) &&& 0xFFFFFFFF#64) + pow2Shift5Val (((a0 >>> 8) &&& 0xFF#64) - 1#64)) <<< 16))
-          bundlePtr [] v117 at hRCall
-        simp only [zkHolContracts] at hRCall
-        have hrBv : ((a0 >>> 16) &&& 0xFFFFFFFF#64) + pow2Shift5Val (((a0 >>> 8) &&& 0xFF#64) - 1#64) =
-            BitVec.ofNat 64 rBaseNat := by
-          rw [← hrBaseEq, bv64_ofNat_toNat]
-        have hRArgEq :
-            (((a0 &&& 0xFF#64) ||| ((((a0 >>> 8) &&& 0xFF#64) - 1#64) <<< 8)) |||
-              ((((a0 >>> 16) &&& 0xFFFFFFFF#64) + pow2Shift5Val (((a0 >>> 8) &&& 0xFF#64) - 1#64)) <<< 16)) =
-            ((BitVec.ofNat 64 (a0 &&& 0xFF#64).toNat |||
-              ((BitVec.ofNat 64 (((a0 >>> 8) &&& 0xFF#64).toNat - 1)) <<< 8)) |||
-              ((BitVec.ofNat 64 rBaseNat) <<< 16)) := by
-          rw [bv64_ofNat_toNat, ← hd1Eq, hrBv]
-        obtain ⟨pk, pd, pb⟩ := pack_kind_depth_base (a0 &&& 0xFF#64).toNat
-          (((a0 >>> 8) &&& 0xFF#64).toNat - 1) rBaseNat
-          (by rw [hkNat]; decide) (by omega) (by omega)
-        rw [hRArgEq, pk, pd, pb] at hRCall
-        have hkN : (BitVec.ofNat 64 (a0 &&& 0xFF#64).toNat).toNat = (a0 &&& 0xFF#64).toNat := by
-          rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by rw [hkNat]; decide)]
-        have hdN : (BitVec.ofNat 64 (((a0 >>> 8) &&& 0xFF#64).toNat - 1)).toNat =
-            ((a0 >>> 8) &&& 0xFF#64).toNat - 1 := by
-          rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-        have hbN : (BitVec.ofNat 64 rBaseNat).toNat = rBaseNat := by
-          rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-        rw [hkN, hdN, hbN, hkNat] at hRCall
-        simpa using hRCall.2.2.2.2.2 i (by omega) (Nat.lt_min.mpr ⟨hILtCnt, by omega⟩)
-
+  sop_prune_wires
+  zl_words
+  show zkHolContracts H QRun 3 mem a0 b [] _
+  simp only [zkHolContracts]
+  rcases hn1 with (hk | hk) | hk | hk
+  · have hkN : (a0 &&& 0xFF#64).toNat = 0 := by rw [hk]; rfl
+    zl_fire [hk] at hcall65 hn2 hn3 hn4 hn5 hn6 hn7 he8
+    rw [hkN]
+    refine ⟨by decide, fun i hlo hhi => ?_⟩
+    simp (config := { decide := true }) only [↓reduceIte] at hhi
+    have h24 : i < 2 ^ 24 := count_lt24 (Nat.le_refl _) hhi
+    by_cases hi : i = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat
+    · subst hi
+      refine ⟨fun _ => ?_, fun h => absurd h (by decide), fun h => absurd h (by decide), fun h => absurd h (by decide)⟩
+      replace hcall65 := hcall65 rfl
+      dsimp only at hcall65
+      rw [hn3] at hcall65
+      simp only [zkHolContracts, BitVec.reduceToNat] at hcall65
+      have hMyIdx : ((readHash4 mem _).1 &&& 0xFFFFFFFF#64).toNat = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat :=
+        congrArg BitVec.toNat hn4
+      obtain ⟨hdrOut, semOut, hPair, hHdr, hBuild⟩ := hcall65
+      rw [hMyIdx, bv64_ofNat_toNat] at hBuild
+      rw [hPair] at hn6 hn7
+      exact hBuild ((hash256_of_words hn6.1 hn6.2.1 hn6.2.2.1 hn6.2.2.2 : readHash4 mem _ = readHash4 mem _).symm.trans hHdr)
+        (hash256_of_words hn7.1 hn7.2.1 hn7.2.2.1 hn7.2.2.2 : readHash4 mem _ = readHash4 mem _).symm
+    · have hi1 : ((a0 >>> 16) &&& 0xFFFFFFFF#64) + 1#64 = BitVec.ofNat 64 (((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 1) := by
+        rw [BitVec.ofNat_add, bv64_ofNat_toNat]
+      rw [hi1, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at he8
+      have h := he8 (Nat.lt_of_le_of_lt (by omega) hhi) rfl
+      dsimp only at h
+      obtain ⟨p1, p2⟩ := table_arg (kind := 0) (i := ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 1) (by decide) (by omega)
+      simp only [zkHolContracts, BitVec.reduceToNat] at h
+      rw [p1, p2, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at h
+      exact h.2 i (by omega) hhi
+  · have hkN : (a0 &&& 0xFF#64).toNat = 1 := by rw [hk]; rfl
+    zl_fire [hk] at hcall65 hn2 hn3 hn4 hn5 hn6 he8
+    rw [hkN]
+    refine ⟨by decide, fun i hlo hhi => ?_⟩
+    simp (config := { decide := true }) only [↓reduceIte] at hhi
+    have h24 : i < 2 ^ 24 := count_lt24 (Nat.le_refl _) hhi
+    by_cases hi : i = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat
+    · subst hi
+      refine ⟨fun h => absurd h (by decide), fun _ => ?_, fun h => absurd h (by decide), fun h => absurd h (by decide)⟩
+      replace hcall65 := hcall65 rfl
+      dsimp only at hcall65
+      rw [hn3] at hcall65
+      simp only [zkHolContracts, BitVec.reduceToNat] at hcall65
+      have hMyIdx : ((readHash4 mem _).1 &&& 0xFFFFFFFF#64).toNat = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat :=
+        congrArg BitVec.toNat hn4
+      obtain ⟨hCertH, hBuild⟩ := hcall65
+      rw [hMyIdx, bv64_ofNat_toNat] at hBuild
+      exact hBuild ((hash256_of_words hn6.1 hn6.2.1 hn6.2.2.1 hn6.2.2.2 : readHash4 mem _ = readHash4 mem _).symm.trans hCertH) rfl
+    · have hi1 : ((a0 >>> 16) &&& 0xFFFFFFFF#64) + 1#64 = BitVec.ofNat 64 (((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 1) := by
+        rw [BitVec.ofNat_add, bv64_ofNat_toNat]
+      rw [hi1, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at he8
+      have h := he8 (Nat.lt_of_le_of_lt (by omega) hhi) rfl
+      dsimp only at h
+      obtain ⟨p1, p2⟩ := table_arg (kind := 1) (i := ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 1) (by decide) (by omega)
+      simp only [zkHolContracts, BitVec.reduceToNat] at h
+      rw [p1, p2, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at h
+      exact h.2 i (by omega) hhi
+  · have hkN : (a0 &&& 0xFF#64).toNat = 2 := by rw [hk]; rfl
+    zl_fire [hk] at hcall65 hn2 hn3 hn4 hn5 hn6 he8
+    rw [hkN]
+    refine ⟨by decide, fun i hlo hhi => ?_⟩
+    simp (config := { decide := true }) only [↓reduceIte] at hhi
+    have h24 : i < 2 ^ 24 := Nat.lt_of_lt_of_le hhi (by rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; have := (mem (b + 13#64)).2.isLt; omega)
+    by_cases hi : i = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat
+    · subst hi
+      refine ⟨fun h => absurd h (by decide), fun h => absurd h (by decide), fun _ => ?_, fun h => absurd h (by decide)⟩
+      replace hcall65 := hcall65 rfl
+      dsimp only at hcall65
+      rw [hn3] at hcall65
+      simp only [zkHolContracts, BitVec.reduceToNat] at hcall65
+      have hMyIdx : ((readHash4 mem _).1 &&& 0xFFFFFFFF#64).toNat = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat :=
+        congrArg BitVec.toNat hn4
+      obtain ⟨hCertH, hBuild⟩ := hcall65
+      rw [hMyIdx, bv64_ofNat_toNat] at hBuild
+      exact hBuild ((hash256_of_words hn6.1 hn6.2.1 hn6.2.2.1 hn6.2.2.2 : readHash4 mem _ = readHash4 mem _).symm.trans hCertH) rfl
+    · have hi1 : ((a0 >>> 16) &&& 0xFFFFFFFF#64) + 1#64 = BitVec.ofNat 64 (((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 1) := by
+        rw [BitVec.ofNat_add, bv64_ofNat_toNat]
+      rw [hi1, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at he8
+      have h := he8 (Nat.lt_of_le_of_lt (by omega) hhi) rfl
+      dsimp only at h
+      obtain ⟨p1, p2⟩ := table_arg (kind := 2) (i := ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 1) (by decide) (by omega)
+      simp only [zkHolContracts, BitVec.reduceToNat] at h
+      rw [p1, p2, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at h
+      exact h.2 i (by omega) hhi
+  · have hkN : (a0 &&& 0xFF#64).toNat = 3 := by rw [hk]; rfl
+    zl_fire [hk] at hcall65 hn2 hn3 hn4 hn5 hn6 he8
+    rw [hkN]
+    refine ⟨by decide, fun i hlo hhi => ?_⟩
+    simp (config := { decide := true }) only [↓reduceIte] at hhi
+    have h24 : i < 2 ^ 24 := Nat.lt_of_lt_of_le hhi (by rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]; have := (mem (b + 13#64)).1.isLt; omega)
+    by_cases hi : i = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat
+    · subst hi
+      refine ⟨fun h => absurd h (by decide), fun h => absurd h (by decide), fun h => absurd h (by decide), fun _ => ?_⟩
+      replace hcall65 := hcall65 rfl
+      dsimp only at hcall65
+      rw [hn3] at hcall65
+      simp only [zkHolContracts, BitVec.reduceToNat] at hcall65
+      have hMyIdx : ((readHash4 mem _).1 &&& 0xFFFFFFFF#64).toNat = ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat :=
+        congrArg BitVec.toNat hn4
+      obtain ⟨hCertH, hBuild⟩ := hcall65
+      rw [hMyIdx, bv64_ofNat_toNat] at hBuild
+      exact hBuild ((hash256_of_words hn6.1 hn6.2.1 hn6.2.2.1 hn6.2.2.2 : readHash4 mem _ = readHash4 mem _).symm.trans hCertH)
+    · have hi1 : ((a0 >>> 16) &&& 0xFFFFFFFF#64) + 1#64 = BitVec.ofNat 64 (((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 1) := by
+        rw [BitVec.ofNat_add, bv64_ofNat_toNat]
+      rw [hi1, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at he8
+      have h := he8 (Nat.lt_of_le_of_lt (by omega) hhi) rfl
+      dsimp only at h
+      obtain ⟨p1, p2⟩ := table_arg (kind := 3) (i := ((a0 >>> 16) &&& 0xFFFFFFFF#64).toNat + 1) (by decide) (by omega)
+      simp only [zkHolContracts, BitVec.reduceToNat] at h
+      rw [p1, p2, BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at h
+      exact h.2 i (by omega) hhi
 
 section HashElimElab
 open Lean Meta Elab Tactic
@@ -1094,9 +943,9 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     have h0Eq : (nodeDepthBv <<< 8) = (BitVec.ofNat 64 0 ||| (nodeDepthBv <<< 8)) := by simp
     rw [h0Eq] at hBNode
     obtain ⟨uk, ud, ub⟩ := unpackRootArg 0 nodeDepthBv (by decide) hNodeDLt30
-    rw [uk, ud, ub] at hBNode
+    rw [uk, ub] at hBNode
     intro i hi
-    exact (hBNode.2.2.2.2.2 i (Nat.zero_le i) (Nat.lt_min.mpr ⟨hi, by rw [Nat.zero_add]; exact Nat.lt_of_lt_of_le hi hBNode.2.2.2.2.1⟩)).1 rfl
+    exact (hBNode.2 i (Nat.zero_le i) hi).1 rfl
 
   have hMemoCerts : ∀ j < nMBv.toNat, MemoEntryCert mem bundlePtr j := by
     intro j hj
@@ -1108,20 +957,20 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
     change zkHolContracts H QRun 3 mem (1#64 ||| (memoDepthBv <<< 8)) bundlePtr [] v269 at hBMemo
     simp only [zkHolContracts] at hBMemo
     obtain ⟨uk, ud, ub⟩ := unpackRootArg 1 memoDepthBv (by decide) hMemoDLt30
-    rw [uk, ud, ub] at hBMemo
-    exact (hBMemo.2.2.2.2.2 j (Nat.zero_le j) (Nat.lt_min.mpr ⟨hj, by rw [Nat.zero_add]; exact Nat.lt_of_lt_of_le hj hBMemo.2.2.2.2.1⟩)).2.1 rfl
+    rw [uk, ub] at hBMemo
+    exact (hBMemo.2 j (Nat.zero_le j) hj).2.1 rfl
 
   have hStepCerts : ∀ k < nSBv.toNat, StepEntryCert H QRun mem bundlePtr k := by
     obtain ⟨uk, ud, ub⟩ := unpackRootArg 2 stepDepthBv (by decide) hStepDLt30
-    rw [uk, ud, ub] at hBStep
+    rw [uk, ub] at hBStep
     intro k hk
-    exact (hBStep.2.2.2.2.2 k (Nat.zero_le k) (Nat.lt_min.mpr ⟨hk, by rw [Nat.zero_add]; exact Nat.lt_of_lt_of_le hk hBStep.2.2.2.2.1⟩)).2.2.1 rfl
+    exact (hBStep.2 k (Nat.zero_le k) hk).2.2.1 rfl
 
   have hEnvCerts : ∀ idx < nEnvAllBv.toNat, EnvEntryCert mem bundlePtr idx := by
     obtain ⟨uk, ud, ub⟩ := unpackRootArg 3 envDepthBv (by decide) hEnvDLt30
-    rw [uk, ud, ub] at hBEnv
+    rw [uk, ub] at hBEnv
     intro idx hidx
-    exact (hBEnv.2.2.2.2.2 idx (Nat.zero_le idx) (Nat.lt_min.mpr ⟨hidx, by rw [Nat.zero_add]; exact Nat.lt_of_lt_of_le hidx hBEnv.2.2.2.2.1⟩)).2.2.2 rfl
+    exact (hBEnv.2 idx (Nat.zero_le idx) hidx).2.2.2 rfl
 
   -- Extract `R_5` (`hol_sort`) and `R_10` (`hol_env_sort`):
   have hSortCall := ‹ContractCallOk (zkHolContracts H QRun) mem ⟨5#64, _, _, _, _, _, 0#64, []⟩› rfl
@@ -1257,5 +1106,5 @@ end PanZk.ZkLean.SemVmBookSound
   PanZk.ZkLean.SemVmBookSound.zhEnvSortSrc_satisfies
   PanZk.ZkLean.SemVmBookSound.zhEqPartsSrc_satisfies
   PanZk.ZkLean.SemVmBookSound.zhEnvEntrySrc_satisfies
-  PanZk.ZkLean.SemVmBookSound.zhBuildTreeSrc_satisfies
+  PanZk.ZkLean.SemVmBookSound.zhCheckTableSrc_satisfies
   PanZk.ZkLean.SemVmBookSound.zhRootSrc_satisfies

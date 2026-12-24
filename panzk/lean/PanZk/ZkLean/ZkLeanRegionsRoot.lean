@@ -162,7 +162,7 @@ theorem zlRootSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
   zl_words
   clear hok hlog
   refine ⟨hn1, hn3, (scoped_hash hhash192).1, ?_, ?_, ?_, ⟨_, _, _, hcall236⟩, ?_, ?_,
-    ⟨v319, v336, ⟨_, _, hcall288⟩, hn34, hn35, ⟨_, _, hcall304⟩, ?_⟩, ?_, ?_, ?_⟩
+    ⟨v318, v335, ⟨_, _, hcall287⟩, hn34, hn35, ⟨_, _, hcall303⟩, ?_⟩, ?_, ?_, ?_⟩
   · obtain ⟨e0, e1, e2, e3⟩ := hn13
     exact (hash256_of_words (u := (v202, v203, v204, v205)) (v := readHash4 mem hdr) e0 e1 e2 e3).symm.trans
       (scoped_hash hhash192).2
@@ -182,25 +182,25 @@ theorem zlRootSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
     exact (hash256_of_words (u := zeroHash256) (v := readHash4 mem (hdrBundle mem hdr + 8#64)) e0 e1 e2 e3).symm
   · obtain ⟨e0, e1, e2, e3⟩ := hn36
     exact hash256_of_words e0 e1 e2 e3
-  · have fin : ∀ acc : BusAcc, ScopedSemSponge H Q ([v361, v362, v363, v364, acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2] ++
-          [v365, v366, v367, v368]) →
-        ScopedSemSponge H Q ([v365, v366, v367, v368, acc.2.1, acc.2.2, (mem ((mem (hdr + 2#64 ^^^ 1#64)).2 + 10#64)).1 &&& 0xFF#64, 0#64] ++
-          [v369, v370, v371, v372]) → _ := fun acc g2 g3 =>
-      settled_of_hashes (er := readHash4 mem hdr) (gh := readHash4 mem (hdr + 4#64)) (acc := acc) hhash326 g2 g3 hhash330 hhash331
+  · have fin : ∀ acc : BusAcc, ScopedSemSponge H Q ([v360, v361, v362, v363, acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2] ++
+          [v364, v365, v366, v367]) →
+        ScopedSemSponge H Q ([v364, v365, v366, v367, acc.2.1, acc.2.2, (mem ((mem (hdr + 2#64 ^^^ 1#64)).2 + 10#64)).1 &&& 0xFF#64, 0#64] ++
+          [v368, v369, v370, v371]) → _ := fun acc g2 g3 =>
+      settled_of_hashes (er := readHash4 mem hdr) (gh := readHash4 mem (hdr + 4#64)) (acc := acc) hhash325 g2 g3 hhash329 hhash330
     by_cases hz : (mem ((mem (hdr + 2#64 ^^^ 1#64)).2 + 10#64)).2 >>> 48 = 0#64
-    · zl_fire [hz] at halloc273 hhash327 hhash328
-      simp only [halloc273.1, halloc273.2, halloc272.1, halloc272.2] at hhash327 hhash328
-      have h := fin zeroAcc hhash327 hhash328
-      exact ⟨zeroAcc, fun _ => rfl, fun hn => absurd hz hn, (readHash4_of_alloc halloc332.1 halloc332.2).trans h.1, h.2⟩
-    · zl_fire [hz] at hhash327 hhash328 he32
-      have h := fin (busAccAt mem (mem v300).2 (mem (v300 ^^^ 1#64)).1) hhash327 hhash328
-      exact ⟨_, fun h0 => absurd h0 hz, fun _ => ⟨_, _, ⟨_, _, he32⟩, rfl⟩, (readHash4_of_alloc halloc332.1 halloc332.2).trans h.1, h.2⟩
+    · zl_fire [hz] at halloc272 hhash326 hhash327
+      simp only [halloc272.1, halloc272.2, halloc271.1, halloc271.2] at hhash326 hhash327
+      have h := fin zeroAcc hhash326 hhash327
+      exact ⟨zeroAcc, fun _ => rfl, fun hn => absurd hz hn, (readHash4_of_alloc halloc331.1 halloc331.2).trans h.1, h.2⟩
+    · zl_fire [hz] at hhash326 hhash327 he32
+      have h := fin (busAccAt mem (mem v299).2 (mem (v299 ^^^ 1#64)).1) hhash326 hhash327
+      exact ⟨_, fun h0 => absurd h0 hz, fun _ => ⟨_, _, ⟨_, _, he32⟩, rfl⟩, (readHash4_of_alloc halloc331.1 halloc331.2).trans h.1, h.2⟩
   · have h := (scoped_hash hhash203).2
     rw [hn13.1] at h
     refine Prod.ext (hn14.trans (congrArg Prod.fst h)) (hn15.trans ?_)
     rw [show v216 = _ from congrArg (fun t : Hash256 => t.2.1) h]
     rfl
-  · have h := (scoped_hash hhash318).2
+  · have h := (scoped_hash hhash317).2
     rw [hn36.1, hn36.2.1, hn36.2.2.1, hn36.2.2.2] at h
     exact Prod.ext (hn37.trans (congrArg Prod.fst h)) (hn38.trans (congrArg (fun t : Hash256 => t.2.1) h))
 

@@ -49,7 +49,8 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
     [*Region*], [*Name in the book*], [*What it checks*],
     [`R_0`], [`zklean_root`], [Public `EnvRoot`, goal hash, and ordered bus commitments.],
     [`R_1`–`R_2`], [`merkle_climb`, `merkle_open`], [Authentication paths into `EnvRoot` and the leaf at the bottom.],
-    [`R_3`–`R_4`], [`bus_port_chain`, `build_table_tree`], [The `DRGLINK/BUS/v1` port chain and the in-proof table of certified objects.],
+    [`R_3`, `R_24`], [`bus_port_chain`, `port_tree`], [The `DRGLINK/BUS/v1` port chain, and the Merkle tree of the ports.],
+    [`R_4`], [`check_table`], [One row of an in-proof table (levels, expressions, facts used more than once): the rule region its item names accepts it, and the next row is called.],
     [`R_5`], [`check_lvl`], [Universe level nodes.],
     [`R_6`–`R_7`], [`check_expr_leaf`, `check_expr_node`], [Expression leaves (`bvar`, `fvar`, `sort`, `const`) and interior nodes.],
     [`R_8`], [`check_cite_and_ctx`], [Citations into the environment and context lookups, including the canonical-universe-list path used by `CiteEnvCanon` facts.],
@@ -62,7 +63,7 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
     [`R_16`], [`check_lvl_list_eq`], [Equality of universe instantiation lists.],
     [`R_17`–`R_23`], [`ind_*`, `custom_ind_root`], [User-declared inductive blocks (see the custom-inductive section).],
   )),
-  caption: [The 24 regions of `zklean_semvm.sembook`.],
+  caption: [The 25 regions of `zklean_semvm.sembook`.],
 ) <tbl-zolean-regions>
 
 @fig-zolean-regions shows how the regions fit together. A derivation is a ranked DAG of facts. Each fact names its rule, and the row that checks it opens its premises from the certified table through `R_12` and `R_13`. Citations climb into `EnvRoot` through `R_1` and `R_2`. A custom inductive block enters through the seven `ind_*` regions and extends the environment with a new root computed in `R_23`.
@@ -93,7 +94,7 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
     // Row 1: R_0..R_7 (environment, bus, syntax)
     let row1 = (
       ("R_0", "zklean_root", 0), ("R_1", "merkle_climb", 0), ("R_2", "merkle_open", 0),
-      ("R_3", "bus_port_chain", 0), ("R_4", "build_table_tree", 0), ("R_5", "check_lvl", 1),
+      ("R_3", "bus_port_chain", 0), ("R_4", "check_table", 0), ("R_5", "check_lvl", 1),
       ("R_6", "check_expr_leaf", 1), ("R_7", "check_expr_node", 1),
     )
     let y1 = 4.1
@@ -136,7 +137,7 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
       stroke: (paint: rgb("#5b3a7a"), thickness: 0.7pt, dash: "dashed"), mark: (end: ">", fill: rgb("#5b3a7a"), scale: 0.6))
     content((8.0, y1 + bh + 0.48), text(size: 6.8pt, fill: rgb("#5b3a7a"))[extended #dm("EnvRoot") (custom IDs $>= 2^(48)$)])
   }),
-  caption: [The 24 regions of `zklean_semvm.sembook`. Rows 1 and 2 are the kernel over a committed environment. Row 3 is the custom-inductive pipeline whose final region folds a validated block into an extended environment root.],
+  caption: [The regions of `zklean_semvm.sembook`, without `R_24`, the tree of the bus ports. Rows 1 and 2 are the kernel over a committed environment. Row 3 is the custom-inductive pipeline whose final region folds a validated block into an extended environment root.],
 ) <fig-zolean-regions>
 
 #invariant-box(
