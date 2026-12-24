@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The few parts that every view is made of.
-import { type Accessor, For, type JSX, Show, createSignal } from "solid-js";
+import { type Accessor, For, type JSX, Show, createEffect, createSignal } from "solid-js";
 import { encode } from "uqr";
 import { said, short } from "./format";
 
@@ -38,6 +38,31 @@ export function Field(p: { name: string; unit?: string; value: string; set: (v: 
     <Show when={p.area} fallback={<input type="text" value={p.value} placeholder={p.placeholder ?? ""} inputmode={p.numeric ? "decimal" : "text"} autocomplete="off" autocapitalize="off" spellcheck={false} onInput={e => p.set(e.currentTarget.value)} />}>
       <textarea rows={2} value={p.value} placeholder={p.placeholder ?? ""} autocomplete="off" autocapitalize="off" spellcheck={false} onInput={e => p.set(e.currentTarget.value)} /></Show>
     <Show when={p.unit}><em>{p.unit}</em></Show></span><Show when={p.help}><small>{p.help}</small></Show></label>;
+}
+
+/** The sign of what an amount is of. */
+const Sign = (p: { of: string }) => <Show when={p.of === "SOL"} fallback={<svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><circle cx="10" cy="10" r="10" fill="#2f7d5b" /><path d="M10 4.5v11M13 7.2c-.5-1-1.6-1.5-3-1.5-1.7 0-3 .8-3 2.1 0 2.9 6.1 1.3 6.1 4.2 0 1.4-1.4 2.2-3.1 2.2-1.6 0-2.8-.6-3.2-1.7" fill="none" stroke="#fff" stroke-width="1.3" /></svg>}>
+  <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><circle cx="10" cy="10" r="10" fill="#14101f" /><path d="M6.8 6h8l-1.7 1.9h-8zM5.1 9.1h8l1.7 1.9h-8zM6.8 12.2h8l-1.7 1.9h-8z" fill="#c9b6ff" /></svg></Show>;
+export const Token = (p: { of: string }) => <span class="token"><Sign of={p.of} />{p.of}</span>;
+/** An amount in the middle of a card: written large, with what it is of beside it. `most` is what can be given, and `has` what is said of it. Without `set` it is an answer, which may still be on its way. */
+export function Sum(p: { name: string; of: string; value: string; set?: (v: string) => void; most?: bigint | undefined; places?: number; has?: JSX.Element; coming?: boolean; label?: string }) {
+  const part = (n: bigint) => { const d = 10n ** BigInt(p.places ?? 9), whole = n / d, rest = (n % d).toString().padStart(p.places ?? 9, "0").replace(/0+$/, ""); p.set?.(whole + (rest && "." + rest)); };
+  return <div class="sum" classList={{ answers: !p.set }}><div class="sum-top"><span>{p.name}</span><Show when={p.has !== undefined}><small>{p.has}</small></Show>
+    <Show when={p.set && p.most !== undefined && p.most > 0n}><button type="button" class="mini" onClick={() => part(p.most! / 2n)}>Half</button><button type="button" class="mini" onClick={() => part(p.most!)}>Max</button></Show></div>
+    <div class="sum-row"><Show when={p.set} fallback={<output aria-label={p.label ?? p.name}><Show when={!p.coming} fallback={<span class="skeleton" aria-label="Asking the pool" />}>{p.value || "0"}</Show></output>}>
+      <input type="text" aria-label={p.label ?? p.name} value={p.value} placeholder="0" inputmode="decimal" autocomplete="off" spellcheck={false} onInput={e => p.set!(e.currentTarget.value.replace(",", "."))} /></Show><Token of={p.of} /></div></div>;
+}
+/** What goes with an amount, in small lines under it. */
+export const Lines = (p: { of: readonly (Fact | undefined | false)[] }) => <dl class="lines"><For each={p.of.filter(x => !!x) as Fact[]}>{([name, value, tone]) => <div><dt>{name}</dt><dd data-tone={tone}>{value}</dd></div>}</For></dl>;
+/** A sheet over the page. Escape, its button and a press beside it close it. */
+export function Sheet(p: { title: string; open: boolean; close: () => void; children: JSX.Element }) {
+  let at!: HTMLDialogElement;
+  createEffect(() => { if (p.open && !at.open) at.showModal(); else if (!p.open && at.open) at.close(); });
+  return <dialog ref={at} class="sheet" aria-label={p.title} onClose={() => p.close()} onPointerDown={e => { if (e.target === at) at.close(); }}>
+    <Show when={p.open}><div><header><h2>{p.title}</h2><button type="button" class="close" aria-label="Close" onClick={() => at.close()}>×</button></header>{p.children}</div></Show></dialog>;
+}
+export function Tabs<T extends string>(p: { name: string; of: readonly (readonly [T, string])[]; value: T; set: (v: T) => void }) {
+  return <div class="switch" role="group" aria-label={p.name}><For each={p.of}>{([v, text]) => <button type="button" aria-pressed={p.value === v} onClick={() => p.set(v)}>{text}</button>}</For></div>;
 }
 
 /** Something the user starts that takes a while: the button, and what came of it. */

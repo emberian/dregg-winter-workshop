@@ -29,8 +29,8 @@ export function PickWallet(p: { session: Session; name?: (w: string) => string; 
 
 /** What the connected Solana wallet has on Devnet, read again with every batch. */
 export function solanaBalance(chain: Chain, session: Session) {
-  const [balance, { refetch }] = createResource(() => { const o = session.solana.outside(), n = chain.network(); return o && n ? { at: o.address, rpc: n.rpc, node: n.sequencer, seen: chain.status()?.vault?.inbox } : undefined; },
-    ({ at, rpc, node }) => new Solana(rpc, node).balance(at).catch(() => undefined));
+  const [balance, { refetch }] = createResource(() => { const o = session.solana.outside(), n = chain.network(); return o && n ? JSON.stringify([o.address, n.rpc, n.sequencer, chain.status()?.vault?.inbox]) : undefined; },
+    key => { const [at, rpc, node] = JSON.parse(key) as [string, string, string]; return new Solana(rpc, node).balance(at).catch(() => undefined); });
   /** As it is now: what is decided by it is not decided by what the page happens to have read. */
   const now = () => new Solana(chain.network()!.rpc, chain.network()!.sequencer).balance(session.solana.outside()!.address);
   return { balance: () => balance.latest, now, refetch };

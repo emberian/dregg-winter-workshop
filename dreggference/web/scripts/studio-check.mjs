@@ -39,9 +39,9 @@ async function person(who, at, phone = false) {
   // Where notes hold the money, the page of the markets makes the public account and puts test money into it.
   const opens = async () => {
     await go("");
-    const here = page.getByRole("button", { name: "Open an account here", exact: true }), wallet = page.getByRole("button", { name: "Open wallet", exact: true });
+    const here = page.locator(".card").getByRole("button", { name: "Open an account", exact: true }), wallet = page.getByRole("button", { name: "Open wallet", exact: true });
     await here.or(wallet).first().waitFor();
-    if (await here.count()) { await press("Open an account here"); return shows(page.locator(".balance"), "an account"); }
+    if (await here.count()) { await press("Open an account"); await press("Open an account here"); return shows(page.locator(".balance"), "an account"); }
     await go("markets"); await press("Get test money"); await shows(page.getByText("3 SOL", { exact: true }), "test money");
   };
   return { who, page, sent, press, go, shot, shows, opens };

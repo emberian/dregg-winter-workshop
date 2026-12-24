@@ -44,6 +44,7 @@ try {
   await page.goto(SITE + "/#/credentials");
   await press("Open wallet");
   await page.getByText("This wallet has none yet.").waitFor();
+  await page.locator(".menu summary").click();
   assert.equal(await page.getByRole("link", { name: "Credentials" }).count(), 1, "a network with an issuer has the page in its menu");
   await shot("1-none");
 

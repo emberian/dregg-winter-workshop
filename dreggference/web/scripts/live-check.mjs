@@ -101,7 +101,7 @@ try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await context.addInitScript(node => { localStorage.setItem("solana2/node", localStorage.getItem("solana2/node") ?? node); }, who === "ana" ? PROXY : NODE);
     const u = { ...await user(who, context, () => async () => ""), asks: false };
-    await u.go("", "Private balance");
+    await u.go("", "Swap in private");
     await u.press("Open wallet");
     await u.page.getByRole("link", { name: /^Your wallet/ }).waitFor();
     return u;
@@ -132,7 +132,7 @@ try {
     await own.getByRole("button", { name: "Connect" }).click();
     await inWindow("Pin this network", "Pin it");
     const u = { ...await user(who, context, () => inWindow), asks: true };
-    await u.go("", "Private balance");
+    await u.go("", "Swap in private");
     await u.press("Open wallet");
     await u.wallet("Connect", "Allow");
     assert.equal(await u.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault")), null, "the wallet in the page steps aside");
@@ -141,12 +141,12 @@ try {
 
   /** Swap `give` SOL of a shielded note: for this wallet, or for the one at the address `pay`. */
   async function swaps(u, give, pay, asks) {
-    await u.choose("Private swap");
+    await u.choose("Swap");
     await u.page.getByLabel("Give").fill(give);
-    if (pay) await u.page.getByLabel("Pay the result to another wallet").fill(pay);
-    await u.page.getByText(/The pool pays [\d.,]+ tUSD now/).waitFor();
+    if (pay) { await u.press("Pay the result to somebody else"); await u.page.getByLabel("Pay the result to").fill(pay); }
+    await u.page.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
     const before = await ask("/state"), t = Date.now();
-    await u.press("Swap");
+    await u.press("Swap", u.page.locator(".card .go"));
     if (asks) await u.wallet("Allow a site to ask", "Allow");
     await shows(u, "Swap a shielded note", "Approve", new RegExp(`Gives\\s+${give} SOL, of a shielded note`));
     await u.said("Swap", pay ? /The holder of the other address is paid [\d.,]+ tUSD/ : /Proved on this device in \d+ bytes, and paid [\d.,]+ tUSD/);
@@ -156,13 +156,13 @@ try {
   }
   /** Offer `give` SOL for more than the pool pays: it waits, its note stays, and its owner takes it back. */
   async function waits(u, give, want) {
-    await u.choose("Private swap");
+    await u.choose("Limit");
     await u.page.getByLabel("Give").fill(give);
-    await u.page.getByLabel("Or take at least (optional)").fill(want);
+    await u.page.getByLabel("You want at least").fill(want);
     const before = await ask("/state");
-    await u.press("Swap");
+    await u.press("Leave the offer");
     await shows(u, "Swap a shielded note", "Approve", /If the price does not reach the limit/);
-    await u.said("Swap", /nothing is spent\. The offer waits for it/);
+    await u.said("Leave the offer", /nothing is spent\. The offer waits for it/);
     const there = await ask("/state");
     assert(there.window.length === before.window.length + 1 && there.of.spent.length === before.of.spent.length, "the offer is in the window, and no nullifier is spent");
     const offers = u.panel("Waiting offers");
@@ -172,7 +172,6 @@ try {
     await shows(u, "Take back an offer", "Approve", /no batch can fill it after this/);
     await until("the offer to go", async () => await offers.count() === 0);
     assert.equal((await ask("/state")).window.length, before.window.length);
-    await u.page.getByLabel("Or take at least (optional)").fill("");
     step(`${u.who}: an offer above the price waited, and was taken back`);
   }
   async function receives(u) {
@@ -196,9 +195,9 @@ try {
     await rpc("requestAirdrop", me, 10_000_000_000);
     const other = "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu";
     await rpc("requestAirdrop", other, 1_000_000_000);
-    await ana.choose("Send to Solana");
+    await ana.choose("Send");
     await ana.page.getByLabel("Amount").fill("0.5"); await ana.page.getByLabel("To the Solana address").fill(other);
-    await ana.press("Send");
+    await ana.press("Send to Solana");
     await shows(ana, "Take a shielded note out", "Approve", new RegExp(`0\\.5 SOL to ${other}`));
     await ana.page.getByRole("region", { name: "Activity" }).getByText("Shielded exit").waitFor();
     await ana.go("crossing", "Move SOL between Solana and here");
@@ -211,9 +210,9 @@ try {
     await shows(ana, "Sign a transaction", "Approve", /Deposit into SolanaSquared\s+2 SOL/);
         await here.getByText("2 SOL", { exact: true }).waitFor();
     step("SOL came from Solana into the public account");
-    await ana.go("cash", "Private balance");
+    await ana.page.goto(SITE + "/#/cash");
     await ana.choose("Public order"); await ana.page.getByLabel("Give").fill("0.25");
-    await ana.page.getByText(/The pool pays [\d.,]+ tUSD now/).waitFor();
+    await ana.page.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
     await ana.press("Place the order");
     await ana.wallet("Allow a site to ask", "Allow");
     await shows(ana, "Swap with a public pool", "Approve", /Gives\s+0\.25 SOL/);
@@ -258,7 +257,7 @@ try {
 
   const [, address] = await Promise.all([works(), tries()]);
   // Ana pays Ben with a swap, and his wallet finds it.
-  await Promise.all([ana, ben].map(u => u.go("cash", "Private balance")));
+  await Promise.all([ana, ben].map(u => u.page.goto(SITE + "/#/cash")));
   await swaps(ana, "1", address, false);
   assert.equal((await until("ana's payment, found by ben", async () => { const l = await ben.panel("Your notes").locator("li:not([data-spent]) strong").allInnerTexts(); return l.length === 3 && l; })).filter(t => t.endsWith("tUSD")).length, 2, "one from the faucet, and Ana's");
   await Promise.all([ana.shot("cash"), ben.shot("cash")]);

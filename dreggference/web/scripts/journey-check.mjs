@@ -104,16 +104,16 @@ async function withdraws(u, amount, address) {
 
 async function withAWallet() {
   const ana = await person("ana", SITE + "/", hers);
-  await ana.page.getByRole("heading", { level: 1, name: "Open an account" }).waitFor();
+  await ana.page.getByRole("heading", { level: 1, name: "Send SOL with a link" }).waitFor();
   await ana.shot("1-arrives");
-  await ana.press("Continue with Stand-in");
+  await ana.press("Open an account"); await ana.press("Continue with Stand-in");
   await ana.holding("0.02", PATIENCE);
   assert.deepEqual(ana.signed, ["text"], "one signature of a text, and no transaction");
   did.push(["the faucet's payment", (await ana.did("Test SOL from the faucet")).signature]);
   await ana.shot("2-has-an-account");
   step("ana has an account and test SOL, by one signature of her Solana wallet");
   const again = await person("ana-elsewhere", SITE + "/", hers);
-  await again.press("Continue with Stand-in");
+  await again.press("Open an account"); await again.press("Continue with Stand-in");
   await again.holding("0.02");
   assert.equal((await again.activity()).length, 0, "nothing was opened again");
   await again.page.context().close();
@@ -138,10 +138,11 @@ async function withAWallet() {
 
 async function withNothing() {
   const dora = await person("dora", SITE + "/");
-  await dora.press("Open an account here");
+  // She says what she wants to send before she has an account, and it is still there when she has one.
+  await dora.page.getByLabel("Amount").fill("0.005"); await dora.press("Open an account"); await dora.press("Open an account here");
   await dora.holding("0.02", PATIENCE);
   await dora.shot("1-has-an-account");
-  await dora.press("Send"); await dora.page.getByLabel("Amount").fill("0.005");
+  assert.equal(await dora.page.getByLabel("Amount").inputValue(), "0.005", "what she typed stayed");
   await dora.press("Make the link");
   const link = await dora.copied("Copy the link");
   assert.match(link, /#\/take\/[0-9a-f]{64}\/[0-9a-f]{8}$/); assert(link.startsWith(SITE));
@@ -165,7 +166,7 @@ async function withNothing() {
   const code = await ben.copied("Copy"), wrong = (code[0] === "0" ? "1" : "0") + code.slice(1);
   assert.match(code, /^([0-9a-f]{6}-){11}[0-9a-f]{6}$/);
   await ben.press("Hide"); await ben.press("Sign out of this browser"); await ben.page.getByLabel("I have saved the recovery code").check(); await ben.press("Sign out");
-  await ben.press("I have a recovery code"); await ben.page.getByLabel("Recovery code").fill(wrong); await ben.press("Open it");
+  await ben.press("Open an account"); await ben.press("I have a recovery code"); await ben.page.getByLabel("Recovery code").fill(wrong); await ben.press("Open it");
   await ben.page.getByText("The recovery code has a mistake in it.").waitFor();
   await ben.page.getByLabel("Recovery code").fill(code); await ben.press("Open it");
   await ben.holding("0.005");
