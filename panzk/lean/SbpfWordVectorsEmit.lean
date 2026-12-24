@@ -152,8 +152,9 @@ def registers (cfg : Cfg) : Gen (Array Word) := do
 /-- One opcode byte in one version: the instruction, and an `exit` behind it. -/
 def single (n : Nat) : Gen Case := do
   let (opc, ver) := (n / 4 % 256, versions[n % 4]!)
-  let (dst, src) := (← below 10, ← below 11)
-  let i ← if opc = 0xd4 ∨ opc = 0xdc then pick #[16#32, 32#32, 64#32, 8#32] else if opc = 0x8d then pick #[1#32, 3#32, 10#32, 16#32]
+  -- Solana's verifier takes no program whose `callx` goes by `r10`, and the interpreter refuses it. The word machine begins behind the verifier.
+  let (dst, src) := (← below 10, ← below (if opc = 0x8d then 10 else 11))
+  let i ← if opc = 0xd4 ∨ opc = 0xdc then pick #[16#32, 32#32, 64#32, 8#32] else if opc = 0x8d then pick #[1#32, 3#32, 9#32, 16#32]
     else if opc = 0x85 then pick #[0#32, 1#32, 0xFFFFFFFF#32, 7#32] else imm
   -- A jump goes over one instruction, or to nowhere.
   let off : BitVec 16 ← if opc % 8 = 5 ∨ (opc % 8 = 6 ∧ ver = .v3) then pick #[0#16, 1#16, 1#16, 9#16, 0xFFFD#16] else pure <| (← pick #[0#16, 1#16, 8#16, 0xFFFF#16, 0xFFF8#16])
