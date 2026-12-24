@@ -1348,7 +1348,7 @@ def lean_loop():
             # The two most others and most checks import come round half an hour sooner; one that is not green, an hour, so that its fix
             # is seen, but not again within ten minutes.
             def turn(n):
-                at = STATE["stepped"].get(n, time.time() - 1200)
+                at = STATE["stepped"].get(n, 0)         # one that never had a turn has the next
                 bad = STATE["lean"].get(n, {}).get("status", "green") != "green" and time.time() - at > 600
                 return at - 1800 * (n in ("dsig-v2/lean", "panzk/lean")) - 3600 * bad
             p = min(todo, key=turn)
