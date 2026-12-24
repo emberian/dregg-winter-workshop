@@ -11,7 +11,7 @@ A whole-guest proof is planned by `rv-arx whole` (the prover's side) and receive
   (`elf <hex>`), and one line per region: `read <i> words <m>` for a read of the private input, or
   the fields of a `Seg` (`segLine`):
   `seg <i> pc <hex> n <n> reps <r> dirs <bits> known <r=hex,…> srcs <r<i>|m<hex>,…> drop <hex,…>
-  nport <k> carry <hex:bytes,…>` (`-` for an empty list). Nothing in it is an instance.
+  nport <k> carry <hex:bytes,…> forks <hex:fall:taken,…>` (`-` for an empty list). Nothing in it is an instance.
 * **The expansion** (`insts.txt` and `seg<i>.arxp`), what the proof check consumes: per segment its
   lifted program (`seg <i> n <n> reps <r> prog <file|none>`), per instance its segment, links and pins
   (`inst <k> seg <i> links <…> pins <…>`), the port accesses (`acc <key> <rd> <wr>`) and the output's words
@@ -238,6 +238,15 @@ def carry? (s : String) : Option (Word × SWidth) :=
     pure (a, w)
   | _ => none
 
+def fork? (s : String) : Option Fork :=
+  match s.splitOn ":" with
+  | [a, f, t] => do
+    let a ← hexWord? a
+    let f ← f.toNat?
+    let t ← t.toNat?
+    pure ⟨a, f, t⟩
+  | _ => none
+
 def dir? : Char → Option Bool
   | '0' => some false
   | '1' => some true
@@ -245,21 +254,21 @@ def dir? : Char → Option Bool
 
 /-- A segment as one line of the plan: every field of `Seg`, nothing else. -/
 def segLine (i : Nat) (g : Seg) : String :=
-  s!"seg {i} pc {g.pc.toHex} n {g.n} reps {g.reps} dirs {if g.dirs.isEmpty then "-" else String.ofList (g.dirs.map fun d => if d then '1' else '0')} known {listStr (g.known.map fun (r, v) => s!"{r.val}={v.toHex}")} srcs {listStr (g.srcs.map srcStr)} drop {listStr (g.drop.map (·.toHex))} nport {g.nport} carry {listStr (g.carry.map fun (a, w) => s!"{a.toHex}:{w.bytes}")}"
+  s!"seg {i} pc {g.pc.toHex} n {g.n} reps {g.reps} dirs {if g.dirs.isEmpty then "-" else String.ofList (g.dirs.map fun d => if d then '1' else '0')} known {listStr (g.known.map fun (r, v) => s!"{r.val}={v.toHex}")} srcs {listStr (g.srcs.map srcStr)} drop {listStr (g.drop.map (·.toHex))} nport {g.nport} carry {listStr (g.carry.map fun (a, w) => s!"{a.toHex}:{w.bytes}")} forks {listStr (g.forks.map fun k => s!"{k.pc.toHex}:{k.fall}:{k.taken}")}"
 
 /-- A plan line back as its segment, checking that it is segment number `i`. -/
 def segOfLine (i : Nat) (line : String) : Except String Seg :=
   let bad (what : String) : Except String Seg := .error s!"plan line {i}: {what}"
   match line.splitOn " " with
   | ["seg", j, "pc", pc, "n", n, "reps", reps, "dirs", dirs, "known", known, "srcs", srcs, "drop", drop,
-      "nport", nport, "carry", carry] =>
+      "nport", nport, "carry", carry, "forks", forks] =>
     if j.toNat? != some i then bad s!"segment number {j}, expected {i}" else
     match hexWord? pc, n.toNat?, reps.toNat?,
         (if dirs == "-" then some [] else dirs.toList.mapM dir?), listOf? known? known, listOf? src? srcs,
-        listOf? hexWord? drop, nport.toNat?, listOf? carry? carry with
-    | some pc, some n, some reps, some dirs, some known, some srcs, some drop, some nport, some carry =>
-      .ok { pc, n, dirs, reps, srcs, known, drop, nport, carry }
-    | _, _, _, _, _, _, _, _, _ => bad "a field does not parse"
+        listOf? hexWord? drop, nport.toNat?, listOf? carry? carry, listOf? fork? forks with
+    | some pc, some n, some reps, some dirs, some known, some srcs, some drop, some nport, some carry, some forks =>
+      .ok { pc, n, dirs, reps, srcs, known, drop, nport, carry, forks }
+    | _, _, _, _, _, _, _, _, _, _ => bad "a field does not parse"
   | _ => bad "not a segment line"
 
 def pieceLine (i : Nat) : Piece → String

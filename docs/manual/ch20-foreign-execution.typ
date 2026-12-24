@@ -55,7 +55,7 @@ Here the program is ours and the *input* is the secret. An artist runs a generat
   What it learns is `registered_received`: on some private input this program halts with code 0 having written that output.
 ]
 
-The plan is of one *path*. An input that would branch elsewhere has no witness, and trying shows that. So the rules are applied by arithmetic, and the program takes one path for every secret. A programmer of constant-time code has the habit already.
+The plan is of one *path*. An input that would branch elsewhere has no witness, and trying shows that. So the rules are applied by arithmetic, and the program takes one path for every secret. A programmer of constant-time code has the habit already. Where two ways meet again after a few instructions the lifter can do it instead: it lifts both arms and selects where they meet (`liftFork_lifts`), and the program may branch on its secret.
 
 Working on words has a cost of its own: a program that handles bytes leaves most of each committed word empty. `ProgOpt` packs such values together and proves of each program it rewrites that the meaning stayed.
 

@@ -1667,7 +1667,7 @@ instruction's bytes are ones no store reaches, then `lift` gives a region whose 
 exactly `pc`, wrote no output byte, read only read-only bytes `cfg` knows, and gives `F` if the
 stores went into the port. -/
 theorem lift_step {cfg : Cfg} {pc : Word} {i : Instr} {dirs : List Bool} {F : Prop}
-    (hal : aligned4 pc = true) (hdec : decode (cfg.code pc) = some i) (hnb : isBranch i = false → dirs = [])
+    (hk : cfg.forks = []) (hal : aligned4 pc = true) (hdec : decode (cfg.code pc) = some i) (hnb : isBranch i = false → dirs = [])
     (hcore : StepRes cfg pc F (liftCore cfg { St.start cfg pc with pcs := #[pc] } 4 i dirs) ∨
       (liftCore cfg { St.start cfg pc with pcs := #[pc] } 4 i dirs = none ∧ 0 < cfg.nport ∧
         ∃ σF, St.flush cfg { St.start cfg pc with pcs := #[pc] } = some σF ∧
@@ -1684,7 +1684,7 @@ theorem lift_step {cfg : Cfg} {pc : Word} {i : Instr} {dirs : List Bool} {F : Pr
     · exact .inl h
     · exact .inr ⟨h1, by simpa [St.start] using h2, rfl, h3⟩)
   have h1 : liftN cfg 1 (St.start cfg pc) dirs = some (σ, []) := by
-    simp only [liftN, liftOne]
+    simp only [liftN, forkDepth, liftStep, hk, List.find?_nil, liftOne]
     have : (St.start cfg pc).pc = pc := rfl
     rw [this, aligned2_of_aligned4 hal]
     simp only [↓reduceIte]
@@ -2072,7 +2072,7 @@ theorem stepNext_some {e : Elf} {A : AState} {i : Instr}
         liftSem_step (hstep σF hsF hrF (.inr ⟨hpa, hflF, haccF⟩)) fun _ => rfl⟩
   have hro : portAccess e A i = true → (List.range 4).all (fun j => cfg.ro (A.pc + BitVec.ofNat 64 j)) = true :=
     fun hp => (port_facts hop hp).2.1
-  obtain ⟨L, hL, hpcs, hos, hrm, hflL⟩ := lift_step hal (by exact hdec) hnb hcore hro
+  obtain ⟨L, hL, hpcs, hos, hrm, hflL⟩ := lift_step rfl hal (by exact hdec) hnb hcore hro
   obtain ⟨hprog, hrd, hlog, -⟩ := lift_prog hL
   -- the receiver's checks of the one instance
   have hchk : A.check e cfg L.flat (stepSeg e A i d).pc = true := by

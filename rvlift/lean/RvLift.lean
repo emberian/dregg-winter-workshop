@@ -19,6 +19,8 @@ import RvLift.Arx.Lift
 import RvLift.Arx.Mem
 import RvLift.Arx.Ops
 import RvLift.Arx.Sound
+import RvLift.Arx.Fork
+import RvLift.Arx.Region
 import RvLift.Arx.Image
 import RvLift.Arx.Port
 import RvLift.Arx.PortTwist

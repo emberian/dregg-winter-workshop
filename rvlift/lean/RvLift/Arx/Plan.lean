@@ -120,7 +120,7 @@ def AState.linksF (e : Elf) (A : AState) (srcs : List Src) : Option (List AVal) 
 
 /-! ## A segment of the plan -/
 
-/-- `reps` instances in a row of the region of `n` instructions from `pc` along `dirs`, with input
+/-- `reps` instances in a row of the region of `n` steps (instructions, or forks with their arms) from `pc` along `dirs`, with input
 words `srcs`, constant registers `known`, and the bytes `drop` not taken as constants. -/
 structure Seg where
   pc : Word
@@ -135,6 +135,8 @@ structure Seg where
   /-- The stores before an instance that its first port access writes into the port: ranges
   (address, width) holding every store record an instance starts with. -/
   carry : List (Word × SWidth) := []
+  /-- The branches lifted with both of their arms. -/
+  forks : List Fork := []
   deriving Repr
 
 /-! ## The stores' bytes in a table -/
@@ -222,7 +224,8 @@ def segCfg (e : Elf) (A : AState) (g : Seg) : Cfg :=
     known := g.known
     carry := g.carry
     ro := fun x => (e.romByte x).isSome
-    nport := g.nport }
+    nport := g.nport
+    forks := g.forks }
 
 /-- `L` with its final registers in a table (the lifter's register file is a chain of one
 closure per write) and its read-only addresses without repeats, which `expand` reads once per

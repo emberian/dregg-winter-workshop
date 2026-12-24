@@ -1,5 +1,5 @@
 import RvLift.Arx.Plan
-import RvLift.Arx.Sound
+import RvLift.Arx.Region
 
 /-!
 # A whole run from its plan
@@ -218,38 +218,6 @@ theorem flat_rd (L : Lifted) (r : Reg) : L.flat.fin.rd r = L.fin.rd r := by
 theorem flat_roms (L : Lifted) (x : Word) : x ∈ L.flat.fin.roms.toList ↔ x ∈ L.fin.roms.toList := by
   simp only [Lifted.flat, List.toList_toArray, List.mem_eraseDups]
 
-theorem runFrom_stopped {s : State} (h : s.status ≠ .running) (n k : Nat) : runFrom n k s = (k, s) := by
-  cases n with
-  | zero => rfl
-  | succ n =>
-    unfold runFrom
-    split <;> simp_all
-
-theorem runFrom_k (n k : Nat) (s : State) : (runFrom n k s).2 = (runFrom n 0 s).2 := by
-  induction n generalizing k s with
-  | zero => rfl
-  | succ n ih =>
-    simp only [runFrom]
-    cases s.status with
-    | running => rw [ih (k + 1), ih 1]
-    | halted c => rfl
-    | fault f => rfl
-
-theorem runFrom_add (a b k : Nat) (s : State) :
-    runFrom (a + b) k s = runFrom b (runFrom a k s).1 (runFrom a k s).2 := by
-  induction a generalizing k s with
-  | zero => simp [runFrom]
-  | succ a ih =>
-    rw [show a + 1 + b = (a + b) + 1 by omega]
-    simp only [runFrom]
-    cases hs : s.status with
-    | running => exact ih _ _
-    | halted c => simp only; rw [runFrom_stopped (by rw [hs]; simp)]
-    | fault f => simp only; rw [runFrom_stopped (by rw [hs]; simp)]
-
-theorem run_add (a b : Nat) (s : State) : (run (a + b) s).2 = (run b (run a s).2).2 := by
-  simp only [run]; rw [runFrom_add, runFrom_k]
-
 /-! ## One instance -/
 
 theorem storeMem_dropAll {α : Type} (m : Mem) (val : α → Word) (l1 l2 : List (Rec α)) (keep : Rec α → Bool)
@@ -326,7 +294,7 @@ theorem cellFree_of_portKey {cfg : Cfg} (hro : cfg.ro = fun x => (e.romByte x).i
 its region with a configuration whose code is the ELF's and whose port configuration is `A`'s (the
 carried stores, the non-writable bytes), the receiver's checks pass, its input words are its links'
 values and its port reads, its words are in the program's relation with its outputs `W[k]`, and its
-pinned output words hold, then after the region's length the machine state is what `A.next` says,
+pinned output words hold, then the machine's run passes through a state that is what `A.next` says,
 when every access up to the new abstract state's runs against the image (`AState.PortOk`). -/
 theorem inst_sound (he : e.imageOk = true) (hd : Desc e I W A s) {cfg : Cfg} (hcode : cfg.code = e.codeWord)
     (hro : cfg.ro = fun x => (e.romByte x).isSome)
@@ -336,7 +304,7 @@ theorem inst_sound (he : e.imageOk = true) (hd : Desc e I W A s) {cfg : Cfg} (hc
     (hrel : Rel L.prog (ls.map (AVal.eval W) ++ (List.range cfg.nport).map (fun j => W k (L.prog.outputs.length + j)))
       adv ((List.range L.prog.outputs.length).map (W k)))
     (hpin : ∀ q ∈ AState.pins L.flat, W k q.1 = q.2) (hport : A'.PortOk e W) :
-    Desc e I W A' (run n s).2 := by
+    ∃ s', Leads s s' ∧ Desc e I W A' s' := by
   have hm := initMem_fun he
   have hLc := lift_cfg hL
   -- the new abstract state
@@ -476,11 +444,11 @@ theorem inst_sound (he : e.imageOk = true) (hd : Desc e I W A s) {cfg : Cfg} (hc
   have hcond : ∀ q < L.fin.conds.size, out.getD q 0 = 1 :=
     fun q hq => (getD_range_map (Nat.lt_of_lt_of_le hq (conds_le hL))).trans <|
     hpin (q, 1) (List.mem_map.2 ⟨q, List.mem_range.2 hq, rfl⟩)
-  obtain ⟨_, a1, a2, a3, a4, a5, a6⟩ := lift_out hL s hd.running (by rw [hd.pc, hpc]) inp adv out
+  obtain ⟨s', ls', a1, a2, a3, a4, a5, a6⟩ := lift_out hL s hd.running (by rw [hd.pc, hpc]) inp adv out
     (prd := (List.range cfg.nport).map (fun j => W k (L.prog.outputs.length + j))) (hinp := by simp only [inp, hinp'])
     (hprd := by simp) (hknown := hknown) (hcode := hcode') (hrom := hrom') (hrel := hrel) (hcond := hcond)
     (P0 := P0) (hP0 := hP0) (hport := hregion)
-  refine ⟨a1, a2, fun r => ?_, ?_, by rw [a5, hd.input], ?_⟩
+  refine ⟨s', ls', a1, a2, fun r => ?_, ?_, by rw [a5, hd.input], ?_⟩
   · -- registers
     rw [a3]
     by_cases h0 : r = 0
@@ -578,11 +546,11 @@ theorem expandReps_sound {e : Elf} (he : e.imageOk = true) {I : List (BitVec 8)}
     ∀ (r k : Nat) (A A' : AState) (xs : List (Inst (Prog 64 × Nat))),
       expandReps e g cfg L0.flat r k A = some (A', xs) →
       (∀ j (h : j < xs.length), (xs[j]).Ok progRel W (k + j)) →
-      ∀ s, (A.PortOk e W → Desc e I W A s) → A'.PortOk e W → Desc e I W A' (run (r * g.n) s).2
+      ∀ s, (A.PortOk e W → Desc e I W A s) → A'.PortOk e W → ∃ s', Leads s s' ∧ Desc e I W A' s'
   | 0, k, A, A', xs, h, _, s, hd, hp => by
     simp only [expandReps, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
-    simpa [run, runFrom] using hd hp
+    exact ⟨s, Leads.refl s, hd hp⟩
   | r + 1, k, A, A', xs, h, hok, s, hd, hp => by
     have hacc := expandReps_acc (r + 1) k A A' xs h
     simp only [expandReps] at h
@@ -595,23 +563,15 @@ theorem expandReps_sound {e : Elf} (he : e.imageOk = true) {I : List (BitVec 8)}
         obtain ⟨rfl, rfl⟩ := he2
         obtain ⟨⟨adv, hrel⟩, hpin⟩ := hok 0 (by simp)
         simp only [List.getElem_cons_zero, Nat.add_zero] at hrel hpin
-        have hd' : A1.PortOk e W → Desc e I W A1 (run g.n s).2 := fun hp1 =>
-          inst_sound he (hd (PortOk.of_prefix (next_acc hnx).1 hp1)) hcode hro hL hc hnx
-            (by rw [hsrcs]; exact hls) (by rw [hnp]; exact hrel) hpin hp1
-        have := expandReps_sound he hcode hsrcs hnp hro hL r (k + 1) A1 A2 ys hy (fun j hj => by
+        have hp1 : A1.PortOk e W := PortOk.of_prefix (expandReps_acc r (k + 1) A1 A2 ys hy).1 hp
+        obtain ⟨s1, l1, d1⟩ := inst_sound he (hd (PortOk.of_prefix (next_acc hnx).1 hp1)) hcode hro hL hc hnx
+          (by rw [hsrcs]; exact hls) (by rw [hnp]; exact hrel) hpin hp1
+        obtain ⟨s2, l2, d2⟩ := expandReps_sound he hcode hsrcs hnp hro hL r (k + 1) A1 A2 ys hy (fun j hj => by
           have := hok (j + 1) (by simp; omega)
-          simpa [Nat.add_assoc, Nat.add_comm 1 j] using this) _ hd' hp
-        rwa [show (r + 1) * g.n = g.n + r * g.n by rw [Nat.succ_mul, Nat.add_comm], run_add]
+          simpa [Nat.add_assoc, Nat.add_comm 1 j] using this) s1 (fun _ => d1) hp
+        exact ⟨s2, l1.trans l2, d2⟩
       · cases h
     · cases h
-
-/-- The run from `s` passes through `s'`. -/
-def Leads (s s' : State) : Prop := ∃ n, (run n s).2 = s'
-
-theorem Leads.refl (s : State) : Leads s s := ⟨0, rfl⟩
-
-theorem Leads.trans {s₁ s₂ s₃ : State} : Leads s₁ s₂ → Leads s₂ s₃ → Leads s₁ s₃
-  | ⟨a, ha⟩, ⟨b, hb⟩ => ⟨a + b, by rw [run_add, ha, hb]⟩
 
 /-! ## A read of the private input -/
 
@@ -782,10 +742,12 @@ def liftTier {e : Elf} (he : e.imageOk = true) (I : List (BitVec 8)) :
       simp only [Piece.next, segNext] at hn
       split at hn
       · rename_i L hL
-        refine ⟨(run (g.reps * g.n) s).2, ⟨_, rfl⟩, fun (hs : AState.Seen e I W A') => ?_⟩
         obtain ⟨-, hi⟩ := expandReps_acc _ _ _ _ _ hn
-        exact expandReps_sound he rfl rfl rfl rfl hL g.reps k A A' xs hn hok s
-          (fun hp => hd ⟨hp, by simpa only [AState.read, hi] using hs.read⟩) hs.port
+        by_cases hs : AState.Seen e I W A'
+        · obtain ⟨s', l, d⟩ := expandReps_sound he rfl rfl rfl rfl hL g.reps k A A' xs hn hok s
+            (fun hp => hd ⟨hp, by simpa only [AState.read, hi] using hs.read⟩) hs.port
+          exact ⟨s', l, fun _ => d⟩
+        · exact ⟨s, Leads.refl s, fun h => absurd h hs⟩
       · cases hn
     | read m => exact ⟨_, ⟨1, rfl⟩, read_sound he hn hd⟩
 
@@ -863,6 +825,6 @@ theorem plan_sound {e : Elf} (he : e.imageOk = true) {W : Outs} {plan : List Pie
   tier_run he (liftTier he _) hx hex hok hport
 
 #assert_std_axioms plan_sound tier_run exits_halts liftTier read_sound readRecs_far fetches_ok expandReps_sound inst_sound srcOf_ok byteC_ok
-  symA_ok overlaps_of_span codeSpan_mem run_add init_desc conds_le portMem_far PortRun.mono expandReps_acc
+  symA_ok overlaps_of_span codeSpan_mem init_desc conds_le portMem_far PortRun.mono expandReps_acc
 
 end RvLift.Arx

@@ -29,7 +29,12 @@ entry!(run);
 | `exit` | 93 | The return value of `run` |
 | `marker` | 0x100 | Marks a region to measure |
 
-**One path for every input.** The circuit is made for one path through the program. An input whose run branches another way is refused by `rv-wit`. So choose by arithmetic where the choice depends on the secret, and keep loops of a fixed length. Constant-time code has this property already. `gen_art_nft.rs` is an example with a secret rule table.
+**One path for every input.** The circuit is made for one path through the program. An input whose run branches another way is refused by `rv-wit`. There are two ways to choose by a secret:
+
+* **Branch, and plan with `--forks`.** `rv-arx whole <ELF> plan --input sample.bin --forks 24` takes a forward branch whose two ways meet again within 24 steps with both of its arms, and selects registers and stores where they meet. One key then serves every input. It costs what the same choice by arithmetic costs, because the circuit computes both arms either way. `gen_art_ship.rs` is written so.
+* **Choose by arithmetic**, as constant-time code does. `gen_art_nft.rs` is an example with a secret rule table.
+
+An arm may compute, load what the plan can forward or knows, and store at addresses the plan knows. An arm with a division, a load or store at a secret address, a `write` or a call is not taken so: the branch stays on the sample's path, and `rv-arx` says which and why. Loops need a fixed length in any case.
 
 ## Build and run it
 

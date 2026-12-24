@@ -314,6 +314,7 @@ qax-cert	dsig-agg	lib	-	wiring::	light	-	-
 gpu-sidecar	dsig-vulkan	test:sidecar_differential	-	field_kernels_match_montfp ecfft_domain_built_on_vulkan_is_the_host_domain basefold_on_vulkan_has_the_host_proof ed25519_batch_on_vulkan_has_the_cpu_proof_bytes bls_certificate_on_vulkan_has_the_cpu_proof_bytes	light	-	-
 sidecar-ed	dsig-sidecar	test:ed25519_slot_batch	-	ed25519_slot_batch_proves_and_verifies	light	-	--exact
 rvlift-whole	dsig-slab	test:rv_key	-	a_guest_proves_its_run	light	-	--nocapture
+rvlift-forks	dsig-slab	test:rv_key	-	one_key_for_both_ways	light	-	--nocapture
 rvlift-art	panzk-zkvm	test:solana_squared_collection	-	a_piece_is_minted	light	-	--nocapture
 keccakfloor	dsig-keccak-gkr	test:gkr	-	padded_batch_proof_is_the_padded_provers proof_bytes_of_fixed_inputs_are_pinned	light	-	-
 keccakfloor	dsig-keccak-gkr	lib	-	tail:: octet layer::tests::	light	-	-

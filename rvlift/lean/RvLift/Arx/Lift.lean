@@ -7,9 +7,10 @@ import Std.Data.HashMap
 /-!
 # Lifting a straight-line region of RV64IM code into an `Arx.Prog 64`
 
-A **region** is the path the machine takes from a pc through `n` instructions when each
+A **region** is the path the machine takes from a pc through `n` steps when each
 conditional branch on it goes the way a list of directions says (a basic block, or a loop body
-unrolled `k` times with its back edge taken). `lift` runs the region symbolically and writes one
+unrolled `k` times with its back edge taken). A step is an instruction, or a branch with both of its arms up to
+where they meet (`Cfg.forks`, `liftFork`), which takes no direction. `lift` runs the region symbolically and writes one
 straight-line program (`Dsig.Compiler.Arx.Prog 64`) whose inputs are the registers and memory
 words the region reads before it writes them (`Cfg.srcs`) and whose registers carry every value
 the region computes. Registers whose values at entry are known (`Cfg.known`: the stack pointer,
@@ -371,8 +372,16 @@ def B.ext (b : B) (op : LOp) (x : Sym) : Option (B × Sym) :=
 
 /-! ## The region -/
 
+/-- A conditional branch whose two arms are lifted together (`liftFork`): the branch's pc, and how many steps
+each arm takes to the instruction where they meet, after the branch is not taken and after it is. -/
+structure Fork where
+  pc : Word
+  fall : Nat
+  taken : Nat
+  deriving DecidableEq, Repr, Inhabited
+
 /-- What the lifter needs besides the code: the program's read-only bytes, its inputs, and the
-registers whose values at entry are known; for the memory port, the stores made before the region
+registers whose values at entry are known; the branches lifted with both arms (`forks`); for the memory port, the stores made before the region
 that the receiver carries as wiring (`carry`: their addresses and widths), the bytes no store
 reaches (`ro`: the ELF's non-writable segments), and how many port reads the program takes as
 inputs after `srcs` (`nport`). With `nport = 0` the lifter makes no port access. -/
@@ -384,6 +393,7 @@ structure Cfg where
   carry : List (Word × SWidth) := []
   ro : Word → Bool := fun _ => false
   nport : Nat := 0
+  forks : List Fork := []
 
 /-- The eight read-only bytes from `a` (zero where there are none). -/
 def Cfg.romWord (cfg : Cfg) (a : Word) : Word := Mem.read64 (fun x => (cfg.rom x).getD 0) a
@@ -1183,6 +1193,122 @@ def liftOne (cfg : Cfg) (σ : St) (dirs : List Bool) : Option (St × List Bool) 
     | none => none
   else none
 
+/-! ## A branch with both arms
+
+A branch on a value only the program's inputs decide has no direction to list. Where both ways meet again after
+a few instructions (`Fork`), the lifter runs both arms, each from the state before the branch, and at the
+meeting point selects every register and every stored range by the branch's condition (`St.meet`). The program's
+text and its control path are then the same whichever way the machine goes.
+
+Running the arm the machine does not take is allowed because nothing it leaves is kept that a selection does not
+undo: it adds operations, which are total, and reads of constant bytes; it may add no condition register, pending
+condition, port access or output byte (`St.sameEffects`), so a trap, a division, a memory access that is not
+forwarded or a `write` in an arm refuses the fork. The values the selection reads are read in each arm's own
+memory, before either arm's stores are dropped. -/
+
+/-- The value of `y` where register `m` is all ones, of `x` where it is zero: nothing when they are one symbol,
+else at most one AND (`B.sel`). -/
+def B.join (b : B) (m : Nat) (x y : Sym) : Option (B × Sym) :=
+  if x = y then some (b, x)
+  else (b.force x).bind fun p => (p.1.force y).bind fun q => q.1.sel m q.2 p.2
+
+/-- `B.join` of each pair. -/
+def B.joins (m : Nat) : List (Sym × Sym) → B → Option (B × List Sym)
+  | [], b => some (b, [])
+  | p :: ps, b => (b.join m p.1 p.2).bind fun q => (B.joins m ps q.1).map fun r => (r.1, q.2 :: r.2)
+
+/-- A symbol whose low `w` bytes are those at `a`. -/
+def St.valAt (cfg : Cfg) (σ : St) (a : Word) (w : SWidth) : Option (St × Sym) :=
+  (σ.bytesAt cfg a w.bytes).bind fun r =>
+    if r.2.2 = 0 then some (r.1, r.2.1)
+    else (r.1.b.force r.2.1).bind fun p => (p.1.shr (8 * r.2.2) p.2).map fun q => ({ r.1 with b := q.1 }, q.2)
+
+/-- The stored ranges `T` as records over both arms: each range's bytes read in either arm's memory, and the
+selection of the two. The operations and the read-only addresses go through every read. -/
+def St.joinRecs (cfg : Cfg) (m : Nat) (σ1 σ2 : St) :
+    List (Word × SWidth) → B → Array Word → Option (B × Array Word × List (Rec Sym))
+  | [], b, R => some (b, R, [])
+  | (a, w) :: T, b, R =>
+    (St.valAt cfg { σ1 with b := b, roms := R } a w).bind fun p1 =>
+    (St.valAt cfg { σ2 with b := p1.1.b, roms := p1.1.roms } a w).bind fun p2 =>
+    (p2.1.b.join m p1.2 p2.2).bind fun q =>
+      (St.joinRecs cfg m σ1 σ2 T q.1 p2.1.roms).map fun r => (r.1, r.2.1, ⟨a, w, q.2⟩ :: r.2.2)
+
+/-- The ranges of the records one log has and the other has not. A guess: `St.meet` checks that the logs
+agree on every other record. -/
+def touched (l1 l2 : List (Rec Sym)) : List (Word × SWidth) :=
+  let table (l : List (Rec Sym)) : Std.HashMap (Nat × Nat) Sym :=
+    l.foldl (fun t r => t.insert (r.a.toNat, r.w.bytes) r.y) {}
+  let t1 := table l1
+  let t2 := table l2
+  let only (l : List (Rec Sym)) (t : Std.HashMap (Nat × Nat) Sym) :=
+    (l.filter fun r => t[(r.a.toNat, r.w.bytes)]? != some r.y).map fun r => (r.a, r.w)
+  (only l1 t2 ++ only l2 t1).eraseDups
+
+/-- The record's range is one of `T`. -/
+def Rec.isIn {α : Type} (T : List (Word × SWidth)) (r : Rec α) : Bool := T.contains (r.a, r.w)
+
+/-- **The two arms' states as one**: every register selected, every range that one arm stored and the other did
+not (or stored otherwise) selected from the bytes both have there, every other record kept. `σ2`'s operations,
+read-only addresses and pcs extend `σ1`'s (`liftFork`). -/
+def St.meet (cfg : Cfg) (m : Nat) (σ1 σ2 : St) : Option St :=
+  let T := touched σ1.log σ2.log
+  let P := σ1.log.filter fun r => !r.isIn T
+  if P = σ2.log.filter (fun r => !r.isIn T) then
+    (St.joinRecs cfg m σ1 σ2 T σ2.b σ2.roms).bind fun q =>
+      (B.joins m ((List.finRange 32).map fun r => (σ1.rd r, σ2.rd r)) q.1).map fun u =>
+        let regs := u.2.toArray
+        { σ2 with b := u.1, roms := q.2.1, log := P ++ q.2.2, regs := fun r => regs.getD r.val (.const 0) }
+  else none
+
+/-- An arm left the machine nothing but operations, constant bytes read, registers and records. (An arm's
+condition registers, pending conditions and accesses extend the state's before it, so their numbers say so.) -/
+def St.sameEffects (β σ : St) : Bool :=
+  σ.conds.size == β.conds.size && σ.pend.length == β.pend.length && σ.acc.size == β.acc.size &&
+    σ.out == β.out && σ.flushed == β.flushed
+
+/-- `n` steps of `stp` from `σ`, with no direction to take. -/
+def liftArm (stp : St → List Bool → Option (St × List Bool)) : Nat → St → Option St
+  | 0, σ => some σ
+  | n + 1, σ => (stp σ []).bind fun p => liftArm stp n p.1
+
+/-- **The branch at the pc with both of its arms**, as one step. Its operands are written, its condition is one
+register, and that register's bit in every place selects. A condition the lifter knows takes its own arm. -/
+def liftFork (cfg : Cfg) (stp : St → List Bool → Option (St × List Bool)) (k : Fork) (σ : St) : Option St :=
+  if aligned2 σ.pc then
+    match decodeWord (cfg.code σ.pc) with
+    | some (.branch op rs1 rs2 imm, len) =>
+      (St.forceRegs { σ with pcs := σ.pcs.push σ.pc } [rs1, rs2]).bind fun β =>
+      (β.b.cond op (β.rd rs1) (β.rd rs2)).bind fun q =>
+        if aligned2 (σ.pc + imm.signExtend 64) then
+          match q.2 with
+          | .const c =>
+            if c = 1 then liftArm stp k.taken { β with b := q.1, pc := σ.pc + imm.signExtend 64 }
+            else if c = 0 then liftArm stp k.fall { β with b := q.1, pc := σ.pc + len }
+            else none
+          | .reg i _ =>
+            let s := q.1.splat i 0
+            (liftArm stp k.fall { β with b := s.1, pc := σ.pc + len }).bind fun σ1 =>
+            (liftArm stp k.taken { β with b := σ1.b, roms := σ1.roms, pcs := σ1.pcs,
+                                          pc := σ.pc + imm.signExtend 64 }).bind fun σ2 =>
+              if β.sameEffects σ1 && β.sameEffects σ2 && σ1.pc == σ2.pc then St.meet cfg s.2 σ1 σ2 else none
+          | _ => none
+        else none
+    | _ => none
+  else none
+
+/-- **One step of a region**: the instruction at the pc (`liftOne`), or the fork there, whose arms may hold
+forks `d` deep. -/
+def liftStep (cfg : Cfg) : Nat → St → List Bool → Option (St × List Bool)
+  | 0, σ, dirs => liftOne cfg σ dirs
+  | d + 1, σ, dirs =>
+    match cfg.forks.find? (·.pc == σ.pc) with
+    | some k => (liftFork cfg (liftStep cfg d) k σ).map (·, dirs)
+    | none => liftOne cfg σ dirs
+
+/-- How deep forks nest. -/
+def forkDepth : Nat := 8
+
 /-! ## The region's end -/
 
 /-- `32` for a condition on the low 32 bits, else `0`. -/
@@ -1259,11 +1385,11 @@ def St.finish (σ : St) : Option St :=
         else none
   else none
 
-/-- `n` instructions from `σ`. -/
+/-- `n` steps from `σ`: instructions, or forks with their arms. -/
 def liftN (cfg : Cfg) : Nat → St → List Bool → Option (St × List Bool)
   | 0, σ, dirs => some (σ, dirs)
   | n + 1, σ, dirs => do
-    let (σ', dirs') ← liftOne cfg σ dirs
+    let (σ', dirs') ← liftStep cfg forkDepth σ dirs
     liftN cfg n σ' dirs'
 
 /-- The 32 registers' symbols in a table. -/
@@ -1280,7 +1406,7 @@ def liftNF (cfg : Cfg) : Nat → St → List Bool → Option (St × List Bool)
   | 0, σ, dirs => some (σ, dirs)
   | n + 1, σ, dirs => do
     let a := regArr σ.regs
-    let (σ', dirs') ← liftOne cfg { σ with regs := fun r => a[r.val]! } dirs
+    let (σ', dirs') ← liftStep cfg forkDepth { σ with regs := fun r => a[r.val]! } dirs
     liftNF cfg n σ' dirs'
 
 @[csimp] theorem liftN_eq_F : @liftN = @liftNF := by
@@ -1338,7 +1464,7 @@ def codeApart (cfg : Cfg) (σ : St) : Bool :=
   σ.log.all (fun r => σ.pcs.all fun p => !r.overlaps p 4) &&
     (!σ.flushed || σ.pcs.all fun p => (List.range 4).all fun i => cfg.ro (p + BitVec.ofNat 64 i))
 
-/-- Lift `n` instructions from `pc` along `dirs` (every direction used). -/
+/-- Lift `n` steps from `pc` along `dirs` (every direction used). -/
 def lift (cfg : Cfg) (pc : Word) (n : Nat) (dirs : List Bool) : Option Lifted :=
   match liftN cfg n (St.start cfg pc) dirs with
   | some (σ, []) =>

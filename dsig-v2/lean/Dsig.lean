@@ -384,6 +384,7 @@ import Dsig.Compiler.SlabProgramBlocks
 import Dsig.Compiler.SlabRun
 import Dsig.Compiler.SlabRunArx
 import Dsig.Compiler.SlabLinElim
+import Dsig.Compiler.SkewPass
 import Dsig.Compiler.SlabWidth
 import Dsig.Compiler.FutamuraSlabEmit
 import Dsig.Compiler.SlabPiopSound

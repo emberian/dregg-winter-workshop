@@ -127,6 +127,30 @@ fn a_guest_proves_its_run_and_shows_what_it_wrote() {
     }
 }
 
+/// A guest that branches on its secret (`rvlift/guests/src/bin/gen_art_ship.rs`), planned with both arms of each such branch
+/// (`rv-arx --forks`; Lean `RvLift.Arx.liftFork_lifts`): two secrets whose runs differ in length are proved under one key,
+/// and neither proof shows the other's output.
+#[test]
+fn one_key_for_both_ways_of_every_branch() {
+    let dir = |d: &str| format!("{}/tests/data/rvlift/ship/{d}", env!("CARGO_MANIFEST_DIR"));
+    let key = LoadedSlabCircuit::from_slcl_bytes(&read(&dir("key"), "guest.slcl")).expect("a key");
+    let slrn = read(&dir("key"), "guest.slrn");
+    let hiding = Mode::Hiding(BinZkProfile::Everyday80);
+    let runs = ["wit", "wit2"].map(|d| {
+        let io = public(&read(&dir(d), "output.bin"));
+        let w = key.run(&slrn, &words(&read(&dir(d), "free.bin"))).expect("the witness definitions run");
+        let proof = hiding.prove(&key, &io, &w, Destination::Offchain, [7; 32]);
+        println!("{d}: {} words, {} output bytes, {} proof bytes", key.num_words(), io.len(), proof.len());
+        (io, proof)
+    });
+    assert_ne!(runs[0].0, runs[1].0);
+    for (i, (_, proof)) in runs.iter().enumerate() {
+        for (j, (io, _)) in runs.iter().enumerate() {
+            assert_eq!(hiding.accepts(&key, io, Destination::Offchain, proof), i == j, "proof {i}, output {j}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "measurement; run with RV_KEY and RV_WIT set"]
 fn guest_proves() {
