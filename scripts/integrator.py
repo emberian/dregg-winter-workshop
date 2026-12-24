@@ -461,6 +461,8 @@ def emit(commit, long=False):
     for j in jobs:
         for proj, n in lake_exes(j):       # built here, so that no two jobs run Lake in one project at once
             exes.setdefault(proj, dict())[n] = 1
+    for proj, n in gate_lean_exes(src):
+        exes.setdefault(proj, dict())[n] = 1
     env = BUILD_ENV | {"CARGO_TARGET_DIR": str(ROOT / "target-head"), "LEAN_NUM_THREADS": "8"}
     broken, secs = set(), 0
     for proj, names in exes.items():
@@ -1074,10 +1076,11 @@ def batch(c, wide=None):
             record(g, {"status": "no-artifact-yet" if lag else "build-red", "secs": 0, "peak": 0, **e}, c, bid, None, 0)
             continue
         g["exes"] = [exe[k] for k in ks]
-        for x in g["exes"]:
+        used = g["exes"] + [x for x in on_tank(g["env"]) if Path(x).is_file()]
+        for x in used:
             if x not in shas:
                 shas[x] = file_sha(x)
-        g["sha"] = sha("".join(shas[x] for x in g["exes"]))
+        g["sha"] = sha("".join(shas[x] for x in used))
         old = S["gates"].get(g["id"])
         stale = not old or old.get("exe") != g["sha"] or g.get("request")
         if not stale:
@@ -1178,9 +1181,16 @@ def on_gpu(line):
 
 
 def on_tank(env):
-    """A variable that is a path of hbox's /tank, as the compiled Lean of the loop's tree is: forge has no such file.
+    """The variables that are paths of hbox's /tank, as a program of the loop's Lean tree is: forge has no such file.
     A list of directories that has another beside it is read where it is found."""
-    return any(re.fullmatch(r"[^=]+=/tank/[^:]+", x) for x in shlex.split(env))
+    return [m[1] for m in (re.fullmatch(r"[^=]+=(/tank/[^:]+)", x) for x in shlex.split(env)) if m]
+
+
+def gate_lean_exes(src):
+    """The (project, executable) pairs of the loop's Lean tree that gates run: `emit` builds them with the emitters, so
+    that a batch of a commit has the commit's."""
+    of = re.compile(re.escape(f"{LEAN}/src/") + r"(.+)/\.lake/build/bin/([\w-]+)")
+    return sorted({(m[1], m[2]) for g in gate_rows(src) if not g.get("bad") for m in map(of.fullmatch, on_tank(g["env"])) if m})
 
 
 def slow_loop(who, heavy):
