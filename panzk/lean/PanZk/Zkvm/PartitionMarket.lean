@@ -186,6 +186,8 @@ theorem atoms_mono (Q unit price : Nat) {a b : Nat} (h : a ≤ b) : atoms Q unit
   have h₁ : a * unit ≤ b * unit := Nat.mul_le_mul_right _ h
   have h₂ : (a * unit + price - 1) / price ≤ (b * unit + price - 1) / price := Nat.div_le_div_right (by omega)
   simp only [atoms]
+  generalize (a * unit + price - 1) / price = x at h₂ ⊢
+  generalize (b * unit + price - 1) / price = y at h₂ ⊢
   repeat' split
   all_goals omega
 
@@ -408,7 +410,7 @@ def supply : List Note → Nat → Nat
 
 /-- What notes are paid at an outcome. -/
 def claims {Ω : Type} (M : Market Ω) (ω : Outcome Ω) : List Note → Nat
-  | [], => 0
+  | [] => 0
   | n :: l => n.amount * M.pays.pay ω n.leg + claims M ω l
 
 /-- `sets` and `hoard` are public; of the notes only commitments are. -/
@@ -534,7 +536,7 @@ theorem Step.sound {now : Nat} {s t : State Ω} (h : Step R M now s t) (g : Soun
         omega
       · show s.hoard - m * M.Q = ((s.sets - m : Nat) : Int) * M.Q
         rw [money, ← Int.sub_mul]; congr 1; omega
-    · show s.hoard - m * M.Q = _
+    · show s.hoard - m * M.Q = (claims M ω after : Int)
       rw [g.covered ω hω, claims_congr ω g.legs legs burnt, Int.natCast_add, Int.natCast_mul]; omega
   | move after legs same =>
     refine ⟨legs, fun e => ⟨fun i hi => (same i hi).trans ((g.whole e).1 i hi), (g.whole e).2⟩, fun ω hω => ?_⟩
@@ -702,7 +704,7 @@ theorem prices_are_a_distribution {M : Market Ω} (B : Batches M) (some_ : 0 < B
     (∀ k < B.book.K, 0 ≤ c.prices k) ∧ sumGoods B.book.K c.prices = (B.book.lot : Int) * M.Q := by
   refine ⟨v.pricesNonNeg, ?_⟩
   have ok := v.facilityOk
-  simp only [B.venue] at ok
+  simp only [B.venue, VenueCertOk] at ok
   obtain ⟨_, lo, hi, upper, lower⟩ := ok
   have pos : (0 : Int) < (B.book.lot : Int) * M.Q := Int.mul_pos (by omega) (by have := M.worth; omega)
   have clears := fun k hk => (v.marketClears k hk).2

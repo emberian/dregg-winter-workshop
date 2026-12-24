@@ -462,4 +462,5 @@ import PanZk.Bushel.UnimodularClearing
 import PanZk.Bushel.UnimodularCommittee
 import PanZk.Bushel.UnimodularPool5Bridge
 import PanZk.Zkvm.BasketMarket
+import PanZk.Zkvm.PartitionMarket
 import PanZk.Zkvm.BasketStores
