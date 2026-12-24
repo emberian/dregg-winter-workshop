@@ -14,15 +14,19 @@
 //!   word's bits and one over the words, so `l_j` of a slot word is one product.
 use std::borrow::Cow;
 
-use dsig_binfield::ext::{dot, mul_add_slice};
+use dsig_binfield::ext::{dot, dot2_shared_lhs, mul_add_slice, scale_slice};
 use dsig_binfield::poly::{WordBitMap, eq_table};
 use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::field::Field as _;
+use dsig_field::par;
 
 use super::{clog, eq_points};
 use crate::hidden::Algebra;
 use crate::intmul_lean::Arena;
 use crate::skip;
+
+/// Ops of a run of [`Program::weight`].
+const RUN: usize = 512;
 
 const ZERO: BinExt = BinExt::ZERO;
 const ONE: BinExt = BinExt::ONE;
@@ -149,6 +153,16 @@ impl Reads {
     fn read_by(&mut self, o: usize) {
         self.bits = true;
         self.last = self.last.max(o);
+    }
+}
+
+impl Op {
+    /// The op's advice word, where it has one.
+    fn advice(&self) -> Option<usize> {
+        match *self {
+            Op::Sum { a, .. } | Op::AddC { a, .. } | Op::AndX { a, .. } | Op::Mul { a } | Op::Copy { a, .. } | Op::Ltu { a, .. } => Some(a),
+            Op::Lin { .. } | Op::AndC { .. } | Op::Sar { .. } => None,
+        }
     }
 }
 
@@ -452,45 +466,33 @@ impl<'a> Program<'a> {
         let pairs = eq_k.len();
         let (mut xs, mut ys, mut zs) = (vec![ZERO; pairs], vec![ZERO; pairs], vec![ZERO; pairs]);
         let (mut words, mut carries) = ([vec![ZERO; pairs], vec![ZERO; pairs]], [vec![ZERO; pairs], vec![ZERO; pairs]]);
-        for (o, op) in self.ops.iter().enumerate() {
-            let r = n + o;
-            let reads = self.reads[r];
-            // The constraint, and the op's advice word.
-            let h = match *op {
-                Op::Sum { a, .. } | Op::AddC { a, .. } | Op::AndX { a, .. } | Op::Mul { a } | Op::Copy { a, .. } | Op::Ltu { a, .. } => {
-                    let h = at(n + a);
-                    let (j, k) = (a & 1, a >> 1);
-                    match *op {
-                        Op::Sum { x, y, .. } | Op::Ltu { x, y, .. } => {
-                            xs[k] ^= values[x][j];
-                            ys[k] ^= values[y][j];
-                            words[j][k] = h;
-                            carries[j][k] = h;
-                        }
-                        Op::AddC { x, .. } => {
-                            xs[k] ^= values[x][j];
-                            words[j][k] = h;
-                            carries[j][k] = h;
-                        }
-                        Op::AndX { x, y, .. } => {
-                            xs[k] ^= values[x][j];
-                            ys[k] ^= values[y][j];
-                            words[j][k] = h;
-                        }
-                        Op::Copy { x, .. } => {
-                            zs[k] ^= values[x][j];
-                            words[j][k] = h;
-                        }
-                        _ => {}
+        // The ops in runs. The bits of a register are of the bits of others and of slot words, and never of a value, so a
+        // run's rows are laid out first, with sums alone, after the products `at(k) eq_bit`; and its values are found when the
+        // inner products of the rows that moved are there. The products are tasks, whose results do not depend on their order.
+        let mut slot = vec![ZERO; w * RUN];
+        let mut laid: Vec<BinExt> = Vec::new();
+        for (from, run) in self.ops.chunks(RUN).enumerate().map(|(i, run)| (i * RUN, run)) {
+            // The table's entry of each op's advice word, and the bits of those whose register's bits are read.
+            let hs: Vec<BinExt> = run.iter().map(|op| op.advice().map_or(ZERO, |a| at(n + a))).collect();
+            par::for_each_aligned_chunk_mut(&mut slot[..w * run.len()], w, 64, |off, part| {
+                for (i, out) in part.chunks_exact_mut(w).enumerate() {
+                    let i = off / w + i;
+                    if hs[i] != ZERO && self.reads[n + from + i].bits && !matches!(run[i], Op::Ltu { .. }) {
+                        scale_slice(hs[i], &eq_bit, out);
                     }
-                    h
                 }
-                Op::Lin { .. } | Op::AndC { .. } | Op::Sar { .. } => ZERO,
-            };
-            // The register's bits, then its values: of the bits where they moved, else of its parts.
-            let mut row: Option<Vec<BinExt>> = None;
-            let mut moved = false;
-            if reads.bits {
+            });
+            laid.clear();
+            // By op of the run, the row among `laid` that its value is an inner product of.
+            let mut moved: Vec<Option<usize>> = vec![None; run.len()];
+            for (i, op) in run.iter().enumerate() {
+                let (o, h) = (from + i, hs[i]);
+                let r = n + o;
+                if !self.reads[r].bits {
+                    continue;
+                }
+                let mut row: Option<Vec<BinExt>> = None;
+                let mut moves = false;
                 // The sum of the registers `regs`' bits under their shifts.
                 let mut of = |parts: &mut dyn Iterator<Item = (usize, Shift)>| {
                     for (r, shift) in parts {
@@ -517,16 +519,16 @@ impl<'a> Program<'a> {
                     Op::AndX { z, .. } => of(&mut [(z, Shift::Id)].into_iter()),
                     Op::Lin { first, count } => {
                         let terms = self.terms(first, count);
-                        moved = terms.iter().any(|t| t.shift != Shift::Id);
+                        moves = terms.iter().any(|t| t.shift != Shift::Id);
                         of(&mut terms.iter().map(|t| (t.reg, t.shift)));
                     }
                     Op::AndC { x, c } => {
-                        moved = true;
+                        moves = true;
                         of(&mut [(x, Shift::Id)].into_iter());
                         row.iter_mut().flatten().enumerate().filter(|(b, _)| c >> b & 1 == 0).for_each(|(_, v)| *v = ZERO);
                     }
                     Op::Sar { x, k } => {
-                        moved = true;
+                        moves = true;
                         of(&mut [(x, Shift::Shr(k))].into_iter());
                         if let (Some(row), Some(x)) = (&mut row, &place[x]) {
                             row[w - k..].fill(x[w - 1]);
@@ -536,10 +538,11 @@ impl<'a> Program<'a> {
                 }
                 if h != ZERO {
                     let row = row.get_or_insert_with(|| vec![ZERO; w]);
+                    let word = &slot[w * i..w * (i + 1)];
                     match op {
-                        Op::Sum { .. } | Op::AddC { .. } => mul_add_slice(h, &eq_bit[..w - 1], &mut row[1..]),
+                        Op::Sum { .. } | Op::AddC { .. } => add(&word[..w - 1], &mut row[1..]),
                         Op::Ltu { .. } => row[0] ^= h * top,
-                        _ => mul_add_slice(h, &eq_bit, row),
+                        _ => add(word, row),
                     }
                 }
                 let done = |r: usize| self.reads[r].last == o;
@@ -551,20 +554,62 @@ impl<'a> Program<'a> {
                     }
                     _ => {}
                 }
+                if moves {
+                    moved[i] = Some(laid.len() / w);
+                    match &row {
+                        Some(row) => laid.extend_from_slice(row),
+                        None => laid.resize(laid.len() + w, ZERO),
+                    }
+                }
+                place[r] = row;
             }
-            let sum = |x: [BinExt; 2], y: [BinExt; 2]| [x[0] ^ y[0], x[1] ^ y[1]];
-            values[r] = match *op {
-                _ if moved => row.as_ref().map_or([ZERO; 2], |row| [0, 1].map(|j| if reads.values[j] { dot(row, &base[j]) } else { ZERO })),
-                Op::Sum { x, y, .. } => sum(sum(values[x], values[y]), scaled(h, carry, reads.values)),
-                Op::AddC { x, .. } => sum(values[x], scaled(h, carry, reads.values)),
-                Op::AndX { z, .. } => sum(values[z], scaled(h, whole, reads.values)),
-                Op::Lin { first, count } => self.terms(first, count).iter().fold([ZERO; 2], |v, t| sum(v, values[t.reg])),
-                Op::Mul { .. } | Op::Copy { .. } => scaled(h, whole, reads.values),
-                Op::Ltu { .. } => scaled(h * top, [base[0][0], base[1][0]], reads.values),
-                // No value of these is read, or their bits were laid out.
-                Op::AndC { .. } | Op::Sar { .. } => [ZERO; 2],
-            };
-            place[r] = row;
+            let of_laid: Vec<[BinExt; 2]> = par::map_range(laid.len() / w, 32, |i| {
+                let row = &laid[w * i..w * (i + 1)];
+                if row.iter().all(|&x| x == ZERO) { [ZERO; 2] } else { dot2_shared_lhs(row, &base[0], &base[1]) }
+            });
+            // The constraints, and the registers' values: of the bits where they moved, else of its parts.
+            for (i, op) in run.iter().enumerate() {
+                let (r, h) = (n + from + i, hs[i]);
+                let reads = self.reads[r];
+                if let Some(a) = op.advice() {
+                    let (j, k) = (a & 1, a >> 1);
+                    match *op {
+                        Op::Sum { x, y, .. } | Op::Ltu { x, y, .. } => {
+                            xs[k] ^= values[x][j];
+                            ys[k] ^= values[y][j];
+                            words[j][k] = h;
+                            carries[j][k] = h;
+                        }
+                        Op::AddC { x, .. } => {
+                            xs[k] ^= values[x][j];
+                            words[j][k] = h;
+                            carries[j][k] = h;
+                        }
+                        Op::AndX { x, y, .. } => {
+                            xs[k] ^= values[x][j];
+                            ys[k] ^= values[y][j];
+                            words[j][k] = h;
+                        }
+                        Op::Copy { x, .. } => {
+                            zs[k] ^= values[x][j];
+                            words[j][k] = h;
+                        }
+                        _ => {}
+                    }
+                }
+                let sum = |x: [BinExt; 2], y: [BinExt; 2]| [x[0] ^ y[0], x[1] ^ y[1]];
+                values[r] = match *op {
+                    _ if let Some(at) = moved[i] => of_laid[at],
+                    Op::Sum { x, y, .. } => sum(sum(values[x], values[y]), scaled(h, carry, reads.values)),
+                    Op::AddC { x, .. } => sum(values[x], scaled(h, carry, reads.values)),
+                    Op::AndX { z, .. } => sum(values[z], scaled(h, whole, reads.values)),
+                    Op::Lin { first, count } => self.terms(first, count).iter().fold([ZERO; 2], |v, t| sum(v, values[t.reg])),
+                    Op::Mul { .. } | Op::Copy { .. } => scaled(h, whole, reads.values),
+                    Op::Ltu { .. } => scaled(h * top, [base[0][0], base[1][0]], reads.values),
+                    // No value of these is read, or their bits were laid out.
+                    Op::AndC { .. } | Op::Sar { .. } => [ZERO; 2],
+                };
+            }
         }
         for (q, &r) in self.outputs.iter().enumerate() {
             let k = self.advice + q;
@@ -657,13 +702,15 @@ pub(crate) fn receive<A: Algebra>(words: &[u64], arena: &mut Arena<'_, A>) -> u6
     let values = arena.take(4, per * p.parts.len());
     if !arena.failed() {
         let (at, e) = rho.split_at(p.sa);
-        let mut weights = vec![p.weight(&p.bases(&bitw, e), 0, at, gamma, &eq_k)];
-        if let Some(sb) = p.sb {
-            // Sub-slot B and its weights are zero past its variables.
-            let z = rho[sb + hv..].iter().fold(ONE, |v, &x| v * (ONE ^ x));
-            let (at, e) = rho[..sb + hv].split_at(sb);
-            weights.push(z * z * p.weight(&p.bases(&bitw, e), 1 << p.sa, at, gamma, &eq_k));
-        }
+        let weights = par::map_range(per, 1, |b| match p.sb {
+            Some(sb) if b == 1 => {
+                // Sub-slot B and its weights are zero past its variables.
+                let z = rho[sb + hv..].iter().fold(ONE, |v, &x| v * (ONE ^ x));
+                let (at, e) = rho[..sb + hv].split_at(sb);
+                z * z * p.weight(&p.bases(&bitw, e), 1 << p.sa, at, gamma, &eq_k)
+            }
+            _ => p.weight(&p.bases(&bitw, e), 0, at, gamma, &eq_k),
+        });
         for (vals, &x) in values.chunks(per).zip(&scales) {
             for (v, &w) in vals.iter().zip(&weights) {
                 claim = claim + v.clone() * (w * x);
