@@ -55,15 +55,19 @@ fn members() -> Vec<Member> {
     let hint = "(run scripts/emit-all dregg/evm-block26651203)";
     let read = |path: String| std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} {hint}"));
     let tsv = String::from_utf8(read(format!("{dir}/templates.tsv"))).expect("UTF-8");
+    let mut lines = tsv.lines().map(|l| l.split('\t').collect::<Vec<&str>>());
+    let head = lines.next().expect("the table's header");
+    let column = |name: &str| head.iter().position(|c| *c == name).unwrap_or_else(|| panic!("no column {name} in templates.tsv {hint}"));
+    let (id_at, satisfied, member) = (column("id"), column("satisfied"), column("member"));
     let mut out = Vec::new();
-    for line in tsv.lines().skip(1) {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 11 || cols[10] == "-" {
+    for cols in lines {
+        assert_eq!(cols.len(), head.len(), "a row of templates.tsv");
+        if cols[member] == "-" {
             continue;
         }
-        let id: usize = cols[0].parse().expect("template id");
-        let instances: usize = cols[9].parse().expect("satisfied instances");
-        let base = format!("{dir}/{}", cols[10]);
+        let id: usize = cols[id_at].parse().expect("template id");
+        let instances: usize = cols[satisfied].parse().expect("satisfied instances");
+        let base = format!("{dir}/{}", cols[member]);
         let circuit = LoadedSlabCircuit::from_slbc_bytes(&read(format!("{base}.slbc"))).expect("Lean-emitted SLBC loads");
         out.push(Member {
             id,
