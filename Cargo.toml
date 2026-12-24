@@ -263,6 +263,16 @@ panic = "abort"
 [profile.test]
 opt-level = 3
 
+# The crates at the top of the workspace are large and changed by almost every commit; their tests spend their time in the
+# field, hash and proof crates below, which keep 3. scripts/integrator.py compiles these incrementally (its QUICK).
+[profile.test.package]
+panzk-zkvm.opt-level = 1
+dreggference-node.opt-level = 1
+dreggference-sdk.opt-level = 1
+solana-squared-node.opt-level = 1
+dreggference-lease.opt-level = 1
+dreggference-wire.opt-level = 1
+
 # Timings: the test profile's optimisation without debug assertions, which `cargo test` binaries
 # keep and production does not (one `debug_assert_eq!` in dsig-slab's word_ops was about 570 ms of the
 # Solana bank step's one-thread word-AND time). Overflow checks stay on, as in `release`. The
@@ -271,3 +281,11 @@ opt-level = 3
 inherits = "test"
 debug-assertions = false
 overflow-checks = true
+
+[profile.measure.package]
+panzk-zkvm.opt-level = 3
+dreggference-node.opt-level = 3
+dreggference-sdk.opt-level = 3
+solana-squared-node.opt-level = 3
+dreggference-lease.opt-level = 3
+dreggference-wire.opt-level = 3

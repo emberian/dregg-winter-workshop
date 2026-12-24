@@ -746,11 +746,9 @@ def resolve(src, commit, g):
     return g
 
 
-# The crates at the top of the workspace, large and changed by almost every commit, are compiled with
-# little optimisation; the field, hash and proof crates below them, where tests spend their time, keep
-# the test profile's.
-QUICK = ("panzk-zkvm", "dreggference-node", "dreggference-sdk", "solana-squared-node", "dreggference-lease", "dreggference-wire",
-         "panzk-spined")
+# The crates at the top of the workspace, large and changed by almost every commit. The test profile of Cargo.toml compiles
+# them with little optimisation; forge compiles them, and no others, incrementally.
+QUICK = ("panzk-zkvm", "dreggference-node", "dreggference-sdk", "solana-squared-node", "dreggference-lease", "dreggference-wire")
 # The rustc of a batch. cargo starts nothing new after a compile error and has no --keep-going for tests; but
 # nothing is built from a test harness, so when one does not compile, this leaves a file with the errors where
 # its executable would be and lets cargo go on. build() reads and removes it, so that the next build tries again.
@@ -849,9 +847,8 @@ def build(src, commit, gates, d, crates, ws, last):
             sel += [x for t in sorted(want) if t[0] != "lib" for x in (f"--{t[0]}", t[1])] + (["--features", feat] if feat else [])
             lg = d / f"build-{n}.{k}.log"
             doing("batch", f"building {what}{' with ' + feat if feat else ''} at {commit[:9]}{f', again without {len(said)} that failed' if said else ''}")
-            quick = "" if man != "Cargo.toml" else (" --config profile.test.incremental=false" if FORGE else "") + "".join(
-                f" --config profile.test.package.{c}.opt-level=1" + (f" --config profile.test.package.{c}.incremental=true" if FORGE else "")
-                for c in QUICK if c in ws.member)
+            quick = "" if man != "Cargo.toml" or not FORGE else " --config profile.test.incremental=false" + "".join(
+                f" --config profile.test.package.{c}.incremental=true" for c in QUICK if c in ws.member)
             cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
             rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
                                 BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
@@ -1713,9 +1710,22 @@ def first_copies():
                        check=True, capture_output=True, timeout=600)
 
 
+def admissions():
+    """The kernel certificates either machine has proved, to the other: one takes minutes and ten gigabytes, and its reader checks it."""
+    keep = ST / "admissions"
+    keep.mkdir(exist_ok=True)
+    far = [f"{h}:{r}/admissions/" for h, r in ROOTS.items()]
+    for src, dst in [(f, f"{keep}/") for f in far] + [(f"{keep}/", f) for f in far]:
+        subprocess.run(["rsync", "-rtu", "--timeout=60", src, dst], check=True, capture_output=True, timeout=900)
+
+
 def relay_loop():
+    at = 0
     while True:
         try:
+            if time.time() - at > 300:
+                at = time.time()
+                admissions()
             relay()
             first_copies()
         except Exception as x:
