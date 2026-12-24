@@ -193,7 +193,7 @@ async function overview(): Promise<void> {
     ...sites.map(([origin, methods]) => el("div", "permission", el("span", "site", origin), el("span", "quiet", Object.keys(methods).join(", ")),
       button("Forget", "", async () => { await send({ do: "forget", site: origin }); await overview(); }))),
     ...s.network ? [el("details", "", el("summary", "", "Another node"), connect(s.network, overview))] : [],
-    paste("Network", "The deployment whose bridge and committee this wallet trusts, as JSON: name, rpc, sequencer, bridge, vault, chain, instance, anchor, solana, programs. You are shown what changes before it does.",
+    paste("Network", "The deployment whose bridge and committee this wallet trusts, as JSON: name, rpc, sequencer, bridge, vault, chain, instance, anchor, solana, programs, sealers. You are shown what changes before it does.",
       "Review the change", "network", JSON.stringify(s.network ?? {}, null, 1), async v => (await send({ do: "network", network: v })) ? "Pinned." : "Not changed."),
     paste("Guardian recovery", "A request to replace a guarded account's devices, with its guardians' releases, as JSON: policy, before, poster, slot, releases. A release is a 64-byte seed that opens its guardian's leaf for this request alone.",
       "Check the releases", "recovery", "", async v => {

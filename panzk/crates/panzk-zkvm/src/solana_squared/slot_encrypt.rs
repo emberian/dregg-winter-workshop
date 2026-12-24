@@ -40,22 +40,40 @@
 //!
 //! [`blind`] is this for a round of a SolanaSquared committee, with the fees in lamports.
 //!
+//! [`seal`] is the sender's side alone. A wallet has this file without the feature `full`: neither [`blind`] nor [`succinct`].
+//!
 //! This is Construction S of `pqtr` (`research/srpw`, where the parameters are argued), and makes the same bytes
 //! (test `as_the_reference_computes`). No side-channel protection, and no persistent guard of a member's one
 //! release: the caller keeps that ([`Secret::release`] consumes the secret).
 #![forbid(unsafe_code)]
 
+#[path = "slot_encrypt/adaptive.rs"]
 pub mod adaptive;
+#[cfg(feature = "full")]
+#[path = "slot_encrypt/blind.rs"]
 pub mod blind;
+#[path = "slot_encrypt/block.rs"]
 mod block;
+#[path = "slot_encrypt/cipher.rs"]
 mod cipher;
+#[path = "slot_encrypt/dirfree.rs"]
 pub mod dirfree;
+#[path = "slot_encrypt/field.rs"]
 mod field;
+#[path = "slot_encrypt/index.rs"]
 mod index;
+#[path = "slot_encrypt/proof.rs"]
 mod proof;
+#[path = "slot_encrypt/ring.rs"]
 mod ring;
+#[cfg(feature = "full")]
+#[path = "slot_encrypt/succinct.rs"]
 pub mod succinct;
+#[path = "slot_encrypt/seal.rs"]
+pub mod seal;
+#[path = "slot_encrypt/wire.rs"]
 mod wire;
+#[path = "slot_encrypt/zq.rs"]
 mod zq;
 
 pub use adaptive::{COMPACT_WRAP_BYTES, CompactMargin, compact_margin};
@@ -70,6 +88,7 @@ use sha3::{
     Shake256,
     digest::{ExtendableOutput, Update, XofReader},
 };
+#[cfg(feature = "full")]
 pub use succinct::{
     BlockSpec, BlockStatement, OpenedTickets, ProofPolicy, SuccinctBlockProof, SuccinctError, SuccinctShape, TicketVerdict, VoidEvidence, VoidProof, ct_digest, open_block,
     verify_opening_with_admitted, verify_opening_with_columns,
@@ -744,4 +763,5 @@ impl<'s> Committee<'s> {
 }
 
 #[cfg(test)]
+#[path = "slot_encrypt/tests.rs"]
 pub(crate) mod tests;

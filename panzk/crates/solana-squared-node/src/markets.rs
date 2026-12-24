@@ -10,6 +10,11 @@
 //! **The hall** is an open market: its orders are public when they are paid for, and a batch of it is resolved with all of them, by itself, in the
 //! first batch of the ledger after its window ([`Work::resolve`]). Each good is in a store of its own.
 //!
+//! **A sealed order of the hall** is read by nobody until no other order can come into its batch: it is sealed to the last slot of the window, whose public
+//! orders the committee locks together with the ciphertexts, before any key is given out. One that opens in another slot has no part in the hall
+//! ([`sealed_bits`]), since others could still answer it. [`MarketAct::Call`] has the ledger go on to that slot when nobody waits. The house cannot read such
+//! an order either, and has its offers in the batch whenever one waits. What everybody sees before is who pays for a sealed order.
+//!
 //! **The house** is a key of whoever began the network. It has quotes in the first book, and answers each batch of the hall that has an order of
 //! somebody else with orders of its own ([`house_next`]): they are signed and settled as everybody's are. It also gives test money, once an account, from a purse that
 //! nothing else is paid from ([`MarketsEnv::gives`]).
@@ -19,6 +24,7 @@ use std::time::Instant;
 
 use dsig_field::keccak::digest50_framed;
 use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_unimodular_clearing::account::shared_back;
 use panzk_unimodular_clearing::order::OrderShape;
 use panzk_unimodular_clearing::solver::solve_unimodular_equilibrium;
 use panzk_unimodular_clearing::ticket::{self, Ticket, account_number};
@@ -39,7 +45,7 @@ use serde_json::{Value, json};
 
 use crate::claims::{self, ClaimsConfig};
 use crate::outcomes::Watched;
-use crate::book::{Env, PLAIN, Work, address_of, dec, leg, signed, vk_account, why};
+use crate::book::{Env, PLAIN, Work, address_of, dec, leg, signed, transfer_bits, vk_account, why};
 use crate::config::decode_hex_exact;
 use crate::wire::{BinReader, BinWriter, ShieldedRecordWire, read_op_cert, write_op_cert};
 
@@ -330,6 +336,8 @@ pub struct Markets {
     pub resolved: Vec<Resolved>,
     /// The accounts the house gave money to.
     pub funded: BTreeSet<Root>,
+    /// The last batch of the hall that somebody asked the ledger to go on for.
+    pub called: Option<u64>,
     pub claims: claims::All,
     /// The ledger's roots, for as many slots as those markets ask for.
     pub watched: Watched,
@@ -338,7 +346,7 @@ pub struct Markets {
 impl Markets {
     pub fn genesis(e: &MarketsEnv, c: &MarketsConfig) -> Result<Self, String> {
         let first = Listing { key: LobKey { terms: e.terms, asset: e.asset, makers: vec![wide(&holding(&e.house, 0))] }, book: c.book() };
-        Ok(Markets { clmm: c.clmm()?, books: [(e.book, first)].into(), hall: State::default(), opened: BTreeMap::new(), resolved: vec![], funded: BTreeSet::new(), claims: claims::genesis(&e.inst, e.clmm, &c.claims)?, watched: Watched::default() })
+        Ok(Markets { clmm: c.clmm()?, books: [(e.book, first)].into(), hall: State::default(), opened: BTreeMap::new(), resolved: vec![], funded: BTreeSet::new(), claims: claims::genesis(&e.inst, e.clmm, &c.claims)?, watched: Watched::default(), called: None })
     }
 
     /// The venues are the ledger's.
@@ -392,6 +400,7 @@ impl Markets {
         self.funded.iter().for_each(|k| w.root(k));
         claims::write(w, &self.claims);
         self.watched.write(w);
+        w.opt(self.called.as_ref(), |w, b| w.u64(*b));
     }
 
     pub fn read(e: &MarketsEnv, r: &mut BinReader<'_>) -> Option<Self> {
@@ -417,7 +426,8 @@ impl Markets {
         let opened = names.into_iter().map(|n| Some((n, read_opened(r)?))).collect::<Option<_>>()?;
         let resolved = (0..r.u32()?).map(|_| Some(Resolved { seq: r.u64()?, of: read_resolution(r)? })).collect::<Option<_>>()?;
         let funded = (0..r.u32()?).map(|_| r.root()).collect::<Option<_>>()?;
-        Some(Markets { clmm, books, hall, opened, resolved, funded, claims: claims::read(&e.inst, e.clmm, r)?, watched: Watched::read(r)? })
+        let (claims, watched) = (claims::read(&e.inst, e.clmm, r)?, Watched::read(r)?);
+        Some(Markets { clmm, books, hall, opened, resolved, funded, claims, watched, called: r.opt(BinReader::u64)? })
     }
 
     /// The book at `at`, or the one that the account `maker` opens there with an offer.
@@ -438,9 +448,10 @@ impl Markets {
         Ok((Some(number), b))
     }
 
-    /// Whether an order in the hall waits for its batch in `slot`, or a market of claims for its end: then the ledger goes on by itself until it is resolved.
+    /// Whether an order in the hall waits for its batch in `slot`, a market of claims for its end, or somebody for the last slot of a window of the hall: then the ledger goes on by itself until it is resolved.
     pub fn waits(&self, e: &MarketsEnv, slot: u64) -> bool {
         self.opened.values().any(|t| e.market().window(t.batch).is_some_and(|(_, dead)| slot < dead)) || claims::waits(&self.claims, slot)
+            || self.called.and_then(|b| e.market().window(b)).is_some_and(|(closes, _)| slot < closes)
     }
 }
 
@@ -582,14 +593,17 @@ fn arc_of(kind: u8, at: usize) -> Option<TightArc> {
 }
 
 fn write_deposit(w: &mut BinWriter, d: &Deposit) {
-    [d.batch, d.asset, d.amount].into_iter().for_each(|n| w.u64(n));
+    w.u64(d.batch);
+    w.u64(d.asset);
+    w.u8(d.span);
+    w.u64(d.amount);
     w.fixed(&d.owner);
     w.fixed(&d.tag);
     w.fixed(&d.salt);
 }
 
 fn read_deposit(r: &mut BinReader<'_>) -> Option<Deposit> {
-    Some(Deposit { batch: r.u64()?, asset: r.u64()?, amount: r.u64()?, owner: r.fixed()?, tag: r.fixed()?, salt: r.fixed()? })
+    Some(Deposit { batch: r.u64()?, asset: r.u64()?, span: r.u8()?, amount: r.u64()?, owner: r.fixed()?, tag: r.fixed()?, salt: r.fixed()? })
 }
 
 fn write_order(w: &mut BinWriter, f: &Filled) {
@@ -656,7 +670,7 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
             match &l.action {
                 // A transaction with a message is another ledger's.
                 Move::PayIn { paid: Paid::Signed { .. }, .. } => return false,
-                Move::PayIn { deposits, opened, paid: Paid::Named { opening, nonce } } => {
+                Move::PayIn { deposits, opened, only, paid: Paid::Named { opening, nonce } } => {
                     b.u8(0);
                     b.u32(deposits.len() as u32);
                     deposits.iter().for_each(|d| write_deposit(&mut b, d));
@@ -667,6 +681,7 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
                     }
                     b.u32(opening.keys.len() as u32);
                     opening.keys.iter().for_each(|k| b.root(k));
+                    b.opt(only.as_ref(), |w, a| w.u64(*a));
                     b.u64(*nonce);
                 }
                 Move::Resolve { resolution, certificate } => {
@@ -733,7 +748,8 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
                     let deposits = (0..r.u32()?).map(|_| read_deposit(r)).collect::<Option<_>>()?;
                     let opened = (0..r.u32()?).map(|_| read_opened(r)).collect::<Option<_>>()?;
                     let keys = (0..r.u32()?).map(|_| r.root()).collect::<Option<_>>()?;
-                    Move::PayIn { deposits, opened, paid: Paid::Named { opening: Opening { exits: vec![], keys }, nonce: r.u64()? } }
+                    let only = r.opt(BinReader::u64)?;
+                    Move::PayIn { deposits, opened, only, paid: Paid::Named { opening: Opening { exits: vec![], keys }, nonce: r.u64()? } }
                 }
                 1 => Move::Resolve { resolution: read_resolution(r)?, certificate: r.opt(read_op_cert)? },
                 2 => Move::Leave { only: r.opt(BinReader::u64)?, names: (0..r.u32()?).map(|_| r.fixed()).collect::<Option<_>>()?, signature: r.fixed()? },
@@ -769,9 +785,11 @@ pub enum MarketAct {
     /// Make a slot of a book what its maker wants there; `qty` of zero empties it. What takers paid for the old quote comes back with it. An account that
     /// has no book opens [`own_book`] with it, and a book is closed when its last slot is empty.
     Quote { book: Root, owner_key: Root, signer_pubkey_hex: String, slot: u64, ask: bool, price: u64, qty: u64, fee: u64, until: u64, signature_hex: String },
-    /// Pay for an order of the hall: from the owner's first account, or, to sell a good, from the one that has it. With `note`, a shielded note pays for a
-    /// purchase, and there is no signature: the owner is whom the goods are for.
-    Basket { #[serde(default)] note: Option<Box<NotePays>>, signer_pubkey_hex: String, batch: u64, limit: u64, lots: u64, sell: bool, basket: [u8; 2], salt_hex: String, fee: u64, signature_hex: String },
+    /// Pay for an order of the hall: from the owner's first account, or, to sell goods, from those that have them, a transaction and a signature for each in
+    /// their order. With `note`, a shielded note pays for a purchase, and there is no signature: the owner is whom the goods are for.
+    Basket { #[serde(default)] note: Option<Box<NotePays>>, signer_pubkey_hex: String, batch: u64, limit: u64, lots: u64, sell: bool, basket: [u8; 2], salt_hex: String, fee: u64, signatures: Vec<String> },
+    /// Have the ledger go on until the hall's batch that takes orders now has closed: whoever wants to send a sealed order waits for the last slot of it.
+    Call {},
     /// Take deposits of the hall out, into the owner's accounts for what they come to: a transaction for each asset, for one moves no two beside lamports. An
     /// account that is not there is made.
     Collect { signer_pubkey_hex: String, deposits: Vec<String>, takes: Vec<Take> },
@@ -805,10 +823,11 @@ pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
     match a {
         MarketAct::Order { owner_key, .. } | MarketAct::Quote { owner_key, .. } => vec![*owner_key],
         MarketAct::Claims { of } => claims::touches(of),
-        MarketAct::Basket { note: Some(_), .. } => vec![],
+        MarketAct::Call {} | MarketAct::Basket { note: Some(_), .. } => vec![],
         MarketAct::Basket { signer_pubkey_hex: s, sell, basket, .. } => {
-            let good = env.markets.as_ref().and_then(|m| m.goods.get(usize::from(basket[0]))).map_or(0, |g| g.asset);
-            signer(s).map(|s| holding(&s, if *sell { good } else { 0 })).into_iter().collect()
+            let goods = env.markets.as_ref().and_then(|m| m.goods.get(usize::from(basket[0])..=usize::from(basket[1]))).unwrap_or_default();
+            let from: Vec<u64> = if *sell { goods.iter().map(|g| g.asset).collect() } else { vec![0] };
+            signer(s).map(|s| from.iter().map(|n| holding(&s, *n)).collect()).unwrap_or_default()
         }
         MarketAct::Collect { signer_pubkey_hex: s, .. } | MarketAct::Fund { signer_pubkey_hex: s, .. } => {
             let numbers = std::iter::once(0).chain(env.markets.iter().flat_map(|m| m.goods.iter().map(|g| g.asset)));
@@ -865,8 +884,8 @@ pub fn leaving(e: &MarketsEnv, m: &Markets, slot: u64, signer: &[u8; 32], names:
         return Err("a deposit of somebody else".into());
     }
     let has = |n: &Hash, asset: u64| m.hall.entries().get(n).is_some_and(|x| match &x.stage {
-        basket::Stage::Filled(owed) => owed.iter().any(|o| o.0 == asset),
-        _ => x.deposit.asset == asset,
+        basket::Stage::Filled(owed) | basket::Stage::Paying(owed) => owed.iter().any(|o| o.0 == asset),
+        _ => x.deposit.held(e.market()).is_some_and(|h| h.iter().any(|o| o.0 == asset)),
     });
     let one = |(asset, amount)| {
         let names: Vec<Hash> = names.iter().filter(|n| has(n, asset)).copied().collect();
@@ -910,7 +929,12 @@ impl Work {
         let sig = |s: &str| decode_hex_exact::<64>("a signature", s);
         let told = match a {
             MarketAct::Order { .. } | MarketAct::Quote { .. } => return Err("trades run together".into()),
-            MarketAct::Basket { note, signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee, signature_hex } => {
+            MarketAct::Call {} => {
+                let batch = e.batch(self.slot());
+                m.called = Some(batch);
+                json!({ "batch": dec(batch), "closes": dec(e.market().window(batch).ok_or("a batch")?.0) })
+            }
+            MarketAct::Basket { note, signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee, signatures } => {
                 let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
                 let t = Ticket { batch: *batch, limit: *limit, lots: *lots, sell: *sell, basket: (basket[0], basket[1]), owner, salt: decode_hex_exact("salt_hex", salt_hex)? };
                 let (terms, d) = t.open(e.market()).map_err(|x| format!("an order that the hall does not take: {x:?}"))?;
@@ -922,41 +946,46 @@ impl Work {
                     Some(_) => return Err("a note pays for a purchase".into()),
                     None => None,
                 };
-                let from = notes.map_or_else(|| holding(&owner, account_number(e.market(), d.asset)), |n| n.0.notes);
-                let keys: Vec<Root> = [from, e.hall].into_iter().chain(e.store_of(d.asset)).collect();
-                let salt = basket::pay_in_salt(&wide(&e.hall), &[d], t.nonce());
-                let opening = Opening { exits: vec![], keys };
-                let paid = Paid::Named { opening: opening.clone(), nonce: t.nonce() };
-                let action = Move::PayIn { deposits: vec![d], opened: vec![terms], paid };
-                let before = m.hall.clone();
-                (m.hall, _) = basket::moved(&e.hall_key, &before, &action, self.slot()).map_err(|x| {
-                    if x.contains("OutsideWindow") { "that batch of the hall has closed: send the order for the next".into() } else { x }
-                })?;
-                let (n, p) = (signed(d.amount)?, pays(d.asset, -signed(d.amount)?, *fee)?);
-                let (com, proof) = match notes {
-                    None => {
-                        let com = narrow(&vk_account(self.batch.ledger(), &from)?.commitment).ok_or("a commitment")?;
-                        (com, Proof::Signed { desc: VkDesc::Signer(owner), signature: sig(signature_hex)? })
+                let payments = ticket::payments(e.market(), &d);
+                if signatures.len() != if notes.is_none() { payments.len() } else { 0 } {
+                    return Err("a signature for each asset that the order holds, and no other".into());
+                }
+                for (i, (only, asset, amount)) in payments.into_iter().enumerate() {
+                    let from = notes.as_ref().map_or_else(|| holding(&owner, account_number(e.market(), asset)), |n| n.0.notes);
+                    // The first of them pays the fee.
+                    let fee = if i == 0 { *fee } else { 0 };
+                    let keys: Vec<Root> = [from, e.hall].into_iter().chain(e.store_of(asset)).collect();
+                    let salt = basket::pay_in_salt(&wide(&e.hall), &[d], only, t.nonce());
+                    let opening = Opening { exits: vec![], keys };
+                    let paid = Paid::Named { opening: opening.clone(), nonce: t.nonce() };
+                    let action = Move::PayIn { deposits: vec![d], opened: vec![terms], only, paid };
+                    let before = m.hall.clone();
+                    (m.hall, _) = basket::moved(&e.hall_key, &before, &action, self.slot()).map_err(|x| {
+                        if x.contains("OutsideWindow") { "that batch of the hall has closed: send the order for the next".into() } else { x }
+                    })?;
+                    let (n, p) = (signed(amount)?, pays(asset, -signed(amount)?, fee)?);
+                    let (com, proof) = match &notes {
+                        None => {
+                            let com = narrow(&vk_account(self.batch.ledger(), &from)?.commitment).ok_or("a commitment")?;
+                            (com, Proof::Signed { desc: VkDesc::Signer(owner), signature: sig(&signatures[i])? })
+                        }
+                        Some((_, x)) => {
+                            let out = amount.checked_add(fee).filter(|n| *n < LIMIT).ok_or("an amount")?;
+                            self.from_note(env, x, out, salt, opening)?
+                        }
+                    };
+                    let hall = moves(NATIVE, if asset == NATIVE { n } else { 0 });
+                    let com_hall = short(&basket::commitment(&m.hall));
+                    let mut legs = vec![leg(from, com, p.lamports, (p.asset, p.amount), Auth::Claimed), leg(e.hall, com_hall, hall.lamports, (NATIVE, 0), Auth::Claimed)];
+                    let mut proofs = vec![proof, Proof::BasketMarket(Box::new(MarketLeg { key: e.hall_key.clone(), before, action }))];
+                    if let Some(k) = e.store_of(asset) {
+                        legs.push(leg(k, PLAIN, 0, (asset, n), Auth::Claimed));
+                        proofs.push(Proof::BasketStore(e.store(asset)));
                     }
-                    Some((_, x)) => {
-                        let out = d.amount.checked_add(*fee).filter(|n| *n < LIMIT).ok_or("an amount")?;
-                        self.from_note(env, x, out, salt, opening)?
-                    }
-                };
-                let hall = moves(NATIVE, if d.asset == NATIVE { n } else { 0 });
-                let com_hall = short(&basket::commitment(&m.hall));
-                let mut legs = vec![leg(from, com, p.lamports, (p.asset, p.amount), Auth::Claimed), leg(e.hall, com_hall, hall.lamports, (NATIVE, 0), Auth::Claimed)];
-                let mut proofs = vec![
-                    proof,
-                    Proof::BasketMarket(Box::new(MarketLeg { key: e.hall_key.clone(), before, action })),
-                ];
-                if let Some(k) = e.store_of(d.asset) {
-                    legs.push(leg(k, PLAIN, 0, (d.asset, n), Auth::Claimed));
-                    proofs.push(Proof::BasketStore(e.store(d.asset)));
+                    self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)?;
                 }
                 let name = d.commitment(e.market());
                 m.opened.insert(name, terms);
-                self.run(&Transaction { salt, legs, fee: *fee, ..Transaction::default() }, proofs)?;
                 json!({ "deposit": hex::encode(name), "batch": dec(*batch), "closes": dec(e.market().window(*batch).ok_or("a batch")?.0) })
             }
             MarketAct::Collect { signer_pubkey_hex, deposits, takes } => {
@@ -1230,14 +1259,44 @@ fn quotes(e: &MarketsEnv, batch: u64) -> Vec<Ticket> {
     .collect()
 }
 
-/// What the house does next in the batch that `w` is, if anything: take out what its orders came to, or answer an order of somebody else.
-pub(crate) fn house_next(env: &Env, w: &Work) -> Option<MarketAct> {
+/// The trace bits of what a sealed order holds, when it may run in `slot`: an order of the hall in the last slot of its batch's window. A note pays for none: the
+/// pool's gate looks at spends before they are in a batch, and nobody could show it this one.
+pub fn sealed_bits(env: &Env, a: &MarketAct, slot: u64) -> Result<u64, String> {
+    let MarketAct::Basket { note: None, batch, sell, basket, .. } = a else { return Err("not an order of the hall that an account pays for".into()) };
+    let e = env.markets.as_ref().ok_or("this network has no such markets")?;
+    if e.market().window(*batch).is_none_or(|(closes, _)| slot.checked_add(1) != Some(closes)) {
+        return Err("a sealed order that opened before its batch of the hall closed, or after".into());
+    }
+    // One account and the hall, or for each good that is sold one, the hall and the good's store.
+    let goods = usize::from(basket[1].checked_sub(basket[0]).ok_or("a basket")?) + 1;
+    Ok(if *sell { goods as u64 * transfer_bits(3, 0) } else { transfer_bits(2, 0) })
+}
+
+/// What every sealed order of the hall asks for, so that this says nothing of it: the bits of one that sells all goods.
+pub fn most_sealed_bits(e: &MarketsEnv) -> u64 {
+    e.goods.len() as u64 * transfer_bits(3, 0)
+}
+
+/// The transactions that pay for the order `t`, whose deposit is `d`, from accounts of `owner` and without a fee: each with the account and what leaves it.
+pub fn payments(e: &MarketsEnv, t: &Ticket, d: &Deposit, owner: &[u8; 32]) -> Vec<(Root, Root, Moves)> {
+    let one = |(only, asset, amount): (Option<u64>, u64, u64)| {
+        let from = holding(owner, account_number(e.market(), asset));
+        let keys = [from, e.hall].into_iter().chain(e.store_of(asset));
+        (tx_of(&basket::pay_in_salt(&wide(&e.hall), &[*d], only, t.nonce()), &[], keys), from, moves(asset, -(amount as i64)))
+    };
+    ticket::payments(e.market(), d).into_iter().map(one).collect()
+}
+
+/// What the house does next in the batch that `w` is, if anything: take out what its orders came to, or answer an order of somebody else. `sealed`: an order waits
+/// for this batch that nobody can read, which may be one of the hall when the window ends here.
+pub(crate) fn house_next(env: &Env, w: &Work, sealed: bool) -> Option<MarketAct> {
     let (e, m) = w.venues(env).ok()?;
     let key: &SigningKey = env.house.as_ref()?;
     let l = w.batch.ledger();
     let batch = e.batch(l.slot);
     let theirs = m.opened.values().any(|t| t.owner != e.house && t.batch == batch);
-    if !theirs {
+    let last = e.market().window(batch).is_some_and(|(closes, _)| l.slot + 1 == closes);
+    if !theirs && !(sealed && last) {
         return None;
     }
     let sign = |tx: Root, k: Root, m: Moves| leg_message(&env.inst, l, tx, k, &e.house, m).ok().map(|d| hex::encode(key.sign(&d).to_bytes()));
@@ -1254,24 +1313,24 @@ pub(crate) fn house_next(env: &Env, w: &Work) -> Option<MarketAct> {
     }
     let t = quotes(e, batch).into_iter().find(|t| t.open(e.market()).is_ok_and(|(_, d)| !m.opened.contains_key(&d.commitment(e.market()))))?;
     let (_, d) = t.open(e.market()).ok()?;
-    let from = holding(&e.house, account_number(e.market(), d.asset));
-    let keys = [from, e.hall].into_iter().chain(e.store_of(d.asset));
-    let tx = tx_of(&basket::pay_in_salt(&wide(&e.hall), &[d], t.nonce()), &[], keys);
-    let signature_hex = sign(tx, from, moves(d.asset, -(d.amount as i64)))?;
+    let signatures = payments(e, &t, &d, &e.house).into_iter().map(|(tx, from, m)| sign(tx, from, m)).collect::<Option<_>>()?;
     let (basket, salt_hex) = ([t.basket.0, t.basket.1], hex::encode(t.salt));
-    Some(MarketAct::Basket { note: None, signer_pubkey_hex, batch, limit: t.limit, lots: t.lots, sell: t.sell, basket, salt_hex, fee: 0, signature_hex })
+    Some(MarketAct::Basket { note: None, signer_pubkey_hex, batch, limit: t.limit, lots: t.lots, sell: t.sell, basket, salt_hex, fee: 0, signatures })
 }
 
 // --- What a node tells of them ---
 
 fn resolution_json(e: &MarketsEnv, r: &Resolved) -> Value {
-    let order = |l: &Listed| {
-        json!({ "deposit": hex::encode(l.deposit), "sell": l.terms.sell, "basket": [l.terms.basket.0, l.terms.basket.1], "limit": dec(e.market().table[l.terms.limit as usize]),
+    // Lots of each good of an order's basket that it sold, nobody took, and it has back.
+    let back = shared_back(&r.of.sales(), &r.of.left, r.of.sets).unwrap_or_default();
+    let order = |(i, l): (usize, &Listed)| {
+        json!({ "back": back.get(i).into_iter().flatten().map(|n| dec(*n)).collect::<Vec<_>>(),
+             "deposit": hex::encode(l.deposit), "sell": l.terms.sell, "basket": [l.terms.basket.0, l.terms.basket.1], "limit": dec(e.market().table[l.terms.limit as usize]),
             "lots": dec(l.terms.lots), "fill": dec(l.fill), "house": l.terms.owner == e.house, "owner": hex::encode(l.terms.owner) })
     };
     json!({
         "seq": dec(r.seq), "batch": dec(r.of.batch), "prices": r.of.prices.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        "orders": r.of.listed.iter().map(order).collect::<Vec<_>>(),
+        "orders": r.of.listed.iter().enumerate().map(order).collect::<Vec<_>>(),
         // The arcs that show that no lower prices clear: a wallet checks them itself.
         "least": r.of.least.iter().map(|a| { let (kind, at) = arc(a); json!([kind, at]) }).collect::<Vec<_>>(),
     })
@@ -1297,8 +1356,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             "owner": hex::encode(t.owner), "house": t.owner == e.house })
     };
     let ended = m.hall.entries().iter().filter(|(_, x)| x.stage != basket::Stage::Waiting && x.deposit.owner != e.house).map(|(n, x)| {
-        let own = [(x.deposit.asset, x.deposit.amount)];
-        let takes = if let basket::Stage::Filled(owed) = &x.stage { &owed[..] } else { &own };
+        let takes = if let basket::Stage::Filled(owed) = &x.stage { owed.clone() } else { x.deposit.held(market).unwrap_or_default() };
         json!({ "deposit": hex::encode(n), "batch": dec(x.deposit.batch), "owner": hex::encode(x.deposit.owner), "takes": takes.iter().map(|(a, n)| json!({ "asset": dec(*a), "amount": dec(*n) })).collect::<Vec<_>>() })
     });
     json!({

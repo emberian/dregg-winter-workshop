@@ -57,7 +57,7 @@ export type Evolving = { address: string; ports: { kind: "asset" | "action" | "g
 export type Judged = { taken: boolean; why: string | null; asked: { name: string; holds: boolean | null; shown: string }[] };
 /** An order that waits in the hall, or the house's word on what it will offer. Prices are lamports for a lot of the whole basket. */
 export type HallOrder = { sell: boolean; basket: [number, number]; limit: string; lots: string };
-export type HallResult = { seq: string; batch: string; prices: string[]; least: [number, number][]; orders: (HallOrder & { deposit: string; fill: string; house: boolean; owner: string })[] };
+export type HallResult = { seq: string; batch: string; prices: string[]; least: [number, number][]; orders: (HallOrder & { deposit: string; fill: string; back: string[]; house: boolean; owner: string })[] };
 /** What there is to trade on beside the constant-product pool. */
 export type Markets = {
   slot: string; asset: string; house: string; feeParts: string; gives: { lamports: string; tokens: string; to: string[] };
@@ -70,6 +70,9 @@ export type Markets = {
     ended: { deposit: string; batch: string; owner: string; takes: { asset: string; amount: string }[] }[]; resolved: HallResult[];
   };
 };
+/** The seats' keys for one batch, whose slot is `slot`, and what an order sealed with them pays by. `hall_bits` is what every order of the hall asks for. */
+export type SlotKeys = { lane_hex: string; anchor_hex: string; pair: number; columns: { member: number; key_hex: string; path_hex: string }[]; slot: number; hall_bits: number | null;
+  sealers: { seed: string; roots: string[]; threshold: number }; prices: { byte: number; bit: number; margin: number } };
 /** What each leg of a market of claims is paid, by the number it comes to (`solana_squared::partition_key::Basis`). */
 export type ClaimShape = { ranges: { cuts: string[] } } | { tranches: { attach: string[] } } | { loan: { unit: string; owed: string[] } } | { forecast: { cells: number; width: string; degree: number } };
 /** What is asked of a price over some batches (`solana-squared-node/src/outcomes.rs`): at the slots `from`, `from + every`, …, `count` of them, the last at `until`. */
@@ -154,6 +157,8 @@ export class Node {
   markets(): Promise<Markets | null> { return this.#ask("/markets"); }
   /** What an order would come to now, if nobody else came. */
   marketQuote<T>(of: Record<string, unknown>): Promise<T> { return this.#ask("/markets/quote", JSON.stringify(of), LOOK); }
+  /** What an order is sealed with for the batch that is being made. An error while a batch is with the committee. */
+  slotKeys(): Promise<SlotKeys> { return this.#ask("/slot-keys"); }
   /** Something on a venue, answered when its batch is certified. */
   market<T>(act: Record<string, unknown>): Promise<T> { return this.#ask("/market", actionJson(act)); }
   /** `/faucet`, `/swap`, `/renew` and `/exit`, answered when the batch is certified. */

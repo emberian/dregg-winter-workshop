@@ -12,7 +12,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 
 | Request | Front | Answer |
 |---|---|---|
-| `GET /network` | yes | What a client pins: `name`, `rpc` (Solana's), `sequencer`, `bridge` (the vault program), `vault`, `chain`, `instance`, `solana`, `programs`, `anchor`, `oneTime`. Also what it has: `names`, `studio`, `markets`, `agents`, `contracts`, `layers`, and `settledBy`, which is `proof` or `committee`. A node that does not say has it not. Where Solana runs beside the network, as at the Playground, `rpc` is an address of the operator's machine: ask that Solana through `POST /solana` |
+| `GET /network` | yes | What a client pins: `name`, `rpc` (Solana's), `sequencer`, `bridge` (the vault program), `vault`, `chain`, `instance`, `solana`, `programs`, `anchor`, `oneTime`, `sealers`. Also what it has: `names`, `studio`, `markets`, `agents`, `contracts`, `layers`, and `settledBy`, which is `proof` or `committee`. A node that does not say has it not. Where Solana runs beside the network, as at the Playground, `rpc` is an address of the operator's machine: ask that Solana through `POST /solana` |
 | `GET /manifest` | yes | The network's manifest: the vault, the committee with its registrations, the genesis ledger. Every command with `--manifest` or `--network` takes the front's address in place of a file, and `solana-squared manifest --manifest https://<host>/node --out network.toml` keeps a copy |
 | `GET /networks` | the front itself, without `/node` | The networks of the site: `[{at, network}]`, where `network` is the answer of `GET /network` there |
 | `GET /state` | yes | The last batch's header with its certificate and a sample of its data. With a pool also the notes' account, the pool, the offers that wait and the last clearing |
@@ -44,7 +44,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /layers`, `/layers/trips/<id>`, `/layers/orders/<id>`, `/layers/swaps/<id>` | yes | What a network started with `--layers` shows between ledgers: its child ledger; and how far an account's trip, an order from Ethereum or a swap in two ledgers has come |
 | `GET /ready` | no | 200 or 503 with why |
 | `GET /metrics` | no | Prometheus |
-| `GET /slot-keys` | no | The members' keys of slot encryption for the next batch, each with its path to the root in the manifest |
+| `GET /slot-keys` | yes | The members' keys of slot encryption for the next batch, each with its path to its root; the roots themselves (`sealers`), whose digest `/network` has; the prices and the slot. An error while a batch is with the committee |
 | `GET /ticket-keys?seq=&round=&ticket=` | no | The members' keys of one ticket |
 | `GET /ws` | yes | A WebSocket of [events](#events) |
 | `POST /quote` | yes | `{sell, amount}` to `{pays}`: what the pool would pay now |
@@ -136,7 +136,8 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `agile_create`, `agile_move` | at `/improve`; `agile_move` also here | See [Who may replace a verifier](replaceable-verifiers.md) |
 | `bounty_create`, `bounty_pay` | no | |
 | `treasury_create`, `treasury_pay`, `treasury_upgrade` | no | A treasury under a floor. No command sends these: they are for a client that you write |
-| `reserve_blind_ticket`, `submit_blind_order` | no | Sealed orders |
+| `submit_blind_order` | yes | `lane_hex`, `order_wire_hex`: a sealed order, made with what `/slot-keys` says. It holds a `transfer_or_exit`, or an order of the hall |
+| `reserve_blind_ticket` | no | A ticket for an order that is sealed to one |
 | `settle_child` | at `/improve` | `child`, `message_hex`, `signatures_hex`: a message of this ledger that sends accounts down or takes them up; `arrivals`, `calls`: the data of those that go down, and the child's own messages; `batch_hex`: the proof. Anybody may send it |
 | `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `under_hex`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-node/src/below.rs` says what each is |
 | `private_l3_settle` | no | A batch of a private child ledger. No command sends this |

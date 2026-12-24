@@ -442,7 +442,8 @@ fn foreign_epoch_or_instance_cannot_draw_vote_or_poison_stand() {
 #[test]
 fn slot_orders_open_or_are_void_in_a_locked_batch() {
     use super::super::economics::Prices;
-    use super::super::slot_encrypt::blind::{SlotBlindCommittee, SlotOpening, seal_by_columns};
+    use super::super::slot_encrypt::blind::{SlotBlindCommittee, SlotOpening};
+    use super::super::slot_encrypt::seal::{Place, Sealers, seal};
     use super::super::slot_encrypt::{Mode, ProofPolicy, VoidProof, tests::{quick, roster}};
     let mut f = fix(0);
     let (setup, prices) = (Arc::new(quick([0x74; 32], 4, 5)), Prices { byte: 40, bit: 0, margin: 0 });
@@ -462,7 +463,9 @@ fn slot_orders_open_or_are_void_in_a_locked_batch() {
     spoiled[100] ^= 1;
     let spoiled = order(spoiled, &users[1]);
     let columns = slots.columns(&lane, &prev, 0).unwrap();
-    let light = |c: &[_]| seal_by_columns(&setup, &slots.roots(), 1, (3, Mode::Rom48), &lane, &prev, 0, c, slot_ticket(&lane, &prev, &addr(&users[2])), &addr(&users[2]), b"by columns");
+    let (of, payer) = (Sealers { seed: [0x74; 32], roots: slots.roots(), threshold: 3 }, addr(&users[2]));
+    let at = Place { lane: &lane.bytes(), seq: lane.seq, anchor: &prev, pair: 0, ticket: slot_ticket(&lane, &prev, &payer), payer: &payer };
+    let light = |c: &[_]| seal(&setup, &of, 1, &at, c, b"by columns", &[0x5A; 32]);
     assert!(light(&columns[..3]).is_err(), "a member's column is missing");
     let light = order(light(&columns).unwrap(), &users[2]);
     let another = order(sealed(&users[0]), &users[2]);

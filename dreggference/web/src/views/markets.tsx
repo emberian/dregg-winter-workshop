@@ -43,7 +43,7 @@ export function Markets(p: { chain: Chain; session: Session }) {
       <Match when={all.latest === null}><p class="lead">This network has no markets. A network has them from its first batch, and one that Solana checks by a proof alone cannot take their orders yet. <a href="#/node">Read another node</a>.</p></Match>
       <Match when={!m()}><p class="empty" role="status">{bad(all.latest) ?? "Reading the markets…"}</p></Match>
       <Match when={m()}>{x => <>
-        <p class="lead">Test tokens on a test network: nothing here is worth anything. Everybody sees these orders and the accounts they come from. In a <a href="#/cash">private swap</a> only the nodes that make the batch see your offer.</p>
+        <p class="lead">Test tokens on a test network: nothing here is worth anything. Everybody sees these orders and the accounts they come from, but for sealed ones in the hall, which open when their batch closes. In a <a href="#/cash">private swap</a> only the nodes that make the batch see your offer.</p>
         <Panel title="Your account" class="purse" side={<Show when={ready() && !funded()}><Go of={gift} name="Get test money" quiet /></Show>}>
           <Show when={ready()} fallback={<><p class="empty">Take {sol(x().gives.lamports)} and {token(x().gives.tokens)} of test money, and trade. It opens a wallet in this browser if you have none.</p><Go of={gift} name="Get test money" busy="Opening your account…" /></>}>
             {a => <Facts of={[["SOL", sol(a().lamports)], [TOKEN, a().asset === x().asset ? token(a().tokens) : token(0n)], ...(goods.latest ?? []).filter(g => g.amount !== "0").map(g => [g.name, count(BigInt(g.amount))] as [string, string])]} />}
@@ -67,19 +67,21 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
   const hall = () => p.of.hall, goods = () => hall().market.goods, level = () => BigInt(hall().market.level);
   const [sell, setSell] = createSignal(false), [what, setWhat] = createSignal(`0-${p.of.hall.market.goods.length - 1}`), [lots, setLots] = createSignal("2"), [limit, setLimit] = createSignal("0.075");
   // A bundle is of neighbours in the list: with those, one price a good always exists.
-  const runs = () => goods().flatMap((_, a) => goods().slice(a).map((_, i) => [a, a + i] as const)).filter(([a, b]) => !sell() || a === b).sort((x, y) => (x[1] - x[0]) - (y[1] - y[0]));
-  const basket = createMemo<[number, number]>(() => { const [a, b] = what().split("-").map(Number); return [a!, sell() ? a! : b!]; });
+  const runs = () => goods().flatMap((_, a) => goods().slice(a).map((_, i) => [a, a + i] as const)).sort((x, y) => (x[1] - x[0]) - (y[1] - y[0]));
+  const basket = createMemo<[number, number]>(() => { const [a, b] = what().split("-").map(Number); return [a!, b!]; });
   const many = () => { const n = units(lots(), 0); return n && n <= BigInt(hall().market.most) ? n : undefined; };
   /** The limit as the hall takes it: a number of its levels. */
   const levels = () => { const n = units(limit(), 9); return n && n % level() === 0n && n / level() < BigInt(hall().market.levels) ? n / level() : undefined; };
   const [quote] = createResource(() => { const n = many(), l = levels(); return n && l ? { b: basket(), s: sell(), n, l, at: p.of.slot } : undefined; },
     q => p.chain.node().marketQuote<{ prices: string[]; filled: string; orders: number }>({ venue: "hall", basket: q.b, sell: q.s, limit: Number(q.l), lots: Number(q.n) }).catch(e => ({ error: (e as Error).message })));
-  const [private_, setPrivate] = createSignal(false), pays = () => private_() && !sell();
+  // Sealed orders are paid from the open account: whoever checks notes at the door of the pool could not look at a sealed payment.
+  const [seals] = createResource(() => p.session.me()?.address ?? "", () => p.session.ledger().seals().catch(() => false));
+  const [private_, setPrivate] = createSignal(false), [shut, setShut] = createSignal(true), closed = () => shut() && seals() === true, pays = () => private_() && !sell() && !closed();
   const place = doing(async () => {
     const n = many(), l = levels();
     if (!n) throw new Error(`Enter a whole number from 1 to ${hall().market.most}.`);
     if (!l) throw new Error(`Prices go in steps of ${sol(level())}, up to ${sol(level() * BigInt(hall().market.levels - 1))}.`);
-    return p.session.act(x => x.basket(sell(), basket(), l, n, pays()));
+    return p.session.act(x => closed() ? x.sealedBasket(sell(), basket(), l, n) : x.basket(sell(), basket(), l, n, pays()));
   });
   const mine = () => hall().ended.filter(d => d.owner === p.session.me()?.publicKey), waits = () => hall().waiting.filter(d => d.owner === p.session.me()?.publicKey);
   const take = doing(() => p.session.act(x => x.collect()));
@@ -95,18 +97,20 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
       : <>With what is in the hall now, {some_ === n ? "all" : `${got.filled} of ${n}`} would {sell() ? "sell" : "be filled"} at <b>{sol(each_)}</b> each.</>;
   };
   return <div class="columns">
-    <Panel title="Place an order" class="wide" note="Ask for a bundle and you get every good in it, or nothing. Orders for bundles and for single goods are cleared together, and everybody in the batch pays the same price for the same good.">
+    <Panel title="Place an order" class="wide" note="Buy a bundle and you get every good in it, or nothing. Sell one and all of it goes, or nothing. Orders for bundles and for single goods are cleared together, and everybody in the batch has the same price for the same good.">
       <div class="form">
-        <Choice name="Side" of={[["buy", "Buy"], ["sell", "Sell"]]} value={sell() ? "sell" : "buy"} set={v => { setSell(v === "sell"); if (v === "sell") setWhat(w => `${w.split("-")[0]}-${w.split("-")[0]}`); }} />
+        <Choice name="Side" of={[["buy", "Buy"], ["sell", "Sell"]]} value={sell() ? "sell" : "buy"} set={v => setSell(v === "sell")} />
         <Choice name="What" of={runs().map(r => [r.join("-"), bundle(hall(), r)] as const)} value={what()} set={setWhat} />
         <div class="pair"><Field name={basket()[0] === basket()[1] ? "How many" : "How many bundles"} value={lots()} set={setLots} numeric />
           <Field name={sell() ? "Take at least, for each" : "Pay at most, for each"} unit="SOL" value={limit()} set={setLimit} numeric /></div>
-        <Show when={!sell()}><Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={private_() ? "note" : "open"} set={v => setPrivate(v === "note")} /></Show>
+        <Show when={seals()}><Choice name="Who can read it" of={[["shut", "Nobody until the batch closes"], ["open", "Everybody at once"]]} value={shut() ? "shut" : "open"} set={v => setShut(v === "shut")} /></Show>
+        <Show when={closed()}><p class="fine">Your order is encrypted on this device and goes in the last slot of the batch. The network's producers open it together, when no other order can come in. Until then everybody sees only that your account sent one: not what it buys or sells, how much, or at what limit.</p></Show>
+        <Show when={!sell() && !closed()}><Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={private_() ? "note" : "open"} set={v => setPrivate(v === "note")} /></Show>
         <Show when={pays()}><p class="fine">A proof made on this device pays from one of your <a href="#/cash">private notes</a>. Everybody sees the order and that the goods are for your account, and not which note paid.</p></Show>
         <p class="quote" role="status">{say()}</p>
-        <Show when={many() && levels()}><p class="fine">{sell() ? `Your ${many()} ${goods()[basket()[0]]!.name} are held until the batch is cleared. What is not sold comes back.`
+        <Show when={many() && levels()}><p class="fine">{sell() ? `Your ${many()} of ${names(hall(), basket()).join(" and ")} are held until the batch is cleared. What is not sold comes back${basket()[0] === basket()[1] ? "" : ". A good of a sold bundle that nobody wanted comes back too, and you keep the bundle's price"}.`
           : <>The most this can cost is <b>{sol(many()! * levels()! * level())}</b> and a fee of 0.000005 SOL. It is held until the batch is cleared, and what the prices leave comes back.</>}</p></Show>
-        <Show when={p.ready || (pays() && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={place} name="Place the order" busy={pays() ? "Proving on this device…" : "Placing your order…"} /></Show>
+        <Show when={p.ready || (pays() && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={place} name="Place the order" busy={closed() ? "Waiting for the batch to close…" : pays() ? "Proving on this device…" : "Placing your order…"} /></Show>
       </div>
     </Panel>
     <div class="stack">
@@ -139,12 +143,14 @@ function Orders(p: { hall: Hall; of: (HallOrder & { house: boolean; owner?: stri
 function Outcome(p: { hall: Hall; of: HallResult; open: boolean; me?: string | undefined }) {
   const goods = () => p.hall.market.goods;
   const [check] = createResource(() => p.of.seq, async () => { try { const c = await checker(), at = performance.now(); return { ...checkResult(c, goods().length, p.of), took: performance.now() - at }; } catch (e) { return { error: (e as Error).message }; } });
+  // Goods of a sold bundle that nobody wanted: their price is zero, and the seller has them back.
+  const returned = (o: HallResult["orders"][number]) => { const l = o.back.flatMap((n, i) => n === "0" ? [] : [`${n} ${goods()[o.basket[0] + i]?.name}`]); return l.length ? `, and has back ${l.join(" and ")}` : ""; };
   const got = (o: HallResult["orders"][number]) => o.sell ? BigInt(o.lots) - BigInt(o.fill) : BigInt(o.fill);
   return <details class="cleared" open={p.open}>
     <summary>Batch {p.of.batch}: {p.of.prices.map((x, i) => `${goods()[i]?.name} ${sol(x)}`).join(", ")}</summary>
     <div class="scroll"><table class="orders"><thead><tr><th>Order</th><th class="n">Limit, each</th><th class="n">Price, each</th><th class="n">Filled</th><th class="n">Better than its limit by</th><th>Whose</th></tr></thead>
       <tbody><For each={p.of.orders}>{o => <tr><td>{o.sell ? "Sell" : "Buy"} {bundle(p.hall, o.basket)}</td><td class="n">{sol(o.limit)}</td><td class="n">{sol(cost(p.of.prices, o.basket))}</td>
-        <td class="n">{String(got(o))} of {o.lots}</td><td class="n">{saved(o, p.of.prices, got(o))}</td><td>{o.house ? "house" : o.owner === p.me ? "you" : short(o.owner, 6, 4)}</td></tr>}</For></tbody></table></div>
+        <td class="n">{String(got(o))} of {o.lots}{returned(o)}</td><td class="n">{saved(o, p.of.prices, got(o))}</td><td>{o.house ? "house" : o.owner === p.me ? "you" : short(o.owner, 6, 4)}</td></tr>}</For></tbody></table></div>
     <Switch>
       <Match when={bad(check())}>{e => <p class="outcome" data-is="failed" role="alert">This page does not accept the result. {e()}</p>}</Match>
       <Match when={good(check())}>{c => <>

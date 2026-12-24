@@ -102,8 +102,8 @@ struct Waiting {
 enum Own {
     /// An intent of the window.
     Window,
-    /// The house's answer to the action that is this item.
-    Answer(usize),
+    /// The house's answer to the action that is this item, or to a sealed order, which is none.
+    Answer(Option<usize>),
 }
 
 /// What a draft that could not be proved had that no draft can have now.
@@ -613,7 +613,12 @@ impl Sequencer {
             return Err("a batch is with the committee: ask again when it is locked".into());
         }
         let (prev, pair) = self.before(c);
-        s.columns(&c.com.lane(self.head.seq, self.round(c)), &prev, pair)
+        let mut v = s.columns(&c.com.lane(self.head.seq, self.round(c)), &prev, pair)?;
+        // What else its sender needs: the prices it pays by, and the batch's slot, which its payer's signatures name.
+        v["prices"] = json!({ "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin });
+        v["slot"] = json!(self.head.ledger.slot + 1);
+        v["hall_bits"] = json!(c.env.markets.as_ref().map(crate::markets::most_sealed_bits));
+        Ok(v)
     }
 
     /// The number of the batch that takes what is sent now.
@@ -886,6 +891,20 @@ impl Sequencer {
         self.blind.insert(o.ticket, o);
         let promised = self.promise(fee);
         self.waiting.push(Waiting { req_id, action, item: None, own: None, at_risk: fee, promised, desk: false });
+        self.house(c, None)
+    }
+
+    /// Have the house do what it does next in the batch that is being made, until there is nothing. What it cannot do now it does at the next batch. `asked`: the item it
+    /// answers, and none where a sealed order waits, which nobody can read.
+    fn house(&mut self, c: &mut Common, asked: Option<usize>) -> Result<(), String> {
+        while let Some(action) = self.draft.as_ref().and_then(|d| d.house_next(&c.env, asked.is_none())) {
+            let draft = self.draft.as_mut().ok_or("no draft")?;
+            let item = draft.items().len();
+            if draft.offer(&mut c.env, action.clone().into()).is_err() {
+                break;
+            }
+            self.waiting.push(Waiting { req_id: None, action, item: Some(item), own: Some(Own::Answer(asked)), at_risk: 0, promised: false, desk: true });
+        }
         Ok(())
     }
 
@@ -910,18 +929,10 @@ impl Sequencer {
         let made = draft.item(&c.env, action.clone(), seed_hex)?;
         draft.offer(&mut c.env, made)?;
         let promised = self.promise(at_risk);
-        let (hall, asked) = (matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } }), item);
+        let hall = matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } });
         self.waiting.push(Waiting { req_id, action, item: Some(item), own: None, at_risk, promised, desk });
-        // The house answers the order in the same batch. What it cannot do now it does at the next one.
-        while let Some(action) = self.draft.as_ref().filter(|_| hall).and_then(|d| d.house_next(&c.env)) {
-            let draft = self.draft.as_mut().ok_or("no draft")?;
-            let item = draft.items().len();
-            if draft.offer(&mut c.env, action.clone().into()).is_err() {
-                break;
-            }
-            self.waiting.push(Waiting { req_id: None, action, item: Some(item), own: Some(Own::Answer(asked)), at_risk: 0, promised: false, desk: true });
-        }
-        Ok(())
+        // The house answers the order in the same batch.
+        if hall { self.house(c, Some(item)) } else { Ok(()) }
     }
 
     // --- The members' ticket keys ---
@@ -1187,7 +1198,7 @@ impl Sequencer {
 
     /// Leave the action that is item `at` out, and have the others wait for the next draft. The house's answer goes with what it answers, which it would answer so again.
     fn refuse(&mut self, at: usize, why: &str, out: &mut Effects) {
-        let at = self.waiting.iter().find(|w| w.item == Some(at)).and_then(|w| if let Some(Own::Answer(n)) = w.own { Some(n) } else { None }).unwrap_or(at);
+        let at = self.waiting.iter().find(|w| w.item == Some(at)).and_then(|w| if let Some(Own::Answer(n)) = w.own { n } else { None }).unwrap_or(at);
         let (bad, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting).into_iter().partition(|w| w.item == Some(at));
         self.waiting = rest.into_iter().filter(|w| !matches!(w.own, Some(Own::Answer(_)))).collect();
         for w in bad {

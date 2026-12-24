@@ -528,6 +528,8 @@ impl NetworkManifest {
             "solana": self.solana_chain()?.map(|c| hex::encode(c.digest())),
             "programs": self.programs.iter().map(|p| p.address_hex.trim().to_ascii_lowercase()).collect::<Vec<_>>(),
             "anchor": hex::encode(handoff.to_bytes()),
+            // Whom orders are sealed to. Null: orders are not sealed here, or not by a wallet.
+            "sealers": self.slot_keys.as_ref().map(|k| k.sealers()).transpose()?.map(|s| hex::encode(s.digest())),
             // What it has beside accounts that pay. A node that does not say has it not.
             "names": true,
             "studio": true,

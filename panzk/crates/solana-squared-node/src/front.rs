@@ -120,7 +120,7 @@ impl Default for Limits {
 }
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
-const KINDS: [&str; 12] = ["agile_move", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece"];
+const KINDS: [&str; 13] = ["agile_move", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece", "submit_blind_order"];
 /// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and the mint of a
 /// piece 0.9 to 1.05 MB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.
 const MOST: usize = 2 << 20;
@@ -160,7 +160,7 @@ fn under<'a>(at: &str, path: &'a str) -> Option<&'a str> {
 fn looks(path: &str) -> bool {
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/network" | "/manifest" | "/state" | "/pool/buckets" | "/markets" | "/agents" | "/status" | "/next" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/network" | "/manifest" | "/state" | "/pool/buckets" | "/markets" | "/agents" | "/status" | "/next" | "/slot-keys" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)

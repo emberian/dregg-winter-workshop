@@ -12,6 +12,9 @@ use solana2_wallet::engine::operator::{Certificate, Step};
 use solana2_wallet::json::hex;
 use solana2_wallet::light::{Package, verify};
 use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, Offer, back_salt, note_asset, renew_binding, scope, seal_paid, swap_binding, told_paid};
+use solana2_wallet::engine::sealed_order::{Lane, Payload, slot_ticket};
+use solana2_wallet::engine::slot_encrypt::seal::{Sealers, batch_id};
+use solana2_wallet::engine::slot_encrypt::{Admitted, EPOCH_SLOTS, Epoch, EpochTree, Release, Secret, Setup};
 use solana2_wallet::engine::step::short;
 use solana2_wallet::{call, lock, open, take_job};
 
@@ -946,8 +949,9 @@ fn hall() -> Value {
 
 fn basket(sell: bool, first: u8, last: u8) -> Value {
     let at = [&[0xd3u8][..], &[0xd4], &[0xd5], &[0xd6]].map(|b| hex(&[b[0]; 32]));
+    let nonces: Vec<_> = (0..if sell { usize::from(last.saturating_sub(first)) + 1 } else { 1 }).map(|i| (2 + i).to_string()).collect();
     json!({ "basket": { "at": at[0], "stores": at[1..], "hall": hall(), "batch": "4", "limit": "75", "lots": "3", "sell": sell, "first": first, "last": last,
-        "salt": hex(&[7; 24]), "fee": "5000", "nonce": "2", "slot": "13" } })
+        "salt": hex(&[7; 24]), "fee": "5000", "nonces": nonces, "slot": "13" } })
 }
 
 #[test]
@@ -960,10 +964,10 @@ fn an_order_of_the_hall_shows_what_it_costs_at_its_worst() {
     for says in ["3 bundles, each of one GPU hour, Memory hour and Transfer", "never get a part of a bundle", "Costs at most: 0.225 SOL: 0.075 SOL for each bundle", "closes at slot 15", "Everybody sees"] {
         assert!(text.contains(says), "{says}: {text}");
     }
-    assert!(sign(&g, &r["shown"]).unwrap()["signature"].is_string());
+    assert_eq!(sign(&g, &r["shown"]).unwrap()["signatures"].as_array().unwrap().len(), 1);
     // Every field that the ledger reads is signed.
     for (at, v) in [
-        ("limit", json!("74")), ("lots", json!("2")), ("last", json!(1)), ("salt", json!(hex(&[8; 24]))), ("fee", json!("0")), ("nonce", json!("3")), ("slot", json!("14")),
+        ("limit", json!("74")), ("lots", json!("2")), ("last", json!(1)), ("salt", json!(hex(&[8; 24]))), ("fee", json!("0")), ("nonces", json!(["3"])), ("slot", json!("14")),
         ("at", json!(hex(&[1; 32]))), ("batch", json!("5")), ("hall/level", json!("1000001")), ("hall/open", json!("4")),
     ] {
         let mut other = g.clone();
@@ -971,9 +975,18 @@ fn an_order_of_the_hall_shows_what_it_costs_at_its_worst() {
         let o = review(&other);
         assert!(o["refused"].is_null() && o["shown"] != r["shown"], "{at}: {o}");
     }
-    // What is no order there: a seller of a bundle, a batch that is over, a price off the table.
+    // A bundle for sale is signed good by good, and all of it is shown.
+    let b = basket(true, 0, 2);
+    let r = review(&b);
+    let text = text_of(&r);
+    for says in ["Sells up to: 3 bundles, each of one GPU hour, Memory hour and Transfer", "For each bundle, at least: 0.075 SOL", "you never sell a part of a bundle", "comes back to you, and you keep the bundle's price"] {
+        assert!(text.contains(says), "{says}: {text}");
+    }
+    let signed = sign(&b, &r["shown"]).unwrap()["signatures"].as_array().unwrap().clone();
+    assert!(signed.len() == 3 && signed[0] != signed[1] && signed[1] != signed[2]);
+    // What is no order there: one paid from another number of accounts, a batch that is over, a price off the table.
     let refused = |v: Value| review(&v)["refused"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
-    assert!(refused(basket(true, 0, 2)).contains("does not take"));
+    assert!(refused({ let mut v = basket(true, 0, 2); v["basket"]["nonces"] = json!(["2"]); v }).contains("another number of accounts"));
     let with = |at: &str, x: Value| { let mut v = basket(false, 0, 2); v["basket"][at] = x; v };
     assert!(refused(with("slot", json!("15"))).contains("closed"));
     assert!(refused(with("limit", json!("256"))).contains("does not take") && refused(with("last", json!(3))).contains("does not take"));
@@ -999,6 +1012,107 @@ fn limits_and_offers_say_their_price() {
     assert!(text_of(&review(&quote(true, "0"))).contains("is emptied"));
 }
 
+/// Four seats that orders are sealed to, three of which open them, and what a node tells a sender of them.
+struct Seats {
+    setup: Setup,
+    admitted: Vec<Admitted>,
+    secrets: Vec<Vec<Secret>>,
+    told: Value,
+    pins: Value,
+}
+
+const LANE: ([u8; 32], u64) = ([8; 32], 41);
+
+fn seats() -> Seats {
+    let (setup, epoch) = (Setup::new([5; 32], 4).unwrap(), Epoch { number: 0, first_slot: 0, slots: EPOCH_SLOTS });
+    let (mut admitted, mut secrets) = (vec![], vec![]);
+    for i in 0..4 {
+        let (posted, own) = setup.register_seeded(&epoch, i, [i as u8 + 1; 32]).unwrap();
+        admitted.push(setup.admit(&epoch, i, &posted).unwrap());
+        secrets.push(own);
+    }
+    let trees: Vec<EpochTree> = admitted.iter().map(|a| EpochTree::new(&setup, a)).collect();
+    let of = Sealers { seed: [5; 32], roots: trees.iter().map(EpochTree::root).collect(), threshold: 3 };
+    let lane = Lane { instance: LANE.0, epoch: 0, seq: LANE.1, round: 0 }.bytes();
+    let id = batch_id(&lane, &[6; 50]);
+    let column = |t: &EpochTree| {
+        let c = t.open_silent_column(&setup, 0, &id).unwrap();
+        json!({ "member": c.member, "key": hex(&c.u_bytes), "path": hex(c.path.as_flattened()) })
+    };
+    let told = json!({ "lane": hex(&lane), "anchor": hex(&[6; 50]), "pair": 0, "columns": trees.iter().map(column).collect::<Vec<_>>(),
+        "sealers": { "seed": hex(&of.seed), "roots": of.roots.iter().map(|r| hex(r)).collect::<Vec<_>>(), "threshold": 3 } });
+    let mut pins = pins();
+    pins["sealers"] = json!(hex(&of.digest()));
+    Seats { setup, admitted, secrets, told, pins }
+}
+
+/// What a wallet seals is opened by the seats' keys to the order that was shown, with the signatures the ledger asks for; and nothing of it is seen before.
+#[test]
+fn a_sealed_order_is_read_by_the_seats_alone() {
+    let me = me();
+    let mut s = seats();
+    let sealed = |sell: bool, first: u8, last: u8| {
+        let mut b = basket(sell, first, last)["basket"].clone();
+        (b["fee"], b["slot"]) = (json!("0"), json!("14"));
+        // The fee is paid before the order: the first account has one update more then.
+        let nonce = if sell { json!("9") } else { json!("1") };
+        let mut v = s.told.clone();
+        let more = json!({ "basket": b, "prices": { "byte": "10", "bit": "1", "margin": "1000" }, "bits": "4096", "nonce": nonce });
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "sealedBasket": v })
+    };
+    let look = |v: &Value, pins: &Value| ask1("review", json!({ "request": v, "pins": pins })).unwrap();
+    let mut made = vec![];
+    for (sell, first, last) in [(false, 0, 2), (true, 0, 2), (true, 1, 1)] {
+        let v = sealed(sell, first, last);
+        let r = look(&v, &s.pins);
+        assert_eq!(r["refused"], Value::Null, "{r}");
+        let text = text_of(&r);
+        assert!(text.contains("4 seats, of which 3 together open it") && text.contains("Fee, filled or not") && text.contains("If it did not open"), "{text}");
+        let got = ask1("authorize", json!({ "request": v, "pins": s.pins, "shown": r["shown"], "random": hex(&[1 + first; 32]) })).unwrap();
+        made.push((v, got));
+    }
+    // The orders are of one length, and nothing of the plaintext is in them.
+    let order = |g: &Value| g["order"].as_str().unwrap().to_string();
+    assert!(made.iter().all(|m| order(&m.1).len() == order(&made[0].1).len() && !order(&m.1).contains(&hex(b"basket"))));
+
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let raw: Vec<u8> = order(&made[1].1).as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect();
+    let (ticket, len) = (u32::from_le_bytes(raw[..4].try_into().unwrap()), u32::from_le_bytes(raw[36..40].try_into().unwrap()) as usize);
+    let ciphertext = &raw[40..40 + len];
+    let lane = Lane { instance: LANE.0, epoch: 0, seq: LANE.1, round: 0 };
+    let payer: [u8; 32] = raw[4..36].try_into().unwrap();
+    assert_eq!((ticket, hex(&payer)), (slot_ticket(&lane, &[6; 50], &payer), text(&me["publicKey"])));
+    // Three seats' keys for the batch open it.
+    let id = batch_id(&lane.bytes(), &[6; 50]);
+    let releases: Vec<Release> = s.secrets[1..].iter_mut().map(|l| l.remove(0).release(&id)).collect();
+    let com = s.setup.committee_for_batch(LANE.1, 0, &s.admitted, 3, Sealers::mode(3)).unwrap();
+    let (_, plain) = com.combine(&id, &releases).unwrap().open(ciphertext).unwrap();
+    assert!(com.combine(&id, &releases[..2]).is_err());
+    let held = Payload::from_bytes(&plain[32..]).unwrap();
+    let act: Value = serde_json::from_slice(&held.message).unwrap();
+    assert_eq!((&act["kind"], &act["act"]["act"], &act["act"]["sell"], &act["act"]["basket"], &act["act"]["lots"]), (&json!("market"), &json!("basket"), &json!(true), &json!([0, 2]), &json!(3)));
+    // The signatures inside are those of the same order in the open.
+    let open = { let mut b = json!({ "basket": made[1].0["sealedBasket"]["basket"] }); b["basket"]["slot"] = json!("14"); b };
+    let r = look(&open, &s.pins);
+    assert_eq!(act["act"]["signatures"], ask1("authorize", json!({ "request": open, "pins": s.pins, "shown": r["shown"], "random": hex(&[2; 32]) })).unwrap()["signatures"]);
+
+    // Another committee than the one that the wallet pinned, another ledger's round, a slot in which others could still answer, a fee inside, or the nonce of before the fee.
+    let but = |at: &str, x: Value| { let mut v = made[0].0.clone(); *v.pointer_mut(&format!("/sealedBasket/{at}")).unwrap() = x; look(&v, &s.pins)["refused"].as_str().unwrap_or_else(|| panic!("{at}")).to_string() };
+    assert!(but("sealers/threshold", json!(2)).contains("could read the order now") && but("sealers/seed", json!(hex(&[4; 32]))).contains("could read the order now"));
+    assert!(but("lane", json!(hex(&Lane { instance: [9; 32], ..lane }.bytes()))).contains("another ledger"));
+    assert!(but("basket/slot", json!("13")).contains("last slot") && but("basket/slot", json!("15")).contains("last slot"));
+    assert!(but("basket/fee", json!("1")).contains("not paid before") && but("nonce", json!("2")).contains("not paid before"));
+    let nobody = { let mut p = s.pins.clone(); p["sealers"] = Value::Null; p };
+    assert!(!look(&made[0].0, &nobody)["refused"].is_null());
+    // Keys that are not under the pinned roots: nothing is sealed to them.
+    let mut v = made[0].0.clone();
+    v["sealedBasket"]["columns"][0]["key"] = v["sealedBasket"]["columns"][1]["key"].clone();
+    let r = look(&v, &s.pins);
+    let got = ask1("authorize", json!({ "request": v, "pins": s.pins, "shown": r["shown"], "random": hex(&[1; 32]) }));
+    assert!(got.unwrap_err().contains("not those of the network's committee"));
+}
+
 /// The least prices at which one bundle of two goods meets a seller of each, checked as a page checks it.
 #[test]
 fn a_cleared_batch_is_checked_without_the_node() {
@@ -1011,9 +1125,29 @@ fn a_cleared_batch_is_checked_without_the_node() {
     let c = c.unwrap();
     assert_eq!(c["primal"], c["dual"]);
     assert_eq!(c["gains"][0], "45");
+    assert_eq!(c["back"], json!([["0", "0"], ["0"], ["0"]]));
     for (at, v) in [("/prices/0", json!("41")), ("/orders/0/fill", json!("2")), ("/orders/1/fill", json!("3")), ("/least/0/at", json!(2)), ("/orders/0/limit", json!("59"))] {
         let mut other = of.clone();
         *other.pointer_mut(at).unwrap() = v;
         assert!(ask1("verifyClearing", json!({ "of": other })).is_err(), "{at}");
+    }
+}
+
+/// Lean `bundle_run`: two pairs for sale and a buyer of one good. The other good of the pair that was sold has no price and goes back, and this browser finds that out by itself.
+#[test]
+fn a_part_of_a_bundle_that_nobody_took_goes_back() {
+    let of = json!({ "goods": 2, "prices": ["7", "0"], "least": [{ "kind": 2, "at": 1 }, { "kind": 0, "at": 1 }], "orders": [
+        { "sell": true, "first": 0, "last": 1, "limit": "7", "lots": "2", "fill": "1" },
+        { "sell": false, "first": 0, "last": 0, "limit": "9", "lots": "1", "fill": "1" }] });
+    let check = |of: &Value| ask1("verifyClearing", json!({ "of": of }));
+    // The seller would keep both pairs at any lower price of the two goods, and the second is free.
+    let shown = [json!([{ "kind": 0, "at": 1 }, { "kind": 2, "at": 0 }]), json!([{ "kind": 2, "at": 0 }, { "kind": 1, "at": 1 }])];
+    let c = shown.iter().find_map(|l| check(&{ let mut o = of.clone(); o["least"] = l.clone(); o }).ok()).expect("a certificate");
+    assert_eq!((&c["back"], &c["primal"], &c["dual"]), (&json!([["0", "1"], ["0"]]), &json!("16"), &json!("16")));
+    // A price for what is left over, or more bought than sold.
+    for (at, v) in [("/prices/1", json!("1")), ("/orders/1/lots", json!("3")), ("/orders/0/fill", json!("2"))] {
+        let mut other = of.clone();
+        *other.pointer_mut(at).unwrap() = v;
+        assert!(shown.iter().all(|l| check(&{ let mut o = other.clone(); o["least"] = l.clone(); o }).is_err()), "{at}");
     }
 }

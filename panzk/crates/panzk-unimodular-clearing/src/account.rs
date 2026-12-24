@@ -6,6 +6,10 @@
 //! the equilibrium with the least prices of the deposits listed, each of which holds what its order may cost. Then [`State::leave`]
 //! pays: a filled deposit what its order came to; one that was passed over, or still waits at the deadline, itself.
 //!
+//! **Bundles for sale.** A seller of goods in a row deposits all of them, and sells of each as many or none. In a ledger whose transactions move one asset
+//! beside its money they come one at a time ([`Stage::Paying`]). When somebody wants one good of a bundle and nobody the other, the other has no price, and
+//! its sellers have it back beside the bundle's ([`shared_back`], Lean `a_cleared_batch_resolves`).
+//!
 //! So who lists the orders decides which take part, and nothing else. What the account holds is what its deposits may take out, whoever that
 //! is (Lean `port_is_claims`).
 
@@ -81,10 +85,11 @@ impl Market {
         hash(&[b"pqtr/settle/market/v2", &ints(&sizes), &ints(&self.goods), &ints(&self.table), &ints(&shape), &ints(&f), &self.committee])
     }
 
-    /// The id of an asset inside a note.
-    pub fn note_asset(&self, a: Asset) -> Hash {
+    /// The id inside a note of an asset, or of `span` goods in a row from it on.
+    pub fn note_asset(&self, a: Asset, span: u8) -> Hash {
         let mut h = [0; 32];
         h[..8].copy_from_slice(&a.to_le_bytes());
+        h[8] = span.saturating_sub(1);
         h
     }
 
@@ -98,19 +103,15 @@ impl Market {
         usize::try_from(t.limit).ok().and_then(|l| self.table.get(l)).copied().ok_or(ClearingError::InvalidEncoding)
     }
 
-    /// The asset and the amount an order needs at its worst (Lean `Market.collateral`).
-    pub fn collateral(&self, t: &Terms) -> Result<(Asset, u64), ClearingError> {
+    /// What an order needs at its worst (Lean `Market.collateral`): the first asset, how many goods in a row from it on, and the amount of each.
+    pub fn collateral(&self, t: &Terms) -> Result<(Asset, u8, u64), ClearingError> {
         let (l, r) = t.shape().span(self.goods.len())?;
         let limit = self.limit(t)?;
         if t.lots == 0 || t.lots > self.shape.max_quantity() {
             return Err(ClearingError::InvalidEncoding);
         }
-        let (asset, each) = match (t.sell, l == r) {
-            (false, _) => (self.money, limit),
-            (true, true) => (self.goods[l], self.lot),
-            (true, false) => return Err(ClearingError::InvalidBasketRange),
-        };
-        Ok((asset, each.checked_mul(t.lots).ok_or(ClearingError::ArithmeticOutOfBounds)?))
+        let (asset, span, each) = if t.sell { (self.goods[l], (r - l + 1) as u8, self.lot) } else { (self.money, 1, limit) };
+        Ok((asset, span, each.checked_mul(t.lots).ok_or(ClearingError::ArithmeticOutOfBounds)?))
     }
 
     /// Whether `d` is the deposit of the order `t`: under its tag, of its owner, and with what the order may cost.
@@ -118,7 +119,7 @@ impl Market {
         if (t.tag(), t.market, t.batch, t.owner) != (d.tag, self.id(), d.batch, d.owner) {
             return Err(ClearingError::InvalidNoteOpening);
         }
-        if self.collateral(t)? != (d.asset, d.amount) {
+        if self.collateral(t)? != (d.asset, d.span, d.amount) {
             return Err(ClearingError::CollateralMismatch);
         }
         Ok(())
@@ -130,17 +131,17 @@ impl Market {
         UnimodularOrder::limit(t.shape(), if t.sell { OrderSide::Sell } else { OrderSide::Buy }, limit, t.lots)
     }
 
-    /// What an order takes out when `fill` lots of it are filled at `prices` (Lean `owed`): the lots it has then, and the money it did not
-    /// spend, or was paid.
-    pub fn owed(&self, t: &Terms, fill: u64, prices: &[i64]) -> Result<Vec<(Asset, u64)>, ClearingError> {
+    /// What an order takes out when `fill` lots of it are filled at `prices` and `back` lots of each good of its basket come back (Lean `owed`): the lots
+    /// it has then, and the money it did not spend, or was paid.
+    pub fn owed(&self, t: &Terms, fill: u64, prices: &[i64], back: &[u64]) -> Result<Vec<(Asset, u64)>, ClearingError> {
         let (l, r) = t.shape().span(self.goods.len())?;
         let price: i128 = prices[l..=r].iter().map(|p| *p as i128).sum();
         let (had, gained) = if t.sell { (0, fill as i128 - t.lots as i128) } else { (self.limit(t)? as i128 * t.lots as i128, fill as i128) };
         let amount = |n: i128| u64::try_from(n).ok().filter(|n| *n < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds);
         let money = amount(price.checked_mul(gained).and_then(|p| had.checked_sub(p)).ok_or(ClearingError::ArithmeticOutOfBounds)?)?;
-        let lots = amount(self.lot as i128 * fill as i128)?;
-        let all = std::iter::once((self.money, money)).chain(self.goods[l..=r].iter().map(|g| (*g, lots)));
-        Ok(all.filter(|x| x.1 != 0).collect())
+        let lots = |b: &u64| amount(self.lot as i128 * (fill as i128 + *b as i128));
+        let goods = self.goods[l..=r].iter().zip(back).map(|(g, b)| Ok((*g, lots(b)?))).collect::<Result<Vec<_>, _>>()?;
+        Ok(std::iter::once((self.money, money)).chain(goods).filter(|x| x.1 != 0).collect())
     }
 }
 
@@ -149,6 +150,9 @@ impl Market {
 pub struct Deposit {
     pub batch: u64,
     pub asset: Asset,
+    /// How many goods it has, in a row from `asset` on: 1 but of a bundle for sale.
+    pub span: u8,
+    /// Of each.
     pub amount: u64,
     /// Whose signature takes out what it comes to.
     pub owner: Hash,
@@ -160,14 +164,26 @@ pub struct Deposit {
 impl Deposit {
     /// The note's commitment, which is the deposit's name in the account.
     pub fn commitment(&self, market: &Market) -> Hash {
-        let asset_id = market.note_asset(self.asset);
+        let asset_id = market.note_asset(self.asset, self.span);
         DrgPool5Note { asset_id, amount: self.amount, owner_root: self.owner, app_tag: self.tag, salt: self.salt }.commitment()
+    }
+
+    /// Its assets and amounts (Lean `Deposit.held`). `None`: it is of none of the market's.
+    pub fn held(&self, market: &Market) -> Option<Vec<(Asset, u64)>> {
+        if self.asset == market.money {
+            return (self.span == 1).then(|| vec![(self.asset, self.amount)]);
+        }
+        let at = market.goods.iter().position(|g| *g == self.asset)?;
+        let goods = market.goods.get(at..at + usize::from(self.span)).filter(|g| !g.is_empty())?;
+        Some(goods.iter().map(|g| (*g, self.amount)).collect())
     }
 }
 
 /// Where a deposit is (Lean `Entry`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stage {
+    /// This has come of it (Lean `PartStep.more`). It has no part in a batch, and its owner takes it out at any time.
+    Paying(Vec<(Asset, u64)>),
     Waiting,
     /// Its batch was resolved without it.
     Passed,
@@ -206,6 +222,11 @@ pub struct Resolution {
 }
 
 impl Resolution {
+    /// Its orders as [`shared_back`] has them.
+    pub fn sales(&self) -> Vec<(bool, (u8, u8), u64, u64)> {
+        self.listed.iter().map(|l| (l.terms.sell, l.terms.basket, l.terms.lots, l.fill)).collect()
+    }
+
     /// What the committee signs.
     pub fn digest(&self, market: &Hash) -> Hash {
         let mut listed = Vec::with_capacity(self.listed.len() * (64 + 8));
@@ -217,6 +238,20 @@ impl Resolution {
         let numbers: Vec<u8> = numbers.chain(self.left.iter().copied()).flat_map(u64::to_le_bytes).collect();
         hash(&[b"pqtr/settle/result/v2", market, &numbers, &listed])
     }
+}
+
+/// The lots of each good of its basket that each listed order has back, of `left` that nobody took: a venue keeps the `sets` it minted, and sellers of the good have
+/// the rest in the order they are listed, none more than it sold (Lean `FillsAll.give`). An order is whether it sells, its first and last good, its lots and its
+/// fill. `None`: more is left than was sold.
+pub fn shared_back(listed: &[(bool, (u8, u8), u64, u64)], left: &[u64], sets: i64) -> Option<Vec<Vec<u64>>> {
+    let mut left: Vec<u64> = left.iter().map(|n| n.saturating_sub(sets.max(0) as u64)).collect();
+    let one = |(sell, (first, last), lots, fill): &(bool, (u8, u8), u64, u64)| {
+        let sold = if *sell { lots.checked_sub(*fill)? } else { 0 };
+        let goods = left.get_mut(usize::from(*first)..=usize::from(*last))?;
+        Some(goods.iter_mut().map(|n| { let b = sold.min(*n); *n -= b; b }).collect())
+    };
+    let back = listed.iter().map(one).collect::<Option<_>>()?;
+    left.iter().all(|n| *n == 0).then_some(back)
 }
 
 /// The deposits in the account, by commitment (Lean `State.entries`). What the account holds of each asset is its port in the ledger.
@@ -245,11 +280,12 @@ impl State {
         for (name, Entry { deposit: d, stage }) in &self.entries {
             out.extend([name, &d.owner, &d.tag].iter().flat_map(|h| h.iter()));
             out.extend(d.salt);
-            [d.batch, d.asset, d.amount].iter().for_each(|w| out.extend(w.to_le_bytes()));
+            [d.batch, d.asset, d.span.into(), d.amount].iter().for_each(|w| out.extend(w.to_le_bytes()));
             let (kind, owed) = match stage {
                 Stage::Waiting => (0u64, &[][..]),
                 Stage::Passed => (1, &[][..]),
                 Stage::Filled(owed) => (2, &owed[..]),
+                Stage::Paying(came) => (3, &came[..]),
             };
             [kind, owed.len() as u64].iter().chain(owed.iter().flat_map(|(a, n)| [a, n])).for_each(|w| out.extend(w.to_le_bytes()));
         }
@@ -267,13 +303,14 @@ impl State {
         let (n, mut entries) = (word(&mut b)?, BTreeMap::new());
         for _ in 0..n {
             let (name, owner, tag, salt) = (take::<32>(&mut b)?, take(&mut b)?, take(&mut b)?, take(&mut b)?);
-            let deposit = Deposit { batch: word(&mut b)?, asset: word(&mut b)?, amount: word(&mut b)?, owner, tag, salt };
+            let deposit = Deposit { batch: word(&mut b)?, asset: word(&mut b)?, span: word(&mut b)?.try_into().ok()?, amount: word(&mut b)?, owner, tag, salt };
             let (kind, owed) = (word(&mut b)?, word(&mut b)?);
             let owed = (0..owed).map(|_| Some((word(&mut b)?, word(&mut b)?))).collect::<Option<Vec<_>>>()?;
             let stage = match (kind, owed.is_empty()) {
                 (0, true) => Stage::Waiting,
                 (1, true) => Stage::Passed,
                 (2, _) => Stage::Filled(owed),
+                (3, false) => Stage::Paying(owed),
                 _ => return None,
             };
             if deposit.commitment(market) != name || entries.last_key_value().is_some_and(|(last, _)| *last >= name) {
@@ -284,20 +321,30 @@ impl State {
         b.is_empty().then_some(State { entries })
     }
 
-    /// Lean `Step.payIn`: the deposit's name. The caller sees to it that the account is paid.
-    pub fn pay_in(&mut self, market: &Market, now: u64, d: Deposit) -> Result<Hash, ClearingError> {
+    /// Lean `Step.payIn`: the deposit's name. With `only`, the part of it that is of that asset (`PartStep.begin`, `more`, `enter`): it waits when all are
+    /// there. The caller sees to it that the account is paid.
+    pub fn pay_in(&mut self, market: &Market, now: u64, d: Deposit, only: Option<Asset>) -> Result<Hash, ClearingError> {
         market.validate()?;
         if market.window(d.batch).is_none_or(|(closes, _)| now >= closes) {
             return Err(ClearingError::OutsideWindow);
         }
-        if d.amount == 0 || d.amount >= LIMIT || (d.asset != market.money && !market.goods.contains(&d.asset)) {
+        let held = d.held(market).filter(|_| d.amount != 0 && d.amount < LIMIT).ok_or(ClearingError::CollateralMismatch)?;
+        let name = d.commitment(market);
+        let mut came = match self.entries.get(&name).map(|e| &e.stage) {
+            None => vec![],
+            Some(Stage::Paying(came)) => came.clone(),
+            Some(_) => return Err(ClearingError::DuplicateDeposit),
+        };
+        let part: Vec<_> = held.iter().filter(|h| only.is_none_or(|a| h.0 == a)).copied().collect();
+        if part.is_empty() {
             return Err(ClearingError::CollateralMismatch);
         }
-        let name = d.commitment(market);
-        if self.entries.contains_key(&name) {
+        if part.iter().any(|p| came.contains(p)) {
             return Err(ClearingError::DuplicateDeposit);
         }
-        self.entries.insert(name, Entry { deposit: d, stage: Stage::Waiting });
+        came.extend(part);
+        let stage = if came.len() == held.len() { Stage::Waiting } else { Stage::Paying(came) };
+        self.entries.insert(name, Entry { deposit: d, stage });
         Ok(name)
     }
 
@@ -326,10 +373,6 @@ impl State {
         if [r.prices.len(), r.left.len()] != [k; 2] {
             return Err(ClearingError::InvalidDimensions);
         }
-        // A seller that nobody buys from keeps its lots: only what the venue minted may be left over.
-        if let Some(good) = r.left.iter().position(|n| *n > r.sets.max(0) as u64) {
-            return Err(ClearingError::ComplementarySlacknessViolation { good });
-        }
         let orders = self.book(market, r.batch, &r.listed)?;
         let dual = |o: &UnimodularOrder| Ok(DualOrderWitness { indirect_utility: o.evaluate_at_prices(&r.prices)?.0 });
         let cert = WalrasianCertificate {
@@ -341,7 +384,8 @@ impl State {
         };
         verify_walrasian_certificate(k, &orders, &vec![0; k], market.facility, &cert, false)?;
         verify_least_prefix_witness(k, &orders, market.facility, &cert, &r.least)?;
-        let owed = r.listed.iter().map(|l| market.owed(&l.terms, l.fill, &r.prices)).collect::<Result<Vec<_>, _>>()?;
+        let back = shared_back(&r.sales(), &r.left, r.sets).ok_or(ClearingError::InvalidDimensions)?;
+        let owed = r.listed.iter().zip(&back).map(|(l, b)| market.owed(&l.terms, l.fill, &r.prices, b)).collect::<Result<Vec<_>, _>>()?;
         let cross = cross(market, r)?;
         for e in self.entries.values_mut().filter(|e| e.stage == Stage::Waiting && e.deposit.batch == r.batch) {
             e.stage = Stage::Passed;
@@ -363,10 +407,9 @@ impl State {
             let Entry { deposit: d, stage } = left.entries.remove(name).ok_or(ClearingError::NoSuchDeposit)?;
             let dead = market.window(d.batch).is_some_and(|(_, dead)| now >= dead);
             let takes = match stage {
-                Stage::Filled(owed) => owed,
-                Stage::Passed => vec![(d.asset, d.amount)],
-                Stage::Waiting if dead => vec![(d.asset, d.amount)],
-                Stage::Waiting => return Err(ClearingError::NoExit),
+                Stage::Filled(owed) | Stage::Paying(owed) => owed,
+                Stage::Waiting if !dead => return Err(ClearingError::NoExit),
+                Stage::Passed | Stage::Waiting => d.held(market).ok_or(ClearingError::CollateralMismatch)?,
             };
             if *owner.get_or_insert(d.owner) != d.owner {
                 return Err(ClearingError::NoExit);
@@ -388,15 +431,15 @@ impl State {
         let amount = all.iter().find(|x| x.0 == asset).ok_or(ClearingError::NoSuchDeposit)?.1;
         for name in names {
             let e = left.entries.get_mut(name).ok_or(ClearingError::NoSuchDeposit)?;
-            let over = match &mut e.stage {
-                Stage::Filled(owed) => {
-                    owed.retain(|x| x.0 != asset);
-                    owed.is_empty()
-                }
-                Stage::Passed | Stage::Waiting => e.deposit.asset == asset,
+            let mut rest = match &e.stage {
+                Stage::Filled(owed) | Stage::Paying(owed) => owed.clone(),
+                Stage::Passed | Stage::Waiting => e.deposit.held(market).ok_or(ClearingError::CollateralMismatch)?,
             };
-            if over {
+            rest.retain(|x| x.0 != asset);
+            if rest.is_empty() {
                 left.entries.remove(name);
+            } else {
+                e.stage = if matches!(e.stage, Stage::Paying(_)) { Stage::Paying(rest) } else { Stage::Filled(rest) };
             }
         }
         *self = left;
@@ -404,11 +447,10 @@ impl State {
     }
 
     /// What the deposits may take out (Lean `claims`): what the account must hold.
-    pub fn claims(&self) -> BTreeMap<Asset, u128> {
+    pub fn claims(&self, market: &Market) -> BTreeMap<Asset, u128> {
         let mut all = BTreeMap::new();
         for Entry { deposit: d, stage } in self.entries.values() {
-            let own = [(d.asset, d.amount)];
-            let claim = if let Stage::Filled(owed) = stage { &owed[..] } else { &own };
+            let claim = if let Stage::Filled(owed) | Stage::Paying(owed) = stage { owed.clone() } else { d.held(market).unwrap_or_default() };
             claim.iter().for_each(|(a, n)| *all.entry(*a).or_default() += *n as u128);
         }
         all
@@ -428,7 +470,7 @@ impl State {
     }
 }
 
-/// What comes into the account when a batch is resolved (Lean `cross`): the venue's sets, less what nobody took, for their price.
+/// What comes into the account when a batch is resolved (Lean `cross`): the venue's sets, less those that nobody took, for their price.
 fn cross(market: &Market, r: &Resolution) -> Result<Vec<(Asset, i64)>, ClearingError> {
     let amount = |n: Option<i128>| {
         n.and_then(|n| i64::try_from(n).ok()).filter(|n| n.unsigned_abs() < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds)
@@ -436,7 +478,8 @@ fn cross(market: &Market, r: &Resolution) -> Result<Vec<(Asset, i64)>, ClearingE
     let price: i128 = r.prices.iter().map(|p| *p as i128).sum();
     let mut out = vec![(market.money, amount((r.sets as i128).checked_mul(-price))?)];
     for (g, left) in market.goods.iter().zip(&r.left) {
-        out.push((*g, amount((r.sets as i128 - *left as i128).checked_mul(market.lot as i128))?));
+        let unsold = i128::from(*left).min(i128::from(r.sets).max(0));
+        out.push((*g, amount((r.sets as i128 - unsold).checked_mul(market.lot as i128))?));
     }
     out.retain(|x| x.1 != 0);
     Ok(out)

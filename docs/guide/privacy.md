@@ -57,6 +57,13 @@ The order is encrypted to a round of the whole committee. The members release th
 * The sender's identity and fees are in the clear, since somebody has to pay for an order that does not open.
 * A network that settles by proof takes no sealed orders.
 
+An order in the bundle hall can be sealed too. The hall's batch gathers orders over several slots, so the wallet sends a sealed one in the last of them: when it opens, no other order can come into its batch. One that opens earlier is not run.
+
+* All sealed orders of a hall have one length and ask for the same work, so neither says whether it buys or sells, or how much.
+* Everybody sees that your account sent one. After the batch everybody sees what it was.
+* The wallet pins a digest of whom orders are sealed to (`sealers` in `/network`). It seals nothing for a node that names others.
+* A sealed order is paid from the open account. A private note pays for an unsealed one.
+
 ## Handles
 
 A handle is registered under `name_key`, a digest of the name, by one proof that the hidden name is well formed (`ObliviousNaming.obliviousNameCircuit_sound`). No later step shows the name.

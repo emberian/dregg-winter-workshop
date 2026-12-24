@@ -43,6 +43,18 @@ pub mod held;
 #[allow(dead_code)]
 pub mod credentials;
 
+/// Orders that are sealed to whoever makes a round's batch, their prices, and the encryption: a sender's side.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/blind_seq/order.rs"]
+#[allow(dead_code)]
+pub mod sealed_order;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/economics/price.rs"]
+#[allow(dead_code)]
+pub mod price;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/slot_encrypt.rs"]
+#[allow(dead_code, unused_imports)]
+pub mod slot_encrypt;
+use evidence::Address;
+
 /// One-time keys, and what that file takes from beside it.
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/keys.rs"]
 mod one_time;

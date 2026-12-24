@@ -101,7 +101,7 @@ function network(root: HTMLElement, d: { diff: { field: string; from: string | n
   const committee = el("p", "quiet", `Committee: ${d.anchor.quorum} of ${d.anchor.committeeSize} sign, in epoch ${d.anchor.epoch}`);
   // The first one changes nothing: what it is comes before the bytes that the wallet will hold it to.
   if (d.diff.every(x => x.from === null)) {
-    const plain = ["name", "sequencer", "rpc", "vault", "programs"], called: Record<string, string> = { name: "Network", sequencer: "Its node", rpc: "Solana, by", vault: "Vault on Solana", programs: "Programs it runs" };
+    const plain = ["name", "sequencer", "rpc", "vault", "programs", "sealers"], called: Record<string, string> = { name: "Network", sequencer: "Its node", rpc: "Solana, by", vault: "Vault on Solana", programs: "Programs it runs", sealers: "Who opens sealed orders" };
     const row = (x: { field: string; to: string }) => [el("dt", "info", called[x.field] ?? x.field), el("dd", "info", x.to)];
     return root.replaceChildren(el("h1", "", "Pin this network"),
       el("p", "", "The wallet will work this network, and no other until you say so. It checks what the network's node tells it against what is pinned here."),

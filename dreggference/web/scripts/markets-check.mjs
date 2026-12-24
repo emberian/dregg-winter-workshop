@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The markets of a network that runs, in the built app in Chromium: test money, an order to the pool, one to an order book, an offer of one's own, and a
-// bundle in the hall that is cleared, checked in the browser and taken out. What the page says is held against what the node says to this script.
+// bundle in the hall that is cleared, checked in the browser and taken out, and two goods sold together. Where the network has whom to seal orders to, the hall's are sealed,
+// and nobody reads them at the node before their batch closes. What the page says is held against what the node says to this script.
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--site URL | --dist DIR] [--shots DIR]
 // The network is one of `solana-squared localnet up`, whose light client is at URL. With --site it is the app that is served there, and else the one built in DIR.
 import assert from "node:assert/strict";
@@ -51,18 +52,19 @@ try {
   step("an account with test money, from one press");
 
   // The hall: a bundle of all three goods, at the price that the page said.
-  const form = panel("Place an order");
+  const form = panel("Place an order"), sealed = (await ask("/network")).sealers !== null, placed = sealed ? /It was opened when batch \d+ of the hall closed/ : /It is in batch \d+ of the hall/;
+  if (sealed) await form.getByText(/Your order is encrypted on this device/).waitFor();
   await form.getByLabel("How many bundles").fill("2");
   await form.getByText(/would be filled at 0\.07 SOL each/).waitFor();
   await form.getByText("0.15 SOL").waitFor();
   await shot("hall-order");
-  await said(form, "Place the order", /It is in batch \d+ of the hall/);
+  await said(form, "Place the order", placed);
   // A second order, for less than anybody sells at: it comes to its money alone, and the first to goods and money. They are taken out together.
   await form.getByRole("button", { name: "GPU hour", exact: true }).click();
   await form.getByLabel("How many").fill("1");
   await form.getByLabel(/Pay at most/).fill("0.03");
   await form.getByText(/would get nothing/).waitFor();
-  await said(form, "Place the order", /It is in batch \d+ of the hall/);
+  await said(form, "Place the order", placed);
   step("two orders are in the hall");
   const done = panel("Yours to take out"), cleared = panel("Cleared batches");
   await until("both orders are done", async () => await done.locator("li").count() === 2, 300_000);
@@ -76,9 +78,24 @@ try {
   step("it was cleared at one price a good, and this browser checked it");
   await panel("Yours to take out").getByRole("button", { name: "Take it out" }).click();
   for (const good of hall.market.goods) await panel("Your account").getByText(good.name).waitFor();
-  // Two at 0.07 SOL, and a fee for each order.
-  await panel("Your account").getByText("2.85999 SOL", { exact: true }).waitFor();
+  // Two at 0.07 SOL, and a fee for each order. A sealed one pays for its bytes.
+  await panel("Your account").getByText(sealed ? /^2\.85\d+ SOL$/ : "2.85999 SOL", { exact: true }).waitFor();
   step("the goods and the change are in the account");
+
+  // Two goods go back together, for the house's bids of 0.036 and 0.017.
+  await form.getByRole("button", { name: "Sell", exact: true }).click();
+  await form.getByRole("button", { name: "GPU hour + Memory hour", exact: true }).click();
+  await form.getByLabel("How many bundles").fill("2");
+  await form.getByLabel(/Take at least/).fill("0.05");
+  await form.getByText(/all would sell at 0\.053 SOL each/).waitFor();
+  await shot("hall-sell-bundle");
+  await said(form, "Place the order", placed);
+  await until("the bundle is sold", async () => await done.locator("li").count() === 1, 300_000);
+  const pair = (await ask("/markets")).hall.resolved.flatMap(r => r.orders.map(o => ({ ...o, prices: r.prices.map(Number) }))).find(o => !o.house && o.sell);
+  assert.deepEqual([pair.basket, pair.fill, pair.prices[0] + pair.prices[1], pair.back], [[0, 1], "0", 53_000_000, ["0", "0"]]);
+  await done.getByRole("button", { name: "Take it out" }).click();
+  await panel("Your account").getByText(sealed ? /^2\.9[56]\d+ SOL$/ : "2.96599 SOL", { exact: true }).waitFor();
+  step("two goods were sold together, at the sum of their prices");
 
   await page.getByRole("button", { name: "Concentrated pool", exact: true }).click();
   await panel("Trade with the pool").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();

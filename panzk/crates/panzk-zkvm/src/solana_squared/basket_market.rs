@@ -5,7 +5,8 @@
 //! at which a venue may mint or merge complete sets, and a roster. Its commitment is of the deposits in it ([`State`]), and its port
 //! holds just what they may take out. A leg is one [`Move`]:
 //!
-//! * [`Move::PayIn`]: deposits for a batch that has not closed, paid for by the transaction. What each is for stays behind its tag;
+//! * [`Move::PayIn`]: deposits for a batch that has not closed, paid for by the transaction. What each is for stays behind its tag. Goods that are sold
+//!   together come one after another in a step ledger, whose transactions move one asset beside lamports;
 //! * [`Move::Resolve`]: a quorum of the roster names the orders that take part, and they are opened with the prices and their fills. The
 //!   receiver checks that these are the equilibrium with the least prices, and that every deposit listed holds what its order may
 //!   cost. The transaction pays for the sets a venue mints, or takes those it merges;
@@ -106,8 +107,8 @@ pub enum Paid {
 }
 
 /// The salt of a step ledger's transaction that pays `deposits` into the account `key`.
-pub fn pay_in_salt(key: &Key, deposits: &[Deposit], nonce: u64) -> Root {
-    short(&ticket::pay_in(key, deposits, nonce))
+pub fn pay_in_salt(key: &Key, deposits: &[Deposit], only: Option<Asset>, nonce: u64) -> Root {
+    short(&ticket::pay_in(key, deposits, only, nonce))
 }
 
 /// What the owner of `deposits` signs to pay them into the account `key` of `ledger` by the transaction `tx`.
@@ -127,8 +128,9 @@ pub fn leave_digest(ledger: &Digest, key: &Key, tx: &Digest, names: &[Hash], onl
 
 #[derive(Clone, Debug)]
 pub enum Move {
-    /// `opened`: the orders of the deposits, in their order, in an open market. It is empty in another.
-    PayIn { deposits: Vec<Deposit>, opened: Vec<Terms>, paid: Paid },
+    /// `opened`: the orders of the deposits, in their order, in an open market. It is empty in another. `only`: the part that is of one asset, as in
+    /// [`Move::Leave`].
+    PayIn { deposits: Vec<Deposit>, opened: Vec<Terms>, only: Option<Asset>, paid: Paid },
     /// `certificate`: the roster's. An open market has none.
     Resolve { resolution: Resolution, certificate: Option<Certificate> },
     /// `only`: the part that is of one asset. A step ledger's transaction moves one beside lamports.
@@ -159,13 +161,14 @@ pub fn moved(key: &MarketKey, before: &State, action: &Move, slot: u64) -> Resul
     let (mut s, m) = (before.clone(), &key.market);
     let refused = |e: ClearingError| format!("a market's deposits: {e:?}");
     let d = match action {
-        Move::PayIn { deposits, opened, .. } => {
+        Move::PayIn { deposits, opened, only, .. } => {
             if opened.len() != if key.roster.is_none() { deposits.len() } else { 0 } {
                 return Err("orders are opened when they are paid for in an open market, and in no other".into());
             }
             deposits.iter().zip(opened).try_for_each(|(d, t)| m.backs(d, t).and_then(|()| m.order(t).map(drop))).map_err(refused)?;
-            deposits.iter().try_for_each(|d| s.pay_in(m, slot, *d).map(drop)).map_err(refused)?;
-            deltas(deposits.iter().map(|d| (d.asset, d.amount.into())))?
+            deposits.iter().try_for_each(|d| s.pay_in(m, slot, *d, *only).map(drop)).map_err(refused)?;
+            let came = deposits.iter().flat_map(|d| d.held(m).unwrap_or_default());
+            deltas(came.filter(|h| only.is_none_or(|a| h.0 == a)).map(|(a, n)| (a, n.into())))?
         }
         Move::Resolve { resolution: r, .. } if key.roster.is_none() && s.waiting(r.batch).count() != r.listed.len() => {
             return Err("an open market's batch without all that wait for it".into());
@@ -189,10 +192,12 @@ impl MarketLeg {
         }
         // Signatures first: a certificate of thousands of orders is checked for the roster alone.
         let ok = match &self.action {
-            Move::PayIn { deposits, paid: Paid::Named { opening, nonce }, .. } => opening.opens(&st.tx, &pay_in_salt(&st.key, deposits, *nonce)),
-            Move::PayIn { deposits, paid: Paid::Signed { message, signature }, .. } => {
+            Move::PayIn { deposits, only, paid: Paid::Named { opening, nonce }, .. } => opening.opens(&st.tx, &pay_in_salt(&st.key, deposits, *only, *nonce)),
+            // Such a transaction moves any assets.
+            Move::PayIn { deposits, only, paid: Paid::Signed { message, signature }, .. } => {
                 let payer = *message_accounts(message)?.first().ok_or("a message without a signer")?;
-                tx_digest(message) == st.tx
+                only.is_none()
+                    && tx_digest(message) == st.tx
                     && deposits.iter().all(|d| d.owner == payer)
                     && signed_by(&payer, &pay_in_digest(ledger, &st.key, &st.tx, deposits), signature)
             }

@@ -181,8 +181,8 @@ pub fn verify_bind(p: &BindPublic, w: &BindWitness, market: &Market, faulty: usi
     if masked.invert_with_mask(&market.shape, &mask)? != (t.limit, t.lots, t.sell) || field.add(p.shift, w.pad[0]) != t.pad {
         return Err(ClearingError::BindOrderMismatch);
     }
-    let (asset, amount) = market.collateral(t)?;
-    if (market.note_asset(asset), amount) != (w.asset, w.amount) {
+    let (asset, span, amount) = market.collateral(t)?;
+    if (market.note_asset(asset, span), amount) != (w.asset, w.amount) {
         return Err(ClearingError::CollateralMismatch);
     }
     if t.holder != p.holder {

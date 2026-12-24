@@ -43,7 +43,7 @@ use panzk_zkvm::solana_squared::certified::Weights;
 use panzk_zkvm::agile_verifier::{Impl, Translation};
 use panzk_zkvm::solana_squared::agile::{self, AgileLeg, Held as Cell, Statements};
 use panzk_zkvm::solana_squared::bounty::{self, BountyLeg, Contract, Obligation, Ratchets, obligations};
-use panzk_zkvm::solana_squared::economics::{Prices, Usage, quote, trace_bits};
+use panzk_zkvm::solana_squared::economics::{Prices, sealed_fee, trace_bits};
 use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Exit, Proof, StepChain, StepProof, VkDesc, World, ledger_accounts, message_accounts};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::operator::signed_by;
@@ -1080,7 +1080,7 @@ impl PublicPart {
 
 /// Lamports a sealed order pays: its bytes and the trace bits it asks for, a margin and the tip.
 pub fn blind_fee(prices: &Prices, ciphertext: usize, bits: u64, tip: u64) -> Option<u64> {
-    quote(prices, &Usage { bytes: ciphertext as u64 + 256, bits }, tip)?.total().filter(|n| *n < LIMIT)
+    sealed_fee(prices, ciphertext, bits, tip).filter(|n| *n < LIMIT)
 }
 
 /// An order of a locked batch, opened.
@@ -1098,11 +1098,6 @@ pub fn transfer_bits(legs: usize, exits: usize) -> u64 {
     trace_bits((legs + exits + 2) as u64, 0)
 }
 
-/// The salt of the transaction that pays for a sealed order. It names the ciphertext.
-fn fee_salt(ciphertext: &[u8]) -> Root {
-    [SealedOrder::fee_nonce(ciphertext), u64::from_le_bytes(*b"ssq-fee\0"), 0, 0]
-}
-
 /// The state an account is made with that a key alone signs for.
 pub const PLAIN: Root = [1, 0, 0, 0];
 
@@ -1116,7 +1111,7 @@ pub fn account_of(ledger: &Ledger, signer: &[u8; 32]) -> Root {
 /// in slot `slot`: what the account's owner signs of the leg that pays `lamports`. So one signature pays for the order and is the leg's.
 pub fn blind_fee_message(inst: &Root, key: Root, payer: &[u8; 32], commitment: &Root, nonce: u64, slot: u64, ciphertext: &[u8], lamports: u64) -> Vec<u8> {
     let claim = Claim::Leg {
-        tx: tx_of(&fee_salt(ciphertext), &[], std::iter::once(key)),
+        tx: tx_of(&SealedOrder::fee_salt(ciphertext), &[], std::iter::once(key)),
         key,
         commitment: *commitment,
         moves: Moves::lamports(-(lamports as i64)),
@@ -1128,7 +1123,7 @@ pub fn blind_fee_message(inst: &Root, key: Root, payer: &[u8; 32], commitment: &
     wide(&claim.digest(inst).expect("a leg has a digest")).to_vec()
 }
 
-/// What a client seals: one [`MempoolAction::TransferOrExit`], as JSON in a [`Payload`] without signatures of its own.
+/// What a client seals: one [`MempoolAction::TransferOrExit`] or order of the hall, as JSON in a [`Payload`] without signatures of its own.
 pub fn blind_payload(action: &MempoolAction) -> Vec<u8> {
     Payload { message: serde_json::to_vec(action).expect("an action is JSON"), signatures: Vec::new() }.to_bytes()
 }
@@ -2405,8 +2400,8 @@ impl Draft {
     }
 
     /// What the house does next in this batch, if anything.
-    pub fn house_next(&self, env: &Env) -> Option<MempoolAction> {
-        markets::house_next(env, &self.w).map(|act| MempoolAction::Market { act })
+    pub fn house_next(&self, env: &Env, sealed: bool) -> Option<MempoolAction> {
+        markets::house_next(env, &self.w, sealed).map(|act| MempoolAction::Market { act })
     }
 
     /// The trades with each of the other venues, a transaction each. One venue's failure is its own.
@@ -2443,17 +2438,21 @@ impl Draft {
             }
             let legs = vec![leg(key, com, -signed(lamports)?, (NATIVE, 0), Auth::Claimed)];
             let proof = Proof::Signed { desc: VkDesc::Signer(o.payer), signature };
-            w.run(&Transaction { salt: fee_salt(&o.ciphertext), legs, fee: lamports, ..Transaction::default() }, vec![proof])
+            w.run(&Transaction { salt: SealedOrder::fee_salt(&o.ciphertext), legs, fee: lamports, ..Transaction::default() }, vec![proof])
         };
         self.w = tried(env, &self.w, pay)?.0;
         Ok(lamports)
     }
 
-    /// What an opened order holds. One that is no transfer, asks for more bits than it paid for, or is refused by the ledger does nothing.
+    /// What an opened order holds. One that is neither a transfer nor an order of the hall, asks for more bits than it paid for, or is refused by the ledger does nothing.
     fn run_blind(&mut self, env: &mut Env, bits: u64, p: &Payload) -> Result<(), String> {
         let a: MempoolAction = serde_json::from_slice(&p.message).map_err(why)?;
-        let MempoolAction::TransferOrExit { to, exit_recipient_hex, .. } = &a else { return Err("not a transfer".into()) };
-        if transfer_bits(1 + to.iter().len(), exit_recipient_hex.iter().len()) > bits {
+        let takes = match &a {
+            MempoolAction::TransferOrExit { to, exit_recipient_hex, .. } => transfer_bits(1 + to.iter().len(), exit_recipient_hex.iter().len()),
+            MempoolAction::Market { act } => markets::sealed_bits(env, act, self.w.slot())?,
+            _ => return Err("not a transfer or an order of the hall".into()),
+        };
+        if takes > bits {
             return Err("more trace bits than it paid for".into());
         }
         self.w = tried(env, &self.w, |env, w| w.act(env, &a, Beside::default()))?.0;

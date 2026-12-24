@@ -38,22 +38,17 @@ use super::super::Digest;
 use super::super::blind_seq::{Lane, SealedOrder, SlotRules};
 use super::super::economics::Prices;
 use super::super::evidence::Address;
+use super::seal::{self, bound};
 use super::wire::pack;
 use super::{
     Admitted, BatchTracker, BlockSpec, BlockStatement, Committee, DirFreeError, DirectoryFreeWitness, Epoch, EpochTree, Error, FullRelease, Hash, KeyPart, Mode, ProofPolicy,
     Registration, Release, Settled, Setup, SilentColumn, SlotSpec, SuccinctError, SuccinctShape, TicketVerdict, VoidProof, build_directory_free_witness, cipher, ct_digest,
-    dirfree, read, settle, succinct, xof,
+    settle, succinct,
 };
 
 /// The identity that the orders of `lane` are sealed to, over the batch before with root `anchor`.
 pub fn batch_id(lane: &Lane, anchor: &Digest) -> Hash {
-    read(&mut xof(&[b"solana-squared.slot-encrypt.batch/v1", &lane.bytes(), anchor]))
-}
-
-/// What an order's plaintext begins with: its identity, ticket and payer. A ciphertext under another ticket or payer
-/// opens to no order.
-fn bound(id: &Hash, ticket: u32, payer: &Address) -> Hash {
-    read(&mut xof(&[b"solana-squared.slot-encrypt.order/v1", id, &ticket.to_le_bytes(), payer]))
+    seal::batch_id(&lane.bytes(), anchor)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,7 +271,7 @@ impl SlotBlindCommittee {
     }
 
     /// Every member's public key for the batch of `lane` over `anchor`, each with its path to the member's root: what a sender needs that
-    /// has the roots alone ([`seal_by_columns`]).
+    /// has the roots alone ([`seal::seal`]).
     pub fn columns(&self, lane: &Lane, anchor: &Digest, pair: u32) -> Result<Vec<SilentColumn>, Error> {
         let id = batch_id(lane, anchor);
         self.trees().iter().map(|t| t.open_silent_column(&self.setup, pair as usize, &id)).collect()
@@ -301,21 +296,6 @@ fn with_error(c: &Committee, keys: &[super::Vector], id: &Hash, r: &Release) -> 
     };
     let z_err = keys[r.member].iter().flatten().zip(az.iter().flatten()).map(centred);
     Some(FullRelease { member: r.member, z_bytes: r.bytes.clone(), z_err_bytes: pack(z_err.map(|v| v + 4), 4) })
-}
-
-/// [`SlotBlindCommittee::seal`] for a sender that has the members' `roots` and no pair of theirs: the ciphertext of `payer`'s order, to the
-/// `columns` that anybody gave it.
-#[allow(clippy::too_many_arguments)]
-pub fn seal_by_columns(
-    setup: &Setup, roots: &[Hash], epoch_slots: usize, (threshold, mode): (usize, Mode), lane: &Lane, anchor: &Digest, pair: u32, columns: &[SilentColumn],
-    ticket: u32, payer: &Address, plaintext: &[u8],
-) -> Result<Vec<u8>, SlotBlindError> {
-    let spec = spec(lane, anchor, threshold, mode);
-    let keys = dirfree::public_keys(setup, roots, epoch_slots, &spec.id, pair as usize, columns).map_err(SlotBlindError::Batch)?;
-    let mut tape = vec![0; cipher::tape_len_for(threshold, mode)];
-    super::entropy(&mut tape)?;
-    let framed = [&bound(&spec.id, ticket, payer)[..], plaintext].concat();
-    Ok(cipher::BlockCtx::new(setup, spec.slot, threshold, mode, spec.id, &keys).seal(&framed, &tape)?)
 }
 
 /// What a verifier holds of a committee's epoch: the members' roots, and how many of their pairs are used.

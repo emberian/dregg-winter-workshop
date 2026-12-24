@@ -659,4 +659,5 @@ impl<'s> Ctx<'s> {
 }
 
 #[cfg(test)]
+#[path = "proof/tests.rs"]
 pub(crate) mod tests;

@@ -24,16 +24,17 @@ use dsig_solana_wire::finality::seats;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Lane, Payload, SealedOrder, slot_ticket};
-use panzk_zkvm::solana_squared::economics::Prices;
+use panzk_zkvm::solana_squared::economics::{Prices, sealed_fees};
 use panzk_zkvm::solana_squared::blind_seq::Committee;
 use panzk_zkvm::solana_squared::operator::signed_by;
-use panzk_zkvm::solana_squared::slot_encrypt::blind::{SlotBlindCommittee, SlotOpening, SlotPart, batch_id, seal_by_columns};
+use panzk_zkvm::solana_squared::slot_encrypt::blind::{SlotBlindCommittee, SlotOpening, SlotPart, batch_id};
+use panzk_zkvm::solana_squared::slot_encrypt::seal::{Place, Sealers, seal};
 use panzk_zkvm::solana_squared::slot_encrypt::{EPOCH_SLOTS, Epoch, Hash, Mode, ProofPolicy, Registration, Release, Secret, Setup, SilentColumn, SuccinctBlockProof, VoidProof};
 use panzk_zkvm::solana_squared::step::Root;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::book::{Unsealed, blind_fee, blind_fee_message};
+use crate::book::{Unsealed, blind_fee_message};
 use crate::config::{NetworkManifest, decode_hex_exact};
 use crate::wire::{BinReader, BinWriter, decode_ticket_release};
 
@@ -126,10 +127,16 @@ impl Seating {
         (self.seats.iter().sum::<u32>() - self.threshold) as usize
     }
 
-    /// The mode with the shortest ciphertext that stays shut for somebody who chooses the seats to corrupt after it is sealed: the compact one
-    /// takes 16 seats to open an order.
     fn how(&self) -> (usize, Mode) {
-        (self.threshold as usize, if self.threshold >= 16 { Mode::RomCompact } else { Mode::Rom48 })
+        (self.threshold as usize, Sealers::mode(self.threshold))
+    }
+}
+
+impl SlotKeysConfig {
+    /// Whom orders are sealed to: what a wallet pins the digest of.
+    pub fn sealers(&self) -> Result<Sealers, String> {
+        let roots = self.members.iter().map(|m| decode_hex_exact("slot_keys.root_hex", &m.root_hex)).collect::<Result<_, _>>()?;
+        Ok(Sealers { seed: decode_hex_exact("slot_keys.seed_hex", &self.seed_hex)?, roots, threshold: self.seating.threshold })
     }
 }
 
@@ -236,7 +243,7 @@ pub fn load(m: &NetworkManifest, dir: &Path) -> Result<Option<Arc<SlotKeys>>, St
         all.push(from_file(&b).ok_or_else(|| format!("{} does not read", path.display()))?);
     }
     let setup = Arc::new(Setup::new(decode_hex_exact("slot_keys.seed_hex", &c.seed_hex)?, all.len()).map_err(|e| format!("slot encryption: {e:?}"))?);
-    let of = Arc::new(SlotKeys { com: admit(&setup, &roster, &c.seating, &all, Some(roots))?, setup, roster, seating: c.seating.clone() });
+    let of = Arc::new(SlotKeys { com: admit(&setup, &roster, &c.seating, &all, Some(roots))?, setup, roster, seating: c.seating.clone(), sealers: c.sealers()? });
     loaded.insert(id, of.clone());
     Ok(Some(of))
 }
@@ -246,6 +253,7 @@ pub struct SlotKeys {
     setup: Arc<Setup>,
     roster: Handoff,
     pub seating: Seating,
+    sealers: Sealers,
 }
 
 /// The pair of a seat's key and the key.
@@ -304,7 +312,12 @@ impl SlotKeys {
     pub fn columns(&self, lane: &Lane, prev: &Digest, pair: u32) -> Result<Value, String> {
         let c = self.com.columns(lane, prev, pair).map_err(|e| format!("{e:?}"))?;
         let one = |c: &SilentColumn| json!({ "member": c.member, "key_hex": hex::encode(&c.u_bytes), "path_hex": hex::encode(c.path.as_flattened()) });
-        Ok(json!({ "lane_hex": hex::encode(lane.bytes()), "anchor_hex": hex::encode(prev), "pair": pair, "columns": c.iter().map(one).collect::<Vec<_>>() }))
+        let of = &self.sealers;
+        Ok(json!({
+            "lane_hex": hex::encode(lane.bytes()), "anchor_hex": hex::encode(prev), "pair": pair, "columns": c.iter().map(one).collect::<Vec<_>>(),
+            // A wallet compares them with the digest it pinned.
+            "sealers": { "seed": hex::encode(of.seed), "roots": of.roots.iter().map(hex::encode).collect::<Vec<_>>(), "threshold": of.threshold },
+        }))
     }
 }
 
@@ -457,9 +470,8 @@ impl Given {
 /// What a wallet seals with: the manifest's roots, and no key of a member.
 pub struct SlotSender {
     setup: Setup,
-    roots: Vec<Hash>,
+    sealers: Sealers,
     roster: Handoff,
-    seating: Seating,
 }
 
 /// The account that pays for an order, as the ledger has it when the order's batch runs.
@@ -483,10 +495,9 @@ pub struct Asks {
 
 impl SlotSender {
     pub fn new(m: &NetworkManifest) -> Result<Self, String> {
-        let c = m.slot_keys.as_ref().ok_or("this network takes no orders under slot encryption")?;
-        let roots = c.members.iter().map(|m| decode_hex_exact("slot_keys.root_hex", &m.root_hex)).collect::<Result<Vec<_>, _>>()?;
-        let setup = Setup::new(decode_hex_exact("slot_keys.seed_hex", &c.seed_hex)?, roots.len()).map_err(|e| format!("{e:?}"))?;
-        Ok(SlotSender { setup, roots, roster: m.handoff()?, seating: c.seating.clone() })
+        let sealers = m.slot_keys.as_ref().ok_or("this network takes no orders under slot encryption")?.sealers()?;
+        let setup = Setup::new(sealers.seed, sealers.roots.len()).map_err(|e| format!("{e:?}"))?;
+        Ok(SlotSender { setup, sealers, roster: m.handoff()? })
     }
 
     /// The ciphertext of an order of `payer` that holds `plaintext`, for the batch that `columns` (the answer to `GetSlotColumns`) is of.
@@ -506,15 +517,16 @@ impl SlotSender {
         };
         let list = columns["columns"].as_array().ok_or("columns")?.iter().map(one).collect::<Result<Vec<_>, String>>()?;
         let ticket = slot_ticket(&lane, &anchor, payer);
-        let how = self.seating.how();
-        let ct = seal_by_columns(&self.setup, &self.roots, EPOCH_SLOTS, how, &lane, &anchor, pair, &list, ticket, payer, plaintext);
+        let tape = crate::cli::fresh_secret()?;
+        let at = Place { lane: &lane.bytes(), seq: lane.seq, anchor: &anchor, pair, ticket, payer };
+        let ct = seal(&self.setup, &self.sealers, EPOCH_SLOTS, &at, &list, plaintext, &tape);
         Ok((lane, ticket, ct.map_err(|e| format!("the members' keys: {e:?}"))?))
     }
 
     /// The whole order, with both its fees and the payer's signatures.
     pub fn order(&self, inst: &Root, by: &Payer<'_>, asks: &Asks, (lane, ticket, ciphertext): (Lane, u32, Vec<u8>)) -> Result<SealedOrder, String> {
         let payer = by.key.verifying_key().to_bytes();
-        let key_set = self.setup.key_set_len(self.seating.how().0) as u64;
+        let key_set = self.setup.key_set_len(self.sealers.threshold as usize) as u64;
         let fees = slot_fees(&asks.prices, key_set, ciphertext.len(), asks.bits, asks.tip).ok_or("an amount")?;
         let [fee, void] = fees.map(|n| blind_fee_message(inst, by.account, &payer, &by.commitment, by.nonce, by.slot, &ciphertext, n));
         let sign = |m: &[u8]| by.key.sign(m).to_bytes();
@@ -527,9 +539,7 @@ impl SlotSender {
 
 /// What an order under slot encryption pays when it opens, and when it does not: then the batch's key set of `key_set` bytes too.
 pub fn slot_fees(prices: &Prices, key_set: u64, ciphertext: usize, bits: u64, tip: u64) -> Option<[u64; 2]> {
-    let fee = blind_fee(prices, ciphertext, bits, tip)?;
-    let void = fee.checked_add(key_set.checked_mul(prices.byte)?)?;
-    (void < panzk_zkvm::solana_squared::step::LIMIT).then_some([fee, void])
+    sealed_fees(prices, key_set, ciphertext, bits, tip).filter(|f| f[1] < panzk_zkvm::solana_squared::step::LIMIT)
 }
 
 #[cfg(test)]

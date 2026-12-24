@@ -30,6 +30,7 @@ pub mod market;
 pub mod node;
 pub mod notes;
 pub mod pieces;
+pub mod sealed;
 pub mod solana;
 pub mod spend;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/tab.rs"]

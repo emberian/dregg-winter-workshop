@@ -31,8 +31,8 @@ impl Ticket {
     pub fn open(&self, market: &Market) -> Result<(Terms, Deposit), ClearingError> {
         let Ticket { batch, limit, lots, sell, basket, owner, salt } = *self;
         let terms = Terms { market: market.id(), batch, pad: 0, limit, lots, sell, basket, holder: owner, owner, salt_money: salt, salt_goods: salt };
-        let (asset, amount) = market.collateral(&terms)?;
-        Ok((terms, Deposit { batch, asset, amount, owner, tag: terms.tag(), salt }))
+        let (asset, span, amount) = market.collateral(&terms)?;
+        Ok((terms, Deposit { batch, asset, span, amount, owner, tag: terms.tag(), salt }))
     }
 
     /// Tells the transactions apart that pay for like deposits.
@@ -42,19 +42,37 @@ impl Ticket {
 }
 
 pub fn deposits_bytes(l: &[Deposit]) -> Vec<u8> {
-    l.iter().flat_map(|d| [&d.batch.to_le_bytes()[..], &d.asset.to_le_bytes(), &d.amount.to_le_bytes(), &d.owner, &d.tag, &d.salt].concat()).collect()
+    l.iter().flat_map(|d| [&d.batch.to_le_bytes()[..], &d.asset.to_le_bytes(), &[d.span], &d.amount.to_le_bytes(), &d.owner, &d.tag, &d.salt].concat()).collect()
 }
 
-/// What the salt of a step ledger's transaction is of that pays `deposits` into the market's account `key`.
-pub fn pay_in(key: &Digest, deposits: &[Deposit], nonce: u64) -> Digest {
-    digest50(b"solana-squared.basket-paid/v1", &[key, &deposits_bytes(deposits), &nonce.to_le_bytes()])
+/// What the salt of a step ledger's transaction is of that pays `deposits` into the market's account `key`: all of them, or the part that is of one asset.
+pub fn pay_in(key: &Digest, deposits: &[Deposit], only: Option<Asset>, nonce: u64) -> Digest {
+    digest50(b"solana-squared.basket-paid/v1", &[key, &deposits_bytes(deposits), &nonce.to_le_bytes(), &part(only)])
+}
+
+/// Bytes of what a sealed order holds, in a market of so many goods: whoever seals one fills it up with spaces to this, so that its length says neither its side
+/// nor its goods.
+pub fn sealed_len(goods: usize) -> usize {
+    // The order's fields as JSON, and a signature for each good.
+    (640 + 132 * goods).next_multiple_of(256)
+}
+
+fn part(only: Option<Asset>) -> Vec<u8> {
+    only.map_or(vec![], |a| a.to_le_bytes().to_vec())
+}
+
+/// The transactions by which a deposit comes into an account of a step ledger, which move one asset each beside its money: what each names as its part, the
+/// asset and the amount.
+pub fn payments(market: &Market, d: &Deposit) -> Vec<(Option<Asset>, Asset, u64)> {
+    let held = d.held(market).unwrap_or_default();
+    let alone = held.len() == 1;
+    held.into_iter().map(|(a, n)| ((!alone).then_some(a), a, n)).collect()
 }
 
 /// What an owner signs to take its deposits `names` out of the account `key` of `ledger` by the transaction `tx`, which says where to: all of them, or
 /// the part that is of one asset.
 pub fn leave(ledger: &Digest, key: &Digest, tx: &Digest, names: &[Hash], only: Option<Asset>) -> Digest {
-    let only = only.map_or(vec![], |a| a.to_le_bytes().to_vec());
-    digest50(b"solana-squared.basket-leave/v1", &[ledger, key, tx, names.as_flattened(), &only])
+    digest50(b"solana-squared.basket-leave/v1", &[ledger, key, tx, names.as_flattened(), &part(only)])
 }
 
 /// What the salt is of the transaction in which the part of the deposits `names` leaves that is of `asset`. It leaves once.

@@ -112,6 +112,11 @@ impl BinWriter {
         }
     }
 
+    /// Bytes whose length whoever reads them knows.
+    pub fn raw(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(b);
+    }
+
     pub fn bytes(&mut self, b: &[u8]) {
         self.u32(b.len() as u32);
         self.0.extend_from_slice(b);
@@ -305,18 +310,7 @@ pub fn decode_availability(b: &[u8]) -> Option<Availability> {
 }
 
 pub fn write_sealed_order(w: &mut BinWriter, o: &SealedOrder) {
-    w.u32(o.ticket);
-    w.fixed(&o.payer);
-    w.bytes(&o.ciphertext);
-    w.u64(o.bits);
-    w.u64(o.tip);
-    w.bytes(&o.fee);
-    w.fixed(&o.fee_signature);
-    w.opt(o.void.as_ref(), |w, (m, s)| {
-        w.bytes(m);
-        w.fixed(s);
-    });
-    w.fixed(&o.signature);
+    w.raw(&o.to_bytes());
 }
 
 pub fn read_sealed_order(r: &mut BinReader<'_>) -> Option<SealedOrder> {

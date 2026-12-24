@@ -32,6 +32,10 @@ ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc"
 getrandom = "0.4"
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"] }
 sha2 = { version = "0.10", default-features = false }
+# What an order is sealed with.
+chacha20poly1305 = "0.10"
+libm = "0.2"
+sha3 = "0.10"
 zeroize = "1"
 
 [dev-dependencies]

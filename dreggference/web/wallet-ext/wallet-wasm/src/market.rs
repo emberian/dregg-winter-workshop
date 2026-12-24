@@ -5,7 +5,7 @@
 //! an order costs at its worst. What an order comes to is known when its batch is made, and a hall's result can be checked here ([`Cleared::check`]).
 
 use dsig_field::keccak::digest50_framed as digest50;
-use panzk_unimodular_clearing::account::{Deposit, Market};
+use panzk_unimodular_clearing::account::{Deposit, Market, shared_back};
 use panzk_unimodular_clearing::bind::Terms;
 use panzk_unimodular_clearing::order::OrderShape;
 use panzk_unimodular_clearing::ticket::{self, Ticket, account_number};
@@ -116,13 +116,14 @@ record! {
         pub last: u8,
         pub salt: Hex<24>,
         pub fee: Num,
-        pub nonce: Num,
+        /// The updates so far of each account that pays: the first has SOL, and to sell there is one for each good.
+        pub nonces: Vec<Num>,
         pub slot: Num,
     }
 }
 
 impl Basket {
-    fn open(&self, me: &[u8; 32]) -> Result<(Market, Terms, Deposit, u64), String> {
+    pub(crate) fn open(&self, me: &[u8; 32]) -> Result<(Market, Terms, Deposit, u64), String> {
         let m = self.hall.market()?;
         if self.stores.len() != m.goods.len() {
             return Err("a hall with another number of stores than goods".into());
@@ -134,11 +135,11 @@ impl Basket {
         Ok((m, terms, d, t.nonce()))
     }
 
-    /// An order that one of the wallet's own accounts pays for: what is shown, and the digest.
-    pub fn read(&self, pins: &Pins, me: &Account) -> Result<(String, Vec<Effect>, Digest), String> {
-        let (title, mut effects, _, digest) = self.paid_by(None, pins, me)?;
-        effects.push(info("Good for", format!("the account's update {}, in slot {} alone", self.nonce.0, self.slot.0)));
-        Ok((title.into(), effects, digest.ok_or("an account's digest")?))
+    /// An order that the wallet's own accounts pay for: what is shown, and a digest for each account.
+    pub fn read(&self, pins: &Pins, me: &Account) -> Result<(String, Vec<Effect>, Vec<Digest>), String> {
+        let (title, mut effects, _, digests) = self.paid_by(None, pins, me)?;
+        effects.extend([warn("Everybody sees", "this order and your account, as soon as it is in a batch"), info("Good for", format!("slot {} alone, and once", self.slot.0))]);
+        Ok((title.into(), effects, digests))
     }
 
     /// An order that a shielded note pays for.
@@ -149,29 +150,49 @@ impl Basket {
         }
         let out = d.amount.checked_add(self.fee.0).ok_or("an amount")?;
         let (title, mut effects, tx, _) = self.paid_by(Some(of.place()), pins, me)?;
+        effects.push(warn("Everybody sees", "this order and your account, as soon as it is in a batch"));
         effects.push(warn("What stays hidden", "which note paid. The order names this wallet's account as the one that the goods are for"));
         of.pay(out, &tx, title, effects, pins, me, notes)
     }
 
     #[allow(clippy::type_complexity)]
-    fn paid_by(&self, from: Option<Root>, pins: &Pins, me: &Account) -> Result<(&'static str, Vec<Effect>, Root, Option<Digest>), String> {
-        let (own, me) = (from.is_none(), &me.public_key.0);
+    pub(crate) fn paid_by(&self, note: Option<Root>, pins: &Pins, me: &Account) -> Result<(&'static str, Vec<Effect>, Root, Vec<Digest>), String> {
+        let me = &me.public_key.0;
         let (m, terms, d, nonce) = self.open(me)?;
         let (closes, dead) = m.window(d.batch).ok_or("a batch")?;
         if self.slot.0 >= closes {
             return Err("that batch of the hall has closed".into());
         }
-        let store = m.goods.iter().position(|g| *g == d.asset).map(|i| short(&solana_key(&self.stores[i].0)));
-        let from = from.unwrap_or_else(|| holding(me, account_number(&m, d.asset)));
-        let keys: Vec<Root> = [from, short(&solana_key(&self.at.0))].into_iter().chain(store).collect();
-        let tx = step::tx_of(&short(&ticket::pay_in(&solana_key(&self.at.0), &[d], nonce)), &[], &keys);
-        let (lamports, other) = beside(d.asset, -int(d.amount)?);
-        let digest = || leg(pins, me, tx, from, (self.nonce.0, self.slot.0), lamports.checked_sub(int(self.fee.0)?).ok_or("an amount")?, other);
+        let payments = ticket::payments(&m, &d);
+        if note.is_none() && self.nonces.len() != payments.len() {
+            return Err("the updates of another number of accounts than the order is paid from".into());
+        }
+        let (mut first, mut digests) = (None, vec![]);
+        for (i, (only, asset, amount)) in payments.into_iter().enumerate() {
+            let store = m.goods.iter().position(|g| *g == asset).map(|i| short(&solana_key(&self.stores[i].0)));
+            let from = note.unwrap_or_else(|| holding(me, account_number(&m, asset)));
+            let keys: Vec<Root> = [from, short(&solana_key(&self.at.0))].into_iter().chain(store).collect();
+            let tx = step::tx_of(&short(&ticket::pay_in(&solana_key(&self.at.0), &[d], only, nonce)), &[], &keys);
+            first.get_or_insert(tx);
+            if note.is_none() {
+                let (lamports, other) = beside(asset, -int(amount)?);
+                let fee = if i == 0 { int(self.fee.0)? } else { 0 };
+                digests.push(leg(pins, me, tx, from, (self.nonces[i].0, self.slot.0), lamports.checked_sub(fee).ok_or("an amount")?, other)?);
+            }
+        }
+        let tx = first.ok_or("an order that holds nothing")?;
 
         let names: Vec<String> = m.goods[usize::from(self.first)..=usize::from(self.last)].iter().map(|g| self.hall.name(*g)).collect();
         let price = m.table[terms.limit as usize];
         let lots = |n: u64| if n == 1 { "1 bundle".to_string() } else { format!("{n} bundles") };
-        let mut effects = if self.sell {
+        let mut effects = if self.sell && names.len() > 1 {
+            vec![
+                effect(Level::Pay, "Sells up to", format!("{}, each of one {}", lots(self.lots.0), list(&names))),
+                effect(Level::Receive, "For each bundle, at least", sol(price)),
+                info("All or nothing", "you never sell a part of a bundle. A good of it that nobody wanted comes back to you, and you keep the bundle's price"),
+                info("What nobody buys at that price", "comes back to you"),
+            ]
+        } else if self.sell {
             vec![
                 effect(Level::Pay, "Sells up to", format!("{} of {}", d.amount, names[0])),
                 effect(Level::Receive, "For each, at least", sol(price)),
@@ -195,9 +216,8 @@ impl Basket {
         effects.extend([
             info("Price", "one for each good, the same for everybody in the batch. The ledger takes no result that breaks your limit"),
             info("When", format!("the hall's batch {} closes at slot {closes}. If nobody resolves it by slot {dead}, you take back what you paid in", d.batch)),
-            warn("Everybody sees", "this order and your account, as soon as it is in a batch"),
         ]);
-        Ok((if self.sell { "Sell in the hall" } else { "Buy in the hall" }, effects, tx, own.then(digest).transpose()?))
+        Ok((if self.sell { "Sell in the hall" } else { "Buy in the hall" }, effects, tx, digests))
     }
 }
 
@@ -406,17 +426,30 @@ record! {
 }
 
 record! {
-    /// What the check found: the same number twice, once from what orders are worth and once from the prices, and what each order gains.
+    /// What the check found: the same number twice, once from what orders are worth and once from the prices, and what each order gains. `back`: the lots of each
+    /// good of an order's bundle that nobody took and it has back.
     #[derive(Debug)]
     pub struct Checked {
         pub primal: String,
         pub dual: String,
         pub gains: Vec<String>,
+        pub back: Vec<Vec<String>>,
     }
 }
 
 impl Cleared {
-    /// Check that no other fills are worth more to these orders, that each has what it wants at the prices, and that no lower prices clear.
+    /// Goods that sellers brought and nobody took, by good. The result says nothing of them: they follow from the fills, and the certificate has to hold with them.
+    fn left(&self) -> Option<Vec<u64>> {
+        let mut left = vec![0i128; self.goods];
+        for o in &self.orders {
+            let n = if o.sell { i128::from(o.lots.0) } else { 0 } - i128::from(o.fill.0);
+            left.get_mut(usize::from(o.first)..=usize::from(o.last))?.iter_mut().for_each(|l| *l += n);
+        }
+        left.into_iter().map(|n| u64::try_from(n).ok()).collect()
+    }
+
+    /// Check that no other fills are worth more to these orders, that each has what it wants at the prices, that what nobody took has no price, and that no lower
+    /// prices clear.
     pub fn check(&self) -> Result<Checked, String> {
         let k = self.goods;
         let one = |o: &Filled| {
@@ -429,9 +462,10 @@ impl Cleared {
             return Err("Prices of other goods.".into());
         }
         let gains = orders.iter().map(|o| o.evaluate_at_prices(&prices).map(|x| x.0)).collect::<Result<Vec<_>, _>>().map_err(|_| "Prices that are none.")?;
+        let left = self.left().ok_or("More was bought than sold.")?;
         let c = WalrasianCertificate {
             prices, lot_allocations: self.orders.iter().map(|o| o.fill.0).collect(), dual_witnesses: gains.iter().map(|g| DualOrderWitness { indirect_utility: *g }).collect(),
-            venue_minted_sets: 0, free_disposal: vec![0; k],
+            venue_minted_sets: 0, free_disposal: left.clone(),
         };
         let v = verify_walrasian_certificate(k, &orders, &vec![0; k], None, &c, false).map_err(|_| "The batch was not cleared as the node says.")?;
         let arc = |a: &Arc| match a.kind {
@@ -443,6 +477,10 @@ impl Cleared {
         };
         let least = self.least.iter().map(arc).collect::<Result<Vec<_>, _>>()?;
         verify_least_prefix_witness(k, &orders, None, &c, &least).map_err(|_| "It is not shown that no lower prices clear this batch.")?;
-        Ok(Checked { primal: v.total_primal_welfare.to_string(), dual: v.lyapunov_dual_potential.to_string(), gains: gains.iter().map(ToString::to_string).collect() })
+        let back = shared_back(&self.orders.iter().map(|o| (o.sell, (o.first, o.last), o.lots.0, o.fill.0)).collect::<Vec<_>>(), &left, 0).ok_or("More is left over than was sold.")?;
+        let text = |l: &Vec<u64>| l.iter().map(ToString::to_string).collect();
+        Ok(Checked {
+            primal: v.total_primal_welfare.to_string(), dual: v.lyapunov_dual_potential.to_string(), gains: gains.iter().map(ToString::to_string).collect(), back: back.iter().map(text).collect(),
+        })
     }
 }

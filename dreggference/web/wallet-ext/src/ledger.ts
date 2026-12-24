@@ -872,17 +872,62 @@ export class Ledger {
   basket(sell: boolean, [first, last]: [number, number], limit: bigint, lots: bigint, note = false): Promise<Entry> {
     return this.#do(sell ? "Sale in the hall" : "Order in the hall", async () => {
       const { node, n, me } = await this.#pinned(), m0 = await this.#markets(node), of = await this.#hall(m0), before = await node.state();
-      const from = sell ? m0.hall.market.goods[first]!.asset : "0", fee = sell ? 0n : FEE;
+      const from = sell ? m0.hall.market.goods.slice(first, last + 1).map(g => g.asset) : note ? [] : ["0"], fee = sell ? 0n : FEE;
       const salt = [...crypto.getRandomValues(new Uint8Array(24))].map(x => x.toString(16).padStart(2, "0")).join("");
       if (!sell && !note) await this.#mine();
       const got = await this.#venue<{ deposit: string; batch: string; closes: string }>(node, async () => {
-        const [nonce, { slot }] = await Promise.all([this.#nonce(from), node.next()]), batch = (BigInt(slot) - BigInt(of.hall.start)) / BigInt(of.hall.open);
-        const basket = { ...of, batch, limit, lots, sell, first, last, salt, fee, nonce, slot };
+        const [nonces, { slot }] = await Promise.all([Promise.all(from.map(a => this.#nonce(a))), node.next()]), batch = (BigInt(slot) - BigInt(of.hall.start)) / BigInt(of.hall.open);
+        const basket = { ...of, batch, limit, lots, sell, first, last, salt, fee, nonces, slot };
         const s = note ? await this.wallet.approve({ shieldedBasket: { of: (await this.#shielded(node, n)).of, basket } }) : await this.wallet.approve({ basket });
-        return { note: note ? { spend_wire_hex: s.spend, change: recorded(s.change) } : null, act: "basket", signer_pubkey_hex: me, batch: new U64(batch), limit: new U64(limit), lots: new U64(lots), sell, basket: [first, last], salt_hex: salt, fee: new U64(fee), signature_hex: note ? "" : s.signature };
+        return { note: note ? { spend_wire_hex: s.spend, change: recorded(s.change) } : null, act: "basket", signer_pubkey_hex: me, batch: new U64(batch), limit: new U64(limit), lots: new U64(lots), sell, basket: [first, last], salt_hex: salt, fee: new U64(fee), signatures: note ? [] : s.signatures };
       });
       const { seq } = await this.#at(node, n, before.slot);
       return { seq, hall: { deposit: got.deposit, batch: got.batch, taken: false }, detail: `It is in batch ${got.batch} of the hall, which closes at slot ${got.closes}.` };
+    });
+  }
+
+  /** Whether this network's orders can be sealed. */
+  async seals(): Promise<boolean> { return (await this.#pinned()).n.sealers !== null; }
+
+  /** The same order of the hall, which nobody reads until no other can come into its batch. It is sent in the last slot of a batch's window; where nobody waits for that, the ledger is
+   *  asked to go on to it. */
+  sealedBasket(sell: boolean, [first, last]: [number, number], limit: bigint, lots: bigint): Promise<Entry> {
+    return this.#do(sell ? "Sealed sale in the hall" : "Sealed order in the hall", async () => {
+      const { node, n } = await this.#pinned(), m0 = await this.#markets(node), of = await this.#hall(m0), before = await node.state(), { open: every, start } = of.hall;
+      await this.#mine();
+      const from = sell ? m0.hall.market.goods.slice(first, last + 1).map(g => g.asset) : [];
+      const salt = [...crypto.getRandomValues(new Uint8Array(24))].map(x => x.toString(16).padStart(2, "0")).join("");
+      const window = (slot: bigint) => { const batch = (slot - BigInt(start)) / BigInt(every); return { batch, closes: (batch + 1n) * BigInt(every) + BigInt(start) }; };
+      let called = -1n;
+      for (const end = Date.now() + 180_000; ; await wait(150)) {
+        if (Date.now() > end) throw new Error("No round took the order. Nothing was sent: try again, or send it unsealed.");
+        const next = await failing(node.next());
+        if (!("slot" in next)) continue;
+        const w = window(BigInt(next.slot));
+        if (BigInt(next.slot) + 1n !== w.closes) {
+          if (called !== w.batch) { await node.market({ act: "call" }).then(() => { called = w.batch; }, () => undefined); }
+          continue;
+        }
+        // Between two batches nobody can say what the next one follows.
+        const k = await failing(node.slotKeys());
+        if (!("lane_hex" in k) || BigInt(k.slot) + 1n !== window(BigInt(k.slot)).closes) continue;
+        const [paid, nonces] = await Promise.all([this.#nonce("0"), Promise.all(from.map(a => this.#nonce(a)))]), { batch } = window(BigInt(k.slot));
+        const basket = { ...of, batch, limit, lots, sell, first, last, salt, fee: 0n, nonces: sell ? nonces : [String(BigInt(paid) + 1n)], slot: String(k.slot) };
+        const { byte, bit, margin } = k.prices;
+        const s = await this.wallet.approve({ sealedBasket: { basket, sealers: k.sealers, lane: k.lane_hex, anchor: k.anchor_hex, pair: k.pair, columns: k.columns.map(c => ({ member: c.member, key: c.key_hex, path: c.path_hex })),
+          prices: { byte: String(byte), bit: String(bit), margin: String(margin) }, bits: String(k.hall_bits), nonce: paid } }) as { lane: string; order: string; deposit: string };
+        try { await node.submit({ kind: "submit_blind_order", lane_hex: s.lane, order_wire_hex: s.order }); } catch (e) {
+          // It was for a round that is over, or for an account as it was a moment ago. Nobody opens it, so another is sent.
+          if (e instanceof Unanswered || !/lane|round|batch|nonce|slot|already moves/.test((e as Error).message)) throw e;
+          continue;
+        }
+        const { seq } = await this.#at(node, n, before.slot), there = await this.#appears(async () => {
+          const h = (await node.markets())?.hall, is = (l: { deposit: string }[]) => l.some(d => d.deposit === s.deposit);
+          return h && (is(h.waiting) || is(h.ended) || h.resolved.some(r => is(r.orders))) ? true : undefined;
+        });
+        if (!there) throw new Error("The order was opened, and the ledger did not run it: the account had changed. Its fee was paid.");
+        return { seq, hall: { deposit: s.deposit, batch: String(batch), taken: false }, detail: `It was opened when batch ${batch} of the hall closed.` };
+      }
     });
   }
 
@@ -1224,6 +1269,6 @@ type ClaimProofs = { records: unknown[]; nonce: string; signatures: string[]; ch
 const recorded = (r: unknown) => { const x = r as { commitment: string; ciphertext: string; body: string } | null | undefined; return x ? { commitment_hex: x.commitment, leaf_index: 0, ciphertext_hex: x.ciphertext, body_hex: x.body } : null; };
 
 /** Check on this device that a batch of the hall was cleared as the node says: no other fills are worth more, and no lower prices clear. */
-export const checkResult = (core: Core, goods: number, r: HallResult): { primal: string; dual: string; gains: string[] } =>
+export const checkResult = (core: Core, goods: number, r: HallResult): { primal: string; dual: string; gains: string[]; back: string[][] } =>
   core.call({ verifyClearing: { of: { goods, prices: r.prices, least: r.least.map(([kind, at]) => ({ kind, at })),
     orders: r.orders.map(({ sell, basket: [first, last], limit, lots, fill }) => ({ sell, first, last, limit, lots, fill })) } } });

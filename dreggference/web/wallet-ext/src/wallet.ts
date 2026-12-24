@@ -31,19 +31,22 @@ export type Network = {
   oneTime: boolean;
   /** Whether the network has private notes, and a pool that they trade with. */
   notes: boolean;
+  /** Whom orders are sealed to until their batch is locked, by their digest; `null` where none are. */
+  sealers: string | null;
 };
-const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
   if (!n || typeof n !== "object" || typeof n.name !== "string" || !n.name.trim() || n.name.length > 64) throw new Error("A network has a name.");
   const of = (x: unknown, bytes: number) => typeof x === "string" && x.length === 2 * bytes && /^[0-9a-f]+$/.test(x);
   for (const [k, bytes] of Object.entries(SHAPE)) if (!of(n[k], bytes)) throw new Error(k + " is not " + bytes + " bytes in hex.");
-  const solana = n.solana ?? null, programs = n.programs ?? [], oneTime = n.oneTime ?? false, notes = n.notes ?? !oneTime;
+  const solana = n.solana ?? null, programs = n.programs ?? [], oneTime = n.oneTime ?? false, notes = n.notes ?? !oneTime, sealers = n.sealers ?? null;
   if (typeof oneTime !== "boolean" || typeof notes !== "boolean") throw new Error("oneTime or notes is not true or false.");
   if (solana !== null && !of(solana, 50)) throw new Error("solana is not 50 bytes in hex.");
+  if (sealers !== null && !of(sealers, 32)) throw new Error("sealers is not 32 bytes in hex.");
   if (!Array.isArray(programs) || programs.length > 64 || !programs.every(p => of(p, 32)) || (programs.length > 0 && solana === null)) throw new Error("programs is not a list of addresses in hex.");
-  return { name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer: baseUrl(n.sequencer, "sequencer"), ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes } as Network;
+  return { name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer: baseUrl(n.sequencer, "sequencer"), ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers } as Network;
 }
 
 /** What a page asks. `account` is the address it was given. */
@@ -477,7 +480,7 @@ export class Wallet {
 
   async pins(): Promise<Record<string, unknown>> {
     const n = await this.network();
-    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs } : { programs: [] };
+    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs, sealers: n.sealers } : { programs: [] };
   }
 
   async #disclose(origin: string, about: DisclosureRequest): Promise<Disclosure> {

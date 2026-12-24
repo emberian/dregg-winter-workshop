@@ -73,7 +73,7 @@ async function oneTimeKeyOf(wallet: SolanaSquaredWallet): Promise<string> {
   return hex(await wallet.features["solanasquared:oneTime"].key(account));
 }
 
-const pinsOf = ({ bridge, vault, chain, instance, solana, programs }: Network) => ({ bridge, vault, chain, instance, solana, programs });
+const pinsOf = ({ bridge, vault, chain, instance, solana, programs, sealers }: Network) => ({ bridge, vault, chain, instance, solana, programs, sealers });
 
 /** The ledger as anybody reads it. */
 function reader(core: Core, network: Network): Ledger {

@@ -138,6 +138,8 @@ The account checks a certificate and trusts nobody for it: prices, a fill for ea
 
 A deposit belongs to its owner until the certificate is there. Whoever was not listed takes it back, and past the batch's deadline everybody does (`BasketMarket.every_deposit_has_an_exit`). A deposit that is listed without covering its order would leave the account owing more than it has: `tooth_dust_listed` is that run, and `Market.collateral` is the check against it.
 
+Sellers have bundles too. Whoever sells two goods together sells both or neither, so a batch can clear with one of them left over: somebody wanted the first, and nobody the second. What is left over has the price zero. Its sellers have it back beside the bundle's price, and there are always enough of them, because more is never left than was sold (`leftovers_find_their_sellers`). So a batch that clears is resolved (`a_cleared_batch_resolves`), and without a venue that moves nothing out of the account (`open_resolve_is_still`).
+
 A batch over `DRGPOOL5` notes has a second danger. A committee that lists the deposits could settle a false allocation. The vault is solvent along every run exactly when fewer members are corrupt than a certificate has signers (`UnimodularCommittee.solvent_iff`). A receiver that checks each allocation itself needs no committee for that.
 
 #spec-card(

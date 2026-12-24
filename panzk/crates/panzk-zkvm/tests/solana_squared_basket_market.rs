@@ -73,8 +73,8 @@ fn terms(k: &MarketKey, who: u8, basket: (u8, u8), sell: bool, limit: u64, lots:
 }
 
 fn deposit(k: &MarketKey, t: &Terms) -> Deposit {
-    let (asset, amount) = k.market.collateral(t).unwrap();
-    Deposit { batch: 0, asset, amount, owner: t.owner, tag: t.tag(), salt: [9; 24] }
+    let (asset, span, amount) = k.market.collateral(t).unwrap();
+    Deposit { batch: 0, asset, span, amount, owner: t.owner, tag: t.tag(), salt: [9; 24] }
 }
 
 struct Net<'a> {
@@ -140,7 +140,7 @@ impl Net<'_> {
         self.apply(tx, legs)?;
         self.deposits = after;
         let port = &self.s.accounts.get(&Self::at()).unwrap().unwrap().as_vk().unwrap().port;
-        let claims = self.deposits.claims();
+        let claims = self.deposits.claims(&self.k.market);
         GOODS.iter().chain([&NATIVE]).for_each(|a| assert_eq!(net(port, *a), claims.get(a).copied().unwrap_or(0) as i128, "asset {a}"));
         Ok(())
     }
@@ -148,7 +148,7 @@ impl Net<'_> {
     fn pay_in(&mut self, who: u8, d: Deposit) -> Result<(), String> {
         let (message, tx) = self.tx(who);
         let signature = key(who).sign(&basket::pay_in_digest(&self.chain.digest(), &Self::at(), &tx, &[d])).to_bytes();
-        self.go(tx, who, Move::PayIn { deposits: vec![d], opened: vec![], paid: Paid::Signed { message, signature } })
+        self.go(tx, who, Move::PayIn { deposits: vec![d], opened: vec![], only: None, paid: Paid::Signed { message, signature } })
     }
 
     fn resolve(&mut self, r: Resolution, who: &[u32]) -> Result<(), String> {
@@ -205,7 +205,7 @@ fn a_batch_of_baskets_is_cleared_and_paid_out() {
         for (deposit, by) in [(theirs, VENUE), (Deposit { tag: [1; 32], ..d }, VENUE)] {
             let signature = key(by).sign(&basket::pay_in_digest(&n.chain.digest(), &Net::at(), &tx, &[deposit])).to_bytes();
             let paid = Paid::Signed { message: message.clone(), signature };
-            assert!(n.go(tx, o.0, Move::PayIn { deposits: vec![deposit], opened: vec![], paid }).unwrap_err().contains("nobody signed"));
+            assert!(n.go(tx, o.0, Move::PayIn { deposits: vec![deposit], opened: vec![], only: None, paid }).unwrap_err().contains("nobody signed"));
         }
         n.pay_in(o.0, d).unwrap();
     }
@@ -279,13 +279,13 @@ fn a_step_ledger_takes_a_market_of_one_good() {
     let all = [terms(&k, 1, (0, 0), false, 60, 4), terms(&k, 2, (0, 0), true, 20, 4)];
     let l = all.map(|t| deposit(&k, &t));
     let opening = Opening { exits: vec![], keys: vec![short(&solana_key(&addr(1))), short(&solana_key(&addr(2))), short(&at)] };
-    let tx = wide(&tx_of(&basket::pay_in_salt(&at, &l, 7), &opening.exits, opening.keys.iter().copied()));
+    let tx = wide(&tx_of(&basket::pay_in_salt(&at, &l, None, 7), &opening.exits, opening.keys.iter().copied()));
     let empty = Deposits::default();
     let paid = || Paid::Named { opening: opening.clone(), nonce: 7 };
     // Another owner's name on a deposit is another transaction.
     let theirs = vec![l[0], Deposit { owner: addr(3), ..l[1] }];
-    assert!(step(&empty, tx, 9, Move::PayIn { deposits: theirs, opened: vec![], paid: paid() }).is_none());
-    let s = step(&empty, tx, 9, Move::PayIn { deposits: l.to_vec(), opened: vec![], paid: paid() }).unwrap();
+    assert!(step(&empty, tx, 9, Move::PayIn { deposits: theirs, opened: vec![], only: None, paid: paid() }).is_none());
+    let s = step(&empty, tx, 9, Move::PayIn { deposits: l.to_vec(), opened: vec![], only: None, paid: paid() }).unwrap();
 
     let names = l.map(|d| d.commitment(&k.market));
     let r = s.clear(&k.market, 0, &names.into_iter().zip(all).collect()).unwrap();
@@ -303,7 +303,7 @@ fn a_step_ledger_takes_a_market_of_one_good() {
     };
     assert!(leave(0, 2, [2; 50]).is_none() && leave(0, 1, [3; 50]).is_none(), "another's signature, and another transaction");
     let s = leave(0, 1, [2; 50]).unwrap();
-    assert_eq!(s.claims(), BTreeMap::from([(NATIVE, 80)]));
+    assert_eq!(s.claims(&k.market), BTreeMap::from([(NATIVE, 80)]));
 }
 
 /// Without a roster: whoever resolves a batch lists everybody who waits, with their orders as they were opened when they were paid for, and a good is in a
@@ -315,7 +315,7 @@ fn an_open_market_lists_everybody_and_keeps_its_goods_in_stores() {
     let all = [terms(&k, 1, (0, 1), false, 60, 4), terms(&k, 2, (0, 0), true, 20, 4), terms(&k, 3, (1, 1), true, 30, 4)];
     let l = all.map(|t| deposit(&k, &t));
     let paid = |_: usize| Paid::Named { opening: Opening { exits: vec![], keys: vec![] }, nonce: 7 };
-    let pay = |deposits: &[Deposit], opened: &[Terms]| Move::PayIn { deposits: deposits.to_vec(), opened: opened.to_vec(), paid: paid(0) };
+    let pay = |deposits: &[Deposit], opened: &[Terms]| Move::PayIn { deposits: deposits.to_vec(), opened: opened.to_vec(), only: None, paid: paid(0) };
     let empty = Deposits::default();
     // An order is opened with its deposit, is the deposit's, and is covered by it.
     assert!(basket::moved(&k, &empty, &pay(&l, &[]), 9).is_err());
@@ -360,8 +360,8 @@ fn an_open_market_lists_everybody_and_keeps_its_goods_in_stores() {
     let named = |d: &Digest| wide(&short(d));
     let at = solana_key(&MARKET);
     let opening = Opening { exits: vec![], keys: vec![short(&at)] };
-    let tx = wide(&tx_of(&basket::pay_in_salt(&at, &l[1..2], 7), &[], opening.keys.iter().copied()));
-    let action = Move::PayIn { deposits: vec![l[1]], opened: vec![all[1]], paid: Paid::Named { opening, nonce: 7 } };
+    let tx = wide(&tx_of(&basket::pay_in_salt(&at, &l[1..2], None, 7), &[], opening.keys.iter().copied()));
+    let action = Move::PayIn { deposits: vec![l[1]], opened: vec![all[1]], only: None, paid: Paid::Named { opening, nonce: 7 } };
     let (one, _) = basket::moved(&k, &empty, &action, 9).unwrap();
     let st = |key: Key, before: Digest, after: Digest, asset: Asset, delta: i64| LegStatement { tx, key, nonce: 0, slot: 9, before, after, deltas: vec![Delta { asset, delta }] };
     let market_leg = Proof::BasketMarket(Box::new(MarketLeg { key: k.clone(), before: empty.clone(), action }));

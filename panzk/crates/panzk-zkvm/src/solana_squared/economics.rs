@@ -15,31 +15,12 @@ use super::evidence::{Address, Chain, Instruction, message};
 use super::operator::Bond;
 use crate::solana_slot::partial_zk::{STEP_BITS, SYSTEM_PROGRAM_ID};
 
-const BPS: u128 = 10_000;
+mod price;
+use price::BPS;
+pub use price::{Prices, Quote, Usage, quote, sealed_fee, sealed_fees};
+
 /// Units of `$DREGG` a [`Risk::price`] is for.
 const PRICE_UNIT: u128 = 1_000_000_000;
-
-/// Lean `up`.
-fn up(a: u128, b: u128) -> u128 {
-    a.div_ceil(b)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Prices {
-    /// Lamports a published byte.
-    pub byte: u64,
-    /// Millionths of a lamport a committed trace bit.
-    pub bit: u64,
-    /// Basis points over the two.
-    pub margin: u64,
-}
-
-/// What an action costs whoever publishes and proves it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub bytes: u64,
-    pub bits: u64,
-}
 
 /// The table that the run of a `TransferChecked` by mainnet's token program commits, and its compute units
 /// (`examples/qualify_solana_squared.rs`, `runs` and `proofs`).
@@ -50,29 +31,6 @@ const RUN_UNITS: u64 = 105;
 /// measured it is an upper estimate: a table is a power of two, and none more than doubles when a run's units do.
 pub fn trace_bits(steps: u64, units: u64) -> u64 {
     steps * STEP_BITS + if units == 0 { 0 } else { RUN_BITS * units.div_ceil(RUN_UNITS).next_power_of_two() }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Quote {
-    pub data: u64,
-    pub proving: u64,
-    pub margin: u64,
-    pub tip: u64,
-}
-
-impl Quote {
-    pub fn total(&self) -> Option<u64> {
-        [self.data, self.proving, self.margin, self.tip].into_iter().try_fold(0u64, u64::checked_add)
-    }
-}
-
-/// `None` where a part leaves 64 bits.
-pub fn quote(p: &Prices, u: &Usage, tip: u64) -> Option<Quote> {
-    let data = u128::from(u.bytes) * u128::from(p.byte);
-    let proving = up(u128::from(u.bits) * u128::from(p.bit), 1_000_000);
-    let margin = up((data + proving).checked_mul(p.margin.into())?, BPS);
-    let q = Quote { data: data.try_into().ok()?, proving: proving.try_into().ok()?, margin: margin.try_into().ok()?, tip };
-    q.total().map(|_| q)
 }
 
 /// A fee's parts, by who gets them.

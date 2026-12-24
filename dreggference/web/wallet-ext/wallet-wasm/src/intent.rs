@@ -19,6 +19,7 @@ use crate::json::{Bytes, Hex, Int, Json, Num, Value, hex};
 use crate::keys::Account;
 use crate::claims;
 use crate::market;
+use crate::sealed::SealedBasket;
 use crate::notes::NoteKeys;
 use crate::solana::{Message, account, base58, plain, sol, split};
 use crate::spend::{self, Plan};
@@ -121,6 +122,8 @@ pub enum Signs {
     Digest { bytes: Vec<u8>, scheme: Scheme },
     /// Several accounts of the wallet in one transaction, each with a digest of its own, signed with its Ed25519 key.
     Several(Vec<Digest>),
+    /// An order that nobody reads until its batch is locked: what it holds is signed, then sealed, and then its fees are signed.
+    Sealed(Box<SealedBasket>, Digest),
     /// A spend of a shielded note: a proof authorizes it, not a signature.
     Spend(Box<Plan>),
     /// An update of the wallet's account under its one-time keys.
@@ -143,7 +146,7 @@ impl Signs {
             Signs::Several(l) => digest50(b"solana2-wallet.several/v1", &[l.as_flattened()]),
             Signs::Spend(p) => p.shown(),
             Signs::Update(u) => u.shown(),
-            Signs::Name(_, shown) | Signs::Piece(_, shown) => *shown,
+            Signs::Name(_, shown) | Signs::Piece(_, shown) | Signs::Sealed(_, shown) => *shown,
             Signs::Present(p) => p.shown(),
             Signs::Claims(p) => p.shown(),
         }
@@ -165,6 +168,8 @@ record! {
         /// Of a step ledger that runs Solana programs: the digest its messages begin their lifetime with, and the programs' addresses.
         pub solana: Option<H50>,
         pub programs: Option<Vec<H32>>,
+        /// Whom orders are sealed to, by their digest.
+        pub sealers: Option<H32>,
     }
 }
 
@@ -412,6 +417,7 @@ choice! {
         Quote(market::Quote),
         Basket(Box<market::Basket>),
         ShieldedBasket(Box<market::NoteBasket>),
+        SealedBasket(Box<SealedBasket>),
         Collect(Box<market::Collect>),
         Gift(market::Gift),
         ClaimsSplit(Box<claims::Split>),
@@ -857,10 +863,14 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
             Ok(Read { title, effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
         }
         Request::Basket(b) => {
-            let (title, effects, digest) = b.read(pins, me)?;
-            Ok(Read { title, effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
+            let (title, effects, digests) = b.read(pins, me)?;
+            Ok(Read { title, effects, signs: Signs::Several(digests) })
         }
         Request::ShieldedBasket(b) => b.basket.of_note(&b.of, pins, me, notes).map(of_plan),
+        Request::SealedBasket(b) => {
+            let (title, effects, shown) = b.read(pins, me)?;
+            Ok(Read { title, effects, signs: Signs::Sealed(b.clone(), shown) })
+        }
         Request::Collect(c) => {
             let (effects, digests) = c.read(pins, me)?;
             Ok(Read { title: "Take out what orders of the hall came to".into(), effects, signs: Signs::Several(digests) })
