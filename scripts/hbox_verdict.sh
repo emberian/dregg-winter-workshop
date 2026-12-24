@@ -216,9 +216,9 @@ on_hbox() {
         # A failed emit reddens the step but does not hide the project's own build errors.
         [ -z "$own" ] || budget="$budget emitted=0; bash scripts/emit-all $own || emitted=1;"
         if grep -q '"name": *"mathlib"' "$p/lake-manifest.json" 2>/dev/null; then
-          run_step "$x" "$LEAN_MEM" "$budget cd $p && lake exe cache get && lake build && lake build $t && [ \${emitted:-0} = 0 ]"
+          run_step "$x" "$LEAN_MEM" "$budget cd $p && lake exe cache get && lake build && lake build $t && { [ ! -f tests/checks.sh ] || bash tests/checks.sh; } && [ \${emitted:-0} = 0 ]"
         else
-          run_step "$x" "$LEAN_MEM" "$budget cd $p && lake build && lake build $t && [ \${emitted:-0} = 0 ]"
+          run_step "$x" "$LEAN_MEM" "$budget cd $p && lake build && lake build $t && { [ ! -f tests/checks.sh ] || bash tests/checks.sh; } && [ \${emitted:-0} = 0 ]"
         fi ;;
       read:*) run_step "$x" 16G "python3 scripts/check_lean_spec_lock.py --built ${x#read:}" ;;
       emit) run_step emit 48G "bash scripts/emit-all -j 6" ;;
