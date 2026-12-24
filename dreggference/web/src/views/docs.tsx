@@ -10,7 +10,7 @@ const REPOSITORY = "https://github.com/emberian/dregg-winter-workshop/blob/main/
 const PARTS = [
   ["Protocol", ["README", "architecture", "privacy"]],
   ["Run a network", ["localnet", "operating", "consensus", "provers", "monitoring"]],
-  ["Build", ["solana-programs", "ethereum-orders", "replaceable-verifiers", "private-programs", "credentials", "http-api"]],
+  ["Build", ["solana-programs", "ethereum-orders", "replaceable-verifiers", "private-programs", "credentials", "trading", "http-api"]],
 ] as const;
 
 type Page = { name: string; title: string; blocks: Block[] };

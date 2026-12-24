@@ -279,7 +279,8 @@ record! {
 impl Gift {
     pub fn read(&self, pins: &Pins, me: &Account) -> Result<(Vec<Effect>, Digest), String> {
         let me = &me.public_key.0;
-        let (from, to) = (holding(&self.house.0, 0), holding(me, 0));
+        // The house gives from its account number 1.
+        let (from, to) = (holding(&self.house.0, 1), holding(me, 0));
         let salt = short(&digest50(b"solana-squared.house-gift/v1", &[&wide(&to)]));
         let tx = step::tx_of(&salt, &[], &[from, to]);
         let digest = leg(pins, me, tx, to, (self.nonce.0, self.slot.0), int(self.lamports.0)?, (self.asset.0, int(self.tokens.0)?))?;

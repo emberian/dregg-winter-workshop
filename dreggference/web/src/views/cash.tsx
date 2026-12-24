@@ -178,7 +178,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
       <Do session={p.session} hand={p.hand} needs={false}><Show when={account()} fallback={<p class="empty">An order in the open is made by your public account. <a href="#/markets">Open it with test money</a>, or <a href="#/crossing">bring SOL from Solana</a>.</p>}>
         <Go of={go} name={short() ? `Not enough ${gives()}` : "Place the order"} busy="Placing it…" disabled={short()} /></Show></Do></Show>
   </div>
-    <p class="fine">{open ? "Everybody sees this order and your public account. It is filled in the next batch or not at all." : "All swaps of a batch get one price. The nodes that make the batch see your offer, and everybody else sees the totals. If the price does not reach your limit, nothing is spent."}</p></>;
+    <p class="fine">{open ? "Everybody sees this order and your public account. It is filled in the next batch or not at all." : "All swaps of a batch get one price. The nodes that make the batch see your offer, and everybody else sees the totals. An offer that a batch does not fill spends nothing and waits."}</p></>;
 }
 
 /** SOL of the public account into a private note. */

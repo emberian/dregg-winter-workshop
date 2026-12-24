@@ -560,7 +560,10 @@ fn last(lo: u64, hi: u64, yes: impl Fn(u64) -> bool) -> Option<u64> {
 }
 
 /// Clear `offers` against `venue`: the price at which what the served give, what they are paid and one order to the venue come out even, `fee`
-/// included. `None` when no price does: nobody's limit is met, there are none, or more than the account's key clears at once, or the venue is not deep enough.
+/// included. `None` when it finds no such price: nobody's limit is met, there are none, or more than the account's key clears at once, or the venue is not deep enough.
+///
+/// It is a search over orders, and what is over after rounding and fees does not only fall along it. So it can also miss a price that is there, and then
+/// `None` is no proof that nobody's limit is met. Lean `SwapClearBest` is of the clearings that it finds.
 ///
 /// The larger the order, the worse its price: fewer who give what it gives are served, and those on the other side are owed more. So
 /// it is the largest order that what comes in still covers. Where even the least order is too large, both ways, the sides meet inside the

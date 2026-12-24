@@ -2151,7 +2151,10 @@ impl Draft {
         for (i, s) in self.swaps.iter().enumerate() {
             if cleared.as_ref().is_none_or(|c| c.paid_to(i).is_none()) {
                 self.w.state.window.push(Resting { intent: s.intent.spend.made[0], until: s.intent.until });
-                self.results[s.item] = Ok(json!({ "waits": true, "until": dec(s.intent.until) }));
+                // A search finds a batch's price, and may miss it (`clear_on`). Where it did, and the pool alone would have served this offer, that is why it waits.
+                let served = |c: Clearing| c.left == 0;
+                let met = cleared.is_none() && amm::clear(&p.shielded, &p.amm, &pool, std::slice::from_ref(&s.intent.offer), CLEARING_FEE).is_some_and(served);
+                self.results[s.item] = Ok(json!({ "waits": true, "until": dec(s.intent.until), "met": met }));
             }
         }
         if cleared.is_none() && self.trades.is_empty() {
@@ -2946,6 +2949,7 @@ mod tests {
         println!("nine private offers made into a batch, proved, and made again by a member: {:?}", clock.elapsed());
         assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
         assert_eq!(a.results[8].as_ref().unwrap()["waits"], json!(true));
+        assert_eq!(a.results[8].as_ref().unwrap()["met"], json!(false), "the price is not there");
         let c = t.state.cleared.clone().unwrap();
         assert_eq!((c.filled, &c.passed, &c.left_out, c.sell), (8, &vec![high], &vec![], false));
         assert_eq!(t.state.window, [Resting { intent: high, until }]);

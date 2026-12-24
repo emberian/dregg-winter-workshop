@@ -20,6 +20,7 @@ These pages are for people who run a part of a network, write programs against o
 | Replace a verifier by a proof | [Replaceable verifiers](replaceable-verifiers.md) |
 | Prove a private run of a Rust program | [Private RISC-V programs](private-programs.md) |
 | Admit people by a credential | [Credentials](credentials.md) |
+| Trade from a program | [Trade from a program](trading.md) |
 | Look up a request or an action | [HTTP and wire reference](http-api.md) |
 
 ## How to read a claim

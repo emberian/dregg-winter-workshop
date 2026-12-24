@@ -4,13 +4,15 @@
 //! ([`fission_clmm`], [`fission_lob`], [`basket_market`]); this has what a node keeps of them, the actions on them, and what it tells of them.
 //!
 //! **A pool or a book** moves once a batch, by one proof of everybody's orders ([`Trades::run`]). An order is filled whole at its owner's least or
-//! better, or not at all. Whoever wants a limit order to rest opens a book of its own ([`MarketAct::OpenBook`]): a book takes quotes of its ring alone.
+//! better, or not at all. Whoever wants a limit order to rest has a book of its own, for a book
+//! takes quotes of its ring alone. The first offer opens it ([`own_book`]), and it is gone from here when its last offer is.
 //!
 //! **The hall** is an open market: its orders are public when they are paid for, and a batch of it is resolved with all of them, by itself, in the
 //! first batch of the ledger after its window ([`Work::resolve`]). Each good is in a store of its own.
 //!
 //! **The house** is a key of whoever began the network. It has quotes in the first book, and answers each batch of the hall that has an order of
-//! somebody else with orders of its own ([`house_next`]): they are signed and settled as everybody's are. It also gives test money, once an account.
+//! somebody else with orders of its own ([`house_next`]): they are signed and settled as everybody's are. It also gives test money, once an account, from a purse that
+//! nothing else is paid from ([`MarketsEnv::gives`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -42,13 +44,15 @@ use crate::wire::{BinReader, BinWriter, ShieldedRecordWire, read_op_cert, write_
 
 /// Orders and quotes of one venue in a batch.
 const MOST_ORDERS: usize = 64;
-/// Books that strangers may open.
+/// Books that have an offer, at once.
 const MOST_BOOKS: usize = 64;
 /// Deposits in the hall at once, and batches of it that are told of.
 const MOST_DEPOSITS: usize = 512;
 const TOLD: usize = 8;
 /// What the house gives an account, once: 3 SOL, and 500 of the token.
 const GIVES: [u64; 2] = [3_000_000_000, 500_000_000];
+/// The number of the house's account that gives it.
+pub(crate) const GIFTS: u64 = 1;
 const VENUE_SALT: u64 = u64::from_le_bytes(*b"ssq-venu");
 const HALL_SALT: u64 = u64::from_le_bytes(*b"ssq-hall");
 /// A certificate, a state of the hall, and a proof, in bytes.
@@ -85,6 +89,9 @@ pub struct MarketsConfig {
     pub clear: u64,
     pub house_lamports: u64,
     pub house_tokens: u64,
+    /// What it has to give away.
+    pub gift_lamports: u64,
+    pub gift_tokens: u64,
     pub house_goods: u64,
 }
 
@@ -105,8 +112,10 @@ impl MarketsConfig {
             level: 1_000_000,
             open: 3,
             clear: 1_000,
-            house_lamports: 5_000_000_000_000,
-            house_tokens: 1 << 50,
+            house_lamports: 1_000_000_000_000,
+            house_tokens: 1 << 49,
+            gift_lamports: 4_000_000_000_000,
+            gift_tokens: 1 << 49,
             house_goods: 1_000_000_000,
         }
     }
@@ -118,6 +127,7 @@ impl MarketsConfig {
             (decode_hex_exact("clmm_address_hex", &self.clmm_address_hex)?, self.clmm()?.reserves.lamports),
             (decode_hex_exact("book_address_hex", &self.book_address_hex)?, self.book().reserves.lamports),
             (address_of(&holding(&house, 0)), self.house_lamports),
+            (address_of(&holding(&house, GIFTS)), self.gift_lamports),
         ])
     }
 
@@ -182,6 +192,7 @@ impl MarketsConfig {
             (e.book, account(&VkDesc::FissionedOrderbook(book.key.clone()), book.book.commitment(), self.asset, book.book.reserves.tokens)),
             (e.hall, Account::Vk(VkAccount { vk: wide(&vk_of(&VkDesc::BasketMarket(Box::new(e.hall_key.clone())))), floor: None, commitment: wide(&hall), port: vec![(NATIVE, 0)], nonce: 0 })),
             (holding(&e.house, 0), account(&house, PLAIN, self.asset, self.house_tokens)),
+            (holding(&e.house, GIFTS), account(&house, PLAIN, self.asset, self.gift_tokens)),
         ];
         for (g, k) in self.goods.iter().zip(&e.stores) {
             all.push((*k, account(&VkDesc::BasketStore(e.store(g.asset)), PLAIN, g.asset, 0)));
@@ -191,7 +202,8 @@ impl MarketsConfig {
     }
 }
 
-/// The account number `number` under the key `owner`: an owner has one for SOL and the token, and one for each good, at the good's number.
+/// The account number `number` under the key `owner`: an owner has one for SOL and the token, and one for each good, at the good's number. The house
+/// has one more, [`GIFTS`].
 pub fn holding(owner: &[u8; 32], number: u64) -> Root {
     home_of(&vk_of(&VkDesc::Signer(*owner)), None, &PLAIN, number)
 }
@@ -210,6 +222,8 @@ pub struct MarketsEnv {
     pub stores: Vec<Root>,
     pub goods: Vec<Good>,
     pub house: [u8; 32],
+    /// The lamports that the house began with to give away.
+    pub gifts: u64,
 }
 
 impl MarketsEnv {
@@ -221,8 +235,8 @@ impl MarketsEnv {
         let market = Market { money: NATIVE, goods: c.goods.iter().map(|g| g.asset).collect(), lot: 1, table, shape, facility: None, start: 0, open: c.open, clear: c.clear, committee: [0; 32] };
         market.validate().map_err(why)?;
         let stores = c.store_addresses_hex.iter().map(|s| at("a store's address", s)).collect::<Result<Vec<_>, _>>()?;
-        if stores.len() != c.goods.len() || c.goods.iter().any(|g| g.asset == c.asset) {
-            return Err("a hall with another number of stores than goods, or a good that is the token".into());
+        if stores.len() != c.goods.len() || c.goods.iter().any(|g| [c.asset, GIFTS].contains(&g.asset)) {
+            return Err("a hall with another number of stores than goods, or a good that is the token or has the number of the house's gifts".into());
         }
         Ok(MarketsEnv {
             clmm_key: ClmmKey { terms, asset: c.asset },
@@ -235,11 +249,24 @@ impl MarketsEnv {
             stores,
             goods: c.goods.clone(),
             house: decode_hex_exact("house_pubkey_hex", &c.house_pubkey_hex)?,
+            gifts: c.gift_lamports,
         })
     }
 
     fn market(&self) -> &Market {
         &self.hall_key.market
+    }
+
+    /// What the house gives the next account: lamports and tokens. Anybody makes as many accounts as they like, so once an account is no limit, and the
+    /// gift goes with what is left: [`GIVES`], and half as much each time that half of the purse is gone. Whoever comes late gets less, and not nothing.
+    /// A deposit from L1 to the purse fills it again.
+    pub(crate) fn gives(&self, l: &Ledger) -> Option<[u64; 2]> {
+        let left = l.get(&holding(&self.house, GIFTS)).map_or(0, |a| net(&a.holds(), NATIVE));
+        let (mut of, mut gift) = (self.gifts, GIVES);
+        while of > 1 && left < i128::from(of / 2) {
+            (of, gift) = (of / 2, gift.map(|n| n / 2));
+        }
+        (gift[0] != 0 && left >= i128::from(gift[0])).then_some(gift)
     }
 
     fn store(&self, asset: u64) -> Store {
@@ -263,6 +290,16 @@ impl MarketsEnv {
 pub struct Listing {
     pub key: LobKey,
     pub book: Orderbook,
+}
+
+/// The book that the account `maker` opens with its next offer, and its number: the first that nobody ever quoted in. Whoever makes that account before
+/// it changes nothing. One that was emptied does not come back, for its state has the fees of its takers.
+pub fn own_book(e: &MarketsEnv, l: &Ledger, maker: &Root) -> (Root, u64, Listing) {
+    let key = LobKey { terms: e.terms, asset: e.asset, makers: vec![wide(maker)] };
+    let (vk, empty) = (vk_of(&VkDesc::FissionedOrderbook(key.clone())), Orderbook::EMPTY.commitment());
+    let fresh = |k: &Root| l.get(k).and_then(Account::as_vk).is_none_or(|v| v.commitment == wide(&empty));
+    let (at, number) = (0..).map(|n| (home_of(&vk, None, &empty, n), n)).find(|(k, _)| fresh(k)).expect("a number is left");
+    (at, number, Listing { key, book: Orderbook::EMPTY })
 }
 
 /// A batch of the hall that was resolved in the ledger's batch `seq`.
@@ -366,6 +403,24 @@ impl Markets {
         let resolved = (0..r.u32()?).map(|_| Some(Resolved { seq: r.u64()?, of: read_resolution(r)? })).collect::<Option<_>>()?;
         let funded = (0..r.u32()?).map(|_| r.root()).collect::<Option<_>>()?;
         Some(Markets { clmm, books, hall, opened, resolved, funded })
+    }
+
+    /// The book at `at`, or the one that the account `maker` opens there with an offer.
+    fn quoted(&self, e: &MarketsEnv, l: &Ledger, at: &Root, maker: &Root, offers: bool) -> Result<(Option<u64>, Listing), String> {
+        if let Some(b) = self.books.get(at) {
+            return Ok((None, b.clone()));
+        }
+        let (own, number, b) = own_book(e, l, maker);
+        if own != *at || !offers {
+            return Err("no such book".into());
+        }
+        if self.books.values().any(|o| o.key == b.key) {
+            return Err("this account has a book already".into());
+        }
+        if self.books.len() >= MOST_BOOKS {
+            return Err("this network has all the books it takes at once: send the offer again when one is empty".into());
+        }
+        Ok((Some(number), b))
     }
 
     /// Whether an order in the hall waits for its batch in `slot`: then the ledger goes on by itself until it is resolved.
@@ -686,10 +741,9 @@ pub enum MarketAct {
         until: u64,
         signature_hex: String,
     },
-    /// Make a slot of a book what its maker wants there; `qty` of zero empties it. What takers paid for the old quote comes back with it.
+    /// Make a slot of a book what its maker wants there; `qty` of zero empties it. What takers paid for the old quote comes back with it. An account that
+    /// has no book opens [`own_book`] with it, and a book is closed when its last slot is empty.
     Quote { book: Root, owner_key: Root, signer_pubkey_hex: String, slot: u64, ask: bool, price: u64, qty: u64, fee: u64, until: u64, signature_hex: String },
-    /// Make an empty book whose one maker is the account `maker`.
-    OpenBook { maker: Root },
     /// Pay for an order of the hall: from the owner's first account, or, to sell a good, from the one that has it. With `note`, a shielded note pays for a
     /// purchase, and there is no signature: the owner is whom the goods are for.
     Basket { #[serde(default)] note: Option<Box<NotePays>>, signer_pubkey_hex: String, batch: u64, limit: u64, lots: u64, sell: bool, basket: [u8; 2], salt_hex: String, fee: u64, signature_hex: String },
@@ -720,7 +774,7 @@ pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
     let signer = |s: &str| decode_hex_exact::<32>("", s).ok();
     match a {
         MarketAct::Order { owner_key, .. } | MarketAct::Quote { owner_key, .. } => vec![*owner_key],
-        MarketAct::OpenBook { .. } | MarketAct::Basket { note: Some(_), .. } => vec![],
+        MarketAct::Basket { note: Some(_), .. } => vec![],
         MarketAct::Basket { signer_pubkey_hex: s, sell, basket, .. } => {
             let good = env.markets.as_ref().and_then(|m| m.goods.get(usize::from(basket[0]))).map_or(0, |g| g.asset);
             signer(s).map(|s| holding(&s, if *sell { good } else { 0 })).into_iter().collect()
@@ -756,6 +810,7 @@ fn pays(asset: u64, n: i64, fee: u64) -> Result<Moves, String> {
 /// Test money for the account `to`, and what the house's key signs of it.
 pub(crate) struct Gift {
     pub(crate) to: Root,
+    gives: [u64; 2],
     legs: Vec<StepLeg>,
     pub(crate) digest: [u8; 50],
 }
@@ -805,16 +860,17 @@ impl Work {
     /// The test money for the account of `me`, once.
     pub(crate) fn gift(&self, env: &Env, me: &[u8; 32]) -> Result<Gift, String> {
         let (e, m) = self.venues(env)?;
-        let (from, to) = (holding(&e.house, 0), holding(me, 0));
+        let (from, to) = (holding(&e.house, GIFTS), holding(me, 0));
         if from == to || m.funded.contains(&to) {
             return Err("this account has had its test money".into());
         }
         let com = |k: &Root| narrow(&vk_account(self.batch.ledger(), k)?.commitment).ok_or("a commitment".to_string());
-        let [lamports, tokens] = GIVES.map(|n| n as i64);
+        let gives = e.gives(self.batch.ledger()).ok_or("the house has no test money left")?;
+        let [lamports, tokens] = gives.map(|n| n as i64);
         let out = Moves { lamports: -lamports, asset: e.asset, amount: -tokens };
         let digest = leg_message(&env.inst, self.batch.ledger(), tx_of(&fund_salt(&to), &[], [from, to].into_iter()), from, &e.house, out)?;
         let legs = vec![leg(from, com(&from)?, -lamports, (e.asset, -tokens), Auth::Claimed), leg(to, com(&to)?, lamports, (e.asset, tokens), Auth::Claimed)];
-        Ok(Gift { to, legs, digest })
+        Ok(Gift { to, gives, legs, digest })
     }
 
     /// Carry out an act that does not wait for the others of its venue.
@@ -823,18 +879,6 @@ impl Work {
         let sig = |s: &str| decode_hex_exact::<64>("a signature", s);
         let told = match a {
             MarketAct::Order { .. } | MarketAct::Quote { .. } => return Err("trades run together".into()),
-            MarketAct::OpenBook { maker } => {
-                if m.books.len() >= MOST_BOOKS {
-                    return Err("this network has all the books it takes".into());
-                }
-                vk_account(self.batch.ledger(), maker)?;
-                let key = LobKey { terms: e.terms, asset: e.asset, makers: vec![wide(maker)] };
-                let vk = vk_of(&VkDesc::FissionedOrderbook(key.clone()));
-                self.register(vk);
-                let at = self.batch.create(vk, None, Orderbook::EMPTY.commitment(), 0).map_err(why)?;
-                m.books.insert(at, Listing { key, book: Orderbook::EMPTY });
-                json!({ "address_hex": hex::encode(address_of(&at)) })
-            }
             MarketAct::Basket { note, signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee, signature_hex } => {
                 let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
                 let t = Ticket { batch: *batch, limit: *limit, lots: *lots, sell: *sell, basket: (basket[0], basket[1]), owner, salt: decode_hex_exact("salt_hex", salt_hex)? };
@@ -937,7 +981,7 @@ impl Work {
                 let signature = paid.ok_or("test money that the house did not sign for")?;
                 let proofs = vec![Proof::Signed { desc: VkDesc::Signer(e.house), signature }, Proof::Signed { desc: VkDesc::Signer(me), signature: sig(signature_hex)? }];
                 self.run(&Transaction { salt: fund_salt(&g.to), legs: g.legs, ..Transaction::default() }, proofs)?;
-                json!({ "lamports": dec(GIVES[0]), "tokens": dec(GIVES[1]) })
+                json!({ "lamports": dec(g.gives[0]), "tokens": dec(g.gives[1]) })
             }
         };
         self.state.markets = Some(m);
@@ -1005,7 +1049,7 @@ impl Trade {
     }
 
     pub(crate) fn read(env: &Env, w: &Work, item: usize, mine: usize, a: &MarketAct) -> Result<Self, String> {
-        let (e, m) = w.venues(env)?;
+        let (e, mut m) = w.venues(env)?;
         let l = w.batch.ledger();
         let known = |venue: &Root| if *venue == e.clmm || m.books.contains_key(venue) { Ok(()) } else { Err("no such venue") };
         let (venue, owner, signer, what, signature, until) = match a {
@@ -1019,7 +1063,9 @@ impl Trade {
                 (venue, owner_key, signer_pubkey_hex, What::Take(o, limit), signature_hex, *until)
             }
             MarketAct::Quote { book, owner_key, signer_pubkey_hex, slot, ask, price, qty, fee, until, signature_hex } => {
-                let maker = m.books.get(book).ok_or("no such book")?.key.maker(&wide(owner_key)).ok_or("the book has another maker")?;
+                let b = m.quoted(e, l, book, owner_key, *qty != 0)?.1;
+                let maker = b.key.maker(&wide(owner_key)).ok_or("the book has another maker")?;
+                m.books.insert(*book, b);
                 let quote = Quote { slot: *slot, ask: *ask, price: *price, qty: *qty };
                 (book, owner_key, signer_pubkey_hex, What::Quote(MakerOrder { book: wide(book), asset: e.asset, maker, quote, fee: *fee, until: *until }), signature_hex, *until)
             }
@@ -1092,6 +1138,15 @@ pub(crate) fn trade(env: &Env, w: &mut Work, venue: Root, trades: &[Trade], prov
         m.clmm = o.after;
         (m.clmm.commitment(), o.gained, o.paid.into_iter().map(Answer::Paid).collect(), l.map(|l| Proof::FissionedClmm(Box::new(l))), took)
     } else {
+        if let (false, Some(t)) = (m.books.contains_key(&venue), trades.first()) {
+            let (number, b) = m.quoted(e, w.batch.ledger(), &venue, &t.owner, true)?;
+            let vk = vk_of(&VkDesc::FissionedOrderbook(b.key.clone()));
+            if w.batch.ledger().get(&venue).and_then(Account::as_vk).is_none() {
+                w.register(vk);
+                w.batch.create(vk, None, Orderbook::EMPTY.commitment(), number.unwrap_or(0)).map_err(why)?;
+            }
+            m.books.insert(venue, b);
+        }
         let b = m.books.get_mut(&venue).ok_or("no such venue")?;
         let ops = trades.iter().map(|t| op(&t.what)).collect::<Result<Vec<_>, _>>()?;
         let (o, l) = if prove {
@@ -1130,6 +1185,7 @@ pub(crate) fn trade(env: &Env, w: &mut Work, venue: Root, trades: &[Trade], prov
         told.push((t.item, say));
     }
     let salt = [w.state.seq, VENUE_SALT, venue[0], venue[1]];
+    m.books.retain(|k, b| *k == e.book || b.book.slots != Orderbook::EMPTY.slots);
     w.state.markets = Some(m);
     w.run(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)?;
     Ok(told)
@@ -1210,7 +1266,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             json!({ "address": at(k), "house": *k == e.book, "makers": b.key.makers.iter().map(|x| hex::encode(&x[..32])).collect::<Vec<_>>(), "slots": slots.collect::<Vec<_>>() })
         })
         .collect();
-    let next = state.ledger.slot + 1;
+    let (next, gives) = (state.ledger.slot + 1, e.gives(&state.ledger).unwrap_or_default());
     let (batch, market) = (e.batch(next), e.market());
     let order = |(n, t): (&Hash, &Opened)| {
         json!({ "deposit": hex::encode(n), "batch": dec(t.batch), "sell": t.sell, "basket": [t.basket.0, t.basket.1], "limit": dec(market.table[t.limit as usize]), "lots": dec(t.lots),
@@ -1223,7 +1279,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
     });
     json!({
         "slot": dec(state.ledger.slot), "asset": dec(e.asset), "house": hex::encode(e.house), "feeParts": dec(e.terms.fee.parts),
-        "gives": { "lamports": dec(GIVES[0]), "tokens": dec(GIVES[1]), "to": m.funded.iter().map(|k| at(k)).collect::<Vec<_>>() },
+        "gives": { "lamports": dec(gives[0]), "tokens": dec(gives[1]), "to": m.funded.iter().map(|k| at(k)).collect::<Vec<_>>() },
         "clmm": {
             "address": at(&e.clmm), "reserves": pool(&m.clmm.reserves), "sqrtPrice": m.clmm.sqrt_price.to_string(), "liquidity": dec(m.clmm.liquidity), "tick": m.clmm.tick,
             "ticks": m.clmm.ticks.iter().map(|t| json!({ "sqrtPrice": t.sqrt_price.to_string(), "net": t.net.to_string() })).collect::<Vec<_>>(),
@@ -1247,6 +1303,8 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
 pub enum MarketQuote {
     Clmm { sell: bool, amount: String },
     Book { address: String, sell: bool, amount: String },
+    /// Where the book is that an account's first offer opens.
+    OwnBook { maker: String },
     Hall { basket: [u8; 2], sell: bool, limit: u64, lots: u64 },
 }
 
@@ -1259,6 +1317,10 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
             let (after, paid) = fission_clmm::replay(&e.clmm_key, &m.clmm, &[ask(*sell, amount)?.into()]).ok_or(unserved)?;
             let paid = *paid.first().filter(|n| **n != 0).ok_or(unserved)?;
             Ok(json!({ "pays": dec(paid), "sqrtPrice": after.sqrt_price.to_string(), "crosses": after.tick.abs_diff(m.clmm.tick) }))
+        }
+        MarketQuote::OwnBook { maker } => {
+            let (at, ..) = own_book(e, &state.ledger, &key_of(&decode_hex_exact("an account", maker)?));
+            Ok(json!({ "address": hex::encode(address_of(&at)) }))
         }
         MarketQuote::Book { address, sell, amount } => {
             let b = m.books.get(&key_of(&decode_hex_exact("a book", address)?)).ok_or("no such book")?;

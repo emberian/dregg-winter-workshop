@@ -102,7 +102,7 @@ try {
   await rest.getByText(/Sells 50 tUSD at/).waitFor();
   await shot("book");
   await rest.getByRole("button", { name: "Take it out", exact: true }).click();
-  await until("the offer's end", async () => (await ask("/markets")).books.find(b => !b.house)?.slots.every(s => s.maker === 0));
+  await until("the offer's end", async () => (await ask("/markets")).books.every(b => b.house));
   step("an offer rested in a book of the account's own, and was taken out");
 
   for (const width of [390, 1280]) {

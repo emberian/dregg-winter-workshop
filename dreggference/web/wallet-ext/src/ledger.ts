@@ -339,10 +339,10 @@ export class Ledger {
       const avoid = (await this.activity()).flatMap(a => a.offer ? [a.offer.nullifier] : []);
       const p = await this.wallet.approve({ shieldedSwap: { of, sell, amount, least, until, to, avoid, gate: await this.#gate(node) } });
       const offer = { intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier), sell, amount: String(amount), least: String(least), until: String(until) };
-      const done = await node.desk<{ paid: string; left: string; commitment: string } | { waits: true }>("/swap", { offer: p.offer, until, spend: p.spend, payout: p.payout, change: p.change, admission: p.admission });
+      const done = await node.desk<{ paid: string; left: string; commitment: string } | { waits: true; met?: boolean }>("/swap", { offer: p.offer, until, spend: p.spend, payout: p.payout, change: p.change, admission: p.admission });
       const s = await this.#shielded(node, n), seq = this.#checked(n, s)!.seq, proved = `Proved on this device in ${String(p.spend).length / 2} bytes`;
       const [gives, wants] = sell ? ["units of asset " + of.asset, "lamports"] : ["lamports", "units of asset " + of.asset];
-      if ("waits" in done) return { offer, detail: `${proved}. The price has not reached your limit, so nothing is spent. The offer waits for it.` };
+      if ("waits" in done) return { offer, detail: `${proved}. ${done.met ? "The pool's price meets your limit, but the node found no one price for all the offers of this batch" : "The price has not reached your limit"}, so nothing is spent. The offer waits.` };
       const rest = BigInt(done.left) ? ` The price reached your limit part of the way: ${done.left} ${gives} came back.` : "";
       if (to !== undefined) return { seq, detail: `${proved}. The holder of the other address is paid ${done.paid} ${wants}, as the node says.${rest}` };
       const held = await this.wallet.holdings(s.of), got = held.find(h => h.commitment === done.commitment);
@@ -817,19 +817,14 @@ export class Ledger {
     });
   }
 
-  /** An offer that rests in an order book of the wallet's own, which is opened with the first one. Nothing of `qty` takes it out. */
+  /** An offer that rests in an order book of the wallet's own. The first one opens it, and it is closed when the last is out. Nothing of `qty` takes one out. */
   rest(ask: boolean, price: bigint, qty: bigint, slot?: number): Promise<Entry> {
     return this.#do(qty ? "Offer in an order book" : "Offer taken out", async () => {
       const { node, n, me, here } = await this.#pinned(), own = (m: Markets) => m.books.find(b => b.makers[0] === here), before = await node.state();
-      let m = await this.#markets(node), book = own(m);
-      if (!book) {
-        await this.#mine();
-        await node.market({ act: "open_book", maker: words(here) });
-        await this.#appears(async () => own(m = await this.#markets(node)));
-        book = own(m);
-        if (!book) throw new Error("The node opened a book and does not show it.");
-      }
-      const at = slot ?? book.slots.findIndex(s => s.maker === 0), address = book.address;
+      const m = await this.#markets(node), book = own(m);
+      if (!book && !qty) throw new Error("You have no book with an offer.");
+      const at = slot ?? (book ? book.slots.findIndex(s => s.maker === 0) : 0);
+      const address = book ? book.address : (await node.marketQuote<{ address: string }>({ venue: "own_book", maker: here })).address;
       if (at < 0) throw new Error("Your book has eight offers, and room for no more. Take one out first.");
       const got = await this.#venue<{ gained: [string, string]; filled: boolean; proof?: VenueProof }>(node, async () => {
         const a = await this.#mine(), until = BigInt((await node.next()).slot) + GOOD_FOR;

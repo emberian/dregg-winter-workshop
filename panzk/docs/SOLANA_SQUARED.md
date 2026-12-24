@@ -597,7 +597,7 @@ for baskets of three test goods. Each pool or book moves once a batch, by one pr
 for, and the first batch of the ledger after the hall's window resolves it with every order that waits, at one price a good. Nobody signs the result: the
 receiver checks the certificate, and that nobody is left out (Lean `PanZk.Zkvm.BasketStores`). The money is in the hall's account and each good in a store
 of its own, which moves only as a leg of the hall in the same transaction says. An owner has an account for each good, at the good's number.
-`keys/house.key` signs the house's orders, which answer everybody else's in the same batch of the hall, and its gifts of test money, once an account. The
+`keys/house.key` signs the house's orders, which answer everybody else's in the same batch of the hall, and its gifts of test money, once an account and less as their purse empties. The
 operator who has it could trade against orders it has seen: it is for test networks. Nobody can add liquidity to the pool: its proved program trades against
 ranges and has no step that changes them.
 
@@ -607,10 +607,10 @@ Answers are `{"ok": …}` or `{"error": "…"}`. What changes the ledger goes on
 | Request | Answer |
 |---|---|
 | `GET /network`, `GET /state` | What a wallet pins; the shielded account, the pool, the private offers that wait (`window`), the last clearing (`cleared`), and the last header with its certificate and a sample |
-| `POST /quote`, `/faucet`, `/swap`, `/exit` | As `solana-squared-desk` answers them; the last three once the batch is certified. An offer whose limit the price does not reach is answered `{waits, until}` and tried again when the price moves, until its last slot |
+| `POST /quote`, `/faucet`, `/swap`, `/exit` | As `solana-squared-desk` answers them; the last three once the batch is certified. An offer that the batch does not fill is answered `{waits, until, met}` and tried again when the price moves, until its last slot; `met` says that the pool alone would have paid its limit, and that the search for the batch's one price missed |
 | `GET /markets` | The pool with concentrated liquidity, the order books and the hall of baskets (`markets::view`): prices, offers, who waits, and the last batches of the hall with their certificates. `null` where the network began without them |
 | `POST /markets/quote` | What an order there would come to now, if nobody else came: `{venue: "clmm" \| "book" \| "hall", …}` |
-| `POST /market` | An act on them (`markets::MarketAct`), answered once the batch is certified: `order`, `quote`, `open_book`, `basket`, `collect`, `fund` |
+| `POST /market` | An act on them (`markets::MarketAct`), answered once the batch is certified: `order`, `quote`, `basket`, `collect`, `fund` |
 | `POST /submit` `{"kind": "shield", …}` | A public account's payment into private notes, on a network that has them. The payment is public |
 | `POST /renew` | A shielded note into a new one of its owner. It takes back an offer of the note that waits |
 | `POST /submit` | Any action. The operator's receipt, with its promise when the bond covers it |

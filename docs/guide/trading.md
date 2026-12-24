@@ -1,0 +1,141 @@
+# Trade from a program
+
+A committee's network can begin with four places to trade. All of them are for test tokens. `GET /network` says `"markets": true` where they are, and `GET /markets` shows them.
+
+| Place | How an order is filled | Request |
+|---|---|---|
+| The plain pool | At its price, in the next batch | `fission_order` at `/submit` |
+| The concentrated pool | Whole, at your least or better, or not at all | `order` at `/market` |
+| An order book | The same, against the offers of that one book | `order` at `/market` |
+| The hall | Together with every order of its batch, at one price a good | `basket` at `/market` |
+
+An order goes to the one place that it names. Nothing compares the places for you: ask `/markets/quote` at each.
+
+## Who is on the other side
+
+**The house** is a key that the network's operator has. It made the first liquidity, it has the offers of the first book, and it answers every batch of the hall in which somebody else has an order. It gives the test money too. A batch's orders are public before the batch is made, so whoever has that key could trade against orders it has seen. It is for test networks.
+
+**What a trade costs.** The concentrated pool and the books keep `feeParts` in 10,000 of what you give. A quote has that taken off already. Beside it you pay the network the `fee` that your order names, filled or not. Nobody can take the books' fees out yet.
+
+## The acts
+
+Post JSON to `/market` with an `act`. It answers when the batch is certified. Everything is signed with the account's Ed25519 key.
+
+| `act` | Fields | What is signed |
+|---|---|---|
+| `fund` | `signer_pubkey_hex`, `signature_hex` | The leg of your account that takes `gives` of the house's purse. Once an account, and good for one slot |
+| `order` | `venue`, `owner_key`, `signer_pubkey_hex`, `sell`, `amount`, `least`, `limit`, `fee`, `until`, `signature_hex` | `solana-squared.pool-order/v1` of the ledger, the venue, your account and seven words. With a `limit`, `solana-squared.limit-order/v1` of that digest and the limit's 16 bytes. The limit is a price that the venue may not be taken past: lamports for a million units in a book, and the square root of the price in Q64.64 in the pool |
+| `quote` | `book`, `owner_key`, `signer_pubkey_hex`, `slot`, `ask`, `price`, `qty`, `fee`, `until`, `signature_hex` | `solana-squared.quote/v1` of the ledger, the book, your account and nine words: asset, your number among the makers (1), slot, side, price, quantity, fee, last slot, nonce. A `qty` of zero takes the offer out |
+| `basket` | `signer_pubkey_hex`, `batch`, `limit`, `lots`, `sell`, `basket`, `salt_hex`, `fee`, `signature_hex` | The leg of your account that pays for the order. `basket` is the first and the last good, `limit` a level of the hall's prices |
+| `collect` | `signer_pubkey_hex`, `deposits`, `takes` | For each asset, that the deposits leave the hall and that your account takes them |
+
+`venue`, `book` and `owner_key` are roots: 32 bytes as four numbers. `sell` gives the token for SOL. `until` is the last slot that an order is good in, and the account's nonce makes it good once.
+
+**A book of your own.** An offer rests in a book until somebody takes it or you take it out. A book has eight places, for offers of its own maker. Your first offer opens yours: ask `/markets/quote` with `{"venue": "own_book", "maker": "<your account>"}` where it will be, and sign a `quote` for that address. When your last offer is out, the book is closed, and the next offer opens another.
+
+**The hall** takes orders for a few slots and is resolved in the first batch after. Its answer in `GET /markets` has the prices, every order with what it got, and the certificate that no lower prices clear. The web app checks that certificate in the browser (`dreggference/web/src/chain.ts`). Its orders are public from the moment they are paid for. What yours came to waits in the hall until you `collect` it.
+
+## Limits
+
+| | At once |
+|---|---|
+| Orders at one venue in a batch | 64 |
+| Books with an offer in them | 64 |
+| Orders in the hall, with those that nobody has collected | 512 |
+
+What you leave in the hall takes a place from others, so collect it.
+
+## A whole trade
+
+This makes an account, takes the test money and buys the token for a tenth of a SOL. It has the two hashes that the ledger uses: `digest`, TurboSHAKE256 of parts with their lengths, and `chain`, the same function over blocks of 32 bytes.
+
+```python
+# uv run --with pycryptodome --with pynacl order.py http://127.0.0.1:8080 me.seed
+import json, os, sys, time, urllib.error, urllib.request
+from Crypto.Hash import TurboSHAKE256
+from nacl.signing import SigningKey
+
+NODE = sys.argv[1]                                  # on a public network https://<host>/node
+if not os.path.exists(sys.argv[2]):
+    open(sys.argv[2], "xb").write(os.urandom(32))
+KEY = SigningKey(open(sys.argv[2], "rb").read())
+ME = bytes(KEY.verify_key)
+
+def ask(path, body=None):
+    r = urllib.request.Request(NODE + path, None if body is None else json.dumps(body).encode())
+    try:
+        a = json.load(urllib.request.urlopen(r, timeout=300))
+    except urllib.error.HTTPError as e:
+        a = json.load(e)
+    if "error" in a:
+        sys.exit(f"{path}: {a['error']}")
+    return a["ok"]
+
+def hashed(data, n):
+    return TurboSHAKE256.new(domain=0x1F, data=data).read(n)
+def digest(label, *parts):                          # each part after its length
+    return hashed(b"".join(len(p).to_bytes(8, "little") + p for p in (label.encode(), *parts)), 50)
+def block(*words):                                  # up to four words of 64 bits
+    return b"".join((w % 2**64).to_bytes(8, "little") for w in words).ljust(32, b"\0")
+def chain(*blocks):
+    x = bytes(32)
+    for b in blocks:
+        x = hashed(x + b, 32)
+    return x
+def root(b):                                        # 32 bytes as the four numbers that JSON has
+    return [int.from_bytes(b[i:i + 8], "little") for i in range(0, 32, 8)]
+def wide(b):                                        # 32 bytes as the 50 of a digest
+    return b + bytes(18)
+
+PLAIN = block(1)                                    # the state of an account that is a key's and nothing more
+def under(key):
+    return digest("solana-squared.vk.signer/v1", key)[:32]
+def account(key, number=0):
+    return chain(under(key), bytes(32), PLAIN, block(5, number))
+
+def gift(instance, house, asset, lamports, tokens, nonce, slot):
+    """What the owner signs to take the house's test money."""
+    here, purse = account(ME), account(house, 1)
+    salt = digest("solana-squared.house-gift/v1", wide(here))[:32]
+    tx = chain(hashed(salt + bytes(32), 32), purse, here)
+    return wide(chain(tx, here, PLAIN, block(lamports, asset, tokens), PLAIN, under(ME), instance, block(1, nonce, slot)))
+
+def order(instance, venue, asset, sell, amount, least, fee, until, nonce):
+    """What the owner signs of an order to the concentrated pool or a book."""
+    words = b"".join(n.to_bytes(8, "little") for n in (asset, int(sell), amount, least, fee, until, nonce))
+    return digest("solana-squared.pool-order/v1", wide(instance), wide(venue), wide(account(ME)), words)
+
+def main():
+    instance, here = bytes.fromhex(ask("/network")["instance"]), account(ME)
+    if ask("/light/account/" + here.hex()) is None:
+        ask("/submit", {"kind": "create_account", "vk": root(under(ME)), "commitment": root(PLAIN), "number": 0, "signer_pubkey_hex": ME.hex()})
+        while ask("/light/account/" + here.hex()) is None:
+            time.sleep(1)
+    nonce = lambda: int(ask("/light/account/" + here.hex())["nonce"])
+    m = ask("/markets")
+    asset, house = int(m["asset"]), bytes.fromhex(m["house"])
+    if here.hex() not in m["gives"]["to"]:
+        g = gift(instance, house, asset, int(m["gives"]["lamports"]), int(m["gives"]["tokens"]), nonce(), int(ask("/next")["slot"]))
+        ask("/market", {"act": "fund", "signer_pubkey_hex": ME.hex(), "signature_hex": KEY.sign(g).signature.hex()})
+    # A tenth of a SOL for the token, for at most half a percent less than the pool would pay now.
+    amount, fee = 100_000_000, 5_000
+    pays = int(ask("/markets/quote", {"venue": "clmm", "sell": False, "amount": str(amount)})["pays"])
+    least, until, pool = pays * 995 // 1000, int(ask("/next")["slot"]) + 20, bytes.fromhex(m["clmm"]["address"])
+    signed = KEY.sign(order(instance, pool, asset, False, amount, least, fee, until, nonce())).signature
+    print(ask("/market", {"act": "order", "venue": root(pool), "owner_key": root(here), "signer_pubkey_hex": ME.hex(), "sell": False, "amount": amount,
+                          "least": least, "fee": fee, "until": until, "signature_hex": signed.hex()}))
+
+if __name__ == "__main__":
+    main()
+```
+
+To check a client of your own without a network: with the key whose seed is 32 bytes of `61`, a house whose seed is 32 bytes of `62`, and the instance `block(1, 2, 3, 4)`,
+
+| | |
+|---|---|
+| Your account | `31f47dd60f84952de293e075011f9c6623fe2e1f3ba111a6fed5d99daa6c0332` |
+| The house's purse | `63af55c936a715e30dc1af253d168e1cb0055ea0394b7bea18d9180be832b1dd` |
+| `gift(…, 7777, 3_000_000_000, 500_000_000, 0, 9)` | `e11dfc7956cdc3752705afafafa15c867869f115316dfca9b9b35623c3d8b35c000000000000000000000000000000000000` |
+| `order(…, d1d1…d1, 7777, False, 100_000_000, 22_000_000, 5_000, 29, 1)` | `736be77ddd2eb2e87ceb772b180c30d31e2bf6f7c6315725114cc3b835f32a1d03ff2021319bb406e3cd213a222507ece7d5` |
+
+The node's tests compute the same (`the_guide_s_client_signs_what_the_node_checks`). The wallet's Rust for these digests is `dreggference/web/wallet-ext/wallet-wasm/src/market.rs`, and the acts' type is `MarketAct` in `panzk/crates/solana-squared-node/src/markets.rs`.
