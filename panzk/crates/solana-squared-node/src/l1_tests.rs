@@ -561,9 +561,9 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     let (mut n, ledger, keys) = step_net(|m| m.execution.clone());
     let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
     let (vk_words, proof_words) = (proof.key(&programs).unwrap(), proof.words().unwrap());
-    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: "small".into(), floors_enabled: false };
+    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: "small".into() };
     assert!(execution_name(&n.manifest).unwrap_err().contains("does not name its sealed key"));
-    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: format!("small:{}", hex::encode(sealed_key_digest(&vk_words))), floors_enabled: false };
+    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: format!("small:{}", hex::encode(sealed_key_digest(&vk_words))) };
 
     let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
     assert_eq!(room_name(room), ROOMS[0].0);
@@ -722,7 +722,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     use crate::wire::{ProverJob, ProverOutput, encode_proving_tape};
 
     let dir = tempfile::tempdir().unwrap();
-    let execution = L1ExecutionKind::L1ZkProof { room: "open".into(), floors_enabled: false };
+    let execution = L1ExecutionKind::L1ZkProof { room: "open".into() };
     let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 1, slot_len: 1, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
     let made = generate_cluster_configs(&options).unwrap();
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
@@ -828,7 +828,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
 
     const SOL: u64 = 1_000_000_000;
     let dir = tempfile::tempdir().unwrap();
-    let execution = L1ExecutionKind::L1ZkProof { room: "open".into(), floors_enabled: false };
+    let execution = L1ExecutionKind::L1ZkProof { room: "open".into() };
     let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 1, slot_len: 1, execution, ..KeygenOptions::new(dir.path().join("net")) };
     let made = generate_cluster_configs(&options).unwrap();
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
@@ -1187,7 +1187,7 @@ mod by_last_proof {
 
         /// A new L1 in the slot after the vault's first, whose vault names `key`, with the deposit the batch takes in, and the batch's header.
         fn open(&mut self, so: &[u8], key: &[u8; 32]) -> (InMemoryLiteSvmL1, Header) {
-            self.n.manifest.execution = L1ExecutionKind::L1ZkProof { room: format!("small:{}", hex::encode(key)), floors_enabled: false };
+            self.n.manifest.execution = L1ExecutionKind::L1ZkProof { room: format!("small:{}", hex::encode(key)) };
             let l = bootstrap_l1(&self.n.manifest, so, &self.n.keys).unwrap();
             l.warp_slots(self.n.manifest.slot_len).unwrap();
             l.rpc.add_program(&CHECKER, &self.checker).unwrap();

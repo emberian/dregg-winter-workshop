@@ -2907,7 +2907,7 @@ mod tests {
         use oblivious_naming::job::Job;
         use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
         let dir = tempfile::tempdir().unwrap();
-        let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into(), floors_enabled: false };
+        let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into() };
         let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
         let m = generate_cluster_configs(&options).unwrap().manifest;
         let env = |n: u8| Env::new(&m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();
@@ -2960,7 +2960,7 @@ mod tests {
         use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
         use panzk_zkvm::solana_squared::collection::{CollectionKey, Given, NewPiece, STUDIO, Secret};
         let dir = tempfile::tempdir().unwrap();
-        let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into(), floors_enabled: false };
+        let execution = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into() };
         let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
         let m = generate_cluster_configs(&options).unwrap().manifest;
         let env = |n: u8| Env::new(&m, [n; 32], None, &dir.path().join(n.to_string())).unwrap();

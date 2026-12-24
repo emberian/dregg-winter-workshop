@@ -59,8 +59,6 @@ pub enum L1ExecutionKind {
     /// L1 verifies transparent `SemVm` proofs over `GF(2^192)` (`CHECK_*`) and establishes claims (`CLAIMS_*`).
     L1ZkProof {
         room: String,
-        #[serde(default)]
-        floors_enabled: bool,
     },
 }
 

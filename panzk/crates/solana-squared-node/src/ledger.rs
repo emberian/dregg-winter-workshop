@@ -682,15 +682,26 @@ impl User {
         ask(&format!("{}/act", self.to), Some(&serde_json::to_value(a).map_err(|e| e.to_string())?))
     }
 
-    /// Make the account of the key `vk`, in the state `commitment`: its address.
+    /// Make the account of the key `vk`, in the state `commitment`, and wait until the network has it: its address. One that is there already is as good.
     fn make(&self, vk: Root, commitment: Root, number: u64, signer: Option<String>) -> Result<Root, String> {
+        let at = home_of(&vk, None, &commitment, number);
+        if self.net.account(&self.path, &at).is_ok() {
+            return Ok(at);
+        }
         if self.path.is_empty() {
             let a = MempoolAction::CreateAccount { vk, commitment, number, signer_pubkey_hex: signer };
             ask(&format!("{}/submit", self.to), Some(&serde_json::to_value(&a).map_err(|e| e.to_string())?))?;
         } else {
             self.act(&Act::Open { vk, commitment, number })?;
         }
-        Ok(home_of(&vk, None, &commitment, number))
+        let begun = Instant::now();
+        while begun.elapsed() < TO_SETTLE {
+            if self.net.account(&self.path, &at).is_ok() {
+                return Ok(at);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Err(format!("the account {} was asked for, and no batch has it after {} s", hex_of(&at), TO_SETTLE.as_secs()))
     }
 
     /// Open this key's account in the ledger.

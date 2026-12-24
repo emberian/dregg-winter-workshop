@@ -36,6 +36,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `POST /names/key`, `/names/ask` | yes | A reader's key for private look-ups, and one encrypted query |
 | `GET /studio`, `/studio/whole` | yes | The studio's generative pieces: their commitment, with the account whose state has it; and all of them |
 | `GET /studio/proof/<100 hex>` | yes | The mint of the piece with that process digest, with its proof, if it went through this node |
+| `GET /ledger/<account>/<account>/…` | yes | A ledger inside this one that settles by its own proof, by the accounts that lead to it, with its whole state ([Ledgers inside ledgers](ledgers.md)) |
 | `GET /child/<number>` | yes | A ledger that settles in this one, with its whole state |
 | `GET /credentials`, `/credentials/tree`, `/credentials/sets` | yes | The [credentials](credentials.md) that the network's faucet, poll and gated pool take: issuer, eras and offers; every leaf of the issuer's tree, from which a holder makes its own path; the clean and the bad set of notes |
 | `GET /credentials/claim/<tag>` | no | Whom the faucet owes for a tag that claimed: `{window, to}` |
@@ -135,6 +136,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `treasury_create`, `treasury_pay`, `treasury_upgrade` | no | A treasury under a floor. No command sends these: they are for a client that you write |
 | `reserve_blind_ticket`, `submit_blind_order` | no | Sealed orders |
 | `settle_child` | at `/improve` | `child`, `message_hex`, `signatures_hex`: a message of this ledger that sends accounts down or takes them up; `arrivals`, `calls`: the data of those that go down, and the child's own messages; `batch_hex`: the proof. Anybody may send it |
+| `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `under_hex`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-node/src/below.rs` says what each is |
 | `private_l3_settle` | no | A batch of a private child ledger. No command sends this |
 | `across_instances` | no | One step of an exchange between ledgers that do not know each other |
 | `shielded_faucet`, `shielded_swap`, `shielded_exit`, `shielded_renew` | no | What `/faucet`, `/swap`, `/exit` and `/renew` make |

@@ -12,7 +12,7 @@ Solana² ledger  sequencer or producers → committee → provers → whoever se
 Child ledger    an account of Solana² whose state is another ledger's root
 ```
 
-A child settles only in a vault that settles by a quorum's signatures. One that settles by a proof does not check a child's proof among a batch's claims yet, so a rollup that nobody's word stands behind has no rollups inside it today.
+In a vault that settles by a proof, a child settles by its own proof: Solana checks one for each ledger that a batch is of, at any depth, and takes nobody's word for a child either ([Ledgers inside ledgers](ledgers.md)). Such a child has accounts under keys. In a vault that settles by a quorum's signatures the committee checks a child's proof, and the child runs Solana programs.
 
 * The **vault** is an account of the program `solana-squared-sbf`. It takes deposits into a queue, settles batches in order, and pays the exits that a settled batch names.
 * The **ledger** has accounts under keys (hash-based one-time keys, Ed25519, circuits, treasuries) and accounts of Solana programs that came down. Every member of the committee runs such a program again for each message; no proof is made of its run.

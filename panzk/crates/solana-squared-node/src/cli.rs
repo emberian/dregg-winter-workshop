@@ -506,7 +506,7 @@ impl From<ExecutionArg> for L1ExecutionKind {
         match a {
             ExecutionArg::CommitteeFastPath => L1ExecutionKind::CommitteeFastPath,
             ExecutionArg::StepLedgerRun => L1ExecutionKind::StepLedgerRun,
-            ExecutionArg::L1Proof => L1ExecutionKind::L1ZkProof { room: ROOM.into(), floors_enabled: false },
+            ExecutionArg::L1Proof => L1ExecutionKind::L1ZkProof { room: ROOM.into() },
         }
     }
 }
@@ -1174,7 +1174,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         for (name, w) in KEY_FILES.iter().zip(&words) {
             fs::write(dir.join(name), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{name}: {e}"))?;
         }
-        manifest.execution = L1ExecutionKind::L1ZkProof { room: named, floors_enabled: false };
+        manifest.execution = L1ExecutionKind::L1ZkProof { room: named };
     }
 
     let me = std::env::var("USER").unwrap_or_else(|_| "solana-squared".into());
