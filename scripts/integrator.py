@@ -24,7 +24,7 @@ Two machines, one script:
   After a batch, one of these when it is an hour old: the checks of the standalone workspaces, the wasm crates
   and the odd feature sets.
 * hbox, thread batch: the same for the gates of class heavy, those that need the GPU or a file of hbox's
-  /tank, those of a feature set and those that need more memory than forge has.
+  /tank and those that need more memory than forge has. Either machine builds one of its feature sets after a batch.
 * both, slow workers: gates of over 90 seconds and the heavy ones, as memory allows, from hard links to their
   executables and Solana programs, beside the batches.
 * the Mac: carries requests from the bus (`test <crate> [target] <filters...>`, one run in the next batch)
@@ -1185,6 +1185,18 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
             S["gates"].pop(g["id"], None)
 
 
+def for_hbox(g):
+    """It needs hbox's memory, its GPU, its /tank, or for its build the shader compiler that is only there."""
+    return g["class"] == "heavy" or on_gpu(g["line"]) or bool(on_tank(g["env"])) or "vulkan" in g["features"]
+
+
+def due_set():
+    """The feature set of this machine's gates longest without a build, when that is FEATURES_S ago."""
+    sets = {f"{g['crate']} {g['features']}" for g in gate_rows(GATE / "src") if g.get("features") and not g.get("request") and for_hbox(g) != FORGE}
+    k = min(sorted(sets), key=lambda k: S["wide"].get(k, 0), default=None)
+    return k if k and time.time() - S["wide"].get(k, 0) > FEATURES_S else None
+
+
 def rev():
     """When a stored artifact last changed."""
     return S["emitted"] and (S["emitted"].get("rev") or S["emitted"]["at"])
@@ -1218,6 +1230,13 @@ def batch_loop():
                 doing("batch", "waiting for requests, or for the tests to end")
                 TESTS[0].join(5)
                 continue
+            if then and then[0] == "features":                   # one set after each batch
+                then.pop(0)
+                k = due_set()
+                if k:
+                    S["wide"][k] = time.time()
+                    batch(pick, wide=k)
+                continue
             if then:
                 then.pop(0)
                 diff = changed(S["alone"], pick) if S["alone"] else None
@@ -1233,10 +1252,10 @@ def batch_loop():
             waits = not FORGE and any(g.get("queued") for g in S["gates"].values()) and time.time() - began < WIDE_S
             if not FORGE and (waits or pick == last):
                 # Nothing new, or the heavy gates of the last batch still run: one feature set, the one longest without a build.
-                sets = sorted({f"{g['crate']} {g['features']}" for g in gate_rows(GATE / "src") if g.get("features")}, key=lambda k: S["wide"].get(k, 0))
-                if sets and time.time() - S["wide"].get(sets[0], 0) > FEATURES_S:
-                    S["wide"][sets[0]] = time.time()
-                    batch(pick, wide=sets[0])
+                k = due_set()
+                if k:
+                    S["wide"][k] = time.time()
+                    batch(pick, wide=k)
                     continue
             if waits:
                 doing("batch", "idle: the heavy gates of the last batch still run")
@@ -1248,7 +1267,7 @@ def batch_loop():
                 continue
             if batch(pick):
                 last = pick
-                then = ["checks", "alone"] if FORGE else []
+                then = ["checks", "alone", "features"] if FORGE else []
         except Exception:
             log("batch: " + traceback.format_exc()[-2500:])
             doing("batch", "failed; see runner.log")
@@ -1308,9 +1327,9 @@ def batch(c, wide=None, asked=False, alone=False):
         record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
     # A feature set rebuilds its crate and what it depends on, so its gates have a batch of their own, at
     # most once in FEATURES_S, beside the heavy gates of the last batch.
-    # hbox takes what needs its memory, its GPU, its /tank or, for the builds of feature sets, its disk; forge the rest.
+    # hbox takes what needs its memory, its GPU or its /tank; forge the rest.
     away = set(json.loads((LOOP / "extra.json").read_text())) if (LOOP / "extra.json").exists() else set(S["elsewhere"])
-    big = [g for g in good if (g["class"] == "heavy" or on_gpu(g["line"]) or on_tank(g["env"]) or g["features"] or g["id"] in away) and not g.get("request")]
+    big = [g for g in good if (for_hbox(g) or g["id"] in away) and not g.get("request")]
     good = [g for g in good if g not in big] if FORGE else big
     with LOCK:
         mine = {g["id"] for g in good} | {g["id"] for g, _ in bad if FORGE}
