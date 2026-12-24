@@ -11,6 +11,7 @@
 use crate::memory::{Head, Token, MAX_WIDTH};
 use dreggference_qwen_verify::luts::PublicLuts;
 use dsig_projection::mxfp4::BIAS;
+use dsig_projection::mxfp4_dot::Rebased;
 use dsig_projection::release::{select_top_k, MatrixId, MatrixShape, DENSE};
 
 /// Binary places of an activation.
@@ -105,6 +106,27 @@ impl Shape {
 /// integers in units of `2^-(PLACES + WEIGHT_PLACES)`.
 pub trait Products {
     fn product(&mut self, id: MatrixId, x: &[i16]) -> Result<Vec<i64>, String>;
+}
+
+/// Rows of `MXFP4` blocks for one matrix of the network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockRows {
+    pub id: MatrixId,
+    pub raw: Vec<u8>,
+}
+
+/// `x W^T` in BF16 for rows of blocks, each value rounded once from the exact sum (Lean `Mxfp4Dot.rounded`): the
+/// matrix products of a network that runs in `MXFP4`. What such a network does between them is not here.
+pub fn block_products(shape: &Shape, calls: &[BlockRows], from: &mut impl Products) -> Result<Vec<Vec<u16>>, String> {
+    let one = |c: &BlockRows| {
+        let (rows, cols) = shape.matrix(c.id).ok_or("no such matrix")?;
+        let x = Rebased::new(cols, &c.raw).map_err(|e| e.to_string())?;
+        if x.parts() == 0 {
+            return Err("no rows".to_string());
+        }
+        x.round(&from.product(c.id, &x.x)?, rows).map_err(|e| e.to_string())
+    };
+    calls.iter().map(one).collect()
 }
 
 /// SiLU and sigmoid over activations. The verifier of the 24-layer receipt computes the same tables, in integers.

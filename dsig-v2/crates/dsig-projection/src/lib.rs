@@ -5,6 +5,7 @@
 //! rows of `X`. What a weight is stored as is a [`WeightFormat`]: it decodes a tile of blocks and folds
 //! the tile's rows by a table of challenges ([`Tile::bind_rows`]), which is the only pass over the
 //! weights the prover makes. [`mxfp4`] is the OCP microscaling format; `bonsai_model` has `PTQ1_0`.
+//! [`mxfp4_dot`] has the rows of `X` in that format too, and the products rounded to BF16.
 //!
 //! * [`release`]: a Merkle tree over the tiles of a release, proofs one tile at a time, and routed
 //!   mixture-of-experts blocks that touch only the experts some token was routed to.
@@ -18,6 +19,7 @@
 
 pub mod folded;
 pub mod mxfp4;
+pub mod mxfp4_dot;
 pub mod release;
 
 use dsig_field::fp::reduce128;

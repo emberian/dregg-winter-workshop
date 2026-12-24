@@ -123,6 +123,12 @@ root = "EmitPool5"
 name = "emit-moe-private"
 root = "EmitMoePrivate"
 
+# Products of MXFP4 rows rounded to BF16 by Dreggference.Moe.Mxfp4Dot, for dreggference-moe-verify:
+# `mxfp4-dot-vectors FILE`.
+[[lean_exe]]
+name = "mxfp4-dot-vectors"
+root = "Mxfp4DotVectors"
+
 # The Flappy DREGGon run attestation circuit (Dreggference.FlappyRunSlabEmit) that
 # flappy-dreggon/wasm loads:
 # `emit-flappy-run ../flappy-dreggon/wasm/descriptors/flappy_run_v1.slbc`.

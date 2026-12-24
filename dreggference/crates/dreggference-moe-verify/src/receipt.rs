@@ -10,6 +10,9 @@
 //! * [`Root::Tiles`]: it holds a root over the weights' tiles and can read them. It passes once over each
 //!   matrix that was used.
 //!
+//! A receipt can also be for the matrix products alone of a network that runs in `MXFP4`: activations in blocks,
+//! outputs in BF16 ([`Run::of_blocks`], [`verify_blocks`]).
+//!
 //! A sumcheck speaks of residues. They are the integers when both sides are below `p / 2`: products are
 //! bounded as they are decoded, and [`exact`] bounds the true ones by the magnitude the release names.
 
@@ -23,7 +26,7 @@ use dsig_projection::release::{
 };
 use dsig_projection::{fp_from_i64, Fp, Transcript, WeightFormat};
 
-use crate::net::{forward, Products, Shape, Tables};
+use crate::net::{block_products, forward, BlockRows, Products, Shape, Tables};
 
 /// Claimed products are strictly below `P61 / 2` in magnitude, and so are true ones (`Dreggference.Moe.Mxfp4.maxAbs`).
 pub const MAX_ABS: u64 = dsig_projection::P61 / 2;
@@ -249,13 +252,29 @@ impl Rows {
 
 /// `context` is whatever the receipt is to be good for and nothing else. Everything a proof below depends on
 /// but its own rows is absorbed here; each proof absorbs its rows.
-fn transcript(release: &Release, tables: &Tables, context: &Word, x: &[i16]) -> Transcript {
+fn transcript(release: &Release, tables: &Tables, context: &Word, asked: &Asked<'_>) -> Transcript {
     let mut tr = Transcript::new(DOMAIN);
     tr.absorb_bytes(b"release", &release.to_bytes());
     tr.absorb_bytes(b"tables", &tables.bytes().collect::<Vec<_>>());
     tr.absorb_bytes(b"context", context);
-    tr.absorb_bytes(b"requests", &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    match asked {
+        Asked::Requests(x) => tr.absorb_bytes(b"requests", &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()),
+        Asked::Blocks(calls) => {
+            tr.absorb_u64(b"block-products", calls.len() as u64);
+            for c in *calls {
+                tr.absorb_bytes(b"matrix", &[c.id.layer, c.id.slot, c.id.expert].map(u32::to_le_bytes).concat());
+                tr.absorb_bytes(b"blocks", &c.raw);
+            }
+        }
+    }
     tr
+}
+
+/// What a receipt answers.
+#[derive(Clone, Copy)]
+enum Asked<'a> {
+    Requests(&'a [i16]),
+    Blocks(&'a [BlockRows]),
 }
 
 /// How a prover holds the weights' commitment.
@@ -275,8 +294,8 @@ impl Prover<'_> {
 }
 
 /// A run of the network, before its proof.
-pub struct Run {
-    pub outputs: Vec<i64>,
+pub struct Run<O = Vec<i64>> {
+    pub outputs: O,
     steps: Vec<Step>,
 }
 
@@ -300,17 +319,42 @@ impl Run {
         Ok(Run { outputs, steps: from.steps })
     }
 
+    /// Prove the run of `x`.
+    pub fn prove<S: BlockSource<Format = Mxfp4>>(
+        self, shape: &Shape, tables: &Tables, prover: Prover<'_>, source: &S, context: &Word, x: &[i16],
+    ) -> Result<Receipt, String> {
+        self.proved(shape, tables, prover, source, context, Asked::Requests(x))
+    }
+}
+
+impl Run<Vec<Vec<u16>>> {
+    /// The products of rows of blocks with the network's matrices, in BF16.
+    pub fn of_blocks<S: BlockSource<Format = Mxfp4>>(shape: &Shape, source: &S, calls: &[BlockRows], log_cells: usize) -> Result<Self, String> {
+        shape.check()?;
+        let mut from = Compute { shape, source, log_cells, steps: Vec::new() };
+        let outputs = block_products(shape, calls, &mut from)?;
+        Ok(Run { outputs, steps: from.steps })
+    }
+
+    /// Prove the products of `calls`.
+    pub fn prove_blocks<S: BlockSource<Format = Mxfp4>>(
+        self, shape: &Shape, tables: &Tables, prover: Prover<'_>, source: &S, context: &Word, calls: &[BlockRows],
+    ) -> Result<Receipt, String> {
+        self.proved(shape, tables, prover, source, context, Asked::Blocks(calls))
+    }
+}
+
+impl<O> Run<O> {
     /// The matrices it used, by name.
     pub fn used(&self) -> Vec<MatrixId> {
         self.steps.iter().map(|s| s.id).collect()
     }
 
-    /// Prove the run of `x`.
-    pub fn prove<S: BlockSource<Format = Mxfp4>>(
-        self, shape: &Shape, tables: &Tables, prover: Prover<'_>, source: &S, context: &Word, x: &[i16],
+    fn proved<S: BlockSource<Format = Mxfp4>>(
+        self, shape: &Shape, tables: &Tables, prover: Prover<'_>, source: &S, context: &Word, asked: Asked<'_>,
     ) -> Result<Receipt, String> {
         let release = Release { shape: *shape, root: prover.root() };
-        let mut tr = transcript(&release, tables, context, x);
+        let mut tr = transcript(&release, tables, context, &asked);
         let rows = Rows::new(shape, &self.steps);
         let proof = match prover {
             Prover::Groups(g) => {
@@ -337,14 +381,36 @@ pub fn verify<S: BlockSource<Format = Mxfp4>>(
     if x.len() > MAX_WINDOW * shape.d {
         return Err("too many requests for one receipt".into());
     }
+    accept(release, tables, source, context, Asked::Requests(x), receipt, |from| forward(shape, tables, x, from))
+}
+
+/// Check a receipt of [`Run::prove_blocks`] for `calls`: the products in BF16.
+pub fn verify_blocks<S: BlockSource<Format = Mxfp4>>(
+    release: &Release, tables: &Tables, source: Option<&S>, context: &Word, calls: &[BlockRows], receipt: &Receipt,
+) -> Result<Vec<Vec<u16>>, String> {
+    let shape = &release.shape;
+    shape.check()?;
+    let rows = |c: &BlockRows| shape.matrix(c.id).map_or(0, |(_, cols)| c.raw.len() / Mxfp4::block_bytes(1, cols));
+    if calls.iter().any(|c| rows(c) > MAX_WINDOW) {
+        return Err("too many rows for one receipt".into());
+    }
+    accept(release, tables, source, context, Asked::Blocks(calls), receipt, |from| block_products(shape, calls, from))
+}
+
+/// Run `network` on the receipt's products, then check them.
+fn accept<S: BlockSource<Format = Mxfp4>, O>(
+    release: &Release, tables: &Tables, source: Option<&S>, context: &Word, asked: Asked<'_>, receipt: &Receipt,
+    network: impl FnOnce(&mut Claimed<'_>) -> Result<O, String>,
+) -> Result<O, String> {
+    let shape = &release.shape;
     let mut from = Claimed { shape, from: receipt.products.iter(), steps: Vec::new() };
-    let outputs = forward(shape, tables, x, &mut from)?;
+    let outputs = network(&mut from)?;
     if from.from.next().is_some() {
         return Err("the receipt has products the network did not ask for".into());
     }
     let steps = from.steps;
     let rows = Rows::new(shape, &steps);
-    let mut tr = transcript(release, tables, context, x);
+    let mut tr = transcript(release, tables, context, &asked);
     let bounded = |i: usize, magnitude: Option<u64>| {
         let cols = shape.matrix(steps[i].id).expect("a matrix of the network").1;
         if magnitude.is_some_and(|m| exact(&steps[i].x, cols, m)) { Ok(()) } else { Err("the weights are too large for exact products") }

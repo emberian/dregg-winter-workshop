@@ -14,6 +14,8 @@ NaN (255). A block's 32 products sum to a small integer (`dot32_bound`) times `2
 * `bf16_iff`: the integer rounds once, to the nearest BF16, ties to even, subnormals and infinity included; `Bf16Of` says so without a
   logarithm or a division. `rounded_iff`: so does the fast path's.
 * `cancelled`: the sums cancel exactly where a sum in floating point would lose the rest.
+* `rebased_exact`: a row as integers over bases of its blocks' own choosing, against weights in their one unit, has the same sum. It is
+  how a proof about integer products speaks of blocks (`dsig_projection::mxfp4_dot`).
 * `code_histogram`: weights against codes, by seven totals and their signs.
 * `routed_sum`: experts summed over an accepted top-`k` set (`Dsig.Infer.SparseMoeRouting`) are all of them with the others' gates zero.
 -/
@@ -79,6 +81,47 @@ theorem exact_eq_elements (xs ws : List Block) : exact xs ws = (List.zipWith (fu
   congr 1
   funext i s
   rw [Int.mul_assoc, Int.mul_assoc, Int.mul_left_comm (twice (w.code i))]
+
+/-! ## In parts -/
+
+/-- An element in units of `2^(base - 128)`. -/
+def Block.over (b : Block) (base : Nat) (i : Fin 32) : Int := twice (b.code i) * 2 ^ (b.scale.toNat - base)
+
+/-- One pair of a row in parts: its integers' product, and the shift of its part. A block of zeros may have any scale. -/
+theorem over_product (x w : Block) (base : Nat) (hx : base ≤ x.scale.toNat ∨ ∀ i, twice (x.code i) = 0)
+    (hw : bias ≤ w.scale.toNat ∨ ∀ i, twice (w.code i) = 0) :
+    Fin.foldr 32 (fun i s => Block.over x base i * w.weight i + s) 0 * 2 ^ (base + bias) = dot32 x w * 2 ^ (x.scale.toNat + w.scale.toNat) := by
+  rw [dot32, foldr_mul, foldr_mul]
+  congr 1
+  funext i s
+  congr 1
+  unfold Block.over Block.weight
+  rcases hx with hx | hx
+  · rcases hw with hw | hw
+    · have ex : (2 : Int) ^ x.scale.toNat = 2 ^ (x.scale.toNat - base) * 2 ^ base := by rw [← Int.pow_add, Nat.sub_add_cancel hx]
+      have ew : (2 : Int) ^ w.scale.toNat = 2 ^ (w.scale.toNat - bias) * 2 ^ bias := by rw [← Int.pow_add, Nat.sub_add_cancel hw]
+      rw [Int.pow_add, Int.pow_add, ex, ew]
+      ac_rfl
+    · simp [hw i]
+  · simp [hx i]
+
+/-- **The sum in parts.** `base` says which part a block is in: the sum over the blocks is one of additions, so it may be taken part by part. -/
+theorem rebased_exact (base : Block → Nat) : ∀ (xs ws : List Block),
+    (∀ x ∈ xs, base x ≤ x.scale.toNat ∨ ∀ i, twice (x.code i) = 0) →
+    (∀ w ∈ ws, bias ≤ w.scale.toNat ∨ ∀ i, twice (w.code i) = 0) →
+    (List.zipWith (fun x w => Fin.foldr 32 (fun i s => Block.over x (base x) i * w.weight i + s) 0 * 2 ^ (base x + bias)) xs ws).sum
+      = exact xs ws
+  | [], _, _, _ => by simp [exact, products, sumFrom]
+  | _ :: _, [], _, _ => by simp [exact, products, sumFrom]
+  | x :: xs, w :: ws, hx, hw => by
+    have ih := rebased_exact base xs ws (fun y h => hx y (List.mem_cons_of_mem _ h)) fun y h => hw y (List.mem_cons_of_mem _ h)
+    have e : exact (x :: xs) (w :: ws) = dot32 x w * 2 ^ (x.scale.toNat + w.scale.toNat) + exact xs ws := rfl
+    rw [List.zipWith_cons_cons, List.sum_cons, ih, e, over_product x w _ (hx x List.mem_cons_self) (hw w List.mem_cons_self)]
+
+/-- A block within 11 binades of its base is 16-bit integers. -/
+theorem over_bound (b : Block) (base : Nat) (h : b.scale.toNat ≤ base + 11) (i : Fin 32) : (Block.over b base i).natAbs < 2 ^ 15 := by
+  rw [Block.over, Int.natAbs_mul, Int.natAbs_pow]
+  exact Nat.lt_of_le_of_lt (Nat.mul_le_mul (twice_bound _) (Nat.pow_le_pow_right (by decide) (show _ ≤ 11 by omega))) (by decide)
 
 /-! ## In 64 bits -/
 
@@ -336,7 +379,7 @@ theorem routed_sum {g : Nat → Int} {E k : Nat} {S R : List Nat} {t : Nat} (hk 
 
 end Routed
 
-#assert_std_axioms dot32_bound exact_eq_elements fast_exact bf16_iff rounded_iff dot32_extremes cancelled not_fast bf16_boundaries
+#assert_std_axioms dot32_bound exact_eq_elements over_product rebased_exact over_bound fast_exact bf16_iff rounded_iff dot32_extremes cancelled not_fast bf16_boundaries
   twice_signed code_histogram routed_sum
 
 end Dreggference.Moe.Mxfp4Dot
