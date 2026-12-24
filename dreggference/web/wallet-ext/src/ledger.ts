@@ -4,13 +4,14 @@
 //
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
-import { type Contract, type HallResult, type Markets, type Agent, Node, type NodeBatch, type NodeState, Solana, U64, Unanswered, type VenueProof, words } from "./node.ts";
+import { type Contract, type HallResult, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, Solana, U64, Unanswered, type VenueProof, words } from "./node.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
 import type { Holding, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
 import { address32, base58, hex, unhex } from "./wire.ts";
+import { type WayOut, withPage } from "./wayout.ts";
 
 type Checked = { seq: string; postState: string; signers: number; soundnessBits: number };
 /** An account under a header of the committee's. */
@@ -160,7 +161,8 @@ export class Ledger {
     return c;
   }
 
-  async #account(address: string): Promise<Shown | null> {
+  /** `keeps`: it is the wallet's own, and what was checked of it is kept for the day the network is gone. */
+  async #account(address: string, keeps = false): Promise<Shown | null> {
     const { n, node } = await this.#sides(), a = await node.account(address), me = this.wallet.account?.publicKey;
     if (a === null) return null;
     const oneTime = me !== undefined && (n.oneTime || a.escape.one_time) ? await this.wallet.oneTimeKey() : undefined;
@@ -168,14 +170,26 @@ export class Ledger {
     if (!opening) throw new Error("The node does not open the account.");
     const shown = this.wallet.core.call<Shown>({ verifyAccount: { anchor: n.anchor, me, oneTime, account: { address, opening,
       held: a.owner_hex === null ? null : { owner: a.owner_hex, data: a.data_hex, number: a.number } } } }, unhex(a.package_hex));
+    // The account is good whether or not this browser has room to keep it.
+    if (keeps) await this.#keepsWayOut(n.vault, address, a).catch(() => {});
     // What an account that left leaves behind: an address where nothing is.
     return shown.plain && shown.lamports === "0" ? null : shown;
+  }
+
+  async #keepsWayOut(vault: string, address: string, a: NodeAccount): Promise<void> {
+    const now = withPage(await this.#lists.get("way-out") as WayOut | undefined, vault, address, a);
+    if (now) await this.#lists.set("way-out", now);
+  }
+  /** What takes the wallet's account out of a frozen vault with nobody's help but Solana's, of the last batches that this wallet saw. */
+  async wayOut(): Promise<WayOut | undefined> {
+    const { n } = await this.#sides(), w = await this.#lists.get("way-out") as WayOut | undefined;
+    return w?.vault === n.vault ? w : undefined;
   }
 
   /** The wallet's public account; or, on a network that runs Solana programs, its Solana account there. */
   async #own(): Promise<Shown | null> {
     const { n, me, here } = await this.#pinned();
-    return await this.#account(here) ?? (n.solana === null ? null : await this.#account(me));
+    return await this.#account(here, true) ?? (n.solana === null ? null : await this.#account(me, true));
   }
 
   async #settled(n: Network, solana: Solana): Promise<{ settled: string; data: Uint8Array }> {

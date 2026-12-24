@@ -76,6 +76,8 @@ mod bounty;
 mod credentials;
 #[path = "multi_node/faults.rs"]
 mod faults;
+#[path = "multi_node/follow.rs"]
+mod follow;
 #[path = "multi_node/names.rs"]
 mod names;
 #[path = "multi_node/outside.rs"]

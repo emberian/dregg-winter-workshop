@@ -126,4 +126,4 @@ solana-squared escape   --manifest network.toml --payer-key <key> --address <acc
 * `claim` pays what a settled batch paid out.
 * `escape` pays an account out of the last settled state. Lamports of a Solana address go to that address on nobody's word. For an account under a key, add `--to <address>` and either `--signer-key <Ed25519 key>` or `--one-time-key <seed file>`. The same takes out lamports that came to the key's address before its account was made. The last of a seed's one-time keys signs this, so use it for one address alone.
 
-`escape` asks a light client of the manifest for the account's path. Keep one running, or keep its `wal/batches`, until everybody has left. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone).
+`escape` asks a light client of the manifest for the account's path. Keep one running until everybody has left. Where there is none, `--from <url>` asks [a follower](following.md), which anybody can run, and `--kept <file>` goes by what the holder kept. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone).

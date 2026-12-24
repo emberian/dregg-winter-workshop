@@ -244,6 +244,9 @@ pub enum Commands {
         #[arg(long, default_value = "127.0.0.1:18992")]
         bind_addr: String,
     },
+    /// Follow a network from outside and keep all of its batches: a light client that anybody runs, which believes the server it reads from in nothing. It answers as the network's own does,
+    /// so wallets, `escape` and other followers can ask it when the network is gone.
+    Follow(crate::follow::Options),
     /// Show what goes on between layers: an account's trip into a ledger that settles in this one and home, and orders from another chain.
     Layers {
         #[arg(long)]
@@ -623,6 +626,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             runtime()?.block_on(crate::faucet::run(crate::faucet::FaucetOptions { network, key_file, ledger, bind_addr, here, above, daily }))
         }
         Commands::Explorer { network, data, bind_addr } => crate::explorer::run(crate::explorer::ExplorerOptions { network, data, bind_addr }),
+        Commands::Follow(o) => crate::follow::run(&o),
         Commands::Layers { network, key_file, bind_addr } => runtime()?.block_on(crate::layers::run(crate::layers::LayersOptions { network, key_file, bind_addr })),
         Commands::L1Server { bind_addr, program, manifest, bootstrap_keys_dir } => {
             l1_server(&bind_addr, program.as_deref(), manifest.as_deref(), bootstrap_keys_dir.as_deref())

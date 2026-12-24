@@ -14,14 +14,16 @@ use dsig_solana_wire::crossing::{SHELL_SEED, name_along};
 use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, VALUE};
 use dsig_solana_wire::samasika::Staker;
 use dsig_solana_wire::wind_out;
-use ed25519_dalek::Signer as _;
+use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::blind_seq::Committee;
 use panzk_zkvm::solana_squared::evidence::{Exit, VkDesc};
 use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
-use panzk_zkvm::solana_squared::step::{Keys, wide};
-use panzk_zkvm::solana_squared::{NATIVE, net, solana_key};
+use panzk_zkvm::solana_squared::step::settle::Opening;
+use panzk_zkvm::solana_squared::step::{Keys, Root, home_of, wide};
+use panzk_zkvm::solana_squared::{Account, NATIVE, net, solana_key};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256, Sha512};
 use solana_address::Address as Pubkey;
 use solana_signer::Signer as _;
 
@@ -78,12 +80,15 @@ pub enum Ops {
         #[arg(long)]
         action: PathBuf,
     },
-    /// An account as a certified batch has it, with what proves it.
+    /// An account as a certified batch has it, with what proves it. Keep what this prints: `escape --kept` takes the account out of a frozen vault by it, as long as no later batch has settled.
     Account {
         #[arg(long)]
         manifest: PathBuf,
         #[arg(long, value_parser = address)]
         address: Pubkey,
+        /// Ask this server in place of the network's: a follower (`solana-squared follow`).
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Pay lamports into the vault for an account of the network.
     Deposit {
@@ -103,6 +108,9 @@ pub enum Ops {
         by: Payer,
         #[arg(long)]
         seq: u64,
+        /// Ask this server for the batch in place of the network's: a follower (`solana-squared follow`).
+        #[arg(long)]
+        from: Option<String>,
     },
     /// End the epoch of a member of the committee, whose node is down, and sign that the committee of the entry comes after it. The member's seed is written over first:
     /// it votes on nothing more of the epoch and opens no order of it. A quorum's signatures make the hand-over on L1. Asked again, it signs the same entry again.
@@ -143,6 +151,9 @@ pub enum Ops {
         /// The seed of the one-time keys of an account that has those. Their last key signs this, and may sign it for one address alone.
         #[arg(long)]
         one_time_key: Option<PathBuf>,
+        /// A file with the recovery code of a wallet of the web app, whose account this is. The wallet's one-time keys are made of it.
+        #[arg(long, conflicts_with_all = ["signer_key", "one_time_key", "below"])]
+        recovery_code: Option<PathBuf>,
         /// Where the account was not made: the number that its address is of.
         #[arg(long, default_value_t = 0)]
         number: u64,
@@ -152,6 +163,12 @@ pub enum Ops {
         /// What a node answered to `GET /ledger/<the first of those>`, which has the state of every ledger inside it, in a file. A node is asked when none is named.
         #[arg(long, requires = "below")]
         below_state: Option<PathBuf>,
+        /// Ask this server for the account in place of the network's: a follower (`solana-squared follow`).
+        #[arg(long)]
+        from: Option<String>,
+        /// Go by what `solana-squared account` printed, or a wallet kept, and ask nobody.
+        #[arg(long, conflicts_with_all = ["from", "below"])]
+        kept: Option<PathBuf>,
     },
     /// Add to a stake that is there, or have it stand behind another staker. The amount goes out of the staker's token account, and the stake comes back to that one.
     Stake {
@@ -296,14 +313,14 @@ pub fn run(ops: Ops) -> Result<(), String> {
             let body = serde_json::to_vec(&a).map_err(|e| e.to_string())?;
             print_json(&ask(&format!("{}/submit", base(&m.light_client_url)), Some(&body), crate::net::ANSWER_TIMEOUT)?)
         }
-        Ops::Account { manifest, address } => print_json(&account(&NetworkManifest::load(manifest)?, &address.to_bytes())?),
+        Ops::Account { manifest, address, from } => print_json(&account(&asked_at(NetworkManifest::load(manifest)?, from), &address.to_bytes())?),
         Ops::Deposit { by, to, lamports, refund_to } => {
             let (_, l1) = by.open()?;
             let units = l1.deposit(lamports, &solana_key(&to.to_bytes()), refund_to.map(|k| k.to_bytes()))?;
             println!("{lamports} lamports for {to} are in the vault's queue ({units} units)");
             Ok(())
         }
-        Ops::Claim { by, seq } => claim(&by, seq),
+        Ops::Claim { by, seq, from } => claim(&by, seq, from),
         Ops::HandOver { config, entry_hex } => {
             let c = RoleConfig::load(&config)?;
             let m = NetworkManifest::load(&c.network_manifest)?;
@@ -319,9 +336,9 @@ pub fn run(ops: Ops) -> Result<(), String> {
             Ok(())
         }
         Ops::Reclaim { by, index } => reclaim(&by, index),
-        Ops::Escape { by, address: at, to, signer_key, one_time_key, number, below, below_state } => {
+        Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept } => {
             let way = below.split('/').filter(|p| !p.is_empty()).map(|p| address(p).map(|k| k.to_bytes())).collect::<Result<Vec<_>, _>>()?;
-            escape(&by, at, to, signer_key.as_deref(), one_time_key.as_deref(), number, &way, below_state.as_deref())
+            escape(&by, at, to, signer_key.as_deref(), one_time_key.as_deref(), recovery_code.as_deref(), number, &way, below_state.as_deref(), from, kept.as_deref())
         }
         Ops::Stake { by, amount, behind } => said(by.open().and_then(|(l1, me)| stake(&l1, &me, amount, behind.map(|k| k.to_bytes())))?),
         Ops::Unstake { by, amount } => said(by.open().and_then(|(l1, me)| unstake(&l1, &me, amount))?),
@@ -596,6 +613,40 @@ fn wal_lines(all: &[WalRecord], each: bool) -> Vec<String> {
     kinds.into_iter().map(|(k, (n, last))| format!("{n:>6} {k:<10} last: {last}")).collect()
 }
 
+/// The same network, asked at `from`.
+fn asked_at(m: NetworkManifest, from: Option<String>) -> NetworkManifest {
+    match from {
+        Some(light_client_url) => NetworkManifest { light_client_url, ..m },
+        None => m,
+    }
+}
+
+/// The account at `address` as the file `kept` has it under the state `state` that the vault ended in: what [`Ops::Account`] printed, or the file that a wallet of the web app saves
+/// (`wallet-ext/src/wayout.ts`), which has the account after each of the last batches that the wallet saw.
+fn account_kept(kept: &Path, address: &[u8; 32], state: &[u8]) -> Result<Value, String> {
+    let text = std::fs::read_to_string(kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", kept.display()))?;
+    let one = [v.clone()];
+    let all = v["kept"].as_array().map_or(&one[..], Vec::as_slice);
+    let root = |v: &Value| {
+        let (opening, account) = (hex::decode(v["opening_hex"].as_str()?).ok()?, hex::decode(v["account_hex"].as_str()?).ok()?);
+        let mut rest = &account[..];
+        let a = Account::read(&mut rest).filter(|_| rest.is_empty())?;
+        Opening::from_bytes(&opening)?.root(&key_of(address), &a)
+    };
+    if let Some(v) = all.iter().find(|v| root(v).is_some_and(|r| wide(&r)[..] == *state)) {
+        return Ok(v.clone());
+    }
+    if all.iter().all(|v| root(v).is_none()) {
+        return Err(format!("{}: not the account {} with what shows it", kept.display(), Pubkey::new_from_array(*address)));
+    }
+    Err(format!(
+        "{}: the account as it was after batch {}, and the vault ended in another state. A follower that has the batches since shows it as it is there: --from <url>",
+        kept.display(),
+        all[0]["seq"].as_str().unwrap_or("?")
+    ))
+}
+
 fn account(m: &NetworkManifest, address: &[u8; 32]) -> Result<Value, String> {
     let key = hex::encode(&wide(&key_of(address))[..32]);
     ask(&format!("{}/light/account/{key}", base(&m.light_client_url)), None, LOOK)
@@ -604,9 +655,9 @@ fn account(m: &NetworkManifest, address: &[u8; 32]) -> Result<Value, String> {
 // --- Paying out ---
 
 /// L1 checks all of it against the batch it settled, so a light client that lies about it has the claims refused.
-fn claim(by: &Payer, seq: u64) -> Result<(), String> {
+fn claim(by: &Payer, seq: u64, from: Option<String>) -> Result<(), String> {
     let (m, l1) = by.open()?;
-    pay_out(&l1, base(&m.light_client_url), seq, false)
+    pay_out(&l1, base(&asked_at(m, from).light_client_url), seq, false)
 }
 
 /// Have L1 pay what batch `seq` pays, as the node at `node` shows it ([`pay_exits`]).
@@ -754,19 +805,55 @@ fn reclaim(by: &Payer, only: Option<u64>) -> Result<(), String> {
     })
 }
 
+/// The key of an account's holder.
+enum HolderKey {
+    Signer(SigningKey),
+    OneTime([u8; 32]),
+}
+
+impl HolderKey {
+    /// The one of the two accounts of a wallet of the web app that is at `key`, by the wallet's recovery code: 72 hex digits, of which the last eight are of the others (`wallet-ext/src/vault.ts`).
+    fn of_code(code: &str, key: &Root) -> Result<Self, String> {
+        let digits: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+        let all: [u8; 36] = hex::decode(digits).ok().and_then(|b| b.try_into().ok()).ok_or("a recovery code has 72 digits, 0-9 and a-f")?;
+        let (seed, check) = all.split_at(32);
+        if Sha256::new().chain_update(b"solana2-backup/v1").chain_update(seed).finalize()[..4] != *check {
+            return Err("the recovery code has a mistake in it".into());
+        }
+        // `Keys::new` of the wallet (`wallet-wasm/src/keys.rs`).
+        let derive = |label: &str| -> [u8; 32] { Sha512::new().chain_update(b"solana2-wallet/v1/").chain_update(label).chain_update(seed).finalize()[..32].try_into().expect("32 bytes") };
+        let all = [HolderKey::OneTime(derive("one-time")), HolderKey::Signer(SigningKey::from_bytes(&derive("ed25519")))];
+        all.into_iter().find(|h| home_of(&h.vk(), None, &PLAIN, 0) == *key).ok_or_else(|| "this address is of no account of the wallet with this recovery code".into())
+    }
+
+    fn vk(&self) -> Root {
+        match self {
+            HolderKey::Signer(k) => vk_of(&VkDesc::Signer(k.verifying_key().to_bytes())),
+            HolderKey::OneTime(seed) => Keys::new(*seed).vk(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn escape(
-    by: &Payer, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>, number: u64, way: &[[u8; 32]], state: Option<&Path>,
+    by: &Payer, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>, recovery_code: Option<&Path>, number: u64, way: &[[u8; 32]], state: Option<&Path>,
+    from: Option<String>,
+    kept: Option<&Path>,
 ) -> Result<(), String> {
     let (m, l1) = by.open()?;
-    if !l1.observe_vault()?.frozen {
+    let m = asked_at(m, from);
+    let vault = l1.observe_vault()?;
+    if !vault.frozen {
         return Err("the vault is not frozen: leave by an exit".into());
     }
     let (at, key) = (address.to_bytes(), key_of(&address.to_bytes()));
     if !way.is_empty() {
         return escape_below(&m, &l1, address, to, signer_key, one_time_key, way, state);
     }
-    let v = account(&m, &at)?;
+    let v = match kept {
+        Some(f) => account_kept(f, &at, &vault.state)?,
+        None => account(&m, &at)?,
+    };
     let opening = |how: &str| hex::decode(v["escape"][how].as_str().ok_or("this account does not leave that way")?).map_err(|e| e.to_string());
     if let Some(owner) = v["owner_hex"].as_str() {
         let (owner, data) = (decode_hex_exact("owner_hex", owner)?, hex::decode(v["data_hex"].as_str().unwrap_or("")).map_err(|e| e.to_string())?);
@@ -775,26 +862,26 @@ fn escape(
         return Ok(());
     }
     let recipient = to.unwrap_or(address).to_bytes();
-    let by_key = signer_key.is_some() || one_time_key.is_some();
-    if by_key && recipient == at {
+    let holder = match (signer_key, one_time_key, recovery_code) {
+        (Some(f), ..) => Some(HolderKey::Signer(load_ed25519_signing_key(f)?)),
+        (_, Some(f), _) => Some(HolderKey::OneTime(load_secret_32(f)?)),
+        (.., Some(f)) => Some(HolderKey::of_code(&std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?, &key)?),
+        _ => None,
+    };
+    if holder.is_some() && recipient == at {
         return Err("name --to: the address of an account of a key is one where nobody signs on L1".into());
     }
     // The ledger does not know whether lamports that nobody made an account of wait for a Solana key or for another one, and whoever sends them there sends them for good.
-    if to.is_none() && !by_key && l1.balance(&at)? == 0 {
+    if to.is_none() && holder.is_none() && l1.balance(&at)? == 0 {
         return Err(format!(
-            "Solana has nothing at {address}. If it is the address of an account of a key, nobody can sign there and the lamports would be lost: its holder names --to and --signer-key or --one-time-key. If a Solana key signs there, say so with --to {address}"
+            "Solana has nothing at {address}. If it is the address of an account of a key, nobody can sign there and the lamports would be lost: its holder names --to and --recovery-code, --signer-key or --one-time-key. If a Solana key signs there, say so with --to {address}"
         ));
     }
     let lamports: u64 = v["lamports"].as_str().and_then(|n| n.parse().ok()).ok_or("the light client says of no lamports there")?;
     has_room(&l1, &recipient, lamports)?;
     // Only an account of a key has a nonce. Where there is none, the lamports wait for the account that the key would have made here.
-    let unmade = if by_key && v["nonce"].is_null() {
-        let vk = match (signer_key, one_time_key) {
-            (Some(f), _) => vk_of(&VkDesc::Signer(load_ed25519_signing_key(f)?.verifying_key().to_bytes())),
-            (_, Some(f)) => Keys::new(load_secret_32(f)?).vk(),
-            _ => unreachable!("a key is named"),
-        };
-        let of = wind_out::Unmade { vk, floor: None, commitment: PLAIN, number };
+    let unmade = if let Some(h) = holder.as_ref().filter(|_| v["nonce"].is_null()) {
+        let of = wind_out::Unmade { vk: h.vk(), floor: None, commitment: PLAIN, number };
         if of.address() != key {
             return Err(format!("nobody made an account at {address}, and it is not the address of this key's account number {number}"));
         }
@@ -802,19 +889,19 @@ fn escape(
     } else {
         None
     };
-    let (mut escape_data, ed25519_consent, onetime_consent_run) = if let Some(f) = signer_key {
-        let k = load_ed25519_signing_key(f)?;
-        let message = escape_message(&m.vault_address()?, &key, &recipient).to_vec();
-        let signed = (k.verifying_key().to_bytes(), k.sign(&message).to_bytes(), message);
-        (opening("signer")?, Some((signed, vec![])), None)
-    } else if let Some(f) = one_time_key {
-        // Its place tells the account's run from the payer's others.
-        let run = l1.record_onetime_escape_consent(key[0] & 0xffff_ffff, &key, &Keys::new(load_secret_32(f)?), recipient, &[])?;
-        (opening("one_time")?, None, Some(run))
-    } else if recipient == at {
-        (opening("self")?, None, None)
-    } else {
-        return Err("only the account's holder sends it elsewhere: name --signer-key or --one-time-key".into());
+    let (mut escape_data, ed25519_consent, onetime_consent_run) = match holder {
+        Some(HolderKey::Signer(k)) => {
+            let message = escape_message(&m.vault_address()?, &key, &recipient).to_vec();
+            let signed = (k.verifying_key().to_bytes(), k.sign(&message).to_bytes(), message);
+            (opening("signer")?, Some((signed, vec![])), None)
+        }
+        Some(HolderKey::OneTime(seed)) => {
+            // Its place tells the account's run from the payer's others.
+            let run = l1.record_onetime_escape_consent(key[0] & 0xffff_ffff, &key, &Keys::new(seed), recipient, &[])?;
+            (opening("one_time")?, None, Some(run))
+        }
+        None if recipient == at => (opening("self")?, None, None),
+        None => return Err("only the account's holder sends it elsewhere: name --recovery-code, --signer-key or --one-time-key".into()),
     };
     let place = key[0] as u32;
     let units = l1.execute_action(&if let Some(of) = unmade {
@@ -886,6 +973,21 @@ mod tests {
 
     fn bad(l: &[(Found, String)]) -> Vec<&str> {
         l.iter().filter(|f| f.0 == Found::Bad).map(|f| f.1.as_str()).collect()
+    }
+
+    /// What the web wallet's module says of the seed 1, 2, …, 32: its recovery code, its one-time key and its Ed25519 key. The code opens both accounts here, and with a digit wrong none.
+    #[test]
+    fn a_recovery_code_has_the_wallets_keys() {
+        let code = "010203-040506-070809-0a0b0c-0d0e0f-101112-131415-161718-191a1b-1c1d1e-1f20bd-90f9f0";
+        let once: Vec<u64> = hex::decode("3b7ce210b58bb02961bb3e17c2d8453f78a360fda9aa4017b5f34c6eef3bac8b").unwrap().as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
+        let signs = decode_hex_exact::<32>("the key", "2b6a2b627dee623534df891a6269b34ebbd5d502373d888124d3be98aeac603c").unwrap();
+        let at = |vk: &Root| home_of(vk, None, &PLAIN, 0);
+        let [once, signs] = [at(&once.try_into().unwrap()), at(&vk_of(&VkDesc::Signer(signs)))];
+        assert!(matches!(HolderKey::of_code(code, &once), Ok(HolderKey::OneTime(_))));
+        assert!(matches!(HolderKey::of_code(&code.to_uppercase().replace('-', " "), &signs), Ok(HolderKey::Signer(_))));
+        assert!(HolderKey::of_code(code, &[1; 4]).is_err_and(|e| e.contains("no account of the wallet")));
+        assert!(HolderKey::of_code(&format!("1{}", &code[1..]), &once).is_err_and(|e| e.contains("mistake")));
+        assert!(HolderKey::of_code(&code[1..], &once).is_err());
     }
 
     #[test]

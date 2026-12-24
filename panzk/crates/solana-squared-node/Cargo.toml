@@ -49,7 +49,7 @@ libc = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = "0.10"
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs", "process"] }
@@ -86,4 +86,4 @@ litesvm-backend = [
 vulkan = ["panzk-zkvm/vulkan", "dsig-slab/vulkan"]
 # Settling by a last proof (`l1::last_proof`), whose circuit the vault's key names: of a room's whole circuit it says that the batch's proof is good, of another's nothing.
 # Its vault program is built with the same feature, and the one that is deployed is not.
-last-proof = ["dep:dsig-lastproof", "dep:sha2"]
+last-proof = ["dep:dsig-lastproof"]

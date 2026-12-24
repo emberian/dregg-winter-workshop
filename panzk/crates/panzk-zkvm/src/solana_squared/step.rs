@@ -32,7 +32,7 @@
 //! * [`child`] settles the batches of a ledger inside this one, by a proof of their own.
 //! * [`last_wire`] makes the proof that a last proof, checked on L1 in place of it, is of.
 //!
-//! * [`settle`] is what the committee, L1 and a light client take of a proved batch.
+//! * [`settle`] is what the committee, L1 and a light client take of a proved batch, and [`Ledger::replay`] the ledger after it for whoever has its published data.
 //!
 //! The digests here are 32 bytes; as the engine's 50-byte digests they end in 18 zeros ([`wide`]).
 
@@ -45,6 +45,7 @@ pub mod l1;
 pub mod l1_claims;
 pub mod l1_floor;
 pub mod last_wire;
+mod replay;
 pub mod settle;
 pub mod span;
 pub mod stuck;

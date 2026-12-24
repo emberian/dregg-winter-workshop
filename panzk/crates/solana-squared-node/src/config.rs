@@ -506,10 +506,15 @@ impl NetworkManifest {
 
     /// What a wallet pins (`dreggference/web/wallet-ext/src/wallet.ts` `readNetwork`): `rpc` is L1's, and `sequencer` the node that serves wallets.
     pub fn cipherclerk_network_json(&self) -> Result<serde_json::Value, String> {
+        self.step_chain()?;
+        self.as_named()
+    }
+
+    /// The same by the names that the manifest has. Whoever only follows a network makes no ledger, and need not have its step book.
+    pub(crate) fn as_named(&self) -> Result<serde_json::Value, String> {
         let bridge = self.program_id()?;
         let vault = self.vault_address()?;
-        let step_chain = self.step_chain()?;
-        let instance: [u8; 32] = wide(&step_chain.instance())[..32].try_into().expect("32 bytes");
+        let [chain, instance] = [&self.chain_digest_hex, &self.step_instance_hex].map(|s| s.trim().to_ascii_lowercase());
         let handoff = self.handoff()?;
         Ok(serde_json::json!({
             "name": self.name,
@@ -517,8 +522,8 @@ impl NetworkManifest {
             "sequencer": self.public_url.as_ref().unwrap_or(&self.light_client_url),
             "bridge": hex::encode(bridge),
             "vault": hex::encode(vault),
-            "chain": hex::encode(step_chain.digest()),
-            "instance": hex::encode(instance),
+            "chain": chain,
+            "instance": instance,
             // What a Solana message for this ledger names in place of a blockhash begins with it; null when the ledger runs none.
             "solana": self.solana_chain()?.map(|c| hex::encode(c.digest())),
             "programs": self.programs.iter().map(|p| p.address_hex.trim().to_ascii_lowercase()).collect::<Vec<_>>(),

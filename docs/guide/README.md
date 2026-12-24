@@ -15,6 +15,7 @@ These pages are for people who run a part of a network, write programs against o
 | Produce blocks or vote | [Producers and committee](consensus.md) |
 | Prove batches | [Provers](provers.md) |
 | Run a ledger of your own inside a network | [Ledgers inside ledgers](ledgers.md) |
+| Keep a network's data yourself, and leave it without its operator | [Follow a network from outside](following.md) |
 | Watch a network, and get it back after a fault | [Monitoring and recovery](monitoring.md) |
 | Read or call Solana² from a Solana program | [Solana programs](solana-programs.md) |
 | Sell ETH for SOL here without a bridge | [Orders from Ethereum](ethereum-orders.md) |

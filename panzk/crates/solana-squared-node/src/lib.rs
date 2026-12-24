@@ -11,6 +11,7 @@
 //! * [`config`], [`cli`], [`deploy`]: configurations, keys, networks on one machine, `systemd` units; [`ops`]: what an operator does by hand;
 //! * [`markets`]: a pool with concentrated liquidity, order books, and a hall where orders on baskets of goods meet;
 //! * [`front`]: what strangers reach of a network, and the web app; [`faucet`]: test lamports for them;
+//! * [`follow`]: a light client for somebody outside, of whatever serves the network's batches;
 //! * [`explorer`]: an index of a network's batches and of all that L1 has of them, for the web app's explorer;
 //! * [`child`]: ledgers that settle in this one;
 //! * [`layers`]: a process on which a visitor tries what goes on between ledgers;
@@ -37,6 +38,7 @@ pub mod doors;
 pub mod durable;
 pub mod explorer;
 pub mod faucet;
+pub mod follow;
 pub mod front;
 pub mod handover;
 pub mod health;
