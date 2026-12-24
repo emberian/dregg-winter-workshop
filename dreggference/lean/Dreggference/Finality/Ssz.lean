@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Tactics
 import Dsig.Emit.Sha256Bytes
+import Dsig.Prelude.CollisionIn
 
 /-! SSZ branches in the Fulu profile of consensus/src/bin/eth_replay/mod.rs.
 Definitions take the pair hash as a parameter `H`; SSZ's is `sha`, SHA-256
@@ -27,21 +28,37 @@ theorem sha256_length (m : List UInt8) : (sha256 m).length = 32 := by
 def sha (a b : Word) : Word :=
   ⟨(sha256 (a.toList ++ b.toList)).toArray, by simp [sha256_length]⟩
 
-/-- An explicit SHA-256 collision. -/
+/-- Two distinct byte strings with one SHA-256 digest. Some exist by counting; a theorem names
+which: `Clash`. -/
 def Collision : Prop := ∃ x y : List UInt8, x ≠ y ∧ sha256 x = sha256 y
 
-/-- Equal pair hashes: equal chunks, or a collision of their 64-byte preimages. -/
-theorem sha_binds {a b c d : Word} (h : sha a b = sha c d) : (a = c ∧ b = d) ∨ Collision := by
-  have eq : sha256 (a.toList ++ b.toList) = sha256 (c.toList ++ d.toList) := by
-    have := congrArg (fun v : Word => v.toArray.toList) h
-    simpa [sha] using this
-  by_cases same : a.toList ++ b.toList = c.toList ++ d.toList
-  · obtain ⟨x, y⟩ := List.append_inj same (by simp)
-    exact .inl ⟨Vector.toList_inj.1 x, Vector.toList_inj.1 y⟩
-  · exact .inr ⟨_, _, same, eq⟩
+/-- Two different byte strings among `Q` with one SHA-256 digest. -/
+abbrev Clash (Q : List (List UInt8)) : Prop := Dsig.CollisionIn sha256 Q
+
+theorem Clash.collision {Q : List (List UInt8)} (h : Clash Q) : Collision :=
+  let ⟨a, _, b, _, ne, e⟩ := h
+  ⟨a, b, ne, e⟩
+
+/-- The 64 bytes a pair hash takes. -/
+def pairBlock (v : Word × Word) : List UInt8 := v.1.toList ++ v.2.toList
+
+theorem sha_digest {a b c d : Word} (h : sha a b = sha c d) : sha256 (pairBlock (a, b)) = sha256 (pairBlock (c, d)) := by
+  have := congrArg (fun v : Word => v.toArray.toList) h
+  simpa [sha, pairBlock] using this
+
+theorem pairBlock_inj {v w : Word × Word} (h : pairBlock v = pairBlock w) : v = w := by
+  obtain ⟨x, y⟩ := List.append_inj h (by simp)
+  exact Prod.ext (Vector.toList_inj.1 x) (Vector.toList_inj.1 y)
+
+/-- Equal pair hashes: equal chunks, or their two 64-byte preimages collide. -/
+theorem sha_binds {a b c d : Word} (h : sha a b = sha c d) :
+    (a = c ∧ b = d) ∨ Clash [pairBlock (a, b), pairBlock (c, d)] := by
+  by_cases same : pairBlock (a, b) = pairBlock (c, d)
+  · exact .inl (Prod.mk.inj (pairBlock_inj same))
+  · exact .inr ⟨_, List.mem_cons_self .., _, List.mem_cons_of_mem _ (List.mem_cons_self ..), same, sha_digest h⟩
 
 theorem pair_collision {a b c d : Word} (ne : (a, b) ≠ (c, d)) (h : sha a b = sha c d) :
-    Collision := by
+    Clash [pairBlock (a, b), pairBlock (c, d)] := by
   rcases sha_binds h with ⟨rfl, rfl⟩ | c
   · exact absurd rfl ne
   · exact c
@@ -219,15 +236,20 @@ theorem binding {H : Hash} {i : Nat} {x y root : Word} {p q : List Word}
   | none => exact .inl (unique (lx.trans ly.symm) (ex.trans ey.symm) h)
   | some v => exact .inr ⟨v, rfl⟩
 
-/-- Two accepted SHA-256 branches to one root at one index open the same leaf, or a
-collision is exhibited. -/
+/-- The 64-byte blocks a branch from `x` at index `i` with siblings `p` hashes. -/
+def branchBlocks (x : Word) (i : Nat) (p : List Word) : List (List UInt8) := (inputs sha x i p).map pairBlock
+
+/-- Two accepted SHA-256 branches to one root at one index open the same leaf, or two of the
+blocks the two branches hash collide. -/
 theorem sha_branch_binds {i : Nat} {x y root : Word} {p q : List Word}
     (hx : branch sha x p i root = true) (hy : branch sha y q i root = true) :
-    x = y ∨ Collision := by
+    x = y ∨ Clash (branchBlocks x i p ++ branchBlocks y i q) := by
   rcases binding hx hy with ⟨e, _⟩ | ⟨v, hv⟩
   · exact .inl e
-  · obtain ⟨_, ne, eq⟩ := found hv
-    exact .inr (pair_collision (fun e => ne (Prod.ext (congrArg Prod.fst e) (congrArg Prod.snd e))) eq)
+  · obtain ⟨hm, ne, eq⟩ := found hv
+    have hz := List.of_mem_zip (show (v.1, v.2) ∈ _ from hm)
+    exact .inr ⟨pairBlock v.1, List.mem_append_left _ (List.mem_map_of_mem hz.1), pairBlock v.2,
+      List.mem_append_right _ (List.mem_map_of_mem hz.2), fun e => ne (pairBlock_inj e), sha_digest eq⟩
 
 /- Fulu field positions. A five-field beacon header has height three.
 The 17-field execution payload header has height five, block_hash at
@@ -671,21 +693,31 @@ theorem chunk_injective {x y : UInt64} (eq : chunk x = chunk y) : x = y := by
   have h := congrArg (fun b : Word => b[i]'hi) eq
   simpa [chunk, Dreggference.Tactics.leBytes] using h
 
-/-- Two trees of one depth with the same root have the same leaf at every position, or a
-collision is exhibited. -/
+/-- The blocks the branch of leaf `i` of a tree of depth `d` hashes. -/
+def treeBlocks (f : Nat → Word) (d i : Nat) : List (List UInt8) := branchBlocks (f i) (2 ^ d + i) (siblings sha f d i)
+
+/-- Two trees of one depth with the same root have the same leaf at every position, or two of the
+blocks the two leaves' branches hash collide. -/
 theorem tree_binds {f g : Nat → Word} {d : Nat} (hd : d < 64) (eq : tree sha f d = tree sha g d)
-    {i : Nat} (hi : i < 2 ^ d) : f i = g i ∨ Collision := by
+    {i : Nat} (hi : i < 2 ^ d) : f i = g i ∨ Clash (treeBlocks f d i ++ treeBlocks g d i) := by
   have l := tree_branch sha f d i hd hi
   have r := tree_branch sha g d i hd hi
   rw [eq] at l
   exact sha_branch_binds l r
 
-/-- A beacon block header's root binds all five fields. -/
-theorem header_binds {h g : Header} (eq : h.root sha = g.root sha) : h = g ∨ Collision := by
-  by_cases col : Collision
+/-- The blocks a header's root hashes, along each of its eight leaves' branches. -/
+def Header.blocks (h : Header) : List (List UInt8) := (List.range 8).flatMap (treeBlocks h.fields 3)
+
+/-- A beacon block header's root binds all five fields, or two of the blocks the two roots hash
+collide. -/
+theorem header_binds {h g : Header} (eq : h.root sha = g.root sha) : h = g ∨ Clash (h.blocks ++ g.blocks) := by
+  by_cases col : Clash (h.blocks ++ g.blocks)
   · exact .inr col
   have field (i : Nat) (hi : i < 8) : h.fields i = g.fields i :=
-    (tree_binds (by decide) eq (by simpa using hi)).resolve_right col
+    (tree_binds (by decide) eq (by simpa using hi)).resolve_right fun c => col (c.mono fun x hx => by
+      rcases List.mem_append.mp hx with hx | hx
+      · exact List.mem_append_left _ (List.mem_flatMap.2 ⟨i, List.mem_range.2 hi, hx⟩)
+      · exact List.mem_append_right _ (List.mem_flatMap.2 ⟨i, List.mem_range.2 hi, hx⟩))
   have f0 := field 0 (by decide)
   have f1 := field 1 (by decide)
   have f2 := field 2 (by decide)
@@ -697,34 +729,63 @@ theorem header_binds {h g : Header} (eq : h.root sha = g.root sha) : h = g ∨ C
   rw [chunk_injective f0, chunk_injective f1, f2, f3, f4]
   exact .inl rfl
 
-theorem keyRoot_binds {x y : Key} (eq : keyRoot sha x = keyRoot sha y) : x = y ∨ Collision := by
+theorem keyRoot_binds {x y : Key} (eq : keyRoot sha x = keyRoot sha y) :
+    x = y ∨ Clash [pairBlock (keyChunks x), pairBlock (keyChunks y)] := by
   unfold keyRoot digest at eq
   rcases sha_binds eq with ⟨a, b⟩ | c
   · exact .inl (keyChunks_injective (Prod.ext a b))
   · exact .inr c
 
-/-- A sync committee's root binds its 512 keys and its aggregate key. -/
-theorem committee_binds {c d : Committee} (eq : c.root sha = d.root sha) : c = d ∨ Collision := by
-  unfold Committee.root at eq
-  rcases sha_binds eq with ⟨vec, agg⟩ | col
-  · by_cases col : Collision
-    · exact .inr col
-    have agg := (keyRoot_binds agg).resolve_right col
-    by_cases all : ∀ i : Fin 512, c.keys i = d.keys i
-    · obtain ⟨_, _⟩ := c
-      obtain ⟨_, _⟩ := d
-      simp only at agg all
-      rw [funext all, agg]
-      exact .inl rfl
-    · obtain ⟨i, ne⟩ := Classical.not_forall.mp all
-      rcases tree_binds (by decide) vec (i := i.val) (by have := i.isLt; simp)
-        with same | col
-      · simp only [Committee.fields, dite_eq_left i.isLt] at same
-        rcases keyRoot_binds same with e | col
-        · exact absurd e ne
-        · exact .inr col
-      · exact .inr col
+/-- The blocks a committee's root hashes: its top block, each key's branch in the key vector, each
+key's and the aggregate key's own block. -/
+def Committee.blocks (c : Committee) : List (List UInt8) :=
+  pairBlock (c.vectorRoot sha, keyRoot sha c.aggregate) :: pairBlock (keyChunks c.aggregate) ::
+    (List.range 512).flatMap (treeBlocks (c.fields sha) 9) ++
+    (List.finRange 512).map fun i => pairBlock (keyChunks (c.keys i))
+
+/-- A sync committee's root binds its 512 keys and its aggregate key, or two of the blocks the two
+roots hash collide. -/
+theorem committee_binds {c d : Committee} (eq : c.root sha = d.root sha) : c = d ∨ Clash (c.blocks ++ d.blocks) := by
+  by_cases col : Clash (c.blocks ++ d.blocks)
   · exact .inr col
+  have sub : ∀ {l : List (List UInt8)}, (∀ x ∈ l, x ∈ c.blocks ++ d.blocks) → ¬ Clash l :=
+    fun s cl => col (cl.mono s)
+  have inC : ∀ {x}, x ∈ c.blocks → x ∈ c.blocks ++ d.blocks := fun h => List.mem_append_left _ h
+  have inD : ∀ {x}, x ∈ d.blocks → x ∈ c.blocks ++ d.blocks := fun h => List.mem_append_right _ h
+  unfold Committee.root at eq
+  obtain ⟨vec, agg⟩ := (sha_binds eq).resolve_right (sub fun x hx => by
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl
+    · exact inC (List.mem_cons_self ..)
+    · exact inD (List.mem_cons_self ..))
+  have agg := (keyRoot_binds agg).resolve_right (sub fun x hx => by
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl
+    · exact inC (List.mem_cons_of_mem _ (List.mem_cons_self ..))
+    · exact inD (List.mem_cons_of_mem _ (List.mem_cons_self ..)))
+  have all : ∀ i : Fin 512, c.keys i = d.keys i := by
+    intro i
+    have hi : i.val ∈ List.range 512 := List.mem_range.2 i.isLt
+    have same := (tree_binds (f := c.fields sha) (g := d.fields sha) (by decide) vec (i := i.val)
+      (by have := i.isLt; simp)).resolve_right (sub fun x hx => by
+        rcases List.mem_append.mp hx with hx | hx
+        · exact inC (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+            (List.mem_append_left _ (List.mem_flatMap.2 ⟨_, hi, hx⟩))))
+        · exact inD (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+            (List.mem_append_left _ (List.mem_flatMap.2 ⟨_, hi, hx⟩)))))
+    simp only [Committee.fields, dite_eq_left i.isLt] at same
+    exact (keyRoot_binds same).resolve_right (sub fun x hx => by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+      rcases hx with rfl | rfl
+      · exact inC (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+          (List.mem_append_right _ (List.mem_map.2 ⟨i, List.mem_finRange i, rfl⟩))))
+      · exact inD (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+          (List.mem_append_right _ (List.mem_map.2 ⟨i, List.mem_finRange i, rfl⟩)))))
+  obtain ⟨_, _⟩ := c
+  obtain ⟨_, _⟩ := d
+  simp only at agg all
+  rw [funext all, agg]
+  exact .inl rfl
 
 /-- The Capella-and-later `LightClientHeader`: a beacon header, the execution payload header of
 its block, and the payload's branch in the block body (`execution_branch`). -/
@@ -738,17 +799,30 @@ structure LightHeader where
 def LightHeader.checked (h : LightHeader) (H : Hash) :=
   branch H (h.execution.root H) h.path Ssz.execution h.beacon.body = true
 
+/-- The blocks a checked light-client header hashes up to its body root: the execution payload
+header's branch in the body, and the branch of its state root in the payload header. -/
+def LightHeader.blocks (h : LightHeader) : List (List UInt8) :=
+  branchBlocks (h.execution.root sha) Ssz.execution h.path ++ treeBlocks h.execution.fields 5 2
+
 /-- Two checked light-client headers over the same block body carry the same execution state
-root, or a collision is exhibited. -/
+root, or two of the blocks they hash collide. -/
 theorem stateRoot_binds {h g : LightHeader} (hc : h.checked sha) (gc : g.checked sha)
     (body : h.beacon.body = g.beacon.body) :
-    h.execution.stateRoot = g.execution.stateRoot ∨ Collision := by
+    h.execution.stateRoot = g.execution.stateRoot ∨ Clash (h.blocks ++ g.blocks) := by
   unfold LightHeader.checked at hc gc
   rw [body] at hc
   rcases sha_branch_binds hc gc with eq | col
-  · exact tree_binds (f := h.execution.fields) (g := g.execution.fields) (by decide) eq
-      (i := 2) (by decide)
-  · exact .inr col
+  · rcases tree_binds (f := h.execution.fields) (g := g.execution.fields) (by decide) eq
+      (i := 2) (by decide) with e | col
+    · exact .inl e
+    · exact .inr (col.mono fun x hx => by
+        rcases List.mem_append.mp hx with hx | hx
+        · exact List.mem_append_left _ (List.mem_append_right _ hx)
+        · exact List.mem_append_right _ (List.mem_append_right _ hx))
+  · exact .inr (col.mono fun x hx => by
+      rcases List.mem_append.mp hx with hx | hx
+      · exact List.mem_append_left _ (List.mem_append_left _ hx)
+      · exact List.mem_append_right _ (List.mem_append_left _ hx))
 
 /-- `compute_domain(DOMAIN_SYNC_COMMITTEE, version, genesis)`: the four bytes `07 00 00 00`, then
 the first 28 bytes of the fork-data root. `version` is the four-byte fork version read as a

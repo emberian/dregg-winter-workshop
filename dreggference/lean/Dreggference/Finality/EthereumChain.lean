@@ -245,8 +245,8 @@ theorem execution_binds {s s' : State} (o : Opened s) (o' : Opened s')
   rcases header_binds (hr.trans (eq.trans gr.symm)) with same | col
   · rcases stateRoot_binds hc gc (by rw [same]) with sr | col
     · exact .inl ⟨by rw [← hs, ← gs, same], by rw [← he, ← ge, sr]⟩
-    · exact .inr col
-  · exact .inr col
+    · exact .inr col.collision
+  · exact .inr col.collision
 
 /-! ## The light client's assumptions -/
 
@@ -312,11 +312,11 @@ theorem good_boot {b : Beacon} {f : Header} {root : Word} {bs : Bootstrap} {s : 
     Good b s ∨ Collision := by
   by_cases col : Collision
   · exact .inr col
-  have same := (header_binds (h.trusted.trans anchor.symm)).resolve_right col
+  have same := (header_binds (h.trusted.trans anchor.symm)).resolve_right (fun c => col c.collision)
   obtain ⟨p, hp⟩ := b.currentOpens (b.final_canonical trusted)
   have cur := h.committee
   rw [same] at cur
-  have e := (sha_branch_binds cur hp).resolve_right col
+  have e := (sha_branch_binds cur hp).resolve_right (fun c => col c.collision)
   rw [h.result]
   refine .inl ⟨⟨f, trusted, anchor, by rw [same]⟩, ?_, fun q hq => by cases hq⟩
   simp only
@@ -345,16 +345,16 @@ theorem attested_canonical {agg : Aggregate} {n : Network} {b : Beacon} (hon : H
   · exact .inr col
   obtain ⟨c, hs, ha⟩ := h.signed
   have root := (signer_root g hs).1
-  have hc := (committee_binds root).resolve_right col
+  have hc := (committee_binds root).resolve_right (fun c => col c.collision)
   rw [hc] at ha
   obtain ⟨i, _, good, signed⟩ :=
     Quorum.honest_support (hon.budget _) h.supermajority (hon.unforgeable h.supermajority ha)
   rcases hon.discipline good signed with ⟨x, e, canon, m⟩ | ⟨x, d, other, m⟩
   · unfold Update.signingRoot at m
-    obtain ⟨r, _⟩ := (sha_binds m).resolve_right col
-    exact .inl ((header_binds r).resolve_right col ▸ canon)
+    obtain ⟨r, _⟩ := (sha_binds m).resolve_right (fun c => col c.collision)
+    exact .inl ((header_binds r).resolve_right (fun c => col c.collision) ▸ canon)
   · unfold Update.signingRoot Network.domainFor at m
-    obtain ⟨_, d⟩ := (sha_binds m).resolve_right col
+    obtain ⟨_, d⟩ := (sha_binds m).resolve_right (fun c => col c.collision)
     exact absurd d.symm (other _)
 
 /-- **A step keeps the store in agreement with the chain**, or a collision is exhibited. -/
@@ -367,13 +367,13 @@ theorem good_step {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg
   -- the finalized header is final
   obtain ⟨f, fp, ff, fb⟩ := b.finalityOpens canon
   have fin : u.finalized.beacon = f :=
-    (header_binds ((sha_branch_binds h.finalBranch fb).resolve_right col)).resolve_right col
+    (header_binds ((sha_branch_binds h.finalBranch fb).resolve_right (fun c => col c.collision))).resolve_right (fun c => col c.collision)
   -- the next committee is the true one after the attested period
   have nxt : ∀ r path, u.next = some (r, path) →
       r = (b.committee (period u.attSlot + 1)).root sha := by
     intro r path e
     obtain ⟨q, hq⟩ := b.nextOpens canon
-    exact (sha_branch_binds (h.nextBranch r path e) hq).resolve_right col
+    exact (sha_branch_binds (h.nextBranch r path e) hq).resolve_right (fun c => col c.collision)
   have nxt' : ∀ q, u.next.map Prod.fst = some q →
       q = (b.committee (period u.attSlot + 1)).root sha := by
     intro q e
@@ -474,7 +474,7 @@ theorem receipt_final {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest
   have g := (good_chain hon ((good_boot trusted anchor boot).resolve_right col) chain).resolve_right col
   obtain ⟨h, hc, hr, hs, he⟩ := chain_opened (boot_opened boot) chain
   obtain ⟨f', ff, fr, _⟩ := g.final
-  have same := (header_binds (hr.trans fr.symm)).resolve_right col
+  have same := (header_binds (hr.trans fr.symm)).resolve_right (fun c => col c.collision)
   exact .inl ⟨h, same ▸ ff, hc, hr, hs, he⟩
 
 /-- **Finality binds.** Two receipts from the same finalized checkpoint whose final stores have
@@ -490,7 +490,7 @@ theorem finalized_binds {agg : Aggregate} {n : Network} {b : Beacon} (hon : Hone
   obtain ⟨h, hf, hc, hr, hs, he⟩ := (receipt_final hon trusted anchor r).resolve_right col
   obtain ⟨h', hf', hc', hr', hs', he'⟩ := (receipt_final hon trusted anchor r').resolve_right col
   have one := b.one_per_slot hf hf' (UInt64.toNat_inj.1 (hs.trans (slot.trans hs'.symm)))
-  have sr := (stateRoot_binds hc hc' (by rw [one])).resolve_right col
+  have sr := (stateRoot_binds hc hc' (by rw [one])).resolve_right (fun c => col c.collision)
   exact .inl ⟨by rw [← hr, ← hr', one], by rw [← he, ← he', sr]⟩
 
 end Dreggference.Finality.EthereumChain
