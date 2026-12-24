@@ -24,7 +24,7 @@ function links(chain: Chain, b: Checked, at: BatchAt | undefined) {
   const items = b.steps.flatMap(s => s.items), into = items.filter(i => i.is === "deposit" || i.is === "arrival" || i.is === "call" || i.is === "returned"), out = items.filter(i => i.is === "exit" || i.is === "returned");
   return {
     from: (i: Item) => { const e = at?.entries[into.indexOf(i as never)]; return e && <>, <Sent chain={chain} of={e.signature}>paid in</Sent> by <Above chain={chain} of={e.from} /></>; },
-    paid: (i: Item) => { const x = at?.exits[out.indexOf(i as never)]; return x?.paid ? <>, <Sent chain={chain} of={x.paid.signature}>paid out</Sent></> : at && <span class="waits">, {at.settled ? "not collected yet: anybody can have Solana pay it" : "paid once this batch settles"}</span>; },
+    paid: (i: Item) => { const x = at?.exits[out.indexOf(i as never)]; return x?.paid ? <>, <Sent chain={chain} of={x.paid.signature}>paid out</Sent></> : at && <span class="waits">, {at.settled ? "not collected yet: anybody can have Solana pay it" : chain.settles(b.seq).done ? "payable on Solana since this batch settled" : "paid once this batch settles"}</span>; },
   };
 }
 
@@ -37,8 +37,8 @@ function Settlement(p: { chain: Chain; b: Checked; at: BatchAt }) {
   const paid = () => p.at.exits.filter(x => x.paid), Step = (x: { at?: string | undefined; name: string; children: any }) => <li><span class="n">{x.at}</span><b>{x.name}</b><span>{x.children}</span></li>;
   return <Panel title="How it settled">
     <ol class="stages">
-      <Step at="0 s" name="Made"><When at={p.at.made_at} />, signed by {p.b.signers} of {some(p.at.members, chain.producers() ? "producer" : "committee member")}</Step>
-      <Show when={s()} fallback={<Step name="Waiting">Solana takes batches in order: {about(chain.settles(p.b.seq).seconds)} to go</Step>}>{s => <>
+      <Step at="0 s" name="Made"><Show when={p.at.made_at} fallback="Signed by ">{at => <><When at={at()} />, signed by </>}</Show>{p.b.signers} of {some(p.at.members, chain.producers() ? "producer" : "committee member")}</Step>
+      <Show when={s()} fallback={<Show when={chain.settles(p.b.seq).done} fallback={<Step name="Waiting">Solana takes batches in order: {about(chain.settles(p.b.seq).seconds)} to go</Step>}><Step name="Settled">The vault on Solana is past this batch. By which transactions, the index has not read yet.</Step></Show>}>{s => <>
         <Show when={s().by === "proof"}>
           <Step at={after(s().first_slot)} name="Proof written">{size(s().proof_bytes)} in {some(rows("write").length, "transaction")}</Step>
           <Step at={after(last(rows("check")))} name="Proof checked">{round(units(rows("check")))} compute units in {some(rows("check").length, "transaction")}</Step></Show>
@@ -57,9 +57,9 @@ function Settlement(p: { chain: Chain; b: Checked; at: BatchAt }) {
   </Panel>;
 }
 
-function Statement(p: { b: Checked; at: BatchAt | undefined }) {
-  const h = () => p.b.header, taken = () => p.at?.entries.length;
-  return <Panel title="What the proof says" note="The state on the first line leads to the state on the second by the transactions here, and by nothing else.">
+function Statement(p: { chain: Chain; b: Checked; at: BatchAt | undefined }) {
+  const h = () => p.b.header, proved = () => p.chain.status()?.settled_by === "proof", taken = () => p.at?.entries.length;
+  return <Panel title={proved() ? "What the proof says" : "What the members signed"} note={"The state on the first line leads to the state on the second by the transactions here, and by nothing else." + (proved() ? "" : " Solana takes their word for it on this network.")}>
     <Facts of={[["State before", <Key of={h().prevState} what="the state's root" />], ["State after", <Key of={h().postState} what="the state's root" />], ["Data", <><Copy text={h().zoda} what="the 144-byte commitment" head={8} tail={6} /> commits to {size(p.b.raw.data_hex.length / 2)}</>],
       ["In", <>{taken() ? some(taken()!, "entry", "entries") : "Nothing new"} of Solana's queue, {count(h().inbox)} so far</>], ["Out", <>{sol(h().exitsTotal)}{h().exitsTotal ? <>, by <Key of={h().exitsRoot} what="the withdrawals' root" /></> : ""}</>], ["Committee's epoch", h().epoch.toString()]] as Fact[]} />
   </Panel>;
@@ -80,7 +80,7 @@ export function Batch(p: { chain: Chain; seq: number }) {
         <div class="stack wide"><Panel title="What happened"><For each={b().steps.filter(s => s.items.length)} fallback={<p class="empty">No transactions. The batch only moved the network's clock.</p>}>{s => <div class="step">
           <Show when={s.digest}>{d => <p class="told"><Told step={s} pool={pool()} /> <a class="who" href={"#/ledger/tx/" + d()}>{d().slice(0, 8)}…</a></p>}</Show><Lines chain={chain} step={s} pool={pool()} {...l()} /></div>}</For></Panel>
         <Show when={at.value()} fallback={<Show when={at.error()}>{e => <p class="notice">How it settled is not known here. {e()}</p>}</Show>}>{a => <Settlement chain={chain} b={b()} at={a()} />}</Show></div>
-        <div class="stack"><Statement b={b()} at={at.value()} /><MadeBy of={b().raw} chain={chain} /><OrdersOf of={b().raw} chain={chain} /></div>
+        <div class="stack"><Statement chain={chain} b={b()} at={at.value()} /><MadeBy of={b().raw} chain={chain} /><OrdersOf of={b().raw} chain={chain} /></div>
       </div></>; }}</Show></Show></Show>
   </>;
 }

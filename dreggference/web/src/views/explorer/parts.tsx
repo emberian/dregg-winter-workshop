@@ -74,7 +74,7 @@ function Line(p: { of: Item; pool: string | null; chain: Chain; from?: (i: Item)
     case "returned": return <li><b>Back</b><span>{sol(i.lamports)} that could not be taken in returns to Solana{p.paid?.(i)}</span></li>;
     case "account": return <li><b>Account</b><span><Who of={i.account} /> {has(i.was)} → {has(i.now)}</span></li>;
     case "leg": return <li><b>Update</b><span><Who of={i.account} /> {i.lamports !== 0n && <span data-tone={i.lamports > 0n ? "good" : undefined}>{i.lamports > 0n ? "+" : ""}{sol(i.lamports)}</span>}{i.amount !== 0n && <> {i.amount > 0n ? "+" : "−"}{money(i.asset, abs(i.amount), p.pool)}</>}{i.lamports === 0n && i.amount === 0n && "new state"}
-      <small class="under">Update {count(i.nonce)} of this account, authorized by {i.signed ? "a one-time signature that the proof checks" : "a signature or proof that the network's members checked"}{i.floor && ", under its fixed minimum rule"}</small></span></li>;
+      <small class="under">Update {count(i.nonce)} of this account, authorized by {i.signed ? p.chain.status()?.settled_by === "proof" ? "a one-time signature that the proof checks" : "a one-time signature that the network's members checked" : "a signature or proof that the network's members checked"}{i.floor && ", under its fixed minimum rule"}</small></span></li>;
     case "exit": return <li><b>Out</b><span>{sol(i.lamports)} to <Above chain={p.chain} of={base58(i.to)} /> on Solana{p.paid?.(i)}</span></li>;
     case "fee": return <Show when={i.lamports}><li><b>Fee</b><span>{sol(i.lamports)}</span></li></Show>;
     case "created": return <li><b>Opened</b><span>{i.account ? <Who of={i.account} /> : "An account"} under key <Key of={i.key} />{i.floor && <> and minimum rule <Key of={i.floor} /></>}</span></li>;
