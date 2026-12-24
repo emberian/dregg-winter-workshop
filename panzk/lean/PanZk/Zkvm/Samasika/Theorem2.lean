@@ -32,7 +32,11 @@ the slots won (`Pivots`, and one inequality a window), and a run's shape (`Tree`
 * `Run.rule_ours`: `Rule` holds of `betterChain` on the tips of two chains, so `Run.theorem2_ours` assumes nothing of
   the rule, and `Run.theorem2_ssq` nothing of the numbers: `ssqParams`, a delay of four slots, a pivot in every 22,118.
 * `Run.rule_shown`: `Rule` holds of `betterWith` too, whatever certificates the parties are given
-  (`Run.theorem2_shown`, `Run.theorem2_ssq_shown`).
+  (`Run.theorem2_shown`, `Run.theorem2_ssq_shown`), and of a run of the blocks above any chain `base` that every chain
+  has: the genesis block alone, or a certified block's chain (`CertifiedRule`). The two chains of a fork have `base` in
+  common, so a fork, the window after it and the seeds its slots are drawn with are all after it, and nothing is asked
+  of the slots or the windows before the pivots begin. `rule_ours` is from the genesis block only: a least density is
+  over a chain's whole history.
 
 **The odds** of the premises, for independent uniform draws, are `MarginOdds` and `MarginNumbers`. They bound the floor
 over whole windows (`FloorHolds`); `Floor` and `ForkFloor` here count the isolated slots `k + delay` slots from a
@@ -47,7 +51,8 @@ window's ends, which is what Lemma 3 gives a chain, and `Pivots` is a premise as
   (`Parameters.fork_draws_alike` is the same fact from the summaries); its blocks after that are `ext` below, of which
   nothing is asked. A chain that is short-range to a viable one has its blocks before the reader's own cutoff, and is
   of the run up to the reader's clock (`Lock.short_range_one_seed`, `alike_of_seeded`).
-* `Drawn.linked`, `Drawn.names`: a block names its parent, and no two chains at hand have one hash.
+* `Drawn.linked`, `Drawn.sorted`, `Drawn.names`: a block names its parent and is later than it, and no two chains at
+  hand have one hash.
 * `Records`, for the rule with the fork shown: the blocks hashed are not `Broken`, a tip follows its chain, and the
   blocks of every certificate were asked.
 * Stake that is on the rules stays on them: a key is off the rules if its secret ever reaches the party that forks
@@ -61,15 +66,17 @@ that are long-range to a reader differ before the cutoff of the epoch before the
 slot at which they differ within `k` slots, a measured window begins within a sub-window of the pivot, and it is over
 by the reader's clock and inside the slots the fork draws as the run does: `Fits.critical`, which for `ssqParams` is
 202,342 slots in a third of an epoch of 344,064. `close_of_pivots`: `Rule.close` is common prefix `k + delay` slots
-deep, which reaches that cutoff from a block less than `delay` slots old (`Fits.settled`), with
-`Lock.shortRange_of_same_start`.
+deep, which reaches that cutoff from a block less than `delay` slots old, with `Lock.shortRange_of_same_start`; where
+the pivots begin after the cutoff, the reader is a third of an epoch past `base` and so past the first pivot
+(`Fits.settled`, `FitsShown.soon`).
 
 `long_of_fork`: for `betterWith`, `Rule.long` is `fork_shown_keeps` with the certificate's window. The record of a
 boundary is of the chain's blocks before it (`recAt_tip`), so a certificate that checks shows the fork in the sub-window
 of the first slot at which the chains differ; the window it compares begins `settleSubWindows` later, after the pivot,
 and ends with the third of an epoch (`FitsShown`: for `ssqParams` the fork's sub-window, five passed over and fifteen
-compared are that third exactly). A certificate that does not check prefers nothing, and no second one turns a
-verdict (`betterWith_asymm`).
+compared are that third exactly). A fork between `base` and the first pivot has its window after that pivot when the
+pivots begin soon after `base` (`FitsShown.settle`). A certificate that does not check prefers nothing, and no second
+one turns a verdict (`betterWith_asymm`).
 -/
 
 namespace PanZk.Zkvm.Samasika
@@ -85,6 +92,16 @@ theorem inSpan_mono {β : Type} (slot : β → Nat) (l : List β) {a b a' b' : N
   refine List.countP_mono_left fun x _ hx => ?_
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hx ⊢
   omega
+
+theorem inSpan_append {β : Type} (slot : β → Nat) (a b : Nat) (l l' : List β) :
+    inSpan slot a b (l ++ l') = inSpan slot a b l + inSpan slot a b l' := List.countP_append ..
+
+theorem inSpan_none {β : Type} (slot : β → Nat) {a b : Nat} {l : List β} (h : ∀ x ∈ l, slot x < a ∨ b ≤ slot x) :
+    inSpan slot a b l = 0 :=
+  List.countP_eq_zero.mpr fun x hx => by
+    have := h x hx
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    omega
 
 theorem blocksIn_reverse (a b : Nat) (l : List Block) : blocksIn (l.reverse.map Block.slot) a b = inSpan Block.slot a b l := by
   unfold blocksIn inSpan
@@ -246,31 +263,38 @@ theorem short_range_by_length {p : Params} {now : Nat} {a b : Tip} (h : shortRan
 /-! ## The rule with the fork shown -/
 
 section
-variable {p : Params} {H : Comp} {Q : Asked} {seed stakes hash : Dg} {ps : List Producer} {total delay upto : Nat}
-  {T : Tree Block.slot (winsOf ps total) delay upto}
+variable {p : Params} {H : Comp} {Q : Asked} {seed stakes hash : Dg} {W : Wins} {delay upto : Nat}
+  {T : Tree Block.slot W delay upto}
 
-/-- **The rule with the fork shown keeps the viable chain.** The certificate's window begins after a pivot up to which
-the two chains differ, and ends within the fork's blocks that are drawn as the run is. Then one inequality between
-counts of slots won in that window is enough: this is `ForkCert.honest_chain_beats_fork_shown` with its two hypotheses
-on the chains proved, the fork's by Lemma 4 and the viable chain's by Lemma 3. -/
-theorem fork_shown_keeps (nb : ¬ Broken H Q) {k start now s lim : Nat} {t u₀ ext : List Block} {a b : Tip} {c : ForkCert}
-    (pvs : Pivots (winsOf ps total) delay k start upto) (v : T.Viable now t) (hu : now ≤ upto)
-    (fa : Follows p H Q seed stakes hash t.reverse a) (fb : Follows p H Q seed stakes hash (ext ++ u₀).reverse b)
+/-- **The rule with the fork shown keeps the viable chain.** The chains of the tree are the blocks above `base`, which
+every chain has: the genesis block alone, or the chain of a certified block. The certificate's window begins after a
+pivot up to which the two chains differ and after the blocks of `base`, and ends within the fork's blocks that are
+drawn as the run is. Then one inequality between counts of slots won in that window is enough: the fork has in it
+only blocks off the rules, by Lemma 4, and the viable chain a block for every isolated slot won on the rules, by
+Lemma 3 (`ForkCert.better_long_iff` is the count the rule makes). -/
+theorem fork_shown_keeps (nb : ¬ Broken H Q) {k start now s lim : Nat} {t u₀ ext base : List Block} {a b : Tip}
+    {c : ForkCert} (pvs : Pivots W delay k start upto) (v : T.Viable now t) (hu : now ≤ upto)
+    (fa : Follows p H Q seed stakes hash (t ++ base).reverse a)
+    (fb : Follows p H Q seed stakes hash (ext ++ u₀ ++ base).reverse b)
     (q : c.Hashed H Q) (ok : c.check H a b = true) (long : shortRange p now a b = false)
-    (cu : T.chain u₀) (far : ∀ x ∈ ext, lim ≤ x.slot) (pv : Pivot (winsOf ps total) delay s) (hs : s + delay ≤ now)
+    (cu : T.chain u₀) (far : ∀ x ∈ ext, lim ≤ x.slot) (old : ∀ x ∈ base, x.slot < c.windowStart p a b)
+    (pv : Pivot W delay s) (hs : s + delay ≤ now)
     (parted : u₀.filter (fun x => decide (x.slot ≤ s)) ≠ t.filter (fun x => decide (x.slot ≤ s)))
     (after : s < c.windowStart p a b) (inside : c.windowEnd p a b ≤ lim) (over : c.windowEnd p a b ≤ now)
     (room : start ≤ c.windowStart p a b) (wide : c.windowStart p a b + k + k + delay ≤ c.windowEnd p a b)
-    (margin : slotsIn (won ps total false) (c.windowStart p a b) (c.windowEnd p a b) <
-      slotsIn (isolated delay (won ps total true)) (c.windowStart p a b + k + delay) (c.windowEnd p a b - k - delay)) :
+    (margin : slotsIn W.off (c.windowStart p a b) (c.windowEnd p a b) <
+      slotsIn (isolated delay W.hon) (c.windowStart p a b + k + delay) (c.windowEnd p a b - k - delay)) :
     betterWith p H now a b c = true := by
-  refine honest_chain_beats_fork_shown (ps := ps) (total := total) nb fa fb q ok long (fun x hx h1 h2 => ?_) ?_
-  · rcases List.mem_append.mp (List.mem_reverse.mp hx) with e | e
-    · have := far x e; omega
-    · exact T.off_after cu (T.fork_off_rules pv v hs hu cu parted) x e (by omega)
-  · have d := T.dense pvs v hu room over wide
-    rw [blocksIn_reverse]
-    exact Nat.lt_of_lt_of_le margin d
+  rw [better_long_iff nb fa fb q ok long, blocksIn_reverse, blocksIn_reverse]
+  refine Or.inl ?_
+  have e0 : inSpan Block.slot (c.windowStart p a b) (c.windowEnd p a b) ext = 0 :=
+    inSpan_none Block.slot fun x hx => .inr (Nat.le_trans inside (far x hx))
+  have b0 : inSpan Block.slot (c.windowStart p a b) (c.windowEnd p a b) base = 0 :=
+    inSpan_none Block.slot fun x hx => .inl (old x hx)
+  have few := T.fork_sparse (a := c.windowStart p a b) (b := c.windowEnd p a b) pv v hs hu cu parted after
+  have d := T.dense pvs v hu room over wide
+  simp only [inSpan_append]
+  omega
 
 end
 
@@ -519,12 +543,15 @@ it, from the slots won and the numbers of `Params`:
   cutoff of the epoch before have gathered (`Lock.seed_of_start`), so a shown chain with a viable chain's blocks up to
   there is, to that epoch's end, a chain of the run.
 * `Fits`: what the numbers must leave room for. A third of an epoch holds the gap between pivots, the wait for a
-  sub-window and a window (`critical`), and the depth of common prefix (`settled`).
+  sub-window and a window (`critical`), and the first pivot with the depth of common prefix (`settled`).
 * `Floor`: the count a window asks, one inequality a window.
+
+The chains of a run are the blocks above `base`, and a chain's blocks are `c ++ base`; `base` is empty for a run from
+the genesis block.
 
 `long_of_floor` finds the window of `long_range_keeps` for every fork. The two chains differ before the cutoff of the
 epoch before the reader's, so some slot `f + 1` is the first at which they differ, a third of an epoch before the
-reader's clock or earlier. The fork is drawn as the run is to the end of the last epoch `E` whose seed was gathered by
+reader's clock or earlier, and after `base`. The fork is drawn as the run is to the end of the last epoch `E` whose seed was gathered by
 slot `f`, more than a third of an epoch after `f`. A pivot follows `f` within `k` slots, a measured window begins
 within a sub-window of the pivot, and it ends inside both. `close_of_pivots` is common prefix `k + delay` slots deep at
 the same cutoff. -/
@@ -533,14 +560,19 @@ the same cutoff. -/
 theorem Pivots.before {W : Wins} {delay k a b b' : Nat} (ps : Pivots W delay k a b) (le : b' ≤ b) :
     Pivots W delay k a b' := fun u h1 h2 => ps u h1 (Nat.le_trans h2 le)
 
-/-- From agreement at slot `0` and none at slot `N`: the last slot of agreement before the first of none. -/
-theorem first_differ {P : Nat → Prop} : ∀ N, P 0 → ¬ P N → ∃ f, f < N ∧ P f ∧ ¬ P (f + 1)
-  | 0, h0, hn => absurd h0 hn
-  | N + 1, h0, hn => by
-    by_cases h : P N
-    · exact ⟨N, Nat.lt_succ_self N, h, hn⟩
-    · obtain ⟨f, lt, a, b⟩ := first_differ N h0 h
-      exact ⟨f, Nat.lt_succ_of_lt lt, a, b⟩
+/-- From agreement at slot `a` and none at slot `N`: the last slot of agreement before the first of none. -/
+theorem first_differ {P : Nat → Prop} (a : Nat) : ∀ N, a ≤ N → P a → ¬ P N → ∃ f, a ≤ f ∧ f < N ∧ P f ∧ ¬ P (f + 1)
+  | 0, le, h0, hn => by
+    have e : a = 0 := Nat.le_zero.mp le
+    subst e
+    exact absurd h0 hn
+  | N + 1, le, h0, hn => by
+    by_cases e : a = N + 1
+    · subst e; exact absurd h0 hn
+    · by_cases h : P N
+      · exact ⟨N, by omega, Nat.lt_succ_self N, h, hn⟩
+      · obtain ⟨f, af, lt, x, y⟩ := first_differ a N (by omega) h0 h
+        exact ⟨f, af, Nat.lt_succ_of_lt lt, x, y⟩
 
 theorem filter_filter_narrow (l : List Block) {q r : Block → Bool} (h : ∀ x, r x = true → q x = true) :
     (l.filter q).filter r = l.filter r := by
@@ -581,6 +613,25 @@ theorem label_le_of_mem {l : List Block} {N : Nat} (h : ∀ x ∈ l, x.slot ≤ 
   | nil => exact Nat.zero_le _
   | cons b l => exact h b (by simp)
 
+theorem falling_left {l base : List Block} (h : Falling (l ++ base)) : Falling l :=
+  ⟨(List.pairwise_append.mp h.1).1, fun x hx => h.2 x (List.mem_append_left _ hx)⟩
+
+theorem falling_right {l base : List Block} (h : Falling (l ++ base)) : Falling base :=
+  ⟨(List.pairwise_append.mp h.1).2.1, fun x hx => h.2 x (List.mem_append_right _ hx)⟩
+
+/-- The blocks above `base` are later than its last. -/
+theorem falling_above {l base : List Block} (h : Falling (l ++ base)) : ∀ x ∈ l, label Block.slot base < x.slot := by
+  intro x hx
+  cases base with
+  | nil => exact h.2 x (List.mem_append_left _ hx)
+  | cons b bs => exact (List.pairwise_append.mp h.1).2.2 x hx b (List.mem_cons_self ..)
+
+theorem label_whole_le {l base : List Block} {n : Nat} (ll : label Block.slot l ≤ n) (lb : label Block.slot base ≤ n) :
+    label Block.slot (l ++ base) ≤ n := by
+  cases l with
+  | nil => exact lb
+  | cons b l => exact ll
+
 /-- A chain newest first is its blocks from a slot on, then its blocks before it. -/
 theorem falling_split {l : List Block} (h : l.Pairwise (fun x y => y.slot < x.slot)) (lim : Nat) :
     l = l.filter (fun x => decide (lim ≤ x.slot)) ++ l.filter (fun x => decide (x.slot < lim)) := by
@@ -620,19 +671,19 @@ theorem window_after (p : Params) (s : Nat) : ∃ w, p.graceSubWindows ≤ w ∧
 
 * `critical`: the gap between pivots, the wait for a sub-window and a window end within the slots of an epoch that move
   no seed. This is `Theorem2Premises.critical_fits` with the gap `k` for the paper's `s_CG + Δ`.
-* `settled`: common prefix `k + delay` slots deep reaches the cutoff from a block less than `delay` slots old.
+* `settled`: common prefix `k + delay` slots deep, from the first pivot on, reaches the cutoff from a block less than
+  `delay` slots old.
 * `grace`: the first measured window ends in the first epoch. -/
 structure Fits (p : Params) (delay k start : Nat) : Prop where
   room : start ≤ p.graceSubWindows * p.subWindowSlots
   wide : k + k + delay ≤ p.fullDensity
   critical : start + k + p.subWindowSlots + p.fullDensity ≤ p.quiet
-  settled : k + 2 * delay ≤ p.quiet
+  settled : start + k + 2 * delay ≤ p.quiet
   grace : p.graceSubWindows * p.subWindowSlots + p.fullDensity ≤ p.slotsPerEpoch
-  early : start < p.seedCutoff
 
 theorem Fits.earlier {p : Params} {delay k start start' : Nat} (f : Fits p delay k start) (le : start' ≤ start) :
     Fits p delay k start' :=
-  ⟨Nat.le_trans le f.room, f.wide, by have := f.critical; omega, f.settled, f.grace, Nat.lt_of_le_of_lt le f.early⟩
+  ⟨Nat.le_trans le f.room, f.wide, by have := f.critical; omega, by have := f.settled; omega, f.grace⟩
 
 /-- **The count a window asks.** In every measured window that is over by slot `upto`: fewer than `floor` slots won off
 the rules, and at least `floor` isolated slots won on the rules `k + delay` slots from its ends. -/
@@ -703,98 +754,115 @@ theorem Run.chain_suffix (R : Run Block.slot W delay upto better) :
     · rw [e]; exact h
     · exact Run.chain_suffix R (R.tail h) s
 
-/-- **What the blocks of a run are**, beyond the run's shape, whatever rule its parties follow.
+/-- **What the blocks of a run are**, beyond the run's shape, whatever rule its parties follow. The run's chains are
+the blocks above `base`, which every chain has: nothing for a run from the genesis block, the chain of a certified
+block for a run above it. A chain's blocks are then `c ++ base`.
 
 * `linked`: a block names its parent.
-* `sorted`: the slots of a chain that is shown rise.
+* `sorted`: the slots of a chain rise.
 * `names`: no two chains at hand have one hash: a shown chain and a chain of the run whose blocks before some slot
   have one hash have the same blocks before it.
 * `seeded`: the seed rule. A shown chain `c` has, before the cutoff of the epoch before `E`, the blocks a viable chain
   has. The slots of `E` and of every epoch before it are then drawn on `c` with what those blocks gathered
   (`seed_of_start`), as the run draws them: the blocks of `c` to the end of epoch `E` are a chain of the run. Of its
   later blocks nothing is said. -/
-structure Drawn (p : Params) (name : List Block → Dg) (R : Run Block.slot W delay upto better) : Prop where
-  linked : ∀ {c : List Block}, R.chain c ∨ R.shown c → Linked name [] c.reverse
-  sorted : ∀ {c : List Block}, R.shown c → Ascending 0 c.reverse
+structure Drawn (p : Params) (name : List Block → Dg) (base : List Block) (R : Run Block.slot W delay upto better) :
+    Prop where
+  linked : ∀ {c : List Block}, R.chain c ∨ R.shown c → Linked name [] (c ++ base).reverse
+  sorted : ∀ {c : List Block}, R.chain c ∨ R.shown c → Ascending 0 (c ++ base).reverse
   names : ∀ {c l : List Block} (B : Nat), R.shown c → R.chain l →
-    name (c.filter fun x => decide (x.slot < B)).reverse = name (l.filter fun x => decide (x.slot < B)).reverse →
+    name ((c ++ base).filter fun x => decide (x.slot < B)).reverse =
+      name ((l ++ base).filter fun x => decide (x.slot < B)).reverse →
     (c.filter fun x => decide (x.slot < B)) = l.filter fun x => decide (x.slot < B)
   seeded : ∀ {m : Nat} (hm : m < upto) (h : R.HeardTo m) {n E : Nat} {l c : List Block}, (R.cut m hm h).Viable n l →
     R.shown c → label Block.slot c ≤ n → E ≤ p.epochOf n →
     c.filter (fun x => p.beforeLock E x.slot) = l.filter (fun x => p.beforeLock E x.slot) →
     R.chain (c.filter fun x => decide (x.slot < (E + 1) * p.slotsPerEpoch))
 
-variable {R : Run Block.slot W delay upto better}
+variable {base : List Block} {R : Run Block.slot W delay upto better}
 
-/-- **A run in which only its own chains are shown is `Drawn`**, if its blocks name their parents and no two of its
-chains have one hash: `seeded` asks nothing of a run without forks drawn otherwise. -/
+/-- **A run from the genesis block in which only its own chains are shown is `Drawn`**, if its blocks name their
+parents and no two of its chains have one hash: `seeded` asks nothing of a run without forks drawn otherwise. -/
 theorem Drawn.of_run (linked : ∀ {c : List Block}, R.chain c → Linked name [] c.reverse)
     (only : ∀ {c : List Block}, R.shown c → R.chain c)
     (names : ∀ {c l : List Block} (B : Nat), R.chain c → R.chain l →
       name (c.filter fun x => decide (x.slot < B)).reverse = name (l.filter fun x => decide (x.slot < B)).reverse →
       (c.filter fun x => decide (x.slot < B)) = l.filter fun x => decide (x.slot < B)) :
-    Drawn p name R where
-  linked := fun h => linked (h.elim id only)
-  sorted := fun h => ascending_of_falling (R.falling (only h))
-  names := fun B sc cl => names B (only sc) cl
+    Drawn p name [] R where
+  linked := fun h => by rw [List.append_nil]; exact linked (h.elim id only)
+  sorted := fun h => by rw [List.append_nil]; exact ascending_of_falling (R.falling (h.elim id only))
+  names := fun B sc cl e => by rw [List.append_nil, List.append_nil] at e; exact names B (only sc) cl e
   seeded := fun _ _ => fun {_ E _ _} _ sc _ _ _ => by
     have split := falling_split (R.falling (only sc)).1 ((E + 1) * p.slotsPerEpoch)
     exact R.chain_suffix (only sc) ⟨_, split.symm⟩
 
 /-- **A chain near a viable chain is of the run**: with the same blocks before the cutoff of the epoch before the
 reader's, every slot up to the reader's clock is drawn as the run draws it. -/
-theorem alike_of_seeded (D : Drawn p name R) {m : Nat} (hm : m < upto) (h : R.HeardTo m) {n : Nat} {l c : List Block}
+theorem alike_of_seeded (D : Drawn p name base R) {m : Nat} (hm : m < upto) (h : R.HeardTo m) {n : Nat} {l c : List Block}
     (v : (R.cut m hm h).Viable n l) (sc : R.shown c) (lc : label Block.slot c ≤ n)
-    (near : nearTip p mix name seed stakes n c l) : R.chain c := by
-  have Fc := falling_of_ascending (D.sorted sc)
-  have Fl := R.falling v.1.1
-  have same := same_start_of_shortRange (mix := mix) (seed := seed) (stakes := stakes) (D.sorted sc)
-    (D.linked (.inr sc)) (ascending_of_falling Fl) (D.linked (.inl v.1.1))
-    (Nat.le_trans (Nat.le_of_eq (tipR_slot c)) lc) (Nat.le_trans (Nat.le_of_eq (tipR_slot l)) v.2.1)
-    (fun e => by
-      unfold startOf at e ⊢
-      rw [List.filter_reverse, List.filter_reverse, start_filter, start_filter] at e ⊢
-      rw [D.names _ sc v.1.1 e])
-    near
-  unfold startOf at same
-  rw [List.filter_reverse, List.filter_reverse] at same
-  have c' := D.seeded hm h v sc lc (Nat.le_refl _) (List.reverse_inj.mp same)
-  have full : (c.filter fun x => decide (x.slot < (p.epochOf n + 1) * p.slotsPerEpoch)) = c :=
-    List.filter_eq_self.mpr fun x hx => by
-      have := falling_le_label Fc x hx
-      have := p.epoch_hi n
-      simp only [decide_eq_true_eq]
-      rw [Nat.add_mul, Nat.one_mul]
-      omega
-  rwa [full] at c'
+    (near : nearTip p mix name seed stakes n (c ++ base) (l ++ base)) : R.chain c := by
+  cases c with
+  | nil => exact R.root
+  | cons b c₀ =>
+    have Fc := falling_of_ascending (D.sorted (.inr sc))
+    have lb : label Block.slot base ≤ n :=
+      Nat.le_of_lt (Nat.lt_of_lt_of_le (falling_above Fc b (List.mem_cons_self ..)) lc)
+    have same := same_start_of_shortRange (mix := mix) (seed := seed) (stakes := stakes) (D.sorted (.inr sc))
+      (D.linked (.inr sc)) (D.sorted (.inl v.1.1)) (D.linked (.inl v.1.1))
+      (Nat.le_trans (Nat.le_of_eq (tipR_slot _)) (label_whole_le lc lb))
+      (Nat.le_trans (Nat.le_of_eq (tipR_slot _)) (label_whole_le v.2.1 lb))
+      (fun e => by
+        unfold startOf at e ⊢
+        rw [List.filter_reverse, List.filter_reverse, start_filter, start_filter] at e ⊢
+        rw [List.filter_append, List.filter_append, D.names _ sc v.1.1 e])
+      near
+    unfold startOf at same
+    rw [List.filter_reverse, List.filter_reverse, List.filter_append, List.filter_append] at same
+    have c' := D.seeded hm h v sc lc (Nat.le_refl _) (List.append_cancel_right (List.reverse_inj.mp same))
+    have full : ((b :: c₀).filter fun x => decide (x.slot < (p.epochOf n + 1) * p.slotsPerEpoch)) = b :: c₀ :=
+      List.filter_eq_self.mpr fun x hx => by
+        have := falling_le_label (falling_left Fc) x hx
+        have := p.epoch_hi n
+        have lc' : b.slot ≤ n := lc
+        have lx : label Block.slot (b :: c₀) = b.slot := rfl
+        simp only [decide_eq_true_eq]
+        rw [Nat.add_mul, Nat.one_mul]
+        omega
+    rwa [full] at c'
 
 /-- **A block on the rules is near every viable chain while it is less than `delay` slots old.** It was built on a
-chain viable at its slot, and two viable chains have the same blocks `k + delay` slots back (`Tree.common_prefix_slots`):
-with `settled`, the same up to the cutoff of the epoch before the reader's, which is the anchor they are compared by
-(`shortRange_of_same_start`). -/
-theorem close_of_pivots (D : Drawn p name R) {k start : Nat} (ps : Pivots W delay k start upto)
-    (settled : k + 2 * delay ≤ p.quiet) (early : start < p.seedCutoff)
+chain viable at its slot, and two viable chains have the same blocks `k + delay` slots back (`Tree.common_prefix_slots`).
+The anchor they are compared by is the cutoff of the epoch before the reader's (`shortRange_of_same_start`). Where the
+pivots have begun by then, `settled` reaches it; where they begin later, the reader is a third of an epoch past the
+base, and by `soon` past the first pivot, up to which viable chains have the same blocks. -/
+theorem close_of_pivots (D : Drawn p name base R) {k start : Nat} (ps : Pivots W delay k start upto)
+    (settled : k + 2 * delay ≤ p.quiet) (soon : start + k + 2 * delay ≤ label Block.slot base + p.quiet)
     {m : Nat} (hm : m < upto) (h : R.HeardTo m) {n : Nat} {l g : List Block} (v : (R.cut m hm h).Viable n l)
     (r : (R.cut m hm h).ruled g = true) (seen : label Block.slot g ≤ n) (nm : n ≤ m)
-    (young : n < label Block.slot g + delay) : nearTip p mix name seed stakes n g l := by
+    (young : n < label Block.slot g + delay) : nearTip p mix name seed stakes n (g ++ base) (l ++ base) := by
   have hd := R.delay_pos
   have RR := p.slotsPerEpoch_pos
   have C := p.seedCutoff_le
   have rr : R.ruled g = true ∧ label Block.slot g ≤ m := by
     simpa only [Run.cut, Bool.and_eq_true, decide_eq_true_eq] using r
   have cg := R.ruled_chain rr.1
-  have Fl := R.falling v.1.1
-  refine shortRange_of_same_start (ascending_of_falling (R.falling cg)) (D.linked (.inl cg)) (ascending_of_falling Fl)
-    (D.linked (.inl v.1.1)) (Nat.le_trans (Nat.le_of_eq (tipR_slot g)) seen)
-    (Nat.le_trans (Nat.le_of_eq (tipR_slot l)) v.2.1) ?_
-  unfold startOf
-  rw [List.filter_reverse, List.filter_reverse]
-  congr 1
   cases g with
   | nil => rw [R.ruled_nil] at rr; exact absurd rr.1 (by decide)
   | cons b g₀ =>
     have lb : label Block.slot (b :: g₀) = b.slot := rfl
     rw [lb] at seen young rr
+    have Fg := falling_of_ascending (D.sorted (.inl cg))
+    have Fl := falling_of_ascending (D.sorted (.inl v.1.1))
+    have ag := falling_above Fg
+    have al := falling_above Fl
+    have bn : label Block.slot base ≤ n := Nat.le_of_lt (Nat.lt_of_lt_of_le (ag b (List.mem_cons_self ..)) seen)
+    suffices e : (b :: g₀).filter (fun x => p.beforeLock (p.epochOf n) x.slot) =
+        l.filter (fun x => p.beforeLock (p.epochOf n) x.slot) by
+      refine shortRange_of_same_start (D.sorted (.inl cg)) (D.linked (.inl cg)) (D.sorted (.inl v.1.1))
+        (D.linked (.inl v.1.1)) (Nat.le_trans (Nat.le_of_eq (tipR_slot _)) (label_whole_le seen bn))
+        (Nat.le_trans (Nat.le_of_eq (tipR_slot _)) (label_whole_le v.2.1 bn)) ?_
+      unfold startOf
+      rw [List.filter_reverse, List.filter_reverse, List.filter_append, List.filter_append, e]
     have later : label Block.slot g₀ < b.slot := R.later cg
     have v₀ : (R.cut m hm h).Viable b.slot g₀ := by
       refine ⟨⟨R.tail cg, by omega⟩, Nat.le_of_lt later, fun l' r' due => ?_⟩
@@ -804,66 +872,102 @@ theorem close_of_pivots (D : Drawn p name R) {k start : Nat} (ps : Pivots W dela
       rw [List.length_cons] at this
       omega
     have lo := p.epoch_lo n
+    have none : ∀ t : List Block, (∀ x ∈ t, p.beforeLock (p.epochOf n) x.slot = false) →
+        t.filter (fun x => p.beforeLock (p.epochOf n) x.slot) = [] := fun t ht =>
+      List.filter_eq_nil_iff.mpr fun x hx => by rw [ht x hx]; decide
     by_cases e0 : p.epochOf n = 0
-    · have none : ∀ t : List Block, t.filter (fun x => p.beforeLock (p.epochOf n) x.slot) = [] := fun t =>
-        List.filter_eq_nil_iff.mpr fun x _ => by
-          simp only [Params.beforeLock, decide_eq_true_eq]
-          rw [e0, Nat.zero_mul]
-          omega
-      rw [none, none]
+    · have no : ∀ x : Block, p.beforeLock (p.epochOf n) x.slot = false := fun x => by
+        simp only [Params.beforeLock, decide_eq_false_iff_not]
+        rw [e0, Nat.zero_mul]
+        omega
+      rw [none _ fun x _ => no x, none _ fun x _ => no x]
     · have big : p.slotsPerEpoch ≤ p.epochOf n * p.slotsPerEpoch :=
         Nat.le_mul_of_pos_left _ (Nat.pos_of_ne_zero e0)
-      unfold Params.quiet at settled
-      have cp := (R.cut m hm h).common_prefix_slots (ps.before (show m + 1 ≤ upto from hm)) v₀ v
-        (m := p.epochOf n * p.slotsPerEpoch + p.seedCutoff - p.slotsPerEpoch - 1) (by omega) (by omega) seen
-        (Nat.le_succ_of_le nm)
-      have drop : (b :: g₀).filter
-          (fun x => decide (x.slot ≤ p.epochOf n * p.slotsPerEpoch + p.seedCutoff - p.slotsPerEpoch - 1)) =
-          g₀.filter (fun x => decide (x.slot ≤ p.epochOf n * p.slotsPerEpoch + p.seedCutoff - p.slotsPerEpoch - 1)) :=
-        List.filter_cons_of_neg (by simp only [decide_eq_true_eq]; omega)
-      refine filter_narrow (fun x hx => ?_) (drop.trans cp)
-      simp only [Params.beforeLock, decide_eq_true_eq] at hx ⊢
-      omega
+      unfold Params.quiet at settled soon
+      -- the slot the two must have the same blocks up to: the last before the cutoff, or the first of the pivots'
+      have at_ : ∀ X, start ≤ X → X + k + delay ≤ b.slot →
+          (b :: g₀).filter (fun x => decide (x.slot ≤ X)) = l.filter (fun x => decide (x.slot ≤ X)) := fun X sX Xb => by
+        have cp := (R.cut m hm h).common_prefix_slots (ps.before (show m + 1 ≤ upto from hm)) v₀ v (m := X) sX Xb seen
+          (Nat.le_succ_of_le nm)
+        have drop : (b :: g₀).filter (fun x => decide (x.slot ≤ X)) = g₀.filter (fun x => decide (x.slot ≤ X)) :=
+          List.filter_cons_of_neg (by simp only [decide_eq_true_eq]; omega)
+        exact drop.trans cp
+      by_cases pb : start ≤ p.epochOf n * p.slotsPerEpoch + p.seedCutoff - p.slotsPerEpoch - 1
+      · refine filter_narrow (fun x hx => ?_) (at_ _ pb (by omega))
+        simp only [Params.beforeLock, decide_eq_true_eq] at hx ⊢
+        omega
+      · by_cases old : p.epochOf n * p.slotsPerEpoch + p.seedCutoff ≤ label Block.slot base + 1 + p.slotsPerEpoch
+        · have no : ∀ x : Block, label Block.slot base < x.slot → p.beforeLock (p.epochOf n) x.slot = false :=
+            fun x hx => by
+              simp only [Params.beforeLock, decide_eq_false_iff_not]
+              omega
+          rw [none _ fun x hx => no x (ag x hx), none _ fun x hx => no x (al x hx)]
+        · refine filter_narrow (fun x hx => ?_) (at_ start (Nat.le_refl _) (by omega))
+          simp only [Params.beforeLock, decide_eq_true_eq] at hx ⊢
+          omega
 
 /-- **Where a long-range fork is.** A shown chain `c` that is long-range to a viable chain `l` for a reader at `n`
-differs from it before the cutoff of the epoch before the reader's. Then:
+differs from it before the cutoff of the epoch before the reader's, above `base`, which both have. Then:
 
-* `f` is the last slot up to which the two have the same blocks, a third of an epoch before `n` or earlier;
+* `f` is the last slot up to which the two have the same blocks, a third of an epoch before `n` or earlier, and no
+  earlier than the last block of `base`;
 * `c` is `ext` on `u₀`, where `u₀` is a chain of the run and `ext` are the blocks of `c` from slot `lim` on, more than
   a third of an epoch after `f` and no earlier than the first epoch's end: `lim` ends the last epoch whose seed was
   gathered by slot `f`;
 * `s` is a pivot after `f`, within `k` slots of it or of `start`, and `u₀` differs from `l` up to it. -/
-theorem fork_found (D : Drawn p name R) {k start : Nat} (ps : Pivots W delay k start upto)
-    (hk : start + k ≤ p.quiet) {m : Nat} (hm : m < upto) (h : R.HeardTo m) {n : Nat} {l c : List Block}
+theorem fork_found (D : Drawn p name base R) {k start : Nat} (ps : Pivots W delay k start upto)
+    (late : label Block.slot base ≤ start) (hk : start + k ≤ label Block.slot base + p.quiet)
+    {m : Nat} (hm : m < upto) (h : R.HeardTo m) {n : Nat} {l c : List Block}
     (v : (R.cut m hm h).Viable n l) (sc : R.shown c) (lc : label Block.slot c ≤ n) (nm : n ≤ m)
-    (far : ¬ nearTip p mix name seed stakes n c l) :
+    (far : ¬ nearTip p mix name seed stakes n (c ++ base) (l ++ base)) :
     ∃ f lim s, ∃ ext u₀ : List Block, c = ext ++ u₀ ∧ (R.cut m hm h).chain u₀ ∧ (∀ x ∈ ext, lim ≤ x.slot) ∧
       Pivot W delay s ∧ max (f + 1) start ≤ s ∧ s < max (f + 1) start + k ∧
       u₀.filter (fun x => decide (x.slot ≤ s)) ≠ l.filter (fun x => decide (x.slot ≤ s)) ∧
       f + 1 + p.quiet ≤ n ∧ f + 1 + p.quiet < lim ∧ p.slotsPerEpoch ≤ lim ∧ p.slotsPerEpoch ≤ n ∧
+      label Block.slot base ≤ f ∧
       c.filter (fun x => decide (x.slot ≤ f)) = l.filter (fun x => decide (x.slot ≤ f)) ∧
       c.filter (fun x => decide (x.slot ≤ f + 1)) ≠ l.filter (fun x => decide (x.slot ≤ f + 1)) := by
   have RR := p.slotsPerEpoch_pos
   have C := p.seedCutoff_le
-  have Fc := falling_of_ascending (D.sorted sc)
-  have Fl := R.falling v.1.1
-  have tc : (tipR p mix name seed stakes c).summary.globalSlot ≤ n := Nat.le_trans (Nat.le_of_eq (tipR_slot c)) lc
-  have tl : (tipR p mix name seed stakes l).summary.globalSlot ≤ n := Nat.le_trans (Nat.le_of_eq (tipR_slot l)) v.2.1
+  have Fc := falling_of_ascending (D.sorted (.inr sc))
+  have Fl := falling_of_ascending (D.sorted (.inl v.1.1))
+  have ac := falling_above Fc
+  have al := falling_above Fl
+  -- the reader's clock is past the base: one of the two chains has a block above it
+  have bn : label Block.slot base ≤ n := by
+    cases c with
+    | cons b c₀ => exact Nat.le_of_lt (Nat.lt_of_lt_of_le (ac b (List.mem_cons_self ..)) lc)
+    | nil =>
+      cases l with
+      | cons b l₀ => exact Nat.le_of_lt (Nat.lt_of_lt_of_le (al b (List.mem_cons_self ..)) v.2.1)
+      | nil => exact absurd (shortRange_iff.mpr rfl) far
+  have tc : (tipR p mix name seed stakes (c ++ base)).summary.globalSlot ≤ n :=
+    Nat.le_trans (Nat.le_of_eq (tipR_slot _)) (label_whole_le lc bn)
+  have tl : (tipR p mix name seed stakes (l ++ base)).summary.globalSlot ≤ n :=
+    Nat.le_trans (Nat.le_of_eq (tipR_slot _)) (label_whole_le v.2.1 bn)
   -- the chains differ before the cutoff of the epoch before the reader's
   have ns : c.filter (fun x => p.beforeLock (p.epochOf n) x.slot) ≠ l.filter (fun x => p.beforeLock (p.epochOf n) x.slot) :=
-    fun eq => far (shortRange_of_same_start (D.sorted sc) (D.linked (.inr sc)) (ascending_of_falling Fl)
-      (D.linked (.inl v.1.1)) tc tl (by unfold startOf; rw [List.filter_reverse, List.filter_reverse, eq]))
+    fun eq => far (shortRange_of_same_start (D.sorted (.inr sc)) (D.linked (.inr sc)) (D.sorted (.inl v.1.1))
+      (D.linked (.inl v.1.1)) tc tl (by
+        unfold startOf
+        rw [List.filter_reverse, List.filter_reverse, List.filter_append, List.filter_append, eq]))
   have lo := p.epoch_lo n
-  have P0 : c.filter (fun x => decide (x.slot ≤ 0)) = l.filter (fun x => decide (x.slot ≤ 0)) := by
-    rw [List.filter_eq_nil_iff.mpr fun x hx => by have := Fc.2 x hx; simp only [decide_eq_true_eq]; omega,
-      List.filter_eq_nil_iff.mpr fun x hx => by have := Fl.2 x hx; simp only [decide_eq_true_eq]; omega]
+  have none : ∀ (t : List Block) (X : Nat), (∀ x ∈ t, label Block.slot base < x.slot) → X ≤ label Block.slot base →
+      t.filter (fun x => decide (x.slot ≤ X)) = [] := fun t X ht le =>
+    List.filter_eq_nil_iff.mpr fun x hx => by have := ht x hx; simp only [decide_eq_true_eq]; omega
+  have P0 : c.filter (fun x => decide (x.slot ≤ label Block.slot base)) =
+      l.filter (fun x => decide (x.slot ≤ label Block.slot base)) := by
+    rw [none c _ ac (Nat.le_refl _), none l _ al (Nat.le_refl _)]
   have PX : ¬ c.filter (fun x => decide (x.slot ≤ p.epochOf n * p.slotsPerEpoch + p.seedCutoff - p.slotsPerEpoch)) =
       l.filter (fun x => decide (x.slot ≤ p.epochOf n * p.slotsPerEpoch + p.seedCutoff - p.slotsPerEpoch)) :=
     fun eq => ns (filter_narrow (fun x hx => by
       simp only [Params.beforeLock, decide_eq_true_eq] at hx ⊢; omega) eq)
+  have cX : label Block.slot base ≤ p.epochOf n * p.slotsPerEpoch + p.seedCutoff - p.slotsPerEpoch :=
+    Nat.le_of_not_lt fun lt => PX (by rw [none c _ ac (Nat.le_of_lt lt), none l _ al (Nat.le_of_lt lt)])
   -- the last slot `f` up to which they have the same blocks
-  obtain ⟨f, fX, Pf, Pf1⟩ := first_differ
-    (P := fun f => c.filter (fun x => decide (x.slot ≤ f)) = l.filter (fun x => decide (x.slot ≤ f))) _ P0 PX
+  obtain ⟨f, af, fX, Pf, Pf1⟩ := first_differ
+    (P := fun f => c.filter (fun x => decide (x.slot ≤ f)) = l.filter (fun x => decide (x.slot ≤ f)))
+    (label Block.slot base) _ cX P0 PX
   have e1 : 0 < p.epochOf n := Nat.pos_of_ne_zero fun z => by rw [z, Nat.zero_mul] at fX; omega
   have big : p.slotsPerEpoch ≤ p.epochOf n * p.slotsPerEpoch := Nat.le_mul_of_pos_left _ e1
   unfold Params.quiet at hk ⊢
@@ -889,15 +993,18 @@ theorem fork_found (D : Drawn p name R) {k start : Nat} (ps : Pivots W delay k s
       c.filter (fun x => decide (x.slot ≤ s)) :=
     filter_filter_narrow c fun x hx => by simp only [decide_eq_true_eq] at hx ⊢; omega
   exact ⟨f, lim, s, c.filter (fun x => decide (lim ≤ x.slot)), c.filter (fun x => decide (x.slot < lim)),
-    falling_split Fc.1 lim,
-    ⟨cu, label_le_of_mem fun x hx => by have := falling_le_label Fc x (List.mem_filter.mp hx).1; omega⟩,
+    falling_split (falling_left Fc).1 lim,
+    ⟨cu, label_le_of_mem fun x hx => by
+      have := falling_le_label (falling_left Fc) x (List.mem_filter.mp hx).1; omega⟩,
     fun x hx => of_decide_eq_true (List.mem_filter.mp hx).2, pv, s1, s2,
     fun eq => Pf1 (filter_narrow (fun x hx => by simp only [decide_eq_true_eq] at hx ⊢; omega) (eu.symm.trans eq)),
-    by omega, by omega, E0, by omega, Pf, Pf1⟩
+    by omega, by omega, E0, by omega, af, Pf, Pf1⟩
 
-/-- **Against a viable chain a long-range fork is not better, by the rule from the summaries.** The window of
-`long_range_keeps` is found for every fork from `Fits`, and its counts are `Floor`'s. -/
-theorem long_of_floor (D : Drawn p name R) {k start floor : Nat} (ps : Pivots W delay k start upto)
+/-- **Against a viable chain a long-range fork is not better, by the rule from the summaries**, in a run from the
+genesis block. The window of `long_range_keeps` is found for every fork from `Fits`, and its counts are `Floor`'s.
+The least density is over a chain's whole history, so above a certified block this rule is not `long_of_fork`'s
+equal: two chains above it have every earlier window in common, and a weak one there is the least of both. -/
+theorem long_of_floor (D : Drawn p name [] R) {k start floor : Nat} (ps : Pivots W delay k start upto)
     (fit : Fits p delay k start) (fl : Floor p W delay k floor upto) {m : Nat} (hm : m < upto) (h : R.HeardTo m)
     {n : Nat} {l c : List Block} (v : (R.cut m hm h).Viable n l) (sc : R.shown c) (lc : label Block.slot c ≤ n)
     (nm : n ≤ m) (far : ¬ nearTip p mix name seed stakes n c l) : betterTip p mix name seed stakes n c l = false := by
@@ -907,9 +1014,10 @@ theorem long_of_floor (D : Drawn p name R) {k start floor : Nat} (ps : Pivots W 
   have sett := fit.settled
   have wide := fit.wide
   have grace := fit.grace
-  obtain ⟨f, lim, s, ext, u₀, rfl, cu, hext, pv, s1, s2, parted, fn, fl', lR, nR, -, -⟩ :=
-    fork_found D ps (by omega) hm h v sc lc nm far
-  have ac := D.sorted sc
+  obtain ⟨f, lim, s, ext, u₀, rfl, cu, hext, pv, s1, s2, parted, fn, fl', lR, nR, -, -, -⟩ :=
+    fork_found (mix := mix) (seed := seed) (stakes := stakes) D ps (Nat.zero_le _)
+      (by show start + k ≤ 0 + p.quiet; omega) hm h v sc lc nm (by simpa only [List.append_nil] using far)
+  have ac : Ascending 0 (ext ++ u₀).reverse := by simpa only [List.append_nil] using D.sorted (.inr sc)
   have tc : (tipR p mix name seed stakes (ext ++ u₀)).summary.globalSlot ≤ n :=
     Nat.le_trans (Nat.le_of_eq (tipR_slot _)) lc
   have tl : (tipR p mix name seed stakes l).summary.globalSlot ≤ n := Nat.le_trans (Nat.le_of_eq (tipR_slot l)) v.2.1
@@ -931,18 +1039,23 @@ theorem long_of_floor (D : Drawn p name R) {k start floor : Nat} (ps : Pivots W 
 
 /-- **Our rule is a rule of the run**: `Rule` for `betterChain` on tips, from the blocks of the run, a pivot in every
 `k` slots, the floor of every window and the room the numbers leave. -/
-theorem Run.rule_ours {R : Run Block.slot W delay upto (betterTip p mix name seed stakes)} (D : Drawn p name R)
+theorem Run.rule_ours {R : Run Block.slot W delay upto (betterTip p mix name seed stakes)} (D : Drawn p name [] R)
     {k start floor : Nat} (ps : Pivots W delay k start upto) (fit : Fits p delay k start)
     (fl : Floor p W delay k floor upto) : Rule R (nearTip p mix name seed stakes) where
   short := short_of_tips
   long hm h := fun v sc lc nm far => long_of_floor D ps fit fl hm h v sc lc nm far
-  close hm h := fun v r seen nm young => close_of_pivots D ps fit.settled fit.early hm h v r seen nm young
-  alike hm h := fun v sc lc _ near => alike_of_seeded D hm h v sc lc near
+  close hm h := fun v r seen nm young => by
+    simpa only [List.append_nil] using close_of_pivots (mix := mix) (seed := seed) (stakes := stakes) D ps
+      (by have := fit.settled; omega) (by show start + k + 2 * delay ≤ 0 + p.quiet; have := fit.settled; omega)
+      hm h v r seen nm young
+  alike hm h := fun v sc lc _ near =>
+    alike_of_seeded (mix := mix) (seed := seed) (stakes := stakes) D hm h v sc lc
+      (by simpa only [List.append_nil] using near)
 
 /-- **Theorem 2 for the rule we run, the counting part.** Parties compare the tips of the chains they are shown by
 `betterChain`. With a pivot in every `k` slots, the floor in every window and numbers that fit, the run is `Sound`.
 No property of the rule is assumed. -/
-theorem Run.theorem2_ours {R : Run Block.slot W delay upto (betterTip p mix name seed stakes)} (D : Drawn p name R)
+theorem Run.theorem2_ours {R : Run Block.slot W delay upto (betterTip p mix name seed stakes)} (D : Drawn p name [] R)
     {k start floor : Nat} (ps : Pivots W delay k start upto) (fit : Fits p delay k start)
     (fl : Floor p W delay k floor upto) : R.Sound (R.rule_ours D ps fit fl) k start :=
   Run.theorem2 (R.rule_ours D ps fit fl) ps
@@ -1054,162 +1167,200 @@ abbrev betterShown (p : Params) (H : Comp) (name : List Block → Dg) (seed stak
     (cert : Nat → List Block → List Block → ForkCert) (n : Nat) (c l : List Block) : Bool :=
   betterWith p H n (tipR p H name seed stakes c) (tipR p H name seed stakes l) (cert n c l)
 
-/-- **What the numbers must leave room for, with the fork shown.** The pivot after a fork comes before the window
-(`settle`), the window is wide enough for Lemma 3 (`wide`), and the fork's sub-window, the stretch passed over and the
-window end within the slots of an epoch that move no seed (`critical`, which is `ssq_fork_window_fits`). -/
-structure FitsShown (p : Params) (delay k start : Nat) : Prop where
-  settle : start + k ≤ p.settleSubWindows * p.subWindowSlots
+/-- **What the numbers must leave room for, with the fork shown**, in a run above a block of slot `since` (the genesis
+block's `0`, or a certified block's), with a pivot in every `k` slots from slot `start` on.
+
+* `late`, `settle`: the pivots begin after the block, and the first has come before the stretch passed over after a
+  fork at the block ends. A fork before `start` has its window `settleSubWindows` after it, and nothing is known of the
+  slots before the pivots: so the producers have the certificate, and a pivot has come, soon after the certified block
+  was made.
+* `wide`: the window is wide enough for Lemma 3.
+* `critical`: the fork's sub-window, the stretch passed over and the window end within the slots of an epoch that move
+  no seed (`ssq_fork_window_fits`).
+* `soon`: by a third of an epoch after the block, a pivot is `delay` old for every reader. -/
+structure FitsShown (p : Params) (delay k since start : Nat) : Prop where
+  late : since ≤ start
+  settle : start + k ≤ since + p.settleSubWindows * p.subWindowSlots
   wide : k + k + delay ≤ p.forkSubWindows * p.subWindowSlots
   critical : (1 + p.settleSubWindows + p.forkSubWindows) * p.subWindowSlots ≤ p.quiet
-  settled : k + 2 * delay ≤ p.quiet
-  early : start < p.seedCutoff
+  soon : start + k + 2 * delay ≤ since + p.quiet
 
-theorem FitsShown.earlier {delay k start start' : Nat} (f : FitsShown p delay k start) (le : start' ≤ start) :
-    FitsShown p delay k start' :=
-  ⟨by have := f.settle; omega, f.wide, f.critical, f.settled, Nat.lt_of_le_of_lt le f.early⟩
-
-/-- **The count the window after a fork asks**, one inequality a window: in the `forkSubWindows` sub-windows after
-boundary `j`, fewer slots won off the rules than isolated slots won on them `k + delay` slots from the window's ends. -/
-def ForkFloor (p : Params) (W : Wins) (delay k upto : Nat) : Prop :=
-  ∀ j, (j + p.forkSubWindows + 1) * p.subWindowSlots ≤ upto →
+/-- **The count the window after a fork asks**, one inequality a window that begins at slot `start` or later: in the
+`forkSubWindows` sub-windows after boundary `j`, fewer slots won off the rules than isolated slots won on them
+`k + delay` slots from the window's ends. -/
+def ForkFloor (p : Params) (W : Wins) (delay k start upto : Nat) : Prop :=
+  ∀ j, start ≤ (j + 1) * p.subWindowSlots → (j + p.forkSubWindows + 1) * p.subWindowSlots ≤ upto →
     slotsIn W.off ((j + 1) * p.subWindowSlots) ((j + p.forkSubWindows + 1) * p.subWindowSlots) <
       slotsIn (isolated delay W.hon) ((j + 1) * p.subWindowSlots + k + delay)
         ((j + p.forkSubWindows + 1) * p.subWindowSlots - k - delay)
 
-variable {prods : List Producer} {total delay upto : Nat} {cert : Nat → List Block → List Block → ForkCert}
-  {R : Run Block.slot (winsOf prods total) delay upto (betterShown p H name seed stakes cert)}
+variable {base : List Block} {W : Wins} {delay upto : Nat} {cert : Nat → List Block → List Block → ForkCert}
+  {better : Nat → List Block → List Block → Bool} {R : Run Block.slot W delay upto better}
 
 /-- **What the tips and the certificates of a run are.** The blocks hashed are not `Broken`; every tip follows its
-chain, with the blocks its records were hashed in asked; and so were the blocks of every certificate a party is
-given. -/
-structure Records (H : Comp) (Q : Asked) (seed stakes : Dg)
-    (R : Run Block.slot (winsOf prods total) delay upto (betterShown p H name seed stakes cert)) : Prop where
+chain, `base` and the blocks above it, with the blocks its records were hashed in asked; and so were the blocks of
+every certificate a party is given. -/
+structure Records (p : Params) (H : Comp) (Q : Asked) (name : List Block → Dg) (seed stakes : Dg) (base : List Block)
+    (cert : Nat → List Block → List Block → ForkCert) (R : Run Block.slot W delay upto better) : Prop where
   sound : ¬ Broken H Q
   follows : ∀ {c : List Block}, R.chain c ∨ R.shown c →
-    Follows p H Q seed stakes (name []) c.reverse (tipR p H name seed stakes c)
+    Follows p H Q seed stakes (name []) (c ++ base).reverse (tipR p H name seed stakes (c ++ base))
   hashed : ∀ (n : Nat) (c l : List Block), (cert n c l).Hashed H Q
 
-/-- **Against a viable chain a long-range fork is not better, with the fork shown.** A certificate that does not
-check prefers nothing. One that checks shows the fork in the sub-window of the first slot at which the two chains
-differ (`fork_point`, `recAt_tip`), whoever made it; its window is then the one `fork_shown_keeps` asks, by `FitsShown`,
-and no other certificate turns the verdict (`betterWith_asymm`). -/
-theorem long_of_fork (D : Drawn p name R) (S : Records H Q seed stakes R) {k start : Nat}
-    (ps : Pivots (winsOf prods total) delay k start upto) (fit : FitsShown p delay k start)
-    (fl : ForkFloor p (winsOf prods total) delay k upto) {m : Nat} (hm : m < upto) (h : R.HeardTo m) {n : Nat}
+/-- **Against a viable chain a long-range fork is not better, with the fork shown.** The run is of the blocks above
+`base`, and its parties compare whole chains: `hb`. A certificate that does not check prefers nothing. One that checks
+shows the fork in the sub-window of the first slot at which the two chains differ (`fork_point`, `recAt_tip`), whoever
+made it, and that slot is after `base`; its window is then the one `fork_shown_keeps` asks, by `FitsShown`, and no other
+certificate turns the verdict (`betterWith_asymm`). Nothing is asked of the slots or the windows before `start`. -/
+theorem long_of_fork (D : Drawn p name base R) (S : Records p H Q name seed stakes base cert R)
+    (hb : ∀ n c l, better n c l = betterShown p H name seed stakes cert n (c ++ base) (l ++ base)) {k start : Nat}
+    (ps : Pivots W delay k start upto) (fit : FitsShown p delay k (label Block.slot base) start)
+    (fl : ForkFloor p W delay k start upto) {m : Nat} (hm : m < upto) (h : R.HeardTo m) {n : Nat}
     {l c : List Block} (v : (R.cut m hm h).Viable n l) (sc : R.shown c) (lc : label Block.slot c ≤ n) (nm : n ≤ m)
-    (far : ¬ nearTip p H name seed stakes n c l) : betterShown p H name seed stakes cert n c l = false := by
+    (far : ¬ nearTip p H name seed stakes n (c ++ base) (l ++ base)) : better n c l = false := by
+  rw [hb]
   have hd := R.delay_pos
   have sws := p.subWindowSlots_pos
-  have long : shortRange p n (tipR p H name seed stakes c) (tipR p H name seed stakes l) = false :=
+  have long : shortRange p n (tipR p H name seed stakes (c ++ base)) (tipR p H name seed stakes (l ++ base)) = false :=
     Bool.eq_false_iff.mpr far
-  by_cases ok : (cert n c l).check H (tipR p H name seed stakes c) (tipR p H name seed stakes l) = true
-  · have ok' : (cert n c l).swap.check H (tipR p H name seed stakes l) (tipR p H name seed stakes c) = true :=
-      ForkCert.swap_check.trans ok
+  by_cases ok : (cert n (c ++ base) (l ++ base)).check H (tipR p H name seed stakes (c ++ base))
+      (tipR p H name seed stakes (l ++ base)) = true
+  · have ok' : (cert n (c ++ base) (l ++ base)).swap.check H (tipR p H name seed stakes (l ++ base))
+        (tipR p H name seed stakes (c ++ base)) = true := ForkCert.swap_check.trans ok
     have fa := S.follows (.inl v.1.1)
     have fb := S.follows (.inr sc)
-    have q := (S.hashed n c l).swap
+    have q := (S.hashed n (c ++ base) (l ++ base)).swap
     have fp := ForkCert.fork_point S.sound fa fb q ok'
-    have wsd : (cert n c l).swap.windowStart p (tipR p H name seed stakes l) (tipR p H name seed stakes c) =
-        (cert n c l).swap.forkAt p (tipR p H name seed stakes l) (tipR p H name seed stakes c) * p.subWindowSlots +
+    have wsd : (cert n (c ++ base) (l ++ base)).swap.windowStart p (tipR p H name seed stakes (l ++ base))
+        (tipR p H name seed stakes (c ++ base)) =
+        (cert n (c ++ base) (l ++ base)).swap.forkAt p (tipR p H name seed stakes (l ++ base))
+          (tipR p H name seed stakes (c ++ base)) * p.subWindowSlots +
           p.settleSubWindows * p.subWindowSlots + p.subWindowSlots := by
       simp only [ForkCert.windowStart, ForkCert.lo]; rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
-    have wed : (cert n c l).swap.windowEnd p (tipR p H name seed stakes l) (tipR p H name seed stakes c) =
-        (cert n c l).swap.forkAt p (tipR p H name seed stakes l) (tipR p H name seed stakes c) * p.subWindowSlots +
+    have wed : (cert n (c ++ base) (l ++ base)).swap.windowEnd p (tipR p H name seed stakes (l ++ base))
+        (tipR p H name seed stakes (c ++ base)) =
+        (cert n (c ++ base) (l ++ base)).swap.forkAt p (tipR p H name seed stakes (l ++ base))
+          (tipR p H name seed stakes (c ++ base)) * p.subWindowSlots +
           p.settleSubWindows * p.subWindowSlots + p.forkSubWindows * p.subWindowSlots + p.subWindowSlots := by
       simp only [ForkCert.windowEnd, ForkCert.hi, ForkCert.lo]
       rw [Nat.add_mul, Nat.add_mul, Nat.add_mul, Nat.one_mul]
-    have margin := fl ((cert n c l).swap.lo p (tipR p H name seed stakes l) (tipR p H name seed stakes c))
+    have margin := fl ((cert n (c ++ base) (l ++ base)).swap.lo p (tipR p H name seed stakes (l ++ base))
+      (tipR p H name seed stakes (c ++ base)))
     have crit := fit.critical
     rw [Nat.add_mul, Nat.add_mul, Nat.one_mul] at crit
-    have sett := fit.settled
+    have soon := fit.soon
     have settle := fit.settle
     have wide := fit.wide
-    unfold Params.quiet at crit sett
+    have late := fit.late
+    unfold Params.quiet at crit soon
     have C := p.seedCutoff_le
-    obtain ⟨f, lim, s, ext, u₀, rfl, cu, hext, pv, s1, s2, parted, fn, fl', lR, nR, Pf, Pf1⟩ :=
-      fork_found D ps (by unfold Params.quiet; omega) hm h v sc lc nm far
+    have Fl := falling_of_ascending (D.sorted (.inl v.1.1))
+    have Fb := falling_le_label (falling_right Fl)
+    obtain ⟨f, lim, s, ext, u₀, rfl, cu, hext, pv, s1, s2, parted, fn, fl', lR, nR, af, Pf, Pf1⟩ :=
+      fork_found D ps late (by unfold Params.quiet; omega) hm h v sc lc nm far
     unfold Params.quiet at fn fl'
-    generalize (cert n (ext ++ u₀) l).swap.forkAt p (tipR p H name seed stakes l)
-      (tipR p H name seed stakes (ext ++ u₀)) = F at fp wsd wed
+    generalize (cert n (ext ++ u₀ ++ base) (l ++ base)).swap.forkAt p (tipR p H name seed stakes (l ++ base))
+      (tipR p H name seed stakes (ext ++ u₀ ++ base)) = F at fp wsd wed
     -- the records agree at every boundary up to slot `f`, so the fork shown is not before it
     have lkl := D.linked (.inl v.1.1)
-    have ascl := ascending_of_falling (R.falling v.1.1)
+    have ascl := D.sorted (.inl v.1.1)
     have lower : f + 1 < F * p.subWindowSlots + p.subWindowSlots := Nat.lt_of_not_le fun le => fp.2 (by
-      rw [recAt_tip lkl ascl, recAt_tip (D.linked (.inr sc)) (D.sorted sc), filter_narrow (fun x hx => by
-        simp only [decide_eq_true_eq] at hx ⊢; rw [Nat.add_mul, Nat.one_mul] at hx; omega) Pf])
+      rw [recAt_tip lkl ascl, recAt_tip (D.linked (.inr sc)) (D.sorted (.inr sc)), List.filter_append,
+        List.filter_append, filter_narrow (fun x hx => by
+          simp only [decide_eq_true_eq] at hx ⊢; rw [Nat.add_mul, Nat.one_mul] at hx; omega) Pf])
     -- and they differ at the boundary after slot `f + 1`, so it is not after it
     have upper : F * p.subWindowSlots ≤ f + 1 := Nat.le_of_not_lt fun lt => Pf1 (by
       have j0 : (f + 1) / p.subWindowSlots < F := (Nat.div_lt_iff_lt_mul sws).mpr lt
       have e := fp.1 _ j0
-      rw [recAt_tip lkl ascl, recAt_tip (D.linked (.inr sc)) (D.sorted sc)] at e
+      rw [recAt_tip lkl ascl, recAt_tip (D.linked (.inr sc)) (D.sorted (.inr sc))] at e
       have same := D.names _ sc v.1.1 (congrArg Record.name (Option.some.inj e)).symm
       exact filter_narrow (fun x hx => by
         have := Nat.lt_div_mul_add (a := f + 1) sws
         simp only [decide_eq_true_eq] at hx ⊢; rw [Nat.add_mul, Nat.one_mul]; omega) same)
     have key := fork_shown_keeps (T := R.cut m hm h) S.sound (ps.before (show m + 1 ≤ upto from hm)) v
-      (Nat.le_succ_of_le nm) fa fb q ok' (by rw [shortRange_symm]; exact long) cu hext pv (by omega) parted
+      (Nat.le_succ_of_le nm) fa fb q ok' (by rw [shortRange_symm]; exact long) cu hext
+      (fun x hx => by have := Fb x hx; rw [wsd]; omega) pv (by omega) parted
       (by rw [wsd]; omega) (by rw [wed]; omega) (by rw [wed]; omega) (by rw [wsd]; omega)
-      (by rw [wsd, wed]; omega) (margin (by rw [← ForkCert.hi, ← ForkCert.windowEnd, wed]; omega))
-    exact betterWith_asymm S.sound fa fb q (S.hashed n (ext ++ u₀) l) key
+      (by rw [wsd, wed]; omega)
+      (margin (by rw [← ForkCert.windowStart, wsd]; omega) (by rw [← ForkCert.hi, ← ForkCert.windowEnd, wed]; omega))
+    exact betterWith_asymm S.sound fa fb q (S.hashed n (ext ++ u₀ ++ base) (l ++ base)) key
   · show betterWith p H n _ _ _ = false
     simp [betterWith, long, ok]
 
-/-- **The rule with the fork shown is a rule of the run.** -/
-theorem Run.rule_shown (D : Drawn p name R) (S : Records H Q seed stakes R) {k start : Nat}
-    (ps : Pivots (winsOf prods total) delay k start upto) (fit : FitsShown p delay k start)
-    (fl : ForkFloor p (winsOf prods total) delay k upto) : Rule R (nearTip p H name seed stakes) where
+/-- **The rule with the fork shown is a rule of the run**, of the blocks above `base`: from the genesis block when
+`base` is empty, and from a certified block when it is that block's chain. Two chains are near when the whole chains
+are short-range. -/
+theorem Run.rule_shown (D : Drawn p name base R) (S : Records p H Q name seed stakes base cert R)
+    (hb : ∀ n c l, better n c l = betterShown p H name seed stakes cert n (c ++ base) (l ++ base)) {k start : Nat}
+    (ps : Pivots W delay k start upto) (fit : FitsShown p delay k (label Block.slot base) start)
+    (fl : ForkFloor p W delay k start upto) :
+    Rule R (fun n c l => nearTip p H name seed stakes n (c ++ base) (l ++ base)) where
   short := fun {n c l} near => by
-    have e : betterShown p H name seed stakes cert n c l = betterTip p H name seed stakes n c l :=
-      betterWith_short _ near
-    rw [e]
-    exact short_of_tips near
-  long hm h := fun v sc lc nm far => long_of_fork D S ps fit fl hm h v sc lc nm far
-  close hm h := fun v r seen nm young => close_of_pivots D ps fit.settled fit.early hm h v r seen nm young
+    have e : betterShown p H name seed stakes cert n (c ++ base) (l ++ base) =
+        betterTip p H name seed stakes n (c ++ base) (l ++ base) := betterWith_short _ near
+    have s := short_of_tips near
+    rw [hb, e]
+    simp only [List.length_append] at s
+    exact ⟨fun g => by have := s.1 g; omega, fun g => by have := s.2 g; omega⟩
+  long hm h := fun v sc lc nm far => long_of_fork D S hb ps fit fl hm h v sc lc nm far
+  close hm h := fun v r seen nm young =>
+    close_of_pivots D ps (by have := fit.soon; have := fit.late; omega) fit.soon hm h v r seen nm young
   alike hm h := fun v sc lc _ near => alike_of_seeded D hm h v sc lc near
 
 /-- **Theorem 2 for the rule with the fork shown, the counting part.** Whatever certificates the parties are given,
-with a pivot in every `k` slots and one inequality for the window after each boundary, the run is `Sound`. -/
-theorem Run.theorem2_shown (D : Drawn p name R) (S : Records H Q seed stakes R) {k start : Nat}
-    (ps : Pivots (winsOf prods total) delay k start upto) (fit : FitsShown p delay k start)
-    (fl : ForkFloor p (winsOf prods total) delay k upto) : R.Sound (R.rule_shown D S ps fit fl) k start :=
-  Run.theorem2 (R.rule_shown D S ps fit fl) ps
+with a pivot in every `k` slots from `start` on and one inequality for each window from there on, the run is `Sound`. -/
+theorem Run.theorem2_shown (D : Drawn p name base R) (S : Records p H Q name seed stakes base cert R)
+    (hb : ∀ n c l, better n c l = betterShown p H name seed stakes cert n (c ++ base) (l ++ base)) {k start : Nat}
+    (ps : Pivots W delay k start upto) (fit : FitsShown p delay k (label Block.slot base) start)
+    (fl : ForkFloor p W delay k start upto) : R.Sound (R.rule_shown D S hb ps fit fl) k start :=
+  Run.theorem2 (R.rule_shown D S hb ps fit fl) ps
+
+/-- From the genesis block a chain is its blocks. -/
+theorem betterShown_genesis (cert : Nat → List Block → List Block → ForkCert) (n : Nat) (c l : List Block) :
+    betterShown p H name seed stakes cert n c l = betterShown p H name seed stakes cert n (c ++ []) (l ++ []) := by
+  rw [List.append_nil, List.append_nil]
 
 end shown
 
 /-! ## At the numbers we run
 
 `ssqParams`, a delay of `designDelay` slots and a pivot in every 22,118 slots (the `k` of
-`Parameters.premises_two_thirds`), from any slot of the first eight sub-windows on, or of the first three with the
-fork shown. -/
+`Parameters.premises_two_thirds`), from any slot of the first eight sub-windows on; with the fork shown, from any slot
+of the three sub-windows after the block the run is above. -/
 
 /-- **The numbers fit.** A third of an epoch is 344,064 slots; the gap between pivots, a sub-window and a window are
 202,342. -/
 theorem ssq_fits : Fits ssqParams designDelay 22118 131072 := by
   constructor <;> decide
 
-/-- **They fit with the fork shown.** The five sub-windows passed over are 81,920 slots, the window compared is
-245,760, and with the fork's own sub-window they are the third of an epoch exactly. -/
-theorem ssq_fits_shown : FitsShown ssqParams designDelay 22118 49152 := by
-  constructor <;> decide
+/-- **They fit with the fork shown**, above a block of slot `since`, when the pivots begin within 49,152 slots of it.
+The five sub-windows passed over are 81,920 slots, the window compared is 245,760, and with the fork's own sub-window
+they are the third of an epoch exactly. -/
+theorem ssq_fits_shown {since start : Nat} (late : since ≤ start) (soon : start ≤ since + 49152) :
+    FitsShown ssqParams designDelay 22118 since start := by
+  have a : ssqParams.settleSubWindows * ssqParams.subWindowSlots = 81920 := by decide
+  have b : ssqParams.quiet = 344064 := by decide
+  have d : designDelay = 4 := rfl
+  exact ⟨late, by rw [a]; omega, by decide, by decide, by rw [b, d]; omega⟩
 
 /-- **Theorem 2 for `betterChain` at `ssqParams`**, the counting part: `Run.theorem2_ours` with nothing left of the
 numbers. -/
 theorem Run.theorem2_ssq {mix : Dg → Dg → Dg} {name : List Block → Dg} {seed stakes : Dg} {W : Wins} {upto : Nat}
-    {R : Run Block.slot W designDelay upto (betterTip ssqParams mix name seed stakes)} (D : Drawn ssqParams name R)
+    {R : Run Block.slot W designDelay upto (betterTip ssqParams mix name seed stakes)} (D : Drawn ssqParams name [] R)
     {start floor : Nat} (early : start ≤ 131072) (ps : Pivots W designDelay 22118 start upto)
     (fl : Floor ssqParams W designDelay 22118 floor upto) :
     R.Sound (R.rule_ours D ps (ssq_fits.earlier early) fl) 22118 start :=
   Run.theorem2_ours D ps (ssq_fits.earlier early) fl
 
-/-- **Theorem 2 for `betterWith` at `ssqParams`**, the counting part. -/
-theorem Run.theorem2_ssq_shown {H : Comp} {Q : Asked} {name : List Block → Dg} {seed stakes : Dg}
-    {prods : List Producer} {total upto : Nat} {cert : Nat → List Block → List Block → ForkCert}
-    {R : Run Block.slot (winsOf prods total) designDelay upto (betterShown ssqParams H name seed stakes cert)}
-    (D : Drawn ssqParams name R) (S : Records H Q seed stakes R) {start : Nat} (early : start ≤ 49152)
-    (ps : Pivots (winsOf prods total) designDelay 22118 start upto)
-    (fl : ForkFloor ssqParams (winsOf prods total) designDelay 22118 upto) :
-    R.Sound (R.rule_shown D S ps (ssq_fits_shown.earlier early) fl) 22118 start :=
-  Run.theorem2_shown D S ps (ssq_fits_shown.earlier early) fl
+/-- **Theorem 2 for `betterWith` at `ssqParams`**, the counting part, from the genesis block. -/
+theorem Run.theorem2_ssq_shown {H : Comp} {Q : Asked} {name : List Block → Dg} {seed stakes : Dg} {W : Wins}
+    {upto : Nat} {cert : Nat → List Block → List Block → ForkCert}
+    {R : Run Block.slot W designDelay upto (betterShown ssqParams H name seed stakes cert)}
+    (D : Drawn ssqParams name [] R) (S : Records ssqParams H Q name seed stakes [] cert R) {start : Nat}
+    (early : start ≤ 0 + 49152) (ps : Pivots W designDelay 22118 start upto)
+    (fl : ForkFloor ssqParams W designDelay 22118 start upto) :
+    R.Sound (R.rule_shown D S (betterShown_genesis cert) ps (ssq_fits_shown (Nat.zero_le _) early) fl) 22118 start :=
+  Run.theorem2_shown D S (betterShown_genesis cert) ps (ssq_fits_shown (Nat.zero_le _) early) fl
 
 /-! ## Slots and time
 
