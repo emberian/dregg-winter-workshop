@@ -263,6 +263,9 @@ semvm-shrink	panzk-zkvm	lib	-	sem_vm::tests::book_region_encodings_expand_to_the
 leansbpf	path:dreggference/crates/weth-transfer-rs	test:lean_sbpf_weth_litesvm	-	-	light	-	--nocapture
 leansbpf	path:dreggference/crates/voice-cell-rs	test:lean_sbpf_voice_litesvm	-	-	light	-	--nocapture
 circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_reduced_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+costmodel	dsig-whir	test:lean_concrete_security	-	lean_shipped_and_regime_lines_match_the_calculator lean_pair_lines_match_the_calculator shipped_schedules_meet_400bit	light	-	-
+costmodel	dsig-whir	lib	-	plans::tests::rows_build plans::tests::rows_are_unique	light	-	-
+costmodel	dsig-agg	test:lean_concrete_security	-	-	light	-	-
 costmodel	dsig-binfield	test:lean_binpcs_plan	-	-	light	-	-
 costmodel	dsig-binfield	lib	-	accounting::tests::	light	-	-
 evmlift-receipt	dreggference-sdk	test:evm_plain_cycle	-	plain_run	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
