@@ -20,7 +20,8 @@ vectors `Twist.tuples` and the linear batching count `Twist.Shared.affine_zero_c
   `dualBasis_linear_trace_exact`, `dualBasis_linear_bitClaim_iff_traceZero` (Lemma 3.3): a linear relation
   on the bits is one product with the mask `Σ c_k dual k` and one trace.
 * `TraceField F`: a finite integral domain with a dual basis that spans it, a trace fixed by squaring
-  and an element of trace one. `addSelf`: such a domain has characteristic two.
+  and an element of trace one. `addSelf`: such a domain has characteristic two;
+  `binary_field_card`: it has `2^dim` elements.
 * `char2_trace_zero_iff_artin_schreier` (Lemma 4.1, additive Hilbert 90): `tr z = 0` iff `z = t² + t`
   for some `t`. The proof counts: `t ↦ t² + t` is two-to-one into the kernel of the trace, and both
   have half the elements.
@@ -496,6 +497,112 @@ theorem le_pow_pred_of_mul_le {c s M : Nat} (hM : 0 < M) (hc : c ≤ s ^ M) (h :
   · rw [Nat.pow_succ] at h
     exact Nat.le_of_mul_le_mul_right h hs
 
+/-! ## A field with a full trace basis of `m` elements has `2^m` elements -/
+
+theorem mem_tuples_iff_length {α : Type} (S : List α) : ∀ (n : Nat) (l : List α),
+    l ∈ tuples S n ↔ l.length = n ∧ ∀ x ∈ l, x ∈ S
+  | 0, l => by
+    show l ∈ [[]] ↔ _
+    simp only [List.mem_singleton]
+    exact ⟨fun h => by subst h; simp, fun h => List.eq_nil_of_length_eq_zero h.1⟩
+  | n + 1, l => by
+    show l ∈ S.flatMap (fun r => (tuples S n).map (fun rs => r :: rs)) ↔ _
+    simp only [List.mem_flatMap, List.mem_map]
+    constructor
+    · rintro ⟨r, hr, rs, hrs, rfl⟩
+      obtain ⟨h1, h2⟩ := (mem_tuples_iff_length S n rs).mp hrs
+      refine ⟨by simp [h1], fun x hx => ?_⟩
+      rcases List.mem_cons.mp hx with rfl | hx
+      · exact hr
+      · exact h2 x hx
+    · rintro ⟨h1, h2⟩
+      cases l with
+      | nil => simp at h1
+      | cons a l =>
+        exact ⟨a, h2 a List.mem_cons_self, l, (mem_tuples_iff_length S n l).mpr
+          ⟨by simpa using h1, fun x hx => h2 x (List.mem_cons_of_mem _ hx)⟩, rfl⟩
+
+theorem tuples_nodup {α : Type} (S : List α) (hS : S.Nodup) : ∀ n, (tuples S n).Nodup
+  | 0 => by
+    show ([[]] : List (List α)).Nodup
+    simp
+  | n + 1 => by
+    have ih := tuples_nodup S hS n
+    show (S.flatMap (fun r => (tuples S n).map (fun rs => r :: rs))).Nodup
+    refine List.pairwise_flatMap.mpr ⟨fun r _ => ?_, ?_⟩
+    · exact List.Pairwise.map _ (fun a b hab h => hab (List.cons.inj h).2) ih
+    · refine List.Pairwise.imp (fun {a b} hab => ?_) hS
+      intro x hx y hy hxy
+      obtain ⟨_, _, rfl⟩ := List.mem_map.mp hx
+      obtain ⟨_, _, rfl⟩ := List.mem_map.mp hy
+      exact hab (List.cons.inj hxy).1
+
+/-- A list of bits is the list of its entries. -/
+theorem range_map_getD (bs : List Bool) :
+    (List.range bs.length).map (fun i => bs.getD i false) = bs := by
+  apply List.ext_getElem
+  · rw [List.length_map, List.length_range]
+  · intro i h1 h2
+    rw [List.getElem_map, List.getElem_range, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem h2] <;> rfl
+
+section Card
+
+variable {F : Type} [LawfulIntegralDomain F] (K : TraceField F)
+
+/-- The coordinates of an element, as a list of `K.dim` bits. -/
+def bitsOf (x : F) : List Bool := (List.range K.dim).map (traceBits K.basis x)
+
+/-- The packing of a list of bits (Remark 2.1). -/
+def ofBits (v : List Bool) : F := packBits K.basis (fun j => v.getD j false)
+
+theorem bitsOf_mem (x : F) : bitsOf K x ∈ tuples [false, true] K.dim :=
+  (mem_tuples_iff_length _ _ _).mpr
+    ⟨by unfold bitsOf; rw [List.length_map, List.length_range], fun b _ => by cases b <;> decide⟩
+
+theorem ofBits_bitsOf (x : F) : ofBits K (bitsOf K x) = x := by
+  have h : ofBits K (bitsOf K x) = packBits K.basis (traceBits K.basis x) :=
+    sumTo_congr K.dim (fun j hj => by
+      have e : (bitsOf K x).getD j false = traceBits K.basis x j := by
+        unfold bitsOf
+        rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hj] <;> rfl
+      show (if (bitsOf K x).getD j false then K.basis.primal j else zero)
+        = (if traceBits K.basis x j then K.basis.primal j else zero)
+      rw [e])
+  rw [h, K.spans]
+
+theorem bitsOf_ofBits (v : List Bool) (hv : v.length = K.dim) : bitsOf K (ofBits K v) = v := by
+  have h : (List.range K.dim).map (traceBits K.basis (ofBits K v))
+      = (List.range K.dim).map (fun i => v.getD i false) :=
+    List.map_congr_left (fun i hi =>
+      dualBasis_bit_pluck_exact K.basis (fun j => v.getD j false) i (List.mem_range.mp hi))
+  unfold bitsOf
+  rw [h, ← hv]
+  exact range_map_getD v
+
+/-- **A `TraceField` of dimension `m` has `2^m` elements**: packing and coordinates are inverse
+bijections between the bit vectors of length `m` and the elements (Remark 2.1 of ePrint 2026/2770). -/
+theorem binary_field_card : K.elems.length = 2 ^ K.dim := by
+  have enc := nodup_map_on (tuples_nodup [false, true] (by decide) K.dim) (ofBits K)
+    (fun v hv w hw e =>
+      (bitsOf_ofBits K v ((mem_tuples_iff_length _ _ v).mp hv).1).symm.trans
+        ((congrArg (bitsOf K) e).trans
+          (bitsOf_ofBits K w ((mem_tuples_iff_length _ _ w).mp hw).1)))
+  have dec := nodup_map_on K.nodup (bitsOf K)
+    (fun x _ y _ e =>
+      (ofBits_bitsOf K x).symm.trans ((congrArg (ofBits K) e).trans (ofBits_bitsOf K y)))
+  have lower := subset_length enc (ys := K.elems) (by
+    intro x _
+    exact K.cover x)
+  have upper := subset_length dec (ys := tuples [false, true] K.dim) (by
+    intro v hv
+    obtain ⟨x, _, rfl⟩ := List.mem_map.mp hv
+    exact bitsOf_mem K x)
+  rw [List.length_map, tuples_length_pow] at lower upper
+  exact Nat.le_antisymm upper lower
+
+end Card
+
 section Weights
 
 variable {F : Type} [LawfulCommRing F]
@@ -884,7 +991,7 @@ theorem frigo_shelat_figure2_complete (M : Nat) (R : Nat → Nat → F) (X : Nat
 
 end Blinded
 
-#assert_std_axioms dualBasis_bit_pluck_exact dualBasis_linear_trace_exact
+#assert_std_axioms binary_field_card dualBasis_bit_pluck_exact dualBasis_linear_trace_exact
   dualBasis_linear_bitClaim_iff_traceZero dualBasis_nonzero_coordinate tr_sq_of_basis
   char2_trace_zero_iff_artin_schreier linear_batch_count squared_batch_count packedClaims_trace
   frigo_shelat_figure1_soundness frigo_shelat_figure1_complete blindedAccept_batch

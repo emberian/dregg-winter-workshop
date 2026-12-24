@@ -176,14 +176,6 @@ theorem bitCell_bool (b : Bool) : boolBitResidual (bitCell b) = CommRingOps.zero
     | false => exact Or.inl rfl
     | true => exact Or.inr rfl)
 
-theorem range_map_getD (bs : List Bool) :
-    (List.range bs.length).map (fun i => bs.getD i false) = bs := by
-  apply List.ext_getElem
-  · rw [List.length_map, List.length_range]
-  · intro i h1 h2
-    rw [List.getElem_map, List.getElem_range, List.getD_eq_getElem?_getD,
-      List.getElem?_eq_getElem h2] <;> rfl
-
 /-- The binary side reads back the bits it packed (Lemma 3.2 at each index). -/
 theorem binRead_packOf (bs : List Bool) (hn : bs.length ≤ 192) :
     binRead (packOf bs) bs.length = bs := by

@@ -12,14 +12,15 @@ z^(2^s)` and then use only Lemma 3.1: it is additive, squaring fixes it, and som
 one. `Dsig.Crypto.Hilbert90TracePacking.TraceField` asks for those three facts and a dual basis.
 This file shows that they determine the map: it is the Frobenius sum.
 
-* `trace_is_frobenius_sum`: in a `TraceField` of dimension `m` where `x^(2^m) = x` for every `x`
-  and the Frobenius sum of the element `c1` is one, `Σ_{s < m} x^(2^s)` is `1` when `tr x` holds and
-  `0` otherwise. The sum is additive, fixed by squaring and has values in `{0, 1}`; by the dual
-  basis such a map is `x ↦ tr (c x)` for one `c`, squaring fixes it only when `c² = c`, and it is
-  not zero.
+* `frob_fixed`: `x^(2^m) = x` in a `TraceField` of dimension `m`: it has `2^m` elements
+  (`binary_field_card`), and a finite domain satisfies Fermat's identity (`Dsig.BinField.fermat`).
+* `trace_is_frobenius_sum`: in a `TraceField` of dimension `m` where the Frobenius sum of the
+  element `c1` is one, `Σ_{s < m} x^(2^s)` is `1` when `tr x` holds and `0` otherwise. The sum is
+  additive, fixed by squaring and has values in `{0, 1}`; by the dual basis such a map is
+  `x ↦ tr (c x)` for one `c`, squaring fixes it only when `c² = c`, and it is not zero.
 * `Trace192.trace_is_frobenius_sum`: for `GF(2^192)`, `Σ_{s < 192} x^(2^s)` is `1` or `0` as
-  `Trace192.tr x` (two bits of the first word) says. `x^(2^192) = x` is `Dsig.BinField.fermat`, and
-  the sum at `X^61` is 192 squarings in the kernel (`frobSumGo`, one pass).
+  `Trace192.tr x` (two bits of the first word) says. The sum at `X^61` is 192 squarings in the
+  kernel (`frobSumGo`, one pass).
 -/
 
 namespace Dsig.Crypto.Hilbert90TracePacking
@@ -207,13 +208,17 @@ theorem sq_surj (w : F) : ∃ x : F, mul x x = w := by
   obtain ⟨x, _, e⟩ := List.mem_map.mp (full_subset d sub (List.length_map _) (K.cover w))
   exact ⟨x, e⟩
 
-/-- **The trace is the sum of the Frobenius powers.** In a `TraceField` of dimension `m` with
-`x^(2^m) = x` for every `x`, where the Frobenius sum of `c1` is one, `Σ_{s < m} x^(2^s)` is one
-exactly when `tr x` holds, and zero otherwise. Hypotheses: `hfix` Fermat's identity for a field of
-`2^m` elements; `hone` one evaluation. -/
-theorem trace_is_frobenius_sum (hfix : ∀ x : F, frob x K.dim = x)
-    (hone : frobSum K.c1 K.dim = one) (x : F) :
+/-- `x^(2^m) = x`: Fermat's identity in a field of `2^m` elements. -/
+theorem frob_fixed (x : F) : frob x K.dim = x := by
+  rw [frob_eq_sqIter, sqIter_eq, ← binary_field_card K]
+  exact fermat K.elems K.nodup K.cover x
+
+/-- **The trace is the sum of the Frobenius powers.** In a `TraceField` of dimension `m` where the
+Frobenius sum of `c1` is one, `Σ_{s < m} x^(2^s)` is one exactly when `tr x` holds, and zero
+otherwise. Hypothesis: `hone`, one evaluation. -/
+theorem trace_is_frobenius_sum (hone : frobSum K.c1 K.dim = one) (x : F) :
     frobSum x K.dim = if K.basis.tr x then one else zero := by
+  have hfix : ∀ x : F, frob x K.dim = x := frob_fixed K
   obtain ⟨c, rep⟩ : ∃ c : F, ∀ y, frobBit K y = K.basis.tr (mul y c) := ⟨_, frobBit_rep K hfix⟩
   have key : ∀ y, K.basis.tr (mul (mul y y) (add c (mul c c))) = false := by
     intro y
@@ -262,11 +267,6 @@ namespace Trace192
 
 open FrobeniusSum
 
-/-- `x^(2^192) = x` in `GF(2^192)`. -/
-theorem frob_fixed (x : K192) : frob x 192 = x := by
-  rw [frob_eq_sqIter, sqIter_eq, ← K192.length_elems]
-  exact fermat K192.elems K192.nodup_elems K192.mem_elems x
-
 /-- The Frobenius sum of `X^61` is one. -/
 theorem frobSum_c1 : frobSum (primal 61) 192 = one := by
   have h : frobSumGo 192 (primal 61) zero = (one : K192) := by kernel_decide
@@ -276,11 +276,11 @@ theorem frobSum_c1 : frobSum (primal 61) 192 = one := by
 /-- **`Trace192.tr` is the absolute trace of `GF(2^192)`**: `Σ_{s < 192} x^(2^s)` is one when
 `tr x` holds and zero otherwise, for every `x`. -/
 theorem trace_is_frobenius_sum (x : K192) : frobSum x 192 = if tr x then one else zero :=
-  FrobeniusSum.trace_is_frobenius_sum field frob_fixed frobSum_c1 x
+  FrobeniusSum.trace_is_frobenius_sum field frobSum_c1 x
 
 end Trace192
 
-#assert_std_axioms FrobeniusSum.trace_is_frobenius_sum Trace192.frob_fixed Trace192.frobSum_c1
+#assert_std_axioms FrobeniusSum.frob_fixed FrobeniusSum.trace_is_frobenius_sum Trace192.frobSum_c1
   Trace192.trace_is_frobenius_sum
 
 end Dsig.Crypto.Hilbert90TracePacking
