@@ -735,8 +735,9 @@ def emit(commit, long=False):
     def after_cargo(j):
         return j["kind"] == "cmd" or any(after_cargo(k) for k in jobs if k["name"] in j["after"].split(","))
 
-    def store(pending):
-        """What a batch reads never changes under it."""
+    def store():
+        """What a batch reads never changes under it, and is of one commit: what Lean writes was once stored minutes before the rest, and a test that
+        reads of both was red between them."""
         nonlocal new
         doing("lean", f"storing the artifacts of {commit[:9]}")
         ARTS.mkdir(exist_ok=True)
@@ -750,13 +751,13 @@ def emit(commit, long=False):
             new += wrote
             with LOCK:
                 # `rev` moves when a stored file did: a batch copies the artifacts, and runs the same commit again, only then.
-                S["emitted"] = {"commit": commit, "at": time.time(), "secs": secs, "pending": pending,
+                S["emitted"] = {"commit": commit, "at": time.time(), "secs": secs,
                                 "rev": time.time() if wrote or not (S["emitted"] or {}).get("rev") else S["emitted"]["rev"]}
                 (LOOP / "emitted.json").write_text(json.dumps(S["emitted"]))
                 S["emit"] = {n: {"log": p, "commit": commit, "since": S["emit"].get(n, {}).get("since", commit)} for n, p in failed.items()}
         save()
 
-    # What Lean writes by itself first, minutes before the jobs that go through cargo.
+    # What Lean writes by itself first: the jobs that go through cargo include it.
     slow = {j["name"] for j in jobs if after_cargo(j)}
     passes = [{j["name"] for j in jobs if (j["name"] in slow) == s and (long or j["name"] not in LATER_JOBS)} for s in (False, True)]
     ran, kept = [0, 0], 0
@@ -779,8 +780,7 @@ def emit(commit, long=False):
             for j in jobs:
                 if j["name"] in names and j["name"] not in failed:
                     S["arts"][j["name"]] = {"key": own[j["name"]], "sig": outputs_sig(src, j), "fed": fed(src, [x for x in jobs if x["name"] in before[j["name"]]])}
-        if names or k == 1:
-            store(sorted(set().union(*due(passes[1]))) if k == 0 else [])
+    store()
     log(f"emit {commit[:9]}: {ran[0]} + {ran[1]} jobs ran, {kept} kept, {new} files new, {len(failed)} failed, {secs}s")
     save()
     return bool(later) and not long
@@ -1600,15 +1600,11 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
 
 def lagging(g, res, behind):
     """A red that says only that an artifact is missing or is not the one the code pins, on artifacts older than the code, is no verdict yet.
-    Nor is any red of a gate that reads what the emission had not written yet (`late`: it comes in two parts), but that only once: the
-    second time in a row it is reported."""
+    It is named in the verdict, with since when, and is red as soon as it says so of the artifacts of its own commit."""
     if not behind or res["status"] != "red":
         return
-    said = res.get("why") and all(re.search(r"SHA-256 mismatch|digest pin mismatch|is not the book the Lean sources define|artifacts/.*No such file", w[2]) for w in res["why"])
-    held = S["gates"].get(g["id"], {}).get("held", False)
-    if said or g.get("late") and not held:
+    if res.get("why") and all(re.search(r"SHA-256 mismatch|digest pin mismatch|is not the book the Lean sources define|artifacts/.*No such file", w[2]) for w in res["why"]):
         res["status"] = "no-artifact-yet"
-    res["held"] = held or not said                    # until it is green: record() keeps only what `res` says
 
 
 def likely(gs):
@@ -1772,7 +1768,7 @@ def vouch(x, g, commit, seq):
 
 def confirm(good):
     e, ct = S["emitted"], {}
-    if not e or e.get("pending"):
+    if not e:
         return
 
     def when(c):
@@ -1893,11 +1889,11 @@ def lacks(commit):
 
 
 def whole(pick):
-    """The newest commit with all of its declared artifacts in the store: `pick`, or the one they are of, or none while an emission is half done."""
+    """The newest commit with all of its declared artifacts in the store: `pick`, or the one they are of, or none."""
     if not lacks(pick):
         return pick
     e = S["emitted"]
-    return e["commit"] if e and not e.get("pending") and not lacks(e["commit"]) else None
+    return e["commit"] if e and not lacks(e["commit"]) else None
 
 
 def batch_loop():
@@ -1971,8 +1967,8 @@ def batch_loop():
                 e = S["emitted"]
                 ensure(e["commit"])
                 diff = changed(e["commit"], pick)
-                if e.get("pending") or diff is None or any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in diff) or lacks(pick):
-                    if not e.get("pending") and not S["emit"] and e["commit"] != last and not lacks(e["commit"]):
+                if diff is None or any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in diff) or lacks(pick):
+                    if not S["emit"] and e["commit"] != last and not lacks(e["commit"]):
                         pick = e["commit"]
                     elif time.time() - began < 3 * 3600:
                         doing("batch", f"waiting for the emission: the artifacts of {pick[:9]} are not there yet ({len(lacks(pick))} files missing, {len(S['emit'])} jobs failed in the last one)")
@@ -2022,9 +2018,7 @@ def batch_of(c, wide, asked, alone):
             (src / to).unlink(missing_ok=True)
             shutil.copyfile(f, src / to)
     behind = None                            # the artifacts' commit, when Lean changed since
-    if arts and S["emitted"].get("pending"):
-        behind = arts
-    elif arts and arts != c:
+    if arts and arts != c:
         ensure(arts)
         if any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in changed(arts, c)):
             behind = arts
@@ -2105,8 +2099,6 @@ def batch_of(c, wide, asked, alone):
     # What has to run: gates whose executable changed, or whose data did (files in the crate's
     # directories that are not Rust or Lean, artifacts, SBF programs), or that never ran.
     run, seq, shas = [], S["artseq"], {}
-    waits = set((S["emitted"] or {}).get("pending") or [])
-    late = [o for j in art_jobs(src) if j["name"] in waits for o in j["outputs"].split()] if waits else []
     outputs = [o for j in art_jobs(src) for o in j["outputs"].split()] if behind else []
     for g in good:
         ks = [(g["pid"], g["features"]) + tuple(x) for x in g["targets"]]
@@ -2117,7 +2109,6 @@ def batch_of(c, wide, asked, alone):
             record(g, {"status": "no-artifact-yet" if lag else "build-red", "secs": 0, "peak": 0, **e}, c, bid, None, 0)
             continue
         g["exes"] = [exe[k] for k in ks]
-        g["late"] = any(under(o, g["closure"]) for o in late)
         g["older"] = older(g, c, behind, outputs, swaps)
         lack = [n for p, n in lean_exes(g["env"]) if FORGE and not (src / lean_exe_path(p, n)).is_file()]
         if lack:
@@ -2329,7 +2320,7 @@ def queue(g, c, bid, seq, behind=None, view=None):
         for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
             os.link(x, HEAVY_BINS / own / "sbf" / x.name)
         (HEAVY_BINS / own / "tree").write_text(f"{bid}-{c[:9]}")
-    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False), "older": g.get("older", "")}
+    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "older": g.get("older", "")}
 
 
 def may_name(rq, f):
@@ -2714,8 +2705,10 @@ def render(states):
         o.append("Gates without a verdict on the code they wait to run (lane, crate, target, filters: what became of their starts):")
         o += [f"  {' '.join(' '.join(f for f in x['line'].split(chr(9))[:5] if f != '-').split())[:150]}: {tried(runs[k]) if k in runs else 'not begun'}" for k, x in sorted(open_, key=lambda kx: (kx[1]["status"] == "never-run", kx[1]["line"]))]
     red = [x for x in g.values() if x["status"] not in ("green", "never-run", "no-end-yet", "no-artifact-yet")]
-    if any(x["status"] == "no-artifact-yet" for x in g.values()):
-        o.append(f"{sum(x['status'] == 'no-artifact-yet' for x in g.values())} gates wait for the artifacts of their commit (a file or a pinned digest newer than the last emission), and run again with them.")
+    wait = [x for x in g.values() if x["status"] == "no-artifact-yet"]
+    if wait:
+        o.append(f"{len(wait)} gates wait for the artifacts of their commit (a file or a pinned digest newer than the last emission), and run again with them:")
+        o += [f"  {' '.join(f for f in x['line'].split(chr(9))[:5] if f != '-')[:130]}: since {x['sincebatch']} ({str(x['since'])[:9]}); {x['note'][:160]}" for x in sorted(wait, key=lambda x: str(x["sincebatch"]))]
     by, late = {}, sum(1 for x in red if x.get("behind"))
     for x in red:                                # the gates by what is behind them
         for w in x.get("why") or [["", "", x["note"] or x["status"]]]:
