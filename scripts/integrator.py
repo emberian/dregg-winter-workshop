@@ -608,7 +608,8 @@ def emit(commit, long=False):
 
 BUSY = set()                 # what the slow loops give way to: hbox's build, which replaces what they have queued
 BUILD_ROOM_GB = 26           # GB available before a build of tests starts on hbox
-EMIT_GB = 24                 # GB: what a second slow gate leaves free on hbox, for an emission
+EMIT_GB = 12                 # GB: what a second slow gate leaves free on hbox beside that, for an emission
+EMITTING = threading.Event()
 
 
 def lean_loop():
@@ -624,7 +625,11 @@ def lean_loop():
             c = fetch()
             doing("lean", f"checking out {c[:9]}")
             checkout(src, c)
-            later = emit(c)
+            EMITTING.set()
+            try:
+                later = emit(c)
+            finally:
+                EMITTING.clear()
             if fetch() == c and not cargo_checks(c, "lean") and later:
                 emit(c, long=True)
         except Exception:
@@ -1608,18 +1613,21 @@ def slow_loop(who, heavy):
                 doing(who, "idle")
                 time.sleep(20)
                 continue
-            gid = min(q)[-1]
-            # On hbox, whose guard ends compilers when a tenth of the memory is left: the first gate leaves 12 GB for that, a second
-            # beside it the room of an emission too, which follows another for as long as main moves.
-            beside = len(RUNNING)
-            need = max(S["gates"][gid].get("peak", 0), S["need"].get(gid, 0)) // 1024 or HEAVY_GUESS // 1024
-            own_gb = need
-            # What the gates begun in the last minutes will take is not taken yet.
-            need += (EMIT_GB if beside else 12) + sum(gb for at, gb in BEGUN if time.time() - at < 300)
-            if "the build" in BUSY or not FORGE and available_gb() < need:
-                doing(who, f"waiting for {'the build' if 'the build' in BUSY else 'memory'} ({available_gb()} GB available, {need} wanted; {len(q)} in the queue)")
+            # On hbox, whose guard ends compilers when a tenth of the memory is left, the first gate in the line that fits: it leaves 12 GB
+            # for that, and beside another gate the room of an emission too while one runs. What the gates begun in the last minutes will
+            # take is not taken yet.
+            beside, avail = len(RUNNING), 999 if FORGE else available_gb()
+            spare = 12 + (EMIT_GB if beside and EMITTING.is_set() else 0) + sum(gb for at, gb in BEGUN if time.time() - at < 300)
+
+            def own(k):
+                return (max(S["gates"].get(k, {}).get("peak", 0), S["need"].get(k, 0)) or HEAVY_GUESS) // 1024 + 1
+            fits = [x for x in sorted(q) if own(x[-1]) + spare <= avail]
+            if "the build" in BUSY or not fits:
+                doing(who, f"waiting for {'the build' if 'the build' in BUSY else 'memory'} ({avail} GB available, {own(min(q)[-1]) + spare} wanted by the first of {len(q)} in the queue)")
                 time.sleep(10)
                 continue
+            gid = fits[0][-1]
+            own_gb = own(gid)
             with LOCK:
                 j = S["gates"].get(gid, {}).get("queued")
                 if not j or j["own"] in RUNNING or not FORGE and len(RUNNING) != beside:         # another worker took one meanwhile
