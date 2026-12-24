@@ -30,6 +30,9 @@ async function person(who, at, phone = false) {
   context.on("request", r => sent.push({ what: r.method() + " " + new URL(r.url()).pathname, body: r.postDataBuffer() ?? Buffer.alloc(0) }));
   page.on("console", m => { if (m.type() === "error" || m.type() === "warning") errors.push(who + ": " + m.text()); });
   page.on("pageerror", e => errors.push(who + ": " + e));
+  // A site with several networks opens on its first. The names and the studio may be on another.
+  const list = await fetch(SITE + "/networks").then(r => r.json(), () => undefined), has = list?.ok?.find(n => n.network.studio);
+  if (has) { await page.goto(SITE + "/"); await page.evaluate(u => localStorage.setItem("solana2/node", u), SITE + has.at); await page.goto("about:blank"); }
   const press = (name, in_ = page) => in_.getByRole("button", { name, exact: true }).first().click();
   const go = path => page.goto(SITE + "/#/" + path);
   const shot = async name => { if (shots) await page.screenshot({ path: `${shots}/${who}-${name}.png`, fullPage: true }); };
@@ -103,8 +106,9 @@ try {
 
   // --- One trait of it ---
   await ben.page.getByLabel("Its palette is Reef").check(); await ben.page.getByLabel("For whom").fill("the gallery on Main Street");
-  const [file] = await Promise.all([ben.page.waitForEvent("download", { timeout: PATIENCE }), ben.press("Prove it")]), claim = await file.path();
+  let file; ben.page.once("download", d => { file = d; }); await ben.press("Prove it");
   await ben.shows(ben.page.getByText(/^Proved in .* Send the file/), "the file"); await ben.shot("4-proved-a-trait");
+  const claim = await (await until("the download", () => file)).path();
   const text = await readFile(claim, "utf8"); assert(!text.includes(seed));
   // Eve has the link that ben copied, on a phone that has looked at the site's first network.
   await eve.page.evaluate(() => localStorage.clear()); await eve.page.goto("about:blank"); await eve.page.goto(link);
