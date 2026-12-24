@@ -101,6 +101,23 @@ const full = (e: unknown) => /no room left|has all the names/.test(said(e));
 /** How long a batch is waited for that the node has taken an action into. Whoever pays for the batches may give no more than one every four minutes (`purse.rs`). */
 const PATIENCE = 300_000;
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
+/** How often an action is made again whose batch others closed first. */
+const TRIES = 12;
+/** Do what is signed for one batch. When others closed that batch meanwhile it is made again for the next, and that is no fault of the action's: a proof takes a phone longer than a busy network
+ *  a batch. When nobody closed it the refusal is of the action itself, and is said. */
+export async function inItsBatch<T>(next: () => Promise<string>, after: (slot: string) => Promise<unknown>, act: () => Promise<T>, pause: (ms: number) => Promise<unknown> = wait): Promise<T> {
+  for (let tries = 1; ; tries++) {
+    const slot = await next();
+    try { return await act(); } catch (e) {
+      if (e instanceof Unanswered) throw e;
+      const now = await failing(next()), moved = typeof now === "string" && now !== slot, late = /signature|Refused|nullifier|that batch of the hall has closed/.test((e as Error).message);
+      if (full(e) && tries < 4) await after(slot);
+      // The node shows an account as it was up to a second ago, and what was signed for that is no signature now.
+      else if (late && !moved && tries < 4) { if (tries === 1) await pause(1_200); else await after(slot).catch(() => undefined); }
+      else if (!moved || tries === (late ? TRIES : 4)) throw late && moved ? new Error("Other people's batches came first each time, so nothing was done. Try again in a moment.") : e;
+    }
+  }
+}
 /** Batches after an action was handed in that may have it. */
 const LOOKS = 64n;
 /** What the list keeps: the last thirty, and before them whatever the wallet has to find again: an exit that nobody claimed or that no batch is known to have, a link that
@@ -835,19 +852,9 @@ export class Ledger {
     if (!m) throw new Error("This network has no such markets.");
     return m;
   }
-  /** Do something on a venue with the public account. A signature is for one batch: when others closed it meanwhile, it is made once more for the next. */
-  async #venue<T>(node: Node, make: () => Promise<Record<string, unknown>>): Promise<T> {
-    for (let tries = 1; ; tries++) {
-      const { slot } = await node.next(), act = await make();
-      try { return await node.market<T>(act); } catch (e) {
-        if (e instanceof Unanswered || tries === 4) throw e;
-        if (full(e)) { await this.#after(node, slot); continue; }
-        // The node shows an account as it was up to a second ago, and what was signed for that is no signature now.
-        if (tries < 4 && /signature|Refused|nullifier/.test((e as Error).message)) { if (tries === 1) await wait(1_200); else await this.#after(node, slot).catch(() => undefined); continue; }
-        const now = await failing(node.next());
-        if (!("slot" in now) || now.slot === slot) throw e;
-      }
-    }
+  /** Do something on a venue with the public account. */
+  #venue<T>(node: Node, make: () => Promise<Record<string, unknown>>): Promise<T> {
+    return inItsBatch(async () => (await node.next()).slot, slot => this.#after(node, slot), async () => node.market<T>(await make()));
   }
   /** The number of the last batch once the node shows the one that has what it was just answered for: that is under the one that the next action goes into, however many others
    *  were made since `slot`. */

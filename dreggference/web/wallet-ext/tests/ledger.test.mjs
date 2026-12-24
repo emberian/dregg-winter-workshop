@@ -2,7 +2,7 @@
 // What the wallet can still name after an answer was lost or a page was closed. A node and Solana are played. `node --test wallet-ext/tests/`
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Ledger, kept, stillIn } from "../src/ledger.ts";
+import { Ledger, kept, stillIn, inItsBatch } from "../src/ledger.ts";
 import { Names } from "../src/names.ts";
 import { Node } from "../src/node.ts";
 
@@ -212,4 +212,18 @@ test("a wallet asks a node for the notes since its last look, and has all of the
   of = { account: "a", leaves: [], spent: [], records: [] }; grow(1); of.leaves[0] = at(77); of.records[0].commitment = at(77);
   await look();
   assert.equal(asked.at(-1), "");
+});
+
+test("what is signed for a batch is made again while others close batches first, and is refused once when nobody did", async () => {
+  // A network whose batches others close, one while each of the first `late` tries is made.
+  const network = late => { const n = { slot: 5, made: 0 }; return { n, next: async () => String(n.slot), after: async () => { n.slot++; },
+    act: async () => { const of = n.slot; if (n.made++ < late) n.slot++; if (of !== n.slot) throw new Error("The node: claim 0: the key's signature"); return of; } }; };
+  const none = async () => {};
+  for (const late of [0, 1, 4, 11]) { const { n, next, after, act } = network(late); assert.equal(await inItsBatch(next, after, act, none), 5 + late); assert.equal(n.made, late + 1); }
+  const busy = network(99); await assert.rejects(inItsBatch(busy.next, busy.after, busy.act, none), /nothing was done/); assert.equal(busy.n.made, 12);
+  // Nobody else is there: what is wrong with the action is said, at once where a batch cannot change it.
+  let made = 0; const wrong = async () => { made++; throw new Error("The node: more than the account has"); };
+  await assert.rejects(inItsBatch(async () => "5", none, wrong, none), /more than the account has/); assert.equal(made, 1);
+  made = 0; const forged = async () => { made++; throw new Error("The node: claim 0: the key's signature"); };
+  await assert.rejects(inItsBatch(async () => "5", none, forged, none), /the key's signature/); assert.equal(made, 4);
 });
