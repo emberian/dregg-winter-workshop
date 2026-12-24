@@ -1228,7 +1228,8 @@ mod tests {
     /// Eight epochs of a ladder of three levels. Notes are spent by proof, alone and two at a time, at the horizon of the epoch
     /// and of the one before; a note spent is refused in the same epoch, in the next, and after its block has closed; a later
     /// birth epoch, another note's opening and a value outside its gap find no proof. What is sent names no key, commitment or
-    /// slot, and is as long for a note of any age.
+    /// slot. (Its statement and circuit are the same for a note of any age; a proof's length is not a constant, since the
+    /// openings of the queries that fall together are sent once.)
     #[test]
     fn routed_notes_are_spent_by_proof_once() {
         let mut world = World::new();
@@ -1315,8 +1316,6 @@ mod tests {
         let both = world.spending(&wallet, &[b.at, d.at], made(2, 6, [75, 0]), 0);
         let two = both.prove(Circuit::test(), PROFILE, [2; 32]).unwrap();
         assert_eq!(two.asset, ZERO);
-        // A spend of an old note and a young one is as long as a spend of one note and nothing.
-        assert_eq!(two.to_bytes().len(), sent.len());
         world.take(&two).unwrap();
         assert!(matches!(world.take(&two), Err(Refused::Spent(6))));
         // What the validator holds: the values of two epochs, a root for each closed block, three open blocks.
