@@ -10,22 +10,36 @@ word: the AND of a linear form with a constant is often a linear form again, wit
 two-byte tags carry (`ShiftOp.InWprg`). `WordLin.andFuse?` finds it when it does, and the region
 compiler (`SemVmRegionsEmit.SemReg.opAnd`) then keeps the form where it would commit a word and a row.
 
-`Dsig.Compiler.SlabMask` searches all operations, `rsm` included. The rules here are the ones regions
-hit, decided by comparing shift amounts so that a compiled region stays cheap to reduce. -/
+A low mask leaves a field of the word (`ShiftOp.field`), and so does a shift right of a shift left.
+`Dsig.Compiler.SlabMask` searches all operations, every `rsm` included. The rules here are the ones
+regions hit, decided by comparing shift amounts so that a compiled region stays cheap to reduce. -/
 
 namespace PanZk.Zkvm.WordCompile
 
 set_option autoImplicit false
 
-/-- `op x &&& c` as one operation, by its shift amount; half of a word is a 32-bit lane kept in place. -/
+/-- `n` when `c` is the mask of the low `n + 1` bits. -/
+def lowLen? (c : BitVec 64) : Option (Fin 64) :=
+  if h : c.toNat.log2 < 64 ∧ BitVec.allOnes 64 >>> (63 - c.toNat.log2) = c then some ⟨c.toNat.log2, h.1⟩ else none
+
+/-- `op x &&& c` as one operation: a field (`ShiftOp.field`) when `c` is a low mask, a shift when `c`
+keeps what the shift leaves, and the high half of a word a 32-bit lane kept in place. -/
 def ShiftOp.andC? (c : BitVec 64) : ShiftOp → Option ShiftOp
   | .id =>
-    if c = 0xffffffff#64 then some (.laneRot32 false false 0 false)
-    else if c = 0xffffffff00000000#64 then some (.laneRot32 true true 0 false)
-    else none
-  | .sar s => if s = 63 ∧ c = 1#64 then some (.srl 63) else none
-  | .srl s => if s.toNat < 64 ∧ (BitVec.allOnes 64 >>> s.toNat) &&& c = BitVec.allOnes 64 >>> s.toNat
-      then some (.srl s) else none
+    if c = 0xffffffff00000000#64 then some (.laneRot32 true true 0 false)
+    else (lowLen? c).map (.field 0)
+  | .sar s =>
+    if s = 63 ∧ c = 1#64 then some (.srl 63)
+    else (lowLen? c).map (.field ⟨min s.toNat 63, by omega⟩)
+  | .srl s =>
+    if s.toNat < 64 ∧ (BitVec.allOnes 64 >>> s.toNat) &&& c = BitVec.allOnes 64 >>> s.toNat then some (.srl s)
+    else match lowLen? c with
+      | some n => if h : s.toNat + n.val < 64 then some (.field ⟨s.toNat, by omega⟩ n) else none
+      | none => none
+  | .rsm r a m =>
+    match ShiftOp.field? (.rsm r a m), lowLen? c with
+    | some (s, l), some n => some (.field s ⟨min l.val n.val, by omega⟩)
+    | _, _ => none
   | _ => none
 
 private theorem ones_shr (s i : Nat) :
@@ -37,17 +51,36 @@ private theorem rotateRight_none {n : Nat} (x : BitVec n) : x.rotateRight 0 = x 
   rw [BitVec.getLsbD_rotateRight_of_lt (by omega)]
   simp [hi]
 
-private theorem low_half (x : BitVec 64) :
-    (ShiftOp.laneRot32 false false 0 false).eval x = x &&& 0xffffffff#64 := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  have hc : (0xffffffff#64 : BitVec 64).getLsbD i = decide (i < 32) := by
-    revert hi; revert i; decide
-  rw [BitVec.getLsbD_and, hc]
-  simp only [ShiftOp.eval, putLane32, getLane32, Bool.false_eq_true, ↓reduceIte]
-  have hr : ((0 : UInt8).toNat % 32) = 0 := rfl
-  rw [hr, rotateRight_none, BitVec.getLsbD_append]
-  by_cases h : i < 32 <;> simp [h]
+private theorem lowLen?_bit {c : BitVec 64} {n : Fin 64} (h : lowLen? c = some n) (i : Nat) :
+    c.getLsbD i = decide (i ≤ n.val) := by
+  unfold lowLen? at h
+  split at h
+  · rename_i hc
+    cases h
+    have hb := ones_shr (63 - c.toNat.log2) i
+    rw [hc.2] at hb
+    rw [hb]
+    have := hc.1
+    simp only [decide_eq_decide]
+    omega
+  · cases h
+
+/-- Bit `i` of a field: bit `s + i` of the word (its top bit past the end), for `i ≤ n`. -/
+theorem ShiftOp.field_bit (s n : Fin 64) (x : BitVec 64) {i : Nat} (hi : i < 64) :
+    ((ShiftOp.field s n).eval x).getLsbD i = (decide (i ≤ n.val) && x.getLsbD (min (s.val + i) 63)) := by
+  show (((x.rotateRight 0).sshiftRight s.val) &&&
+    Dsig.Compiler.SlabCircuit.MaskCode.bits ⟨6, 0, n⟩).getLsbD i = _
+  have hm : (Dsig.Compiler.SlabCircuit.MaskCode.bit ⟨6, 0, n⟩ i) = decide (i ≤ n.val) := by
+    show decide ((i + 64 - 0) % 2 ^ 6 ≤ n.val) = _
+    rw [show (i + 64 - 0) % 2 ^ 6 = i by omega]
+  rw [rotateRight_none, BitVec.getLsbD_and, Dsig.Compiler.SlabCircuit.MaskCode.getLsbD_bits, hm,
+    BitVec.getLsbD_sshiftRight, BitVec.msb_eq_getLsbD_last]
+  simp only [show ¬ 64 ≤ i by omega, hi, decide_false, decide_true, Bool.not_false, Bool.true_and]
+  rw [Bool.and_comm]
+  congr 1
+  split
+  · rw [show min (s.val + i) 63 = s.val + i by omega]
+  · rw [show min (s.val + i) 63 = 64 - 1 by omega]
 
 private theorem high_half (x : BitVec 64) :
     (ShiftOp.laneRot32 true true 0 false).eval x = x &&& 0xffffffff00000000#64 := by
@@ -69,10 +102,11 @@ theorem ShiftOp.andC?_eval {op op' : ShiftOp} {c : BitVec 64} (h : op.andC? c = 
   cases op <;> simp only [ShiftOp.andC?] at h <;> try cases h
   case id =>
     split at h
-    · rename_i hc; cases h; subst hc; exact low_half x
-    · split at h
-      · rename_i hc; cases h; subst hc; exact high_half x
-      · cases h
+    · rename_i hc; cases h; subst hc; exact high_half x
+    · obtain ⟨n, hn, rfl⟩ := Option.map_eq_some_iff.mp h
+      apply BitVec.eq_of_getLsbD_eq; intro i hi
+      rw [field_bit 0 n x hi, BitVec.getLsbD_and, lowLen?_bit hn, Bool.and_comm]
+      simp only [ShiftOp.eval, show min ((0 : Fin 64).val + i) 63 = i by show min (0 + i) 63 = i; omega]
   case sar s =>
     split at h
     · rename_i hc
@@ -88,7 +122,16 @@ theorem ShiftOp.andC?_eval {op op' : ShiftOp} {c : BitVec 64} (h : op.andC? c = 
       · subst h0; simp
       · simp only [h0, decide_false, Bool.and_false]
         exact BitVec.getLsbD_of_ge x _ (by omega)
-    · cases h
+    · obtain ⟨n, hn, rfl⟩ := Option.map_eq_some_iff.mp h
+      apply BitVec.eq_of_getLsbD_eq; intro i hi
+      rw [field_bit _ n x hi, BitVec.getLsbD_and, lowLen?_bit hn, Bool.and_comm]
+      congr 1
+      simp only [ShiftOp.eval]
+      rw [BitVec.getLsbD_sshiftRight, BitVec.msb_eq_getLsbD_last]
+      simp only [show ¬ 64 ≤ i by omega, decide_false, Bool.not_false, Bool.true_and]
+      split
+      · rw [show min (min s.toNat 63 + i) 63 = min s.toNat 63 + i by omega]
+      · rw [show min (min s.toNat 63 + i) 63 = 64 - 1 by omega]
   case srl s =>
     split at h
     · rename_i hc
@@ -103,12 +146,51 @@ theorem ShiftOp.andC?_eval {op op' : ShiftOp} {c : BitVec 64} (h : op.andC? c = 
         simp only [BitVec.getLsbD_and, ones_shr, hin, decide_true, Bool.true_and] at this
         rw [this, Bool.and_true]
       · rw [BitVec.getLsbD_of_ge x _ (by omega), Bool.false_and]
+    · split at h
+      · rename_i n hn
+        split at h
+        · rename_i hlt
+          cases h
+          apply BitVec.eq_of_getLsbD_eq; intro i hi
+          rw [field_bit _ n x hi, BitVec.getLsbD_and, lowLen?_bit hn, Bool.and_comm]
+          simp only [ShiftOp.eval, show ¬ s.toNat ≥ 64 by omega, ↓reduceIte, BitVec.getLsbD_ushiftRight]
+          by_cases hin : i ≤ n.val
+          · rw [show min (s.toNat + i) 63 = s.toNat + i by omega]
+          · simp [hin]
+        · cases h
+      · cases h
+  case rsm r a m =>
+    split at h
+    · rename_i s l n hf hn
+      cases h
+      rw [ShiftOp.field?_eq hf]
+      apply BitVec.eq_of_getLsbD_eq; intro i hi
+      rw [field_bit _ _ x hi, BitVec.getLsbD_and, field_bit _ _ x hi, lowLen?_bit hn]
+      by_cases h1 : i ≤ l.val <;> by_cases h2 : i ≤ n.val <;>
+        simp [h1, h2, show (i ≤ min l.val n.val) = (i ≤ l.val ∧ i ≤ n.val) by simp only [eq_iff_iff]; omega]
     · cases h
 
 theorem ShiftOp.andC?_inWprg {op op' : ShiftOp} {c : BitVec 64} (h : op.andC? c = some op') :
     op'.InWprg = true := by
-  cases op <;> simp only [ShiftOp.andC?] at h <;>
-    first | cases h | (split at h <;> first | (cases h; rfl) | (split at h <;> cases h; rfl) | cases h)
+  cases op <;> simp only [ShiftOp.andC?] at h <;> try cases h
+  case id =>
+    split at h
+    · cases h; rfl
+    · obtain ⟨n, _, rfl⟩ := Option.map_eq_some_iff.mp h; rfl
+  case sar s =>
+    split at h
+    · cases h; rfl
+    · obtain ⟨n, _, rfl⟩ := Option.map_eq_some_iff.mp h; rfl
+  case srl s =>
+    split at h
+    · cases h; rfl
+    · split at h
+      · split at h <;> cases h; rfl
+      · cases h
+  case rsm r a m =>
+    split at h
+    · cases h; rfl
+    · cases h
 
 /-! ## Forms -/
 
@@ -257,6 +339,15 @@ def ShiftOp.comp? (o i : ShiftOp) : Option ShiftOp :=
   | .sll a, .sll b => if a.toNat + b.toNat < 64 then some (.sll (UInt8.ofNat (a.toNat + b.toNat))) else some .nil
   | .srl a, .srl b => if a.toNat + b.toNat < 64 then some (.srl (UInt8.ofNat (a.toNat + b.toNat))) else some .nil
   | .srl a, .sar b => if a = 63 ∧ b = 63 then some (.srl 63) else none
+  | .srl a, .sll b =>
+    if h : b.toNat ≤ a.toNat ∧ a.toNat < 64 then some (.field ⟨a.toNat - b.toNat, by omega⟩ ⟨63 - a.toNat, by omega⟩)
+    else none
+  | .srl a, .rsm r b m =>
+    match ShiftOp.field? (.rsm r b m) with
+    | some (s, n) =>
+      if a.toNat ≤ n.val then some (.field ⟨min (s.val + a.toNat) 63, by omega⟩ ⟨n.val - a.toNat, by omega⟩)
+      else some .nil
+    | none => none
   | _, _ => none
 
 private theorem ofNat_small {n : Nat} (h : n < 64) : (UInt8.ofNat n).toNat = n := by
@@ -319,6 +410,49 @@ theorem ShiftOp.comp?_eval {o i r : ShiftOp} (h : o.comp? i = some r) (x : BitVe
       · subst h0; simp [BitVec.msb_eq_getLsbD_last]
       · rw [BitVec.getLsbD_of_ge x _ (by omega)]; simp [show 64 ≤ 63 + j by omega]
     · cases h
+  · rename_i a b
+    split at h
+    · rename_i hc
+      cases h
+      apply BitVec.eq_of_getLsbD_eq; intro j hj
+      rw [field_bit _ _ x hj]
+      simp only [ShiftOp.eval, show ¬ a.toNat ≥ 64 by omega, show ¬ b.toNat ≥ 64 by omega, ↓reduceIte,
+        BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft]
+      by_cases hin : j ≤ 63 - a.toNat
+      · simp only [hin, show a.toNat + j < 64 by omega, show ¬ a.toNat + j < b.toNat by omega, decide_true,
+          decide_false, Bool.not_false, Bool.true_and]
+        congr 1; omega
+      · simp only [hin, show ¬ a.toNat + j < 64 by omega, decide_false, Bool.false_and]
+    · cases h
+  · rename_i a r b m
+    split at h
+    · rename_i s n hf
+      rw [ShiftOp.field?_eq hf]
+      split at h
+      · rename_i hle
+        cases h
+        apply BitVec.eq_of_getLsbD_eq; intro j hj
+        rw [field_bit _ _ x hj]
+        simp only [ShiftOp.eval.eq_3, show ¬ a.toNat ≥ 64 by omega, ↓reduceIte, BitVec.getLsbD_ushiftRight]
+        by_cases hin : a.toNat + j < 64
+        · rw [field_bit _ _ x hin]
+          congr 1
+          · simp only [decide_eq_decide]; omega
+          · congr 1; omega
+        · rw [BitVec.getLsbD_of_ge ((ShiftOp.field s n).eval x) _ (by omega), decide_eq_false (by omega),
+            Bool.false_and]
+      · rename_i hgt
+        cases h
+        rw [ShiftOp.nil_eval]
+        apply BitVec.eq_of_getLsbD_eq; intro j hj
+        simp only [ShiftOp.eval.eq_3, BitVec.getLsbD_zero]
+        split
+        · simp
+        · rw [BitVec.getLsbD_ushiftRight]
+          by_cases hin : a.toNat + j < 64
+          · rw [field_bit _ _ x hin]; simp only [show ¬ a.toNat + j ≤ n.val by omega, decide_false, Bool.false_and]
+          · rw [BitVec.getLsbD_of_ge ((ShiftOp.field s n).eval x) _ (by omega)]
+    · cases h
   · cases h
 
 theorem ShiftOp.comp?_inWprg {o i r : ShiftOp} (h : o.comp? i = some r) (hi : i.InWprg = true) :
@@ -327,6 +461,7 @@ theorem ShiftOp.comp?_inWprg {o i r : ShiftOp} (h : o.comp? i = some r) (hi : i.
   split at h <;> first
     | (cases h; first | rfl | exact hi)
     | (split at h <;> cases h <;> rfl)
+    | (split at h <;> first | (split at h <;> cases h <;> rfl) | cases h)
     | cases h
 
 /-- The operations `comp?` composes, each of which distributes over XOR. -/
@@ -428,6 +563,10 @@ def ShiftOp.top? : ShiftOp → Option ShiftOp
   | .srl s | .sar s => if s = 63 then some .id else if s.toNat < 63 then some (.sll (UInt8.ofNat (63 - s.toNat))) else none
   | .rotr64 s => if s.toNat < 63 then some (.sll (UInt8.ofNat (63 - s.toNat))) else none
   | .sll s => if 0 < s.toNat then some .nil else none
+  | .rsm r a m =>
+    match ShiftOp.field? (.rsm r a m) with
+    | some (s, _) => some (if s.val = 63 then .id else .sll (UInt8.ofNat (63 - s.val)))
+    | none => none
   | _ => none
 
 private theorem sll_top {k : Nat} (h : k ≤ 63) (x : BitVec 64) : (x <<< (63 - k)).getLsbD 63 = x.getLsbD k := by
@@ -480,11 +619,22 @@ theorem ShiftOp.top?_eval {op r : ShiftOp} (h : op.top? = some r) (x : BitVec 64
       · simp
       · simp [hs]
     · cases h
+  case rsm r a m =>
+    split at h
+    · rename_i s n hf
+      cases h
+      rw [ShiftOp.field?_eq hf, field_bit _ _ x (by omega)]
+      have := s.isLt
+      simp only [Nat.zero_le, decide_true, Bool.true_and, Nat.add_zero, show min s.val 63 = s.val by omega]
+      split
+      · rename_i hs; rw [hs]; rfl
+      · exact go _ (by omega)
+    · cases h
 
 theorem ShiftOp.top?_inWprg {op r : ShiftOp} (h : op.top? = some r) : r.InWprg = true := by
   cases op <;> simp only [ShiftOp.top?] at h <;> first
     | cases h; rfl
-    | (split at h <;> first | (cases h; rfl) | (split at h <;> first | (cases h; rfl) | cases h) | cases h)
+    | (split at h <;> first | (cases h; rfl) | (cases h; split <;> rfl) | (split at h <;> first | (cases h; rfl) | cases h) | cases h)
     | cases h
 
 /-- A form whose bit 63 is the bit 0 of the XOR of `l`'s terms (its constant left out). -/

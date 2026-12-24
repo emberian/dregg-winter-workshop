@@ -45,12 +45,12 @@ use crate::sem_vm::{HashSpongeKind, SemEffect, SemVmError, SemVmProgram};
 /// The Lean-emitted string-body check book.
 pub const STR_CHECK_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_str_check.sembook");
 /// SHA-256 of [`STR_CHECK_SEMBOOK`].
-pub const STR_CHECK_SEMBOOK_SHA256: &str = "4813272177af6ef640966cfd6422a3e84073b95c7a53d0603932f53ea4d6e7cf";
+pub const STR_CHECK_SEMBOOK_SHA256: &str = "e3940250bf38d6a6b1c5ea2900546109b5f0f65a371cabdd0b1e08c7d87efbdf";
 
 /// The Lean-emitted request check (Lean `RequestRegions.reqBook`).
 pub const REQUEST_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_request.sembook");
 /// SHA-256 of [`REQUEST_SEMBOOK`].
-pub const REQUEST_SEMBOOK_SHA256: &str = "c9b8420859b28a2fa13dfeff5c7ac1a009198f63fef7288bcdb9ded7221896e9";
+pub const REQUEST_SEMBOOK_SHA256: &str = "c1eea566826a817f51d0e4364f0b81abfabac51f253ec752ce70efc3556b56c7";
 /// The example request (Lean `ReqExample.request`): `Example.lean`'s messages body behind the
 /// headers of the notarized `witnessed-call` fixture's request (a credential header, then three
 /// public headers), with a placeholder credential of the fixture's length.
@@ -65,7 +65,7 @@ pub const REQUEST_EXAMPLE_SALTS: &[u8] = include_bytes!("../artifacts/sem_vm/wit
 /// The Lean-emitted value commitment book (Lean `ValueCommit.commitBook`).
 pub const VALUE_COMMIT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_value_commit.sembook");
 /// SHA-256 of [`VALUE_COMMIT_SEMBOOK`].
-pub const VALUE_COMMIT_SEMBOOK_SHA256: &str = "cc2552942531af7282007712c708148fb80e42b5303e2b7ec0f69f5f7601408c";
+pub const VALUE_COMMIT_SEMBOOK_SHA256: &str = "8b55bbf95d0dd25f74a044043bd6e2b926c56bce08c110517b9ddbf0b1528e33";
 /// The cell where the value commitment book's stream starts (Lean `commitStreamBase`); its salt is
 /// in cells `0` and `1`.
 pub const COMMIT_STREAM_CELL: u64 = 16;

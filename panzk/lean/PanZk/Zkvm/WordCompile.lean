@@ -94,10 +94,29 @@ def ShiftOp.eval (op : ShiftOp) (x : BitVec 64) : BitVec 64 :=
     putLane32 dstHi lane1
   | .rsm r a m => ((x.rotateRight r.val).sshiftRight a.val) &&& m.bits
 
-/-- The operations the two-byte tags carry: all but `rsm`, which only the packed `u32` form
-(`ShiftOp.pack`) and `SLBC` carry. -/
+/-- The low `n + 1` bits of `x` shifted right arithmetically by `s`: for `s + n < 64` the field of
+`n + 1` bits of `x` from bit `s` on. The one family of `rsm` with two-byte tags. -/
+def ShiftOp.field (s n : Fin 64) : ShiftOp := .rsm 0 s ⟨6, 0, n⟩
+
+/-- The start and length (less one) of an `rsm` that is a `ShiftOp.field`. -/
+def ShiftOp.field? : ShiftOp → Option (Fin 64 × Fin 64)
+  | .rsm r a m => if r = 0 ∧ m.k = 6 ∧ m.start = 0 then some (a, m.lenm1) else none
+  | _ => none
+
+theorem ShiftOp.field?_eq {op : ShiftOp} {s n : Fin 64} (h : op.field? = some (s, n)) : op = .field s n := by
+  cases op <;> simp only [ShiftOp.field?] at h <;> try cases h
+  rename_i r a m
+  split at h
+  · rename_i hc
+    obtain ⟨k, st, l⟩ := m
+    obtain ⟨rfl, h2, h3⟩ := hc
+    cases h; cases h2; cases h3; rfl
+  · cases h
+
+/-- The operations the two-byte tags carry: all but the `rsm` that are no `ShiftOp.field`, which only
+the packed `u32` form (`ShiftOp.pack`) and `SLBC` carry. -/
 def ShiftOp.InWprg : ShiftOp → Bool
-  | .rsm .. => false
+  | .rsm r a m => (ShiftOp.field? (.rsm r a m)).isSome
   | _ => true
 
 /-- `GF(2)`-linear combination of shifted 64-bit witness words plus a 64-bit constant. -/
@@ -2501,7 +2520,8 @@ private def readU64LE (ba : ByteArray) (pos : Nat) : BitVec 64 :=
   BitVec.ofNat 64 (readU32LE ba pos + 4294967296 * readU32LE ba (pos + 4))
 
 /-- Encode a `ShiftOp` as `(tag : UInt8, arg : UInt8)`. A lane rotation's three flags ride in
-the tag (`8 + srcHi + 2 dstHi + 4 sll1`, tags `8 .. 15`) and its rotation is the argument. -/
+the tag (`8 + srcHi + 2 dstHi + 4 sll1`, tags `8 .. 15`) and its rotation is the argument. The field
+`ShiftOp.field s n` is `(0x40 + n, s)`; no other `rsm` has two bytes (`ShiftOp.InWprg`). -/
 def ShiftOp.encodeTag : ShiftOp → UInt8 × UInt8
   | .id => (0, 0)
   | .sll s => (1, s)
@@ -2513,7 +2533,7 @@ def ShiftOp.encodeTag : ShiftOp → UInt8 × UInt8
   | .srl32 s => (7, s)
   | .laneRot32 srcHi dstHi rotr sll1 =>
     (8 + (if srcHi then 1 else 0) + (if dstHi then 2 else 0) + (if sll1 then 4 else 0), rotr)
-  | .rsm .. => (0x80, 0)
+  | .rsm _ a m => (UInt8.ofNat (64 + m.lenm1.val), UInt8.ofNat a.val)
 
 /-- Decode a `ShiftOp` from `(tag, arg)`. -/
 def ShiftOp.decodeTag (tag arg : UInt8) : Except String ShiftOp :=
@@ -2534,14 +2554,31 @@ def ShiftOp.decodeTag (tag arg : UInt8) : Except String ShiftOp :=
   | 13 => .ok (.laneRot32 true false arg true)
   | 14 => .ok (.laneRot32 false true arg true)
   | 15 => .ok (.laneRot32 true true arg true)
-  | t => .error s!"unknown ShiftOp tag {t}"
+  | t =>
+    if h : (64 ≤ t ∧ t < 128) ∧ arg.toNat < 64 then .ok (.field ⟨arg.toNat, h.2⟩ ⟨t - 64, by omega⟩)
+    else .error s!"unknown ShiftOp tag {t}"
+
+private theorem decodeTag_field (tag arg : UInt8) (s n : Fin 64) (ht : tag.toNat = 64 + n.val)
+    (ha : arg.toNat = s.val) : ShiftOp.decodeTag tag arg = .ok (.field s n) := by
+  have hs := s.isLt
+  have hn := n.isLt
+  unfold ShiftOp.decodeTag
+  split
+  all_goals first
+    | (exfalso; omega)
+    | (rw [dite_eq_left (by omega)]; congr 2 <;> apply Fin.ext <;> simp only [] <;> omega)
 
 theorem ShiftOp.decodeTag_encodeTag (op : ShiftOp) (h : op.InWprg = true) :
     let (tag, arg) := op.encodeTag
     ShiftOp.decodeTag tag arg = .ok op := by
   cases op with
   | laneRot32 srcHi dstHi rotr sll1 => cases srcHi <;> cases dstHi <;> cases sll1 <;> rfl
-  | rsm => cases h
+  | rsm r a m =>
+    obtain ⟨⟨s, n⟩, hf⟩ := Option.isSome_iff_exists.mp h
+    rw [ShiftOp.field?_eq hf]
+    have hs := s.isLt
+    have hn := n.isLt
+    exact decodeTag_field _ _ s n (by simp only [UInt8.toNat_ofNat']; omega) (by simp only [UInt8.toNat_ofNat']; omega)
   | _ => rfl
 
 /-- Pack an `ShiftOp` into a canonical `UInt32` matching `dsig_slab::word_ops::ShiftOp::pack`. -/
@@ -2946,7 +2983,7 @@ def decodeWordCircuitWprg (ba : ByteArray) : Except String WordCircuit := do
     .error "trailing WPRG linear forms"
   .ok { numWords, inputWords, outputOffset, outputWords, andRows, mulRows }
 
-/-- Every term's operation has a two-byte `WPRG` tag (no `rsm`, `ShiftOp.InWprg`). -/
+/-- Every term's operation has a two-byte `WPRG` tag (`ShiftOp.InWprg`). -/
 def WordCircuit.InWprg (c : WordCircuit) : Prop :=
   ∀ lin ∈ c.allLins, ∀ t ∈ lin.terms, t.2.InWprg = true
 
