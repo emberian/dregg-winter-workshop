@@ -204,7 +204,8 @@ impl ShiftOp {
 
     /// Encode this shift operation into the 2-byte `(tag, arg)` format emitted by Lean
     /// `PanZk.Zkvm.WordCompile.ShiftOp.encodeTag`: a lane rotation's flags ride in the tag
-    /// (`8 + src_hi + 2 dst_hi + 4 sll1`) and its rotation is the argument.
+    /// (`8 + src_hi + 2 dst_hi + 4 sll1`) and its rotation is the argument, and the low `n + 1` bits
+    /// of a word shifted right by `s` are `(0x40 + n, s)` (Lean `ShiftOp.field`).
     #[inline]
     pub const fn encode_lean_tag(self) -> Option<(u8, u8)> {
         match self {
@@ -219,12 +220,14 @@ impl ShiftOp {
             ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1 } => {
                 Some((8 | (src_hi as u8) | ((dst_hi as u8) << 1) | ((sll1 as u8) << 2), rotr))
             }
+            ShiftOp::Rsm { rot: 0, ash, mask: MaskCode { k: 6, start: 0, lenm1 } } => Some((0x40 + lenm1, ash)),
             ShiftOp::Rsm { .. } => None,
         }
     }
 
     /// Decode a 2-byte `(tag, arg)` shift operation matching Lean
-    /// `PanZk.Zkvm.WordCompile.ShiftOp.decodeTag` (rejecting nonzero `arg` for `Id` and tags >= 16).
+    /// `PanZk.Zkvm.WordCompile.ShiftOp.decodeTag` (rejecting nonzero `arg` for `Id`, a field that starts past
+    /// bit 63, and every other tag).
     #[inline]
     pub const fn decode_lean_tag(tag: u8, arg: u8) -> Option<Self> {
         match tag {
@@ -242,6 +245,9 @@ impl ShiftOp {
                 rotr: arg,
                 sll1: tag & 4 != 0,
             }),
+            0x40..=0x7F if arg < 64 => {
+                Some(ShiftOp::Rsm { rot: 0, ash: arg, mask: MaskCode { k: 6, start: 0, lenm1: tag - 0x40 } })
+            }
             _ => None,
         }
     }
@@ -6494,7 +6500,11 @@ mod tests {
                 for (rot, ash) in [(0, 0), (1, 0), (63, 0), (32, 32), (7, 13), (0, 63)] {
                     let op = ShiftOp::Rsm { rot, ash, mask };
                     assert_eq!(ShiftOp::unpack(op.pack()), Some(op));
-                    assert_eq!(op.encode_lean_tag(), None);
+                    let field = rot == 0 && k == 6 && start == 0;
+                    assert_eq!(op.encode_lean_tag(), field.then_some((0x40 + lenm1, ash)));
+                    if let Some((tag, arg)) = op.encode_lean_tag() {
+                        assert_eq!(ShiftOp::decode_lean_tag(tag, arg), Some(op));
+                    }
                     for &x in &xs {
                         let y = op.apply(x);
                         for d in 0..64 {
@@ -6522,6 +6532,10 @@ mod tests {
         assert_eq!(op.pack(), 128 + 6 + 256 * 61 + (1 << 20) * 3 + (1 << 26) * 28);
         // Tags 0x87 and above, and `k = 7`, name no operation.
         assert_eq!(ShiftOp::unpack(0x87), None);
+        // The two-byte tags: a field starts inside the word, and nothing lies between the families.
+        for (tag, arg) in [(0x40, 64), (0x7F, 255), (0x10, 0), (0x3F, 0), (0x80, 0)] {
+            assert_eq!(ShiftOp::decode_lean_tag(tag, arg), None);
+        }
     }
 
     #[test]

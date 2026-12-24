@@ -72,6 +72,15 @@ impl FlatTerm {
         ShiftOp::unpack(packed).expect("a term of a word system")
     }
 
+    /// The shift and the mask of a field: the low bits of a word shifted right arithmetically, the one masked
+    /// shift a region commits no word for (Lean `ShiftOp.field`, `rsm 0 s ⟨6, 0, n⟩`).
+    #[inline(always)]
+    fn field(self) -> Option<(u32, u64)> {
+        const NOT_ASH_OR_LEN: u32 = 0xFF | (63 << 8) | (63 << 20);
+        let packed = u32::from_le_bytes([self.op_tag, self.arg, self.flags, self.top]);
+        (packed & NOT_ASH_OR_LEN == 0x86).then(|| ((packed >> 14) & 63, u64::MAX >> (63 - (packed >> 26))))
+    }
+
     #[inline(always)]
     fn apply_scalar(self, x: u64) -> u64 {
         match self.op_tag {
@@ -113,7 +122,10 @@ impl FlatTerm {
                 }
                 if dst_hi { (lane as u64) << 32 } else { lane as u64 }
             }
-            _ => self.op().apply(x),
+            _ => match self.field() {
+                Some((s, mask)) => ((x as i64) >> s) as u64 & mask,
+                None => self.op().apply(x),
+            },
         }
     }
 }
@@ -1022,6 +1034,18 @@ impl CompiledWordWitness {
 
         #[inline]
         #[target_feature(enable = "avx2")]
+        fn sar_avx2(v: __m256i, s: i32) -> __m256i {
+            if s == 0 {
+                return v;
+            }
+            let shifted = _mm256_srl_epi64(v, _mm_cvtsi32_si128(s));
+            let sign_bit = _mm256_srl_epi64(v, _mm_cvtsi32_si128(63));
+            let sign_mask = _mm256_sub_epi64(_mm256_setzero_si256(), sign_bit);
+            _mm256_or_si256(shifted, _mm256_sll_epi64(sign_mask, _mm_cvtsi32_si128(64 - s)))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
         fn apply_avx2(t: FlatTerm, v: __m256i) -> __m256i {
             match t.op_tag {
                 TAG_ID => v,
@@ -1039,18 +1063,7 @@ impl CompiledWordWitness {
                         _mm256_srl_epi64(v, _mm_cvtsi32_si128(t.arg as i32))
                     }
                 }
-                TAG_SAR => {
-                    let s = t.arg.min(63) as i32;
-                    if s == 0 {
-                        v
-                    } else {
-                        let shifted = _mm256_srl_epi64(v, _mm_cvtsi32_si128(s));
-                        let sign_bit = _mm256_srl_epi64(v, _mm_cvtsi32_si128(63));
-                        let sign_mask = _mm256_sub_epi64(_mm256_setzero_si256(), sign_bit);
-                        let fill = _mm256_sll_epi64(sign_mask, _mm_cvtsi32_si128(64 - s));
-                        _mm256_or_si256(shifted, fill)
-                    }
-                }
+                TAG_SAR => sar_avx2(v, t.arg.min(63) as i32),
                 TAG_ROTR32 => {
                     let r = (t.arg & 31) as i32;
                     if r == 0 {
@@ -1112,6 +1125,9 @@ impl CompiledWordWitness {
                     }
                 }
                 _ => {
+                    if let Some((s, mask)) = t.field() {
+                        return _mm256_and_si256(sar_avx2(v, s as i32), _mm256_set1_epi64x(mask as i64));
+                    }
                     let mut x = [0u64; 4];
                     unsafe { _mm256_storeu_si256(x.as_mut_ptr() as *mut __m256i, v) };
                     let x = x.map(|x| t.op().apply(x));
@@ -1398,6 +1414,10 @@ impl CompiledWordWitness {
                     }
                 }
                 _ => {
+                    if let Some((s, mask)) = t.field() {
+                        let y = vshlq_s64(vreinterpretq_s64_u64(v), vdupq_n_s64(-i64::from(s)));
+                        return vandq_u64(vreinterpretq_u64_s64(y), vdupq_n_u64(mask));
+                    }
                     let x = [t.op().apply(vgetq_lane_u64::<0>(v)), t.op().apply(vgetq_lane_u64::<1>(v))];
                     vld1q_u64(x.as_ptr())
                 }
@@ -1587,7 +1607,7 @@ mod tests {
     use super::*;
     use dsig_binfield::{BinTarget, BinTranscript};
     use dsig_field::rng::XofRng;
-    use dsig_slab::word_ops::{BitAndEntry, SimdWordAndCo, WordLin, fill_chacha20_witness};
+    use dsig_slab::word_ops::{BitAndEntry, MaskCode, SimdWordAndCo, WordLin, fill_chacha20_witness};
     use dsig_slab::{Layout, SlabProver, SlabVerifier};
 
     #[test]
@@ -1740,13 +1760,17 @@ mod tests {
             ShiftOp::LaneRot32 { src_hi: false, dst_hi: true, rotr: 17, sll1: true },
             ShiftOp::LaneRot32 { src_hi: true, dst_hi: false, rotr: 23, sll1: false },
         ];
-        // w0, w1 are inputs; w2..w12 test each ShiftOp + BitAndXor; w12 = w0 + w1; w13 = w0 - w1;
+        let fields = [(0, 0), (0, 31), (13, 7), (63, 20), (56, 7), (0, 63)]
+            .map(|(ash, lenm1)| ShiftOp::Rsm { rot: 0, ash, mask: MaskCode { k: 6, start: 0, lenm1 } });
+        let masked = ShiftOp::Rsm { rot: 9, ash: 3, mask: MaskCode { k: 4, start: 2, lenm1: 5 } };
+        // w0, w1 are inputs; w2..w12 test each ShiftOp (and the masked shifts) + BitAndXor; w12 = w0 + w1; w13 = w0 - w1;
         // w14 = Sar(63)(w13); w15 = (w14 & (w2 ^ w3)) ^ w3 (mux).
         for (idx, &op) in ops.iter().enumerate() {
             let dst = 2 + idx;
             sys.push_lin(
                 &WordLin::shifted(0, op),
-                &WordLin::shifted(1, ops[(idx + 3) % ops.len()]),
+                &WordLin::shifted(1, ops[(idx + 3) % ops.len()])
+                    .xor_with(&WordLin::shifted(0, fields.get(idx).copied().unwrap_or(masked))),
                 &WordLin::word(dst).xor_with(&WordLin::from_const(0xA5A5_0001u64.wrapping_mul(idx as u64 + 1))),
             );
         }
