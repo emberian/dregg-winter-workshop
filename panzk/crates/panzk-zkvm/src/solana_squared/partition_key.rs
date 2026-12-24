@@ -305,20 +305,21 @@ fn hash32(tag: &[u8], parts: &[&[u8]]) -> Hash {
     digest50(tag, parts)[..32].try_into().expect("32 bytes")
 }
 
-pub(super) fn records_salt(kind: &[u8], records: &[NoteRecord], nonce: u64) -> Root {
+/// `apart` tells two transactions with like records apart, or without any: the ledger does each digest once.
+pub(super) fn records_salt(kind: &[u8], records: &[NoteRecord], apart: &[u8]) -> Root {
     let all: Vec<u8> = records.iter().flat_map(|n| [&n.cm[..], &n.body, &n.kem[..]].concat()).collect();
-    words(&hash32(b"solana-squared.partition-records/v1", &[kind, &all, &nonce.to_le_bytes()]))
+    words(&hash32(b"solana-squared.partition-records/v1", &[kind, &all, apart]))
 }
 
 /// The salt of a transaction that makes `notes` by a split: whoever pays for them signs its digest, so nobody puts another commitment or another
 /// record in.
 pub fn split_salt(notes: &[NoteRecord], nonce: u64) -> Root {
-    records_salt(b"split", notes, nonce)
+    records_salt(b"split", notes, &nonce.to_le_bytes())
 }
 
 /// The salt of a transaction that spends a leg's notes: of the records of what it makes. The spend is bound to it, so they are its owner's.
 pub fn spend_salt(notes: &[NoteRecord]) -> Root {
-    records_salt(b"spend", notes, 0)
+    records_salt(b"spend", notes, &[0; 8])
 }
 
 /// Where lamports that leave a market go.

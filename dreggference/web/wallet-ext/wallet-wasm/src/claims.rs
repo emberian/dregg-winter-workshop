@@ -541,7 +541,7 @@ impl Take {
         }
         let secret = |what: &[u8], i: usize| keys.secret(what, &[&self.random.0, &self.deposit.0, &[i as u8]]);
         let split = Splitting::new(at, of, |i| keys.at(u64::from_le_bytes(secret(b"claims/address", i)[..8].try_into().expect("8 bytes"))), &secret(b"claims/take", 0))?;
-        let (market, to, salt) = (short(&self.of.address.0), holding(&me.public_key.0, 0), take_salt(&split.records));
+        let (market, to, salt) = (short(&self.of.address.0), holding(&me.public_key.0, 0), take_salt(&self.deposit.0, &split.records));
         let mut effects = vec![];
         let tx = if self.lamports.0 == 0 { step::tx_of(&salt, &[], &[market]) } else { step::tx_of(&salt, &[], &[market, to]) };
         let mut signs = vec![take_digest(&at, &step::wide(&tx), &self.deposit.0)];

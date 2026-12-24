@@ -509,7 +509,8 @@ impl Work {
             }
             Act::Take { deposit_hex, records: told, proof_hex, to, fee, signature_hex, .. } => {
                 let notes = records(told)?;
-                let (salt, name) = (take_salt(&notes), decode_hex_exact("a deposit", deposit_hex)?);
+                let name = decode_hex_exact("a deposit", deposit_hex)?;
+                let salt = take_salt(&name, &notes);
                 let proof = proof_hex.as_deref().map(|p| proof_of(p).map(Box::new)).transpose()?;
                 let whom = to.as_ref().map(Taker::to).transpose()?.map(|t| (t, *fee));
                 let action = Move::Take { name, notes, proof, to: whom, signature: decode_hex_exact("a signature", signature_hex)? };

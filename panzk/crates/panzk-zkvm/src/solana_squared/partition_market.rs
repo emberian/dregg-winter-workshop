@@ -355,7 +355,7 @@ impl MarketLeg {
             Move::Take { name, notes, proof, to, signature } => {
                 let m = partition_hall::market(key).ok_or("a market without a hall")?;
                 let (owner, paid_, legs) = before.hall.clone().ok_or("a market without a hall")?.leave(&m, st.slot, name)?;
-                let salt = take_salt(notes);
+                let salt = take_salt(name, notes);
                 let right = match to {
                     Some((to, fee)) => paid(&st.tx, &st.key, moved, &Payout { to: *to, fee: *fee, salt }, &[]),
                     None => paid_ == 0 && Opening { exits: vec![], keys: vec![short(&st.key)] }.opens(&st.tx, &salt),

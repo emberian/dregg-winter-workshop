@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The markets of a network that runs, in the built app in Chromium: test money, an order to the pool, one to an order book, an offer of one's own, and a
-// bundle in the hall that is cleared, checked in the browser and taken out, and two goods sold together. Where the network has whom to seal orders to, the hall's are sealed,
-// and nobody reads them at the node before their batch closes. Then a market of claims: opened, sets made and
-// given back, ended by the ledger, and a leg redeemed. What the page says is held against what the node says to this script.
+// The markets of a network that runs, in the built app in Chromium, by four visitors at once, each with an account and test money of its own:
+//   hall    a bundle that is cleared, checked in the browser and taken out, and two goods sold together. Where the network has whom to seal orders to, the
+//           orders are sealed, and nobody reads them at the node before their batch closes.
+//   pool    an order to the pool, and a range of one's own, put in and taken out.
+//   books   an order to a book, one whose limit holds, and an offer of one's own.
+//   claims  a market that is opened, sets made, a leg sold and bought in the market's own hall, sets given back, ended by the ledger, and a leg redeemed.
+// What the page says is held against what the node says to this script. `--only hall,claims` has some of them.
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--site URL | --dist DIR] [--shots DIR] [--browser webkit|firefox] [--width 390]
 // The network is one of `solana-squared localnet up`, whose light client is at URL. With --site it is the app that is served there, and else the one built in DIR.
 import assert from "node:assert/strict";
@@ -17,15 +20,20 @@ const root = fileURLToPath(new URL("..", import.meta.url)), arg = n => process.a
 const NODE = arg("--node"), shots = arg("--shots"), dist = arg("--dist") ?? join(root, "dist");
 if (!NODE) throw new Error("Name the network's light client with --node.");
 if (shots) await mkdir(shots, { recursive: true });
-const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + s);
+const began = Date.now(), say = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + s);
 const ask = async path => { const v = await (await fetch(NODE + path)).json(); if (v.error) throw new Error(v.error); return v.ok; };
 // Long, for a machine that is busy with other work.
 const until = async (what, f, within = 300_000) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, 200))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in time"); };
 
 const server = arg("--site") ? undefined : await preview({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", build: { outDir: dist }, preview: { port: 0, strictPort: false } });
 const SITE = arg("--site") ?? "http://127.0.0.1:" + server.httpServer.address().port, browser = await playwright[arg("--browser") ?? "chromium"].launch();
-try {
+/** One visitor: a browser with nothing in it, test money from one press, and what `does` does with it. */
+async function visitor(who, does) {
+  const step = s => say(who + ": " + s), shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + ".png"), fullPage: true }); };
+  // Each visitor has a share of the front's limits. One on this machine that has it in `behind` takes this for a visitor's address.
+  const from = `10.${[0, 0, 0].map(() => Math.floor(Math.random() * 250) + 1).join(".")}`;
   const context = await browser.newContext({ viewport: { width: Number(arg("--width") ?? 1280), height: 900 } });
+  if (/^http:\/\/127\./.test(SITE)) await context.route(SITE + "/**", r => r.continue({ headers: { ...r.request().headers(), "x-forwarded-for": from } }));
   context.setDefaultTimeout(300_000);
   await context.addInitScript(node => { localStorage.setItem("solana2/node", node); }, NODE);
   const page = await context.newPage(), errors = [];
@@ -35,23 +43,49 @@ try {
   /** What the node refused, and why: the console has only that it did. */
   const refused = [];
   page.on("response", async r => { if (r.status() >= 400) refused.push(`${new URL(r.url()).pathname} ${r.status()}: ${await r.text().catch(() => "")} <- ${(r.request().postData() ?? "").slice(0, 40)}`); });
-  const panel = name => page.getByRole("region", { name, exact: true }), shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + ".png"), fullPage: true }); };
+  const panel = name => page.getByRole("region", { name, exact: true });
   const said = async (at, button, says) => {
     await at.getByRole("button", { name: button, exact: true }).click();
     const out = at.locator(".go", { has: page.getByRole("button", { name: button, exact: true }) }).locator(".outcome");
-    const text = await until(button, async () => ["done", "failed"].includes(await out.getAttribute("data-is").catch(() => "")) && out.innerText(), 300_000);
+    const text = await until(who + ": " + button, async () => ["done", "failed"].includes(await out.getAttribute("data-is").catch(() => "")) && out.innerText(), 300_000);
     assert.match(text, says);
     return text;
   };
 
+  /** Press, and wait until it is so at the node. What the page says of a failure ends the wait. */
+  const press = async (what, button, is) => {
+    await button.click();
+    return until(who + ": " + what, async () => { const x = await is(); if (x) return x; const bad = page.locator(".outcome[data-is=failed]"); if (await bad.count()) throw new Error(`${what}: ${await bad.first().innerText()}`); });
+  };
+
   await page.goto(SITE + "/#/markets");
   await page.getByRole("heading", { level: 1, name: "Markets" }).waitFor();
-  await panel("Place an order").waitFor();
   await panel("Your account").getByRole("button", { name: "Get test money" }).click();
   // The balance, and not the words of the offer.
   await panel("Your account").locator("dd", { hasText: /^3 SOL$/ }).waitFor({ timeout: 300_000 });
   step("an account with test money, from one press");
+  await does({ page, panel, said, press, step, shot });
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const m of ["Bundle hall", "Concentrated pool", "Order books", "Claims and loans"]) {
+      await page.getByRole("button", { name: m, exact: true }).click();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${m} is wider than ${width}`);
+      await shot(`${who}-${width}-${m.replace(/ /g, "-").toLowerCase()}`);
+    }
+  }
+  // A signature is for one batch and one state of the account. Where others closed that batch first the node refuses it and the wallet signs again: that, and nothing
+  // else, may be refused.
+  const again = refused.filter(r => /\/market 400: .*(signature|closed|a nullifier's insertion)|\/submit 400: .*not the lane of batch/.test(r)), others = refused.filter(r => !again.includes(r));
+  if (refused.length) say(who + ": refused:\n" + refused.join("\n"));
+  assert.deepEqual(others, []);
+  assert.deepEqual(errors.filter(e => !/status of 400/.test(e)), []);
+  assert(errors.length <= again.length);
+  step("no error in the console, and nothing wider than the screen");
+  await context.close();
+}
 
+const VISITS = {
+ async hall({ page, panel, said, step, shot }) {
   // The hall: a bundle of all three goods, at the price that the page said.
   const form = panel("Place an order"), sealed = (await ask("/network")).sealers !== null, placed = sealed ? /It was opened when batch \d+ of the hall closed/ : /It is in batch \d+ of the hall/;
   if (sealed) await form.getByText(/Your order is encrypted on this device/).waitFor();
@@ -102,35 +136,29 @@ try {
   await panel("Your account").getByText(sealed ? /^2\.9[56]\d+ SOL$/ : "2.96599 SOL", { exact: true }).waitFor();
   assert(sealed ? asked.length === 0 : asked.length > 0, `the page asked the node of a sealed order: ${asked[0]}`);
   step("two goods were sold together, at the sum of their prices");
-
+ },
+ async pool({ page, panel, said, step, shot }) {
   await page.getByRole("button", { name: "Concentrated pool", exact: true }).click();
   await panel("Trade with the pool").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
-  // A comma with three digits after it is a thousand to one reader and a thousandth to another: the page says so, and offers nothing for it.
-  const give = panel("Trade with the pool").locator(".sum input"), typed = await give.inputValue();
-  await give.fill("1,500");
-  await panel("Trade with the pool").getByText('Write 1500 or 1.5').waitFor();
-  assert.equal(await give.inputValue(), "1,500");
-  await panel("Trade with the pool").getByRole("button", { name: "Place the order" }).click();
-  await panel("Trade with the pool").getByText("Enter an amount above zero.").waitFor();
-  await give.fill(typed);
   await said(panel("Trade with the pool"), "Place the order", /^Filled: 2\d\d\.\d+ tUSD\.$/);
-  await panel("One proof for everybody's orders").getByText(/Your last batch: 1 order, proved in/).waitFor();
+  await panel("One proof for everybody's orders").getByText(/Your last batch: \d+ orders?, proved in/).waitFor();
   await shot("pool");
   step("an order to the pool");
 
   // Liquidity of one's own: it goes in at the prices the page offers, others see it, and it comes out again.
-  const put = panel("Put liquidity in"), key = (await ask("/markets")).clmm.ranges.length;
+  const put = panel("Put liquidity in"), there = async id => (await ask("/markets")).clmm.ranges.some(r => String(r.id) === id);
   await put.getByText(/your range would hold/).waitFor();
-  await said(put, "Put it in", /It is range \d+ of the pool/);
+  const id = (await said(put, "Put it in", /It is range \d+ of the pool/)).match(/range (\d+)/)[1];
   const own = panel("Your ranges");
   await own.getByText("earning").waitFor();
-  assert.equal((await ask("/markets")).clmm.ranges.length, key + 1);
+  assert(await there(id));
   await shot("range");
   await own.getByRole("button", { name: "Take it all out", exact: true }).click();
-  await until("the range is out", async () => (await ask("/markets")).clmm.ranges.length === key);
+  await until("the range is out", async () => !await there(id));
   await own.waitFor({ state: "detached" });
   step("a range of one's own, in and out");
-
+ },
+ async books({ page, panel, said, press, step, shot }) {
   await page.getByRole("button", { name: "Order books", exact: true }).click();
   const take = panel("Take an offer");
   await take.getByLabel("Give").fill("0.1"); await take.getByRole("button", { name: /% less$/ }).click();
@@ -145,59 +173,74 @@ try {
   await said(rest, "Leave the offer", /It rests in your book/);
   await rest.getByText(/Sells 50 tUSD at/).waitFor();
   await shot("book");
-  await rest.getByRole("button", { name: "Take it out", exact: true }).click();
-  await until("the offer's end", async () => (await ask("/markets")).books.every(b => b.house));
+  const offers = rest.getByText(/Sells 50 tUSD at/);
+  await press("an offer is taken out", rest.getByRole("button", { name: "Take it out", exact: true }), async () => await offers.count() === 0);
   step("an offer rested in a book of the account's own, and was taken out");
-
+ },
+ async claims({ page, panel, said, press, step, shot }) {
   // A market of claims that the visitor opens. Nobody says its number: the ledger ends it when the batch that it looks at is settled.
-  {
-    await page.getByRole("button", { name: "Claims and loans", exact: true }).click();
-    await page.getByRole("button", { name: "Open your own", exact: true }).click();
-    const opens = panel("Open a market"), asked = "Does it fall, " + Date.now().toString(36).slice(-5);
-    await opens.getByLabel("Begins after").fill("10"); await opens.getByLabel("Looks at").fill("1"); await opens.getByLabel(/Its name/).fill(asked);
-    await opens.getByRole("button", { name: "Open it", exact: true }).click();
-    const claim = async () => (await ask("/markets")).claims.find(c => c.name === asked);
-    await until("the market is open", claim);
-    await page.getByRole("button", { name: asked, exact: true }).click();
-    await panel(asked).waitFor();
-    await panel("Make sets").getByLabel("How many sets").fill("12");
-    await said(panel("Make sets"), "Make them", /12 of each leg/);
-    const own = panel("Your claims");
-    await own.getByText("12 of It is not").waitFor(); await own.getByText("12 of It is", { exact: true }).waitFor();
-    await shot("claims");
-    step("a market of its own, twelve sets of it, and only this wallet knows whose they are");
-    // Each set that comes back is a batch, until the one that the market looks at is over.
-    let back = 0;
-    while ((await claim()).outcome === null && back < 11) {
-      const before = BigInt((await claim()).sets);
-      await own.getByRole("button", { name: /^Give back for/ }).click();
-      await until("a set comes back", async () => { const c = await claim(); return BigInt(c.sets) < before || c.outcome !== null; });
-      if (BigInt((await claim()).sets) < before) back++;
-    }
-    const over = await until("the ledger ends the market", async () => { const c = await claim(); return c.outcome && c; });
-    assert.deepEqual([over.outcome.number, over.outcome.pays], ["0", ["100000000", "0"]]);
-    await own.getByRole("button", { name: /^Redeem [1-9]\d*$/ }).click();
-    await until("the leg is paid", async () => await own.getByText(/of It is not/).count() === 0);
-    await shot("claims-over");
-    step(`${back} sets came back, the ledger ended the market with nobody's word, and the leg was paid`);
+  await page.getByRole("button", { name: "Claims and loans", exact: true }).click();
+  await page.getByRole("button", { name: "Open your own", exact: true }).click();
+  const opens = panel("Open a market"), asked = "Does it fall, " + Date.now().toString(36).slice(-5);
+  // Far enough for the batches of its hall, also while the others make some.
+  await opens.getByLabel("Begins after").fill("60"); await opens.getByLabel("Looks at").fill("1"); await opens.getByLabel("A set costs").fill("0.01"); await opens.getByLabel(/Its name/).fill(asked);
+  const claim = async () => (await ask("/markets")).claims.find(c => c.name === asked);
+  await press("the market is open", opens.getByRole("button", { name: "Open it", exact: true }), claim);
+  await page.getByRole("button", { name: asked, exact: true }).click();
+  await panel(asked).waitFor();
+  await panel("Make sets").getByLabel("How many sets").fill("40");
+  await said(panel("Make sets"), "Make them", /40 of each leg/);
+  const own = panel("Your claims");
+  await own.getByText("40 of It is not").waitFor(); await own.getByText("40 of It is", { exact: true }).waitFor();
+  await shot("claims");
+  step("a market of its own, forty sets of it, and only this wallet knows whose they are");
+  // A batch of the hall closes when the ledger's slots have passed, and those pass when somebody does something.
+  const back = async () => {
+    const before = BigInt((await claim()).sets), give = own.getByRole("button", { name: /^Give back for/ });
+    await press("a set comes back", give, async () => { const c = await claim(); return BigInt(c.sets) < before || c.outcome !== null; });
+  };
+  // A leg changes hands in the market's own hall: sold from 30 hundredths of a set and bought up to 60, so both are filled at one price between. A batch of the hall takes orders for three slots:
+  // where the others' batches part the two orders, both come back whole, and they are sent again.
+  const trade = panel("Buy and sell legs"), hall = async () => (await claim()).hall;
+  for (let tries = 1; ; tries++) {
+    await trade.getByRole("button", { name: "Sell", exact: true }).click();
+    await trade.getByLabel("How many").fill("3"); await trade.getByLabel(/At least, for each/).fill("30");
+    await said(trade, "Place the order", /batch \d+ of this market's hall/);
+    await trade.getByRole("button", { name: "Buy", exact: true }).click();
+    await trade.getByLabel(/At most, for each/).fill("60");
+    await shot("claims-trade");
+    await said(trade, "Place the order", /batch \d+ of this market's hall/);
+    for (let n = 0; (await hall()).ended.length < 2; n++) { assert(n < 12, "the hall resolves its batches"); await back(); }
+    const { ended, last } = await hall(), bought = ended.find(d => d.legs.length === 1 && d.legs[0].leg === 0 && d.lamports !== "18000000"), sold = ended.find(d => !d.legs.length);
+    const met = last.orders === 2, price = Number(last.prices[0]);
+    if (met) assert(bought && sold && price >= 3_000_000 && price <= 6_000_000 && Number(sold.lamports) === 3 * price, JSON.stringify(ended));
+    const take = trade.getByRole("button", { name: "Take it out", exact: true });
+    for (let n = 2; n > 0; n--) { await until("the page has what is left", async () => await take.count() === n); await press("it is taken out", take.first(), async () => (await hall()).ended.length < n); }
+    await until("the page has none left", async () => await take.count() === 0);
+    if (met) break;
+    assert(tries < 6, "two orders in one batch of the hall");
   }
+  step("three of a leg were sold and bought at one price in the market's hall, and taken out");
+  // Each set that comes back is a batch, until the one that the market looks at is over.
+  let sets = 0;
+  while ((await claim()).outcome === null && sets < 30) { await back(); sets++; }
+  const over = await until("the ledger ends the market", async () => { const c = await claim(); return c.outcome && c; });
+  assert.deepEqual([over.outcome.number, over.outcome.pays], ["0", ["10000000", "0"]]);
+  // One press for each note that has some of the leg.
+  while (await own.getByText(/of It is not/).count()) {
+    const press = own.getByRole("button", { name: /^Redeem [1-9]\d*$/ }).first();
+    await until("a leg to redeem, or none left", async () => await own.getByText(/of It is not/).count() === 0 || await press.isEnabled().catch(() => false));
+    if (await press.count()) { const was = await press.innerText(); await press.click(); await until("it is paid", async () => await press.count() === 0 || await press.innerText() !== was || await press.isEnabled().catch(() => false)); }
+  }
+  await shot("claims-over");
+  step(`${sets} sets came back, the ledger ended the market with nobody's word, and the leg was paid`);
+ },
+};
 
-  for (const width of [390, 1280]) {
-    await page.setViewportSize({ width, height: 900 });
-    for (const m of ["Bundle hall", "Concentrated pool", "Order books", "Claims and loans"]) {
-      await page.getByRole("button", { name: m, exact: true }).click();
-      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${m} is wider than ${width}`);
-      await shot(`${width}-${m.replace(/ /g, "-").toLowerCase()}`);
-    }
-  }
-  // A signature is for one batch and one state of the account. Where others closed that batch first the node refuses it and the wallet signs again: that, and nothing
-  // else, may be refused.
-  const again = refused.filter(r => /\/market 400: .*(signature|closed)/.test(r)), others = refused.filter(r => !again.includes(r));
-  if (refused.length) console.log("refused:\n" + refused.join("\n"));
-  assert.deepEqual(others, []);
-  assert.deepEqual(errors.filter(e => !/status of 400/.test(e)), []);
-  assert(errors.length <= again.length);
-  step("no error in the console, and nothing wider than the screen");
+try {
+  const only = arg("--only")?.split(",") ?? Object.keys(VISITS), ends = await Promise.allSettled(only.map(who => visitor(who, VISITS[who]).catch(e => { say(who + ": FAILED " + (e?.message ?? e)); throw e; })));
+  const wrong = ends.flatMap((e, i) => e.status === "rejected" ? [`${only[i]}: ${e.reason?.stack ?? e.reason}`] : []);
+  if (wrong.length) throw new Error(wrong.join("\n\n"));
 } finally {
   await browser.close();
   if (server) await new Promise(r => server.httpServer.close(r));

@@ -312,7 +312,7 @@ fn take_out(n: &Net, u: &User, at: Root, who: &Holder, name: Hash) -> Act {
     let m = &n.m().claims[&at].market;
     let (_, money, legs) = m.comes_to(&name, n.slot()).unwrap();
     let s = Splitting::new(m.scope(), legs.clone(), |_| who.address(), &name).unwrap();
-    let (salt, to) = (take_salt(&s.records), (money != 0).then_some(u.at(0)));
+    let (salt, to) = (take_salt(&name, &s.records), (money != 0).then_some(u.at(0)));
     let tx = tx_of(&salt, &[], std::iter::once(at).chain(to));
     let proof_hex = (!legs.is_empty()).then(|| hex::encode(s.prove(n.member.profile(), [0x45; 32]).unwrap().to_bytes()));
     let signature_hex = u.sign(&partition_hall::take_digest(&m.scope(), &wide(&tx), &name));
@@ -466,4 +466,25 @@ fn a_market_ends_with_an_order_in_its_hall_and_a_leg_that_nobody_would_have() {
     let t = take_out(&n, &b, at, &who, late);
     act(&mut n, t);
     assert_eq!((n.has(&b.at(0), NATIVE)[0] - had, n.has(&at, NATIVE)[0]), (i128::from(800_000 - FEE), 0));
+}
+
+/// Two orders of one wallet that got nothing come back as lamports alone, with no note in either transaction, and each of them comes back.
+#[test]
+fn every_order_that_got_nothing_comes_back() {
+    let (mut n, a, _) = two();
+    let (at, who) = (named(&n, "A loan"), Holder::new(0x74));
+    let had = n.has(&a.at(0), NATIVE)[0];
+    let mut back = vec![];
+    for i in 1..=2 {
+        let (x, name) = bid(&n, &a, at, [0, 0], 1, 2, i);
+        act(&mut n, x);
+        assert_eq!(cleared(&mut n, &at).sets, 0);
+        back.push(name);
+    }
+    for name in back {
+        let t = take_out(&n, &a, at, &who, name);
+        act(&mut n, t);
+    }
+    assert!(who.finds(&n, &at).is_empty());
+    assert_eq!((n.has(&at, NATIVE)[0], had - n.has(&a.at(0), NATIVE)[0]), (0, i128::from(4 * FEE)), "all of it, but for the four fees");
 }

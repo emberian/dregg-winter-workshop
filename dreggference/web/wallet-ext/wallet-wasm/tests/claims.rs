@@ -231,7 +231,7 @@ fn legs_are_sold_and_bought_in_the_hall_and_taken_out() {
     let bought = name(false, (1, 1), 30, 3);
     let take = |lamports: u64, legs: Value| json!({ "claimsTake": { "of": of, "deposit": hex(&bought), "lamports": lamports.to_string(), "legs": legs, "fee": if lamports == 0 { "0" } else { "5000" }, "random": hex(&[4; 32]), "at": at } });
     let leaves = |told: &Value, keys: &[[u64; 4]]| {
-        let digest = take_digest(&there, &wide(&tx_of(&take_salt(&records(told)), &[], keys)), &bought);
+        let digest = take_digest(&there, &wide(&tx_of(&take_salt(&bought, &records(told)), &[], keys)), &bought);
         VerifyingKey::from_bytes(&me).unwrap().verify(&digest, &Signature::from_slice(&un(&told["signatures"][0])).unwrap())
     };
     let two = json!([{ "leg": 1, "amount": "2" }]);

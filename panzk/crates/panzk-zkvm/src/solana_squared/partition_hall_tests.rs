@@ -34,7 +34,7 @@ fn take_out(m: &mut Market, i: u8, name: Hash, slot: u64) -> (i64, Vec<Owned>) {
     let (_, money, legs) = m.comes_to(&name, slot).unwrap();
     let s = Splitting::new(m.scope(), legs.clone(), |_| address(i.into()), &[i; 32]).unwrap();
     let proof = (!legs.is_empty()).then(|| Box::new(s.prove(P, [i; 32]).unwrap()));
-    let salt = take_salt(&s.records);
+    let salt = take_salt(&name, &s.records);
     let to = (money != 0).then_some((To::Above(TO), FEE));
     let tx = if money == 0 { alone(&salt) } else { wide(&tx_of(&salt, &[Crossing::value(TO, money - FEE)], [short(&at())].into_iter())) };
     let sign = |k: u8| signer(k).sign(&take_digest(&m.scope(), &tx, &name)).to_bytes();

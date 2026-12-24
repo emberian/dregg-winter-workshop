@@ -57,9 +57,10 @@ pub fn offer_binding(scope: &Hash, deposit: &Name, salt: &Root) -> Hash {
     digest50(b"solana-squared.partition-offer/v1", &[scope, deposit, &bytes(salt)])[..32].try_into().expect("32 bytes")
 }
 
-/// The salt of the transaction in which the deposit `name` leaves, of the records of the notes it makes.
-pub fn take_salt(notes: &[NoteRecord]) -> Root {
-    records_salt(b"take", notes, 0)
+/// The salt of the transaction in which the deposit `name` leaves, of its name and the records of the notes it makes. An order that comes back as lamports alone makes none, and by its name
+/// its owner's next such transaction is another one than this.
+pub fn take_salt(name: &Name, notes: &[NoteRecord]) -> Root {
+    records_salt(b"take", notes, name)
 }
 
 /// What the owner of the deposit `name` signs so that it leaves in the transaction `tx`, which has the salt and whom it pays.
