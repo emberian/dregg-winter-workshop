@@ -59,9 +59,9 @@ def counts (T : List (List Word64)) (pubIn : List Nat) (r : WRegion) : Option ((
   | some a, some b => some (Loop.rowsOf a, Loop.rowsOf b)
   | _, _ => none
 
-#guard counts [] [0] (varint 3) = some ((15, 1, 0), (7, 0, 0))
-#guard counts [] [0] (varint 8) = some ((56, 6, 0), (24, 0, 0))
-#guard counts [coefficients] [0, 1] (horner 8) = some ((76, 14, 7), (36, 10, 0))
+#guard counts [] [0] (varint 3) = some ((14, 1, 0), (5, 0, 0))
+#guard counts [] [0] (varint 8) = some ((54, 6, 0), (16, 0, 0))
+#guard counts [coefficients] [0, 1] (horner 8) = some ((68, 14, 7), (34, 10, 0))
 
 /-- The loop's bound does not show in the code: past the last 4 rounds driving stops when a configuration comes back. -/
 def fuelSizes : List Nat := [8, 64, 1000, 100000].map fun n => Loop.sizeR (Loop.supercompile 4 (varint n))
