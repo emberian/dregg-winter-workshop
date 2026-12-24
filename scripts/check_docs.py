@@ -46,9 +46,8 @@ FIGURES = [
     ("docs/manual/ch08-ledger-and-private-value.typ", r"some (\d+) transactions", "transactions", 0.05),
     ("docs/manual/ch08-ledger-and-private-value.typ", r"\[([\d.]+) million on Devnet", "million_units", 0.02),
     ("docs/manual/ch22-operations.typ", r"about ([\d,]+) lamports on Devnet", "fees", 0.05),
-    ("dreggference/web/src/views/about.tsx", r"about (\d+) transactions and \d+ million compute units", "transactions", 0.05),
-    ("dreggference/web/src/views/about.tsx", r"transactions and (\d+) million compute units", "million_units", 0.02),
-    ("dreggference/web/src/views/about.tsx", r"The last proof: (\d+) million compute units down", "million_units", 0.02),
+    # What the page says until it has read the index, from which it takes the rest itself.
+    ("dreggference/web/src/views/about.tsx", r'"about (\d+) million"', "million_units", 0.05),
 ]
 
 
