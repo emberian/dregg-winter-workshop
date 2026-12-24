@@ -44,7 +44,7 @@ use dsig_solana_wire::semvm::machine;
 use dsig_solana_wire::wind_out;
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
-use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Member, Weights};
+use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Member};
 use panzk_zkvm::solana_squared::operator::{Certificate, certified, signed_by};
 use panzk_zkvm::solana_squared::samasika::{Header as SlotHeader, SlotProof};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
@@ -358,12 +358,11 @@ impl Common {
             self.com.weights = Some(BTreeMap::new());
         }
         for n in if goes_on { seq } else { k.first() }..=seq {
-            let Some(w) = k.header_before(n).ok().and_then(|h| k.weights(table(h))) else { continue };
-            let of: Vec<u64> = self.roster.iter().map(|m| w.of.get(m).copied().unwrap_or(0)).collect();
+            let Some(w) = k.header_before(n).ok().and_then(|h| k.votes_of(table(h), &self.roster)) else { continue };
             if n == k.floor() {
-                self.com.slots = self.slots.as_ref().filter(|s| s.seating.opens(&of, w.total) && s.seating.shut(&of, w.total)).map(|s| s.com.rules());
+                self.com.slots = self.slots.as_ref().filter(|s| s.seating.opens(&w.of, w.total) && s.seating.shut(&w.of, w.total)).map(|s| s.com.rules());
             }
-            self.com.weigh(n, Weights { total: w.total, of });
+            self.com.weigh(n, w);
         }
         self.weighed = Some(at);
     }

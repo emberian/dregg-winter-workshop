@@ -310,6 +310,8 @@ pub struct Chain {
     known: Vec<StakeTable>,
     /// Whose signatures count for how much, by the table of an epoch; and everybody that this node has seen on L1 with a stake.
     voters: BTreeMap<u64, Weights>,
+    /// The same as it stood before each conviction that this node saw, the last first to go.
+    were: BTreeMap<u64, Vec<Weights>>,
     stakers: BTreeSet<[u8; 32]>,
     /// The blocks before this number are final, and what the last certificates name: by number, what the block's producer signed.
     done: u64,
@@ -350,7 +352,7 @@ impl Chain {
         let genesis = Header { summary: Summary::genesis(&SSQ, seed, table.commitment(), hash), ledger: hash };
         std::fs::create_dir_all(dir.join("side")).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut c = Chain {
-            producers: producers.clone(), instance, epoch, profile, keys: producers.keys()?, voters: BTreeMap::new(), stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), proved: 0,
+            producers: producers.clone(), instance, epoch, profile, keys: producers.keys()?, voters: BTreeMap::new(), were: BTreeMap::new(), stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), proved: 0,
             origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
             polka: None, stirred: true, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
         };
@@ -358,7 +360,7 @@ impl Chain {
             c.tables.extend(Self::read_stakes(&b).ok_or_else(|| format!("{} does not read", c.stakes_file().display()))?);
         }
         if let Ok(b) = std::fs::read(c.voters_file()) {
-            c.voters = Self::read_voters(&b).ok_or_else(|| format!("{} does not read", c.voters_file().display()))?;
+            (c.voters, c.were) = Self::read_voters(&b).ok_or_else(|| format!("{} does not read", c.voters_file().display()))?;
         }
         if let Ok(b) = std::fs::read(c.dir.join("first")) {
             c.first = u64::from_le_bytes(b.try_into().map_err(|_| format!("{}: not a number", c.dir.join("first").display()))?);
@@ -473,13 +475,16 @@ impl Chain {
         for t in &l1.tables {
             let of = l1.voters.iter().filter_map(|v| Some((v.key, v.weights.iter().find(|w| w.0 == t.epoch && w.1 > 0)?.1))).collect();
             let w = Weights { total: t.left, of };
-            changed |= self.voters.get(&t.epoch) != Some(&w);
-            self.voters.insert(t.epoch, w);
+            let was = self.voters.insert(t.epoch, w.clone()).filter(|was| *was != w);
+            changed |= was.is_some() || !self.were.contains_key(&t.epoch);
+            // What is left of a table only goes down, by convictions.
+            self.were.entry(t.epoch).or_default().extend(was.filter(|was| was.total > w.total));
         }
         if changed {
             // Those that blocks and certificates may still be measured by.
             while self.voters.len() > 64 {
                 self.voters.pop_first();
+                self.were.pop_first();
             }
             self.save_voters()?;
         }
@@ -493,6 +498,14 @@ impl Chain {
     /// Whose signatures count for how much by the table of `epoch`, as L1 has it: without those that were convicted since.
     pub fn weights(&self, epoch: u64) -> Option<Weights> {
         self.voters.get(&epoch).cloned()
+    }
+
+    /// What the votes of `roster` weigh by the table of `epoch`, and what they weighed before each conviction since.
+    pub fn votes_of(&self, epoch: u64, roster: &[[u8; 32]]) -> Option<blind_seq::Weights> {
+        let of = |w: &Weights| roster.iter().map(|m| w.of.get(m).copied().unwrap_or(0)).collect::<Vec<_>>();
+        let now = self.voters.get(&epoch)?;
+        let before = self.were.get(&epoch).into_iter().flatten().map(|w| (w.total, of(w))).collect();
+        Some(blind_seq::Weights { total: now.total, of: of(now), before })
     }
 
     /// Whether this node has seen a stake of `key` on L1.
@@ -553,28 +566,38 @@ impl Chain {
     /// Whose signatures count for how much, on the disk: L1 forgets it after a few epochs, and the last block may be older than that.
     fn save_voters(&self) -> Result<(), String> {
         let mut w = BinWriter::new();
-        w.u32(self.voters.len() as u32);
-        for (e, v) in &self.voters {
-            w.u64(*e);
+        let put = |w: &mut BinWriter, v: &Weights| {
             w.u64(v.total);
             w.u32(v.of.len() as u32);
             v.of.iter().for_each(|(k, s)| {
                 w.fixed(k);
                 w.u64(*s);
             });
+        };
+        w.u32(self.voters.len() as u32);
+        for (e, v) in &self.voters {
+            w.u64(*e);
+            put(&mut w, v);
+            let were = self.were.get(e).map_or(&[][..], |l| l);
+            w.u32(were.len() as u32);
+            were.iter().for_each(|v| put(&mut w, v));
         }
         let new = self.dir.join("new-voters");
         std::fs::write(&new, w.finish()).and_then(|()| std::fs::rename(&new, self.voters_file())).map_err(|e| format!("{}: {e}", self.voters_file().display()))
     }
 
-    fn read_voters(b: &[u8]) -> Option<BTreeMap<u64, Weights>> {
-        let mut r = BinReader::new(b);
-        let n = r.u32()?;
-        let all = (0..n).map(|_| {
-            let (e, total, n) = (r.u64()?, r.u64()?, r.u32()?);
-            Some((e, Weights { total, of: (0..n).map(|_| Some((r.fixed()?, r.u64()?))).collect::<Option<_>>()? }))
-        });
-        all.collect::<Option<_>>().filter(|_| r.is_empty())
+    fn read_voters(b: &[u8]) -> Option<(BTreeMap<u64, Weights>, BTreeMap<u64, Vec<Weights>>)> {
+        fn one(r: &mut BinReader<'_>) -> Option<Weights> {
+            let (total, n) = (r.u64()?, r.u32()?);
+            Some(Weights { total, of: (0..n).map(|_| Some((r.fixed()?, r.u64()?))).collect::<Option<_>>()? })
+        }
+        let (mut r, mut now, mut were) = (BinReader::new(b), BTreeMap::new(), BTreeMap::new());
+        for _ in 0..r.u32()? {
+            let e = r.u64()?;
+            now.insert(e, one(&mut r)?);
+            were.insert(e, (0..r.u32()?).map(|_| one(&mut r)).collect::<Option<_>>()?);
+        }
+        r.is_empty().then_some((now, were))
     }
 
     fn stakes_file(&self) -> PathBuf {
@@ -785,9 +808,8 @@ impl Chain {
                 Err(_) => return Ok(Verdict::Apart),
             },
         };
-        let w = self.weights(drawn_with(epoch_of(before.summary.global_slot))).ok_or("this node does not know yet whose stake locks this number")?;
-        let of = blind_seq::Weights { total: w.total, of: roster.iter().map(|m| w.of.get(m).copied().unwrap_or(0)).collect() };
-        com.certified_by(cert, &|m| of.reached(m)).map_err(why)?;
+        let w = self.votes_of(drawn_with(epoch_of(before.summary.global_slot)), roster).ok_or("this node does not know yet whose stake locks this number")?;
+        com.certified_by(cert, &|m| w.was_reached(m)).map_err(why)?;
         if !missed && self.ends && from < self.seen || !path.is_empty() && fork < self.floor() {
             return Err(format!("two locks at {from}: a quorum of the stake has locked another batch than the one this node saw locked"));
         }

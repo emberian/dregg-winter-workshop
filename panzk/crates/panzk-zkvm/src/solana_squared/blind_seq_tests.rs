@@ -234,6 +234,23 @@ fn a_lock_is_of_all_batches_up_to_the_one_voted_on() {
     assert_eq!(f.members[0].release(&f.com, &lock, &first, &above).unwrap().unwrap().member, 0);
 }
 
+/// The lock of 400, 100 and 200 of 1,000 stays one when the staker of 100 is convicted, though what is left of its votes is no quorum of the 900; and no new votes are gathered by the old table.
+#[test]
+fn a_lock_from_before_a_conviction_stays() {
+    let mut f = fix(0);
+    let b = f.batch(f.com.lane(7, 0), vec![]).0;
+    let (before, after) = ((1_000, vec![400, 200, 100, 300]), (900, vec![400, 200, 0, 300]));
+    f.com.weigh(7, Weights { total: before.0, of: before.1.clone(), before: vec![] });
+    let polka = f.prevote(&[0, 1, 2], 0, &b, None).unwrap();
+    let lock = f.precommit(&[0, 1, 2], &polka).unwrap();
+    f.com.weigh(7, Weights { total: after.0, of: after.1.clone(), before: vec![before] });
+    assert_eq!(f.com.locks(&lock, &b, &[]), Ok(()));
+    assert!(f.members[0].release(&f.com, &lock, &b, &[]).is_ok());
+    assert!(!f.com.reached(7, &[0, 1, 2].into()) && f.com.reached(7, &[0, 3].into()));
+    f.com.weigh(7, Weights { total: after.0, of: after.1, before: vec![] });
+    assert_eq!(f.com.locks(&lock, &b, &[]), Err(BlindError::Certificate("no quorum")));
+}
+
 #[test]
 fn orders_and_batches_refused() {
     let f = fix(0);

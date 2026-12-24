@@ -171,6 +171,9 @@ pub struct Committee {
 pub struct Weights {
     pub total: u64,
     pub of: Vec<u64>,
+    /// The same as it stood before each conviction since the table was made. Votes are gathered by what is left now. But a certificate that was gathered before stays one, also for who
+    /// checks it later: two that conflict cost more than a third of the stake whenever each was counted (Lean `Finality.Table.quorums_share_without`).
+    pub before: Vec<(u64, Vec<u64>)>,
 }
 
 impl Weights {
@@ -178,6 +181,12 @@ impl Weights {
     pub fn reached(&self, members: &BTreeSet<u32>) -> bool {
         let signed = members.iter().try_fold(0u64, |n, m| n.checked_add(*self.of.get(*m as usize)?));
         signed.is_some_and(|n| quorum(n, self.total))
+    }
+
+    /// Whether `members` are a quorum now, or were before somebody was convicted.
+    pub fn was_reached(&self, members: &BTreeSet<u32>) -> bool {
+        let by = |(total, of): &(u64, Vec<u64>)| Weights { total: *total, of: of.clone(), before: vec![] }.reached(members);
+        self.reached(members) || self.before.iter().any(by)
     }
 }
 
@@ -309,7 +318,11 @@ impl Committee {
 
     /// Whether `c` is a quorum's on its ballot.
     pub fn certified(&self, c: &Certificate) -> Result<(), BlindError> {
-        self.certified_by(c, &|members| self.reached(c.ballot.lane.seq, members))
+        let seq = c.ballot.lane.seq;
+        self.certified_by(c, &|members| match &self.weights {
+            None => self.reached(seq, members),
+            Some(w) => w.range(..=seq).next_back().is_some_and(|w| w.1.was_reached(members)),
+        })
     }
 
     /// The same where `reached` says who is a quorum: for a number of a history that the weights here are not of.
