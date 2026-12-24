@@ -200,7 +200,7 @@ theorem Test.told_val (H : Holds ε U s g) (R : Reach ε U C) {t : Test} {c : Bo
   · rename_i u v hu hv; cases h; exact Test.can_val H R hu hv
   · cases h
 
-theorem asked_ok (H : Holds ε U s g) (R : Reach ε U C) (sc : s.scoped = true) : ∀ {c : List Test} {r : Option (List Fact)}, asked U C s.cells c = some r →
+theorem asked_goes (H : Holds ε U s g) (R : Reach ε U C) (sc : s.scoped = true) : ∀ {c : List Test} {r : Option (List Fact)}, asked U C s.cells c = some r →
     (∀ t ∈ c, ∃ b, t.val g = some b) ∧ ((∀ l, r = some l → ∃ f ∈ l, f.holds ε) → ∃ t ∈ c, t.val g = some true) ∧ ∀ l, r = some l → ∀ f ∈ l, f.a.before s.given = true ∧ f.b.before s.given = true
   | [], r, h => by
     cases h
@@ -208,7 +208,7 @@ theorem asked_ok (H : Holds ε U s g) (R : Reach ε U C) (sc : s.scoped = true) 
   | t :: ts, r, h => by
     simp only [asked, Option.bind_eq_some_iff] at h
     obtain ⟨x, hx, y, hy, r', hr, h⟩ := h
-    obtain ⟨i1, i2, i3⟩ := asked_ok H R sc hr
+    obtain ⟨i1, i2, i3⟩ := asked_goes H R sc hr
     have tv := Test.can_val H R hx hy
     refine ⟨fun u hu => (List.mem_cons.1 hu).elim (fun e => e ▸ ⟨_, tv⟩) (i1 u), ?_⟩
     have tail : (∃ t ∈ ts, t.val g = some true) → ∃ u ∈ t :: ts, u.val g = some true := fun ⟨u, hu, q⟩ => ⟨u, List.mem_cons_of_mem _ hu, q⟩
@@ -357,7 +357,7 @@ section
 variable {S : Runtime} {ε : Env} {U : List Nat} {C : Nat → Nat} {g g' : GuestMem}
 
 /-- The memory is as the state says, and what is asked of where the handler began is so. -/
-structure Stands (S : Runtime) (ε : Env) (U : List Nat) (C : Nat → Nat) (a : Way) (g : GuestMem) : Prop where
+structure Stood (S : Runtime) (ε : Env) (U : List Nat) (C : Nat → Nat) (a : Way) (g : GuestMem) : Prop where
   holds : Holds ε U a.sym g
   ground : Ground ε U
   reach : Reach ε U C
@@ -368,11 +368,11 @@ structure Stands (S : Runtime) (ε : Env) (U : List Nat) (C : Nat → Nat) (a : 
 theorem Reach.grows {ε' : Env} {n : Nat} (h : Reach ε U C) (G : ε.Grows ε' n) : Reach ε' U C := by
   unfold Reach Env.at_ at *; rw [G.base, G.g0]; exact h
 
-theorem Stands.scoped {a : Way} (h : Stands S ε U C a g) : a.sym.scoped = true := by
+theorem Stood.scoped {a : Way} (h : Stood S ε U C a g) : a.sym.scoped = true := by
   have := h.tight; simp only [Trail.tight, Bool.and_eq_true] at this; exact this.1.1
 
-theorem want_ok {a : Way} {l : List Fact} (st : Stands S ε U C a g) (sc : ∀ f ∈ l, f.a.before a.sym.given = true ∧ f.b.before a.sym.given = true) (h : ∀ x ∈ (a.want l).2, x.met S ε U) :
-    (∃ f ∈ l, f.holds ε) ∧ Stands S ε U C (a.want l).1 g ∧ (a.want l).1.sym.given = a.sym.given := by
+theorem want_ok {a : Way} {l : List Fact} (st : Stood S ε U C a g) (sc : ∀ f ∈ l, f.a.before a.sym.given = true ∧ f.b.before a.sym.given = true) (h : ∀ x ∈ (a.want l).2, x.met S ε U) :
+    (∃ f ∈ l, f.holds ε) ∧ Stood S ε U C (a.want l).1 g ∧ (a.want l).1.sym.given = a.sym.given := by
   unfold Way.want at h ⊢
   split at h
   · rename_i c; rw [ite_eq_left c]; exact ⟨st.holds.facts l c, st, rfl⟩
@@ -541,13 +541,13 @@ theorem make_laid {s : Sym} (H : Holds ε U s g) {p t : Nat} {len : UInt64} {n :
   · exact say (u := .lit len) (List.mem_of_getElem? (i := 6) rfl)
   · exact say (w := .b8) (a := ixData + (20 + 8 * j)) (u := .old .b8 rProg (8 * j)) (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩))))
 
-theorem Stands.states {a : Way} (st : Stands S ε U C a g) {s : Sym} (H : Holds ε U s g') (sc : s.scoped = true) (e : s.given = a.sym.given) : Stands S ε U C { a with sym := s } g' := by
+theorem Stood.states {a : Way} (st : Stood S ε U C a g) {s : Sym} (H : Holds ε U s g') (sc : s.scoped = true) (e : s.given = a.sym.given) : Stood S ε U C { a with sym := s } g' := by
   have t := st.tight; simp only [Trail.tight, Bool.and_eq_true] at t
   exact ⟨H, st.ground, st.reach, st.log, st.evs, by simp only [Trail.tight, Bool.and_eq_true]; rw [e]; exact ⟨⟨sc, t.1.2⟩, t.2⟩⟩
 
-theorem make_ok (Y : SystemDoes S) {a : Way} (st : Stands S ε U C a g) {p t : Nat} {v x y : V} {len : UInt64} {two : Bool} (h : toMake U a.sym.cells = some (p, t, v, len, two)) (hx : Sym.look .b8 p aLamports a.sym.cells = some x)
+theorem make_ok (Y : SystemDoes S) {a : Way} (st : Stood S ε U C a g) {p t : Nat} {v x y : V} {len : UInt64} {two : Bool} (h : toMake U a.sym.cells = some (p, t, v, len, two)) (hx : Sym.look .b8 p aLamports a.sym.cells = some x)
     (hy : Sym.look .b8 t aLamports a.sym.cells = some y) {vs : List UInt64} (hvs : vals g [lit ixAt, lit infosAt, at_ createF.cMetas, lit signersAt, 1] = some vs) {m : GuestMem} (hs : S sysInvoke vs g = some (0, m)) :
-    Stands S ε U C { a with sym := { a.sym.lose (makeOuts p t len.toNat two) with cells := makeCells p t len two x y v ++ (a.sym.lose (makeOuts p t len.toNat two)).cells } } m := by
+    Stood S ε U C { a with sym := { a.sym.lose (makeOuts p t len.toNat two) with cells := makeCells p t len two x y v ++ (a.sym.lose (makeOuts p t len.toNat two)).cells } } m := by
   have H := st.holds
   have sc1 := st.scoped; simp only [Sym.scoped, Bool.and_eq_true] at sc1
   unfold toMake at h
@@ -627,8 +627,8 @@ theorem make_ok (Y : SystemDoes S) {a : Way} (st : Stands S ε U C a g) {p t : N
     · cases h
   · cases h
 
-theorem found_ok_ (T : Tidy' S) {a b : Way} {us : List V} (h : a.found U us = some b) (st : Stands S ε U C a g) {m : GuestMem} (hs : S sysFindPda (us.map (V.val ε)) g = some (0, m)) :
-    ∃ ε', ε.Grows ε' a.sym.given ∧ a.sym.given ≤ b.sym.given ∧ Stands S ε' U C b m := by
+theorem found_ok_ (T : Tidy' S) {a b : Way} {us : List V} (h : a.found U us = some b) (st : Stood S ε U C a g) {m : GuestMem} (hs : S sysFindPda (us.map (V.val ε)) g = some (0, m)) :
+    ∃ ε', ε.Grows ε' a.sym.given ∧ a.sym.given ≤ b.sym.given ∧ Stood S ε' U C b m := by
   have H := st.holds
   have t := st.tight; simp only [Trail.tight, Bool.and_eq_true] at t
   have sc1 := st.scoped; simp only [Sym.scoped, Bool.and_eq_true] at sc1
@@ -674,8 +674,8 @@ theorem found_ok_ (T : Tidy' S) {a b : Way} {us : List V} (h : a.found U us = so
   · cases h
 
 /-- **What is so after a call**, wherever it was made. -/
-theorem after_ok (T : Tidy' S) (Y : SystemDoes S) {a b : Way} {name : UInt32} {args : List E} {us : List V} (h : a.after U name args us = some b) (st : Stands S ε U C a g) (hv : vals g args = some (us.map (V.val ε))) {m : GuestMem}
-    (hs : S name (us.map (V.val ε)) g = some (0, m)) (r : Runs S statements [.sys name args] g m) : ∃ ε', ε.Grows ε' a.sym.given ∧ a.sym.given ≤ b.sym.given ∧ Stands S ε' U C b m := by
+theorem after_ok (T : Tidy' S) (Y : SystemDoes S) {a b : Way} {name : UInt32} {args : List E} {us : List V} (h : a.after U name args us = some b) (st : Stood S ε U C a g) (hv : vals g args = some (us.map (V.val ε))) {m : GuestMem}
+    (hs : S name (us.map (V.val ε)) g = some (0, m)) (r : Runs S statements [.sys name args] g m) : ∃ ε', ε.Grows ε' a.sym.given ∧ a.sym.given ≤ b.sym.given ∧ Stood S ε' U C b m := by
   unfold Way.after at h
   split at h
   · rename_i et
@@ -708,8 +708,8 @@ theorem after_ok (T : Tidy' S) (Y : SystemDoes S) {a b : Way} {name : UInt32} {a
     · cases h
 
 /-- **Where what a way needs is so, the statement goes through**, and the memory is as the state at the end of the way says. -/
-theorem walk_goes (T : Tidy' S) (Y : SystemDoes S) : ∀ (n d : Nat) (s : Stm) {a b : Way} {l : List Need} {ε : Env} {g : GuestMem}, walk U C n d s a = some (b, l) → Stands S ε U C a g →
-    (∀ ε', ε.Grows ε' a.sym.given → ∀ x ∈ l, x.met S ε' U) → ∃ ε' g', ε.Grows ε' a.sym.given ∧ a.sym.given ≤ b.sym.given ∧ Thru S d s g g' ∧ Stands S ε' U C b g'
+theorem walk_goes (T : Tidy' S) (Y : SystemDoes S) : ∀ (n d : Nat) (s : Stm) {a b : Way} {l : List Need} {ε : Env} {g : GuestMem}, walk U C n d s a = some (b, l) → Stood S ε U C a g →
+    (∀ ε', ε.Grows ε' a.sym.given → ∀ x ∈ l, x.met S ε' U) → ∃ ε' g', ε.Grows ε' a.sym.given ∧ a.sym.given ≤ b.sym.given ∧ Thru S d s g g' ∧ Stood S ε' U C b g'
   | 0, _, _, _, _, _, _, _, h, _, _ => by cases h
   | n + 1, d, s, a, b, l, ε, g, h, st, met => by
     have IH := fun d s {a b l ε g} => @walk_goes T Y n d s a b l ε g
@@ -717,7 +717,7 @@ theorem walk_goes (T : Tidy' S) (Y : SystemDoes S) : ∀ (n d : Nat) (s : Stm) {
     have R := st.reach
     -- One part after another.
     have two : ∀ {d1 d2 : Nat} {x y : Stm} {m : Way × List Need} {b : Way × List Need}, walk U C n d1 x a = some m → walk U C n d2 y m.1 = some b → (∀ ε', ε.Grows ε' a.sym.given → ∀ x ∈ m.2 ++ b.2, x.met S ε' U) →
-        ∃ ε1 g1 ε2 g2, Thru S d1 x g g1 ∧ Stands S ε1 U C m.1 g1 ∧ Thru S d2 y g1 g2 ∧ ε.Grows ε2 a.sym.given ∧ a.sym.given ≤ b.1.sym.given ∧ Stands S ε2 U C b.1 g2 := by
+        ∃ ε1 g1 ε2 g2, Thru S d1 x g g1 ∧ Stood S ε1 U C m.1 g1 ∧ Thru S d2 y g1 g2 ∧ ε.Grows ε2 a.sym.given ∧ a.sym.given ≤ b.1.sym.given ∧ Stood S ε2 U C b.1 g2 := by
       intro d1 d2 x y m b h1 h2 met
       obtain ⟨ε1, g1, G1, le1, r1, st1⟩ := IH d1 x h1 st fun ε' G x hx => met ε' G x (List.mem_append_left _ hx)
       obtain ⟨ε2, g2, G2, le2, r2, st2⟩ := IH d2 y h2 st1 fun ε' G x hx => met ε' (G1.trans G le1) x (List.mem_append_right _ hx)
@@ -831,7 +831,7 @@ theorem walk_goes (T : Tidy' S) (Y : SystemDoes S) : ∀ (n d : Nat) (s : Stm) {
         rename_i ts hts
         simp only [Option.bind_eq_some_iff] at h
         obtain ⟨r, hr, h⟩ := h
-        obtain ⟨k1, k2, k3⟩ := asked_ok H R st.scoped hr
+        obtain ⟨k1, k2, k3⟩ := asked_goes H R st.scoped hr
         have ch : (Stm.unless t b').chain = some (t :: ts) := by simp only [Stm.chain, hts, Option.map_some]
         split at h
         · cases h
@@ -853,7 +853,7 @@ theorem walk_goes (T : Tidy' S) (Y : SystemDoes S) : ∀ (n d : Nat) (s : Stm) {
         split at h
         · cases h
         · rename_i c ps hps
-          have sta : Stands S ε U C { a with picks := ps } g := ⟨H, st.ground, R, st.log, st.evs, st.tight⟩
+          have sta : Stood S ε U C { a with picks := ps } g := ⟨H, st.ground, R, st.log, st.evs, st.tight⟩
           have sc : ∀ f ∈ [(⟨t.op, x, y, c⟩ : Fact)], f.a.before a.sym.given = true ∧ f.b.before a.sym.given = true := fun f hf => by
             cases List.mem_singleton.1 hf; exact ⟨sym_before st.scoped (E.can_sym hx), sym_before st.scoped (E.can_sym hy)⟩
           have tv := Test.can_val H R hx hy
@@ -933,7 +933,7 @@ theorem begins_reach (B : Began g0 g c A L D l) (W : Whole g D l) (lt : ∀ i �
     exact below_readable B.flat hy (by omega) (by omega) (.inl (by omega))
 
 theorem begins_stands (B : Began g0 g c A L D l) (W : Whole g D l) (lt : ∀ i ∈ K, i < c) (q : SameOf K A who) (picks : List Bool) :
-    Stands S ⟨baseOf A D l, extOf L, fun _ => 0, g⟩ (regionsOf K who) (capOf l) ⟨begins K who, [], [], picks⟩ g := by
+    Stood S ⟨baseOf A D l, extOf L, fun _ => 0, g⟩ (regionsOf K who) (capOf l) ⟨begins K who, [], [], picks⟩ g := by
   have few := B.walked.few
   refine ⟨begins_holds B.flat B.walked lt q, ⟨fun r hr h1 h2 => ?_, fun r hr h1 h2 => ?_⟩, begins_reach B W lt, fun _ h => (by cases h), fun _ h => (by cases h), ?_⟩
   · rcases mem_regionsOf.1 hr with rfl | rfl | rfl | ⟨i, hi, -, rfl⟩
@@ -959,7 +959,7 @@ theorem begins_stands (B : Began g0 g c A L D l) (W : Whole g D l) (lt : ∀ i �
 theorem begins_goes (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) (lt : ∀ i ∈ K, i < c) (q : SameOf K A who) {n d : Nat} {h : Stm} {picks : List Bool} {b : Way} {ns : List Need}
     (e : walk (regionsOf K who) (capOf l) n d h ⟨begins K who, [], [], picks⟩ = some (b, ns))
     (met : ∀ ε, ε.base = baseOf A D l → ε.ext = extOf L → ε.g0 = g → Reach ε (regionsOf K who) (capOf l) → ∀ x ∈ ns, x.met S ε (regionsOf K who)) :
-    ∃ ε g', ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧ Thru S d h g g' ∧ Stands S ε (regionsOf K who) (capOf l) b g' := by
+    ∃ ε g', ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧ Thru S d h g g' ∧ Stood S ε (regionsOf K who) (capOf l) b g' := by
   have st := begins_stands (S := S) B W lt q picks
   obtain ⟨ε', g', G, -, r, st'⟩ := walk_goes T Y n d h e st fun ε' G x hx => met ε' G.base G.ext G.g0 (st.reach.grows G) x hx
   exact ⟨ε', g', G.base, G.ext, G.g0, r, st'⟩
@@ -984,8 +984,8 @@ structure Serves (S : Runtime) : Prop where
     ∃ g', S sysKeccak [.ofNat slices, .ofNat l.length, out] g = some (0, g')
   /-- `sol_get_clock_sysvar` copies the 40 bytes of the bank's clock, which each bank has. -/
   clock : ∀ {g : GuestMem}, Flat g → (∃ y, wd g (heap + 32760) = some y) → ∃ g', S sysClock [.ofNat clockAt] g = some (0, g')
-  /-- `sol_memcpy_`, of two places that have nothing in common. -/
-  copy : ∀ {g : GuestMem} {a b n : UInt64}, Flat g → Readable g a n.toNat → Readable g b n.toNat → a.toNat + n.toNat ≤ b.toNat ∨ b.toNat + n.toNat ≤ a.toNat → ∃ g', S sysMemcpy [a, b, n] g = some (0, g')
+  /-- `sol_memcpy_`, of two places that have nothing in common, to one that is not the program's text. -/
+  copy : ∀ {g : GuestMem} {a b n : UInt64}, Flat g → n = 0 ∨ 2 ^ 32 ≤ a.toNat → Readable g a n.toNat → Readable g b n.toNat → a.toNat + n.toNat ≤ b.toNat ∨ b.toNat + n.toNat ≤ a.toNat → ∃ g', S sysMemcpy [a, b, n] g = some (0, g')
   /-- `sol_memset_`. -/
   fill : ∀ {g : GuestMem} {a x n : UInt64}, Flat g → Readable g a n.toNat → 2 ^ 32 ≤ a.toNat → ∃ g', S sysMemset [a, x, n] g = some (0, g')
 
@@ -1198,8 +1198,8 @@ theorem Thru.of_list : ∀ {s : Stm} {g : GuestMem}, Thrus S d s.list g g' → T
   | .seq _ _, _, ⟨_, h1, h2⟩ => h1.seq (Thru.of_list h2)
   | .skip, _, ⟨_, h, e⟩ | .st .., _, ⟨_, h, e⟩ | .sys .., _, ⟨_, h, e⟩ | .refuse _, _, ⟨_, h, e⟩ | .unless .., _, ⟨_, h, e⟩ | .loop .., _, ⟨_, h, e⟩ | .call _, _, ⟨_, h, e⟩ | .raw _, _, ⟨_, h, e⟩ | .ask .., _, ⟨_, h, e⟩ | .ite .., _, ⟨_, h, e⟩ => by cases e; exact h
 
-theorem walks_goes (T : Tidy' S) (Y : SystemDoes S) {n : Nat} : ∀ (ss : List Stm) {a b : Way} {l : List Need} {ε : Env} {g : GuestMem}, walks U C n d ss a = some (b, l) → Stands S ε U C a g →
-    (∀ ε', ε.Grows ε' a.sym.given → ∀ x ∈ l, x.met S ε' U) → ∃ ε' g', ε.Grows ε' a.sym.given ∧ a.sym.given ≤ b.sym.given ∧ Thrus S d ss g g' ∧ Stands S ε' U C b g'
+theorem walks_goes (T : Tidy' S) (Y : SystemDoes S) {n : Nat} : ∀ (ss : List Stm) {a b : Way} {l : List Need} {ε : Env} {g : GuestMem}, walks U C n d ss a = some (b, l) → Stood S ε U C a g →
+    (∀ ε', ε.Grows ε' a.sym.given → ∀ x ∈ l, x.met S ε' U) → ∃ ε' g', ε.Grows ε' a.sym.given ∧ a.sym.given ≤ b.sym.given ∧ Thrus S d ss g g' ∧ Stood S ε' U C b g'
   | [], _, _, _, ε, g, h, st, _ => by cases h; exact ⟨ε, g, .refl _ _, Nat.le_refl _, rfl, st⟩
   | s :: k, a, b, l, ε, g, h, st, met => by
     simp only [walks, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
@@ -1209,10 +1209,10 @@ theorem walks_goes (T : Tidy' S) (Y : SystemDoes S) {n : Nat} : ∀ (ss : List S
     obtain ⟨ε2, g2, G2, le2, r2, st2⟩ := walks_goes T Y k h2 st1 fun ε' G x hx => met ε' (G1.trans G le1) x (List.mem_append_right _ hx)
     exact ⟨ε2, g2, G1.trans G2 le1, Nat.le_trans le1 le2, ⟨g1, r1, r2⟩, st2⟩
 
-theorem Stands.pick {a : Way} (st : Stands S ε U C a g) (ps : List Bool) : Stands S ε U C { a with picks := ps } g := ⟨st.holds, st.ground, st.reach, st.log, st.evs, st.tight⟩
+theorem Stood.pick {a : Way} (st : Stood S ε U C a g) (ps : List Bool) : Stood S ε U C { a with picks := ps } g := ⟨st.holds, st.ground, st.reach, st.log, st.evs, st.tight⟩
 
 /-- After something that wrote no more than `outs`. -/
-theorem Stands.wrote {a : Way} (st : Stands S ε U C a g) {outs : List Span} (H : Holds ε U (a.sym.lose outs) g') (ps : List Bool) : Stands S ε U C (a.loose outs ps) g' := by
+theorem Stood.wrote {a : Way} (st : Stood S ε U C a g) {outs : List Span} (H : Holds ε U (a.sym.lose outs) g') (ps : List Bool) : Stood S ε U C (a.loose outs ps) g' := by
   have t := st.tight; simp only [Trail.tight, Bool.and_eq_true] at t
   exact ⟨H, st.ground, st.reach, st.log, st.evs, by simp only [Trail.tight, Bool.and_eq_true]; exact ⟨⟨lose_scoped t.1.1, t.1.2⟩, t.2⟩⟩
 
@@ -1224,8 +1224,8 @@ theorem Holds.learn {s : Sym} (H : Holds ε U s g) : ∀ {ws : List (Nat × V)},
 theorem knows_goes (T : Tidy' S) (Y : SystemDoes S) {n : Nat} {ss : List Stm} {a s0 b : Way} {outs : List Span} {ps : List Bool} {ws : List (Nat × V)} {ns : List Need} (fit : outs.all (·.fits U) = true)
     (same : s0.log = a.log ∧ s0.evs = a.evs ∧ s0.sym.facts = a.sym.facts ∧ s0.sym.given = a.sym.given) (ta : Trail.tight ⟨⟨a.sym, a.log, []⟩, a.evs⟩ = true) (e : walks U C n d ss { s0 with picks := ps } = some (b, ns))
     (w : within outs a.sym.cells b.sym.cells = true) (h0 : ws = [] ∨ 0 ∈ U) (kn : (ws.all fun x => decide (x.1 + 8 ≤ 32768) && x.2.before a.sym.given && decide (Sym.look .b8 0 x.1 b.sym.cells = some x.2)) = true)
-    (st : Stands S ε U C s0 g) (met : ∀ ε', ε.Grows ε' a.sym.given → ∀ x ∈ ns, x.met S ε' U) :
-    ∃ ε' g', ε.Grows ε' a.sym.given ∧ Thrus S d ss g g' ∧ Stands S ε' U C (a.knows outs ws []) g' := by
+    (st : Stood S ε U C s0 g) (met : ∀ ε', ε.Grows ε' a.sym.given → ∀ x ∈ ns, x.met S ε' U) :
+    ∃ ε' g', ε.Grows ε' a.sym.given ∧ Thrus S d ss g g' ∧ Stood S ε' U C (a.knows outs ws []) g' := by
   obtain ⟨s1, s2, s3, s4⟩ := same
   obtain ⟨ε', g', G, -, r, st'⟩ := walks_goes T Y ss e (st.pick ps) fun ε' G => met ε' (by rw [← s4]; exact G)
   have G : ε.Grows ε' a.sym.given := by rw [← s4]; exact G
@@ -1250,8 +1250,8 @@ theorem knows_goes (T : Tidy' S) (Y : SystemDoes S) {n : Nat} {ss : List Stm} {a
 
 /-- The same, where nothing is known of them at either end. -/
 theorem loose_goes (T : Tidy' S) (Y : SystemDoes S) {n : Nat} {ss : List Stm} {a b : Way} {outs : List Span} {ps : List Bool} {ns : List Need} (fit : outs.all (·.fits U) = true) (e : walks U C n d ss (a.loose outs ps) = some (b, ns))
-    (w : within outs a.sym.cells b.sym.cells = true) (st : Stands S ε U C (a.loose outs []) g) (met : ∀ ε', ε.Grows ε' a.sym.given → ∀ x ∈ ns, x.met S ε' U) :
-    ∃ ε' g', ε.Grows ε' a.sym.given ∧ Thrus S d ss g g' ∧ Stands S ε' U C (a.loose outs []) g' := by
+    (w : within outs a.sym.cells b.sym.cells = true) (st : Stood S ε U C (a.loose outs []) g) (met : ∀ ε', ε.Grows ε' a.sym.given → ∀ x ∈ ns, x.met S ε' U) :
+    ∃ ε' g', ε.Grows ε' a.sym.given ∧ Thrus S d ss g g' ∧ Stood S ε' U C (a.loose outs []) g' := by
   have t := st.tight; simp only [Trail.tight, Sym.scoped, Way.loose, Sym.lose, List.all_append, Bool.and_eq_true] at t
   exact knows_goes T Y (a := a) (s0 := a.loose outs []) (ps := ps) (ws := []) fit ⟨rfl, rfl, rfl, rfl⟩ (by simp only [Trail.tight, Sym.scoped, Bool.and_eq_true]; exact ⟨⟨⟨t.1.1.1.2, t.1.1.2⟩, t.1.2⟩, t.2⟩) e w (.inl rfl) rfl st met
 
@@ -1438,22 +1438,22 @@ structure SignedBy (S : Runtime) (I : Dg) (g : GuestMem) (t : Nat) : Prop where
     l'.map (fun y => bytesAt g y.1 y.2.toNat) = l.map (fun y => bytesAt u y.1 y.2.toNat) ++ [bytesAt u' (.ofNat bumpAt) 1]
 
 /-- **The System program does what it is asked**, by the program with the address `I`. This is Agave 4.3 as `SystemDoes` has it, for the other direction: `system_processor.rs` refuses a transfer from an account that does not sign, that has data
-or not the lamports; an account that is made has to sign, to be the System program's and empty, and to be no longer than 10 MiB; `cpi.rs` that an account may grow by 10,240 bytes, that the program invoked is among
+or not the lamports; an account that is made has to sign, to be the System program's and empty, and to be no longer than 10 MiB; `cpi.rs` that an account may grow by 10,240 bytes, which the input has room for behind each, that the program invoked is among
 the accounts, and that who signs and is written in the invocation was given so, or is an address of the program whose seeds are shown (`SignedBy`). It also wants the caller to be no deeper than
 the fourth of a chain of calls, which no memory says: this is of a program that a transaction calls itself. `CreateAccountAllowPrefund` is behind a feature of its name: `create` and
 `createFree` are so where that is active. -/
 structure Pays (S : Runtime) (I : Dg) : Prop where
-  transfer : ∀ {g : GuestMem} {a b : Nat} {n x y : UInt64}, Flat g → (∃ y, wd g (heap + 32760) = some y) → SystemThere g → ToSystem g ixAt metasAt ixData 2 12 → Named g metasAt infosAt 0 a 1 → Named g metasAt infosAt 1 b 0 →
+  transfer : ∀ {g : GuestMem} {a b : Nat} {n x y : UInt64}, Flat g → (∃ y, wd g (heap + 32760) = some y) → SystemThere g → wd g ixAt = some (.ofNat systemId) → ToSystem g ixAt metasAt ixData 2 12 → Named g metasAt infosAt 0 a 1 → Named g metasAt infosAt 1 b 0 →
     Apart a b → Says g .b4 ixData 2 → Says g .b8 (ixData + 4) n → Plain g a → g.load .b1 (.ofNat (a + aSigner)) = some 1 → g.load .b1 (.ofNat (b + aWritable)) = some 1 →
     (∃ z, wd g (b + aLen) = some z ∧ Readable g (.ofNat b) (aData + z.toNat)) → wd g (a + aLamports) = some x → wd g (b + aLamports) = some y → n.toNat ≤ x.toNat → y.toNat + n.toNat < 2 ^ 64 →
     ∃ g', S sysInvoke [.ofNat ixAt, .ofNat infosAt, 2, .ofNat signersAt, 0] g = some (0, g')
-  create : ∀ {g : GuestMem} {t p : Nat} {n sp x y : UInt64} {o : Nat → UInt64}, Flat g → (∃ y, wd g (heap + 32760) = some y) → SystemThere g → ToSystem g ixAt metasAt ixData 2 52 → Named g metasAt infosAt 0 t 1 →
-    Named g metasAt infosAt 1 p 1 → Apart p t → Says g .b4 ixData 13 → Says g .b8 (ixData + 4) n → Says g .b8 (ixData + 12) sp → (∀ j, j < 4 → Says g .b8 (ixData + (20 + 8 * j)) (o j)) → sp.toNat ≤ growth →
-    Plain g t → SignedBy S I g t → Plain g p → g.load .b1 (.ofNat (p + aSigner)) = some 1 → wd g (p + aLamports) = some x → wd g (t + aLamports) = some y → n.toNat ≤ x.toNat → y.toNat + n.toNat < 2 ^ 64 →
+  create : ∀ {g : GuestMem} {t p : Nat} {n sp x y : UInt64} {o : Nat → UInt64}, Flat g → (∃ y, wd g (heap + 32760) = some y) → SystemThere g → wd g ixAt = some (.ofNat systemId) → ToSystem g ixAt metasAt ixData 2 52 → Named g metasAt infosAt 0 t 1 →
+    Named g metasAt infosAt 1 p 1 → p + aData ≤ t ∨ t + aData + sp.toNat ≤ p → Says g .b4 ixData 13 → Says g .b8 (ixData + 4) n → Says g .b8 (ixData + 12) sp → (∀ j, j < 4 → Says g .b8 (ixData + (20 + 8 * j)) (o j)) → sp.toNat ≤ growth →
+    Plain g t → SignedBy S I g t → Readable g (.ofNat t) (aData + sp.toNat) → Plain g p → g.load .b1 (.ofNat (p + aSigner)) = some 1 → wd g (p + aLamports) = some x → wd g (t + aLamports) = some y → n.toNat ≤ x.toNat → y.toNat + n.toNat < 2 ^ 64 →
     ∃ g', S sysInvoke [.ofNat ixAt, .ofNat infosAt, 2, .ofNat signersAt, 1] g = some (0, g')
-  createFree : ∀ {g : GuestMem} {t : Nat} {sp : UInt64} {o : Nat → UInt64}, Flat g → (∃ y, wd g (heap + 32760) = some y) → SystemThere g → ToSystem g ixAt metasAt ixData 1 52 → Named g metasAt infosAt 0 t 1 →
+  createFree : ∀ {g : GuestMem} {t : Nat} {sp : UInt64} {o : Nat → UInt64}, Flat g → (∃ y, wd g (heap + 32760) = some y) → SystemThere g → wd g ixAt = some (.ofNat systemId) → ToSystem g ixAt metasAt ixData 1 52 → Named g metasAt infosAt 0 t 1 →
     Says g .b4 ixData 13 → Says g .b8 (ixData + 4) 0 → Says g .b8 (ixData + 12) sp → (∀ j, j < 4 → Says g .b8 (ixData + (20 + 8 * j)) (o j)) → sp.toNat ≤ growth → Plain g t → SignedBy S I g t →
-    ∃ g', S sysInvoke [.ofNat ixAt, .ofNat infosAt, 1, .ofNat signersAt, 1] g = some (0, g')
+    Readable g (.ofNat t) (aData + sp.toNat) → ∃ g', S sysInvoke [.ofNat ixAt, .ofNat infosAt, 1, .ofNat signersAt, 1] g = some (0, g')
 
 /-- **What an account costs**: `sol_get_rent_sysvar` copies the bank's rent, which is the lamports a byte for a year, `rate`, and the years that make an account exempt, `years`, a float that has been 2.0 and is 1.0 with
 twice the rate (SIMD-0194). -/
@@ -1495,7 +1495,7 @@ theorem Plain.of {g g0 : GuestMem} {a : Nat} (k : ∀ w o, o + size w ≤ aData 
 
 /-- **The account is made**, where it is nobody's at an address of this program's, and who pays has what it costs. -/
 theorem make_met {I : Dg} (Py : Pays S I) (Sv : Serves S) (T : Tidy' S) (R : Reach ε U C) (gd : Ground ε U) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {p t z r1 q n : Nat} {v : V} (u1 : r1 ∈ U) (up : rProg ∈ U)
-    (k1 : aKey + 32 ≤ C r1) (kp : 32 ≤ C rProg) (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) (bt : ε.base t < 2 ^ 41) (bp : ε.base p < 2 ^ 41)
+    (k1 : aKey + 32 ≤ C r1) (kp : 32 ≤ C rProg) (ct : C t = room t) (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) (bt : ε.base t < 2 ^ 41) (bp : ε.base p < 2 ^ 41)
     (hI : dgOf ε.g0 (ε.at_ rProg 0) = I) (d : Derived S I [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), leB n (v.val ε)] (dgOf ε.g0 (.ofNat (ε.base t + aKey))))
     (sys : input ≤ ε.base z ∧ ε.base z < 2 ^ 41 ∧ ∀ j, j < 4 → wd ε.g0 (ε.base z + (aKey + 8 * j)) = some 0) (pt : Plain ε.g0 (ε.base t)) (pp : Plain ε.g0 (ε.base p)) (sg : ε.g0.load .b1 (.ofNat (ε.base p + aSigner)) = some 1)
     {x y : UInt64} (hx : wd ε.g0 (ε.base p + aLamports) = some x) (hy : wd ε.g0 (ε.base t + aLamports) = some y) {ok : List Call → V → Bool → Bool}
@@ -1567,13 +1567,20 @@ theorem make_met {I : Dg} (Py : Pays S I) (Sv : Serves S) (T : Tidy' S) (R : Rea
           have whole := R.whole H.lay.heap h0 c0 H.flat H.frame.rd
           have a3 : aLamports = 72 := rfl
           have pay := pays _ _ _ hok lg
+          have id_ : wd g ixAt = some (.ofNat systemId) := hw (p := ixAt) (v := .lit (.ofNat systemId)) (by decide) (by decide) (by
+            have := List.all_eq_true.mp words (.b8, ixAt, .lit (.ofNat systemId)) (List.mem_of_getElem? (i := 0) rfl)
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at this; exact this.1)
+          have grows : Readable g (.ofNat (ε.base t')) (aData + len.toNat) := by
+            have gr : growth = 10240 := rfl
+            unfold Readable; rw [H.frame.rd]
+            exact R.bytes (r := t') (o := 0) (n := aData + len.toNat) ut (by rw [ct, rm t1 t2]; omega)
           rcases hn with rfl | rfl
           · rw [ite_eq_left (by decide)] at pay
-            exact Py.create H.flat whole there ins nt np (by unfold Apart; omega) s13 sn ssp sow small (plain lowt bt pt) who (plain lowp bp pp) ((kept (by omega) (by have : aSigner = 1 := rfl; omega)).trans sg)
+            exact Py.create H.flat whole there id_ ins nt np (by have gr : growth = 10240 := rfl; omega) s13 sn ssp sow small (plain lowt bt pt) who grows (plain lowp bp pp) ((kept (by omega) (by have : aSigner = 1 := rfl; omega)).trans sg)
               ((kept (w := .b8) (by omega) (by omega)).trans hx) ((kept (w := .b8) (by omega) (by omega)).trans hy) pay.1 pay.2
           · rw [ite_eq_right (by decide)] at pay
             rw [pay] at sn
-            exact Py.createFree H.flat whole there ins nt s13 sn ssp sow small (plain lowt bt pt) who
+            exact Py.createFree H.flat whole there id_ ins nt s13 sn ssp sow small (plain lowt bt pt) who grows
         · cases hm
       · cases hm
     · cases e
@@ -1669,7 +1676,8 @@ theorem send_met {I : Dg} (Py : Pays S I) (R : Reach ε U C) (gd : Ground ε U) 
             have := say (u := .low .b4 (.lit 2)) (List.mem_of_getElem? (i := 5) rfl); rwa [show (V.low .b4 (.lit 2)).val ε = lowOf .b4 2 from rfl, two4] at this
           have lamw : ∀ {r : Nat} {u : V}, r ∈ U → 1 ≤ r ∧ r ≤ 32 → C r = room r → Sym.look .b8 r aLamports s.cells = some u → wd g (ε.base r + aLamports) = some (u.val ε) := fun hr r1 cr l =>
             H.word R (w := .b8) hr (by rw [rm r1]; decide) (by rw [cr, rm r1]; decide) l
-          refine Py.transfer H.flat (R.whole H.lay.heap h0 c0 H.flat H.frame.rd) ⟨_, lowz, by omega, fun j hj => (z4 j hj).2 _ (sys j hj)⟩ ins (nam 0 p' 1 (.inl ⟨rfl, rfl, rfl⟩)) (nam 1 t' 0 (.inr ⟨rfl, rfl, rfl⟩))
+          refine Py.transfer H.flat (R.whole H.lay.heap h0 c0 H.flat H.frame.rd) ⟨_, lowz, by omega, fun j hj => (z4 j hj).2 _ (sys j hj)⟩
+            (H.hword (v := .lit (.ofNat systemId)) R h0 c0 (by decide) (by decide) (words _ (List.mem_of_getElem? (i := 0) rfl)).1) ins (nam 0 p' 1 (.inl ⟨rfl, rfl, rfl⟩)) (nam 1 t' 0 (.inr ⟨rfl, rfl, rfl⟩))
             (by unfold Apart; omega) s2 (say (List.mem_of_getElem? (i := 6) rfl)) ⟨fun j hj => (p4 j hj).1 _ (pp.owner j hj), p3 _ pp.empty, p2 _ pp.writable⟩ (p1 _ sg) (t2 _ wt) ⟨len, t3 _ lt, ?_⟩
             (lamw hp.1 ⟨hp.2.1, hp.2.2.1⟩ hp.2.2.2 hx) (lamw ht.1 ⟨ht.2.1, ht.2.2.1⟩ ht.2.2.2 hy) n1 n2
           unfold Readable; rw [H.frame.rd]
@@ -1730,7 +1738,7 @@ theorem no_copy_met (Sv : Serves S) {x : Need} (e : x.isNoCopy = true) : x.met S
     split at e
     · rename_i a b n
       have e := of_decide_eq_true e; subst e
-      exact fun _ _ g H => Sv.copy H.flat (fun _ h => absurd h (Nat.not_lt_zero _)) (fun _ h => absurd h (Nat.not_lt_zero _)) (by show _ + 0 ≤ _ ∨ _ + 0 ≤ _; omega)
+      exact fun _ _ g H => Sv.copy H.flat (.inl rfl) (fun _ h => absurd h (Nat.not_lt_zero _)) (fun _ h => absurd h (Nat.not_lt_zero _)) (by show _ + 0 ≤ _ ∨ _ + 0 ≤ _; omega)
     · cases e
 
 theorem rent_met {rate years : UInt64} (Rn : Rents S rate years) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {x : Need} (e : x.isRent = true) : x.met S ε U := by

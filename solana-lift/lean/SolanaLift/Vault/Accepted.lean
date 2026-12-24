@@ -15,7 +15,7 @@ read off the chain before they send it. Nobody else has to do anything, or to si
 * `deposit_accepted`: a deposit goes through, for whoever has the lamports and what the entry's record costs. That somebody sent lamports to the record's address before does not stop it.
 * `escape_accepted`: an account of the last state of a frozen vault is paid at its own address, with nobody's help: the account may itself send it, and make the record of the places if that is not there.
 
-Each ends in `Thru`: with enough rounds the evaluation is `ok`. What the instruction did is said of the same run by `freeze_acts`, `reclaim_acts`, `claim_acts`, `deposit_acts` and `escape_acts`.
+Each ends in `Thru`: with enough rounds the evaluation is `ok`. `Carried` makes a transaction of it, and one more step of the program's life. What the instruction did is said of the same run by `freeze_acts`, `reclaim_acts`, `claim_acts`, `deposit_acts` and `escape_acts`.
 
 The runtime has two more questions than the program: the accounts that are written have to be given as writable, and one that holds lamports at the end has to hold what its size costs. Both are asked after the run,
 of the transaction.
@@ -139,6 +139,13 @@ theorem word_at (Sv : Serves S) (T : Tidy' S) (W : Whole g D l) (B : Began g0 g 
   have d' : Derived S (dgOf ε.g0 (ε.at_ rProg 0)) [tagB name, dgB (dgOf ε.g0 (ε.at_ (v + 1) aKey)), leB n (u.val ε)] (dg4 fun j => wAt g (.ofNat (A r + aKey) + .ofNat (8 * j))) := by rw [h1, h2, key]; exact d
   exact word_met Sv T R (mem_regionsOf.2 (.inl rfl)) c0 hv' (mem_regionsOf.2 (.inr (.inr (.inl rfl)))) (by rw [cap]; exact ak) cp (by rw [bv]; omega) bp words d' e
 
+/-- The number of the instruction is where it was. -/
+def tagHeld (b : Way) : Bool := Sym.look .b8 0 (tagAt - heap) b.sym.cells = some (.old .b8 0 (tagAt - heap))
+theorem tag_held {S : Runtime} {U : List Nat} {C : Nat → Nat} {b : Way} {g' : GuestMem} (st : Stood S ε U C b g') (e0 : ε.g0 = g) (h0 : 0 ∈ U) (c0 : C 0 = 32768) (hl : tagHeld b = true) : TagSame g g' := fun t ht => by
+  rw [st.holds.hword st.reach h0 c0 (p := tagAt) (by decide) (by decide) (of_decide_eq_true hl)]
+  show some ((ε.g0.load .b8 (.ofNat (ε.base 0 + (tagAt - heap)))).getD 0) = _
+  rw [st.holds.lay.heap, show heap + (tagAt - heap) = tagAt from rfl, e0, show g.load .b8 (.ofNat tagAt) = some t from ht]; rfl
+
 /-- What a handler asks of the vault in place `r`; and with it, `f`, whether it is frozen. -/
 def oursAsks (r : Nat) : List (List Fact) := eqs r aOwner rProg 0 ++ [[⟨.eq, .old .b8 r aLen, .lit (.ofNat vaultLen), true⟩]] ++ [[⟨.eq, .old .b8 r aData, .lit vaultTag_, true⟩]]
 def vaultAsks (r : Nat) (f : UInt64) : List (List Fact) := oursAsks r ++ [[⟨.eq, .old .b1 r (aData + vFrozen), .lit f, true⟩]]
@@ -180,7 +187,7 @@ theorem freeze_way : (match freezeWay with | some x => x.2.all fun x => x.plain 
 
 /-- **A vault whose time is over can be frozen**, by anybody: of the vault, that its lease and the slots after it are past in this slot. -/
 theorem freeze_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g 1 A L D 1) (W : Whole g D 1) (here : OurVault (progOf g D 1) ⟨g, A 0⟩) (hV : Held P rent g (A 0)) (live : P.v.frozen = false)
-    (ends : P.v.wind ≠ 0) {now : Nat} (tells : Tells S now) (late : P.v.settledAt + P.v.lease + P.v.wind < now) : ∃ g', Thru S 1 freeze g g' := by
+    (ends : P.v.wind ≠ 0) {now : Nat} (tells : Tells S now) (late : P.v.settledAt + P.v.lease + P.v.wind < now) : ∃ g', Thru S 1 freeze g g' ∧ Flat g' := by
   have h := freeze_way
   have small : now < 2 ^ 64 := by
     obtain ⟨u, hu⟩ := Sv.clock B.flat W.heap
@@ -192,7 +199,7 @@ theorem freeze_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : Be
   · rename_i x hx
     obtain ⟨b, ns⟩ := x
     have q : SameOf [0] A id := ⟨fun i hi => ⟨hi, rfl, rfl⟩, fun i hi j hj _ _ ne => absurd ((List.mem_singleton.1 hi).trans (List.mem_singleton.1 hj).symm) ne⟩
-    obtain ⟨_, g', -, -, -, r, -⟩ := begins_goes T Y B W (by decide) q hx fun ε eb ex e0 R x hx => by
+    obtain ⟨_, g', -, -, -, r, st⟩ := begins_goes T Y B W (by decide) q hx fun ε eb ex e0 R x hx => by
       have h0 : 0 ∈ regionsOf [0] id := by decide
       obtain ⟨s, s1, s2⟩ := hV.settled
       obtain ⟨le', l1, l2⟩ := hV.lease
@@ -232,7 +239,7 @@ theorem freeze_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : Be
           have := (ε.gave 0).toNat_lt
           show ((was 1 vSettled).val ε + (was 1 vLease).val ε + (was 1 vWindSlots).val ε).toNat < (ε.gave 0).toNat
           rw [vs, vl, vw, UInt64.toNat_add, UInt64.toNat_add]; omega
-    exact ⟨g', r⟩
+    exact ⟨g', r, st.holds.flat⟩
   · cases h
 
 /-! ## Accounts that may be one -/
@@ -285,7 +292,7 @@ def reclaimHas (p : Nat) : V := if p = 2 then .bin .add (.bin .add (lam 3) (was 
 def reclaimWay (who : Nat → Nat) : Option (Way × List Need) := walk (regionsOf [0, 1, 2, 3] who) (capOf 1) 400 1 reclaim ⟨begins [0, 1, 2, 3] who, [], [], []⟩
 def reclaimFits (who : Nat → Nat) : Bool := match reclaimWay who with
   | some x => (x.2.all fun x => x.plain (reclaimAsks (who 3)) || (x.isFind "SSQDEPST" 1 2 (aData + dIndex) 8 || x.isKey 2 "SSQDEPST" 1 2 (aData + dIndex) 8) || x.isWipe 2) &&
-    Sym.look .b8 3 aLamports x.1.sym.cells = some (reclaimHas (who 3))
+    decide (Sym.look .b8 3 aLamports x.1.sym.cells = some (reclaimHas (who 3))) && tagHeld x.1
   | none => false
 theorem reclaim_way {who : Nat → Nat} (hw : who = id ∨ who = payerToo) : reclaimFits who = true := by
   rcases hw with rfl | rfl
@@ -300,7 +307,7 @@ theorem reclaim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : B
     (back : ∀ j, j < 4 → wd g (A 2 + (aKey + 8 * j)) = dw g (A 1) (dBack + 8 * j)) (paid : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = dw g (A 1) (dPayer + 8 * j))
     (k0 : keyOf_ g A 2 ≠ keyOf_ g A 0) (k1 : keyOf_ g A 2 ≠ keyOf_ g A 1) (k2 : keyOf_ g A 3 ≠ keyOf_ g A 0) (k3 : keyOf_ g A 3 ≠ keyOf_ g A 1)
     (few : ∀ i, i < 4 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) :
-    ∃ g' n y y', Thru S 1 reclaim g g' ∧ P.v.deposits[i]? = some (keyOf_ g A 2, n) ∧ wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + n ≤ y'.toNat := by
+    ∃ g' n y y', Thru S 1 reclaim g g' ∧ Flat g' ∧ TagSame g g' ∧ P.v.deposits[i]? = some (keyOf_ g A 2, n) ∧ wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + n ≤ y'.toNat := by
   obtain ⟨tag, E⟩ := r.says at_ own
   have E : EntryRec P ⟨g, A 1⟩ i := E
   have small : i < 2 ^ 64 := at_.1
@@ -335,7 +342,7 @@ theorem reclaim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : B
   · rename_i x hx
     obtain ⟨b, ns⟩ := x
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    obtain ⟨h, has⟩ := h
+    obtain ⟨⟨h, has⟩, tagged⟩ := h
     have add3 : (lk + ya).toNat = lk.toNat + n := by rw [UInt64.toNat_add]; omega
     obtain ⟨ε, g', eb, ex, e0, r, st⟩ := begins_goes T Y B W (by decide) q hx fun ε eb ex e0 R x hx => by
       have mem : ∀ {i}, i ∈ [0, 1, 2, 3] → who i = i → i + 1 ∈ regionsOf [0, 1, 2, 3] who := fun hi e => mem_regionsOf.2 (.inr (.inr (.inr ⟨_, hi, e, rfl⟩)))
@@ -408,7 +415,7 @@ theorem reclaim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (B : B
     have m3 : 3 ∈ regionsOf [0, 1, 2, 3] who := mem_regionsOf.2 (.inr (.inr (.inr ⟨2, by decide, w2, rfl⟩)))
     have after := st.holds.word st.reach (w := .b8) (r := 3) (o := aLamports) m3 (by decide) (by decide) has
     rw [show ε.at_ 3 aLamports = .ofNat (A 2 + aLamports) by unfold Env.at_; rw [eb]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (i := 2) (by decide))] at after
-    refine ⟨g', n, lk, _, r, by rw [to_]; exact is, lk1, after, ?_⟩
+    refine ⟨g', n, lk, _, r, st.holds.flat, tag_held st e0 (mem_regionsOf.2 (.inl rfl)) rfl tagged, by rw [to_]; exact is, lk1, after, ?_⟩
     have va : (was 2 dAmount).val ε = ya := old_word eb e0 (i := 1) (by decide) a1
     have vk : (lam 3).val ε = lk := old_word eb e0 (i := 2) (by decide) lk1
     have vc : (lam 2).val ε = lr := old_word eb e0 (i := 1) (by decide) lr1
@@ -725,7 +732,7 @@ theorem claim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (hK : Ha
     (paid : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = dw g (A 1) (bPayer + 8 * j))
     (k0 : keyOf_ g A 2 ≠ keyOf_ g A 0) (k1 : keyOf_ g A 2 ≠ keyOf_ g A 1) (k2 : keyOf_ g A 3 ≠ keyOf_ g A 0) (k3 : keyOf_ g A 3 ≠ keyOf_ g A 1)
     (few : ∀ i, i < 4 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) :
-    ∃ g' y y', Thru S 1 claim g g' ∧ P.v.exits[before Bs s + i]? = some (keyOf_ g A 2, e.n.toNat) ∧ wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + e.n.toNat ≤ y'.toNat := by
+    ∃ g' y y', Thru S 1 claim g g' ∧ Flat g' ∧ P.v.exits[before Bs s + i]? = some (keyOf_ g A 2, e.n.toNat) ∧ wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + e.n.toNat ≤ y'.toNat := by
   have h0 : heap = 12884901888 := rfl
   have i0 : input = 17179869184 := rfl
   have F := B.flat
@@ -781,8 +788,8 @@ theorem claim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (hK : Ha
   have st1' := st1.wrote (st1.holds.forget fitR) []
   -- The root.
   have piece : ∀ {ss : List Stm} {ps : List Bool} {ok : Need → Bool}, pieceFits who ss ps ok = true → (∀ ε, Good ε → Reach ε (claimU who) claimCap → ∀ x, ok x = true → x.met S ε (claimU who)) →
-      ∀ {ε : Env} {m : GuestMem}, Good ε → Stands S ε (claimU who) claimCap ((claimA who).1.loose rootSpans []) m →
-        ∃ ε' m', Good ε' ∧ Thrus S 2 ss m m' ∧ Stands S ε' (claimU who) claimCap ((claimA who).1.loose rootSpans []) m' := by
+      ∀ {ε : Env} {m : GuestMem}, Good ε → Stood S ε (claimU who) claimCap ((claimA who).1.loose rootSpans []) m →
+        ∃ ε' m', Good ε' ∧ Thrus S 2 ss m m' ∧ Stood S ε' (claimU who) claimCap ((claimA who).1.loose rootSpans []) m' := by
     intro ss ps ok h met ε m a st
     unfold pieceFits at h
     split at h
@@ -793,8 +800,8 @@ theorem claim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (hK : Ha
     · cases h
   simp only [claimClimbs, Bool.and_eq_true] at fc
   have hashes : ∀ ε, Good ε → Reach ε (claimU who) claimCap → ∀ x : Need, x.isHash (claimU who) claimCap = true → x.met S ε (claimU who) := fun ε _ R x h => hash_met Sv R u0 rfl h
-  have levels : ∀ (ls : List Nat), (∀ l ∈ ls, l < 8) → ∀ {ε : Env} {m : GuestMem}, Good ε → Stands S ε (claimU who) claimCap ((claimA who).1.loose rootSpans []) m →
-      ∃ ε' m', Good ε' ∧ Thrus S 2 (ls.flatMap levelText) m m' ∧ Stands S ε' (claimU who) claimCap ((claimA who).1.loose rootSpans []) m' := by
+  have levels : ∀ (ls : List Nat), (∀ l ∈ ls, l < 8) → ∀ {ε : Env} {m : GuestMem}, Good ε → Stood S ε (claimU who) claimCap ((claimA who).1.loose rootSpans []) m →
+      ∃ ε' m', Good ε' ∧ Thrus S 2 (ls.flatMap levelText) m m' ∧ Stood S ε' (claimU who) claimCap ((claimA who).1.loose rootSpans []) m' := by
     intro ls
     induction ls with
     | nil => intro _ ε m a st; exact ⟨ε, m, a, rfl, st⟩
@@ -909,7 +916,7 @@ theorem claim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (hK : Ha
   have m3_ : 3 ∈ claimU who := mem_regionsOf.2 (.inr (.inr (.inr ⟨2, by decide, w2, rfl⟩)))
   have after := st5.holds.word st5.reach (w := .b8) (r := 3) (o := aLamports) m3_ (by decide) (by decide) has
   rw [show ε5.at_ 3 aLamports = .ofNat (A 2 + aLamports) by unfold Env.at_; rw [eb]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (i := 2) (by decide))] at after
-  refine ⟨m5, lk, _, all, run', lk1, after, ?_⟩
+  refine ⟨m5, lk, _, all, st5.holds.flat, run', lk1, after, ?_⟩
   have va : Life.asked.val ε5 = e.n := old_data eb e0 shows.amount
   have vk : (lam 3).val ε5 = lk := old_word (w := .b8) eb e0 (i := 2) (by decide) lk1
   have vc : (lam 2).val ε5 = lr := old_word (w := .b8) eb e0 (i := 1) (by decide) lr1
@@ -1209,7 +1216,7 @@ theorem deposit_accepted (Sv : Serves S) (Py : Pays S (progOf g D l)) {rate year
         · exact rent_met Rn R u0 c0 h
         · exact rent_facts Rn R u0 c0 b0 h3 h4 vr (by rw [← hper]; rfl) h
         · have kr : dgOf ε.g0 (.ofNat (ε.base 3 + aKey)) = keyOf_ g A 2 := by unfold keyOf_; rw [bp3, e0]
-          refine make_met Py Sv T R gd u0 c0 (z := 4) (by decide) up k2 (by rw [cp]; decide) (by rw [bp2]; exact (base (i := 1) (by decide)).2) brp (by rw [bp3]; exact (base (i := 2) (by decide)).2.2) (by rw [bp1]; exact (base (i := 0) (by decide)).2.2)
+          refine make_met Py Sv T R gd u0 c0 (z := 4) (by decide) up k2 (by rw [cp]; decide) (cr ⟨by decide, by decide⟩) (by rw [bp2]; exact (base (i := 1) (by decide)).2) brp (by rw [bp3]; exact (base (i := 2) (by decide)).2.2) (by rw [bp1]; exact (base (i := 0) (by decide)).2.2)
             pI (by rw [kv, num_, kr]; exact dk) (by rw [bp4]; exact ⟨(base (i := 3) (by decide)).2.1, (base (i := 3) (by decide)).2.2, by rw [e0]; exact sys⟩) (by rw [bp3, e0]; exact free) (by rw [bp1, e0]; exact payer) (by rw [bp1, e0]; exact signs)
             (x := x) (y := lr) (by rw [bp1, e0]; exact hx) (by rw [bp3, e0]; exact lr1) (fun log pay two ok lg => ?_) h
           simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
@@ -1256,19 +1263,19 @@ theorem deposit_accepted (Sv : Serves S) (Py : Pays S (progOf g D l)) {rate year
           · rw [vx]; omega
   -- One piece after another.
   have g0' : Good ⟨baseOf A D l, extOf L, fun _ => 0, g⟩ := ⟨rfl, rfl, st0.reach, st0.ground⟩
-  have s0 : Stands S ⟨baseOf A D l, extOf L, fun _ => 0, g⟩ (claimU id) (capOf 59) ⟨begins [0, 1, 2, 3] id, [], [], []⟩ g := ⟨st0.holds, st0.ground, fewer st0.reach, st0.log, st0.evs, st0.tight⟩
+  have s0 : Stood S ⟨baseOf A D l, extOf L, fun _ => 0, g⟩ (claimU id) (capOf 59) ⟨begins [0, 1, 2, 3] id, [], [], []⟩ g := ⟨st0.holds, st0.ground, fewer st0.reach, st0.log, st0.evs, st0.tight⟩
   have hl' : l ∈ [59, 91] := by rcases hl with e | e <;> simp [e]
   have piece : ∀ {d : Nat} {ss : List Stm} {a : Way} {r : Way × List Need} {ok : Need → Bool} {ε : Env} {m : GuestMem}, depIs d ss a r ok = true → (∀ x, ok x = true → askNeed l c1 c2 x = true ∨ makeNeed c2 c3 c4 x = true ∨ sendNeed c2 c3 c4 c6 c7 x = true) →
-      Good ε → Stands S ε (claimU id) (capOf 59) a m → ∃ ε' m', Good ε' ∧ Thrus S d ss m m' ∧ Stands S ε' (claimU id) (capOf 59) r.1 m' := fun {d ss a r ok ε m} h im a' st => by
+      Good ε → Stood S ε (claimU id) (capOf 59) a m → ∃ ε' m', Good ε' ∧ Thrus S d ss m m' ∧ Stood S ε' (claimU id) (capOf 59) r.1 m' := fun {d ss a r ok ε m} h im a' st => by
     obtain ⟨h1, h2⟩ := Bool.and_eq_true_iff.1 h
     obtain ⟨ε', m', G, -, r', st'⟩ := walks_goes T Y ss (b := r.1) (l := r.2) (of_decide_eq_true h1) st fun ε' G x hx => mets (grows a' G) x (im x (List.all_eq_true.mp h2 x hx))
     exact ⟨ε', m', grows a' G, r', st'⟩
-  have bare : ∀ {ε : Env} {a : Way} {m : GuestMem} (ps : List Bool), Stands S ε (claimU id) (capOf 59) a m → Stands S ε (claimU id) (capOf 59) (a.bare ps) m := fun ps st => by
+  have bare : ∀ {ε : Env} {a : Way} {m : GuestMem} (ps : List Bool), Stood S ε (claimU id) (capOf 59) a m → Stood S ε (claimU id) (capOf 59) (a.bare ps) m := fun ps st => by
     have t := st.tight; simp only [Trail.tight, Sym.scoped, Bool.and_eq_true] at t
     exact ⟨⟨st.holds.flat, st.holds.flat0, st.holds.lay, st.holds.reads, st.holds.frame, fun _ h => by cases h⟩, st.ground, st.reach, st.log, st.evs, by
       simp only [Trail.tight, Sym.scoped, Way.bare, List.all_nil, Bool.and_true, Bool.and_eq_true]; exact ⟨⟨t.1.1.1, t.1.2⟩, t.2⟩⟩
   obtain ⟨ε1, m1, g1, r1, s1⟩ := piece (depZero l hl' c1 c2) (fun _ h => .inl h) g0' s0
-  have b1 : ∃ ε2 m2, Good ε2 ∧ Thru S 1 (.unless (Kit.ne ixl 91) backS) m1 m2 ∧ Stands S ε2 (claimU id) (capOf 59) (dep0.1.loose backSpan []) m2 := by
+  have b1 : ∃ ε2 m2, Good ε2 ∧ Thru S 1 (.unless (Kit.ne ixl 91) backS) m1 m2 ∧ Stood S ε2 (claimU id) (capOf 59) (dep0.1.loose backSpan []) m2 := by
     have lw : (SolanaLift.Vault.at_ lenAt).val m1 = some (.ofNat l) := by
       rw [at_val]
       exact (s1.holds.hword s1.reach (by decide) rfl (by decide) (by decide) dep0_len).trans (congrArg some (old_heap g1.1 g1.2.1 (by decide) B.walked.long))
@@ -1281,7 +1288,7 @@ theorem deposit_accepted (Sv : Serves S) (Py : Pays S (progOf g D l)) {rate year
       split at h
       · rename_i x hx
         obtain ⟨h1, h2⟩ := Bool.and_eq_true_iff.1 h
-        have s1' : Stands S ε1 (claimU id) (capOf 91) dep0.1 m1 := ⟨s1.holds, s1.ground, by have := g1.2.2.1; rwa [e] at this, s1.log, s1.evs, s1.tight⟩
+        have s1' : Stood S ε1 (claimU id) (capOf 91) dep0.1 m1 := ⟨s1.holds, s1.ground, by have := g1.2.2.1; rwa [e] at this, s1.log, s1.evs, s1.tight⟩
         obtain ⟨ε2, m2, G, ⟨_, r2, z⟩, s2⟩ := knows_goes T Y (a := dep0.1) (s0 := dep0.1) (b := x.1) (ns := x.2) (ps := []) (ws := []) fit ⟨rfl, rfl, rfl, rfl⟩ s1.tight hx h1 (.inl rfl) rfl s1' fun ε' _ y hy => by
           rw [List.isEmpty_iff.1 h2] at hy; cases hy
         cases z
@@ -1549,8 +1556,8 @@ def openRoot (g : GuestMem) (o pl ib : Nat) : Dg := chain turbo [chain turbo [op
 /-- A piece of the opening. -/
 theorem step_goes (T : Tidy' S) (Y : SystemDoes S) (hw : who = id ∨ who = selfToo) (ta : Trail.tight ⟨⟨(escA who).1.sym, (escA who).1.log, []⟩, (escA who).1.evs⟩ = true) {ss : List Stm} {s0 : Way} {ps : List Bool} {ws : List (Nat × V)} {ok : Need → Bool}
     (same : s0.log = (escA who).1.log ∧ s0.evs = (escA who).1.evs ∧ s0.sym.facts = (escA who).1.sym.facts ∧ s0.sym.given = (escA who).1.sym.given) (e : stepFits who ss { s0 with picks := ps } ws ok = true) {ε : Env} {m : GuestMem}
-    (st : Stands S ε (escU who) escCap s0 m) (met : ∀ ε', ε.Grows ε' (escA who).1.sym.given → ∀ x : Need, ok x = true → x.met S ε' (escU who)) :
-    ∃ ε' m', ε.Grows ε' (escA who).1.sym.given ∧ Thrus S 2 ss m m' ∧ Stands S ε' (escU who) escCap ((escA who).1.knows openSpans ws []) m' := by
+    (st : Stood S ε (escU who) escCap s0 m) (met : ∀ ε', ε.Grows ε' (escA who).1.sym.given → ∀ x : Need, ok x = true → x.met S ε' (escU who)) :
+    ∃ ε' m', ε.Grows ε' (escA who).1.sym.given ∧ Thrus S 2 ss m m' ∧ Stood S ε' (escU who) escCap ((escA who).1.knows openSpans ws []) m' := by
   have fit : openSpans.all (·.fits (escU who)) = true := by rcases hw with rfl | rfl <;> decide
   have u0 : 0 ∈ escU who := mem_regionsOf.2 (.inl rfl)
   unfold stepFits at e
@@ -1564,9 +1571,9 @@ theorem step_goes (T : Tidy' S) (Y : SystemDoes S) (hw : who = id ∨ who = self
 set_option maxHeartbeats 1600000 in
 /-- **An opening that is of the vault's state goes through.** -/
 theorem opening_goes (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (low : input + 16 ≤ D ∧ D + 1314 < 2 ^ 40) (hw : who = id ∨ who = selfToo) (ta : Trail.tight ⟨⟨(escA who).1.sym, (escA who).1.log, []⟩, (escA who).1.evs⟩ = true) {ε : Env} {m : GuestMem}
-    (bd : ε.base rData = D) (e0 : ε.g0 = g) (st : Stands S ε (escU who) escCap (escA who).1 m) {pl ib : UInt64} (hp : g.load .b4 (.ofNat (D + 98)) = some pl) (vi : (was 2 vInbox).val ε = ib)
+    (bd : ε.base rData = D) (e0 : ε.g0 = g) (st : Stood S ε (escU who) escCap (escA who).1 m) {pl ib : UInt64} (hp : g.load .b4 (.ofNat (D + 98)) = some pl) (vi : (was 2 vInbox).val ε = ib)
     {root : Nat → UInt64} (vr : ∀ j, j < 4 → (was 2 (vState + 8 * j)).val ε = root j) (opens : dg4 root = openRoot g (D + 2) pl.toNat ib.toNat) :
-    ∃ ε' m', ε.Grows ε' (escA who).1.sym.given ∧ Thru S 1 (.call 8) m m' ∧ Stands S ε' (escU who) escCap ((escA who).1.knows openSpans openedWs []) m' := by
+    ∃ ε' m', ε.Grows ε' (escA who).1.sym.given ∧ Thru S 1 (.call 8) m m' ∧ Stood S ε' (escU who) escCap ((escA who).1.knows openSpans openedWs []) m' := by
   have h0 : heap = 12884901888 := rfl
   have i0 : input = 17179869184 := rfl
   have u0 : 0 ∈ escU who := mem_regionsOf.2 (.inl rfl)
@@ -1581,8 +1588,8 @@ theorem opening_goes (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (low : input 
   have place : ∀ {ε' : Env}, ε.Grows ε' (escA who).1.sym.given → (V.old .b4 rData 98).val ε' = pl := fun G => by
     show (Env.g0 _ |>.load .b4 (.ofNat (Env.base _ rData + 98))).getD 0 = pl
     rw [G.base, G.g0, bd, e0, hp]; rfl
-  have levels : ∀ (k l : Nat) {ε1 : Env} {m1 : GuestMem}, l + (k + 1) = 32 → ε.Grows ε1 (escA who).1.sym.given → Stands S ε1 (escU who) escCap ((escA who).1.knows openSpans (midWs l) []) m1 →
-      ∃ ε' m', ε.Grows ε' (escA who).1.sym.given ∧ Thru S 2 (.loop levelStm (Kit.lt (at_ zLevel) 32)) m1 m' ∧ Stands S ε' (escU who) escCap ((escA who).1.knows openSpans (midWs 32) []) m' := by
+  have levels : ∀ (k l : Nat) {ε1 : Env} {m1 : GuestMem}, l + (k + 1) = 32 → ε.Grows ε1 (escA who).1.sym.given → Stood S ε1 (escU who) escCap ((escA who).1.knows openSpans (midWs l) []) m1 →
+      ∃ ε' m', ε.Grows ε' (escA who).1.sym.given ∧ Thru S 2 (.loop levelStm (Kit.lt (at_ zLevel) 32)) m1 m' ∧ Stood S ε' (escU who) escCap ((escA who).1.knows openSpans (midWs 32) []) m' := by
     intro k
     induction k with
     | zero =>
@@ -1707,8 +1714,8 @@ section
 variable {S : Runtime} {K : List UInt8 → Nat → UInt64} {Q : Asked} {g0 g : GuestMem} {D : Nat} {A L : Nat → Nat} {who : Nat → Nat} {P : Port} {Bs : List (List Exit)} {rent : Nat}
 
 /-- **A place that was not paid is marked.** -/
-theorem mark_step {ε : Env} {X : Way} {m : GuestMem} (st : Stands S ε (escU who) escCap X m) (h : placesHere X = true) (b3 : ε.base 3 = A 2) (u3 : 3 ∈ escU who) (low : input ≤ A 2 ∧ A 2 + 10328 < 2 ^ 41) {pl : UInt64}
-    (vp : placeV.val ε = pl) (free : bitOf m (A 2 + (aData + 8)) (pl.toNat % 2048) = false) : ∃ m', Thrus S 1 (leavePlace.list.drop 3) m m' ∧ Stands S ε (escU who) escCap (X.loose markSpan []) m' := by
+theorem mark_step {ε : Env} {X : Way} {m : GuestMem} (st : Stood S ε (escU who) escCap X m) (h : placesHere X = true) (b3 : ε.base 3 = A 2) (u3 : 3 ∈ escU who) (low : input ≤ A 2 ∧ A 2 + 10328 < 2 ^ 41) {pl : UInt64}
+    (vp : placeV.val ε = pl) (free : bitOf m (A 2 + (aData + 8)) (pl.toNat % 2048) = false) : ∃ m', Thrus S 1 (leavePlace.list.drop 3) m m' ∧ Stood S ε (escU who) escCap (X.loose markSpan []) m' := by
   have u0 : 0 ∈ escU who := mem_regionsOf.2 (.inl rfl)
   have i0 : input = 17179869184 := rfl
   have a5 : aData = 88 := rfl
@@ -1742,7 +1749,7 @@ theorem mark_step {ε : Env} {X : Way} {m : GuestMem} (st : Stands S ε (escU wh
   exact ⟨m', ⟨m, go, m', set, rfl⟩, st.wrote H []⟩
 
 /-- **What the account had is paid**, from a state in which its place is not marked. `hv`: what is at the account by then. -/
-theorem paid_step (T : Tidy' S) (Y : SystemDoes S) {ε : Env} {X : Way} {has : V} {hv n : UInt64} {m : GuestMem} (h : paidFits who X has = true) (st : Stands S ε (escU who) escCap X m) (b3 : ε.base 3 = A 2) (u3 : 3 ∈ escU who)
+theorem paid_step (T : Tidy' S) (Y : SystemDoes S) {ε : Env} {X : Way} {has : V} {hv n : UInt64} {m : GuestMem} (h : paidFits who X has = true) (st : Stood S ε (escU who) escCap X m) (b3 : ε.base 3 = A 2) (u3 : 3 ∈ escU who)
     (uk : who 3 + 1 ∈ escU who) (k5 : who 3 < 5) (bk : ε.base (who 3 + 1) = A 3) (low : input ≤ A 2 ∧ A 2 + 10328 < 2 ^ 41) {pl : UInt64} (vp : placeV.val ε = pl) (free : bitOf m (A 2 + (aData + 8)) (pl.toNat % 2048) = false)
     (facts : ∀ ε', ε.Grows ε' X.sym.given → (∀ f ∈ paidAsks has, ∃ x ∈ f, x.holds ε') ∧ has.val ε' = hv ∧ leaves_.val ε' = n) :
     ∃ ma mb, Thrus S 1 (leavePlace.list.drop 3) m ma ∧ Thrus S 1 (restT.drop 9) ma mb ∧ wd mb (A 3 + aLamports) = some (hv + n) := by
@@ -1790,7 +1797,7 @@ theorem header_in : aData + 0 ≤ room 1 := by decide
 theorem places_few : 264 ≤ growth ∧ (UInt64.ofNat 264).toNat = 264 := by decide
 
 /-- **The record of the places is made of zeros.** -/
-theorem made_zero (T : Tidy' S) (Y : SystemDoes S) {ε : Env} {X : Way} {m m' : GuestMem} (st : Stands S ε (escU who) escCap X m) (h5 : points X.sym [(idAt, rProg, 0), (cPayer, 1, 0), (cTarget, 3, 0)] = true)
+theorem made_zero (T : Tidy' S) (Y : SystemDoes S) {ε : Env} {X : Way} {m m' : GuestMem} (st : Stood S ε (escU who) escCap X m) (h5 : points X.sym [(idAt, rProg, 0), (cPayer, 1, 0), (cTarget, 3, 0)] = true)
     (h6 : decide (Sym.look .b8 0 (cSeeds - heap) X.sym.cells = some (.lit (.ofNat 3))) = true) (h7 : decide (Sym.look .b8 0 (cLen - heap) X.sym.cells = some (.lit (.ofNat 264))) = true) (b1 : ε.base 1 = A 0) (b3 : ε.base 3 = A 2)
     (u0 : 0 ∈ escU who) (u1 : 1 ∈ escU who) (u3 : 3 ∈ escU who) (up : rProg ∈ escU who) (l0 : input ≤ A 0 ∧ A 0 < 2 ^ 41) (l2 : input ≤ A 2 ∧ A 2 < 2 ^ 41) (len0 : wd m (A 0 + aLen) = some 0) (r : Thru S 1 (.call 4) m m') :
     ∀ i, i < 264 → (memOf m').byte (.ofNat (A 2 + aData + i)) = 0 := by
@@ -1924,7 +1931,7 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
   obtain ⟨ε2, m2, G2, rB, st2⟩ := opening_goes T Y F (by omega) hw st1.tight (by rw [g1.1]; rfl) g1.2 st1 shows.place (ow (i := 1) g1 (by decide) i1) (fun j hj => ow (i := 1) g1 (by decide) (rt1 j hj))
     (by rw [rt2, shows.opens, i2])
   have g2 : Good ε2 := grows g1 G2
-  have Kh : ∀ {ε : Env} {m : GuestMem} {X : Way}, Good ε → Stands S ε (escU who) escCap X m → X.sym.cells.all Cell.inHeap = true → Keeps [(heap, 32768)] g m := fun a st h => by have := st.holds.only_heap h; rwa [a.2] at this
+  have Kh : ∀ {ε : Env} {m : GuestMem} {X : Way}, Good ε → Stood S ε (escU who) escCap X m → X.sym.cells.all Cell.inHeap = true → Keeps [(heap, 32768)] g m := fun a st h => by have := st.holds.only_heap h; rwa [a.2] at this
   -- The record that was opened.
   have recs : ∀ {ε : Env} {no : Bool}, Good ε → (no = true ↔ ¬ (Acc.mk g (A 2)).own (progOf g D 1314)) → ∀ f ∈ recAsks (who 3 + 1) no, ∃ x ∈ f, x.holds ε := fun {ε no} a hno => by
     have there : ∀ {i j : Nat}, i < 5 → j < 4 → (∃ x, wd g (A i + (aOwner + 8 * j)) = some x) ∧ ∃ x, wd g (D + 1314 + 8 * j) = some x := fun hi hj => ⟨W.there B hi (by omega), W.prog B hj⟩
@@ -2055,7 +2062,7 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
         have kv : dgOf ε.g0 (ε.at_ 2 aKey) = keyOf_ g A 1 := by unfold Env.at_ keyOf_; rw [base (i := 1) a (by decide), a.2]
         have pI : dgOf ε.g0 (ε.at_ rProg 0) = progOf g D 1314 := by unfold Env.at_ progOf; rw [a.1, a.2]; rfl
         have e1 := base (i := 0) a (by decide); have e2 := base (i := 1) a (by decide); have e3' := base (i := 2) a (by decide); have e5 := base (i := 4) a (by decide)
-        refine make_met Py Sv T R (st4.ground.grows G) u0 rfl (z := 5) u2 up (by decide) (by decide) (by rw [e2]; omega) (by rw [a.1]; show input ≤ D + 1314 ∧ D + 1314 < 2 ^ 41; omega) (by rw [e3']; omega) (by rw [e1]; omega)
+        refine make_met Py Sv T R (st4.ground.grows G) u0 rfl (z := 5) u2 up (by decide) (by decide) rfl (by rw [e2]; omega) (by rw [a.1]; show input ≤ D + 1314 ∧ D + 1314 < 2 ^ 41; omega) (by rw [e3']; omega) (by rw [e1]; omega)
           pI (by rw [kv, bv a, kr]; exact at_.2) (by rw [e5, a.2]; exact ⟨by omega, by omega, sys⟩) (by rw [e3', a.2]; exact free3) (by rw [e1, a.2]; exact payer) (by rw [e1, a.2]; exact signs)
           (x := x) (y := lr) (by rw [e1, a.2]; exact hx) (by rw [e3', a.2]; exact lr1) (fun log pay two ok lg => ?_) h
         simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
