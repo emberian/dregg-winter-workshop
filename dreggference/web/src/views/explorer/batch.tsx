@@ -15,7 +15,7 @@ const PARTS: Record<OnSolana["part"], string> = { open: "Open the check", write:
 
 /** A batch as this browser has checked it, and as the index knows its way to Solana. */
 function both(chain: Chain, seq: () => number | undefined) {
-  const [got] = createResource(() => { const n = seq(); return n !== undefined && chain.network() ? { n, settled: chain.settles(n).done } : undefined; }, ({ n }) => chain.batch(n));
+  const [got] = createResource(() => { const n = seq(); return n !== undefined && chain.network() && n < Number(chain.state()?.batches ?? 0) ? { n, settled: chain.settles(n).done } : undefined; }, ({ n }) => chain.batch(n));
   return { got, at: live<BatchAt>(chain, () => seq() === undefined ? undefined : "/batch/" + seq()) };
 }
 
@@ -73,6 +73,7 @@ export function Batch(p: { chain: Chain; seq: number }) {
   return <>
     <Trail chain={chain} seq={p.seq} />
     <h1>Batch {count(p.seq)}</h1>
+    <Show when={p.seq < Number(chain.state()?.batches ?? 0)} fallback={<p class="empty">There is no batch {count(p.seq)} yet. The newest is <a href={"#/ledger/" + (Number(chain.state()?.batches ?? 1) - 1)}>batch {count(Number(chain.state()?.batches ?? 1) - 1)}</a>.</p>}>
     <Show when={!got.error} fallback={<p class="banner" role="alert">{said(got.error)}</p>}><Show when={got.latest?.seq === p.seq && got.latest} fallback={<p class="empty wait" role="status">Reading and checking it…</p>}>{b => { const l = () => links(chain, b(), at.value()); return <>
       <p class="lead">{chain.settles(p.seq).done ? <>Settled on Solana{time() !== undefined && <> {lasts(time()!)} after it was made</>}.</> : <>Not settled on Solana yet: {about(chain.settles(p.seq).seconds)} left.</>} Your browser checked its signatures and all {size(b().raw.data_hex.length / 2)} of its data in {ms(b().ms)}.</p>
       <div class="columns">
@@ -80,7 +81,7 @@ export function Batch(p: { chain: Chain; seq: number }) {
           <Show when={s.digest}>{d => <p class="told"><Told step={s} pool={pool()} /> <a class="who" href={"#/ledger/tx/" + d()}>{d().slice(0, 8)}…</a></p>}</Show><Lines chain={chain} step={s} pool={pool()} {...l()} /></div>}</For></Panel>
         <Show when={at.value()} fallback={<Show when={at.error()}>{e => <p class="notice">How it settled is not known here. {e()}</p>}</Show>}>{a => <Settlement chain={chain} b={b()} at={a()} />}</Show></div>
         <div class="stack"><Statement b={b()} at={at.value()} /><MadeBy of={b().raw} chain={chain} /><OrdersOf of={b().raw} chain={chain} /></div>
-      </div></>; }}</Show></Show>
+      </div></>; }}</Show></Show></Show>
   </>;
 }
 
