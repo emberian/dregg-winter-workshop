@@ -6,9 +6,23 @@ Run one if you have something on a network and do not want to depend on its oper
 
 ## What you need
 
-* The program `solana-squared`. There is no download yet, so [build it](localnet.md#what-you-need): `scripts/emit-all --for solana-squared-node`, then `cargo build --release --locked -p solana-squared-node`. Afterwards the program needs nothing of the checkout, and you can copy it to another machine with the same libraries.
+* The program `solana-squared`, of a version that reads what the network's nodes write. There is no download yet, so [build it](localnet.md#what-you-need): `scripts/emit-all --for solana-squared-node`, then `cargo build --release --locked -p solana-squared-node`. **For the public Devnet network build [its version](#a-build-for-the-public-devnet-network) and not the newest.** Afterwards the program needs nothing of the checkout, and you can copy it to another machine with the same libraries.
 * The network's manifest: which vault on Solana, which committee it began with, and the ledger before the first batch. For the public Devnet network it is in this repository, `dreggference/web/ops/network/devnet.toml`.
 * Some disk. A batch takes about 80 KB.
+
+## A build for the public Devnet network
+
+Its nodes are of 23 December 2026. Since the 24th a batch's header has a field more, so a build of `main` says of its first batch that it is of another version. The commit `bfbc7db51` follows it, and makes the keys to [leave it](#leave-with-what-you-kept). In a clone of the repository:
+
+```sh
+cp scripts/riscv-rustc ~/riscv-rustc                    # that commit has not got it yet
+git checkout bfbc7db51
+rustup toolchain link succinct "$(dirname "$(dirname "$(~/riscv-rustc)")")"
+scripts/emit-all -j 1 --for solana-squared-node
+cargo build --release --locked -p solana-squared-node
+```
+
+`-j 1` is for that commit's `emit-all`, which does not look at how much memory the machine has. With 32 GB leave it out.
 
 ## Follow the public Devnet network
 

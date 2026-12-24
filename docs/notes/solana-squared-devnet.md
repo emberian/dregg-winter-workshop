@@ -29,7 +29,7 @@ has another, for everybody: wallets read it. A manifest with a query in its `l1_
 
 ```sh
 export SOLANA_SQUARED_L1_RPC_URL=https://devnet.helius-rpc.com HELIUS_API_KEY_FILE=~/.helius-key
-scripts/emit-all --for solana-squared-node panzk/solana-squared-l1     # what the node is compiled from, and the verifiers that the keys are made of
+scripts/emit-all --run solana-squared-node     # what the node is compiled from, and the verifiers that the keys are made of
 (cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
 cargo build --release --locked -p solana-squared-node
 

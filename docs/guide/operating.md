@@ -28,7 +28,7 @@ Keep a provider's API key in a file that only its owner reads and name the file 
 
 ```sh
 export SOLANA_SQUARED_L1_RPC_URL=https://devnet.helius-rpc.com HELIUS_API_KEY_FILE=~/.helius-key
-scripts/emit-all --for solana-squared-node panzk/solana-squared-l1     # what they are compiled from: localnet.md says what you need
+scripts/emit-all --run solana-squared-node     # what they are compiled from: localnet.md says what you need
 scripts/vault-program HEAD --out vault.so     # publish what it says: the commit, the toolchain and the hash
 SSQ_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p solana-squared-node     # `--version` and `/status` say it
 

@@ -26,7 +26,7 @@ WORK=${WORK:-$HOME/.cache/solana-squared-release}
 mkdir -p "$WORK/src" "$out"
 git archive "$rev" | tar -xf - -C "$WORK/src"
 echo "$rev" > "$WORK/commit"
-( cd "$WORK/src" && bash scripts/emit-all --for solana-squared-node panzk/solana-squared-l1 panzk/solana-squared-root-key )
+( cd "$WORK/src" && bash scripts/emit-all --run solana-squared-node )
 docker build -q -t solana-squared-release - <<'D' > /dev/null
 FROM debian:12
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config ca-certificates git python3 cmake

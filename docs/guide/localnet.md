@@ -25,12 +25,12 @@ Git holds none of the generated files. Emit those that the node is compiled from
 ```sh
 git clone https://github.com/emberian/dregg-winter-workshop
 cd dregg-winter-workshop
-scripts/emit-all --for solana-squared-node panzk/solana-squared-l1
+scripts/emit-all --run solana-squared-node
 ```
 
 The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took an hour and forty minutes for it, on eight threads of a desktop of 2020 (Core i7-10700KF) with other builds beside it, under a limit of 14 GB of memory: 42 minutes for the Lean projects and the rest for the jobs. Some jobs take 12 GB of memory by themselves. Up to four run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
 
-`--for` finds the jobs from the crate's own sources. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
+`--run` finds the jobs from the crate's own sources, and from the list in its `Cargo.toml` of what its programs read when they run. `--for` leaves the latter out: that is enough for a network that settles by signatures, and to [follow](following.md) one. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
 
 ## Start it
 

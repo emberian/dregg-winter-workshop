@@ -6,6 +6,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The jobs of scripts/artifacts.tsv that write what the program reads when it runs, where a network settles by proofs: the rooms' verifiers and keys.
+# `scripts/emit-all --run solana-squared-node` does these and those that it is compiled from.
+[package.metadata.artifacts]
+run = ["panzk/solana-squared-l1", "panzk/solana-squared-root-key"]
+# What a library below it can read, and no node does yet. Who makes one read it moves it up.
+unread = ["panzk/solana-squared-closing-root"]
+
 [lib]
 name = "solana_squared_node"
 path = "src/lib.rs"

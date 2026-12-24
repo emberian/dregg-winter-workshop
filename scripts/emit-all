@@ -28,6 +28,8 @@
 #                    when a job fails
 #     --for CRATE    select the jobs that a clone needs before cargo can build the crate (as the commit
 #                    has them: scripts/check-artifacts --jobs-for); repeat it, or add selectors
+#     --run CRATE    those, and the jobs that write what the crate's programs read when they run, which its
+#                    Cargo.toml names
 #   Selectors: a job name, or a family (the part of a job name before the first '/'); default all.
 #
 # Needs bash 4, Git, Python 3.11, rsync, and Lean and Rust as the toolchain files have them; some jobs need more,
@@ -61,7 +63,7 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 MANIFEST=${EMIT_MANIFEST:-$REPO/scripts/artifacts.tsv}
 CHECK=0 LIST=0 OUTPUTS=0 BUILD=1 JOBS=4 KEEP=0 STAGE= REUSE=0 IFNEW=
-SEL=() CRATES=()
+SEL=() CRATES=() RUN=()
 while [ $# -gt 0 ]; do
   case $1 in
     --check) CHECK=1 ;;
@@ -70,6 +72,7 @@ while [ $# -gt 0 ]; do
     --stage) STAGE=$2; shift ;;
     --no-build) BUILD=0 ;;
     --for) CRATES+=("$2"); shift ;;
+    --run) RUN+=("$2"); shift ;;
     --keep) KEEP=1 ;;
     --reuse) REUSE=1 ;;
     --if-new) IFNEW=" $2 "; shift ;;
@@ -90,6 +93,11 @@ if [ ${#CRATES[@]} -gt 0 ]; then
   jobs=$(cd "$REPO" && scripts/check-artifacts --jobs-for "${CRATES[@]}")
   mapfile -t -O ${#SEL[@]} SEL <<<"$jobs"
   if [ -z "$jobs" ] && [ ${#SEL[@]} -eq 1 ]; then echo "emit-all: ${CRATES[*]} needs no generated file"; exit 0; fi
+fi
+
+if [ ${#RUN[@]} -gt 0 ]; then
+  jobs=$(cd "$REPO" && scripts/check-artifacts --jobs-to-run "${RUN[@]}")
+  mapfile -t -O ${#SEL[@]} SEL <<<"$jobs"
 fi
 
 # A selected job brings the jobs it comes after: it may read what they write under @OUT@, which is

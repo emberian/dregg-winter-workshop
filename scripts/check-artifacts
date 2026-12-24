@@ -16,6 +16,10 @@ An include in a macro_rules! is followed when its one parameter is the literal i
 scripts/check-artifacts --jobs-for <crate>... [--at <rev>]   prints instead the jobs that a clone needs before it can build
 these crates: those that write a file which a module of theirs, or of a crate they are built with, includes outside of its
 tests; and the same for the crates that such a job itself builds. `scripts/emit-all --for <crate>` runs them.
+scripts/check-artifacts --jobs-to-run <crate>... [--at <rev>]   and those that write what its programs read when they run, which its
+Cargo.toml names (`[package.metadata.artifacts] run`). `scripts/emit-all --run <crate>` runs them. The check looks that such a list has every
+job that an error of the crate, or of one that it is built with, tells its reader to run, "(scripts/emit-all <job>)", but for
+those that it names as `unread`.
 """
 import fnmatch, functools, os, re, subprocess, sys, tomllib
 
@@ -23,7 +27,8 @@ top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=Tru
 if top:                                  # a bare repository has none, and needs none
     os.chdir(top)
 args, wanted = sys.argv[1:], None
-if args[:1] == ["--jobs-for"]:
+to_run = args[:1] == ["--jobs-to-run"]
+if to_run or args[:1] == ["--jobs-for"]:
     n = args.index("--at") if "--at" in args else len(args)
     args, wanted = args[n + 1:], args[1:n]
 rev = subprocess.run(["git", "rev-parse", "--verify", "--quiet", (args[0] if args else "HEAD") + "^{commit}"], capture_output=True, text=True).stdout.strip()
@@ -137,6 +142,13 @@ def modules(f, seen, roots):
         modules(f"{inner}/{m}.rs", seen, roots), modules(f"{inner}/{m}/mod.rs", seen, roots)
     return seen
 
+def of_crate(x):
+    """The sources of the crate in `x`, but for tests."""
+    d, more = x
+    t = toml(f"{d}/Cargo.toml")
+    roots = {f"{d}/{t.get('lib', {}).get('path', 'src/lib.rs')}", f"{d}/src/main.rs", f"{d}/build.rs", *more, *(f for f in tracked if f.startswith(f"{d}/src/bin/"))}
+    return {f for r in roots for f in modules(r, set(), roots)}
+
 @functools.cache
 def crate_reads(d, more):
     """The jobs that write what the crate in `d` includes outside of its tests, and the directories of the crates it is built with."""
@@ -148,16 +160,15 @@ def crate_reads(d, more):
                 s, under = toml("Cargo.toml")["workspace"]["dependencies"].get(n, {}), ""
             if isinstance(s, dict) and "path" in s:
                 deps.append(os.path.normpath(os.path.join(under, s["path"])))
-    roots = {f"{d}/{t.get('lib', {}).get('path', 'src/lib.rs')}", f"{d}/src/main.rs", f"{d}/build.rs", *more, *(f for f in tracked if f.startswith(f"{d}/src/bin/"))}
     found = set()
-    for f in {f for r in roots for f in modules(r, set(), roots)}:
+    for f in of_crate((d, more)):
         src = re.split(r"#\[cfg\(test\)\]\s*mod \w+ \{", plain(read(f)))[0]
         found |= {made(p) for m in inc.finditer(src) for p in paths(src, m, f) if p not in tracked} - {None}
     return found, deps
 
-def build_reads(todo):
-    """The same for a build of these (directory, further root files), with every crate below them."""
-    out, done, todo = set(), set(), list(todo)
+def build_reads(todo, done=None):
+    """The same for a build of these (directory, further root files), with every crate below them, which `done` has afterwards."""
+    out, done, todo = set(), set() if done is None else done, list(todo)
     while todo:
         x = todo.pop()
         if x not in done:
@@ -187,18 +198,20 @@ def built_by(j):
             out.add((d, tuple(f"{d}/examples/{x}.rs" for x in re.findall(r"--example (\S+)", c))))
     return out
 
-def jobs_for(names):
+runs = lambda d, key="run": toml(f"{d}/Cargo.toml").get("package", {}).get("metadata", {}).get("artifacts", {}).get(key, [])
+
+def jobs_for(names, to_run):
     for n in names:
         if n not in crates():
             sys.exit(f"check-artifacts: no crate {n}")
-    out, new = set(), build_reads((crates()[n], ()) for n in names)
+    out, new = set(), build_reads((crates()[n], ()) for n in names) | {j for n in names if to_run for j in runs(crates()[n])}
     while new:                                                                   # what such a job builds is to be built too
         new = {b for a in new for b in (a, *before(a, set()))} - out
         out |= new
         new = build_reads({b for k in new for b in built_by(jobs[k])}) - out
     return [n for n in jobs if n in out]
 if wanted is not None:
-    print("\n".join(jobs_for(wanted)))
+    print("\n".join(jobs_for(wanted, to_run)))
     sys.exit()
 
 # A job that builds a crate comes after those that write what the build includes. emit-all has a cmd job outside of the Lake projects
@@ -208,6 +221,14 @@ for n, j in jobs.items():
     lake = any(f"{j['dir']}/{f}" in tracked for f in ("lakefile.toml", "lakefile.lean"))
     bad += [f"{n}: builds a crate that includes what {a} writes, and does not come after it"
             for a in build_reads(built_by(j)) - {n} - before(n, set()) if j["kind"] != "lean" and (lake or late(a))]
+
+for n, d in crates().items():
+    if runs(d):
+        bad += [f"{d}/Cargo.toml: its programs read what {j} writes, which is no job" for j in runs(d) if j not in jobs]
+        below = set()
+        build_reads([(d, ())], below)
+        told = {(j, f) for x in below for f in of_crate(x) for j in re.findall(r"\(scripts/emit-all ([\w/-]+)\)", re.split(r"#\[cfg\(test\)\]\s*mod \w+ \{", read(f))[0])}
+        bad += [f"{f}: tells its reader to run {j}, and `emit-all --run {n}` does not: {d}/Cargo.toml has to name it in package.metadata.artifacts.run" for j, f in told if j not in jobs_for([n], True) + runs(d, "unread")]
 
 text = git("grep", "-I", "-l", "-E", r"include_(bytes|str)!", rev, "--", "*.rs")
 files = [x.split(":", 1)[1] for x in text.splitlines()]
