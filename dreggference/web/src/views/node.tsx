@@ -6,6 +6,9 @@ import { said } from "../format";
 import { Copy, Facts, Panel, type Fact } from "../ui";
 import { Finality, ProducersPanel, SealedOrders } from "./producers";
 
+/** The commit that this page was built from, as the build was told (`package.json`). */
+const COMMIT = (import.meta.env.VITE_SOURCE_COMMIT as string | undefined) ?? "";
+const SOURCE = "https://github.com/emberian/dregg-winter-workshop/tree/";
 const RUN = `cargo build --release -p solana-squared-node --bin solana-squared
 target/release/solana-squared localnet up --dir net --program solana_squared_sbf.so`;
 const MANY = "target/release/solana-squared localnet up --profile samasika --dir net --program solana_squared_sbf.so";
@@ -45,7 +48,8 @@ export function NodePage(p: { chain: Chain }) {
       <Show when={s()?.producers}>{of => <ProducersPanel of={of()} />}</Show>
       <Show when={s()?.sealed}>{of => <SealedOrders of={of()} now={p.chain.round()} many={!!s()?.producers} />}</Show>
       </div>
-      <div class="stack"><Show when={s()?.producers}>{of => <Finality of={of()} />}</Show><Start /></div>
+      <div class="stack"><Show when={s()?.producers}>{of => <Finality of={of()} />}</Show><Panel title="This page"><Facts of={[["Built from", /^[0-9a-f]{40}$/.test(COMMIT) ? <a class="mono" href={SOURCE + COMMIT} target="_blank" rel="noopener">{COMMIT.slice(0, 12)}</a> : COMMIT || "not said"]]} />
+        <p class="fine">Your wallet's keys are in this page while it is open, so you trust whoever serves it. This is the commit of the public source that they say they built it from.</p></Panel><Start /></div>
     </div>
   </>;
 }

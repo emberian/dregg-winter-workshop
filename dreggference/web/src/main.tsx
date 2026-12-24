@@ -53,6 +53,8 @@ const ICONS: Record<string, string> = { wallet: "M4 7h14a2 2 0 0 1 2 2v8a2 2 0 0
 const Icon = (p: { of: string }) => <svg class="icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d={ICONS[p.of] ?? ICONS.more!} fill="none" stroke="currentColor" stroke-width={p.of === "more" ? 3 : 1.7} stroke-linecap="round" stroke-linejoin="round" /></svg>;
 /** The pages that another network of this site has and this one does not. */
 const beside = (chain: Chain) => ["cash", "markets", "agents", "layers", "optimize", "studio", "names"].filter(v => !chain.runs()[NEEDS[v]!] && chain.other(NEEDS[v]!));
+// The site is one page, and what comes after # says which part of it. Whoever wrote the part as a path is taken there.
+if (!["/", "/index.html"].includes(location.pathname)) history.replaceState(null, "", "/#" + location.pathname);
 const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/"); return { view, at: rest.join("/") }; };
 
 function App() {

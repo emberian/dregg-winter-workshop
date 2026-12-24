@@ -3,9 +3,9 @@
 // `docs/notes/proof-size.md` and `docs/notes/last-proof.md`. Whether a part runs here is read from the network (`Chain.runs`), and where it does not the page says which network of this site
 // has it. What no network of this site can have yet says so itself: change it when that changes.
 import { type JSX, Show, createResource } from "solid-js";
-import type { Vault } from "../explorer";
+import type { Home, Vault } from "../explorer";
 import { type Chain, type Place, type Producers, type Runs, type Sealed, asked, checker } from "../chain";
-import { about, base58, count, decimal, short } from "../format";
+import { about, base58, count, decimal, short, sol, some } from "../format";
 import { type Fact, Facts, Panel } from "../ui";
 import { Go } from "./elsewhere";
 import { Seen, onDevnet } from "./links";
@@ -47,6 +47,9 @@ export function About(p: { chain: Chain }) {
   const [read] = createResource(() => chain.status()?.vault?.seq || undefined, settled => chain.batch(settled - 1)), last = () => read.error ? undefined : read.latest;
   // What the vault itself has: the room of its proofs, and the slots after which anybody may freeze it, at the pace that Solana's slots have.
   const [record] = createResource(() => chain.network()?.vault, () => asked<Extract<Vault, { read: true }>>(chain.node(), "/explore/vault").catch(() => undefined));
+  // What Solana ran for the last batch whose proof it checked.
+  const [checks] = createResource(() => chain.network()?.vault, () => asked<Home>(chain.node(), "/explore").then(h => h.newest.find(b => b.settled?.by === "proof")?.settled ?? undefined, () => undefined));
+  const millions = () => { const c = checks.latest; return c ? Math.round(c.units / 1e6) + " million" : undefined; };
   const room = () => record.latest?.room, days = () => { const v = record.latest; return v?.slot_ms ? Math.round((v.lease_slots + v.wind_slots) * v.slot_ms / 86_400_000) : undefined; };
   const proves = () => chain.status()?.settled_by === "proof", many = () => chain.producers();
   return <div class="narrow text">
@@ -60,7 +63,7 @@ export function About(p: { chain: Chain }) {
       <ol>
         <li><strong>You sign a payment.</strong> Your account signs with a hash-based one-time key. {many() ? "The producer that wins the next slot puts the payment into its batch." : "The sequencer puts the payment into the next batch, usually within 5 seconds."}</li>
         <li><strong>The batch is proved.</strong> The prover runs the whole batch and outputs one proof of under 300 KB. It shows that every payment was signed by its account, that deposits were taken in order, that no SOL was created or lost, and that the old state root leads to the new one.</li>
-        <li><strong>Solana verifies the proof.</strong> The vault program checks it in about 135 transactions and 59 million compute units, for 0.0007 SOL in fees. A batch with one payment costs the same as a full one<Show when={room()}>{r => <>, which has room for {r().transactions} payments, {r().deposits} deposits, {r().exits} withdrawals and {r().accounts} new accounts</>}</Show>.</li>
+        <li><strong>Solana verifies the proof.</strong> The vault program checks it{checks.latest ? <>: for the last batch in {some(checks.latest.transactions, "transaction")} and {millions()} compute units, for {sol(BigInt(checks.latest.fees))} in fees</> : " in a run of transactions"}. A batch with one payment costs the same as a full one<Show when={room()}>{r => <>, which has room for {r().transactions} payments, {r().deposits} deposits, {r().exits} withdrawals and {r().accounts} new accounts</>}</Show>.</li>
         <li><strong>The vault moves to the new state root.</strong> That takes 4 to 6 seconds from the first of those transactions. The network then pays out the withdrawals in the batch, usually within a few seconds more.</li>
       </ol>
       <Here />
@@ -110,12 +113,12 @@ export function About(p: { chain: Chain }) {
     </ul>
     <p class="standing">{many() ? "On this network the vault also asks for the signatures of more than two thirds of the producers' stake." : proves() ? "On this network one operator makes all the proofs, because the vault also asks for signatures from a committee whose keys that operator holds." : "This network's vault checks no proofs, only the signatures of a committee whose keys one operator holds."} <a href="#/build">Run a network or a prover yourself</a>.</p>
 
-    <h2>The last proof: 59 million compute units down to 2.5 million</h2>
+    <h2>The last proof: from {millions() ?? "tens of millions of"} compute units down to 2.5 million</h2>
     <p>Our batch proofs are fast to make but expensive for Solana to verify, because their arithmetic has no cheap instruction there. One multiplication takes 1,241 compute units. The last proof fixes that. It is a second proof, in arithmetic that costs Solana 138 units a multiplication, and it shows that the batch's proof was verified. The vault then checks only the last one.</p>
     <div class="scroll"><table>
       <thead><tr><th scope="col">What Solana verifies</th><th scope="col">Compute units</th><th scope="col">Proof</th><th scope="col">Where</th></tr></thead>
       <tbody>
-        <tr><td>The batch's proof</td><td class="n">59 million</td><td class="n">under 300 KB</td><td>{proves() ? "This network" : "Our proof-settled Devnet network"}</td></tr>
+        <tr><td>The batch's proof</td><td class="n">{millions() ?? "about 60 million"}</td><td class="n">under 300 KB</td><td>{proves() ? "This network" : "Our proof-settled Devnet network"}</td></tr>
         <tr><td>The last proof, for a batch of 28 actions</td><td class="n">2.53 million</td><td class="n">210 KB</td><td>Solana's runtime on our test machine</td></tr>
       </tbody></table></div>
     <p class="standing">In development. A real batch's last proof verifies in three calls, but no vault has settled a batch with one yet. Making it takes over a minute and about 23 GB of memory.</p>
