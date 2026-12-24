@@ -38,6 +38,7 @@ use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
 use crate::l1_proof::{self, Claimed, Words};
 use crate::wal::RecordedPreconf;
+use crate::purse::Purse;
 use crate::wire::{
     self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key, decode_vote,
     encode_blind_batch, encode_blind_cert, encode_ticket_key, encode_ticket_release,
@@ -308,6 +309,8 @@ pub(super) struct Sequencer {
     turn: Option<Turn>,
     /// The batches that the log has a proposal of, until it is known whether what is on L1 of a settlement is one of theirs.
     begun: Option<BTreeSet<u64>>,
+    /// What it settles for nothing. `None`: everything.
+    purse: Option<Purse>,
 }
 
 /// What a checkpoint has: the state, the batch before with its lock, and the last certified header for wallets.
@@ -432,6 +435,7 @@ impl Sequencer {
             checkpoints: 0,
             turn,
             begun: Some(begun),
+            purse: cfg.purse.map(Purse::full).transpose()?,
         })
     }
 
@@ -496,6 +500,7 @@ impl Sequencer {
                 "pairs": s.com.rules().pairs, "key_set_bytes": s.key_set(), "sealed_across_rounds": s.seals_twins(),
             })),
             "prices": { "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin },
+            "purse": self.purse.map(|p| p.left(c.now_ms)).map(|(ready, next_ms)| json!({ "batches": ready, "next_ms": next_ms })),
             "promised_lamports": self.open.to_string(), "load_bps": self.load(),
             "headroom_lamports": self.desk.map_or(0, |d| d.headroom()).to_string(),
         })
@@ -801,6 +806,7 @@ impl Sequencer {
             let half = l.lease_slots.saturating_add(l.wind_slots) / 2;
             l.wind_slots != 0 && self.behind.is_empty() && l.seq == self.head.seq && c.l1_slot >= l.last_settled_slot.saturating_add(half)
         });
+        let paid = self.purse.as_ref().is_some_and(|p| p.pays(d.items()));
         let late = self.behind.len() >= MOST_UNSETTLED || self.head.seq >= c.manifest.max_seqs_per_epoch;
         if late || !(some || quiet) || Self::slot(c).is_none_or(|now| now <= self.head.tip.slot) {
             return false;
@@ -809,7 +815,11 @@ impl Sequencer {
         let holders = self.last.as_ref().map_or(0, |l| l.0.next.len());
         // While L1 is behind, a batch more only waits there: the more that do, the longer this one takes in what comes.
         let gather = c.gather_ms.saturating_mul(1 + self.behind.len() as u64).min(MOST_GATHERED_MS.max(c.gather_ms));
-        age >= if holders > self.blind.len() { c.round_ms.max(gather) } else { gather }
+        if age < if holders > self.blind.len() { c.round_ms.max(gather) } else { gather } {
+            return false;
+        }
+        // One that keeps the vault from being wound out is this operator's own.
+        quiet || self.purse.as_mut().is_none_or(|p| p.batch(c.now_ms, paid))
     }
 
     /// The ledger's slot, by L1's clock.

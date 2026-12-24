@@ -80,6 +80,7 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         prover_keys: vec![],
         risk: Default::default(),
         prices: Default::default(),
+        purse: None,
         certs_dir: None,
         sbf_program_path: None,
         onion_bind_addr: None,
@@ -346,7 +347,7 @@ pub fn emit_systemd_deployment(manifest: &ClusterManifest, out_dir: &Path) -> Re
     for n in &manifest.nodes {
         let dir = PathBuf::from(n.remote_dir.trim_end_matches('/'));
         let etc = dir.join("etc");
-        let config = role_config(n.role, n.index(), n.bind_addr.clone(), &etc.join("keys"), dir.join("wal"), etc.join("network.toml"), n.gpu);
+        let config = role_config(n.role, n.index(), n.bind_addr.clone(), &etc.join("keys"), dir.join("wal"), etc.join("network.toml"), n.gpu).on_l1(&network.l1_rpc_url);
         write(out_dir.join(format!("configs/{}.toml", n.unit_name)), &toml::to_string_pretty(&config).map_err(|e| e.to_string())?, &mut written)?;
         let unit_file = format!("solana-squared-{}.service", n.unit_name);
         write(out_dir.join("units").join(&unit_file), &unit(manifest, n, binary, takes_subcommand), &mut written)?;

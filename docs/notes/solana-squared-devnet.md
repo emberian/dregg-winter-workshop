@@ -91,8 +91,8 @@ And it makes a wallet's calls of Solana (`POST /node/solana`) by the operator's 
 name, and has given up all files and all TCP ports but two when it begins to listen (Landlock; it does not start on a kernel without version 4 of it).
 
 **What a stranger can still spoil.** Many addresses together can use up the day's faucet, and keep L1 busy: a batch takes five seconds to settle there, so
-settling falls behind by as much. They can use up the committee's keys, of which each batch takes one, and the
-payer's lamports, which each batch costs. The ledger's tree has 2^32 places and an address is in the one that its first four bytes name. So somebody who sees an address before anything is at it can
+settling falls behind by as much. They can use up the committee's keys, of which each batch takes one. What a batch costs the payer
+they can ask for as often as the sequencer's allowance has it (`[purse]`): 50 batches at once and 15 an hour, which is 0.33 SOL a day, and then deposits share a batch every four minutes. The ledger's tree has 2^32 places and an address is in the one that its first four bytes name. So somebody who sees an address before anything is at it can
 take its place with a deposit of one lamport to an address like it. What is paid to the first address then goes back to its sender, and its owner opens an account under another number. An account that is there,
 or lamports, cannot be moved out of the way.
 

@@ -381,6 +381,7 @@ import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.BlindSequencing
 import PanZk.Zkvm.SlotEncryption
 import PanZk.Zkvm.SequencerEconomics
+import PanZk.Zkvm.SettlingPurse
 import PanZk.Zkvm.InferenceActionGate
 import PanZk.Zkvm.WithdrawalScreen
 import PanZk.Zkvm.SlabRepeat

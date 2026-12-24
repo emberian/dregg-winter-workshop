@@ -21,6 +21,8 @@ use panzk_zkvm::solana_squared::step::{self, wide};
 use serde::{Deserialize, Serialize};
 use solana_keypair::Keypair;
 
+use crate::purse::PurseToml;
+
 /// Composable node role selectable via `--role` or `role.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -460,6 +462,9 @@ pub struct RoleConfig {
     pub risk: RiskToml,
     #[serde(default)]
     pub prices: PricesToml,
+    /// The sequencer's: how many batches it settles that nobody pays for. `None`: as many as are asked for.
+    #[serde(default)]
+    pub purse: Option<PurseToml>,
     #[serde(default)]
     pub certs_dir: Option<PathBuf>,
     #[serde(default)]
@@ -488,6 +493,12 @@ fn default_gather_ms() -> u64 {
 }
 
 impl RoleConfig {
+    /// The same for a network whose vault is at `l1_rpc_url`: on a cluster its batches cost lamports, and strangers can ask for them.
+    pub fn on_l1(self, l1_rpc_url: &str) -> Self {
+        let purse = (self.role == RoleKind::Sequencer && !crate::l1::is_local(l1_rpc_url)).then(PurseToml::default);
+        RoleConfig { purse, ..self }
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let p = path.as_ref();
         let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;

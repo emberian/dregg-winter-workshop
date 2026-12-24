@@ -855,7 +855,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         let (name, gpu) = (node_name(role, index), o.gpu && role == RoleKind::Prover);
         let bind_addr = format!("127.0.0.1:{}", ports.of(role, index));
         let path = dir.join(format!("{name}.toml"));
-        role_config(role, index, bind_addr.clone(), &keys_dir, dir.join("wal").join(&name), network.clone(), gpu).save(&path)?;
+        role_config(role, index, bind_addr.clone(), &keys_dir, dir.join("wal").join(&name), network.clone(), gpu).on_l1(&manifest.l1_rpc_url).save(&path)?;
         specs.push(ClusterNodeSpec {
             unit_name: name.clone(),
             role,

@@ -381,6 +381,11 @@ the check, or the run, beside which its batch settled. Who signs `SETTLE` or `CL
 the signer of `SETTLE`. So a batch the committee certified with such an exit pays whoever brings it to L1. Anybody can pay for it with a transfer that leaves the ledger (`TransferOrExit`) for those 32 bytes. No node makes this exit by itself, and
 the fees the kernel collects cannot be drawn to fund it.
 
+So a batch that nobody pays for is a gift of whoever settles it, and a deposit of one lamport asks for one. The sequencer of a public network gives them out of an allowance (`[purse]` in its
+configuration, `purse.rs`): so many at once, and one more every so often. A batch with a million lamports for the settler in it is made at once and takes nothing out. What comes in when the allowance is used up
+shares the next batch. By Lean `SettlingPurse.spent_is_bounded` strangers make the operator settle at most `burst + t / every` batches by time `t`, however many deposits they make, and by
+`nobody_waits_longer` nobody waits longer than `every`. With the numbers that `keygen` writes that is 0.06 SOL in the first hour and 0.014 in each later one.
+
 ## 6. The two kinds of vault
 
 | | Names no step ledger | Names a step ledger (`V_EXECUTION`) |
@@ -592,6 +597,7 @@ gives a vault that names its step ledger neither pool nor notes, and a committee
 | `Dreggference/Evm/OrderEscrow.escrow_outcome`, `vouch_said` | Of the EVM escrow's bytes: a call that finishes funds a new order with its amount, or closes a funded one and pays once, by a record its gate knows; the members' gate knows what `t` of them sent | `evm-order-escrow` |
 | `SolanaSquaredBook/SettlerPay.settler_is_who_carried`, `paying_the_signer_robs` | The settler's exit goes to a key that signed every call of the work, and nobody else signed one; paying the settlement's signer instead lets another take it all | `bridge.rs` `settle`, `claim`; `bridge_vault::paid_to` |
 | `SolanaSquaredBook/ChildIdentity.child_is_one_account`, `child_is_what_was_made`, `signature_is_for_one_child`, `tooth_a_key_that_names_its_account` | A child's name is of one account of one parent, and of what that account was made of; a one-time signature made in one child is taken in no other; a key that named its own account could have none | `evidence.rs` `child_id`, `Chain::code`, `StepChain::code` |
+| `SettlingPurse.spent_is_bounded`, `nobody_waits_longer`, `who_pays_does_not_wait` | What strangers can make the operator settle for nothing | `purse.rs` |
 | `SolanaSquaredBook/L1Vault.l1_treasury_conserves`, `corrupt_committee_cannot_upgrade_unadmitted` | Where L1 checks the certificates, a treasury keeps its floor and its books whoever signs; no quorum upgrades one to a circuit without a finished check for that floor | `vault_floor.rs`, `claim_run.rs`, `step/l1_floor.rs` |
 | `VaultFloor.Proofs.fixed_admitted`, `split_admitted` | The two treasury circuits are safe and live | exported as `.zolean`; `vault.rs` admits by them |
 | `SolanaSquaredVault.treasury_conserves`, `release_capped`, `admitted_can_pay` | Section 2 | `Verifier::check_vault` |

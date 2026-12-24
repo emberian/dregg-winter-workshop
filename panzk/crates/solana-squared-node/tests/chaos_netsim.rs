@@ -15,7 +15,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use dsig_solana_wire::bridge_vault::Header;
+use dsig_solana_wire::bridge_vault::{Header, SETTLER};
 use dsig_solana_wire::samasika::Preconf;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::blind_seq::{
@@ -36,6 +36,7 @@ use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, ge
 use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
 use solana_squared_node::core::{BroadcastTarget, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use solana_squared_node::l1::{Evidence, InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
+use solana_squared_node::purse::PurseToml;
 use solana_squared_node::wal::Wal;
 use solana_squared_node::wire::{
     MempoolAction, PeerId, PreconfReceipt, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, decode_ticket_key,
@@ -290,6 +291,7 @@ struct Sim {
     finder: InMemoryLiteSvmL1,
     nodes: BTreeMap<PeerId, Option<NodeCore>>,
     risk: Option<RiskToml>,
+    purse: Option<PurseToml>,
     queue: BTreeMap<(u64, u64), Event>,
     count: u64,
     now: u64,
@@ -327,6 +329,10 @@ fn name(by: PeerId, a: &L1Action) -> &'static str {
 
 impl Sim {
     fn new(c: &Arc<Cluster>, seed: u64, corrupt: u32, risk: Option<RiskToml>) -> Self {
+        Self::with_purse(c, seed, corrupt, risk, None)
+    }
+
+    fn with_purse(c: &Arc<Cluster>, seed: u64, corrupt: u32, risk: Option<RiskToml>, allowance: Option<PurseToml>) -> Self {
         let l1 = bootstrap_l1(&c.manifest, &c.so, &c.made.keys_dir).unwrap();
         for u in (0..USERS).map(user) {
             l1.deposit(100 * SOL, &solana_key(&address(&u)), None).unwrap();
@@ -342,6 +348,7 @@ impl Sim {
             finder,
             nodes: BTreeMap::new(),
             risk,
+            purse: allowance,
             queue: BTreeMap::new(),
             count: 0,
             now: 0,
@@ -373,6 +380,7 @@ impl Sim {
     fn up(&mut self, p: PeerId) {
         let mut cfg = RoleConfig { wal_dir: self.wal(p), ..self.c.config(p) };
         cfg.risk = self.risk.unwrap_or(cfg.risk);
+        cfg.purse = self.purse;
         let node = NodeCore::open(&cfg, &self.c.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
         self.nodes.insert(p, Some(node));
@@ -948,6 +956,46 @@ fn crashes(c: &Arc<Cluster>, seed: u64) -> (Vec<(PeerId, Moment)>, usize, usize,
     println!("seed {seed}: {} batches in {} ms, crashes {done:?}", v.seq, s.now);
     let blind = s.audit.locks.iter().map(|l| l.0.orders.len()).sum();
     (done, torn, v.seq as usize, blind)
+}
+
+// --- What the operator settles for nothing ---
+
+/// Somebody deposits a lamport twice a second for a minute. The operator settles what its purse has and no more, and everybody's lamports arrive all the same. With the purse empty, who pays for the
+/// settling has a batch at once.
+#[test]
+fn a_lamport_at_a_time_spends_no_more_than_the_purse() {
+    let c = cluster((4, 1), |_| ());
+    let terms = PurseToml { burst: 2, every_ms: 6_000, settle_lamports: 1_000_000 };
+    let mut s = Sim::with_purse(&c, 7, 0, None, Some(terms));
+    let victim = user(3);
+    s.until("the first deposits on L1", 60_000, |s| s.vault().seq >= 1 && s.vault().pending_deposits.is_empty());
+    let first = s.vault().inbox;
+    let held = net(&s.account(&victim).port, 0);
+    let begun = s.now;
+    for _ in 0..120 {
+        s.l1.deposit(1, &solana_key(&address(&victim)), None).unwrap();
+        s.run(500);
+    }
+    let made = s.vault().seq;
+    assert!((8..=2 + s.now / terms.every_ms).contains(&made), "{made} batches in {} ms", s.now);
+    s.until("the last lamport", 2 * terms.every_ms + 10_000, |s| s.vault().inbox == first + 120);
+    assert_eq!(net(&s.account(&victim).port, 0), held + 120);
+    println!("120 deposits of a lamport in {} ms: {made} batches", s.now - begun);
+
+    // The purse is empty now, or has one batch. Requests that nobody pays for take that.
+    let ready = |s: &Sim| s.sequencer().unwrap().status()["purse"]["batches"].as_u64().unwrap();
+    while ready(&s) > 0 {
+        let seq = s.vault().seq;
+        s.l1.deposit(1, &solana_key(&address(&victim)), None).unwrap();
+        s.until("a batch out of the purse", 20_000, |s| s.vault().seq > seq);
+    }
+    let (seq, at) = (s.vault().seq, s.now);
+    s.until("the next draft", 10_000, |s| s.open() == Some(seq));
+    let a = s.pay(&user(5), SETTLER, terms.settle_lamports, 0);
+    let id = s.submit(a);
+    s.until("a batch that is paid for", 4_000, |s| s.replies.contains_key(&id));
+    assert_eq!(s.receipt(id).unwrap().seq, seq);
+    assert!(s.now - at < terms.every_ms);
 }
 
 // --- The bond, a sequencer that is gone and a backup prover ---
