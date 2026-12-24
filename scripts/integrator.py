@@ -361,7 +361,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
         BUSY.discard("the build")                    # until it begins, the slow gates do not wait for it
         doing(who, f"waiting for memory to build ({available_gb()} GB available, {BUILD_ROOM_GB} wanted)")
         time.sleep(20)
-    if not FORGE and name == "build":
+    if not FORGE and name == "build" and HOLDS[0]:
         BUSY.add("the build")
     # forge has 30 GB, of which a RAM disk and three build slots of other lanes may take all: on 2026-12-24 at 00:10 it stood still, and the
     # services on it, with this loop's 20. Nothing starts there without FORGE_LEAVE_GB beside what it is likely to take. A gate's cap is a
@@ -803,7 +803,8 @@ def emit(commit, long=False):
     return bool(later) and not long
 
 
-BUSY = set()                 # what the slow loops give way to: hbox's build, which replaces what they have queued
+BUSY = set()                 # what the slow loops give way to: hbox's build of a whole batch, which replaces what they have queued
+HOLDS = [False]              # whether the build that runs is one. That of a feature set is not: three proofs in line stood still for a quarter of an hour at each
 BUILD_ROOM_GB = 26           # GB available before a build of tests starts on hbox
 EMIT_GB = 12                 # GB: what a second slow gate leaves free on hbox beside that, for an emission
 EMITTING = threading.Event()
@@ -2102,7 +2103,8 @@ def batch_of(c, wide, asked, alone):
         keep_small(ws)
     rnd = 0
     while True:
-        if not FORGE:
+        HOLDS[0] = not FORGE and not wide
+        if HOLDS[0]:
             BUSY.add("the build")
         BUILDING.set()
         try:
@@ -2605,7 +2607,7 @@ def slow_loop(who, heavy):
             # for that, and beside another gate the room of an emission too while one runs. What the gates begun in the last minutes will
             # take is not taken yet.
             beside, avail = len(RUNNING - AWAY_OWN.keys()), 999 if FORGE else available_gb()
-            spare = 12 + (EMIT_GB if beside and EMITTING.is_set() else 0) + sum(gb for at, gb in BEGUN if time.time() - at < 300)
+            spare = 12 + (EMIT_GB if beside and EMITTING.is_set() else 0) + (EMIT_GB if BUILDING.is_set() else 0) + sum(gb for at, gb in BEGUN if time.time() - at < 300)
 
             def own(k):
                 return (max(S["gates"].get(k, {}).get("peak", 0), S["need"].get(k, 0)) or says(S["gates"].get(k, {}).get("line", ""), HEAVY_GUESS)) // 1024 + 1
