@@ -343,7 +343,7 @@ In the fixture, missing evidence, an unbound token and a fresh holder proof for 
   proof: [panzk-zktls/src/pqtlsn\_receipt.rs (pqtlsn's `pqtlsn-wire` types) · panzk-zkvm/src/{zktls\_oracle,bushel\_host}.rs],
 )
 
-The response is read today from the disclosed server secret. The witnessed-call proof (#link(<sec-witnessed-call>)[below]) replaces that disclosure with a proof about the hidden plaintext.
+The response is read from the disclosed server secret, so whoever checks a receipt sees all of the response. That holds for every caveat, payment and named domain here. The witnessed-call proof (#link(<sec-witnessed-call>)[below]) is about a plaintext that stays hidden. No consumer takes one: a test makes and checks it on recorded sessions.
 
 #counterexample-box("Checking a payment claim", [
   A maker's `PqtlsnFiatPaymentSpec` fixes a request, a status, a reference, a recipient IBAN hash, a currency and minimum cents. The SDK's `verify_fiat_payment_receipt` verifies the receipt under the pinned seats and reads those fields from the response the receipt opens. The daemon's fiat handler takes the same receipt bytes and reads the payment facts from them, where it once compared values its caller submitted. Its proceeds appear in the local Spine mirror. Check the recipient's actual spend path before calling the payment collected.
@@ -389,7 +389,7 @@ A receipt whose reader opens the response has shown the reader the response. An 
 
 An agent makes calls under capabilities. A `Capability` is one call shape of one server: the template, the holes that it fixes itself, the slots that the caller fills, how the response is read and what a call costs. Authority over it is an Authmesh grant, scoped to the whole host or to that shape alone.
 
-One function decides, `callClause`. It returns nothing for a call that it admits and otherwise the first clause that does not hold. A refused call leaves its clause in the agent's journal, and no credential is released for it. The journal is a cell, so whoever has its head has every call in order, refused ones included. In a sealed run of the journal every witnessed record holds of a witness (`sealed_witnessed`), and no two places carry one statement (`sealed_once`).
+One function decides, `callClause`. It returns nothing for a call that it admits and otherwise the first clause that does not hold. A refused call leaves its clause in the agent's journal, and no credential is released for it. The journal is a cell, so whoever has its head has every call that was witnessed or refused, in order. A call that was admitted and sent, and whose exchange then broke off, has no record: the desk returns an error and gives the price back. In a sealed run of the journal every witnessed record holds of a witness (`sealed_witnessed`), and no two places carry one statement (`sealed_once`).
 
 What stands between the agent and the credential is the host that fills the hole. It must keep the credential to itself. No proof here says that it does.
 
@@ -416,4 +416,4 @@ Where does the blinding factor come from? If the holder chose it, each choice wo
   src: "panzk-zkvm/src/standard_vc.rs",
 )
 
-The proof is post-quantum and the signature in it is not: whoever can forge P-256 signatures can forge the issuer's. #link(<sec-credentials>)[Chapter 12] has credentials made of hash trees and lattice signatures. What the text *means* as JSON or CBOR is not stated in Lean. The theorem is about bytes.
+The proof is post-quantum and the signature in it is not: whoever can forge P-256 signatures can forge the issuer's. #link(<sec-credentials>)[Chapter 12] has credentials made of hash trees and lattice signatures. The circuit is about bytes. What the bytes mean is a second theorem: a filled form is read, by a reader of JSON or CBOR that knows nothing of the circuit, as the issuer's own tree with the holder's values in its holes (`json_meaning`, `item_meaning`). A hole may be wider than its value, and then the length of the value is in no public word (`lengths_hidden`).

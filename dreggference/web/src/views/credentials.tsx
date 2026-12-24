@@ -25,7 +25,7 @@ export function Credentials(p: { chain: Chain; session: Session }) {
   return <>
     <h1>Credentials</h1>
     <p class="lead">An issuer says something about you once, and your wallet keeps it. A venue then gets a proof of what it asks, and not the credential.</p>
-    <Show when={bad(desk.latest)}>{e => <p class="banner" role="alert">This network has no credentials: {e()}</p>}</Show>
+    <Show when={bad(desk.latest)}>{e => <p class="banner" role="alert">{e()}</p>}</Show>
     <Show when={now()}>{d => <div class="columns">
       <div class="stack">
         <Panel title="Your credential">
@@ -77,7 +77,7 @@ function Enroll(p: { session: Session; then: () => Promise<void>; any: boolean }
       <div class="pair"><Field name="Age" value={age()} set={setAge} numeric /><Field name="Region, by its ISO number" value={region()} set={setRegion} numeric help="756 is Switzerland." /></div>
       <Choice name="Accredited" of={[["no", "Not accredited"], ["yes", "Accredited"]]} value={accredited() ? "yes" : "no"} set={v => setAccredited(v === "yes")} />
       <Go of={go} name="Get a test credential" busy="Asking the issuer…" />
-      <p class="fine">This issuer is for tests, and enrolls anybody under whatever they say. A real one would check a document, once. The issuer knows what it enrolled. The wallet shows its newest credential.</p>
+      <p class="fine">This issuer is for tests, and enrolls anybody under whatever they say. A real one would check a document, once. The issuer knows what it enrolled and can tell whose each tag is. On this network one program is the issuer, checks for the faucet, counts the poll and keeps the door of the pool, so its operator can tell who voted for what. The wallet shows its newest credential.</p>
     </form></Show>;
 }
 
@@ -146,7 +146,7 @@ function Pool(p: { session: Session; chain: Chain; asks: NodePolicy }) {
   return <Panel title="The gated pool" note={`For people of region ${p.asks.shown[1]} who are ${p.asks.range[0]} or older, and for notes that are not in the bad set.`}>
     <div class="form"><Field name="Give" unit="SOL" value={amount()} set={setAmount} numeric />
       <Go of={go} name="Trade a private note" busy="Proving on this device…" />
-      <p class="fine">Your wallet proves the spend, your credential, and that the note is yours and clean. The node checks the last two before it takes your trade, and nobody checks them after it. Get test notes under <a href="#/cash">Private balance</a>.</p></div>
+      <p class="fine">Your wallet proves the spend, your credential, and that the note is yours and clean. The node checks the last two before it takes your trade, and nobody checks them after it. All that you trade here in one day comes with the same tag, so the node can see that it is one person's. Get test notes under <a href="#/cash">Private balance</a>.</p></div>
   </Panel>;
 }
 
