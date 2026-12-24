@@ -94,8 +94,9 @@ pub fn plan(bit_vars: usize, target: BinTarget, dest: Destination) -> Option<&'s
 
 /// The rows whose shape a protocol chose for itself, a set each ([`shaped_rows`], Lean
 /// `Dsig.ConcreteSecurity.ShapedRows`).
-pub const SHAPED: [&[BinPlan]; 8] = [
+pub const SHAPED: [&[BinPlan]; 9] = [
     shaped_rows::L1_EVERYDAY_ROWS,
+    shaped_rows::L1_EVERYDAY_LOW_ROWS,
     shaped_rows::L1_COMMON_ROWS,
     shaped_rows::L1_COMMON_LOW_ROWS,
     shaped_rows::LAST_WIRE_ROWS,

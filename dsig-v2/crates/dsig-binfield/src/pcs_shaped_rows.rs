@@ -34,6 +34,32 @@ pub const L1_EVERYDAY_ROWS: &[BinPlan] = &[
     BinPlan { bit_vars: 40, target: Everyday80, log_inv_rate: 4, folds: &[5, 4, 4, 3, 3, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 286721, mca_m: 187, mca_d: 2428, queries: 85 },
 ];
 
+/// A batch in one of the smaller rooms, `Everyday80` at rate `2^-6` (`Opening1::of_room_at`).
+pub const L1_EVERYDAY_LOW_ROWS: &[BinPlan] = &[
+    BinPlan { bit_vars: 19, target: Everyday80, log_inv_rate: 6, folds: &[5, 2], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 20, target: Everyday80, log_inv_rate: 6, folds: &[5, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 21, target: Everyday80, log_inv_rate: 6, folds: &[5, 4], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 22, target: Everyday80, log_inv_rate: 6, folds: &[5, 3, 2], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 23, target: Everyday80, log_inv_rate: 6, folds: &[5, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 24, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 25, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 4], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 26, target: Everyday80, log_inv_rate: 6, folds: &[5, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 27, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 28, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 4, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 29, target: Everyday80, log_inv_rate: 6, folds: &[5, 3, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 30, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 31, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 4, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 32, target: Everyday80, log_inv_rate: 6, folds: &[5, 3, 3, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 33, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 3, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 34, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 4, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 35, target: Everyday80, log_inv_rate: 6, folds: &[5, 3, 3, 3, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 36, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 3, 3, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 37, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 4, 3, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 38, target: Everyday80, log_inv_rate: 6, folds: &[5, 3, 3, 3, 3, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 39, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 3, 3, 3, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+    BinPlan { bit_vars: 40, target: Everyday80, log_inv_rate: 6, folds: &[5, 4, 4, 3, 3, 3, 3, 3], final_vars: 6, pow_bits: 20, agreement: 144385, mca_m: 420, mca_d: 11714, queries: 56 },
+];
+
 /// A batch that settles on Solana, `Common128` at rate `2^-4` (`Opening1::COMMON`).
 pub const L1_COMMON_ROWS: &[BinPlan] = &[
     BinPlan { bit_vars: 19, target: Common128, log_inv_rate: 4, folds: &[5, 2], final_vars: 6, pow_bits: 20, agreement: 286721, mca_m: 187, mca_d: 2428, queries: 58 },

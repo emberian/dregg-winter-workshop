@@ -101,6 +101,83 @@ binpcs n=40 target=e80 rate=4 folds=5,4,4,3,3,3,3,3 final=6 pow=20 theta=286721 
 #guard_msgs in
 #eval IO.println ("\n".intercalate (l1EverydayRows.map Row.line))
 
+/-- Part 0 of `l1EverydayLowRows`. -/
+def l1EverydayLowRows0 : List Row :=
+  [ ⟨19, .everyday80, 6, [5, 2], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨20, .everyday80, 6, [5, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨21, .everyday80, 6, [5, 4], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨22, .everyday80, 6, [5, 3, 2], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨23, .everyday80, 6, [5, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨24, .everyday80, 6, [5, 4, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨25, .everyday80, 6, [5, 4, 4], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨26, .everyday80, 6, [5, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨27, .everyday80, 6, [5, 4, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨28, .everyday80, 6, [5, 4, 4, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨29, .everyday80, 6, [5, 3, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨30, .everyday80, 6, [5, 4, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨31, .everyday80, 6, [5, 4, 4, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨32, .everyday80, 6, [5, 3, 3, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨33, .everyday80, 6, [5, 4, 3, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩ ]
+
+set_option maxRecDepth 16384 in
+set_option maxHeartbeats 8000000 in
+theorem l1EverydayLowRows0_check : l1EverydayLowRows0.all (fun r => r.meets && r.tight) = true := by
+  decide +kernel
+
+/-- Part 1 of `l1EverydayLowRows`. -/
+def l1EverydayLowRows1 : List Row :=
+  [ ⟨34, .everyday80, 6, [5, 4, 4, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨35, .everyday80, 6, [5, 3, 3, 3, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨36, .everyday80, 6, [5, 4, 3, 3, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨37, .everyday80, 6, [5, 4, 4, 3, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨38, .everyday80, 6, [5, 3, 3, 3, 3, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨39, .everyday80, 6, [5, 4, 3, 3, 3, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩,
+    ⟨40, .everyday80, 6, [5, 4, 4, 3, 3, 3, 3, 3], 6, 20, 144385, 420, 11714, 56⟩ ]
+
+set_option maxRecDepth 16384 in
+set_option maxHeartbeats 8000000 in
+theorem l1EverydayLowRows1_check : l1EverydayLowRows1.all (fun r => r.meets && r.tight) = true := by
+  decide +kernel
+
+/-- A batch in one of the smaller rooms, `Everyday80` at rate `2^-6` (`Opening1::of_room_at`). -/
+def l1EverydayLowRows : List Row :=
+  l1EverydayLowRows0 ++ l1EverydayLowRows1
+
+theorem l1EverydayLowRows_check : l1EverydayLowRows.all (fun r => r.meets && r.tight) = true := by
+  simp only [l1EverydayLowRows, List.all_append, l1EverydayLowRows0_check, l1EverydayLowRows1_check, Bool.and_self]
+
+theorem l1EverydayLowRows_opening (r : Row) (hr : r ∈ l1EverydayLowRows) : r.OpeningSound := by
+  have h := List.all_eq_true.mp l1EverydayLowRows_check r hr
+  simp only [Bool.and_eq_true] at h
+  exact Row.openingSound_of_meets h.1
+
+/--
+info: binpcs n=19 target=e80 rate=6 folds=5,2 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=20
+binpcs n=20 target=e80 rate=6 folds=5,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=21
+binpcs n=21 target=e80 rate=6 folds=5,4 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=22
+binpcs n=22 target=e80 rate=6 folds=5,3,2 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=24
+binpcs n=23 target=e80 rate=6 folds=5,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=25
+binpcs n=24 target=e80 rate=6 folds=5,4,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=26
+binpcs n=25 target=e80 rate=6 folds=5,4,4 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=27
+binpcs n=26 target=e80 rate=6 folds=5,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=29
+binpcs n=27 target=e80 rate=6 folds=5,4,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=30
+binpcs n=28 target=e80 rate=6 folds=5,4,4,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=31
+binpcs n=29 target=e80 rate=6 folds=5,3,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=33
+binpcs n=30 target=e80 rate=6 folds=5,4,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=34
+binpcs n=31 target=e80 rate=6 folds=5,4,4,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=35
+binpcs n=32 target=e80 rate=6 folds=5,3,3,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=37
+binpcs n=33 target=e80 rate=6 folds=5,4,3,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=38
+binpcs n=34 target=e80 rate=6 folds=5,4,4,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=39
+binpcs n=35 target=e80 rate=6 folds=5,3,3,3,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=41
+binpcs n=36 target=e80 rate=6 folds=5,4,3,3,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=42
+binpcs n=37 target=e80 rate=6 folds=5,4,4,3,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=43
+binpcs n=38 target=e80 rate=6 folds=5,3,3,3,3,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=45
+binpcs n=39 target=e80 rate=6 folds=5,4,3,3,3,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=46
+binpcs n=40 target=e80 rate=6 folds=5,4,4,3,3,3,3,3 final=6 pow=20 theta=144385 m=420 D=11714 q=56 k=47
+-/
+#guard_msgs in
+#eval IO.println ("\n".intercalate (l1EverydayLowRows.map Row.line))
+
 /-- Part 0 of `l1CommonRows`. -/
 def l1CommonRows0 : List Row :=
   [ ⟨19, .common128, 4, [5, 2], 6, 20, 286721, 187, 2428, 58⟩,
@@ -514,6 +591,6 @@ binpcs n=29 target=c rate=3 folds=7,4 final=12 pow=20 theta=374561 m=5751 D=3488
 #guard_msgs in
 #eval IO.println ("\n".intercalate (sheetpanRows.map Row.line))
 
-#assert_std_axioms l1EverydayRows_opening l1CommonRows_opening l1CommonLowRows_opening lastWireRows_opening smallTableRows_opening paymentRows_opening microRows_opening sheetpanRows_opening
+#assert_std_axioms l1EverydayRows_opening l1EverydayLowRows_opening l1CommonRows_opening l1CommonLowRows_opening lastWireRows_opening smallTableRows_opening paymentRows_opening microRows_opening sheetpanRows_opening
 
 end Dsig.ConcreteSecurity.BinPcsPlan

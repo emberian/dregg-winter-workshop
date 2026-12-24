@@ -274,14 +274,15 @@ fn the_openings_a_chain_can_check() {
 fn a_proof_is_of_its_batch_and_its_target() {
     for (name, room) in &ROOMS[..2] {
         let counts = room.counts().unwrap();
-        for opening in [Opening1::EVERYDAY, Opening1::COMMON] {
+        for opening in [Opening1::EVERYDAY, Opening1::of_room_at(BinTarget::Everyday80, name), Opening1::COMMON] {
             let (p, _) = batch(1).prove_l1(opening, &counts, [5; 32]).unwrap();
             p.verify().unwrap_or_else(|e| panic!("{name} {opening:?}: {e:?}"));
             assert!(p.opening_is_a_row().unwrap(), "{name} {opening:?}");
             let bytes = p.proof.to_bytes();
             assert_eq!(SemVmBinPcsProof::<BinExt192>::decode(&bytes).as_ref(), Some(&p.proof));
             // The receiver of another target.
-            let other = if opening == Opening1::COMMON { Opening1::EVERYDAY } else { Opening1::COMMON };
+            let target = if opening.target == BinTarget::Common128 { BinTarget::Everyday80 } else { BinTarget::Common128 };
+            let other = Opening1 { target, ..opening };
             assert!(step_book().verify(&p.statement, &p.proof, &other.policy().over::<BinExt192>()).is_err(), "{name}: another target");
             // Another batch's statement.
             let (two, _) = batch(2.min(room.transactions as u64 / 2)).prove_l1(opening, &counts, [6; 32]).unwrap();
@@ -296,7 +297,7 @@ fn a_proof_is_of_its_batch_and_its_target() {
                 let taken = SemVmBinPcsProof::<BinExt192>::decode(&bad).is_some_and(|q| step_book().verify(&p.statement, &q, &p.policy()).is_ok());
                 assert!(!taken, "{name} {opening:?}: byte {at} of {} changed", bytes.len());
             }
-            println!("{name} {:?}: {} proof bytes, {} words for L1", opening.target, bytes.len(), p.words().unwrap().len());
+            println!("{name} {:?} 2^-{}: {} proof bytes, {} words for L1", opening.target, opening.shape.log_inv_rate, bytes.len(), p.words().unwrap().len());
         }
     }
 }
