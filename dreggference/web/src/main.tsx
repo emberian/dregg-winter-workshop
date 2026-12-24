@@ -96,7 +96,7 @@ function App() {
         <Match when={view() === "crossing"}><Crossing chain={chain} session={session} /></Match>
         <Match when={view() === "studio"}><Studio chain={chain} session={session} at={route().at} /></Match>
         <Match when={view() === "names"}><Names chain={chain} session={session} /></Match>
-        <Match when={view() === "ledger"}><Ledger chain={chain} at={route().at} /></Match>
+        <Match when={view() === "ledger"}><Ledger chain={chain} session={session} at={route().at} /></Match>
         <Match when={view() === "build"}><Build chain={chain} session={session} /></Match>
         <Match when={view() === "about"}><About chain={chain} /></Match>
         <Match when={view() === "cash"}><Cash chain={chain} session={session} /></Match>

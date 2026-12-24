@@ -82,7 +82,6 @@ export function createChain() {
   const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<NodeState>();
   const [runs, setRuns] = createSignal<Runs>(runsOf({})), [networks, setNetworks] = createSignal<readonly Place[]>([]);
   const [light, setLight] = createSignal<Light | { error: string }>();
-  const [batches, setBatches] = createSignal<readonly (Checked | { seq: number; error: string })[]>([]);
   const [seen, setSeen] = createSignal<readonly Seen[]>([]), [round, setRound] = createSignal<Round | null>();
   /** Seconds a batch takes to settle, as this page saw it last. */
   const [pace, setPace] = createSignal(SETTLES);
@@ -117,15 +116,19 @@ export function createChain() {
       } catch (e) { setLight({ error: said(e) }); }
     }
     setState(next);
-    // The table has the newest ones; a batch's own page asks for an older one.
-    const top = Number(next.batches), have = new Map(batches().map(b => [b.seq, b]));
-    const wanted = Array.from({ length: Math.min(top, 24) }, (_, i) => top - 1 - i);
-    const got = await Promise.all(wanted.map(async seq => { const old = have.get(seq); return old && !("error" in old) ? old : batch(seq).catch(e => ({ seq, error: said(e) })); }));
-    if (mine === run) setBatches(got);
   }
 
-  /** Batch `seq`, every byte of it checked against the header that the committee signed. */
-  async function batch(seq: number): Promise<Checked> {
+  const read = new Map<string, Promise<Checked>>();
+  /** Batch `seq`, every byte of it checked against the header that the committee signed. The page keeps the last ones that it read. */
+  function batch(seq: number): Promise<Checked> {
+    const at = network()?.anchor + "/" + seq, had = read.get(at) ?? checked(seq);
+    read.delete(at); read.set(at, had);
+    // One that Solana has not settled may still learn who made it final.
+    had.then(c => { if (!c.raw.settled) read.delete(at); }, () => read.delete(at));
+    if (read.size > 32) read.delete(read.keys().next().value!);
+    return had;
+  }
+  async function checked(seq: number): Promise<Checked> {
     const n = network();
     if (!n) throw new Error("No network yet.");
     const raw = await asked<RawBatch>(new Node(url()), "/light/batch/" + seq), { package: light, data } = evidence(raw), core = await checker(), from = performance.now();
@@ -138,7 +141,7 @@ export function createChain() {
   async function follow(at: string) {
     const mine = ++run;
     let node: Node, n: Network | undefined, socket: WebSocket | undefined, wake: (() => void) | undefined;
-    setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined); setNetwork(undefined); setStatus(undefined); setState(undefined); setLight(undefined); setBatches([]); setRound(undefined);
+    setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined); setNetwork(undefined); setStatus(undefined); setState(undefined); setLight(undefined); setRound(undefined);
     try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
     // Whoever serves this page chooses its node too, so a pin of that one protects nobody from them: a new network there is taken, and said.
     const ours = node.url === new Node(HOME).url || new URL(node.url).origin === location.origin;
@@ -191,7 +194,7 @@ export function createChain() {
     settles(seq: number): { done: boolean; seconds: number } { const v = status()?.vault?.seq ?? 0; return { done: v > seq, seconds: Math.max(1, seq - v + 1) * pace() }; },
     /** Who makes the batches, where that is not one sequencer. */
     producers: () => status()?.producers ?? undefined,
-    url, link, network, status, state, light, batches, seen, stranger, restarted, round, batch,
+    url, link, network, status, state, light, seen, stranger, restarted, round, batch,
     /** This browser has an account on the new network. */
     arrived() { localStorage.removeItem(RESTARTED); setRestarted(false); },
     node: () => new Node(url()),

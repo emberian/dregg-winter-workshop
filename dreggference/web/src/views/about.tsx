@@ -3,7 +3,7 @@
 // `docs/notes/proof-size.md` and `docs/notes/last-proof.md`. Whether a part runs here is read from the network (`Chain.runs`), and where it does not the page says which network of this site
 // has it. What no network of this site can have yet says so itself: change it when that changes.
 import { type JSX, Show, createResource } from "solid-js";
-import { type Chain, type Checked, type Place, type Producers, type Runs, type Sealed, checker } from "../chain";
+import { type Chain, type Place, type Producers, type Runs, type Sealed, checker } from "../chain";
 import { about, base58, count, decimal, short } from "../format";
 import { type Fact, Facts, Panel } from "../ui";
 import { Go } from "./elsewhere";
@@ -43,7 +43,7 @@ const ByStake = (p: { of: Producers; sealed: Sealed | null; proves: boolean }) =
 export function About(p: { chain: Chain }) {
   const { chain } = p, n = () => chain.network()!, vault = () => chain.status()?.vault;
   const [committee] = createResource(() => chain.network()?.anchor, async a => (await checker()).call<{ committeeSize: number; quorum: number }>({ anchor: { anchor: a } }));
-  const last = () => chain.batches().find((b): b is Checked => !("error" in b) && chain.settles(b.seq).done);
+  const [read] = createResource(() => chain.status()?.vault?.seq || undefined, settled => chain.batch(settled - 1)), last = () => read.error ? undefined : read.latest;
   const proves = () => chain.status()?.settled_by === "proof", many = () => chain.producers();
   return <div class="narrow text">
     <h1>Solana²</h1>

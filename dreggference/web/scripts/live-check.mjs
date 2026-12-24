@@ -266,28 +266,27 @@ try {
 
   // --- The ledger, which any visitor's browser checks ---
   await ana.go("ledger", "Explorer");
-  const total = Number((await ask("/state")).batches), rows = ana.page.locator("table tbody tr");
-  await until("every batch", async () => await rows.count() === Math.min(total, 24));
-  assert.equal(await ana.page.locator("tr[data-bad]").count(), 0);
-  assert.match(await rows.last().innerText(), /2 deposits from Solana/);
+  const total = Number((await ask("/state")).batches), rows = ana.page.locator(".batches tbody tr");
+  await until("every batch", async () => await rows.count() === Math.min(total, 50));
+  assert.match(await rows.last().innerText(), /2 deposits/);
   await until("their settlement", async () => !(await ana.page.locator(".waits").count()));
   await ana.shot("ledger");
-  await rows.filter({ hasText: "to Solana" }).first().getByRole("link").click();
-  await ana.page.getByText(/This browser checked all/).waitFor();
+  await rows.filter({ hasText: "withdrawal" }).first().getByRole("link").first().click();
+  await ana.page.getByText(/Your browser checked its signatures and all/).waitFor();
   assert.match(await ana.panel("What happened").innerText(), /Out\s+0\.75 SOL to \S+ on Solana/);
   await ana.shot("batch");
   await ana.go("ledger/account/" + me, /…/);
-  await ana.page.getByText("0.99999 SOL").waitFor(); await ana.page.getByText("Its owner can replace the key at any time.").waitFor();
+  await ana.page.getByText("0.99999 SOL").waitFor(); await ana.panel("Who can move it").waitFor();
   await ana.shot("account");
-  step(`${total} batches checked byte by byte, and an account opened under the last header`);
+  step(`${total} batches in the list, one checked byte by byte, and an account opened under the last header`);
 
   assert.deepEqual(errors, [], "nothing on any console");
 
   // --- A node that lies, and one that is gone ---
   lie = (path, b) => path.startsWith("/light/batch/") ? b.replace(/("data_hex":"[0-9a-f]{900})(.)/, (_, a, c) => a + (c === "0" ? "1" : "0")) : b;
-  await ana.go("ledger", "Explorer"); await ana.page.reload();
-  await until("the refusals", async () => await ana.page.locator("tr[data-bad]").count() === Math.min(total, 24));
-  assert.match(await ana.page.locator("tr[data-bad]").first().innerText(), /not what the header commits to/);
+  await ana.go("ledger/0", "Batch 0"); await ana.page.reload();
+  await ana.page.getByRole("alert").filter({ hasText: "not what the header commits to" }).waitFor();
+  await ana.go("ledger", "Explorer");
   lie = (path, b) => path === "/state" ? b.replace(/"commitment":"../, m => m.slice(0, -2) + (m.endsWith("00") ? "01" : "00")) : b;
   await ana.page.reload(); await ana.page.getByText("another state than the committee signed").first().waitFor();
   lie = undefined; cut = true;

@@ -42,6 +42,8 @@ one with the extension. What the page says is held against Solana and the node.
 `scripts/journey-check.mjs --site URL` does the same for a served site whose network Solana checks by proof: four people with and without a Solana wallet, for which
 it has a stand-in. It takes about a minute where a batch settles in seconds.
 
+`scripts/explorer-check.mjs URL` opens every page of the explorer of a served site at two widths, follows a payout to its batch and to Solana, and searches by each kind of name.
+
 `scripts/credentials-check.mjs --node URL` works the page of credentials against a node whose sequencer has `[credentials]` in its configuration, with a gated pool and a faucet that
 pays claims, and reads the body of every request the page makes. `--bad COMMAND` marks the notes bad and looks that the wallet then proves nothing.
 

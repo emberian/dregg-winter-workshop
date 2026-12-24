@@ -161,6 +161,23 @@ tr[data-bad] td { color: var(--bad); }
 .window td button { min-height: 32px; padding: 3px 10px; font-size: 14px; }
 td[data-ruling=CLEAN] { color: var(--good); font-weight: 580; } td[data-ruling=SUSPICIOUS] { color: var(--wait); font-weight: 580; }
 
+.tabs { display: flex; gap: 4px 20px; margin: 0 0 16px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+.tabs a { flex: none; padding: 8px 0; color: var(--soft); text-decoration: none; font-weight: 560; border-bottom: 2px solid transparent; }
+.tabs a:hover { color: var(--ink); } .tabs a[aria-current] { color: var(--ink); border-color: var(--act); }
+.search.small { margin: 16px 0 0; } .search.small .field > span:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.who { white-space: nowrap; } .search .go { align-self: end; }
+.more { margin-top: 16px; }
+.told { margin: 0 0 4px; font-weight: 560; } .told .who:last-child { margin-left: 8px; font-weight: 400; }
+.under { display: block; margin-top: 2px; }
+.address-line { margin: -4px 0 12px; } .address-line .copy { padding: 0; font-size: 14px; }
+.fine.first { margin: 0 0 12px; color: inherit; }
+.stages { margin: 0 0 16px; padding: 0; list-style: none; font-size: 14px; }
+.stages li { display: grid; grid-template-columns: 4em 8em minmax(0, 1fr); gap: 2px 12px; padding: 8px 0; } .stages li + li { border-top: 1px solid var(--line); }
+.stages .n { color: var(--soft); font-variant-numeric: tabular-nums; } .stages b { font-weight: 580; }
+.rights { margin: 0; font-size: 14px; } .rights dt { font-weight: 580; } .rights dd { margin: 2px 0 12px; color: var(--soft); max-width: 68ch; text-wrap: pretty; } .rights dd b { font-weight: 580; color: var(--ink); } .rights dd b[data-tone=good] { color: var(--good); } .rights dd b[data-tone=bad] { color: var(--bad); }
+.facts + .facts { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.scroll.tall { max-height: 420px; overflow-y: auto; }
+time { white-space: nowrap; }
 .crumbs { display: flex; flex-wrap: wrap; gap: 16px; margin: 24px 0 -16px; font-size: 14px; }
 .rows-plain { margin: 0; padding: 0; list-style: none; }
 .step > h3 { margin-top: 0; }
@@ -257,3 +274,11 @@ tr[data-here] td { font-weight: 600; }
 }
 /* Six pages do not fit a phone: the row scrolls, and the page does not. */
 @media (max-width: 760px) { .top nav { max-width: 100%; overflow-x: auto; scrollbar-width: none; } .top nav a { flex: none; } }
+/* A table whose rows are read one by one on a phone: each has its cells below each other, with their column's name where it helps. */
+@media (max-width: 760px) {
+  .stacks, .stacks :is(tbody, tr, td) { display: block; } .stacks thead { position: absolute; clip-path: inset(50%); }
+  .stacks tr { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 10px 0; border-top: 1px solid var(--line); } .stacks tr:first-child { border-top: 0; padding-top: 0; }
+  .stacks td, .stacks td.n { padding: 0; border: 0; text-align: left; }
+  .stacks td:nth-child(2) { margin-right: auto; } .of-batch::before { content: "Batch "; color: var(--soft); } .batches td:nth-child(3) { flex: 1 0 100%; }
+  .stages li { grid-template-columns: 3.6em minmax(0, 1fr); } .stages li > :last-child { grid-column: 2; }
+}

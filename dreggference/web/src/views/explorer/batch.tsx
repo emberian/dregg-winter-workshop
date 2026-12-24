@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// One batch, and one transaction in it. What it did this browser reads out of the batch's own data, which it checks first; how it settled the index says, and
+// this browser asks Solana whether the settlement that it names is of this header.
+import { For, Match, Show, Switch, createResource } from "solid-js";
+import type { Item, Step } from "../../batch";
+import type { Chain, Checked } from "../../chain";
+import { type BatchAt, type OnSolana, between, live, settledBy } from "../../explorer";
+import { about, count, lasts, ms, round, said, size, some, sol } from "../../format";
+import { Copy, type Fact, Facts, Panel } from "../../ui";
+import { MadeBy, OrdersOf } from "../producers";
+import { Above, Key, Lines, Sent, Told, When, seconds } from "./parts";
+import { took } from "./batches";
+
+const PARTS: Record<OnSolana["part"], string> = { open: "Open the check", write: "Write a piece of the proof", check: "Check the proof", tell: "Match deposits and withdrawals", settle: "Settle", close: "Close the check" };
+
+/** A batch as this browser has checked it, and as the index knows its way to Solana. */
+function both(chain: Chain, seq: () => number | undefined) {
+  const [got] = createResource(() => { const n = seq(); return n !== undefined && chain.network() ? { n, settled: chain.settles(n).done } : undefined; }, ({ n }) => chain.batch(n));
+  return { got, at: live<BatchAt>(chain, () => seq() === undefined ? undefined : "/batch/" + seq()) };
+}
+
+/** What the index adds to the items of a batch: the deposits' transactions on Solana, and the payouts'. */
+function links(chain: Chain, b: Checked, at: BatchAt | undefined) {
+  const items = b.steps.flatMap(s => s.items), into = items.filter(i => i.is === "deposit" || i.is === "arrival" || i.is === "call" || i.is === "returned"), out = items.filter(i => i.is === "exit" || i.is === "returned");
+  return {
+    from: (i: Item) => { const e = at?.entries[into.indexOf(i as never)]; return e && <>, <Sent chain={chain} of={e.signature}>paid in</Sent> by <Above chain={chain} of={e.from} /></>; },
+    paid: (i: Item) => { const x = at?.exits[out.indexOf(i as never)]; return x?.paid ? <>, <Sent chain={chain} of={x.paid.signature}>paid out</Sent></> : at && <span class="waits">, {at.settled ? "not collected yet: anybody can have Solana pay it" : "paid once this batch settles"}</span>; },
+  };
+}
+
+function Settlement(p: { chain: Chain; b: Checked; at: BatchAt }) {
+  const { chain } = p, s = () => p.at.settled;
+  const [same] = createResource(() => s()?.signature, sig => settledBy(chain, sig, p.b.raw.header_hex));
+  const since = (slot: number) => p.at.made_slot === null ? undefined : between(p.at.made_slot, slot, p.at.slot_ms);
+  const rows = (part: OnSolana["part"]) => p.at.solana.filter(r => r.part === part && !r.failed), units = (l: OnSolana[]) => l.reduce((n, r) => n + r.units, 0);
+  const last = (l: OnSolana[]) => l.reduce((n, r) => Math.max(n, r.slot), 0), after = (slot: number) => { const t = since(slot); return t === undefined ? "" : "+" + lasts(t); };
+  const paid = () => p.at.exits.filter(x => x.paid), Step = (x: { at?: string | undefined; name: string; children: any }) => <li><span class="n">{x.at}</span><b>{x.name}</b><span>{x.children}</span></li>;
+  return <Panel title="How it settled">
+    <ol class="stages">
+      <Step at="0 s" name="Made"><When at={p.at.made_at} />, signed by {p.b.signers} of {some(p.at.members, chain.producers() ? "producer" : "committee member")}</Step>
+      <Show when={s()} fallback={<Step name="Waiting">Solana takes batches in order: {about(chain.settles(p.b.seq).seconds)} to go</Step>}>{s => <>
+        <Show when={s().by === "proof"}>
+          <Step at={after(s().first_slot)} name="Proof written">{size(s().proof_bytes)} in {some(rows("write").length, "transaction")}</Step>
+          <Step at={after(last(rows("check")))} name="Proof checked">{round(units(rows("check")))} compute units in {some(rows("check").length, "transaction")}</Step></Show>
+        <Show when={s().by === "run"}><Step at={after(last(rows("check")))} name="Run on Solana">Solana ran the batch itself, in {some(rows("check").length, "transaction")}</Step></Show>
+        <Step at={after(s().slot)} name="Settled"><Sent chain={chain} of={s().signature} /> in slot {count(s().slot)}, <When at={seconds(s().at)} />
+          <small class="under"><Switch fallback="Your browser is asking Solana for this transaction…"><Match when={same.error}>Your browser could not ask Solana: {said(same.error)}</Match><Match when={same() === true}>Your browser read it from Solana: it succeeded, and has this batch's header in it.</Match><Match when={same() === false}><span data-tone="bad">Solana does not have this transaction with this header.</span></Match></Switch></small></Step>
+        <Show when={p.at.exits.length}><Step at={paid().length ? after(last(paid().map(x => x.paid as never))) : undefined} name="Paid out">{paid().length} of {some(p.at.exits.length, "withdrawal")}</Step></Show></>}</Show>
+    </ol>
+    <Show when={s()}>{s => <Facts of={[["Settled by", <Above chain={chain} of={s().settler} />], ["Cost", `${sol(BigInt(s().fees))} in fees, ${round(s().units)} compute units`],
+      ...(s().key ? [["Proof's key", <><Key of={s().key_digest!} what="the key's digest" />, held at <Above chain={chain} of={s().key!} /></>]] as Fact[] : [])]} />}</Show>
+    <Show when={s()?.by === "proof"}><p class="fine">Whoever settles pays for the check. Solana does not record which machine made the proof, and does not need to: a wrong one fails for everybody.</p></Show>
+    <Show when={s()?.by === "word"}><p class="fine">This vault took the signatures for it. A vault can check a proof of each batch instead.</p></Show>
+    <Show when={p.at.solana.length > 1}><details class="settings"><summary>All {some(p.at.solana.length, "transaction")} on Solana</summary>
+      <div class="scroll tall"><table><thead><tr><th scope="col">Slot</th><th scope="col">What it does</th><th scope="col" class="n">Units</th><th scope="col">Transaction</th></tr></thead>
+        <tbody><For each={p.at.solana}>{r => <tr><td class="n">{count(r.slot)}</td><td>{PARTS[r.part]}{r.failed && ", failed"}</td><td class="n">{count(r.units)}</td><td><Sent chain={chain} of={r.signature} /></td></tr>}</For></tbody></table></div></details></Show>
+  </Panel>;
+}
+
+function Statement(p: { b: Checked; at: BatchAt | undefined }) {
+  const h = () => p.b.header, taken = () => p.at?.entries.length;
+  return <Panel title="What the proof says" note="The state on the first line leads to the state on the second by the transactions here, and by nothing else.">
+    <Facts of={[["State before", <Key of={h().prevState} what="the state's root" />], ["State after", <Key of={h().postState} what="the state's root" />], ["Data", <><Copy text={h().zoda} what="the 144-byte commitment" head={8} tail={6} /> commits to {size(p.b.raw.data_hex.length / 2)}</>],
+      ["In", <>{taken() ? some(taken()!, "entry", "entries") : "Nothing new"} of Solana's queue, {count(h().inbox)} so far</>], ["Out", <>{sol(h().exitsTotal)}{h().exitsTotal ? <>, by <Key of={h().exitsRoot} what="the withdrawals' root" /></> : ""}</>], ["Committee's epoch", h().epoch.toString()]] as Fact[]} />
+  </Panel>;
+}
+
+const Trail = (p: { chain: Chain; seq: number }) => <p class="crumbs"><a href="#/ledger">All batches</a><Show when={p.seq > 0}><a href={"#/ledger/" + (p.seq - 1)}>Batch {count(p.seq - 1)}</a></Show><Show when={p.seq + 1 < Number(p.chain.state()?.batches ?? 0)}><a href={"#/ledger/" + (p.seq + 1)}>Batch {count(p.seq + 1)}</a></Show></p>;
+
+export function Batch(p: { chain: Chain; seq: number }) {
+  const { chain } = p, { got, at } = both(chain, () => p.seq), pool = () => chain.state()?.of?.asset ?? null;
+  const time = () => { const a = at.value(); return a && took(a, a.slot_ms); };
+  return <>
+    <Trail chain={chain} seq={p.seq} />
+    <h1>Batch {count(p.seq)}</h1>
+    <Show when={!got.error} fallback={<p class="banner" role="alert">{said(got.error)}</p>}><Show when={got.latest?.seq === p.seq && got.latest} fallback={<p class="empty wait" role="status">Reading and checking it…</p>}>{b => { const l = () => links(chain, b(), at.value()); return <>
+      <p class="lead">{chain.settles(p.seq).done ? <>Settled on Solana{time() !== undefined && <> {lasts(time()!)} after it was made</>}.</> : <>Not settled on Solana yet: {about(chain.settles(p.seq).seconds)} left.</>} Your browser checked its signatures and all {size(b().raw.data_hex.length / 2)} of its data in {ms(b().ms)}.</p>
+      <div class="columns">
+        <div class="stack wide"><Panel title="What happened"><For each={b().steps.filter(s => s.items.length)} fallback={<p class="empty">No transactions. The batch only moved the network's clock.</p>}>{s => <div class="step">
+          <Show when={s.digest}>{d => <p class="told"><Told step={s} pool={pool()} /> <a class="who" href={"#/ledger/tx/" + d()}>{d().slice(0, 8)}…</a></p>}</Show><Lines chain={chain} step={s} pool={pool()} {...l()} /></div>}</For></Panel>
+        <Show when={at.value()} fallback={<Show when={at.error()}>{e => <p class="notice">How it settled is not known here. {e()}</p>}</Show>}>{a => <Settlement chain={chain} b={b()} at={a()} />}</Show></div>
+        <div class="stack"><Statement b={b()} at={at.value()} /><MadeBy of={b().raw} chain={chain} /><OrdersOf of={b().raw} chain={chain} /></div>
+      </div></>; }}</Show></Show>
+  </>;
+}
+
+/** A transaction, by its digest. */
+export function Transaction(p: { chain: Chain; digest: string }) {
+  const { chain } = p, where = live<{ found: { is: string; seq: number } | null }>(chain, () => "/find/" + p.digest), seq = () => { const f = where.value()?.found; return f?.is === "transaction" ? f.seq : undefined; };
+  const { got, at } = both(chain, seq), pool = () => chain.state()?.of?.asset ?? null, step = (): Step | undefined => got.error ? undefined : got.latest?.steps.find(s => s.digest === p.digest), s = () => at.value()?.settled;
+  return <>
+    <Show when={seq() !== undefined}><p class="crumbs"><a href={"#/ledger/" + seq()}>Batch {count(seq()!)}</a></p></Show>
+    <h1>Transaction</h1>
+    <Switch fallback={<p class="empty wait" role="status">Looking for it…</p>}>
+      <Match when={got.error}><p class="banner" role="alert">{said(got.error)}</p></Match>
+      <Match when={where.error()}>{e => <p class="banner" role="alert">{e()}</p>}</Match>
+      <Match when={where.value() && seq() === undefined}><p class="empty">No batch has a transaction <span class="mono">{p.digest}</span>. One that was sent just now appears with its batch, a few seconds later.</p></Match>
+      <Match when={step()}>{x => <><p class="lead"><Told step={x()} pool={pool()} />.</p>
+        <div class="columns"><Panel title="What it did" class="wide"><Lines chain={chain} step={x()} pool={pool()} {...links(chain, got.latest!, at.value())} /></Panel>
+          <Panel title="Where it stands"><Facts of={[["Now", chain.settles(seq()!).done ? "Settled on Solana, for good" : "Certified, not settled yet", chain.settles(seq()!).done ? "good" : undefined], ["Made", <When at={at.value()?.made_at} />],
+            ["Batch", <a href={"#/ledger/" + seq()}>{count(seq()!)}</a>], ...(s() ? [["Settled by", <Sent chain={chain} of={s()!.signature} />]] : []), ["Digest", <Copy text={p.digest} what="the transaction's digest" head={12} tail={8} />]] as Fact[]} />
+            <p class="fine">Your browser found it in the batch's data, which it checked against the signatures.</p></Panel></div></>}</Match>
+    </Switch>
+  </>;
+}

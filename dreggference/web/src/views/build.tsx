@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // For somebody who writes Solana programs or wants to run a part of a network: what Solana can read of this one, how to pay into it, and the commands.
-import { For, Show, createSignal } from "solid-js";
+import { For, Show, createResource, createSignal } from "solid-js";
 import { type Chain, HOME } from "../chain";
 import { base58, count, sol } from "../format";
 import { type Said, ask } from "../reading";
@@ -45,7 +45,11 @@ const PRODUCE = "cargo run --release -p solana-squared-node --bin solana-squared
 export function Build(p: { chain: Chain; session: Session }) {
   const { chain, session } = p, n = () => chain.network()!, [address, setAddress] = createSignal(""), [found, setFound] = createSignal<Said>();
   /** Without one of the visitor's own, the account that was opened last. */
-  const example = () => { for (const b of chain.batches()) if (!("error" in b) && chain.settles(b.seq).done) for (const s of b.steps) for (const i of s.items) if (i.is === "created" && i.account) return base58(i.account); return ""; };
+  const [opened] = createResource(() => chain.status()?.vault?.seq, async settled => {
+    for (let seq = settled - 1; seq >= Math.max(0, settled - 8); seq--) for (const s of (await chain.batch(seq)).steps) for (const i of s.items) if (i.is === "created" && i.account) return base58(i.account);
+    return "";
+  });
+  const example = () => opened.error ? "" : opened.latest ?? "";
   const read = doing(async () => { setFound(undefined); const a = address().trim() || example(); if (!a) throw new Error("Enter an account's address."); setAddress(a); setFound(await ask(chain, a)); });
   return <>
     <h1>Build with Solana²</h1>
