@@ -7,17 +7,19 @@ A whole network on one machine: Solana, in a process that runs the real vault pr
 * Rust 1.99.1, from `rust-toolchain.toml`.
 * Lean 4.37.1, by `elan`.
 * `cargo build-sbf` of the Solana tools (4.0.0, with platform tools 1.53), for the vault program. It has to know `--arch v3`.
+* The Rust toolchain `succinct`, for the small RISC-V programs that the node checks proofs of: [where it is from](private-programs.md#what-you-need).
+* A C compiler, bash 4 or later (macOS has 3.2: `brew install bash`), Python 3.11, rsync and Git.
 * For the web app: Node with `npm`, the target `wasm32-unknown-unknown` of Rust, and Binaryen (`wasm-opt`).
 
-Git holds none of the generated files. Emit the ones that the node loads:
+Git holds none of the generated files. Emit those that the node is compiled from, and the verifiers that it loads:
 
 ```sh
 git clone https://github.com/emberian/dregg-winter-workshop
 cd dregg-winter-workshop
-scripts/emit-all panzk/solana-squared-l1
+scripts/emit-all --for solana-squared-node panzk/solana-squared-l1
 ```
 
-`scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
+`--for` finds the jobs from the crate's own sources. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
 
 ## Start it
 

@@ -20,7 +20,12 @@
 #     -j N           jobs run in parallel (default 4); Lean builds run one project at a time
 #     --keep         keep the scratch root (and its logs) and print its path; it is always kept
 #                    when a job fails
+#     --for CRATE    select the jobs that a clone needs before cargo can build the crate (as the commit
+#                    has them: scripts/check-artifacts --jobs-for); repeat it, or add selectors
 #   Selectors: a job name, or a family (the part of a job name before the first '/'); default all.
+#
+# Needs bash 4, Git, Python 3.11, rsync, and Lean and Rust as the toolchain files have them; some jobs need more,
+# and it says before it builds anything what of that is not there.
 #
 # The jobs are the lines of scripts/artifacts.tsv:
 #   name  kind  dir  target  args  outputs  cap  after
@@ -43,11 +48,14 @@
 # Idempotent: a rerun installs nothing when the sources did not change. Outputs ending in .gz are
 # compared by their decompressed bytes (gzip programs differ in the stream they write). Emitters stay the authority on content; a pinned
 # hash in Lean, Rust or a SHA256SUMS file is checked against the emitted file by its own test.
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  echo "emit-all: this is bash $BASH_VERSION and it needs 4 or later (macOS: brew install bash, and have it first on PATH)" >&2; exit 2
+fi
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 MANIFEST=${EMIT_MANIFEST:-$REPO/scripts/artifacts.tsv}
 CHECK=0 LIST=0 OUTPUTS=0 BUILD=1 JOBS=4 KEEP=0 STAGE=
-SEL=()
+SEL=() CRATES=()
 while [ $# -gt 0 ]; do
   case $1 in
     --check) CHECK=1 ;;
@@ -55,6 +63,7 @@ while [ $# -gt 0 ]; do
     --outputs) OUTPUTS=1 ;;
     --stage) STAGE=$2; shift ;;
     --no-build) BUILD=0 ;;
+    --for) CRATES+=("$2"); shift ;;
     --keep) KEEP=1 ;;
     -j) JOBS=$2; shift ;;
     -j*) JOBS=${1#-j} ;;
@@ -68,6 +77,12 @@ done
 # Lake projects in dependency order (as scripts/hbox_verdict.sh builds them).
 LEAN_ORDER=(dsig-v2/lean panzk/lean hfhss/lean dragons-breath/lean aikwua/lean
   hfhss/crates/witness-enc/lean dreggference/lean solana-lift/lean consensus docs activities)
+
+if [ ${#CRATES[@]} -gt 0 ]; then
+  jobs=$(cd "$REPO" && scripts/check-artifacts --jobs-for "${CRATES[@]}")
+  mapfile -t -O ${#SEL[@]} SEL <<<"$jobs"
+  if [ -z "$jobs" ] && [ ${#SEL[@]} -eq 1 ]; then echo "emit-all: ${CRATES[*]} needs no generated file"; exit 0; fi
+fi
 
 # A selected job brings the jobs it comes after: it may read what they write under @OUT@, which is
 # this run's staging directory and starts empty.
@@ -131,6 +146,17 @@ fi
 if [ $LIST = 1 ]; then
   for i in "${!N[@]}"; do printf '%s\t%s\t%s\t%s\t%s\n' "${N[$i]}" "${K[$i]}" "${D[$i]}" "${T[$i]}" "${O[$i]}"; done
   exit 0
+fi
+
+missing=()
+has() { command -v "$1" > /dev/null || missing+=("$1${2:+: $2}"); }
+has rsync; has lake "elan (https://github.com/leanprover/elan)"; has cargo "rustup"
+if grep -q 'cargo-build-sbf' <<<"${T[*]} ${A[*]}"; then has cargo-build-sbf "the Solana tools"; fi
+if grep -q '+succinct' <<<"${T[*]} ${A[*]}" && ! cargo +succinct --version > /dev/null 2>&1; then
+  missing+=("the Rust toolchain succinct: docs/guide/private-programs.md says where it is from")
+fi
+if [ ${#missing[@]} -gt 0 ]; then
+  echo "emit-all: not here, and a job needs it:" >&2; printf '  %s\n' "${missing[@]}" >&2; exit 2
 fi
 
 if [ $CHECK = 1 ]; then
