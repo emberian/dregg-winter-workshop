@@ -95,6 +95,10 @@ function does. There is no model for the search. `Ledger` steps by `apply`. `Vau
 A search finds things. That it found nothing says nothing of what is deeper, or of actions it was not given. The search of whole lives was not given much of what a stranger can send: one set of terms (window 50, gap 1, lease 100, wind
 10), amounts of one lamport, a ledger that takes every proof, no committee, no stakers, tokens, orders or keys, and another account in place of the right one only where the vault pays out.
 
+Veil depends on Lean bindings of the solver cvc5, whose release brings an object that somebody else compiled. Lake pins the source by its commit and does not check that archive. For Linux on x86-64 its sha256 is
+`832069ae293791e1b2f3584ee24e8a91354bf54bc242dbde716a6062be94b46e` (`sha256sum veil/.lake/packages/cvc5/.lake/*.tar.gz`). The search asks the solver nothing, but its process has the object in it, so what the search found rests on that too. No theorem
+and nothing that is deployed does.
+
 Veil's generator of verification conditions was not used: it reads the bodies of actions in Veil's language, so the system would have to be written again there and proved equal to this one. The proofs here are by
 hand over the definitions, and the handlers' by running the program's text on symbols (`Vault/Trace`).
 
