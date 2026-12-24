@@ -36,7 +36,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `POST /names/key`, `/names/ask` | yes | A reader's key for private look-ups, and one encrypted query |
 | `GET /studio`, `/studio/whole` | yes | The studio's generative pieces: their commitment, with the account whose state has it; and all of them |
 | `GET /studio/proof/<100 hex>` | yes | The mint of the piece with that process digest, with its proof, if it went through this node |
-| `GET /ledger/<account>/<account>/…` | yes | A ledger inside this one that settles by its own proof, by the accounts that lead to it, with its whole state ([Ledgers inside ledgers](ledgers.md)) |
+| `GET /ledger/<64 hex>`, `/ledger/<64 hex>/<64 hex>` | yes | A ledger inside this one that settles by its own proof, by the addresses of the accounts that lead to it, up to eight, with its whole state ([Ledgers inside ledgers](ledgers.md)) |
 | `GET /child/<number>` | yes | A ledger that settles in this one, with its whole state |
 | `GET /credentials`, `/credentials/tree`, `/credentials/sets` | yes | The [credentials](credentials.md) that the network's faucet, poll and gated pool take: issuer, eras and offers; every leaf of the issuer's tree, from which a holder makes its own path; the clean and the bad set of notes |
 | `GET /credentials/claim/<tag>` | no | Whom the faucet owes for a tag that claimed: `{window, to}` |
@@ -126,6 +126,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `transfer_or_exit` | yes | `salt`, `from`, `from_new_commitment`, `to`, `to_new_commitment`, `to_new_vk`, `exit_recipient_hex`, `lamports`, `asset`, `token_amount`, `fee`, `auth_hex`, `signer_pubkey_hex` |
 | `message` | yes | `message_hex`, `signatures_hex`: a legacy Solana message made for this ledger |
 | `fission_order` | yes | `owner_key`, `signer_pubkey_hex`, `sell`, `amount`, `least`, `fee`, `until`, `signature_hex`: an order to the public pool |
+| `shield` | yes | `from`, `from_new_commitment`, `notes`, `records`, `fee`, `auth_hex`, `signer_pubkey_hex`: from a public account into notes. The payment in is public |
 | `bounty_fund` | yes | `address_hex`, `salt`, `principal`, `bounty`, `fee`, `from`, `from_new_commitment`, `auth_hex`, `signer_pubkey_hex` |
 | `agent_create`, `agent_move` | yes | An [agent that nobody has the key of](#agents) |
 | `bounty_improve` | at `/improve` | See [Paid improvement](replaceable-verifiers.md#paid-improvement) |

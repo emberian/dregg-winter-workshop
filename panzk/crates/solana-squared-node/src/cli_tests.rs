@@ -263,3 +263,69 @@ fn a_node_with_other_guests_is_told_so() {
     assert!(crate::core::NodeCore::open(&cfg, &other).err().unwrap().contains("the network's studio is under the key abab"));
     crate::core::NodeCore::open(&cfg, &made.manifest).unwrap();
 }
+
+/// Every command of ours in the guide, a line each, with the page it is on. A placeholder stays as it is.
+fn guide_commands() -> Vec<(String, Vec<String>)> {
+    let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/guide");
+    let mut found = vec![];
+    for page in std::fs::read_dir(&guide).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "md")) {
+        let text = std::fs::read_to_string(&page).unwrap().replace("\\\n", " ");
+        let mut fenced = false;
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+            } else if fenced {
+                let words = line.split('#').next().unwrap().split_whitespace().map(|w| w.trim_matches(|c| "()\"".contains(c)).to_owned());
+                let ours = words.skip_while(|w| w != "$S" && w != "solana-squared" && !w.ends_with("/solana-squared")).skip(1).take_while(|w| !["&&", "|", ";", "&"].contains(&w.as_str())).collect::<Vec<_>>();
+                if !ours.is_empty() {
+                    found.push((page.file_name().unwrap().to_string_lossy().into_owned(), ours));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Every command that the guide gives is one of this program's, with flags that it has and all that it cannot do without.
+#[test]
+fn guide_commands_are_this_programs() {
+    use clap::CommandFactory as _;
+    let (mut root, commands) = (Cli::command(), guide_commands());
+    root.build();
+    assert!(commands.len() > 30, "{} commands found", commands.len());
+    let mut wrong = vec![];
+    for (page, words) in &commands {
+        let (mut at, mut rest) = (&root, words.as_slice());
+        while let Some(sub) = rest.first().and_then(|w| at.find_subcommand(w)) {
+            (at, rest) = (sub, &rest[1..]);
+        }
+        let said = words.join(" ");
+        if at.has_subcommands() {
+            wrong.push(format!("{page}: no such command: {said}"));
+            continue;
+        }
+        let flags: Vec<&str> = rest.iter().filter_map(|w| w.trim_start_matches('[').strip_prefix("--")).map(|w| w.trim_end_matches(']').split('=').next().unwrap()).collect();
+        for f in &flags {
+            if !at.get_arguments().any(|a| a.get_long() == Some(f)) {
+                wrong.push(format!("{page}: no flag --{f}: {said}"));
+            }
+        }
+        for a in at.get_arguments().filter(|a| a.is_required_set()) {
+            if let Some(long) = a.get_long().filter(|l| !flags.contains(l)) {
+                wrong.push(format!("{page}: --{long} is missing: {said}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The page of the local network has every flag of `localnet up`.
+#[test]
+fn guide_has_every_flag_of_a_local_network() {
+    use clap::CommandFactory as _;
+    let root = Cli::command();
+    let up = root.find_subcommand("localnet").and_then(|c| c.find_subcommand("up")).unwrap();
+    let page = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/guide/localnet.md")).unwrap();
+    let missing: Vec<_> = up.get_arguments().filter_map(|a| a.get_long()).filter(|f| !page.contains(&format!("--{f}"))).collect();
+    assert!(missing.is_empty(), "not in docs/guide/localnet.md: {missing:?}");
+}

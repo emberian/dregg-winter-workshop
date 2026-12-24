@@ -348,8 +348,22 @@ fn the_server_speaks_solanas_json_rpc() {
     let e = c.call("sendTransaction", json!([BASE64.encode(&a), { "encoding": "base64" }])).unwrap_err();
     assert!(e.contains("AlreadyProcessed") && e.contains("-32002"), "{e}");
 
+    // A transaction is given as a cluster gives it: spelled out, or its bytes.
+    let spelled = c.call("getTransaction", json!([first.signatures[0].to_string(), { "maxSupportedTransactionVersion": 1 }])).unwrap();
+    assert_eq!(spelled["transaction"]["message"]["accountKeys"][0], payer.pubkey().to_string());
+    assert_eq!(c.call("getTransaction", json!([first.signatures[0].to_string(), { "encoding": "base64" }])).unwrap()["transaction"][0], BASE64.encode(&a));
+
     let mut forged = a.clone();
     forged[1] ^= 1;
+    assert!(c.call("sendTransaction", json!([BASE64.encode(&forged), { "encoding": "base64" }])).is_err());
+
+    // A simulation needs no signature when it says so, changes nothing, and leaves the check of signatures as it was.
+    let simulate = |tx: &[u8], signed: bool, fresh: bool| c.call("simulateTransaction", json!([BASE64.encode(tx), { "encoding": "base64", "sigVerify": signed, "replaceRecentBlockhash": fresh }]));
+    let would = simulate(&forged, false, true).unwrap()["value"].clone();
+    assert_eq!((would["err"].clone(), would["unitsConsumed"].as_u64().is_some_and(|n| n > 0)), (Value::Null, true), "{would}");
+    assert_ne!(simulate(&forged, true, false).unwrap()["value"]["err"], Value::Null);
+    assert!(simulate(&a, true, true).is_err());
+    assert_eq!(c.call("getBalance", json!([to])).unwrap()["value"], 2_000_014);
     assert!(c.call("sendTransaction", json!([BASE64.encode(&forged), { "encoding": "base64" }])).is_err());
     let old = signed_tx(&[pay], &[&payer], 10_000, Hash::new_from_array([1; 32])).unwrap();
     let e = c.call("sendTransaction", json!([BASE64.encode(encode_transaction(&old).unwrap()), { "encoding": "base64" }])).unwrap_err();

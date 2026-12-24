@@ -921,6 +921,42 @@ mod tests {
         }
     }
 
+    /// The columns of docs/guide/http-api.md that say what is let through, against what is.
+    #[test]
+    fn guide_says_what_strangers_may_ask() {
+        let page = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/guide/http-api.md")).unwrap();
+        let (mut asked, mut wrong) = (0, vec![]);
+        for row in page.lines().filter(|l| l.starts_with("| `")) {
+            let cells: Vec<&str> = row.split(" | ").map(|c| c.trim_matches(|c| "| ".contains(c))).collect();
+            let (&names, Some(&front)) = (&cells[0], cells.get(1)) else { continue };
+            let said: Vec<&str> = names.split('`').skip(1).step_by(2).collect();
+            if !["yes", "no"].contains(&front) || (said.iter().all(|s| !s.contains('/'))) {
+                continue;
+            }
+            // `GET`, `POST /x` is a row of both; the names after the first have its method.
+            let (get, post) = (names.contains("GET"), names.contains("POST"));
+            for path in said.iter().filter_map(|s| s.find('/').map(|i| &s[i..])) {
+                let steps: &[&str] = if path.starts_with("/layers/trips/<id>/<step>") { &["down", "count", "touch", "vanish", "home"] } else { &["fill", "expire"] };
+                for step in steps {
+                    let path = path.split('?').next().unwrap().replace("<step>", step).replace("<id>", "0123456789abcdef").replace("<64 hex>", &"ab".repeat(32)).replace("<100 hex>", &"ab".repeat(50));
+                    let path = path.replace("<number>/<", "1/<").replace("<number>", "1").replace("<n>", "1").replace("<from>", "1").replace("<text>", "1").replace("<account>", &solana_address::Address::new_from_array([7; 32]).to_string()).replace("<lamports>", "1");
+                    asked += 1;
+                    if front == "yes" && path != "/ws" && ((get && !looks(&path)) || (post && !takes(&path) && !shows(&path))) {
+                        wrong.push(format!("does not pass {path}: {row}"));
+                    }
+                    if front == "no" && (looks(&path) || takes(&path) || shows(&path)) {
+                        wrong.push(format!("passes {path}: {row}"));
+                    }
+                }
+            }
+        }
+        assert!(asked > 60, "{asked} paths found");
+        for kind in KINDS.iter().filter(|k| !page.contains(&format!("`{k}`"))) {
+            wrong.push(format!("the page has no action {kind}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn strangers_get_what_is_named_and_nothing_else() {
         let k = "ab".repeat(32);

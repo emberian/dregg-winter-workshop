@@ -120,6 +120,15 @@ impl Svm {
         err.map_or(Ok((signature, meta.compute_units_consumed)), Err)
     }
 
+    /// What a transaction would do now. Nothing comes of it.
+    fn simulate(&mut self, tx: VersionedTransaction, signed: bool) -> (litesvm::types::TransactionMetadata, Option<String>) {
+        // LiteSVM takes its settings by value.
+        self.svm = std::mem::take(&mut self.svm).with_sigverify(signed);
+        let done = self.svm.simulate_transaction(tx);
+        self.svm = std::mem::take(&mut self.svm).with_sigverify(true);
+        done.map_or_else(|e| (e.meta, Some(format!("{:?}", e.err))), |s| (s.meta, None))
+    }
+
     fn airdrop(&mut self, to: &Pubkey, lamports: u64) -> Result<Signature, String> {
         self.fresh_blockhash();
         let slot = self.slot();
@@ -374,6 +383,23 @@ impl LiteSvmRpc {
                 let (signature, _) = l.submit(decode_transaction(&bytes).map_err(bad)?).map_err(|e| (FAILED, e))?;
                 Ok(json!(signature.to_string()))
             }
+            "simulateTransaction" => {
+                let (text, of) = (p[0].as_str().ok_or_else(|| bad("a transaction is a string"))?, |k: &str| p[1][k].as_bool().unwrap_or(false));
+                if p[1]["encoding"].as_str() != Some("base64") {
+                    return Err(bad("a simulated transaction is in base64"));
+                }
+                if of("sigVerify") && of("replaceRecentBlockhash") {
+                    return Err(bad("no signature is of a replaced blockhash"));
+                }
+                let bytes = BASE64.decode(text).map_err(|e| bad(format!("not base64: {e}")))?;
+                let tx = decode_transaction(&bytes).map_err(bad)?;
+                if !of("replaceRecentBlockhash") && !l.recent.contains(tx.message.recent_blockhash()) {
+                    return with(json!({ "err": "BlockhashNotFound", "logs": [], "unitsConsumed": 0, "returnData": null }));
+                }
+                let (meta, err) = l.simulate(tx, of("sigVerify"));
+                let said = (!meta.return_data.data.is_empty()).then(|| json!({ "programId": meta.return_data.program_id.to_string(), "data": [BASE64.encode(&meta.return_data.data), "base64"] }));
+                with(json!({ "err": err, "logs": meta.logs, "unitsConsumed": meta.compute_units_consumed, "returnData": said }))
+            }
             "getSignatureStatuses" => {
                 let list = p[0].as_array().filter(|k| k.len() <= 256).ok_or_else(|| bad("a list of at most 256 signatures"))?;
                 let status = |s: &Value| {
@@ -396,8 +422,19 @@ impl LiteSvmRpc {
             }
             "getTransaction" => {
                 let signature = p[0].as_str().and_then(|s| s.parse::<Signature>().ok()).ok_or_else(|| bad("not a signature"))?;
+                // As a cluster does, the message spelled out unless its bytes are asked for.
+                let spelled = |t: &Landed| {
+                    let tx = decode_transaction(&t.tx).ok().filter(|_| p[1]["encoding"].as_str() != Some("base64"))?;
+                    let one = |i: &solana_message::compiled_instruction::CompiledInstruction| json!({ "programIdIndex": i.program_id_index, "accounts": i.accounts, "data": bs58::encode(&i.data).into_string() });
+                    let h = tx.message.header();
+                    Some(json!({ "signatures": tx.signatures.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "message": {
+                        "accountKeys": t.named.iter().map(|k| k.to_string()).collect::<Vec<_>>(), "recentBlockhash": tx.message.recent_blockhash().to_string(),
+                        "header": { "numRequiredSignatures": h.num_required_signatures, "numReadonlySignedAccounts": h.num_readonly_signed_accounts, "numReadonlyUnsignedAccounts": h.num_readonly_unsigned_accounts },
+                        "instructions": tx.message.instructions().iter().map(one).collect::<Vec<_>>(),
+                    } }))
+                };
                 Ok(l.landed.get(&signature).map_or(Value::Null, |t| {
-                    json!({ "slot": t.slot, "blockTime": t.at, "transaction": [BASE64.encode(&t.tx), "base64"], "meta": { "err": t.err, "fee": t.fee, "computeUnitsConsumed": t.units, "logMessages": t.logs, "innerInstructions": t.inner } })
+                    json!({ "slot": t.slot, "blockTime": t.at, "transaction": spelled(t).unwrap_or_else(|| json!([BASE64.encode(&t.tx), "base64"])), "meta": { "err": t.err, "fee": t.fee, "computeUnitsConsumed": t.units, "logMessages": t.logs, "innerInstructions": t.inner } })
                 }))
             }
             "solanasquared_warpSlots" => {
