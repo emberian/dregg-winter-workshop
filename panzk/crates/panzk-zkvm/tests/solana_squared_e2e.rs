@@ -481,7 +481,8 @@ impl L1 {
 
     /// The same; with `later`, a vault of its stakers, without a committee, whose ledger begins that many slots later.
     fn open_by(genesis: &Digest, execution: [u8; 32], queue: &l1::Mempool, later: u64) -> Self {
-        let mut svm = LiteSVM::new();
+        // What mainnet has. A program with a syscall that is not active there does not load, as on a cluster.
+        let mut svm = LiteSVM::new().with_mainnet_features().with_builtins();
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO")
             .map_or_else(|| root().join("dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"), Into::into);
         svm.add_program(PROGRAM, &std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))).unwrap();

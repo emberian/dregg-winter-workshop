@@ -104,24 +104,18 @@ fn short(d: &D50) -> Key {
     d[..32].try_into().expect("32 bytes")
 }
 
-/// BLAKE3 of some parts, one after another: the `sol_blake3` syscall on Solana. The map of closed blocks is under it.
+/// BLAKE3 of some parts, one after another. The map of closed blocks is under it.
 pub trait Blake3 {
     fn blake3(&self, parts: &[&[u8]]) -> Key;
 }
 
-#[cfg(target_os = "solana")]
+/// The program's own ([`crate::blake3`]). Everything the map hashes is at most 72 bytes.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SolBlake3;
+pub struct OneChunk;
 
-#[cfg(target_os = "solana")]
-impl Blake3 for SolBlake3 {
+impl Blake3 for OneChunk {
     fn blake3(&self, parts: &[&[u8]]) -> Key {
-        let mut out = [0; 32];
-        // SAFETY: a slice of slices is the array of addresses and lengths the syscall reads, and `out` has the 32 bytes it writes.
-        unsafe {
-            pinocchio::syscalls::sol_blake3(parts.as_ptr().cast(), parts.len() as u64, out.as_mut_ptr());
-        }
-        out
+        crate::blake3::hash(parts).expect("at most a chunk")
     }
 }
 

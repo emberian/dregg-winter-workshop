@@ -166,7 +166,8 @@ impl Devnet {
     /// Open the vault of an instance in state `genesis` under the program `so`, its operator bonded. `execution` names the step
     /// ledger whose batches L1 runs or whose proofs it checks; zero for a vault that takes its committee's word.
     pub fn open(so: &[u8], genesis: &Digest, execution: [u8; 32]) -> Result<Self, String> {
-        let mut svm = LiteSVM::new();
+        // What mainnet has. A program with a syscall that is not active there does not load, as on a cluster.
+        let mut svm = LiteSVM::new().with_mainnet_features().with_builtins();
         svm.add_program(PROGRAM, so).map_err(|e| format!("the vault program: {e:?}"))?;
         add_ed25519(&mut svm);
         let [payer, operator] = [41, 42].map(|n| Keypair::new_from_array([n; 32]));

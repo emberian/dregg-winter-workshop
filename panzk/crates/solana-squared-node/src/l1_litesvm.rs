@@ -141,7 +141,8 @@ impl LiteSvmRpc {
     /// A cluster with the program `so` at `program_id`.
     pub fn new(program_id: &Address, so: &[u8]) -> Result<Self, String> {
         // It is `Svm::submit` that knows which blockhashes are recent: LiteSVM knows only the last, and several clients each ask for one.
-        let mut svm = LiteSVM::new().with_lamports(FAUCET).with_blockhash_check(false);
+        // What mainnet has, too: a program with a syscall that is not active there does not load.
+        let mut svm = LiteSVM::new().with_mainnet_features().with_builtins().with_lamports(FAUCET).with_blockhash_check(false);
         svm.add_program(Pubkey::new_from_array(*program_id), so).map_err(|e| format!("the vault program: {e:?}"))?;
         add_ed25519(&mut svm);
         Ok(LiteSvmRpc { svm: Mutex::new(Svm { svm, recent: VecDeque::new(), landed: HashMap::new(), order: VecDeque::new(), last_units: 0 }) })

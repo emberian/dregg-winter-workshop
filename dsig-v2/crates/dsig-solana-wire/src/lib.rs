@@ -9,6 +9,7 @@
 #[cfg(feature = "std")]
 extern crate alloc;
 
+pub mod blake3;
 pub mod bridge_vault;
 pub mod claim_run;
 pub mod crossing;

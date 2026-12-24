@@ -13,7 +13,7 @@ use super::crossing::brought;
 use crate::bridge_vault::{V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATCH, V_STATE, V_TAKEN, V_WINDOW};
 use crate::claim_run::{Reader, dg};
 use crate::keccak::SolKeccak256 as H;
-use crate::note_out::{CLOSE, ITEMS, MARK_SEED, NoteOut, OPEN, OUT, RUN_LEN, RUN_SEED, Refused, SolBlake3};
+use crate::note_out::{CLOSE, ITEMS, MARK_SEED, NoteOut, OPEN, OUT, RUN_LEN, RUN_SEED, Refused, OneChunk};
 use crate::wire::OP_FINALIZE_EPHEMERAL_CLOSE;
 
 fn refused(e: Refused) -> ProgramError {
@@ -59,7 +59,7 @@ fn items(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if !payer.is_signer() || payer.address().as_array() != &r.payer {
         return Err(DENIED);
     }
-    r.items(&SolBlake3, brought(&mut Reader(data), from.as_deref().unwrap_or(&[]))?).map_err(refused)?;
+    r.items(&OneChunk, brought(&mut Reader(data), from.as_deref().unwrap_or(&[]))?).map_err(refused)?;
     save(run, &r)
 }
 
