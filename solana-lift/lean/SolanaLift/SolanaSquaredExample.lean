@@ -59,7 +59,7 @@ def cfg : Config := ⟨fun _ => false, fun k => if k = name 3 then usd else 0#64
 
 def be : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ => false, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true, fun _ _ _ => false⟩
 
-def legs : List (Leg Unit) := [⟨name 4, 2#400, [⟨native, -30#64⟩], ()⟩]
+def legs : List (Leg Unit) := [⟨name 4, 2#400, [⟨native, -30#64⟩], (), 0⟩]
 def written : List Nat := [0, 1, 2, 3]
 def action (t' : TxnCtx) : Exec Unit := ⟨9#400, writesOf reading (changes name loaded t' written), .bytecode (), legs, [], 5⟩
 

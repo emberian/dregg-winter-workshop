@@ -66,7 +66,7 @@ def by_ : Action Party → Option Party
     | _, g :: _ => some g.proof
     | .builtin p, _ => some p
     | _, _ => none
-  | .upgrade _ _ p _ => some p
+  | .upgrade _ _ _ p _ => some p
   | _ => none
 
 def keyAt (s : L2State) (k : Key) : Option Digest := match get k s.accounts with
@@ -87,10 +87,10 @@ def moves (w : World) : List (Action Party) :=
     | some (.svm a t d), some (.svm b u e) => if a = 0 then none else some <| .exec ⟨.ofNat _ (10 * n + p.val), [(x, .svm (a - 1) t d), (y, .svm (b + 1) u e)], .builtin p, [], [], 0⟩
     | some (.svm a t d), none => if a = 0 then none else some <| .exec ⟨.ofNat _ (10 * n + p.val), [(x, .svm (a - 1) t d), (y, .svm 1 none cfg.empty)], .builtin p, [], [], 0⟩
     | _, _ => none
-  let leaves := places.zipIdx.flatMap fun (k, i) => parties.map fun p => .exec ⟨.ofNat _ (200 + 100 * p.val + i), [], .builtin p, [⟨k, 7#400, [⟨native, -1#64⟩], p⟩], [(native, 1)], 0⟩
+  let leaves := places.zipIdx.flatMap fun (k, i) => parties.map fun p => .exec ⟨.ofNat _ (200 + 100 * p.val + i), [], .builtin p, [⟨k, 7#400, [⟨native, -1#64⟩], p, 0⟩], [(native, 1)], 0⟩
   let registers := (parties.map keyOf).filterMap fun vk => if w.s.registry.contains vk then none else some (.register vk)
   let creates := parties.map fun p => .create (keyOf p) none 0#400 0 p
-  let upgrades := places.flatMap fun k => parties.flatMap fun p => parties.map fun q => .upgrade k (keyOf q) p p
+  let upgrades := places.flatMap fun k => parties.flatMap fun p => parties.map fun q => .upgrade k (keyOf q) 0 p p
   .deposit :: pays ++ leaves ++ registers ++ creates ++ upgrades
 
 def start : World := ⟨⟨[], [], [], 0, 0, [], 0, 0⟩, false⟩
@@ -110,7 +110,7 @@ def tell : Action Party → String
     | _, _ => "nothing"
   | .register vk => s!"{say vk} is registered"
   | .create vk f c n _ => s!"an account of {say vk} is made, at {name (made vk f c n)}"
-  | .upgrade k vk p _ => s!"the account at {name k} gets {say vk}, agreed by {name (home p)}"
+  | .upgrade k vk _ p _ => s!"the account at {name k} gets {say vk}, agreed by {name (home p)}"
   | .deposit => "the next deposit is taken in"
   | .refund _ => "a deposit goes back"
   | .tick => "a slot"
