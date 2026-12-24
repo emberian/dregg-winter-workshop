@@ -23,7 +23,8 @@ note, its place in the tree, its birth epoch, and which blocks were opened.
 For each input the circuit checks:
 
 * the note opens to a commitment whose tag is `routedAppTag born`, its owner root is of the spend
-  key, and (for a real input) the commitment is in the note tree at `leafIdx`;
+  key, the commitment is not the empty leaf, and (for a real input) it is in the note tree at
+  `leafIdx`;
 * the published values are `routedNf key ℓ (h >>> ℓ)` and `routedNf key ℓ ((h + 1) >>> ℓ)`;
 * `K` *slots*, each a ladder block or nothing. The blocks of the slots that hold one tile
   `[born, h)` left to right (`RoutedNullifiers.Chain`). For each, an interval opening
@@ -727,6 +728,7 @@ structure ValidRoutedInput (P : Params) (noteRoot scope closedRoot txAsset : Lis
   hguard : guard.length = 4
   hasset : asset.length = 4
   hsalt : salt.length = 3
+  hcm : routedCm asset inVal sk guard born salt ≠ emptyLeaf
   hdummyZero : isDummy = true → inVal = 0#64
   hdummyIdx : isDummy = true → 2 ^ 63 ≤ leafIdx.toNat
   hrealAsset : isDummy = false → asset = txAsset
@@ -786,6 +788,7 @@ def routedInputW (P : Params) (kb s0 : Nat) (noteRoot scope closedRoot txAsset :
   let root ← foldRangeM P.d cm
     (fun t cur => quadMerkleStepSlotW (kb + (s0 + 4 + t) * 325) leafIdx t cur)
   assertGatedEqVec isReal root noteRoot
+  assertNonZeroVec4 cm
   let nowC ← ladderW kb key h (P.L + 1) (s0 + 4 + P.d) 0
   assertEqWords pubNow.words nowC
   let nextC ← ladderW kb key h1 (P.L + 1) (s0 + 4 + P.d + (P.L + 1)) 0
@@ -849,6 +852,7 @@ theorem routedInputW_sound (w : Nat → BitVec 64) (P : Params) (hP : P.WF) (kb 
     cm).step
   intro root ⟨ps, hpl, hpwf, hproot, hpmod⟩
   apply (assertGatedEqVec_sound w isReal root noteRoot).step; intro _ hRoot
+  apply (assertNonZeroVec4_sound w cm).step; intro _ hCmNZ
   apply (ladderW_sound w kb slots hbank key h (P.L + 1) (s0 + 4 + P.d) 0 (by omega)
     (by omega)).step
   intro nowC ⟨hNowLen, hNow⟩
@@ -887,13 +891,14 @@ theorem routedInputW_sound (w : Nat → BitVec 64) (P : Params) (hP : P.WF) (kb 
     rw [← hh1]; exact hNextEq.trans hNext
   rw [hLast] at hChain
   rw [hKeyEq] at hNowV hNextV hChain
+  rw [hCmEq] at hCmNZ
   rcases hBool with hNotDum | hIsDum
   · have hRealOn : isReal.val w = BitVec.allOnes 64 := by
       rw [hRealEq, hNotDum, BitVec.not_zero]
     have hlt := hIdxReal hNotDum
     refine ⟨⟨false, sk.vals w, guard.vals w, asset.vals w, salt.vals w, born.val w,
       leafIdx.val w, sk.vals_length w, guard.vals_length w, asset.vals_length w,
-      salt.vals_length w, (fun h => nomatch h), (fun h => nomatch h),
+      salt.vals_length w, hCmNZ, (fun h => nomatch h), (fun h => nomatch h),
       (fun _ => hAsset hRealOn), (fun _ => by rw [four_pow_eq_two_pow]; exact hlt), ?_, hNowV,
       hNextV, hChain⟩⟩
     intro _
@@ -905,7 +910,7 @@ theorem routedInputW_sound (w : Nat → BitVec 64) (P : Params) (hP : P.WF) (kb 
       exact hDumAmt
     exact ⟨⟨true, sk.vals w, guard.vals w, asset.vals w, salt.vals w, born.val w,
       leafIdx.val w, sk.vals_length w, guard.vals_length w, asset.vals_length w,
-      salt.vals_length w, (fun _ => hamt0), (fun _ => hIdxDummy hIsDum), (fun h => nomatch h),
+      salt.vals_length w, hCmNZ, (fun _ => hamt0), (fun _ => hIdxDummy hIsDum), (fun h => nomatch h),
       (fun h => nomatch h), (fun h => nomatch h), hNowV, hNextV, hChain⟩⟩
 
 /-! ## 4. The spend -/
@@ -1220,13 +1225,16 @@ theorem blockResolved_of_opened {R g dc : Nat} {closed : Pool}
   · exact Or.inl hs
 
 /-- An input against the note tree `notes` and the table `closed`: a real input's commitment is
-resolved at its slot of the note tree, and the blocks of its cover tile `[born, h)` and are each
-resolved in the table. -/
+what the note tree holds at its slot (or is on a path to the root there every such path of which
+has two colliding node calls), and the blocks of its cover tile `[born, h)` and are each resolved
+in the table. -/
 def InputResolved (P : Params) (notes closed : Pool) {scope txAsset : List (BitVec 64)}
     {h : BitVec 64} {pubNow pubNext : List (BitVec 64)} {inVal : BitVec 64}
     (v : ValidRoutedInput P (pool5Root P.d notes) scope (pool5Root P.dc closed) txAsset h pubNow
       pubNext inVal) : Prop :=
-  (v.isDummy = false → SlotResolved P.d notes v.cm v.leafIdx.toNat) ∧
+  (v.isDummy = false → notes v.leafIdx.toNat = some v.cm ∨
+    (QuadMemberAt P.d (pool5Root P.d notes) v.cm v.leafIdx.toNat ∧
+      PathsCollide P.d notes v.cm v.leafIdx.toNat)) ∧
   ∃ bs : List Block, Chain v.born.toNat h.toNat bs ∧
     ∀ b ∈ bs, b.level ≤ P.L ∧ b.run < 2 ^ P.R ∧ BlockResolved P.R P.g P.dc closed v.key b
 
@@ -1237,7 +1245,11 @@ theorem inputResolved (P : Params) (notes closed : Pool)
     {inVal : BitVec 64}
     (v : ValidRoutedInput P (pool5Root P.d notes) scope (pool5Root P.dc closed) txAsset h pubNow
       pubNext inVal) : InputResolved P notes closed v := by
-  refine ⟨fun hr => slotResolved_of_member P.d notes hnotes rfl (v.hmember hr), ?_⟩
+  refine ⟨fun hr => ?_, ?_⟩
+  · rcases slotResolved_of_member P.d notes hnotes rfl (v.hmember hr) with hcol | he | hs
+    · exact Or.inr hcol
+    · exact absurd he v.hcm
+    · exact Or.inl hs
   obtain ⟨bs, hch, hall⟩ := v.hcover
   exact ⟨bs, hch, fun b hb =>
     ⟨(hall b hb).1, (hall b hb).2.1, blockResolved_of_opened hclosed (hall b hb).2.2⟩⟩
@@ -1245,7 +1257,7 @@ theorem inputResolved (P : Params) (notes closed : Pool)
 /-- **Soundness against the trees.** For a note tree `notes` and a table of closed roots `closed`,
 a satisfying trace of the spend whose public roots are theirs is a `ValidRoutedSpend` each input
 of which is `InputResolved`: a real input's note is at its slot of `notes` (or a path with two
-colliding calls reaches the root there, or its commitment is the empty leaf), and each block of
+colliding calls reaches the root there), and each block of
 its cover of `[born, horizon)` has an interval opening of the note's value against the root the
 table holds for the block (or, again, a path with two colliding calls). -/
 theorem routedNullifierSpendCircuit_sound (P : Params) (hP : P.WF) (notes closed : Pool)
@@ -1407,7 +1419,7 @@ def pubWords (P : Params) : Nat := 30 + 16 * (P.L + 1)
 def slotWords (P : Params) : Nat := P.L + 37 + 13 * P.g + 20 * P.dc
 
 /-- Words of one input (`routedInputW`). -/
-def inputWords (P : Params) : Nat := 20 + 20 * P.d + 4 * (P.L + 1) + P.K * slotWords P
+def inputWords (P : Params) : Nat := 30 + 20 * P.d + 4 * (P.L + 1) + P.K * slotWords P
 
 /-- The body's first word: after the public words and the bank. -/
 def bodyBase (P : Params) : Nat := pubWords P + 325 * totalSlots P
@@ -1429,7 +1441,7 @@ path (four masks and four children a level), and each slot's. -/
 def inputAdvice (P : Params) (b : Nat) : List Nat :=
   [b] ++ (List.range (18 + 20 * P.d)).map (b + 2 + ·) ++
   (List.range P.K).flatMap
-    (fun t => slotAdvice P (b + 20 + 20 * P.d + 4 * (P.L + 1) + t * slotWords P))
+    (fun t => slotAdvice P (b + 30 + 20 * P.d + 4 * (P.L + 1) + t * slotWords P))
 
 /-- Every word of the spend that the prover chooses, in order: the transaction's asset, the two
 inputs, and the two notes made (amount, owner, tag, salt each). -/
