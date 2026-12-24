@@ -718,6 +718,26 @@ pub fn lean_open_key(shape: &[u8], limit: u64) -> Result<Vec<u8>, String> {
     lean_step_key(shape, limit, 0).map(|k| k.slcl)
 }
 
+/// Whether a slot's kept bank step is the one the Lean of this tree writes: the key it computes from
+/// the kept `shape`, for a step with `before` steps before it in its span, is the kept circuit
+/// `slcl`. The files of a mainnet slot are too large to be emitted with the tree, so they can be older
+/// than the shape's bytes or the circuit; such a step is named here, before anything is proved from it,
+/// with the command that writes it again. The vector and the run order are written with the circuit, and
+/// the prover checks the witness they give.
+#[cfg(feature = "lean-native")]
+pub fn written_by_this_lean(slot: u64, before: u64, shape: &[u8], slcl: &[u8]) -> Result<(), String> {
+    let why = match lean_step_key(shape, BANK_WORDS, before) {
+        Ok(key) if key.slcl == slcl => return Ok(()),
+        Ok(_) => "the circuit beside its shape is not the shape's".into(),
+        Err(e) => e,
+    };
+    Err(format!(
+        "slot {slot}'s kept bank step is not one that this tree's Lean writes for a step with {before} before it ({why}). If an older \
+         format wrote it, write it again (solana-lift/lean): `solana-consensus-emit <dir>/{slot} replay block-{slot}.bank` for a slot \
+         on its own, `solana-consensus-emit <dir> replay-span block-<slot>.bank ...` for all the steps of a span"
+    ))
+}
+
 /// The four proofs of a slot at level `L`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotProofs<L: Level> {
@@ -1382,6 +1402,8 @@ impl Capture {
         cert: &dsig_sidecar::bls12381::alpenglow::FastCertificate,
         bank: BankInputs,
     ) -> Result<Prover<L>, String> {
+        #[cfg(feature = "lean-native")]
+        written_by_this_lean(self.slot, 0, &bank.shape, &bank.slcl)?;
         let e = |e: dsig_sidecar::sidecar::SidecarError| format!("{e:?}");
         let epoch = BlsEpoch::new::<L::Bls>(ranks, L::PROFILE, Destination::Offchain).map_err(e)?;
         let wit = self.read(&format!("dsig-v2/crates/dsig-sidecar/circuits/alpenglow_keys_{}.wit", self.slot / 432_000))?;
@@ -1619,6 +1641,31 @@ mod tests {
         refused(&vec![0; BANK_WORDS as usize / 16 + 1], BANK_WORDS, "the shape is 1048577 bytes");
         refused(&[&[0xff; 10][..], &[1]].concat(), BANK_WORDS, "more than ten digits");
         refused(&shape(1000, 10 << 20, |_| ()), BANK_WORDS, "20480000 chunks");
+    }
+
+    /// A kept bank step is taken when its circuit is the one its shape has today, for its place in its
+    /// span; one of another circuit, or of a shape written before a form carried its count, is refused
+    /// with the command that writes it again.
+    #[cfg(feature = "lean-native")]
+    #[test]
+    fn a_kept_bank_step_of_an_older_format_is_named() {
+        let now = shape(3, 174, |_| ());
+        let slcl = lean_open_key(&now, BANK_WORDS).unwrap();
+        assert_eq!(written_by_this_lean(7, 0, &now, &slcl), Ok(()));
+        let read = shape_with(3, 174, |c| c[4] = vec![1], &[2, 0, 1], &[(1, 7), (1, 0), (1, 3)]);
+        let read_slcl = lean_step_key(&read, BANK_WORDS, 1).unwrap().slcl;
+        assert_eq!(written_by_this_lean(7, 1, &read, &read_slcl), Ok(()));
+        let image = [vec![1], number(174)].concat();
+        let change = [&image[..], &image, &[0; 5]].concat();
+        let uncounted = [number(3), change.repeat(3), number(3), vec![0, 1, 2, 0]].concat();
+        for (shape, slcl, before, why) in [
+            (&uncounted, &slcl, 0, "not one shape"),
+            (&now, &read_slcl, 0, "the circuit beside its shape"),
+            (&read, &read_slcl, 0, "does not check"),
+        ] {
+            let e = written_by_this_lean(7, before, shape, slcl).unwrap_err();
+            assert!(e.contains(why) && e.contains("replay block-7.bank"), "{e}");
+        }
     }
 
     /// The key's computation needs no stack in proportion to the shape, which is the prover's: a
