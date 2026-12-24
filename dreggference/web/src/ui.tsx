@@ -52,6 +52,10 @@ export function Sum(p: { name: string; of: string; value: string; set?: (v: stri
     <div class="sum-row"><Show when={p.set} fallback={<output aria-label={p.label ?? p.name}><Show when={!p.coming} fallback={<span class="skeleton" aria-label="Asking the pool" />}>{p.value || "0"}</Show></output>}>
       <input type="text" aria-label={p.label ?? p.name} value={p.value} placeholder="0" inputmode="decimal" autocomplete="off" spellcheck={false} onInput={e => p.set!(e.currentTarget.value.replace(",", "."))} /></Show><Token of={p.of} /></div></div>;
 }
+/** Between two amounts: give what was got, and get what was given. */
+export const Turn = (p: { turn: () => void }) => <button type="button" class="turn" aria-label="Turn it around" onClick={() => p.turn()}><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M7 4v12M7 16l-3-3M7 16l3-3M13 16V4M13 4l-3 3M13 4l3 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg></button>;
+/** How much of the largest in a table something is, from 0 to 1. */
+export const Bar = (p: { of: number; tone?: "good" | "bad" }) => <svg class="bar" data-tone={p.tone} viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width={Math.max(1, Math.min(100, p.of * 100))} height="6" /></svg>;
 /** What goes with an amount, in small lines under it. */
 export const Lines = (p: { of: readonly (Fact | undefined | false)[] }) => <dl class="lines"><For each={p.of.filter(x => !!x) as Fact[]}>{([name, value, tone]) => <div><dt>{name}</dt><dd data-tone={tone}>{value}</dd></div>}</For></dl>;
 /** A sheet over the page. Escape, its button and a press beside it close it. */

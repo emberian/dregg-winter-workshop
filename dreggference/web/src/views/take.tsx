@@ -24,7 +24,7 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
     setTaken(n); void refetch();
   };
   const go = doing(() => take("new"));
-  return <div class="narrow">
+  return <div class="narrow alone">
     <Switch fallback={<><h1>A payment for you</h1><p class="empty" role="status">Looking it up…</p></>}>
       <Match when={!ok()}><h1>This link is incomplete</h1><p class="lead">Part of it is missing. Ask whoever sent it to copy it again.</p></Match>
       <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">It is in your account, and you can send it on or withdraw it to Solana.</p><p><a class="button primary" href="#/">Open your account</a></p>
@@ -70,7 +70,7 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
     const n = toPayIn(lamports() ?? units(typed(), 9), await now(), await rentAt(chain.network()!));
     setPaid({ n, signature: await session.payIn(asked()!.address, n) }); void refetch();
   });
-  return <div class="narrow">
+  return <div class="narrow alone">
     <Switch fallback={<><h1>A request for SOL</h1><p class="empty" role="status">Looking up the account…</p></>}>
       <Match when={!asked()}><h1>This link is incomplete</h1><p class="lead">Part of it is missing. Ask whoever sent it to copy it again.</p></Match>
       <Match when={paid()}>{x => <><h1>You paid {sol(x().n)}</h1><p class="lead">Solana has it, and it reaches their account within a few seconds. <Seen chain={chain} of={x().signature} is="tx">See the transaction</Seen></p></>}</Match>

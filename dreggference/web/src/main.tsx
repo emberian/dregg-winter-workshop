@@ -93,7 +93,7 @@ function App() {
           <div><For each={rest()}>{id => <a href={"#/" + id} aria-current={view() === id && !nowhere() ? "page" : undefined}>{NAMES[id]}<small>{FOR[id]}</small></a>}</For></div></details></Show></nav>
       <Show when={chain.networks().length > 1}><label class="which" data-link={chain.link().is}><span class="unseen">Network</span><select onChange={e => chain.go(e.currentTarget.value, "#/")}>
         <Show when={!chain.networks().some(n => n.url === chain.url())}><option selected>{chain.network()?.name ?? "Another node"}</option></Show>
-        <For each={chain.networks()}>{n => <option value={n.url} selected={n.url === chain.url()}>{n.name}</option>}</For></select></label></Show>
+        <For each={chain.networks()}>{n => <option value={n.url} selected={n.url === chain.url()}>{n.name.replace(/^Solana² /, "")}</option>}</For></select></label></Show>
       <a class="where-now" href="#/node" data-link={chain.link().is}>{chain.link().is === "connecting" ? "Connecting…" : chain.link().is === "down" ? "No connection" : <><Show when={chain.networks().length < 2}><span>{chain.network()?.name}</span></Show> <small>{light()}</small></>}</a>
       <Show when={session.me()} fallback={<Show when={chain.network()?.oneTime === false} fallback={<Show when={chain.network() && view() !== "wallet" && !session.opening()}><a class="button primary" href="#/">Open account</a></Show>}>
         <button type="button" class="primary" disabled={open.state().is === "busy"} onClick={() => void open.start()}>Open wallet</button></Show>}>

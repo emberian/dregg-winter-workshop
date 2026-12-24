@@ -2,11 +2,11 @@
 // The hall where orders on bundles of goods meet at one price a good, the pool with concentrated liquidity, and the order books.
 import { For, Match, Show, Switch, createMemo, createResource, createSignal } from "solid-js";
 import { type Chain, checker } from "../chain";
-import { TOKEN, count, decimal, ms, short, size, sol, some, token, units } from "../format";
+import { TOKEN, count, decimal, dial, ms, short, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
 import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All, VenueProof } from "../../wallet-ext/src/node";
-import { Choice, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
+import { Bar, Choice, Facts, Field, Go, Lines, Panel, Sum, Tabs, Turn, bad, doing, good } from "../ui";
 import { Activity } from "./cash";
 
 type Venue = "hall" | "pool" | "book";
@@ -43,12 +43,12 @@ export function Markets(p: { chain: Chain; session: Session }) {
       <Match when={!m()}><p class="empty" role="status">{bad(all.latest) ?? "Reading the markets…"}</p></Match>
       <Match when={m()}>{x => <>
         <p class="lead">Test tokens on a test network: nothing here is worth anything. Everybody sees these orders and the accounts they come from. In a <a href="#/cash">private swap</a> only the nodes that make the batch see your offer.</p>
-        <Panel title="Your account" side={<Show when={ready() && !funded()}><Go of={gift} name="Get test money" quiet /></Show>}>
+        <Panel title="Your account" class="purse" side={<Show when={ready() && !funded()}><Go of={gift} name="Get test money" quiet /></Show>}>
           <Show when={ready()} fallback={<><p class="empty">Take {sol(x().gives.lamports)} and {token(x().gives.tokens)} of test money, and trade. It opens a wallet in this browser if you have none.</p><Go of={gift} name="Get test money" busy="Opening your account…" /></>}>
             {a => <Facts of={[["SOL", sol(a().lamports)], [TOKEN, a().asset === x().asset ? token(a().tokens) : token(0n)], ...(goods.latest ?? []).filter(g => g.amount !== "0").map(g => [g.name, count(BigInt(g.amount))] as [string, string])]} />}
           </Show>
         </Panel>
-        <div class="pick-venue"><Choice name="Market" of={[["hall", "Bundle hall"], ["pool", "Concentrated pool"], ["book", "Order books"]]} value={venue()} set={setVenue} /></div>
+        <div class="pick-venue"><Tabs name="Market" of={[["hall", "Bundle hall"], ["pool", "Concentrated pool"], ["book", "Order books"]]} value={venue()} set={setVenue} /></div>
         <Switch>
           <Match when={venue() === "hall"}><HallView chain={chain} session={session} of={x()} ready={ready() !== undefined} /></Match>
           <Match when={venue() === "pool"}><PoolView chain={chain} session={session} of={x()} ready={ready() !== undefined} /></Match>
@@ -204,13 +204,24 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; book: string
     if (limit().trim() && !at) throw new Error(`The limit is an amount of SOL for one ${TOKEN}.`);
     return p.session.act(x => x.trade(p.book, sell(), n, l, at === undefined ? undefined : p.book === null ? rootOf(at) : at));
   });
-  return <div class="form">
-    <Choice name="Direction" of={[["buy", "SOL → " + TOKEN], ["sell", TOKEN + " → SOL"]]} value={sell() ? "sell" : "buy"} set={v => setSell(v === "sell")} />
-    <div class="pair"><Field name="Give" unit={sell() ? TOKEN : "SOL"} value={amount()} set={setAmount} numeric /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric /></div>
-    <Field name={sell() ? "Do not take the price under (optional)" : "Do not take the price over (optional)"} unit={`SOL for one ${TOKEN}`} value={limit()} set={setLimit} numeric help={`The price is ${decimal(p.mid, 9)} now.`} />
-    <p class="quote" role="status">{!give() ? "Enter an amount." : bad(q.latest) ?? (pays() === undefined ? "Asking…" : <>You would get <b>{out(pays()!)}</b> now, and accept no less than {least() === undefined ? "–" : out(least()!)}. {good(q.latest)!.crosses ? `It goes through ${some(good(q.latest)!.crosses, p.book === null ? "range" : "offer")}.` : ""}</>)}</p>
+  const gives = () => sell() ? TOKEN : "SOL", gets = () => sell() ? "SOL" : TOKEN;
+  const has = () => { const a = good(p.session.view()?.account); return p.ready && a ? BigInt(sell() ? a.tokens : a.lamports) : undefined; };
+  const rate = () => { const n = give(), got = pays(); if (!n || !got) return; const [coins, usd] = sell() ? [Number(got) / 1e9, Number(n) / 1e6] : [Number(n) / 1e9, Number(got) / 1e6]; return usd / coins; };
+  const turn = () => { const got = pays(); setSell(!sell()); setLimit(""); if (got) setAmount(decimal(got, sell() ? 6 : 9).replaceAll(",", "")); };
+  const [setting, setSetting] = createSignal(false);
+  return <div class="form" onInput={go.clear}>
+    <div class="sums"><Sum name="You give" label="Give" of={gives()} value={amount()} set={setAmount} places={sell() ? 6 : 9} most={has()} has={has() === undefined ? undefined : dial(has()!, sell() ? 6 : 9) + " " + gives()} />
+      <Turn turn={turn} /><Sum name="You get" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} coming={give() !== undefined && q.latest === undefined} /></div>
+    <Show when={bad(q.latest)}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
+    <Lines of={[
+      rate() !== undefined && ["Price", `1 SOL = ${rate()!.toFixed(2)} ${TOKEN}`],
+      ["You get at least", <>{least() === undefined ? "–" : out(least()!)} <button type="button" class="text" aria-expanded={setting()} onClick={() => setSetting(!setting())}>{slack() || "0"}% less</button></>],
+      !!good(q.latest)?.crosses && ["Goes through", some(good(q.latest)!.crosses, p.book === null ? "range" : "offer")],
+      ["Fee", `${decimal(BigInt(p.feeParts), 2)}% to the ${p.book === null ? "pool" : "book"}, in the amount above, and 0.000005 SOL to the network`]]} />
+    <Show when={setting()}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric />
+      <Field name={sell() ? "Do not take the price under (optional)" : "Do not take the price over (optional)"} unit={`SOL for one ${TOKEN}`} value={limit()} set={setLimit} numeric help={`The price is ${decimal(p.mid, 9)} now.`} /></div></Show>
     <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={go} name="Place the order" busy="Waiting for the batch…" /></Show>
-    <p class="fine">It is filled whole in the next batch, or not at all. {p.book === null ? "The pool" : "The book"} keeps {decimal(BigInt(p.feeParts), 2)}% of what you give, which is already taken off the amount above. The network's fee of 0.000005 SOL is paid either way.</p>
+    <p class="fine">It is filled whole in the next batch, or not at all. The network's fee is paid either way.</p>
   </div>;
 }
 
@@ -220,6 +231,7 @@ function BookView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
   const [at, setAt] = createSignal(p.of.books.find(b => b.house)?.address ?? ""), book = () => p.of.books.find(b => b.address === at()) ?? p.of.books[0]!;
   const own = () => p.of.books.find(b => p.here !== undefined && b.makers[0] === p.here);
   const side = (ask: boolean) => book().slots.map((s, i) => ({ ...s, i })).filter(s => s.maker !== 0 && s.qty !== "0" && s.ask === ask).sort((a, b) => Number(BigInt(ask ? a.price : b.price) - BigInt(ask ? b.price : a.price)) || Number(a.seq) - Number(b.seq));
+  const deepest = () => Math.max(1, ...[...side(true), ...side(false)].map(s => Number(s.qty)));
   const mid = () => { const a = side(true)[0], b = side(false)[0]; return a && b ? (BigInt(a.price) + BigInt(b.price)) / 2n : BigInt((a ?? b)?.price ?? priceOf(p.of.clmm.sqrtPrice)); };
   const name = (b: All["books"][number]) => b.house ? "The house's" : b.address === own()?.address ? "Yours" : short(b.address, 6, 4);
   return <div class="columns">
@@ -235,9 +247,9 @@ function BookView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
     <div class="stack">
       <Panel title={name(book()) + " offers"} side={<small>SOL for one {TOKEN}</small>}>
         <Show when={side(true).length + side(false).length} fallback={<p class="empty">Nothing is offered in this book.</p>}>
-          <div class="scroll"><table><thead><tr><th>Offer</th><th class="n">Price</th><th class="n">{TOKEN}</th></tr></thead><tbody>
-            <For each={side(true).reverse()}>{s => <tr><td>Sells {TOKEN}</td><td class="n">{decimal(BigInt(s.price), 9)}</td><td class="n">{decimal(BigInt(s.qty), 6)}</td></tr>}</For>
-            <For each={side(false)}>{s => <tr><td>Buys {TOKEN}</td><td class="n">{decimal(BigInt(s.price), 9)}</td><td class="n">{decimal(BigInt(s.qty), 6)}</td></tr>}</For>
+          <div class="scroll"><table><thead><tr><th>Offer</th><th class="n">Price</th><th class="n">{TOKEN}</th><th><span class="unseen">Beside the largest</span></th></tr></thead><tbody>
+            <For each={side(true).reverse()}>{s => <tr><td data-tone="bad">Sells {TOKEN}</td><td class="n">{decimal(BigInt(s.price), 9)}</td><td class="n">{decimal(BigInt(s.qty), 6)}</td><td><Bar of={Number(s.qty) / deepest()} tone="bad" /></td></tr>}</For>
+            <For each={side(false)}>{s => <tr><td data-tone="good">Buys {TOKEN}</td><td class="n">{decimal(BigInt(s.price), 9)}</td><td class="n">{decimal(BigInt(s.qty), 6)}</td><td><Bar of={Number(s.qty) / deepest()} tone="good" /></td></tr>}</For>
           </tbody></table></div>
         </Show>
       </Panel>

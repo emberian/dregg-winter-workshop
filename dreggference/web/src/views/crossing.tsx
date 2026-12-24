@@ -13,11 +13,12 @@ export function Crossing(p: { chain: Chain; session: Session }) {
   const [amount, setAmount] = createSignal("1");
   const lamports = () => { const n = units(amount(), 9); if (!n) throw new Error("Enter an amount of SOL above zero."); return n; };
   const deposit = doing(async () => session.act(x => x.deposit(lamports()))), withdraw = doing(async () => session.act(x => x.withdraw(lamports())));
+  const wallet = doing(() => session.start("new"));
   const open = doing(async () => session.act(x => x.open()));
   const account = () => good(session.view()?.account), none = () => session.view()?.account === null, solana = () => good(session.view()?.solana);
   return <>
     <h1>Move SOL between Solana and here</h1>
-    <Show when={session.me() && !session.elsewhere()} fallback={<Panel title="Your account"><p class="empty">Open a wallet to move SOL. You can look up any account below without one.</p></Panel>}>
+    <Show when={session.me() && !session.elsewhere()} fallback={<Panel title="Your account"><p class="empty">Open a wallet to move SOL. You can look up any account below without one.</p><Show when={!session.me() && !session.opening()}><Go of={wallet} name="Open a wallet" busy="Making your keys…" /></Show></Panel>}>
       <div class="bridge">
         <Panel title="On Solana">
           <p class="amount">{solana() ? sol(solana()!.balance) : "–"}</p>

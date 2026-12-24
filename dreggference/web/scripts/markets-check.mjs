@@ -81,7 +81,7 @@ try {
   step("the goods and the change are in the account");
 
   await page.getByRole("button", { name: "Concentrated pool", exact: true }).click();
-  await panel("Trade with the pool").getByText(/You would get/).waitFor();
+  await panel("Trade with the pool").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
   await said(panel("Trade with the pool"), "Place the order", /^Filled: 2\d\d\.\d+ tUSD\.$/);
   await panel("One proof for everybody's orders").getByText(/Your last batch: 1 order, proved in/).waitFor();
   await shot("pool");
@@ -89,10 +89,10 @@ try {
 
   await page.getByRole("button", { name: "Order books", exact: true }).click();
   const take = panel("Take an offer");
-  await take.getByLabel("Give").fill("0.1");
+  await take.getByLabel("Give").fill("0.1"); await take.getByRole("button", { name: /% less$/ }).click();
   // Under every offer there is: nothing is filled, and the page says so.
   await take.getByLabel(/Do not take the price over/).fill("0.004");
-  await take.getByText(/You would get/).waitFor();
+  await take.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
   await said(take, "Place the order", /Not filled/);
   await take.getByLabel(/Do not take the price over/).fill("");
   await said(take, "Place the order", /^Filled: 2\d\.\d+ tUSD\.$/);

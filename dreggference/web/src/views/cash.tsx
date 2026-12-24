@@ -6,7 +6,7 @@ import { TOKEN, ago, base58, decimal, dial, money, plainly, size, sol, some, tok
 import type { Session } from "../session";
 import type { Cleared } from "../../wallet-ext/src/node";
 import { To, addressed } from "./names";
-import { Choice, Copy, type Doing, type Fact, Facts, Field, Go, Lines, Panel, Sum, Tabs, bad, doing, good } from "../ui";
+import { Choice, Copy, type Doing, type Fact, Facts, Field, Go, Lines, Panel, Sum, Tabs, Turn, bad, doing, good } from "../ui";
 
 /** Lamports the network takes for a payment into notes. */
 const FEE = 5_000n;
@@ -160,7 +160,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   const asking = () => give() !== undefined && (quote() === undefined || (good(quote())?.give !== undefined && good(quote())!.give !== give()));
   return <><div class="form" onInput={go.clear}>
     <div class="sums"><Sum name="You give" label="Give" of={gives()} value={amount()} set={setAmount} places={sell() ? 6 : 9} most={has()} has={has() === undefined ? undefined : dial(has()!, sell() ? 6 : 9) + " " + gives()} />
-      <button type="button" class="turn" aria-label="Turn it around" onClick={turn}><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M7 4v12M7 16l-3-3M7 16l3-3M13 16V4M13 4l-3 3M13 4l3 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
+      <Turn turn={turn} />
       <Show when={p.is === "limit"} fallback={<Sum name="You get" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} coming={asking()} />}>
         <Sum name="You want at least" of={gets()} value={limit()} set={setLimit} has={pays() === undefined ? undefined : `The pool pays ${out(pays()!)} now`} /></Show></div>
     <Show when={bad(quote())}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
