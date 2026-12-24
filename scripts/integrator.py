@@ -556,9 +556,12 @@ def emit(commit, long=False):
             r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={lst}", f"{src}/", f"{ARTS}/"],
                                capture_output=True, text=True)
             (LOOP / "outputs").write_text(lst.read_text())
-            new += sum(l.startswith(">f") for l in r.stdout.splitlines())
+            wrote = sum(l.startswith(">f") for l in r.stdout.splitlines())
+            new += wrote
             with LOCK:
-                S["emitted"] = {"commit": commit, "at": time.time(), "secs": secs, "pending": pending}
+                # `rev` moves when a stored file did: a batch copies the artifacts, and runs the same commit again, only then.
+                S["emitted"] = {"commit": commit, "at": time.time(), "secs": secs, "pending": pending,
+                                "rev": time.time() if wrote or not (S["emitted"] or {}).get("rev") else S["emitted"]["rev"]}
                 (LOOP / "emitted.json").write_text(json.dumps(S["emitted"]))
                 S["emit"] = {n: {"log": p, "commit": commit, "since": S["emit"].get(n, {}).get("since", commit)} for n, p in failed.items()}
         save()
@@ -1181,6 +1184,11 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
             S["gates"].pop(g["id"], None)
 
 
+def rev():
+    """When a stored artifact last changed."""
+    return S["emitted"] and (S["emitted"].get("rev") or S["emitted"]["at"])
+
+
 def batch_loop():
     last, tested, then = S["batches"][-1]["commit"] if S["batches"] else None, None, []
     while True:
@@ -1215,8 +1223,8 @@ def batch_loop():
                 if (diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)) and batch(pick, alone=True):
                     S["alone"] = pick
                 continue
-            if S["emitted"] and S["emitted"]["at"] != tested:
-                last, tested = None, S["emitted"]["at"]          # new artifacts: the same commit again
+            if S["emitted"] and rev() != tested:
+                last, tested = None, rev()                       # new artifacts: the same commit again
             if (LOOP / "pin").exists():      # one batch on a named commit
                 pick = (LOOP / "pin").read_text().strip()
                 (LOOP / "pin").unlink()
@@ -1253,10 +1261,10 @@ def batch(c, wide=None, asked=False, alone=False):
     doing("batch", f"checking out {c[:9]}")
     checkout(src, c)
     arts = S["emitted"]["commit"] if S["emitted"] else None
-    if S["copied"] != (S["emitted"] and S["emitted"]["at"]):
+    if S["copied"] != rev():
         with stored():
             r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={LOOP / 'outputs'}", f"{ARTS}/", f"{src}/"], capture_output=True, text=True)
-        S["copied"] = S["emitted"]["at"]
+        S["copied"] = rev()
     else:
         r = subprocess.CompletedProcess([], 0, "")
     for f in (ROOT / "first-copies").rglob("*") if (ROOT / "first-copies").is_dir() else []:
