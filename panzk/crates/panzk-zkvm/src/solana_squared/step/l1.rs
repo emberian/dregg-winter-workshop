@@ -366,8 +366,10 @@ pub struct Held {
 /// The size of a proof by what it is made of.
 #[derive(Clone, Debug)]
 pub struct Account1 {
-    /// The transcript, in the order L1 reads it.
+    /// The transcript, in the order L1 reads it: the words of the proof that it absorbs.
     pub transcript: Vec<Stretch>,
+    /// Words the transcript absorbs that are none of the proof's: the claim batch's count and values, which L1 lays.
+    pub laid: usize,
     /// The trees, the table's first.
     pub trees: Vec<Opened>,
     pub queries: usize,
@@ -402,6 +404,8 @@ impl L1Proof {
             transcript.push(Stretch { name, messages });
             from = to;
         }
+        // What the claim batch absorbs before its first draw is what L1 lays.
+        let laid = transcript.iter_mut().find(|s| s.name == "claim_batch" && !s.messages.is_empty()).map_or(0, |s| s.messages.remove(0));
         let trees = self.proof.opening.pcs.openings.iter().map(|o| Opened { base: o.base_fibers.len(), ext: 3 * o.ext_fibers.len(), siblings: 4 * o.siblings.len() }).collect();
         let (p, _, _) = self.program.keccak_form(&self.statement, &self.policy(), &self.proof)?;
         let layout = self.program.build_plain_layout(&self.proof.trace_shape)?;
@@ -420,7 +424,7 @@ impl L1Proof {
                 Held { name: layout.segment(id).name.clone(), logical: 1 << layout.segment(id).vars, committed: layout.segment_data_bits(id) as u64, live: live.sum() }
             })
             .collect();
-        Ok(Account1 { transcript, trees, queries: p.queries, log_inv_rate: p.log_inv_rate, folds: p.fold_schedule.clone(), committed_vars: layout.committed_vars(), table })
+        Ok(Account1 { transcript, laid, trees, queries: p.queries, log_inv_rate: p.log_inv_rate, folds: p.fold_schedule.clone(), committed_vars: layout.committed_vars(), table })
     }
 }
 

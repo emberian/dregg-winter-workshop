@@ -358,6 +358,7 @@ fn what_a_proof_is_made_of() {
         let opened: usize = a.trees.iter().map(|t| t.base + t.ext + t.siblings).sum();
         assert_eq!(words, absorbed + opened);
         println!("ROOM {name}: {acts} actions, proved in {proved:?}; {} bytes = {} absorbed + {} opened; {} queries at rate 2^-{}, folds {:?}, committed 2^{} bits", 8 * words, 8 * absorbed, 8 * opened, a.queries, a.log_inv_rate, a.folds, a.committed_vars);
+        println!("  LAID {} words of the claim batch, which L1 lays and no proof has", a.laid);
         for s in &a.transcript {
             let mut by: std::collections::BTreeMap<usize, usize> = Default::default();
             s.messages.iter().for_each(|m| *by.entry(*m).or_default() += 1);
