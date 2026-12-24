@@ -70,7 +70,7 @@ pub(super) fn lease_ms(c: &Common) -> u64 {
 fn desks(a: &MempoolAction) -> bool {
     matches!(
         a,
-        MempoolAction::Shield { .. } | MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. } | MempoolAction::Market { .. }
+        MempoolAction::ShieldedFaucet { .. } | MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. } | MempoolAction::Market { .. }
     )
 }
 

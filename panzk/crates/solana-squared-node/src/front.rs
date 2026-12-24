@@ -115,7 +115,7 @@ impl Default for Limits {
 }
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
-const KINDS: [&str; 11] = ["agile_move", "create_account", "transfer_or_exit", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece"];
+const KINDS: [&str; 12] = ["agile_move", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece"];
 /// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and the mint of a
 /// piece 0.9 to 1.05 MB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.
 const MOST: usize = 2 << 20;
@@ -758,7 +758,7 @@ mod tests {
             assert!(!looks(p), "{p}");
         }
         assert!(looks("/markets") && !looks("/markets/quote") && acts("/market", b"{}").is_ok());
-        assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok() && acts("/submit", br#"{"kind":"name","tx_hex":""}"#).is_ok() && acts("/submit", br#"{"kind":"piece","given_hex":""}"#).is_ok());
+        assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok() && acts("/submit", br#"{"kind":"shield","notes":[]}"#).is_ok() && acts("/submit", br#"{"kind":"name","tx_hex":""}"#).is_ok() && acts("/submit", br#"{"kind":"piece","given_hex":""}"#).is_ok());
         for p in ["/credentials", "/credentials/tree", "/credentials/sets"] {
             assert!(looks(p) && acts(p, b"{}").is_err(), "{p}");
         }

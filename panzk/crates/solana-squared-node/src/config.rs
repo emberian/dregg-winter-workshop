@@ -99,6 +99,12 @@ pub struct GenesisPoolConfig {
 }
 
 impl GenesisPoolConfig {
+    /// What the network's first deposits are: the lamports of the faucet and of the pool, each at its address in the ledger.
+    pub fn deposits(&self) -> Result<Vec<([u8; 50], u64)>, String> {
+        let of = [(&self.faucet_pubkey_hex, self.faucet_lamports), (&self.pool_address_hex, self.pool_lamports)];
+        of.into_iter().filter(|d| d.1 != 0).map(|(to, n)| Ok((solana_key(&decode_hex_exact("genesis_pool address", to)?), n))).collect()
+    }
+
     /// How a note of the shielded account leaves when the vault is frozen.
     pub fn way_out(&self) -> Result<panzk_zkvm::solana_squared::shielded_note::WayOut, String> {
         let way = panzk_zkvm::solana_squared::shielded_note::WayOut::by(decode_hex_exact("exit_verifier_hex", &self.exit_verifier_hex)?, self.exit_tier);

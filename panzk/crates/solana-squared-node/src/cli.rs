@@ -105,6 +105,12 @@ pub enum Commands {
         /// Begin without a public pool, a shielded account and a faucet. What they hold when a vault is frozen has no holder to take it out.
         #[arg(long)]
         no_pool: bool,
+        /// Lamports that the public pool begins with, and as many tokens as they are worth at its first price. Whoever starts the network deposits them.
+        #[arg(long, default_value_t = POOL_LAMPORTS, value_parser = clap::value_parser!(u64).range(LEAST_POOL..=1 << 60))]
+        pool_lamports: u64,
+        /// Lamports that the faucet of private notes begins with. With none it pays test tokens alone.
+        #[arg(long, default_value_t = FAUCET_LAMPORTS)]
+        faucet_lamports: u64,
         /// The members register keys of slot encryption: orders are sealed to a round of the whole committee, with no ticket reserved first. A network
         /// of many producers has them always.
         #[arg(long)]
@@ -480,7 +486,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats } => {
             let [lease, unbond, wind] = if l1_rpc_url.as_deref().is_some_and(|u| !crate::l1::is_local(u)) { ON_A_CLUSTER } else { [LEASE_SLOTS, UNBOND_SLOTS, WIND_SLOTS] };
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
@@ -496,6 +502,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 exit_verifier: exit_verifier.map(|k| k.to_bytes()),
                 wind_slots: wind_slots.unwrap_or(wind),
                 pool: !no_pool,
+                pool_lamports,
+                faucet_lamports,
                 slot_orders,
                 producers,
                 seats,
@@ -685,6 +693,8 @@ const NOTES: [u8; 32] = [0xc5; 32];
 const USD: u64 = 7_777;
 const POOL_LAMPORTS: u64 = 400_000_000_000;
 const POOL_TOKENS: u64 = 90_000_000_000;
+/// A tenth of a SOL: a smaller pool moves its price by whole percents at the least trade.
+const LEAST_POOL: u64 = 100_000_000;
 /// Slots of a nullifier epoch where L1 ends the epochs.
 const PROVED_EPOCH: u64 = 2_048;
 /// The faucet pays 5 SOL at once, two thousand times.
@@ -727,6 +737,9 @@ pub struct KeygenOptions {
     pub slot_len: u64,
     /// Whether the network begins with a public pool, a shielded account and a faucet. One whose batches L1 runs itself has none either way.
     pub pool: bool,
+    /// Lamports of the pool and of the faucet as it begins.
+    pub pool_lamports: u64,
+    pub faucet_lamports: u64,
     /// Whether the members register keys of slot encryption, by which orders are sealed with no ticket reserved. A vault whose batches L1 runs
     /// itself takes no sealed order, and a committee where one honest member could open them has none. Many producers need them: nobody could give a
     /// ticket there.
@@ -767,6 +780,8 @@ impl KeygenOptions {
             unbond_slots: UNBOND_SLOTS,
             slot_len: SLOT_LEN,
             pool: true,
+            pool_lamports: POOL_LAMPORTS,
+            faucet_lamports: FAUCET_LAMPORTS,
             slot_orders: false,
             producers: vec![],
             public_url: None,
@@ -1012,9 +1027,9 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         faucet_pubkey_hex: hex::encode(faucet),
         usd_asset: USD,
         pool_fee_parts: 30,
-        pool_lamports: POOL_LAMPORTS,
-        pool_tokens: POOL_TOKENS,
-        faucet_lamports: FAUCET_LAMPORTS,
+        pool_lamports: o.pool_lamports,
+        pool_tokens: (u128::from(o.pool_lamports) * u128::from(POOL_TOKENS) / u128::from(POOL_LAMPORTS)) as u64,
+        faucet_lamports: o.faucet_lamports,
         faucet_tokens: FAUCET_TOKENS,
         shielded_slack: [1 << 12; 2],
         shielded_floor: 200_000,
@@ -1157,7 +1172,7 @@ const NODE_PURSE: u64 = 1_000_000_000_000;
 /// lamports of the genesis pool and faucet deposited for the first batch to take in.
 #[cfg(feature = "litesvm-backend")]
 pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path) -> Result<crate::l1::InMemoryLiteSvmL1, String> {
-    use crate::config::{decode_hex_exact, load_solana_keypair};
+    use crate::config::load_solana_keypair;
     use crate::l1::L1Adapter as _;
     use solana_signer::Signer as _;
 
@@ -1181,8 +1196,8 @@ pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path)
     }
     if let Some(p) = &manifest.genesis_pool {
         crate::l1::VaultClient::new(l1.rpc.clone(), manifest, Some(key("authority.key")?.into()), None)?.seal_circuits(manifest)?;
-        for (to, lamports) in [(&p.faucet_pubkey_hex, p.faucet_lamports), (&p.pool_address_hex, p.pool_lamports)] {
-            l1.deposit(lamports, &solana_key(&decode_hex_exact("genesis_pool address", to)?), None)?;
+        for (to, lamports) in p.deposits()? {
+            l1.deposit(lamports, &to, None)?;
         }
     }
     for (to, lamports) in manifest.genesis_markets.as_ref().map(MarketsConfig::deposits).transpose()?.into_iter().flatten() {

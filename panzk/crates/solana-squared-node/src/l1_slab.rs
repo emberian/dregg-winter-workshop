@@ -68,6 +68,18 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(at)
     }
 
+    /// Lamports for the accounts of the keys that [`Self::seal_circuits`] has still to make.
+    pub fn circuits_cost(&self, m: &NetworkManifest) -> Result<u64, String> {
+        use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_spend_key};
+        let Some(p) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1) else { return Ok(0) };
+        let program = Pubkey::new_from_array(crate::config::decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)?);
+        [l1_spend_key(), l1_clear_key()].into_iter().try_fold(0u64, |sum, (k, d)| {
+            let at = Pubkey::find_program_address(&[wire::VK_SEED, &self.authority, &d], &program).0;
+            let there = self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.is_some_and(|h| !h.is_empty());
+            Ok(sum + if there { 0 } else { self.rpc.rent_exempt_minimum(wire::VK_HEADER_BYTES + k.len())? })
+        })
+    }
+
     /// Seal the keys of the circuits of private notes, once for the network, by the key that opens its vault: whoever settles finds them under the manifest's names.
     pub fn seal_circuits(&self, m: &NetworkManifest) -> Result<(), String> {
         use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_spend_key};

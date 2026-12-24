@@ -102,6 +102,8 @@ pub fn instance(h: &impl Keccak256Oracle, vault: &Key, execution: &Key, space: &
 mod tests {
     use super::*;
     use crate::keccak::HostKeccak256 as H;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     const VAULT: Key = [7; 32];
 

@@ -17,7 +17,7 @@ use solana_signer::Signer as _;
 use solana_system_interface::instruction::{create_account, transfer};
 
 use crate::cli::KEY_FILES;
-use crate::config::{L1ExecutionKind, NetworkManifest, load_solana_keypair};
+use crate::config::{L1ExecutionKind, NetworkManifest, decode_hex_exact, load_solana_keypair};
 use crate::l1::{associated_token_address, HttpRpc, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, VaultClient, execution_name, rpc_url, sealed_key_digest};
 
 const TOKEN: Pubkey = Pubkey::new_from_array(SPL_TOKEN_PROGRAM_ID);
@@ -88,9 +88,9 @@ fn words(path: &Path) -> Result<Vec<u64>, String> {
 
 pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64) -> Result<(), String> {
     let m = NetworkManifest::load(dir.join("network.toml"))?;
-    if m.genesis_pool.is_some() {
-        return Err("the genesis pool and faucet begin with more lamports than anybody has on a cluster: make the network with --no-pool".into());
-    }
+    // What the pool and the faucet begin with is deposited here, by the payer.
+    let begins = m.genesis_pool.as_ref().map(|p| p.deposits()).transpose()?.unwrap_or_default();
+    let circuits = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1);
     let keys = dir.join("keys");
     let key = |name: &str| load_solana_keypair(keys.join(name)).map(Arc::new);
     let (funder, payer, operator, authority) = (load_solana_keypair(funder)?, key("payer.key")?, key("operator.key")?, key("authority.key")?);
@@ -103,8 +103,16 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64) -> Result<(), S
     if !l1.account(&program)?.is_some_and(|a| a.executable) {
         return Err(format!("there is no program at {program}: deploy solana_squared_sbf.so there first"));
     }
+    if let Some(p) = circuits {
+        let verifier = Pubkey::new_from_array(decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)?);
+        if !l1.account(&verifier)?.is_some_and(|a| a.executable) {
+            return Err(format!("there is no program at {verifier}, which checks the proofs of private notes: deploy dsig_solana_sbf.so there and name it with keygen's --exit-verifier"));
+        }
+    }
+    let opened = l1.observe_vault().ok().map_or(0, |s| s.deposits_total_count);
+    let first: u64 = begins.iter().skip(opened as usize).map(|d| d.1).sum();
 
-    let mut purses = vec![(payer.pubkey(), payer_lamports), (operator.pubkey(), PURSE), (authority.pubkey(), PURSE), (Pubkey::new_from_array(m.finder_pubkey()?), PURSE)];
+    let mut purses = vec![(payer.pubkey(), payer_lamports.checked_add(first).ok_or("more lamports than there are")?), (operator.pubkey(), PURSE), (authority.pubkey(), PURSE + l1.circuits_cost(&m)?), (Pubkey::new_from_array(m.finder_pubkey()?), PURSE)];
     for j in 0.. {
         let name = format!("prover-{j}.key");
         if !keys.join(&name).exists() {
@@ -132,7 +140,17 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64) -> Result<(), S
         }
     }
 
+    if circuits.is_some() {
+        VaultClient::new(l1.rpc.clone(), &m, Some(authority.clone()), None)?.seal_circuits(&m).map_err(|e| format!("sealing the circuits of private notes: {e}"))?;
+        println!("notes     the circuits of a spend and of a clearing are sealed");
+    }
+
     l1.open_and_bond(&m, &authority)?;
+    // The vault is new, so these are the first entries of its queue: the ledger's pool has its lamports before anybody trades with it.
+    for (to, lamports) in begins.iter().skip(l1.observe_vault()?.deposits_total_count as usize) {
+        l1.deposit(*lamports, to, None)?;
+        println!("deposit   {lamports} lamports for the pool or its faucet");
+    }
     l1.stake_producers(&m, producers)?;
     let s = l1.observe_vault()?;
     let as_made = !s.convicted && s.slot_len == m.slot_len && s.execution == execution_name(&m)? && m.is_with(&s.roster.to_handoff()?);

@@ -56,6 +56,11 @@ solana-squared journey --dir <dir> --payer-key <dir>/keys/payer.key
 
 `bootstrap` does not run on mainnet: the token it makes is one for tests.
 
+**With private notes.** Leave out `--no-pool` and give `keygen` `--pool-lamports <n> --faucet-lamports 0 --exit-verifier <program>`. The pool begins with `n` lamports, a tenth of a SOL at
+least, and as many test tokens as they buy at its first price. `bootstrap` has the payer deposit them, so `--payer-lamports` stays what the payer needs for the rest. The program is the slab
+verifier (`dsig-v2/crates/dsig-solana-sbf`), deployed first: it checks the owners' proofs. `bootstrap` seals the keys of its two circuits there, 644,645 and 2,745,948 bytes, whose rent
+it moves from the funder to the network's authority. A network that runs already gains no notes: they are in its genesis. No network on Devnet has been made with them yet.
+
 A checkout is where the binary looks for the room's verifier. Elsewhere `SSQ_L1_DIR` names the directory
 (`panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1`).
 
