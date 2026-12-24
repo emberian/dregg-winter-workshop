@@ -48,14 +48,10 @@ fn row(k: usize, y: usize) -> usize {
 /// The sum the check is of, from the cells' equations, and whether the rounds sent are a sum-check of it that ends on the form of the 42
 /// values sent, each the table's read at the check's point.
 fn checked(table: &[u8], k: usize) -> (E, bool) {
-    let whole = checked_in(table, k, true);
-    assert_eq!(whole, checked_in(table, k, false), "the first round on whole numbers, and in the field");
-    whole
-}
-
-fn checked_in(table: &[u8], k: usize, digits: bool) -> (E, bool) {
     let n = 11 + k;
-    let (lam, tau, sent, point) = alone(table, k, digits, [7; 32]);
+    let made = alone(table, k, true, [7; 32]);
+    assert_eq!(made, alone(table, k, false, [7; 32]), "the first round on whole numbers, and in the field");
+    let (lam, tau, sent, point) = made;
     let weights = eq_table(&tau);
     let cell = |y: usize| (row(k, y & ((1 << k) - 1)), y >> k & 31, y >> (k + 5));
     let sum: E = (0..1usize << n)
@@ -79,14 +75,13 @@ fn checked_in(table: &[u8], k: usize, digits: bool) -> (E, bool) {
     assert_eq!(sent.len(), READS);
     // Each value sent is the read's extension at the point.
     let at_point = eq_table(&point);
-    for (j, v) in sent.iter().enumerate() {
-        let truth: E = (0..1usize << n)
-            .map(|y| {
-                let (r, b, u) = cell(y);
-                at_point[y].scale(reads(table, r, b, u)[j] as u32)
-            })
-            .sum();
-        assert_eq!(*v, truth, "read {j}");
+    let mut truth = [E::ZERO; READS];
+    for (y, at) in at_point.iter().enumerate() {
+        let (r, b, u) = cell(y);
+        truth.iter_mut().zip(reads(table, r, b, u)).for_each(|(t, read)| *t = *t + at.scale(read as u32));
+    }
+    for (j, (v, truth)) in sent.iter().zip(&truth).enumerate() {
+        assert_eq!(v, truth, "read {j}");
     }
     let cells = eq_table(&point[k..]);
     let w: [E; PUBLIC] = std::array::from_fn(|j| (0..2048).filter(|c| public(j, c % 32, c / 32)).map(|c| cells[c]).sum());
