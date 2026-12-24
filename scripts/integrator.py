@@ -245,7 +245,14 @@ def available_gb():
 
 
 STARTING, STARTED = threading.Lock(), []     # (when, GB, scope) of the steps that run on forge
+AHEAD = {}                   # scope -> since when a build or a request waits for memory on forge: nothing else begins there for so long
+AHEAD_S = 90                 # but no longer than this, for other tenants may hold what it waits for
 GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
+
+
+def ahead():
+    """A build or a request waits, and has not waited too long. STARTING is held."""
+    return any(time.time() - at < AHEAD_S for at in AHEAD.values())
 
 
 def guard():
@@ -307,11 +314,15 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
             with STARTING:
                 STARTED[:] = [x for x in STARTED if time.time() - x[0] < 30]
                 avail, want = available_gb() - sum(gb for _, gb, _ in STARTED), FORGE_LEAVE_GB + own + more
-                if avail >= want:
+                asked = who in ("batch", "requests")
+                if avail >= want and (asked or not ahead()):
                     STARTED.append((time.time(), own, unit))
+                    AHEAD.pop(unit, None)
                     break
+                if asked:
+                    AHEAD.setdefault(unit, time.time())
             doing(who, f"waiting: {avail} GB of memory to give on the machine, {want} wanted")
-            time.sleep(3 if who == "requests" else 10)
+            time.sleep(2 if asked else 10)
     if was and NOW.get(who) != was and not was[1].startswith("waiting"):      # it waited, and now runs: say again what it does
         doing(who, was[1])
     logf.parent.mkdir(parents=True, exist_ok=True)
@@ -1222,6 +1233,8 @@ def room_for(gs):
     gb = min(MEM_SUM, likely(gs) // 1024 + 1)
     if FORGE:
         with STARTING:
+            if ahead():
+                return False
             if available_gb() - sum(x for at, x, _ in STARTED if time.time() - at < 30) < FORGE_LEAVE_GB + min(6, gb):
                 return False
     return MEMORY.free >= gb
@@ -1707,6 +1720,8 @@ def answer(j, lg, view):
     shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
     with LOCK:
         RUNNING.discard(j["own"])
+    if not list((LOOP / "requests").glob("*.taken")):
+        doing("requests", "idle")
 
 
 def on_gpu(line):
