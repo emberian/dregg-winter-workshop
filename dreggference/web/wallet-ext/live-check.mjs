@@ -310,7 +310,7 @@ try {
   const [entry] = pda(BRIDGE, "SSQDEPST", vault, taken.subarray(V_DEPOSITS, V_DEPOSITS + 8)), TAG = [...new TextEncoder().encode("SSQcross")];
   await land(await signed(await above([{ program: COUNTERS, data: [...TAG, 0, bump], accounts: [rw(counter), ro(signs), [me, true, true], rw(shell), rw(vault), ro(mover), rw(entry), ro(SYSTEM), ro(BRIDGE), [me, true, false]] }]),
     [/Sends an account to SolanaSquared\s+\S+ of program/, /Lends rent/]));
-  const down = await where(/On SolanaSquared/);
+  const down = await where(/On Solana²/);
   const three = hex(me) + "0300000000000000";
   assert(down.includes("40 bytes") && down.includes(three) && down.includes("away, departure"), down);
   step("a counter went down with its bytes, which the committee's header has");
