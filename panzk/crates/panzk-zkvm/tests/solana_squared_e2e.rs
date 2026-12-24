@@ -2513,8 +2513,13 @@ fn the_escrow_settles_by_the_records() {
     std::fs::create_dir_all(&dir).unwrap();
     orders(Some(&dir));
     let ran = std::process::Command::new(run).arg(&dir).status().unwrap();
+    // The gate of proved roots reads the same calls, and passes its own run (Lean `WhirOrderGateRun`).
+    let gate = std::env::var_os("EVM_ORDER_GATE").expect("EVM_ORDER_GATE: the executable evm-order-gate of dreggference/lean");
+    let stated = std::process::Command::new(&gate).arg("statement").arg(&dir).status().unwrap();
+    let dry = std::process::Command::new(&gate).arg("dry").status().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(ran.success(), "the escrow does not settle by them");
+    assert!(stated.success() && dry.success(), "the gate of proved roots: statement {stated}, dry {dry}");
 }
 
 /// The orders on L1; into `out`, if there is one, the terms and the record of the filled one and of the expired one, and what the escrow is called with.

@@ -14,15 +14,15 @@ import Dreggference.Evm.SendRun
     cp dreggference/evm/test/fixtures/whir/n16_johnson128_made.proof.bin DIR/made.proof
     evm-order-gate run DIR
 
-The first writes the terms and the records of a filled order and an expired one, as the Solana program left them. `statement` puts the two
-records in a tree and writes the statement of that batch; the prover makes a real `Keccak256` opening under it; `run` deploys the compiled
+The first writes the calls that settle a filled order and an expired one, with the records as the Solana program left them. `statement` puts
+the two records in a tree and writes the statement of that batch; the prover makes a real `Keccak256` opening under it; `run` deploys the compiled
 bytes of `WhirKeccakVerifier`, of `WhirOrderGate.gate` pinned to it and of `OrderEscrow.escrow` asking that gate, admits the batch, opens
 both leaves and settles both orders. Changed proofs, another key, another sequence number, unopened leaves, changed paths and changed
 records must revert; admitting a batch again changes nothing. Each call's gas is printed. Exits 1 naming a check that fails.
 
 `evm-order-gate dry` needs no files: made-up terms and records, and for the verifier a stand-in that says yes to everything and one that
 says no. It runs what one opening cannot reach: batches in any order and again, the highest sequence number, key 0 as a root, an index past
-the tree, ether and short call data on every entry.
+the tree, ether and short call data on every entry. `solana_squared_e2e` (`the_escrow_settles_by_the_records`) runs it and `statement`.
 
 **The last part of `run` is what this pinning does not give.** `made` is a tree over a record that no program wrote: a fill of the expired order for
 a stranger. Its opening is of another random table, made by the same command under the other statement, and the gate admits it and the
@@ -121,10 +121,15 @@ def hex (n : Nat) : String :=
   String.ofList (List.replicate (64 - d.length) '0' ++ d)
 
 def inputs (dir : System.FilePath) : IO (List UInt8 × List UInt8 × List UInt8 × List UInt8 × Plan) := do
-  let read (n : String) : IO (List UInt8) := do return (← IO.FS.readBinFile (dir / n)).toList
-  let (filled, fill, late, expired) := (← read "filled.terms", ← read "filled.record", ← read "expired.terms", ← read "expired.record")
-  unless filled.length = 376 ∧ late.length = 376 ∧ fill.length = 197 ∧ expired.length = 197 do
-    throw (.userError "the terms and records have other lengths")
+  let read (n : String) : IO (List UInt8) := do
+    let c := (← IO.FS.readBinFile (dir / n)).toList
+    unless c.length = 610 do throw (.userError s!"{n} has {c.length} bytes and not 610")
+    return c
+  let (settle, settleLate) := (← read "filled.settle", ← read "expired.settle")
+  -- A call is the selector, a tag, the terms, a tag and the record.
+  let (termsOf, recordOf) := (fun (c : List UInt8) => (c.drop 18).take 376, fun (c : List UInt8) => c.drop 413)
+  let (filled, fill, late, expired) := (termsOf settle, recordOf settle, termsOf settleLate, recordOf settleLate)
+  unless settleData filled fill = settle ∧ settleData late expired = settleLate do throw (.userError "a call is not laid out as here")
   match plan filled fill expired with
   | some pl => return (filled, fill, late, expired, pl)
   | none => throw (.userError "the records are too short")

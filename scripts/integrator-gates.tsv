@@ -431,7 +431,7 @@ ssq-closed	panzk-zkvm	lib	-	solana_squared::step::closed:: a_closed_batch	light	
 ssq-closed	panzk-zkvm	test:solana_squared_e2e	-	closed::	light	-	--nocapture
 order-fill	dsig-solana-wire	lib	std	vault_order::	light	-	-
 order-fill	panzk-zkvm	test:solana_squared_e2e	-	an_order_is_filled_once_or_expires	light	-	--nocapture
-order-fill	panzk-zkvm	test:solana_squared_e2e	-	the_escrow_settles_by_the_records	light	EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow	--ignored --nocapture
+order-fill	panzk-zkvm	test:solana_squared_e2e	-	the_escrow_settles_by_the_records	light	EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow EVM_ORDER_GATE=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-gate	--ignored --nocapture
 order-fill	dreggference-sdk	test:vault_order	-	an_order_is one_approval a_solver a_vaults the_program	light	-	-
 ssq-messages	panzk-zkvm	test:solana_squared_e2e	-	calls::	light	-	--nocapture
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_run_pays_who_carried_it a_check_pays_who_carried_it	light	-	--nocapture
