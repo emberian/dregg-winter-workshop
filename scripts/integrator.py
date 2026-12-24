@@ -251,6 +251,9 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
     while free_gb() < floor:
         doing(who, f"waiting: {free_gb()} GB free on /, floor {floor}")
         time.sleep(60)
+    while not FORGE and name == "build" and available_gb() < BUILD_ROOM_GB:
+        doing(who, f"waiting for memory to build ({available_gb()} GB available, {BUILD_ROOM_GB} wanted)")
+        time.sleep(20)
     logf.parent.mkdir(parents=True, exist_ok=True)
     inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
              + (f'systemctl {"" if FORGE else "--user "}set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
@@ -326,6 +329,9 @@ class Memory:
                     self.cv.notify_all()
             if res["status"] != "oom" or cap == MEM_SUM:
                 break
+            if not FORGE:                            # its slow loop asks first whether the machine has the room for more
+                S["need"][key] = min(MEM_SUM, cap * 2) * 1024
+                return res
             cap = min(MEM_SUM, cap * 3)
             need = cap * 1024
         if res["status"] == "oom":
@@ -598,6 +604,7 @@ def emit(commit, long=False):
 
 
 BUSY = set()                 # what the slow loops give way to: hbox's build, which replaces what they have queued
+BUILD_ROOM_GB = 26           # GB available before a build of tests starts on hbox
 EMIT_GB = 24                 # GB: what a second slow gate leaves free on hbox, for an emission
 
 
@@ -1600,7 +1607,8 @@ def slow_loop(who, heavy):
             # On hbox, whose guard ends compilers when a tenth of the memory is left: the first gate leaves 12 GB for that, a second
             # beside it the room of an emission too, which follows another for as long as main moves.
             beside = len(RUNNING)
-            need = (S["gates"][gid].get("peak") or HEAVY_GUESS) // 1024 + (EMIT_GB if beside else 12)
+            need = max(S["gates"][gid].get("peak", 0), S["need"].get(gid, 0)) // 1024 or HEAVY_GUESS // 1024
+            need += (EMIT_GB if beside else 12)
             if "the build" in BUSY or not FORGE and available_gb() < need:
                 doing(who, f"waiting for {'the build' if 'the build' in BUSY else 'memory'} ({available_gb()} GB available, {need} wanted; {len(q)} in the queue)")
                 time.sleep(10)
@@ -1621,6 +1629,12 @@ def slow_loop(who, heavy):
             def go(cap):
                 return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf")
             res = MEMORY.run(gid, go, HEAVY_GUESS if heavy else 2300)
+            if not FORGE and res["status"] == "oom" and res["peak"] < MEM_SUM * 1000 and S["need"].get(gid, 0) < MEM_SUM * 1024:
+                with LOCK:                               # it stays queued, with what it needs now known better
+                    RUNNING.discard(j["own"])
+                    S["gates"][gid]["ranat"] = time.time()
+                save()
+                continue
             shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
             with LOCK:
                 RUNNING.discard(j["own"])
