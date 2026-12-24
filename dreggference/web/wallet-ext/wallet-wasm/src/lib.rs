@@ -10,7 +10,7 @@
 //! FIPS 204 signatures are checked after signing by `dsig_realcrypto::mldsa65`, the verifier the kernel runs.
 //!
 //! **The interface.** The module imports nothing. A request is JSON, with bytes in hex and 64-bit numbers in decimal strings,
-//! and beside it one blob of bytes; the answer is JSON. The seed comes in by [`ssq_open`], which wipes the buffer it came in. What a
+//! and beside it one blob of bytes; the answer is JSON. The seed comes in by [`ssq_open`], or a passkey's secret by [`ssq_open_prf`], which wipe the buffer it came in. What a
 //! spend of a shielded note, a credential or a disclosure is proved from goes out by [`ssq_job`], once, to the prover on this device
 //! (`prover-wasm`).
 
@@ -163,7 +163,9 @@ choice! {
         Home { pins: intent::Pins, lamports: json::Num, nonce: json::Num, me: Option<Hex<32>> },
         /// What an account of the ledger is under that this wallet's Ed25519 key signs for.
         SignerKey { me: Option<Hex<32>> },
-        /// What the wallet's account is under in a ledger whose proof checks the signatures: the root of its one-time keys.
+        /// What the wallet's account is under in the ledger of `vault`, whose proof checks the signatures: the root of its one-time keys.
+        OneTimeKeyIn { vault: Option<Hex<32>> },
+        /// That of a wallet of a seed, which is the same in every vault. The page as it is asks this.
         OneTimeKey,
         /// The address of the account that the wallet makes under `key`, one of the two above.
         AccountAt { key: Hex<32> },
@@ -193,6 +195,12 @@ choice! {
         Pieces { pieces: Vec<pieces::Seen> },
         /// How a credential stands in its issuer's list.
         Standing { credential: credentials::Credential, tree: credentials::Tree },
+        /// What a passkey of the site `rp` is asked with ([`open_prf`]). It takes no wallet.
+        PrfSalt { rp: String },
+        /// Where others find a wallet that a passkey opens.
+        Directory,
+        /// The note that an envelope says, if it was sealed to [`Call::Directory`].
+        Discover { envelope: json::Bytes },
         /// What the wallet's credentials are sealed under where they are stored. It is for the wallet's own store.
         StoreKey,
         /// The unspent notes of this wallet, and which of them `sets` take.
@@ -240,7 +248,8 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Claim { pins, claim, me } => out(claim.transaction(&pins, &asker(me)?, blob)?),
         Call::Home { pins, lamports, nonce, me } => out(node::home(&pins, &asker(me)?, lamports, nonce)?),
         Call::SignerKey { me } => out(Hex(intent::KeyDesc::Signer { key: Hex(asker(me)?) }.digest())),
-        Call::OneTimeKey => with_keys(|k| out(Hex(update::key(k.one_time())))),
+        Call::OneTimeKey => with_keys(|k| out(Hex(update::key(&*k.one_time(None)?)))),
+        Call::OneTimeKeyIn { vault } => with_keys(|k| out(Hex(update::key(&*k.one_time(vault.as_ref().map(|v| &v.0))?)))),
         Call::AccountAt { key } => out(Hex(engine::step::account_at(&engine::step::short(&key.0)))),
         Call::Holding { number, me } => out(Hex::<32>(engine::step::wide(&market::holding(&asker(me)?, number.0))[..32].try_into().expect("32 bytes"))),
         Call::HallKey { hall } => out(Hex::<32>(hall.key()?[..32].try_into().expect("32 bytes"))),
@@ -254,6 +263,9 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Letters { letters } => with_keys(|k| out(naming::open(k, &letters))),
         Call::Pieces { pieces } => with_keys(|k| out(pieces::held(k.notes(), &pieces))),
         Call::Standing { credential, tree } => out(credential.standing(&tree)?),
+        Call::PrfSalt { rp } => out(Hex(keys::prf_salt(&rp))),
+        Call::Directory => with_keys(|k| out(k.directory()?)),
+        Call::Discover { envelope } => with_keys(|k| out(k.discover(&envelope.0)?)),
         Call::StoreKey => with_keys(|k| out(Hex(*k.store_key()))),
         Call::Disclosable { of, pins, sets } => with_keys(|k| out(disclose::disclosable(&of, &pins, &sets, k.notes())?)),
         Call::DiscloseReview { request, pins } => with_keys(|k| out(request.review(&pins, k.notes())?)),
@@ -267,6 +279,15 @@ pub fn open(seed: &mut [u8; 32]) {
     let keys = Keys::new(seed);
     seed.zeroize();
     KEYS.with_borrow_mut(|k| *k = Some(keys));
+}
+
+/// Take what a passkey answered to [`Call::PrfSalt`] into memory, in place of a seed.
+pub fn open_prf(prf: &mut [u8; 32], credential: &[u8]) -> Result<(), String> {
+    let keys = Keys::derive_from_webauthn_prf(prf, credential);
+    prf.zeroize();
+    let keys = keys?;
+    KEYS.with_borrow_mut(|k| *k = Some(keys));
+    Ok(())
 }
 
 /// Wipe the keys.
@@ -312,6 +333,15 @@ mod exports {
     extern "C" fn ssq_open(p: *mut u8) {
         let mut b = take(p, 32);
         super::open((&mut *b).try_into().expect("32 bytes"));
+    }
+
+    /// Take the 32 bytes of a passkey at `p`, which are wiped, with the passkey's id after them. Whether it opened a wallet.
+    #[unsafe(no_mangle)]
+    extern "C" fn ssq_open_prf(p: *mut u8, n: usize) -> u32 {
+        let mut b = take(p, n);
+        let opened = b.split_first_chunk_mut::<32>().is_some_and(|(prf, id)| super::open_prf(prf, id).is_ok());
+        b.zeroize();
+        opened.into()
     }
 
     #[unsafe(no_mangle)]

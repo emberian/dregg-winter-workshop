@@ -88,7 +88,7 @@ impl Name {
     /// What it is proved from.
     pub fn job(&self, pins: &Pins, keys: &Keys, random: &[u8; 32]) -> Result<Job, String> {
         let (instance, me) = (pinned(pins.instance, "instance name")?.0, keys.account().public_key.0);
-        if self.account.0 != me && self.account.0 != step::account_at(&keys.one_time().vk()) {
+        if self.account.0 != me && self.account.0 != step::account_at(&keys.one_time(pins.vault.as_ref().map(|v| &v.0))?.vk()) {
             return Err("The account is not this wallet's. Nothing was signed.".into());
         }
         let parts: [&[u8]; 2] = [&instance, self.name.as_bytes()];

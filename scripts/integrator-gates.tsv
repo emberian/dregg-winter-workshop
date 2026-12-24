@@ -550,6 +550,7 @@ ssq-credential-wallet	path:dreggference/web/wallet-ext/prover-wasm	test:prover	-
 solana-markets	solana-squared-node	lib	-	markets:: front::tests	light	-	--nocapture
 solana-markets	panzk-zkvm	test:solana_squared_basket_market	-	a_step_ledger an_open_market	light	-	-
 solana-markets	panzk-unimodular-clearing	lib	-	account::	light	-	-
+passkey-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:passkey	-	-	light	-	-
 solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	an_order_of_the_hall limits_and_offers a_cleared_batch	light	-	-
 zerocheck-passes	dsig-slab	lib	-	word_ops::tests::rounds_made word_ops::tests::rows_made	light	-	-
 ssq-standing	solana-squared-node	test:samasika_consensus	-	standing::the_nodes_say	light	-	--nocapture

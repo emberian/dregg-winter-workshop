@@ -21,6 +21,8 @@ dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
 dsig-mldsa = { path = "../../../../dsig-v2/crates/dsig-mldsa" }
 dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
 dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
+# What a passkey's secret is made into.
+panzk-passkey = { path = "../../../../panzk/crates/panzk-passkey" }
 panzk-unimodular-clearing = { path = "../../../../panzk/crates/panzk-unimodular-clearing" }
 dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["alloc"] }
 qwen-verify = { package = "dreggference-qwen-verify", path = "../../../crates/dreggference-qwen-verify" }
