@@ -225,23 +225,12 @@ export function register(wallet: SolanaSquaredWallet): SolanaSquaredWallet {
   return wallet;
 }
 
-/** Those that one signature answers. */
-const LEGS = new Set(["leg", "handover", "gate", "guarded", "order", "quote", "basket", "gift", "escape", "release"]);
-/** What the wallet signs or proves, by the kind of request, for a page that works a ledger with it: the wallet's own answer, all of it. */
+/** What the wallet signs or proves for a page that works a ledger with it: the wallet's own answer, all of it, whatever the kind of request. The wallet reads what is asked and answers in a shape
+ *  that is that kind's alone, so nothing here knows of kinds. A Solana transaction says by itself not which cluster it is for. */
 export async function approved(wallet: SolanaSquaredWallet, request: Record<string, unknown>): Promise<Record<string, unknown>> {
   const account = wallet.accounts[0], f = wallet.features;
   if (!account) throw new Error("The wallet is locked.");
-  const [kind, body] = Object.entries(request)[0] as [string, never];
-  const naming = body as { name: string; account: string; replaces: string | null }, giving = body as { piece: SeenPiece; to: string; level: string };
-  const answer = kind === "shieldedSwap" ? await f[Shielded].swap({ account, ...body as object } as never)
-    : kind === "shieldedRenew" ? await f[Shielded].renew({ account, ...body as object } as never)
-    : kind === "shieldedExit" ? await f[Shielded].exit({ account, ...body as object, to: unhex((body as { to: string }).to) } as never)
-    : kind === "shieldedBasket" ? await f[Shielded].basket({ account, ...body as object } as never)
-    : kind === "update" ? await f[OneTime].sign({ account, update: body as Record<string, unknown> })
-    : kind === "name" ? { spend: await f[Naming].take({ account, name: naming.name, address: naming.account, ...(naming.replaces === null ? {} : { replaces: naming.replaces }) }) }
-    : kind === "piece" ? { spend: await f[Collecting].give({ account, piece: giving.piece, to: giving.to, level: Number(giving.level) }) }
-    : kind === "transaction" ? (await f["solana:signTransaction"].signTransaction({ account, transaction: unhex((body as { transaction: string }).transaction), chain: f[VerifyZodaLight].network()?.rpc.includes("devnet") ? "solana:devnet" : "solana:localnet" }))[0]
-    : LEGS.has(kind) ? (await f[SignPqLeg].signPqLeg({ account, request }))[0]
-    : await f[Acting].act({ account, request });
-  return encode(answer) as Record<string, unknown>;
+  const { transaction } = request as { transaction?: { transaction: string } };
+  return encode(transaction ? (await f["solana:signTransaction"].signTransaction({ account, transaction: unhex(transaction.transaction), chain: f[VerifyZodaLight].network()?.rpc.includes("devnet") ? "solana:devnet" : "solana:localnet" }))[0]
+    : await f[Acting].act({ account, request })) as Record<string, unknown>;
 }
