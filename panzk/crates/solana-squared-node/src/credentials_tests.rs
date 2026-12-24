@@ -14,3 +14,17 @@ fn an_admission_is_taken_out_of_a_body_and_nothing_else_is() {
         assert_eq!(split(b), (b.to_vec(), None));
     }
 }
+
+#[test]
+fn an_admission_goes_where_its_request_has_it() {
+    // A vote's is its own, and reaches the ledger with it.
+    let Ok(MempoolAction::Door { act: DoorAct::Vote { poll, choice, admission_hex } }) = vote(br#"{"poll":"1","choice":0,"admission":"abcd"}"#) else { panic!("a vote") };
+    assert_eq!((poll, choice, admission_hex.as_str()), (1, 0, "abcd"));
+    // A trade's comes beside fields that are read without it.
+    let renew = |b: &[u8]| {
+        assert_eq!(b, br#"{"spend":"77"}"#);
+        Ok(MempoolAction::ShieldedRenew { spend_wire_hex: "77".into(), kept: None, change: None, admission_hex: None })
+    };
+    let Ok(MempoolAction::ShieldedRenew { admission_hex, .. }) = admitted(br#"{"spend":"77","admission":"abcd"}"#, renew) else { panic!("a renewal") };
+    assert_eq!(admission_hex.as_deref(), Some("abcd"));
+}

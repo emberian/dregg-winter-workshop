@@ -350,7 +350,7 @@ impl Desk {
 }
 
 /// The body of an action without its `admission`, and that.
-pub(crate) fn split(body: &[u8]) -> (Vec<u8>, Option<String>) {
+fn split(body: &[u8]) -> (Vec<u8>, Option<String>) {
     const FIELD: &[u8] = b"\"admission\"";
     if body.windows(FIELD.len()).any(|w| w == FIELD)
         && let Ok(Value::Object(mut o)) = serde_json::from_slice::<Value>(body)
@@ -360,6 +360,16 @@ pub(crate) fn split(body: &[u8]) -> (Vec<u8>, Option<String>) {
         return (Value::Object(o).to_string().into_bytes(), Some(a.as_str().unwrap_or_default().into()));
     }
     (body.to_vec(), None)
+}
+
+/// The action that `read` makes of a request to spend a note, with the `admission` that is a field beside its others.
+pub(crate) fn admitted(body: &[u8], read: impl FnOnce(&[u8]) -> Result<MempoolAction, String>) -> Result<MempoolAction, String> {
+    let (plain, admission) = split(body);
+    let mut action = read(&plain)?;
+    if let Some(a) = admission {
+        with_admission(&mut action, a);
+    }
+    Ok(action)
 }
 
 /// Put the admission that came beside `a` into it. An action that no gate looks at drops it.

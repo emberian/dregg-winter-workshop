@@ -57,6 +57,7 @@ use crate::names_desk::{Desk, No, private};
 use crate::studio_desk::{Proofs, is_process};
 use crate::prove::{self, Asker, Lease, Outsiders};
 use crate::terms::KeyJob;
+use crate::credentials::admitted;
 use crate::wire::{DoorsQuery, MempoolAction, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
 use oblivious_naming::DirectoryRoot;
 
@@ -1021,14 +1022,10 @@ impl Server {
 
     /// An action for the sequencer, of a request that `read` understands.
     async fn act(&self, path: &str, body: Vec<u8>, read: impl FnOnce(&[u8]) -> Result<MempoolAction, String>) -> Reply {
-        let (plain, admission) = crate::credentials::split(&body);
-        let mut action = match read(&plain) {
+        let action = match read(&body) {
             Ok(a) => a,
             Err(e) => return refuse(StatusCode::BAD_REQUEST, &e),
         };
-        if let Some(a) = admission {
-            crate::credentials::with_admission(&mut action, a);
-        }
         if !self.gateway() {
             return self.asked(RpcRequest::SubmitAction { action }).await;
         }
@@ -1265,12 +1262,12 @@ impl Server {
                 Ok(of) => self.asked(RpcRequest::QuoteMarket { of }).await,
                 Err(e) => bad(e),
             },
-            "/market" => self.act(path, body, |b| parse(b).map(|act| MempoolAction::Market { act })).await,
+            "/market" => self.act(path, body, |b| admitted(b, |b| parse(b).map(|act| MempoolAction::Market { act }))).await,
             "/submit" | "/improve" => self.act(path, body, |b| parse(b)).await,
             "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
-            "/swap" => self.act(path, body, |b| parse(b).map(swap_action)).await,
-            "/exit" => self.act(path, body, |b| parse(b).map(exit_action)).await,
-            "/renew" => self.act(path, body, |b| parse(b).map(renew_action)).await,
+            "/swap" => self.act(path, body, |b| admitted(b, |b| parse(b).map(swap_action))).await,
+            "/exit" => self.act(path, body, |b| admitted(b, |b| parse(b).map(exit_action))).await,
+            "/renew" => self.act(path, body, |b| admitted(b, |b| parse(b).map(renew_action))).await,
             "/verifier/check" => match parse::<VerifierRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::JudgeVerifier { address_hex: r.address, verifier_hex: r.verifier, zolean_cert_hex: r.certificate, over: r.programs.map(|p| (p, r.same)) }).await,
                 Err(e) => bad(e),
