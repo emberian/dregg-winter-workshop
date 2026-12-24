@@ -249,7 +249,7 @@ th.n, td.n { text-align: right; padding-right: 16px; }
 .cleared summary { cursor: pointer; font-weight: 560; padding: 4px 0; }
 tr[data-here] td { font-weight: 600; }
 .orders td:first-child { min-width: 11em; }
-.top button { white-space: nowrap; }
+.top :is(button, .button) { white-space: nowrap; }
 /* More pages than fit beside the name have a row of their own. */
 @media (min-width: 761px) {
   .top.long { flex-wrap: wrap; padding-bottom: 0; } .top.long .brand { margin-right: auto; }
@@ -276,7 +276,7 @@ tr[data-here] td { font-weight: 600; }
   .plain-table, .plain-table :is(tbody, tr, td) { display: block; } .plain-table thead { display: none; } .plain-table td { padding: 8px 0 0; } .plain-table td + td { padding: 0 0 8px; border: 0; }
 }
 /* On a phone the button to the wallet has the place of the batch's number. That the network is gone is still said. */
-@media (max-width: 760px) { .top:has(> button) .where-now[data-link=up] { display: none; } .top { column-gap: 8px; } .top .which select { max-width: 122px; } }
+@media (max-width: 760px) { .top:has(> button, > .button) .where-now[data-link=up] { display: none; } .top { column-gap: 8px; } .top .which select { max-width: 122px; } }
 /* Six pages do not fit a phone: the row scrolls, and the page does not. */
 @media (max-width: 760px) { .top nav { max-width: 100%; overflow-x: auto; scrollbar-width: none; } .top nav a { flex: none; } }
 /* A table whose rows are read one by one on a phone: each has its cells below each other, with their column's name where it helps. */

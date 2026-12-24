@@ -8,6 +8,7 @@ import { type Chain, asked } from "../chain";
 import { about, ago, base58, decimal, plainly, said, short, sol, some, units } from "../format";
 import type { Session } from "../session";
 import { Code2D, Copy, CopyButton, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
+import { RecoveryCode, SignOut } from "./keys";
 import { Seen, askFor, linkTo } from "./links";
 import { People, To, Waits, Who, YourName, addressed } from "./names";
 import { Connected, DevnetFirst, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
@@ -44,7 +45,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
     <Waiting chain={chain} session={session} />
     <Activity chain={chain} session={session} />
     </div><div class="under">
-    <Show when={session.me() && !session.elsewhere()}><Settings session={session} /></Show>
+    <Show when={session.me() && !session.elsewhere()}><Settings chain={chain} session={session} /></Show>
     <p class="notice">This is a test network on Solana Devnet, and SOL here has no value. {chain.producers() ? `${chain.producers()!.list.length} producers with a stake on Solana make its batches.` : "One operator runs it."} <a href="#/about">How it works, and what you trust</a></p>
     </div></div>;
 }
@@ -248,21 +249,13 @@ function Activity(p: { chain: Chain; session: Session }) {
   </ul><Show when={list().length > 8 && !all()}><p class="fine"><button type="button" class="text" onClick={() => setAll(true)}>Show all {some(list().length, "entry", "entries")}</button></p></Show></Panel></Show>;
 }
 
-function Settings(p: { session: Session }) {
-  const { session } = p, [code, setCode] = createSignal<string>(), [leaving, setLeaving] = createSignal(false), [key] = createResource(() => session.me()?.address, () => session.accountKey().catch(() => undefined));
-  const show = doing(async () => { setCode(await session.backup()); }), leave = doing(async () => { await session.disconnect(); setCode(undefined); setLeaving(false); });
-  const unopened = () => session.view()?.links.filter(l => !l.taken) ?? [], empties = doing(async () => { for (const l of unopened()) await session.act(x => x.take(l.seed)); await leave.start(); });
+function Settings(p: { chain: Chain; session: Session }) {
+  const { session } = p, [key] = createResource(() => session.me()?.address, () => session.accountKey().catch(() => undefined));
   return <details class="settings"><summary>Wallet settings</summary>
     <Facts of={[["Account here", !key() ? "–" : session.addressReady().done ? <Copy text={base58(key()!)} what="your account's address" head={12} tail={8} /> : <NotYet session={session} />], ["Address on Devnet", <Copy text={session.me()!.address} what="this wallet's Devnet address" head={12} tail={8} />]]} />
     <Show when={!session.hasExtension()} fallback={<p class="fine">The keys and the recovery code are with the Solana² Cipherclerk extension.</p>}>
-      <h3>Recovery code</h3>
-      <Show when={code()} fallback={<><p class="fine">It opens this account in any browser. Without it, clearing this site's data loses the account, unless you opened it with a Solana wallet.</p><Go of={show} name="Show the recovery code" quiet /></>}>
-        {c => <><p class="code">{c()}</p><div class="actions"><CopyButton text={c()} name="Copy" /><button type="button" onClick={() => setCode(undefined)}>Hide</button></div><p class="fine">Whoever has it can spend from this account.</p></>}</Show>
+      <RecoveryCode session={session} />
     </Show>
-    <h3>Sign out</h3>
-    <Show when={leaving()} fallback={<button type="button" onClick={() => setLeaving(true)}>Sign out of this browser</button>}>
-      <p class="fine">This removes the keys and the activity list from this browser. You need the recovery code or your Solana wallet to come back.</p>
-      <Show when={unopened().length}><p class="fine">You have {some(unopened().length, "link", "links")} that nobody has opened, with {sol(unopened().reduce((n, l) => n + BigInt(l.lamports), 0n))}. Whoever has a link can still open it after you sign out. Only this browser can take the SOL back, so do that now if you want it in your account.</p></Show>
-      <div class="actions"><Show when={unopened().length}><Go of={empties} name="Take it back and sign out" busy="Taking it back…" /></Show><Go of={leave} name="Sign out" quiet={unopened().length > 0} /><button type="button" onClick={() => setLeaving(false)}>Stay</button></div></Show>
+    <SignOut chain={p.chain} session={session} />
   </details>;
 }

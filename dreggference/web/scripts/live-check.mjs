@@ -103,7 +103,7 @@ try {
     const u = { ...await user(who, context, () => async () => ""), asks: false };
     await u.go("", "Private balance");
     await u.press("Open wallet");
-    await u.page.getByRole("button", { name: /^Sign out/ }).waitFor();
+    await u.page.getByRole("link", { name: /^Your wallet/ }).waitFor();
     return u;
   }
   /** The extension, whose questions are windows. It is set up from its own page first. Chrome runs an extension without a window at the lowest
@@ -186,7 +186,7 @@ try {
 
   const [ana, ben] = await Promise.all([embedded("ana"), extended("ben")]);
   step("two users: one with the wallet in the page, one with the extension");
-  const me = await ana.page.getByRole("button", { name: /^Sign out/ }).getAttribute("title");
+  const me = await ana.page.getByRole("link", { name: /^Your wallet/ }).getAttribute("title");
   // --- Ana trades in private, sends out a note, brings SOL in, trades in the open, and takes it back ---
   async function works() {
     await receives(ana); await swaps(ana, "2", undefined, true);

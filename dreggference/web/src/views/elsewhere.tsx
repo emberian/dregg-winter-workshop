@@ -47,7 +47,7 @@ export function Playground(p: { chain: Chain; pages: readonly (readonly [page: s
   return <>
     <h1>{p.pages.length ? to()!.name : "You are on " + p.chain.network()?.name}</h1>
     <Show when={p.pages.length} fallback={<p class="lead">Its pages are in the menu.</p>}>
-      <p class="lead">{to()!.name} is a second network of this site, with the parts that {p.chain.network()?.name} does not run yet. Your account and balance do not go there with you: you open a new wallet and get test money.</p>
+      <p class="lead">{to()!.name} is a second network of this site, with the parts that {p.chain.network()?.name} does not run yet. Your wallet is the same there and your balance is not: you get test money to begin with.</p>
       <div class="columns"><For each={p.pages}>{([page, name, need]) => <Panel title={name}><p class="fine">{DOES[need]}</p><p><button type="button" onClick={() => p.chain.go(p.chain.other(need)!.url, "#/" + page)}>Open {name}</button></p></Panel>}</For></div>
       <p class="notice">Its Solana is a runtime of ours and not Devnet, its SOL and tokens are made up, and it begins anew when it restarts. Its batches settle by the signatures of a committee that one operator runs.<Show when={p.chain.runs().proved}> On {p.chain.network()?.name}, Solana checks a proof of each batch instead.</Show></p>
     </Show>

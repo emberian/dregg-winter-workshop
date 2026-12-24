@@ -15,6 +15,7 @@ import { Credentials } from "./views/credentials";
 import { Crossing } from "./views/crossing";
 import { Elsewhere, Playground } from "./views/elsewhere";
 import { Gate } from "./views/gate";
+import { Keys } from "./views/keys";
 import { Layers } from "./views/layers";
 import { Ledger } from "./views/ledger";
 import { Names } from "./views/names";
@@ -29,7 +30,7 @@ import { Wallet } from "./views/wallet";
 /** The text of the documentation is fetched by who reads it. */
 const Docs = lazy(() => import("./views/docs"));
 
-const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", playground: "Playground", gate: "Withdrawals that a model approves", optimize: "Contracts", credentials: "Credentials", node: "Node", take: "A payment for you", ask: "A request for SOL" };
+const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", playground: "Playground", gate: "Withdrawals that a model approves", optimize: "Contracts", credentials: "Credentials", node: "Node", keys: "Your wallet", take: "A payment for you", ask: "A request for SOL" };
 /** What a page needs its network to have. */
 const NEEDS: Partial<Record<string, keyof Runs>> = { cash: "notes", crossing: "notes", markets: "markets", agents: "agents", layers: "layers", optimize: "contracts", studio: "studio", names: "names" };
 /** The pages of a network, and one that leads to what another network of this site has beside them. The money comes first: in accounts under one-time keys, or in private notes. */
@@ -82,7 +83,7 @@ function App() {
         <For each={chain.networks()}>{n => <option value={n.url} selected={n.url === chain.url()}>{n.name}</option>}</For></select></label></Show>
       <a class="where-now" href="#/node" data-link={chain.link().is}>{chain.link().is === "connecting" ? "Connecting…" : chain.link().is === "down" ? "No connection" : <><Show when={chain.networks().length < 2}><span>{chain.network()?.name}</span></Show> <small>{light()}</small></>}</a>
       <Show when={chain.network()?.oneTime === false}><Show when={session.me()} fallback={<button type="button" class="primary" disabled={open.state().is === "busy"} onClick={() => void open.start()}>Open wallet</button>}>
-        {me => <button type="button" title={me().address} onClick={() => void session.disconnect()}>Sign out <span class="wide-only">{short(me().address, 4, 4)}</span></button>}</Show></Show>
+        {me => <a class="button" href="#/keys" title={me().address}>Your wallet <span class="wide-only">{short(me().address, 4, 4)}</span></a>}</Show></Show>
     </header>
     <main id="main" tabindex="-1">
       <Outcome of={open} />
@@ -97,6 +98,7 @@ function App() {
         <Match when={view() === "playground" && chain.networks().length}><Playground chain={chain} pages={beside(chain).map(v => [v, NAMES[v]!, NEEDS[v]!] as const)} /></Match>
         <Match when={chain.network() && lacks()}>{need => <Elsewhere chain={chain} name={NAMES[view()]!} need={need()} />}</Match>
         <Match when={!chain.state()}><Offline chain={chain} /></Match>
+        <Match when={view() === "keys"}><Keys chain={chain} session={session} /></Match>
         <Match when={view() === "take" && route().at}>{seed => <Take chain={chain} session={session} seed={seed()} />}</Match>
         <Match when={view() === "ask" && route().at}>{at => <Ask chain={chain} session={session} at={at()} />}</Match>
         <Match when={view() === "optimize"}><Optimize chain={chain} session={session} at={route().at} /></Match>

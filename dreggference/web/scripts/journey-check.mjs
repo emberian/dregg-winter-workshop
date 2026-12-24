@@ -162,7 +162,7 @@ async function withNothing() {
   await ben.page.getByText("Wallet settings").click(); await ben.press("Show the recovery code");
   const code = await ben.copied("Copy"), wrong = (code[0] === "0" ? "1" : "0") + code.slice(1);
   assert.match(code, /^([0-9a-f]{6}-){11}[0-9a-f]{6}$/);
-  await ben.press("Hide"); await ben.press("Sign out of this browser"); await ben.press("Sign out");
+  await ben.press("Hide"); await ben.press("Sign out of this browser"); await ben.page.getByLabel("I have saved the recovery code").check(); await ben.press("Sign out");
   await ben.press("I have a recovery code"); await ben.page.getByLabel("Recovery code").fill(wrong); await ben.press("Open it");
   await ben.page.getByText("The recovery code has a mistake in it.").waitFor();
   await ben.page.getByLabel("Recovery code").fill(code); await ben.press("Open it");

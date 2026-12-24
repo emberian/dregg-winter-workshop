@@ -15,7 +15,7 @@ import { fetched, inWorker } from "../wallet-ext/src/prover";
 import type { SolanaSquaredWallet } from "../wallet-ext/src/provider";
 import type { Network, SeenPiece } from "../wallet-ext/src/wallet";
 import { encode, hex, unhex } from "../wallet-ext/src/wire";
-import { type Chain, checker } from "./chain";
+import { type Chain, HOME, checker } from "./chain";
 import { plainly, said } from "./format";
 import { solanaWallets } from "./solana";
 import { bad, good } from "./ui";
@@ -25,8 +25,15 @@ import walletModule from "./wasm/wallet.wasm?url";
 /** Whether an account's address is given out only once Solana has settled a batch that has the account. Until then, SOL sent to the address is out of reach if the
  *  vault is frozen for good first (`docs/notes/solana-squared-closed-world.md`). `false` gives it out at once. */
 const ADDRESS_AFTER_SETTLEMENT = true;
-/** The vault for which a Solana wallet's signature made the keys in this browser. For another vault it makes other keys. */
+/** The node, and the vault behind it, for which a Solana wallet's signature made the key in this browser. For another vault there it makes another. */
 const SIGNED_FOR = "solana2/signed-for";
+function signedFor(): { at: string; vault: string } | undefined {
+  const s = localStorage.getItem(SIGNED_FOR);
+  if (s === null) return undefined;
+  return s.startsWith("{") ? JSON.parse(s) as { at: string; vault: string } : { at: HOME, vault: s };
+}
+
+const KEPT = "This browser has a wallet that did not open. Its key is still here: reload the page to try again. A recovery code opens another wallet in its place. What went wrong: ";
 
 export type Me = { address: string; publicKey: string };
 
@@ -141,18 +148,23 @@ export function createSession(chain: Chain) {
   /** On a visit: whoever has been here is let in without a question. */
   async function resume(): Promise<void> {
     // The Solana wallet signs again for a new network. Going on with the old keys would open an account here that it finds in no other browser.
-    const made = localStorage.getItem(SIGNED_FOR);
-    if (made !== null && made !== chain.network()?.vault) { setOpening(false); return; }
-    try { if (!me()) await connect(true); } catch (e) { setTrouble(said(e)); } finally { setOpening(false); }
+    // On another network of this site the same key is good as it is.
+    const made = signedFor();
+    if (made && made.at === chain.url() && made.vault !== chain.network()?.vault) { setOpening(false); return; }
+    try { if (!me()) await connect(true); } catch (e) { setTrouble(await keeper?.exists().catch(() => true) ? KEPT + said(e) : said(e)); } finally { setOpening(false); }
   }
   /** Open a wallet in this page: a new one, that of a recovery code, or the one that goes with the connected Solana wallet. */
   async function start(from: "new" | "solana" | { code: string }): Promise<void> {
     installed();
     if (!keeper) { if (!await connect()) throw new Error("The wallet gave no account."); return; }
+    // A key that is here is never replaced by a new one: whatever kept it from opening, it may hold something, and is tried again.
+    if (typeof from === "string" && await keeper.exists() && (from === "new" || trouble())) {
+      try { if (await connect()) return; } catch (e) { throw new Error(KEPT + said(e)); }
+    }
     if (from === "solana") await keeper.keep(await solana.seed(chain.network()!.vault));
-    else if (from === "new") { if (!await keeper.exists() || trouble()) await keeper.keep(); }
+    else if (from === "new") await keeper.keep();
     else await keeper.restore(from.code);
-    if (from === "solana") localStorage.setItem(SIGNED_FOR, chain.network()!.vault); else localStorage.removeItem(SIGNED_FOR);
+    if (from === "solana") localStorage.setItem(SIGNED_FOR, JSON.stringify({ at: chain.url(), vault: chain.network()!.vault })); else localStorage.removeItem(SIGNED_FOR);
     await connect();
   }
 
@@ -281,12 +293,14 @@ export function createSession(chain: Chain) {
     addressReady: (): { done: boolean; seconds: number } => !ADDRESS_AFTER_SETTLEMENT ? { done: true, seconds: 0 } : since() === undefined ? { done: false, seconds: 0 } : chain.settles(since()!),
     /** The address of the wallet's account here, in hex. */
     accountKey: () => mine().here(), dealsAt: () => mine().dealsAt(),
+    /** Whether a Solana wallet makes this browser's key again. */
+    ofSolana: () => { me(); return signedFor() !== undefined; },
     /** Whether the wallet is the extension, which has a window of its own. */
     hasExtension: () => extension() !== undefined && !keeper,
     holds,
     backup: () => { if (!keeper) throw new Error("The extension keeps the recovery code."); return keeper.backup(); },
     async show() { setShowing(true); try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); await refresh(); } catch (e) { setShowing(false); throw e; } },
-    async disconnect() { if (keeper) await keeper.remove(); else await wallet?.features["standard:disconnect"].disconnect(); left(); },
+    async disconnect() { if (keeper) { await keeper.remove(); localStorage.removeItem(SIGNED_FOR); } else await wallet?.features["standard:disconnect"].disconnect(); left(); },
     /** An address for one payment to this wallet. */
     address: () => { mine(); return wallet!.features["solanasquared:receive"].address(crypto.getRandomValues(new BigUint64Array(1))[0]!).then(a => hex(a.address)); },
   };

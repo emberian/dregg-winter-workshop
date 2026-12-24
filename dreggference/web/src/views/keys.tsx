@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The wallet that is in this browser, whatever network the page reads: its address, its recovery code, and how to leave without losing what it holds.
+// One key opens the wallet on every network of this site, so nothing takes it out of the browser but the panel below.
+import { Show, createResource, createSignal } from "solid-js";
+import type { Chain } from "../chain";
+import { sol, some } from "../format";
+import type { Session } from "../session";
+import { Copy, CopyButton, Facts, Go, Panel, doing } from "../ui";
+
+/** The names of the networks on which this wallet's key is good. */
+const Networks = (p: { chain: Chain }) => <>{p.chain.networks().length > 1 ? p.chain.networks().map(n => n.name).join(" and ") : p.chain.network()?.name}</>;
+
+export function RecoveryCode(p: { session: Session }) {
+  const [code, setCode] = createSignal<string>(), show = doing(async () => { setCode(await p.session.backup()); });
+  return <><h3>Recovery code</h3>
+    <Show when={code()} fallback={<><p class="fine">It opens this wallet in any browser. Without it, clearing this site's data loses the wallet, unless you opened it with a Solana wallet.</p><Go of={show} name="Show the recovery code" quiet /></>}>
+      {c => <><p class="code">{c()}</p><div class="actions"><CopyButton text={c()} name="Copy" /><button type="button" onClick={() => setCode(undefined)}>Hide</button></div><p class="fine">Whoever has it can spend what this wallet holds.</p></>}</Show></>;
+}
+
+/** Take the key out of this browser. Unless a Solana wallet makes it again, its code is shown first, and whoever leaves says that they have it. */
+export function SignOut(p: { chain: Chain; session: Session }) {
+  const { chain, session } = p, [leaving, setLeaving] = createSignal(false), [saved, setSaved] = createSignal(false);
+  const needs = () => leaving() && !session.hasExtension() && !session.ofSolana();
+  const [code] = createResource(needs, () => session.backup());
+  const leave = doing(async () => { await session.disconnect(); setLeaving(false); setSaved(false); });
+  const unopened = () => session.view()?.links.filter(l => !l.taken) ?? [], empties = doing(async () => { for (const l of unopened()) await session.act(x => x.take(l.seed)); await leave.start(); });
+  const may = () => !needs() || (saved() && code.state === "ready");
+  return <><h3>Sign out</h3>
+    <Show when={leaving()} fallback={<button type="button" onClick={() => setLeaving(true)}>Sign out of this browser</button>}>
+      <Show when={!session.hasExtension()} fallback={<p class="fine">This site forgets the extension's account until you connect it again. The keys stay in the extension.</p>}>
+        <p class="fine">This removes the wallet's key and its activity list from this browser, for <Networks chain={chain} />.</p>
+        <Show when={needs()} fallback={<p class="fine">Continue with the same Solana wallet to come back.</p>}>
+          <p class="fine">The recovery code is the only way back. Without it, everything this wallet holds is lost.</p>
+          <Show when={code.state === "ready" && code()} fallback={<p class="outcome" data-is={code.error ? "failed" : "busy"} role="status">{code.error ? "The code cannot be read, so this page does not sign you out." : "Reading the code…"}</p>}>
+            {c => <><p class="code">{c()}</p><div class="actions"><CopyButton text={c()} name="Copy the code" /></div></>}</Show>
+          <p><label class="check"><input type="checkbox" checked={saved()} onChange={e => setSaved(e.currentTarget.checked)} /> I have saved the recovery code</label></p></Show></Show>
+      <Show when={unopened().length}><p class="fine">You have {some(unopened().length, "link", "links")} that nobody has opened, with {sol(unopened().reduce((n, l) => n + BigInt(l.lamports), 0n))}. Whoever has a link can still open it after you sign out. Only this browser can take the SOL back, so do that now if you want it in your account.</p></Show>
+      <div class="actions"><Show when={unopened().length}><Go of={empties} name="Take it back and sign out" busy="Taking it back…" disabled={!may()} /></Show><Go of={leave} name="Sign out" quiet={unopened().length > 0} disabled={!may()} /><button type="button" onClick={() => { setLeaving(false); setSaved(false); }}>Stay</button></div></Show></>;
+}
+
+/** The page of the wallet, where the money has pages of its own. */
+export function Keys(p: { chain: Chain; session: Session }) {
+  const { chain, session } = p;
+  return <div class="narrow">
+    <h1>Your wallet</h1>
+    <Show when={session.me()} fallback={<p class="lead">{session.opening() ? "Reading your wallet…" : "No wallet is open in this browser."}</p>}>{me => <>
+      <p class="lead">One wallet, good on <Networks chain={chain} />. What it holds on each stays there.</p>
+      <Panel title="Keys"><Facts of={[["Address on Solana", <Copy text={me().address} what="this wallet's Solana address" head={12} tail={8} />]]} />
+        <Show when={!session.hasExtension()} fallback={<p class="fine">The keys and the recovery code are with the Solana² Cipherclerk extension.</p>}><RecoveryCode session={session} /></Show>
+        <SignOut chain={chain} session={session} /></Panel></>}</Show>
+  </div>;
+}
