@@ -61,12 +61,12 @@ SBF = ROOT / "sbf"
 HEAVY_BINS = ROOT / "heavy-bins"
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 BUILD_FLOOR_GB = 10 if FORGE else 40                 # nor a build of tests: hbox's last gigabytes are for the emission and other lanes
-LIGHT_JOBS, LIGHT_S, MERGED_S = 8 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
+LIGHT_JOBS, LIGHT_S, MERGED_S = 5 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
 MEM_SUM = 10 if FORGE else 48                        # GB: the most one light run may have; forge has other tenants
 PART = 20                                            # gates of one executable in one run
 MEM_CHARGE = 10 if FORGE else 48                     # GB: what the light runs beside each other needed last time, together
 SLICE = "dwwinteg.slice"
-FORGE_LEAVE_GB = 6
+FORGE_LEAVE_GB = 8                                   # what stays free on forge, a shared machine with public services, whatever runs here
 BATCH_S = 480                                        # a batch that has tested for so long gives way to the newest commit
 BUILD_MEM, BUILD_JOBS = ("11G", 9) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
@@ -258,9 +258,9 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
     if not FORGE and name == "build":
         BUSY.add("the build")
     # forge has 30 GB, of which a RAM disk and three build slots of other lanes may take all: on 2026-12-24 at 00:10 it stood still, and the
-    # public demo on it, with this loop's 20. Nothing starts there with less than FORGE_LEAVE_GB available.
-    while FORGE and available_gb() < FORGE_LEAVE_GB:
-        doing(who, f"waiting: {available_gb()} GB of memory available on the machine, {FORGE_LEAVE_GB} wanted")
+    # services on it, with this loop's 20. Nothing starts there without FORGE_LEAVE_GB beside what it may take itself (at most 5 are asked for).
+    while FORGE and available_gb() < FORGE_LEAVE_GB + min(5, int(mem.rstrip("G"))):
+        doing(who, f"waiting: {available_gb()} GB of memory available on the machine, {FORGE_LEAVE_GB + min(5, int(mem.rstrip('G')))} wanted")
         time.sleep(10)
     logf.parent.mkdir(parents=True, exist_ok=True)
     inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
@@ -1788,7 +1788,7 @@ def run():
         (ROOT / "tmp").mkdir()
         os.environ["TMPDIR"] = str(ROOT / "tmp")           # its /tmp is memory
         subprocess.run(["systemctl", "stop", SLICE], check=True)      # what the last loop left in it; this process is not in it
-        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, "MemoryMax=14G", "MemorySwapMax=0"], check=True)
+        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, "MemoryMax=14G", "MemoryHigh=12G", "MemorySwapMax=0"], check=True)
     os.environ["PATH"] = ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
 
