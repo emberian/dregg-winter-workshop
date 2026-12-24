@@ -276,6 +276,7 @@ evmlift-tmpl	dreggference-sdk	test:evm_plain_tmpl	-	plain_transfers_one_template
 evmlift-nodes2	dreggference-sdk	test:evm_block_state	-	block_state_proves_and_verifies	heavy	-	--nocapture
 evmlift-measure	dreggference-sdk	test:evm_tx_batch	-	tx15_frames_prove_as_one_batch	light	-	--nocapture
 evmlift-frames	dreggference-sdk	test:evm_block_members	-	block_instances_prove_as_template_members	heavy	-	--nocapture
+evmlift	dreggference-sdk	test:evm_block_replay	-	recorded_blocks_run_as_they_ran	light	EVM_BLOCK_REPLAY=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-block-replay	--ignored --nocapture
 costmodel	dsig-binfield	test:opening_timing	-	-	heavy	DSIG_THREADS=1 RAYON_NUM_THREADS=1 CALIB_REPS=3	--ignored --nocapture
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_updates_verify_with_their_aggregates_proved	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_aggregates_verify_natively_with_blst	light	-	--nocapture
