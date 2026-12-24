@@ -66,7 +66,7 @@ MEM_SUM = 13 if FORGE else 48                        # GB: the most one light ru
 PART = 20                                            # gates of one executable in one run
 MEM_CHARGE = 15 if FORGE else 48                     # GB: what the light runs beside each other needed last time, together
 SLICE = "dwwinteg.slice"
-BATCH_S = 480                                        # a batch older than this gives way to the newest commit
+BATCH_S = 480                                        # a batch that has tested for so long gives way to the newest commit
 BUILD_MEM, BUILD_JOBS = ("19G", 13) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that has not run
@@ -1396,7 +1396,8 @@ def batch(c, wide=None, asked=False, alone=False):
                 shas[x] = file_sha(x)
         g["sha"] = sha("".join(shas[x] for x in used))
         old = S["gates"].get(g["id"])
-        stale = not old or old.get("exe") != g["sha"] or g.get("request")
+        # One that is not green runs again whatever changed: what was wrong may have been this loop or the machine.
+        stale = not old or old.get("exe") != g["sha"] or g.get("request") or old["status"] != "green" and not old.get("queued")
         if not stale:
             diff = changed(old["commit"], c)
             stale = diff is None or any(under(p, g["closure"]) and not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p) for p in diff)
@@ -1447,12 +1448,12 @@ def batch(c, wide=None, asked=False, alone=False):
     # One executable's gates in parts of PART beside each other: the largest has some four hundred tests, and a run does four at once.
     parts = [gs[n::-(-len(gs) // PART)] for gs in together.values() for n in range(-(-len(gs) // PART))]
     work = sorted(parts + alone, key=turn)
-    left, dropped, view = [len(light)], [0], View(bid) if light else None
+    left, dropped, view, begun = [len(light)], [0], View(bid) if light else None, [time.time()]
 
     def one(i_gs):
         i, gs = i_gs
         got = {}
-        if FORGE and not asked and time.time() - t0 > BATCH_S and fetch() != c:
+        if FORGE and not asked and time.time() - begun[0] > BATCH_S and fetch() != c:
             with LOCK:                       # the newest commit is waiting; these lead its batch
                 left[0] -= len(gs)
                 dropped[0] += len(gs)
@@ -1460,7 +1461,7 @@ def batch(c, wide=None, asked=False, alone=False):
         if len(gs) > 1:
             got = run_shared(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "tests", view)
         for n, g in enumerate(gs):
-            if FORGE and not asked and g["id"] not in got and time.time() - t0 > BATCH_S and fetch() != c:
+            if FORGE and not asked and g["id"] not in got and time.time() - begun[0] > BATCH_S and fetch() != c:
                 with LOCK:                   # one by one takes minutes; the newest commit's batch goes first
                     left[0] -= 1
                     dropped[0] += 1
