@@ -10532,7 +10532,7 @@ mod tests {
     #[test]
     fn layer_row_budget_gates_encryption_and_verification_before_secret_reads() {
         let mut rng = SplitMix64::new(0xB0D6_E7);
-        let s = setup(16, 8, 5, 2, 1, &mut rng);
+        let s = setup(16, 8, 5, 1, 2, &mut rng);
         let lp = s.server.public;
         assert_eq!(lp.max_rows, 1);
         let x = activations(&lp, 2, &mut rng);
@@ -11173,8 +11173,6 @@ mod tests {
         let w = small_weight(k, n_cols, 5, &mut rng);
         let (server, mask) = StreamServerLayer::setup(&p, &CRS, 29, &w, rows).unwrap();
         let entropy = SeedSource::FixedForBenchmark(b"engine-pin");
-        let sess = StreamSession::new(&p, &CRS, rows, &entropy).unwrap();
-        let pre = server.prestage_mask(&w, sess.upload()).unwrap();
         let sketch = DirectStreamSketch::build(&server.public, &w, &entropy).unwrap();
         let blk = extract_h_prime_block_ntt(&p, &CRS, 29, &w, p.blocks(n_cols) - 1).unwrap();
         let row = extract_h_prime_row_ntt(&p, &CRS, 29, &w, n_cols - 1).unwrap();
@@ -11184,7 +11182,6 @@ mod tests {
         let g_sk = sketch.probes_inner.read().unwrap();
         vec![
             ("mask", pin_digest(&[flat(&mask.a1), flat(&mask.a2)].concat())),
-            ("prestage", pin_digest(&pre.m)),
             ("sketch_u", pin_digest(&flat(&g_sk.u))),
             ("sketch_c", pin_digest(&g_sk.c.iter().map(|c| flat(c)).collect::<Vec<_>>().concat())),
             ("h_block", pin_digest(&flat(&blk))),
@@ -11250,15 +11247,15 @@ mod tests {
         assert_eq!(StreamServerLayer::prestage_masks(&[items[0], (&other, &ws[1])], sess.upload()).err(), Some(StreamError::Shape));
     }
 
-    /// The NTT-domain engine reproduces, bit for bit, every output of the aux-limb block engine it replaced
-    /// (digests recorded from that engine): ragged, multi-block, multi-row and the production `n = 2048` ring.
+    /// The NTT-domain engine reproduces, bit for bit, the outputs of the aux-limb block engine it replaced that do not
+    /// depend on a client's key (digests recorded from that engine; a key's secret has another distribution since): ragged, multi-block, multi-row and the production `n = 2048` ring.
     #[test]
     fn engine_outputs_match_recorded_aux_engine() {
-        let cases: [((usize, usize, usize, usize, u64), [(&str, &str); 7]); 4] = [
-            ((16, 40, 37, 2, 1), [("mask", "f8e6915586d866ad85676b47"), ("prestage", "e47ab5e07312bc4c48538931"), ("sketch_u", "b5df5b45be23109d4e4101e4"), ("sketch_c", "f31fed818c176a5fd885dd64"), ("h_block", "7065a049c9497abd9ffb4f0b"), ("h_row", "19736b89185274d73949f3a7"), ("adjoint", "c3239382917199bca2c7c4b5")]),
-            ((32, 70, 90, 3, 2), [("mask", "8723077475eb8eb35ebc9663"), ("prestage", "561e3b482962d6c8cbc7195d"), ("sketch_u", "ad4e3360cf45f11dd3193202"), ("sketch_c", "5b295e0e30816cfdd97f55cf"), ("h_block", "806793c96fce357b26af201b"), ("h_row", "4480c6b23fc49d7739d4caee"), ("adjoint", "8335bdc9be1c6a7126d9a158")]),
-            ((256, 300, 270, 2, 3), [("mask", "6c123e54ecb5606f8836eae9"), ("prestage", "49cbb2472e3e79903e2e2962"), ("sketch_u", "01937a953ba6ce065a967989"), ("sketch_c", "e205dd0c00b909a4a5309211"), ("h_block", "f99b1a06193d7f5189d90986"), ("h_row", "cf07ca59ef38b1e800b926ea"), ("adjoint", "e50efff9f3076c8f7aa24945")]),
-            ((2048, 2048, 2048, 1, 4), [("mask", "bcd9b01dae65ee0e79290a9a"), ("prestage", "d790020dd19ddf90ed2cb38f"), ("sketch_u", "363e30652e01273d7eee8876"), ("sketch_c", "193680e3ac6056982bafcab1"), ("h_block", "59117cf33b235609099c5522"), ("h_row", "1c27cc705756cc37f9c3c076"), ("adjoint", "f16b44fe0a4d0a161a38f46f")]),
+        let cases: [((usize, usize, usize, usize, u64), [(&str, &str); 6]); 4] = [
+            ((16, 40, 37, 2, 1), [("mask", "f8e6915586d866ad85676b47"), ("sketch_u", "b5df5b45be23109d4e4101e4"), ("sketch_c", "f31fed818c176a5fd885dd64"), ("h_block", "7065a049c9497abd9ffb4f0b"), ("h_row", "19736b89185274d73949f3a7"), ("adjoint", "c3239382917199bca2c7c4b5")]),
+            ((32, 70, 90, 3, 2), [("mask", "8723077475eb8eb35ebc9663"), ("sketch_u", "ad4e3360cf45f11dd3193202"), ("sketch_c", "5b295e0e30816cfdd97f55cf"), ("h_block", "806793c96fce357b26af201b"), ("h_row", "4480c6b23fc49d7739d4caee"), ("adjoint", "8335bdc9be1c6a7126d9a158")]),
+            ((256, 300, 270, 2, 3), [("mask", "6c123e54ecb5606f8836eae9"), ("sketch_u", "01937a953ba6ce065a967989"), ("sketch_c", "e205dd0c00b909a4a5309211"), ("h_block", "f99b1a06193d7f5189d90986"), ("h_row", "cf07ca59ef38b1e800b926ea"), ("adjoint", "e50efff9f3076c8f7aa24945")]),
+            ((2048, 2048, 2048, 1, 4), [("mask", "bcd9b01dae65ee0e79290a9a"), ("sketch_u", "363e30652e01273d7eee8876"), ("sketch_c", "193680e3ac6056982bafcab1"), ("h_block", "59117cf33b235609099c5522"), ("h_row", "1c27cc705756cc37f9c3c076"), ("adjoint", "f16b44fe0a4d0a161a38f46f")]),
         ];
         for ((n, k, cols, rows, seed), want) in cases {
             let got = engine_pins(n, k, cols, rows, seed);
