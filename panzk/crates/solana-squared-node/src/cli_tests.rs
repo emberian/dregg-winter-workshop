@@ -270,11 +270,17 @@ fn guide_commands() -> Vec<(String, Vec<String>)> {
     let mut found = vec![];
     for page in std::fs::read_dir(&guide).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "md")) {
         let text = std::fs::read_to_string(&page).unwrap().replace("\\\n", " ");
-        let mut fenced = false;
+        let (mut fenced, mut said) = (false, vec![]);
         for line in text.lines() {
             if line.trim_start().starts_with("```") {
                 fenced = !fenced;
             } else if fenced {
+                // `N="--network net/network.toml"`, and `$N` further down.
+                if let Some((name, value)) = line.trim().split_once('=').filter(|(n, _)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_uppercase())) {
+                    said.push((format!("${name}"), value.split('#').next().unwrap().trim().trim_matches('"').to_owned()));
+                    continue;
+                }
+                let line = line.split_whitespace().map(|w| said.iter().rev().find(|(n, _)| n == w).map_or(w, |(_, v)| v.as_str())).collect::<Vec<_>>().join(" ");
                 let words = line.split('#').next().unwrap().split_whitespace().map(|w| w.trim_matches(|c| "()\"".contains(c)).to_owned());
                 let ours = words.skip_while(|w| w != "$S" && w != "solana-squared" && !w.ends_with("/solana-squared")).skip(1).take_while(|w| !["&&", "|", ";", "&"].contains(&w.as_str())).collect::<Vec<_>>();
                 if !ours.is_empty() {
