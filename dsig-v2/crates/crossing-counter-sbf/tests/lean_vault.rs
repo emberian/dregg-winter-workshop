@@ -137,8 +137,8 @@ impl Both {
             }
             Err(e) => {
                 let log = e.meta.logs.join("\n");
-                // The check's number and one is the program's error; an error of a program that it called is that one's.
-                let ours = format!("Program {program} failed: custom program error: 0x");
+                // The check's number and one is the program's error; an error of a program that it called is that one's, and it may itself be called.
+                let ours = format!("Program {PROGRAM} failed: custom program error: 0x");
                 let check = log.lines().find(|l| l.contains(" failed: ")).and_then(|l| u64::from_str_radix(l.strip_prefix(&ours)?, 16).ok()?.checked_sub(1));
                 assert!(self.quiet || check.is_some() || !log.contains("ccess violation"), "a fault that is no check's: {log}");
                 Err(check)
