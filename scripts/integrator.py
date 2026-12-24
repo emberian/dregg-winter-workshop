@@ -27,6 +27,8 @@ Two machines, one script:
 * hbox, thread batch: the same for the gates of class heavy, those that need the GPU or data of hbox's
   /tank (a program of the loop's Lean tree goes to forge with the artifacts) and those that need more memory
   than forge has. Either machine builds one of its feature sets after a batch.
+* hbox, threads away: heavy proofs of panzk-zkvm and the dsig crates on a third machine (AWAY), which builds nothing: it gets the executables
+  and the batch's tree, and a mount shows them there at the paths they were compiled with.
 * both, slow workers: gates of over 90 seconds and the heavy ones, as memory allows, from hard links to their
   executables and Solana programs, beside the batches.
 * the Mac: carries requests from the bus (`test <crate> [target] <filters...>`, one run in the next batch)
@@ -116,7 +118,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "unbuilt": [], "large": {}}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "unbuilt": [], "large": {}, "home": [], "sent": None}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -1404,7 +1406,47 @@ def unmet(filters, args, ran):
     return f"no test ran for: {' '.join(miss)}" if miss else "" if ran else "no test ran"
 
 
-def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None, at_once=None):
+AWAY, AWAY_AT = "persvati", "/home/ember/mdpool/dww-heavy"      # its login, and the directory there that is this loop's
+AWAY_GB = 36                 # GB of all runs there together; its slice for all lanes has 41
+AWAY_OWN = {}                # what runs there: directory of HEAVY_BINS -> GB
+AWAY_TREE = threading.Lock()   # held while a batch changes the tree, and while it is sent
+# A run there takes one of the machine's build slots, in turn with the lanes, and ends when this loop's connection does: its input is held open.
+# Its last line says how it ended, what memory it took, and whether it was stopped for that.
+AWAY_SH = r"""#!/bin/bash
+exec 3<&0
+SWARM_MEM_MAX=$2G ~/.local/bin/swarm-slot --lane integrator --limit $(($3 + 5)) bash -c '
+timeout --foreground "$2m" bash "$1"; rc=$?; cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+printf "\n@@ %s %s %s\n" $rc "$(cat $cg/memory.peak)" "$(grep "^oom_kill " $cg/memory.events | cut -d" " -f2)"' _ "$1" "$3" 3<&- < /dev/null &
+p=$!
+( cat <&3 > /dev/null; kill -TERM $p ) 2> /dev/null &
+w=$!
+wait $p
+kill $w 2> /dev/null
+"""
+
+
+class Lost(Exception):
+    """A run on AWAY that came to no end of its own: no connection, no slot, no room."""
+
+
+def away(cmd, inp=None, timeout=60):
+    try:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", AWAY, cmd],
+                           input=inp or "", capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Lost(f"{cmd[:80]}: no answer in {timeout} s")
+    if r.returncode:
+        raise Lost(f"{cmd[:80]}: {r.stderr.strip()[-200:]}")
+    return r.stdout
+
+
+def to_away(*a):
+    r = subprocess.run(["rsync", "-az", "--timeout=300", *map(str, a)], capture_output=True, text=True)
+    if r.returncode not in (0, 24):                  # 24: a file went away while it was sent
+        raise Lost(f"rsync {a[-1]}: {r.stderr.strip()[-200:]}")
+
+
+def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None, at_once=None, on=None):
     env = {"RUST_TEST_THREADS": str(at_once or threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
            "CARGO_TARGET_DIR": str(GATE / "target")} | sbf_env(sbf)
@@ -1417,7 +1459,20 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
         cmd = f"cd {shlex.quote(str(src / g['dir']))} && {g['cmd']}"
     if view:
         cmd = view.inside(cmd, src / g["dir"])
-    rc, s, pk, oom = step(who, "gate", cmd, lg, mem, limit, src / g["dir"], env, takes=takes)
+    if on:                                           # a directory of AWAY_AT/run with the executables and Solana programs. A mount shows all at the paths of this machine
+        go = (f"exec bwrap --unshare-pid --dev-bind / / --proc /proc --tmpfs /home --bind /home/ember /home/ember --dir {GATE} --bind {AWAY_AT}/src {GATE}/src --bind {AWAY_AT}/run {HEAVY_BINS} "
+              f"--bind {AWAY_AT}/admissions {ROOT}/admissions --die-with-parent --chdir {shlex.quote(str(src / g['dir']))} env TMPDIR={AWAY_AT}/tmp "
+              + " ".join(shlex.quote(f"{k}={v}") for k, v in env.items()) + f" bash -c {shlex.quote(cmd)}\n")
+        away(f"cat > {AWAY_AT}/run/{on}/go.sh", go)
+        cmd = (f"ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=8 {AWAY} bash {AWAY_AT}/away.sh {AWAY_AT}/run/{on}/go.sh {mem.rstrip('G')} {limit // 60} "
+               "< <(sleep infinity)")
+        _, s, _, _ = step(who, "gate", cmd, lg, "1G", limit + 3600, LOOP, {})
+        end = re.findall(r"^@@ (\d+) (\d*) (\d*)$", lg.read_text(errors="replace"), re.M)
+        if not end:
+            raise Lost(f"no end of the run in {lg}")
+        rc, pk, oom = int(end[-1][0]), int(end[-1][1] or 0) >> 20, end[-1][2] not in ("", "0") or end[-1][0] == "137"
+    else:
+        rc, s, pk, oom = step(who, "gate", cmd, lg, mem, limit, src / g["dir"], env, takes=takes)
     text = lg.read_text(errors="replace")
     st = "oom" if oom else "timeout" if rc == 124 else "red" if rc else "green"
     ran = ran_of(text)
@@ -1783,13 +1838,15 @@ def batch(c, wide=None, asked=False, alone=False):
     d.mkdir(parents=True, exist_ok=True)
     t = {}
     doing("batch", f"checking out {c[:9]}")
-    checkout(src, c)
+    with AWAY_TREE:
+        checkout(src, c)
     arts = S["emitted"]["commit"] if S["emitted"] else None
     new = []
     if S["copied"] != rev():
         with stored(read=True):
             now = rev()
-            new = copy_new(LOOP / "outputs", ARTS, src, S["copied"])
+            with AWAY_TREE:
+                new = copy_new(LOOP / "outputs", ARTS, src, S["copied"])
         S["copied"] = now
     for f in (ROOT / "first-copies").rglob("*") if (ROOT / "first-copies").is_dir() else []:
         to = f.relative_to(ROOT / "first-copies")
@@ -2179,6 +2236,117 @@ def claim(gid, gb):
     log(f"claims {gb} GB for {S['gates'][gid]['line'].replace(chr(9), ' ')[:110]}")
 
 
+def settled(gid, j, res):
+    """A slow gate has come to its end: its result, and what a newer build has queued of it meanwhile."""
+    shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
+    with LOCK:
+        RUNNING.discard(j["own"])
+        now = S["gates"].get(gid)
+        if now is not None:
+            newer = now.get("queued") if now.get("queued") and now["queued"]["sha"] != j["sha"] else False
+            if j.get("behind") and res["status"] != "green":
+                res["behind"] = j["behind"]
+                lagging(j, res, j["behind"])
+            record(j, res, j["commit"], j["batch"], j["sha"], j["seq"])
+            S["gates"][gid].update(queued=newer, ranat=time.time())
+    save()
+
+
+def for_away(gid):
+    """A heavy gate that another machine can run: a proof in one process, without the GPU, without data of hbox's /tank, and without a
+    program that its test starts, which is only in the target here."""
+    f = S["gates"][gid]["line"].split("\t")
+    return (f[1] == "panzk-zkvm" or f[1].startswith("dsig-")) and f[5] == "heavy" and "vulkan" not in f[3] and not on_gpu(S["gates"][gid]["line"]) \
+        and "/tank/" not in f[6] and gid not in S["home"]
+
+
+def away_loop(who):
+    """Heavy gates on AWAY, those first that want most memory, for which hbox finds room last. A red there that may be the machine's is no
+    verdict: the gate runs here."""
+    while True:
+        gid = j = None
+        try:
+            if NEXT.exists():
+                doing(who, "begins nothing: a new version of this loop takes over when the gates that run have ended")
+                time.sleep(20)
+                continue
+            first = [x for x in (LOOP / "first").read_text().splitlines() if x.strip()] if (LOOP / "first").exists() else []
+
+            def own(k):
+                """GB it may have: a third more than it needed, or where that is not known 18."""
+                need = max(S["gates"][k].get("peak") or 0, S["need"].get(k, 0))
+                return min(AWAY_GB, need * 4 // 3072 + 1 if need else AWAY_GB // 2)
+            with LOCK:
+                q = sorted((not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") != "never-run", -own(k), k) for k in S["gates"]
+                           if S["gates"][k].get("queued") and for_away(k) and not any(r.startswith(f"{k}-") for r in RUNNING))
+                room = AWAY_GB - sum(AWAY_OWN.values())
+                gid = next((x[-1] for x in q if own(x[-1]) <= room), None)
+                if gid:
+                    j, gb = S["gates"][gid]["queued"], own(gid)
+                    RUNNING.add(j["own"])
+                    AWAY_OWN[j["own"]] = gb
+            if not gid:
+                doing(who, f"waiting: {room} GB of {AWAY_GB} to give on {AWAY}, {len(q)} in the queue" if q else "idle")
+                time.sleep(20)
+                continue
+            what = j["line"].replace("\t", " ")[:130]
+            doing(who, f"to {AWAY}: {what}")
+            here, there = HEAVY_BINS / j["own"], f"{AWAY_AT}/run/{j['own']}"
+            away(f"mkdir -p {AWAY_AT}/{{src,run,bins,tmp,admissions}} {there}/sbf && cat > {AWAY_AT}/away.sh", AWAY_SH)
+            with AWAY_TREE:                          # what differs, over a slow link: seconds when no batch has changed it
+                tree = S["batches"][-1]["id"] if S["batches"] else ""
+                if S["sent"] != tree:
+                    to_away("--delete", "--exclude", "/target", "--exclude", ".lake", f"{GATE}/src/", f"{AWAY}:{AWAY_AT}/src/")
+                    S["sent"] = tree
+            to_away("--update", f"{ROOT}/admissions/", f"{AWAY}:{AWAY_AT}/admissions/")
+            for x in j["exes"]:                      # one executable is of many gates, and is sent once
+                n = Path(x).name
+                at = f"{AWAY_AT}/bins/{file_sha(here / n)}"
+                away(f"mkdir -p {at}")
+                to_away(here / n, f"{AWAY}:{at}/{n}")
+                away(f"ln -f {at}/{n} {there}/{n} && touch {at}")
+            to_away(f"{here}/sbf/", f"{AWAY}:{there}/sbf/")
+            away(f"find {AWAY_AT}/bins {AWAY_AT}/tmp -mindepth 1 -maxdepth 1 -mtime +0 -exec rm -rf {{}} +")
+            doing(who, f"on {AWAY} with {gb} GB: {what} ({len(q)} in the queue)")
+            lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}-away.log"
+            begins(gid, j["commit"], f"{gb}G on {AWAY}")
+            save()
+            res = run_gate(GATE / "src", j, [str(here / Path(x).name) for x in j["exes"]], f"{gb}G", HEAVY_S, lg, who, 8, here / "sbf", on=j["own"])
+            with contextlib.suppress(Lost):
+                to_away("--update", f"{AWAY}:{AWAY_AT}/admissions/", f"{ROOT}/admissions/")
+            if res["status"] == "oom":               # with more the next time, and here when it had all there is
+                ends(gid, j["commit"], res)
+                with LOCK:
+                    S["need"][gid] = min(MEM_SUM, gb * 2) * 1024
+                    if gb >= AWAY_GB:
+                        S["home"].append(gid)
+            elif res["status"] == "red" and re.search(r"No such file|not found|SIGILL|Illegal instruction|Permission denied|vulkan", lg.read_text(errors="replace")):
+                log(f"{AWAY}: {what} is red there in a way that may be the machine's, so it runs here: {lg}")
+                with LOCK:
+                    ends(gid, j["commit"], res | {"status": "timeout"})
+                    S["home"].append(gid)
+            else:
+                settled(gid, j, res | {"on": AWAY})
+        except Lost as x:
+            log(f"{AWAY}: {x}")
+            with LOCK:
+                now = S["runs"].get(gid, {}).pop("now", None)
+                if now:
+                    S["runs"][gid]["cut"] = (S["runs"][gid]["cut"] + [[*now[:2], f"{AWAY} was lost"]])[-20:]
+            doing(who, f"{AWAY} does not answer, or gave no end: {str(x)[:150]}")
+            time.sleep(120)
+        except Exception:
+            log(f"{who}: " + traceback.format_exc()[-1500:])
+            time.sleep(60)
+        finally:
+            if j:
+                with LOCK:
+                    RUNNING.discard(j["own"])
+                    AWAY_OWN.pop(j["own"], None)
+                with contextlib.suppress(Lost):
+                    away(f"rm -rf {AWAY_AT}/run/{j['own']}")
+
+
 def slow_loop(who, heavy):
     """Runs queued gates: those of class heavy, or the others. Each worker has one at a time; what the workers of a machine run beside
     each other fits its memory (MEMORY). A line of the file loop/first is a part of the rows that go before the rest."""
@@ -2199,7 +2367,7 @@ def slow_loop(who, heavy):
             # On hbox, whose guard ends compilers when a tenth of the memory is left, the first gate in the line that fits: it leaves 12 GB
             # for that, and beside another gate the room of an emission too while one runs. What the gates begun in the last minutes will
             # take is not taken yet.
-            beside, avail = len(RUNNING), 999 if FORGE else available_gb()
+            beside, avail = len(RUNNING - AWAY_OWN.keys()), 999 if FORGE else available_gb()
             spare = 12 + (EMIT_GB if beside and EMITTING.is_set() else 0) + sum(gb for at, gb in BEGUN if time.time() - at < 300)
 
             def own(k):
@@ -2217,7 +2385,7 @@ def slow_loop(who, heavy):
             own_gb = own(gid)
             with LOCK:
                 j = S["gates"].get(gid, {}).get("queued")
-                if not j or j["own"] in RUNNING or not FORGE and len(RUNNING) != beside:         # another worker took one meanwhile
+                if not j or j["own"] in RUNNING or not FORGE and len(RUNNING - AWAY_OWN.keys()) != beside:         # another worker took one meanwhile
                     continue
                 RUNNING.add(j["own"])
                 BEGUN[:] = BEGUN[-20:] + [(time.time(), own_gb)]
@@ -2254,19 +2422,7 @@ def slow_loop(who, heavy):
                     S["gates"][gid]["ranat"] = time.time()
                 save()
                 continue
-            shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
-            with LOCK:
-                RUNNING.discard(j["own"])
-                now = S["gates"].get(gid)
-                if now is None:
-                    continue
-                newer = now.get("queued") if now.get("queued") and now["queued"]["sha"] != j["sha"] else False
-                if j.get("behind") and res["status"] != "green":
-                    res["behind"] = j["behind"]
-                    lagging(j, res, j["behind"])
-                record(j, res, j["commit"], j["batch"], j["sha"], j["seq"])
-                S["gates"][gid].update(queued=newer, ranat=time.time())
-            save()
+            settled(gid, j, res)
         except Exception:
             log("slow: " + traceback.format_exc()[-1500:])
             time.sleep(30)
@@ -2481,7 +2637,7 @@ def run():
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
     if FORGE:
         threading.Thread(target=guard, daemon=True).start()
-    for f, a in loops if FORGE else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)]:
+    for f, a in loops if FORGE else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)] + [(away_loop, (f"away{i or ''}",)) for i in (0, 2)]:
         threading.Thread(target=f, args=a, daemon=True).start()
     while True:
         for _ in range(120):
