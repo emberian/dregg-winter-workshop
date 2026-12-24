@@ -40,7 +40,7 @@ What else the theorems leave to Rust:
 
 `dsig-v2/lean/Dsig/Verifier/ArxC.lean`; linked by `dsig-v2/crates/dsig-slab/build.rs`; Rust: `dsig-v2/crates/dsig-slab/src/arx/lean.rs`; model: `Dsig.Verifier.ArxCSound.model`.
 
-One instance, `Dsig.Verifier.ArxCSound.model`, for every operation (`ArxCModel.wordsOps` reads the statement's words only, for `wordsOk`).
+One instance, `Dsig.Verifier.ArxCSound.model`, for every operation (`ArxCModel.wordsOps` reads the statement's words only, for `wordsOk`). The operations' clauses, per call: `Dsig.Verifier.ArxCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.ArxSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero.
 
 | Lean | C symbol | Rust function | model operation | meaning |
 |---|---|---|---|---|
@@ -134,7 +134,7 @@ What else the theorems leave to Rust:
 
 `dsig-v2/lean/Dsig/Verifier/ClaimBatchC.lean`; linked by `dsig-v2/crates/dsig-slab/build.rs`; Rust: `dsig-v2/crates/dsig-slab/src/claim_batch_lean.rs`; model: `Dsig.Verifier.ClaimBatchCDyn.model`.
 
-Every operation at the receiver's model `Dsig.Verifier.ClaimBatchCDyn.model`. The weight's theorems (`batchWeight_eq_weightAt'`) are at `Dsig.Verifier.ClaimBatchCSound.instModel`, which `ClaimBatchCDyn.hom` relates to the receiver's.
+Every operation at the receiver's model `Dsig.Verifier.ClaimBatchCDyn.model`. The weight's theorems (`batchWeight_eq_weightAt'`) are at `Dsig.Verifier.ClaimBatchCSound.instModel`, which `ClaimBatchCDyn.hom` relates to the receiver's. The operations' clauses, per call: `Dsig.Verifier.ClaimBatchCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.ClaimBatchSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero.
 
 | Lean | C symbol | Rust function | model operation | meaning |
 |---|---|---|---|---|
@@ -163,7 +163,7 @@ What else the theorems leave to Rust:
 
 `dsig-v2/lean/Dsig/Verifier/FlatC.lean`; linked by `dsig-v2/crates/dsig-slab/build.rs`; Rust: `dsig-v2/crates/dsig-slab/src/flat_lean.rs`; model: `Dsig.Verifier.FlatCModel.model`.
 
-Every operation at Dsig.Verifier.FlatCModel.model, the transparent mode: the transcript as FlatFS's log, each run the receiver's compiled Lean receive at its logging instance (FlatFS.wiring_st and siblings: on st it is the receiver's model run), sealRun nothing (its receivers multiply values in the clear), the hiding ending refused (hbatch and fold fail there); the hiding mode's operations are SealC's (se_seal, se_fold, SealCModel.check_ok, fold_ok) and the claim batch's in the Padded mode.
+Every operation at Dsig.Verifier.FlatCModel.model, the transparent mode: the transcript as FlatFS's log, each run the receiver's compiled Lean receive at its logging instance (FlatFS.wiring_st and siblings: on st it is the receiver's model run), sealRun nothing (its receivers multiply values in the clear), the hiding ending refused (hbatch and fold fail there). The transparent endings' clauses are Dsig.Verifier.FlatCEnd.OpsSound. The hiding ending's model is Dsig.Verifier.FlatCHidModel.hmodel (each run at its hiding instance, SealC's check and fold, the claim batch with padded rounds), and its clauses are Dsig.Verifier.FlatCHidEnd.OpsSound: FlatCHidEnd.accepts takes an evaluation that did not fail to that model's acceptance and to the clear run's, given the opening's word claim, except at the few values of the drawn challenges it names.
 
 | Lean | C symbol | Rust function | model operation | meaning |
 |---|---|---|---|---|
@@ -180,13 +180,14 @@ Every operation at Dsig.Verifier.FlatCModel.model, the transparent mode: the tra
 
 What else the theorems leave to Rust:
 
+* Every verifier runs [`crate::native`]'s receivers, product check, claim batch and bank fold, and the sequence itself as [`Flat::sequence`], which does what `FlatC.verify` does on the same operations ([`Receivers::Rust`]); [`Receivers::Lean`] runs the compiled sequence and every compiled receiver, the oracle the Rust ones are tested against. (`dsig-v2/crates/dsig-slab/src/flat_lean.rs`)
 * The flat statement's words are the Rust caller's: the binding words (transparent_binding, zk::uniform_statement_words), each run's header words (its coprocessor's public header in recording mode), its receiver's statement words and proof values, its bank block and shape, and its claims' descriptors (each coprocessor's flat_run). That they are the plan's is a precondition of the caller, as each receiver's header is. (`dsig-v2/crates/dsig-slab/src/flat_lean.rs`)
 
 ## `Dsig.Verifier.IntMulC`
 
 `dsig-v2/lean/Dsig/Verifier/IntMulC.lean`; linked by `dsig-v2/crates/dsig-slab/build.rs`; Rust: `dsig-v2/crates/dsig-slab/src/intmul_lean.rs`; model: `Dsig.Verifier.IntMulCSound.model`.
 
-One instance, `Dsig.Verifier.IntMulCSound.model`, for every operation.
+One instance, `Dsig.Verifier.IntMulCSound.model`, for every operation. The operations' clauses, per call: `Dsig.Verifier.IntMulCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.IntMulSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero.
 
 | Lean | C symbol | Rust function | model operation | meaning |
 |---|---|---|---|---|
@@ -216,7 +217,7 @@ What else the theorems leave to Rust:
 
 `dsig-v2/lean/Dsig/Verifier/SealC.lean`; linked by `dsig-v2/crates/dsig-slab/build.rs`; Rust: `dsig-v2/crates/dsig-slab/src/seal_lean.rs`; model: `Dsig.Verifier.SealCModel.model`.
 
-Every operation at Dsig.Verifier.SealCModel.model: each handle's value under the mask bank (a factor's value, a slot's pad, a query's value, the proof's messages, the drawn e); check_ok says the check accepts iff each product's two facts are zero there, fold_ok that the bank fold accepts iff the sum of e^i q_i is zero there.
+Every operation at Dsig.Verifier.SealCModel.model: each handle's value under the mask bank (a factor's value, a slot's pad, a query's value, the proof's messages, the drawn e); check_ok says the check accepts iff each product's two facts are zero there, fold_ok that the bank fold accepts iff the sum of e^i q_i is zero there. The operations' clauses, per call: Dsig.Verifier.SealCEnd.CheckSound and FoldSound, with a worked evaluation that meets them (Dsig.Verifier.HidArena.Worked).
 
 | Lean | C symbol | Rust function | model operation | meaning |
 |---|---|---|---|---|
@@ -337,7 +338,7 @@ What else the theorems leave to Rust:
 
 `dsig-v2/lean/Dsig/Verifier/WiringC.lean`; linked by `dsig-v2/crates/dsig-slab/build.rs`; Rust: `dsig-v2/crates/dsig-slab/src/wiring_lean.rs`; model: `Dsig.Verifier.WiringCDyn.model`.
 
-Every operation at the receiver's model `Dsig.Verifier.WiringCDyn.model`. The evaluator's theorems (`WiringCEval.evalAt_mle`) are at `Dsig.Verifier.WiringCSound.instModel` (the `Ops` members only, the point a free list), which `WiringCDyn.hom` relates to the receiver's.
+Every operation at the receiver's model `Dsig.Verifier.WiringCDyn.model`. The evaluator's theorems (`WiringCEval.evalAt_mle`) are at `Dsig.Verifier.WiringCSound.instModel` (the `Ops` members only, the point a free list), which `WiringCDyn.hom` relates to the receiver's. The operations' clauses, per call: `Dsig.Verifier.WiringCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.WiringSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero.
 
 | Lean | C symbol | Rust function | model operation | meaning |
 |---|---|---|---|---|
@@ -366,7 +367,7 @@ What else the theorems leave to Rust:
 
 `dsig-v2/lean/Dsig/Verifier/WordRowsC.lean`; linked by `dsig-v2/crates/dsig-slab/build.rs`; Rust: `dsig-v2/crates/dsig-slab/src/word_rows_lean.rs`; model: `Dsig.Verifier.WordRowsCDyn.model`.
 
-Every operation at the receiver's model `Dsig.Verifier.WordRowsCDyn.model`. The evaluator's theorems are at `Dsig.Verifier.WordRowsCSound.instModel`. `strideSum`'s model is itself a compiled definition: `WiringC.strideSum` at `WiringCSound.instModel` of the point, which the Rust runs as the compiled `sw_stride_sum` on the same evaluation.
+Every operation at the receiver's model `Dsig.Verifier.WordRowsCDyn.model`. The evaluator's theorems are at `Dsig.Verifier.WordRowsCSound.instModel`. `strideSum`'s model is itself a compiled definition: `WiringC.strideSum` at `WiringCSound.instModel` of the point, which the Rust runs as the compiled `sw_stride_sum` on the same evaluation. The operations' clauses, per call: `Dsig.Verifier.WordRowsCEnd.OpsSound`. In the hiding mode a handle names a carried value; `Dsig.Verifier.HidEnd.WordRowsSound` reads the same clauses at every mask bank at which the run's product wires are the products of their factors and its queries are zero.
 
 | Lean | C symbol | Rust function | model operation | meaning |
 |---|---|---|---|---|
