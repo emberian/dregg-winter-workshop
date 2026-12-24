@@ -5,7 +5,7 @@ premise never established	PanZk.Authmesh.LinksChecked	run: what a verifier check
 premise never established	PanZk.Authmesh.UniformBlindVc.EscalatesCaveat	run: decidable test that a leaf caveat violates one of the five bounds
 premise never established	PanZk.Authmesh.UniformBlindVc.RegMember4	run: unrevoked registry membership by a 4-ary Merkle path
 premise never established	PanZk.Bushel.AgentContinuation.CallTree.Notice.Decodes	run: the clear-field parser and manifest pin agree with the caller's Authenticated relation
-premise never established	PanZk.Bushel.AgentContinuation.CallTree.VerifierSound	trust: every receipt verifyReceipt accepts carries a satisfying private witness (suspect)
+premise never established	PanZk.Bushel.AgentContinuation.CallTree.VerifierSound	trust: the private DSIG proof sound at the receipt a theorem holds (ea250797c)
 premise never established	PanZk.Bushel.AuthCtx.SameAuthority	run: decidable equality of two contexts' fields
 premise never established	PanZk.Bushel.Cap.DerivedIn	run: an accepted derive turn among the published turns
 premise never established	PanZk.Bushel.CapSys.Closed	run: decidable of the capability graph: no edge crosses G's boundary
@@ -60,7 +60,7 @@ premise never established	PanZk.Bushel.UnimodularPool5.Broken	run
 premise never established	PanZk.Bushel.UnimodularPool5.Distinct	run
 premise never established	PanZk.Bushel.WalletAuthority.Signs	trust: the key's holder can sign any fitting message (signing completeness)
 premise never established	PanZk.Bushel.WalletAuthority.oneOk	run: the signature at place j verifies on the encoded message
-premise never established	PanZk.Bushel.ZkTlsProvenance.Concrete.CircuitExtraction	trust: knowledge soundness at every proof proofVerify accepts (suspect)
+premise never established	PanZk.Bushel.ZkTlsProvenance.Concrete.CircuitExtraction	trust: knowledge soundness at one shown proof, with an extractor (eaf6c5ea2)
 premise never established	PanZk.Bushel.deltaNegatable	size: the delta word is not INT64_MIN
 premise never established	PanZk.Compile.FExp.WordOps	run: syntactic check of the fragment: no mul, shift or bit test
 premise never established	PanZk.Compile.FStmt.WordOps	run: syntactic check that every expression of the statement is in the word fragment
@@ -246,7 +246,7 @@ premise never established	PanZk.Zkvm.CycleStep.carries	run: the statement words 
 premise never established	PanZk.Zkvm.CycleUnified.Registered	meant: the registration's key list is its keys' static maps at their taps
 premise never established	PanZk.Zkvm.FixedPointSemVmVerifier.FixedPointTree.TreeVerified	run
 premise never established	PanZk.Zkvm.FractalSolanaSquared.Certified	run
-premise never established	PanZk.Zkvm.FractalSolanaSquared.HonestOnce	trust: an honest roster member signs one hand-off, over SigView (suspect)
+premise never established	PanZk.Zkvm.FractalSolanaSquared.HonestOnce	trust: an honest member signs one hand-off, of the signatures shown (9dca43b6a)
 premise never established	PanZk.Zkvm.FractalSolanaSquared.Kids.Backed	to prove: each live child's totals equal its port; kept by settlement
 premise never established	PanZk.Zkvm.FractalSolanaSquared.Opens	run: count of members that handed out a share for the tag
 premise never established	PanZk.Zkvm.FractalSolanaSquared.ZodaHeader.WellFormed	size: the three roots have the ZODA root length
@@ -356,7 +356,7 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.EntryIs	run: the deposit
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Fits	size: entry numbers stay below 2^64
 premise never established	PanZk.Zkvm.SolanaSquared.Book.FlowAdd	run: the running sum of the second asset
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Hashing	run: L1 hashed the blocks of what the calls show
-premise never established	PanZk.Zkvm.SolanaSquared.Book.Honest	trust: what L1 or a member sees as stuck is stuck, over every p of the backend (suspect)
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Honest	trust: shown stuck claims are true; of be.only C via honest_only (cdf96df3b)
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Kept	run: a good state whose commitment opens to the blocks in Q, as the court checks
 premise never established	PanZk.Zkvm.SolanaSquared.Book.KeptUp	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.KeySigns	run
