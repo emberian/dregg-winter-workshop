@@ -6,6 +6,7 @@
 .layers li[data-is=shell] { border-style: solid; }
 .layers strong { display: block; font-size: 24px; line-height: 1.25; font-variant-numeric: tabular-nums; }
 .layers p { margin: 0; text-wrap: pretty; }
+.facts + .steps { margin-top: 16px; }
 .steps { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; }
 .log { margin: 16px 0 0; padding: 0; list-style: none; border-top: 1px solid var(--line); font-size: 14px; }
 .log li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 16px; padding: 8px 0; border-bottom: 1px solid var(--line); }

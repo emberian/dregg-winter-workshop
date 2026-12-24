@@ -65,6 +65,7 @@ try {
   await sees(order, "Expire: refused by the vault program");
   await press(order, "Fill it");
   await sees(order, "Fill: recorded on Solana"); say("an order is filled");
+  await order.getByText("nothing yet").waitFor({ state: "detached", timeout: 60_000 }); say("its SOL is on Solana²");
   await press(order, "Try to fill it again");
   await sees(order, "Fill: refused by the vault program"); say("once");
   await order.getByText("The calls to the escrow on Ethereum").click();

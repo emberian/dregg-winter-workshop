@@ -55,7 +55,7 @@ const told = (n: Note): [JSX.Element, JSX.Element?] => {
     case "arrive": return ["Made on Solana, counted to 3 there, and sent to Solana²"];
     case "down": return ["Went down into the child network", batch(n)];
     case "count": return [`Counted by ${n.by} in the child network, to ${n.count}`, "Run at once by the child's operator. It settles with the next batch."];
-    case "touch": return n.refused ? ["Solana² refused to count it", n.refused] : ["Counted by 1 on Solana²", batch(n)];
+    case "touch": return n.refused ? ["Solana² refused to count it", "The program does not own what is at the address there."] : ["Counted by 1 on Solana²", batch(n)];
     case "vanish": return ["You stopped using the child's operator", n.lost ? `${n.lost === 1 ? "One message that it" : `${n.lost} messages that it`} had run and not settled did not happen.` : "Everything it had run was settled."];
     case "home": return ["Came home to Solana²", batch(n)];
     case "escape": return ["Came home without the child's operator", batch(n)];
@@ -121,11 +121,11 @@ const said_ = (n: SwapNote): [JSX.Element, JSX.Element?] => {
   switch (n.what) {
     case "lock": return [`${n.who} locked ${n.network ? "600 coins" : "the ticket"} under the swap's own key`, receipt];
     case "confirm": return [`${by}: confirmed, having seen both locked`, receipt];
-    case "early": return ["Calling it off before the deadline was refused", n.refused];
+    case "early": return ["Calling it off early was refused", "Before the deadline Bo may still lock his coins."];
     case "record": return [n.outcome === "commit" ? `${by} recorded that the swap goes through` : `${by} recorded that the swap is off`, receipt];
     case "two": return ["All stakers of the ticket network lied", n.refused];
     case "convicted": return [`The two signatures convict ${n.culprits?.length} stakers with ${n.stake} of ${n.of} of the stake`, <>Anybody who has both statements can show it: {n.culprits?.map(k => <><Copy text={base58(k)} what="the staker" /> </>)}</>];
-    case "split": return ["The ticket network's other answer pays nobody", n.refused];
+    case "split": return ["The ticket network's other answer pays nobody", "The coin network says otherwise, and an account pays only when both agree."];
     case "take": return [n.outcome === "commit" ? `${n.who} took ${n.network ? "the 600 coins" : "the ticket"}` : `${n.who} has ${n.network ? "the 600 coins" : "the ticket"} back`, receipt];
   }
 };
@@ -161,7 +161,7 @@ function Swaps(p: { chain: Chain }) {
 const time = (s: string) => new Date(Number(s) * 1000).toLocaleTimeString();
 const did = (n: Note): [JSX.Element, JSX.Element?] => {
   const asked = n.what === "fill" ? "Fill" : "Expire";
-  return n.refused ? [`${asked}: refused by the vault program`, n.refused] : [`${asked}: recorded on Solana`, `${count(Number(n.units))} compute units`];
+  return n.refused ? [`${asked}: refused by the vault program`, <>Solana says <code>{n.refused.replace(/^sendTransaction: | \(-?\d+\)$/g, "")}</code></>] : [`${asked}: recorded on Solana`, `${count(Number(n.units))} compute units`];
 };
 
 function Orders(p: { chain: Chain }) {
@@ -172,7 +172,17 @@ function Orders(p: { chain: Chain }) {
     if (!Number.isInteger(s) || s < 3 || s > 86_400) throw new Error("Enter a time from 3 seconds to a day.");
     setOrder(await ask<Order>(p.chain, "/orders", { lamports: Number(n), seconds: s }));
   });
-  const close = (what: string) => doing(async () => { setOrder(await ask<Order>(p.chain, `/orders/${order()!.id}/${what}`, {})); });
+  /** The deposit is in one of the next batches. */
+  const arrives = async () => {
+    for (let i = 0; i < 20; i++) {
+      const o = order();
+      if (o?.record?.kind !== "filled" || o.arrived) return;
+      await new Promise(r => setTimeout(r, 1500));
+      const now = await ask<Order>(p.chain, "/orders/" + o.id).catch(() => undefined);
+      if (now && order()?.id === now.id) setOrder(now);
+    }
+  };
+  const close = (what: string) => doing(async () => { setOrder(await ask<Order>(p.chain, `/orders/${order()!.id}/${what}`, {})); void arrives(); });
   const fill = close("fill"), expire = close("expire"), look = doing(async () => { setOrder(await ask<Order>(p.chain, "/orders/" + order()!.id)); });
   const facts = (o: Order): Fact[] => [
     ["Asks for", <>{sol(o.lamports)} in <Copy text={base58(o.to)} what="the account" /> on Solana²</>],
