@@ -46,6 +46,16 @@ def Need.told (bs : List UInt8) : Need → Bool
 section
 variable {S : Runtime} {ε : Env} {U : List Nat} {C : Nat → Nat} {s : Sym} {g : GuestMem} {D l : Nat} {A L : Nat → Nat}
 
+/-- One word, of the same bytes in two places. -/
+theorem wordOf_two {f f' : UInt64 → UInt8} {a a' : UInt64} {w : MemWidth} (h : ∀ k, k < size w → f (a + .ofNat k) = f' (a' + .ofNat k)) : wordOf f a w = wordOf f' a' w := by
+  have h0 := h 0 (size_pos w).1
+  rw [show a + UInt64.ofNat 0 = a by simp, show a' + UInt64.ofNat 0 = a' by simp] at h0
+  cases w <;> simp only [wordOf, h0]
+  · rw [show f (a + 1) = f' (a' + 1) from h 1 (by decide)]
+  · rw [show f (a + 1) = f' (a' + 1) from h 1 (by decide), show f (a + 2) = f' (a' + 2) from h 2 (by decide), show f (a + 3) = f' (a' + 3) from h 3 (by decide)]
+  · rw [show f (a + 1) = f' (a' + 1) from h 1 (by decide), show f (a + 2) = f' (a' + 2) from h 2 (by decide), show f (a + 3) = f' (a' + 3) from h 3 (by decide),
+      show f (a + 4) = f' (a' + 4) from h 4 (by decide), show f (a + 5) = f' (a' + 5) from h 5 (by decide), show f (a + 6) = f' (a' + 6) from h 6 (by decide), show f (a + 7) = f' (a' + 7) from h 7 (by decide)]
+
 theorem V.told_ok (F : Flat g) (eb : ε.base = baseOf A D l) (e0 : ε.g0 = g) (r : Readable g (.ofNat D) l) (low : D + l < 2 ^ 40) : ∀ {v : V} {x : UInt64}, v.told (bytesAt g (.ofNat D) l) = some x → v.val ε = x
   | .lit _, _, h => by cases h; rfl
   | .old w q o, x, h => by
@@ -62,15 +72,7 @@ theorem V.told_ok (F : Flat g) (eb : ε.base = baseOf A D l) (e0 : ε.g0 = g) (r
         rw [ofNat_add, ofNat_add, lit_toNat (by omega), List.getD_eq_getElem?_getD]
         simp only [bytesAt, List.getElem?_map, List.getElem?_range (show o + k < l by omega), Option.map_some, Option.getD_some]
         rw [ofNat_add, Nat.add_assoc]
-      have e : ∀ (f f' : UInt64 → UInt8) (a a' : UInt64), (∀ k, k < size w → f (a + .ofNat k) = f' (a' + .ofNat k)) → wordOf f a w = wordOf f' a' w := fun f f' a a' h => by
-        have h0 := h 0 (size_pos w).1
-        rw [show a + UInt64.ofNat 0 = a by simp, show a' + UInt64.ofNat 0 = a' by simp] at h0
-        cases w <;> simp only [wordOf, h0]
-        · rw [show f (a + 1) = f' (a' + 1) from h 1 (by decide)]
-        · rw [show f (a + 1) = f' (a' + 1) from h 1 (by decide), show f (a + 2) = f' (a' + 2) from h 2 (by decide), show f (a + 3) = f' (a' + 3) from h 3 (by decide)]
-        · rw [show f (a + 1) = f' (a' + 1) from h 1 (by decide), show f (a + 2) = f' (a' + 2) from h 2 (by decide), show f (a + 3) = f' (a' + 3) from h 3 (by decide),
-            show f (a + 4) = f' (a' + 4) from h 4 (by decide), show f (a + 5) = f' (a' + 5) from h 5 (by decide), show f (a + 6) = f' (a' + 6) from h 6 (by decide), show f (a + 7) = f' (a' + 7) from h 7 (by decide)]
-      exact e _ _ _ _ b
+      exact wordOf_two b
     · cases h
   | .bin op a b, x, h => by
     simp only [V.told, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
@@ -256,9 +258,13 @@ def termsFit (bs : List UInt8) : Bool := (openA.2.filter Need.data).all (·.told
 
 def openIs (ss : List Stm) (a : Way) (r : Way × List Need) (ok : Need → Bool) : Bool := decide (walks (claimU id) (capOf openLen) 4000 1 ss a = some r) && r.2.all ok
 
+/-- What the vault has of its terms: it is counted from the slot that the runtime told, and its lease and the slots past it are the instruction's. -/
+def openSays (b : Way) : Bool := tagHeld b && decide (Sym.look .b8 2 (aData + vSettled) b.sym.cells = some (.new 0)) && decide (Sym.look .b8 2 (aData + Life.vLease) b.sym.cells = some (.old .b8 rData iLease)) &&
+  decide (Sym.look .b8 2 (aData + vWindSlots) b.sym.cells = some (.old .b8 rData iWind)) && b.log.any fun c => c.name = sysClock && c.args = [.lit (.ofNat clockAt)] && c.given = 0 && c.notes[0]? = some (0, clockAt - heap)
+
 theorem openA_is : openIs (Life.open_.list.take 2) ⟨begins [0, 1, 2, 3] id, [], [], [true, false, false, true, false]⟩ openA openNeedA = true := by decide +kernel
 theorem openB_is (c3 c4 : Bool) : openIs [openMakes] (openA.1.bare [c3, c4, c4]) (openB c3 c4) (openNeedB c3 c4) = true := by cases c3 <;> cases c4 <;> decide +kernel
-theorem openC_is (c3 c4 : Bool) : (openIs openTail ((openB c3 c4).1.bare []) (openC c3 c4) (·.isHash (claimU id) (capOf openLen)) && tagHeld (openC c3 c4).1) = true := by cases c3 <;> cases c4 <;> decide +kernel
+theorem openC_is (c3 c4 : Bool) : (openIs openTail ((openB c3 c4).1.bare []) (openC c3 c4) (·.isHash (claimU id) (capOf openLen)) && openSays (openC c3 c4).1) = true := by cases c3 <;> cases c4 <;> decide +kernel
 
 /-- **The bonds' account**: the Token program's, of the mint that the instruction names, and nobody but the vault may move what it holds. -/
 structure BondsOf (g : GuestMem) (a v D : Nat) : Prop where
@@ -285,7 +291,8 @@ theorem open_accepted (Sv : Serves S) (Py : Pays S (progOf g D openLen)) {rate y
     (at_ : Derived S (progOf g D openLen) [tagB "SSQVAULT", dgB (keyOf_ g A 0), bytesAt g (.ofNat (D + iNamespace)) 32] (keyOf_ g A 1)) (free : Plain g (A 1)) (payer : Plain g (A 0))
     (signs : g.load .b1 (.ofNat (A 0 + aSigner)) = some 1) (sys : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = some 0) (four : ∀ i j, i < 4 → j < 4 → i ≠ j → A i ≠ A j) (cheap : (perByte rate years).toNat < 2 ^ 40)
     {x : UInt64} (hx : wd g (A 0 + aLamports) = some x) (has : (vaultCost (perByte rate years)).toNat ≤ x.toNat) (few : ∀ i, i < 2 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) :
-    ∃ g', Thru S 1 Life.open_ g g' ∧ Ends g g' := by
+    ∃ g', Thru S 1 Life.open_ g g' ∧ Ends g g' ∧ (∃ s, dw g' (A 1) vSettled = some s ∧ Clock S s.toNat) ∧ (∃ z, dw g' (A 1) Life.vLease = some z ∧ wd g (D + iLease) = some z) ∧
+      ∃ z, dw g' (A 1) vWindSlots = some z ∧ wd g (D + iWind) = some z := by
   have ol : openLen = 370 := rfl
   have vl : vaultLen + 128 = 9399 := rfl
   have q : SameOf [0, 1, 2, 3] A id := ⟨fun i hi => ⟨hi, rfl, rfl⟩, fun i hi j hj _ _ ne => four i j (by simp at hi; omega) (by simp at hj; omega) ne⟩
@@ -386,7 +393,27 @@ theorem open_accepted (Sv : Serves S) (Py : Pays S (progOf g D openLen)) {rate y
   obtain ⟨ε2, m2, g2, r2, s2⟩ := piece (openB_is c3 c4) (fun _ _ h => .inr (.inl h)) g1 (bare [c3, c4, c4] s1)
   obtain ⟨hc, tg⟩ := Bool.and_eq_true_iff.1 (openC_is c3 c4)
   obtain ⟨ε3, m3, g3, r3, s3⟩ := piece hc (fun _ _ h => .inr (.inr h)) g2 (bare [] s2)
-  refine ⟨m3, Thru.of_list ?_, ends_of s3 g3.2 (by decide) rfl tg⟩
+  simp only [openSays, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at tg
+  obtain ⟨⟨⟨⟨tg, t1⟩, t2⟩, t3⟩, cl, hcl, ⟨⟨n1, n2⟩, n3⟩, n4⟩ := tg
+  have here : ∀ {o : Nat} {v : V}, aData + o + 8 ≤ aData + growth → Sym.look .b8 2 (aData + o) (openC c3 c4).1.sym.cells = some v → dw m3 (A 1) o = some (v.val ε3) := fun {o v} ho hl => by
+    have := s3.holds.word s3.reach (w := .b8) (r := 2) (o := aData + o) (by decide) (by exact ho) (by exact ho) hl
+    rwa [show ε3.at_ 2 (aData + o) = .ofNat (A 1 + (aData + o)) by unfold Env.at_; rw [g3.1]; exact congrArg (fun a => UInt64.ofNat (a + _)) (base_acct (i := 1) (by decide))] at this
+  have there : ∀ {o : Nat}, o + 8 ≤ openLen → wd g (D + o) = some ((V.old .b8 rData o).val ε3) := fun {o} ho => by
+    have l := load_word B.flat (w := .b8) (a := .ofNat (D + o)) fun k hk => by have := rd (o + k) (by simp only [size] at hk; omega); rwa [ofNat_add, ← Nat.add_assoc, ← ofNat_add] at this
+    show g.load .b8 (.ofNat (D + o)) = some ((ε3.g0.load .b8 (.ofNat (ε3.base rData + o))).getD 0)
+    rw [g3.1, g3.2, show baseOf A D openLen rData = D from rfl, l]; rfl
+  refine ⟨m3, Thru.of_list ?_, ends_of s3 g3.2 (by decide) rfl tg, ⟨_, here (by decide) t1, ?_⟩, ⟨_, here (by decide) t2, there (by decide)⟩, ⟨_, here (by decide) t3, there (by decide)⟩⟩
+  rotate_left
+  · -- The slot is the one that was told.
+    obtain ⟨u, m', H, e, k⟩ := s3.log cl hcl
+    rw [n1, n2] at e
+    have Km := T.tidy sysClock _ [(0, 40)] u 0 m' H.flat rfl e
+    have at0 : ε3.at_ 0 (clockAt - heap) = .ofNat clockAt := by unfold Env.at_; rw [H.lay.heap]; rfl
+    have rm : Readable m' (.ofNat clockAt) (size .b8) := by unfold Readable; rw [Km.rd, H.frame.rd, ← at0]; exact s3.reach 0 (by decide) _ .b8 (by decide)
+    have z := load_word Km.flat rm
+    have := k 0 0 (clockAt - heap) n4
+    rw [n3, at0, z] at this
+    exact ⟨u, m', _, e, z, by rw [show (V.new 0).val ε3 = _ from this]; rfl⟩
   rw [open_text]
   exact r1.append (Thrus.append (a := [openMakes]) r2 r3)
 end

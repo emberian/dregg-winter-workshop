@@ -276,7 +276,7 @@ def idleSays (Ks : List Nat) (v : Nat) (who : Nat → Nat) (o : Trail) : Bool :=
 /-- **A handler that sends the vault something keeps its records.** The vault is account `v` and the record account `r`. -/
 theorem sends_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Unit} {vault : Dg} {Ks : List Nat} (nd : Ks.Nodup) {v r : Nat} (kv : v ∈ Ks) (kr : r ∈ Ks) {J : (Nat → Nat) → List Join} {s : Stm} {k : Nat}
     (count : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ i ∈ Ks, i < c)
-    (e : sweepsOf Ks J s k (fun who o => sendSays Ks v r who o || idleSays Ks v who o) = true) : Kept H N vault S Tx K Q v s := by
+    (e : sweepsOf Ks J s k (fun who o => sendSays Ks v r who o || idleSays Ks v who o) = true) : Sure H N vault S Tx K Q v s := by
   intro g0 g g' c D l n A L B run st nz _ P Bs rent more slot now _ clk since mine time hV seat right
   have lt := count B run
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H', -, evs⟩ := sweepsOf_ok T Y B nd lt e run
@@ -307,7 +307,7 @@ theorem sends_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Unit}
       ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a a'; exact ⟨tag, entry⟩, fun _ no => absurd own no⟩
     have no := (made_own st.whole B H' (placeIn (who := who) B e0 eb cr h1 h2) zp evs (fundedBy_own fd)).1
     have isr : ∀ {j : Nat}, (j + 1 == who r + 1) = true → j = who r := fun s => by have := eq_of_beq s; omega
-    refine .inr ⟨_, Bs, _, .inr (acts.wait more), ⟨some_, mine.2⟩, held, seat.sent H' e0 p0.there ⟨by omega, by omega⟩ p0.base si hV, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun _ _ _ _ r => r.sent ts), fun _ _ _ r => r.sent ts,
+    refine ⟨_, Bs, _, .inr (acts.wait more), ⟨some_, mine.2⟩, held, seat.sent H' e0 p0.there ⟨by omega, by omega⟩ p0.base si hV, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun _ _ _ _ r => r.sent ts), fun _ _ _ r => r.sent ts,
       foot_after B st.whole lt q H' e0 eb ex evs kv t fun j hj wj s => ?_⟩
     · rcases Bool.or_eq_true_iff.1 s with s | s
       · obtain rfl := isr s
@@ -321,7 +321,7 @@ theorem sends_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Unit}
     obtain ⟨⟨un, si⟩, t⟩ := says
     rw [f3] at hV seat ⊢
     obtain ⟨held, kept⟩ := untouched H' eb e0 (i := who v) (by omega) z0 p0.there un hV
-    exact .inr ⟨P, Bs, [], .inl rfl, mine, held, Seat.stays (P := P) H' e0 p0.there p0.base si rfl rfl rfl seat, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ⟨fun a => absurd a (hd j hj wj s).1, fun a => absurd a (hd j hj wj s).1⟩)
+    exact ⟨P, Bs, [], .inl rfl, mine, held, Seat.stays (P := P) H' e0 p0.there p0.base si rfl rfl rfl seat, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ⟨fun a => absurd a (hd j hj wj s).1, fun a => absurd a (hd j hj wj s).1⟩)
       (fun _ _ _ _ r => r), fun _ _ _ r => r, foot_after B st.whole lt q H' e0 eb ex evs kv t fun j hj wj s => (hd j hj wj s).2⟩
 
 section
@@ -335,26 +335,27 @@ theorem expire_count {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B
   obtain ⟨m, h1, -⟩ := Res.bind_ok r
   rw [count_is (N := 4) (by decide +kernel) B h1]; decide
 
-theorem deposit_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 Life.deposit :=
+theorem deposit_sure (T : Tidy' S) (Y : SystemDoes S) : Sure H N vault S Tx K Q 1 Life.deposit :=
   sends_kept T Y (Ks := [0, 1, 2]) (r := 2) (J := fun _ => []) (k := 4000) (by decide) (by decide) (by decide) (fun B r => by rw [count_is (N := 4) (by decide +kernel) B r]; decide) (by decide +kernel)
+theorem deposit_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 Life.deposit := Sure.kept (deposit_sure T Y)
 theorem post_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 Life.post :=
-  sends_kept T Y (Ks := [0, 1, 2]) (r := 2) (J := fun _ => postJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => below (m := 4) (by decide) (four_first B rfl r)) (by decide +kernel)
+  Sure.kept <| sends_kept T Y (Ks := [0, 1, 2]) (r := 2) (J := fun _ => postJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => below (m := 4) (by decide) (four_first B rfl r)) (by decide +kernel)
 theorem seal_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 SealedQueue.post :=
-  sends_kept T Y (Ks := [0, 1, 2]) (r := 2) (J := fun _ => sealJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => below (m := 4) (by decide) (four_first B rfl r)) (by decide +kernel)
+  Sure.kept <| sends_kept T Y (Ks := [0, 1, 2]) (r := 2) (J := fun _ => sealJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => below (m := 4) (by decide) (four_first B rfl r)) (by decide +kernel)
 theorem crossing_seal_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 3 Crossing.seal_ :=
-  sends_kept T Y (Ks := [0, 1, 2, 3, 4]) (r := 4) (J := fun _ => sealedJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => by rw [count_is (N := 6) (by decide +kernel) B r]; decide) (by decide +kernel)
+  Sure.kept <| sends_kept T Y (Ks := [0, 1, 2, 3, 4]) (r := 4) (J := fun _ => sealedJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => by rw [count_is (N := 6) (by decide +kernel) B r]; decide) (by decide +kernel)
 /-- An order is filled: beside the entry's record it has one of its own, under a name of its own. -/
 theorem fill_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 OrderFill.fill :=
-  sends_kept T Y (Ks := [0, 1, 2, 4]) (r := 2) (J := fun _ => []) (k := 4000) (by decide) (by decide) (by decide) (fun B r => fill_count B r) (by decide +kernel)
+  Sure.kept <| sends_kept T Y (Ks := [0, 1, 2, 4]) (r := 2) (J := fun _ => []) (k := 4000) (by decide) (by decide) (by decide) (fun B r => fill_count B r) (by decide +kernel)
 /-- Or it expires, and the vault is sent nothing. -/
 theorem expire_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 1 OrderFill.expire :=
-  sends_kept T Y (Ks := [0, 1, 3]) (r := 3) (J := fun _ => []) (k := 4000) (by decide) (by decide) (by decide) (fun B r => expire_count B r) (by decide +kernel)
+  Sure.kept <| sends_kept T Y (Ks := [0, 1, 3]) (r := 3) (J := fun _ => []) (k := 4000) (by decide) (by decide) (by decide) (fun B r => expire_count B r) (by decide +kernel)
 theorem take_kept_1 : sweepsIn ((shapes 5).take 1) [0, 2, 3, 4, 5] (fun _ => sealedJ) Crossing.take 4000 (fun who o => sendSays [0, 2, 3, 4, 5] 4 5 who o || idleSays [0, 2, 3, 4, 5] 4 who o) = true := by decide +kernel
 theorem take_kept_2 : sweepsIn (((shapes 5).drop 1).take 4) [0, 2, 3, 4, 5] (fun _ => sealedJ) Crossing.take 4000 (fun who o => sendSays [0, 2, 3, 4, 5] 4 5 who o || idleSays [0, 2, 3, 4, 5] 4 who o) = true := by decide +kernel
 theorem take_kept_3 : sweepsIn (((shapes 5).drop 1).drop 4) [0, 2, 3, 4, 5] (fun _ => sealedJ) Crossing.take 4000 (fun who o => sendSays [0, 2, 3, 4, 5] 4 5 who o || idleSays [0, 2, 3, 4, 5] 4 who o) = true := by decide +kernel
 /-- An account goes down: it has a shell, and an address with nothing at it is handed over at once. -/
 theorem crossing_take_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 4 Crossing.take :=
-  sends_kept T Y (Ks := [0, 2, 3, 4, 5]) (r := 5) (J := fun _ => sealedJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => by rw [count_is (N := 7) (by decide +kernel) B r]; decide)
+  Sure.kept <| sends_kept T Y (Ks := [0, 2, 3, 4, 5]) (r := 5) (J := fun _ => sealedJ) (k := 4000) (by decide) (by decide) (by decide) (fun B r => by rw [count_is (N := 7) (by decide +kernel) B r]; decide)
     (sweepsIn_cut 1 take_kept_1 (sweepsIn_cut 4 take_kept_2 take_kept_3))
 end
 
