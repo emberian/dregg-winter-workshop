@@ -34,7 +34,8 @@ scripts/emit-all panzk/solana-squared-l1     # the verifiers that the keys are m
 
 # 1. The program. The deploy key pays about 2.7 SOL of rent, and 2.7 more until the deploy is over.
 solana -ud -k <deployer.json> program deploy --program-id <program.json> --upgrade-authority <deployer.json> \
-  --with-compute-unit-price 1000 --max-sign-attempts 20 target/deploy/solana_squared_sbf.so
+  --with-compute-unit-price 1000 --max-sign-attempts 20 \
+  dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 
 # 2. The network's keys and its manifest. Back up <dir>/keys: nothing makes them again.
 solana-squared keygen --out-dir <dir> --l1-rpc-url https://api.devnet.solana.com --program-id <program> \

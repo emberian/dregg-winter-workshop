@@ -24,8 +24,8 @@ each published byte is one the header commits to. Accounts are opened under the 
 
 A network on this machine, from the repository's root:
 
-    (cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf)
-    cargo build --release -p solana-squared-node --bin solana-squared
+    (cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
+    cargo build --release --locked -p solana-squared-node --bin solana-squared
     target/release/solana-squared localnet up --dir net --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 
 `VITE_SOLANA2_NODE` names another node at build time, and the page's Node view does so at run time. To hide who asks, give it the address of

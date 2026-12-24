@@ -55,10 +55,10 @@ Tests in [`crates/aikwua-telemetry/tests/`](crates/aikwua-telemetry/tests/) chec
 
 ```sh
 # 1. Run unit, DFA boundary, tamper-rejection, and 3-epoch hiding state-chain proof tests
-RUSTFLAGS='-C target-cpu=native' cargo test --release -p aikwua-telemetry
+RUSTFLAGS='-C target-cpu=native' cargo test --release --manifest-path crates/aikwua-telemetry/Cargo.toml
 
 # 2. Benchmark hiding single-epoch proofs under Everyday80 and Standard128 (5 runs)
-RUSTFLAGS='-C target-cpu=native' cargo run --release -p aikwua-telemetry --example prove_batch 5
+RUSTFLAGS='-C target-cpu=native' cargo run --release --manifest-path crates/aikwua-telemetry/Cargo.toml --example prove_batch 5
 
 # 3. Build Lean 4 proofs, audit axioms, and verify the emitted circuit byte-for-byte
 (cd lean && lake build Aikwua aikwua-emit && lake env lean Axioms.lean && lake exe aikwua-emit state-chain --check ../crates/aikwua-telemetry/artifacts/state_chain.slbc)
