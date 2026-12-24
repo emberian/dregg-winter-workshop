@@ -8,6 +8,7 @@ import PanZk.ZkLean.ProofCompiler
 import PanZk.ZkLean.U64RoundtripFutamura
 import PanZk.Zkvm.Rv64ImGptMmap
 import PanZk.Zkvm.SbpfCallRegions
+import PanZk.Zkvm.SbpfHost
 import PanZk.Zkvm.SbpfSparse
 import PanZk.Zkvm.PancakeSemVmWeld
 import PanZk.ZkTls.HkdfSha256Emit
