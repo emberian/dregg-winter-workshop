@@ -1634,10 +1634,11 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     if matches!(role, RoleKind::Prover | RoleKind::Sequencer) {
         let m = manifest.clone();
         tokio::task::spawn_blocking(move || crate::core::proves_for(&m)).await.map_err(|e| e.to_string())??;
-    } else {
-        // Every node checks the proofs of ledgers inside this one, under the vault's own key. It is made now, so that the first of them waits for nobody.
-        let m = manifest.clone();
-        tokio::task::spawn_blocking(move || crate::core::proves_for(&m).unwrap_or_else(|e| eprintln!("ledgers inside this one cannot be checked here: {e}")));
+    } else if matches!(manifest.execution, crate::config::L1ExecutionKind::L1ZkProof { .. })
+        && let Err(e) = crate::core::tree_keys()
+    {
+        // Every node checks the proofs of ledgers inside this one, and makes none.
+        eprintln!("ledgers inside this one cannot be checked here: {e}");
     }
     let listener = TcpListener::bind(&cfg.bind_addr).await.map_err(|e| format!("{}: {e}", cfg.bind_addr))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
