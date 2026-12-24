@@ -17,6 +17,12 @@
 //! hash; the relay's table refuses a nullifier it has seen. A relay counts the spends of its own epoch
 //! and id, which the stamp is bound to.
 //!
+//! **What still tells a buyer.** The proof hides which leaf of the tree is spent, and the root is shown.
+//! No batch closes: [`PqStampMint::batch_membership`] signs the tree as it stands, so whoever asks at once
+//! has a root that nobody else is given, and a mint that keeps what it signed knows from the root who bought the
+//! stamp. Only leaves that were let in before the first root of a batch is signed share one. The theorem above
+//! is about spending twice and says nothing of this.
+//!
 //! **Two kinds.** An [`EpochPass`] is checked once, at circuit setup, and is good for its tier's
 //! number of ticks. A [`BlindStamp`] pays for one packet and travels with it.
 //!
@@ -1109,8 +1115,8 @@ impl PqStampMint {
     /// Admit one blinded 50-byte client `leaf` into the active batch tree for `(epoch, tier)`.
     ///
     /// The mint observes ONLY `(epoch, tier, leaf)` and learns `0` bits about `relay_id`,
-    /// `secret`, or `nullifier`. Multiple clients share the same batch tree and receive the same
-    /// signed Merkle root once sealed.
+    /// `secret`, or `nullifier`. Clients share a batch tree, and a signed root only when none of them
+    /// asked for theirs before the last was let in.
     pub fn admit_blinded_leaf(
         &self,
         epoch: u64,
@@ -1134,8 +1140,8 @@ impl PqStampMint {
         })
     }
 
-    /// Seal/snapshot the current batch root for `(epoch, tier)`, sign it under this mint's
-    /// `ML-DSA-44` key, and return the public Merkle path for `slot`.
+    /// Sign the batch root for `(epoch, tier)` as it is now under this mint's `ML-DSA-44` key, and return
+    /// it with the public Merkle path for `slot`. The batch stays open: a later leaf makes another root.
     pub fn batch_membership(
         &self,
         epoch: u64,
