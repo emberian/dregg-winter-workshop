@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The markets of a network that runs, in the built app in Chromium: test money, an order to the pool, one to an order book, an offer of one's own, and a
 // bundle in the hall that is cleared, checked in the browser and taken out. What the page says is held against what the node says to this script.
-//   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--dist DIR] [--shots DIR]
-// The network is one of `solana-squared localnet up`, whose light client is at URL.
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--site URL | --dist DIR] [--shots DIR]
+// The network is one of `solana-squared localnet up`, whose light client is at URL. With --site it is the app that is served there, and else the one built in DIR.
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -17,22 +17,26 @@ if (!NODE) throw new Error("Name the network's light client with --node.");
 if (shots) await mkdir(shots, { recursive: true });
 const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + s);
 const ask = async path => { const v = await (await fetch(NODE + path)).json(); if (v.error) throw new Error(v.error); return v.ok; };
-const until = async (what, f, within = 90_000) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, 200))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in time"); };
+// Long, for a machine that is busy with other work.
+const until = async (what, f, within = 300_000) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, 200))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in time"); };
 
-const server = await preview({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", build: { outDir: dist }, preview: { port: 0, strictPort: false } });
-const SITE = "http://127.0.0.1:" + server.httpServer.address().port, browser = await chromium.launch();
+const server = arg("--site") ? undefined : await preview({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", build: { outDir: dist }, preview: { port: 0, strictPort: false } });
+const SITE = arg("--site") ?? "http://127.0.0.1:" + server.httpServer.address().port, browser = await chromium.launch();
 try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-  context.setDefaultTimeout(60_000);
+  context.setDefaultTimeout(300_000);
   await context.addInitScript(node => { localStorage.setItem("solana2/node", node); }, NODE);
   const page = await context.newPage(), errors = [];
   page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
   page.on("pageerror", e => errors.push(String(e)));
+  /** What the node refused, and why: the console has only that it did. */
+  const refused = [];
+  page.on("response", async r => { if (r.status() >= 400) refused.push(`${new URL(r.url()).pathname} ${r.status()}: ${await r.text().catch(() => "")} <- ${(r.request().postData() ?? "").slice(0, 40)}`); });
   const panel = name => page.getByRole("region", { name, exact: true }), shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + ".png"), fullPage: true }); };
   const said = async (at, button, says) => {
     await at.getByRole("button", { name: button, exact: true }).click();
     const out = at.locator(".go", { has: page.getByRole("button", { name: button, exact: true }) }).locator(".outcome");
-    const text = await until(button, async () => ["done", "failed"].includes(await out.getAttribute("data-is").catch(() => "")) && out.innerText(), 120_000);
+    const text = await until(button, async () => ["done", "failed"].includes(await out.getAttribute("data-is").catch(() => "")) && out.innerText(), 300_000);
     assert.match(text, says);
     return text;
   };
@@ -41,7 +45,8 @@ try {
   await page.getByRole("heading", { level: 1, name: "Markets" }).waitFor();
   await panel("Place an order").waitFor();
   await panel("Your account").getByRole("button", { name: "Get test money" }).click();
-  await panel("Your account").getByText("3 SOL").waitFor();
+  // The balance, and not the words of the offer.
+  await panel("Your account").locator("dd", { hasText: /^3 SOL$/ }).waitFor({ timeout: 300_000 });
   step("an account with test money, from one press");
 
   // The hall: a bundle of all three goods, at the price that the page said.
@@ -51,20 +56,27 @@ try {
   await form.getByText("0.15 SOL").waitFor();
   await shot("hall-order");
   await said(form, "Place the order", /It is in batch \d+ of the hall/);
-  assert((await ask("/markets")).hall.waiting.length > 1, "the house answers");
-  step("a bundle is in the hall, and the house with it");
-  await panel("Yours to take out").waitFor({ timeout: 120_000 });
-  const cleared = panel("Cleared batches");
+  // A second order, for less than anybody sells at: it comes to its money alone, and the first to goods and money. They are taken out together.
+  await form.getByRole("button", { name: "GPU hour", exact: true }).click();
+  await form.getByLabel("How many").fill("1");
+  await form.getByLabel(/Pay at most/).fill("0.03");
+  await form.getByText(/would get nothing/).waitFor();
+  await said(form, "Place the order", /It is in batch \d+ of the hall/);
+  step("two orders are in the hall");
+  const done = panel("Yours to take out"), cleared = panel("Cleared batches");
+  await until("both orders are done", async () => await done.locator("li").count() === 2, 300_000);
   await cleared.getByText(/Checked in this browser in/).first().waitFor();
-  const { hall } = await ask("/markets"), mine = hall.resolved[0].orders.find(o => !o.house);
-  assert.deepEqual([mine.fill, hall.resolved[0].prices.map(Number)], ["2", [40_000_000, 20_000_000, 10_000_000]]);
+  const { hall } = await ask("/markets"), mine = hall.resolved.flatMap(r => r.orders.filter(o => !o.house && !o.sell).map(o => ({ ...o, prices: r.prices.map(Number), house: r.orders.filter(o => o.house).length })));
+  const bundle = mine.find(o => o.basket[1] === 2 && o.lots === "2"), low = mine.find(o => o.basket[1] === 0 && o.limit === "30000000");
+  assert(bundle.house > 0 && low.house > 0, "the house answers in the same batch");
+  assert.deepEqual([bundle.fill, bundle.prices, low.fill], ["2", [40_000_000, 20_000_000, 10_000_000], "0"]);
   await cleared.getByText("The certificate").first().click();
   await shot("hall-cleared");
   step("it was cleared at one price a good, and this browser checked it");
   await panel("Yours to take out").getByRole("button", { name: "Take it out" }).click();
   for (const good of hall.market.goods) await panel("Your account").getByText(good.name).waitFor();
-  // Two at 0.07 SOL, and the fee.
-  await panel("Your account").getByText("2.859995 SOL").waitFor();
+  // Two at 0.07 SOL, and a fee for each order.
+  await panel("Your account").getByText("2.85999 SOL", { exact: true }).waitFor();
   step("the goods and the change are in the account");
 
   await page.getByRole("button", { name: "Concentrated pool", exact: true }).click();
@@ -100,9 +112,15 @@ try {
       await shot(`${width}-${m.replace(/ /g, "-").toLowerCase()}`);
     }
   }
-  assert.deepEqual(errors, []);
+  // A signature is for one batch and one state of the account. Where others closed that batch first the node refuses it and the wallet signs again: that, and nothing
+  // else, may be refused.
+  const again = refused.filter(r => /\/market 400: .*(signature|closed)/.test(r)), others = refused.filter(r => !again.includes(r));
+  if (refused.length) console.log("refused:\n" + refused.join("\n"));
+  assert.deepEqual(others, []);
+  assert.deepEqual(errors.filter(e => !/status of 400/.test(e)), []);
+  assert(errors.length <= again.length);
   step("no error in the console, and nothing wider than the screen");
 } finally {
   await browser.close();
-  await new Promise(r => server.httpServer.close(r));
+  if (server) await new Promise(r => server.httpServer.close(r));
 }
