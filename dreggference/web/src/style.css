@@ -5,6 +5,7 @@
   --ink: light-dark(#13201b, #e8e6dd); --soft: light-dark(#52635b, #9fada5); --line: light-dark(#cdd6d0, #2a3a33);
   --act: light-dark(#17231f, #e2b45c); --on-act: light-dark(#f6e6c4, #17231f); --link: light-dark(#0b5c47, #e2b45c);
   --good: light-dark(#0f6b43, #9fe0b2); --wait: light-dark(#855a00, #ffd98a); --bad: light-dark(#a3261b, #ffb4a8); --bad-ground: light-dark(#f8e2de, #431d1a);
+  --mark: light-dark(#1a8a5c, #2f9e6d);
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font: 15px/1.5 system-ui, sans-serif; color: var(--ink); background: var(--ground);
 }
@@ -325,3 +326,12 @@ tr[data-here] td { font-weight: 600; }
 }
 @media (max-width: 400px) { .brand span { display: none; } }
 .unsaved { display: flex; align-items: center; gap: 16px; border-color: var(--wait); } .unsaved > div:first-child { flex: 1; } .unsaved .fine { margin: 2px 0 0; } .unsaved > .go { flex: none; }
+/* The explorer's first look: figures, and a bar for each batch. */
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-top: 16px; }
+.tile { padding: 16px 18px; background: var(--sheet); border: 1px solid var(--line); border-radius: 16px; } .tile > span { color: var(--soft); font-size: 13.5px; } .tile strong { display: block; margin: 2px 0; font-size: 26px; font-weight: 640; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.pace header { flex-wrap: wrap; } .plot { display: flex; gap: 8px; height: 150px; margin-top: 16px; }
+.axis { position: relative; width: 1.8em; color: var(--soft); font-size: 12px; font-variant-numeric: tabular-nums; } .axis span { position: absolute; right: 0; transform: translateY(50%); }
+.bars { position: relative; flex: 1; display: flex; align-items: stretch; } .bars > i { position: absolute; left: 0; right: 0; height: 1px; background: var(--line); }
+.bars a { position: relative; flex: 1; display: flex; align-items: flex-end; justify-content: center; min-width: 0; padding: 0 1px; } .bars b { width: 100%; max-width: 18px; min-height: 2px; background: var(--mark); border-radius: 4px 4px 0 0; } .bars:hover a:not([data-at]) b { opacity: .45; }
+.ends { display: flex; justify-content: space-between; margin: 6px 0 0 calc(1.8em + 8px); color: var(--soft); font-size: 12px; } .load { margin: 12px 0 0; }
+@media (max-width: 760px) { .tiles { grid-template-columns: 1fr 1fr; } .tile { padding: 12px 14px; } .tile strong { font-size: 21px; } }

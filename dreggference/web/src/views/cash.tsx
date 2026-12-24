@@ -18,7 +18,7 @@ const WAYS: readonly (readonly [Way, string])[] = [["swap", "Swap"], ["limit", "
 const PROVED: typeof WAYS = [["swap", "Swap"], ["limit", "Limit"], ["add", "Add"], ["send", "Send"], ["receive", "Receive"]];
 
 export function Cash(p: { chain: Chain; session: Session }) {
-  const { chain, session } = p, proved = () => chain.network()?.oneTime === true, [way, setWay] = createSignal<Way>("swap");
+  const { chain, session } = p, proved = () => chain.network()?.oneTime === true, [way, setWay] = createSignal<Way>("swap"), [eyes, setEyes] = createSignal<"mine" | "all">("mine");
   const pool = () => chain.state()?.pool, asset = () => chain.state()?.of?.asset ?? null;
   const live = createMemo(() => session.view()?.notes.filter(n => !n.spent) ?? []);
   const held = (native: boolean) => live().filter(n => (n.asset === "0") === native).reduce((s, n) => s + BigInt(n.amount), 0n);
@@ -53,7 +53,8 @@ export function Cash(p: { chain: Chain; session: Session }) {
       <Unsaved session={session} holds={live().length > 0} />
       <Waits session={session} />
       <Show when={session.me() && !session.elsewhere()}><Panel title="Your notes" side={<Show when={shown()}><small>{some(chain.state()?.of?.records.length ?? 0, "payment")} tried</small></Show>}>
-        <Switch fallback={<ul class="notes"><For each={session.view()!.notes}>{n => <li data-spent={n.spent || undefined}><strong>{money(n.asset, n.amount, asset())}</strong><span>note {n.leafIndex}{n.spent ? ", spent" : ""}</span><Copy text={n.commitment} what="the note's commitment" /></li>}</For></ul>}>
+        <Switch fallback={<><Tabs name="Whose eyes" of={[["mine", "What you see"], ["all", "What everybody sees"]]} value={eyes()} set={setEyes} />
+          <Show when={eyes() === "mine"} fallback={<Outside chain={chain} session={session} />}><ul class="notes"><For each={session.view()!.notes}>{n => <li data-spent={n.spent || undefined}><strong>{money(n.asset, n.amount, asset())}</strong><span>note {n.leafIndex}{n.spent ? ", spent" : ""}</span><Copy text={n.commitment} what="the note's commitment" /></li>}</For></ul></Show></>}>
           <Match when={!session.showing()}><p class="empty">Your wallet finds your notes by trying each payment on the ledger with its key. This page then sees which ones are yours.</p><Go of={show} name="Show my notes" quiet /></Match>
           <Match when={!session.view()}><p class="empty"><span class="skeleton wide" /></p></Match>
           <Match when={!session.view()!.notes.length}><p class="empty">No notes yet. {proved() ? "Add SOL from your public account." : "Test notes are free."}</p></Match>
@@ -95,6 +96,13 @@ function Waits(p: { session: Session }) {
       <span>{w.over ? "over" : `until slot ${w.until}`}</span><p>{w.over ? "No batch fills it any more. Your note was never spent." : "Your note is not spent. Each batch tries again when the price moves."}</p>
       <Go of={back} name="Take back" busy="Proving on this device…" quiet /></li>; }}</For></ul>
   </Panel></Show>;
+}
+
+/** The visitor's own notes as the ledger has them for everybody else. */
+function Outside(p: { chain: Chain; session: Session }) {
+  const of = () => p.chain.state()!.of!;
+  return <><ul class="notes"><For each={p.session.view()!.notes}>{n => <li><strong class="mono">{n.commitment.slice(0, 20)}…</strong><span>payment {n.leafIndex}</span></li>}</For></ul>
+    <p class="fine">Everybody has {some(of().records.length, "payment")}, with the amount and the owner sealed, and {some(of().spent.length, "mark")} of spent notes. A mark does not say which payment it is of, so nobody can tell from it that one of yours is spent. What the faucet pays in is different: that it paid, and how much, is public.</p></>;
 }
 
 /** The last batch of private swaps, in what everybody can see of it. */
