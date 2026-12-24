@@ -605,7 +605,8 @@ def lean_loop():
         try:
             c = fetch()
             e, src = S["emitted"], LEAN / "src"
-            if e and e["commit"] == c and S["lean"]:
+            # A job that failed runs again with the next commit's emission, or after a while: it may have been ended for want of memory.
+            if e and e["commit"] == c and S["lean"] and not (S["emit"] and time.time() - e["at"] > 600):
                 doing("lean", "idle")
                 time.sleep(30)
                 continue
