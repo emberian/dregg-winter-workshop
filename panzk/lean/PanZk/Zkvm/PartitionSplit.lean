@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.PartitionMarket
+import PanZk.Zkvm.CredentialGate
 import PanZk.Pool.NoteLedger
 
 /-!
@@ -15,8 +16,8 @@ are in the trace alone. What an order of the market's hall comes to leaves by th
   what its notes are worth at every outcome.
 * `commitment_names_leg`: whatever opens such a commitment later is of the same market, leg and amount, or two calls of the hash that are named
   collide. So nobody spends as one leg what was made as another.
-* `statement_is_of_commitments`: the public statement is of the market, the legs, the amounts and the commitments. Notes of other owners with the
-  same commitments have the same statement.
+* `owners_hidden`: over a random hash the public statement says nothing of the owners, to whoever does not have their salts. For any two lists of owners there is a
+  bijection of hashes, which changes a hash at the notes of the two lists alone, that turns the statement of the one list into that of the other.
 
 A leg is one block of Keccak, 329 rows of the circuit with those that compare words, and the opening of a proof hardly grows with them. So there is one
 proof a split, of `3`, `6`, `12` or `32` places: 991, 1,978, 3,952 and 10,532 rows, in tables of 1,024, 2,048, 4,096 and 16,384. The places past the
@@ -252,15 +253,82 @@ theorem commitment_names_leg {scope scope' cm : List Word} (hs : scope.length = 
       simp [PanZk.Pool.NoteLedger.Note.block, note5Words, h₁, h₂, h₃, h₄, note5Tag]
     exact .inr (.inr (.pair (shape sa) (shape sb) same (e.symm.trans e')))
 
-/-- **What the statement has of the owners is the commitments.** Two lists of notes of the same legs and amounts of one market that have the same
-commitments have the same statement, whoever they are of. What a proof of it shows beside it is the proof system's to say. -/
-theorem statement_is_of_commitments (scope : List Word) (legs : List (Nat × Word)) (N : Nat) {owners owners' salts salts' : Nat → List Word}
-    (same : ∀ i, note5Commit (assetOf scope legs i) (amountOf legs i) (owners i) (List.replicate 4 0#64) (salts i) =
-      note5Commit (assetOf scope legs i) (amountOf legs i) (owners' i) (List.replicate 4 0#64) (salts' i)) :
-    statement scope legs N ((List.range N).flatMap fun i => note5Commit (assetOf scope legs i) (amountOf legs i) (owners i) (List.replicate 4 0#64) (salts i)) =
-      statement scope legs N ((List.range N).flatMap fun i => note5Commit (assetOf scope legs i) (amountOf legs i) (owners' i) (List.replicate 4 0#64) (salts' i)) := by
-  simp only [same]
+/-! ## What it shows of the owners -/
 
-#assert_std_axioms splitCircuit_sound accepted_notes accepted_split hoard_after_split commitment_names_leg statement_is_of_commitments
+open PanZk.Pool.PoolSpend (SpongeQuery)
+open PanZk.Zkvm.CredentialGate (Oracle realOracle swapAt swapAt_elsewhere swapAt_swapAt)
+
+/-- What the hash is asked for the commitment to the note of place `i`. -/
+def asked (scope : List Word) (legs : List (Nat × Word)) (owners salts : Nat → List Word) (i : Nat) : SpongeQuery :=
+  (note5Tag, note5Words (assetOf scope legs i) (amountOf legs i) (owners i) (List.replicate 4 0#64) (salts i))
+
+/-- The commitments of `N` places under the hash `H`. -/
+def commitments (H : Oracle) (scope : List Word) (legs : List (Nat × Word)) (N : Nat) (owners salts : Nat → List Word) : List Word :=
+  (List.range N).flatMap fun i => H (asked scope legs owners salts i)
+
+/-- With the hash of the circuit they are the commitments that `splitCircuit` opens. -/
+theorem commitments_real (scope : List Word) (legs : List (Nat × Word)) (N : Nat) (owners salts : Nat → List Word) :
+    commitments realOracle scope legs N owners salts =
+      (List.range N).flatMap fun i => note5Commit (assetOf scope legs i) (amountOf legs i) (owners i) (List.replicate 4 0#64) (salts i) := rfl
+
+/-- The hash with its values at `x i` and `y i` exchanged, for each `i` below `n`. -/
+def exchanges (x y : Nat → SpongeQuery) : Nat → Oracle → Oracle
+  | 0, H => H
+  | n + 1, H => swapAt (exchanges x y n H) (x n) (y n)
+
+/-- It is a bijection of hashes. -/
+theorem exchanges_undone (x y : Nat → SpongeQuery) (n : Nat) : ∃ undo : Oracle → Oracle, ∀ H, undo (exchanges x y n H) = H ∧ exchanges x y n (undo H) = H := by
+  induction n with
+  | zero => exact ⟨id, fun _ => ⟨rfl, rfl⟩⟩
+  | succ n ih =>
+    obtain ⟨undo, h⟩ := ih
+    exact ⟨fun H => undo (swapAt H (x n) (y n)), fun H => ⟨by simp only [exchanges, swapAt_swapAt, (h H).1], by simp only [exchanges, (h _).2, swapAt_swapAt]⟩⟩
+
+/-- It leaves a hash as it is everywhere else. -/
+theorem exchanges_other {x y : Nat → SpongeQuery} {z : SpongeQuery} (H : Oracle) : ∀ n, (∀ i < n, z ≠ x i ∧ z ≠ y i) → exchanges x y n H z = H z
+  | 0, _ => rfl
+  | n + 1, h => by
+    rw [exchanges, swapAt_elsewhere _ _ _ _ (h n (by omega)).1 (h n (by omega)).2]
+    exact exchanges_other H n fun i hi => h i (by omega)
+
+theorem exchanges_at {x y : Nat → SpongeQuery} {N : Nat} (hx : ∀ i < N, ∀ j < N, x i = x j → i = j) (hy : ∀ i < N, ∀ j < N, y i = y j → i = j)
+    (hxy : ∀ i < N, ∀ j < N, x i ≠ y j) (H : Oracle) : ∀ n ≤ N, ∀ i < n, exchanges x y n H (x i) = H (y i)
+  | 0, _, _, h => absurd h (Nat.not_lt_zero _)
+  | n + 1, le, i, hi => by
+    by_cases e : i = n
+    · subst e
+      have first : exchanges x y (i + 1) H (x i) = exchanges x y i H (y i) := by simp [exchanges, swapAt]
+      rw [first]
+      exact exchanges_other H i fun j hj => ⟨fun h => hxy j (by omega) i (by omega) h.symm, fun h => by have := hy i (by omega) j (by omega) h; omega⟩
+    · rw [exchanges, swapAt_elsewhere _ _ _ _ (fun h => e (hx i (by omega) n (by omega) h)) (hxy i (by omega) n (by omega))]
+      exact exchanges_at hx hy hxy H n (by omega) i (by omega)
+
+/-- Two notes with different salts ask the hash different things. -/
+theorem salt_of_asked {scope : List Word} {legs : List (Nat × Word)} {o o' s s' : Nat → List Word} (ho : ∀ i, (o i).length = 4) (ho' : ∀ i, (o' i).length = 4)
+    {i j : Nat} (h : asked scope legs o s i = asked scope legs o' s' j) : s i = s' j := by
+  have h := (Prod.mk.inj h).2
+  unfold note5Words at h
+  exact (List.append_inj h (by simp [assetOf_length, ho, ho'])).2
+
+/-- **The statement says nothing of whose the notes are.** Take any two lists of owners, with salts that are all different. Exchange the hash's values at the notes of the one
+list with those at the notes of the other: that is a bijection of hashes (`exchanges_undone`), it changes a hash at those notes alone, and it turns the statement of the first
+list into that of the second. So with the hash a random function, whoever does not ask it at a note of either list, for want of its salt, sees one distribution whoever the
+owners are. What a proof of the statement shows beside it is the proof system's to say. -/
+theorem owners_hidden (H : Oracle) (scope : List Word) (legs : List (Nat × Word)) (N : Nat) {owners owners' salts salts' : Nat → List Word}
+    (ho : ∀ i, (owners i).length = 4) (ho' : ∀ i, (owners' i).length = 4) (hs : ∀ i < N, ∀ j < N, salts i = salts j → i = j)
+    (hs' : ∀ i < N, ∀ j < N, salts' i = salts' j → i = j) (apart : ∀ i < N, ∀ j < N, salts i ≠ salts' j) :
+    let other := exchanges (asked scope legs owners salts) (asked scope legs owners' salts') N H
+    statement scope legs N (commitments other scope legs N owners salts) = statement scope legs N (commitments H scope legs N owners' salts') ∧
+      ∀ q, (∀ i < N, q ≠ asked scope legs owners salts i ∧ q ≠ asked scope legs owners' salts' i) → other q = H q := by
+  refine ⟨?_, fun q h => exchanges_other H N h⟩
+  have at_ := exchanges_at (x := asked scope legs owners salts) (y := asked scope legs owners' salts') (N := N)
+    (fun i hi j hj h => hs i hi j hj (salt_of_asked ho ho h)) (fun i hi j hj h => hs' i hi j hj (salt_of_asked ho' ho' h))
+    (fun i hi j hj h => apart i hi j hj (salt_of_asked ho ho' h)) H N (Nat.le_refl N)
+  unfold commitments
+  congr 1
+  rw [List.flatMap_def, List.flatMap_def]
+  exact congrArg List.flatten (List.map_congr_left fun i hi => at_ i (List.mem_range.1 hi))
+
+#assert_std_axioms splitCircuit_sound accepted_notes accepted_split hoard_after_split commitment_names_leg exchanges_undone owners_hidden
 
 end PanZk.Zkvm.SolanaSquared.PartitionMarket.Split
