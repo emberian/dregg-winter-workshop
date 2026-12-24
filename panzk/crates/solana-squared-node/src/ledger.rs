@@ -155,11 +155,11 @@ impl Signer {
         Holder::load(&self.file, &self.net.chain(path).instance())
     }
 
-    /// The account in the ledger at `path` as it is now, with the slot there, when its key has nonces left for a while. When it is due the next key it is sent the change first: to `to`, which takes it for the ledger.
+    /// The account in the ledger at `path` as it is now, with the slot there, when its key signs. When it is due the next one ([`Holder::due`]) it is sent the change first: to `to`, which takes it for the ledger.
     fn ready(&self, path: &[Root], to: &str) -> Result<(Holder, VkAccount, u64, u64), String> {
         let h = self.at(path)?;
         let ((now, lamports), slot) = self.net.account(path, &h.account)?;
-        if !panzk_zkvm::solana_squared::step::due(now.nonce) {
+        if !h.due(&now)? {
             return Ok((h, now, lamports, slot));
         }
         h.send(|choice| {
@@ -719,11 +719,11 @@ impl User {
         ask(&format!("{}/act", self.to), Some(&serde_json::to_value(a).map_err(|e| e.to_string())?))
     }
 
-    /// Make the account of the key `vk`, in the state `commitment`, and wait until the network has it: its address. One that is there already is as good.
-    fn make(&self, vk: Root, commitment: Root, number: u64) -> Result<Root, String> {
+    /// Make the account of the key `vk`, in the state `commitment`, and wait until the network has it: its address, and whether it was made now. One that is there already is as good.
+    fn make(&self, vk: Root, commitment: Root, number: u64) -> Result<(Root, bool), String> {
         let at = home_of(&vk, None, &commitment, number);
         if self.net.account(&self.path, &at).is_ok() {
-            return Ok(at);
+            return Ok((at, false));
         }
         if self.path.is_empty() {
             let a = MempoolAction::CreateAccount { vk, commitment, number, signer_pubkey_hex: None };
@@ -734,7 +734,7 @@ impl User {
         let begun = Instant::now();
         while begun.elapsed() < TO_SETTLE {
             if self.net.account(&self.path, &at).is_ok() {
-                return Ok(at);
+                return Ok((at, true));
             }
             std::thread::sleep(Duration::from_millis(300));
         }
@@ -743,7 +743,11 @@ impl User {
 
     /// Open this secret's account in the ledger. One that is there goes over to its next key, if that is due.
     pub fn open(&self) -> Result<Root, String> {
-        let at = self.make(self.by.at(&self.path)?.first, PLAIN, 0)?;
+        let h = self.by.at(&self.path)?;
+        let (at, made) = self.make(h.first, PLAIN, 0)?;
+        if made {
+            h.opened()?;
+        }
         self.by.ready(&self.path, &self.to)?;
         Ok(at)
     }
@@ -751,7 +755,7 @@ impl User {
     /// Make a ledger inside this one: its account here. It has nothing, and anybody may run it.
     pub fn found(&self, number: u64) -> Result<Root, String> {
         shallow(&[&self.path[..], &[Root::default()]].concat())?;
-        self.make(self.net.code.vk(), Ledger::default().root(), number)
+        self.make(self.net.code.vk(), Ledger::default().root(), number).map(|m| m.0)
     }
 
     /// A transaction in the ledger by which `out` leaves it from this key's account.
@@ -859,11 +863,11 @@ impl User {
             (h, now)
         } else {
             // A change of key there goes to whoever runs that ledger, whom this one does not know.
-            let ((now, _), _) = self.net.account(above, &me)?;
-            if panzk_zkvm::solana_squared::step::due(now.nonce) {
+            let (((now, _), _), h) = (self.net.account(above, &me)?, self.by.at(above)?);
+            if h.due(&now)? {
                 return Err("the account in the ledger above is due its next key: `ledger open` there, and then this again".into());
             }
-            (self.by.at(above)?, now)
+            (h, now)
         };
         Ok(word(&h, &self.net.chain(above).instance(), of.tx(), &now, s.slot, s.lamports)?.auth_hex)
     }

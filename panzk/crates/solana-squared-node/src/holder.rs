@@ -134,6 +134,11 @@ impl Holder {
         narrow(&v.vk).and_then(|vk| Keys::held(self.seed, &vk, v.nonce)).ok_or_else(|| "the account is not under a key of this secret".into())
     }
 
+    /// Whether the account as it is goes over to its next key before it signs anything: when most of this one's are used, and when somebody else may have signed with it.
+    pub fn due(&self, v: &VkAccount) -> Result<bool, String> {
+        self.signed.next(&self.inst, |had| Ok((vec![], plan(v.nonce, had, 0, 0).ok_or("the account has no one-time key left that signs this")?.change.is_some())))
+    }
+
     /// What signs one message next for the account as it is, where a key is due the `choice`th there is. Its nonces are used by this, signed or not.
     pub fn turn(&self, v: &VkAccount, choice: u32) -> Result<Turn, String> {
         let (now, account) = (self.keys(v)?, self.account);

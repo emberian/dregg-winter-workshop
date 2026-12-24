@@ -59,17 +59,33 @@ struct World {
     exits: usize,
     /// No prover can make a root.
     rootless: bool,
+    /// L1's queue: an entry comes every so many milliseconds, and L1 takes no batch that leaves one behind which has waited for longer than so many.
+    queue: Option<(u64, u64)>,
+    /// How many entries were taken in by the end of each batch.
+    inbox: Vec<u64>,
+    /// Settlements that L1 did not take.
+    refused: usize,
+    /// Nobody proves then.
+    dark: std::ops::Range<u64>,
 }
 
 impl World {
     fn new(provers: usize, exits: usize) -> Self {
-        World { roots: Roots::new(MOST_AT_ONCE), now: 0, made: 0, settled: 0, provers: vec![None; provers], alone: BTreeSet::new(), sent: None, settlements: vec![], came: vec![], took: vec![], exits, rootless: false }
+        World { roots: Roots::new(MOST_AT_ONCE), now: 0, made: 0, settled: 0, provers: vec![None; provers], alone: BTreeSet::new(), sent: None, settlements: vec![], came: vec![], took: vec![], exits, rootless: false, queue: None, inbox: vec![], refused: 0, dark: 0..0 }
     }
 
     fn come(&mut self) {
         self.roots.add(self.made, 0, told(self.made, self.exits), false);
         self.came.push(self.now);
         self.made += 1;
+        // A batch has room for four.
+        let there = self.queue.map_or(0, |(every, _)| self.now / every + 1);
+        self.inbox.push(there.min(self.inbox.last().unwrap_or(&0) + 4));
+    }
+
+    /// How many entries L1 asks of a batch at `now`.
+    fn asks(queue: Option<(u64, u64)>, now: u64) -> u64 {
+        queue.map_or(0, |(every, window)| if now > window { (now - window - 1) / every + 1 } else { 0 })
     }
 
     /// A tenth of a second. A prover for which `gone` says so never gives anything back, and its job is another's after twice the time that it takes.
@@ -90,7 +106,10 @@ impl World {
                 t => self.roots.take(&t, child()),
             }
         }
-        if let Some((_, next)) = self.sent.take_if(|s| s.0 <= self.now) {
+        let sent = self.sent.take_if(|s| s.0 <= self.now);
+        if sent.is_some_and(|(_, next)| self.inbox[next as usize - 1] < Self::asks(self.queue, self.now)) {
+            self.refused += 1;
+        } else if let Some((_, next)) = sent {
             self.settlements.push(next - self.settled);
             (self.settled..next).for_each(|n| self.took.push(self.now - self.came[n as usize]));
             self.settled = next;
@@ -109,9 +128,11 @@ impl World {
         };
         let alone = self.alone.clone();
         let busy: Vec<Task> = self.provers.iter().flatten().map(|p| p.1).collect();
-        let mut tasks = self.roots.plan(self.now, l1, self.provers.len() as u64, 0, &busy, |n| alone.contains(&n)).into_iter();
+        let (now, queue, inbox) = (self.now, self.queue, self.inbox.clone());
+        let takes = |ms: u64| (l1.next as usize..inbox.len()).find(|n| inbox[*n] >= Self::asks(queue, now + ms)).map_or(l1.next.max(inbox.len() as u64), |n| n as u64);
+        let mut tasks = self.roots.plan(self.now, l1, self.provers.len() as u64, 0, &busy, |n| alone.contains(&n), takes).into_iter();
         for i in 0..self.provers.len() {
-            if self.provers[i].is_none() && !(gone(i) && self.now % 7_000 != 0) {
+            if self.provers[i].is_none() && !self.dark.contains(&self.now) && !(gone(i) && self.now % 7_000 != 0) {
                 self.provers[i] = tasks.find(|t| !busy.contains(t)).map(|t| (self.now + pace.of(&t), t));
             }
         }
@@ -178,6 +199,19 @@ fn a_root_that_nobody_can_make_stops_nobody() {
     assert!(w.settlements.iter().any(|n| *n > 2), "{:?}", w.settlements);
 }
 
+/// For a quarter of an hour nobody proves, and L1's queue goes on: an entry every six seconds, each of which may wait for five minutes. When the provers are back the first batches leave entries behind that are over
+/// that, and L1 would take none of them by itself, now or ever. Everything settles all the same, the first by a root that goes far enough, and L1 is not asked for what it would refuse.
+#[test]
+fn a_network_that_fell_behind_gets_through() {
+    let mut w = World::new(12, 1);
+    (w.queue, w.dark) = (Some((6_000, 300_000)), 50_000..950_000);
+    w.run(20_000, 150, |_| false);
+    println!("150 batches in {:?}, {} s, {} refused", w.settlements, w.now / 1_000, w.refused);
+    assert!(w.settlements.iter().any(|n| *n > 30), "{:?}", w.settlements);
+    assert_eq!(w.refused, 0);
+    assert!(w.settlements.iter().rev().take(20).all(|n| *n == 1), "it is as before: {:?}", w.settlements);
+}
+
 /// One prover, and batches that come far faster than L1 takes them: whatever it folds is worth it, and nothing is left behind.
 #[test]
 fn one_prover_gets_through() {
@@ -227,7 +261,7 @@ fn a_batch_with_a_ledger_inside_settles_by_a_root() {
     let at = |next| L1 { next, busy_ms: 0 };
     r.add(0, 0, told(0, 0), true);
     let never = |r: &mut Roots, now| {
-        let l = r.plan(now, at(0), 4, 0, &[], |_| false);
+        let l = r.plan(now, at(0), 4, 0, &[], |_| false, |_| 0);
         assert!(!l.contains(&Task::Alone(0)), "{l:?}");
         l
     };
@@ -240,7 +274,7 @@ fn a_batch_with_a_ledger_inside_settles_by_a_root() {
     assert_eq!(r.ready(0).map(|r| (r.last, r.words.to_vec())), Some((0, vec![7])));
     // The one after it comes while L1 has the first: alone.
     r.add(1, 0, told(1, 0), false);
-    assert_eq!(r.plan(200, L1 { next: 1, busy_ms: 500 }, 4, 0, &[], |_| false), [Task::Alone(1)]);
+    assert_eq!(r.plan(200, L1 { next: 1, busy_ms: 500 }, 4, 0, &[], |_| false, |_| 0), [Task::Alone(1)]);
     // Refused, it is tried again by another root.
     r.give_up(0);
     assert_eq!(never(&mut r, 300)[0], root);

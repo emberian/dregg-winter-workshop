@@ -63,6 +63,8 @@ use panzk_zkvm::solana_squared::Account;
 const MOST_CHECKING: usize = 64;
 /// Batches sequenced and not settled, at most.
 const MOST_UNSETTLED: usize = 2 * KEPT;
+/// Milliseconds that a slot of L1 takes, at the least: what waits there is not thought younger than it is.
+const LEAST_L1_SLOT_MS: u64 = 200;
 /// The longest that batches waiting for L1 keep the next one open.
 const MOST_GATHERED_MS: u64 = 30_000;
 /// Requests that wait for the next draft, at most.
@@ -2082,7 +2084,11 @@ impl Sequencer {
         let ahead: u64 = self.lent.iter().filter(|l| l.1.is_lent()).map(|l| l.0).chain(all.iter().filter(|t| !self.lent.contains_key(t))).map(|t| r.pace.of(t)).sum();
         let busy: Vec<Task> = self.lent.iter().filter(|l| l.1.is_lent()).map(|l| *l.0).collect();
         let proved = |seq: u64| self.behind.get(&seq).is_none_or(|q| q.l1_proof.is_some());
-        all.extend(r.plan(now, at, provers, ahead, &busy, proved));
+        let takes = |ms: u64| {
+            let asked = c.l1.as_ref().map_or(0, |l| l.asks(c.l1_slot + ms / LEAST_L1_SLOT_MS));
+            self.behind.range(at.next..).find(|(_, q)| q.a.header.inbox >= asked).map_or_else(|| self.behind.last_key_value().map_or(at.next, |b| b.0 + 1), |b| *b.0)
+        };
+        all.extend(r.plan(now, at, provers, ahead, &busy, proved, takes));
         Ok(all)
     }
 
@@ -2429,6 +2435,10 @@ impl Sequencer {
                 keep: true,
             };
             return Ok(Some((action, r.last)));
+        }
+        // L1 would not take this one by itself, or it has no such proof.
+        if self.roots.as_ref().is_some_and(|r| !r.is_alone(first)) {
+            return Ok(None);
         }
         let (header, Some(cert)) = (q.a.header, warrant(first)) else { return Ok(None) };
         let action = match &c.manifest.execution {

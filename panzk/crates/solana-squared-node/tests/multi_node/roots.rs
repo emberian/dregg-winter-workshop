@@ -102,6 +102,7 @@ fn many_batches_settle_as_one_while_a_prover_dies() {
     let n = Net::made(
         |o| {
             o.execution = L1ExecutionKind::in_room("open");
+            o.lease_slots = solana_squared_node::cli::own_lease(&o.execution);
             (o.pool, o.provers, o.max_seqs, o.base_port) = (false, 1, 512, port);
         },
         |made| {
