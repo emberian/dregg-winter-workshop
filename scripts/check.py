@@ -1733,7 +1733,7 @@ def of_main(root, crate, target, filters):
     ts = f"{int(time.time() * 1000)}-{os.getpid()}"           # two lanes asked in one millisecond, and one file had half of each
     d = I.ROOTS["dregg-forge"] / "loop/requests"
     r = subprocess.run([*SSH[:-1], "dregg-forge", f"cat > {d}/{ts}.new && mv {d}/{ts}.new {d}/{ts}.json"], text=True,
-                       input=json.dumps({"lane": me, "crate": crate, "target": target, "filters": " ".join(filters)}))
+                       input=json.dumps((rq := {"lane": me, "crate": crate, "target": target, "filters": " ".join(filters)}) | {"known": I.known(rq)}))
     if r.returncode:
         raise SystemExit("check: the integrator on forge does not answer; --again runs it on hbox")
     print("check: a test of main itself: asked of the integrator, which runs it on forge at the tip with its next batch", flush=True)
@@ -1749,7 +1749,7 @@ def of_main(root, crate, target, filters):
                     e = json.loads(l)
                     if e.get("to") == me:
                         print("check: " + e["text"])
-                        return 0 if re.search(r": green in \d+s", e["text"]) else 1
+                        return 0 if re.search(r": green (\(in part on .*?\) )?in \d+s", e["text"]) else 1
         if time.time() - said > 180:
             said = time.time()
             print(f"check: still with the integrator, {round((said - t0) / 60)} min", flush=True)
