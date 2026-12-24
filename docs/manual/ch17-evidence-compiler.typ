@@ -349,7 +349,7 @@ The question can travel in the opposite direction. If a future wallet
 must distinguish a timeout from a worker collection, choose a durable
 representation that preserves that distinction. If it must locate two
 outputs as well, the final tick alone may be insufficient. The typed
-lease record in #link(<ch-dreggfi>)[Chapter 8] preserves the first
+lease record in #link(<ch-pool5>)[Chapter 23] preserves the first
 output position too. Whether either output remains unspent is a later
 observation of the ledger.
 

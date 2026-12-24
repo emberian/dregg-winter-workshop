@@ -408,6 +408,63 @@ The following local measurements use `Everyday80` on arm64 macOS with two worker
 
 Production begins with a prepared derivation and ends with serialization. Checking is the median of five decodes and verifications with the expected statement already loaded. The Lean optimizer removed seven of 715 facts. Changing the capacity affected these times more than eliminating those facts. Fresh proof randomness and timing noise can change the ranking. The measurements in `docs/notes/math-certificates.md` exclude theory loading and report elapsed time on the local host.
 
+== Admitting a new verifier <sec-agile>
+
+An account settles under a verifier. Next year somebody finds a faster one, over another field, with another hash and another layout of the state. Who may put it in force? If the owner's key may, whoever steals the key can put in a verifier that accepts everything. If nobody may, the account is stuck with this year's cryptography.
+
+Let the account say, once, what every verifier of it must keep. Then take a new one on a kernel proof that it does.
+
+=== What an account is, whatever checks it
+
+`AgileVerifier` splits an account in two. Its *identity* is its ports, meaning the assets and meters through which value moves, a way out, and the assumptions that it permits. Its *implementation* of the moment is a program that verifies, a key, how the state is committed, how the state is read as port values, and what every state keeps. The chain holds the identity's hash and the implementation's. Only the second can change.
+
+A verifier is a small program over words with bounded loops. Its hash $H$, its arithmetic unit, its signature check and any outside verifier are *variables* of the statement:
+
+```text
+AdmitsVerifier ports exit permitted code vk rounds bound com view inv labels :=
+  Within labels permitted ∧
+  ∀ H alu sg ex, Lawful alu → Holds labels → Cage ∧ FireExit
+```
+
+Why quantify over the hash? A proof about Keccak would say nothing when Keccak is replaced. A proof for every $H$ cannot use that $H$ is hard to collide. So the statement says what is true of all of them: an accepted proof keeps the floor, *or* two different blocks with one hash are named. Then the one place where the hash's strength is assumed is outside the theorem, and it is the same for every verifier.
+
+- `Cage` is soundness, round by round. Among any `bound + 1` challenges of a round, one leaves the verifier sound.
+- `FireExit` is liveness. From every state there is a step in which everything leaves, and a proof of it that is accepted.
+
+Without the second, the verifier that accepts nothing would be admitted. It is perfectly sound (`dead_verifier_refuted`).
+
+=== The trust base travels with the verifier
+
+Some verifiers lean on something that the kernel cannot see, such as another proof system. They carry a *label*: outside verifier $k$ accepts exactly what this program accepts. `Holds` assumes the labels that are named, and `Within` asks that the identity permits each of them, with that very program. An account that permits none takes only what is proved from nothing. An unpermitted label is refused, and so is a permitted one that is taken to stand for something else (`unpermitted_label_refuted`, `relabelled_refuted`).
+
+#example-box("Three verifiers of one account")[
+  An account has two assets and a guard key. `direct` opens a hash chain and checks each port. `tree` keeps the same state in a tree of another layout. `fold` is a protocol of two rounds: it combines the ports' equations with random challenges and checks one.
+
+  All three are admitted for the one identity with no label. For `fold` nothing had to be proved about accounts. `fold_refines` says that as a proof system it accepts what `tree` accepts, but for one bad challenge a round. `admits_of_refines` puts any such system under any account that admits `tree`.
+
+  To go from `direct` to `tree` the account shows a proof of `Migrates`: the new root opens to a state that reads the same at every port.
+]
+
+Replace the verifier a hundred times. `genealogy_chain_sound` says that the state behind the last root was reached from the first by steps within the floor. Otherwise it names the step, and there a bad challenge or a second preimage.
+
+=== What the kernel proof is worth
+
+A certificate says that a derivation exists. Does the statement hold? For the environment in which these statements are exported there is an answer without a hypothesis. A set model of three universes gives every constant a value, and there a derivation of `AdmitsVerifier` that types only `Prop`, `Type` and `Type 1` makes Lean's own `AdmitsVerifier` true (`agile_admits_below_three`). The checker refuses a derivation that types a higher sort.
+
+The kernel does not prove its own consistency by this, and nothing needs it to. A receiver trusts one fixed kernel for good. A larger circuit is one more arithmetical statement, and no stronger kernel is wanted for it (`NextSizeUpgrade`).
+
+=== Paying whoever makes it cheaper
+
+If two circuits accept the same updates and the second has fewer rows, nobody loses by the change. So nobody needs to be asked. `Ratchets` is that statement, and an account with a bounty puts in any circuit that comes with a certificate of it, and pays for each row saved.
+
+#invariant-box(
+  "The principal is not the bounty",
+  [Over any moves by anybody: prizes come out of the bounty and never the principal. The updates accepted are those of the first circuit, so one floor proof about it does for all that follow. Prizes together are at most the reward for the rows by which the circuit is cheaper at the end, so many small steps earn no more than one large one.],
+  src: "PanZk/ZkLean/ParetoBountyAccount.lean (books, keeps_floor, prizes_bounded, no_bounce)",
+)
+
+The certificate does not say who found the circuit. Whoever sees it first can hand it in.
+
 == A repository of mathematical proofs <sec-zolean-repository>
 
 Suppose another producer finds a cheaper proof of $P(2026)$. How can a library keep both receipts, a reader substitute one for the other and a storage provider recover exactly the first one? The `proof_repository` example gives these choices separate identifiers.

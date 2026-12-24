@@ -1,6 +1,74 @@
 #import "_style.typ": *
 
-= Establishing a fact across chains <ch-foreign>
+= Foreign programs and foreign facts <ch-foreign>
+
+A program was compiled years ago for another machine. A fact was decided on another chain. This chapter is about using both without asking anybody to vouch for them.
+
+The first half takes compiled programs. Three lifters read the bytes of a Solana program, an Ethereum contract or a RISC-V binary, and write circuits whose meaning is proved to be that machine's. The second half takes a payment on one chain and has a contract on another believe it.
+
+== Three lifters, one idea <sec-lifters>
+
+The obvious way to prove a run of a foreign program is to build its machine as a circuit: fetch, decode, execute, once a step. Every step then pays for every instruction that the machine might have run. In our own measurements that is hundreds of committed words an instruction.
+
+A lifter does the decoding *before* the proof. The code is public. So cut the run where it branches, run each straight piece on symbols, and keep the formula of what the piece does to registers and memory. The circuit has the formulas, and the links between pieces.
+
+#manual-table(
+  (70pt, 1fr, 1fr, 1fr),
+  [], [*Solana*], [*Ethereum*], [*RISC-V*],
+  [Reads], [An sBPF `.so`], [Contract bytecode], [An RV64IM ELF, with compressed instructions],
+  [Meaning], [`Svm`, the specification of Solana's runtime], [`Jaune.Frame.run`], [A machine tied to the official Sail model],
+  [Piece], [From cut point to cut point], [A basic block, or a whole path], [A region, with loop bodies unrolled],
+  [Theorem], [`bpfExecute_of_liftPlan`], [`SymSound.lift_cont`, `SegSound`], [`whole_received`, `registered_received`],
+  [Where], [`solana-lift/lean`], [`Dreggference/Evm`], [`rvlift/lean`],
+)
+
+The theorem has the same shape in each column. *If the pieces lift, are linked as the plan says, and the circuit is satisfied, then the machine's own interpreter, on the program's own bytes, has this result.* The lifter is not trusted to be right. Whoever checks lifts again, or checks a certificate of it.
+
+=== Solana: the program that is deployed
+
+`Svm` is an executable specification of the whole runtime, and was tested against another client's vectors. The lifter reasons in a second model of the machine and `Refine` relates the two instruction by instruction. The payoff is that nothing in the final statement mentions the lifter's model.
+
+This is how an account can live on a ledger below Solana and still be the same program's. A transfer by the deployed Token program is a run of deployed bytecode. The region checks what the program's certificate asks of the accounts, and `paid_is_execution` says that `Svm.executeInstrN` of the ELF leaves what the batch wrote.
+
+Of the instructions that mainnet programs ran in our sample, 99.49% lift, at about a third of a committed word each. What does not lift is run as a cold tier or refused.
+
+=== Ethereum: a contract as a tree
+
+An EVM contract keeps values on a stack and in a memory of its own, and neither has names. `exec` runs the bytecode on symbols. What comes out is a tree: branches on conditions, reads and writes of storage, and an outcome at each leaf. For WETH9, `transfer`, `transferFrom`, `approve`, `balanceOf` and `allowance` lift from the deployed bytes, for every caller and every world (`Weth9Lift`).
+
+Some code will not become a tree. `name()` copies a string whose length is in storage, so an offset depends on data. There the lifter follows one execution and *observes*: the value is an input of the piece, and the piece before has to hand it over.
+
+The same machinery goes the other way. A contract can be written in Lean in a small language, compiled to EVM bytes, and proved from the bytes. `OrderEscrow` in #link(<ch10-reverse>)[Chapter 10] is one.
+
+=== RISC-V: a private run of a Rust program <sec-rvlift>
+
+Here the program is ours and the *input* is the secret. An artist runs a generative program on a secret seed and a secret table of rules. A buyer should learn that this program made the picture, and nothing of the seed.
+
+#example-box("From a crate to a key")[
+  The guest `gen_art_nft` is a `no_std` Rust binary. It reads five words of private input and writes five digests: the picture, the process, the traits, the picture encrypted, and the content key.
+
+  + `rv-arx` runs it once and writes a *plan*: where the run is cut and which loop turns are one piece. No byte of the input is in it.
+  + `rv-key` makes the program's key from the ELF and the plan, once. The receiver keeps its digest.
+  + `rv-wit` computes the private words for one input.
+  + The prover makes a hiding proof. The receiver checks it with the key, the five digests and nothing else.
+
+  What it learns is `registered_received`: on some private input this program halts with code 0 having written that output.
+]
+
+The plan is of one *path*. An input that would branch elsewhere has no witness, and trying shows that. So the rules are applied by arithmetic, and the program takes one path for every secret. A programmer of constant-time code has the habit already.
+
+Working on words has a cost of its own: a program that handles bytes leaves most of each committed word empty. `ProgOpt` packs such values together and proves of each program it rewrites that the meaning stayed.
+
+#counterexample-box(
+  "The right proof of the wrong program",
+  [A receiver keeps the digest of a key and has never seen the ELF. The theorem is about the program that the key was made from. A key of a guest that writes any five digests its input asks for would verify as well. Build the guest from its source, derive the key, and compare the digests before you register one.],
+)
+
+=== What the three do not cover
+
+A lifted program is only as right as the model it was lifted against. Each of the three was compared with real runs, and none is proved equal to silicon or to a client's source. System calls are taken by their specification. Gas and compute units are charged where the model charges them. And a program that is proved to have run may still be a bad program.
+
+== Believing a payment on another chain <sec-foreign-facts>
 
 A maker locks $10^15$ wei in an Ethereum vault. A solver pays 13,000,000 lamports into a Solana pool against the maker's invoice. The solver fails to save a witness to the deposit. Can someone else recover the evidence and get the solver paid, even after the order expires?
 
@@ -10,7 +78,7 @@ In the workshop's Run10 experiment, a later transaction transferred *one lamport
 
 Run10 used private Agave 4.5.0 and an actual Solana program compiled to SBF. The subsequent gate experiment funded three fresh escrows on a private Osaka Anvil chain with the same historical terms, test nonces and local scope. It replayed the captured outcomes against those escrows. This establishes a local settlement result. A live bridge would also have to acquire the evidence, maintain both chains' authority through time and survive interruptions.
 
-== What the solver left behind
+=== What the solver left behind
 
 Start with the maker's terms, packed into 376 bytes. They bind the scopes, amounts, invoice commitment, maker, target proceeds commitment, expiry and nonce. Hash them with Keccak-256 under `DRGXC/TERMS/v1` to get the intent ID. For that ID the approved Solana program has a deterministic program-derived address (PDA) seeded by `JSP2REV1` and the ID. The origin stores a pin for the hash of the program, genesis and PDA together. The receiving gate independently derives both the outcome address and the Everyday80 pool scope.
 
@@ -22,7 +90,7 @@ The capture prefunded the address and ran a settlement instruction followed by a
   In slot 10 the marker balance rose from 1,593,840 to 1,593,841 lamports. Both images carried the same 101 bytes. The time in them was 1,797,380,934, two seconds before the execution clock of the credit. The order expired at 1,797,381,534. The solver had filled with 600 seconds to spare. Replacing that original time with the time of a later observation would make the answer depend on when a courier happened to arrive.
 ]
 
-== Which block did the validators sign?
+=== Which block did the validators sign?
 
 A Solana bank is the state resulting from processing a block. Freezing the bank fixes a hash that appears in the block's footer. A certificate *carried by* slot 13 in the captured sequence finalizes slot 12. To read the two expiry markers, take the certified block ID for slot 12 and open the footer of *12*. Using the bank hash from 13 would answer a different question. The fill uses target 10 and carrier 11.
 
@@ -32,7 +100,7 @@ The native replay in `consensus/research/votor` checked nine archived mainnet fa
 
 `BankFooter` opens five fragments of the block, called shreds, under the certified ID. They locate the preceding component boundary, the footer and the last tick of the proof of history. The tree commits to the ordered groups of shreds and to the parent slot, parent ID and group count. Internal hashes use 20-byte child prefixes. The opening relies on prefix binding and valid block construction, with one forward error correction group each for the footer and the last tick. It yields the frozen bank hash, timestamp and last tick needed below.
 
-== How a whole bank reveals one changed account
+=== How a whole bank reveals one changed account
 
 The captured bank commits to an additive lattice hash over accounts. To open the marker, a courier supplies one complete table of net changes between the parent and the frozen child, including fees and system variables. Slot 10 needed eleven rows. Slot 12 needed twelve. The EVM profile permits at most 32.
 
@@ -57,7 +125,7 @@ The theorem `publication_or_relation` in `Projection.lean` gives this implicatio
 
 An unchanged key can disappear from the table entirely. So can a write undone before freeze. This explains the one-lamport recovery technique. A later included credit exposes both live images of a persistent marker. Recovering that evidence still costs a transfer and fees and requires access to the rest of that bank's changes.
 
-== Turning the marker into a claim
+=== Turning the marker into a claim
 
 Which program gave the marker its meaning? On a separate test fork a loader upgrade replaced the program. A later credit still exposed the old marker under a valid certificate and bank difference. Attaching the original executable's name to this evidence could not establish its history.
 
@@ -71,7 +139,7 @@ The origin recomputes the intent from the terms, checks the leaf and requires a 
 
 Kind 2 requires a strictly later timestamp and a zero payee. Both slot 12 records had time 1,797,380,936 against expiry 1,797,380,874. They shared one checked bank and had separate intent IDs and pins. Requesting a refund moved no principal. After the challenge deadline, finalization moved principal into the adapter. Collection cleared each pin and returned $10^15$ test wei to each of two makers. The measured deltas cover settlement after funding. Each maker had originally paid principal plus the funding fee. The replay refused altered payees, repeated claims and duplicate collections. Missing evidence leaves the order pending.
 
-== What an independent executor adds
+=== What an independent executor adds
 
 The offline experiment in `consensus/research/lean-client` performed two different checks. Starting from a retained slot 9 pin, its certificate reader checked leader signatures, parent links, proof of history and successor certificates for slots 10 through 12. Slot 13 supplied the last certificate. Python compared the three certified tips with Agave and checked the outcome openings against the funded requests.
 
@@ -79,7 +147,7 @@ Separately, the Lean client fork loaded a slot 3 snapshot with 352 live accounts
 
 A second private ledger matched 36 of 36 banks from slots 31 through 66 across two epoch boundaries with stake activation and rewards. That interval contained no user transactions. The integer inflation calculation covers the tested genesis and slot schedules. Independent execution from retained snapshots supplies a useful differential test. It leaves snapshot trust, general feature activation histories and authenticated multivalidator succession open. Agreement of executable clients supplies no end-to-end Lean proof of their behavior.
 
-== Paying for the program image
+=== Paying for the program image
 
 The ProgramData account contributes 2,382,462 bytes per encoded image, including a 2,382,344-byte ELF executable. Only the first eight bytes, the balance, change across these observations. The full control hashes the whole image on the EVM and saves verified subtrees. A shorter route enrolls the BLAKE3 digest of the approved encoding with the balance bytes zeroed. This string exists only for enrollment. Treating it as a live account would violate the absence convention.
 
@@ -101,7 +169,7 @@ The first bank starts cold. The second reuses checked work and answers two order
 
 Even the unrelated data has structure. The last row uses 21 aligned all-zero spans compiled into `ImageBook`. Each match requires the SHA-256 digest, offset and length. A different byte sends the computation through the ordinary evaluator. Deployment cost rose by 661,292 gas. The first bank saved 20,947,819 gas and the second cost the same. These savings depend on the contents of these banks. See `measured/zero.json` alongside the first two runs.
 
-=== Where PanZK enters
+==== Where PanZK enters
 
 The separate PanZK fragment reader checks compression, wiring and signed sums while allowing the prover to omit much of the account data from the reader's inputs. Its transparent proofs make no confidentiality guarantee. The reader still needs an authenticated certificate and footer, deployment policy, funded request and interpretation of the record. The EVM gate above computed the vectors directly.
 
@@ -113,7 +181,7 @@ A joint proof derives the zero subtrees locally and shares one final opening. A 
 
 A separate sixteen-step recursive receipt supplied one BLAKE3 chunk result to both banks under explicit `Classical128` admission. The default `Qrom128` reader refused it. The recursive claim ends at that chunk's chaining value. See #link(<ch-compiler>)[Chapter 17] for input binding and #link(<ch-recursion>)[Chapter 18] for recursion.
 
-== How could the solver check Ethereum in return?
+=== How could the solver check Ethereum in return?
 
 Run10 read private receipts. For Ethereum finality a separate offline example starts at a pinned mainnet beacon block root at slot 15,867,904. An update signed by 512 of 512 positions authenticates the next sync committee. An update signed by 511 positions of that committee reaches finalized execution block 26,635,692. In its authenticated parent, the transaction trie at index 2 gives a value of 180,971,000,000,000,000 wei. The receipt trie at that index gives success. This unrelated public example establishes neither a workshop payment nor a recipient's net balance change.
 
@@ -121,7 +189,7 @@ A separate host probe timed a different captured update. Validating 512 keys and
 
 The wallet in #link(<ch-browser>)[Chapter 19] needs a consistent history. Once a receiver accepts an execution tip, it can share the parent walk. In a separate local Chrome test, a tip at height 74 covered a publication at 10 and a different order's post-expiry storage gap at 26. Reading the first fact twice and the second once took 64 links and 46,137 selected bytes. Independent walks took 112 links and 75,368 bytes. The reader in `consensus/src/query.rs` requires positive evidence even for the gap. A lost archive answers neither question.
 
-== Repeating the check
+=== Repeating the check
 
 The two banks in `consensus/agave/code-opening.json.gz` use receiver policy from `consensus/research/deployment/pins.json`. With the prerequisites in `docs/notes/solana-bank-gate.md`, run from the workshop root.
 

@@ -286,7 +286,7 @@ A claimant can also show no chain at all. In `a_folded_claim_releases_through_tw
   [Leaf revoked, registry root moved], [`BadAuthorityProof`], [The proof names the old registry root.],
 ))
 
-Two seats release, a third request at seat 0 is a duplicate query, and the two shares open the payload. Because the folded grant carries no caveats, the folded path has no one-shot discharge to consume. #link(<ch-qsag>)[Chapter 12] follows a host call made the same way. In every case the recipient can keep a copy after the owner rotates keys. A rotated key changes future delivery. The object decides which future actions are valid.
+Two seats release, a third request at seat 0 is a duplicate query, and the two shares open the payload. Because the folded grant carries no caveats, the folded path has no one-shot discharge to consume. #link(<ch-custody>)[Chapter 12] follows a host call made the same way. In every case the recipient can keep a copy after the owner rotates keys. A rotated key changes future delivery. The object decides which future actions are valid.
 
 === Offline senders with DRGBLE1
 

@@ -200,7 +200,7 @@ own spending key, the channel opening and
 the latest frame to prove a split of $2 w$ to itself and $10 - 2 w$ to
 the buyer. The buyer's remaining balance is $130 + (10 - 2 w)$.
 The worker needs no prompt, model or payer seed. The settlement rules
-in #link(<ch-dreggfi>)[Chapter 8] also give the payer a competing timeout
+in #link(<ch-pool5>)[Chapter 23] also give the payer a competing timeout
 spend of the entire reservation.
 
 Let $t$ be the current slot and $E$ the first expired slot. A provider

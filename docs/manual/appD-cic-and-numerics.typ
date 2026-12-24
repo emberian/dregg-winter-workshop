@@ -257,7 +257,7 @@ In the RUP portion of an *LRAT* certificate, each derived clause carries an expl
 
 == Exact floating-point accumulation and KKT contact complementarity <appD-numerics>
 
-For inference (Chapter 13), the receiver needs a specified rounding decision. For contact physics (Chapter 15), it needs a state satisfying fixed-point constraints. Both checks depend on the exact meaning of the represented numbers.
+For inference (Chapter 13), the receiver needs a specified rounding decision. For contact physics (Chapter 24), it needs a state satisfying fixed-point constraints. Both checks depend on the exact meaning of the represented numbers.
 
 === IEEE-754 non-associativity and the Kulisch–Ziv accumulator
 
@@ -343,5 +343,5 @@ The premise `KktCertValid` also checks the position update, momentum equation, s
   [Positivity & `smallOnlyOf`], [`InductiveKernelCheck.lean`], [Blocks Curry's paradox (`Bad -> False`) and `0 = 1` large elimination in zero-rehash custom inductives (Chapter 7).],
   [Tseitin & LRAT/RUP SAT], [`R_lrat_rup` (`reflective_tactics`)], [Zero-hash generation-stamped UNSAT checking for universal 64-bit theorems exported over `PROPV1` (Chapter 7).],
   [Kulisch / Ziv `640`-bit accum.], [`ZivCanonicalMatmul.lean`], [Canonical rounding under certified error bounds (Chapter 13).],
-  [Fixed-point KKT contact], [`StreamingVoleAndKkt.lean`], [Momentum balance and pairwise separation for a valid certificate (Chapter 15).],
+  [Fixed-point KKT contact], [`StreamingVoleAndKkt.lean`], [Momentum balance and pairwise separation for a valid certificate (Chapter 24).],
 )

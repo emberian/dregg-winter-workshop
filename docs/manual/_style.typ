@@ -2,7 +2,7 @@
 // Modeled on the seL4 Reference Manual, Project Oberon, and Isabelle/HOL manuals:
 // single-column technical manual layout, plain lucid prose, structured reference cards.
 
-#let manual-version = "Revised edition · December 2026"
+#let manual-version = "Edition of 24 December 2026"
 
 #let in-appendix = state("in-appendix", false)
 

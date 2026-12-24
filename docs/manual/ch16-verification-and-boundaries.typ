@@ -37,8 +37,6 @@ The command `#assert_std_axioms` in `Dsig/Tactics/StdAxioms.lean` follows the de
 
 The repository check `--axioms` imports each configured root and inspects theorem declarations owned by modules under the selected prefix. It reads axiom information from built `.olean` files and follows dependencies. The import graph matters. For example, `Dreggference.lean` imports `Evm.GuardKat`, which imports `Evm.Zku1SemVmVerifier`. A sibling module built only for an executable can be absent from that graph. A stale build can describe yesterday's source.
 
-The separate `qsag/lean` executable `audit-axioms` restricts its closure to `propext` and `Quot.sound`, checking that the audit catches `Classical.choice`. The generated `QsagChallenge.lean` restates propositions for a comparator with placeholder proofs. Read the proofs under `Qsag/`. The source scanner's exception for the generated file grants no additional axiom to an audited theorem.
-
 === How to read the repository checks
 
 The manifest `scripts/lean_spec_locks.json` defines the scope of `scripts/check_lean_spec_lock.py`. For an audit of a particular revision, read its `anticheat.roots`, `axiom_roots`, `artifact_theorems` and `kat_exes` alongside the result. The sets differ. Use the package's own toolchain and matching builds for checks that read compiled modules.
@@ -131,7 +129,7 @@ The artifact manifest pairs `zkHolSemBook` with `Deriv` through `zkHolSemBook_re
 
 For the upgrade examples of Chapter 7, run `lake exe zklean-upgrade-emit --check ../crates/panzk-zkvm/artifacts` in `panzk/lean` to compare the regenerated private witnesses, public statements and interfaces with pinned files. In the Rust integration suite, `zklean_upgrade_gate_trace_satisfies_pinned_circuit` exercises the resulting floor. A weak statement executes under its own weak policy and fails under the strong floor. Keep the policy pin independent of the packet.
 
-Single sourcing also has a limit visible in Chapter 15. `flappyRunCircuit_sound` gives public words and `FlappyRunValid` from circuit satisfaction. The game and daemon embed `flappy_run_v1.slbc`. The theorem does not compare that file with `flappyRunSlbcBytes`. The daemon's acknowledgement records a submission. The separate paid path checks a public tape against a funded sponsor quote.
+Single sourcing also has a limit visible in Chapter 24. `flappyRunCircuit_sound` gives public words and `FlappyRunValid` from circuit satisfaction. The game and daemon embed `flappy_run_v1.slbc`. The theorem does not compare that file with `flappyRunSlbcBytes`. The daemon's acknowledgement records a submission. The separate paid path checks a public tape against a funded sponsor quote.
 
 === Two compiler theorems with different conclusions
 
@@ -191,7 +189,7 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
     // v4.35 family
     rect((11.5, 0.1), (15.7, 5.4), radius: 0.18, fill: rgb("#fbf8f3"), stroke: (paint: rgb("#7a4b1e"), thickness: 0.6pt, dash: "dashed"))
     content((11.7, 5.15), anchor: "west", text(size: 6.8pt, fill: rgb("#7a4b1e"))[Lean `v4.35.0`])
-    box-at((13.6, 4.0), 3.8, 0.95, [`qsag/lean`], [separate closure audit], white, 0.7pt + luma(60))
+    box-at((13.6, 4.0), 3.8, 0.95, [`solana-lift/lean`], [`Svm`, `trjitt`], white, 0.7pt + luma(60))
     box-at((13.6, 2.1), 3.8, 0.95, [`veil/`], [`verse-lab/veil` 2.0], white, 0.7pt + luma(60))
     box-at((13.6, 0.75), 3.8, 0.75, [`lean-smt` + `cvc5`], [SMT back end], rgb("#f3eef9"), 0.6pt + rgb("#5b3f86"))
     line((13.6, 1.62), (13.6, 1.14), stroke: 0.7pt + rgb("#5b3f86"), mark: (end: ">", fill: rgb("#5b3f86")))
@@ -202,13 +200,13 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
   caption: [Selected proof packages and their dependencies. The arrows point to libraries. Gate coverage follows the manifest and imported modules.],
 ) <fig-verif-roots>
 
-The map covers selected roots. For example, `dsig-v2/lean-proximity`, `dsig-v2/lean-real` and `hfhss/lean-real` have separate Lake configurations with Mathlib dependencies. The Aeneas trees under `qsag/aeneas` and the short-close and settlement models in `docs/notes` also need their own checks. To locate a claim, find the declaration, its enclosing namespace, its imports and the command that builds or exercises it. Counting files or theorem names misses each of these distinctions.
+The map covers selected roots. For example, `dsig-v2/lean-proximity`, `dsig-v2/lean-real` and `hfhss/lean-real` have separate Lake configurations with Mathlib dependencies. The short-close and settlement models in `docs/notes` also need their own checks. To locate a claim, find the declaration, its enclosing namespace, its imports and the command that builds or exercises it. Counting files or theorem names misses each of these distinctions.
 
 #rationale("What the second model buys")[
   For the Public Operatorless Agent, `reserve_never_touched` ranges over every run and every mind, and `episode_output_unique` over every run of a mind that is one function. Veil's model checker searches runs of the same `step` function to a bounded depth, and has to find a run for each of six planted faults. `#guard` evaluates known answers in Lean, and `#tooth` marks negative controls. A second model in another language would have to be kept in agreement by hand; a search over the definition itself does not.
 ]
 
-== Mechanization ledger for Chapters 1–15
+== Mechanization ledger
 
 The middle column names selected declarations and the conclusions to look for. Each row also gives a way to tell whether a stronger interpretation would be justified. Module names are searchable within the package shown. Read all binders before applying a result to a new profile.
 
@@ -242,7 +240,16 @@ The middle column names selected declarations and the conclusions to look for. E
     [*7* · `panzk`\ `ZkLean`],
     [`rankedTable_sound` lifts local validity through ranked dependencies. `zkHolSemVm_exports_sound` derives a checked export relative to the DAG's axioms.],
     [Change an allowed axiom or the goal. Does the receiver still check the intended theory and sequent?],
-    [*8* · `dreggference`\ `TabEscrow`],
+    [*7* · `panzk`\ `AgileVerifier*`],
+    [`genealogy_chain_sound` leads the state behind an account's last root back to its first by steps within the floor, or names a bad challenge or a second preimage. `agile_admits_below_three` turns a kernel proof into the Lean statement.],
+    [Which labels does the identity permit? Each is an assumption about an outside verifier.],
+    [*8* · `panzk`\ `SolanaSquaredBook`],
+    [`settles` makes an accepted run of the batch program a run of the ledger's rules. `windout_solvent` gives a frozen vault everybody's lamports.],
+    [The deployed vault is Rust, compared with the model by tests. Does every claim that a batch leaves get checked?],
+    [*8* · `solana-lift`\ `Vault/World`],
+    [`the_vault_is_the_models` makes any successful run of the emitted file a move of the vault's model.],
+    [Which file is deployed? What does the runtime do with it?],
+    [*23* · `dreggference`\ `TabEscrow`],
     [`never_overpays` equates paid value to settled ticks times price and bounds it by the deposit. `refund_conservation` adds the returned refund to recover the deposit.],
     [The refund equation requires an actual refund in the modeled run. A pending claim or a vanished submitter can leave the tab open.],
     [*9* · `dreggference`\ `ObliviousNaming`],
@@ -254,16 +261,25 @@ The middle column names selected declarations and the conclusions to look for. E
     [*11* · `panzk`\ `ZkTlsProvenance`],
     [`threshold_discharge_provenance` binds the claimed response to the protocol assumptions or a named bad event. `tooth_repeated_signer_refused` rules out duplicate signers.],
     [Can the claimant control the threshold or receive keys early? A signed injected record is possible in the countermodel above.],
-    [*12* · `qsag`\ `ZkHemV2JohnsonCert`],
-    [`inhabited_deployedJohnsonScheduleCert_all13` supplies the schedule certificate over its table-size range. The quantum soundness theorem uses additional premises.],
-    [Are the verifier's hash width, query budget, transcript and schedule the ones in that theorem?],
+    [*12* · `dsig-v2`\ `BeltWal`, `CutTheHash`],
+    [`no_leaf_twice_across_crashes` holds from any first state. `abort_exact` gives surviving signatures the lone signer's distribution.],
+    [Is the checkpoint kept where the disk's owner cannot roll it back?],
+    [*12* · `panzk`\ `SlotEncryption`, `SuccinctOpening`],
+    [`twin_block_stays_sealed` bounds the keys that another batch gets. `honest_never_voided` protects a well-formed order.],
+    [How many members are corrupt, and does each keep one key set to one locked batch?],
+    [*15* · `panzk`\ `Samasika/*`],
+    [`Run.theorem2` gives the four chain properties from counts of won slots. `conflict_convicts` makes two conflicting certificates convict a third of a table.],
+    [Does a block reach every producer within four slots? The probability of the counts is a separate file.],
+    [*15* · `panzk`\ `SovereignAgent`],
+    [`episode_output_unique` gives one outcome to one cut. `reserve_never_touched` holds of every mind.],
+    [A producer can keep a block to itself and pass over its draw, at the price of the block.],
     [*13* · `dreggference`\ `ZivCanonicalMatmul`],
     [`ziv_cross_hardware_bit_deterministic` gives identical canonical rounding for two evaluations with valid error bounds about the same exact result.],
     [Who checked the intervening nonlinear operations? Omitting SiLU passed the isolated matrix checks in `docs/notes/nonlinear-replay.md`. Full replay exposed the changed tensor.],
     [*14* · `dragons-breath`\ `CauchyRampAndFloors`],
     [`cauchy_ramp_disjoint_t_privacy` covers the specified disjoint evaluation points for a coalition within its share limit.],
     [Count everything the coalition receives across retries and roles. Component privacy alone gives no malicious security theorem for an entire inference run.],
-    [*15* · `dsig-v2`, `aikwua`\ `StreamingVoleAndKkt`, `StateChain`],
+    [*24* · `dsig-v2`, `aikwua`\ `StreamingVoleAndKkt`, `StateChain`],
     [`causal_vole_tick_mask_hiding` assumes uniform masks. `stateChain_multi_epoch_sound` concerns telemetry accounting under the modeled checks.],
     [Deriving the masks from short seeds by LPN expansion needs a computational argument. Does the byte verifier enforce the descriptor, and where is the enrolled signature checked?],
   )
@@ -291,7 +307,7 @@ Two sound checks can leave a gap if they refer to different requests, histories 
 
 === Privacy and post-quantum claims
 
-Attach a security claim to a game, adversary, parameter set and view of the transcript. In `ZkHemV2JohnsonCert.lean`, the Johnson-400 succinct soundness result restricts `logCells` to 16 through 28 and the quantum query count to at most $2^64$. For a false statement under its root consistency and Merkle collision hypotheses, it bounds acceptance mass by less than $2^(-128)$. That number belongs to the specified quantum random-oracle experiment. Recheck the proximity regime, hash model and budgets for each schedule (#link(<appB-rs-whir>)[Appendix B]). A reduction to a short vector likewise depends on the chosen lattice instance (#link(<app-lattices-pq>)[Appendix C]). Follow the entire route through custody, authorization and any foreign signatures before assigning a security level to a payment.
+Attach a security claim to a game, adversary, parameter set and view of the transcript. In `SuccinctOpening.lean`, `rate32_query_soundness_lt_2_neg_128` bounds the query phase of a proof about a committee's keys by $2^(-128)$. That number belongs to 134 opened columns at rate $1\/32$ inside the unique-decoding radius. It says nothing of the hash that picks the columns, nor of any other proof in this book. Recheck the proximity regime, hash model and budgets for each schedule (#link(<appB-rs-whir>)[Appendix B]). A reduction to a short vector likewise depends on the chosen lattice instance (#link(<app-lattices-pq>)[Appendix C]). Follow the entire route through custody, authorization and any foreign signatures before assigning a security level to a payment.
 
 For hiding, `uniform_whole_proof_prhl_zero_dist` equates the distributions of the modeled interactive ZKU1 view for two valid witnesses under its mask and coupling hypotheses. The view includes opened pads, claim coupling, sumcheck polynomials and fold information. Applying this argument to the serialized noninteractive proof requires accounting for the actual commitment openings and Fiat–Shamir transcript. A concrete failure in the same file, `tooth_pad_null_lt_five_prhl_maximal_dist`, gives a distinguishing view for a deficient mask construction. For another example, `MixedLaneDisclosure.counterexample` exhibits two tables with equal diagonal claims and equal mixed scalar whose additional projected measurement differs for every mixing challenge. Giving a verifier one extra measurement can change the privacy question.
 
@@ -307,7 +323,7 @@ The browser route in #link(<ch-browser>)[Chapter 19] has its own analysis, state
 
 For a purchase in #link(<ch-purchase>)[Chapter 21], keep evidence of the requested work, the buyer's spending authority, the accepted bill and the worker's collection separate. The theorem `recovered_balance` in `docs/notes/MarketAllocation.lean` starts with actual funds covering the reservation and an approved award with ticks within bounds. Change plus refund equals initial funds less earned payment. Substituting the buyer's spending cap for initial funds can satisfy a budget check while predicting the wrong balance. In `docs/notes/market-native.md` a worker can collect after the buyer leaves using retained local records. A copied old directory can fork that history. Check that the buyer can reopen the result and reconcile change against an independently retained head.
 
-Finally, #link(<ch-operations>)[Chapter 22] distinguishes the installed services from these local experiments. The public lab uses sample inputs and disposable identities. A Devnet preflight reads the selected pool and verifier accounts. A supervisor checks process state. To substantiate a production payment, identify the actual network, approved deployment, verifier keys, ordering authority and transaction, then recover the intended output under the recipient's own credentials. An operator can keep a service running while every one of those questions remains unanswered.
+Finally, #link(<ch-operations>)[Chapter 22] distinguishes the installed services from these local experiments. `/health` says that a process runs, and `/ready` that it can do its work. To substantiate a production payment, identify the actual network, approved deployment, verifier keys, ordering authority and transaction, then recover the intended output under the recipient's own credentials. An operator can keep a service running while every one of those questions remains unanswered.
 
 == Bibliography
 
@@ -331,6 +347,7 @@ Finally, #link(<ch-operations>)[Chapter 22] distinguishes the installed services
     [[BGIN19] E. Boyle, N. Gilboa, Y. Ishai, A. Nof, "Practical Fully Secure Three-Party Computation via Sublinear Distributed Zero-Knowledge Proofs", ACM CCS 2019.],
     [[BHKN+19] D. J. Bernstein, A. Hülsing, S. Kölbl, R. Niederhagen, J. Rijneveld, P. Schwabe, "The SPHINCS+ Signature Framework", ACM CCS 2019.],
     [[BLS01] D. Boneh, B. Lynn, H. Shacham, "Short Signatures from the Weil Pairing", ASIACRYPT 2001.],
+    [[BMRS20] J. Bonneau, I. Meckler, V. Rao, E. Shapiro, "Coda: Decentralized Cryptocurrency at Scale", IACR ePrint 2020/352, 2020 (Ouroboros Samasika is its section 7).],
     [[BM69] E. R. Berlekamp, _Algebraic Coding Theory_, McGraw-Hill, 1968; J. L. Massey, "Shift-Register Synthesis and BCH Decoding", IEEE Trans. Inf. Theory 15(1), pp. 122–127, 1969.],
     [[BS23] W. Beullens, G. Seiler, "LaBRADOR: Compact Proofs for R1CS from Module-SIS", CRYPTO 2023.],
     [[Can01] R. Canetti, "Universally Composable Security: A New Paradigm for Cryptographic Protocols", FOCS 2001.],

@@ -13,11 +13,15 @@ needs to discover an output, recognize it, reconstruct an opening, get
 an up-to-date witness and find a path to submit a spend. The last
 machine in this chain belongs to the recipient.
 
+This chapter is about who has to be running, who may stop, and what each
+must have kept. The commands are in the
+#link("https://github.com/emberian/dregg-winter-workshop/blob/main/docs/guide/README.md")[Solana² documentation].
+
 == What exactly did the browser do?
 
 Start a SolanaSquared network on one machine and open its web page
 (`dreggference/web`). The page loads without a wallet. Choose a batch
-in the ledger. The browser has checked the committee's signatures on
+in the Explorer. The browser has checked the committee's signatures on
 its header, and that every published byte is one the header commits to.
 Put a program between the page and its node that changes one byte of the
 data, and reload. The row turns into a refusal. Then stop the node.
@@ -26,19 +30,78 @@ Which part of the experiment was ever dependent on trusting it?
 #manual-table(
   (77pt, 1fr, 1fr),
   [*View*], [*What the browser checks itself*], [*What remains somebody's word*],
-  [Ledger], [A quorum of the pinned committee signed each header, and the data shown is the data committed to.], [That the committee checked the batch's proofs before it signed.],
-  [Account], [It opens under the last certified header.], [That nothing is at an address where the node shows nothing.],
-  [Cash], [Which notes are the wallet's. The spend is proved on the device.], [That the node's list of notes is complete.],
-  [Crossing], [The exit is under the header's root, and Solana paid the claim.], [The answers of the Solana RPC.],
-  [AI gate], [The receipt proves what the model said of these withdrawals.], [That the model's judgment is a good one.],
+  [Explorer], [A quorum of the pinned committee signed each header, and the data shown is the data committed to.], [That the committee checked a batch's claims before it signed.],
+  [An account], [It opens under the last certified header.], [That nothing is at an address where the node shows nothing.],
+  [Private balance], [Which notes are the wallet's. The spend is proved on the device.], [That the node's list of notes is complete.],
+  [Move SOL], [The exit is under the header's root, and Solana paid the claim.], [The answers of the Solana RPC.],
+  [Withdrawals that a model approves], [The receipt proves what the model said of these withdrawals.], [That the model's judgment is a good one.],
 )
 
 An interface should name the input, verifier and ledger for each action
 separately.
 
+== Six processes and what each may lose <sec-six-processes>
+
+A network is one program, `solana-squared`, started in several roles.
+What matters to an operator is what a role holds that nobody else has.
+
+#manual-table(
+  (70pt, 1fr, 1fr, 1fr),
+  [*Role*], [*Holds*], [*If it stops*], [*If its disk is gone*],
+  [Sequencer], [The operator's key, the queue of what waits.], [No new batch. What is certified still settles.], [Needs its log, or it may promise twice and lose its bond.],
+  [Committee member], [A vote key, a seed of opening keys, a log.], [Nothing, while a quorum is there.], [Must not come back without its log. Hand over instead.],
+  [Prover], [A key that pays.], [Its job goes to another when the lease is over.], [Nothing.],
+  [Watchtower], [The promises that it was shown.], [A broken promise may go unpunished.], [Only the promises it had.],
+  [Light client], [Certified batches.], [Wallets see no news.], [Asks the members again, while there are any.],
+  [Front], [Nothing.], [Strangers cannot reach the network.], [Nothing.],
+)
+
+A voter's log is as precious as its key. What a node promises, votes or
+signs is durable before it is sent, so after a crash it gives the same
+answer. A member restored from yesterday's backup has forgotten today's
+votes. It can vote again differently, and two signatures for one number
+cost the stake.
+
+#counterexample-box("Health that means nothing")[
+  `/health` answers while the process runs. A node whose Solana provider
+  went silent an hour ago is healthy by that test. `/ready` asks whether
+  the node can do its work: that Solana has answered lately, that the vault is
+  not frozen, that it holds what it owes, and for a light client that it has the
+  last settled state. Alert on the second.
+]
+
+=== Facing strangers
+
+Only one process has a public address. The front serves the web page
+and passes on a few named requests. It holds no key, gives up its files
+and all but its own ports before it listens, and answers 404 to whatever
+it was not told of. A fault in it shows an attacker what strangers may
+see anyway.
+
+Strangers can still spend an operator's money. A batch costs its settler
+the same whatever is in it, about 800,000 lamports on Devnet, and a
+deposit of one lamport asks for one. So the sequencer has a purse: $b$
+batches at once and one more every $e$ seconds. By time $t$ strangers have
+made it settle at most $b + t\/e$ (`SettlingPurse.spent_is_bounded`). What
+comes in when the purse is empty shares the next batch, and nobody waits
+longer than $e$ (`nobody_waits_longer`). Whoever will not wait pays for
+the batch.
+
+=== The keys run out
+
+The committee of a vault has opening keys for a fixed number of batches.
+On the public Devnet network that is 131,072, about a week of batches
+without a pause. The number is chosen when the vault is opened. At the
+end the committee signs in the next one, each member writes its old seed
+over first, and Solana checks a quorum's signatures. If nobody prepared
+the next committee, the vault stops, its lease runs out, and everybody
+leaves by the way of #link(<ch-dreggfi>)[Chapter 8]. An operator who
+counts days since the start and not batches against the limit finds out
+on the wrong day.
+
 == From a running process to a usable service
 
-Suppose a worker advertises a model and a relayer answers a status
+Suppose a worker advertises a model and answers a status
 request. For a funded purchase there are at least five further checks.
 Can the worker open the registered model? Does the pool accept the
 verifier for this action? Is there a funded allowance for this worker?
@@ -66,33 +129,6 @@ parties use the resulting outputs?
   caption: [Success at one row does not establish the next. Test the transition
     between rows by withdrawing the participant who supplied the earlier one.],
 ) <fig-service-recovery>
-
-In the workshop distribution, the `fi-roles` binary of
-`dreggference-lease` reads the public
-wallet, laboratory and model endpoints. The laboratory can exercise a
-projection with disposable inputs. A model report can establish that
-the reported file digest matches the expected digest. Neither performs
-a funded generation. Use the read-only preflight to ask the next
-question.
-
-```sh
-node scripts/fi-pool-preflight.mjs --self-test
-cargo run --locked -p dreggference-lease --bin fi-roles -- --devnet
-```
-
-The first command runs offline controls. The second needs the web
-dependencies and the public services. Operators with access to the
-configured hosts can add `--hosts` to check named service units. A
-nonzero result means a selected check failed. Read the result for each
-action before deciding which operation to offer.
-
-At finalized Devnet slot 533,549,003 the wallet relay answered and the
-lab listed ten routes. Of the four pool actions checked, only the fill
-had both a matching pool pin and a matching frozen registration. The
-checks for private spend, direct JoinSplit and PayWord did not pass.
-This dated example explains why a green indicator for the whole network
-would have misled a returning wallet. Recheck the current deployment
-before relying on a route.
 
 == Decide who can finish
 

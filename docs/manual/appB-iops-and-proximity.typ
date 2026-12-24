@@ -256,5 +256,5 @@ The prover can compute both coefficients of the linear part with its own inputs.
   [LogUp-GKR], [Lookup tables], [Check multiplicities and denominator conditions (Chapter 13).],
   [Twist and Shout], [`rwTwistPage`], [Link one-hot addresses, initial contents and write increments (Chapters 2 and 6).],
   [Fiat–Shamir], [Recursive receipts], [Reconstruct transcript order and budget error across the accepted history (Chapter 18).],
-  [VOLE], [`StreamingVole`], [Authenticate the arithmetic of each certified frame (Chapter 15).],
+  [VOLE], [`StreamingVole`], [Authenticate the arithmetic of each certified frame (Chapter 24).],
 )

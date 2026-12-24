@@ -22,11 +22,11 @@
 
 #show figure.caption: set par(justify: false)
 
-= Shielded value and exchange <ch-dreggfi>
+= The Pool5 program <ch-pool5>
 
 A buyer arrives with 250 units of quote currency and bids for two lots. Only one lot trades. The auction assigns 110 to the seller and returns 140 to the buyer. Now turn off the auction service. Can the seller still collect? Can the buyer spend 12 of the 140 on an inference worker? If the worker submits a claim at the very slot when the buyer may request a refund, what will either of them find after restarting?
 
-DreggFi answers these questions in stages. A *commitment* fixes the contents of a note. A *proof* relates private inputs to proposed public effects. The host that controls the assets has to apply those effects once and keep the resulting claims backed. Finally, a returning wallet has to find its own output and establish that it is still available. We will follow the money through each stage, keeping track of who holds the keys, who sees the amounts and which ledger decides between competing claims.
+#link(<ch-dreggfi>)[Chapter 8] has shielded notes as an account of a ledger that settles on Solana. The same notes came first as a program of their own, `dreggference-program`, with its tree and its vault directly on Solana, and with quotes, orders, an auction and payment channels around it. No public deployment of it runs. It is here for two reasons. The note format is the one that the ledger uses. And the ways to finish alone were worked out on it, with figures from a local bank.
 
 == What a wallet owns
 
@@ -107,79 +107,13 @@ The preimages take 111 and 94 bytes respectively. Each digest takes 32. The reci
 
 An Osaka Anvil exercise makes the distinction tangible. Eight senders each funded two 100-wei inputs and assigned 80 and 70 to two recipients and 50 to a separate change wallet. The fixture kept a separate test credential for change. All 24 wallets found one note apiece, withdrew independently and then found no unspent notes. The vault ended empty. At rate 5, shared submission and publication averaged 4,681,552 gas per external payment. Including all three sets of exits raised the figure to 18,785,201. The denominator stays at 16 payments. The change wallet belongs to the sender. This local run omits the optional rank check. #link(<ch-browser>)[Chapter 19] follows the browser proof and delivery protocol.
 
-== Checking spends across two trees
+== What a proof of innocence establishes
 
-The Devnet daemon mirrors Solana's Pool5 tree and keeps a second tree of outputs settled on the Layerless Spine. `DirectL1` uses opcode 103 and accepts only Pool5 roots. A Spine JoinSplit can select either history. Both real inputs must open against the selected root. If a root belongs to both eligible histories, the request has to name the tree.
-
-#example-box("Eleven held, eight wanted")[
-  A wallet holds six units on Pool5 and five on the Spine. A request for eight fails even with zero fee. Neither tree supplies eight units under a single root. Likewise three notes of three under one root exceed the two-input limit for a payment of eight. A wallet can offer a plan using earlier transfers or consolidation where supported. After each step it must rescan the tree that actually received the outputs.
-]
-
-The daemon rejects duplicate nullifiers and those already in its local spent records. For a spend of Pool5 inputs on the Spine it also probes each on-chain nullifier account. The serving configuration enables this probe. A positive result returns HTTP 409 and an RPC error returns 502. Tests that disable the probe exercise only the local checks.
-
-#figure(
-  kind: image,
-  supplement: [Figure],
-  diagram(
-    spacing: (24pt, 24pt),
-    node-stroke: 0.7pt + luma(60),
-    edge-stroke: 0.8pt + rgb("#1f4e78"),
-    node((0, 0), fill: rgb("#f1f5f9"), inset: 5.5pt, corner-radius: 4pt, width: 112pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Join-split request*\
-      #text(size: 7.0pt)[#dm("pool_root, nf0, nf1")\ route and PoI proofs]
-    ],
-    node((1, 0), fill: rgb("#eef4fa"), inset: 5.5pt, corner-radius: 4pt, width: 118pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Pick input tree*\
-      #text(size: 7.0pt)[which root history holds\ #dm("pool_root")? #dm("Pool5L1") or\ #dm("SpineLeafMirror")]
-    ],
-    node((2, 0), fill: rgb("#fdf8f2"), inset: 5.5pt, corner-radius: 4pt, width: 124pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Unspent checks*\
-      #text(size: 7.0pt)[(a) #dm("nf0 != nf1")\ (b) not cross-layer spent\ (c) not in #dm("spent_nullifiers")]
-    ],
-    node((2, 1), fill: rgb("#f6f2fa"), inset: 5.5pt, corner-radius: 4pt, width: 124pt)[
-      #set par(justify: false, leading: 0.42em)
-      *(d) On-chain probe*\
-      #text(size: 7.0pt)[#dm("pool5_nullifier_pda") exists?\ yes $->$ 409, RPC error $->$ 502]
-    ],
-    node((0, 1), fill: rgb("#f3faf4"), inset: 5.5pt, corner-radius: 4pt, width: 118pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Update mirror*\
-      #text(size: 7.0pt)[append discovery pair\ record both spends\ save local ledger]
-    ],
-    node((1, 1), fill: rgb("#f3f7ee"), inset: 5.5pt, corner-radius: 4pt, width: 112pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Two #dm("SpineBlock") lanes*\
-      #text(size: 7.0pt)[lane 0 · #dm("nf0"), post-state\ lane 1 · #dm("nf1"), tagged digest]
-    ],
-    edge((0, 0), (1, 0), "->"),
-    edge((1, 0), (2, 0), "->"),
-    edge((2, 0), (2, 1), "->", label-side: left, label: text(size: 6.8pt)[L1 in,\ spine out]),
-    edge((2, 1), (1, 1), "->", stroke: 0.85pt + rgb("#2f6b3c"), label-side: right, label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[absent]),
-    edge((1, 1), (0, 1), "->", stroke: 0.85pt + rgb("#2f6b3c"), label-side: right, label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[confirmed]),
-  ),
-  caption: [The daemon processing Pool5 inputs on the Spine. After the assertion transaction confirms, the daemon records the spends and outputs. The two records remain separate from the on-chain Pool5 accounts.],
-) <fig-dual-tree>
-
-The first lane commits to the outputs and memo hash alongside the first nullifier. The second binds that digest and both nullifiers. On confirmation the daemon saves the spends and output discovery pair. On restart it replays the nullifiers and checks that every cross-layer entry appears in the general spent set.
-
-#counterexample-box(
-  "Two writers with different records",
-  [Let Alice settle a Pool5 input on the Spine. Imagine that she now presents a second spend directly to an independent Pool5 consumer. Which account would tell that consumer about the first spend? The daemon's ledger lives outside Pool5. A probe in the other direction can observe a prior spend on Solana, yet it acquires no lock against a later one. A system allowing both writers needs a common authority for spending or an exclusive handoff between them.],
-  src: "dreggfi-devnetd.rs (revision 30062aeaf) · check_inputs_unspent · apply_joinsplit_outputs",
-)
-
-The Spine has a further interval between asserting a tip and finalizing it. The daemon tries an earlier finalization when it asserts again. A quiet market needs someone to act after the deadline and deal with open challenges. Claiming an outbox payment adds a proof and a funded submitter. #link(<ch-operations>)[Chapter 22] follows those obligations across restarts.
-
-=== What a proof of innocence establishes
-
-A proof of innocence (PoI) uses a curator's clean set and the gaps between sorted flagged indices. The first commits to pairs of deposit index and commitment under `DRGPOI/CLN/v1`. The second uses `DRGPOI/GAP/v1` for its endpoints. The daemon's `verify_joinsplit_request` requires two `Qrom128` association proofs in mode `Both`, one per input slot, against the current roots of the selected tree.
+A proof of innocence (PoI) uses a curator's clean set and the gaps between sorted flagged indices. The first commits to pairs of deposit index and commitment under `DRGPOI/CLN/v1`. The second uses `DRGPOI/GAP/v1` for its endpoints. A receiver that asks for innocence requires two association proofs, one per input slot, against the current roots.
 
 To prevent a prover from screening one note and spending another, both proofs for an input compute a common digest. Its 134-byte preimage includes the 14-byte tag, the eight-byte schema `0x504F493500000001` and a fresh salt.
 $ H("DRGLINK/BUS/v1" || "schema"_8 || "cm"_32 || "idx"_8 || "scope"_32 || "dummy"_8 || "salt"_32). $
-The daemon compares the 32-byte result to the corresponding JoinSplit link. The dummy flag binds the zero-value exception across both statements.
+The receiver compares the 32-byte result to the corresponding JoinSplit link. The dummy flag binds the zero-value exception across both statements.
 
 #example-box("A gap-exclusion witness for deposit 23")[
   The circuit compares the shifted index $"idx" + 1$, so that a sentinel `lo = 0` can bound a gap that starts below deposit 0. Suppose the flagged deposits are indices `16` and `39`. Their shifted values `17` and `40`, together with sentinels `0` and $2^(64) - 1$, give gap leaves `(0, 17)`, `(17, 40)`, and `(40, 2^64 - 1)`.
@@ -218,12 +152,6 @@ The schedule uses the endpoint values outside that interval and the starting val
 The fill is a proved statement, and no instruction of the program applies one. Until December 2026 opcodes 99 and 100 did, as a flash loan from the pool: the solver took the sale quantity, traded it and paid the pool back in one transaction. That put the order's terms and both amounts in public instruction data, so the route was removed. Two parties exchange notes without publishing amounts by the paired proofs of opcode 115 above.
 
 The owner can cancel before or at expiry and reclaim after it, both with opcode 101. A cancel uses the same nullifier as a fill of that note would.
-
-=== When the condition is an external payment
-
-The retired Devnet daemon's `/v1/fiat/escrow` handler checked a funding JoinSplit whose first output matches the recomputed initial order commitment. It permitted no public outflow and recorded both outputs in its Spine mirror. It also pinned a committee digest. The configured committee decides which endorsements count. The development default used two of three seats whose keys the daemon could create locally. That setup placed all three keys under one operator.
-
-The claim path checks the endorsed statement against parameters including server, time window, expected payment status, recipient IBAN hash and minimum amount. The claimant cannot appoint a new committee. A successful claim establishes acceptance under that configuration. The bank's handling of the payment and the independence of the endorsers require separate evidence.
 
 == How a batch auction pays two strangers <sec-batch-auction>
 
@@ -361,7 +289,7 @@ The payer generated the chain and knows every preimage. If knowledge of any vali
 
 The default proof supports up to 16 ticks. For unit price $p$, capacity $n$ and claimed tick $k$, the payee receives $k p$ and the buyer recovers $(n-k)p$. The proof uses a zero commitment for an absent output. Only positive notes are appended. A buyer with the original channel opening can try each admissible tick to reconstruct a positive refund against an authenticated commitment, even if the encrypted memo is unreadable. The buyer must still check the channel spend, the actual output's inclusion and the output's own spent status.
 
-A sponsor can resume a saved proof package and encrypted deliveries without the note witness. It needs a compatible frozen key, journal and funded fee payer. The depth-12 PayWord key payload is 2,810,064 bytes, beyond the SBF verifier's 2,790,000-byte threshold for hashing two ordered halves separately. A proof built with the ordinary single host digest can verify locally and fail on the program. In the Devnet snapshot at slot 533,534,691, the direct flash-fill key matched a frozen registration. The private spend, PayWord and direct JoinSplit routes lacked matching registrations there. The following purchase and signed bank exercises use local deployments.
+A sponsor can resume a saved proof package and encrypted deliveries without the note witness. It needs a compatible frozen key, journal and funded fee payer. The depth-12 PayWord key payload is 2,810,064 bytes, beyond the SBF verifier's 2,790,000-byte threshold for hashing two ordered halves separately. A proof built with the ordinary single host digest can verify locally and fail on the program. The following purchase and signed bank exercises use local deployments.
 
 #block(breakable: false)[
 #example-box("One verified token after the auction")[

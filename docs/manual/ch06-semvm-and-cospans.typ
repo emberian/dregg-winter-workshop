@@ -253,7 +253,7 @@ The arithmetic behind the interface affects both prover cost and the verifier a 
   (99pt, 1fr, 1fr),
   [*Substrate*], [*Arithmetic*], [*Example use*],
   [Binary tower], [$F = FF_2[X] slash (X^64 + X^4 + X^3 + X + 1)$\ $E = F[Y] slash (Y^5 + Y^2 + 1)$], [SemVM uses XOR for addition. An extension element has five 64-bit limbs. Carryless multiplication helps compute base-field products.],
-  [Goldilocks], [$p = 2^64 - 2^32 + 1$\ $E = FF_p[X] slash (X^5 - 3)$], [The QSAG quintic extension supports diagonal Frobenius and out-of-domain blinding.],
+  [Goldilocks], [$p = 2^64 - 2^32 + 1$\ $E = FF_p[X] slash (X^5 - 3)$], [The quintic extension supports diagonal Frobenius and out-of-domain blinding.],
   [`Fp61` and `Ring71`], [$p = 127 dot 2^54 + 1$\ $FF_p[X] slash (X^5 - X - 5)$\ $FF_p[X] slash Phi_71(X)$], [OuterLab71 and matrix checks use the transform-friendly arithmetic. The cyclotomic quotient supports lattice constructions and adaptor protocols.],
   [Other rings], [BabyBear $15 dot 2^27 + 1$\ Mersenne $2^61 - 1$\ Pikku uses 49-bit lanes.], [Examples include matrix proof experiments, tree RAM and packed EVM arithmetic respectively.],
 )

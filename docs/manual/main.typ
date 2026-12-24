@@ -10,7 +10,7 @@
   #let navy = rgb("#14374c")
   #let sea = rgb("#16615a")
   #let tag(txt) = text(size: 9pt, weight: "bold", tracking: 0.10em, fill: sea, txt)
-  #grid(columns: (1fr, auto), tag[ARCHITECTURE AND PROTOCOLS], tag[15 DECEMBER 2026])
+  #grid(columns: (1fr, auto), tag[ARCHITECTURE AND PROTOCOLS], tag[24 DECEMBER 2026])
   #v(5pt)
   #line(length: 100%, stroke: 1pt + navy)
   #v(22pt)
@@ -50,11 +50,12 @@
   Wallets and returning processes need enough evidence and authority to finish
   the work after another participant leaves.
 
-  This edition follows those responsibilities from the kernel to browser
-  payments, cross-chain settlement and encrypted inference. It develops
-  proof production as a compilation problem. Worked examples identify
-  the assumptions of each construction, the artifacts a reader can check
-  and the costs that remain after verification.
+  This edition is built around Solana², a ledger that settles on Solana by
+  proofs. It follows the responsibilities above through that ledger: how a
+  batch settles, who orders it, what stays hidden, how a verifier is
+  replaced, and who is paid when every operator is gone. Worked examples
+  identify the assumptions of each construction, the artifacts a reader
+  can check and the costs that remain after verification.
   #v(1fr)
   #line(length: 100%, stroke: 0.55pt + navy)
   #v(6pt)
@@ -82,14 +83,14 @@
 #include "ch05-anchors-syscalls.typ"
 #include "ch06-semvm-and-cospans.typ"
 #include "ch07-zolean-metatheory.typ"
-#include "ch08-dreggfi-value-and-exchange.typ"
+#include "ch08-ledger-and-private-value.typ"
 #include "ch09-naming-and-pq-authmesh.typ"
 #include "ch10-interchain-ptlcs.typ"
-#include "ch11-onion-zktls-and-keygate.typ"
-#include "ch12-qsag-custody-and-credentials.typ"
+#include "ch11-onion-and-witnessed-calls.typ"
+#include "ch12-one-time-keys-and-sealed-orders.typ"
 #include "ch13-verifiable-inference-and-zoda.typ"
 #include "ch14-confidential-and-droplet-tensors.typ"
-#include "ch15-realtime-worlds-and-poa.typ"
+#include "ch15-consensus-and-agents.typ"
 #include "ch16-verification-and-boundaries.typ"
 
 #include "ch17-evidence-compiler.typ"
@@ -98,6 +99,8 @@
 #include "ch20-foreign-execution.typ"
 #include "ch21-paid-computation.typ"
 #include "ch22-operations.typ"
+#include "ch23-pool5-program.typ"
+#include "ch24-realtime-worlds.typ"
 
 #show: appendices
 #include "appA-capability-systems.typ"

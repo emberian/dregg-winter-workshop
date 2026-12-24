@@ -1,6 +1,6 @@
 # Which QSAG work should a DreggOS payment use?
 
-Review of [chapter 12](../manual/ch12-qsag-custody-and-credentials.typ)
+Review of [chapter 12](https://github.com/emberian/dregg-winter-workshop/blob/35e16e214/docs/manual/ch12-qsag-custody-and-credentials.typ)
 against the December 2026 workshop. Start from the decision a verifier
 must make. The word *threshold* appears in several different decisions.
 

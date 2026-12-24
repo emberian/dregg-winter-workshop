@@ -10,7 +10,7 @@ In this local experiment Chrome runs the wallet and direct Plonky3 prover in Web
 
 == The bytes Jo authorizes
 
-The EVM variant of #link(<ch-dreggfi>)[Pool5] keeps the ownership and nullifier derivations. Its note commitment hashes a 143-byte preimage with Keccak-256. The seven bytes `DRGPN5K` precede a 32-byte asset, a 16-byte big-endian amount, a 32-byte owner root, a 32-byte application tag and a fresh 24-byte note salt. The vault uses Keccak-256 for its four-child tree too. The EVM join-split has two inputs and three output slots.
+The EVM variant of #link(<ch-pool5>)[Pool5] keeps the ownership and nullifier derivations. Its note commitment hashes a 143-byte preimage with Keccak-256. The seven bytes `DRGPN5K` precede a 32-byte asset, a 16-byte big-endian amount, a 32-byte owner root, a 32-byte application tag and a fresh 24-byte note salt. The vault uses Keccak-256 for its four-child tree too. The EVM join-split has two inputs and three output slots.
 
 Jo's wallet checks each 1,728-byte descriptor and matches the output owner to it. Jo must still authenticate the descriptor's source. Anyone can generate their own. For each slot the wallet seals the pool scope, action kind and complete note preimage inside a `DRGDISC2` envelope using ML-KEM-1024 and the SDK's TurboSHAKE encrypt-then-MAC construction. The `DRGUMEM1` header plus three ordered 2,126-byte envelopes gives a 6,386-byte memo, even for a withdrawal.
 

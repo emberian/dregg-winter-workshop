@@ -189,7 +189,7 @@ The theorem `ptlc_atomic_extract_or_msis` in `PqPtlcUnboundedHops.lean` uses the
 
 Standard Shamir secret sharing over a prime field $FF_p$ evaluates a degree-$(t-1)$ polynomial $P(X)$ at distinct points $x_1, ..., x_t$ and recovers $P(0)$ by Lagrange interpolation:
 $ P(0) = sum_(i=1)^t P(x_i) product_(j != i) (-x_j) / (x_i - x_j). $
-Look closely at the denominator: Lagrange interpolation requires every pairwise difference $(x_i - x_j)$ to have a multiplicative inverse! Over the ring of 128-bit amounts in Chapter 8, every even difference is a nonunit. To keep each single share private we also need the evaluation points themselves to be units.
+Look closely at the denominator: Lagrange interpolation requires every pairwise difference $(x_i - x_j)$ to have a multiplicative inverse! Over the ring of 128-bit amounts in Chapter 23, every even difference is a nonunit. To keep each single share private we also need the evaluation points themselves to be units.
 
 #example-box([Why Shamir fails mod $2^(128)$ and how $"GR"(2^(128), 5)$ + Hensel lifting fixes it])[
   *1. Failure in $ZZ_(2^(128))$:* Suppose two parties hold shares at $x_1 = 1$ and $x_2 = 3$. Lagrange interpolation needs $(x_2 - x_1)^(-1) = 2^(-1) mod 2^(128)$. No such inverse exists: for any integer $u$, $2 u$ is even and can never be $equiv 1 mod 2^(128)$ (equivalently, $2$ is a zero-divisor since $2 dot 2^(127) equiv 0 mod 2^(128)$). Even choosing ${1, 2, 3}$ forces at least two points to share the same parity by the pigeonhole principle, so ordinary interpolation for arbitrary subsets already faces an obstruction with three parties. Requiring distinct nonzero residues for privacy leaves just one usable point.
@@ -237,6 +237,6 @@ Look closely at the denominator: Lagrange interpolation requires every pairwise 
   [`SecGatedRelease`], [Shamir shares over $FF_(p_(61))$], [Does an accepted condition key decrypt every honest ciphertext? See Chapter 9.],
   [`DRGBLE1`], [Ternary gadget tree], [Which digit and remainder bounds does an extracted collision satisfy? See Chapter 9.],
   [Lattice PTLC], [Signed response differences], [How much room does a pre-signature leave for the next witness? See Chapter 10.],
-  [Galois-ring sharing], [31 nonzero residue classes], [Is every interpolation denominator a unit? See Chapter 8.],
+  [Galois-ring sharing], [31 nonzero residue classes], [Is every interpolation denominator a unit? See Chapter 23.],
   [Bank transition], [1,024 wrapping coordinates], [What bounds the support and coefficients of a false observation? See Chapter 20.],
 )

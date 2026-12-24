@@ -21,7 +21,7 @@ counts alone give no wall-clock deadline.
 
 ### When a reservation becomes a claim
 
-For delegation to independent payees, [the manual, chapter 12](../manual/ch12-qsag-custody-and-credentials.typ#L472)
+For delegation to independent payees, [the manual, chapter 12](../manual/ch12-one-time-keys-and-sealed-orders.typ)
 describes interval accounting over an assumed budget. QSAG's [`TabEscrowState`](../../qsag/crates/qsag-cred/src/tab.rs#L3098)
 registers disjoint intervals for allowances and sub-tabs. It records the
 highest valid voucher per allowance. A cooperative close or a two-phase

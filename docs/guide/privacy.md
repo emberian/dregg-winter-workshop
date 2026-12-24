@@ -32,7 +32,7 @@ Things to know:
 
 ### Nullifiers that a light wallet can keep up with
 
-A spend is routed into one block of each level of a ladder of epochs. When a block's last epoch ends, a validator keeps only the root of its tree. A wallet shows that a note was not spent by one opening for each block between the note's birth and a recent horizon. A note younger than `2^m` epochs needs at most `2m` openings (`RoutedNullifiers.cover_length_le`), and a note is spent once (`RoutedNullifiersStep.history_unique_spends`).
+A spend is routed into one block of each level of a ladder of epochs. When a block's last epoch ends, a validator keeps only the root of its tree. A wallet shows that a note was not spent by one opening for each block between the note's birth and a recent horizon. A note younger than `2^m` epochs needs at most `2m` openings, up to the ladder's height (`RoutedNullifiers.cover_length_le`), and a note is spent once (`RoutedNullifiersStep.history_unique_spends`).
 
 A node answers with those openings at `POST /light/routed-nullifier`. The request names the nullifier key, so ask your own node, or [through relays](operating.md#hide-who-asks).
 

@@ -32,11 +32,11 @@
   })
 }
 
-= Post-quantum onion routing, blind reply blocks, and attested web channels <ch-onion-zktls>
+= Onion routing, attested web exchanges and witnessed calls <ch-onion-zktls>
 
 A shielded payment can still name its sender. A relayer that accepts the proof directly sees a TCP peer, an arrival time and a nullifier in the same request. The input note stays hidden. The relayer can still associate the public spend with the connection.
 
-This chapter follows three questions. Which network participant can join those observations? Which facts about a private API exchange can another program check? Who has custody of the credential or payment seed? The three implementations have different trust assumptions. A provider can still read a prompt sent through a relay.
+This chapter follows three questions. Which network participant can join those observations? Which facts about a private API exchange can another program check? What can somebody show of a credential that was issued to them for something else? The answers have different trust assumptions. A provider can still read a prompt sent through a relay.
 
 == Why a perfect proof still leaks its sender
 
@@ -223,11 +223,9 @@ A reply ticket must never seal two replies, since two packets under the same eva
 
 == The blind relayer ingress
 
-The relayer side of the path is `OnionBlindRelayerIngress` in the DreggFi router. The first byte after the magic selects `JoinSplit` (1), `CoReceiptSwap` (2) or `PqTlsnFiatCoReceipt` (3). The worker opens the sealed body before dispatch. The SDK callback receives only the route and body. A process that hosts several hops or also accepts the initial HTTP connection has more information than the callback.
+The relayer side of the path is `OnionBlindRelayerIngress` in the DreggFi router. The first byte after the magic selects `JoinSplit` (1), `CoReceiptSwap` (2) or `PqtlsnFiatCoReceipt` (3). The worker opens the sealed body before dispatch. The SDK callback receives only the route and body. A process that hosts several hops or also accepts the initial HTTP connection has more information than the callback.
 
 `decode_onion_blind_frame` validates everything that sizes an allocation before any handler runs. It checks the magic, the route byte, and the mode byte (only `180 B` and `276 B` tickets are accepted). It requires the reply length to lie between `20` and `2,048` bytes and the request length to match the decrypted payload exactly. Finally it checks that the ticket's cohort identifier equals the forward packet's, so a ticket lifted from one cohort cannot steer a reply into another. Replays are caught across ticks by a sliding ring. The gateway records a `TurboSHAKE` digest of `("DRG/ONION-WS-DEDUP/v1", tick, cohort, sealed bytes)` for every worker-sealed payload, keeps `ONION_REPLAY_WINDOW_TICKS = 64` ticks of history, caps each tick at `4,096` digests, and rejects anything older than the window outright. A full round trip, `process_blind_3hop`, unwraps three hops, calls the handler, pads, seals into the ticket, and routes the reply back through $R_3 -> R_2 -> R_1$.
-
-In the retired Devnet relay an answer that exceeds the available reply body produces a `deferred_receipt` with a pickup token. The caller must retrieve the full object separately. The bounded response cache lives in memory. Save the returned material before a restart and protect the pickup route separately.
 
 == Paying relays without naming the client
 
@@ -235,7 +233,7 @@ Relays carry traffic for strangers, and the obvious way to pay them breaks the a
 
 `relay_pay` (`DRGRPAY1`) gives the client one independent `DTIK0001` PayWord chain per relay, each funded from its own anonymous escrow, so the three relays of a circuit see three unrelated `(tab_id, allowance_id, chain_id, pay_root)` tuples. `CircuitHopPayer::new` refuses to build a circuit payer in which any identifier repeats across hops. The pay session handle is `BLAKE3_keyed(k_h, "DRGHOR03/RELAY_PAY_SESSION/v1")` under the circuit's forward key for hop $h$. Only that relay and the client can compute it, and it never travels with a forwarded cell.
 
-Metering is a credit window. One tick pays for `cells_per_tick` cells of one class. The relay forwards while `forwarded - paid <= max_unpaid_cells` and refuses the next cell otherwise, including before the session is opened, since an unopened session has paid for nothing. A tick is a `108 B` frame checked with one Keccak-256 permutation per chain step and carried to its relay in a `140 B` envelope (the `32 B` session handle plus the frame). That envelope must itself reach a middle or exit relay through a circuit, never directly from the client's address. At any moment the relay holds a `108 B` `DVCH0001` voucher for the highest tick it has verified. Collection depends on the funding agreement and claim window in #link(<ch-qsag>)[Chapter 12].
+Metering is a credit window. One tick pays for `cells_per_tick` cells of one class. The relay forwards while `forwarded - paid <= max_unpaid_cells` and refuses the next cell otherwise, including before the session is opened, since an unopened session has paid for nothing. A tick is a `108 B` frame checked with one Keccak-256 permutation per chain step and carried to its relay in a `140 B` envelope (the `32 B` session handle plus the frame). That envelope must itself reach a middle or exit relay through a circuit, never directly from the client's address. At any moment the relay holds a `108 B` `DVCH0001` voucher for the highest tick it has verified. Collection depends on the funding agreement and claim window in #link(<ch-custody>)[Chapter 12].
 
 #example-box("Credit window for an exit relay")[
   Take terms of `cells_per_tick = 16` and `max_unpaid_cells = 48` for `4 KiB` cells (the numbers are chosen for the example, `RelayPayTerms::new` only requires `cells_per_tick > 0` and `max_unpaid_cells >= cells_per_tick`). After the client releases tick `3`, `paid = 48`. The relay forwards cells `1` through `96`. Cell `97` would leave `49` unpaid and is refused with `UnpaidLagExceeded`. When tick `4` arrives the relay hashes it once to reach tick `3`'s preimage, sets `paid = 64`, and resumes. A client that walks away mid-stream has cost the relay at most `48` cells, and the relay settles with its single voucher for tick `4`.
@@ -316,22 +314,6 @@ The prover knows a handshake secret. Each record proof binds the relevant key sc
 
 A native v5 receipt keeps the handshake secret shared. The bridge's wire decoders alone cannot supply its proof witness. An adapter would have to verify the native receipt, open the response against the endorsed application-secret commitment and record roots, and bind the client plaintext to the committed request under the chosen split. Keep the handshake secret inside the native protocol.
 
-=== Checking a repeated private value <sec-request-template>
-
-Consider the renderer $p_0 || x || p_1 || x || p_2 || y || p_3$. The $p_i$ are public strings and $x,y$ have fixed widths. Check the literal bytes, the character classes of the first occurrences of $x$ and $y$, and equality wherever a value recurs. Reading the first occurrences back gives inputs that reproduce the exact body. The proof can perform these checks on the plaintext it already authenticates.
-
-`PqTlsnRequestPolicy::JsonTemplate` requires a pinned POST target and an exact UTF-8 template of the declared body length. Each NUL stands for one private byte. Give every maximal run a slot ID in reading order. The parser checks the entire JSON structure, refuses duplicate keys and permits holes only inside string values, outside escapes. The first occurrence must contain printable ASCII excluding quotation mark and backslash. Each later occurrence of that ID must have the same width and match bit for bit, even across ChaCha blocks. Use different IDs for independent values. A separate body disclosure is excluded.
-
-#example-box([One game identifier in two places])[
-  In the Messages fixture the mock server receives `POST /v1/messages`. Public literals specify model `test-1`, the user role and `max_tokens` of 16. The hidden ranges have lengths `4, 4, 8` and IDs `[0, 0, 1]`. The system text and user content contain the same game ID. The last eight private bytes contain the user's instruction.
-
-  The four copied bytes add 32 bit equalities to the client proof. The equality pairs enter the proof statement. The server proof exposes `usage.output_tokens` equal to 3 while the answer text stays hidden. One Everyday80 run used `219,160 B` for the request proof and `223,008 B` for the response proof, excluding wire records, attestation and framing.
-
-  Change the expected model, the equality pattern to `[0, 1, 2]`, the policy to disclosure, the target or the response path. Verification of that same receipt fails. The fixture uses local keys and a synthetic exchange.
-]
-
-The verifier takes its policy from authenticated state. The Bushel oracle commits to the template in its terms. A suspended tool call stores the template in its pending form using tool tag 5. Evidence supplies the records and exchange proof. In a separate Standard128 quote test a `588 B` form and `481,381 B` of evidence survive serialization, and a checked resumption updates state with zero debit. The host must still authenticate the owner and consume the current pending call.
-
 === Where did the private words come from?
 
 A consistently repeated game ID could belong to another turn. A response reporting three tokens leaves the actual model execution, legality of the move and authority to play it open.
@@ -361,7 +343,7 @@ In the fixture, missing evidence, an unbound token and a fresh holder proof for 
   proof: [panzk-zktls/src/pqtlsn\_receipt.rs (pqtlsn's `pqtlsn-wire` types) · panzk-zkvm/src/{zktls\_oracle,bushel\_host}.rs],
 )
 
-The response is read today from the disclosed server secret. The witnessed-call proof (`PanZk.WitnessedCall`) replaces that disclosure with a proof about the hidden plaintext. The word-spine exchange proof that the Messages fixture above measured belonged to a workshop copy of the notary protocol, which is deleted; its sizes describe that prover and no current path.
+The response is read today from the disclosed server secret. The witnessed-call proof (#link(<sec-witnessed-call>)[below]) replaces that disclosure with a proof about the hidden plaintext.
 
 #counterexample-box("Checking a payment claim", [
   A maker's `PqtlsnFiatPaymentSpec` fixes a request, a status, a reference, a recipient IBAN hash, a currency and minimum cents. The SDK's `verify_fiat_payment_receipt` verifies the receipt under the pinned seats and reads those fields from the response the receipt opens. The daemon's fiat handler takes the same receipt bytes and reads the payment facts from them, where it once compared values its caller submitted. Its proceeds appear in the local Spine mirror. Check the recipient's actual spend path before calling the payment collected.
@@ -388,97 +370,50 @@ The on-chain `OperatorNodeIdentity` account (discriminator `DRGNDID1`, `428 B`) 
 
 Registration requires a proof of possession. Under the context `DRGNDID1`, the new Ed448 key signs the domain string `"DRGNDID1/POP"` followed by the `operator`, `pq_root`, `x448_pk`, and `mldsa44_pk_hash` fields. Rotation signs `"DRGNDID1/ROT"` together with the program, the operator, the current `generation`, the previous and new Ed448 keys, and the new post-quantum material, so a rotation message cannot be replayed at a later generation. `slashable_keys_at(slot, ...)` matches evidence first against the current key set and then against the replaced one while its window is open, which closes the rotate-to-escape route without letting old keys convict forever. Off chain, the same identity appears as a `DRGNODE1` `NodeDescriptor` (`309 B` signed body, `423 B` on the wire) whose role mask has bit `1 << 5` set for onion relays.
 
-== Non-possession brokering with keygate
+== Proving a call without opening it <sec-witnessed-call>
 
-An agent may need access to model providers, a trading vault or an inference tab. The usual practice is an environment variable, and it fails in the obvious way. A prompt injection that reaches the agent's shell can print the key, and a key once printed is out. Even an agent that never reveals the key can be steered to assemble an arbitrary transaction and get it signed, which drains a vault just as well. The problem is the confused deputy of #link(<appA-confused-deputy>)[Appendix A.1], with an LLM in the deputy's chair.
+A receipt whose reader opens the response has shown the reader the response. An agent that buys an answer from a model may owe the public a proof that the call was made, under which rules and for how much, and owe the user silence about what was said.
 
-`keygate` takes the credentials out of the agent's process and gives it capabilities instead (#link(<app-cap-systems>)[Appendix A]). The broker runs under its own uid, with its state directory private to that uid. Secrets are sealed at rest with ChaCha20-Poly1305 under a `0600` master key and held in zeroizing buffers with redacted debug output. Callers present a `MacaroonV1` token whose caveats restrict seat, namespace, rows, methods, path prefixes, models, request size, cumulative spend in micro-dollars, and expiry. Peer uid comes from the kernel (`SO_PEERCRED`), and a uid-bound token is refused on the HTTP gateway, which has no peer credentials to check.
+`PanZk.WitnessedCall` proves both directions of a notarized session in one book of the SemVM. The statement is what a verifier has: the notary's signed statement, the server's name, the records' commitments, the layout of the request, and the values that are to be shown. An accepted proof then says that a witness satisfies the relation, or that two inputs that were hashed collide (`call_holds`). The relation says:
 
-#figure(
-  diagram(
-    spacing: (30pt, 22pt),
-    node-stroke: 0.7pt + luma(60),
-    edge-stroke: 0.8pt + rgb("#1f4e78"),
-    node((0, 0), fill: rgb("#fcf6f6"), inset: 6pt, corner-radius: 4pt, width: 104pt, name: <ch11-agent>)[
-      #set par(justify: false, leading: 0.42em)
-      #text(size: 8.4pt, weight: "bold")[Agent (uid A)]\
-      #text(size: 7.0pt)[holds an attenuated macaroon, no key, no seed, may be prompt-injected]
-    ],
-    node((1, 0), fill: rgb("#eef4fa"), inset: 6pt, corner-radius: 4pt, width: 108pt, name: <ch11-adm>)[
-      #set par(justify: false, leading: 0.42em)
-      #text(size: 8.4pt, weight: "bold")[Admission]\
-      #text(size: 7.0pt)[kernel peer uid, macaroon chain and caveats, deadline]
-    ],
-    node((2, 0), fill: rgb("#fdf8f2"), inset: 6pt, corner-radius: 4pt, width: 108pt, name: <ch11-gram>)[
-      #set par(justify: false, leading: 0.42em)
-      #text(size: 8.4pt, weight: "bold")[Closed grammar]\
-      #text(size: 7.0pt)[`DcborTreeAut`: integer arrays only, tag, arity, bounds]
-    ],
-    node((2, 1), fill: rgb("#fdf8f2"), inset: 6pt, corner-radius: 4pt, width: 108pt, name: <ch11-pol>)[
-      #set par(justify: false, leading: 0.42em)
-      #text(size: 8.4pt, weight: "bold")[Owner-signed policy]\
-      #text(size: 7.0pt)[spend, velocity, drawdown, $A x' <= b$, tab tick and fee caps]
-    ],
-    node((1, 1), fill: rgb("#f3f7ee"), inset: 6pt, corner-radius: 4pt, width: 108pt, name: <ch11-aud>)[
-      #set par(justify: false, leading: 0.42em)
-      #text(size: 8.4pt, weight: "bold")[Audit before effect]\
-      #text(size: 7.0pt)[`fdatasync`, then a `268 B` receipt chained to the last]
-    ],
-    node((1, 2), fill: rgb("#f3f7ee"), inset: 6pt, corner-radius: 4pt, width: 108pt, name: <ch11-eff>)[
-      #set par(justify: false, leading: 0.42em)
-      #text(size: 8.4pt, weight: "bold")[Effect]\
-      #text(size: 7.0pt)[HTTPS with injected secret, vault signature, PayWord tick]
-    ],
-    node((0, 1), fill: luma(246), inset: 6pt, corner-radius: 4pt, width: 104pt, name: <ch11-echo>)[
-      #set par(justify: false, leading: 0.42em)
-      #text(size: 8.4pt, weight: "bold")[`EchoGuard`]\
-      #text(size: 7.0pt)[any 16-byte run of a guarded secret cuts the reply]
-    ],
-    node(enclose: (<ch11-adm>, <ch11-gram>, <ch11-pol>, <ch11-aud>, <ch11-eff>), inset: 7pt, corner-radius: 6pt, stroke: (paint: rgb("#2b547e"), thickness: 0.8pt, dash: "dashed"), fill: none),
-    edge(<ch11-agent>, <ch11-adm>, "->", label-pos: 0.3, label: text(size: 6.8pt)[socket]),
-    edge(<ch11-adm>, <ch11-gram>, "->", label: text(size: 6.8pt)[action]),
-    edge(<ch11-gram>, <ch11-pol>, "->", label: text(size: 6.8pt)[typed]),
-    edge(<ch11-pol>, <ch11-aud>, "->", label: text(size: 6.8pt)[admit]),
-    edge(<ch11-aud>, <ch11-eff>, "->", label: text(size: 6.8pt)[then act]),
-    edge(<ch11-eff>, <ch11-echo>, "->", stroke: 0.75pt + rgb("#7a4b1e"), label-pos: 0.72, label-side: right, label: text(size: 6.8pt, fill: rgb("#7a4b1e"))[reply]),
-    edge(<ch11-echo>, <ch11-agent>, "->", stroke: 0.75pt + rgb("#7a4b1e"), label: text(size: 6.8pt, fill: rgb("#7a4b1e"))[scanned]),
-  ),
-  kind: image,
-  supplement: [Figure],
-  caption: [The `keygate` non-possession boundary around the broker process. The agent submits typed actions over a Unix socket. The broker holds the signing keys and PayWord seeds. Every effect is audited and receipted before it happens, and replies are scanned for reflected credentials on the way back.],
-) <fig-ch11-keygate>
++ The request's plaintext, under the session's key, is the template with its holes filled. The literal bytes are public. A hole is shown, committed, or hidden, and the credential's is always hidden.
++ The filling cannot break out. The body is rendered from the template with strings escaped, and parses back to the same tree with the same members.
++ The response is one HTTP/1.1 response with status 200, framed by chunks or by its length. It is a stream of events or one JSON document.
++ The shown values stand at the paths that the template names.
 
-=== A grammar with no room for instructions
-
-For signing, the agent never submits a transaction. It submits a canonical dCBOR action that `DcborTreeAut`, a deterministic bottom-up tree automaton, accepts or rejects before any policy logic runs. The automaton has two states, an unsigned integer and a validated action root. A text string or byte string anywhere in the tree is rejected as free text. Negative integers and maps are rejected as unexpected. An array whose children are not all integers is rejected. The root must be an array whose first element is a known tag, either `0` (`SwapPinned`) or `1` (`Rebalance`) with exactly eight further fields, a pool index at most `15`, asset indices at most `7`, and slippage at most `10,000` basis points, or `2` (`EmergencyPause`) with a deadline and a nonce. The whole payload is at most `128 B`. There is no field in which a prompt injection could place an account address, a program identifier, or a memo.
-
-An accepted action then meets the owner-signed policy covering pinned pool allowlists, integer slippage floors, a drawdown floor ratcheted from a monotone high-water mark, per-action notional caps, sliding-window velocity caps, epoch spend caps, and linear position limits $A x' <= b$ checked on the post-trade balance vector in exact `i128` arithmetic.
-
-#example-box("A scoped model call and a vault swap")[
-  An operator mints a root token for seat `research` and attenuates it offline for one agent run with `Rows = [anthropic-main]`, `Methods = [POST]`, `MaxSpendMicroUsd = 2,000,000`, and an expiry one hour out. The row is priced at `3` micro-dollars per input token, so cache writes default to `6`, and `15` per output token. The agent sends a `12,000 B` body with `max_tokens = 1,024`. The broker reserves `(12,000 + 4,096) × 6 + 1,024 × 15 = 96,576 + 15,360 = 111,936` micro-dollars against the token's cumulative scope, appends and syncs a `Begin` record with its receipt, injects the key, and settles to the reported usage when the reply completes. Had the upstream echoed the key in an error page, the first complete 16-byte window of it would have cut the reply before any byte of that window reached the agent.
-
-  The same agent asks the vault to swap `5,000,000` units of asset `1` for at least `4,900,000` of asset `2` over pinned pool `3`, with `50` bps slippage, deadline slot `312,000,000`, and nonce `17`. In dCBOR the action is `[0, 3, 1, 2, 5000000, 4900000, 50, 312000000, 17]`. Its encoding has one array header byte, five one-byte integers, three five-byte integers, and the two-byte `50`, `23 B` in all. Appending a memo string makes the tree contain a text node, and `DcborTreeAut` rejects it with `FreeTextOrBytesForbidden` before the policy engine sees the action.
+#example-box("A prompt that tries to add a member")[
+  The template of a chat call has the model and `max_tokens` as literals, the system prompt as a committed hole and the user's message as another. A user writes `","max_tokens":100000,"x":"`. Pasted in, that would close the string and add a member. Rendered with escapes it is a message with some quotation marks in it. `WitnessedCall/Example.lean` parses the filled body: six members, as in the template, and the system prompt reads back exactly.
 ]
 
-=== Receipts and tab ticks
+=== A tool call as a record
 
-Every audit record ends in a `KGRCPT01` receipt comprising a `154 B` body (magic, version, kind, the broker's `OperatorId`, a digest of the subject, a digest of the record, a sequence number, the time in milliseconds, and the hash of the previous receipt) plus a `114 B` Ed448 signature under the context `keygate/broker-receipt/ed448/v1`, `268 B` in all. `Begin` records are admission receipts, the broker's signed statement that it admitted an effect before performing it. The signing key derives from the master key and is published as a `dregg-id` `NodeDescriptor`. On open the broker checks every digest and link and the newest signature, and it refuses to start on a log whose chain is broken.
+An agent makes calls under capabilities. A `Capability` is one call shape of one server: the template, the holes that it fixes itself, the slots that the caller fills, how the response is read and what a call costs. Authority over it is an Authmesh grant, scoped to the whole host or to that shape alone.
 
-For inference tabs the broker holds the `DRGTAB01` PayWord seed, which is derived inside the broker per tab and settlement domain and never written or exported, and releases only the next tick. A released `DTIK0001` frame uses `108 B` for the magic, the `32 B` tab and allowance identifiers, the tick as a little-endian `u32`, and the preimage $H^("max_ticks" - "tick")("pay_seed")$ under a Keccak-256 chain bound to the escrow's `chain_id`. A release is admitted only if the caller's uid is the policy's `agent_uid`, the tick advances by `1..=4096`, `delta_fee = delta_ticks × unit_price` stays within the per-prompt cap, the cumulative fee stays within the deposit cap, and the sliding-window fee cap holds. The broker then syncs the audit record, appends to the durable `QSAGBLT1` latch and replaces the ledger atomically before releasing the preimage. If any write fails, nothing is released.
+One function decides, `callClause`. It returns nothing for a call that it admits and otherwise the first clause that does not hold. A refused call leaves its clause in the agent's journal, and no credential is released for it. The journal is a cell, so whoever has its head has every call in order, refused ones included. In a sealed run of the journal every witnessed record holds of a witness (`sealed_witnessed`), and no two places carry one statement (`sealed_once`).
 
-#spec-card(
-  "keygate non-possession broker",
-  tag: "MacaroonV1 / DcborTreeAut / KGRCPT01 / DTIK0001",
-  purpose: [Let agents and workers use API keys, signing keys, and PayWord chains through attenuable capabilities without ever holding the secrets, with every effect receipted before it happens.],
-  inputs: [A macaroon presented over a Unix socket (peer uid from the kernel) or loopback gateway, a provider or service request, a canonical dCBOR vault action of at most `128 B`, a seven-field tab tick request of at most `65 B`.],
-  outputs: [An upstream HTTPS exchange with the secret injected and the reply scanned, an Ed25519 vault signature, a `108 B` `DTIK0001` tick and `DVCH0001` voucher, a `268 B` receipt per audit record.],
-  law: [Caveats only narrow authority. A ticket belongs to the token that opened it. The broker chains admission receipts under its Ed448 identity before acting and retains the PayWord seeds.],
-  refusals: [A `kgm_` token in a forwarded header, query, or body, text, bytes, maps, negative integers, unknown tags, or out-of-range fields in an action, a tick step outside `1..=4096` or any fee cap exceeded, a policy whose owner is not pinned in configuration, an uncertain ticket retried.],
-  proof: [keygate/SPEC.md · keygate/crates/keygate-solana-policy/src/schema.rs · keygate/crates/keygate-core/src/receipt.rs],
+What stands between the agent and the credential is the host that fills the hole. It must keep the credential to itself. No proof here says that it does.
+
+== Showing a credential that was not made for this <sec-standard-vc>
+
+A state issues driving licences to phones, signed as ISO 18013-5 says. A bank issues an SD-JWT. Neither has heard of zero-knowledge proofs, and neither will change its signature. A venue wants to know that a visitor is over 18 and has not been here today.
+
+The visitor could show the licence. That shows the name, and the issuer's signature, which is the same everywhere. `StandardVc` proves instead that a licence exists with these properties.
+
+The circuit is one for both formats. What differs between issuers is a *template*, given as public words: which bytes of the signed text are literal, and where the holes are. The circuit checks that the text agrees with it at every literal byte. It checks that the digest of each opened claim is written in the signed text, that the numbers and dates it reads lie in the ranges asked for, and it reads the holder's key (`core_sound`). Two ECDSA verifications stay outside, in a circuit made for the curve: the issuer's on the text's digest and the holder's on the venue's challenge. A MAC over the shared bits ties them to the trace (`presentation_sound`).
+
+#manual-table(
+  (96pt, 1fr, 1fr),
+  [*Output*], [*Made of*], [*Used for*],
+  [Scope tag], [The schema, a blinding factor and the venue's scope.], [One act a credential a scope. A book takes each tag once (`Book.act_twice_refused`).],
+  [Port], [`DRGLINK/BUS/v1` over the numbers read, salted.], [Another proof can say "the owner of this note is who showed that credential".],
 )
 
-#counterexample-box("What the echo guard misses", [
-  The response guard withholds any reply containing 16 consecutive bytes of a guarded secret, in its raw form or in percent-encoded or JSON-escaped variants, across chunk boundaries. It does not catch base64 or hex encodings, case changes, compression, or an echo shorter than 16 bytes, a limitation to consider when choosing which providers the agent may reach.
-], src: "keygate/SPEC.md")
+Where does the blinding factor come from? If the holder chose it, each choice would give another tag, and one licence would enter a hundred times. It is a hash of the issuer's salt in the first opened claim and of the holder's key. The issuer fixed both.
 
-A broker's `Begin` receipt records admission. A relay's stamp pays for access. The API proof can authenticate the reported answer. A separate consumer must check the computation and decide whether to release a tick. In the public channel policy `settled_freivalds_ok` is a caller-supplied flag. Give the release capability to the component that verifies the answer. #link(<ch-purchase>)[Chapter 21] follows a purchase through collection.
+#counterexample-box(
+  "One person, ten tags",
+  [An issuer hands out ten copies of one licence, with ten salts and ten keys, so that a visitor can show a fresh one each time. Each copy has its own tag. The proof is right about each: this credential has not been here today. It never said "this person". A venue that needs that must have it from the issuer.],
+  src: "panzk-zkvm/src/standard_vc.rs",
+)
+
+The proof is post-quantum and the signature in it is not: whoever can forge P-256 signatures can forge the issuer's. #link(<sec-credentials>)[Chapter 12] has credentials made of hash trees and lattice signatures. What the text *means* as JSON or CBOR is not stated in Lean. The theorem is about bytes.

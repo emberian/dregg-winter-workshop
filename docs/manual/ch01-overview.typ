@@ -94,6 +94,23 @@ the recipient to honor a proposal. The receiver chooses the accepted
 program, source of state, policy and conditions for spending. A cryptographic
 proof can enforce those choices once they have been made explicit.
 
+== What runs today <overview-runs>
+
+The book develops a computer. One part of it is a network that anybody can use: *Solana²*, a ledger that settles on Solana. A vault program there holds the funds and one state root. Payments run in batches. On the public Devnet network the vault takes the state after a batch only with a proof that it checks itself. Around it are a wallet, an explorer, a faucet and a node that anybody can start.
+
+It carries the three questions into practice. *Validity* is the batch's proof. *Ordering* is a sequencer and a committee, or producers drawn by stake. *Recovery* is the rule that a vault whose operators are gone pays everybody out of its last settled state.
+
+#manual-table(
+  (92pt, 1fr, 1fr),
+  [*Standing*], [*What*], [*Where*],
+  [Runs on Devnet], [Accounts under one-time hash keys; batches settled by a proof that Solana checks; deposits, exits, reads from other Solana programs.], [#link(<ch-dreggfi>)[Chapter 8], #link(<ch-operations>)[Chapter 22]],
+  [Runs on one machine, with tests], [Producers drawn by stake, sealed orders, shielded offers against a public pool, programs' accounts that cross and come home, child ledgers, treasuries and contracts that change their circuit on a proof, agents that nobody has the key of.], [Chapters #link(<ch-zolean>)[7], #link(<ch-dreggfi>)[8], #link(<ch-custody>)[12], #link(<ch-poa>)[15]],
+  [Proved, not deployed], [A vault program whose bytes are proved; the last proof; steps across ledgers; accounts whose whole verifier can be replaced.], [Chapters #link(<ch-zolean>)[7], #link(<ch-dreggfi>)[8], #link(<ch-poa>)[15]],
+  [Research], [Confidential and distributed inference, lattice payment channels, much of the recursion.], [Chapters #link(<ch-interchain>)[10], #link(<ch-dreggference>)[13], #link(<ch-confidential-tensors>)[14], #link(<ch-recursion>)[18]],
+)
+
+The Devnet network has one operator, who holds every committee key and can replace the vault's program. Its SOL has no value and nobody outside has audited it. The rest of the book is about what would have to be true for that sentence not to matter.
+
 == Following one turn end to end <treasury-turn>
 
 The treasury example is a design exercise used throughout the book.
@@ -186,9 +203,10 @@ scheme for its claim about who signed.
   [*Starting question*], [*Route through the book*], [*Decisive check*],
   [Who can act?], [#link(<ch-lairs>)[2 · Lairs], #link(<ch-bushels>)[3 · classes], #link(<ch-soonvars>)[4 · pending calls], #link(<ch-anchors>)[5 · ordering].], [Remove the original owner.],
   [What did a proof establish?], [#link(<ch-semvm>)[6 · SemVM], #link(<ch-zolean>)[7 · metatheory], #link(<ch-verification>)[16 · boundaries], #link(<ch-recursion>)[18 · recursion].], [Change the initial state.],
-  [Where did the money go?], [#link(<ch-dreggfi>)[8 · notes], #link(<ch-interchain>)[10 · transfers], #link(<ch-browser>)[19 · browser exits], #link(<ch-foreign>)[20 · foreign execution].], [Withdraw from a fresh process.],
-  [What is disclosed?], [#link(<ch-naming>)[9 · naming], #link(<ch-onion-zktls>)[11 · network and web], #link(<ch-qsag>)[12 · credentials].], [Change the observer.],
-  [Who did the work?], [#link(<ch-dreggference>)[13 · inference], #link(<ch-confidential-tensors>)[14 · confidential computation], #link(<ch-poa>)[15 · agents and worlds], #link(<ch-purchase>)[21 · paid service].], [Separate execution from payment.],
+  [Where did the money go?], [#link(<ch-dreggfi>)[8 · the ledger], #link(<ch-interchain>)[10 · transfers], #link(<ch-browser>)[19 · browser exits], #link(<ch-pool5>)[23 · the Pool5 program].], [Withdraw from a fresh process.],
+  [What is disclosed?], [#link(<ch-naming>)[9 · naming], #link(<ch-onion-zktls>)[11 · network and web], #link(<ch-custody>)[12 · sealed orders and credentials].], [Change the observer.],
+  [Who did the work?], [#link(<ch-dreggference>)[13 · inference], #link(<ch-confidential-tensors>)[14 · confidential computation], #link(<ch-foreign>)[20 · foreign programs], #link(<ch-purchase>)[21 · paid service], #link(<ch-worlds>)[24 · worlds].], [Separate execution from payment.],
+  [Who is in charge?], [#link(<ch-anchors>)[5 · ordering], #link(<ch-custody>)[12 · sealed orders], #link(<ch-poa>)[15 · consensus and agents].], [Take a third of the stake away.],
   [How do I build and run it?], [#link(<ch-compiler>)[17 · compilation] and #link(<ch-operations>)[22 · operation and recovery].], [Replay the same case after an interruption.],
 )
 
