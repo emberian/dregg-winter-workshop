@@ -11,7 +11,8 @@
 set -euo pipefail
 VERSION=1.93.0-dev RELEASE=succinct-1.93.0-64bit
 if command -v rustup > /dev/null && [ "$(rustc +succinct -V 2>/dev/null)" = "rustc $VERSION" ]; then
-  rustup which --toolchain succinct rustc; exit
+  # Where it is, and not where rustup has a link to it: `rustup toolchain link` of that link would make it its own.
+  cd "$(dirname "$(rustup which --toolchain succinct rustc)")"; echo "$(pwd -P)/rustc"; exit
 fi
 case $(uname -sm) in
   "Linux x86_64") host=x86_64-unknown-linux-gnu hash=99e68dd864dd7ee9688333346b428452c705d82a11098e51146389417e0c82c6 ;;
