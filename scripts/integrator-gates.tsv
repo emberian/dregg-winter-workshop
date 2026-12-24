@@ -548,7 +548,7 @@ descriptors	dsig-piop	test:shared_pull	-	-	light	-	-
 descriptors	dsig-piop	test:wots_merkle_wiring	-	-	light	-	-
 descriptors	dsig-piop	test:zk_libra_kronecker	-	-	light	-	-
 descriptors	dsig-piop	test:zk_piop	-	-	light	-	-
-descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	-	light	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	-	heavy	-	-
 descriptors	dsig-realcrypto	test:mldsa65_link	-	a_hidden_message_is_the_one_its_macs_name	heavy	-	--nocapture
 x509-chain	tee-verify-core	lib	-	tests::	light	-	-
 x509-chain	tee-verify-core	test:real_hardware_vectors	-	-	light	-	-
