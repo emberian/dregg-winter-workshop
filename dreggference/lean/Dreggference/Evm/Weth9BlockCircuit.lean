@@ -646,18 +646,32 @@ theorem look_nodup : ∀ {ws : List (Key × Val)} {k : Key} {v : Val}, (ws.map (
     · rw [look_none_of fun e' he' h' => hn.1 (List.mem_map.2 ⟨e', he', h'⟩)]; simp
     · rw [look_nodup hn.2 h]; rfl
 
-/-- **What an accepted batch says**, of its public words. -/
+/-- What a batch's statement hashes: WETH9's deployed bytes (the token's code hash is a constant of
+the circuit), and what the block's statements hash (`BlockTrie.blockSeen`). -/
+def batchSeen (L : List AcctLog) (P T0 : Node) (st st' : State) : List Raw :=
+  code.data.toList :: blockSeen L P T0 st st'
+
+/-- **What an accepted batch says**, of its public words: posted words with the public digest and
+count, the openings the witness spells (`Lg`, `Pb` under the root before, `Pa` with the root after),
+and for every state held by a trie with the root before, the batch run on it; or two of the byte
+strings the statement hashes (`batchSeen`: the openings' nodes, the honest trie's, the touched
+addresses and slots, the states' addresses and codes, WETH9's bytes) have one Keccak-256 digest. -/
 def BatchOk (pubIo : List (BitVec 64)) : Prop :=
-  ∃ (f : Nat → BitVec 64) (m n : Nat),
+  ∃ (f : Nat → BitVec 64) (m n : Nat) (Lg : List AcctLog) (Pb Pa : Node),
     Posted f m n ∧ digestOf (chunksOf m n) f = pubBytes pubIo 3 ∧ pubIo.getD 16 0 = BitVec.ofNat 64 n ∧
+    Opened (pubBytes pubIo 0) Pb Lg ∧ Closed Pb Pa Lg ∧ rootOf Pa = pubBytes pubIo 1 ∧
     let tok := (Sym.pubNat pubIo 2).toAddress
     ∀ (T0 : Node) (st : State), Holds T0 st → rootOf T0 = pubBytes pubIo 0 →
-      Collision ∨ ((st.get tok).code = code ∧
+      Clash (batchSeen Lg Pb T0 st (runs tok (xfers f m n) st)) ∨ ((st.get tok).code = code ∧
         Batch (tokenStore st tok) (xfers f m n) (tokenStore (runs tok (xfers f m n) st) tok) ∧
         (∃ T', Holds T' (runs tok (xfers f m n) st)) ∧
         ∀ U, Holds U (runs tok (xfers f m n) st) → rootOf U = pubBytes pubIo 1)
 
-/-- The state's facts and the batch's rows give the batch. -/
+/-- **The state's facts and the batch's rows give the batch.** For every state held by a trie `T0`
+with the opened root: the token holds WETH9's code, the posted transfers run it in order, and the
+state with the token's storage so moved is held by a trie, every one of which has the root after;
+or two of the byte strings the statement hashes (`batchSeen`, from the openings, `T0` and the two
+states) have one Keccak-256 digest. -/
 theorem batch_of_facts (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true) (f : Nat → BitVec 64) {r0 r1 : Raw}
     {Lg : List AcctLog} {Pb Pa : Node} (ho : Opened r0 Pb Lg) (hcl : Closed Pb Pa Lg) (hr1 : rootOf Pa = r1)
     (hbe : before Lg = (P.B.log w).flatMap entBefore) (haf : after Lg = (P.B.log w).flatMap entAfter)
@@ -669,18 +683,24 @@ theorem batch_of_facts (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true)
     (cv fin : Nat → Nat) (hcv : ∀ k s, P.held[k]? = some s → cv k = (P.T.slot s).vB w (insOf P.B.nIns))
     (hfin : ∀ k s, P.held[k]? = some s → fin k = (P.T.slot s).vA w (insOf P.B.nIns))
     (hmv : Moves f P.m (1 + 3 * P.m) P.steps cv fin) (T0 : Node) (st : State) (hT0 : Holds T0 st) (hr0 : rootOf T0 = r0) :
-    Collision ∨ ((st.get (addrOf w (P.A.a (insOf P.B.nIns)))).code = code ∧
+    Clash (batchSeen Lg Pb T0 st (runs (addrOf w (P.A.a (insOf P.B.nIns))) (xfers f P.m P.n) st)) ∨
+    ((st.get (addrOf w (P.A.a (insOf P.B.nIns)))).code = code ∧
       Batch (tokenStore st (addrOf w (P.A.a (insOf P.B.nIns)))) (xfers f P.m P.n)
         (tokenStore (runs (addrOf w (P.A.a (insOf P.B.nIns))) (xfers f P.m P.n) st) (addrOf w (P.A.a (insOf P.B.nIns)))) ∧
       (∃ T', Holds T' (runs (addrOf w (P.A.a (insOf P.B.nIns))) (xfers f P.m P.n) st)) ∧
       ∀ U, Holds U (runs (addrOf w (P.A.a (insOf P.B.nIns))) (xfers f P.m P.n) st) → rootOf U = r1) := by
-  by_cases hc : Collision
-  · exact .inl hc
+  by_cases nb : Clash (batchSeen Lg Pb T0 st (runs (addrOf w (P.A.a (insOf P.B.nIns))) (xfers f P.m P.n) st))
+  · exact .inl nb
   right
+  have hqs : ∀ x ∈ blockSeen Lg Pb T0 st (runs (addrOf w (P.A.a (insOf P.B.nIns))) (xfers f P.m P.n) st),
+      x ∈ batchSeen Lg Pb T0 st (runs (addrOf w (P.A.a (insOf P.B.nIns))) (xfers f P.m P.n) st) :=
+    fun x hx => List.mem_cons_of_mem _ hx
+  have hq := (covers_blockSeen ..).mono hqs
+  have hq' := (coversAfter_blockSeen ..).mono hqs
   simp only [Plan.okRest, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hP
   obtain ⟨⟨⟨⟨htouch, hsto⟩, hm⟩, hn⟩, hidx⟩ := hP
   generalize hins : insOf P.B.nIns = ins at *
-  generalize htok : addrOf w (P.A.a ins) = tok
+  generalize htok : addrOf w (P.A.a ins) = tok at *
   -- the log is the token's entry
   let sl : List (U256 × Nat × Nat) := slotsLog w P.T ins
   have hslots : P.A.slotsOf w ins = sl := by
@@ -707,7 +727,7 @@ theorem batch_of_facts (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true)
   have hsll : sl.length = P.m := by simp [sl, slotsLog, Plan.m, Plan.held]
   have hnd : ((before Lg).map (·.1)).Nodup := before_keys_nodup ho.addrs ho.slots
   have hagree : ∀ k v, (k, v) ∈ before Lg → view st k = v := fun k v h =>
-    before_agrees ho hT0 (opened_refines ho hT0 hr0 hc) hc k v (look_nodup hnd h)
+    before_agrees nb ho hT0 (opened_refines_in nb ho hT0 hr0 hq.opened hq.honest) hq k v (look_nodup hnd h)
   have hkeys : (sl.map (·.1)).Nodup := by
     rw [hbe] at hnd
     simp only [entBefore, List.map_cons, List.map_map, List.nodup_cons] at hnd
@@ -783,13 +803,13 @@ theorem batch_of_facts (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true)
           simp only [view]
           exact congrArg (fun z : U256 => Val.word z.toNat) this
         · simp only [view, runs_other tok ha]
-  obtain ⟨T', hH, _, hU⟩ := state_after ho hcl hT0 hr0 hc hv
+  obtain ⟨T', hH, _, hU⟩ := state_after_in nb ho hcl hT0 hr0 hq hq' hv
   have hrun : (st.get tok).code = code := by
     have h0 := hagree (.acct tok) (.acct ⟨P.A.nB w ins, P.A.bB w ins, P.A.cB w ins⟩)
       (by rw [hbe]; exact List.mem_cons_self)
     simp only [view, Val.acct.injEq] at h0
     have h1 : kec (st.get tok).code.data.toList = P.A.cB w ins := congrArg AcctW.code h0
-    exact code_eq_of_kec (h1.trans hcode) hc
+    exact code_eq_in nb (hq.codes _ (mem_codeBytes st tok)) (List.mem_cons_self ..) (h1.trans hcode)
   exact ⟨hrun, hB, ⟨T', hH⟩, fun U hU' => (hU U hU').trans hr1⟩
 
 #assert_std_axioms batch_of_facts
@@ -854,7 +874,8 @@ theorem batchBody_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true
     unfold pubBytes
     rw [List.map_append, List.drop_append, List.drop_of_length_le (by simp [hpl]), List.nil_append]
     simp [hpl, List.map_take, List.map_drop]
-  refine ⟨postedOf w L, P.m, P.n, ?_, ?_, ?_, ?_⟩
+  refine ⟨postedOf w L, P.m, P.n, Lg, Pb, Pa, ?_, ?_, ?_, by rw [hpubs 0 (by decide)]; exact ho, hcl,
+    by rw [hpubs 1 (by decide)]; exact hr1, ?_⟩
   · refine ⟨?_, ⟨hm, hn⟩, fun i hi => ?_, fun k h1 h2 => ?_⟩
     · rw [eqLin_sat_iff, WWord.eval_lin, eval_const] at hhead; exact hhead
     · have := (hhold i _ (List.getElem?_eq_getElem (show i < P.held.length from hi))).1
@@ -1008,5 +1029,6 @@ theorem batchKey_sound (bs : ByteArray) {c : Dsig.Compiler.SlabCall.Circuit} (h 
     exact batch_sound P hok hsat
 
 #assert_std_axioms batchKey_sound
+
 
 end Dreggference.Evm.Weth9BlockCircuit

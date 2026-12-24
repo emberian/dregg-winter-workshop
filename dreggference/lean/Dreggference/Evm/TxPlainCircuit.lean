@@ -646,7 +646,7 @@ theorem ins_root {T P P' : Node} {r r' : Raw} {k : List Nat} {v' : Raw}
       · cases hx; exact hv'
       · exact hv k'' x hx
     · unfold rootOf at hr' ⊢; rw [← (refines_enc hr'').2 hst']; exact hr'
-  · exact .inl hc
+  · exact .inl hc.collision
 
 theorem code_toList_nil {acc : Account} (h : acc.code.size = 0) : acc.code.data.toList = [] := by
   rcases acc with ⟨_, _, _, ⟨d⟩⟩
@@ -663,9 +663,6 @@ theorem addrKey_inj {a b : Address} (h : addrKey a = addrKey b) : a = b ∨ Coll
   by_cases hab : a.toBytes = b.toBytes
   · exact .inl (addr_toBytes_inj hab)
   · exact .inr ⟨_, _, hab, hk⟩
-
-theorem addrKey_shape (a : Address) : (addrKey a).length = 64 ∧ Nibs (addrKey a) :=
-  ⟨by rw [addrKey, keyNibs_length, kec_length], keyNibs_nibs _⟩
 
 theorem keyOfNat_addr (a : Address) : keyOfNat a.toNat = addrKey a := by
   rw [keyOfNat, ← addr_toU256_toNat, toU256_toNat, addr_toU256_toBytes, addrKey]
@@ -789,7 +786,7 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
   have held : ∀ a : Address, ∀ v, T.get (addrKey a) = some (some v) → ¬ (state.get a).isEmpty ∧ AcctHeld (state.get a) v := by
     intro a v hv
     by_cases he : (state.get a).isEmpty
-    · rw [(hT.2.1 a he).1] at hv; cases hv
+    · rw [(holds_empty hT he).resolve_right fun c => hcol c.collision] at hv; cases hv
     · obtain ⟨v', hv', hav⟩ := hT.2.2.1 a he
       rw [hv] at hv'; cases hv'
       exact ⟨he, hav⟩
@@ -828,7 +825,7 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
       have htE : (state.get t).isEmpty := Decidable.byContradiction fun hne => by
         obtain ⟨v, hv, _⟩ := hT.2.2.1 t hne
         rw [hv] at hT1t; cases hT1t
-      have hSt := (hT.2.1 t htE).2
+      have hSt := hT.2.1 t htE
       refine ⟨_, T2, c2, v2, r2, g2, acctVal_small _ _ _ _ (by decide) (Sym.pubNat_lt _ _) (kec_length _) hk0,
         htE.1, fun acc hn hc hb hst => ?_⟩
       have hbal : acc.balance.toNat = Sym.pubNat pubIo 5 := by
@@ -890,8 +887,7 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
     · have hs' : a ≠ snd := fun h => hsnE (h ▸ he)
       have ht' : a ≠ t := fun h => htnE (h ▸ he)
       have hc' : a ≠ block.coinbase := fun h => hcnE (h ▸ he)
-      rw [hG3 _ (addrKey_shape a).1, if_neg (kdist _ _ hc'), if_neg (kdist _ _ ht'), if_neg (kdist _ _ hs'),
-        hoth a hs' ht' hc']
+      rw [hoth a hs' ht' hc']
       exact hT.2.1 a (hoth a hs' ht' hc' ▸ he)
     · by_cases hac : a = block.coinbase
       · subst hac
@@ -910,9 +906,18 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
       · rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_neg (kdist _ _ hat), if_neg (kdist _ _ has)]
         rw [hoth a has hat hac] at hne ⊢
         exact hT.2.2.1 a hne
-    · rw [hG3 k hk, if_neg (fun h => hnot _ h.symm), if_neg (fun h => hnot _ h.symm),
-        if_neg (fun h => hnot _ h.symm)]
-      exact hT.2.2.2 k hk hnot
+    · have hks : addrKey snd ≠ k := hnot snd hsnE
+      have hkt : addrKey t ≠ k := hnot t htnE
+      have hkc : addrKey block.coinbase ≠ k := hnot _ hcnE
+      rw [hG3 k hk, if_neg (fun h => hkc h.symm), if_neg (fun h => hkt h.symm), if_neg (fun h => hks h.symm)]
+      refine hT.2.2.2 k hk fun a hne => ?_
+      by_cases has : a = snd
+      · subst has; exact hks
+      by_cases hat : a = t
+      · subst hat; exact hkt
+      by_cases hac : a = block.coinbase
+      · subst hac; exact hkc
+      exact hnot a (by rw [hoth a has hat hac]; exact hne)
   exact ⟨T3, h3, r3⟩
 
 #assert_std_axioms plain_core

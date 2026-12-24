@@ -165,20 +165,33 @@ theorem upd_after {f : Key → Val} {before ws after : List (Key × Val)}
 
 /-! ## Two states with one view -/
 
-theorem code_eq_of_kec {c c' : ByteArray} (h : kec c.data.toList = kec c'.data.toList) (hc : ¬ Collision) :
-    c = c' := by
-  by_cases he : c.data.toList = c'.data.toList
-  · rcases c with ⟨d⟩; rcases c' with ⟨d'⟩
-    simp only at he
-    rw [Array.toList_inj.mp he]
-  · exact absurd ⟨_, _, he, h⟩ hc
+/-- Two codes with one hash are one code, when they are among `Q` and `Q` holds no collision. -/
+theorem code_eq_in {Q : List Raw} (nb : ¬ Clash Q) {c c' : ByteArray} (hq : c.data.toList ∈ Q)
+    (hq' : c'.data.toList ∈ Q) (h : kec c.data.toList = kec c'.data.toList) : c = c' := by
+  have he := kec_inj_in nb hq hq' h
+  rcases c with ⟨d⟩; rcases c' with ⟨d'⟩
+  simp only at he
+  rw [Array.toList_inj.mp he]
 
-theorem isEmpty_congr {x y : Account} (h : acctW x = acctW y) (hc : ¬ Collision) : x.isEmpty ↔ y.isEmpty := by
+theorem code_eq_of_kec {c c' : ByteArray} (h : kec c.data.toList = kec c'.data.toList) (hc : ¬ Collision) :
+    c = c' :=
+  code_eq_in (Q := [c.data.toList, c'.data.toList]) (fun cl => hc cl.collision) (List.mem_cons_self ..)
+    (List.mem_cons_of_mem _ (List.mem_cons_self ..)) h
+
+theorem isEmpty_congr_in {Q : List Raw} (nb : ¬ Clash Q) {x y : Account} (hx : x.code.data.toList ∈ Q)
+    (hy : y.code.data.toList ∈ Q) (h : acctW x = acctW y) : x.isEmpty ↔ y.isEmpty := by
   simp only [acctW, AcctW.mk.injEq] at h
   obtain ⟨hn, hb, hk⟩ := h
-  exact TxEnvelope.isEmpty_iff_fields (U256.toNat_inj _ _ hb) (UInt64.toNat_inj.mp hn) (code_eq_of_kec hk hc)
+  exact TxEnvelope.isEmpty_iff_fields (U256.toNat_inj _ _ hb) (UInt64.toNat_inj.mp hn) (code_eq_in nb hx hy hk)
 
-theorem acctW_empty_iff {x : Account} (hc : ¬ Collision) : x.isEmpty ↔ acctW x = emptyW := by
+theorem isEmpty_congr {x y : Account} (h : acctW x = acctW y) (hc : ¬ Collision) : x.isEmpty ↔ y.isEmpty :=
+  isEmpty_congr_in (Q := [x.code.data.toList, y.code.data.toList]) (fun cl => hc cl.collision)
+    (List.mem_cons_self ..) (List.mem_cons_of_mem _ (List.mem_cons_self ..)) h
+
+/-- An account is empty exactly when its words are the empty account's, when its code and the empty
+code are among `Q` and `Q` holds no collision. -/
+theorem acctW_empty_iff_in {Q : List Raw} (nb : ¬ Clash Q) {x : Account} (hx : x.code.data.toList ∈ Q)
+    (h0 : ([] : Raw) ∈ Q) : x.isEmpty ↔ acctW x = emptyW := by
   constructor
   · rintro ⟨h1, h2, h3⟩
     have hd : x.code.data.toList = [] := by
@@ -189,12 +202,18 @@ theorem acctW_empty_iff {x : Account} (hc : ¬ Collision) : x.isEmpty ↔ acctW 
   · intro h
     simp only [acctW, emptyW, AcctW.mk.injEq] at h
     obtain ⟨hn, hb, hk⟩ := h
-    have hcode : x.code = ByteArray.empty := code_eq_of_kec (c' := .empty) hk hc
+    have hcode : x.code = ByteArray.empty := code_eq_in (c' := .empty) nb hx h0 hk
     refine ⟨by rw [hcode]; rfl, UInt64.toNat_inj.mp hn, U256.toNat_inj _ _ (by rw [hb]; rfl)⟩
 
+theorem acctW_empty_iff {x : Account} (hc : ¬ Collision) : x.isEmpty ↔ acctW x = emptyW :=
+  acctW_empty_iff_in (Q := [x.code.data.toList, []]) (fun cl => hc cl.collision) (List.mem_cons_self ..)
+    (List.mem_cons_of_mem _ (List.mem_cons_self ..))
+
 theorem storageTrie_congr {S : Node} {s s' : Storage} (h : ∀ x, (s.get x).toNat = (s'.get x).toNat)
-    (hS : StorageTrie S s) : StorageTrie S s' :=
-  ⟨hS.1, fun x => by rw [hS.2.1 x, h x], hS.2.2⟩
+    (hS : StorageTrie S s) : StorageTrie S s' := by
+  have e : ∀ x, s.get x = s'.get x := fun x => U256.toNat_inj _ _ (h x)
+  refine ⟨hS.1, fun x hx => ?_, fun k hk hn => hS.2.2 k hk fun x hx => hn x (by rwa [← e x])⟩
+  rw [← e x] at hx ⊢; exact hS.2.1 x hx
 
 theorem storageRootOf_congr {s s' : Storage} {r : Raw} (h : ∀ x, (s.get x).toNat = (s'.get x).toNat)
     (hS : StorageRootOf s r) : StorageRootOf s' r := by
@@ -216,9 +235,9 @@ theorem holds_congr {st st' : State} (h : view st = view st') (hc : ¬ Collision
     have := congrFun h (.acct a); simpa [view] using this
   have hs : ∀ a x, ((st.get a).storage.get x).toNat = ((st'.get a).storage.get x).toNat := fun a x => by
     have := congrFun h (.slot a x); simpa [view] using this
-  refine ⟨hT.1, fun a he => ?_, fun a hne => ?_, hT.2.2.2⟩
-  · have he' := (isEmpty_congr (ha a) hc).mpr he
-    exact ⟨(hT.2.1 a he').1, storageTrie_congr (hs a) (hT.2.1 a he').2⟩
+  refine ⟨hT.1, fun a he => ?_, fun a hne => ?_, fun k hk hn => hT.2.2.2 k hk fun a hne => hn a fun h' =>
+    hne ((isEmpty_congr (ha a) hc).mpr h')⟩
+  · exact storageTrie_congr (hs a) (hT.2.1 a ((isEmpty_congr (ha a) hc).mpr he))
   · have hne' : ¬ (st.get a).isEmpty := fun h' => hne ((isEmpty_congr (ha a) hc).mp h')
     obtain ⟨v, hv, hav⟩ := hT.2.2.1 a hne'
     exact ⟨v, hv, acctHeld_congr (ha a) (hs a) hav⟩

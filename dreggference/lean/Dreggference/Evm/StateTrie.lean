@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Finality.Trie
 import Dreggference.Evm.KeccakBridge
+import Dsig.Prelude.CollisionIn
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -2014,6 +2015,42 @@ inductive Wf : Bool → Node → Prop
 /-- Two distinct byte strings with the same Keccak-256 digest. -/
 def Collision : Prop := ∃ a b : Raw, a ≠ b ∧ kec a = kec b
 
+/-- Two different byte strings among `Q` with one Keccak-256 digest. `Q` lists what the objects of
+a statement hashed; that some two byte strings somewhere have one digest is true by counting. -/
+abbrev Clash (Q : List Raw) : Prop := Dsig.CollisionIn kec Q
+
+theorem Clash.collision {Q : List Raw} (h : Clash Q) : Collision :=
+  let ⟨a, _, b, _, hne, he⟩ := h
+  ⟨a, b, hne, he⟩
+
+theorem kec_inj_in {Q : List Raw} (nb : ¬ Clash Q) {a b : Raw} (ha : a ∈ Q) (hb : b ∈ Q) (h : kec a = kec b) :
+    a = b :=
+  (Dsig.eq_or_collisionIn ha hb h).resolve_right nb
+
+mutual
+/-- The encodings hashed to commit to a trie: every opened node's, the node itself first. (A node
+shorter than 32 bytes stands in its parent unhashed; its encoding is listed all the same.) -/
+def Node.nodes : Node → List Raw
+  | .stub _ => []
+  | .empty => [Node.empty.enc]
+  | .leaf p v => [(Node.leaf p v).enc]
+  | .ext p c => (Node.ext p c).enc :: c.nodes
+  | .branch cs => (Node.branch cs).enc :: Node.nodesKids cs
+def Node.nodesKids : List Node → List Raw
+  | [] => []
+  | c :: cs => c.nodes ++ Node.nodesKids cs
+end
+
+theorem enc_mem_nodes {t : Node} (h : t.isStub = false) : t.enc ∈ t.nodes := by
+  cases t <;> simp_all [Node.nodes, Node.isStub]
+
+theorem nodes_kid : ∀ {cs : List Node} {c : Node}, c ∈ cs → ∀ x ∈ c.nodes, x ∈ Node.nodesKids cs
+  | d :: cs, c, h, x, hx => by
+    rw [Node.nodesKids, List.mem_append]
+    rcases List.mem_cons.mp h with rfl | h
+    · exact .inl hx
+    · exact .inr (nodes_kid h x hx)
+
 /-- A leaf, extension or branch: a node encoded as an RLP list. -/
 def Node.inner : Node → Bool
   | .leaf .. | .ext .. | .branch _ => true
@@ -2127,19 +2164,17 @@ theorem wf_items_eq {s s' : Bool} {P T : Node} (hP : Wf s P) (hT : Wf s' T) (hPi
   rw [enc_inner hPi, enc_inner hTi] at h
   exact rlpList_inj (wf_items hP).1 (wf_items hT).1 (wf_items hP).2.1 (wf_items hT).2.1 h
 
-/-- Equal references: equal encodings, or a Keccak-256 collision. -/
-theorem refOf_eq {a b : Raw} (h : refOf a = refOf b) : a = b ∨ Collision := by
+/-- Equal references are of equal encodings, when the two do not collide. -/
+theorem refOf_eq {Q : List Raw} (nb : ¬ Clash Q) {a b : Raw} (ha : a ∈ Q) (hb : b ∈ Q) (h : refOf a = refOf b) :
+    a = b := by
   unfold refOf at h
   split at h <;> split at h
-  · exact .inl h
+  · exact h
   · next ha _ =>
     have := congrArg List.length h; rw [rlpBytes_32 (kec_length _)] at this; omega
   · next _ hb =>
     have := congrArg List.length h; rw [rlpBytes_32 (kec_length _)] at this; omega
-  · have hw := rlpBytes_inj (by rw [kec_length]; decide) (by rw [kec_length]; decide) h
-    by_cases hab : a = b
-    · exact .inl hab
-    · exact .inr ⟨a, b, hab, hw⟩
+  · exact kec_inj_in nb ha hb (rlpBytes_inj (by rw [kec_length]; decide) (by rw [kec_length]; decide) h)
 
 theorem encKids_getD : ∀ (cs : List Node) (i : Nat),
     (Node.encKids cs).getD i [0x80] = childRef (cs.getD i .empty) (cs.getD i .empty).enc
@@ -2150,48 +2185,51 @@ theorem encKids_getD : ∀ (cs : List Node) (i : Nat),
 theorem encKids_length (cs : List Node) : (Node.encKids cs).length = cs.length := by
   rw [encKids_map]; simp
 
-theorem bind_child {s : Bool} {P T : Node} (hP : Wf s P) (hPi : P.inner = true) (hT : Wf false T)
-    (hnode : P.enc = T.enc → Refines P T ∨ Collision) :
-    childRef P P.enc = childRef T T.enc → Refines P T ∨ Collision := by
+theorem inner_not_stub {t : Node} (h : t.inner = true) : t.isStub = false := by
+  cases t <;> simp_all [Node.inner, Node.isStub]
+
+theorem bind_child {Q : List Raw} (nb : ¬ Clash Q) {s : Bool} {P T : Node} (hP : Wf s P) (hPi : P.inner = true)
+    (hT : Wf false T) (qP : ∀ x ∈ P.nodes, x ∈ Q) (qT : ∀ x ∈ T.nodes, x ∈ Q)
+    (hnode : P.enc = T.enc → Refines P T) :
+    childRef P P.enc = childRef T T.enc → Refines P T := by
   intro h
   rcases wf_false_cases hT with rfl | hTi
   · exact absurd (h.trans (by simp [childRef])) (wf_inner_ref_ne hP hPi)
   · rw [childRef_inner hPi, childRef_inner hTi] at h
-    rcases refOf_eq h with h | h
-    · exact hnode h
-    · exact .inr h
+    exact hnode (refOf_eq nb (qP _ (enc_mem_nodes (inner_not_stub hPi))) (qT _ (enc_mem_nodes (inner_not_stub hTi))) h)
 
 /-- **One level of the trie read back from its encoding.** For an opened path `P` and a trie
-`T` without stubs, both well formed: equal encodings, or equal references, make `P` refine `T`,
-or two distinct opened nodes have one Keccak-256 digest. -/
-theorem bind_aux {s : Bool} {P : Node} (hP : Wf s P) : ∀ {T : Node}, Wf false T →
-    (P.isStub = false → P.enc = T.enc → Refines P T ∨ Collision) ∧
-    (childRef P P.enc = childRef T T.enc → Refines P T ∨ Collision) := by
+`T` without stubs, both well formed, no two of whose nodes have one Keccak-256 digest: equal
+encodings, or equal references, make `P` refine `T`. -/
+theorem bind_aux {Q : List Raw} (nb : ¬ Clash Q) {s : Bool} {P : Node} (hP : Wf s P) (qP : ∀ x ∈ P.nodes, x ∈ Q) :
+    ∀ {T : Node}, Wf false T → (∀ x ∈ T.nodes, x ∈ Q) →
+    (P.isStub = false → P.enc = T.enc → Refines P T) ∧
+    (childRef P P.enc = childRef T T.enc → Refines P T) := by
   induction hP with
   | empty s =>
-    intro T hT
+    intro T hT _
     have key : ∀ (T : Node), Wf false T → [0x80] = childRef T T.enc → Refines .empty T := by
       intro T hT h
       rcases wf_false_cases hT with rfl | hTi
       · exact .empty
       · exact absurd h.symm (wf_inner_ref_ne hT hTi)
-    refine ⟨fun _ h => ?_, fun h => .inl (key T hT (by simpa [childRef] using h))⟩
+    refine ⟨fun _ h => ?_, fun h => (key T hT (by simpa [childRef] using h))⟩
     rcases wf_false_cases hT with rfl | hTi
-    · exact .inl .empty
+    · exact .empty
     · exact absurd (by simpa [Node.enc] using h.symm) (wf_inner_enc_ne hT hTi)
   | @stub d hd =>
-    intro T hT
+    intro T hT _
     refine ⟨fun h => by simp [Node.isStub] at h, fun h => ?_⟩
     simp only [childRef] at h
     rcases wf_false_cases hT with rfl | hTi
     · have := congrArg List.length h; rw [rlpBytes_32 hd] at this; simp at this
-    · refine .inl (.stub ?_ ?_ h.symm)
+    · refine .stub ?_ ?_ h.symm
       · cases T <;> simp_all [Node.inner, Node.isEmpty]
       · intro r' e; subst e; simp [Node.inner] at hTi
   | @leaf s p v hpn hpl hvl =>
-    intro T hT
+    intro T hT qT
     have hP : Wf s (.leaf p v) := .leaf hpn hpl hvl
-    have node : (Node.leaf p v).enc = T.enc → Refines (.leaf p v) T ∨ Collision := by
+    have node : (Node.leaf p v).enc = T.enc → Refines (.leaf p v) T := by
       intro h
       rcases wf_false_cases hT with rfl | hTi
       · exact absurd h (wf_inner_enc_ne hP rfl)
@@ -2203,7 +2241,7 @@ theorem bind_aux {s : Bool} {P : Node} (hP : Wf s P) : ∀ {T : Node}, Wf false 
         obtain ⟨rfl, -⟩ := hp_inj hpn hqn (rlpBytes_inj (by have := hp_length p true; omega)
           (by have := hp_length q true; omega) hi.1)
         rw [rlpBytes_inj (by omega) (by omega) hi.2]
-        exact .inl (.leaf _ _)
+        exact .leaf _ _
       | @ext _ q c hqn _ _ =>
         simp only [encItems, List.cons.injEq] at hi
         have := (hp_inj hpn hqn (rlpBytes_inj (by have := hp_length p true; omega)
@@ -2212,11 +2250,11 @@ theorem bind_aux {s : Bool} {P : Node} (hP : Wf s P) : ∀ {T : Node}, Wf false 
       | @branch _ cs hcs _ =>
         have := congrArg List.length hi
         simp [encItems, encKids_length, hcs] at this
-    exact ⟨fun _ => node, bind_child hP rfl hT node⟩
+    exact ⟨fun _ => node, bind_child nb hP rfl hT qP qT node⟩
   | @ext s p c hpn hpl hc ih =>
-    intro T hT
+    intro T hT qT
     have hP : Wf s (.ext p c) := .ext hpn hpl hc
-    have node : (Node.ext p c).enc = T.enc → Refines (.ext p c) T ∨ Collision := by
+    have node : (Node.ext p c).enc = T.enc → Refines (.ext p c) T := by
       intro h
       rcases wf_false_cases hT with rfl | hTi
       · exact absurd h (wf_inner_enc_ne hP rfl)
@@ -2232,17 +2270,16 @@ theorem bind_aux {s : Bool} {P : Node} (hP : Wf s P) : ∀ {T : Node}, Wf false 
         simp only [encItems, List.cons.injEq, and_true] at hi
         obtain ⟨rfl, -⟩ := hp_inj hpn hqn (rlpBytes_inj (by have := hp_length p false; omega)
           (by have := hp_length q false; omega) hi.1)
-        rcases (ih hc').2 hi.2 with hr | hr
-        · exact .inl (.ext p hr)
-        · exact .inr hr
+        exact .ext p ((ih (fun x hx => qP x (by simp [Node.nodes, hx])) hc'
+          (fun x hx => qT x (by simp [Node.nodes, hx]))).2 hi.2)
       | @branch _ cs hcs _ =>
         have := congrArg List.length hi
         simp [encItems, encKids_length, hcs] at this
-    exact ⟨fun _ => node, bind_child hP rfl hT node⟩
+    exact ⟨fun _ => node, bind_child nb hP rfl hT qP qT node⟩
   | @branch s cs hlen hcs ih =>
-    intro T hT
+    intro T hT qT
     have hP : Wf s (.branch cs) := .branch hlen hcs
-    have node : (Node.branch cs).enc = T.enc → Refines (.branch cs) T ∨ Collision := by
+    have node : (Node.branch cs).enc = T.enc → Refines (.branch cs) T := by
       intro h
       rcases wf_false_cases hT with rfl | hTi
       · exact absurd h (wf_inner_enc_ne hP rfl)
@@ -2258,29 +2295,41 @@ theorem bind_aux {s : Bool} {P : Node} (hP : Wf s P) : ∀ {T : Node}, Wf false 
       | @branch _ cs' hlen' hcs' =>
         simp only [encItems] at hi
         have hk := List.append_cancel_right hi
-        have hr : ∀ i, Refines (cs.getD i .empty) (cs'.getD i .empty) ∨ Collision := by
-          intro i
-          have := congrArg (·.getD i [0x80]) hk
+        refine .branch (hlen.trans hlen'.symm) fun i => ?_
+        by_cases hil : i < 16
+        · have := congrArg (·.getD i [0x80]) hk
           simp only [encKids_getD] at this
-          exact (ih i (hcs' i)).2 this
-        by_cases hc : Collision
-        · exact .inr hc
-        · exact .inl (.branch (hlen.trans hlen'.symm) fun i => (hr i).resolve_right hc)
-    exact ⟨fun _ => node, bind_child hP rfl hT node⟩
+          have kid : ∀ {ds : List Node}, ds.length = 16 → ∀ x ∈ (ds.getD i .empty).nodes, x ∈ (Node.branch ds).nodes := by
+            intro ds hds x hx
+            have hm : ds.getD i .empty ∈ ds := by
+              rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega)]; exact List.getElem_mem _
+            rw [Node.nodes]
+            exact List.mem_cons_of_mem _ (nodes_kid hm x hx)
+          exact (ih i (fun x hx => qP x (kid hlen x hx)) (hcs' i) (fun x hx => qT x (kid hlen' x hx))).2 this
+        · rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega),
+            List.getElem?_eq_none (by omega)]
+          exact .empty
+    exact ⟨fun _ => node, bind_child nb hP rfl hT qP qT node⟩
 
 /-- **An opened path with the root of a trie refines it.** If an opened path `P` (stubs holding
-32-byte digests) and a trie `T` without stubs, both well formed, have the same root, then `P` is
-`T` with some subtrees left as stubs, or two distinct byte strings have one Keccak-256 digest.
-Who discharges the hypotheses: `Wf true P` is the layout of the opened path the prover
+32-byte digests) and a trie `T` without stubs, both well formed, have the same root, and no two of
+their nodes (`Node.nodes`) have one Keccak-256 digest, then `P` is `T` with some subtrees left as
+stubs. Who discharges the hypotheses: `Wf true P` is the layout of the opened path the prover
 supplies; `Wf false T` holds of every trie in Ethereum's shape whose values are shorter than
 `2 ^ 32` bytes (`canon_wf`). -/
-theorem refines_of_root {P T : Node} (hP : Wf true P) (hT : Wf false T) (hPs : P.isStub = false)
-    (h : rootOf P = rootOf T) : Refines P T ∨ Collision := by
-  by_cases he : P.enc = T.enc
-  · exact (bind_aux hP hT).1 hPs he
-  · exact .inr ⟨P.enc, T.enc, he, h⟩
+theorem refines_in {Q : List Raw} (nb : ¬ Clash Q) {P T : Node} (hP : Wf true P) (hT : Wf false T)
+    (hPs : P.isStub = false) (qP : ∀ x ∈ P.nodes, x ∈ Q) (qT : ∀ x ∈ T.nodes, x ∈ Q)
+    (h : rootOf P = rootOf T) : Refines P T := by
+  have hTs : T.isStub = false := by cases hT <;> rfl
+  exact (bind_aux nb hP qP hT qT).1 hPs (kec_inj_in nb (qP _ (enc_mem_nodes hPs)) (qT _ (enc_mem_nodes hTs)) h)
 
-#assert_std_axioms refines_of_root
+theorem refines_of_root {P T : Node} (hP : Wf true P) (hT : Wf false T) (hPs : P.isStub = false)
+    (h : rootOf P = rootOf T) : Refines P T ∨ Clash (P.nodes ++ T.nodes) := by
+  by_cases nb : Clash (P.nodes ++ T.nodes)
+  · exact .inr nb
+  · exact .inl (refines_in nb hP hT hPs (fun _ => List.mem_append_left _) (fun _ => List.mem_append_right _) h)
+
+#assert_std_axioms refines_in refines_of_root
 
 
 /-- Every value the trie holds is shorter than `2 ^ 32` bytes. A storage value is the RLP
@@ -2310,7 +2359,7 @@ theorem canonRoot_wf {n : Nat} {t : Node} (h : CanonRoot n t) (hn : n < 2 ^ 32) 
 /-- **The post-state storage root from the pre-state root.** Let `T` be an account's storage
 trie in the shape Ethereum hashes, and `P` an opened path with `T`'s root. If writes in order
 succeed on `P`, giving `P'`, then `rootOf P'` is the root of every trie in that shape holding
-`T`'s contents updated by the writes, or two distinct byte strings have one Keccak-256 digest.
+`T`'s contents updated by the writes, or two nodes of `P` and `T` have one Keccak-256 digest.
 Who discharges the hypotheses: `CanonRoot n T` and `Vals T` hold of every storage trie Ethereum
 commits to (keys of `n = 64` nibbles, values of at most 33 bytes); `Wf true P`, `P.isStub =
 false` and `rootOf P = rootOf T` are what the circuit for the path checks. -/
@@ -2318,7 +2367,7 @@ theorem storage_root_of_root {n : Nat} {P T : Node} (hT : CanonRoot n T) (hn : n
     (hv : Vals T) (hP : Wf true P) (hPs : P.isStub = false) (hroot : rootOf P = rootOf T)
     {ws : List (List Nat × Nat)} (hws : ∀ w ∈ ws, w.1.length = n ∧ Nibs w.1)
     {P' : Node} (hs : P.storeAll ws = some P') :
-    Collision ∨ ∀ U, CanonRoot n U →
+    Clash (P.nodes ++ T.nodes) ∨ ∀ U, CanonRoot n U →
       (∀ k, k.length = n → U.get k = readAfter ws T.get k) → rootOf P' = rootOf U := by
   rcases refines_of_root hP (canonRoot_wf hT hn hv) hPs hroot with hr | hc
   · exact .inr (storage_root_after hT hr hPs hws hs).2

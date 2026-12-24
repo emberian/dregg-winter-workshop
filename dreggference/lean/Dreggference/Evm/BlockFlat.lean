@@ -209,9 +209,11 @@ theorem block_flat (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w
     rcases refines_of_root ho.wf (canonRoot_wf hT0.1 (by decide) (holds_vals hT0)) ho.open_
         (ho.root.trans hr0.symm) with h | h
     · exact h
-    · exact absurd h hc
+    · exact absurd h.collision hc
   have hbefore : ∀ k v, look ((B.log w).flatMap entBefore) k = some v → view parent.state k = v := by
-    rw [← hbe]; exact before_agrees ho hT0 href hc
+    rw [← hbe]
+    exact before_agrees (Q := blockSeen L P T0 parent.state parent.state) (fun c => hc c.collision) ho hT0 href
+      (covers_blockSeen ..)
   rw [Block.runBody_eq_runStreaming] at hq
   simp only [Body.runStreaming, hdec, bind, Except.bind] at hq
   exact OutStmts.fold_out hc hR c _ (Body.Prefix.init parent.state) q hI hfit OutW.init_holds hbefore hq

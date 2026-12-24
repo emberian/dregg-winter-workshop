@@ -1238,7 +1238,7 @@ theorem write_root {P P' T : Node} (hwf : Wf true P) (hst : P.isStub = false)
   rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst hroot with href | hc
   · refine .inr ⟨refines_get href _ _ hg, fun V hV hVg => ?_⟩
     exact ((storage_root_after hT href hst (by simpa using ⟨hk, hkn⟩) hs).2 V hV hVg).symm
-  · exact .inl hc
+  · exact .inl hc.collision
 
 #assert_std_axioms write_root
 
@@ -1494,7 +1494,7 @@ theorem put_root {P P' T : Node} (hwf : Wf true P) (hst : P.isStub = false) (hst
         rootOf V = rootOf P') := by
   rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst hroot with href | hc
   · exact .inr ⟨refines_get href _ _ hg, fun V hV hVg => (put_root_after hT href hk hkn hs hst' V hV hVg).symm⟩
-  · exact .inl hc
+  · exact .inl hc.collision
 
 #assert_std_axioms put_root
 

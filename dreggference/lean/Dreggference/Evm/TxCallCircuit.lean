@@ -344,17 +344,14 @@ theorem intrinsic_call {rules : ForkRules} (hF : ForkFacts rules) {tx : Jaune.Tr
 /-- `S` is the storage trie of the slot words `f`, as `StateHolds.StorageTrie` for a Jaune
 `Storage`. -/
 def SF (S : Node) (f : U256 → U256) : Prop :=
-  CanonRoot 64 S ∧ (∀ x : U256, S.get (slotKey x.toNat) = some (cell (f x).toNat)) ∧
-    ∀ k, k.length = 64 → (∀ x : U256, slotKey x.toNat ≠ k) → S.get k = some none
+  CanonRoot 64 S ∧ (∀ x : U256, f x ≠ 0 → S.get (slotKey x.toNat) = some (cell (f x).toNat)) ∧
+    ∀ k, k.length = 64 → (∀ x : U256, f x ≠ 0 → slotKey x.toNat ≠ k) → S.get k = some none
 
 theorem sf_iff (S : Node) (st : Storage) : StorageTrie S st ↔ SF S (fun x => st.get x) := Iff.rfl
 
 theorem sf_congr {S : Node} {f g : U256 → U256} (h : SF S f) (hfg : ∀ x, f x = g x) : SF S g := by
   obtain ⟨h1, h2, h3⟩ := h
-  exact ⟨h1, fun x => by rw [← hfg x]; exact h2 x, h3⟩
-
-theorem slotKey_shape (x : U256) : (slotKey x.toNat).length = 64 ∧ Nibs (slotKey x.toNat) := by
-  rw [slotKey_eq]; exact ⟨by rw [keyNibs_length, kec_length], keyNibs_nibs _⟩
+  exact ⟨h1, fun x hx => by rw [← hfg x] at hx ⊢; exact h2 x hx, fun k hk hn => h3 k hk fun x hx => hn x (by rwa [← hfg x])⟩
 
 theorem slotKey_inj {x y : U256} (h : slotKey x.toNat = slotKey y.toNat) (hc : ¬ Collision) : x = y := by
   rw [slotKey_eq, slotKey_eq] at h
@@ -362,6 +359,13 @@ theorem slotKey_inj {x y : U256} (h : slotKey x.toNat = slotKey y.toNat) (hc : �
   by_cases hb : x.toBytes = y.toBytes
   · rw [← U256.toU256_toBytes x, ← U256.toU256_toBytes y, hb]
   · exact absurd ⟨_, _, hb, hk⟩ hc
+
+/-- What a storage trie of `f` holds at a slot's key, without a collision. -/
+theorem sf_get {S : Node} {f : U256 → U256} (h : SF S f) (hc : ¬ Collision) (x : U256) :
+    S.get (slotKey x.toNat) = some (cell (f x).toNat) := by
+  by_cases hx : f x = 0
+  · rw [h.2.2 _ (slotKey_shape x).1 fun y hy e => hy (by rw [slotKey_inj e hc]; exact hx), hx]; rfl
+  · exact h.2.1 x hx
 
 theorem rlp_beBytes_inj {a b : Nat} (ha : a < 2 ^ 256) (hb : b < 2 ^ 256)
     (h : rlpBytes (beBytes a) = rlpBytes (beBytes b)) : a = b := by
@@ -372,9 +376,9 @@ theorem rlp_beBytes_inj {a b : Nat} (ha : a < 2 ^ 256) (hb : b < 2 ^ 256)
 theorem sf_vals {S : Node} {f : U256 → U256} (h : SF S f) : Vals S := by
   intro k v hk
   have hl := StateHolds.shaped_get_length (canonRoot_shaped h.1) k v hk
-  by_cases hx : ∃ x : U256, slotKey x.toNat = k
-  · obtain ⟨x, rfl⟩ := hx
-    rw [h.2.1 x] at hk
+  by_cases hx : ∃ x : U256, f x ≠ 0 ∧ slotKey x.toNat = k
+  · obtain ⟨x, hx0, rfl⟩ := hx
+    rw [h.2.1 x hx0] at hk
     unfold cell at hk
     split at hk
     · cases hk
@@ -382,7 +386,7 @@ theorem sf_vals {S : Node} {f : U256 → U256} (h : SF S f) : Vals S := by
       have := beBytes_length_le 32 (f x).toNat (by simpa using U256.toNat_lt (f x))
       have := rlpBytes_length_le (beBytes (f x).toNat) (by omega)
       omega
-  · rw [h.2.2 k hl (fun x hx' => hx ⟨x, hx'⟩)] at hk; cases hk
+  · rw [h.2.2 k hl (fun x h0 hx' => hx ⟨x, h0, hx'⟩)] at hk; cases hk
 
 /-- **One slot write on a whole storage trie.** An opened path with the root of the storage
 trie of `f`, holding the word `b` at slot `x` and giving `P'` when `a ≠ 0` is written there:
@@ -397,7 +401,7 @@ theorem sf_write {S P P' : Node} {f : U256 → U256} (hS : SF S f) (hc : ¬ Coll
   rcases write_root hwf hst hS.1 (sf_vals hS) hroot hk hkn hg hs with hcol | ⟨hTg, hV⟩
   · exact absurd hcol hc
   have hfx : (f x).toNat = b := by
-    have h1 := hS.2.1 x
+    have h1 := sf_get hS hc x
     rw [hTg] at h1
     unfold cell at h1
     split at h1
@@ -405,15 +409,24 @@ theorem sf_write {S P P' : Node} {f : U256 → U256} (hS : SF S f) (hc : ¬ Coll
     · exact (rlp_beBytes_inj hb (U256.toNat_lt _) (Option.some.inj (Option.some.inj h1))).symm
   obtain ⟨S', hput, _, hget⟩ := store_shaped (canonRoot_shaped hS.1) hk hkn a
   have hc' : CanonRoot 64 S' := store_canonRoot hS.1 hk hkn hput
-  refine ⟨hfx, S', ⟨hc', fun y => ?_, fun k hk' hno => ?_⟩, ?_⟩
+  have hxa : (if x = x then Nat.toU256 a else f x) ≠ 0 := by
+    rw [if_pos rfl]; intro h0; apply ha0
+    rw [← U256.toNat_toU256_of_lt ha, h0]; rfl
+  refine ⟨hfx, S', ⟨hc', fun y hy0 => ?_, fun k hk' hno => ?_⟩, ?_⟩
   · rw [hget _ (slotKey_shape y).1]
     show _ = some (cell (if y = x then Nat.toU256 a else f y).toNat)
     by_cases hy : y = x
     · subst hy
       rw [if_pos rfl, if_pos rfl, if_neg ha0]
       unfold cell; rw [U256.toNat_toU256_of_lt ha, if_neg ha0]
-    · rw [if_neg (fun h => hy (slotKey_inj h hc)), if_neg hy]; exact hS.2.1 y
-  · rw [hget k hk', if_neg (fun h => hno x h.symm)]; exact hS.2.2 k hk' hno
+    · rw [if_neg (fun h => hy (slotKey_inj h hc)), if_neg hy]
+      exact hS.2.1 y (by simpa [hy] using hy0)
+  · have hkx : slotKey x.toNat ≠ k := hno x hxa
+    rw [hget k hk', if_neg (fun h => hkx h.symm)]
+    refine hS.2.2 k hk' fun y hy e => ?_
+    by_cases hyx : y = x
+    · subst hyx; exact hkx e
+    · exact hno y (by simpa [hyx] using hy) e
   · exact hV S' hc' fun k hk' => by rw [hget k hk']; simp [readAfter]
 
 /-! ## The slot chain, on values -/
@@ -1358,7 +1371,7 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
       ¬ (state.get a).isEmpty ∧ AcctHeld (state.get a) v := by
     intro a v hv
     by_cases he : (state.get a).isEmpty
-    · rw [(hT.2.1 a he).1] at hv; cases hv
+    · rw [(holds_empty hT he).resolve_right fun c => hcol c.collision] at hv; cases hv
     · obtain ⟨v', hv', hav⟩ := hT.2.2.1 a he
       rw [hv] at hv'; cases hv'
       exact ⟨he, hav⟩
@@ -1448,8 +1461,7 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
     · have hs' : a ≠ snd := fun h => hsnE (h ▸ he)
       have ht' : a ≠ t := fun h => htnE (h ▸ he)
       have hc' : a ≠ block.coinbase := fun h => hcnE (h ▸ he)
-      rw [hG3 _ (addrKey_shape a).1, if_neg (kdist _ _ hc'), if_neg (kdist _ _ ht'), if_neg (kdist _ _ hs'),
-        hoth a hs' ht' hc']
+      rw [hoth a hs' ht' hc']
       exact hT.2.1 a (hoth a hs' ht' hc' ▸ he)
     · by_cases hac : a = block.coinbase
       · subst hac
@@ -1469,9 +1481,18 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
       · rw [hG3 _ (addrKey_shape _).1, if_neg (kdist _ _ hac), if_neg (kdist _ _ hat), if_neg (kdist _ _ has)]
         rw [hoth a has hat hac] at hne ⊢
         exact hT.2.2.1 a hne
-    · rw [hG3 k hk, if_neg (fun h => hnot _ h.symm), if_neg (fun h => hnot _ h.symm),
-        if_neg (fun h => hnot _ h.symm)]
-      exact hT.2.2.2 k hk hnot
+    · have hks : addrKey snd ≠ k := hnot snd hsnE
+      have hkt : addrKey t ≠ k := hnot t htnE
+      have hkc : addrKey block.coinbase ≠ k := hnot _ hcnE
+      rw [hG3 k hk, if_neg (fun h => hkc h.symm), if_neg (fun h => hkt h.symm), if_neg (fun h => hks h.symm)]
+      refine hT.2.2.2 k hk fun a hne => ?_
+      by_cases has : a = snd
+      · subst has; exact hks
+      by_cases hat : a = t
+      · subst hat; exact hkt
+      by_cases hac : a = block.coinbase
+      · subst hac; exact hkc
+      exact hnot a (by rw [hoth a has hat hac]; exact hne)
   exact ⟨T3, h3, r3⟩
 
 #assert_std_axioms call_root

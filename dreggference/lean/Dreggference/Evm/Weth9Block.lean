@@ -227,14 +227,17 @@ theorem shaped_get_some {n : Nat} {t : Node} (h : Shaped n t) : ∀ k, ∃ r, t.
 trie, or Keccak-256 has a collision. -/
 theorem eq_of_root {A B : Node} (hA : CanonRoot 64 A) (hAv : Vals A) (hB : CanonRoot 64 B)
     (hBv : Vals B) (h : rootOf A = rootOf B) : Collision ∨ A = B := by
-  by_cases he : A.enc = B.enc
-  · rcases (bind_aux (canonRoot_wf hA (by decide) hAv) (canonRoot_wf hB (by decide) hBv)).1
-      (canonRoot_not_stub hA) he with hr | hc
-    · refine .inr (canonRoot_unique hA hB fun k _ => ?_)
-      obtain ⟨r, hr'⟩ := shaped_get_some (canonRoot_shaped hA) k
-      rw [hr', refines_get hr k r hr']
-    · exact .inl hc
-  · exact .inl ⟨A.enc, B.enc, he, h⟩
+  by_cases nb : Clash (A.nodes ++ B.nodes)
+  · exact .inl nb.collision
+  have hAs := canonRoot_not_stub hA
+  have hBs := canonRoot_not_stub hB
+  have he : A.enc = B.enc := kec_inj_in nb (List.mem_append_left _ (enc_mem_nodes hAs))
+    (List.mem_append_right _ (enc_mem_nodes hBs)) h
+  have hr := (bind_aux nb (canonRoot_wf hA (by decide) hAv) (fun _ => List.mem_append_left _)
+    (canonRoot_wf hB (by decide) hBv) (fun _ => List.mem_append_right _)).1 hAs he
+  refine .inr (canonRoot_unique hA hB fun k _ => ?_)
+  obtain ⟨r, hr'⟩ := shaped_get_some (canonRoot_shaped hA) k
+  rw [hr', refines_get hr k r hr']
 
 /-! ## Reads after writes -/
 
