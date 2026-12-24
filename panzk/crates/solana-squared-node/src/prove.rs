@@ -24,12 +24,12 @@ use dsig_field::keccak::digest50_framed;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::step::l1::ROOMS;
-use panzk_zkvm::solana_squared::step::step_book;
+use panzk_zkvm::solana_squared::step::{ProvingTape, step_book};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{decode_hex_exact, load_ed25519_signing_key, profile_named};
-use crate::core::{execute_prover_job, prove_batch};
+use crate::core::{execute_prover_job, l1_opening, prove_batch};
 use crate::wire::{PeerId, ProverJob, ProverOutput};
 
 pub const LEASE_PATH: &str = "/v1/prover/lease";
@@ -255,8 +255,9 @@ pub fn run(all: &[Outside], gpu: bool, idle: Option<Duration>) -> Result<(), Str
 
 // --- What a machine is good for ---
 
-/// Prove a batch that fills `room`, for the committee and for L1, `runs` times each, and print how long each took: with its check, as a job does.
-pub fn bench(room: &str, gpu: bool, runs: u32) -> Result<(), String> {
+/// Prove a batch that fills `room`, for the committee and for L1, `runs` times each, as a network of `profile` asks for them, and print how long each took: with its
+/// check, as a job does.
+pub fn bench(room: &str, profile: BinZkProfile, gpu: bool, runs: u32) -> Result<(), String> {
     let full = ROOMS.iter().find(|r| r.0 == room).ok_or_else(|| format!("{room}: no such room"))?.1.full().map_err(|e| format!("{e:?}"))?;
     let tape = full.proving_tape();
     let ms = |f: &dyn Fn() -> Result<usize, String>| -> Result<(), String> {
@@ -267,21 +268,22 @@ pub fn bench(room: &str, gpu: bool, runs: u32) -> Result<(), String> {
         }
         Ok(())
     };
-    println!("{room}: {} actions, {}", tape.acts, if gpu { "on the GPU" } else { "without a GPU" });
+    let (opening, threads) = (l1_opening(profile, room), dsig_field::par::threads());
+    println!("{room}: {} actions, in a network of the profile {profile:?}, on {threads} threads{}", tape.acts, if gpu { " and the GPU" } else { "" });
     println!("  for the committee");
-    ms(&|| prove_batch(&tape, BinZkProfile::Standard128, gpu).map(|p| p.proof.to_bytes().len()))?;
-    println!("  for L1 (the first has the room's counts to make)");
-    let job = ProverJob::L1TransparentSpan {
-        job_id: 0,
-        first_seq: 0,
-        last_seq: 0,
-        room_name: room.into(),
-        tape_wire_hex: hex::encode(crate::wire::encode_proving_tape(&tape)),
-    };
-    ms(&|| match execute_prover_job(&job, BinZkProfile::Standard128, 0, gpu)? {
+    ms(&|| prove_batch(&tape, profile, gpu).map(|p| p.proof.to_bytes().len()))?;
+    println!("  for L1, {:?} at rate 2^-{} (the first has the room's counts to make)", opening.target, opening.shape.log_inv_rate);
+    ms(&|| prove_l1(room, &tape, profile, gpu))
+}
+
+/// Do the job of proving `tape` for L1 in `room`: the bytes of the proof.
+fn prove_l1(room: &str, tape: &ProvingTape, profile: BinZkProfile, gpu: bool) -> Result<usize, String> {
+    let tape_wire_hex = hex::encode(crate::wire::encode_proving_tape(tape));
+    let job = ProverJob::L1TransparentSpan { job_id: 0, first_seq: 0, last_seq: 0, room_name: room.into(), tape_wire_hex };
+    match execute_prover_job(&job, profile, 0, gpu)? {
         ProverOutput::L1TransparentSpan { proof_words, .. } => Ok(8 * proof_words.len()),
         _ => Err("another job's proof".into()),
-    })
+    }
 }
 
 #[cfg(test)]
