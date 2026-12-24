@@ -163,7 +163,7 @@ Set `onion_bind_addr` and `onion_key_file` in the node's file; it needs both or 
 
 ## Upgrade
 
-A network keeps its ledger for life. The ledger's name, which every account's owner signs, has the digest of the **step book** in it: the program that says what a batch may do. A build with another book makes another ledger of the same vault. Its proofs settle nothing there, and its nodes would refuse every signature that wallets make for the network. So ask the new binary before you stop the old one:
+A network keeps its ledger for life. The ledger's name, which every account's owner signs, has the digest of the **step book** in it: the program that says what a batch may do. The vault's address is of the book too, through its namespace. A build with another book makes another ledger of the same vault. Its proofs settle nothing there, and its nodes would refuse every signature that wallets make for the network. So ask the new binary before you stop the old one:
 
 ```sh
 <new>/solana-squared check --config <dir>/sequencer.toml

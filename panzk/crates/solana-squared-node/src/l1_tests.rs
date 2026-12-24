@@ -1506,17 +1506,11 @@ fn a_vault_of_another_ledger_is_not_the_networks() {
 
 #[test]
 fn a_vault_ends_only_at_a_time_it_named() {
-    let c = Counting::new();
-    // The same vault under a ledger without the programs.
-    let plain = {
-        let mut m = NetworkManifest { programs: vec![], ..c.n.manifest.clone() };
-        m.name_ledger().unwrap();
-        m
-    };
-    let of = |execution, wind_slots| NetworkManifest { execution, wind_slots, ..plain.clone() };
-    let open = |m: &NetworkManifest| bootstrap_l1(m, &program(), &c.n.keys);
+    let (c, plain) = (Counting::new(), net());
+    let of = |execution, wind_slots| NetworkManifest { execution, wind_slots, ..plain.manifest.clone() };
+    let open = |m: &NetworkManifest| bootstrap_l1(m, &program(), &plain.keys);
     let whole = NetworkManifest { wind_slots: 0, ..c.n.manifest.clone() };
-    let l = open(&whole).unwrap();
+    let l = bootstrap_l1(&whole, &program(), &c.n.keys).unwrap();
     assert_eq!(l.observe_vault().unwrap().wind_slots, 0);
     l.warp_slots(1 << 40).unwrap();
     refused(l.execute_action(&L1Action::WindOut), STATE);

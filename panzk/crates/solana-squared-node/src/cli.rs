@@ -24,6 +24,7 @@ use solana_address::Address as Pubkey;
 use crate::slots::Seating;
 use crate::markets::MarketsConfig;
 use crate::config::{
+    ledger_code, namespace_of,
     load_secret_32,
     ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, RoleConfig, RoleKind, write_secret_0600,
 };
@@ -394,6 +395,8 @@ impl LocalnetAction {
 /// The room that `keygen` makes a vault for whose batches L1 checks proofs of: the smallest that takes every kind of entry of L1's queue. A vault whose proofs
 /// had no room for one kind would stop for good at the first of it.
 pub(crate) const ROOM: &str = "open";
+/// The profile of a network's proofs.
+const PROFILE: &str = "everyday80";
 
 /// The ways of settling that `keygen` makes a vault for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -898,7 +901,8 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     };
     let members = (0..n).map(member).collect::<Result<Vec<_>, String>>()?;
 
-    let namespace = fresh_secret()?;
+    let salt = fresh_secret()?[..8].try_into().expect("8 bytes");
+    let namespace = namespace_of(salt, &ledger_code(&o.execution, PROFILE, &o.programs)?);
     let vault = vault_address(&program_id, &authority, &namespace);
     let addresses: Vec<[u8; 32]> = members.iter().map(|(k, _)| k.verifying_key().to_bytes()).collect();
     let roster = Handoff {
@@ -989,7 +993,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         max_rounds: o.max_rounds,
         max_seqs_per_epoch: o.max_seqs,
         first_epoch_seqs: o.first_epoch,
-        profile: "everyday80".into(),
+        profile: PROFILE.into(),
         execution: o.execution.clone(),
         handoff_hex: hex::encode(roster.to_bytes()),
         chain_digest_hex: String::new(),

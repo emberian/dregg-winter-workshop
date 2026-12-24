@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use dsig_binfield::BinZkProfile;
+use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::crossing::strict_elf;
 use dsig_solana_wire::bridge_vault::{HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff};
 use ed25519_dalek::SigningKey;
@@ -15,7 +16,7 @@ use panzk_zkvm::solana_squared::economics::{Prices, Risk};
 use panzk_zkvm::sbpf_zk_exec::SbpfVersion;
 use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, RENT, Reserved};
 use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
-use panzk_zkvm::solana_squared::evidence::{Chain, StepChain};
+use panzk_zkvm::solana_squared::evidence::{Chain, StepChain, World};
 use panzk_zkvm::solana_squared::solana_key;
 use panzk_zkvm::solana_squared::step::{self, wide};
 use serde::{Deserialize, Serialize};
@@ -120,6 +121,8 @@ pub struct NetworkManifest {
     pub program_id_hex: String,
     pub vault_address_hex: String,
     pub authority_pubkey_hex: String,
+    /// What the vault's address is made of beside the program and the authority. It is of the ledger's code ([`namespace_of`]), so the address names the step book, the profile and the
+    /// programs, whatever L1 checks of the batches.
     pub namespace_hex: String,
     pub dregg_mint_hex: String,
     pub bond_account_hex: String,
@@ -192,6 +195,46 @@ pub struct NetworkManifest {
 pub fn decode_hex_exact<const N: usize>(field: &str, s: &str) -> Result<[u8; N], String> {
     let bytes = hex::decode(s.trim()).map_err(|e| format!("{field}: invalid hex ({e})"))?;
     bytes.try_into().map_err(|v: Vec<u8>| format!("{field}: expected {N} bytes, got {}", v.len()))
+}
+
+/// The namespace of a vault for a ledger of the code `code` ([`StepChain::code`]): 8 bytes that tell apart vaults of one authority, and 24 of a digest of them and the code. L1 keeps it in the
+/// vault, whose address is of it, and so every header, deposit and entry that names the vault names the code.
+pub(crate) fn namespace_of(salt: [u8; 8], code: &[u8; 50]) -> [u8; 32] {
+    let mut n = [0; 32];
+    n[..8].copy_from_slice(&salt);
+    n[8..].copy_from_slice(&digest50_framed(b"solana-squared.namespace/v1", &[&salt, code])[..24]);
+    n
+}
+
+/// [`StepChain::code`] of a ledger that this program makes: of its step book, the profile and the Solana programs.
+pub(crate) fn ledger_code(execution: &L1ExecutionKind, profile: &str, programs: &[ProgramEntry]) -> Result<[u8; 50], String> {
+    let solana = chain_of([0; 50], execution, profile_named(profile), programs)?;
+    let of = StepChain { id: [0; 50], profile: profile_named(profile), solana: solana.as_ref().map(Chain::digest), floors: None };
+    let mut world = World::default();
+    world.chains.extend(solana.map(|c| (c.digest(), c)));
+    of.code(&world).ok_or_else(|| "a ledger of programs that are not here".into())
+}
+
+/// The configuration by which the ledger `id` runs `programs`; `None` when there are none.
+fn chain_of(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {
+    if programs.is_empty() {
+        return Ok(None);
+    }
+    if *execution != L1ExecutionKind::CommitteeFastPath {
+        return Err("programs for a ledger whose batches L1 runs or checks itself".into());
+    }
+    let mut deployed: Vec<([u8; 32], Program)> = Vec::new();
+    for p in programs {
+        let (address, elf) = (decode_hex_exact("programs.address_hex", &p.address_hex)?, p.elf()?);
+        let (code, data, entry) = strict_elf(&elf).ok_or_else(|| format!("the program {} is not of SBPF version 3", p.address_hex))?;
+        if deployed.iter().any(|d| d.0 == address) {
+            return Err(format!("the program {} is named twice", p.address_hex));
+        }
+        let code = code.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
+        deployed.push((address, Program::new(SbpfVersion::V3, code, entry as usize, data.to_vec())));
+    }
+    let programs = Programs { deployed, token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: RENT };
+    Ok(Some(Chain { id, assets: Default::default(), bridged: Default::default(), programs, profile }))
 }
 
 impl ProgramEntry {
@@ -338,6 +381,17 @@ impl NetworkManifest {
                 hex::encode(step::step_book().book_digest()),
             ));
         }
+        // The manifest is a file. The vault's address is not: it is of the ledger's code.
+        let (namespace, vault) = (self.namespace()?, self.vault_address()?);
+        let ours = namespace_of(namespace[..8].try_into().expect("8 bytes"), &ledger_code(&self.execution, &self.profile, &self.programs)?);
+        if namespace != ours || crate::l1::vault_address(&self.program_id()?, &self.authority_pubkey()?, &namespace) != vault {
+            return Err(format!(
+                "another ledger than the vault's: the vault {} would be at the namespace {} of its authority for this program's step book and the manifest's profile and programs, and the manifest has {}",
+                hex::encode(vault),
+                hex::encode(ours),
+                hex::encode(namespace),
+            ));
+        }
         Ok(chain)
     }
 
@@ -364,24 +418,7 @@ impl NetworkManifest {
 
     /// The configuration by which the ledger runs Solana programs; `None` when the manifest names none.
     pub fn solana_chain(&self) -> Result<Option<Chain>, String> {
-        if self.programs.is_empty() {
-            return Ok(None);
-        }
-        if self.execution != L1ExecutionKind::CommitteeFastPath {
-            return Err("programs for a ledger whose batches L1 runs or checks itself".into());
-        }
-        let mut deployed: Vec<([u8; 32], Program)> = Vec::new();
-        for p in &self.programs {
-            let (address, elf) = (decode_hex_exact("programs.address_hex", &p.address_hex)?, p.elf()?);
-            let (code, data, entry) = strict_elf(&elf).ok_or_else(|| format!("the program {} is not of SBPF version 3", p.address_hex))?;
-            if deployed.iter().any(|d| d.0 == address) {
-                return Err(format!("the program {} is named twice", p.address_hex));
-            }
-            let code = code.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
-            deployed.push((address, Program::new(SbpfVersion::V3, code, entry as usize, data.to_vec())));
-        }
-        let programs = Programs { deployed, token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: RENT };
-        Ok(Some(Chain { id: solana_key(&self.vault_address()?), assets: Default::default(), bridged: Default::default(), programs, profile: self.bin_profile() }))
+        chain_of(solana_key(&self.vault_address()?), &self.execution, self.bin_profile(), &self.programs)
     }
 
     pub fn genesis_ledger(&self) -> Result<step::Ledger, String> {

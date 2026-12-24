@@ -101,6 +101,14 @@ fn a_program_with_another_book_does_not_begin_on_a_network() {
     };
     names_both(rt.block_on(crate::faucet::run(faucet)).unwrap_err());
     names_both(theirs.cipherclerk_network_json().unwrap_err());
+    // A manifest that somebody wrote this program's names into is still of a vault of the other book: the address says so.
+    let salt = [7; 8];
+    let namespace = crate::config::namespace_of(salt, &[9; 50]);
+    let vault = vault_address(&mine.program_id().unwrap(), &mine.authority_pubkey().unwrap(), &namespace);
+    let mut renamed = NetworkManifest { namespace_hex: hex::encode(namespace), vault_address_hex: hex::encode(vault), ..mine.clone() };
+    renamed.name_ledger().unwrap();
+    let e = renamed.step_chain().unwrap_err();
+    assert!(e.contains("another ledger than the vault's") && e.contains(&renamed.namespace_hex), "{e}");
     // The program that made it does begin.
     crate::core::NodeCore::open(&RoleConfig::load(&made.light_client).unwrap(), &mine).unwrap();
 }
