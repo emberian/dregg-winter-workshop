@@ -31,11 +31,15 @@ How a question is answered, the first that fits:
   shared     Somebody's identical question is waiting or running: one run, both read it.
   together   Several lanes wait for a type check of the same crate with changes to different files: one run with all of
              them; only when that is red does each go by itself.
-  run        In a private copy-on-write view of the newest snapshot, in turn: three short questions and four long ones
-             at once (two while the integrator emits), by what each took before. The shorter first, the lanes ember named critical before others (`critical`), a lane that
-             asks the same thing over and over last, and a minute of waiting counts as a minute less to run, so
-             everybody's turn comes. You are told your place and an estimate; if you leave, the place is kept for fifteen
-             minutes, and asking the same again takes it up. A newer version of your own question replaces the older one.
+  run        In a private copy-on-write view of the newest snapshot, in turn. Four places are for questions of up to two
+             minutes, three for up to ten, one for longer ones, by what the question took before; one that outgrows its
+             place leaves it to the next and goes on with less of the machine. In each line the shorter go first, the
+             lanes named critical before others (`critical`), a lane that asks the same thing over and over last, and a
+             minute of waiting counts as a minute less to run, so everybody's turn comes. You are told your place and an
+             estimate, and where else to go when that is long.
+A lane has one question on one topic in line: asking again with other files takes the older one's place and ends it.
+If you leave, the place is kept for fifteen minutes; asking the same again takes it up. `run 'cargo check|test -p ...'` is
+read as `cargo` or `test`.
 
 The last line says green, red, oom or timeout, the seconds, and the commit it was against; the exit code is 0 for green
 alone. A red against a commit that main has left behind is tried again on the tip of main in the same view, and the
@@ -50,6 +54,7 @@ while the integrator emits, because every batch waits for that.
 From a checkout of trjitt the same command (by its path here) checks that repository's Lean: `lean <file>`, and
 `run '<command>'` in its tree.
 
+  scripts/check.py rules                give the desk this file, after a trial of it; tickets in line take it up
   scripts/check.py deploy | stop [trjitt]        install this on hbox and (re)start the follower; stop it by its PID file
 """
 import contextlib
@@ -86,7 +91,7 @@ def serve_repo(name):
     REPO, W = name, BASE / name if name else BASE
     # What checks write is on the plain disk: overlays take a file system's one rename lock at each copy, and
     # twenty of them on the image stood in line for it behind btrfs's own commits.
-    GENS, VIEWS, LOGS = W / "gens", BASE.with_name("dww-check-views") / (name or "workshop"), W / "logs"
+    GENS, VIEWS, LOGS = W / "gens", BASE.with_name("dww-check-trial" if os.environ.get("CHECK_TRIAL") else "dww-check-views") / (name or "workshop"), W / "logs"
 
 
 serve_repo("")
@@ -97,6 +102,11 @@ CARGO = "nightly-2026-09-17-x86_64-unknown-linux-gnu"     # cargo alone; rustc i
 # ---------------------------------------------------------------------------------------------
 # hbox: scopes, snapshots
 # ---------------------------------------------------------------------------------------------
+def code():
+    """Where this copy of the code lives on hbox; the live one unless it is on trial."""
+    return Path(__file__).resolve().parent
+
+
 def tool_env():
     h = "/home/hbox"
     e = {"HOME": h, "USER": "hbox", "LANG": "C.UTF-8", "TERM": "dumb",
@@ -189,18 +199,23 @@ def anon_gb(v):
         return 0.0
 
 
-def places(kind):
-    """How many run at once: short ones, long ones; fewer of these while the integrator emits."""
-    return 3 if kind == "quick" else 2 if emitting() else 4
+def size(req):
+    """short (two minutes), medium (ten) or long: by what the question is expected to take, and once it runs by how long
+    it has. One that outgrows its size leaves its place to the next; it goes on with less of the machine."""
+    t = req.get("est", 300)
+    if req.get("began"):
+        t = max(t if time.time() - req["began"] < 120 else 0, time.time() - req["began"])
+    return "short" if t <= 120 else "medium" if t <= 600 else "long"
+
+
+def places(kind, late=0):
+    """How many run at once. Short questions always have places of their own. `late`: running ones that became long."""
+    return {"short": 4, "medium": max(1, 3 - max(0, late - 3)), "long": 1}[kind]
 
 
 KEEP_S = 900                                                  # a question whose caller went away keeps its place this long
-
-
-def kind_of(req):
-    """Short or long, by what this question took before; one never asked, by what it is."""
-    quick = req["do"] in ("lean", "cargo")
-    return "quick" if req.get("est", 60 if quick else 300) <= (240 if quick else 90) else "long"
+WEIGHTS = {}                                                  # as the follower last set them
+WEIGHT = {"short": 600, "medium": 100, "long": 20}            # the follower's builds, which all share, have 300
 
 
 def history(hours=24):
@@ -214,6 +229,63 @@ def history(hours=24):
     return out
 
 
+def recognise(cmd):
+    """A `run` that is one cargo call on named crates, its output perhaps cut by a filter, as the question it is:
+    {do, crate, target, args, filters, after}, or None. Only such a question can be observed, shared, joined or sent on."""
+    try:
+        lex = shlex.shlex(re.sub(r"^\s*set -\w*o pipefail\s*(;|&&)", "", cmd), posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        w = list(lex)
+    except ValueError:
+        return None
+    cut = next((i for i, x in enumerate(w) if x and set(x) <= set("|;<>&()")), len(w))
+    if cut < len(w) and ">" in w[cut] and w[cut - 1] in ("1", "2"):
+        cut -= 1
+    rest = " ".join(w[cut:])
+    if re.search(r"\b(cargo|lake|bash|sh|python3?|cp|mv|rm|cd|env)\b|\$\(", rest) or w[:1] != ["cargo"] or len(w) < 2 or w[1] not in ("check", "test") or "\n" in cmd.strip():
+        return None
+    crate, target, args, a, tail = [], [], [], w[2:cut], []
+    if "--" in a:
+        a, tail = a[:a.index("--")], a[a.index("--") + 1:]
+    while a:
+        x = a.pop(0)
+        if x in ("-p", "--package") and a:
+            crate.append(a.pop(0))
+        elif x in ("--message-format", "-j", "--jobs", "--color") and a:
+            a.pop(0)
+        elif re.match(r"-j\d+$|--message-format=|--color=", x) or x in ("--locked", "--keep-going", "--no-fail-fast", "-q", "--quiet"):
+            pass
+        elif x in ("--lib", "--bins", "--tests", "--examples", "--all-targets"):
+            target.append(x)
+        elif x in ("--test", "--bin", "--example") and a:
+            target += [x, a.pop(0)]
+        elif x in ("--features", "--profile") and a:
+            args += [x, a.pop(0)]
+        elif not x.startswith("-") and w[1] == "test":
+            tail.insert(0, x)
+        else:
+            return None
+    crate = [y for c in sorted(set(crate)) for y in ("-p", c)]
+    if not crate:
+        return None
+    if w[1] == "check":
+        return None if tail else {"do": "cargo", "crate": crate, "target": [], "args": (target or ["--lib", "--bins"]) + args, "filters": [], "after": []}
+    filters = [x for x in tail if not x.startswith("-")]
+    if not filters or any(x in ("--skip", "--test-threads") for x in tail):
+        return None
+    return {"do": "test", "crate": crate, "target": target or ["--lib"], "args": args, "filters": filters, "after": [x for x in tail if x.startswith("-")]}
+
+
+def topic(req):
+    """What a lane is asking about, whatever its files say this time: its newer question on it replaces the older."""
+    return " ".join([req["do"], *req["crate"], *([] if req["do"] == "cargo" else req["target"] + sorted(req["filters"])), *req["files"], req["cmd"][:200]])
+
+
+def name_it(req):
+    req["question"] = " ".join([req["do"], *req["crate"][1:], *req["target"], *req["filters"], *req["files"], *(x for x in req["args"] if x != "--lib"),
+                                req["cmd"][:80].replace("\n", " ").replace("\t", " ")]).strip()
+
+
 def note_down(req, how, status, secs):
     """One line for each question: when, ticket, lane, how it was answered, status, seconds it ran and waited, why, what."""
     with open(BASE / "logs/dispatch.tsv", "a") as f:
@@ -222,10 +294,14 @@ def note_down(req, how, status, secs):
 
 
 def estimate(req, past):
-    """Seconds: the median of the last runs of this question, else of its kind."""
+    """Seconds: what three of four of the last runs of this question stayed under, else of its kind. A script nobody has
+    run before is what its caller's time limit says."""
     same = [x[3] for x in past if x[4] == req["question"] and x[2] in ("green", "red")][-9:] \
         or [x[3] for x in past if x[4].split(" ")[0] == req["do"] and x[2] in ("green", "red")][-40:]
-    return sorted(same)[len(same) // 2] if same else {"lean": 40, "cargo": 60}.get(req["do"], 300)
+    same = sorted(same)
+    if req["do"] == "run" and not any(x[4] == req["question"] for x in past):
+        return 1200 if req["limit"] >= 45 else 300
+    return same[len(same) * 3 // 4] if same else {"lean": 40, "cargo": 60}.get(req["do"], 300)
 
 
 def urgency(req):
@@ -265,6 +341,7 @@ def follow_log(tid, over):
 def observed(req, mine):
     """What the cycle already knows about a question the caller's files do not touch: (status, commit, when, remark), or
     "soon" when the build of the tip that will answer it is on its way, or None when only a run can tell."""
+    crates = req["crate"][1::2] if req["crate"] and req["crate"][0] == "-p" else []
     if req["at"] or req["patches"] or req["after"] or req["do"] not in ("lean", "cargo") or req.get("force"):
         return None
     js = sorted(GENS.glob(f"{req['kind']}-*.json"))
@@ -273,9 +350,10 @@ def observed(req, mine):
     try:
         known, tip = json.loads(js[-1].read_text()), I.git("rev-parse", "refs/heads/main").strip()
         if req["do"] == "cargo":
-            crate = req["crate"][1] if req["crate"][0] == "-p" else None
-            dirs = known.get("closure", {}).get(crate)
-            if not dirs or req["args"] or any(I.under(p, dirs) for p in mine):
+            if not crates or not all(known.get("closure", {}).get(c) for c in crates):
+                return None
+            dirs = sorted({d for c in crates for d in known["closure"][c]})
+            if set(req["args"]) - {"--lib"} or any(I.under(p, dirs) for p in mine):
                 return None
             hit = [r for r in known["red"] if known["dir"].get(r.split(" ")[0]) in dirs]
             if any(I.under(p, dirs) for p in I.changed(known["commit"], tip) or []):
@@ -322,11 +400,20 @@ def serve():
             h.update(m.name.encode() + b"\0" + (t.extractfile(m).read() if m.isfile() else m.linkname.encode()) + b"\0")
     mine = names + req["gone"] + [m for q in req["patches"] for m in re.findall(r"^\+\+\+ b/(\S+)", q, re.M)]
     req |= {"id": tid, "came": time.time(), "sum": h.hexdigest(), "names": mine, "why": [], "leader": None, "alone": False, "left": None,
-            "question": " ".join([req["do"], *req["crate"][1:], *req["target"], *req["filters"], *req["files"], *req["args"], req["cmd"][:80].replace("\n", " ").replace("\t", " ")]).strip()}
+            "born": time.time()}
+    name_it(req)
     past = history()
     req["again"] = sum(1 for x in past if x[1] == req["lane"] and x[4] == req["question"] and time.time() - x[0] < 1800) if req["lane"] else 0
     crit = (BASE / "critical").read_text().split() if (BASE / "critical").exists() else []
     req |= {"est": estimate(req, past), "critical": any(req["lane"].startswith(c) for c in crit) if req["lane"] else False}
+    with open(BASE / "admit.lock", "a") as f, contextlib.suppress(OSError, ValueError):
+        fcntl.flock(f, fcntl.LOCK_EX)
+        owed = json.loads((BASE / "owed.json").read_text())   # [[lane, when it had come]]: tickets a fault of the desk ended
+        if mine_ := next((x for x in owed if x[0] == req["lane"]), None):
+            owed.remove(mine_)
+            (BASE / "owed.json").write_text(json.dumps(owed))
+            req["came"] = mine_[1]
+            print(f"check: this takes the place your lane had since {time.strftime('%H:%M', time.localtime(mine_[1]))}, which a fault of this desk lost", flush=True)
     put(new, req)
     new.rename(v)                                             # seen by others only once it is locked
     half = [x for x in past if x[1] == req["lane"] and time.time() - x[0] < 1800] if req["lane"] else []
@@ -340,7 +427,17 @@ def serve():
 
 def resume(v, lock):
     """A waiting ticket after this file was replaced: the same process, place, caller and lock, with the new rules."""
-    return at_the_desk(Path(v), json.loads((Path(v) / "req.json").read_text()), int(lock))
+    v = Path(v)
+    if os.environ.get("CHECK_TRIAL"):
+        print("resumed", flush=True)
+    req = json.loads((v / "req.json").read_text())
+    req.setdefault("born", req["came"])
+    if req["do"] == "run" and (form := recognise(req["cmd"])):
+        req |= form | {"cmd": ""}
+        name_it(req)
+    req["est"] = estimate(req, history())
+    put(v, req)
+    return at_the_desk(v, req, int(lock))
 
 
 def at_the_desk(v, req, lock):
@@ -374,16 +471,19 @@ def plain(req, text):
 
 def wait_turn(v, req, lock):
     """Until this ticket may run (None), or has an answer (its result)."""
-    kind, said, held, patience, gone = kind_of(req), 0, "", time.time() + 900, False
-    rules = (CODE / "check.py").stat().st_mtime
+    kind, said, held, patience, gone, seen, o = size(req), 0, "", time.time() + 900, False, None, None
+    rules = (code() / "check.py").stat().st_mtime
     while True:
-        if (CODE / "check.py").stat().st_mtime != rules and not req["leader"]:
+        if (code() / "check.py").stat().st_mtime != rules and not req["leader"]:
             time.sleep(1)                                     # the copy may still be under way
-            put(v, req)
             sys.stdout.flush()
             os.set_inheritable(lock, True)
-            os.execv(sys.executable, [sys.executable, "-I", str(CODE / "check.py"), "_resume", REPO, str(v), str(lock)])
-        o = observed(req, req["names"]) if time.time() < patience and held in ("", "soon") else None
+            os.execv(sys.executable, [sys.executable, "-I", str(code() / "check.py"), "_resume", REPO, str(v), str(lock)])
+        last = max((x.name for x in GENS.glob(f"{req['kind']}-*.json")), default="")
+        if last != seen or o == "soon":                       # the cycle has built something since
+            seen, o = last, observed(req, req["names"])
+        if o == "soon" and time.time() > patience:
+            o = None
         if isinstance(o, tuple):
             st, c, when, remark = o
             text = f"check: {st}, observed: the follower built it at {c[:9]}, {round((time.time() - when) / 60)} min ago, and nothing it is made of has changed on main since. Nothing was run. {remark}"
@@ -392,36 +492,43 @@ def wait_turn(v, req, lock):
             return finish(req, {"status": st, "secs": 0, "peak": 0, "commit": c, "rc": int(st != "green"), "quiet": True}, "observed")
         with open(BASE / "admit.lock", "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
+            every = {r["id"]: (x, r) for w in VIEWS.parent.iterdir() for x, r in running(w) if "came" in r and "id" in r}
+            mine = json.loads((v / "req.json").read_text())   # a leader, or a newer question of this lane, may have written in it
+            req["leader"], req["alone"] = mine["leader"], mine["alone"]
+            if mine.get("replaced"):
+                print(f"check: not run: {req['lane']} asked about this again, ticket {mine['replaced']}, which has taken over this place in line", flush=True)
+                return finish(req, {"status": "replaced", "secs": 0, "peak": 0, "commit": "", "rc": 3, "quiet": True}, "replaced")
             if req["left"] and not gone:                      # so that the others see it
                 gone = True
                 put(v, req)
-            every = {r["id"]: (x, r) for w in VIEWS.parent.iterdir() for x, r in running(w) if "came" in r and "id" in r}
-            mine = json.loads((v / "req.json").read_text())   # a leader may have written in it
-            req["leader"], req["alone"] = mine["leader"], mine["alone"]
             others = [r for i, (x, r) in every.items() if i != req["id"]]
             same = [r for r in others if r["sum"] == req["sum"] and r["kind"] == req["kind"] and r.get("repo") == req["repo"] and (r.get("began") or r["came"] < req["came"]) and not r["leader"]]
-            newer = [r for r in others if req["lane"] and r["lane"] == req["lane"] and r["question"] == req["question"] and r["came"] > req["came"]
-                     and req["do"] != "run" and sorted(r["names"]) == sorted(req["names"]) and r["sum"] != req["sum"]]
+            # One question of a lane on one topic waits at a time; two asked within a minute are meant to be compared.
+            for r in others if req["lane"] else []:
+                if r["lane"] == req["lane"] and not r.get("began") and not r.get("replaced") and r["repo"] == req["repo"] and r["sum"] != req["sum"] \
+                        and topic(r) == topic(req) and r.get("born", r["came"]) < req["born"] - 60:
+                    put(every[r["id"]][0], r | {"replaced": req["id"]})
+                    print(f"check: this replaces your ticket {r['id']}, which waited {round((time.time() - r['came']) / 60)} min, and takes its place", flush=True)
+                    req["came"] = min(req["came"], r["came"])
+                    put(v, req)
             why = ""
-            if newer:
-                res = {"status": "superseded", "secs": 0, "peak": 0, "commit": "", "rc": 3, "quiet": True}
-                print(f"check: not run: {req['lane']} asked this again with newer files (ticket {newer[0]['id']})", flush=True)
-                return finish(req, res, "superseded")
             if req["leader"]:
                 why = "together"
             elif same and not req.get("force"):
                 req["leader"], why = same[0]["id"], "same"
                 put(v, req)
             else:
-                line = sorted((r for _, r in every.values() if kind_of(r) == kind and not r.get("began") and not r["leader"]
+                line = sorted((r for _, r in every.values() if size(r) == kind and not r.get("began") and not r["leader"] and not r.get("replaced") and "born" in r
                                and not (r["left"] and not any(q["leader"] == r["id"] for _, q in every.values())) and r.get("held") != "soon"), key=urgency)
-                # One that has run for two minutes was not a short one: it takes a long one's place from then on.
-                busy = [r for _, r in every.values() if r.get("began") and kind == ("long" if time.time() - r["began"] > 120 else kind_of(r))]
+                busy = [r for _, r in every.values() if r.get("began") and size(r) == kind]
+                late = sum(1 for _, r in every.values() if r.get("began") and size(r) == "long")
                 pos = next((i for i, r in enumerate(line) if r["id"] == req["id"]), len(line))
                 avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
                 arc = int(re.search(r"^size +\d+ +(\d+)", Path("/proc/spl/kstat/zfs/arcstats").read_text(), re.M)[1]) / 2**30
-                room = avail + max(0, arc - 16) > (6 if kind == "quick" else 14)
-                why = "soon" if o == "soon" else "line" if pos or len(busy) >= places(kind) else "" if room else "memory"
+                room = avail + max(0, arc - 16) > (6 if kind == "short" else 12)
+                why = "soon" if o == "soon" else "line" if pos or len(busy) >= places(kind, late) else "" if room else "memory"
+                if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 8:
+                    why = "line"
                 if not why and req["left"]:
                     why = "nobody listens"
                 if not why:
@@ -476,8 +583,11 @@ def wait_turn(v, req, lock):
                 print("check: this is about main itself, and the follower is building the tip now: the answer comes from that build", flush=True)
             else:
                 left = sum(min(r["est"], 1800) for r in line[:pos]) + sum(max(20, r["est"] - (time.time() - r["began"])) for r in busy)
-                print(f"check: number {pos + 1} of {len(line)} in line ({len(busy)} of {places(kind)} running{', the box is short of memory' if why == 'memory' else ''}); about "
-                      f"{max(1, round(left / places(kind) / 60))} min, then about {max(1, round(req['est'] / 60))} to run. Keeps its place for {KEEP_S // 60} min if you leave: ask the same again to come back to it", flush=True)
+                print(f"check: number {pos + 1} of {len(line)} in line ({len(busy)} of {places(kind, late)} {kind} ones running{', the box is short of memory' if why == 'memory' else ''}); about "
+                      f"{max(1, round(left / places(kind, late) / 60))} min, then about {max(1, round(req['est'] / 60))} to run. Keeps its place for {KEEP_S // 60} min if you leave: ask the same again to come back to it", flush=True)
+                if left / places(kind, late) > 900:
+                    print("check: that is long. With --later the answer comes on the bus while you go on. What is pushed is tested soonest: `check.py test <crate> <filters>` without --with asks the "
+                          "integrator on forge. A build of your own: ~/swarm/bin/on-locke. Not the Mac: ember works there.", flush=True)
         time.sleep(1.5)
 
 
@@ -507,9 +617,9 @@ def run_it(v, req):
             inner += (f'install -d -o {os.getuid()} -g {os.getgid()} {at}; mount -t overlay overlay -o '
                       + shlex.quote(f"volatile,lowerdir={lean}/src/{d}/.lake,upperdir={v}/lake{i}u,workdir={v}/lake{i}w") + f' {at}; ')
     inner += 'shift 3; exec "$@"'
-    argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, 200 if kind_of(req) == "quick" else 50,
+    argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, WEIGHT[size(req | {"began": None})],
                  ["unshare", "-m", "--propagation", "private", "bash", "-c", inner, "_", str(gen), str(v), str(W / req["kind"]),
-                  *as_user(["python3", "-I", str(CODE / "check.py"), "_work", REPO, str(v)])])
+                  *as_user(["python3", "-I", str(code() / "check.py"), "_work", REPO, str(v)])])
     with open(BASE / f"answers/{req['id']}.log", "ab") as out:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, cwd="/", start_new_session=True)
     ended = []
@@ -803,9 +913,6 @@ def keep_state():
         (W / "state.json.new").replace(W / "state.json")
 
 
-ONE = threading.Lock()                                        # the follower builds one thing at a time while the integrator emits
-
-
 def emitting():
     """The integrator's emission, for which every batch waits, is running."""
     try:
@@ -814,12 +921,12 @@ def emitting():
         return False
 
 
-def step(name, cmd, cwd, mem, limit_s, weight=200, env=None, share=None):
+def step(name, cmd, cwd, mem, limit_s, weight=300, env=None, share=None):
     """A follower's build in the service's slice. (exit code, seconds, its log). With `share`, that is called every
     two minutes meanwhile, to snapshot what is built so far: cargo and Lake take a tree caught in the middle of a
     build as they take one after a crash, and build again what was not finished."""
     lg = LOGS / f"{name}.log"
-    e = tool_env() | threads(8) | (env or {})
+    e = tool_env() | threads(5 if emitting() else 8) | (env or {})
     t0 = time.time()
     while min(free_gb("/"), free_gb(W)) < FLOOR_GB:
         log(f"{name}: waiting, {free_gb('/')} GB free on /, {free_gb(W)} in the image")
@@ -828,7 +935,7 @@ def step(name, cmd, cwd, mem, limit_s, weight=200, env=None, share=None):
                  as_user(["env", "-i", *(f"{k}={x}" for k, x in e.items()), "bash", "-c", f"cd {shlex.quote(str(cwd))} && {cmd}"]))
     while REPO and emitting():                                # the other repository's builds do not start beside an emission
         time.sleep(10)
-    with ONE if emitting() else contextlib.nullcontext(), open(lg, "w") as out:
+    with open(lg, "w") as out:
         if LEAVING:                                           # one that waited for its turn does not start on the way out
             time.sleep(3600)
         t0 = time.time()
@@ -1010,7 +1117,13 @@ def follow():
         now = emitting()                                      # then the service gives way
         if now != last and not REPO:
             last = now
-            subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"CPUWeight={30 if now else 100}", f"CPUQuota={600 if now else 1200}%"])
+            subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", SLICE, f"CPUWeight={30 if now else 100}", f"CPUQuota={900 if now else 1400}%"])
+        if not REPO:                                          # a check that outgrew its place goes on with less of the machine
+            for w in VIEWS.parent.iterdir():
+                for x, r in running(w):
+                    if r.get("began") and WEIGHTS.get(x.name) != (n := WEIGHT[size(r)]):
+                        WEIGHTS[x.name] = n
+                        subprocess.run(["sudo", "-n", "systemctl", "set-property", "--runtime", f"{x.name}.scope", f"CPUWeight={n}"], capture_output=True)
         time.sleep(10)
         if time.time() - swept < 600:
             continue
@@ -1194,6 +1307,12 @@ def ask(argv):
         lay_ += [(f, None) for f in req["files"] if f not in named]
     elif req["do"] == "run":
         req["cmd"] = " ".join(rest)
+        form = None if repo else recognise(req["cmd"])
+        if form:
+            req |= form | {"cmd": ""}
+            print(f"check: read as `{shlex.join([form['do'], *form['crate'][1::2], *form['target'], *form['args'], *form['filters'], *form['after']])}`: such a question can be answered from the cycle or shared", flush=True)
+            if form["do"] == "test" and len(form["crate"]) == 2 and len(form["target"]) <= 2 and not (lay_ or req["patches"] or req["at"] or form["args"] or form["after"] or req["force"]):
+                return of_main(root, form["crate"][1], ":".join(x.removeprefix("--") for x in form["target"]), form["filters"])
     else:
         c = rest.pop(0)
         req["crate"] = ["--manifest-path", f"{c[5:]}/Cargo.toml"] if c.startswith("path:") else ["-p", c]
@@ -1271,10 +1390,44 @@ def stop(repo=""):
     print(r.stdout + r.stderr, end="")
 
 
+def rules():
+    """Put this file at the desk without touching the follower. Waiting tickets take it up at once, so it is tried first:
+    names, and from a copy beside the live one, a ticket that waits, is resumed and is answered."""
+    here = Path(__file__).resolve().parent
+    subprocess.run(["uvx", "ruff", "check", "--quiet", "--select", "F821,F811,E9", str(here / "check.py")], check=True)
+    subprocess.run(["rsync", "-c", str(here / "check.py"), str(here / "integrator.py"), f"hbox:{BASE}/code.next/"], check=True)
+    subprocess.run([*SSH, f"python3 -I {BASE}/code.next/check.py _trial && cp -p {BASE}/code.next/*.py {BASE}/ && mv {BASE}/integrator.py {CODE}/integrator.py && mv {BASE}/check.py {CODE}/check.py && echo the desk has them"], check=True)
+
+
+def trial():
+    """Every path a waiting ticket takes, with this copy of the code: in line, resumed, replaced, then run."""
+    global CODE
+    CODE = Path(__file__).resolve().parent
+    os.environ["CHECK_TRIAL"] = "1"
+    def ask_it(cmd, lane):
+        req = {"do": "run", "files": [], "dirs": [], "gone": [], "patches": [], "at": "", "kind": "rust", "args": [], "after": [], "filters": [], "crate": [], "target": [],
+               "found": [], "lane": lane, "force": False, "cmd": cmd, "jobs": 1, "mem": 1, "limit": 1, "asked": time.time(), "what": cmd, "repo": "", "tar": 10240}
+        p = subprocess.Popen([sys.executable, "-I", str(CODE / "check.py"), "_serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        p.stdin.write(json.dumps(req).encode() + b"\n" + bytes(10240))
+        p.stdin.flush()
+        return p
+    p = ask_it("echo trial-$((40+2))", "desk-trial")
+    time.sleep(4)                                             # it is held in line for 8 s, and resumed in between
+    os.utime(CODE / "check.py")
+    timer = threading.Timer(40, p.kill)
+    timer.start()
+    out = p.stdout.read().decode()
+    timer.cancel()
+    p.stdin.close()
+    ok = p.wait() == 0 and "trial-42" in out and "in line" in out and "resumed" in out
+    print("trial: " + ("good" if ok else "FAILED\n" + out))
+    return 0 if ok else 1
+
+
 def deploy(repo=""):
     here, w = Path(__file__).resolve().parent, BASE / repo
-    subprocess.run([*SSH, f"mkdir -p {CODE} {BASE}/bin {BASE}/.cargo {w}/logs/lean {w}/cache {w}/extra {w}/gens"], check=True)
-    subprocess.run(["rsync", "-c", str(here / "check.py"), str(here / "integrator.py"), f"hbox:{CODE}/"], check=True)
+    subprocess.run([*SSH, f"mkdir -p {CODE} {BASE}/code.next {BASE}/bin {BASE}/.cargo {w}/logs/lean {w}/cache {w}/extra {w}/gens"], check=True)
+    rules()
     subprocess.run([*SSH, f"python3 -I {CODE}/check.py _setup {repo}"], check=True)
     stop(repo)
     r = subprocess.run([*SSH, f"cd {w} && {{ nohup setsid python3 -I {CODE}/check.py _follow {repo} > {w}/logs/follow.out 2>&1 < /dev/null & echo $! > follow.pid; }}; sleep 2; ps -o pid=,args= -p $(cat follow.pid); cat {w}/logs/follow.out"],
@@ -1311,7 +1464,7 @@ if __name__ == "__main__":
         sys.exit(0)
     if cmd == "status":
         sys.exit(max(subprocess.run([*SSH, f"python3 -I {CODE}/check.py _status {r}"]).returncode for r in ("", *OTHERS)))
-    f = {"_serve": serve, "_resume": resume, "_work": work, "_follow": follow, "_status": status, "_setup": setup, "_show": show, "_log": dispatch_log, "_critical": critical, "deploy": deploy, "stop": stop}.get(cmd)
+    f = {"_serve": serve, "_resume": resume, "_work": work, "_follow": follow, "_status": status, "_setup": setup, "_show": show, "_log": dispatch_log, "_critical": critical, "_trial": trial, "rules": rules, "deploy": deploy, "stop": stop}.get(cmd)
     if f:
         if cmd.startswith("_"):
             serve_repo(more.pop(0) if more and more[0] in ("", *OTHERS) else "")
