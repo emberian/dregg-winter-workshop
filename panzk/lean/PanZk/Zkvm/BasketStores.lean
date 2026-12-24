@@ -1,0 +1,341 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.BasketMarket
+
+/-!
+# A market of many goods in a ledger whose accounts hold one, and a market that nobody lists the orders of
+
+In a step ledger an account holds lamports and one other asset. So the port of `BasketMarket` is spread over the market's own account and a store for
+each good (`solana_squared::basket_market::Store`). A store's leg states an amount and nothing else, and the receiver adds up, for each asset, what the
+legs of the market's accounts in one transaction move (`fission::Book::settle`). `Takes` is that rule.
+
+* `stores_are_the_port`: along any run the accounts together hold of every asset exactly the port, and so what the deposits may take out
+  (`stores_hold_the_claims`), however the legs split it among them.
+* `tooth_store_alone`: a store's leg without one of the market is no transaction of the rule, whatever it moves.
+
+An **open market** has no committee. Its orders are opened when they are paid for, and a batch is resolved with all that wait for it (`FillsAll` is
+`Fills` without its case `pass`).
+
+* `OpenStep.step`: whatever an open market does, a market does. So all that is proved of a market holds of it.
+* `open_market_passes_nobody`: along any run no deposit is passed over, and every one that waits holds what its order may cost.
+* `resolved_waits_for_nobody`: once a batch is resolved nobody waits for it.
+
+A transaction of a step ledger moves one asset beside lamports, so a filled order of many goods leaves in as many transactions (`PartStep.part`).
+
+* `parts_are_backed`: with orders half taken out, the port is still what the others may take out and what is left of these, and any part can be paid.
+* `tooth_part_twice`: the part of an asset that was taken is nothing the second time.
+-/
+
+namespace PanZk.Zkvm.SolanaSquared.BasketMarket
+
+open PanZk.Bushel.UnimodularClearing (UnimodularOrder WalrasianCert CertValid)
+
+set_option autoImplicit false
+
+/-! ## Stores -/
+
+/-- A leg of one of the market's accounts: what it moves of one asset. -/
+structure Leg where
+  acct : Nat
+  asset : Nat
+  n : Int
+  deriving DecidableEq
+
+/-- What `legs` move of `a` in all accounts. -/
+def moved (a : Nat) : List Leg → Int
+  | [] => 0
+  | l :: ls => (if l.asset = a then l.n else 0) + moved a ls
+
+/-- What `legs` move of `a` in the account `k`. -/
+def movedAt (k a : Nat) : List Leg → Int
+  | [] => 0
+  | l :: ls => (if l.acct = k ∧ l.asset = a then l.n else 0) + movedAt k a ls
+
+/-- What each account holds of each asset. -/
+abbrev Held := Nat → Nat → Int
+
+def total (h : Held) (a : Nat) : List Nat → Int
+  | [] => 0
+  | k :: ks => h k a + total h a ks
+
+/-- The receiver's rule for a transaction with a leg of the market: its deposits take one step, every leg is of one of the market's accounts, the
+legs together move of every asset what the step does, and no account goes below zero. -/
+structure Takes (M : Market) (accts : List Nat) (now : Nat) (legs : List Leg) (s t : State) (h h' : Held) : Prop where
+  step : Step M now s t
+  ours : ∀ l ∈ legs, l.acct ∈ accts
+  settled : ∀ a, moved a legs = t.port a - s.port a
+  after : ∀ k a, h' k a = h k a + movedAt k a legs
+  funded : ∀ k ∈ accts, ∀ a, 0 ≤ h' k a
+
+inductive Spread (M : Market) (accts : List Nat) : State → Held → Prop
+  | empty : Spread M accts .empty fun _ _ => 0
+  | next {s t : State} {h h' : Held} (now : Nat) (legs : List Leg) (r : Spread M accts s h) (x : Takes M accts now legs s t h h') : Spread M accts t h'
+
+theorem total_add (h : Held) (d : Nat → Nat → Int) (a : Nat) : ∀ ks : List Nat,
+    total (fun k a => h k a + d k a) a ks = total h a ks + total d a ks
+  | [] => rfl
+  | k :: ks => by simp only [total, total_add h d a ks]; omega
+
+theorem total_one (k a : Nat) (n : Int) (b : Nat) : ∀ {ks : List Nat}, ks.Nodup →
+    total (fun j c => if k = j ∧ a = c then n else 0) b ks = if k ∈ ks ∧ a = b then n else 0
+  | [], _ => by simp [total]
+  | j :: ks, nd => by
+    have ⟨out, nd'⟩ := List.nodup_cons.1 nd
+    simp only [total, total_one k a n b nd', List.mem_cons]
+    by_cases e : k = j
+    · subst e; by_cases f : a = b <;> simp [out, f]
+    · simp [e]
+
+theorem total_zero (a : Nat) : ∀ ks : List Nat, total (fun _ _ => 0) a ks = 0
+  | [] => rfl
+  | _ :: ks => by simp only [total, total_zero a ks]; rfl
+
+theorem total_moved {accts : List Nat} (nd : accts.Nodup) (a : Nat) : ∀ {legs : List Leg}, (∀ l ∈ legs, l.acct ∈ accts) →
+    total (fun k a => movedAt k a legs) a accts = moved a legs
+  | [], _ => total_zero a accts
+  | l :: ls, ours => by
+    have here := total_one l.acct l.asset l.n a nd
+    have rest := total_moved nd a fun x hx => ours x (List.mem_cons_of_mem _ hx)
+    have both := total_add (fun k b => if l.acct = k ∧ l.asset = b then l.n else 0) (fun k b => movedAt k b ls) a accts
+    simp only [ours l List.mem_cons_self, true_and] at here
+    show total (fun k b => (if l.acct = k ∧ l.asset = b then l.n else 0) + movedAt k b ls) a accts = _
+    rw [both, here, rest]; rfl
+
+theorem total_congr {h h' : Held} (a : Nat) : ∀ {ks : List Nat}, (∀ k, h k a = h' k a) → total h a ks = total h' a ks
+  | [], _ => rfl
+  | k :: ks, e => by simp only [total, e k, total_congr (ks := ks) a e]
+
+/-- The run of the deposits under a run of the accounts. -/
+theorem Spread.runs {M : Market} {accts : List Nat} {s : State} {h : Held} (r : Spread M accts s h) : Runs M .empty s := by
+  have snoc : ∀ {s t u : State} {now : Nat}, Runs M s t → Step M now t u → Runs M s u := fun r x => by
+    induction r with
+    | refl => exact .step _ x (.refl _)
+    | step n y _ ih => exact .step n y (ih x)
+  induction r with
+  | empty => exact .refl _
+  | next now legs _ x ih => exact snoc ih x.step
+
+/-- **The market and its stores together hold the port**, of every asset, after any run. -/
+theorem stores_are_the_port {M : Market} {accts : List Nat} (nd : accts.Nodup) {s : State} {h : Held} (r : Spread M accts s h) (a : Nat) :
+    total h a accts = s.port a := by
+  induction r with
+  | empty => exact total_zero a accts
+  | @next s t h h' now legs _ x ih =>
+    rw [total_congr (h' := fun k a => h k a + movedAt k a legs) a fun k => x.after k a, total_add h (fun k a => movedAt k a legs) a accts, ih, total_moved nd a x.ours, x.settled a]
+    omega
+
+/-- So they hold what the deposits may take out, and any one claim is covered by what is there. -/
+theorem stores_hold_the_claims {M : Market} {accts : List Nat} (nd : accts.Nodup) {s : State} {h : Held} (r : Spread M accts s h) (a : Nat) :
+    total h a accts = claims M s.entries a ∧ ∀ e ∈ s.entries, 0 ≤ e.claim M a ∧ e.claim M a ≤ total h a accts := by
+  have port := stores_are_the_port nd r a
+  exact ⟨port.trans (port_is_claims r.runs a), fun e he => port ▸ claim_is_paid r.runs he a⟩
+
+/-! ## An open market -/
+
+/-- `Fills` with nobody passed over. -/
+inductive FillsAll (M : Market) (b : Nat) (p : Nat → Int) : List Entry → List Entry → List UnimodularOrder → List Nat → Prop
+  | nil : FillsAll M b p [] [] [] []
+  | keep {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} (e : Entry) (other : ¬ e.waitsFor b) (t : FillsAll M b p l m os zs) :
+      FillsAll M b p (e :: l) (e :: m) os zs
+  | fill {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} (d : Deposit) (x : Nat) (batch : d.batch = b)
+      (backed : M.collateral d.order = some (d.asset, d.amount)) (t : FillsAll M b p l m os zs) :
+      FillsAll M b p (.waiting d :: l) (.filled d x p :: m) (d.order.book :: os) (x :: zs)
+
+/-- What a leg of an open market does. Its deposits come with their orders. -/
+inductive OpenStep (M : Market) (now : Nat) : State → State → Prop
+  | payIn (s : State) (d : Deposit) (early : now < M.closes d.batch) (backed : M.collateral d.order = some (d.asset, d.amount)) :
+      OpenStep M now s ⟨s.entries ++ [.waiting d], fun a => s.port a + own d a⟩
+  | resolve (s : State) (b : Nat) (c : WalrasianCert) (after : List Entry) (os : List UnimodularOrder)
+      (closed : M.closes b ≤ now) (intime : now < M.deadline b) (fills : FillsAll M b c.prices s.entries after os c.alloc)
+      (valid : CertValid M.K os (fun _ => 0) M.facility c) : OpenStep M now s ⟨after, fun a => s.port a + cross M c a⟩
+  | settle (s : State) (l r : List Entry) (d : Deposit) (x : Nat) (p : Nat → Int) (there : s.entries = l ++ .filled d x p :: r) :
+      OpenStep M now s ⟨l ++ r, fun a => s.port a - owed M d.order x p a⟩
+  | refund (s : State) (l r : List Entry) (d : Deposit) (there : s.entries = l ++ .waiting d :: r) (over : M.deadline d.batch ≤ now) :
+      OpenStep M now s ⟨l ++ r, fun a => s.port a - own d a⟩
+
+inductive OpenRuns (M : Market) : State → Prop
+  | empty : OpenRuns M .empty
+  | next {s t : State} (now : Nat) (r : OpenRuns M s) (x : OpenStep M now s t) : OpenRuns M t
+
+theorem FillsAll.fills {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat}
+    (h : FillsAll M b p l m os zs) : Fills M b p l m os zs := by
+  induction h with
+  | nil => exact .nil
+  | keep e o _ ih => exact .keep e o ih
+  | fill d x e k _ ih => exact .fill d x e k ih
+
+/-- An open market is a market. -/
+theorem OpenStep.step {M : Market} {now : Nat} {s t : State} (h : OpenStep M now s t) : Step M now s t := by
+  cases h with
+  | payIn d early _ => exact .payIn s d early
+  | resolve b c after os closed intime fills valid => exact .resolve s b c after os closed intime fills.fills valid
+  | settle l r d x p there => exact .settle s l r d x p there
+  | refund l r d there over => exact .refund s l r _ d there (.inr ⟨rfl, over⟩)
+
+/-- What an entry of an open market is: filled, or waiting with its collateral. -/
+def Entry.Open (M : Market) : Entry → Prop
+  | .waiting d => M.collateral d.order = some (d.asset, d.amount)
+  | .passed _ => False
+  | .filled _ _ _ => True
+
+theorem FillsAll.isOpen {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat}
+    (h : FillsAll M b p l m os zs) : (∀ e ∈ l, e.Open M) → ∀ e ∈ m, e.Open M ∧ ¬ e.waitsFor b := by
+  induction h with
+  | nil => intro _ e he; exact nomatch he
+  | keep e o _ ih =>
+    intro g x hx
+    rcases List.mem_cons.1 hx with rfl | hx
+    · exact ⟨g _ List.mem_cons_self, o⟩
+    · exact ih (fun y hy => g y (List.mem_cons_of_mem _ hy)) x hx
+  | fill d n _ _ _ ih =>
+    intro g x hx
+    rcases List.mem_cons.1 hx with rfl | hx
+    · exact ⟨trivial, id⟩
+    · exact ih (fun y hy => g y (List.mem_cons_of_mem _ hy)) x hx
+
+/-- **Nobody is passed over**, and whoever waits holds what the order may cost: so whoever resolves the batch can list it. -/
+theorem open_market_passes_nobody {M : Market} {s : State} (r : OpenRuns M s) : ∀ e ∈ s.entries, e.Open M := by
+  have cut : ∀ {l r : List Entry} {e : Entry}, (∀ x ∈ l ++ e :: r, x.Open M) → ∀ x ∈ l ++ r, x.Open M := fun g x hx =>
+    g x ((List.mem_append.1 hx).elim (List.mem_append_left _) fun h => List.mem_append_right _ (List.mem_cons_of_mem _ h))
+  induction r with
+  | empty => intro e he; exact nomatch he
+  | next now _ x ih =>
+    cases x with
+    | payIn d _ backed =>
+      intro e he
+      rcases List.mem_append.1 he with he | he
+      · exact ih e he
+      · rw [List.mem_singleton.1 he]; exact backed
+    | resolve b c after os _ _ fills _ => exact fun e he => (fills.isOpen ih e he).1
+    | settle l r d x p there => exact cut (there ▸ ih)
+    | refund l r d there _ => exact cut (there ▸ ih)
+
+/-- **A batch is resolved for everybody who waits for it.** -/
+theorem resolved_waits_for_nobody {M : Market} {s : State} (r : OpenRuns M s) {b : Nat} {p : Nat → Int} {after : List Entry}
+    {os : List UnimodularOrder} {zs : List Nat} (fills : FillsAll M b p s.entries after os zs) : ∀ e ∈ after, ¬ e.waitsFor b :=
+  fun e he => (fills.isOpen (open_market_passes_nobody r) e he).2
+
+/-! ## An order that leaves asset by asset -/
+
+/-- The account while some filled orders are half taken out: what is left of each is in `rest`. -/
+structure Parted where
+  entries : List Entry
+  rest : List (Nat → Int)
+  port : Nat → Int
+
+def restOf (a : Nat) : List (Nat → Int) → Int
+  | [] => 0
+  | c :: l => c a + restOf a l
+
+/-- `c` without its part of `a`. -/
+def without (a : Nat) (c : Nat → Int) : Nat → Int := fun b => if b = a then 0 else c b
+
+inductive PartStep (M : Market) (now : Nat) : Parted → Parted → Prop
+  /-- A step of the market, which moves what it moves whatever else the port has. -/
+  | act (s : Parted) (es : List Entry) (q : Nat → Int) (x : Step M now ⟨s.entries, claims M s.entries⟩ ⟨es, q⟩) :
+      PartStep M now s ⟨es, s.rest, fun a => s.port a + (q a - claims M s.entries a)⟩
+  /-- The first part of a filled order is asked for. -/
+  | start (s : Parted) (l r : List Entry) (d : Deposit) (x : Nat) (p : Nat → Int) (there : s.entries = l ++ .filled d x p :: r) :
+      PartStep M now s ⟨l ++ r, owed M d.order x p :: s.rest, s.port⟩
+  /-- The part that is of `a` leaves. -/
+  | part (s : Parted) (l r : List (Nat → Int)) (c : Nat → Int) (a : Nat) (there : s.rest = l ++ c :: r) :
+      PartStep M now s ⟨s.entries, l ++ without a c :: r, fun b => s.port b - if b = a then c a else 0⟩
+
+inductive PartRuns (M : Market) : Parted → Prop
+  | empty : PartRuns M ⟨[], [], fun _ => 0⟩
+  | next {s t : Parted} (now : Nat) (r : PartRuns M s) (x : PartStep M now s t) : PartRuns M t
+
+theorem restOf_append (a : Nat) : ∀ l m : List (Nat → Int), restOf a (l ++ m) = restOf a l + restOf a m
+  | [], m => by simp [restOf]
+  | c :: l, m => by simp only [List.cons_append, restOf, restOf_append a l m]; omega
+
+theorem restOf_nonneg (a : Nat) : ∀ {l : List (Nat → Int)}, (∀ c ∈ l, 0 ≤ c a) → 0 ≤ restOf a l
+  | [], _ => Int.le_refl 0
+  | c :: l, h => by
+    have := h c List.mem_cons_self
+    have := restOf_nonneg a fun x hx => h x (List.mem_cons_of_mem c hx)
+    simp only [restOf]; omega
+
+structure Parted.Sound (M : Market) (s : Parted) : Prop where
+  good : ∀ e ∈ s.entries, e.Good M
+  pos : ∀ c ∈ s.rest, ∀ a, 0 ≤ c a
+  covered : ∀ a, s.port a = claims M s.entries a + restOf a s.rest
+
+theorem PartStep.sound {M : Market} {now : Nat} {s t : Parted} (h : PartStep M now s t) (g : s.Sound M) : t.Sound M := by
+  cases h with
+  | act es q x =>
+    have k := x.sound ⟨g.good, fun _ => rfl⟩
+    exact ⟨k.good, g.pos, fun a => by have := k.covered a; have := g.covered a; simp only at *; omega⟩
+  | start l r d x p there =>
+    have inside : ∀ e ∈ l ++ r, e ∈ s.entries := fun e he => there ▸
+      (List.mem_append.1 he).elim (List.mem_append_left _) fun h => List.mem_append_right _ (List.mem_cons_of_mem _ h)
+    refine ⟨fun e he => g.good e (inside e he), fun c hc => ?_, fun a => ?_⟩
+    · rcases List.mem_cons.1 hc with rfl | hc
+      · exact fun a => owed_nonneg (g.good (.filled d x p) (there ▸ List.mem_append_right _ List.mem_cons_self)) a
+      · exact g.pos c hc
+    · have := g.covered a
+      rw [there, claims_append] at this
+      simp only [claims, Entry.claim] at this
+      simp only [claims_append, restOf]; omega
+  | part l r c a there =>
+    have inside : ∀ x ∈ l ++ r, x ∈ s.rest := fun x hx => there ▸
+      (List.mem_append.1 hx).elim (List.mem_append_left _) fun h => List.mem_append_right _ (List.mem_cons_of_mem _ h)
+    refine ⟨g.good, fun x hx b => ?_, fun b => ?_⟩
+    · rcases List.mem_append.1 hx with hx | hx
+      · exact g.pos x (inside x (List.mem_append_left _ hx)) b
+      · rcases List.mem_cons.1 hx with rfl | hx
+        · have := g.pos c (there ▸ List.mem_append_right _ List.mem_cons_self) b
+          simp only [without]; split <;> omega
+        · exact g.pos x (inside x (List.mem_append_right _ hx)) b
+    · have := g.covered b
+      rw [there, restOf_append] at this
+      simp only [restOf] at this
+      simp only [restOf_append, restOf, without]
+      by_cases e : b = a
+      · subst e; simp only [ite_true]; omega
+      · simp only [e, ite_false]; omega
+
+/-- **Orders that leave asset by asset leave the port whole for everybody else**: it is what the deposits may take out and what is left of those half
+taken out, so any part can be paid, whatever others did before. -/
+theorem parts_are_backed {M : Market} {s : Parted} (r : PartRuns M s) (a : Nat) :
+    s.port a = claims M s.entries a + restOf a s.rest ∧ ∀ c ∈ s.rest, 0 ≤ c a ∧ c a ≤ s.port a := by
+  have g : s.Sound M := by
+    induction r with
+    | empty => exact ⟨fun _ h => (nomatch h), fun _ h => (nomatch h), fun _ => rfl⟩
+    | next now _ x ih => exact x.sound ih
+  refine ⟨g.covered a, fun c hc => ?_⟩
+  obtain ⟨l, r, there⟩ := List.append_of_mem hc
+  have hl := restOf_nonneg a (l := l) fun x hx => g.pos x (there ▸ List.mem_append_left _ hx) a
+  have hr := restOf_nonneg a (l := r) fun x hx => g.pos x (there ▸ List.mem_append_right _ (List.mem_cons_of_mem _ hx)) a
+  have he := claims_nonneg (M := M) a g.good
+  have k := g.covered a
+  rw [there, restOf_append] at k
+  simp only [restOf] at k
+  exact ⟨g.pos c hc a, by omega⟩
+
+/-- **A part leaves once**: what is left has none of it. -/
+theorem tooth_part_twice (a : Nat) (c : Nat → Int) : without a c a = 0 ∧ (without a (without a c)) = without a c := by
+  refine ⟨by simp [without], funext fun b => ?_⟩
+  simp only [without]; split <;> rfl
+
+/-! ## A run -/
+
+/-- The market `0` has money and each good `20 + k` a store `1 + k`: what `both` and `first` pay in, spread so, is the port. -/
+theorem two_stores_run : ∃ s h, Spread twoGoods [0, 1, 2] s h ∧ (h 0 10, h 1 20, h 2 21) = (20, 5, 0) := by
+  have one : Takes twoGoods [0, 1, 2] 1 [⟨0, 10, 20⟩] .empty _ (fun _ _ => 0) (fun k a => 0 + movedAt k a [⟨0, 10, 20⟩]) :=
+    ⟨.payIn .empty both (by decide), by decide, fun a => by simp only [moved, State.empty, own, both]; omega, fun _ _ => rfl,
+      fun k _ a => by simp only [movedAt]; split <;> omega⟩
+  refine ⟨_, _, .next 1 [⟨1, 20, 5⟩] (.next 1 _ .empty one) ⟨.payIn _ first (by decide), by decide, fun a => ?_, fun _ _ => rfl, fun k _ a => ?_⟩, by decide⟩
+  · simp only [moved, own, first]; omega
+  · simp only [movedAt]; repeat' split
+    all_goals omega
+
+/-- **A store does not pay by itself.** Beside a step that moves nothing of the good, a leg of its store is refused. -/
+theorem tooth_store_alone {M : Market} {accts : List Nat} {now : Nat} {s t : State} {h h' : Held} {k a : Nat} {n : Int} (still : t.port a = s.port a)
+    (ne : n ≠ 0) : ¬ Takes M accts now [⟨k, a, n⟩] s t h h' := fun x => by
+  have := x.settled a
+  simp only [moved, ite_true] at this; omega
+
+#assert_std_axioms stores_are_the_port stores_hold_the_claims OpenStep.step open_market_passes_nobody resolved_waits_for_nobody two_stores_run
+  tooth_store_alone parts_are_backed tooth_part_twice
+
+end PanZk.Zkvm.SolanaSquared.BasketMarket
