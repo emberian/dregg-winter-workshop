@@ -221,7 +221,7 @@ impl Net {
     /// And with its files changed by `after` before anything starts.
     fn made(change: impl FnOnce(&mut KeygenOptions), after: impl FnOnce(&GeneratedCluster)) -> Net {
         let dir = tempfile::Builder::new().prefix("solana-squared-net-").tempdir().unwrap();
-        let mut options = KeygenOptions { base_port: free_ports(), ..KeygenOptions::new(dir.path()) };
+        let mut options = KeygenOptions { base_port: free_ports(), explorer: true, ..KeygenOptions::new(dir.path()) };
         change(&mut options);
         let made = generate_cluster_configs(&options).unwrap();
         for path in made.committee.iter().chain(&made.provers).chain([&made.sequencer, &made.watchtower, &made.light_client]) {
