@@ -53,6 +53,8 @@ const MOST_UNSETTLED: usize = KEPT;
 const MOST_GATHERED_MS: u64 = 30_000;
 /// Requests that wait for the next draft, at most.
 const MOST_WAITING: usize = 4_096;
+/// How long somebody waits for the members' keys of a ticket, which they send at once when they are up.
+const MOST_ASKED_MS: u64 = 60_000;
 /// Rounds that the last batch of an epoch waits for the members of whom a quorum need not wait.
 const HEIRS_ROUNDS: u64 = 20;
 /// L1's deposits a batch takes, at most.
@@ -139,12 +141,19 @@ struct Proposal {
 }
 
 impl Proposal {
+    /// The largest part of one, in bytes. A draft has less than half as much ([`crate::book::MOST_ITEMS`]).
+    const MOST: usize = 32 << 20;
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut w = BinWriter::new();
         w.u8(self.round);
-        w.bytes(&encode_blind_batch(&self.blind));
-        w.bytes(&wire::encode_availability(&self.availability));
-        w.bytes(&self.public);
+        for part in [&encode_blind_batch(&self.blind), &wire::encode_availability(&self.availability), &self.public] {
+            // What is in the log has to read when the sequencer starts again.
+            if part.len() > Self::MOST {
+                return Err(format!("a proposal with a part of {} bytes", part.len()));
+            }
+            w.bytes(part);
+        }
         let polka = self.polka.as_ref().map(encode_blind_cert).transpose()?;
         w.opt(polka.as_ref(), |w, p| w.bytes(p));
         let lock = self.lock.as_ref().map(encode_blind_cert).transpose()?;
@@ -153,7 +162,7 @@ impl Proposal {
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        const MOST: usize = 32 << 20;
+        const MOST: usize = Proposal::MOST;
         let mut r = BinReader::new(b);
         let p = Proposal {
             round: r.u8()?,
@@ -344,8 +353,8 @@ pub(super) struct Sequencer {
     flight: Option<Flight>,
     behind: BTreeMap<u64, Sequenced>,
     keys: BTreeMap<(u64, u8, u32), BTreeMap<u32, PublishedTicketKey>>,
-    /// Who waits for the members' keys of a ticket.
-    key_asks: Vec<(u64, u64, u8, u32)>,
+    /// Who waits for the members' keys of a ticket: the request, the ticket's batch, round and number, and when it was asked.
+    key_asks: Vec<(u64, u64, u8, u32, u64)>,
     keys_ms: u64,
     strips: BTreeMap<u64, WireMsg>,
     /// The last locked batches with what opened their orders under slot encryption, for light clients.
@@ -729,6 +738,16 @@ impl Sequencer {
         if !signed_by(&r.payer, &Reservation::message(&c.env.instance, seq, &r.payer), &r.signature) {
             return Err(format!("the payer's signature: tickets now given are of batch {seq}"));
         }
+        // Who holds a ticket keeps it from everybody else, so it is of an account that could pay for an order, and one a batch.
+        if self.reservations.iter().any(|x| x.payer == r.payer) {
+            return Err("this key has a ticket of that batch".into());
+        }
+        let least = blind_fee(&self.prices, 0, 0, 0).ok_or("an amount")?;
+        let ledger = self.draft.as_ref().ok_or("no draft")?.ledger();
+        let has = ledger.get(&account_of(ledger, &r.payer)).and_then(Account::as_vk).map_or(0, |v| panzk_zkvm::solana_squared::net(&v.port, panzk_zkvm::solana_squared::NATIVE));
+        if has < i128::from(least) {
+            return Err(format!("a ticket is for an account with at least {least} lamports, which the shortest order costs"));
+        }
         if self.reservations.len() >= 1 << c.com.bits {
             return Err("no tickets left".into());
         }
@@ -832,7 +851,7 @@ impl Sequencer {
         if self.key_asks.len() >= MOST_WAITING {
             return vec![reply(req_id, Err("too many ask for keys: try again".into()))];
         }
-        self.key_asks.push((req_id, seq, round, ticket));
+        self.key_asks.push((req_id, seq, round, ticket, c.now_ms));
         let mut out = self.answer_keys(c);
         if self.key_asks.iter().any(|a| a.0 == req_id) {
             out.extend(self.fetch(c, seq, round, ticket));
@@ -854,7 +873,7 @@ impl Sequencer {
     fn answer_keys(&mut self, c: &Common) -> Effects {
         let mut out = vec![];
         for ask in std::mem::take(&mut self.key_asks) {
-            let (req_id, seq, round, ticket) = ask;
+            let (req_id, seq, round, ticket, _) = ask;
             let Some(keys) = self.all_keys(c, (seq, round, ticket)) else {
                 self.key_asks.push(ask);
                 continue;
@@ -898,7 +917,12 @@ impl Sequencer {
         let mut out = vec![];
         if c.now_ms.saturating_sub(self.keys_ms) >= c.retry_ms() {
             self.keys_ms = c.now_ms;
-            for (_, seq, round, ticket) in self.key_asks.clone() {
+            // A member that does not answer is no reason to keep places for clients that have gone.
+            let (late, asks) = std::mem::take(&mut self.key_asks).into_iter().partition(|a| c.now_ms.saturating_sub(a.4) >= MOST_ASKED_MS || a.1 < self.head.seq);
+            self.key_asks = asks;
+            out.extend(late.into_iter().map(|a: (u64, u64, u8, u32, u64)| reply(a.0, Err("a member did not send its key of this ticket: try again".into()))));
+            let tickets: BTreeSet<_> = self.key_asks.iter().map(|a| (a.1, a.2, a.3)).collect();
+            for (seq, round, ticket) in tickets {
                 out.extend(self.fetch(c, seq, round, ticket));
             }
         }

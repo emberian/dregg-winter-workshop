@@ -1119,6 +1119,10 @@ struct Trade {
     signature: [u8; 64],
 }
 
+/// Bytes of a batch's actions, as the public part has them. The public part goes in hex in one message to each member with what the batch's receiver needs beside it
+/// ([`crate::net::MAX_PEER_BODY`]), and in one record of the sequencer's log. An improvement of a contract is the largest action, with 8 MiB.
+pub const MOST_ITEMS: usize = 16 << 20;
+
 pub struct Draft {
     w: Work,
     deposits: Vec<Deposit>,
@@ -1133,6 +1137,8 @@ pub struct Draft {
     /// Accounts whose nonce something that runs later has signed: nothing else may move them.
     held: BTreeSet<Root>,
     items: Vec<PublicItem>,
+    /// Bytes of the items as the public part has them.
+    bytes: usize,
     /// What each item's owner is told beside a receipt, or why it did not run after all.
     pub results: Vec<Result<Value, String>>,
 }
@@ -1969,7 +1975,7 @@ impl Draft {
         }
         w.fits(env)?;
         let deposits = entries.iter().map(|e| e.of.clone()).collect();
-        Ok(Draft { w, deposits, swaps: vec![], named: BTreeSet::new(), trades: vec![], venues: vec![], goes_on, held: BTreeSet::new(), items: vec![], results: vec![] })
+        Ok(Draft { w, deposits, swaps: vec![], named: BTreeSet::new(), trades: vec![], venues: vec![], goes_on, held: BTreeSet::new(), items: vec![], bytes: 0, results: vec![] })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2045,6 +2051,16 @@ impl Draft {
 
     /// Take an action into the batch, or say why it cannot be and change nothing.
     pub fn offer(&mut self, env: &mut Env, item: PublicItem) -> Result<(), String> {
+        let size = serde_json::to_vec(&item).map_err(why)?.len();
+        if self.bytes + size > MOST_ITEMS {
+            return Err("the batch has no room left for its bytes: send it for the next".into());
+        }
+        self.take_in(env, item)?;
+        self.bytes += size;
+        Ok(())
+    }
+
+    fn take_in(&mut self, env: &mut Env, item: PublicItem) -> Result<(), String> {
         if !records_of(&item.action).iter().all(|r| r.sized()) {
             return Err("a note's record of another size than one has".into());
         }
