@@ -21,6 +21,8 @@
 //! * [`agent`]: agents that nobody has the key of, whose episodes anybody makes, each with one outcome;
 //! * [`payword`]: accounts a payer streams from, a hash a payment, settled by one leg whatever their number;
 //! * [`atomic`]: one step of several people in instances that know nothing of each other, done whole or not at all by the word of a chain of others;
+//! * [`partition_market`]: accounts whose claims add up: cells, tranches, term loans and forecasts, paid out of one hoard whatever happens;
+//! * [`shielded_dispatch`]: cells where credentialed providers serve a demand together, at prices that all see, by plans that nobody does;
 //! * [`basket_market`]: accounts where orders on baskets of goods meet, a batch at a time, at one price a good;
 //! * [`clock`]: sequential hash steps beside a ledger's slots, for receivers that do not take a proposer's word for time;
 //! * [`qwen_gate`]: accounts that hold many withdrawals and release each on the verdict of a 24-layer language model, by a
@@ -76,6 +78,7 @@ pub mod home;
 pub mod lifecycle;
 pub mod mempool;
 pub mod operator;
+pub mod partition_market;
 pub mod payword;
 pub mod pq_wallet;
 pub mod private_l3;
@@ -86,6 +89,7 @@ pub mod samasika_keys;
 pub mod sealed_queue;
 pub mod self_upgrade;
 pub mod shielded_amm;
+pub mod shielded_dispatch;
 pub mod shielded_note;
 pub mod shielded_spend;
 #[cfg(any(test, feature = "deterministic-testing"))]

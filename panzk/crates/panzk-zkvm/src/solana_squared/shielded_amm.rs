@@ -208,13 +208,13 @@ impl View {
     }
 
     /// Close every nullifier epoch before `epoch`.
-    fn advance(&mut self, epoch: u64) -> Result<(), String> {
+    pub(super) fn advance(&mut self, epoch: u64) -> Result<(), String> {
         self.nullifiers.advance_to(epoch).map_err(|e| format!("a rollover of the nullifiers: {e:?}"))
     }
 
     /// Spend `nfs`, each with its history (`routed`, in order): accepted against the state (Lean `bornOk` and `acceptsB`), then
     /// recorded by verified insertions.
-    fn spend(&mut self, nfs: &[Hash], routed: &[Routed]) -> Result<(), String> {
+    pub(super) fn spend(&mut self, nfs: &[Hash], routed: &[Routed]) -> Result<(), String> {
         if nfs.len() != routed.len() {
             return Err("a nullifier without its history, or a history without its nullifier".into());
         }
@@ -231,12 +231,12 @@ impl View {
         Ok(())
     }
 
-    fn add(&mut self, cms: impl IntoIterator<Item = Hash>) -> Result<(), String> {
+    pub(super) fn add(&mut self, cms: impl IntoIterator<Item = Hash>) -> Result<(), String> {
         cms.into_iter().try_for_each(|c| self.notes.push(&c).ok_or("a note the tree does not take".into()))
     }
 
     /// The root after a leg may be spent under from now on.
-    fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         self.anchors.push(self.notes.root());
         let old = self.anchors.len().saturating_sub(ANCHORS);
         self.anchors.drain(..old);
