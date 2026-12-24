@@ -171,7 +171,7 @@ theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S
     obtain rfl : n2 = n := congrArg Prod.snd (Option.some.inj (is2.symm.trans is))
     exact ⟨g', y, y', t, En', b2.symm.trans hy, by rw [← p2]; exact hy', le_⟩
   obtain ⟨g', m, B, Wm, t, -, c | ⟨next, still, stays, P', Bs', rent', ps, -, bk', -⟩⟩ := one_more b names life st hn ht on host N d (op := Life.opReclaim) (v := 0) (s := Life.reclaim)
-    (by decide +kernel) (by decide) rfl (here := s0) iv (Sure.or (reclaim_sure T Y)) (fun j x w e => by cases (only e).1) heard
+    (by decide +kernel) (fun e => absurd e (by decide)) rfl (here := s0) iv (Sure.or (reclaim_sure T Y)) (fun j x w e => by cases (only e).1) heard
     (fun B _ _ _ i hi no _ _ hV' _ _ a => none_made N d (fun j x s w e z => by
       rcases (only e).2 with ⟨-, rfl⟩ | ⟨-, rfl⟩ | ⟨-, rfl⟩ | ⟨-, rfl, -⟩
       · exact absurd iv.own (z.not_own names.prog)

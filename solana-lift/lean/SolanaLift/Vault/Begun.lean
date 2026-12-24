@@ -506,7 +506,7 @@ theorem anyone_deposits {out : Assembled} (b : build = .ok out) (names : Names S
       rw [h2]; exact tag
     · exact absurd a ((sys U hU).2 t n')
   obtain ⟨g', m, B, Wm, t, Ed, c | ⟨next, still, stays, P', Bs', rent', ps, step, bk', on'⟩⟩ := one_more b names life st hn ht on host N d (op := Life.opDeposit) (v := 1) (s := Life.deposit)
-    (by decide) (by decide) hop (here := s1) iv (Sure.or (deposit_sure T Y)) (fun j x w e => by
+    (by decide) (fun e => absurd e (by decide)) hop (here := s1) iv (Sure.or (deposit_sure T Y)) (fun j x w e => by
       rcases only e with ⟨-, rfl⟩ | ⟨-, q⟩
       · exact apart
       · cases q) heard made (fun B Wm => by obtain ⟨g', t, E, -⟩ := run B Wm; exact ⟨g', t, E⟩) En hm pays le since early bk
