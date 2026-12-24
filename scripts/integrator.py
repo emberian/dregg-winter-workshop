@@ -764,9 +764,9 @@ def steps_of(d, c):
     return got
 
 
-def check(name, cmd, c, src, lg, who, env):
+def check(name, cmd, c, src, lg, who, env, mem="24G"):
     """One command whose exit code is its verdict."""
-    rc, s, pk, oom = step(who, name, cmd, lg, "24G", 3600, src, env)
+    rc, s, pk, oom = step(who, name, cmd, lg, mem, 3600, src, env)
     return {"status": "oom" if oom else "timeout" if rc == 124 else "red" if rc else "green", "secs": s, "peak": pk, "log": str(lg), "commit": c}
 
 
@@ -1506,8 +1506,9 @@ def batch(c, wide=None, asked=False, alone=False):
         save()
         return True
     # The light gates run in a view, in a thread of their own, which ends the batch: the loop builds for requests meanwhile.
-    note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}),
-          "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {})}, c)
+    doing("batch", f"checking the spec locks and the generated files of {c[:9]}")
+    note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}, "1G"),
+          "generated files": check("check-artifacts", f"GIT_DIR={GIT} python3 scripts/check-artifacts {c}", c, src, d / "check-artifacts.log", "batch", {}, "1G")}, c)
     together, alone = {}, []
     for g in light:
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else alone.append([g])
