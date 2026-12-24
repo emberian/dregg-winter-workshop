@@ -447,7 +447,10 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
     let (ok, said) = n.tool(&["status", "--manifest", &n.file("network.toml")]);
     assert!(ok, "{said}");
     println!("{said}");
-    for p in n.of.processes.iter().filter(|p| p.name != "l1-server") {
+    // The other processes are L1, and what reads the network or pays out beside it.
+    let nodes: Vec<_> = n.of.processes.iter().filter(|p| p.args[0] == "node").collect();
+    assert!(nodes.len() > n.m().members.len());
+    for p in nodes {
         let (status, r) = http("GET", &format!("{}/metrics", p.url), &[], None);
         let m = r.into_string().unwrap();
         let is = |name: &str| m.lines().any(|l| l.starts_with(&format!("solana_squared_{name}{{")) && l.ends_with(" 1"));
