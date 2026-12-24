@@ -66,7 +66,9 @@ BUILD_FLOOR_GB = 10 if FORGE else 40                 # nor a build of tests: hbo
 LIGHT_JOBS, LIGHT_S, MERGED_S = 5 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
 MEM_SUM = 10 if FORGE else 48                        # GB: the most one light run may have; forge has other tenants
 PART = 20                                            # gates of one executable in one run
-MEM_CHARGE = 10 if FORGE else 48                     # GB: what the light runs beside each other needed last time, together
+# GB: what the light runs beside each other needed last time, together. Not on forge: there each start asks the machine itself (step_once), and a run
+# that held its share while it waited for room kept every smaller one out, with 14 GB free.
+MEM_CHARGE = 1000 if FORGE else 48
 SLICE = "dwwinteg.slice"
 FORGE_LEAVE_GB = 8                                   # what stays free on forge, a shared machine with public services, whatever runs here
 BATCH_S = 480                                        # a batch that has tested for so long gives way to the newest commit
@@ -1858,7 +1860,7 @@ def batch(c, wide=None, asked=False, alone=False):
     def one(i_gs):
         i, gs = i_gs
         got = {}
-        if FORGE and not asked and time.time() - begun[0] > BATCH_S and fetch() != c:
+        if FORGE and not asked and time.time() - begun[0] > BATCH_S and S["head"] != c:
             with LOCK:                       # the newest commit is waiting; these lead its batch
                 left[0] -= len(gs)
                 dropped[0] += len(gs)
@@ -1866,7 +1868,7 @@ def batch(c, wide=None, asked=False, alone=False):
         if len(gs) > 1:
             got = run_shared(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "tests", view)
         for n, g in enumerate(gs):
-            if FORGE and not asked and g["id"] not in got and time.time() - begun[0] > BATCH_S and fetch() != c:
+            if FORGE and not asked and g["id"] not in got and time.time() - begun[0] > BATCH_S and S["head"] != c:
                 with LOCK:                   # one by one takes minutes; the newest commit's batch goes first
                     left[0] -= 1
                     dropped[0] += 1
