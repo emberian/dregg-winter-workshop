@@ -154,6 +154,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-authmesh"
+version = "0.1.0"
+dependencies = [
+ "dregg-mldsa44",
+ "dsig-field",
+]
+
+[[package]]
 name = "dregg-id"
 version = "0.1.0"
 dependencies = [
@@ -241,6 +249,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-mldsa"
+version = "0.1.0"
+
+[[package]]
 name = "dsig-piop"
 version = "0.1.0"
 dependencies = [
@@ -307,6 +319,7 @@ name = "dsig-whir"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
+ "lean-c-link",
 ]
 
 [[package]]
@@ -554,11 +567,15 @@ checksum = "4f04fa578707b3612b095f0c8e19b66a1233f7c42ca8082fcb3b745afcc0add6"
 name = "solana2-prover"
 version = "0.1.0"
 dependencies = [
+ "dregg-authmesh",
+ "dregg-tab",
  "dreggference-wire",
  "dsig-binfield",
  "dsig-field",
+ "dsig-mldsa",
  "dsig-realcrypto",
  "dsig-slab",
+ "dsig-solana-wire",
  "getrandom",
  "zeroize",
 ]
