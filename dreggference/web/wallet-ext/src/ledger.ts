@@ -367,18 +367,18 @@ export class Ledger {
       const p = await this.wallet.approve({ shieldedSwap: { of, sell, amount, least, until, to, avoid, gate: await this.#gate(node) } });
       const offer = { intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier), sell, amount: String(amount), least: String(least), until: String(until) };
       const done = await node.desk<{ paid: string; left: string; commitment: string } | { waits: true; met?: boolean }>("/swap", { offer: p.offer, until, spend: p.spend, payout: p.payout, change: p.change, admission: p.admission });
-      const s = await this.#shielded(node, n), seq = this.#checked(n, s)!.seq, proved = `Proved on this device in ${String(p.spend).length / 2} bytes`;
+      const s = await this.#shielded(node, n), seq = this.#checked(n, s)!.seq, proved = "Proved on this device.";
       const [gives, wants] = sell ? ["units of asset " + of.asset, "lamports"] : ["lamports", "units of asset " + of.asset];
-      if ("waits" in done) return { offer, detail: `${proved}. ${done.met ? "The pool's price meets your limit, but the node found no one price for all the offers of this batch" : "The price has not reached your limit"}, so nothing is spent. The offer waits.` };
+      if ("waits" in done) return { offer, detail: `${done.met ? "The pool's price meets your limit, but the node found no one price for all the offers of this batch" : "The price has not reached your limit"}, so nothing is spent. The offer waits. ${proved}` };
       const rest = BigInt(done.left) ? ` The price reached your limit part of the way: ${done.left} ${gives} came back.` : "";
-      if (to !== undefined) return { seq, detail: `${proved}. The holder of the other address is paid ${done.paid} ${wants}, as the node says.${rest}` };
+      if (to !== undefined) return { seq, detail: `The holder of the other address is paid ${done.paid} ${wants}, as the node says.${rest} ${proved}` };
       const held = await this.wallet.holdings(s.of), got = held.find(h => h.commitment === done.commitment);
       // A page that the user showed no notes has only the node's word.
-      if (!held.length) return { seq, detail: `${proved}. The node says it paid ${done.paid} ${wants} as a new note.${rest}` };
+      if (!held.length) return { seq, detail: `The node says it paid ${done.paid} ${wants} as a new note.${rest} ${proved}` };
       // What was taken of the offer is paid at least the limit for that part, to a unit.
       const taken = amount - BigInt(done.left);
       if (!got || (BigInt(got.amount) + 1n) * amount < least * taken) throw new Error("The node says the swap was made, and shows no note of it that pays the limit.");
-      return { seq, detail: `${proved}, and paid ${got.amount} ${wants} as a new note.${rest}` };
+      return { seq, detail: `You got ${got.amount} ${wants} as a private note.${rest} ${proved}` };
     });
   }
 
@@ -796,7 +796,7 @@ export class Ledger {
         if (e instanceof Unanswered || tries === 4) throw e;
         if (full(e)) { await this.#after(node, slot); continue; }
         // The node shows an account as it was up to a second ago, and what was signed for that is no signature now.
-        if (tries < 4 && /signature|Refused/.test((e as Error).message)) { if (tries === 1) await wait(1_200); else await this.#after(node, slot).catch(() => undefined); continue; }
+        if (tries < 4 && /signature|Refused|nullifier/.test((e as Error).message)) { if (tries === 1) await wait(1_200); else await this.#after(node, slot).catch(() => undefined); continue; }
         const now = await failing(node.next());
         if (!("slot" in now) || now.slot === slot) throw e;
       }
@@ -1106,13 +1106,21 @@ export class Ledger {
       // Taken by this wallet in another browser, or here when the page closed too soon.
       if (had?.account === address) { await this.#remember(name); return { title: "Found a name", detail: "It is this wallet's already." }; }
       if (had) throw new Error(`Somebody has @${name} already.`);
-      const { spend } = await this.wallet.approve({ name: { name, account: address, replaces: null } });
       let seq: number | undefined;
-      try {
-        ({ seq } = await this.#handIn(node, { kind: "name", tx_hex: spend }));
-        await this.#until(node, n, BigInt(seq));
-        // One that was handed in twice, for want of an answer, is refused the second time.
-      } catch (e) { if ((await failing(this.find(name)) as Found | null | undefined)?.account !== address) throw e; }
+      for (let tries = 1; ; tries++) {
+        const { spend } = await this.wallet.approve({ name: { name, account: address, replaces: null } });
+        try {
+          ({ seq } = await this.#handIn(node, { kind: "name", tx_hex: spend }));
+          await this.#until(node, n, BigInt(seq));
+          break;
+        } catch (e) {
+          // One that was handed in twice, for want of an answer, is refused the second time.
+          const now = await failing(this.find(name)) as Found | null | undefined;
+          if (now?.account === address) break;
+          // Another name went into the ledger while this one was proved, and the proof was of the names before it.
+          if (now || tries === 3 || !/Refused/.test((e as Error).message)) throw e;
+        }
+      }
       const now = await this.find(name);
       if (now?.account !== address) throw new Error(now ? `Somebody else took @${name} first.` : "The batch went without the name. Try again.");
       await this.#remember(name);
@@ -1203,7 +1211,7 @@ export class Ledger {
       const made = await studio.mint(secret, shown, to ?? await this.wallet.receive(crypto.getRandomValues(new BigUint64Array(1))[0]!), await studio.at(node, n));
       told(made);
       const seq = await this.#placed(node, n, studio, made.blob, all => all.some(p => p.process === made.ok.process));
-      return { ...(seq === undefined ? {} : { seq }), detail: `Proved on this device in ${made.ok.proofBytes} bytes.` };
+      return { ...(seq === undefined ? {} : { seq }), detail: "Proved on this device." };
     });
   }
 

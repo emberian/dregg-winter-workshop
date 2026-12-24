@@ -149,7 +149,7 @@ try {
     await u.press("Swap", u.page.locator(".card .go"));
     if (asks) await u.wallet("Allow a site to ask", "Allow");
     await shows(u, "Swap a shielded note", "Approve", new RegExp(`Gives\\s+${give} SOL, of a shielded note`));
-    await u.said("Swap", pay ? /The holder of the other address is paid [\d.,]+ tUSD/ : /Proved on this device in \d+ bytes, and paid [\d.,]+ tUSD/);
+    await u.said("Swap", pay ? /The holder of the other address is paid [\d.,]+ tUSD/ : /You got [\d.,]+ tUSD as a private note\./);
     const after = await ask("/state");
     assert(BigInt(after.pool.lamports) > BigInt(before.pool.lamports) && after.of.spent.length > before.of.spent.length, "the node's pool traded, and a nullifier is spent");
     step(`${u.who}: a private swap, proved in the browser and certified in ${((Date.now() - t) / 1000).toFixed(1)} s`);
