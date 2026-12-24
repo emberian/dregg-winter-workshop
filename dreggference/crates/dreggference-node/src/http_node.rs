@@ -136,7 +136,7 @@ const CHAIN_SLOT_CACHE_TTL: Duration = Duration::from_secs(4);
 const INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// A persistent connection gets five seconds to begin its next request after the previous answer.
-const KEEPALIVE_NEXT_REQ_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const KEEPALIVE_NEXT_REQ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Even a continuously active client must eventually release its pool thread and re-admit.
 const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
 /// Sessions an escrow may stage since its last verified tick: prestage compute is extended on

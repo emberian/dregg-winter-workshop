@@ -13389,7 +13389,10 @@ pub(crate) mod tests {
         let y_pool = pool_be.project_rotated(&fused.weight, &x, rows).unwrap();
         assert_eq!(bits(&y_pool), bits(&y_fused));
         assert_eq!(pool_be.stats().stream_queries, 1);
-        assert_eq!(pool_be.stats().query_bytes, fused_be.stats().query_bytes);
+        // The pool sends as many rows as its bucket has, so that no worker sees how many there are.
+        let (sent, frame) = (pool_be.bucket_rows(rows), 8);
+        assert_eq!(sent, 4);
+        assert_eq!((pool_be.stats().query_bytes - frame) * rows, (fused_be.stats().query_bytes - frame) * sent);
     }
 
     #[test]
@@ -16532,6 +16535,7 @@ pub(crate) mod tests {
                 .register_tab_verifier(tab_verifier, tab_payer.session_payer())
                 .unwrap();
 
+            let connected = Instant::now();
             let mut tcp_be = TcpDarkPouwWorkerBackend::connect_drgbin(
                 &server.base_url(),
                 run_cfg.clone(),
@@ -16588,11 +16592,13 @@ pub(crate) mod tests {
                 "DRGBIN01 TCP packed R={packed_rows} final logits must match in-process bit-for-bit"
             );
 
-            // Single pooled TCP_NODELAY DRGBIN01 socket reused across all frames!
-            assert_eq!(
-                tcp_be.drgbin_tcp_connections_opened(),
-                Some(1),
-                "pooled DRGBIN01 socket must stay at 1 TCP connection"
+            // One pooled socket carries every frame. The worker closes one that is silent for
+            // `KEEPALIVE_NEXT_REQ_TIMEOUT`, which this client is only while it computes between frames.
+            let silences = connected.elapsed().as_secs() / crate::http_node::KEEPALIVE_NEXT_REQ_TIMEOUT.as_secs();
+            let opened = tcp_be.drgbin_tcp_connections_opened().unwrap();
+            assert!(
+                (1..=1 + silences).contains(&opened),
+                "{opened} DRGBIN01 connections, with time for {silences} silences"
             );
             // 16 projections (forward_tokens) + 16 (prefill) + 16 (decode 1) + 16 (decode 2) = 64
             //Wait: generate_greedy runs prefill (16) + 1 decode step for 2 generated tokens (32 total)!

@@ -1420,8 +1420,7 @@ mod tests {
     /// Proves that `T = 8` speculative packed forward + partial acceptance rollback across EVERY
     /// `k_acc in 1..=8` (crossing a `W = 8` `ChunkBufClear` flush boundary AND updating causal
     /// `conv1d (W = 4)` + GQA KV cache + RoPE cursor) is 100% bit-identical to sequential
-    /// single-token execution, with `1` packed query per matrix (`0` extra RTTs) and exact
-    /// post-verify `TabTickFrame` release.
+    /// single-token execution, with `1` packed query per matrix (`0` extra RTTs).
     #[test]
     fn speculative_t8_partial_acceptance_all_k_acc_1_to_8_bit_exact_vs_sequential() {
         let mut seed = 0x5BEC_27B8;
@@ -1448,9 +1447,7 @@ mod tests {
 
         for target_k_acc in 1..=8usize {
             let run_cfg_packed = test_packed_run_cfg(8, 8, false);
-            let tab = TabTickSession::ephemeral_os_seeded(4096, 100).unwrap();
-            let mut packed_backend = InProcessStreamReinsPireBackend::new(run_cfg_packed.clone())
-                .with_tab_tick_session(tab);
+            let mut packed_backend = InProcessStreamReinsPireBackend::new(run_cfg_packed.clone());
 
             // Craft a drafter that agrees with `truth` for `target_k_acc - 1` drafts, then emits a
             // guaranteed mismatch on draft `target_k_acc` (and noisy tokens after) so rollback is
@@ -1520,8 +1517,6 @@ mod tests {
             assert_eq!(conveyor.stats().trunk_packed_queries, 32);
             let pstats = conveyor.proj_stats();
             assert_eq!(pstats.packed_queries, 32);
-            assert_eq!(pstats.tab_ticks_released, 32);
-            assert_eq!(pstats.tab_ticks_blocked, 0);
             assert_eq!(conveyor.state().total_gdn_wraps(), 0);
 
             // Finish generating remaining tokens to prove zero downstream drift after rollback!
@@ -1542,8 +1537,8 @@ mod tests {
     }
 
     /// End-to-end `blk.64` MTP `T = 8` speculative conveyor over packed multi-row `StreamReinsPIRe`
-    /// (`R = 8`, 1 shared KSK per step, pre-decrypt `PackedDirectStreamSketch`, post-verify
-    /// `TabTickFrame`) matching unpacked sequential greedy decoding bit-for-bit.
+    /// (`R = 8`, 1 shared KSK per step, pre-decrypt `PackedDirectStreamSketch`) matching unpacked
+    /// sequential greedy decoding bit-for-bit.
     #[test]
     fn blk64_mtp_t8_conveyor_packed_stream_reinspire_parity_and_mtp_kv_alignment() {
         let mut seed = 0xB164_0008;
@@ -1566,9 +1561,7 @@ mod tests {
         .unwrap();
 
         let packed_cfg = test_packed_run_cfg(8, 8, false);
-        let tab = TabTickSession::ephemeral_os_seeded(4096, 250).unwrap();
-        let mut packed_be =
-            InProcessStreamReinsPireBackend::new(packed_cfg.clone()).with_tab_tick_session(tab);
+        let mut packed_be = InProcessStreamReinsPireBackend::new(packed_cfg.clone());
         let conv_cfg = MtpConveyorConfig {
             spec_tokens: 4, // 1 anchor + 3 blk.64 MTP drafts per round
             verify_mode: VerifyMode::Greedy,
@@ -1591,11 +1584,6 @@ mod tests {
         assert!(mtp_res.conveyor_stats.rounds >= 1);
         assert!(mtp_res.conveyor_stats.trunk_packed_queries >= 32);
         assert!(mtp_res.conveyor_stats.mtp_packed_queries > 0);
-        assert_eq!(
-            mtp_res.proj_stats.tab_ticks_released as usize,
-            mtp_res.proj_stats.packed_queries
-        );
-        assert_eq!(mtp_res.proj_stats.tab_ticks_blocked, 0);
         assert!(mtp_res.proj_stats.sk_reads > 0);
     }
 
@@ -1749,7 +1737,7 @@ mod tests {
 
     /// Tampered packed worker reply mid-trunk (after layers 0..2 mutated GDN + `conv1d`!) MUST:
     /// 1. reject strictly pre-decrypt (`sk_reads` unchanged, `rejected_sk_reads == 0`),
-    /// 2. block `TabTickFrame` release (`0` ticks paid for tampered projection),
+    /// 2. count as one rejected query,
     /// 3. atomically roll back ALL already-executed trunk layers so `BonsaiModelState` is bit-identical
     ///    to before the tampered call, and
     /// 4. recover cleanly on the immediately following honest retry!
@@ -1760,9 +1748,7 @@ mod tests {
         let run_cfg = test_packed_run_cfg(8, 8, false);
         let local_lm = Some((ScaleQuantMode::ColMaxNorm7, 10u8));
 
-        let tab = TabTickSession::ephemeral_os_seeded(1024, 500).unwrap();
-        let mut backend =
-            InProcessStreamReinsPireBackend::new(run_cfg.clone()).with_tab_tick_session(tab);
+        let mut backend = InProcessStreamReinsPireBackend::new(run_cfg.clone());
         let trunk = model.trunk_weights();
         backend.prepare_packed_all_parallel(&trunk, 8).unwrap();
 
@@ -1771,7 +1757,6 @@ mod tests {
             .unwrap();
         let state_before = state.clone();
         let sk_before = backend.stats().sk_reads;
-        let ticks_before = backend.tab_tick_session().unwrap().released_ticks();
 
         // Fault layer 2's `ffn_down` (AFTER layers 0, 1, and layer 2's GDN + conv1d have mutated state!).
         let fault_weight = model.layers[2].ffn_down.name.clone();
@@ -1793,19 +1778,13 @@ mod tests {
             "expected StreamReject::Direct on tampered R=8 packed reply, got {err:?}"
         );
         assert_eq!(backend.stats().rejected_sk_reads, 0, "tampered query must never touch sk");
-        assert_eq!(backend.stats().tab_ticks_blocked, 1);
-        assert_eq!(
-            backend.tab_tick_session().unwrap().blocked_on_tamper(),
-            1,
-            "0 TabTickFrames released on tampered query"
-        );
+        assert_eq!(backend.stats().rejected_queries, 1);
         // Atomic rollback check: layers 0, 1, 2, 3 and `pos` MUST be bit-identical to `state_before`!
         assert!(
             state.state_bit_eq(&state_before, true),
             "mid-trunk tamper must atomically roll back all mutated GDN/conv1d/KV state!"
         );
         assert!(backend.stats().sk_reads >= sk_before);
-        assert!(backend.tab_tick_session().unwrap().released_ticks() >= ticks_before);
 
         // Clear fault and retry: must succeed and match a clean sequential run bit-for-bit!
         backend.set_detailed_fault_for_test(None);
@@ -1823,6 +1802,23 @@ mod tests {
             state.state_bit_eq(&ref_st, true),
             "post-recovery speculative rollback must match clean sequential run bit-for-bit"
         );
+    }
+
+    /// A payment tick is released for a signed receipt, and packed execution in this process has none: with a tab
+    /// it is refused before anything is asked or paid. Paid packed inference goes to a worker.
+    #[test]
+    fn packed_execution_in_process_takes_no_tab() {
+        let mut seed = 0x7AB0_0008;
+        let model = synth_bonsai_model(false, &mut seed);
+        let run_cfg = test_packed_run_cfg(8, 8, false);
+        let tab = TabTickSession::ephemeral_os_seeded(64, 100).unwrap();
+        let mut backend = InProcessStreamReinsPireBackend::new(run_cfg.clone()).with_tab_tick_session(tab);
+        let mut state = BonsaiModelState::new_chunkbuf(&model.config, run_cfg.chunk_buf_config());
+        let local_lm = Some((ScaleQuantMode::ColMaxNorm7, 10u8));
+        let err = forward_tokens(&model, &mut backend, &mut state, &[1, 3, 5, 7], false, local_lm).unwrap_err();
+        assert!(err.to_string().contains("no signed receipt"), "{err}");
+        assert_eq!(backend.tab_tick_session().unwrap().released_ticks(), 0);
+        assert_eq!((backend.stats().packed_queries, backend.stats().tab_ticks_released), (0, 0));
     }
 
     /// Confirms WAN layer-RTT accounting for `Ternary Bonsai 2.5` 27B (`64` layers) and 2B (`24` layers)

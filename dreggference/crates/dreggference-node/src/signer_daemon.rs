@@ -1318,10 +1318,12 @@ mod tests {
 
         drop(handle);
         assert!(std::fs::symlink_metadata(&sock).is_err(), "a stopped daemon removes its socket");
-        // A socket left by a dead daemon (lock free, owned by us) is replaced.
+        // A socket left by a dead daemon (lock free, owned by us) is replaced: nobody listens on the old one, and
+        // somebody does on the new. Its inode number says nothing, since a file system may give it out again.
         drop(UnixListener::bind(&sock).unwrap());
+        assert_eq!(UnixStream::connect(&sock).err().unwrap().kind(), io::ErrorKind::ConnectionRefused);
         let again = SignerDaemon::bind(SignerDaemonConfig::new(&sock, policy()), unkeyed()).unwrap();
-        assert_ne!(std::fs::symlink_metadata(&sock).unwrap().ino(), ino);
+        UnixStream::connect(&sock).unwrap();
         drop(again);
 
         let file = dir.path().join("plain.sock");
