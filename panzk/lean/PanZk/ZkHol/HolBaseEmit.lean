@@ -4,10 +4,11 @@ import PanZk.ZkHol.HolBase
 /-!
 # `hol_base.txt`: HOL4's base as the receiver of HOL certificates reads it
 
-`panzk_zkvm::zolean::hol_to_lean` admits a HOL4 theorem over the base axioms as `HolToLeanBridge.hol4Run_admits` says. It has
-to know three things, and this file prints them from the definitions the theorem is about: the declarations of
+`panzk_zkvm::zolean::hol_to_lean` admits a HOL4 theorem over the base as `HolToLeanBridge.hol4Run_admits` says. It has
+to know four things, and this file prints them from the definitions the theorem is about: the declarations of
 `HolBaseEnv.baseEnv` (`decl`: number, kind, type and a definition's value; the proofs of the theorems stay here, where the kernel
-checked them), the reading of the constants (`const`: `HolBase.baseDefs`), and the axioms (`axiom`: `HolBase.axioms`). Expressions, types and terms
+checked them), the type operators (`op`: name, arguments, and the constants of the type and of an element of it), the reading of the constants (`const`: `HolBase.base`; a
+name, a number, the type variables whose types and whose elements it takes, and the generic type), and the axioms (`axiom`: `HolBase.axioms`). Expressions, types and terms
 are in prefix notation, one token a word.
 -/
 
@@ -46,7 +47,7 @@ end
 def term : Term → List String
   | .mk _ (.bvar i t) => ["b", toString i] ++ ty t
   | .mk _ (.const n _ t) => ["c", name n] ++ ty t
-  | .mk _ (.fvar _ _) => ["?"]
+  | .mk _ (.fvar n t) => ["f", name n] ++ ty t
   | .mk _ (.app f x _) => "@" :: term f ++ term x
   | .mk _ (.abs t b _) => "\\" :: ty t ++ term b
 
@@ -55,11 +56,16 @@ def declLine (ci : ConstInfo) : List String :=
   | .defn v => ["decl", toString ci.name, "defn"] ++ expr ci.type ++ expr v
   | _ => ["decl", toString ci.name, "thm"] ++ expr ci.type
 
+def opLine (o : OpDef × Expr) : List String :=
+  ["op", name o.1.name, toString o.1.arity] ++ expr o.1.e ++ expr o.2
+
+def vars (vs : List String) : String := if vs.isEmpty then "-" else ",".intercalate vs
+
 def constLine (d : ConstDef) : List String :=
-  ["const", name d.name] ++ expr d.e ++ [toString d.vs.length, toString d.ws.length] ++ ty d.gty
+  ["const", name d.name] ++ expr d.e ++ [vars d.vs, vars d.ws] ++ ty d.gty
 
 def lines : List (List String) :=
-  baseEnv.consts.reverse.map declLine ++ HolBase.baseDefs.map constLine ++ HolBase.axioms.map fun a => "axiom" :: term a
+  baseEnv.consts.reverse.map declLine ++ HolBase.baseOps.map opLine ++ HolBase.base.consts.map constLine ++ HolBase.axioms.map fun a => "axiom" :: term a
 
 /-- Everything printed is one of the forms above. -/
 theorem lines_whole : lines.all (fun l => !l.contains "?") = true := by decide +kernel

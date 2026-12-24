@@ -1,25 +1,24 @@
-//! A HOL4 library theorem's whole derivation, checked by the zkHOL kernel book on SemVM.
+//! HOL4 library theorems, from HOL's axioms to a declaration of the Lean book.
 //!
-//! The vendored OpenTheory articles of HOL4's core theories (`panzk/articles/hol4`) are replayed
-//! in theory order, so a theorem's derivation runs back through every lemma those articles
-//! prove, down to the sequents they import or define. One theorem's derivation is sliced out,
+//! The vendored OpenTheory articles of HOL4's first theories (`panzk/articles/pancake`, from `min` to `option`) are replayed
+//! in theory order, so a theorem's derivation runs back through every lemma that those articles
+//! prove, down to HOL's axioms and to definitions. One theorem's derivation is sliced out,
 //! checked natively by `check_dag`, executed by `zkhol_semvm.sembook`, proved, and verified as a
-//! closed certificate.
+//! closed certificate; `zolean::hol_to_lean` then declares its Lean translation, and a certificate of the Lean book cites the declaration.
 //!
 //! What the receiver checks. `verify_closed` takes two values the receiver holds independently
 //! of the certificate:
 //!
-//! * the theory root, pinned below per theorem. It commits to the whole name and string tables
-//!   and to the ordered list of axiom sequents the derivation may use: the sequents the articles
-//!   import from theories that are not vendored (mostly `boolTheory`) and the defining sequents
-//!   of the constants involved;
+//! * the theory root. It commits to the whole name and string tables
+//!   and to the ordered list of axiom sequents the derivation may use. The receiver computes it (`theory_of`) from the axioms, each of which is one of
+//!   `PanZk.ZkHol.HolBase.axioms`, which are theorems in Lean, or a definition `c = t`, which the translation unfolds;
 //! * the goal hash, computed here from the statement written out by constant name and type in
 //!   a builder that has seen nothing but the theory's tables.
 //!
 //! An accepted proof then says that some DAG the book accepts ends in that sequent using only
 //! axioms under that root (`PanZk.ZkLean.SemVmBookSound.zkHolSemBook_regions_sound` is the Lean
-//! statement about the book). It does not say the axioms hold, or that the definitions among
-//! them are conservative. The derivation stays private except for its size: the proof shows
+//! statement about the book), and `PanZk.ZkHol.HolToLeanBridge.hol4Run_admits` that the translated sequent has a proof in the Lean kernel. The derivation stays private
+//! except for its size: the proof shows
 //! which regions ran, the size classes of the tables, and the fuel spent, which is the number
 //! of activations.
 //!
@@ -33,22 +32,26 @@ use std::time::Instant;
 use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
 use panzk_zkvm::zkhol::article::{Article, slice};
 use panzk_zkvm::zkhol::{Builder, Dag, Tables, Witness, check_dag};
-use panzk_zkvm::zolean::hol_to_lean::{LeanNames, Translated, admit_hol_theorem, base_axioms_of, base_env, base_theory, translate};
+use panzk_zkvm::zolean::hol_to_lean::{HolAxiom, LeanNames, Translated, admit_hol_theorem, axioms_of, base_axiom_count, base_env, definitions_of, theory_of, translate};
 use panzk_zkvm::zolean::{
     EMPTY_CTX_SENTINEL, HolTheory, HolographicEnv, ZoleanCert, ZoleanEnvEntry, ZoleanError, ZoleanExprKind, ZoleanFactRule,
     ZoleanFactStep, ZoleanProof, ZoleanWitness, execute_hol_semvm, hol_sequent_hash48, zkhol_semvm_program,
 };
 
-/// HOL4's core theories in dependency order. Each article's imports that an earlier article
+/// HOL4's first theories in dependency order. Each article's imports that an earlier article
 /// exports are answered by that export's derivation.
-const ARTICLES: [&str; 9] =
-    ["bool_defs", "prove_base_assums", "marker", "combin", "num", "one", "sum", "option", "pair"];
+const ARTICLES: [&str; 14] = [
+    "min", "bool", "marker", "num", "normalForms", "sat", "combin", "relation", "prim_rec", "quotient", "pair", "sum", "one", "option",
+];
 
+/// The articles up to and including `upto`. They are vendored compressed, and `xz` unpacks them as it does for `articles/pancake/check.sh`.
 fn read_articles(upto: &str) -> Article {
     let mut article = Article::new();
     for name in ARTICLES {
-        let path = format!("{}/../../articles/hol4/{name}.ot.art", env!("CARGO_MANIFEST_DIR"));
-        article.read(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")));
+        let path = format!("{}/../../articles/pancake/{name}.ot.art.xz", env!("CARGO_MANIFEST_DIR"));
+        let out = std::process::Command::new("xz").args(["-dc", &path]).output().expect("the program xz");
+        assert!(out.status.success(), "{path}: {}", String::from_utf8_lossy(&out.stderr));
+        article.read(std::str::from_utf8(&out.stdout).expect("an article is text"));
         if name == upto {
             return article;
         }
@@ -216,7 +219,7 @@ fn derivation(upto: &str, statement: fn(&mut Builder) -> u32) -> Dag {
 
 /// `⊢ statement` written down from the theory's tables and nothing else of the prover's: its arena, the empty list of
 /// hypotheses and the conclusion.
-fn receiver_statement(tables: &Tables, statement: fn(&mut Builder) -> u32) -> (Witness, u32, u32) {
+fn receiver_statement(tables: &Tables, statement: fn(&mut Builder) -> u32) -> (Builder, u32, u32) {
     let mut b = Builder::new();
     for name in &tables.names {
         b.name(&name.iter().map(String::as_str).collect::<Vec<_>>());
@@ -226,15 +229,14 @@ fn receiver_statement(tables: &Tables, statement: fn(&mut Builder) -> u32) -> (W
     }
     let concl = statement(&mut b);
     let hyps = b.hlist(&[]);
-    let w = b.peek();
-    assert_eq!(&w.tb, tables, "the statement uses only names and type variables of the theory");
-    (w, hyps, concl)
+    assert_eq!(&b.peek().tb, tables, "the statement uses only names and type variables of the theory");
+    (b, hyps, concl)
 }
 
 /// Its goal hash.
 fn receiver_goal(tables: &Tables, statement: fn(&mut Builder) -> u32) -> BinDigest {
-    let (w, hyps, concl) = receiver_statement(tables, statement);
-    hol_sequent_hash48(&w.ar, hyps, concl)
+    let (b, hyps, concl) = receiver_statement(tables, statement);
+    hol_sequent_hash48(&b.peek().ar, hyps, concl)
 }
 
 /// A certificate of the CIC book that the constant `thm`, the last entry of `env`, proves its declared type `stmt`.
@@ -265,48 +267,65 @@ fn cite(env: &HolographicEnv, thm: u64, stmt: &Translated) -> (ZoleanCert, BinDi
     (ZoleanCert::prove_zklean_zk(env, &wit, PROFILE, [0x32; 32]).expect("proves"), goal)
 }
 
+/// The Lean numbers of the type variables that the statements have, of an element of each, and of the relations that are free in `transitive_LEX`.
+fn names(b: &mut Builder) -> LeanNames {
+    let mut names = LeanNames::default();
+    for (i, v) in ["A", "B", "C", "D"].into_iter().enumerate() {
+        names.ty_vars.insert(v.into(), 900 + i as u64);
+        names.ty_var_elems.insert(v.into(), 910 + i as u64);
+    }
+    for (i, (r, on)) in [("R1", "A"), ("R2", "B")].into_iter().enumerate() {
+        let on = b.ty_var(on);
+        names.fvars.insert((vec![r.into()], relation(b, on)), 920 + i as u64);
+    }
+    names
+}
+
 /// The HOL4 theorem of `cert` as a declaration of the CIC book's environment over HOL4's base, and a closed certificate of that
 /// book that cites it.
-fn cross_to_lean(cert: &ZoleanCert, upto: &str, statement: fn(&mut Builder) -> u32) {
+fn cross_to_lean(cert: &ZoleanCert, dag: &Dag, statement: fn(&mut Builder) -> u32) {
     const THM: u64 = 1_000;
-    let theory = HolTheory::from_dag(&derivation(upto, statement));
-    let (stmt, hyps, concl) = receiver_statement(&theory.tables, statement);
-    let axioms = base_axioms_of(&theory, &stmt).expect("every axiom is one of HOL4's base");
-    println!("  axioms of HOL4's base, by slot: {axioms:?}");
-    let names = LeanNames::default();
+    let (mut b, hyps, concl) = receiver_statement(&dag.w.tb, statement);
+    let axioms = axioms_of(dag, &mut b).expect("every axiom is one of HOL4's base or a definition");
+    let names = names(&mut b);
+    let stmt = b.peek();
+    let definitions = axioms.iter().filter(|a| matches!(a, HolAxiom::Definition(_))).count();
+    println!("  axioms: {} of HOL4's base, {definitions} definitions", axioms.len() - definitions);
     let entry = admit_hol_theorem(cert, &stmt, hyps, concl, &axioms, &names, THM, PROFILE, TARGET).expect("admits");
     let env = HolographicEnv::build(base_env().unwrap().into_iter().chain([entry]).collect());
-    let (lean, goal) = cite(&env, THM, &translate(&stmt, hyps, concl, &names).unwrap());
+    let translated = translated(&stmt, &axioms, hyps, concl, &names);
+    let (lean, goal) = cite(&env, THM, &translated);
     lean.verify_closed(&env.env_root, &goal, PROFILE, TARGET).expect("verifies");
+    println!("  in Lean: a proposition of {} rows", translated.exprs.len());
 
     // The theory counts: without its axioms, or with one replaced, the certificate is of another root.
-    let mut others = vec![Vec::new(), axioms.clone()];
-    others[1][0] = (0..).find(|i| *i != axioms[0] && base_theory(&stmt, &[*i]).is_ok()).unwrap();
+    let base = axioms.iter().position(|a| matches!(a, HolAxiom::Base(_))).expect("some axiom is the base's");
+    let mut others = vec![axioms.clone(), axioms.clone()];
+    others[0].remove(base);
+    others[1][base] = (0..base_axiom_count() as u8).map(HolAxiom::Base)
+        .find(|a| *a != axioms[base] && theory_of(&stmt, &[*a]).is_ok()).unwrap();
     for other in others {
         assert!(admit_hol_theorem(cert, &stmt, hyps, concl, &other, &names, THM, PROFILE, TARGET).is_err());
     }
+}
+
+fn translated(stmt: &Witness, axioms: &[HolAxiom], hyps: u32, concl: u32, names: &LeanNames) -> Translated {
+    translate(stmt, &definitions_of(axioms), hyps, concl, names).unwrap()
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn digest(hex: &str) -> BinDigest {
-    let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
-    bytes.try_into().expect("a 48-byte digest")
-}
-
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
 const TARGET: BinTarget = BinTarget::Qrom128;
 
-/// Prove `⊢ statement` from its derivation in the articles and verify the certificate against
-/// the pinned theory root and the receiver's own goal hash.
-fn prove_and_verify(theorem: &str, upto: &str, statement: fn(&mut Builder) -> u32, theory_root: &str) -> ZoleanCert {
+/// Prove `⊢ statement` from its derivation in the articles, verify the certificate against the receiver's own goal hash and theory root, and take the theorem to Lean.
+fn prove_and_cross(theorem: &str, upto: &str, statement: fn(&mut Builder) -> u32) -> ZoleanCert {
     let t = Instant::now();
     let dag = derivation(upto, statement);
     let replay = t.elapsed();
     let theory = HolTheory::from_dag(&dag);
-    assert_eq!(hex(&theory.theory_root), theory_root, "{theorem}: the articles no longer give the pinned theory");
     let target = dag.steps.len() - 1;
     let distinct: std::collections::BTreeSet<_> = theory.axiom_seq_hashes.iter().collect();
     println!("theorem {theorem}");
@@ -353,7 +372,7 @@ fn prove_and_verify(theorem: &str, upto: &str, statement: fn(&mut Builder) -> u3
     let proof_bytes = proof.to_bytes().len();
 
     // The receiver: the pinned root, its own goal, and the bytes.
-    let root = digest(theory_root);
+    let root = theory.theory_root;
     let goal = receiver_goal(&theory.tables, statement);
     let t = Instant::now();
     let received = ZoleanCert::from_bytes(&bytes).expect("decodes");
@@ -363,6 +382,7 @@ fn prove_and_verify(theorem: &str, upto: &str, statement: fn(&mut Builder) -> u3
         "  proof ({PROFILE:?}): {proof_bytes} bytes, certificate {} bytes; execute and prove {prove:?}, decode and verify {verify:?}",
         bytes.len()
     );
+    cross_to_lean(&received, &dag, statement);
     received
 }
 
@@ -382,17 +402,36 @@ fn assert_bound_to_statement(cert: &ZoleanCert, other_goal: BinDigest) {
     assert!(matches!(retheoried.verify_closed(&root, &goal, PROFILE, TARGET), Err(ZoleanError::SemVm(_))));
 }
 
+/// Every theorem that the articles from `bool` to `option` export rests on axioms that are theorems of the Lean kernel (`HolBase.base_holds`) and on definitions.
 #[test]
-fn imp_antisym_ax_from_the_base_articles() {
-    let cert = prove_and_verify(
-        "boolTheory.IMP_ANTISYM_AX",
-        "prove_base_assums",
-        imp_antisym_ax,
-        "17681f59571b68b0ef71b1ff1d0915f07edd6170e4626e6b787e4ed0f676ae4d6e378e2afcb1ad5e04c156286375634c",
-    );
-    cross_to_lean(&cert, "prove_base_assums", imp_antisym_ax);
+fn the_first_theories_rest_on_the_base_and_on_definitions() {
+    let article = read_articles("option");
+    let exports = article.exports.len();
+    let dag = article.b.finish();
+    let mut b = Builder::new();
+    for name in &dag.w.tb.names {
+        b.name(&name.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    for s in &dag.w.tb.strs {
+        b.str_handle(s);
+    }
+    let axioms = axioms_of(&dag, &mut b).expect("every axiom is one of the base or a definition");
+    let used: std::collections::BTreeSet<_> = axioms.iter().filter_map(|a| if let HolAxiom::Base(i) = a { Some(*i) } else { None }).collect();
+    println!("{exports} theorems, {} axioms, {} of them in the base", axioms.len(), used.len());
+    assert_eq!(used.len(), base_axiom_count(), "the base has an axiom that no article takes");
+    // The definitions can be made one after the other: each constant of them has a reading.
+    let (none, bo) = (b.hlist(&[]), b.bool_ty());
+    let truth = konst(&mut b, &["HOL4", "bool", "T"], bo);
+    let names = names(&mut b);
+    translate(&b.peek(), &definitions_of(&axioms), none, truth, &names).expect("every definition is one");
+    assert!(exports > 900);
+}
+
+#[test]
+fn imp_antisym_ax_from_the_base() {
+    let cert = prove_and_cross("boolTheory.IMP_ANTISYM_AX", "bool", imp_antisym_ax);
     // The converse-free statement `∀t1 t2. (t1 ⇒ t2) ⇒ (t1 ⇔ t2)` is a different goal.
-    let theory = HolTheory::from_dag(&derivation("prove_base_assums", imp_antisym_ax));
+    let theory = HolTheory::from_dag(&derivation("bool", imp_antisym_ax));
     let weaker = receiver_goal(&theory.tables, |b| {
         let bo = b.bool_ty();
         let (t1, t2) = (b.bvar(1, bo), b.bvar(0, bo));
@@ -407,35 +446,26 @@ fn imp_antisym_ax_from_the_base_articles() {
 
 #[test]
 #[ignore = "several gigabytes: run it by name"]
-fn optrel_eq_from_the_core_theories() {
-    prove_and_verify(
-        "optionTheory.OPTREL_eq",
-        "option",
-        optrel_eq,
-        "c7fb9ab9c8c6770a4060cbde3b84f06cbd397887111090ff986dea49f3cf4f90e86c1dc8c535813b065afd72162d37e5",
-    );
-}
-
-#[test]
-#[ignore = "about ten gigabytes and a minute: run it by name"]
-fn sum_equiv_from_the_core_theories() {
-    prove_and_verify(
-        "sumTheory.SUM_EQUIV",
-        "sum",
-        sum_equiv,
-        "59437c4904971c9fe4e617e3140cb7f60b7b9042f8507a0b65a418573c2ad7b7f20faaa6de7510aa06ee385fe08e78ec",
-    );
+fn optrel_eq_from_the_base() {
+    prove_and_cross("optionTheory.OPTREL_eq", "option", optrel_eq);
 }
 
 #[test]
 #[ignore = "several gigabytes: run it by name"]
-fn transitive_lex_from_the_core_theories() {
-    prove_and_verify(
-        "pairTheory.transitive_LEX",
-        "pair",
-        transitive_lex,
-        "30146bab731b89fb49d6d31d0af358b759c6d6dc55e53ba9d4f144e5e30e19b57cb13942176914a806e151c2824a5dbd",
-    );
+fn sum_equiv_from_the_base() {
+    prove_and_cross("sumTheory.SUM_EQUIV", "sum", sum_equiv);
+}
+
+#[test]
+#[ignore = "several gigabytes: run it by name"]
+fn transitive_lex_from_the_base() {
+    prove_and_cross("pairTheory.transitive_LEX", "pair", transitive_lex);
+}
+
+#[test]
+#[ignore = "several gigabytes: run it by name"]
+fn wf_lex_from_the_base() {
+    prove_and_cross("pairTheory.WF_LEX", "pair", wf_lex);
 }
 
 /// The book takes the whole derivation of `WF_LEX`, every row checked, without a proof.

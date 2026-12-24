@@ -413,29 +413,29 @@ after. The 32-byte successor is extra. All six payment tests passed.
 ## Checking a HOL4 library theorem
 
 The [library test](../crates/panzk-zkvm/tests/zkhol_library_theorem.rs)
-replays the nine vendored [HOL4 core-theory articles](../articles/hol4)
-in theory order: 492 exports, 115,326 primitive inferences, 80 definitions
-taken as axioms. It slices out one theorem's whole derivation, back to the
-articles' imports and definitions, and proves it on `zkhol_semvm`. The
-receiver holds a pinned theory root (names, strings and the ordered axiom
-sequents) and builds the goal hash itself from the statement. The proof
-does not show that the axioms hold or that the definitions are
-conservative. The derivation stays hidden apart from its size class and
-which regions ran.
+replays fourteen of the vendored [articles](../articles/pancake), HOL4's
+theories from `min` to `option`: 954 exported theorems, 448,050 primitive
+inferences. It slices out one theorem's whole derivation, back to HOL's
+axioms and to definitions, and proves it on `zkhol_semvm`. The receiver
+builds the goal hash itself from the statement and computes the theory root
+from the axioms. Each axiom is a definition `c = t` or one of 41 statements
+that are theorems of the certified Lean kernel (`HolBase.base_holds`): the
+thirteen axioms of `bool`, and what the articles take without proof about
+numbers, products, sums and options. The derivation stays hidden apart from
+its size class and which regions ran.
 
-| Theorem | Primitive steps | Arena / memo rows |
-| --- | ---: | ---: |
-| `boolTheory.IMP_ANTISYM_AX` | 565 | 1,205 / 2,119 |
-| `optionTheory.OPTREL_eq` | 3,593 | 6,587 / 15,348 |
-| `pairTheory.transitive_LEX` | 6,452 | 11,985 / 38,695 |
-| `sumTheory.SUM_EQUIV` | 8,411 | 18,556 / 53,814 |
+`admit_hol_theorem` then declares the theorem's Lean translation, with every
+definition unfolded, and a certificate of the Lean book cites the declaration.
 
-These derivations replay and pass `check_dag`. Proving them is pending: the
-test's integrator gate on hbox has not run yet. Its prover and verifier
-numbers, activations and peak memory will go here with the pinned theory roots.
+| Theorem | Primitive steps | Arena / memo rows | Axioms of the base | Definitions | Rows of the Lean statement |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `boolTheory.IMP_ANTISYM_AX` | 2,480 | 2,504 / 1,850 | 10 | 0 | 22 |
+| `optionTheory.OPTREL_eq` | 10,979 | 12,453 / 17,434 | 14 | 1 | 55 |
+| `pairTheory.transitive_LEX` | 25,242 | 24,889 / 49,048 | 15 | 3 | 106 |
+| `pairTheory.WF_LEX` | 36,487 | 43,519 / 90,251 | 15 | 6 | 132 |
+| `sumTheory.SUM_EQUIV` | 39,859 | 41,203 / 73,688 | 20 | 2 | 146 |
 
-`pairTheory.WF_LEX` (9,986 steps, 74,692 memo rows) is the widest. The book takes
-up to 2^24 memo rows and 2^20 arena rows or steps.
+The book takes up to 2^24 memo rows and 2^20 arena rows or steps.
 
 ## Checking a Lean kernel proof term
 

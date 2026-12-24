@@ -25,7 +25,7 @@ reindexing `M.reindex σ`, which is the form in which article soundness delivers
 theorem over a class of models closed under reindexing (`deriv_sound`, `MClass`). So a model
 built from checked articles discharges these seven fields from `StdBase` and the articles'
 exports instead of assuming them. That the five terms below are, up to the erasure the article
-checker performs, the conclusions exported by `articles/hol4/{pair,option,combin}.ot.art` is
+checker performs, the conclusions exported by `articles/pancake/{pair,option,combin}.ot.art.xz` is
 checked by running the article checker, not by this file.
 -/
 

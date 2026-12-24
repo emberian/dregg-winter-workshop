@@ -1,22 +1,25 @@
 //! A HOL theorem as a declaration of the CIC book's environment.
 //!
 //! [`translate`] writes a HOL sequent as a Lean proposition (`PanZk.ZkHol.HolToLean.trSeq`): `bool` is
-//! `Prop`, `a → b` is a `Π`, primitive equality is `Eq`, the constants of HOL4's `bool` are Lean's connectives
-//! (`PanZk.ZkHol.HolBase.baseDefs`), hypotheses are premises, and every other name is a constant that
+//! `Prop`, `a → b` is a `Π`, primitive equality is `Eq`, the types and constants of HOL4's first theories are those of
+//! `PanZk.ZkHol.HolBase.base` (Lean's connectives, `num`, products, sums, options), hypotheses are premises, a constant that HOL defines by `c = t` is the
+//! translation of `t` at the instance where it stands, and every other name is a constant that
 //! [`LeanNames`] gives. [`admit_hol_theorem`] is the receiver: it checks a certificate of the HOL book against a
-//! statement it holds itself, over a theory whose axioms are among HOL4's twenty, and returns the
+//! statement it holds itself, over a theory whose axioms are definitions or among the base's, and returns the
 //! environment entry that declares the translated statement. The environment it goes into has the entries of
 //! [`base_env`]; certificates of the CIC book over it are ordinary closed ones.
 //!
 //! `PanZk.ZkHol.HolToLeanBridge.hol4Run_admits` is the statement about an accepted run: `trSeq` of its sequent has a proof
-//! term in the environment before the declaration. The twenty axioms are theorems there, over equality
-//! and a choice function (`HolBaseSound`), so the HOL theory adds no assumption. Three things are assumed of this receiver:
+//! term in the environment before the declaration. The base's axioms are theorems there, over equality,
+//! a choice function, subtypes and the natural numbers (`HolBaseSound`), and a definition holds because it is unfolded, so the HOL theory adds no assumption. Three
+//! things are assumed of this receiver:
 //! that a certificate it accepts is of such a run (the proof system); that [`translate`], which is not the Lean function,
-//! computes `trSeq` (the test compares the two on `PanZk.ZkHol.HolToLeanCases`, and no theorem says it of every sequent); and
+//! computes `trSeq` (the test compares the two on `PanZk.ZkHol.HolToLeanCases`, and no theorem says it of every sequent), and refuses definitions that are not
+//! `DefsOk` in some order; and
 //! that each constant that [`LeanNames`] gives is declared in the environment at the translated type (`Carriers.Ok`), which is
 //! for whoever writes the names to see to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinTarget, BinZkProfile};
@@ -25,12 +28,13 @@ use super::{
     HolTheory, ZoleanCert, ZoleanDeclKind, ZoleanDomain, ZoleanEntryMode, ZoleanEnvEntry, ZoleanError,
     ZoleanExprKind, ZoleanLevelKind, ZoleanWitness, digest48_to_words, hol_sequent_hash48,
 };
-use crate::zkhol::{Builder, Dag, NAME_ARROW, NAME_BOOL, NAME_EQ, View, Witness};
+use crate::zkhol::article::Slice;
+use crate::zkhol::{Builder, Dag, NAME_ARROW, NAME_BOOL, NAME_EQ, Tables, View, Witness};
 
 /// HOL4's base as `PanZk.ZkHol.HolBaseEmit` prints it.
 const HOL_BASE: &str = include_str!("../../artifacts/zolean/hol_base.txt");
 
-/// The constants that the names of a statement stand for. Constants and free variables are told apart by
+/// The constants that the names of a statement stand for, for those that are neither the base's nor defined. Constants and free variables are told apart by
 /// their type, a row of the statement's arena.
 #[derive(Clone, Debug, Default)]
 pub struct LeanNames {
@@ -44,17 +48,19 @@ pub struct LeanNames {
     pub fvars: HashMap<(Vec<String>, u32), u64>,
 }
 
-/// A constant of the base: its number, whether it takes the type `A` of its generic type and an element of it, and
-/// that generic type in the notation of [`HOL_BASE`].
+/// A constant of the base: its number, the variables of its generic type whose types it takes and then those of which it takes an
+/// element, and that type in the notation of [`HOL_BASE`].
 struct BaseConst {
     id: u64,
-    takes_type: bool,
-    takes_elem: bool,
+    types: Vec<&'static str>,
+    elems: Vec<&'static str>,
     ty: Vec<&'static str>,
 }
 
 struct Base {
     decls: Vec<Vec<&'static str>>,
+    /// By name and number of arguments: the constant of the type operator, and one that gives an element.
+    ops: HashMap<(Vec<String>, usize), (u64, u64)>,
     consts: HashMap<Vec<String>, BaseConst>,
     axioms: Vec<Vec<&'static str>>,
 }
@@ -62,16 +68,22 @@ struct Base {
 fn base() -> &'static Base {
     static BASE: OnceLock<Base> = OnceLock::new();
     BASE.get_or_init(|| {
-        let mut base = Base { decls: Vec::new(), consts: HashMap::new(), axioms: Vec::new() };
+        let mut base = Base { decls: Vec::new(), ops: HashMap::new(), consts: HashMap::new(), axioms: Vec::new() };
+        let number = |w: &str| w.parse().expect("hol_base.txt: a constant's number");
+        let vars = |w: &'static str| if w == "-" { Vec::new() } else { w.split(',').collect() };
         for line in HOL_BASE.lines() {
             let words: Vec<&'static str> = line.split(' ').collect();
             match words[0] {
                 "decl" => base.decls.push(words[1..].to_vec()),
                 "axiom" => base.axioms.push(words[1..].to_vec()),
+                // name, arguments, `c` id, `c` element
+                "op" => {
+                    let arity = words[2].parse().expect("hol_base.txt: a number of arguments");
+                    base.ops.insert((name_of(words[1]), arity), (number(words[4]), number(words[6])));
+                }
+                // name, `c` id, types, elements, generic type
                 "const" => {
-                    // name, `c` id, number of types, number of elements, generic type
-                    let id = words[3].parse().expect("hol_base.txt: a constant's number");
-                    let entry = BaseConst { id, takes_type: words[4] == "1", takes_elem: words[5] == "1", ty: words[6..].to_vec() };
+                    let entry = BaseConst { id: number(words[3]), types: vars(words[4]), elems: vars(words[5]), ty: words[6..].to_vec() };
                     base.consts.insert(name_of(words[1]), entry);
                 }
                 other => panic!("hol_base.txt: line {other}"),
@@ -205,8 +217,8 @@ impl Rows {
     }
 }
 
-/// The entries of `PanZk.ZkHol.HolBaseEnv.baseEnv`: equality and choice, the connectives of HOL4's `bool` with what they
-/// unfold to, and the twenty axioms. Lean's kernel has checked the proofs of the theorems among them.
+/// The entries of `PanZk.ZkHol.HolBaseEnv.baseEnv`: equality, choice, subtypes and numbers, the connectives of HOL4's `bool` with what they
+/// unfold to, the first data types, and the axioms. Lean's kernel has checked the proofs of the theorems among them.
 pub fn base_env() -> Result<Vec<ZoleanEnvEntry>, ZoleanError> {
     let mut out = Vec::new();
     for decl in &base().decls {
@@ -228,18 +240,224 @@ pub fn base_env() -> Result<Vec<ZoleanEnvEntry>, ZoleanError> {
     Ok(out)
 }
 
+/// Types and terms, each once. What a definition stands for at an instance is a term that the statement's arena need not have.
+#[derive(Default)]
+struct Terms {
+    views: Vec<View>,
+    ids: HashMap<View, u32>,
+}
+
+/// `v` with other rows for its children.
+fn with_children(v: View, f: &mut impl FnMut(u32) -> Result<u32, ZoleanError>) -> Result<View, ZoleanError> {
+    Ok(match v {
+        View::TyVar(_) | View::TyOp0(_) | View::HNil | View::Bad => v,
+        View::TyOp1(n, x) => View::TyOp1(n, f(x)?),
+        View::TyOp2(n, x, y) => View::TyOp2(n, f(x)?, f(y)?),
+        View::Const(n, ty) => View::Const(n, f(ty)?),
+        View::Fvar(n, ty) => View::Fvar(n, f(ty)?),
+        View::Bvar(i, ty) => View::Bvar(i, f(ty)?),
+        View::App(g, x, ty) => View::App(f(g)?, f(x)?, f(ty)?),
+        View::Abs(a, x, ty) => View::Abs(f(a)?, f(x)?, f(ty)?),
+        View::HCons(x, l) => View::HCons(f(x)?, f(l)?),
+    })
+}
+
+fn children(v: View) -> Vec<u32> {
+    let mut out = Vec::new();
+    with_children(v, &mut |x| {
+        out.push(x);
+        Ok(x)
+    })
+    .expect("no child is refused");
+    out
+}
+
+impl Terms {
+    fn push(&mut self, v: View) -> u32 {
+        let next = self.views.len() as u32;
+        *self.ids.entry(v).or_insert_with(|| {
+            self.views.push(v);
+            next
+        })
+    }
+
+    fn view(&self, h: u32) -> View {
+        self.views[h as usize]
+    }
+
+    /// Row `h` of `w`, which has to be well formed with all that it is made of.
+    fn import(&mut self, w: &Witness, h: u32, done: &mut HashMap<u32, u32>) -> Result<u32, ZoleanError> {
+        if let Some(&x) = done.get(&h) {
+            return Ok(x);
+        }
+        if !w.row_ok(h) {
+            return Err(ZoleanError::InvalidWitness("a HOL row is not well formed".into()));
+        }
+        let v = with_children(w.view_at(h), &mut |x| self.import(w, x, done))?;
+        if let View::Abs(ty, body, _) = v
+            && !self.leaves(body, 0, &mut HashSet::new(), &|leaf, depth| !matches!(leaf, View::Bvar(i, of) if i == depth && of != ty))
+        {
+            return Err(ZoleanError::InvalidWitness("a bound variable has another type than its binder".into()));
+        }
+        let x = self.push(v);
+        done.insert(h, x);
+        Ok(x)
+    }
+
+    /// Whether `ok` holds of every variable of the term `h`, given how many binders of `h` it is under.
+    fn leaves(&self, h: u32, depth: u32, seen: &mut HashSet<(u32, u32)>, ok: &impl Fn(View, u32) -> bool) -> bool {
+        if !seen.insert((h, depth)) {
+            return true;
+        }
+        match self.view(h) {
+            View::App(f, x, _) => self.leaves(f, depth, seen, ok) && self.leaves(x, depth, seen, ok),
+            View::Abs(_, x, _) => self.leaves(x, depth + 1, seen, ok),
+            v @ (View::Bvar(..) | View::Fvar(..)) => ok(v, depth),
+            _ => true,
+        }
+    }
+
+    /// Row `h` with the types `at` for its type variables (`tmTySubst`).
+    fn instantiate(&mut self, h: u32, at: &HashMap<u32, u32>, done: &mut HashMap<u32, u32>) -> u32 {
+        if let Some(&x) = done.get(&h) {
+            return x;
+        }
+        let x = match self.view(h) {
+            View::TyVar(s) => at.get(&s).copied().unwrap_or(h),
+            v => {
+                let v = with_children(v, &mut |x| Ok(self.instantiate(x, at, done))).expect("an instance is never refused");
+                self.push(v)
+            }
+        };
+        done.insert(h, x);
+        x
+    }
+
+    /// Whether `ty` is an instance of `pat`, with what the type variables of `pat` stand for in `at`.
+    fn instance_of(&self, pat: u32, ty: u32, at: &mut HashMap<u32, u32>, seen: &mut HashSet<(u32, u32)>) -> bool {
+        if !seen.insert((pat, ty)) {
+            return true;
+        }
+        match (self.view(pat), self.view(ty)) {
+            (View::TyVar(s), _) => *at.entry(s).or_insert(ty) == ty,
+            (View::TyOp0(m), View::TyOp0(n)) => m == n,
+            (View::TyOp1(m, x), View::TyOp1(n, a)) => m == n && self.instance_of(x, a, at, seen),
+            (View::TyOp2(m, x, y), View::TyOp2(n, a, b)) => m == n && self.instance_of(x, a, at, seen) && self.instance_of(y, b, at, seen),
+            _ => false,
+        }
+    }
+
+    /// Everything that `h` is made of.
+    fn parts(&self, h: u32) -> HashSet<u32> {
+        let (mut seen, mut stack) = (HashSet::new(), vec![h]);
+        while let Some(h) = stack.pop() {
+            if seen.insert(h) {
+                stack.extend(children(self.view(h)));
+            }
+        }
+        seen
+    }
+
+    fn ty_vars(&self, h: u32) -> HashSet<u32> {
+        self.parts(h).into_iter().filter(|&x| matches!(self.view(x), View::TyVar(_))).collect()
+    }
+
+    /// `c`'s name, its type and `t`, when `h` is `c = t`.
+    fn defining(&self, h: u32) -> Option<(u32, u32, u32)> {
+        let View::App(l, body, _) = self.view(h) else { return None };
+        let View::App(eq, c, _) = self.view(l) else { return None };
+        let (View::Const(NAME_EQ, eq_ty), View::Const(name, ty)) = (self.view(eq), self.view(c)) else { return None };
+        (self.eq_dom(eq_ty) == Some(ty)).then_some((name, ty, body))
+    }
+
+    /// `α` when row `ty` is `α → α → bool`.
+    fn eq_dom(&self, ty: u32) -> Option<u32> {
+        let View::TyOp2(NAME_ARROW, a, rest) = self.view(ty) else { return None };
+        let View::TyOp2(NAME_ARROW, a2, b) = self.view(rest) else { return None };
+        (a == a2 && self.view(b) == View::TyOp0(NAME_BOOL)).then_some(a)
+    }
+}
+
 struct Tr<'a> {
-    w: &'a Witness,
+    tb: &'a Tables,
     names: &'a LeanNames,
+    /// [`LeanNames::consts`] and [`LeanNames::fvars`], with the types as rows of `terms`.
+    consts: HashMap<(&'a [String], u32), u64>,
+    fvars: HashMap<(&'a [String], u32), u64>,
+    terms: Terms,
+    /// The definitions, by the name of the constant: its generic type and its body.
+    defs: HashMap<u32, (u32, u32)>,
     out: Rows,
     rows: HashMap<u32, u32>,
 }
 
-fn missing(what: &str, name: &[String]) -> ZoleanError {
-    ZoleanError::InvalidWitness(format!("no Lean constant for the HOL {what} {}", name.join(".")))
+fn refused(why: impl Into<String>) -> ZoleanError {
+    ZoleanError::InvalidWitness(why.into())
 }
 
-impl Tr<'_> {
+fn missing(what: &str, name: &[String]) -> ZoleanError {
+    refused(format!("no Lean constant for the HOL {what} {}", name.join(".")))
+}
+
+impl<'a> Tr<'a> {
+    /// The translation of what `w` has, with the definitions at the rows `definitions`. These may come in any order; `HolToLean.DefsOk` has to hold in some.
+    fn new(w: &'a Witness, definitions: &[u32], names: &'a LeanNames, done: &mut HashMap<u32, u32>) -> Result<Self, ZoleanError> {
+        let mut terms = Terms::default();
+        let mut typed = |of: &'a HashMap<(Vec<String>, u32), u64>| {
+            of.iter().map(|((n, ty), id)| Ok(((n.as_slice(), terms.import(w, *ty, done)?), *id))).collect::<Result<_, ZoleanError>>()
+        };
+        let (consts, fvars) = (typed(&names.consts)?, typed(&names.fvars)?);
+        let mut t = Tr { tb: &w.tb, names, consts, fvars, terms, defs: HashMap::new(), out: Rows::default(), rows: HashMap::new() };
+        for &d in definitions {
+            let row = t.terms.import(w, d, done)?;
+            t.define(row)?;
+        }
+        t.in_some_order()?;
+        Ok(t)
+    }
+
+    /// Takes the definition at row `h`, or refuses it: it has to be `c = t` for a constant `c` that is not the base's, `t` closed, and no type variable in `t` that `c`'s
+    /// type does not have.
+    fn define(&mut self, h: u32) -> Result<(), ZoleanError> {
+        let (name, ty, body) = self.terms.defining(h).ok_or_else(|| refused("not a definition of a constant"))?;
+        let dotted = self.name(name)?.join(".");
+        if name == NAME_EQ || base().consts.contains_key(self.name(name)?) {
+            return Err(refused(format!("{dotted} has a meaning already")));
+        }
+        if !self.terms.leaves(body, 0, &mut HashSet::new(), &|leaf, depth| matches!(leaf, View::Bvar(i, _) if i < depth)) {
+            return Err(refused(format!("the definition of {dotted} has a free variable")));
+        }
+        if !self.terms.ty_vars(body).is_subset(&self.terms.ty_vars(ty)) {
+            return Err(refused(format!("the definition of {dotted} has a type variable that its type does not have")));
+        }
+        match self.defs.insert(name, (ty, body)) {
+            Some(before) if before != (ty, body) => Err(refused(format!("two definitions of {dotted}"))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the definitions can be made one after the other: none speaks of itself, by itself or through others.
+    fn in_some_order(&self) -> Result<(), ZoleanError> {
+        let uses: HashMap<u32, HashSet<u32>> = self.defs.iter()
+            .map(|(&c, &(_, body))| {
+                let of = self.terms.parts(body).into_iter().filter_map(|x| match self.terms.view(x) {
+                    View::Const(n, _) if self.defs.contains_key(&n) => Some(n),
+                    _ => None,
+                });
+                (c, of.collect())
+            })
+            .collect();
+        let mut made = HashSet::new();
+        while made.len() < uses.len() {
+            let next: Vec<u32> = uses.iter().filter(|(c, of)| !made.contains(*c) && of.is_subset(&made)).map(|(&c, _)| c).collect();
+            if next.is_empty() {
+                return Err(refused("a definition speaks of itself"));
+            }
+            made.extend(next);
+        }
+        Ok(())
+    }
+
     fn push(&mut self, k: ZoleanExprKind) -> u32 {
         self.out.push(k)
     }
@@ -248,14 +466,13 @@ impl Tr<'_> {
         self.out.konst(id)
     }
 
-    /// Whether row `h` is an instance of the generic type at `ws`; `at` is what `A` stands for.
-    fn matches(&self, h: u32, ws: &mut std::slice::Iter<'_, &'static str>, at: &mut Option<u32>) -> bool {
+    /// Whether row `h` is an instance of the generic type at `ws`; `at` is what the variables stand for.
+    fn matches(&self, h: u32, ws: &mut std::slice::Iter<'_, &'static str>, at: &mut HashMap<&'static str, u32>) -> bool {
         if word(ws) == "v" {
-            word(ws);
-            return *at.get_or_insert(h) == h;
+            return *at.entry(word(ws)).or_insert(h) == h;
         }
         let (name, arity) = (word(ws), word(ws));
-        let (n, args): (u32, Vec<u32>) = match self.w.view_at(h) {
+        let (n, args): (u32, Vec<u32>) = match self.terms.view(h) {
             View::TyOp0(n) => (n, vec![]),
             View::TyOp1(n, x) => (n, vec![x]),
             View::TyOp2(n, x, y) => (n, vec![x, y]),
@@ -266,11 +483,17 @@ impl Tr<'_> {
             && args.into_iter().all(|x| self.matches(x, ws, at))
     }
 
+    /// The constant `id` applied to `args`.
+    fn apply(&mut self, id: u64, args: &[u32]) -> u32 {
+        let head = self.konst(id);
+        args.iter().fold(head, |f, &a| self.push(ZoleanExprKind::App(f, a)))
+    }
+
     /// An element of the type of row `ty` (`HolToLean.Carriers.wit`).
     fn elem(&mut self, ty: u32) -> Result<u32, ZoleanError> {
-        let (n, args) = match self.w.view_at(ty) {
+        let (n, args) = match self.terms.view(ty) {
             View::TyVar(s) => {
-                let s = &self.w.tb.strs[s as usize];
+                let s = &self.tb.strs[s as usize];
                 let id = *self.names.ty_var_elems.get(s).ok_or_else(|| missing("element of", std::slice::from_ref(s)))?;
                 return Ok(self.konst(id));
             }
@@ -285,58 +508,51 @@ impl Tr<'_> {
             View::TyOp0(n) => (n, vec![]),
             View::TyOp1(n, x) => (n, vec![x]),
             View::TyOp2(n, x, y) => (n, vec![x, y]),
-            _ => return Err(ZoleanError::InvalidWitness("expected a HOL type row".into())),
+            _ => return Err(refused("expected a HOL type row")),
         };
-        let name = self.name(n)?;
-        let id = *self.names.ty_op_elems.get(&(name.to_vec(), args.len())).ok_or_else(|| missing("element of", name))?;
-        let mut e = self.konst(id);
-        for a in args {
-            let a = self.row(a)?;
-            e = self.push(ZoleanExprKind::App(e, a));
-        }
-        Ok(e)
+        let op = (self.name(n)?.to_vec(), args.len());
+        let id = base().ops.get(&op).map(|o| o.1).or_else(|| self.names.ty_op_elems.get(&op).copied()).ok_or_else(|| missing("element of", &op.0))?;
+        let args = args.into_iter().map(|a| self.row(a)).collect::<Result<Vec<_>, _>>()?;
+        Ok(self.apply(id, &args))
     }
 
-    /// A constant of the base at this type (`HolBase.baseDefs`).
+    /// A constant of the base at this type (`HolBase.baseCn`).
     fn base_const(&mut self, n: u32, ty: u32) -> Result<Option<u32>, ZoleanError> {
         let Some(c) = base().consts.get(self.name(n)?) else { return Ok(None) };
-        let mut at = None;
+        let mut at = HashMap::new();
         if !self.matches(ty, &mut c.ty.iter(), &mut at) {
             return Ok(None);
         }
-        let mut e = self.konst(c.id);
-        if let Some(a) = at.filter(|_| c.takes_type) {
-            let x = self.row(a)?;
-            e = self.push(ZoleanExprKind::App(e, x));
-            if c.takes_elem {
-                let x = self.elem(a)?;
-                e = self.push(ZoleanExprKind::App(e, x));
-            }
+        let mut args = Vec::with_capacity(c.types.len() + c.elems.len());
+        for v in &c.types {
+            args.push(self.row(at[v])?);
         }
-        Ok(Some(e))
+        for v in &c.elems {
+            args.push(self.elem(at[v])?);
+        }
+        Ok(Some(self.apply(c.id, &args)))
     }
 
-    fn name(&self, n: u32) -> Result<&[String], ZoleanError> {
-        self.w.tb.names.get(n as usize).map(Vec::as_slice)
-            .ok_or_else(|| ZoleanError::InvalidWitness("name handle out of range".into()))
+    /// A defined constant at this type: its body at the instance (`HolToLean.withDef`).
+    fn defined(&mut self, n: u32, ty: u32) -> Result<Option<u32>, ZoleanError> {
+        let Some(&(gty, body)) = self.defs.get(&n) else { return Ok(None) };
+        let mut at = HashMap::new();
+        if !self.terms.instance_of(gty, ty, &mut at, &mut HashSet::new()) {
+            return Ok(None);
+        }
+        let body = self.terms.instantiate(body, &at, &mut HashMap::new());
+        self.row(body).map(Some)
+    }
+
+    fn name(&self, n: u32) -> Result<&'a [String], ZoleanError> {
+        self.tb.names.get(n as usize).map(Vec::as_slice).ok_or_else(|| refused("name handle out of range"))
     }
 
     fn ty_op(&mut self, n: u32, args: &[u32]) -> Result<u32, ZoleanError> {
-        let name = self.name(n)?;
-        let id = *self.names.ty_ops.get(&(name.to_vec(), args.len())).ok_or_else(|| missing("type operator", name))?;
-        let mut e = self.konst(id);
-        for &a in args {
-            let a = self.row(a)?;
-            e = self.push(ZoleanExprKind::App(e, a));
-        }
-        Ok(e)
-    }
-
-    /// `α` when row `ty` is `α → α → bool`.
-    fn eq_dom(&self, ty: u32) -> Option<u32> {
-        let View::TyOp2(NAME_ARROW, a, rest) = self.w.view_at(ty) else { return None };
-        let View::TyOp2(NAME_ARROW, a2, b) = self.w.view_at(rest) else { return None };
-        (a == a2 && self.w.view_at(b) == View::TyOp0(NAME_BOOL)).then_some(a)
+        let op = (self.name(n)?.to_vec(), args.len());
+        let id = base().ops.get(&op).map(|o| o.0).or_else(|| self.names.ty_ops.get(&op).copied()).ok_or_else(|| missing("type operator", &op.0))?;
+        let args = args.iter().map(|&a| self.row(a)).collect::<Result<Vec<_>, _>>()?;
+        Ok(self.apply(id, &args))
     }
 
     /// The expression of a type or term row. Indices are kept, so a row has one translation at every depth.
@@ -344,53 +560,52 @@ impl Tr<'_> {
         if let Some(&e) = self.rows.get(&h) {
             return Ok(e);
         }
-        let older = |x: u32| {
-            if x < h { Ok(x) } else { Err(ZoleanError::InvalidWitness("HOL row refers to a later row".into())) }
-        };
-        let e = match self.w.view_at(h) {
+        let e = match self.terms.view(h) {
             View::TyVar(s) => {
-                let s = self.w.tb.strs.get(s as usize)
-                    .ok_or_else(|| ZoleanError::InvalidWitness("string handle out of range".into()))?;
+                let s = self.tb.strs.get(s as usize).ok_or_else(|| refused("string handle out of range"))?;
                 let id = *self.names.ty_vars.get(s).ok_or_else(|| missing("type variable", std::slice::from_ref(s)))?;
                 self.konst(id)
             }
             View::TyOp0(NAME_BOOL) => self.push(ZoleanExprKind::Sort(ZERO)),
             View::TyOp0(n) => self.ty_op(n, &[])?,
-            View::TyOp1(n, x) => self.ty_op(n, &[older(x)?])?,
+            View::TyOp1(n, x) => self.ty_op(n, &[x])?,
             View::TyOp2(NAME_ARROW, x, y) => {
-                let (x, y) = (self.row(older(x)?)?, self.row(older(y)?)?);
+                let (x, y) = (self.row(x)?, self.row(y)?);
                 self.push(ZoleanExprKind::ForallE(x, y))
             }
-            View::TyOp2(n, x, y) => self.ty_op(n, &[older(x)?, older(y)?])?,
-            View::Const(n, ty) => match self.eq_dom(older(ty)?) {
+            View::TyOp2(n, x, y) => self.ty_op(n, &[x, y])?,
+            View::Const(n, ty) => match self.terms.eq_dom(ty) {
                 Some(a) if n == NAME_EQ => {
-                    let (eq, a) = (self.konst(EQ), self.row(a)?);
-                    self.push(ZoleanExprKind::App(eq, a))
+                    let a = self.row(a)?;
+                    self.apply(EQ, &[a])
                 }
-                _ if let Some(e) = self.base_const(n, ty)? => e,
                 _ => {
-                    let name = self.name(n)?;
-                    let id = *self.names.consts.get(&(name.to_vec(), ty)).ok_or_else(|| missing("constant", name))?;
-                    self.konst(id)
+                    if let Some(e) = self.base_const(n, ty)? {
+                        e
+                    } else if let Some(e) = self.defined(n, ty)? {
+                        e
+                    } else {
+                        let name = self.name(n)?;
+                        let id = *self.consts.get(&(name, ty)).ok_or_else(|| missing("constant", name))?;
+                        self.konst(id)
+                    }
                 }
             },
             View::Fvar(n, ty) => {
                 let name = self.name(n)?;
-                let id = *self.names.fvars.get(&(name.to_vec(), ty)).ok_or_else(|| missing("variable", name))?;
+                let id = *self.fvars.get(&(name, ty)).ok_or_else(|| missing("variable", name))?;
                 self.konst(id)
             }
             View::Bvar(i, _) => self.push(ZoleanExprKind::Bvar(u64::from(i))),
             View::App(f, x, _) => {
-                let (f, x) = (self.row(older(f)?)?, self.row(older(x)?)?);
+                let (f, x) = (self.row(f)?, self.row(x)?);
                 self.push(ZoleanExprKind::App(f, x))
             }
             View::Abs(ty, body, _) => {
-                let (ty, body) = (self.row(older(ty)?)?, self.row(older(body)?)?);
+                let (ty, body) = (self.row(ty)?, self.row(body)?);
                 self.push(ZoleanExprKind::Lam(ty, body))
             }
-            View::HNil | View::HCons(..) | View::Bad => {
-                return Err(ZoleanError::InvalidWitness("expected a HOL type or term row".into()));
-            }
+            View::HNil | View::HCons(..) | View::Bad => return Err(refused("expected a HOL type or term row")),
         };
         self.rows.insert(h, e);
         Ok(e)
@@ -399,15 +614,12 @@ impl Tr<'_> {
     fn sequent(&mut self, hyps: u32, concl: u32) -> Result<u32, ZoleanError> {
         let mut hs = Vec::new();
         let mut l = hyps;
-        while let View::HCons(h, rest) = self.w.view_at(l) {
-            if rest >= l {
-                return Err(ZoleanError::InvalidWitness("HOL row refers to a later row".into()));
-            }
+        while let View::HCons(h, rest) = self.terms.view(l) {
             hs.push(h);
             l = rest;
         }
-        if self.w.view_at(l) != View::HNil {
-            return Err(ZoleanError::InvalidWitness("expected a HOL hypothesis list".into()));
+        if self.terms.view(l) != View::HNil {
+            return Err(refused("expected a HOL hypothesis list"));
         }
         let mut e = self.row(concl)?;
         for h in hs.into_iter().rev() {
@@ -418,9 +630,12 @@ impl Tr<'_> {
     }
 }
 
-/// `h₁ → … → hₙ → c` for the sequent `(hyps, concl)` of the arena `w`.
-pub fn translate(w: &Witness, hyps: u32, concl: u32, names: &LeanNames) -> Result<Translated, ZoleanError> {
-    let mut t = Tr { w, names, out: Rows::default(), rows: HashMap::new() };
+/// `h₁ → … → hₙ → c` for the sequent `(hyps, concl)` of the arena `w`, with the constants unfolded whose defining equations are the rows
+/// `definitions` of `w`.
+pub fn translate(w: &Witness, definitions: &[u32], hyps: u32, concl: u32, names: &LeanNames) -> Result<Translated, ZoleanError> {
+    let mut done = HashMap::new();
+    let mut t = Tr::new(w, definitions, names, &mut done)?;
+    let (hyps, concl) = (t.terms.import(w, hyps, &mut done)?, t.terms.import(w, concl, &mut done)?);
     let root = t.sequent(hyps, concl)?;
     Ok(Translated { levels: levels(), exprs: t.out.exprs, root })
 }
@@ -443,43 +658,72 @@ impl Translated {
     }
 }
 
-/// The theory with the names of `stmt` and, in this order, these axioms of HOL4's base (numbers below
-/// [`base_axiom_count`], one for each slot; a number may repeat).
-pub fn base_theory(stmt: &Witness, axioms: &[u8]) -> Result<HolTheory, ZoleanError> {
-    let mut b = Builder::new();
-    for name in &stmt.tb.names {
-        b.name(&name.iter().map(String::as_str).collect::<Vec<_>>());
+/// An axiom of a theory that [`admit_hol_theorem`] takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HolAxiom {
+    /// One of HOL4's base, by its number below [`base_axiom_count`].
+    Base(u8),
+    /// The definition whose equation `c = t` is this row of the statement's arena.
+    Definition(u32),
+}
+
+/// The theory with the names of `stmt` and, in this order, these axioms, one for each slot; an axiom may repeat.
+pub fn theory_of(stmt: &Witness, axioms: &[HolAxiom]) -> Result<HolTheory, ZoleanError> {
+    let (mut terms, mut done) = (Terms::default(), HashMap::new());
+    for row in definitions_of(axioms) {
+        terms.import(stmt, row, &mut done)?;
     }
-    for s in &stmt.tb.strs {
-        b.str_handle(s);
-    }
-    let none = b.hlist(&[]);
+    let source = Dag { w: stmt.clone(), axs: Vec::new(), steps: Vec::new() };
+    let mut s = Slice::new(&source);
+    let none = s.b.hlist(&[]);
     let mut axs = Vec::with_capacity(axioms.len());
-    for &i in axioms {
-        let term = base().axioms.get(usize::from(i))
-            .ok_or_else(|| ZoleanError::InvalidWitness(format!("HOL4's base has no axiom {i}")))?;
-        axs.push((none, base_term(&mut b, &mut term.iter())));
+    for axiom in axioms {
+        let concl = match *axiom {
+            HolAxiom::Base(i) => {
+                let words = base().axioms.get(usize::from(i)).ok_or_else(|| refused(format!("HOL4's base has no axiom {i}")))?;
+                base_term(&mut s.b, &mut words.iter())
+            }
+            HolAxiom::Definition(row) => s.term(row),
+        };
+        axs.push((none, concl));
     }
-    let w = b.peek();
+    let w = s.b.peek();
     if w.tb != stmt.tb {
-        return Err(ZoleanError::InvalidWitness("an axiom has a name that the statement's tables do not".into()));
+        return Err(refused("an axiom has a name that the statement's tables do not"));
     }
     Ok(HolTheory::from_dag(&Dag { w, axs, steps: Vec::new() }))
 }
 
-/// The axioms of HOL4's base at the slots of `theory`, whose names `stmt` has; `None` when some axiom is another sequent.
-/// What a prover sends with its certificate: [`base_theory`] of the result is `theory`.
-pub fn base_axioms_of(theory: &HolTheory, stmt: &Witness) -> Option<Vec<u8>> {
+/// The axioms of `dag` as [`admit_hol_theorem`] takes them, with the definitions added to `b`, the builder of the statement, which has the name tables of `dag`. What a
+/// prover sends with its certificate. `None` when an axiom is neither the base's nor a definition of a constant.
+pub fn axioms_of(dag: &Dag, b: &mut Builder) -> Option<Vec<HolAxiom>> {
+    let w = b.peek();
+    if w.tb != dag.w.tb {
+        return None;
+    }
     let known: HashMap<[u64; 4], u8> = (0..base_axiom_count() as u8)
-        .filter_map(|i| Some((*base_theory(stmt, &[i]).ok()?.axiom_seq_hashes.first()?, i)))
+        .filter_map(|i| Some((*theory_of(&w, &[HolAxiom::Base(i)]).ok()?.axiom_seq_hashes.first()?, i)))
         .collect();
-    theory.axiom_seq_hashes.iter().map(|h| known.get(h).copied()).collect()
+    let hashes = HolTheory::from_dag(dag).axiom_seq_hashes;
+    let mut s = Slice { cut: None, d: dag, b: std::mem::take(b), terms: HashMap::new(), steps: HashMap::new() };
+    let axioms = hashes.iter().zip(&dag.axs).map(|(hash, &(hyps, concl))| {
+        if let Some(&i) = known.get(hash) {
+            return Some(HolAxiom::Base(i));
+        }
+        let (l, _, _) = Dag::eq_parts(&dag.w, concl)?;
+        let defines = dag.w.view_at(hyps) == View::HNil && matches!(dag.w.view_at(l), View::Const(..));
+        defines.then(|| HolAxiom::Definition(s.term(concl)))
+    });
+    let axioms = axioms.collect();
+    *b = s.b;
+    axioms
 }
 
-/// Check that `cert` proves the sequent `(hyps, concl)` of `stmt` from `axioms` of HOL4's base ([`base_theory`]), and declare
+/// Check that `cert` proves the sequent `(hyps, concl)` of `stmt` from `axioms` ([`theory_of`]), and declare
 /// its translation as the constant `thm`.
 ///
-/// `stmt` is the receiver's own statement: an arena holding the sequent, over the theory's name tables. `thm`
+/// `stmt` is the receiver's own statement: an arena holding the sequent, over the theory's name tables. The definitions among `axioms` are the prover's, rows that
+/// it added to that arena: the declared proposition has them unfolded, so it says what they say and rests on none. `thm`
 /// must be new in the environment that the entry is added to, which has the entries of [`base_env`].
 #[allow(clippy::too_many_arguments)]
 pub fn admit_hol_theorem(
@@ -487,7 +731,7 @@ pub fn admit_hol_theorem(
     stmt: &Witness,
     hyps: u32,
     concl: u32,
-    axioms: &[u8],
+    axioms: &[HolAxiom],
     names: &LeanNames,
     thm: u64,
     profile: BinZkProfile,
@@ -496,10 +740,15 @@ pub fn admit_hol_theorem(
     if cert.domain != ZoleanDomain::ZkHol || !matches!(cert.entry_mode, ZoleanEntryMode::Theorem) {
         return Err(ZoleanError::StatementMismatch("expected a theorem certificate of the HOL book"));
     }
-    let raw_hash = translate(stmt, hyps, concl, names)?.expr_hash()?;
-    let theory = base_theory(stmt, axioms)?;
+    let raw_hash = translate(stmt, &definitions_of(axioms), hyps, concl, names)?.expr_hash()?;
+    let theory = theory_of(stmt, axioms)?;
     cert.verify_closed(&theory.theory_root, &hol_sequent_hash48(&stmt.ar, hyps, concl), profile, target)?;
     Ok(ZoleanEnvEntry::DeclTyping { const_id: thm, num_us: 0, decl_kind: ZoleanDeclKind::Axiom, raw_hash })
+}
+
+/// The rows of the definitions among `axioms`, for [`translate`].
+pub fn definitions_of(axioms: &[HolAxiom]) -> Vec<u32> {
+    axioms.iter().filter_map(|a| if let HolAxiom::Definition(row) = *a { Some(row) } else { None }).collect()
 }
 
 #[cfg(test)]
@@ -530,7 +779,7 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/zolean/hol_to_lean_cases.txt");
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e} (scripts/emit-all panzk/zolean)"));
         let text: &'static str = Box::leak(text.into_boxed_str());
-        let (mut b, mut names, mut cases) = (Builder::new(), LeanNames::default(), 0);
+        let (mut b, mut names, mut defs, mut cases) = (Builder::new(), LeanNames::default(), Vec::new(), 0);
         for line in text.lines() {
             let words: Vec<&'static str> = line.split(' ').collect();
             let id = |i: usize| words[i].parse::<u64>().unwrap();
@@ -549,6 +798,7 @@ mod tests {
                     let of = if kind == "c" { &mut names.consts } else { &mut names.fvars };
                     assert!(of.insert((name_of(words[3]), ty), id(2)).is_none(), "two constants for one name: {line}");
                 }
+                ["def", _] => defs.push(base_term(&mut b, &mut words[1..].iter())),
                 ["case", _] => {
                     let mut ws = words[1..].iter();
                     let mut hyps = Vec::new();
@@ -559,7 +809,7 @@ mod tests {
                     let concl = base_term(&mut b, &mut ws);
                     assert_eq!(ws.next(), Some(&"=>"));
                     let hyps = b.hlist(&hyps);
-                    let ours = translate(&b.peek(), hyps, concl, &names).unwrap_or_else(|e| panic!("{e:?}: {line}"));
+                    let ours = translate(&b.peek(), &defs, hyps, concl, &names).unwrap_or_else(|e| panic!("{e:?}: {line}"));
                     let mut rows = Rows::default();
                     let root = rows.base_expr(&mut ws);
                     assert_eq!(ws.next(), None, "{line}");
@@ -570,11 +820,47 @@ mod tests {
                 _ => panic!("not a case: {line}"),
             }
         }
-        assert!(cases >= 100, "{cases} cases");
+        assert!(cases >= 200 && defs.len() >= 5, "{cases} cases, {} definitions", defs.len());
         // A name that nobody gave a constant is refused.
         let (bo, q) = (b.bool_ty(), b.name(&["nobody"]));
         let (q, none) = (b.konst(q, bo), b.hlist(&[]));
-        assert!(translate(&b.peek(), none, q, &names).is_err());
+        assert!(translate(&b.peek(), &defs, none, q, &names).is_err());
+    }
+
+    /// What HOL's kernel would not define is no definition here.
+    #[test]
+    fn hol_to_lean_refuses_what_defines_nothing() {
+        let mut b = Builder::new();
+        let (bo, a) = (b.bool_ty(), b.ty_var("A"));
+        let p = b.arrow(a, bo);
+        let names = [&["t"][..], &["u"], &["v"], &["HOL4", "bool", "T"], &["HOL4", "bool", "!"], &["x"]].map(|n| b.name(n));
+        let [t, u, v, tru, all, x] = names;
+        let (t, u, tru) = (b.konst(t, bo), b.konst(u, bo), b.konst(tru, bo));
+        let none = b.hlist(&[]);
+        let empty = LeanNames::default();
+        let refused = |b: &Builder, defs: &[u32], concl: u32| translate(&b.peek(), defs, none, concl, &empty).is_err();
+
+        let (t_is_true, u_is_t, t_is_u) = (b.eq(t, tru), b.eq(u, t), b.eq(t, u));
+        assert!(!refused(&b, &[u_is_t, t_is_true], u), "one definition uses the other, in any order");
+        assert!(refused(&b, &[u_is_t], u), "nothing says what t is");
+        assert!(refused(&b, &[u_is_t, t_is_u], tru), "each defines the other");
+        let itself = b.eq(t, t);
+        assert!(refused(&b, &[itself], tru), "t = t");
+        assert!(refused(&b, &[t_is_true, t_is_u], tru), "two definitions of t");
+        let of_the_base = b.eq(tru, t);
+        assert!(refused(&b, &[of_the_base], tru), "T has a meaning");
+        assert!(refused(&b, &[tru], tru), "no equation");
+        let free = b.fvar(x, bo);
+        let free = b.eq(t, free);
+        assert!(refused(&b, &[free], tru), "a free variable");
+        // `v = ∀x:A. x = x` is `v : bool`, which does not say what `A` is: at two types it could be two things.
+        let quant_ty = b.arrow(p, bo);
+        let (quant, x, v) = (b.konst(all, quant_ty), b.bvar(0, a), b.konst(v, bo));
+        let same = b.eq(x, x);
+        let same = b.abs(a, same);
+        let always = b.app(quant, same);
+        let hidden = b.eq(v, always);
+        assert!(refused(&b, &[hidden], tru), "a type variable that v does not have");
     }
 
     #[test]
@@ -593,7 +879,7 @@ mod tests {
         let env = HolographicEnv::build(vec![entry.clone()]);
 
         // `thm : (fun p => (fun y => y) p) = fun p => p`, by citing the declaration.
-        let t = translate(&dag.w, hyps, concl, &names).unwrap();
+        let t = translate(&dag.w, &[], hyps, concl, &names).unwrap();
         let mut exprs = t.exprs.clone();
         let thm = exprs.len() as u32;
         exprs.push(ZoleanExprKind::Const { const_id: THM, ulst: NIL, is_ctor_nf: false, ctor_env_idx: None });

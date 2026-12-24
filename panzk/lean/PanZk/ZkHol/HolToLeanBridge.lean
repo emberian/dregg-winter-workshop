@@ -119,24 +119,23 @@ theorem zkHolRun_admits (hS : HolStatement H mem hdr tb tablesDigest tree axs hy
     const_hasType (T := ⟨addTheorem env n (trSeq K V hyps concl) p, []⟩) (n := n)
       (ci := ⟨n, [], trSeq K V hyps concl, .thm p⟩) (by simp [addTheorem, Env.find?]) rfl hlvl Γ⟩
 
-/-- **A HOL4 theorem, declared.** `zkHolRun_admits` for a theory over HOL4's base: its axioms cost the receiver nothing, because
-`env`, which has the declarations of `HolBaseEnv.baseEnv`, proves them. `A` reads the type variables, the type operators and the
-names that are not the base's. -/
+/-- **A HOL4 theorem, declared.** `zkHolRun_admits` for a theory of HOL4's base and the definitions `ds`: its axioms cost the receiver nothing, because
+`env`, which has the declarations of `HolBaseEnv.baseEnv`, proves the base's, and a definition is unfolded where its constant stands. `A` reads the type variables and the
+names that are neither the base's nor defined. -/
 theorem hol4Run_admits (hS : HolStatement H mem hdr tb tablesDigest tree axs hyps concl seqHash)
-    (hRun : ZkHolRootContract H (· ∈ trace) mem hdr mode ret) (hax : HolBase.OverBase axs) {env : Env}
-    (hT : HolBase.Extends ⟨env, []⟩) {A : Carriers} (hA : A.Ok ⟨env, []⟩ 0 []) (n : Nat)
-    (hlvl : (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl).instLevels [] [] =
-      trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) :
+    (hRun : ZkHolRootContract H (· ∈ trace) mem hdr mode ret) {ds : List HolDef} (hd : DefsOk HolBase.baseNames [] ds) (hax : HolBase.Over ds axs)
+    {env : Env} (hT : HolBase.Extends ⟨env, []⟩) {A : Carriers} (hA : A.Ok ⟨env, []⟩ 0 []) (hO : HolBase.OpsBase A.tys) (n : Nat)
+    (hlvl : (trSeq HolBaseEnv.baseKit (withDefs HolBaseEnv.baseKit (HolBase.withBase A) ds).val hyps concl).instLevels [] [] =
+      trSeq HolBaseEnv.baseKit (withDefs HolBaseEnv.baseKit (HolBase.withBase A) ds).val hyps concl) :
+    let stmt := trSeq HolBaseEnv.baseKit (withDefs HolBaseEnv.baseKit (HolBase.withBase A) ds).val hyps concl
     CollisionAmong H (fun b => b ∈ trace ∨ b ∈ holStatementBlocks H tb tablesDigest tree axs hyps concl) ∨
       HolEmptyLeafPreimageAmong H (· ∈ trace) ∨
-      ∃ p, Clean 0 (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) ∧
-        HasType ⟨env, []⟩ [] (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) propE ∧
-        HasType ⟨env, []⟩ [] p (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) ∧
-        ∀ Γ, HasType ⟨addTheorem env n (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) p, []⟩ Γ (.const n [])
-          (trSeq HolBaseEnv.baseKit (HolBase.withBase A).val hyps concl) :=
+      ∃ p, Clean 0 stmt ∧ HasType ⟨env, []⟩ [] stmt propE ∧ HasType ⟨env, []⟩ [] p stmt ∧
+        ∀ Γ, HasType ⟨addTheorem env n stmt p, []⟩ Γ (.const n []) stmt :=
   have hK := HolBase.baseKit_ok hT
-  zkHolRun_admits hS hRun hK (theoryClass hK HolBase.baseDefs HolBase.baseDefs_noEq)
-    (axHolds_class hK HolBase.baseDefs_noEq (HolBase.overBase_holds hT hax)) (HolBase.withBase_mem hT hA) n hlvl
+  have hB := HolBase.baseWith_ok hd
+  zkHolRun_admits hS hRun hK (theoryClass hK (HolBase.baseWith ds) hB) (axHolds_class hK hB (HolBase.over_holds hT hd hax))
+    (HolBase.withBase_mem hT hA hO hd) n hlvl
 
 end
 

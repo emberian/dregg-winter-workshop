@@ -35,8 +35,8 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
   sum, pair, option, num, panZkArticle:
 
   ```
-  cd lean && .lake/build/bin/panzk-art --link ../articles/hol4/{marker,combin,one,sum,pair,option,num}.ot.art \
-      ../articles/panzk/panZkArticle.art
+  cd lean && for t in marker combin one sum pair option num; do xz -dc ../articles/pancake/$t.ot.art.xz > $t.ot.art; done
+  .lake/build/bin/panzk-art --link {marker,combin,one,sum,pair,option,num}.ot.art ../articles/panzk/panZkArticle.art
   ```
 
   prints, at 8aff7e4 and since (the run is a few seconds and 65 MB):
