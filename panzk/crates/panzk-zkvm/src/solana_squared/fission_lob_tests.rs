@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The program of an order book's operations on what it must take and what it must not.
 use super::super::fission::Rate;
+use super::super::refusals::refused_by;
 use super::*;
+use crate::sem_vm::SemBinPcsPolicy;
+use dsig_binfield::BinTarget;
 
 const E80: BinZkProfile = BinZkProfile::Everyday80;
 /// The price about which the tests quote: three lamports a unit.
@@ -214,19 +217,16 @@ fn a_proof_is_of_its_statement_alone() {
     refused(&LobLeg { fills, ..leg }, &before, &after, &o.gained);
 }
 
-/// Lanes that are not the run's, given to the prover.
+/// A lane that is not the run's is refused by its own rows, or by the links to its neighbours where every row of it holds.
 #[test]
 fn lanes_that_were_changed_have_no_proof() {
     // An order past two quotes that is filled, one that is not, and a quote.
     let ops = [take(false, 2_000_000, 1), take(true, 1_050_000, LIMIT - 1), quote(2, 5, false, MID - 2_500, 5_000)];
     let (o, exec) = run(&key(), &standing(), &ops).unwrap();
     assert_eq!(o.steps, 7);
-    let policy = SemHidingPolicy::new(E80, Destination::Offchain);
-    let proves = |exec: &SemExecution| {
-        let made = std::panic::catch_unwind(|| book().prove(exec, &SemProveOptions::new(policy.clone(), [8; 32])));
-        matches!(made, Ok(Ok(proof)) if book().verify(&exec.statement, &proof, &policy).is_ok())
-    };
-    assert!(proves(&exec));
+    let policy = SemBinPcsPolicy::new(BinTarget::Everyday80, Destination::Offchain);
+    let proof = book().prove(&exec, &SemProveOptions::new(policy, [8; 32])).unwrap();
+    book().verify(&exec.statement, &proof, &policy).unwrap();
     // Word `at` of lane `i` of region `k`, one more: the reserves, a slot's price, place, quantity and debt, and a slot as the order
     // would leave it. The carried words are after the two arguments.
     let n = exec.region_lane_inputs[TAKE as usize].len();
@@ -236,10 +236,9 @@ fn lanes_that_were_changed_have_no_proof() {
         e
     };
     assert_eq!(n, 6);
-    for at in [2, 17, 18, 21, 22, 23, 24, 60, 61] {
-        assert!(!proves(&changed(TAKE as usize, 3, at)), "word {at} of a taker's lane");
-    }
-    for at in [3, 17, 47, 48] {
-        assert!(!proves(&changed(MAKE as usize, 0, at)), "word {at} of the maker's lane");
-    }
+    let taker = [2, 17, 18, 21, 22, 23, 24, 60, 61].map(|at| refused_by(book(), &changed(TAKE as usize, 3, at), TAKE as usize, 3));
+    let maker = [3, 17, 47, 48].map(|at| refused_by(book(), &changed(MAKE as usize, 0, at), MAKE as usize, 0));
+    let (call, product) = ("exec_link", "its products");
+    assert_eq!(taker, ["arena_link", call, call, product, call, product, call, product, call]);
+    assert_eq!(maker, [call, call, "hash_link", product]);
 }

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The book of orders on what it must take and what it must not.
+use super::super::refusals::refused_by;
 use super::*;
+use crate::sem_vm::SemBinPcsPolicy;
+use dsig_binfield::BinTarget;
 
 const E80: BinZkProfile = BinZkProfile::Everyday80;
 
@@ -117,7 +120,7 @@ fn probes_leave_the_pool() {
     assert!(leg.verify(&pool().commitment(), &moved.commitment(), &[-1, 0], E80).is_err());
 }
 
-/// Lanes that are not the run's, given to the prover: what each lane checks by itself, or what links it to its neighbours, refuses.
+/// A lane that is not the run's is refused by its own rows, or by the links to its neighbours where every row of it holds.
 #[test]
 fn lanes_that_were_changed_have_no_proof() {
     let asks = [orders(3, 0), vec![Ask { sell: false, amount: 5_000, least: LIMIT - 1 }], orders(4, 0)].concat();
@@ -130,12 +133,9 @@ fn lanes_that_were_changed_have_no_proof() {
         pools.push(p);
     }
     assert_eq!(pools[3], pools[4], "the fourth order is not filled");
-    let policy = SemHidingPolicy::new(E80, Destination::Offchain);
-    let proves = |exec: &SemExecution| {
-        let made = std::panic::catch_unwind(|| book().prove(exec, &SemProveOptions::new(policy.clone(), [8; 32])));
-        matches!(made, Ok(Ok(proof)) if book().verify(&exec.statement, &proof, &policy).is_ok())
-    };
-    assert!(proves(&exec));
+    let policy = SemBinPcsPolicy::new(BinTarget::Everyday80, Destination::Offchain);
+    let proof = book().prove(&exec, &SemProveOptions::new(policy, [8; 32])).unwrap();
+    book().verify(&exec.statement, &proof, &policy).unwrap();
     // `now` wherever lane `i` has the word `was`.
     let changed = |i: usize, was: u64, now: u64| {
         let mut e = exec.clone();
@@ -146,12 +146,18 @@ fn lanes_that_were_changed_have_no_proof() {
         e
     };
     let quote = |i: usize| pools[i].clone().take(&key().terms, &asks[i]).unwrap().1[1][0];
-    assert!(!proves(&changed(2, pools[2].lamports, pools[1].lamports)), "reserves of an order before the last one");
-    assert!(!proves(&changed(4, pools[4].tokens, pools[4].tokens - 1)), "an order that is not filled takes a token with it");
-    assert!(!proves(&changed(5, quote(5), quote(5) + 1)), "a quote rounded up");
-    assert!(!proves(&changed(5, quote(5), quote(5) - 1)), "a quote rounded down twice");
-    assert!(!proves(&changed(3, LIMIT - 1, 1)), "an order without its owner's limit");
-    assert!(!proves(&changed(7, pool().holds()[0], pool().holds()[0] + 1)), "what the pool held at first");
+    // The four numbers of a quote are held by the divisions, which are products; an order's own terms by the block of the arena that it was
+    // read from; and the first pool by the call that the settled root makes.
+    let who = [
+        ("reserves of an order before the last one", 2, pools[2].lamports, pools[1].lamports),
+        ("an order that is not filled takes a token with it", 4, pools[4].tokens, pools[4].tokens - 1),
+        ("a quote rounded up", 5, quote(5), quote(5) + 1),
+        ("a quote rounded down twice", 5, quote(5), quote(5) - 1),
+        ("an order without its owner's limit", 3, LIMIT - 1, 1),
+        ("what the pool held at first", 7, pool().holds()[0], pool().holds()[0] + 1),
+    ]
+    .map(|(what, i, was, now)| (what, refused_by(book(), &changed(i, was, now), 1, i)));
+    assert_eq!(who.each_ref().map(|(_, by)| by.as_str()), ["its products", "its products", "its products", "its products", "arena_link", "exec_link"], "{who:?}");
     assert_eq!(o.after, pools[8]);
 }
 

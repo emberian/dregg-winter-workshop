@@ -72,6 +72,8 @@ pub mod evidence;
 pub mod fission;
 pub mod fission_clmm;
 pub mod fission_lob;
+#[cfg(test)]
+mod refusals;
 pub mod gate;
 pub mod guarded_wallet;
 pub mod home;

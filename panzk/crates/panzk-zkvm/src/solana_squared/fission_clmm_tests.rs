@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The book of a concentrated pool's orders on what it must take and what it must not.
 use super::super::fission::Rate;
+use super::super::refusals::refused_by;
 use super::*;
+use crate::sem_vm::SemBinPcsPolicy;
+use dsig_binfield::BinTarget;
 
 const E80: BinZkProfile = BinZkProfile::Everyday80;
 const ONE: u128 = 1 << 64;
@@ -166,19 +169,16 @@ fn a_proof_is_of_its_statement_alone() {
     refused(&ClmmLeg { fills: chain(&free), ..leg }, &before, &after, &o.gained);
 }
 
-/// Lanes that are not the run's, given to the prover.
+/// A lane that is not the run's is refused by its own rows, or by the links to its neighbours where every row of it holds.
 #[test]
 fn lanes_that_were_changed_have_no_proof() {
     let far = |least| ClmmOrder::from(Ask { sell: true, amount: 60_000_000, least });
     let l = [orders(2, 0, 0), vec![far(LIMIT - 1), far(1)], orders(2, 0, 0)].concat();
     let (o, exec) = run(&key(), &pool(), &l).unwrap();
     assert_eq!((o.steps, o.paid[2]), (9, 0));
-    let policy = SemHidingPolicy::new(E80, Destination::Offchain);
-    let proves = |exec: &SemExecution| {
-        let made = std::panic::catch_unwind(|| book().prove(exec, &SemProveOptions::new(policy.clone(), [8; 32])));
-        matches!(made, Ok(Ok(proof)) if book().verify(&exec.statement, &proof, &policy).is_ok())
-    };
-    assert!(proves(&exec));
+    let policy = SemBinPcsPolicy::new(BinTarget::Everyday80, Destination::Offchain);
+    let proof = book().prove(&exec, &SemProveOptions::new(policy, [8; 32])).unwrap();
+    book().verify(&exec.statement, &proof, &policy).unwrap();
     // Word `at` of step lane `i`, one more: the carried words are after the two arguments.
     let changed = |i: usize, at: usize| {
         let mut e = exec.clone();
@@ -186,7 +186,7 @@ fn lanes_that_were_changed_have_no_proof() {
         e
     };
     // The reserves, the pool's price, tick and liquidity, the order's own on its way past the tick, and what it had put in by then.
-    for (i, at) in [(1, 2), (4, 6), (4, 8), (4, 9), (3, 10), (3, 12), (3, 26), (3, 27), (6, 28)] {
-        assert!(!proves(&changed(i, at)), "word {at} of lane {i}");
-    }
+    let who = [(1, 2), (4, 6), (4, 8), (4, 9), (3, 10), (3, 12), (3, 26), (3, 27), (6, 28)].map(|(i, at)| refused_by(book(), &changed(i, at), 2, i));
+    let next = "adjacent_link";
+    assert_eq!(who, [next, next, next, next, next, "its products", next, next, "its rows"]);
 }
