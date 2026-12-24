@@ -97,7 +97,7 @@ The return path. The relayer needs to send a receipt, error or settlement confir
 
 == Hybrid hop keys and the forward onion
 
-`dregg-onion` (protocol tag `DRGHOR03`) answers the three problems with a three-hop circuit $R_1 -> R_2 -> R_3$ (@fig-ch11-onion-path), hybrid post-quantum key establishment at every hop, authenticated headers checked hop by hop, and a compiled reply path described in the next section.
+`dregg-onion` (protocol tag `DRGHOR03`) answers the three problems with a three-hop circuit $R_1 -> R_2 -> R_3$ (@fig-ch11-onion-path), hybrid post-quantum key establishment at every hop, authenticated headers checked hop by hop, and a compiled reply path described in the next section. The three relays are a library, and a simulation that runs all of them in one process. What a wallet can use today is the stream through two relays (`solana-squared onion-gateway`), which hides who asks from a node and from either relay alone, and not from two relays that work together.
 
 === Choosing relays and encapsulating to them
 

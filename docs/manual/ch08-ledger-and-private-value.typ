@@ -117,7 +117,7 @@ Ada offers 5 SOL for dollars and Ben offers dollars for 3 SOL, neither to be see
 #manual-table(
   (96pt, 1fr, 1fr),
   [*Who*], [*Learns*], [*Cannot*],
-  [Everybody], [The net 2 SOL, the rate, nullifiers and new commitments.], [Tell whose they are, or that there were two offers.],
+  [Everybody], [The net 2 SOL, the rate, nullifiers and new commitments, that two offers were filled, and how many wait.], [Tell whose they are, or how much each gave.],
   [Who clears], [The offers.], [Pay an owner less than the rate gives, or name a rate of their own (`every_owner_is_paid`, `Shown.priced`).],
   [Ada, if passed over], [That the rate did not reach her limit, to within the statement's bound (`whoever_is_passed_over`).], [Lose the note: nothing of an unfilled intent is spent.],
 )

@@ -16,7 +16,7 @@
 //!
 //! **A swap.** An owner proves with its own spend key that it makes one of its notes an *intent note* ([`intend`]): the terms are in
 //! the note's tag, so whoever clears it can pay nobody else and no less ([`Offer`]). The proof is a `Pool5Spend` proof bound to
-//! this account, the pool and a last slot. Whoever clears a batch learns the offers, and no key. It finds the price at which they and the pool
+//! this account, the pool and a last slot. Whoever clears a batch or checks it learns the offers, and no key. It finds the price at which they and the pool
 //! come out even ([`clear`]): what goes one way is paid with what comes the other way, and the rest is one order to the public pool, at
 //! whose price everybody trades. Two sides that nearly meet trade between what the pool asks and what it pays, beside an order of the least
 //! size. One proof shows that every intent that is spent has its payout note at one rate, and that every intent the leg names and does not

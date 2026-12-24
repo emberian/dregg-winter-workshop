@@ -28,7 +28,7 @@ A shielded account holds `DRGPOOL5` notes. Its balance is public and the split a
 Things to know:
 
 * **A swap shows its net amount.** Offers cross with each other at one price, and the rest goes to the public pool as one order. A single offer in a batch is therefore visible in the pool's reserves.
-* **The clearer learns the offers** and cannot take from them (`ShieldedPublicLiquidity.every_owner_is_paid`).
+* **Every node that makes or checks batches learns the offers**: how much, which way, the limit and the salts. The sequencer has an offer when it comes, and the committee's members with its batch. With many producers all of them have it at once. They keep it on their disks with the batch, also one that was never filled. None can take from it (`ShieldedPublicLiquidity.every_owner_is_paid`).
 * **An exit names its address and amount** on Solana. Solana pays it when somebody asks, and shows who asked beside it. If your own wallet asks, everybody sees that the note was yours. Let whoever is paid ask, or the network where it does.
 * **A note begins in the open.** Everybody sees which public account paid for a note and how much is in it, or that the faucet made it. What is hidden is when it is spent, and where that goes.
 * **Few users hide little.** The set you hide in is the notes of the account.
