@@ -17,7 +17,7 @@ A *book* defines regions of 64-bit computation and their effects. Lean emits met
   outputs: [`ret0`, `fuel_out`, `outcome` and four words of `settled_root`.],
   law: [On success `RetWord` returns `[ret0, 0, 0, 0]`. In `ArenaHashPtr` the pair of cells at `ret0` and `ret0 ^ 1` supplies the four words. On `Trap` or `OutOfFuel` the settled root equals `pre_root`.],
   refusals: [Pin the opening protocol and profile. A trap can have a valid proof. A payment receiver requires `Ok`.],
-  proof: [panzk-zkvm/src/sem_vm.rs · StateRootMode, StateRegime, statement_bytes],
+  proof: [panzk-zkvm/src/sem_vm.rs · StateRootMode, statement_bytes],
 )
 
 === Authenticating the starting heap
