@@ -584,7 +584,6 @@ def lean_loop():
         try:
             c = fetch()
             e, src = S["emitted"], LEAN / "src"
-            followed()
             if e and e["commit"] == c and S["lean"]:
                 BUSY.discard("the first emission")
                 doing("lean", "idle")
@@ -598,7 +597,6 @@ def lean_loop():
                 later = emit(c)
             finally:
                 BUSY.difference_update({"the emission", "the first emission"})
-            followed()
             if fetch() == c and not cargo_checks(c, "lean") and later:
                 emit(c, long=True)
         except Exception:
@@ -1693,7 +1691,14 @@ def run():
     for f, a in loops if FORGE else loops + [(lean_loop, ()), (slow_loop, ("heavy", True))]:
         threading.Thread(target=f, args=a, daemon=True).start()
     while True:
-        time.sleep(3600)
+        for _ in range(120):
+            time.sleep(30)
+            if not FORGE:                                  # an emission takes minutes; the follower's builds end meanwhile
+                try:
+                    followed()
+                    save(every=20)
+                except (OSError, ValueError, KeyError) as x:
+                    log(f"the follower's state: {x!r}")
         prune_logs()
 
 
