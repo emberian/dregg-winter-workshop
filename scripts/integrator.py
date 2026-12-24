@@ -76,11 +76,10 @@ FEATURES_S = 4 * 3600                                # gates of a feature set ar
 GATES = "scripts/integrator-gates.tsv"
 # No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
 # among every lane's compilers (a cold build stood still behind other lanes' for minutes).
-# Incremental, so that an edit in a large crate rebuilds the parts it touches; without rustc's
-# crate-local thin LTO, whose promoted symbols incremental objects failed to link against on 2026-12-17
-# ("undefined hidden symbol anon.*.llvm"). On forge only the crates of QUICK are (build() says so for each):
-# its disk has no room for the others, which rarely change.
-BUILD_ENV = {**({} if FORGE else {"CARGO_INCREMENTAL": "1"}), "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
+# Nothing is compiled incrementally, but the crates of QUICK on forge (build() says so for each), where an edit in a large crate then rebuilds
+# the parts it touches. On hbox the two targets held 47 GB of such state on a disk with 41 left. Without rustc's crate-local thin LTO, whose
+# promoted symbols incremental objects failed to link against on 2026-12-17 ("undefined hidden symbol anon.*.llvm").
+BUILD_ENV = {**({} if FORGE else {"CARGO_INCREMENTAL": "0"}), "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
              "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
              "CARGO_PROFILE_DEV_LTO": "off", "CARGO_PROFILE_TEST_LTO": "off"}
 
@@ -683,7 +682,7 @@ def cargo_checks(c, who, view=None):
                for n, cmd in FEATURE_CHECKS}
     else:
         # The emitted artifacts are there already. On forge this step's scope holds the whole driver, on hbox each step inside has its own.
-        env = {"HBV_ROOT": str(CHECK_ROOT), "HBV_TARGET": str(CHECK_TARGET), "CARGO_BUILD_JOBS": "6" if FORGE else "4", "HBV_LEAN_THREADS": "4", "HBV_EMITTED": "1"}
+        env = {"HBV_ROOT": str(CHECK_ROOT), "HBV_TARGET": str(CHECK_TARGET), "CARGO_BUILD_JOBS": "6" if FORGE else "4", "HBV_LEAN_THREADS": "4", "HBV_EMITTED": "1", "CARGO_INCREMENTAL": "0"}
         shutil.copyfile(src / "scripts/hbox_verdict.sh", d / "driver.sh")
         step(who, "checks", inside(f"{'' if FORGE else 'env -u SWARM_BUILD_INNER '}bash {d}/driver.sh --on-hbox {d} {sel[0]}", src), d / "driver.log",
              "8G" if FORGE else BUILD_MEM, 3600, src, env, "integ-checks" if FORGE else "integ-lean", 6 if FORGE else 8)
