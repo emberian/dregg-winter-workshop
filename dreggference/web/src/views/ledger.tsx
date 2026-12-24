@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The explorer: its search, its pages, and which one an address is of.
-import { For, Match, Show, Switch, createSignal } from "solid-js";
-import { type Chain } from "../chain";
+import { For, Match, Show, Switch, createEffect, createSignal, on } from "solid-js";
+import type { Chain } from "../chain";
 import { type Act, type Found, explore } from "../explorer";
 import { said } from "../format";
 import type { Session } from "../session";
@@ -20,7 +20,7 @@ export function Ledger(p: { chain: Chain; session: Session; at: string }) {
   const { chain } = p, page = () => PAGES.find(x => x[0] === p.at)?.[0];
   return <>
     <Show when={page() !== undefined}><h1>Explorer</h1></Show>
-    <Search chain={chain} small={page() === undefined} />
+    <Search chain={chain} small={page() === undefined} at={p.at} />
     <Show when={page() !== undefined}><nav class="tabs" aria-label="Explorer"><For each={PAGES}>{([at, name]) => <a href={"#/ledger" + (at && "/" + at)} aria-current={p.at === at ? "page" : undefined}>{name}</a>}</For></nav></Show>
     <Switch fallback={<p class="empty">The explorer has no page {p.at}.</p>}>
       <Match when={p.at === ""}><Batches chain={chain} /><Show when={chain.status()?.sealed}>{s => <SealedOrders of={s()} now={chain.round()} many={!!chain.producers()} />}</Show></Match>
@@ -34,8 +34,9 @@ export function Ledger(p: { chain: Chain; session: Session; at: string }) {
 }
 
 /** Finds a batch by its number, an account by its address, and a transaction by its digest here or its signature on Solana. */
-function Search(p: { chain: Chain; small: boolean }) {
+function Search(p: { chain: Chain; small: boolean; at: string }) {
   const [query, setQuery] = createSignal(""), [above, setAbove] = createSignal<Found & { is: "solana" }>();
+  createEffect(on(() => p.at, () => { setQuery(""); setAbove(undefined); find.clear(); }, { defer: true }));
   const go = (to: string) => { setQuery(""); location.hash = "#/ledger/" + to; };
   const find = doing(async () => {
     const q = query().trim().replace(/,(?=\d{3})/g, "");
