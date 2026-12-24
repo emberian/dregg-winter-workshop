@@ -131,6 +131,7 @@ fn chain_events() -> usize {
 /// `f`, and where each part of the verifications in it started on a chain transcript recorded around it
 /// ([`dsig_binfield::transcript::with_chain_tap`]): the name of a coprocessor's run, `end` after the last, `opening_start`, each
 /// with the number of events before it.
+#[cfg_attr(not(feature = "full"), allow(dead_code))] // its callers are in `solana_squared`
 pub(crate) fn with_marks<R>(f: impl FnOnce() -> R) -> (R, Vec<(String, usize)>) {
     let (r, log) = with_run_log(f);
     (r, log.marks)
