@@ -1226,7 +1226,7 @@ fn conforms(axes: &[Axis], words: &[u64]) -> bool {
     let Some((top, lower)) = axes.split_last() else { return true };
     let sub = words.len() >> top.vars;
     let block = |e: usize| &words[e * sub..(e + 1) * sub];
-    (0..1usize << top.vars).all(|e| {
+    let holds = |e: usize| {
         let data = match top.pad {
             Pad::Zero => e < top.live,
             Pad::Repeat => e <= top.live,
@@ -1239,7 +1239,10 @@ fn conforms(axes: &[Axis], words: &[u64]) -> bool {
         } else {
             block(e).iter().all(|&w| w == 0)
         }
-    })
+    };
+    // Tasks of `2^14` words and more: the axes below the top one are checked on the thread that has the block.
+    let entries = 1usize << top.vars;
+    par::fold_range(entries, ((1 << 14) / sub.max(1)).max(1), || true, |ok, e| ok && holds(e), |a, b| a && b)
 }
 
 /// [`conforms`] for a segment of several parts: a word no part covers is zero, and a word a part
@@ -1262,10 +1265,13 @@ fn conforms_parts(parts: &[Vec<Axis>], words: &[u64]) -> bool {
         }
         Some(src)
     };
-    (0..words.len()).all(|i| match parts.iter().find_map(|axes| source(axes, i)) {
+    let holds = |i: usize| match parts.iter().find_map(|axes| source(axes, i)) {
         Some(src) => words[i] == words[src],
         None => words[i] == 0,
-    })
+    };
+    const RUN: usize = 1 << 12;
+    let run = |r: usize| (r * RUN..((r + 1) * RUN).min(words.len())).all(holds);
+    par::fold_range(words.len().div_ceil(RUN), 4, || true, |ok, r| ok && run(r), |a, b| a && b)
 }
 
 /// One pure product term of `Layout::pure_tiling_pieces` over `n = claim_vars + committed_vars`

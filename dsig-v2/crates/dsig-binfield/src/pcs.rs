@@ -1430,7 +1430,7 @@ pub struct BinProverState {
     /// The code in one piece, up to [`WHOLE_CODE_BITS`]; else empty.
     code0: Buf<GF2_64>,
     /// A longer code's parts ([`PartEncoder`]), up to [`KEPT_CODE_BITS`]; a code past them is not
-    /// kept ([`BinProverState::fibers`] encodes the coefficients again).
+    /// kept ([`BinProverState::fibers`] evaluates the fibers it is asked for).
     code_parts: Vec<Buf<GF2_64>>,
     tree0: Option<BinMerkleTree>,
     accel: Option<AccelStateHandle>,
@@ -1491,7 +1491,7 @@ impl BinProverState {
     }
 
     /// The code's fibers at the indices `queries`, in their order (any order, repeats kept): read
-    /// off the code where it was kept, else encoded again, a part at a time.
+    /// off the code where it was kept, else each evaluated alone ([`encode_fibers`]).
     fn fibers(&self, queries: &[usize]) -> Vec<GF2_64> {
         let f0 = 1usize << self.params.fold_schedule[0];
         let mut out = vec![GF2_64::ZERO; queries.len() * f0];
@@ -1507,12 +1507,7 @@ impl BinProverState {
         } else if !self.code_parts.is_empty() {
             self.code_parts.iter().enumerate().for_each(|(i, part)| read(i * part.len(), part));
         } else {
-            let encoder = PartEncoder::new(&self.params);
-            for part in 0..1usize << (self.params.word_vars + self.params.log_inv_rate - encoder.p) {
-                if queries.iter().any(|&q| (q * f0) >> encoder.p == part) {
-                    read(part << encoder.p, &encoder.encode(&self.coeffs, part, None));
-                }
-            }
+            encode_fibers(&self.params, &self.coeffs, queries, &mut out);
         }
         out
     }
@@ -2012,6 +2007,66 @@ impl PartEncoder {
             par::for_each_aligned_chunk_mut(&mut next, align, min_units, pass);
             next
         })
+    }
+}
+
+/// The fibers `queries` of the code of `coeffs`, one after another into `out`, and nothing else of the code.
+///
+/// A fiber is a part of the code ([`PartEncoder`]) of `2^k0` words: the coefficients folded over their high bits at the fiber's
+/// weights, then a transform of size `2^k0`. The folds of all the fibers are one pass over the coefficients, a block that
+/// fits in cache at a time: a block's rows are folded at the weights of the row's low bits, and that at its high bits' one.
+fn encode_fibers(params: &BinPcsParams, coeffs: &[GF2_64], queries: &[usize], out: &mut [GF2_64]) {
+    let (m, k0) = (params.word_vars, params.fold_schedule[0]);
+    let f0 = 1usize << k0;
+    assert!(coeffs.len() == 1 << m && out.len() == queries.len() << k0, "a fiber a query");
+    let subs = params.subspaces(m);
+    // `log2` of the rows of a block of `2^12` words (`32 KiB`), and the rest of a row's bits.
+    let low = 12usize.saturating_sub(k0).min(m - k0);
+    let high = m - k0 - low;
+    // The products of the basis' factors of the coefficient bits `from .. from + bits` in the fiber `q`.
+    let weights = |q: usize, from: usize, bits: usize| {
+        let mut w = vec![GF2_64::ONE];
+        for i in from..from + bits {
+            let factor = subs.point(k0 + i, q >> i);
+            w.extend_from_within(..);
+            w[1 << (i - from)..].iter_mut().for_each(|x| *x = *x * factor);
+        }
+        w
+    };
+    let tables: Vec<[Vec<GF2_64>; 2]> = par::map_range(queries.len(), 1, |i| [weights(queries[i], 0, low), weights(queries[i], low, high)]);
+    let folded = par::fold_range(
+        1 << high,
+        4,
+        || vec![GF2_64::ZERO; out.len()],
+        |mut acc: Vec<GF2_64>, b| {
+            let block = &coeffs[b << (low + k0)..][..1 << (low + k0)];
+            let mut part = vec![GF2_64::ZERO; f0];
+            for ([row_weights, block_weights], acc) in tables.iter().zip(acc.chunks_exact_mut(f0)) {
+                part.fill(GF2_64::ZERO);
+                for (row, w) in block.chunks_exact(f0).zip(row_weights) {
+                    crate::clmul::gf64_mul_add_slice(&mut part, row, *w);
+                }
+                crate::clmul::gf64_mul_add_slice(acc, &part, block_weights[b]);
+            }
+            acc
+        },
+        |mut a, b| {
+            a.iter_mut().zip(b).for_each(|(a, b)| *a ^= b);
+            a
+        },
+    );
+    dsig_field::traffic::stream(core::mem::size_of_val(coeffs), 0);
+    let luts: Vec<[[GF2_64; 256]; 4]> = (0..k0).map(|s| subs.byte_luts(s)).collect();
+    let (mut a, mut b) = (vec![GF2_64::ZERO; f0], vec![GF2_64::ZERO; f0]);
+    for ((q, folded), out) in queries.iter().zip(folded.chunks_exact(f0)).zip(out.chunks_exact_mut(f0)) {
+        // As in [`PartEncoder::encode`]: layer `s`'s twiddles are the part's.
+        let mut luts = luts.clone();
+        for (s, lut) in luts.iter_mut().enumerate() {
+            let shift = subs.twiddle(s, q << (k0 - s - 1)) ^ subs.twiddle(s, 0);
+            lut[0].iter_mut().for_each(|x| *x ^= shift);
+        }
+        fft_cache_block(&bit_reversed(folded), 0, k0, k0, 0, &luts, &mut a, &mut b);
+        out.copy_from_slice(&a);
     }
 }
 

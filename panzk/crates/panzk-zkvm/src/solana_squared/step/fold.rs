@@ -389,7 +389,11 @@ impl FoldBook {
         if self.fixed.is_some_and(|k| k != keys.digest()) {
             return Err(StepError::Shape("a root of other keys"));
         }
-        let exec = self.execute(inst, &keys.digest(), children[0].statement().pre_root, self.arena(keys, children)?)?;
+        let mut laps = dsig_slab::slab::PhaseTimer::start();
+        let heap = self.arena(keys, children)?;
+        laps.lap("fold: the children's streams and the heap");
+        let exec = self.execute(inst, &keys.digest(), children[0].statement().pre_root, heap)?;
+        laps.lap("fold: the run");
         if exec.statement.outcome != SemOutcome::Ok {
             return Err(StepError::Refused);
         }
@@ -659,7 +663,9 @@ mod tests {
             let t = std::time::Instant::now();
             let c = book.prove_child(&INST, &keys, &two, [seed; 32]).unwrap();
             println!("{what}: proved in {:.1?}, {} bytes", t.elapsed(), c.proof.proof.to_bytes().len());
+            let t = std::time::Instant::now();
             c.proof.verify().unwrap();
+            println!("{what}: checked in {:.1?}", t.elapsed());
             c
         };
         let left = fold("a fold of batches", [&kids[0], &kids[1]], 21);

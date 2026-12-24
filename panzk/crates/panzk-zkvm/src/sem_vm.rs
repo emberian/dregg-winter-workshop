@@ -5383,15 +5383,18 @@ impl SemVmProgram {
     }
 
     fn assemble_in(&self, exec: &SemExecution, shape: SemTraceShape) -> Result<SemPlainTable, SemVmError> {
+        let mut laps = dsig_slab::slab::PhaseTimer::start();
         let entry = self.entry_system(false);
         let layout = self.build_plain_layout(&shape)?;
         let mut words = vec![0u64; layout.words()];
+        laps.lap("table: layout");
 
         // 1. Entry segment.
         let entry_w = fill_entry_witness(&entry, &exec.statement, exec.post_root, None, &exec.arena_words);
         let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Prove(format!("entry co: {e:?}")))?;
         entry_co.fill(&layout, &entry_w, &mut words);
+        laps.lap("table: entry");
 
         // 2. Active regions via 1-pass SIMD `CompiledWordWitness::eval_batch`!
         let mut mul_rows: Vec<u64> = Vec::new();
@@ -5420,6 +5423,10 @@ impl SemVmProgram {
                     }
                 }
             }
+            if dsig_slab::slab::trace_enabled() {
+                let used = exec.region_lane_inputs[k].len();
+                laps.lap(&format!("table: region {} ({}), {used} of {num_lanes} lanes of {} words", k, r.name, r.system.word_count));
+            }
         }
 
         // 3. Write-once ADT arena, and the pointer of every arena port (after the hosts are filled).
@@ -5429,9 +5436,11 @@ impl SemVmProgram {
             }
             let seg = layout.id("arena").ok_or_else(|| SemVmError::Layout("missing arena seg".into()))?;
             words[layout.word_range(seg)][..exec.arena_words.len()].copy_from_slice(&exec.arena_words);
+            laps.lap(&format!("table: arena, {} of {} words", exec.arena_words.len(), 1u64 << a.log_k));
             if let Some(link) = self.build_link(LinkKind::Arena, &layout, &entry, &shape)? {
                 link.fill_pointers(&layout, &mut words);
             }
+            laps.lap("table: arena pointers");
         }
 
         // 4. Lazy Merkle sponge (`KeccakSponge1BlockCo`), one instance per hash op (zero messages
@@ -5448,6 +5457,7 @@ impl SemVmProgram {
             if let Some(link) = self.build_link(LinkKind::Hash, &layout, &entry, &shape)? {
                 link.fill_pointers(&layout, &mut words);
             }
+            laps.lap(&format!("table: sponge and its pointers, {} of {instances} instances", exec.hash_ops.len()));
         }
 
         // 5. The pointer of every lookup call port, of every record width (the entry and the
@@ -5457,12 +5467,15 @@ impl SemVmProgram {
                 link.fill_pointers(&layout, &mut words);
             }
         }
+        laps.lap("table: call pointers");
         self.fill_companions(&layout, &shape, &mut words)?;
+        laps.lap("table: companions");
 
         // 6. The multiplication slots of the optional `IntMulCo` (its mask is filled by the
         //    prover from its generator, before the commitment).
         if shape.intmul_log_n.is_some() {
             fill_intmul_rows(&layout, &mul_rows, &mut words)?;
+            laps.lap("table: multiplications");
         }
 
         Ok(SemPlainTable { shape, layout, words })
