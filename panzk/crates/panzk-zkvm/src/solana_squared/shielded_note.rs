@@ -276,9 +276,14 @@ fn record_keys(k: &[u8; 32]) -> ([u8; 24], [u8; 40]) {
 
 /// Pay `amount` of `asset` to `addr`: the note, and the record its owner finds it by. `m` is the payer's fresh randomness.
 pub fn pay_to(addr: &Address, asset: Asset, amount: u64, m: &[u8; 32]) -> Result<(DrgPool5Note, NoteRecord), String> {
+    pay_of(addr, note_asset(asset), amount, m)
+}
+
+/// [`pay_to`], of an asset by its id inside a note.
+pub fn pay_of(addr: &Address, asset_id: Hash, amount: u64, m: &[u8; 32]) -> Result<(DrgPool5Note, NoteRecord), String> {
     let (k, kem) = encapsulate(addr, m).map_err(|e| format!("an address: {e:?}"))?;
     let (salt, pad) = record_keys(&k);
-    let note = DrgPool5Note::standard(note_asset(asset), amount, addr.owner_root(), salt);
+    let note = DrgPool5Note::standard(asset_id, amount, addr.owner_root(), salt);
     let mut body = [0u8; 40];
     body[..32].copy_from_slice(&note.asset_id);
     body[32..].copy_from_slice(&amount.to_le_bytes());

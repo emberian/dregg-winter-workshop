@@ -16,207 +16,27 @@
 //! nobody to liquidate, a loan's lender and borrower are two legs of its collateral, and an owner that sleeps loses nothing (`every_note_has_an_exit`).
 //!
 //! **What is seen**: how many sets there are, how many of which leg are merged or redeemed and where to, and that something was paid. Whose notes
-//! they were, and what is paid inside the account, is not. The notes of a split are seen when they are made.
+//! they were, and what is paid inside the account, is not. Of a split its sets are seen, its notes' commitments and a sealed record of each, which
+//! tells whom it is for and nobody else ([`super::partition_split`]); and who paid for it, when an account in the open did.
 
 use dreggference_wire::pool_spend::QuadStep;
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, Pool5SpendPublic, SparsePool5Tree};
 use dsig_binfield::{BinZkProfile, Destination};
-use dsig_field::keccak::turboshake256;
-use dsig_slab::slab_circuit::verify_slab_circuit;
+use dsig_realcrypto::mlkem_diversified::Address as PayTo;
+use dsig_slab::slab_circuit::{SlabCircuitProof, verify_slab_circuit};
 use dsig_solana_wire::ledger_run::Crossing;
 
-use super::evidence::Address;
 use super::operator::signed_by;
-use super::routed_nullifiers::{Block, RoutedArchive, closing, cover};
-use super::shielded_amm::{LADDER, Opening, Routed, View, shield_salt};
-use super::shielded_note::{Hash, Owned, Spending, scope};
+pub use super::partition_key::*;
+use super::partition_key::{take, word};
+use super::partition_split::{self, evenly};
+use super::routed_nullifiers::{Block, RoutedArchive, closing, cover, spend_from_bytes, spend_to_bytes};
+use super::shielded_amm::{LADDER, Opening, Routed, View};
+use super::shielded_note::{Hash, NoteRecord, Owned, Spending, scope};
 use super::shielded_spend::{Spend, spend_circuit};
 use super::step::{LIMIT, Root, short, wide};
 use super::{Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
-
-/// Legs a market may have.
-pub const MAX_LEGS: usize = 32;
-/// The most a spline's degree may be.
-pub const MAX_DEGREE: u32 = 4;
-
-/// What each leg of a set is paid, for the number the market comes to: the steps of a path that rises from nothing to the price of the set
-/// (Lean `Basis.ofCumulative`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Basis {
-    /// One leg for each range between rising `cuts`, which has all (Lean `ranges`).
-    Ranges { cuts: Vec<u64> },
-    /// The number is a value, paid out from the bottom up: each leg has what of it is between two points of `attach`, and the last what is
-    /// left of the set (Lean `tranches`).
-    Tranches { attach: Vec<u64> },
-    /// A set is collateral, and the number what `unit` atoms of it are worth. Each leg is owed up to its sum of `owed`, the first leg first, and the
-    /// last, the borrower's, has the rest (Lean `waterfall`).
-    Waterfall { unit: u64, owed: Vec<u64> },
-    /// Bumps of degree `degree` over `cells` cells of `width`: a forecast (Lean `spline`).
-    Spline { cells: u32, width: u64, degree: u32 },
-    /// The first leg when the number is 0, and otherwise the second (Lean `escrow`).
-    Escrow,
-}
-
-/// Lean `bumps`: the splines of degree `d` that are not zero at `r` in a cell of width `h`, over the denominator [`mass`].
-fn bumps(h: u128, r: u128, d: u32) -> Option<Vec<u128>> {
-    let mut w = vec![1u128];
-    for n in 0..u128::from(d) {
-        let mut next = vec![0u128; w.len() + 1];
-        for (i, x) in w.iter().enumerate() {
-            let left = ((i as u128 + 1) * h - r).checked_mul(*x)?;
-            let right = (r + (n - i as u128) * h).checked_mul(*x)?;
-            next[i] = next[i].checked_add(left)?;
-            next[i + 1] = next[i + 1].checked_add(right)?;
-        }
-        w = next;
-    }
-    Some(w)
-}
-
-/// Lean `mass`: `d! h^d`.
-fn mass(h: u128, d: u32) -> Option<u128> {
-    (1..=u128::from(d)).try_fold(1u128, |m, i| m.checked_mul(i)?.checked_mul(h))
-}
-
-impl Basis {
-    pub fn legs(&self) -> usize {
-        match self {
-            Basis::Ranges { cuts } => cuts.len() + 1,
-            Basis::Tranches { attach } => attach.len() + 1,
-            Basis::Waterfall { owed, .. } => owed.len() + 1,
-            Basis::Spline { cells, degree, .. } => *cells as usize + *degree as usize,
-            Basis::Escrow => 2,
-        }
-    }
-
-    /// Whether every number has a path for sets of `q`.
-    pub fn sound(&self, q: u64) -> bool {
-        let shape = match self {
-            Basis::Ranges { cuts: l } | Basis::Tranches { attach: l } => l.is_sorted(),
-            Basis::Waterfall { unit, owed } => *unit != 0 && owed.is_sorted() && owed.iter().all(|d| d.checked_mul(*unit).is_some()),
-            Basis::Spline { cells, width, degree } => {
-                *cells != 0 && *width != 0 && *degree <= MAX_DEGREE && mass((*width).into(), *degree).and_then(|m| m.checked_mul(q.into())).is_some()
-            }
-            Basis::Escrow => true,
-        };
-        shape && (2..=MAX_LEGS).contains(&self.legs())
-    }
-
-    /// What each leg of a set of `q` is paid at `x`: `q` together. `None` for a basis that is not [`Self::sound`].
-    pub fn pays(&self, q: u64, x: u64) -> Option<Vec<u64>> {
-        if !self.sound(q) {
-            return None;
-        }
-        let k = self.legs();
-        let one = |leg: usize| (0..k).map(|i| if i == leg { q } else { 0 }).collect();
-        // What is paid up to each point before the last leg.
-        let path: Vec<u64> = match self {
-            Basis::Ranges { cuts } => return Some(one(cuts.iter().filter(|c| **c <= x).count())),
-            Basis::Escrow => return Some(one(usize::from(x != 0))),
-            Basis::Tranches { attach } => attach.iter().map(|a| (*a).min(x).min(q)).collect(),
-            Basis::Waterfall { unit, owed } => owed.iter().map(|d| atoms(q, *unit, *d, x)).collect(),
-            Basis::Spline { cells, width, degree } => {
-                let cell = (x / width).min(u64::from(*cells) - 1);
-                let inside = (x - cell * width).min(*width);
-                let (w, all) = (bumps((*width).into(), inside.into(), *degree)?, mass((*width).into(), *degree)?);
-                let mut sum = 0u128;
-                (0..k - 1).map(|i| {
-                    sum += (i as u64).checked_sub(cell).and_then(|j| w.get(j as usize)).copied().unwrap_or(0);
-                    (u128::from(q) * sum / all) as u64
-                }).collect()
-            }
-        };
-        let ends = path.iter().copied().chain([q]);
-        let mut before = 0;
-        Some(ends.map(|e| e - std::mem::replace(&mut before, e)).collect())
-    }
-
-    fn to_bytes(&self) -> Vec<u8> {
-        let (kind, words): (u8, Vec<u64>) = match self {
-            Basis::Ranges { cuts } => (0, cuts.clone()),
-            Basis::Tranches { attach } => (1, attach.clone()),
-            Basis::Waterfall { unit, owed } => (2, [&[*unit], &owed[..]].concat()),
-            Basis::Spline { cells, width, degree } => (3, vec![(*cells).into(), *width, (*degree).into()]),
-            Basis::Escrow => (4, vec![]),
-        };
-        std::iter::once(kind).chain((words.len() as u64).to_le_bytes()).chain(words.iter().flat_map(|w| w.to_le_bytes())).collect()
-    }
-}
-
-/// Lean `atoms`: the atoms of collateral, of `q`, that are worth `debt` when `unit` of them are worth `price`.
-fn atoms(q: u64, unit: u64, debt: u64, price: u64) -> u64 {
-    match (debt, price) {
-        (0, _) => 0,
-        (_, 0) => q,
-        _ => (u128::from(debt) * u128::from(unit)).div_ceil(price.into()).min(q.into()) as u64,
-    }
-}
-
-/// Lean `even`: what each of `k` legs is paid when nobody could say.
-pub fn even(k: usize, q: u64) -> Vec<u64> {
-    let at = |i: usize| (u128::from(q) * i as u128 / k as u128) as u64;
-    (0..k).map(|i| at(i + 1) - at(i)).collect()
-}
-
-/// What a market is under, for good.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MarketKey {
-    pub basis: Basis,
-    /// Lamports of a set.
-    pub q: u64,
-    /// Who says the number: a median of at least `quorum` of them (Lean `Rule.median`).
-    pub signers: Vec<Address>,
-    pub quorum: u16,
-    /// The slots in which it is taken: from `opens` on, before `deadline`.
-    pub opens: u64,
-    pub deadline: u64,
-    /// Slots of a nullifier epoch.
-    pub epoch_slots: u64,
-}
-
-impl MarketKey {
-    pub fn digest(&self) -> Digest {
-        let n = [self.q, self.quorum.into(), self.opens, self.deadline, self.epoch_slots].map(u64::to_le_bytes).concat();
-        digest50(b"solana-squared.vk.partition/v1", &[spend_circuit().digest50(), &self.basis.to_bytes(), &n, self.signers.as_flattened()])
-    }
-
-    pub fn sound(&self) -> bool {
-        let named = |i: usize| self.signers[..i].contains(&self.signers[i]);
-        self.q != 0
-            && self.q < LIMIT
-            && self.basis.sound(self.q)
-            && self.quorum != 0
-            && usize::from(self.quorum) <= self.signers.len()
-            && !(0..self.signers.len()).any(named)
-            && self.epoch_slots != 0
-    }
-
-    /// What each leg of a set is paid at `outcome`.
-    pub fn pays(&self, outcome: &Outcome) -> Option<Vec<u64>> {
-        match outcome {
-            Outcome::Valid(x) => self.basis.pays(self.q, *x),
-            Outcome::Failure => Some(even(self.basis.legs(), self.q)),
-        }
-    }
-
-    fn epoch(&self, slot: u64) -> u64 {
-        slot / self.epoch_slots.max(1)
-    }
-}
-
-/// The asset id a note of leg `leg` has, in the market at `scope` (Lean `legAsset`, `leg_asset_names_leg`).
-pub fn leg_asset(scope: &Hash, leg: usize) -> Hash {
-    let mut id = [0; 32];
-    turboshake256(&[&b"DRGLEG/1"[..], scope, &(leg as u64).to_le_bytes()].concat(), 0x1f, &mut id);
-    id
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Valid(u64),
-    Failure,
-}
 
 /// A market's state as its receiver needs it.
 #[derive(Clone, Debug)]
@@ -229,24 +49,9 @@ pub struct State {
 
 impl State {
     pub fn commitment(&self) -> Digest {
-        let (kind, x) = match self.outcome {
-            None => (0u64, 0),
-            Some(Outcome::Valid(x)) => (1, x),
-            Some(Outcome::Failure) => (2, 0),
-        };
-        let words = [self.sets, kind, x].map(u64::to_le_bytes).concat();
         let view: Vec<u8> = self.view.commitment().iter().flat_map(|w| w.to_le_bytes()).collect();
-        wide(&short(&digest50(b"solana-squared.partition/v1", &[&view, &words])))
+        wide(&short(&digest50(b"solana-squared.partition/v1", &[&view, &self.numbers()])))
     }
-}
-
-/// Lamports that leave a market, and to whom.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Payout {
-    pub to: Root,
-    pub fee: u64,
-    /// Of the transaction.
-    pub salt: Root,
 }
 
 /// One signer's word: its place in the key, and the number.
@@ -259,10 +64,11 @@ pub struct Word {
 
 #[derive(Clone, Debug)]
 pub enum Move {
-    /// One note of each leg, in order, of `sets` each.
-    Split { sets: u64, notes: Vec<DrgPool5Note>, nonce: u64, opening: Opening },
+    /// One note of each leg, in order, of `sets` each: its commitment and what tells its owner of it. The proof is that they are that.
+    Split { sets: u64, notes: Vec<NoteRecord>, proof: Box<SlabCircuitProof>, nonce: u64, opening: Opening },
     /// One spend of each leg, in order, of `sets` each.
     Merge { sets: u64, spends: Vec<Spend>, payout: Payout },
+    /// `salt`: the transaction's. The spend is bound to it.
     Pay { spend: Box<Spend>, salt: Root },
     Resolve { number: u64, words: Vec<Word> },
     Unwind,
@@ -277,21 +83,6 @@ pub struct MarketLeg {
     pub action: Move,
     /// The history of each nullifier the move spends, in order.
     pub routed: Vec<Routed>,
-}
-
-/// What a signer signs to say that the market at `scope` comes to `number`.
-pub fn word_digest(scope: &Hash, number: u64) -> Digest {
-    digest50(b"solana-squared.partition-word/v1", &[scope, &number.to_le_bytes()])
-}
-
-/// What a spend that leaves is bound to: what of it leaves, and to whom.
-fn leave_binding(scope: &Hash, kind: &[u8], sets: u64, p: &Payout) -> Hash {
-    let to: Vec<u8> = p.to.iter().flat_map(|w| w.to_le_bytes()).collect();
-    digest50(b"solana-squared.partition-leave/v1", &[scope, kind, &sets.to_le_bytes(), &to, &p.fee.to_le_bytes()])[..32].try_into().expect("32 bytes")
-}
-
-fn pay_binding(scope: &Hash) -> Hash {
-    digest50(b"solana-squared.partition-pay/v1", &[scope])[..32].try_into().expect("32 bytes")
 }
 
 /// Check that `spend` takes `amount` of `asset` out of the account's notes; nothing when `amount` is 0, and then no asset is seen.
@@ -340,7 +131,7 @@ impl Move {
 
     fn made(&self) -> Vec<Hash> {
         match self {
-            Move::Split { notes, .. } => notes.iter().map(DrgPool5Note::commitment).collect(),
+            Move::Split { notes, .. } => notes.iter().map(|n| n.cm).collect(),
             m => m.spends().iter().flat_map(|s| s.made).collect(),
         }
     }
@@ -380,7 +171,12 @@ impl Move {
 /// Whether the transaction pays `payout` of what leaves, `gone`, and does nothing else.
 fn paid(tx: &Digest, at: &Key, gone: i64, p: &Payout) -> bool {
     let left = gone.unsigned_abs().checked_sub(p.fee).filter(|n| *n != 0);
-    left.is_some_and(|n| Opening { exits: vec![Crossing::value(p.to, n)], keys: vec![short(at)] }.opens(tx, &p.salt))
+    let at = short(at);
+    left.is_some_and(|n| match p.to {
+        To::Above(to) => Opening { exits: vec![Crossing::value(to, n)], keys: vec![at] }.opens(tx, &p.salt),
+        // The holder of `to` signs the leg by which it takes `n`.
+        To::Here(to) => to != at && Opening { exits: vec![], keys: vec![at, to] }.opens(tx, &p.salt),
+    })
 }
 
 impl MarketLeg {
@@ -398,15 +194,12 @@ impl MarketLeg {
         let mut view = before.view.clone();
         view.advance(key.epoch(st.slot))?;
         match &self.action {
-            Move::Split { sets, notes, nonce, opening } => {
-                if !opening.opens(&st.tx, &shield_salt(notes, *nonce)) {
+            Move::Split { sets, notes, proof, nonce, opening } => {
+                if !opening.opens(&st.tx, &split_salt(notes, *nonce)) {
                     return Err("notes the transaction does not name".into());
                 }
-                let whole = notes.len() == key.basis.legs()
-                    && notes.iter().enumerate().all(|(i, n)| n.is_standard() && n.asset_id == leg_asset(&scope, i) && n.amount == *sets);
-                if !whole {
-                    return Err("not a set of every leg".into());
-                }
+                let cms: Vec<Hash> = notes.iter().map(|n| n.cm).collect();
+                partition_split::check(&scope, &evenly(key.basis.legs(), *sets), &cms, proof, profile)?;
             }
             Move::Merge { sets, spends, payout } => {
                 if spends.len() != key.basis.legs() || !paid(&st.tx, &st.key, moved, payout) {
@@ -419,7 +212,7 @@ impl MarketLeg {
                 if !(Opening { exits: vec![], keys: vec![short(&st.key)] }).opens(&st.tx, salt) {
                     return Err("the transaction does something else".into());
                 }
-                check_spend(spend, &view, &scope, [0; 32], 0, pay_binding(&scope), profile)?;
+                check_spend(spend, &view, &scope, [0; 32], 0, pay_binding(&scope, salt), profile)?;
             }
             Move::Resolve { number, words } => {
                 if !says(key, &scope, *number, words) {
@@ -458,6 +251,9 @@ pub struct Market {
     leaves: Vec<Hash>,
     pub state: State,
     archive: RoutedArchive,
+    /// Its first slot, and the nullifiers in order, each with its epoch.
+    born: u64,
+    spent: Vec<(Hash, u64)>,
 }
 
 /// A leg made, the market after it, and what its port moves.
@@ -475,64 +271,50 @@ impl Market {
         view.close();
         let tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth");
         let state = State { view, sets: 0, outcome: None };
-        Market { scope: scope(inst, address), key, tree, leaves: Vec::new(), state, archive: RoutedArchive::starting(LADDER, born) }
+        Market { scope: scope(inst, address), key, tree, leaves: Vec::new(), state, archive: RoutedArchive::starting(LADDER, born), born: slot, spent: Vec::new() }
     }
 
     pub fn scope(&self) -> Hash {
         self.scope
     }
 
-    /// The notes of a split of `sets`: leg `i` for `to(i)`, an owner and a salt.
-    pub fn set(&self, sets: u64, to: impl Fn(usize) -> (Hash, [u8; 24])) -> Vec<DrgPool5Note> {
-        (0..self.key.basis.legs()).map(|i| {
-            let (owner, salt) = to(i);
-            DrgPool5Note::standard(leg_asset(&self.scope, i), sets, owner, salt)
-        }).collect()
+    /// A split of `sets`, leg `i` for the address `to(i)`: the notes it makes, before it is proved. `seed` is the payer's fresh randomness.
+    pub fn splitting(&self, sets: u64, to: impl Fn(usize) -> PayTo, seed: &Hash) -> Result<Splitting, String> {
+        Splitting::new(self.scope, evenly(self.key.basis.legs(), sets), to, seed)
     }
 
     /// Spend `owned` into `made`, all of its leg, with `out` of it leaving, bound to `binding`.
-    fn spend(&self, owned: &Owned, made: [DrgPool5Note; 3], out: u64, binding: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
+    fn spend(&self, owned: &Owned, made: [DrgPool5Note; 3], out: u64, binding: Hash, profile: BinZkProfile, seed: Hash) -> Result<Spend, String> {
         let cm = owned.note.commitment();
         let at = self.leaves.iter().position(|l| *l == cm).ok_or("no such note")? as u32;
         Spending::new(self.scope, binding, owned, at, &self.tree, made, out).ok_or("no such note")?.prove(profile, seed)
     }
 
-    /// What is left of `owned` when `out` leaves it, and two empty notes, under its owner and salts made of `salt`.
-    fn change(owned: &Owned, out: u64, salt: [u8; 24]) -> Result<[DrgPool5Note; 3], String> {
-        let left = owned.note.amount.checked_sub(out).ok_or("more than the note has")?;
-        Ok(std::array::from_fn(|i| {
-            let mut s = salt;
-            s[0] ^= i as u8;
-            DrgPool5Note::standard(owned.note.asset_id, if i == 0 { left } else { 0 }, owned.note.owner_root, s)
-        }))
-    }
-
-    /// The owner's part of a redemption of `amount` of leg `leg`.
+    /// The owner's part of a redemption of `amount` of leg `leg`, and the record of what is left for `change`.
     #[allow(clippy::too_many_arguments)]
-    pub fn redeem(&self, owned: &Owned, leg: u16, amount: u64, payout: Payout, salt: [u8; 24], profile: BinZkProfile, seed: [u8; 32]) -> Result<Move, String> {
-        let binding = leave_binding(&self.scope, b"redeem", amount, &payout);
-        let spend = Box::new(self.spend(owned, Self::change(owned, amount, salt)?, amount, binding, profile, seed)?);
-        Ok(Move::Redeem { leg, amount, spend, payout })
+    pub fn redeem(&self, owned: &Owned, leg: u16, amount: u64, (to, fee): (To, u64), change: &PayTo, profile: BinZkProfile, seed: Hash) -> Result<(Move, Vec<NoteRecord>), String> {
+        let (made, records) = becomes(owned, amount, None, change, &seed)?;
+        let payout = Payout { to, fee, salt: spend_salt(&records) };
+        let spend = Box::new(self.spend(owned, made, amount, leave_binding(&self.scope, b"redeem", amount, &payout), profile, seed)?);
+        Ok((Move::Redeem { leg, amount, spend, payout }, records))
     }
 
-    /// Give back `sets`, of a note of each leg in order.
-    pub fn merge(&self, owned: &[Owned], sets: u64, payout: Payout, salt: [u8; 24], profile: BinZkProfile, seed: [u8; 32]) -> Result<Move, String> {
+    /// Give back `sets`, of a note of each leg in order, and the records of what is left of them for `change`.
+    pub fn merge(&self, owned: &[Owned], sets: u64, (to, fee): (To, u64), change: &PayTo, profile: BinZkProfile, seed: Hash) -> Result<(Move, Vec<NoteRecord>), String> {
+        let seeds: Vec<Hash> = (0..owned.len()).map(|i| digest50(b"solana-squared.partition-merge/v1", &[&seed, &[i as u8]])[..32].try_into().expect("32 bytes")).collect();
+        let parts = owned.iter().zip(&seeds).map(|(o, s)| becomes(o, sets, None, change, s)).collect::<Result<Vec<_>, _>>()?;
+        let records: Vec<NoteRecord> = parts.iter().flat_map(|p| p.1.clone()).collect();
+        let payout = Payout { to, fee, salt: spend_salt(&records) };
         let binding = leave_binding(&self.scope, b"merge", sets, &payout);
-        let one = |(i, o): (usize, &Owned)| {
-            let (mut salt, mut seed) = (salt, seed);
-            salt[1] ^= i as u8;
-            seed[0] ^= i as u8;
-            self.spend(o, Self::change(o, sets, salt)?, sets, binding, profile, seed)
-        };
-        Ok(Move::Merge { sets, spends: owned.iter().enumerate().map(one).collect::<Result<_, String>>()?, payout })
+        let one = |((o, (made, _)), s): ((&Owned, &([DrgPool5Note; 3], _)), &Hash)| self.spend(o, *made, sets, binding, profile, *s);
+        Ok((Move::Merge { sets, spends: owned.iter().zip(&parts).zip(&seeds).map(one).collect::<Result<_, String>>()?, payout }, records))
     }
 
-    /// Pay `amount` of a note to `to`, an owner and a salt.
-    #[allow(clippy::too_many_arguments)]
-    pub fn pay(&self, owned: &Owned, amount: u64, to: (Hash, [u8; 24]), change: [u8; 24], salt: Root, profile: BinZkProfile, seed: [u8; 32]) -> Result<Move, String> {
-        let [left, none, _] = Self::change(owned, amount, change)?;
-        let made = [DrgPool5Note::standard(owned.note.asset_id, amount, to.0, to.1), left, none];
-        Ok(Move::Pay { spend: Box::new(self.spend(owned, made, 0, pay_binding(&self.scope), profile, seed)?), salt })
+    /// Pay `amount` of a note to `to`, and the records of that and of what is left for `change`.
+    pub fn pay(&self, owned: &Owned, amount: u64, to: &PayTo, change: &PayTo, profile: BinZkProfile, seed: Hash) -> Result<(Move, Vec<NoteRecord>), String> {
+        let (made, records) = becomes(owned, 0, Some((to, amount)), change, &seed)?;
+        let salt = spend_salt(&records);
+        Ok((Move::Pay { spend: Box::new(self.spend(owned, made, 0, pay_binding(&self.scope, &salt), profile, seed)?), salt }, records))
     }
 
     /// The leg of `action` at `slot`, and the market after it.
@@ -551,6 +333,7 @@ impl Market {
             let inserts = after.archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
             let r = Routed { tx, inserts };
             after.state.view.spend(&[nf], std::slice::from_ref(&r))?;
+            after.spent.push((nf, epoch));
             routed.push(r);
         }
         let made = action.made();
@@ -569,6 +352,203 @@ impl Market {
 impl Market {
     pub fn opening(&self, cm: &Hash) -> Option<(Vec<QuadStep>, Hash)> {
         self.tree.opening(self.leaves.iter().position(|l| l == cm)? as u32)
+    }
+
+    /// Every note's commitment, in order.
+    pub fn leaves(&self) -> &[Hash] {
+        &self.leaves
+    }
+
+    /// Every nullifier, in order, each with its epoch.
+    pub fn spent(&self) -> &[(Hash, u64)] {
+        &self.spent
+    }
+
+    /// The market's public history. Whoever reads it compares the commitment with the ledger's.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = self.born.to_le_bytes().to_vec();
+        b.extend(self.state.numbers());
+        b.extend(self.state.view.nullifiers.epoch().to_le_bytes());
+        for l in [&self.leaves, &self.state.view.anchors] {
+            b.extend((l.len() as u64).to_le_bytes());
+            b.extend(l.as_flattened());
+        }
+        b.extend((self.spent.len() as u64).to_le_bytes());
+        self.spent.iter().for_each(|(n, e)| b.extend([&n[..], &e.to_le_bytes()].concat()));
+        b
+    }
+
+    /// Read [`Self::to_bytes`] of the market under `key` at `address` of the ledger `inst`.
+    pub fn from_bytes(key: MarketKey, inst: &Root, address: &Root, mut b: &[u8]) -> Option<Self> {
+        let b = &mut b;
+        let mut m = Market::new(key, inst, address, word(b)?);
+        (m.state.sets, m.state.outcome) = State::read_numbers(b)?;
+        let epoch = word(b)?;
+        let hashes = |b: &mut &[u8]| (0..word(b)?).map(|_| take(b)).collect::<Option<Vec<Hash>>>();
+        let (leaves, anchors) = (hashes(b)?, hashes(b)?);
+        let spent = (0..word(b)?).map(|_| Some((take(b)?, word(b)?))).collect::<Option<Vec<(Hash, u64)>>>()?;
+        m.state.view.add(leaves.iter().copied()).ok()?;
+        leaves.iter().try_for_each(|c| m.tree.insert(*c).map(|_| ()))?;
+        let first = m.state.view.nullifiers.start();
+        for (nf, at) in &spent {
+            m.state.view.advance(*at).ok()?;
+            m.archive.advance_to(*at);
+            let tx = m.archive.spend(nf, first, *at)?;
+            let inserts = m.archive.insert(&tx).ok()?;
+            m.state.view.spend(&[*nf], &[Routed { tx, inserts }]).ok()?;
+        }
+        m.state.view.advance(epoch).ok()?;
+        m.archive.advance_to(epoch);
+        m.state.view.anchors = anchors;
+        (m.leaves, m.spent) = (leaves, spent);
+        b.is_empty().then_some(m)
+    }
+}
+
+// --- Bytes ---
+
+impl State {
+    /// The sets and the outcome, as the commitment has them.
+    fn numbers(&self) -> Vec<u8> {
+        let (kind, x) = match self.outcome {
+            None => (0u64, 0),
+            Some(Outcome::Valid(x)) => (1, x),
+            Some(Outcome::Failure) => (2, 0),
+        };
+        [self.sets, kind, x].map(u64::to_le_bytes).concat()
+    }
+
+    fn read_numbers(b: &mut &[u8]) -> Option<(u64, Option<Outcome>)> {
+        let sets = word(b)?;
+        let outcome = match (word(b)?, word(b)?) {
+            (0, 0) => None,
+            (1, x) => Some(Outcome::Valid(x)),
+            (2, 0) => Some(Outcome::Failure),
+            _ => return None,
+        };
+        Some((sets, outcome))
+    }
+}
+
+fn put(b: &mut Vec<u8>, part: &[u8]) {
+    b.extend((part.len() as u64).to_le_bytes());
+    b.extend(part);
+}
+
+fn part<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let n = usize::try_from(word(b)?).ok()?;
+    let (x, rest) = b.split_at_checked(n)?;
+    *b = rest;
+    Some(x)
+}
+
+fn put_payout(b: &mut Vec<u8>, p: &Payout) {
+    let (way, to) = match p.to {
+        To::Above(k) => (0u8, k),
+        To::Here(k) => (1, k),
+    };
+    b.push(way);
+    to.iter().chain([&p.fee]).chain(&p.salt).for_each(|w| b.extend(w.to_le_bytes()));
+}
+
+fn read_root(b: &mut &[u8]) -> Option<Root> {
+    Some([word(b)?, word(b)?, word(b)?, word(b)?])
+}
+
+fn read_payout(b: &mut &[u8]) -> Option<Payout> {
+    let to = match (take::<1>(b)?[0], read_root(b)?) {
+        (0, k) => To::Above(k),
+        (1, k) => To::Here(k),
+        _ => return None,
+    };
+    Some(Payout { to, fee: word(b)?, salt: read_root(b)? })
+}
+
+impl Move {
+    fn write(&self, b: &mut Vec<u8>) {
+        match self {
+            Move::Split { sets, notes, proof, nonce, opening } => {
+                b.push(0);
+                b.extend([*sets, *nonce, notes.len() as u64, opening.keys.len() as u64].map(u64::to_le_bytes).as_flattened());
+                notes.iter().for_each(|n| b.extend([&n.cm[..], &n.body, &n.kem[..]].concat()));
+                opening.keys.iter().flatten().for_each(|w| b.extend(w.to_le_bytes()));
+                put(b, &proof.to_bytes());
+            }
+            Move::Merge { sets, spends, payout } => {
+                b.push(1);
+                b.extend([*sets, spends.len() as u64].map(u64::to_le_bytes).as_flattened());
+                spends.iter().for_each(|s| put(b, &s.to_bytes()));
+                put_payout(b, payout);
+            }
+            Move::Pay { spend, salt } => {
+                b.push(2);
+                put(b, &spend.to_bytes());
+                salt.iter().for_each(|w| b.extend(w.to_le_bytes()));
+            }
+            Move::Resolve { number, words } => {
+                b.push(3);
+                b.extend([*number, words.len() as u64].map(u64::to_le_bytes).as_flattened());
+                words.iter().for_each(|w| b.extend([&w.signer.to_le_bytes()[..], &w.number.to_le_bytes(), &w.signature].concat()));
+            }
+            Move::Unwind => b.push(4),
+            Move::Redeem { leg, amount, spend, payout } => {
+                b.push(5);
+                b.extend([u64::from(*leg), *amount].map(u64::to_le_bytes).as_flattened());
+                put(b, &spend.to_bytes());
+                put_payout(b, payout);
+            }
+        }
+    }
+
+    fn read(b: &mut &[u8]) -> Option<Self> {
+        let spend = |b: &mut &[u8]| Spend::from_bytes(part(b)?).map(Box::new);
+        let few = |n: u64| (n <= 2 * MAX_LEGS as u64).then_some(n);
+        Some(match take::<1>(b)?[0] {
+            0 => {
+                let (sets, nonce, n, keys) = (word(b)?, word(b)?, few(word(b)?)?, few(word(b)?)?);
+                let note = |b: &mut &[u8]| Some(NoteRecord { cm: take(b)?, body: take(b)?, kem: Box::new(take(b)?) });
+                let notes = (0..n).map(|_| note(b)).collect::<Option<_>>()?;
+                let keys = (0..keys).map(|_| read_root(b)).collect::<Option<_>>()?;
+                Move::Split { sets, notes, proof: Box::new(SlabCircuitProof::from_bytes(part(b)?)?), nonce, opening: Opening { exits: vec![], keys } }
+            }
+            1 => {
+                let (sets, n) = (word(b)?, few(word(b)?)?);
+                let spends = (0..n).map(|_| spend(b).map(|s| *s)).collect::<Option<_>>()?;
+                Move::Merge { sets, spends, payout: read_payout(b)? }
+            }
+            2 => Move::Pay { spend: spend(b)?, salt: read_root(b)? },
+            3 => {
+                let (number, n) = (word(b)?, few(word(b)?)?);
+                let one = |b: &mut &[u8]| Some(Word { signer: u16::from_le_bytes(take(b)?), number: word(b)?, signature: take(b)? });
+                Move::Resolve { number, words: (0..n).map(|_| one(b)).collect::<Option<_>>()? }
+            }
+            4 => Move::Unwind,
+            5 => Move::Redeem { leg: u16::try_from(word(b)?).ok()?, amount: word(b)?, spend: spend(b)?, payout: read_payout(b)? },
+            _ => return None,
+        })
+    }
+}
+
+impl MarketLeg {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = self.key.to_bytes();
+        b.extend(self.before.numbers());
+        put(&mut b, &self.before.view.to_bytes());
+        self.action.write(&mut b);
+        b.extend((self.routed.len() as u64).to_le_bytes());
+        self.routed.iter().for_each(|r| put(&mut b, &spend_to_bytes(&r.tx, &r.inserts)));
+        b
+    }
+
+    pub fn from_bytes(mut b: &[u8]) -> Option<Self> {
+        let b = &mut b;
+        let key = MarketKey::read(b)?;
+        let (sets, outcome) = State::read_numbers(b)?;
+        let before = State { view: View::from_bytes(part(b)?)?, sets, outcome };
+        let action = Move::read(b)?;
+        let n = word(b).filter(|n| *n <= 2 * MAX_LEGS as u64)?;
+        let routed = (0..n).map(|_| spend_from_bytes(part(b)?).map(|(tx, inserts)| Routed { tx, inserts })).collect::<Option<_>>()?;
+        b.is_empty().then_some(MarketLeg { key, before, action, routed })
     }
 }
 

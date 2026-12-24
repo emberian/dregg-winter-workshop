@@ -941,6 +941,10 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/agent_mind/letters.slrn
 /panzk/crates/panzk-zkvm/artifacts/private_defi/dispatch_credit.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/private_run_link.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/split_12.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/split_3.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/split_32.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/split_6.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_16.kept
 /panzk/crates/panzk-zkvm/artifacts/private_defi/swap_clear_16.slbc
 /panzk/crates/panzk-zkvm/artifacts/escrow_step.ports

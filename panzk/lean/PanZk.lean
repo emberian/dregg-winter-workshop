@@ -477,6 +477,7 @@ import PanZk.Zkvm.BasketMarket
 import PanZk.Zkvm.MarketRule
 import PanZk.Zkvm.MarketEvidence
 import PanZk.Zkvm.PartitionMarket
+import PanZk.Zkvm.PartitionSplit
 import PanZk.Zkvm.MarketPortfolio
 import PanZk.Zkvm.ShieldedDispatch
 import PanZk.Zkvm.DispatchCredit

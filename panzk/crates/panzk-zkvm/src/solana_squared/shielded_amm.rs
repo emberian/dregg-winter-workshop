@@ -130,6 +130,11 @@ impl Frontier {
         (self.next >> (2 * level)) as usize & 3
     }
 
+    /// How many notes, and the full nodes left of the next one.
+    fn shape(&self) -> (u32, Vec<u8>) {
+        (self.next, (0..POOL5_QUAD_DEPTH).flat_map(|l| self.left[l][..self.digit(l)].concat()).collect())
+    }
+
     pub fn root(&self) -> Hash {
         (0..POOL5_QUAD_DEPTH).fold(POOL5_QUAD_ZERO_HASHES[0], |x, l| {
             let d = self.digit(l);
@@ -195,8 +200,8 @@ impl View {
 
     /// The digest of the notes' tree as it grows: how many notes, and the full nodes left of the next one.
     fn growing(&self) -> Digest {
-        let left: Vec<u8> = (0..POOL5_QUAD_DEPTH).flat_map(|l| self.notes.left[l][..self.notes.digit(l)].concat()).collect();
-        digest50(b"solana-squared.shielded-notes/v1", &[&self.notes.next.to_le_bytes(), &left])
+        let (next, left) = self.notes.shape();
+        digest50(b"solana-squared.shielded-notes/v1", &[&next.to_le_bytes(), &left])
     }
 
     pub fn commitment(&self) -> Root {
@@ -207,6 +212,30 @@ impl View {
     /// in two bytes, and each, and of the nullifiers what their digest is of ([`RoutedVerifier::committed`]).
     pub fn shown(&self) -> Vec<u8> {
         [&self.growing()[..], &(self.anchors.len() as u16).to_le_bytes(), self.anchors.as_flattened(), &self.nullifiers.committed().concat()].concat()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let (next, left) = self.notes.shape();
+        [&next.to_le_bytes()[..], &left, &(self.anchors.len() as u16).to_le_bytes(), self.anchors.as_flattened(), &self.nullifiers.to_bytes()].concat()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (next, mut b) = b.split_first_chunk::<4>()?;
+        let hash = |b: &mut &[u8]| {
+            let (h, rest) = b.split_first_chunk::<32>()?;
+            *b = rest;
+            Some(*h)
+        };
+        let mut notes = Frontier { next: u32::from_le_bytes(*next), ..Frontier::default() };
+        for l in 0..POOL5_QUAD_DEPTH {
+            for i in 0..notes.digit(l) {
+                notes.left[l][i] = hash(&mut b)?;
+            }
+        }
+        let (n, mut b) = b.split_first_chunk::<2>()?;
+        let n = usize::from(u16::from_le_bytes(*n));
+        let anchors = (0..n).map(|_| hash(&mut b)).collect::<Option<Vec<_>>>()?;
+        (n <= ANCHORS).then_some(View { notes, anchors, nullifiers: RoutedVerifier::from_bytes(b)? })
     }
 
     /// Close every nullifier epoch before `epoch`.
