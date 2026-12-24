@@ -170,6 +170,11 @@ impl Message {
         self.legacy && self.lifetime[..24] == chain[..24]
     }
 
+    /// The recent blockhash by which Solana takes it, unless it is a message of the pinned instance.
+    pub fn blockhash(&self, pins: &Pins) -> Option<Address> {
+        (!pins.messages().is_some_and(|c| self.is_of(&c))).then_some(self.lifetime)
+    }
+
     /// What leaves the instance by it.
     pub fn exits(&self) -> Vec<(Address, u64)> {
         let exit = |ix: &Instruction| {

@@ -355,6 +355,10 @@ impl LiteSvmRpc {
                 let hash = l.fresh_blockhash().to_string();
                 with(json!({ "blockhash": hash, "lastValidBlockHeight": slot + 150 }))
             }
+            "isBlockhashValid" => {
+                let hash = p[0].as_str().and_then(|s| s.parse::<Hash>().ok()).ok_or_else(|| bad("not a blockhash"))?;
+                with(json!(l.recent.contains(&hash)))
+            }
             "getBalance" => with(json!(l.account(&key_of(&p[0])?).map_or(0, |a| a.lamports))),
             "getMinimumBalanceForRentExemption" => Ok(json!(l.svm.minimum_balance_for_rent_exemption(number(&p[0])? as usize))),
             "getAccountInfo" => with(account_json(l.account(&key_of(&p[0])?), &p[1])?),

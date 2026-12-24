@@ -90,6 +90,8 @@ record! {
         pub shown: H50,
         /// Why the wallet does not sign it. Then there is no way to approve.
         pub refused: Option<String>,
+        /// Of a transaction for Solana, the recent blockhash that it is good by: only the cluster that has it takes the transaction.
+        pub blockhash: Option<H32>,
     }
 }
 
@@ -950,12 +952,16 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
 /// What `r` does. A request the wallet cannot read is refused, and has no digest.
 pub fn review(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Review {
     match read(r, pins, me, notes) {
-        Ok(x) => Review { title: x.title, shown: Hex(x.signs.shown()), effects: x.effects, refused: None },
+        Ok(x) => {
+            let blockhash = if let Signs::Transaction { message, .. } = &x.signs { Message::parse(message).and_then(|m| m.blockhash(pins)).map(Hex) } else { None };
+            Review { title: x.title, shown: Hex(x.signs.shown()), effects: x.effects, refused: None, blockhash }
+        }
         Err(why) => Review {
             title: if matches!(r, Request::Present(_)) { "THE CREDENTIAL DOES NOT SHOW THIS" } else { "UNKNOWN PAYLOAD: BLIND SIGNING REFUSED" }.into(),
             effects: Vec::new(),
             shown: Hex([0; 50]),
             refused: Some(why),
+            blockhash: None,
         },
     }
 }

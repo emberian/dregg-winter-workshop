@@ -22,6 +22,7 @@ const ANSWERS = {
 const BODY = { of: h(32), amount: 7n, gate: undefined, list: [1n, h(2)] }, SENT = { of: h(32), amount: "7", list: ["1", h(2)] };
 
 test("a page gets the wallet's whole answer to every kind of request", async () => {
+  globalThis.fetch = async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "a first block that nobody knows" }));
   for (const [kind, answer] of Object.entries(ANSWERS)) {
     const wallet = createWallet({ request: async r => {
       if (r.method === "connect") return { accounts: [{ address: "a", publicKey: h(32), pqPublicKey: h(8), pqDevice: h(8) }], network: { name: "Test", rpc: "http://127.0.0.1:1", sequencer: "http://127.0.0.1:2", vault: h(32) } };

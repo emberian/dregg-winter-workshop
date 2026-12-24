@@ -378,6 +378,10 @@ fn the_server_speaks_solanas_json_rpc() {
     assert_eq!(c.call("solanasquared_warpSlots", json!([5])).unwrap(), slot + 5);
     let hashes = [0; 2].map(|_| c.call("getLatestBlockhash", json!([])).unwrap()["value"]["blockhash"].clone());
     assert_ne!(hashes[0], hashes[1]);
+    // By this a wallet tells whether a transaction is for the Solana of its network, which is no cluster that anybody knows.
+    let recent = |h: &Value| c.call("isBlockhashValid", json!([h, { "commitment": "processed" }])).unwrap()["value"].clone();
+    assert_eq!((recent(&hashes[0]), recent(&json!(Hash::new_from_array([7; 32]).to_string()))), (json!(true), json!(false)));
+    assert!(c.call("getGenesisHash", json!([])).is_err());
 
     let to = Pubkey::new_from_array([0x5E; 32]).to_string();
     assert_eq!(c.call("getAccountInfo", json!([to, { "encoding": "base64" }])).unwrap()["value"], Value::Null);

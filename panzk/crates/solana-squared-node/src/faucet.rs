@@ -56,9 +56,9 @@ const DAY: u64 = 86_400;
 const LOOKS_BACK: u64 = 64;
 const ASKS: u32 = 5;
 /// What a wallet and the pages ask Solana, and nothing that lists or searches.
-const CALLS: [&str; 10] = [
-    "getAccountInfo", "getMultipleAccounts", "getBalance", "getLatestBlockhash", "getMinimumBalanceForRentExemption", "getSignatureStatuses", "getSignaturesForAddress", "getTransaction",
-    "sendTransaction", "simulateTransaction",
+const CALLS: [&str; 12] = [
+    "getAccountInfo", "getMultipleAccounts", "getBalance", "getGenesisHash", "getLatestBlockhash", "getMinimumBalanceForRentExemption", "getSignatureStatuses", "getSignaturesForAddress", "getTransaction",
+    "isBlockhashValid", "sendTransaction", "simulateTransaction",
 ];
 pub(crate) const CALLS_A_DAY: u32 = 100_000;
 /// Accounts that one call names: the batches that one settlement can be of, whose record is with one of them. Each counts as a call.
@@ -572,7 +572,10 @@ mod tests {
     fn a_wallet_has_its_calls_and_no_others() {
         let (method, params, _) = wallet_call(br#"{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["a",{"commitment":"confirmed"}]}"#).unwrap();
         assert_eq!((method.as_str(), params.as_array().unwrap().len()), ("getBalance", 2));
-        assert!(wallet_call(br#"{"method":"getLatestBlockhash"}"#).is_ok());
+        // A wallet asks which cluster this is, and whether a transaction that a site hands it is for it, before it signs.
+        for b in [r#"{"method":"getLatestBlockhash"}"#, r#"{"method":"getGenesisHash"}"#, r#"{"method":"isBlockhashValid","params":["a",{"commitment":"processed"}]}"#] {
+            assert!(wallet_call(b.as_bytes()).is_ok(), "{b}");
+        }
         // Of an account of any size it brings the beginning.
         for b in [r#"{"method":"getAccountInfo","params":["a"]}"#, r#"{"method":"getAccountInfo","params":["a",{"encoding":"base64"}]}"#] {
             assert_eq!(wallet_call(b.as_bytes()).unwrap().1[1]["dataSlice"], json!({ "offset": 0, "length": MOST_DATA }), "{b}");

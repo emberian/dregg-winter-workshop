@@ -15,7 +15,7 @@ type Exports = {
 
 export type Account = { address: string; publicKey: string; pqPublicKey: string; pqDevice: string };
 export type Effect = { level: "info" | "receive" | "pay" | "warn" | "danger"; label: string; text: string };
-export type Review = { title: string; effects: Effect[]; shown: string; refused: string | null };
+export type Review = { title: string; effects: Effect[]; shown: string; refused: string | null; /** Of a transaction for Solana, the recent blockhash that it is good by, in hex. */ blockhash?: string | null };
 
 export class Core {
   readonly #x: Exports;

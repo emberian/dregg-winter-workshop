@@ -13,6 +13,7 @@ import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { build } from "esbuild";
 import { buildExtension } from "./build.mjs";
+import { base58 } from "./src/wire.ts";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 const here = fileURLToPath(new URL(".", import.meta.url)), arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
@@ -62,7 +63,16 @@ const PASS = "correct horse battery", said = [];
 const ask = (page, what, x) => page.evaluate(([w, x]) => window.ask(w, x), [what, x]);
 
 const vault = light.anchor.slice(16, 80);
-const network = { name: "Test instance", rpc: "http://127.0.0.1:8899", sequencer: "http://127.0.0.1:9000", bridge: fill(32, 97), vault, chain: fill(50, 11), instance: fill(32, 10), anchor: light.anchor };
+/** The Solana of the pinned network: which cluster it is, and the one blockhash that is recent there. */
+const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG", RECENT = base58(fill(32, 9)), rpc = createServer(async (q, s) => {
+  s.setHeader("access-control-allow-origin", "*").setHeader("access-control-allow-headers", "content-type");
+  if (q.method === "OPTIONS") return s.end();
+  let body = ""; for await (const x of q) body += x;
+  const { method, params } = JSON.parse(body), result = method === "getGenesisHash" ? DEVNET : method === "isBlockhashValid" ? { context: {}, value: params[0] === RECENT } : undefined;
+  s.setHeader("content-type", "application/json").end(JSON.stringify(result === undefined ? { error: { code: -32601, message: "not played" } } : { jsonrpc: "2.0", id: 1, result }));
+});
+await new Promise(r => rpc.listen(0, "127.0.0.1", r));
+const network = { name: "Test instance", rpc: "http://127.0.0.1:" + rpc.address().port, sequencer: "http://127.0.0.1:9000", bridge: fill(32, 97), vault, chain: fill(50, 11), instance: fill(32, 10), anchor: light.anchor };
 /** One instruction, from a wallet that pays for it: `accounts` index [payer, 7…, vault, program]. */
 function transaction(payer, program, data, accounts) {
   const n = data.length / 2, len = n < 128 ? [n] : [n & 127 | 128, n >> 7];
@@ -156,7 +166,7 @@ try {
   assert.match(said.at(-1), /3 of 4 sign, in epoch 0/);
   await answering(() => setNetwork({ ...network, sequencer: "https://evil.example/" }), press("Keep the old one"));
   await toolbar.getByText("Not changed.").waitFor();
-  assert(said.at(-1).includes("http://127.0.0.1:9000") && said.at(-1).includes("https://evil.example") && !said.at(-1).includes("8899"), "old and new, of what changes");
+  assert(said.at(-1).includes("http://127.0.0.1:9000") && said.at(-1).includes("https://evil.example") && !said.at(-1).includes(network.rpc), "old and new, of what changes");
   await setNetwork({ ...network, vault: fill(32, 1) });
   await toolbar.getByText("of another vault").waitFor();
 
@@ -209,6 +219,10 @@ try {
   assert.match(said.at(-1), /Transfer\s+1\.234 SOL from .* \(you\) to/);
   assert.match((await ask(page, "transaction", { wire: t.wire, chain: "solana:mainnet" })).error, /test networks only/);
   assert.match((await ask(page, "transaction", { wire: t.wire })).error, /does not say which network/);
+  // One that is named for the pinned network, with the blockhash of another.
+  const theirs = t.message.replace(fill(32, 9), fill(32, 8)), elsewhere = await ask(page, "transaction", { wire: t.wire.replace(t.message, theirs), chain: "solana:devnet" });
+  assert.match(elsewhere.error, /not for the Solana of the pinned network/);
+  assert.match((await ask(page, "transaction", { wire: t.wire, chain: "solana:localnet" })).error, /pinned network is on solana:devnet/);
   const refused = async (run, why) => {
     const r = await answering(run, async w => {
       assert.match(await w.locator("h1").textContent(), /This request cannot be signed/);

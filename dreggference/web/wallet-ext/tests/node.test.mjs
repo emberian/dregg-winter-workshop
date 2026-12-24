@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { U64, actionJson, baseUrl, words } from "../src/node.ts";
 import { backupOf } from "../src/vault.ts";
 import { Wallet, readNetwork } from "../src/wallet.ts";
-import { address32, eitherWay, units } from "../src/wire.ts";
+import { address32, base58, eitherWay, units } from "../src/wire.ts";
 
 test("an action keeps every digit of its numbers", () => {
   const key = "ffffffffffffffff" + "0100000000000000" + "00".repeat(15) + "80";
@@ -82,14 +82,31 @@ test("the wallet keeps which one-time keys signed, in each vault, before it give
   } finally { globalThis.fetch = fetched; }
 });
 
-test("a transaction is signed for a test network that the site names, and for no other", async () => {
-  const h = n => "11".repeat(n), kept = new Map([["network", { name: "n", rpc: "https://rpc.example", sequencer: "https://node.example", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156) }]]);
-  const core = { open() {}, takeJob: () => undefined, call: r => r === "account" ? { address: "me" } : r.review ? { title: "", effects: [], shown: "s", refused: null } : { signedTransaction: "00" } };
+test("a transaction is signed for the pinned network's own Solana, and never for mainnet", async () => {
+  const h = n => "11".repeat(n), DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG", MAINNET = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+  const network = rpc => ({ name: "n", rpc, sequencer: "https://node.example", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156) }), kept = new Map();
+  let blockhash = h(32);
+  const core = { open() {}, takeJob: () => undefined, call: r => r === "account" ? { address: "me" } : r.review ? { title: "", effects: [], shown: "s", refused: null, blockhash } : { signedTransaction: "00" } };
   const wallet = new Wallet(core, { get: async k => structuredClone(kept.get(k)), set: async (k, v) => { kept.set(k, structuredClone(v)); } }, async kind => kind === "intent" ? "s" : true, async () => new Uint8Array());
-  await wallet.create(await backupOf(new Uint8Array(32).fill(1)), "correct horse battery");
-  await wallet.serve("https://site.example", { method: "connect" });
-  const sign = chain => wallet.serve("https://site.example", { method: "sign", account: "me", request: { transaction: { transaction: "00" } }, ...(chain ? { chain } : {}) });
-  await assert.rejects(sign(), /does not say which network/);
-  await assert.rejects(sign("solana:mainnet"), /test networks only/);
-  assert.deepEqual(await sign("solana:devnet"), { signedTransaction: "00" });
+  const fetched = globalThis.fetch, genesis = { "devnet.example": MAINNET, "rpc.example": DEVNET };
+  globalThis.fetch = async (url, init) => {
+    const { method, params } = JSON.parse(init.body), { hostname, pathname } = new URL(url), say = v => new Response(JSON.stringify(v));
+    // A runtime beside a node has no first block that anybody knows.
+    if (pathname === "/solana" && method === "getGenesisHash") return say({ error: "not a call that this network makes for wallets" });
+    return say({ jsonrpc: "2.0", id: 1, result: method === "getGenesisHash" ? genesis[hostname] : { context: {}, value: params[0] === base58(h(32)) } });
+  };
+  try {
+    await wallet.create(await backupOf(new Uint8Array(32).fill(1)), "correct horse battery");
+    const sign = async (rpc, chain) => { kept.set("network", network(rpc)); await wallet.serve("https://site.example", { method: "connect" }); return wallet.serve("https://site.example", { method: "sign", account: "me", request: { transaction: { transaction: "00" } }, ...(chain ? { chain } : {}) }); };
+    await assert.rejects(sign("https://rpc.example"), /does not say which network/);
+    await assert.rejects(sign("https://rpc.example", "solana:mainnet"), /test networks only/);
+    assert.deepEqual(await sign("https://rpc.example", "solana:devnet"), { signedTransaction: "00" });
+    await assert.rejects(sign("https://rpc.example", "solana:localnet"), /is on solana:devnet/);
+    // Whatever its address is called, and whatever the site says of it.
+    for (const chain of ["solana:devnet", "solana:localnet"]) await assert.rejects(sign("https://devnet.example", chain), /on Solana's mainnet/);
+    assert.deepEqual(await sign("https://node.example/solana", "solana:localnet"), { signedTransaction: "00" });
+    // One that another cluster would take, named as the pinned one.
+    blockhash = h(31) + "12";
+    await assert.rejects(sign("https://rpc.example", "solana:devnet"), /not for the Solana of the pinned network/);
+  } finally { globalThis.fetch = fetched; }
 });

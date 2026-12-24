@@ -234,7 +234,7 @@ impl Request {
     /// What the reader learns.
     pub fn review(&self, pins: &Pins, keys: &NoteKeys) -> Result<Review, String> {
         let r = self.read(pins, keys)?;
-        Ok(Review { title: "Show something about your notes".into(), shown: Hex(r.statement.digest()), effects: r.effects, refused: None })
+        Ok(Review { title: "Show something about your notes".into(), shown: Hex(r.statement.digest()), effects: r.effects, refused: None, blockhash: None })
     }
 }
 

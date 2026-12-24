@@ -7,6 +7,7 @@ import type { SolanaSignMessageFeature, SolanaSignTransactionFeature } from "@so
 import type { Account } from "./core.ts";
 import type { Act, CredentialSummary, Policy, Standing } from "./credentials.ts";
 import type { Disclosure } from "./disclosure.ts";
+import { clusterOf } from "./node.ts";
 import { CHAINS, type DisclosureRequest, type Claim, type Holding, type PageRequest, type Recovered, type ShieldedAccount } from "./wallet.ts";
 import type { SeenPiece } from "./wallet.ts";
 import type { Mine } from "./pieces.ts";
@@ -225,12 +226,13 @@ export function register(wallet: SolanaSquaredWallet): SolanaSquaredWallet {
   return wallet;
 }
 
+const unpinned = (): never => { throw new Error("The wallet has no pinned network."); };
 /** What the wallet signs or proves for a page that works a ledger with it: the wallet's own answer, all of it, whatever the kind of request. The wallet reads what is asked and answers in a shape
  *  that is that kind's alone, so nothing here knows of kinds. A Solana transaction says by itself not which cluster it is for. */
 export async function approved(wallet: SolanaSquaredWallet, request: Record<string, unknown>): Promise<Record<string, unknown>> {
   const account = wallet.accounts[0], f = wallet.features;
   if (!account) throw new Error("The wallet is locked.");
   const { transaction } = request as { transaction?: { transaction: string } };
-  return encode(transaction ? (await f["solana:signTransaction"].signTransaction({ account, transaction: unhex(transaction.transaction), chain: f[VerifyZodaLight].network()?.rpc.includes("devnet") ? "solana:devnet" : "solana:localnet" }))[0]
+  return encode(transaction ? (await f["solana:signTransaction"].signTransaction({ account, transaction: unhex(transaction.transaction), chain: await clusterOf(f[VerifyZodaLight].network() ?? unpinned()) }))[0]
     : await f[Acting].act({ account, request })) as Record<string, unknown>;
 }

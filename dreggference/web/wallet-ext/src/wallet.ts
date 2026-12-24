@@ -8,8 +8,8 @@ import { type Attempt, type Kind, type Method, type Permissions, allowed, readPe
 import type { Mine } from "./pieces.ts";
 import type { Prove } from "./prover.ts";
 import { type Closed, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealHere, sealText, sealedIn, seedOf, storeKey } from "./vault.ts";
-import { Node, baseUrl } from "./node.ts";
-import { encode, framed, hex, unhex } from "./wire.ts";
+import { Node, Solana, baseUrl, clusterOf } from "./node.ts";
+import { base58, encode, framed, hex, unhex } from "./wire.ts";
 
 /** Test networks only: the wallet signs for no other chain. */
 export const CHAINS = ["solana:devnet", "solana:localnet"] as const;
@@ -339,7 +339,7 @@ export class Wallet {
     await this.#allow(origin, METHOD_OF[kind] ?? "signPqLeg");
     const { address } = await this.#unlocked(origin);
     if (r.account !== address) throw new Error("Unknown account.");
-    return this.#approved(origin, await this.#gated(request));
+    return this.#approved(origin, await this.#gated(request), r.chain);
   }
 
   /** What the wallet's own page asks for. It is read, shown and approved as a site's request is; the site is the wallet. */
@@ -348,13 +348,14 @@ export class Wallet {
     return this.#approved(OWN, await this.#gated(JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>));
   }
 
-  async #approved(origin: string, request: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async #approved(origin: string, request: Record<string, unknown>, chain?: string): Promise<Record<string, unknown>> {
     const pins = await this.pins(), name = (await this.network())?.name ?? null;
     const update = request.update as Record<string, unknown> | undefined;
     if (update) await this.#knows(update);
     const review = this.core.call<Review>({ review: { request, pins } });
     // A proof authorizes a spend of a note, the taking of a name and the move of a piece, and shows what is shown of a credential. It is made here and now, while the user looks on.
     const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes" || kind === "name" || kind === "piece";
+    if (kind === "transaction" && review.refused === null) await this.#onPinned(review, chain, origin === OWN || this.own);
     const gated = !!(request[kind] as { gate?: unknown } | undefined)?.gate;
     let done!: () => void;
     const work = new Promise<void>(r => { done = r; });
@@ -379,6 +380,16 @@ export class Wallet {
       const [spend, admission] = framed(proved);
       return { ...signed, spend: hex(spend!), admission: hex(admission!) };
     } finally { done(); }
+  }
+
+  /** Whether a transaction is for the Solana of the pinned network, and that is a test network. It says nothing of it but its blockhash, so `chain` is only the site's word: what the site calls
+   *  a test network may be mainnet. The wallet's own pages took the blockhash from that Solana themselves (`own`). */
+  async #onPinned({ blockhash }: Review, chain: string | undefined, own: boolean): Promise<void> {
+    const n = await this.network();
+    if (!n) throw new Error("No network is pinned, so this wallet cannot tell which Solana the transaction is for.");
+    const is = await clusterOf(n);
+    if (chain !== undefined && chain !== is) throw new Error(`The site says that this is for ${chain}, and the pinned network is on ${is}.`);
+    if (!own && blockhash && !await new Solana(n.rpc, n.sequencer).recent(base58(blockhash))) throw new Error("This transaction is not for the Solana of the pinned network, or it is too old: its blockhash is none of the recent ones there.");
   }
 
   /** What the wallet's account is under where the ledger takes one-time keys. */

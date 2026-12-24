@@ -272,6 +272,14 @@ export class Solana {
   }
   /** The least that an account of so many bytes holds there. */
   async rent(bytes: number): Promise<bigint> { return BigInt(await this.ask<number>("getMinimumBalanceForRentExemption", bytes)); }
+  /** The hash of its first block, by which clusters are told apart. `beside`: a runtime beside the network's node may not say, and then it is none of them. */
+  async genesis(beside: boolean): Promise<string | undefined> {
+    if (!beside) return this.ask<string>("getGenesisHash");
+    const a = await this.#at<string>(this.url, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getGenesisHash", params: [] })).catch(e => { if (e instanceof Unanswered) throw e; return "busy" as const; });
+    return a === "busy" ? undefined : a.result;
+  }
+  /** Whether it takes a transaction with this blockhash now. */
+  async recent(blockhash: string): Promise<boolean> { return (await this.ask<{ value: boolean }>("isBlockhashValid", blockhash, { commitment: "processed" })).value; }
   async blockhash(): Promise<string> { return (await this.ask<{ value: { blockhash: string } }>("getLatestBlockhash", { commitment: "confirmed" })).value.blockhash; }
   /** Send a signed transaction, and wait until it has landed. */
   async send(transaction: Uint8Array): Promise<string> {
@@ -284,4 +292,17 @@ export class Solana {
     }
     throw new Error("Solana has not confirmed the transaction " + signature + ". It may still land.");
   }
+}
+
+/** The clusters that everybody knows, by their first blocks. The wallet signs on one of them. */
+const CLUSTERS: Record<string, string> = { "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d": "Solana's mainnet", "4uhcVJyU9pJkvQyS88uRDiswHScCkY3z": "Solana's testnet", EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG: "solana:devnet" };
+const known = new Map<string, "solana:devnet" | "solana:localnet">();
+/** Which test network a pinned network's Solana is, by what it answers and not by what its URL is called. Mainnet is none. */
+export async function clusterOf({ rpc, sequencer }: { rpc: string; sequencer: string }): Promise<"solana:devnet" | "solana:localnet"> {
+  const at = known.get(rpc);
+  if (at) return at;
+  const genesis = await new Solana(rpc, sequencer).genesis(rpc === sequencer + "/solana" || ["localhost", "127.0.0.1"].includes(new URL(rpc).hostname)), is = genesis === undefined ? undefined : CLUSTERS[genesis];
+  if (is !== undefined && is !== "solana:devnet") throw new Error(`This network is on ${is}, and this wallet signs for Solana test networks only.`);
+  known.set(rpc, is ?? "solana:localnet");
+  return is ?? "solana:localnet";
 }
