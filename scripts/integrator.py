@@ -1159,15 +1159,17 @@ def never(g, c, bid):
             "seq": 0, "secs": 0, "peak": 0, "note": "", "log": ""}
 
 
-def record(g, res, commit, batch, exesha, seq):
+def record(g, res, commit, batch, exesha, seq, begun=None):
     with LOCK:
         old = S["gates"].get(g["id"], {})
+        if begun and old.get("begun", 0) > begun:    # a later batch has judged it already
+            return
         bad = res["status"] != "green"
         keep = bad and old.get("status", "green") != "green"
         S["gates"][g["id"]] = {"line": g["line"], "lane": g["lane"], "commit": commit, "batch": batch, "exe": exesha, "seq": seq,
                                "slow": old.get("slow", False), "queued": False,
                                "since": old.get("since", commit) if keep else commit,
-                               "sincebatch": old.get("sincebatch", batch) if keep else batch, "ranat": time.time(), **res}
+                               "sincebatch": old.get("sincebatch", batch) if keep else batch, "ranat": time.time(), "begun": begun or 0, **res}
         if g.get("request"):
             (LOOP / "replies").mkdir(exist_ok=True)
             (LOOP / "replies" / Path(g["request"]).name).write_text(json.dumps(
@@ -1433,7 +1435,7 @@ def batch(c, wide=None, asked=False, alone=False):
                         res["note"] = "WITH OLDER CODE, " + ", ".join(f"{n}'s of {at[:9]}" for n, at in old) + f", because it does not compile at {c[:9]}. " + res["note"]
                     if behind and res["status"] != "green":
                         res["behind"] = behind
-                    record(g, res, c, bid, g["sha"], seq)
+                    record(g, res, c, bid, g["sha"], seq, t0)
                 left[0] -= 1
             save(every=15)                   # who reads the state has each result while the batch still runs
             doing("tests", f"testing {c[:9]}: {left[0]} of {len(light)} light gates to go, in {len(work)} runs")
@@ -1459,6 +1461,7 @@ def batch(c, wide=None, asked=False, alone=False):
         save()
         doing("tests", "idle")
     TESTS[0] = threading.Thread(target=finish, daemon=True)
+    TESTS[0].left = left
     TESTS[0].start()
     return True
 
@@ -1477,8 +1480,11 @@ CHECKING = [None]            # the thread of the hourly checks
 TESTS = [None]               # the thread that tests the last batch
 
 
+STRAGGLERS = 4               # so few gates left do not hold the next batch: they end in the snapshot they began in
+
+
 def testing():
-    return bool(TESTS[0] and TESTS[0].is_alive())
+    return bool(TESTS[0] and TESTS[0].is_alive() and TESTS[0].left[0] > STRAGGLERS)
 
 
 RUNNING = set()              # directories of HEAVY_BINS in use
