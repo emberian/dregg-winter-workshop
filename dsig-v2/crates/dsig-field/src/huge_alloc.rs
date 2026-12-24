@@ -11,7 +11,10 @@
 //! buffers they make; tables made by `vec!`, `collect`, `to_vec` or `Vec::with_capacity` are not.
 //! This allocator cuts every block of at least [`MIN_BYTES`] from the pool of [`crate::arena`]:
 //! aligned to a huge page, advised whole, and its pages kept resident for later tables, of
-//! whatever size. Smaller blocks go to the system allocator unchanged. The advice alone, before the
+//! whatever size. Smaller blocks go to the system allocator, which is told to keep their pages too: glibc maps a
+//! block of 128 KiB or more by itself and trims its heap after each phase, and the next round's tables then fault
+//! the same pages again (`keep_heap_pages`; two proofs of a SolanaSquared batch at 1 thread: 83,000 page faults
+//! -> 12,700, 0.44 G -> 0.08 G instructions in the kernel, the peak 10 MiB higher). The advice alone, before the
 //! pool, measured on `fail_lanes` (65,536 lanes, 2^30 bits, two proofs): page faults 727,000 ->
 //! 249,000, proving time 6,025-6,061 -> 5,702-5,754 ms at 1 thread and 2,647-2,669 -> 2,481-2,560 ms
 //! at 3 threads, the proof unchanged.
@@ -35,6 +38,31 @@ pub const MIN_BYTES: usize = 2 * HUGE;
 pub struct HugeAlloc;
 
 static INSTALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The first large block marks the allocator as this binary's and settles how the system's keeps the small ones.
+#[inline]
+fn seen() {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !INSTALLED.load(Relaxed) && !INSTALLED.swap(true, Relaxed) {
+        keep_heap_pages();
+    }
+}
+
+/// Bytes the system allocator may keep free at the top of its heap before it gives any back. The blocks there are
+/// below [`MIN_BYTES`], and a prover's all together stay well under this.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const HEAP_KEEP: libc::c_int = 512 << 20;
+
+/// Blocks below [`MIN_BYTES`] come from the heap and not from mappings of their own, and the heap keeps its pages.
+fn keep_heap_pages() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `mallopt` takes the allocator's own lock, which this thread does not hold: a large block is not the
+    // system allocator's to give.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, MIN_BYTES as libc::c_int);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, HEAP_KEEP);
+    }
+}
 
 /// Whether [`HugeAlloc`] is this binary's allocator, as far as seen: it has given a large block.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -86,7 +114,7 @@ unsafe impl GlobalAlloc for HugeAlloc {
             // SAFETY: the caller's contract.
             None => unsafe { System.alloc(l) },
             Some(cap) => {
-                INSTALLED.store(true, core::sync::atomic::Ordering::Relaxed);
+                seen();
                 crate::arena::take_block(cap).map_or(core::ptr::null_mut(), |(b, _)| b.as_ptr())
             }
         }
@@ -100,7 +128,7 @@ unsafe impl GlobalAlloc for HugeAlloc {
             // SAFETY: the caller's contract.
             return unsafe { System.alloc_zeroed(l) };
         };
-        INSTALLED.store(true, core::sync::atomic::Ordering::Relaxed);
+        seen();
         let Some((block, fresh)) = crate::arena::take_block(cap) else { return core::ptr::null_mut() };
         if !fresh {
             // SAFETY: the block holds `l.size()` bytes and is this call's alone.

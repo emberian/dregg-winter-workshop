@@ -45,6 +45,9 @@ use crate::layout::{Layout, SegId};
 use crate::skip::rows::{QUADS, quad_sums, second_round, two_rounds};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use crate::word_rows_lean::WordRowsEval;
+use flat_lanes::FlatRows;
+
+mod flat_lanes;
 
 const LABEL_PLAIN: &[u8] = b"dsig-spine/word-and";
 pub(crate) const LABEL_PLAIN_OUTER: &[u8] = b"dsig-spine/word-and/outer";
@@ -1274,76 +1277,6 @@ impl WordSystem {
         }
     }
 
-    /// Evaluate up to 64 independent lanes (`num_lanes <= 64`) in a single contiguous CSR pass,
-    /// amortizing CSR metadata reads across all `num_lanes` in registers.
-    ///
-    /// Lane `l in 0..num_lanes` reads witness words from `lane_words[l * lane_stride .. l * lane_stride + word_count]`
-    /// and writes `(A_i, B_i, C_i)` to `out_{a,b,c}[l * num_rows + i]`.
-    pub fn eval_lanes_64(
-        &self,
-        lane_words: &[u64],
-        lane_stride: usize,
-        num_lanes: usize,
-        out_a: &mut [u64],
-        out_b: &mut [u64],
-        out_c: &mut [u64],
-    ) {
-        assert!(self.blocks.is_empty(), "eval_lanes_64 requires a flat WordSystem");
-        let m = self.consts.len();
-        assert!(num_lanes <= 64, "eval_lanes_64 accepts at most 64 lanes");
-        assert!(lane_stride >= self.word_count, "lane_stride smaller than word_count");
-        assert!(lane_words.len() >= num_lanes.wrapping_mul(lane_stride));
-        let total = num_lanes.wrapping_mul(m);
-        assert!(out_a.len() >= total && out_b.len() >= total && out_c.len() >= total);
-        if num_lanes == 0 || m == 0 {
-            return;
-        }
-        for i in 0..m {
-            let [ca, cb, cc] = self.consts[i];
-            let mut acc_a = [ca; 64];
-            let mut acc_b = [cb; 64];
-            let mut acc_c = [cc; 64];
-            let base = i.wrapping_mul(3);
-
-            let lo_a = self.row_offs[base] as usize;
-            let hi_a = self.row_offs[base.wrapping_add(1)] as usize;
-            for &term in &self.terms[lo_a..hi_a] {
-                let w = term.word_idx as usize;
-                let op = term.shift_op();
-                for l in 0..num_lanes {
-                    acc_a[l] ^= op.apply(lane_words[l.wrapping_mul(lane_stride).wrapping_add(w)]);
-                }
-            }
-
-            let lo_b = hi_a;
-            let hi_b = self.row_offs[base.wrapping_add(2)] as usize;
-            for &term in &self.terms[lo_b..hi_b] {
-                let w = term.word_idx as usize;
-                let op = term.shift_op();
-                for l in 0..num_lanes {
-                    acc_b[l] ^= op.apply(lane_words[l.wrapping_mul(lane_stride).wrapping_add(w)]);
-                }
-            }
-
-            let lo_c = hi_b;
-            let hi_c = self.row_offs[base.wrapping_add(3)] as usize;
-            for &term in &self.terms[lo_c..hi_c] {
-                let w = term.word_idx as usize;
-                let op = term.shift_op();
-                for l in 0..num_lanes {
-                    acc_c[l] ^= op.apply(lane_words[l.wrapping_mul(lane_stride).wrapping_add(w)]);
-                }
-            }
-
-            for l in 0..num_lanes {
-                let dst = l.wrapping_mul(m).wrapping_add(i);
-                out_a[dst] = acc_a[l];
-                out_b[dst] = acc_b[l];
-                out_c[dst] = acc_c[l];
-            }
-        }
-    }
-
     /// The rows as the device evaluates them in every lane ([`crate::gpu::maybe_lane_rows`]):
     /// flat rows only.
     #[cfg(feature = "vulkan")]
@@ -1369,7 +1302,7 @@ impl WordSystem {
 
     /// `(A, B, C)` of every lane, lane `l` at rows `l << row_vars ..` of each
     /// output (`2^row_vars >= num_rows()`; padding rows zero): lane `l` reads
-    /// `seg_words[l * lane_stride ..]`. Batches of 64 lanes ([`Self::eval_lanes_64`]) run in
+    /// `seg_words[l * lane_stride ..]`. Batches of 64 lanes ([`flat_lanes`]) run in
     /// parallel, each writing its own lanes' rows.
     pub fn eval_lane_rows(&self, seg_words: &[u64], lane_stride: usize, num_lanes: usize, row_vars: usize) -> [Vec<u64>; 3] {
         let m = self.num_rows();
@@ -1405,47 +1338,17 @@ impl WordSystem {
         let span = 64 << row_vars;
         let mut jobs: Vec<(&mut [u64], &mut [u64], &mut [u64])> =
             a.chunks_mut(span).zip(b.chunks_mut(span)).zip(c.chunks_mut(span)).map(|((x, y), z)| (x, y, z)).collect();
+        let rows = FlatRows::new(self);
         par::for_each_chunk_mut(&mut jobs, 1, |first, part| {
-            let mut packed = core::array::from_fn(|_| vec![0u64; 64 * m]);
+            let mut scratch = Default::default();
             for (j, (oa, ob, oc)) in part.iter_mut().enumerate() {
                 let l0 = 64 * (first + j);
                 let take = (num_lanes - l0).min(64);
-                self.eval_flat_lanes_into(&seg_words[l0 * lane_stride..(l0 + take) * lane_stride], lane_stride, row_vars, oa, ob, oc, &mut packed);
+                rows.eval(&seg_words[l0 * lane_stride..(l0 + take) * lane_stride], lane_stride, 1 << row_vars, [oa, ob, oc], &mut scratch);
             }
         });
         drop(jobs);
         [a, b, c]
-    }
-
-    /// The rows of a flat system in the lanes of `lane_words`, `2^row_vars` words apart in each side;
-    /// the words between a lane's last row and the next lane are left as they are. `packed` is
-    /// scratch for `64` lanes' rows a side.
-    #[allow(clippy::too_many_arguments)]
-    fn eval_flat_lanes_into(
-        &self,
-        lane_words: &[u64],
-        lane_stride: usize,
-        row_vars: usize,
-        a: &mut [u64],
-        b: &mut [u64],
-        c: &mut [u64],
-        [ba, bb, bc]: &mut [Vec<u64>; 3],
-    ) {
-        let m = self.consts.len();
-        assert!(self.blocks.is_empty() && m <= 1 << row_vars, "a flat system of at most the padded rows");
-        if m == 0 {
-            return;
-        }
-        for (j, words) in lane_words.chunks(64 * lane_stride).enumerate() {
-            let take = words.len() / lane_stride;
-            self.eval_lanes_64(words, lane_stride, take, &mut ba[..take * m], &mut bb[..take * m], &mut bc[..take * m]);
-            for k in 0..take {
-                let (dst, src) = ((64 * j + k) << row_vars, k * m);
-                a[dst..dst + m].copy_from_slice(&ba[src..src + m]);
-                b[dst..dst + m].copy_from_slice(&bb[src..src + m]);
-                c[dst..dst + m].copy_from_slice(&bc[src..src + m]);
-            }
-        }
     }
 
     /// Evaluate a straight-line witness system in place: for each row `i` where `C` contains a unique
@@ -3229,32 +3132,95 @@ pub(crate) fn const_rows_table(sys: &WordSystem) -> [Vec<BinExt>; 3] {
 /// `|{0, 1, inf}^6|`.
 const TERN: usize = 729;
 
-/// The `{0, 1, inf}^6` extension of 64 bit planes (plane `j` the bit-`j` column of 64 rows):
-/// entry `v = sum_k v_k 3^k` (`v_k = 2` for `inf`) of the result is the column of `A(v)`. With
-/// `leading`, an `inf` coordinate takes the XOR of its two halves; without, zero (a multilinear
-/// summand's coefficient of `r^2`).
-fn tern_extend(planes: &[u64; 64], leading: bool, out: &mut [u64; TERN]) {
-    let mut cur = [0u64; TERN];
-    cur[..64].copy_from_slice(planes);
-    let mut p3 = 1usize;
-    for k in 0..BIT_VARS {
-        // Before: index `t + 3^k h`, `t < 3^k` ternary, `h < 2^(6 - k)` binary over coordinates `>= k`.
-        let hs = 1usize << (BIT_VARS - k - 1);
-        let mut next = [0u64; TERN];
-        for h in 0..hs {
-            for t in 0..p3 {
-                let x0 = cur[t + p3 * (2 * h)];
-                let x1 = cur[t + p3 * (2 * h + 1)];
-                let base = t + 3 * p3 * h;
-                next[base] = x0;
-                next[base + p3] = x1;
-                next[base + 2 * p3] = if leading { x0 ^ x1 } else { 0 };
-            }
+/// The index in `{0, 1, inf}^6` of each binary point.
+const TERN_OF: [usize; 64] = {
+    let mut out = [0; 64];
+    let mut j = 0;
+    while j < 64 {
+        let (mut k, mut p3) = (0, 1);
+        while k < BIT_VARS {
+            out[j] += ((j >> k) & 1) * p3;
+            p3 *= 3;
+            k += 1;
         }
-        cur = next;
-        p3 *= 3;
+        j += 1;
     }
-    *out = cur;
+    out
+};
+
+/// Words of the ternary extension of 64 planes over all but the last coordinate, for both its values.
+const TERN_BUT_ONE: usize = 2 * TERN / 3;
+
+/// The buffers of [`tern_products`].
+struct TernScratch([[u64; TERN_BUT_ONE]; 3]);
+
+/// `out[v] = A(v) B(v) + C(v)` over `v = sum_k v_k 3^k` in `{0, 1, inf}^6` (`v_k = 2` for `inf`), of three times 64 bit
+/// planes (plane `j` the bit-`j` column of 64 rows): `A(v)` and `B(v)` take the XOR of their two halves at an `inf`
+/// coordinate, and `C(v)`, a multilinear summand's coefficient, is zero there.
+#[inline]
+fn tern_products(planes: [&[u64; 64]; 3], scratch: &mut TernScratch, out: &mut [u64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx512f")]
+        fn wide(planes: [&[u64; 64]; 3], scratch: &mut TernScratch, out: &mut [u64]) {
+            tern_products_in(planes, scratch, out)
+        }
+        #[target_feature(enable = "avx2")]
+        fn half(planes: [&[u64; 64]; 3], scratch: &mut TernScratch, out: &mut [u64]) {
+            tern_products_in(planes, scratch, out)
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the feature is present.
+            return unsafe { wide(planes, scratch, out) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the feature is present.
+            return unsafe { half(planes, scratch, out) };
+        }
+    }
+    tern_products_in(planes, scratch, out)
+}
+
+#[inline(always)]
+fn tern_products_in([a, b, c]: [&[u64; 64]; 3], TernScratch([xa, xb, room]): &mut TernScratch, out: &mut [u64]) {
+    let out = &mut out[..TERN];
+    // All coordinates but the last, which is extended where the products are taken.
+    let mut extend = |planes: &[u64; 64], to: &mut [u64; TERN_BUT_ONE]| {
+        let (mut src, mut dst) = (&mut *room, to);
+        src[..64].copy_from_slice(planes);
+        let mut p3 = 1usize;
+        for k in 0..BIT_VARS - 1 {
+            // Before: index `t + 3^k h`, `t < 3^k` ternary, `h < 2^(6 - k)` binary over coordinates `>= k`.
+            let pairs = src.chunks_exact(2 * p3).zip(dst.chunks_exact_mut(3 * p3)).take(1 << (BIT_VARS - k - 1));
+            for (pair, ext) in pairs {
+                let (x0, x1) = pair.split_at(p3);
+                let (d0, rest) = ext.split_at_mut(p3);
+                let (d1, d2) = rest.split_at_mut(p3);
+                for t in 0..p3 {
+                    d0[t] = x0[t];
+                    d1[t] = x1[t];
+                    d2[t] = x0[t] ^ x1[t];
+                }
+            }
+            core::mem::swap(&mut src, &mut dst);
+            p3 *= 3;
+        }
+    };
+    const { assert!(BIT_VARS % 2 == 0, "an odd number of layers ends in the caller's buffer") };
+    extend(a, xa);
+    extend(b, xb);
+    let third = TERN / 3;
+    let ((a0, a1), (b0, b1)) = (xa.split_at(third), xb.split_at(third));
+    let (o0, rest) = out.split_at_mut(third);
+    let (o1, o2) = rest.split_at_mut(third);
+    for t in 0..third {
+        o0[t] = a0[t] & b0[t];
+        o1[t] = a1[t] & b1[t];
+        o2[t] = (a0[t] ^ a1[t]) & (b0[t] ^ b1[t]);
+    }
+    for (&at, &c) in TERN_OF.iter().zip(c) {
+        out[at] ^= c;
+    }
 }
 
 /// A packed zerocheck region's words on the device, from its bit sums to its session.
@@ -3340,21 +3306,21 @@ impl RegionRows<'_> {
                 let unit = lanes << row_vars;
                 assert!(unit.is_multiple_of(block) || unit == len, "a unit of whole blocks");
                 let room = || core::array::from_fn::<Vec<u64>, 3, _>(|_| vec![0u64; unit]);
-                let packed = || core::array::from_fn::<Vec<u64>, 3, _>(|_| vec![0u64; 64 * sys.consts.len()]);
+                let flat = FlatRows::new(sys);
                 par::fold_range(
                     len / unit,
                     1,
-                    || (init(), room(), packed()),
-                    |(mut s, mut rows, mut packed), u| {
+                    || (init(), room(), flat_lanes::Scratch::default()),
+                    |(mut s, mut rows, mut scratch), u| {
                         let [a, b, c] = &mut rows;
-                        sys.eval_flat_lanes_into(&seg[u * lanes * lane_stride..(u + 1) * lanes * lane_stride], *lane_stride, *row_vars, a, b, c, &mut packed);
+                        flat.eval(&seg[u * lanes * lane_stride..(u + 1) * lanes * lane_stride], *lane_stride, 1 << row_vars, [a, b, c], &mut scratch);
                         for i in 0..unit.div_ceil(block) {
                             let part = i * block..(i * block + block).min(unit);
                             s = f(s, u * unit / block + i, [&a[part.clone()], &b[part.clone()], &c[part]]);
                         }
-                        (s, rows, packed)
+                        (s, rows, scratch)
                     },
-                    |(x, rows, packed), (y, ..)| (merge(x, y), rows, packed),
+                    |(x, rows, scratch), (y, ..)| (merge(x, y), rows, scratch),
                 )
                 .0
             }
@@ -3374,9 +3340,7 @@ fn bit_round_sums<E: ChallengeField>(weight: &RowWeight<E>, words: &RegionRows<'
     struct Work<E> {
         acc: Vec<E>,
         part: BitSums<E>,
-        pa: Box<[u64; TERN]>,
-        pb: Box<[u64; TERN]>,
-        pc: Box<[u64; TERN]>,
+        tern: Box<TernScratch>,
         masks: Vec<u64>,
     }
     let block = eq.lo_len();
@@ -3394,9 +3358,7 @@ fn bit_round_sums<E: ChallengeField>(weight: &RowWeight<E>, words: &RegionRows<'
         || Work {
             acc: vec![E::ZERO; TERN],
             part: BitSums::new(TERN.next_multiple_of(8)),
-            pa: Box::new([0; TERN]),
-            pb: Box::new([0; TERN]),
-            pc: Box::new([0; TERN]),
+            tern: Box::new(TernScratch([[0; TERN_BUT_ONE]; 3])),
             masks: vec![0; TERN.next_multiple_of(8)],
         },
         |mut w, blk, [a_words, b_words, c_words]| {
@@ -3412,7 +3374,7 @@ fn bit_round_sums<E: ChallengeField>(weight: &RowWeight<E>, words: &RegionRows<'
                     break;
                 }
                 let (aw, bw, cw) = (&a_words[lo..hi], &b_words[lo..hi], &c_words[lo..hi]);
-                if aw.iter().chain(bw).chain(cw).all(|&x| x == 0) {
+                if [aw, bw, cw].iter().all(|side| side.iter().fold(0, |x, &y| x | y) == 0) {
                     continue;
                 }
                 any = true;
@@ -3422,12 +3384,7 @@ fn bit_round_sums<E: ChallengeField>(weight: &RowWeight<E>, words: &RegionRows<'
                     transpose64(&mut m);
                     m
                 };
-                tern_extend(&planes(aw), true, &mut w.pa);
-                tern_extend(&planes(bw), true, &mut w.pb);
-                tern_extend(&planes(cw), false, &mut w.pc);
-                for (m, ((&a, &b), &c)) in w.masks.iter_mut().zip(w.pa.iter().zip(w.pb.iter()).zip(w.pc.iter())) {
-                    *m = (a & b) ^ c;
-                }
+                tern_products([&planes(aw), &planes(bw), &planes(cw)], &mut w.tern, &mut w.masks);
                 w.part.add(map, &w.masks);
             }
             if any {
@@ -6619,40 +6576,6 @@ mod tests {
         assert!(sl.eval_straight_line_into(&mut w));
         assert_eq!(w[2], (w[0] & w[1].rotate_right(7)) ^ 0xA5A5_5A5A_1234_5678);
         assert_eq!(w[3], (w[2] & (w[0] >> 3)) ^ (w[1] << 5));
-
-        // Verify `eval_into` and `eval_lanes_64` agree across 64 distinct lanes.
-        let mut rng = XofRng::from_seed([0x33; 32]);
-        let stride = 1usize << sys.transparent_word_vars();
-        let mut lane_buf = vec![0u64; 64 * stride];
-        let mut single_a = vec![0u64; sys.num_rows()];
-        let mut single_b = vec![0u64; sys.num_rows()];
-        let mut single_c = vec![0u64; sys.num_rows()];
-        for l in 0..64 {
-            let key: [u8; 32] = core::array::from_fn(|i| (l as u8).wrapping_add(i as u8));
-            let nonce: [u8; 12] = core::array::from_fn(|i| (l as u8).wrapping_mul(3).wrapping_add(i as u8));
-            let pt: [u8; 64] = core::array::from_fn(|_| rng.next_u64() as u8);
-            let wit = fill_chacha20_witness(&key, l as u32, &nonce, &pt);
-            lane_buf[l * stride..l * stride + wit.len()].copy_from_slice(&wit);
-        }
-        let mut out_a = vec![0u64; 64 * sys.num_rows()];
-        let mut out_b = vec![0u64; 64 * sys.num_rows()];
-        let mut out_c = vec![0u64; 64 * sys.num_rows()];
-        sys.eval_lanes_64(&lane_buf, stride, 64, &mut out_a, &mut out_b, &mut out_c);
-        for l in 0..64 {
-            sys.eval_into(
-                &lane_buf[l * stride..l * stride + sys.word_count],
-                &mut single_a,
-                &mut single_b,
-                &mut single_c,
-            );
-            let off = l * sys.num_rows();
-            assert_eq!(&out_a[off..off + sys.num_rows()], single_a.as_slice());
-            assert_eq!(&out_b[off..off + sys.num_rows()], single_b.as_slice());
-            assert_eq!(&out_c[off..off + sys.num_rows()], single_c.as_slice());
-            for i in 0..sys.num_rows() {
-                assert_eq!((single_a[i] & single_b[i]) ^ single_c[i], 0);
-            }
-        }
     }
 
     #[test]
@@ -7090,7 +7013,7 @@ mod tests {
     /// The bit transpose and the `{0, 1, inf}` extension behind the bit rounds and the lane fold,
     /// against their definitions on random words.
     #[test]
-    fn transpose64_and_tern_extend_match_their_definitions() {
+    fn transpose64_and_tern_products_match_their_definitions() {
         let mut rng = XofRng::from_seed([0x71; 32]);
         let rows: [u64; 64] = core::array::from_fn(|_| rng.next_u64());
         let mut t = rows;
@@ -7100,20 +7023,19 @@ mod tests {
                 assert_eq!((col >> r) & 1, (row >> c) & 1, "bit ({r}, {c})");
             }
         }
-        let (mut ext, mut lin) = ([0u64; TERN], [0u64; TERN]);
-        tern_extend(&t, true, &mut ext);
-        tern_extend(&t, false, &mut lin);
+        let planes: [[u64; 64]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| rng.next_u64()));
+        let (mut got, mut plain) = ([0u64; TERN], [0u64; TERN]);
+        let mut scratch = TernScratch([[0; TERN_BUT_ONE]; 3]);
+        tern_products(planes.each_ref(), &mut scratch, &mut got);
+        tern_products_in(planes.each_ref(), &mut scratch, &mut plain);
+        assert_eq!(got, plain);
         for v in 0..TERN {
             let digits: Vec<usize> = (0..BIT_VARS).map(|k| (v / 3usize.pow(k as u32)) % 3).collect();
-            // `A(v)`: the XOR over the binary points that agree with `v` off its `inf` coordinates.
-            let mut want = 0u64;
-            for j in 0..64usize {
-                if digits.iter().enumerate().all(|(k, &d)| d == 2 || d == (j >> k) & 1) {
-                    want ^= t[j];
-                }
-            }
-            assert_eq!(ext[v], want, "v = {digits:?}");
-            assert_eq!(lin[v], if digits.contains(&2) { 0 } else { want }, "v = {digits:?}");
+            // The XOR over the binary points that agree with `v` off its `inf` coordinates.
+            let [a, b, c] = planes.each_ref().map(|t| {
+                (0..64usize).filter(|j| digits.iter().enumerate().all(|(k, &d)| d == 2 || d == (j >> k) & 1)).fold(0, |x, j| x ^ t[j])
+            });
+            assert_eq!(got[v], (a & b) ^ if digits.contains(&2) { 0 } else { c }, "v = {digits:?}");
         }
     }
 
