@@ -73,6 +73,8 @@ pub struct SbpfSysCfg {
     pub program_id: [u8; 32],
     /// The run's cross-program invocations, in order.
     pub calls: Vec<super::cpi::SbpfCallRecord>,
+    /// The program is no ledger's, and its invocations past those ask for hashes ([`super::host`]).
+    pub hosted: bool,
 }
 
 impl Default for SbpfSysCfg {
@@ -85,6 +87,7 @@ impl Default for SbpfSysCfg {
             sysvars: Vec::new(),
             program_id: [0; 32],
             calls: Vec::new(),
+            hosted: false,
         }
     }
 }

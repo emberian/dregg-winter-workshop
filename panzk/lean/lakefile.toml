@@ -300,8 +300,7 @@ root = "PanZk.ToolCall.JournalEmit"
 name = "panzk-gate-emit"
 root = "PanZk.Zkvm.InferenceGateEmit"
 
-# The clearing of shielded swap intents (PanZk.Pool.SwapClear) and the link of a private sBPF run to its claim
-# (PanZk.Zkvm.PrivateRun), for panzk-zkvm/artifacts/private_defi: `lake exe private-defi-emit clear 8 OUT`, `... link 2 1 OUT`.
+# The clearing of shielded swap intents (PanZk.Pool.SwapClear), for panzk-zkvm/artifacts/private_defi: `lake exe private-defi-emit clear 8 OUT KEPT`.
 [[lean_exe]]
 name = "private-defi-emit"
 root = "PrivateDefiEmit"

@@ -33,7 +33,7 @@ executable of their own. Each subcommand writes the bytes its consumer embeds.
   (`panzk-zkvm/artifacts/zolean/futamura_upgrade_policy.sembook`).
 * `rv64im OUT.sembook`: `PanZk.Zkvm.Rv64ImGptMmap.rv64ImGptBook`
   (`panzk-zkvm/artifacts/rv64im/rv64im_gpt_mmap.sembook`).
-* `sbpf-zk-exec OUT_DIR`: `sbpf_zk_exec.sembook`, `sbpf_zk_exec_sparse.sembook` and
+* `sbpf-zk-exec OUT_DIR`: `sbpf_zk_exec.sembook`, `sbpf_zk_exec_sparse.sembook`, `sbpf_host.sembook` and
   `sbpf_lifted_token_settlement.wprog` (`PanZk.Zkvm.SbpfCallRegions`, `PanZk.Zkvm.SbpfSparse`,
   `panzk-zkvm/artifacts/sbpf`).
 * `pancake-cap-ring OUT.sembook`: `PanZk.Zkvm.PancakeSemVmWeld.pancakeCapRingBook`
@@ -83,6 +83,7 @@ def main (args : List String) : IO UInt32 := do
   | ["sbpf-zk-exec", dir] =>
     PanZk.Zkvm.SbpfCallRegions.emitSbpfArtifacts dir
     PanZk.Zkvm.SbpfSparse.emitSparse dir
+    PanZk.Zkvm.SbpfHost.emitHost dir
     return 0
   | ["pancake-cap-ring", out] => PanZk.Zkvm.PancakeSemVmWeld.emitPancakeCapRingSemBook out; return 0
   | ["defeasible-policy", out] =>

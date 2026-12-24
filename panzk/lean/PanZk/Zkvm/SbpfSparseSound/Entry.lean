@@ -35,7 +35,7 @@ structure SparseHeader (mem : Heap) : Prop where
   ver : (mem 0#64).2.toNat < 4
   entry : (mem 1#64).1.toNat < (mem 1#64).2.toNat
   gaps : (mem 19#64).1.toNat < 2
-  table : 28 < (mem 9#64).2.toNat
+  table : 30 < (mem 9#64).2.toNat
   budget : (mem 12#64).1.toNat < 2 ^ 31
   small : ∀ v ∈ [(mem 1#64).1, (mem 1#64).2, (mem 2#64).1, (mem 3#64).1, (mem 3#64).2, (mem 9#64).1, (mem 9#64).2,
     (mem 10#64).1, (mem 10#64).2, (mem 12#64).2, (mem 22#64).1, (mem 22#64).2, (mem 23#64).1, (mem 23#64).2, (mem 25#64).1,
@@ -57,6 +57,9 @@ structure SparseHeader (mem : Heap) : Prop where
 def progAt (H : Dig → Dig → Dig) (mem : Heap) : Dig :=
   H (H (seedAt mem).1 (seedAt mem).2) (H (payAt mem (mem 2#64).1).1 (payAt mem (mem 2#64).1).2)
 
+/-- The salt of the root. -/
+def saltAt (mem : Heap) : Dig := ((mem 29#64).1, (mem 29#64).2, (mem 30#64).1, (mem 30#64).2)
+
 /-- What the entry region ran, and the record it returns. -/
 def SparseRuns (b : SemBook) (mem : Heap) (sponge : SpongeRel) (H : Dig → Dig → Dig) (K : Nat) (ret : BitVec 64) : Prop :=
   ∃ q1 q2 q3 : BitVec 64,
@@ -75,7 +78,8 @@ def SparseRuns (b : SemBook) (mem : Heap) (sponge : SpongeRel) (H : Dig → Dig 
       (let regs := regsDigest H (regsOf mem) (mem 19#64).2 (mem 20#64).1 (mem 20#64).2 (mem 21#64).1;
         let dict := if (mem 9#64).1 ≠ 0#64 then rec4 mem top else zeroD;
         let calls := H (rec4 mem t) (callsBlock (rec4 mem t) (mem 22#64).2).2;
-        rec4 mem ret = sparseRootOf H (progAt H mem) regs dict calls (rec4 mem out).1 (rec4 mem out).2.1 (mem 9#64).1 ∧
+        let root := sparseRootOf H (progAt H mem) regs dict calls (rec4 mem out).1 (rec4 mem out).2.1 (mem 9#64).1;
+        rec4 mem ret = H root (saltAt mem) ∧ Queried H sponge (root, saltAt mem) ∧
         (∀ x ∈ sparseRootBlocks H (progAt H mem) regs dict calls (rec4 mem out).1 (rec4 mem out).2.1 (mem 9#64).1, Queried H sponge x) ∧
         Queried H sponge (callsBlock (rec4 mem t) (mem 22#64).2) ∧
         ∀ x ∈ regsBlocks H (regsOf mem) (mem 19#64).2 (mem 20#64).1 (mem 20#64).2 (mem 21#64).1, Queried H sponge x)
@@ -148,8 +152,10 @@ theorem sparse_entry_spec {b : SemBook} {mem : Heap} {sponge : SpongeRel} {H : D
     spec_bind (spec_mux _ _ _) fun dd3 => spec_bind (spec_ts12SP hH _ _ _ _ _ _ _ _ _) fun prd =>
     spec_bind (spec_ts12SP hH _ _ _ _ _ _ _ _ _) fun dcd => spec_bind (spec_ts12SP hH _ _ _ _ _ _ _ _ _) fun ald =>
     spec_bind (spec_const _) fun dS => spec_bind (spec_ts12SP hH _ _ _ _ _ _ _ _ _) fun rt =>
+    spec_bind (spec_const _) fun k29 => spec_bind (spec_readCellsSP _ _ _) fun slt =>
+    spec_bind (spec_ts12SP hH _ _ _ _ _ _ _ _ _) fun sr =>
     spec_mono (spec_hashAlloc _ _ _ _ _) fun ret => ?_
-  intro eret ert edS eald edcd eprd edd3 edd2 edd1 edd0 edw etop ekD ehasD ecd edC' etd etp edC ekC hT5 eu5 eu4 eu3 eg3 eg2 enx eg1 efin eout ereg ef4 ef3 edi
+  intro eret esr eslt ek29 ert edS eald edcd eprd edd3 edd2 edd1 edd0 edw etop ekD ehasD ecd edC' etd etp edC ekC hT5 eu5 eu4 eu3 eg3 eg2 enx eg1 efin eout ereg ef4 ef3 edi
     efirst erEnd ef2 eopB ef1 hT4 eu2 ee3 ee2 ee1 ec'' ewva ec' erob err4 ec ebmp eb3 eb2 eb1 eman ev5 ev4 ev3 ev2 ev1 er2 er1 er0 edR edt ent eot
     epd etpd er0c esd ertg ert1 hT2 eu1 ey6 eg11 ey5 eg10 ey4 eg09 ey3 eg08 eg07 eg06 eg05 ey2 eg04 eg03 eg02 ey1 eg01 ese ep2 eh1 ehr
     ep1 hT1 et et10 eq16 eq15 et9 eq14 eq13 et8 eq12 eq11 eq10 et7 eq9 et6 eq8 et5
@@ -192,8 +198,9 @@ theorem sparse_entry_spec {b : SemBook} {mem : Heap} {sponge : SpongeRel} {H : D
   have xfl : w (cal.getD 11 z) = (mem 27#64).2 := rd ek22 ecal 11 z (by decide)
   have xwl : w (cal.getD 12 z) = (mem 28#64).1 := rd ek22 ecal 12 z (by decide)
   have xst : w (cal.getD 13 z) = (mem 28#64).2 := rd ek22 ecal 13 z (by decide)
+  have xsl : ∀ m d, m < 4 → w (slt.getD m d) = cellW mem 29#64 m := fun m d hm => rd ek29 eslt m d hm
   have xrg : ∀ i < 10, w (rgs.getD i z) = regsOf mem (i + 1) := fun i hi => rd ek4 ergs i z (by omega)
-  clear rd eh0 eh9 elay ehgt ecal ergs
+  clear rd eh0 eh9 elay ehgt ecal ergs eslt
   -- The ranges.
   have T1 := orAll_off et hT1
   simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq] at T1
@@ -241,7 +248,7 @@ theorem sparse_entry_spec {b : SemBook} {mem : Heap} {sponge : SpongeRel} {H : D
       rwa [xgp, eq4] at this
     · have := nlt_of_off et4 o4
       rw [xrc, eq6] at this
-      have h23 : (startCell + 1#64).toNat = 29 := by decide
+      have h23 : (saltCell + 2#64).toNat = 31 := by decide
       omega
     · rw [et8, BitVec.getLsbD_and, egapped, maskBit, xgp, hg, Bool.true_and] at o8
       have := eq_of_off eq12 o8
@@ -325,6 +332,8 @@ theorem sparse_entry_spec {b : SemBook} {mem : Heap} {sponge : SpongeRel} {H : D
   obtain ⟨eald, qald⟩ := eald hone
   obtain ⟨y0, y1, y2, y3, rfl, ert⟩ := ert
   obtain ⟨ert, qrt⟩ := ert hone
+  obtain ⟨sr0, sr1, sr2, sr3, rfl, esr⟩ := esr
+  obtain ⟨esr, qsr⟩ := esr hone
   simp only [List.getD_cons_zero, List.getD_cons_succ] at er1 er2 qr1 qr2 epd qpd
   have four : ∀ {a b c d : Nat} {p : BitVec 64}, (w a = (mem p).1 ∧ w b = (mem p).2 ∧ w c = (mem (p ^^^ 1#64)).1 ∧
       w d = (mem (p ^^^ 1#64)).2) → dig4 w a b c d = rec4 mem p := fun ⟨h1, h2, h3, h4⟩ => by
@@ -390,20 +399,23 @@ theorem sparse_entry_spec {b : SemBook} {mem : Heap} {sponge : SpongeRel} {H : D
     · obtain ⟨g0, g1, g2, g3⟩ := edw (by rw [hbit]; exact decide_eq_true hd)
       rw [decide_eq_true hd]
       simp only [↓reduceIte, g0, g1, g2, g3, ne_eq, hd, not_false_eq_true]; rfl
-  simp only [List.getD_cons_zero, List.getD_cons_succ] at eprd qprd edcd qdcd eald qald ert qrt eret
+  simp only [List.getD_cons_zero, List.getD_cons_succ] at eprd qprd edcd qdcd eald qald ert qrt esr qsr eret
   rw [epd, er2] at eprd qprd
   rw [hdict, ecd] at edcd qdcd
   rw [eprd, edcd] at eald qald
   have hlast : dig4 w dS fin.1 fin.2.1 (h9.getD 0 z) = (domSparse, (rec4 mem (w out)).1, (rec4 mem (w out)).2.1, (mem 9#64).1) := by
     unfold dig4; rw [edS, fn0, fn1, xnd]; rfl
   rw [eald, hlast] at ert qrt
+  have hsalt : dig4 w (slt.getD 0 z) (slt.getD 1 z) (slt.getD 2 z) (slt.getD 3 z) = saltAt mem := by
+    unfold dig4; rw [xsl 0 z (by decide), xsl 1 z (by decide), xsl 2 z (by decide), xsl 3 z (by decide)]; rfl
+  rw [ert, hsalt] at esr qsr
   obtain ⟨ot1, ot2, hot⟩ := eot hone
   obtain ⟨dt1, dt2, hdt⟩ := edt hone
   obtain ⟨nt1, nt2, hnt⟩ := ent hone
   obtain ⟨tp1, tp2, htp⟩ := etp hone
   obtain ⟨ou1, ou2, hou⟩ := eout hone
   refine ⟨w ot, w nt, w dt, ?_, ?_, ?_, qsd, qtpd, qpd, w c, w out, w tp, w top,
-    ⟨⟨m0, m1, m2, m3, m4⟩, ?_, ?_, ?_, ?_⟩, ?_, fun hd => ?_, ?_, ?_, qcd, ?_⟩
+    ⟨⟨m0, m1, m2, m3, m4⟩, ?_, ?_, ?_, ?_⟩, ?_, fun hd => ?_, ?_, qsr, ?_, qcd, ?_⟩
   · have := RunsTo.of_call hot
     simpa only [ez, xver, List.map_cons, List.map_nil, xtb] using this
   · have := RunsTo.of_call hnt
@@ -431,10 +443,10 @@ theorem sparse_entry_spec {b : SemBook} {mem : Heap} {sponge : SpongeRel} {H : D
     have := RunsTo.of_call hto
     show RunsTo b mem sponge K _ _ _ ([0#64] ++ List.replicate 4 0#64 ++ _) _
     simpa only [ekD, ez, xnd, xrc, hrEnd, List.map_cons, List.map_nil, List.map_append, List.map_replicate] using this
-  · have : rec4 mem (w ret) = dig4 w y0 y1 y2 y3 := by
+  · have : rec4 mem (w ret) = dig4 w sr0 sr1 sr2 sr3 := by
       obtain ⟨r1', r2'⟩ := eret hone
       unfold rec4 dig4; rw [r1', r2']
-    rw [this, ert]
+    rw [this, esr]
     rfl
   · simp only [sparseRootBlocks, List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
     exact ⟨qprd, qdcd, qald, qrt⟩

@@ -546,7 +546,7 @@ impl ClosedZk {
         if deposits.iter().chain(exits).any(|x| x.n >= LIMIT) {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
-        let st = batch_statement(inst, pre, &self.post, self.acts, &ZERO, [deposits, exits], [self.ret0, self.fuel_out]);
+        let st = batch_statement(inst, pre, &self.post, self.acts, &ZERO, [deposits, exits], [super::FUEL, self.ret0, self.fuel_out]);
         closed_book().verify(&st, &self.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
     }
 }

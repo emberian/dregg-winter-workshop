@@ -61,6 +61,8 @@ dreggference-moe-verify = { workspace = true, optional = true }
 # The association prover for the Solana verifier (`pool5_joinsplit_poi::prove_pool5_association_sbf`).
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"], optional = true }
 panzk-zktls = { path = "../panzk-zktls", optional = true }
+# The runtime of a private instance (`solana_squared::private_l3`), which checks addresses for the public ones too.
+private-runtime = { path = "../private-runtime", optional = true }
 # Orders on baskets of goods and the account that holds their deposits (`solana_squared::basket_market`).
 panzk-unimodular-clearing = { workspace = true, optional = true }
 # One receipt per Solana slot (`solana_slot`): the BLS and Ed25519 receivers, and blst's hash to G2
@@ -150,6 +152,7 @@ full = [
     "dep:dreggference-moe-verify",
     "dep:dsig-solana-wire",
     "dep:panzk-zktls",
+    "dep:private-runtime",
     "dep:panzk-unimodular-clearing",
     "dep:dsig-sidecar",
     "dep:blst",

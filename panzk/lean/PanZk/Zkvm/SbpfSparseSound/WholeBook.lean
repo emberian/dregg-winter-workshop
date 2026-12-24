@@ -48,9 +48,9 @@ theorem sparseCallBook_linksWF : LinksWF sparseCallBook := by kernel_decide
 
 theorem sparseCallBook_run_sound {mem : Heap} {sponge : SpongeRel} {H : Dig → Dig → Dig} (hH : IsHash H sponge) (st : Stmt)
     (sized : st.Sized) {a0 a1 fi ret fo : Word} (hfuel : fi.toNat < 2 ^ 31)
-    (h : BookSem sparseCallBook mem sponge ⟨0#64, a0, a1, fi, ret, fo, 0#64, []⟩) (hroot : rec4 mem ret = sparseRoot st H) :
-    st.Proves ∨ Clash H sponge (sparseBlocks st H) := by
-  by_cases hno : Clash H sponge (sparseBlocks st H)
+    (h : BookSem sparseCallBook mem sponge ⟨0#64, a0, a1, fi, ret, fo, 0#64, []⟩) {salt : Dig} (hroot : rec4 mem ret = sparseRoot st H salt) :
+    st.Proves ∨ Clash H sponge (sparseBlocks st H salt) := by
+  by_cases hno : Clash H sponge (sparseBlocks st H salt)
   · exact .inr hno
   refine .inl ?_
   have reg : ∀ {s : SemSrc} (i : Nat), sparseCallBook.srcs[i]? = some s → IsRegion sparseCallBook s := fun _ h =>
@@ -58,19 +58,20 @@ theorem sparseCallBook_run_sound {mem : Heap} {sponge : SpongeRel} {H : Dig → 
   obtain ⟨K, hK⟩ : ∃ K, K + 1 = 2 ^ 31 := ⟨2 ^ 31 - 1, by decide⟩
   have hrun : RunsTo sparseCallBook mem sponge (K + 1) 0#64 a0 a1 [] ret := ⟨sparseCallBook_plain, fi, fo, by omega, h⟩
   obtain ⟨hok, hent⟩ := sparse_entry_of_run hH (reg 0 rfl) hrun
-  obtain ⟨q1, q2, q3, rT, rO, rD, qS, qT, qP, c, out, t, top, hpart, rC, rW, hr, hqr, qC, qR⟩ := hent
+  obtain ⟨q1, q2, q3, rT, rO, rD, qS, qT, qP, c, out, t, top, hpart, rC, rW, hr, hqs, hqr, qC, qR⟩ := hent
   -- Where the verifier's blocks are.
   have m0 : ∀ x ∈ sparseRootBlocks H (sparseProgDigest st H) (st.regsD H) (touchedDigest st H) (tapeDigest st H) st.exitCode st.cuUsed
-      (numTouched st), x ∈ sparseBlocks st H := fun x hx => List.mem_append_left _ hx
-  have m1 : ∀ x ∈ progBlocks st H, x ∈ sparseBlocks st H := fun x hx => List.mem_append_right _ (List.mem_append_left _ hx)
-  have m2 : ∀ x ∈ regsBlocks H st.regs st.stackLen st.heapLen st.inputLen st.height, x ∈ sparseBlocks st H := fun x hx =>
-    List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _ hx))
-  have m3 : ∀ x ∈ rowBlocks H 0 zeroD st.dict, x ∈ sparseBlocks st H := fun x hx =>
-    List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _ hx)))
+      (numTouched st), x ∈ sparseBlocks st H salt := fun x hx => List.mem_cons_of_mem _ (List.mem_append_left _ hx)
+  have m1 : ∀ x ∈ progBlocks st H, x ∈ sparseBlocks st H salt := fun x hx => List.mem_cons_of_mem _ <| List.mem_append_right _ (List.mem_append_left _ hx)
+  have m2 : ∀ x ∈ regsBlocks H st.regs st.stackLen st.heapLen st.inputLen st.height, x ∈ sparseBlocks st H salt := fun x hx =>
+    List.mem_cons_of_mem _ <| List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _ hx))
+  have m3 : ∀ x ∈ rowBlocks H 0 zeroD st.dict, x ∈ sparseBlocks st H salt := fun x hx =>
+    List.mem_cons_of_mem _ <| List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _ hx)))
   have m4 : ∀ x ∈ callsBlock (tapeChain st H) (BitVec.ofNat 64 (tapeCells st.tape).length) ::
-      cellBlocks H (domCalls, 0#64, 0#64, 0#64) (tapeCells st.tape), x ∈ sparseBlocks st H := fun x hx =>
-    List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _ hx)))
+      cellBlocks H (domCalls, 0#64, 0#64, 0#64) (tapeCells st.tape), x ∈ sparseBlocks st H salt := fun x hx =>
+    List.mem_cons_of_mem _ <| List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _ hx)))
   rw [hr] at hroot
+  have hroot := (eq_of_no_clash hno hqs List.mem_cons_self hroot).1
   obtain ⟨b1, b2, b3, b4, b5, b6, b7⟩ := sparseRootOf_inj hno hqr m0 hroot
   obtain ⟨hs, hprog⟩ := sparse_program hH sized hno m1 hok rT rO rD qS qT qP b1
   have small : ∀ v ∈ [(mem 1#64).2, (mem 9#64).1, (mem 9#64).2, (mem 10#64).1], v.toNat < 2 ^ 31 := fun v hv => hok.small v (by
@@ -119,10 +120,10 @@ theorem sparseCallBook_trace_sound [LawfulIntegralDomain R] [DecidableEq R] (S :
     (hPerm : ∀ t ∈ T.tabs, ∀ p ∈ (compile t.1).alignedPorts, isPerm p → ∀ w ∈ t.2, PermReal rounds (p.vals.map w))
     (hPlain : T.stateAbi = none) (hMode : T.rootMode = .arenaHashPtr) (hEntry : (entryCircuit T.rootMode T.obl).Sat T.entry)
     (hCopy : T.RootCopy entryRecord) (hEn : T.entry entryWEn = BitVec.allOnes 64) (hRegion : T.entry entryWRegion = 0#64)
-    (hStatus : T.entry entryWStatus = 0#64) (hFuel : (T.entry entryWFuelIn).toNat < 2 ^ 31) (st : Stmt) (sized : st.Sized)
+    (hStatus : T.entry entryWStatus = 0#64) (hFuel : (T.entry entryWFuelIn).toNat < 2 ^ 31) (st : Stmt) (sized : st.Sized) (salt : Dig)
     (hRoot : (T.entry (entryWSettledRoot 0), T.entry (entryWSettledRoot 1), T.entry (entryWSettledRoot 2),
-      T.entry (entryWSettledRoot 3)) = sparseRoot st (spongeH rounds dom)) :
-    st.Proves ∨ Clash (spongeH rounds dom) T.spongeRel (sparseBlocks st (spongeH rounds dom)) ∨
+      T.entry (entryWSettledRoot 3)) = sparseRoot st (spongeH rounds dom) salt) :
+    st.Proves ∨ Clash (spongeH rounds dom) T.spongeRel (sparseBlocks st (spongeH rounds dom) salt) ∨
       ∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S := by
   rcases trace_runs sparseCallBook sparseCallBook_linksWF sparseCallBook_costs S hS T hSat rounds dom hTab hComp hPerm hPlain hMode hEntry
     hCopy hEn hRegion hStatus with ⟨hrec, hroot, hH⟩ | hsmall
@@ -170,13 +171,13 @@ end Hidden
 another payload than the leaf of the statement's code that the row's number names, exhibits two blocks with one digest.
 It does not matter whether the run ever executes the slot: one on an untaken branch is bound as the others are. -/
 #tooth tooth_sparse_forged_untaken_branch_opcode :
-    ∀ {H : Dig → Dig → Dig} {sponge : SpongeRel} {st : Stmt} {n : Nat} {head : Nat → Nat} {pay : Nat → Payload} {parent : Nat → Nat},
+    ∀ {H : Dig → Dig → Dig} {sponge : SpongeRel} {st : Stmt} {salt : Dig} {n : Nat} {head : Nat → Nat} {pay : Nat → Payload} {parent : Nat → Nat},
       Opened H sponge n head pay parent → pay 0 = treeTop st H → ∀ j < n, ∀ i < 2 ^ codeDepth st, head j = 2 * 2 ^ codeDepth st + i →
-        pay j ≠ codeLeaf st i → Clash H sponge (sparseBlocks st H) := by
-  intro H sponge st n head pay parent hopen htop j hj i hi hh hne
-  by_cases hno : Clash H sponge (sparseBlocks st H)
+        pay j ≠ codeLeaf st i → Clash H sponge (sparseBlocks st H salt) := by
+  intro H sponge st salt n head pay parent hopen htop j hj i hi hh hne
+  by_cases hno : Clash H sponge (sparseBlocks st H salt)
   · exact hno
-  · exact absurd ((opened_leaves hno (fun x hx => List.mem_append_right _ (List.mem_append_left _ hx)) hopen htop).1 j hj i hi hh) hne
+  · exact absurd ((opened_leaves hno (fun x hx => List.mem_cons_of_mem _ (List.mem_append_right _ (List.mem_append_left _ hx))) hopen htop).1 j hj i hi hh) hne
 
 /-- **The entry of another slot is refused.** A decoded cell whose successor is entry `r` of the table, while the slot goes on
 at `t`, is not `SameCell` when the entry is of a slot other than `t`: the lane that compares them traps. -/

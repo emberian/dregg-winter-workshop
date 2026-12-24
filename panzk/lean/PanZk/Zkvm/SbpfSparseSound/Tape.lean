@@ -5,13 +5,12 @@ import PanZk.Zkvm.SbpfSparseSound.Nodes
 /-!
 # `PanZk.Zkvm.SbpfSparseSound.Tape`: `sbpf_tape_hash` hashes the call records' cells, two to a block
 
-`tapeHash_chain`: an execution of the sparse book's `R_7` from cell `0` of `n > 0` returns the record of `cellChain` over
+`tapeHash_chain`: an execution of the region from cell `0` of `n > 0` returns the record of `cellChain` over
 the `n` cells, every block of it hashed in the trace.
 -/
 
 namespace PanZk.Zkvm.SbpfSparseSound
 
-open PanZk.Zkvm.SbpfChiplets (rCodeHash)
 open PanZk.Zkvm.SbpfSparse
 open PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.SemVmRegionsEmit
@@ -23,26 +22,26 @@ open PanZk.Zkvm.SbpfChipletSound
 
 set_option autoImplicit false
 
-variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {H : Dig → Dig → Dig}
+variable {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {H : Dig → Dig → Dig} {self : Nat}
 
 /-- The second cell of the block at cell `idx` of `n`. -/
 def secondCell (mem : Heap) (idx n base : Word) : Cell :=
   if (idx + 1#64).toNat < n.toNat then mem (base + idx + 1#64) else (0#64, 0#64)
 
 /-- What one lane has hashed, and where it goes. -/
-def TapeLane (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (H : Dig → Dig → Dig) (idx n base : Word) (d : Dig)
+def TapeLane (self : Nat) (b : SemBook) (mem : Heap) (sponge : SpongeRel) (K : Nat) (H : Dig → Dig → Dig) (idx n base : Word) (d : Dig)
     (ret : Word) : Prop :=
   let c := mem (base + idx)
   let c' := secondCell mem idx n base
   let nd := H d (c.1, c.2, c'.1, c'.2)
   Queried H sponge (d, (c.1, c.2, c'.1, c'.2)) ∧
-    if (idx + 2#64).toNat < n.toNat then RunsTo b mem sponge K (BitVec.ofNat 64 rCodeHash) (idx + 2#64) n ([base] ++ words nd) ret
+    if (idx + 2#64).toNat < n.toNat then RunsTo b mem sponge K (BitVec.ofNat 64 self) (idx + 2#64) n ([base] ++ words nd) ret
     else rec4 mem ret = nd
 
 theorem tapeHash_wp (hH : IsHash H sponge) {V : Nat → Word} {es : ESt} {idx n base : Word} {d : Dig} (h0 : V 0 = idx)
     (h1 : V 1 = n) (c0 : V 2 = base) (c1 : V 3 = d.1) (c2 : V 4 = d.2.1) (c3 : V 5 = d.2.2.1) (c4 : V 6 = d.2.2.2) :
-    SemBWP mem sponge (Enters b mem sponge K) V ⟨7⟩ true 8 es tapeHashProg (fun w _ _ =>
-      TapeLane b mem sponge K H idx n base d (V w.id)) := by
+    SemBWP mem sponge (Enters b mem sponge K) V ⟨7⟩ true 8 es (tapeHashProg self) (fun w _ _ =>
+      TapeLane self b mem sponge K H idx n base d (V w.id)) := by
   unfold tapeHashProg arg0W arg1W carryInW
   simp only [sem_pure_bind]
   refine (SemBWP.of_semWP (wp_addW (a := ⟨2⟩) (b := ⟨0⟩) (by dsimp only; omega) (by dsimp only; omega))).step ?_
@@ -64,7 +63,7 @@ theorem tapeHash_wp (hH : IsHash H sponge) {V : Nat → Word} {es : ESt} {idx n 
   dsimp only at b9 c9 d9 e9 hs ⊢
   refine (SemBWP.of_semWP (wp_addKW (a := ⟨0⟩) (by dsimp only; omega))).step ?_; intro i2 n10 _ _ ⟨a10, b10, _, v10⟩
   refine (SemBWP.of_semWP (wp_ltW (a := i2) (b := ⟨1⟩) b10 (by dsimp only; omega))).step ?_; intro more n11 _ _ ⟨a11, b11, _, v11⟩
-  refine (SemBWP.of_semWP (wp_constW _)).step ?_; intro self n12 _ _ ⟨a12, b12, _, v12⟩
+  refine (SemBWP.of_semWP (wp_constW _)).step ?_; intro self' n12 _ _ ⟨a12, b12, _, v12⟩
   have hp : V p.toConsPtr.id = base + idx := v3.trans (by show V 2 + V 0 = _; rw [c0, h0])
   rw [hp] at x0 x1
   have h5 : V i1.id = idx + 1#64 := v5.trans (by rw [h0])
@@ -90,11 +89,11 @@ theorem tapeHash_wp (hH : IsHash H sponge) {V : Nat → Word} {es : ESt} {idx n 
   have hQ : Queried H sponge (d, ((mem (base + idx)).1, (mem (base + idx)).2, (secondCell mem idx n base).1, (secondCell mem idx n base).2)) := by
     unfold Queried; rw [← hd]; exact hq
   refine bwp_ifW (b := decide ((idx + 2#64).toNat < n.toNat)) (P := fun w n' _ => w.id < n' ∧
-      ((idx + 2#64).toNat < n.toNat → TapeLane b mem sponge K H idx n base d (V w.id)))
-    (Q := fun w n' _ => w.id < n' ∧ (¬ (idx + 2#64).toNat < n.toNat → TapeLane b mem sponge K H idx n base d (V w.id)))
+      ((idx + 2#64).toNat < n.toNat → TapeLane self b mem sponge K H idx n base d (V w.id)))
+    (Q := fun w n' _ => w.id < n' ∧ (¬ (idx + 2#64).toNat < n.toNat → TapeLane self b mem sponge K H idx n base d (V w.id)))
     (by omega) v11 ?_ ?_ ?_
   · intro g' m0 es0 hm
-    refine (bwp_callNextW (callee := self) (a0 := i2) (a1 := ⟨1⟩) (by omega) (by omega) (by dsimp only; omega) ?_).step ?_
+    refine (bwp_callNextW (callee := self') (a0 := i2) (a1 := ⟨1⟩) (by omega) (by omega) (by dsimp only; omega) ?_).step ?_
     · intro w hw
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
       rcases hw with e | e | e | e | e <;> subst e <;> (try dsimp only) <;> omega
@@ -123,15 +122,15 @@ theorem tapeHash_wp (hH : IsHash H sponge) {V : Nat → Word} {es : ESt} {idx n 
     · rw [decide_eq_true hlt]; exact hT hlt
     · rw [decide_eq_false hlt]; exact hF hlt
 
-theorem tapeHash_lane (hH : IsHash H sponge) (hb : IsRegion b tapeHashSrc) {idx n base : Word} {d : Dig} {ret : Word}
-    (h : RunsTo b mem sponge (K + 1) (BitVec.ofNat 64 rCodeHash) idx n ([base] ++ words d) ret) :
-    TapeLane b mem sponge K H idx n base d ret := by
-  have hid : tapeHashSrc.regionId = rCodeHash := by
-    unfold tapeHashSrc; rw [(semRegionC_no_slots rCodeHash "sbpf_tape_hash" 1 5 tapeHashProg).1]
-  rw [← hid] at h
+theorem tapeHash_lane (hH : IsHash H sponge) (hb : IsRegion b (tapeHashAt self)) {idx n base : Word} {d : Dig} {ret : Word}
+    (h : RunsTo b mem sponge (K + 1) (BitVec.ofNat 64 self) idx n ([base] ++ words d) ret) :
+    TapeLane self b mem sponge K H idx n base d ret := by
+  have hid : (tapeHashAt self).regionId = self := by
+    unfold tapeHashAt; rw [(semRegionC_no_slots self "sbpf_tape_hash" 1 5 (tapeHashProg self)).1]
+  rw [show BitVec.ofNat 64 self = BitVec.ofNat 64 (tapeHashAt self).regionId by rw [hid]] at h
   obtain ⟨_, fi, rs, _, e1, e3, hq⟩ := h.inv hb
-  have key := (SemM.evalSrcC_wp rCodeHash "sbpf_tape_hash" 1 5 tapeHashProg idx n fi ([base] ++ words d) rfl rs
-    (fun ret log => (∀ q ∈ log, EnvLogOk mem sponge (Enters b mem sponge K) q) → TapeLane b mem sponge K H idx n base d ret)
+  have key := (SemM.evalSrcC_wp self "sbpf_tape_hash" 1 5 (tapeHashProg self) idx n fi ([base] ++ words d) rfl rs
+    (fun ret log => (∀ q ∈ log, EnvLogOk mem sponge (Enters b mem sponge K) q) → TapeLane self b mem sponge K H idx n base d ret)
     (fun V es h0 h1 hc _ => ⟨fun hl hg hgv hAg hSt hL =>
       (tapeHash_wp hH h0 h1 (hc 0 (by decide)) (hc 1 (by decide)) (hc 2 (by decide)) (hc 3 (by decide))
         (hc 4 (by decide))).hold hl hg hgv hAg hSt hL⟩) e3).2
@@ -140,8 +139,8 @@ theorem tapeHash_lane (hH : IsHash H sponge) (hb : IsRegion b tapeHashSrc) {idx 
   exact key fun q h => (hq q h).1
 
 /-- The chain from cell `idx` on. -/
-theorem tapeHash_from (hH : IsHash H sponge) (hb : IsRegion b tapeHashSrc) {n base : Word} (hn : n.toNat < 2 ^ 63) :
-    ∀ {K : Nat} {idx : Word} {d : Dig} {ret : Word}, idx.toNat < n.toNat → RunsTo b mem sponge K (BitVec.ofNat 64 rCodeHash) idx n ([base] ++ words d) ret →
+theorem tapeHash_from (hH : IsHash H sponge) (hb : IsRegion b (tapeHashAt self)) {n base : Word} (hn : n.toNat < 2 ^ 63) :
+    ∀ {K : Nat} {idx : Word} {d : Dig} {ret : Word}, idx.toNat < n.toNat → RunsTo b mem sponge K (BitVec.ofNat 64 self) idx n ([base] ++ words d) ret →
     let cs := heapCells mem (base + idx) (n.toNat - idx.toNat)
     rec4 mem ret = cellChain H d cs ∧ ∀ x ∈ cellBlocks H d cs, Queried H sponge x
   | 0, _, _, _, _, h => by obtain ⟨_, _, _, h, _⟩ := h; exact absurd h (Nat.not_lt_zero _)
@@ -172,9 +171,9 @@ theorem tapeHash_from (hH : IsHash H sponge) (hb : IsRegion b tapeHashSrc) {n ba
       rw [ite_eq_right (by rw [e2]; omega)] at hl
       exact ⟨hl, fun x hx => by rw [List.mem_singleton.1 hx]; exact hQ⟩
 
-/-- **`R_7` is the chain.** -/
-theorem tapeHash_chain (hH : IsHash H sponge) (hb : IsRegion b tapeHashSrc) {K : Nat} {n base : Word} {d : Dig} {ret : Word}
-    (hn : 0 < n.toNat) (hn63 : n.toNat < 2 ^ 63) (h : RunsTo b mem sponge K (BitVec.ofNat 64 rCodeHash) 0#64 n ([base] ++ words d) ret) :
+/-- **The region is the chain.** -/
+theorem tapeHash_chain (hH : IsHash H sponge) (hb : IsRegion b (tapeHashAt self)) {K : Nat} {n base : Word} {d : Dig} {ret : Word}
+    (hn : 0 < n.toNat) (hn63 : n.toNat < 2 ^ 63) (h : RunsTo b mem sponge K (BitVec.ofNat 64 self) 0#64 n ([base] ++ words d) ret) :
     rec4 mem ret = cellChain H d (heapCells mem base n.toNat) ∧ ∀ x ∈ cellBlocks H d (heapCells mem base n.toNat), Queried H sponge x := by
   have := tapeHash_from hH hb hn63 (idx := 0#64) hn h
   dsimp only at this

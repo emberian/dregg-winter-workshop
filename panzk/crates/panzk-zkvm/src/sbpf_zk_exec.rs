@@ -64,14 +64,15 @@ use crate::simd_jit::{CompiledWordWitness, SimdJitError};
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
 use crate::{fresh_zk_seed, ts12};
 
-mod address;
+pub(crate) mod address;
 pub mod cpi;
 mod sparse;
+pub mod host;
 mod syscalls;
 mod token_leaf;
 
 pub use sparse::{
-    SBPF_ZK_EXEC_SPARSE_SEMBOOK, SparsePublicIo, SparseProgramImage, SparseRunProof, execute_sparse_run, pinned_sbpf_zk_exec_sparse_program,
+    SBPF_ZK_EXEC_SPARSE_SEMBOOK, SparsePublicIo, SparseProgramImage, SparseRunProof, execute_padded_run, execute_sparse_run, pinned_sbpf_zk_exec_sparse_program,
     prove_sparse_run, tape_digest, touched_digest, verify_sparse_run,
 };
 use syscalls::{GuestRam, Machine};
@@ -838,9 +839,14 @@ pub(crate) fn trace_run(input: &SbpfShardInput) -> Result<SbpfExecutionTrace, Sb
                 curve: &mut |h| Some(syscalls::on_curve(h)),
             };
             let r0 = if matches!(number, cpi::INVOKE_SIGNED_C | cpi::INVOKE_SIGNED_RUST) {
-                match calls.next() {
-                    Some(r) => machine.recorded(number, r)?,
-                    None => {
+                match (calls.next(), input.sys.hosted) {
+                    (Some(r), _) => machine.recorded(number, r)?,
+                    (None, true) => {
+                        let read = |va, n| cpi::guest_slice(layout, &input.rodata, &machine.ram.words, va, n);
+                        let (reads, writes) = host::answer(&args, &read).ok_or(SbpfZkError::ExecutionFault("an invocation that the host does not answer"))?;
+                        machine.recorded(number, &cpi::SbpfCallRecord { number, args, spent: before, units: 0, reads, writes, r0: 0 })?
+                    }
+                    (None, false) => {
                         let site = cpi::CallSite { number, args, spent: before, ram: machine.ram.words.clone() };
                         return Err(SbpfZkError::NeedsRecord(Box::new(site)));
                     }
@@ -1254,7 +1260,7 @@ pub fn build_shard_rmw_records(
 }
 
 /// The run's invocations, and its questions about sysvars and for addresses, as call records: the tape its statement names.
-fn recorded_calls(trace: &SbpfExecutionTrace) -> Vec<cpi::SbpfCallRecord> {
+pub(crate) fn recorded_calls(trace: &SbpfExecutionTrace) -> Vec<cpi::SbpfCallRecord> {
     let mut charged = 0;
     let mut tape = Vec::new();
     for s in &trace.syscalls {
@@ -2893,7 +2899,7 @@ pub mod adversarial {
     pub fn sparse_arena(input: &SbpfShardInput, image: &SparseProgramImage) -> Result<(Vec<u64>, u64), SbpfZkError> {
         let trace = trace_run(input)?;
         let records = build_shard_rmw_records(&trace.slots, &all_ram_ops(input, &trace)?, &input.layout)?;
-        sparse::arena(input, &trace, &records, image)
+        sparse::arena(input, &trace, &records, image, &[0; 4])
     }
 
     /// The outcome of the execution book on `arena`.

@@ -1982,7 +1982,7 @@ impl CondSClkEnvelope {
         if self.region_lane_vars.is_empty() || self.region_lane_vars.iter().any(|&lv| lv > 24) {
             return Err(SemVmError::InvalidStatement("invalid CondSClkEnvelope region lanes".into()));
         }
-        if self.arena.is_some_and(|a| a.log_k >= usize::BITS as usize)
+        if self.arena.is_some_and(|a| !a.log_k.is_multiple_of(2) || a.log_k > 32)
             || self.hash_log_instances.is_some_and(|lh| lh >= usize::BITS as usize)
         {
             return Err(SemVmError::InvalidStatement("CondSClkEnvelope capacity overflow".into()));
@@ -2289,6 +2289,10 @@ struct ExecState {
     pending: Vec<Vec<Option<EndedLane>>>,
     /// The memory of each Twist port `(region, port)` that an access has touched, zero before.
     twist_mem: BTreeMap<(usize, usize), Vec<u64>>,
+    /// The records allocated so far.
+    allocs: usize,
+    /// The record of this number goes to this cell, past cells that nothing uses.
+    seat: Option<(usize, usize)>,
 }
 
 impl ExecState {
@@ -3687,6 +3691,46 @@ impl SemVmProgram {
         pre_root: [u64; 4],
         initial_arena: Vec<u64>,
     ) -> Result<SemExecution, SemVmError> {
+        self.execute_seated(entry_region, [arg0, arg1], args, fuel_limit, pre_root, initial_arena, None).map(|(exec, _)| exec)
+    }
+
+    /// [`Self::execute_with_args`] for a proof under `envelope`. The record that the run returns, whose cell `ret0` is
+    /// public, goes to the last cells of the envelope's arena, however many the run used; and the fuel is the envelope's. So the
+    /// quantized statement ([`CondSClkEnvelope::quantize_statement`]) has nothing of the run but its roots and outputs.
+    pub fn execute_in(
+        &self,
+        envelope: &CondSClkEnvelope,
+        args: &[u64],
+        pre_root: [u64; 4],
+        initial_arena: Vec<u64>,
+    ) -> Result<SemExecution, SemVmError> {
+        let room = envelope.arena.ok_or_else(|| SemVmError::InvalidStatement("an envelope without an arena".into()))?;
+        let last = trace_capacity(room.log_k)? / 2 - 2;
+        let fuel = envelope.resolved_fuel_bucket(self).fuel_envelope;
+        let run = |arena, seat| self.execute_seated(0, [0, 0], args, fuel, pre_root, arena, seat);
+        let (first, allocs) = run(initial_arena.clone(), None)?;
+        let number = allocs.checked_sub(1).ok_or_else(|| SemVmError::Execution("a run that returns no record".into()))?;
+        // Before the capacities are filled, whether they hold the run.
+        envelope.check_execution_fits_for(self, &first)?;
+        let (exec, _) = run(initial_arena, Some((number, last)))?;
+        if exec.statement.outcome == SemOutcome::Ok && exec.statement.ret0 != last as u64 {
+            return Err(SemVmError::Execution("a run whose last record is not the one it returns".into()));
+        }
+        Ok(exec)
+    }
+
+    /// The execution, and how many records it allocated.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_seated(
+        &self,
+        entry_region: u64,
+        [arg0, arg1]: [u64; 2],
+        args: &[u64],
+        fuel_limit: u64,
+        pre_root: [u64; 4],
+        initial_arena: Vec<u64>,
+        seat: Option<(usize, usize)>,
+    ) -> Result<(SemExecution, usize), SemVmError> {
         if !initial_arena.len().is_multiple_of(2) {
             return Err(SemVmError::Execution("initial_arena word length must be even (cons pairs)".into()));
         }
@@ -3707,6 +3751,8 @@ impl SemVmProgram {
             fixed_rows: vec![false; self.regions.len()],
             pending: (0..self.regions.len()).map(|_| Vec::new()).collect(),
             twist_mem: BTreeMap::new(),
+            allocs: 0,
+            seat,
         };
         // A root-bound entry reads `pre_root` at `arg0` on every outcome.
         if self.opens_pre_root() {
@@ -3758,7 +3804,7 @@ impl SemVmProgram {
             args: args.to_vec(),
             outs,
         };
-        Ok(SemExecution {
+        let exec = SemExecution {
             statement,
             post_root,
             activation_counts,
@@ -3766,7 +3812,8 @@ impl SemVmProgram {
             arena_words: st.arena_words,
             arena_queries: st.arena_queries,
             hash_ops: st.hash_ops,
-        })
+        };
+        Ok((exec, st.allocs))
     }
 
     /// Run one enabled activation of `region_id` with every enabled effect performed, each call
@@ -3947,6 +3994,13 @@ impl SemVmProgram {
             SemEffect::Alloc { cells, .. } => {
                 // Records of `n` cells are aligned to `n`, so a hash record's second cell is `p ^ 1`.
                 let n = cells.len();
+                if let Some((_, cell)) = st.seat.filter(|s| s.0 == st.allocs) {
+                    if st.arena_words.len() > 2 * cell {
+                        return Err(SemVmError::Execution(format!("a record's cell {cell} is taken")));
+                    }
+                    st.arena_words.resize(2 * cell, 0);
+                }
+                st.allocs += 1;
                 while !(st.arena_words.len() / 2).is_multiple_of(n) {
                     st.arena_words.extend([0, 0]);
                 }

@@ -37,6 +37,7 @@ members = [
     "panzk/crates/panzk-unimodular-clearing",
     "panzk/crates/panzk-zktls",
     "panzk/crates/panzk-zkvm",
+    "panzk/crates/private-runtime",
     "panzk/crates/solana-squared-node",
     "panzk/benchmarks/zklean_reproducible/wasm-bench",
 
@@ -158,6 +159,7 @@ panzk-xorand = { path = "panzk/crates/panzk-xorand" }
 panzk-unimodular-clearing = { path = "panzk/crates/panzk-unimodular-clearing" }
 panzk-zktls = { path = "panzk/crates/panzk-zktls" }
 panzk-zkvm = { path = "panzk/crates/panzk-zkvm" }
+private-runtime = { path = "panzk/crates/private-runtime" }
 solana-squared-node = { path = "panzk/crates/solana-squared-node" }
 
 bonsai-lora = { path = "hfhss/crates/bonsai-lora" }

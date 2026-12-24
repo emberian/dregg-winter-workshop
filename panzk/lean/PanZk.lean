@@ -390,7 +390,7 @@ import PanZk.Zkvm.ShieldedPublicLiquidity
 import PanZk.Zkvm.ShieldedIntentReclaim
 import PanZk.Zkvm.ShieldedFrozenExit
 import PanZk.Zkvm.SolanaSquaredBook.NotesOut
-import PanZk.Zkvm.PrivateRunCircuit
+import PanZk.Zkvm.PrivateTier
 import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.LedgersAtAnyDepth
 import PanZk.Zkvm.BlindSequencing
@@ -412,6 +412,7 @@ import PanZk.Zkvm.GigacircuitSparseRam
 import PanZk.Zkvm.SbpfZkExec
 import PanZk.Zkvm.SbpfChipletSound.WholeTrace
 import PanZk.Zkvm.SbpfSparseSound.WholeBook
+import PanZk.Zkvm.SbpfHostSound
 import PanZk.Zkvm.SbpfSysvarRecord
 import PanZk.Zkvm.Ed25519Square
 import PanZk.Zkvm.SbpfAddressRecord

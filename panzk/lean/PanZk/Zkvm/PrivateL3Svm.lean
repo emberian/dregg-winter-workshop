@@ -1,371 +1,269 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Pool.SwapClearSlabEmit
-import PanZk.Zkvm.PrivateRunCircuit
+import PanZk.Zkvm.PrivateTier
+import PanZk.Zkvm.SbpfHostSound
 import PanZk.Zkvm.FractalSolanaSquared
 import PanZk.Zkvm.SemVmHiddenSettlement
 import PanZk.Zkvm.SemVmHiddenHvzk
-import PanZk.Zkvm.SbpfChipletSound.WholeTrace
 
 /-!
-# A private child ledger of sBPF programs, settled in a public one
+# A private child ledger of Solana programs, settled in a public one
 
-The child is a step ledger whose batch is one hiding proof of `solanaSquaredStepBook`. Each leg of an account of a private program leaves a
-claim. The parent is not shown it: it has the digest of all claims, and for each a hiding proof of the sBPF book (`callBook`) and one of
-`linkCircuit`, which says that the next claim is of the leg that this run carries out.
+The child is a step ledger whose batch is one hiding proof of `solanaSquaredStepBook`. Its accounts are Solana's, with an owner, lamports and data, and its transactions run deployed bytecode whose
+programs invoke each other. What a transaction wrote is a claim. The parent is not shown it: it has the digest of all claims, and hiding proofs, each padded to a room (`PrivateTier`), of
 
-* `private_l3_svm_settles_on_public_l2`: from those proofs, for a pre-state of any size: there are calls of private programs, and actions of the
-  child's kernel, under verifiers that accept a private leg for such a call alone, from the state under `pre` to one under `post`, taking in the
-  deposits and paying the exits the parent names. And whatever program an account's key is of, the word machine ran it, from the runtime's
-  input of the account's data before to its data after (`Carries`). Otherwise: blocks hashed collide, a run's proof is of a trace with a
-  collision or a small check, or the batch's verifier accepts on few of its coins.
-* `private_l3_cannot_inflate_public_l2`: the parent's kernel accepts the child's leg. Then nothing is made in the parent, the parent's port for the
-  child is not below zero, and it covers the child's holdings after as before.
+* each run of a program, by the sparse sBPF book, of which it sees a root under a salt;
+* a run of the *private runtime* (`panzk/crates/private-runtime`), a program of the same book that is given the messages, the accounts and what the runs touched and asked, and publishes the digest of the
+  instance, the claims and the runs' roots (`answered`); and that run's answers, by `hostBook`.
+
+* `private_l3_vouched`: from the last two: the word machine ran the runtime to a clean exit, its hashes are the hashes, and it published that digest (`Vouched`).
+* `private_l3_svm_settles_on_public_l2`: with a runtime that publishes only claims it has established (`RuntimeSound`), those proofs, for a pre-state of any size, are of a list of transactions, each established, and
+  of actions of the child's kernel that take in the deposits and pay the exits that the parent names, from the state under `pre` to one under `post`. Otherwise blocks that were hashed collide, a proof is of a
+  trace with a small check, or the batch's verifier accepts on few of its coins.
+* `private_l3_cannot_inflate_public_l2`: the parent's kernel accepts the child's leg. Then nothing is made in the parent, the parent's port for the child is not below zero, and it covers the child's holdings
+  after as before. This asks nothing of the runtime.
 * `three_levels`: `fractal_conservation_all_depths` for L1, a public child and its private child.
-* `private_l3_views_simulated`: the messages of all the proofs are simulated from the circuits' shapes. What is public beside them is `Seen`: the
-  roots, the flows, the number of actions, digests, and for each run its fuel and where its result is, which tell its length. That the digests
-  tell nothing is the hash's: a claim's has the transaction's salt and a run's root a salted commitment.
+* `private_l3_views_simulated`, `private_l3_seen`: the messages of all the proofs are simulated from the circuits' shapes, which are the tier's, and all that is public beside them is a function of the tier and of
+  `Seen`: the roots, the flows, and digests under salts. How long a run was is not in it.
+
+`RuntimeSound` is about one program, by its bytecode, and is a hypothesis here. The bytecode is what `cargo build-sbf` makes of `private-runtime`, whose rules are those of `sbpf_zk_exec::cpi`.
 -/
 
 namespace PanZk.Zkvm.PrivateL3
 
-open PanZk.Zkvm.SolanaSquared (L2State Config Backend Action Exec Leg LegStatement Account Asset native net net_append supply apply applyAll solvent
+open PanZk.Zkvm.SolanaSquared (L2State Config Backend Action Exec Leg LegStatement SvmStatement Evidence Account Asset native net net_append supply apply applyAll solvent
   ofDeltas amounts adjust net_adjust net_neg net_bump clear_some exec_clears rekey_some refund_some create_some solanaSquared_zero_inflation Deposit neg bump)
 open PanZk.Zkvm.SolanaSquared.Book
-open PanZk.Zkvm.PrivateRun (Call Layout Entry Cell linkCircuit linkCircuit_sound appKey commit cells quads layout layout_shaped)
 open PanZk.Zkvm.SemVmLinks HiddenPlacement HiddenBookSound HiddenSponge HiddenRows
+open PanZk.Zkvm.SbpfWordSem (Dig CallRecord)
+open PanZk.Zkvm.SbpfChipletSound (Stmt Clash Queried spongeH eq_of_no_clash)
+open PanZk.Zkvm.SbpfSparse (sparseCallBook)
+open PanZk.Zkvm.SbpfSparseSound (sparseProgDigest sparseRoot sparseBlocks sparseCallBook_trace_sound sparseCallBook_linksWF sparseCallBook_costs)
+open PanZk.Zkvm.SbpfHost (Ask Last hostBook hostRoot hostBlocks hostBook_trace_sound hosted_run_proves ranFrom Crash startBlocks)
+open PanZk.Zkvm.PrivateTier (Checked Room Pinned)
 open Dsig.Crypto.HiddenRun Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
-open Dsig.Compiler.SlabKeccak (limbOfBytes padBlockByte le8 limbOfBytes_bit blockBit_msg blockBit wordsBit keccakP12 keccakRounds_congr)
 
 set_option autoImplicit false
 
 /-! ## One hash -/
 
-theorem pad_zero : ∀ j < 25, limbOfBytes (padBlockByte ([] ++ (List.replicate 8 0#64).flatMap le8) 0x1f) j =
-    if j < 8 then 0#64 else SemVmRegionsEmit.sponge64PadLimb 0x1f j := by decide +kernel
-
-theorem wordsBit_getD : ∀ (vs : List Word) (j i : Nat), i < 64 → wordsBit vs (64 * j + i) = (vs.getD j 0#64).getLsbD i
-  | [], j, i, _ => by simp [wordsBit]
-  | v :: vs, 0, i, h => by simp [wordsBit, h]
-  | v :: vs, j + 1, i, h => by
-    simp only [wordsBit, List.getD_cons_succ]
-    rw [ite_eq_right (by omega), show 64 * (j + 1) + i - 64 = 64 * j + i by omega, wordsBit_getD vs j i h]
-
-theorem pad_words {ws : List Word} (h : ws.length = 8) {j : Nat} (hj : j < 25) :
-    limbOfBytes (padBlockByte ([] ++ ws.flatMap le8) 0x1f) j = SemVmRegionsEmit.sponge64InitState 0x1f (fun i => ws.getD i 0#64) j := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  rw [limbOfBytes_bit _ _ _ hi, blockBit_msg, h, ← limbOfBytes_bit _ _ _ hi, pad_zero j hj]
-  simp only [List.length_nil, Nat.mul_zero, Nat.zero_le, decide_true, Bool.true_and, Nat.sub_zero, wordsBit_getD ws j i hi,
-    SemVmRegionsEmit.sponge64InitState]
-  split
-  · simp
-  · rename_i hj8
-    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega)]; simp
-
-/-- The circuit's hash is the books'. -/
-theorem H_words {a b : List Word} (ha : a.length = 4) (hb : b.length = 4) : PrivateRun.H a b = spongeOutOf 12 0x1f (a ++ b) := by
-  have hl : (a ++ b).length = 8 := by simp [ha, hb]
-  have e : ∀ m, m < 25 → PanZk.Pool.PoolSpend.hashOut [] (a ++ b) m =
-      SemVmRegionsEmit.keccakPRounds 12 12 (SemVmRegionsEmit.sponge64InitState 0x1f fun i => (a ++ b).getD i 0#64) m := fun m hm =>
-    keccakRounds_congr (fun j hj => pad_words hl hj) 12 m hm
-  unfold PrivateRun.H PanZk.Pool.PoolSpend.hash32Lo spongeOutOf
-  rw [e 0 (by decide), e 1 (by decide), e 2 (by decide), e 3 (by decide)]; rfl
-
-def ofL (l : List Word) : Dg := dgAt l 0
-
-theorem ofL_words {l : List Word} (h : l.length = 4) : (ofL l).words = l := by
-  match l, h with
-  | [_, _, _, _], _ => rfl
-
-theorem words_length (x : Dg) : x.words.length = 4 := rfl
-
-theorem H_turbo (a b : Dg) : PrivateRun.H a.words b.words = (turbo a b).words := H_words rfl rfl
-
-theorem chainFrom_turbo : ∀ (l : List Dg) (x : Dg), PrivateRun.chainFrom x.words (l.map Dg.words) = (chainFrom turbo x l).words
-  | [], _ => rfl
-  | y :: l, x => by
-    show PrivateRun.chainFrom (PrivateRun.H x.words y.words) _ = _
-    rw [H_turbo, chainFrom_turbo l]; rfl
-
-theorem chain_turbo (l : List Dg) : PrivateRun.chain (l.map Dg.words) = (chain turbo l).words := chainFrom_turbo l Dg.zero
-
-theorem chain_length (l : List (List Word)) : (PrivateRun.chain l).length = 4 := by
-  suffices ∀ (l : List (List Word)) (x : List Word), x.length = 4 → (PrivateRun.chainFrom x l).length = 4 from this l _ rfl
-  intro l
-  induction l with
-  | nil => exact fun _ h => h
-  | cons y l ih => exact fun x _ => ih _ (PrivateRun.H_length _ _)
-
-/-! ## The claim -/
-
-theorem key_length (L : Layout) (p : List Word) : (appKey L p).length = 4 := PrivateRun.H_length _ _
-
-/-- The blocks of a call's claim. -/
-def claimBlocks (L : Layout) (c : Call) (inst : Dg) : List Dg :=
-  legOf (ofL c.tx) (ofL c.key) (ofL (commit c.after)) c.lam (c.before.getD 2 0#64) c.tok (ofL (commit c.before)) (ofL (appKey L c.prog)) inst c.nonce c.slot
-
-theorem tx_words (c : Call) : (ofL c.tx).words = c.tx := ofL_words (chain_length _)
-theorem commit_words (d : List Word) : (ofL (PrivateRun.commit d)).words = PrivateRun.commit d := ofL_words (chain_length _)
-
-theorem claim_turbo {L : Layout} {c : Call} (hk : c.key.length = 4) (inst : Dg) : c.claim L inst.words = (chain turbo (claimBlocks L c inst)).words := by
-  rw [← chain_turbo]
-  simp only [claimBlocks, legOf, callOf, List.cons_append, List.nil_append, List.map_cons, List.map_nil, Call.claim, ofL_words hk,
-    tx_words, commit_words, ofL_words (key_length L c.prog)]
-  rfl
-
-/-! ## The run -/
-
-open SbpfChipletSound (Stmt spongeH chainT)
-open SbpfWordSem (Dig)
-open SemVmRegionsEmit SemVmRegionsEmit.SemReg SemVmRefine
-
-/-- A program: its code, entry and read-only data. -/
-structure Prog where
-  code : List Word
-  entry : Word
-  ro : SbpfWordSem.ByteList
-
-/-- **The statement of a call**: the program in sBPF v3 from the runtime's entry registers, with a stack of 64 frames, a heap of 32 KiB and an
-input of `inputLen` bytes, no invocation, touching the call's words, to an exit code of zero. -/
-def stmtOf (args more : Nat) (p : Prog) (c : Call) : Stmt where
-  ver := .v3
-  code := p.code
-  entry := p.entry
-  ro := p.ro
-  textVaddr := 0x100000000#64
-  roVaddr := 0#64
-  gaps := false
-  regs := fun i => if i = 1 then PrivateRun.inputBase else if i = 10 then 0x200001000#64 else 0#64
-  stackLen := 0x40000#64
-  heapLen := 0x8000#64
-  inputLen := BitVec.ofNat 64 (96 + 32 * (more + 1) + 10240 + 48 + 8 * args + 32)
-  height := 1#64
-  dict := c.dict.map fun e => ⟨e.addr, e.before, e.after⟩
-  tape := []
-  exitCode := 0#64
-  cuUsed := c.units
-  bus := (c.bus.getD 0 0#64, c.bus.getD 1 0#64, c.bus.getD 2 0#64, c.bus.getD 3 0#64, c.bus.getD 4 0#64, c.bus.getD 5 0#64)
-
+/-- The compression of the sBPF books. -/
 abbrev K : Dig → Dig → Dig := spongeH 12 0x1f
 
-theorem K_words (a b : Dig) : SbpfChipletSound.words (K a b) = PrivateRun.H (SbpfChipletSound.words a) (SbpfChipletSound.words b) := by
-  rw [H_words rfl rfl]; rfl
+def dig (x : Dg) : Dig := (x.a, x.b, x.c, x.d)
 
-theorem cells_words (tag : Word) : ∀ (l : List (Word × Word)) (i : Nat) (d : Dig),
-    SbpfChipletSound.words (chainT K tag i d l) = cells tag i (SbpfChipletSound.words d) l
-  | [], _, _ => rfl
-  | c :: l, i, d => by
-    rw [chainT, cells_words tag l, K_words]; rfl
+/-- It is the step book's. -/
+theorem dig_turbo (a b : Dg) : dig (turbo a b) = K (dig a) (dig b) := rfl
 
-/-- The digest a program is known by. -/
-def Prog.digest (p : Prog) : List Word := SbpfChipletSound.words ((stmtOf 0 0 p ⟨[], [], [], [], 0, 0, 0, [], [], [], [], 0, 0, []⟩).progDigest K)
+theorem dig_inj {a b : Dg} (h : dig a = dig b) : a = b := by
+  cases a; cases b; simp only [dig, Prod.mk.injEq] at h; obtain ⟨rfl, rfl, rfl, rfl⟩ := h; rfl
 
-theorem regs_words (args more : Nat) (p : Prog) (c : Call) : SbpfChipletSound.words ((stmtOf args more p c).regsD K) = (layout args more).regs := by
-  unfold Stmt.regsD SbpfChipletSound.regsDigest
-  rw [K_words, K_words, K_words]; rfl
+/-! ## What the runtime publishes -/
 
-theorem calls_words (args more : Nat) (p : Prog) (c : Call) : SbpfChipletSound.words ((stmtOf args more p c).callsDigest K) = (layout args more).calls := by
-  show SbpfChipletSound.words (K (K (SbpfWordSem.domCalls, 0#64, 0#64, 0#64) (0#64, 0#64, 0#64, 1#64)) (1#64, SbpfWordSem.domCalls, 0#64, 0#64)) = _
-  rw [K_words, K_words]; rfl
+/-- The digest of the instance, the claims' digest and the runs' roots. -/
+def answered (inst claims : Dg) (roots : List Dg) : Dg := chain turbo (inst :: claims :: roots)
 
-theorem take_four {l : List Word} (h : l.length = 6) :
-    SbpfChipletSound.words (l.getD 0 0#64, l.getD 1 0#64, l.getD 2 0#64, l.getD 3 0#64) = l.take 4 := by
-  match l, h with
-  | [_, _, _, _, _, _], _ => rfl
+/-- The blocks that a chain hashes. -/
+def chainBlocks (s : Dig) : List Dig → List (Dig × Dig)
+  | [] => []
+  | b :: l => (s, b) :: chainBlocks (K s b) l
 
-theorem root_words {args more : Nat} {p : Prog} {c : Call} (hp : p.digest = c.prog) (hb : c.bus.length = 6) :
-    SbpfChipletSound.words ((stmtOf args more p c).root K) = c.root (layout args more) := by
-  have hp' : SbpfChipletSound.words ((stmtOf args more p c).progDigest K) = c.prog := hp
-  have pre : SbpfChipletSound.words ((stmtOf args more p c).preDigest K) = cells 1#64 0 PrivateRun.zero4 (c.dict.map fun e => (e.addr, e.before)) := by
-    unfold Stmt.preDigest Stmt.preCells; rw [cells_words, stmtOf, List.map_map]; rfl
-  have post : SbpfChipletSound.words ((stmtOf args more p c).postDigest K) = cells 2#64 0 PrivateRun.zero4 (c.dict.map fun e => (e.addr, e.after)) := by
-    unfold Stmt.postDigest Stmt.postCells; rw [cells_words, stmtOf, List.map_map]; rfl
-  show SbpfChipletSound.words (K (K (K (K _ _) (K _ _)) (K (_, c.bus.getD 4 0#64, c.bus.getD 5 0#64, 0#64)
-    (K (_, _, 0#64, c.units) (c.bus.getD 0 0#64, c.bus.getD 1 0#64, c.bus.getD 2 0#64, c.bus.getD 3 0#64)))) _) = _
-  rw [K_words, K_words, K_words, K_words, K_words, K_words, K_words, hp', pre, post, regs_words, calls_words, take_four hb]
-  rfl
+/-- What the runtime asked to be hashed. -/
+def askedBlocks (asks : List Ask) : List (Dig × Dig) := asks.flatMap fun a => chainBlocks a.from_ a.over
 
-/-- The word machine ran whatever program the call's digest is of. -/
-def Carries (args more : Nat) (c : Call) : Prop :=
-  ∀ p : Prog, p.digest = c.prog → (stmtOf args more p c).Sized → (stmtOf args more p c).Proves
+/-- **The runtime vouches for the claims and the roots.** The word machine ran the program of `rt` from its entry state, over some memory, to a clean exit; each of its invocations was one of `asks`, answered by the
+hash, and the last published `answered inst claims roots`. -/
+def Vouched (rt : Stmt) (inst claims : Dg) (roots : List Dg) (asks : List Ask) : Prop :=
+  ∃ (last : Last) (rows : List SbpfChipletSound.Touched) (cu : Word),
+    (ranFrom rt rows (asks.map (Ask.record K) ++ [last.record (dig (answered inst claims roots))]) cu).Proves
 
-/-- **What a proof of the sBPF book gives of its root `r`**, `Bad` aside: every statement with that root holds. -/
-def Runs (Bad : Dg → Prop) (r : Dg) : Prop := ∀ st : Stmt, st.Sized → SbpfChipletSound.words (st.root K) = r.words → st.Proves ∨ Bad r
+/-- What a check of two traces lets through beside a run that was answered: two blocks that they or a verifier hashed collide, or a check of a trace is small. -/
+def Slip {R : Type} [LawfulIntegralDomain R] [DecidableEq R] (S : List R) (rt : Stmt) (says : Dig) (run : Dig) (TH TR : Trace) : Prop :=
+  Clash K TH.spongeRel (hostBlocks K (sparseProgDigest rt K) (rt.regsD K) run says) ∨ Crash K TR.spongeRel TH.spongeRel (startBlocks K rt) ∨
+    (∃ c ∈ TH.checks (R := R) hostBook, c.Small S) ∨ ∃ c ∈ TR.checks (R := R) sparseCallBook, c.Small S
 
-/-- `callBook_trace_sound`, for every statement with the trace's root: a trace whose checks pass is a run, but for a collision in what it hashed or a
-small check. -/
-theorem trace_runs {R : Type} [LawfulIntegralDomain R] [DecidableEq R] (S : List R) (hS : S.Nodup) (T : Trace) (r : Dg)
-    (hSat : ∀ l ∈ tableLanes T.tabs, l.1 ∈ SbpfCallRegions.callBook.srcs ∧ (SemVmRegionsEmit.SemReg.compile l.1).circuit.Sat l.2 ∧ (SemVmRegionsEmit.SemReg.compile l.1).FieldSat l.2)
-    (hTab : ∀ j, j < 2 ^ T.spongeLg → ∃ v, (SemVmRegionsEmit.keccakSponge64Circuit 12 0x1f).Sat v ∧ spongeRec T j = spongeRecOf 12 v)
-    (hComp : ∀ t ∈ T.tabs, ∀ p ∈ (SemVmRegionsEmit.SemReg.compile t.1).alignedPorts, ¬ isPerm p → ∀ i, i < t.2.length →
-      ∃ v, (SemVmRegionsEmit.keccakSponge64Circuit 12 0x1f).Sat v ∧ compRec T t.1 p i = spongeRecOf 12 v)
-    (hPerm : ∀ t ∈ T.tabs, ∀ p ∈ (SemVmRegionsEmit.SemReg.compile t.1).alignedPorts, isPerm p → ∀ w ∈ t.2, PermReal 12 (p.vals.map w))
-    (hPlain : T.stateAbi = none) (hMode : T.rootMode = .arenaHashPtr) (hEntry : (SemVmRegionsEmit.entryCircuit T.rootMode T.obl).Sat T.entry)
-    (hCopy : T.RootCopy SemVmRegionsEmit.entryRecord) (hEn : T.entry SemVmRegionsEmit.entryWEn = BitVec.allOnes 64)
-    (hRegion : T.entry SemVmRegionsEmit.entryWRegion = 0#64) (hStatus : T.entry SemVmRegionsEmit.entryWStatus = 0#64)
-    (hFuel : (T.entry SemVmRegionsEmit.entryWFuelIn).toNat < 2 ^ 31)
-    (hRoot : (List.range 4).map (fun j => T.entry (SemVmRegionsEmit.entryWSettledRoot j)) = r.words) :
-    Runs (fun _ => (∃ st : Stmt, SbpfChipletSound.words (st.root K) = r.words ∧ SbpfChipletSound.Broken K T.spongeRel (st.blocks K)) ∨
-      ∃ c ∈ T.checks (R := R) SbpfCallRegions.callBook, c.Small S) r := by
-  intro st sized e
-  have root : (T.entry (SemVmRegionsEmit.entryWSettledRoot 0), T.entry (SemVmRegionsEmit.entryWSettledRoot 1), T.entry (SemVmRegionsEmit.entryWSettledRoot 2),
-      T.entry (SemVmRegionsEmit.entryWSettledRoot 3)) = st.root K := by
-    have h := hRoot.trans e.symm
-    simp only [List.range, List.range.loop, List.map_cons, List.map_nil, SbpfChipletSound.words, List.cons.injEq, and_true] at h
-    exact Prod.ext h.1 (Prod.ext h.2.1 (Prod.ext h.2.2.1 h.2.2.2))
-  rcases SbpfChipletSound.callBook_trace_sound S hS T hSat 12 0x1f hTab hComp hPerm hPlain hMode hEntry hCopy hEn hRegion hStatus hFuel st sized root with
-    h | h | h
-  · exact .inl h
-  · exact .inr (.inl ⟨st, e, h⟩)
-  · exact .inr (.inr h)
+/-- **What the parent has of the claims.** A proof of the host's book and one of the sparse book, that name one run `run` of the runtime, are of a run that vouches. -/
+theorem private_l3_vouched {R : Type} [LawfulIntegralDomain R] [DecidableEq R] (S : List R) (hS : S.Nodup) (rt : Stmt) (code : 0 < rt.code.length ∧ rt.code.length < 2 ^ 64)
+    (ro : rt.ro.length < 2 ^ 64) {inst claims : Dg} {roots : List Dg} {run : Dig} {TH TR : Trace}
+    (host : Checked hostBook 12 0x1f TH (hostRoot K (sparseProgDigest rt K) (rt.regsD K) run (dig (answered inst claims roots))))
+    (ran : Checked sparseCallBook 12 0x1f TR run) :
+    (∃ asks, Vouched rt inst claims roots asks) ∨ Slip S rt (dig (answered inst claims roots)) run TH TR := by
+  rcases hostBook_trace_sound S hS TH host.sat 12 0x1f host.tab host.comp host.perm host.plain host.mode host.entry host.copy host.en host.region host.status host.fuel
+    host.root with ⟨dict, cu, count, salt, tape, hosted⟩ | bad | few
+  rotate_left
+  · exact .inr (.inl bad)
+  · exact .inr (.inr (.inr (.inl few)))
+  rcases SbpfChipletSound.trace_runs sparseCallBook sparseCallBook_linksWF sparseCallBook_costs S hS TR ran.sat 12 0x1f ran.tab ran.comp ran.perm ran.plain ran.mode ran.entry
+    ran.copy ran.en ran.region ran.status with ⟨hrec, hroot, hH⟩ | few
+  rotate_left
+  · exact .inr (.inr (.inr (.inr few)))
+  rcases hosted_run_proves hH ran.fuel hrec rt code ro (hroot.trans ran.root) hosted with ⟨rows, ⟨asks, last, e, _⟩, ok⟩ | bad
+  · exact .inl ⟨asks, last, rows, cu, by rw [← e]; exact ok⟩
+  · exact .inr (.inr (.inl bad))
 
-/-! ## The links -/
+/-! ## Claims that a judge has established -/
 
-/-- The claims' chain from `a` to `z`, a link a claim, each with a satisfying trace. `rs` are the runs' roots. -/
-inductive Links (L : Layout) (inst : Dg) : Dg → List Dg → Dg → Prop where
-  | nil (a : Dg) : Links L inst a [] a
-  | cons {a b z r : Dg} {rs : List Dg} (w : Nat → Word) (sat : (linkCircuit L).Sat (inst.words ++ a.words ++ b.words ++ r.words) w)
-      (t : Links L inst b rs z) : Links L inst a (r :: rs) z
+/-- The claim of a transaction, whole, and what established it for the judge. -/
+structure Told (E : Type) where
+  tx : Dg
+  slot : Word
+  fee : Word
+  items : List EvItem
+  by_ : E
 
-/-- A call and the run it is of. -/
-def Opens (L : Layout) (inst r : Dg) (c : Call) : Prop := ∃ a b : List Word, c.Ok L inst.words a b r.words
+/-- The claim is one that the ledger's program makes, signed and not ordered, and the judge took it. -/
+def Told.Ok {E : Type} (judge : SvmStatement → E → Bool) (t : Told E) : Prop :=
+  ((t.items.filterMap EvItem.write?).map (·.1)).Nodup ∧ t.items.all EvItem.good = true ∧ orderedAs t.items (Evidence.bytecode t.by_) = true ∧
+    judge (stOf t.tx t.slot t.fee t.items) t.by_ = true
 
-theorem links_open {L : Layout} (hL : L.Shaped) {inst : Dg} : ∀ {a z : Dg} {rs : List Dg}, Links L inst a rs z →
-    ∃ cs : List Call, PanZk.Pool.SwapClear.Each (Opens L inst) rs cs ∧ z = chainFrom turbo a (cs.map fun c => chain turbo (claimBlocks L c inst))
-  | _, _, _, .nil a => ⟨[], .nil, rfl⟩
-  | _, _, _, .cons (a := a) (b := b) w sat t => by
-    obtain ⟨c, ok⟩ := linkCircuit_sound hL rfl rfl rfl sat
-    obtain ⟨cs, h, e⟩ := links_open hL t
-    have hb : b = turbo a (chain turbo (claimBlocks L c inst)) := by
-      have := ok.claim
-      rw [claim_turbo ok.key, H_turbo] at this
-      exact dg_of_words this
-    exact ⟨c :: cs, .cons ⟨_, _, ok⟩ h, by rw [e, hb]; rfl⟩
+def Told.claim {E : Type} (t : Told E) : Dg := chain turbo (evBlocks turbo t.tx t.slot t.fee t.items)
 
-/-! ## The child's verifiers -/
-
-variable {P : Type}
-
-open Classical in
-/-- `be`, with calls of private programs as proofs of legs: one that opens, whose program ran, for the leg it is of. -/
-noncomputable def withApps (args more : Nat) (inst : Dg) (be : Backend P) : Backend (P ⊕ Call) where
+/-- `be`, and the judge for what Solana's programs wrote. -/
+def withJudge {P E : Type} (judge : SvmStatement → E → Bool) (be : Backend P) : Backend (P ⊕ E) where
   builtin st p := p.elim (be.builtin st) fun _ => false
-  bytecode st p := p.elim (be.bytecode st) fun _ => false
+  bytecode st p := p.elim (be.bytecode st) (judge st)
   ordered st p := p.elim (be.ordered st) fun _ => false
-  leg vk st p := p.elim (be.leg vk st) fun c => decide ((∃ r, Opens (layout args more) inst r c) ∧ Carries args more c ∧
-    vk = wide (ofL (appKey (layout args more) c.prog)) ∧
-    st = legSt (ofL c.tx) (ofL c.key) (ofL (commit c.after)) c.lam (c.before.getD 2 0#64) c.tok (ofL (commit c.before)) c.nonce c.slot)
+  leg vk st p := p.elim (be.leg vk st) fun _ => false
   handover vk tx k n next p := p.elim (be.handover vk tx k n next) fun _ => false
   floor f vk p := p.elim (be.floor f vk) fun _ => false
 
-theorem withApps_sigs {H : Comp} {Q : Asked} {args more : Nat} {be : Backend P} {inst j : Dg} (h : TakesSigs H Q be inst) :
-    TakesSigs H Q (withApps args more j be) inst := fun tx key com d0 a d1 before vk nonce slot ps path ok =>
+variable {P E : Type}
+
+theorem withJudge_sigs {H : Comp} {Q : Asked} {judge : SvmStatement → E → Bool} {be : Backend P} {inst : Dg} (h : TakesSigs H Q be inst) :
+    TakesSigs H Q (withJudge judge be) inst := fun tx key com d0 a d1 before vk nonce slot ps path ok =>
   let ⟨p, hp⟩ := h tx key com d0 a d1 before vk nonce slot ps path ok
   ⟨.inl p, hp⟩
 
-def discharge (L : Layout) (c : Call) : Discharge (P ⊕ Call) :=
-  .leg (ofL c.tx) (ofL c.key) (ofL (commit c.after)) c.lam (c.before.getD 2 0#64) c.tok (ofL (commit c.before)) (ofL (appKey L c.prog)) c.nonce c.slot (.inr c)
+def Told.discharge (P : Type) (t : Told E) : Discharge (P ⊕ E) := .evidence t.tx t.slot t.fee t.items (.bytecode (.inr t.by_))
 
-/-- What is hashed for the claims, by whoever opens them. -/
-def claimInputs (L : Layout) (inst : Dg) (cs : List Call) : Queries :=
-  chainInputs turbo Dg.zero (cs.map fun c => chain turbo (claimBlocks L c inst)) ++ cs.flatMap fun c => chainInputs turbo Dg.zero (claimBlocks L c inst)
+theorem told_ok {judge : SvmStatement → E → Bool} {be : Backend P} {t : Told E} (h : t.Ok judge) :
+    (t.discharge P).ok (H := turbo) (withJudge judge be) = true := by
+  obtain ⟨a, b, c, d⟩ := h
+  simp only [Told.discharge, Discharge.ok, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨⟨⟨a, b⟩, c⟩, d⟩
+
+/-- What is hashed for an item. -/
+def itemInputs (tx : Dg) : EvItem → Queries
+  | .write k old new => chainInputs turbo Dg.zero [leafOf turbo k old, leafOf turbo k (some new)] ++ (chainInputs turbo Dg.zero (enc (wide k) new) ++
+      old.toList.flatMap fun a => chainInputs turbo Dg.zero (enc (wide k) a))
+  | .call key com d0 a d1 => chainInputs turbo Dg.zero (callOf tx key com d0 a d1)
+  | .exit _ | .posted => []
+
+/-- What is hashed for the claims, by whoever knows them. -/
+def toldInputs (told : List (Told E)) : Queries :=
+  chainInputs turbo Dg.zero (told.map Told.claim) ++
+    told.flatMap fun t => chainInputs turbo Dg.zero (evBlocks turbo t.tx t.slot t.fee t.items) ++ t.items.flatMap (itemInputs t.tx)
+
+theorem told_hashed {D : Asked} {inst : Dg} {told : List (Told E)} (h : Covers D (toldInputs told)) : ∀ t ∈ told, (t.discharge P).Hashed turbo D inst := by
+  intro t ht
+  have h : Covers D (chainInputs turbo Dg.zero (evBlocks turbo t.tx t.slot t.fee t.items) ++ t.items.flatMap (itemInputs t.tx)) :=
+    fun a b m => h.split.2 a b (List.mem_flatMap.2 ⟨t, ht, m⟩)
+  refine ⟨h.split.1.chain, (fun _ _ _ _ _ h => nomatch h), fun tx slot fee items e he x hx => ?_⟩
+  obtain ⟨rfl, _, _, rfl, _⟩ := Discharge.evidence.inj he
+  have hi : Covers D (itemInputs t.tx x) := fun a b m => h.split.2 a b (List.mem_flatMap.2 ⟨x, hx, m⟩)
+  cases x with
+  | write k old new =>
+    obtain ⟨h1, h2⟩ := Covers.split hi
+    obtain ⟨h2, h3⟩ := h2.split
+    exact ⟨h1.chain, h2.chain, fun a ea => Covers.chain fun x y m => h3 x y (List.mem_flatMap.2 ⟨a, by rw [ea]; exact List.mem_singleton_self a, m⟩)⟩
+  | call => exact Covers.chain hi
+  | exit | posted => trivial
+
+/-- **The runtime publishes only what it has established.** Whenever it vouches for claims and roots, and what it hashed for the roots are of runs that the word machine made, there are transactions of which
+the claims are, each taken by the judge. `known` are the blocks hashed for the programs' own digests. -/
+def RuntimeSound (judge : SvmStatement → E → Bool) (rt : Stmt) (inst : Dg) (known : List (Dig × Dig)) : Prop :=
+  ∀ (claims : Dg) (roots : List Dg) (asks : List Ask), Vouched rt inst claims roots asks →
+    (∀ r ∈ roots, ∀ (st : Stmt) (salt : Dig), st.Sized → dig r = sparseRoot st K salt → (∀ x ∈ sparseBlocks st K salt, x ∈ askedBlocks asks ++ known) → st.Proves) →
+    ∃ told : List (Told E), claims = chain turbo (told.map Told.claim) ∧ ∀ t ∈ told, t.Ok judge
 
 /-- The blocks a collision may be of: the batch's trace's, the state's, the two public lists' and the claims'. -/
-def allInputs (T : Trace) (s : L2State) (ds es : List Crossing) (L : Layout) (inst : Dg) (cs : List Call) : Queries :=
-  settlementInputs T s ds es ++ claimInputs L inst cs
+def allInputs (T : Trace) (s : L2State) (ds es : List Crossing) (told : List (Told E)) : Queries := settlementInputs T s ds es ++ toldInputs told
 
-theorem each_carries {args more : Nat} {inst : Dg} {Bad : Dg → Prop} : ∀ {rs : List Dg} {l : List Call},
-    PanZk.Pool.SwapClear.Each (Opens (layout args more) inst) rs l → (∀ r ∈ rs, Runs Bad r) → (¬ ∃ r ∈ rs, Bad r) →
-    ∀ c ∈ l, Carries args more c ∧ ∃ r, Opens (layout args more) inst r c
-  | _, _, .nil, _, _ => fun c hc => by cases hc
-  | r :: rs, c :: l, .cons h t, runs, bad => fun x hx => by
-    rcases List.mem_cons.1 hx with rfl | hx
-    · refine ⟨fun p hp sized => ?_, r, h⟩
-      obtain ⟨_, _, ok⟩ := h
-      rcases runs r List.mem_cons_self _ sized ((root_words hp ok.bus).trans ok.root.symm) with h | h
-      · exact h
-      · exact absurd ⟨r, List.mem_cons_self, h⟩ bad
-    · exact each_carries t (fun r m => runs r (List.mem_cons_of_mem _ m)) (fun ⟨r, m, b⟩ => bad ⟨r, List.mem_cons_of_mem _ m, b⟩) x hx
-
-theorem claims_of (L : Layout) (inst : Dg) (calls : List Call) : (calls.map (discharge (P := P) L)).map (Discharge.claim turbo inst) =
-    calls.map fun c => chain turbo (claimBlocks L c inst) := by
-  simp only [List.map_map, Function.comp_def, Discharge.claim, discharge, Discharge.blocks, claimBlocks]
-
-/-- The kernel's half: a batch of the step book whose claims are of opened calls, each carried out. -/
-theorem calls_settle {D : Asked} (nb : ¬ Broken turbo D) {inst post claims : Dg} {n : Word} {ds es : List Crossing} {s : L2State} (good : Good s)
-    (deposits : List Deposit) {args more : Nat} {calls : List Call} (within : StateIn turbo D s) (rootin : RootIn turbo D s)
-    (ok : ∀ c ∈ calls, Carries args more c ∧ ∃ r, Opens (layout args more) inst r c)
-    (root : claims = chain turbo (calls.map fun c => chain turbo (claimBlocks (layout args more) c inst)))
-    (hc : Covers D (claimInputs (layout args more) inst calls)) (hd : ChainIn turbo D Dg.zero (inBlocks ds)) (he : ChainIn turbo D Dg.zero (outBlocks es))
+/-- The kernel's half: a batch of the step book whose claims the judge took. -/
+theorem told_settle {D : Asked} (nb : ¬ Broken turbo D) {inst post claims : Dg} {n : Word} {ds es : List Crossing} {s : L2State} (good : Good s) {judge : SvmStatement → E → Bool}
+    (deposits : List Deposit) {told : List (Told E)} (within : StateIn turbo D s) (rootin : RootIn turbo D s) (ok : ∀ t ∈ told, t.Ok judge)
+    (root : claims = chain turbo (told.map Told.claim)) (hc : Covers D (toldInputs told)) (hd : ChainIn turbo D Dg.zero (inBlocks ds)) (he : ChainIn turbo D Dg.zero (outBlocks es))
     {x : Left} (hx : BookStep turbo D (rootOf turbo s) inst post x) (hin : zeroAc.In turbo D x)
     (outs : (zeroAc.after turbo x).words = n :: (claims.words ++ ((chain turbo (inBlocks ds)).words ++ (chain turbo (outBlocks es)).words)))
     (nd : NextDeposits turbo D (bookCfg turbo D deposits) s.inbox ds) :
-    ∃ acts t, applyAll (bookCfg turbo D deposits) (withApps args more inst (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
+    ∃ acts t, applyAll (bookCfg turbo D deposits) (withJudge judge (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
       t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
-  obtain ⟨hc, hb⟩ := hc.split
-  have hc := hc.chain
-  rw [← claims_of (P := Sig × List Dg)] at root hc
+  have same : (told.map (Told.discharge (Sig × List Dg))).map (Discharge.claim turbo inst) = told.map Told.claim := by
+    simp only [List.map_map]; rfl
+  have hc' := hc.split.1.chain
+  rw [← same] at root hc'
   rw [root] at outs
-  have all : (calls.map (discharge (P := Sig × List Dg) (layout args more))).all
-      (Discharge.ok (H := turbo) (withApps args more inst (sigBackend turbo D inst))) = true := by
+  have all : (told.map (Told.discharge (Sig × List Dg))).all (Discharge.ok (H := turbo) (withJudge judge (sigBackend turbo D inst))) = true := by
     refine List.all_eq_true.2 fun d hd => ?_
-    obtain ⟨c, mc, rfl⟩ := List.mem_map.1 hd
-    classical
-    exact decide_eq_true ⟨(ok c mc).2, (ok c mc).1, rfl, rfl⟩
-  have hashed : ∀ d ∈ calls.map (discharge (P := Sig × List Dg) (layout args more)), d.Hashed turbo D inst := by
+    obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hd
+    exact told_ok (ok t ht)
+  have hashed : ∀ d ∈ told.map (Told.discharge (Sig × List Dg)), d.Hashed turbo D inst := by
     intro d hd
-    obtain ⟨c, mc, rfl⟩ := List.mem_map.1 hd
-    exact ⟨Covers.chain fun a b h => hb a b (List.mem_flatMap.2 ⟨c, mc, h⟩), (fun _ _ _ _ _ h => nomatch h), (fun _ _ _ _ _ h => nomatch h)⟩
-  have r := settles_with_claims (bookCfg_ok nb deposits) (withApps_sigs (sigBackend_ok inst)) hx hin all hashed hc hd he outs good within rootin rfl nd
+    obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hd
+    exact told_hashed hc t ht
+  have r := settles_with_claims (bookCfg_ok nb deposits) (withJudge_sigs (sigBackend_ok inst)) hx hin all hashed hc' hd he outs good within rootin rfl nd
   obtain ⟨_, acts, t, run, gt, wt, rt, et, len, ex⟩ := r.resolve_left nb
   obtain ⟨_, _, hdg, _⟩ := outs_eq outs
   have d0 := inBlocks_inj (chain_eq nb hin.deposits hd hdg)
   exact ⟨acts, t, run, gt, et, by rw [hx.cursor nb good within rootin rfl gt wt rt et, d0], len, ex⟩
 
-/-- **A private child's batch.** `rs` are the roots of the runs, for each of which there is a proof of the sBPF book; the links go from no claim to
-all of the batch's. -/
+/-- **A private child's batch.** `host` and `ran` are the proofs of the runtime's run, `runs` those of the programs' runs, whose roots the runtime published. -/
 theorem private_l3_svm_settles_on_public_l2 {R : Type} [LawfulField R] [DecidableEq R]
-    (S : List R) (hS : S.Nodup) (h2 : Char2 R) (sh : Shape) (logK : Nat)
+    (S : List R) (hS : S.Nodup) (h2 : Char2 R) (sh : HiddenBookSound.Shape) (logK : Nat)
     (W : Nat → Nat) (hW : ∀ x, W x < 2 ^ 64)
     (Qopen : List R → R → Bool) (hQ : ∀ x e, Qopen x e = true → mle (PointerLink.One.bits W) x = e)
     (node : Nat → R) (h0 : node 0 = zero) (h1 : node 1 = one) (hnd : NodesDistinct node 19)
     (cs : List (Co R (List R))) (rows : Nat) (inst post claims : Dg) (n : Word) (ds es : List Crossing)
     (bank : Nat → R) (A : List R → Adv R) (s : L2State) (good : Good s) (reg : RegisteredMints turbo s) (deposits : List Deposit)
-    (args more : Nat) {Bad : Dg → Prop} {rs : List Dg} (links : Links (layout args more) inst Dg.zero rs claims) (runs : ∀ r ∈ rs, Runs Bad r) :
+    (judge : SvmStatement → E → Bool) (rt : Stmt) (code : 0 < rt.code.length ∧ rt.code.length < 2 ^ 64) (ro : rt.ro.length < 2 ^ 64) (known : List (Dig × Dig))
+    (sound : RuntimeSound judge rt inst known) {roots : List Dg} {run : Dig} {TH TR : Trace} (Ts : List Trace)
+    (host : Checked hostBook 12 0x1f TH (hostRoot K (sparseProgDigest rt K) (rt.regsD K) run (dig (answered inst claims roots))))
+    (ran : Checked sparseCallBook 12 0x1f TR run) (runs : ∀ r ∈ roots, ∃ T ∈ Ts, Checked sparseCallBook 12 0x1f T (dig r)) :
     let G := HiddenTiled.tiledGeom solanaSquaredStepBook sh logK
     let T := readTrace G solanaSquaredStepBook sh W
     ShapeOk G T → BookRuns cs node G solanaSquaredStepBook T →
     BatchRuns S Qopen cs rows G sh W (rootOf turbo s) inst post n ds es claims →
-    ∃ calls : List Call, PanZk.Pool.SwapClear.Each (Opens (layout args more) inst) rs calls ∧
-      let D : Asked := fun a b => (a, b) ∈ allInputs T s ds es (layout args more) inst calls
+    (∃ told : List (Told E), (∀ t ∈ told, t.Ok judge) ∧
+      let D : Asked := fun a b => (a, b) ∈ allInputs T s ds es told
       let cfg := bookCfg turbo D deposits
       NextDeposits turbo D cfg s.inbox ds →
-      ((∀ c ∈ calls, Carries args more c) ∧
-        ∃ acts t, applyAll cfg (withApps args more inst (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
+      (∃ acts t, applyAll cfg (withJudge judge (sigBackend turbo D inst)) s acts = some t ∧ Good t ∧ rootOf turbo t = post ∧
           t.inbox = s.inbox + ds.length ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∨
-      Broken turbo D ∨ (∃ r ∈ rs, Bad r) ∨ Few S Qopen cs (totalBound R G T rows) bank A := by
+      Broken turbo D ∨ Few S Qopen cs (totalBound R G T rows) bank A) ∨
+    (∃ asks, Vouched rt inst claims roots asks ∧ ∃ T ∈ Ts, Clash K T.spongeRel (askedBlocks asks ++ known) ∨ ∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S) ∨
+    Slip S rt (dig (answered inst claims roots)) run TH TR := by
   intro G T hsh hruns checks
-  obtain ⟨calls, opens, root⟩ := links_open (layout_shaped args more) links
-  refine ⟨calls, opens, ?_⟩
+  rcases private_l3_vouched S hS rt code ro host ran with ⟨asks, vouched⟩ | slip
+  rotate_left
+  · exact .inr (.inr slip)
+  by_cases bad : ∃ T ∈ Ts, Clash K T.spongeRel (askedBlocks asks ++ known) ∨ ∃ c ∈ T.checks (R := R) sparseCallBook, c.Small S
+  · exact .inr (.inl ⟨asks, vouched, bad⟩)
+  -- Every root that the runtime published is of a run.
+  have made : ∀ r ∈ roots, ∀ (st : Stmt) (salt : Dig), st.Sized → dig r = sparseRoot st K salt → (∀ x ∈ sparseBlocks st K salt, x ∈ askedBlocks asks ++ known) → st.Proves := by
+    intro r hr st salt sized e asked
+    obtain ⟨T, hT, c⟩ := runs r hr
+    rcases sparseCallBook_trace_sound S hS T c.sat 12 0x1f c.tab c.comp c.perm c.plain c.mode c.entry c.copy c.en c.region c.status c.fuel st sized salt (c.root.trans e) with
+      ok | ⟨x, hx, y, qy, ne, he⟩ | few
+    · exact ok
+    · exact absurd ⟨T, hT, .inl ⟨x, asked x hx, y, qy, ne, he⟩⟩ bad
+    · exact absurd ⟨T, hT, .inr few⟩ bad
+  obtain ⟨told, root, ok⟩ := sound claims roots asks vouched made
+  refine .inl ⟨told, ok, ?_⟩
   intro D cfg nd
   by_cases few : Few S Qopen cs (totalBound R G T rows) bank A
-  · exact .inr (.inr (.inr few))
+  · exact .inr (.inr few)
   by_cases nb : Broken turbo D
   · exact .inr (.inl nb)
-  by_cases bad : ∃ r ∈ rs, Bad r
-  · exact .inr (.inr (.inl bad))
   -- What was hashed is among the blocks.
-  have all : Covers D (allInputs T s ds es (layout args more) inst calls) := fun _ _ h => h
+  have all : Covers D (allInputs T s ds es told) := fun _ _ h => h
   obtain ⟨hset, hcl⟩ := Covers.split all
   unfold settlementInputs at hset
   obtain ⟨ht, hset⟩ := hset.split
   obtain ⟨hs, hset⟩ := hset.split
   obtain ⟨hd, he⟩ := hset.split
   obtain ⟨w, ri⟩ := hs.state reg
-  have ok := each_carries opens runs bad
   obtain ⟨x, hx, hin, outs⟩ := hiding_step S hS h2 G sh W hW hsh (HiddenTiled.step_apart sh logK W).1
     Qopen hQ node h0 h1 hnd cs hruns _ inst post n ds es rows checks bank A few D ht
-  exact .inl ⟨fun c m => (ok c m).1, calls_settle nb good deposits w ri ok root hcl hd.chain he.chain hx hin outs nd⟩
+  exact .inl (told_settle nb good deposits w ri ok root hcl hd.chain he.chain hx hin outs nd)
 
 /-! ## What the child's vault gains -/
 
@@ -503,21 +401,43 @@ theorem three_levels (l1 port₂ l2 port₃ l3 : FractalSolanaSquared.Amounts) (
 
 /-! ## What is seen -/
 
-/-- What the leg of a private child shows beside its proofs' messages. -/
+/-- What a private child's leg shows beside its proofs' messages and its tier. -/
 structure Seen where
   pre : Dg
   post : Dg
   deposits : List Crossing
   exits : List Crossing
-  /-- How many actions the batch has, and the digest of its claims. -/
-  acts : Word
   claims : Dg
-  /-- For each run: its root, the claims' digest up to it, its fuel before and after, and where its result is. -/
-  runs : List (Dg × Dg × Word × Word × Word)
+  /-- The runs' roots, each under a salt of 32 bytes, and the root of the runtime's run. -/
+  runs : List Dg
+  runtime : Dg
 
-/-- **The messages of the proofs are simulated from their shapes**: of the batch's, and of the `n` runs' and links', whose masks lie one after another.
-Whatever the child's accounts, programs and transfers are, a test of all the masked messages accepts as many banks of the provers' as of the
-simulator's, which has the shapes. -/
+/-- A size of batches: how many actions one has, and the rooms of its runs, of the runtime's and of its host's. -/
+structure Tier where
+  actions : Word
+  run : Room
+  runtime : Room
+  host : Room
+
+/-- The statements that a parent checks proofs of, beside the batch's: a function of the tier, the runtime's program and what is seen. -/
+def Tier.statements (t : Tier) (rt : Stmt) (inst : Dg) (s : Seen) : List (List Word) :=
+  s.runs.map (fun r => t.run.statement (dig r)) ++
+    [t.runtime.statement (dig s.runtime), t.host.statement (hostRoot K (sparseProgDigest rt K) (rt.regsD K) (dig s.runtime) (dig (answered inst s.claims s.runs)))]
+
+/-- **What a parent sees of the runs is the tier and digests.** Two batches of one tier with as many runs, whatever ran in them, have statements of the same number of words, and a run's differ from another's in the
+root's four words alone. -/
+theorem private_l3_seen (t : Tier) (rt : Stmt) (inst : Dg) (s s' : Seen) (same : s.runs.length = s'.runs.length) :
+    (t.statements rt inst s).map List.length = (t.statements rt inst s').map List.length ∧
+      ∀ w ∈ (t.statements rt inst s).take s.runs.length, w.take 8 = (t.run.statement (dig Dg.zero)).take 8 := by
+  have len : ∀ (r : Room) (d : Dig), (r.statement d).length = 12 := fun _ _ => rfl
+  refine ⟨?_, fun w hw => ?_⟩
+  · simp only [Tier.statements, List.map_append, List.map_map, List.map_cons, List.map_nil, Function.comp_def, len, List.map_const', same]
+  · rw [Tier.statements, List.take_left' (by rw [List.length_map])] at hw
+    obtain ⟨r, _, rfl⟩ := List.mem_map.1 hw
+    rfl
+
+/-- **The messages of the proofs are simulated from their shapes**: of the batch's, and of all the others', whose masks lie one after another. Whatever the child's accounts, programs and transfers are, a test of all the
+masked messages accepts as many banks of the provers' as of the simulator's, which has the shapes; and those are a function of the rooms (`PrivateTier.plan_of_room`). -/
 theorem private_l3_views_simulated {R : Type} [LawfulCommRing R] (h2 : Char2 R) (S : List R) (hS : S.Nodup) (hall : ∀ x, x ∈ S)
     (batch : List HiddenHvzk.Shape) (runs : List (List HiddenHvzk.Shape)) (N : Nat) (hN : HiddenHvzk.next 0 (batch ++ runs.flatten) ≤ N)
     (rs : List (Block × R × Clear R)) (hb : rs.map (·.1) = HiddenHvzk.blocks 0 (batch ++ runs.flatten)) (D : List (View R) → Bool) :
@@ -525,23 +445,16 @@ theorem private_l3_views_simulated {R : Type} [LawfulCommRing R] (h2 : Char2 R) 
       ((tuples S N).filter fun l => D ((HiddenHvzk.blocks 0 (batch ++ runs.flatten)).map fun b => simView b (bankOf l))).length :=
   HiddenHvzk.views_simulated_of_shapes h2 S hS hall 0 _ N hN rs hb D
 
-/-! ## A claim without its call -/
+/-! ## Teeth -/
 
-/-- **Without the links a child's owner says what its programs did.** A leg of a private program's account whose call is of another program, or moves
-something else, is no leg under these verifiers, whatever program ran. -/
-#tooth tooth_leg_of_another_call : ∀ {args more : Nat} {inst : Dg} {be : Backend P} {c : Call} {vk : SolanaSquared.Digest} {st : LegStatement},
-    (vk ≠ wide (ofL (appKey (layout args more) c.prog)) ∨ st.after ≠ wide (ofL (commit c.after)) ∨ st.before ≠ wide (ofL (commit c.before))) →
-    (withApps args more inst be).leg vk st (.inr c) = false := by
-  intro args more inst be c vk st h
-  classical
-  refine decide_eq_false fun ⟨_, _, e₁, e₂⟩ => ?_
-  subst e₂
-  rcases h with h | h | h
-  · exact h e₁
-  · exact h rfl
-  · exact h rfl
+/-- **A claim that the judge does not take is no evidence**, whoever vouches for it. -/
+#tooth tooth_judge_refuses : ∀ {judge : SvmStatement → E → Bool} {be : Backend P} {t : Told E},
+    judge (stOf t.tx t.slot t.fee t.items) t.by_ = false → (t.discharge P).ok (H := turbo) (withJudge judge be) = false := by
+  intro judge be t h
+  have : SolanaSquared.evidenceOk (withJudge judge be) (stOf t.tx t.slot t.fee t.items) (.bytecode (.inr t.by_)) = false := h
+  simp only [Told.discharge, Discharge.ok, this, Bool.and_false]
 
-#assert_std_axioms H_words claim_turbo root_words trace_runs links_open calls_settle private_l3_svm_settles_on_public_l2 vault_gains
-  private_l3_cannot_inflate_public_l2 three_levels private_l3_views_simulated tooth_leg_of_another_call
+#assert_std_axioms dig_turbo private_l3_vouched told_ok told_hashed told_settle private_l3_svm_settles_on_public_l2 vault_gains
+  private_l3_cannot_inflate_public_l2 three_levels private_l3_seen private_l3_views_simulated tooth_judge_refuses
 
 end PanZk.Zkvm.PrivateL3

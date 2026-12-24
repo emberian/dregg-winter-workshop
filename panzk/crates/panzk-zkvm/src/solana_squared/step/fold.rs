@@ -224,7 +224,7 @@ impl FoldBook {
         if by.deposits.iter().chain(&by.exits).any(|x| x.n >= LIMIT) {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
-        let statement = batch_statement(inst, pre, &f.post, f.acts, &chain(claims), [&by.deposits, &by.exits], [f.ret0, f.fuel_out]);
+        let statement = batch_statement(inst, pre, &f.post, f.acts, &chain(claims), [&by.deposits, &by.exits], [super::FUEL, f.ret0, f.fuel_out]);
         self.program.verify(&statement, &f.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
     }
 }

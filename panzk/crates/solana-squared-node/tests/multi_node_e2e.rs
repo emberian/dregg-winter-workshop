@@ -24,13 +24,12 @@ use dsig_solana_wire::crossing::{MOVER_SEED, SHELL_SEED, SIGNER_SEED, marked};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::StreamExt as _;
-use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, insn};
 use panzk_zkvm::solana_squared::batch::Place;
 use panzk_zkvm::solana_squared::blind_seq::{self, Ballot, BlindBatch, Certificate, Committee, Phase, Reservation, SealedOrder, Vote};
 use panzk_zkvm::solana_squared::evidence::{BRIDGE_PROGRAM, Chain, Instruction, Proof, StepChain, VkDesc, World, message, release_data};
 use panzk_zkvm::solana_squared::fission::{Ask, Order};
 use panzk_zkvm::solana_squared::operator::signed_by;
-use panzk_zkvm::solana_squared::private_l3::{self, App, Called, Data, Pays};
+use panzk_zkvm::solana_squared::private_l3::{self, Pays};
 use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
 use panzk_zkvm::solana_squared::self_upgrade::{Candidates, Treasury, interface};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, NoteRecord, Offer, Opening, Owned, Spending};
@@ -67,6 +66,8 @@ mod json;
 #[allow(dead_code)]
 #[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/light.rs"]
 mod light;
+#[path = "../../panzk-zkvm/tests/private_kit/mod.rs"]
+mod private_kit;
 #[path = "multi_node/agile.rs"]
 mod agile;
 #[path = "multi_node/bounty.rs"]
@@ -814,58 +815,12 @@ fn notes_trade_and_leave(n: &Net) {
 
 // --- 3. A private child ---
 
-/// A vault in sBPF v3. Its data: lamports, units, asset, withdrawals so far, and the address that may withdraw. Its instruction: the
-/// caller's address, then `0` to pay an amount in, or `1` to take one out, of which a hundredth stays.
-fn private_vault() -> App {
-    use insn::*;
-    let v = SbpfVersion::V3;
-    // The instruction's data begins 10,416 bytes into the input: a header, 64 bytes of data and the room to grow.
-    let (caller, op, amount) = (10_416i16, 10_448i16, 10_456i16);
-    let refuse = 40;
-    let mut code = vec![
-        mov64_reg(6, 1),
-        ldxdw(v, 2, 6, op),
-        ldxdw(v, 3, 6, amount),
-        ldxdw(v, 4, 6, 96),
-        ldxdw(v, 9, 6, 120),
-        jne_imm(2, 0, 5),
-        add64_reg(4, 3),
-        jlt_reg(4, 3, refuse - 8),
-        stxdw(v, 6, 4, 96),
-        mov64_imm(0, 0),
-        exit(),
-    ];
-    for i in 0..4 {
-        let at = code.len() as i16;
-        code.extend([ldxdw(v, 7, 6, caller + 8 * i), ldxdw(v, 8, 6, 128 + 8 * i), jne_reg(7, 8, refuse - (at + 3))]);
-    }
-    let at = code.len() as i16;
-    code.extend([
-        jgt_reg(3, 4, refuse - (at + 1)),
-        mov64_reg(5, 3),
-        div64_imm(v, 5, 100),
-        stxdw(v, 10, 5, -8),
-        ldxdw(v, 7, 10, -8),
-        sub64_reg(3, 7),
-        sub64_reg(4, 3),
-        stxdw(v, 6, 4, 96),
-        add64_imm(9, 1),
-        stxdw(v, 6, 9, 120),
-        mov64_imm(0, 0),
-        exit(),
-    ]);
-    code.resize(refuse as usize, exit());
-    code.extend([mov64_imm(0, 1), exit()]);
-    App::new(code)
-}
-
 fn a_private_child_settles(n: &Net, alice: &SigningKey) {
     let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
     let a = account_of(alice);
-    let app = private_vault();
-    let (keys, who, vault): (_, Root, Root) = (Keys::new([77; 32]), [0xa11ce, 0x5a17, 7, 8], [0x7a017, 0x5a18, 9, 10]);
-    let mut data: Data = [0, 0, 0, 0, who[0], who[1], who[2], who[3]];
-    let l3 = Ledger::genesis(vec![(who, step::account(&keys.vk(), &[0x5ec, 1, 2, 3])), (vault, private_l3::account(&app, &data))], &[]).unwrap();
+    let mut kit = private_kit::Kit::new(512);
+    let who = kit.user;
+    let l3 = Ledger::genesis(kit.genesis(), &[]).unwrap();
     // Its key is of its code, its account's address of the key, and its name of the address.
     let child_at = |id| StepChain { id, profile: n.chain.profile, solana: None, floors: None };
     let child_vk = vk_of(&VkDesc::PrivateStep(child_at([0; 50]).code(&World::default()).unwrap()));
@@ -883,10 +838,9 @@ fn a_private_child_settles(n: &Net, alice: &SigningKey) {
     let paid_in = vec![panzk_zkvm::solana_squared::Deposit::value(2_000_000, wide(&who)).crossing().unwrap()];
     let mut c = Batch::new(inner, &l3);
     c.deposit(who, 2_000_000).unwrap();
-    c.tick();
     let (salt, order) = (private_l3::settle_salt(&paid_in, 1), vec![a, child_key]);
     let tx = tx_of(&salt, &[], order.iter().copied());
-    let (leg, l3) = private_l3::prove(&child, c, &[], paid_in, vec![], 1, Opening { exits: vec![], keys: order }, [21; 32]).unwrap();
+    let (leg, l3) = private_l3::prove(&child, 0, c, 0, &[], paid_in, vec![], 1, Opening { exits: vec![], keys: order }, [21; 32]).unwrap();
     let leg = wire(leg);
     let had = n.shown(&a).lamports;
     n.act(|slot| {
@@ -902,38 +856,27 @@ fn a_private_child_settles(n: &Net, alice: &SigningKey) {
     });
     assert_eq!((n.shown(&a).lamports, n.shown(&child_key).lamports), (had - 2_000_000, 2_000_000));
 
-    // Inside, the user pays into the program's vault and takes some out, and buys from the public pool for a shielded note.
+    // Inside, the user buys shares of a vault, whose program invokes that of the shares, and buys from the public pool for a shielded note.
     let buyer = [0x43; 32];
     let buy = Buy {
         pool: env.shielded.pool, asset: env.amm.asset, lamports: 600_000, least: 1, fee: 5_000, until: n.still().1 + 50,
         owner: amm::owner_of(&buyer, &[0; 32]), salt: [0x33; 24], shielded: env.notes,
     };
     let mut c = Batch::new(inner, &l3);
-    let mut called = Vec::new();
     let out = Pays::Order(buy).exit().unwrap();
-    for (i, (args, exits)) in [([0, 1_234_567], vec![]), ([1, 1_000_000], vec![out])].into_iter().enumerate() {
-        let call = app.call(vault, who, args, &data).unwrap();
-        let salt: Root = std::array::from_fn(|k| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(4 * i as u64 + k as u64 + 1));
-        let tx = tx_of(&salt, &exits, [who, vault].into_iter());
-        let gone: i64 = exits.iter().map(|e| e.n as i64).sum();
-        let (moves, com) = (Moves::lamports(-call.moves().lamports - gone), [i as u64, 0x5ec, 1, 1]);
-        let m = c.leg_digest(&tx, &who, &com, &moves).unwrap();
-        let nonce = c.ledger().get(&who).unwrap().as_vk().unwrap().nonce;
-        let mine = StepLeg { key: who, commitment: com, moves, auth: Auth::Signed(keys.sign(nonce, &m).unwrap()) };
-        let theirs = StepLeg { key: vault, commitment: private_l3::commit(&call.after), moves: call.moves(), auth: Auth::Claimed };
-        c.transaction(&Transaction { salt, legs: vec![mine, theirs], exits: exits.clone(), ..Transaction::default() }).unwrap();
-        data = call.after;
-        called.push(Called { call, salt, exits });
-    }
+    let slot = c.ledger().slot;
+    let m = kit.message(0, 234_567, 40, &[out]);
+    let performed = kit.perform(m.clone(), kit.cost(234_567, &[out])).unwrap();
+    kit.enter(&mut c, &m, &performed);
     let t = Instant::now();
     let opening = Opening { exits: vec![], keys: vec![child_key, env.notes, env.pool] };
-    let (leg, after) = private_l3::prove(&child, c, &called, vec![], vec![Pays::Order(buy)], 2, opening, [22; 32]).unwrap();
-    println!("a private child: two sBPF calls proved in {:.2?}, {:?} bytes of batch, runs and links", t.elapsed(), leg.proof_bytes());
+    let (leg, after) = private_l3::prove(&child, 0, c, slot, &[performed], vec![], vec![Pays::Order(buy)], 2, opening, [22; 32]).unwrap();
+    println!("a private child: two sBPF programs, one invoking the other, proved in {:.2?}, {:?} bytes of batch, runs, runtime and host", t.elapsed(), leg.proof_bytes());
     // Nothing of its accounts, program or amounts is in what the parent gets.
-    let (words, hidden) = (leg.public_words(), [&who[..2], &vault[..2], &app.vk(), &keys.vk(), &[1_234_567, 990_000, data[0]]].concat());
+    let (words, hidden) = (leg.public_words(), kit.secrets());
     assert!(hidden.iter().all(|w| !words.contains(w)));
     let mut bent = leg.clone();
-    bent.calls.swap(0, 1);
+    bent.runs.swap(0, 1);
     let settle = |leg: String| MempoolAction::PrivateL3Settle {
         child_account: child_key, funder_account: None, funder_auth_hex: None, funder_signer_pubkey_hex: None, private_leg_wire_hex: leg,
     };

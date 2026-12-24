@@ -117,13 +117,16 @@ def tapeChain : Dig := cellChain H (domCalls, 0#64, 0#64, 0#64) (tapeCells st.ta
 def tapeDigest : Dig := H (tapeChain st H) (callsBlock (tapeChain st H) (BitVec.ofNat 64 (tapeCells st.tape).length)).2
 def numTouched : Word := BitVec.ofNat 64 st.dict.length
 
-/-- **The settled root the verifier computes.** -/
-def sparseRoot : Dig :=
+/-- The root before the salt. -/
+def openRoot : Dig :=
   sparseRootOf H (sparseProgDigest st H) (st.regsD H) (touchedDigest st H) (tapeDigest st H) st.exitCode st.cuUsed (numTouched st)
 
+/-- **The settled root**, under a salt that whoever proves the run picks. A verifier who knows the run computes it. -/
+def sparseRoot (salt : Dig) : Dig := H (openRoot st H) salt
+
 /-- The blocks it hashes for that. -/
-def sparseBlocks : List Payload :=
-  sparseRootBlocks H (sparseProgDigest st H) (st.regsD H) (touchedDigest st H) (tapeDigest st H) st.exitCode st.cuUsed (numTouched st) ++
+def sparseBlocks (salt : Dig) : List Payload :=
+  (openRoot st H, salt) :: sparseRootBlocks H (sparseProgDigest st H) (st.regsD H) (touchedDigest st H) (tapeDigest st H) st.exitCode st.cuUsed (numTouched st) ++
     (progBlocks st H ++ (regsBlocks H st.regs st.stackLen st.heapLen st.inputLen st.height ++ (rowBlocks H 0 zeroD st.dict ++
       (callsBlock (tapeChain st H) (BitVec.ofNat 64 (tapeCells st.tape).length) ::
         cellBlocks H (domCalls, 0#64, 0#64, 0#64) (tapeCells st.tape)))))

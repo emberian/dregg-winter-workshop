@@ -9,119 +9,23 @@
 use super::SbpfShardInput;
 use super::cpi::SbpfCallRecord;
 use super::syscalls::{is_derivation, on_curve};
-
-/// A number below 2^256, the least word first.
-type N = [u64; 4];
-
-/// `2^255 - 19`.
-const P: N = [u64::MAX - 18, u64::MAX, u64::MAX, u64::MAX >> 1];
-/// `-121665 / 121666`.
-const D: N = [0x75eb_4dca_1359_78a3, 0x0070_0a4d_4141_d8ab, 0x8cc7_4079_7779_e898, 0x5203_6cee_2b6f_fe73];
+use private_runtime::curve;
 
 /// A root for each digest of a search, in its order; the last is of one that is no point.
 pub type Roots = Vec<[u8; 32]>;
 
-fn sub(a: &N, b: &N) -> (N, bool) {
-    let mut borrow = false;
-    let r = std::array::from_fn(|i| {
-        let (x, c) = a[i].overflowing_sub(b[i]);
-        let (x, e) = x.overflowing_sub(borrow as u64);
-        borrow = c || e;
-        x
-    });
-    (r, borrow)
-}
-
-/// The least number that is `a` modulo `P`.
-fn least(mut a: N) -> N {
-    // `a` is less than three of `P`.
-    while let (r, false) = sub(&a, &P) {
-        a = r;
-    }
-    a
-}
-
-/// `a b + c` modulo `P`.
-fn mul_add(a: &N, b: &N, c: u64) -> N {
-    let mut w = [0u64; 8];
-    for i in 0..4 {
-        let mut carry = 0u128;
-        for j in 0..4 {
-            carry += w[i + j] as u128 + a[i] as u128 * b[j] as u128;
-            w[i + j] = carry as u64;
-            carry >>= 64;
-        }
-        w[i + 4] = carry as u64;
-    }
-    // 2^256 is 38. What is over the first four words is below 2^64 after one round, and nothing after three.
-    let (mut r, mut high): (N, N) = (std::array::from_fn(|i| w[i]), std::array::from_fn(|i| w[4 + i]));
-    let mut more = c as u128;
-    for _ in 0..3 {
-        for i in 0..4 {
-            more += r[i] as u128 + 38 * high[i] as u128;
-            r[i] = more as u64;
-            more >>= 64;
-        }
-        (high, more) = ([more as u64, 0, 0, 0], 0);
-    }
-    debug_assert_eq!(high, [0; 4]);
-    least(r)
-}
-
-/// `a` to the power `2^k - m`, the exponents that the roots need.
-fn pow(a: &N, k: u32, m: u64) -> N {
-    let e = sub(&std::array::from_fn(|i| if i as u32 == k / 64 { 1 << (k % 64) } else { 0 }), &[m, 0, 0, 0]).0;
-    (0..256).rev().fold([1, 0, 0, 0], |r, i| {
-        let r = mul_add(&r, &r, 0);
-        if e[i / 64] >> (i % 64) & 1 == 1 { mul_add(&r, a, 0) } else { r }
-    })
-}
-
-/// A root of `a`, if it has one: `a^((P + 3) / 8)`, or that by a root of -1.
-fn root(a: &N) -> Option<N> {
-    let r = pow(a, 252, 2);
-    let i = pow(&[2, 0, 0, 0], 253, 5);
-    [r, mul_add(&r, &i, 0)].into_iter().find(|r| mul_add(r, r, 0) == *a)
-}
-
-/// `(y² - 1)(d y² + 1)`, which is a square when there is a point with this `y` (Lean `side`).
-fn side(h: &[u8; 32]) -> N {
-    let mut y: N = std::array::from_fn(|i| u64::from_le_bytes(h[8 * i..8 * i + 8].try_into().expect("8 bytes")));
-    y[3] &= u64::MAX >> 1;
-    let y2 = mul_add(&y, &y, 0);
-    let less = if y2 == [0; 4] { sub(&P, &[1, 0, 0, 0]).0 } else { sub(&y2, &[1, 0, 0, 0]).0 };
-    mul_add(&less, &mul_add(&D, &y2, 1), 0)
-}
-
-fn twice(t: &N) -> N {
-    mul_add(t, &[2, 0, 0, 0], 0)
-}
-
-fn words(b: &[u8; 32]) -> N {
+fn words(b: &[u8; 32]) -> [u64; 4] {
     std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")))
 }
 
-fn bytes(n: &N) -> [u8; 32] {
-    n.map(u64::to_le_bytes).as_flattened().try_into().expect("32 bytes")
-}
-
 /// What shows whether `h` is a point.
-fn shown_by(h: &[u8; 32]) -> Option<[u8; 32]> {
-    let t = side(h);
-    root(&if on_curve(h) { t } else { twice(&t) }).map(|r| bytes(&r))
+pub(crate) fn shown_by(h: &[u8; 32]) -> Option<[u8; 32]> {
+    curve::shown_by(&words(h), on_curve(h)).map(|r| r.map(u64::to_le_bytes).as_flattened().try_into().expect("32 bytes"))
 }
 
-/// Whether `h` is a point, as `r` shows (Lean `shows`); `None` when it shows nothing.
+/// Whether `h` is a point, as `r` shows; `None` when it shows nothing.
 fn shows(h: &[u8; 32], r: &[u8; 32]) -> Option<bool> {
-    let (t, r) = (side(h), words(r));
-    let s = mul_add(&r, &r, 0);
-    if s == t {
-        Some(true)
-    } else if s == twice(&t) {
-        Some(false)
-    } else {
-        None
-    }
+    curve::shows(&words(h), &words(r))
 }
 
 /// The roots for the record `r` of a run of `input`.
@@ -149,8 +53,9 @@ mod tests {
     #[test]
     fn a_root_decides_as_the_runtime() {
         let mut seen = [0; 2];
-        let edge = |y: N| bytes(&y);
-        let edges = [[0; 4], [1, 0, 0, 0], [2, 0, 0, 0], sub(&P, &[1, 0, 0, 0]).0, P, [u64::MAX - 17, u64::MAX, u64::MAX, u64::MAX >> 1], [u64::MAX; 4]].map(edge);
+        let edge = |y: [u64; 4]| y.map(u64::to_le_bytes).as_flattened().try_into().unwrap();
+        let near = |low| [low, u64::MAX, u64::MAX, u64::MAX >> 1];
+        let edges = [[0; 4], [1, 0, 0, 0], [2, 0, 0, 0], near(u64::MAX - 19), near(u64::MAX - 18), near(u64::MAX - 17), [u64::MAX; 4]].map(edge);
         for h in (0..400u32).map(|i| Sha256::digest(i.to_le_bytes()).into()).chain(edges) {
             let r = shown_by(&h).expect("a root");
             assert_eq!(shows(&h, &r), Some(on_curve(&h)), "{h:?}");

@@ -30,7 +30,7 @@ use panzk_zkvm::solana_squared::bounty;
 use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, StepProof, VkDesc};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, Pool, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
 use panzk_zkvm::solana_squared::operator;
-use panzk_zkvm::solana_squared::private_l3::{HiddenCall, HiddenRun, Pays, PrivateLeg};
+use panzk_zkvm::solana_squared::private_l3::{Hidden, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
     Buy, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
@@ -1192,21 +1192,14 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         Proof::PrivateStep(pl) => {
             w.u8(6);
             w.fixed(&pl.chain);
+            w.u8(pl.tier);
             w.root(&pl.batch.post);
-            w.u64(pl.batch.acts);
             w.root(&pl.batch.claims);
-            w.u64(pl.batch.ret0);
-            w.u64(pl.batch.fuel_out);
             w.bytes(&pl.batch.proof.to_bytes());
-            w.u32(pl.calls.len() as u32);
-            for c in &pl.calls {
-                w.root(&c.run.root);
-                w.u64(c.run.fuel_limit);
-                w.u64(c.run.ret0);
-                w.u64(c.run.fuel_out);
-                w.bytes(&c.run.proof.to_bytes());
-                w.root(&c.claims);
-                w.bytes(&c.link.to_bytes());
+            w.u32(pl.runs.len() as u32);
+            for h in pl.runs.iter().chain([&pl.runtime, &pl.host]) {
+                w.root(&h.root);
+                w.bytes(&h.proof.to_bytes());
             }
             w.u32(pl.deposits.len() as u32);
             pl.deposits.iter().for_each(|x| w.fixed(&x.to_bytes()));
@@ -1579,31 +1572,15 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         20 => Proof::Collection(Box::new(CollectionLeg::from_bytes(r.slice(4 << 20)?)?)),
         6 => {
             let chain = r.fixed::<50>()?;
-            let batch = HiddenBatch {
-                post: r.root()?,
-                acts: r.u64()?,
-                claims: r.root()?,
-                ret0: r.u64()?,
-                fuel_out: r.u64()?,
-                proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)?,
-            };
+            let tier = r.u8()?;
+            let batch = HiddenBatch { post: r.root()?, claims: r.root()?, proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)? };
             let nc = r.u32()? as usize;
             if nc > 256 {
                 return None;
             }
-            let mut calls = Vec::with_capacity(nc);
-            for _ in 0..nc {
-                let run = HiddenRun {
-                    root: r.root()?,
-                    fuel_limit: r.u64()?,
-                    ret0: r.u64()?,
-                    fuel_out: r.u64()?,
-                    proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)?,
-                };
-                let claims = r.root()?;
-                let link = SlabCircuitProof::from_bytes(r.slice(16 << 20)?)?;
-                calls.push(HiddenCall { run, claims, link });
-            }
+            let mut hidden = || Some(Hidden { root: r.root()?, proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)? });
+            let runs = (0..nc).map(|_| hidden()).collect::<Option<Vec<_>>>()?;
+            let (runtime, host) = (hidden()?, hidden()?);
             let nd = r.u32()? as usize;
             if nd > 1024 {
                 return None;
@@ -1628,8 +1605,11 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             let opening = read_tx_opening(r)?;
             Proof::PrivateStep(Box::new(PrivateLeg {
                 chain,
+                tier,
                 batch,
-                calls,
+                runs,
+                runtime,
+                host,
                 deposits,
                 pays,
                 nonce,

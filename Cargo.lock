@@ -5486,6 +5486,7 @@ dependencies = [
  "panzk-zkvm",
  "pqtr-core",
  "pqtr-sched",
+ "private-runtime",
  "sha2 0.10.9",
  "sha3 0.10.9",
  "solana-account",
@@ -6151,6 +6152,14 @@ dependencies = [
  "primefield",
  "serdect",
  "wnaf",
+]
+
+[[package]]
+name = "private-runtime"
+version = "0.1.0"
+dependencies = [
+ "dsig-solana-wire",
+ "sha2 0.10.9",
 ]
 
 [[package]]

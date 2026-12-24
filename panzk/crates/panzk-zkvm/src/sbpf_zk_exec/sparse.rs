@@ -16,7 +16,7 @@ use super::{
     SBPF_MAX_SEM_FUEL, SbpfExecutionTrace, SbpfLayout, SbpfShardInput, SbpfVersion, SbpfZkError, SparseBoundarySlot, all_ram_ops,
     build_shard_rmw_records, decode_slot, derive_sbpf_seed, opcode_controls, pad_even_cell, recorded_calls, rodata_words, trace_run,
 };
-use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmProgram, SemVmStatement, SemVmZkProof};
+use crate::sem_vm::{CondSClkEnvelope, SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof};
 use crate::ts12;
 
 /// The book of `PanZk.Zkvm.SbpfSparse.sparseCallBook`, `sbpf_zk_exec_sparse.sembook`.
@@ -284,13 +284,16 @@ pub struct SparsePublicIo {
     pub cu_used: u64,
     /// [`tape_digest`] of the run's call records.
     pub calls_digest: [u64; 4],
+    /// What the root is under. Zeros where the run is shown; 256 random bits where only its root is.
+    pub salt: [u64; 4],
 }
 
 impl SparsePublicIo {
     pub fn settled_root(&self) -> [u64; 4] {
         let run = hash(&join(self.prog_digest, self.init_regs_digest));
         let world = hash(&join(self.words_digest, self.calls_digest));
-        hash(&join(hash(&join(run, world)), [DOM_SPARSE, self.exit_code, self.cu_used, self.words]))
+        let open = hash(&join(hash(&join(run, world)), [DOM_SPARSE, self.exit_code, self.cu_used, self.words]));
+        hash(&join(open, self.salt))
     }
 }
 
@@ -334,11 +337,11 @@ pub fn pinned_sbpf_zk_exec_sparse_program() -> Result<&'static SemVmProgram, Sbp
     Ok(PROG.get_or_init(|| parsed))
 }
 
-/// The arena of a run (Lean `sparseEntrySrc` reads its header, cells `0..=28`), and a bound of the lanes it takes.
+/// The arena of a run (Lean `sparseEntrySrc` reads its header, cells `0..=30`), and a bound of the lanes it takes.
 pub(super) fn arena(
-    input: &SbpfShardInput, trace: &SbpfExecutionTrace, records: &[[u64; 4]], image: &SparseProgramImage,
+    input: &SbpfShardInput, trace: &SbpfExecutionTrace, records: &[[u64; 4]], image: &SparseProgramImage, salt: &[u64; 4],
 ) -> Result<(Vec<u64>, u64), SbpfZkError> {
-    let mut arena = vec![0u64; 58];
+    let mut arena = vec![0u64; 62];
     let mut table = |cells: &mut dyn Iterator<Item = u64>| {
         let at = pad_even_cell(&mut arena);
         arena.extend(cells);
@@ -375,6 +378,7 @@ pub(super) fn arena(
         pcs, open.entries.len() as u64, TRAP_D, 0, heads, open.heads.len() as u64, image.code_tag(), image.ro_tag(), open.ro_row,
         open.first_leaf, open.win_len, open.start,
     ]);
+    arena[58..62].copy_from_slice(salt);
     arena.resize(arena.len() + 32, 0);
 
     // The entry's lanes, the opcode table's, the program's, two for each instruction, one for each record, and what the
@@ -388,13 +392,28 @@ pub(super) fn arena(
 pub fn execute_sparse_run(
     input: &SbpfShardInput, image: &SparseProgramImage,
 ) -> Result<(SbpfExecutionTrace, SparsePublicIo, SemExecution), SbpfZkError> {
+    execute_under(input, image, [0; 4], |book, fuel, arena| book.execute(0, 0, 0, fuel, [0; 4], arena))
+}
+
+/// The same for a proof that says no more of the run than that it fits `room`: the root is under `salt`, and is all of the
+/// statement that is not a function of `room`.
+pub fn execute_padded_run(
+    input: &SbpfShardInput, image: &SparseProgramImage, room: &CondSClkEnvelope, salt: [u64; 4],
+) -> Result<(SbpfExecutionTrace, SparsePublicIo, SemExecution), SbpfZkError> {
+    execute_under(input, image, salt, |book, _, arena| book.execute_in(room, &[], [0; 4], arena))
+}
+
+fn execute_under(
+    input: &SbpfShardInput, image: &SparseProgramImage, salt: [u64; 4],
+    execute: impl FnOnce(&SemVmProgram, u64, Vec<u64>) -> Result<SemExecution, SemVmError>,
+) -> Result<(SbpfExecutionTrace, SparsePublicIo, SemExecution), SbpfZkError> {
     if !image.fits(input) {
         return Err(SbpfZkError::PublicIoMismatch("the image is of another program"));
     }
     let mut trace = trace_run(input)?;
     trace.prog_digest = image.digest(&input.layout);
     let records = build_shard_rmw_records(&trace.slots, &all_ram_ops(input, &trace)?, &input.layout)?;
-    let (arena, fuel) = arena(input, &trace, &records, image)?;
+    let (arena, fuel) = arena(input, &trace, &records, image, &salt)?;
     let io = SparsePublicIo {
         version: input.version,
         prog_digest: trace.prog_digest,
@@ -404,8 +423,9 @@ pub fn execute_sparse_run(
         exit_code: trace.exit_code,
         cu_used: trace.cu_used,
         calls_digest: tape_digest(&recorded_calls(&trace)),
+        salt,
     };
-    let exec = pinned_sbpf_zk_exec_sparse_program()?.execute(0, 0, 0, fuel, [0; 4], arena)?;
+    let exec = execute(pinned_sbpf_zk_exec_sparse_program()?, fuel, arena)?;
     if exec.statement.outcome != SemOutcome::Ok {
         return Err(SbpfZkError::CircuitTrapped(exec.statement.outcome));
     }

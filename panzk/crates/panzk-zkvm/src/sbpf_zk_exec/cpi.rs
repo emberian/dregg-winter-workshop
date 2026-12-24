@@ -26,7 +26,7 @@ use super::{
     SYSVAR_RENT_ID, SBPF_MM_HEAP_START, SBPF_MM_INPUT_START, SBPF_MM_STACK_START, SbpfLayout, SbpfShardInput, SbpfZkError,
 };
 use crate::ts12;
-use dsig_solana_wire::crossing::{SYSTEM_UNITS, System, may_own};
+use dsig_solana_wire::crossing::{SYSTEM_UNITS, System, may_own, strict_elf};
 
 /// `sol_invoke_signed_c`.
 pub const INVOKE_SIGNED_C: u32 = 0xa22b_9c85;
@@ -792,6 +792,13 @@ pub fn record(
     Ok((record, txn))
 }
 
+/// The addresses that the seeds in an invocation's record derive of `program`, in order.
+pub(crate) fn signers_of(r: &SbpfCallRecord, program: &Key) -> Res<Vec<Key>> {
+    let now = r.reads.iter().map(|x| x.1.clone()).collect();
+    let mut mem = Mem { whole: None, reads: r.reads.clone(), now, writes: Vec::new() };
+    translate_signers(&mut mem, r.args[3], r.args[4], program)
+}
+
 /// The accounts after the invocation a record describes, when it is one the runtime makes with this callee.
 pub fn join(caller: &Caller<'_>, r: &SbpfCallRecord, callee: &mut Callee<'_>) -> Res<Txn> {
     let c = is_c(r.number)?;
@@ -854,7 +861,7 @@ fn is_c(number: u32) -> Res<bool> {
 }
 
 /// Lean `readSlice`: the bytes at `va`, all in one region.
-fn guest_slice(l: &SbpfLayout, ro: &[u8], ram: &BTreeMap<u64, u64>, va: u64, n: u64) -> Option<Vec<u8>> {
+pub(super) fn guest_slice(l: &SbpfLayout, ro: &[u8], ram: &BTreeMap<u64, u64>, va: u64, n: u64) -> Option<Vec<u8>> {
     let within = |base: u64, len: u64| va >= base && (va - base).checked_add(n).is_some_and(|e| e <= len);
     let stack = if l.gaps {
         va >= SBPF_MM_STACK_START && {
@@ -888,6 +895,13 @@ pub struct Program {
 impl Program {
     pub fn new(version: super::SbpfVersion, code: Vec<u64>, entry: usize, rodata: Vec<u8>) -> Self {
         Self { version, code, entry, rodata, image: OnceLock::new() }
+    }
+
+    /// A program of the third version, as `cargo build-sbf --arch v3` writes it. `None` for a file that the loader does not take.
+    pub fn from_elf(elf: &[u8]) -> Option<Self> {
+        let (code, rodata, entry) = strict_elf(elf)?;
+        let code = code.chunks(8).map(|w| u64::from_le_bytes(w.try_into().expect("eight bytes"))).collect();
+        Some(Self::new(super::SbpfVersion::V3, code, entry as usize, rodata.to_vec()))
     }
 
     /// The program's tree, made at the first run proved or checked and kept: nothing changes a program after

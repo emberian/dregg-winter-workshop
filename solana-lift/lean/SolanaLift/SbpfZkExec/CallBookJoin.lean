@@ -206,15 +206,15 @@ theorem callBook_invoking_refines {mem : SemBookWP.Heap} {sponge : SemBookWP.Spo
   (callBook_run_sound hH st sized hfuel h hroot).imp (proved_invoking_refines r) id
 
 /-- **An execution of the sparse sBPF book is `Svm.bpfExecute`**, by the same statement: the book opens the part of the
-program the run touches, and its root is over the program's Merkle tree (`sparseRoot`). -/
+program the run touches, and its root is over the program's Merkle tree and a salt (`sparseRoot`). -/
 theorem sparseCallBook_invoking_refines {mem : SemBookWP.Heap} {sponge : SemBookWP.SpongeRel}
     {H : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig} (hH : IsHash H sponge) (sized : st.Sized)
     {a0 a1 fi ret fo : Word} (hfuel : fi.toNat < 2 ^ 31)
     (h : SemVmRefine.BookSem SbpfSparse.sparseCallBook mem sponge ⟨0#64, a0, a1, fi, ret, fo, 0#64, []⟩)
-    (hroot : rec4 mem ret = SbpfSparseSound.sparseRoot st H) (r : StatesRun env free rc t instr cu sr st budget tape last) :
+    {salt : SbpfWordSem.Dig} (hroot : rec4 mem ret = SbpfSparseSound.sparseRoot st H salt) (r : StatesRun env free rc t instr cu sr st budget tape last) :
     (∃ s', bpfExecute (executeInstrN (free + 1) env) env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
         returned env.features sr.preLens instr (st.cfg budget) last.txn s' ∧
-      Ends st (entryBytes env rc sr st budget) s') ∨ Clash H sponge (SbpfSparseSound.sparseBlocks st H) :=
+      Ends st (entryBytes env rc sr st budget) s') ∨ Clash H sponge (SbpfSparseSound.sparseBlocks st H salt) :=
   (SbpfSparseSound.sparseCallBook_run_sound hH st sized hfuel h hroot).imp (proved_invoking_refines r) id
 
 end

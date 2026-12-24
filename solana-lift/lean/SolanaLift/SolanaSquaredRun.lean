@@ -286,16 +286,17 @@ structure BookRun (H : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig) 
   fuelIn : Word
   ret : Word
   fuelOut : Word
+  salt : SbpfWordSem.Dig
   hash : IsHash H sponge
   sized : st.Sized
   fuel : fuelIn.toNat < 2 ^ 31
   ran : SemVmRefine.BookSem SbpfSparse.sparseCallBook mem sponge ⟨0#64, a0, a1, fuelIn, ret, fuelOut, 0#64, []⟩
-  root : rec4 mem ret = SbpfSparseSound.sparseRoot st H
+  root : rec4 mem ret = SbpfSparseSound.sparseRoot st H salt
 
 variable {H : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig}
 
 /-- A block one of the executions hashed collides with one of its verifier's. -/
-def SomeBroken (runs : List (BookRun H)) : Prop := ∃ b ∈ runs, Clash H b.sponge (SbpfSparseSound.sparseBlocks b.st H)
+def SomeBroken (runs : List (BookRun H)) : Prop := ∃ b ∈ runs, Clash H b.sponge (SbpfSparseSound.sparseBlocks b.st H b.salt)
 
 /-- Every execution's statement is proved, or one is broken. -/
 theorem all_proved : ∀ runs : List (BookRun H), (∀ st ∈ runs.map (·.st), st.Proves) ∨ SomeBroken runs

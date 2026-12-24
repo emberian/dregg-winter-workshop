@@ -1,0 +1,13 @@
+[package]
+name = "private-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "The runtime of a private instance as a program: it checks the runs of a transaction, their invocations and accounts, and names the claims they answer."
+
+[dependencies]
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

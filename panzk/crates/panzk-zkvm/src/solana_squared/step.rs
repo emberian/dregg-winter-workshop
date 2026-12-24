@@ -62,7 +62,7 @@ use tree::Tree;
 
 use super::{Account, Balances, Digest, NATIVE, VkAccount};
 use crate::bushel_host::digest50;
-use crate::sem_vm::{HashSpongeKind, SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, StateAbi};
+use crate::sem_vm::{CondSClkEnvelope, HashSpongeKind, SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof, StateAbi};
 
 /// Lean `Dg`: four words.
 pub type Root = [u64; 4];
@@ -960,6 +960,37 @@ impl Batch {
         Ok(exec)
     }
 
+    /// Ticks, until the batch has `actions` of them, so that their number tells nothing.
+    pub fn pad(&mut self, actions: u64) -> Result<(), StepError> {
+        if self.acts > actions {
+            return Err(StepError::Shape("more actions than are allowed"));
+        }
+        while self.acts < actions {
+            self.tick();
+        }
+        Ok(())
+    }
+
+    /// The batch's run in `room`.
+    pub fn execute_in(&self, room: &CondSClkEnvelope) -> Result<SemExecution, StepError> {
+        let exec = step_book().execute_in(room, &self.inst, self.pre, self.arena())?;
+        if exec.statement.outcome != SemOutcome::Ok {
+            return Err(StepError::Refused);
+        }
+        if exec.statement.settled_root != self.ledger.root() {
+            return Err(StepError::Shape("a ledger that is not the one the program leaves"));
+        }
+        Ok(exec)
+    }
+
+    /// Close the batch by a proof that shows its size to be `room`, whatever it has.
+    pub fn prove_in(self, room: &CondSClkEnvelope, profile: BinZkProfile, entropy: [u8; 32]) -> Result<(BatchZk, Ledger), StepError> {
+        let exec = self.execute_in(room)?;
+        let proof = step_book().prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, Destination::Offchain, room), entropy))?;
+        let s = room.quantize_statement(step_book(), &exec.statement);
+        Ok((BatchZk { post: s.settled_root, acts: self.acts, claims: self.claims, ret0: s.ret0, fuel_out: s.fuel_out, proof }, self.ledger))
+    }
+
     /// Close the batch: its proof and the ledger after it.
     pub fn prove(self, profile: BinZkProfile, entropy: [u8; 32]) -> Result<(BatchZk, Ledger), StepError> {
         let exec = self.run()?;
@@ -1138,29 +1169,30 @@ impl BatchZk {
     /// What its proof is of; `None` when a claim is of an account the program does not keep.
     fn statement(&self, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing]) -> Option<SemVmStatement> {
         let claims = self.claims_digest(inst)?;
-        Some(batch_statement(inst, pre, &self.post, self.acts, &claims, [deposits, exits], [self.ret0, self.fuel_out]))
+        Some(batch_statement(inst, pre, &self.post, self.acts, &claims, [deposits, exits], [FUEL, self.ret0, self.fuel_out]))
     }
 
     fn claims_digest(&self, inst: &Root) -> Option<Root> {
         Some(chain(&self.claims.iter().map(|c| c.digest(inst)).collect::<Option<Vec<_>>>()?))
     }
 
-    /// The batch with its claims' digest in their place.
+    /// The batch with its claims' digest in their place, and without what its room says ([`Batch::prove_in`]).
     pub fn hide(self, inst: &Root) -> Option<HiddenBatch> {
         let claims = self.claims_digest(inst)?;
-        Some(HiddenBatch { post: self.post, acts: self.acts, claims, ret0: self.ret0, fuel_out: self.fuel_out, proof: self.proof })
+        Some(HiddenBatch { post: self.post, claims, proof: self.proof })
     }
 }
 
-/// What a batch's proof states: the digest of its claims, its flows in and out, and the run's result and fuel.
+/// What a batch's proof states: the digest of its claims, its flows in and out, and the run's fuel, result and fuel left.
 fn batch_statement(
-    inst: &Root, pre: &Root, post: &Root, acts: u64, claims: &Root, [deposits, exits]: [&[Crossing]; 2], [ret0, fuel_out]: [u64; 2],
+    inst: &Root, pre: &Root, post: &Root, acts: u64, claims: &Root, [deposits, exits]: [&[Crossing]; 2],
+    [fuel_limit, ret0, fuel_out]: [u64; 3],
 ) -> SemVmStatement {
     SemVmStatement {
         entry_region: 0,
         arg0: 0,
         arg1: 0,
-        fuel_limit: FUEL,
+        fuel_limit,
         pre_root: *pre,
         ret0,
         fuel_out,
@@ -1171,26 +1203,28 @@ fn batch_statement(
     }
 }
 
-/// A proved batch whose claims its receiver does not see ([`super::private_l3`]).
+/// A batch proved in a room, whose claims its receiver does not see ([`super::private_l3`]).
 #[derive(Clone, Debug)]
 pub struct HiddenBatch {
     pub post: Root,
-    pub acts: u64,
     /// The digest of the claims' digests.
     pub claims: Root,
-    pub ret0: u64,
-    pub fuel_out: u64,
     pub proof: SemVmZkProof,
 }
 
 impl HiddenBatch {
-    /// [`verify_batch_zk`]. The caller has still to be shown what the claims are answered by.
-    pub fn verify(&self, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile) -> Result<(), SemVmError> {
+    /// [`verify_batch_zk`] of a batch of `actions` proved in `room`. The caller has still to be shown what the claims are answered by.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_in(
+        &self, room: &'static CondSClkEnvelope, actions: u64, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile,
+    ) -> Result<(), SemVmError> {
         if deposits.iter().chain(exits).any(|x| x.n >= LIMIT) {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
-        let st = batch_statement(inst, pre, &self.post, self.acts, &self.claims, [deposits, exits], [self.ret0, self.fuel_out]);
-        crate::checked::vm(step_book(), &st, &self.proof, profile, None)
+        let fuel = room.resolved_fuel_bucket(step_book()).fuel_envelope;
+        let last = super::private_l3::tier::last_cell(room);
+        let st = batch_statement(inst, pre, &self.post, actions, &self.claims, [deposits, exits], [fuel, last, 0]);
+        crate::checked::vm(step_book(), &st, &self.proof, profile, Some(room))
     }
 }
 

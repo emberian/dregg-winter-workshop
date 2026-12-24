@@ -1,0 +1,29 @@
+[package]
+name = "private-programs-sbf"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Programs for a private instance's tests: a vault whose shares are another program's accounts, at addresses that the vault signs for."
+
+[workspace]
+resolver = "2"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# The program that keeps the shares; without it, the vault.
+shares = []
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
+pinocchio-system = { version = "0.7.1", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = "s"
+strip = "symbols"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

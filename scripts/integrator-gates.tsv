@@ -892,3 +892,4 @@ census	panzk-zktls	lib	-	byte_class_gadgets_decide_every_byte_at_every_position 
 webprover	dsig-solana-wire	lib	std	prover::code_tests prover::lanes	light	-	-
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::the_shapes_are_the_rooms solana_squared::step::fold::tests::the_program_checks_its_children	light	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::batches_of_a_room_are_one_proof	heavy	-	--nocapture
+private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture

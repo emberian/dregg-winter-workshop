@@ -38,11 +38,6 @@ impl Tape {
         a.checked_add(b).map(|s| self.word(s))
     }
 
-    /// The word of the carries of `a + b`.
-    pub fn carry(&mut self, a: u64, b: u64) {
-        self.word(carries(a, b, 0).1);
-    }
-
     /// The scratch word of `assertLtW a b`.
     pub fn less(&mut self, a: u64, b: u64) {
         self.word(carries(a, !b, 1).1);

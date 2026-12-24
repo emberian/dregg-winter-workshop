@@ -29,7 +29,7 @@ the target's entry in the advice tape (`entryCellW`).
 
 **The touched words** (`sbpf_touched`, `R_6`). One chain binds each word's address and its values before and after the run.
 The root holds the program's digest, the entry state's, that chain's and the call records', then the exit code, the
-units and the number of words. `callBook`'s root has a bus commitment instead, by which shards of one state are merged
+units and the number of words, and last a salt of 32 bytes: a ledger that shows its runs has zeros there. `callBook`'s root has a bus commitment instead, by which shards of one state are merged
 (`GigacircuitSparseRam`); a run of this book stands alone, and its receiver checks its words against the accounts.
 -/
 
@@ -62,6 +62,8 @@ def tagsCell : BitVec 64 := 26#64
 def windowCell : BitVec 64 := 27#64
 /-- `(the window's bytes, the entry of the program's entry slot)`. -/
 def startCell : BitVec 64 := 28#64
+/-- Two cells of salt: the run's root is under them, so whoever has the root alone learns nothing of the run. -/
+def saltCell : BitVec 64 := 29#64
 
 /-! ## 2. The opened nodes -/
 
@@ -251,8 +253,8 @@ def touchedSrc : SemSrc := SP.regionC rDict "sbpf_touched" 1 7 do
   let p ← SP.hashAlloc (← SP.isZero more) (nDig.getD 0 z) (nDig.getD 1 z) (nDig.getD 2 z) (nDig.getD 3 z)
   SP.mux more r p
 
-/-- `R_7`: the call records' cells, two to a block; `idx` is even. A block's second cell is zero past the last. -/
-def tapeHashProg : SemM (W .hashPtr) := do
+/-- The region `self`: the call records' cells, two to a block; `idx` is even. A block's second cell is zero past the last. -/
+def tapeHashProg (self : Nat) : SemM (W .hashPtr) := do
   let idx ← arg0W
   let n ← arg1W
   let base ← carryInW 0
@@ -265,14 +267,16 @@ def tapeHashProg : SemM (W .hashPtr) := do
   let nh ← hash8W h0 h1 h2 h3 a b c d
   let next ← addKW idx 2#64
   let more ← (next <w n)
-  let self ← constW (BitVec.ofNat 64 rCodeHash)
+  let self ← constW (BitVec.ofNat 64 self)
   sem_if more then do
     let r ← callNextW self next n [base, nh.1, nh.2.1, nh.2.2.1, nh.2.2.2]
     return r.toHashPtr
   else
     hashAllocW nh.1 nh.2.1 nh.2.2.1 nh.2.2.2
 
-def tapeHashSrc : SemSrc := SemM.regionC rCodeHash "sbpf_tape_hash" 1 5 tapeHashProg
+def tapeHashAt (self : Nat) : SemSrc := SemM.regionC self "sbpf_tape_hash" 1 5 (tapeHashProg self)
+/-- `R_7`. -/
+def tapeHashSrc : SemSrc := tapeHashAt rCodeHash
 
 /-- `"SBPFSPRS"`: the last block of a run's root. -/
 def domSparse : BitVec 64 := 0x5342504653505253#64
@@ -330,7 +334,7 @@ def sparseEntrySrc : SemSrc := SP.region 0 "sbpf_sparse_entry" 3 do
     ← SP.isZero (← SP.ltu sbfVer (← SP.const 4#64)),
     ← SP.isZero (← SP.ltu entryPc numSlots),
     ← SP.isZero (← SP.ltu gaps (← SP.const 2#64)),
-    ← SP.ltu recBase (← SP.const (startCell + 1#64)),
+    ← SP.ltu recBase (← SP.const (saltCell + 2#64)),
     ← SP.neZero (← SP.shr fuelBudget 31),
     ← SP.neZero (← SP.shr big 31),
     ← SP.neZero (← SP.shr lens 32),
@@ -400,7 +404,9 @@ def sparseEntrySrc : SemSrc := SP.region 0 "sbpf_sparse_entry" 3 do
     (callsDig.getD 0 z) (callsDig.getD 1 z) (callsDig.getD 2 z) (callsDig.getD 3 z)
   let all ← ts12SP one (pr.getD 0 z) (pr.getD 1 z) (pr.getD 2 z) (pr.getD 3 z) (dc.getD 0 z) (dc.getD 1 z) (dc.getD 2 z) (dc.getD 3 z)
   let root ← ts12SP one (all.getD 0 z) (all.getD 1 z) (all.getD 2 z) (all.getD 3 z) (← SP.const domSparse) exitCode cuUsed nDict
-  SP.hashAlloc one (root.getD 0 z) (root.getD 1 z) (root.getD 2 z) (root.getD 3 z)
+  let salt ← readCellsSP one (← SP.const saltCell) 2
+  let sealed ← ts12SP one (root.getD 0 z) (root.getD 1 z) (root.getD 2 z) (root.getD 3 z) (salt.getD 0 z) (salt.getD 1 z) (salt.getD 2 z) (salt.getD 3 z)
+  SP.hashAlloc one (sealed.getD 0 z) (sealed.getD 1 z) (sealed.getD 2 z) (sealed.getD 3 z)
 
 /-! ## 6. The book -/
 

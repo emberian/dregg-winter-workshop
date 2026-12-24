@@ -4,6 +4,8 @@
 //! scanning; the notes' nullifiers are horizon-routed, so a note born epochs ago is spent by a few openings against closed blocks.
 #![cfg(feature = "full")]
 
+mod private_kit;
+
 use std::time::Instant;
 
 use dreggference_wire::pool5::{DrgPool5Note, pool5_pk_prf};
@@ -13,13 +15,12 @@ use dsig_solana_wire::ledger_run::{Crossing, ZERO, carried};
 use ed25519_dalek::{Signer, SigningKey};
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
-use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, insn};
-use panzk_zkvm::solana_squared::private_l3::{self, App, Called, Data, Pays, PrivateLeg};
+use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::shielded_amm::{
     self as amm, Buy, Clearing, Intent, Offer, Op, Opening, Owned, Shielded, ShieldedKey, ShieldedLeg, Swap,
 };
 use panzk_zkvm::solana_squared::step::claims::{self, ClaimBundle, key_of};
-use panzk_zkvm::solana_squared::step::{self, Auth, Batch, BatchZk, Keys, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, tx_of};
+use panzk_zkvm::solana_squared::step::{self, Auth, Batch, BatchZk, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, tx_of};
 use panzk_zkvm::solana_squared::{Account, Deposit, NATIVE, VkAccount, solana_key};
 
 const E80: BinZkProfile = BinZkProfile::Everyday80;
@@ -445,51 +446,6 @@ fn a_clearing_leaves_no_trade_undone() {
 
 const CHILD: [u8; 32] = [0xd3; 32];
 
-/// A vault in sBPF v3. Its data: lamports, units, asset, withdrawals so far, and the address that may withdraw. Its instruction: the caller's
-/// address, then `0` to pay an amount in, or `1` to take one out, of which a hundredth stays.
-fn vault_program() -> App {
-    use insn::*;
-    let v = SbpfVersion::V3;
-    // The instruction's data begins 10,416 bytes into the input: a header, 64 bytes of data and the room to grow.
-    let (caller, op, amount) = (10_416i16, 10_448i16, 10_456i16);
-    let refuse = 40;
-    let mut code = vec![
-        mov64_reg(6, 1),
-        ldxdw(v, 2, 6, op),
-        ldxdw(v, 3, 6, amount),
-        ldxdw(v, 4, 6, 96),
-        ldxdw(v, 9, 6, 120),
-        jne_imm(2, 0, 5),
-        add64_reg(4, 3),
-        jlt_reg(4, 3, refuse - 8),
-        stxdw(v, 6, 4, 96),
-        mov64_imm(0, 0),
-        exit(),
-    ];
-    for i in 0..4 {
-        let at = code.len() as i16;
-        code.extend([ldxdw(v, 7, 6, caller + 8 * i), ldxdw(v, 8, 6, 128 + 8 * i), jne_reg(7, 8, refuse - (at + 3))]);
-    }
-    let at = code.len() as i16;
-    code.extend([
-        jgt_reg(3, 4, refuse - (at + 1)),
-        mov64_reg(5, 3),
-        div64_imm(v, 5, 100),
-        stxdw(v, 10, 5, -8),
-        ldxdw(v, 7, 10, -8),
-        sub64_reg(3, 7),
-        sub64_reg(4, 3),
-        stxdw(v, 6, 4, 96),
-        add64_imm(9, 1),
-        stxdw(v, 6, 9, 120),
-        mov64_imm(0, 0),
-        exit(),
-    ]);
-    code.resize(refuse as usize, exit());
-    code.extend([mov64_imm(0, 1), exit()]);
-    App::new(code)
-}
-
 struct Nested {
     w: World,
     of: StepChain,
@@ -515,12 +471,10 @@ fn nested() -> Nested {
     let chain = child.code(&w).unwrap();
     let (inst, inner) = (of.instance(), child.instance());
 
-    // The child: a user under one-time keys, and a vault of the private program that the user may withdraw from.
-    let app = vault_program();
-    let (keys, user, vault): (_, Root, Root) = (Keys::new([77; 32]), [0xa11ce, 0x5a17, 7, 8], [0x7a017, 0x5a18, 9, 10]);
-    let data: Data = [0, 0, 0, 0, user[0], user[1], user[2], user[3]];
-    let genesis = vec![(user, step::account(&keys.vk(), &[0x5ec, 1, 2, 3])), (vault, private_l3::account(&app, &data))];
-    let l3 = Ledger::genesis(genesis, &[]).unwrap();
+    // The child: a user under one-time keys, a vault that takes lamports for shares, and the program that keeps the shares.
+    let mut kit = private_kit::Kit::new(512);
+    let user = kit.user;
+    let l3 = Ledger::genesis(kit.genesis(), &[]).unwrap();
 
     // The parent: the pool, the shielded notes, the child, and somebody who pays into the child.
     let key = ShieldedKey { asset: USD, pool: solana_key(&POOL), slack: [1 << 12; 2], floor: 100_000, epoch_slots: EPOCH, out: None };
@@ -551,49 +505,39 @@ fn nested() -> Nested {
     let paid_in = vec![Crossing { data: carried(&user, &ZERO), ..Crossing::value(user, 2_000_000) }];
     let mut c = Batch::new(inner, &l3);
     c.deposit(user, 2_000_000).unwrap();
-    c.tick();
     let salt = private_l3::settle_salt(&paid_in, 1);
     let keys_ = vec![key_of(&address(0)), key_of(&CHILD)];
     let tx = tx_of(&salt, &[], keys_.iter().copied());
-    let (leg, l3) = private_l3::prove(&child, c, &[], paid_in, vec![], 1, Opening { exits: vec![], keys: keys_ }, [21; 32]).unwrap();
+    let (leg, l3) = private_l3::prove(&child, 0, c, 0, &[], paid_in, vec![], 1, Opening { exits: vec![], keys: keys_ }, [21; 32]).unwrap();
     let (from, p) = signed(&b, 0, &tx, [-2_000_000, 0]);
     proofs.push(p);
     let mut legs = vec![proofs.len()];
     proofs.push(Proof::PrivateStep(Box::new(leg)));
     b.transaction(&Transaction { salt, legs: vec![from, claimed(key_of(&CHILD), l3.root(), [2_000_000, 0])], ..Transaction::default() }).unwrap();
 
-    // 2. Inside, the user pays into the vault and takes some out, and sends lamports to the public pool for tokens in a shielded note.
+    // 2. Inside, the user buys shares twice, each time by three programs, and sends lamports to the public pool for tokens in a shielded note.
     let owner = amm::owner_of(&[0x71; 32], &[0; 32]);
     let buy = Buy { pool: solana_key(&POOL), asset: USD, lamports: 600_000, least: 1_300_000, fee: FEE, until: 10, owner, salt: [0x33; 24], shielded: key_of(&NOTES) };
     let mut c = Batch::new(inner, &l3);
-    let mut called = Vec::new();
-    let mut data = data;
     let exit = Pays::Order(buy).exit().unwrap();
-    // (what the vault is asked, exits): the user's leg moves the rest.
-    for (n, (args, exits)) in [([0, 1_234_567], vec![]), ([1, 1_000_000], vec![exit])].into_iter().enumerate() {
-        let call = app.call(vault, user, args, &data).unwrap();
-        let salt: Root = std::array::from_fn(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(4 * n as u64 + i as u64 + 1));
-        let tx = tx_of(&salt, &exits, [user, vault].into_iter());
-        let out: i64 = exits.iter().map(|e| e.n as i64).sum();
-        let moves = Moves::lamports(-call.moves().lamports - out);
-        let com = [n as u64, 0x5ec, 1, 1];
-        let m = c.leg_digest(&tx, &user, &com, &moves).unwrap();
-        let nonce = c.ledger().get(&user).unwrap().as_vk().unwrap().nonce;
-        let mine = StepLeg { key: user, commitment: com, moves, auth: Auth::Signed(keys.sign(nonce, &m).unwrap()) };
-        let theirs = StepLeg { key: vault, commitment: private_l3::commit(&call.after), moves: call.moves(), auth: Auth::Claimed };
-        c.transaction(&Transaction { salt, legs: vec![mine, theirs], exits: exits.clone(), ..Transaction::default() }).unwrap();
-        data = call.after;
-        called.push(Called { call, salt, exits });
+    let slot = c.ledger().slot;
+    let mut performed = Vec::new();
+    for (n, (lamports, rounds, exits)) in [(234_567, 3, vec![]), (100_000, 90, vec![exit])].into_iter().enumerate() {
+        let cost = kit.cost(lamports, &exits);
+        let m = kit.message(n as u64, lamports, rounds, &exits);
+        // The user offers more than it takes, and has back what is left.
+        let p = kit.perform(m.clone(), cost + 1_000).unwrap();
+        assert_eq!((p.runs.len(), p.legs[0].1.lamports), (2, -(cost as i64)));
+        kit.enter(&mut c, &m, &p);
+        performed.push(p);
     }
-    // 1% of what was taken stayed.
-    assert_eq!((data[0], data[3]), (1_234_567 - 990_000, 1));
+    assert_eq!((kit.shares_of()[0], kit.held[&kit.pool].lamports), (334_567, 334_567));
     let salt = private_l3::settle_salt(&[], 2);
     let keys_ = [CHILD, NOTES, POOL].map(|a| key_of(&a));
     let t = Instant::now();
     let (leg, l3_after) =
-        private_l3::prove(&child, c, &called, vec![], vec![Pays::Order(buy)], 2, Opening { exits: vec![], keys: keys_.to_vec() }, [22; 32]).unwrap();
-    println!("the private child's batch of 2 calls proved in {:?}; bytes of batch, runs, links: {:?}", t.elapsed(), leg.proof_bytes());
-    println!("its runs took {:?} steps", leg.calls.iter().map(|c| c.run.fuel_limit - c.run.fuel_out).collect::<Vec<_>>());
+        private_l3::prove(&child, 0, c, slot, &performed, vec![], vec![Pays::Order(buy)], 2, Opening { exits: vec![], keys: keys_.to_vec() }, [22; 32]).unwrap();
+    println!("the private child's batch of 4 runs proved in {:?}; bytes of batch, runs, runtime, host: {:?}", t.elapsed(), leg.proof_bytes());
     let (o, pool) = fission::prove(&pool_key(), &START, &[buy.ask()], E80, [5; 32]).unwrap();
     let paid = o.paid[0];
     let m = notes.bought(vec![(buy, paid)], b.ledger().slot).unwrap();
@@ -608,7 +552,7 @@ fn nested() -> Nested {
     notes = m.after;
     assert_eq!(notes.notes(), 1);
 
-    let hidden = [&user[..2], &vault[..2], &app.vk(), &keys.vk(), &[1_234_567, 990_000, data[0]], &private_l3::commit(&data)].concat();
+    let hidden = [&kit.secrets()[..], &[234_567, 100_000, 334_567]].concat();
     let (batch, after) = b.prove(E80, [6; 32]).unwrap();
     Nested { w, of, before, after, batch, bundle: ClaimBundle { proofs, pq: None }, deposits, legs: [legs[0], legs[1]], hidden, buy, paid }
 }
@@ -649,14 +593,27 @@ fn a_private_child_runs_sbpf_and_buys_from_the_public_pool() {
     let words = s.leg(&mut b, 1).public_words();
     assert!(s.hidden.iter().all(|w| !words.contains(w)), "a hidden word");
 
-    // Another payer or payee, another end, a claim without its run, runs out of order, a run of another call.
-    s.refused("a claim of the child's batch that nothing answers", |p| drop(p.calls.pop()));
-    s.refused("a claim's link", |p| p.calls.swap(0, 1));
-    s.refused("a claim's link", |p| p.calls[1].run = p.calls[0].run.clone());
-    s.refused("a run", |p| p.calls[0].run.root[0] ^= 1);
-    s.refused("a claim's link", |p| p.calls[0].claims[0] ^= 1);
+    // A batch of nothing but a deposit, and one of two transactions with four runs of two lengths: the parent has the same of both, but for digests
+    // and what the child took in and paid.
+    let mut both = s.bundle.clone();
+    let flows = |p: &PrivateLeg| 10 * (p.deposits.len() + p.pays.len());
+    let [idle, busy] = [0, 1].map(|i| s.leg(&mut both, i).clone());
+    assert_eq!(idle.public_words().len() - flows(&idle), busy.public_words().len() - flows(&busy));
+    assert_eq!((idle.tier, idle.runs.len()), (busy.tier, busy.runs.len()));
+    println!("bytes of the leg that brought a deposit in: {:?}; of the one with four runs: {:?}", idle.proof_bytes(), busy.proof_bytes());
+
+    // Another end, a run missing, runs out of order, a run twice, another run of the runtime, other claims, another tier.
+    s.refused("not as many runs", |p| drop(p.runs.pop()));
+    s.refused("that its runs do not answer", |p| p.runs.swap(0, 1));
+    s.refused("that its runs do not answer", |p| p.runs[1] = p.runs[0].clone());
+    s.refused("a run", |p| p.runs[0].root[0] ^= 1);
+    s.refused("the runtime", |p| p.runtime.root[0] ^= 1);
+    s.refused("that its runs do not answer", |p| p.host.root[0] ^= 1);
     s.refused("the child's batch", |p| p.batch.claims[0] ^= 1);
-    s.refused("the child's batch", |p| p.batch.acts += 1);
+    s.refused("the child's batch", |p| p.tier = 1);
+    s.refused("a tier there is not", |p| p.tier = 200);
+    let other = idle.runtime.clone();
+    s.refused("that its runs do not answer", |p| p.runtime = other);
     s.refused("the child's state after", |p| p.batch.post[0] ^= 1);
     s.refused("the child's batch", |p| if let Pays::Order(b) = &mut p.pays[0] { b.owner[0] ^= 1 });
     s.refused("does not move what the child's vault gained", |p| if let Pays::Order(b) = &mut p.pays[0] { b.lamports += 1 });
@@ -671,17 +628,4 @@ fn a_private_child_runs_sbpf_and_buys_from_the_public_pool() {
     n.op = Op::Bought(vec![(Buy { shielded: key_of(&POOL), ..s.buy }, s.paid)]);
     let e = s.check(&b).unwrap_err();
     assert!(e.contains("an order for another shielded account"), "{e}");
-}
-
-/// What the program refuses has no run, and what it does not do has no link.
-#[test]
-fn a_private_program_decides_what_its_account_does() {
-    let app = vault_program();
-    let (user, thief, vault): (Root, Root, Root) = ([1, 2, 3, 4], [1, 2, 3, 5], [6; 4]);
-    let data: Data = [500, 0, 0, 0, 1, 2, 3, 4];
-    let c = app.call(vault, user, [1, 200], &data).unwrap();
-    assert_eq!((c.after[0], c.after[3], c.moves().lamports), (302, 1, -198));
-    assert!(app.call(vault, thief, [1, 200], &data).is_err());
-    assert!(app.call(vault, user, [1, 501], &data).is_err());
-    assert_eq!(app.call(vault, thief, [0, 7], &data).unwrap().after[0], 507);
 }
