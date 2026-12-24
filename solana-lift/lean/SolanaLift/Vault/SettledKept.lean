@@ -646,7 +646,7 @@ theorem went_none {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg} 
     | settle => exact ih
     | claim => exact ih
     | windOut => intro h; cases h
-    | reclaim _ _ _ frozen | escape _ _ _ _ _ frozen | leave _ _ _ _ _ _ _ _ _ _ _ _ _ frozen | home _ _ _ frozen | note _ _ _ _ _ _ _ _ _ _ frozen | below _ _ _ _ _ _ _ _ _ _ _ frozen =>
+    | reclaim _ _ _ frozen | escape _ _ _ _ _ frozen | leave _ _ _ _ _ _ _ _ _ _ _ _ _ frozen | home _ _ _ frozen | note _ _ _ _ _ _ _ _ _ _ frozen | below _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ frozen =>
       intro h; exact absurd (h.symm.trans frozen) (by decide)
 
 namespace Settle

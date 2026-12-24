@@ -8,7 +8,7 @@ import SolanaLift.Vault.OutKeys
 
 * `escapeKey`: an account of a key of the last settled state, by what `OutKeys` asks of its kind, or by a leg of a proof under its own key (`leaveS`);
 * `unmade`: lamports that wait at the address of an account of a key which was not made, as that account's would leave;
-* `below`: an account of a key of an instance below, once and whole, out of what the ledger holds for the instance.
+* `below`: an account of a ledger below, as deep as one transaction opens, charged to it and to every ledger it lies in: the program's side of `SolanaSquaredBook.LedgersOut`.
 
 What left the account of a key is in one record of its place, whichever way it went (`wPaid` and what follows it). A Solana account is `Life.escape`'s.
 -/
@@ -34,7 +34,7 @@ def oNow := own + 2816
 def oTx := own + 2824
 def oLeg := own + 2856
 def oZero := own + 2888
-/-- What the address of an account that was not made is of; and an instance's place, what is held for it, and its name. -/
+/-- What the address of an account that was not made is of; what is held for a ledger below, and the address of the first. -/
 def oUnmade := own + 2920
 def oPort := own + 2928
 def oInst := own + 2936
@@ -146,37 +146,72 @@ def unmade : Stm :=
     .unless (eq (.bin .or (at_ oPaid) (.bin .xor (at_ oSaid) (at_ oLam))) 0) <| wentOut oKey (at_ oSaid),
     paysOut]
 
-/-- The place's bit in the record of the places of the ledger with the name `oName`. -/
-def leaveBelow : Stm :=
-  let p := at_ xRecord
-  let i : E := .bin .and (at_ zPlaceOut) 0x7ff
-  let byte : E := p + .bin .rsh i 3
-  let seeds : List (E × E) := [(lit (nameAt 0), 8), (lit oName, 32), (lit zPlace, 4)]
-  .all [
-    put zPlace (.bin .rsh (at_ zPlaceOut) 11), putName 0 "SSQESCAP",
-    ifOwned p (.all [findPda seeds, isPda 351 p]) (.all [create (at_ xLander) p seeds (lit (8 + 256)), .st .b8 p aData (.lit (word "SSQESCAP"))]),
-    must 352 (eq (.bin .and (.bin .rsh (w1 byte (aData + 8)) (.bin .and i 7)) 1) 0), .st .b1 byte (aData + 8) (.bin .or (w1 byte (aData + 8)) (.bin .lsh 1 (.bin .and i 7)))]
+/-! ## Out of a ledger below -/
 
-/-- An account of a key of an instance below. Its holder signs for the instance. Data, itself in the instruction or in an account: the opening of the instance's record, how many entries it had taken in,
-how the account asks, the opening of its record, and what its kind shows. Accounts: payer (signer), vault, the record of what left the instance, the record of the places paid below it, whom it is paid to,
-System program, the account that has what is not in the instruction, the instructions sysvar. -/
+/-- How many ledgers the account lies in below the vault's, and one of them; its record of what left it, its name, and for each and the account itself its name and what is held for it. -/
+def dN := own + 2968
+def dI := own + 2976
+def dRecord := own + 2984
+def dName := own + 2992
+def dNames := own + 3024
+def dMost := own + 3184
+/-- As deep as one transaction opens (`wind_out::MAX_WAY`). -/
+def maxWay := Consent.maxWay
+
+def name_ : E := lit dNames + .bin .lsh (at_ dI) 5
+def most_ : E := lit dMost + .bin .lsh (at_ dI) 3
+/-- The account of the instruction that comes `n` after the sixth and the ledgers so far. -/
+def after_ (n : Nat) : E := w8 (lit (table + 8 * (5 + n)) + .bin .lsh (at_ dI) 3)
+def belowSeeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit dName, 32)]
+
+/-- What left the account number `dI` on the way is at `out`, by the record that is given for it: nothing where there is none. -/
+def leftOf (out : Nat) : Stm := .all [
+  put dRecord (after_ 0), copy 32 (lit dName) name_, put out 0, putName 0 "SSQPORTS",
+  ifOwned (at_ dRecord) (.all [findPda belowSeeds, isPda 788 (at_ dRecord), must 788 (eq (w8 (at_ dRecord) aLen) 16), must 788 (eq (w8 (at_ dRecord) aData) (.lit (word "SSQPORTS"))), put out (w8 (at_ dRecord) (aData + 8))]) .skip]
+
+/-- Into the ledger that an account of the one before is (`Nested.into`). -/
+def inside : Stm := .all [
+  .call fAccount, need 785 [eq (w8 rec_ 64) 5, eq (w8 rec_ 64) 6],
+  compress fPermute (lit oName) (lit oZero) (lit oName), compress fPermute (lit oName) (lit oName) rec_, copy 32 name_ (lit oName),
+  copy 32 (lit zState) rec_ 0 128, put oPort 0, .unless (eq (w8 rec_ 160) 0) <| put oPort (w8 rec_ 168), .st .b8 most_ 0 (at_ oPort),
+  -- The first is where its proofs left it.
+  .unless (ne (at_ dI) 0) <| .all [
+    copy 32 (lit oInst) rec_, put oSaid 0, wentIn oInst (.all [put oSaid (w8 went_ wPaid), .unless (eq (w8 went_ wLegs) 0) <| copy 32 (lit zState) went_ 0 wStands])],
+  took, put dI (at_ dI + 1)]
+
+/-- What the account is paid is counted in the record of number `dI` on the way: no more than there is, by every way together. -/
+def charged : Stm := .all [
+  put dI (at_ dI + 1), leftOf oSaid, otherKey 783 key (at_ dRecord), must 787 (le (at_ oSaid) (w8 most_)), must 787 (le (at_ xAmount) (w8 most_ - at_ oSaid)),
+  ifOwned (at_ dRecord) .skip (.all [create (at_ xLander) (at_ dRecord) belowSeeds 16, .st .b8 (at_ dRecord) aData (.lit (word "SSQPORTS"))]),
+  .st .b8 (at_ dRecord) (aData + 8) (at_ oSaid + at_ xAmount)]
+
+/-- An account of a ledger below, at any depth to `maxWay` (`LedgersOut.Goes.below`): one of a key, whose holder signs for the ledger it is in, or lamports alone at the address of a Solana account. Data, itself in the
+instruction or in an account: how many ledgers it lies in below the vault's; for each the opening of its record and how many entries it had taken in; how the account asks, the opening of its record, and what its kind shows.
+Accounts: payer (signer), vault, whom it is paid to, System program, the account that has what is not in the instruction, the record of what left the first of the ledgers, those of the others and of the account, and
+for one of a key the instructions sysvar or the run that read a one-time signature. -/
 def below : Stm := .all [
-  must 780 (eq (at_ countAt) 8), must 781 (le 2 ixl), isSystem 782 (acct 5),
-  put xLander (acct 0), put xVault (acct 1), put oWent (acct 2), put xRecord (acct 3), put xKey (acct 4), put xFrom (acct 6), put oSys (acct 7),
-  otherKey 783 key vault, otherKey 783 key went_, otherKey 783 key (at_ xRecord), apart 784 [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)], isFrozen vault,
+  must 780 (.mk .ge (at_ countAt) 7), must 781 (le 2 ixl), isSystem 782 (acct 3),
+  put xLander (acct 0), put xVault (acct 1), put xKey (acct 2), put xFrom (acct 4), put oWent (acct 5),
+  otherKey 783 key vault, otherKey 783 key went_, apart 784 [(0, 1)], isFrozen vault,
   put xAt (ixd + 1), put xLeft (ixl - 1), brought, put xAt (at_ xBytes), put xLeft (at_ xLen),
-  settled, .call fAccount, need 785 [eq (w8 rec_ 64) 5, eq (w8 rec_ 64) 6],
-  -- The instance: where it stands, what is held for it, and its name.
-  copy 32 (lit oInst) rec_, copy 32 (lit zState) rec_ 0 128, put oPort 0, .unless (eq (w8 rec_ 160) 0) <| put oPort (w8 rec_ 168),
-  zero 32 (lit oZero), compress fPermute (lit oName) (lit oZero) vault 0 0 aKey, compress fPermute (lit oName) (lit oName) (lit oInst),
-  put oSaid 0, wentIn oInst (.all [put oSaid (w8 went_ wPaid), .unless (eq (w8 went_ wLegs) 0) <| copy 32 (lit zState) went_ 0 wStands]),
-  took, must 786 (ne (at_ xLeft) 0), put oKind (w1 (at_ xAt)), put xAt (at_ xAt + 1), put xLeft (at_ xLeft - 1), .call fAccount, account,
-  put oPaid 0, .call fTakes,
-  -- Out of an instance comes no more than is held for it, by every way together; and its proofs do not go on from here.
-  must 787 (le (at_ oSaid) (at_ oPort)), must 787 (le (at_ xAmount) (at_ oPort - at_ oSaid)),
-  put zPlaceOut (w4 (lit oKey)), leaveBelow, wentOut oInst (at_ oSaid + at_ xAmount), .st .b8 went_ wShown (w8 went_ wShown + 1),
+  must 786 (ne (at_ xLeft) 0), put dN (w1 (at_ xAt)), put xAt (at_ xAt + 1), put xLeft (at_ xLeft - 1),
+  must 786 (ne (at_ dN) 0), must 786 (le (at_ dN) (lit maxWay)), must 780 (le (at_ dN + 6) (at_ countAt)),
+  settled, copy 32 (lit oName) vault 0 aKey, zero 32 (lit oZero), put dI 0, .loop inside (ne (at_ dI) (at_ dN)),
+  must 786 (ne (at_ xLeft) 0), put oKind (w1 (at_ xAt)), put xAt (at_ xAt + 1), put xLeft (at_ xLeft - 1), .call fAccount,
+  .unless (eq (at_ oKind) (lit kSelf)) account,
+  -- Lamports that were sent there: an account that came down has another digest, and one with data is not paid.
+  .unless (ne (at_ oKind) (lit kSelf)) <| .all [
+    SealedQueue.isKey 789 rec_ 32 emptyData, must 789 (eq (w8 rec_ 64) 1), put oLam (w8 rec_ 72), must 752 (ne (at_ oLam) 0), must 752 (lt (at_ oLam) (.lit limit)), copy 32 (lit oKey) rec_],
+  copy 32 (lit dName) (lit oName), compress fPermute (lit dName) (lit oZero) (lit dName), compress fPermute (lit dName) (lit dName) (lit oKey), copy 32 name_ (lit dName), .st .b8 most_ 0 (at_ oLam),
+  leftOf oPaid, must 787 (lt (at_ oPaid) (at_ oLam)),
+  .unless (eq (at_ oKind) (lit kSelf)) <| .all [must 780 (eq (at_ countAt) (at_ dN + 7)), put oSys (after_ 1), .call fTakes],
+  .unless (ne (at_ oKind) (lit kSelf)) <| .all [
+    must 780 (eq (at_ countAt) (at_ dN + 6)), must 790 (eq (at_ xLeft) 0), same 790 32 key (lit oKey) aKey 0, ifOwned key (must 791 (eq (lit 0) 1)) .skip, put xAmount (at_ oLam - at_ oPaid)],
+  -- It is charged to every ledger that it lies in, and to it; and the proofs of the first do not go on from here.
+  must 787 (le (at_ oSaid) (at_ dMost)), must 787 (le (at_ xAmount) (at_ dMost - at_ oSaid)), wentOut oInst (at_ oSaid + at_ xAmount), .st .b8 went_ wShown (w8 went_ wShown + 1),
+  put dI 0, .loop charged (ne (at_ dI) (at_ dN)),
   paysOut]
 
-example : oInst + 32 ≤ pStack ∧ sW + 8 ≤ oWent := by decide
+example : oInst + 32 ≤ dN ∧ dNames + 32 * (maxWay + 1) ≤ dMost ∧ dMost + 8 * (maxWay + 1) ≤ pStack ∧ sW + 8 ≤ oWent := by decide
 
 end SolanaLift.Vault.Out

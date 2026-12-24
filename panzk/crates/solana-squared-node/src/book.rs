@@ -1855,6 +1855,10 @@ impl Work {
         if n > below::MOST_PROOFS {
             return Err(format!("{n} ledgers in one act: {} at most", below::MOST_PROOFS));
         }
+        // Whoever has something deeper could not take it out of a frozen vault.
+        if s.depth() > dsig_solana_wire::wind_out::MAX_WAY {
+            return Err(format!("a ledger {} deep: {} at most", s.depth(), dsig_solana_wire::wind_out::MAX_WAY));
+        }
         let least = below::PROOF_FEE * n as u64;
         if s.fee < least {
             return Err(format!("L1 checks {n} proofs for it, and the fee for those is {least} lamports: it offers {}", s.fee));

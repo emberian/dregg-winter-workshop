@@ -2,8 +2,7 @@
 //! The instructions that only the node's program has (`SolanaLift.Vault.NodeProgram`, `artifacts/vault_node.so` or `LEAN_NODE_VAULT_SO`), beside the Rust program: accounts of written bytes, and the
 //! run that reads a one-time signature, by which an account then leaves a frozen vault. Before each instruction that both take, both are given it with something changed.
 use super::*;
-use dsig_solana_wire::claim_run::dg;
-use dsig_solana_wire::crossing::name_below;
+use dsig_solana_wire::crossing::name_along;
 use dsig_solana_wire::ledger_run::{Dg, EMPTY_DATA, KEY_DEPTH, KEY_PATH, RUN_SEED, SHOWN, SIG_CHAINS, SIG_SUM, ZERO, bytes, chain_from, compress, digit_sum, salted, walk};
 use dsig_solana_wire::wind_out;
 use dsig_solana_wire::wire::*;
@@ -135,10 +134,10 @@ fn sign(m: impl Fn(&Dg) -> Dg) -> (Dg, u64, Vec<Dg>, Vec<Dg>) {
 }
 
 /// The run that reads such a signature by the holder of `key`, from its beginning to its end: its account.
-fn consenting(b: &mut Both, salt: u64, key: &Dg, vk: &Dg, to: &[u8; 32], (s, shown, path): (u64, &[Dg], &[Dg]), instance: Option<[u8; 32]>) -> Address {
+fn consenting(b: &mut Both, salt: u64, key: &Dg, vk: &Dg, to: &[u8; 32], (s, shown, path): (u64, &[Dg], &[Dg]), way: &[[u8; 32]]) -> Address {
     let (me, vault) = (b.payer.pubkey(), b.vault);
     let run = at(&[RUN_SEED, vault.as_ref(), me.as_ref(), &salt.to_le_bytes()]);
-    let open = [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &words(&[*key, *vk]), to, &s.to_le_bytes(), instance.as_ref().map_or(&[][..], |i| &i[..])].concat();
+    let open = [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &words(&[*key, *vk]), to, &s.to_le_bytes(), way.as_flattened()].concat();
     b.send(&[], vec![by(me), ro(vault), rw(run), ro(SYSTEM)], open, &[]).unwrap();
     for some in shown.chunks(16) {
         b.send(&[], vec![by(me), rw(run)], [&[v::RUN_ITEMS, SHOWN, some.len() as u8][..], &words(some)].concat(), &[]).unwrap();
@@ -163,10 +162,10 @@ fn an_account_of_a_one_time_key_leaves() {
         b.quiet = true;
         let (me, vault, went) = (b.payer.pubkey(), b.vault, out::went(&b, &key));
         let (_, s, shown, path) = sign(|_| wind_out::consent(vault.as_array(), &key, &home));
-        let run = consenting(&mut b, 1, &key, &vk, &home, (s, &shown, &path), None);
+        let run = consenting(&mut b, 1, &key, &vk, &home, (s, &shown, &path), &[]);
         let elsewhere = [1; 32];
         let (_, s, shown, path) = sign(|_| wind_out::consent(vault.as_array(), &key, &elsewhere));
-        let other = consenting(&mut b, 2, &key, &vk, &elsewhere, (s, &shown, &path), None);
+        let other = consenting(&mut b, 2, &key, &vk, &elsewhere, (s, &shown, &path), &[]);
         let call = |run| if made {
             (vec![by(me), rw(vault), rw(went), rw(out::home()), ro(SYSTEM), ro(run)], [&[v::ESCAPE, wind_out::ONE_TIME][..], &opening[0]].concat())
         } else {
@@ -188,15 +187,15 @@ fn words(l: &[Dg]) -> Vec<u8> {
 
 #[test]
 fn a_one_time_key_consents() {
-    for (instance, tries) in [(None, 30), (Some([0x3C; 32]), 10)] {
+    for (way, tries) in [(&[][..], 30), (&[[0x3C; 32]], 10), (&[[0x3C; 32], [0x3D; 32], [0x3E; 32]], 10)] {
         let (mut b, mut rng) = (both(), Rng(5));
         b.quiet = true;
         let (me, vault) = (b.payer.pubkey(), b.vault);
         let (key, to, salt): (Dg, [u8; 32], u64) = ([3, 1, 4, 1], [0xE5; 32], 77);
-        let name = instance.map_or(*vault.as_array(), |i| name_below(&dg(vault.as_array()), &i));
+        let name = name_along(vault.as_array(), way);
         let (vk, s, shown, path) = sign(|_| wind_out::consent(&name, &key, &to));
         let run = at(&[RUN_SEED, vault.as_ref(), me.as_ref(), &salt.to_le_bytes()]);
-        let open = |s: u64| [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &words(&[key, vk]), &to, &s.to_le_bytes(), instance.as_ref().map_or(&[][..], |i| &i[..])].concat();
+        let open = |s: u64| [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &words(&[key, vk]), &to, &s.to_le_bytes(), way.as_flattened()].concat();
         let opening = vec![by(me), ro(vault), rw(run), ro(SYSTEM)];
         assert!(b.send(&[], opening.clone(), open(s), &[]).is_err(), "the vault lives");
         b.vault_put(v::V_FROZEN, &[1]);

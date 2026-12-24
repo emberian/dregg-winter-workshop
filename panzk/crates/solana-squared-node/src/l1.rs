@@ -402,12 +402,11 @@ pub enum L1Action {
         ed25519_consent: Option<((Address, [u8; 64], Vec<u8>), Vec<u8>)>,
         onetime_consent_run: Option<Address>,
     },
-    /// Pay an account of a key of an instance below the vault's ledger out of the frozen vault (`ESCAPE_BELOW`). `instance` is the instance's address in the
-    /// ledger, `place` the account's in the instance, and `escape_data` what the two ledgers give for it (`Ledger::escape_below`). The holder's consent names
-    /// the instance ([`crossing::name_below`]).
+    /// Pay an account of a ledger below the vault's out of the frozen vault (`ESCAPE_BELOW`). `way` is the addresses that lead to that ledger, each in the one before, and `escape_data` what the ledgers give for the account
+    /// (`Ledger::escape_below`). The holder's consent names the ledger ([`crossing::name_along`]).
     EscapeAccountBelow {
-        instance: Address,
-        place: u32,
+        way: Vec<Address>,
+        account: Address,
         recipient: Address,
         escape_data: Vec<u8>,
         ed25519_consent: Option<((Address, [u8; 64], Vec<u8>), Vec<u8>)>,
@@ -433,15 +432,15 @@ pub trait L1Adapter: Send + Sync {
     fn execute_action(&self, action: &L1Action) -> Result<u64, String>;
 
     /// Record a one-time hash-tree signature consent on L1 (`ESCAPE_CONSENT` + `RUN_ITEMS`) for frozen-vault escape,
-    /// returning the L1 run account address to pass to `L1Action::EscapeAccount`; or, for an account of the instance at `below` in the
-    /// vault's ledger, to `L1Action::EscapeAccountBelow`.
+    /// returning the L1 run account address to pass to `L1Action::EscapeAccount`; or, for an account of the ledger below that `way` leads
+    /// to, to `L1Action::EscapeAccountBelow`.
     fn record_onetime_escape_consent(
         &self,
         salt: u64,
         account_key: &Root,
         keys: &Keys,
         recipient: Address,
-        below: Option<&Address>,
+        way: &[Address],
     ) -> Result<Address, String>;
 
     /// Balance in lamports of an L1 address.
@@ -1655,12 +1654,13 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 all.push(self.ix(accounts, data));
                 self.send(&all, &[payer], HEAVY_UNITS)
             }
-            L1Action::EscapeAccountBelow { instance, place, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
+            L1Action::EscapeAccountBelow { way, account, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
                 let payer = self.payer()?;
-                let name = crossing::name_below(&dsig_solana_wire::claim_run::dg(&self.vault_address), instance);
-                // What left the instance is written at its place in the vault's ledger, and the account's place is marked under the instance's name.
-                let went = self.pda(&[vault::WENT_SEED, &self.vault_address, &instance[..4]]);
-                let paid = self.pda(&[vault::ESCAPE_SEED, &name, &(place >> vault::ESCAPE_BITS).to_le_bytes()]);
+                let first = way.first().ok_or("an account of the vault's own ledger leaves by another call")?;
+                // What left the first ledger is written at its place in the vault's; what left each other, and the account, under its name.
+                let lies: Vec<Address> = way.iter().chain([account]).copied().collect();
+                let mut records = vec![rw(self.pda(&[vault::WENT_SEED, &self.vault_address, &first[..4]]))];
+                records.extend((2..=lies.len()).map(|n| rw(self.pda(&[crossing::PORT_SEED, &self.vault_address, &crossing::name_along(&self.vault_address, &lies[..n])]))));
                 let mut data = escape_data.clone();
                 let mut shown = Vec::new();
                 shown.extend(onetime_consent_run.map(|r| ro(Pubkey::new_from_array(r))));
@@ -1671,9 +1671,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                     data.extend(desc);
                     first.push(ed25519_ix(std::slice::from_ref(signed))?);
                 }
-                // Two openings have no room in a transaction beside a signature.
+                // The openings have no room in a transaction beside a signature.
                 self.with_written(&data, |held| {
-                    let mut accounts = vec![signer(payer), rw(self.vault()), rw(went), rw(paid), rw(Pubkey::new_from_array(*recipient)), ro(SYSTEM), ro(held)];
+                    let mut accounts = vec![signer(payer), rw(self.vault()), rw(Pubkey::new_from_array(*recipient)), ro(SYSTEM), ro(held)];
+                    accounts.extend(records);
                     accounts.extend(shown);
                     let ix = self.ix(accounts, [&[vault::ESCAPE_BELOW][..], &brought_from(0, data.len())].concat());
                     self.send(&first.into_iter().chain([ix]).collect::<Vec<_>>(), &[payer], HEAVY_UNITS)
@@ -1689,14 +1690,13 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         }
     }
 
-    fn record_onetime_escape_consent(&self, salt: u64, account_key: &Root, keys: &Keys, recipient: Address, below: Option<&Address>) -> Result<Address, String> {
+    fn record_onetime_escape_consent(&self, salt: u64, account_key: &Root, keys: &Keys, recipient: Address, way: &[Address]) -> Result<Address, String> {
         let (payer, run) = (self.payer()?, self.run_address(salt)?);
-        // The holder of an account below signs for its instance.
-        let name = below.map_or(self.vault_address, |i| crossing::name_below(&dsig_solana_wire::claim_run::dg(&self.vault_address), i));
+        // The holder of an account below signs for the ledger it is in.
+        let name = crossing::name_along(&self.vault_address, way);
         let message = wind_out::consent(&name, account_key, &recipient);
         let signature = keys.sign(ledger_run::LAST_KEY, &message).ok_or("the account's one-time keys have no last one")?;
-        let named = below.map_or(&[][..], |i| &i[..]);
-        let data = [&[vault::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &le(account_key), &le(&keys.vk()), &recipient, &signature.salt.to_le_bytes(), named].concat();
+        let data = [&[vault::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &le(account_key), &le(&keys.vk()), &recipient, &signature.salt.to_le_bytes(), way.as_flattened()].concat();
         self.send(&[self.ix(vec![signer(payer), ro(self.vault()), rw(run), ro(SYSTEM)], data)], &[payer], CALL_UNITS)?;
         for some in signature.shown.chunks(CONSENT_SHOWN) {
             self.add_items(run, &[&[ledger_run::SHOWN, some.len() as u8][..], &le(some.as_flattened())].concat())?;

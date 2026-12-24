@@ -148,12 +148,13 @@ fn batch(from: &Ledger) -> (Batch, Vec<Transaction>, Vec<Action<Option<Signature
     (b, vec![a, c], acts)
 }
 
-/// What the engine gives a frozen vault for an account of an instance below is what the vault reads (Lean `Moves.below`): the instance's record under the
-/// ledger's state, and the account's under the state that the instance's account commits to.
+/// What the engine gives a frozen vault for an account of a ledger below is what the vault reads (Lean `Nested`): each ledger's record under the state of the one it is in, and the account's under the state that the
+/// last one's account commits to.
 #[test]
 fn a_frozen_vault_reads_an_account_below() {
     use dsig_solana_wire::claim_run::{Reader, Refused};
-    use dsig_solana_wire::wind_out::{Instance, ONE_TIME, SELF, Went};
+    use dsig_solana_wire::crossing::name_along;
+    use dsig_solana_wire::wind_out::{Instance, ONE_TIME, SELF, Way, Went};
     let below = batch(&ledger()).0.ledger().clone();
     // The ledger above has it as the account at 1, with 695 held for it.
     let mut b = Batch::new(INST, &ledger());
@@ -162,21 +163,44 @@ fn a_frozen_vault_reads_an_account_below() {
     b.transaction(&t).unwrap();
     let above = b.ledger();
     let read = |data: &[u8], went: &Went| {
-        let mut rd = Reader(data);
-        let inst = Instance::read(&above.commitment(), above.inbox, &mut rd)?;
-        let e = inst.account(went, &mut rd)?;
-        Ok::<_, Refused>((inst, e.key, e.vk, e.lamports, rd.0.len()))
+        let (mut rd, mut left) = (Reader(data), *went);
+        let (mut way, mut last) = (Way::of(&[7; 32], &above.commitment(), above.inbox)?, None);
+        for _ in 0..rd.u8()? {
+            let inst = way.instance(&mut rd)?;
+            (way, last) = (way.down(&inst, &core::mem::take(&mut left), &mut rd)?, Some(inst));
+        }
+        let e = way.account(&mut rd)?;
+        Ok::<_, Refused>((last.unwrap(), e.key, e.vk, e.lamports, rd.0.len(), way.name))
     };
-    let data = above.escape_below(&r(1), &below, &r(2), ONE_TIME).unwrap();
+    let one = [(r(1), &below)];
+    let name = |way: &[Root]| name_along(&[7; 32], &way.iter().map(|k| *dsig_solana_wire::claim_run::bytes(k)).collect::<Vec<_>>());
+    let data = above.escape_below(&one, &r(2), ONE_TIME).unwrap();
     let inst = Instance { key: r(1), commitment: below.root(), port: 695 };
-    assert_eq!(read(&data, &Went::default()), Ok((inst, r(2), keys(1).vk(), 50, 0)));
+    assert_eq!(read(&data, &Went::default()), Ok((inst, r(2), keys(1).vk(), 50, 0, name(&[r(1)]))));
     // Not as a Solana account, not under a state that proofs moved the instance on from, and not an account of the ledger above as one below.
-    assert_eq!(read(&above.escape_below(&r(1), &below, &r(2), SELF).unwrap(), &Went::default()), Err(Refused::Rule));
+    assert_eq!(read(&above.escape_below(&one, &r(2), SELF).unwrap(), &Went::default()), Err(Refused::Rule));
     assert_eq!(read(&data, &Went { legs: 1, commitment: r(9), ..Went::default() }), Err(Refused::Account));
-    assert_eq!(read(&above.escape_below(&r(1), above, &r(2), ONE_TIME).unwrap(), &Went::default()), Err(Refused::Account));
+    assert_eq!(read(&above.escape_below(&[(r(1), above)], &r(2), ONE_TIME).unwrap(), &Went::default()), Err(Refused::Account));
     // An account that is no key's is no instance, and one that is not there has no data.
-    assert_eq!(read(&above.escape_below(&r(6), &below, &r(2), ONE_TIME).unwrap(), &Went::default()), Err(Refused::Account));
-    assert!(above.escape_below(&r(1), &below, &r(900), ONE_TIME).is_none() && above.escape_below(&r(900), &below, &r(2), ONE_TIME).is_none());
+    assert_eq!(read(&above.escape_below(&[(r(6), &below)], &r(2), ONE_TIME).unwrap(), &Went::default()), Err(Refused::Account));
+    assert!(above.escape_below(&one, &r(900), ONE_TIME).is_none() && above.escape_below(&[(r(900), &below)], &r(2), ONE_TIME).is_none() && above.escape_below(&[], &r(2), ONE_TIME).is_none());
+
+    // One ledger further: a ledger that has `above` as its account at 1, with 100 held for it.
+    let mut b = Batch::new(INST, &ledger());
+    b.deposit(r(1), 1_000).unwrap();
+    let t = transfer(&mut b, r(70), &[(0, r(1), above.root(), Moves::lamports(-900)), (1, r(2), r(102), Moves::lamports(900))], vec![], 0);
+    b.transaction(&t).unwrap();
+    let (top, two) = (b.ledger(), [(r(1), above), (r(1), &below)]);
+    let data = top.escape_below(&two, &r(2), ONE_TIME).unwrap();
+    let mut rd = Reader(&data);
+    assert_eq!(rd.u8(), Ok(2));
+    let mut way = Way::of(&[7; 32], &top.commitment(), top.inbox).unwrap();
+    for (at, port) in [(above, 100), (&below, 695)] {
+        let i = way.instance(&mut rd).unwrap();
+        assert_eq!(i, Instance { key: r(1), commitment: at.root(), port });
+        way = way.down(&i, &Went::default(), &mut rd).unwrap();
+    }
+    assert_eq!((way.name, way.account(&mut rd).map(|e| (e.key, e.lamports)), rd.0.len()), (name(&[r(1), r(1)]), Ok((r(2), 50)), 0));
 }
 
 /// The batch run as the L1 program runs it.

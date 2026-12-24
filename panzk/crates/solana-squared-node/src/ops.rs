@@ -9,18 +9,18 @@ use std::time::Duration;
 
 use clap::Subcommand;
 use dsig_solana_wire::bridge_vault::{Header, SETTLER};
-use dsig_solana_wire::claim_run::{Reader, dg};
-use dsig_solana_wire::crossing::{SHELL_SEED, name_below};
+use dsig_solana_wire::claim_run::dg;
+use dsig_solana_wire::crossing::{SHELL_SEED, name_along};
 use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, VALUE};
 use dsig_solana_wire::samasika::Staker;
-use dsig_solana_wire::wind_out::{self, Instance};
+use dsig_solana_wire::wind_out;
 use ed25519_dalek::Signer as _;
 use panzk_zkvm::solana_squared::blind_seq::Committee;
 use panzk_zkvm::solana_squared::evidence::{Exit, VkDesc};
 use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
 use panzk_zkvm::solana_squared::step::{Keys, wide};
-use panzk_zkvm::solana_squared::solana_key;
+use panzk_zkvm::solana_squared::{NATIVE, net, solana_key};
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
 use solana_signer::Signer as _;
@@ -146,13 +146,12 @@ pub enum Ops {
         /// Where the account was not made: the number that its address is of.
         #[arg(long, default_value_t = 0)]
         number: u64,
-        /// For an account of a key of a child ledger: the child's address in the network, whose account holds what the child's accounts have.
-        #[arg(long, value_parser = address, requires = "below_opening")]
-        below: Option<Pubkey>,
-        /// A file with what the child's ledger gives for the account, in hex (`Ledger::escape_from_below`), from whoever keeps the child. No command writes it, and the children whose state
-        /// `GET /child/<number>` has are of Solana accounts alone, which do not leave by this.
+        /// For an account of a ledger inside the network: the ledger, by the accounts that lead to it, as `<account>/<account>`.
+        #[arg(long, default_value = "")]
+        below: String,
+        /// What a node answered to `GET /ledger/<the first of those>`, which has the state of every ledger inside it, in a file. A node is asked when none is named.
         #[arg(long, requires = "below")]
-        below_opening: Option<PathBuf>,
+        below_state: Option<PathBuf>,
     },
     /// Add to a stake that is there, or have it stand behind another staker. The amount goes out of the staker's token account, and the stake comes back to that one.
     Stake {
@@ -320,8 +319,9 @@ pub fn run(ops: Ops) -> Result<(), String> {
             Ok(())
         }
         Ops::Reclaim { by, index } => reclaim(&by, index),
-        Ops::Escape { by, address, to, signer_key, one_time_key, number, below, below_opening } => {
-            escape(&by, address, to, signer_key.as_deref(), one_time_key.as_deref(), number, below.zip(below_opening.as_deref()))
+        Ops::Escape { by, address: at, to, signer_key, one_time_key, number, below, below_state } => {
+            let way = below.split('/').filter(|p| !p.is_empty()).map(|p| address(p).map(|k| k.to_bytes())).collect::<Result<Vec<_>, _>>()?;
+            escape(&by, at, to, signer_key.as_deref(), one_time_key.as_deref(), number, &way, below_state.as_deref())
         }
         Ops::Stake { by, amount, behind } => said(by.open().and_then(|(l1, me)| stake(&l1, &me, amount, behind.map(|k| k.to_bytes())))?),
         Ops::Unstake { by, amount } => said(by.open().and_then(|(l1, me)| unstake(&l1, &me, amount))?),
@@ -754,16 +754,17 @@ fn reclaim(by: &Payer, only: Option<u64>) -> Result<(), String> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn escape(
-    by: &Payer, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>, number: u64, below: Option<(Pubkey, &Path)>,
+    by: &Payer, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>, number: u64, way: &[[u8; 32]], state: Option<&Path>,
 ) -> Result<(), String> {
     let (m, l1) = by.open()?;
     if !l1.observe_vault()?.frozen {
         return Err("the vault is not frozen: leave by an exit".into());
     }
     let (at, key) = (address.to_bytes(), key_of(&address.to_bytes()));
-    if let Some((instance, opening)) = below {
-        return escape_below(&m, &l1, address, to, signer_key, one_time_key, &instance.to_bytes(), opening);
+    if !way.is_empty() {
+        return escape_below(&m, &l1, address, to, signer_key, one_time_key, way, state);
     }
     let v = account(&m, &at)?;
     let opening = |how: &str| hex::decode(v["escape"][how].as_str().ok_or("this account does not leave that way")?).map_err(|e| e.to_string());
@@ -808,7 +809,7 @@ fn escape(
         (opening("signer")?, Some((signed, vec![])), None)
     } else if let Some(f) = one_time_key {
         // Its place tells the account's run from the payer's others.
-        let run = l1.record_onetime_escape_consent(key[0] & 0xffff_ffff, &key, &Keys::new(load_secret_32(f)?), recipient, None)?;
+        let run = l1.record_onetime_escape_consent(key[0] & 0xffff_ffff, &key, &Keys::new(load_secret_32(f)?), recipient, &[])?;
         (opening("one_time")?, None, Some(run))
     } else if recipient == at {
         (opening("self")?, None, None)
@@ -826,44 +827,55 @@ fn escape(
     Ok(())
 }
 
-/// An account of a key of a child ledger leaves the frozen vault. The network's light client opens the child's account, `opening` is what the child's ledger
-/// gives, and the holder signs for the child: the same key at the same address in the network, or in another child, has not signed.
+/// An account of the ledger that `way` leads to leaves the frozen vault. The network's light client opens the first ledger's account, that ledger's state opens the rest, and the holder signs for the ledger the account is in:
+/// the same key at the same address in the network, or in another ledger, has not signed. L1 checks all of it, so a node that tells something else has it refused.
 #[allow(clippy::too_many_arguments)]
 fn escape_below(
-    m: &NetworkManifest, l1: &SolanaRpcL1Client, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>, instance: &[u8; 32],
-    opening: &Path,
+    m: &NetworkManifest, l1: &SolanaRpcL1Client, address: Pubkey, to: Option<Pubkey>, signer_key: Option<&Path>, one_time_key: Option<&Path>, way: &[[u8; 32]], state: Option<&Path>,
 ) -> Result<(), String> {
-    let key = key_of(&address.to_bytes());
-    let hex_of = |s: &str| hex::decode(s.trim()).map_err(|e| e.to_string());
-    // Every way out of the child's own account has the account's opening after its kind.
-    let above = hex_of(account(m, instance)?["escape"]["one_time"].as_str().ok_or("the network has no such account")?)?;
-    let there = hex_of(&std::fs::read_to_string(opening).map_err(|e| format!("{}: {e}", opening.display()))?)?;
-    let kind = *there.get(8).ok_or("the child's opening is cut short")?;
-    let recipient = to.unwrap_or(address).to_bytes();
-    // As the last batch left the child. Where proofs moved it since the freeze its opening is of a later state, and L1 alone says what is there.
-    let s = l1.observe_vault()?;
-    let child = Instance::read(&s.state, s.inbox, &mut Reader(above.get(1..).unwrap_or(&[])));
-    if let Ok(e) = child.and_then(|c| c.account(&wind_out::Went::default(), &mut Reader(&there))) {
-        has_room(l1, &recipient, e.lamports)?;
-    }
-    let name = name_below(&dg(&m.vault_address()?), instance);
-    let (ed25519_consent, onetime_consent_run) = match (kind, signer_key, one_time_key) {
-        (wind_out::SIGNER, Some(f), None) => {
-            let k = load_ed25519_signing_key(f)?;
-            let message = escape_message(&name, &key, &recipient).to_vec();
-            (Some(((k.verifying_key().to_bytes(), k.sign(&message).to_bytes(), message), vec![])), None)
+    let (at, key) = (address.to_bytes(), key_of(&address.to_bytes()));
+    let told = match state {
+        Some(f) => {
+            let mut v: Value = std::fs::read(f).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())).map_err(|e| format!("{}: {e}", f.display()))?;
+            v.get_mut("ok").map(Value::take).unwrap_or(v)
         }
-        (wind_out::ONE_TIME, None, Some(f)) => {
-            // The two places tell the account's run from the payer's others.
-            let salt = (key[0] & 0xffff_ffff) | (u64::from(u32::from_le_bytes(instance[..4].try_into().expect("4 bytes"))) << 32);
-            (None, Some(l1.record_onetime_escape_consent(salt, &key, &Keys::new(load_secret_32(f)?), recipient, Some(instance))?))
-        }
-        // A Solana account of a child is not paid: one that came down goes home, and one that was made there has no way out yet.
-        _ => return Err("the child's opening is of another kind than the key named: --signer-key for an Ed25519 key's, --one-time-key for one-time keys'".into()),
+        None => ask(&format!("{}/ledger/{}", base(&m.light_client_url), hex::encode(way[0])), None, LOOK)?,
     };
-    let escape_data = [&above[above.len().min(1)..], &there[..]].concat();
-    let units = l1.execute_action(&L1Action::EscapeAccountBelow { instance: *instance, place: key[0] as u32, recipient, escape_data, ed25519_consent, onetime_consent_run })?;
-    println!("the lamports of {address} in the child {} went to {} ({units} units)", Pubkey::new_from_array(*instance), Pubkey::new_from_array(recipient));
+    let first = crate::below::of_told(&told)?;
+    let (mut kept, mut inside) = (&first, vec![]);
+    for k in &way[1..] {
+        let at = key_of(k);
+        kept = kept.below.get(&at).ok_or_else(|| format!("no ledger that settled is at {}", Pubkey::new_from_array(*k)))?;
+        inside.push((at, &kept.ledger));
+    }
+    // Every way out of the first ledger's own account has the account's opening after its kind.
+    let above = hex::decode(account(m, &way[0])?["escape"]["one_time"].as_str().ok_or("the network has no such account")?).map_err(|e| e.to_string())?;
+    let recipient = to.unwrap_or(address).to_bytes();
+    // Before anybody signs: a one-time key signs this once.
+    let a = kept.ledger.get(&key).ok_or("that ledger has no such account")?;
+    has_room(l1, &recipient, net(&a.holds(), NATIVE) as u64)?;
+    let (by, ed25519_consent, onetime_consent_run) = match (signer_key, one_time_key) {
+        (None, None) if recipient == at && to.is_none() && l1.balance(&at)? == 0 => {
+            return Err(format!("Solana has nothing at {address}. If a Solana key signs there, say so with --to {address}: if none does, the lamports would be lost"));
+        }
+        (None, None) if recipient == at => (wind_out::SELF, None, None),
+        (None, None) => return Err("only the account's holder sends it elsewhere: name --signer-key or --one-time-key".into()),
+        _ if recipient == at => return Err("name --to: the address of an account of a key is one where nobody signs on L1".into()),
+        (Some(f), _) => {
+            let k = load_ed25519_signing_key(f)?;
+            let message = escape_message(&name_along(&m.vault_address()?, way), &key, &recipient).to_vec();
+            (wind_out::SIGNER, Some(((k.verifying_key().to_bytes(), k.sign(&message).to_bytes(), message), vec![])), None)
+        }
+        (_, Some(f)) => {
+            // The account's own name tells its run from the payer's others.
+            let salt = dg(&name_along(&m.vault_address()?, &[way, &[at]].concat()))[0];
+            (wind_out::ONE_TIME, None, Some(l1.record_onetime_escape_consent(salt, &key, &Keys::new(load_secret_32(f)?), recipient, way)?))
+        }
+    };
+    let there = first.ledger.escape_from_below(&inside, &key, by).ok_or("that ledger has no such account")?;
+    let escape_data = [&[way.len() as u8][..], &above[above.len().min(1)..], &there].concat();
+    let units = l1.execute_action(&L1Action::EscapeAccountBelow { way: way.to_vec(), account: at, recipient, escape_data, ed25519_consent, onetime_consent_run })?;
+    println!("the lamports of {address}, {} ledgers down, went to {} ({units} units)", way.len(), Pubkey::new_from_array(recipient));
     Ok(())
 }
 

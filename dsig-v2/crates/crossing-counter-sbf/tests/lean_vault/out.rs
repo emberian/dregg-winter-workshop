@@ -6,11 +6,11 @@ use super::*;
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault::*;
 use dsig_solana_wire::claim_run::{book_vk, bytes, dg};
-use dsig_solana_wire::crossing::name_below;
+use dsig_solana_wire::crossing::{PORT_SEED, name_along};
 use dsig_solana_wire::ledger_run::{Dg, EMPTY_DATA, ZERO, wide};
 use dsig_solana_wire::vault_floor::Circuit;
 use dsig_solana_wire::semvm::machine::{CHECK_MAGIC, DONE, STATEMENT_WORDS, c};
-use dsig_solana_wire::wind_out::{OWNER, PROVED, RUNS, SIGNER, TREASURY, Unmade, Went, consent, exit_leg, release};
+use dsig_solana_wire::wind_out::{MAX_WAY, OWNER, PROVED, RUNS, SELF, SIGNER, TREASURY, Unmade, Went, consent, exit_leg, release};
 
 pub const HELD: u64 = 5_000_000;
 /// What whoever is paid has before, for a treasury's update is less than an account costs.
@@ -127,25 +127,56 @@ pub fn waiting(by_: u8) -> (Both, Call) {
     (b, (vec![sealed::signed(&[&holder()], &m)], accounts, [&[ESCAPE_UNMADE, by_][..], &opening[0], &of.bytes(), &[1], &shown].concat()))
 }
 
-/// An account of an instance below, which was paid something and went on since the freeze when `moved`.
-pub fn below(by_: u8, moved: bool) -> (Both, Call) {
-    let (vk, tag, cm, shown) = kind(by_, 0);
-    let (there, inner) = crossing::state_of(6, &[[KEY, vk, [tag, 9, 0, 0], if tag == 6 { [6; 4] } else { ZERO }, cm, [2, HELD, 0, 0]]]);
-    let child: Dg = [77, 5, 5, 5];
-    let (state, opening) = crossing::state_of(1, &[[child, [7; 4], [5, 3, 0, 0], ZERO, if moved { [8; 4] } else { dg(&there[..32]) }, [1, HELD + 9, 0, 0]]]);
+/// The account of a ledger below that has the one it lies in, `n` ledgers down.
+pub fn child(n: usize) -> Dg {
+    [77 + n as u64, 5, 5, 5]
+}
+
+/// An account `deep` ledgers down, which the vault's ledger has something in when `by_` is [`SELF`]. When `moved`, the first ledger was paid something and went on since the freeze, and each other, and the account, was paid
+/// something: 21 of what it has.
+pub fn below(by_: u8, moved: bool, deep: usize) -> (Both, Call) {
+    let paid = if moved { 21 } else { 0 };
+    let record = if by_ == SELF {
+        [dg(home().as_ref()), EMPTY_DATA, [1, HELD, 0, 0], ZERO, ZERO, ZERO]
+    } else {
+        let (vk, tag, cm, _) = kind(by_, paid);
+        [KEY, vk, [tag, 9, 0, 0], if tag == 6 { [6; 4] } else { ZERO }, cm, [2, HELD, 0, 0]]
+    };
+    let (mut state, opening) = crossing::state_of(6, &[record]);
+    let mut held = [&6u64.to_le_bytes()[..], &[by_], &opening[0]].concat();
+    let mut stands = ZERO;
+    for n in (0..deep).rev() {
+        stands = dg(&state[..32]);
+        let inbox = if n == 0 { 1 } else { 5 };
+        let (s, o) = crossing::state_of(inbox, &[[child(n), [7; 4], [5, 3, 0, 0], ZERO, if moved && n == 0 { [8; 4] } else { stands }, [1, HELD + 9, 0, 0]]]);
+        state = s;
+        held = [if n == 0 { vec![deep as u8] } else { inbox.to_le_bytes().to_vec() }, o[0].clone(), held].concat();
+    }
+    if by_ != SELF {
+        held.push(1);
+        held.extend(kind(by_, paid).3);
+    }
     let mut b = frozen(&state);
     b.vault_put(V_TAKEN, &(2 * HELD).to_le_bytes());
-    let record = went(&b, &child);
+    let mut way: Vec<[u8; 32]> = (0..deep).map(|n| *bytes(&child(n))).collect();
+    let name = name_along(b.vault.as_array(), &way);
+    way.push(*bytes(&record[0]));
+    let mut records = vec![went(&b, &child(0))];
+    records.extend((2..=way.len()).map(|n| at(&[PORT_SEED, b.vault.as_ref(), &name_along(b.vault.as_array(), &way[..n])])));
     if moved {
-        b.put(record, PROGRAM, 10_000_000, [&WENT_SEED[..], &Went { paid: 9, legs: 1, commitment: dg(&there[..32]), shown: 0 }.bytes()].concat());
+        b.put(records[0], PROGRAM, 10_000_000, [&WENT_SEED[..], &Went { paid: 9, legs: 1, commitment: stands, shown: 0 }.bytes()].concat());
+        records[1..].iter().for_each(|r| b.put(*r, PROGRAM, 10_000_000, [&PORT_SEED[..], &paid.to_le_bytes()].concat()));
     }
-    let name = name_below(&dg(b.vault.as_ref()), bytes(&child));
-    let m = said(by_, &name, &KEY, 0);
     let from = Address::new_from_array([0xBB; 32]);
-    let held = [&opening[0][..], &6u64.to_le_bytes(), &[by_], &inner[0], &[1], &shown].concat();
     b.put(from, SYSTEM, 100_000_000, held.clone());
-    let accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(record), rw(places(&name, &KEY)), rw(home()), ro(SYSTEM), ro(from), ro(sealed::INSTRUCTIONS)];
-    (b, (vec![sealed::signed(&[&holder()], &m)], accounts, [&[ESCAPE_BELOW, 1][..], &0u32.to_le_bytes(), &(held.len() as u32).to_le_bytes()].concat()))
+    let mut accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(home()), ro(SYSTEM), ro(from)];
+    accounts.extend(records.into_iter().map(rw));
+    let mut signed = vec![];
+    if by_ != SELF {
+        accounts.push(ro(sealed::INSTRUCTIONS));
+        signed.push(sealed::signed(&[&holder()], &said(by_, &name, &KEY, paid)));
+    }
+    (b, (signed, accounts, [&[ESCAPE_BELOW, 1][..], &0u32.to_le_bytes(), &(held.len() as u32).to_le_bytes()].concat()))
 }
 
 const CHECK: Address = Address::new_from_array([0xBC; 32]);
@@ -244,14 +275,54 @@ fn what_waits_for_a_key_leaves_as_its_account_would() {
 }
 
 #[test]
-fn an_account_below_leaves_out_of_what_is_held_for_its_instance() {
-    for by_ in [SIGNER, OWNER, RUNS, TREASURY] {
-        for moved in [false, true] {
-            let (mut b, c) = below(by_, moved);
-            send(&mut b, &c).unwrap();
-            assert_eq!(has(&b), if by_ == TREASURY { 30 } else { HELD });
+fn an_account_below_leaves_out_of_what_is_held_for_the_ledgers_it_lies_in() {
+    for by_ in [SELF, SIGNER, OWNER, RUNS, TREASURY] {
+        for (moved, deep) in [(false, 1), (true, 1), (true, 2), (false, MAX_WAY)] {
+            let (mut b, c) = below(by_, moved, deep);
+            let units = send(&mut b, &c).unwrap_or_else(|e| panic!("kind {by_}, {deep} deep, moved {moved}: {e:?}"));
+            let paid = if moved { 21 } else { 0 };
+            assert_eq!(has(&b), if by_ == TREASURY { 30 } else { HELD - paid });
+            // It is counted at each ledger that it lies in, and at the account.
+            for r in &c.1[6..6 + deep] {
+                assert_eq!(b.get(&r.pubkey).data[8..], (paid + has(&b)).to_le_bytes());
+            }
             assert!(send(&mut b, &c).is_err(), "once");
+            println!("an account of kind {by_}, {deep} ledgers down: {units} units");
         }
+    }
+}
+
+/// A ledger inside another is an account of it, whose holder may take all of it: what is in it is paid out of the same lamports, and nobody has them twice. In either order.
+#[test]
+fn a_ledger_is_paid_whole_or_through_what_is_in_it() {
+    for whole_first in [true, false] {
+        // Alice's account, two ledgers down, and the ledger it is in, which is under a key of the same holder.
+        let (vk, _, cm, shown) = kind(SIGNER, 0);
+        let (inner, o2) = crossing::state_of(6, &[[KEY, vk, [5, 9, 0, 0], ZERO, cm, [2, HELD, 0, 0]]]);
+        let (middle, o1) = crossing::state_of(5, &[[child(1), vk, [5, 3, 0, 0], ZERO, dg(&inner[..32]), [1, HELD, 0, 0]]]);
+        // The first ledger has as much again, which is somebody else's.
+        let (state, o0) = crossing::state_of(1, &[[child(0), [7; 4], [5, 3, 0, 0], ZERO, dg(&middle[..32]), [1, 2 * HELD, 0, 0]]]);
+        let mut b = frozen(&state);
+        b.vault_put(V_TAKEN, &(2 * HELD).to_le_bytes());
+        let way = [child(0), child(1), KEY].map(|k| *bytes(&k));
+        let name = |n: usize| name_along(b.vault.as_array(), &way[..n]);
+        let record = |n: usize| at(&[PORT_SEED, b.vault.as_ref(), &name(n)]);
+        let from = [Address::new_from_array([0xB1; 32]), Address::new_from_array([0xB2; 32])];
+        let whole = [&[1][..], &o0[0], &5u64.to_le_bytes(), &[SIGNER], &o1[0], &[1], &shown].concat();
+        let through = [&[2][..], &o0[0], &5u64.to_le_bytes(), &o1[0], &6u64.to_le_bytes(), &[SIGNER], &o2[0], &[1], &shown].concat();
+        let call = |i: usize, held: &[u8], records: &[Address], m: [u8; 50]| -> Call {
+            let mut accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(home()), ro(SYSTEM), ro(from[i]), rw(went(&b, &child(0)))];
+            accounts.extend(records.iter().map(|r| rw(*r)));
+            accounts.push(ro(sealed::INSTRUCTIONS));
+            (vec![sealed::signed(&[&holder()], &m)], accounts, [&[ESCAPE_BELOW, 1][..], &0u32.to_le_bytes(), &(held.len() as u32).to_le_bytes()].concat())
+        };
+        let calls = [call(0, &whole, &[record(2)], said(SIGNER, &name(1), &child(1), 0)), call(1, &through, &[record(2), record(3)], said(SIGNER, &name(2), &KEY, 0))];
+        b.put(from[0], SYSTEM, 100_000_000, whole);
+        b.put(from[1], SYSTEM, 100_000_000, through);
+        let (first, second) = if whole_first { (0, 1) } else { (1, 0) };
+        send(&mut b, &calls[first]).unwrap();
+        assert!(send(&mut b, &calls[second]).is_err(), "the same lamports again, whole first: {whole_first}");
+        assert_eq!((has(&b), life::of_vault(&b, V_ESCAPED)), (HELD, HELD));
     }
 }
 
@@ -282,7 +353,13 @@ mod each {
         out(waiting(TREASURY), None)
     }
     fn leaving_from_below() -> Case {
-        out(below(RUNS, true), Some(6))
+        out(below(RUNS, true, 1), Some(4))
+    }
+    fn leaving_from_two_ledgers_down() -> Case {
+        out(below(SIGNER, true, 2), Some(4))
+    }
+    fn lamports_from_below() -> Case {
+        out(below(SELF, true, 1), Some(4))
     }
 
     #[test]
@@ -290,6 +367,7 @@ mod each {
         for (name, make) in [
             ("a_key_leaving", a_key_leaving as fn() -> Case), ("a_leg_by_a_proof", a_leg_by_a_proof), ("a_program_leaving", a_program_leaving), ("a_treasury_leaving", a_treasury_leaving),
             ("what_waits_leaving", what_waits_leaving), ("a_treasury_waiting", a_treasury_waiting), ("leaving_from_below", leaving_from_below),
+            ("leaving_from_two_ledgers_down", leaving_from_two_ledgers_down), ("lamports_from_below", lamports_from_below),
         ] {
             mutants(name, make, 700);
         }

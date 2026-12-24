@@ -23,6 +23,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode};
+use dsig_solana_wire::wind_out::MAX_WAY;
 use panzk_zkvm::solana_squared::evidence::StepChain;
 use panzk_zkvm::solana_squared::step::child::{self, Code, Settles};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, stripped};
@@ -61,6 +62,11 @@ fn root_of(what: &str, s: &str) -> Result<Root, String> {
 /// The accounts that lead to a ledger, as `<account>/<account>`; nothing for the network itself.
 pub fn path_of(s: &str) -> Result<Vec<Root>, String> {
     s.split('/').filter(|p| !p.is_empty()).map(|p| root_of("a ledger's account", p)).collect()
+}
+
+/// Whether an account of the ledger at `path` could leave a frozen vault, which goes down through so many ledgers and no more.
+fn shallow(path: &[Root]) -> Result<(), String> {
+    if path.len() > MAX_WAY { Err(format!("a ledger {} deep: nobody could take what is in it out of a frozen vault, which opens {MAX_WAY} at most", path.len())) } else { Ok(()) }
 }
 
 fn ask(url: &str, body: Option<&Value>) -> Result<Value, String> {
@@ -269,9 +275,7 @@ impl Operator {
         let env = Env::new(&m, [0; 32], None, &o.dir)?;
         let (net, path) = (Network::new(&m, o.at.node.as_deref(), &env)?, path_of(&o.at.ledger)?);
         let (_, up) = path.split_last().ok_or("--in: which ledger to run, by the accounts that lead to it")?;
-        if path.len() > MOST_PROOFS {
-            return Err(format!("a ledger {} deep: a batch has the proofs of {MOST_PROOFS} at most", path.len()));
-        }
+        shallow(&path)?;
         let url = match (&o.above, up.is_empty()) {
             (Some(u), false) => u.trim_end_matches('/').to_owned(),
             (None, true) => net.node.clone(),
@@ -712,6 +716,7 @@ impl User {
 
     /// Make a ledger inside this one: its account here. It has nothing, and anybody may run it.
     pub fn found(&self, number: u64) -> Result<Root, String> {
+        shallow(&[&self.path[..], &[Root::default()]].concat())?;
         self.make(self.net.code.vk(), Ledger::default().root(), number, None)
     }
 

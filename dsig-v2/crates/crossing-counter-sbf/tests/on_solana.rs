@@ -416,26 +416,28 @@ impl Net {
         self.send_after(None, accounts, [&[v::ESCAPE, wind_out::SELF][..], opening].concat())
     }
 
-    /// Where the places paid below the instance at `instance` are marked.
-    fn paid_below(&self, instance: &[u8; 32], place: u32) -> Address {
-        let name = name_below(&dg(self.vault.as_ref()), instance);
-        at(&[v::ESCAPE_SEED, &name, &(place >> v::ESCAPE_BITS).to_le_bytes()], &PROGRAM)
+    /// Where what left the account below is counted that `way` leads to, its own address the last.
+    fn paid_below(&self, way: &[[u8; 32]]) -> Address {
+        at(&[PORT_SEED, self.vault.as_ref(), &name_along(self.vault.as_array(), way)], &PROGRAM)
     }
 
-    /// The account at `key` of the instance at `instance` leaves for `to`. `found`: what opens the instance, how many entries it had taken in, the kind, and what opens the
+    /// The account at `key` of the instance at `instance` leaves for `to`. `found`: how many ledgers down it is, what opens the instance, how many entries it had taken in, the kind, and what opens the
     /// account under it. What a key signed is in the instruction; the rest in an account, after 5 bytes of something else.
     fn below(&mut self, instance: &[u8; 32], key: &[u8; 32], found: &[u8], to: Address, shown: Shown) -> Result<u64, String> {
-        let records = [self.went(instance), self.paid_below(instance, dg(key)[0] as u32)];
-        let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(records[0]), rw(records[1]), rw(to), ro(SYSTEM)];
+        let records = [self.went(instance), self.paid_below(&[*instance, *key])].map(rw);
+        let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(to), ro(SYSTEM)];
         let (first, data) = match shown {
             Shown::Signed(m) => {
-                accounts.extend([ro(SYSTEM), ro(INSTRUCTIONS)]);
+                accounts.push(ro(SYSTEM));
+                accounts.extend(records);
+                accounts.push(ro(INSTRUCTIONS));
                 (Some(self.signed(&m)), [&[v::ESCAPE_BELOW, 0][..], found, &[0]].concat())
             }
             Shown::Nothing | Shown::Run(_) => {
                 let from = Address::new_from_array([0xBC; 32]);
                 self.put(from, SYSTEM, 100_000_000, [&[9; 5][..], found].concat());
                 accounts.push(ro(from));
+                accounts.extend(records);
                 accounts.extend(if let Shown::Run(run) = shown { Some(ro(run)) } else { None });
                 (None, [&[v::ESCAPE_BELOW, 1][..], &5u32.to_le_bytes(), &(found.len() as u32).to_le_bytes()].concat())
             }
@@ -587,7 +589,7 @@ fn an_account_of_a_key_below_leaves_once() {
     let instance = |at: &[u8; 32], port| [dg(at), vk, [5, 3, 0, 0], ZERO, dg(&state[..32]), [1, port, 0, 0]];
     let (s0, o0) = state_of(1, &[instance(&one, 10 * M), instance(&two, 4 * M)]);
     net.settled_at(&s0, 20 * M);
-    let found = |i: usize, by: u8, j: usize| [&o0[i][..], &6u64.to_le_bytes(), &[by], &o1[j]].concat();
+    let found = |i: usize, by: u8, j: usize| [&[1][..], &o0[i], &6u64.to_le_bytes(), &[by], &o1[j]].concat();
     let names = [one, two].map(|i| name_below(&dg(&vault), &i));
     let consent = |of: &[u8; 32], key: &[u8; 32]| wind_out::consent(of, &dg(key), TO.as_array());
     let signed = |of: &[u8; 32], key: &[u8; 32]| Shown::Signed(wide(&consent(of, key)));
@@ -785,7 +787,7 @@ fn a_solana_account_below_is_not_paid_as_one_made_there() {
     let (s0, o0) = state_of(1, &[sol(away, 0), [dg(&child), [7; 4], [5, 3, 0, 0], ZERO, dg(&s1[..32]), [1, 3 * LAMPORTS, 0, 0]]]);
     net.settled_at(&s0, 5 * LAMPORTS);
     net.vault_put(v::V_FROZEN, &[1]);
-    let made_there = [&o0[1][..], &6u64.to_le_bytes(), &[wind_out::SELF], &o1[0]].concat();
+    let made_there = [&[1][..], &o0[1], &6u64.to_le_bytes(), &[wind_out::SELF], &o1[0]].concat();
     refused(net.below(&child, COUNTER.as_array(), &made_there, COUNTER, Shown::Nothing), RULE);
     let found = [&[1][..], &o0[0], &child[..], own, bytes(&marked(0, own, &three)), &o0[1], &6u64.to_le_bytes(), &o1[0]].concat();
     net.escape(escaping(&found, None, &twelve), &[net.went(&child)]).unwrap();

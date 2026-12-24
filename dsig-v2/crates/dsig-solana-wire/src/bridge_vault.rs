@@ -40,7 +40,7 @@
 //!   has settled for the lease and [`V_WIND_SLOTS`] more, anybody may freeze it, for good. Nothing is deposited or settled after that. The
 //!   deposits no batch took go back ([`RECLAIM`]), the exits of settled batches are claimed as before, and each account's lamports leave
 //!   with a path to it under the settled state ([`ESCAPE`], [`crate::wind_out`]): all at once, but a treasury's by updates its floor allows.
-//!   An account of a key of an instance below the ledger leaves by a path under that instance's state ([`ESCAPE_BELOW`]).
+//!   An account of a ledger below the vault's, at any depth to [`crate::wind_out::MAX_WAY`], leaves by its path under that ledger's state ([`ESCAPE_BELOW`]).
 //!   Lamports at the address of a key whose account was not made leave as that account's would ([`ESCAPE_UNMADE`]).
 
 use crate::keccak::{Digest, Keccak256Oracle};
@@ -120,7 +120,7 @@ pub const RECLAIM: u8 = 61;
 pub const ESCAPE: u8 = 62;
 /// Begin to read the one-time signature of the holder of an account on where its lamports go.
 pub const ESCAPE_CONSENT: u8 = 63;
-/// Pay an account of a key of an instance below the ledger of a frozen vault ([`crate::wind_out::Instance`]).
+/// Pay an account of a ledger below that of a frozen vault, in it or in one of those inside it ([`crate::wind_out::Way`]).
 pub const ESCAPE_BELOW: u8 = 83;
 /// Pay the lamports that wait in a frozen vault at the address of an account of a key that was not made ([`crate::wind_out::Unmade`], Lean `Takes.unmade`). Data:
 /// [`crate::wind_out::Escape::unmade`]'s; for an Ed25519 key the index of the signature's instruction, then what [`crate::wind_out::Escape::asks`] reads. Accounts: payer (signer),
@@ -145,8 +145,7 @@ pub type Digest50 = [u8; 50];
 pub const VAULT_SEED: &[u8; 8] = b"SSQVAULT";
 pub const DEPOSIT_SEED: &[u8; 8] = b"SSQDEPST";
 pub const BATCH_SEED: &[u8; 8] = b"SSQBATCH";
-/// The places of the ledger whose Solana accounts have left a frozen vault, 2,048 to a record, at `[ESCAPE_SEED, vault, place >> 11]`; and the places of an instance
-/// below it whose accounts of keys have ([`ESCAPE_BELOW`]), at `[ESCAPE_SEED, the instance's name, place >> 11]` ([`crate::crossing::name_below`]).
+/// The places of the ledger whose Solana accounts have left a frozen vault, 2,048 to a record, at `[ESCAPE_SEED, vault, place >> 11]`.
 pub const ESCAPE_SEED: &[u8; 8] = b"SSQESCAP";
 pub const ESCAPE_BITS: u32 = 11;
 pub const ESCAPE_LEN: usize = 8 + (1 << ESCAPE_BITS) / 8;

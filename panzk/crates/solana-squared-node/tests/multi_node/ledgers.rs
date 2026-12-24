@@ -143,4 +143,39 @@ fn a_ledger_in_a_ledger_settles_by_its_own_proof() {
     assert_eq!(num(&told["lamports"]), inside);
     assert_eq!((n.status()["settled_by"].as_str(), n.see().frozen), (Some("proof"), false));
     println!("  {} batches of the network, {} of the ledger", n.see().seq, told["batches"]);
+
+    // Everybody who runs anything is gone, and the vault is frozen. Alice has 70,000,000 two ledgers down, whose operators nobody replaced: she takes them out with her key and with a copy of what a node told of the first.
+    let copy = h.dir.join("l2.json");
+    std::fs::write(&copy, ask("GET", &format!("{}/ledger/{l2}", n.gateway), None).unwrap().to_string()).unwrap();
+    n.still();
+    n.of.stop("sequencer").unwrap();
+    (0..4).for_each(|i| n.of.stop(&format!("committee-{i}")).unwrap());
+    let s = n.see();
+    for _ in 0..2 {
+        n.l1.warp_slots_rpc(s.lease_slots + s.wind_slots).unwrap();
+    }
+    until("the watchtower to wind the vault out", || n.see().frozen.then_some(()));
+    let payer = h.dir.join("payer.key");
+    let fees = SigningKey::from_bytes(&[74; 32]);
+    std::fs::write(&payer, hex::encode([74; 32])).unwrap();
+    n.l1.airdrop_rpc(&addr(&fees), SOL).unwrap();
+    let network = n.of.dir.join("network.toml");
+    let out = |below: &str, key: &str, to: &[u8; 32]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_solana-squared"))
+            .args(["escape", "--manifest", network.to_str().unwrap(), "--payer-key", payer.to_str().unwrap(), "--address", &hex_of(&account_of(&alice)), "--below", below, "--below-state", copy.to_str().unwrap()])
+            .args(["--signer-key", key, "--to", &hex::encode(to)])
+            .output()
+            .unwrap();
+        if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_owned()) }
+    };
+    let (hers, held) = ([0xa1; 32], n.see().vault_lamports);
+    n.l1.airdrop_rpc(&hers, RENT).unwrap();
+    let was = n.balances(&[hers])[0];
+    assert!(out(&l3, &bob_key, &hers).is_err(), "his key is not hers");
+    println!("  {}", timed("out of a dead network, from two ledgers down", || out(&l3, &alice_key, &hers).unwrap()));
+    assert_eq!(n.balances(&[hers])[0], was + 70_000_000);
+    assert!(out(&l3, &alice_key, &hers).is_err(), "once");
+    // And what she has in the outer one: the same key at the same address, and another ledger.
+    out(&l2, &alice_key, &hers).unwrap();
+    assert_eq!((n.balances(&[hers])[0], n.see().vault_lamports), (was + 320_000_000, held - 320_000_000));
 }

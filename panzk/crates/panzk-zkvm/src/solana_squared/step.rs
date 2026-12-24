@@ -291,17 +291,21 @@ impl Ledger {
         Some([&[by][..], &self.opening(k)?].concat())
     }
 
-    /// What this ledger gives, as an instance below a frozen vault's, for its account at `k` to leave: how many entries it has taken in, then
-    /// [`Self::escape`]'s ([`dsig_solana_wire::wind_out::Instance::account`]).
-    pub fn escape_from_below(&self, k: &Root, by: u8) -> Option<Vec<u8>> {
-        Some([&self.inbox.to_le_bytes()[..], &self.escape(k, by)?].concat())
+    /// What this ledger gives, as one below a frozen vault's, for the account at `k` to leave that `way` leads to: each ledger on the way, by its account in the one before, where it stands. The account is this ledger's own
+    /// where there is none. How many entries the ledger has taken in, then what opens the next, or [`Self::escape`]'s ([`dsig_solana_wire::wind_out::Way`]).
+    pub fn escape_from_below(&self, way: &[(Root, &Ledger)], k: &Root, by: u8) -> Option<Vec<u8>> {
+        let there = match way {
+            [] => self.escape(k, by)?,
+            [(at, inside), rest @ ..] => [self.opening(at)?, inside.escape_from_below(rest, k, by)?].concat(),
+        };
+        Some([&self.inbox.to_le_bytes()[..], &there].concat())
     }
 
-    /// The data with which the account at `k` of `below` leaves a frozen vault whose ledger this is, and which has `below` as the instance at `instance`
-    /// ([`dsig_solana_wire::wind_out::Instance`], `ESCAPE_BELOW`): `below` is that instance where it stands, in the state its account here commits to or
-    /// where its proofs moved it since the freeze. What a holder below signs names the instance ([`dsig_solana_wire::crossing::name_below`]).
-    pub fn escape_below(&self, instance: &Root, below: &Ledger, k: &Root, by: u8) -> Option<Vec<u8>> {
-        Some([self.opening(instance)?, below.escape_from_below(k, by)?].concat())
+    /// The data with which the account at `k` leaves a frozen vault whose ledger this is, where it is in the ledger that `way` leads to (`ESCAPE_BELOW`): the first of them where it stands, in the state its account here
+    /// commits to or where its proofs moved it since the freeze, and each other in the state that the one before has of it. What a holder there signs names that ledger ([`dsig_solana_wire::crossing::name_along`]).
+    pub fn escape_below(&self, way: &[(Root, &Ledger)], k: &Root, by: u8) -> Option<Vec<u8>> {
+        let ((at, first), rest) = way.split_first()?;
+        Some([&[way.len() as u8][..], &self.opening(at)?, &first.escape_from_below(rest, k, by)?].concat())
     }
 
     /// The root as the engine's commitment.

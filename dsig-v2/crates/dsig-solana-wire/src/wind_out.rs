@@ -22,13 +22,11 @@
 //! An account under a key that is of none of these kinds has no way out, and L1 established no leg of it before (Lean `unread_key_never_moves`): do
 //! not deposit to one in a vault that L1 checks.
 //!
-//! **An account of an instance below** ([`Instance`], Lean `Moves.below`): the ledger has an account whose commitment is the root of another ledger of this
-//! shape, and holds lamports for it. An account of a key there leaves whole, once, by what its kind asks above, where what its holder signs names the
-//! instance ([`crate::crossing::name_below`]) and not the vault. It is paid out of what the ledger holds for the instance, as all that leaves the instance is.
-//! A treasury there has one update, and a book's account none. A Solana account there that came down goes home ([`crate::crossing::ESCAPE`]); one that was
-//! made there is not paid, and its lamports stay in the frozen vault. To pay it, the place of an account that went home has to be marked, or it would be paid again as one made there:
-//! the model has the mark (`Moves.home`'s `new`) and the programs' way home does not write it. Users are told in `docs/guide/architecture.md`, "What you keep when everybody is gone".
-
+//! **An account of a ledger below** ([`Way`], Lean `Moves.below`, `LedgersOut`): the vault's ledger may have an account whose commitment is the root of another ledger of this shape, for which it holds lamports, and
+//! that one such accounts too, [`MAX_WAY`] deep. An account of a key there leaves by what its kind asks above, where what its holder signs names the ledger it is in ([`crate::crossing::name_below`]) and not the
+//! vault. What it is paid is charged to it and to every ledger that it lies in, and each has one count of all that left it, by its own key or through what lies in it: so nobody there is paid out of what is somebody
+//! else's (Lean `nobody_below_has_more_than_theirs`). A Solana account there that came down goes home ([`crate::crossing::ESCAPE`]); one that was made there and has lamports alone is paid at its address. An account
+//! there under a book's key has no way out of its own, and neither has a Solana account with data that was made there: their lamports stay in the frozen vault.
 //!
 //! **What waits for a key** ([`Unmade`], Lean `Takes.unmade`): an account of a key has its address before it is made, and lamports may be there already. While the vault
 //! lives whoever has the key makes the account, and it has them. In a frozen vault nobody makes one: they are paid as that account's would be, to whoever shows what
@@ -194,7 +192,7 @@ fn held(pt: &Dg) -> u64 {
     if pt[0] == 0 { 0 } else { pt[1] }
 }
 
-/// An instance below: an account of a key whose commitment is the root of another ledger (Lean `Moves.below`'s `inst`, `Lies.further`'s).
+/// An instance below: an account of a key whose commitment is the root of another ledger (Lean `Nested`, `Lies.further`'s `inst`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Instance {
     /// Its address in the ledger it is settled on.
@@ -224,14 +222,46 @@ impl Instance {
     pub fn name(&self, of: &Dg) -> Key {
         name_below(of, bytes(&self.key))
     }
+}
 
-    /// An account of a key of its ledger, in the state where `went` says it stands: the settled one, or where proofs moved it since the freeze. Data: how many
-    /// entries it had taken in, then [`Escape::read`]'s. A leg by a proof names the ledger it is of, and an account here is of the one below. A Solana account
-    /// is paid at its address, and an address that came down and went home would be paid again.
-    pub fn account(&self, went: &Went, r: &mut Reader<'_>) -> Result<Escape, Refused> {
-        let inbox = r.u64()?;
-        let e = Escape::read(&wide(&went.stands(&self.commitment)), inbox, r)?;
-        if matches!(e.by, PROVED | SELF) { Err(Refused::Rule) } else { Ok(e) }
+/// Ledgers that an account of a frozen vault may lie in, one inside the other, below the vault's own. Each is an opening of some 285,000 units, and so is the account's: a fourth would take a transaction past the
+/// 1,400,000 that it may have.
+pub const MAX_WAY: usize = 3;
+
+/// A ledger on the way down from a vault's to where an account lies (Lean `Nested`): the state it is in, how many entries it had taken in, and its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Way {
+    state: [u8; 50],
+    inbox: u64,
+    pub name: Key,
+}
+
+impl Way {
+    /// The vault's own ledger.
+    pub fn of(vault: &Key, state: &[u8], inbox: u64) -> Result<Self, Refused> {
+        Ok(Way { state: state.try_into().map_err(|_| Refused::Shape)?, inbox, name: *vault })
+    }
+
+    /// An account of this ledger that is a ledger. Data: [`account`]'s.
+    pub fn instance(&self, r: &mut Reader<'_>) -> Result<Instance, Refused> {
+        Instance::read(&self.state, self.inbox, r)
+    }
+
+    /// Into that ledger, in the state where `went` says it stands: the one that this one has of it, or where its proofs moved it since the freeze, which only an account of the vault's ledger has. Data: how many
+    /// entries it had taken in.
+    pub fn down(&self, inst: &Instance, went: &Went, r: &mut Reader<'_>) -> Result<Self, Refused> {
+        Ok(Way { state: wide(&went.stands(&inst.commitment)), inbox: r.u64()?, name: inst.name(&dg(&self.name)) })
+    }
+
+    /// An account of this ledger, where that is one below. Data: [`Escape::read`]'s. A leg by a proof names the vault it is of, and is of no account here. A Solana account is paid at its address when it is lamports
+    /// alone that were sent there: one that came down has another digest, of the number that it left with, and is landed with its data.
+    pub fn account(&self, r: &mut Reader<'_>) -> Result<Escape, Refused> {
+        let by = r.u8()?;
+        let (rec, slot) = account_at(&self.state, self.inbox, r)?;
+        if by == PROVED || (by == SELF && (rec[1] != EMPTY_DATA || rec[2][0] != 1)) {
+            return Err(Refused::Rule);
+        }
+        Escape::of(by, rec, slot)
     }
 }
 
@@ -392,8 +422,8 @@ pub fn exit_leg(vault: &Key, key: &Dg, vk: &Dg, to: &Key, before: &Dg, after: &D
 }
 
 /// What the holder of the account at `key` signs to have its lamports at `to` when `vault` is frozen: its four words with a one-time
-/// key, and the 50 bytes of [`wide`] with an Ed25519 key. It is of fewer blocks than a leg, so is no leg's digest. For an account of an instance
-/// below, `vault` is the instance's name ([`Instance::name`]), here and in [`release`]: the same key at the same address in another ledger has not signed.
+/// key, and the 50 bytes of [`wide`] with an Ed25519 key. It is of fewer blocks than a leg, so is no leg's digest. For an account of a ledger
+/// below, `vault` is that ledger's name ([`Instance::name`]), here and in [`release`]: the same key at the same address in another ledger has not signed.
 pub fn consent(vault: &[u8; 32], key: &Dg, to: &[u8; 32]) -> Dg {
     chain_from(ZERO, &[dg(vault), *key, dg(to), [10, 0, 0, 0]])
 }
@@ -507,17 +537,28 @@ mod tests {
         let (d, s) = state(0, record(5, [0, 100, 0, 0]));
         assert_eq!(Instance::read(&s, 3, &mut Reader(&d[1..])).map(|i| i.port), Ok(0));
 
-        let open = |went: &Went, inbox: u64, opening: &[u8]| inst.account(went, &mut Reader(&[&inbox.to_le_bytes()[..], opening].concat()));
+        let (above, _) = state(0, record(6, [1, 100, 0, 0]));
+        let open = |went: &Went, inbox: u64, opening: &[u8]| {
+            let data = [&above[1..], &inbox.to_le_bytes()[..], opening].concat();
+            let mut r = Reader(&data);
+            let vaults = Way::of(&VAULT, &top, 3)?;
+            assert_eq!(vaults.instance(&mut r), Ok(inst));
+            let there = vaults.down(&inst, went, &mut r)?;
+            assert_eq!(there.name, inst.name(&dg(&VAULT)));
+            there.account(&mut r)
+        };
         let e = open(&Went::default(), 3, &below).unwrap();
         assert_eq!((e.by, e.key, e.lamports, e.place), (SIGNER, [9, 1, 1, 1], 60, 9));
         // Another count of entries is another state, and a proof of the account itself would be of the ledger below.
         assert_eq!(open(&Went::default(), 2, &below), Err(Refused::Account));
         assert_eq!(open(&Went::default(), 3, &[&[PROVED][..], &below[1..]].concat()), Err(Refused::Rule));
-        // A Solana account opens under the vault's own state, and not as an account of an instance.
-        let (d, s) = state(SELF, [[9, 1, 1, 1], [2; 4], [1, 50, 0, 0], ZERO, ZERO, ZERO]);
-        let has = Instance { commitment: root(&s), ..inst };
-        assert_eq!(Escape::read(&s, 3, &mut Reader(&d)).map(|e| e.lamports), Ok(50));
-        assert_eq!(has.account(&Went::default(), &mut Reader(&[&3u64.to_le_bytes()[..], &d].concat())), Err(Refused::Rule));
+        // A Solana account opens there when it is lamports that were sent to its address, and not when it has the digest of one that came down or of a token account.
+        let sol = |x, tag| {
+            let (d, s) = state(SELF, [[9, 1, 1, 1], x, [tag, 50, 0, 0], ZERO, ZERO, ZERO]);
+            assert_eq!(Escape::read(&s, 3, &mut Reader(&d)).map(|e| e.lamports), Ok(50));
+            Way { state: s, inbox: 3, name: VAULT }.account(&mut Reader(&d)).map(|e| (e.by, e.lamports))
+        };
+        assert_eq!([sol(EMPTY_DATA, 1), sol([2; 4], 1), sol(EMPTY_DATA, 2)], [Ok((SELF, 50)), Err(Refused::Rule), Err(Refused::Rule)]);
         // Proofs moved the instance on since the freeze: it is where they left it, and not in the settled state any more.
         let went = Went { legs: 1, commitment: root(&moved), ..Went::default() };
         assert_eq!(open(&went, 3, &later).map(|e| e.lamports), Ok(45));
