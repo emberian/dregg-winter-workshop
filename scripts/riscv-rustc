@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Print the path of the one rustc that the RISC-V guests (rvlift/guests) are compiled with. The first time it is downloaded.
+#
+#   RUSTC=$(scripts/riscv-rustc) cargo build --release --target riscv64im-succinct-zkvm-elf ...
+#
+# A guest's key is made of its machine code, and another rustc writes other machine code: a node whose guests came from
+# another version refuses the proofs that the rest of the network makes. So the version is fixed here, by the hash of its
+# archive. `sp1up` installs whichever is the newest. It is the rustc of Succinct's fork alone, for its targets; cargo is
+# the repository's own. If the toolchain `succinct` that rustup has is this version, it is that one.
+set -euo pipefail
+VERSION=1.93.0-dev RELEASE=succinct-1.93.0-64bit
+if command -v rustup > /dev/null && [ "$(rustc +succinct -V 2>/dev/null)" = "rustc $VERSION" ]; then
+  rustup which --toolchain succinct rustc; exit
+fi
+case $(uname -sm) in
+  "Linux x86_64") host=x86_64-unknown-linux-gnu hash=99e68dd864dd7ee9688333346b428452c705d82a11098e51146389417e0c82c6 ;;
+  "Linux aarch64") host=aarch64-unknown-linux-gnu hash=03399c2e31561dcefd58fe1f467b8ef44fc693531f1326520513b3961a7a9267 ;;
+  "Darwin arm64") host=aarch64-apple-darwin hash=8ee4ea0f27efbf73ddfe8a2038ced4c0802fdcf9e1ee109349763b9f4a808cf6 ;;
+  "Darwin x86_64") host=x86_64-apple-darwin hash=4d8097a4ba5d2712bfa6eaf49cf628e484e4072c20908ecb5a6a23e226a9e760 ;;
+  *) echo "riscv-rustc: error: there is no $RELEASE for $(uname -sm)" >&2; exit 1 ;;
+esac
+dir=${XDG_CACHE_HOME:-$HOME/.cache}/dregg-winter-workshop/$RELEASE
+if [ ! -x "$dir/bin/rustc" ]; then
+  mkdir -p "$(dirname "$dir")"
+  new=$(mktemp -d "$dir.XXXXXX"); trap 'rm -rf "$new"' EXIT
+  echo "riscv-rustc: $RELEASE for $host (some 390 MB, 1.2 GB unpacked) goes to $dir" >&2
+  curl -sSfL --retry 3 -o "$new/a.tar.gz" "https://github.com/succinctlabs/rust/releases/download/$RELEASE/rust-toolchain-$host.tar.gz"
+  got=$(if command -v sha256sum > /dev/null; then sha256sum "$new/a.tar.gz"; else shasum -a 256 "$new/a.tar.gz"; fi | cut -d' ' -f1)
+  [ "$got" = "$hash" ] || { echo "riscv-rustc: error: the archive's hash is $got and not $hash" >&2; exit 1; }
+  mkdir "$new/x"; tar -xzf "$new/a.tar.gz" -C "$new/x"
+  [ "$("$new/x/bin/rustc" -V)" = "rustc $VERSION" ] || { echo "riscv-rustc: error: the archive's rustc does not run here, or is not $VERSION" >&2; exit 1; }
+  mv "$new/x" "$dir" 2>/dev/null || [ -x "$dir/bin/rustc" ]      # another call may have been first
+fi
+echo "$dir/bin/rustc"

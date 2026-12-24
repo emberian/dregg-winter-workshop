@@ -22,7 +22,8 @@
 #                    there runs.)
 #     --if-new "J K" these of the selected jobs run only when a job they come after, directly or
 #                    through others, installed something in this run; else their outputs stay
-#     -j N           jobs run in parallel (default 4); Lean builds run one project at a time
+#     -j N           at most N jobs run in parallel (default 4), and fewer where their caps together are more than
+#                    the machine's memory; Lean builds run one project at a time
 #     --keep         keep the scratch root (and its logs) and print its path; it is always kept
 #                    when a job fails
 #     --for CRATE    select the jobs that a clone needs before cargo can build the crate (as the commit
@@ -160,9 +161,7 @@ missing=()
 has() { command -v "$1" > /dev/null || missing+=("$1${2:+: $2}"); }
 has rsync; has lake "elan (https://github.com/leanprover/elan)"; has cargo "rustup"
 if grep -q 'cargo-build-sbf' <<<"${T[*]} ${A[*]}"; then has cargo-build-sbf "the Solana tools"; fi
-if grep -q '+succinct' <<<"${T[*]} ${A[*]}" && ! cargo +succinct --version > /dev/null 2>&1; then
-  missing+=("the Rust toolchain succinct: docs/guide/private-programs.md says where it is from")
-fi
+if grep -q 'riscv-rustc' <<<"${T[*]} ${A[*]}"; then has curl; fi
 if [ ${#missing[@]} -gt 0 ]; then
   echo "emit-all: not here, and a job needs it:" >&2; printf '  %s\n' "${missing[@]}" >&2; exit 2
 fi
@@ -198,6 +197,7 @@ if [ $BUILD = 1 ]; then
   }
   for p in "${ordered[@]}"; do fetched "$p" lake resolve-deps; done
   if [[ " ${K[*]} " == *" cmd "* ]]; then fetched . cargo fetch --locked; fi
+  if grep -q 'riscv-rustc' <<<"${T[*]} ${A[*]}"; then fetched . scripts/riscv-rustc; fi
   for p in "${ordered[@]}"; do
     exes=()
     for i in "${!N[@]}"; do
@@ -206,7 +206,11 @@ if [ $BUILD = 1 ]; then
     done
     echo "emit-all: lake build ${exes[*]} in $p"; began=$SECONDS
     blog="$LOGS/build-$(tr '/' '_' <<<"$p").log"
-    if ! (cd "$REPO/$p" && lake build -q --log-level=error "${exes[@]}") > "$blog" 2>&1; then
+    # A fresh clone's build goes on for an hour and more: every five minutes it says how far it is.
+    while sleep 300 > /dev/null 2>&1; do echo "emit-all: $(((SECONDS - began) / 60)) min in $p, $(grep -o '\[[0-9]*/[0-9]*\]' "$blog" | tail -1) modules"; done & beat=$!
+    built=0; (cd "$REPO/$p" && lake build --log-level=error "${exes[@]}") > "$blog" 2>&1 || built=$?
+    kill "$beat" 2>/dev/null || true; wait "$beat" 2>/dev/null || true
+    if [ $built != 0 ]; then
       # Lake built what it could. An executable it could not build is not up to date (a failed
       # module leaves no trace); its jobs fail without running, so no binary from an earlier
       # build stands in for one that does not build now.
@@ -327,6 +331,20 @@ fed_new() { # index
   return 1
 }
 
+# The memory that the jobs may take together, in GiB: the machine's, or that of the container this runs in.
+if [ -r /proc/meminfo ]; then
+  MEM=$(awk '/^MemTotal/ {print int($2 / 1048576 + 0.5)}' /proc/meminfo)
+  at=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+  while [ -z "${EMIT_WRAP:-}" ] && [[ $at == /sys/fs/cgroup/?* ]]; do      # a wrapper gives each job its own
+    most=$(cat "$at/memory.max" 2>/dev/null || echo max)
+    if [ "$most" != max ] && [ $((most >> 30)) -lt "$MEM" ]; then MEM=$((most >> 30)); fi
+    at=${at%/*}
+  done
+else MEM=$(($(sysctl -n hw.memsize) >> 30)); fi
+for i in "${!N[@]}"; do
+  [ "${C[$i]}" -le "$MEM" ] || echo "emit-all: ${N[$i]} may take ${C[$i]} GB, and here are $MEM: it runs with nothing beside it"
+done
+
 declare -A STATE=() PIDOF=() BEGAN=() NEW=()
 for i in "${!N[@]}"; do
   STATE[$i]=wait NEW[$i]=0
@@ -337,14 +355,14 @@ for i in "${!N[@]}"; do
 done
 failed=()
 while :; do
-  pending=0 running=0
+  pending=0 running=0 taken=0
   for i in "${!N[@]}"; do
     case ${STATE[$i]} in
       run)
         if ! kill -0 "${PIDOF[$i]}" 2>/dev/null; then
           if wait "${PIDOF[$i]}"; then STATE[$i]=ok; echo "emit-all: ok   ${N[$i]} ($((SECONDS - BEGAN[$i])) s)"; settle_outputs "$i"
-          else STATE[$i]=fail; failed+=("${N[$i]}"); echo "emit-all: FAIL ${N[$i]} (log $LOGS/$(tr '/' '_' <<<"${N[$i]}").log)" >&2; fi
-        else running=$((running + 1)); fi ;;
+          else rc=$?; STATE[$i]=fail; failed+=("${N[$i]}"); [ $rc != 137 ] || echo "emit-all: ${N[$i]} was killed, which is what the system does when memory runs out: it may take ${C[$i]} GB" >&2; echo "emit-all: FAIL ${N[$i]} (log $LOGS/$(tr '/' '_' <<<"${N[$i]}").log)" >&2; fi
+        else running=$((running + 1)) taken=$((taken + C[$i])); fi ;;
       wait) pending=$((pending + 1)) ;;
     esac
   done
@@ -375,7 +393,8 @@ while :; do
     if [[ $IFNEW == *" ${N[$i]} "* ]] && [ $CHECK = 0 ] && ! fed_new "$i" && stage_outputs "$i"; then
       STATE[$i]=ok; echo "emit-all: kept ${N[$i]}, for nothing it comes after has changed"; continue
     fi
-    BEGAN[$i]=$SECONDS; run_job "$i" & PIDOF[$i]=$!; STATE[$i]=run; running=$((running + 1))
+    if [ $running -gt 0 ] && [ $((taken + C[$i])) -gt "$MEM" ]; then continue; fi
+    BEGAN[$i]=$SECONDS; run_job "$i" & PIDOF[$i]=$!; STATE[$i]=run; running=$((running + 1)) taken=$((taken + C[$i]))
   done
   sleep 1
 done

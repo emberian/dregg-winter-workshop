@@ -773,14 +773,29 @@ fn error_of(r: TransactionResult) -> String {
     format!("{:?}", e.err)
 }
 
+/// Whether the program under test is the one that Lean writes, whose every refusal is the number of a check (`SolanaLift.Vault.refusal`). Which check says no to what is `tests/lean_vault`'s, of `crossing-counter-sbf`.
+fn leans() -> bool {
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(|| {
+        let own = std::fs::read(root().join("dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so"));
+        std::env::var_os("SOLANA_SQUARED_SBF_SO").is_some_and(|so| own.is_ok_and(|own| std::fs::read(so).unwrap() == own))
+    })
+}
+
+/// Whether the program refused with `why`, or is Lean's and refused by a check. That it has no such instruction is no refusal.
+fn refused_with(said: &str, why: &str) -> bool {
+    let check = said.split_once("Custom(").and_then(|(_, n)| n.trim_end_matches(')').parse::<u32>().ok());
+    said.contains(why) || leans() && check.is_some_and(|n| n != 9)
+}
+
 /// No signature, or no quorum of them, allows it.
 fn denied(r: TransactionResult) -> bool {
-    error_of(r).contains("MissingRequiredSignature")
+    refused_with(&error_of(r), "MissingRequiredSignature")
 }
 
 /// The vault's state does not allow it.
 fn bad_state(r: TransactionResult) -> bool {
-    error_of(r).contains("InvalidAccountData")
+    refused_with(&error_of(r), "InvalidAccountData")
 }
 
 /// A batch of one slot, certified by the committee.
@@ -2309,6 +2324,46 @@ fn step_name(c: &Child, keys: &[[u8; 32]]) -> [u8; 32] {
     settle::name(&H, &c.chain.instance(), keys.as_flattened())
 }
 
+/// A batch with its proof for L1, by which a vault settles that has the name of the instance and of the proof's key: on either program, as a network that settles by proofs does.
+struct ByProof {
+    proof: L1Proof,
+    programs: RoomPrograms,
+    digest: [u8; 32],
+    /// The ledger after it.
+    last: StepLedger,
+}
+
+impl ByProof {
+    /// In the room that networks have.
+    fn of(batch: Batch) -> Self {
+        let (counts, programs) = room("open");
+        let (proof, last) = batch.prove_l1(Opening1::of_room("open"), &counts, [5; 32]).unwrap();
+        let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+        ByProof { proof, programs, digest, last }
+    }
+
+    /// The vault of the ledger of `instance` that begins as `genesis`.
+    fn vault(&self, instance: &Root, genesis: &StepLedger) -> L1 {
+        let mut l = L1::open_with(&genesis.commitment(), settle::name(&H, instance, &self.digest));
+        l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+        l
+    }
+
+    /// L1 checks the proof and is told what the batch took in and paid.
+    fn checked(&self, l: &mut L1, salt: u8, deposits: &[Crossing], exits: &[Crossing]) -> Pubkey {
+        let (key, words) = (l.seal(&self.proof, &self.programs), self.proof.words().unwrap());
+        let (check, _) = l.upload(&key, &words, salt);
+        l.check(&key, check, &words).unwrap();
+        if deposits.is_empty() && exits.is_empty() {
+            // The first word of what there is says which batch of the vault it is, also when there is nothing.
+            let ix = l.ix(vec![AccountMeta::new(l.payer.pubkey(), true), ro(l.vault), rw(check)], vec![l1::CHECK_FLOWS, 1]);
+            l.send(&[ix], false).unwrap();
+        }
+        l.tell(check, deposits, exits, &[self.digest]).unwrap();
+        check
+    }
+}
+
 /// What a batch cost L1: compute units, transactions and bytes sent.
 #[derive(Clone, Copy, Debug, Default)]
 struct Cost {
@@ -3408,16 +3463,12 @@ fn a_dead_committee_locks_nothing() {
     let (bob, carol, holder, owner) = (addr(&u.bob), addr(&u.carol), user(66), user(67));
     let mut c = step_ledger(solana_key(&vault.to_bytes()));
     let genesis = c.ledger.clone();
-    let name: Vec<u8> = c.chain.instance().iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut l = L1::open_with(&genesis.commitment(), name.try_into().unwrap());
-    let rent = l.svm.get_balance(&l.vault).unwrap();
     let of = |k: &Address| root_of(k);
     // Four accounts: of one-time keys, of an Ed25519 key, of a program's owner, and a Solana account.
     let (prog, circuit) = ([1; 50], [2; 50]);
     let (signer, program) = (claims::vk_of(&VkDesc::Signer(addr(&holder))), claims::vk_of(&VkDesc::Program { prog, circuit, owner: addr(&owner) }));
     let [holder_at, cell_at] = [signer, program].map(|vk| at(&step::home_of(&vk, None, &[1; 4], 0)));
     let taken = [(A, 5_000_000), (holder_at, 700_000), (cell_at, 60_000), (carol, 900_000)];
-    taken.iter().for_each(|(to, n)| l.deposit(*n, *to));
     let mut b = c.batch();
     for vk in [signer, program] {
         b.register(vk).unwrap();
@@ -3428,10 +3479,13 @@ fn a_dead_committee_locks_nothing() {
     b.transaction(&t).unwrap();
     let t = c.transaction(&b, &[(0, -1_200_000)], vec![Crossing::value(of(&bob), 1_200_000)]);
     b.transaction(&t).unwrap();
-    let r = l.open_run(1, &genesis).unwrap();
-    l.run_batch(r, &b.l1_items(SHOWN).unwrap()).unwrap();
+    let first = ByProof::of(b);
+    let mut l = first.vault(&c.chain.instance(), &genesis);
+    let rent = l.svm.get_balance(&l.vault).unwrap();
+    taken.iter().for_each(|(to, n)| l.deposit(*n, *to));
+    let r = first.checked(&mut l, 50, &taken.map(|(to, n)| entry(of(&to), n)), &[Crossing::value(of(&bob), 1_200_000)]);
     let exits = [Exit::pay(bob, 1_200_000)];
-    let last = b.ledger().clone();
+    let last = first.last.clone();
     let h = Header { inbox: 4, ..header_of(&l, &genesis.commitment(), last.commitment(), &exits) };
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
 
@@ -3440,12 +3494,13 @@ fn a_dead_committee_locks_nothing() {
     l.deposit(2_000_000, carol);
     l.deposit_for(3_000_000, A, &maker).unwrap();
     l.deposit(1_500_000, bob);
-    // The next batch is run and signed by all, and never sent.
+    // The next batch is proved and signed by all, and never sent.
     let mut next = Batch::new(c.chain.instance(), &last);
     next.tick();
-    let r = l.open_run(2, &last).unwrap();
-    l.run_batch(r, &next.l1_items(SHOWN).unwrap()).unwrap();
-    let late = Header { seq: 1, inbox: 4, inbox_chain: l.vault_32(l1::V_INBOX_CHAIN), ..header_of(&l, &last.commitment(), next.ledger().commitment(), &[]) };
+    let next = ByProof::of(next);
+    assert_eq!(next.digest, first.digest, "one key");
+    let r = next.checked(&mut l, 51, &[], &[]);
+    let late = Header { seq: 1, inbox: 4, inbox_chain: l.vault_32(l1::V_INBOX_CHAIN), ..header_of(&l, &last.commitment(), next.last.commitment(), &[]) };
 
     // Not a slot early, and nothing leaves a vault that is not frozen. What stakers do does not put it off.
     let place = |k: &Address| of(k)[0] as u32;
@@ -3481,7 +3536,7 @@ fn a_dead_committee_locks_nothing() {
     assert!(bad_state(l.claim(&h, &exits, 0, 1_200_000)));
 
     // The Solana account to its own address and no other; not with more in its record, another sibling, or another state.
-    let custom = |r: TransactionResult, e: Unshown| assert!(error_of(r).ends_with(&unshown(e)));
+    let custom = |r: TransactionResult, e: Unshown| assert!(refused_with(&error_of(r), &unshown(e)));
     let thief = [0x7E; 32];
     assert!(denied(l.escape(place(&carol), thief, &to_itself, None, None)));
     for at in [1 + 96 + 64 + 8, 1 + 96 + 192 + 40, 1 + 64] {
@@ -3558,24 +3613,22 @@ fn a_frozen_vault_keeps_the_floors() {
     ];
     let genesis = StepLedger::genesis(accounts.iter().map(|a| (root_of(&a.0), a.1.clone())).collect(), &[]).unwrap();
     let chain = StepChain { id: solana_key(&vault.to_bytes()), profile: E80, solana: None, floors: None };
-    let name: Vec<u8> = chain.instance().iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut l = L1::open_with(&genesis.commitment(), name.try_into().unwrap());
-    let rent = l.svm.get_balance(&l.vault).unwrap();
     let mut b = Batch::new(chain.instance(), &genesis);
-    for (to, _, n) in &accounts {
-        l.deposit(*n, *to);
-        b.deposit(root_of(to), *n).unwrap();
-    }
-    let r = l.open_run(1, &genesis).unwrap();
-    l.run_batch(r, &b.l1_items(SHOWN).unwrap()).unwrap();
-    let last = b.ledger().clone();
+    let taken = [0, 1, 2].map(|i| entry(root_of(&accounts[i].0), accounts[i].2));
+    taken.iter().for_each(|x| b.deposit(x.to, x.n).unwrap());
+    let first = ByProof::of(b);
+    let mut l = first.vault(&chain.instance(), &genesis);
+    let rent = l.svm.get_balance(&l.vault).unwrap();
+    accounts.iter().for_each(|(to, _, n)| l.deposit(*n, *to));
+    let r = first.checked(&mut l, 50, &taken, &[]);
+    let last = first.last.clone();
     let h = Header { inbox: 3, ..header_of(&l, &genesis.commitment(), last.commitment(), &[]) };
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
     l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
     l.wind_out().unwrap();
 
-    let custom = |r: TransactionResult, e: Unshown| assert!(error_of(r).ends_with(&unshown(e)), "{e:?}");
-    let denied = |r: TransactionResult| assert_eq!(error_of(r), DENIED);
+    let custom = |r: TransactionResult, e: Unshown| assert!(refused_with(&error_of(r), &unshown(e)), "{e:?}");
+    let denied = |r: TransactionResult| assert!(denied(r));
     let (place, home, other) = (|k: &Address| root_of(k)[0] as u32, [0xE5; 32], [0xE6; 32]);
     for k in [home, other] {
         l.svm.airdrop(&Pubkey::new_from_array(k), 1_000_000).unwrap();

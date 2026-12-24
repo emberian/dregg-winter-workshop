@@ -4,12 +4,17 @@ A whole network on one machine: Solana, in a process that runs the real vault pr
 
 ## What you need
 
-* Rust 1.99.1, from `rust-toolchain.toml`.
-* Lean 4.37.1, by `elan`.
+* A C compiler, bash 4 or later (macOS has 3.2: `brew install bash`), Python 3.11, rsync, curl and Git. On Ubuntu 24.04: `sudo apt install build-essential python3 rsync curl git`.
+* [rustup](https://rustup.rs) and [elan](https://github.com/leanprover/elan). They fetch the versions of Rust (1.99.1) and Lean (4.37.1) that the repository names, when it is first built.
 * `cargo build-sbf` of the Solana tools (4.0.0, with platform tools 1.53), for the vault program. It has to know `--arch v3`.
-* The Rust toolchain `succinct`, for the small RISC-V programs that the node checks proofs of: [where it is from](private-programs.md#what-you-need).
-* A C compiler, bash 4 or later (macOS has 3.2: `brew install bash`), Python 3.11, rsync and Git.
 * For the web app: Node with `npm`, the target `wasm32-unknown-unknown` of Rust, and Binaryen (`wasm-opt`).
+
+```sh
+curl -sSf https://sh.rustup.rs | sh -s -- -y
+curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y
+sh -c "$(curl -sSfL https://release.anza.xyz/v4.0.0/install)"
+. ~/.profile                    # or open a new terminal: all three add to PATH
+```
 
 A network on one machine runs in 4 GB of memory; emitting and building the files takes up to 12 GB for each job at a time: [what machine it takes](operating.md#what-machine-it-takes).
 
@@ -21,7 +26,7 @@ cd dregg-winter-workshop
 scripts/emit-all --for solana-squared-node panzk/solana-squared-l1
 ```
 
-The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took two hours and twenty minutes for it, on eight threads of a laptop processor (Ryzen AI 9 HX 370, 83 GB of memory) that other builds were using, and 14 minutes more for the node. The clone then had 31 GB. One of the jobs may take 12 GB of memory by itself, and four run at a time: `-j 1` runs one. Later runs write only what changed.
+The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took two hours and twenty minutes for it, on eight threads of a laptop processor (Ryzen AI 9 HX 370, 83 GB of memory) that other builds were using, and 14 minutes more for the node. The clone then had 31 GB. Some jobs take 12 GB of memory by themselves, and one of the vault's verifier up to 16. Up to four run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
 
 `--for` finds the jobs from the crate's own sources. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
 

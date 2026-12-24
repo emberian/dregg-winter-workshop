@@ -39,14 +39,14 @@ An arm may compute, load what the plan can forward or knows, and store at addres
 ## What you need
 
 * Lean 4.37.1, by `elan`, for `rvlift/lean`.
-* The Rust toolchain `succinct` of [SP1](https://docs.succinct.xyz/docs/sp1/getting-started/install), which has the target `riscv64im-succinct-zkvm-elf`. `sp1up` installs it under `~/.rustup/toolchains/succinct`. Ours says `rustc 1.93.0-dev`. Another version writes another ELF, and so another key.
-* Rust 1.99.1, from `rust-toolchain.toml`, for the prover and the receiver.
+* Rust 1.99.1, by `rustup` from `rust-toolchain.toml`.
+* For the target `riscv64im-succinct-zkvm-elf`, the rustc 1.93.0 of [Succinct's fork](https://github.com/succinctlabs/rust/releases/tag/succinct-1.93.0-64bit). `scripts/riscv-rustc` downloads it the first time (390 MB), compares its hash, and prints where it is. Another version writes another ELF, and so another key: do not take the one that `sp1up` installs, which is the newest.
 
 ## Build and run it
 
 ```sh
 cd rvlift/guests
-PATH=$HOME/.rustup/toolchains/succinct/bin:$PATH cargo +succinct build --release \
+RUSTC=$(../../scripts/riscv-rustc) cargo build --release \
   --target riscv64im-succinct-zkvm-elf --bins
 
 cd ../lean
@@ -54,7 +54,7 @@ lake build rv-run rv-arx rv-recv rv-key rv-wit
 .lake/build/bin/rv-run ../guests/target/riscv64im-succinct-zkvm-elf/release/<guest> input.bin
 ```
 
-`rv-run` runs the machine of the specification and prints the ELF's hash, the count of instructions, how it stopped, and the output. The `succinct` toolchain is used for its target alone. For compressed instructions set `RUSTFLAGS="-C target-feature=+c"` and a target directory of its own.
+`rv-run` runs the machine of the specification and prints the ELF's hash, the count of instructions, how it stopped, and the output. For compressed instructions set `RUSTFLAGS="-C target-feature=+c"` and a target directory of its own.
 
 ## From program to proof
 

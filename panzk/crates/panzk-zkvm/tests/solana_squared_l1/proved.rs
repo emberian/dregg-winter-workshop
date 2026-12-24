@@ -12,7 +12,7 @@ const HELD: u64 = 5_000_000;
 /// The program refuses it, and for this reason.
 fn refuses(r: TransactionResult, why: Unshown) {
     let e = error_of(r);
-    assert!(e.ends_with(&unshown(why)), "{why:?}: {e}");
+    assert!(refused_with(&e, &unshown(why)), "{why:?}: {e}");
 }
 
 impl L1 {
@@ -46,18 +46,17 @@ fn a_books_account_leaves_a_frozen_vault_by_its_proofs() {
     let thief = addr(&thief);
     let mut chain = step_ledger(solana_key(&vault.to_bytes()));
     let genesis = chain.ledger.clone();
-    let name: Vec<u8> = chain.chain.instance().iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut l = L1::open_with(&genesis.commitment(), name.try_into().unwrap());
     let vk = book_vk(&BOOK);
     let key = step::home_of(&vk, None, &[1; 4], 0);
-    l.deposit(HELD, at(&key));
     let mut b = chain.batch();
     b.register(vk).unwrap();
     b.create(vk, None, [1; 4], 0).unwrap();
     b.deposit(key, HELD).unwrap();
-    let r = l.open_run(1, &genesis).unwrap();
-    l.run_batch(r, &b.l1_items(SHOWN).unwrap()).unwrap();
-    let last = b.ledger().clone();
+    let first = ByProof::of(b);
+    let mut l = first.vault(&chain.chain.instance(), &genesis);
+    l.deposit(HELD, at(&key));
+    let r = first.checked(&mut l, 50, &[entry(key, HELD)], &[]);
+    let last = first.last.clone();
     let h = Header { inbox: 1, ..header_of(&l, &genesis.commitment(), last.commitment(), &[]) };
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
     let settled = l.vault_u64(l1::V_SETTLED);
@@ -89,7 +88,7 @@ fn a_books_account_leaves_a_frozen_vault_by_its_proofs() {
     let forged = Pubkey::new_unique();
     let copy = SvmAccount { owner: Pubkey::default(), ..l.svm.get_account(&second).unwrap() };
     l.svm.set_account(forged, copy).unwrap();
-    assert!(error_of(l.leave(place, bob, &good, forged)).contains("InvalidInstructionData"));
+    assert!(refused_with(&error_of(l.leave(place, bob, &good, forged)), "InvalidInstructionData"));
     // Nor is a book's account anybody's to take whole.
     let whole = last.escape(&key, wind_out::SELF).unwrap();
     refuses(l.escape(place, bob, &whole, None, None), Unshown::Rule);
