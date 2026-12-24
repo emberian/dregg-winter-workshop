@@ -62,6 +62,27 @@ pub enum VkAdmitError {
     Checked(String),
 }
 
+impl VkAdmitError {
+    /// The certificate was checked and does not prove the claim: neither is it malformed, nor does it wait for its check.
+    pub fn is_no_proof(&self) -> bool {
+        match self {
+            VkAdmitError::Proof(_) => true,
+            // The text is the error that the check ended with (`check_certificate`).
+            VkAdmitError::Checked(why) => why.starts_with("Proof("),
+            _ => false,
+        }
+    }
+
+    /// It is not a hiding, padded proof of a plain theorem, whatever it proves.
+    pub fn is_no_certificate(&self) -> bool {
+        match self {
+            VkAdmitError::Certificate(_) => true,
+            VkAdmitError::Checked(why) => why.starts_with("Certificate("),
+            _ => false,
+        }
+    }
+}
+
 /// Check that `cert` is a hiding proof of the closed ZkLean theorem with the goal digest `goal_hash` in the environment
 /// under `env_root`, padded to its bucket when `padded`.
 pub(crate) fn check_certificate(

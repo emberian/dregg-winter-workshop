@@ -10,7 +10,6 @@ use std::path::PathBuf;
 
 use panzk_zkvm::solana_squared::self_upgrade::{Candidates, FUNDED, receiver, run};
 use panzk_zkvm::solana_squared::{lifecycle, vault};
-use panzk_zkvm::vk_registry::VkAdmitError;
 
 dsig_field::huge_pages_allocator!();
 
@@ -80,7 +79,7 @@ fn a_floor_admits_a_circuit_on_a_proof_about_both() {
     let c = candidates();
     let w = receiver(&artifacts()).unwrap();
     let mut r = w.floors.unwrap().into_inner();
-    let not_proved = |r: &mut vault::FloorRegistry, floor: &vault::FloorSpec, vk, cert: &[u8]| matches!(r.admit(floor, vk, cert), Err(VkAdmitError::Proof(_)));
+    let not_proved = |r: &mut vault::FloorRegistry, floor: &vault::FloorSpec, vk, cert: &[u8]| r.admit(floor, vk, cert).is_err_and(|e| e.is_no_proof());
     let floor = c.v1.floor;
     assert_eq!(c.v2.floor, floor);
     assert_eq!((c.over.floor.unit, c.over.floor.count), (floor.unit, floor.count + 1));

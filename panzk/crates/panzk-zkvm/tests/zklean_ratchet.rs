@@ -11,7 +11,6 @@ use panzk_zkvm::floor_checker::ZkLeanFace;
 use panzk_zkvm::zolean_statement::goal_hash;
 use panzk_zkvm::ratchet_floor::{Measure, RatchetError, RatchetGate, RatchetInterface};
 use panzk_zkvm::vk_refine::{CircuitDesc, Gate, Wire, compile_circuit};
-use panzk_zkvm::vk_registry::VkAdmitError;
 use panzk_zkvm::zklean::{ZkLeanTables, parse_zlpub};
 use panzk_zkvm::zolean::{HolographicEnv, ZoleanCert, kept};
 
@@ -49,11 +48,11 @@ fn a_cheaper_circuit_that_does_the_same_is_put_in_force_and_no_other() {
     // A circuit nothing satisfies is cheaper still. The statement about it is false, and the proof is of another.
     let dead = CircuitDesc { rows: 1, gates: vec![Gate::Add(Wire::Lit(1), Wire::Lit(0), Wire::Lit(0))] };
     assert!(Measure::of(&dead).ratchets(&was));
-    assert!(matches!(gate.admit(dead, &cert), Err(RatchetError::Admit(VkAdmitError::Proof(_)))));
+    assert!(gate.admit(dead, &cert).is_err_and(|e| matches!(e, RatchetError::Admit(e) if e.is_no_proof())));
     // So is one that pays another amount.
     let mut other = fast.clone();
     other.gates[0] = Gate::Mul(Wire::Lit(1_000), Wire::Lit(21), Wire::Wit(0));
-    assert!(matches!(gate.admit(other, &cert), Err(RatchetError::Admit(VkAdmitError::Proof(_)))));
+    assert!(gate.admit(other, &cert).is_err_and(|e| matches!(e, RatchetError::Admit(e) if e.is_no_proof())));
     assert_eq!((gate.current(), gate.upgrades()), (&slow, 0));
 
     gate.admit_statement(&statement("zklean_ratchet_steps"), &cert).expect("the cheaper circuit");

@@ -267,8 +267,8 @@ fn flow(profile: BinZkProfile) {
     let forged = under_vk.solve(9, 0).expect("0 passes for the root of 9");
     under_vk.check(9, 0, &forged).unwrap();
     let (_, under_vk_t) = claim_terms(&reg.interface().names().encode_claim(&under_prog, &under_vk));
-    assert!(matches!(reg.admit_vk(&isqrt_prog_t, &under_vk_t, &weak_cert.bytes), Err(VkAdmitError::Proof(_))));
-    assert!(matches!(reg.admit_vk(&isqrt_prog_t, &under_vk_t, &isqrt_cert.bytes), Err(VkAdmitError::Proof(_))));
+    assert!(reg.admit_vk(&isqrt_prog_t, &under_vk_t, &weak_cert.bytes).is_err_and(|e| e.is_no_proof()));
+    assert!(reg.admit_vk(&isqrt_prog_t, &under_vk_t, &isqrt_cert.bytes).is_err_and(|e| e.is_no_proof()));
     assert!(reg.key(&isqrt_prog, &under_vk.digest()).is_none());
 
     // 2. A dead circuit (`1 + 0 = 0`) has no proof; nobody else's proof admits it. Public words
@@ -279,7 +279,7 @@ fn flow(profile: BinZkProfile) {
     };
     assert!(dead.solve(0, 0).is_err(), "nothing satisfies it");
     let (_, dead_vk_t) = claim_terms(&reg.interface().names().encode_claim(&sq_prog, &dead));
-    assert!(matches!(reg.admit_vk(&isqrt_prog_t, &dead_vk_t, &isqrt_cert.bytes), Err(VkAdmitError::Proof(_))));
+    assert!(reg.admit_vk(&isqrt_prog_t, &dead_vk_t, &isqrt_cert.bytes).is_err_and(|e| e.is_no_proof()));
     let mut moved = pub_io(ISQRT);
     let g = moved.len() - 1;
     moved[g] -= 1;
@@ -299,10 +299,10 @@ fn flow(profile: BinZkProfile) {
     let crossed = compile_vk(&debit_p, &sq_vk).unwrap();
     assert!(crossed.verify(49, 7, profile, &proof).is_err());
     // And the admission proof of one pair does not admit the crossed pairs.
-    assert!(matches!(reg.admit_vk(&debit_prog_t, &isqrt_vk_t, &isqrt_cert.bytes), Err(VkAdmitError::Proof(_))));
-    assert!(matches!(reg.admit_vk(&isqrt_prog_t, &debit_vk_t, &isqrt_cert.bytes), Err(VkAdmitError::Proof(_))));
+    assert!(reg.admit_vk(&debit_prog_t, &isqrt_vk_t, &isqrt_cert.bytes).is_err_and(|e| e.is_no_proof()));
+    assert!(reg.admit_vk(&isqrt_prog_t, &debit_vk_t, &isqrt_cert.bytes).is_err_and(|e| e.is_no_proof()));
     let debit_cert = admission(reg.interface().env(), &debit(64), profile);
-    assert!(matches!(reg.admit_statement(&pub_io(ISQRT), &debit_cert.bytes), Err(VkAdmitError::Proof(_))));
+    assert!(reg.admit_statement(&pub_io(ISQRT), &debit_cert.bytes).is_err_and(|e| e.is_no_proof()));
 
     // 4. Damaged and re-labelled certificates, checked by a registry that has admitted nothing.
     let mut fresh = registry(profile);
@@ -315,19 +315,19 @@ fn flow(profile: BinZkProfile) {
     let cert = ZoleanCert::from_bytes(&isqrt_cert.bytes).unwrap();
     let mut reflected = cert.clone();
     reflected.entry_mode = ZoleanEntryMode::Reflected;
-    assert!(matches!(fresh.admit_statement(&stmt, &reflected.to_bytes()), Err(VkAdmitError::Certificate(_))), "relabelled as reflecting its goal");
+    assert!(fresh.admit_statement(&stmt, &reflected.to_bytes()).is_err_and(|e| e.is_no_certificate()), "relabelled as reflecting its goal");
     let mut imported = cert.clone();
     imported.bus_port_commits.push(ZoleanBusPort { direction: BusPortDir::ImportHyp, schema: ZOLEAN_PROP_BUS_SCHEMA, commit: cert.goal_expr_hash });
-    assert!(matches!(fresh.admit_statement(&stmt, &imported.to_bytes()), Err(VkAdmitError::Proof(_))), "an imported hypothesis");
+    assert!(fresh.admit_statement(&stmt, &imported.to_bytes()).is_err_and(|e| e.is_no_proof()), "an imported hypothesis");
     let mut unpadded = cert.clone();
     unpadded.smooth_bucket = None;
-    assert!(matches!(strict_registry(profile).admit_statement(&stmt, &unpadded.to_bytes()), Err(VkAdmitError::Certificate(_))), "no padding");
+    assert!(strict_registry(profile).admit_statement(&stmt, &unpadded.to_bytes()).is_err_and(|e| e.is_no_certificate()), "no padding");
     if padded() {
         assert!(fresh.admit_statement(&stmt, &unpadded.to_bytes()).is_err(), "padding stripped from a padded proof");
     }
     let mut rerooted = cert.clone();
     rerooted.env_root = weak_env.env_root;
-    assert!(matches!(fresh.admit_statement(&stmt, &rerooted.to_bytes()), Err(VkAdmitError::Proof(_))), "another environment root");
+    assert!(fresh.admit_statement(&stmt, &rerooted.to_bytes()).is_err_and(|e| e.is_no_proof()), "another environment root");
     assert_eq!(fresh.keys_for(&isqrt_prog).count(), 0, "refusals admit nothing");
     // The undamaged certificate is still good.
     fresh.admit_statement(&stmt, &isqrt_cert.bytes).expect("the genuine certificate");
@@ -405,8 +405,8 @@ fn vk_registry_admits_by_proof_and_refuses_everything_else_standard128() {
     let weak = admission(interface().env(), ISQRT, E80);
     let strong = admission(interface().env(), ISQRT, S128);
     let stmt = pub_io(ISQRT);
-    assert!(matches!(registry(S128).admit_statement(&stmt, &weak.bytes), Err(VkAdmitError::Proof(_))));
-    assert!(matches!(registry(E80).admit_statement(&stmt, &strong.bytes), Err(VkAdmitError::Proof(_))));
+    assert!(registry(S128).admit_statement(&stmt, &weak.bytes).is_err_and(|e| e.is_no_proof()));
+    assert!(registry(E80).admit_statement(&stmt, &strong.bytes).is_err_and(|e| e.is_no_proof()));
 }
 
 /// The numbers: one-time admission (prove, verify, bytes at both profiles) and per-execution cost
