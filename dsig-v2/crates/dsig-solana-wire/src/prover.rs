@@ -14,16 +14,21 @@ use std::vec::Vec;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
+mod hashes;
+mod lanes;
+use hashes::Many;
+use lanes::Layers;
+
 use crate::field::{
-    CosetDomain, Ext3, Ext5, GF2_64, PreMulGf64, SlabExt, eq_at_index_f, fill_eq_table_f,
+    CosetDomain, Ext3, Ext5, GF2_64, SlabExt, eq_at_index_f, fill_eq_table_f,
     mle_u64_with_eq_f, xor_transform_f,
 };
 use crate::keccak::{
-    DIGEST32_BYTES, DIGEST48_BYTES, Digest, HostKeccak256, host_keccak256,
+    DIGEST32_BYTES, DIGEST48_BYTES, Digest, HostKeccak256, Keccak256Oracle, host_keccak256,
 };
 use crate::pcs::{
     BaseFoldParams, MAX_QUERIES_S128, STAGE0_SALT_BYTES, STAGE0_SALT_BYTES_S128,
-    SolanaSecurityTier, affine_fold_pair, eval_phi_f, mask_join, times_y, times_y_odd, hash_inner_leaf_4, hash_inner_leaf_4_s128, hash_merkle_node,
+    SolanaSecurityTier, eval_phi_f, times_y, times_y_odd, hash_inner_leaf_4, hash_inner_leaf_4_s128, hash_merkle_node,
     hash_merkle_node_s128, hash_stage0_leaf, hash_stage0_leaf_s128,
 };
 use crate::slab::*;
@@ -48,6 +53,8 @@ pub fn os_entropy() -> std::io::Result<[u8; 32]> {
 
 /// Elements of a task on one table: some tens of microseconds each.
 const JOB: usize = 1 << 10;
+/// Hashes made at once ([`Many`]).
+const HASHES: usize = 16;
 
 #[cfg(target_arch = "wasm32")]
 pub fn os_entropy() -> std::io::Result<[u8; 32]> {
@@ -129,9 +136,9 @@ trait ProverTier: Sync {
     fn params(tier: SolanaSecurityTier, wv_total: usize) -> Option<BaseFoldParams>;
     fn next_elem(tape: &mut ProverTape) -> Self::F;
     fn push_elem(elem: Self::F, out: &mut Vec<u8>);
-    fn hash_stage0(m0: GF2_64, m1: GF2_64, w0: Self::F, w1: Self::F, salt: &[u8]) -> DigBuf;
-    fn hash_inner4(vals: &[Self::F; 4]) -> DigBuf;
-    fn hash_node(level: u8, parent_idx: u32, left: &DigBuf, right: &DigBuf) -> DigBuf;
+    fn hash_stage0<H: Keccak256Oracle>(h: &H, m0: GF2_64, m1: GF2_64, w0: Self::F, w1: Self::F, salt: &[u8]) -> DigBuf;
+    fn hash_inner4<H: Keccak256Oracle>(h: &H, vals: &[Self::F; 4]) -> DigBuf;
+    fn hash_node<H: Keccak256Oracle>(h: &H, level: u8, parent_idx: u32, left: &DigBuf, right: &DigBuf) -> DigBuf;
     #[cfg(test)]
     fn record_inner_round(f: [Self::F; 2], c: [Self::F; 2], w: [Self::F; 2], m: [Self::F; 2], r: Self::F);
     #[cfg(test)]
@@ -174,26 +181,26 @@ impl ProverTier for ProverE80 {
     }
 
     #[inline]
-    fn hash_stage0(m0: GF2_64, m1: GF2_64, w0: Ext3, w1: Ext3, salt: &[u8]) -> DigBuf {
+    fn hash_stage0<H: Keccak256Oracle>(h: &H, m0: GF2_64, m1: GF2_64, w0: Ext3, w1: Ext3, salt: &[u8]) -> DigBuf {
         let mut out = [0u8; DIGEST48_BYTES];
         let s: &[u8; STAGE0_SALT_BYTES] = salt[..STAGE0_SALT_BYTES].try_into().unwrap();
-        out[..DIGEST32_BYTES].copy_from_slice(&hash_stage0_leaf(&HostKeccak256, m0, m1, w0, w1, s));
+        out[..DIGEST32_BYTES].copy_from_slice(&hash_stage0_leaf(h, m0, m1, w0, w1, s));
         out
     }
 
     #[inline]
-    fn hash_inner4(vals: &[Ext3; 4]) -> DigBuf {
+    fn hash_inner4<H: Keccak256Oracle>(h: &H, vals: &[Ext3; 4]) -> DigBuf {
         let mut out = [0u8; DIGEST48_BYTES];
-        out[..DIGEST32_BYTES].copy_from_slice(&hash_inner_leaf_4(&HostKeccak256, vals));
+        out[..DIGEST32_BYTES].copy_from_slice(&hash_inner_leaf_4(h, vals));
         out
     }
 
     #[inline]
-    fn hash_node(level: u8, parent_idx: u32, left: &DigBuf, right: &DigBuf) -> DigBuf {
+    fn hash_node<H: Keccak256Oracle>(h: &H, level: u8, parent_idx: u32, left: &DigBuf, right: &DigBuf) -> DigBuf {
         let mut out = [0u8; DIGEST48_BYTES];
         let l: &Digest = left[..DIGEST32_BYTES].try_into().unwrap();
         let r: &Digest = right[..DIGEST32_BYTES].try_into().unwrap();
-        out[..DIGEST32_BYTES].copy_from_slice(&hash_merkle_node(&HostKeccak256, level, parent_idx, l, r));
+        out[..DIGEST32_BYTES].copy_from_slice(&hash_merkle_node(h, level, parent_idx, l, r));
         out
     }
 
@@ -253,19 +260,19 @@ impl ProverTier for ProverS128 {
     }
 
     #[inline]
-    fn hash_stage0(m0: GF2_64, m1: GF2_64, w0: Ext5, w1: Ext5, salt: &[u8]) -> DigBuf {
+    fn hash_stage0<H: Keccak256Oracle>(h: &H, m0: GF2_64, m1: GF2_64, w0: Ext5, w1: Ext5, salt: &[u8]) -> DigBuf {
         let s: &[u8; STAGE0_SALT_BYTES_S128] = salt[..STAGE0_SALT_BYTES_S128].try_into().unwrap();
-        hash_stage0_leaf_s128(&HostKeccak256, m0, m1, w0, w1, s)
+        hash_stage0_leaf_s128(h, m0, m1, w0, w1, s)
     }
 
     #[inline]
-    fn hash_inner4(vals: &[Ext5; 4]) -> DigBuf {
-        hash_inner_leaf_4_s128(&HostKeccak256, vals)
+    fn hash_inner4<H: Keccak256Oracle>(h: &H, vals: &[Ext5; 4]) -> DigBuf {
+        hash_inner_leaf_4_s128(h, vals)
     }
 
     #[inline]
-    fn hash_node(level: u8, parent_idx: u32, left: &DigBuf, right: &DigBuf) -> DigBuf {
-        hash_merkle_node_s128(&HostKeccak256, level, parent_idx, left, right)
+    fn hash_node<H: Keccak256Oracle>(h: &H, level: u8, parent_idx: u32, left: &DigBuf, right: &DigBuf) -> DigBuf {
+        hash_merkle_node_s128(h, level, parent_idx, left, right)
     }
 
     #[cfg(test)]
@@ -295,12 +302,16 @@ fn parents<P: ProverTier>(lvl: u8, prev: &[u8]) -> Vec<u8> {
     let d = P::DIGEST_BYTES;
     let mut next = vec![0u8; prev.len() / 2];
     par::for_each_aligned_chunk_mut(&mut next, d, JOB / 4, |off, part| {
-        let (mut l, mut r) = ([0u8; DIGEST48_BYTES], [0u8; DIGEST48_BYTES]);
-        for (k, out) in part.chunks_exact_mut(d).enumerate() {
-            let p = off / d + k;
-            l[..d].copy_from_slice(&prev[2 * p * d..(2 * p + 1) * d]);
-            r[..d].copy_from_slice(&prev[(2 * p + 1) * d..(2 * p + 2) * d]);
-            out.copy_from_slice(&P::hash_node(lvl, p as u32, &l, &r)[..d]);
+        let many = Many::default();
+        for (run, part) in part.chunks_mut(HASHES * d).enumerate() {
+            let first = off / d + run * HASHES;
+            let node = |k: usize, h: &Many| {
+                let (p, mut l, mut r) = (first + k, [0u8; DIGEST48_BYTES], [0u8; DIGEST48_BYTES]);
+                l[..d].copy_from_slice(&prev[2 * p * d..(2 * p + 1) * d]);
+                r[..d].copy_from_slice(&prev[(2 * p + 1) * d..(2 * p + 2) * d]);
+                P::hash_node(h, lvl, p as u32, &l, &r)
+            };
+            many.each(part.len() / d, node, |k, digest| part[k * d..(k + 1) * d].copy_from_slice(&digest[..d]));
         }
     });
     next
@@ -399,6 +410,31 @@ impl<P: ProverTier> Stage0UpperTree<P> {
     }
 }
 
+/// The salts of a subtree's leaves.
+fn subtree_salts<P: ProverTier>(salts_seed: [u8; 32], subtree: usize) -> [[u8; STAGE0_SALT_BYTES_S128]; 16] {
+    let mut rng = subtree_salts_rng(salts_seed, subtree);
+    core::array::from_fn(|_| {
+        let mut salt = [0u8; STAGE0_SALT_BYTES_S128];
+        next_salt_from_xof(&mut rng, &mut salt[..P::SALT_BYTES]);
+        salt
+    })
+}
+
+/// The digests of the first `n` leaves of the codes `m` and `w`, two symbols of each a leaf.
+fn subtree_leaves_of<P: ProverTier>(many: &Many, m: &[GF2_64], w: &[P::F], salts: &[[u8; STAGE0_SALT_BYTES_S128]; 16], n: usize) -> [DigBuf; 16] {
+    let mut out = [[0u8; DIGEST48_BYTES]; 16];
+    let leaf = |i: usize, h: &Many| P::hash_stage0(h, m[2 * i], m[2 * i + 1], w[2 * i], w[2 * i + 1], &salts[i][..P::SALT_BYTES]);
+    many.each(n, leaf, |i, digest| out[i] = digest);
+    out
+}
+
+/// The parents of the `len` nodes of level `lvl` from index `base` on, in their place.
+fn subtree_parents<P: ProverTier>(many: &Many, nodes: &mut [DigBuf; 16], lvl: usize, base: usize, len: usize) {
+    let below = *nodes;
+    let node = |k: usize, h: &Many| P::hash_node(h, lvl as u8, (base / 2 + k) as u32, &below[2 * k], &below[2 * k + 1]);
+    many.each(len / 2, node, |k, digest| nodes[k] = digest);
+}
+
 /// Hash all `16`-leaf subtrees inside one `2^m` coset block `u` into `sub_roots_u`.
 #[allow(clippy::too_many_arguments)]
 fn hash_stage0_block_subtrees<P: ProverTier>(
@@ -414,30 +450,13 @@ fn hash_stage0_block_subtrees<P: ProverTier>(
     let subtree_leaves = 1usize << subtree_h;
     let st_base = (u * leaves_per_block) >> subtree_h;
     let st_count = leaves_per_block >> subtree_h;
-    let mut salt = [0u8; STAGE0_SALT_BYTES_S128];
-    let mut buf = [[0u8; DIGEST48_BYTES]; 16];
+    let many = Many::default();
     for st_local in 0..st_count {
         let st = st_base + st_local;
-        let mut s_rng = subtree_salts_rng(salts_seed, st);
-        for local in 0..subtree_leaves {
-            let ql = (st_local << subtree_h) + local;
-            next_salt_from_xof(&mut s_rng, &mut salt[..P::SALT_BYTES]);
-            buf[local] = P::hash_stage0(
-                blk_m[2 * ql],
-                blk_m[2 * ql + 1],
-                blk_w[2 * ql],
-                blk_w[2 * ql + 1],
-                &salt[..P::SALT_BYTES],
-            );
-        }
-        let mut len = subtree_leaves;
+        let first = 2 * (st_local << subtree_h);
+        let mut buf = subtree_leaves_of::<P>(&many, &blk_m[first..], &blk_w[first..], &subtree_salts::<P>(salts_seed, st), subtree_leaves);
         for lvl in 0..subtree_h {
-            let pairs = len >> 1;
-            let parent_base = st << (subtree_h - 1 - lvl);
-            for k in 0..pairs {
-                buf[k] = P::hash_node(lvl as u8, (parent_base + k) as u32, &buf[2 * k], &buf[2 * k + 1]);
-            }
-            len = pairs;
+            subtree_parents::<P>(&many, &mut buf, lvl, (st << subtree_h) >> lvl, subtree_leaves >> lvl);
         }
         sub_roots_u[st_local * d..(st_local + 1) * d].copy_from_slice(&buf[0][..d]);
     }
@@ -482,13 +501,16 @@ fn build_stage0_cache<P: ProverTier>(
         let mut blocks: Vec<_> = code_m.chunks_mut(block_m).zip(&mut kept).zip(sub_roots.chunks_mut(st_count * d)).collect();
         // Four tasks at most where the mask's code is not kept: each has a block of it.
         let a_task = if keep_code_w { 1 } else { n_blocks.div_ceil(4) };
+        let layers = Layers::new(dom, 0, m);
         par::for_each_aligned_chunk_mut(&mut blocks, 1, a_task, |first, part| {
             let mut scratch = vec![P::F::ZERO; if keep_code_w { 0 } else { block_m }];
             for (k, ((cm, cw), sr)) in part.iter_mut().enumerate() {
                 let u = first + k;
                 let cw = cw.as_deref_mut().unwrap_or(&mut scratch);
-                encode_coset_block_gf64(p_m_coeffs, u, dom, cm);
-                encode_coset_block_ext(omega_coeffs, u, dom, cw);
+                cm.copy_from_slice(p_m_coeffs);
+                cw.copy_from_slice(omega_coeffs);
+                layers.encode(u, 1, words_mut(cm, 1));
+                layers.encode(u, P::F::LIMBS, words_mut(cw, P::F::LIMBS));
                 hash_stage0_block_subtrees::<P>(cm, cw, u, leaves_per_block, subtree_h, salts_seed, sr);
             }
         });
@@ -549,78 +571,54 @@ fn emit_stage0_openings_and_octopus_cached<P: ProverTier>(
     }
     debug_assert_eq!(cur_active, vec![0]);
 
-    let mut need_pos_lo = vec![0usize; subtree_h];
-    let mut saved_lo: Vec<Vec<DigBuf>> =
-        (0..subtree_h).map(|l| Vec::with_capacity(needed[l].len())).collect();
-
-    // Where `code_w` was not kept, re-encode only the touched `2^m` blocks of `omega_coeffs` into a single `2.5 MiB` scratch buffer.
-    let block_m = omega_coeffs.map_or(0, |c| c.len());
-    let leaves_per_block = block_m >> 1;
-    let mut blk_w = if code_w.is_none() { vec![P::F::ZERO; block_m] } else { Vec::new() };
-    let mut cached_u: Option<usize> = None;
-
-    let mut salt = [0u8; STAGE0_SALT_BYTES_S128];
-    let mut buf = [[0u8; DIGEST48_BYTES]; 16];
-    let mut a_pos = 0usize;
-
-    while a_pos < active.len() {
-        let st = active[a_pos] >> subtree_h;
-        if code_w.is_none() {
-            let u = (st << subtree_h) / leaves_per_block;
-            if cached_u != Some(u) {
-                encode_coset_block_ext(omega_coeffs.unwrap(), u, dom, &mut blk_w);
-                cached_u = Some(u);
+    // The subtrees that hold an opened leaf, by the `2^m` block they lie in: its part of the mask's code is made again where the code was not kept.
+    let block_m = omega_coeffs.map_or(code_m.len(), |c| c.len());
+    let subtrees_per_block = (block_m >> 1) >> subtree_h;
+    let mut subtrees: Vec<usize> = active.iter().map(|q| q >> subtree_h).collect();
+    subtrees.dedup();
+    let by_block: Vec<&[usize]> = subtrees.chunk_by(|a, b| a / subtrees_per_block == b / subtrees_per_block).collect();
+    let layers = omega_coeffs.map(|c| Layers::new(dom, 0, c.len().trailing_zeros() as usize));
+    // Of each block: the opened leaves, and by level the nodes beside the paths.
+    let opened: Vec<(Vec<u8>, Vec<Vec<u8>>)> = par::map_range(by_block.len(), 1, |b| {
+        let block = by_block[b][0] / subtrees_per_block;
+        let made = omega_coeffs.zip(layers.as_ref()).map(|(c, layers)| {
+            let mut w = c.to_vec();
+            layers.encode(block, P::F::LIMBS, words_mut(&mut w, P::F::LIMBS));
+            w
+        });
+        let (code_w, first): (&[P::F], usize) = match (&made, code_w) {
+            (Some(w), _) => (w, block * block_m),
+            (None, Some(w)) => (w, 0),
+            (None, None) => unreachable!("the mask's code, or its coefficients"),
+        };
+        let (mut leaves, mut beside) = (Vec::new(), vec![Vec::new(); subtree_h]);
+        let many = Many::default();
+        for &st in by_block[b] {
+            let at = st << (subtree_h + 1);
+            let (leaf_m, leaf_w, salts) = (&code_m[at..], &code_w[at - first..], subtree_salts::<P>(salts_seed, st));
+            for i in (0..subtree_leaves).filter(|i| active.binary_search(&((st << subtree_h) + i)).is_ok()) {
+                leaves.extend_from_slice(&leaf_m[2 * i].to_bytes());
+                leaves.extend_from_slice(&leaf_m[2 * i + 1].to_bytes());
+                P::push_elem(leaf_w[2 * i], &mut leaves);
+                P::push_elem(leaf_w[2 * i + 1], &mut leaves);
+                leaves.extend_from_slice(&salts[i][..P::SALT_BYTES]);
             }
-        }
-        let mut s_rng = subtree_salts_rng(salts_seed, st);
-        for local in 0..subtree_leaves {
-            let q = (st << subtree_h) + local;
-            next_salt_from_xof(&mut s_rng, &mut salt[..P::SALT_BYTES]);
-            let m0 = code_m[2 * q];
-            let m1 = code_m[2 * q + 1];
-            let (w0, w1) = match code_w {
-                Some(cw) => (cw[2 * q], cw[2 * q + 1]),
-                None => {
-                    let ql = q % leaves_per_block;
-                    (blk_w[2 * ql], blk_w[2 * ql + 1])
+            let mut buf = subtree_leaves_of::<P>(&many, leaf_m, leaf_w, &salts, subtree_leaves);
+            for (lvl, out) in beside.iter_mut().enumerate() {
+                let (len, base) = (subtree_leaves >> lvl, st << (subtree_h - lvl));
+                let from = needed[lvl].partition_point(|&sib| sib < base);
+                for &sib in needed[lvl][from..].iter().take_while(|&&sib| sib < base + len) {
+                    out.extend_from_slice(&buf[sib - base][..d]);
                 }
-            };
-            if a_pos < active.len() && active[a_pos] == q {
-                proof.extend_from_slice(&m0.to_bytes());
-                proof.extend_from_slice(&m1.to_bytes());
-                P::push_elem(w0, proof);
-                P::push_elem(w1, proof);
-                proof.extend_from_slice(&salt[..P::SALT_BYTES]);
-                a_pos += 1;
+                subtree_parents::<P>(&many, &mut buf, lvl, base, len);
             }
-            buf[local] = P::hash_stage0(m0, m1, w0, w1, &salt[..P::SALT_BYTES]);
+            debug_assert_eq!(&buf[0][..d], &upper.levels[0][st * d..(st + 1) * d]);
         }
-        for lvl in 0..subtree_h {
-            let len = subtree_leaves >> lvl;
-            let base_idx = st << (subtree_h - lvl);
-            while need_pos_lo[lvl] < needed[lvl].len()
-                && needed[lvl][need_pos_lo[lvl]] < base_idx + len
-            {
-                let sib = needed[lvl][need_pos_lo[lvl]];
-                debug_assert!(sib >= base_idx);
-                saved_lo[lvl].push(buf[sib - base_idx]);
-                need_pos_lo[lvl] += 1;
-            }
-            let pairs = len >> 1;
-            let parent_base = base_idx >> 1;
-            for k in 0..pairs {
-                buf[k] = P::hash_node(lvl as u8, (parent_base + k) as u32, &buf[2 * k], &buf[2 * k + 1]);
-            }
-        }
-        debug_assert_eq!(&buf[0][..d], &upper.levels[0][st * d..(st + 1) * d]);
-    }
-    debug_assert_eq!(a_pos, active.len());
-
+        (leaves, beside)
+    });
+    opened.iter().for_each(|(leaves, _)| proof.extend_from_slice(leaves));
     for lvl in 0..subtree_h {
-        debug_assert_eq!(saved_lo[lvl].len(), needed[lvl].len());
-        for sib in &saved_lo[lvl] {
-            proof.extend_from_slice(&sib[..d]);
-        }
+        opened.iter().for_each(|(_, beside)| proof.extend_from_slice(&beside[lvl]));
     }
     for lvl in subtree_h..height {
         let nodes = &upper.levels[lvl - subtree_h];
@@ -649,69 +647,59 @@ fn mobius_gf64(a: &mut [GF2_64]) {
     }
 }
 
-/// Evaluate one independent `2^m` block `u` (`code[u*2^m .. (u+1)*2^m]`) of the disjoint-coset LCH
-/// codeword in-place inside `out[..2^m]` from Möbius-transformed `GF(2^64)` coefficients `coeffs`.
-fn encode_coset_block_gf64(coeffs: &[GF2_64], u: usize, dom: &CosetDomain, out: &mut [GF2_64]) {
-    let block_m = coeffs.len();
-    let m = block_m.trailing_zeros() as usize;
-    out.copy_from_slice(coeffs);
-    for s in (0..m).rev() {
-        let half = 1usize << s;
-        let n_local = 1usize << (m - s - 1);
-        let j_base = u << (m - s - 1);
-        for local_j in 0..n_local {
-            let tw = dom.twiddle(s, j_base | local_j);
-            let base = local_j << (s + 1);
-            if half >= 4 {
-                let pre = PreMulGf64::new(tw);
-                for g in 0..half {
-                    let o = out[base + half + g];
-                    let lo = out[base + g] ^ pre.mul(o);
-                    out[base + g] = lo;
-                    out[base + half + g] = lo ^ o;
-                }
-            } else {
-                for g in 0..half {
-                    let o = out[base + half + g];
-                    let lo = out[base + g] ^ (o * tw);
-                    out[base + g] = lo;
-                    out[base + half + g] = lo ^ o;
-                }
-            }
-        }
-    }
+/// The words of a run of field elements of `limbs` words each.
+fn words_mut<T: Copy>(v: &mut [T], limbs: usize) -> &mut [u64] {
+    assert!(size_of::<T>() == 8 * limbs && align_of::<T>() == align_of::<u64>(), "an element is its words");
+    // SAFETY: `GF2_64`, `Ext3` and `Ext5`, which alone are given, are transparent over words, and any words are an element.
+    unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), limbs * v.len()) }
 }
 
-/// Evaluate one independent `2^m` block `u` (`code[u*2^m .. (u+1)*2^m]`) of the disjoint-coset LCH
-/// codeword in-place inside `out[..2^m]` from `xor_transform_f` [`SlabExt`] coefficients `coeffs`.
-fn encode_coset_block_ext<F: SlabExt>(coeffs: &[F], u: usize, dom: &CosetDomain, out: &mut [F]) {
-    let block_m = coeffs.len();
-    let m = block_m.trailing_zeros() as usize;
-    out.copy_from_slice(coeffs);
-    for s in (0..m).rev() {
-        let half = 1usize << s;
-        let n_local = 1usize << (m - s - 1);
-        let j_base = u << (m - s - 1);
-        for local_j in 0..n_local {
-            let tw = dom.twiddle(s, j_base | local_j);
-            let base = local_j << (s + 1);
-            if half >= 4 {
-                let pre = PreMulGf64::new(tw);
-                for g in 0..half {
-                    let o = out[base + half + g];
-                    let lo = out[base + g] ^ o.mul_pre_gf64(&pre);
-                    out[base + g] = lo;
-                    out[base + half + g] = lo ^ o;
-                }
-            } else {
-                for g in 0..half {
-                    let o = out[base + half + g];
-                    let lo = out[base + g] ^ o.mul_gf64(tw);
-                    out[base + g] = lo;
-                    out[base + half + g] = lo ^ o;
+/// The code on the `2^d` points of step `step` of `dom` of a polynomial given by its novel-basis coefficients and by `high`, that of the
+/// basis polynomial past them. That one is the step's coordinate of as many steps later, and so is constant on each block of points.
+///
+/// The affine fold of a code is the code of the folded polynomial, so the prover makes the codes that a tree commits to and folds none.
+fn code_of<F: SlabExt>(coeffs: &[F], high: F, dom: &CosetDomain, step: usize, d: usize) -> Vec<F> {
+    let (n, m) = (coeffs.len(), coeffs.len().trailing_zeros() as usize);
+    let layers = Layers::new(dom, step, m);
+    let mut code = vec![F::ZERO; 1 << d];
+    par::for_each_aligned_chunk_mut(&mut code, n, JOB.div_ceil(n), |off, part| {
+        for (k, out) in part.chunks_exact_mut(n).enumerate() {
+            let block = off / n + k;
+            out.copy_from_slice(coeffs);
+            // The basis polynomial of index zero is one.
+            out[0] ^= high.mul_gf64(dom.point(step + m, block));
+            layers.encode(block, F::LIMBS, words_mut(out, F::LIMBS));
+        }
+    });
+    code
+}
+
+/// [`eval_phi_f`] at one `alpha`, for many arguments: it is linear over `GF(2)`, so its value is the sum of a look-up for each byte.
+struct Phi<F> {
+    of_byte: Vec<[F; 256]>,
+}
+
+impl<F: SlabExt> Phi<F> {
+    fn new(alpha: F) -> Self {
+        let of_byte = par::map_range(8 * F::LIMBS, 1, |byte| {
+            let mut t = [F::ZERO; 256];
+            for bit in 0..8 {
+                let mut e = [0u8; 40];
+                e[byte] = 1 << bit;
+                t[1 << bit] = eval_phi_f(alpha, F::read_le(&e, 0));
+                for low in 1..1 << bit {
+                    t[1 << bit | low] = t[1 << bit] ^ t[low];
                 }
             }
-        }
+            t
+        });
+        Self { of_byte }
+    }
+
+    fn at(&self, x: F) -> F {
+        self.of_byte.chunks_exact(8).enumerate().fold(F::ZERO, |acc, (limb, t)| {
+            x.limb(limb).to_le_bytes().iter().zip(t).fold(acc, |acc, (&b, t)| acc ^ t[b as usize])
+        })
     }
 }
 
@@ -722,6 +710,36 @@ fn fold_ext_vec<F: SlabExt>(v: &[F], r: F) -> Vec<F> {
             *o = p[0] ^ F::pre_mul_apply(&pre, p[0] ^ p[1]);
         }
     })
+}
+
+/// Add `coeff` where `word` has a bit.
+#[inline(always)]
+fn scatter_word<F: SlabExt>(word: u64, coeff: F, dst: &mut [F; 64]) {
+    let mut x = word;
+    while x != 0 {
+        dst[x.trailing_zeros() as usize] ^= coeff;
+        x &= x - 1;
+    }
+}
+
+/// By bit, the sum of the weights of the words that have it: `of(i)` is word `i < n` and its weight.
+fn bit_sums<F: SlabExt>(n: usize, of: impl Fn(usize) -> (u64, F) + Sync) -> [F; 64] {
+    par::fold_range(
+        n,
+        JOB,
+        || [F::ZERO; 64],
+        |mut sums, i| {
+            let (word, weight) = of(i);
+            if !weight.is_zero() {
+                scatter_word(word, weight, &mut sums);
+            }
+            sums
+        },
+        |mut a, b| {
+            a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
+            a
+        },
+    )
 }
 
 /// `sum_i f(i)` for `i < n`, in tasks.
@@ -762,25 +780,6 @@ fn times_y_values<F: SlabExt>(vals: &[F], scales: &[GF2_64]) -> (Vec<F>, F) {
 /// `e1 = <T, w_e + w_o>`, so the folded claim is `q(r) + beta (e0 + r e1)`.
 fn affine_round_terms<F: SlabExt>(t: &[F], w: &[F]) -> [F; 2] {
     sums(t.len(), |i| [t[i] * w[2 * i], t[i] * (w[2 * i] ^ w[2 * i + 1])])
-}
-
-/// The first fold of the interleaved stage-0 code at pair `j`: the committed `GF(2^64)` symbols
-/// `m` and the mask's symbols `w` at the points `tw, tw + 1`, joined as
-/// `m + (gamma + delta Y) w` ([`mask_join`]), then folded by [`affine_fold_pair`].
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn fold0_pair<F: SlabExt>(
-    r: F,
-    beta: F,
-    gamma: F,
-    delta: F,
-    m: [GF2_64; 2],
-    w: [F; 2],
-    tw: GF2_64,
-    y: GF2_64,
-) -> F {
-    let [lo, hi] = mask_join(gamma, delta, m, w, tw);
-    affine_fold_pair(r, beta, lo, hi, tw, y)
 }
 
 fn quad_round_msg<F: SlabExt>(a: &[F], b: &[F]) -> [F; 2] {
@@ -1710,6 +1709,8 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     zk_lambda: P::F,
 ) -> (Vec<P::F>, P::F, P::F) {
     let h = HostKeccak256;
+    /// Rows of which the terms' products are held at once.
+    const RUN: usize = 1 << 12;
     let half_words = 1usize << wv_total;
     let mut eq_r_j = [P::F::ZERO; 64];
     fill_eq_table_f(r_j, &mut eq_r_j);
@@ -1748,41 +1749,37 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     let mut g_ops: Vec<[P::F; 64]> = vec![[P::F::ZERO; 64]; num_ops];
     let mut id_coeff = vec![P::F::ZERO; half_words];
 
-    #[inline(always)]
-    fn scatter_word<F: SlabExt>(word: u64, coeff: F, dst: &mut [F; 64]) {
-        let mut x = word;
-        while x != 0 {
-            let u = x.trailing_zeros() as usize;
-            dst[u] ^= coeff;
-            x &= x - 1;
-        }
+    // By instance and row, the coefficients of its three sides. A term of a side: its slot among the shifts, and its word.
+    let row_count = rows.len();
+    let coeffs: Vec<[P::F; 3]> = par::map_range(batch_count * row_count, JOB / 4, |t| {
+        let ei = scale_data * eq_r_b[t / row_count] * eq_r_i[t % row_count];
+        [ei, ei * gamma_word, ei * g2]
+    });
+    let terms = |t: usize| {
+        let sides = rows[t % row_count].1.iter().zip(coeffs[t]);
+        sides.flat_map(move |(side, coeff)| side.iter().map(move |&(w, op)| (w, op, coeff))).filter_map(move |(w, op, coeff)| {
+            let (tag, amt) = op.bucket()?;
+            Some((op_slot_map[(tag as usize) * 64 + amt as usize] as usize, ((t / row_count) << wv_s) | w, coeff))
+        })
+    };
+    for t in 0..coeffs.len() {
+        terms(t).filter(|&(k, ..)| k == 0).for_each(|(_, w, coeff)| id_coeff[w] ^= coeff);
     }
-
-    for inst in 0..batch_count {
-        let inst_scale = scale_data * eq_r_b[inst];
-        for (i, (_, sides)) in rows.iter().enumerate() {
-            let ei = inst_scale * eq_r_i[i];
-            let coeffs = [ei, ei * gamma_word, ei * g2];
-            for (side, &coeff) in coeffs.iter().enumerate() {
-                for &(w, op) in &sides[side] {
-                    let Some((tag, amt)) = op.bucket() else { continue };
-                    let k = op_slot_map[(tag as usize) * 64 + amt as usize] as usize;
-                    let w_tot = (inst << wv_s) | w;
-                    if k == 0 {
-                        id_coeff[w_tot] ^= coeff;
-                    } else {
-                        scatter_word(data_words[w_tot], coeff, &mut g_ops[k]);
-                    }
-                }
-            }
-        }
-    }
-    for w_tot in 0..half_words {
-        let c = id_coeff[w_tot];
-        if !c.is_zero() {
-            scatter_word(data_words[w_tot], c, &mut g_ops[0]);
-        }
-    }
+    let by_shift = par::fold_range(
+        coeffs.len(),
+        JOB / 2,
+        || vec![[P::F::ZERO; 64]; num_ops],
+        |mut sums, t| {
+            terms(t).filter(|&(k, ..)| k != 0).for_each(|(k, w, coeff)| scatter_word(data_words[w], coeff, &mut sums[k]));
+            sums
+        },
+        |mut a, b| {
+            a.iter_mut().flatten().zip(b.iter().flatten()).for_each(|(x, &y)| *x ^= y);
+            a
+        },
+    );
+    g_ops.copy_from_slice(&by_shift);
+    g_ops[0] = bit_sums(half_words, |w| (data_words[w], id_coeff[w]));
 
     // Blinding half (`b = 1`): shares `F = eq_r_j` (`op = Id`), so fold directly into `g_ops[0]`.
     let mut eq_r_rows_lo = vec![P::F::ZERO; 1usize << mv];
@@ -1911,22 +1908,12 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     }
     drop(id_coeff);
 
-    for inst in 0..batch_count {
-        let inst_scale = scale_data * eq_r_b[inst];
-        for (i, (_, sides)) in rows.iter().enumerate() {
-            let ei = inst_scale * eq_r_i[i];
-            let coeffs = [ei, ei * gamma_word, ei * g2];
-            for (side, &coeff) in coeffs.iter().enumerate() {
-                for &(w, op) in &sides[side] {
-                    let Some((tag, amt)) = op.bucket() else { continue };
-                    let k = op_slot_map[(tag as usize) * 64 + amt as usize] as usize;
-                    if k != 0 {
-                        let w_tot = (inst << wv_s) | w;
-                        w_tbl[w_tot] ^= coeff * sb_vals[k];
-                    }
-                }
-            }
-        }
+    // The products of the terms a run of rows at a time, in parallel; their sums in order.
+    for first in (0..coeffs.len()).step_by(RUN) {
+        let added = par::map_range(RUN.min(coeffs.len() - first), JOB / 8, |i| {
+            terms(first + i).filter(|&(k, ..)| k != 0).map(|(k, w, coeff)| (w, coeff * sb_vals[k])).collect::<Vec<_>>()
+        });
+        added.into_iter().flatten().for_each(|(w, x)| w_tbl[w] ^= x);
     }
 
     // Blinding half (`b = 1`).
@@ -2411,16 +2398,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         let z_hi = &rho[6..6 + wv_total + 1];
         let mut eq_zhi = vec![P::F::ZERO; 1usize << (wv_total + 1)];
         fill_eq_table_f(z_hi, &mut eq_zhi);
-        let mut s_vec = [P::F::ZERO; 64];
-        for (y, &word) in data_words.iter().chain(&blind_words).enumerate() {
-            let ey = eq_zhi[y];
-            let mut bits = word;
-            while bits != 0 {
-                let u = bits.trailing_zeros() as usize;
-                s_vec[u] ^= ey;
-                bits &= bits - 1;
-            }
-        }
+        let s_vec = bit_sums(eq_zhi.len(), |y| (if y < half_words { data_words[y] } else { blind_words[y - half_words] }, eq_zhi[y]));
         let s_start = proof.len();
         for su in s_vec {
             P::push_elem(su, &mut proof);
@@ -2437,9 +2415,10 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         // 6. Interleaved mask fold + Lockstep BaseFold sumcheck & Merkle commitments.
         let mut w_rs = vec![P::F::ZERO; 1usize << m];
         let active_y = 1usize << (wv_total + 1);
-        par::for_each_chunk_mut(&mut w_rs[..active_y], JOB / 4, |off, part| {
+        let phi = Phi::new(alpha_rs);
+        par::for_each_chunk_mut(&mut w_rs[..active_y], JOB, |off, part| {
             for (w, &ez) in part.iter_mut().zip(&eq_zhi[off..]) {
-                *w = eval_phi_f(alpha_rs, ez);
+                *w = phi.at(ez);
             }
         });
         drop(eq_zhi);
@@ -2486,7 +2465,6 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         let mut inner_trees: Vec<(Vec<P::F>, MerkleTree<P>)> = Vec::with_capacity(params.num_trees - 1);
         let mut tree_idx = 0usize;
         let mut next_commit_step = params.fold_schedule[0];
-        let mut code_cur: Option<Vec<P::F>> = None;
 
         // The affine fold ([CWYZ26]): round `step` sends `(c0, c2)` and `(e0, e1)`, draws
         // `(r, beta)`, and the polynomial (hypercube values) becomes `p_e + r p_o + beta T` with `T`
@@ -2515,49 +2493,20 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             });
             drop(t_vals);
             w_rs = fold_ext_vec(&w_rs, r);
-            let next_code: Vec<P::F> = if step == 0 {
-                let pair = |j: usize, w: [P::F; 2]| {
-                    fold0_pair(r, beta, gamma_bf, delta_bf, [code_m[2 * j], code_m[2 * j + 1]], w, dom.twiddle(0, j), dom.point(1, j))
-                };
-                if let Some(cw) = code_w_opt.as_deref() {
-                    par::map_range(n_leaves0, JOB, |j| pair(j, [cw[2 * j], cw[2 * j + 1]]))
-                } else {
-                    // The mask's code again, a block at a time beside the kept `code_m`; at most four of them at once.
-                    let oc = omega_coeffs_opt.as_deref().unwrap();
-                    let (block_m, n_blocks) = (1usize << m, 1usize << (d0 - m));
-                    let mut folded = vec![P::F::ZERO; n_leaves0];
-                    par::for_each_aligned_chunk_mut(&mut folded, block_m / 2, n_blocks.div_ceil(4), |off, part| {
-                        let mut blk_w = vec![P::F::ZERO; block_m];
-                        for (k, out) in part.chunks_mut(block_m / 2).enumerate() {
-                            let first = off + k * block_m / 2;
-                            encode_coset_block_ext(oc, 2 * first / block_m, &dom, &mut blk_w);
-                            for (i, dst) in out.iter_mut().enumerate() {
-                                *dst = pair(first + i, [blk_w[2 * i], blk_w[2 * i + 1]]);
-                            }
-                        }
-                    });
-                    folded
-                }
-            } else {
-                let prev: &[P::F] = match &code_cur {
-                    Some(v) => v.as_slice(),
-                    None => inner_trees.last().unwrap().0.as_slice(),
-                };
-                par::map_range(prev.len() / 2, JOB, |j| {
-                    affine_fold_pair(r, beta, prev[2 * j], prev[2 * j + 1], dom.twiddle(step, j), dom.point(step + 1, j))
-                })
-            };
-            code_cur = Some(next_code);
-
             if step + 1 == next_commit_step && tree_idx + 1 < params.num_trees {
                 tree_idx += 1;
-                let committed = code_cur.take().unwrap();
+                let mut coeffs = p_gamma.clone();
+                xor_transform_f(&mut coeffs);
+                let committed = code_of(&coeffs, high, &dom, step + 1, d0 - step - 1);
                 let n_inner_leaves = committed.len() / 4;
                 let d_bytes = P::DIGEST_BYTES;
                 let mut leaves = vec![0u8; n_inner_leaves * d_bytes];
                 par::for_each_aligned_chunk_mut(&mut leaves, d_bytes, JOB / 4, |off, part| {
-                    for (out, c) in part.chunks_exact_mut(d_bytes).zip(committed[4 * (off / d_bytes)..].chunks_exact(4)) {
-                        out.copy_from_slice(&P::hash_inner4(&[c[0], c[1], c[2], c[3]])[..d_bytes]);
+                    let many = Many::default();
+                    for (run, part) in part.chunks_mut(HASHES * d_bytes).enumerate() {
+                        let fibers = &committed[4 * (off / d_bytes + run * HASHES)..];
+                        let leaf = |i: usize, h: &Many| P::hash_inner4(h, &[fibers[4 * i], fibers[4 * i + 1], fibers[4 * i + 2], fibers[4 * i + 3]]);
+                        many.each(part.len() / d_bytes, leaf, |i, digest| part[i * d_bytes..(i + 1) * d_bytes].copy_from_slice(&digest[..d_bytes]));
                     }
                 });
                 let tree = MerkleTree::<P>::build(leaves);
@@ -2568,7 +2517,6 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                 next_commit_step += params.fold_schedule[tree_idx];
             }
         }
-        drop(code_cur);
 
         let mut final_coeffs = p_gamma;
         xor_transform_f(&mut final_coeffs);
@@ -4061,5 +4009,59 @@ mod hvzk_tests {
             t.proof_bytes[at] ^= 0x80;
             assert!(host_verify(&vk_payload, &t).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+    use crate::pcs::affine_fold_pair;
+
+    fn elements<F: SlabExt>(rng: &mut XofRng, n: usize) -> Vec<F> {
+        let one = |rng: &mut XofRng| (0..F::LIMBS).fold(F::ZERO, |acc, l| acc ^ F::limb_basis(l).mul_gf64(GF2_64(rng.next_u64())));
+        (0..n).map(|_| one(rng)).collect()
+    }
+
+    /// The codes that the prover commits to are what the verifier's pair by pair folds of the code before give.
+    fn folded_codes<F: SlabExt>(m: usize, d: usize) {
+        let rng = &mut XofRng::from_seed([9; 32]);
+        let dom = CosetDomain::disjoint(d, m + 1);
+        let mut vals: Vec<F> = elements(rng, 1 << m);
+        let mut high = elements::<F>(rng, 1)[0];
+        let coeffs = |vals: &[F]| {
+            let mut c = vals.to_vec();
+            xor_transform_f(&mut c);
+            c
+        };
+        let mut code = code_of(&coeffs(&vals), high, &dom, 0, d);
+        for step in 0..m {
+            let (r, beta) = (elements::<F>(rng, 1)[0], elements::<F>(rng, 1)[0]);
+            let after = m - step - 1;
+            let scales = dom.times_y_scales(step + 1, after);
+            let (t, top) = times_y_odd_values(&vals, &scales[..=after]);
+            high ^= beta * top.mul_gf64(scales[after]);
+            vals = fold_ext_vec(&vals, r).iter().zip(&t).map(|(&p, &t)| p ^ beta * t).collect();
+            code = (0..code.len() / 2)
+                .map(|j| affine_fold_pair(r, beta, code[2 * j], code[2 * j + 1], dom.twiddle(step, j), dom.point(step + 1, j)))
+                .collect();
+            assert!(code == code_of(&coeffs(&vals), high, &dom, step + 1, d - step - 1), "after fold {step} of 2^{m} coefficients on 2^{d} points");
+        }
+    }
+
+    #[test]
+    fn the_code_of_a_folded_polynomial_is_the_folded_code() {
+        folded_codes::<Ext3>(7, 10);
+        folded_codes::<Ext5>(5, 9);
+    }
+
+    #[test]
+    fn phi_by_look_ups_is_phi() {
+        fn holds<F: SlabExt>() {
+            let xs: Vec<F> = elements(&mut XofRng::from_seed([10; 32]), 20);
+            let phi = Phi::new(xs[0]);
+            assert!(xs.iter().all(|&x| phi.at(x) == eval_phi_f(xs[0], x)));
+        }
+        holds::<Ext3>();
+        holds::<Ext5>();
     }
 }

@@ -575,6 +575,7 @@ impl PreFoldExt3 {
 
 /// Element of `T_6 = GF(2^64)` in the Wiedemann / Binius binary tower basis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
 pub struct GF2_64(pub u64);
 
 impl GF2_64 {
@@ -667,6 +668,7 @@ impl MulAssign for GF2_64 {
 
 /// Element `c0 + c1 Y + c2 Y^2` of `Ext3 = T_6[Y] / (Y^3 + Y + 1)` (`|Ext3| = 2^192`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
 pub struct Ext3(pub [u64; 3]);
 
 impl Ext3 {
@@ -865,6 +867,7 @@ impl MulAssign for Ext3 {
 /// classical `<= 2^-210`, both at `2^64` queries), reusing the exact same `T_6` `LOG16` / `EXP16`
 /// `.rodata` tables with zero extra static tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
 pub struct Ext5(pub [u64; 5]);
 
 impl Ext5 {
