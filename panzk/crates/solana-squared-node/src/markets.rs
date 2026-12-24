@@ -30,7 +30,7 @@ use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::shielded_amm::{Hash, Opening, Spend};
 use panzk_zkvm::solana_squared::shielded_note::pay_binding;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
-use panzk_zkvm::solana_squared::step::{Auth, LIMIT, Ledger, Moves, Root, Transaction, home_of, narrow, short, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Auth, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net};
 use panzk_zkvm::sem_vm::SemVmZkProof;
 use serde::{Deserialize, Serialize};
@@ -753,6 +753,13 @@ fn pays(asset: u64, n: i64, fee: u64) -> Result<Moves, String> {
     Ok(Moves { lamports: m.lamports.checked_sub(signed(fee)?).ok_or("an amount")?, ..m })
 }
 
+/// Test money for the account `to`, and what the house's key signs of it.
+pub(crate) struct Gift {
+    pub(crate) to: Root,
+    legs: Vec<StepLeg>,
+    pub(crate) digest: [u8; 50],
+}
+
 /// The transaction by which the part of some deposits that is of one asset goes to its owner.
 pub struct Leaving {
     pub asset: u64,
@@ -795,8 +802,23 @@ impl Work {
         env.markets.as_ref().zip(self.state.markets.clone()).ok_or("this network has no such markets".into())
     }
 
+    /// The test money for the account of `me`, once.
+    pub(crate) fn gift(&self, env: &Env, me: &[u8; 32]) -> Result<Gift, String> {
+        let (e, m) = self.venues(env)?;
+        let (from, to) = (holding(&e.house, 0), holding(me, 0));
+        if from == to || m.funded.contains(&to) {
+            return Err("this account has had its test money".into());
+        }
+        let com = |k: &Root| narrow(&vk_account(self.batch.ledger(), k)?.commitment).ok_or("a commitment".to_string());
+        let [lamports, tokens] = GIVES.map(|n| n as i64);
+        let out = Moves { lamports: -lamports, asset: e.asset, amount: -tokens };
+        let digest = leg_message(&env.inst, self.batch.ledger(), tx_of(&fund_salt(&to), &[], [from, to].into_iter()), from, &e.house, out)?;
+        let legs = vec![leg(from, com(&from)?, -lamports, (e.asset, -tokens), Auth::Claimed), leg(to, com(&to)?, lamports, (e.asset, tokens), Auth::Claimed)];
+        Ok(Gift { to, legs, digest })
+    }
+
     /// Carry out an act that does not wait for the others of its venue.
-    pub(crate) fn market(&mut self, env: &Env, a: &MarketAct) -> Result<Value, String> {
+    pub(crate) fn market(&mut self, env: &Env, a: &MarketAct, paid: Option<[u8; 64]>) -> Result<Value, String> {
         let (e, mut m) = self.venues(env)?;
         let sig = |s: &str| decode_hex_exact::<64>("a signature", s);
         let told = match a {
@@ -910,28 +932,11 @@ impl Work {
             }
             MarketAct::Fund { signer_pubkey_hex, signature_hex } => {
                 let me = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
-                let (from, to) = (holding(&e.house, 0), holding(&me, 0));
-                if from == to || !m.funded.insert(to) {
-                    return Err("this account has had its test money".into());
-                }
-                let com = |k: &Root| narrow(&vk_account(self.batch.ledger(), k)?.commitment).ok_or("a commitment".to_string());
-                let (salt, coms) = (fund_salt(&to), [com(&from)?, com(&to)?]);
-                let tx = tx_of(&salt, &[], [from, to].into_iter());
-                let [lamports, tokens] = GIVES.map(|n| n as i64);
-                // Who makes the batch again cannot check the house's signature, so nothing else looks at the proofs of a gift before the batch is proved. The visitor's is checked here,
-                // by everybody: one of another slot, or of nothing, would leave a batch that nobody can prove, and none after it.
-                let taken = leg_message(&env.inst, self.batch.ledger(), tx, to, &me, Moves { lamports, asset: e.asset, amount: tokens })?;
-                let signature_of_to = sig(signature_hex)?;
-                if !signed_by(&me, &taken, &signature_of_to) {
-                    return Err("the signature is not of this gift in this batch".into());
-                }
-                let out = Moves { lamports: -lamports, asset: e.asset, amount: -tokens };
-                let digest = leg_message(&env.inst, self.batch.ledger(), tx, from, &e.house, out)?;
-                // Whoever makes the batch again has no key of the house: the claim's proof shows the signature.
-                let signature = env.house.as_ref().map_or([0; 64], |k| k.sign(&digest).to_bytes());
-                let legs = vec![leg(from, coms[0], -lamports, (e.asset, -tokens), Auth::Claimed), leg(to, coms[1], lamports, (e.asset, tokens), Auth::Claimed)];
-                let proofs = vec![Proof::Signed { desc: VkDesc::Signer(e.house), signature }, Proof::Signed { desc: VkDesc::Signer(me), signature: signature_of_to }];
-                self.run(&Transaction { salt, legs, ..Transaction::default() }, proofs)?;
+                let g = self.gift(env, &me)?;
+                m.funded.insert(g.to);
+                let signature = paid.ok_or("test money that the house did not sign for")?;
+                let proofs = vec![Proof::Signed { desc: VkDesc::Signer(e.house), signature }, Proof::Signed { desc: VkDesc::Signer(me), signature: sig(signature_hex)? }];
+                self.run(&Transaction { salt: fund_salt(&g.to), legs: g.legs, ..Transaction::default() }, proofs)?;
                 json!({ "lamports": dec(GIVES[0]), "tokens": dec(GIVES[1]) })
             }
         };

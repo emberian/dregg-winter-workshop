@@ -30,7 +30,7 @@ use panzk_zkvm::solana_squared::step::{Ledger, Moves, Root, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, VaultProof};
 use panzk_zkvm::solana_squared::{Account, VkAccount, net, solana_key};
 use pqtr_sched::{PublishedTicketKey, TicketRelease};
-use serde_json::Value;
+use serde_json::{Value, json};
 use solana_squared_node::book::{blind_fee, blind_fee_message, blind_payload, transfer_bits};
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, generate_cluster_configs};
 use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
@@ -1176,6 +1176,10 @@ fn prover_backlog_var_backpressure_and_a_batch_whose_sequencer_is_gone() {
     assert!(got.iter().all(|r| r.promised == r.operator_signature_hex.is_some()));
     // Batches kept coming, and L1 has none of them.
     assert!(s.open().is_some_and(|o| o >= 5) && s.vault().seq == 0);
+    let standing = |s: &Sim| s.sequencer().unwrap().status()["standing"].clone();
+    let at = standing(&s);
+    assert_eq!((&at["seq"], &at["stuck"], &at["why"]), (&json!(0), &json!(false), &json!("no prover has proved it")));
+    assert!(at["for_ms"].as_u64().unwrap() > 0);
     let last_round = &got[got.len() - 4..];
     assert!(last_round.iter().any(|r| !r.promised) && last_round.iter().all(|r| r.seq == 4));
     let (_, open) = s.sequencer().unwrap().covered().unwrap();
@@ -1188,6 +1192,7 @@ fn prover_backlog_var_backpressure_and_a_batch_whose_sequencer_is_gone() {
     }
     s.until("the backlog on L1", 120_000, |s| s.vault().seq >= 5);
     s.until("the bond free", 10_000, |s| s.sequencer().unwrap().covered().unwrap().1 == 0);
+    s.until("nothing left to settle", 10_000, |s| standing(s).is_null());
     s.until("a draft", 10_000, |s| s.open().is_some());
     let u = user(21);
     let a = s.pay(&u, recipient(0x60), 2 * SOL, 0);

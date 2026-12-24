@@ -46,7 +46,7 @@ use solana_instruction::{AccountMeta, Instruction as L1Instruction};
 use solana_keypair::Keypair;
 use solana_signer::Signer as _;
 use solana_squared_node::book::{
-    DeskState, Env, PoolEnv, PublicItem, PublicPart, address_of, assemble, blind_fee, blind_fee_message, blind_payload, flows_of, transfer_bits, accounts_of,
+    DeskState, Env, PoolEnv, PublicPart, address_of, assemble, blind_fee, blind_fee_message, blind_payload, flows_of, transfer_bits, accounts_of,
 };
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, LocalnetHandle, LocalnetOptions, generate_cluster_configs, localnet_up};
 use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, ProgramEntry, RoleConfig, load_ed25519_signing_key, load_secret_32};
@@ -1082,7 +1082,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         let v = n.see();
         (v.slot_at(v.slot - 1)? > pre.tip.slot).then_some(())
     });
-    let public = PublicPart { slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, deposits: vec![], items: vec![PublicItem { action, seed_hex: None }], prices: [1, 1, 1_000], tables: vec![], keys: vec![] };
+    let public = PublicPart { slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, deposits: vec![], items: vec![action.into()], prices: [1, 1, 1_000], tables: vec![], keys: vec![] };
 
     // Four members lock it in two votes.
     let prev = events.find("the lock before", |e| match e {

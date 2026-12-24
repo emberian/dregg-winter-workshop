@@ -33,7 +33,7 @@ use super::{
     lane_of_hex, send, signed_by, strip_message, to_all, unhex, why,
 };
 use crate::markets::MarketAct;
-use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicItem, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
+use crate::book::{Assembled, CLAIMLESS, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
@@ -243,6 +243,13 @@ struct Opened {
     slot_part_hex: Option<String>,
 }
 
+/// A locked batch that cannot be proved ([`Assembled::provable`]). It is not promised, and no other is made on it. The members have signed no header at its number, so a node that makes
+/// it otherwise, after a restart, goes on from it.
+struct Stuck {
+    seq: u64,
+    why: String,
+}
+
 /// A batch that is locked and opened, on its way to L1.
 struct Sequenced {
     a: Assembled,
@@ -262,6 +269,8 @@ struct Sequenced {
     /// Provers that are passed over for its job, and until when.
     passed: BTreeMap<u32, u64>,
     settled: Option<String>,
+    /// How many proofs of it were refused, and why the last one was.
+    refused: Option<(u64, String)>,
     signatures: BTreeMap<u32, [u8; 64]>,
     /// Since when a quorum has signed.
     reached_ms: Option<u64>,
@@ -315,6 +324,11 @@ pub(super) struct Sequencer {
     /// Since when the last batch of an epoch waits for members' keys of the next, and when L1 was last shown a hand-over.
     heirs_ms: Option<u64>,
     handed_ms: Option<u64>,
+    stuck: Option<Stuck>,
+    /// The batch that was made when it was proposed, by the digest of its public part.
+    made: Option<(Digest, Assembled)>,
+    /// When L1 last settled a batch, or there was last none to settle.
+    moved_ms: u64,
 }
 
 /// What a checkpoint has: the state, the batch before with its lock, and the last certified header for wallets.
@@ -447,6 +461,9 @@ impl Sequencer {
             purse: cfg.purse.map(Purse::full).transpose()?,
             heirs_ms: None,
             handed_ms: None,
+            stuck: None,
+            made: None,
+            moved_ms: 0,
         })
     }
 
@@ -505,7 +522,7 @@ impl Sequencer {
         json!({
             "next_seq": next, "next_slot": self.head.ledger.slot + 1 + (next - self.head.seq), "reservation_seq": next + 1,
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
-            "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(),
+            "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
             "slot_orders": c.slots.as_ref().filter(|_| self.open_round(c)).map(|s| json!({
                 "lane_hex": hex::encode(c.com.lane(self.head.seq, self.round(c)).bytes()), "anchor_hex": hex::encode(prev), "pair": pair,
                 "pairs": s.com.rules().pairs, "key_set_bytes": s.key_set(), "sealed_across_rounds": s.seals_twins(),
@@ -514,6 +531,26 @@ impl Sequencer {
             "purse": self.purse.map(|p| p.left(c.now_ms)).map(|(ready, next_ms)| json!({ "batches": ready, "next_ms": next_ms })),
             "promised_lamports": self.open.to_string(), "load_bps": self.load(),
             "headroom_lamports": self.desk.map_or(0, |d| d.headroom()).to_string(), "sealed_round": c.slots.as_ref().map(|_| self.sealed_round(c)),
+        })
+    }
+
+    /// The first batch that L1 has not settled, for how long none was, and what it waits for. Null when there is none.
+    fn standing(&self, c: &Common) -> Value {
+        let said = |seq: u64, why: String| json!({ "seq": seq, "for_ms": c.now_ms.saturating_sub(self.moved_ms), "stuck": self.stuck.is_some(), "why": why });
+        if let Some((seq, q)) = self.behind.first_key_value() {
+            let quorum = c.com.roster.quorum;
+            return said(*seq, match (&q.settled, &q.cert, &q.refused) {
+                (_, Some(_), _) => "L1 has not settled it".into(),
+                (None, None, Some((n, why))) => format!("{n} proofs of it were refused, the last one because: {why}"),
+                (None, None, None) => "no prover has proved it".into(),
+                (Some(_), None, _) => format!("{} members have signed its header, of {quorum}", q.signatures.len()),
+            });
+        }
+        let Some(f) = &self.flight else { return Value::Null };
+        said(f.p.blind.lane.seq, match (&self.stuck, &f.p.lock) {
+            (Some(s), _) => format!("nobody can prove it: {}", s.why),
+            (None, None) => "the committee has not locked it".into(),
+            (None, Some(_)) => "it is locked, and not open".into(),
         })
     }
 
@@ -549,13 +586,17 @@ impl Sequencer {
         if self.queue.len() >= MOST_WAITING {
             return Ok(vec![reply(req_id, Err("the desk is full: try again".into()))]);
         }
+        if let Some(s) = &self.stuck {
+            return Ok(vec![reply(req_id, Err(format!("this network stands still at batch {}, which nobody can prove: nothing is taken", s.seq)))]);
+        }
         c.know_draw(self.head.seq);
         if let Err(e) = self.thoughts.add(&c.env, &self.head, &mut a) {
             return Ok(vec![reply(req_id, Err(e))]);
         }
         let mut out = vec![];
-        // The faucet's payments are made by whoever has its key. All else goes to every producer.
-        if self.turn.is_some() && !matches!(a, MempoolAction::ReserveBlindTicket { .. } | MempoolAction::ShieldedFaucet { .. }) {
+        // What the faucet and the house pay is made by whoever has their keys. All else goes to every producer.
+        let paid = matches!(a, MempoolAction::ShieldedFaucet { .. } | MempoolAction::Market { act: MarketAct::Fund { .. } });
+        if self.turn.is_some() && !paid && !matches!(a, MempoolAction::ReserveBlindTicket { .. }) {
             out.push(to_all(BroadcastTarget::AllProducers, WireMsg::GossipAction { action: a.clone() }));
         }
         self.queue.push_back((Some(req_id), a));
@@ -629,7 +670,7 @@ impl Sequencer {
                 continue;
             }
             let item = draft.items().len();
-            draft.offer(&mut c.env, PublicItem { action: action.clone(), seed_hex: None })?;
+            draft.offer(&mut c.env, action.clone().into())?;
             self.waiting.push(Waiting { req_id: None, action: action.clone(), item: Some(item), at_risk: 0, promised: false, desk: true });
         }
         Ok(())
@@ -714,7 +755,6 @@ impl Sequencer {
         let draft = self.draft.as_mut().ok_or("no draft")?;
         let item = draft.items().len();
         let seed_hex = match &action {
-            MempoolAction::ShieldedFaucet { .. } if c.env.faucet.is_none() => return Err("this node has no faucet".into()),
             MempoolAction::ShieldedFaucet { .. } => {
                 let at = [self.head.seq, item as u64].map(u64::to_le_bytes);
                 Some(hex::encode(c.env.seed(b"faucet", &[at.as_flattened(), &self.head.ledger.commitment()])))
@@ -722,7 +762,8 @@ impl Sequencer {
             _ => None,
         };
         let at_risk = draft.at_risk(&action);
-        draft.offer(&mut c.env, PublicItem { action: action.clone(), seed_hex })?;
+        let made = draft.item(&c.env, action.clone(), seed_hex)?;
+        draft.offer(&mut c.env, made)?;
         let promised = self.promise(at_risk);
         let hall = matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } });
         self.waiting.push(Waiting { req_id, action, item: Some(item), at_risk, promised, desk });
@@ -730,7 +771,7 @@ impl Sequencer {
         while let Some(action) = self.draft.as_ref().filter(|_| hall).and_then(|d| d.house_next(&c.env)) {
             let draft = self.draft.as_mut().ok_or("no draft")?;
             let item = draft.items().len();
-            if draft.offer(&mut c.env, PublicItem { action: action.clone(), seed_hex: None }).is_err() {
+            if draft.offer(&mut c.env, action.clone().into()).is_err() {
                 break;
             }
             self.waiting.push(Waiting { req_id: None, action, item: Some(item), at_risk: 0, promised: false, desk: true });
@@ -807,6 +848,9 @@ impl Sequencer {
 
     pub(super) fn tick(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         c.advance(&self.head)?;
+        if self.moved_ms == 0 || (self.behind.is_empty() && self.flight.is_none()) {
+            self.moved_ms = c.now_ms;
+        }
         let mut out = vec![];
         if c.now_ms.saturating_sub(self.keys_ms) >= c.retry_ms() {
             self.keys_ms = c.now_ms;
@@ -841,10 +885,11 @@ impl Sequencer {
             } else {
                 out.extend(self.take(c)?);
                 if self.due(c) {
-                    let p = self.close(c, None)?;
-                    let waiting = std::mem::take(&mut self.waiting);
-                    self.log(c, wal, &p)?;
-                    out.extend(self.launch(c, p, waiting)?);
+                    if let Some(p) = self.close(c, None, &mut out)? {
+                        let waiting = std::mem::take(&mut self.waiting);
+                        self.log(c, wal, &p)?;
+                        out.extend(self.launch(c, p, waiting)?);
+                    }
                 }
             }
         } else {
@@ -900,8 +945,17 @@ impl Sequencer {
         c.l1.as_ref()?.slot_at(c.l1_slot)
     }
 
-    /// Make the draft the next batch, in the slot that `by` won where there are many producers. Who waits for it stays in `waiting`.
-    fn close(&mut self, c: &mut Common, by: Option<u64>) -> Result<Proposal, String> {
+    /// Make the batch of `public` with nothing sealed in it, and see that it can be proved.
+    fn rehearse(&self, c: &mut Common, public: &PublicPart) -> Result<Assembled, String> {
+        c.know_draw(self.head.seq);
+        let a = assemble(&mut c.env, &self.head, public, &[], true)?;
+        a.provable(&mut c.env, public)?;
+        Ok(a)
+    }
+
+    /// Make the draft the next batch, in the slot that `by` won where there are many producers. Who waits for it stays in `waiting`. A locked batch is one that everybody goes on from,
+    /// so one that could not be proved is not proposed: `None`, and whoever waited for it is told.
+    fn close(&mut self, c: &mut Common, by: Option<u64>, out: &mut Effects) -> Result<Option<Proposal>, String> {
         let d = self.draft.as_ref().ok_or("no draft")?;
         let n = d.deposits();
         let deposits = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|x| x.index >= self.head.ledger.inbox).take(n);
@@ -913,8 +967,20 @@ impl Sequencer {
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
             keys: c.told.iter().filter(|(k, _)| !self.head.seats.has(k.0, k.1)).map(|(_, r)| hex::encode(wire::encode_registration(r))).collect(),
             tables: c.env.tables_in(d.items()),
+        };
+        let made = self.rehearse(c, &public);
+        let public = public.to_bytes();
+        match made {
+            Ok(a) => self.made = Some((PublicPart::digest(&public), a)),
+            Err(e) => {
+                out.push(alert("batch_unprovable", format!("batch {} is not proposed: {e}", self.head.seq)));
+                for (req_id, _) in self.unmade(out) {
+                    out.extend(tell(req_id, Err(format!("the batch with it could not be proved, and was not made: {e}"))));
+                }
+                self.reservations.clear();
+                return Ok(None);
+            }
         }
-        .to_bytes();
         let (round, digest, (prev, pair)) = (self.round(c), PublicPart::digest(&public), self.before(c));
         let named = by.map_or(digest, |slot| made_by(&digest, &self.me(), slot));
         let lane = c.com.lane(self.head.seq, round);
@@ -924,7 +990,7 @@ impl Sequencer {
         (self.draft, self.since) = (None, None);
         self.blind.clear();
         self.reservations.clear();
-        Ok(p)
+        Ok(Some(p))
     }
 
     fn log(&self, c: &Common, wal: &mut Wal, p: &Proposal) -> Result<(), String> {
@@ -1012,8 +1078,9 @@ impl Sequencer {
             out.extend(self.take(c).unwrap_or_default());
             let some = self.draft.as_ref().is_some_and(|d| !d.is_empty() || d.deposits() > 0) || !self.blind.is_empty();
             if some {
-                let p = self.close(c, Some(slot))?;
-                made = Some((Body { blind: p.blind, availability: p.availability, public: p.public }, std::mem::take(&mut self.waiting)));
+                if let Some(p) = self.close(c, Some(slot), &mut out)? {
+                    made = Some((Body { blind: p.blind, availability: p.availability, public: p.public }, std::mem::take(&mut self.waiting)));
+                }
             }
         }
         let k = c.chain.as_ref().ok_or("no chain")?;
@@ -1418,7 +1485,7 @@ impl Sequencer {
     fn try_open(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(f) = &self.flight else { return Ok(vec![]) };
         let lane = f.p.blind.lane;
-        if f.p.lock.is_none() || (f.p.blind.ticketed().next().is_some() && f.releases.len() < c.com.threshold) {
+        if self.stuck.is_some() || f.p.lock.is_none() || (f.p.blind.ticketed().next().is_some() && f.releases.len() < c.com.threshold) {
             return Ok(vec![]);
         }
         let mut keys = BTreeMap::new();
@@ -1437,9 +1504,24 @@ impl Sequencer {
         }
         let blind = slots::unsealed(&f.p.blind, opened, slotted);
         c.keep_course(lane.seq, super::standing::Course::of(&f.p.blind.root(), &blind));
-        let public = PublicPart::from_bytes(&f.p.public)?;
-        c.know_draw(self.head.seq);
-        let a = assemble(&mut c.env, &self.head, &public, &blind, true)?;
+        let (public, digest) = (PublicPart::from_bytes(&f.p.public)?, PublicPart::digest(&f.p.public));
+        // With nothing sealed in it, it is what was made when it was proposed.
+        let a = match self.made.take().filter(|m| blind.is_empty() && m.0 == digest && m.1.header.seq == lane.seq) {
+            Some((_, a)) => a,
+            None => {
+                c.know_draw(self.head.seq);
+                let a = assemble(&mut c.env, &self.head, &public, &blind, true)?;
+                if let Err(why) = a.provable(&mut c.env, &public) {
+                    let mut out = vec![alert("batch_unprovable", format!("batch {} is locked, and nobody can prove it: {why}", lane.seq))];
+                    for w in self.flight.iter_mut().flat_map(|f| std::mem::take(&mut f.waiting)) {
+                        out.extend(tell(w.req_id, Err(format!("batch {}, which has it, cannot be proved: {why}", lane.seq))));
+                    }
+                    self.stuck = Some(Stuck { seq: lane.seq, why });
+                    return Ok(out);
+                }
+                a
+            }
+        };
         self.sequence(c, wal, a, Opened { keys, releases, slot_part_hex: part })
     }
 
@@ -1573,6 +1655,7 @@ impl Sequencer {
             until_ms: (!mine).then(|| c.now_ms + standby_ms(c)),
             passed: BTreeMap::new(),
             settled: None,
+            refused: None,
             signatures: BTreeMap::new(),
             reached_ms: None,
             cert: None,
@@ -1645,6 +1728,7 @@ impl Sequencer {
                     c.env.keep_admissions(&s.claims.proofs)
                 });
                 if let Err(e) = ok {
+                    q.refused = Some((q.refused.as_ref().map_or(1, |r| r.0 + 1), e.clone()));
                     Self::passes(q, c, by);
                     return Err(format!("prover {by}'s batch {seq}: {e}"));
                 }
@@ -1847,6 +1931,7 @@ impl Sequencer {
             wal.append(&WalRecord::SequencerSettled { seq, post_state: q.a.header.post_state, released_var: var }).map_err(|e| e.to_string())?;
             wal.append(&WalRecord::LedgerCheckpoint { seq: seq + 1, inbox, inbox_chain, ledger_snapshot: state.clone() }).map_err(|e| e.to_string())?;
             self.behind.pop_first();
+            self.moved_ms = c.now_ms;
             self.open = self.open.saturating_sub(u128::from(var));
             if let Some(d) = &mut self.desk {
                 d.settled(var);

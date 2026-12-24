@@ -561,15 +561,26 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 let all = localnet_status(&dir)?;
                 for s in &all {
                     let pid = s.pid.map_or_else(|| "-".into(), |p| p.to_string());
-                    let state = if s.alive { if s.healthy { "healthy" } else { "no answer" } } else { "stopped" };
+                    let state = match (s.alive, s.healthy, &s.why) {
+                        (false, ..) => "stopped",
+                        (true, true, _) => "healthy",
+                        (true, false, None) => "no answer",
+                        (true, false, Some(_)) => "not ready",
+                    };
                     println!("{:<14} pid {pid:<8} {state:<10} {}", s.name, s.url);
+                    if let Some(why) = &s.why {
+                        println!("{:<14} {why}", "");
+                    }
                     if let Some(t) = &s.telemetry {
                         println!("{:<14} {t}", "");
                     }
                 }
                 match all.iter().filter(|s| !s.healthy).count() {
                     0 => Ok(()),
-                    n => Err(format!("{n} of {} processes are not healthy", all.len())),
+                    n => {
+                        let why: Vec<String> = all.iter().filter_map(|s| Some(format!("; {}: {}", s.name, s.why.as_ref()?))).collect();
+                        Err(format!("{n} of {} processes are not healthy{}", all.len(), why.concat()))
+                    }
                 }
             }
             LocalnetAction::Down { dir } => {
@@ -1272,6 +1283,8 @@ pub struct ProcessStatus {
     pub pid: Option<i32>,
     pub alive: bool,
     pub healthy: bool,
+    /// Why it is not, where it says so itself.
+    pub why: Option<String>,
     /// What `/status` answered.
     pub telemetry: Option<serde_json::Value>,
 }
@@ -1328,6 +1341,15 @@ fn agent() -> ureq::Agent {
 
 fn healthy(agent: &ureq::Agent, url: &str) -> bool {
     agent.get(&format!("{url}/health")).call().is_ok()
+}
+
+/// Whether what answers at `url` can do its work, and if not why. What is no node only says that it runs.
+fn ready(agent: &ureq::Agent, url: &str) -> Result<(), Option<String>> {
+    match agent.get(&format!("{url}/ready")).call() {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(503, r)) => Err(r.into_json::<serde_json::Value>().ok().and_then(|v| v["error"].as_str().map(str::to_owned))),
+        Err(_) => if healthy(agent, url) { Ok(()) } else { Err(None) },
+    }
 }
 
 fn processes_of(dir: &Path) -> Result<Vec<LocalProcess>, String> {
@@ -1572,14 +1594,15 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
     }
 }
 
-/// Which processes of the localnet in `dir` run and answer, and what they say of themselves.
+/// Which processes of the localnet in `dir` run and can do their work, and what they say of themselves.
 pub fn localnet_status(dir: &Path) -> Result<Vec<ProcessStatus>, String> {
     let (dir, agent) = (canonical(dir)?, agent());
     let of = |p: LocalProcess| {
         let pid = read_pid(&pid_file(&dir, &p.name));
         let alive = pid.and_then(command_line).is_some_and(|a| ours(&a, &dir));
         let telemetry = || agent.get(&format!("{}/status", p.url)).call().ok()?.into_json().ok();
-        ProcessStatus { alive, healthy: alive && healthy(&agent, &p.url), telemetry: if alive { telemetry() } else { None }, pid, name: p.name, url: p.url }
+        let is = if alive { ready(&agent, &p.url) } else { Err(None) };
+        ProcessStatus { alive, healthy: is.is_ok(), why: is.err().flatten(), telemetry: if alive { telemetry() } else { None }, pid, name: p.name, url: p.url }
     };
     Ok(processes_of(&dir)?.into_iter().map(of).collect())
 }

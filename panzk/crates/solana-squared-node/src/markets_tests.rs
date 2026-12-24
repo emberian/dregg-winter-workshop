@@ -89,9 +89,10 @@ impl Net {
             let hall = matches!(action, MempoolAction::Market { act: MarketAct::Basket { .. } });
             let seed_hex = matches!(action, MempoolAction::ShieldedFaucet { .. }).then(|| hex::encode([3; 32]));
             let what = format!("{action:.200?}");
-            d.offer(&mut self.sequencer, PublicItem { action, seed_hex }).unwrap_or_else(|e| panic!("{e}: {what}"));
+            let item = d.item(&self.sequencer, action, seed_hex).unwrap();
+            d.offer(&mut self.sequencer, item).unwrap_or_else(|e| panic!("{e}: {what}"));
             while let Some(action) = d.house_next(&self.sequencer).filter(|_| hall) {
-                d.offer(&mut self.sequencer, PublicItem { action, seed_hex: None }).unwrap();
+                d.offer(&mut self.sequencer, action.into()).unwrap();
             }
         }
         let public = PublicPart {
@@ -133,7 +134,7 @@ impl Net {
 
     fn refused(&mut self, act: MarketAct) -> String {
         let mut d = Draft::new(&mut self.sequencer, &self.state, &[]).unwrap();
-        d.offer(&mut self.sequencer, PublicItem { action: MempoolAction::Market { act }, seed_hex: None }).unwrap_err()
+        d.item(&self.sequencer, MempoolAction::Market { act }, None).and_then(|i| d.offer(&mut self.sequencer, i)).unwrap_err()
     }
 
     fn nonce(&self, k: &Root) -> u64 {
@@ -223,6 +224,30 @@ fn a_gift_signed_for_another_batch_is_not_taken_in() {
     n.act(vec![again]);
     let usd = n.e().asset;
     assert_eq!(n.has(&b.at(0), usd), GIVES.map(i128::from));
+}
+
+/// A locked batch is made whatever its proposer put in it, or none would follow it. A gift that nobody could show does nothing in it, at every node alike, and what is left can be proved.
+#[test]
+fn a_locked_gift_that_nobody_can_show_does_nothing() {
+    let (mut n, a, b) = (Net::new(), User(SigningKey::from_bytes(&[0x61; 32])), User(SigningKey::from_bytes(&[0x62; 32])));
+    n.batch(&[], vec![a.create(), b.create()]);
+    let (first, late) = (n.fund(&a), n.fund(&b));
+    n.act(vec![first]);
+    let of = |n: &mut Net, act| Draft::new(&mut n.sequencer, &n.state, &[]).unwrap().item(&n.sequencer, MempoolAction::Market { act }, None).unwrap();
+    let stale = of(&mut n, late);
+    let now = n.fund(&b);
+    let good = of(&mut n, now);
+    let (unsigned, forged) = (PublicItem { paid_hex: None, ..good.clone() }, PublicItem { paid_hex: Some("5a".repeat(64)), ..good.clone() });
+    let public = PublicPart { slot: n.state.tip.slot + 1, inbox: n.state.ledger.inbox, items: vec![stale, unsigned, forged, good], prices: [1, 1, 1_000], ..PublicPart::default() };
+    let mut made = assemble(&mut n.sequencer, &n.state, &public, &[], true).unwrap();
+    let again = assemble(&mut n.member, &n.state, &public, &[], false).unwrap();
+    assert_eq!(made.header, again.header);
+    assert_eq!(made.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, false, false, true]);
+    made.provable(&mut n.member, &public).unwrap();
+    // The batch that stopped a network: the second claim is the receiver's, and its signature is of another batch.
+    let Proof::Signed { signature, .. } = &mut made.proofs[1] else { panic!("the receiver signs") };
+    signature[0] ^= 1;
+    assert_eq!(made.provable(&mut n.sequencer, &public).unwrap_err(), "claim 1: the key's signature");
 }
 
 /// A shielded note pays for an order: the ledger shows the order, the owner and the amount, and not the note. The spend is good for that order alone.
@@ -439,7 +464,7 @@ fn without_producers_nobody_cuts_off_an_agents_letters() {
     let address_hex = a.results[0].as_ref().unwrap()["address_hex"].as_str().unwrap().to_string();
     let cut = MempoolAction::AgentMove { address_hex, what: AgentAct::Cut, number: 1, with: None };
     let mut d = Draft::new(&mut n.sequencer, &n.state, &[]).unwrap();
-    let why = d.offer(&mut n.sequencer, PublicItem { action: cut, seed_hex: None }).map(|_| ()).unwrap_err();
+    let why = d.offer(&mut n.sequencer, cut.into()).map(|_| ()).unwrap_err();
     assert!(why.contains("producers"), "{why}");
     n.batch(&[([9; 32], 7_000)], vec![]);
 }

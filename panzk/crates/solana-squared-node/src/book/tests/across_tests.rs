@@ -85,7 +85,7 @@ fn a_table_of_stakes_is_what_the_public_part_says() {
 
     // A public part that has another table, or none, or is of a network where nobody votes for stake.
     let action = writes(&mut book.clone(), 2, table(2));
-    let items = vec![PublicItem { seed_hex: None, action }];
+    let items = vec![PublicItem::from(action)];
     let said = t.sequencer.tables_in(&items);
     assert_eq!(said, [(2, hex::encode(table(2).to_bytes()))]);
     let slot = t.state.tip.slot + 1;

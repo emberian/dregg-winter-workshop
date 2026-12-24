@@ -23,7 +23,9 @@ Use `/ready` for alerts and rollouts, and `/health` only to see whether to resta
 * Solana has not answered it for ten seconds, or twenty times its poll interval if that is longer;
 * the vault is frozen, unless the node is a light client or a watchtower, which still have work then;
 * the vault holds less than it owes;
-* it is a light client and lacks the last settled state.
+* it is a light client and lacks the last settled state;
+* it makes batches, and for three minutes none has settled while one waits. The reason names the batch, says whether it lacks a proof, signatures or Solana, and quotes the last refusal;
+* it makes batches, and nobody can prove a locked one. It then takes nothing more. No member has signed that batch's header, so a corrected node goes on from it after a restart.
 
 The front passes `/health`, `/status` and `/state` to strangers. It does not pass `/ready` or `/metrics`.
 
@@ -37,6 +39,8 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `vault_solvent` | 0. Stop and find out why before anything else |
 | `vault_wind_slots_left` | below a few days. At zero anybody may freeze the vault for good |
 | `batches_unsettled` | it grows. Solana takes batches slower than they are made |
+| `batch_standing_milliseconds` | above 180,000. `standing` in `/status` names the batch and says what it waits for |
+| `batch_stuck` | 1. Correct the node and restart it |
 | `l1_answer_age_milliseconds` | above 10,000 |
 | `l1_actions_refused_total` | it rises. `last_refusal` under `l1` in `/status` says what Solana refused |
 | `l1_action_milliseconds` | one action takes minutes |

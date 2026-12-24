@@ -19,6 +19,9 @@ struct Seen {
     last_refusal: Option<String>,
 }
 
+/// A batch settles in seconds, and one that waits longer than this in milliseconds, with none before it settled meanwhile, stands.
+const STANDS_MS: u64 = 180_000;
+
 /// What the L1 thread of a node is at.
 pub struct L1Watch {
     begun: Instant,
@@ -61,6 +64,10 @@ impl L1Watch {
         }
     }
 
+    fn last_refusal(&self) -> Option<String> {
+        self.seen().last_refusal.clone()
+    }
+
     /// Why this node cannot go by L1 now.
     fn trouble(&self) -> Option<String> {
         let s = self.seen();
@@ -95,6 +102,13 @@ pub fn unready(role: RoleKind, l1: &L1Watch, status: &Value) -> Vec<String> {
     if vault["solvent"] == false {
         why.push(format!("the vault holds {} lamports and owes {}", vault["held_lamports"], vault["owed_lamports"]));
     }
+    // The process is up and answers, and nothing settles. Nobody sees that unless it is said here.
+    let s = &status["standing"];
+    let for_ms = s["for_ms"].as_u64().unwrap_or(0);
+    if vault["frozen"] != true && (s["stuck"] == true || for_ms > STANDS_MS) {
+        let refusal = l1.last_refusal().map_or(String::new(), |r| format!("; L1 last refused {r}"));
+        why.push(format!("batch {} has not settled for {} s: {}{refusal}", s["seq"], for_ms / 1_000, s["why"].as_str().unwrap_or("")));
+    }
     why
 }
 
@@ -121,6 +135,8 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("wal_bytes", false, "Size of the write-ahead log", "/wal_bytes"),
     ("next_seq", false, "Number of the batch that takes what is sent now", "/next_seq"),
     ("batches_unsettled", false, "Batches sequenced and not settled on L1", "/unsettled"),
+    ("batch_standing_milliseconds", false, "How long the first unsettled batch has waited since one settled; absent when there is none", "/standing/for_ms"),
+    ("batch_stuck", false, "1 when a locked batch cannot be proved, and nothing goes on", "/standing/stuck"),
     ("requests_waiting", false, "Requests that wait for the next batch", "/waiting"),
     ("promised_lamports", false, "Lamports promised and not settled", "/promised_lamports"),
     ("headroom_lamports", false, "Lamports the bond still covers promises of", "/headroom_lamports"),
@@ -175,7 +191,16 @@ mod tests {
         assert!(unready(RoleKind::LightClient, &l1, &status(true, true, true)).is_empty(), "a light client serves those who leave");
         assert!(unready(RoleKind::LightClient, &l1, &status(true, false, true))[0].contains("batch 3"));
         assert!(unready(RoleKind::Watchtower, &l1, &status(false, true, false))[0].contains("owes"));
+        let standing = |for_ms: u64, stuck: bool| {
+            let mut s = good.clone();
+            s["standing"] = json!({ "seq": 75, "for_ms": for_ms, "stuck": stuck, "why": "7 proofs of it were refused, the last one because: a signature" });
+            unready(RoleKind::Sequencer, &l1, &s)
+        };
+        assert!(standing(STANDS_MS, false).is_empty(), "it is on its way");
+        assert!(standing(STANDS_MS + 1, false)[0].contains("batch 75 has not settled for 180 s: 7 proofs"));
+        assert_eq!(standing(0, true).len(), 1, "one that nobody can prove waits for nothing");
         l1.ends(&Err::<u64, _>("no".to_string()));
+        assert!(standing(STANDS_MS + 1, false)[0].contains("L1 last refused SettleBatch: no"));
         assert_eq!((&l1.to_json()["actions_refused"], &l1.to_json()["last_refusal"]), (&json!(1), &json!("SettleBatch: no")));
     }
 

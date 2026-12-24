@@ -169,7 +169,7 @@ pub struct Env {
     pub key_set: u64,
     /// What a proof for this vault has room for, where L1 checks proofs. A batch with more would never settle, nor any after it.
     room: Option<SemTileCounts>,
-    /// Signs the faucet's payments. A node without it does not check their signature here: the claim's proof shows it.
+    /// Signs the faucet's payments ([`Draft::item`]).
     pub faucet: Option<SigningKey>,
     /// What the node's proofs draw their randomness from, beside the operating system's.
     entropy: [u8; 32],
@@ -876,6 +876,34 @@ pub struct PublicItem {
     pub action: MempoolAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_hex: Option<String>,
+    /// The signature of the operator's own key by which the faucet or the house pays ([`Draft::item`]). With it whoever makes the batch checks this payment as every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_hex: Option<String>,
+}
+
+impl From<MempoolAction> for PublicItem {
+    fn from(action: MempoolAction) -> Self {
+        PublicItem { action, seed_hex: None, paid_hex: None }
+    }
+}
+
+/// What an item has beside its action.
+#[derive(Clone, Copy, Default)]
+struct Beside {
+    seed: Option<[u8; 32]>,
+    paid: Option<[u8; 64]>,
+}
+
+/// A payment of the faucet, before its signature.
+struct FaucetPays {
+    notes: Vec<DrgPool5Note>,
+    records: Vec<ShieldedRecordWire>,
+    nonce: u64,
+    keys: Vec<Root>,
+    salt: Root,
+    leg: StepLeg,
+    /// What the faucet's key signs.
+    digest: Digest,
 }
 
 /// What a batch does in public. Its bytes are under the blind batch's `public` digest, which the committee locks.
@@ -1150,7 +1178,7 @@ impl Work {
                 }
                 let paid = Some((address_of(&to), d.amount));
                 let run = |env: &Env, w: &mut Work| w.message(env, brings, vec![], paid, |b, t| b.call(to, d.amount, back, t));
-                match tried(env, self, run, true) {
+                match tried(env, self, run) {
                     Ok((next, ())) => *self = next,
                     Err(e) => {
                         let p = self.stays_out(env, &to, d.amount, brings).ok_or_else(|| format!("entry {index} runs on L1 and not here: {e}"))?;
@@ -1200,7 +1228,7 @@ impl Work {
     }
 
     /// Run one action. `prove` is whether the proposer's own proofs are wanted.
-    fn act(&mut self, env: &Env, action: &MempoolAction, seed: Option<[u8; 32]>) -> Result<Value, String> {
+    fn act(&mut self, env: &Env, action: &MempoolAction, beside: Beside) -> Result<Value, String> {
         let none = Ok(Value::Null);
         // Everybody has that account's keys: its state is a batch's to make, and nobody's to sign for.
         if touches(env, action).iter().any(is_names) {
@@ -1223,7 +1251,7 @@ impl Work {
                 let legs = legs.iter().map(|l| StepLeg { key: l.account, commitment: l.commitment, moves: Moves { lamports: l.lamports, asset: l.asset, amount: l.amount }, auth: Auth::Claimed });
                 self.run(&Transaction { salt: *salt, legs: legs.collect(), fee: *fee, ..Transaction::default() }, proofs).map(|()| Value::Null)
             }
-            MempoolAction::ShieldedFaucet { payment_address_hex } => self.faucet(env, payment_address_hex, seed.ok_or("a faucet's randomness")?),
+            MempoolAction::ShieldedFaucet { payment_address_hex } => self.faucet(env, payment_address_hex, beside),
             MempoolAction::ShieldedRenew { spend_wire_hex, kept, change } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let spend = Spend::from_bytes(&unhex("a spend", spend_wire_hex)?).ok_or("not a spend")?;
@@ -1423,7 +1451,7 @@ impl Work {
                 self.message(env, &unhex("a message", message_hex)?, signatures, None, |b, t| b.transaction(t))?;
                 none
             }
-            MempoolAction::Market { act } => self.market(env, act),
+            MempoolAction::Market { act } => self.market(env, act, beside.paid),
             MempoolAction::FissionOrder { .. } | MempoolAction::ShieldedSwap { .. } => Err("trades run together".into()),
             MempoolAction::Name { tx_hex } => self.book.name(&mut self.state.names, &unhex("a name's transaction", tx_hex)?).map(|()| Value::Null),
             MempoolAction::NameLetter { envelope_hex } => {
@@ -1581,7 +1609,7 @@ impl Work {
         self.run(&Transaction { salt: *salt, legs, exits, fee: *fee, writes: vec![] }, proofs)
     }
 
-    fn faucet(&mut self, env: &Env, address: &str, seed: [u8; 32]) -> Result<Value, String> {
+    fn faucet_pays(&self, env: &Env, address: &str, seed: [u8; 32]) -> Result<FaucetPays, String> {
         let p = env.pool.as_ref().ok_or("no shielded account")?;
         let to = Payee(<[u8; ADDRESS_BYTES]>::try_from(&unhex("an address", address)?[..]).map_err(|_| "not a payment address")?);
         let (mut notes, mut records) = (Vec::new(), Vec::new());
@@ -1604,11 +1632,16 @@ impl Work {
         };
         let (salt, keys) = (amm::shield_salt(&notes, nonce), vec![payer, p.notes]);
         let tx = tx_of(&salt, &[], keys.iter().copied());
+        let leg = leg(payer, com, -signed(p.pays[0])?, (p.shielded.asset, -signed(p.pays[1])?), Auth::Claimed);
+        let digest = wide(&self.batch.leg_digest(&tx, &payer, &com, &leg.moves).ok_or("the faucet's account")?);
+        Ok(FaucetPays { notes, records, nonce, keys, salt, leg, digest })
+    }
+
+    fn faucet(&mut self, env: &Env, address: &str, beside: Beside) -> Result<Value, String> {
+        let FaucetPays { notes, records, nonce, keys, salt, leg: pays, .. } = self.faucet_pays(env, address, beside.seed.ok_or("a faucet's randomness")?)?;
+        let (p, signature) = (env.pool.as_ref().ok_or("no shielded account")?, beside.paid.ok_or("a payment that the faucet did not sign")?);
         let cms: Vec<Hash> = notes.iter().map(DrgPool5Note::commitment).collect();
         let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(notes, nonce, Opening { exits: vec![], keys }, self.slot())?;
-        let pays = leg(payer, com, -signed(p.pays[0])?, (p.shielded.asset, -signed(p.pays[1])?), Auth::Claimed);
-        let digest = self.batch.leg_digest(&tx, &payer, &com, &pays.moves).ok_or("the faucet's account")?;
-        let signature = env.faucet.as_ref().map_or([0; 64], |k| k.sign(&wide(&digest)).to_bytes());
         let legs = vec![pays, leg(p.notes, m.after.commitment(), m.moved[0], (p.shielded.asset, m.moved[1]), Auth::Claimed)];
         self.notes_made(Some(m.after), 1, cms, records);
         let proofs = vec![Proof::Signed { desc: VkDesc::Signer(p.faucet), signature }, Proof::Shielded(Box::new(m.leg))];
@@ -1846,6 +1879,24 @@ impl Draft {
         }
     }
 
+    /// The item for `action` where it comes next in this batch. What the faucet or the house pays is signed here, by the node that has the key.
+    pub fn item(&self, env: &Env, action: MempoolAction, seed_hex: Option<String>) -> Result<PublicItem, String> {
+        let signs = |k: &SigningKey, d: &[u8]| hex::encode(k.sign(d).to_bytes());
+        let paid_hex = match &action {
+            MempoolAction::ShieldedFaucet { payment_address_hex } => {
+                let key = env.faucet.as_ref().ok_or("this node has no faucet")?;
+                let seed = decode_hex_exact("a seed", seed_hex.as_deref().ok_or("a faucet's randomness")?)?;
+                Some(signs(key, &self.w.faucet_pays(env, payment_address_hex, seed)?.digest))
+            }
+            MempoolAction::Market { act: MarketAct::Fund { signer_pubkey_hex, .. } } => {
+                let key = env.house.as_ref().ok_or("this node gives no test money")?;
+                Some(signs(key, &self.w.gift(env, &decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?)?.digest))
+            }
+            _ => None,
+        };
+        Ok(PublicItem { action, seed_hex, paid_hex })
+    }
+
     /// Take an action into the batch, or say why it cannot be and change nothing.
     pub fn offer(&mut self, env: &mut Env, item: PublicItem) -> Result<(), String> {
         for k in touches(env, &item.action) {
@@ -1877,7 +1928,7 @@ impl Draft {
             // They move nothing in the ledger until the batch ends.
             a @ (MempoolAction::Name { .. } | MempoolAction::NameLetter { .. } | MempoolAction::Piece { .. }) => {
                 let mut w = self.w.clone();
-                let told = w.act(env, a, None)?;
+                let told = w.act(env, a, Beside::default())?;
                 w.fits(env)?;
                 self.w = w;
                 self.results.push(Ok(told));
@@ -1901,12 +1952,15 @@ impl Draft {
                     // The pool has one leg a transaction and the trades' prices are made: a child may buy in the next batch.
                     return Err("the pool already trades in this batch: send it for the next".into());
                 }
-                let seed = item.seed_hex.as_deref().map(|s| decode_hex_exact("a seed", s)).transpose()?;
+                let beside = Beside {
+                    seed: item.seed_hex.as_deref().map(|s| decode_hex_exact("a seed", s)).transpose()?,
+                    paid: item.paid_hex.as_deref().map(|s| decode_hex_exact("a signature", s)).transpose()?,
+                };
                 // An owner that spends its note otherwise takes back the intent of it.
                 if let MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } = a {
                     let nfs = Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?.nullifiers;
                     if let Some(at) = self.swaps.iter().position(|s| s.intent.spend.nullifiers.iter().any(|n| nfs.contains(n))) {
-                        let (w, told) = tried(env, &self.w, |env, w| w.act(env, a, seed), true)?;
+                        let (w, told) = tried(env, &self.w, |env, w| w.act(env, a, beside))?;
                         self.drop_swap(at, "its owner took the note back");
                         self.w = w;
                         self.results.push(Ok(told));
@@ -1914,7 +1968,7 @@ impl Draft {
                         return Ok(());
                     }
                 }
-                let (w, told) = tried(env, &self.w, |env, w| w.act(env, a, seed), !matches!(a, MempoolAction::ShieldedFaucet { .. } | MempoolAction::Market { act: MarketAct::Fund { .. } }))?;
+                let (w, told) = tried(env, &self.w, |env, w| w.act(env, a, beside))?;
                 self.w = w;
                 self.results.push(Ok(told));
                 self.items.push(item);
@@ -2158,7 +2212,7 @@ impl Draft {
             let proof = Proof::Signed { desc: VkDesc::Signer(o.payer), signature };
             w.run(&Transaction { salt: fee_salt(&o.ciphertext), legs, fee: lamports, ..Transaction::default() }, vec![proof])
         };
-        self.w = tried(env, &self.w, pay, true)?.0;
+        self.w = tried(env, &self.w, pay)?.0;
         Ok(lamports)
     }
 
@@ -2169,30 +2223,31 @@ impl Draft {
         if transfer_bits(1 + to.iter().len(), exit_recipient_hex.iter().len()) > bits {
             return Err("more trace bits than it paid for".into());
         }
-        self.w = tried(env, &self.w, |env, w| w.act(env, &a, None), true)?.0;
+        self.w = tried(env, &self.w, |env, w| w.act(env, &a, Beside::default()))?.0;
         Ok(())
     }
 }
 
 /// Run `f` on a batch of its own from where `w` is, check it by the ledger's program and its claims by their proofs, and then run it on a
 /// copy of `w`. So a batch has no action that its proof or a member of the committee would refuse.
-fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, String>, shown: bool) -> Result<(Work, R), String> {
+fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, String>) -> Result<(Work, R), String> {
     let mut alone = Work { batch: Batch::new(env.inst, w.batch.ledger()), proofs: vec![], ..w.clone() };
     f(env, &mut alone)?;
     if env.claimless && !alone.batch.claims().is_empty() {
         return Err(CLAIMLESS.into());
     }
     alone.batch.proving_tape().run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
-    if shown {
-        env.prepare(alone.batch.claims().iter().zip(&alone.proofs))?;
-        if !stripped(&env.world, &env.of, alone.batch.claims(), &alone.proofs)?.is_empty() {
-            return Err("a signature that nothing shows".into());
-        }
-    }
+    all_shown(env, alone.batch.claims(), &alone.proofs)?;
     let mut next = w.clone();
     let r = f(env, &mut next)?;
     next.fits(env)?;
     Ok((next, r))
+}
+
+/// Whether `proofs` show the claims, as whoever receives the proved batch asks it.
+fn all_shown(env: &mut Env, claims: &[Claim], proofs: &[Proof]) -> Result<(), String> {
+    env.prepare(claims.iter().zip(proofs))?;
+    if stripped(&env.world, &env.of, claims, proofs)?.is_empty() { Ok(()) } else { Err("a signature that nothing shows".into()) }
 }
 
 // --- A whole batch ---
@@ -2217,6 +2272,15 @@ pub struct Assembled {
     pub results: Vec<Result<Value, String>>,
     /// Whether each blind order's transaction ran.
     pub ran: Vec<bool>,
+}
+
+impl Assembled {
+    /// Whether this batch, made with its proposer's proofs of `public`, can be proved: the ledger's program takes all of it, and each claim that it leaves is shown. Nobody signs the
+    /// header of one that cannot, so it is asked before a batch is proposed, and before it is promised.
+    pub fn provable(&self, env: &mut Env, public: &PublicPart) -> Result<(), String> {
+        self.tape.run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
+        env.with_tables(public, |env| all_shown(env, self.batch.claims(), &self.proofs))
+    }
 }
 
 /// Make the batch after `pre`. With `prove`, the proposer's proofs of its own legs are made too; the header is the same without.
@@ -2434,8 +2498,17 @@ mod tests {
         }
 
         fn take(&mut self, entries: Vec<Entry>, actions: Vec<MempoolAction>, blind: &[Unsealed]) -> Assembled {
-            let seed = |a: &_| matches!(a, MempoolAction::ShieldedFaucet { .. }).then(|| hex::encode([3; 32]));
-            let items: Vec<PublicItem> = actions.into_iter().map(|action| PublicItem { seed_hex: seed(&action), action }).collect();
+            // The faucet signs for its payment's place among the others.
+            let faucet = |a: &MempoolAction| matches!(a, MempoolAction::ShieldedFaucet { .. });
+            let mut draft = actions.iter().any(faucet).then(|| Draft::new(&mut self.sequencer, &self.state, &entries).unwrap());
+            let mut items = Vec::new();
+            for action in actions {
+                let seed = faucet(&action).then(|| hex::encode([3; 32]));
+                let item = draft.as_ref().map_or_else(|| Ok(action.clone().into()), |d| d.item(&self.sequencer, action.clone(), seed)).unwrap();
+                // One that is refused is in the batch all the same, where it does nothing.
+                let _ = draft.as_mut().map(|d| d.offer(&mut self.sequencer, item.clone()));
+                items.push(item);
+            }
             let public = PublicPart {
                 slot: self.state.tip.slot + 1,
                 inbox: self.state.ledger.inbox,
@@ -2513,7 +2586,7 @@ mod tests {
         t.batch(&[], vec![pays(&a, &b, [1, 1], slot, 1_000, false)], &[]);
         assert_eq!([&a, &b].map(|k| holds(&t, &k.0)), [3_000, 6_000]);
         let slot = t.state.ledger.slot + 1;
-        let public = PublicPart { slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, deposits: vec![], items: vec![PublicItem { seed_hex: None, action: pays(&a, &b, [2, 2], slot, 1_000, true) }], prices: [1, 1, 1_000], tables: vec![], keys: vec![] };
+        let public = PublicPart { slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, deposits: vec![], items: vec![pays(&a, &b, [2, 2], slot, 1_000, true).into()], prices: [1, 1, 1_000], tables: vec![], keys: vec![] };
         let refused = assemble(&mut t.sequencer, &t.state, &public, &[], true).map(|a| a.results.iter().all(Result::is_err));
         assert!(refused.unwrap_or(true));
     }

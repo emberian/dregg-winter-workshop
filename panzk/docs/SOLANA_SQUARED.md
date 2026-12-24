@@ -534,7 +534,7 @@ whatever was certified after that. A light client that was away asks the members
 moved away once all it pays is claimed.
 
 **Running it.** `/health` answers while a node runs. `/ready` answers 200 when it can do its work, and 503 with the reasons when L1 has gone quiet, the vault is
-frozen or holds less than it owes, or a light client lacks the settled state; `rollout.sh` waits for it at each host. `/status` is JSON and `/metrics` the same for Prometheus.
+frozen or holds less than it owes, a light client lacks the settled state, or a sequencer has a batch that has not settled for three minutes or that nobody can prove; `rollout.sh` waits for it at each host. `/status` is JSON and `/metrics` the same for Prometheus.
 
 **Who made a batch, and what became of its orders** (`core/standing.rs`). Each node says what it checked itself, and `null` where it did not. `/status` has `producers`: their stakes in the
 table that counts for the next certificate, what of it is needed, the last eight blocks with slot, producer and whether this node checked the proof of the slot (a node that began again at a
