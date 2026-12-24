@@ -70,6 +70,74 @@ impl Invoice {
     }
 }
 
+/// What a maker says of its order, besides the deposit it asks for. Who has the ether back is an address of that chain, since the escrow takes the order
+/// from that address alone: no 32 bytes of anything else can be put there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ask {
+    /// The escrow's own name, which it was deployed with.
+    pub origin: [u8; 32],
+    pub nullifier: [u8; 32],
+    pub wei: u128,
+    pub maker: [u8; 20],
+    /// Unix seconds.
+    pub expiry: u64,
+    /// For whoever watches the escrow. Neither program reads it.
+    pub bus: [u8; 48],
+    pub nonce: [u8; 32],
+}
+
+impl Ask {
+    /// The terms under which `wei` pays for the deposit `i`.
+    pub fn terms(&self, h: &impl Keccak256Oracle, i: &Invoice) -> [u8; TERMS] {
+        let (mut t, pin) = ([0; TERMS], i.pin(h));
+        t[..32].copy_from_slice(&self.origin);
+        t[32..64].copy_from_slice(&i.scope);
+        t[64..96].copy_from_slice(&self.nullifier);
+        t[128..144].copy_from_slice(&self.wei.to_be_bytes());
+        t[176..192].copy_from_slice(&u128::from(i.amount).to_be_bytes());
+        t[192..224].copy_from_slice(&pin);
+        t[236..256].copy_from_slice(&self.maker);
+        t[256..288].copy_from_slice(&pin);
+        t[288..296].copy_from_slice(&self.expiry.to_be_bytes());
+        t[296..344].copy_from_slice(&self.bus);
+        t[344..].copy_from_slice(&self.nonce);
+        t
+    }
+}
+
+/// The two calls of the escrow on the other chain (Lean `Dreggference.Evm.OrderEscrow`). `evm-order-escrow` runs the escrow's bytes on what is made here.
+pub mod escrow {
+    use super::{Outcome, TERMS};
+
+    /// The selectors of `fund()` and `settle()` (`OrderEscrow.Sel`).
+    pub const FUND: [u8; 4] = [0xb6, 0x0d, 0x42, 0x88];
+    pub const SETTLE: [u8; 4] = [0x11, 0xda, 0x60, 0xb4];
+    pub const TERMS_TAG: &[u8; 14] = b"DRGXC/TERMS/v1";
+    pub const ACCOUNT_TAG: &[u8; 19] = b"JSP2REV1/ACCOUNT/v1";
+    pub const FUND_CALL: usize = 4 + TERMS_TAG.len() + TERMS;
+    pub const SETTLE_CALL: usize = FUND_CALL + ACCOUNT_TAG.len() + 3 * 32 + Outcome::LEN;
+
+    fn join<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
+        let (mut out, mut at) = ([0; N], 0);
+        for p in parts {
+            out[at..at + p.len()].copy_from_slice(p);
+            at += p.len();
+        }
+        assert!(at == N, "fixed widths");
+        out
+    }
+
+    /// The maker's call, which carries the wei of the terms.
+    pub fn fund(terms: &[u8; TERMS]) -> [u8; FUND_CALL] {
+        join(&[&FUND, TERMS_TAG, terms])
+    }
+
+    /// Anybody's call, with no value, to pay by the order's record, which `program` keeps at `record` on the cluster of `genesis`.
+    pub fn settle(terms: &[u8; TERMS], program: &[u8; 32], genesis: &[u8; 32], record: &[u8; 32], outcome: &Outcome) -> [u8; SETTLE_CALL] {
+        join(&[&SETTLE, TERMS_TAG, terms, ACCOUNT_TAG, program, genesis, record, &outcome.encode()])
+    }
+}
+
 /// A view of the destination-relevant fields. Use the full packed bytes
 /// for the ID, including the maker's nonce and the opaque origin fields.
 pub struct Order<'a> {
@@ -179,15 +247,17 @@ mod tests {
     const SCOPE: [u8; 32] = [7; 32];
 
     fn order(i: &Invoice) -> [u8; TERMS] {
-        let mut t = [5; TERMS];
-        t[32..64].copy_from_slice(&SCOPE);
-        t[96..128].fill(0);
-        t[144..176].fill(0);
-        t[176..192].copy_from_slice(&u128::from(i.amount).to_be_bytes());
-        t[192..224].copy_from_slice(&i.pin(&H));
-        t[256..288].copy_from_slice(&i.pin(&H));
-        t[288..296].copy_from_slice(&11u64.to_be_bytes());
-        t
+        Ask { origin: [5; 32], nullifier: [5; 32], wei: 5, maker: [5; 20], expiry: 11, bus: [5; 48], nonce: [5; 32] }.terms(&H, i)
+    }
+
+    #[test]
+    fn the_calls_of_the_escrow() {
+        for (name, selector) in [("fund()", escrow::FUND), ("settle()", escrow::SETTLE)] {
+            assert_eq!(H.keccak256(name.as_bytes())[..4], selector);
+        }
+        assert_eq!((escrow::FUND_CALL, escrow::SETTLE_CALL), (394, 610));
+        let t = order(&Invoice { scope: SCOPE, amount: 3, to: [9; 50], back: [8; 32] });
+        assert_eq!(t[224..256], [[0; 12].as_slice(), &[5; 20]].concat());
     }
 
     #[test]

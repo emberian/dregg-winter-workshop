@@ -2500,7 +2500,26 @@ const GENESIS: [u8; 32] = [0x6E; 32];
 /// when the committee dies before it is taken in, its lamports go to whom the terms name and not to the solver.
 #[test]
 fn an_order_is_filled_once_or_expires() {
-    use dsig_solana_wire::vault_order::{self as order, Invoice, Order, Outcome};
+    // `ORDER_RECORDS` names a directory for the records and calls, if somebody wants them.
+    orders(std::env::var_os("ORDER_RECORDS").as_ref().map(std::path::Path::new));
+}
+
+/// The escrow on the other chain, by its bytes, takes the call that funds each of those orders and settles by the record that this program left of it (Lean `OrderEscrowRun`).
+#[test]
+#[ignore = "runs the Lean project's evm-order-escrow, which EVM_ORDER_ESCROW names"]
+fn the_escrow_settles_by_the_records() {
+    let run = std::env::var_os("EVM_ORDER_ESCROW").expect("EVM_ORDER_ESCROW: the executable evm-order-escrow of dreggference/lean");
+    let dir = std::env::temp_dir().join(format!("orders-of-the-escrow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    orders(Some(&dir));
+    let ran = std::process::Command::new(run).arg(&dir).status().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(ran.success(), "the escrow does not settle by them");
+}
+
+/// The orders on L1; into `out`, if there is one, the terms and the record of the filled one and of the expired one, and what the escrow is called with.
+fn orders(out: Option<&std::path::Path>) {
+    use dsig_solana_wire::vault_order::{self as order, Ask, Invoice, Order, Outcome, escrow};
     let (buyer, buyers_ledger_account) = (addr(&users().carol), A);
     let vault = L1::vault_address();
     let c = step_ledger(solana_key(&vault.to_bytes()));
@@ -2508,19 +2527,8 @@ fn an_order_is_filled_once_or_expires() {
     let mut l = L1::open_with(&c.ledger.commitment(), name.try_into().unwrap());
     let scope = order::scope(&H, &PROGRAM.to_bytes(), &GENESIS, &vault.to_bytes());
     let invoice = Invoice { scope, amount: 5_000_000, to: solana_key(&buyers_ledger_account), back: buyer };
-    let terms = |i: &Invoice, nonce: u8| {
-        let mut t = [nonce; order::TERMS];
-        t[..32].fill(0x0E);
-        t[32..64].copy_from_slice(&scope);
-        t[96..128].fill(0);
-        t[144..176].fill(0);
-        t[176..192].copy_from_slice(&u128::from(i.amount).to_be_bytes());
-        t[192..224].copy_from_slice(&i.pin(&H));
-        t[256..288].copy_from_slice(&i.pin(&H));
-        t[288..296].copy_from_slice(&1_000u64.to_be_bytes());
-        t[128..144].copy_from_slice(&1_000_000_000_000_000u128.to_be_bytes());
-        t[224..256].copy_from_slice(&[[0; 12].as_slice(), &[0xAA; 20]].concat());
-        t
+    let terms = |i: &Invoice, n: u8| {
+        Ask { origin: [0x0E; 32], nullifier: [n; 32], wei: 1_000_000_000_000_000, maker: [0xAA; 20], expiry: 1_000, bus: [n; 48], nonce: [n; 32] }.terms(&H, i)
     };
     let (t, b, payee) = (terms(&invoice, 1), invoice.encode(), [0xEE; 20]);
     let failed = |r: TransactionResult| r.is_err();
@@ -2552,12 +2560,15 @@ fn an_order_is_filled_once_or_expires() {
     l.at_time(1_000);
     assert!(failed(l.order(&late, Some((&b, payee)), false)), "an expired order is not filled");
     assert_eq!((l.vault_u64(l1::V_DEPOSITS), read(&l, &t)), (1, filled));
-    // For `evm-order-escrow`, which pays by these.
-    if let Ok(dir) = std::env::var("ORDER_RECORDS") {
+    if let Some(dir) = out {
         for (name, t) in [("filled", &t), ("expired", &late)] {
             let (at, data) = l.outcome(t).unwrap();
-            std::fs::write(format!("{dir}/{name}.terms"), t).unwrap();
-            std::fs::write(format!("{dir}/{name}.record"), [&PROGRAM.to_bytes()[..], &GENESIS, &at.to_bytes(), &data].concat()).unwrap();
+            let record = [&PROGRAM.to_bytes()[..], &GENESIS, &at.to_bytes(), &data].concat();
+            let settle = escrow::settle(t, &PROGRAM.to_bytes(), &GENESIS, &at.to_bytes(), &read(&l, t));
+            assert!(settle.ends_with(&record), "the call has the record as the program left it");
+            for (of, bytes) in [("terms", &t[..]), ("record", &record), ("fund", &escrow::fund(t)), ("settle", &settle)] {
+                std::fs::write(dir.join(format!("{name}.{of}")), bytes).unwrap();
+            }
         }
     }
     // The committee dies with the deposit in the queue.

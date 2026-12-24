@@ -5,12 +5,12 @@ import Dreggference.Evm.SendRun
 /-!
 # `evm-order-escrow`: an order's escrow and its members' gate run by Jaune
 
-    ORDER_RECORDS=DIR cargo test -p panzk-zkvm --test solana_squared_e2e -- an_order_is_filled
     evm-order-escrow DIR
 
-The first runs the orders on the Solana program and writes, for a filled one and an expired one, the terms and the record as that program left it. The
-second funds both here, has two of three members vouch for each record, and settles: the payee has the ether of the fill and the maker that of the
-expiry, once. Exits 1 naming a check that fails. Each call's gas is printed.
+`DIR` holds the two calls (`dsig_solana_wire::vault_order::escrow`) of an order that was filled and of one that expired, for one vault: `filled.fund`,
+`filled.settle`, `expired.fund`, `expired.settle`. Two tests write them and run this on them: `solana_squared_e2e` (`the_escrow_settles_by_the_records`), of the
+records as the Solana program left them, and `layers`, of what the public page of orders shows. This funds both orders, has two of three members vouch for each
+record, and settles: the payee has the ether of the fill and the maker that of the expiry, once. Exits 1 naming a check that fails. Each call's gas is printed.
 -/
 
 namespace Dreggference.Evm.OrderEscrow.Run
@@ -34,56 +34,69 @@ def deploy (terms record : List UInt8) (h : num (terms.take 32) < 2 ^ 256 ∧ nu
 def selector (n : Nat) : List UInt8 := (abi [n]).drop 28
 
 def run (dir : System.FilePath) : IO UInt32 := do
-  let read (n : String) : IO (List UInt8) := do return (← IO.FS.readBinFile (dir / n)).toList
-  let (filled, fill, late, expired) := (← read "filled.terms", ← read "filled.record", ← read "expired.terms", ← read "expired.record")
+  let read (n : String) (size : Nat) : IO (List UInt8) := do
+    let b := (← IO.FS.readBinFile (dir / n)).toList
+    unless b.length = size do throw (.userError s!"{n} has {b.length} bytes and not {size}")
+    return b
+  let (fund, settle) := (← read "filled.fund" 394, ← read "filled.settle" 610)
+  let (fundLate, settleLate) := (← read "expired.fund" 394, ← read "expired.settle" 610)
+  -- The terms of an order and its record, out of the calls; and the record of one under the terms of the other.
+  let termsOf (c : List UInt8) := (c.drop 18).take 376
+  let recordOf (c : List UInt8) := c.drop 413
+  let (filled, fill, late, expired) := (termsOf settle, recordOf settle, termsOf settleLate, recordOf settleLate)
+  let under (t r : List UInt8) := settle.take 18 ++ t ++ (settle.drop 394).take 19 ++ r
+  let check (what : String) (ok : Bool) : IO Unit := unless ok do throw (.userError what)
+  check "the terms of both calls of an order" (termsOf fund == filled && termsOf fundLate == late)
   if h : num (filled.take 32) < 2 ^ 256 ∧ num ((filled.drop 32).take 32) < 2 ^ 256 ∧ num (fill.take 32) < 2 ^ 256 ∧
       num ((fill.drop 32).take 32) < 2 ^ 256 ∧ gateA < 2 ^ 160 then
     let p := deploy filled fill h
     let (e, g) := (codeOf (escrow p), codeOf (vouch members 2))
     if e.size = 0 ∨ g.size = 0 then throw (.userError "a contract does not compile")
     IO.println s!"escrow {e.size} bytes, gate {g.size} bytes"
-    let maker := num ((filled.drop 224).take 32)
-    let amount := num ((filled.drop 128).take 16)
+    let makerOf (t : List UInt8) := num ((t.drop 224).take 32)
+    let amountOf (t : List UInt8) := num ((t.drop 128).take 16)
+    let expiryOf (t : List UInt8) := num ((t.drop 288).take 8)
+    let (maker, amount, makerLate, amountLate) := (makerOf filled, amountOf filled, makerOf late, amountOf late)
+    check "a maker is an address" (maker < 2 ^ 160 && makerLate < 2 ^ 160)
     let payee := num (fill.drop 177)
+    let after := max (expiryOf filled) (expiryOf late) + 1000
     let mut w : Jaune.State := default
     w := w.setCode (adr escrowA) e
     w := w.setCode (adr gateA) g
-    w := w.addBalance (adr maker) (Nat.toU256 (10 * amount))
+    for (m, a) in [(maker, amount), (makerLate, amountLate), (anyoneA, amount)] do w := w.addBalance (adr m) (Nat.toU256 (10 * a))
     let bal (w : Jaune.State) (a : Nat) : Nat := (w.get (adr a)).balance.toNat
-    let fund (t : List UInt8) := selector Sel.fund ++ tag "DRGXC/TERMS/v1" ++ t
-    let settle (t r : List UInt8) := selector Sel.settle ++ tag "DRGXC/TERMS/v1" ++ t ++ tag "JSP2REV1/ACCOUNT/v1" ++ r
     let leaf (r : List UInt8) := selector Sel.vouch ++ abi [hash (tag "JSP2REV1/ACCOUNT/v1" ++ r)]
-    let check (what : String) (ok : Bool) : IO Unit := unless ok do throw (.userError what)
     let does (what : String) (s : Sent) : IO Jaune.State := do
       check what s.ok; IO.println s!"{what}: {s.gas} gas, {s.tx} as a transaction"; return s.world
     let refuses (what : String) (s : Sent) : IO Unit := check s!"{what} was taken" (!s.ok)
+    let soon := expiryOf filled - 1
     -- Funding: by the maker, of the amount, before the time, once.
-    refuses "another's order" (send w 900 anyoneA escrowA amount (fund filled))
-    refuses "one wei less" (send w 900 maker escrowA (amount - 1) (fund filled))
-    refuses "funding at the order's time" (send w 1000 maker escrowA amount (fund filled))
-    w ← does "fund" (send w 900 maker escrowA amount (fund filled))
-    refuses "funding twice" (send w 900 maker escrowA amount (fund filled))
-    w ← does "fund" (send w 900 maker escrowA amount (fund late))
-    check "what the escrow holds" (bal w escrowA == 2 * amount)
+    refuses "another's order" (send w soon anyoneA escrowA amount fund)
+    refuses "one wei less" (send w soon maker escrowA (amount - 1) fund)
+    refuses "funding at the order's time" (send w (expiryOf filled) maker escrowA amount fund)
+    w ← does "fund" (send w soon maker escrowA amount fund)
+    refuses "funding twice" (send w soon maker escrowA amount fund)
+    w ← does "fund" (send w (expiryOf late - 1) makerLate escrowA amountLate fundLate)
+    check "what the escrow holds" (bal w escrowA == amount + amountLate)
     -- One member is not two, and one twice is one; a stranger is none.
-    refuses "no word" (send w 2000 anyoneA escrowA 0 (settle filled fill))
-    refuses "a stranger's word" (send w 2000 anyoneA gateA 0 (leaf fill))
-    w ← does "a member vouches" (send w 2000 0xa1 gateA 0 (leaf fill))
-    w ← does "a member vouches" (send w 2000 0xa1 gateA 0 (leaf fill))
-    refuses "one member's word" (send w 2000 anyoneA escrowA 0 (settle filled fill))
-    w ← does "a member vouches" (send w 2000 0xa3 gateA 0 (leaf fill))
+    refuses "no word" (send w after anyoneA escrowA 0 settle)
+    refuses "a stranger's word" (send w after anyoneA gateA 0 (leaf fill))
+    w ← does "a member vouches" (send w after 0xa1 gateA 0 (leaf fill))
+    w ← does "a member vouches" (send w after 0xa1 gateA 0 (leaf fill))
+    refuses "one member's word" (send w after anyoneA escrowA 0 settle)
+    w ← does "a member vouches" (send w after 0xa3 gateA 0 (leaf fill))
     -- The record of one order for the other, and every byte of the record.
-    refuses "another order's record" (send w 2000 anyoneA escrowA 0 (settle late fill))
+    refuses "another order's record" (send w after anyoneA escrowA 0 (under late fill))
     for i in [0:fill.length] do
-      refuses s!"a changed record, byte {i}" (send w 2000 anyoneA escrowA 0 (settle filled (fill.modify i (· ^^^ 1))))
-    w ← does "settle, filled" (send w 2000 anyoneA escrowA 0 (settle filled fill))
-    check "the payee's ether" (bal w payee == amount && bal w escrowA == amount)
-    refuses "settling twice" (send w 2000 anyoneA escrowA 0 (settle filled fill))
-    refuses "funding what was settled" (send w 900 maker escrowA amount (fund filled))
-    for m in [0xa2, 0xa3] do w ← does "a member vouches" (send w 2000 m gateA 0 (leaf expired))
-    let before := bal w maker
-    w ← does "settle, expired" (send w 2000 anyoneA escrowA 0 (settle late expired))
-    check "the maker's ether" (bal w maker == before + amount && bal w escrowA == 0)
+      refuses s!"a changed record, byte {i}" (send w after anyoneA escrowA 0 (under filled (fill.modify i (· ^^^ 1))))
+    w ← does "settle, filled" (send w after anyoneA escrowA 0 settle)
+    check "the payee's ether" (bal w payee == amount && bal w escrowA == amountLate)
+    refuses "settling twice" (send w after anyoneA escrowA 0 settle)
+    refuses "funding what was settled" (send w soon maker escrowA amount fund)
+    for m in [0xa2, 0xa3] do w ← does "a member vouches" (send w after m gateA 0 (leaf expired))
+    let before := bal w makerLate
+    w ← does "settle, expired" (send w after anyoneA escrowA 0 settleLate)
+    check "the maker's ether" (bal w makerLate == before + amountLate && bal w escrowA == 0)
     IO.println "all checks passed"
     return 0
   else throw (.userError "the records are too short")

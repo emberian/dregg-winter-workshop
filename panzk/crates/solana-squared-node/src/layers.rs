@@ -6,8 +6,9 @@
 //! * [`swaps`]: one step in two networks that know nothing of each other;
 //! * [`orders`]: an order from an Ethereum chain, filled by a deposit in the vault or expired, and the calls that its escrow there takes.
 //!
-//! It holds one key of its own, which holds the travelling accounts and pays for everything, so nobody's wallet is asked for anything. What it does with the network anybody could do: it
-//! sends messages to its gateway and transactions to L1. The gateway passes `/layers` on to it when the manifest names it (`layers_url`).
+//! It holds one key of its own, which holds the travelling accounts and pays for everything, so nobody's wallet is asked for anything. Before each act it looks that this key has enough
+//! ([`Desk::provided`]), and what a visitor's order deposits it takes back ([`orders`]). What it does with the network anybody could do: it sends messages to its gateway and transactions to
+//! L1. The gateway passes `/layers` on to it when the manifest names it (`layers_url`).
 
 mod orders;
 mod swaps;
@@ -41,9 +42,11 @@ pub struct LayersOptions {
     pub bind_addr: String,
 }
 
-/// What the key keeps on L1 and in the network's ledger.
+/// What the key has on L1 and in the network's ledger when it was last provided for. It is provided for again below half of either.
 const ABOVE: u64 = 100_000_000_000;
 const HERE: u64 = 10_000_000_000;
+/// The least it acts with on L1 when L1 gives it no more: some of the largest acts, with their rent.
+const ENOUGH: u64 = 1_000_000_000;
 /// Visitors remembered at once.
 const MOST: usize = 256;
 /// How long a batch may take to have what was sent to it.
@@ -59,10 +62,14 @@ struct Desk {
     child: Child,
     trips: Mutex<trips::Trips>,
     orders: Mutex<BTreeMap<String, orders::Kept>>,
+    /// The orders that were filled and whose lamports are to come back.
+    out: Mutex<Vec<orders::Out>>,
     swaps: Mutex<swaps::Swaps>,
     /// One batch of the child at a time, and one transaction on L1.
     settles: Mutex<()>,
     sends: Mutex<()>,
+    /// One look at the key's own money at a time.
+    provides: Mutex<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -142,16 +149,37 @@ impl Desk {
         Ok(self.l1.rpc.submit(&tx)?)
     }
 
-    /// Have the key here hold enough to pay with, on both sides, and the child opened.
+    /// Have the key here hold enough to pay with, on both sides. Asked before each act that spends, so that visitors cannot use it up for the next one.
+    fn provided(&self) -> Result<(), String> {
+        let _one = lock(&self.provides);
+        let above = self.l1.balance(&self.me)?;
+        if above < ABOVE / 2 {
+            if let Err(e) = self.l1.airdrop_rpc(&self.me, ABOVE) {
+                if above < ENOUGH {
+                    return Err(format!("this process pays with test lamports, and L1 gives none: {e}"));
+                }
+            }
+        }
+        let here = || self.lamports(&self.me);
+        if self.until("the network to answer", || here().map(Some))? < HERE / 2 {
+            {
+                let _one = lock(&self.sends);
+                self.l1.deposit(HERE, &solana_key(&self.me), None)?;
+            }
+            self.until("the deposit", || Ok((here()? >= HERE / 2).then_some(())))?;
+        }
+        Ok(())
+    }
+
+    /// What an account of the network's ledger has.
+    fn lamports(&self, of: &[u8; 32]) -> Result<u64, String> {
+        let v = self.ask(&format!("/light/account/{}", hex32(*of)), None)?;
+        if v.is_null() { Ok(0) } else { text(&v, "lamports")?.parse().map_err(|e| format!("lamports: {e}")) }
+    }
+
+    /// The same, and the child opened.
     fn ready(&self) -> Result<(), String> {
-        if self.l1.balance(&self.me)? < ABOVE / 2 {
-            self.l1.airdrop_rpc(&self.me, ABOVE).map_err(|e| format!("this process pays with test lamports, and L1 gives none: {e}"))?;
-        }
-        let here = || self.until("the network to answer", || self.ask(&format!("/light/account/{}", hex32(self.me)), None).map(Some));
-        if here()?["lamports"].as_str().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) < HERE / 2 {
-            self.l1.deposit(HERE, &solana_key(&self.me), None)?;
-            self.until("the deposit", || Ok((!self.ask(&format!("/light/account/{}", hex32(self.me)), None)?.is_null()).then_some(())))?;
-        }
+        self.provided()?;
         if self.ask("/child/0", None).is_err() {
             let none = crate::child::Kept::new().ledger.root();
             self.submit(&MempoolAction::CreateAccount { vk: self.child.vk, commitment: none, number: 0, signer_pubkey_hex: None })?;
@@ -220,7 +248,7 @@ pub async fn run(o: LayersOptions) -> Result<(), String> {
         let l1 = SolanaRpcL1Client::from_manifest(&m, Some(&o.key_file), None)?;
         let node = m.light_client_url.trim_end_matches('/').to_string();
         let me = key.verifying_key().to_bytes();
-        let d = Desk { m, node, l1, key, me, chain, child, trips: Mutex::default(), orders: Mutex::default(), swaps: Mutex::default(), settles: Mutex::new(()), sends: Mutex::new(()) };
+        let d = Desk { m, node, l1, key, me, chain, child, trips: Mutex::default(), orders: Mutex::default(), out: Mutex::default(), swaps: Mutex::default(), settles: Mutex::new(()), sends: Mutex::new(()), provides: Mutex::new(()) };
         Ok::<_, String>((Arc::new(d), o.bind_addr))
     });
     let (desk, at) = desk.await.map_err(|e| e.to_string())??;
@@ -230,6 +258,8 @@ pub async fn run(o: LayersOptions) -> Result<(), String> {
     eprintln!("what goes on between layers is at http://{at}/layers");
     let d = desk.clone();
     std::thread::spawn(move || d.collect());
+    let d = desk.clone();
+    std::thread::spawn(move || d.take_back());
     crate::front::listen(listener, 64, move |_, req| desk.clone().serve(req)).await;
     Ok(())
 }

@@ -16,7 +16,7 @@ type Trip = {
 };
 type Overview = { child: { address: string; batches: string; lamports: string; waiting: number }; holder: string };
 type Order = {
-  id: string; intent: string; lamports: string; wei: string; to: string; payee: string; expiry: string; now: string; record_at: string; arrived: string | null;
+  id: string; intent: string; lamports: string; wei: string; to: string; payee: string; maker: string; expiry: string; now: string; record_at: string; arrived: string | null;
   record: { kind: "filled" | "expired"; at: string; payer: string; payee: string; bytes: string } | null; fund_call: string; settle_call: string | null; log: Note[];
 };
 
@@ -168,7 +168,7 @@ function Orders(p: { chain: Chain }) {
   const [order, setOrder] = createSignal<Order>(), [amount, setAmount] = createSignal("0.05"), [seconds, setSeconds] = createSignal("600");
   const make = doing(async () => {
     const n = units(amount(), 9), s = Number(seconds());
-    if (!n || n < 1_000_000n || n > 1_000_000_000n) throw new Error("Enter an amount from 0.001 to 1 SOL.");
+    if (!n || n < 1_000_000n || n > 100_000_000n) throw new Error("Enter an amount from 0.001 to 0.1 SOL.");
     if (!Number.isInteger(s) || s < 3 || s > 86_400) throw new Error("Enter a time from 3 seconds to a day.");
     setOrder(await ask<Order>(p.chain, "/orders", { lamports: Number(n), seconds: s }));
   });
@@ -187,6 +187,7 @@ function Orders(p: { chain: Chain }) {
   const facts = (o: Order): Fact[] => [
     ["Asks for", <>{sol(o.lamports)} in <Copy text={base58(o.to)} what="the account" /> on Solana²</>],
     ["Pays", <>{decimal(BigInt(o.wei), 18)} ETH to whoever fills it, here 0x<Copy text={o.payee} what="the payee" /></>],
+    ["Paid back to", <>0x<Copy text={o.maker} what="the maker" />, the maker's made-up address, if nobody fills it</>],
     ["Can be filled until", <>{time(o.expiry)} by Solana's clock, which said {time(o.now)}</>],
     ["Record", o.record ? <>{o.record.kind} at {time(o.record.at)}, by <Copy text={base58(o.record.payer)} what="who wrote it" /></> : "none yet", o.record ? "good" : "quiet"],
     ["The record's address", <Copy text={base58(o.record_at)} what="the record's address" />, "quiet"],
@@ -194,7 +195,7 @@ function Orders(p: { chain: Chain }) {
   return <>
     <h2 class="section">Orders from Ethereum</h2>
     <p class="lead">Somebody locks ETH in an escrow on Ethereum and asks for SOL on Solana². Whoever makes that deposit fills the order, and the vault program writes one permanent record of it. The escrow pays by the record alone: to the filler if it says filled, back to the maker if it says expired.</p>
-    <Panel title="An order" note="The deposit and the record are real on this network's Solana. No Ethereum chain is attached, so nothing is locked or paid there. You see the exact calls that the escrow contract would get.">
+    <Panel title="An order" note="The deposit and the record are real on this network's Solana. No Ethereum chain is attached, so nothing is locked or paid there. You see the exact calls that the escrow contract would get. The demonstration pays for the deposit and takes it back about half a minute later.">
       <Show when={order()} fallback={<div class="form">
         <div class="pair"><Field name="Amount asked for" unit="SOL" value={amount()} set={setAmount} numeric /><Field name="Time to fill it" unit="seconds" value={seconds()} set={setSeconds} numeric help="Take a few seconds to see one expire." /></div>
         <Go of={make} name="Make an order" /></div>}>{o => <>
@@ -213,6 +214,6 @@ function Orders(p: { chain: Chain }) {
         </details>
       </>}</Show>
     </Panel>
-    <p class="fine">The escrow never refunds by Ethereum's clock, so a refund and a fill cannot race. The price of that: the ETH stays locked until the record is known on Ethereum, which today a group of signers vouches for. <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/dreggference/lean/Dreggference/Evm/OrderEscrow.lean" target="_blank" rel="noopener">The escrow's bytecode</a> and <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/solana-lift/lean/SolanaLift/Vault/OrderFill.lean" target="_blank" rel="noopener">the vault's instructions</a> are written and proved in Lean.</p>
+    <p class="fine">The escrow never refunds by Ethereum's clock, so a refund and a fill cannot race. The price of that: the ETH stays locked until the record is known on Ethereum. No escrow is deployed. As it is written, whoever deploys one lists signers who vouch for records, and if enough of them lie or disappear, the ETH goes astray or stays locked. <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/dreggference/lean/Dreggference/Evm/OrderEscrow.lean" target="_blank" rel="noopener">The escrow's bytecode</a> is proved in Lean to pay once, and only by such a record. <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/Zkvm/SolanaSquaredBook/OrderFill.lean" target="_blank" rel="noopener">The rules of the record</a> are proved there too, and the vault program is tested against them.</p>
   </>;
 }

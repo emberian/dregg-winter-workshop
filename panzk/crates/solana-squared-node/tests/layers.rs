@@ -98,6 +98,16 @@ fn an_account_goes_down_and_comes_home_with_and_without_the_collector() {
         assert!(t.elapsed() < Duration::from_secs(60), "the deposit is in the ledger");
         std::thread::sleep(Duration::from_millis(200));
     }
+    // The process has it back for the next visitor, and still says what arrived.
+    let account = format!("/light/account/{}", fill["to"].as_str().unwrap());
+    let left = |v: Result<Value, String>| v.ok().and_then(|v| v["lamports"].as_str().map(|l| l != "0")).unwrap_or(false);
+    while left(n.ask(false, &account, json!(null))) {
+        assert!(t.elapsed() < Duration::from_secs(180), "the lamports are taken back");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let filled = n.ask(false, &at, json!(null)).unwrap();
+    assert_eq!(filled["arrived"], "40000000");
+    assert!(n.ask(true, "/layers/orders", json!({ "lamports": 1_000_000_000 })).is_err(), "more than one visitor may take at once");
     let late = n.ask(true, "/layers/orders", json!({ "seconds": 3 })).unwrap();
     let at = format!("/layers/orders/{}", late["id"].as_str().unwrap());
     std::thread::sleep(Duration::from_secs(5));
@@ -105,4 +115,13 @@ fn an_account_goes_down_and_comes_home_with_and_without_the_collector() {
     assert!(v["record"].is_null(), "not after its time");
     let v = n.ask(true, &format!("{at}/expire"), json!({})).unwrap();
     assert_eq!((&v["record"]["kind"], v["settle_call"].as_str().map(str::len)), (&json!("expired"), Some(2 * 610)));
+    // Those are calls that the escrow takes: its bytes, run by the Lean project's `evm-order-escrow`.
+    let Some(run) = std::env::var_os("EVM_ORDER_ESCROW") else { return eprintln!("EVM_ORDER_ESCROW names no evm-order-escrow, so the escrow was not run on these calls") };
+    let dir = tempfile::tempdir().unwrap();
+    for (name, v) in [("filled", &filled), ("expired", &v)] {
+        for call in ["fund", "settle"] {
+            std::fs::write(dir.path().join(format!("{name}.{call}")), hex::decode(v[format!("{call}_call")].as_str().unwrap()).unwrap()).unwrap();
+        }
+    }
+    assert!(std::process::Command::new(run).arg(dir.path()).status().unwrap().success(), "the escrow takes what the page shows");
 }

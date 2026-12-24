@@ -6,12 +6,8 @@
 //! refund by the clock of its own chain.
 use super::*;
 
-const FUND: [u8; 4] = [0xb6, 0x0d, 0x42, 0x88];
-const SETTLE: [u8; 4] = [0x11, 0xda, 0x60, 0xb4];
-const TERMS_TAG: &[u8; 14] = b"DRGXC/TERMS/v1";
-const RECORD_TAG: &[u8; 19] = b"JSP2REV1/ACCOUNT/v1";
-pub const FUND_CALL: usize = 4 + TERMS_TAG.len() + Terms::LEN;
-pub const SETTLE_CALL: usize = FUND_CALL + RECORD_TAG.len() + 32 * 3 + Outcome::LEN;
+pub use dsig_solana_wire::vault_order::escrow::{FUND_CALL, SETTLE_CALL};
+use dsig_solana_wire::vault_order::escrow as calls;
 
 /// The word of an order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,38 +69,26 @@ impl EscrowRead {
 
 /// The maker's call, which carries `terms.sell_amount` wei.
 pub fn fund_call(terms: &Terms) -> [u8; FUND_CALL] {
-    join(&[&FUND, TERMS_TAG, &terms.encode()])
+    calls::fund(&terms.encode())
 }
 
 /// Anybody's call, with no value, to pay by the order's record.
 pub fn settle_call(vault: &OrderVault, terms: &Terms, record: &Outcome) -> [u8; SETTLE_CALL] {
-    join(&[
-        &SETTLE,
-        TERMS_TAG,
+    calls::settle(
         &terms.encode(),
-        RECORD_TAG,
-        vault.program.as_ref(),
+        vault.program.as_array(),
         &vault.genesis,
-        vault.outcome(terms).as_ref(),
-        &record.encode(),
-    ])
-}
-
-fn join<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
-    parts.concat().try_into().expect("fixed widths")
+        vault.outcome(terms).as_array(),
+        record,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsig_solana_wire::keccak::Keccak256Oracle;
 
     #[test]
-    fn selectors_and_words() {
-        for (name, selector) in [("fund()", FUND), ("settle()", SETTLE)] {
-            assert_eq!(HostKeccak256.keccak256(name.as_bytes())[..4], selector);
-        }
-        assert_eq!((FUND_CALL, SETTLE_CALL), (394, 610));
+    fn the_words_of_an_order() {
         let word = |n: u8| {
             let mut w = [0; 32];
             w[31] = n;

@@ -406,6 +406,7 @@ ssq-closed	panzk-zkvm	lib	-	solana_squared::step::closed:: a_closed_batch	light	
 ssq-closed	panzk-zkvm	test:solana_squared_e2e	-	closed::	light	-	--nocapture
 order-fill	dsig-solana-wire	lib	std	vault_order::	light	-	-
 order-fill	panzk-zkvm	test:solana_squared_e2e	-	an_order_is_filled_once_or_expires	light	-	--nocapture
+order-fill	panzk-zkvm	test:solana_squared_e2e	-	the_escrow_settles_by_the_records	light	EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow	--ignored --nocapture
 order-fill	dreggference-sdk	test:vault_order	-	an_order_is one_approval a_solver a_vaults the_program	light	-	-
 ssq-messages	panzk-zkvm	test:solana_squared_e2e	-	calls::	light	-	--nocapture
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_run_pays_who_carried_it a_check_pays_who_carried_it	light	-	--nocapture
@@ -575,7 +576,7 @@ portfolio	panzk-zkvm	lib	-	solana_squared::portfolio::	light	-	-
 shielded-dispatch	panzk-zkvm	lib	-	solana_squared::shielded_dispatch::	light	-	--nocapture
 whir-receiver	dsig-whir	lib	-	lean_arena::tests	light	-	-
 child-ledgers	solana-squared-node	lib	-	child_tests:: layers::swaps::	light	-	--nocapture
-child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
+child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow	--nocapture
 ssq-credential-wallet	panzk-zkvm	lib	-	uniform_blind_vc:: pool5_joinsplit_poi::	light	-	-
 ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:credentials	-	-	light	-	--nocapture
 ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	-	light	-	-

@@ -176,6 +176,7 @@ impl Desk {
 
     /// Make a counter on Solana, count it to 3, and send it to the network.
     pub(super) fn begin(&self) -> Result<Value, String> {
+        self.provided()?;
         let (id, begun, program) = (fresh_name()?, Instant::now(), self.counters()?);
         let seed: [u8; 32] = digest50_framed(b"solana-squared.trip/v1", &[&self.key.to_bytes(), id.as_bytes()])[..32].try_into().expect("32 bytes");
         let counter = Keypair::new_from_array(seed);
