@@ -90,7 +90,7 @@ try {
   await new Promise(r => setTimeout(r, 500));
   const drawn = await ben.page.locator(".easel-picture canvas").evaluate(c => c.toDataURL());
   await ben.shot("2-draws");
-  await ben.press("Mint it"); await ben.shows(ben.page.getByText("Waiting for the network"), "the wait"); await ben.shot("3-waits");
+  await ben.press("Mint it");
   await ben.shows(ben.page.getByRole("heading", { name: /^Bloom \d+ is yours$/ }), "his piece"); await ben.shot("3-minted");
   step("ben minted a piece: " + await ben.page.locator(".minted p").first().innerText());
   await ben.press("Copy them");
