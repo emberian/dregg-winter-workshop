@@ -99,12 +99,18 @@ hand over the definitions, and the handlers' by running the program's text on sy
   way home leaves that mark yet (the two are tested to write the same bytes). The program that Lean writes has no instruction for an account below, and the Rust
   program has those for a note (`dsig_solana_wire::note_out`, opcodes 90 to 93: a run that reads the settled notes, then the payment on the slab
   verifier's receipt), the program that Lean writes has none. A shielded account whose key names no verifier (`ShieldedKey.out` is `None`) has no way
-  out by a proof: its notes stay. No statement
-  and no program lets out an account under a keyset of ML-DSA devices or under a guarded wallet: L1 checks neither signature.
+  out by a proof: its notes stay. **An account under a keyset of ML-DSA devices or under a guarded wallet stays**, and nothing that there is could let it out. L1 checks neither signature, and takes a proof
+  only for an account under the digest of a book's key (`claim_run::book_vk`); those two kinds are under digests with labels of their own (`vk.pq-wallet/v1`, `vk.guarded-wallet/v1`), so no book is theirs.
+  A holder who may give the account another key can put it under a book's before the freeze, and not after it. What would let them out is a check on L1 of a quorum's signatures, or of a proof of one
+  under a key that the program fixes.
+* **The ways out for accounts of keys, in the program that Lean writes.** They are written (`Vault/OutKeys`, `OutFrozen`: an account by an Ed25519 key, by a program's owner with or without a floor, by a
+  treasury's updates, by proofs under a book's key; `ESCAPE_UNMADE`; `ESCAPE_BELOW`) and agree with the Rust program on their tests and on 4,900 changed transactions (`tests/lean_vault/out.rs`). They
+  are not proved, so they are not in `handlers` and not in the program that is emitted, but in one for the tests (`OutProgram`). A one-time signature and a note's exit are not written.
 * **Lamports sent to an address of a key** (`Config.home`) whose account was not made yet. The rule is: *lamports at an address of a key are the key's, whether its account was made or not*. While the vault lives
   anybody can make the account, and `create` gives it what waits there. A frozen vault takes no action of the ledger, and pays what waits as it would pay the account, shown the key, the floor, the first
   commitment and the number that the address is of (`WindOut.Takes.unmade`, `whoever_could_make_it_has_what_waits`, `tooth_what_waits_is_no_other_keys`; `ESCAPE_UNMADE`, `bridge.rs` `escape_unmade`). Four things are
-  open. The record there looks like a Solana account's, so `ESCAPE` pays it at that address, where nobody can sign, and whoever sends that first has burned it. What waits for a book's key stays, as
+  open. The record there looks like a Solana account's, so `ESCAPE` pays it at that address, where nobody can sign, and whoever sends that first has burned it. To ask the recipient's signature where the address is on the curve would stop that for about half of such
+  addresses alone: they are hashes, and a hash is as often off the curve, where an address of a program may not be told from one of a key. What waits for a book's key stays, as
   its legs go on from an account that is there. So does what waits in an instance below, which the model pays and neither program does. And a wallet does not yet show such an address as one to pay to
   only when a settled batch has its account. The program that Lean writes has no instruction for a key's consent, so not this one either.
 * **That a claim can always be shown.** A batch that takes an entry in leaves a claim that L1 has to establish within its limits. That it can, for every message that anybody can post, is tested and not proved.

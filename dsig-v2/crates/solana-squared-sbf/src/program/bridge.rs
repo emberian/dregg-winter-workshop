@@ -13,7 +13,7 @@ use crate::{
     ledger_run::{self, CALL, Counters, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
     samasika::{EPOCH_SLOTS, MAX_SLOT_LEN, V_DENSITY, V_TIP, begin, density, slot_at, tip},
     sealed::SEALED,
-    wind_out::{self, Escape, Instance, WENT, Went},
+    wind_out::{self, Escape, Instance, Went},
 };
 use super::crossing::brought;
 use pinocchio::{
@@ -745,6 +745,11 @@ pub(super) fn frozen(id: &Address, vault: &AccountView) -> Result<[u8; VAULT_LEN
     vault_of(id, vault).and_then(|v| if v[V_FROZEN] == 1 { Ok(v) } else { Err(STATE) })
 }
 
+/// No two of these are one account: in an honest call who pays, the vault and its records never are.
+fn apart(l: &[&AccountView]) -> bool {
+    l.iter().enumerate().all(|(i, x)| l[..i].iter().all(|y| x.address() != y.address()))
+}
+
 /// Pay `amount` more of the `most` lamports the vault has for what the counter at `at` counts.
 fn pay(vault: &mut AccountView, to: &mut AccountView, v: &[u8; VAULT_LEN], at: usize, amount: u64, most: u64) -> ProgramResult {
     draw(vault, v, at, amount, most)?;
@@ -831,7 +836,12 @@ pub(super) fn went(id: &Address, vault: &AccountView, record: &AccountView, plac
     if record.address() != &Address::find_program_address(&[WENT_SEED, vault.address().as_ref(), &place.to_le_bytes()], id).0 {
         return Err(STATE);
     }
-    Ok(Went::read(record.try_borrow()?[8..8 + WENT].try_into().expect("a record")))
+    let b = record.try_borrow()?;
+    let b: &[u8; WENT_LEN] = (&b[..]).try_into().map_err(|_| STATE)?;
+    if &b[..8] != WENT_SEED {
+        return Err(STATE);
+    }
+    Ok(Went::read(b[8..].try_into().expect("a record")))
 }
 
 /// Write it, in the record that [`went`] read, which is made when there is none.
@@ -903,7 +913,7 @@ fn takes(id: &Address, vault: &AccountView, name: &[u8; 32], e: &Escape, to: &Ac
 #[inline(never)]
 fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, paid, to, system, shown @ ..] = a else { return Err(BAD) };
-    if system.address() != &pinocchio_system::ID || to.address() == vault.address() || to.address() == paid.address() {
+    if system.address() != &pinocchio_system::ID || !apart(&[&*payer, &*vault, &*paid]) || [&*vault, &*paid].iter().any(|x| x.address() == to.address()) {
         return Err(BAD);
     }
     let v = frozen(id, vault)?;
@@ -935,7 +945,7 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 #[inline(never)]
 fn escape_unmade(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, places, record, to, system, shown @ ..] = a else { return Err(BAD) };
-    if system.address() != &pinocchio_system::ID || [&*vault, &*places, &*record].iter().any(|x| x.address() == to.address()) {
+    if system.address() != &pinocchio_system::ID || !apart(&[&*payer, &*vault, &*places, &*record]) || [&*vault, &*places, &*record].iter().any(|x| x.address() == to.address()) {
         return Err(BAD);
     }
     let v = frozen(id, vault)?;
@@ -969,7 +979,7 @@ fn escape_unmade(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRes
 #[inline(never)]
 fn escape_below(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, port, places, to, system, from, shown @ ..] = a else { return Err(BAD) };
-    if system.address() != &pinocchio_system::ID || [&*vault, &*port, &*places].iter().any(|x| x.address() == to.address()) {
+    if system.address() != &pinocchio_system::ID || !apart(&[&*payer, &*vault, &*port, &*places]) || [&*vault, &*port, &*places].iter().any(|x| x.address() == to.address()) {
         return Err(BAD);
     }
     let v = frozen(id, vault)?;

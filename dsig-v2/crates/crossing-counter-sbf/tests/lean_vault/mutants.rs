@@ -12,14 +12,14 @@ use dsig_solana_wire::sealed::{Outcome, RESOLVE, SEAL};
 use dsig_solana_wire::vault_order::{EXPIRE, FILL, MAGIC, Order};
 
 /// A transaction that both take, from accounts that are there.
-struct Case {
-    b: Both,
-    before: Vec<Instruction>,
-    accounts: Vec<AccountMeta>,
-    data: Vec<u8>,
-    signers: Vec<Keypair>,
+pub struct Case {
+    pub b: Both,
+    pub before: Vec<Instruction>,
+    pub accounts: Vec<AccountMeta>,
+    pub data: Vec<u8>,
+    pub signers: Vec<Keypair>,
     /// Which account has the bytes that land.
-    from: Option<usize>,
+    pub from: Option<usize>,
 }
 
 struct Rng(u64);
@@ -46,7 +46,7 @@ impl Rng {
     }
 }
 
-fn mutants(name: &str, make: fn() -> Case, n: usize) {
+pub fn mutants(name: &str, make: fn() -> Case, n: usize) {
     let mut c = make();
     c.b.quiet = true;
     let mut keys: Vec<Address> = c.accounts.iter().map(|a| a.pubkey).collect();

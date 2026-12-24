@@ -25,6 +25,8 @@ mod lifecycle;
 mod mutants;
 #[path = "lean_vault/orders.rs"]
 mod orders;
+#[path = "lean_vault/out.rs"]
+mod out;
 #[path = "lean_vault/sealed.rs"]
 mod sealed;
 #[path = "lean_vault/settle.rs"]
