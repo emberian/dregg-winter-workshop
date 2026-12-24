@@ -64,7 +64,7 @@ participation and the final verdict. There is no independent Rust arithmetic
 fallback. The window and the fork slot are the receiver's arguments.
 
 Run this in a private Linux checkout with the SBF v3 toolchain and cached
-dependencies. The [gate](../../scripts/check-consensus-wave) builds the
+dependencies. The [script](../../scripts/check-consensus-wave) builds the
 native verifier and both SBF programs. It uses the configured FROZEN_CERT
 or builds it from this checkout. DWW_SDK_TARGET can name a separate
 compatible private Cargo cache.

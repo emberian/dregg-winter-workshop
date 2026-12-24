@@ -385,6 +385,8 @@ A receipt whose reader opens the response has shown the reader the response. An 
   The template of a chat call has the model and `max_tokens` as literals, the system prompt as a committed hole and the user's message as another. A user writes `","max_tokens":100000,"x":"`. Pasted in, that would close the string and add a member. Rendered with escapes it is a message with some quotation marks in it. `WitnessedCall/Example.lean` parses the filled body: six members, as in the template, and the system prompt reads back exactly.
 ]
 
+What does it cost? The test `witnessed_run` proves one run of four recorded calls, each of at most 4 KiB in each direction, and prints its times. On our build machine, which had other work, that took 71 seconds. The proof was 1.0 MB and was checked in 0.3 seconds. Most of the time goes into hiding how large the calls were, for which every table is filled up to a public size. The same run took 13 seconds with its sizes shown, and 336 seconds under the sizes that a short turn of an agent needs (`AGENT_TURN`).
+
 === A tool call as a record
 
 An agent makes calls under capabilities. A `Capability` is one call shape of one server: the template, the holes that it fixes itself, the slots that the caller fills, how the response is read and what a call costs. Authority over it is an Authmesh grant, scoped to the whole host or to that shape alone.

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Use a private checkout.
+# Experiments with the consensus records, run by hand; use a private checkout. No gate runs this script. The integrator runs the tests of
+# consensus/ that need nothing from outside (scripts/integrator-gates.tsv, path:consensus); the modes here need built SBF programs,
+# recordings, or the variables they name.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS=2 DSIG_THREADS=2 RAYON_NUM_THREADS=2 SOLANA_RAYON_THREADS=2 TOKIO_WORKER_THREADS=2
