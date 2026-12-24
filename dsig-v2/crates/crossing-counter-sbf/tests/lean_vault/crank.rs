@@ -635,6 +635,58 @@ fn a_proof_arrives() {
     }
 }
 
+fn again(id: u64, words: usize) -> Vec<u8> {
+    [&[v::CHECK_AGAIN][..], &id.to_le_bytes(), &(words as u32).to_le_bytes()].concat()
+}
+
+/// The account of a check that ended is that of the next: whatever the first left there, the second is a check in a new account, longer or shorter than the first by what an instruction may.
+#[test]
+fn a_check_begins_again() {
+    let (mut b, accounts, data) = to_open();
+    b.send(&[], accounts, data, &[]).unwrap();
+    let to = vec![by(b.payer.pubkey()), rw(CHECK)];
+    let (first, new) = (u64::from_le_bytes([1; 8]), b.get(&CHECK));
+    let (proof, from) = (word(&new.data, 8 * c::PROOF) as usize, word(&new.data, 8 * c::FROM) as usize);
+    let state = new.data.len() / 8 - proof;
+    // What a check leaves that came to its end: anything after its own words, and the phase.
+    let used = {
+        let mut r = Rng(17);
+        let mut w = words(&new.data);
+        w[c::MARKS..].iter_mut().for_each(|x| *x = r.word());
+        w[c::PHASE] = DONE;
+        w[c::PHASE + 2..c::ABSORBED].iter_mut().for_each(|x| *x = r.word());
+        bytes(&w)
+    };
+    let most = 64 * (c::LEN - c::MARKS) * pieces::PIECE / 8;
+    for (id, n, goes) in [
+        (first + 1, proof, true),
+        (first + 5, proof - 7, true),
+        (first + 1, from + 1, true),
+        (u64::MAX, proof + 1_280, true),
+        (first + 1, proof + 1_281, false),
+        (first + 1, from, false),
+        (first + 1, 0, false),
+        (first + 1, from + most + 1, false),
+        (first - 1, proof, false),
+    ] {
+        b.put(CHECK, PROGRAM_ID, 1 << 40, used.clone());
+        assert_eq!(b.send(&[], to.clone(), again(id, n), &[]).is_ok(), goes, "{id} {n}");
+        if goes {
+            let d = words(&b.get(&CHECK).data);
+            assert_eq!(d.len(), state + n);
+            assert_eq!((d[c::ID], d[c::PROOF], d[c::PHASE]), (id, n as u64, machine::UPLOAD));
+            assert!(d[c::MARKS..state].iter().all(|x| *x == 0) && d[c::PAYER..c::PHASE] == words(&new.data)[c::PAYER..c::PHASE]);
+            // Its first piece is written as in a new one, and the transaction that begins it again does nothing more.
+            let piece = vec![7; pieces::PIECE.min(8 * (n - from))];
+            b.send(&[], to.clone(), write(id, 0, &piece), &[]).unwrap();
+            let there = b.get(&CHECK).data;
+            b.send(&[], to.clone(), again(id, n), &[]).unwrap();
+            b.send(&[], to.clone(), again(id, 1), &[]).unwrap();
+            assert_eq!(b.get(&CHECK).data, there);
+        }
+    }
+}
+
 /// A check about to be opened, one about to have the second piece of its proof, and one about to go on: the transaction, for `mutants`.
 pub fn to_open() -> (Both, Vec<AccountMeta>, Vec<u8>) {
     let (mut b, mut r) = (claims::node(), Rng(11));
@@ -651,6 +703,13 @@ pub fn to_write() -> (Both, Vec<AccountMeta>, Vec<u8>) {
     b.send(&[], accounts, data, &[]).unwrap();
     let accounts = vec![by(b.payer.pubkey()), rw(CHECK)];
     (b, accounts, write(u64::from_le_bytes([1; 8]), 2, &[9; 80]))
+}
+pub fn to_begin_again() -> (Both, Vec<AccountMeta>, Vec<u8>) {
+    let (mut b, accounts, data) = to_write();
+    b.send(&[], accounts, data, &[]).unwrap();
+    let n = word(&b.get(&CHECK).data, 8 * c::PROOF) as usize;
+    let accounts = vec![by(b.payer.pubkey()), rw(CHECK)];
+    (b, accounts, again(u64::from_le_bytes([2; 8]), n + 40))
 }
 pub fn to_go_on() -> (Both, Vec<AccountMeta>, Vec<u8>) {
     let (mut b, mut r) = (claims::node(), Rng(12));
