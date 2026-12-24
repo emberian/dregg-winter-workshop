@@ -411,6 +411,11 @@ theorem run_tidy : Tidy' (c.run I) := by
         have := (write_ok F ((does_rent (c := c) (I := I) (g := g)).symm.trans h)).1
         rwa [List.length_append, List.length_append, leB_length, leB_length, leB_length] at this
       | [], h | _ :: _ :: _, h => cases h
+    -- What is told to who called, and a comparison: no such call is answered here.
+    all_goals
+      unfold Chain.does at h
+      iterate 8 rw [ite_eq_right (by decide)] at h
+      cases h
   · intro name a b n g r g' hn F h
     obtain ⟨-, -, h⟩ := run_some h
     rcases hn with rfl | rfl
@@ -657,6 +662,21 @@ theorem run_system : SystemDoes (c.run I) where
     | transfer is => exact absurd (is.same T).2.2.1 (by decide)
     | create is => exact absurd (is.same T).2.2.1 (by decide)
     | createFree is => exact absurd (is.same T).2.2.2 (by decide)
+  -- It answers the System program's callers alone, and a token program's address is not of zeros.
+  token {g g' ix infos metas data n signers k t key a L w} F _ hk T _ _ _ _ _ _ h := by
+    obtain ⟨s, t1, t2⟩ := T
+    have no : ∀ {M D N len : UInt64}, Asks g (.ofNat ix) M D N len → False := fun is => by
+      obtain ⟨s', a1, a2⟩ := is.program
+      cases t1 s' a1
+      have e := t2 0 (by decide) 0 (by rw [← ofNat_add]; exact a2 0 (by decide))
+      simp only [Crossing.tokenKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
+      rcases hk with rfl | rfl <;> exact absurd e (by decide)
+    obtain ⟨-, d⟩ := invoked h
+    cases d with
+    | transfer is => exact (no is).elim
+    | create is => exact (no is).elim
+    | createFree is => exact (no is).elim
+    | assign is => exact (no is).elim
 
 /-! ## It does it for who asks well -/
 

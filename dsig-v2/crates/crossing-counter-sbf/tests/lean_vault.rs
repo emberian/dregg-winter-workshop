@@ -15,6 +15,8 @@ use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
 
+#[path = "lean_vault/calls.rs"]
+mod calls;
 #[path = "lean_vault/children.rs"]
 mod children;
 #[path = "lean_vault/claims.rs"]
@@ -39,6 +41,8 @@ mod out;
 mod sealed;
 #[path = "lean_vault/settle.rs"]
 mod settle;
+#[path = "lean_vault/tokens.rs"]
+mod tokens;
 
 const PROGRAM: Address = Address::new_from_array([97; 32]);
 const SYSTEM: Address = Address::new_from_array([0; 32]);

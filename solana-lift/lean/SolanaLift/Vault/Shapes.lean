@@ -70,7 +70,7 @@ def Stm.loops : Stm → List Stm
   | _ => []
 
 /-- Two things were found that cannot both be: a word is two constants. Or one that cannot: of some words, that one is not itself. -/
-def absurd_ (s : Sym) : Bool := s.facts.any fun l => (l.all fun f => f.op = .ne && f.is && decide (f.a = f.b)) || match l with
+def absurd_ (s : Sym) : Bool := s.facts.any fun l => (l.all fun f => f.op = .ne && f.is && decide (f.a = f.b) || refuted s.facts f) || match l with
   | [⟨.eq, v, .lit x, true⟩] => s.facts.any fun m => match m with
     | [⟨.eq, u, .lit y, true⟩] => decide (u = v ∧ x ≠ y)
     | _ => false
@@ -85,7 +85,8 @@ theorem not_absurd {ε : Env} {U : List Nat} {s : Sym} (H : Holds ε U s g) : ab
   obtain ⟨l, hl, h⟩ := List.any_eq_true.1 h
   rcases Bool.or_eq_true_iff.1 h with h | h
   · obtain ⟨f, hf, k⟩ := H.facts l hl
-    have := List.all_eq_true.mp h f hf
+    rcases Bool.or_eq_true_iff.1 (List.all_eq_true.mp h f hf) with this | this
+    case inr => exact refuted_no H.facts this k
     simp only [Bool.and_eq_true, decide_eq_true_eq] at this
     obtain ⟨⟨a, b⟩, e⟩ := this
     unfold Fact.holds at k
@@ -177,8 +178,8 @@ theorem mem_regionsOf {K : List Nat} {r : Nat} : r ∈ regionsOf K who ↔ r = 0
     · cases h
   · rintro ⟨i, hi, e, rfl⟩; exact ⟨i, hi, by simp [e]⟩
 
-theorem shapedOf (A : Nat → Nat) {K : List Nat} (nd : K.Nodup) : ∃ l ∈ shapes K.length, SameOf K A (whoAt K l) := by
-  obtain ⟨l, hl, len, S⟩ := shaped (fun n => A (K.getD n 0)) K.length
+theorem shapedIn (ls : List (List Nat)) (A : Nat → Nat) {K : List Nat} (nd : K.Nodup) (sh : ∃ l ∈ ls, l.length = K.length ∧ Same K.length (fun n => A (K.getD n 0)) (whoOf l)) : ∃ l ∈ ls, SameOf K A (whoAt K l) := by
+  obtain ⟨l, hl, len, S⟩ := sh
   have at_ : ∀ {i}, i ∈ K → K.idxOf i < K.length ∧ K.getD (K.idxOf i) 0 = i := fun {i} h => by
     have lt := List.idxOf_lt_length_iff.2 h
     exact ⟨lt, by rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem lt, Option.getD_some, List.getElem_idxOf lt]⟩
@@ -201,6 +202,8 @@ theorem shapedOf (A : Nat → Nat) {K : List Nat} (nd : K.Nodup) : ∃ l ∈ sha
       rw [← e, ei] at this; exact this.symm
     have := S.apart _ _ (at_ hi).1 (at_ hj).1 (own hi ei) (own hj ej) fun e => ne (by rw [← (at_ hi).2, ← (at_ hj).2, e])
     rwa [(at_ hi).2, (at_ hj).2] at this
+
+theorem shapedOf (A : Nat → Nat) {K : List Nat} (nd : K.Nodup) : ∃ l ∈ shapes K.length, SameOf K A (whoAt K l) := shapedIn _ A nd (shaped (fun n => A (K.getD n 0)) K.length)
 
 theorem own_region {K : List Nat} {i : Nat} (hi : i < 32) (h : i + 1 ∈ regionsOf K who) : i ∈ K ∧ who i = i := by
   have rd : rData = 33 := rfl
@@ -281,10 +284,10 @@ theorem sweepsIn_cut {ls : List (List Nat)} {K : List Nat} {J : (Nat → Nat) �
   unfold sweepsIn at *
   rw [← List.take_append_drop k ls, List.all_append, a, b]; rfl
 
-theorem sweepsOf_ok (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) {K : List Nat} (nd : K.Nodup) (lt : ∀ i ∈ K, i < c) {J : (Nat → Nat) → List Join} {h : Stm} {n k d : Nat} {ok : (Nat → Nat) → Trail → Bool}
-    (e : sweepsOf K J h n ok = true) (r : h.eval S statements (k + 1) d g = .ok g') : ∃ who o ε, SameOf K A who ∧ ok who o = true ∧ ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧
+theorem sweptIn (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) {K : List Nat} (lt : ∀ i ∈ K, i < c) {ls : List (List Nat)} {w : List Nat} (q : SameOf K A (whoAt K w)) (hw : w ∈ ls)
+    {J : (Nat → Nat) → List Join} {h : Stm} {n k d : Nat} {ok : (Nat → Nat) → Trail → Bool}
+    (e : sweepsIn ls K J h n ok = true) (r : h.eval S statements (k + 1) d g = .ok g') : ∃ who o ε, SameOf K A who ∧ ok who o = true ∧ ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧
       Holds ε (regionsOf K who) o.at_.sym g' ∧ (∀ x ∈ o.at_.log, x.holds S ε (regionsOf K who)) ∧ ∀ e ∈ o.evs, e.holds S ε (regionsOf K who) := by
-  obtain ⟨w, hw, q⟩ := shapedOf A nd
   have := List.all_eq_true.mp e w hw
   split at this
   · rename_i outs ho
@@ -294,6 +297,130 @@ theorem sweepsOf_ok (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) 
     exact ⟨_, o, ε, q, k, r⟩
   · cases this
 
+theorem sweepsOf_ok (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) {K : List Nat} (nd : K.Nodup) (lt : ∀ i ∈ K, i < c) {J : (Nat → Nat) → List Join} {h : Stm} {n k d : Nat} {ok : (Nat → Nat) → Trail → Bool}
+    (e : sweepsOf K J h n ok = true) (r : h.eval S statements (k + 1) d g = .ok g') : ∃ who o ε, SameOf K A who ∧ ok who o = true ∧ ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧
+      Holds ε (regionsOf K who) o.at_.sym g' ∧ (∀ x ∈ o.at_.log, x.holds S ε (regionsOf K who)) ∧ ∀ e ∈ o.evs, e.holds S ε (regionsOf K who) := by
+  obtain ⟨w, hw, q⟩ := shapedOf A nd
+  exact sweptIn T Y B lt q hw e r
+
+/-! ## Of accounts of which some are never one
+
+A handler that asks first how many accounts it has and then `apart r ps` refuses to have two of a pair in `ps` be one account. So only the shapes that are left (`shapesBut`) have to be run through, and they are made without the others. -/
+
+/-- The shapes in which no two of these pairs of places are one. -/
+def shapesBut (ps : List (Nat × Nat)) : Nat → List (List Nat)
+  | 0 => [[]]
+  | n + 1 => (shapesBut ps n).flatMap fun l => (l ++ [n]) :: ((List.range n).filter fun j => whoOf l j = j && !((List.range n).any fun i => whoOf l i = j && (ps.contains (i, n) || ps.contains (n, i)))).map (l ++ [·])
+
+theorem shapedBut (A : Nat → Nat) {ps : List (Nat × Nat)} : ∀ c, (∀ p ∈ ps, p.1 < c → p.2 < c → A p.1 ≠ A p.2) → ∃ l ∈ shapesBut ps c, l.length = c ∧ Same c A (whoOf l)
+  | 0, _ => ⟨[], List.mem_singleton_self _, rfl, ⟨fun _ h => by omega, fun _ _ h => by omega⟩⟩
+  | c + 1, no => by
+    obtain ⟨l, hl, len, S⟩ := shapedBut A c fun p hp h1 h2 => no p hp (by omega) (by omega)
+    have old : ∀ x i, i < c → whoOf (l ++ [x]) i = whoOf l i := fun x i hi => by
+      unfold whoOf; rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega)]
+    have new : ∀ x, whoOf (l ++ [x]) c = x := fun x => by
+      unfold whoOf; rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), len, Nat.sub_self]; rfl
+    by_cases h : ∃ j, j < c ∧ whoOf l j = j ∧ A j = A c
+    · obtain ⟨j, hj, e, a⟩ := h
+      refine ⟨l ++ [j], ?_, by simp [len], ⟨fun i hi => ?_, fun i k hi hk ei ek ne => ?_⟩⟩
+      · refine List.mem_flatMap.2 ⟨l, hl, List.mem_cons_of_mem _ (List.mem_map.2 ⟨j, List.mem_filter.2 ⟨List.mem_range.2 hj, ?_⟩, rfl⟩)⟩
+        simp only [e, decide_true, Bool.true_and, Bool.not_eq_true']
+        rw [Bool.eq_false_iff]
+        intro q
+        obtain ⟨i, hi, q⟩ := List.any_eq_true.1 q
+        have hi := List.mem_range.1 hi
+        simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, List.contains_iff_mem] at q
+        have ia : A i = A c := by rw [(S.first i hi).2.2, q.1, a]
+        rcases q.2 with m | m
+        · exact no _ m (by dsimp only; omega) (by dsimp only; omega) ia
+        · exact no _ m (by dsimp only; omega) (by dsimp only; omega) ia.symm
+      · by_cases c' : i < c
+        · have := S.first i c'
+          rw [old _ i c', old _ _ (by omega)]; exact this
+        · obtain rfl : i = c := by omega
+          rw [new, old _ j hj]; exact ⟨by omega, e, a.symm⟩
+      · have no : ∀ {i}, i < c + 1 → whoOf (l ++ [j]) i = i → i < c := fun {i} hi e => by
+          by_cases c' : i < c
+          · exact c'
+          · obtain rfl : i = c := by omega
+            rw [new] at e; omega
+        have hi := no hi ei; have hk := no hk ek
+        rw [old _ _ hi] at ei; rw [old _ _ hk] at ek
+        exact S.apart i k hi hk ei ek ne
+    · refine ⟨l ++ [c], List.mem_flatMap.2 ⟨l, hl, List.mem_cons_self⟩, by simp [len], ⟨fun i hi => ?_, fun i k hi hk ei ek ne => ?_⟩⟩
+      · by_cases c' : i < c
+        · have := S.first i c'
+          rw [old _ i c', old _ _ (by omega)]; exact this
+        · obtain rfl : i = c := by omega
+          rw [new, new]; exact ⟨Nat.le_refl _, rfl, rfl⟩
+      · by_cases c1 : i < c <;> by_cases c2 : k < c
+        · rw [old _ _ c1] at ei; rw [old _ _ c2] at ek; exact S.apart i k c1 c2 ei ek ne
+        · obtain rfl : k = c := by omega
+          rw [old _ _ c1] at ei; exact fun a => h ⟨i, c1, ei, a⟩
+        · obtain rfl : i = c := by omega
+          rw [old _ _ c2] at ek; exact fun a => h ⟨k, c2, ek, a.symm⟩
+        · omega
+
+/-- What a handler that begins so has: it is `apart r ps`, and the rest. -/
+theorem apart_first (B : Began g0 g c A L D l) {r : Nat} {ps : List (Nat × Nat)} {k d : Nat} {u : GuestMem} (lt : ∀ p ∈ ps, p.1 < c ∧ p.2 < c) (e : (Crossing.apart r ps).eval S statements (k + 1) d g = .ok u) :
+    u = g ∧ ∀ p ∈ ps, A p.1 ≠ A p.2 := by
+  have few := B.walked.few
+  have one : ∀ {p : Nat × Nat}, p.1 < c ∧ p.2 < c → ∀ {u : GuestMem} {k d : Nat}, (must r (ne (acct p.1) (acct p.2))).eval S statements (k + 1) d g = .ok u → u = g ∧ A p.1 ≠ A p.2 := fun {p} h {u k d} e => by
+    obtain ⟨t, rfl⟩ := must_ok e
+    obtain ⟨x, y, h1, h2, n⟩ := ne_held t
+    refine ⟨rfl, fun q => n ?_⟩
+    rw [show (acct p.1).val _ = wd _ (table + 8 * p.1) from at_val _ _, B.walked.walk.table _ h.1] at h1
+    rw [show (acct p.2).val _ = wd _ (table + 8 * p.2) from at_val _ _, B.walked.walk.table _ h.2] at h2
+    cases h1; cases h2; rw [q]
+  unfold Crossing.apart at e
+  induction ps generalizing u k d with
+  | nil => cases e; exact ⟨rfl, fun _ h => by cases h⟩
+  | cons p ps ih =>
+    cases ps with
+    | nil =>
+      obtain ⟨a, b⟩ := one (lt p List.mem_cons_self) (u := u) e
+      exact ⟨a, fun q hq => by cases List.mem_singleton.1 hq; exact b⟩
+    | cons q ps =>
+      obtain ⟨m, e1, e2⟩ := Res.bind_ok e
+      obtain ⟨rfl, b⟩ := one (lt p List.mem_cons_self) (u := m) e1
+      obtain ⟨a, b'⟩ := ih (fun x hx => lt x (List.mem_cons_of_mem _ hx)) e2
+      exact ⟨a, fun x hx => (List.mem_cons.1 hx).elim (fun h => h ▸ b) (b' x)⟩
+
+/-- As `sweepsOf`, but for the shapes in which two accounts of a pair in `ps` are one. -/
+def sweepsBut (ps : List (Nat × Nat)) (K : List Nat) (J : (Nat → Nat) → List Join) (h : Stm) (n : Nat) (ok : (Nat → Nat) → Trail → Bool) : Bool :=
+  sweepsIn (shapesBut (ps.map fun p => (K.idxOf p.1, K.idxOf p.2)) K.length) K J h n ok
+
+/-- **A handler that asks first that they are apart is run in the shapes that are left.** -/
+theorem sweepsBut_ok (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) {K : List Nat} (nd : K.Nodup) (lt : ∀ i ∈ K, i < c) {ps : List (Nat × Nat)} (mem : ∀ p ∈ ps, p.1 ∈ K ∧ p.2 ∈ K)
+    {J : (Nat → Nat) → List Join} {h : Stm} {n k d r : Nat} {ok : (Nat → Nat) → Trail → Bool} (first : ∃ r' q t, h = .seq (must r' q) (.seq (Crossing.apart r ps) t))
+    (e : sweepsBut ps K J h n ok = true) (x : h.eval S statements (k + 1) d g = .ok g') : ∃ who o ε, SameOf K A who ∧ ok who o = true ∧ ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧
+      Holds ε (regionsOf K who) o.at_.sym g' ∧ (∀ x ∈ o.at_.log, x.holds S ε (regionsOf K who)) ∧ ∀ e ∈ o.evs, e.holds S ε (regionsOf K who) := by
+  obtain ⟨r', q', t, rfl⟩ := first
+  obtain ⟨u, e0, e1⟩ := Res.bind_ok x
+  obtain ⟨-, rfl⟩ := must_ok e0
+  obtain ⟨u, e1, -⟩ := Res.bind_ok e1
+  have no := (apart_first B (fun p hp => ⟨lt _ (mem p hp).1, lt _ (mem p hp).2⟩) e1).2
+  obtain ⟨w, hw, q⟩ := shapedIn (shapesBut (ps.map fun p => (K.idxOf p.1, K.idxOf p.2)) K.length) A nd (shapedBut (fun n => A (K.getD n 0)) K.length fun p hp _ _ => by
+    obtain ⟨p, hq, rfl⟩ := List.mem_map.1 hp
+    have at_ : ∀ {i}, i ∈ K → K.getD (K.idxOf i) 0 = i := fun {i} h => by
+      have lt := List.idxOf_lt_length_iff.2 h
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem lt, Option.getD_some, List.getElem_idxOf lt]
+    show A (K.getD (K.idxOf p.1) 0) ≠ A (K.getD (K.idxOf p.2) 0)
+    rw [at_ (mem p hq).1, at_ (mem p hq).2]; exact no p hq)
+  exact sweptIn T Y B lt q hw e x
+
+/-- Every run of the handler, given the accounts `K`, ends in a state that is as `ok` says. -/
+def EndsAs (S : Runtime) (K : List Nat) (h : Stm) (ok : (Nat → Nat) → Trail → Bool) : Prop :=
+  ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → (∀ i ∈ K, i < c) → h.eval S statements (n + 1) 1 g = .ok g' →
+    ∃ who o ε, SameOf K A who ∧ ok who o = true ∧ ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧
+      Holds ε (regionsOf K who) o.at_.sym g' ∧ (∀ x ∈ o.at_.log, x.holds S ε (regionsOf K who)) ∧ ∀ e ∈ o.evs, e.holds S ε (regionsOf K who)
+
+theorem endsAs_of (T : Tidy' S) (Y : SystemDoes S) {K : List Nat} (nd : K.Nodup) {J : (Nat → Nat) → List Join} {h : Stm} {n : Nat} {ok : (Nat → Nat) → Trail → Bool} (e : sweepsOf K J h n ok = true) : EndsAs S K h ok :=
+  fun B lt r => sweepsOf_ok T Y B nd lt e r
+theorem endsAs_but (T : Tidy' S) (Y : SystemDoes S) {K : List Nat} (nd : K.Nodup) {ps : List (Nat × Nat)} (mem : ∀ p ∈ ps, p.1 ∈ K ∧ p.2 ∈ K) {J : (Nat → Nat) → List Join} {h : Stm} {n r : Nat}
+    {ok : (Nat → Nat) → Trail → Bool} (first : ∃ r' q t, h = .seq (must r' q) (.seq (Crossing.apart r ps) t)) (e : sweepsBut ps K J h n ok = true) : EndsAs S K h ok :=
+  fun B lt x => sweepsBut_ok T Y B nd lt mem first e x
+
 end
-#assert_std_axioms shaped sweeps_ok leaves_port sweepsOf_ok
+#assert_std_axioms shaped sweeps_ok leaves_port sweepsOf_ok sweepsBut_ok endsAs_of endsAs_but
 end SolanaLift.Vault

@@ -1,7 +1,9 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Vault.Calls
 import SolanaLift.Vault.OrderFill
 import SolanaLift.Vault.Settle
 import SolanaLift.Shown.Program
+import SolanaLift.Vault.Tokens
 
 /-!
 # The program
@@ -23,6 +25,7 @@ def handlers : List (Nat × Stm) :=
   (OrderFill.opFill, OrderFill.fill) :: (OrderFill.opExpire, OrderFill.expire) :: (SealedQueue.opSeal, SealedQueue.post) :: (SealedQueue.opResolve, SealedQueue.resolve) ::
   (Crossing.opTake, Crossing.take) :: (Crossing.opSeal, Crossing.seal_) :: (Crossing.opLand, Crossing.land) :: (Crossing.opBack, Crossing.back) ::
   (Crossing.opEscape, Crossing.escape) :: (Crossing.opReclaim, Crossing.reclaim) ::
+  (Calls.opRead, Calls.read) :: (Calls.opMover, Calls.mover) :: (Tokens.opFetch, Tokens.fetch) ::
   Shown.handled
 
 /-- What more than one handler calls, or is long. -/

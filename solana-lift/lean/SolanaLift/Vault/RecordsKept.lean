@@ -44,6 +44,10 @@ theorem Acc.nobodys.not_own {x : Acc} (h : x.nobodys) (ne : I ≠ Dg.zero) : ¬ 
   refine ne (b.symm.trans ?_)
   simp only [dg4, e 0 (by decide), e 1 (by decide), e 2 (by decide), e 3 (by decide)]; rfl
 
+/-- An account of another program is at none of them, whatever is written there. -/
+theorem Rec.alien {k : Dg} {x y : Acc} (r : Rec S K Q I V P Bs k x) (no : ¬ x.own I) (some_ : ¬ x.nobodys) : Rec S K Q I V P' Bs' k y :=
+  ⟨fun a => absurd (r.unsaid a no).1 some_, fun a => absurd (r.unsaid a no).1 some_⟩
+
 /-- A record of an entry that is closed: nothing is said there any more. -/
 theorem Rec.gone {k : Dg} {x y : Acc} (ad : Addresses S I V) (ne : I ≠ Dg.zero) (r : Rec S K Q I V P Bs k x) (o : x.own I) (n : x.w 0 = some (Kit.word "SSQDEPST")) (z : y.nobodys) : Rec S K Q I V P' Bs' k y :=
   ⟨fun _ q => absurd q (z.not_own ne), fun {t m} a _ => ⟨z, by
@@ -83,6 +87,10 @@ theorem right_after (B : Began g0 g c A L D l) (st : Setting S Q g g' c A D l v)
     simp only [Bool.or_eq_true] at s
     rcases s with (s | s) | s
     · simp only [familiar, Bool.or_eq_true, Bool.and_eq_true] at s
+      rcases s with s | al
+      rotate_left
+      · obtain ⟨a1, a2, -⟩ := alien_ok W B H (placeIn (who := who) B e0 eb (lt j hj) hj wj) al
+        exact Rec.alien (r i hi) (ea ▸ a1) (ea ▸ a2)
       rcases s with ⟨⟨⟨-, n⟩, -⟩, -⟩ | ⟨n, -⟩
       · exact old (by simp [otherNames]) n
       · exact old (by simp [otherNames]) n
@@ -189,9 +197,9 @@ theorem Sure.kept {H : Comp} {N : Native Unit} {vault : Dg} {s : Stm} (h : Sure 
   exact .inr (h b1 b2 b3 b4 b5 c1 c2 c3 c4 c5 c6 c7 c8)
 
 /-- A handler after which the port is what it was, or frozen, and which changes no record of the vault's. The accounts that `spec` names are its own to speak of: they are at no address of the vault's. -/
-theorem quiet_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.Nodup) {J : (Nat → Nat) → List Join} {s : Stm} {k : Nat} {H : Comp} {N : Native Unit} {vault : Dg} (kv : v ∈ Ks)
+theorem quiet_ends {Ks : List Nat} {s : Stm} {H : Comp} {N : Native Unit} {vault : Dg} (kv : v ∈ Ks)
     (count : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ i ∈ Ks, i < c) {spec : (Nat → Nat) → Nat → Trail → Bool}
-    (e : sweepsOf Ks J s k (fun who o => tidy (who v + 1) Ks who (spec who) o && sits (who v + 1) o) = true)
+    (e : EndsAs S Ks s (fun who o => tidy (who v + 1) Ks who (spec who) o && sits (who v + 1) o))
     (port : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ {P : Port} {rent now : Nat}, Tells S now → Held P rent g (A v) →
       ∃ P' ps, (P' = P ∨ P' = ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩) ∧ (P' = P ∨ Acts H Q N vault now P ps P') ∧ Held P' rent g' (A v) ∧ TagSame g g')
     (own : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} {who : Nat → Nat} {o : Trail} {ε : Env}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → Whole g D l → SameOf Ks A who →
@@ -199,7 +207,7 @@ theorem quiet_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.Nod
         (∃ u ∈ otherNames, (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some u) ∧ Did S Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩) : Sure H N vault S Tx K Q v s := by
   intro g0 g g' c D l n A L B r st _ _ P Bs rent more slot now _ clk _ mine _ hV seat right
   obtain ⟨P', ps, which, acts, held, tag⟩ := port B r clk hV
-  obtain ⟨who, o, ε, q, says, eb, ex, e0, H', -, evs⟩ := sweepsOf_ok T Y B nd (count B r) e r
+  obtain ⟨who, o, ε, q, says, eb, ex, e0, H', -, evs⟩ := e B (count B r) r
   rw [Bool.and_eq_true] at says
   have lt := count B r
   have few := B.walked.few
@@ -217,6 +225,35 @@ theorem quiet_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.Nod
     exact seat.stays H' e0 pv.there pv.base says.2 same.1 same.2.1 same.2.2
   · obtain ⟨⟨u, hu, own_, tag_⟩, -⟩ := own B r st.whole q H' e0 eb j hj wj s
     exact Rec.elsewhere (right j (lt j hj)) own_ hu tag_
+
+/-- As `quiet_ends`, by a run through every shape of the accounts. -/
+theorem quiet_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.Nodup) {J : (Nat → Nat) → List Join} {s : Stm} {k : Nat} {H : Comp} {N : Native Unit} {vault : Dg} (kv : v ∈ Ks)
+    (count : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ i ∈ Ks, i < c) {spec : (Nat → Nat) → Nat → Trail → Bool}
+    (e : sweepsOf Ks J s k (fun who o => tidy (who v + 1) Ks who (spec who) o && sits (who v + 1) o) = true)
+    (port : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ {P : Port} {rent now : Nat}, Tells S now → Held P rent g (A v) →
+      ∃ P' ps, (P' = P ∨ P' = ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩) ∧ (P' = P ∨ Acts H Q N vault now P ps P') ∧ Held P' rent g' (A v) ∧ TagSame g g')
+    (own : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} {who : Nat → Nat} {o : Trail} {ε : Env}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → Whole g D l → SameOf Ks A who →
+      Holds ε (regionsOf Ks who) o.at_.sym g' → ε.g0 = g → ε.base = baseOf A D l → ∀ j ∈ Ks, who j = j → spec who (j + 1) o = true →
+        (∃ u ∈ otherNames, (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some u) ∧ Did S Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩) : Sure H N vault S Tx K Q v s :=
+  quiet_ends kv count (endsAs_of T Y nd e) port own
+
+/-- **A handler that writes nothing that a port or a record is read from** leaves all books as they are: each account that it writes is as it was, or another record of this program's, or another program's. -/
+theorem still_ends {Ks : List Nat} {s : Stm} {H : Comp} {N : Native Unit} {vault : Dg} (kv : v ∈ Ks) (few : ∀ i ∈ Ks, i < 32)
+    (count : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ i ∈ Ks, i < c)
+    (e : EndsAs S Ks s (fun who o => tidy (who v + 1) Ks who (fun _ _ => false) o && sits (who v + 1) o && untouches o.at_ (who v + 1))) : Kept H N vault S Tx K Q v s :=
+  Sure.kept <| quiet_ends (spec := fun _ _ _ => false) kv count
+    (fun B lt r => by
+      obtain ⟨who, o, ε, q, says, rest⟩ := e B lt r
+      rw [Bool.and_eq_true] at says
+      exact ⟨who, o, ε, q, says.1, rest⟩)
+    (fun B r _ _ _ _ hV => by
+      obtain ⟨who, o, ε, q, says, eb, -, e0, H', -, -⟩ := e B (count B r) r
+      rw [Bool.and_eq_true] at says
+      obtain ⟨f1, f2, f3⟩ := q.first v kv
+      rw [f3] at hV ⊢
+      have h := untouched H' eb e0 (i := who v) (few _ f1) (mem_regionsOf.2 (.inl rfl)) (mem_regionsOf.2 (.inr (.inr (.inr ⟨who v, f1, f2, rfl⟩)))) says.2 hV
+      exact ⟨_, [], .inl rfl, .inl rfl, h.1, h.2⟩)
+    (fun _ _ _ _ _ _ _ _ _ _ s => by cases s)
 
 /-- Nothing is said of the accounts itself. -/
 def nothing (_ : Nat → Nat) (_ : Nat) (_ : Trail) : Bool := false

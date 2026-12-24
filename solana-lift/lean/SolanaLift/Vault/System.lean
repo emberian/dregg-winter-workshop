@@ -6,7 +6,8 @@ import SolanaLift.Vault.Trace
 /-!
 # What the System program does for the vault, and a run that goes through it
 
-`SystemDoes`: a transfer and `CreateAccountAllowPrefund`, invoked with the bytes and pointers that the vault's program lays out, and what they leave in the caller's memory.
+`SystemDoes`: a transfer, `CreateAccountAllowPrefund` and `Assign`, invoked with the bytes and pointers that the vault's program lays out, and what they leave in the caller's memory; and what the token
+programs leave there (`Vault/TokenProgram`).
 
 `create_ok`: `createF` makes the account that the seeds' address names: it was no one's, and is this program's, of the size asked and all zero.
 
@@ -42,6 +43,18 @@ structure Named (g : GuestMem) (metas infos i a : Nat) (signs : UInt64) : Prop w
   info : Says g .b8 (infos + 56 * i) (.ofNat (a + aKey)) ∧ Says g .b8 (infos + 56 * i + 8) (.ofNat (a + aLamports)) ∧ Says g .b8 (infos + 56 * i + 24) (.ofNat (a + aData)) ∧
     Says g .b8 (infos + 56 * i + 32) (.ofNat (a + aOwner))
   len : ∃ v, Says g .b8 (infos + 56 * i + 16) v ∧ Says g .b8 (a + aLen) v
+
+/-- Account `i` of an instruction of another program is the one whose header is at `a`, with `L` bytes of data, given to be written or not. -/
+structure Listed (g : GuestMem) (metas infos i a : Nat) (w : Bool) (L : Nat) : Prop where
+  place : input ≤ a ∧ a < 2 ^ 42
+  key : Says g .b8 (metas + 16 * i) (.ofNat (a + aKey))
+  writable : Says g .b1 (metas + 16 * i + 8) (if w then 1 else 0)
+  info : Says g .b8 (infos + 56 * i) (.ofNat (a + aKey)) ∧ Says g .b8 (infos + 56 * i + 8) (.ofNat (a + aLamports)) ∧ Says g .b8 (infos + 56 * i + 24) (.ofNat (a + aData)) ∧
+    Says g .b8 (infos + 56 * i + 32) (.ofNat (a + aOwner))
+  len : Says g .b8 (infos + 56 * i + 16) (.ofNat L) ∧ Says g .b8 (a + aLen) (.ofNat L)
+
+/-- `Transfer`, `SetAuthority`, `Burn` and `InitializeAccount3` of the token programs. -/
+def tokenTags : List UInt64 := [3, 6, 8, 18]
 
 /-- The headers have no byte in common. -/
 def Apart (a b : Nat) : Prop := a + aData ≤ b ∨ b + aData ≤ a
@@ -83,6 +96,11 @@ structure SystemDoes (S : Runtime) : Prop where
   /-- `Assign`: of the account that signs the header is written, and what the caller has of it; its length is what it was. -/
   assign : ∀ {g g' : GuestMem} {ix infos metas data a : Nat} {signers k : UInt64}, Flat g → heap ≤ infos ∧ infos + 56 ≤ input → ToSystem g ix metas data 1 36 → Named g metas infos 0 a 1 →
     Says g .b4 data 1 → S sysInvoke [.ofNat ix, .ofNat infos, 1, signers, k] g = some (0, g') → wd g' (a + aLen) = wd g (a + aLen) ∧ Keeps [(infos, 56), (a + aOwner, 48)] g g'
+  /-- A token program, by one of the four instructions: of the accounts that it is given to write it changes the lamports (of wrapped ones) and the data, and of none the owner or the length. -/
+  token : ∀ {g g' : GuestMem} {ix infos metas data n : Nat} {signers k t : UInt64} {key : List UInt64} {a L : Nat → Nat} {w : Nat → Bool}, Flat g → heap ≤ infos ∧ infos + 56 * n ≤ input → key ∈ Crossing.tokenKeys →
+    (∃ s, Says g .b8 ix (.ofNat s) ∧ ∀ j, j < 4 → Says g .b8 (s + 8 * j) (key.getD j 0)) → Says g .b8 (ix + 8) (.ofNat metas) → Says g .b8 (ix + 16) (.ofNat n) → Says g .b8 (ix + 24) (.ofNat data) →
+    Says g .b1 data t → t ∈ tokenTags → (∀ i, i < n → Listed g metas infos i (a i) (w i) (L i)) → S sysInvoke [.ofNat ix, .ofNat infos, .ofNat n, signers, k] g = some (0, g') →
+    Keeps ((infos, 56 * n) :: (List.range n).flatMap fun i => if w i then [(a i + aLamports, 8), (a i + aData, L i)] else []) g g'
 
 /-! ## States -/
 

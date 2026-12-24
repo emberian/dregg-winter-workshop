@@ -6,7 +6,7 @@ import SolanaLift.Vault.Accounts
 
 `Did` is all that anybody else's books have to know of a handler's run, of one account: it is as it was and has no less, or nothing was in it (`left`); it was this program's under a name, and still is or is
 nobody's now (`kept`); it was nobody's and was made under a name (`made`); of these two a vault's record has no less than it had, and one that was made has lamports; or it was given to this program, or by it, and has no data (`given`, `back`); or it became a check (`check`), or an account of claims, or was one
-(`claims`), and only an instruction of those does that.
+(`claims`), and only an instruction of those does that; or it is another program's and was, as a token account that a call changed (`others`).
 A name of a vault's record comes with the vault: `AtName`.
 
 `foot_after` reads that off the last state of a handler, for all accounts of the transaction, by a check that is decided (`tidy`). `Setting` is what the runtime does for a run.
@@ -46,6 +46,7 @@ inductive Did (x y : Acc) : Prop where
   | back (own : x.own I) (none_ : x.len = 0) (after : y.nobodys ∨ y.len = 0)
   | check (own : x.own I) (zero : x.w 0 = some 0) (own' : y.own I) (tag : y.w 0 = some Settle.checkTag) (told : T y)
   | claims (by_ : ByClaims x.g) (own : x.own I) (was : x.w 0 = some 0 ∨ x.w 0 = some Settle.claimsTag) (after : y.nobodys ∨ y.own I ∧ y.w 0 = some Settle.claimsTag)
+  | others (no : ¬ x.own I) (some_ : ¬ x.nobodys) (still : ¬ y.own I)
 end
 
 /-- What the runtime does for a run from `g` to `g'`; the vault is account `v`. -/
@@ -73,7 +74,7 @@ def kinds : List Kind := [.entry, .batch, .places, .went]
 /-- The names of this program's records that are at none of a vault's numbered addresses. -/
 def otherNames : List UInt64 := [vaultTag_, Settle.checkTag, shellTag]
 /-- Those that a handler makes at such an address. -/
-def strangeNames : List UInt64 := [Kit.word "JSP2REV1", shellTag]
+def strangeNames : List UInt64 := [Kit.word "JSP2REV1", shellTag, Kit.word "SSQMOVER"]
 
 theorem kinds_all (t : Kind) : t ∈ kinds := by cases t <;> simp [kinds]
 theorem names_check : (kinds.all fun t => (0 :: otherNames ++ strangeNames).all fun u => Kit.word t.tag != u) = true := by decide +kernel
@@ -83,7 +84,7 @@ theorem tags_apart (t u : Kind) (e : Kit.word t.tag = Kit.word u.tag) : t = u :=
   rcases Bool.or_eq_true_iff.1 (List.all_eq_true.mp (List.all_eq_true.mp tags_check t (kinds_all t)) u (kinds_all u)) with h | h
   · exact of_decide_eq_true h
   · exact absurd e (bne_iff_ne.1 h)
-theorem others_apart : vaultTag_ ≠ Settle.checkTag ∧ vaultTag_ ≠ shellTag ∧ Settle.checkTag ≠ shellTag ∧ Kit.word "JSP2REV1" ≠ vaultTag_ ∧ Kit.word "JSP2REV1" ≠ Settle.checkTag := by decide +kernel
+theorem others_apart : vaultTag_ ≠ Settle.checkTag ∧ vaultTag_ ≠ shellTag ∧ Settle.checkTag ≠ shellTag ∧ Kit.word "JSP2REV1" ≠ vaultTag_ ∧ Kit.word "JSP2REV1" ≠ Settle.checkTag ∧ Kit.word "SSQMOVER" ≠ vaultTag_ ∧ Kit.word "SSQMOVER" ≠ Settle.checkTag := by decide +kernel
 
 theorem claims_apart : Settle.claimsTag ≠ vaultTag_ ∧ Settle.claimsTag ≠ Settle.checkTag := by decide +kernel
 theorem claims_check : (0 :: otherNames ++ strangeNames).all (· != Settle.claimsTag) = true ∧ (kinds.all fun t => Kit.word t.tag != Settle.claimsTag) = true := by decide +kernel
@@ -162,8 +163,13 @@ def lamKept (r : Nat) (o : Trail) : Bool := Sym.look .b8 r aLamports o.at_.sym.c
 /-- And under a name that no vault's address is of. -/
 def strange (r : Nat) (o : Trail) : Bool := (o.evs.any fun e => ownBy r e o) && match Sym.look .b8 r (aData + 0) o.at_.sym.cells with | some (.lit u) => strangeNames.contains u | _ => false
 
-/-- The vault itself, in place `v`, or a shell. -/
-def familiar (v r : Nat) (o : Trail) : Bool := (r == v && named r vaultTag_ o && headKept r o && lenKept r o) || (named r shellTag o && (headKept r o || gone_ r o))
+/-- Its owner is what it was, and was another program. -/
+def alien (r : Nat) (o : Trail) : Bool :=
+  (List.range 4).all (fun j => Sym.look .b8 r (aOwner + 8 * j) o.at_.sym.cells = some (.old .b8 r (aOwner + 8 * j))) &&
+  decide (((List.range 4).map fun j => (⟨.ne, .old .b8 r (aOwner + 8 * j), .old .b8 rProg (8 * j), true⟩ : Fact)) ∈ o.at_.sym.facts) &&
+  decide (((List.range 4).map fun j => (⟨.ne, .old .b8 r (aOwner + 8 * j), .lit 0, true⟩ : Fact)) ∈ o.at_.sym.facts)
+/-- The vault itself, in place `v`, or a shell; or an account of another program. -/
+def familiar (v r : Nat) (o : Trail) : Bool := (r == v && named r vaultTag_ o && headKept r o && lenKept r o) || (named r shellTag o && (headKept r o || gone_ r o)) || alien r o
 
 /-- **What is asked of each state that a handler comes to**, of the accounts that it writes: `spec` are those that it says more of itself. -/
 def tidy (v : Nat) (Ks : List Nat) (who : Nat → Nat) (spec : Nat → Trail → Bool) (o : Trail) : Bool :=
@@ -212,6 +218,28 @@ theorem headKept_ok (h : headKept (j + 1) o = true) (own : (Acc.mk g (A j)).own 
   simp only [headKept, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq] at h
   obtain ⟨y, a, b⟩ := own
   exact ⟨⟨y, fun i hi => (p.same W B H (by simp only [aOwner]; omega) (h.1 i hi)).trans (a i hi), b⟩, (p.same W B H (by decide) h.2).trans tag⟩
+
+omit W B H p in
+theorem ne_clause {U' : List Nat} (H : Holds ε U' o.at_.sym g') {a b : Nat → V} (h : ((List.range 4).map fun j => (⟨.ne, a j, b j, true⟩ : Fact)) ∈ o.at_.sym.facts) : ∃ i, i < 4 ∧ (a i).val ε ≠ (b i).val ε := by
+  obtain ⟨f, hf, q⟩ := H.facts _ h
+  obtain ⟨i, hi, rfl⟩ := List.mem_map.1 hf
+  exact ⟨i, List.mem_range.1 hi, by simpa [Fact.holds, evalJcc64] using q⟩
+
+/-- **Another program's account is none of this one's**, before the run and after it, nor was it nobody's. -/
+theorem alien_ok (h : alien (j + 1) o = true) : ¬ (Acc.mk g (A j)).own (progOf g D l) ∧ ¬ (Acc.mk g (A j)).nobodys ∧ ¬ (Acc.mk g' (A j)).own (progOf g D l) := by
+  simp only [alien, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq] at h
+  obtain ⟨⟨h1, h2⟩, h3⟩ := h
+  have ow : ∀ {i}, i < 4 → aOwner + 8 * i + 8 ≤ 10328 := fun hi => by simp only [aOwner]; omega
+  have no : ¬ (Acc.mk g (A j)).own (progOf g D l) := fun q => by
+    obtain ⟨i, hi, n⟩ := ne_clause H h2
+    obtain ⟨y, hy⟩ := W.prog B hi
+    have e1 := p.old W B (ow hi)
+    refine n (((own_iff W B p.lt).1 q i hi _ e1 y hy).trans ?_)
+    show y = (ε.g0.load .b8 (ε.at_ rProg (8 * i))).getD 0
+    rw [p.start, p.atp, show g.load .b8 _ = _ from hy]; rfl
+  refine ⟨no, fun q => ?_, fun ⟨y, a, b⟩ => no ⟨y, fun i hi => (p.same W B H (ow hi) (h1 i hi)).symm.trans (a i hi), b⟩⟩
+  obtain ⟨i, hi, n⟩ := ne_clause H h3
+  exact n (Option.some.inj ((p.old W B (ow hi)).symm.trans (q i hi)))
 
 theorem lenKept_ok (h : lenKept (j + 1) o = true) : (Acc.mk g' (A j)).len = (Acc.mk g (A j)).len := by
   unfold Acc.len Acc.hw; rw [p.same W B H (by decide) (of_decide_eq_true h)]
@@ -362,6 +390,10 @@ theorem foot_after (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat} 
     · simp only [Bool.or_eq_true] at s
       rcases s with (s | s) | s
       · simp only [familiar, Bool.or_eq_true, Bool.and_eq_true] at s
+        rcases s with s | al
+        rotate_left
+        · obtain ⟨a1, a2, a3⟩ := alien_ok W B H p al
+          exact .others a1 a2 a3
         rcases s with ⟨⟨⟨e, n⟩, k⟩, ln⟩ | ⟨n, k⟩
         · obtain rfl : j = who v := by have := eq_of_beq e; omega
           obtain ⟨own, tag⟩ := named_ok W B H e0 eb p.lt n
@@ -377,9 +409,10 @@ theorem foot_after (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat} 
       · obtain ⟨no, own, u, hu, tag⟩ := strange_ok W B H p hP evs s
         have : u ≠ vaultTag_ ∧ u ≠ Settle.checkTag := by
           simp only [strangeNames, List.mem_cons, List.not_mem_nil, or_false] at hu
-          rcases hu with rfl | rfl
-          · exact others_apart.2.2.2
+          rcases hu with rfl | rfl | rfl
+          · exact ⟨others_apart.2.2.2.1, others_apart.2.2.2.2.1⟩
           · exact ⟨others_apart.2.1.symm, others_apart.2.2.1.symm⟩
+          · exact others_apart.2.2.2.2.2
         have mem : u ∈ 0 :: otherNames ++ strangeNames := by simp only [List.mem_append]; exact .inr hu
         exact .made u no own tag (.other mem this.1) this.2 (unkind mem)
       · exact h j hj wj s

@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Vault.CallsKept
 import SolanaLift.Vault.EntriesKept
 import SolanaLift.Vault.LeftKept
 import SolanaLift.Vault.OpenKept
@@ -6,6 +7,7 @@ import SolanaLift.Vault.PaidKept
 import SolanaLift.Vault.ProgramLife
 import SolanaLift.Vault.SettledKept
 import SolanaLift.Shown.Foot
+import SolanaLift.Vault.TokensKept
 import SolanaLift.Vault.ToldKept
 
 /-!
@@ -278,6 +280,7 @@ theorem did_spares {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (bx : x.a < 2 ^
     · rcases after with n | ⟨-, z⟩
       · exact absurd v.own (n.not_own nz)
       · exact absurd (Option.some.inj (z.symm.trans v.tag)) claims_apart.1
+  | others no some_ still => exact ⟨fun r => Rec.alien r no some_, fun _ n => absurd n some_, fun _ v _ => absurd v.own no, fun _ v => absurd v.own still⟩
 
 /-- A check that the program has afterwards was told some exits, if that was so before. -/
 theorem did_checks {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (tl : ∀ {x y : Acc}, x.Like y → Tx x → Tx y) (d : Did S' Tx I V' k x y) (h : x.own I → x.w 0 = some Settle.checkTag → Tx x)
@@ -300,6 +303,7 @@ theorem did_checks {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (tl : ∀ {x y 
     rcases after with n | ⟨-, z⟩
     · exact absurd own' (n.not_own nz)
     · exact absurd (Option.some.inj (z.symm.trans tag')) claims_apart.2
+  | others no some_ still => exact absurd own' still
 
 /-- **An account of claims after a run of any other instruction was one before, with the same data.** -/
 theorem did_claims {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (d : Did S' Tx I V' k x y) (no : ¬ ByClaims x.g) (own' : y.own I) (tag' : y.w 0 = some Settle.claimsTag) (long : 8 ≤ y.len) : x.own I ∧ x.Like y := by
@@ -317,6 +321,7 @@ theorem did_claims {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (d : Did S' Tx 
     · omega
   | check own zero own'' tag told => exact absurd (Option.some.inj (tag'.symm.trans tag)) claims_apart.2
   | claims by_ own was after => exact absurd by_ no
+  | others no' some_ still => exact absurd own' still
 
 /-- **An account at the address of a record has lamports after a run**, if it had some when it was this program's before. -/
 theorem did_paid {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (price : Priced S') (d : Did S' Tx I V' k x y) {t : Kind} (was : x.own I → x.w 0 = some (Kit.word t.tag) ∧ x.len ≠ 0 ∧ Funded x)
@@ -345,6 +350,7 @@ theorem did_paid {S' : Runtime} {V' : Dg} (nz : I ≠ Dg.zero) (price : Priced S
     rcases was' with z | z
     · exact absurd (Option.some.inj ((was own).1.symm.trans z)) (names_apart t 0 (by simp))
     · exact absurd (Option.some.inj ((was own).1.symm.trans z)) (claims_kind t)
+  | others no some_ still => exact absurd o still
 
 /-- Less than eight bytes make no name. -/
 theorem no_name {u : UInt64} (h : u.toNat < 2 ^ 56) : u ≠ Settle.checkTag := fun e => by
@@ -544,13 +550,14 @@ theorem vault_stays {S : Runtime} (nz : I ≠ Dg.zero) (d : Did S Tx I V V x y) 
     rcases was with z | z
     · exact absurd (Option.some.inj (z.symm.trans iv.tag)) (by decide +kernel)
     · exact absurd (Option.some.inj (z.symm.trans iv.tag)) claims_apart.1
+  | others no some_ still => exact absurd iv.own no
 end
 
 /-- The instructions: with a vault that was open before, the one that begins one, three without, and those of the claims, which have none. -/
 theorem sorts : ∀ x ∈ handlers, (∃ v, (x.1, v) ∈ onVault) ∨ x = (Life.opOpen, Life.open_) ∨ x = (Settle.opCheckClose, Settle.checkClose) ∨ x = (Settle.opTakeCheck, Settle.take) ∨ x = (Crossing.opBack, Crossing.back) ∨ x ∈ Shown.handled := by
   intro x hx
   simp only [handlers, List.mem_cons] at hx
-  rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | hx
+  rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | hx
   all_goals first
     | exact .inr (.inl rfl)
     | exact .inr (.inr (.inl rfl))
@@ -867,7 +874,7 @@ theorem every_handler (nb : ¬ Broken turbo Q) : Handled (WasTold K) K Q N where
   kept {S} T Y hK vault {op v s} hv hs ne := by
     have at_ : ∀ {k : Nat}, (op, k) ∈ onVault → v = k := fun h => one_vault _ hv _ h rfl
     simp only [handlers, List.mem_cons, Prod.mk.injEq] at hs
-    rcases hs with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | hs
+    rcases hs with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | hs
     · exfalso; exact absurd rfl ((by decide : ∀ x ∈ onVault, x.1 ≠ Life.opOpen) _ hv)
     · obtain rfl := at_ (k := 1) (by decide); handler (deposit_kept T Y)
     · exfalso; exact ne rfl
@@ -892,6 +899,9 @@ theorem every_handler (nb : ¬ Broken turbo Q) : Handled (WasTold K) K Q N where
     · exfalso; exact absurd rfl ((by decide : ∀ x ∈ onVault, x.1 ≠ Crossing.opBack) _ hv)
     · obtain rfl := at_ (k := 1) (by decide); handler (home_kept T Y nb)
     · obtain rfl := at_ (k := 0) (by decide); handler (crossing_reclaim_kept T Y)
+    · obtain rfl := at_ (k := 0) (by decide); handler (read_kept T Y)
+    · obtain rfl := at_ (k := 1) (by decide); handler (mover_kept T Y)
+    · obtain rfl := at_ (k := 3) (by decide); handler (fetch_kept T Y)
     · exfalso; exact absurd (List.mem_map_of_mem (f := (·.1)) hs) ((by decide : ∀ x ∈ onVault, x.1 ∉ Shown.handled.map (·.1)) _ hv)
 
 /-- **The closed world of the program**, with no premise about a handler. `Q` are the blocks that the ledger's own hash was asked of. The theorem is for every such `Q`, so read it of the finitely many that the

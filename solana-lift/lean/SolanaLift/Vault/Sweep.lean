@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Vault.Bounds
+import SolanaLift.Vault.TokenCalls
 
 /-!
 # Running a handler through its loops
@@ -9,7 +9,7 @@ import SolanaLift.Vault.Bounds
 * a loop, a branch whose two ways come together again, or a piece of the text whose words are not needed after it, is run once from a state that forgets what it may write (`Join`), and must write no more than that;
 * a write at an index is one somewhere in the bytes that the index can reach (`wide`);
 * a word that is not known gets a name when it is stored, and after that it is one word (`Sym.give`);
-* a transfer, and the hash of long data, are gone through as the other calls are.
+* a transfer, a call of a token program, and the hash of long data, are gone through as the other calls are.
 
 `sweep_sound`: the memory that a handler ends with is one of the states that the run comes to.
 -/
@@ -134,8 +134,15 @@ def selfPaid (cells : List Cell) : Bool := match Sym.look .b8 0 (cPayer - heap) 
   | some x, some y => decide (x = y)
   | _, _ => false
 
-/-- One of the facts `l` says of a word that it is another constant than one of `fs` does, or that it is not itself. -/
-def clash (l fs : List (List Fact)) : Bool := l.any fun c => match c with
+/-- `fs` has that the two words are the same, and the fact says that they are not. -/
+def refuted (fs : List (List Fact)) : Fact → Bool
+  | ⟨.ne, u, v, true⟩ => fs.any fun m => match m with
+    | [⟨.eq, x, y, true⟩] => decide (x = u ∧ y = v)
+    | _ => false
+  | _ => false
+
+/-- One of the facts `l` says of a word that it is another constant than one of `fs` does, or that it is not itself; or of words that they are not all the same, which `fs` says that they are. -/
+def clash (l fs : List (List Fact)) : Bool := l.any fun c => c.all (refuted fs) || match c with
   | [⟨.ne, u, v, true⟩] => decide (u = v)
   | [⟨.eq, v, .lit x, true⟩] => fs.any fun m => match m with
     | [⟨.eq, u, .lit y, true⟩] => x != y && decide (u = v)
@@ -205,6 +212,9 @@ def sweep (U : List Nat) (J : List Join) : Nat → Trail → Option (List Trail)
           let b := b.learn U; if clash (b.at_.sym.facts.take 2) (b.at_.sym.facts.drop 2) then some [] else sweep U J n b
       else (statements[f]?).bind fun b => go s (b :: k)
     | .sys name args :: k =>
+      match (tokenCall? name args).bind (tokenOf U s) with
+      | some outs => go (s.lose outs) k
+      | none =>
       if Stm.sys name args = transferCall then
         (toMove U s.cells).bind fun (p, t, v) =>
           let s' := s.lose (moveOuts p t)
@@ -736,10 +746,27 @@ theorem next_tight {a b : Trail} (h : next U a = some b) (t : a.tight = true) : 
         · cases hb
       · cases hb
 
+theorem refuted_no {fs : List (List Fact)} (h2 : ∀ c ∈ fs, ∃ f ∈ c, f.holds ε) {f : Fact} (h : refuted fs f = true) (a : f.holds ε) : False := by
+  unfold refuted at h
+  split at h
+  · rename_i u v
+    obtain ⟨m, hm, h⟩ := List.any_eq_true.1 h
+    split at h
+    · obtain ⟨rfl, rfl⟩ := of_decide_eq_true h
+      obtain ⟨f, hf, b⟩ := h2 _ hm
+      cases List.mem_singleton.1 hf
+      simp only [Fact.holds, evalJcc64, beq_iff_eq, bne_iff_ne] at a b
+      exact a b
+    · cases h
+  · cases h
+
 theorem clash_no {l : List (List Fact)} (h1 : ∀ c ∈ l, ∃ f ∈ c, f.holds ε) (h2 : ∀ c ∈ s.facts, ∃ f ∈ c, f.holds ε) : clash l s.facts = false := by
   rw [Bool.eq_false_iff]
   intro h
   obtain ⟨c, hc, h⟩ := List.any_eq_true.1 h
+  rcases Bool.or_eq_true_iff.1 h with h | h
+  · obtain ⟨f, hf, a⟩ := h1 _ hc
+    exact refuted_no h2 (List.all_eq_true.mp h f hf) a
   split at h
   · have := of_decide_eq_true h; subst this
     obtain ⟨f, hf, a⟩ := h1 _ hc
@@ -1247,6 +1274,13 @@ theorem sweep_sound (T : Tidy' S) (Y : SystemDoes S) {J : List Join} : ∀ (n : 
           exact go h (Nat.le_refl _) sc H (r.called hb)
     · -- A call of the runtime.
       rename_i name args k
+      split at h
+      · rename_i os ho
+        simp only [Option.bind_eq_some_iff] at ho
+        obtain ⟨n', hn, ho⟩ := ho
+        obtain ⟨vs, m, hv, hs, r⟩ := r.sys
+        obtain ⟨fit, K⟩ := token_ok Y H gd.long gd.low hn ho hv hs
+        exact go h (Nat.le_refl _) (lose_scoped sc) (H.lose fit K) r
       split at h
       · rename_i et
         rw [et] at r

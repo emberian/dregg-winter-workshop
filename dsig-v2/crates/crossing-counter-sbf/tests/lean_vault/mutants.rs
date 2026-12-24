@@ -54,7 +54,7 @@ pub fn mutants(name: &str, make: fn() -> Case, n: usize) {
     keys.sort();
     keys.dedup();
     // What the transaction may change is laid out afresh for each. The runtime's own accounts stay.
-    let own: Vec<(Address, Account)> = keys.iter().filter(|k| ![PROGRAM, SYSTEM, sealed::INSTRUCTIONS].contains(k)).map(|k| (*k, c.b.get(k))).collect();
+    let own: Vec<(Address, Account)> = keys.iter().filter(|k| ![PROGRAM, SYSTEM, sealed::INSTRUCTIONS, Address::new_from_array(dsig_solana_wire::claim_run::TOKEN)].contains(k)).map(|k| (*k, c.b.get(k))).collect();
     let mut rng = Rng(name.bytes().fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)));
     let (mut taken, mut refused) = (0, 0);
     for i in 0..n {
@@ -414,6 +414,35 @@ fn going_on_with_a_check() -> Case {
     plain(b, accounts, data)
 }
 
+fn sending_tokens() -> Case {
+    let b = tokens::new(dsig_solana_wire::claim_run::TOKEN);
+    let accounts = tokens::sending(&b, dsig_solana_wire::claim_run::TOKEN);
+    Case { signers: vec![crossing::alice()], ..plain(b, accounts, vec![SEND_TOKEN]) }
+}
+fn fetching_tokens() -> Case {
+    let b = tokens::home();
+    let accounts = tokens::fetching(&b, dsig_solana_wire::claim_run::TOKEN);
+    plain(b, accounts, vec![FETCH_TOKEN])
+}
+fn reading_an_account() -> Case {
+    let (b, data, _) = calls::an_account();
+    let accounts = vec![ro(b.vault)];
+    plain(b, accounts, data)
+}
+fn reading_what_ran() -> Case {
+    let (b, data, _) = calls::done(3);
+    let accounts = vec![ro(b.vault)];
+    plain(b, accounts, data)
+}
+fn a_program_crossing() -> Case {
+    let (b, accounts, data) = calls::moving();
+    plain(b, accounts, data)
+}
+fn a_program_of_the_ledger_crossing() -> Case {
+    let (b, accounts, data) = calls::moving_by_the_ledger();
+    plain(b, accounts, data)
+}
+
 macro_rules! each {
     ($($f:ident $n:expr;)*) => { $(#[test] fn $f() { mutants(stringify!($f), super::$f, $n) })* };
 }
@@ -422,5 +451,6 @@ mod each {
     each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; escaping_from_below 250; reclaiming 700;
         opening 700; depositing 700; calling 700; claiming 700; paying_the_settler 700; freezing 700; giving_a_deposit_back 700; closing_a_record 700; leaving 400; handing_over 700;
         a_last_proofs_word_taken 700; telling_deposits 700; telling_exits 700; making_it_the_vaults 700; closing_a_check 700; settling_by_a_committee 700; settling_by_stakers 700; settling_entries 700;
-        opening_a_check 700; writing_a_proof 700; going_on_with_a_check 700; }
+        opening_a_check 700; writing_a_proof 700; going_on_with_a_check 700;
+        sending_tokens 700; fetching_tokens 700; reading_an_account 250; reading_what_ran 250; a_program_crossing 700; a_program_of_the_ledger_crossing 700; }
 }
