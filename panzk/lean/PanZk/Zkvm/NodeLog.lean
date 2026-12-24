@@ -4,11 +4,12 @@
 
 A sequencer and a member of the committee write down what they sign before they send it (`solana-squared-node`, `wal.rs`). A record is a frame: four bytes of magic, the length of
 its payload, its number, a checksum of number and payload, and the payload. An append is durable before the next begins. So when the machine stops, everything but the last append is on
-the disk whole, and of that one a part may be missing: the file ends early, or it has its new length and zeros where the data did not arrive.
+the disk whole, and of that one any blocks may be missing, in the middle too: the file ends early, or it has zeros where the data did not arrive.
 
-`scan` is that file's `scan`. `reads_after_a_power_cut`: whatever of these was left of the last append, the log reads, and it has every record before it.
+`scan` is that file's `scan`. `reads_after_a_power_cut`: whatever was left of the last append (`Left`), the log reads, and it has every record before it.
 
-What it takes is `Unforged`: that no damaged frame passes for a whole one, at its beginning or, with a later number, inside. That is what the checksum is for. It has no key, so a stranger
+What it takes of the disk is that it writes in blocks no shorter than a header, 24 bytes, each of which arrives or does not (`Left.of_blocks`; a sector has 512). With single bytes missing it is false:
+`tooth_single_bytes`. The other thing that it takes is `Unforged`: that no damaged frame passes for a whole one, at its beginning or, with a later number, inside. That is what the checksum is for. It has no key, so a stranger
 whose bytes are in a frame can make the second half false; the reader may then call the log damaged. And it is of a power cut alone: a length that a disk's error made larger, in the
 middle of a log, is taken for an unfinished append, and what follows it is lost.
 What a payload says is not modelled: here every payload is a record.
@@ -40,15 +41,19 @@ theorem val_le : ∀ n x, x < 256 ^ n → val (le n x) = x
 
 def zeros (n : Nat) : Bytes := List.replicate n 0
 
-theorem val_cut : ∀ (a : Bytes) (j m : Nat), val (a.take j ++ zeros m) ≤ val a
-  | a, 0, m => by
-    have : val (zeros m) = 0 := by
-      induction m with
-      | zero => rfl
-      | succ m ih => simp only [zeros, List.replicate_succ, val] at ih ⊢; simp [ih]
-    simp [this]
-  | [], j + 1, m => by have := val_cut [] 0 m; simpa using this
-  | b :: a, j + 1, m => by have := val_cut a j m; simp only [List.take_succ_cons, List.cons_append, val]; omega
+/-- Numbers with smaller bytes are smaller. -/
+theorem val_mono : ∀ (a b : Bytes), (∀ i : Nat, (a[i]?.getD (0 : UInt8)).toNat ≤ (b[i]?.getD (0 : UInt8)).toNat) → val a ≤ val b
+  | [], _, _ => Nat.zero_le _
+  | x :: a, [], h => by
+    have h0 := h 0
+    have := val_mono a [] fun i => by simpa using h (i + 1)
+    simp only [List.getElem?_cons_zero, List.getElem?_nil, Option.getD_some, Option.getD_none, UInt8.toNat_zero, val] at h0 this ⊢
+    omega
+  | x :: a, y :: b, h => by
+    have h0 := h 0
+    have := val_mono a b fun i => by simpa using h (i + 1)
+    simp only [List.getElem?_cons_zero, Option.getD_some, val] at h0 ⊢
+    omega
 
 def magic : Bytes := [0x53, 0x53, 0x51, 0x57]
 
@@ -144,11 +149,40 @@ theorem scan_log : ∀ (l : List Bytes) (n : Nat) (t : Bytes), (∀ p ∈ l, p.l
 
 /-! ## What a power cut leaves -/
 
-/-- What may be there of the append `f`: it ends early, or it has its length and zeros at its end or at its beginning. -/
-inductive Left (f : Bytes) : Bytes → Prop
-  | short (k : Nat) : Left f (f.take k)
-  | tail (k : Nat) : k ≤ f.length → Left f (f.take k ++ zeros (f.length - k))
-  | front (k : Nat) : k ≤ f.length → Left f (zeros k ++ f.drop k)
+/-- **What may be there of the append `f`**: it may end early, and each byte is there (`here`) or reads as zero. What arrived and what did not lie in stretches: in any 24 bytes, as many as a header has, one
+goes over into the other once at most. -/
+structure Left (f r : Bytes) : Prop where
+  shorter : r.length ≤ f.length
+  part : ∃ here : Nat → Bool, (∀ i, i < r.length → r[i]? = if here i then f[i]? else some 0) ∧
+    ∀ i j k, i < j → j < k → k < i + 24 → here i = here k → here j = here i
+
+/-- **Any blocks may be missing.** A disk that writes blocks of `s` bytes, no fewer than 24, each whole or not at all and in any order, leaves that of an append, wherever in the file (`at_`) it began. -/
+theorem Left.of_blocks {f r : Bytes} (s at_ : Nat) (large : 24 ≤ s) (shorter : r.length ≤ f.length) (block : Nat → Bool)
+    (is : ∀ i, i < r.length → r[i]? = if block ((at_ + i) / s) then f[i]? else some 0) : Left f r := by
+  refine ⟨shorter, fun i => block ((at_ + i) / s), is, fun i j k ij jk near same => ?_⟩
+  have pos : 0 < s := by omega
+  have a : (at_ + i) / s ≤ (at_ + j) / s := Nat.div_le_div_right (by omega)
+  have b : (at_ + j) / s ≤ (at_ + k) / s := Nat.div_le_div_right (by omega)
+  have c : (at_ + k) / s ≤ (at_ + i) / s + 1 := by
+    rw [← Nat.add_div_right _ pos]; exact Nat.div_le_div_right (by omega)
+  show block _ = block _
+  rcases Nat.lt_or_ge ((at_ + i) / s) ((at_ + j) / s) with h | h
+  · rw [show (at_ + j) / s = (at_ + k) / s by omega]; exact same.symm
+  · rw [show (at_ + j) / s = (at_ + i) / s by omega]
+
+/-- It ends early, at any byte. -/
+theorem Left.short (f : Bytes) (k : Nat) : Left f (f.take k) :=
+  ⟨by rw [List.length_take]; omega, fun _ => true, fun i h => by rw [List.length_take] at h; rw [List.getElem?_take, ite_eq_left (by omega), ite_eq_left rfl], fun _ _ _ _ _ _ _ => rfl⟩
+
+/-- It has its length, and zeros from any byte on. -/
+theorem Left.tail (f : Bytes) (k : Nat) (le : k ≤ f.length) : Left f (f.take k ++ zeros (f.length - k)) := by
+  refine ⟨by simp only [List.length_append, List.length_take, zeros, List.length_replicate]; omega, fun i => decide (i < k), fun i h => ?_, fun i j l ij jl _ same => ?_⟩
+  · simp only [List.length_append, List.length_take, zeros, List.length_replicate] at h
+    simp only [zeros, List.getElem?_append, List.length_take, List.getElem?_take, List.getElem?_replicate, decide_eq_true_eq]
+    by_cases hi : i < k
+    · rw [ite_eq_left (by omega), ite_eq_left hi, ite_eq_left hi]
+    · rw [ite_eq_right (by omega), ite_eq_right hi, ite_eq_left (by omega)]
+  · simp only [decide_eq_decide] at same ⊢; omega
 
 /-- Nothing in `r` passes for a whole frame that is not one: not at its beginning, nor inside with a later number than `n`. -/
 def Unforged (C : Sum) (n : Nat) (r : Bytes) : Prop := ¬Whole C r ∧ ¬GoesOn C r n
@@ -174,14 +208,6 @@ theorem cut_at_end {n : Nat} {r : Bytes} (u : Unforged C n r) (is : r.take 4 = m
   have bad : sumOf r ≠ C.of (numberOf r) (payloadOf r) := fun e => u.1 ⟨is, by omega, e⟩
   rw [ite_eq_left bad, ite_eq_left (Or.inl (by omega))]
 
-theorem take_take_append {f z : Bytes} {k a b : Nat} (h : a + b ≤ k) (l : k ≤ f.length) : ((f.take k ++ z).drop a).take b = (f.drop a).take b := by
-  apply List.ext_getElem?
-  intro i
-  simp only [List.getElem?_take, List.getElem?_drop, List.getElem?_append, List.length_take]
-  by_cases hi : i < b
-  · rw [ite_eq_left hi, ite_eq_left hi, ite_eq_left (by omega), ite_eq_left (by omega)]
-  · rw [ite_eq_right hi, ite_eq_right hi]
-
 /-- What is left of an append reads as nothing, unless it is all there. -/
 theorem left_reads {n : Nat} {p r : Bytes} (small : p.length ≤ most) (left : Left (frame C n p) r) (u : r ≠ frame C n p → Unforged C n r) :
     r = frame C n p ∨ scan C n r = some [] := by
@@ -193,49 +219,73 @@ theorem left_reads {n : Nat} {p r : Bytes} (small : p.length ≤ most) (left : L
   have len := head_len (C := C) n [] small
   have mag := head_magic (C := C) n p []
   rw [List.append_nil] at len mag
-  cases left with
-  | short k =>
-    have less : k < (frame C n p).length := Nat.lt_of_not_le fun h => same (List.take_of_length_le h)
-    by_cases tiny : k < 24
-    · rw [scan, dite_eq_left (by rw [List.length_take]; omega)]
-    · have f4 := take_take_append (f := frame C n p) (z := []) (k := k) (a := 0) (b := 4) (by omega) (by omega)
-      have f8 := take_take_append (f := frame C n p) (z := []) (k := k) (a := 4) (b := 4) (by omega) (by omega)
-      simp only [List.append_nil, List.drop_zero] at f4 f8
-      have l : lenOf ((frame C n p).take k) = p.length := by rw [lenOf, f8]; exact len
-      exact cut_at_end u (f4.trans mag) (by rw [l]; exact small) (by rw [l, List.length_take]; omega)
-  | tail k le =>
-    by_cases head : 8 ≤ k
-    · have f4 := take_take_append (f := frame C n p) (z := zeros ((frame C n p).length - k)) (k := k) (a := 0) (b := 4) (by omega) le
-      have f8 := take_take_append (f := frame C n p) (z := zeros ((frame C n p).length - k)) (k := k) (a := 4) (b := 4) (by omega) le
-      simp only [List.drop_zero] at f4
-      have l : lenOf ((frame C n p).take k ++ zeros ((frame C n p).length - k)) = p.length := by rw [lenOf, f8]; exact len
-      refine cut_at_end u (f4.trans mag) (by rw [l]; exact small) ?_
-      rw [l, List.length_append, List.length_take, zeros, List.length_replicate]; omega
-    · refine cut_holed u (Or.inr ?_) fun _ => ?_
-      · apply List.ext_getElem?
-        intro i
-        simp only [sumOf, zeros, List.getElem?_take, List.getElem?_drop, List.getElem?_append, List.length_take, List.getElem?_replicate]
-        by_cases hi : i < 8
-        · rw [ite_eq_left hi, ite_eq_right (by omega), ite_eq_left (by omega), ite_eq_left hi]
-        · rw [ite_eq_right hi, ite_eq_right hi]
-      · refine Nat.le_trans ?_ (len ▸ small)
-        have : ((((frame C n p).take k ++ zeros ((frame C n p).length - k))).drop 4).take 4 = (((frame C n p).drop 4).take 4).take (k - 4) ++ zeros (4 - (k - 4)) := by
-          apply List.ext_getElem?
-          intro i
-          simp only [zeros, List.getElem?_take, List.getElem?_drop, List.getElem?_append, List.length_take, List.length_drop, List.getElem?_replicate]
-          by_cases hi : i < 4
-          · by_cases hk : i < k - 4
-            · rw [ite_eq_left hi, ite_eq_left (by omega), ite_eq_left (by omega), ite_eq_left (by omega), ite_eq_left hk, ite_eq_left hi]
-            · rw [ite_eq_left hi, ite_eq_right (by omega), ite_eq_left (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
-          · rw [ite_eq_right hi, ite_eq_right (by omega), ite_eq_right (by omega)]
-        rw [lenOf, this]
-        exact val_cut _ _ _
-  | front k le =>
-    cases k with
-    | zero => exact absurd (by simp [zeros]) same
-    | succ k => exact cut_holed u (Or.inl (by simp [zeros, List.replicate_succ])) fun is => by simp [zeros, List.replicate_succ, magic] at is
+  obtain ⟨shorter, here, is, once⟩ := left
+  by_cases tiny : r.length < 24
+  · rw [scan, dite_eq_left tiny]
+  by_cases h0 : here 0 = true
+  · by_cases h7 : here 7 = true
+    · -- The magic and the length are there, so the frame is known to end where the file does.
+      have all : ∀ i, i < 8 → r[i]? = (frame C n p)[i]? := fun i hi => by
+        have : here i = true := by
+          by_cases a : i = 0
+          · rw [a]; exact h0
+          by_cases b : i = 7
+          · rw [b]; exact h7
+          · rw [once 0 i 7 (by omega) (by omega) (by omega) (h0.trans h7.symm)]; exact h0
+        rw [is i (by omega), ite_eq_left this]
+      have f4 : r.take 4 = (frame C n p).take 4 := by
+        apply List.ext_getElem?; intro i
+        rw [List.getElem?_take, List.getElem?_take]
+        split
+        · exact all i (by omega)
+        · rfl
+      have l : lenOf r = p.length := by
+        rw [← len, lenOf, lenOf]; congr 1
+        apply List.ext_getElem?; intro i
+        rw [List.getElem?_take, List.getElem?_take]
+        split
+        · rw [List.getElem?_drop, List.getElem?_drop]; exact all _ (by omega)
+        · rfl
+      exact cut_at_end u (f4.trans mag) (by rw [l]; exact small) (by rw [l]; omega)
+    · -- The checksum is not.
+      have none_ : ∀ i, 16 ≤ i → i < 24 → r[i]? = some 0 := fun i a b => by
+        have : ¬ here i = true := fun h => h7 ((once 0 7 i (by omega) (by omega) (by omega) (h0.trans h.symm)).trans h0)
+        rw [is i (by omega), ite_eq_right this]
+      refine cut_holed u (Or.inr ?_) fun _ => ?_
+      · apply List.ext_getElem?; intro i
+        rw [sumOf, zeros, List.getElem?_take, List.getElem?_replicate]
+        split
+        · rw [List.getElem?_drop]; exact none_ _ (by omega) (by omega)
+        · rfl
+      · refine Nat.le_trans (val_mono _ _ fun i => ?_) (len ▸ small)
+        simp only [List.getElem?_take, List.getElem?_drop]
+        by_cases hi : i < 4
+        · rw [ite_eq_left hi, ite_eq_left hi, is (4 + i) (by omega)]
+          split
+          · exact Nat.le_refl _
+          · exact Nat.zero_le _
+        · rw [ite_eq_right hi, ite_eq_right hi]; exact Nat.le_refl _
+  · -- The first byte is not.
+    have z : r[0]? = some 0 := by rw [is 0 (by omega), ite_eq_right h0]
+    cases r with
+    | nil => cases z
+    | cons x t =>
+      obtain rfl : x = 0 := by simpa using z
+      exact cut_holed u (Or.inl (by simp)) fun e => by simp [magic] at e
 
-/-- **Whatever a power cut left of the last append, the log reads, and has every record before it**; and that one too, if it was all there. -/
+/-- **With single bytes missing the log need not read.** Of a header without its second byte, and with all else there, nobody can say that it did not arrive: the reader calls the log damaged. (`C` is any
+checksum that is not zero there.) So a disk's block has to hold a header. -/
+theorem tooth_single_bytes {n : Nat} {p : Bytes} (some_ : C.of n p ≠ zeros 8) : scan C n ((frame C n p).set 1 0) = none := by
+  have e : (frame C n p).set 1 0 = [0x53, 0, 0x51, 0x57] ++ (le 4 p.length ++ (le 8 n ++ (C.of n p ++ p))) := by simp [frame, magic]
+  have s : sumOf ([0x53, 0, 0x51, 0x57] ++ (le 4 p.length ++ (le 8 n ++ (C.of n p ++ p)))) = C.of n p := by simp [sumOf, List.drop_append, List.take_append, C.length]
+  have long : ¬ ([0x53, 0, 0x51, 0x57] ++ (le 4 p.length ++ (le 8 n ++ (C.of n p ++ p)))).length < 24 := by simp [C.length]; omega
+  rw [e, scan, dite_eq_right long, ite_eq_left (by simp [magic]), ite_eq_right]
+  rintro ⟨h | h, -⟩
+  · simp at h
+  · exact some_ (s.symm.trans h)
+
+/-- **Whatever a power cut left of the last append, the log reads, and has every record before it**; and that one too, if it was all there. What a power cut leaves is `Left`: any of the disk's blocks,
+none of them shorter than a header (`Left.of_blocks`). -/
 theorem reads_after_a_power_cut {l : List Bytes} {p r : Bytes} (small : ∀ q ∈ p :: l, q.length ≤ most) (few : l.length < 2 ^ 64)
     (left : Left (frame C l.length p) r) (u : r ≠ frame C l.length p → Unforged C l.length r) :
     scan C 0 (log C 0 l ++ r) = some l ∨ scan C 0 (log C 0 l ++ r) = some (l ++ [p]) := by

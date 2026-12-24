@@ -930,6 +930,17 @@ mod tests {
                 assert_eq!(opens(&b).unwrap(), want, "{lost:?}");
             }
         }
+        // Any blocks of a disk may be missing, wherever they begin, if none is shorter than a header (Lean `Left.of_blocks`).
+        for size in [FRAME_HEADER_BYTES, 32, 64] {
+            for from in 0..size {
+                for there_too in 0u8..16 {
+                    let mut b = whole.clone();
+                    b[before..].iter_mut().enumerate().filter(|(i, _)| (there_too >> ((from + i) / size % 4)) & 1 == 0).for_each(|(_, x)| *x = 0);
+                    let want = if b == whole { &all[..] } else { there };
+                    assert_eq!(scan(&b).unwrap().0, want, "blocks of {size} from {from}, {there_too:b}");
+                }
+            }
+        }
         assert_eq!(opens(&[&whole[..], &[0; 4_096]].concat()).unwrap(), all);
         // Zeros in the middle are damage: what was said after them is there.
         for lost in [0..4, 0..FRAME_HEADER_BYTES, 16..FRAME_HEADER_BYTES, 0..before] {
