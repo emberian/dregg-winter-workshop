@@ -8,14 +8,14 @@ use std::sync::atomic::AtomicUsize;
 use super::*;
 
 /// A cluster that puts a transaction in a block only when it was sent `lands_at` times: its URL, and how often it was sent one. What it says of one that is in a block is
-/// `status`, or that it failed if it moves `BAD` lamports.
+/// `status`, or that it failed if it moves `BAD` lamports. One of `NEVER` it always drops, and one of `ONCE` the first time.
 fn cluster_of(lands_at: usize, status: &'static str) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let sent = Arc::new(AtomicUsize::new(0));
     let count = sent.clone();
     std::thread::spawn(move || {
-        let mut held: BTreeMap<String, (usize, bool)> = BTreeMap::new();
+        let mut held: BTreeMap<String, (isize, bool)> = BTreeMap::new();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut r = BufReader::new(stream.try_clone().unwrap());
@@ -33,14 +33,16 @@ fn cluster_of(lands_at: usize, status: &'static str) -> (String, Arc<AtomicUsize
                 "sendTransaction" => {
                     count.fetch_add(1, Ordering::SeqCst);
                     let tx = decode_transaction(&BASE64.decode(q["params"][0].as_str().unwrap()).unwrap()).unwrap();
-                    let bad = tx.message.instructions()[0].data.ends_with(&BAD.to_le_bytes());
-                    held.entry(tx.signatures[0].to_string()).or_insert((0, bad)).0 += 1;
+                    let is = |n: u64| tx.message.instructions()[0].data.ends_with(&n.to_le_bytes());
+                    let lost = if is(NEVER) { usize::MAX / 2 } else { usize::from(is(ONCE)) };
+                    let sent = held.entry(tx.signatures[0].to_string()).or_insert((-(lost as isize), is(BAD)));
+                    sent.0 += 1;
                     json!("sent")
                 }
                 "getSignatureStatuses" => {
                     let one = |s: &Value| match held.get(s.as_str().unwrap()) {
-                        Some((n, true)) if *n >= lands_at => json!({ "err": "Bad", "slot": 5, "confirmationStatus": "confirmed" }),
-                        Some((n, false)) if *n >= lands_at => json!({ "err": null, "slot": 5, "confirmationStatus": status }),
+                        Some((n, true)) if *n >= isize::try_from(lands_at).unwrap_or(isize::MAX) => json!({ "err": "Bad", "slot": 5, "confirmationStatus": "confirmed" }),
+                        Some((n, false)) if *n >= isize::try_from(lands_at).unwrap_or(isize::MAX) => json!({ "err": null, "slot": 5, "confirmationStatus": status }),
                         _ => Value::Null,
                     };
                     json!({ "value": q["params"][0].as_array().unwrap().iter().map(one).collect::<Vec<_>>() })
@@ -61,6 +63,8 @@ fn cluster(lands_at: usize) -> (String, Arc<AtomicUsize>) {
 }
 
 const BAD: u64 = 666;
+const NEVER: u64 = 777;
+const ONCE: u64 = 555;
 
 fn transaction() -> VersionedTransaction {
     of_lamports(1)
@@ -83,18 +87,46 @@ fn a_dropped_transaction_is_sent_again() {
 fn many_go_out_at_once_and_each_is_sent_until_it_is_in_a_block() {
     let all: Vec<_> = (1..=300).map(of_lamports).collect();
     let (url, sent) = cluster_of(2, "processed");
-    assert_eq!(HttpRpc::new(url).submit_all(&all, false), Ok(Landed { units: 0, slot: 5 }));
+    assert_eq!(HttpRpc::new(url).submit_all(&all, Until::Block { ahead: 0, behind: all.len() }), Ok(Landed { units: 0, slot: 5 }));
     assert_eq!(sent.load(Ordering::SeqCst), 600);
     // In a block is not confirmed: one that is to be sure is still waited for.
     let (url, _) = cluster_of(1, "processed");
     let (done, waits) = std::sync::mpsc::channel();
     let tx = all[0].clone();
-    std::thread::spawn(move || done.send(HttpRpc::new(url).submit_all(&[tx], true)));
+    std::thread::spawn(move || done.send(HttpRpc::new(url).submit_all(&[tx], Until::Confirmed)));
     assert_eq!(waits.recv_timeout(Duration::from_secs(3)), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
     // One that failed is a refusal of all.
     let (url, _) = cluster(1);
-    let r = HttpRpc::new(url).submit_all(&[of_lamports(1), of_lamports(BAD), of_lamports(2)], false);
+    let r = HttpRpc::new(url).submit_all(&[of_lamports(1), of_lamports(BAD), of_lamports(2)], Until::Block { ahead: 0, behind: 3 });
     assert!(matches!(&r, Err(Unlanded::Refused(why)) if why.contains("Bad")), "{r:?}");
+}
+
+/// Whoever goes on when most have landed does not wait for the rest. One that the others need is waited for, and sent again by itself, before the rest are.
+#[test]
+fn most_are_enough_when_what_they_need_is_there() {
+    let all = [ONCE, 1, 2, 3, NEVER].map(of_lamports);
+    let (url, sent) = cluster_of(1, "processed");
+    let rpc = HttpRpc::new(&url);
+    assert_eq!(rpc.submit_all(&all[1..], Until::Block { ahead: 1, behind: 2 }), Ok(Landed { units: 0, slot: 5 }));
+    assert_eq!(sent.load(Ordering::SeqCst), 4);
+    let (url, sent) = cluster_of(1, "processed");
+    assert_eq!(HttpRpc::new(url).submit_all(&all, Until::Block { ahead: 1, behind: 3 }), Ok(Landed { units: 0, slot: 5 }));
+    assert_eq!(sent.load(Ordering::SeqCst), 6, "only the one that was lost and is needed is sent twice");
+}
+
+/// A settlement that goes out behind the calls of a check is answered by itself: whatever becomes of those, one that was lost is sent again meanwhile, and nobody waits for it.
+#[test]
+fn what_goes_out_behind_others_is_answered_by_itself() {
+    let before = [NEVER, BAD, 1].map(of_lamports);
+    let (url, _) = cluster(1);
+    assert_eq!(HttpRpc::new(url).submit_behind(&of_lamports(2), &before), Ok(Landed { units: 0, slot: 5 }));
+    let (url, _) = cluster(1);
+    let r = HttpRpc::new(url).submit_behind(&of_lamports(BAD), &before[..1]);
+    assert!(matches!(&r, Err(Unlanded::Refused(why)) if why.contains("Bad")), "{r:?}");
+    // The last needs a second try here, and so does what is before it.
+    let (url, sent) = cluster(2);
+    assert_eq!(HttpRpc::new(url).submit_behind(&of_lamports(2), &before[2..]), Ok(Landed { units: 0, slot: 5 }));
+    assert_eq!(sent.load(Ordering::SeqCst), 3);
 }
 
 /// It is not refused: a client that took it for that would go on as if the batch could not settle.
@@ -119,7 +151,7 @@ fn what_became_of_a_transaction_is_asked_later() {
     assert_eq!((fate(&rpc, &tx), fate(&rpc, &bad)), (Fate::Landed, Fate::Never));
     // In a block that may still go it is open, whatever its blockhash.
     let rpc = HttpRpc::new(cluster_of(1, "processed").0);
-    rpc.submit_all(std::slice::from_ref(&tx), false).unwrap();
+    rpc.submit_all(std::slice::from_ref(&tx), Until::Block { ahead: 0, behind: 1 }).unwrap();
     assert_eq!(fate(&rpc, &tx), Fate::Open);
 }
 

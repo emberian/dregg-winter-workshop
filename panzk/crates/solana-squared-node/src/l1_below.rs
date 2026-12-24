@@ -40,9 +40,9 @@ impl<R: L1Rpc> Settling<'_, R> {
         let payer = self.l1.payer()?;
         for _ in 0..3 {
             let next = match self.now(&at, HEAD)? {
-                Some(head) if check.fits(&head, self.h)? => return Ok(self.check_at(check, at)?.then_some(all)),
+                Some(head) if check.fits(&head, self.h)? => return Ok(self.check_at(check, at, false)?.then_some(all)),
                 Some(_) => vec![self.l1.ix(vec![signer(payer), rw(at)], vec![vault::CHECK_CLOSE])],
-                None => self.l1.check_opened(&check, at, &seed)?,
+                None => self.l1.check_opened(&check, at, &seed, false)?,
             };
             if !self.sent_all(&[Call::new(next, CALL_UNITS)], true)? {
                 return Ok(None);

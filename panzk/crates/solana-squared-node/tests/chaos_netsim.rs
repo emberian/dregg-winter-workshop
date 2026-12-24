@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use solana_squared_node::again::PART;
 use solana_squared_node::book::{Cleared, DeskState, Env, blind_fee, blind_fee_message, blind_payload, transfer_bits};
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, bootstrap_l1, generate_cluster_configs};
-use solana_squared_node::config::{NetworkManifest, RiskToml, RoleConfig, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
+use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, RiskToml, RoleConfig, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
 use solana_squared_node::core::{BroadcastTarget, Checks, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use solana_squared_node::l1::{Evidence, InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
 use solana_squared_node::net::{MAX_PEER_BODY, PeerEnvelope};
@@ -1511,6 +1511,33 @@ fn a_prover_holds_a_job_no_longer_than_its_lease() {
 
     let asks = tell(&mut s, PeerId::Prover(7), WireMsg::SubmitProverOutput { output }).unwrap();
     assert!(asks.iter().any(|e| matches!(e, NodeEffect::Send { msg: WireMsg::CertifySettledBatch { .. }, .. })), "the committee is asked to sign");
+}
+
+/// Where the vault takes proofs, a batch has two to be made, and two provers have them at once: the one for L1 waits for no certificate, and not for the committee's proof.
+#[test]
+fn a_batch_s_two_proofs_are_lent_at_once() {
+    let room = format!("open:{}", hex::encode([7; 32]));
+    let c = cluster((4, 1), |m| m.execution = L1ExecutionKind::L1ZkProof { room: room.clone() });
+    let mut s = Sim::new(&c, 5, 0, None);
+    for p in [0, 1] {
+        s.nodes.insert(PeerId::Prover(p), None);
+    }
+    let poll = |s: &mut Sim, id: u32| match &s.nodes.get_mut(&SEQ).unwrap().as_mut().unwrap().handle(NodeIn::Net { from: PeerId::Prover(id), msg: WireMsg::PollProverJob { prover_id: id } }).unwrap()[..] {
+        [NodeEffect::Send { msg: WireMsg::ProverJobAssigned { job }, .. }] => job.clone(),
+        other => panic!("{other:?}"),
+    };
+    let first = (0..600).find_map(|_| {
+        s.run(TICK);
+        poll(&mut s, 8)
+    });
+    let Some(ProverJob::OffchainStepBatch { seq, tape_wire_hex, .. }) = first else { panic!("{first:?} is not the committee's proof") };
+    let other = poll(&mut s, 9);
+    let Some(ProverJob::L1TransparentSpan { first_seq, tape_wire_hex: same, room_name, .. }) = &other else { panic!("{other:?} is not L1's proof") };
+    assert!((*first_seq, same, room_name) == (seq, &tape_wire_hex, &room));
+    // Each has the one it was given, however often it asks, and nobody else has either.
+    assert!(matches!(poll(&mut s, 8), Some(ProverJob::OffchainStepBatch { seq: n, .. }) if n == seq));
+    assert!(matches!(poll(&mut s, 9), Some(ProverJob::L1TransparentSpan { first_seq: n, .. }) if n == seq));
+    assert!(poll(&mut s, 7).is_none());
 }
 
 // --- What a member that was away does not know ---

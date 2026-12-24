@@ -320,6 +320,8 @@ pub enum L1Action {
         exits: Vec<Crossing>,
         /// What shows L1 the claims it leaves (`CLAIMS_*`).
         shown: Option<Shown>,
+        /// Whether this payer settles the next batch as well, and has the account of the check stay for it.
+        keep: bool,
     },
     /// Settle a batch by a last proof that says its proof's runs accept ([`last_proof`], and what it does not say).
     #[cfg(feature = "last-proof")]
@@ -751,15 +753,34 @@ pub trait L1Rpc: Send + Sync {
     /// Send transactions that may land in any order, all at once, and wait until a block has each, or until each is confirmed (`sure`). They are not tried out
     /// before they are sent, so each may count on what is in no confirmed block yet; and what only a block has may be gone with it. A refusal is a
     /// confirmed one, of any of them.
-    fn submit_all(&self, txs: &[VersionedTransaction], sure: bool) -> Result<Landed, Unlanded> {
-        let _ = sure;
+    fn submit_all(&self, txs: &[VersionedTransaction], until: Until) -> Result<Landed, Unlanded> {
+        let _ = until;
         txs.iter().try_fold(Landed::default(), |l, tx| Ok(Landed { units: l.units + self.submit(tx)?, slot: 0 }))
     }
-    /// [`Self::data_prefix`] in the last block there is, which is of slot `since` or later.
-    fn latest_prefix(&self, key: &Pubkey, len: usize, since: u64) -> Result<Option<Vec<u8>>, String> {
-        let _ = since;
-        self.data_prefix(key, len)
+    /// Send `last` and wait until it is confirmed. Those of `before` were sent and may still be on their way: what no block has of them is sent again meanwhile, and what comes of
+    /// them is for the caller to see.
+    fn submit_behind(&self, last: &VersionedTransaction, before: &[VersionedTransaction]) -> Result<Landed, Unlanded> {
+        let _ = before;
+        self.submit_all(std::slice::from_ref(last), Until::Confirmed)
     }
+    /// Send transactions that nothing waits for.
+    fn submit_unwatched(&self, txs: &[VersionedTransaction]) {
+        txs.iter().for_each(|tx| drop(self.submit(tx)));
+    }
+    /// The account at `key`, with the first `len` bytes of its data, in the last block there is, which is of slot `since` or later.
+    fn latest_head(&self, key: &Pubkey, len: usize, since: u64) -> Result<Option<L1Account>, String> {
+        let _ = since;
+        Ok(self.heads(std::slice::from_ref(key), len)?.pop().flatten())
+    }
+}
+
+/// What is waited for of transactions that go out together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Until {
+    /// That a block has each of the first `ahead`, which the others do nothing without, and so many of the others.
+    Block { ahead: usize, behind: usize },
+    /// That each is confirmed.
+    Confirmed,
 }
 
 /// What came of several transactions.
@@ -1560,16 +1581,16 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 self.send(&[by, self.ix(accounts, [&[vault::CERTIFY, 0][..], &signed].concat())], &[self.payer()?], CALL_UNITS)
             }
             L1Action::Remeasure => self.send(&[self.ix(vec![rw(self.vault())], vec![vault::CERTIFY])], &[self.payer()?], CALL_UNITS),
-            L1Action::SettleBatch { header, cert } => self.settle(header, cert, Work::Vouched),
-            L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown } => {
-                self.settle(header, cert, Work::Check(Check { vk_words, book_words, proof_words, flows: [deposits, exits], shown: shown.as_ref() }))
+            L1Action::SettleBatch { header, cert } => self.settle(header, cert, Work::Vouched, false),
+            L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, keep } => {
+                self.settle(header, cert, Work::Check(Check { vk_words, book_words, proof_words, flows: [deposits, exits], shown: shown.as_ref() }), *keep)
             }
             #[cfg(feature = "last-proof")]
             L1Action::SettleLastProof { header, cert, proof, deposits, exits } => {
-                self.settle(header, cert, Work::Last(settling::LastCheck { proof, flows: [deposits, exits] }))
+                self.settle(header, cert, Work::Last(settling::LastCheck { proof, flows: [deposits, exits] }), false)
             }
             L1Action::SettleLedgerRun { header, cert, opening, items } => {
-                self.settle(header, cert, Work::Run(Steps { opening, packed: pack_items(items) }))
+                self.settle(header, cert, Work::Run(Steps { opening, packed: pack_items(items) }), false)
             }
             L1Action::Tidy => self.tidy(),
             L1Action::ClaimExit { header, exits, index } => {
@@ -1713,6 +1734,10 @@ use last_proof::LastProof;
 const CONFIRM_WITHIN: Duration = Duration::from_secs(120);
 /// How often one that no block has yet is sent again: a leader that had no room for it dropped it, and told nobody. The next leader's turn comes after four slots.
 const RESEND_EVERY: Duration = Duration::from_secs(1);
+/// The same for one that others wait for, once a block has some that went out with it: two slots. Those that a leader has room for it takes at once, so by then this one was dropped.
+const RESEND_AHEAD: Duration = Duration::from_millis(500);
+/// How often a transaction is looked for, at most.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// Requests under way at once.
 const AT_ONCE: usize = 32;
 /// Signatures that one call asks after.
@@ -1727,8 +1752,9 @@ const ASK_AFTER: Duration = Duration::from_secs(20);
 /// How long an account's least balance is taken to be what it was: the price of a byte changes a few times a year.
 const RENT_FOR: Duration = Duration::from_secs(600);
 
-/// Bytes that the account of a proof's check has at most: the public vault's batches have proofs of 238,000 bytes, and the check's own state is beside them.
-pub const MOST_CHECK: usize = 256 << 10;
+/// Bytes that the account of a proof's check has rent for at most: it is 383,512 long for the public vault's batches, whose proofs are 238,000 bytes and the check's own state 139,792, and one that stays has
+/// room for a longer proof.
+pub const MOST_CHECK: usize = 400 << 10;
 /// Fees of some batches in a row: one has cost 1,750,000 lamports at most.
 const SETTLING_FEES: u64 = 20_000_000;
 
@@ -1877,12 +1903,15 @@ impl HttpRpc {
         })
     }
 
-    /// Wait until each of the transactions `signatures` is in a block, or confirmed (`sure`), or say how one failed: the last slot with one. `sent` is their
-    /// encodings and their blockhash, to be sent again until a block has them.
-    fn confirm(&self, signatures: &[String], sent: Option<(&[String], &Hash)>, sure: bool) -> Result<u64, Unlanded> {
+    /// Wait for what `until` says of the transactions `signatures`, or say how one failed: the last slot with one. With `None` it is the last of them that is to be confirmed, and
+    /// nothing is said of the others. `sent` is their encodings and the blockhash of the last, to be sent again until a block has them.
+    fn confirm(&self, signatures: &[String], sent: Option<(&[String], &Hash)>, until: Option<Until>) -> Result<u64, Unlanded> {
         let (begun, mut wait) = (Instant::now(), Duration::from_millis(5));
         let (mut again, mut expired) = (begun + RESEND_EVERY, false);
         let (mut left, mut slot) = ((0..signatures.len()).collect::<Vec<_>>(), 0);
+        let last = signatures.len().saturating_sub(1);
+        // How many others wait for, and when those are sent again.
+        let (ahead, mut soon) = (if let Some(Until::Block { ahead, .. }) = until { ahead } else { 0 }, None);
         loop {
             let (mut waiting, mut unseen) = (Vec::new(), Vec::new());
             for some in left.chunks(STATUSES) {
@@ -1891,13 +1920,17 @@ impl HttpRpc {
                 for (n, i) in some.iter().enumerate() {
                     let s = &r["value"][n];
                     let confirmed = matches!(s["confirmationStatus"].as_str(), Some("confirmed" | "finalized"));
-                    if confirmed && !s["err"].is_null() {
+                    let watched = until.is_some() || *i == last;
+                    if watched && confirmed && !s["err"].is_null() {
                         return Err(Unlanded::Refused(format!("transaction {}: {}", signatures[*i], s["err"])));
                     }
                     if s.is_null() {
                         unseen.push(*i);
+                    } else if soon.is_none() {
+                        soon = Some(Instant::now() + RESEND_AHEAD);
                     }
-                    if confirmed || (!sure && !s.is_null() && s["err"].is_null()) {
+                    let sure = watched && !matches!(until, Some(Until::Block { .. }));
+                    if confirmed || (!sure && !s.is_null() && (s["err"].is_null() || !watched)) {
                         slot = slot.max(s["slot"].as_u64().unwrap_or(0));
                     } else {
                         waiting.push(*i);
@@ -1905,27 +1938,48 @@ impl HttpRpc {
                 }
             }
             left = waiting;
-            if left.is_empty() {
+            let done = match until {
+                Some(Until::Block { ahead, behind }) => left.iter().all(|i| *i >= ahead) && signatures.len() - ahead - left.len() >= behind,
+                Some(Until::Confirmed) => left.is_empty(),
+                None => !left.contains(&last),
+            };
+            if done {
                 return Ok(slot);
             }
-            // Their blockhash was too old before this last look, and no block has them.
-            if let Some(i) = unseen.first().filter(|_| expired) {
+            // Its blockhash was too old before this last look, and no block has it.
+            if let Some(i) = unseen.iter().find(|i| expired && (until.is_some() || **i == last)) {
                 return Err(Unlanded::Expired(format!("transaction {} did not land before its blockhash was too old", signatures[*i])));
             }
-            if let Some((bodies, hash)) = sent.filter(|_| !unseen.is_empty() && Instant::now() >= again) {
-                self.broadcast(&unseen.iter().map(|i| bodies[*i].as_str()).collect::<Vec<_>>());
-                if begun.elapsed() > ASK_AFTER {
-                    let valid = self.call("isBlockhashValid", json!([hash.to_string(), { "commitment": "confirmed" }]));
-                    expired = valid.is_ok_and(|v| v["value"] == json!(false));
+            if let Some((bodies, hash)) = sent {
+                let (now, all) = (Instant::now(), Instant::now() >= again);
+                let late: Vec<&str> = unseen.iter().filter(|i| all || (**i < ahead && soon.is_some_and(|t| now >= t))).map(|i| bodies[*i].as_str()).collect();
+                if !late.is_empty() {
+                    self.broadcast(&late);
+                    soon = Some(Instant::now() + RESEND_AHEAD);
                 }
-                again = Instant::now() + RESEND_EVERY;
+                if all && !late.is_empty() {
+                    if begun.elapsed() > ASK_AFTER {
+                        let valid = self.call("isBlockhashValid", json!([hash.to_string(), { "commitment": "confirmed" }]));
+                        expired = valid.is_ok_and(|v| v["value"] == json!(false));
+                    }
+                    again = Instant::now() + RESEND_EVERY;
+                }
             }
             if begun.elapsed() > CONFIRM_WITHIN {
-                return Err(Unlanded::Unanswered(format!("transaction {} was not confirmed within {CONFIRM_WITHIN:?}", signatures[left[0]])));
+                return Err(Unlanded::Unanswered(format!("transaction {} was not confirmed within {CONFIRM_WITHIN:?}", signatures[*left.last().unwrap_or(&last)])));
             }
             std::thread::sleep(wait);
-            wait = (wait * 2).min(Duration::from_millis(200));
+            wait = (wait * 2).min(LOOK_EVERY);
         }
+    }
+
+    /// The signature of each of the transactions, and its encoding.
+    fn encoded(txs: &[VersionedTransaction]) -> Result<(Vec<String>, Vec<String>), Unlanded> {
+        let one = |tx: &VersionedTransaction| {
+            let signature = tx.signatures.first().ok_or("a transaction nobody signed")?.to_string();
+            Ok((signature, BASE64.encode(encode_transaction(tx)?)))
+        };
+        txs.iter().map(one).collect::<Result<Vec<_>, String>>().map(|all| all.into_iter().unzip()).map_err(Unlanded::Refused)
     }
 
     fn accounts_by(&self, keys: &[Pubkey], config: Value) -> Result<Vec<Option<L1Account>>, String> {
@@ -2009,31 +2063,42 @@ impl L1Rpc for HttpRpc {
             Err(e) => return Err(if ran_and_failed(&e) { Unlanded::Refused(e) } else { Unlanded::Unanswered(e) }),
         }
         let signature = [signature];
-        self.confirm(&signature, Some((&[body], tx.message.recent_blockhash())), true)?;
+        self.confirm(&signature, Some((&[body], tx.message.recent_blockhash())), Some(Until::Confirmed))?;
         let [signature] = signature;
         let config = json!({ "encoding": "base64", "commitment": "confirmed", "maxSupportedTransactionVersion": 1 });
         let units = self.call("getTransaction", json!([signature, config])).ok().and_then(|r| r["meta"]["computeUnitsConsumed"].as_u64());
         Ok(units.unwrap_or(0))
     }
 
-    fn submit_all(&self, txs: &[VersionedTransaction], sure: bool) -> Result<Landed, Unlanded> {
-        let Some(hash) = txs.first().map(|tx| tx.message.recent_blockhash()) else { return Ok(Landed::default()) };
-        let signatures: Option<Vec<String>> = txs.iter().map(|tx| Some(tx.signatures.first()?.to_string())).collect();
-        let signatures = signatures.ok_or_else(|| Unlanded::Refused("a transaction nobody signed".into()))?;
-        let bodies: Result<Vec<String>, String> = txs.iter().map(|tx| Ok(BASE64.encode(encode_transaction(tx)?))).collect();
-        let bodies = bodies.map_err(Unlanded::Refused)?;
+    fn submit_all(&self, txs: &[VersionedTransaction], until: Until) -> Result<Landed, Unlanded> {
+        let Some(tx) = txs.last() else { return Ok(Landed::default()) };
+        let (signatures, bodies) = Self::encoded(txs)?;
         if let Some(why) = self.broadcast(&bodies.iter().map(String::as_str).collect::<Vec<_>>()) {
             return Err(Unlanded::Refused(why));
         }
-        Ok(Landed { units: 0, slot: self.confirm(&signatures, Some((&bodies, hash)), sure)? })
+        Ok(Landed { units: 0, slot: self.confirm(&signatures, Some((&bodies, tx.message.recent_blockhash())), Some(until))? })
     }
 
-    fn latest_prefix(&self, key: &Pubkey, len: usize, since: u64) -> Result<Option<Vec<u8>>, String> {
+    fn submit_behind(&self, last: &VersionedTransaction, before: &[VersionedTransaction]) -> Result<Landed, Unlanded> {
+        let (signatures, bodies) = Self::encoded(&[before, std::slice::from_ref(last)].concat())?;
+        if let Some(why) = bodies.last().and_then(|b| self.broadcast(&[b.as_str()])) {
+            return Err(Unlanded::Refused(why));
+        }
+        Ok(Landed { units: 0, slot: self.confirm(&signatures, Some((&bodies, last.message.recent_blockhash())), None)? })
+    }
+
+    fn submit_unwatched(&self, txs: &[VersionedTransaction]) {
+        if let Ok((_, bodies)) = Self::encoded(txs) {
+            self.broadcast(&bodies.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+    }
+
+    fn latest_head(&self, key: &Pubkey, len: usize, since: u64) -> Result<Option<L1Account>, String> {
         let config = json!({ "encoding": "base64", "commitment": "processed", "minContextSlot": since, "dataSlice": { "offset": 0, "length": len } });
         let begun = Instant::now();
         loop {
             match self.call("getAccountInfo", json!([key.to_string(), config])) {
-                Ok(r) => return Ok(Self::account_of(&r["value"])?.map(|a| a.data)),
+                Ok(r) => return Self::account_of(&r["value"]),
                 // The node that was asked is behind the one that said the transaction landed.
                 Err(e) if e.ends_with("(-32016)") && begun.elapsed() < BEHIND => std::thread::sleep(Duration::from_millis(50)),
                 Err(e) => return Err(e),
@@ -2057,7 +2122,7 @@ impl VaultClient<HttpRpc> {
     /// Ask the cluster's faucet for lamports, and wait for them.
     pub fn airdrop_rpc(&self, pubkey: &Address, lamports: u64) -> Result<(), String> {
         let r = self.rpc.call("requestAirdrop", json!([Pubkey::new_from_array(*pubkey).to_string(), lamports]))?;
-        self.rpc.confirm(&[r.as_str().ok_or("requestAirdrop: not a signature")?.into()], None, true)?;
+        self.rpc.confirm(&[r.as_str().ok_or("requestAirdrop: not a signature")?.into()], None, Some(Until::Confirmed))?;
         Ok(())
     }
 }

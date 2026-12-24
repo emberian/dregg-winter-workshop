@@ -9,6 +9,13 @@ made and paid rent for, the work is done in it by calls, and one transaction set
 address for such an account per vault. So a restart finds what was left there: this batch's work, which goes on, or another's,
 which is closed for its rent.
 
+A payer who settles batch after batch keeps the account (`kept`): the next batch's proof is written over the last one's, by the transactions that
+bring it, and no block is waited for that has an account made. One who settles a single batch, for somebody who is gone, has the rent back with it (`worked`).
+
+A block has the last of the work a second before anybody hears of it. So the settlement goes out behind the work, while that is
+still landing (`rush`). L1 refuses one that comes before the work is whole, and it is sent once more when the work is seen to be: that
+costs a transaction's fee, once an attempt at most (`early_once`).
+
 The activity signs no promise and chooses no batch. It is given a header and a certificate, and its operations have
 no way to make either. A node that takes over from an operator whose lease lapsed runs the same program with its own payer.
 
@@ -29,12 +36,14 @@ inductive Op where
   | due
   /-- There is an account at the payer's address for this vault's work. -/
   | held
-  /-- What is in it is this batch's work, as far as that went. -/
+  /-- What is in it is this batch's work, as far as that went, or this batch's can be begun in it. -/
   | fits
   /-- Close it. The payer has the rent back. -/
   | clear
   /-- Make and begin it. -/
   | make
+  /-- Send all that the work lacks, and wait for a block to have so much of it that the rest will be there before what is sent next. -/
+  | rush
   /-- Go on with the work until it is whole. -/
   | work
   /-- Settle, by the work if there is any, whose account the same transaction closes. -/
@@ -53,6 +62,7 @@ def Op.name : Op → String
   | .fits => "fits"
   | .clear => "clear"
   | .make => "make"
+  | .rush => "rush"
   | .work => "work"
   | .settle => "settle"
   | .ours => "ours"
@@ -66,15 +76,21 @@ def tidied : Process := .step .tidy .done .done
 /-- Leave no account behind. -/
 def dropped (after : Process) : Process := .step .held (.step .clear after .refuse) after
 
-/-- A settlement whose answer was lost looks like a refusal of the next one, and so does one by another payer. -/
-def passed : Process := .step .ours (dropped tidied) (dropped .refuse)
-
-/-- For a vault that settles by work done on L1. -/
-def worked : Process :=
-  let finish : Process := .step .work (.step .settle (dropped tidied) passed) passed
+/-- For a vault that settles by work done on L1, and a payer who ends with `after` when the batch is settled. A settlement whose answer was lost looks like a
+refusal of the next one, and so does one by another payer. -/
+def byWork (after : Process) : Process :=
+  let passed : Process := .step .ours after (dropped .refuse)
+  let seen : Process := .step .work (.step .settle after passed) passed
+  let finish : Process := .step .rush (.step .settle after seen) seen
   let fresh : Process := .step .make finish (dropped .refuse)
   let resume : Process := .step .held (.step .fits finish (.step .clear fresh .refuse)) fresh
   .step .next (.step .certified (.step .due resume (dropped .refuse)) (dropped .refuse)) passed
+
+/-- By a payer who settles this batch and no other. -/
+def worked : Process := byWork (dropped tidied)
+
+/-- By one who settles the next one as well, in the same account. -/
+def kept : Process := byWork tidied
 
 /-- For a vault that takes its committee's word. -/
 def vouched : Process :=
@@ -105,32 +121,39 @@ structure World where
   deriving DecidableEq, Repr
 
 inductive Kind where
-  | vouched | worked
+  | vouched | worked | kept
   deriving DecidableEq, Repr
 
 def activity : Kind → Process
   | .vouched => vouched
   | .worked => worked
+  | .kept => kept
 
-/-- What others may have made of the world since the last operation. Nobody else signs for the payer's account. -/
-def others (w : World) : List World :=
-  match w.vault with
-  | .next => [w, ⟨w.slot, .ours⟩, ⟨w.slot, .other⟩]
-  | .ours => [w, ⟨w.slot, .other⟩]
-  | .other => [w]
+/-- What the payer's transactions that were sent and not waited for may still make of its account. Nobody else signs for it. -/
+def landing (k : Kind) : Slot → List Slot
+  | .part => [.part, .whole]
+  | .stale => if k = .kept then [.stale, .part, .whole] else [.stale]
+  | s => [s]
+
+/-- What the world may have become since the last operation: by others, who move the vault, and by what is on its way. -/
+def others (k : Kind) (w : World) : List World :=
+  (landing k w.slot).flatMap fun s => match w.vault with
+    | .next => [⟨s, .next⟩, ⟨s, .ours⟩, ⟨s, .other⟩]
+    | .ours => [⟨s, .ours⟩, ⟨s, .other⟩]
+    | .other => [⟨s, .other⟩]
 
 /-- The answers an operation may have in a world, with the world it leaves. -/
 def answers (k : Kind) (w : World) : Op → List (Bool × World)
   | .next => (false, w) :: if w.vault = .next then [(true, w)] else []
   | .certified | .due | .tidy => [(true, w), (false, w)]
   | .held => [(w.slot != .empty, w)]
-  | .fits => [(w.slot == .part || w.slot == .whole, w)]
+  | .fits => (w.slot == .part || w.slot == .whole, w) :: if k = .kept ∧ w.slot = .stale then [(true, w)] else []
   | .clear => (false, w) :: if w.slot = .empty then [] else [(true, ⟨.empty, w.vault⟩)]
   | .make => (false, w) :: if w.slot = .empty then [(true, ⟨.part, w.vault⟩)] else []
-  | .work => match w.slot with
-    | .part => [(false, w), (false, ⟨.whole, w.vault⟩), (true, ⟨.whole, w.vault⟩)]
-    | .whole => [(false, w), (true, w)]
-    | _ => [(false, w)]
+  | .rush => (landing k w.slot).flatMap fun s =>
+      (false, ⟨s, w.vault⟩) :: if s = .part ∨ s = .whole then [(true, ⟨s, w.vault⟩)] else []
+  | .work => (landing k w.slot).flatMap fun s =>
+      (false, ⟨s, w.vault⟩) :: if s = .whole then [(true, ⟨s, w.vault⟩)] else []
   | .settle => (false, w) ::
       if w.vault = .next ∧ (k = .vouched ∨ w.slot = .whole) then [(true, ⟨if k = .worked then .empty else w.slot, .ours⟩)] else []
   | .ours => [(w.vault == .ours, w)]
@@ -172,30 +195,30 @@ def State.after (s : State) (op : Op) (u : World) (b : Bool) (w : World) : State
 
 /-- A call that is not answered was made or was not. -/
 def host (k : Kind) (s : State) (op : Op) : Option Bool → State → Prop
-  | some b, t => ∃ u ∈ others s.world, ∃ w, (b, w) ∈ answers k u op ∧ t = s.after op u b w
-  | none, t => ∃ u ∈ others s.world, t = { s with world := u } ∨
+  | some b, t => ∃ u ∈ others k s.world, ∃ w, (b, w) ∈ answers k u op ∧ t = s.after op u b w
+  | none, t => ∃ u ∈ others k s.world, t = { s with world := u } ∨
       ∃ b w, (b, w) ∈ answers k u op ∧ t = s.after op u b w
 
 /-! ## The check -/
 
 /-- When an operation may be sent. This is of the sending: a refused one counts too. -/
 def allowed (k : Kind) (told : Told) (w : World) : Op → Bool
-  | .settle => told.certified && told.due && (k == .vouched || w.slot == .whole)
+  | .settle => told.certified && told.due && (k == .vouched || w.slot == .part || w.slot == .whole)
   | .make => told.certified && told.due && w.slot == .empty
-  | .work => told.certified && told.due && (w.slot == .part || w.slot == .whole)
+  | .rush | .work => told.certified && told.due && (w.slot == .part || w.slot == .whole || (k == .kept && w.slot == .stale))
   | .clear => w.slot != .empty
   | _ => true
 
-/-- How an attempt may end, once it ends: no account is left unless L1 kept it, and `done` is of a settled batch. -/
+/-- How an attempt may end, once it ends: no account is left unless L1 kept it, or the next batch is to have it; and `done` is of a settled batch. -/
 def ended (k : Kind) (accepted : Bool) (told : Told) (w : World) : Bool :=
-  (k == .vouched || w.slot == .empty || (told.stuck && !accepted)) &&
+  (k == .vouched || w.slot == .empty || (told.stuck && !accepted) || (k == .kept && accepted)) &&
     (!accepted || (told.landed && w.vault != .next))
 
 /-- Follow a program through every answer and everything others may do. -/
 def check (k : Kind) (may : Told → World → Op → Bool) : Process → Told → World → Bool
   | .done, t, w => ended k true t w
   | .refuse, t, w => ended k false t w
-  | .step op y n, t, w => (others w).all fun u => may t u op && (answers k u op).all fun a =>
+  | .step op y n, t, w => (others k w).all fun u => may t u op && (answers k u op).all fun a =>
       if a.1 then check k may y (t.hear op true) a.2 else check k may n (t.hear op false) a.2
 
 theorem checked (k : Kind) (w : World) : check k (allowed k) (activity k) {} w = true := by
@@ -234,7 +257,7 @@ private theorem Attempt.source {k w stop u} (h : Attempt k w stop u) :
   simpa only [Attempt, Native.native_correct] using h
 
 /-- Every operation of an attempt was sent when it may be. In particular a settlement is sent, answered or not, only for a header
-whose quorum was checked in this attempt, by a key that may settle it, and with whole work to show if the vault asks for it; and an account is
+whose quorum was checked in this attempt, by a key that may settle it, and with work of this batch on L1 if the vault asks for it; and an account is
 only made where there is none. -/
 theorem sent_when_allowed {k w stop u} (h : Attempt k w stop u) :
     ∀ e ∈ u.log, allowed k e.told e.before e.op = true := by
@@ -242,20 +265,47 @@ theorem sent_when_allowed {k w stop u} (h : Attempt k w stop u) :
   obtain ⟨⟨new, eq, good⟩, _⟩ := check_sound run (checked k w)
   simpa [eq, State.enter] using good
 
-/-- An attempt that comes to an end leaves no account, whatever was there when it began, unless L1 refused to close it; and one that
-says the batch is settled is right. -/
+/-- An attempt that comes to an end leaves no account, whatever was there when it began, unless L1 refused to close it, or the batch is settled and the payer
+keeps the account for the next; and one that says the batch is settled is right. -/
 theorem ends_clean {k w b u} (h : Attempt k w (.completed b) u) : ended k b u.told u.world = true := by
   obtain ⟨_, run⟩ := h.source
   exact (check_sound run (checked k w)).2 b rfl
 
 /-- One that finds its own work goes on with it: no account is made again. -/
-theorem work_is_kept {v s stop u} (own : s = .part ∨ s = .whole) (h : Attempt .worked ⟨s, v⟩ stop u) :
+theorem work_is_kept {k v s stop u} (own : s = .part ∨ s = .whole) (h : Attempt k ⟨s, v⟩ stop u) :
     ∀ e ∈ u.log, e.op ≠ .make := by
   obtain ⟨_, run⟩ := h.source
-  have ok : check .worked (fun _ _ op => op != .make) worked {} ⟨s, v⟩ = true := by
-    rcases own with rfl | rfl <;> cases v <;> decide +kernel
+  have ok : check k (fun _ _ op => op != .make) (activity k) {} ⟨s, v⟩ = true := by
+    cases k <;> rcases own with rfl | rfl <;> cases v <;> decide +kernel
   obtain ⟨⟨new, eq, good⟩, _⟩ := check_sound run ok
   simpa [eq, State.enter] using good
+
+/-- The most times that a run of a program sends `op`. -/
+def most (op : Op) : Process → Nat
+  | .step o y n => (if o = op then 1 else 0) + max (most op y) (most op n)
+  | _ => 0
+
+private theorem most_sound {k op} {p : Process} {s u : State} {trace stop} (run : Attempts (host k) p s trace stop u) :
+    u.log.countP (·.op == op) ≤ s.log.countP (·.op == op) + most op p := by
+  induction run with
+  | done | refuse => exact Nat.le_add_right _ _
+  | @interrupt _ o _ _ _ act =>
+    obtain ⟨v, _, rfl | ⟨b, w, _, rfl⟩⟩ := act
+    · exact Nat.le_add_right _ _
+    · simp only [State.after, List.countP_append, List.countP_cons, List.countP_nil, most, beq_iff_eq]
+      omega
+  | @answer _ o b _ _ _ _ _ _ act _ ih =>
+    obtain ⟨v, _, w, _, rfl⟩ := act
+    simp only [State.after, List.countP_append, List.countP_cons, List.countP_nil, most, beq_iff_eq] at ih ⊢
+    cases b <;> simp only [Bool.false_eq_true, ite_true, ite_false] at ih <;> omega
+
+/-- A settlement that came before the work was whole is sent once more, and no attempt sends a third: what speed costs is one transaction's fee. -/
+theorem early_once {k w stop u} (h : Attempt k w stop u) : u.log.countP (·.op == .settle) ≤ 2 := by
+  obtain ⟨_, run⟩ := h.source
+  have bound : most .settle (activity k) ≤ 2 := by cases k <;> decide +kernel
+  have := most_sound (op := .settle) run
+  simp only [State.enter, List.countP_nil] at this
+  omega
 
 /-! ## Any number of attempts, and of batches -/
 
@@ -278,8 +328,8 @@ def landed (e : Event) : Bool := e.op == .settle && e.ok
 def World.rent (w : World) : Nat := if w.slot = .empty then 0 else 1
 def World.waits (w : World) : Nat := if w.vault = .next then 1 else 0
 
-private theorem others_keep : ∀ w, ∀ u ∈ others w, u.rent = w.rent ∧ u.waits ≤ w.waits := by
-  rintro ⟨s, v⟩; cases s <;> cases v <;> decide
+private theorem others_keep : ∀ k w, ∀ u ∈ others k w, u.rent = w.rent ∧ u.waits ≤ w.waits := by
+  rintro k ⟨s, v⟩; cases k <;> cases s <;> cases v <;> decide
 
 private theorem answers_count (k : Kind) : ∀ (w : World) (op : Op), ∀ a ∈ answers k w op,
     (made ⟨{}, w, op, a.1⟩).toNat + w.rent = (cleared k ⟨{}, w, op, a.1⟩).toNat + a.2.rent ∧
@@ -293,12 +343,12 @@ private def Counts (k : Kind) (w : World) (log : List Event) (u : World) (n : Na
 private theorem attempts_count {k} {p : Process} {s u : State} {trace stop}
     (run : Attempts (host k) p s trace stop u) :
     ∃ new, u.log = s.log ++ new ∧ Counts k s.world new u.world 0 := by
-  have one {s : State} {v op b w} (near : v ∈ others s.world) (reply : (b, w) ∈ answers k v op) :
+  have one {s : State} {v op b w} (near : v ∈ others k s.world) (reply : (b, w) ∈ answers k v op) :
       Counts k s.world [⟨s.told, v, op, b⟩] w 0 := by
     have a := answers_count k v op _ reply
     change (made ⟨s.told, v, op, b⟩).toNat + _ = (cleared k ⟨s.told, v, op, b⟩).toNat + _ ∧
       (landed ⟨s.told, v, op, b⟩).toNat + _ ≤ _ at a
-    have o := others_keep _ _ near
+    have o := others_keep _ _ _ near
     simp only [Counts, List.countP_cons, List.countP_nil, Nat.zero_add]
     simp only [Bool.toNat, cond_eq_ite] at a
     omega
@@ -306,7 +356,7 @@ private theorem attempts_count {k} {p : Process} {s u : State} {trace stop}
   | done | refuse => exact ⟨[], by simp, by simp [Counts]⟩
   | interrupt act =>
     obtain ⟨v, near, rfl | ⟨b, w, reply, rfl⟩⟩ := act
-    · have o := others_keep _ _ near
+    · have o := others_keep _ _ _ near
       exact ⟨[], by simp, by simp only [Counts, List.countP_nil]; omega⟩
     · exact ⟨_, rfl, one near reply⟩
   | answer act _ ih =>
@@ -358,7 +408,7 @@ theorem history_allowed {k w n log z} (h : History k w n log z) :
 /-- What this payer does to the vault is among the things `others` lets another payer expect. So the theorems hold for each of any
 number of payers at once: an operator, and whoever takes over from it. -/
 theorem one_of_others (k : Kind) : ∀ (w : World) (op : Op), ∀ a ∈ answers k w op,
-    ∃ u ∈ others w, u.vault = a.2.vault := by
+    ∃ u ∈ others k w, u.vault = a.2.vault := by
   rintro ⟨s, v⟩ op
   cases k <;> cases s <;> cases v <;> cases op <;> decide
 
@@ -377,7 +427,7 @@ theorem willing_answers (k : Kind) (w : World) (op : Op) : willing k w op ∈ an
 
 theorem restart_settles (k : Kind) (s : Slot) :
     ∃ trace, exec (willing k) (compile (activity k)) ⟨s, .next⟩ =
-      some (trace, true, ⟨if k = .worked then .empty else s, .ours⟩) := by
+      some (trace, true, ⟨match k with | .vouched => s | .worked => .empty | .kept => .whole, .ours⟩) := by
   rw [compile_correct]
   cases k <;> cases s <;> exact ⟨_, rfl⟩
 
@@ -388,7 +438,24 @@ theorem restart_finds (k : Kind) (s : Slot) :
   rw [compile_correct]
   cases k <;> cases s <;> exact ⟨_, rfl⟩
 
+/-- What a batch costs the payer who keeps the account, when the work is whole by the time the settlement comes: it is written over the last one's, nothing is made or closed,
+and one settlement is sent. -/
+theorem next_batch_goes_in_the_same_account {s : Slot} (there : s ≠ .empty) :
+    exec (fun w op => if op = .rush then (true, ⟨.whole, w.vault⟩) else if op = .fits then (true, w) else willing .kept w op) (compile kept) ⟨s, .next⟩ =
+      some ([(.next, true), (.certified, true), (.due, true), (.held, true), (.fits, true), (.rush, true), (.settle, true), (.tidy, true)], true, ⟨.whole, .ours⟩) := by
+  rw [compile_correct]
+  cases s <;> first | exact absurd rfl there | rfl
+
+/-- Those answers are among L1's. -/
+example : ∀ s, s ≠ Slot.empty → (true, ⟨.whole, .next⟩) ∈ answers .kept ⟨s, .next⟩ .rush ∧ (true, ⟨s, .next⟩) ∈ answers .kept ⟨s, .next⟩ .fits := by
+  intro s; cases s <;> decide
+
 /-! ## Programs the check turns down -/
+
+/-- Settling behind another batch's work, by one who did not look whose it is. -/
+example : check .worked (allowed .worked)
+    (.step .certified (.step .due (.step .held (.step .settle .done .refuse) .refuse) .refuse) .refuse) {}
+    ⟨.stale, .next⟩ = false := by decide
 
 /-- Going on without looking whether the account is this batch's. -/
 example : check .worked (allowed .worked)

@@ -57,6 +57,8 @@ A *room* is the shape a proof is made for: how many of each kind of action fit. 
 
 The sequencer checks a proof as the committee and Solana do. The worst that a prover can do is waste its own lease, and then it is passed over for that batch while others ask. A lease does not get longer by asking again.
 
+A batch of a vault that takes proofs has two to be made: one that the committee checks before it signs, and one for Solana. The sequencer lends both at once, so two provers make them side by side, and the batch settles sooner by the shorter of the two. One prover makes them one after the other, and does not wait for the certificate between them.
+
 A job holds the batch before it is published. The answers are not encrypted by this protocol, so an operator who takes provers from outside puts TLS or an SSH tunnel in front of the sequencer.
 
 ## The requests

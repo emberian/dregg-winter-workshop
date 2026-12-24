@@ -1973,6 +1973,12 @@ pub(crate) fn room_key(profile: BinZkProfile, name: &str) -> Result<[Vec<u64>; 2
     Ok(k)
 }
 
+/// [`l1_key`] in the room that the vault takes proofs in.
+pub(crate) fn vault_key(manifest: &NetworkManifest) -> Result<[Vec<u64>; 2], String> {
+    let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution else { return Err("this vault settles by no proof".into()) };
+    l1_key(manifest, crate::l1::room_name(room))
+}
+
 /// That proofs made here are of the key that the vault takes them under, where it takes proofs. It makes one to know.
 pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
     let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution else { return Ok(()) };
@@ -2047,18 +2053,16 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
         }
         ProverJob::L1TransparentSpan { job_id, first_seq, last_seq, room_name, tape_wire_hex, .. } => {
             let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
-            let (counts, programs) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?);
+            let (counts, [key, _]) = (room(crate::l1::room_name(room_name))?, room_key(profile, crate::l1::room_name(room_name))?);
+            is_key_of(room_name, &key)?;
             let seed = l1_seed(&[room_name.as_bytes(), tape_wire_hex.as_bytes()]);
             let p = on_device(gpu, || tape.prove_l1(l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?.map_err(why)?;
-            let vk_words = p.key(&programs).map_err(why)?;
-            is_key_of(room_name, &vk_words)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,
                 prover_id,
                 first_seq: *first_seq,
                 last_seq: *last_seq,
-                vk_words,
-                book_words: programs.book,
+                key_hex: hex::encode(crate::l1::sealed_key_digest(&key)),
                 proof_words: p.words().map_err(why)?,
                 post_root: tape.post,
                 deposits: tape.deposits,
@@ -2066,19 +2070,17 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
             })
         }
         ProverJob::PermissionlessDaFallback { job_id, seq, room_name, inst, pre_root, published_da_hex, deposits, exits, .. } => {
-            let (counts, programs, data) = (room(crate::l1::room_name(room_name))?, room_programs(crate::l1::room_name(room_name))?, unhex("published data", published_da_hex)?);
+            let (counts, [key, _], data) = (room(crate::l1::room_name(room_name))?, room_key(profile, crate::l1::room_name(room_name))?, unhex("published data", published_da_hex)?);
+            is_key_of(room_name, &key)?;
             let seed = l1_seed(&[room_name.as_bytes(), machine::bytes(inst), machine::bytes(pre_root), &data]);
             let made = on_device(gpu, || prove_published_da_l1(inst, pre_root, &data, l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?;
             let p = made.map_err(why)?;
-            let vk_words = p.key(&programs).map_err(why)?;
-            is_key_of(room_name, &vk_words)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,
                 prover_id,
                 first_seq: *seq,
                 last_seq: *seq,
-                vk_words,
-                book_words: programs.book,
+                key_hex: hex::encode(crate::l1::sealed_key_digest(&key)),
                 proof_words: p.words().map_err(why)?,
                 post_root: p.statement.settled_root,
                 deposits: deposits.clone(),

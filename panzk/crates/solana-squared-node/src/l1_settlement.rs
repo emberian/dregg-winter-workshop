@@ -9,6 +9,7 @@ pub enum SettlementOp {
     Ours,
     Settle,
     Work,
+    Rush,
     Make,
     Fits,
     Due,
@@ -25,6 +26,7 @@ impl SettlementOp {
             Self::Ours => "ours",
             Self::Settle => "settle",
             Self::Work => "work",
+            Self::Rush => "rush",
             Self::Make => "make",
             Self::Fits => "fits",
             Self::Due => "due",
@@ -62,7 +64,64 @@ pub fn worked<E>(mut ask: impl FnMut(SettlementOp) -> Result<bool, E>) -> Result
         if ask(SettlementOp::Work)? { k8(ask) } else { k7(ask) }
     }
     fn k10<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-        if ask(SettlementOp::Make)? { k9(ask) } else { k6(ask) }
+        if ask(SettlementOp::Settle)? { k4(ask) } else { k9(ask) }
+    }
+    fn k11<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Rush)? { k10(ask) } else { k9(ask) }
+    }
+    fn k12<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Make)? { k11(ask) } else { k6(ask) }
+    }
+    fn k13<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Clear)? { k12(ask) } else { Ok(false) }
+    }
+    fn k14<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Fits)? { k11(ask) } else { k13(ask) }
+    }
+    fn k15<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Held)? { k14(ask) } else { k12(ask) }
+    }
+    fn k16<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Due)? { k15(ask) } else { k6(ask) }
+    }
+    fn k17<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Certified)? { k16(ask) } else { k6(ask) }
+    }
+    fn k18<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Next)? { k17(ask) } else { k7(ask) }
+    }
+    k18(&mut ask)
+}
+
+pub fn kept<E>(mut ask: impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+    fn k2<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        ask(SettlementOp::Tidy)?;
+        Ok(true)
+    }
+    fn k3<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        ask(SettlementOp::Clear)?;
+        Ok(false)
+    }
+    fn k4<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Held)? { k3(ask) } else { Ok(false) }
+    }
+    fn k5<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Ours)? { k2(ask) } else { k4(ask) }
+    }
+    fn k6<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Settle)? { k2(ask) } else { k5(ask) }
+    }
+    fn k7<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Work)? { k6(ask) } else { k5(ask) }
+    }
+    fn k8<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Settle)? { k2(ask) } else { k7(ask) }
+    }
+    fn k9<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Rush)? { k8(ask) } else { k7(ask) }
+    }
+    fn k10<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(SettlementOp::Make)? { k9(ask) } else { k4(ask) }
     }
     fn k11<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
         if ask(SettlementOp::Clear)? { k10(ask) } else { Ok(false) }
@@ -74,13 +133,13 @@ pub fn worked<E>(mut ask: impl FnMut(SettlementOp) -> Result<bool, E>) -> Result
         if ask(SettlementOp::Held)? { k12(ask) } else { k10(ask) }
     }
     fn k14<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-        if ask(SettlementOp::Due)? { k13(ask) } else { k6(ask) }
+        if ask(SettlementOp::Due)? { k13(ask) } else { k4(ask) }
     }
     fn k15<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-        if ask(SettlementOp::Certified)? { k14(ask) } else { k6(ask) }
+        if ask(SettlementOp::Certified)? { k14(ask) } else { k4(ask) }
     }
     fn k16<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-        if ask(SettlementOp::Next)? { k15(ask) } else { k7(ask) }
+        if ask(SettlementOp::Next)? { k15(ask) } else { k5(ask) }
     }
     k16(&mut ask)
 }

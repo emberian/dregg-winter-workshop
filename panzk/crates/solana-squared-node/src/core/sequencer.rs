@@ -299,6 +299,37 @@ struct Stuck {
     why: String,
 }
 
+/// A job that provers are given: who has it and until when, and who is passed over for it and until when.
+#[derive(Default)]
+struct Lent {
+    to: Option<(u32, u64)>,
+    passed: BTreeMap<u32, u64>,
+}
+
+impl Lent {
+    /// Whether `id` has it. That one lost what it had, and its lease goes on as it was.
+    fn has(&self, id: u32) -> bool {
+        self.to.is_some_and(|t| t.0 == id)
+    }
+
+    /// Take it from whoever let the lease run out.
+    fn expire(&mut self, now: u64, lease: u64) {
+        if let Some((p, until)) = self.to.take_if(|t| t.1 <= now) {
+            self.passed.insert(p, until + lease);
+        }
+    }
+
+    fn free_for(&self, id: u32, now: u64) -> bool {
+        self.to.is_none() && self.passed.get(&id).is_none_or(|until| *until <= now)
+    }
+
+    /// What `by` sent is not the job's proof.
+    fn passes(&mut self, by: u32, until: u64) {
+        self.to = self.to.filter(|t| t.0 != by);
+        self.passed.insert(by, until);
+    }
+}
+
 /// A batch that is locked and opened, on its way to L1.
 struct Sequenced {
     a: Assembled,
@@ -313,12 +344,10 @@ struct Sequenced {
     var: u64,
     waiting: Vec<Waiting>,
     job: ProverJob,
-    /// Who has a lease on its job, and until when.
-    assigned: Option<(u32, u64)>,
+    /// Its proof for the committee, and the one for L1 where the vault asks for one. Two provers make them at once: neither waits for the other or for the certificate.
+    lent: [Lent; 2],
     /// Another producer's batch, whose maker sees to it until then.
     until_ms: Option<u64>,
-    /// Provers that are passed over for its job, and until when.
-    passed: BTreeMap<u32, u64>,
     settled: Option<String>,
     /// How many proofs of it were refused, and why the last one was.
     refused: Option<(u64, String)>,
@@ -328,8 +357,8 @@ struct Sequenced {
     reached_ms: Option<u64>,
     cert: Option<Certificate>,
     sent_ms: u64,
-    /// Its proof for L1, where the vault asks for one: the job, and the action it makes.
-    l1_proof: Option<(Vec<u64>, Vec<u64>, Vec<u64>)>,
+    /// Its proof for L1, where the vault asks for one.
+    l1_proof: Option<Vec<u64>>,
     l1_ms: Option<u64>,
 }
 
@@ -1860,9 +1889,8 @@ impl Sequencer {
             var: r.value_at_risk * u64::from(r.promised),
             waiting,
             job,
-            assigned: None,
+            lent: Default::default(),
             until_ms: (!mine).then(|| c.now_ms + standby_ms(c)),
-            passed: BTreeMap::new(),
             settled: None,
             refused: None,
             signatures: BTreeMap::new(),
@@ -1880,45 +1908,34 @@ impl Sequencer {
 
     // --- Proofs ---
 
-    /// The job of `q` that nobody does: its proof for the committee, and then for L1 where the vault wants one.
-    fn job_of(q: &Sequenced, execution: &L1ExecutionKind) -> Option<ProverJob> {
-        if q.settled.is_none() && q.cert.is_none() {
+    /// Which of [`Sequenced::lent`] are still to be done.
+    fn wants(q: &Sequenced, execution: &L1ExecutionKind) -> [bool; 2] {
+        [q.settled.is_none() && q.cert.is_none(), q.l1_proof.is_none() && matches!(execution, L1ExecutionKind::L1ZkProof { .. })]
+    }
+
+    /// Job `i` of [`Sequenced::lent`].
+    fn job_of(q: &Sequenced, i: usize, execution: &L1ExecutionKind) -> Option<ProverJob> {
+        if i == 0 {
             return Some(q.job.clone());
         }
-        let L1ExecutionKind::L1ZkProof { room, .. } = execution else { return None };
-        let ProverJob::OffchainStepBatch { job_id, seq, tape_wire_hex, .. } = &q.job else { return None };
-        (q.cert.is_some() && q.l1_proof.is_none()).then(|| ProverJob::L1TransparentSpan {
-            job_id: *job_id ^ 1,
-            first_seq: *seq,
-            last_seq: *seq,
-            room_name: room.clone(),
-            tape_wire_hex: tape_wire_hex.clone(),
-        })
+        let (L1ExecutionKind::L1ZkProof { room, .. }, ProverJob::OffchainStepBatch { job_id, seq, tape_wire_hex, .. }) = (execution, &q.job) else { return None };
+        Some(ProverJob::L1TransparentSpan { job_id: *job_id ^ 1, first_seq: *seq, last_seq: *seq, room_name: room.clone(), tape_wire_hex: tape_wire_hex.clone() })
     }
 
+    /// What the prover `id` does next: what it has a lease on, or the first job that nobody has.
     fn assign(&mut self, c: &Common, from: PeerId, id: u32) -> Effects {
-        let (now, lease) = (c.now_ms, lease_ms(c));
-        let job = self.behind.values_mut().find_map(|q| {
-            if let Some((p, until)) = q.assigned.filter(|a| a.1 <= now) {
-                q.assigned = None;
-                q.passed.insert(p, until + lease);
-            }
-            let may = match q.assigned {
-                // It lost what it had, and its lease goes on as it was.
-                Some((p, _)) => p == id,
-                None => q.passed.get(&id).is_none_or(|until| *until <= now),
-            };
-            let job = Self::job_of(q, &c.manifest.execution).filter(|_| may && q.until_ms.is_none_or(|t| t <= now))?;
-            q.assigned = q.assigned.or(Some((id, now + lease)));
-            Some(job)
-        });
+        let (now, lease, execution) = (c.now_ms, lease_ms(c), &c.manifest.execution);
+        self.behind.values_mut().flat_map(|q| &mut q.lent).for_each(|l| l.expire(now, lease));
+        let mut first = |may: &dyn Fn(&Lent) -> bool| {
+            self.behind.values_mut().filter(|q| q.until_ms.is_none_or(|t| t <= now)).find_map(|q| {
+                let wants = Self::wants(q, execution);
+                let i = (0..2).find(|i| wants[*i] && may(&q.lent[*i]))?;
+                q.lent[i].to.get_or_insert((id, now + lease));
+                Self::job_of(q, i, execution)
+            })
+        };
+        let job = first(&|l| l.has(id)).or_else(|| first(&|l| l.free_for(id, now)));
         vec![send(from, WireMsg::ProverJobAssigned { job })]
-    }
-
-    /// What the prover `by` sent for `q` is not its proof.
-    fn passes(q: &mut Sequenced, c: &Common, by: u32) {
-        q.assigned = q.assigned.filter(|a| a.0 != by);
-        q.passed.insert(by, c.now_ms + lease_ms(c));
     }
 
     pub(super) fn on_output(&mut self, c: &mut Common, by: u32, o: ProverOutput) -> Result<Effects, String> {
@@ -1941,15 +1958,15 @@ impl Sequencer {
                 }
                 if let Err(e) = ok {
                     q.refused = Some((q.refused.as_ref().map_or(1, |r| r.0 + 1), e.clone()));
-                    Self::passes(q, c, by);
+                    q.lent[0].passes(by, c.now_ms + lease_ms(c));
                     return Err(format!("prover {by}'s batch {seq}: {e}"));
                 }
-                (q.assigned, q.settled) = (None, Some(settled_wire_hex));
-                q.passed.clear();
+                q.settled = Some(settled_wire_hex);
                 self.certify(seq, c)
             }
-            ProverOutput::L1TransparentSpan { first_seq, vk_words, book_words, proof_words, .. } => {
+            ProverOutput::L1TransparentSpan { first_seq, key_hex, proof_words, .. } => {
                 let Some(q) = self.behind.get_mut(&first_seq).filter(|q| q.l1_proof.is_none()) else { return Ok(vec![]) };
+                let [key, book] = super::vault_key(&c.manifest)?;
                 let shown = c.shown(&q.a.tape.claims, &q.a.proofs)?;
                 let of = Claimed {
                     header: &q.a.header,
@@ -1959,11 +1976,13 @@ impl Sequencer {
                     exits: &q.a.tape.exits,
                     shown: shown.as_ref(),
                 };
-                if let Err(e) = l1_proof::check(&c.manifest, Words { key: &vk_words, book: &book_words, proof: &proof_words }, &of) {
-                    Self::passes(q, c, by);
+                let ours = hex::encode(crate::l1::sealed_key_digest(&key));
+                let good = if key_hex == ours { l1_proof::check(&c.manifest, Words { key: &key, book: &book, proof: &proof_words }, &of) } else { Err(format!("it is under the key {key_hex}, and the vault's is {ours}")) };
+                if let Err(e) = good {
+                    q.lent[1].passes(by, c.now_ms + lease_ms(c));
                     return Err(format!("prover {by}'s proof of batch {first_seq} for L1: {e}"));
                 }
-                (q.assigned, q.l1_proof, q.l1_ms) = (None, Some((vk_words, book_words, proof_words)), None);
+                (q.l1_proof, q.l1_ms) = (Some(proof_words), None);
                 self.push(c)
             }
             ProverOutput::PermissionlessSettledOnL1 { .. } => Ok(vec![]),
@@ -2106,10 +2125,11 @@ impl Sequencer {
                 L1Action::SettleLedgerRun { header, cert, opening: q.opening.clone(), items }
             }
             L1ExecutionKind::L1ZkProof { .. } => {
-                let Some((vk_words, book_words, proof_words)) = q.l1_proof.clone() else { return Ok(out) };
+                let Some(proof_words) = q.l1_proof.clone() else { return Ok(out) };
+                let [vk_words, book_words] = super::vault_key(&c.manifest)?;
                 let (deposits, exits) = (q.a.tape.deposits.clone(), q.a.tape.exits.clone());
                 let shown = c.shown(&q.a.tape.claims, &q.a.proofs)?;
-                L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown }
+                L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, keep: true }
             }
         };
         q.l1_ms = Some(c.now_ms);

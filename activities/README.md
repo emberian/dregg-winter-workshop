@@ -97,8 +97,9 @@ That the two generated Rust files are what the programs print is checked by
 * [Settlement](Settlement.lean) settles a SolanaSquared batch on L1 by a payer
   who may stop at any transaction, or be replaced by another when the
   operator's lease lapses. `sent_when_allowed`, `ends_clean`, `work_is_kept`,
-  `one_account` and `settled_once` hold of any history of interrupted attempts while others
-  move the vault, and `restart_settles` says one attempt that L1 answers is enough.
+  `early_once`, `one_account` and `settled_once` hold of any history of interrupted attempts while others
+  move the vault, and `restart_settles` says one attempt that L1 answers is enough. A payer who settles batch after batch keeps the
+  account of the work (`next_batch_goes_in_the_same_account`), and the settlement goes out while the work is still landing.
   solana-squared-node compiles the [generated functions](../panzk/crates/solana-squared-node/src/l1_settlement.rs);
   its [driver](../panzk/crates/solana-squared-node/src/l1_settle.rs) answers the operations, and
   its tests stop it at every transaction of a run and of a proof's check against the real program.

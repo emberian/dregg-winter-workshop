@@ -258,6 +258,9 @@ fn native_calls_match_lean() {
     audit.compare("worked", "Settlement", "Settlement.worked", |f| {
         settlement::worked(|op| f(label(op, op.name())))
     });
+    audit.compare("kept", "Settlement", "Settlement.kept", |f| {
+        settlement::kept(|op| f(label(op, op.name())))
+    });
     audit.compare("vouched", "Settlement", "Settlement.vouched", |f| {
         settlement::vouched(|op| f(label(op, op.name())))
     });

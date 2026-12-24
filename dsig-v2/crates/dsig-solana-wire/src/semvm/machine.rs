@@ -395,6 +395,14 @@ pub fn arriving(w: &mut [u64]) -> Option<(&mut [u64], &mut [u8])> {
     Some((&mut head[c::MARKS..], to))
 }
 
+/// Begin the check in `w` anew, for a proof that its payer calls `id` and which is all of the account past its `state` words. Of the check before it, only whose it is and the
+/// key's own numbers stay, so it is a check in a new account.
+pub fn again(w: &mut [u64], state: usize, id: u64) {
+    w[c::PHASE..c::ABSORBED].fill(0);
+    w[c::MARKS..state].fill(0);
+    (w[c::PROOF], w[c::ID]) = ((w.len() - state) as u64, id);
+}
+
 /// Words of the proof that are there, in order from the first, in the check whose first words are `w`.
 pub fn there(w: &[u64]) -> u64 {
     let (from, all) = (w[c::FROM], w[c::PROOF]);
