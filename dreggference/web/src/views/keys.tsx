@@ -5,7 +5,7 @@ import { For, Show, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
 import { sol, some } from "../format";
 import type { Session } from "../session";
-import { Copy, CopyButton, Facts, Field, Go, Panel, doing } from "../ui";
+import { Copy, CopyButton, Sheet, Facts, Field, Go, Panel, doing } from "../ui";
 
 /** The names of the networks on which this wallet's key is good. */
 const Networks = (p: { chain: Chain }) => <>{p.chain.networks().length > 1 ? p.chain.networks().map(n => n.name).join(" and ") : p.chain.network()?.name}</>;
@@ -15,6 +15,16 @@ export function RecoveryCode(p: { session: Session }) {
   return <><h3>Recovery code</h3>
     <Show when={code()} fallback={<><p class="fine">It opens this wallet in any browser. Without it, clearing this site's data loses the wallet, unless you opened it with a Solana wallet. Safari clears the data of a site by itself when you have not used the site for seven days. It does not bring back payments that you sent and nobody has taken: only this browser can take those back.</p><Go of={show} name="Show the recovery code" quiet /></>}>
       {c => <><p class="code">{c()}</p><div class="actions"><CopyButton text={c()} name="Copy" /><button type="button" onClick={() => setCode(undefined)}>Hide</button></div><p class="fine">Whoever has it can spend what this wallet holds.</p></>}</Show></>;
+}
+
+/** To whoever has something in a wallet that only this browser has: said until they have the code. */
+export function Unsaved(p: { session: Session; holds: boolean }) {
+  const [open, setOpen] = createSignal(false), [code, setCode] = createSignal<string>();
+  const show = doing(async () => { setCode(await p.session.backup()); setOpen(true); });
+  const shut = () => { setOpen(false); setCode(undefined); };
+  return <Show when={p.holds && p.session.unsaved()}><section class="panel unsaved" aria-label="Save your account"><div><strong>Only this browser has your account</strong><p class="fine">Clearing this site's data would lose it, and what it holds.</p></div><Go of={show} name="Save it" quiet />
+    <Sheet title="Your recovery code" open={open()} close={shut}><p class="fine">It opens this wallet in any browser. Put it where you keep passwords. Whoever has it can spend what the wallet holds.</p>
+      <p class="code">{code()}</p><CopyButton text={code() ?? ""} name="Copy it" /><div class="go"><button type="button" class="primary" onClick={() => { p.session.codeSaved(); shut(); }}>I have saved it</button></div></Sheet></section></Show>;
 }
 
 /** Take the key out of this browser. Unless a Solana wallet makes it again, its code is shown first, and whoever leaves says that they have it. */

@@ -11,7 +11,7 @@ import { about, ago, base58, count, decimal, lasts, plainly, said, short, sol, s
 import type { Session } from "../session";
 import { Code2D, Copy, CopyButton, Facts, Field, Go, Lines, Outcome, Panel, Sheet, Sum, Tabs, bad, doing, good } from "../ui";
 import { did, took } from "./explorer/batches";
-import { RecoveryCode, SignOut } from "./keys";
+import { RecoveryCode, SignOut, Unsaved } from "./keys";
 import { Seen, askFor, linkTo, onDevnet } from "./links";
 import { People, To, Waits, Who, YourName, addressed } from "./names";
 import { Connected, DevnetFirst, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
@@ -59,6 +59,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
       </Switch>
     </section></Show>
     <div class="stage-side">
+      <Unsaved session={session} holds={BigInt(account()?.lamports ?? 0) > 0n} />
       <Waiting chain={chain} session={session} />
       <Show when={session.view()?.activity.length} fallback={<Latest chain={chain} home={home} />}><Activity chain={chain} session={session} /></Show>
       <Show when={session.me() && !session.elsewhere()}><Settings chain={chain} session={session} /></Show>

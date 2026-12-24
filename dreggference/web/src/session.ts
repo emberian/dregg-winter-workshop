@@ -33,6 +33,8 @@ function signedFor(): { at: string; vault: string } | undefined {
   return s.startsWith("{") ? JSON.parse(s) as { at: string; vault: string } : { at: HOME, vault: s };
 }
 
+/** The address of the wallet whose recovery code its holder has. It goes when they sign out. */
+const SAVED = "solana2/code-saved";
 const KEPT = "This browser has a wallet that did not open. Its key is still here: try again, or reload the page. A recovery code opens another wallet in its place. What went wrong: ";
 
 export type Me = { address: string; publicKey: string };
@@ -111,6 +113,7 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
 export function createSession(chain: Chain) {
   const [me, setMe] = createSignal<Me>(), [elsewhere, setElsewhere] = createSignal<string>();
   const [view, setView] = createSignal<Overview>(), [trouble, setTrouble] = createSignal<string>();
+  const [saved, setSaved] = createSignal(localStorage.getItem(SAVED));
   const [showing, setShowing] = createSignal(false), [opening, setOpening] = createSignal(true);
   /** The last admission that left the wallet, for a door or beside a spend. */
   const [handed, setHanded] = createSignal<string>();
@@ -183,8 +186,12 @@ export function createSession(chain: Chain) {
     else await keeper.restore(from.code);
     // A browser may drop what a site keeps when its disk is full, unless the site has asked it not to.
     void navigator.storage?.persist?.().catch(() => false);
+    // A browser that is short of room, or Safari after a week without a visit, drops what a site stored, and the key with it. Some browsers grant this unasked.
+    void navigator.storage?.persist?.().catch(() => false);
     if (from === "solana") localStorage.setItem(SIGNED_FOR, JSON.stringify({ at: chain.url(), vault: chain.network()!.vault })); else localStorage.removeItem(SIGNED_FOR);
     await connect();
+    const mine = me()?.address;
+    if (typeof from === "object" && mine) { localStorage.setItem(SAVED, mine); setSaved(mine); }
   }
 
   function refresh(): Promise<void> {
@@ -312,6 +319,9 @@ export function createSession(chain: Chain) {
     addressReady: (): { done: boolean; seconds: number } => !ADDRESS_AFTER_SETTLEMENT ? { done: true, seconds: 0 } : since() === undefined ? { done: false, seconds: 0 } : chain.settles(since()!),
     /** The address of the wallet's account here, in hex. */
     accountKey: () => mine().here(), dealsAt: () => mine().dealsAt(),
+    /** Whether this browser has the only key of the wallet, and its holder has not said that they have its recovery code. */
+    unsaved: () => { const m = me(); return m !== undefined && keeper !== undefined && signedFor() === undefined && saved() !== m.address; },
+    codeSaved: () => { const m = me()?.address; if (m) { localStorage.setItem(SAVED, m); setSaved(m); } },
     /** Whether a Solana wallet makes this browser's key again. */
     ofSolana: () => { me(); return signedFor() !== undefined; },
     /** Whether the wallet is the extension, which has a window of its own. */
@@ -330,7 +340,7 @@ export function createSession(chain: Chain) {
     /** Take the wallet out of this browser, with all that this page wrote for it. How often each one-time key has signed stays, for the wallet may come back. */
     async disconnect() {
       const mine = me()?.address;
-      if (keeper) { await keeper.remove(); localStorage.removeItem(SIGNED_FOR); } else await wallet?.features["standard:disconnect"].disconnect();
+      if (keeper) { await keeper.remove(); localStorage.removeItem(SIGNED_FOR); localStorage.removeItem(SAVED); setSaved(null); } else await wallet?.features["standard:disconnect"].disconnect();
       left(); solana.leave();
       if (mine) forget(mine);
     },

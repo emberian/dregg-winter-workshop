@@ -5,6 +5,7 @@ import type { Chain } from "../chain";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
 import type { Cleared } from "../../wallet-ext/src/node";
+import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
 import { Choice, Copy, type Doing, type Fact, Facts, Field, Go, Lines, Panel, Sum, Tabs, Turn, bad, doing, good } from "../ui";
 
@@ -49,6 +50,7 @@ export function Cash(p: { chain: Chain; session: Session }) {
       </Show>
     </section>
     <div class="stage-side">
+      <Unsaved session={session} holds={live().length > 0} />
       <Waits session={session} />
       <Show when={session.me() && !session.elsewhere()}><Panel title="Your notes" side={<Show when={shown()}><small>{some(chain.state()?.of?.records.length ?? 0, "payment")} tried</small></Show>}>
         <Switch fallback={<ul class="notes"><For each={session.view()!.notes}>{n => <li data-spent={n.spent || undefined}><strong>{money(n.asset, n.amount, asset())}</strong><span>note {n.leafIndex}{n.spent ? ", spent" : ""}</span><Copy text={n.commitment} what="the note's commitment" /></li>}</For></ul>}>

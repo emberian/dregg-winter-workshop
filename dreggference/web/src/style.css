@@ -312,6 +312,7 @@ tr[data-here] td { font-weight: 600; }
 .skeleton { display: inline-block; width: 6em; max-width: 100%; height: .8em; border-radius: 6px; background: var(--line); animation: breathe 1.4s ease-in-out infinite alternate; } .skeleton.wide { width: 100%; }
 @keyframes breathe { from { opacity: .45; } to { opacity: 1; } }
 .sheet { width: min(440px, calc(100vw - 24px)); max-height: calc(100dvh - 48px); padding: 0; border: 1px solid var(--line); border-radius: 24px; background: var(--sheet); color: inherit; overflow: auto; }
+.sheet, .panel > .sheet { margin: auto; }
 .sheet::backdrop { background: #06100ccc; }
 .sheet > div { display: grid; gap: 14px; padding: 20px; } .sheet header { display: flex; align-items: center; justify-content: space-between; } .sheet h2 { font-size: 19px; }
 .option { padding-top: 14px; border-top: 1px solid var(--line); } .sheet header + .option { padding-top: 0; border-top: 0; } .option h3 { margin: 0 0 4px; font-size: 15px; } .option .fine { margin: 0 0 12px; }
@@ -337,3 +338,4 @@ tr[data-here] td { font-weight: 600; }
   .latest > li { grid-template-columns: 3.2em minmax(0, 1fr) auto; }
 }
 @media (max-width: 400px) { .brand span { display: none; } }
+.unsaved { display: flex; align-items: center; gap: 16px; border-color: var(--wait); } .unsaved > div:first-child { flex: 1; } .unsaved .fine { margin: 2px 0 0; } .unsaved > .go { flex: none; }
