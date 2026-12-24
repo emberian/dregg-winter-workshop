@@ -756,6 +756,8 @@ fn pays(asset: u64, n: i64, fee: u64) -> Result<Moves, String> {
 /// The transaction by which the part of some deposits that is of one asset goes to its owner.
 pub struct Leaving {
     pub asset: u64,
+    /// The deposits that have some of it. One that has none may be gone when this runs.
+    pub names: Vec<Hash>,
     pub amount: u64,
     pub salt: Root,
     /// The hall, the asset's store if it has one, and the owner's account for it.
@@ -769,11 +771,16 @@ pub fn leaving(e: &MarketsEnv, m: &Markets, slot: u64, signer: &[u8; 32], names:
     if owner != *signer {
         return Err("a deposit of somebody else".into());
     }
+    let has = |n: &Hash, asset: u64| m.hall.entries().get(n).is_some_and(|x| match &x.stage {
+        basket::Stage::Filled(owed) => owed.iter().any(|o| o.0 == asset),
+        _ => x.deposit.asset == asset,
+    });
     let one = |(asset, amount)| {
+        let names: Vec<Hash> = names.iter().filter(|n| has(n, asset)).copied().collect();
         let to = holding(signer, account_number(e.market(), asset));
         let keys: Vec<Root> = std::iter::once(e.hall).chain(e.store_of(asset)).chain([to]).collect();
-        let salt = short(&ticket::collect(&wide(&e.hall), names, asset));
-        Leaving { asset, amount, salt, tx: tx_of(&salt, &[], keys.iter().copied()), keys }
+        let salt = short(&ticket::collect(&wide(&e.hall), &names, asset));
+        Leaving { asset, names, amount, salt, tx: tx_of(&salt, &[], keys.iter().copied()), keys }
     };
     Ok(takes.into_iter().map(one).collect())
 }
@@ -880,7 +887,7 @@ impl Work {
                         self.batch.create(vk, None, PLAIN, account_number(e.market(), l.asset)).map_err(why)?;
                     }
                     let com = narrow(&vk_account(self.batch.ledger(), &to)?.commitment).ok_or("a commitment")?;
-                    let action = Move::Leave { names: names.clone(), only: Some(l.asset), signature: sig(&t.leave_hex)? };
+                    let action = Move::Leave { names: l.names.clone(), only: Some(l.asset), signature: sig(&t.leave_hex)? };
                     let before = m.hall.clone();
                     (m.hall, _) = basket::moved(&e.hall_key, &before, &action, self.slot())?;
                     let n = signed(l.amount)?;
@@ -1147,7 +1154,7 @@ pub(crate) fn house_next(env: &Env, w: &Work) -> Option<MarketAct> {
     let done: Vec<Hash> = m.hall.entries().iter().filter(|(_, x)| x.deposit.owner == e.house && over(x)).map(|(n, _)| *n).take(64).collect();
     if !done.is_empty() {
         let take = |g: Leaving| {
-            let d = ticket::leave(&wide(&env.inst), &wide(&e.hall), &wide(&g.tx), &done, Some(g.asset));
+            let d = ticket::leave(&wide(&env.inst), &wide(&e.hall), &wide(&g.tx), &g.names, Some(g.asset));
             Some(Take { asset: g.asset, leave_hex: hex::encode(key.sign(&d).to_bytes()), to_hex: sign(g.tx, *g.keys.last()?, moves(g.asset, g.amount as i64))? })
         };
         let takes = leaving(e, &m, l.slot, &e.house, &done).ok()?.into_iter().map(take).collect::<Option<_>>()?;

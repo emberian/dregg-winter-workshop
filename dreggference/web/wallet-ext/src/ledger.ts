@@ -783,9 +783,9 @@ export class Ledger {
         for (const t of mine.flatMap(d => d.takes)) sum.set(t.asset, (sum.get(t.asset) ?? 0n) + BigInt(t.amount));
         taken = mine.map(d => d.deposit);
         const by = [...sum].sort((a, b) => BigInt(a[0]) < BigInt(b[0]) ? -1 : 1);
-        const takes = await Promise.all(by.map(async ([asset, amount]) => ({ asset, amount: String(amount), nonce: await this.#nonce(asset) })));
+        const takes = await Promise.all(by.map(async ([asset, amount]) => ({ asset, amount: String(amount), deposits: mine.filter(d => d.takes.some(t => t.asset === asset)).map(d => d.deposit), nonce: await this.#nonce(asset) })));
         // Two for each asset: that it leaves the hall, and that the account takes it.
-        const { signatures: s } = await this.wallet.approve({ collect: { ...of, deposits: taken, takes, slot } }) as { signatures: string[] };
+        const { signatures: s } = await this.wallet.approve({ collect: { ...of, takes, slot } }) as { signatures: string[] };
         return { act: "collect", signer_pubkey_hex: me, deposits: taken, takes: takes.map((t, i) => ({ asset: new U64(t.asset), leave_hex: s[2 * i], to_hex: s[2 * i + 1] })) };
       });
       for (const a of (await this.activity()).filter(a => a.hall && taken.includes(a.hall.deposit))) await this.#note(a.id, { hall: { ...a.hall!, taken: true } });

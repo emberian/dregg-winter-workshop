@@ -241,6 +241,17 @@ fn subject(label: &[u8], parts: &[&[u8]]) -> Hash {
     digest50_framed(label, parts)[..32].try_into().expect("32 bytes")
 }
 
+/// The spend of a shielded note that `action` has, and whether it is a trade in the pool. An order of the hall that a note pays for takes lamports out of
+/// the pool as an exit does, and leaves change there.
+fn spend_of(action: &MempoolAction) -> Option<(&str, bool)> {
+    match action {
+        MempoolAction::ShieldedSwap { spend_wire_hex, .. } => Some((spend_wire_hex, true)),
+        MempoolAction::ShieldedRenew { spend_wire_hex, .. } | MempoolAction::ShieldedExit { spend_wire_hex, .. } => Some((spend_wire_hex, false)),
+        MempoolAction::Market { act: crate::markets::MarketAct::Basket { note: Some(n), .. } } => Some((&n.spend_wire_hex, false)),
+        _ => None,
+    }
+}
+
 /// What a claim's proof is for: the kind, the window and whom it pays.
 pub fn claim_subject(kind: &[u8], window: u64, to: &Hash) -> Hash {
     subject(b"solana-squared.credential-claim/v1", &[kind, &window.to_le_bytes(), to])
@@ -503,11 +514,7 @@ impl Service {
 
     /// Whether the gated pool takes `action` with this admission. A swap has to have one. A renewal and an exit may: without one, what they make is not clean.
     pub fn admit(&mut self, action: &MempoolAction, admission: Option<&[u8]>) -> Result<(), String> {
-        let (wire, trades) = match action {
-            MempoolAction::ShieldedSwap { spend_wire_hex, .. } => (spend_wire_hex, true),
-            MempoolAction::ShieldedRenew { spend_wire_hex, .. } | MempoolAction::ShieldedExit { spend_wire_hex, .. } => (spend_wire_hex, false),
-            _ => return Ok(()),
-        };
+        let Some((wire, trades)) = spend_of(action) else { return Ok(()) };
         let Some(g) = &self.gate else { return Ok(()) };
         let spend = Spend::from_bytes(&unhex("a spend", wire)?).ok_or("not a spend")?;
         if let Some(b) = admission {
@@ -655,7 +662,7 @@ impl Desk {
 
     /// Whether `a` is something the gated pool looks at.
     pub(crate) fn gates(&self, a: &MempoolAction) -> bool {
-        self.gated && matches!(a, MempoolAction::ShieldedSwap { .. } | MempoolAction::ShieldedRenew { .. } | MempoolAction::ShieldedExit { .. })
+        self.gated && spend_of(a).is_some()
     }
 
     /// Checking a proof takes a while, so it is not done where connections are served.

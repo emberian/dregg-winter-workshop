@@ -132,6 +132,15 @@ fn renew(spend: &[u8]) -> MempoolAction {
     MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend), kept: None, change: None }
 }
 
+/// An order of the hall that a note pays for.
+fn basket(spend: &[u8]) -> MempoolAction {
+    let note = Some(Box::new(crate::markets::NotePays { spend_wire_hex: hex::encode(spend), change: None }));
+    let act = crate::markets::MarketAct::Basket {
+        note, signer_pubkey_hex: String::new(), batch: 0, limit: 1, lots: 1, sell: false, basket: [0, 0], salt_hex: String::new(), fee: 0, signature_hex: String::new(),
+    };
+    MempoolAction::Market { act }
+}
+
 /// The two trees, from the lists that are served.
 fn sets(v: &Value) -> (CleanAssociationTree, BadDepositGapTree) {
     let (mut clean, mut bad) = (CleanAssociationTree::new(SETS_DEPTH).unwrap(), BadDepositGapTree::new(SETS_DEPTH).unwrap());
@@ -197,10 +206,14 @@ fn a_gated_pool_takes_a_trade_only_of_a_note_that_is_shown_innocent() {
     other[96..128].copy_from_slice(&of(40));
     s.admit(&renew(&other), None).unwrap();
     leaves.extend([of(40), of(41)]);
+    // Nor is the change of a note that paid for an order of the hall and showed nothing.
+    other[96..128].copy_from_slice(&of(50));
+    s.admit(&basket(&other), None).unwrap();
+    leaves.extend([of(50), of(51)]);
     s.notes(&json_of(&leaves)).unwrap();
     let now = s.sets().unwrap();
     let places: Vec<u64> = now["clean"].as_array().unwrap().iter().map(|x| holder::num(&x[0])).collect();
-    assert_eq!(places, [0, 1, 2, 3, 4, 5, 6, 8]);
+    assert_eq!(places, [0, 1, 2, 3, 4, 5, 6, 8, 10]);
     assert_ne!(now["clean_root"], told["clean_root"]);
     s.admit(&swap(&spend), Some(&a)).unwrap();
 

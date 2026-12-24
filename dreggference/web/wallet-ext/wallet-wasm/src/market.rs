@@ -212,9 +212,11 @@ record! {
 
 record! {
     /// What one of the wallet's accounts takes: the account's updates so far are `nonce`.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     pub struct Take {
         pub asset: Num,
+        /// The deposits that have some of it.
+        pub deposits: Vec<H32>,
         pub amount: Num,
         pub nonce: Num,
     }
@@ -227,7 +229,6 @@ record! {
         pub at: H32,
         pub stores: Vec<H32>,
         pub hall: Hall,
-        pub deposits: Vec<H32>,
         pub takes: Vec<Take>,
         pub slot: Num,
     }
@@ -241,10 +242,10 @@ impl Collect {
         if self.stores.len() != m.goods.len() || self.takes.is_empty() || !self.takes.is_sorted_by(|a, b| a.asset.0 < b.asset.0) {
             return Err("a hall with another number of stores than goods, or takings out of order".into());
         }
-        let names: Vec<[u8; 32]> = self.deposits.iter().map(|d| d.0).collect();
         let (at, ledger) = (solana_key(&self.at.0), solana_key(&pinned(pins.instance, "instance name")?.0));
         let (mut digests, mut effects) = (vec![], vec![]);
         for t in &self.takes {
+            let names: Vec<[u8; 32]> = t.deposits.iter().map(|d| d.0).collect();
             let store = m.goods.iter().position(|g| *g == t.asset.0).map(|i| short(&solana_key(&self.stores[i].0)));
             let to = holding(me, account_number(&m, t.asset.0));
             let keys: Vec<Root> = std::iter::once(short(&at)).chain(store).chain([to]).collect();
@@ -255,7 +256,8 @@ impl Collect {
             let what = if t.asset.0 == NATIVE { sol(t.amount.0) } else { format!("{} of {}", t.amount.0, self.hall.name(t.asset.0)) };
             effects.push(effect(Level::Receive, "Receives", what));
         }
-        effects.push(info("Out of", if names.len() == 1 { "one order of the hall".into() } else { format!("{} orders of the hall", names.len()) }));
+        let all: std::collections::BTreeSet<_> = self.takes.iter().flat_map(|t| t.deposits.iter().map(|d| d.0)).collect();
+        effects.push(info("Out of", if all.len() == 1 { "one order of the hall".into() } else { format!("{} orders of the hall", all.len()) }));
         effects.push(info("Good for", format!("slot {} alone", self.slot.0)));
         Ok((effects, digests))
     }

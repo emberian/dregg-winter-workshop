@@ -171,7 +171,7 @@ impl Net {
     fn collect(&self, u: &User, names: &[Hash]) -> MarketAct {
         let (e, l) = (self.e(), self.next());
         let take = |g: Leaving| {
-            let d = ticket::leave(&wide(&self.member.inst), &wide(&e.hall), &wide(&g.tx), names, Some(g.asset));
+            let d = ticket::leave(&wide(&self.member.inst), &wide(&e.hall), &wide(&g.tx), &g.names, Some(g.asset));
             let to = leg_message(&self.member.inst, &l, g.tx, *g.keys.last().unwrap(), &u.pk(), moves(g.asset, g.amount as i64)).unwrap();
             Take { asset: g.asset, leave_hex: u.sign(&d), to_hex: u.sign(&to) }
         };
