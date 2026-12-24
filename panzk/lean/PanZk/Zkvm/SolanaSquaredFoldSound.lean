@@ -865,6 +865,27 @@ theorem proved_is_run (hs : IsComp H Q sponge) (nb : ¬ Book.Broken H Q) {n : Na
     · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hk
       exact ih i (List.mem_range.mp hi)
 
+/-- **A root settles on L1 what the batches under it did.** L1 was at `state` and moved by one proof, whose statement is that of a tree of folds of any depth over batches (`Proved`), with the comparisons
+of `movesL1`: the root before, every batch's entries and exits, a quorum, and the claims that L1 itself established by the calls `cs`. Then some actions of the kernel take L1's state to the one after
+the last batch, with those entries taken in and those exits paid; and for batches `ps` that somebody checked one by one between the two roots, with the same claims and entries, that settlement goes
+through the root that each of them left. It is `span_settles_on_l1`, word for word: L1 learns nothing of folds. -/
+theorem root_settles_on_l1 {M : Type} {cfg : Config} (hs : IsComp H Q sponge) (bc : BookCfg H Q cfg) (N : Native M) {n : Nat} (hn : 0 < n)
+    {state inst pre post claims : Dg} {outs : List Word} (proved : Proved H Q sponge n inst pre post outs) {acts : Word} {ds es : List Crossing}
+    (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es)) {cs : List (Call M)} (hq : Hashing H Q N inst cs) {quorum : Nat} {signers : List Nat}
+    (moved : movesL1 H state pre outs acts claims ds es quorum signers (established H N inst Dg.zero cs))
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = state) (nd : NextDeposits H Q cfg s.inbox ds) :
+    Book.Broken H Q ∨
+      (∃ (as : List (Action (Seen M))) (s' : L2State), applyAll cfg (l1Backend H Q N inst) s as = some s' ∧ Good s' ∧ rootOf H s' = post ∧
+        w64 as.length = acts ∧ as.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∧
+      ∀ ps : List Part, Linked H Q inst pre ps → lastRoot pre ps = post → ChainIn H Q Dg.zero (total ps).claims →
+        chain H (total ps).claims = claims → (total ps).deposits = ds →
+        ∃ (as : List (List (Action (Seen M)))) (s' : L2State), Passes H cfg (l1Backend H Q N inst) s ps as s' ∧
+          applyAll cfg (l1Backend H Q N inst) s as.flatten = some s' ∧ rootOf H s' = post := by
+  by_cases nb : Book.Broken H Q
+  · exact .inl nb
+  obtain ⟨x, step, hin, rfl⟩ := proved_is_run hs nb hn proved
+  exact span_settles_on_l1 bc N step hin hd he hq moved g w ri e nd
+
 theorem word_stream (mem : Heap) (m i : Nat) : TransparentMachine.word mem (2 * m + i) = heapStream mem (BitVec.ofNat 64 m) i := by
   unfold TransparentMachine.word heapStream
   rw [show (2 * m + i) / 2 = m + i / 2 by omega, show (2 * m + i) % 2 = i % 2 by omega, BitVec.zero_add, BitVec.ofNat_add]
@@ -913,6 +934,6 @@ theorem kid_proof (fixed : Option Dg) (n : Nat) {mem : Heap} {dom : UInt8} {inst
 end Regions
 
 #assert_std_axioms kids_linked fold_is_run folded_is_run chain_region childM_bwp keyM_bwp keysM_bwp itemsM_bwp statementM_bwp
-  items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run foldBook_is foldBook_run proved_is_run called_proof kid_proof
+  items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run foldBook_is foldBook_run proved_is_run root_settles_on_l1 called_proof kid_proof
 
 end PanZk.Zkvm.SolanaSquared.Fold

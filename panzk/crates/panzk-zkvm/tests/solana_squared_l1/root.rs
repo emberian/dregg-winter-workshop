@@ -19,7 +19,7 @@ fn a_fold_of_folds_settles() {
     let mut c = step_ledger(id);
     let inst = c.chain.instance();
     let (mut kids, mut deposits, mut exits, mut roots) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (i, (name, n)) in [("small", 1), ("large", 10), ("large", 2), ("small", 1)].into_iter().enumerate() {
+    for (i, (name, n)) in [("small", 1), ("open", 10), ("open", 2), ("small", 1)].into_iter().enumerate() {
         let p = paid(&mut c, n, bob);
         let (kid, after) = p.batch.prove_child(name, [i as u8 + 70; 32]).unwrap();
         (deposits.extend(p.deposits), exits.extend(p.exits), roots.push(after.commitment()));

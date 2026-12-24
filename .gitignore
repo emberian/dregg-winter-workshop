@@ -677,11 +677,11 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/small/calls.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/small/shape.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/small/runs.txt
-/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/large/header.txt
-/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/large/cursors.txt
-/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/large/calls.txt
-/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/large/shape.txt
-/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/large/runs.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/open/header.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/open/cursors.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/open/calls.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/open/shape.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/open/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/cpmm/header.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/cpmm/cursors.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/cpmm/calls.txt
@@ -766,6 +766,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/root/shape.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/root/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/root/verifier.vops
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/root/key.words
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/claims/verifier.vops
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/closed/verifier.vops
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/floor/verifier.vops
@@ -1151,7 +1152,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_q22/transparent_runs.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/verifier.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/small/verifier.desc
-/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/large/verifier.desc
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/open/verifier.desc
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/cpmm/verifier.desc
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/fold/verifier.desc
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/keys.txt
