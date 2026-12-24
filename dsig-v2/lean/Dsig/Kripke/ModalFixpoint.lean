@@ -1,5 +1,5 @@
 /-
-# `Dsig.Kripke.ModalFixpoint` — Multi-Agent Kripke Frames, Modal $\mu$-Calculus, Epistemic Group Modalities & Proof-Producing PIOP Compiler
+# `Dsig.Kripke.ModalFixpoint` — Multi-Agent Kripke Frames, Modal $\mu$-Calculus, Epistemic Group Modalities & a Checker of Model-Checking Certificates
 
 Constructive modal fixpoint
 arithmetization on top of `Dsig.Piop.Core` and `Dsig.Piop.Ir`:
@@ -13,12 +13,17 @@ arithmetization on top of `Dsig.Piop.Core` and `Dsig.Piop.Ir`:
    (`commonKnowledge_iff_reachable`), and the semantic converse well-foundedness meta-theorem
    (`converseWellFounded_ind_via_before`) justifying strict `Before` rank descent for $\mu$ vs.
    rank-free post-fixpoints for $\nu$.
-3. Proof-producing compiler `compileKripkeToPiop` + algebraic `Fp61` PIOP verifier `verifyKripkePiop`:
+3. A certificate checker `verifyKripkeCert`. It reads the whole certificate, and tests the lookup
+   identity at more challenges than the table and the queries have rows, so the test is exhaustive and
+   the check has no error: it is neither succinct nor a PIOP. `compileKripkeToPiop` writes a descriptor
+   for the same frame and formula, of which it is proved only that it tells formulas apart. What is owed
+   for it is `Sat (compileKripkeToPiop M φ w) pub wit → evalModal M emptyVarEnv φ w = true`, as the Horn
+   layer has for CTL and parity games. The checker's rules:
    - $\Diamond_a \varphi$ lowered to $O(1)$ `Shape B` `LookupPull`,
    - $\Box_a \varphi$ lowered to indexed `(a, w, idx, u)` non-omission `LookupPull`s over `idx < outDeg a w`,
    - $\mu X.\,\Phi(X)$ lowered to range-safe `BeforeBound` ($B = 32$) strict rank descent $\tau(u) < \tau(w)$,
    - $\nu X.\,\Phi(X)$ lowered to rank-free post-fixpoint closure $S \subseteq \Phi(S)$,
-4. End-to-end `compileKripke_sound`, `compileKripke_complete`, and `theorem` refutation theorems:
+4. End-to-end `verifyKripkeCert_sound`, `verifyKripkeCert_complete`, and `theorem` refutation theorems:
    `falsifier_omitted_world_rejected`, `falsifier_box_duplicate_pull_forges`,
    `falsifier_duplicate_neighbor_pull_rejected`, `falsifier_unfounded_cycle_rejected`, and
    `falsifier_mu_vs_nu_cycle_polarity`.
@@ -914,7 +919,7 @@ inductive KripkeCert where
   | fixRanked (setBits : List Bool) (ranks : List Nat) (bitWidth : Nat)
       (worldCerts : List (List Bool × List (Nat × List Fp61) × KripkeCert))
 
-structure KripkePiopProof where
+structure KripkeProof where
   cert : KripkeCert
   edgeMults : StaticLookupMultWitness
 
@@ -1084,9 +1089,10 @@ where
       else
         checkRankedWorlds M env x body activeVal setBits ranks bitW (wIdx + 1) rest
 
-/-- Full algebraic `Fp61` PIOP verifier for Kripke modal $\mu$-calculus statements. -/
-def verifyKripkePiop (M : KripkeFrame) (φ : ModalFormula) (rootWorld : Nat)
-    (proof : KripkePiopProof) (challenges : List Fp61) : Bool :=
+/-- Check a whole certificate that `φ` holds at `rootWorld`: its rules, and that each edge it uses is in the
+frame's table, by the lookup identity at more challenges than it has roots. -/
+def verifyKripkeCert (M : KripkeFrame) (φ : ModalFormula) (rootWorld : Nat)
+    (proof : KripkeProof) (challenges : List Fp61) : Bool :=
   M.RadixSafe &&
   φ.WF M &&
   match checkKripkeCert M emptyVarEnv proof.cert φ rootWorld true with
@@ -1204,7 +1210,7 @@ theorem compileKripkeToPiop_binds_formula (M : KripkeFrame) (φ₁ φ₂ : Modal
   simp only [List.cons.injEq, StaticTableDecl.mk.injEq, true_and, and_true] at hTbls
   exact hTbls
 
-/-! ## 4. End-to-End Soundness (`compileKripke_sound`) -/
+/-! ## 4. End-to-End Soundness (`verifyKripkeCert_sound`) -/
 
 private theorem common_eq_nu_desugar (M : KripkeFrame) (hM : M.WF) (env : VarEnv)
     (G : List Nat) (φ : ModalFormula)
@@ -1858,12 +1864,12 @@ decreasing_by
     try simp +arith [KripkeCert.fixRanked.sizeOf_spec, KripkeCert.fixClosure.sizeOf_spec] at *
     try omega
 
-/-- **End-to-End Kripke Modal $\mu$-Calculus PIOP Soundness (`compileKripke_sound`)**. -/
-theorem compileKripke_sound (M : KripkeFrame) (hM : M.WF) (φ : ModalFormula) (rootWorld : Nat)
-    (proof : KripkePiopProof) (challenges : List Fp61) (hChNodup : challenges.Nodup)
-    (hAcc : verifyKripkePiop M φ rootWorld proof challenges = true) :
+/-- **An accepted certificate proves its formula**: `φ` holds at `rootWorld` of the frame. -/
+theorem verifyKripkeCert_sound (M : KripkeFrame) (hM : M.WF) (φ : ModalFormula) (rootWorld : Nat)
+    (proof : KripkeProof) (challenges : List Fp61) (hChNodup : challenges.Nodup)
+    (hAcc : verifyKripkeCert M φ rootWorld proof challenges = true) :
     rootWorld < M.numWorlds ∧ evalModal M emptyVarEnv φ rootWorld = true := by
-  unfold verifyKripkePiop at hAcc
+  unfold verifyKripkeCert at hAcc
   cases hCert : checkKripkeCert M emptyVarEnv proof.cert φ rootWorld true <;> rw [hCert] at hAcc
   · simp at hAcc
   · rename_i rawQueries
@@ -1879,7 +1885,7 @@ theorem compileKripke_sound (M : KripkeFrame) (hM : M.WF) (φ : ModalFormula) (r
       exact (mem_kripkeEdgeLookupTable_iff hM hRad hqLen hqElts).mp hPackedMem
     exact checkKripkeCert_sound M hM proof.cert emptyVarEnv φ rootWorld true rawQueries hφWF hCert hRawEdges
 
-/-! ## 5. Constructive Honest Prover & End-to-End Completeness (`compileKripke_complete`) -/
+/-! ## 5. Constructive Honest Prover & End-to-End Completeness (`verifyKripkeCert_complete`) -/
 
 set_option maxRecDepth 400000
 set_option maxHeartbeats 1200000
@@ -2144,8 +2150,8 @@ def proveKripkeCert (M : KripkeFrame) (env : VarEnv) : ModalFormula → Nat → 
         (maskBits, rankProofs, proveKripkeCert M (updateVarEnv env x maskPred') body z))
       .fixRanked setBits ranks kripkeRankBits worldCerts
 
-/-- Assemble the full `KripkePiopProof` (certificate + `Shape B` `LogUp` multiplicities). -/
-def proveKripkePiop (M : KripkeFrame) (φ : ModalFormula) (rootWorld : Nat) : KripkePiopProof :=
+/-- Assemble the full `KripkeProof` (certificate + `Shape B` `LogUp` multiplicities). -/
+def proveKripkePiop (M : KripkeFrame) (φ : ModalFormula) (rootWorld : Nat) : KripkeProof :=
   let cert := proveKripkeCert M emptyVarEnv φ rootWorld
   let rawQueries := (checkKripkeCert M emptyVarEnv cert φ rootWorld true).getD []
   let packedQueries := rawQueries.map (packTupleFp61 kripkeTupleRadix)
@@ -2925,8 +2931,8 @@ theorem proveKripkeCert_complete (M : KripkeFrame) (hM : M.WF)
         beq_self_eq_true, ↓reduceIte]
       exact hqs
 
-/-- **End-to-End Kripke Modal $\mu$-Calculus PIOP Completeness (`compileKripke_complete`)**. -/
-theorem compileKripke_complete (M : KripkeFrame) (hM : M.WF) (hRad : M.RadixSafe = true)
+/-- **Every formula that holds has a certificate that is accepted.** -/
+theorem verifyKripkeCert_complete (M : KripkeFrame) (hM : M.WF) (hRad : M.RadixSafe = true)
     (φ : ModalFormula) (hφWF : φ.WF M = true)
     (rootWorld : Nat) (hw : rootWorld < M.numWorlds)
     (hTrue : evalModal M emptyVarEnv φ rootWorld = true)
@@ -2935,14 +2941,14 @@ theorem compileKripke_complete (M : KripkeFrame) (hM : M.WF) (hRad : M.RadixSafe
     (hDeg : (kripkeEdgeLookupTable M).entries.length +
       ((checkKripkeCert M emptyVarEnv (proveKripkeCert M emptyVarEnv φ rootWorld) φ rootWorld true).getD []).length <
       challenges.length) :
-    verifyKripkePiop M φ rootWorld (proveKripkePiop M φ rootWorld) challenges = true := by
+    verifyKripkeCert M φ rootWorld (proveKripkePiop M φ rootWorld) challenges = true := by
   have hWBound : M.numWorlds ≤ 2 ^ kripkeRankBits := by
     simp only [KripkeFrame.RadixSafe, Bool.and_eq_true, decide_eq_true_eq] at hRad
     have : kripkeTupleRadix ≤ 2 ^ kripkeRankBits := by decide
     omega
   obtain ⟨qs, hqs, hMem⟩ := proveKripkeCert_complete M hM hWBound φ emptyVarEnv rootWorld hφWF hw
   rw [hTrue] at hqs
-  unfold verifyKripkePiop proveKripkePiop
+  unfold verifyKripkeCert proveKripkePiop
   simp only [hqs, Option.getD_some] at hQLt hDeg ⊢
   have hEdgeBnd := indexedEdgeRows_bounds hM hRad
   have hRawAll : (qs.all fun q => decide (q.length = 4) && q.all (fun x => decide (x < kripkeTupleRadix))) = true := by
@@ -2979,8 +2985,8 @@ def testChallenges10 : List Fp61 :=
 /-- Omitting falsifying neighbor `2` (supplying `pulls` of length `1 ≠ outDeg 0 0 = 2`) is rejected. -/
 theorem falsifier_omitted_world_rejected :
     let omittedCert : KripkeCert := .edgeAll [(1, .leaf)]
-    let badProof : KripkePiopProof := ⟨omittedCert, ⟨[1, 0]⟩⟩
-    verifyKripkePiop twoBranchFrame (.box 0 (.atom 0)) 0 badProof testChallenges10 = false := by
+    let badProof : KripkeProof := ⟨omittedCert, ⟨[1, 0]⟩⟩
+    verifyKripkeCert twoBranchFrame (.box 0 (.atom 0)) 0 badProof testChallenges10 = false := by
   decide
 
 /-- Naive unindexed Box checker: checks only `pulls.length == outDeg`,
@@ -2999,9 +3005,9 @@ theorem falsifier_box_duplicate_pull_forges :
     (`[1, 1]`) under every multiplicity vector—because `(0, 0, 1, 1) ∉ indexedEdgeRows twoBranchFrame`. -/
 theorem falsifier_duplicate_neighbor_pull_rejected (m0 m1 : Nat) :
     let dupCert : KripkeCert := .edgeAll [(1, .leaf), (1, .leaf)]
-    let badProof : KripkePiopProof := ⟨dupCert, ⟨[m0, m1]⟩⟩
+    let badProof : KripkeProof := ⟨dupCert, ⟨[m0, m1]⟩⟩
     [0, 0, 1, 1] ∉ indexedEdgeRows twoBranchFrame ∧
-    verifyKripkePiop twoBranchFrame (.box 0 (.atom 0)) 0 badProof testChallenges10 = false := by
+    verifyKripkeCert twoBranchFrame (.box 0 (.atom 0)) 0 badProof testChallenges10 = false := by
   have hM : twoBranchFrame.WF := by
     intro a ha w hw
     dsimp [twoBranchFrame] at ha hw
@@ -3012,10 +3018,10 @@ theorem falsifier_duplicate_neighbor_pull_rejected (m0 m1 : Nat) :
   have hChNd : testChallenges10.Nodup := by decide
   have hFalse : evalModal twoBranchFrame emptyVarEnv (.box 0 (.atom 0)) 0 = false := by decide
   refine ⟨by decide, ?_⟩
-  cases hV : verifyKripkePiop twoBranchFrame (.box 0 (.atom 0)) 0 ⟨.edgeAll [(1, .leaf), (1, .leaf)], ⟨[m0, m1]⟩⟩ testChallenges10
+  cases hV : verifyKripkeCert twoBranchFrame (.box 0 (.atom 0)) 0 ⟨.edgeAll [(1, .leaf), (1, .leaf)], ⟨[m0, m1]⟩⟩ testChallenges10
   · rfl
   · exfalso
-    have hSound := (compileKripke_sound twoBranchFrame hM (.box 0 (.atom 0)) 0 _ testChallenges10 hChNd hV).2
+    have hSound := (verifyKripkeCert_sound twoBranchFrame hM (.box 0 (.atom 0)) 0 _ testChallenges10 hChNd hV).2
     rw [hFalse] at hSound; cases hSound
 
 /-- 2-world self-supporting cycle `0 ↔ 1` where atom `0` is `false` everywhere. -/
@@ -3027,10 +3033,10 @@ def twoCycleFrame : KripkeFrame where
   valProp := fun _ _ => false
 
 /-- On the unfounded 2-cycle `0 ↔ 1`, $\mu X.\, (p \vee \Diamond_0 X)$ evaluates to `false` and
-    `verifyKripkePiop` rejects every witness (including forged self-supporting ranks). -/
-theorem falsifier_unfounded_cycle_rejected (badProof : KripkePiopProof) :
+    `verifyKripkeCert` rejects every witness (including forged self-supporting ranks). -/
+theorem falsifier_unfounded_cycle_rejected (badProof : KripkeProof) :
     evalModal twoCycleFrame emptyVarEnv (.mu 0 (.or (.atom 0) (.dia 0 (.var 0)))) 0 = false ∧
-    verifyKripkePiop twoCycleFrame (.mu 0 (.or (.atom 0) (.dia 0 (.var 0)))) 0 badProof testChallenges10 = false := by
+    verifyKripkeCert twoCycleFrame (.mu 0 (.or (.atom 0) (.dia 0 (.var 0)))) 0 badProof testChallenges10 = false := by
   have hM : twoCycleFrame.WF := by
     intro a ha w hw
     dsimp [twoCycleFrame] at ha hw
@@ -3041,22 +3047,22 @@ theorem falsifier_unfounded_cycle_rejected (badProof : KripkePiopProof) :
   have hChNd : testChallenges10.Nodup := by decide
   have hFalse : evalModal twoCycleFrame emptyVarEnv (.mu 0 (.or (.atom 0) (.dia 0 (.var 0)))) 0 = false := by decide
   refine ⟨hFalse, ?_⟩
-  cases hV : verifyKripkePiop twoCycleFrame (.mu 0 (.or (.atom 0) (.dia 0 (.var 0)))) 0 badProof testChallenges10
+  cases hV : verifyKripkeCert twoCycleFrame (.mu 0 (.or (.atom 0) (.dia 0 (.var 0)))) 0 badProof testChallenges10
   · rfl
   · exfalso
-    have hSound := (compileKripke_sound twoCycleFrame hM _ 0 badProof testChallenges10 hChNd hV).2
+    have hSound := (verifyKripkeCert_sound twoCycleFrame hM _ 0 badProof testChallenges10 hChNd hV).2
     rw [hFalse] at hSound; cases hSound
 
 /-- On the 2-cycle `{0 ↔ 1}`, the post-fixpoint `S = [true, true]` (`S ⊆ ◇_0 S`) is accepted
     for greatest fixpoint `ν X. ◇_0 X` with **0 rank checks**, while least fixpoint `μ X. ◇_0 X`
     evaluates to `false` and **rejects** every proof. -/
-theorem falsifier_mu_vs_nu_cycle_polarity (anyMuProof : KripkePiopProof) :
+theorem falsifier_mu_vs_nu_cycle_polarity (anyMuProof : KripkeProof) :
     let nuFormula : ModalFormula := .nu 0 (.dia 0 (.var 0))
     let muFormula : ModalFormula := .mu 0 (.dia 0 (.var 0))
     let nuProof := proveKripkePiop twoCycleFrame nuFormula 0
-    verifyKripkePiop twoCycleFrame nuFormula 0 nuProof testChallenges10 = true ∧
+    verifyKripkeCert twoCycleFrame nuFormula 0 nuProof testChallenges10 = true ∧
     evalModal twoCycleFrame emptyVarEnv muFormula 0 = false ∧
-    verifyKripkePiop twoCycleFrame muFormula 0 anyMuProof testChallenges10 = false := by
+    verifyKripkeCert twoCycleFrame muFormula 0 anyMuProof testChallenges10 = false := by
   have hM : twoCycleFrame.WF := by
     intro a ha w hw
     dsimp [twoCycleFrame] at ha hw
@@ -3065,14 +3071,14 @@ theorem falsifier_mu_vs_nu_cycle_polarity (anyMuProof : KripkePiopProof) :
     | a + 1, _ => omega
     | _, w + 2 => omega
   have hChNd : testChallenges10.Nodup := by decide
-  have hNuAcc : verifyKripkePiop twoCycleFrame (.nu 0 (.dia 0 (.var 0))) 0
+  have hNuAcc : verifyKripkeCert twoCycleFrame (.nu 0 (.dia 0 (.var 0))) 0
       (proveKripkePiop twoCycleFrame (.nu 0 (.dia 0 (.var 0))) 0) testChallenges10 = true := by decide
   have hMuFalse : evalModal twoCycleFrame emptyVarEnv (.mu 0 (.dia 0 (.var 0))) 0 = false := by decide
   refine ⟨hNuAcc, hMuFalse, ?_⟩
-  cases hV : verifyKripkePiop twoCycleFrame (.mu 0 (.dia 0 (.var 0))) 0 anyMuProof testChallenges10
+  cases hV : verifyKripkeCert twoCycleFrame (.mu 0 (.dia 0 (.var 0))) 0 anyMuProof testChallenges10
   · rfl
   · exfalso
-    have hSound := (compileKripke_sound twoCycleFrame hM _ 0 anyMuProof testChallenges10 hChNd hV).2
+    have hSound := (verifyKripkeCert_sound twoCycleFrame hM _ 0 anyMuProof testChallenges10 hChNd hV).2
     rw [hMuFalse] at hSound; cases hSound
 
 end Dsig.Kripke

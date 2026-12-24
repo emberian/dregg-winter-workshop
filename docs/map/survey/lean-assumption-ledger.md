@@ -451,7 +451,7 @@ Other `_sound` theorems seen by signature only:
 - In Emit/Relations.lean: dfa routing :476, kripke box :862, mu-rank :1343, detVPA :1592, umem :2412, hedge tree
   :2774/:3096, keccakCalls :3261 (booleanity only), cbor tree aut :3320, policy :3370.
 - Farkas, LP bound, tropical dual, Buchi progress (CertDescriptorsSound.lean:2809), CallTree
-  (`callTreeJson_sound` CallTree.lean:1605), Horn CTL/νCTL/CFG/egraph/parity/linear, Kripke `compileKripke_sound`
+  (`callTreeJson_sound` CallTree.lean:1605), Horn CTL/νCTL/CFG/egraph/parity/linear, Kripke `verifyKripkeCert_sound`
   ModalFixpoint.lean:1862, `emitWfsDualRankCircuit_sound` Logic/WfsDualRank.lean:2160, and RankedReasons GL/WFS
   (Certs/RankedReasonsZk.lean:855, :1282).
 

@@ -24,21 +24,23 @@ each prover's Fiat–Shamir transcript **before** round-0 challenges.
        `preA ≠ preB` and `TurboShake12 preA = TurboShake12 preB`.
    - Also lifts directly to `Dsig.Category.OpenPiop` (`blindedOpenPiopCompose_or_collision`).
 3. **HVZK Port-Hiding Bijection & ROM Salt-Hiding Theorems**:
-   - `blindedPort_salt_uniform_indistinguishable`: proves via an explicit involution bijection on
-     uniform `256`-bit salt/pad masking composed with per-leg `ZkSlab` simulator bijections that
-     every distinguisher `D` has identical acceptance counts across all valid port witnesses `y_port`
-     and against a witness-independent simulator.
-   - `blindedPort_rom_salt_hiding`: proves that for ANY `Q`-query adversary against `TurboShake12`,
-     at most `Q` out of `2^256` salts can ever hit a queried preimage (`count_bad_salts_le_queries`),
-     leaving `TurboShake12("BLIND_PORT_V1" || y_port || r_port)` unqueried and witness-independent
-     on all remaining salts.
+   - `blindedPort_salt_uniform_indistinguishable`: if each leg is hiding (`LegHvzkSim`, a hypothesis:
+     nothing in this tree gives one for a leg of `dsig-slab`), then so is the pair, for a port word
+     masked by a uniform 256-bit pad: every distinguisher has the same acceptance counts for any two
+     witnesses, and against the simulator.
+   - `blindedPort_rom_salt_hiding`: of any list of distinct salts, at most `Q` make the anchor's
+     preimage one of `Q` given strings. A count; that the anchor at the other salts looks uniform is
+     the step to a random oracle, which is not taken here.
    - `falsifier_unsalted_port_leaks_witness`: proves why omitting the 256-bit salt breaks privacy.
-4. **Pre-Challenge Transcript Binding & Post-Challenge Adaptive Splicing Falsifier**:
-   - `preChallenge_binding_blocks_adaptive_anchor_splice`: absorbing `C_port` and side role before
-     round-0 challenge derivation prevents anchor/side splicing unless `ConcreteCollision fsHash`.
-   - `falsifier_postChallenge_anchor_allows_splicing`: proves constructively that deriving round-0
-     challenges BEFORE binding `C_port` allows a malicious prover to adaptively splice an
-     incompatible port onto a false composed relation, while pre-challenge binding rejects it.
+4. **Why the anchor and the side are absorbed before the first challenge**, on a small example:
+   - `encodePreChallengeTranscript_injective`: the bytes absorbed tell the anchor, the side, the key
+     and the root apart.
+   - `preChallenge_binding_blocks_adaptive_anchor_splice` and
+     `falsifier_postChallenge_anchor_allows_splicing` are of `verifyPreChallengeLeg`, a one-equation
+     check whose values the prover sends and whose challenge has 64 bits. It shows the order of the
+     absorbs and what goes wrong with the other order. It is not `verify_blinded_port_leg` of
+     `dsig-slab`, and no theorem says of two legs which that accepts that they share a port: that
+     would join `blindedPort_compose_or_collision` to the slab's Fiat–Shamir statement.
 -/
 
 namespace Dsig.Category
@@ -429,8 +431,8 @@ theorem shiftSalt256_inv (y₁ y₂ : BitVec 256) (r : Salt256) :
   simp only [BitVec.getLsbD_xor]
   cases y₁.getLsbD i <;> cases y₂.getLsbD i <;> cases r.getLsbD i <;> rfl
 
-/-- Abstract per-leg HVZK simulator interface matching `Dsig.Crypto.ZkSpine.spine_simulator`:
-    given public port view `c`, there is an explicit bijection `(map, inv)` on the leg's private
+/-- What it is for one leg to be hiding, as an assumption: no leg of `dsig-slab` is shown to have
+    one of these. Given public port view `c`, there is an explicit bijection `(map, inv)` on the leg's private
     coin space transporting the real proof view for witness `w` to the witness-independent
     simulated view `sim c`. -/
 structure LegHvzkSim (Wit PortView Coin View : Type) where
@@ -679,8 +681,7 @@ private theorem nodup_filter {α : Type} (p : α → Bool) :
     random oracle, ANY hidden port payload `yPort : List (BitVec 64)`, and ANY `Nodup` pool of
     `256`-bit salts `S : List Salt256`, at most `qs.length ≤ Q` salts in `S` can hit a queried
     preimage `encodePortPreimage yPort r ∈ qs`!
-    On all remaining `S.length - Q` salts, `TurboShake12(encodePortPreimage yPort r)` is an
-    unqueried fresh uniform 400-bit digest completely independent of `yPort`. -/
+    The theorem is this count. It says nothing of the digest at the other salts. -/
 theorem blindedPort_rom_salt_hiding (yPort : List (BitVec 64))
     (qs : List ByteSeq) (Q : Nat) (hQ : qs.length ≤ Q)
     (S : List Salt256) (hSNd : S.Nodup) :
@@ -744,9 +745,9 @@ theorem encodePreChallengeTranscript_injective {a₁ a₂ vk₁ vk₂ s₁ s₂ 
   subst hA; subst hVk; subst hS
   exact ⟨hSide, rfl, rfl, rfl⟩
 
-/-- Compact Fiat–Shamir leg proof transcript carrying the committed `slabRoot`, prover-committed
+/-- The example's transcript, carrying the committed `slabRoot`, prover-committed
     linear blinding response `resp`, and verifier-checked opening tag `portTag : BitVec 64`
-    representing the algebraic binding `resp = secretTag * ch + blind`. -/
+    for `resp = portTag * ch + blind`. -/
 structure FsLegEnvelope where
   slabRoot : Anchor50
   claimedChallenge : BitVec 64
@@ -755,7 +756,9 @@ structure FsLegEnvelope where
   resp : BitVec 64
   deriving DecidableEq, Repr
 
-/-- **Sound Pre-Challenge Verifier (`verifyPreChallengeLeg`)**:
+/-- **The example's check, with the anchor absorbed first**. Anybody can satisfy it for an anchor and a
+    side of their choice, since the prover sends `portTag`, `blind` and `resp`; what it shows is that the
+    challenge depends on both. It
     derives `ch = fsHash (encodePreChallengeTranscript expectedAnchor side expectedVk env.slabRoot)`
     AFTER binding `expectedAnchor` and `side`, verifies `env.claimedChallenge == ch`, and checks
     `env.resp == env.portTag * ch + env.blind`. -/
