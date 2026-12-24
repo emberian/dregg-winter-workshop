@@ -1574,6 +1574,10 @@ def batch_loop():
     last, tested, then = S["batches"][-1]["commit"] if S["batches"] else None, None, []
     while True:
         try:
+            if NEXT.exists():                        # a new version takes over once the tests of the last batch have ended
+                doing("batch", "begins nothing: a new version of this loop takes over")
+                time.sleep(5)
+                continue
             # Always the newest commit; when its artifacts are not emitted yet, the last ones, and what fails
             # then is reported as such.
             pick = fetch()
@@ -2318,7 +2322,7 @@ def run():
     while True:
         for _ in range(120):
             time.sleep(30)
-            if NEXT.exists() and not RUNNING and not EMITTING.is_set() and not BUILDING.is_set():      # nothing slow is lost
+            if NEXT.exists() and not RUNNING and not EMITTING.is_set() and not BUILDING.is_set() and not (TESTS[0] and TESTS[0].is_alive()):      # nothing slow is lost
                 log("a new version takes over")
                 NEXT.replace(LOOP / "integrator.py")
                 subprocess.Popen(["bash", "-c", "sleep 3; " + start_line(LOOP)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
