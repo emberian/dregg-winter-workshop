@@ -1,4 +1,4 @@
-//! Closed Fixed-Point In-Circuit `SemVmZkProof` Multi-Coprocessor & `UniformPlan` Verifier
+//! A fixed-point book over child `SemVmZkProof`s: transcripts, plans and matrix claims in the book, openings outside it
 //! (`PanZk.Zkvm.FixedPointSemVmVerifier` -> `fixed_point_semvm_verifier.sembook`).
 //!
 //! Moves multi-coprocessor word-duplex Fiat–Shamir transcript orchestration, `UniformPlan` shape &
@@ -7,6 +7,11 @@
 //! reconstruction, salted 48-byte `DRGLINK/BUS/v1` `vpBook` port linking, and `CarriedMatrixClaim`
 //! RLC folding **single-source into Lean 4 `SemDsl`** — producing **one** hiding `Qrom148`
 //! [`SemVmZkProof`] whose public statement has constant fixed arity independent of recursion depth.
+//!
+//! **What a receipt does not prove.** The prover checks its children's openings and their Twist proofs in its own process before
+//! the book runs, and derives the ragged side queries there. A receiver of the receipt alone cannot tell whether it did. The book
+//! that checks an opening in the guest is loaded in tests only (`inline_pcs_dir`). So a receipt is evidence between parties who
+//! trust the prover for that, and nothing settles by one; no theorem says what an accepted receipt implies.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;

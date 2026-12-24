@@ -28,11 +28,11 @@ port linking, and `CarriedMatrixClaim` RLC folding **single-source into Lean 4 `
    `AlignedLink`, `Wiring`, `Channel`, `Twist`) and disjoint `MaskBank` partitioning
    `Σ (sends + 3 * products) + 2 * bitVars = numMasks`.
 
-3. **Closed Fixed-Point Self-Verification (`fixed_point_semvm_verifier_sound`):**
-   Proves by structural induction over arbitrary-depth mixed leaf + self-recursive proof trees that
-   one fixed-point `SemVmZkProof` establishes authentic `leafVk` compliance,
-   `SemOutcome.Ok` non-reversion, sequential frontier composition, and `Qrom148` zero-loss QROM
-   headroom across the entire causal cone.
+3. **What the per-node checks add up to (`fixed_point_semvm_verifier_sound`):**
+   A `FixedPointTree` is a tree of records: a key, an outcome, a plan and two states a node, and no proof. If at every node
+   the records pass the checks of `fpChildPlanRowSrc` (`TreeVerified`), then every leaf's record names `leafVk`, outcome 0 and a
+   plan in the budget, and the leaves' states chain. That an accepted `SemVmZkProof` of the book gives such a tree of accepted
+   proofs is not proved, and today's prover checks its children's openings outside the book (`fixed_point_recursion.rs`).
 
 4. **Single-Source 13-Region `SemBook` (`fixedPointSemVmVerifierBook`):**
    Emits `fixed_point_semvm_verifier.sembook` with zero `IntMul` and zero handwritten Rust circuit
@@ -523,7 +523,7 @@ theorem chainTransitions_append {State : Type} :
   | _ :: _ :: _, _, _, _, _, .cons htail, hys =>
       ChainTransitions.cons (chainTransitions_append htail hys)
 
-/-- Arbitrary-depth mixed leaf + self-recursive `SemVmZkProof` tree verified in-circuit. -/
+/-- The records of a tree of proofs, leaves and folds, of any depth: what the book compares of each child. It holds no proof. -/
 inductive FixedPointTree (Vk State : Type) where
   | baseLeaf
       (vk : Vk)
@@ -621,7 +621,7 @@ theorem childrenChainOk_implies_chain {Vk State : Type} [DecidableEq State] :
       (fun c hc => hall c (List.mem_cons_of_mem _ hc))
     simpa [List.flatMap] using chainTransitions_append hc1 htail
 
-/-- Every leaf in `t` ran `leafVk` with `outcome = 0` and valid `UniformPlan` under `budget`. -/
+/-- Every leaf's record in `t` has the key `leafVk`, `outcome = 0` and a valid `UniformPlan` under `budget`. -/
 def AllLeavesSound {Vk State : Type} (leafVk : Vk) (budget : FixedPointSecurityBudget) :
     FixedPointTree Vk State → Prop
   | .baseLeaf vk out u _ _ =>
@@ -672,11 +672,11 @@ private theorem fixedPointTree_sound_aux {Vk State : Type} [DecidableEq Vk] [Dec
 termination_by node => sizeOf node
 decreasing_by exact _hsz
 
-/-- **Closed Fixed-Point Self-Verification Soundness (`fixed_point_semvm_verifier_sound`).**
-For a verified recursive proof tree `.recFold selfVk out u cl cs` of any depth:
-1. Every base leaf ran `cl.leafVk` with `SemOutcome.Ok` (`0`) and passed `uniformPlanGuard cl.budget`
-   (`J = 16`, `pad_null ≥ 5`, `Qrom148` headroom);
-2. All leaf frontier transitions compose sequentially from `cl.preState` to `cl.postState`. -/
+/-- **Records that pass the checks at every node chain from the root's first state to its last**, at any depth. The premise
+`TreeVerified` is of the records alone, and so is the conclusion:
+1. every leaf's record has the key `cl.leafVk`, outcome `0` and a plan that `uniformPlanGuard cl.budget` takes;
+2. the leaves' pairs of states compose from `cl.preState` to `cl.postState`.
+Whether a leaf ran is for whoever ties a record to an accepted proof (`BookLeaf` of `SolanaSquaredBook/Sound` asks it of each leaf). -/
 theorem fixed_point_semvm_verifier_sound {Vk State : Type} [DecidableEq Vk] [DecidableEq State]
     {selfVk : Vk} {out : Nat} {u : UniformPlanConfig} {cl : FixedPointPublicClaim Vk State}
     {cs : List (FixedPointTree Vk State)}

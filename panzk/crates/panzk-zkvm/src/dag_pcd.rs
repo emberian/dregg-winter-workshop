@@ -8,8 +8,10 @@
 //!    `ZKU1` `Everyday80` / `Standard128` ZK with OS CSPRNG entropy), replaying the
 //!    `0x30` `TurboSHAKE12` word-duplex Fiat–Shamir transcript, verifying `K` deferred child step
 //!    proofs' `GF(2^320)` (`BinExt`) sumcheck rounds, and verifying `CarriedMatrixClaim` RLC
-//!    folding in-circuit — reducing `K` child proofs down to **one** parent `SemVmZkProof` plus
-//!    **one** root [`PendingMatrixClaims::decide`] per distinct public matrix.
+//!    folding in-circuit. The children's `BinPcs` openings are checked by the prover's own process
+//!    ([`SemVmProgram::verify_binpcs_deferred`]) and not in the book, so who holds the parent proof alone has the
+//!    sum-checks and the folded matrix claims (one root [`PendingMatrixClaims::decide`] per distinct public matrix), and
+//!    not that the children verify.
 //!
 //! 2. **Horizontal Multi-Shard Megacircuit Continuations ([`MegacircuitSharder`]):**
 //!    Splits a multi-step continuation workload over shared read-only `env_root` (`0` extra
@@ -21,7 +23,8 @@
 //! 3. **General Acyclic Causal-Cone DAG Proof-Carrying Data ([`DagPcdEngine`] / [`DagPcdNode`]):**
 //!    Generalizes linear `h -> h + 1` IVC to arbitrary acyclic causal-cone DAGs (including `m = 0`
 //!    source leaves, `m = 1` chains, and `m >= 2` reconvergent diamond merges) over salted 48-byte
-//!    `DRGLINK/BUS/v1` commitments. SemVM resource nodes prove a local transition.
+//!    `DRGLINK/BUS/v1` commitments. SemVM resource nodes prove a local transition. A receiver checks the certificate of every
+//!    node of the cone ([`DagPcdEngine::verify_linked_dag_frontier`]): the proofs are linked and not folded.
 //!    [`TheoremDag`] separately discharges reusable zkLean proposition imports
 //!    under a receiver-pinned environment and goal.
 

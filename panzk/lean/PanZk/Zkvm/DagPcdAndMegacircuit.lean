@@ -7,7 +7,7 @@ import Dsig.Tactics.StdAxioms
 # `PanZk.Zkvm.DagPcdAndMegacircuit` — Causal-Cone DAG PCD & Horizontal Megacircuit Sharding
 
 1. **`BinPcsParams` Parameter-Pinning Injectivity (`descriptorWordsEnc_injective`).**
-2. **Causal-Cone DAG PCD (`dag_pcd_causal_cone_sound`, `dagPcdNodeBook`).**
+2. **A causal cone of nodes, each with a proof of its own (`dag_cone_imports_are_exports`, `dagPcdNodeBook`).**
 3. **Horizontal Multi-Shard Megacircuit Continuations (`megacircuit_shard_stitch_sound`, `megacircuitShardBook`).**
 -/
 
@@ -223,13 +223,15 @@ theorem node_imports_match_parents_or_collision {V M W Salt D : Type}
     exact Classical.byContradiction fun hno =>
       hfree ((logBusCollisionFree_iff_no_collision commitFn loggedOpenings).mpr hno)
 
-/-- **Causal-Cone DAG PCD Soundness (`dag_pcd_causal_cone_sound`).**
+/-- **In a cone of verified nodes, what a node imports is what its parents export.** That every node was verified is the premise:
+`DagPcdEngine::verify_linked_dag_frontier` checks each node's certificate, and that a checked certificate gives `NodeStepVerified` is
+proved nowhere. There is no recursion here, and nothing about a receiver that sees the root alone.
 If every node in `root`'s causal cone passes local verification (`NodeStepVerified`) and `commitFn` has
 no collision on `loggedOpenings`, then every node `u` of the cone satisfies `Φ` on the payloads its
 parents really export, its export has the expected schema, and its imports are its parents' exports.
 The statement is about each node and its parents, so `parents` need not be acyclic; a consumer that
 composes `Φ` along the cone supplies its own induction. -/
-theorem dag_pcd_causal_cone_sound {V M W Salt D : Type}
+theorem dag_cone_imports_are_exports {V M W Salt D : Type}
     (parents : V → List V)
     (recOf : V → DagNodeRecord M W Salt)
     (commitFn : BusOpening M Salt → D)
@@ -300,7 +302,7 @@ theorem dag_pcd_cone_sound_or_log_collision {V M W Salt D : Type}
   by_cases hfree : LogBusCollisionFree commitFn loggedOpenings
   · right
     intro u hu
-    exact (dag_pcd_causal_cone_sound parents recOf commitFn loggedOpenings expectedSchema
+    exact (dag_cone_imports_are_exports parents recOf commitFn loggedOpenings expectedSchema
       Φ hfree root hconeVer u hu).1
   · left
     exact Classical.byContradiction fun hno =>
@@ -352,7 +354,7 @@ theorem tooth_cycle_not_well_founded {V : Type} (parents : V → List V) (u v : 
   exact hno u (Or.inl rfl)
 
 /-- Concrete 4-vertex reconvergent diamond DAG (`0 -> {1, 2} -> 3`, covering `m = 0, 1, 2`)
-witnessing non-vacuity of `dag_pcd_causal_cone_sound`. -/
+witnessing non-vacuity of `dag_cone_imports_are_exports`. -/
 def diamondParents : Fin 4 → List (Fin 4)
   | ⟨0, _⟩ => []
   | ⟨1, _⟩ => [⟨0, by omega⟩]
@@ -382,7 +384,7 @@ theorem diamond_reconvergent_cone :
 end DagPcd
 
 #assert_std_axioms inCausalCone_parent inCausalCone_trans inCausalCone_leaf
-#assert_std_axioms node_imports_match_parents_or_collision dag_pcd_causal_cone_sound
+#assert_std_axioms node_imports_match_parents_or_collision dag_cone_imports_are_exports
 #assert_std_axioms dag_pcd_cone_sound_or_log_collision tooth_forged_parent_payload_rejected
 #assert_std_axioms tooth_cycle_not_well_founded diamondParents_wf diamond_reconvergent_cone
 
