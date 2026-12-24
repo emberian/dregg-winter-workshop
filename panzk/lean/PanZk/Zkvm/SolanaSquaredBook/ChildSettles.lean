@@ -23,7 +23,7 @@ soundness of the proof system and is stated here as the assumption it is.
 * `no_more_out_than_in`: a child pays out, over any number of batches, no more than it took in.
 * `no_ledger_below_has_more`: down any path of ledgers, none has more than the one it began at.
 
-`Fits.lands` and `Fits.value` are about who is paid. Every exit of a child is of lamports. One with the data `landing` is for an account of the ledger above, and the parent's transaction has two
+`LegFits.lands` and `LegFits.value` are about who is paid. Every exit of a child is of lamports. One with the data `landing` is for an account of the ledger above, and the parent's transaction has two
 accounts then, the child's and that one: as what a transaction moves comes to nothing (`balanced`), the one gets what the other gives, less the fee (`landing_is_paid`). The others are the exits of the
 parent's transaction, and the parent's batch pays them (`ups_are_paid`), so they go up from ledger to ledger to L1.
 -/
@@ -82,7 +82,7 @@ def ChildLeg.blocks (H : Comp) (V : List Dg → Dg) (inst : Dg) (g : ChildLeg) (
 def ChildLeg.states (H : Comp) (g : ChildLeg) (b : Said) : LegStatement := legSt (g.tx H b) g.key b.post g.gain 0#64 0#64 b.pre g.nonce g.slot
 
 /-- What L1 compares of a child's leg in the ledger `inst` with the check of its batch. `Nm` makes the word a program has for a child of its name (`ChildIdentity`). -/
-structure Fits (H : Comp) (Nm : Dg → Dg) (inst : Dg) (g : ChildLeg) (b : Said) : Prop where
+structure LegFits (H : Comp) (Nm : Dg → Dg) (inst : Dg) (g : ChildLeg) (b : Said) : Prop where
   named : b.under ∈ g.code
   child : b.inst = Nm (chain H (childOf inst g.key))
   value : ∀ x ∈ b.ds ++ b.es, x.kind = kValue
@@ -115,7 +115,7 @@ def Tree.Ok : Tree M → Prop
     ChainIn H Q Dg.zero (inBlocks b.ds) ∧ ChainIn H Q Dg.zero (outBlocks b.es) ∧
     Hashing H Q (sees H N V b.inst leg kid) b.inst calls ∧
     (b.claims = Dg.zero ∨ established H (sees H N V b.inst leg kid) b.inst Dg.zero calls = some b.claims) ∧
-    ∀ i, Fits H Nm b.inst (leg i) (kid i).said ∧ ChainIn H Q Dg.zero ((leg i).blocks H V b.inst (kid i).said) ∧ (kid i).Ok
+    ∀ i, LegFits H Nm b.inst (leg i) (kid i).said ∧ ChainIn H Q Dg.zero ((leg i).blocks H V b.inst (kid i).said) ∧ (kid i).Ok
 
 open Classical in
 /-- The kernel's verifiers at a ledger of the tree: L1's own sight, and of a child's leg that it is the one of a batch below. -/
@@ -196,7 +196,7 @@ theorem all_found_ok (nb : ¬ Broken H Q) {inst : Dg} {m : Nat} {leg : Fin m →
 variable {cfg : Config}
 
 /-- What a batch did in the kernel, under the verifiers `be`. -/
-structure Did (H : Comp) (Q : Asked) (cfg : Config) (be : Backend (Seen M)) (b : Said) (s s' : L2State) (acts : List (Action (Seen M))) : Prop where
+structure TreeDid (H : Comp) (Q : Asked) (cfg : Config) (be : Backend (Seen M)) (b : Said) (s s' : L2State) (acts : List (Action (Seen M))) : Prop where
   run : applyAll cfg be s acts = some s'
   good : Good s'
   state : StateIn H Q s'
@@ -211,7 +211,7 @@ under the root that it is settled at, taking in the entries and paying the exits
 made it says what it is. -/
 theorem every_ledger_runs {step : Dg → Prop} (sound : Sound H Q A step) (bc : BookCfg H Q cfg) {t u : Tree M} (ok : t.Ok H Q N V Nm A) (has : t.Has u) (key : step u.said.under)
     {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = u.said.pre) (nd : NextDeposits H Q cfg s.inbox u.said.ds) :
-    Broken H Q ∨ ∃ acts s', Did H Q cfg (u.backend H Q N V) u.said s s' acts := by
+    Broken H Q ∨ ∃ acts s', TreeDid H Q cfg (u.backend H Q N V) u.said s s' acts := by
   by_cases nb : Broken H Q
   · exact .inl nb
   have o := has.ok ok
@@ -225,7 +225,7 @@ theorem every_ledger_runs {step : Dg → Prop} (sound : Sound H Q A step) (bc : 
   have ds := inBlocks_inj (chain_eq nb hin.deposits hd o₂)
   have close : (∃ (acts : List (Action (Seen M))) (s' : L2State), applyAll cfg (treeBackend H Q N V b.inst leg kid) s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
       rootOf H s' = b.post ∧ w64 acts.length = b.n ∧ acts.flatMap exitsOf = b.es.map fun e => (native, e.n.toNat)) →
-      ∃ acts s', Did H Q cfg (treeBackend H Q N V b.inst leg kid) b s s' acts := by
+      ∃ acts s', TreeDid H Q cfg (treeBackend H Q N V b.inst leg kid) b s s' acts := by
     rintro ⟨acts, s', r, g', w', ri', e', n, ex⟩
     exact ⟨acts, s', r, g', w', ri', e', n, ex, by rw [st.inbox nb g w ri e g' w' ri' e', ds]⟩
   refine .inr (close ?_)
@@ -240,23 +240,23 @@ theorem every_ledger_runs {step : Dg → Prop} (sound : Sound H Q A step) (bc : 
 
 /-- The account of a child from one state to another: by batches of the children `is` of the tree, one after another, each from the root that the last one left; and by lamports or tokens sent to it from
 above, which are nobody's in the child. -/
-inductive Carried (H : Comp) {m : Nat} (leg : Fin m → ChildLeg) (kid : Fin m → Tree M) (k : Key) : VkAccount → VkAccount → List (Fin m) → Prop where
-  | same (v : VkAccount) : Carried H leg kid k v v []
+inductive LegsCarried (H : Comp) {m : Nat} (leg : Fin m → ChildLeg) (kid : Fin m → Tree M) (k : Key) : VkAccount → VkAccount → List (Fin m) → Prop where
+  | same (v : VkAccount) : LegsCarried H leg kid k v v []
   | batch {v w : VkAccount} {is : List (Fin m)} (i : Fin m) (key : wide (leg i).key = k) (pre : wide (kid i).said.pre = v.commitment)
-      (rest : Carried H leg kid k { v with commitment := wide (kid i).said.post, port := adjust v.port (ofDeltas (deltasOf (leg i).gain 0#64 0#64)), nonce := v.nonce + 1 } w is) :
-      Carried H leg kid k v w (i :: is)
-  | sent {v w : VkAccount} {is : List (Fin m)} (a : Asset) (n : Nat) (rest : Carried H leg kid k { v with port := bump a n v.port } w is) : Carried H leg kid k v w is
+      (rest : LegsCarried H leg kid k { v with commitment := wide (kid i).said.post, port := adjust v.port (ofDeltas (deltasOf (leg i).gain 0#64 0#64)), nonce := v.nonce + 1 } w is) :
+      LegsCarried H leg kid k v w (i :: is)
+  | sent {v w : VkAccount} {is : List (Fin m)} (a : Asset) (n : Nat) (rest : LegsCarried H leg kid k { v with port := bump a n v.port } w is) : LegsCarried H leg kid k v w is
 
-namespace Carried
+namespace LegsCarried
 variable {m : Nat} {leg : Fin m → ChildLeg} {kid : Fin m → Tree M} {k : Key}
 
-theorem trans {u v w : VkAccount} {is js : List (Fin m)} (h : Carried H leg kid k u v is) (h' : Carried H leg kid k v w js) : Carried H leg kid k u w (is ++ js) := by
+theorem trans {u v w : VkAccount} {is js : List (Fin m)} (h : LegsCarried H leg kid k u v is) (h' : LegsCarried H leg kid k v w js) : LegsCarried H leg kid k u w (is ++ js) := by
   induction h with
   | same => exact h'
   | batch i key pre _ ih => exact .batch i key pre (ih h')
   | sent a n _ ih => exact .sent a n (ih h')
 
-theorem vk {v w : VkAccount} {is : List (Fin m)} (h : Carried H leg kid k v w is) : w.vk = v.vk := by
+theorem vk {v w : VkAccount} {is : List (Fin m)} (h : LegsCarried H leg kid k v w is) : w.vk = v.vk := by
   induction h with
   | same => rfl
   | batch _ _ _ _ ih | sent _ _ _ ih => exact ih
@@ -266,7 +266,7 @@ def Chain (kid : Fin m → Tree M) : Digest → List (Fin m) → Digest → Prop
   | c, [], c' => c = c'
   | c, i :: is, c' => wide (kid i).said.pre = c ∧ Chain kid (wide (kid i).said.post) is c'
 
-theorem chain {v w : VkAccount} {is : List (Fin m)} (h : Carried H leg kid k v w is) : Chain kid v.commitment is w.commitment := by
+theorem chain {v w : VkAccount} {is : List (Fin m)} (h : LegsCarried H leg kid k v w is) : Chain kid v.commitment is w.commitment := by
   induction h with
   | same => rfl
   | batch _ _ pre _ ih => exact ⟨pre, ih⟩
@@ -275,7 +275,7 @@ theorem chain {v w : VkAccount} {is : List (Fin m)} (h : Carried H leg kid k v w
 /-- What the batches moved into the account in all. -/
 def gains (leg : Fin m → ChildLeg) (is : List (Fin m)) : Int := (is.map fun i => (leg i).gain.toInt).sum
 
-theorem port {v w : VkAccount} {is : List (Fin m)} (h : Carried H leg kid k v w is) : net v.port native + gains leg is ≤ net w.port native := by
+theorem port {v w : VkAccount} {is : List (Fin m)} (h : LegsCarried H leg kid k v w is) : net v.port native + gains leg is ≤ net w.port native := by
   induction h with
   | same => simp [gains]
   | batch i _ _ _ ih =>
@@ -285,7 +285,7 @@ theorem port {v w : VkAccount} {is : List (Fin m)} (h : Carried H leg kid k v w 
   | sent a n _ ih =>
     simp only [net_bump] at ih
     split at ih <;> omega
-end Carried
+end LegsCarried
 
 /-- A child's key is no key that L1 reads: no signer's, program's or treasury's, the key of no book, and the root of no tree of one-time keys. In the code its digest has a label of its own. -/
 structure Own (H : Comp) (Q : Asked) (N : Native M) (vk : Dg) : Prop where
@@ -312,7 +312,7 @@ theorem leg_is_a_batch {vk : Dg} (own : Own H Q N vk) {st : LegStatement} {p : S
   · exact ⟨i, e⟩
 
 theorem updated_carried {vk : Dg} (own : Own H Q N vk) {tx : Digest} {slot : Nat} {k : Key} {v w : VkAccount} (u : Updated (treeBackend H Q N V inst leg kid) tx slot k v w) :
-    v.vk = wide vk → ∃ is, Carried H leg kid k v w is := by
+    v.vk = wide vk → ∃ is, LegsCarried H leg kid k v w is := by
   induction u with
   | same v => exact fun _ => ⟨[], .same v⟩
   | @leg v w g key ok _ ih =>
@@ -330,7 +330,7 @@ theorem updated_carried {vk : Dg} (own : Own H Q N vk) {tx : Digest} {slot : Nat
 from the root that the one before left. -/
 theorem child_goes_by_its_batches {vk : Dg} (own : Own H Q N vk) {k : Key} : ∀ {acts : List (Action (Seen M))} {s s' : L2State} {v : VkAccount},
     applyAll cfg (treeBackend H Q N V inst leg kid) s acts = some s' → get k s.accounts = some (.vk v) → v.vk = wide vk →
-      ∃ w is, get k s'.accounts = some (.vk w) ∧ Carried H leg kid k v w is
+      ∃ w is, get k s'.accounts = some (.vk w) ∧ LegsCarried H leg kid k v w is
   | [], s, s', v, h, g, _ => by obtain rfl := Option.some.inj h; exact ⟨v, [], g, .same v⟩
   | a :: acts, s, s', v, h, g, e => by
     simp only [applyAll] at h
@@ -338,7 +338,7 @@ theorem child_goes_by_its_batches {vk : Dg} (own : Own H Q N vk) {k : Key} : ∀
     · cases h
     rename_i m₁ ha
     obtain ⟨u, gu, _, moved⟩ := vkAccount_needs_its_key ha g
-    have one : ∃ is, Carried H leg kid k v u is := by
+    have one : ∃ is, LegsCarried H leg kid k v u is := by
       rcases moved with rfl | ⟨_, _, up⟩ | ⟨_, _, _, _, up⟩ | ⟨d, _, _, rfl⟩
       · exact ⟨[], .same _⟩
       · exact updated_carried own up e
@@ -425,7 +425,7 @@ theorem net_exits : ∀ es : List Crossing, net (amounts (es.map fun e => (nativ
     omega
 
 /-- **What a ledger counts as its own moves by what it takes in less what it pays.** -/
-theorem vault_moves {be : Backend (Seen M)} {b : Said} {s s' : L2State} {acts : List (Action (Seen M))} (d : Did H Q cfg be b s s' acts) (nd : NextDeposits H Q cfg s.inbox b.ds) :
+theorem vault_moves {be : Backend (Seen M)} {b : Said} {s s' : L2State} {acts : List (Action (Seen M))} (d : TreeDid H Q cfg be b s s' acts) (nd : NextDeposits H Q cfg s.inbox b.ds) :
     net s'.vault native = net s.vault native + total' b.ds - total' b.es := by
   have h := actions_vault d.run
   rw [d.inbox, came_next nd, d.exits, net_exits] at h
@@ -434,7 +434,7 @@ theorem vault_moves {be : Backend (Seen M)} {b : Said} {s s' : L2State} {acts : 
 /-- A child's batches, one after another in the kernel, each under the verifiers that L1 had for it. A child has its own entries `cfg`: those its parent's transactions named. -/
 inductive Lives (H : Comp) (Q : Asked) (cfg : Config) : L2State → List Said → L2State → Prop where
   | nil (s : L2State) : Lives H Q cfg s [] s
-  | cons {s u s' : L2State} {b : Said} {bs : List Said} {be : Backend (Seen M)} {acts : List (Action (Seen M))} (d : Did H Q cfg be b s u acts) (nd : NextDeposits H Q cfg s.inbox b.ds)
+  | cons {s u s' : L2State} {b : Said} {bs : List Said} {be : Backend (Seen M)} {acts : List (Action (Seen M))} (d : TreeDid H Q cfg be b s u acts) (nd : NextDeposits H Q cfg s.inbox b.ds)
       (rest : Lives H Q cfg u bs s') : Lives H Q cfg s (b :: bs) s'
 
 theorem Lives.vault {s s' : L2State} {bs : List Said} (h : Lives (M := M) H Q cfg s bs s') :
@@ -466,18 +466,18 @@ theorem no_more_out_than_in {s s' : L2State} {bs : List Said} (h : Lives (M := M
   omega
 
 /-- **What a parent holds for a child covers what the child counts as its own**, after a batch of the parent as before it: the account moved by the batches `is`, and the child went through the same. -/
-theorem covered_stays {k : Key} {v w : VkAccount} {is : List (Fin m)} (c : Carried H leg kid k v w is) (fits : ∀ i ∈ is, Fits H Nm inst (leg i) (kid i).said)
+theorem covered_stays {k : Key} {v w : VkAccount} {is : List (Fin m)} (c : LegsCarried H leg kid k v w is) (fits : ∀ i ∈ is, LegFits H Nm inst (leg i) (kid i).said)
     {s s' : L2State} (h : Lives (M := M) H Q cfg s (is.map fun i => (kid i).said) s') (covers : net s.vault native ≤ net v.port native) :
     net s'.vault native ≤ net w.port native := by
   have p := c.port
   have q := h.vault
-  have e : (((is.map fun i => (kid i).said)).map fun b => total' b.ds - total' b.es).sum = Carried.gains leg is := by
+  have e : (((is.map fun i => (kid i).said)).map fun b => total' b.ds - total' b.es).sum = LegsCarried.gains leg is := by
     clear p q h c
     induction is with
     | nil => rfl
     | cons i is ih =>
       have := (fits i List.mem_cons_self).gain
-      simp only [Carried.gains, List.map_cons, List.sum_cons] at ih ⊢
+      simp only [LegsCarried.gains, List.map_cons, List.sum_cons] at ih ⊢
       rw [ih fun j hj => fits j (List.mem_cons_of_mem _ hj)]
       omega
   rw [e] at q
@@ -556,27 +556,27 @@ theorem Other.no_leg (nb : ¬ Broken H Q) {tx y : Dg} (o : Other H Q y) : ¬ Leg
 theorem Other.of_two {a b e : Dg} (q : ChainIn H Q Dg.zero [a, b, e]) (ne : e.a ≠ 1#64) : Other H Q (chain H [a, b, e]) := ⟨_, e, rfl, q.2.2.1, ne⟩
 
 /-- What a run says of each leg that it leaves as a claim: its transaction pays what its digest names, in this batch. -/
-def Paid (H : Comp) (Q : Asked) (x : Left) (tx y : Dg) : Prop := y ∈ x.claims → LegIn H Q tx y → ∃ xs, Pays H Q tx xs ∧ xs.Sublist x.exits
+def ClaimsPaid (H : Comp) (Q : Asked) (x : Left) (tx y : Dg) : Prop := y ∈ x.claims → LegIn H Q tx y → ∃ xs, Pays H Q tx xs ∧ xs.Sublist x.exits
 
 theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) :
-    (c.op = 0#64 → ∀ tx y, Paid H Q x tx y) ∧
+    (c.op = 0#64 → ∀ tx y, ClaimsPaid H Q x tx y) ∧
     (c.op ≠ 0#64 → ∃ (left : List Crossing) (ks : List Dg) (rest : List Crossing), c.pay = owed H left ∧ OwedIn H Q left ∧ c.tx = chainFrom H c.nm ks ∧ ChainIn H Q c.nm ks ∧
-      x.exits = left ++ rest ∧ ∀ tx y, tx = c.tx ∨ Paid H Q x tx y) := by
+      x.exits = left ++ rest ∧ ∀ tx y, tx = c.tx ∨ ClaimsPaid H Q x tx y) := by
   induction run with
   | halt c idle _ _ => exact ⟨fun _ _ _ m => (by cases m), fun b => absurd idle b⟩
   | @more k k' c c' x y r step rest ih =>
     -- What the rest of the run leaves, all of it leaves.
-    have up : ∀ {tx z}, Paid H Q y tx z → (z ∈ x.claims → ¬ LegIn H Q tx z) → Paid H Q (x.add y) tx z := fun h no m l => by
+    have up : ∀ {tx z}, ClaimsPaid H Q y tx z → (z ∈ x.claims → ¬ LegIn H Q tx z) → ClaimsPaid H Q (x.add y) tx z := fun h no m l => by
       rcases List.mem_append.1 m with m | m
       · exact absurd l (no m)
       · obtain ⟨xs, p, s⟩ := h m l
         exact ⟨xs, p, s.trans (List.sublist_append_right _ _)⟩
     -- An action of one item.
-    have alone : c'.op = 0#64 → (∀ z ∈ x.claims, Other H Q z) → ∀ tx z, Paid H Q (x.add y) tx z := fun o no tx z =>
+    have alone : c'.op = 0#64 → (∀ z ∈ x.claims, Other H Q z) → ∀ tx z, ClaimsPaid H Q (x.add y) tx z := fun o no tx z =>
       up (ih.1 o tx z) fun m => (no z m).no_leg nb
     -- An item that opens a transaction.
     have opens : ∀ {tx s pay : Dg}, c'.op ≠ 0#64 → x.claims = [] → c'.tx = tx → c'.pay = pay → c'.nm = chain H [H s pay] → Q s pay → ChainIn H Q Dg.zero [H s pay] →
-        ∀ t z, Paid H Q (x.add y) t z := fun {tx s pay} o no et ep en hs hn t z m l => by
+        ∀ t z, ClaimsPaid H Q (x.add y) t z := fun {tx s pay} o no et ep en hs hn t z m l => by
       obtain ⟨left, ks, more, h₁, h₂, h₃, h₄, h₅, all⟩ := ih.2 o
       rw [en] at h₃ h₄
       rw [ep] at h₁
@@ -592,7 +592,7 @@ theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg}
     have inside : ∀ {ks' : List Dg}, c'.op ≠ 0#64 → x.exits = [] → c'.pay = c.pay → c'.tx = c.tx → c'.nm = chainFrom H c.nm ks' → ChainIn H Q c.nm ks' →
         (∀ t z, z ∈ x.claims → LegIn H Q t z → t = c.tx) →
         ∃ (left : List Crossing) (ks : List Dg) (rest : List Crossing), c.pay = owed H left ∧ OwedIn H Q left ∧ c.tx = chainFrom H c.nm ks ∧ ChainIn H Q c.nm ks ∧
-          (x.add y).exits = left ++ rest ∧ ∀ tx z, tx = c.tx ∨ Paid H Q (x.add y) tx z := fun {ks'} o e ep et en qn mine => by
+          (x.add y).exits = left ++ rest ∧ ∀ tx z, tx = c.tx ∨ ClaimsPaid H Q (x.add y) tx z := fun {ks'} o e ep et en qn mine => by
       obtain ⟨left, ks, more, h₁, h₂, h₃, h₄, h₅, all⟩ := ih.2 o
       rw [en] at h₃ h₄
       refine ⟨left, ks' ++ ks, more, ep ▸ h₁, h₂, by rw [chainFrom_append, ← et]; exact h₃, ChainIn.append.2 ⟨qn, h₄⟩, by simp only [Left.add, e, List.nil_append, h₅], fun t z => ?_⟩
