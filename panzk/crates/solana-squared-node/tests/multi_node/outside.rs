@@ -5,7 +5,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use solana_squared_node::core::execute_prover_job;
-use solana_squared_node::prove::{Lease, Outside, SUBMIT_PATH, sign_request};
+use panzk_zkvm::solana_squared::step::step_book;
+use solana_squared_node::prove::{LEASE_PATH, Lease, Outside, SUBMIT_PATH, sign_request};
 use solana_squared_node::wire::{ProverJob, ProverOutput};
 
 use super::*;
@@ -48,6 +49,13 @@ fn provers_outside_come_and_go() {
     ["prover-0", "prover-1"].iter().for_each(|p| n.of.kill(p).unwrap());
     let outside = |i: u8| Outside::new(&n.sequencer, n.vault(), &file(i)).unwrap();
     assert!(outside(3).lease(Duration::ZERO).unwrap_err().contains("no prover of this network"));
+    // One whose program has another step book gets no job, and is told both.
+    let (book, other) = (hex::encode(step_book().book_digest()), "ab".repeat(48));
+    for (asks, has) in [(format!("{LEASE_PATH}?wait_ms=0&book={other}"), other.as_str()), (format!("{LEASE_PATH}?wait_ms=0"), "none")] {
+        let (status, why) = http("GET", &format!("{}{asks}", n.sequencer), &[("Authorization", &sign_request(&key(0), &n.vault(), "GET", &asks, &[]))], None);
+        let why = why.into_string().unwrap();
+        assert!(status == 409 && why.contains(&book) && why.contains(has), "{status} {why}");
+    }
 
     let (gone, liar) = (outside(0), outside(1));
     // It waits for a job in one request.
