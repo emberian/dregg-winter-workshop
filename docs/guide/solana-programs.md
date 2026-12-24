@@ -134,7 +134,7 @@ Your program has to be:
 
 * deployed for good, with no upgrade authority, and built for SBPF version 3 (the vault program itself is not held to that on Devnet: its operator has a key that can replace it);
 * one that asks the runtime for nothing that differs between the layers. The ledger has rent, and no clock or other sysvar;
-* one that keeps to its own accounts and their sizes. The ledger hands a program its accounts in one copied buffer, as Solana did before `virtual_address_space_adjustments` (on Devnet since slot 463,536,000). On Solana today a write to an account that the program may not write fails at once, and below it fails after the run. That a run ends the same on every layer is proved for layers with the older layout only.
+* one that keeps to its own accounts and their sizes. The ledger hands a program its accounts in one copied buffer, as Solana did before `virtual_address_space_adjustments` (on Devnet since slot 463,536,000). On Solana today a write to an account that the program may not write fails at once, and below it fails after the run. A run that succeeds in Solana's layout of today succeeds in the older one and leaves the same (`SolanaLift/Layout/Transaction`, which says what it leaves out). That a run ends the same on every layer is proved for layers with the older layout.
 
 An account may have 10,048 bytes at most when it crosses. `dsig-v2/crates/solana-crossing/src/lib.rs` has the whole contract, and `crossing-counter-sbf` is the smallest program that keeps it.
 
