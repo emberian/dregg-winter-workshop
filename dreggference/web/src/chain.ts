@@ -91,8 +91,10 @@ export function createChain() {
 
   const note = (text: string, seq?: number) => setSeen(l => [{ at: Date.now(), text, ...(seq !== undefined && { seq }) }, ...l].slice(0, 40));
 
-  async function look(node: Node, mine: number, n: Network) {
-    const s = await asked<Status>(node, "/status");
+  /** What a visit begins with, asked at once and not one after the other: whether the network is the pinned one is looked at before any of it is used. */
+  type First = { status: Promise<Status>; state: Promise<NodeState> };
+  async function look(node: Node, mine: number, n: Network, first?: First) {
+    const s = await (first?.status ?? asked<Status>(node, "/status"));
     if (mine !== run) return;
     const settled = status()?.vault?.seq;
     if (settled !== undefined && s.vault && s.vault.seq > settled) {
@@ -105,7 +107,7 @@ export function createChain() {
     // The node asks a producer for this. When none answers, the rest is still there.
     if (s.sealed) void asked<{ sealed_round: Round | null }>(node, "/next").then(n => n.sealed_round, () => null).then(r => { if (mine === run) setRound(r); });
     if (s.certified_seq === null ? state() : state()?.batches === String(s.certified_seq + 1)) return;
-    const next = await node.state(), core = await checker(), from = performance.now();
+    const next = await (first?.state ?? node.state()), core = await checker(), from = performance.now();
     if (mine !== run) return;
     if (next.light) {
       const bytes = unhex(next.light);
@@ -143,6 +145,9 @@ export function createChain() {
     let node: Node, n: Network | undefined, socket: WebSocket | undefined, wake: (() => void) | undefined;
     setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined); setNetwork(undefined); setStatus(undefined); setState(undefined); setLight(undefined); setRound(undefined);
     try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
+    let first: First | undefined = { status: asked<Status>(node, "/status"), state: node.state() };
+    // The module is needed for all that follows. What fails here is asked again below, and said there.
+    for (const x of [first.status, first.state, checker()]) x.catch(() => undefined);
     // Whoever serves this page chooses its node too, so a pin of that one protects nobody from them: a new network there is taken, and said.
     const ours = node.url === new Node(HOME).url || new URL(node.url).origin === location.origin;
     /** Another network came to this page's own server while the page was open. The page of now goes with it. */
@@ -172,7 +177,8 @@ export function createChain() {
           setNetwork(n = got);
           listen();
         }
-        await look(node, mine, n);
+        const begins = first; first = undefined;
+        await look(node, mine, n, begins);
         if (mine === run) setLink({ is: "up" });
       } catch (e) { if (mine === run) setLink({ is: "down", why: said(e) }); }
       if (mine === run && (link().is === "down" || light()?.hasOwnProperty("error")) && await replaced()) { location.reload(); return; }

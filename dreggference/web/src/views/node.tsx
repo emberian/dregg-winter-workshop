@@ -24,9 +24,12 @@ const Start = () => <Panel title="Run a network here" note="It starts Solana wit
   <pre>{RUN}</pre><p class="fine">The light client then answers at <Copy text={LOCAL} what="the address" head={30} tail={0} />. The program is built by <code>cargo build-sbf</code> in <code>dsig-v2/crates/solana-squared-sbf</code>.</p>
   <h3>With four producers</h3><p class="note">In place of one sequencer, this starts four producers with stakes of their own on that Solana. They draw for the right to make each batch, vote on it by stake, and take sealed orders. A batch comes about every 16 seconds.</p><pre>{MANY}</pre></Panel>;
 
+/** The page's shape while the first answers come. */
+const Outline = () => <div class="stage outline" role="status" aria-label="Asking the network"><div class="stage-head"><span class="skeleton" /><span class="skeleton" /></div><div class="card"><span class="skeleton" /><span class="skeleton" /><span class="skeleton" /></div><div class="stage-side"><span class="skeleton" /></div></div>;
+
 export function Offline(p: { chain: Chain }) {
   const why = () => { const l = p.chain.link(); return l.is === "down" ? l.why : undefined; };
-  return <Show when={why()} fallback={<p class="empty wait" role="status">Asking {p.chain.url()}…</p>}>
+  return <Show when={why()} fallback={<Outline />}>
     <h1>The network does not answer</h1>
     <p class="banner" role="alert">{why()} <span class="mono">{p.chain.url()}</span></p>
     <Show when={p.chain.stranger()}><p><button type="button" onClick={() => p.chain.accept()}>Use the network that is there now</button></p></Show>
