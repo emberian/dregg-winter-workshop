@@ -298,8 +298,9 @@ impl PolicyWindowInput {
 /// What whoever pins the policy settles of its public inputs. The program decides whether they authorize a fill; it cannot know whether they are
 /// true, and the one who proves chooses them. So a receiver accepts only inputs that agree with the pin.
 ///
-/// The observed slippage, the time and the fill are left to the prover. The receiver compares the fill with the amount that is traded, and has its
-/// own expiry: the times here are the low 16 bits of slots, which come round again.
+/// The observed slippage, the time and the fill are left to the prover. The receivers compare the fill with the amount that is traded. **They do not
+/// compare the time.** The times here are the low 16 bits of slots, which come round again, and `now` is what the prover says, so an expiry in a policy
+/// excludes nobody. A co-receipt may have an `expiry_era` of its own, which its receiver checks; an issuer's transfer hook has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyTerms {
     /// The base facts, all of them: a halt that is missing here may not be claimed absent by anybody else.

@@ -699,6 +699,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     let ports = also.iter().flat_map(|a| std::iter::once(&a.node).chain(&a.faucet).chain(&a.solana).chain(&a.explorer)).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
     // It stays up for as long as this runs.
     let (_running, stop) = watch::channel(false);
+    for_strangers(&c.bind_addr, cfg!(debug_assertions))?;
     let files = site(&c.web_root)?;
     let listener = std::net::TcpListener::bind(&c.bind_addr).and_then(|l| l.set_nonblocking(true).map(|()| l)).map_err(|e| format!("{}: {e}", c.bind_addr))?;
     crate::confine::confine(&ports)?;
@@ -738,9 +739,27 @@ fn at(url: &str) -> Result<SocketAddr, String> {
     url.trim_start_matches("http://").parse().map_err(|_| format!("{url}: http://<IP address>:<port>"))
 }
 
+/// Whether a build may stand before strangers at `bind`. One with debug assertions, as `cargo test`, `cargo build` and the test profile make it, stops at checks that are for its
+/// authors, and it is slow; such a build serves this machine alone. The nodes behind are of the same build.
+fn for_strangers(bind: &str, debug: bool) -> Result<(), String> {
+    let here = bind.parse::<std::net::SocketAddr>().map_or(bind.starts_with("localhost:"), |a| a.ip().is_loopback());
+    if debug && !here {
+        return Err(format!("{bind}: this is a test build, with debug assertions. Build what others use with `cargo build --release --locked -p solana-squared-node`, or serve this machine alone, at 127.0.0.1"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_build_serves_its_own_machine_alone() {
+        for (bind, here) in [("127.0.0.1:47931", true), ("[::1]:80", true), ("localhost:80", true), ("0.0.0.0:80", false), ("100.64.0.7:47931", false), ("example.org:80", false)] {
+            assert_eq!(for_strangers(bind, true).is_ok(), here, "{bind}");
+            assert!(for_strangers(bind, false).is_ok(), "{bind}");
+        }
+    }
 
     #[test]
     fn strangers_get_what_is_named_and_nothing_else() {

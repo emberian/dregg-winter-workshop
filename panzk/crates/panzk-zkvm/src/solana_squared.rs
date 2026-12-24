@@ -329,7 +329,7 @@ pub struct State {
     pub registry: Trie,
     /// The balances of the vault above: L1's, or the parent's port for this instance.
     pub vault: Balances,
-    /// Lamports of fees the proposers have not drawn.
+    /// Lamports of the fees that the ledger collected. No action pays them out.
     pub fees: u64,
     /// How many of the deposits above were taken in.
     pub inbox: u64,
