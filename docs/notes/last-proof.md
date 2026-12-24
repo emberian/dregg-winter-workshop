@@ -343,6 +343,22 @@ The node (`solana-squared-node`, `l1::last_proof`) makes the proof, writes it to
 from `activities/Settlement.lean`: a settlement stopped after any of its transactions goes on from there, and one that finds another proof's work closes it
 first. The transaction that makes the check closes the proof's account and the other program's state, so their rent is back before the vault settles.
 
+**A real batch through the node, by the last proof of its proof on the native wire** (`l1::tests::by_last_proof::a_real_batch_both_ways`,
+at `29f6887a9`): the batch is proved twice, for L1's check of its proof and on the native wire (`LastOpening::ROOM`), both leaving the same
+ledger; the room's rows are emitted for that proof's shape (170,939 rows of `2^18`: 99,184 of programs, 70,921 that hash, 1,044 calls of
+the transcript), the program is written for their commitment, and the vault settles by each.
+
+| | By the last proof | By the check of its proof |
+|---|---|---|
+| Transactions | **66** | 95 |
+| Units, all transactions | **2,609,103** | 42,986,369 |
+| Bytes on the wire | 228,377 | 183,980 |
+| The most units in one | 895,170 | 1,117,771 |
+
+The 66 are the proof's account, 58 uploads, the three calls of 895,170, 877,979 and 760,070 units, and the transactions that make the check,
+tell the flows and settle. The last proof is 210,209 B and took 131.8 s of one isolated core at 4.0 GHz (the circuit's tree 12.5 s, the
+whole test 22.9 GB); another prover shared that core for about two minutes of the run, so the time is not a quiet one.
+
 One batch of three actions in the room `large`, proved, given its last proof, and settled in LiteSVM through both paths, with the shapes at `2f5bf19fc`
 (98,354 rows). A transaction is as a cluster takes it, up to 4,096 bytes; the Ed25519 precompile is a stand-in there that costs one unit.
 
