@@ -316,6 +316,17 @@ fn who(peer: IpAddr, headers: &HeaderMap, behind: &[IpAddr]) -> IpAddr {
 struct File {
     mime: &'static str,
     body: Bytes,
+    /// The same bytes under Brotli, where the web build left `<name>.br` beside the file. Our modules are a third smaller so than under the gzip that a proxy makes on the way.
+    br: Option<Bytes>,
+}
+
+/// Whether a browser takes Brotli: it names it, and not with a weight of zero.
+fn takes_brotli(headers: &HeaderMap) -> bool {
+    let said = headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','));
+    said.map(|e| e.split_once(';').unwrap_or((e, ""))).any(|(name, q)| {
+        let q = q.trim().trim_start_matches("q=").parse::<f32>().unwrap_or(1.0);
+        name.trim().eq_ignore_ascii_case("br") && q > 0.0
+    })
 }
 
 fn mime(p: &Path) -> &'static str {
@@ -344,9 +355,14 @@ fn site(root: &Path) -> Result<HashMap<String, File>, String> {
             } else if kind.is_file() {
                 let name = path.strip_prefix(root).ok().and_then(|p| p.to_str()).ok_or("a file whose name is no text")?;
                 let body = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?.into();
-                files.insert(format!("/{name}"), File { mime: mime(&path), body });
+                files.insert(format!("/{name}"), File { mime: mime(&path), body, br: None });
             }
         }
+    }
+    let packed: Vec<String> = files.keys().filter(|n| n.strip_suffix(".br").is_some_and(|n| files.contains_key(n))).cloned().collect();
+    for name in packed {
+        let br = files.remove(&name).map(|f| f.body);
+        files.get_mut(name.trim_end_matches(".br")).expect("the file beside it").br = br;
     }
     if !files.contains_key("/index.html") {
         return Err(format!("{} has no index.html", root.display()));
@@ -538,14 +554,21 @@ impl Front {
 }
 
 impl Site {
-    fn file(&self, path: &str) -> Reply {
+    fn file(&self, path: &str, asked: &HeaderMap) -> Reply {
         let Some(f) = self.files.get(if path == "/" { "/index.html" } else { path }) else {
             let mut r = Response::new(Full::new(Bytes::from_static(b"Not found.\n")));
             *r.status_mut() = StatusCode::NOT_FOUND;
             return guarded(r);
         };
-        let mut r = Response::new(Full::new(f.body.clone()));
+        let packed = f.br.as_ref().filter(|_| takes_brotli(asked));
+        let mut r = Response::new(Full::new(packed.unwrap_or(&f.body).clone()));
         r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(f.mime));
+        if packed.is_some() {
+            r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+        }
+        if f.br.is_some() {
+            r.headers_mut().insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+        }
         // The bundler puts a digest of its bytes into the name of each file there.
         let cache = if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
         r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
@@ -579,7 +602,7 @@ impl Site {
         if !matches!(*req.method(), Method::GET | Method::HEAD) {
             return guarded(refuse(StatusCode::METHOD_NOT_ALLOWED, "GET"));
         }
-        if path == "/networks" { self.all().await } else { self.file(&path) }
+        if path == "/networks" { self.all().await } else { self.file(&path, req.headers()) }
     }
 }
 
@@ -832,5 +855,30 @@ mod tests {
         names.sort_unstable();
         assert_eq!(names, ["/assets/a.wasm", "/index.html"]);
         assert_eq!(s["/assets/a.wasm"].mime, "application/wasm");
+    }
+
+    #[tokio::test]
+    async fn a_file_goes_out_under_brotli_to_whoever_takes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [("index.html", "x"), ("a.wasm", "plain"), ("a.wasm.br", "packed"), ("alone.br", "z")] {
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+        let s = Site { files: site(dir.path()).unwrap(), networks: vec![] };
+        let get = async |path: &str, takes: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(takes).unwrap());
+            let r = s.file(path, &h);
+            let says = |n: HeaderName| r.headers().get(n).map(|v| v.to_str().unwrap().to_string());
+            let (encoding, vary, mime) = (says(header::CONTENT_ENCODING), says(header::VARY), says(header::CONTENT_TYPE));
+            (r.status().as_u16(), encoding, vary, mime, r.into_body().collect().await.unwrap().to_bytes())
+        };
+        let (vary, wasm) = (Some("accept-encoding".to_string()), Some("application/wasm".to_string()));
+        assert_eq!(get("/a.wasm", "gzip, deflate, br;q=0.9, zstd").await, (200, Some("br".into()), vary.clone(), wasm.clone(), "packed".into()));
+        for takes in ["gzip", "br;q=0", ""] {
+            assert_eq!(get("/a.wasm", takes).await, (200, None, vary.clone(), wasm.clone(), "plain".into()));
+        }
+        assert_eq!(get("/index.html", "br").await.1, None);
+        assert_eq!(get("/a.wasm.br", "br").await.0, 404);
+        assert_eq!(get("/alone.br", "br").await.0, 200);
     }
 }
