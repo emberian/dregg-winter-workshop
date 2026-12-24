@@ -49,11 +49,11 @@ export function Markets(p: { chain: Chain; session: Session }) {
             {a => <Facts of={[["SOL", sol(a().lamports)], [TOKEN, a().asset === x().asset ? token(a().tokens) : token(0n)], ...(goods.latest ?? []).filter(g => g.amount !== "0").map(g => [g.name, count(BigInt(g.amount))] as [string, string])]} />}
           </Show>
         </Panel>
-        <div class="pick-venue"><Tabs name="Market" of={[["hall", "Bundle hall"], ["pool", "Concentrated pool"], ["book", "Order books"], ["claims", "Claims and loans"]]} value={venue()} set={setVenue} /></div>
+        <div class="pick-venue"><Tabs name="Market" of={[["hall", "Bundle hall"], ["pool", "Concentrated pool"], ["book", "Order books"], ...(x().claims?.length ? [["claims", "Claims and loans"] as const] : [])]} value={venue()} set={setVenue} /></div>
         <Switch>
           <Match when={venue() === "hall"}><HallView chain={chain} session={session} of={x()} ready={ready() !== undefined} /></Match>
           <Match when={venue() === "pool"}><PoolView chain={chain} session={session} of={x()} ready={ready() !== undefined} /></Match>
-          <Match when={venue() === "claims"}><ClaimsView chain={chain} session={session} of={x()} ready={ready() !== undefined} /></Match>
+          <Match when={venue() === "claims" && x().claims?.length}><ClaimsView chain={chain} session={session} of={x()} ready={ready() !== undefined} /></Match>
           <Match when={venue() === "book"}><BookView chain={chain} session={session} of={x()} ready={ready() !== undefined} here={here.latest} /></Match>
         </Switch>
       </>}</Match>
