@@ -322,8 +322,8 @@ theorem coeff_mub (pub w : TableAssignment) (n : Nat) (hn : n < 512) :
   simp only [Option.map_some, Option.getD_some, hn, decide_true, b2n, ↓reduceIte]
   exact LawfulCommRing.one_mul _
 
-/-- Coefficient `n < 512` of the four shifted block polynomials is the link's bit `n`. -/
-theorem coeff_x (pub w : TableAssignment) (j n : Nat) (hj : j < 4) (hn : n < 512) :
+/-- Coefficient `n` of the four shifted block polynomials is the link's bit `n`. -/
+theorem coeff_x (pub w : TableAssignment) (j n : Nat) (hj : j < 4) :
     evalTermCoeff DLk pub w { coeff := p61 - 1, shift := 128 * j, factor := none, poly := xPoly j } n =
       if n / 128 = j then mul (Fp61.ofNat (p61 - 1)) (w "link" "x" n) else zero := by
   have hS : SameTable DLk (MacLink.linkDescriptor linkReps) pub w pub w "link" :=
@@ -356,8 +356,8 @@ theorem mub_eq_x {pub w : TableAssignment} (hs : SatEval DLk pub w) (n : Nat) (h
     rw [coeff_mub pub w n hn]
     show mul (Fp61.ofNat 1) (mul one _) = _
     rw [LawfulCommRing.one_mul]; exact LawfulCommRing.one_mul _
-  rw [t0, coeff_x pub w 0 n (by decide) hn, coeff_x pub w 1 n (by decide) hn, coeff_x pub w 2 n (by decide) hn,
-    coeff_x pub w 3 n (by decide) hn] at h
+  rw [t0, coeff_x pub w 0 n (by decide), coeff_x pub w 1 n (by decide), coeff_x pub w 2 n (by decide),
+    coeff_x pub w 3 n (by decide)] at h
   have key : add (w "kin" "mub" n) (mul (Fp61.ofNat (p61 - 1)) (w "link" "x" n)) = zero := by
     obtain hq | hq | hq | hq : n / 128 = 0 ∨ n / 128 = 1 ∨ n / 128 = 2 ∨ n / 128 = 3 := by omega
     all_goals

@@ -15,6 +15,8 @@ premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.repsOk
 premise never established	Dsig.Compiler.PanCatenaWeld.Region.wf
 premise never established	Dsig.Compiler.ProofCellSound
 premise never established	Dsig.Compiler.RegionDescriptor.BitsR
+premise never established	Dsig.Compiler.SkewPass.Observable
+premise never established	Dsig.Compiler.SkewPass.Realizable
 premise never established	Dsig.Compiler.SlabCall.BlockOk
 premise never established	Dsig.Compiler.SlabCall.Circuit.AndOnly
 premise never established	Dsig.Compiler.SlabCall.Circuit.WF
@@ -33,12 +35,19 @@ premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.Bounded
 premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.FitsU32
 premise never established	Dsig.Compiler.SlabCircuit.UniformRowBlock.FitsU32
 premise never established	Dsig.Compiler.SlabKey.Agrees
+premise never established	Dsig.Compiler.SlabKey.CallForm.FitsU32
+premise never established	Dsig.Compiler.SlabKey.Key.FitsU32
 premise never established	Dsig.Compiler.SlabKey.Registry.Sound
 premise never established	Dsig.Compiler.SlabKey.direct
+premise never established	Dsig.Compiler.SlabKey.familyFits
+premise never established	Dsig.Compiler.SlabKey.portFits
 premise never established	Dsig.Compiler.SlabMemory.MemLayout.WF
 premise never established	Dsig.Compiler.SlabPiopSound.SlotOf
 premise never established	Dsig.Compiler.WRegion.Opt.Knows
 premise never established	Dsig.Compiler.WRegion.RowsTo
+premise never established	Dsig.Compiler.WRegion.Slab.Env.All
+premise never established	Dsig.Compiler.WRegion.Slab.Needs
+premise never established	Dsig.Compiler.WRegion.Slab.allOk
 premise never established	Dsig.ConcreteSecurity.ChainVerifies
 premise never established	Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch
 premise never established	Dsig.ConcreteSecurity.TweakableHashReduction
@@ -48,10 +57,13 @@ premise never established	Dsig.Crypto.BinaryGkrDovetail.holds
 premise never established	Dsig.Crypto.BitzZkBridge.LeafHonest
 premise never established	Dsig.Crypto.ConfTransferSound.Bit
 premise never established	Dsig.Crypto.ConfTransferSound.Opens
+premise never established	Dsig.Crypto.DualHashCombiner.BlockInjective
+premise never established	Dsig.Crypto.DualHashCombiner.BlockInverse
 premise never established	Dsig.Crypto.GaloisRingRlweFba.PoolTradeFeasible
 premise never established	Dsig.Crypto.HiddenRun.NoMix
 premise never established	Dsig.Crypto.HiddenRun.Shaped
 premise never established	Dsig.Crypto.LaBinius71Reduction.Tier0Accepts
+premise never established	Dsig.Crypto.LiftWhir.LineMutual
 premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.ModInfNormLe
 premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpNormLe
 premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpensMod
@@ -72,6 +84,8 @@ premise never established	Dsig.Crypto.SmallWood.Wrong
 premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.DisjointPadRow
 premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.FLinear
 premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling
+premise never established	Dsig.Crypto.Whir.CodeBounds
+premise never established	Dsig.Crypto.Whir.GoodFold
 premise never established	Dsig.Crypto.ZkBitPcs.Spans
 premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat
 premise never established	Dsig.Curves.Ed25519.Accepts
@@ -111,7 +125,9 @@ premise never established	Dsig.Infer.SingleHop.Rounds
 premise never established	Dsig.Infer.SingleHop.Runs
 premise never established	Dsig.Infer.StepClaim.holds
 premise never established	Dsig.Infer.linked
+premise never established	Dsig.LastProof.Cols
 premise never established	Dsig.LastProof.IsChain
+premise never established	Dsig.LastProof.WiredOn
 premise never established	Dsig.Piop.Batch.Disjoint
 premise never established	Dsig.Piop.KeccakGkrRound.productOk
 premise never established	Dsig.Piop.MemRuns.MOp.Inj
@@ -171,12 +187,19 @@ premise never established	Dsig.Tactics.AxiomAudit.UndocumentedExternalRel
 premise never established	Dsig.Verifier.ArxCEnd.Inv
 premise never established	Dsig.Verifier.ArxCSlotRel.MulAdviceOk
 premise never established	Dsig.Verifier.ClaimBatchSpec.Placed.WF
+premise never established	Dsig.Verifier.FlatCHidEnd.Calls
+premise never established	Dsig.Verifier.FlatCHidEnd.OpsSound
+premise never established	Dsig.Verifier.FlatCHidEnd.ReceiverSound
+premise never established	Dsig.Verifier.FlatCHidEnd.RunSound
 premise never established	Dsig.Verifier.FlatCModel.Accepts
 premise never established	Dsig.Verifier.FlatCSound.BatchCounted
 premise never established	Dsig.Verifier.FlatCSound.RunCounted
 premise never established	Dsig.Verifier.FlatCStmt.BindingIs
+premise never established	Dsig.Verifier.HidArena.Prod
+premise never established	Dsig.Verifier.HidArena.Zero
 premise never established	Dsig.Verifier.IntMulCEnd.Inv
 premise never established	Dsig.Verifier.LeafLay.TranscriptHolds
+premise never established	Dsig.Verifier.SealCEnd.Inv
 premise never established	Dsig.Verifier.SealCModel.WordsOk
 premise never established	Dsig.Verifier.SlbcCheckCSound.CallKind.Fits
 premise never established	Dsig.Verifier.SlbcCheckCSound.FamFit
@@ -184,6 +207,9 @@ premise never established	Dsig.Verifier.SlbcCheckCSound.KindsFit
 premise never established	Dsig.Verifier.SlbcCheckCSound.OpFits
 premise never established	Dsig.Verifier.SlbcCheckCSound.ProgFits
 premise never established	Dsig.Verifier.SlbcCheckCSound.RunFits
+premise never established	Dsig.Verifier.WhirCModel.CommitsAt
+premise never established	Dsig.Verifier.WhirCModel.OpensCmp
+premise never established	Dsig.Verifier.WhirCModel.OpensWhole
 premise never established	Dsig.Verifier.WiringCEncode.EncOk
 premise never established	Dsig.Verifier.WiringCover.Layout.ok
 premise never established	Dsig.Verifier.WiringSpec.Wiring.ok
@@ -247,6 +273,8 @@ proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.mod_split
 proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.ofNat_add_lit
 proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.portW_shift
 proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.posHdrO
+proof[unused-hypothesis]	Dsig.Verifier.WhirCModel.openCheck_model
+proof[unused-hypothesis]	Dsig.Verifier.WhirCModel.shiftTerms_model
 proof[unused-hypothesis]	Dsig.Verifier.WordRowsCRun.constStage
 proof[unused-hypothesis]	Dsig.Verifier.WordRowsCRun.constStageL
 shape[constant-checker]	Dsig.Compiler.SlabMerge.noFns

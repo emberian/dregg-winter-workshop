@@ -331,11 +331,9 @@ theorem foldLeaf_fiber (q : Nat) : ∀ (rs : List F) (w : F) (d : Nat) (f : Nat 
     rw [foldLeaf1_fiber, e2]
     exact ih
 
-set_option linter.unusedVariables false in
-/-- **(b) `foldLeaf` on a fiber is `foldWs`.** For a generator `w` of order `2^d` in odd
-characteristic, the fold of the fiber of `q` (the values of the word `f` at `q + s 2^(d-k)`,
-`s < 2^k`) by `k` challenges is the folded word's value at `q`. -/
-theorem foldLeaf_eq_foldWs (h2 : (add one one : F) ≠ zero) (w : F) (d k : Nat) (hw : Whir.IsGen w d) (hk : k ≤ d)
+/-- **(b) `foldLeaf` on a fiber is `foldWs`.** The fold of the fiber of `q` (the values of the word
+`f` at `q + s 2^(d-k)`, `s < 2^k`) by `k` challenges is the folded word's value at `q`. -/
+theorem foldLeaf_eq_foldWs (w : F) (d k : Nat) (hk : k ≤ d)
     (f : Nat → F) (q : Nat) (rs : List F) (hrs : rs.length = k) :
     foldLeaf rs (LawfulField.inv (ringPow w q)) (LawfulField.inv (ringPow w (2 ^ (d - k))))
       ((List.range (2 ^ k)).map fun s => f (q + s * 2 ^ (d - k))) = [Whir.foldWs w d rs f q] := by
