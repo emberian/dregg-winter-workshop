@@ -687,6 +687,7 @@ BUSY = set()                 # what the slow loops give way to: hbox's build, wh
 BUILD_ROOM_GB = 26           # GB available before a build of tests starts on hbox
 EMIT_GB = 12                 # GB: what a second slow gate leaves free on hbox beside that, for an emission
 EMITTING = threading.Event()
+BUILDING = threading.Event()   # a build of tests: minutes that a new version of this loop waits for
 
 
 def lean_loop():
@@ -1735,9 +1736,11 @@ def batch(c, wide=None, asked=False, alone=False):
     while True:
         if not FORGE:
             BUSY.add("the build")
+        BUILDING.set()
         try:
             exe, err, libs, compiled = build(src, c, good, d, crates, ws, rnd == 2)
         finally:
+            BUILDING.clear()
             BUSY.discard("the build")
         if rnd == 2 or not libs:
             break
@@ -2315,7 +2318,7 @@ def run():
     while True:
         for _ in range(120):
             time.sleep(30)
-            if NEXT.exists() and not RUNNING and not EMITTING.is_set() and "the build" not in BUSY:      # nothing slow is lost
+            if NEXT.exists() and not RUNNING and not EMITTING.is_set() and not BUILDING.is_set():      # nothing slow is lost
                 log("a new version takes over")
                 NEXT.replace(LOOP / "integrator.py")
                 subprocess.Popen(["bash", "-c", "sleep 3; " + start_line(LOOP)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
