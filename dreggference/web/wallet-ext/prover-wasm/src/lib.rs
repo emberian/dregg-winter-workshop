@@ -145,7 +145,7 @@ fn prove_spend(job: &Job) -> Result<Vec<u8>, String> {
         return Err("The account's notes are spent by another circuit than this prover's.".into());
     }
     let s = &job.spending;
-    let proved = s.prove_for(job.profile, job.seed, l1).and_then(|p| p.check_for(&s.scope, s.out, &s.binding, job.profile, l1).map(|()| p.to_bytes()));
+    let proved = s.prove_for(job.profile, job.seed, l1).and_then(|p| p.check_of(&s.scope, (&s.owned.note.asset_id, s.out), &s.binding, job.profile, l1).map(|()| p.to_bytes()));
     proved.map_err(|e| format!("The spend was not proved: {e}"))
 }
 

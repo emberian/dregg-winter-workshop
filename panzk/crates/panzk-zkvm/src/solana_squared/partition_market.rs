@@ -24,7 +24,7 @@
 //! tells whom it is for and nobody else ([`super::partition_split`]); and who paid for it, when an account in the open did.
 
 use dreggference_wire::pool_spend::QuadStep;
-use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, Pool5SpendPublic, SparsePool5Tree};
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree};
 use dsig_binfield::BinZkProfile;
 use dsig_realcrypto::mlkem_diversified::Address as PayTo;
 use dsig_slab::slab_circuit::SlabCircuitProof;
@@ -40,7 +40,7 @@ use super::portfolio::{self, MOST_MARKETS, Part};
 use super::routed_nullifiers::{Block, RoutedArchive, closing, cover, spend_from_bytes, spend_to_bytes};
 use super::shielded_amm::{LADDER, Opening, Routed, View};
 use super::shielded_note::{Hash, NoteRecord, Owned, Spending, scope};
-use super::shielded_spend::{Proven, Spend, spend_circuit};
+use super::shielded_spend::Spend;
 use super::step::{LIMIT, Root, short, wide};
 use super::{Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
@@ -116,18 +116,7 @@ fn check_spend(s: &Spend, view: &View, scope: &Hash, asset: Hash, amount: u64, b
     if !view.anchors.contains(&s.anchor) {
         return Err("a spend under a root the account does not keep".into());
     }
-    let public = Pool5SpendPublic {
-        pool_root: s.anchor,
-        pool_scope: *scope,
-        nf0: s.nullifiers[0],
-        nf1: s.nullifiers[1],
-        cm_out: s.made,
-        pub_asset: if amount == 0 { [0; 32] } else { asset },
-        pub_out: amount,
-        binding,
-    };
-    let Proven::Here(proof) = &s.proof else { return Err("a spend that is proved for the program on Solana".into()) };
-    crate::checked::slab(spend_circuit(), &public.public_words(), &binding, profile, proof).map_err(|e| format!("a spend of a leg: {e}"))
+    s.check_of(scope, (&asset, amount), &binding, profile, false).map_err(|e| format!("of a leg: {e}"))
 }
 
 /// Whether the rule says `x` by `evidence`, for a receiver that has `seen` what it has of the chains (Lean `Rule.Says`).
