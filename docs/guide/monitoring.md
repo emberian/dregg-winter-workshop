@@ -87,7 +87,7 @@ Nodes keep trying, and certified batches wait. When Solana is back, whoever sett
 
 ## The sequencer is gone
 
-Provers settle what the committee certified. Nothing new is sequenced, and wallets see the last state. Bring the sequencer back with its key and its log. If it cannot come back, the vault runs down to its wind-out.
+Provers settle what the committee certified, each batch 1,500 slots of Solana (six to ten minutes) after they have it, or half a lease where that is less. Nothing new is sequenced, and wallets see the last state. Bring the sequencer back with its key and its log. If it cannot come back, the vault runs down to its wind-out.
 
 ## The end of a vault
 

@@ -22,13 +22,15 @@ use crate::config::L1ExecutionKind;
 /// this node may have lacked the statement before.
 const AGAIN: u64 = 150;
 const TIMES: u32 = 4;
-/// The number of the job in which a prover proves a lapsed batch by itself.
+/// Slots of L1 for which a certified batch is left to who made it, before a prover settles it: some minutes, and many times what a settlement takes. No more than half of a lease, which is
+/// also what an entry of L1's queue may wait: the sequencer makes a batch for an entry when half of that is over, and past the whole of it the vault refuses every batch that leaves the entry behind.
+const RESCUE: u64 = 1_500;
+/// The number of the job in which a prover proves a batch by itself.
 const OWN_JOB: u64 = 1 << 63;
 
 // --- The prover ---
 
-/// Takes jobs from the sequencer one at a time. When the operator lets its lease lapse, anybody may settle what the committee certified:
-/// a prover gets it from the committee and does.
+/// Takes jobs from the sequencer one at a time. Anybody may settle what the committee certified, and when who made a batch does not ([`RESCUE`]), a prover does.
 pub(super) struct Worker {
     id: u32,
     /// The job at hand and since when.
@@ -41,6 +43,8 @@ pub(super) struct Worker {
     /// Whose job it is on.
     of: PeerId,
     strips: BTreeMap<u64, Strip>,
+    /// The number that L1 waits for, and the slot of L1 since when this prover knows it to.
+    waits: Option<(u64, u64)>,
     /// The batch it settles itself, and when it last tried.
     rescue: Option<(u64, u64)>,
     /// The number of a batch it proved for L1, and what it submitted: submitted again, it goes on where L1 stopped.
@@ -55,7 +59,7 @@ fn job_id(j: &ProverJob) -> u64 {
 
 impl Worker {
     pub(super) fn new(id: u32) -> Self {
-        Worker { id, busy: None, done: None, asked_ms: None, asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), rescue: None, proved: None }
+        Worker { id, busy: None, done: None, asked_ms: None, asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
     }
 
     pub(super) fn status(&self) -> Value {
@@ -76,10 +80,14 @@ impl Worker {
         Ok(out)
     }
 
-    /// Settle the next batch when L1 has waited for one for longer than a batch takes. Anybody may at any time; until then it is left to who made the batch.
+    /// Settle the next batch when L1 has waited for that number for [`RESCUE`] and the batch is as old: one that was made just now, after a time in which there was nothing to do, is not late.
+    /// A prover that lacks the batch asks the committee for it.
     fn rescue(&mut self, c: &mut Common) -> Result<Effects, String> {
         let Some(l1) = &c.l1 else { return Ok(vec![]) };
-        let late = c.l1_slot > l1.last_settled_slot.saturating_add(l1.lease_slots);
+        let (_, since) = *self.waits.insert(self.waits.filter(|w| w.0 == l1.seq).unwrap_or((l1.seq, c.l1_slot)));
+        let long = RESCUE.min(l1.lease_slots / 2);
+        let made = self.strips.get(&l1.seq).map(|s| s.header.tip.slot);
+        let late = c.l1_slot > since.saturating_add(long) && made.is_none_or(|at| c.l1_slot.checked_sub(long).and_then(|then| l1.slot_at(then)).is_some_and(|then| at < then));
         let wait = 4 * c.retry_ms();
         if !late || l1.frozen || self.rescue.is_some_and(|(s, t)| s == l1.seq && c.now_ms.saturating_sub(t) < wait) {
             return Ok(vec![]);
@@ -118,7 +126,8 @@ impl Worker {
                     deposits,
                     exits: exits.iter().map(|e| e.crossing()).collect(),
                 };
-                if self.busy.is_some_and(|b| b.0 == OWN_JOB | seq) {
+                // It may be the sequencer's job for this very batch.
+                if self.busy.is_some() {
                     return Ok(vec![]);
                 }
                 self.busy = Some((OWN_JOB | seq, c.now_ms));

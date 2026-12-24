@@ -1241,8 +1241,11 @@ fn prover_backlog_var_backpressure_and_a_batch_whose_sequencer_is_gone() {
     // For a while the batch is left to who made it. Then a prover settles it, and that the sequencer is gone costs its stake nothing.
     s.run(2_000);
     assert!(s.acts.iter().all(|a| a.1 != "rescue"));
-    s.l1.warp_slots(c.manifest.lease_slots + 2).unwrap();
+    // It does so while the vault still takes every batch: half a lease later, where an entry of L1's queue may wait for a whole one.
+    let left = s.vault().slot;
+    s.l1.warp_slots(c.manifest.lease_slots / 2 + 2).unwrap();
     s.until("the batch on L1", 60_000, |s| s.vault().seq > seq);
+    assert!(s.vault().last_settled_slot < left + c.manifest.lease_slots, "{} {left}", s.vault().last_settled_slot);
     s.run(30_000);
     let v = s.vault();
     assert_eq!((v.dregg_supply, v.bonded, v.finder_dregg), dregg);
