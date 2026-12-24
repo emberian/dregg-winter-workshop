@@ -252,13 +252,15 @@ def derive (B : BlockS) : Except String BlockS := do
 
 /-! ## Template lanes -/
 
+/-- The templates met so far with their counts, and where each stands. -/
 structure LaneSt where
   lib : Array (Tmpl × Nat) := #[]
+  at_ : Std.HashMap Tmpl Nat := {}
 
 def LaneSt.next (s : LaneSt) (t : Tmpl) : LaneSt × Nat :=
-  match s.lib.findIdx? (·.1 == t) with
-  | some k => let n := (s.lib[k]!).2; ({ lib := s.lib.set! k (t, n + 1) }, n)
-  | none => ({ lib := s.lib.push (t, 1) }, 0)
+  match s.at_[t]? with
+  | some k => let n := (s.lib.getD k (t, 0)).2; ({ s with lib := s.lib.set! k (t, n + 1) }, n)
+  | none => ({ lib := s.lib.push (t, 1), at_ := s.at_.insert t s.lib.size }, 0)
 
 mutual
 partial def eqOT : OT → OT → Bool
@@ -438,7 +440,8 @@ def receiveWith (extra : BlockS → List (Tmpl × Nat)) (bs : ByteArray) : Excep
   let B ← decode bs
   let B ← derive (place B).setDepths
   let B := assignLanes B.setDepths
-  let B := { B with lib := B.lib ++ extra B }
+  -- the most used first: `NodeTmpl.lane` finds a template by walking the layout
+  let B := { B with lib := (B.lib ++ extra B).mergeSort fun a b => b.2 ≤ a.2 }
   let L := B.lanes
   let B := labelHoles L B
   if B.okWith L then pure (B, L) else throw "BlockS.ok does not hold of the derived shape"

@@ -169,8 +169,9 @@ def Plan.n (P : Plan) : Nat := P.steps.length
 
 /-- What a batch's shape promises beside `BlockS.ok`. -/
 def Plan.okRest (P : Plan) : Bool :=
-  P.B.touched == [0] && P.A.sto.isSome && decide (P.m < 2 ^ 32) && decide (P.n < 2 ^ 32) &&
-    P.steps.all fun t => decide (t.1 < P.m) && decide (t.2 < P.m)
+  let m := P.m
+  P.B.touched == [0] && P.A.sto.isSome && decide (m < 2 ^ 32) && decide (P.n < 2 ^ 32) &&
+    P.steps.all fun t => decide (t.1 < m) && decide (t.2 < m)
 
 def Plan.ok (P : Plan) : Bool := P.B.ok && P.okRest
 

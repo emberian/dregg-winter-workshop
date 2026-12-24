@@ -14,7 +14,7 @@ nothing before. One transfer in fifty is to oneself, one in fifty moves zero, on
 its sender holds; every holder takes part when there are at least half as many transfers.
 
 It opens both tries once (`BlockStateEmit.blockShape`), computes the key as a receiver does from the
-bytes (`Weth9BlockCircuit.receive`, timed), solves the witness lane by lane, checks every row and every
+bytes (`Weth9BlockCircuit.receive`, timed; alone with `--receive <name>.key`), solves the witness lane by lane, checks every row and every
 Keccak-f call, and writes `<name>.slcl` (the circuit), `.pub` (its seventeen public words), `.wit`,
 `.key` (the receiver's bytes) and `.posted` (the posted words). It prints the permutation counts, and
 beside them those of the same transfers opened and rewritten one path at a time (`pathPerms`).
@@ -199,6 +199,17 @@ def run (out name : String) (n h pop : Nat) : IO UInt32 := do
   IO.FS.writeBinFile s!"{out}/{name}.wit" (wordsBytes sv.W)
   IO.FS.writeBinFile s!"{out}/{name}.key" bytes
   IO.FS.writeBinFile s!"{out}/{name}.posted" (wordsBytes f)
+  return 0
+
+/-- The receiver alone, timed: the bytes of a `.key` file to the checked shape and its circuit. -/
+def receiveFile (path : String) : IO UInt32 := do
+  let bytes ← IO.FS.readBinFile path
+  let r ← timed "the shape, derived and checked" (fun _ => Weth9BlockCircuit.receive bytes) fun
+    | .ok (P, L) => s!"{P.n} transfers, {P.m} holders, {L.length} templates"
+    | .error e => e
+  let .ok (P, L) := r | return 1
+  let circ ← timed "its circuit" (fun _ => batchOf P L) fun c => s!"{c.base.numWords} words, {c.base.andRows.length} own rows"
+  let _ ← timed "its SLCL encoding" (fun _ => Dsig.Compiler.SlabCall.encode circ) fun b => s!"{b.size} bytes"
   return 0
 
 end Dreggference.Evm.Weth9BatchEmit
