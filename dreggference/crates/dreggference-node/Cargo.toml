@@ -18,9 +18,6 @@ name = "market-node"
 path = "src/bin/market-node.rs"
 
 [dependencies]
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 aes-gcm-siv = { workspace = true }
 iroh = { version = "1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
 irpc = "1.0.0"

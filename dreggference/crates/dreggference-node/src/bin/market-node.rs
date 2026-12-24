@@ -9,8 +9,8 @@ mod encrypted;
 #[path = "../market/mod.rs"]
 mod market;
 #[cfg(unix)]
-#[path = "../market/r1_web.rs"]
-mod r1_web;
+#[path = "../market/r1_receipt.rs"]
+mod r1_receipt;
 
 #[cfg(unix)]
 const HELP: &str = r#"market-node COMMAND [ARGUMENTS]
@@ -89,9 +89,6 @@ Discovery from a trusted directory
   to restrict subsequent discovery or purchase to that operator.
 
 Encrypted local buyer (private workshop, one Bonsai continuation)
-  fi-r1 DIST PRIVATE_DIR
-  Serve the built fi-demo on loopback for one local D12 order. Reuse
-  PRIVATE_DIR to reopen. Only serve a trusted build, on a private host.
   r1-receipt ORDER SIGNING_KEY_FILE
   Recheck and sign the public payment summary. Creates a private key if absent.
 
@@ -200,8 +197,8 @@ fn main() {
         eprintln!("market-node: {e}");
         std::process::exit(1);
     }
-    if matches!(args[0].as_str(), "fi-r1" | "r1-receipt") {
-        if let Err(e) = r1_web::run(&args) {
+    if args[0] == "r1-receipt" {
+        if let Err(e) = r1_receipt::run(&args[1..]) {
             eprintln!("market-node: {e}");
             std::process::exit(1);
         }

@@ -103,6 +103,11 @@ The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
   `|Ext5| > 2^304`) before the sumcheck evaluations are opened; and all linear, commitment, and WHIR
   openings use replicated shares checked by `compare_views`. A single deviating custodian causes an
   abort (`Error::Deviation`) without learning honest peers' shares beyond the public proof transcript.
+- **What of this is a theorem.** That one opening is hidden: `replicated_dot_check_view_hiding` says it of the
+  masked vector `d` of a dot-product check, and `zero_sum_mask_view_hiding` of one opening under the
+  pairwise masks (`Dsig.DarkCoord.CollabProverPrivacy`). The list above is an argument over all rounds.
+  No Lean statement defines what a custodian sees in a whole run of `evaluate_role` or of the prover, or
+  gives a simulator for it.
 - **Not covered.** Pairwise tape seeds are exchanged in `Role::new` over caller-authenticated
   channels (no distributed key generation / PKI setup is included). The order count, the epoch, and
   message timing are public.

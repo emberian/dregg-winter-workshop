@@ -1,8 +1,19 @@
 # Market node
 
+**It runs on one machine, for rehearsal.** The Pool5 programs that it settled with on Devnet were closed on [2026-12-22](devnet-reclaim-2026-12-22.md), and the only network description with a market is `dreggference/web/ops/network/local.json`. The web pages that read its files (the workbench) are gone too, so its files are read by its own commands.
+
+## What a token costs in each mode
+
+| `DREGG_INFERENCE_PROFILE` | What the buyer gets | What it costs | What the buyer needs |
+| --- | --- | --- | --- |
+| `stapled` (the default) | A proof that the registered model computed the token | One token took the operator **257 seconds** and a reply of **20,138,843 bytes** on hbox ([the run](#what-the-workshop-exercised)) | The model's registered key |
+| `signed-replay` | The operator's ML-DSA signature over its result, which the buyer checks by computing the step itself | The step, computed twice, and no proof | The model's weights, and the time to run them |
+
+So no mode sells a token that somebody without the weights can check at a price anybody would pay. The first shows that the relation can be proved for a real step. The second gives a buyer who has the model a signed statement to hold the operator to, and no computation that it did not also do.
+
 ## What runs in the workshop
 
-Start with [native operator selection](#shop-before-funding) and the [private rehearsal](#fast-check). The buyer, worker and funding peer are Rust processes. The buyer checks signed offers, reserves against recovered auction proceeds and sends the challenge over iroh. The operator sees the prompt. The host still controls the local ordered ledger and workshop clock.
+[Native operator selection](#shop-before-funding) and the [private rehearsal](#fast-check) show the whole path. The buyer, worker and funding peer are Rust processes. The buyer checks signed offers, reserves against recovered auction proceeds and sends the challenge over iroh. The operator sees the prompt. The host still controls the local ordered ledger and workshop clock.
 
 Follow a payment through the code.
 
@@ -76,7 +87,7 @@ jq '.offers, .sha256' prices.json
 
 The command sends a fresh tender to the listed operators. It needs no model file, prompt, order directory, ledger, or buyer head. Operators learn the workshop buyer root, requested model, policy and tender ID. Treat this as a private interaction. No reservation is made. A provider can reconcile a previous hold while handling a query.
 
-Open **Research → Full inference → Audit report → Open quotes** in the served or portable workbench. Paste the independent digest to authenticate the exact buyer export. Without the digest, the browser can verify each ML-DSA signature against the key carried in the file. It cannot establish who selected the roster, whether offers were omitted, or whether the buyer chose these limits. A file cannot establish that an operator remains available.
+Compare the digest of `offers.bids` with the one from standard output to authenticate the exact buyer export. Each offer in it has an ML-DSA signature under the key that it carries. The file cannot establish who selected the roster, whether offers were omitted, or whether the buyer chose these limits. A file cannot establish that an operator remains available.
 
 To use a selected operator, supply its key hash and the selected price as a ceiling. The buyer queries only the pinned route from its trusted directory, rechecks the price, payee and registered model, and requests a fresh hold. This example asks for one verified token within the three-tick lease. It requires the usual independent buyer head and local funding host.
 
@@ -243,27 +254,6 @@ Each `HEX_LEAF` is the 64-digit directory name at that signer. The count is **lo
 The signer verifies the exact channel opening and persists the reservation and acceptance. Before disclosing the opening over the private Unix channel the buyer verifies a fresh ML-DSA response against the pinned signer. The signer persists credit and signs each voucher against the signed reservation and original funding pin. The trusted buyer separately seals the final voucher. The host checks both decisions, the composite Ed448 and ML-DSA identity, funding inclusion, exact leaf and ordered spend. A signed intermediate voucher alone cannot establish that no higher authorization exists.
 
 The test relies on trusted local Unix transport, a private ordered writer and workshop payout identities. It does not test a multi-machine rollout. The distributed payout begins after the controller confirms the agreed cut. A failure before any final decision can still require delivery recovery. Keep the buyer evidence, operator grant, paid frame and attempt until that outcome is known. Never infer completion from an operator counter.
-
-## Compare native claims in the workbench
-
-In Research, open **Full inference** (`#protocol/inference/full`), select **Audit report**, then **Open claims**. Use the binary files from the private directories created by the commands above. The paid path writes `host/order/exit/claim.bin`. The timeout path writes `host/order/timeout-claim.bin`. Keep the rest of the job directory private. This tool does not need an opening, recovery key, prompt or model.
-
-The recorded summary above the picker checks arithmetic. The picker independently replays each native D12 Everyday80 slab against the fixed whole-payload key digest. It recomputes the statement from 26 public words and checks the workshop scope, slot 500 expiry, output shapes, delivery order and encrypted memo binding. The ordinary Solana history verifier keeps its own segmented key digest. A claim file cannot tell the browser the token, amount, channel's current spendability, recipient plaintext, or which ledger head was accepted.
-
-Compare two files to distinguish different nullifiers, the same public statement, or competing statements for one nullifier. A valid worker payment and a valid timeout can exist on separate copies of a funded snapshot. Only an accepted ledger transition resolves that race. Use the terminal pin and `market-node balance` against the ordered host for the actual wallet outcome.
-
-The browser worker starts on demand. Each selection gets fresh Wasm memory. The compiled module and public key stay warm for one minute or until **Clear**. The standalone workbench embeds the verifier, worker and circuit. It accepts local files with network access disabled.
-
-Run these checks from `dreggference/web` after the web build. The browser check needs Playwright and Chromium. The first two arguments come from one completed two-buyer `scripts/check-market-network` run. Pass the timeout file from the admission exercise as the third.
-
-```sh
-node scripts/local-claim-check.mjs "$PAIRED" "$SINGLE" "$TIMEOUT"
-node scripts/local-claim-browser-check.mjs "$PAIRED" "$SINGLE" "$TIMEOUT"
-node scripts/pack-workbench.mjs "$NEW_HTML"
-node scripts/local-claim-browser-check.mjs "$PAIRED" "$SINGLE" "$TIMEOUT" "$NEW_HTML"
-```
-
-To run the quote checks as well, append the admission run’s `host/preview.bids` and `host/quotes.json` as arguments six and seven. Use empty strings for omitted optional arguments. For a competing-claim check, supply a fifth file with the same nullifier as the first and a different verified statement. Use an empty fourth argument for the Vite preview. The tests use existing proofs, never submit them and do not print answer data.
 
 ## Running separate roles
 

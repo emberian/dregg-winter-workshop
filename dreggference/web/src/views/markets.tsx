@@ -177,7 +177,7 @@ function PoolView(p: { chain: Chain; session: Session; of: All; ready: boolean }
   const most = () => ranges().reduce((a, r) => r.liquidity > a ? r.liquidity : a, 1n);
   return <div class="columns">
     <Panel title="Trade with the pool" class="wide" note={`One SOL is ${decimal(10n ** 15n / now(), 6)} ${TOKEN} here. Most of the pool's money is near that price, so a trade moves it less than in a plain pool of the same size.`}>
-      <Order chain={p.chain} session={p.session} ready={p.ready} book={null} of={{ venue: "clmm" }} mid={now()} />
+      <Order chain={p.chain} session={p.session} ready={p.ready} book={null} of={{ venue: "clmm" }} mid={now()} feeParts={p.of.feeParts} />
     </Panel>
     <div class="stack">
       <Panel title="Where the liquidity is" note={<>Prices in SOL for one {TOKEN}. The pool holds {sol(pool().reserves.lamports)} and {token(pool().reserves.tokens)}, all from the start of the network. Nobody can add or take out a range yet: the proved program trades against ranges and does not change them.</>}>
@@ -191,7 +191,7 @@ function PoolView(p: { chain: Chain; session: Session; of: All; ready: boolean }
 }
 
 /** An order that is filled whole or not at all. */
-function Order(p: { chain: Chain; session: Session; ready: boolean; book: string | null; of: Record<string, unknown>; mid: bigint }) {
+function Order(p: { chain: Chain; session: Session; ready: boolean; book: string | null; of: Record<string, unknown>; mid: bigint; feeParts: string }) {
   const [sell, setSell] = createSignal(false), [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("0.5"), [limit, setLimit] = createSignal("");
   const give = createMemo(() => units(amount(), sell() ? 6 : 9) || undefined), below = () => { const n = units(slack(), 2); return n !== undefined && n < 10_000n ? n : undefined; };
   const q = quoted(p.chain, () => { const n = give(); return n ? { of: { ...p.of, sell: sell() }, give: n } : undefined; });
@@ -210,7 +210,7 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; book: string
     <Field name={sell() ? "Do not take the price under (optional)" : "Do not take the price over (optional)"} unit={`SOL for one ${TOKEN}`} value={limit()} set={setLimit} numeric help={`The price is ${decimal(p.mid, 9)} now.`} />
     <p class="quote" role="status">{!give() ? "Enter an amount." : bad(q.latest) ?? (pays() === undefined ? "Asking…" : <>You would get <b>{out(pays()!)}</b> now, and accept no less than {least() === undefined ? "–" : out(least()!)}. {good(q.latest)!.crosses ? `It goes through ${some(good(q.latest)!.crosses, p.book === null ? "range" : "offer")}.` : ""}</>)}</p>
     <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={go} name="Place the order" busy="Waiting for the batch…" /></Show>
-    <p class="fine">It is filled whole in the next batch, or not at all. The fee of 0.000005 SOL is paid either way.</p>
+    <p class="fine">It is filled whole in the next batch, or not at all. {p.book === null ? "The pool" : "The book"} keeps {decimal(BigInt(p.feeParts), 2)}% of what you give, which is already taken off the amount above. The network's fee of 0.000005 SOL is paid either way.</p>
   </div>;
 }
 
@@ -226,7 +226,7 @@ function BookView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
     <div class="wide">
       <Panel title="Take an offer" note="Your order goes through the offers from the best price on, and among equal prices the oldest first. The proof of the batch shows that none was passed over.">
         <Show when={p.of.books.length > 1}><Choice name="Book" of={p.of.books.map(b => [b.address, name(b)] as const)} value={book().address} set={setAt} /></Show>
-        <Order chain={p.chain} session={p.session} ready={p.ready} book={book().address} of={{ venue: "book", address: book().address }} mid={mid()} />
+        <Order chain={p.chain} session={p.session} ready={p.ready} book={book().address} of={{ venue: "book", address: book().address }} mid={mid()} feeParts={p.of.feeParts} />
       </Panel>
       <Panel title="Leave an offer of your own" note="An offer rests in a book until somebody takes it or you take it out. A book has eight places and takes offers of its own makers alone, so your first offer opens a book of yours. Others see it above and can take from it.">
         <Rest session={p.session} ready={p.ready} own={own()} mid={mid()} />

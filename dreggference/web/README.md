@@ -65,8 +65,8 @@ mainnet until its Testnet Mode is on, and calls a Devnet transaction unsafe; the
 
 ## What it does not do
 
-* The network's one venue is the constant-product pool. The concentrated-liquidity and order-book venues of `solana_squared::fission_*` have
-  no action at a node yet.
+* The Markets page trades with the concentrated pool, the order books and the hall of baskets. An order is filled from the one venue that it
+  names: nothing compares them, and a book takes offers of its own maker alone.
 * It posts no message to Solana's queue, runs no prover and stakes nothing. The Build page says what those need, with the commands.
 * A shielded payment to another wallet goes with a swap: they are paid what the pool pays. A node takes no plain shielded transfer, and
   shielded SOL comes from the faucet or a swap, since no action moves a public balance into notes.

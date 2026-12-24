@@ -8,10 +8,13 @@
 //!    (keeping odd dust inside shielded change) and splitting residual unnetted solver fills into
 //!    randomized partial-fill tranches across multiple liquidity venues over jittered batch
 //!    windows drawn from OS `/dev/urandom` CSPRNG entropy.
-//! 2. **[`InterchainCoWNetter`]:** Runs 3-custodian secret-shared uniform-price dark batch
-//!    clearing (`dsig_dark_coord::dark_fba` + [`DarkFbaSettlement`]) *first*, matching opposing
-//!    shielded intents internally with **zero** public DEX footprint before touching any external
-//!    AMM or OTC desk.
+//! 2. **[`InterchainCoWNetter`]:** Matches opposing intents of a batch at one price *first*
+//!    (`dsig_dark_coord::dark_fba` + [`DarkFbaSettlement`]), so that only the difference goes to an
+//!    external AMM or OTC desk. **Whoever calls it sees every order**: it is handed the orders in the
+//!    clear and plays all three custodians of the auction itself, in one process, so the secret
+//!    sharing hides nothing from it. What its proof gives everybody else is that the batch was
+//!    cleared by the auction's rule. The auction between three processes that each hold one share is
+//!    `dsig_dark_coord::dark_fba::evaluate_role`; no service here runs it.
 //! 3. **External Liquidity Venues:** Routes strictly the unnetted residual across external venues
 //!    returning typed [`VenueEvidence`] (`ConfirmedOnChain` / `PqtlsnOtc` vs. explicit
 //!    test-only [`SimulatedSolanaAmmVenue`] / [`SimulatedEvmVaultVenue`] carrying
@@ -1307,7 +1310,7 @@ impl DreggFiPrivacyPlanner {
 // 3. Dark CoW Internal Netting Engine (`InterchainCoWNetter` over 3-Custodian `DarkFbaSettlement`)
 // =================================================================================================
 
-/// Shielded intent admitted into the 3-custodian secret-shared Dark CoW batch auction.
+/// An intent of the batch auction, in the clear to whoever clears the batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DarkCoWOrder {
     pub order_id: [u8; 32],
@@ -1368,13 +1371,13 @@ pub struct DarkCoWBatchOutcome {
     pub per_order: Vec<DarkCoWOrderResult>,
 }
 
-/// Three-custodian secret-shared Dark CoW batch netter backed directly by
-/// `dsig_dark_coord::dark_fba` and `panzk_zkvm::dark_batch::verify_dark_fba_settlement`.
+/// Clears a batch as a single trusted party that plays the three custodians of
+/// `dsig_dark_coord::dark_fba` itself, and settles it by `panzk_zkvm::dark_batch::verify_dark_fba_settlement`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InterchainCoWNetter;
 
 impl InterchainCoWNetter {
-    /// Run 3-custodian secret-shared uniform-price dark clearing on `orders`, verify the
+    /// Clear `orders` at one price, as all three custodians in this process, verify the
     /// [`DarkFbaSettlement`] proof + principal flow conservation, and return exact internal vs.
     /// residual amounts. Uses OS `/dev/urandom` CSPRNG entropy.
     pub fn clear_batch(
@@ -1387,7 +1390,7 @@ impl InterchainCoWNetter {
         self.clear_batch_with_rng(epoch, terms, orders, &mut rng)
     }
 
-    /// Run 3-custodian dark clearing using a caller-provided [`XofRng`].
+    /// [`Self::clear_batch`] with a caller-provided [`XofRng`].
     pub fn clear_batch_with_rng(
         &self,
         epoch: [u64; 2],

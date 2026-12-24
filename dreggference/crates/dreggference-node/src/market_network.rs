@@ -4,11 +4,14 @@
 //! One description selects the deployment identity (the Pool5 scope and the
 //! quote asset), the clock, the schedule, the operator roster and the ledger
 //! directory. The buyer, the operator, the funding peer and the payout host all
-//! read the same description, so the local workshop and a devnet run one code
-//! path and differ only in the values below.
+//! read the same description, so another network is other values and no other
+//! code. The one network that this market runs on today is a workstation: the
+//! Pool5 programs that `settlement` on a cluster needs were closed on Devnet on
+//! 2026-12-22 (`docs/notes/devnet-reclaim-2026-12-22.md`), and `devnet.json`
+//! beside it describes Solana² and has no `market`.
 //!
 //! The description is the `market` object of the JSON file named by
-//! `DREGG_NETWORK` (see `dreggference/web/ops/network/{local,devnet}.json`),
+//! `DREGG_NETWORK` (see `dreggference/web/ops/network/local.json`),
 //! read through [`crate::network::Description`], which also owns the `${NAME}`
 //! references of its path values and the `market.model` key.
 //! Without that variable the process runs [`Deployment::workshop`], the local
