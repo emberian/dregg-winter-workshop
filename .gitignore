@@ -157,6 +157,7 @@ dreggference/web/public/*.wasm
 /rvlift/guests/elf/rv64/gen_art_move
 /rvlift/guests/elf/rv64/gen_art_trait
 /rvlift/guests/elf/rv64/gen_art_ship
+/rvlift/guests/elf/rv64/gen_art_show
 /rvlift/guests/elf/rv32/fib
 /rvlift/guests/elf/rv32/sha2chain
 /rvlift/guests/elf/rv32/keccakchain
@@ -164,6 +165,7 @@ dreggference/web/public/*.wasm
 /rvlift/guests/elf/rv32/ecdsa
 /dsig-v2/crates/dsig-slab/tests/data/rvlift/fib/
 /dsig-v2/crates/dsig-slab/tests/data/rvlift/ship/
+/dsig-v2/crates/dsig-slab/tests/data/rvlift/show/
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_nft/plan/
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_nft/guest.slcl
 /panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_nft/guest.slrn

@@ -87,9 +87,14 @@ fn timed<T>(best: &mut f64, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The same randomness each time, for tests whose private input is in the repository. A proof that is to hide something
+/// draws its own, as [`guest_proves`] does: whoever knows a proof's randomness reads the witness off it.
+fn fixed() -> XofRng {
+    XofRng::from_seed([7; 32])
+}
+
 impl Mode {
-    fn prove(&self, key: &LoadedSlabCircuit, io: &[u64], w: &[u64], dest: Destination, seed: [u8; 32]) -> Vec<u8> {
-        let mut rng = XofRng::from_seed(seed);
+    fn prove(&self, key: &LoadedSlabCircuit, io: &[u64], w: &[u64], dest: Destination, mut rng: XofRng) -> Vec<u8> {
         match self {
             Mode::Hiding(p) => prove_slab_circuit(key, io, w, CONTEXT, *p, dest, &mut rng).expect("proves").to_bytes(),
             Mode::Transparent(t) => prove_slab_circuit_transparent(key, io, w, CONTEXT, *t, dest, &mut rng).expect("proves").to_bytes(),
@@ -116,7 +121,7 @@ fn a_guest_proves_its_run_and_shows_what_it_wrote() {
     let io = public(&read(&dir("wit"), "output.bin"));
     let w = key.run(&read(&dir("key"), "guest.slrn"), &words(&read(&dir("wit"), "free.bin"))).expect("the witness definitions run");
     let hiding = Mode::Hiding(BinZkProfile::Everyday80);
-    let proof = hiding.prove(&key, &io, &w, Destination::Offchain, [7; 32]);
+    let proof = hiding.prove(&key, &io, &w, Destination::Offchain, fixed());
     println!("{} words, {} output bytes, {} proof bytes", key.num_words(), io.len(), proof.len());
     assert!(hiding.accepts(&key, &io, Destination::Offchain, &proof));
     // every byte of the output is in the statement
@@ -139,7 +144,7 @@ fn one_key_for_both_ways_of_every_branch() {
     let runs = ["wit", "wit2"].map(|d| {
         let io = public(&read(&dir(d), "output.bin"));
         let w = key.run(&slrn, &words(&read(&dir(d), "free.bin"))).expect("the witness definitions run");
-        let proof = hiding.prove(&key, &io, &w, Destination::Offchain, [7; 32]);
+        let proof = hiding.prove(&key, &io, &w, Destination::Offchain, fixed());
         println!("{d}: {} words, {} output bytes, {} proof bytes", key.num_words(), io.len(), proof.len());
         (io, proof)
     });
@@ -149,6 +154,28 @@ fn one_key_for_both_ways_of_every_branch() {
             assert_eq!(hiding.accepts(&key, io, Destination::Offchain, proof), i == j, "proof {i}, output {j}");
         }
     }
+}
+
+/// A guest that writes the picture it drew from a secret seed and secret rules (`rvlift/guests/src/bin/gen_art_show.rs`):
+/// the public words are the picture, 32 colours and five planes of 64 x 64 bits, and the only free words are the secret.
+#[test]
+fn a_picture_is_what_its_proof_states() {
+    let dir = |d: &str| format!("{}/tests/data/rvlift/show/{d}", env!("CARGO_MANIFEST_DIR"));
+    let key = LoadedSlabCircuit::from_slcl_bytes(&read(&dir("key"), "guest.slcl")).expect("a key");
+    let (picture, free) = (public(&read(&dir("wit"), "output.bin")), words(&read(&dir("wit"), "free.bin")));
+    assert_eq!((picture.len(), free.len()), (128 + 5 * 512, 5));
+    let w = key.run(&read(&dir("key"), "guest.slrn"), &free).expect("the witness definitions run");
+    let hiding = Mode::Hiding(BinZkProfile::Standard128);
+    let proof = hiding.prove(&key, &picture, &w, Destination::Offchain, fixed());
+    println!("{} words, {} proof bytes", key.num_words(), proof.len());
+    assert!(hiding.accepts(&key, &picture, Destination::Offchain, &proof));
+    // one colour, then one pixel in each plane
+    for at in [0, 128, 128 + 512 + 77, 128 + 1024 + 200, 128 + 1536 + 311, 128 + 2560 - 1] {
+        let mut other = picture.clone();
+        other[at] ^= 1;
+        assert!(!hiding.accepts(&key, &other, Destination::Offchain, &proof), "byte {at} of the picture");
+    }
+    assert!(!hiding.accepts(&key, &picture[1..], Destination::Offchain, &proof), "a picture short of a byte");
 }
 
 #[test]
@@ -161,7 +188,7 @@ fn guest_proves() {
     for _ in 0..o.trials {
         let circuit = timed(&mut load, || LoadedSlabCircuit::from_slcl_bytes(&slcl).expect("a key"));
         let w = timed(&mut witness, || circuit.run(&slrn, &free).expect("the witness definitions run"));
-        let proof = timed(&mut prove, || o.mode.prove(&circuit, &io, &w, o.dest, [7; 32]));
+        let proof = timed(&mut prove, || o.mode.prove(&circuit, &io, &w, o.dest, XofRng::from_os().expect("the system's randomness")));
         std::fs::write(format!("{}/guest.proof", o.wit), proof).expect("writes the proof");
     }
     println!("phase prover-key-load {load:.6}\nphase witness {witness:.6}\nphase prove {prove:.6}");

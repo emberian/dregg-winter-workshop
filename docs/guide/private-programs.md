@@ -84,6 +84,10 @@ It has the digest of the key, the output and the proof. It needs neither the ELF
 
 It does not follow that the program is the one whose source you read. Build the guest yourself, derive the key, and compare digests.
 
+## A picture from a secret seed
+
+`gen_art_show` draws 64 x 64 pixels from a secret seed and a secret rule table and writes the picture, 2,688 bytes: 32 colours and five planes of bits. So the statement of a proof is the picture itself, with no hash in it: on some seed and rules this program halts having written exactly these pixels. The proof's only free words are the seed and the rules.
+
 ## An example that uses it
 
 A collection of generative art whose process stays the artist's (`PanZk`'s ledger account `solana_squared::collection`):
