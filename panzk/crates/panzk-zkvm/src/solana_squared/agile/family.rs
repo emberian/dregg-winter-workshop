@@ -243,3 +243,10 @@ pub fn improve(now: &Impl, next: &Impl) -> Option<Move> {
     };
     Some(Move::Improve { next: Box::new(next.clone()), by: Box::new(by), admits: vec![], same: vec![] })
 }
+
+/// [`improve`] for an account whose state the caller does not have.
+pub fn defer(now: &Impl, next: &Impl) -> Option<Move> {
+    let Move::Improve { next, by, admits, same } = improve(now, next)? else { return None };
+    let moves = if next.com == tree().com { to_tree() } else { to_chain() };
+    Some(Move::Defer { next, by, moves, admits, same, carries: vec![] })
+}

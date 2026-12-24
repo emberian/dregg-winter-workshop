@@ -10,6 +10,8 @@
 //!   `Migrates` for the verifier of the change of layout, and a proof that this verifier takes, from the root in the old layout to the one in the new. The
 //!   new verifier may do something else within the floor. It earns nothing;
 //! * [`Move::Improve`]: anybody puts another verifier in force, for a prize, on a proof of `AdmitsVerifier` and one of `ParetoEquiv`;
+//! * [`Move::Defer`]: the same for a committed account, by somebody who does not have its state. The root stays in the layout it is in
+//!   ([`Held::written`]), and the stewards move it when they like;
 //! * [`Move::Fund`]: anybody adds to the bounty;
 //! * [`Move::Deposit`]: anybody pays in. It waits in the inbox until a step takes it.
 //!
@@ -23,6 +25,12 @@
 //!
 //! **What a statement about numbers does not say.** That a run fits a machine. So the ledger puts no verifier in force that has a run without
 //! [room](Impl::has_room): one that multiplies past the machine takes a step in Lean and never one here.
+//!
+//! **An improvement that nobody shows the state for** (Lean `AgileVerifierPending`). Whoever improves on the verifier of a committed account from outside
+//! cannot compute the new root. So the new verifier comes in force and the root waits: until the stewards move it, with the verifier of the change of layout
+//! that came with the improvement or another that is shown to carry, steps are taken by the verifier that the root is written for. Every step that the holders
+//! could take they still can, so nothing that the improver keeps to himself holds them (`deferred_way_out`), and a history with deferrals is a history without
+//! them (`run'_run`). A [`Move::Replace`] by the verifier in force is what settles it.
 //!
 //! **What the ledger adds.** Two things that the statements do not have:
 //!
@@ -469,6 +477,8 @@ pub struct Held {
     pub inbox: Vec<u64>,
     /// In a committed account the keys without whose signatures the root does not move, each once. In an opened one there are none.
     pub stewards: Vec<Cell>,
+    /// The verifier whose layout the root is in, if that is not [`Self::by`]: a better one came in force from somebody who could not write the root anew.
+    pub written: Option<Box<Impl>>,
 }
 
 /// A signature over the ledger's leg, with the place of its key: the port, or the place among the stewards (see [`After::needs`]).
@@ -491,6 +501,9 @@ pub enum Move {
     Replace { next: Box<Impl>, by: Mig, to: Lands, proof: Vec<Vec<Cell>>, admits: Vec<u8>, carries: Vec<u8>, holders: Vec<Holder> },
     /// `by` takes states and proofs of the verifier in force to `next`, and back, and `same` is the certificate that it does.
     Improve { next: Box<Impl>, by: Box<Translation>, admits: Vec<u8>, same: Vec<u8> },
+    /// An improvement on the verifier that the root is written for, without the state: the root stays. `moves` is a verifier of the change of layout, which
+    /// the stewards may use, and `carries` the certificate that it is one.
+    Defer { next: Box<Impl>, by: Box<Translation>, moves: Mig, admits: Vec<u8>, same: Vec<u8>, carries: Vec<u8> },
     /// So much of each of [`Terms::assets`].
     Deposit { amounts: Vec<u64> },
 }
@@ -577,7 +590,13 @@ impl Held {
     pub fn commitment(&self) -> Digest {
         let mut open = Vec::new();
         self.write_open(&mut open);
-        digest50(b"solana-squared.agile/v1", &[&impl_digest(&self.by), &open])
+        let written = self.written.as_deref().map(impl_digest);
+        digest50(b"solana-squared.agile/v1", &[&impl_digest(&self.by), &open, written.as_ref().map_or(&[], |d| &d[..])])
+    }
+
+    /// The verifier whose layout the root is in, and which takes the steps from it.
+    pub fn layout(&self) -> &Impl {
+        self.written.as_deref().unwrap_or(&self.by)
     }
 
     /// The account of the terms `t` as it begins: under `by`, in `state`, with nothing in it. The stewards of a committed one are the keys that the state has.
@@ -592,7 +611,7 @@ impl Held {
             Store::Opened => vec![],
             Store::Committed => once(&t.keyed().map(|(i, _)| l[i]).collect::<Vec<_>>(), &[]),
         };
-        let held = Held { root: root(&Production, &by.com, state).map_err(over)?, by, bounty: 0, inbox: vec![0; t.assets.len()], stewards };
+        let held = Held { root: root(&Production, &by.com, state).map_err(over)?, by, bounty: 0, inbox: vec![0; t.assets.len()], stewards, written: None };
         held.fits(t).map(|()| held)
     }
 
@@ -605,6 +624,9 @@ impl Held {
         if self.inbox.len() != t.assets.len() {
             return Err("not a count for each asset that waits".into());
         }
+        if self.written.as_deref().is_some_and(|w| t.store == Store::Opened || *w == self.by) {
+            return Err("a root that waits for a layout it could be in".into());
+        }
         stewards.then_some(()).ok_or_else(|| match t.store {
             Store::Opened => "stewards of an account that is open".into(),
             Store::Committed => "an account that only its stewards open has some, each once".into(),
@@ -614,7 +636,7 @@ impl Held {
     /// **What the ledger has of each asset for this account**, whose root opens to `state`: what the asset's port reads, what waits in the inbox and, of lamports,
     /// the bounty.
     pub fn holds(&self, t: &Terms, state: &[Cell]) -> Result<BTreeMap<u64, u128>, String> {
-        let l = readings(t, &self.by, state)?;
+        let l = readings(t, self.layout(), state)?;
         let mut all = BTreeMap::from([(NATIVE, self.bounty as u128)]);
         for ((i, asset), waits) in t.assets().zip(&self.inbox) {
             *all.entry(asset).or_default() += l[i].as_u64().ok_or("more of an asset than there is")? as u128 + *waits as u128;
@@ -633,7 +655,7 @@ impl Held {
     fn from<'a>(&self, t: &Terms, shown: Option<&'a [Cell]>, m: &Move) -> Result<Option<&'a [Cell]>, String> {
         match (t.store, m, shown) {
             (Store::Opened, _, Some(s)) | (Store::Committed, Move::Improve { .. }, Some(s)) => {
-                if root(&Production, &self.by.com, s).map_err(over)? == self.root { Ok(Some(s)) } else { Err("not the state that the root opens to".into()) }
+                if root(&Production, &self.layout().com, s).map_err(over)? == self.root { Ok(Some(s)) } else { Err("not the state that the root opens to".into()) }
             }
             (Store::Opened, _, None) | (Store::Committed, Move::Improve { .. }, None) => Err("without the state that the root opens to".into()),
             (Store::Committed, _, Some(_)) => Err("the state of an account that has only its root public".into()),
@@ -675,7 +697,7 @@ impl Held {
                     *waits = waits.checked_sub(*taken).ok_or("a sweep of more than waits")?;
                     gains.push((asset, moved as i128 - amount(&out[i])? as i128));
                 }
-                let (root, state) = landing(t, &self.by, to)?;
+                let (root, state) = landing(t, self.layout(), to)?;
                 let needs = place(once(&self.stewards, stewards));
                 After { held: Held { root, inbox, stewards: stewards.clone(), ..self.clone() }, state, gains, needs }
             }
@@ -687,7 +709,7 @@ impl Held {
                 taken(by.accepts(&Production, roots, dig(&Cell::ZERO, roots, 0, &[], &[]), proof), "the verifier of the change of layout")?;
                 let needs = match state {
                     Some(s) => {
-                        let l = readings(t, &self.by, s)?;
+                        let l = readings(t, self.layout(), s)?;
                         t.keyed().map(|(i, _)| (i as u16, l[i])).collect()
                     }
                     None => place(self.stewards.clone()),
@@ -695,38 +717,55 @@ impl Held {
                 if needs.is_empty() {
                     return Err("an account with no key has nobody to sign for another verifier".into());
                 }
-                After { held: Held { by: (**next).clone(), root, ..self.clone() }, state: moved, gains: vec![], needs }
+                After { held: Held { by: (**next).clone(), root, written: None, ..self.clone() }, state: moved, gains: vec![], needs }
             }
             Move::Improve { next, by, .. } => {
-                if t.reward == 0 {
-                    return Err("terms with no reward for a verifier of fewer steps".into());
-                }
-                if self.by.rounds != 0 || next.rounds != 0 {
-                    return Err("an improvement is of one verifier of one message to another".into());
-                }
-                if steps(&next.code) >= steps(&self.by.code) || steps_beside(next) > steps_beside(&self.by) {
-                    return Err("the verifier does not take fewer steps".into());
-                }
-                runs(next.has_room(), "the verifier")?;
-                runs(by.there.has_room(), "the translator")?;
+                self.betters(t, next, by)?;
                 let state = state.ok_or("without the state that the root opens to")?;
-                keeps(&self.by, state)?;
+                keeps(self.layout(), state)?;
                 let moved = by.there.state(&Production, state).map_err(over)?;
                 keeps(next, &moved)?;
                 let (root, prize) = (root(&Production, &next.com, &moved).map_err(over)?, self.prize(t, next));
-                let held = Held { by: (**next).clone(), root, bounty: self.bounty - prize, ..self.clone() };
+                let held = Held { by: (**next).clone(), root, bounty: self.bounty - prize, written: None, ..self.clone() };
                 After { held, state: public.map(|_| moved), gains: vec![(NATIVE, -(prize as i128))], needs: vec![] }
+            }
+            Move::Defer { next, by, moves, .. } => {
+                if t.store == Store::Opened {
+                    return Err("an account whose state is there to be moved".into());
+                }
+                self.betters(t, next, by)?;
+                runs(moves.has_room(), "the verifier of the change of layout")?;
+                let prize = self.prize(t, next);
+                let written = (**next != *self.layout()).then(|| Box::new(self.layout().clone()));
+                let held = Held { by: (**next).clone(), bounty: self.bounty - prize, written, ..self.clone() };
+                After { held, state: None, gains: vec![(NATIVE, -(prize as i128))], needs: vec![] }
             }
         };
         after.held.fits(t).map(|()| after)
     }
 
-    /// Whether the verifier in force takes the step `m` to `root` in the context `ctx`. Other moves have none to take.
+    /// Whether `next` may come in force for a prize: it takes fewer steps than the verifier in force, and one message, as the one does that the root is
+    /// written for.
+    fn betters(&self, t: &Terms, next: &Impl, by: &Translation) -> Result<(), String> {
+        if t.reward == 0 {
+            return Err("terms with no reward for a verifier of fewer steps".into());
+        }
+        if self.layout().rounds != 0 || next.rounds != 0 {
+            return Err("an improvement is of one verifier of one message to another".into());
+        }
+        if steps(&next.code) >= steps(&self.by.code) || steps_beside(next) > steps_beside(&self.by) {
+            return Err("the verifier does not take fewer steps".into());
+        }
+        runs(next.has_room(), "the verifier")?;
+        runs(by.there.has_room(), "the translator")
+    }
+
+    /// Whether the verifier that the root is written for takes the step `m` to `root` in the context `ctx`. Other moves have none to take.
     pub fn takes(&self, m: &Move, root: Cell, ctx: Cell) -> Result<(), String> {
         let Move::Step { inn, out, proof, .. } = m else { return Ok(()) };
         let roots = [self.root, root];
         let st = Statement { roots, ctx, inn, out, seed: dig(&ctx, roots, inn.len(), inn, out) };
-        taken(self.by.accepts(&Production, &st, proof), "the verifier in force")
+        taken(self.layout().accepts(&Production, &st, proof), "the verifier in force")
     }
 }
 
@@ -794,15 +833,19 @@ impl AgileLeg {
                 Store::Committed => format!("the signature of steward {place}"),
             })?;
         }
-        let (Move::Replace { next, admits, .. } | Move::Improve { next, admits, .. }) = &self.action else { return Ok(()) };
+        let (Move::Replace { next, admits, .. } | Move::Improve { next, admits, .. } | Move::Defer { next, admits, .. }) = &self.action else { return Ok(()) };
         let s = statements.ok_or("no statements about verifiers")?;
         if s.digest() != self.terms.statements {
             return Err("other statements than the account's terms name".into());
         }
         s.admits(&self.terms.identity, next, admits)?;
         match &self.action {
-            Move::Replace { by, carries, .. } => s.carries(by, &self.before.by, next, carries),
-            Move::Improve { by, same, .. } => s.equivalent(&self.terms.identity, &self.before.by, next, by, same),
+            Move::Replace { by, carries, .. } => s.carries(by, self.before.layout(), next, carries),
+            Move::Improve { by, same, .. } => s.equivalent(&self.terms.identity, self.before.layout(), next, by, same),
+            Move::Defer { by, moves, same, carries, .. } => {
+                s.equivalent(&self.terms.identity, self.before.layout(), next, by, same)?;
+                s.carries(moves, self.before.layout(), next, carries)
+            }
             _ => Ok(()),
         }
     }
@@ -881,10 +924,18 @@ impl Held {
     pub fn write(&self, w: &mut Vec<u8>) {
         write_impl(w, &self.by);
         self.write_open(w);
+        w.push(self.written.is_some() as u8);
+        if let Some(i) = &self.written {
+            write_impl(w, i);
+        }
     }
 
     pub fn read(r: &mut &[u8]) -> Option<Self> {
-        Some(Held { by: read_impl(r)?, root: Cell::from_be_bytes(&take(r)?), bounty: number(r)?, inbox: read_counts(r)?, stewards: read_words(r)? })
+        Some(Held { by: read_impl(r)?, root: Cell::from_be_bytes(&take(r)?), bounty: number(r)?, inbox: read_counts(r)?, stewards: read_words(r)?, written: match take::<1>(r)?[0] {
+            0 => None,
+            1 => Some(Box::new(read_impl(r)?)),
+            _ => return None,
+        } })
     }
 }
 
@@ -976,6 +1027,13 @@ impl Move {
                 w.push(4);
                 write_counts(w, amounts);
             }
+            Move::Defer { next, by, moves, admits, same, carries } => {
+                w.push(5);
+                write_impl(w, next);
+                write_translation(w, by);
+                write_mig(w, moves);
+                [admits, same, carries].into_iter().for_each(|b| write_blob(w, b));
+            }
         }
     }
 
@@ -1003,6 +1061,14 @@ impl Move {
             },
             3 => Move::Improve { next: Box::new(read_impl(r)?), by: Box::new(read_translation(r)?), admits: read_blob(r)?, same: read_blob(r)? },
             4 => Move::Deposit { amounts: read_counts(r)? },
+            5 => Move::Defer {
+                next: Box::new(read_impl(r)?),
+                by: Box::new(read_translation(r)?),
+                moves: read_mig(r)?,
+                admits: read_blob(r)?,
+                same: read_blob(r)?,
+                carries: read_blob(r)?,
+            },
             _ => return None,
         })
     }
@@ -1019,7 +1085,7 @@ impl Move {
 
     fn holders(&self) -> &[Holder] {
         match self {
-            Move::Fund { .. } | Move::Improve { .. } | Move::Deposit { .. } => &[],
+            Move::Fund { .. } | Move::Improve { .. } | Move::Defer { .. } | Move::Deposit { .. } => &[],
             Move::Step { holders, .. } | Move::Replace { holders, .. } => holders,
         }
     }
@@ -1243,7 +1309,7 @@ mod probe;
 #[cfg(test)]
 mod tests;
 
-pub use family::{Backdoor, Wallet, backdoors, chain, chain_to_tree, fold, improve, locked, stay, to_chain, to_tree, tree, tree_to_chain, wallet};
+pub use family::{Backdoor, Wallet, backdoors, chain, chain_to_tree, defer, fold, improve, locked, stay, to_chain, to_tree, tree, tree_to_chain, wallet};
 pub use offers::{Offer, Offers};
 pub use probe::{Obligation, improvement, obligations};
 
