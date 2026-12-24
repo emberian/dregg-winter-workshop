@@ -94,27 +94,6 @@ theorem foldl_congr_mem {α β : Type} (f g : α → β → α) :
     rw [h b (List.mem_cons_self ..) a]
     exact foldl_congr_mem f g l _ fun c hc x => h c (List.mem_cons_of_mem _ hc) x
 
-/-- A round reads `d` elements. -/
-theorem roundVal_congr {c z : Ext} {cs cs' : Nat → Ext} {d : Nat} (hd : 2 ≤ d) (h : ∀ j, j < d → cs j = cs' j) :
-    roundVal c cs z d = roundVal c cs' z d := by
-  have e1 : (List.range (d - 1)).foldl (fun acc i => CommRingOps.sub acc (cs (i + 1)))
-        (CommRingOps.sub (CommRingOps.sub c (cs 0)) (cs 0)) =
-      (List.range (d - 1)).foldl (fun acc i => CommRingOps.sub acc (cs' (i + 1)))
-        (CommRingOps.sub (CommRingOps.sub c (cs' 0)) (cs' 0)) := by
-    rw [h 0 (by omega)]
-    exact foldl_congr_mem _ _ _ _ fun i hi x => by rw [h (i + 1) (by simp at hi; omega)]
-  have e2 : (List.range (d - 2)).reverse.foldl (fun acc i => CommRingOps.mul (CommRingOps.add acc (cs (i + 1))) z)
-        (CommRingOps.mul (cs (d - 1)) z) =
-      (List.range (d - 2)).reverse.foldl (fun acc i => CommRingOps.mul (CommRingOps.add acc (cs' (i + 1))) z)
-        (CommRingOps.mul (cs' (d - 1)) z) := by
-    rw [h (d - 1) (by omega)]
-    exact foldl_congr_mem _ _ _ _ fun i hi x => by
-      rw [h (i + 1) (by simp only [List.mem_reverse, List.mem_range] at hi; omega)]
-  simp only [roundVal]
-  rw [e1, e2, h 0 (by omega)]
-
-/-! ## `eqOf`'s product is the `eq` table's multilinear extension -/
-
 /-- What `eqOf` leaves after `c` coordinates, from `o` (the element `1`). -/
 def eqAcc (o : Ext) (av bv : Nat → Ext) : Nat → Ext
   | 0 => o
@@ -292,7 +271,7 @@ theorem rounds_val {E : Env} {I : Bytes} {sv : Step → VSt → VSt} (hsv : Flat
       · rw [xc _ (by omega), xb _ (by omega), ea]; exact z1 i hi
       · rw [xc _ (by omega)]; exact hzb
     · rw [ec, VSt.val_of _ hCb, VSt.val_of _ hzb]
-      exact congrArg some (roundVal_congr hd fun j hj => VSt.val_of _ (hkb j hj))
+      exact congrArg some (roundVal_congr _ _ hd fun j hj => VSt.val_of _ (hkb j hj))
     · intro x h1 h2
       rw [xc _ h1, xb _ (by omega), ea]
       exact x1 x h1 (by omega)

@@ -196,7 +196,6 @@ macro "lits" : tactic => `(tactic| ((try simp only [heap, slices, pool, state, i
 theorem adr_toNat_add {x k : Nat} (h : x + k < 2 ^ 64) : (adr x + UInt64.ofNat k).toNat = x + k := by
   rw [← UInt64.ofNat_add]; exact toNat_adr h
 
-theorem adr_add (x k : Nat) : adr x + UInt64.ofNat k = adr (x + k) := (UInt64.ofNat_add x k).symm
 
 theorem heap_lit : adr heap = 0x300000000 := rfl
 
@@ -462,17 +461,6 @@ theorem rep_putMany {I M M' : Bytes} {σ : VSt} (R : Rep I M σ) {t n : Nat} {f 
   · exact .inl ⟨h0, hs⟩
 
 /-! ## What the functions compute, from what they read -/
-
-theorem roundVal_congr (claim z : Ext) {cs cs' : Nat → Ext} {d : Nat} (hd : 2 ≤ d) (h : ∀ j, j < d → cs j = cs' j) :
-    roundVal claim cs z d = roundVal claim cs' z d := by
-  unfold roundVal
-  dsimp only
-  rw [h 0 (by omega), h (d - 1) (by omega)]
-  congr 2
-  congr 1
-  · exact foldl_congr2 _ rfl fun a i hi => by
-      rw [h (i + 1) (by have := List.mem_range.mp (List.mem_reverse.mp hi); omega)]
-  · exact foldl_congr2 _ rfl fun a i hi => by rw [h (i + 1) (by have := List.mem_range.mp hi; omega)]
 
 theorem shiftFold_congr {S U D S' U' D' : Nat → Ext} (amount : Nat) (f : Ext × Ext) : ∀ n,
     (∀ i, i < n → S i = S' i ∧ U i = U' i ∧ D i = D' i) → shiftFold S U D amount n f = shiftFold S' U' D' amount n f

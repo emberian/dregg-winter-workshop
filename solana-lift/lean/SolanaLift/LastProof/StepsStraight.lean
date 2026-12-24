@@ -20,7 +20,6 @@ set_option autoImplicit false
 
 /-! ## Addresses as numbers -/
 
-theorem adr_add (x k : Nat) : adr x + UInt64.ofNat k = adr (x + k) := (UInt64.ofNat_add x k).symm
 
 theorem adr_ne {x y : Nat} (hx : x < 2 ^ 64) (hy : y < 2 ^ 64) (h : x ≠ y) : adr x ≠ adr y := fun e => by
   have := congrArg UInt64.toNat e
@@ -504,33 +503,6 @@ theorem stepOk_canon (E : Env) {fs : List Code} (hK : fs[fCanon]? = some canonF)
   rwa [adr_add] at this
 
 /-! ## A round of a sum-check -/
-
-theorem foldl_congr' {α β : Type} (f g : α → β → α) :
-    ∀ (l : List β) (a : α), (∀ b ∈ l, ∀ x, f x b = g x b) → l.foldl f a = l.foldl g a
-  | [], _, _ => rfl
-  | b :: l, a, h => by
-    simp only [List.foldl_cons]
-    rw [h b (List.mem_cons_self ..) a]
-    exact foldl_congr' f g l _ (fun b' hb' => h b' (List.mem_cons_of_mem _ hb'))
-
-/-- The round reads coefficients below its degree alone. -/
-theorem roundVal_congr (claim z : Ext) {d : Nat} (hd : 2 ≤ d) {c c' : Nat → Ext} (h : ∀ j, j < d → c j = c' j) :
-    roundVal claim c z d = roundVal claim c' z d := by
-  have h1 : (List.range (d - 1)).foldl (fun acc i => CommRingOps.sub acc (c (i + 1)))
-      (CommRingOps.sub (CommRingOps.sub claim (c 0)) (c 0)) =
-      (List.range (d - 1)).foldl (fun acc i => CommRingOps.sub acc (c' (i + 1)))
-      (CommRingOps.sub (CommRingOps.sub claim (c' 0)) (c' 0)) := by
-    rw [h 0 (by omega)]
-    exact foldl_congr' _ _ _ _ fun i hi x => by rw [List.mem_range] at hi; rw [h (i + 1) (by omega)]
-  have h2 : (List.range (d - 2)).reverse.foldl (fun acc i => CommRingOps.mul (CommRingOps.add acc (c (i + 1))) z)
-      (CommRingOps.mul (c (d - 1)) z) =
-      (List.range (d - 2)).reverse.foldl (fun acc i => CommRingOps.mul (CommRingOps.add acc (c' (i + 1))) z)
-      (CommRingOps.mul (c' (d - 1)) z) := by
-    rw [h (d - 1) (by omega)]
-    exact foldl_congr' _ _ _ _ fun i hi x => by
-      rw [List.mem_reverse, List.mem_range] at hi; rw [h (i + 1) (by omega)]
-  simp only [roundVal, h1, h2]
-  rw [h 0 (by omega)]
 
 /-- A coefficient's offset, an immediate of 32 bits. -/
 theorem sext_24 (i : Nat) (h : 24 * i < 2 ^ 31) : sext32To64 (24 * Int32.ofNat i) = UInt64.ofNat (24 * i) := by

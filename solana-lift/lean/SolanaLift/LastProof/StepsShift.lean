@@ -44,7 +44,7 @@ theorem sx24 : sext32To64 24 = 24 := by decide
 theorem sx48 : sext32To64 48 = 48 := by decide
 theorem sxm24 : sext32To64 (-24) = 0xffffffffffffffe8 := by decide
 
-theorem adr_add (a c : Nat) : adr (a + c) = adr a + adr c := UInt64.ofNat_add a c
+theorem adr_split (a c : Nat) : adr (a + c) = adr a + adr c := UInt64.ofNat_add a c
 
 theorem adr_shr (y : Nat) (hy : y < 2 ^ 64) : adr y >>> 1 = adr (y >>> 1) := by
   apply UInt64.toNat_inj.mp
@@ -467,9 +467,9 @@ theorem sinv_step {fs : List Code} (F : HasField fs) {D n : Nat} (M : Bytes) (d 
   rw [show t + 24 * (3 * i + 1) = t + 72 * i + 24 by omega] at o1 c1' sa1 sb1
   rw [show t + 24 * (3 * i + 2) = t + 72 * i + 48 by omega] at o2 c2' sa2 sb2
   unfold Ok24 at o0 o1 o2
-  have ex1 : adr (t + 72 * i + 24) = adr (t + 72 * i) + 24 := adr_add _ _
-  have ex2 : adr (t + 72 * i + 48) = adr (t + 72 * i) + 48 := adr_add _ _
-  have ed1 : adr (d + 24) = adr d + 24 := adr_add _ _
+  have ex1 : adr (t + 72 * i + 24) = adr (t + 72 * i) + 24 := adr_split _ _
+  have ex2 : adr (t + 72 * i + 48) = adr (t + 72 * i) + 48 := adr_split _ _
+  have ed1 : adr (d + 24) = adr d + 24 := adr_split _ _
   have tP0 : (adr d).toNat = d := toNat_adr (by omega)
   have tP1 : (adr d + 24).toNat = d + 24 := by rw [← ed1]; exact toNat_adr (by omega)
   have tT0 : (adr (t + 72 * i)).toNat = t + 72 * i := toNat_adr (by omega)
@@ -487,7 +487,7 @@ theorem sinv_step {fs : List Code} (F : HasField fs) {D n : Nat} (M : Bytes) (d 
   have hlt : amount >>> i < 2 ^ 64 := by
     rw [Nat.shiftRight_eq_div_pow]; exact Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (by omega)
   refine ⟨q6, ?_, ?_, ?_, by rw [q10, I.r10], qc0, qc1, ?_, qo⟩
-  · rw [q7, show t + 72 * (i + 1) = t + 72 * i + 72 by omega]; exact (adr_add _ 72).symm
+  · rw [q7, show t + 72 * (i + 1) = t + 72 * i + 72 by omega]; exact (adr_split _ 72).symm
   · rw [q8, I.r8, adr_shr _ hlt, Nat.shiftRight_add]
   · rw [q9, I.r9, adr_dec _ (by omega) (by omega), show count - i - 1 = count - (i + 1) by omega]
   · rw [qv, I.r8]
@@ -581,7 +581,7 @@ theorem stepOk_shift (E : Env) {fs : List Code} (F : HasField fs) (f d t amount 
     rw [UInt64.toNat_add]; simp only [UInt64.reduceToNat]; exact Nat.mod_eq_of_lt (by simp only [fp] at cf2; omega)
   simp only [fp] at cf1 cf2
   unfold Ok24 at hd hd24
-  have ed1 : adr (d + 24) = adr d + 24 := adr_add _ _
+  have ed1 : adr (d + 24) = adr d + 24 := adr_split _ _
   let init : Ext × Ext := (elt s.mem.byte d, elt s.mem.byte (d + 24))
   have I0 : SInv s.mem.byte d t amount count (s.reg 10 + 4096) init 0 s2 := by
     refine ⟨f6, by rw [f7, Nat.mul_zero, Nat.add_zero], by rw [f8, Nat.shiftRight_zero], by rw [f9, Nat.sub_zero], f10,
@@ -896,7 +896,7 @@ theorem ep1_step {fs : List Code} (F : HasField fs) {D n : Nat} (M : Bytes) (d x
   unfold Ok24 at oP oQ
   unfold canonAt at cP cQ
   unfold SepN at sP sQ
-  have eQ : adr (xb + 48 * i + 24) = adr (xb + 48 * i) + 24 := adr_add _ _
+  have eQ : adr (xb + 48 * i + 24) = adr (xb + 48 * i) + 24 := adr_split _ _
   rw [eQ] at cQ
   have tD : (adr d).toNat = d := toNat_adr (by omega)
   have tP : (adr (xb + 48 * i)).toNat = xb + 48 * i := toNat_adr (by omega)
@@ -962,7 +962,7 @@ theorem ep1_step {fs : List Code} (F : HasField fs) {D n : Nat} (M : Bytes) (d x
   refine ⟨by rw [l6, g 6 (by decide), I.r6], ?_, ?_, ?_, by rw [l10, g 10 (by decide), I.r10], by rw [l0]; exact cD2, ?_, ?_, ?_⟩
   · rw [l7, g 7 (by decide), I.r7, adr_sq _ (pow_lt _ _), sq_pow, show 2 ^ i + 2 ^ i = 2 ^ (i + 1) by rw [Nat.pow_succ]; omega]
   · rw [l8, g 8 (by decide), I.r8, adr_dec _ (by omega) (by omega), show rem - i - 1 = rem - (i + 1) by omega]
-  · rw [l9, g 9 (by decide), I.r9, show xb + 48 * (i + 1) = xb + 48 * i + 48 by omega]; exact (adr_add _ 48).symm
+  · rw [l9, g 9 (by decide), I.r9, show xb + 48 * (i + 1) = xb + 48 * i + 48 by omega]; exact (adr_split _ 48).symm
   · rw [l0, eD2, eD1, I.v, eT, List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
     show _ = CommRingOps.mul _ (CommRingOps.add (eltAt M (adr (xb + 48 * i)))
       (CommRingOps.mul (natToRing (y ^ (2 ^ i) % prime)) (eltAt M (adr (xb + 48 * i + 24)))))
@@ -1067,7 +1067,7 @@ theorem ep2_step {fs : List Code} (F : HasField fs) {D n : Nat} (M : Bytes) (d c
   have sSD : Sep (Fw + 0xffffffffffffffe0) (adr d) := sep_nat tS tD (by omega) (by omega) (by omega)
   -- the block's eight elements
   have hA : ∀ m, m < 8 → adr (cubes + 192 * j + 24 * m) = adr (cubes + 192 * j) + cub m := fun m hm => by
-    rw [adr_add, cub_eq m hm]
+    rw [adr_split, cub_eq m hm]
   have cub8 : ∀ m, m < 8 → Ok24 (cubes + 192 * j + 24 * m) ∧ Canon M (adr (cubes + 192 * j) + cub m) ∧
       SepN d (cubes + 192 * j + 24 * m) := fun m hm => by
     obtain ⟨o, c, sp⟩ := hcub (8 * j + m) (by omega)
@@ -1197,7 +1197,7 @@ theorem ep2_step {fs : List Code} (F : HasField fs) {D n : Nat} (M : Bytes) (d c
   · rw [g2 8 (by decide), l8, g1 8 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), I.r8]
   · rw [g2 9 (by decide), l9, g1 9 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), I.r9,
       show cubes + 192 * (j + 1) = cubes + 192 * j + 192 by omega]
-    exact (adr_add _ 192).symm
+    exact (adr_split _ 192).symm
   · rw [g2 10 (by decide), l10, g1 10 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), I.r10]
   · rw [eD2, eD1, I.v, eT', fac, List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil]
     rfl
