@@ -23,6 +23,8 @@ mod life;
 mod lifecycle;
 #[path = "lean_vault/mutants.rs"]
 mod mutants;
+#[path = "lean_vault/node.rs"]
+mod node;
 #[path = "lean_vault/orders.rs"]
 mod orders;
 #[path = "lean_vault/out.rs"]

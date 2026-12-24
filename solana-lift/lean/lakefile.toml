@@ -120,6 +120,12 @@ root = "SolanaLiftTower"
 name = "solana-lift-vault-handlers"
 root = "SolanaLiftVaultHandlers"
 
+# That program with the instructions that have no theorem yet, for a node's L1 (SolanaLift.Vault.NodeProgram), and its opcodes:
+# `solana-lift-vault-node OUT.so OUT.opcodes`.
+[[lean_exe]]
+name = "solana-lift-vault-node"
+root = "SolanaLiftVaultNode"
+
 [[require]]
 name = "panzk"
 path = "../../panzk/lean"

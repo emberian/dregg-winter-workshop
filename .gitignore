@@ -1148,6 +1148,8 @@ dreggference/web/public/*.wasm
 /dreggference/crates/voice-cell-rs/artifacts/voice_cell_rs.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_handlers.so
+/dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so
+/dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.opcodes
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slcl
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_boot.slcl
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slbc
