@@ -82,6 +82,10 @@ def instVk : Digest := .ofNat _ 0x71
 def instKey := key 0x1234567
 def wentOf (k : Pubkey) : Pubkey := (pda program [text "SSQWENT1", vault.bytes, Bytes.le 4 (slot (keyOf k))]).1
 
+/-- The places paid below the instance, which has a name of its own (`crossing::name_below`). A program that keeps no such record reads one account too many, and nothing of it. -/
+def placesBelow (k : Pubkey) : Pubkey :=
+  (pda program [text "SSQESCAP", ofDg (chain H [dgOf vault.bytes, dgOf instKey.bytes]), Bytes.le 4 (slot (keyOf k) / 2048)]).1
+
 /-- Every proof is good: what the ledger's own rules refuse is in question elsewhere (`ClosedWorld.Ledger`). -/
 def be : Backend Unit := { builtin := fun _ _ => true, bytecode := fun _ _ => true, leg := fun _ _ _ => true, handover := fun _ _ _ _ _ _ => true, floor := fun _ _ _ => true }
 
@@ -191,7 +195,7 @@ def homeCall (w : World) : Option (B × Call) := do
     let there ← get (keyOf nest) below.accounts
     let left := marked w.mark nobody .empty
     let d : B := ⟨#[1]⟩ ++ first ++ instKey.bytes ++ nobody ++ ofDg left ++ openingOf s (keyOf instKey) i ++ u64 below.inbox ++ openingOf below (keyOf nest) there ++ ⟨#[0]⟩ ++ bare
-    return (told d, ⟨"ESCAPE of nest, below", accounts ++ [rw (wentOf instKey)], ⟨#[74, 1]⟩ ++ Bytes.le 4 5 ++ Bytes.le 4 d.size⟩)
+    return (told d, ⟨"ESCAPE of nest, below", accounts ++ [rw (wentOf instKey), rw (placesBelow nest)], ⟨#[74, 1]⟩ ++ Bytes.le 4 5 ++ Bytes.le 4 d.size⟩)
   | _ =>
     let d : B := ⟨#[0]⟩ ++ first ++ ⟨#[0]⟩ ++ bare
     return (told d, ⟨"ESCAPE of nest", accounts, ⟨#[74, 1]⟩ ++ Bytes.le 4 5 ++ Bytes.le 4 d.size⟩)
@@ -317,7 +321,7 @@ def round (t : Terms) (w : World) : Except String World := do
   return { w with c := { flag c 0 with slot := c.slot + t.pace }, s, entries, outs := [], at_, mark, given, gift := given, last := (s, w.below, at_), paid := w.paid ++ outs.zipIdx.map fun (x, i) => ⟨seq, i, x, outs⟩ }
 
 /-- Those that a wrong account may be. -/
-def others : List Pubkey := [vault, alice, mallory, nest, nestShell, placesOf alice, placesOf nest, wentOf instKey, entryAt 0, entryAt 1, batchAt 0, batchAt 1, carrier, system, husk]
+def others : List Pubkey := [vault, alice, mallory, nest, nestShell, placesOf alice, placesOf nest, wentOf instKey, placesBelow nest, entryAt 0, entryAt 1, batchAt 0, batchAt 1, carrier, system, husk]
 
 def step (t : Terms) (w : World) : Move → Option World
   | .sends a b =>
