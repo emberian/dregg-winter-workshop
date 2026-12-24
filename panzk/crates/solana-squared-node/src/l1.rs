@@ -85,6 +85,8 @@ pub struct L1VaultSnapshot {
     pub release_slot: u64,
     pub convicted: bool,
     pub wind_slots: u64,
+    /// Slots that an entry may wait: the vault takes no batch that leaves an older one behind.
+    pub window: u64,
     pub last_settled_slot: u64,
     pub frozen: bool,
     pub reclaimed: u64,
@@ -123,6 +125,8 @@ pub struct L1DepositWire {
     /// What comes along (`ledger_run::Crossing`), and its bytes ([`Entry::brings`]): a call's message, an account's owner and data.
     pub kind: u64,
     pub brings_hex: String,
+    /// The slot that its waiting is counted from.
+    pub since: u64,
 }
 
 impl L1DepositWire {
@@ -156,6 +160,11 @@ impl L1VaultSnapshot {
     /// Whether L1 settled another batch than `p` promises, and still has its digest.
     pub fn breaks(&self, p: &Preconf) -> bool {
         self.kept().contains(&p.seq) && self.settled[(p.seq - self.kept().start) as usize] != p.digest
+    }
+
+    /// How many slots the oldest entry from number `inbox` on has waited by the slot `now`, which is less than nothing for one that is counted from a later slot; none where nothing waits.
+    pub fn waited(&self, inbox: u64, now: u64) -> Option<i64> {
+        self.pending_deposits.iter().find(|d| d.index >= inbox).map(|d| now as i64 - d.since as i64)
     }
 
     /// The chain's tip.
@@ -467,7 +476,7 @@ const CONSENT_SHOWN: usize = 16;
 const HASH_UNITS: usize = 6_000;
 const ITEM_UNITS: usize = 1_250_000;
 /// Accounts asked for in one `getMultipleAccounts`.
-const MOST_ACCOUNTS: usize = 100;
+pub(crate) const MOST_ACCOUNTS: usize = 100;
 
 fn rw(k: Pubkey) -> AccountMeta {
     AccountMeta::new(k, false)
@@ -704,8 +713,12 @@ impl From<Unlanded> for String {
 pub trait L1Rpc: Send + Sync {
     /// Accounts as they are in one slot.
     fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String>;
+    /// The same with the first `len` bytes of their data. For addresses that a stranger chose: an account may have ten megabytes.
+    fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String>;
     /// The first `len` bytes of an account's data.
-    fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String>;
+    fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.heads(std::slice::from_ref(key), len)?.pop().flatten().map(|a| a.data))
+    }
     /// The accounts of a program whose data are `len` bytes.
     fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String>;
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String>;
@@ -1042,6 +1055,7 @@ impl<R: L1Rpc> VaultClient<R> {
                     back_pubkey: back,
                     kind,
                     brings_hex: hex::encode(&r[vault::DEPOSIT_LEN..]),
+                    since: u64_at(&r, vault::D_SLOT)?,
                 });
             }
         }
@@ -1439,6 +1453,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             release_slot: staker.release,
             convicted: staker.convicted,
             wind_slots: word(vault::V_WIND_SLOTS)?,
+            window: word(vault::V_WINDOW)?,
             last_settled_slot: word(vault::V_SETTLED)?,
             frozen,
             reclaimed: word(vault::V_RECLAIMED)?,
@@ -1505,12 +1520,9 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 let to = vault::paid_to(batch.as_slice().try_into().map_err(|_| "not a batch's record")?, &exit.recipient);
                 let (recipient, paid) = (Pubkey::new_from_array(to), Pubkey::new_from_array(bytes_at(&batch, vault::B_PAYER)?));
                 let accounts = vec![rw(self.vault()), rw(record), rw(recipient), rw(paid)];
-                // An account that would be left with less than its rent is refused: the payer makes up what is missing.
-                let (rent, has) = (self.rpc.rent_exempt_minimum(0)?, self.balance(&to)?);
-                let missing = rent.saturating_sub(has.saturating_add(exit.amount));
-                let top_up = (missing > 0).then(|| solana_system_interface::instruction::transfer(&payer.pubkey(), &recipient, missing));
-                let all: Vec<Instruction> = top_up.into_iter().chain([self.ix(accounts, data)]).collect();
-                self.send(&all, &[payer], CALL_UNITS)
+                // Solana refuses it where the address would be left with less than an account's rent. Whoever sends this adds nothing to it: the exit waits until its address
+                // has enough ([`crate::ops::pay_exits`]).
+                self.send(&[self.ix(accounts, data)], &[payer], CALL_UNITS)
             }
             L1Action::LandAccount { header, exits, index, owner, data } => self.land(header, exits, *index, owner, data),
             L1Action::LandEscaped { account, escape_data, owner, data } => self.land_escaped(account, escape_data, owner, data),
@@ -1608,7 +1620,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
     }
 
     fn balance(&self, pubkey: &Address) -> Result<u64, String> {
-        Ok(self.account(&Pubkey::new_from_array(*pubkey))?.map_or(0, |a| a.lamports))
+        Ok(self.rpc.heads(&[Pubkey::new_from_array(*pubkey)], 0)?.pop().flatten().map_or(0, |a| a.lamports))
     }
 }
 
@@ -1840,6 +1852,13 @@ impl HttpRpc {
         }
     }
 
+    fn accounts_by(&self, keys: &[Pubkey], config: Value) -> Result<Vec<Option<L1Account>>, String> {
+        let names: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+        let r = self.call("getMultipleAccounts", json!([names, config]))?;
+        let list = r["value"].as_array().filter(|l| l.len() == keys.len()).ok_or("getMultipleAccounts: not an account for each key")?;
+        list.iter().map(Self::account_of).collect()
+    }
+
     fn account_of(v: &Value) -> Result<Option<L1Account>, String> {
         if v.is_null() {
             return Ok(None);
@@ -1857,16 +1876,11 @@ impl HttpRpc {
 
 impl L1Rpc for HttpRpc {
     fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
-        let names: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
-        let r = self.call("getMultipleAccounts", json!([names, { "encoding": "base64", "commitment": "confirmed" }]))?;
-        let list = r["value"].as_array().filter(|l| l.len() == keys.len()).ok_or("getMultipleAccounts: not an account for each key")?;
-        list.iter().map(Self::account_of).collect()
+        self.accounts_by(keys, json!({ "encoding": "base64", "commitment": "confirmed" }))
     }
 
-    fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
-        let config = json!({ "encoding": "base64", "commitment": "confirmed", "dataSlice": { "offset": 0, "length": len } });
-        let r = self.call("getAccountInfo", json!([key.to_string(), config]))?;
-        Ok(Self::account_of(&r["value"])?.map(|a| a.data))
+    fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
+        self.accounts_by(keys, json!({ "encoding": "base64", "commitment": "confirmed", "dataSlice": { "offset": 0, "length": len } }))
     }
 
     fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {

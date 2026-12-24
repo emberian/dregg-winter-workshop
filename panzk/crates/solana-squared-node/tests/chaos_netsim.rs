@@ -1027,6 +1027,37 @@ fn a_lamport_at_a_time_spends_no_more_than_the_purse() {
     assert!(s.now - at < terms.every_ms);
 }
 
+/// The purse is empty and stays so. Deposits of a lamport wait, and the vault would take no batch any more that leaves one behind for longer than its window; so they are taken when half of that is over, and
+/// not before. A sequencer that is away until then takes them when it is back.
+#[test]
+fn an_empty_purse_does_not_stop_the_vault() {
+    const WINDOW: u64 = 100;
+    let c = cluster_with((4, 1), |o| o.lease_slots = WINDOW, |_| ());
+    let mut s = Sim::with_purse(&c, 8, 0, None, Some(PurseToml { burst: 1, every_ms: 1_000_000_000, settle_lamports: 1_000_000 }));
+    let victim = user(3);
+    s.until("the first deposits on L1", 60_000, |s| s.vault().seq >= 1 && s.vault().pending_deposits.is_empty());
+    for away in [false, true] {
+        let first = s.vault();
+        assert_eq!((first.window, s.sequencer().unwrap().status()["purse"]["batches"].as_u64()), (WINDOW, Some(0)));
+        for _ in 0..6 {
+            s.l1.deposit(1, &solana_key(&address(&victim)), None).unwrap();
+        }
+        // Each is counted from a gap after the one before, so these from later than now.
+        let since = s.vault().pending_deposits[0].since;
+        if away {
+            s.down(SEQ, true);
+        }
+        s.run((since + WINDOW / 2 - 5 - s.vault().slot) * SLOT);
+        assert_eq!(s.vault().seq, first.seq, "half of the window is not over");
+        if away {
+            s.run(20 * SLOT);
+            s.up(SEQ);
+        }
+        s.until("a batch with nothing in the purse", 15 * SLOT + 10_000, |s| s.vault().inbox == first.inbox + 6);
+        assert!(s.vault().last_settled_slot >= since + WINDOW / 2 && s.vault().last_settled_slot <= since + WINDOW);
+    }
+}
+
 // --- One committee after another ---
 
 /// Epochs of three batches, then of four, on a network that loses, doubles and reorders. A member is away for the first hand-over, and its late keys make the quorum of the second; the sequencer goes down

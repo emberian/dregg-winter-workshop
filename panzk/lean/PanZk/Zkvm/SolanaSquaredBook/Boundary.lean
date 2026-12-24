@@ -16,6 +16,9 @@ has them wait, and whoever comes after, for `gap` slots each; and a settler who 
   comparison: the slots of a queue only grow, so the oldest entry left behind speaks for all.
 * `many_entries_stop_nobody`: a settler that has kept up, and whose next batch takes as many entries as the slots between two batches have gaps, settles it, and has
   kept up again; whoever sent whatever in between. `tooth_many_entries_stop_a_vault_without_gaps`: with no gap, more entries in one slot than a window of batches takes stop every batch.
+* `lag_is_paid_off`, `the_other_half_is_time`, `pressed_are_bounded`: a settler that waits for its allowance (`SettlingPurse`), but settles whatever it is when the oldest entry has waited for half of
+  the window, may be away for the other half and goes on; and strangers make it settle one batch more in `most` gaps by that, after half a window. `tooth_too_far_behind_for_any_batch`: without it their entries
+  stop the vault.
 * `port_solvent`, `port_once`: what the port holds is what waits, what is owed and what the ledger below holds; nothing is paid or
   given back twice, and nothing both.
 * `calls_answered` (`Pays.lean`): an entry that is a call, once taken, ran in that batch as the message its sender signed, or went back in it.
@@ -236,12 +239,19 @@ theorem port_once {clock : Nat} {p : Port} (h : Since H Q N vault clock p) :
 
 /-! ## Many entries -/
 
-/-- A settler has kept up in slot `now`: every entry before slot `u` is taken, and `u` is no more than the window ago. -/
-def KeptUp (p : Port) (now : Nat) : Prop := ∃ u, u ≤ now ∧ now ≤ u + p.window ∧ ∀ t, p.sent[p.v.inbox]? = some t → u ≤ t
+/-- A settler is `lag` slots behind in slot `now`, or fewer: every entry before slot `u` is taken, and `u` is no more than `lag` slots ago. -/
+def Behind (p : Port) (now lag : Nat) : Prop := ∃ u, u ≤ now ∧ now ≤ u + lag ∧ ∀ t, p.sent[p.v.inbox]? = some t → u ≤ t
+
+theorem Behind.mono {p : Port} {now lag more : Nat} (b : Behind p now lag) (le : lag ≤ more) : Behind p now more := by
+  obtain ⟨u, a, b, c⟩ := b
+  exact ⟨u, a, by omega, c⟩
+
+/-- It has kept up: it is behind by the window at most. -/
+def KeptUp (p : Port) (now : Nat) : Prop := Behind p now p.window
 
 /-- An entry that anybody sends changes nothing of that. -/
-theorem KeptUp.send {p : Port} {now later : Nat} (k : KeptUp p now) (on : now ≤ later) (back : Dg) (n : Nat) :
-    KeptUp ⟨{ p.v with deposits := p.v.deposits ++ [(back, n)], lamports := p.v.lamports + n }, p.sent ++ [p.counts later], p.window, p.gap⟩ now := by
+theorem Behind.send {p : Port} {now later lag : Nat} (k : Behind p now lag) (on : now ≤ later) (back : Dg) (n : Nat) :
+    Behind ⟨{ p.v with deposits := p.v.deposits ++ [(back, n)], lamports := p.v.lamports + n }, p.sent ++ [p.counts later], p.window, p.gap⟩ now lag := by
   obtain ⟨u, a, b, c⟩ := k
   refine ⟨u, a, b, fun t ht => ?_⟩
   change (p.sent ++ [p.counts later])[p.v.inbox]? = some t at ht
@@ -252,13 +262,14 @@ theorem KeptUp.send {p : Port} {now later : Nat} (k : KeptUp p now) (on : now �
     have := p.counts_from later
     omega
 
-/-- **Whoever sends however much, the settler goes on.** It had kept up at its last batch, in slot `was`. Its next is no more than `most` gaps later, and takes `most` entries, or all there
-are. That batch settles, and it has kept up again. So a proof with room for `most` entries is enough for ever, and what a stranger sends in between is for the ones behind it to wait for. -/
-theorem many_entries_stop_nobody {clock now was most : Nat} {p : Port} (h : Since H Q N vault clock p) (live : p.v.frozen = false) (k : KeptUp p was)
-    (pace : now ≤ was + most * p.gap) (root' : Dg) (inb : p.v.inbox ≤ p.v.deposits.length) :
+/-- **Each batch pays off `most` gaps of what the settler is behind.** It was `lag` slots behind in slot `was`, and its next batch is in slot `now` and takes `most` entries, or all there are. That
+batch settles if what it is behind by then is no more than the window and `most` gaps; and after it the settler is behind by `most` gaps less. So one that is late, but not too late for its next batch,
+is never too late again if it goes on with a batch in `most` gaps, and with one in fewer it catches up. -/
+theorem lag_is_paid_off {clock now was most lag : Nat} {p : Port} (h : Since H Q N vault clock p) (live : p.v.frozen = false) (k : Behind p was lag)
+    (pace : lag + (now - was) ≤ most * p.gap + p.window) (root' : Dg) (inb : p.v.inbox ≤ p.v.deposits.length) :
     let inbox' := min (p.v.inbox + most) p.v.deposits.length
     let p' : Port := ⟨{ p.v with inbox := inbox', exits := p.v.exits ++ [], root := root', settledAt := now }, p.sent, p.window, p.gap⟩
-    Acts H Q N vault now p [] p' ∧ KeptUp p' now := by
+    Acts H Q N vault now p [] p' ∧ Behind p' now (lag + (now - was) - most * p.gap) := by
   intro inbox' p'
   have timed := since_timed h
   have kept := reached_kept (port_reached h)
@@ -280,11 +291,79 @@ theorem many_entries_stop_nobody {clock now was most : Nat} {p : Port} (h : Sinc
     rw [List.take_take, Nat.min_eq_left more] at this
     unfold Vault.taken at *
     omega
-  · show now ≤ min now (u + most * p.gap) + p.window
+  · show now ≤ min now (u + most * p.gap) + (lag + (now - was) - most * p.gap)
     omega
   · exact Nat.le_trans (Nat.min_le_right _ _) (first t ht)
 
+/-- **Whoever sends however much, the settler goes on.** It had kept up at its last batch, in slot `was`. Its next is no more than `most` gaps later, and takes `most` entries, or all there
+are. That batch settles, and it has kept up again. So a proof with room for `most` entries is enough for ever, and what a stranger sends in between is for the ones behind it to wait for. -/
+theorem many_entries_stop_nobody {clock now was most : Nat} {p : Port} (h : Since H Q N vault clock p) (live : p.v.frozen = false) (k : KeptUp p was)
+    (pace : now ≤ was + most * p.gap) (root' : Dg) (inb : p.v.inbox ≤ p.v.deposits.length) :
+    let inbox' := min (p.v.inbox + most) p.v.deposits.length
+    let p' : Port := ⟨{ p.v with inbox := inbox', exits := p.v.exits ++ [], root := root', settledAt := now }, p.sent, p.window, p.gap⟩
+    Acts H Q N vault now p [] p' ∧ KeptUp p' now := by
+  intro inbox' p'
+  obtain ⟨a, b⟩ := lag_is_paid_off (now := now) (was := was) (most := most) (lag := p.window) h live k (by omega) root' inb
+  exact ⟨a, b.mono (by show p.window + (now - was) - most * p.gap ≤ p.window; omega)⟩
+
+/-! ## A settler that would rather wait
+
+A batch costs its settler the same whatever is in it, so a sequencer gives strangers batches out of an allowance (`SettlingPurse`), which is slower than a batch in `most` gaps. Alone that would
+end in a queue too long for any batch: with a room for `most` entries, one that is behind by more than the window and `most` gaps settles nothing any more. So the sequencer (`due`) asks no allowance
+for a batch when the oldest entry that waits has waited for `half` of the window. -/
+
+/-- The oldest entry that waits has waited for `half` slots: L1's window asks for a batch. -/
+def Pressed (p : Port) (now half : Nat) : Prop := ∃ t, p.sent[p.v.inbox]? = some t ∧ t + half ≤ now
+
+theorem behind_of_not_pressed {p : Port} {now half : Nat} (no : ¬Pressed p now half) : Behind p now half :=
+  ⟨now - half, Nat.sub_le _ _, by omega, fun t ht => by
+    by_cases le : t + half ≤ now
+    · exact absurd ⟨t, ht, le⟩ no
+    · omega⟩
+
+/-- **The other half is for whatever keeps the settler away.** No batch was asked for in slot `was`. However many entries came before that or since, the next batch settles if it comes within the other half
+of the window and `most` gaps from then; and by `lag_is_paid_off` every one after it that comes within `most` gaps of the one before. -/
+theorem the_other_half_is_time {clock now was most half : Nat} {p : Port} (h : Since H Q N vault clock p) (live : p.v.frozen = false) (no : ¬Pressed p was half)
+    (away : half + (now - was) ≤ most * p.gap + p.window) (root' : Dg) (inb : p.v.inbox ≤ p.v.deposits.length) :
+    let inbox' := min (p.v.inbox + most) p.v.deposits.length
+    let p' : Port := ⟨{ p.v with inbox := inbox', exits := p.v.exits ++ [], root := root', settledAt := now }, p.sent, p.window, p.gap⟩
+    Acts H Q N vault now p [] p' ∧ Behind p' now (half + (now - was) - most * p.gap) :=
+  lag_is_paid_off h live (behind_of_not_pressed no) away root' inb
+
+/-- **What the window asks for is bounded too**, by the clock of the queue and not by who sends. Batches began at the entries `starts 0`, `starts 1`, …, and each left something behind, so it took `most`
+entries. If the one numbered `k` was asked for by slot `now`, then `k` times `most` gaps and `half` a window are over: there is one such batch in `most` gaps, and none in the first half of a window. -/
+theorem pressed_are_bounded {clock now half most k : Nat} {p : Port} (h : Since H Q N vault clock p) (starts : Nat → Nat) (more : ∀ j, j < k → starts j + most ≤ starts (j + 1))
+    {t : Nat} (at_ : p.sent[starts k]? = some t) (due : t + half ≤ now) : k * (most * p.gap) + half ≤ now := by
+  have far : ∀ j, j ≤ k → starts 0 + j * most ≤ starts j := fun j => by
+    induction j with
+    | zero => intro _; omega
+    | succ j ih => intro le; have := ih (by omega); have := more j (by omega); rw [Nat.succ_mul]; omega
+  have hk := far k (Nat.le_refl _)
+  have lt := (List.getElem?_eq_some_iff.1 at_).1
+  have grown := (since_timed h).grow (starts k - starts 0) (starts 0) _ t (List.getElem?_eq_getElem (by omega))
+    (by rw [show starts 0 + (starts k - starts 0) = starts k by omega]; exact at_)
+  have := Nat.mul_le_mul_right p.gap (show k * most ≤ starts k - starts 0 by omega)
+  rw [Nat.mul_assoc] at this
+  omega
+
 /-! ## The rule on batches is needed -/
+
+/-- **An allowance alone stops a vault.** The oldest entry left behind by any batch with room for `most` is over its window: no batch of that room settles, in this slot or in any later one. -/
+#tooth tooth_too_far_behind_for_any_batch : ∀ (p : Port) (most now t : Nat), p.sent[p.v.inbox + most]? = some t → t + p.window < now →
+    p.v.inbox + most < p.sent.length ∧ ∀ later p', now ≤ later → Acts H Q N vault later p [] p' → p'.v.inbox ≤ p.v.inbox + most →
+      (∀ i t u, i ≤ p.v.inbox + most → p.sent[i]? = some t → p.sent[p.v.inbox + most]? = some u → t ≤ u) → p'.v.settledAt = p.v.settledAt := by
+  intro p most now t at_ late
+  refine ⟨(List.getElem?_eq_some_iff.1 at_).1, fun later p' on m room sorted => ?_⟩
+  have lt := (List.getElem?_eq_some_iff.1 at_).1
+  cases m with
+  | send => rfl
+  | settle inbox' es root' live le recorded covered timely =>
+    have room : inbox' ≤ p.v.inbox + most := room
+    have here := List.getElem?_eq_getElem (show inbox' < p.sent.length by omega)
+    have := timely _ here
+    have := sorted inbox' _ t room here at_
+    omega
+  | rest ps v' m d i s => exact s
 
 /-- **Without a gap whoever sends more in one slot than a window of batches takes has stopped the vault.** `n` entries of slot 0 wait; once the window is over no batch that
 takes fewer than all of them settles, and one has room for `most`. -/
@@ -444,6 +523,6 @@ theorem below_is_a_port {clock now : Nat} {p : Port} (h : Since H Q N vault cloc
   obtain ⟨c, hc, claimed⟩ := claims (H := H) (Q := Q) (N := N) (vault := vault) now es p.v.exits b rfl q.paid enough
   exact ⟨_, sent.trans (.one s claimed), ⟨q.live, rfl, hc⟩, rfl, rfl⟩
 
-#assert_std_axioms port_reached since_timed counts_now taken_or_returned lease_counts_from many_entries_stop_nobody tooth_many_entries_stop_a_vault_without_gaps port_solvent port_once tooth_an_entry_left_behind read_true ran_true below_is_a_port
+#assert_std_axioms port_reached since_timed counts_now taken_or_returned lease_counts_from lag_is_paid_off many_entries_stop_nobody the_other_half_is_time pressed_are_bounded tooth_too_far_behind_for_any_batch tooth_many_entries_stop_a_vault_without_gaps port_solvent port_once tooth_an_entry_left_behind read_true ran_true below_is_a_port
 
 end PanZk.Zkvm.SolanaSquared.Book

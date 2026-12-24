@@ -2,13 +2,7 @@
 // Numbers and bytes as people read them.
 import { unhex } from "../wallet-ext/src/wire";
 
-const DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-/** A Solana address, from its 32 bytes in hex. */
-export function base58(hex: string): string {
-  let n = BigInt("0x" + (hex || "0")), s = "";
-  for (; n > 0n; n /= 58n) s = DIGITS[Number(n % 58n)] + s;
-  return "1".repeat(hex.match(/^(?:00)*/)![0].length / 2) + s;
-}
+export { base58 } from "../wallet-ext/src/wire";
 
 /** `text` in units of 10^-places, or nothing when it is no such number. */
 export function units(text: string, places: number): bigint | undefined {

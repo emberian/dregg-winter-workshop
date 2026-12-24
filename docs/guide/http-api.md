@@ -63,7 +63,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `role`, `peer`, `epoch` | Who answers |
 | `certified_seq` | The newest certified batch it has checked |
 | `l1_seq`, `l1_slot` | The batch that Solana settles next, and the newest slot seen |
-| `vault` | `seq`, `inbox`, `deposits_waiting`, `frozen`, `staked`, `bonded`, `convicted`, `wind_slots_left`, `held_lamports`, `owed_lamports`, `solvent` |
+| `vault` | `seq`, `inbox`, `deposits_waiting`, `frozen`, `staked`, `bonded`, `convicted`, `wind_slots_left`, `queue_slots_left`, `held_lamports`, `owed_lamports`, `solvent` |
 | `shows_settled` | Whether it has the last settled state |
 | `chain`, `final_blocks` | With many producers: length, slot, epoch, density, tip, and how many blocks are final |
 | `l1` | When Solana last answered, actions taken and refused, the last refusal, what it is doing |

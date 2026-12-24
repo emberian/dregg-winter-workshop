@@ -125,6 +125,7 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("vault_frozen", false, "1 when the vault is frozen for good", "/vault/frozen"),
     ("vault_staked", false, "All that is staked, in the token's smallest unit", "/vault/staked"),
     ("vault_operator_convicted", false, "1 when the operator's stake was taken for a fault", "/vault/convicted"),
+    ("vault_queue_slots_left", false, "Slots until no batch settles that leaves the oldest entry of L1's queue behind; absent when none waits", "/vault/queue_slots_left"),
     ("vault_wind_slots_left", false, "Slots until anybody may freeze the vault", "/vault/wind_slots_left"),
     ("vault_bonded", false, "The operator's bond, in the token's smallest unit", "/vault/bonded"),
     ("vault_held_lamports", false, "Lamports in the vault beyond its rent", "/vault/held_lamports"),

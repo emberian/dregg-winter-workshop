@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Subcommand;
-use dsig_solana_wire::bridge_vault::Header;
+use dsig_solana_wire::bridge_vault::{Header, SETTLER};
 use dsig_solana_wire::claim_run::dg;
 use dsig_solana_wire::crossing::{SHELL_SEED, name_below};
 use dsig_solana_wire::wind_out;
 use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, VALUE};
 use ed25519_dalek::Signer as _;
 use panzk_zkvm::solana_squared::blind_seq::Committee;
-use panzk_zkvm::solana_squared::evidence::VkDesc;
+use panzk_zkvm::solana_squared::evidence::{Exit, VkDesc};
 use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
 use panzk_zkvm::solana_squared::step::{Keys, wide};
@@ -24,9 +24,9 @@ use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
 use solana_signer::Signer as _;
 
-use crate::book::{PLAIN, accounts_of, flows_of};
+use crate::book::{Held, PLAIN, accounts_of, flows_of};
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
-use crate::l1::{L1Action, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, execution_name, is_opened_for};
+use crate::l1::{L1Action, L1Adapter as _, L1Rpc, MOST_ACCOUNTS, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
 use crate::wal::{Wal, WalRecord};
 
 #[derive(Debug, Subcommand)]
@@ -532,8 +532,7 @@ fn claim(by: &Payer, seq: u64) -> Result<(), String> {
     pay_out(&l1, base(&m.light_client_url), seq, false)
 }
 
-/// Have L1 pay what batch `seq` pays, as the node at `node` shows it. With `lamports_only` accounts and calls stay where they are: landing an account costs who does
-/// it the account's rent.
+/// Have L1 pay what batch `seq` pays, as the node at `node` shows it ([`pay_exits`]).
 pub(crate) fn pay_out(l1: &SolanaRpcL1Client, node: &str, seq: u64, lamports_only: bool) -> Result<(), String> {
     let b = ask(&format!("{node}/light/batch/{seq}"), None, LOOK)?;
     let bytes = |name: &str| hex::decode(b[name].as_str().unwrap_or("")).map_err(|e| format!("{name}: {e}"));
@@ -545,25 +544,44 @@ pub(crate) fn pay_out(l1: &SolanaRpcL1Client, node: &str, seq: u64, lamports_onl
         println!("batch {seq} pays nobody");
         return Ok(());
     }
-    let mut left = l1.unclaimed(seq, exits.len())?;
+    pay_exits(l1, &header, &exits, &accounts, lamports_only)
+}
+
+/// Have L1 pay `exits`, which are those of the settled batch `header`, with the `accounts` that come out in it. Whoever does this pays the fees and adds nothing to what anybody is paid: Solana opens
+/// an address with the rent of an account or more, so an exit of less to an address with nothing at it waits there, for whoever has the address to put something at it. That is no failure.
+/// With `lamports_only` accounts and calls stay where they are too: landing an account costs who does it the account's rent.
+pub(crate) fn pay_exits<R: L1Rpc>(l1: &VaultClient<R>, header: &Header, exits: &[Exit], accounts: &BTreeMap<[u8; 32], Held>, lamports_only: bool) -> Result<(), String> {
+    let mut left = l1.unclaimed(header.seq, exits.len())?;
     if lamports_only {
         left.retain(|i| matches!(exits[*i].kind, VALUE | BACK));
     }
-    println!("batch {seq} pays {} and {} of them are still to be claimed", exits.len(), left.len());
+    println!("batch {} pays {} and {} of them are still to be claimed", header.seq, exits.len(), left.len());
+    // The largest first: it may open an address for the others.
+    left.sort_by_key(|i| std::cmp::Reverse(exits[*i].amount));
+    let mut there = BTreeMap::new();
+    for some in left.chunks(MOST_ACCOUNTS) {
+        let keys: Vec<Pubkey> = some.iter().map(|i| Pubkey::new_from_array(exits[*i].recipient)).collect();
+        let read = l1.rpc.heads(&keys, SHELL_SEED.len())?;
+        there.extend(keys.into_iter().zip(read).map(|(k, a)| (k, a.map_or((0, false), |a| (a.lamports, a.data == SHELL_SEED)))));
+    }
+    let least = if left.is_empty() { 0 } else { l1.rpc.rent_exempt_minimum(0)? };
     each(left, |index| {
         let e = &exits[index];
         let to = Pubkey::new_from_array(e.recipient);
-        let shell = || Ok::<_, String>(l1.rpc.data_prefix(&to, SHELL_SEED.len())?.is_some_and(|d| d == SHELL_SEED));
+        let (has, shell) = there[&to];
         let (action, what) = if let Some(a) = accounts.get(&e.recipient).filter(|_| e.kind == ACCOUNT) {
-            (L1Action::LandAccount { header, exits: exits.clone(), index, owner: a.owner, data: a.data.clone() }, "the account")
+            (L1Action::LandAccount { header: *header, exits: exits.to_vec(), index, owner: a.owner, data: a.data.clone() }, "the account")
         } else if e.kind == CALL {
             return Err(format!("exit {index} is a call for the program {to}: whoever has its accounts makes it"));
-        } else if shell()? {
-            (L1Action::LandAccount { header, exits: exits.clone(), index, owner: [0; 32], data: vec![] }, "back, the account in")
+        } else if shell {
+            (L1Action::LandAccount { header: *header, exits: exits.to_vec(), index, owner: [0; 32], data: vec![] }, "back, the account in")
+        } else if e.recipient != SETTLER && has.saturating_add(e.amount) < least {
+            return Ok(format!("exit {index}: {} lamports wait for {to}, which has {has}: Solana opens an address with {least} or more", e.amount));
         } else {
-            (L1Action::ClaimExit { header, exits: exits.clone(), index }, "to")
+            (L1Action::ClaimExit { header: *header, exits: exits.to_vec(), index }, "to")
         };
         let units = l1.execute_action(&action).map_err(|err| format!("exit {index}, {} lamports, {what} {to}: {err}", e.amount))?;
+        there.insert(to, (has.saturating_add(e.amount), shell));
         Ok(format!("exit {index}: {} lamports, {what} {to} ({units} units)", e.amount))
     })
 }

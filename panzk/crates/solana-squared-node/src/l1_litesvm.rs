@@ -235,11 +235,10 @@ impl L1Rpc for LiteSvmRpc {
         Ok(self.lock()?.owned(program, len))
     }
 
-    fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.lock()?.account(key).map(|mut a| {
-            a.data.truncate(len);
-            a.data
-        }))
+    fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
+        let mut read = self.accounts(keys)?;
+        read.iter_mut().flatten().for_each(|a| a.data.truncate(len));
+        Ok(read)
     }
 
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {

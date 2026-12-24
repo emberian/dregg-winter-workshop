@@ -142,7 +142,7 @@ fn a_committee_vault_over_http() {
     assert_eq!(seen, [(0, 5_000_000, solana_key(&A), A), (1, 3_000_000, solana_key(&B), [7; 32])]);
     assert_eq!(s.vault_lamports, s.rent_exempt_minimum + 8_000_000);
 
-    // Three exits: one to an account that is not there, of less than an account's rent, and one for whoever settles the batch.
+    // Three exits: one of less than an account's rent, to an account that is not there; and one for whoever settles the batch.
     let exits = [Exit::pay([0xE0; 32], 100), Exit::pay([0xE1; 32], 2_000_000), Exit::pay(vault::SETTLER, 1_000_000)];
     let h = next(&l, vault, [9; 50], &exits);
     refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1]))), "a quorum of 3");
@@ -160,14 +160,19 @@ fn a_committee_vault_over_http() {
     assert_eq!(s.last_batch, h.digest(&HostKeccak256));
 
     let claim = |index| L1Action::ClaimExit { header: h, exits: exits.to_vec(), index };
-    l.execute_action(&claim(0)).unwrap();
-    refused(l.execute_action(&claim(0)), STATE);
+    // Solana opens no address with a hundred lamports, and whoever asks for the claim does not add to them. They wait until something is at the address.
     let payer = l.payer().unwrap().pubkey().to_bytes();
     let had = l.balance(&payer).unwrap();
+    refused(l.execute_action(&claim(0)), "InsufficientFundsForRent");
+    assert_eq!((l.balance(&exits[0].recipient).unwrap(), l.balance(&payer).unwrap()), (0, had));
     l.execute_action(&claim(2)).unwrap();
     assert!(l.balance(&payer).unwrap() > had + 900_000, "who settled it has the million, less the fee");
+    let least = l.rpc.rent_exempt_minimum(0).unwrap();
+    local.airdrop(&exits[0].recipient, least).unwrap();
+    l.execute_action(&claim(0)).unwrap();
+    refused(l.execute_action(&claim(0)), STATE);
     l.execute_action(&claim(1)).unwrap();
-    assert_eq!(l.balance(&exits[0].recipient).unwrap(), l.rpc.rent_exempt_minimum(0).unwrap());
+    assert_eq!(l.balance(&exits[0].recipient).unwrap(), least + 100);
     assert_eq!(l.balance(&exits[1].recipient).unwrap(), 2_000_000);
     refused(l.execute_action(&claim(1)), "all it pays is claimed");
     // The settlement closed the records of the deposits it took in, and the last claim the batch's.
@@ -224,7 +229,7 @@ fn a_committee_vault_over_http() {
     let flows: Vec<&Act> = said.iter().filter(|a| matches!(a, Act::Deposit { .. } | Act::Settled { .. } | Act::Paid { .. } | Act::HandedOver { .. })).collect();
     let pays = |exit, to: &Address, lamports: &str| Act::Paid { seq: 0, exit, to: text(to), lamports: lamports.into() };
     let members = n.manifest.members.iter().map(|m| m.ed25519_pubkey_hex.clone()).collect();
-    let first = [entry(0, &A, "5000000", &payer), entry(1, &B, "3000000", &[7; 32]), Act::Settled { seq: 0 }, pays(0, &exits[0].recipient, "100"), pays(2, &payer, "1000000"), pays(1, &exits[1].recipient, "2000000"),
+    let first = [entry(0, &A, "5000000", &payer), entry(1, &B, "3000000", &[7; 32]), Act::Settled { seq: 0 }, pays(2, &payer, "1000000"), pays(0, &exits[0].recipient, "100"), pays(1, &exits[1].recipient, "2000000"),
         Act::HandedOver { epoch: 1, members, quorum: heir.quorum, fault_bound: heir.fault_bound }];
     assert_eq!(flows[..first.len()], first.iter().collect::<Vec<_>>());
     let Some(News::Settlement(s, rows)) = all.iter().find(|n| matches!(n, News::Settlement(s, _) if s.seq == 0)) else { panic!("no settlement") };
@@ -233,6 +238,47 @@ fn a_committee_vault_over_http() {
     for at in [0, all.len() / 2, all.len()] {
         assert_eq!(acts(&read(&all[..at])), acts(&all[at..]), "read on from {at}");
     }
+}
+
+/// Sixteen exits of one lamport to addresses with nothing at them, as many as a batch of the room `open` has, cost whoever pays batches out nothing at all. What an address can hold is
+/// paid beside them, for a fee and no more: two exits to one address too, of which only the larger opens it. What waited is paid when there is something at its address.
+#[test]
+fn whoever_pays_a_batch_out_adds_nothing_of_its_own() {
+    let n = net();
+    let local = n.open();
+    let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
+    let l = n.client(&server.url);
+    l.deposit(9_000_000, &solana_key(&A), None).unwrap();
+    let (least, payer) = (l.rpc.rent_exempt_minimum(0).unwrap(), l.payer().unwrap().pubkey().to_bytes());
+    let settled = |exits: &[Exit]| {
+        let h = next(&l, l.vault_address, [9; 50], exits);
+        l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
+        h
+    };
+    let paid = |h: &Header, exits: &[Exit]| {
+        let had = l.balance(&payer).unwrap();
+        crate::ops::pay_exits(&l, h, exits, &BTreeMap::new(), true).unwrap();
+        l.balance(&payer).unwrap() as i64 - had as i64
+    };
+
+    let dust: Vec<Exit> = (0..16).map(|i| Exit::pay([0xC0 + i; 32], 1)).collect();
+    let h = settled(&dust);
+    assert_eq!(paid(&h, &dust), 0);
+    assert_eq!(l.unclaimed(0, 16).unwrap().len(), 16, "each waits for its address");
+    assert!(dust.iter().all(|e| l.balance(&e.recipient).unwrap() == 0));
+
+    l.warp_slots_rpc(n.manifest.slot_len).unwrap();
+    let (new, other) = ([0xE2; 32], [0xE3; 32]);
+    let some = [Exit::pay(new, 1), Exit::pay(other, least - 1), Exit::pay(new, least)];
+    let h2 = settled(&some);
+    let cost = -paid(&h2, &some);
+    assert!((1..20_001).contains(&cost), "two claims cost {cost}, and not the {least} that opens an address");
+    assert_eq!((l.balance(&new).unwrap(), l.balance(&other).unwrap()), (least + 1, 0));
+    assert_eq!(l.unclaimed(1, 3).unwrap(), [1]);
+
+    local.airdrop(&dust[3].recipient, least).unwrap();
+    paid(&h, &dust);
+    assert_eq!((l.balance(&dust[3].recipient).unwrap(), l.unclaimed(0, 16).unwrap().len()), (least + 1, 15));
 }
 
 /// The operator says nothing for ten times as long as a batch is waited for: another prover settles its batch, and it has its stake. It takes it out, and
@@ -764,8 +810,8 @@ impl<F: Fn(u64, &[Pubkey]) -> Vec<Option<L1Account>> + Send + Sync> L1Rpc for Be
     fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
         Ok((self.answer)(self.asked.fetch_add(1, Ordering::Relaxed), keys))
     }
-    fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
-        self.l1.data_prefix(key, len)
+    fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
+        self.l1.heads(keys, len)
     }
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
         self.l1.rent_exempt_minimum(len)
@@ -891,8 +937,8 @@ impl L1Rpc for Silent {
     fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
         self.l1.accounts(keys)
     }
-    fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
-        self.l1.data_prefix(key, len)
+    fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
+        self.l1.heads(keys, len)
     }
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
         self.l1.rent_exempt_minimum(len)
@@ -1107,8 +1153,8 @@ mod by_last_proof {
         fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
             self.l1.accounts(keys)
         }
-        fn data_prefix(&self, key: &Pubkey, len: usize) -> Result<Option<Vec<u8>>, String> {
-            self.l1.data_prefix(key, len)
+        fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
+            self.l1.heads(keys, len)
         }
         fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
             self.l1.rent_exempt_minimum(len)

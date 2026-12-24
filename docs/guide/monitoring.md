@@ -37,6 +37,7 @@ Every name begins with `solana_squared_` and has the label `role`.
 |---|---|
 | `ready` | 0 |
 | `vault_solvent` | 0. Stop and find out why before anything else |
+| `vault_queue_slots_left` | below half of the vault's window, which is its lease: the sequencer takes what waits by then, whatever its purse has. At zero, with more waiting than one batch takes, no batch settles any more |
 | `vault_wind_slots_left` | below a few days. At zero anybody may freeze the vault for good |
 | `batches_unsettled` | it grows. Solana takes batches slower than they are made |
 | `batch_standing_milliseconds` | above 180,000. `standing` in `/status` names the batch and says what it waits for |

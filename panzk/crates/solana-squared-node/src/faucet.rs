@@ -13,8 +13,8 @@
 //! its own address (`POST`), and has the deposit to sign. It holds no key of the payer's, and the wallet shows what it signs. Only an account that is there can be paid.
 //!
 //! **Withdrawals arrive.** L1 pays an exit when somebody asks it to, for the fee of a transaction. So that whoever withdraws may close the page, this process asks for
-//! every lamport that a settled batch pays ([`Faucet::pays_out`]). An exit costs its owner as much in the ledger as this costs here. If the process stops, anybody can
-//! still ask, the wallet among them.
+//! every lamport that a settled batch pays ([`Faucet::pays_out`]). It pays the fee, which is what the exit cost its owner in the ledger, and nothing else: an exit too small to open
+//! its address stays in the vault until there is something at that address ([`crate::ops::pay_exits`]). If the process stops, anybody can still ask, the wallet among them.
 //!
 //! **Claims.** `POST /credentials/claim` pays whoever has a credential ([`crate::credentials`]), once a day each, whatever account it names and wherever it asks from. The
 //! sequencer passes the claim on, and this process asks the node back whether it is good, as it asks it for accounts: so nobody is paid for having come here past the
@@ -28,7 +28,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -56,6 +56,8 @@ const CALLS: [&str; 9] = [
     "sendTransaction", "simulateTransaction",
 ];
 const CALLS_A_DAY: u32 = 100_000;
+/// The most of an account's data that one call brings: more than any account that crosses to a vault has. Solana's have up to ten megabytes, and whoever asks names the account.
+const MOST_DATA: u64 = 64 << 10;
 /// The largest request: a transaction of 4,096 bytes in base 64, with its call.
 pub(crate) const CALL_BYTES: usize = 8 << 10;
 
@@ -67,9 +69,17 @@ fn wallet_call(body: &[u8]) -> Result<(String, Value), &'static str> {
         #[serde(default)]
         params: Vec<Value>,
     }
-    let c: Call = serde_json::from_slice(body).map_err(|_| "a body that is no call")?;
-    if !CALLS.contains(&c.method.as_str()) || c.params.len() > 2 {
+    let mut c: Call = serde_json::from_slice(body).map_err(|_| "a body that is no call")?;
+    let accounts = c.method == "simulateTransaction" && c.params.get(1).is_some_and(|o| !o["accounts"].is_null());
+    if !CALLS.contains(&c.method.as_str()) || c.params.len() > 2 || accounts {
         return Err("not a call that this network makes for wallets");
+    }
+    if c.method == "getAccountInfo" && !c.params.is_empty() {
+        c.params.resize(2, json!({}));
+        let slice = c.params[1].as_object_mut().ok_or("a call whose settings are none")?.entry("dataSlice").or_insert_with(|| json!({ "offset": 0, "length": MOST_DATA }));
+        if slice["length"].as_u64().is_none_or(|n| n > MOST_DATA) {
+            return Err("more of an account than this network reads for wallets");
+        }
     }
     Ok((c.method, c.params.into()))
 }
@@ -250,28 +260,31 @@ impl Faucet {
         Ok(json!({ "transaction": BASE64.encode(transaction), "message": format!("{} SOL into a Solana² account, on Devnet", sol.trim_end_matches('0').trim_end_matches('.')) }))
     }
 
-    /// Have L1 pay what each batch pays, as soon as that has settled, for as long as the process runs.
+    /// Have L1 pay what each batch pays, as soon as that has settled, for as long as the process runs. What L1 does not pay is asked for again a few times after what has settled since, so
+    /// an exit that nobody can be paid holds up no other batch.
     fn pays_out(&self) {
-        let (mut next, mut tried) = (None, 0);
+        let (mut next, mut late) = (None, VecDeque::<(u64, u32, Instant)>::new());
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let status = ureq::get(&format!("{}/status", self.node)).timeout(Duration::from_secs(10)).call().ok().and_then(|r| r.into_json::<Value>().ok());
             let Some(settled) = status.and_then(|v| v["ok"]["vault"]["seq"].as_u64()) else { continue };
-            let at = *next.get_or_insert(settled.saturating_sub(LOOKS_BACK));
-            if at >= settled {
+            let new = next.get_or_insert(settled.saturating_sub(LOOKS_BACK));
+            let (at, tried) = if *new < settled {
+                *new += 1;
+                (*new - 1, 1)
+            } else if let Some((at, tried, _)) = late.iter().position(|l| l.2 <= Instant::now()).and_then(|i| late.remove(i)) {
+                (at, tried + 1)
+            } else {
                 continue;
-            }
+            };
             match crate::ops::pay_out(&self.l1, &self.node, at, true) {
-                Err(e) if tried + 1 < ASKS => {
-                    tried += 1;
+                Err(e) if tried < ASKS => {
                     eprintln!("batch {at} is not all paid out yet: {e}");
-                    std::thread::sleep(Duration::from_secs(u64::from(2 * tried)));
-                    continue;
+                    late.push_back((at, tried, Instant::now() + Duration::from_secs(u64::from(2 * tried))));
                 }
                 Err(e) => eprintln!("batch {at} is left to whoever it pays: {e}"),
                 Ok(()) => {}
             }
-            (next, tried) = (Some(at + 1), 0);
         }
     }
 
@@ -388,7 +401,13 @@ mod tests {
         let (method, params) = wallet_call(br#"{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["a",{"commitment":"confirmed"}]}"#).unwrap();
         assert_eq!((method.as_str(), params.as_array().unwrap().len()), ("getBalance", 2));
         assert!(wallet_call(br#"{"method":"getLatestBlockhash"}"#).is_ok());
-        for b in [r#"{"method":"getProgramAccounts","params":["a"]}"#, r#"{"method":"requestAirdrop","params":["a",1]}"#, r#"[{"method":"getBalance"}]"#, r#"{"method":"getBalance","params":[1,2,3]}"#, "x"] {
+        // Of an account of any size it brings the beginning.
+        for b in [r#"{"method":"getAccountInfo","params":["a"]}"#, r#"{"method":"getAccountInfo","params":["a",{"encoding":"base64"}]}"#] {
+            assert_eq!(wallet_call(b.as_bytes()).unwrap().1[1]["dataSlice"], json!({ "offset": 0, "length": MOST_DATA }), "{b}");
+        }
+        assert_eq!(wallet_call(br#"{"method":"getAccountInfo","params":["a",{"dataSlice":{"offset":5,"length":8}}]}"#).unwrap().1[1]["dataSlice"]["length"], 8);
+        for b in [r#"{"method":"getProgramAccounts","params":["a"]}"#, r#"{"method":"requestAirdrop","params":["a",1]}"#, r#"[{"method":"getBalance"}]"#, r#"{"method":"getBalance","params":[1,2,3]}"#, "x", r#"{"method":"getAccountInfo","params":["a",{"dataSlice":{"offset":0,"length":10000000}}]}"#,
+            r#"{"method":"getAccountInfo","params":["a",null]}"#, r#"{"method":"simulateTransaction","params":["a",{"accounts":{"addresses":["a"]}}]}"#] {
             assert!(wallet_call(b.as_bytes()).is_err(), "{b}");
         }
     }

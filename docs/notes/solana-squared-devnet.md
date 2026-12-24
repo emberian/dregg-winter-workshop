@@ -88,16 +88,33 @@ faucet pay an account once. One address has 200 looks in ten seconds, 20 actions
 together have 60 actions a minute. The faucet pays 50 accounts a day.
 
 **What the faucet's process also does.** It has L1 pay out every lamport that a batch pays, as soon as that has settled, so whoever withdraws may close the page. An exit costs it 5,000 lamports,
-which is what the exit cost its owner. When it starts it looks back over 64 batches. Accounts and calls it leaves alone: landing an account costs its rent.
+which is what the exit cost its owner, and it adds nothing to an exit: Solana opens an address with 329,600 lamports or more, and an exit of less to an address with nothing at it stays in the vault until something is
+there. The wallet refuses to make one. When it starts it looks back over 64 batches. Accounts and calls it leaves alone: landing an account costs its rent.
 And it makes a wallet's calls of Solana (`POST /node/solana`) by the operator's provider, for `api.devnet.solana.com` refuses everybody at times. Nine methods and no others, 40 calls in ten seconds for one address and
-100,000 a day for all. Wallets ask the public server first. So a stranger can use up the day's calls, and then has the public server like everybody else.
+100,000 a day for all, and at most 64 KB of an account. Wallets ask the public server first. So a stranger can use up the day's calls, and then has the public server like everybody else.
+
+**What strangers can make the operator pay**, in a day at most, by the numbers of this network:
+
+| What | Bound |
+|---|---|
+| Lamports of the faucet, by `/faucet` and by credentials together | 50 payments of 23,000,000: 1.15 SOL. An account, or a credential on a day, once |
+| Fees for paying exits out | 5,000 lamports an exit, 16 exits a batch: 0.03 SOL in batches out of the purse. More only in batches that they pay for with more |
+| Batches out of the purse | 50 and then 360 of 930,000 lamports: 0.38 SOL |
+| The rent of a batch's record, where one of its exits is to an address that cannot be paid | 782,800 lamports a batch, until it is claimed: 0.32 SOL |
+| Batches that the vault's window asks for | None unless entries wait for 108,000 slots, half of the window. Then one in 80 slots for as long as they send an entry in every 20: 4 SOL. This is what the purse alone cannot bound |
+| Calls of Solana by `/solana` | 100,000, and each is tried up to eight times when the provider has no room |
+| Calls of the nodes | Each of the eight reads the whole queue every two seconds, a hundred entries a call: four calls a second for every hundred entries that wait. Nothing bounds the queue but the 0.001 SOL that each entry lends |
+| Calls of the explorer | One for each transaction that names the vault, which costs its sender 5,000 lamports |
+
+Nothing here lands an account, makes a call or fetches a token for anybody by itself: those cost rent, and `solana-squared claim` does them by hand.
 
 **What a stranger cannot.** Reach `/peer`, `/rpc`, the provers' paths, the members, or a file of the machine: the front answers 404 to what it does not
 name, and has given up all files and all TCP ports but two when it begins to listen (Landlock; it does not start on a kernel without version 4 of it).
 
 **What a stranger can still spoil.** Many addresses together can use up the day's faucet, and keep L1 busy: a batch takes five seconds to settle there, so
 settling falls behind by as much. What a batch costs the payer
-they can ask for as often as the sequencer's allowance has it (`[purse]`): 50 batches at once and 15 an hour, which is 0.33 SOL a day, and then deposits share a batch every four minutes. The ledger's tree has 2^32 places and an address is in the one that its first four bytes name. So somebody who sees an address before anything is at it can
+they can ask for as often as the sequencer's allowance has it (`[purse]`): 50 batches at once and 15 an hour, which is 0.33 SOL a day, and then deposits share a batch every four minutes, or one that is made
+because the oldest has waited for half of the vault's window. The ledger's tree has 2^32 places and an address is in the one that its first four bytes name. So somebody who sees an address before anything is at it can
 take its place with a deposit of one lamport to an address like it. What is paid to the first address then goes back to its sender, and its owner opens an account under another number. An account that is there,
 or lamports, cannot be moved out of the way.
 

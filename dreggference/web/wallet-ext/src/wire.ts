@@ -29,6 +29,12 @@ export function framed(b: Uint8Array): Uint8Array[] {
 }
 
 const DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/** A Solana address, from its 32 bytes in hex. */
+export function base58(hex: string): string {
+  let n = BigInt("0x" + (hex || "0")), s = "";
+  for (; n > 0n; n /= 58n) s = DIGITS[Number(n % 58n)] + s;
+  return "1".repeat(hex.match(/^(?:00)*/)![0].length / 2) + s;
+}
 /** The 32 bytes of a Solana address or blockhash, in hex. */
 export function address32(text: string): string {
   let n = 0n;

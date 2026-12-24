@@ -911,6 +911,9 @@ impl Sequencer {
         });
         let holders = self.last.as_ref().map_or(0, |l| l.0.next.len());
         let paid = self.purse.as_ref().is_some_and(|p| p.pays(d.items()));
+        // The vault takes no batch that leaves an entry behind which is over its window, so a queue that is too long for one batch by then would stop it for good. The purse has half of the window to
+        // give, and the other half is for the batches that this takes and for whatever keeps this node away (Lean `Boundary.the_other_half_is_time`).
+        let pressed = c.l1.as_ref().is_some_and(|l| l.waited(self.head.ledger.inbox, c.l1_slot).is_some_and(|w| w >= (l.window / 2) as i64));
         let late = self.behind.len() >= MOST_UNSETTLED || !c.numbered(self.head.seq) || self.lacks_heirs(c);
         if late || !(some || quiet) || Self::slot(c).is_none_or(|now| now <= self.head.tip.slot) {
             return false;
@@ -922,7 +925,7 @@ impl Sequencer {
             return false;
         }
         // One that keeps the vault from being wound out is this operator's own.
-        quiet || self.purse.as_mut().is_none_or(|p| p.batch(c.now_ms, paid))
+        quiet || self.purse.as_mut().is_none_or(|p| p.batch(c.now_ms, paid || pressed))
     }
 
     /// Whether this would be the last batch of its epoch, and members whose keys of the next one are not here may still send them. For a quorum it waits, for nobody could go on; for the others for a

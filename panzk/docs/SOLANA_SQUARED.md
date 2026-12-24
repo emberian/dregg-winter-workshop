@@ -418,9 +418,11 @@ the signer of `SETTLE`. So a batch the committee certified with such an exit pay
 the fees the kernel collects cannot be drawn to fund it.
 
 So a batch that nobody pays for is a gift of whoever settles it, and a deposit of one lamport asks for one. The sequencer of a public network gives them out of an allowance (`[purse]` in its
-configuration, `purse.rs`): so many at once, and one more every so often. A batch with a million lamports for the settler in it is made at once and takes nothing out. What comes in when the allowance is used up
+configuration, `purse.rs`): so many at once, and one more every so often. A batch with enough lamports for the settler in it (`settle_lamports`) is made at once and takes nothing out. What comes in when the allowance is used up
 shares the next batch. By Lean `SettlingPurse.spent_is_bounded` strangers make the operator settle at most `burst + t / every` batches by time `t`, however many deposits they make, and by
-`nobody_waits_longer` nobody waits longer than `every`. With the numbers that `keygen` writes that is 0.06 SOL in the first hour and 0.014 in each later one.
+`nobody_waits_longer` nobody waits longer than `every`. With the numbers that `keygen` writes that is 0.06 SOL of fees in the first hour and 0.014 in each later one.
+The allowance does not hold back a batch when the oldest entry of the queue has waited for half of the vault's window: past the whole of it, with more behind it than a batch takes, no batch would settle
+(`Boundary.tooth_too_far_behind_for_any_batch`). The other half is time for whatever keeps the settler away (`the_other_half_is_time`), and strangers have one batch in every four entries' time by it (`pressed_are_bounded`).
 
 **One committee after another.** A committee has the batches of one epoch, and which those are the manifest says (`max_seqs_per_epoch`, `first_epoch_seqs`). While the epoch runs each member makes its keys of the
 next one from a new secret, and the sequencer's batches carry the registrations, so that everybody with the state has them. When L1 has settled the epoch's last batch every node can work out the next entry. Each member

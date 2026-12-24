@@ -961,6 +961,8 @@ impl Common {
         json!({
             "seq": l.seq, "inbox": l.inbox, "deposits_waiting": l.pending_deposits.len(), "frozen": l.frozen, "staked": l.staked, "bonded": l.bonded, "convicted": l.convicted,
             "wind_slots_left": (l.wind_slots != 0 && !l.frozen).then(|| left(l.last_settled_slot.saturating_add(l.lease_slots).saturating_add(l.wind_slots))),
+            // At zero no batch settles that leaves the oldest entry behind.
+            "queue_slots_left": l.waited(l.inbox, self.l1_slot).filter(|_| !l.frozen).map(|w| (l.window as i64 - w).max(0)),
             "held_lamports": held.to_string(), "owed_lamports": owed.map(|o| o.to_string()), "solvent": owed.map(|o| held >= o),
         })
     }

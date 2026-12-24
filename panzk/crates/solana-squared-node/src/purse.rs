@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the operator settles for nothing (Lean `PanZk.Zkvm.SettlingPurse`).
 //!
-//! A batch costs its settler the same whatever is in it: some 930,000 lamports on a vault that checks proofs. The fees that the ledger collects cannot be drawn for that, so a batch that nobody
+//! A batch costs its settler the same whatever is in it: some 930,000 lamports of fees on a vault that checks proofs, and where it pays anybody the rent of its record, 782,800 on Devnet, which L1 has until
+//! the last of its exits is claimed: for good, where one is to an address that cannot be paid. The fees that the ledger collects cannot be drawn for that, so a batch that nobody
 //! pays for is a gift, and a deposit of one lamport asks for one. The sequencer gives [`PurseToml::burst`] at once, and one more every [`PurseToml::every_ms`]: whoever sends whatever,
 //! by time `t` it has given no more than `burst + t / every` (Lean `spent_is_bounded`). What comes in when nothing is left shares the next batch, which is there after `every` at most
 //! (`nobody_waits_longer`), as far as that has room: in the room `open` for four deposits. The rest waits for the batches after it (`waits_for_those_ahead`).
 //!
 //! Who does not want to wait pays for the batch, by a transfer that leaves the ledger for [`SETTLER`]: a batch with [`PurseToml::settle_lamports`] of those is made at once and takes nothing out of the
 //! purse, and L1 pays them to the key that settled it (Lean `settler_is_who_carried`).
+//!
+//! A batch that the vault's window asks for takes nothing out either: the entries of L1's queue may not wait for longer than that, or nothing settles any more. The sequencer makes it when the oldest has
+//! waited for half of the window. So a stranger who keeps a queue waiting for so long is given one more batch in every four entries' time, which is one in 80 slots of Devnet (Lean
+//! `Boundary.pressed_are_bounded`).
 //!
 //! After a restart the purse is full.
 
@@ -20,16 +25,17 @@ use crate::wire::MempoolAction;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurseToml {
     pub burst: u64,
-    /// Far less than the vault's window, in which it has to take what waits in L1's queue, and than whoever sent an action waits for its answer.
+    /// Less than whoever sent an action waits for its answer.
     pub every_ms: u64,
-    /// What a batch costs its settler.
+    /// What a batch costs its settler, with the rent of its record.
     pub settle_lamports: u64,
 }
 
 impl Default for PurseToml {
-    /// For a public network, where a batch costs 930,000 lamports: 0.06 SOL in the first hour at most, and 0.014 in each after it.
+    /// For a public network, where a batch costs 930,000 lamports of fees: 0.06 SOL in the first hour at most, and 0.014 in each after it. With the rent of records that somebody keeps open on purpose it is
+    /// 0.11 and 0.026.
     fn default() -> Self {
-        PurseToml { burst: 50, every_ms: 240_000, settle_lamports: 1_000_000 }
+        PurseToml { burst: 50, every_ms: 240_000, settle_lamports: 1_750_000 }
     }
 }
 
@@ -58,7 +64,7 @@ impl Purse {
         }
     }
 
-    /// Take out a batch at `now_ms`, or for one that is `paid` nothing. Whether there was one.
+    /// Take out a batch at `now_ms`, or nothing for one that is `paid` or that L1's window asks for. Whether there was one.
     pub fn batch(&mut self, now_ms: u64, paid: bool) -> bool {
         let q = self.now(now_ms);
         if !paid && q.ready == 0 {

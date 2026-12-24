@@ -10,7 +10,7 @@ import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
 import type { Holding, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
-import { address32, hex, unhex } from "./wire.ts";
+import { address32, base58, hex, unhex } from "./wire.ts";
 
 type Checked = { seq: string; postState: string; signers: number; soundnessBits: number };
 /** An account under a header of the committee's. */
@@ -342,11 +342,19 @@ export class Ledger {
     });
   }
 
+  /** Solana opens an address with the least that an account there holds, or more. Less would wait in the vault until something is at the address, for nobody who has the exit paid adds to it.
+   *  Whether something is there already is not asked: of a note's exit that would tell the server whose address the wallet asks after. */
+  async #opens(solana: Solana, lamports: bigint): Promise<void> {
+    const least = await solana.rent(0);
+    if (lamports < least) throw new Error(`Send ${least} lamports or more to Solana. It opens no address with less.`);
+  }
+
   /** Lamports of a note to an address on L1, without a word on whose they were. With `shown` what is left of the note stays clean at a venue that asks for
    *  credentials, and the node sees the credential's tag beside the address. */
   exit(to: string, lamports: bigint, shown = false): Promise<Entry> {
     return this.#do("Shielded exit", async () => {
-      const { node, n } = await this.#pinned(), { of, batches } = await this.#shielded(node, n), at = address32(to);
+      const { node, n, solana } = await this.#pinned(), { of, batches } = await this.#shielded(node, n), at = address32(to);
+      await this.#opens(solana, lamports);
       const p = await this.wallet.approve({ shieldedExit: { of, to: at, lamports, fee: FEE, gate: shown ? await this.#gate(node) : undefined } });
       await node.desk("/exit", { to: at, lamports, fee: FEE, spend: p.spend, change: p.change, admission: p.admission });
       return this.#left(node, n, BigInt(batches), at, lamports);
@@ -430,7 +438,7 @@ export class Ledger {
       const { node, n, solana, me, address } = await this.#pinned(), a = await this.#dealer(), lamports = BigInt(a.lamports) - FEE;
       if (lamports <= 0n) throw new Error("There is less in it than the fee.");
       const [has, least] = await Promise.all([solana.balance(address), solana.rent(0)]);
-      if (has === 0n && lamports < least) throw new Error(`Solana opens an address with ${least} lamports or more, and yours there has nothing yet. Bring some to it first, or earn more here.`);
+      if (has + lamports < least) throw new Error(`Solana opens an address with ${least} lamports or more, and yours there has nothing yet. Bring some to it first, or earn more here.`);
       return this.#left(node, n, await this.#update(a, lamports, FEE, { leave: { to: me } }), me, lamports);
     });
   }
@@ -831,7 +839,8 @@ export class Ledger {
   /** Lamports of the public account to an address on L1, the wallet's own unless there is another. */
   withdraw(lamports: bigint, address?: string): Promise<Entry> {
     return this.#do("Sent to Solana", async () => {
-      const { node, n, me, here } = await this.#pinned(), s = await node.state(), at = await this.#own(), to = address?.trim() ? address32(address) : me;
+      const { node, n, solana, me, here } = await this.#pinned(), s = await node.state(), at = await this.#own(), to = address?.trim() ? address32(address) : me;
+      await this.#opens(solana, lamports);
       if (n.oneTime) {
         const a = await this.#mine();
         return this.#left(node, n, await this.#update({ nonce: a.nonce, commitment: a.commitment }, lamports, FEE, { leave: { to } }), to, lamports);
@@ -1001,6 +1010,8 @@ export class Ledger {
       if (BigInt((await this.#settled(n, solana)).settled) <= BigInt(a.seq)) throw new Error("Its batch is not settled on Solana yet.");
       const { batch, record, claimed } = await this.#claim(a);
       if (!claimed) {
+        const [has, least] = await Promise.all([solana.balance(base58(a.exit.to)), solana.rent(0)]);
+        if (has + BigInt(a.exit.lamports) < least) throw new Error(`Solana opens an address with ${least} lamports or more, and this one has ${has}. Send some to it, and then have the ${a.exit.lamports} paid out: they wait for it.`);
         const blockhash = address32(await solana.blockhash()), payer = by ?? this.#self(me);
         const signature = await this.#sendL1(solana, this.wallet.core.call<string>({ claim: { pins: await this.wallet.pins(), me: payer.publicKey, claim: { of: this.#exits(batch), index: a.exit.index, blockhash } } }, record), payer);
         await this.#note(id, { exit: { ...a.exit, claimed: true } });

@@ -87,6 +87,14 @@ comes in when the purse is empty shares the next batch, and nobody waits
 longer than $e$ (`nobody_waits_longer`). Whoever will not wait pays for
 the batch.
 
+The purse gives way to one thing. The vault takes no batch that leaves an
+entry behind for longer than its window, and a queue that outgrows a batch
+by then stops it for good. So the sequencer makes a batch, whatever the
+purse has, when the oldest entry has waited for half of the window. The
+other half is how long it may be away (`Boundary.the_other_half_is_time`).
+Strangers can have one batch more for every four entries by it, and must
+keep the queue waiting that long first (`pressed_are_bounded`).
+
 === The keys run out
 
 A committee has opening keys for the batches of one epoch. On the public
