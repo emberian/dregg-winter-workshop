@@ -80,11 +80,13 @@ use super::gate::{self, GateProof};
 use super::guarded_wallet::{Move as WalletMove, Policy, WalletLeg};
 use super::home::{HouseKey, HouseLeg};
 use super::operator::signed_by;
+use super::partition_market::{self, MarketKey as PartitionKey};
 use super::payword::{Channel, PayLeg};
 use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
 use super::qwen_gate::{self, GateKey, GateLeg, Opening, Screens};
 use super::private_l3::{self, PrivateLeg};
 use super::shielded_amm::{ShieldedKey, ShieldedLeg};
+use super::shielded_dispatch::{CellKey, CellLeg};
 use super::step::claims::{ClaimBundle, discharge};
 use super::step::{self, BatchZk, Root};
 use super::vault::{self, Checker, FloorRegistry, VaultProof};
@@ -292,6 +294,10 @@ pub enum VkDesc {
     House(HouseKey),
     PayWord(Channel),
     BasketMarket(Box<MarketKey>),
+    /// A market whose legs divide one hoard.
+    Partition(Box<PartitionKey>),
+    /// A cell where providers serve a demand together.
+    Dispatch(Box<CellKey>),
     /// An agent without a key.
     Agent(agent::Terms),
     Gate,
@@ -324,6 +330,8 @@ impl VkDesc {
             VkDesc::House(key) => key.digest(),
             VkDesc::PayWord(channel) => channel.digest(),
             VkDesc::BasketMarket(key) => key.digest(),
+            VkDesc::Partition(key) => key.digest(),
+            VkDesc::Dispatch(key) => key.digest(),
             VkDesc::Agent(terms) => terms.digest(),
             VkDesc::Gate => gate::key_digest(),
             VkDesc::QwenGate(key) => key.digest(),
@@ -351,6 +359,8 @@ impl VkDesc {
             | VkDesc::House(_)
             | VkDesc::PayWord(_)
             | VkDesc::BasketMarket(_)
+            | VkDesc::Partition(_)
+            | VkDesc::Dispatch(_)
             | VkDesc::Agent(_)
             | VkDesc::Gate
             | VkDesc::QwenGate(_)
@@ -408,6 +418,9 @@ pub enum Proof {
     PayWord(Box<PayLeg>),
     /// A move of a market of baskets.
     BasketMarket(Box<MarketLeg>),
+    /// A leg of a market whose legs divide one hoard.
+    Partition(Box<partition_market::MarketLeg>),
+    Dispatch(Box<CellLeg>),
     /// A move of an agent.
     Agent(Box<AgentLeg>),
     /// A move of a gate.
@@ -1748,6 +1761,8 @@ impl Backend<Proof> for Verifier<'_> {
                 p.check(ratchets.as_deref_mut(), &|d| self.name(d), st, &self.usage(vk, st))
             }
             Proof::Agent(p) if self.name(&p.terms.digest()) == *vk => self.step_ledger().and_then(|_| p.check(&|d| self.name(d), &self.world.draws, st)),
+            Proof::Partition(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&of.instance(), st, of.profile)),
+            Proof::Dispatch(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&of.instance(), st, of.profile)),
             Proof::BasketMarket(p) if self.name(&p.key.digest()) == *vk => p.verify(&self.ledger(), &|d| self.name(d), st),
             Proof::PayWord(p) if self.name(&p.channel.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
             Proof::GuardedWallet(p) if self.name(&p.policy.digest()) == *vk => {

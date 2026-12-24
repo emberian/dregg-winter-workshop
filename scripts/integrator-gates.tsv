@@ -529,3 +529,5 @@ fable-pool5-notes-out	panzk-zkvm	lib	-	a_frozen_vault_reads_what_the_account_sho
 fable-pool5-notes-out	panzk-zkvm	lib	-	a_note_is_proved_for_the_verifier_on_solana	heavy	-	--nocapture
 fable-pool5-notes-out	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_frozen_vault	heavy	-	--nocapture
 tachyon-routed	panzk-zkvm	lib	-	solana_squared::routed_nullifiers::hiding	light	-	--nocapture
+partition-market	panzk-zkvm	lib	-	solana_squared::partition_market::	light	-	-
+shielded-dispatch	panzk-zkvm	lib	-	solana_squared::shielded_dispatch::	light	-	--nocapture
