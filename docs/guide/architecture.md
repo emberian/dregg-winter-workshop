@@ -82,7 +82,7 @@ If no batch settles for the lease and the wind time after it, anybody may freeze
 | Lamports at a key's address whose account was not made | the same command, with `--number` if the address is of another number than 0 | works, unless somebody sent them to that address on Solana first, where nobody can sign |
 | A treasury with a floor | updates of its own circuit, none larger than the floor allows | in the program; no command yet |
 | A program's account that came down, up to two ledgers deep | landing it at its old address | in the program (`crossing::ESCAPE`) |
-| A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | **no way out yet.** Instructions 90 to 93 of `note_out.rs` are for it, but they take the ledger's name from a field that has another value in every vault that `keygen` gives notes: zero in a committee's, and a hash of the name and the sealed key in one that settles by proof. So an owner's proof is refused. No command sends them, and the vault that Lean emits does not have them |
+| A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | in the program that is in the tree, as instructions 90 to 93 of `note_out.rs`, for a vault of either kind; **no command sends them yet**, and the vault that Lean emits does not have them. A vault opened with an older program refuses the owner's proof |
 | An account of a key in a child ledger | `solana-squared escape --below … --below-opening`: its opening in the child's state, and its key's signature for that child | works; the opening is a file from whoever keeps the child, and no command writes it. The children that this network's nodes keep have no accounts of keys |
 | Lamports at a Solana address in a child ledger | | no way out of a frozen vault: bring them up into the ledger while batches settle. Neither program can tell yet whether an address below has been paid (the model's `Moves.below` can) |
 | An account under ML-DSA device keys or a guarded wallet | | no way out: Solana checks neither signature |
@@ -96,7 +96,7 @@ What you need for an exit is your account's record and its path under the last s
 
 **While batches settle nobody can force a withdrawal of an account under a key.** The queue on Solana takes in deposits, and messages for the ledger's Solana programs, which a vault that settles by proof has none of. A sequencer that leaves a withdrawal out for ever, and settles a batch now and then, keeps that money there.
 
-The lamports of a public pool have no holder that the vault knows, and stay in it. Private notes have no way out of a frozen vault yet either (above). `keygen --no-pool` makes a network without both; a vault where Solana runs each batch itself never has them.
+The lamports of a public pool have no holder that the vault knows, and stay in it. Private notes leave a frozen vault only by instructions that no command sends yet (above). `keygen --no-pool` makes a network without both; a vault where Solana runs each batch itself never has them.
 
 ## What you still trust
 
