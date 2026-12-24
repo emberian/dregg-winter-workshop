@@ -18,6 +18,11 @@ abbrev Accounts := List (Pubkey × Account)
 structure Chain where
   accounts : Accounts
   slot : Nat
+  /-- Programs that were read and verified before. What it has changes no outcome (`Svm.Exec.executeTxn_eq`). -/
+  cache : Exec.ProgramCache := ⟨.all, {}⟩
+
+/-- The programs that are there now are kept as they are read. -/
+def Chain.known (c : Chain) : Chain := { c with cache := .build .all ((c.accounts.filter (·.2.executable)).map (·.2)).toArray }
 
 def key (n : Nat) : Pubkey := (Pubkey.ofBytes? ⟨(Array.range 32).map fun i => (n / 256 ^ i % 256).toUInt8⟩).getD default
 
@@ -64,7 +69,7 @@ def message (payer : Pubkey) (is : List (Pubkey × List Named × ByteArray)) : T
 
 /-- The transaction runs, and its accounts are what it left of them; or it does not, and nothing is changed. -/
 def Chain.send (c : Chain) (payer : Pubkey) (is : List (Pubkey × List Named × ByteArray)) : Except String Chain :=
-  match executeTxn c.bank (message payer is) with
+  match Exec.executeTxn c.cache c.bank (message payer is) with
   | .ok (.executed r none) =>
     .ok <| (r.admitted.keys.toList.zip r.after.toList).foldl (fun c (k, a) => if (c.get k).isSome || a.lamports != 0 then (if a.lamports = 0 then { c with accounts := c.accounts.filter (·.1 != k) } else c.put k a) else c) c
   | .ok o => .error s!"{repr o.error}"

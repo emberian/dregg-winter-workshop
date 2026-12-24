@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import ClosedWorld.Search
 import ClosedWorld.Chain
 import SolanaLift.Vault.Program
 import Dsig.Emit.TurboShake
@@ -78,12 +77,14 @@ def wallet (n : Nat) : Account := ⟨n, .empty, system, false⟩
 
 def genesis (elf : B) : Chain :=
   let token : B := mint.bytes ++ vault.bytes ++ zeros 44 ++ ⟨#[1]⟩ ++ zeros 56
-  ⟨[(program, ⟨10 ^ 10, elf, Pubkey.bpfLoader, true⟩), (settler, wallet (10 ^ 13)), (stranger, wallet (10 ^ 13)), (authority, wallet (10 ^ 13)), (system, ⟨1, text "system_program", Pubkey.nativeLoader, true⟩),
-    (bonds, ⟨2039280, token, (Pubkey.ofBytes? (tokenKey.foldl (fun b w => b ++ u64 w.toNat) .empty)).getD default, false⟩)], 1000⟩
+  ({ accounts := [(program, ⟨10 ^ 10, elf, Pubkey.bpfLoader, true⟩), (settler, wallet (10 ^ 13)), (stranger, wallet (10 ^ 13)), (authority, wallet (10 ^ 13)), (system, ⟨1, text "system_program", Pubkey.nativeLoader, true⟩),
+    (bonds, ⟨2039280, token, (Pubkey.ofBytes? (tokenKey.foldl (fun b w => b ++ u64 w.toNat) .empty)).getD default, false⟩)], slot := 1000 : Chain }).known
 
-def openData (t : Terms) : B :=
-  ⟨#[32]⟩ ++ zeros 32 ++ mint.bytes ++ (zeros 50) ++ zeros 116 ++ u64 100 ++ u64 9 ++ u64 7 ++ u64 100 ++ keccak [text "SSQKEYS1", instance_, keysOf t.shows] ++ u64 t.window ++ (zeros 42 ++ ⟨#[1]⟩) ++ u64 0 ++ u64 1 ++
+/-- The first state, and the slots past the lease, without which a vault does not end. -/
+def openDataAt (state : B) (wind : Nat) (t : Terms) : B :=
+  ⟨#[32]⟩ ++ zeros 32 ++ mint.bytes ++ (state ++ zeros 18) ++ zeros 116 ++ u64 100 ++ u64 9 ++ u64 7 ++ u64 wind ++ keccak [text "SSQKEYS1", instance_, keysOf t.shows] ++ u64 t.window ++ (zeros 42 ++ ⟨#[1]⟩) ++ u64 0 ++ u64 1 ++
     (match t.gap with | some g => u64 g | none => .empty)
+def openData : Terms → B := openDataAt (zeros 32) 100
 
 def opened (elf : B) (t : Terms) : Except String Chain :=
   (genesis elf).send authority [(program, [by_ authority, rw vault, ro bonds, ro system], openData t)]
@@ -141,40 +142,56 @@ def exitsRootOf (seq : Nat) (es : List Crossed) : B :=
     let up := (List.range ((l.length + 1) / 2)).map fun i => keccak [text "SSQENOD1", l.getD (2 * i) z, l.getD (2 * i + 1) z]
     (up, keccak [text "SSQENOD1", z, z])) (leaves, zeros 32) |> fun (l, z) => l.getD 0 z)
 
-/-- The settler takes in up to `room` of the entries that wait, and settles. -/
-def settle (t : Terms) (c : Chain) : Except String Chain := do
-  let (inbox, made, seq) := (field c vInbox, field c vDeposits, field c vSeq)
-  let n := min t.room (made - inbox)
-  let ins := (List.range n).map fun i => entryOf c (inbox + i)
-  -- A message goes back, for this ledger runs none.
-  let outs := ins.zipIdx.filterMap fun (e, i) => if e.kind = kCall then some (⟨e.to, e.n, kBack, small (inbox + i)⟩ : Crossed) else none
-  if n = 0 then return c
+/-- What a batch did: the entries that it took in, what it paid, and the ledger's state after it. -/
+structure Batch where
+  ins : List Crossed
+  /-- What gives an entry back is where the entry is (`backOf`). -/
+  outs : List Crossed
+  post : B
+
+/-- The exit that gives back the entry number `i`. -/
+def backOf (outs : List Crossed) (i : Nat) : Option Crossed := outs.find? fun x => x.kind == kBack && x.data == small i
+
+/-- A true check of such a batch goes to the vault, and settles it. -/
+def settleAs (t : Terms) (c : Chain) (b : Batch) : Except String Chain := do
+  let (inbox, seq) := (field c vInbox, field c vSeq)
+  let n := b.ins.length
   let pre := dg (Chain.data c vault) vState
-  let new := turbo pre (chained 1 ins)
+  -- In the order in which they are told: one that gives an entry back right after that entry.
+  let backs := (List.range n).filterMap fun i => backOf b.outs (inbox + i)
+  let outs := backs ++ b.outs.filter fun x => !backs.any (·.words == x.words)
   -- The claims: of each message given back, that it could not run.
-  let claims := (ins.filter fun (e : Crossed) => e.kind == kCall).foldl (fun h e => turbo (turbo h e.data) pre) (zeros 32)
-  let statement := fixed ++ pre ++ zeros (8 * 3) ++ new ++ instance_ ++ u64 n ++ claims ++ chained 1 ins ++ chained 2 outs
+  let calls := b.ins.filter fun (e : Crossed) => e.kind == kCall
+  let claims := calls.foldl (fun h e => turbo (turbo h e.data) pre) (zeros 32)
+  let statement := fixed ++ pre ++ zeros (8 * 3) ++ b.post ++ instance_ ++ u64 n ++ claims ++ chained 1 b.ins ++ chained 2 outs
   let c := c.put said ⟨10 ^ 7, u64 2 ++ circuit ++ zeros 64 ++ settler.bytes ++ statement ++ zeros 256, checker, false⟩
   let c := c.put check ⟨10 ^ 9, zeros (8 * checkWords), program, false⟩
   let ofCheck := [by_ settler, ro vault, rw check]
   let c ← labelled "TAKE" <| c.send settler [(program, [by_ settler, ro said, rw check], ⟨#[100]⟩)]
-  -- An entry that goes back is told right after it.
-  let c ← ins.zipIdx.foldlM (fun c (e, i) => do
-    let c ← labelled "CHECK_FLOWS, in" <| c.send settler [(program, ofCheck, ⟨#[49, 1]⟩ ++ e.words)]
-    match outs.find? (·.data == small (inbox + i)) with
-    | some x => if e.kind = kCall then labelled "CHECK_FLOWS, out" (c.send settler [(program, ofCheck, ⟨#[49, 2]⟩ ++ x.words)]) else return c
+  let told (kind : UInt8) (c : Chain) (x : Crossed) := labelled s!"CHECK_FLOWS {kind}" <| c.send settler [(program, ofCheck, ⟨#[49, kind]⟩ ++ x.words)]
+  let c ← b.ins.zipIdx.foldlM (fun c (e, i) => do
+    let c ← told 1 c e
+    match backOf b.outs (inbox + i) with
+    | some x => told 2 c x
     | none => return c) c
+  let c ← (outs.drop backs.length).foldlM (told 2) c
   -- The claims it leaves, as `claim_run::Head` has them when each is shown: none is under way, and all are of calls of the queue.
-  let left := (outs.filter (·.kind == kBack)).length
-  let c := if left = 0 then c else c.put claimsAt ⟨10 ^ 9, text "SSQCLM02" ++ settler.bytes ++ vault.bytes ++ instance_ ++ claims ++ u64 left ++ zeros 30000, t.shows, false⟩
-  let c ← labelled "CHECK_SETTLE" <| c.send settler [(program, if left = 0 then ofCheck else ofCheck ++ [ro claimsAt], ⟨#[50]⟩ ++ keysOf t.shows)]
+  let c := if calls.isEmpty then c else c.put claimsAt ⟨10 ^ 9, text "SSQCLM02" ++ settler.bytes ++ vault.bytes ++ instance_ ++ claims ++ u64 calls.length ++ zeros 30000, t.shows, false⟩
+  let c ← labelled "CHECK_SETTLE" <| c.send settler [(program, if calls.isEmpty then ofCheck else ofCheck ++ [ro claimsAt], ⟨#[50]⟩ ++ keysOf t.shows)]
   let v := Chain.data c vault
-  let last := entryAt (inbox + n - 1)
+  let chain := if n = 0 then v.extract vInboxChain (vInboxChain + 32) else (Chain.data c (entryAt (inbox + n - 1))).extract dChain (dChain + 32)
   let total := (outs.map (·.n)).foldl (· + ·) 0
-  let header := vault.bytes ++ u64 0 ++ u64 seq ++ v.extract vState (vState + 50) ++ (new ++ zeros 18) ++ zeros 144 ++ u64 (inbox + n) ++ (Chain.data c last).extract dChain (dChain + 32) ++
-    exitsRootOf seq outs ++ u64 total ++ v.extract vTip (vTip + 38)
-  let c ← labelled "SETTLE" <| c.send settler [(program, [by_ settler, rw vault, rw (batchAt seq), ro last, ro (entryAt (inbox + n)), ro Pubkey.sysvarInstructions, ro system, ro check], ⟨#[34]⟩ ++ header)]
+  let header := vault.bytes ++ u64 0 ++ u64 seq ++ v.extract vState (vState + 50) ++ (b.post ++ zeros 18) ++ zeros 144 ++ u64 (inbox + n) ++ chain ++ exitsRootOf seq outs ++ u64 total ++ v.extract vTip (vTip + 38)
+  let c ← labelled "SETTLE" <| c.send settler [(program, [by_ settler, rw vault, rw (batchAt seq), ro (entryAt (inbox + n - 1)), ro (entryAt (inbox + n)), ro Pubkey.sysvarInstructions, ro system, ro check], ⟨#[34]⟩ ++ header)]
   return { c with accounts := c.accounts.filter fun (k, _) => k != check && k != said && k != claimsAt }
+
+/-- The settler takes in up to `room` of the entries that wait, and settles. A message goes back, for this ledger runs none. -/
+def settle (t : Terms) (c : Chain) : Except String Chain :=
+  let inbox := field c vInbox
+  let n := min t.room (field c vDeposits - inbox)
+  let ins := (List.range n).map fun i => entryOf c (inbox + i)
+  let outs := ins.zipIdx.filterMap fun (e, i) => if e.kind = kCall then some (⟨e.to, e.n, kBack, small (inbox + i)⟩ : Crossed) else none
+  if n = 0 then .ok c else settleAs t c ⟨ins, outs, turbo (dg (Chain.data c vault) vState) (chained 1 ins)⟩
 
 /-! ## The search -/
 

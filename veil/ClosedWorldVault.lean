@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import ClosedWorld.Search
 import ClosedWorld.Vault
 
 /-! `closed-world-vault PROGRAM.so GAP|- DEPOSITS DEPTH [messages] [own]`: the search of `ClosedWorld.Vault` over the bytes of a vault program, with a stranger who sends one deposit or `DEPOSITS` of them at once, or a
