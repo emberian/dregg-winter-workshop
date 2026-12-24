@@ -13,7 +13,7 @@ use dsig_field::keccak::digest50_framed as digest50;
 use zeroize::Zeroizing;
 
 use crate::engine::Digest;
-use crate::engine::credentials::{self as engine, CredentialPolicy, Presenting, SetLists, claim_subject, scope_id, vote_subject};
+use crate::engine::credentials::{self as engine, CredentialPolicy, Presenting, SetLists, claim_subject, door_scope, scope_id, vote_subject};
 use crate::intent::{Effect, info, warn};
 use crate::json::{Bytes, Hex, Num, hex};
 use crate::solana::{base58, plain};
@@ -234,8 +234,8 @@ impl Policy {
         }
     }
 
-    /// What the venue gets of each attribute, and what it knows a credential by.
-    fn effects(&self, c: &Credential, once: &str, (era, among): (u64, usize)) -> Vec<Effect> {
+    /// What the venue gets of each attribute, and what it knows a credential by: `tag`, for what is done `once`.
+    fn effects(&self, c: &Credential, tag: &[u8; 32], once: &str, (era, among): (u64, usize)) -> Vec<Effect> {
         let one = |i: usize| {
             let name = self.name(i);
             if self.asks(i) {
@@ -245,7 +245,7 @@ impl Policy {
         };
         let mut effects: Vec<Effect> = (0..UNIFORM_VC_ATTRS).map(one).collect();
         effects.extend([
-            warn("The venue knows you by", format!("a tag of this credential for {once}. It is the same each time this credential is used for that, from whatever address, and unrelated to its tag for anything else")),
+            warn("The venue knows you by", format!("{}…, a tag of this credential for {once}. It is the same each time this credential is used for that, from whatever address, and unrelated to its tag for anything else", hex(&tag[..8]))),
             info("Which credential", format!("is not shown: one of the {among} in the issuer's list of era {era}")),
             info("The issuer", "enrolled this credential, and could tell that a tag is of it"),
         ]);
@@ -266,7 +266,8 @@ impl Act {
             }
             Act::Once { kind, window, subject } => {
                 let text = format!("{}. The wallet cannot say what that is", hex(&subject.0));
-                (called(kind)?.as_bytes(), window.0, subject.0, format!("“{kind}” {}", window.0), warn("Is for", text))
+                let once = if kind == "door" { format!("this venue in era {}", window.0) } else { format!("“{kind}” {}", window.0) };
+                (called(kind)?.as_bytes(), window.0, subject.0, once, warn("Is for", text))
             }
         })
     }
@@ -289,7 +290,7 @@ impl Present {
         let (kind, window, subject, once, does) = self.act.terms()?;
         let scope = scope_id(&policy.venue, kind, window);
         let mut effects = vec![info("Venue", hex(&policy.venue)), does];
-        effects.extend(self.policy.effects(&self.credential, &once, (self.tree.era.0, among)));
+        effects.extend(self.policy.effects(&self.credential, &credential.tag(&scope), &once, (self.tree.era.0, among)));
         effects.push(self.policy.profile.effect());
         Ok(Showing { effects, presenting: Presenting { policy, credential, scope, subject, entropy: [0; 32] } })
     }
@@ -348,7 +349,7 @@ impl Gate {
         let (credential, among) = self.credential.at(&self.tree)?;
         let sets = self.sets()?;
         let mut effects = vec![info("The venue asks for a credential", hex(&policy.venue))];
-        effects.extend(self.policy.effects(&self.credential, &format!("this venue in era {}", self.tree.era.0), (self.tree.era.0, among)));
+        effects.extend(self.policy.effects(&self.credential, &credential.tag(&door_scope(&policy, self.tree.era.0)), &format!("this venue in era {}", self.tree.era.0), (self.tree.era.0, among)));
         if sets.is_some() {
             effects.push(info("The note", "is shown to be in the venue's clean set and outside its bad set, and to be yours. Which note it is, is not shown"));
         }

@@ -1185,12 +1185,18 @@ pub fn pool5_joinsplit_vk_in(
     }
 }
 
-/// The raw `SLBC` bytes inside a banked VK payload.
+/// The raw banked `SLBC` bytes at `depth` (2, 12 or 16), and nothing of a VK: who proves with the native slab
+/// prover alone links no flat circuit and no lowering for it.
 #[cfg(feature = "std")]
 pub fn pool5_joinsplit_banked_slbc(depth: usize) -> Option<&'static [u8]> {
-    let (vk, _) = pool5_joinsplit_vk_in(depth, Pool5JoinSplitForm::Banked)?;
-    let len = u32::from_le_bytes(vk[0..4].try_into().ok()?) as usize;
-    vk.get(4..4 + len)
+    static SLBC: [std::sync::OnceLock<Vec<u8>>; 3] = [const { std::sync::OnceLock::new() }; 3];
+    let (i, gz) = match depth {
+        2 => (0, POOL5_JOINSPLIT_BANKED_D2_SLBC_GZ),
+        12 => (1, POOL5_JOINSPLIT_BANKED_D12_SLBC_GZ),
+        16 => (2, POOL5_JOINSPLIT_BANKED_D16_SLBC_GZ),
+        _ => return None,
+    };
+    Some(SLBC[i].get_or_init(|| inflate_gz(gz, 420_000)))
 }
 
 /// Synthesize a `2-in / 2-out` gasless `Pool5JoinSplit` witness, prove it using fresh OS
