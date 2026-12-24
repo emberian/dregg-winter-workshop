@@ -13,7 +13,7 @@ Two machines, one script:
 * hbox, thread lean: in a Lean tree of the loop's own, for the newest commit, builds the emitters and runs
   the jobs of scripts/artifacts.tsv whose emitter, arguments or inputs changed, and stores the artifacts
   with their commit. Nothing else runs in that thread, so a commit's emission starts when the last one ends, and no
-  heavy gate starts beside it. When main has not moved: the check of the GPU paths, at most once an hour. The Lean
+  heavy gate starts beside it without room for both. When main has not moved: the check of the GPU paths, at most every six hours. The Lean
   projects and the check of the whole workspace are built by the follower of scripts/check.py; the verdict reads them there.
 * forge, thread batch: checks out the commit the artifacts are of, builds the SBF programs whose sources
   changed and every test the light gates name, in one cargo call for each feature set, and runs each
@@ -659,13 +659,14 @@ CHECK_TARGET = GATE / "target-checks" if FORGE else ROOT / "target-head"
 
 
 def cargo_checks(c, who, view=None):
-    """The step of CHECK_STEPS longest without a result, when one is due. True when one ran."""
+    """The step of CHECK_STEPS longest without a result, when one is due: hourly on forge, beside its loop; every six hours on hbox, where
+    the emission waits for it, a quarter of an hour. True when one ran."""
     inside = view.inside if view else lambda cmd, cwd: cmd
     src, sel = CHECK_ROOT / "src", []
     for n in CHECK_STEPS:
         old = S["cargo_at"].get(n, [None, 0])
         diff = changed(old[0], c)
-        if time.time() - old[1] > 3600 and (diff is None or any(re.search(r"\.rs$|Cargo\.(toml|lock)$", x) for x in diff)):
+        if time.time() - old[1] > (3600 if FORGE else 6 * 3600) and (diff is None or any(re.search(r"\.rs$|Cargo\.(toml|lock)$", x) for x in diff)):
             sel.append(n)
     if not sel:
         return False
