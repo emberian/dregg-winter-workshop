@@ -58,20 +58,22 @@ FLOOR_GB = 10 if FORGE else 30                       # no step starts with less 
 LIGHT_JOBS, LIGHT_S, MERGED_S = 8 if FORGE else 4, 300, 1500      # one gate's limit; of one executable for all its gates
 MEM_SUM = 13 if FORGE else 48                        # GB: the caps of the light runs together; forge has other tenants
 SLICE = "dwwinteg.slice"
+BATCH_S = 480                                        # a batch older than this gives way to the newest commit
 BUILD_MEM, BUILD_JOBS = ("19G", 9) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_MEM, HEAVY_S = "48G", 90 * 60
 WIDE_S = 3600                                        # gates of a feature set are built this often
 GATES = "scripts/integrator-gates.tsv"
-
 # No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
 # among every lane's compilers (a cold build stood still behind other lanes' for minutes).
 # Incremental, so that an edit in a large crate rebuilds the parts it touches; without rustc's
 # crate-local thin LTO, whose promoted symbols incremental objects failed to link against on 2026-12-17
 # ("undefined hidden symbol anon.*.llvm").
-BUILD_ENV = {"CARGO_INCREMENTAL": "1", "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
+# Not on forge: it compiles the workspace from nothing in under six minutes, and its disk has no room.
+BUILD_ENV = {"CARGO_INCREMENTAL": "0" if FORGE else "1", "RUSTC_WRAPPER": "", "CARGO_TERM_COLOR": "never",
              "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
              "CARGO_PROFILE_DEV_LTO": "off", "CARGO_PROFILE_TEST_LTO": "off"}
+
 SBF_IMAGES = [  # variable, manifest directory, file cargo writes, file in sbf/current, extra arguments
     ("DREGG_PROGRAM_SO", "dreggference/crates/dreggference-program", "dreggference_program.so", None, ""),
     ("DSIG_SOLANA_SBF_SO", "dsig-v2/crates/dsig-solana-sbf", "dsig_solana_sbf.so", None, "--arch v3 -- --locked"),
@@ -97,7 +99,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "elsewhere": [], "need": {}}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "elsewhere": [], "need": {}, "copied": None}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -189,13 +191,18 @@ def oid(commit, path):
     return git("rev-parse", "-q", "--verify", f"{commit}:{path.rstrip('/')}", ok=True).strip()
 
 
+def ensure(commit):
+    """The commit is here, also when the other machine chose it."""
+    if subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], env=dict(os.environ, GIT_DIR=str(GIT)), capture_output=True).returncode:
+        with FETCH:
+            git("fetch", "-q", "--depth=1", "origin", commit)
+            git("update-ref", f"refs/seen/{commit}", commit)
+
+
 def checkout(tree, commit):
     """Make every tracked file of `tree` that of `commit` and remove untracked files Git does not
     ignore. A file whose bytes are already right keeps its timestamp."""
-    if subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], env=dict(os.environ, GIT_DIR=str(GIT)), capture_output=True).returncode:
-        with FETCH:                          # the other machine chose it
-            git("fetch", "-q", "--depth=1", "origin", commit)
-            git("update-ref", f"refs/seen/{commit}", commit)
+    ensure(commit)
     git("read-tree", "--reset", commit, tree=tree)
     git("update-index", "-q", "--really-refresh", tree=tree, ok=True)
     bad = git("diff-files", "--name-only", "-z", tree=tree)
@@ -576,7 +583,7 @@ def lean_verdict(c):
         save()
         return False
     # The step longest without a result goes first, so that a moving main does not starve the later ones.
-    sel = sorted(sel, key=lambda n: S["stepped"].get(n, 0))[:1]
+    sel = sorted(sel, key=lambda n: (S["stepped"].get(n, 0), n != "cargo:workspace", not n.startswith("cargo:")))[:1]
     S["stepped"][sel[0]] = time.time()
     run = f"{time.strftime('%Y%m%d-%H%M%S')}-{c[:9]}"
     d = LEAN / "logs" / run
@@ -725,7 +732,7 @@ def build(src, commit, gates, d, crates, ws, last):
             cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
             rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
                                 BUILD_ENV | {"CARGO_TARGET_DIR": str(GATE / ("target" if man == "Cargo.toml" else "target-standalone"))},
-                                "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=400)
+                                "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=400 if FORGE else None)
             secs, peak = secs + s, max(peak, pk)
             if not Path(f"{lg}.json").exists():
                 raise RuntimeError("cargo did not start: " + lg.read_text(errors="replace")[-300:])
@@ -962,7 +969,7 @@ def record(g, res, commit, batch, exesha, seq):
         S["gates"][g["id"]] = {"line": g["line"], "lane": g["lane"], "commit": commit, "batch": batch, "exe": exesha, "seq": seq,
                                "slow": old.get("slow", False), "queued": False,
                                "since": old.get("since", commit) if keep else commit,
-                               "sincebatch": old.get("sincebatch", batch) if keep else batch, **res}
+                               "sincebatch": old.get("sincebatch", batch) if keep else batch, "ranat": time.time(), **res}
         if g.get("request"):
             (LOOP / "replies").mkdir(exist_ok=True)
             (LOOP / "replies" / Path(g["request"]).name).write_text(json.dumps(
@@ -972,27 +979,36 @@ def record(g, res, commit, batch, exesha, seq):
 
 
 def batch_loop():
-    last = S["batches"][-1]["commit"] if S["batches"] else None
+    last, tested = S["batches"][-1]["commit"] if S["batches"] else None, None
     while True:
         try:
-            # The lean thread emits at the newest commit first; a batch is of the commit it last emitted, once.
+            # Always the newest commit; when its artifacts are not emitted yet, the last ones, and what fails
+            # then is reported as such.
+            pick = fetch()
             if FORGE and (LOOP / "emitted.json").exists():        # the Mac brought hbox's artifacts
                 S["emitted"] = json.loads((LOOP / "emitted.json").read_text())
-            fetch()
-            e, reqs = S["emitted"], list((LOOP / "requests").glob("*.json"))
-            pick = e["commit"] if e else last
+            reqs = list((LOOP / "requests").glob("*.json"))
+            if reqs:                                             # answered first, by themselves
+                batch(pick, asked=True)
+                continue
+            if S["emitted"] and S["emitted"]["commit"] != tested:
+                last, tested = None, S["emitted"]["commit"]      # new artifacts: the same commit again
             if (LOOP / "pin").exists():      # one batch on a named commit
                 pick = (LOOP / "pin").read_text().strip()
                 (LOOP / "pin").unlink()
-            if pick and pick == last and not reqs and not FORGE:
+            if pick == last and not FORGE:
                 # Nothing new: one feature set, the one longest without a build.
                 sets = sorted({f"{g['crate']} {g['features']}" for g in gate_rows(GATE / "src") if g.get("features")}, key=lambda k: S["wide"].get(k, 0))
                 if sets and time.time() - S["wide"].get(sets[0], 0) > WIDE_S:
                     S["wide"][sets[0]] = time.time()
                     batch(pick, wide=sets[0])
                     continue
-            if not pick or pick == last and not reqs:
-                doing("batch", "waiting for the next emission")
+            if not FORGE and any(g.get("queued") for g in S["gates"].values()) and S["batches"] and time.time() - S["batches"][-1]["at"] < 2 * WIDE_S:
+                doing("batch", "idle: the heavy gates of the last batch still run")
+                time.sleep(20)
+                continue
+            if not pick or pick == last:
+                doing("batch", "idle: main has not moved")
                 time.sleep(10)
                 continue
             batch(pick)
@@ -1003,17 +1019,26 @@ def batch_loop():
             time.sleep(60)
 
 
-def batch(c, wide=None):
+def batch(c, wide=None, asked=False):
     src, t0 = GATE / "src", time.time()
-    bid = time.strftime("%m%d-%H%M") + ("f" if wide else "")
+    bid = time.strftime("%m%d-%H%M") + ("f" if wide else "r" if asked else "")
     d = LOOP / "logs" / f"{bid}-{c[:9]}"
     d.mkdir(parents=True, exist_ok=True)
     t = {}
     doing("batch", f"checking out {c[:9]}")
     checkout(src, c)
-    with stored():
-        r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={LOOP / 'outputs'}", f"{ARTS}/", f"{src}/"], capture_output=True, text=True)
-        arts = S["emitted"]["commit"] if S["emitted"] else None
+    arts = S["emitted"]["commit"] if S["emitted"] else None
+    if S["copied"] != arts:
+        with stored():
+            r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={LOOP / 'outputs'}", f"{ARTS}/", f"{src}/"], capture_output=True, text=True)
+        S["copied"] = arts
+    else:
+        r = subprocess.CompletedProcess([], 0, "")
+    behind = None                            # the artifacts' commit, when Lean changed since
+    if arts and arts != c:
+        ensure(arts)
+        if any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in changed(arts, c)):
+            behind = arts
     new = [l.split(" ", 1)[1] for l in r.stdout.splitlines() if l.startswith(">f")]
     if new:
         with LOCK:
@@ -1038,7 +1063,7 @@ def batch(c, wide=None):
     for g, why in bad if FORGE else []:
         record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
     # A feature set rebuilds its crate and what it depends on, so its gates have a batch of their own, at
-    # most once in WIDE_S, while no new commit is ready (one that is asked for goes with the ordinary ones).
+    # most once in WIDE_S, while main does not move.
     # hbox takes what needs its memory, its GPU, its /tank or, for the builds of feature sets, its disk; forge the rest.
     away = set(json.loads((LOOP / "extra.json").read_text())) if (LOOP / "extra.json").exists() else set(S["elsewhere"])
     big = [g for g in good if (g["class"] == "heavy" or on_gpu(g["line"]) or on_tank(g["env"]) or g["features"] or g["id"] in away) and not g.get("request")]
@@ -1048,7 +1073,8 @@ def batch(c, wide=None):
         for k in [k for k in S["gates"] if k not in mine]:
             del S["gates"][k]
     crates = {g["crate"] for g in good if g["manifest"] == "Cargo.toml" and not g.get("request")}
-    good = [g for g in good if (f"{g['crate']} {g['features']}" if g["features"] and not g.get("request") else None) == wide]
+    good = [g for g in good if g.get("request")] if asked else [
+        g for g in good if (f"{g['crate']} {g['features']}" if g["features"] else None) == wide and not g.get("request")]
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
     rnd = 0
     while True:
@@ -1110,12 +1136,21 @@ def batch(c, wide=None):
     together, alone = {}, []
     for g in light:
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else alone.append([g])
-    work = [g for g in alone if g[0].get("request")] + sorted(together.values(), key=lambda gs: -len(gs)) + [g for g in alone if not g[0].get("request")]
-    left = [len(light)]
+    # Requests; then runs with a gate that is not green or has not run; then the ones longest untested.
+    def turn(gs):
+        old = [S["gates"].get(g["id"], {}) for g in gs]
+        return (not any(g.get("request") for g in gs), all(o.get("status") == "green" for o in old), min(o.get("ranat", 0) for o in old))
+    work = sorted(list(together.values()) + alone, key=turn)
+    left, dropped = [len(light)], [0]
 
     def one(i_gs):
         i, gs = i_gs
         got = {}
+        if FORGE and not asked and time.time() - t0 > BATCH_S and (fetch() != c or any((LOOP / "requests").glob("*.json"))):
+            with LOCK:                       # the newest commit is waiting; these lead its batch
+                left[0] -= len(gs)
+                dropped[0] += len(gs)
+            return
         if len(gs) > 1:
             got = run_merged(src, gs, d / f"run-{i:03d}-{Path(gs[0]['exes'][0]).name}.log", "batch")
         for n, g in enumerate(gs):
@@ -1132,6 +1167,8 @@ def batch(c, wide=None):
                 if res["status"] in ("oom", "timeout") and not g.get("request"):
                     S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq)
                 else:
+                    if behind and res["status"] != "green":
+                        res["behind"] = behind
                     record(g, res, c, bid, g["sha"], seq)
                 left[0] -= 1
             doing("batch", f"testing {c[:9]}: {left[0]} of {len(light)} light gates to go, in {len(work)} runs")
@@ -1145,7 +1182,7 @@ def batch(c, wide=None):
     t["tests"] = time.time() - t0 - sum(t.values())
     with LOCK:
         S["batches"] = (S["batches"] + [{"id": bid, "commit": c, "arts": arts, "at": time.time(), "secs": round(time.time() - t0),
-                                         "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "runs": len(work), "slow": len(slow), "wide": wide,
+                                         "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "runs": len(work), "slow": len(slow), "wide": wide or asked, "dropped": dropped[0],
                                          "red": sum(1 for g in light if S["gates"].get(g["id"], {}).get("status") not in ("green", None)),
                                          "swaps": [[p, g_, n] for (p, g_), n in swaps.items()], "dir": str(d)}])[-300:]
     log(f"batch {bid} {c[:9]}: {round(time.time() - t0)}s {t} light {len(light)} slow {len(slow)} swaps {len(swaps)}")
@@ -1253,7 +1290,7 @@ def render(states):
         b = next((b for b in reversed(st["batches"]) if not b.get("wide")), None)
         if b:
             o.append(f"{h}, load {load:.0f}, {free} GB free. Last batch {b['id']}: {b['commit'][:9]}, artifacts of {str(b['arts'])[:9]}, {b['secs']}s ("
-                     + ", ".join(f"{k} {v}s" for k, v in b["stages"].items()) + f"), {b['ran']} gates in {b.get('runs', b['ran'])} runs, {b['slow']} queued for the slow loop.")
+                     + ", ".join(f"{k} {v}s" for k, v in b["stages"].items()) + f"), {b['ran']} gates in {b.get('runs', b['ran'])} runs, {b.get('dropped', 0)} of them left to the next, {b['slow']} queued for the slow loop.")
             o += [f"  substituted: {p} from {at[:9]}, because {n} did not compile" for p, at, n in b["swaps"]]
         o.append(f"  {h} now: " + "; ".join(f"{k} (since {v[0]}): {v[1]}" for k, v in sorted(now.items())))
     cnt = {}
@@ -1263,16 +1300,21 @@ def render(states):
     for m, at in sorted(locks.items()):
         o.append(f"Cargo.lock behind its manifests, resolved in the loop's tree only ({at}): {m}")
     red = [x for x in g.values() if x["status"] not in ("green", "never-run")]
-    by = {}                                      # the gates by what is behind them
-    for x in red:
+    by, late = {}, [x for x in red if x.get("behind")]
+    red = [x for x in red if not x.get("behind")]
+    for x in red:                                # the gates by what is behind them
         for w in x.get("why") or [["", "", x["note"] or x["status"]]]:
             k = cause(w) if w[1] else re.sub(r"\s+", " ", w[2])[:150]
             c = by.setdefault(k, {"tests": set(), "gates": set(), "x": x, "w": w})
             c["tests"].add(w[0])
             c["gates"].add(" ".join(x["line"].split("\t")[:3]))
+    try:
+        fixers = json.loads((ST / "fixers.json").read_text())      # on the Mac: {part of a cause or test name: lane}
+    except (OSError, ValueError):
+        fixers = {}
     steps = [(n, x) for n, x in sorted(lean.items()) if x["status"] != "green"]
     progs = [(n, x) for n, x in sorted(sbf_.items()) if x["status"] == "red"]
-    o.append(f"Not green: {len(steps)} whole-project steps, {len(emit_)} emit jobs, {len(progs)} programs, and {len(red)} gates with {len(by)} causes.")
+    o.append(f"Not green: {len(steps)} whole-project steps, {len(emit_)} emit jobs, {len(progs)} programs, and {len(red)} gates with {len(by)} causes; {len(late)} gates failed on artifacts older than their commit.")
     o += [f"  {x['status']} since {x['since'][:9]}: {n}, at {x['commit'][:9]}, {x['secs']}s  {x['host']}:{x['log']}" for n, x in steps]
     o += [f"  emit red since {x['since'][:9]}: {n}  hbox:{x['log']}" for n, x in sorted(emit_.items())]
     o += [f"  program red since {x['since'][:9]}: {n}  {x['log']}" for n, x in progs]
@@ -1281,7 +1323,11 @@ def render(states):
     for k, c in sorted(by.items(), key=lambda kc: -len(kc[1]["tests"])):
         x, w = c["x"], c["w"]
         o.append(f"  {len(c['tests'])} tests, {len(c['gates'])} gates, {x['status']} since {x['sincebatch']} ({str(x['since'])[:9]}): {w[2][:200]} [{w[1]}]")
-        o.append(f"      {w[0] or x['status']}; " + ", ".join(sorted(c["gates"])[:3]) + f"; {x['host']}:{x['log']}")
+        who = sorted({f for key, f in fixers.items() if key in k or key in w[2] or any(key in t for t in c["tests"])})
+        o.append(f"      fixer: {', '.join(who) or 'none yet'}; {w[0] or x['status']}; " + ", ".join(sorted(c["gates"])[:3]) + f"; {x['host']}:{x['log']}")
+    if late:
+        o.append("Failed on artifacts older than their commit, judged again when hbox has emitted:")
+        o += ["  " + " ".join(x["line"].split("\t")[1:5])[:120] + f": {x['commit'][:9]} on artifacts of {x['behind'][:9]}; {x['host']}:{x['log']}" for x in late]
     det = ["status\tcommit\tsecs\tpeak MiB\tslow\thost\tgate"]
     for x in sorted(g.values(), key=lambda x: -x["secs"]):
         det.append(f"{x['status']}\t{str(x['commit'])[:9]}\t{x['secs']}\t{x['peak']}\t{'slow' if x.get('slow') else ''}\t{x['host']}\t" + " ".join(x["line"].split("\t")))
