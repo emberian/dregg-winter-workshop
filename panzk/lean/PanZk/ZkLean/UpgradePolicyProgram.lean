@@ -73,8 +73,8 @@ def CompiledSemPred.ofSemM {Pub : Type} (P : Pub → Prop) (encodePub : Pub → 
   }
   have hfield : (SemReg.compile src).FieldSat w :=
     fieldSat_of_empty (SemReg.compile src) w
-      (by dsimp [src]; rw [hsrc]; exact hns)
-      (by dsimp [src]; rw [hsrc]; exact hbx)
+      (by rw [compile_nslot]; dsimp [src]; rw [hsrc]; exact hns)
+      (by rw [compile_bx]; dsimp [src]; rw [hsrc]; exact hbx)
   have href := compile_refines src (hcostEq ▸ hLo) (hcostEq ▸ hHi) w hsat hfield hen
   have hcarry : carryOf src w = [] := by
     have hnc : src.ncarry = 0 := by dsimp [src]; rw [hsrc]

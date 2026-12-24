@@ -73,16 +73,9 @@ theorem keys_add {st st' : RSt} (es : List Effect) (ks : List (Option TwistPort 
 theorem keys_stepOp (st : RSt) (op : SOp) :
     (stepOp st op).effects.filterMap effKey = (opKey op).toList ++ st.effects.filterMap effKey := by
   have M := fun l s => materialize_effects_eq l s
-  have A := fun l s => asMask_effects_eq l s
-  have I := fun l s => asId_effects_eq l s
   have E := fun l s => enable_effects_eq l s
   have L := fun l s => matList_effects_eq l s
   cases op
-  case shift a op =>
-    simp only [stepOp, opShift]
-    split
-    · rfl
-    · exact keys_add [] _ (M _ _) rfl
   case call c k a0 a1 cs adj =>
     exact keys_add [_] _ (by simp only [stepOp, opCall, callState, pushVal, M, L, E]; rfl) rfl
   case callRow0 c t a0 a1 cs =>
@@ -100,12 +93,8 @@ theorem keys_stepOp (st : RSt) (op : SOp) :
   case block c ins => exact keys_add [_] _ (by simp only [stepOp, opBlock, L]; rfl) rfl
   case twistRd p cell c a => exact keys_add [_] _ (by simp only [stepOp, opTwistRd, pushVal, M, E]; rfl) rfl
   case twistWr cell v => exact keys_add [_] _ (by simp only [stepOp, opTwistWr, M]; rfl) rfl
-  case and a b =>
-    simp only [stepOp, opAnd]
-    split <;> rfl
-  all_goals
-    exact keys_add [] _ (by simp only [stepOp, opOr, opAdd, opLtu, opZero, opBit0, opMux, opTrap,
-      trapState, pushVal, A, I, M]; rfl) rfl
+  case extLin | extMul | extFromWords | extToWords => rfl
+  all_goals exact keys_add [] _ (stepOp_silent st rfl) rfl
 
 theorem keys_stepX (sb : Nat) (p : RSt × XSt) (op : SOp) :
     (stepX sb p op).1.effects.filterMap effKey = (opKey op).toList ++ p.1.effects.filterMap effKey := by
@@ -116,27 +105,33 @@ theorem keys_stepX (sb : Nat) (p : RSt × XSt) (op : SOp) :
   case extToWords x => unfold stepX; split <;> rfl
   all_goals exact keys_stepOp p.1 _
 
-theorem keys_foldl (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt),
-    (ops.foldl (stepX sb) p).1.effects.filterMap effKey =
-      (ops.filterMap opKey).reverse ++ p.1.effects.filterMap effKey
+theorem keys_foldl (sb : Nat) : ∀ (ops : List COp) (p : RSt × XSt),
+    (ops.foldl (stepCOp sb) p).1.effects.filterMap effKey =
+      (ops.filterMap (COp.key opKey)).reverse ++ p.1.effects.filterMap effKey
   | [], _ => rfl
-  | op :: ops, p => by
-    rw [List.foldl_cons, keys_foldl sb ops, keys_stepX, ← List.append_assoc]
+  | .op op :: ops, p => by
+    rw [List.foldl_cons, keys_foldl sb ops]
+    show _ ++ (stepX sb p op).1.effects.filterMap effKey = _
+    rw [keys_stepX, ← List.append_assoc]
     congr 1
     cases h : opKey op with
-    | none => rw [List.filterMap_cons_none h]; simp
-    | some k => rw [List.filterMap_cons_some h]; simp
+    | none => rw [List.filterMap_cons_none (show COp.key opKey (.op op) = none from h)]; simp
+    | some k => rw [List.filterMap_cons_some (show COp.key opKey (.op op) = some k from h)]; simp
+  | .trapNz a :: ops, p => by
+    rw [List.foldl_cons, keys_foldl sb ops]
+    rfl
 
 /-- **A region whose operations are bracketed has bracketed accesses.** -/
 theorem twistWF_of_ops (src : SemSrc) (h : keyGo none (src.ops.filterMap opKey) = true) :
     twistWF (compile src).effects = true := by
-  have hr : (compile src).effects = (materialize (runOps src).status (runOps src)).2.effects.reverse := rfl
-  have hk := keys_foldl src.slotBase src.ops (initSt src.regionId src.cost src.ncarry, x0)
+  have hr : (compile src).effects = (sealStatus (runOps src)).2.effects.reverse := rfl
+  have hk := keys_foldl src.slotBase (tight src) (initSt src.regionId src.cost src.ncarry, x0)
   have hk' : (runOps src).effects.filterMap effKey = (src.ops.filterMap opKey).reverse := by
     refine Eq.trans hk ?_
+    rw [tight_keys opKey (fun o h => by cases o <;> first | rfl | (exact absurd h Bool.false_ne_true)) src]
     simp [initSt]
   unfold twistWF
-  rw [hr, materialize_effects_eq, wfGo_keys, List.filterMap_reverse, hk', List.reverse_reverse]
+  rw [hr, sealStatus_effects_eq, wfGo_keys, List.filterMap_reverse, hk', List.reverse_reverse]
   exact h
 
 #assert_std_axioms twistWF_of_ops

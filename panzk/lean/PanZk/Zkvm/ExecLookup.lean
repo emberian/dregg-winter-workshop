@@ -331,11 +331,11 @@ def wordVars (n : Nat) : Nat := Dsig.Piop.PointerLink.clog2 n
 open PanZk.Zkvm.SemVmRegionsEmit in
 /-- **`branch_even` has unconstrained lanes in its hiding data half.** Region 1 of
 `oblivious_branch_and_loop` has 11 words (`wv = 4`); run once (`lv = 0`) its hiding data half has
-`2^2` lanes, and the tiled system constrains `2^0`. Region 0 (`dispatch`) has 36 words
-(`wv = 6`): no free lane. -/
+`2^2` lanes, and the tiled system constrains `2^0`. Region 0 (`dispatch`) has 31 words
+(`wv = 5`): one free lane. -/
 theorem branch_even_zk_part_has_free_lane :
-    (obliviousBranchLoopBook.regions.map (fun r => r.circuit.numWords)).take 2 = [36, 11] ∧
-    wordVars 11 = 4 ∧ zkPartVars 0 (wordVars 11) = 2 ∧ zkPartVars 0 (wordVars 36) = 0 := by
+    (obliviousBranchLoopBook.regions.map (fun r => r.circuit.numWords)).take 2 = [31, 11] ∧
+    wordVars 11 = 4 ∧ zkPartVars 0 (wordVars 11) = 2 ∧ zkPartVars 0 (wordVars 31) = 1 := by
   decide +kernel
 
 /-- The forged trace of the hiding mode: `dispatch` (region 0) calls `branch_even` (region 1, which

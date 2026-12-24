@@ -25,25 +25,25 @@ theorem lookup_step (st : RSt) (op : SOp) (h : lookupOnly op = true) :
     (stepOp st op).effects.flatMap Effect.alignedPorts = st.effects.flatMap Effect.alignedPorts := by
   cases op
   case hashAl => cases h
-  case or | ltu | isZero | neZero => rfl
-  case and =>
-    simp only [stepOp, opAnd]
-    split <;> rfl
-  case shift =>
-    simp only [stepOp, opShift]
-    split <;> simp [pushVal, materialize_effects_eq]
+  case extLin | extMul | extFromWords | extToWords => rfl
+  case const | xor | not | and | or | shift | add | sub | ltu | isZero | neZero | bit0 | mux | trap | reserve => rw [stepOp_silent _ rfl]
   all_goals
-    simp [stepOp, opTrap, trapState, opAdd, opBit0, opMux, opRead, opAlloc, opHashRead, opHashAlloc,
+    simp [stepOp, opRead, opAlloc, opHashRead, opHashAlloc,
       opHash, opCall, callState, opLook, opPeek, opTread, opMul, opBlock, opTwistRd, opTwistWr,
       pushVal, pushVals, Effect.alignedPorts, materialize_effects_eq, matList_effects_eq, enable_effects_eq,
-      asId_effects_eq, asMask_effects_eq, List.foldl]
+      List.foldl]
 
-theorem lookup_fold (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt), ops.all lookupOnly = true →
-    (ops.foldl (stepX sb) p).1.effects.flatMap Effect.alignedPorts = p.1.effects.flatMap Effect.alignedPorts
+theorem lookup_fold (sb : Nat) : ∀ (ops : List COp) (p : RSt × XSt), ops.all (COp.holds lookupOnly) = true →
+    (ops.foldl (stepCOp sb) p).1.effects.flatMap Effect.alignedPorts = p.1.effects.flatMap Effect.alignedPorts
   | [], _, _ => rfl
-  | op :: ops, p, h => by
+  | .trapNz a :: ops, p, h => by
     rw [List.all_cons, Bool.and_eq_true] at h
     rw [List.foldl_cons, lookup_fold sb ops _ h.2]
+    rfl
+  | .op op :: ops, p, h => by
+    rw [List.all_cons, Bool.and_eq_true] at h
+    rw [List.foldl_cons, lookup_fold sb ops _ h.2]
+    show (stepX sb p op).1.effects.flatMap Effect.alignedPorts = _
     cases op
     case extLin | extFromWords => rfl
     case extMul => rfl
@@ -53,12 +53,12 @@ theorem lookup_fold (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt), ops.all 
 theorem no_aligned (src : SemSrc) (h : src.ops.all lookupOnly = true) :
     (compile src).alignedPorts = [] := by
   have h0 : (runOps src).effects.flatMap Effect.alignedPorts = [] :=
-    lookup_fold src.slotBase src.ops _ h
+    lookup_fold src.slotBase _ _ (tight_holds _ rfl src h)
   apply List.eq_nil_iff_forall_not_mem.mpr
   intro p hp
   obtain ⟨e, he, hp⟩ := List.mem_flatMap.mp hp
-  have he' : e ∈ (materialize (runOps src).status (runOps src)).2.effects := List.mem_reverse.mp he
-  rw [materialize_effects_eq] at he'
+  have he' : e ∈ (sealStatus (runOps src)).2.effects := List.mem_reverse.mp he
+  rw [sealStatus_effects_eq] at he'
   exact List.not_mem_nil (h0 ▸ (List.mem_flatMap.mpr ⟨e, he', hp⟩ :
     p ∈ (runOps src).effects.flatMap Effect.alignedPorts))
 

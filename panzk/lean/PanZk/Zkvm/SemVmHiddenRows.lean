@@ -83,13 +83,7 @@ theorem list_muls : ∀ vs : List WordLin, ∀ s : RSt, (matList vs s).2.muls = 
   | [], _ => rfl
   | v :: vs, s => (list_muls vs _).trans (mat_muls v s)
 
-theorem mask_muls (v : WordLin) (s : RSt) : (asMask v s).2.muls = s.muls := by
-  unfold asMask
-  split
-  · rfl
-  · split
-    · rfl
-    · exact mat_muls v s
+theorem mask_muls (v : WordLin) (s : RSt) : (asMask v s).2.muls = s.muls := (SemVmRefine.asMask_keep v s).2
 
 theorem id_muls (v : WordLin) (s : RSt) : (asId v s).2.muls = s.muls := by
   unfold asId
@@ -97,14 +91,9 @@ theorem id_muls (v : WordLin) (s : RSt) : (asId v s).2.muls = s.muls := by
   · rfl
   · exact mat_muls v s
 
-theorem enable_muls (v : WordLin) (s : RSt) : (enable v s).2.muls = s.muls := by
-  have h := mask_muls v s
-  unfold enable
-  generalize asMask v s = r at h ⊢
-  dsimp only
-  split
-  · exact (mat_muls _ _).trans h
-  · split <;> exact h
+theorem enable_muls (v : WordLin) (s : RSt) : (enable v s).2.muls = s.muls := (SemVmRefine.enable_keep v s).2
+
+theorem gate_muls (g : Gate) (a b : WordLin) (s : RSt) : (gate g a b s).2.muls = s.muls := (SemVmRefine.gate_keep g a b s).2
 
 theorem step_words (sb : Nat) (p : RSt × XSt) (op : SOp) (h : justWords op = true) :
     (stepX sb p op).1.muls = p.1.muls ∧ (stepX sb p op).2 = p.2 := by
@@ -115,28 +104,44 @@ theorem step_words (sb : Nat) (p : RSt × XSt) (op : SOp) (h : justWords op = tr
     split <;> simp [pushVal, mat_muls]
   case and =>
     simp only [stepX, stepOp, opAnd]
-    split <;> rfl
+    split <;> simp [pushVal, gate_muls]
+  case or =>
+    simp only [stepX, stepOp, opOr]
+    split <;> simp [pushVal, gate_muls]
+  case add | sub =>
+    simp only [stepX, stepOp, opAdd]
+    repeat' split
+    all_goals simp [pushVal, gate_muls, id_muls]
+  case isZero | neZero =>
+    simp only [stepX, stepOp, opZero]
+    split <;> simp [pushVal, gate_muls]
+  case mux =>
+    simp only [stepX, stepOp, opMux]
+    split <;> simp [pushVal, mask_muls]
   all_goals
-    simp [stepX, stepOp, opTrap, trapState, opAdd, opBit0, opMux, opRead, opAlloc, opHashRead, opHashAlloc,
+    simp [stepX, stepOp, opTrap, trapState, opLtu, opBit0, opRead, opAlloc, opHashRead, opHashAlloc,
       opHash, opHashAl, opCall, callState, opLook, opPeek, opTread, opTwistRd, opTwistWr, pushVal, pushVals,
-      mat_muls, mask_muls, list_muls, id_muls, enable_muls, List.foldl]
+      mat_muls, mask_muls, list_muls, gate_muls, enable_muls, List.foldl]
 
-theorem fold_words (sb : Nat) : ∀ ops : List SOp, ∀ p : RSt × XSt, ops.all justWords = true →
-    (ops.foldl (stepX sb) p).1.muls = p.1.muls ∧ (ops.foldl (stepX sb) p).2 = p.2
+theorem fold_words (sb : Nat) : ∀ ops : List COp, ∀ p : RSt × XSt, ops.all (COp.holds justWords) = true →
+    (ops.foldl (stepCOp sb) p).1.muls = p.1.muls ∧ (ops.foldl (stepCOp sb) p).2 = p.2
   | [], _, _ => ⟨rfl,rfl⟩
-  | op :: ops, p, h => by
+  | .op op :: ops, p, h => by
     rw [List.all_cons, Bool.and_eq_true] at h
     have a := step_words sb p op h.1
     have b := fold_words sb ops (stepX sb p op) h.2
     exact ⟨b.1.trans a.1, b.2.trans a.2⟩
+  | .trapNz a :: ops, p, h => by
+    rw [List.all_cons, Bool.and_eq_true] at h
+    exact fold_words sb ops (stepCOp sb p (.trapNz a)) h.2
 
 theorem justWords_sound (src : SemSrc) (h : src.ops.all justWords = true) :
     (compile src).circuit.mulRows = [] ∧ ∀ w, (compile src).FieldSat w := by
   have h0 : (run2 src).1.muls = [] ∧ (run2 src).2 = x0 :=
-    fold_words src.slotBase _ (initSt src.regionId src.cost src.ncarry, x0) h
+    fold_words src.slotBase _ (initSt src.regionId src.cost src.ncarry, x0) (tight_holds _ rfl src h)
   constructor
-  · change (materialize (run2 src).1.status (run2 src).1).2.muls.reverse = []
-    rw [mat_muls, h0.1]; rfl
+  · change (sealStatus (run2 src).1).2.muls.reverse = []
+    rw [(SemVmRefine.sealStatus_keep _).2, h0.1]; rfl
   · intro w
     apply fieldSat_of_empty
     · change (run2 src).2.nslot = 0

@@ -59,112 +59,53 @@ def _root_.PanZk.Zkvm.SemVmRegionsEmit.SOp.anchorEff : SOp → Option AnchorEff
   | .callRow0 .. => some (.call false)
   | _ => none
 
-private theorem materialize_effects (l : WordLin) (st : RSt) :
-    (materialize l st).2.effects = st.effects := by
-  unfold materialize
-  split
-  · rfl
-  · split <;> rfl
-
-private theorem asMask_effects (c : WordLin) (st : RSt) :
-    (asMask c st).2.effects = st.effects := by
-  unfold asMask
-  split
-  · rfl
-  · split
-    · rfl
-    · exact materialize_effects c st
-
-private theorem asId_effects (l : WordLin) (st : RSt) :
-    (asId l st).2.effects = st.effects := by
-  unfold asId
-  split
-  · rfl
-  · exact materialize_effects l st
-
-private theorem matList_effects : ∀ (ls : List WordLin) (st : RSt),
-    (matList ls st).2.effects = st.effects
-  | [], _ => rfl
-  | l :: ls, st => (matList_effects ls _).trans (materialize_effects l st)
-
-private theorem enable_effects (c : WordLin) (st : RSt) :
-    (enable c st).2.effects = st.effects := by
-  unfold enable
-  have h1 := asMask_effects c st
-  generalize asMask c st = r1 at h1 ⊢
-  obtain ⟨m, s1⟩ := r1
-  dsimp only at h1 ⊢
-  split
-  · exact (materialize_effects _ _).trans h1
-  · split <;> exact h1
-
 private theorem stepOp_anchorEff (st : RSt) (op : SOp) :
     (stepOp st op).effects.filterMap Effect.anchorEff =
       op.anchorEff.toList ++ st.effects.filterMap Effect.anchorEff := by
   cases op
-  case const | xor | not | or | ltu | isZero | neZero | extLin | extMul | extFromWords | extToWords =>
-    rfl
-  case and a b =>
-    dsimp only [stepOp, opAnd]
-    split <;> rfl
-  case trap c =>
-    simp [stepOp, opTrap, trapState, asMask_effects, materialize_effects, SOp.anchorEff]
-  case shift a sh =>
-    dsimp only [stepOp, opShift]
-    cases bareWord? (val st a) with
-    | some _ => rfl
-    | none => simp [pushVal, materialize_effects, SOp.anchorEff]
-  case add a b =>
-    simp [stepOp, opAdd, pushVal, asId_effects, SOp.anchorEff]
-  case sub a b =>
-    simp [stepOp, opAdd, pushVal, asId_effects, SOp.anchorEff]
+  case extLin | extMul | extFromWords | extToWords => rfl
+  case const | xor | not | and | or | shift | add | sub | ltu | isZero | neZero | bit0 | mux | trap | reserve => rw [stepOp_silent _ rfl]; rfl
   case mul a b =>
-    simp [stepOp, opMul, pushVal, List.filterMap, Effect.anchorEff, materialize_effects, SOp.anchorEff]
-  case bit0 a =>
-    simp [stepOp, opBit0, pushVal, asMask_effects, SOp.anchorEff]
-  case mux m t f =>
-    simp [stepOp, opMux, pushVal, asMask_effects, SOp.anchorEff]
+    simp [stepOp, opMul, pushVal, List.filterMap, Effect.anchorEff, materialize_effects_eq, SOp.anchorEff]
   case consRead c p =>
-    simp [stepOp, opRead, pushVal, List.filterMap, Effect.anchorEff, materialize_effects, enable_effects,
+    simp [stepOp, opRead, pushVal, List.filterMap, Effect.anchorEff, materialize_effects_eq, enable_effects_eq,
       SOp.anchorEff]
   case consAlloc c f s =>
-    simp [stepOp, opAlloc, pushVal, List.filterMap, Effect.anchorEff, materialize_effects, enable_effects,
+    simp [stepOp, opAlloc, pushVal, List.filterMap, Effect.anchorEff, materialize_effects_eq, enable_effects_eq,
       SOp.anchorEff]
   case hashRead c p =>
-    simp [stepOp, opHashRead, pushVal, List.filterMap, Effect.anchorEff, materialize_effects, enable_effects,
+    simp [stepOp, opHashRead, pushVal, List.filterMap, Effect.anchorEff, materialize_effects_eq, enable_effects_eq,
       SOp.anchorEff]
   case hashAlloc c v0 v1 v2 v3 =>
-    simp [stepOp, opHashAlloc, pushVal, List.filterMap, Effect.anchorEff, matList_effects, enable_effects,
+    simp [stepOp, opHashAlloc, pushVal, List.filterMap, Effect.anchorEff, matList_effects_eq, enable_effects_eq,
       SOp.anchorEff]
   case hash c ins =>
-    simp [stepOp, opHash, pushVal, List.filterMap, Effect.anchorEff, matList_effects, enable_effects,
+    simp [stepOp, opHash, pushVal, List.filterMap, Effect.anchorEff, matList_effects_eq, enable_effects_eq,
       SOp.anchorEff]
   case call c k a0 a1 cs adj =>
-    simp [stepOp, opCall, pushVal, callState, Effect.anchorEff, materialize_effects,
-      matList_effects, enable_effects, SOp.anchorEff]
+    simp [stepOp, opCall, pushVal, callState, Effect.anchorEff, materialize_effects_eq,
+      matList_effects_eq, enable_effects_eq, SOp.anchorEff]
   case callRow0 c src a0 a1 cs =>
-    simp [stepOp, opCall, pushVal, callState, Effect.anchorEff, materialize_effects,
-      matList_effects, enable_effects, SOp.anchorEff]
+    simp [stepOp, opCall, pushVal, callState, Effect.anchorEff, materialize_effects_eq,
+      matList_effects_eq, enable_effects_eq, SOp.anchorEff]
   case hashAl ins nout =>
-    simp [stepOp, opHashAl, List.filterMap, Effect.anchorEff, matList_effects, SOp.anchorEff]
+    simp [stepOp, opHashAl, List.filterMap, Effect.anchorEff, matList_effects_eq, SOp.anchorEff]
   case look c src pos a0 a1 cs =>
-    simp [stepOp, opLook, pushVals, Effect.anchorEff, materialize_effects, matList_effects,
-      enable_effects, SOp.anchorEff]
+    simp [stepOp, opLook, pushVals, Effect.anchorEff, materialize_effects_eq, matList_effects_eq,
+      enable_effects_eq, SOp.anchorEff]
   case peek c src pos n =>
-    simp [stepOp, opPeek, pushVals, Effect.anchorEff, materialize_effects, enable_effects,
+    simp [stepOp, opPeek, pushVals, Effect.anchorEff, materialize_effects_eq, enable_effects_eq,
       SOp.anchorEff]
   case tread c key tbl pos n =>
-    simp [stepOp, opTread, pushVals, List.filterMap, Effect.anchorEff, materialize_effects, enable_effects,
+    simp [stepOp, opTread, pushVals, List.filterMap, Effect.anchorEff, materialize_effects_eq, enable_effects_eq,
       SOp.anchorEff]
   case block c ins =>
-    simp [stepOp, opBlock, List.filterMap, Effect.anchorEff, matList_effects, SOp.anchorEff]
+    simp [stepOp, opBlock, List.filterMap, Effect.anchorEff, matList_effects_eq, SOp.anchorEff]
   case twistRd p cell c a =>
-    simp [stepOp, opTwistRd, pushVal, List.filterMap, Effect.anchorEff, materialize_effects, enable_effects,
+    simp [stepOp, opTwistRd, pushVal, List.filterMap, Effect.anchorEff, materialize_effects_eq, enable_effects_eq,
       SOp.anchorEff]
   case twistWr cell v =>
-    simp [stepOp, opTwistWr, List.filterMap, Effect.anchorEff, materialize_effects, SOp.anchorEff]
-  case reserve n =>
-    simp [stepOp, SOp.anchorEff]
+    simp [stepOp, opTwistWr, List.filterMap, Effect.anchorEff, materialize_effects_eq, SOp.anchorEff]
 
 private theorem stepX_anchorEff (sb : Nat) (p : RSt × XSt) (op : SOp) :
     (stepX sb p op).1.effects.filterMap Effect.anchorEff =
@@ -180,23 +121,31 @@ private theorem stepX_anchorEff (sb : Nat) (p : RSt × XSt) (op : SOp) :
     | none => simp [fieldRow, List.filterMap, Effect.anchorEff, SOp.anchorEff]
   | _ => exact stepOp_anchorEff p.1 _
 
-private theorem foldl_stepX_anchorEff (sb : Nat) :
-    ∀ (ops : List SOp) (p : RSt × XSt),
-      (ops.foldl (stepX sb) p).1.effects.filterMap Effect.anchorEff =
-        (ops.filterMap SOp.anchorEff).reverse ++ p.1.effects.filterMap Effect.anchorEff
+private theorem foldl_stepCOp_anchorEff (sb : Nat) :
+    ∀ (ops : List COp) (p : RSt × XSt),
+      (ops.foldl (stepCOp sb) p).1.effects.filterMap Effect.anchorEff =
+        (ops.filterMap (COp.key SOp.anchorEff)).reverse ++ p.1.effects.filterMap Effect.anchorEff
   | [], _ => rfl
-  | op :: ops, p => by
-    rw [List.foldl_cons, foldl_stepX_anchorEff sb ops _, stepX_anchorEff sb p op, List.filterMap_cons]
-    cases op.anchorEff <;> simp
+  | .op op :: ops, p => by
+    rw [List.foldl_cons, foldl_stepCOp_anchorEff sb ops _]
+    show _ ++ (stepX sb p op).1.effects.filterMap Effect.anchorEff = _
+    rw [stepX_anchorEff sb p op, ← List.append_assoc]
+    congr 1
+    cases h : op.anchorEff with
+    | none => rw [List.filterMap_cons_none (show COp.key SOp.anchorEff (.op op) = none from h)]; simp
+    | some k => rw [List.filterMap_cons_some (show COp.key SOp.anchorEff (.op op) = some k from h)]; simp
+  | .trapNz a :: ops, p => by
+    rw [List.foldl_cons, foldl_stepCOp_anchorEff sb ops _]
+    rfl
 
 /-- **The compiled effects the gate reads are the operations'**, one for each call, static read
 and read by position, in program order. -/
 theorem compile_anchorEff (src : SemSrc) :
     (compile src).effects.filterMap Effect.anchorEff = src.ops.filterMap SOp.anchorEff := by
-  have h1 : (compile src).effects = (materialize (runOps src).status (runOps src)).2.effects.reverse := rfl
-  rw [h1, List.filterMap_reverse, materialize_effects]
+  have h1 : (compile src).effects = (sealStatus (runOps src)).2.effects.reverse := rfl
+  rw [h1, List.filterMap_reverse, sealStatus_effects_eq]
   unfold runOps run2
-  rw [foldl_stepX_anchorEff src.slotBase src.ops _]
+  rw [foldl_stepCOp_anchorEff src.slotBase _ _, tight_keys SOp.anchorEff (fun o h => by cases o <;> first | rfl | (exact absurd h Bool.false_ne_true)) src]
   simp [initSt]
 
 /-! ## 2. Peeked sources, shift readers and adjacent ports from the operations -/

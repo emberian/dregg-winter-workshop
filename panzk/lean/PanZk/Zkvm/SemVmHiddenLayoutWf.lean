@@ -402,9 +402,9 @@ theorem bookFits_ports {b : SemBook} (h : bookFits b = true) {s : SemSrc} (hs : 
 
 /-- A lane has its two epilogue words after `fuel_out`. -/
 theorem fuelOut_le_numWords (src : SemSrc) : (compile src).fuelOutWord + 2 ≤ (compile src).circuit.numWords := by
-  show (materialize (run2 src).1.status (run2 src).1).2.next + 2 ≤
-    (if (run2 src).2.nslot = 0 then (materialize (run2 src).1.status (run2 src).1).2.next + 2
-      else max ((materialize (run2 src).1.status (run2 src).1).2.next + 2)
+  show (sealStatus (run2 src).1).2.next + 2 ≤
+    (if (run2 src).2.nslot = 0 then (sealStatus (run2 src).1).2.next + 2
+      else max ((sealStatus (run2 src).1).2.next + 2)
         (src.slotBase + 8 * 2 ^ SemReg.clog2 (run2 src).2.nslot))
   split
   · exact Nat.le_refl _

@@ -645,7 +645,7 @@ theorem semRegionC_no_slots {α : SemTy} (regionId : Nat) (name : String) (cost 
   let r := (SemM.toSP prog).run { nvals := 2 + ncarry, nexts := 0, ops := [] }
   let src0 : SemSrc := { regionId, name, cost, ops := r.2.ops.reverse, ret := r.1, slotBase := 0, ncarry }
   have hx : SemReg.runX src0 = x0 := by
-    unfold SemReg.runX SemReg.run2
+    unfold SemReg.runX
     exact foldl_stepX_x0_of_noField 0 src0.ops hnof _
   have hns : (SemReg.runX src0).nslot = 0 := by rw [hx]; rfl
   have hbx : (SemReg.runX src0).bx = [] := by rw [hx]; rfl

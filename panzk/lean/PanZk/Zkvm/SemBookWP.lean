@@ -3453,7 +3453,7 @@ theorem prove_sembook_compiled_ports_sound
     hSat hLook hAdj hStatic hArena hLookHash hAl hTab lRoot hlRoot hEn
   obtain ⟨hsrc, hsatRoot, _⟩ := hSat lRoot hlRoot
   obtain ⟨h1, h64⟩ := checkBookCosts_sound hCosts lRoot.1 hsrc
-  obtain ⟨hmono, _⟩ := fold_sim2 lRoot.2 lRoot.1.slotBase hEn lRoot.1.ops
+  obtain ⟨hmono, _⟩ := fold_sim2 lRoot.2 lRoot.1.slotBase hEn (tight lRoot.1)
     (initSt lRoot.1.regionId lRoot.1.cost lRoot.1.ncarry, x0) (inv_init _ _ _ h1 h64)
   obtain ⟨_, hs, hg, _⟩ := compile_inv lRoot.1 h1 h64 lRoot.2 hsatRoot
   have hpre : RowsSat (preambleRows lRoot.1.regionId lRoot.1.cost) lRoot.2 :=

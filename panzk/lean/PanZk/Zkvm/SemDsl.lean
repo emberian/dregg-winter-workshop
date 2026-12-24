@@ -2246,7 +2246,7 @@ theorem semRegionC_no_slots {α : SemTy} (regionId : Nat) (name : String) (cost 
   let r := (SemM.toSP prog).run { nvals := 2 + ncarry, nexts := 0, ops := [] }
   let src0 : SemSrc := { regionId, name, cost, ops := r.2.ops.reverse, ret := r.1, slotBase := 0, ncarry }
   have hx : SemReg.runX src0 = x0 := by
-    unfold SemReg.runX SemReg.run2
+    unfold SemReg.runX
     exact foldl_stepX_x0_of_noField 0 src0.ops hnof _
   have hns : (SemReg.runX src0).nslot = 0 := by rw [hx]; rfl
   have hbx : (SemReg.runX src0).bx = [] := by rw [hx]; rfl
@@ -2402,8 +2402,8 @@ theorem SemM.compiled_region_wp {α : SemTy} (regionId : Nat) (name : String) (c
   have hcost_eq : src.cost = cost := by rw [hsrc']
   have hfield : (SemReg.compile src).FieldSat w :=
     fieldSat_of_empty (SemReg.compile src) w
-      (by rw [hsrc']; exact hns)
-      (by rw [hsrc']; exact hbx)
+      (by rw [compile_nslot, hsrc']; exact hns)
+      (by rw [compile_bx, hsrc']; exact hbx)
   have href := compile_refines src (hcost_eq ▸ h1) (hcost_eq ▸ h64) w hsat hfield hen
   have hcarry : carryOf src w = [] := by simp [carryOf, hncarry]
   rw [hcarry] at href
@@ -2917,8 +2917,8 @@ theorem compiled_showcase_circuit_sound (w : Nat → BitVec 64)
     change (SemM.region 0 "vault_dispatch" 2 vaultDispatchProg).cost < 2 ^ 64; rw [hsrc]; decide
   have hfield : (SemReg.compile vaultDispatchSrc).FieldSat w :=
     fieldSat_of_empty (SemReg.compile vaultDispatchSrc) w
-      (by show (SemReg.runX (SemM.region 0 "vault_dispatch" 2 vaultDispatchProg)).nslot = 0; rw [hsrc]; exact hns)
-      (by show (SemReg.runX (SemM.region 0 "vault_dispatch" 2 vaultDispatchProg)).bx = []; rw [hsrc]; exact hbx)
+      (by rw [compile_nslot]; show (SemReg.runX (SemM.region 0 "vault_dispatch" 2 vaultDispatchProg)).nslot = 0; rw [hsrc]; exact hns)
+      (by rw [compile_bx]; show (SemReg.runX (SemM.region 0 "vault_dispatch" 2 vaultDispatchProg)).bx = []; rw [hsrc]; exact hbx)
   have href := compile_refines vaultDispatchSrc h1 h64 w hsat hfield hen
   have hcarry : carryOf vaultDispatchSrc w = [] := by
     have hnc : vaultDispatchSrc.ncarry = 0 := by

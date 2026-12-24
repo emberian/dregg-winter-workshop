@@ -21,8 +21,10 @@ between the region's effects, and reads every port and layout word from the arti
    over value ids, authored with the `SP` monad; Lean loops unroll at authoring time). A value is
    a `WordLin`: constants, `xor`, `not` and one shift of a word cost nothing, and a word is
    committed only for the output of a nonlinear row, an oracle, or a port coordinate (memoized per
-   value). Booleans are masks (all-zero or all-one, `IsMaskV`), and a comparison is one scan word
-   (`borrowRow`). Every effect (call, arena read, arena allocation, hash, multiplication) names its
+   value). A nonlinear row is a gate of its operands (`Gate`), and the same gate of the same operands
+   is one word (`gate`). Booleans are masks (all-zero or all-one, `IsMaskV`), and a comparison is one
+   scan word (`borrowRow`). A test that only stops the lane has no word of its own: the scan that makes
+   it is the next `ok` (`stopRow`; `tight` finds these in the source). Every effect (call, arena read, arena allocation, hash, multiplication) names its
    enable, input and oracle words; a disabled effect's oracles are pinned (`pinRow`). Theorems:
    `SemReg.preamble_rows_sound`, `SemReg.compile_epilogue_sound`,
    `SemReg.compile_calls_fuel_strict`, `SemReg.compile_call_en`, `SemReg.compile_disabled`, all
@@ -402,6 +404,38 @@ theorem isMask_notC {x : WordLin} (hx : x.isMask = true) : x.notC.isMask = true 
 
 theorem isMask_sar (i : Nat) : (WordLin.shift i (.sar 63)).isMask = true := by
   simp [WordLin.isMask, WordLin.shift]
+
+/-- `sar 63` of a form of unshifted words, term by term. -/
+def spread (l : WordLin) : WordLin :=
+  ⟨if l.constWord.getLsbD 63 then BitVec.allOnes 64 else 0#64, l.terms.map fun t => (t.1, .sar 63)⟩
+
+theorem isMask_spread (l : WordLin) : (spread l).isMask = true := by
+  unfold spread WordLin.isMask
+  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, List.all_eq_true, List.mem_map]
+  refine ⟨by split <;> simp, ?_⟩
+  rintro t ⟨u, _, rfl⟩
+  rfl
+
+theorem spread_eval {l : WordLin} (h : l.allIdB = true) (w : Nat → BitVec 64) :
+    (spread l).eval w = (l.eval w).sshiftRight 63 := by
+  have hid := allIdB_allId h
+  obtain ⟨c, ts⟩ := l
+  have hxor : ∀ a b : BitVec 64, (a ^^^ b).sshiftRight 63 = a.sshiftRight 63 ^^^ b.sshiftRight 63 :=
+    fun a b => BitVec.sshiftRight_xor_distrib a b 63
+  have go : ∀ (ts : List (Nat × ShiftOp)) (a : BitVec 64), (∀ t ∈ ts, t.2 = .id) →
+      (ts.map fun t => (t.1, ShiftOp.sar 63)).foldl (fun acc t => acc ^^^ t.2.eval (w t.1)) (a.sshiftRight 63) =
+        (ts.foldl (fun acc t => acc ^^^ t.2.eval (w t.1)) a).sshiftRight 63 := by
+    intro ts
+    induction ts with
+    | nil => exact fun _ _ => rfl
+    | cons t ts ih =>
+      intro a ht
+      simp only [List.map_cons, List.foldl_cons]
+      rw [ht t List.mem_cons_self, eval_sar63, ← hxor]
+      exact ih _ fun u hu => ht u (List.mem_cons_of_mem _ hu)
+  have := go ts c hid
+  rw [sar63_eq_mask c] at this
+  exact this
 
 /-- `RowsSat rows w`: every row holds. -/
 def RowsSat (rows : List WordAndRow) (w : Nat → BitVec 64) : Prop := ∀ r ∈ rows, r.Sat w
@@ -1116,12 +1150,10 @@ def CellsAt (w : Nat → BitVec 64) (ptr : Nat) (cells : List (Nat × Nat × Nat
   ∀ (i : Nat) (c : Nat × Nat × Nat), cells[i]? = some c → w c.1 = w ptr ^^^ BitVec.ofNat 64 i
 
 /-- What an effect's rows give at an assignment: the enable is a mask set only in an enabled lane,
-a disabled effect's oracles hold their disabled values, and an enabled call names a callee fuel
-below the lane's. -/
+and a disabled effect's oracles hold their disabled values. -/
 def EffOk (w : Nat → BitVec 64) : Effect → Prop
   | .call p => EnOk w p.en ∧
-      (w p.en = 0#64 → w p.ret = 0#64 ∧ w p.fuelOut = w p.fuelIn ∧ w p.status = 0#64) ∧
-      (w p.en = BitVec.allOnes 64 → (w p.fuelIn).toNat < (w wFuelIn).toNat)
+      (w p.en = 0#64 → w p.ret = 0#64 ∧ w p.fuelOut = w p.fuelIn ∧ w p.status = 0#64)
   | .read en _ f s => EnOk w en ∧ (w en = 0#64 → w f = 0#64 ∧ w s = 0#64)
   | .alloc en ptr cells => EnOk w en ∧ (w en = 0#64 → w ptr = 0#64) ∧ CellsAt w ptr cells
   | .hash en _ outs => EnOk w en ∧ (w en = 0#64 → ∀ o ∈ outs, w o = 0#64)
@@ -1136,22 +1168,34 @@ def EffOk (w : Nat → BitVec 64) : Effect → Prop
       w (twT cell) = ((w en >>> 1) &&& w a) ^^^ ((~~~(w en)) <<< 63)
   | .twistWr cell v => w (twInc cell) = ~~~((w (twT cell)).sshiftRight 63) &&& (w (twRv cell) ^^^ w v)
 
+/-- Every enabled call that got less fuel than its lane returned no more than it got. No row of the
+caller says so: it is true of the callee's lane (`compile_fuel_le`), and `SemVmRefine.book_sound`
+proves it of all lanes at once, by induction on the fuel a lane starts with. -/
+def CallsReturn (w : Nat → BitVec 64) (es : List Effect) : Prop :=
+  ∀ p, Effect.call p ∈ es → w p.en = BitVec.allOnes 64 → (w p.fuelIn).toNat < (w wFuelIn).toNat →
+    (w p.fuelOut).toNat ≤ (w p.fuelIn).toNat
+
+theorem CallsReturn.tail {w : Nat → BitVec 64} {es fs : List Effect} (h : CallsReturn w (es ++ fs)) :
+    CallsReturn w fs := fun p hp => h p (List.mem_append_right _ hp)
+
 /-- What an enabled call or static read says of the running fuel `f` of every later point of its
-lane: a call's reply `fuel_out` is at least `f` (the running fuel only falls), a static read's
-lane ended with more fuel than `f` (it ran before), and the lane paid its own cost (its fuel scan
-is clear). Both make the records a lane reads a finite derivation (`SemVmRefine.book_sound`). -/
+lane: a call got less fuel than its lane and its reply `fuel_out` is at least `f` (the running fuel
+only falls), a static read's lane ended with more fuel than `f` (it ran before), and the lane paid
+its own cost (its fuel scan is clear). They make the records a lane reads a finite derivation
+(`SemVmRefine.book_sound`). -/
 def FuelAfter (w : Nat → BitVec 64) (f : BitVec 64) : Effect → Prop
   | .call p => w p.en = BitVec.allOnes 64 →
-      f.toNat ≤ (w p.fuelOut).toNat ∧ (w wFuelScan).sshiftRight 63 = 0#64
+      f.toNat ≤ (w p.fuelOut).toNat ∧ (w wFuelScan).sshiftRight 63 = 0#64 ∧
+        (w p.fuelIn).toNat < (w wFuelIn).toNat
   | .look p => w p.en = BitVec.allOnes 64 →
       f.toNat < ((p.vals.map w).getD 4 0#64).toNat ∧ (w wFuelScan).sshiftRight 63 = 0#64
   | _ => True
 
 theorem FuelAfter.mono {w : Nat → BitVec 64} {f g : BitVec 64} {e : Effect} (h : FuelAfter w f e)
-    (hle : g.toNat ≤ f.toNat) : FuelAfter w g e := by
+    (hle : (w wFuelScan).sshiftRight 63 = 0#64 → g.toNat ≤ f.toNat) : FuelAfter w g e := by
   cases e with
-  | call p => exact fun hen => ⟨Nat.le_trans hle (h hen).1, (h hen).2⟩
-  | look p => exact fun hen => ⟨Nat.lt_of_le_of_lt hle (h hen).1, (h hen).2⟩
+  | call p => exact fun hen => ⟨Nat.le_trans (hle (h hen).2.1) (h hen).1, (h hen).2⟩
+  | look p => exact fun hen => ⟨Nat.lt_of_le_of_lt (hle (h hen).2) (h hen).1, (h hen).2⟩
   | _ => trivial
 
 instance : Repr BinExt320 := ⟨fun x _ => repr (x.1.map (·.val))⟩
@@ -1584,6 +1628,156 @@ theorem mem_hashPorts {r : CompiledSemRegion} {p : Port} :
     · exact ⟨_, he, by simp [Effect.hashPorts]⟩
     · exact ⟨_, he, by simp [Effect.hashPorts]⟩
 
+/-! ### Gates: the rows whose word is a function of two forms -/
+
+/-- A row that commits one word from two forms: their AND, OR, the borrow scan of their difference,
+their sum or their difference. -/
+inductive Gate where
+  | and | or | bor | add | sub
+  deriving DecidableEq, Repr
+
+namespace Gate
+
+def row : Gate → WordLin → WordLin → Nat → WordAndRow
+  | .and, a, b, d => ⟨a, b, WordLin.word d⟩
+  | .or, a, b, d => ⟨a.notC, b.notC, (WordLin.word d).notC⟩
+  | .bor, a, b, d => borrowRow a b d
+  | .add, a, b, d => add64Row a b d false
+  | .sub, a, b, d => add64Row a b.notC d true
+
+/-- What the committed word is. -/
+def Holds : Gate → BitVec 64 → BitVec 64 → BitVec 64 → Prop
+  | .and, a, b, c => c = a &&& b
+  | .or, a, b, c => c = a ||| b
+  | .bor, a, b, c => Borrow64Eq a b c
+  | .add, a, b, c => c = a + b
+  | .sub, a, b, c => c = a - b
+
+/-- The operands an addition's row takes: unshifted words. -/
+def Takes : Gate → WordLin → WordLin → Prop
+  | .add, a, b | .sub, a, b => a.AllId ∧ b.AllId
+  | _, _, _ => True
+
+def comm : Gate → Bool
+  | .and | .or | .add => true
+  | _ => false
+
+theorem holds_comm {g : Gate} (h : g.comm = true) {a b c : BitVec 64} (hc : g.Holds a b c) : g.Holds b a c := by
+  cases g <;> simp only [comm, Bool.false_eq_true] at h
+  · exact hc.trans (BitVec.and_comm _ _)
+  · exact hc.trans (BitVec.or_comm _ _)
+  · exact hc.trans (BitVec.add_comm _ _)
+
+theorem or_of_not {x a b : BitVec 64} (h : ~~~a &&& ~~~b = ~~~x) : x = a ||| b := by
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
+  have := congrArg (fun v => v.getLsbD i) h
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or, hi, decide_true, Bool.true_and] at this ⊢
+  revert this
+  cases x.getLsbD i <;> cases a.getLsbD i <;> cases b.getLsbD i <;> decide
+
+theorem row_sound {g : Gate} {a b : WordLin} (ht : g.Takes a b) {d : Nat} {w : Nat → BitVec 64}
+    (h : (g.row a b d).Sat w) : g.Holds (a.eval w) (b.eval w) (w d) := by
+  cases g
+  · have := (WordAndRow.sat_iff _ w).mp h
+    simpa [Holds, row] using this.symm
+  · have := (WordAndRow.sat_iff _ w).mp h
+    simp only [row, WordLin.eval_notC, WordLin.eval_word] at this
+    exact or_of_not this
+  · exact borrowRow_sat h
+  · exact add64Row_false_sound ht.1 ht.2 d w h
+  · exact sub64Row_sound ht.1 ht.2 d w h
+
+end Gate
+
+/-- Bit 0 of a mask form, as a word that is `0` or `1`. -/
+def lowBit (l : WordLin) : WordLin := (l.andC? 1#64).getD WordLin.zero
+
+theorem lowBit_eval {l : WordLin} (h : l.isMask = true) (w : Nat → BitVec 64) :
+    (lowBit l).eval w = l.eval w &&& 1#64 := by
+  have hs : ∀ ts : List (Nat × ShiftOp), (∀ t ∈ ts, t.2 = .sar 63) → ∃ r, mapOps? (ShiftOp.andC? 1#64) ts = some r := by
+    intro ts
+    induction ts with
+    | nil => exact fun _ => ⟨[], rfl⟩
+    | cons t ts ih =>
+      intro ht
+      obtain ⟨r, hr⟩ := ih fun u hu => ht u (List.mem_cons_of_mem _ hu)
+      exact ⟨(t.1, .srl 63) :: r, by simp [mapOps?, hr, ht t List.mem_cons_self, ShiftOp.andC?]⟩
+  obtain ⟨r, hr⟩ := hs _ (isMask_parts h).2
+  have he : l.andC? 1#64 = some ⟨l.constWord &&& 1#64, r⟩ := by
+    unfold WordLin.andC?
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), hr]; rfl
+  rw [lowBit, he]
+  exact WordLin.andC?_eval he w
+
+/-- `ok` and the test of `a` in one word: the OR-scan of `a` started at `~ok`. Its bit 63 is set when
+`ok` is clear or `a` is not zero, so `~sar 63` of it is the next `ok` of a lane that stops at `a ≠ 0`. -/
+def stopRow (ok a : WordLin) (c : Nat) : WordAndRow :=
+  let s := (WordLin.shift c (.sll 1)).xorC (lowBit ok.notC)
+  ⟨a, a.xorC s, s.xorC (WordLin.word c)⟩
+
+theorem stopRow_sat {ok a : WordLin} (hm : ok.isMask = true) {c : Nat} {w : Nat → BitVec 64}
+    (h : (stopRow ok a c).Sat w) :
+    ((WordLin.shift c (.sar 63)).notC).eval w = if a.eval w = 0#64 then ok.eval w else 0#64 := by
+  have hO := isMask_eval hm w
+  have h' : a.eval w &&& (a.eval w ^^^ ((w c <<< 1) ^^^ (~~~(ok.eval w) &&& 1#64))) =
+      ((w c <<< 1) ^^^ (~~~(ok.eval w) &&& 1#64)) ^^^ w c := by
+    have := (WordAndRow.sat_iff _ w).mp h
+    simpa only [stopRow, WordLin.eval_xorC, WordLin.eval_shift, eval_sll1, WordLin.eval_word,
+      lowBit_eval (isMask_notC hm), WordLin.eval_notC] using this
+  rw [WordLin.eval_notC, WordLin.eval_shift, eval_sar63]
+  generalize a.eval w = x at h' ⊢
+  generalize ok.eval w = o at h' hO ⊢
+  generalize w c = y at h' ⊢
+  have h1 : ∀ i, (1#64 : BitVec 64).getLsbD i = decide (i = 0) := fun i => by simp [BitVec.getLsbD_one]
+  have hb : ∀ i, i < 64 → y.getLsbD i = (x.getLsbD i || (if i = 0 then !o.getLsbD 0 else y.getLsbD (i - 1))) := by
+    intro i hi
+    have := congrArg (fun v => v.getLsbD i) h'
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_not, h1, hi,
+      decide_true, Bool.true_and] at this
+    by_cases h0 : i = 0
+    · subst h0
+      revert this
+      simp only [Nat.lt_one_iff, decide_true, Bool.not_true, Bool.false_and, ↓reduceIte, Bool.and_true]
+      cases x.getLsbD 0 <;> cases y.getLsbD 0 <;> cases o.getLsbD 0 <;> decide
+    · revert this
+      simp only [Nat.lt_one_iff, h0, decide_false, Bool.not_false, Bool.true_and, ↓reduceIte, Bool.and_false, Bool.xor_false]
+      cases x.getLsbD i <;> cases y.getLsbD i <;> cases y.getLsbD (i - 1) <;> decide
+  have sar : ∀ v : BitVec 64, v.getLsbD 63 = true → v.sshiftRight 63 = BitVec.allOnes 64 := by
+    intro v hv; rw [sar63_eq_mask, hv]; rfl
+  have sar' : ∀ v : BitVec 64, v.getLsbD 63 = false → v.sshiftRight 63 = 0#64 := by
+    intro v hv; rw [sar63_eq_mask, hv]; rfl
+  have up : ∀ i j, i ≤ j → j < 64 → y.getLsbD i = true → y.getLsbD j = true := by
+    intro i j hij
+    induction hij with
+    | refl => exact fun _ h => h
+    | step hle ih =>
+      rename_i m
+      intro hj hi
+      rw [hb _ hj, ite_eq_right (by omega), Nat.succ_sub_one, ih (by omega) hi, Bool.or_true]
+  by_cases hx : x = 0#64
+  · rw [ite_eq_left hx]
+    subst hx
+    have all : ∀ i, i < 64 → y.getLsbD i = !o.getLsbD 0 := by
+      intro i
+      induction i with
+      | zero => intro h; rw [hb 0 h]; simp
+      | succ k ih => intro h; rw [hb _ h, ite_eq_right (by omega), Nat.add_sub_cancel, ih (by omega)]; simp
+    rcases hO with rfl | rfl
+    · rw [sar y (by rw [all 63 (by omega)]; decide)]; decide
+    · rw [sar' y (by rw [all 63 (by omega)]; decide)]; decide
+  · rw [ite_eq_right hx]
+    obtain ⟨i, hi, hxi⟩ : ∃ i, i < 64 ∧ x.getLsbD i = true := by
+      apply Classical.byContradiction
+      intro hn
+      apply hx
+      apply BitVec.eq_of_getLsbD_eq; intro i hi
+      rw [BitVec.getLsbD_zero]
+      cases hxi : x.getLsbD i with
+      | false => rfl
+      | true => exact absurd ⟨i, hi, hxi⟩ hn
+    rw [sar y (up i 63 (by omega) (by omega) (by rw [hb i hi, hxi, Bool.true_or]))]
+    decide
+
 namespace SemReg
 
 structure RSt where
@@ -1592,24 +1786,32 @@ structure RSt where
   muls : List IntMul64Row
   env : List WordLin
   mat : List (WordLin × Nat)
-  ens : List (WordLin × WordLin × Nat)
+  /-- The gates committed so far, by their operands. -/
+  memo : List (Gate × WordLin × WordLin × Nat)
   ok : WordLin
+  /-- The XOR of the calls' statuses and the preamble's out-of-fuel bit. -/
   status : WordLin
+  /-- The mask of "a trap has run": the XOR of `ok` before and after each trap. -/
+  trapped : WordLin
   fuel : WordLin
   effects : List Effect
 
+/-- The status at an assignment: the calls' and the preamble's, and `2` once a trap has run. -/
+def RSt.statusV (st : RSt) (w : Nat → BitVec 64) : BitVec 64 := st.status.eval w ^^^ (st.trapped.eval w &&& 2#64)
+
 /-- The invariant of the compiler. -/
 def Inv (cost : Nat) (st : RSt) : Prop :=
-  st.ok.isMask = true ∧ (∀ e ∈ st.ens, e.1.isMask = true ∧ e.2.1.isMask = true) ∧
+  st.ok.isMask = true ∧ st.trapped.isMask = true ∧
   ∀ w, RowsSat st.rows w →
     (IsMaskV (w wEn) ∧
       (w wFuelScan).sshiftRight 63 = (if (w wFuelIn).toNat < cost then BitVec.allOnes 64 else 0#64)) ∧
     (∀ m ∈ st.mat, w m.2 = m.1.eval w) ∧
-    (∀ e ∈ st.ens, w e.2.2 = (e.1.eval w &&& e.2.1.eval w)) ∧
-    (st.ok.eval w = BitVec.allOnes 64 ↔ (w wEn = BitVec.allOnes 64 ∧ st.status.eval w = 0#64)) ∧
-    (st.ok.eval w = BitVec.allOnes 64 →
-      (st.fuel.eval w).toNat < (w wFuelIn).toNat ∧ (w wFuelScan).sshiftRight 63 = 0#64) ∧
-    (∀ e ∈ st.effects, EffOk w e ∧ FuelAfter w (st.fuel.eval w) e)
+    (∀ e ∈ st.memo, e.1.Holds (e.2.1.eval w) (e.2.2.1.eval w) (w e.2.2.2)) ∧
+    (st.ok.eval w = BitVec.allOnes 64 ↔ (w wEn = BitVec.allOnes 64 ∧ st.statusV w = 0#64)) ∧
+    ((st.ok.eval w = BitVec.allOnes 64 → (w wFuelScan).sshiftRight 63 = 0#64) ∧
+      (CallsReturn w st.effects → (w wFuelScan).sshiftRight 63 = 0#64 →
+        (st.fuel.eval w).toNat < (w wFuelIn).toNat)) ∧
+    (∀ e ∈ st.effects, EffOk w e ∧ (CallsReturn w st.effects → FuelAfter w (st.fuel.eval w) e))
 
 variable {cost : Nat}
 
@@ -1617,28 +1819,30 @@ variable {cost : Nat}
 structure Grow (s s' : RSt) : Prop where
   rows : ∀ r ∈ s.rows, r ∈ s'.rows
   mat : ∀ m ∈ s.mat, m ∈ s'.mat
-  ens : ∀ e ∈ s.ens, e ∈ s'.ens
+  memo : ∀ e ∈ s.memo, e ∈ s'.memo
   ok : s'.ok = s.ok
   status : s'.status = s.status
+  trapped : s'.trapped = s.trapped
   fuel : s'.fuel = s.fuel
   effects : s'.effects = s.effects
 
-theorem Grow.refl (s : RSt) : Grow s s := ⟨fun _ h => h, fun _ h => h, fun _ h => h, rfl, rfl, rfl, rfl⟩
+theorem Grow.refl (s : RSt) : Grow s s := ⟨fun _ h => h, fun _ h => h, fun _ h => h, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem Grow.trans {a b c : RSt} (h1 : Grow a b) (h2 : Grow b c) : Grow a c :=
-  ⟨fun r h => h2.rows r (h1.rows r h), fun m h => h2.mat m (h1.mat m h), fun e h => h2.ens e (h1.ens e h),
-   h2.ok.trans h1.ok, h2.status.trans h1.status, h2.fuel.trans h1.fuel, h2.effects.trans h1.effects⟩
+  ⟨fun r h => h2.rows r (h1.rows r h), fun m h => h2.mat m (h1.mat m h), fun e h => h2.memo e (h1.memo e h),
+   h2.ok.trans h1.ok, h2.status.trans h1.status, h2.trapped.trans h1.trapped, h2.fuel.trans h1.fuel, h2.effects.trans h1.effects⟩
 
 theorem RowsSat.mono {s s' : RSt} (h : Grow s s') {w : Nat → BitVec 64} (hw : RowsSat s'.rows w) :
     RowsSat s.rows w := fun r hr => hw r (h.rows r hr)
 
 /-- Adding rows, words and values (and nothing the invariant speaks of) keeps it. -/
 theorem inv_of_rows {s s' : RSt} (hinv : Inv cost s) (hr : ∀ r ∈ s.rows, r ∈ s'.rows) (hmat : s'.mat = s.mat)
-    (hens : s'.ens = s.ens) (hok : s'.ok = s.ok) (hst : s'.status = s.status) (hf : s'.fuel = s.fuel)
-    (he : s'.effects = s.effects) : Inv cost s' := by
+    (hmemo : s'.memo = s.memo) (hok : s'.ok = s.ok) (hst : s'.status = s.status) (htr : s'.trapped = s.trapped)
+    (hf : s'.fuel = s.fuel) (he : s'.effects = s.effects) : Inv cost s' := by
   obtain ⟨h1, h2, h3⟩ := hinv
-  refine ⟨hok ▸ h1, hens ▸ h2, fun w hw => ?_⟩
-  rw [hmat, hens, hok, hst, hf, he]
+  refine ⟨hok ▸ h1, htr ▸ h2, fun w hw => ?_⟩
+  unfold RSt.statusV
+  rw [hmat, hmemo, hok, hst, htr, hf, he]
   exact h3 w (fun r hrr => hw r (hr r hrr))
 
 def alloc (st : RSt) : Nat × RSt := (st.next, { st with next := st.next + 1 })
@@ -1678,7 +1882,7 @@ theorem addMat_spec (l : WordLin) (st : RSt) (hinv : Inv cost st) :
   obtain ⟨h1, h2, h3⟩ := hinv
   have hg : Grow st (addMat l st).2 :=
     ⟨fun _ h => List.mem_cons_of_mem _ h, fun _ h => List.mem_cons_of_mem _ h, fun _ h => h,
-      rfl, rfl, rfl, rfl⟩
+      rfl, rfl, rfl, rfl, rfl⟩
   have hrow : ∀ w, RowsSat (addMat l st).2.rows w → w (addMat l st).1 = l.eval w := by
     intro w hw
     have := (WordAndRow.sat_eqLin_iff _ _ w).mp (hw _ List.mem_cons_self)
@@ -1716,31 +1920,78 @@ theorem materialize_spec (l : WordLin) (st : RSt) (hinv : Inv cost st) :
       exact (hinv.2.2 w hw).2.1 m hmem
     · exact addMat_spec l st hinv
 
-/-- A condition as a mask: a mask form is kept, a constant becomes the mask of its bit 0, and
-anything else costs a word `t = c << 63` whose `sar 63` is the mask of bit 0. -/
+/-- A condition as a mask: a mask form is kept, and a constant becomes the mask of its bit 0. Otherwise
+the bit is moved to bit 63 (`WordLin.topForm?`), where `sar 63` spreads it: for free when every term
+has it there already (`srl 63` of a scan), else for one word, which `materialize` remembers. -/
 def asMask (c : WordLin) (st : RSt) : WordLin × RSt :=
   if c.isMask then (c, st)
-  else if c.terms = [] then
-    (WordLin.const (if c.constWord.getLsbD 0 then BitVec.allOnes 64 else 0#64), st)
   else
-    let r := materialize c st
-    let t := r.2.next
-    (WordLin.shift t (.sar 63),
-      { r.2 with next := t + 1,
-                 rows := WordAndRow.eqLin (WordLin.word t) (WordLin.shift r.1 (.sll 63)) :: r.2.rows })
+    let k := WordLin.const (if c.constWord.getLsbD 0 then BitVec.allOnes 64 else 0#64)
+    match c.topForm? with
+    | some t =>
+      if t.allIdB then ((spread t).xorC k, st)
+      else
+        let r := materialize t st
+        ((WordLin.shift r.1 (.sar 63)).xorC k, r.2)
+    | none =>
+      let r := materialize c st
+      let t := materialize (WordLin.shift r.1 (.sll 63)) r.2
+      (WordLin.shift t.1 (.sar 63), t.2)
+
+theorem isMask_bitC (b : Bool) : (WordLin.const (if b then BitVec.allOnes 64 else 0#64)).isMask = true := by
+  cases b <;> decide
 
 theorem asMask_spec (c : WordLin) (st : RSt) (hinv : Inv cost st) :
     Inv cost (asMask c st).2 ∧ Grow st (asMask c st).2 ∧ (asMask c st).1.isMask = true := by
   unfold asMask
   split
   · rename_i h; exact ⟨hinv, Grow.refl _, h⟩
-  · split
-    · refine ⟨hinv, Grow.refl _, ?_⟩
-      split <;> simp [WordLin.isMask, WordLin.const]
+  · dsimp only
+    split
+    · split
+      · exact ⟨hinv, Grow.refl _, isMask_xorC (isMask_spread _) (isMask_bitC _)⟩
+      · obtain ⟨h1, h2, _⟩ := materialize_spec _ st hinv
+        exact ⟨h1, h2, isMask_xorC (isMask_sar _) (isMask_bitC _)⟩
     · obtain ⟨h1, h2, _⟩ := materialize_spec c st hinv
-      refine ⟨inv_of_rows h1 (fun r h => List.mem_cons_of_mem _ h) rfl rfl rfl rfl rfl rfl,
-        h2.trans ⟨fun r h => List.mem_cons_of_mem _ h, fun _ h => h, fun _ h => h, rfl, rfl, rfl, rfl⟩,
-        isMask_sar _⟩
+      obtain ⟨h3, h4, _⟩ := materialize_spec (WordLin.shift (materialize c st).1 (.sll 63)) _ h1
+      exact ⟨h3, h2.trans h4, isMask_sar _⟩
+
+/-- **The mask is the condition's bit 0, spread.** -/
+theorem asMask_eval (c : WordLin) (st : RSt) (hinv : Inv cost st) (w : Nat → BitVec 64)
+    (hr : RowsSat (asMask c st).2.rows w) :
+    (asMask c st).1.eval w = if (c.eval w).getLsbD 0 then BitVec.allOnes 64 else 0#64 := by
+  unfold asMask at hr ⊢
+  split at hr
+  · rename_i h
+    rw [ite_eq_left h]
+    rcases isMask_eval h w with e | e <;> rw [e] <;> decide
+  · rename_i h
+    rw [ite_eq_right h]
+    dsimp only at hr ⊢
+    have fin : ∀ (t : WordLin) (v : BitVec 64), c.topForm? = some t → v.getLsbD 63 = (t.eval w).getLsbD 63 →
+        v.sshiftRight 63 ^^^ (if c.constWord.getLsbD 0 then BitVec.allOnes 64 else 0#64) =
+          if (c.eval w).getLsbD 0 then BitVec.allOnes 64 else 0#64 := by
+      intro t v ht hv
+      rw [← WordLin.topForm?_eval ht w, sar63_eq_mask, hv]
+      cases c.constWord.getLsbD 0 <;> cases (t.eval w).getLsbD 63 <;> decide
+    split at hr
+    · rename_i t ht
+      split at hr
+      · rename_i hid
+        simp only [hid, ↓reduceIte]
+        rw [WordLin.eval_xorC, WordLin.eval_const, spread_eval hid]
+        exact fin t _ ht rfl
+      · rename_i hid
+        simp only [hid, ↓reduceIte, Bool.false_eq_true]
+        rw [WordLin.eval_xorC, WordLin.eval_const, WordLin.eval_shift, eval_sar63]
+        exact fin t _ ht (by rw [(materialize_spec t st hinv).2.2 w hr])
+    · rename_i ht
+      simp only
+      obtain ⟨h1, _, h2⟩ := materialize_spec c st hinv
+      obtain ⟨_, h4, h5⟩ := materialize_spec (WordLin.shift (materialize c st).1 (.sll 63)) _ h1
+      rw [WordLin.eval_shift, eval_sar63, h5 w hr, WordLin.eval_shift, eval_sll63, h2 w (RowsSat.mono h4 hr),
+        sar63_eq_mask, BitVec.getLsbD_shiftLeft]
+      simp
 
 /-- An operand of an addition: unshifted words only (`add64Row` shifts it). -/
 def asId (l : WordLin) (st : RSt) : WordLin × RSt :=
@@ -1769,8 +2020,62 @@ theorem matList_spec : ∀ (ls : List WordLin) (st : RSt), Inv cost st →
     obtain ⟨h3, h4⟩ := matList_spec ls _ h1
     exact ⟨h3, h2.trans h4⟩
 
-/-- The enable of an effect under condition `c`: `ok & c`, one word per distinct `(ok, c)`
-(memoized), or the materialized `ok` itself when `c` is true. Returns the word and its mask form. -/
+def findGate (memo : List (Gate × WordLin × WordLin × Nat)) (g : Gate) (a b : WordLin) : Option Nat :=
+  (memo.find? fun e => e.1 == g && e.2.1 == a && e.2.2.1 == b).map (·.2.2.2)
+
+/-- The word that already holds gate `g` of `a` and `b`, in either order when the gate commutes. -/
+def seen (memo : List (Gate × WordLin × WordLin × Nat)) (g : Gate) (a b : WordLin) : Option Nat :=
+  match findGate memo g a b with
+  | some n => some n
+  | none => if g.comm then findGate memo g b a else none
+
+/-- The word of gate `g` of `a` and `b`: the one committed before for the same operands, else a fresh
+word and its row. -/
+def gate (g : Gate) (a b : WordLin) (st : RSt) : Nat × RSt :=
+  match seen st.memo g a b with
+  | some n => (n, st)
+  | none => (st.next, { st with next := st.next + 1, rows := g.row a b st.next :: st.rows,
+                                memo := (g, a, b, st.next) :: st.memo })
+
+theorem findGate_mem {memo : List (Gate × WordLin × WordLin × Nat)} {g : Gate} {a b : WordLin} {n : Nat}
+    (h : findGate memo g a b = some n) : (g, a, b, n) ∈ memo := by
+  obtain ⟨e, he, rfl⟩ := Option.map_eq_some_iff.mp h
+  have hm := List.mem_of_find?_eq_some he
+  have hp := List.find?_some he
+  simp only [Bool.and_eq_true, beq_iff_eq] at hp
+  obtain ⟨g', a', b', n'⟩ := e
+  obtain ⟨⟨rfl, rfl⟩, rfl⟩ := hp
+  exact hm
+
+theorem gate_spec (g : Gate) (a b : WordLin) (ht : g.Takes a b) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (gate g a b st).2 ∧ Grow st (gate g a b st).2 ∧
+      ∀ w, RowsSat (gate g a b st).2.rows w → g.Holds (a.eval w) (b.eval w) (w (gate g a b st).1) := by
+  unfold gate
+  split
+  · rename_i n hn
+    refine ⟨hinv, Grow.refl _, fun w hw => ?_⟩
+    unfold seen at hn
+    split at hn
+    · rename_i hf; cases hn
+      exact (hinv.2.2 w hw).2.2.1 _ (findGate_mem hf)
+    · split at hn
+      · rename_i hc
+        exact Gate.holds_comm hc ((hinv.2.2 w hw).2.2.1 _ (findGate_mem hn))
+      · cases hn
+  · have hrow : ∀ w, RowsSat (g.row a b st.next :: st.rows) w → g.Holds (a.eval w) (b.eval w) (w st.next) :=
+      fun w hw => Gate.row_sound ht (hw _ List.mem_cons_self)
+    refine ⟨⟨hinv.1, hinv.2.1, fun w hw => ?_⟩, ⟨fun _ h => List.mem_cons_of_mem _ h, fun _ h => h,
+      fun _ h => List.mem_cons_of_mem _ h, rfl, rfl, rfl, rfl, rfl⟩, hrow⟩
+    obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hinv.2.2 w (fun r hr => hw r (List.mem_cons_of_mem _ hr))
+    refine ⟨a1, a2, ?_, a4, a5, a6⟩
+    intro e he
+    rcases List.mem_cons.mp he with rfl | he'
+    · exact hrow w hw
+    · exact a3 e he'
+
+/-- The enable of an effect under condition `c`: the AND of `ok` and `c` (a gate, so one word per
+distinct `(ok, c)`), or the materialized `ok` itself when `c` is true. Returns the word and its mask
+form. -/
 def enable (c : WordLin) (st : RSt) : (Nat × WordLin) × RSt :=
   let r1 := asMask c st
   let m := r1.1
@@ -1779,12 +2084,8 @@ def enable (c : WordLin) (st : RSt) : (Nat × WordLin) × RSt :=
     let r2 := materialize s1.ok s1
     ((r2.1, s1.ok), r2.2)
   else
-    match s1.ens.find? (fun e => e.1 == s1.ok && e.2.1 == m) with
-    | some e => ((e.2.2, WordLin.shift e.2.2 (.sar 63)), s1)
-    | none =>
-      let e := s1.next
-      ((e, WordLin.shift e (.sar 63)),
-        { s1 with next := e + 1, rows := ⟨s1.ok, m, WordLin.word e⟩ :: s1.rows, ens := (s1.ok, m, e) :: s1.ens })
+    let r2 := gate .and s1.ok m s1
+    ((r2.1, WordLin.shift r2.1 (.sar 63)), r2.2)
 
 /-- What an enable gives: its mask form, the word equal to it, and that it is set only when `ok` is. -/
 def EnFact (st : RSt) (en : Nat) (enL : WordLin) (s' : RSt) : Prop :=
@@ -1803,53 +2104,18 @@ theorem enable_spec (c : WordLin) (st : RSt) (hinv : Inv cost st) :
   split
   · obtain ⟨h1, h2, h3⟩ := materialize_spec s1.ok s1 hi1
     refine ⟨h1, hg1.trans h2, hi1.1, fun w hw => ⟨h3 w hw, fun h => by rw [← hok]; exact h⟩⟩
-  · split
-    · rename_i e he
-      have hmem := List.mem_of_find?_eq_some he
-      have hp := List.find?_some he
-      simp only [Bool.and_eq_true, beq_iff_eq] at hp
-      refine ⟨hi1, hg1, isMask_sar _, fun w hw => ?_⟩
-      obtain ⟨_, _, a3, _, _, _⟩ := hi1.2.2 w hw
-      have he3 := a3 e hmem
-      have hmo : IsMaskV (e.1.eval w) := isMask_eval (hi1.2.1 e hmem).1 w
-      have hmm : IsMaskV (e.2.1.eval w) := isMask_eval (hi1.2.1 e hmem).2 w
-      have hmask : IsMaskV (w e.2.2) := he3 ▸ isMaskV_and hmo hmm
-      simp only [WordLin.eval_shift, eval_sar63, sar63_of_mask hmask]
-      refine ⟨by simp, fun h => ?_⟩
-      rw [← hok, ← hp.1]
-      rw [he3] at h
-      rcases hmo with h0 | h0
-      · rw [h0, BitVec.zero_and] at h; exact absurd h (by decide)
-      · exact h0
-    · obtain ⟨h1, h2, h3⟩ := hi1
-      have hrow : ∀ w, RowsSat (⟨s1.ok, m, WordLin.word s1.next⟩ :: s1.rows) w →
-          w s1.next = s1.ok.eval w &&& m.eval w := by
-        intro w hw
-        have := (WordAndRow.sat_iff _ w).mp (hw _ List.mem_cons_self)
-        simpa using this.symm
-      refine ⟨⟨h1, ?_, fun w hw => ?_⟩, ?_, isMask_sar _, fun w hw => ?_⟩
-      · intro e he
-        rcases List.mem_cons.mp he with rfl | he'
-        · exact ⟨h1, hm1⟩
-        · exact h2 e he'
-      · obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w (fun r hr => hw r (List.mem_cons_of_mem _ hr))
-        refine ⟨a1, a2, ?_, a4, a5, a6⟩
-        intro e he
-        rcases List.mem_cons.mp he with rfl | he'
-        · exact hrow w hw
-        · exact a3 e he'
-      · exact hg1.trans ⟨fun _ h => List.mem_cons_of_mem _ h, fun _ h => h, fun _ h => List.mem_cons_of_mem _ h,
-          rfl, rfl, rfl, rfl⟩
-      · have he3 := hrow w hw
-        have hmo : IsMaskV (s1.ok.eval w) := isMask_eval h1 w
-        have hmask : IsMaskV (w s1.next) := he3 ▸ isMaskV_and hmo (isMask_eval hm1 w)
-        simp only [WordLin.eval_shift, eval_sar63, sar63_of_mask hmask]
-        refine ⟨by simp, fun h => ?_⟩
-        rw [← hok]
-        rw [he3] at h
-        rcases hmo with h0 | h0
-        · rw [h0, BitVec.zero_and] at h; exact absurd h (by decide)
-        · exact h0
+  · obtain ⟨h1, h2, h3⟩ := gate_spec .and s1.ok m trivial s1 hi1
+    refine ⟨h1, hg1.trans h2, isMask_sar _, fun w hw => ?_⟩
+    have he3 : w (gate .and s1.ok m s1).1 = s1.ok.eval w &&& m.eval w := h3 w hw
+    have hmo : IsMaskV (s1.ok.eval w) := isMask_eval hi1.1 w
+    have hmask : IsMaskV (w (gate .and s1.ok m s1).1) := he3 ▸ isMaskV_and hmo (isMask_eval hm1 w)
+    simp only [WordLin.eval_shift, eval_sar63, sar63_of_mask hmask, true_and]
+    intro h
+    rw [← hok]
+    rw [he3] at h
+    rcases hmo with h0 | h0
+    · rw [h0, BitVec.zero_and] at h; exact absurd h (by decide)
+    · exact h0
 
 /-- An enable is a mask word set only in an enabled lane. -/
 theorem enOk_of {st s' : RSt} {en : Nat} {enL : WordLin} (hinv : Inv cost st) (hf : EnFact st en enL s')
@@ -1865,11 +2131,11 @@ theorem en_zero {st s' s'' : RSt} {en : Nat} {enL : WordLin} (hf : EnFact st en 
   rw [← (hf.2 w (RowsSat.mono hg hw)).1]; exact h0
 
 theorem inv_pushVal {s : RSt} (l : WordLin) (h : Inv cost s) : Inv cost (pushVal l s) :=
-  inv_of_rows h (fun _ h => h) rfl rfl rfl rfl rfl rfl
+  inv_of_rows h (fun _ h => h) rfl rfl rfl rfl rfl rfl rfl
 
 theorem inv_plain {s : RSt} (h : Inv cost s) (rs : List WordAndRow) (n : Nat) (muls : List IntMul64Row) :
     Inv cost { s with next := n, rows := rs ++ s.rows, muls := muls } :=
-  inv_of_rows h (fun _ h => List.mem_append_right _ h) rfl rfl rfl rfl rfl rfl
+  inv_of_rows h (fun _ h => List.mem_append_right _ h) rfl rfl rfl rfl rfl rfl rfl
 
 theorem inv_effect {s : RSt} (hinv : Inv cost s) (rs : List WordAndRow) (es : List Effect) (n : Nat)
     (muls : List IntMul64Row) (hok : ∀ w, RowsSat (rs ++ s.rows) w → ∀ e ∈ es, EffOk w e)
@@ -1878,63 +2144,73 @@ theorem inv_effect {s : RSt} (hinv : Inv cost s) (rs : List WordAndRow) (es : Li
   obtain ⟨h1, h2, h3⟩ := hinv
   refine ⟨h1, h2, fun w hw => ?_⟩
   obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w (fun r hr => hw r (List.mem_append_right _ hr))
-  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  refine ⟨a1, a2, a3, a4, ⟨a5.1, fun hr => a5.2 hr.tail⟩, fun e he => ?_⟩
   rcases List.mem_append.mp he with he | he
-  · exact ⟨hok w hw e he, hnf e he w _⟩
-  · exact a6 e he
+  · exact ⟨hok w hw e he, fun _ => hnf e he w _⟩
+  · exact ⟨(a6 e he).1, fun hr => (a6 e he).2 hr.tail⟩
 
 /-- `a & b`: one word, or none when one side is a constant that leaves a linear form
-(`WordLin.andFuse?`: the all-ones guard of a region's top level, a comparison read as a bit). -/
+(`WordLin.andFuse?`: the all-ones guard of a region's top level, a comparison read as a bit, a half of
+a word). -/
 def opAnd (a b : WordLin) (st : RSt) : RSt :=
   match a.andFuse? b with
   | some l => pushVal l st
-  | none =>
-    let d := st.next
-    pushVal (WordLin.word d) { st with next := d + 1, rows := [⟨a, b, WordLin.word d⟩] ++ st.rows }
+  | none => let r := gate .and a b st; pushVal (WordLin.word r.1) r.2
 
 def opOr (a b : WordLin) (st : RSt) : RSt :=
-  let d := st.next
-  pushVal (WordLin.word d)
-    { st with next := d + 1, rows := [⟨a.notC, b.notC, (WordLin.word d).notC⟩] ++ st.rows }
+  match a.notC.andFuse? b.notC with
+  | some l => pushVal l.notC st
+  | none => let r := gate .or a b st; pushVal (WordLin.word r.1) r.2
 
+/-- A shift: a form when it composes with the form's own shifts (`WordLin.shiftC?`), else a shift of
+the committed value. -/
 def opShift (a : WordLin) (op : ShiftOp) (st : RSt) : RSt :=
-  match bareWord? a with
-  | some i => pushVal (WordLin.shift i op) st
+  match a.shiftC? op with
+  | some l => pushVal l st
   | none =>
     let r := materialize a st
     pushVal (WordLin.shift r.1 op) r.2
 
-/-- `a + b` (`sub = false`) or `a - b` (`sub = true`): one word. -/
+/-- `a + b` (`sub = false`) or `a - b` (`sub = true`): one word, or none for constants and a zero. -/
 def opAdd (sub : Bool) (a b : WordLin) (st : RSt) : RSt :=
-  let r1 := asId a st
-  let r2 := asId b r1.2
-  let s := r2.2
-  let d := s.next
-  pushVal (WordLin.word d)
-    { s with next := d + 1,
-             rows := [if sub then add64Row r1.1 r2.1.notC d true else add64Row r1.1 r2.1 d false] ++ s.rows }
+  if b = WordLin.zero then pushVal a st
+  else if a.terms = [] ∧ b.terms = [] then
+    pushVal (WordLin.const (if sub then a.constWord - b.constWord else a.constWord + b.constWord)) st
+  else if sub = false ∧ a = WordLin.zero then pushVal b st
+  else
+    let r1 := asId a st
+    let r2 := asId b r1.2
+    let r := gate (if sub then .sub else .add) r1.1 r2.1 r2.2
+    pushVal (WordLin.word r.1) r.2
 
 /-- `a < b` (unsigned) as a mask: the borrow scan of `a - b`. -/
 def opLtu (a b : WordLin) (st : RSt) : RSt :=
-  let c := st.next
-  pushVal (WordLin.shift c (.sar 63)) { st with next := c + 1, rows := [borrowRow a b c] ++ st.rows }
+  let r := gate .bor a b st
+  pushVal (WordLin.shift r.1 (.sar 63)) r.2
 
-/-- `a ≠ 0` (`neg = false`) or `a = 0` (`neg = true`) as a mask: the OR-scan of `a`. -/
+/-- `a ≠ 0` (`neg = false`) or `a = 0` (`neg = true`) as a mask: `a` itself when it is a mask, else the
+OR-scan of `a`. -/
 def opZero (neg : Bool) (a : WordLin) (st : RSt) : RSt :=
-  let c := st.next
-  let m := WordLin.shift c (.sar 63)
-  pushVal (if neg then m.notC else m) { st with next := c + 1, rows := [borrowRow WordLin.zero a c] ++ st.rows }
+  if a.isMask then pushVal (if neg then a.notC else a) st
+  else
+    let r := gate .bor WordLin.zero a st
+    let m := WordLin.shift r.1 (.sar 63)
+    pushVal (if neg then m.notC else m) r.2
 
 /-- The mask of bit 0 of `a`. -/
 def opBit0 (a : WordLin) (st : RSt) : RSt :=
   let r := asMask a st
   pushVal r.1 r.2
 
+/-- `m ? t : f`: one word, or none when `m & (t ^ f)` is a form. -/
 def opMux (m t f : WordLin) (st : RSt) : RSt :=
   let r := asMask m st
-  let s := r.2
-  let d := s.next
-  pushVal (WordLin.word d) { s with next := d + 1, rows := [muxRow r.1 t f d] ++ s.rows }
+  match r.1.andFuse? (t.xorC f) with
+  | some l => pushVal (l.xorC f) r.2
+  | none =>
+    let s := r.2
+    let d := s.next
+    pushVal (WordLin.word d) { s with next := d + 1, rows := [muxRow r.1 t f d] ++ s.rows }
 
 def opMul (a b : WordLin) (st : RSt) : RSt :=
   let r1 := materialize a st
@@ -2006,57 +2282,31 @@ def opHash (c : WordLin) (ins : List WordLin) (st : RSt) : RSt :=
     { s with next := n + 4, rows := outs.map (fun o => pinRow r1.1.2 o WordLin.zero) ++ s.rows,
              muls := s.muls, effects := [Effect.hash r1.1.1 r2.1 outs] ++ s.effects }
 
-/-- A committed `ok` word: the row `o = l` with `l` a mask form makes `o` a mask, so `o`'s
-`sar 63` form evaluates to `l` as well. -/
-theorem okWord_sat {l : WordLin} (hl : l.isMask = true) {o : Nat} {w : Nat → BitVec 64}
-    (h : (WordAndRow.eqLin (WordLin.word o) l).Sat w) :
-    w o = l.eval w ∧ (WordLin.shift o (.sar 63)).eval w = l.eval w := by
-  have ho : w o = l.eval w := by simpa using (WordAndRow.sat_eqLin_iff _ _ w).mp h
-  refine ⟨ho, ?_⟩
-  rw [WordLin.eval_shift, eval_sar63, ho, sar63_of_mask (isMask_eval hl w)]
-
-/-- The state after a call's rows (see `opCall`). The new `ok` mask is committed as the word
-`s.next + 5`, so later enables and the epilogue read one word instead of the XOR of every check
-before them. -/
+/-- The state after a call's rows (see `opCall`): the reply's three words and one scan. -/
 def callState (s : RSt) (en kw a0w a1w fw : Nat) (cw : List Nat) (adj : Bool) (enL : WordLin)
     (row0 : Option Nat := none) : RSt :=
-  { s with next := s.next + 6,
+  { s with next := s.next + 4,
            rows := [pinRow enL s.next WordLin.zero, pinRow enL (s.next + 1) (WordLin.word fw),
                     pinRow enL (s.next + 2) WordLin.zero,
-                    borrowRow (WordLin.word fw) (WordLin.word (s.next + 1)) (s.next + 3),
-                    WordAndRow.eqLin (WordLin.shift (s.next + 3) (.srl 63)) WordLin.zero,
-                    borrowRow WordLin.zero (WordLin.word (s.next + 2)) (s.next + 4),
-                    WordAndRow.eqLin (WordLin.word (s.next + 5))
-                      (s.ok.xorC (WordLin.shift (s.next + 4) (.sar 63)))] ++ s.rows,
-           mat := (WordLin.shift (s.next + 5) (.sar 63), s.next + 5) :: s.mat,
+                    stopRow s.ok (WordLin.word (s.next + 2)) (s.next + 3)] ++ s.rows,
            effects := [Effect.call ⟨en, kw, a0w, a1w, fw, s.next, s.next + 1, s.next + 2, cw, adj, row0⟩] ++ s.effects,
-           ok := WordLin.shift (s.next + 5) (.sar 63),
+           ok := (WordLin.shift (s.next + 3) (.sar 63)).notC,
            status := s.status.xorC (WordLin.word (s.next + 2)),
            fuel := WordLin.word (s.next + 1) }
 
-/-- `w i & 2` of a mask word `i`, as a linear form: `(w i >>> 62) ^ (w i >>> 63)`. -/
-def maskTwo (i : Nat) : WordLin := (WordLin.shift i (.srl 62)).xorC (WordLin.shift i (.srl 63))
-
-theorem maskTwo_eval {i : Nat} {w : Nat → BitVec 64} (h : IsMaskV (w i)) :
-    (maskTwo i).eval w = w i &&& 2#64 := by
-  rw [maskTwo, WordLin.eval_xorC, WordLin.eval_shift, WordLin.eval_shift]
-  rcases h with h | h <;> rw [h] <;> decide
-
-/-- The state after a trap's row (see `opTrap`), with `o` the word of `s.ok` and `m` the trap's
-condition: the new `ok` mask `ok & ~m` is the word `s.next`. The trap runs exactly when the two
-`ok` words differ, so its status `2` is `(o ^ s.next) & 2`, linear in them, and the statuses of
-traps with no call between them telescope to their first and last `ok`. -/
-def trapState (s : RSt) (o : Nat) (m : WordLin) : RSt :=
+/-- The state after a trap's row (see `opTrap`), `m` the trap's condition: the new `ok` mask `ok & ~m`
+is the word `s.next`. -/
+def trapState (s : RSt) (m : WordLin) : RSt :=
   { s with next := s.next + 1,
            rows := [⟨s.ok, m.notC, WordLin.word s.next⟩] ++ s.rows,
            mat := (WordLin.shift s.next (.sar 63), s.next) :: s.mat,
            ok := WordLin.shift s.next (.sar 63),
-           status := (s.status.xorC (maskTwo o)).xorC (maskTwo s.next) }
+           trapped := (s.trapped.xorC s.ok).xorC (WordLin.shift s.next (.sar 63)) }
 
 /-- A call: three oracle words (`ret0`, `fuel_out`, `status`) pinned to `(0, fuel, 0)` when the
-port is disabled, one borrow scan for `fuel_out ≤ fuel`, one OR-scan of `status`. The running
-fuel becomes `fuel_out`, the status `status ^ child status`, the ok mask `ok ^ (child status ≠ 0)`,
-committed as one word. -/
+port is disabled, and one OR-scan of `status` started at `~ok`, whose top bit is the next `~ok`. The
+running fuel becomes `fuel_out`, the status `status ^ child status`. No row compares `fuel_out` with
+the fuel given: the callee's lane says it (`CallsReturn`). -/
 def opCall (c k a0 a1 : WordLin) (cs : List WordLin) (adj : Bool) (st : RSt) (row0 : Option Nat := none) : RSt :=
   let r1 := enable c st
   let r2 := materialize k r1.2
@@ -2139,12 +2389,16 @@ def opTread (c key : WordLin) (tbl : List (List (BitVec 64))) (pos : StaticAt) (
              muls := s.muls,
              effects := [Effect.tread ⟨r1.1.1, r2.1, outs, tbl, pos⟩] ++ s.effects }
 
-/-- A trap: status `2` and ok cleared when enabled. One word: `ok` is a committed word already
-(the preamble, a call and a trap each remember theirs), so `materialize` finds it. -/
+/-- A trap: status `2` and ok cleared when enabled. One word. -/
 def opTrap (c : WordLin) (st : RSt) : RSt :=
   let r1 := asMask c st
-  let r2 := materialize r1.2.ok r1.2
-  trapState r2.2 r2.1 r1.1
+  trapState r1.2 r1.1
+
+/-- A trap when `a` is not zero: the test and the next `ok` in one word (`stopRow`). -/
+def opTrapNz (a : WordLin) (st : RSt) : RSt :=
+  let ok := (WordLin.shift st.next (.sar 63)).notC
+  { st with next := st.next + 1, rows := [stopRow st.ok a st.next] ++ st.rows, ok := ok,
+            trapped := (st.trapped.xorC st.ok).xorC ok }
 
 /-! ### Memory accesses (`SOp.twistRd`, `SOp.twistWr`)
 
@@ -2218,10 +2472,13 @@ theorem good_and (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opAnd 
   unfold opAnd
   split
   · exact inv_pushVal _ h
-  · exact inv_pushVal _ (inv_plain h _ _ _)
+  · exact inv_pushVal _ (gate_spec .and a b trivial st h).1
 
-theorem good_or (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opOr a b st) :=
-  inv_pushVal _ (inv_plain h _ _ _)
+theorem good_or (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opOr a b st) := by
+  unfold opOr
+  split
+  · exact inv_pushVal _ h
+  · exact inv_pushVal _ (gate_spec .or a b trivial st h).1
 
 theorem good_shift (a : WordLin) (op : ShiftOp) (st : RSt) (h : Inv cost st) : Inv cost (opShift a op st) := by
   unfold opShift
@@ -2230,20 +2487,35 @@ theorem good_shift (a : WordLin) (op : ShiftOp) (st : RSt) (h : Inv cost st) : I
   · exact inv_pushVal _ (materialize_spec a st h).1
 
 theorem good_add (sub : Bool) (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opAdd sub a b st) := by
-  have h1 := (asId_spec a st h).1
-  exact inv_pushVal _ (inv_plain (asId_spec b _ h1).1 _ _ _)
+  unfold opAdd
+  split
+  · exact inv_pushVal _ h
+  · split
+    · exact inv_pushVal _ h
+    · split
+      · exact inv_pushVal _ h
+      · obtain ⟨h1, _, i1⟩ := asId_spec a st h
+        obtain ⟨h2, _, i2⟩ := asId_spec b _ h1
+        exact inv_pushVal _ (gate_spec _ _ _ (by cases sub <;> exact ⟨i1, i2⟩) _ h2).1
 
 theorem good_ltu (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opLtu a b st) :=
-  inv_pushVal _ (inv_plain h _ _ _)
+  inv_pushVal _ (gate_spec .bor a b trivial st h).1
 
-theorem good_zero (neg : Bool) (a : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opZero neg a st) :=
-  inv_pushVal _ (inv_plain h _ _ _)
+theorem good_zero (neg : Bool) (a : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opZero neg a st) := by
+  unfold opZero
+  split
+  · exact inv_pushVal _ h
+  · exact inv_pushVal _ (gate_spec .bor WordLin.zero a trivial st h).1
 
 theorem good_bit0 (a : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opBit0 a st) :=
   inv_pushVal _ (asMask_spec a st h).1
 
-theorem good_mux (m t f : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opMux m t f st) :=
-  inv_pushVal _ (inv_plain (asMask_spec m st h).1 _ _ _)
+theorem good_mux (m t f : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opMux m t f st) := by
+  unfold opMux
+  dsimp only
+  split
+  · exact inv_pushVal _ (asMask_spec m st h).1
+  · exact inv_pushVal _ (inv_plain (asMask_spec m st h).1 _ _ _)
 
 theorem good_mul (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opMul a b st) := by
   have h1 := (materialize_spec a st h).1
@@ -2356,84 +2628,75 @@ theorem good_call_core (st s1 s2 s3 s4 s5 : RSt) (en kw a0w a1w fw : Nat) (cw : 
   have g : Grow s1 s5 := hg2.trans (hg3.trans (hg4.trans hg5))
   have g0 : Grow st s5 := hg1.trans g
   have hfu4 : s4.fuel = st.fuel := (hg1.trans (hg2.trans (hg3.trans hg4))).fuel
-  have hOl : (s5.ok.xorC (WordLin.shift (s5.next + 4) (.sar 63))).isMask = true :=
-    isMask_xorC hi5.1 (isMask_sar _)
-  refine ⟨isMask_sar _, hi5.2.1, fun w hw => ?_⟩
+  refine ⟨isMask_notC (isMask_sar _), hi5.2.1, fun w hw => ?_⟩
   have hs : RowsSat s5.rows w := fun r hr => hw r (List.mem_append_right _ hr)
   obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hi5.2.2 w hs
-  obtain ⟨hoW, hoE⟩ := okWord_sat hOl (o := s5.next + 5) (w := w) (hw _ (by simp [callState]))
   obtain ⟨hen, hsub⟩ := hf1.2 w (RowsSat.mono g hs)
   have hEm : IsMaskV (enL.eval w) := isMask_eval hf1.1 w
-  have hfw : w fw = st.fuel.eval w := by rw [hf5 w hs, hfu4]
+  have hok : s5.ok = st.ok := g0.ok
+  have hfw : w fw = s5.fuel.eval w := by rw [hf5 w hs, hfu4, g0.fuel]
   have r_ret : (pinRow enL s5.next WordLin.zero).Sat w := hw _ (by simp [callState])
   have r_fo : (pinRow enL (s5.next + 1) (WordLin.word fw)).Sat w := hw _ (by simp [callState])
   have r_st : (pinRow enL (s5.next + 2) WordLin.zero).Sat w := hw _ (by simp [callState])
-  have r_b : (borrowRow (WordLin.word fw) (WordLin.word (s5.next + 1)) (s5.next + 3)).Sat w := hw _ (by simp [callState])
-  have r_b0 : (WordAndRow.eqLin (WordLin.shift (s5.next + 3) (.srl 63)) WordLin.zero).Sat w := hw _ (by simp [callState])
-  have r_s : (borrowRow WordLin.zero (WordLin.word (s5.next + 2)) (s5.next + 4)).Sat w := hw _ (by simp [callState])
-  have hB := borrowRow_sat r_b
-  simp only [WordLin.eval_word] at hB
-  have hB0 : w (s5.next + 3) >>> 63 = 0#64 := by
-    have := (WordAndRow.sat_eqLin_iff _ _ w).mp r_b0
-    simpa [eval_srl63] using this
-  have hle := borrow_ge hB hB0
-  have hS := borrowRow_sat r_s
-  simp only [WordLin.eval_word, WordLin.eval_zero] at hS
-  have hnz := nz_mask hS
+  have hoE := stopRow_sat hi5.1 (hw (stopRow s5.ok (WordLin.word (s5.next + 2)) (s5.next + 3)) (by simp [callState]))
+  rw [WordLin.eval_word] at hoE
   have hstz : w (s5.next + 2) ≠ 0#64 → enL.eval w = BitVec.allOnes 64 := by
     intro h
     rcases hEm with h0 | h0
     · exact absurd (pinRow_sat0 r_st h0) h
     · exact h0
-  have hok : s5.ok = st.ok := g0.ok
-  have hfu : s5.fuel = st.fuel := g0.fuel
-  refine ⟨a1, ?_, a3, ?_, ?_, ?_⟩
-  · intro m hm
-    rcases List.mem_cons.mp hm with rfl | hm'
-    · exact hoW.trans hoE.symm
-    · exact a2 m hm'
-  · simp only [callState]
+  have hsv : (callState s5 en kw a0w a1w fw cw adj enL row0).statusV w = s5.statusV w ^^^ w (s5.next + 2) := by
+    simp only [RSt.statusV, callState, WordLin.eval_xorC, WordLin.eval_word]
+    rw [BitVec.xor_assoc, BitVec.xor_comm (w _), ← BitVec.xor_assoc]
+  have hle : CallsReturn w (callState s5 en kw a0w a1w fw cw adj enL row0).effects →
+      (w wFuelScan).sshiftRight 63 = 0#64 →
+      (w (s5.next + 1)).toNat ≤ (s5.fuel.eval w).toNat ∧ (s5.fuel.eval w).toNat < (w wFuelIn).toNat := by
+    intro hr hsc
+    have hlt := a5.2 hr.tail hsc
+    refine ⟨?_, hlt⟩
+    rcases hEm with h0 | h0
+    · have := pinRow_sat r_fo h0
+      rw [WordLin.eval_word] at this
+      rw [this, hfw]; exact Nat.le_refl _
+    · have := hr _ (List.mem_append_left _ List.mem_cons_self) (hen.trans h0) (by
+        show (w fw).toNat < _; rw [hfw]; exact hlt)
+      rw [← hfw]; exact this
+  refine ⟨a1, a2, a3, ?_, ⟨?_, ?_⟩, ?_⟩
+  · rw [hsv]
+    show (WordLin.notC _).eval w = _ ↔ _
     rw [hoE]
-    simp only [WordLin.eval_xorC, WordLin.eval_shift, eval_sar63, WordLin.eval_word]
     by_cases hz : w (s5.next + 2) = 0#64
-    · rw [hnz, ite_eq_left hz, hz, BitVec.xor_zero, BitVec.xor_zero]; exact a4
+    · rw [ite_eq_left hz, hz, BitVec.xor_zero]; exact a4
     · have hO : s5.ok.eval w = BitVec.allOnes 64 := by rw [hok]; exact hsub (hstz hz)
-      obtain ⟨_, hS0⟩ := a4.mp hO
-      rw [hnz, ite_eq_right hz, hO, hS0, BitVec.zero_xor]
-      constructor
-      · intro h; exact absurd h (by decide)
-      · intro h; exact absurd h.2 hz
-  · simp only [callState]
-    rw [hoE]
-    simp only [WordLin.eval_xorC, WordLin.eval_shift, eval_sar63, WordLin.eval_word]
-    intro h
-    by_cases hz : w (s5.next + 2) = 0#64
-    · rw [hnz, ite_eq_left hz, BitVec.xor_zero] at h
-      have := a5 h
-      rw [hfu, ← hfw] at this
-      exact ⟨by omega, this.2⟩
-    · have hO : s5.ok.eval w = BitVec.allOnes 64 := by rw [hok]; exact hsub (hstz hz)
-      rw [hnz, ite_eq_right hz, hO] at h
-      exact absurd h (by decide)
+      rw [ite_eq_right hz, (a4.mp hO).2, BitVec.zero_xor]
+      exact ⟨fun h => absurd h (by decide), fun h => absurd h.2 hz⟩
+  · intro h
+    replace h : ((WordLin.shift (s5.next + 3) (.sar 63)).notC).eval w = _ := h
+    rw [hoE] at h
+    split at h
+    · exact a5.1 h
+    · exact absurd h (by decide)
+  · intro hr hsc
+    obtain ⟨h1, h2⟩ := hle hr hsc
+    show ((WordLin.word (s5.next + 1)).eval w).toNat < _
+    rw [WordLin.eval_word]; exact Nat.lt_of_le_of_lt h1 h2
   · intro e he
     rcases List.mem_append.mp he with he | he
     · simp only [List.mem_singleton] at he
       subst he
-      refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono g hs), fun h0 => ?_, fun h1 => ?_⟩, fun h1 => ?_⟩
+      refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono g hs), fun h0 => ?_⟩, fun hr h1 => ?_⟩
       · have hE : enL.eval w = 0#64 := by rw [← hen]; exact h0
         have hfo := pinRow_sat r_fo hE
         simp only [WordLin.eval_word] at hfo
         exact ⟨pinRow_sat0 r_ret hE, hfo, pinRow_sat0 r_st hE⟩
-      · have hO : st.ok.eval w = BitVec.allOnes 64 := hsub (by rw [← hen]; exact h1)
-        have := (a5 (by rw [hok]; exact hO)).1
-        rw [hfu] at this
-        show (w fw).toNat < (w wFuelIn).toNat
-        rw [hfw]; exact this
-      · have hO : st.ok.eval w = BitVec.allOnes 64 := hsub (by rw [← hen]; exact h1)
-        exact ⟨by simp [callState], (a5 (by rw [hok]; exact hO)).2⟩
-    · refine ⟨(a6 e he).1, FuelAfter.mono (a6 e he).2 ?_⟩
-      simp only [callState, WordLin.eval_word]
-      rw [hfu, ← hfw]; exact hle
+      · have hO : s5.ok.eval w = BitVec.allOnes 64 := by rw [hok]; exact hsub (by rw [← hen]; exact h1)
+        have hsc := a5.1 hO
+        refine ⟨by simp [callState], hsc, ?_⟩
+        show (w fw).toNat < _
+        rw [hfw]; exact (hle hr hsc).2
+    · refine ⟨(a6 e he).1, fun hr => FuelAfter.mono ((a6 e he).2 hr.tail) fun hsc => ?_⟩
+      show ((WordLin.word (s5.next + 1)).eval w).toNat ≤ _
+      rw [WordLin.eval_word]; exact (hle hr hsc).1
 
 theorem good_call (c k a0 a1 : WordLin) (cs : List WordLin) (adj : Bool) (st : RSt) (hinv : Inv cost st)
     (row0 : Option Nat := none) :
@@ -2451,11 +2714,11 @@ theorem good_hashAl (ins : List WordLin) (nout : Nat) (st : RSt) (hinv : Inv cos
   obtain ⟨⟨h1, h2, h3⟩, _⟩ := matList_spec ins _ hinv
   refine ⟨h1, h2, fun w hw => ?_⟩
   obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w hw
-  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  refine ⟨a1, a2, a3, a4, ⟨a5.1, fun hr => a5.2 (CallsReturn.tail (es := [_]) hr)⟩, fun e he => ?_⟩
   simp only [opHashAl, List.mem_append, List.mem_singleton] at he
   rcases he with rfl | he
-  · exact ⟨trivial, trivial⟩
-  · exact a6 e he
+  · exact ⟨trivial, fun _ => trivial⟩
+  · exact ⟨(a6 e he).1, fun hr => (a6 e he).2 (CallsReturn.tail (es := [_]) hr)⟩
 
 theorem good_tread (c key : WordLin) (tbl : List (List (BitVec 64))) (pos : StaticAt) (n : Nat) (st : RSt)
     (hinv : Inv cost st) : Inv cost (opTread c key tbl pos n st) := by
@@ -2471,15 +2734,15 @@ theorem good_tread (c key : WordLin) (tbl : List (List (BitVec 64))) (pos : Stat
   refine ⟨hi2.1, hi2.2.1, fun w hw => ?_⟩
   have hS : RowsSat S.rows w := fun r h => hw r (List.mem_append_right _ h)
   obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hi2.2.2 w hS
-  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  refine ⟨a1, a2, a3, a4, ⟨a5.1, fun hr => a5.2 hr.tail⟩, fun e he => ?_⟩
   rcases List.mem_append.mp he with he | he
   · simp only [List.mem_singleton] at he
     subst he
-    refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg2 hS), fun h0 o ho => ?_⟩, trivial⟩
+    refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg2 hS), fun h0 o ho => ?_⟩, fun _ => trivial⟩
     have hE := en_zero hf1 hg2 hS h0
     obtain ⟨i, _, rfl⟩ := List.mem_map.mp ho
     exact pinRow_sat0 (hw _ (List.mem_append_left _ (List.mem_map.mpr ⟨_, ho, rfl⟩))) hE
-  · exact a6 e he
+  · exact ⟨(a6 e he).1, fun hr => (a6 e he).2 hr.tail⟩
 
 theorem good_peek (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st : RSt) (hinv : Inv cost st) :
     Inv cost (opPeek c src pos ncarry st) := by
@@ -2503,11 +2766,11 @@ theorem good_peek (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st 
   refine ⟨hi3.1, hi3.2.1, fun w hw => ?_⟩
   have hS : RowsSat S.rows w := fun r h => hw r (List.mem_append_right _ h)
   obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hi3.2.2 w hS
-  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  refine ⟨a1, a2, a3, a4, ⟨a5.1, fun hr => a5.2 hr.tail⟩, fun e he => ?_⟩
   rcases List.mem_append.mp he with he | he
   · simp only [List.mem_singleton] at he
     subst he
-    refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono g hS), fun h0 o ho => ?_⟩, fun h1 => ?_⟩
+    refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono g hS), fun h0 o ho => ?_⟩, fun _ h1 => ?_⟩
     · have hE := en_zero hf1 g hS h0
       replace ho : o ∈ (List.range (6 + ncarry)).map (S.next + ·) := ho
       obtain ⟨i, _, rfl⟩ := List.mem_map.mp ho
@@ -2527,14 +2790,14 @@ theorem good_peek (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st 
         · simp [hc] at hb1
       have hO : st.ok.eval w = BitVec.allOnes 64 := ((hf1.2 w (RowsSat.mono g hS)).2) (by
         rw [← (hf1.2 w (RowsSat.mono g hS)).1]; exact h1)
-      have hsc := (hinv.2.2 w (RowsSat.mono (hg1.trans g) hS)).2.2.2.2.1 hO
+      have hsc := (hinv.2.2 w (RowsSat.mono (hg1.trans g) hS)).2.2.2.2.1.1 hO
       have hfw : w fw = S.fuel.eval w := by rw [hf3 w hS, gf, ← g0f]
       have h4 : (((List.range (6 + ncarry)).map (S.next + ·)).map w).getD 4 0#64 = w (S.next + 4) := by
         rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_map, List.getElem?_range (by omega)]; rfl
-      refine ⟨?_, hsc.2⟩
+      refine ⟨?_, hsc⟩
       show (S.fuel.eval w).toNat < _
       rw [h4, ← hfw]; exact hlt
-  · exact a6 e he
+  · exact ⟨(a6 e he).1, fun hr => (a6 e he).2 hr.tail⟩
 
 theorem good_look (c : WordLin) (src : Nat) (pos : StaticAt) (a0 a1 : WordLin) (cs : List WordLin) (st : RSt)
     (hinv : Inv cost st) : Inv cost (opLook c src pos a0 a1 cs st) := by
@@ -2571,11 +2834,11 @@ theorem good_look (c : WordLin) (src : Nat) (pos : StaticAt) (a0 a1 : WordLin) (
   refine ⟨hi5.1, hi5.2.1, fun w hw => ?_⟩
   have hS : RowsSat S.rows w := fun r h => hw r (List.mem_append_right _ h)
   obtain ⟨b1, b2, b3, b4, b5, b6⟩ := hi5.2.2 w hS
-  refine ⟨b1, b2, b3, b4, b5, fun e he => ?_⟩
+  refine ⟨b1, b2, b3, b4, ⟨b5.1, fun hr => b5.2 hr.tail⟩, fun e he => ?_⟩
   rcases List.mem_append.mp he with he | he
   · simp only [List.mem_singleton] at he
     subst he
-    refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono g hS), fun h0 o ho => ?_⟩, fun h1 => ?_⟩
+    refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono g hS), fun h0 o ho => ?_⟩, fun _ h1 => ?_⟩
     · have hE := en_zero hf1 g hS h0
       replace ho : o ∈ [S.next, S.next + 1, S.next + 2, S.next + 3] := ho
       have hrow : (pinRow enL o WordLin.zero).Sat w := by
@@ -2598,68 +2861,83 @@ theorem good_look (c : WordLin) (src : Nat) (pos : StaticAt) (a0 a1 : WordLin) (
         · simp [hc] at hb1
       have hO : st.ok.eval w = BitVec.allOnes 64 := ((hf1.2 w (RowsSat.mono g hS)).2) (by
         rw [← (hf1.2 w (RowsSat.mono g hS)).1]; exact h1)
-      have hsc := (hinv.2.2 w (RowsSat.mono (hg1.trans g) hS)).2.2.2.2.1 hO
+      have hsc := (hinv.2.2 w (RowsSat.mono (hg1.trans g) hS)).2.2.2.2.1.1 hO
       have hfw : w fw = S.fuel.eval w := by rw [hf5 w hS, gf, ← g0f]
       have h4 : ((([a0w, a1w, S.next, S.next + 1, S.next + 2, S.next + 3] ++ cw).map w).getD 4 0#64) =
           w (S.next + 2) := rfl
-      refine ⟨?_, hsc.2⟩
+      refine ⟨?_, hsc⟩
       show (S.fuel.eval w).toNat < _
       rw [h4, ← hfw]; exact hlt
-  · exact b6 e he
+  · exact ⟨(b6 e he).1, fun hr => (b6 e he).2 hr.tail⟩
 
-/-- What a trap's row says, with `o` a word that holds `ok`: the new word is `ok & ~m`, a mask, and
-the status grows by `2` exactly when `ok` and `m` are set. -/
-theorem trapState_vals {s : RSt} {o : Nat} {m : WordLin} {w : Nat → BitVec 64} (hok : s.ok.isMask = true)
-    (hm : m.isMask = true) (ho : RowsSat s.rows w → w o = s.ok.eval w)
-    (hw : RowsSat (trapState s o m).rows w) :
-    w s.next = s.ok.eval w &&& ~~~(m.eval w) ∧ (trapState s o m).ok.eval w = w s.next ∧
-    (trapState s o m).status.eval w = s.status.eval w ^^^ ((s.ok.eval w &&& m.eval w) &&& 2#64) := by
-  have hO := isMask_eval hok w
-  have hM := isMask_eval hm w
+/-- **A state that may stop.** The new `ok` is the old one or `0`, and `trapped` takes the difference:
+the status is `2` more when a lane that was running stops, and the invariant holds. -/
+theorem stop_statusV {s s' : RSt} (hst : s'.status = s.status)
+    (htr : s'.trapped = (s.trapped.xorC s.ok).xorC s'.ok) (w : Nat → BitVec 64) :
+    s'.statusV w = s.statusV w ^^^ ((s.ok.eval w ^^^ s'.ok.eval w) &&& 2#64) := by
+  simp only [RSt.statusV, hst, htr, WordLin.eval_xorC]
+  rw [BitVec.xor_assoc (s.trapped.eval w), BitVec.xor_assoc (s.status.eval w)]
+  congr 1
+  apply BitVec.eq_of_getLsbD_eq; intro i _
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_xor]
+  cases (s.trapped.eval w).getLsbD i <;> cases (s.ok.eval w).getLsbD i <;> cases (s'.ok.eval w).getLsbD i <;>
+    cases (2#64 : BitVec 64).getLsbD i <;> rfl
+
+theorem inv_stop {s s' : RSt} (hi : Inv cost s) (hr : ∀ r ∈ s.rows, r ∈ s'.rows)
+    (hmat : ∀ w, RowsSat s'.rows w → ∀ m ∈ s'.mat, m ∈ s.mat ∨ w m.2 = m.1.eval w) (hmemo : s'.memo = s.memo)
+    (hm : s'.ok.isMask = true) (hst : s'.status = s.status) (htr : s'.trapped = (s.trapped.xorC s.ok).xorC s'.ok)
+    (hf : s'.fuel = s.fuel) (he : s'.effects = s.effects)
+    (hv : ∀ w, RowsSat s'.rows w → s'.ok.eval w = s.ok.eval w ∨ s'.ok.eval w = 0#64) : Inv cost s' := by
+  refine ⟨hm, htr ▸ isMask_xorC (isMask_xorC hi.2.1 hi.1) hm, fun w hw => ?_⟩
+  obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hi.2.2 w fun r h => hw r (hr r h)
+  rw [hmemo, hf, he, stop_statusV hst htr]
+  refine ⟨a1, fun m h => (hmat w hw m h).elim (a2 m) id, a3, ?_, ⟨fun h => ?_, a5.2⟩, a6⟩
+  · rcases hv w hw with h | h
+    · rw [h, BitVec.xor_self, BitVec.zero_and, BitVec.xor_zero]; exact a4
+    · rw [h, BitVec.xor_zero]
+      rcases isMask_eval hi.1 w with h' | h'
+      · rw [h', BitVec.zero_and, BitVec.xor_zero]; rw [h'] at a4; exact a4
+      · rw [(a4.mp h').2, h']
+        exact ⟨fun h => absurd h (by decide), fun h => absurd h.2 (by decide)⟩
+  · rcases hv w hw with h' | h'
+    · exact a5.1 (h' ▸ h)
+    · rw [h'] at h; exact absurd h (by decide)
+
+/-- A trap's row: the new word is the new `ok`, `ok & ~m`. -/
+theorem trapState_vals {s : RSt} {m : WordLin} {w : Nat → BitVec 64} (hok : s.ok.isMask = true)
+    (hm : m.isMask = true) (hw : RowsSat (trapState s m).rows w) :
+    w s.next = (trapState s m).ok.eval w ∧ (trapState s m).ok.eval w = s.ok.eval w &&& ~~~(m.eval w) := by
   have hn : w s.next = s.ok.eval w &&& ~~~(m.eval w) := by
     have := (WordAndRow.sat_iff _ w).mp (hw _ (List.mem_append_left _ List.mem_cons_self))
     simpa [WordLin.eval_notC] using this.symm
-  have hnm : IsMaskV (w s.next) := hn ▸ isMaskV_and hO (isMaskV_not hM)
-  have ho' := ho (fun r hr => hw r (List.mem_append_right _ hr))
-  refine ⟨hn, ?_, ?_⟩
-  · show (WordLin.shift s.next (.sar 63)).eval w = _
+  have hnm : IsMaskV (w s.next) := hn ▸ isMaskV_and (isMask_eval hok w) (isMaskV_not (isMask_eval hm w))
+  have he : (trapState s m).ok.eval w = w s.next := by
+    show (WordLin.shift s.next (.sar 63)).eval w = _
     rw [WordLin.eval_shift, eval_sar63, sar63_of_mask hnm]
-  · show ((s.status.xorC (maskTwo o)).xorC (maskTwo s.next)).eval w = _
-    rw [WordLin.eval_xorC, WordLin.eval_xorC, maskTwo_eval hnm, maskTwo_eval (ho' ▸ hO), ho', hn, BitVec.xor_assoc]
-    congr 1
-    rcases hO with h | h <;> rcases hM with h' | h' <;> rw [h, h'] <;> decide
-
-theorem good_trapState (s : RSt) (o : Nat) (m : WordLin) (hi : Inv cost s) (hm : m.isMask = true)
-    (ho : ∀ w, RowsSat s.rows w → w o = s.ok.eval w) : Inv cost (trapState s o m) := by
-  refine ⟨isMask_sar _, hi.2.1, fun w hw => ?_⟩
-  obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hi.2.2 w (fun r hr => hw r (List.mem_append_right _ hr))
-  obtain ⟨hn, hk, hs⟩ := trapState_vals hi.1 hm (ho w) hw
-  refine ⟨a1, ?_, a3, ?_, ?_, a6⟩
-  · intro x hx
-    rcases List.mem_cons.mp hx with rfl | hx'
-    · exact hk.symm
-    · exact a2 x hx'
-  · rw [hk, hs, hn]
-    rcases isMask_eval hm w with h | h
-    · rw [h, BitVec.and_zero, BitVec.zero_and, BitVec.xor_zero, BitVec.not_zero, BitVec.and_allOnes]; exact a4
-    · rcases isMask_eval hi.1 w with h' | h'
-      · rw [h'] at a4 ⊢; rw [BitVec.zero_and, BitVec.zero_and, BitVec.zero_and, BitVec.xor_zero]; exact a4
-      · obtain ⟨_, hS⟩ := a4.mp h'
-        rw [h, h', hS]
-        constructor
-        · intro h; exact absurd h (by decide)
-        · intro h; exact absurd h.2 (by decide)
-  · rw [hk, hn]
-    intro h
-    refine a5 ?_
-    rcases isMask_eval hi.1 w with h' | h'
-    · rw [h', BitVec.zero_and] at h; exact absurd h (by decide)
-    · exact h'
+  exact ⟨he.symm, he.trans hn⟩
 
 theorem good_trap (c : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opTrap c st) := by
   obtain ⟨h1, _, hm⟩ := asMask_spec c st hinv
-  obtain ⟨h2, g2, hv⟩ := materialize_spec (asMask c st).2.ok _ h1
-  exact good_trapState _ _ _ h2 hm fun w hw => by rw [hv w hw, g2.ok]
+  refine inv_stop h1 (fun r h => List.mem_append_right _ h) (fun w hw m h => ?_) rfl (isMask_sar _) rfl rfl rfl rfl
+    fun w hw => ?_
+  · rcases List.mem_cons.mp h with rfl | h
+    · exact Or.inr (trapState_vals h1.1 hm hw).1
+    · exact Or.inl h
+  · have h : (opTrap c st).ok.eval w = _ := (trapState_vals h1.1 hm hw).2
+    rw [h]
+    rcases isMask_eval hm w with e | e <;> rw [e]
+    · left; rw [BitVec.not_zero, BitVec.and_allOnes]
+    · right; simp
+
+theorem good_trapNz (a : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opTrapNz a st) := by
+  refine inv_stop hinv (fun r h => List.mem_append_right _ h) (fun w _ m h => Or.inl h) rfl
+    (isMask_notC (isMask_sar _)) rfl rfl rfl rfl fun w hw => ?_
+  have h : (opTrapNz a st).ok.eval w = _ :=
+    stopRow_sat hinv.1 (hw (stopRow st.ok a st.next) (List.mem_append_left _ List.mem_cons_self))
+  rw [h]
+  split
+  · exact Or.inl rfl
+  · exact Or.inr rfl
 
 theorem good_twistRd (p : TwistPort) (cell : Nat) (c a : WordLin) (st : RSt) (hinv : Inv cost st) :
     Inv cost (opTwistRd p cell c a st) := by
@@ -2709,18 +2987,18 @@ theorem good_block (c : HostedCircuit) (ins : List WordLin) (st : RSt) (hinv : I
   simp only [opBlock, hr]
   refine ⟨h1, h2, fun w hw => ?_⟩
   obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w (fun x hx => hw x (List.mem_append_right _ hx))
-  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  refine ⟨a1, a2, a3, a4, ⟨a5.1, fun hr => a5.2 hr.tail⟩, fun e he => ?_⟩
   rcases List.mem_append.mp he with he | he
   · rw [List.mem_singleton] at he
     subst he
-    refine ⟨⟨fun j => w (blockWord c.val r.1 r.2.next j), ⟨fun row hrow => ?_, ?_⟩, fun i hi => ?_, ?_⟩, trivial⟩
+    refine ⟨⟨fun j => w (blockWord c.val r.1 r.2.next j), ⟨fun row hrow => ?_, ?_⟩, fun i hi => ?_, ?_⟩, fun _ => trivial⟩
     · exact (WordAndRow.sat_rename _ row w).mp
         (hw _ (List.mem_append_left _ (List.mem_reverse.mpr (List.mem_map.mpr ⟨row, hrow, rfl⟩))))
     · intro m hm; rw [c.property] at hm; exact absurd hm List.not_mem_nil
     · rw [getD_map_lt (by rw [hlen]; exact hi)]
       simp only [blockWord, hi, ↓reduceIte]
     · simp only [List.map_map, Function.comp_def]
-  · exact a6 e he
+  · exact ⟨(a6 e he).1, fun hr => (a6 e he).2 hr.tail⟩
 
 def stepOp (st : RSt) : SOp → RSt
   | .const c => pushVal (WordLin.const c) st
@@ -2794,7 +3072,7 @@ theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st 
   | block c ins => exact good_block _ _ _ h
   | twistRd p cell c a => exact good_twistRd _ _ _ _ _ h
   | twistWr cell v => exact good_twistWr _ _ _ h
-  | reserve n => exact inv_of_rows h (fun _ h => h) rfl rfl rfl rfl rfl rfl
+  | reserve n => exact inv_of_rows h (fun _ h => h) rfl rfl rfl rfl rfl rfl rfl
 
 /-! ### Field operations -/
 
@@ -2842,23 +3120,173 @@ theorem inv_field (a b c : BinExtLin) (st : RSt) (x : XSt) (h : Inv cost st) :
   obtain ⟨h1, h2, h3⟩ := h
   refine ⟨h1, h2, fun w hw => ?_⟩
   obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w hw
-  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  refine ⟨a1, a2, a3, a4, ⟨a5.1, fun hr => a5.2 (CallsReturn.tail (es := [_]) hr)⟩, fun e he => ?_⟩
   simp only [fieldRow, List.mem_append, List.mem_singleton] at he
   rcases he with rfl | he
-  · exact ⟨trivial, trivial⟩
-  · exact a6 e he
+  · exact ⟨trivial, fun _ => trivial⟩
+  · exact ⟨(a6 e he).1, fun hr => (a6 e he).2 (CallsReturn.tail (es := [_]) hr)⟩
 
 theorem good_stepX (sb : Nat) (p : RSt × XSt) (op : SOp) (h : Inv cost p.1) : Inv cost (stepX sb p op).1 := by
   cases op
   case extLin c ts => exact h
   case extMul a b => exact inv_field (xval p.2 a) (xval p.2 b) (ELin.const 0) p.1 p.2 h
-  case extFromWords ws => exact inv_of_rows h (fun _ hr => List.mem_append_right _ hr) rfl rfl rfl rfl rfl rfl
+  case extFromWords ws => exact inv_of_rows h (fun _ hr => List.mem_append_right _ hr) rfl rfl rfl rfl rfl rfl rfl
   case extToWords a =>
     simp only [stepX]
     split
-    · exact inv_of_rows h (fun _ hr => hr) rfl rfl rfl rfl rfl rfl
-    · exact inv_of_rows (inv_field (ELin.const 0) (ELin.const 0) (xval p.2 a) p.1 p.2 h) (fun _ hr => hr) rfl rfl rfl rfl rfl rfl
+    · exact inv_of_rows h (fun _ hr => hr) rfl rfl rfl rfl rfl rfl rfl
+    · exact inv_of_rows (inv_field (ELin.const 0) (ELin.const 0) (xval p.2 a) p.1 p.2 h) (fun _ hr => hr) rfl rfl rfl rfl rfl rfl rfl
   all_goals exact good_step _ _ h
+
+/-! ### Tests that only stop a lane
+
+A check in a source program is a zero test, a mask made of it and a trap on the mask: a word for the
+test and a word for the trap. `opTrapNz` is both in one word when the trap reads the test's operand.
+`tight` rewrites a region's operations before they are compiled: a trap whose condition says `a ≠ 0`
+becomes `COp.trapNz a`, and a pure operation nobody reads any more becomes the constant `0`, which
+commits nothing and leaves every value id where it was. The rewriting is proposed by `propose` and
+used only when `okActs` accepts it; `SemVmRefine.tight_eval` proves that what it accepts computes what
+the source computes, so nothing about `propose` is trusted. -/
+
+/-- An operation as the compiler takes it. -/
+inductive COp where
+  | op (o : SOp)
+  | trapNz (a : Nat)
+
+/-- What to do with one operation of the source. -/
+inductive Act where
+  | keep
+  | drop
+  | nz (a : Nat)
+  deriving DecidableEq
+
+def Act.on (o : SOp) : Act → COp
+  | .keep => .op o
+  | .drop => .op (.const 0#64)
+  | .nz a => .trapNz a
+
+/-- The word values an operation reads. -/
+def reads : SOp → List Nat
+  | .xor a b | .and a b | .or a b | .add a b | .sub a b | .mul a b | .ltu a b => [a, b]
+  | .not a | .shift a _ | .isZero a | .neZero a | .bit0 a | .trap a => [a]
+  | .mux m t f => [m, t, f]
+  | .consRead c p | .hashRead c p => [c, p]
+  | .consAlloc c f s => [c, f, s]
+  | .hashAlloc c v0 v1 v2 v3 => [c, v0, v1, v2, v3]
+  | .hash c ins => c :: ins
+  | .call c k a0 a1 cs _ => c :: k :: a0 :: a1 :: cs
+  | .callRow0 c _ a0 a1 cs => c :: a0 :: a1 :: cs
+  | .hashAl ins _ => ins
+  | .look c _ _ a0 a1 cs => c :: a0 :: a1 :: cs
+  | .peek c _ _ _ => [c]
+  | .tread c key _ _ _ => [c, key]
+  | .extFromWords ws => ws
+  | .block _ ins => ins
+  | .twistRd _ _ c a => [c, a]
+  | .twistWr _ v => [v]
+  | .const _ | .extLin _ _ | .extMul _ _ | .extToWords _ | .reserve _ => []
+
+/-- An operation that only pushes one value. -/
+def isPure : SOp → Bool
+  | .const _ | .xor _ _ | .not _ | .and _ _ | .or _ _ | .shift _ _ | .add _ _ | .sub _ _ | .ltu _ _
+  | .isZero _ | .neZero _ | .bit0 _ | .mux _ _ _ => true
+  | _ => false
+
+/-- The operations a condition's meaning is read through, kept by value id. -/
+def known? (n : Nat) (o : SOp) : Option SOp :=
+  match o with
+  | .const c => some (.const c)
+  | .not a => if a < n then some o else none
+  | .and a b => if a < n ∧ b < n then some o else none
+  | .isZero a => if a < n then some o else none
+  | .neZero a => if a < n then some o else none
+  | _ => none
+
+/-- The known operation of value `i`, of the `n` so far; `defs` holds them newest first. -/
+def defAt (n : Nat) (defs : List (Option SOp)) (i : Nat) : Option SOp :=
+  if i < n then defs.getD (n - 1 - i) none else none
+
+/-- `nz? n defs k i neg = some a`: bit 0 of value `i` (of its complement when `neg`) says `a ≠ 0`. -/
+def nz? (n : Nat) (defs : List (Option SOp)) : Nat → Nat → Bool → Option Nat
+  | 0, _, _ => none
+  | k + 1, i, neg =>
+    match defAt n defs i with
+    | some (.neZero a) => if neg then none else some a
+    | some (.isZero a) => if neg then some a else none
+    | some (.not j) => nz? n defs k j (!neg)
+    | some (.and a b) =>
+      if neg then none
+      else match defAt n defs a, defAt n defs b with
+        | some (.const c), _ => if c.getLsbD 0 then nz? n defs k b false else none
+        | _, some (.const c) => if c.getLsbD 0 then nz? n defs k a false else none
+        | _, _ => none
+    | _ => none
+
+/-- The definitions after an operation: its own when it is known, `none` for its other values. -/
+def pushDefs (n : Nat) (defs : List (Option SOp)) (o : SOp) : List (Option SOp) :=
+  if o.outs = 1 then known? n o :: defs else List.replicate o.outs none ++ defs
+
+/-- The check of a rewriting, one operation at a time: `n` values so far, `defs` the known ones, and
+the bits of `dead` the dropped ones (a number, so that the kernel reads a bit in one step). A kept
+operation reads no dropped value, only a pure one is dropped, and a trap becomes `trapNz a` only when
+its condition says `a ≠ 0`. -/
+def okActs (ret : Nat) : Nat → List (Option SOp) → Nat → List SOp → List Act → Bool
+  | _, _, dead, [], [] => !dead.testBit ret
+  | n, defs, dead, o :: os, .keep :: as =>
+    (reads o).all (fun i => !dead.testBit i) && okActs ret (n + o.outs) (pushDefs n defs o) dead os as
+  | n, defs, dead, o :: os, .drop :: as =>
+    isPure o && okActs ret (n + 1) (pushDefs n defs o) (dead ||| 1 <<< n) os as
+  | n, defs, dead, o :: os, .nz a :: as =>
+    (match o with
+      | .trap c => nz? n defs 8 c false == some a && !dead.testBit a
+      | _ => false) && okActs ret n defs dead os as
+  | _, _, _, _, _ => false
+
+/-- Traps matched to their tests, front to back: the operations and what to do with each, last first,
+and the number of values. -/
+def fuseActs : Nat → List (Option SOp) → List SOp → List (SOp × Act) → List (SOp × Act) × Nat
+  | n, _, [], out => (out, n)
+  | n, defs, o :: os, out =>
+    fuseActs (n + o.outs) (pushDefs n defs o) os
+      ((o, match o with
+        | .trap c => match nz? n defs 8 c false with
+          | some a => .nz a
+          | none => .keep
+        | _ => .keep) :: out)
+
+def mark (live : Nat) (is : List Nat) : Nat := is.foldl (fun l i => l ||| 1 <<< i) live
+
+/-- Pure operations nobody reads dropped, last operation first: the bits of `live` are the ids read by
+what is kept after, `n` the number of values up to and with the operation at the head. -/
+def dropActs : Nat → Nat → List (SOp × Act) → List Act → List Act
+  | _, _, [], out => out
+  | n, live, (o, a) :: os, out =>
+    match a with
+    | .nz b => dropActs n (mark live [b]) os (.nz b :: out)
+    | _ =>
+      if isPure o && !live.testBit (n - o.outs) then dropActs (n - o.outs) live os (.drop :: out)
+      else dropActs (n - o.outs) (mark live (reads o)) os (.keep :: out)
+
+def propose (src : SemSrc) : List Act :=
+  let r := fuseActs (2 + src.ncarry) [] src.ops []
+  dropActs r.2 (1 <<< src.ret) r.1 []
+
+def okTight (src : SemSrc) (as : List Act) : Bool := okActs src.ret (2 + src.ncarry) [] 0 src.ops as
+
+/-- The operations the compiler runs for a region. -/
+def tight (src : SemSrc) : List COp :=
+  let as := propose src
+  if okTight src as then src.ops.zipWith Act.on as else src.ops.map .op
+
+/-- One operation of the compiler. -/
+def stepCOp (sb : Nat) (p : RSt × XSt) : COp → RSt × XSt
+  | .op o => stepX sb p o
+  | .trapNz a => (opTrapNz (val p.1 a) p.1, p.2)
+
+theorem good_stepC (sb : Nat) (p : RSt × XSt) (op : COp) (h : Inv cost p.1) : Inv cost (stepCOp sb p op).1 := by
+  cases op with
+  | op o => exact good_stepX sb p o h
+  | trapNz a => exact good_trapNz _ _ h
 
 /-- The preamble: `en` a mask, the region id, the borrow scan of `fuel_in - cost` (its `sar 63`
 is the out-of-fuel mask, its `srl 63` the initial status, and `fuel_in ^ cost ^ (scan << 1)` the
@@ -2881,9 +3309,10 @@ def initSt (regionId cost ncarry : Nat) : RSt :=
     muls := []
     env := [WordLin.word wArg0, WordLin.word wArg1] ++ carryVals ncarry
     mat := [(WordLin.const (BitVec.ofNat 64 regionId), wRegion), (WordLin.shift wOk0 (.sar 63), wOk0)]
-    ens := []
+    memo := []
     ok := WordLin.shift wOk0 (.sar 63)
     status := WordLin.shift wFuelScan (.srl 63)
+    trapped := WordLin.zero
     fuel := fuel0 cost
     effects := [] }
 
@@ -2928,12 +3357,12 @@ theorem preamble_rows_sound (regionId cost : Nat) (hcost : cost < 2 ^ 64) (w : N
 
 theorem inv_init (regionId cost ncarry : Nat) (h1 : 1 ≤ cost) (h64 : cost < 2 ^ 64) :
     Inv cost (initSt regionId cost ncarry) := by
-  refine ⟨isMask_sar _, by intro e he; simp [initSt] at he, fun w hw => ?_⟩
+  refine ⟨isMask_sar _, show WordLin.zero.isMask = true by decide, fun w hw => ?_⟩
   obtain ⟨hEm, hreg, hmask, hbit, hok, hfuel⟩ := preamble_rows_sound regionId cost h64 w hw
   have hokm : IsMaskV (w wOk0) := by rw [hok]; unfold IsMaskV; split <;> simp
   have hokE : (WordLin.shift wOk0 (.sar 63)).eval w = w wOk0 := by
     simp only [WordLin.eval_shift, eval_sar63, sar63_of_mask hokm]
-  refine ⟨⟨hEm, hmask⟩, ?_, by intro e he; simp [initSt] at he, ?_, ?_, by intro e he; simp [initSt] at he⟩
+  refine ⟨⟨hEm, hmask⟩, ?_, by intro e he; simp [initSt] at he, ?_, ⟨?_, fun _ => ?_⟩, by intro e he; simp [initSt] at he⟩
   · intro m hm
     simp only [initSt, List.mem_cons, List.not_mem_nil, or_false] at hm
     rcases hm with rfl | rfl
@@ -2941,14 +3370,17 @@ theorem inv_init (regionId cost ncarry : Nat) (h1 : 1 ≤ cost) (h64 : cost < 2 
     · exact hokE.symm
   · show (WordLin.shift wOk0 (.sar 63)).eval w = _ ↔ _
     rw [hokE, hok]
-    simp only [initSt, WordLin.eval_shift, eval_srl63, hbit]
+    simp only [RSt.statusV, initSt, WordLin.eval_shift, eval_srl63, hbit, WordLin.eval_zero, BitVec.zero_and, BitVec.xor_zero]
     by_cases hlt : (w wFuelIn).toNat < cost <;> simp [hlt]
   · show (WordLin.shift wOk0 (.sar 63)).eval w = _ → _
     rw [hokE, hok]
     intro h
     have hge : ¬ (w wFuelIn).toNat < cost := by
       intro hlt; simp [hlt] at h
-    refine ⟨?_, by rw [hmask]; simp [hge]⟩
+    rw [hmask]; simp [hge]
+  · intro hsc
+    have hge : ¬ (w wFuelIn).toNat < cost := by
+      intro hlt; rw [hmask, ite_eq_left hlt] at hsc; exact absurd hsc (by decide)
     show ((fuel0 cost).eval w).toNat < _
     rw [hfuel hge, BitVec.toNat_sub, BitVec.toNat_ofNat, Nat.mod_eq_of_lt h64]
     have := (w wFuelIn).isLt
@@ -2957,9 +3389,9 @@ theorem inv_init (regionId cost ncarry : Nat) (h1 : 1 ≤ cost) (h64 : cost < 2 
 /-! ### The compiler as compiled code runs it
 
 `run2` keeps the value environment as a list appended at its end and read by index, and finds a
-memoized word by scanning `mat` or `ens`: on a region of ten thousand operations that is
+committed word by scanning `mat` or `memo`: on a region of ten thousand operations that is
 quadratic. `run2F` runs the same operations on `FSt`, whose environment is an `Array` and whose
-`mat` and `ens` are mirrored by hash maps (`FSt.HOk`), and the field state on `FX`, whose values
+`mat` and `memo` are mirrored by hash maps (`FSt.HOk`), and the field state on `FX`, whose values
 and rows are `Array`s. `run2_eq_run2F` (`@[csimp]`) proves them equal, so compiled callers of
 `run2` run `run2F` while every proof keeps reading `run2`. -/
 
@@ -2968,7 +3400,9 @@ deriving instance Hashable for WordLin
 
 instance : LawfulHashable WordLin := ⟨fun a b h => by rw [eq_of_beq h]⟩
 
-instance : LawfulHashable (WordLin × WordLin) := ⟨fun a b h => by rw [eq_of_beq h]⟩
+deriving instance Hashable for Gate
+
+instance : LawfulHashable (Gate × WordLin × WordLin) := ⟨fun a b h => by rw [eq_of_beq h]⟩
 
 structure FSt where
   next : Nat
@@ -2977,32 +3411,33 @@ structure FSt where
   env : Array WordLin
   mat : List (WordLin × Nat)
   matH : Std.HashMap WordLin Nat
-  ens : List (WordLin × WordLin × Nat)
-  ensH : Std.HashMap (WordLin × WordLin) Nat
+  memo : List (Gate × WordLin × WordLin × Nat)
+  memoH : Std.HashMap (Gate × WordLin × WordLin) Nat
   ok : WordLin
   status : WordLin
+  trapped : WordLin
   fuel : WordLin
   effects : List Effect
 
 /-- The compiler state an `FSt` stands for. -/
 def FSt.toR (f : FSt) : RSt :=
-  { next := f.next, rows := f.rows, muls := f.muls, env := f.env.toList, mat := f.mat, ens := f.ens,
-    ok := f.ok, status := f.status, fuel := f.fuel, effects := f.effects }
+  { next := f.next, rows := f.rows, muls := f.muls, env := f.env.toList, mat := f.mat, memo := f.memo,
+    ok := f.ok, status := f.status, trapped := f.trapped, fuel := f.fuel, effects := f.effects }
 
-/-- The hash maps answer what a scan of `mat` and `ens` answers. -/
+/-- The hash maps answer what a scan of `mat` and `memo` answers. -/
 def FSt.HOk (f : FSt) : Prop :=
   (∀ l, f.matH[l]? = (f.mat.find? (fun m => m.1 == l)).map (·.2)) ∧
-  ∀ a b, f.ensH[(a, b)]? = (f.ens.find? (fun e => e.1 == a && e.2.1 == b)).map (·.2.2)
+  ∀ g a b, f.memoH[(g, a, b)]? = findGate f.memo g a b
 
 def matIndex (mat : List (WordLin × Nat)) : Std.HashMap WordLin Nat :=
   mat.foldr (fun m h => h.insert m.1 m.2) ∅
 
-def ensIndex (ens : List (WordLin × WordLin × Nat)) : Std.HashMap (WordLin × WordLin) Nat :=
-  ens.foldr (fun e h => h.insert (e.1, e.2.1) e.2.2) ∅
+def memoIndex (memo : List (Gate × WordLin × WordLin × Nat)) : Std.HashMap (Gate × WordLin × WordLin) Nat :=
+  memo.foldr (fun e h => h.insert (e.1, e.2.1, e.2.2.1) e.2.2.2) ∅
 
 def FSt.ofR (s : RSt) : FSt :=
   { next := s.next, rows := s.rows, muls := s.muls, env := s.env.toArray, mat := s.mat,
-    matH := matIndex s.mat, ens := s.ens, ensH := ensIndex s.ens, ok := s.ok, status := s.status,
+    matH := matIndex s.mat, memo := s.memo, memoH := memoIndex s.memo, ok := s.ok, status := s.status, trapped := s.trapped,
     fuel := s.fuel, effects := s.effects }
 
 theorem matIndex_get (mat : List (WordLin × Nat)) (l : WordLin) :
@@ -3014,28 +3449,29 @@ theorem matIndex_get (mat : List (WordLin × Nat)) (l : WordLin) :
     rw [Std.HashMap.getElem?_insert, ih, List.find?_cons]
     by_cases h : m.1 == l <;> simp [h]
 
-theorem ensIndex_get (ens : List (WordLin × WordLin × Nat)) (a b : WordLin) :
-    (ensIndex ens)[(a, b)]? = (ens.find? (fun e => e.1 == a && e.2.1 == b)).map (·.2.2) := by
-  induction ens with
-  | nil => simp [ensIndex]
+theorem findGate_cons (e : Gate × WordLin × WordLin × Nat) (memo : List (Gate × WordLin × WordLin × Nat))
+    (g : Gate) (a b : WordLin) : findGate (e :: memo) g a b =
+      if (e.1, e.2.1, e.2.2.1) == (g, a, b) then some e.2.2.2 else findGate memo g a b := by
+  unfold findGate
+  rw [List.find?_cons]
+  have hk : (e.1 == g && e.2.1 == a && e.2.2.1 == b) = ((e.1, e.2.1, e.2.2.1) == (g, a, b)) := by
+    rw [Bool.eq_iff_iff]; simp [and_assoc]
+  rw [hk]
+  cases (e.1, e.2.1, e.2.2.1) == (g, a, b) <;> simp
+
+theorem memoIndex_get (memo : List (Gate × WordLin × WordLin × Nat)) (g : Gate) (a b : WordLin) :
+    (memoIndex memo)[(g, a, b)]? = findGate memo g a b := by
+  induction memo with
+  | nil => simp [memoIndex, findGate]
   | cons e es ih =>
-    simp only [ensIndex, List.foldr_cons] at ih ⊢
-    rw [Std.HashMap.getElem?_insert, ih, List.find?_cons]
-    by_cases h : (e.1 == a && e.2.1 == b) = true
-    · have hk : ((e.1, e.2.1) == (a, b)) = true := by
-        simp only [Bool.and_eq_true, beq_iff_eq] at h; simp [h.1, h.2]
-      simp [h, hk]
-    · have hk : ((e.1, e.2.1) == (a, b)) = false := by
-        simp only [Bool.and_eq_true, beq_iff_eq, not_and] at h
-        simp only [beq_eq_false_iff_ne, ne_eq, Prod.mk.injEq, not_and]; exact h
-      simp only [hk, Bool.false_eq_true, ↓reduceIte]
-      simp only [Bool.not_eq_true] at h; simp [h]
+    simp only [memoIndex, List.foldr_cons] at ih ⊢
+    rw [Std.HashMap.getElem?_insert, ih, findGate_cons]
 
 theorem FSt.toR_ofR (s : RSt) : (FSt.ofR s).toR = s := by
   simp [FSt.ofR, FSt.toR]
 
 theorem FSt.hok_ofR (s : RSt) : (FSt.ofR s).HOk :=
-  ⟨fun l => matIndex_get _ l, fun a b => ensIndex_get _ a b⟩
+  ⟨fun l => matIndex_get _ l, fun g a b => memoIndex_get _ g a b⟩
 
 def pushValF (l : WordLin) (f : FSt) : FSt := { f with env := f.env.push l }
 
@@ -3057,14 +3493,18 @@ def materializeF (l : WordLin) (f : FSt) : Nat × FSt :=
 
 def asMaskF (c : WordLin) (f : FSt) : WordLin × FSt :=
   if c.isMask then (c, f)
-  else if c.terms = [] then
-    (WordLin.const (if c.constWord.getLsbD 0 then BitVec.allOnes 64 else 0#64), f)
   else
-    let r := materializeF c f
-    let t := r.2.next
-    (WordLin.shift t (.sar 63),
-      { r.2 with next := t + 1,
-                 rows := WordAndRow.eqLin (WordLin.word t) (WordLin.shift r.1 (.sll 63)) :: r.2.rows })
+    let k := WordLin.const (if c.constWord.getLsbD 0 then BitVec.allOnes 64 else 0#64)
+    match c.topForm? with
+    | some t =>
+      if t.allIdB then ((spread t).xorC k, f)
+      else
+        let r := materializeF t f
+        ((WordLin.shift r.1 (.sar 63)).xorC k, r.2)
+    | none =>
+      let r := materializeF c f
+      let t := materializeF (WordLin.shift r.1 (.sll 63)) r.2
+      (WordLin.shift t.1 (.sar 63), t.2)
 
 def asIdF (l : WordLin) (f : FSt) : WordLin × FSt :=
   if l.allIdB then (l, f) else
@@ -3078,6 +3518,17 @@ def matListF : List WordLin → FSt → List Nat × FSt
     let rs := matListF ls r.2
     (r.1 :: rs.1, rs.2)
 
+def seenF (h : Std.HashMap (Gate × WordLin × WordLin) Nat) (g : Gate) (a b : WordLin) : Option Nat :=
+  match h[(g, a, b)]? with
+  | some n => some n
+  | none => if g.comm then h[(g, b, a)]? else none
+
+def gateF (g : Gate) (a b : WordLin) (f : FSt) : Nat × FSt :=
+  match seenF f.memoH g a b with
+  | some n => (n, f)
+  | none => (f.next, { f with next := f.next + 1, rows := g.row a b f.next :: f.rows,
+                              memo := (g, a, b, f.next) :: f.memo, memoH := f.memoH.insert (g, a, b) f.next })
+
 def enableF (c : WordLin) (f : FSt) : (Nat × WordLin) × FSt :=
   let r1 := asMaskF c f
   let m := r1.1
@@ -3086,13 +3537,8 @@ def enableF (c : WordLin) (f : FSt) : (Nat × WordLin) × FSt :=
     let r2 := materializeF s1.ok s1
     ((r2.1, s1.ok), r2.2)
   else
-    match s1.ensH[(s1.ok, m)]? with
-    | some e => ((e, WordLin.shift e (.sar 63)), s1)
-    | none =>
-      let e := s1.next
-      ((e, WordLin.shift e (.sar 63)),
-        { s1 with next := e + 1, rows := ⟨s1.ok, m, WordLin.word e⟩ :: s1.rows, ens := (s1.ok, m, e) :: s1.ens,
-                  ensH := s1.ensH.insert (s1.ok, m) e })
+    let r2 := gateF .and s1.ok m s1
+    ((r2.1, WordLin.shift r2.1 (.sar 63)), r2.2)
 
 /-! #### Simulation of the primitives -/
 
@@ -3101,7 +3547,8 @@ def enableF (c : WordLin) (f : FSt) : (Nat × WordLin) × FSt :=
 @[simp] theorem toR_muls (f : FSt) : f.toR.muls = f.muls := rfl
 @[simp] theorem toR_env (f : FSt) : f.toR.env = f.env.toList := rfl
 @[simp] theorem toR_mat (f : FSt) : f.toR.mat = f.mat := rfl
-@[simp] theorem toR_ens (f : FSt) : f.toR.ens = f.ens := rfl
+@[simp] theorem toR_memo (f : FSt) : f.toR.memo = f.memo := rfl
+@[simp] theorem toR_trapped (f : FSt) : f.toR.trapped = f.trapped := rfl
 @[simp] theorem toR_ok (f : FSt) : f.toR.ok = f.ok := rfl
 @[simp] theorem toR_status (f : FSt) : f.toR.status = f.status := rfl
 @[simp] theorem toR_fuel (f : FSt) : f.toR.fuel = f.fuel := rfl
@@ -3153,17 +3600,43 @@ theorem asMask_toR {f : FSt} (h : f.HOk) (c : WordLin) :
   unfold asMask asMaskF
   split
   · rfl
-  · split
-    · rfl
-    · simp only [materialize_toR h]; simp [FSt.toR]
+  · cases ht : c.topForm? with
+    | some t =>
+      dsimp only
+      split
+      · rfl
+      · simp only [materialize_toR h]
+    | none =>
+      dsimp only
+      simp only [materialize_toR h, materialize_toR (hok_materializeF h _)]
 
 theorem hok_asMaskF {f : FSt} (h : f.HOk) (c : WordLin) : (asMaskF c f).2.HOk := by
   unfold asMaskF
   split
   · exact h
-  · split
-    · exact h
-    · exact hok_materializeF h c
+  · dsimp only
+    split
+    · split
+      · exact h
+      · exact hok_materializeF h _
+    · exact hok_materializeF (hok_materializeF h _) _
+
+theorem seenF_eq {f : FSt} (h : f.HOk) (g : Gate) (a b : WordLin) : seenF f.memoH g a b = seen f.memo g a b := by
+  simp only [seenF, seen, h.2 g a b, h.2 g b a]
+
+theorem gate_toR {f : FSt} (h : f.HOk) (g : Gate) (a b : WordLin) :
+    gate g a b f.toR = ((gateF g a b f).1, (gateF g a b f).2.toR) := by
+  unfold gate gateF
+  rw [seenF_eq h, toR_memo]
+  cases seen f.memo g a b <;> rfl
+
+theorem hok_gateF {f : FSt} (h : f.HOk) (g : Gate) (a b : WordLin) : (gateF g a b f).2.HOk := by
+  unfold gateF
+  split
+  · exact h
+  · refine ⟨h.1, fun g' a' b' => ?_⟩
+    dsimp only
+    rw [Std.HashMap.getElem?_insert, findGate_cons, h.2]
 
 theorem asId_toR {f : FSt} (h : f.HOk) (l : WordLin) :
     asId l f.toR = ((asIdF l f).1, (asIdF l f).2.toR) := by
@@ -3188,86 +3661,61 @@ theorem matList_toR : ∀ (ls : List WordLin) {f : FSt}, f.HOk →
 
 theorem enable_toR {f : FSt} (h : f.HOk) (c : WordLin) :
     enable c f.toR = ((enableF c f).1, (enableF c f).2.toR) := by
-  have hm := asMask_toR h c
   have h1 := hok_asMaskF h c
   unfold enable enableF
-  simp only [hm]
-  generalize asMaskF c f = r at h1
-  obtain ⟨m, s1⟩ := r
-  simp only
+  simp only [asMask_toR h]
   split
   · simp only [toR_ok, materialize_toR h1]
-  · rw [show s1.toR.ens.find? (fun e => e.1 == s1.toR.ok && e.2.1 == m) =
-        s1.ens.find? (fun e => e.1 == s1.ok && e.2.1 == m) from rfl]
-    have hk := h1.2 s1.ok m
-    cases hf : s1.ens.find? (fun e => e.1 == s1.ok && e.2.1 == m) with
-    | some e => rw [hf] at hk; simp [hk]
-    | none => rw [hf] at hk; simp [hk, FSt.toR]
+  · simp only [toR_ok, gate_toR h1]
 
 theorem hok_enableF {f : FSt} (h : f.HOk) (c : WordLin) : (enableF c f).2.HOk := by
   have h1 := hok_asMaskF h c
   unfold enableF
-  generalize asMaskF c f = r at h1
-  obtain ⟨m, s1⟩ := r
-  simp only
+  dsimp only
   split
   · exact hok_materializeF h1 _
-  · split
-    · exact h1
-    · rename_i hn
-      refine ⟨h1.1, fun a b => ?_⟩
-      simp only
-      rw [Std.HashMap.getElem?_insert, List.find?_cons]
-      by_cases hk : (s1.ok == a && m == b) = true
-      · have hk' : ((s1.ok, m) == (a, b)) = true := by
-          simp only [Bool.and_eq_true, beq_iff_eq] at hk; simp [hk.1, hk.2]
-        simp [hk, hk']
-      · have hk' : ((s1.ok, m) == (a, b)) = false := by
-          simp only [Bool.and_eq_true, beq_iff_eq, not_and] at hk
-          simp only [beq_eq_false_iff_ne, ne_eq, Prod.mk.injEq, not_and]; exact hk
-        simp only [hk', Bool.false_eq_true, ↓reduceIte]
-        simp only [Bool.not_eq_true] at hk; simp only [hk]
-        exact h1.2 a b
-
+  · exact hok_gateF h1 _ _ _
 
 /-! #### The operations on `FSt` (the text of `opAnd` .. `opBlock` with `F` primitives) -/
 
 def opAndF (a b : WordLin) (st : FSt) : FSt :=
   match a.andFuse? b with
   | some l => pushValF l st
-  | none =>
-    let d := st.next
-    pushValF (WordLin.word d) { st with next := d + 1, rows := [⟨a, b, WordLin.word d⟩] ++ st.rows }
+  | none => let r := gateF .and a b st; pushValF (WordLin.word r.1) r.2
 
 def opOrF (a b : WordLin) (st : FSt) : FSt :=
-  let d := st.next
-  pushValF (WordLin.word d)
-    { st with next := d + 1, rows := [⟨a.notC, b.notC, (WordLin.word d).notC⟩] ++ st.rows }
+  match a.notC.andFuse? b.notC with
+  | some l => pushValF l.notC st
+  | none => let r := gateF .or a b st; pushValF (WordLin.word r.1) r.2
 
 def opShiftF (a : WordLin) (op : ShiftOp) (st : FSt) : FSt :=
-  match bareWord? a with
-  | some i => pushValF (WordLin.shift i op) st
+  match a.shiftC? op with
+  | some l => pushValF l st
   | none =>
     let r := materializeF a st
     pushValF (WordLin.shift r.1 op) r.2
 
 def opAddF (sub : Bool) (a b : WordLin) (st : FSt) : FSt :=
-  let r1 := asIdF a st
-  let r2 := asIdF b r1.2
-  let s := r2.2
-  let d := s.next
-  pushValF (WordLin.word d)
-    { s with next := d + 1,
-             rows := [if sub then add64Row r1.1 r2.1.notC d true else add64Row r1.1 r2.1 d false] ++ s.rows }
+  if b = WordLin.zero then pushValF a st
+  else if a.terms = [] ∧ b.terms = [] then
+    pushValF (WordLin.const (if sub then a.constWord - b.constWord else a.constWord + b.constWord)) st
+  else if sub = false ∧ a = WordLin.zero then pushValF b st
+  else
+    let r1 := asIdF a st
+    let r2 := asIdF b r1.2
+    let r := gateF (if sub then .sub else .add) r1.1 r2.1 r2.2
+    pushValF (WordLin.word r.1) r.2
 
 def opLtuF (a b : WordLin) (st : FSt) : FSt :=
-  let c := st.next
-  pushValF (WordLin.shift c (.sar 63)) { st with next := c + 1, rows := [borrowRow a b c] ++ st.rows }
+  let r := gateF .bor a b st
+  pushValF (WordLin.shift r.1 (.sar 63)) r.2
 
 def opZeroF (neg : Bool) (a : WordLin) (st : FSt) : FSt :=
-  let c := st.next
-  let m := WordLin.shift c (.sar 63)
-  pushValF (if neg then m.notC else m) { st with next := c + 1, rows := [borrowRow WordLin.zero a c] ++ st.rows }
+  if a.isMask then pushValF (if neg then a.notC else a) st
+  else
+    let r := gateF .bor WordLin.zero a st
+    let m := WordLin.shift r.1 (.sar 63)
+    pushValF (if neg then m.notC else m) r.2
 
 def opBit0F (a : WordLin) (st : FSt) : FSt :=
   let r := asMaskF a st
@@ -3275,9 +3723,12 @@ def opBit0F (a : WordLin) (st : FSt) : FSt :=
 
 def opMuxF (m t f : WordLin) (st : FSt) : FSt :=
   let r := asMaskF m st
-  let s := r.2
-  let d := s.next
-  pushValF (WordLin.word d) { s with next := d + 1, rows := [muxRow r.1 t f d] ++ s.rows }
+  match r.1.andFuse? (t.xorC f) with
+  | some l => pushValF (l.xorC f) r.2
+  | none =>
+    let s := r.2
+    let d := s.next
+    pushValF (WordLin.word d) { s with next := d + 1, rows := [muxRow r.1 t f d] ++ s.rows }
 
 def opMulF (a b : WordLin) (st : FSt) : FSt :=
   let r1 := materializeF a st
@@ -3350,28 +3801,22 @@ def opHashF (c : WordLin) (ins : List WordLin) (st : FSt) : FSt :=
 
 def callStateF (s : FSt) (en kw a0w a1w fw : Nat) (cw : List Nat) (adj : Bool) (enL : WordLin)
     (row0 : Option Nat := none) : FSt :=
-  { s with next := s.next + 6,
+  { s with next := s.next + 4,
            rows := [pinRow enL s.next WordLin.zero, pinRow enL (s.next + 1) (WordLin.word fw),
                     pinRow enL (s.next + 2) WordLin.zero,
-                    borrowRow (WordLin.word fw) (WordLin.word (s.next + 1)) (s.next + 3),
-                    WordAndRow.eqLin (WordLin.shift (s.next + 3) (.srl 63)) WordLin.zero,
-                    borrowRow WordLin.zero (WordLin.word (s.next + 2)) (s.next + 4),
-                    WordAndRow.eqLin (WordLin.word (s.next + 5))
-                      (s.ok.xorC (WordLin.shift (s.next + 4) (.sar 63)))] ++ s.rows,
-           mat := (WordLin.shift (s.next + 5) (.sar 63), s.next + 5) :: s.mat,
-           matH := s.matH.insert (WordLin.shift (s.next + 5) (.sar 63)) (s.next + 5),
+                    stopRow s.ok (WordLin.word (s.next + 2)) (s.next + 3)] ++ s.rows,
            effects := [Effect.call ⟨en, kw, a0w, a1w, fw, s.next, s.next + 1, s.next + 2, cw, adj, row0⟩] ++ s.effects,
-           ok := WordLin.shift (s.next + 5) (.sar 63),
+           ok := (WordLin.shift (s.next + 3) (.sar 63)).notC,
            status := s.status.xorC (WordLin.word (s.next + 2)),
            fuel := WordLin.word (s.next + 1) }
 
-def trapStateF (s : FSt) (o : Nat) (m : WordLin) : FSt :=
+def trapStateF (s : FSt) (m : WordLin) : FSt :=
   { s with next := s.next + 1,
            rows := [⟨s.ok, m.notC, WordLin.word s.next⟩] ++ s.rows,
            mat := (WordLin.shift s.next (.sar 63), s.next) :: s.mat,
            matH := s.matH.insert (WordLin.shift s.next (.sar 63)) s.next,
            ok := WordLin.shift s.next (.sar 63),
-           status := (s.status.xorC (maskTwo o)).xorC (maskTwo s.next) }
+           trapped := (s.trapped.xorC s.ok).xorC (WordLin.shift s.next (.sar 63)) }
 
 /-- Remembering one more committed word keeps the hash map in step with `mat`. -/
 theorem hok_consMat {f : FSt} (h : f.HOk) (l : WordLin) (o : Nat) :
@@ -3382,9 +3827,9 @@ theorem hok_consMat {f : FSt} (h : f.HOk) (l : WordLin) (o : Nat) :
   · simp [hk]
   · simp only [hk, Bool.false_eq_true, ↓reduceIte]; exact h.1 k
 
-theorem trapState_toR (f : FSt) (o : Nat) (m : WordLin) : trapState f.toR o m = (trapStateF f o m).toR := rfl
+theorem trapState_toR (f : FSt) (m : WordLin) : trapState f.toR m = (trapStateF f m).toR := rfl
 
-theorem hok_trapStateF {f : FSt} (h : f.HOk) (o : Nat) (m : WordLin) : (trapStateF f o m).HOk :=
+theorem hok_trapStateF {f : FSt} (h : f.HOk) (m : WordLin) : (trapStateF f m).HOk :=
   ⟨hok_consMat h _ _, h.2⟩
 
 theorem callState_toR (f : FSt) (en kw a0w a1w fw : Nat) (cw : List Nat) (adj : Bool) (enL : WordLin)
@@ -3392,8 +3837,7 @@ theorem callState_toR (f : FSt) (en kw a0w a1w fw : Nat) (cw : List Nat) (adj : 
     callState f.toR en kw a0w a1w fw cw adj enL row0 = (callStateF f en kw a0w a1w fw cw adj enL row0).toR := rfl
 
 theorem hok_callStateF {f : FSt} (h : f.HOk) (en kw a0w a1w fw : Nat) (cw : List Nat) (adj : Bool)
-    (enL : WordLin) (row0 : Option Nat) : (callStateF f en kw a0w a1w fw cw adj enL row0).HOk :=
-  ⟨hok_consMat h _ _, h.2⟩
+    (enL : WordLin) (row0 : Option Nat) : (callStateF f en kw a0w a1w fw cw adj enL row0).HOk := h
 
 def opCallF (c k a0 a1 : WordLin) (cs : List WordLin) (adj : Bool) (st : FSt) (row0 : Option Nat := none) : FSt :=
   let r1 := enableF c st
@@ -3461,8 +3905,12 @@ def opTreadF (c key : WordLin) (tbl : List (List (BitVec 64))) (pos : StaticAt) 
 
 def opTrapF (c : WordLin) (st : FSt) : FSt :=
   let r1 := asMaskF c st
-  let r2 := materializeF r1.2.ok r1.2
-  trapStateF r2.2 r2.1 r1.1
+  trapStateF r1.2 r1.1
+
+def opTrapNzF (a : WordLin) (st : FSt) : FSt :=
+  let ok := (WordLin.shift st.next (.sar 63)).notC
+  { st with next := st.next + 1, rows := [stopRow st.ok a st.next] ++ st.rows, ok := ok,
+            trapped := (st.trapped.xorC st.ok).xorC ok }
 
 def opBlockF (c : HostedCircuit) (ins : List WordLin) (st : FSt) : FSt :=
   let r := matListF ((List.range c.val.inputWords).map fun i => ins.getD i WordLin.zero) st
@@ -3541,8 +3989,8 @@ theorem matList_eq {f : FSt} (h : f.HOk) (ls : List WordLin) :
 theorem hok_matListF {f : FSt} (h : f.HOk) (ls : List WordLin) : (matListF ls f).2.HOk := (matList_toR ls h).2
 
 theorem hok_mk (S : FSt) (n : Nat) (rows : List WordAndRow) (muls : List IntMul64Row) (env : Array WordLin)
-    (ok status fuel : WordLin) (effects : List Effect) :
-    (FSt.mk n rows muls env S.mat S.matH S.ens S.ensH ok status fuel effects).HOk ↔ S.HOk := Iff.rfl
+    (ok status trapped fuel : WordLin) (effects : List Effect) :
+    (FSt.mk n rows muls env S.mat S.matH S.memo S.memoH ok status trapped fuel effects).HOk ↔ S.HOk := Iff.rfl
 
 theorem hok_foldl_push {f : FSt} (h : f.HOk) (os : List Nat) :
     (os.foldl (fun acc o => pushValF (WordLin.word o) acc) f).HOk := by
@@ -3555,27 +4003,56 @@ theorem stepOp_toR {f : FSt} (h : f.HOk) (op : SOp) :
   cases op
   case and a b =>
     simp only [stepOp, stepOpF, val_toR, opAnd, opAndF]
-    split
-    · exact ⟨pushVal_toR _ _, hok_pushValF h⟩
-    · exact ⟨by simp [FSt.toR, pushVal, pushValF, Array.toList_push], hok_pushValF h⟩
+    cases (valF f a).andFuse? (valF f b) with
+    | some l => exact ⟨pushVal_toR _ _, hok_pushValF h⟩
+    | none => simp only [gate_toR h, pushVal_toR, true_and]; exact hok_pushValF (hok_gateF h _ _ _)
+  case or a b =>
+    simp only [stepOp, stepOpF, val_toR, opOr, opOrF]
+    cases (valF f a).notC.andFuse? (valF f b).notC with
+    | some l => exact ⟨pushVal_toR _ _, hok_pushValF h⟩
+    | none => simp only [gate_toR h, pushVal_toR, true_and]; exact hok_pushValF (hok_gateF h _ _ _)
   case trap c =>
-    have e1 := asMask_toR h (valF f c)
-    have h1 := hok_asMaskF h (valF f c)
-    simp only [stepOp, stepOpF, val_toR, opTrap, opTrapF, e1, toR_ok, materialize_toR h1, trapState_toR, true_and]
-    exact hok_trapStateF (hok_materializeF h1 _) _ _
+    simp only [stepOp, stepOpF, val_toR, opTrap, opTrapF, asMask_toR h, trapState_toR, true_and]
+    exact hok_trapStateF (hok_asMaskF h _) _
   case shift a op =>
     simp only [stepOp, stepOpF, val_toR, opShift, opShiftF]
-    cases bareWord? (valF f a) <;>
-      simp (maxDischargeDepth := 32) only [materialize_toR, hok_materializeF, hok_pushValF, pushVal_toR, h, and_true]
+    cases (valF f a).shiftC? op with
+    | some l => exact ⟨pushVal_toR _ _, hok_pushValF h⟩
+    | none => simp only [materialize_toR h, pushVal_toR, true_and]; exact hok_pushValF (hok_materializeF h _)
+  case add a b | sub a b =>
+    have h1 := hok_asIdF h (valF f a)
+    have h2 := hok_asIdF h1 (valF f b)
+    simp only [stepOp, stepOpF, val_toR, opAdd, opAddF]
+    split
+    · exact ⟨pushVal_toR _ _, hok_pushValF h⟩
+    · split
+      · exact ⟨pushVal_toR _ _, hok_pushValF h⟩
+      · split
+        · exact ⟨pushVal_toR _ _, hok_pushValF h⟩
+        · simp only [asId_toR h, asId_toR h1, gate_toR h2, pushVal_toR, true_and]
+          exact hok_pushValF (hok_gateF h2 _ _ _)
+  case ltu a b =>
+    simp only [stepOp, stepOpF, val_toR, opLtu, opLtuF, gate_toR h, pushVal_toR, true_and]
+    exact hok_pushValF (hok_gateF h _ _ _)
+  case isZero a | neZero a =>
+    simp only [stepOp, stepOpF, val_toR, opZero, opZeroF]
+    split
+    · exact ⟨pushVal_toR _ _, hok_pushValF h⟩
+    · simp only [gate_toR h, pushVal_toR, true_and]; exact hok_pushValF (hok_gateF h _ _ _)
+  case mux m t e =>
+    have h1 := hok_asMaskF h (valF f m)
+    simp only [stepOp, stepOpF, val_toR, opMux, opMuxF, asMask_toR h]
+    cases (asMaskF (valF f m) f).1.andFuse? ((valF f t).xorC (valF f e)) with
+    | some l => exact ⟨pushVal_toR _ _, hok_pushValF h1⟩
+    | none => exact ⟨by simp [FSt.toR, pushVal, pushValF, Array.toList_push], hok_pushValF h1⟩
   all_goals
-    try simp only [stepOp, stepOpF, val_toR, opAnd, opAndF, opOr, opOrF, opAdd, opAddF,
-      opLtu, opLtuF, opZero, opZeroF, opBit0, opBit0F, opMux, opMuxF, opMul, opMulF, opRead, opReadF,
+    try simp only [stepOp, stepOpF, val_toR, opBit0, opBit0F, opMul, opMulF, opRead, opReadF,
       opAlloc, opAllocF, opHashRead, opHashReadF, opHashAlloc, opHashAllocF, opHash, opHashF,
       opCall, opCallF, opHashAl, opHashAlF, opPeek, opPeekF, opLook, opLookF,
-      opTread, opTreadF, opTrap, opTrapF, opBlock, opBlockF, opTwistRd, opTwistRdF, opTwistWr, opTwistWrF]
+      opTread, opTreadF, opBlock, opBlockF, opTwistRd, opTwistRdF, opTwistWr, opTwistWrF]
     try simp (maxDischargeDepth := 32) only [materialize_toR, hok_materializeF, enable_toR, hok_enableF, asMask_toR, hok_asMaskF,
       asId_toR, hok_asIdF, matList_eq, hok_matListF, hok_pushValF, hok_pushValsF, hok_foldl_push, hok_mk,
-      trapState_toR, hok_trapStateF, callState_toR, hok_callStateF, pushVal_toR, h, and_true]
+      callState_toR, hok_callStateF, pushVal_toR, h, and_true]
     try simp [FSt.toR, pushVal, pushValF, pushVals, pushValsF, Array.toList_push, Array.toList_append, List.append_assoc]
 
 /-! #### Field operations and the fold -/
@@ -3646,47 +4123,57 @@ theorem stepX_toR (sb : Nat) {p : FSt × FX} (h : p.1.HOk) (op : SOp) :
     obtain ⟨e, h'⟩ := stepOp_toR h _
     exact ⟨by simp only [stepX, stepXF, e], h'⟩
 
-theorem foldl_stepXF (sb : Nat) : ∀ (ops : List SOp) (p : FSt × FX), p.1.HOk →
-    ops.foldl (stepX sb) (p.1.toR, p.2.toX) =
-      ((ops.foldl (stepXF sb) p).1.toR, (ops.foldl (stepXF sb) p).2.toX)
+def stepCOpF (sb : Nat) (p : FSt × FX) : COp → FSt × FX
+  | .op o => stepXF sb p o
+  | .trapNz a => (opTrapNzF (valF p.1 a) p.1, p.2)
+
+theorem stepCOp_toR (sb : Nat) {p : FSt × FX} (h : p.1.HOk) (op : COp) :
+    stepCOp sb (p.1.toR, p.2.toX) op = ((stepCOpF sb p op).1.toR, (stepCOpF sb p op).2.toX) ∧
+      (stepCOpF sb p op).1.HOk := by
+  cases op with
+  | op o => exact stepX_toR sb h o
+  | trapNz a => exact ⟨by simp only [stepCOp, stepCOpF, val_toR]; rfl, h⟩
+
+theorem foldl_stepCOpF (sb : Nat) : ∀ (ops : List COp) (p : FSt × FX), p.1.HOk →
+    ops.foldl (stepCOp sb) (p.1.toR, p.2.toX) =
+      ((ops.foldl (stepCOpF sb) p).1.toR, (ops.foldl (stepCOpF sb) p).2.toX)
   | [], _, _ => rfl
   | op :: ops, p, h => by
-    obtain ⟨e, h'⟩ := stepX_toR sb h op
+    obtain ⟨e, h'⟩ := stepCOp_toR sb h op
     simp only [List.foldl_cons, e]
-    exact foldl_stepXF sb ops _ h'
+    exact foldl_stepCOpF sb ops _ h'
 
 /-- `run2` as compiled code runs it (see `FSt`). -/
 def run2F (src : SemSrc) : RSt × XSt :=
-  let p := src.ops.foldl (stepXF src.slotBase) (FSt.ofR (initSt src.regionId src.cost src.ncarry), x0F)
+  let p := (tight src).foldl (stepCOpF src.slotBase) (FSt.ofR (initSt src.regionId src.cost src.ncarry), x0F)
   (p.1.toR, p.2.toX)
 
-/-- The fold of a region's operations from the preamble. -/
+/-- The fold of a region's operations, as `tight` rewrites them, from the preamble. -/
 def run2 (src : SemSrc) : RSt × XSt :=
-  src.ops.foldl (stepX src.slotBase) (initSt src.regionId src.cost src.ncarry, x0)
+  (tight src).foldl (stepCOp src.slotBase) (initSt src.regionId src.cost src.ncarry, x0)
 
 /-- Compiled code runs `run2` as `run2F`: every later definition, `runOps`, `runX` and `compile`
 included, calls the `Array` implementation. -/
 @[csimp] theorem run2_eq_run2F : @run2 = @run2F := by
   funext src
-  have e := foldl_stepXF src.slotBase src.ops (FSt.ofR (initSt src.regionId src.cost src.ncarry), x0F)
+  have e := foldl_stepCOpF src.slotBase (tight src) (FSt.ofR (initSt src.regionId src.cost src.ncarry), x0F)
     (FSt.hok_ofR _)
   rw [FSt.toR_ofR] at e
   exact e
 
 def runOps (src : SemSrc) : RSt := (run2 src).1
 
-def runX (src : SemSrc) : XSt := (run2 src).2
+/-- The field state of a region's run. It is the source's own (`run2_snd`): `tight` rewrites no field
+operation, so the slot count a region is laid out with is read without running it. -/
+def runX (src : SemSrc) : XSt :=
+  (src.ops.foldl (stepX src.slotBase) (initSt src.regionId src.cost src.ncarry, x0)).2
 
-theorem inv_foldlX (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt), Inv cost p.1 → Inv cost (ops.foldl (stepX sb) p).1
+theorem inv_foldlC (sb : Nat) : ∀ (ops : List COp) (p : RSt × XSt), Inv cost p.1 → Inv cost (ops.foldl (stepCOp sb) p).1
   | [], _, h => h
-  | op :: ops, p, h => inv_foldlX sb ops _ (good_stepX sb p op h)
-
-theorem inv_foldl : ∀ (ops : List SOp) (st : RSt), Inv cost st → Inv cost (ops.foldl stepOp st)
-  | [], _, h => h
-  | op :: ops, st, h => inv_foldl ops _ (good_step st op h)
+  | op :: ops, p, h => inv_foldlC sb ops _ (good_stepC sb p op h)
 
 theorem inv_runOps (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) : Inv src.cost (runOps src) :=
-  inv_foldlX _ _ _ (inv_init _ _ _ h1 h64)
+  inv_foldlC _ _ _ (inv_init _ _ _ h1 h64)
 
 /-- Epilogue rows: `fuel_out = oof ? fuel_in : fuel`, `ret0 = raw & ok`. -/
 def epilogueRows (st : RSt) (raw : WordLin) (fo : Nat) : List WordAndRow :=
@@ -3696,10 +4183,33 @@ def epilogueRows (st : RSt) (raw : WordLin) (fo : Nat) : List WordAndRow :=
 /-- The least `k` with `n ≤ 2 ^ k`. -/
 def clog2 (n : Nat) : Nat := if n ≤ 1 then 0 else Nat.log2 (n - 1) + 1
 
+/-- The status word: the calls' and the preamble's statuses, and `2` when a trap has run, in the one
+row `trapped & 2 = word ^ status`. Without a trap it is the committed status form. -/
+def sealStatus (st : RSt) : Nat × RSt :=
+  if st.trapped = WordLin.zero then materialize st.status st
+  else (st.next, { st with next := st.next + 1,
+                           rows := ⟨st.trapped, WordLin.const 2#64, (WordLin.word st.next).xorC st.status⟩ :: st.rows })
+
+theorem sealStatus_spec (st : RSt) (hinv : Inv cost st) :
+    Inv cost (sealStatus st).2 ∧ Grow st (sealStatus st).2 ∧
+      ∀ w, RowsSat (sealStatus st).2.rows w → w (sealStatus st).1 = st.statusV w := by
+  unfold sealStatus
+  split
+  · rename_i h
+    obtain ⟨h1, h2, h3⟩ := materialize_spec st.status st hinv
+    refine ⟨h1, h2, fun w hw => ?_⟩
+    rw [h3 w hw, RSt.statusV, h, WordLin.eval_zero, BitVec.zero_and, BitVec.xor_zero]
+  · refine ⟨inv_of_rows hinv (fun r h => List.mem_cons_of_mem _ h) rfl rfl rfl rfl rfl rfl rfl,
+      ⟨fun _ h => List.mem_cons_of_mem _ h, fun _ h => h, fun _ h => h, rfl, rfl, rfl, rfl, rfl⟩, fun w hw => ?_⟩
+    have := (WordAndRow.sat_iff _ w).mp (hw _ List.mem_cons_self)
+    simp only [WordLin.eval_const, WordLin.eval_xorC, WordLin.eval_word] at this
+    show w st.next = _
+    rw [RSt.statusV, this, BitVec.xor_comm (w _), ← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor]
+
 def compile (src : SemSrc) : CompiledSemRegion :=
   let p := run2 src
   let st := p.1
-  let r1 := materialize st.status st
+  let r1 := sealStatus st
   let s := r1.2
   let fo := s.next
   { src
@@ -3716,17 +4226,17 @@ def compile (src : SemSrc) : CompiledSemRegion :=
     bx := p.2.bx }
 
 theorem compile_rows (src : SemSrc) (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
-    RowsSat (epilogueRows (materialize (runOps src).status (runOps src)).2 (val (runOps src) src.ret)
-      (materialize (runOps src).status (runOps src)).2.next ++
-      (materialize (runOps src).status (runOps src)).2.rows) w :=
+    RowsSat (epilogueRows (sealStatus (runOps src)).2 (val (runOps src) src.ret)
+      (sealStatus (runOps src)).2.next ++
+      (sealStatus (runOps src)).2.rows) w :=
   fun r hr => hsat.1 r (List.mem_reverse.mpr hr)
 
 /-- The invariant holds at the end of a region's body. -/
 theorem compile_inv (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w : Nat → BitVec 64)
     (hsat : (compile src).circuit.Sat w) :
-    let s := (materialize (runOps src).status (runOps src)).2
-    Inv src.cost s ∧ RowsSat s.rows w ∧ Grow (runOps src) s ∧ w (compile src).statusWord = (runOps src).status.eval w := by
-  obtain ⟨hi, hg, hf⟩ := materialize_spec _ _ (inv_runOps src h1 h64)
+    let s := (sealStatus (runOps src)).2
+    Inv src.cost s ∧ RowsSat s.rows w ∧ Grow (runOps src) s ∧ w (compile src).statusWord = (runOps src).statusV w := by
+  obtain ⟨hi, hg, hf⟩ := sealStatus_spec _ (inv_runOps src h1 h64)
   have hrows := compile_rows src w hsat
   have hs := fun r hr => hrows r (List.mem_append_right _ hr)
   exact ⟨hi, hs, hg, hf w hs⟩
@@ -3736,7 +4246,7 @@ the running fuel otherwise; `ret0` is the body's value when the lane is enabled 
 `0`, else `0`. -/
 theorem compile_epilogue_sound (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
     (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
-    w (compile src).statusWord = (runOps src).status.eval w ∧
+    w (compile src).statusWord = (runOps src).statusV w ∧
     w (compile src).fuelOutWord =
       (if (w wFuelIn).toNat < src.cost then w wFuelIn else (runOps src).fuel.eval w) ∧
     w (compile src).ret0Word =
@@ -3747,13 +4257,14 @@ theorem compile_epilogue_sound (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.c
   have r_ret := hrows _ (List.mem_cons_self)
   have r_fo := hrows _ (List.mem_cons_of_mem _ List.mem_cons_self)
   obtain ⟨⟨_, hoof⟩, _, _, a4, _, _⟩ := hi.2.2 w hs
-  have hok : (materialize (runOps src).status (runOps src)).2.ok = (runOps src).ok := hg.ok
-  have hfu : (materialize (runOps src).status (runOps src)).2.fuel = (runOps src).fuel := hg.fuel
-  have hst' : (materialize (runOps src).status (runOps src)).2.status = (runOps src).status := hg.status
+  have hok : (sealStatus (runOps src)).2.ok = (runOps src).ok := hg.ok
+  have hfu : (sealStatus (runOps src)).2.fuel = (runOps src).fuel := hg.fuel
+  have hst' : (sealStatus (runOps src)).2.statusV w = (runOps src).statusV w := by
+    rw [RSt.statusV, RSt.statusV, hg.status, hg.trapped]
   refine ⟨hst, ?_, ?_⟩
   · have hm := (muxRow_sat_iff _ _ _ _ w).mp r_fo
     simp only [WordLin.eval_shift, eval_sar63, WordLin.eval_word, hoof, hfu] at hm
-    show w (materialize (runOps src).status (runOps src)).2.next = _
+    show w (sealStatus (runOps src)).2.next = _
     rw [hm]
     by_cases hlt : (w wFuelIn).toNat < src.cost
     · simp only [hlt, ↓reduceIte, BitVec.allOnes_and]
@@ -3763,12 +4274,12 @@ theorem compile_epilogue_sound (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.c
     · simp [hlt]
   · have hr := (WordAndRow.sat_iff _ w).mp r_ret
     simp only [WordLin.eval_word] at hr
-    show w ((materialize (runOps src).status (runOps src)).2.next + 1) = _
+    show w ((sealStatus (runOps src)).2.next + 1) = _
     rw [← hr, hok]
     rw [hok, hst'] at a4
     have hOm := isMask_eval (hg.ok ▸ hi.1) w
     rw [hst]
-    by_cases hc2 : w wEn = BitVec.allOnes 64 ∧ (runOps src).status.eval w = 0#64
+    by_cases hc2 : w wEn = BitVec.allOnes 64 ∧ (runOps src).statusV w = 0#64
     · rw [a4.mpr hc2, BitVec.and_allOnes, ite_eq_left hc2]
     · rcases hOm with h0 | h0
       · rw [h0, BitVec.and_zero, ite_eq_right hc2]
@@ -3780,38 +4291,61 @@ theorem compile_effOk (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^
   intro e he
   exact ((hi.2.2 w hs).2.2.2.2.2 e (List.mem_reverse.mp he)).1
 
-/-- **Strict fuel descent of every call port.** Every call port whose `en` word has bit 0 set (the
-pointer link's "enabled") names a callee `fuel_in` strictly below its lane's `fuel_in`. -/
+/-- The fuel facts of a lane whose calls return no more fuel than they were given. -/
+theorem compile_fuelAfter (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w : Nat → BitVec 64)
+    (hsat : (compile src).circuit.Sat w) (hret : CallsReturn w (compile src).effects) :
+    ((w wFuelScan).sshiftRight 63 = 0#64 → ((runOps src).fuel.eval w).toNat < (w wFuelIn).toNat) ∧
+    ∀ e ∈ (compile src).effects, FuelAfter w ((runOps src).fuel.eval w) e := by
+  obtain ⟨hi, hs, hg, _⟩ := compile_inv src h1 h64 w hsat
+  obtain ⟨_, _, _, _, a5, a6⟩ := hi.2.2 w hs
+  have hr : CallsReturn w (sealStatus (runOps src)).2.effects := fun p hp => hret p (List.mem_reverse.mpr hp)
+  have hfu : (sealStatus (runOps src)).2.fuel = (runOps src).fuel := hg.fuel
+  rw [hfu] at a5 a6
+  exact ⟨a5.2 hr, fun e he => (a6 e (List.mem_reverse.mp he)).2 hr⟩
+
+theorem oof_iff (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w : Nat → BitVec 64)
+    (hsat : (compile src).circuit.Sat w) :
+    (w wFuelScan).sshiftRight 63 = 0#64 ↔ ¬ (w wFuelIn).toNat < src.cost := by
+  obtain ⟨hi, hs, _, _⟩ := compile_inv src h1 h64 w hsat
+  rw [(hi.2.2 w hs).1.2]
+  by_cases h : (w wFuelIn).toNat < src.cost <;> simp [h]
+
+/-- **A lane ends with no more fuel than it started with**, when its calls do. -/
+theorem compile_fuel_le (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) (hret : CallsReturn w (compile src).effects) :
+    (w (compile src).fuelOutWord).toNat ≤ (w wFuelIn).toNat := by
+  rw [(compile_epilogue_sound src h1 h64 w hsat).2.1]
+  split
+  · exact Nat.le_refl _
+  · rename_i h
+    exact Nat.le_of_lt ((compile_fuelAfter src h1 h64 w hsat hret).1 ((oof_iff src h1 h64 w hsat).mpr h))
+
+/-- **Strict fuel descent of every call port.** In a lane whose calls return no more fuel than they
+were given, every call port whose `en` word has bit 0 set (the pointer link's "enabled") names a
+callee `fuel_in` strictly below its lane's `fuel_in`. -/
 theorem compile_calls_fuel_strict (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
-    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) (hret : CallsReturn w (compile src).effects) :
     ∀ p, Effect.call p ∈ (compile src).effects → (w p.en).getLsbD 0 = true →
       (w p.fuelIn).toNat < (w wFuelIn).toNat := by
   intro p hp hb
-  obtain ⟨⟨hm, _⟩, _, h3⟩ := compile_effOk src h1 h64 w hsat _ hp
-  exact h3 ((mask_bit0 hm).mp hb)
+  obtain ⟨⟨hm, _⟩, _⟩ := compile_effOk src h1 h64 w hsat _ hp
+  exact ((compile_fuelAfter src h1 h64 w hsat hret).2 _ hp ((mask_bit0 hm).mp hb)).2.2
 
 /-- **A lane ends with no more fuel than any enabled call of it returned, and with less than any
 lane it read had at its end.** With `compile_calls_fuel_strict` this orders a lane's calls and
 static reads below it (`SemVmRefine.book_sound`'s measure). -/
 theorem compile_fuel_out (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
-    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) (hret : CallsReturn w (compile src).effects) :
     (∀ p, Effect.call p ∈ (compile src).effects → (w p.en).getLsbD 0 = true →
       (w (compile src).fuelOutWord).toNat ≤ (w p.fuelOut).toNat) ∧
     (∀ p, Effect.look p ∈ (compile src).effects → (w p.en).getLsbD 0 = true →
       (w (compile src).fuelOutWord).toNat < ((p.vals.map w).getD 4 0#64).toNat) := by
-  obtain ⟨hi, hs, hg, _⟩ := compile_inv src h1 h64 w hsat
-  obtain ⟨⟨_, hscan⟩, _, _, _, _, a6⟩ := hi.2.2 w hs
   have hfo := (compile_epilogue_sound src h1 h64 w hsat).2.1
-  have hfu : (materialize (runOps src).status (runOps src)).2.fuel = (runOps src).fuel := hg.fuel
-  have key : ∀ e ∈ (compile src).effects, FuelAfter w ((runOps src).fuel.eval w) e := by
-    intro e he
-    have := (a6 e (List.mem_reverse.mp he)).2
-    rwa [hfu] at this
-  have hnoof : (w wFuelScan).sshiftRight 63 = 0#64 → ¬ (w wFuelIn).toNat < src.cost := by
-    intro h hlt; rw [hscan] at h; simp [hlt] at h
+  have key := (compile_fuelAfter src h1 h64 w hsat hret).2
+  have hnoof := (oof_iff src h1 h64 w hsat).mp
   refine ⟨fun p hp hb => ?_, fun p hp hb => ?_⟩
-  · obtain ⟨⟨hm, _⟩, _, _⟩ := compile_effOk src h1 h64 w hsat _ hp
-    obtain ⟨hle, hsc⟩ := key _ hp ((mask_bit0 hm).mp hb)
+  · obtain ⟨⟨hm, _⟩, _⟩ := compile_effOk src h1 h64 w hsat _ hp
+    obtain ⟨hle, hsc, _⟩ := key _ hp ((mask_bit0 hm).mp hb)
     rw [hfo, ite_eq_right_iff.mpr (fun h => absurd h (hnoof hsc))]; exact hle
   · obtain ⟨⟨hm, _⟩, _⟩ := compile_effOk src h1 h64 w hsat _ hp
     obtain ⟨hlt, hsc⟩ := key _ hp ((mask_bit0 hm).mp hb)
@@ -3847,7 +4381,7 @@ theorem compile_call_en (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2
       w p.en = BitVec.allOnes 64 ∧ w wEn = BitVec.allOnes 64 := by
   obtain ⟨hi, hs, _, _⟩ := compile_inv src h1 h64 w hsat
   refine ⟨(hi.2.2 w hs).1.1, fun p hp hb => ?_⟩
-  obtain ⟨⟨hm, hl⟩, _, _⟩ := compile_effOk src h1 h64 w hsat _ hp
+  obtain ⟨⟨hm, hl⟩, _⟩ := compile_effOk src h1 h64 w hsat _ hp
   have := (mask_bit0 hm).mp hb
   exact ⟨this, hl this⟩
 
@@ -3863,7 +4397,7 @@ theorem compile_disabled (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 
   cases e with
   | call p =>
     cases hen
-    exact h.2.1 ((mask_bit0_false h.1.1).mp hb)
+    exact h.2 ((mask_bit0_false h.1.1).mp hb)
   | read en' a f s =>
     cases hen
     exact h.2 ((mask_bit0_false h.1.1).mp hb)
@@ -3933,11 +4467,204 @@ theorem foldl_stepX_snd (sb sb' : Nat) : ∀ (ops : List SOp) (p q : RSt × XSt)
   | _ :: ops, _, _, h => foldl_stepX_snd sb sb' ops _ _ (stepX_snd sb sb' h _)
 
 /-- The field state of a region's run does not depend on where its slot block is. -/
-theorem run2_snd_slotBase (i : Nat) (name : String) (c : Nat) (ops : List SOp) (ret s s' k : Nat) :
-    (run2 ⟨i, name, c, ops, ret, s, k⟩).2 = (run2 ⟨i, name, c, ops, ret, s', k⟩).2 :=
+theorem runX_slotBase (i : Nat) (name : String) (c : Nat) (ops : List SOp) (ret s s' k : Nat) :
+    runX ⟨i, name, c, ops, ret, s, k⟩ = runX ⟨i, name, c, ops, ret, s', k⟩ :=
   foldl_stepX_snd _ _ _ _ _ rfl
 
-theorem compile_nslot (src : SemSrc) : (compile src).nslot = (run2 src).2.nslot := rfl
+theorem stepX_snd_pure (sb : Nat) (p : RSt × XSt) {o : SOp} (h : isPure o = true) : (stepX sb p o).2 = p.2 := by
+  cases o <;> first | rfl | (simp [isPure] at h)
+
+theorem okActs_snd (sb ret : Nat) : ∀ (os : List SOp) (as : List Act) (n : Nat) (defs : List (Option SOp)) (dead : Nat)
+    (p q : RSt × XSt), okActs ret n defs dead os as = true → p.2 = q.2 →
+      ((os.zipWith Act.on as).foldl (stepCOp sb) p).2 = (os.foldl (stepX sb) q).2
+  | [], [], _, _, _, _, _, _, h => h
+  | [], _ :: _, _, _, _, _, _, hk, _ => by simp [okActs] at hk
+  | _ :: _, [], _, _, _, _, _, hk, _ => by simp [okActs] at hk
+  | o :: os, .keep :: as, n, defs, dead, p, q, hk, h => by
+    simp only [okActs, Bool.and_eq_true] at hk
+    exact okActs_snd sb ret os as _ _ _ _ _ hk.2 (stepX_snd sb sb h o)
+  | o :: os, .drop :: as, n, defs, dead, p, q, hk, h => by
+    simp only [okActs, Bool.and_eq_true] at hk
+    exact okActs_snd sb ret os as _ _ _ _ _ hk.2 (h.trans (stepX_snd_pure sb q hk.1).symm)
+  | o :: os, .nz a :: as, n, defs, dead, p, q, hk, h => by
+    simp only [okActs, Bool.and_eq_true] at hk
+    refine okActs_snd sb ret os as _ _ _ _ _ hk.2 (h.trans ?_)
+    cases o <;> first | rfl | (simp at hk)
+
+theorem run2_snd (src : SemSrc) : (run2 src).2 = runX src := by
+  unfold run2 runX tight
+  dsimp only
+  split
+  · rename_i h; exact okActs_snd _ _ _ _ _ _ _ _ _ h rfl
+  · rw [List.foldl_map]; rfl
+
+/-! #### Which operations commit words only
+
+The helpers that commit a value leave the effects alone, and so does every operation that asks
+nothing (`silent`). `tight` keeps what holds of every operation (`tight_holds`) and the list of
+those that ask something (`tight_keys`). -/
+
+theorem materialize_effects_eq (l : WordLin) (st : RSt) : (materialize l st).2.effects = st.effects := by
+  unfold materialize
+  split
+  · rfl
+  · split <;> rfl
+
+theorem asMask_effects_eq (c : WordLin) (st : RSt) : (asMask c st).2.effects = st.effects := by
+  unfold asMask
+  split
+  · rfl
+  · dsimp only
+    split
+    · split
+      · rfl
+      · exact materialize_effects_eq _ st
+    · exact (materialize_effects_eq _ _).trans (materialize_effects_eq c st)
+
+theorem asId_effects_eq (l : WordLin) (st : RSt) : (asId l st).2.effects = st.effects := by
+  unfold asId
+  split
+  · rfl
+  · exact materialize_effects_eq l st
+
+theorem gate_effects_eq (g : Gate) (a b : WordLin) (st : RSt) : (gate g a b st).2.effects = st.effects := by
+  unfold gate
+  split <;> rfl
+
+theorem enable_effects_eq (c : WordLin) (st : RSt) : (enable c st).2.effects = st.effects := by
+  have h1 := asMask_effects_eq c st
+  unfold enable
+  dsimp only
+  split
+  · exact (materialize_effects_eq _ _).trans h1
+  · exact (gate_effects_eq _ _ _ _).trans h1
+
+theorem matList_effects_eq : ∀ (ls : List WordLin) (st : RSt), (matList ls st).2.effects = st.effects
+  | [], _ => rfl
+  | l :: ls, st => (matList_effects_eq ls _).trans (materialize_effects_eq l st)
+
+theorem sealStatus_effects_eq (st : RSt) : (sealStatus st).2.effects = st.effects := by
+  unfold sealStatus
+  split
+  · exact materialize_effects_eq _ _
+  · rfl
+
+/-- The operations that ask nothing of the lane's surroundings. -/
+def silent : SOp → Bool
+  | .trap _ | .reserve _ => true
+  | o => isPure o
+
+theorem stepOp_silent (st : RSt) {op : SOp} (h : silent op = true) : (stepOp st op).effects = st.effects := by
+  cases op <;> first | (exact absurd h Bool.false_ne_true) | skip
+  case const | xor | not | reserve => rfl
+  case and a b =>
+    simp only [stepOp, opAnd]
+    split
+    · rfl
+    · exact gate_effects_eq _ _ _ _
+  case or a b =>
+    simp only [stepOp, opOr]
+    split
+    · rfl
+    · exact gate_effects_eq _ _ _ _
+  case shift a o =>
+    simp only [stepOp, opShift]
+    split
+    · rfl
+    · exact materialize_effects_eq _ _
+  case add a b | sub a b =>
+    simp only [stepOp, opAdd]
+    split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · exact (gate_effects_eq _ _ _ _).trans ((asId_effects_eq _ _).trans (asId_effects_eq _ _))
+  case ltu a b => exact gate_effects_eq _ _ _ _
+  case isZero a | neZero a =>
+    simp only [stepOp, opZero]
+    split
+    · rfl
+    · exact gate_effects_eq _ _ _ _
+  case bit0 a => exact asMask_effects_eq _ _
+  case mux m t f =>
+    simp only [stepOp, opMux]
+    split <;> exact asMask_effects_eq _ _
+  case trap c => exact asMask_effects_eq _ _
+
+/-- A test of source operations, on the compiler's: a fused trap passes. -/
+def COp.holds (g : SOp → Bool) : COp → Bool
+  | .op o => g o
+  | .trapNz _ => true
+
+theorem tight_holds (g : SOp → Bool) (h0 : g (.const 0#64) = true) (src : SemSrc) (h : src.ops.all g = true) :
+    (tight src).all (COp.holds g) = true := by
+  have go : ∀ (os : List SOp) (as : List Act), os.all g = true → (os.zipWith Act.on as).all (COp.holds g) = true := by
+    intro os
+    induction os with
+    | nil => intro as _; rfl
+    | cons o os ih =>
+      intro as h
+      cases as with
+      | nil => rfl
+      | cons a as =>
+        rw [List.all_cons, Bool.and_eq_true] at h
+        rw [List.zipWith_cons_cons, List.all_cons, ih as h.2, Bool.and_true]
+        cases a
+        · exact h.1
+        · exact h0
+        · rfl
+  unfold tight
+  dsimp only
+  split
+  · exact go _ _ h
+  · rw [List.all_map]; exact h
+
+/-- What a source operation is known by, on the compiler's: a fused trap is known by nothing. -/
+def COp.key {α : Type} (k : SOp → Option α) : COp → Option α
+  | .op o => k o
+  | .trapNz _ => none
+
+theorem tight_keys {α : Type} (k : SOp → Option α) (hk : ∀ o, silent o = true → k o = none) (src : SemSrc) :
+    (tight src).filterMap (COp.key k) = src.ops.filterMap k := by
+  have pure_silent : ∀ {o : SOp}, isPure o = true → silent o = true := by
+    intro o h; cases o <;> first | rfl | exact h
+  have go : ∀ (os : List SOp) (as : List Act) (n : Nat) (defs : List (Option SOp)) (dead : Nat),
+      okActs src.ret n defs dead os as = true → (os.zipWith Act.on as).filterMap (COp.key k) = os.filterMap k := by
+    intro os
+    induction os with
+    | nil => intro as _ _ _ _; rfl
+    | cons o os ih =>
+      intro as n defs dead h
+      cases as with
+      | nil => simp [okActs] at h
+      | cons a as =>
+        rw [List.zipWith_cons_cons]
+        cases a with
+        | keep =>
+          simp only [okActs, Bool.and_eq_true] at h
+          rw [List.filterMap_cons, List.filterMap_cons, ih as _ _ _ h.2]; rfl
+        | drop =>
+          simp only [okActs, Bool.and_eq_true] at h
+          rw [List.filterMap_cons_none (show COp.key k (Act.on o .drop) = none from hk _ rfl),
+            List.filterMap_cons_none (hk o (pure_silent h.1)), ih as _ _ _ h.2]
+        | nz b =>
+          simp only [okActs, Bool.and_eq_true] at h
+          have ho : silent o = true := by cases o <;> first | rfl | (simp at h)
+          rw [List.filterMap_cons_none (show COp.key k (Act.on o (.nz b)) = none from rfl),
+            List.filterMap_cons_none (hk o ho), ih as _ _ _ h.2]
+  unfold tight
+  dsimp only
+  split
+  · rename_i h; exact go _ _ _ _ _ h
+  · rw [List.filterMap_map]; rfl
+
+theorem compile_nslot (src : SemSrc) : (compile src).nslot = (runX src).nslot := by
+  rw [← run2_snd]; rfl
+
+theorem compile_bx (src : SemSrc) : (compile src).bx = (runX src).bx := by
+  rw [← run2_snd]; rfl
 end SemReg
 
 structure PB where
@@ -4065,10 +4792,9 @@ def regionCF (regionId : Nat) (name : String) (cost ncarry : Nat) (prog : SP Nat
 
 @[csimp] theorem regionC_eq_regionCF : @regionC = @regionCF := by
   funext regionId name cost ncarry prog
-  simp only [regionC, regionCF, SemReg.compile_nslot, SemReg.runX]
-  have e := fun i name c ops ret k => SemReg.run2_snd_slotBase i name c ops ret (2 ^ 40) 0 k
+  simp only [regionC, regionCF, SemReg.compile_nslot]
+  have e := fun i name c ops ret k => SemReg.runX_slotBase i name c ops ret (2 ^ 40) 0 k
   simp only [e]
-  rfl
 
 /-- A region without carried inputs. -/
 def region (regionId : Nat) (name : String) (cost : Nat) (prog : SP Nat) : SemSrc := regionC regionId name cost 0 prog
@@ -5214,12 +5940,29 @@ private theorem asMask_withEffects (c : WordLin) (st : RSt) (es : List Effect) :
     asMask c (withEffects es st) = ((asMask c st).1, withEffects es (asMask c st).2) := by
   unfold asMask
   by_cases h1 : c.isMask = true
-  · simp [h1]
-  · by_cases h2 : c.terms = []
-    · simp [h1, h2]
-    · simp only [h1, h2, ↓reduceIte]
-      rw [materialize_withEffects]
-      rfl
+  · simp only [h1, ↓reduceIte]
+  · simp only [h1, ↓reduceIte, Bool.false_eq_true]
+    cases c.topForm? with
+    | some t =>
+      dsimp only
+      by_cases h2 : t.allIdB = true
+      · simp only [h2, ↓reduceIte]
+      · simp only [h2, ↓reduceIte, Bool.false_eq_true, materialize_withEffects]
+    | none => simp only [materialize_withEffects]
+
+private theorem gate_withEffects (g : Gate) (a b : WordLin) (st : RSt) (es : List Effect) :
+    gate g a b (withEffects es st) = ((gate g a b st).1, withEffects es (gate g a b st).2) := by
+  unfold gate
+  rw [show (withEffects es st).memo = st.memo from rfl]
+  cases seen st.memo g a b <;> rfl
+
+private theorem sealStatus_withEffects (st : RSt) (es : List Effect) :
+    sealStatus (withEffects es st) = ((sealStatus st).1, withEffects es (sealStatus st).2) := by
+  unfold sealStatus
+  rw [show (withEffects es st).trapped = st.trapped from rfl]
+  by_cases h : st.trapped = WordLin.zero
+  · rw [ite_eq_left h, ite_eq_left h]; exact materialize_withEffects _ _ _
+  · rw [ite_eq_right h, ite_eq_right h]; rfl
 
 private theorem asId_withEffects (l : WordLin) (st : RSt) (es : List Effect) :
     asId l (withEffects es st) = ((asId l st).1, withEffects es (asId l st).2) := by
@@ -5246,10 +5989,8 @@ private theorem enable_withEffects (c : WordLin) (st : RSt) (es : List Effect) :
     have hok : (withEffects es s1).ok = s1.ok := rfl
     rw [hok, materialize_withEffects]
   · simp only [hm, ↓reduceIte]
-    have hens : (withEffects es s1).ens = s1.ens := rfl
     have hok : (withEffects es s1).ok = s1.ok := rfl
-    rw [hens, hok]
-    cases s1.ens.find? (fun e => e.1 == s1.ok && e.2.1 == m) <;> rfl
+    rw [hok, gate_withEffects]
 
 private theorem enable_effects (c : WordLin) (st : RSt) :
     (enable c st).2.effects = st.effects := by
@@ -5265,27 +6006,42 @@ private theorem stepOp_withEffects (st : RSt) (es : List Effect) (op : SOp) :
   have hval0 : ∀ i, val (withEffects [] st) i = val st i := fun _ => rfl
   cases op <;>
     simp only [stepOp, hval, hval0]
-  case const | xor | not | or | ltu | isZero | neZero =>
+  case const | xor | not =>
     rfl
   case and =>
-    unfold opAnd; split <;> rfl
+    unfold opAnd; split
+    · rfl
+    · simp only [gate_withEffects]; rfl
+  case or =>
+    unfold opOr; split
+    · rfl
+    · simp only [gate_withEffects]; rfl
+  case ltu =>
+    unfold opLtu; simp only [gate_withEffects]; rfl
+  case isZero | neZero =>
+    unfold opZero; split
+    · rfl
+    · simp only [gate_withEffects]; rfl
   case shift a sop =>
     unfold opShift; split
     · rfl
     · simp only [materialize_withEffects]; rfl
   case add | sub =>
-    unfold opAdd; simp only [asId_withEffects]; rfl
+    unfold opAdd; split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · simp only [asId_withEffects, gate_withEffects]; rfl
   case mul =>
     unfold opMul; simp only [materialize_withEffects]; rfl
   case bit0 =>
     unfold opBit0; simp only [asMask_withEffects]; rfl
   case mux =>
-    unfold opMux; simp only [asMask_withEffects]; rfl
+    unfold opMux; simp only [asMask_withEffects]; split <;> rfl
   case trap =>
-    unfold opTrap trapState; simp only [asMask_withEffects]
-    rw [show ∀ s : RSt, (withEffects es s).ok = s.ok from fun _ => rfl,
-      show ∀ s : RSt, (withEffects [] s).ok = s.ok from fun _ => rfl]
-    simp only [materialize_withEffects]; rfl
+    unfold opTrap trapState; simp only [asMask_withEffects]; rfl
   case consRead =>
     unfold opRead; simp only [enable_withEffects, materialize_withEffects]; rfl
   case consAlloc =>
@@ -5333,26 +6089,145 @@ private theorem stepX_withEffects (sb : Nat) (p : RSt × XSt) (es : List Effect)
     dsimp only [stepX]
     rw [stepOp_withEffects]
 
-private theorem foldl_stepX_withEffects (sb : Nat) :
-    ∀ (ops : List SOp) (p : RSt × XSt) (es : List Effect),
-      ops.foldl (stepX sb) (withEffects es p.1, p.2) =
-        (withEffects ((ops.foldl (stepX sb) (withEffects [] p.1, p.2)).1.effects ++ es)
-          (ops.foldl (stepX sb) (withEffects [] p.1, p.2)).1,
-         (ops.foldl (stepX sb) (withEffects [] p.1, p.2)).2)
+private theorem stepCOp_withEffects (sb : Nat) (p : RSt × XSt) (es : List Effect) (op : COp) :
+    stepCOp sb (withEffects es p.1, p.2) op =
+      (withEffects ((stepCOp sb (withEffects [] p.1, p.2) op).1.effects ++ es)
+        (stepCOp sb (withEffects [] p.1, p.2) op).1,
+       (stepCOp sb (withEffects [] p.1, p.2) op).2) := by
+  cases op with
+  | op o => exact stepX_withEffects sb p es o
+  | trapNz a => rfl
+
+private theorem foldl_stepCOp_withEffects (sb : Nat) :
+    ∀ (ops : List COp) (p : RSt × XSt) (es : List Effect),
+      ops.foldl (stepCOp sb) (withEffects es p.1, p.2) =
+        (withEffects ((ops.foldl (stepCOp sb) (withEffects [] p.1, p.2)).1.effects ++ es)
+          (ops.foldl (stepCOp sb) (withEffects [] p.1, p.2)).1,
+         (ops.foldl (stepCOp sb) (withEffects [] p.1, p.2)).2)
   | [], p, es => by simp [withEffects]
   | op :: ops, p, es => by
     dsimp only [List.foldl_cons]
-    rw [stepX_withEffects sb p es op]
-    let q1 := stepX sb (withEffects [] p.1, p.2) op
-    have h1 := foldl_stepX_withEffects sb ops q1 (q1.1.effects ++ es)
-    have h0 := foldl_stepX_withEffects sb ops q1 q1.1.effects
+    rw [stepCOp_withEffects sb p es op]
+    let q1 := stepCOp sb (withEffects [] p.1, p.2) op
+    have h1 := foldl_stepCOp_withEffects sb ops q1 (q1.1.effects ++ es)
+    have h0 := foldl_stepCOp_withEffects sb ops q1 q1.1.effects
     have hq1 : (withEffects q1.1.effects q1.1, q1.2) = q1 := by cases q1; rfl
     rw [hq1] at h0
-    change ops.foldl (stepX sb) (withEffects (q1.1.effects ++ es) q1.1, q1.2) =
-      (withEffects ((ops.foldl (stepX sb) q1).1.effects ++ es) (ops.foldl (stepX sb) q1).1,
-       (ops.foldl (stepX sb) q1).2)
+    change ops.foldl (stepCOp sb) (withEffects (q1.1.effects ++ es) q1.1, q1.2) =
+      (withEffects ((ops.foldl (stepCOp sb) q1).1.effects ++ es) (ops.foldl (stepCOp sb) q1).1,
+       (ops.foldl (stepCOp sb) q1).2)
     rw [h1, h0]
     simp [withEffects, List.append_assoc]
+
+/-- An operation with its public table left out. -/
+def blankTable : SOp → SOp
+  | .tread c key _ pos n => .tread c key [] pos n
+  | o => o
+
+theorem blankTable_outs (o : SOp) : (blankTable o).outs = o.outs := by cases o <;> rfl
+theorem blankTable_reads (o : SOp) : reads (blankTable o) = reads o := by cases o <;> rfl
+theorem blankTable_isPure (o : SOp) : isPure (blankTable o) = isPure o := by cases o <;> rfl
+theorem blankTable_known (n : Nat) (o : SOp) : known? n (blankTable o) = known? n o := by cases o <;> rfl
+theorem blankTable_defs (n : Nat) (defs : List (Option SOp)) (o : SOp) : pushDefs n defs (blankTable o) = pushDefs n defs o := by
+  unfold pushDefs; rw [blankTable_outs, blankTable_known]
+
+/-- Pairs that differ in a table only. -/
+def blankPair (x : SOp × Act) : SOp × Act := (blankTable x.1, x.2)
+
+theorem fuseActs_blank : ∀ (os : List SOp) (n : Nat) (defs : List (Option SOp)) (out : List (SOp × Act)),
+    fuseActs n defs (os.map blankTable) (out.map blankPair) =
+      ((fuseActs n defs os out).1.map blankPair, (fuseActs n defs os out).2)
+  | [], _, _, _ => rfl
+  | o :: os, n, defs, out => by
+    simp only [List.map_cons, fuseActs, blankTable_defs, blankTable_outs]
+    rw [← fuseActs_blank os]
+    congr 1
+    cases o <;> rfl
+
+theorem dropActs_blank : ∀ (os : List (SOp × Act)) (n live : Nat) (out : List Act),
+    dropActs n live (os.map blankPair) out = dropActs n live os out
+  | [], _, _, _ => rfl
+  | (o, a) :: os, n, live, out => by
+    simp only [List.map_cons, blankPair, dropActs, blankTable_outs, blankTable_isPure, blankTable_reads]
+    cases a <;> simp only [← dropActs_blank os]
+
+theorem okActs_blank (ret : Nat) : ∀ (os : List SOp) (as : List Act) (n : Nat) (defs : List (Option SOp)) (dead : Nat),
+    okActs ret n defs dead (os.map blankTable) as = okActs ret n defs dead os as
+  | [], [], _, _, _ => rfl
+  | [], _ :: _, _, _, _ => rfl
+  | o :: _, [], _, _, _ => rfl
+  | o :: os, .keep :: as, n, defs, dead => by
+    simp only [List.map_cons, okActs, blankTable_outs, blankTable_reads, blankTable_defs, okActs_blank ret os as]
+  | o :: os, .drop :: as, n, defs, dead => by
+    simp only [List.map_cons, okActs, blankTable_isPure, blankTable_defs, okActs_blank ret os as]
+  | o :: os, .nz a :: as, n, defs, dead => by
+    simp only [List.map_cons, okActs, okActs_blank ret os as]
+    cases o <;> rfl
+
+/-- A table read is kept as it is. -/
+theorem okActs_tread (ret : Nat) (c key : Nat) (tbl : List (List (BitVec 64))) (pos : StaticAt) (m : Nat)
+    (post : List SOp) : ∀ (pre : List SOp) (as : List Act) (n : Nat) (defs : List (Option SOp)) (dead : Nat),
+    okActs ret n defs dead (pre ++ .tread c key tbl pos m :: post) as = true → as[pre.length]? = some .keep
+  | [], [], _, _, _, h => by simp [okActs] at h
+  | [], .keep :: as, _, _, _, _ => rfl
+  | [], .drop :: as, _, _, _, h => by simp [okActs, isPure] at h
+  | [], .nz a :: as, _, _, _, h => by simp [okActs] at h
+  | _ :: _, [], _, _, _, h => by simp [okActs] at h
+  | o :: pre, .keep :: as, _, _, _, h => by
+    simp only [List.cons_append, okActs, Bool.and_eq_true] at h
+    simpa using okActs_tread ret c key tbl pos m post pre as _ _ _ h.2
+  | o :: pre, .drop :: as, _, _, _, h => by
+    simp only [List.cons_append, okActs, Bool.and_eq_true] at h
+    simpa using okActs_tread ret c key tbl pos m post pre as _ _ _ h.2
+  | o :: pre, .nz a :: as, _, _, _, h => by
+    simp only [List.cons_append, okActs, Bool.and_eq_true] at h
+    simpa using okActs_tread ret c key tbl pos m post pre as _ _ _ h.2
+
+/-- **`tight` leaves a table read where it is and does not look at the table**: the operations around
+it are rewritten alike for every table. -/
+theorem tight_tread (i : Nat) (name : String) (cost : Nat) (pre : List SOp) (c key : Nat) (pos : StaticAt)
+    (n : Nat) (post : List SOp) (ret sb nc : Nat) :
+    ∃ preC postC : List COp, ∀ tbl : List (List (BitVec 64)),
+      tight ⟨i, name, cost, pre ++ .tread c key tbl pos n :: post, ret, sb, nc⟩ =
+        preC ++ .op (.tread c key tbl pos n) :: postC := by
+  let src := fun tbl => (⟨i, name, cost, pre ++ .tread c key tbl pos n :: post, ret, sb, nc⟩ : SemSrc)
+  have hb : ∀ tbl, (src tbl).ops.map blankTable = (src []).ops.map blankTable := by intro tbl; simp [src, blankTable]
+  have hp : ∀ tbl, propose (src tbl) = propose (src []) := by
+    intro tbl
+    have e : ∀ os : List SOp, dropActs (fuseActs (2 + nc) [] os []).2 (1 <<< ret) (fuseActs (2 + nc) [] os []).1 [] =
+        dropActs (fuseActs (2 + nc) [] (os.map blankTable) []).2 (1 <<< ret) (fuseActs (2 + nc) [] (os.map blankTable) []).1 [] := by
+      intro os
+      have h := fuseActs_blank os (2 + nc) [] []
+      rw [List.map_nil] at h
+      rw [h, dropActs_blank]
+    show dropActs (fuseActs (2 + nc) [] (src tbl).ops []).2 (1 <<< ret) (fuseActs (2 + nc) [] (src tbl).ops []).1 [] =
+      dropActs (fuseActs (2 + nc) [] (src []).ops []).2 (1 <<< ret) (fuseActs (2 + nc) [] (src []).ops []).1 []
+    rw [e, e (src []).ops, hb]
+  have ho : ∀ tbl as, okTight (src tbl) as = okTight (src []) as := by
+    intro tbl as
+    show okActs ret _ _ _ (src tbl).ops as = okActs ret _ _ _ (src []).ops as
+    rw [← okActs_blank, ← okActs_blank ret (src []).ops, hb]
+  cases hk : okTight (src []) (propose (src [])) with
+  | false =>
+    refine ⟨pre.map .op, post.map .op, fun tbl => ?_⟩
+    show tight (src tbl) = _
+    unfold tight
+    simp only [hp, ho, hk, Bool.false_eq_true, ↓reduceIte]
+    simp [src]
+  | true =>
+    have hg := okActs_tread ret c key [] pos n post pre _ _ _ _ hk
+    refine ⟨pre.zipWith Act.on ((propose (src [])).take pre.length),
+      post.zipWith Act.on ((propose (src [])).drop (pre.length + 1)), fun tbl => ?_⟩
+    show tight (src tbl) = _
+    unfold tight
+    simp only [hp, ho, hk, ↓reduceIte]
+    have hlt : pre.length < (propose (src [])).length := (List.getElem?_eq_some_iff.mp hg).1
+    have hsplit : propose (src []) = (propose (src [])).take pre.length ++ .keep :: (propose (src [])).drop (pre.length + 1) := by
+      rw [← (List.getElem?_eq_some_iff.mp hg).2, List.getElem_cons_drop hlt, List.take_append_drop]
+    show (pre ++ .tread c key tbl pos n :: post).zipWith Act.on (propose (src [])) = _
+    rw [hsplit, List.zipWith_append (by rw [List.length_take]; omega), List.zipWith_cons_cons]
+    simp only [← hsplit]
+    rfl
 
 end SemReg
 
@@ -5382,7 +6257,8 @@ theorem encodeSemBook_tread_normTbl_eq
     (henc : encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₁) =
             encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₂)) :
     normTbl n tbl₁ = normTbl n tbl₂ := by
-  let p0 := preOps.foldl (SemReg.stepX sb) (SemReg.initSt rid cost nc, SemReg.x0)
+  obtain ⟨preC, postC, hC⟩ := SemReg.tight_tread rid rname cost preOps c key pos n postOps ret sb nc
+  let p0 := preC.foldl (SemReg.stepCOp sb) (SemReg.initSt rid cost nc, SemReg.x0)
   let r1 := SemReg.enable (SemReg.val p0.1 c) p0.1
   let r2 := SemReg.materialize (SemReg.val p0.1 key) r1.2
   let outs := (List.range n).map (r2.2.next + ·)
@@ -5390,7 +6266,7 @@ theorem encodeSemBook_tread_normTbl_eq
     { r2.2 with next := r2.2.next + n,
                 rows := outs.map (fun o => pinRow r1.1.2 o WordLin.zero) ++ r2.2.rows,
                 muls := r2.2.muls, effects := [] }
-  let q := postOps.foldl (SemReg.stepX sb) (SemReg.withEffects [] stBase, p0.2)
+  let q := postC.foldl (SemReg.stepCOp sb) (SemReg.withEffects [] stBase, p0.2)
   let tpOf (tbl : List (List (BitVec 64))) : TablePort := ⟨r1.1.1, r2.1, outs, normTbl n tbl, pos⟩
   have houts_len : outs.length = n := by simp [outs]
   have hr2eff : r2.2.effects = p0.1.effects :=
@@ -5401,9 +6277,9 @@ theorem encodeSemBook_tread_normTbl_eq
         (SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf tbl)] ++ p0.1.effects)) q.1, q.2) := by
     unfold SemReg.run2 srcWithTread
     dsimp only
-    rw [List.foldl_append, List.foldl_cons]
-    change postOps.foldl (SemReg.stepX sb) (SemReg.stepX sb p0 (.tread c key tbl pos n)) = _
-    have hstep : SemReg.stepX sb p0 (.tread c key tbl pos n) =
+    rw [hC tbl, List.foldl_append, List.foldl_cons]
+    change postC.foldl (SemReg.stepCOp sb) (SemReg.stepCOp sb p0 (.op (.tread c key tbl pos n))) = _
+    have hstep : SemReg.stepCOp sb p0 (.op (.tread c key tbl pos n)) =
         (SemReg.withEffects ([Effect.tread (tpOf tbl)] ++ p0.1.effects) stBase, p0.2) := by
       change (SemReg.pushVals (outs.map WordLin.word)
         { r2.2 with next := r2.2.next + n,
@@ -5413,7 +6289,7 @@ theorem encodeSemBook_tread_normTbl_eq
       rw [hr2eff]
       rfl
     rw [hstep]
-    exact SemReg.foldl_stepX_withEffects sb postOps (stBase, p0.2) ([Effect.tread (tpOf tbl)] ++ p0.1.effects)
+    exact SemReg.foldl_stepCOp_withEffects sb postC (stBase, p0.2) ([Effect.tread (tpOf tbl)] ++ p0.1.effects)
   let c0 := SemReg.compile (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc [])
   have hcomp (tbl : List (List (BitVec 64))) :
       let r := SemReg.compile (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl)
@@ -5432,14 +6308,14 @@ theorem encodeSemBook_tread_normTbl_eq
         SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf [])] ++ p0.1.effects)) q.1 := by rw [hr0]
     have hx : (SemReg.run2 (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl)).2 = q.2 := by rw [hr]
     have hx0 : (SemReg.run2 (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc [])).2 = q.2 := by rw [hr0]
-    have hm := SemReg.materialize_withEffects q.1.status q.1 (q.1.effects ++ ([Effect.tread (tpOf tbl)] ++ p0.1.effects))
-    have hm0 := SemReg.materialize_withEffects q.1.status q.1 (q.1.effects ++ ([Effect.tread (tpOf [])] ++ p0.1.effects))
+    have hm := SemReg.sealStatus_withEffects q.1 (q.1.effects ++ ([Effect.tread (tpOf tbl)] ++ p0.1.effects))
+    have hm0 := SemReg.sealStatus_withEffects q.1 (q.1.effects ++ ([Effect.tread (tpOf [])] ++ p0.1.effects))
     have heff : (SemReg.compile (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl)).effects =
         p0.1.effects.reverse ++ [Effect.tread (tpOf tbl)] ++ q.1.effects.reverse := by
       unfold SemReg.compile
       dsimp only
       rw [hst]
-      change (SemReg.materialize q.1.status (SemReg.withEffects _ q.1)).2.effects.reverse = _
+      change (SemReg.sealStatus (SemReg.withEffects _ q.1)).2.effects.reverse = _
       rw [hm]
       simp [SemReg.withEffects, List.reverse_append, List.append_assoc]
     have heff0 : c0.effects = p0.1.effects.reverse ++ [Effect.tread (tpOf [])] ++ q.1.effects.reverse := by
@@ -5447,22 +6323,18 @@ theorem encodeSemBook_tread_normTbl_eq
       unfold SemReg.compile
       dsimp only
       rw [hst0]
-      change (SemReg.materialize q.1.status (SemReg.withEffects _ q.1)).2.effects.reverse = _
+      change (SemReg.sealStatus (SemReg.withEffects _ q.1)).2.effects.reverse = _
       rw [hm0]
       simp [SemReg.withEffects, List.reverse_append, List.append_assoc]
     refine ⟨rfl, rfl, rfl, rfl, ?_, ?_, heff, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · dsimp only [c0]; unfold SemReg.compile; dsimp only; rw [hst, hst0, hx, hx0]
       change WordCircuit.mk _ _ _ _ _ _ = WordCircuit.mk _ _ _ _ _ _
-      rw [show (SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf tbl)] ++ p0.1.effects)) q.1).status = q.1.status from rfl,
-          show (SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf [])] ++ p0.1.effects)) q.1).status = q.1.status from rfl,
-          hm, hm0]
+      rw [hm, hm0]
       rfl
     · dsimp only [c0, CompiledSemRegion.record]; unfold SemReg.compile; dsimp only
       rw [hst, hst0]
       change [wEn, wRegion, wArg0, wArg1, wFuelIn, _, _, _] ++ _ = [wEn, wRegion, wArg0, wArg1, wFuelIn, _, _, _] ++ _
-      rw [show (SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf tbl)] ++ p0.1.effects)) q.1).status = q.1.status from rfl,
-          show (SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf [])] ++ p0.1.effects)) q.1).status = q.1.status from rfl,
-          hm, hm0]
+      rw [hm, hm0]
       rfl
     · simp [CompiledSemRegion.lookupExecPorts, heff, heff0, Effect.lookupExecPorts]
     · simp [CompiledSemRegion.adjPorts, heff, heff0, Effect.adjPorts]

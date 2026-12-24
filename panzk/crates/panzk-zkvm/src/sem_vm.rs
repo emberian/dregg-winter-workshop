@@ -25,8 +25,10 @@
 //!   `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)` of the activation it calls, in a
 //!   target made of every active region's lanes (one part per region; dynamic dispatch picks the
 //!   part). `en` is a mask: `!0` in an enabled lane and in an enabled port, `0` in a disabled lane
-//!   (Lean `SemVmFuelDescent.books_call_en`). Every region has fuel cost `cost >= 1` and every
-//!   call port names a callee `fuel_in` below its lane's (`books_fuel_strict`). With the lookups,
+//!   (Lean `SemVmFuelDescent.books_call_en`). Every region has fuel cost `cost >= 1`. A lane does not
+//!   check the `fuel_out` a call hands back: that is the end of another lane, which ends with no more
+//!   than it started with, so over all lanes together every call port names a callee `fuel_in` below
+//!   its lane's (`SemVmRefine.lanes_return`, `books_fuel_strict`). With the lookups,
 //!   and the arena and hash ports consistent with a heap and the sponge, every enabled lane's and
 //!   the entry's record is in the big-step semantics of the book's source programs (Lean
 //!   `SemVmRefine.book_sound`, `entry_sound`; `dsig-v2/notes/pointer-link.md`, section 5).
@@ -404,71 +406,71 @@ pub const ENTRY_ARENAHASH_OBLIVIOUS_SHA256: &str = "2b01a7f375fdd6c254b42667f97b
 
 /// Lean-emitted `SVB3` region books (`PanZk.Zkvm.SemVmRegionsEmit.allSemBookArtifacts`).
 pub const RECURSIVE_TREE_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/recursive_tree.sembook");
-pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "7832e4ec78e2b8185e1a42fdca914e19a943210ab0dc79350e50579780913908";
+pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "43bcc1cedf563488de8fc4683a7858823defaa56b0ad79320102c55b6aacc378";
 
 pub const LAZY_MERKLE_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_loop.sembook");
-pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "62d0f0bcd999169bd8f5bfa180325a31d9f3dc6c3f24990a5d0e869cf7bcdcf3";
+pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "33b8651c6f2b86490f2a4d032b4b66b69b8e757d3f4806c3993aec7d337f99e3";
 
 pub const DYNAMIC_DISPATCH_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/dynamic_dispatch.sembook");
-pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "cf29464db7db3af1bc338cda3d785337a2b5d5597cedc13ceae7cf68b05d06c5";
+pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "f19e50c4a75a90edf9e339adba429c6d0018d907dd3ba06b905d5b6b93e0a08a";
 
 pub const GUARDED_TRAP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/guarded_trap.sembook");
-pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "6583f0d9f8f30a0c6b6030495fb1550ea159656ee04db2693af91e7697c65b25";
+pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "15ca94bf0d16b88754af33ab20c5034166940b8d5ec47ab411692d28f3401d1a";
 
 pub const SKEWED_MULTI_REGION_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/skewed_multi_region.sembook");
-pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "4d65e31e7cd31f2c8848f3788ba5d506ffb5e38c03dbe088611d61c73eaf347c";
+pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "e9fdd69de5744ed7ea945ef397616983a2c4ce14c656ea6507b024ca434fc005";
 
 pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/oblivious_branch_loop.sembook");
-pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "3e318af516284b8d5546a5e9509f8493fe129071b85d78634ecdd7a810ef70ee";
+pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "42be4a92fa69d8e6c91de41754cbf89b225da753df8eb239e99b5638832c6c84";
 
 pub const SECRET_TRIP_COUNT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/secret_trip_count.sembook");
-pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "f9101895571a2b18c4da442190beca886c384eb500c97cf17d4b6243949c7f63";
+pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "1a67395861fd860f253a07551f598c031e09232647cf8afe9aa8105765277c36";
 
 pub const SUMCHECK_ROUNDS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds.sembook");
-pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "36a93f64a9b701c793d70e7460c580627d8f6ac58e3416bde959ad0c5398d587";
+pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "837d3b0f5d8e7712808fef841a48f80495e047c01ce32d65827d297d6476a983";
 
 pub const LAZY_MERKLE_ADJACENT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_adjacent.sembook");
-pub const LAZY_MERKLE_ADJACENT_SEMBOOK_SHA256: &str = "d3879e0cd048348675528a340623a09ac3a602c046b2070626e7e9d8032110f1";
+pub const LAZY_MERKLE_ADJACENT_SEMBOOK_SHA256: &str = "fd951bd920caeb9f9902c810eb874ec4f0fd01624d3a10254ccecbbfd0e089b4";
 
 pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds_adjacent.sembook");
-pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK_SHA256: &str = "0117d969c37897bb8168d972dbae17cfcab1b3cc12fb990eefd26e5467aa844b";
+pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK_SHA256: &str = "8eb2a262099bb0d17fc715de1f6b9cd673b75df378232fc1f7aebdbea615dc5b";
 
 pub const PERM_CHAIN_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/perm_chain.sembook");
-pub const PERM_CHAIN_SEMBOOK_SHA256: &str = "400e0c7e34320159350bc14f3393156e20b57e342b5aa3e91955b69175d49369";
+pub const PERM_CHAIN_SEMBOOK_SHA256: &str = "ea4360c24553284ef062377acc6cb2904b311b7a0bb077791f7935dc34c417e3";
 
 pub const LAZY_MERKLE_CARRIED_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_carried.sembook");
-pub const LAZY_MERKLE_CARRIED_SEMBOOK_SHA256: &str = "1ff39e976ace7ab448b0d95c46fc8633f7e8f08971701a3276ac578019f13cd8";
+pub const LAZY_MERKLE_CARRIED_SEMBOOK_SHA256: &str = "c4635d5a3f43f35a72f4d4a190da0763566187a89c90ed25f3a26c1dcd520a10";
 
 pub const DIGEST50_CLIMB_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/digest50_climb.sembook");
-pub const DIGEST50_CLIMB_SEMBOOK_SHA256: &str = "e15cce0a9a11e3eab6c9aa164917f945406b4f00e62024e6adbb620992bfb48b";
+pub const DIGEST50_CLIMB_SEMBOOK_SHA256: &str = "381e9ae5ea8153458352a9c3ac5edd23768ed14aa369210bc6d767f7ee551d87";
 
 pub const FC_BUTTERFLY_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/fc_butterfly.sembook");
-pub const FC_BUTTERFLY_SEMBOOK_SHA256: &str = "e4614bae27b37e9e1856b4875d815fb2584296030ce90e2234fce7634348591a";
+pub const FC_BUTTERFLY_SEMBOOK_SHA256: &str = "fe30d497755bf795bde6c8fb8501d222725f99a5f26488870465820155fbccaf";
 
 pub const FC_BUTTERFLY_ROWS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/fc_butterfly_rows.sembook");
-pub const FC_BUTTERFLY_ROWS_SEMBOOK_SHA256: &str = "5ada685edd778cca317251dab0f05acd0331f1150ad81cf12dd0ab603841387d";
+pub const FC_BUTTERFLY_ROWS_SEMBOOK_SHA256: &str = "4bc7bdd7130d85f843f3429460d47968a96934e511e3199b48ab127f09edd599";
 
 pub const STATIC_READS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/static_reads.sembook");
-pub const STATIC_READS_SEMBOOK_SHA256: &str = "91ac6cd8d0e2e0872aed38c292a2eb3ed733f6332718c9d49b81b35ee2e77491";
+pub const STATIC_READS_SEMBOOK_SHA256: &str = "d33fe620b38d831aee248f0223fb8b32b79d9e077b44f4052cd39d4b2bd99ee0";
 
 pub const CHACHA20_BLOCK_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/chacha20_block.sembook");
-pub const CHACHA20_BLOCK_SEMBOOK_SHA256: &str = "eccb0dd9425fcd37dfb087789d9c9367fefbef2f9ff3a52994f6649aed90c141";
+pub const CHACHA20_BLOCK_SEMBOOK_SHA256: &str = "0a38edfdb98617c9520f931c40ee08fcb18c1300311e2dd949728f10e3d79f55";
 
 /// The Bushel tab escrow step as a state book (Lean `PanZk.Zkvm.SemVmTabTurn.tabTurnStateBook`;
 /// its digest is the line of `artifacts/sem_vm/state_book_digests.txt`).
 pub const TAB_TURN_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_turn.semstate");
-pub const TAB_TURN_SEMSTATE_SHA256: &str = "e1c0818b56e5bc003397d17057acc01c973fe0ea7a6d1c44be188f7593a01bf5";
+pub const TAB_TURN_SEMSTATE_SHA256: &str = "425c1835e92af8ed85e9f976d639ffcf601091fbf88c13832b9c4eaf36c027e9";
 
 /// `n` Bushel tab escrow calls under one context as a state book (Lean
 /// `PanZk.Zkvm.SemVmTabBatch.tabBatchStateBook`; digest line in `state_book_digests.txt`).
 pub const TAB_BATCH_SEMSTATE: &[u8] = include_bytes!("../artifacts/sem_vm/tab_batch.semstate");
-pub const TAB_BATCH_SEMSTATE_SHA256: &str = "38110391c3b3bae7fa8292aad22b002292289f9fb3a97a276b36f33e3bff2d97";
+pub const TAB_BATCH_SEMSTATE_SHA256: &str = "5619a11c584ffa76788dedac091607ca6ec2209e0bdca016f15b26d0c58d8e3d";
 
 /// Adding to one leaf of a committed tree of depth 16, as a root-bound book (Lean
 /// `PanZk.Zkvm.SemVmDagTally.tallyRootBook`; its digest is the line of
 /// `artifacts/sem_vm/root_book_digests.txt`).
 pub const DAG_TALLY_SEMROOT: &[u8] = include_bytes!("../artifacts/sem_vm/dag_tally.semroot");
-pub const DAG_TALLY_SEMROOT_SHA256: &str = "64642b156ed2ba190a16d507cc364bc1957b5f37914a86c79e52a3837e8e8b0a";
+pub const DAG_TALLY_SEMROOT_SHA256: &str = "432ac631cc735af9d3984239843f376ae01c8aa836a5a12ecabb8d868f1db0da";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()

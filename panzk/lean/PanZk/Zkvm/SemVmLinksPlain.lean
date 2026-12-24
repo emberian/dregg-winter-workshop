@@ -85,56 +85,12 @@ theorem WfSt.cons {st st' : RSt} (h : WfSt b src st) {es : List Effect}
 
 end Wf
 
-/-! The helpers that commit a value leave the effects alone. -/
-
-theorem materialize_effects_eq (l : WordLin) (st : RSt) : (materialize l st).2.effects = st.effects := by
-  unfold materialize
-  split
-  · rfl
-  · split <;> rfl
-
-theorem asMask_effects_eq (c : WordLin) (st : RSt) : (asMask c st).2.effects = st.effects := by
-  unfold asMask
-  repeat' split
-  all_goals first
-    | rfl
-    | exact materialize_effects_eq c st
-    | exact (materialize_effects_eq _ _).trans (materialize_effects_eq c st)
-
-theorem asId_effects_eq (l : WordLin) (st : RSt) : (asId l st).2.effects = st.effects := by
-  unfold asId
-  split
-  · rfl
-  · exact materialize_effects_eq l st
-
-theorem enable_effects_eq (c : WordLin) (st : RSt) : (enable c st).2.effects = st.effects := by
-  have h1 := asMask_effects_eq c st
-  unfold enable
-  generalize asMask c st = r1 at h1 ⊢
-  dsimp only
-  split
-  · exact (materialize_effects_eq _ _).trans h1
-  · split
-    · exact h1
-    · first | exact h1 | exact (materialize_effects_eq _ _).trans h1
-
-theorem matList_effects_eq : ∀ (ls : List WordLin) (st : RSt), (matList ls st).2.effects = st.effects
-  | [], _ => rfl
-  | l :: ls, st => (matList_effects_eq ls _).trans (materialize_effects_eq l st)
-
 theorem wfSt_stepOp {b : SemBook} {src : SemSrc} (st : RSt) (op : SOp) (hop : wfOp b src op = true)
     (h : WfSt b src st) : WfSt b src (stepOp st op) := by
   have M := fun l s => materialize_effects_eq l s
-  have A := fun l s => asMask_effects_eq l s
-  have I := fun l s => asId_effects_eq l s
   have E := fun l s => enable_effects_eq l s
   have L := fun l s => matList_effects_eq l s
   cases op <;> try (simp [wfOp] at hop; done)
-  case shift a op =>
-    simp only [stepOp, opShift]
-    split
-    · exact h.of_eq rfl
-    · exact h.of_eq (M _ _)
   case hash c ins =>
     refine h.cons (es := [_]) (by simp only [stepOp, opHash, pushVal, List.foldl, L, E]; rfl) ?_
     intro e he
@@ -208,13 +164,8 @@ theorem wfSt_stepOp {b : SemBook} {src : SemSrc} (st : RSt) (op : SOp) (hop : wf
     exact h.cons (es := [_]) (by simp only [stepOp, opTwistRd, pushVal, M, E]; rfl) (by simp [WfEffect])
   case twistWr cell v =>
     exact h.cons (es := [_]) (by simp only [stepOp, opTwistWr, M]; rfl) (by simp [WfEffect])
-  case and a b =>
-    refine h.of_eq ?_
-    simp only [stepOp, opAnd]
-    split <;> rfl
-  all_goals
-    exact h.of_eq (by simp only [stepOp, opOr, opAdd, opLtu, opZero, opBit0, opMux, opTrap,
-      trapState, pushVal, A, I, M])
+  case extLin | extMul | extFromWords | extToWords => exact h.of_eq rfl
+  all_goals exact h.of_eq (stepOp_silent st rfl)
 
 /-- The extension-field operations add field rows and no port. -/
 theorem wfSt_stepX {b : SemBook} {src : SemSrc} (sb : Nat) (p : RSt × XSt) (op : SOp)
@@ -230,21 +181,24 @@ theorem wfSt_stepX {b : SemBook} {src : SemSrc} (sb : Nat) (p : RSt × XSt) (op 
     · exact h.cons (es := [_]) rfl (by simp [WfEffect])
   all_goals exact wfSt_stepOp p.1 _ hop h
 
-theorem wfSt_foldl {b : SemBook} {src : SemSrc} (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt),
-    ops.all (wfOp b src) = true → WfSt b src p.1 → WfSt b src (ops.foldl (stepX sb) p).1
+theorem wfSt_foldl {b : SemBook} {src : SemSrc} (sb : Nat) : ∀ (ops : List COp) (p : RSt × XSt),
+    ops.all (COp.holds (wfOp b src)) = true → WfSt b src p.1 → WfSt b src (ops.foldl (stepCOp sb) p).1
   | [], _, _, h => h
-  | op :: ops, p, hops, h => by
+  | .op op :: ops, p, hops, h => by
     rw [List.all_cons, Bool.and_eq_true] at hops
     exact wfSt_foldl sb ops _ hops.2 (wfSt_stepX sb p op hops.1 h)
+  | .trapNz a :: ops, p, hops, h => by
+    rw [List.all_cons, Bool.and_eq_true] at hops
+    exact wfSt_foldl sb ops (stepCOp sb p (.trapNz a)) hops.2 (h.of_eq rfl)
 
 /-- Every effect of a compiled region whose operations pass the scan has its links' widths. -/
 theorem compile_wf (b : SemBook) (src : SemSrc) (hops : src.ops.all (wfOp b src) = true) :
     ∀ e ∈ (compile src).effects, WfEffect b src e := by
   have h0 : WfSt b src (runOps src) :=
-    wfSt_foldl src.slotBase src.ops _ hops (by intro e he; exact absurd he (by simp [initSt]))
+    wfSt_foldl src.slotBase _ _ (tight_holds _ rfl src hops) (by intro e he; exact absurd he (by simp [initSt]))
   intro e he
-  have he' : e ∈ (materialize (runOps src).status (runOps src)).2.effects := List.mem_reverse.mp he
-  rw [materialize_effects_eq] at he'
+  have he' : e ∈ (sealStatus (runOps src)).2.effects := List.mem_reverse.mp he
+  rw [sealStatus_effects_eq] at he'
   exact h0 e he'
 
 theorem compile_src (src : SemSrc) : (compile src).src = src := rfl

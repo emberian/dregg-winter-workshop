@@ -101,19 +101,20 @@ structure Below (M : Nat) (st : RSt) : Prop where
   pos : 7 ≤ M
   env : ∀ l ∈ st.env, LB M l
   mat : ∀ e ∈ st.mat, e.2 < M
-  ens : ∀ e ∈ st.ens, e.2.2 < M
+  memo : ∀ e ∈ st.memo, e.2.2.2 < M
   ok : LB M st.ok
   status : LB M st.status
+  trapped : LB M st.trapped
   fuel : LB M st.fuel
   eff : ∀ e ∈ st.effects, (∀ x ∈ portWordsOf e, x < M) ∧ rowOk e
 
 /-- A state that only adds values, effects and rows keeps it. -/
 theorem Below.add {s s' : RSt} (h : Below M s) (es : List WordLin) (fx : List Effect) (he : s'.env = s.env ++ es)
-    (hf : s'.effects = fx ++ s.effects) (hm : s'.mat = s.mat) (hn : s'.ens = s.ens) (ho : s'.ok = s.ok)
-    (hs : s'.status = s.status) (hu : s'.fuel = s.fuel) (hes : ∀ l ∈ es, LB M l)
+    (hf : s'.effects = fx ++ s.effects) (hm : s'.mat = s.mat) (hn : s'.memo = s.memo) (ho : s'.ok = s.ok)
+    (hs : s'.status = s.status) (ht : s'.trapped = s.trapped) (hu : s'.fuel = s.fuel) (hes : ∀ l ∈ es, LB M l)
     (hfx : ∀ e ∈ fx, (∀ x ∈ portWordsOf e, x < M) ∧ rowOk e) : Below M s' := by
-  refine ⟨h.pos, fun l hl => ?_, by rw [hm]; exact h.mat, by rw [hn]; exact h.ens, by rw [ho]; exact h.ok,
-    by rw [hs]; exact h.status, by rw [hu]; exact h.fuel, fun e hm' => ?_⟩
+  refine ⟨h.pos, fun l hl => ?_, by rw [hm]; exact h.mat, by rw [hn]; exact h.memo, by rw [ho]; exact h.ok,
+    by rw [hs]; exact h.status, by rw [ht]; exact h.trapped, by rw [hu]; exact h.fuel, fun e hm' => ?_⟩
   · rw [he] at hl
     exact (List.mem_append.mp hl).elim (h.env l) (hes l)
   · rw [hf] at hm'
@@ -154,19 +155,37 @@ theorem below_mat {st : RSt} (h : Below M st) {l : WordLin} (hl : LB M l) (hM : 
     · rename_i hm
       rw [hm] at hM
       have hlt : st.next < M := hM
-      refine ⟨⟨h.pos, h.env, fun e he => ?_, h.ens, h.ok, h.status, h.fuel, h.eff⟩, hlt⟩
+      refine ⟨⟨h.pos, h.env, fun e he => ?_, h.memo, h.ok, h.status, h.trapped, h.fuel, h.eff⟩, hlt⟩
       rcases List.mem_cons.mp he with rfl | he
       · exact hlt
       · exact h.mat e he
 
 theorem next_mask (c : WordLin) (st : RSt) : st.next ≤ (asMask c st).2.next := by
-  have := next_mat c st
   unfold asMask
   split
   · exact Nat.le_refl _
-  · split
-    · exact Nat.le_refl _
-    · exact Nat.le_succ_of_le this
+  · dsimp only
+    split
+    · split
+      · exact Nat.le_refl _
+      · exact next_mat _ st
+    · exact Nat.le_trans (next_mat c st) (next_mat _ _)
+
+theorem lb_spread {l : WordLin} (h : LB M l) : LB M (spread l) := by
+  intro t ht
+  obtain ⟨u, hu, rfl⟩ := List.mem_map.mp ht
+  exact h u hu
+
+theorem lb_of_mem {l r : WordLin} (hl : LB M l) (h : ∀ t ∈ r.terms, ∃ u ∈ l.terms, u.1 = t.1) : LB M r := by
+  intro t ht
+  obtain ⟨u, hu, e⟩ := h t ht
+  exact e ▸ hl u hu
+
+theorem lb_fuse {a b l : WordLin} (ha : LB M a) (hb : LB M b) (h : a.andFuse? b = some l) : LB M l := by
+  intro t ht
+  obtain ⟨u, hu, e⟩ := WordLin.andFuse?_mem h t ht
+  rw [← e]
+  exact (List.mem_append.mp hu).elim (ha u) (hb u)
 
 theorem below_mask {st : RSt} (h : Below M st) {c : WordLin} (hc : LB M c) (hM : (asMask c st).2.next ≤ M) :
     Below M (asMask c st).2 ∧ LB M (asMask c st).1 := by
@@ -175,13 +194,50 @@ theorem below_mask {st : RSt} (h : Below M st) {c : WordLin} (hc : LB M c) (hM :
   · exact ⟨h, hc⟩
   · rename_i h1
     rw [ite_eq_right h1] at hM
-    split
-    · exact ⟨h, lb_const _⟩
-    · rename_i h2
-      rw [ite_eq_right h2] at hM
-      have hlt : (materialize c st).2.next < M := hM
-      obtain ⟨hb, _⟩ := below_mat h hc (Nat.le_of_lt hlt)
-      exact ⟨hb.add [] [] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl (by simp) (by simp), (lb_shift _ _).mpr hlt⟩
+    dsimp only at hM ⊢
+    cases ht : c.topForm? with
+    | some t =>
+      rw [ht] at hM
+      have hlt : LB M t := lb_of_mem hc (WordLin.topForm?_mem ht)
+      dsimp only at hM ⊢
+      split
+      · exact ⟨h, lb_xor (lb_spread hlt) (lb_const _)⟩
+      · rename_i h2
+        rw [ite_eq_right h2] at hM
+        obtain ⟨hb, hx⟩ := below_mat h hlt hM
+        exact ⟨hb, lb_xor ((lb_shift _ _).mpr hx) (lb_const _)⟩
+    | none =>
+      rw [ht] at hM
+      dsimp only at hM ⊢
+      obtain ⟨hb, hx⟩ := below_mat h hc (Nat.le_trans (next_mat _ _) hM)
+      obtain ⟨hb2, hx2⟩ := below_mat hb ((lb_shift _ _).mpr hx) hM
+      exact ⟨hb2, (lb_shift _ _).mpr hx2⟩
+
+theorem next_gate (g : Gate) (a b : WordLin) (st : RSt) : st.next ≤ (gate g a b st).2.next := by
+  unfold gate
+  split
+  · exact Nat.le_refl _
+  · exact Nat.le_succ _
+
+theorem below_gate {st : RSt} (h : Below M st) (g : Gate) (a b : WordLin) (hM : (gate g a b st).2.next ≤ M) :
+    Below M (gate g a b st).2 ∧ (gate g a b st).1 < M := by
+  unfold gate at hM ⊢
+  cases hs : seen st.memo g a b with
+  | some n =>
+    refine ⟨h, ?_⟩
+    unfold seen at hs
+    split at hs
+    · rename_i hf; cases hs; exact h.memo _ (findGate_mem hf)
+    · split at hs
+      · exact h.memo _ (findGate_mem hs)
+      · cases hs
+  | none =>
+    rw [hs] at hM
+    have hlt : st.next < M := hM
+    refine ⟨⟨h.pos, h.env, h.mat, fun e he => ?_, h.ok, h.status, h.trapped, h.fuel, h.eff⟩, hlt⟩
+    rcases List.mem_cons.mp he with rfl | he
+    · exact hlt
+    · exact h.memo e he
 
 theorem next_id (l : WordLin) (st : RSt) : st.next ≤ (asId l st).2.next := by
   have := next_mat l st
@@ -218,13 +274,10 @@ theorem below_list : ∀ {ls : List WordLin} {st : RSt}, Below M st → (∀ l �
 theorem next_enable (c : WordLin) (st : RSt) : st.next ≤ (enable c st).2.next := by
   have h1 := next_mask c st
   unfold enable
-  generalize asMask c st = r1 at h1 ⊢
   dsimp only
   split
   · exact Nat.le_trans h1 (next_mat _ _)
-  · split
-    · exact h1
-    · exact Nat.le_succ_of_le h1
+  · exact Nat.le_trans h1 (next_gate _ _ _ _)
 
 theorem below_enable {st : RSt} (h : Below M st) {c : WordLin} (hc : LB M c) (hM : (enable c st).2.next ≤ M) :
     Below M (enable c st).2 ∧ (enable c st).1.1 < M ∧ LB M (enable c st).1.2 := by
@@ -241,20 +294,9 @@ theorem below_enable {st : RSt} (h : Below M st) {c : WordLin} (hc : LB M c) (hM
     exact ⟨hb2, hx, hb.ok⟩
   · rename_i h1
     rw [ite_eq_right h1] at hM
-    split
-    · rename_i e he
-      rw [he] at hM
-      obtain ⟨hb, _⟩ := hm hM
-      have := hb.ens e (List.mem_of_find?_eq_some he)
-      exact ⟨hb, this, (lb_shift _ _).mpr this⟩
-    · rename_i he
-      rw [he] at hM
-      have hlt : s1.next < M := hM
-      obtain ⟨hb, _⟩ := hm (Nat.le_of_lt hlt)
-      refine ⟨⟨hb.pos, hb.env, hb.mat, fun e he' => ?_, hb.ok, hb.status, hb.fuel, hb.eff⟩, hlt, (lb_shift _ _).mpr hlt⟩
-      rcases List.mem_cons.mp he' with rfl | he'
-      · exact hlt
-      · exact hb.ens e he'
+    obtain ⟨hb, _⟩ := hm (Nat.le_trans (next_gate _ _ _ _) hM)
+    obtain ⟨hb2, hx⟩ := below_gate hb .and s1.ok m hM
+    exact ⟨hb2, hx, (lb_shift _ _).mpr hx⟩
 
 /-! ## 4. One operation -/
 
@@ -266,6 +308,22 @@ def tidyOp (M : Nat) : SOp → Bool
   | .twistRd _ cell .. | .twistWr cell _ => decide (twT cell < M)
   | _ => true
 
+theorem next_add (sub : Bool) (a b : WordLin) (st : RSt) : st.next ≤ (opAdd sub a b st).next := by
+  unfold opAdd
+  split
+  · exact Nat.le_refl _
+  · split
+    · exact Nat.le_refl _
+    · split
+      · exact Nat.le_refl _
+      · exact Nat.le_trans (Nat.le_trans (next_id a st) (next_id b _)) (next_gate _ _ _ _)
+
+theorem next_zero (neg : Bool) (a : WordLin) (st : RSt) : st.next ≤ (opZero neg a st).next := by
+  unfold opZero
+  split
+  · exact Nat.le_refl _
+  · exact next_gate _ _ _ _
+
 theorem next_stepOp (st : RSt) (op : SOp) : st.next ≤ (stepOp st op).next := by
   cases op with
   | shift a op =>
@@ -273,21 +331,19 @@ theorem next_stepOp (st : RSt) (op : SOp) : st.next ≤ (stepOp st op).next := b
     split
     · exact Nat.le_refl _
     · exact next_mat _ _
-  | add a b =>
-    have h1 := next_id (val st a) st
-    have h2 := next_id (val st b) (asId (val st a) st).2
-    exact Nat.le_succ_of_le (Nat.le_trans h1 h2)
-  | sub a b =>
-    have h1 := next_id (val st a) st
-    have h2 := next_id (val st b) (asId (val st a) st).2
-    exact Nat.le_succ_of_le (Nat.le_trans h1 h2)
+  | add a b => exact next_add _ _ _ _
+  | sub a b => exact next_add _ _ _ _
   | mul a b =>
     have h1 := next_mat (val st a) st
     have h2 := next_mat (val st b) (materialize (val st a) st).2
     exact Nat.le_add_right_of_le (Nat.le_trans h1 h2)
   | bit0 a => exact next_mask _ _
-  | mux m t f => exact Nat.le_succ_of_le (next_mask _ _)
-  | trap c => exact Nat.le_succ_of_le (Nat.le_trans (next_mask _ _) (next_mat _ _))
+  | mux m t f =>
+    simp only [stepOp, opMux]
+    split
+    · exact next_mask _ _
+    · exact Nat.le_succ_of_le (next_mask _ _)
+  | trap c => exact Nat.le_succ_of_le (next_mask _ _)
   | consRead c p => exact Nat.le_add_right_of_le (Nat.le_trans (next_enable _ _) (next_mat _ _))
   | consAlloc c f g =>
     exact Nat.le_add_right_of_le (Nat.le_trans (next_enable _ _) (Nat.le_trans (next_mat _ _) (next_mat _ _)))
@@ -316,11 +372,15 @@ theorem next_stepOp (st : RSt) (op : SOp) : st.next ≤ (stepOp st op).next := b
     simp only [stepOp, opAnd]
     split
     · exact Nat.le_refl _
-    · exact Nat.le_succ _
-  | or a b => exact Nat.le_succ _
-  | ltu a b => exact Nat.le_succ _
-  | isZero a => exact Nat.le_succ _
-  | neZero a => exact Nat.le_succ _
+    · exact next_gate _ _ _ _
+  | or a b =>
+    simp only [stepOp, opOr]
+    split
+    · exact Nat.le_refl _
+    · exact next_gate _ _ _ _
+  | ltu a b => exact next_gate _ _ _ _
+  | isZero a => exact next_zero _ _ _
+  | neZero a => exact next_zero _ _ _
   | _ => exact Nat.le_refl _
 
 theorem range_words {n k : Nat} (h : n + k ≤ M) : ∀ x ∈ (List.range k).map (n + ·), x < M := by
@@ -335,13 +395,46 @@ theorem lb_words {xs : List Nat} (h : ∀ x ∈ xs, x < M) : ∀ l ∈ xs.map Wo
   obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hl
   exact (lb_word x).mpr (h x hx)
 
+/-- A pushed form of words below `M`. -/
+theorem below_push {st : RSt} (h : Below M st) {l : WordLin} (hl : LB M l) : Below M (pushVal l st) :=
+  h.add [_] [] rfl rfl rfl rfl rfl rfl rfl rfl (by simpa using hl) (by simp)
+
 theorem below_opAdd {st : RSt} (h : Below M st) (sub : Bool) {a b : WordLin} (ha : LB M a) (hb : LB M b)
     (hM : (opAdd sub a b st).next ≤ M) : Below M (opAdd sub a b st) := by
-  have hM' : (asId b (asId a st).2).2.next < M := hM
-  have n2 := next_id b (asId a st).2
-  have h1 := below_id h ha (by omega)
-  have h2 := below_id h1 hb (by omega)
-  exact h2.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp; exact hM') (by simp)
+  unfold opAdd at hM ⊢
+  split
+  · exact below_push h ha
+  · rename_i c1
+    rw [ite_eq_right c1] at hM
+    split
+    · exact below_push h (lb_const _)
+    · rename_i c2
+      rw [ite_eq_right c2] at hM
+      split
+      · exact below_push h hb
+      · rename_i c3
+        rw [ite_eq_right c3] at hM
+        have hM' : (gate (if sub then .sub else .add) (asId a st).1 (asId b (asId a st).2).1 (asId b (asId a st).2).2).2.next ≤ M := hM
+        have n3 := next_gate (if sub then .sub else .add) (asId a st).1 (asId b (asId a st).2).1 (asId b (asId a st).2).2
+        have n2 := next_id b (asId a st).2
+        have h1 := below_id h ha (by omega)
+        have h2 := below_id h1 hb (by omega)
+        obtain ⟨h3, hx⟩ := below_gate h2 _ _ _ hM'
+        exact below_push h3 ((lb_word _).mpr hx)
+
+theorem below_opZero {st : RSt} (h : Below M st) (neg : Bool) {a : WordLin} (ha : LB M a)
+    (hM : (opZero neg a st).next ≤ M) : Below M (opZero neg a st) := by
+  unfold opZero at hM ⊢
+  split
+  · cases neg
+    · exact below_push h ha
+    · exact below_push h (lb_not ha)
+  · rename_i c1
+    rw [ite_eq_right c1] at hM
+    obtain ⟨h1, hx⟩ := below_gate h .bor WordLin.zero a hM
+    cases neg
+    · exact below_push h1 ((lb_shift _ _).mpr hx)
+    · exact below_push h1 (lb_not ((lb_shift _ _).mpr hx))
 
 theorem below_opCall {st : RSt} (h : Below M st) {c k a0 a1 : WordLin} {cs : List WordLin} (adj : Bool) (row0 : Option Nat)
     (hc : LB M c) (hk : LB M k) (h0 : LB M a0) (h1 : LB M a1) (hcs : ∀ l ∈ cs, LB M l)
@@ -359,22 +452,19 @@ theorem below_opCall {st : RSt} (h : Below M st) {c k a0 a1 : WordLin} {cs : Lis
   have m6 := next_mat (matList cs r4.2).2.fuel (matList cs r4.2).2
   generalize hrc : matList cs r4.2 = rc at hM m5 m6 ⊢
   generalize hr5 : materialize rc.2.fuel rc.2 = r5 at hM m6 ⊢
-  have hM' : r5.2.next + 6 ≤ M := hM
+  have hM' : r5.2.next + 4 ≤ M := hM
   obtain ⟨b1, e1, _⟩ := hr1 ▸ below_enable h hc (by rw [hr1]; omega)
   obtain ⟨b2, e2⟩ := hr2 ▸ below_mat b1 hk (by rw [hr2]; omega)
   obtain ⟨b3, e3⟩ := hr3 ▸ below_mat b2 h0 (by rw [hr3]; omega)
   obtain ⟨b4, e4⟩ := hr4 ▸ below_mat b3 h1 (by rw [hr4]; omega)
   obtain ⟨b5, e5⟩ := hrc ▸ below_list b4 hcs (by rw [hrc]; omega)
   obtain ⟨b6, e6⟩ := hr5 ▸ below_mat b5 b5.fuel (by rw [hr5]; omega)
-  have hw : ∀ i, i < 6 → r5.2.next + i < M := fun i hi => by omega
-  refine ⟨b6.pos, fun l hl => ?_, fun e he => ?_, b6.ens, (lb_shift _ _).mpr (hw 5 (by decide)),
-    lb_xor b6.status ((lb_word _).mpr (hw 2 (by decide))), (lb_word _).mpr (hw 1 (by decide)), fun e he => ?_⟩
+  have hw : ∀ i, i < 4 → r5.2.next + i < M := fun i hi => by omega
+  refine ⟨b6.pos, fun l hl => ?_, b6.mat, b6.memo, lb_not ((lb_shift _ _).mpr (hw 3 (by decide))),
+    lb_xor b6.status ((lb_word _).mpr (hw 2 (by decide))), b6.trapped, (lb_word _).mpr (hw 1 (by decide)), fun e he => ?_⟩
   · rcases List.mem_append.mp hl with hl | hl
     · exact b6.env l hl
     · rw [List.mem_singleton.mp hl]; exact (lb_word _).mpr (hw 0 (by decide))
-  · rcases List.mem_cons.mp he with rfl | he
-    · exact hw 5 (by decide)
-    · exact b6.mat e he
   · rcases List.mem_cons.mp he with rfl | he
     · refine ⟨fun x hx => ?_, trivial⟩
       rcases List.mem_append.mp (show x ∈ [_, _, _, _, _, _, _, _] ++ rc.1 from hx) with hx | hx
@@ -390,32 +480,33 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
   have Vs := below_vals h
   have P := h.pos
   cases op with
-  | const c => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp) (by simp)
-  | xor a b => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simpa using lb_xor (V a) (V b)) (by simp)
-  | not a => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simpa using lb_not (V a)) (by simp)
+  | const c => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl rfl (by simp) (by simp)
+  | xor a b => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl rfl (by simpa using lb_xor (V a) (V b)) (by simp)
+  | not a => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl rfl (by simpa using lb_not (V a)) (by simp)
   | and a b =>
     simp only [stepOp, opAnd] at hM ⊢
-    split
-    · rename_i l hl
-      refine h.add [l] [] rfl rfl rfl rfl rfl rfl rfl (fun l' hl' => ?_) (by simp)
-      rw [List.mem_singleton.mp hl']
-      intro t ht
-      obtain ⟨u, hu, e⟩ := WordLin.andFuse?_mem hl t ht
-      rw [← e]
-      exact (List.mem_append.mp hu).elim (V a u) (V b u)
-    · rename_i hn
-      rw [hn] at hM
-      exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp; exact hM) (by simp)
-  | or a b => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp; exact hM) (by simp)
+    cases hl : (val st a).andFuse? (val st b) with
+    | some l => exact below_push h (lb_fuse (V a) (V b) hl)
+    | none =>
+      rw [hl] at hM
+      obtain ⟨h1, hx⟩ := below_gate h _ _ _ hM
+      exact below_push h1 ((lb_word _).mpr hx)
+  | or a b =>
+    simp only [stepOp, opOr] at hM ⊢
+    cases hl : (val st a).notC.andFuse? (val st b).notC with
+    | some l => exact below_push h (lb_not (lb_fuse (lb_not (V a)) (lb_not (V b)) hl))
+    | none =>
+      rw [hl] at hM
+      obtain ⟨h1, hx⟩ := below_gate h _ _ _ hM
+      exact below_push h1 ((lb_word _).mpr hx)
   | shift a op =>
     simp only [stepOp, opShift] at hM ⊢
-    split
-    · rename_i i hb
-      exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simpa using lb_bare hb (V a)) (by simp)
-    · rename_i hb
-      rw [hb] at hM
+    cases hl : (val st a).shiftC? op with
+    | some l => exact below_push h (lb_of_mem (V a) (WordLin.shiftC?_mem hl))
+    | none =>
+      rw [hl] at hM
       obtain ⟨h1, hx⟩ := below_mat h (V a) hM
-      exact h1.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simpa using hx) (by simp)
+      exact below_push h1 ((lb_shift _ _).mpr hx)
   | add a b => exact below_opAdd h false (V a) (V b) hM
   | sub a b => exact below_opAdd h true (V a) (V b) hM
   | mul a b =>
@@ -423,27 +514,33 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     have m2 := next_mat (val st b) (materialize (val st a) st).2
     obtain ⟨h1, _⟩ := below_mat h (V a) (by omega)
     obtain ⟨h2, _⟩ := below_mat h1 (V b) (by omega)
-    exact h2.add [_, _] [_] (List.append_assoc _ [_] [_]) rfl rfl rfl rfl rfl rfl (by simp; omega)
+    exact h2.add [_, _] [_] (List.append_assoc _ [_] [_]) rfl rfl rfl rfl rfl rfl rfl (by simp; omega)
       (by simp [portWordsOf, rowOk])
-  | ltu a b => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp; exact hM) (by simp)
-  | isZero a => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simpa using lb_not ((lb_shift st.next _).mpr hM)) (by simp)
-  | neZero a => exact h.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simpa using (lb_shift st.next (.sar 63)).mpr hM) (by simp)
+  | ltu a b =>
+    obtain ⟨h1, hx⟩ := below_gate h .bor (val st a) (val st b) hM
+    exact below_push h1 ((lb_shift _ _).mpr hx)
+  | isZero a => exact below_opZero h true (V a) hM
+  | neZero a => exact below_opZero h false (V a) hM
   | bit0 a =>
     obtain ⟨h1, hx⟩ := below_mask h (V a) hM
-    exact h1.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simpa using hx) (by simp)
+    exact below_push h1 hx
   | mux m t f =>
-    have hM' : (asMask (val st m) st).2.next < M := hM
-    obtain ⟨h1, _⟩ := below_mask h (V m) (Nat.le_of_lt hM')
-    exact h1.add [_] [] rfl rfl rfl rfl rfl rfl rfl (by simp; exact hM') (by simp)
+    simp only [stepOp, opMux] at hM ⊢
+    cases hl : (asMask (val st m) st).1.andFuse? ((val st t).xorC (val st f)) with
+    | some l =>
+      rw [hl] at hM
+      obtain ⟨h1, hx⟩ := below_mask h (V m) hM
+      exact below_push h1 (lb_xor (lb_fuse hx (lb_xor (V t) (V f)) hl) (V f))
+    | none =>
+      rw [hl] at hM
+      have hM' : (asMask (val st m) st).2.next < M := hM
+      obtain ⟨h1, _⟩ := below_mask h (V m) (Nat.le_of_lt hM')
+      exact h1.add [_] [] rfl rfl rfl rfl rfl rfl rfl rfl (by simp; exact hM') (by simp)
   | trap c =>
-    have hM' : (materialize (asMask (val st c) st).2.ok (asMask (val st c) st).2).2.next < M := hM
-    have m2 := next_mat (asMask (val st c) st).2.ok (asMask (val st c) st).2
-    obtain ⟨h0, _⟩ := below_mask h (V c) (by omega)
-    obtain ⟨h1, ho⟩ := below_mat h0 h0.ok (Nat.le_of_lt hM')
-    have two : ∀ i, i < M → LB M (maskTwo i) := fun i hi =>
-      lb_xor ((lb_shift _ _).mpr hi) ((lb_shift _ _).mpr hi)
-    refine ⟨h1.pos, h1.env, fun e he => ?_, h1.ens, (lb_shift _ _).mpr hM',
-      lb_xor (lb_xor h1.status (two _ ho)) (two _ hM'), h1.fuel, h1.eff⟩
+    have hM' : (asMask (val st c) st).2.next < M := hM
+    obtain ⟨h1, _⟩ := below_mask h (V c) (Nat.le_of_lt hM')
+    have hn : LB M (WordLin.shift (asMask (val st c) st).2.next (.sar 63)) := (lb_shift _ _).mpr hM'
+    refine ⟨h1.pos, h1.env, fun e he => ?_, h1.memo, hn, h1.status, lb_xor (lb_xor h1.trapped h1.ok) hn, h1.fuel, h1.eff⟩
     rcases List.mem_cons.mp he with rfl | he
     · exact hM'
     · exact h1.mat e he
@@ -452,7 +549,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     have m2 := next_mat (val st p) (enable (val st c) st).2
     obtain ⟨h1, e1, _⟩ := below_enable h (V c) (by omega)
     obtain ⟨h2, e2⟩ := below_mat h1 (V p) (by omega)
-    exact h2.add [_, _] [_] (List.append_assoc _ [_] [_]) rfl rfl rfl rfl rfl rfl (by simp; omega)
+    exact h2.add [_, _] [_] (List.append_assoc _ [_] [_]) rfl rfl rfl rfl rfl rfl rfl (by simp; omega)
       (by simp [portWordsOf, rowOk]; omega)
   | consAlloc c f g =>
     have hM' : (materialize (val st g) (materialize (val st f) (enable (val st c) st).2).2).2.next + 1 ≤ M := hM
@@ -461,7 +558,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     obtain ⟨h1, e1, _⟩ := below_enable h (V c) (by omega)
     obtain ⟨h2, e2⟩ := below_mat h1 (V f) (by omega)
     obtain ⟨h3, e3⟩ := below_mat h2 (V g) (by omega)
-    exact h3.add [_] [_] rfl rfl rfl rfl rfl rfl rfl (by simp; omega) (by simp [portWordsOf, rowOk]; omega)
+    exact h3.add [_] [_] rfl rfl rfl rfl rfl rfl rfl rfl (by simp; omega) (by simp [portWordsOf, rowOk]; omega)
   | hashRead c p =>
     simp only [stepOp, opHashRead] at hM ⊢
     have m2 := next_mat (val st p) (enable (val st c) st).2
@@ -475,7 +572,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     obtain ⟨h3, e3⟩ := hr3 ▸ below_mat h2 (lb_xor ((lb_word _).mpr e2) (lb_const _)) (by rw [hr3]; omega)
     clear hM
     refine h3.add [WordLin.word r3.2.next, WordLin.word (r3.2.next + 1), WordLin.word (r3.2.next + 2),
-      WordLin.word (r3.2.next + 3)] [_, _] (by simp [pushVal]) rfl rfl rfl rfl rfl rfl (by simp; omega) fun e he => ?_
+      WordLin.word (r3.2.next + 3)] [_, _] (by simp [pushVal]) rfl rfl rfl rfl rfl rfl rfl (by simp; omega) fun e he => ?_
     simp only [List.mem_cons, List.not_mem_nil, or_false] at he
     rcases he with rfl | rfl
     all_goals
@@ -496,7 +593,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
       cases hk : r2.1[k]? with
       | none => show 0 < M; omega
       | some x => exact e2 x (List.mem_of_getElem? hk)
-    refine h2.add [_] [_] rfl rfl rfl rfl rfl rfl rfl (by simp; omega) ?_
+    refine h2.add [_] [_] rfl rfl rfl rfl rfl rfl rfl rfl (by simp; omega) ?_
     intro e he
     rw [List.mem_singleton.mp he]
     refine ⟨fun x hx => ?_, trivial⟩
@@ -520,7 +617,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     obtain ⟨h2, e2⟩ := hr2 ▸ below_list h1 (Vs ins) (by rw [hr2]; omega)
     clear hM
     refine h2.add [WordLin.word r2.2.next, WordLin.word (r2.2.next + 1), WordLin.word (r2.2.next + 2),
-      WordLin.word (r2.2.next + 3)] [_] (by simp [pushVal]) rfl rfl rfl rfl rfl rfl (by simp; omega) ?_
+      WordLin.word (r2.2.next + 3)] [_] (by simp [pushVal]) rfl rfl rfl rfl rfl rfl rfl (by simp; omega) ?_
     intro e he
     rw [List.mem_singleton.mp he]
     refine ⟨fun x hx => ?_, trivial⟩
@@ -535,7 +632,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     have hM' : (matList (ins.map (val st)) st).2.next + nout ≤ M := hM
     obtain ⟨h1, e1⟩ := below_list h (Vs ins) (by omega)
     have hr := range_words hM'
-    refine h1.add _ [_] rfl rfl rfl rfl rfl rfl rfl (lb_words hr) fun e he => ?_
+    refine h1.add _ [_] rfl rfl rfl rfl rfl rfl rfl rfl (lb_words hr) fun e he => ?_
     rw [List.mem_singleton.mp he]
     exact ⟨fun x hx => (List.mem_append.mp hx).elim (e1 x) (hr x), trivial⟩
   | look c src pos a0 a1 cs =>
@@ -558,7 +655,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     obtain ⟨b4, e4⟩ := hr4 ▸ below_mat b3 (V a1) (by rw [hr4]; omega)
     obtain ⟨b5, e5⟩ := hrc ▸ below_list b4 (Vs cs) (by rw [hrc]; omega)
     obtain ⟨b6, _⟩ := hr5 ▸ below_mat b5 b5.fuel (by rw [hr5]; omega)
-    refine b6.add [_, _, _, _] [_] rfl rfl rfl rfl rfl rfl rfl (by simp; omega) fun e he => ?_
+    refine b6.add [_, _, _, _] [_] rfl rfl rfl rfl rfl rfl rfl rfl (by simp; omega) fun e he => ?_
     rw [List.mem_singleton.mp he]
     refine ⟨fun x hx => ?_, hop⟩
     simp only [portWordsOf, LookPort.portVals, List.cons_append, List.nil_append, List.mem_cons] at hx
@@ -576,7 +673,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     obtain ⟨b2, e2⟩ := hr2 ▸ below_mat b1 (lb_const _) (by rw [hr2]; omega)
     obtain ⟨b3, _⟩ := hr3 ▸ below_mat b2 b2.fuel (by rw [hr3]; omega)
     have hr := range_words (M := M) (n := r3.2.next) (k := 6 + n) (by omega)
-    refine b3.add _ [_] rfl rfl rfl rfl rfl rfl rfl (lb_words hr) fun e he => ?_
+    refine b3.add _ [_] rfl rfl rfl rfl rfl rfl rfl rfl (lb_words hr) fun e he => ?_
     rw [List.mem_singleton.mp he]
     refine ⟨fun x hx => ?_, hop⟩
     rcases List.mem_append.mp (show x ∈ [_, _] ++ _ from hx) with hx | hx
@@ -594,7 +691,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     obtain ⟨b1, e1, _⟩ := hr1 ▸ below_enable h (V c) (by rw [hr1]; omega)
     obtain ⟨b2, e2⟩ := hr2 ▸ below_mat b1 (V key) (by rw [hr2]; omega)
     have hr := range_words hM'
-    refine b2.add _ [_] rfl rfl rfl rfl rfl rfl rfl (lb_words hr) fun e he => ?_
+    refine b2.add _ [_] rfl rfl rfl rfl rfl rfl rfl rfl (lb_words hr) fun e he => ?_
     rw [List.mem_singleton.mp he]
     refine ⟨fun x hx => ?_, trivial⟩
     rcases List.mem_append.mp (show x ∈ [_, _] ++ _ from hx) with hx | hx
@@ -616,7 +713,7 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     have hM' : r.2.next + (c.val.numWords - c.val.inputWords) ≤ M := hM
     obtain ⟨b1, e1⟩ := hr ▸ below_list h hl (by rw [hr]; omega)
     have hfit : c.val.outputOffset + c.val.outputWords ≤ c.val.numWords := of_decide_eq_true hop
-    refine b1.add _ [_] rfl rfl rfl rfl rfl rfl rfl (lb_words fun x hx => ?_) (by simp [portWordsOf, rowOk])
+    refine b1.add _ [_] rfl rfl rfl rfl rfl rfl rfl rfl (lb_words fun x hx => ?_) (by simp [portWordsOf, rowOk])
     obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hx
     have := List.mem_range.mp hj
     unfold blockWord
@@ -632,11 +729,11 @@ theorem below_stepOp {st : RSt} (h : Below M st) (op : SOp) (hop : tidyOp M op =
     have m := next_mat (val st a) (enable (val st c) st).2
     obtain ⟨b1, _, _⟩ := below_enable h (V c) (Nat.le_trans m hM)
     obtain ⟨b2, _⟩ := below_mat b1 (V a) hM
-    exact b2.add [_] [_] rfl rfl rfl rfl rfl rfl rfl (by simp [hv]) (by simp [portWordsOf, rowOk])
+    exact b2.add [_] [_] rfl rfl rfl rfl rfl rfl rfl rfl (by simp [hv]) (by simp [portWordsOf, rowOk])
   | twistWr cell v =>
     obtain ⟨b1, _⟩ := below_mat h (V v) hM
-    exact b1.add [] [_] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl (by simp) (by simp [portWordsOf, rowOk])
-  | reserve n => exact h.add [] [] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl (by simp) (by simp)
+    exact b1.add [] [_] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl rfl (by simp) (by simp [portWordsOf, rowOk])
+  | reserve n => exact h.add [] [] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl rfl (by simp) (by simp)
   | extLin _ _ => exact h
   | extMul _ _ => exact h
   | extFromWords _ => exact h
@@ -718,13 +815,13 @@ theorem below_stepX (sb : Nat) {p : RSt × XSt} (h : Below M p.1) (hx : SlotsIn 
   case extLin c ts =>
     exact ⟨h, slots_push hx _ rfl (Nat.le_refl _) (slots_terms _ hx ts _ (by simp [ELin.const]))⟩
   case extMul a b =>
-    refine ⟨h.add [] [_] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl (by simp) (by simp [portWordsOf, rowOk]),
+    refine ⟨h.add [] [_] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl rfl (by simp) (by simp [portWordsOf, rowOk]),
       slots_push hx (ELin.slot p.2.nslot) rfl (Nat.le_succ _) ?_⟩
     intro t ht
     rw [List.mem_singleton.mp ht]
     exact Nat.lt_succ_self p.2.nslot
   case extFromWords ws =>
-    refine ⟨h.add [] [] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl (by simp) (by simp),
+    refine ⟨h.add [] [] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl rfl (by simp) (by simp),
       slots_push hx (ELin.slot p.2.nslot) rfl (Nat.le_succ _) ?_⟩
     intro t ht
     rw [List.mem_singleton.mp ht]
@@ -735,28 +832,44 @@ theorem below_stepX (sb : Nat) {p : RSt × XSt} (h : Below M p.1) (hx : SlotsIn 
     · rename_i s hs
       rw [hs] at hS
       have hlt := slots_bare hs (slots_val hx a)
-      exact ⟨h.add _ [] rfl rfl rfl rfl rfl rfl rfl (below_slotVals hlt (hS (Nat.lt_of_le_of_lt (Nat.zero_le _) hlt))) (by simp), hx⟩
+      exact ⟨h.add _ [] rfl rfl rfl rfl rfl rfl rfl rfl (below_slotVals hlt (hS (Nat.lt_of_le_of_lt (Nat.zero_le _) hlt))) (by simp), hx⟩
     · rename_i hs
       rw [hs] at hS
-      exact ⟨h.add _ [_] rfl rfl rfl rfl rfl rfl rfl (below_slotVals (Nat.lt_succ_self p.2.nslot) (hS (Nat.succ_pos _)))
+      exact ⟨h.add _ [_] rfl rfl rfl rfl rfl rfl rfl rfl (below_slotVals (Nat.lt_succ_self p.2.nslot) (hS (Nat.succ_pos _)))
         (by simp [portWordsOf, rowOk]), fun l hl t ht => Nat.lt_succ_of_lt (hx l hl t ht)⟩
   all_goals exact ⟨below_stepOp h _ hop hM, hx⟩
 
-theorem fold_grow (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt),
-    p.1.next ≤ (ops.foldl (stepX sb) p).1.next ∧ p.2.nslot ≤ (ops.foldl (stepX sb) p).2.nslot
-  | [], _ => ⟨Nat.le_refl _, Nat.le_refl _⟩
-  | op :: ops, p => ⟨Nat.le_trans (stepX_grow sb p op).1 (fold_grow sb ops _).1,
-      Nat.le_trans (stepX_grow sb p op).2 (fold_grow sb ops _).2⟩
+theorem stepCOp_grow (sb : Nat) (p : RSt × XSt) (op : COp) :
+    p.1.next ≤ (stepCOp sb p op).1.next ∧ p.2.nslot ≤ (stepCOp sb p op).2.nslot := by
+  cases op with
+  | op o => exact stepX_grow sb p o
+  | trapNz a => exact ⟨Nat.le_succ _, Nat.le_refl _⟩
 
-theorem below_fold (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt), ops.all (tidyOp M) = true → Below M p.1 → SlotsIn p.2 →
-    (ops.foldl (stepX sb) p).1.next ≤ M →
-    (0 < (ops.foldl (stepX sb) p).2.nslot → sb + 8 * (ops.foldl (stepX sb) p).2.nslot ≤ M) →
-    Below M (ops.foldl (stepX sb) p).1
+theorem below_stepC (sb : Nat) {p : RSt × XSt} (h : Below M p.1) (hx : SlotsIn p.2) (op : COp)
+    (hop : op.holds (tidyOp M) = true) (hM : (stepCOp sb p op).1.next ≤ M)
+    (hS : 0 < (stepCOp sb p op).2.nslot → sb + 8 * (stepCOp sb p op).2.nslot ≤ M) :
+    Below M (stepCOp sb p op).1 ∧ SlotsIn (stepCOp sb p op).2 := by
+  cases op with
+  | op o => exact below_stepX sb h hx o hop hM hS
+  | trapNz a =>
+    have hn : LB M (WordLin.shift p.1.next (.sar 63)).notC := lb_not ((lb_shift _ _).mpr hM)
+    exact ⟨⟨h.pos, h.env, h.mat, h.memo, hn, h.status, lb_xor (lb_xor h.trapped h.ok) hn, h.fuel, h.eff⟩, hx⟩
+
+theorem fold_grow (sb : Nat) : ∀ (ops : List COp) (p : RSt × XSt),
+    p.1.next ≤ (ops.foldl (stepCOp sb) p).1.next ∧ p.2.nslot ≤ (ops.foldl (stepCOp sb) p).2.nslot
+  | [], _ => ⟨Nat.le_refl _, Nat.le_refl _⟩
+  | op :: ops, p => ⟨Nat.le_trans (stepCOp_grow sb p op).1 (fold_grow sb ops _).1,
+      Nat.le_trans (stepCOp_grow sb p op).2 (fold_grow sb ops _).2⟩
+
+theorem below_fold (sb : Nat) : ∀ (ops : List COp) (p : RSt × XSt), ops.all (COp.holds (tidyOp M)) = true →
+    Below M p.1 → SlotsIn p.2 → (ops.foldl (stepCOp sb) p).1.next ≤ M →
+    (0 < (ops.foldl (stepCOp sb) p).2.nslot → sb + 8 * (ops.foldl (stepCOp sb) p).2.nslot ≤ M) →
+    Below M (ops.foldl (stepCOp sb) p).1
   | [], _, _, h, _, _, _ => h
   | op :: ops, p, hops, h, hx, hM, hS => by
     rw [List.all_cons, Bool.and_eq_true] at hops
-    obtain ⟨g1, g2⟩ := fold_grow sb ops (stepX sb p op)
-    obtain ⟨h', hx'⟩ := below_stepX sb h hx op hops.1 (Nat.le_trans g1 hM) fun h0 => by
+    obtain ⟨g1, g2⟩ := fold_grow sb ops (stepCOp sb p op)
+    obtain ⟨h', hx'⟩ := below_stepC sb h hx op hops.1 (Nat.le_trans g1 hM) fun h0 => by
       have := hS (Nat.lt_of_lt_of_le h0 g2)
       exact Nat.le_trans (Nat.add_le_add_left (Nat.mul_le_mul_left 8 g2) sb) this
     exact below_fold sb ops _ hops.2 h' hx' hM hS
@@ -770,24 +883,71 @@ def leadingReserve : List SOp → Nat
   | .reserve n :: _ => n
   | _ => 0
 
-theorem leadingReserve_le (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt),
-    p.1.next + leadingReserve ops ≤ (ops.foldl (stepX sb) p).1.next
+theorem leadingReserve_acts (sb ret : Nat) : ∀ (ops : List SOp) (as : List Act) (n : Nat) (defs : List (Option SOp))
+    (dead : Nat) (p : RSt × XSt), okActs ret n defs dead ops as = true →
+      p.1.next + leadingReserve ops ≤ ((ops.zipWith Act.on as).foldl (stepCOp sb) p).1.next
+  | [], _, _, _, _, _, _ => Nat.le_refl _
+  | _ :: _, [], _, _, _, _, hk => by simp [okActs] at hk
+  | op :: ops, a :: as, n, defs, dead, p, hk => by
+    have h := Nat.le_trans (stepCOp_grow sb p (Act.on op a)).1 (fold_grow sb (ops.zipWith Act.on as) (stepCOp sb p (Act.on op a))).1
+    rw [List.zipWith_cons_cons, List.foldl_cons]
+    cases op
+    case const c =>
+      cases a with
+      | keep =>
+        simp only [okActs, Bool.and_eq_true] at hk
+        exact leadingReserve_acts sb ret ops as _ _ _ (stepCOp sb p (.op (.const c))) hk.2
+      | drop =>
+        simp only [okActs, Bool.and_eq_true] at hk
+        exact leadingReserve_acts sb ret ops as _ _ _ (stepCOp sb p (.op (.const 0#64))) hk.2
+      | nz b => simp [okActs] at hk
+    case reserve m =>
+      cases a with
+      | keep => exact (fold_grow sb (ops.zipWith Act.on as) (stepCOp sb p (.op (.reserve m)))).1
+      | drop => simp [okActs, isPure] at hk
+      | nz b => simp [okActs] at hk
+    all_goals exact h
+
+theorem leadingReserve_ops (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt),
+    p.1.next + leadingReserve ops ≤ ((ops.map COp.op).foldl (stepCOp sb) p).1.next
   | [], _ => Nat.le_refl _
   | op :: ops, p => by
-    have h := Nat.le_trans (stepX_grow sb p op).1 (fold_grow sb ops (stepX sb p op)).1
+    have h := Nat.le_trans (stepX_grow sb p op).1 (fold_grow sb (ops.map COp.op) (stepX sb p op)).1
     cases op
-    case const c => exact leadingReserve_le sb ops (stepX sb p (.const c))
-    case reserve n => exact (fold_grow sb ops (stepX sb p (.reserve n))).1
+    case const c => exact leadingReserve_ops sb ops (stepX sb p (.const c))
+    case reserve n => exact (fold_grow sb (ops.map COp.op) (stepX sb p (.reserve n))).1
     all_goals exact h
+
+theorem next_seal (st : RSt) : st.next ≤ (sealStatus st).2.next := by
+  unfold sealStatus
+  split
+  · exact next_mat _ _
+  · exact Nat.le_succ _
+
+theorem below_seal {st : RSt} (h : Below M st) (hM : (sealStatus st).2.next ≤ M) :
+    Below M (sealStatus st).2 ∧ (sealStatus st).1 < M := by
+  unfold sealStatus at hM ⊢
+  split
+  · rename_i h0
+    rw [ite_eq_left h0] at hM
+    exact below_mat h h.status hM
+  · rename_i h0
+    rw [ite_eq_right h0] at hM
+    exact ⟨h.add [] [] (List.append_nil _).symm rfl rfl rfl rfl rfl rfl rfl (by simp) (by simp), hM⟩
 
 /-- The layout author reserves the Twist blocks at the start. Count those
 words, the fixed header, carry and final two words, without evaluating the compiler. -/
 def floorWords (src : SemSrc) : Nat := 7 + src.ncarry + leadingReserve src.ops + 2
 
 theorem floor_le (src : SemSrc) : floorWords src ≤ (compile src).circuit.numWords := by
-  have h : 7 + src.ncarry + leadingReserve src.ops ≤ (run2 src).1.next :=
-    leadingReserve_le src.slotBase src.ops (initSt src.regionId src.cost src.ncarry, x0)
-  exact Nat.le_trans (Nat.add_le_add_right (Nat.le_trans h (next_mat _ _)) 2) (fuelOut_le_numWords src)
+  have h : 7 + src.ncarry + leadingReserve src.ops ≤ (run2 src).1.next := by
+    unfold run2 tight
+    dsimp only
+    split
+    · rename_i hk
+      exact leadingReserve_acts src.slotBase _ _ _ _ _ _ (initSt src.regionId src.cost src.ncarry, x0) hk
+    · exact leadingReserve_ops src.slotBase src.ops (initSt src.regionId src.cost src.ncarry, x0)
+  exact Nat.le_trans (Nat.add_le_add_right (Nat.le_trans h (next_seal _)) 2) (fuelOut_le_numWords src)
 
 theorem tidy_mono {m n : Nat} (hm : m ≤ n) (op : SOp) (h : tidyOp m op = true) : tidyOp n op = true := by
   cases op <;> first | exact h | exact decide_eq_true (Nat.lt_of_lt_of_le (of_decide_eq_true h) hm)
@@ -809,14 +969,14 @@ theorem compile_below (src : SemSrc) (hops : src.ops.all (tidyOp (compile src).c
     rw [ite_eq_right (by omega)]
     have := le_two_pow_clog2 (run2 src).2.nslot
     exact Nat.le_trans (Nat.add_le_add_left (Nat.mul_le_mul_left 8 this) _) (Nat.le_max_right _ _)
-  have m1 := next_mat (run2 src).1.status (run2 src).1
-  have g : 7 + src.ncarry ≤ (run2 src).1.next := (fold_grow src.slotBase src.ops (initSt src.regionId src.cost src.ncarry, x0)).1
-  have hfo' : (materialize (run2 src).1.status (run2 src).1).2.next + 2 ≤ (compile src).circuit.numWords := hfo
+  have m1 := next_seal (run2 src).1
+  have g : 7 + src.ncarry ≤ (run2 src).1.next := (fold_grow src.slotBase (tight src) (initSt src.regionId src.cost src.ncarry, x0)).1
+  have hfo' : (sealStatus (run2 src).1).2.next + 2 ≤ (compile src).circuit.numWords := hfo
   generalize hN : (compile src).circuit.numWords = N at hfo hfo' hslot hops ⊢
   have hinit : Below N (initSt src.regionId src.cost src.ncarry) := by
     have w : ∀ i, i < 7 → i < N := fun i hi => by omega
     refine ⟨by omega, fun l hl => ?_, fun e he => ?_, fun e he => (nomatch he), (lb_shift _ _).mpr (w 6 (by decide)),
-      (lb_shift _ _).mpr (w 5 (by decide)), lb_xor (lb_xor ((lb_word _).mpr (w 3 (by decide))) (lb_const _))
+      (lb_shift _ _).mpr (w 5 (by decide)), lb_zero, lb_xor (lb_xor ((lb_word _).mpr (w 3 (by decide))) (lb_const _))
         ((lb_shift _ _).mpr (w 5 (by decide))), fun e he => (nomatch he)⟩
     · rcases List.mem_append.mp hl with hl | hl
       · simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
@@ -831,12 +991,12 @@ theorem compile_below (src : SemSrc) (hops : src.ops.all (tidyOp (compile src).c
       · exact w 4 (by decide)
       · exact w 6 (by decide)
   have hrun : Below N (run2 src).1 :=
-    below_fold src.slotBase src.ops _ hops hinit (fun l hl => nomatch hl) (by show (run2 src).1.next ≤ N; omega) hslot
-  obtain ⟨hmat, hst⟩ := below_mat hrun hrun.status (by omega)
+    below_fold src.slotBase _ _ (tight_holds _ rfl src hops) hinit (fun l hl => nomatch hl) (by show (run2 src).1.next ≤ N; omega) hslot
+  obtain ⟨hmat, hst⟩ := below_seal hrun (by omega)
   refine ⟨fun x hx => ?_, fun e he => hmat.eff e (List.mem_reverse.mp he)⟩
   rcases List.mem_append.mp (show x ∈ [wEn, wRegion, wArg0, wArg1, wFuelIn,
-      (materialize (run2 src).1.status (run2 src).1).2.next + 1, (materialize (run2 src).1.status (run2 src).1).2.next,
-      (materialize (run2 src).1.status (run2 src).1).1] ++ (List.range src.ncarry).map wCarry from hx) with hx | hx
+      (sealStatus (run2 src).1).2.next + 1, (sealStatus (run2 src).1).2.next,
+      (sealStatus (run2 src).1).1] ++ (List.range src.ncarry).map wCarry from hx) with hx | hx
   · simp only [List.mem_cons, List.not_mem_nil, or_false, wEn, wRegion, wArg0, wArg1, wFuelIn] at hx
     rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> first | exact hst | omega
   · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hx

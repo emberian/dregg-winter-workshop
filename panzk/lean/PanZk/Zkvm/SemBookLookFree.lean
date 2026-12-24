@@ -27,97 +27,38 @@ def sopNoLook : SOp → Bool
   | .look .. | .peek .. => false
   | _ => true
 
-private theorem materialize_effects (l : WordLin) (st : RSt) :
-    (materialize l st).2.effects = st.effects := by
-  unfold materialize
-  split
-  · rfl
-  · split <;> rfl
-
-private theorem asMask_effects (c : WordLin) (st : RSt) :
-    (asMask c st).2.effects = st.effects := by
-  unfold asMask
-  split
-  · rfl
-  · split
-    · rfl
-    · exact materialize_effects c st
-
-private theorem asId_effects (l : WordLin) (st : RSt) :
-    (asId l st).2.effects = st.effects := by
-  unfold asId
-  split
-  · rfl
-  · exact materialize_effects l st
-
-private theorem matList_effects : ∀ (ls : List WordLin) (st : RSt),
-    (matList ls st).2.effects = st.effects
-  | [], _ => rfl
-  | l :: ls, st => (matList_effects ls _).trans (materialize_effects l st)
-
-private theorem enable_effects (c : WordLin) (st : RSt) :
-    (enable c st).2.effects = st.effects := by
-  unfold enable
-  have h1 := asMask_effects c st
-  generalize asMask c st = r1 at h1 ⊢
-  obtain ⟨m, s1⟩ := r1
-  dsimp only at h1 ⊢
-  split
-  · exact (materialize_effects _ _).trans h1
-  · split <;> exact h1
-
 private theorem stepOp_asLook (st : RSt) (op : SOp) (h : sopNoLook op = true) :
     (stepOp st op).effects.filterMap Effect.asLook = st.effects.filterMap Effect.asLook := by
   cases op
   case look | peek => simp [sopNoLook] at h
-  case const | xor | not | or | ltu | isZero | neZero | extLin | extMul | extFromWords | extToWords =>
-    rfl
-  case and a b =>
-    dsimp only [stepOp, opAnd]
-    split <;> rfl
-  case trap c =>
-    simp [stepOp, opTrap, trapState, asMask_effects, materialize_effects]
-  case shift a sh =>
-    dsimp only [stepOp, opShift]
-    cases bareWord? (val st a) with
-    | some _ => rfl
-    | none => simp [pushVal, materialize_effects]
-  case add a b =>
-    simp [stepOp, opAdd, pushVal, asId_effects]
-  case sub a b =>
-    simp [stepOp, opAdd, pushVal, asId_effects]
+  case extLin | extMul | extFromWords | extToWords => rfl
+  case const | xor | not | and | or | shift | add | sub | ltu | isZero | neZero | bit0 | mux | trap | reserve => rw [stepOp_silent _ rfl]
   case mul a b =>
-    simp [stepOp, opMul, pushVal, List.filterMap, Effect.asLook, materialize_effects]
-  case bit0 a =>
-    simp [stepOp, opBit0, pushVal, asMask_effects]
-  case mux m t f =>
-    simp [stepOp, opMux, pushVal, asMask_effects]
+    simp [stepOp, opMul, pushVal, List.filterMap, Effect.asLook, materialize_effects_eq]
   case consRead c p =>
-    simp [stepOp, opRead, pushVal, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
+    simp [stepOp, opRead, pushVal, List.filterMap, Effect.asLook, materialize_effects_eq, enable_effects_eq]
   case consAlloc c f s =>
-    simp [stepOp, opAlloc, pushVal, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
+    simp [stepOp, opAlloc, pushVal, List.filterMap, Effect.asLook, materialize_effects_eq, enable_effects_eq]
   case hashRead c p =>
-    simp [stepOp, opHashRead, pushVal, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
+    simp [stepOp, opHashRead, pushVal, List.filterMap, Effect.asLook, materialize_effects_eq, enable_effects_eq]
   case hashAlloc c v0 v1 v2 v3 =>
-    simp [stepOp, opHashAlloc, pushVal, List.filterMap, Effect.asLook, matList_effects, enable_effects]
+    simp [stepOp, opHashAlloc, pushVal, List.filterMap, Effect.asLook, matList_effects_eq, enable_effects_eq]
   case hash c ins =>
-    simp [stepOp, opHash, pushVal, List.filterMap, Effect.asLook, matList_effects, enable_effects]
+    simp [stepOp, opHash, pushVal, List.filterMap, Effect.asLook, matList_effects_eq, enable_effects_eq]
   case call c k a0 a1 cs adj =>
-    simp [stepOp, opCall, pushVal, callState, List.filterMap, Effect.asLook, materialize_effects, matList_effects, enable_effects]
+    simp [stepOp, opCall, pushVal, callState, List.filterMap, Effect.asLook, materialize_effects_eq, matList_effects_eq, enable_effects_eq]
   case callRow0 c src a0 a1 cs =>
-    simp [stepOp, opCall, pushVal, callState, List.filterMap, Effect.asLook, materialize_effects, matList_effects, enable_effects]
+    simp [stepOp, opCall, pushVal, callState, List.filterMap, Effect.asLook, materialize_effects_eq, matList_effects_eq, enable_effects_eq]
   case hashAl ins nout =>
-    simp [stepOp, opHashAl, List.filterMap, Effect.asLook, matList_effects]
+    simp [stepOp, opHashAl, List.filterMap, Effect.asLook, matList_effects_eq]
   case tread c key tbl pos n =>
-    simp [stepOp, opTread, pushVals, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
+    simp [stepOp, opTread, pushVals, List.filterMap, Effect.asLook, materialize_effects_eq, enable_effects_eq]
   case block c ins =>
-    simp [stepOp, opBlock, List.filterMap, Effect.asLook, matList_effects]
+    simp [stepOp, opBlock, List.filterMap, Effect.asLook, matList_effects_eq]
   case twistRd p cell c a =>
-    simp [stepOp, opTwistRd, pushVal, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
+    simp [stepOp, opTwistRd, pushVal, List.filterMap, Effect.asLook, materialize_effects_eq, enable_effects_eq]
   case twistWr cell v =>
-    simp [stepOp, opTwistWr, List.filterMap, Effect.asLook, materialize_effects]
-  case reserve n =>
-    simp [stepOp]
+    simp [stepOp, opTwistWr, List.filterMap, Effect.asLook, materialize_effects_eq]
 
 private theorem stepX_asLook (sb : Nat) (p : RSt × XSt) (op : SOp) (h : sopNoLook op = true) :
     (stepX sb p op).1.effects.filterMap Effect.asLook = p.1.effects.filterMap Effect.asLook := by
@@ -132,21 +73,26 @@ private theorem stepX_asLook (sb : Nat) (p : RSt × XSt) (op : SOp) (h : sopNoLo
     | none => simp [fieldRow, List.filterMap, Effect.asLook]
   | _ => exact stepOp_asLook p.1 _ h
 
-private theorem foldl_stepX_asLook (sb : Nat) :
-    ∀ (ops : List SOp) (p : RSt × XSt),
-      ops.all sopNoLook = true →
-      (ops.foldl (stepX sb) p).1.effects.filterMap Effect.asLook = p.1.effects.filterMap Effect.asLook
+private theorem foldl_stepCOp_asLook (sb : Nat) :
+    ∀ (ops : List COp) (p : RSt × XSt),
+      ops.all (COp.holds sopNoLook) = true →
+      (ops.foldl (stepCOp sb) p).1.effects.filterMap Effect.asLook = p.1.effects.filterMap Effect.asLook
   | [], _, _ => rfl
-  | op :: ops, p, h => by
+  | .op op :: ops, p, h => by
     simp only [List.all_cons, Bool.and_eq_true] at h
-    rw [List.foldl_cons, foldl_stepX_asLook sb ops _ h.2, stepX_asLook sb p op h.1]
+    rw [List.foldl_cons, foldl_stepCOp_asLook sb ops _ h.2]
+    exact stepX_asLook sb p op h.1
+  | .trapNz a :: ops, p, h => by
+    simp only [List.all_cons, Bool.and_eq_true] at h
+    rw [List.foldl_cons, foldl_stepCOp_asLook sb ops _ h.2]
+    rfl
 
 private theorem compile_asLook_nil (src : SemSrc) (h : src.ops.all sopNoLook = true) :
     (compile src).effects.filterMap Effect.asLook = [] := by
-  have h1 : (compile src).effects = (materialize (runOps src).status (runOps src)).2.effects.reverse := rfl
-  rw [h1, List.filterMap_reverse, materialize_effects]
+  have h1 : (compile src).effects = (sealStatus (runOps src)).2.effects.reverse := rfl
+  rw [h1, List.filterMap_reverse, sealStatus_effects_eq]
   unfold runOps run2
-  rw [foldl_stepX_asLook src.slotBase src.ops _ h]
+  rw [foldl_stepCOp_asLook src.slotBase _ _ (tight_holds _ rfl src h)]
   rfl
 
 theorem chainedRegions_nil_of_noLook (b : SemBook)

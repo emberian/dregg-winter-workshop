@@ -1,6 +1,9 @@
 import PanZk.Zkvm.WordCompile
 
-/-! # `PanZk.Zkvm.WordFuse` — an AND with a constant that needs no committed word
+/-! # `PanZk.Zkvm.WordFuse` — values that need no committed word
+
+An AND with a constant (`andFuse?`), a shift of a form whose own shifts compose with it (`shiftC?`)
+and the bit 0 of a form moved to bit 63 (`topForm?`), which `sar 63` then spreads over the word.
 
 A comparison's value is the mask `sar 63` of its borrow scan, and `mask & 1` is `srl 63` of the same
 word: the AND of a linear form with a constant is often a linear form again, with operations the
@@ -14,8 +17,12 @@ namespace PanZk.Zkvm.WordCompile
 
 set_option autoImplicit false
 
-/-- `op x &&& c` as one operation, by its shift amount. -/
+/-- `op x &&& c` as one operation, by its shift amount; half of a word is a 32-bit lane kept in place. -/
 def ShiftOp.andC? (c : BitVec 64) : ShiftOp → Option ShiftOp
+  | .id =>
+    if c = 0xffffffff#64 then some (.laneRot32 false false 0 false)
+    else if c = 0xffffffff00000000#64 then some (.laneRot32 true true 0 false)
+    else none
   | .sar s => if s = 63 ∧ c = 1#64 then some (.srl 63) else none
   | .srl s => if s.toNat < 64 ∧ (BitVec.allOnes 64 >>> s.toNat) &&& c = BitVec.allOnes 64 >>> s.toNat
       then some (.srl s) else none
@@ -25,9 +32,47 @@ private theorem ones_shr (s i : Nat) :
     (BitVec.allOnes 64 >>> s).getLsbD i = decide (s + i < 64) := by
   rw [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_allOnes]
 
+private theorem rotateRight_none {n : Nat} (x : BitVec n) : x.rotateRight 0 = x := by
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
+  rw [BitVec.getLsbD_rotateRight_of_lt (by omega)]
+  simp [hi]
+
+private theorem low_half (x : BitVec 64) :
+    (ShiftOp.laneRot32 false false 0 false).eval x = x &&& 0xffffffff#64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hc : (0xffffffff#64 : BitVec 64).getLsbD i = decide (i < 32) := by
+    revert hi; revert i; decide
+  rw [BitVec.getLsbD_and, hc]
+  simp only [ShiftOp.eval, putLane32, getLane32, Bool.false_eq_true, ↓reduceIte]
+  have hr : ((0 : UInt8).toNat % 32) = 0 := rfl
+  rw [hr, rotateRight_none, BitVec.getLsbD_append]
+  by_cases h : i < 32 <;> simp [h]
+
+private theorem high_half (x : BitVec 64) :
+    (ShiftOp.laneRot32 true true 0 false).eval x = x &&& 0xffffffff00000000#64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hc : (0xffffffff00000000#64 : BitVec 64).getLsbD i = decide (32 ≤ i) := by
+    revert hi; revert i; decide
+  rw [BitVec.getLsbD_and, hc]
+  simp only [ShiftOp.eval, putLane32, getLane32, Bool.false_eq_true, ↓reduceIte]
+  have hr : ((0 : UInt8).toNat % 32) = 0 := rfl
+  rw [hr, rotateRight_none, BitVec.getLsbD_append]
+  by_cases h : i < 32
+  · simp [h, show ¬ 32 ≤ i by omega]
+  · simp [h, show 32 ≤ i by omega, show i - 32 < 32 by omega,
+      show 32 + (i - 32) = i by omega]
+
 theorem ShiftOp.andC?_eval {op op' : ShiftOp} {c : BitVec 64} (h : op.andC? c = some op')
     (x : BitVec 64) : op'.eval x = op.eval x &&& c := by
   cases op <;> simp only [ShiftOp.andC?] at h <;> try cases h
+  case id =>
+    split at h
+    · rename_i hc; cases h; subst hc; exact low_half x
+    · split at h
+      · rename_i hc; cases h; subst hc; exact high_half x
+      · cases h
   case sar s =>
     split at h
     · rename_i hc
@@ -62,7 +107,8 @@ theorem ShiftOp.andC?_eval {op op' : ShiftOp} {c : BitVec 64} (h : op.andC? c = 
 
 theorem ShiftOp.andC?_inWprg {op op' : ShiftOp} {c : BitVec 64} (h : op.andC? c = some op') :
     op'.InWprg = true := by
-  cases op <;> simp only [ShiftOp.andC?] at h <;> first | cases h | (split at h <;> cases h; rfl)
+  cases op <;> simp only [ShiftOp.andC?] at h <;>
+    first | cases h | (split at h <;> first | (cases h; rfl) | (split at h <;> cases h; rfl) | cases h)
 
 /-! ## Forms -/
 
@@ -193,6 +239,287 @@ theorem WordLin.bounded_andFuse? {n : Nat} {a b l : WordLin} (h : a.andFuse? b =
     · exact go h hb
     · cases h
 
+/-! ## A shift of a form -/
+
+/-- The operation that is zero on every word. -/
+def ShiftOp.nil : ShiftOp := .sll 64
+
+theorem ShiftOp.nil_eval (x : BitVec 64) : ShiftOp.nil.eval x = 0#64 := rfl
+
+/-- `o` after `i` as one operation. -/
+def ShiftOp.comp? (o i : ShiftOp) : Option ShiftOp :=
+  match o, i with
+  | .sll a, .id => some (.sll a)
+  | .srl a, .id => some (.srl a)
+  | .sar a, .id => some (.sar a)
+  | .rotr64 a, .id => some (.rotr64 a)
+  | .id, x => some x
+  | .sll a, .sll b => if a.toNat + b.toNat < 64 then some (.sll (UInt8.ofNat (a.toNat + b.toNat))) else some .nil
+  | .srl a, .srl b => if a.toNat + b.toNat < 64 then some (.srl (UInt8.ofNat (a.toNat + b.toNat))) else some .nil
+  | .srl a, .sar b => if a = 63 ∧ b = 63 then some (.srl 63) else none
+  | _, _ => none
+
+private theorem ofNat_small {n : Nat} (h : n < 64) : (UInt8.ofNat n).toNat = n := by
+  rw [UInt8.toNat_ofNat']; omega
+
+theorem ShiftOp.comp?_eval {o i r : ShiftOp} (h : o.comp? i = some r) (x : BitVec 64) :
+    r.eval x = o.eval (i.eval x) := by
+  unfold ShiftOp.comp? at h
+  split at h
+  · cases h; rfl
+  · cases h; rfl
+  · cases h; rfl
+  · cases h; rfl
+  · cases h; rfl
+  · rename_i a b
+    split at h
+    · rename_i hlt
+      cases h
+      simp only [ShiftOp.eval, ofNat_small hlt, show ¬ a.toNat + b.toNat ≥ 64 by omega,
+        show ¬ a.toNat ≥ 64 by omega, show ¬ b.toNat ≥ 64 by omega, ↓reduceIte]
+      rw [← BitVec.shiftLeft_add, Nat.add_comm]
+    · rename_i hge
+      cases h
+      rw [ShiftOp.nil_eval]
+      simp only [ShiftOp.eval]
+      split
+      · rfl
+      · split
+        · simp
+        · rw [← BitVec.shiftLeft_add]
+          apply BitVec.eq_of_getLsbD_eq; intro j hj
+          simp [show j < b.toNat + a.toNat by omega]
+  · rename_i a b
+    split at h
+    · rename_i hlt
+      cases h
+      simp only [ShiftOp.eval, ofNat_small hlt, show ¬ a.toNat + b.toNat ≥ 64 by omega,
+        show ¬ a.toNat ≥ 64 by omega, show ¬ b.toNat ≥ 64 by omega, ↓reduceIte]
+      rw [← BitVec.shiftRight_add, Nat.add_comm]
+    · rename_i hge
+      cases h
+      rw [ShiftOp.nil_eval]
+      simp only [ShiftOp.eval]
+      split
+      · rfl
+      · split
+        · simp
+        · rw [← BitVec.shiftRight_add]
+          apply BitVec.eq_of_getLsbD_eq; intro j hj
+          simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_zero]
+          rw [BitVec.getLsbD_of_ge x _ (by omega)]
+  · split at h
+    · rename_i hc
+      obtain ⟨rfl, rfl⟩ := hc
+      cases h
+      apply BitVec.eq_of_getLsbD_eq; intro j hj
+      show (x >>> 63).getLsbD j = ((x.sshiftRight 63) >>> 63).getLsbD j
+      rw [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_sshiftRight]
+      by_cases h0 : j = 0
+      · subst h0; simp [BitVec.msb_eq_getLsbD_last]
+      · rw [BitVec.getLsbD_of_ge x _ (by omega)]; simp [show 64 ≤ 63 + j by omega]
+    · cases h
+  · cases h
+
+theorem ShiftOp.comp?_inWprg {o i r : ShiftOp} (h : o.comp? i = some r) (hi : i.InWprg = true) :
+    r.InWprg = true := by
+  unfold ShiftOp.comp? at h
+  split at h <;> first
+    | (cases h; first | rfl | exact hi)
+    | (split at h <;> cases h <;> rfl)
+    | cases h
+
+/-- The operations `comp?` composes, each of which distributes over XOR. -/
+def ShiftOp.plain : ShiftOp → Bool
+  | .id | .sll _ | .srl _ | .sar _ | .rotr64 _ => true
+  | _ => false
+
+theorem ShiftOp.plain_xor {o : ShiftOp} (h : o.plain = true) (x y : BitVec 64) :
+    o.eval (x ^^^ y) = o.eval x ^^^ o.eval y := by
+  cases o <;> simp only [ShiftOp.plain, Bool.false_eq_true] at h
+  case id => rfl
+  case sll s =>
+    simp only [ShiftOp.eval]
+    split
+    · rfl
+    · exact BitVec.shiftLeft_xor_distrib x y _
+  case srl s =>
+    simp only [ShiftOp.eval]
+    split
+    · rfl
+    · exact BitVec.ushiftRight_xor_distrib x y _
+  case sar s => exact BitVec.sshiftRight_xor_distrib x y _
+  case rotr64 s =>
+    simp only [ShiftOp.eval]
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    have hm : s.toNat % 64 < 64 := Nat.mod_lt _ (by decide)
+    simp only [BitVec.getLsbD_xor, BitVec.getLsbD_rotateRight_of_lt hm]
+    split <;> first | rfl | simp [hi]
+
+/-- Terms with the zero operation dropped, and equal terms cancelled. -/
+def WordLin.tidy (l : WordLin) : WordLin :=
+  WordLin.zero.xorC ⟨l.constWord, l.terms.filter fun t => t.2 != .nil⟩
+
+private theorem eval_filter (c : BitVec 64) (w : Nat → BitVec 64) : ∀ ts : List (Nat × ShiftOp),
+    WordLin.eval ⟨c, ts.filter fun t => t.2 != .nil⟩ w = WordLin.eval ⟨c, ts⟩ w
+  | [] => rfl
+  | t :: ts => by
+    by_cases h : t.2 = .nil
+    · rw [List.filter_cons_of_neg (by simp [h]), eval_filter c w ts, eval_cons, h, ShiftOp.nil_eval,
+        BitVec.zero_xor]
+    · rw [List.filter_cons_of_pos (by simp [h]), eval_cons, eval_cons, eval_filter c w ts]
+
+theorem WordLin.tidy_eval (l : WordLin) (w : Nat → BitVec 64) : l.tidy.eval w = l.eval w := by
+  rw [WordLin.tidy, WordLin.eval_xorC, WordLin.eval_zero, BitVec.zero_xor, eval_filter]
+
+theorem WordLin.tidy_mem {l : WordLin} : ∀ t ∈ l.tidy.terms, t ∈ l.terms := by
+  suffices ∀ (ys xs : List (Nat × ShiftOp)), (∀ t ∈ xs, t ∈ l.terms) → (∀ t ∈ ys, t ∈ l.terms) →
+      ∀ t ∈ ys.foldl (fun acc u => toggleTerm u acc) xs, t ∈ l.terms from
+    this _ [] (fun _ h => nomatch h) fun t ht => (List.mem_filter.mp ht).1
+  intro ys
+  induction ys with
+  | nil => intro xs hxs _ t ht; exact hxs t ht
+  | cons hd tl ih =>
+    intro xs hxs hys t ht
+    refine ih (toggleTerm hd xs) ?_ (fun u hu => hys u (List.mem_cons_of_mem hd hu)) t ht
+    intro u hu
+    rcases mem_toggleTerm hu with rfl | hmem
+    · exact hys u List.mem_cons_self
+    · exact hxs u hmem
+
+/-- `o` of a form as a form: every shift in it composes with `o`. Forms of more than eight terms are
+left to a committed word, which every later reader of the value then reads once. -/
+def WordLin.shiftC? (o : ShiftOp) (l : WordLin) : Option WordLin :=
+  if l.terms = [] then some (.const (o.eval l.constWord))
+  else if o.plain && decide (l.terms.length ≤ 8) then
+    (mapOps? o.comp? l.terms).map fun ts => WordLin.tidy ⟨o.eval l.constWord, ts⟩
+  else none
+
+theorem WordLin.shiftC?_eval {o : ShiftOp} {l r : WordLin} (h : l.shiftC? o = some r)
+    (w : Nat → BitVec 64) : r.eval w = o.eval (l.eval w) := by
+  unfold WordLin.shiftC? at h
+  split at h
+  · rename_i ht; cases h; rw [WordLin.eval_const, eval_const_of ht]
+  · split at h
+    · rename_i hp
+      obtain ⟨ts, hts, rfl⟩ := Option.map_eq_some_iff.mp h
+      rw [Bool.and_eq_true] at hp
+      rw [WordLin.tidy_eval]
+      exact mapOps?_eval (g := o.eval) (ShiftOp.plain_xor hp.1) (fun _ _ ho x => ShiftOp.comp?_eval ho x) _ hts w
+    · cases h
+
+theorem WordLin.shiftC?_mem {o : ShiftOp} {l r : WordLin} (h : l.shiftC? o = some r) :
+    ∀ t ∈ r.terms, ∃ u ∈ l.terms, u.1 = t.1 := by
+  unfold WordLin.shiftC? at h
+  split at h
+  · cases h; exact fun _ h => nomatch h
+  · split at h
+    · obtain ⟨ts, hts, rfl⟩ := Option.map_eq_some_iff.mp h
+      intro t ht
+      obtain ⟨u, hu, e, _⟩ := mapOps?_mem hts t (WordLin.tidy_mem t ht)
+      exact ⟨u, hu, e⟩
+    · cases h
+
+/-! ## The bit 0 of a form -/
+
+/-- An operation whose bit 63 is bit 0 of `op`. -/
+def ShiftOp.top? : ShiftOp → Option ShiftOp
+  | .id => some (.sll 63)
+  | .srl s | .sar s => if s = 63 then some .id else if s.toNat < 63 then some (.sll (UInt8.ofNat (63 - s.toNat))) else none
+  | .rotr64 s => if s.toNat < 63 then some (.sll (UInt8.ofNat (63 - s.toNat))) else none
+  | .sll s => if 0 < s.toNat then some .nil else none
+  | _ => none
+
+private theorem sll_top {k : Nat} (h : k ≤ 63) (x : BitVec 64) : (x <<< (63 - k)).getLsbD 63 = x.getLsbD k := by
+  rw [BitVec.getLsbD_shiftLeft]
+  simp [show 63 - (63 - k) = k by omega]
+
+theorem ShiftOp.top?_eval {op r : ShiftOp} (h : op.top? = some r) (x : BitVec 64) :
+    (r.eval x).getLsbD 63 = (op.eval x).getLsbD 0 := by
+  have go : ∀ k, k < 63 → ((ShiftOp.sll (UInt8.ofNat (63 - k))).eval x).getLsbD 63 = x.getLsbD k := by
+    intro k hk
+    simp only [ShiftOp.eval, ofNat_small (show 63 - k < 64 by omega), show ¬ 63 - k ≥ 64 by omega, ↓reduceIte]
+    exact sll_top (by omega) x
+  cases op <;> simp only [ShiftOp.top?] at h <;> try cases h
+  case id => exact sll_top (k := 0) (by omega) x
+  case srl s =>
+    split at h
+    · rename_i hs; cases h; subst hs
+      show x.getLsbD 63 = (x >>> 63).getLsbD 0
+      rw [BitVec.getLsbD_ushiftRight]
+    · split at h
+      · rename_i hs; cases h
+        rw [go _ hs]
+        simp only [ShiftOp.eval, show ¬ s.toNat ≥ 64 by omega, ↓reduceIte, BitVec.getLsbD_ushiftRight, Nat.add_zero]
+      · cases h
+  case sar s =>
+    split at h
+    · rename_i hs; cases h; subst hs
+      show x.getLsbD 63 = (x.sshiftRight 63).getLsbD 0
+      rw [BitVec.getLsbD_sshiftRight]; simp
+    · split at h
+      · rename_i hs; cases h
+        rw [go _ hs]
+        simp only [ShiftOp.eval, BitVec.getLsbD_sshiftRight, show min s.toNat 63 = s.toNat by omega]
+        simp [show s.toNat < 64 by omega]
+      · cases h
+  case rotr64 s =>
+    split at h
+    · rename_i hs; cases h
+      rw [go _ hs]
+      have hm : s.toNat % 64 = s.toNat := Nat.mod_eq_of_lt (by omega)
+      simp only [ShiftOp.eval, hm, BitVec.getLsbD_rotateRight_of_lt (show s.toNat < 64 by omega)]
+      simp [show 0 < 64 - s.toNat by omega]
+    · cases h
+  case sll s =>
+    split at h
+    · rename_i hs; cases h
+      rw [ShiftOp.nil_eval]
+      simp only [ShiftOp.eval]
+      split
+      · simp
+      · simp [hs]
+    · cases h
+
+theorem ShiftOp.top?_inWprg {op r : ShiftOp} (h : op.top? = some r) : r.InWprg = true := by
+  cases op <;> simp only [ShiftOp.top?] at h <;> first
+    | cases h; rfl
+    | (split at h <;> first | (cases h; rfl) | (split at h <;> first | (cases h; rfl) | cases h) | cases h)
+    | cases h
+
+/-- A form whose bit 63 is the bit 0 of the XOR of `l`'s terms (its constant left out). -/
+def WordLin.topForm? (l : WordLin) : Option WordLin :=
+  (mapOps? ShiftOp.top? l.terms).map fun ts => WordLin.tidy ⟨0#64, ts⟩
+
+private theorem top_terms : ∀ {ts ts' : List (Nat × ShiftOp)}, mapOps? ShiftOp.top? ts = some ts' →
+    ∀ (c : BitVec 64) (w : Nat → BitVec 64),
+      (c.getLsbD 0 ^^ (WordLin.eval ⟨0#64, ts'⟩ w).getLsbD 63) = (WordLin.eval ⟨c, ts⟩ w).getLsbD 0
+  | [], ts', h, c, w => by cases h; show (c.getLsbD 0 ^^ (0#64 : BitVec 64).getLsbD 63) = c.getLsbD 0; simp
+  | u :: ts, ts', h, c, w => by
+    simp only [mapOps?] at h
+    split at h
+    · rename_i op rest ho hr
+      cases h
+      rw [eval_cons, eval_cons, BitVec.getLsbD_xor, BitVec.getLsbD_xor, ShiftOp.top?_eval ho, ← top_terms hr c w]
+      cases c.getLsbD 0 <;> cases (u.2.eval (w u.1)).getLsbD 0 <;>
+        cases (WordLin.eval ⟨0#64, rest⟩ w).getLsbD 63 <;> rfl
+    · cases h
+
+theorem WordLin.topForm?_eval {l r : WordLin} (h : l.topForm? = some r) (w : Nat → BitVec 64) :
+    (l.constWord.getLsbD 0 ^^ (r.eval w).getLsbD 63) = (l.eval w).getLsbD 0 := by
+  obtain ⟨ts, hts, rfl⟩ := Option.map_eq_some_iff.mp h
+  rw [WordLin.tidy_eval]
+  exact top_terms hts _ w
+
+theorem WordLin.topForm?_mem {l r : WordLin} (h : l.topForm? = some r) :
+    ∀ t ∈ r.terms, ∃ u ∈ l.terms, u.1 = t.1 := by
+  obtain ⟨ts, hts, rfl⟩ := Option.map_eq_some_iff.mp h
+  intro t ht
+  obtain ⟨u, hu, e, _⟩ := mapOps?_mem hts t (WordLin.tidy_mem t ht)
+  exact ⟨u, hu, e⟩
+
 #assert_std_axioms PanZk.Zkvm.WordCompile.WordLin.andFuse?_eval
+#assert_std_axioms PanZk.Zkvm.WordCompile.WordLin.shiftC?_eval
+#assert_std_axioms PanZk.Zkvm.WordCompile.WordLin.topForm?_eval
 
 end PanZk.Zkvm.WordCompile

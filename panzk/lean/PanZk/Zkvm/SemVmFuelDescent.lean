@@ -9,10 +9,15 @@ lane. The region compiler's invariant (`SemVmRegionsEmit.SemReg.Inv`, kept by ev
 `SemReg.good_step`) gives both for any region with `1 ≤ cost`:
 
 * the preamble: `ok0 = en ∧ ¬(fuel_in < cost)` and the running fuel `fuel_in - cost`;
-* each call: its enable is `ok & cond`, `fuel_out ≤ fuel` (one borrow scan), the running fuel
-  becomes `fuel_out`, and `ok` is cleared by a nonzero child status;
-* so whenever `ok` is set the running fuel is below `fuel_in`, and a port whose enable has bit 0
-  set names that running fuel as the callee's `fuel_in`.
+* each call: its enable is `ok & cond`, the running fuel becomes `fuel_out`, and `ok` is cleared by a
+  nonzero child status;
+* so while the calls return no more fuel than they were given (`CallsReturn`) the running fuel is
+  below `fuel_in`, and a port whose enable has bit 0 set names that running fuel as the callee's
+  `fuel_in`.
+
+A lane does not check `CallsReturn`: a call's `fuel_out` is the end of a lane that started with less
+fuel, and a lane ends with no more than it started with (`SemReg.compile_fuel_le`). For the lanes of
+an accepted trace it holds of all of them together (`SemVmRefine.lanes_return`).
 
 `books_fuel_strict`, `books_call_en` and `books_disabled` instantiate
 `SemReg.compile_calls_fuel_strict`, `SemReg.compile_call_en` and `SemReg.compile_disabled` for the
@@ -30,15 +35,16 @@ open PanZk.Zkvm.WordCompile PanZk.Zkvm.SemVmRegionsEmit
 
 set_option autoImplicit false
 
-/-- The property `books_fuel_strict` states of a region: every call port whose enable has bit 0
-set names a callee `fuel_in` strictly below its lane's `fuel_in`. -/
+/-- The property `books_fuel_strict` states of a region: in a lane whose calls return no more fuel
+than they were given, every call port whose enable has bit 0 set names a callee `fuel_in` strictly
+below its lane's `fuel_in`. -/
 def FuelStrict (r : CompiledSemRegion) : Prop :=
-  ∀ w : Nat → BitVec 64, r.circuit.Sat w →
+  ∀ w : Nat → BitVec 64, r.circuit.Sat w → CallsReturn w r.effects →
     ∀ p, Effect.call p ∈ r.effects → (w p.en).getLsbD 0 = true → (w p.fuelIn).toNat < (w wFuelIn).toNat
 
 theorem fuelStrict_compile (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) :
     FuelStrict (SemReg.compile src) :=
-  fun w hsat => SemReg.compile_calls_fuel_strict src h1 h64 w hsat
+  fun w hsat hret => SemReg.compile_calls_fuel_strict src h1 h64 w hsat hret
 
 /-- **Every call port of every book region descends strictly in fuel.** -/
 theorem books_fuel_strict : ∀ b ∈ allSemBooks, ∀ r ∈ b.regions, FuelStrict r := by
