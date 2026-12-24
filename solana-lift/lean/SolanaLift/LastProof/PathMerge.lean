@@ -1371,7 +1371,7 @@ theorem mergeF_spec {fs : List Code} {D n : Nat} {s t : St} (h : Exec fs D merge
     (hrej : ¬ s.mem.reads rejectAt 8) (hc0 : 1 ≤ c0) (hN : heap + 128 ≤ N0) (hNP : N0 + 40 * (c0 + 1) ≤ P0)
     (hP : P0 + 32 * (c0 * m) ≤ 2 ^ 64) (hmK : m + K ≤ 58) (hpl : ∀ j, j < c0 → (get64 s.mem.byte (adr (N0 + 40 * j))).toNat < 2 ^ (m + K))
     (hC : C + 32 * 2 ^ K ≤ 0x200000000 ∨ N0 + 40 * (c0 + 1) ≤ C ∧ C + 32 * 2 ^ K ≤ 2 ^ 64) :
-    ∃ used top, levels node2 m ((List.range c0).map (nodeAt s.mem.byte N0)) (chunks s.mem.byte P0 used) = some (top, []) ∧
+    ∃ used top, used ≤ c0 * m ∧ levels node2 m ((List.range c0).map (nodeAt s.mem.byte N0)) (chunks s.mem.byte P0 used) = some (top, []) ∧
       (∀ p ∈ top, p.1 < 2 ^ K ∧ bytesAt s.mem.byte (adr (C + 32 * p.1)) 32 = p.2) ∧
       get64 t.mem.byte (adr pool) = adr (P0 + 32 * used) ∧
       ∀ z, ¬ InStack z → ¬ Within N0 (40 * (c0 + 1)) z → ¬ Within slices 32 z → ¬ Within pool 8 z → t.mem.byte z = s.mem.byte z := by
@@ -1523,7 +1523,7 @@ theorem mergeF_spec {fs : List Code} {D n : Nat} {s t : St} (h : Exec fs D merge
   obtain ⟨hjT, I2⟩ := J2
   have hlev := (levelsS_levels node2 q.sib m R0 0 []).2
   rw [Nat.sub_zero, List.append_nil] at hlev
-  refine ⟨KTOT, TOP, ?_, fun p hp => ⟨hTp p hp, ?_⟩, ?_, fun z h1 h2 h3 h4 => ?_⟩
+  refine ⟨KTOT, TOP, hKT, ?_, fun p hp => ⟨hTp p hp, ?_⟩, ?_, fun z h1 h2 h3 h4 => ?_⟩
   · rw [← seg_chunks]; exact hlev
   · obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hp
     exact I2.ok i hi (by omega)
