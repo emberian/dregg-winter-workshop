@@ -1,7 +1,7 @@
 # Benchmark guests of the rvlift lane, for the RV64IM machine of rvlift/lean (and RV32IM).
-# A standalone workspace. Build with the `succinct` Rust toolchain, which has the
+# A standalone workspace. Build with the rustc that scripts/riscv-rustc fetches, which has the
 # riscv64im-succinct-zkvm-elf and riscv32im-succinct-zkvm-elf targets:
-#   PATH=$HOME/.rustup/toolchains/succinct/bin:$PATH cargo +succinct build --release \
+#   RUSTC=$(../../scripts/riscv-rustc) cargo build --release \
 #     --target riscv64im-succinct-zkvm-elf --bins
 # With the C extension (the machine and the lifter take compressed instructions), into a target
 # directory of its own: RUSTFLAGS="-C target-feature=+c" CARGO_TARGET_DIR=target/c before the same command.
