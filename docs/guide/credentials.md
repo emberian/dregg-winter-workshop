@@ -84,7 +84,7 @@ Know these limits:
 * The issuer's list has room for 1,024 people for as long as `dir` is kept. A revoked one keeps the place.
 * The clean set has room for 4,096 notes, and the owner of a later one cannot trade behind the door.
 * The issuer's day is the scope of a claim and of the door. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
-* A batch takes sixteen names, letters, claims and votes together.
+* A batch takes sixteen names, claims and votes together.
 * An exit or a renewal needs no admission. The notes that it makes without one are not clean, and cannot be traded there.
 
 ## Whom you trust

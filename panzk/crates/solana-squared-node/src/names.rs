@@ -43,7 +43,8 @@ const WINDOW: u64 = 16;
 const MOST_PIECE: usize = 1 << 13;
 /// Letters that are kept.
 pub const KEPT: usize = 256;
-/// Names and letters of one batch: each registration is a proof to check for every member.
+/// Names, claims and votes of one batch together, each of which is a proof to check for every member. And letters of one batch: they cost their sender nothing, so they take
+/// no room from the others.
 pub const MOST: usize = 16;
 /// Pieces that one batch mints or moves, and pieces of a studio: each takes 5 KB of every state that a batch leaves.
 pub const MOST_PIECES: usize = 4;
@@ -231,7 +232,7 @@ impl Book {
     }
 
     fn room(&self) -> Result<(), String> {
-        if self.entries.len() + self.letters.len() + self.acts < MOST { Ok(()) } else { Err("this batch has all the names, letters and claims it can: send it for the next".into()) }
+        if self.entries.len() + self.acts < MOST { Ok(()) } else { Err("this batch has all the names, claims and votes it can: send it for the next".into()) }
     }
 
     /// Register or change a name.
@@ -249,7 +250,9 @@ impl Book {
     }
 
     pub fn letter(&mut self, names: &mut Arc<Names>, envelope: &[u8]) -> Result<u64, String> {
-        self.room()?;
+        if self.letters.len() == MOST {
+            return Err("this batch has all the letters it can: send it for the next".into());
+        }
         if envelope.len() != ENVELOPE_BYTES {
             return Err("not a sealed link".into());
         }
@@ -426,5 +429,17 @@ mod tests {
             assert!(held_by(&names, &studio, &doors, &doors, &inst, &l));
         }
         assert_ne!(held(&l).unwrap().vk, wide(&first.vk()));
+    }
+
+    /// Letters are free, and a batch full of them still takes a name.
+    #[test]
+    fn letters_take_no_room_from_names() {
+        let (mut book, mut names) = (Book::default(), Arc::new(Names::new(&[1, 2, 3, 4]).unwrap()));
+        for n in 0..MOST {
+            assert_eq!(book.letter(&mut names, &[7; ENVELOPE_BYTES]).unwrap(), n as u64);
+        }
+        assert!(book.letter(&mut names, &[7; ENVELOPE_BYTES]).unwrap_err().contains("all the letters"));
+        // It is read, and refused for what it is.
+        assert_eq!(book.name(&mut names, &[0; 8], BinZkProfile::Everyday80).unwrap_err(), "not a name's transaction");
     }
 }
