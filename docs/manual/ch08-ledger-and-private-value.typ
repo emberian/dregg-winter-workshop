@@ -72,7 +72,7 @@ A theorem about a model of a program leaves the program. `SolanaLift/Vault` goes
 
 A handler is run on symbols to its end, through its loops and for every way in which the accounts it was given can coincide. That last clause has teeth: whoever sends an instruction may name one account twice.
 
-*The deployed vault is the Rust one.* The two agree on every transaction of `tests/lean_vault`, which is a test. The Lean file lacks the piecewise check of a proof, the stakers' certificates, reads and calls by other programs, and tokens. What Solana's runtime does with the file is a premise.
+*The deployed vault is the Rust one.* The two agree on every transaction of `tests/lean_vault`, which is a test. The Lean file lacks the piecewise check of a proof, the stakers' certificates, reads and calls by other programs, and tokens. What Solana's runtime does with the file is a premise, and one clause of it is out of date: the proofs have all accounts in one copied buffer, and since `virtual_address_space_adjustments` Solana gives each a region of its own.
 
 == Value whose owner nobody sees
 

@@ -11,7 +11,7 @@ Decide these. The vault keeps them for good.
 | `--execution` | `committee-fast-path` | What Solana checks. `l1-proof` for a proof of each batch |
 | `--committee-size`, `--fault-bound` | 4, 1 | Members, and how many may be corrupt |
 | `--lease-slots` | 100 | Slots of Solana the operator has for the next batch. On a cluster use far more: the Devnet network has 216,000, some 14 hours. Slots are what counts: Devnet makes one in 0.24 s, and a cluster that takes 0.4 s gives a day |
-| `--wind-slots` | 216,000 | Slots past the lease after which anybody may freeze the vault for good. Longer than any outage you mean to survive. Devnet has 6,480,000, some 18 days at its 0.24 s a slot |
+| `--wind-slots` | 216,000 | Slots past the lease after which anybody may freeze the vault for good. Longer than any outage you mean to survive. **With 0 nobody can ever freeze it:** if the committee is gone, what is in the vault stays there. A vault that settles by proof refuses 0. Devnet has 6,480,000, some 18 days at its 0.24 s a slot |
 | `--unbond-slots` | 50 | Slots a bond waits before its operator has it back |
 | `--max-seqs` | 256 | Batches of an epoch, for which the committee makes keys. Devnet has 16,384 |
 | `--first-epoch` | `--max-seqs` | Batches of the first epoch, if it is to have another number. Devnet has 64 |

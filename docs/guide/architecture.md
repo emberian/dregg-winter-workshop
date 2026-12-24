@@ -45,11 +45,13 @@ A third mode, `step-ledger-run`, has Solana run the batch's items itself. The pu
 | Every run by anybody is a run of a ledger that has nothing but balances | `SolanaSquaredIdeal` (`every_run_is_ideal`) | the ledger's rules |
 | An entry sent on Solana is taken in or can be had back, by a slot known when it is sent | `SolanaSquaredBook/Boundary.taken_or_returned` | the vault's model |
 | A frozen vault has the lamports of everybody | `SolanaSquaredBook/WindOut.windout_solvent` | the vault's model |
-| At every moment since its deployment each vault of the program that Lean emits is one that the model reaches, and its records say so | `SolanaLift/Vault/ProgramWorld` (`every_handler`, `the_closed_world`) | the emitted sBPF file |
+| At every moment since its deployment each vault of the program that Lean emits is one that the model reaches, and its records say so | `SolanaLift/Vault/ProgramWorld` (`every_handler`, `the_closed_world`) | the emitted sBPF file, handed its accounts in one copied buffer |
 
 ### The vault that Lean emits
 
-`solana-lift/lean/SolanaLift/Vault` writes a vault program of 24 instructions as an sBPF file. Its proofs start from the bytes of that file and the accounts that the runtime hands it, and end at the model: whatever anybody sends, a run that succeeds is a move of the model.
+`solana-lift/lean/SolanaLift/Vault` writes a vault program of 24 instructions as an sBPF file. Its proofs start from the bytes of that file and a memory that has all the accounts in one copied buffer, and end at the model: whatever anybody sends, a run that succeeds is a move of the model.
+
+**Solana does not lay accounts out like that any more.** Since `virtual_address_space_adjustments` and `account_data_direct_mapping` are on (Devnet from slot 463,536,000, mainnet from 473,472,000) each account is a region of memory of its own. The program is tested with both on. No theorem yet has a run in the one layout as a run in the other, so the proofs are of the older runtime. What else they take as given is listed in [the note on the closed world](../notes/solana-squared-closed-world.md).
 
 **It is not the program that is deployed.** The deployed vault is the Rust one. The two agree on every transaction of the test `tests/lean_vault`, and that is a test. The Lean program does not have `INVOKE`, `READ`, the instructions that check a proof or a claim piece by piece (`CHECK_OPEN`, `CHECK_WRITE`, `CHECK_CRANK`, `CLAIMS_*`), `RUN_*`, `STAKER_*`, `CERTIFY`, `MOVER`, or the token crossings.
 
