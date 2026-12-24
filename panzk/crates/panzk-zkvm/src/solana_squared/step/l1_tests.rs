@@ -48,7 +48,7 @@ fn batch_of(n: u64, every: bool) -> Batch {
 
 /// What a check spent, by the machine's prices: calls, and units in the program, in the ring switch's weight, and in the openings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Spent {
+pub(in super::super) struct Spent {
     calls: usize,
     program: u64,
     weight: u64,
@@ -57,7 +57,7 @@ struct Spent {
 
 /// The check of `proof` under `key` and its book in calls of `budget`, its words written `chunk` more before each call, or all at once: what
 /// it spends, or where it is refused.
-fn check_in(key: &[u64], book: &[u64], proof: &[u64], budget: u64, chunk: Option<usize>) -> Result<Spent, (u64, Refused)> {
+pub(in super::super) fn check_in(key: &[u64], book: &[u64], proof: &[u64], budget: u64, chunk: Option<usize>) -> Result<Spent, (u64, Refused)> {
     let n = state_words(key).unwrap();
     let mut account = vec![0; n + proof.len()];
     (account[c::MAGIC], account[c::PHASE], account[c::PROOF]) = (CHECK_MAGIC, PROGRAM, proof.len() as u64);

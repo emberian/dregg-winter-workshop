@@ -901,5 +901,6 @@ census	panzk-voleith	example:sealed_decision	-	equilibrium::	light	-	-
 census	panzk-zktls	lib	-	byte_class_gadgets_decide_every_byte_at_every_position word_record_limits_cover_header_and_circuit_boundaries	light	-	-
 webprover	dsig-solana-wire	lib	std	prover::code_tests prover::lanes prover::hashes	light	-	-
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::the_program_checks_its_children	light	-	--nocapture
-ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::folds_fold solana_squared::step::fold::tests::a_folds_receiver_holds_one_proof	heavy	-	--nocapture
+ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::folds_fold solana_squared::step::fold::tests::a_folds_receiver_holds_one_proof solana_squared::step::fold::tests::a_root_is_checked_as_l1_checks	heavy	-	--nocapture
+ssq-fold	panzk-zkvm	test:solana_squared_e2e	-	root::a_fold_of_folds_settles	heavy	-	--nocapture
 private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture

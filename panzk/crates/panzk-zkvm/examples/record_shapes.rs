@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|fold|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
+//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|fold|keys|root|l1|last]..`: what Lean's emitters of verifiers read of the proofs those verify.
 //!
 //! A verifier inside a book, or on L1, is emitted for proofs of one shape: where each run's words are in the transcript, the
 //! sponge's calls, the opening's numbers. This proves one statement of each shape with fixed seeds, records the native verifier,
@@ -14,8 +14,10 @@
 //! * `l1`: `solana_squared_l1/<room>`, every room L1 checks proofs in. The room `floor` is recorded from the certificate in
 //!   `ARTIFACTS/zklean_vaultfloor*`.
 //! * `verifier`: `verifier/<room>`, proofs on the last proof's wire in two rooms, whose descriptors the one verifier reads.
+//! * `keys`: `verifier/keys.txt`, the hash of the names of the descriptors a fold takes children of, which its root has as a constant;
+//! * `root`: `solana_squared_l1/root`, a root of folds as L1 checks it. It reads `solana_squared_root.semstate`.
 //!
-//! These but `fold` are the default, and the job `panzk/recorded-shapes` of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! These but `fold`, `keys` and `root` are the default, and the job `panzk/recorded-shapes` of `scripts/artifacts.tsv`: a change of the proof format or of a
 //! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
 //! wire (`solana_squared_l1/<room>-last`), which no job emits.
 
@@ -83,6 +85,13 @@ fn run() -> Result<(), Failed> {
                 let of = |name: &str| -> Result<Descriptor, Failed> { Ok(Descriptor::from_bytes(&std::fs::read(artifacts.join("sem_vm/verifier").join(name).join("verifier.desc"))?)?) };
                 let rooms = [of(fold::ROOMS[0])?, of(fold::ROOMS[1])?];
                 write("verifier/fold", &mut || Ok(fold::fold_book().shape_files(rooms.clone())?))?;
+            }
+            "keys" => std::fs::write(artifacts.join("sem_vm/verifier/keys.txt"), fold::Keys::read(&artifacts.join("sem_vm/verifier"))?.digest().map(|w| w.to_string()).join(" ") + "\n")?,
+            "root" => {
+                let sem_vm = artifacts.join("sem_vm");
+                let keys = fold::Keys::read(&sem_vm.join("verifier"))?;
+                let root = fold::FoldBook::read_root(&sem_vm, &keys)?;
+                write(&format!("solana_squared_l1/{}", fold::ROOT), &mut || Ok(root.root_shape_files(&keys)?))?;
             }
             "l1" => {
                 for (name, room) in l1::ROOMS {

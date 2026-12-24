@@ -2972,6 +2972,8 @@ mod mempool;
 mod note_out_l1;
 #[path = "solana_squared_l1/proved.rs"]
 mod proved;
+#[path = "solana_squared_l1/root.rs"]
+mod root;
 #[path = "solana_squared_l1/span.rs"]
 mod span;
 #[path = "solana_squared_l1/staking.rs"]
