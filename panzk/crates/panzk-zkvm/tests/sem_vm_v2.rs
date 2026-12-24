@@ -455,15 +455,12 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
         );
     }
 
-    // --- Part B: Compressed `SlabOuterLabProof` roundtrip & < BinPcs opening size ---
-    // The BinPcs opening grows with the table and OuterLab71's barely does, so whether OuterLab71 compresses
-    // is a property of the table size. Measured with the plan-table openings (2026-12-11), BinPcs
-    // (Qrom128) against OuterLab71: 24,078 / 40,952 B at 2^16 bits (4 steps), 40,302 / 46,633 at 2^17,
-    // 68,208 / 51,834 at 2^18, 104,144 / 57,965 at 2^19 (32 steps), 143,598 / 62,798 at 2^20. Below
-    // about 2^18 bits plain BinPcs is the smaller proof, so this part proves a 32-step path.
-    // Since the affine fold (2026-12-11, 144f3c50) BinPcs is smaller again: 63,022 B against OuterLab71's
-    // 51,859 B on this path (1.22x). The ratio is a measurement that moves with the opening, so the
-    // assertion below is only that OuterLab71 is the smaller one here.
+    // --- Part B: `SlabOuterLabProof` roundtrip, and its opening against BinPcs's at the same target ---
+    // The BinPcs opening grows faster with the table than OuterLab71's, so which is smaller is a property of
+    // the table's size. At `Qrom128` (OuterLab71 at `Standard128`) they cross near 2^18 bits, this 32-step
+    // path: 62,781 B for OuterLab71 against 62,040 B for BinPcs on 2026-12-23, and 62,826 against 63,224
+    // earlier that day with the same two encodings. BinPcs sends its Merkle paths merged, so its size also
+    // moves with the queries the transcript draws. The sizes are compared below on a path of 128 steps.
     let mut b_arena = Vec::new();
     let b_steps: Vec<(bool, [u64; 4])> = (0..32)
         .map(|d| ((d & 1) == 0, [70 + d as u64, 80 + d as u64, 90 + d as u64, 110 + d as u64]))
@@ -487,7 +484,7 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
 
     let sizes = outerlab_proof.opening.bytes(&outerlab_params);
     eprintln!(
-        "Semantic zkVM v2 Merkle DAG opening (bit_vars={}): SlabOuterLabProof = {} B ({:.2} KiB, {sizes:?}) vs BinPcs(Qrom128) = {} B ({:.2} KiB) => {:.2}x smaller",
+        "Semantic zkVM v2 Merkle DAG opening (bit_vars={}): SlabOuterLabProof = {} B ({:.2} KiB, {sizes:?}) vs BinPcs(Qrom128) = {} B ({:.2} KiB) => ratio {:.2}",
         outerlab_params.bit_vars,
         outerlab_open_bytes,
         outerlab_open_bytes as f64 / 1024.0,
@@ -496,13 +493,34 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
         binpcs_open_bytes as f64 / outerlab_open_bytes as f64
     );
     assert!(
-        outerlab_open_bytes < binpcs_open_bytes,
-        "SlabOuterLabProof opening ({outerlab_open_bytes} B) must be smaller than BinPcs ({binpcs_open_bytes} B)"
-    );
-    assert!(
         outerlab_open_bytes < 64 * 1024,
         "SlabOuterLabProof opening ({outerlab_open_bytes} B) must stay < 64 KiB ({sizes:?})"
     );
+
+    // Four times the path: past the crossing, OuterLab71's opening is the smaller at the same target.
+    {
+        let mut arena = Vec::new();
+        let steps: Vec<(bool, [u64; 4])> = (0..128)
+            .map(|d| ((d & 1) == 0, [70 + d as u64, 80 + d as u64, 90 + d as u64, 110 + d as u64]))
+            .collect();
+        let (leaf, head, _) = build_merkle_path(&mut arena, HashSpongeKind::TurboShake12, [1, 2, 3, 4], &steps);
+        let exec = merkle_prog.execute(0, leaf, head, 1_000, [5, 6, 7, 8], arena).unwrap();
+        assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+        let bin = SemBinPcsPolicy::new(BinTarget::Qrom128, dsig_binfield::Destination::Offchain);
+        let lab = SemOuterLabPolicy::new(BinTarget::Qrom128);
+        let bin_proof = merkle_prog.prove(&exec, &SemProveOptions::new(bin, [0x54; 32])).unwrap();
+        merkle_prog.verify(&exec.statement, &bin_proof, &bin).unwrap();
+        let lab_proof = merkle_prog.prove(&exec, &SemProveOptions::new(lab, [0x54; 32])).unwrap();
+        merkle_prog.verify(&exec.statement, &lab_proof, &lab).unwrap();
+        let params = merkle_prog.outerlab_params(&lab_proof.trace_shape, &lab).unwrap();
+        let (lab_bytes, bin_bytes) = (lab_proof.opening.to_bytes(&params).len(), bin_proof.opening.to_bytes().len());
+        eprintln!("Semantic zkVM v2 Merkle DAG opening (bit_vars={}): SlabOuterLabProof = {lab_bytes} B vs BinPcs(Qrom128) = {bin_bytes} B", params.bit_vars);
+        assert!(
+            lab_bytes < bin_bytes,
+            "at 2^{} bits the SlabOuterLabProof opening ({lab_bytes} B) must be smaller than BinPcs ({bin_bytes} B)",
+            params.bit_vars
+        );
+    }
 
     let outerlab_dec = SemVmOuterLabProof::from_bytes(&merkle_prog, &SemOuterLabPolicy::new(BinTarget::Qrom128), &outerlab_wire).unwrap();
     assert_eq!(outerlab_dec, outerlab_proof);
