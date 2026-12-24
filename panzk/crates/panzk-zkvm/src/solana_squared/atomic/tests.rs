@@ -72,19 +72,17 @@ struct Net {
 }
 
 impl Net {
-    fn new(n: u8, tables: &[(u64, Table)]) -> Self {
+    /// `has`: who has how much of which mint in it, all that there is. An account keeps lamports and one other asset.
+    fn new(n: u8, has: Option<(u8, u64, u64)>, tables: &[(u64, Table)]) -> Self {
         let chain = StepChain { id: solana_key(&[n; 32]), profile: BinZkProfile::Everyday80, solana: None, floors: None };
-        let holder = |who: u8, port| {
-            Account::Vk(VkAccount { vk: wide(&vk_of(&VkDesc::Signer(addr(who)))), floor: None, commitment: wide(&PLAIN), port, nonce: 0 })
+        let holder = |who: u8| {
+            let port = has.filter(|h| h.0 == who).map_or(vec![], |(_, m, n)| vec![(NATIVE, 0), (asset_of(&mint(m)), i128::from(n))]);
+            (at(who), Account::Vk(VkAccount { vk: wide(&vk_of(&VkDesc::Signer(addr(who)))), floor: None, commitment: wide(&PLAIN), port, nonce: 0 }))
         };
-        let supply = |m, supply| (mint(m), Account::Mint { lamports: 0, asset: asset_of(&mint(m)), supply, data: wide(&PLAIN) });
-        let accounts = vec![
-            (at(ALICE), holder(ALICE, vec![(NATIVE, 0), (asset_of(&mint(DEED)), 1)])),
-            (at(BO), holder(BO, vec![(NATIVE, 0), (asset_of(&mint(MONEY)), 1_000)])),
-            supply(DEED, 1),
-            supply(MONEY, 1_000),
-        ];
-        let ledger = Ledger::genesis(accounts, &[mint_entry(&mint(DEED)), mint_entry(&mint(MONEY))]).unwrap();
+        let supply = has.map(|(_, m, supply)| (mint(m), Account::Mint { lamports: 0, asset: asset_of(&mint(m)), supply, data: wide(&PLAIN) }));
+        let accounts = [holder(ALICE), holder(BO)].into_iter().chain(supply).collect();
+        let registry: Vec<Root> = has.iter().map(|h| mint_entry(&mint(h.1))).collect();
+        let ledger = Ledger::genesis(accounts, &registry).unwrap();
         let genesis = Final::genesis([n; 32], [n; 32]);
         let mut net = Net { chain, vault: [n; 32], tables: tables.iter().cloned().collect(), ledger, book: Book::default(), genesis, slot: 1, line: vec![], states: vec![], salt: 0 };
         net.batch(true, |_, b| {
@@ -337,10 +335,10 @@ fn agree(terms: Terms) -> Agreed {
 }
 
 fn world(passes_convicted: bool) -> World4 {
-    let deed = Net::new(0x11, &[(0, table(20))]);
-    let money = Net::new(0x12, &[(0, table(30))]);
-    let first = Net::new(0x21, &[(0, table(40)), (1, table(50))]);
-    let second = Net::new(0x22, &[(0, table(60))]);
+    let deed = Net::new(0x11, Some((ALICE, DEED, 1)), &[(0, table(20))]);
+    let money = Net::new(0x12, Some((BO, MONEY, 1_000)), &[(0, table(30))]);
+    let first = Net::new(0x21, None, &[(0, table(40)), (1, table(50))]);
+    let second = Net::new(0x22, None, &[(0, table(60))]);
     let party = |net: &Net, payer, payee, m, amount| Party { vault: net.vault, payer: addr(payer), payee: addr(payee), asset: asset_of(&mint(m)), amount };
     let terms = Terms {
         parties: vec![party(&deed, ALICE, BO, DEED, 1), party(&money, BO, ALICE, MONEY, PRICE)],
