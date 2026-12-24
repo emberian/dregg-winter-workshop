@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Solana² in a browser: an account that pays and is paid, SOL in from Solana and out to it, the ledger as this browser checks it, and what a developer needs.
 // A network with a shielded pool has private notes and accounts that cross in place of the wallet's page.
-import { For, Match, Show, Switch, createEffect, createSignal, lazy, on } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createResource, createSignal, lazy, on } from "solid-js";
 import { render } from "solid-js/web";
 import { type Chain, type Runs, createChain } from "./chain";
 import { count, short } from "./format";
@@ -11,6 +11,7 @@ import { About } from "./views/about";
 import { Agents } from "./views/agents";
 import { Build } from "./views/build";
 import { Cash } from "./views/cash";
+import { Credentials } from "./views/credentials";
 import { Crossing } from "./views/crossing";
 import { Elsewhere } from "./views/elsewhere";
 import { Gate } from "./views/gate";
@@ -28,7 +29,7 @@ import { Wallet } from "./views/wallet";
 /** The text of the documentation is fetched by who reads it. */
 const Docs = lazy(() => import("./views/docs"));
 
-const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", gate: "Withdrawals that a model approves", optimize: "Contracts", node: "Node", take: "A payment for you", ask: "A request for SOL" };
+const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", gate: "Withdrawals that a model approves", optimize: "Contracts", credentials: "Credentials", node: "Node", take: "A payment for you", ask: "A request for SOL" };
 /** What a page needs its network to have. */
 const NEEDS: Partial<Record<string, keyof Runs>> = { cash: "notes", crossing: "notes", markets: "markets", agents: "agents", layers: "layers", optimize: "contracts", studio: "studio", names: "names" };
 /** The pages of a network, and those that another network of this site has. The money comes first: in accounts under one-time keys, or in private notes. */
@@ -55,12 +56,14 @@ function App() {
   // A page of the documentation has a title of its own.
   createEffect(() => { if (view() !== "docs") document.title = NAMES[view()] + " - Solana²"; });
   const open = doing(() => session.start("new"));
+  // Not every network has an issuer of credentials.
+  const [issues] = createResource(() => chain.network()?.vault, () => chain.node().credentials().then(() => true, () => false));
   const light = () => { const l = chain.state()?.batches; return l && l !== "0" ? "batch " + count(BigInt(l) - 1n) : "no batches yet"; };
   return <>
     <a class="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById("main")!.focus(); }}>Skip to content</a>
     <header class="top" classList={{ long: views(chain).length > 7 }}>
       <a class="brand" href="#/"><img src="/solana2.svg" width="26" height="26" alt="" />Solana²</a>
-      <nav aria-label="Main"><For each={views(chain)}>{id => <a href={"#/" + id} aria-current={view() === id ? "page" : undefined}>{NAMES[id]}</a>}</For></nav>
+      <nav aria-label="Main"><For each={issues() ? [...views(chain).slice(0, -2), "credentials", ...views(chain).slice(-2)] : views(chain)}>{id => <a href={"#/" + id} aria-current={view() === id ? "page" : undefined}>{NAMES[id]}</a>}</For></nav>
       <Show when={chain.networks().length > 1}><label class="which"><span class="unseen">Network</span><select onChange={e => chain.go(e.currentTarget.value, "#/")}>
         <Show when={!chain.networks().some(n => n.url === chain.url())}><option selected>{chain.network()?.name ?? "Another node"}</option></Show>
         <For each={chain.networks()}>{n => <option value={n.url} selected={n.url === chain.url()}>{n.name}</option>}</For></select></label></Show>
@@ -85,6 +88,7 @@ function App() {
         <Match when={view() === "markets"}><Markets chain={chain} session={session} /></Match>
         <Match when={view() === "agents"}><Agents chain={chain} session={session} at={route().at} /></Match>
         <Match when={view() === "layers"}><h1>Networks on this network</h1><Layers chain={chain} /></Match>
+        <Match when={view() === "credentials"}><Credentials chain={chain} session={session} /></Match>
         <Match when={view() === "crossing"}><Crossing chain={chain} session={session} /></Match>
         <Match when={view() === "studio"}><Studio chain={chain} session={session} at={route().at} /></Match>
         <Match when={view() === "names"}><Names chain={chain} session={session} /></Match>

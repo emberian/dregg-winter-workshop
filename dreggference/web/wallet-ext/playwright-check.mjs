@@ -337,8 +337,9 @@ try {
   let approved;
   const proved = await answering(() => ask(other, "swap", swap), press("Allow"), async w => { await press("Approve")(w); approved = performance.now(); });
   const swapTook = performance.now() - approved;
-  for (const says of [/Gives\s+2\.5 SOL/, /For at least\s+400 base units of asset 7/, /Paid to\s+a new address of this wallet/, /a note of 3 SOL; 0\.5 SOL comes back/, /Good until\s+slot 99/]) assert.match(said.at(-1), says);
+  for (const says of [/Gives\s+2\.5 SOL/, /For at least\s+400 base units of asset 7/, /Paid to\s+a new address of this wallet/, /a note of 3 SOL; 0\.5 SOL comes back/, /until slot 99/]) assert.match(said.at(-1), says);
   // The statement in the proof's head is of the approved terms: the tree's root, the note's nullifier, and the intent note, made here again.
+  assert.equal(proved.error, undefined);
   const part = i => proved.spend.slice(64 * i, 64 * i + 64), o = proved.offer, padded = n => le(n) + fill(24, 0);
   const tag = one("DRGSWAP/1", o.owner, le(o.least), o.saltOut, padded(7));
   assert.equal(part(3), hex(one("DRGPN5\x01", padded(0), le(o.amount), o.owner, hex(tag), o.saltIn)), "the intent note has the terms that were shown");

@@ -311,7 +311,7 @@ export class Wallet {
     try {
       const shown = await this.ask<string>("intent", { origin, review, network: name, proves, presents }, undefined, proves ? work : undefined);
       if (review.refused !== null && (presents || gated) && !this.own && origin !== OWN) throw new Error(DECLINED);
-      if (review.refused !== null) throw new Error(presents ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
+      if (review.refused !== null) throw new Error(presents || gated ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);
       const update = request.update as Record<string, unknown> | undefined;
       // Where it goes now. The batch may have moved on while the user read.
@@ -410,6 +410,16 @@ export class Wallet {
   async present(request: { policy: Policy; act: Act }): Promise<Presented> {
     await this.#unlocked(OWN);
     return this.#present(OWN, request);
+  }
+  /** The credentials for the wallet's own page, which opens a wallet that this browser keeps. */
+  async whole(): Promise<Credential[]> {
+    await this.#unlocked(OWN);
+    return this.credentials();
+  }
+  /** What a presentation would show, read as it is before the user approves it. Nothing is proved. */
+  async preview({ policy, act }: { policy: Policy; act: Act }): Promise<Review> {
+    await this.#unlocked(OWN);
+    return this.core.call<Review>({ review: { request: { present: { policy, act, ...await this.#holding(policy) } }, pins: await this.pins() } });
   }
   async #present(origin: string, { policy, act }: { policy: Policy; act: Act }): Promise<Presented> {
     return await this.#approved(origin, { present: { policy, act, ...await this.#holding(policy) } }) as Presented;

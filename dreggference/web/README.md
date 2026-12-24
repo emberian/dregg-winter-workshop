@@ -42,6 +42,9 @@ one with the extension. What the page says is held against Solana and the node.
 `scripts/journey-check.mjs --site URL` does the same for a served site whose network Solana checks by proof: four people with and without a Solana wallet, for which
 it has a stand-in. It takes about a minute where a batch settles in seconds.
 
+`scripts/credentials-check.mjs --node URL` works the page of credentials against a node whose sequencer has `[credentials]` in its configuration, with a gated pool and a faucet that
+pays claims, and reads the body of every request the page makes. `--bad COMMAND` marks the notes bad and looks that the wallet then proves nothing.
+
 A real Phantom (26.49.0) was walked through by hand of a script on 2026-12-23: one signature opens the account, a withdrawal arrives at its address, and it signs a deposit. Phantom looks at
 mainnet until its Testnet Mode is on, and calls a Devnet transaction unsafe; the page says how to turn it on.
 

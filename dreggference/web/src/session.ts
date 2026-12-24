@@ -4,7 +4,8 @@
 // module without keys (`chain.ts`) for everything that needs none, so this page never holds a key.
 import { createSignal } from "solid-js";
 import walletStyle from "../wallet-ext/style.css?raw";
-import type { Core } from "../wallet-ext/src/core";
+import type { Core, Review } from "../wallet-ext/src/core";
+import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
 import { type Keeper, extension, installEmbedded } from "../wallet-ext/src/embedded";
 import { type Crossing, type Entry, Ledger, type Overview, type Party } from "../wallet-ext/src/ledger";
 import { Desk } from "../wallet-ext/src/module";
@@ -69,7 +70,7 @@ function reader(core: Core, network: Network): Ledger {
   return new Ledger({ core, account: undefined, store: { get: nobody, set: nobody }, network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, oneTimeKey: nobody, receive: nobody, letters: nobody, pieces: nobody }, names);
 }
 
-function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean): Party {
+function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, handed: (admission: string) => void): Party {
   const at = "solana2/" + network.vault.slice(0, 16) + "/" + me.address + "/";
   let key: Promise<string> | undefined;
   return {
@@ -77,7 +78,11 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
     store: { get: async k => JSON.parse(localStorage.getItem(at + k) ?? "null") ?? undefined, set: async (k, v) => localStorage.setItem(at + k, JSON.stringify(v)) },
     network: async () => network,
     pins: async () => pinsOf(network),
-    approve: request => approved(wallet, request),
+    approve: async request => {
+      const answer = await approved(wallet, request);
+      if (typeof answer.admission === "string") handed(answer.admission);
+      return answer;
+    },
     // A site sees no notes until the user says so in the wallet.
     holdings: async of => shows() ? [...await wallet.features["solanasquared:shielded"].notes(of)] : [],
     oneTimeKey: () => key ??= oneTimeKeyOf(wallet).catch(e => { key = undefined; throw e; }),
@@ -91,6 +96,8 @@ export function createSession(chain: Chain) {
   const [me, setMe] = createSignal<Me>(), [elsewhere, setElsewhere] = createSignal<string>();
   const [view, setView] = createSignal<Overview>(), [trouble, setTrouble] = createSignal<string>();
   const [showing, setShowing] = createSignal(false), [opening, setOpening] = createSignal(true);
+  /** The last admission that left the wallet, for a door or beside a spend. */
+  const [handed, setHanded] = createSignal<string>();
   const solana = solanaWallets();
   let keeper: Keeper | undefined, paying = false, looks: ReturnType<typeof setTimeout> | undefined;
   /** Since when each exit could be paid out. */
@@ -124,7 +131,7 @@ export function createSession(chain: Chain) {
     setTrouble(undefined);
     const pinned = w.features["solanasquared:verifyZodaLight"].network(), of = { address: account.address, publicKey: hex(new Uint8Array(account.publicKey)) };
     setElsewhere(pinned?.vault === network.vault ? undefined : pinned?.name ?? "no network");
-    ledger = elsewhere() ? undefined : new Ledger(party(w, await checker(), network, of, showing), names);
+    ledger = elsewhere() ? undefined : new Ledger(party(w, await checker(), network, of, showing, setHanded), names);
     setMe(of);
     // The names that this user saved are read before anybody is looked up.
     if (ledger && network.oneTime) void ledger.people().catch(e => setTrouble(said(e)));
@@ -245,9 +252,29 @@ export function createSession(chain: Chain) {
   const mint = (studio: Pieces, secret: Secret, shown: boolean, told: (p: Proved<{ process: string; proofBytes: number }>) => void) => act(l => l.mint(studio, secret, shown, undefined, told));
   const handOn = (studio: Pieces, p: Held, to: string, whom: string) => act(l => l.handOn(studio, p, to, whom));
 
+  // --- Credentials ---
+
+  const feature = () => { const w = wallet, account = w?.accounts[0]; if (!w || !account || !ledger) throw new Error("Open a wallet first."); return { account, f: w.features["solanasquared:credentials"] }; };
+  const credentials = {
+    /** Those that the wallet has, without what is in them. */
+    list: async (): Promise<readonly CredentialSummary[]> => { const { account, f } = feature(); return f.list(account); },
+    /** What is in them, where this page is the wallet. The extension shows it in its own window alone. */
+    whole: async (): Promise<Credential[] | undefined> => { feature(); return keeper?.credentials(); },
+    enroll: async (attrs: readonly string[]): Promise<Standing> => { const { account, f } = feature(); return f.enroll({ account, attrs }); },
+    preview: async (request: { policy: Policy; act: Act }): Promise<Review | undefined> => { feature(); return keeper?.preview(request); },
+    handed,
+    doors: () => new Doors(chain.node(), { present: async ({ policy, act }): Promise<Presented> => {
+      const { account, f } = feature(), { admission, ...rest } = await f.present({ account, policy, act }), made = { ...rest, admission: hex(admission) };
+      setHanded(made.admission);
+      return made;
+    } }),
+    /** An address of the ledger that nobody has used: that of a payment link made now. */
+    elsewhere: async () => (await checker()).call<{ address: string }>({ link: { seed: hex(crypto.getRandomValues(new Uint8Array(32))) } }).address,
+  };
+
   return {
     find, looked, pieces, mint, handOn, people: () => mine().people(), save: (petname: string, again = false) => mine().save(petname, again), forget: (petname: string) => mine().forget(petname),
-    asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, ledger: mine,
+    credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, ledger: mine,
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
     overdue: (id: string) => { view(); return Date.now() - (waits.get(id) ?? Infinity) > 10_000; },
     /** Whether the account's address may be given out, and about how many seconds are left if not. */

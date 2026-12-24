@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The page of credentials in Chromium against a node that runs, with an issuer of credentials and a gated pool in its configuration, and a faucet beside it.
+// A visitor who is too young gets nowhere, and nothing is sent. One who is old enough votes once and is paid once a day, whatever the address, and trades a
+// private note. What this script holds against the page is what the page sent: every request's body is read here.
+//   npm run build:wasm && npm run build
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/credentials-check.mjs --node http://127.0.0.1:18902 [--dist DIR] [--shots DIR] [--bad COMMAND]
+// --bad is a command that marks the note at the place in $PLACE bad, as `solana-squared credentials mark-bad` does.
+import assert from "node:assert/strict";
+import { execSync } from "node:child_process";
+import { mkdir } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { preview } from "vite";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const root = fileURLToPath(new URL("..", import.meta.url)), arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
+const NODE = arg("--node"), dist = arg("--dist") ?? join(root, "dist"), shots = arg("--shots"), bad = arg("--bad");
+if (!NODE) throw new Error("Name the node with --node.");
+if (shots) await mkdir(shots, { recursive: true });
+const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + s);
+const ask = path => fetch(NODE + path).then(r => r.json()).then(v => { if (v.error) throw new Error(v.error); return v.ok; });
+const ACTED = "This credential has already acted in this scope";
+
+const desk = await ask("/credentials"), server = await preview({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", build: { outDir: dist }, preview: { port: 0, strictPort: false } });
+const SITE = "http://127.0.0.1:" + server.httpServer.address().port, browser = await chromium.launch();
+try {
+  const context = await browser.newContext({ viewport: { width: 1200, height: 1100 } }), page = await context.newPage(), errors = [], sent = [];
+  context.setDefaultTimeout(120_000);
+  await context.addInitScript(n => localStorage.setItem("solana2/node", n), NODE);
+  page.on("pageerror", e => errors.push(String(e)));
+  page.on("request", r => { if (r.method() === "POST") sent.push({ path: new URL(r.url()).pathname, body: r.postData() ?? "" }); });
+  const press = (name, at = page) => at.getByRole("button", { name, exact: true }).click(), panel = name => page.getByRole("region", { name });
+  const shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + ".png"), fullPage: true }); };
+  const text = l => l.innerText();
+  const outcome = async (at, name) => {
+    const from = Date.now();
+    await at.getByRole("button", { name, exact: true }).click();
+    const go = at.locator(".go", { hasText: name }).first(), said = go.locator(".outcome[data-is=done], .outcome[data-is=failed]");
+    await said.waitFor();
+    return { is: await said.getAttribute("data-is"), text: await text(said), ms: Date.now() - from };
+  };
+
+  await page.goto(SITE + "/#/credentials");
+  await press("Open wallet");
+  await page.getByText("This wallet has none yet.").waitFor();
+  assert.equal(await page.getByRole("link", { name: "Credentials" }).count(), 1, "a network with an issuer has the page in its menu");
+  await shot("1-none");
+
+  // --- Too young ---
+  const own = panel("Your credential"), venue = panel("What a venue would get");
+  const enroll = async (age, region) => {
+    await own.getByLabel("Age").fill(age); await own.getByLabel("Region, by its ISO number").fill(region);
+    await press("Get a test credential", own);
+    await own.getByText("Get another test credential").waitFor();
+    const { attrs, blind } = JSON.parse(sent.findLast(r => r.path === "/credentials/enroll").body);
+    return { attrs, blind };
+  };
+  const child = await enroll("17", "756");
+  await venue.getByText(/Your credential does not do here: the venue asks for age from 18 to 150/).waitFor();
+  const before = sent.length, poll = panel("A poll, one vote for each credential");
+  const refused = await outcome(poll.locator("li").first(), "Vote for this");
+  assert.match(refused.text, /The venue asks for age from 18 to 150, and this credential has another/);
+  assert.deepEqual(sent.slice(before).map(r => r.path).filter(p => p.startsWith("/credentials")), [], "nothing was sent");
+  await shot("2-too-young");
+  step("a credential of 17 years proves nothing at the poll, and the node is not asked");
+
+  // --- Old enough ---
+  await press("Get another test credential", own);
+  const adult = await enroll("34", "756"), at = async name => Object.fromEntries(await venue.locator("dl.facts").first().evaluate(d => { const t = [...d.children].map(c => c.textContent); return t.flatMap((x, i) => i % 2 ? [] : [[x, t[i + 1]]]); }).then(l => { assert(l.length, name); return l; }));
+  await own.getByText(adult.attrs[5]).waitFor();
+  await venue.getByText("proved to be from 18 to 150, and not shown").waitFor();
+  const faucetGets = await at("the faucet");
+  assert.deepEqual([faucetGets.Region, faucetGets.Person, faucetGets.Accredited, faucetGets["Serial number"]], ["stays on this device", "shown as it is: yes", "stays on this device", "stays on this device"]);
+  if (desk.venues.pool) {
+    await press("The gated pool", venue);
+    await venue.getByText("shown as it is: 756 (ISO 3166-1)").waitFor();
+    step("the pool would see the region too, and the page says so");
+  }
+  await shot("3-what-a-venue-gets");
+
+  /** What was handed in has nothing of the credential but what the venue asked for. */
+  const clean = body => {
+    const words = [adult.attrs[5], adult.attrs[4]].map(n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b.toString("hex"); });
+    for (const [what, secret] of [["the serial number", words[0]], ["the blinding factor", adult.blind.slice(0, 16)], ["the blinding factor", adult.blind.slice(32)], ["the serial number", adult.attrs[5]]]) assert(!body.includes(secret), what + " left the device");
+    assert(!body.includes(child.blind.slice(0, 16)));
+  };
+  const last = path => JSON.parse(sent.findLast(r => r.path === path).body);
+
+  // --- One vote ---
+  const first = await outcome(poll.locator("li").first(), "Vote for this");
+  assert.equal(first.is, "done", first.text);
+  const ballot = last("/credentials/vote");
+  assert.deepEqual(Object.keys(ballot).sort(), ["admission", "choice", "poll"]);
+  clean(JSON.stringify(ballot));
+  const left = panel("What left this device");
+  await left.getByText("not there. It is proved to be from 18 to 150").waitFor();
+  await left.locator("summary").click();
+  await left.getByText(`The parts add up to ${(ballot.admission.length / 2).toLocaleString("en-US")} bytes`).waitFor();
+  await shot("4-voted");
+  const second = await outcome(poll.locator("li").nth(1), "Vote for this");
+  assert.deepEqual([second.is, second.text.includes(ACTED)], ["failed", true], second.text);
+  assert.equal(last("/credentials/vote").choice, "1", "the second was a proof for the other option");
+  assert.deepEqual((await ask("/credentials")).poll.acted, desk.poll.acted + 1);
+  step(`one vote, proved and counted in ${first.ms} ms, and the second is refused: ` + second.text);
+
+  // --- One payment a day, whatever the address ---
+  if (desk.faucet.lamports !== null) {
+    const faucet = panel("The faucet, once a day for each credential");
+    const paid = await outcome(faucet, "Claim for my account");
+    assert.equal(paid.is, "done", paid.text);
+    const mine = last("/credentials/claim"), again = await outcome(faucet, "Claim again for a new address"), other = last("/credentials/claim");
+    assert.deepEqual([again.is, again.text.includes(ACTED)], ["failed", true], again.text);
+    assert(mine.to !== other.to && mine.admission !== other.admission);
+    clean(JSON.stringify([mine, other]));
+    await shot("5-claimed");
+    step("paid once: a second claim for another address, by another proof, is refused: " + again.text);
+  } else step("NOT CHECKED: this network's faucet pays no claims");
+
+  // --- The gated pool ---
+  if (desk.venues.pool) {
+    await page.goto(SITE + "/#/cash");
+    await press("Receive");
+    const got = await outcome(page.locator("main"), "Get test notes");
+    assert.equal(got.is, "done", got.text);
+    await page.goto(SITE + "/#/credentials");
+    const pool = panel("The gated pool"), traded = await outcome(pool, "Trade a private note");
+    assert.equal(traded.is, "done", traded.text);
+    const swap = last("/swap");
+    assert(swap.admission.length > ballot.admission.length, "with the note's proofs");
+    clean(JSON.stringify(swap));
+    // The wallet's notes by what the ledger publishes: none of their commitments is in what was handed in, beside the notes that the trade makes.
+    const leaves = (await ask("/credentials/sets")).clean.map(c => c[1]), old = leaves.filter(l => swap.admission.includes(l) || swap.spend.slice(384).includes(l));
+    assert.deepEqual(old, [], "no note of the ledger is named");
+    await left.getByText("756 (ISO 3166-1)").waitFor();
+    await shot("6-traded");
+    step(`a private note traded behind the door, from the press to the answer in ${traded.ms} ms with an admission of ${swap.admission.length / 2} bytes: ` + traded.text.slice(0, 120));
+    if (bad) {
+      const all = (await ask("/credentials/sets")).clean;
+      for (const [place] of all) execSync(bad, { env: { ...process.env, PLACE: place }, stdio: "inherit" });
+      const count = sent.filter(r => r.path === "/swap").length, none = await outcome(pool, "Trade a private note");
+      assert.equal(none.is, "failed"); assert.match(none.text, /in its bad one/);
+      assert.equal(sent.filter(r => r.path === "/swap").length, count, "nothing was sent");
+      step("with every note marked bad the wallet proves nothing: " + none.text);
+    } else step("NOT CHECKED: a bad note (--bad)");
+  } else step("NOT CHECKED: this network has no gated pool");
+  assert.deepEqual(errors, []);
+  console.log("ok");
+} finally { await browser.close(); await new Promise(r => server.httpServer.close(r)); }
