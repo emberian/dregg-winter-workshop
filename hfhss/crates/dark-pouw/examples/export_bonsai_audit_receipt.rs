@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Emit a real `K = 5120` Bonsai-27B `BonsaiAuditReceipt` (`DPWT`, `688 B` / `1,072 B`
+//! Emit a real `K = 5120` Bonsai-27B `BonsaiAuditReceipt` (`DPWT`, `689 B` / `1,298 B`
 //! `ErasureReceipt`, and `PTJ1` / `PTC1` `1,160 B` `SingleColumnPtq1Proof`) and optionally
 //! dump the binary artifacts to an output directory for cross-verification with
 //! `dreggference-wire` and `dreggference-col-dispute`.
@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use dark_pcg_custody::entropy::OsEntropy;
-use dark_pcg_custody::verifiable_unlearn::{ErasureScope, IngestPayload, PlasticCustodian, PlasticOwner, DK};
+use dark_pcg_custody::erasure_attestation::{ErasureScope, IngestPayload, PlasticCustodian, PlasticOwner, DK};
 use dark_pouw::bonsai_ternary_pouw::{
     lift_quotient, primes5, settle_q5_lift, Crt5, IntWeight, H5, PRIMES5, Q5,
 };

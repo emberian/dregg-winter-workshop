@@ -723,7 +723,7 @@ theorem dotN_scale_right (m : Nat) (c u : Nat → R) (s : R) :
   | zero => simp only [dotN]; grind
   | succ m ih => simp only [dotN]; rw [← ih]; grind
 
-/-- **Compact rank-1 query equivalence** (`verifiable_unlearn`): storing rank-1 factors `(U_e, V_e)`
+/-- **Compact rank-1 query equivalence** (`erasure_attestation`): storing rank-1 factors `(U_e, V_e)`
     and evaluating `(c · U_e)(V_e · q)` equals the dense quadratic form `c^T (U_e V_e^T) q`. -/
 theorem rank1_bilinear_eq_dense (n : Nat) (c u v q : Nat → R) :
     dotN n c u * dotN n v q = dotN n c (fun i => u i * dotN n v q) :=

@@ -33,6 +33,10 @@
 //!   masked state fingerprint, per-custodian transcript binding tags, delta fingerprints,
 //!   live-state SPDZ MAC check, `prev_commits` state-chain transition, and `N`-of-`N` strict
 //!   Ed448 custodian attestations against the expected committee).
+//!   It shows that the live state changed as every custodian signed. It cannot show that a custodian kept
+//!   no copy of its old share: the erased episode is gone if one of the `N` did delete it, and all `N`
+//!   copies together recover it (`Hfhss.ErasureHonestModel`:
+//!   `one_honest_custodian_erasure_it_unrecoverable`, `all_corrupt_snapshots_recover_target`).
 //! - Production `serve()` exposes NO share-dumping audit or fault-injection wire commands.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

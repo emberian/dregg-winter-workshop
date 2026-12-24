@@ -35,7 +35,7 @@ New zero-custodian and LPN profiles ship with two first-class parameter tiers: *
 
 ### Shared Wire Format, WASM Verifier & Erasure Receipts
 - **`hfhss-wire` & `hfhss-wire-wasm`** (`crates/hfhss-wire/`, `crates/hfhss-wire-wasm/`): `#![no_std]`, zero-alloc core sharing `Fp61`, `Ext5`, and `TurboSHAKE256` via `dsig-field`, with a straight-line `#[cfg(target_os = "solana")]` `keccak_p12` path, RFC 8032 strict Ed448, generalized `PTJ1`/`PTC1` single-column disputes (`K in {5120, 6144, 10240, 17408}`, `N <= 248,320`), `1,072 B` `ErasureReceipt`s, and zero-custodian RLWE settlement. Compiles to `docs/hfhss_wire.wasm`, which powers the browser verifier.
-- **3-of-3 `ErasureReceipt`s & Solana SBF audit bridge** (`crates/dark-pcg-custody/src/verifiable_unlearn.rs`, `crates/dark-pouw/src/pouw_receipt.rs`): Episode factors and masks are 3-of-3 additively shared with independent per-custodian MAC key shares and no replicated pair seeds; a `1,072 B` strict Ed25519 receipt chains `prev_commits` across all three custodians. `BonsaiAuditReceipt` bundles `DPWT`, `PTJ1`/`PTC1` (`198 B` job / `1,205 B` `K = 5120` cache, byte-verified against `dreggference_col_dispute.so` in LiteSVM at `132,252 CU`), `AuditVerifyExpectation`, and the erasure receipt.
+- **3-of-3 `ErasureReceipt`s & Solana SBF audit bridge** (`crates/dark-pcg-custody/src/erasure_attestation.rs`, `crates/dark-pouw/src/pouw_receipt.rs`): Episode factors and masks are 3-of-3 additively shared with independent per-custodian MAC key shares and no replicated pair seeds; a `1,298 B` receipt, signed by all three with strict Ed448, chains `prev_commits`. It says that each custodian signed that it refreshed and overwrote its share. That the erased share is gone rests on one of them having done so. `BonsaiAuditReceipt` bundles `DPWT`, `PTJ1`/`PTC1` (`198 B` job / `1,205 B` `K = 5120` cache, byte-verified against `dreggference_col_dispute.so` in LiteSVM at `132,252 CU`), `AuditVerifyExpectation`, and the erasure receipt.
 
 ## Measured Benchmarks
 
@@ -71,8 +71,8 @@ The root Cargo workspace builds all nine crates in `crates/` with a shared lockf
 # 1. Threshold decryption, StreamReinsPIRe, and PTJ1/BonsaiAuditReceipt tests
 cargo test --release --locked -p dark-pouw --lib -- threshold_decrypt pouw_receipt stream_reinspire
 
-# 2. 1,072 B 3-custodian ErasureReceipt and offline-forgery rejection tests
-cargo test --release --locked -p dark-pcg-custody --lib verifiable_unlearn
+# 2. 1,298 B 3-custodian ErasureReceipt and offline-forgery rejection tests
+cargo test --release --locked -p dark-pcg-custody --lib erasure_attestation
 
 # 3. Helper-assisted lookups and the KV prefix vault
 cargo test --release --locked -p dark-pouw --lib -- half_server_fhe kv_prefix_vault
@@ -95,7 +95,7 @@ cargo run --release --manifest-path crates/dark-pouw/Cargo.toml --example export
 | `crates/dark-pouw/` | `StreamReinsPIRe-PTQ1`, `Dark-PoUW` Compact-MLWE, `M31` `LPN-PoUW` + Optimal-LPN, `threshold_decrypt`/`threshold_service`, `pouw_receipt`, `half_server_fhe`, `kv_prefix_vault`, `C127` LoRA & GLU leapfrogging, `edge_head`, Vulkan miner, `dark_custodiand` |
 | `crates/dark-3pc-core/` | Active-malicious 3PC over `F_p61` and `Z_{p61 * m61}` with `Ext2` MACs and incrementally masked `K`/`V` (`ringmpc`) |
 | `crates/dark-nonlin/` | 2-evaluator verifiable-DPF splines (`vdpf_2pc`), 3PC shifted splines, RNS truncation, and extension-field SPDZ reference |
-| `crates/dark-pcg-custody/` | TurboSHAKE256 stream expansion, GGM puncturing, and `1,072 B` 3-of-3 `ErasureReceipt`s (`verifiable_unlearn`) |
+| `crates/dark-pcg-custody/` | TurboSHAKE256 stream expansion, GGM puncturing, and `1,298 B` 3-of-3 `ErasureReceipt`s (`erasure_attestation`) |
 | `crates/dark-fhe-active/` | Actively secure threshold Matrix-LWE harness |
 | `crates/dark-ram/` | Private memory access experiments |
 | `crates/witness-enc/` | BN254 witness-encryption prototype and Merkle evidence escrow |

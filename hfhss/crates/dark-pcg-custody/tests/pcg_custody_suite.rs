@@ -2,7 +2,7 @@
 use dark_pcg_custody::entropy::OsEntropy;
 use dark_pcg_custody::field::{self, Ext5, P61};
 use dark_pcg_custody::ggm::{self, GgmKey};
-use dark_pcg_custody::verifiable_unlearn::{erasure_receipt_bytes, ErasureReceipt};
+use dark_pcg_custody::erasure_attestation::{erasure_receipt_bytes, ErasureReceipt};
 
 #[test]
 fn erasure_receipt_rejects_unreduced_coordinates() {

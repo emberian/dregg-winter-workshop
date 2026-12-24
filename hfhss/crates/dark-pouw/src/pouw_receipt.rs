@@ -55,7 +55,7 @@ use crate::weight_binding::{
     RegisteredPtq1Weight,
 };
 use crate::xof::{ds, merkle_verify, Digest, Ts};
-use dark_pcg_custody::verifiable_unlearn::{
+use dark_pcg_custody::erasure_attestation::{
     erasure_receipt_bytes, erasure_receipt_core_bytes, CustodianPk, ErasureReceipt, ErasureReject, ErasureScope,
 };
 
@@ -1134,7 +1134,7 @@ mod tests {
     use crate::proof_freivalds::prove_winning_tile;
     use crate::vulkan_miner::{mine_plane_ptq1_cpu, prepare_plane, Ptq1Weight};
     use dark_pcg_custody::entropy::OsEntropy;
-    use dark_pcg_custody::verifiable_unlearn::{
+    use dark_pcg_custody::erasure_attestation::{
         IngestPayload, PlasticCustodian, PlasticOwner, DK,
     };
 

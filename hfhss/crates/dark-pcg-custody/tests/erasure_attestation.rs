@@ -10,7 +10,7 @@ use dark_pcg_custody::entropy::OsEntropy;
 use dark_pcg_custody::field::{self, Ext5};
 use dark_pcg_custody::turboshake::TurboShake256;
 use dark_pcg_custody::ole::kos_check_failure;
-use dark_pcg_custody::verifiable_unlearn::*;
+use dark_pcg_custody::erasure_attestation::*;
 
 /// Settlement scope the test revocations are attested for.
 const SCOPE: ErasureScope = ErasureScope { program: [0x43; 32], job_id: 42 };

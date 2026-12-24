@@ -30,7 +30,7 @@
 //! columns `S` passes exactly when its guess of `delta` on `S` is right (probability `2^-|S|` for
 //! a fresh guess) and learns those bits; otherwise the check fails. `delta` is fixed for the life
 //! of a realm, so the bound only holds because a failed check is fatal: the caller must destroy
-//! the realm ([`crate::verifiable_unlearn`] does). The KOS15 proof of this leakage bound has a
+//! the realm ([`crate::erasure_attestation`] does). The KOS15 proof of this leakage bound has a
 //! known gap (Roy, CRYPTO 2022, SoftSpokenOT); no attack on these parameters is known.
 
 use std::io;
@@ -41,7 +41,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::entropy::OsEntropy;
 use crate::field::{self, Ext5, P61};
 use crate::turboshake::{ds, keccak_p1600_12, TurboShake256};
-use crate::verifiable_unlearn::{AVec, Mesh};
+use crate::erasure_attestation::{AVec, Mesh};
 use crate::wire::{R, W};
 
 /// Degree of `R_q = Z_{P61}[X] / (X^RLWE_N + 1)`.
@@ -1457,8 +1457,8 @@ impl PeerOleMesh {
 
         for (j, y_i) in ys_i.iter().enumerate() {
             assert_eq!(y_i.len(), d);
-            let mut acc1 = crate::verifiable_unlearn::dot(x1_i, y_i);
-            let mut acc2 = crate::verifiable_unlearn::dot(x2_i, y_i);
+            let mut acc1 = crate::erasure_attestation::dot(x1_i, y_i);
+            let mut acc2 = crate::erasure_attestation::dot(x2_i, y_i);
 
             for ((c_x1, c_x2), c_y) in
                 x1_i.chunks(CHUNK_ELEMS).zip(x2_i.chunks(CHUNK_ELEMS)).zip(y_i.chunks(CHUNK_ELEMS))

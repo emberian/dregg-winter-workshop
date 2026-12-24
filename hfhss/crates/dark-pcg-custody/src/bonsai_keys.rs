@@ -17,7 +17,7 @@ use std::path::Path;
 use hfhss_benches::qwen35_bridge::{QwenBpeTokenizer, SafetensorsShard};
 
 use crate::turboshake::{ds, TurboShake256};
-use crate::verifiable_unlearn::DK;
+use crate::erasure_attestation::DK;
 
 pub const D_MODEL: usize = 5120;
 pub const HADAMARD_BLOCK: usize = 1024;

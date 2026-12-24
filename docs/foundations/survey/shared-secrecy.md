@@ -231,7 +231,7 @@ no secrecy content either.
   `verify_before_decrypt_blocks_malformed_ct_oracle` (forged `Y*` reaches `dec` on ≤ `1/(p61^5·m61^3)`
   of probe tuples), `post_settle_mutation_bypasses_verify_before_decrypt` (tooth).
 - **3-of-3 / N-of-N erasure** (`lean/Hfhss/ErasureHonestModel.lean`, 2779 lines;
-  `crates/dark-pcg-custody/src/verifiable_unlearn.rs`): *forgetting* as a protocol. Revocation maps
+  `crates/dark-pcg-custody/src/erasure_attestation.rs`): *forgetting* as a protocol. Revocation maps
   `oldLive i ↦ oldLive i - t i + rho i` under zero-sum refresh. Key statement (:2166):
 
   ```lean
@@ -245,7 +245,7 @@ no secrecy content either.
   ```
 
   with tightness teeth `corrupt_except_one_view_plus_honest_pre_share_determines_target`,
-  `all_corrupt_snapshots_recover_target`, `unsigned_erasure_receipt_forgeable`. The 1,072 B receipt
+  `all_corrupt_snapshots_recover_target`, `unsigned_erasure_receipt_forgeable`. The receipt (1,072 B when this was written)
   is checked on Solana SBF at 183,271 CU (README table). `SECURITY_MODEL.md:106`: "No cryptographic
   protocol can prove that a single dishonest machine did not copy its own RAM"; the guarantee is
   1-of-N honest deletion.

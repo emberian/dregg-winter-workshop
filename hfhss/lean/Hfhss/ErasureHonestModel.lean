@@ -5,7 +5,7 @@ import Dsig.Tactics.StdAxioms
 /-!
 # Honest Cryptographic Security Model of `N`-Custodian `ErasureReceipt` (`ErasureHonestModel.lean`)
 
-`crates/hfhss-wire/src/erasure.rs` and `crates/dark-pcg-custody/src/verifiable_unlearn.rs`
+`crates/hfhss-wire/src/erasure.rs` and `crates/dark-pcg-custody/src/erasure_attestation.rs`
 implement the `N`-of-`N` (`2 ≤ N ≤ 64`) additive secret-sharing and independent hidden-key
 erasure protocol mechanized below: episode factors `(U_e, V_e)` are split into genuine `N`-of-`N`
 OS-entropy shares delivered privately per custodian, each custodian `i : Fin n` holds an
@@ -16,7 +16,7 @@ before overwriting pre-erasure shares. Every custodian signs the `(program, job_
 attestation digest under **RFC 8032 `Ed448`** (`57 B` public key, `114 B` strict signature, context
 `b"DRGERAS1"`, wire size `erasure_receipt_bytes(n) = 17 + 427 * n` B = `(17 + 224 * n)` B algebraic
 core + `203 * n` B attestation; `1,298 B` at `n = 3`, `2,152 B` at `n = 5`). Standalone
-`silent_pcg.rs::CustodianPcg` (2-of-3 replicated pair seeds, not used by `verifiable_unlearn.rs`)
+`silent_pcg.rs::CustodianPcg` (2-of-3 replicated pair seeds, not used by `erasure_attestation.rs`)
 tolerates at most one corrupt custodian, matching `replicated_cnf_two_corrupt_recovers_target`.
 
 1. **Constructive `FinFieldSpec Fp61Ext5` (`fp61Ext5Field`, `|Ext5| = p61^5 > 2^304`)**:
@@ -2371,7 +2371,7 @@ private theorem finCount_quot_eq {N : Nat} (hN : 0 < N) (bad : Nat → Bool) :
 
 /-- Live-state SPDZ MAC check execution across an `n`-custodian committee binding `r.pi` to
     authentic post-revocation live shares `(honestVal, honestMac)` and MAC key shares `alpha`
-    (`dark-pcg-custody/src/verifiable_unlearn.rs`):
+    (`dark-pcg-custody/src/erasure_attestation.rs`):
     - Authentic post-revocation live shares satisfy `ext5Sum n honestMac = (ext5Sum n alpha) * (ext5Sum n honestVal)`;
     - Honest custodian `h : Fin n` submits `pi h 2 = honestVal h` and
       `pi h 3 = honestMac h - alpha h * ext5Sum n (fun i => pi i 2)`. -/

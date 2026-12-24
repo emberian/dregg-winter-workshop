@@ -9,7 +9,7 @@ use std::time::Instant;
 use dark_pcg_custody::bonsai_keys::BonsaiKeys;
 use dark_pcg_custody::entropy::OsEntropy;
 use dark_pcg_custody::field;
-use dark_pcg_custody::verifiable_unlearn::*;
+use dark_pcg_custody::erasure_attestation::*;
 
 const FACTS: [(&str, &str); 8] = [
     ("The color I painted my studio door was", " teal"),
