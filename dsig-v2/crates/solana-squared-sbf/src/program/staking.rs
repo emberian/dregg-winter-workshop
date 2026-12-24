@@ -153,7 +153,7 @@ fn is_bonds(v: &Vault, bonds: &AccountView) -> bool {
 
 /// Stake, or add to a stake; and name where it goes back to, the key it is drawn with and the staker it stands behind, anew each time. Data: the amount, the key, that
 /// staker. Zero, of one that has its stake or all of it on the way out, only names. Accounts: staker (signer), vault, its record, the record of the staker it stood behind (of one that
-/// is new: of the next), that of the staker it names (its own, for itself), its tokens, where they go back to, the vault's token account, token program, system
+/// is new: its own), that of the staker it names (its own, for itself), its tokens, where they go back to, the vault's token account, token program, system
 /// program, and the four pages above its place, which is the vault's next for a new one ([`next_place`]); then those of the others it stood behind ([`owes_nothing`]).
 #[inline(never)]
 fn bond(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -170,7 +170,7 @@ fn bond(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let new = !record.owned_by(id);
     let mut s = if new {
         // The vault's entries alone need no producer.
-        if v[V_ENTRIES] == 1 {
+        if v[V_ENTRIES] == 1 || left.address() != record.address() {
             return Err(STATE);
         }
         Staker::new(*staker.address().as_array(), next_place(&vault.try_borrow()?).ok_or(STATE)?, now, at)

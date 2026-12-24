@@ -72,9 +72,9 @@ def Foot (S : Runtime) (T : Acc → Prop) (g g' : GuestMem) (c : Nat) (A : Nat �
 
 def kinds : List Kind := [.entry, .batch, .places, .went]
 /-- The names of this program's records that are at none of a vault's numbered addresses. -/
-def otherNames : List UInt64 := [vaultTag_, Settle.checkTag, shellTag]
+def otherNames : List UInt64 := [vaultTag_, Settle.checkTag, shellTag, Stakers.stakerTag, Stakers.pageTag]
 /-- Those that a handler makes at such an address. -/
-def strangeNames : List UInt64 := [Kit.word "JSP2REV1", shellTag, Kit.word "SSQMOVER", Kit.word "SSQPRGRC"]
+def strangeNames : List UInt64 := [Kit.word "JSP2REV1", shellTag, Kit.word "SSQMOVER", Kit.word "SSQPRGRC", Stakers.stakerTag, Stakers.pageTag]
 
 theorem kinds_all (t : Kind) : t ∈ kinds := by cases t <;> simp [kinds]
 theorem names_check : (kinds.all fun t => (0 :: otherNames ++ strangeNames).all fun u => Kit.word t.tag != u) = true := by decide +kernel
@@ -93,6 +93,12 @@ theorem claims_other {u : UInt64} (h : u ∈ 0 :: otherNames ++ strangeNames) : 
 
 /-- Such a name is of no kind of record. -/
 theorem unkind {p : Kind → Prop} {u : UInt64} (h : u ∈ 0 :: otherNames ++ strangeNames) (t : Kind) (e : u = Kit.word t.tag) : p t := absurd e.symm (names_apart t u h)
+
+/-- What a handler makes under such a name is no vault and no check. -/
+theorem strange_check : (strangeNames.all fun u => u != vaultTag_ && u != Settle.checkTag) = true := by decide +kernel
+theorem strange_apart (u : UInt64) (h : u ∈ strangeNames) : u ≠ vaultTag_ ∧ u ≠ Settle.checkTag := by
+  have := List.all_eq_true.mp strange_check u h
+  simpa only [Bool.and_eq_true, bne_iff_ne] using this
 
 /-- The name of a kind of record, and where that is. -/
 theorem AtName.kind {I V k : Dg} {t : Kind} {n : Nat} (h : At S I V t n k) : AtName S I V k (Kit.word t.tag) :=
@@ -407,13 +413,7 @@ theorem foot_after (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat} 
             exact .inr ⟨own', tag', fun e => absurd e.symm others_apart.2.1, unkind (by simp [otherNames])⟩
           · exact .inl ⟨others_apart.2.1.symm, gone_ok W B H e0 eb p.lt p.there k⟩
       · obtain ⟨no, own, u, hu, tag⟩ := strange_ok W B H p hP evs s
-        have : u ≠ vaultTag_ ∧ u ≠ Settle.checkTag := by
-          simp only [strangeNames, List.mem_cons, List.not_mem_nil, or_false] at hu
-          rcases hu with rfl | rfl | rfl | rfl
-          · exact ⟨others_apart.2.2.2.1, others_apart.2.2.2.2.1⟩
-          · exact ⟨others_apart.2.1.symm, others_apart.2.2.1.symm⟩
-          · exact ⟨others_apart.2.2.2.2.2.1, others_apart.2.2.2.2.2.2.1⟩
-          · exact others_apart.2.2.2.2.2.2.2
+        have := strange_apart u hu
         have mem : u ∈ 0 :: otherNames ++ strangeNames := by simp only [List.mem_append]; exact .inr hu
         exact .made u no own tag (.other mem this.1) this.2 (unkind mem)
       · exact h j hj wj s

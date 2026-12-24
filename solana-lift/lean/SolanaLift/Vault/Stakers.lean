@@ -150,17 +150,17 @@ def vlt := at_ kVault
 
 /-! ## Functions -/
 
-def fQuot := 12
-def fEpochs := 13
-def fStaker := 14
-def fWeigh := 15
-def fStand := 16
-def fOwed := 17
-def fClear := 18
-def fPage := 19
-def fLayer := 20
-def fEnter := 21
-def fSpend := 22
+def fQuot := 71
+def fEpochs := 72
+def fStaker := 73
+def fWeigh := 74
+def fStand := 75
+def fOwed := 76
+def fClear := 77
+def fPage := 78
+def fLayer := 79
+def fEnter := 80
+def fSpend := 81
 
 /-- `n / m` at `kQuot` for the words at `kNum` and `kUnit`, and what is left at `kRem`. One bit after another: `m` is below 2^63 and not zero. -/
 def quotF : Stm := .all [
@@ -200,24 +200,34 @@ def other32 (a b : E) (oa ob : Nat) : E :=
   let d (i : Nat) : E := .bin .xor (w8 a (oa + 8 * i)) (w8 b (ob + 8 * i))
   .bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))
 
+/-- Forty and forty-eight times `i`, as shifts: how far they reach can be read off them. -/
+def times40 (i : E) : E := .bin .lsh i 5 + .bin .lsh i 3
+def times48 (i : E) : E := .bin .lsh i 5 + .bin .lsh i 4
+example : vSnaps + 40 = vSnaps + 32 + 8 ∧ stoodLen = 48 := by decide
+
 /-- `s` for each of the last four epochs that began and of which the word at `begun` says that nothing is written down. -/
 def eachBegun (begun : E) (s : E → Stm) : Stm := .all <| (List.range 4).map fun i =>
   let e := at_ kNext - lit (i + 1)
   .unless (lt (at_ kNext) (lit (i + 1))) <| .unless (lt e begun) <| s (.bin .and e 3)
 
-/-- What the signature of the staker at `kAcc` counts for, at `kWeight`, written down for the epochs that began since the account changed: before it changes again. -/
+/-- What the signature of the staker at `kAcc` counts for, at `kWeight`, written down for the epochs that began since the account changed: before it changes again. Not where the word at `kCounted` is 0. Each word
+is written in any case, as it was where there is nothing new: so what is written does not hang on what is found. -/
 def weighF : Stm :=
   let a := at_ kAcc
+  let new (s : Stm) : Stm := .unless (eq (at_ kCounted) 0) s
   .all [
     put kWeight (w8 a (sf sBehind)), .unless (eq (w1 a (sf sConvicted)) 0) <| put kWeight 0, .unless (ne (w8 a (sf sBonded)) 0) <| put kWeight 0,
-    eachBegun (w8 a (sf sBegun)) fun i => .st .b8 (a + .bin .lsh i 3) (sf sWeights) (at_ kWeight),
-    .unless (le (at_ kNext) (w8 a (sf sBegun))) <| .st .b8 a (sf sBegun) (at_ kNext)]
-def weigh (a : E) : Stm := put kAcc a ++ .call fWeigh
+    .all <| (List.range 4).map fun i =>
+      let e := at_ kNext - lit (i + 1)
+      let at_e := a + .bin .lsh (.bin .and e 3) 3
+      .all [put kN (w8 at_e (sf sWeights)), new <| .unless (lt (at_ kNext) (lit (i + 1))) <| .unless (lt e (w8 a (sf sBegun))) <| put kN (at_ kWeight), .st .b8 at_e (sf sWeights) (at_ kN)],
+    put kN (w8 a (sf sBegun)), new <| .unless (le (at_ kNext) (at_ kN)) <| put kN (at_ kNext), .st .b8 a (sf sBegun) (at_ kN)]
+def weigh (a : E) : Stm := .all [put kCounted 1, put kAcc a, .call fWeigh]
 
 /-- Where the stake at `kRecord` stands, written down for the epochs that began since its owner changed it. -/
 def standing : Stm := .all [
   eachBegun (w8 rec_ (sf sStoodBegun)) fun i => .all [
-    put kAt (rec_ + i * lit stoodLen), copy 40 (at_ kAt) rec_ (sf sStood) (sf sTo), .st .b8 (at_ kAt) (sf (sStood + 40)) (w8 rec_ (sf sBonded))],
+    put kAt (rec_ + times48 i), copy 40 (at_ kAt) rec_ (sf sStood) (sf sTo), .st .b8 (at_ kAt) (sf (sStood + 40)) (w8 rec_ (sf sBonded))],
   .unless (le (at_ kNext) (w8 rec_ (sf sStoodBegun))) <| .st .b8 rec_ (sf sStoodBegun) (at_ kNext)]
 
 /-- What the stake at `kRecord` has behind the staker whose key is at `kTo`, and whose account is at `kHolder`, goes from `kWas` to `kIs`. Whether it is counted there is at `kCounted`: not where that staker has
@@ -227,13 +237,14 @@ def standF : Stm :=
   .all [
     stakerAt (at_ kTo), isPda 705 h, put kCounted 0,
     .unless (ne (other32 h pid aOwner 0) 0) <| .all [
-      shaped 706 h,
+      owned 706 h, shaped 706 h,
       .unless (ne (at_ kJoins) 1) <| copy 32 rec_ (at_ kTo) (sf sTo) ++ .st .b8 rec_ (sf sToSince) (w8 h (sf sSince)),
       put kCounted 1, .unless (eq (w1 h (sf sConvicted)) 0) <| put kCounted 0, .unless (eq (w8 h (sf sSince)) (w8 rec_ (sf sToSince))) <| put kCounted 0,
       .unless (eq (other32 h rec_ (sf sKey) (sf sTo)) 0) <| put kCounted 0,
+      put kAcc h, .call fWeigh, put kN (w8 h (sf sBehind)),
       .unless (ne (at_ kCounted) 1) <| .all [
-        weigh h, must 707 (le (at_ kWas) (w8 h (sf sBehind))), .st .b8 h (sf sBehind) (w8 h (sf sBehind) - at_ kWas),
-        must 707 (le (at_ kIs) (.lit 0xffffffffffffffff - w8 h (sf sBehind))), .st .b8 h (sf sBehind) (w8 h (sf sBehind) + at_ kIs)]]]
+        must 707 (le (at_ kWas) (at_ kN)), put kN (at_ kN - at_ kWas), must 707 (le (at_ kIs) (.lit 0xffffffffffffffff - at_ kN)), put kN (at_ kN + at_ kIs)],
+      .st .b8 h (sf sBehind) (at_ kN)]]
 /-- Whom it stands behind already. -/
 def stand (holder was is : E) : Stm := .all [put kHolder holder, put kTo (rec_ + lit (sf sTo)), put kJoins 0, put kWas was, put kIs is, .call fStand]
 
@@ -249,7 +260,7 @@ def owedF : Stm :=
         put kAt 0,
         .unless (lt e (w8 rec_ (sf sStoodBegun))) <| put kAt (rec_ + lit (sf sTo)) ++ put kN (w8 rec_ (sf sBonded)),
         .unless (.mk .ge e (w8 rec_ (sf sStoodBegun))) <| .unless (lt 4 (w8 rec_ (sf sStoodBegun) - e)) <|
-          put kAt (rec_ + lit (sf sStood) + .bin .and e 3 * lit stoodLen) ++ put kN (w8 (at_ kAt) 40),
+          put kAt (rec_ + lit (sf sStood) + times48 (.bin .and e 3)) ++ put kN (w8 (at_ kAt) 40),
         .unless (eq (at_ kAt) 0) <| .unless (le (at_ kN) (at_ kOwed)) <| .unless (ne (other32 (at_ kAt) g 0 (sf sKey)) 0) <|
           .unless (ne (w8 (at_ kAt) 32) (w8 g (sf sSince))) <| put kOwed (at_ kN)],
     put kN (w8 rec_ (sf sBonded)), addTo kN (w8 rec_ (sf sUnbonding)), .unless (le (at_ kOwed) (at_ kN)) <| put kOwed (at_ kN)]
@@ -273,8 +284,8 @@ def pageF : Stm :=
   let seeds : List (E × E) := [(lit (nameAt 0), 8), (vlt + lit aKey, 32), (lit kLayer, 1), (lit kN, 4)]
   .all [
     putName 0 "SSQTABLE",
-    Crossing.ifOwned p (.all [findPda seeds, isPda 711 p, must 712 (eq (w8 p (sf 0)) (.lit pageTag)), put kMake 0])
-      (.all [must 713 (eq (at_ kMake) 1), create (at_ kPayer) p seeds (lit pageLen), .st .b8 p (sf 0) (.lit pageTag)])]
+    Crossing.ifOwned p (.all [owned 711 p, findPda seeds, isPda 711 p, must 712 (eq (w8 p (sf 0)) (.lit pageTag)), put kMake 0])
+      (.all [must 713 (eq (at_ kMake) 1), create (at_ kPayer) p seeds (lit pageLen), must 713 (eq (w8 p aLen) (lit pageLen)), .st .b8 p (sf 0) (.lit pageTag)])]
 def page (l : Nat) (p : E) : Stm := .all [put kPage p, put kLayer (lit l), put kN (.bin .rsh (at_ kPlace) (lit (5 * (l + 1)))), .call fPage]
 /-- The four above the place at `kPlace`, which are the accounts from `i` on. -/
 def pages (i : Nat) (make : E) : Stm := put kMake make ++ .all ((List.range 4).map fun l => page l (acct (i + l)))
@@ -326,7 +337,7 @@ def enterF : Stm := .all [
   .all <| (List.range 4).map fun l => .all [
     put kPage (w8 (lit table + .bin .lsh (at_ kJ + lit l) 3)), put kI (.bin .and (.bin .rsh (at_ kPlace) (lit (5 * l))) 31), .call fLayer],
   eachBegun (field vlt vEpochs) fun i => .all [
-    put kAt (vlt + i * 40), copy 32 (at_ kAt) vlt (sf vSnaps) (sf vTable), .st .b8 (at_ kAt) (sf (vSnaps + 32)) (field vlt vStaked), .st .b8 (vlt + .bin .lsh i 3) (sf vConvicted) 0],
+    put kAt (vlt + times40 i), copy 32 (at_ kAt) vlt (sf vSnaps) (sf vTable), .st .b8 (at_ kAt) (sf (vSnaps + 32)) (field vlt vStaked), .st .b8 (vlt + .bin .lsh i 3) (sf vConvicted) 0],
   .unless (le (at_ kNext) (field vlt vEpochs)) <| .st .b8 vlt (sf vEpochs) (at_ kNext),
   must 715 (le (at_ kWas) (field vlt vStaked)), must 715 (le (at_ kIs) (.lit 0xffffffffffffffff - (field vlt vStaked - at_ kWas))),
   .st .b8 vlt (sf vStaked) (field vlt vStaked - at_ kWas + at_ kIs), copy 32 vlt (lit kNode) (sf vTable)]
@@ -346,7 +357,11 @@ def spendF : Stm := .unless (eq (at_ kAmount) 0) <| .all [
   token tBurn (at_ kBonds) (at_ kMint) vlt (at_ kAmount - at_ kQuot) true, token tTransfer (at_ kBonds) (at_ kBounty) vlt (at_ kQuot) true]
 /-- The accounts for that: the vault's, its mint, and another. -/
 def spends (i : Nat) : Stm := .all [
+  notOurs 714 (acct i), notOurs 714 (acct (i + 1)), notOurs 714 (acct (i + 2)),
   isBonds 716 (acct i), same 717 32 (acct (i + 1)) vlt aKey (sf vMint), otherKey 718 (acct (i + 2)) (acct i), put kBonds (acct i), put kMint (acct (i + 1)), put kBounty (acct (i + 2))]
+
+/-- Every two of the accounts `ks`, but for those that are both among `one`: stakers' accounts, of which one may be another. An instruction asks for this right after how many accounts there are. -/
+def pairs (ks one : List Nat) : List (Nat × Nat) := ks.flatMap fun i => ks.filterMap fun j => if i < j && !(one.contains i && one.contains j) then some (i, j) else none
 
 /-! ## A staker's own stake -/
 
@@ -364,20 +379,20 @@ def takePlace (p : E) : Stm := .all [
   .unless (ne (at_ kN) 0) <| .st .b4 vlt (sf vPlaces) (at_ kPlace + 1),
   .unless (eq (at_ kN) 0) <| .st .b4 vlt (sf vVacant) (w4 (vacantAt p) (sf pVacant))]
 
+def bondKs : List Nat := [0, 1, 2, 3, 4, 5, 7, 10, 11, 12, 13]
+def bondApart := pairs bondKs [2, 3, 4]
 /-- A stake, or more of one; and where it goes back to, the key it is drawn with and the staker it stands behind, anew each time. Data: the amount, the key, that staker. Accounts: staker (signer), vault, its
-record, the record of the staker it stood behind (of a new one: any), that of the staker it names, its tokens, where they go back to, the vault's tokens, token program, System program, the four pages above
+record, the record of the staker it stood behind (of a new one: its own), that of the staker it names, its tokens, where they go back to, the vault's tokens, token program, System program, the four pages above
 its place; then those of the others it stood behind. -/
 def bond : Stm := .all [
-  must 720 (le 14 (at_ countAt)), must 721 (eq ixl (lit bondLen)), signer 722 (acct 0), isSystem 723 (acct 9),
+  must 720 (le 14 (at_ countAt)), apart 725 bondApart, must 721 (eq ixl (lit bondLen)), signer 722 (acct 0), isSystem 723 (acct 9),
   put kPayer (acct 0), put kVault (acct 1), put kRecord (acct 2), isLive vlt, isBonds 724 (acct 7),
-  -- Those that are written and are never one another.
-  apart 725 [(0, 1), (0, 2), (0, 4), (0, 10), (0, 11), (0, 12), (0, 13), (1, 2), (1, 4), (1, 10), (1, 11), (1, 12), (1, 13), (2, 10), (2, 11), (2, 12), (2, 13), (4, 10), (4, 11), (4, 12), (4, 13),
-    (10, 11), (10, 12), (10, 13), (11, 12), (11, 13), (12, 13)],
+  notOurs 719 (acct 5), notOurs 719 (acct 7),
   .call fEpochs, put kNew 1, .unless (ne (other32 rec_ pid aOwner 0) 0) <| put kNew 0,
   .unless (ne (at_ kNew) 1) <| .all [
     -- The vault's entries alone need no producer.
-    must 726 (ne (w1 vlt (sf vEntries)) 1), nextPlace, putName 0 "SSQSTAKE",
-    create (acct 0) rec_ [(lit (nameAt 0), 8), (vlt + lit aKey, 32), (acct 0 + lit aKey, 32)] (lit stakerLen),
+    must 726 (ne (w1 vlt (sf vEntries)) 1), must 726 (eq (acct 3) (acct 2)), nextPlace, putName 0 "SSQSTAKE",
+    create (acct 0) rec_ [(lit (nameAt 0), 8), (vlt + lit aKey, 32), (acct 0 + lit aKey, 32)] (lit stakerLen), must 726 (eq (w8 rec_ aLen) (lit stakerLen)),
     .st .b8 rec_ (sf 0) (.lit stakerTag), copy 32 rec_ (acct 0) (sf sKey) aKey, .st .b4 rec_ (sf sPlace) (at_ kPlace), .st .b8 rec_ (sf sSince) slotNow,
     copy 32 rec_ (acct 0) (sf sTo) aKey, .st .b8 rec_ (sf sToSince) slotNow, .st .b8 rec_ (sf sBegun) (at_ kNext), .st .b8 rec_ (sf sStoodBegun) (at_ kNext)],
   .unless (ne (at_ kNew) 0) <| .all [isStaker rec_, .call fClear, put kPlace (w4 rec_ (sf sPlace))],
@@ -385,22 +400,23 @@ def bond : Stm := .all [
   -- Where it goes back to: tokens of the mint, not the vault's.
   isKey 729 (acct 6) aOwner tokenKey, must 731 (eq (w8 (acct 6) aLen) 165), same 732 32 (acct 6) vlt aData (sf vMint), must 733 (eq (w1 (acct 6) (aData + 108)) 1), otherKey 734 (acct 6) (acct 7),
   put kAmount (w8 ixd iAmount), put kLeft (w8 rec_ (sf sBonded)), weigh rec_, standing,
-  .unless (ne (at_ kNew) 0) <| .all [apart 725 [(0, 3), (1, 3), (3, 10), (3, 11), (3, 12), (3, 13)], stand (acct 3) (at_ kLeft) 0],
+  .unless (ne (at_ kNew) 0) <| stand (acct 3) (at_ kLeft) 0,
   copy 32 rec_ ixd (sf sVrf) iVrf, copy 32 rec_ (acct 6) (sf sPayout) aKey,
   must 735 (le (at_ kAmount) (.lit 0xffffffffffffffff - w8 rec_ (sf sBonded))), .st .b8 rec_ (sf sBonded) (w8 rec_ (sf sBonded) + at_ kAmount),
   -- A stake is the least or more. One that has none left, or all of it on the way out, may name only.
   .unless (.mk .ge (w8 rec_ (sf sBonded)) (field vlt vMinBond)) <| must 736 (eq (.bin .or (at_ kNew) (.bin .or (at_ kAmount) (w8 rec_ (sf sBonded)))) 0),
   put kHolder (acct 4), put kTo (ixd + lit iTo), put kJoins 1, put kWas 0, put kIs (w8 rec_ (sf sBonded)), .call fStand, must 737 (eq (at_ kCounted) 1),
+  .unless (eq (at_ kAmount) 0) <| token tTransfer (acct 5) (acct 7) (acct 0) (at_ kAmount) false,
   pages 10 1,
-  .unless (eq (at_ kAmount) 0) <| apart 725 [(1, 5), (2, 5), (4, 5), (5, 7)] ++ token tTransfer (acct 5) (acct 7) (acct 0) (at_ kAmount) false,
   .unless (ne (at_ kNew) 1) <| takePlace (acct 10),
   enter 10 (at_ kLeft) (w8 rec_ (sf sBonded))]
 
+def unbondKs : List Nat := [1, 2, 3, 4, 5, 6, 7]
+def unbondApart := pairs unbondKs [2, 3]
 /-- Some or all of a stake leaves the table, and stays at risk until no epoch is drawn with it any more and then for the vault's window. Data: the amount. Accounts: staker (signer), vault, its record, that of the
 staker it stands behind, its four pages, and the accounts of the others it stood behind. -/
 def unbond : Stm := .all [
-  must 740 (le 8 (at_ countAt)), must 741 (eq ixl 9), put kVault (acct 1), put kRecord (acct 2), isVault vlt,
-  apart 742 [(1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (2, 4), (2, 5), (2, 6), (2, 7), (3, 4), (3, 5), (3, 6), (3, 7), (4, 5), (4, 6), (4, 7), (5, 6), (5, 7), (6, 7)],
+  must 740 (le 8 (at_ countAt)), apart 742 unbondApart, must 741 (eq ixl 9), put kVault (acct 1), put kRecord (acct 2), isVault vlt,
   isStaker rec_, .call fClear, signer 743 (acct 0), same 743 32 rec_ (acct 0) (sf sKey) aKey,
   .call fEpochs, put kAmount (w8 ixd iAmount), put kPlace (w4 rec_ (sf sPlace)), weigh rec_, standing,
   put kLeft (w8 rec_ (sf sBonded)), must 744 (ne (at_ kAmount) 0), must 744 (le (at_ kAmount) (at_ kLeft)),
@@ -412,16 +428,18 @@ def unbond : Stm := .all [
   releasedAfter, .st .b8 rec_ (sf sRelease) (at_ kUntil),
   pages 4 0, enter 4 (at_ kLeft) (w8 rec_ (sf sBonded))]
 
+def releaseKs : List Nat := [0, 1, 2, 3, 4, 6]
+def releaseApart := pairs releaseKs []
 /-- What waited out its window goes to the account that the staker named, whoever sends this. One without a stake gives its place up, and has the rent of its record back. Accounts: staker, vault, its record, the
 account it named, the vault's tokens, token program, the page of leaves above its place, and the accounts of those it stood behind. -/
 def release : Stm := .all [
-  must 750 (le 7 (at_ countAt)), must 751 (eq ixl 1), put kVault (acct 1), put kRecord (acct 2), isVault vlt, apart 752 [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)],
+  must 750 (le 7 (at_ countAt)), apart 752 releaseApart, must 751 (eq ixl 1), put kVault (acct 1), put kRecord (acct 2), isVault vlt, notOurs 749 (acct 3), notOurs 749 (acct 4),
   isStaker rec_, .call fClear, same 753 32 rec_ (acct 0) (sf sKey) aKey, same 754 32 rec_ (acct 3) (sf sPayout) aKey, isBonds 755 (acct 4),
   put kAmount (w8 rec_ (sf sUnbonding)), must 756 (eq (w1 rec_ (sf sConvicted)) 0), need 757 [ne (at_ kAmount) 0, eq (w8 rec_ (sf sBonded)) 0],
   clock, must 758 (lt (w8 rec_ (sf sRelease)) slotNow), .st .b8 rec_ (sf sUnbonding) 0,
   .unless (eq (at_ kAmount) 0) <| token tTransfer (acct 4) (acct 3) vlt (at_ kAmount) true,
   .unless (ne (w8 rec_ (sf sBonded)) 0) <| .all [
-    apart 752 [(0, 6), (1, 6), (2, 6)], put kPlace (w4 rec_ (sf sPlace)), put kMake 0, page 0 (acct 6), giveUp (acct 6), close rec_ (acct 0)]]
+    put kPlace (w4 rec_ (sf sPlace)), put kMake 0, page 0 (acct 6), giveUp (acct 6), close rec_ (acct 0)]]
 
 /-! ## What was signed -/
 
@@ -466,7 +484,7 @@ def leftThen : Stm :=
   .all [
     put kLeft (field vlt vStaked),
     .unless (.mk .ge (at_ kTable) (field vlt vEpochs)) <| .all [
-      must 761 (le (field vlt vEpochs - at_ kTable) 4), put kLeft (w8 (vlt + i * 40) (sf (vSnaps + 32))), put kN (w8 (vlt + .bin .lsh i 3) (sf vConvicted)),
+      must 761 (le (field vlt vEpochs - at_ kTable) 4), put kLeft (w8 (vlt + times40 i) (sf (vSnaps + 32))), put kN (w8 (vlt + .bin .lsh i 3) (sf vConvicted)),
       must 762 (le (at_ kN) (at_ kLeft)), put kLeft (at_ kLeft - at_ kN)]]
 
 /-- The key at `kPrev` is below the one of the record, by its bytes from the first on. -/
@@ -587,11 +605,13 @@ def falseStrip : Stm :=
       copy 48 (lit kLeaf) (lit lanes), put kPath (at_ kPath + 48), put kI (at_ kI + 1)]) (lt (at_ kI) (at_ kCount)),
     same 835 48 (lit kLeaf) a 0 64]
 
+def slashKs : List Nat := [0, 1, 2, 3, 4, 5, 8, 9, 10, 11]
+def slashApart := pairs slashKs [1, 2]
 /-- A staker is convicted of what it signed (`judge`): all it has at risk is taken, nine tenths of it burnt. For two statements, with the one that they follow and the epoch of a table that measures what follows
 it, the staker is found liable for that table, once for each, one that is convicted already too. Data: which instruction has the signatures, then for a strip the leaf and its path, or for two statements that one and
 that epoch. Accounts: vault, its record, that of the staker it stands behind, the vault's tokens, their mint, the bounty's, token program, instructions sysvar, its four pages. -/
 def slash : Stm := .all [
-  must 840 (eq (at_ countAt) 12), must 841 (le 2 ixl), put kVault (acct 0), put kRecord (acct 1), isVault vlt, isStaker rec_, spends 3,
+  must 840 (eq (at_ countAt) 12), apart 845 slashApart, must 841 (le 2 ixl), put kVault (acct 0), put kRecord (acct 1), isVault vlt, isStaker rec_, spends 3,
   put wSys (acct 7), .all (signatures 1), must 842 (ne (at_ wCount) 0), .loop heard (lt (at_ wI) (at_ wCount)), .call fEpochs,
   put kTable 0,
   .unless (ne (at_ wCount) 2) <| .all [
@@ -601,19 +621,18 @@ def slash : Stm := .all [
   must 843 (le (w8 rec_ (sf sBonded)) (.lit 0xffffffffffffffff - w8 rec_ (sf sUnbonding))), put kAmount (w8 rec_ (sf sBonded) + w8 rec_ (sf sUnbonding)),
   need 844 [ne (at_ kAmount) 0, eq (at_ kTable) 1],
   .unless (ne (w1 rec_ (sf sConvicted)) 0) <| .all [
-    apart 845 [(0, 1), (0, 2), (0, 8), (0, 9), (0, 10), (0, 11), (1, 8), (1, 9), (1, 10), (1, 11), (2, 8), (2, 9), (2, 10), (2, 11), (8, 9), (8, 10), (8, 11), (9, 10), (9, 11), (10, 11)],
-    .unless (eq (at_ kAmount) 0) <| apart 845 [(0, 3), (0, 4), (0, 5), (1, 3), (1, 4), (1, 5)],
     put kPlace (w4 rec_ (sf sPlace)), pages 8 0, .call fSpend,
     put kLeft (w8 rec_ (sf sBonded)), weigh rec_, stand (acct 2) (at_ kLeft) 0,
     .st .b1 rec_ (sf sConvicted) 1, .st .b8 rec_ (sf sConvictedIn) 0, .unless (eq (at_ kNext) 0) <| .st .b8 rec_ (sf sConvictedIn) (at_ kNext - 1),
     .st .b8 rec_ (sf sBonded) 0, .st .b8 rec_ (sf sUnbonding) 0,
-    enter 8 (at_ kLeft) 0, giveUp (acct 8),
+    giveUp (acct 8), enter 8 (at_ kLeft) 0,
     -- What it weighed in each table that the vault keeps is no part of what a certificate by it is measured against.
+    put kN (field vlt vEpochs),
     .all <| (List.range 4).map fun i =>
-      let e : E := .bin .and (field vlt vEpochs - lit (i + 1)) 3
+      let e : E := .bin .and (at_ kN - lit (i + 1)) 3
       let at_e : E := vlt + .bin .lsh e 3
       let w : E := w8 (rec_ + .bin .lsh e 3) (sf sWeights)
-      .unless (lt (field vlt vEpochs) (lit (i + 1))) <| .all [
+      .unless (lt (at_ kN) (lit (i + 1))) <| .all [
         must 846 (le w (.lit 0xffffffffffffffff - w8 at_e (sf vConvicted))), .st .b8 at_e (sf vConvicted) (w8 at_e (sf vConvicted) + w)]],
   .unless (ne (at_ kTable) 1) <|
     let i : E := w8 rec_ (sf sConvictedIn) - at_ kEpoch
@@ -621,16 +640,16 @@ def slash : Stm := .all [
       must 847 (le (at_ kEpoch) (w8 rec_ (sf sConvictedIn))), must 847 (lt i 4), must 848 (eq (.bin .and (.bin .rsh (w1 rec_ (sf sLiable)) i) 1) 0),
       must 849 (ne (w8 (rec_ + .bin .lsh (.bin .and (at_ kEpoch) 3) 3) (sf sWeights)) 0), .st .b1 rec_ (sf sLiable) (.bin .or (w1 rec_ (sf sLiable)) (.bin .lsh 1 i))]]
 
+def shareKs : List Nat := [0, 1, 3, 4, 5, 6, 8, 9, 10, 11]
+def shareApart := pairs shareKs [1, 3]
 /-- What stood behind a staker in a table by which it signed two statements of one number is taken from the stake that stood there, of what is in the table first (`Vault.take`). Accounts: vault, the record of the
 stake, that of the convicted staker, that of whom the stake stands behind now, the vault's tokens, their mint, the bounty's, token program, and the four pages above the stake's place. -/
 def share : Stm := .all [
-  must 850 (eq (at_ countAt) 12), must 851 (eq ixl 1), put kVault (acct 0), put kRecord (acct 1), isVault vlt, spends 4, isStaker (acct 2), isStaker rec_,
+  must 850 (eq (at_ countAt) 12), apart 853 shareApart, must 851 (eq ixl 1), put kVault (acct 0), put kRecord (acct 1), isVault vlt, spends 4, isStaker (acct 2), isStaker rec_,
   .call fEpochs, weigh rec_, put kGuilty (acct 2), .call fOwed, must 852 (ne (at_ kOwed) 0), put kAmount (at_ kOwed),
-  apart 853 [(0, 1), (0, 4), (0, 5), (0, 6), (1, 2), (1, 4), (1, 5), (1, 6)],
   put kLeft (w8 rec_ (sf sBonded)), put kTaken (at_ kAmount), .unless (le (at_ kAmount) (at_ kLeft)) <| put kTaken (at_ kLeft), put kFound (at_ kLeft - at_ kTaken),
   .call fSpend,
   .unless (eq (at_ kFound) (at_ kLeft)) <| .all [
-    apart 853 [(0, 3), (0, 8), (0, 9), (0, 10), (0, 11), (1, 8), (1, 9), (1, 10), (1, 11), (3, 8), (3, 9), (3, 10), (3, 11), (8, 9), (8, 10), (8, 11), (9, 10), (9, 11), (10, 11)],
     stand (acct 3) (at_ kLeft) (at_ kFound), releasedAfter, .unless (le (at_ kUntil) (w8 rec_ (sf sRelease))) <| .st .b8 rec_ (sf sRelease) (at_ kUntil)],
   -- The stake that stood elsewhere, or then, is the same stake: that much less is owed for it.
   .all <| (List.range 4).map fun i =>

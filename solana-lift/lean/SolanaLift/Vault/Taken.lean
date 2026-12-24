@@ -94,10 +94,10 @@ theorem main_goes {x : Nat × Stm} (hx : x ∈ handlers) (walk : ∃ N, ∀ n, N
   obtain ⟨i, hi, e⟩ := List.getElem_of_mem hx
   have at_i : handlers[i]? = some x := by rw [List.getElem?_eq_getElem hi, e]
   have fn : statements[fHandlers + i]? = some x.2 := by
-    rw [show statements = [main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions ++ handlers.map (·.2) from rfl,
-      List.getElem?_append_right (by show 71 ≤ fHandlers + i; simp only [fHandlers]; omega), List.getElem?_map,
-      show fHandlers + i - ([main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions).length = i from by
-        show fHandlers + i - 71 = i; simp only [fHandlers]; omega, at_i]; rfl
+    rw [show statements = [main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions ++ Stakers.functions ++ handlers.map (·.2) from rfl,
+      List.getElem?_append_right (by show 82 ≤ fHandlers + i; simp only [fHandlers]; omega), List.getElem?_map,
+      show fHandlers + i - ([main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions ++ Stakers.functions).length = i from by
+        show fHandlers + i - 82 = i; simp only [fHandlers]; omega, at_i]; rfl
   have cut : handlers.zipIdx = (handlers.take i).zipIdx ++ (x, i) :: (handlers.drop (i + 1)).zipIdx (i + 1) := by
     have : handlers = handlers.take i ++ x :: handlers.drop (i + 1) := by
       conv => lhs; rw [← List.take_append_drop i handlers, List.drop_eq_getElem_cons hi, e]

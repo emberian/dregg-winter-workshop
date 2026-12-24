@@ -6,6 +6,7 @@ import SolanaLift.Vault.OpenKept
 import SolanaLift.Vault.PaidKept
 import SolanaLift.Vault.ProgramLife
 import SolanaLift.Vault.SettledKept
+import SolanaLift.Vault.StakersKept
 import SolanaLift.Shown.Foot
 import SolanaLift.Vault.TokensKept
 import SolanaLift.Vault.ToldKept
@@ -557,7 +558,7 @@ end
 theorem sorts : ∀ x ∈ handlers, (∃ v, (x.1, v) ∈ onVault) ∨ x = (Life.opOpen, Life.open_) ∨ x = (Settle.opCheckClose, Settle.checkClose) ∨ x = (Settle.opTakeCheck, Settle.take) ∨ x = (Crossing.opBack, Crossing.back) ∨ x = (Shown.opProgram, Shown.program) ∨ x ∈ Shown.handled := by
   intro x hx
   simp only [handlers, List.mem_cons] at hx
-  rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | hx
+  rcases hx with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | hx
   all_goals first
     | exact .inr (.inl rfl)
     | exact .inr (.inr (.inl rfl))
@@ -877,7 +878,7 @@ theorem every_handler (nb : ¬ Broken turbo Q) : Handled (WasTold K) K Q N where
   kept {S} T Y hK vault {op v s} hv hs ne := by
     have at_ : ∀ {k : Nat}, (op, k) ∈ onVault → v = k := fun h => one_vault _ hv _ h rfl
     simp only [handlers, List.mem_cons, Prod.mk.injEq] at hs
-    rcases hs with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | hs
+    rcases hs with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | hs
     · exfalso; exact absurd rfl ((by decide : ∀ x ∈ onVault, x.1 ≠ Life.opOpen) _ hv)
     · obtain rfl := at_ (k := 1) (by decide); handler (deposit_kept T Y)
     · exfalso; exact ne rfl
@@ -905,6 +906,12 @@ theorem every_handler (nb : ¬ Broken turbo Q) : Handled (WasTold K) K Q N where
     · obtain rfl := at_ (k := 0) (by decide); handler (read_kept T Y)
     · obtain rfl := at_ (k := 1) (by decide); handler (mover_kept T Y)
     · obtain rfl := at_ (k := 3) (by decide); handler (fetch_kept T Y)
+    · obtain rfl := at_ (k := 1) (by decide); handler (Stakers.bond_kept T Y)
+    · obtain rfl := at_ (k := 1) (by decide); handler (Stakers.unbond_kept T Y)
+    · obtain rfl := at_ (k := 1) (by decide); handler (Stakers.release_kept T Y)
+    · obtain rfl := at_ (k := 0) (by decide); handler (Stakers.slash_kept T Y)
+    · obtain rfl := at_ (k := 0) (by decide); handler (Stakers.certify_kept T Y)
+    · obtain rfl := at_ (k := 0) (by decide); handler (Stakers.share_kept T Y)
     · exfalso; exact absurd rfl ((by decide : ∀ x ∈ onVault, x.1 ≠ Shown.opProgram) _ hv)
     · exfalso; exact absurd (List.mem_map_of_mem (f := (·.1)) hs) ((by decide : ∀ x ∈ onVault, x.1 ∉ Shown.handled.map (·.1)) _ hv)
 

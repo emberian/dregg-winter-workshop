@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.RecordsKept
+import SolanaLift.Vault.Stages
 import SolanaLift.Vault.ToldKept
 
 /-!
@@ -143,29 +144,6 @@ theorem legs_told (T : Tidy' S) (Y : SystemDoes S) {J : List Join} {j : Join} {n
       obtain ⟨o', ho', ε2, e', es, m', b1, b2, b3, rest⟩ := legs_told T Y hj tl ps e (List.all_eq_true.mp tt o hf) H1 (gd.grows G) l1 v1 r2
       exact ⟨o', List.mem_flatten.2 ⟨z, hz, ho'⟩, ε2, e', es, m', b1.trans G.base, b2.trans G.ext, b3.trans G.g0, rest⟩
     · cases h
-
-/-- What a handler may take for granted of the memory that it begins with. -/
-theorem ground (B : Began g0 g c A L D l) {K : List Nat} (lt : ∀ i ∈ K, i < c) : Ground ⟨baseOf A D l, extOf L, fun _ => 0, g⟩ (regionsOf K who) := by
-  have few := B.walked.few
-  refine ⟨fun r hr h1 h2 => ?_, fun r hr h1 h2 => ?_⟩
-  · rcases mem_regionsOf.1 hr with rfl | rfl | rfl | ⟨i, hi, -, rfl⟩
-    · omega
-    · simp [rData] at h2
-    · simp [rProg] at h2
-    · have := lt i hi
-      show aData + ((g.load .b8 (.ofNat (baseOf A D l (i + 1) + aLen))).getD 0).toNat ≤ extOf L (i + 1)
-      rw [base_acct (by omega), show g.load .b8 (.ofNat (A i + aLen)) = some (.ofNat (L i)) from B.walked.walk.len i (by omega)]
-      have := B.walked.walk.most i (by omega); simp only [maxLen] at this
-      rw [Option.getD_some, lit_toNat (by omega)]
-      unfold extOf rData rProg; rw [ite_eq_right (by omega)]
-      show aData + L i ≤ aData + L i + growth; omega
-  · rcases mem_regionsOf.1 hr with rfl | rfl | rfl | ⟨i, hi, -, rfl⟩
-    · omega
-    · simp [rData] at h2
-    · simp [rProg] at h2
-    · have := lt i hi
-      show input ≤ baseOf A D l (i + 1)
-      rw [base_acct (by omega)]; have := B.walked.walk.low i (by omega); omega
 
 theorem begins_tight {K : List Nat} {n : Nat} : Trail.tight ⟨⟨beginsAt K who n, [], []⟩, []⟩ = true := by
   simp only [Trail.tight, Sym.scoped, beginsAt, begins, List.all_cons, List.all_nil, List.all_map, Bool.and_true, Bool.and_eq_true]

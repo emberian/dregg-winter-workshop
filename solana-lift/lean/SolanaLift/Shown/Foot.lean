@@ -60,7 +60,7 @@ theorem calls_fine {low : Nat} (hl : (functions.all fun s => s.safe known headLe
   · obtain ⟨i, rfl⟩ : ∃ i, f = 12 + i := ⟨f - 12, by simp only [fBase] at h1; omega⟩
     have lt : i < functions.length := by simp only [fBase] at h2; omega
     refine ⟨functions[i], ?_, .inl (List.all_eq_true.mp hl _ (List.getElem_mem lt))⟩
-    rw [show statements = ([main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts) ++ (functions ++ handlers.map (·.2)) by simp only [statements, List.append_assoc],
+    rw [show statements = ([main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts) ++ (functions ++ (Vault.Stakers.functions ++ handlers.map (·.2))) by simp only [statements, List.append_assoc],
       List.getElem?_append_right (by show 12 ≤ 12 + i; omega), show 12 + i - ([main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts).length = i by
         show 12 + i - 12 = _; omega, List.getElem?_append_left lt, List.getElem?_eq_getElem lt]
 

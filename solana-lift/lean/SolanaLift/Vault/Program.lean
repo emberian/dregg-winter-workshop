@@ -2,6 +2,7 @@
 import SolanaLift.Vault.Calls
 import SolanaLift.Vault.OrderFill
 import SolanaLift.Vault.Settle
+import SolanaLift.Vault.Stakers
 import SolanaLift.Shown.Program
 import SolanaLift.Vault.Tokens
 
@@ -26,15 +27,17 @@ def handlers : List (Nat × Stm) :=
   (Crossing.opTake, Crossing.take) :: (Crossing.opSeal, Crossing.seal_) :: (Crossing.opLand, Crossing.land) :: (Crossing.opBack, Crossing.back) ::
   (Crossing.opEscape, Crossing.escape) :: (Crossing.opReclaim, Crossing.reclaim) ::
   (Calls.opRead, Calls.read) :: (Calls.opMover, Calls.mover) :: (Tokens.opFetch, Tokens.fetch) ::
+  (Stakers.opBond, Stakers.bond) :: (Stakers.opUnbond, Stakers.unbond) :: (Stakers.opRelease, Stakers.release) :: (Stakers.opSlash, Stakers.slash) :: (Stakers.opCertify, Stakers.certify) ::
+  (Stakers.opShare, Stakers.share) ::
   (Shown.opProgram, Shown.program) :: Shown.handled
 
 /-- What more than one handler calls, or is long. -/
 def parts : List Stm := [Crossing.sealedIn, Crossing.landedF, Crossing.accountF, Crossing.exitRootF, Settle.spanF, countF]
 
-/-- How many functions there are before those of the claims, which call theirs by these numbers. -/
+/-- How many functions there are before those of the claims, which call theirs by these numbers; and before the handlers, with those of the claims and of the stakers. -/
 def fShared := 12
-def fHandlers := 71
-example : fShared = Shown.fBase ∧ fHandlers = fShared + Shown.functions.length := by decide
+def fHandlers := 82
+example : fShared = Shown.fBase ∧ Stakers.fQuot = fShared + Shown.functions.length ∧ fHandlers = Stakers.fQuot + Stakers.functions.length := by decide
 
 def tagAt := heap + 1176
 
@@ -43,6 +46,6 @@ def main : Stm := .all <| [accounts, must 7 (ne ixl 0), put tagAt (w1 ixd)] ++
   [need 8 (handlers.map fun (op, _) => eq (at_ tagAt) (lit op))]
 
 /-- The functions, by their numbers. -/
-def statements : List Stm := [main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions ++ handlers.map (·.2)
+def statements : List Stm := [main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions ++ Stakers.functions ++ handlers.map (·.2)
 
 end SolanaLift.Vault

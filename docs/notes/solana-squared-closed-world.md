@@ -34,14 +34,14 @@ SHA-256 of the vault, the kind and the number; a proof that Solana took had coin
 
 | Premise | It says | Who meets it, or what is missing |
 |---|---|---|
-| `emitted` | the deployed program is the one that Lean writes | **False of Devnet today.** The check of a binary proof and most claims are written in Lean since 24 December, in `NodeProgram` and without a theorem of what they mean; the stakers' instructions and the newer ways out have none either. Then a deployment |
+| `emitted` | the deployed program is the one that Lean writes | **False of Devnet today.** The check of a binary proof and most claims are written in Lean since 24 December, in `NodeProgram` and without a theorem of what they mean; the newer ways out have none either. Then a deployment |
 | `life` | what happened on Solana is a `Life` of the program | `Life` has the accounts in one buffer, and Solana hands them over as regions of their own. What succeeds there succeeds in one buffer and leaves the same (`Layout.instructions_today_are_the_older_ones`, but for what it leaves out by name). A transaction that does not name the program leaves its accounts alone (`Whole.left_alone`). Missing: that a run inside a transaction is a `Turn`, that nobody makes an account at a vault's address, the end of a slot, and that the program's file stays |
 | `one`, `system`, `program_` | the runtime derives one address for one record; the System program's address, which is 32 zeros, is no record's, and is not the program's | the first about Agave, and `OneRuntime` does it; the second is open for good: it would be an input of SHA-256 with that digest |
 | `few`, `soon`, `accounts` | fewer than 2^36 runs; a slot below 2^62; accounts have all their bytes, no more than 16 MB, and nobody has 2^62 lamports | bounds on Solana, and stay |
 | `up` | Solana goes on, and its calls do what they are for: they hash, derive addresses, tell the slot and the rent, copy, and make accounts | about Agave. Compared with the source of 4.3.2, and `Vault/OneRuntime` is a runtime that does all of it at once |
 | `genesis` | the vault was opened over the root of a ledger in which nobody has anything | a fact of each vault, that anybody can compute from its first transaction. Not computed in Lean for the one on Devnet |
 | `shown` | the program changes the root, the inbox or the exits only when it was shown a last proof of just that | open. The program's half: `SETTLE` compares the check with the header and the vault, but no theorem says that a finished check ran `AcceptsH`. The proof's half: that the last proof's commitment opens to one table. A vault that names no step ledger settles on its committee's word and does not have this |
-| `certified` | and only to the state of a certified block | open. No theorem says that the account of a certificate is a quorum of `Samasika`'s stakers |
+| `certified` | and only to the state of a certified block | open. `CERTIFY` goes through only with signatures over the statement by stakers of the vault, in the order of their keys, behind whom stood more than two thirds of what is left of the table (`Vault/StakersCertify.vault_certifies`); where the accounts tell the history of the stakes, that is `Certify.Takes` and a quorum (`Vault/StakersTakes`). Missing: that they do, and that `SETTLE` settles only what was certified |
 | `carried` | a message that Solana carries out for a claim is a transaction of Solana's, on the ledger's accounts, of a packet whose signatures were checked | open. The claims' run is a program of its own, compared with the runtime in tests |
 | `third` | at most a third of each table's stake is off the rules | the assumption on people, and stays |
 | `votes`, `signs` | the others vote and sign by the rules | the node's to keep, which has no definition in Lean |
@@ -78,8 +78,8 @@ the program is a port that the model's instructions led to (`Boundary.Since`), a
 is zero: among the blocks that the ledger's own hash was asked of (`Broken`), or among what was hashed for one claim of that life (`Met`). `every_vault_is_solvent` draws from it that a vault has what it owes and pays
 nothing twice.
 
-`handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction that is added there and nowhere else fails the file. Twenty-four instructions have a vault. `OPEN` begins one
-(`open_port`), and each of the other twenty-three has a theorem (`every_handler`): from true records a run is one move of the model, or none, and leaves all the vault's records true (`Kept`). Three have none
+`handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction that is added there and nowhere else fails the file. Thirty instructions have a vault. `OPEN` begins one
+(`open_port`), and each of the other twenty-nine has a theorem (`every_handler`): from true records a run is one move of the model, or none, and leaves all the vault's records true (`Kept`). Three have none
 (`ProgramLife`), one makes the record of a sealed program (`Shown.program_foot`), and eighteen are on an account of claims, in which L1 establishes what a batch's proof leaves to be claimed (`Shown.handled`, `Shown.handled_foot`). Each says what its run did to every account that it was given (`Vault/Foot`, `Did`), and that is enough for the records of every other vault (`did_spares`).
 
 Nothing is taken for granted of what a record or a check says. A handler is run on symbols to its end (`Vault/Sweep`), through its loops, writes at an index and accounts of a size that is not known before, and
@@ -208,7 +208,7 @@ name Lean's. A test of `lean_vault` lays the settled state out by hand and gives
 
 ## What no statement covers
 
-* **The program that a node's own L1 runs** (`SolanaLift.Vault.NodeProgram`) is the emitted one with more instructions: stakers, written bytes, consent by a one-time key and the ways out for accounts of
+* **The program that a node's own L1 runs** (`SolanaLift.Vault.NodeProgram`) is the emitted one with more instructions: written bytes, consent by a one-time key and the ways out for accounts of
   keys. Those have no theorem, so none is about that program as a whole. It is tested: beside the Rust program by `node::` and `out::` of `tests/lean_vault`, and under `solana-squared-node`, where a
   committee's vault is opened, settled, paid out of, handed over and slashed, and five producers certify their chain on it.
 * **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. It runs against the build that is deployed for all but `TAKE`, by which a batch settles on a
@@ -221,7 +221,7 @@ name Lean's. A test of `lean_vault` lays the settled state out by hand and gives
   the instructions of `the_closed_world`: whatever is sent, a run of one, the interpreter of a program's bytecode among them, writes the heap and the claims account behind its name and leaves every other account as it was
   (`Shown.handled_foot`). And no other instruction, and nothing else that happens on Solana, makes such an account or writes one: at each moment of a life its data is what a run of one of these left
   (`ProgramWorld.claims_are_of_runs`). What the instructions put there is proved of one. The first piece of that: the hash of a framed message that the handlers compute is TurboSHAKE256 of its bytes (`Vault/AbsorbSound`). Then: a run of `CLAIMS_PROVED` chains the claim of the
-  leg that `finds` finds from its data, and only beside a check that came to its end, of that leg's statement, under the sealed key that the account's key is the digest of (`Shown.proved_says`, `proved_finds`). That the others chain what `finds` finds is tested against the Rust program. `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
+  leg that `finds` finds from its data, and only beside a check that came to its end, of that leg's statement, under the sealed key that the account's key is the digest of (`Shown.proved_says`, `proved_finds`). That the others chain what `finds` finds is tested against the Rust program. `STAKER_*` and `CERTIFY` are in the table (`Vault/Stakers`): each leaves the vault's port and all its records as they were (`Vault/StakersKept`).
 * **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that what else happens on Solana is what `Life.other` allows. Of a transaction that does not name the
   program the second is a theorem (`Whole.left_alone_laid`, from `Svm.SlotBank.commit_foreign`): its accounts keep their data and owner and have no less. Of what happens in a transaction beside the program's own run, and
   at the end of a slot, it is not proved.
@@ -252,4 +252,4 @@ name Lean's. A test of `lean_vault` lays the settled state out by hand and gives
 * **The node**, which has no definition in Lean: what it puts in a batch, when, and what it tells L1. Both defects of the settlement were there or in what it assumed. That includes the
   hand-over: `CommitteeHandover` says what a quorum's signatures of the next entry do, and that honest members who are up give theirs is the program's to do. The nodes of the public network did it on 23 December.
 * **The web app, the wallet, the faucet and the front.**
-* **Stakers**: their certificates are in the vault's Rust alone; `Samasika` proves the rule of the chain and not that the program applies it.
+* **Stakers**: that their instructions harm no vault is proved (`Vault/StakersKept`), and that `CERTIFY` goes through only with a certificate (`Vault/StakersCertify`). Not proved is that a bond, a conviction and a share change the accounts as `Samasika.Certify.Seats.move` says (`Speaks`, in `Vault/StakersTakes`).
