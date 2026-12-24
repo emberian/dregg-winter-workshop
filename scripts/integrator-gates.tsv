@@ -419,6 +419,8 @@ ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks_the_proof_of_a_hun
 ssq26-l1-claims	panzk-zkvm	lib	-	solana_squared::step::l1_claims::	light	-	--nocapture
 ssq26-l1-claims	dsig-solana-wire	lib	std	wind_out::	light	-	-
 ssq-child-ledgers	dsig-solana-wire	lib	std	claim_run::child::	light	-	-
+ssq-child-ledgers	panzk-zkvm	lib	-	solana_squared::step::child::	light	-	-
+ssq-child-ledgers	solana-squared-node	test:multi_node_e2e	-	ledgers::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture --test-threads=1
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_settles_claims	heavy	-	--nocapture
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_finds_out	heavy	-	--nocapture
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	a_dead_committee	heavy	-	--nocapture

@@ -2,24 +2,27 @@
 //! What shows L1 the claims that a batch's proof leaves.
 //!
 //! A vault that settles by proofs takes nobody's word for a claim: its program establishes each ([`claim_run`]), in an account that `CHECK_SETTLE` reads beside the
-//! check of the proof. An action that would leave a claim L1 cannot establish is refused before it is in a batch ([`crate::book::Env::shows`]), so three kinds are left:
+//! check of the proof. An action that would leave a claim L1 cannot establish is refused before it is in a batch ([`crate::book::Env::shows`]), so four kinds are left:
 //!
 //! * what somebody put into L1's queue and the ledger could not take in: a message, or an account whose place is taken. Anybody can put such an entry there, no batch may leave
 //!   it out, and the claim that it does not stay is one call of the L1 program;
 //! * a leg of an account under an Ed25519 key, by its signature;
 //! * a leg of the account of private notes and of the pool that it trades with ([`claim_run::shielded`]). The program carries the account's rule out itself, in some tens of
-//!   calls, and the owners' proofs are checked beside it, each in an account of the verifier's program that the account's key names ([`SlabCheck`]).
+//!   calls, and the owners' proofs are checked beside it, each in an account of the verifier's program that the account's key names ([`SlabCheck`]);
+//! * a leg of a ledger inside this one ([`crate::below`]), by a check that the vault's program makes of that ledger's own proof, and an account of the claims that it leaves, which are of these
+//!   kinds again ([`ChildCheck`]).
 
-use dsig_solana_wire::bridge_vault::{CLAIMS_CONSENT, CLAIMS_LEG, CLAIMS_NOTES, CLAIMS_NOTES_GO, CLAIMS_POOL, CLAIMS_SPENT, CLAIMS_STUCK, CLAIMS_WRITE};
+use dsig_solana_wire::bridge_vault::{CLAIMS_CHILD, CLAIMS_CONSENT, CLAIMS_LEG, CLAIMS_NOTES, CLAIMS_NOTES_GO, CLAIMS_POOL, CLAIMS_SPENT, CLAIMS_STUCK, CLAIMS_WRITE};
 use dsig_solana_wire::claim_run::{self, Head, Refused, shielded, stuck};
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::prover::ProvedSlab;
 use dsig_solana_wire::semvm::machine;
-use panzk_zkvm::solana_squared::evidence::{Address, Proof};
+use panzk_zkvm::solana_squared::evidence::{Address, Proof, StepChain};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::shielded_amm::checked_stage;
+use panzk_zkvm::solana_squared::step::child;
 use panzk_zkvm::solana_squared::step::claims::Claim;
-use panzk_zkvm::solana_squared::step::l1_claims::{Show, Signed, opening, script};
+use panzk_zkvm::solana_squared::step::l1_claims::{Script, Show, Signed, opening, script};
 use serde::{Deserialize, Serialize};
 
 use crate::book::Env;
@@ -44,6 +47,18 @@ pub struct SlabCheck {
     pub proof: ProvedSlab,
 }
 
+/// The proof of a batch of a ledger inside this one, which the vault's program checks in an account of its own, and what shows the claims that it leaves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildCheck {
+    /// The digest of the proof's key, and what stands for that ledger where a vault's address would.
+    pub under: [u8; 32],
+    pub name: Address,
+    /// The words of its statement, as the check has them when it is finished.
+    pub said: Vec<u64>,
+    pub proof: Vec<u64>,
+    pub claims: Option<Box<Shown>>,
+}
+
 /// The data of `CLAIMS_OPEN` and the calls after it, in the claims' order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
@@ -54,6 +69,7 @@ pub struct Shown {
     pub calls: Vec<Call>,
     /// By the order of the calls that take them.
     pub checks: Vec<SlabCheck>,
+    pub children: Vec<ChildCheck>,
 }
 
 impl From<Shown> for String {
@@ -82,7 +98,12 @@ impl Shown {
             return Ok(None);
         }
         let s = script(&env.world, &env.of, claims, proofs, &Default::default())?;
-        let (mut calls, mut checks) = (Vec::new(), Vec::new());
+        Self::made(env, &env.of, &env.instance, &s).map(Some)
+    }
+
+    /// Of the script `s` for the ledger `of`, which `who` stands for: the vault, or a ledger below.
+    fn made(env: &Env, of: &StepChain, who: &Address, s: &Script) -> Result<Self, String> {
+        let (mut calls, mut checks, mut children) = (Vec::new(), Vec::new(), Vec::new());
         let plain = |data| Call { data, signed: vec![] };
         for (i, show) in s.shows.iter().enumerate() {
             match show {
@@ -102,14 +123,24 @@ impl Shown {
                     // How many it takes is seen by carrying it out.
                     let mut w = vec![0u64; s.space / 8];
                     let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
-                    claim_run::open(h, m, &[0; 32], &env.instance, &opening(&env.world, &env.of, &s)?, 0, |_| None).map_err(|e| format!("the opening of the claims: {e:?}"))?;
+                    claim_run::open(h, m, &[0; 32], who, &opening(&env.world, of, s)?, 0, |_| None).map_err(|e| format!("the opening of the claims: {e:?}"))?;
                     let n = leg.run(h, m, at, begin, verifier, u64::from(LEG_UNITS)).map_err(|e| format!("claim {i}: {e:?}"))?;
                     calls.extend((0..n).map(|_| plain([&[CLAIMS_NOTES_GO][..], &LEG_UNITS.to_le_bytes()].concat())));
+                }
+                Show::Child(b) => {
+                    env.know_key()?;
+                    for (k, piece) in b.told.chunks(PIECE).enumerate() {
+                        calls.push(plain([&[CLAIMS_WRITE][..], &((k * PIECE) as u32).to_le_bytes(), piece].concat()));
+                    }
+                    calls.push(plain([&[CLAIMS_CHILD][..], &(b.told.len() as u32).to_le_bytes()].concat()));
+                    let (check, name) = (env.world.l1_keys.check(&b.under, &b.proof).map_err(|e| format!("claim {i}: {e}"))?, child::stands_for(&b.child));
+                    let claims = b.claims.as_ref().map(|c| Self::made(env, &b.child, &name, c).map(Box::new)).transpose()?;
+                    children.push(ChildCheck { under: b.under, name, said: check[machine::c::LEN..].to_vec(), proof: b.proof.clone(), claims });
                 }
                 _ => return Err(format!("claim {i}: one that L1 is not shown here")),
             }
         }
-        Ok(Some(Shown { space: s.space, opening: opening(&env.world, &env.of, &s)?, calls, checks }))
+        Ok(Shown { space: s.space, opening: opening(&env.world, of, s)?, calls, checks, children })
     }
 
     /// The account of `payer` for `vault` after the opening and after each call, by the program's own code. A signature has to be good. That the proofs of `checks` are is
@@ -127,10 +158,16 @@ impl Shown {
             claim_run::open(h, m, payer, vault, &self.opening, 0, |_| None).map_err(|e| format!("the opening of the claims: {e:?}"))?;
         }
         see(&w);
-        let mut checks = self.checks.iter();
+        let (mut checks, mut children) = (self.checks.iter(), self.children.iter());
         for (i, call) in self.calls.iter().enumerate() {
             let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
             let next = matches!(call.data.first(), Some(&CLAIMS_SPENT)).then(|| checks.next()).flatten();
+            let below = matches!(call.data.first(), Some(&CLAIMS_CHILD)).then(|| children.next()).flatten();
+            if let Some(c) = below {
+                c.run(h, m, call).map_err(|e| format!("call {i} of the claims: {e}"))?;
+                see(&w);
+                continue;
+            }
             run(h, m, call, next).map_err(|e| format!("call {i} of the claims: {e:?}"))?;
             see(&w);
         }
@@ -169,14 +206,27 @@ impl Shown {
             w.u8(p.security_tier);
             w.bytes(&p.proof_bytes);
         }
+        w.u32(self.children.len() as u32);
+        for c in &self.children {
+            w.fixed(&c.under);
+            w.fixed(&c.name);
+            w.u64_slice(&c.said);
+            w.u64_slice(&c.proof);
+            w.opt(c.claims.as_ref(), |w, s| w.bytes(&s.to_bytes()));
+        }
         w.finish()
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        Self::read(b, crate::below::MOST_PROOFS)
+    }
+
+    /// `deep` ledgers may be inside this one.
+    fn read(b: &[u8], deep: usize) -> Option<Self> {
         const MOST: usize = 1 << 16;
         let mut r = BinReader::new(b);
         let (space, opening) = (r.u64()? as usize, r.vec(MOST)?);
-        let mut s = Shown { space: Some(space).filter(|n| n % 8 == 0 && *n <= 10 << 20)?, opening, calls: vec![], checks: vec![] };
+        let mut s = Shown { space: Some(space).filter(|n| n % 8 == 0 && *n <= 10 << 20)?, opening, calls: vec![], checks: vec![], children: vec![] };
         for _ in 0..r.u32()? {
             let mut c = Call { data: r.vec(MOST)?, signed: vec![] };
             for _ in 0..r.u32()? {
@@ -188,7 +238,24 @@ impl Shown {
             let (verifier, vk_digest, statements_root, security_tier) = (r.fixed()?, r.fixed()?, r.fixed()?, r.u8()?);
             s.checks.push(SlabCheck { verifier, proof: ProvedSlab { proof_bytes: r.vec(4 << 20)?, vk_digest, statements_root, batch_count: 1, security_tier } });
         }
+        for _ in 0..r.u32()? {
+            let (under, name, said, proof) = (r.fixed()?, r.fixed()?, r.u64_vec(machine::STATEMENT_WORDS)?, r.u64_vec(1 << 20)?);
+            let claims = r.opt(|r| Self::read(r.slice(64 << 20)?, deep.checked_sub(1)?).map(Box::new))?;
+            s.children.push(ChildCheck { under, name, said, proof, claims });
+        }
         r.is_empty().then_some(s)
+    }
+}
+
+impl ChildCheck {
+    /// Make `call` as the program does, beside the finished check of this proof and the account of what it leaves.
+    fn run(&self, h: &mut Head, m: &mut [u8], call: &Call) -> Result<(), String> {
+        let said = <&[u64; machine::STATEMENT_WORDS]>::try_from(&self.said[..]).map_err(|_| "a statement of another length")?;
+        let told = call.data.get(1..5).ok_or("a call without its data")?;
+        let below = self.claims.as_ref().map(|s| s.whole(&self.name)).transpose()?;
+        let below = below.as_ref().map(|w| claim_run::head(bytes(w)).ok_or("the size of an account of claims")).transpose()?;
+        let told = u32::from_le_bytes(told.try_into().expect("4 bytes")) as usize;
+        claim_run::child::leg(h, m, told, &claim_run::child::finished(&self.under, said), below).map_err(|e| format!("{e:?}"))
     }
 }
 
@@ -220,6 +287,8 @@ pub fn units(call: &Call) -> u32 {
         CLAIMS_STUCK => 440_000,
         CLAIMS_WRITE => 12_000,
         CLAIMS_POOL => 120_000,
+        // Some hundred and fifty blocks where a batch takes in and pays as much as one may.
+        CLAIMS_CHILD => 1_200_000,
         // Digests of a key, a statement of some 90 words, and the op read again.
         _ => 200_000,
     }

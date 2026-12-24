@@ -60,7 +60,9 @@
 //! * a shielded account's asset and pool ([`shielded_amm`](super::shielded_amm)), in a step ledger: the commitment is of its notes,
 //!   and a leg makes notes, spends them, or trades many owners' notes with the public pool by one order;
 //! * a child ledger whose programs are private ([`private_l3`]), in a step ledger: like an instance whose batches are one proof, with
-//!   its claims answered by proofs that do not say what they are of.
+//!   its claims answered by proofs that do not say what they are of;
+//! * a child ledger under keys ([`step::child`](super::step::child)), in a step ledger: a leg is a proof of its batch that L1 checks itself, so it settles where no
+//!   committee's word is taken, and so do its own children in it.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +94,7 @@ use super::private_l3::{self, PrivateLeg};
 use super::shielded_amm::{ShieldedKey, ShieldedLeg};
 use super::shielded_dispatch::{CellKey, CellLeg};
 use super::step::claims::{ClaimBundle, discharge};
+use super::step::child::{self, ChildLeg};
 use super::step::{self, BatchZk, Root};
 use super::vault::{self, Checker, FloorRegistry, VaultProof};
 use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
@@ -321,6 +324,8 @@ pub enum VkDesc {
     Collection(CollectionKey),
     /// A child ledger of private programs, by its [`StepChain::code`].
     PrivateStep(Digest),
+    /// A child ledger under keys, whose batches L1 checks by their own proofs.
+    Child(child::Code),
     /// What a party gives in a step across instances.
     Lane(LaneKey),
     /// What the instance records for others.
@@ -356,6 +361,7 @@ impl VkDesc {
             VkDesc::Shielded(key) => key.digest(),
             VkDesc::Collection(key) => key.digest(),
             VkDesc::PrivateStep(chain) => private_l3::vk_digest(chain),
+            VkDesc::Child(code) => code.digest(),
             VkDesc::Lane(key) => key.digest(),
             VkDesc::Book => atomic::book::key_digest(),
             VkDesc::Bounty(terms) => terms.digest(),
@@ -389,6 +395,7 @@ impl VkDesc {
             | VkDesc::Lane(_)
             | VkDesc::Book
             | VkDesc::PrivateStep(_)
+            | VkDesc::Child(_)
             | VkDesc::Bounty(_)
             | VkDesc::Agile(_) => None,
         }
@@ -465,6 +472,8 @@ pub enum Proof {
     Collection(Box<CollectionLeg>),
     /// A batch of a child ledger of private programs.
     PrivateStep(Box<PrivateLeg>),
+    /// A batch of a child ledger under keys, by the proof of it that L1 checks.
+    Child(Box<ChildLeg>),
     /// A move of what a party gives in a step across instances.
     Lane(Box<LaneLeg>),
     /// An entry of the instance's book.
@@ -1373,6 +1382,8 @@ pub struct World {
     pub checkers: BTreeMap<Digest, Checker>,
     /// The instances whose batches are one proof.
     pub steps: BTreeMap<Digest, StepChain>,
+    /// The keys by which L1 checks proofs of batches.
+    pub l1_keys: child::L1Keys,
     /// The wallets' device keys.
     pub devices: DeviceKeys,
     /// The language models gates ask, by their commitments.
@@ -1802,6 +1813,7 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::PrivateStep(p) if self.name(&private_l3::vk_digest(&p.chain)) == *vk => self.step_ledger().and_then(|_| {
                 p.verify(self.world.step_child(&self.child_id(&st.key), &p.chain)?, st, &self.orders)
             }),
+            Proof::Child(p) if p.code.digest() == *vk => self.step_ledger().and_then(|of| p.verify(self.world, of, vk, st)),
             Proof::Lane(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.check(&of.instance(), st, &self.usage(vk, st))),
             Proof::Book(p) if self.name(&VkDesc::Book.digest()) == *vk => self.step_ledger().and_then(|of| p.check(&of.instance(), st, &self.world.tables)),
             Proof::Filled(f) if self.name(&VkDesc::Signer(f.signer).digest()) == *vk => {

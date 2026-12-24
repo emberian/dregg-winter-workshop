@@ -36,6 +36,7 @@ use panzk_zkvm::solana_squared::shielded_amm::{
     ANCHORS, Buy, Frontier, Hash, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
+use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
 use panzk_zkvm::solana_squared::step::{
     BatchZk, HiddenBatch, Moves, ProvingTape, Root,
@@ -927,6 +928,11 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             key.pieces.iter().for_each(|d| w.fixed(d));
             w.fixed(&key.moving);
         }
+        VkDesc::Child(code) => {
+            w.u8(23);
+            w.u32(code.keys.len() as u32);
+            code.keys.iter().for_each(|k| w.fixed(k));
+        }
         VkDesc::PrivateStep(chain) => {
             w.u8(6);
             w.fixed(chain);
@@ -967,6 +973,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         4 => VkDesc::FissionedPool(read_pool_key(r)?),
         5 => VkDesc::Shielded(read_shielded_key(r)?),
         6 => VkDesc::PrivateStep(r.fixed::<50>()?),
+        23 => VkDesc::Child(Code { keys: (0..r.u32().filter(|n| *n <= 8)?).map(|_| r.fixed()).collect::<Option<_>>()? }),
         20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, pieces: [r.fixed()?, r.fixed()?, r.fixed()?], moving: r.fixed()? }),
         8 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(1 << 8)?)?),
         7 => VkDesc::Bounty(read_bounty_terms(r)?),
@@ -1056,6 +1063,8 @@ fn read_sparse(r: &mut BinReader<'_>) -> Option<Vec<u8>> {
 
 /// The tag of a message's evidence, and of what is written before one that brings accounts up out of a child.
 const MESSAGE: u8 = 7;
+/// The tag of the leg of a ledger below.
+const CHILD: u8 = 41;
 const BROUGHT: u8 = 14;
 
 pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[Hash]) -> Result<(), String> {
@@ -1279,6 +1288,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof, prior_shielded_leaves: &[
             w.u8(23);
             w.bytes(&l.to_bytes());
         }
+        Proof::Child(l) => {
+            w.u8(CHILD);
+            write_child_leg(w, l)?;
+        }
         Proof::Step(p) => {
             w.u8(13);
             w.fixed(&p.chain);
@@ -1374,8 +1387,59 @@ impl AcrossLeg {
     }
 }
 
+/// The leg of a ledger below ([`crate::below`]). What shows its claims are signatures, and legs of the ledgers inside it.
+fn write_child_leg(w: &mut BinWriter, l: &ChildLeg) -> Result<(), String> {
+    w.u32(l.code.keys.len() as u32);
+    l.code.keys.iter().for_each(|k| w.fixed(k));
+    let s = &l.settles;
+    w.root(&s.key);
+    w.u64(s.number);
+    w.u32(s.touched.len() as u32);
+    s.touched.iter().for_each(|k| w.root(k));
+    for x in [&s.deposits, &s.exits] {
+        w.u32(x.len() as u32);
+        x.iter().for_each(|x| w.fixed(&x.to_bytes()));
+    }
+    w.fixed(&l.under);
+    w.u64_slice(&l.proof);
+    w.u32(l.claims.len() as u32);
+    l.claims.iter().for_each(|c| write_claim(w, c));
+    w.u32(l.shown.len() as u32);
+    for p in &l.shown {
+        if !matches!(p, Proof::Signed { .. } | Proof::Child(_)) {
+            return Err("a claim of a ledger below that is no signature's and no ledger's".into());
+        }
+        write_claim_proof(w, p, &[])?;
+    }
+    Ok(())
+}
+
+/// `deep` ledgers may be inside this one.
+fn read_child_leg(r: &mut BinReader<'_>, deep: usize) -> Option<ChildLeg> {
+    fn all<'a, T>(r: &mut BinReader<'a>, most: u32, mut one: impl FnMut(&mut BinReader<'a>) -> Option<T>) -> Option<Vec<T>> {
+        (0..r.u32().filter(|n| *n <= most)?).map(|_| one(r)).collect()
+    }
+    let crossing = |r: &mut BinReader<'_>| Some(Crossing::from_bytes(&r.fixed()?));
+    Some(ChildLeg {
+        code: Code { keys: all(r, 8, BinReader::fixed)? },
+        settles: Settles { key: r.root()?, number: r.u64()?, touched: all(r, 16, BinReader::root)?, deposits: all(r, 64, crossing)?, exits: all(r, 64, crossing)? },
+        under: r.fixed()?,
+        proof: r.u64_vec(1 << 20)?,
+        claims: all(r, 256, read_claim)?,
+        shown: all(r, 256, |r| match *r.0.first()? {
+            0 => read_claim_proof(r),
+            CHILD if deep > 0 => {
+                r.u8()?;
+                read_child_leg(r, deep - 1).map(|l| Proof::Child(Box::new(l)))
+            }
+            _ => None,
+        })?,
+    })
+}
+
 pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
     Some(match r.u8()? {
+        CHILD => Proof::Child(Box::new(read_child_leg(r, crate::below::MOST_PROOFS)?)),
         13 => {
             let (chain, message) = (r.fixed()?, r.vec(65_536)?);
             let called = (0..r.u32().filter(|n| *n <= 64)?).map(|_| r.root()).collect::<Option<_>>()?;
@@ -1901,6 +1965,8 @@ pub enum MempoolAction {
         /// The proof of the child's batch: [`write_batch_zk`].
         batch_hex: String,
     },
+    /// Settle a batch of a ledger inside this one by its own proof, and with it those of the ledgers inside that ([`crate::below`]).
+    SettleBelow(Box<crate::below::Settle>),
     /// Create a `.zolean` floor-protected treasury (`VaultFloor`), at the address of its key and its floor.
     TreasuryCreate {
         owner_pubkey_hex: String,
@@ -2438,6 +2504,8 @@ pub enum RpcRequest {
     GetAccountLightProof { account_key: Root },
     /// `GET /child/<number>`: a child of this ledger with all of its state ([`crate::child::Kept::told`]).
     GetChild { child: u32 },
+    /// A ledger inside this one, by the accounts that lead to it.
+    GetLedger { path: Vec<Root> },
     /// `GET /light/certified/<number>/<account>`: a statement of the stakers with its certificate, and the account in the state that it is of. Whoever is in a step across
     /// instances keeps these from the step's beginning on: they are what it shows the others.
     GetCertifiedAccount { number: u64, account_key: Root },

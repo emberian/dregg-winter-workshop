@@ -1076,6 +1076,12 @@ impl Server {
                     Err(_) => bad("a child's number".into()),
                 };
             }
+            if let Some(p) = path.strip_prefix("/ledger/") {
+                return match p.split('/').take(crate::below::MOST_PROOFS + 1).map(root_of_hex).collect() {
+                    Ok(path) => self.asked(RpcRequest::GetLedger { path }).await,
+                    Err(e) => bad(e),
+                };
+            }
             if let Some((number, key)) = path.strip_prefix("/light/certified/").and_then(|p| p.split_once('/')) {
                 return match (number.parse(), root_of_hex(key)) {
                     (Ok(number), Ok(account_key)) => self.asked(RpcRequest::GetCertifiedAccount { number, account_key }).await,

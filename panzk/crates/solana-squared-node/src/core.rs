@@ -1032,6 +1032,12 @@ impl Common {
         Ok(s.children.get(&n).unwrap_or(&none).told(&c, net(&a.holds(), NATIVE) as u64))
     }
 
+    /// A ledger inside this one, by the accounts that lead to it, as the last certified batch left it.
+    fn ledger(&self, path: &[Root]) -> Result<Value, String> {
+        let (s, code) = (self.state(), self.env.code_below()?);
+        Ok(crate::below::Kept::find(&s.ledger, &s.below, &self.env.of, code, path)?.json(code))
+    }
+
     fn desk_state(&self) -> Value {
         let (s, dec) = (self.state(), |n: u64| Value::String(n.to_string()));
         let hashes = |l: &mut dyn Iterator<Item = &Hash>| l.map(|h| Value::String(hex::encode(h))).collect::<Vec<_>>();
@@ -1499,6 +1505,7 @@ impl NodeCore {
             RpcRequest::QuoteMarket { of } => crate::markets::quote(&c.env, c.state(), &of),
             RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),
             RpcRequest::GetChild { child } => c.child(child),
+            RpcRequest::GetLedger { path } => c.ledger(&path),
             RpcRequest::GetBatch { seq } => c.batch(seq),
             RpcRequest::GetNames { whole } => c.names(whole),
             RpcRequest::GetLetters { from } => Ok(c.letters(from)),
@@ -1658,11 +1665,25 @@ fn room_programs(name: &str) -> Result<Programs, String> {
 /// The key under which L1 checks the proofs of `manifest`'s batches in the room `name`, and the rows of circuits it runs over. It is of the vault and not of a
 /// batch, so it is read off the proof of an empty one.
 pub fn l1_key(manifest: &NetworkManifest, name: &str) -> Result<[Vec<u64>; 2], String> {
+    manifest.step_chain()?;
+    room_key(manifest.bin_profile(), name)
+}
+
+/// The same for whichever ledger: a key is of the room, and of nothing that a batch says. It is made once.
+pub(crate) fn room_key(profile: BinZkProfile, name: &str) -> Result<[Vec<u64>; 2], String> {
+    static MADE: Mutex<BTreeMap<(u8, String), [Vec<u64>; 2]>> = Mutex::new(BTreeMap::new());
+    let mut made = MADE.lock().map_err(why)?;
+    let at = (profile.id(), name.to_owned());
+    if let Some(k) = made.get(&at) {
+        return Ok(k.clone());
+    }
     let (counts, programs) = (room(name)?, room_programs(name)?);
-    let mut batch = Batch::new(manifest.step_chain()?.instance(), &manifest.genesis_ledger()?);
+    let mut batch = Batch::new([1; 4], &Ledger::default());
     batch.tick();
-    let (proof, _) = batch.prove_l1(l1_opening(manifest.bin_profile(), name), &counts, l1_seed(&[name.as_bytes()])).map_err(why)?;
-    Ok([proof.key(&programs).map_err(why)?, programs.book])
+    let (proof, _) = batch.prove_l1(l1_opening(profile, name), &counts, l1_seed(&[name.as_bytes()])).map_err(why)?;
+    let k = [proof.key(&programs).map_err(why)?, programs.book];
+    made.insert(at, k.clone());
+    Ok(k)
 }
 
 /// That proofs made here are of the key that the vault takes them under, where it takes proofs. It makes one to know.

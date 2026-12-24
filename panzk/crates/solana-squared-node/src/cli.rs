@@ -274,6 +274,11 @@ pub enum Commands {
         #[command(subcommand)]
         what: crate::bounty::BountyCmd,
     },
+    /// Run a ledger inside a network, or inside another such ledger, and use one: each settles by its own proof, which L1 checks.
+    Ledger {
+        #[command(subcommand)]
+        what: crate::ledger::LedgerCmd,
+    },
     /// The demo issuer of credentials, and the association sets of a gated pool.
     Credentials {
         #[command(subcommand)]
@@ -647,6 +652,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::Ops(ops) => crate::ops::run(ops),
         Commands::Agile { what } => crate::agile::run(what),
         Commands::Bounty { what } => crate::bounty::run(what),
+        Commands::Ledger { what } => crate::ledger::ledger(what),
     }
 }
 
@@ -660,7 +666,7 @@ pub fn run_node_daemon_cli(args: NodeDaemonArgs) -> Result<(), String> {
     })
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))
 }
 

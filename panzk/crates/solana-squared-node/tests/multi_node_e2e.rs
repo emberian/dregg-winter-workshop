@@ -81,6 +81,8 @@ mod producers;
 mod studio;
 #[path = "multi_node/terms.rs"]
 mod terms;
+#[path = "multi_node/ledgers.rs"]
+mod ledgers;
 #[path = "multi_node/one_network.rs"]
 mod one_network;
 mod engine {

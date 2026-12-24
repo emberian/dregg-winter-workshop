@@ -155,6 +155,7 @@ fn looks(path: &str) -> bool {
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
         || tail("/light/account/").or_else(|| tail("/light/agent/")).is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/names/letters/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
+        || tail("/ledger/").is_some_and(|p| p.split('/').count() <= crate::below::MOST_PROOFS && p.split('/').all(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit())))
         || tail("/child/").is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']))
         || tail("/layers/trips/").or(tail("/layers/orders/")).or(tail("/layers/swaps/")).is_some_and(named)
         || tail("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
@@ -191,7 +192,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
             _ => Err("not an action that this network takes from outside"),
         },
         "/improve" => match serde_json::from_slice::<Kind>(body) {
-            Ok(k) if matches!(k.kind.as_str(), "bounty_improve" | "agile_create" | "agile_move" | "settle_child") => Ok(()),
+            Ok(k) if matches!(k.kind.as_str(), "bounty_improve" | "agile_create" | "agile_move" | "settle_child" | "settle_below") => Ok(()),
             _ => Err("nothing here that has a certificate or a proof"),
         },
         _ => Err("no such thing here"),

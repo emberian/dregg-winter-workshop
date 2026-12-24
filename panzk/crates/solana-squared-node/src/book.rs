@@ -49,6 +49,7 @@ use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::self_upgrade;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Clearing, Hash, Intent, Offer, Opening, Shielded, ShieldedKey, Spend};
 use panzk_zkvm::solana_squared::shielded_note::{exit_binding, renew_binding, seal_paid, swap_binding, told_paid};
+use panzk_zkvm::solana_squared::step::child::{Code, L1Key};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::settle::header_of;
@@ -65,6 +66,7 @@ use crate::names::{self, Names, is_names};
 use panzk_zkvm::solana_squared::collection::Book as Studio;
 use crate::markets::{self, MarketAct, Markets, MarketsEnv};
 use crate::slots::slot_fees;
+use crate::below;
 use crate::child::{self, Brought, Kept};
 use crate::terms::Shares;
 use crate::wire::{
@@ -170,6 +172,8 @@ pub struct Env {
     pub claimless: bool,
     /// L1 checks proofs of the batches, and then what they leave as well ([`crate::l1_shown`]).
     pub proved: bool,
+    /// What the ledgers inside this one are of ([`crate::below`]): the vault's own key of proofs, and the name of its room. Only where L1 checks proofs.
+    below: Option<(Code, String)>,
     /// Bytes of a batch's key set of slot encryption. Zero: the committee has no such keys.
     pub key_set: u64,
     /// What a proof for this vault has room for, where L1 checks proofs. A batch with more would never settle, nor any after it.
@@ -209,6 +213,10 @@ impl Env {
             house: None,
             claimless: m.execution != L1ExecutionKind::CommitteeFastPath,
             proved: matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }),
+            below: match &m.execution {
+                L1ExecutionKind::L1ZkProof { room, .. } => room.split_once(':').map(|(name, key)| Ok::<_, String>((Code { keys: vec![decode_hex_exact("the key of the vault's room", key)?] }, name.into()))).transpose()?,
+                _ => None,
+            },
             key_set: 0,
             room: match &m.execution {
                 L1ExecutionKind::L1ZkProof { room, .. } => Some(crate::core::room(crate::l1::room_name(room))?),
@@ -223,6 +231,21 @@ impl Env {
 
     pub fn profile(&self) -> BinZkProfile {
         self.of.profile
+    }
+
+    /// What a ledger inside this one, or inside one of those, is of: the key of its account is of this.
+    pub fn code_below(&self) -> Result<&Code, String> {
+        self.below.as_ref().map(|b| &b.0).ok_or_else(|| "ledgers under keys settle by their own proofs, where L1 checks proofs: this network's vault does not".into())
+    }
+
+    /// Have the key by which L1 checks the proofs of ledgers below.
+    pub(crate) fn know_key(&self) -> Result<(), String> {
+        let (code, room) = self.below.as_ref().ok_or("a network without ledgers below")?;
+        if code.keys.iter().all(|k| self.world.l1_keys.has(k)) {
+            return Ok(());
+        }
+        let [key, book] = crate::core::room_key(self.profile(), room)?;
+        if code.keys.contains(&self.world.l1_keys.add(L1Key { key, book })) { Ok(()) } else { Err("this program makes another key of the vault's room than the vault has".into()) }
     }
 
     /// Whether L1 can be shown the claims `claims`, where it takes nobody's word for them.
@@ -263,7 +286,7 @@ impl Env {
     }
 
     /// Whether one proof takes all of `batch`, with `beside` it in its data.
-    fn has_room(&self, batch: &Batch, beside: Vec<Root>) -> Result<(), String> {
+    pub(crate) fn has_room(&self, batch: &Batch, beside: Vec<Root>) -> Result<(), String> {
         let Some(room) = &self.room else { return Ok(()) };
         let mut tape = batch.proving_tape();
         tape.far.extend(beside);
@@ -293,6 +316,7 @@ impl Env {
                     }
                 }
                 (Claim::Leg { key, .. }, Proof::Step(_)) => self.know_child(key),
+                (Claim::Leg { .. }, Proof::Child(_)) => self.know_key()?,
                 (_, Proof::Vault(_)) => self.know_floors()?,
                 (_, Proof::Bounty(_)) => self.know_ratchets()?,
                 (_, Proof::Agile(_) | Proof::AgileFirst(_)) => self.know_verifiers()?,
@@ -535,6 +559,8 @@ pub struct DeskState {
     pub studio: Arc<Studio>,
     /// The children that have settled here, by number.
     pub children: BTreeMap<u32, Kept>,
+    /// The ledgers under keys that have settled here by their own proofs, by their accounts, with those inside them.
+    pub below: below::Below,
     /// The contracts with a bounty, whose commitments the ledger has.
     pub contracts: BTreeMap<Root, (bounty::Terms, Contract)>,
     /// The accounts whose verifier can be replaced, and the state that the root of each opens to.
@@ -624,7 +650,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, ledger, pool, notes, leaves: vec![], spent: vec![], records: vec![], admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         s.holds(env)?;
         Ok(s)
@@ -655,6 +681,11 @@ impl DeskState {
             }
         } else if !self.children.is_empty() {
             return Err("children of a ledger that has none".into());
+        }
+        match &env.below {
+            Some((code, _)) => below::Kept::hold(&self.below, &self.ledger, code)?,
+            None if self.below.is_empty() => {}
+            None => return Err("ledgers below in a network that has none".into()),
         }
         let is = |(k, (t, c)): (&Root, &(bounty::Terms, Contract))| {
             self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk_of(&VkDesc::Bounty(*t))) && v.commitment == wide(&short(&c.commitment())))
@@ -701,7 +732,7 @@ impl DeskState {
 
     /// Whether the parts agree that the ledger's root does not have.
     pub fn agrees(&self, o: &DeskState) -> bool {
-        (&self.markets, &self.leaves, &self.spent, &self.records, &self.agents, &self.brains, &self.admitted, &self.contracts, &self.cells, &self.seats) == (&o.markets, &o.leaves, &o.spent, &o.records, &o.agents, &o.brains, &o.admitted, &o.contracts, &o.cells, &o.seats)
+        (&self.markets, &self.below, &self.leaves, &self.spent, &self.records, &self.agents, &self.brains, &self.admitted, &self.contracts, &self.cells, &self.seats) == (&o.markets, &o.below, &o.leaves, &o.spent, &o.records, &o.agents, &o.brains, &o.admitted, &o.contracts, &o.cells, &o.seats)
             && (Arc::ptr_eq(&self.names, &o.names) || self.names.to_bytes() == o.names.to_bytes())
             // The studio's commitment does not have its envelopes.
             && (Arc::ptr_eq(&self.studio, &o.studio) || self.studio.to_bytes() == o.studio.to_bytes())
@@ -759,6 +790,7 @@ impl DeskState {
             w.u32(*n);
             k.write(&mut w);
         }
+        below::Kept::write_all(&mut w, &self.below);
         w.u32(self.contracts.len() as u32);
         for (k, (t, c)) in &self.contracts {
             w.root(k);
@@ -812,6 +844,7 @@ impl DeskState {
             let brains = (0..r.u32()?).map(|_| brain(&mut r)).collect::<Option<_>>()?;
             let svm = (0..r.u32()?).map(|_| Some((r.fixed()?, Held::read(&mut r)?))).collect::<Option<_>>()?;
             let children = (0..r.u32()?).map(|_| Some((r.u32()?, Kept::read(&mut r)?))).collect::<Option<_>>()?;
+            let below = below::Kept::read_all(&mut r)?;
             let contracts = (0..r.u32()?).map(|_| Some((r.root()?, (read_bounty_terms(&mut r)?, read_contract(&mut r)?)))).collect::<Option<_>>()?;
             let cells = (0..r.u32()?)
                 .map(|_| {
@@ -829,10 +862,10 @@ impl DeskState {
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
-            r.is_empty().then_some((seq, inbox_chain, tip, ledger, pool, notes, records, admitted, agents, brains, svm, children, contracts, cells, trades, seats, names, studio, markets))
+            r.is_empty().then_some((seq, inbox_chain, tip, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, cells, trades, seats, names, studio, markets))
         };
-        let (seq, inbox_chain, tip, ledger, pool, parts, records, admitted, agents, brains, svm, children, contracts, cells, (window, cleared), seats, names, studio, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, agents, brains, svm, children, contracts, cells, window, cleared, seats, names, studio, markets };
+        let (seq, inbox_chain, tip, ledger, pool, parts, records, admitted, agents, brains, svm, children, below, contracts, cells, (window, cleared), seats, names, studio, markets) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, agents, brains, svm, children, below, contracts, cells, window, cleared, seats, names, studio, markets };
         if let (Some((epoch, anchors, leaves, spent)), Some(p)) = (parts, &env.pool) {
             s.notes = Some(Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?);
             (s.leaves, s.spent) = (leaves, spent);
@@ -1097,7 +1130,7 @@ pub(crate) fn vk_account<'a>(l: &'a Ledger, k: &Root) -> Result<&'a panzk_zkvm::
 }
 
 /// How a leg is shown: a one-time signature, or an Ed25519 signature with its key.
-fn authority(auth: &str, signer: Option<&str>) -> Result<(Auth, Option<Proof>), String> {
+pub(crate) fn authority(auth: &str, signer: Option<&str>) -> Result<(Auth, Option<Proof>), String> {
     match signer.filter(|s| !s.is_empty()) {
         Some(pk) => {
             let desc = VkDesc::Signer(decode_hex_exact("a signer's key", pk)?);
@@ -1327,6 +1360,7 @@ impl Work {
                 self.private(env, *child_account, funder_account.zip(auth), *l).map(|()| Value::Null)
             }
             MempoolAction::SettleChild { child, above, arrivals, calls, batch_hex } => self.settle_child(env, *child, above, arrivals, calls, batch_hex).map(|()| Value::Null),
+            MempoolAction::SettleBelow(s) => self.settle_below(env, s),
             MempoolAction::TreasuryCreate { owner_pubkey_hex, floor_hex, circuit_code_hex, statement_words, zolean_cert_hex } => {
                 let desc = VkDesc::Vault {
                     floor: decode_hex_exact("floor_hex", floor_hex)?,
@@ -1712,6 +1746,21 @@ impl Work {
         Ok(())
     }
 
+    /// Settle a batch of a ledger under keys, by the proof it brings.
+    fn settle_below(&mut self, env: &Env, s: &below::Settle) -> Result<Value, String> {
+        let n = s.proofs();
+        if n > below::MOST_PROOFS {
+            return Err(format!("{n} ledgers in one act: {} at most", below::MOST_PROOFS));
+        }
+        let least = below::PROOF_FEE * n as u64;
+        if s.fee < least {
+            return Err(format!("L1 checks {n} proofs for it, and the fee for those is {least} lamports: it offers {}", s.fee));
+        }
+        s.run(&env.of, env.code_below()?, &mut self.batch, &mut self.proofs, &mut self.state.below)?;
+        let kept = &self.state.below[&s.account];
+        Ok(json!({ "batches": dec(kept.batches), "commitment": hex::encode(wide(&kept.ledger.root())) }))
+    }
+
     /// Settle a batch of a private child: its account, who pays its deposits, and the pool and the notes where it buys.
     fn private(&mut self, env: &Env, child: Root, funder: Option<(Root, (Auth, Option<Proof>))>, l: PrivateLeg) -> Result<(), String> {
         let sum = |i: &mut dyn Iterator<Item = u64>| i.map(i128::from).sum::<i128>();
@@ -1815,6 +1864,7 @@ fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::CreateAccount { vk, commitment, number, .. } => vec![home_of(vk, None, commitment, *number)],
         MempoolAction::TransferOrExit { from, to, .. } => std::iter::once(*from).chain(*to).collect(),
         MempoolAction::AcrossInstances { legs, .. } => legs.iter().map(|l| l.account).collect(),
+        MempoolAction::SettleBelow(s) => s.touches(),
         MempoolAction::FissionOrder { owner_key, .. } => vec![*owner_key],
         MempoolAction::Market { act } => markets::touches(env, act),
         MempoolAction::ShieldedFaucet { .. } => env.pool.iter().map(|p| key_of(&p.faucet)).collect(),
@@ -1922,6 +1972,7 @@ impl Draft {
             MempoolAction::Shield { notes, fee, .. } => notes.iter().fold(*fee, |s, n| s.saturating_add(if n.asset == NATIVE { n.amount } else { self.worth(n.amount) })),
             MempoolAction::AgileMove { exits, fee, .. } => exits.iter().fold(*fee, |s, e| s.saturating_add(e.1)),
             MempoolAction::BountyPay { lamports, .. } => *lamports,
+            MempoolAction::SettleBelow(s) => s.entries.iter().fold(s.fee, |n, e| n.saturating_add(e.lamports)),
             MempoolAction::TreasuryPay { payouts, .. } => payouts.iter().fold(0, |s, p| s.saturating_add(p.1)),
             MempoolAction::Market { act: MarketAct::Order { sell, amount, fee, .. } } => (if *sell { self.worth(*amount) } else { *amount }).saturating_add(*fee),
             // Nothing is promised of the hall: what an order there comes to is known when its batch is over.

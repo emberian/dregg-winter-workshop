@@ -39,7 +39,7 @@ const HASH_FOR: Duration = Duration::from_secs(10);
 /// How often an attempt looks at what a check lacks and sends it. More than twice is of blocks that were lost with what they had.
 const ROUNDS: usize = 16;
 /// The first bytes of a check: how far it is, and the batch.
-const HEAD: usize = 8 * machine::c::LEN + size_of::<settle::Batch>();
+pub(super) const HEAD: usize = 8 * machine::c::LEN + size_of::<settle::Batch>();
 /// Records of deposits closed by one transaction.
 const CLOSED_AT_ONCE: usize = 16;
 /// The number of the run that settles a batch, among those of its payer ([`VaultClient::run_address`]).
@@ -126,7 +126,7 @@ impl Check<'_> {
     }
 
     /// Whether the check whose account begins with `head` is of this proof for batch `h`, as far as it went.
-    fn fits(&self, head: &[u8], h: &Header) -> Result<bool, String> {
+    pub(super) fn fits(&self, head: &[u8], h: &Header) -> Result<bool, String> {
         let mut w = words(head);
         if head.len() != HEAD
             || w[machine::c::MAGIC] != machine::CHECK_MAGIC
@@ -195,7 +195,7 @@ pub(super) struct Settling<'a, R> {
     cert: &'a Warrant,
     /// Signs the settlement.
     by: &'a Keypair,
-    work: Work<'a>,
+    pub(super) work: Work<'a>,
     units: u64,
     /// The last slot with something of this attempt.
     slot: u64,
@@ -286,6 +286,16 @@ impl<R: L1Rpc> VaultClient<R> {
             units += self.send(some, &[self.payer()?], HEAVY_UNITS)?;
         }
         Ok(units)
+    }
+}
+
+impl<R: L1Rpc> VaultClient<R> {
+    /// What makes the account of the check `c` at `at`, which `seed` gives the payer.
+    pub(super) fn check_opened(&self, c: &Check<'_>, at: Pubkey, seed: &str) -> Result<Vec<Instruction>, String> {
+        let (vk, _) = (self.seal_key(c.vk_words)?, self.seal_key(c.book_words)?);
+        let mut all = self.made_at(at, seed, c.space()?)?;
+        all.push(self.ix(vec![signer(self.payer()?), ro(vk), rw(at)], [&[vault::CHECK_OPEN][..], &pieces::id(c.own()?)].concat()));
+        Ok(all)
     }
 }
 
@@ -481,11 +491,8 @@ impl<R: L1Rpc> Settling<'_, R> {
                 vec![l1.ix(vec![signer(payer), ro(l1.vault()), rw(self.address()?), ro(SYSTEM)], data)]
             }
             Work::Check(c) => {
-                let (vk, _) = (l1.seal_key(c.vk_words)?, l1.seal_key(c.book_words)?);
                 let (at, seed) = l1.check_address()?;
-                let mut all = l1.made_at(at, &seed, c.space()?)?;
-                all.push(l1.ix(vec![signer(payer), ro(vk), rw(at)], [&[vault::CHECK_OPEN][..], &pieces::id(c.own()?)].concat()));
-                all
+                l1.check_opened(c, at, &seed)?
             }
             _ => return Ok(false),
         };
@@ -528,8 +535,14 @@ impl<R: L1Rpc> Settling<'_, R> {
     /// Show L1 the claims that the batch leaves, from the first that its account does not have on. An account with others in it is an earlier batch's.
     fn claims(&mut self) -> Result<bool, String> {
         let Work::Check(Check { shown: Some(shown), .. }) = self.work else { return Ok(true) };
-        let (l1, payer, (at, seed)) = (self.l1, self.l1.payer()?, self.l1.claims_address()?);
-        let (states, space) = (shown.states(&payer.pubkey().to_bytes(), &self.h.instance)?, shown.space);
+        let (at, seed) = self.l1.claims_address()?;
+        self.show(shown, &self.h.instance, at, &seed)
+    }
+
+    /// Show L1 what `shown` has, for the ledger that `who` stands for, in the account at `at`, which `seed` gives the payer.
+    pub(super) fn show(&mut self, shown: &Shown, who: &Address, at: Pubkey, seed: &str) -> Result<bool, String> {
+        let (l1, payer) = (self.l1, self.l1.payer()?);
+        let (states, space) = (shown.states(&payer.pubkey().to_bytes(), who)?, shown.space);
         let place = |held: &[u8]| states.iter().position(|s| l1_shown::bytes(s) == held);
         let ours = vec![signer(payer), rw(at)];
         let mut held = self.now(&at, space)?;
@@ -543,8 +556,8 @@ impl<R: L1Rpc> Settling<'_, R> {
         while done != Some(shown.calls.len()) {
             let mut all = vec![];
             if done.is_none() {
-                all = l1.made_at(at, &seed, space)?;
-                all.push(l1.ix(vec![signer(payer), ro(l1.vault()), rw(at)], [&[vault::CLAIMS_OPEN][..], &shown.opening].concat()));
+                all = l1.made_at(at, seed, space)?;
+                all.push(l1.ix(vec![signer(payer), ro(Pubkey::new_from_array(*who)), rw(at)], [&[vault::CLAIMS_OPEN][..], &shown.opening].concat()));
             }
             let (first, mut n) = (all.len(), done.unwrap_or(0));
             let mut units = 100_000;
@@ -556,6 +569,11 @@ impl<R: L1Rpc> Settling<'_, R> {
                     let which = shown.calls[..n].iter().filter(|c| c.data[0] == vault::CLAIMS_SPENT).count();
                     let Some(stage) = self.checked(shown.checks.get(which).ok_or("a proof that nobody gave")?)? else { return Ok(false) };
                     accounts.push(ro(stage));
+                }
+                if data[0] == vault::CLAIMS_CHILD {
+                    let which = shown.calls[..n].iter().filter(|c| c.data[0] == vault::CLAIMS_CHILD).count();
+                    let Some(made) = self.child_checked(shown.children.get(which).ok_or("a proof that nobody gave")?)? else { return Ok(false) };
+                    accounts.extend(made.into_iter().map(ro));
                 }
                 if !call.signed.is_empty() {
                     // The signatures are the instruction before it.
@@ -592,8 +610,13 @@ impl<R: L1Rpc> Settling<'_, R> {
     /// over the pieces that are there, whichever landed first, and one too many does nothing.
     fn check(&mut self) -> Result<bool, String> {
         let Work::Check(c) = self.work else { return Ok(false) };
+        self.check_at(c, self.address()?)
+    }
+
+    /// The same of the check `c`, whose account is at `check`.
+    pub(super) fn check_at(&mut self, c: Check<'_>, check: Pubkey) -> Result<bool, String> {
         let Check { vk_words, book_words, proof_words, .. } = c;
-        let (l1, check) = (self.l1, self.address()?);
+        let l1 = self.l1;
         let accounts = vec![signer(l1.payer()?), ro(l1.seal_key(vk_words)?), ro(l1.seal_key(book_words)?), rw(check)];
         let (own, mut nth) = (c.own()?, 0u32);
         for _ in 0..ROUNDS {
@@ -647,7 +670,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                 Work::Check(c) => {
                     let claims = c.shown.map(|_| l1.claims_address()).transpose()?.map(|a| a.0);
                     close.extend(claims.map(|a| l1.ix(vec![signer(self.by), rw(a)], vec![vault::CLAIMS_CLOSE])));
-                    checks = c.shown.map(|s| self.unchecked(&s.checks)).transpose()?.unwrap_or_default();
+                    checks = c.shown.map(|s| self.unshown(s)).transpose()?.unwrap_or_default();
                     self.tells(at, c.flows, &sealed_key_digest(c.vk_words), claims)?
                 }
                 #[cfg(feature = "last-proof")]
