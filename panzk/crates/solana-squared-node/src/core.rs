@@ -1710,6 +1710,9 @@ pub(crate) fn room_key(profile: BinZkProfile, name: &str) -> Result<[Vec<u64>; 2
     let mut batch = Batch::new([1; 4], &Ledger::default());
     batch.tick();
     let (proof, _) = batch.prove_l1(l1_opening(profile, name), &counts, l1_seed(&[name.as_bytes()])).map_err(why)?;
+    if !proof.opening_is_a_row().map_err(why)? {
+        return Err(format!("the room {name}: its opening is no row that Lean proves of the target, and no vault gets a key of it"));
+    }
     let k = [proof.key(&programs).map_err(why)?, programs.book];
     made.insert(at, k.clone());
     Ok(k)
