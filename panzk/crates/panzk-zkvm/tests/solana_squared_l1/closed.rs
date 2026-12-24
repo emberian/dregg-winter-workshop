@@ -233,7 +233,9 @@ fn a_batch_of_what_keys_say_settles_without_its_claims() {
 
     let after = settles("keyed", &o, &shown, &[(5_000_000, TREASURY)], &exits, &[unchanged, o.genesis.commitment()]);
     let key = |a: &Root| after.get(a).and_then(Account::as_vk).map(|v| (v.vk, v.nonce));
-    assert_eq!((key(&treasury), key(&other)), (Some((step::wide(&next), 2)), Some((step::wide(&next), 2))));
+    // Each changed its key at its nonce 1, so its next one-time keys are of another generation.
+    let first = dsig_solana_wire::ledger_run::next_first(1).unwrap();
+    assert_eq!((key(&treasury), key(&other)), (Some((step::wide(&next), first)), Some((step::wide(&next), first))));
     assert!(matches!(after.get(&root_of(&BOB)), Some(Account::Svm { lamports: 300_000, .. })));
 }
 
