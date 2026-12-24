@@ -2185,6 +2185,10 @@ pub enum WireMsg {
     MemberKeys {
         registration_hex: String,
     },
+    /// Who has a seat gives it to somebody: [`crate::seats::Gift`].
+    SeatGiven {
+        gift_hex: String,
+    },
     /// A member's signature of the entry of `epoch`, which every node makes for itself of what L1 has ([`crate::terms::next_entry`]).
     HandoffSignature {
         epoch: u64,

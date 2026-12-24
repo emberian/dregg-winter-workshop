@@ -342,6 +342,7 @@ impl Sim {
     fn carry(&mut self, p: PeerId, e: NodeEffect) {
         match e {
             NodeEffect::Check { jobs, .. } => panic!("these nodes check by themselves: {jobs:?}"),
+            NodeEffect::Sitting(s) => panic!("a vault of stakers has no seats that change hands: {s:?}"),
             NodeEffect::MakeKeys(job) => panic!("a vault of stakers has no committee that hands over: {job:?}"),
             NodeEffect::Send { to, msg } => {
                 self.see(&msg);

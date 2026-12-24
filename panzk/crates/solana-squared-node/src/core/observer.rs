@@ -617,6 +617,9 @@ impl Follower {
                 Ok(vec![])
             }
             WireMsg::OpenedBatch { batch_wire_hex, lock_cert_hex, slot_part_hex } => self.on_opened(c, batch_wire_hex, lock_cert_hex, slot_part_hex.as_deref()),
+            // A member that is not the operator's asks this node for what it would ask another member.
+            WireMsg::SampleDa { seq, include_full_data } => Ok(super::sample(c, from, *seq, *include_full_data)),
+            WireMsg::FetchAdmission { floor_hex, circuit_hex } => c.admission(from, floor_hex, circuit_hex),
             WireMsg::PreconfGossip { .. } => Ok(vec![]),
             _ => Err("not a message for a light client".into()),
         }

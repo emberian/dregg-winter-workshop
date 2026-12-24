@@ -444,7 +444,7 @@ pub fn check(config: &Path, offline: bool) -> Vec<(Found, String)> {
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => out.push((Found::Odd, format!("{a} is taken: by this node, if it runs"))),
                 Err(e) => out.push((Found::Bad, format!("{a}: {e}"))),
             }
-            if !a.ip().is_loopback() && c.auth_token.is_none() {
+            if !a.ip().is_loopback() && c.auth_token.is_none() && !c.outside {
                 out.push((Found::Odd, format!("{a} is open to others and there is no auth_token: anybody who reaches it speaks for peers")));
             }
         }
@@ -505,6 +505,11 @@ fn keys(c: &RoleConfig, m: &NetworkManifest) -> Result<String, String> {
         RoleKind::Committee => {
             let i = c.member_index.ok_or("member_index is missing")?;
             let e = m.members.iter().find(|e| e.index == i).ok_or(format!("no member {i} in this network"))?;
+            if c.outside {
+                // Who has the seat in which epoch is the ledger's to say: `solana-squared seat show`.
+                load_ed25519_signing_key(c.secret_key_file.as_ref().ok_or("secret_key_file is missing")?)?;
+                return Ok(format!("{} key files, for this role and for its owner alone", files.len()));
+            }
             is(decode_hex_exact("ed25519_pubkey_hex", &e.ed25519_pubkey_hex)?, &format!("member {i}'s"))?;
             c.member_master_seed_file.as_ref().ok_or("member_master_seed_file is missing")?;
         }

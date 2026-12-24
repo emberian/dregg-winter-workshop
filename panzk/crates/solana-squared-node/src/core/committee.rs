@@ -126,10 +126,16 @@ fn own(members: &mut BTreeMap<u64, Member>, epoch: u64) -> Result<&mut Member, S
 
 impl Seat {
     pub(super) fn open(c: &mut Common, cfg: &RoleConfig, index: u32, key: SigningKey, said: ReplayState) -> Result<Self, String> {
-        if c.roster.get(index as usize) != Some(&key.verifying_key().to_bytes()) {
+        // Who was given its seat later may not have the state yet that says so. It is the state's to say in which epochs it is a member, and it says nothing in the others.
+        let first = c.env.members.get(index as usize) == Some(&key.verifying_key().to_bytes());
+        if index as usize >= c.env.members.len() || !(first || cfg.outside && c.terms.is_some()) {
             return Err("the key is not the member's in the roster".into());
         }
-        let first_secret = cfg.member_master_seed_file.clone().ok_or("committee role requires member_master_seed_file")?;
+        let first_secret = match &cfg.member_master_seed_file {
+            Some(f) => f.clone(),
+            None if first => return Err("committee role requires member_master_seed_file".into()),
+            None => secret_file(&c.dir, 0),
+        };
         let state = c.newest().clone();
         c.advance(&state)?;
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
@@ -144,7 +150,7 @@ impl Seat {
             if job.secret.exists() {
                 let m = job.run()?.take().ok_or("keys that somebody took")?;
                 seat.enter(c, m)?;
-            } else if now == 0 && handover::needs_seed(&c.dir, &c.env.roster) {
+            } else if first && now == 0 && handover::needs_seed(&c.dir, &c.env.roster) {
                 return Err(format!("{}: the secret of this member's keys is not there", job.secret.display()));
             }
         }
@@ -171,8 +177,13 @@ impl Seat {
 
     fn job(&self, c: &Common, epoch: u64) -> KeyJob {
         let numbers = if c.terms.is_none() { 0..c.manifest.max_seqs_per_epoch } else { c.env.shares.numbers(epoch) };
-        let roster = Handoff { epoch, ..c.env.roster };
+        let roster = c.seats.1.roster(&c.env, epoch);
         KeyJob { roster, index: self.index, secret: self.secret_of(c, epoch), numbers, rounds: c.manifest.max_rounds, bits: c.manifest.ticket_bits }
+    }
+
+    /// Whether it has its seat in `epoch`, as far as it knows who has them.
+    fn sits(&self, c: &Common, epoch: u64) -> bool {
+        c.terms.is_none() || c.roster_of(epoch).is_some_and(|r| r.1.get(self.index as usize) == Some(&self.key.verifying_key().to_bytes()))
     }
 
     /// Whether it has given its word that the epoch of `now` is over. What a stop left of the secret is gone after this.
@@ -212,8 +223,8 @@ impl Seat {
         }
         if self.making.is_none() {
             // Of an epoch that began without it, it makes the keys late; but not of the first, whose keys the manifest has.
-            let late = now.epoch > 0 && !self.members.contains_key(&now.epoch) && !self.has_closed(&c.dir, &now)?;
-            let next = late.then_some(now.epoch).or_else(|| (!self.members.contains_key(&(now.epoch + 1))).then_some(now.epoch + 1));
+            let late = now.epoch > 0 && self.sits(c, now.epoch) && !self.members.contains_key(&now.epoch) && !self.has_closed(&c.dir, &now)?;
+            let next = late.then_some(now.epoch).or_else(|| (!self.members.contains_key(&(now.epoch + 1)) && self.sits(c, now.epoch + 1)).then_some(now.epoch + 1));
             if let Some(epoch) = next {
                 self.making = Some(epoch);
                 out.push(NodeEffect::MakeKeys(Box::new(self.job(c, epoch))));
@@ -228,7 +239,7 @@ impl Seat {
             std::iter::once(send(PeerId::Sequencer, m.clone())).chain(to)
         };
         for (epoch, m) in self.members.iter().filter(|m| *m.0 > 0 && !state.seats.has(*m.0, self.index)) {
-            let r = m.register(&Handoff { epoch: *epoch, ..c.env.roster }, |b| self.key.sign(b).to_bytes());
+            let r = m.register(&c.seats.1.roster(&c.env, *epoch), |b| self.key.sign(b).to_bytes());
             let registration_hex = hex::encode(encode_registration(&r));
             c.hear_keys(&registration_hex)?;
             out.extend(all(&WireMsg::MemberKeys { registration_hex }));
@@ -249,8 +260,9 @@ impl Seat {
 
     /// Its signature of the next entry, when L1 has settled the epoch's last batch, and that is the one that this member signed or knows by its certificate. Until it does, [`Follower`] asks for it.
     fn close(&mut self, c: &mut Common) -> Result<Option<WireMsg>, String> {
+        let Some(next) = c.next_entry().filter(|n| self.sits(c, n.epoch - 1)) else { return Ok(None) };
         let (Some(t), Some(l1), Some(closed)) = (&c.terms, &c.l1, &mut self.closed) else { return Ok(None) };
-        let (now, Some(next)) = (*t.last(), t.due(&c.env.shares, l1)) else { return Ok(None) };
+        let now = *t.last();
         let seq = l1.seq.checked_sub(1).ok_or("an epoch without a batch")?;
         let own = self.said.committee_header_sigs.get(&seq).map(|h| digest_of(&Header::from_bytes(&h.0)));
         match own.or_else(|| c.digest_at(seq)) {
@@ -275,7 +287,7 @@ impl Seat {
     pub(super) fn on_l1(&mut self, c: &Common) -> Result<Effects, String> {
         let (Some(t), Some(l1), Some(closed)) = (&c.terms, &c.l1, &mut self.closed) else { return Ok(vec![]) };
         let (now, next) = (*t.last(), l1.roster.to_handoff()?);
-        if self.over || next.instance != now.instance || next.epoch <= now.epoch || c.manifest.is_with(&next) {
+        if self.over || next.instance != now.instance || next.epoch <= now.epoch || c.is_ours(&next) {
             return Ok(vec![]);
         }
         self.members.values_mut().for_each(Member::close);
@@ -419,7 +431,7 @@ impl Seat {
 
     pub(super) fn status(&self, c: &Common) -> Value {
         json!({
-            "member": self.index, "keys_of_epochs": self.members.keys().collect::<Vec<_>>(), "votes": self.said.committee_votes.len(), "releases": self.said.committee_releases.len(),
+            "member": self.index, "has_its_seat": self.sits(c, c.com.roster.epoch), "keys_of_epochs": self.members.keys().collect::<Vec<_>>(), "votes": self.said.committee_votes.len(), "releases": self.said.committee_releases.len(),
             "headers_signed": self.said.committee_header_sigs.len(), "state_seq": c.newest().seq,
         })
     }
@@ -638,6 +650,9 @@ impl Seat {
             }
             return Ok(self.header_msg(seq).map(|m| send(from, m)).into_iter().collect());
         }
+        if !self.sits(c, c.com.roster.epoch) {
+            return Err(format!("this member has no seat in epoch {}", c.com.roster.epoch));
+        }
         let Some(pre) = c.before.get(&seq).cloned() else {
             // It was away. It makes the states up to this one by the batches that it missed.
             c.until = c.until.max(seq);
@@ -760,11 +775,6 @@ impl Seat {
         self.follows.take(c, from, &s, Some(self.index)).map(|t| t.1)
     }
 
-    fn sample(c: &Common, to: PeerId, seq: u64, full: bool) -> Effects {
-        let Some(s) = c.shelf.as_ref().and_then(|f| f.get(seq)) else { return vec![] };
-        vec![send(to, if full { s.to_msg() } else { s.sample() })]
-    }
-
     pub(super) fn on_msg(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
         if self.over && !matches!(msg, WireMsg::PublishDaStrip { .. } | WireMsg::SampleDa { .. } | WireMsg::FetchAdmission { .. } | WireMsg::DaSampleReply { .. }) {
             return Err("this member's epoch is over".into());
@@ -784,7 +794,7 @@ impl Seat {
                 self.certify(c, wal, from, at_seq, inbox, &pre_state_hex, &settled_wire_hex, &sequencing)
             }
             WireMsg::PublishDaStrip { .. } => self.strip(c, from, &msg),
-            WireMsg::SampleDa { seq, include_full_data } => Ok(Self::sample(c, from, seq, include_full_data)),
+            WireMsg::SampleDa { seq, include_full_data } => Ok(super::sample(c, from, seq, include_full_data)),
             WireMsg::FetchAdmission { floor_hex, circuit_hex } => c.admission(from, &floor_hex, &circuit_hex),
             WireMsg::AdmissionReply { statement_words, zolean_cert_hex } => {
                 let last = c.newest().admitted.clone();

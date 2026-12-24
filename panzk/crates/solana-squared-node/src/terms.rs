@@ -12,7 +12,7 @@
 //! * **A member that was away.** A quorum hands over without it. When it is back it asks for the steps it missed and checks them from the last entry it has. Of an epoch that it made no keys for in time it makes
 //!   them then: its votes count again once a batch has brought its registration, and it has no part in that epoch's tickets. The secrets of epochs that ended without it are lost then too.
 //!
-//! The members and their numbers are those of the manifest in every epoch. In a network of many producers the vault has no committee, and there is no hand-over.
+//! The numbers of a committee are those of the manifest in every epoch. A seat can go to somebody else ([`crate::seats`]): then the roster of each epoch is the state's, and it is known an epoch ahead. In a network of many producers the vault has no committee, and there is no hand-over.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -60,21 +60,15 @@ impl Shares {
     }
 }
 
-/// The roster of `now` in the epoch after it, as far as it is known before that one is over: what the keys of that epoch are registered under.
-pub fn coming(now: &Handoff) -> Handoff {
-    Handoff { epoch: now.epoch + 1, prev_entry: [0; 32], prev_closing_batch: [0; 32], ..*now }
-}
-
-/// The entry after `now` when `closing` is the last batch of its epoch (Lean `nextEntry`).
-pub fn next_entry(now: &Handoff, closing: [u8; 32]) -> Handoff {
-    Handoff { prev_entry: now.digest(&HostKeccak256), prev_closing_batch: closing, ..coming(now) }
+/// The entry after `now` when `closing` is the last batch of its epoch and the next roster has the root `members_root` (Lean `nextEntry`).
+pub fn next_entry(now: &Handoff, closing: [u8; 32], members_root: [u8; 32]) -> Handoff {
+    Handoff { epoch: now.epoch + 1, prev_entry: now.digest(&HostKeccak256), prev_closing_batch: closing, members_root, ..*now }
 }
 
 /// The entries of the vault that this node knows, each with what shows it. They are on its disk.
 pub struct Terms {
     kept: Records,
     anchor: Handoff,
-    members: Vec<[u8; 32]>,
     steps: Vec<Step>,
     /// Signatures of the entry after the last one, by the signer's place. Some come before this node has seen on L1 what they are of.
     signed: BTreeMap<u32, [u8; 64]>,
@@ -90,13 +84,13 @@ pub fn has_steps(dir: &Path) -> bool {
 }
 
 impl Terms {
-    pub fn open(dir: &Path, anchor: Handoff, members: Vec<[u8; 32]>) -> Result<Self, String> {
+    pub fn open(dir: &Path, anchor: Handoff) -> Result<Self, String> {
         let kept = Records::open(dir).map_err(|e| format!("the committees' entries: {e}"))?;
         let steps = match kept.get(STEPS).map_err(|e| e.to_string())? {
             Some(b) => read_steps(&b).ok_or("the committees' entries on this node's disk do not read")?,
             None => vec![],
         };
-        let t = Terms { kept, anchor, members, steps, signed: BTreeMap::new() };
+        let t = Terms { kept, anchor, steps, signed: BTreeMap::new() };
         if follow(&t.anchor, &t.steps).is_none() {
             return Err("the committees' entries on this node's disk do not follow the manifest's".into());
         }
@@ -140,8 +134,8 @@ impl Terms {
             return Ok(false);
         }
         follow(self.last(), &new).ok_or("entries that do not follow the last one here, or without its quorum")?;
-        if new.iter().any(|s| (s.next.members_root, s.next.committee_size, s.next.fault_bound, s.next.quorum) != (self.anchor.members_root, self.anchor.committee_size, self.anchor.fault_bound, self.anchor.quorum)) {
-            return Err("the vault went to another roster than this network's manifest has".into());
+        if new.iter().any(|s| (s.next.committee_size, s.next.fault_bound, s.next.quorum) != (self.anchor.committee_size, self.anchor.fault_bound, self.anchor.quorum)) {
+            return Err("the vault went to a committee of other numbers than this network's manifest has".into());
         }
         let all = [&self.steps[..], &new].concat();
         self.kept.put(STEPS, &write_steps(&all)).map_err(|e| format!("the committees' entries: {e}"))?;
@@ -149,10 +143,10 @@ impl Terms {
         Ok(true)
     }
 
-    /// The entry that comes next, when L1 has settled the last batch of the last entry's epoch under it.
-    pub fn due(&self, shares: &Shares, l1: &L1VaultSnapshot) -> Option<Handoff> {
+    /// The entry that comes next, whose roster has the root `members_root`, when L1 has settled the last batch of the last entry's epoch under it.
+    pub fn due(&self, shares: &Shares, l1: &L1VaultSnapshot, members_root: [u8; 32]) -> Option<Handoff> {
         let now = self.last();
-        (l1.seq == shares.start(now.epoch + 1) && l1.roster.to_handoff().ok()? == *now).then(|| next_entry(now, l1.last_batch))
+        (l1.seq == shares.start(now.epoch + 1) && l1.roster.to_handoff().ok()? == *now).then(|| next_entry(now, l1.last_batch, members_root))
     }
 
     /// The members whose signatures of the next entry are here. Whether they are good is seen when a quorum's are.
@@ -162,23 +156,22 @@ impl Terms {
 
     /// Hear a member's signature of the entry of `epoch`.
     pub fn hear(&mut self, epoch: u64, member: u32, signature: [u8; 64]) {
-        if epoch == self.last().epoch + 1 && (member as usize) < self.members.len() {
+        if epoch == self.last().epoch + 1 && member < self.last().committee_size {
             self.signed.insert(member, signature);
         }
     }
 
-    /// Take the entry `next` when a quorum's signatures of it are here. Whether it was taken.
-    pub fn gather(&mut self, next: &Handoff) -> Result<bool, String> {
+    /// Take the entry `next` when a quorum's signatures of it are here, of the `members` of the last entry. Whether it was taken.
+    pub fn gather(&mut self, next: &Handoff, members: &[[u8; 32]]) -> Result<bool, String> {
         let bytes = next.to_bytes();
         // One that is of something else is dropped, and its member may send another.
-        let members = &self.members;
         self.signed.retain(|i, s| members.get(*i as usize).is_some_and(|k| signed_by(k, &bytes, s)));
         let quorum = self.last().quorum as usize;
         if self.signed.len() < quorum {
             return Ok(false);
         }
         let signatures = self.signed.iter().take(quorum).map(|(i, s)| (*i, *s)).collect();
-        let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: self.members.clone(), signatures } };
+        let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: members.to_vec(), signatures } };
         self.learn(&[step])
     }
 }
@@ -283,24 +276,32 @@ mod tests {
     /// A quorum's signatures of one entry are a step, whoever is away; signatures of another entry are none; and a node that was away learns the steps from another's bytes and has them after a restart.
     #[test]
     fn a_quorum_makes_a_step_and_who_was_away_learns_it() {
-        let members: Vec<[u8; 32]> = keys().iter().map(|k| k.verifying_key().to_bytes()).collect();
+        // Seat 2 is another's from the second epoch on.
+        let of = |epoch: u64| -> Vec<SigningKey> { (0..).zip(keys()).map(|(i, k)| if i == 2 && epoch >= 2 { SigningKey::from_bytes(&[9; 32]) } else { k }).collect() };
+        let names = |epoch: u64| -> Vec<[u8; 32]> { of(epoch).iter().map(|k| k.verifying_key().to_bytes()).collect() };
+        let members = names(0);
         let anchor = Handoff { instance: [7; 32], epoch: 0, prev_entry: [0; 32], prev_closing_batch: [0; 32], members_root: members_root(&HostKeccak256, members.as_flattened()), committee_size: 4, fault_bound: 1, quorum: 3 };
         let (here, away) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let mut t = Terms::open(here.path(), anchor, members.clone()).unwrap();
+        let mut t = Terms::open(here.path(), anchor).unwrap();
         for epoch in 1..=3u64 {
-            let (next, other) = (next_entry(t.last(), [epoch as u8; 32]), next_entry(t.last(), [0xEE; 32]));
+            let root = members_root(&HostKeccak256, names(epoch).as_flattened());
+            let (next, other) = (next_entry(t.last(), [epoch as u8; 32], root), next_entry(t.last(), [0xEE; 32], root));
             assert!(t.last().followed_by(&HostKeccak256, &next, &[epoch as u8; 32]));
-            let sign = |i: usize, e: &Handoff| keys()[i].sign(&e.to_bytes()).to_bytes();
+            let sign = |i: usize, e: &Handoff| of(epoch - 1)[i].sign(&e.to_bytes()).to_bytes();
             t.hear(epoch, 0, sign(0, &next));
             t.hear(epoch, 1, sign(1, &other));
             t.hear(epoch, 3, sign(3, &next));
             t.hear(epoch + 1, 2, sign(2, &next));
-            assert!(!t.gather(&next).unwrap(), "two of four, and one of another entry");
-            t.hear(epoch, 1, sign(1, &next));
-            assert!(t.gather(&next).unwrap());
+            let now = names(epoch - 1);
+            assert!(!t.gather(&next, &now).unwrap(), "two of four, and one of another entry");
+            // The signature of who has the seat in the other time.
+            t.hear(epoch, 2, SigningKey::from_bytes(&[if epoch == 3 { 3 } else { 9 }; 32]).sign(&next.to_bytes()).to_bytes());
+            assert!(!t.gather(&next, &now).unwrap(), "two of four, and one who has not that seat");
+            t.hear(epoch, 2, sign(2, &next));
+            assert!(t.gather(&next, &now).unwrap());
             assert_eq!((t.last(), t.entry(epoch), t.walk(epoch).len()), (&next, Some(&next), epoch as usize));
         }
-        let mut late = Terms::open(away.path(), anchor, members.clone()).unwrap();
+        let mut late = Terms::open(away.path(), anchor).unwrap();
         let mut steps = read_steps(&t.from(1)).unwrap();
         steps[1].cert.signatures.pop();
         assert!(late.learn(&steps).is_err(), "a step without its quorum");
@@ -309,7 +310,7 @@ mod tests {
         assert!(late.learn(&read_steps(&t.from(1)).unwrap()).unwrap());
         assert!(!late.learn(&read_steps(&t.from(1)).unwrap()).unwrap());
         drop(late);
-        let late = Terms::open(away.path(), anchor, members).unwrap();
+        let late = Terms::open(away.path(), anchor).unwrap();
         assert_eq!((late.last(), late.entry(2), late.entry(4)), (t.last(), t.entry(2), None));
     }
 }

@@ -637,6 +637,8 @@ solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	an_ord
 zerocheck-passes	dsig-slab	lib	-	word_ops::tests::rounds_made word_ops::tests::rows_made	light	-	-
 ssq-standing	solana-squared-node	test:samasika_consensus	-	standing::the_nodes_say	light	-	--nocapture
 ssq-follow	panzk-zkvm	lib	-	solana_squared::step::replay::	light	-	-
+ssq-seats	solana-squared-node	lib	-	seats::tests peers::tests terms::tests front::tests	light	-	--nocapture
+ssq-seats	solana-squared-node	test:multi_node_e2e	-	seats::	heavy	-	--nocapture --test-threads=1
 ssq-follow	solana-squared-node	test:multi_node_e2e	-	follow::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 ssq-node	solana-squared-node	test:samasika_consensus	-	the_chain_goes_on_past	light	-	--nocapture
 ssq-standing	solana-squared-node	test:multi_node_e2e	-	producers::one_command_starts	heavy	-	--nocapture --test-threads=1

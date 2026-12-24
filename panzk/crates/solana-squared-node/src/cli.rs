@@ -302,6 +302,11 @@ pub enum Commands {
         #[command(subcommand)]
         what: crate::credentials::CredentialsCmd,
     },
+    /// Seats of the committee: make a key for one, give one away, run its node, see who has them.
+    Seat {
+        #[command(subcommand)]
+        what: crate::seats::SeatCmd,
+    },
     #[command(flatten)]
     Ops(crate::ops::Ops),
     /// Open the vault of a network that `keygen` made on its cluster, where the vault program is already: pay its keys, make its token, seal the key of its
@@ -709,6 +714,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         }
         Commands::Agent { what } => crate::agent::run(what),
         Commands::Credentials { what } => crate::credentials::run(what),
+        Commands::Seat { what } => crate::seats::run(what),
         Commands::Ops(ops) => crate::ops::run(ops),
         Commands::Agile { what } => crate::agile::run(what),
         Commands::Bounty { what } => crate::bounty::run(what),

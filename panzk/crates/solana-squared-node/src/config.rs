@@ -413,12 +413,15 @@ impl NetworkManifest {
         }
     }
 
-    /// Whether `held`, which the vault on L1 has, is this network's committee, in whatever epoch it is.
+    /// Whether `held`, which the vault on L1 has, is this network's committee, in whatever epoch it is. Its seats may have gone to others since the first.
     pub fn is_with(&self, held: &Handoff) -> bool {
         let first = self.handoff();
         match &self.producers {
             Some(_) => held.body() == [0; HANDOFF_BODY],
-            None => first.is_ok_and(|f| Handoff { epoch: f.epoch, prev_entry: f.prev_entry, prev_closing_batch: f.prev_closing_batch, ..*held } == f),
+            None => first.is_ok_and(|f| {
+                let members_root = if held.epoch > f.epoch { f.members_root } else { held.members_root };
+                Handoff { epoch: f.epoch, prev_entry: f.prev_entry, prev_closing_batch: f.prev_closing_batch, members_root, ..*held } == f
+            }),
         }
     }
 
@@ -662,6 +665,9 @@ pub struct RoleConfig {
     pub private_names_from: Option<usize>,
     #[serde(default)]
     pub auth_token: Option<String>,
+    /// This node is not the operator's: it goes by the network's public manifest, signs what it sends with the key of its seat, and takes what is signed ([`crate::peers`]). It has no `auth_token`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
     /// The sequencer's: the public keys (hex, or as Solana addresses) of provers outside the network, which have no `auth_token` ([`crate::prove`]).
     #[serde(default)]
     pub prover_keys: Vec<String>,
@@ -701,6 +707,38 @@ fn default_gather_ms() -> u64 {
 }
 
 impl RoleConfig {
+    /// The defaults, without any key.
+    pub fn bare(role: RoleKind, bind_addr: &str, wal_dir: PathBuf, network_manifest: PathBuf) -> Self {
+        RoleConfig {
+            role,
+            bind_addr: bind_addr.into(),
+            wal_dir,
+            network_manifest,
+            secret_key_file: None,
+            payer_key_file: None,
+            member_index: None,
+            member_master_seed_file: None,
+            prover_id: None,
+            producer_index: None,
+            gpu: false,
+            threads: None,
+            poll_interval_ms: default_poll_ms(),
+            round_timeout_ms: default_round_timeout_ms(),
+            gather_ms: default_gather_ms(),
+            private_names_from: None,
+            auth_token: None,
+            outside: false,
+            prover_keys: vec![],
+            risk: Default::default(),
+            prices: Default::default(),
+            purse: None,
+            certs_dir: None,
+            onion_bind_addr: None,
+            onion_key_file: None,
+            credentials: None,
+        }
+    }
+
     /// The same for a network whose vault is at `l1_rpc_url`: on a cluster its batches cost lamports, and strangers can ask for them.
     pub fn on_l1(self, l1_rpc_url: &str) -> Self {
         let purse = (self.role == RoleKind::Sequencer && !crate::l1::is_local(l1_rpc_url)).then(|| self.purse.unwrap_or_default());

@@ -400,6 +400,7 @@ import PanZk.Zkvm.SlotEncryption
 import PanZk.Zkvm.SequencerEconomics
 import PanZk.Zkvm.SettlingPurse
 import PanZk.Zkvm.CommitteeHandover
+import PanZk.Zkvm.CommitteeSeats
 import PanZk.Zkvm.CommitteeFloor
 import PanZk.Zkvm.BoundedMessages
 import PanZk.Zkvm.InferenceActionGate

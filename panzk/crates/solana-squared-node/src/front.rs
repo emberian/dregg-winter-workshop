@@ -3,7 +3,8 @@
 //! serves wallets: to look, to hand in an action, and to ask the faucet. It holds no key and no state, and it is the one process with a public address.
 //!
 //! **Named or not there.** A request is passed on when [`looks`] or [`acts`] names it. `/peer`, `/rpc`, `/metrics` and what a node
-//! may add later answer 404 here. Provers reach the sequencer through it, by the two paths of [`crate::prove`], where the configuration says which node that is ([`FrontConfig::sequencer`]).
+//! may add later answer 404 here. Provers reach the sequencer through it, by the two paths of [`crate::prove`], where the configuration says which node that is ([`FrontConfig::sequencer`]). So does a member of the committee who is not the operator, by the messages that it signs ([`crate::peers`]): `/peer` is
+//! the sequencer's there and `/peer/light-client` that of the node that serves wallets. Without a peer's signature neither is there.
 //! An action goes on only if it is of a kind in [`KINDS`]: none of them costs the sequencer more than some hashes, the check of
 //! one proof and one run of the ledger's program. One costs more: a crank of an agent whose mind is a brain, with no thought shown, has the producer run and prove that brain, once for
 //! each episode ([`crate::agent::Thoughts`]).
@@ -42,7 +43,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::net::{Reply, refuse, reply, websocket};
-use crate::prove;
+use crate::{peers, prove};
 use crate::wire::WsEvent;
 
 /// `front.toml`.
@@ -117,6 +118,8 @@ pub struct Limits {
     pub all_keys: u32,
     pub queries: u32,
     pub all_queries: u32,
+    /// Messages of members that one address may send in ten seconds.
+    pub peers: u32,
     /// Proofs that one address may send in ten minutes. A batch has two.
     pub proofs: u32,
     /// Open sockets for events of one address, and of all; and as many requests of provers that wait for a job.
@@ -126,7 +129,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { looks: 200, actions: 20, all_actions: 60, solana: 40, solana_day: 5_000, faucet: 3, keys: 6, all_keys: 12, queries: 120, all_queries: 240, proofs: 200, sockets: 4, all_sockets: 500 }
+        Limits { looks: 200, actions: 20, all_actions: 60, solana: 40, solana_day: 5_000, faucet: 3, keys: 6, all_keys: 12, queries: 120, all_queries: 240, peers: 400, proofs: 200, sockets: 4, all_sockets: 500 }
     }
 }
 
@@ -231,6 +234,15 @@ fn takes(path: &str) -> bool {
     crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
+/// Whom a member's message goes to, of the sequencer and the node that serves wallets.
+fn peered<'a>(method: &Method, path: &str, sequencer: &'a str, node: &'a str) -> Option<&'a str> {
+    match path {
+        "/peer" if method == Method::POST => Some(sequencer),
+        "/peer/light-client" if method == Method::POST => Some(node),
+        _ => None,
+    }
+}
+
 /// Whether a prover outside asks this of the sequencer.
 fn proves(method: &Method, path: &str) -> bool {
     matches!((method, path), (&Method::GET, prove::LEASE_PATH) | (&Method::POST, prove::SUBMIT_PATH))
@@ -304,10 +316,11 @@ enum What {
     Key,
     Query,
     Proof,
+    Peer,
 }
 
 const SPAN: fn(What) -> Duration = |w| match w {
-    What::Look => Duration::from_secs(10),
+    What::Look | What::Peer => Duration::from_secs(10),
     What::Solana => Duration::from_secs(10),
     What::Act | What::Key | What::Query | What::Proof => Duration::from_secs(600),
     What::Faucet | What::SolanaDay => Duration::from_secs(86_400),
@@ -348,13 +361,14 @@ impl Known {
             What::Solana => (l.solana, "you ask Solana too often: wait some seconds"),
             What::SolanaDay => (l.solana_day, "you have asked Solana all that one address may in a day here"),
             What::Act => (l.actions, "too many actions from your address: wait some minutes"),
+            What::Peer => (l.peers, "too many messages from your address: wait some seconds"),
             What::Proof => (l.proofs, "too many proofs from your address: wait some minutes"),
             What::Query => (l.queries, "too many look-ups from your address: wait some minutes"),
             What::Key => (l.keys, "too many keys for private look-ups from your address: wait some minutes"),
             What::Faucet => (l.faucet, "too many requests to the faucet from your address: come back tomorrow"),
         };
         let mut all = match what {
-            What::Look | What::Solana | What::SolanaDay | What::Proof => None,
+            What::Look | What::Solana | What::SolanaDay | What::Proof | What::Peer => None,
             What::Key => Some((&mut self.all_keys, l.all_keys)),
             What::Query => Some((&mut self.all_queries, l.all_queries)),
             What::Act | What::Faucet => Some((&mut self.all, l.all_actions)),
@@ -664,25 +678,42 @@ impl Front {
             Ok(s) => s,
             Err(r) => return r,
         };
-        let Some(said) = req.headers().get(header::AUTHORIZATION).cloned() else { return refuse(StatusCode::UNAUTHORIZED, "a prover signs its requests") };
-        let (method, target) = (req.method().clone(), req.uri().path_and_query().map_or("", |t| t.as_str()).split_once("/node").map_or("", |t| t.1).to_string());
-        let says = req.headers().get(header::CONTENT_LENGTH).map(|v| v.to_str().ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX));
-        let bytes = says.unwrap_or(if submits { MOST_PROOF } else { 0 });
-        if bytes > MOST_PROOF {
+        let target = req.uri().path_and_query().map_or("", |t| t.as_str()).split_once("/node").map_or("", |t| t.1);
+        let (url, wait) = (format!("{to}{target}"), if submits { ACT } else { prove::MOST_WAIT + LOOK });
+        self.signed(url, who, req, MOST_PROOF, wait).await
+    }
+
+    /// Pass on what whoever sent it signed. The node at `url` judges the signature before it reads the body, and nobody here does.
+    async fn signed(self: &Arc<Self>, url: String, who: IpAddr, req: Request<Incoming>, most: usize, wait: Duration) -> Reply {
+        let Some(said) = req.headers().get(header::AUTHORIZATION).cloned() else { return refuse(StatusCode::UNAUTHORIZED, "this takes signed requests alone") };
+        let (method, says) = (req.method().clone(), req.headers().get(header::CONTENT_LENGTH).map(|v| v.to_str().ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX)));
+        let bytes = says.unwrap_or(if method == Method::POST { most } else { 0 });
+        if bytes > most {
             return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that is too large");
         }
         if let Err(why) = self.known().open(who, bytes) {
             return busy(why);
         }
         let _body = Body { front: self.clone(), who, bytes };
-        let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), MOST_PROOF).collect()).await {
+        let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), most).collect()).await {
             Ok(Ok(b)) => b.to_bytes(),
             Ok(Err(_)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "a body that broke off, or is too large"),
             Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come"),
         };
-        let wait = if submits { ACT } else { prove::MOST_WAIT + LOOK };
-        let (status, b) = answered(self.http.request(method, format!("{to}{target}")).timeout(wait).header(header::AUTHORIZATION, said), body).await;
+        let (status, b) = answered(self.http.request(method, url).timeout(wait).header(header::AUTHORIZATION, said), body).await;
         passed(status, b)
+    }
+
+    /// A message of a member who is not the operator.
+    async fn peer(self: &Arc<Self>, to: &str, who: IpAddr, req: Request<Incoming>) -> Reply {
+        // The operator's own processes have a token, and do not come this way.
+        if !req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).is_some_and(|a| a.starts_with(peers::SCHEME)) {
+            return refuse(StatusCode::NOT_FOUND, "no such thing here");
+        }
+        match self.admit(who, What::Peer) {
+            Ok(()) => self.signed(format!("{to}/peer"), who, req, MOST, ACT).await,
+            Err(r) => r,
+        }
     }
 
     /// `<place>/node<path>`.
@@ -690,6 +721,9 @@ impl Front {
         let who = who(peer, req.headers(), &self.behind);
         if let Some(to) = self.sequencer.as_ref().filter(|_| proves(req.method(), path)) {
             return self.prover(to, who, req).await;
+        }
+        if let Some(to) = self.sequencer.as_ref().and_then(|s| peered(req.method(), path, s, &self.node)) {
+            return self.peer(to, who, req).await;
         }
         match *req.method() {
             Method::OPTIONS => reply(StatusCode::NO_CONTENT, Vec::new(), true),
@@ -1086,6 +1120,12 @@ mod tests {
         assert!(proves(&Method::GET, "/v1/prover/lease") && proves(&Method::POST, "/v1/prover/submit"));
         for (m, p) in [(Method::POST, "/v1/prover/lease"), (Method::GET, "/v1/prover/submit"), (Method::GET, "/v1/prover/"), (Method::POST, "/peer")] {
             assert!(!proves(&m, p) && !looks(p) && !takes(p), "{p}");
+        }
+        // A member's messages go to one of two nodes.
+        let of = |m: Method, p: &str| peered(&m, p, "sequencer", "light");
+        assert_eq!([of(Method::POST, "/peer"), of(Method::POST, "/peer/light-client"), of(Method::GET, "/peer"), of(Method::POST, "/peer/"), of(Method::POST, "/peer/committee-0")], [Some("sequencer"), Some("light"), None, None, None]);
+        for p in ["/peer", "/peer/light-client"] {
+            assert!(!looks(p) && !takes(p), "{p}");
         }
         assert!(looks("/markets") && !looks("/markets/quote") && acts("/market", b"{}").is_ok());
         assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok() && acts("/submit", br#"{"kind":"shield","notes":[]}"#).is_ok() && acts("/submit", br#"{"kind":"name","tx_hex":""}"#).is_ok() && acts("/submit", br#"{"kind":"piece","given_hex":""}"#).is_ok());

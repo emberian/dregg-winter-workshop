@@ -117,6 +117,7 @@ impl Net {
             items: d.items().to_vec(),
             prices: [1, 1, 1_000],
             keys: vec![],
+            seats: vec![],
             tables: vec![],
         };
         let a = assemble(&mut self.sequencer, &self.state, &public, sealed, true).unwrap();

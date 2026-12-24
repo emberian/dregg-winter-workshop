@@ -86,7 +86,9 @@ KEYS_DIR=<dir>/keys rollout/rollout.sh committee-2    # only this one
 * **Solana's RPC.** With `SOLANA_SQUARED_L1_RPC_URL` and `HELIUS_API_KEY_FILE` set, `rollout.sh` gives the hosts both. Without them a host keeps what it has, and a node with neither asks the manifest's public RPC.
 * **What a node reads beside its keys** goes along: the statements it checks certificates against, the verifier that a prover's key is made of, and the members' keys of slot encryption. The unit lets a node write to `wal` and, where it erases or adds to a key, `own`. What a node says is in the journal: `journalctl --user -u solana-squared-<name>`.
 
-`keygen` gives every node's file the same `auth_token`. `POST /peer` believes the name a sender gives, and the token keeps strangers from that endpoint. `deploy-systemd` refuses nodes on more than one host without it. It is sent as it is, so put the nodes on a private network or behind TLS.
+`keygen` gives every node's file the same `auth_token`. `POST /peer` believes the name that a sender with the token gives. `deploy-systemd` refuses nodes on more than one host without it. It is sent as it is, so put the nodes on a private network or behind TLS.
+
+**Give nobody else the token.** Who has [a seat of the committee](consensus.md#a-seat-goes-to-somebody-else) and is not you signs each message with the key of the seat, and your nodes sign what they send there and leave the token out. Such a member reaches your nodes by the front: `POST /node/peer` is the sequencer's and `POST /node/peer/light-client` the light client's, and both take a message only with the signature of a key that has a seat now or in one of the two epochs that come.
 
 ## What machine it takes
 

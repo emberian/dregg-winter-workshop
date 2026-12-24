@@ -10,7 +10,7 @@
 //! **Peers.** A message is a `POST /peer` of `{"from": PeerId, "msg": WireMsg}`. What the receiver's state machine answers its sender
 //! at once goes back in the response, and the sender takes it as a message of that peer. So a peer that nobody can connect to, such
 //! as a prover behind a NAT, gets its jobs in the answers to its polls. `from` is what the sender says: votes, headers, releases and
-//! promises carry their own signatures, and `auth_token` keeps strangers from the endpoint.
+//! promises carry their own signatures, and `auth_token` keeps strangers from the endpoint. Who has a seat of the committee and is not the operator signs what it sends ([`crate::peers`]).
 //!
 //! **Provers outside.** `GET /v1/prover/lease` and `POST /v1/prover/submit`, signed by the prover's key: one that the sequencer's `prover_keys` has, or any with `any_prover` ([`crate::prove`]).
 //!
@@ -23,14 +23,15 @@
 //! **Operators.** `/health` answers while the process runs, `/ready` when it can do its work and otherwise with 503 and why ([`crate::health`]), `/status`
 //! says how it stands, and `/metrics` says it to Prometheus.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
@@ -55,7 +56,9 @@ use crate::health::{Alarms, L1Watch, metrics, unready};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::names_desk::{Desk, No, private};
 use crate::studio_desk::{Proofs, is_process};
+use crate::peers;
 use crate::prove::{self, Asker, Lease, Outsiders};
+use crate::seats::{Holder, Sitting};
 use crate::terms::KeyJob;
 use crate::credentials::admitted;
 use crate::wire::{DoorsQuery, MempoolAction, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
@@ -110,6 +113,7 @@ struct Effects {
     producers: u32,
     watchtowers: u32,
     outboxes: HashMap<PeerId, mpsc::Sender<WireMsg>>,
+    seats: Seated,
     ws: broadcast::Sender<WsEvent>,
     alarms: Arc<Alarms>,
     l1: std_mpsc::Sender<L1Action>,
@@ -122,7 +126,52 @@ struct Effects {
     pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
 }
 
+/// Where the members' nodes are, and who speaks for them.
+struct Seated {
+    /// The members' queues at the addresses of the manifest, and the seats that went to addresses of their own.
+    first: HashMap<PeerId, mpsc::Sender<WireMsg>>,
+    at: HashMap<u32, Holder>,
+    known: Known,
+    opens: Opens,
+    /// Solana is on this machine, and then the members may be too.
+    local: bool,
+    rt: tokio::runtime::Handle,
+}
+
+/// The keys whose signatures a node takes, and whom each speaks for.
+type Known = Arc<RwLock<Vec<(PeerId, [u8; 32])>>>;
+
 impl Effects {
+    /// Members' seats went to others: from now on their nodes are where those say, and it is their keys that speak for the seats.
+    fn sit(&mut self, s: Sitting) {
+        {
+            let mut known = self.seats.known.write().unwrap_or_else(|e| e.into_inner());
+            known.retain(|k| !matches!(k.0, PeerId::Committee(_)));
+            known.extend(s.keys.iter().map(|(i, k)| (PeerId::Committee(*i), *k)));
+        }
+        let at: HashMap<u32, Holder> = s.at.into_iter().collect();
+        for i in self.seats.at.keys().chain(at.keys()).copied().collect::<BTreeSet<u32>>() {
+            let peer = PeerId::Committee(i);
+            if at.get(&i) == self.seats.at.get(&i) || peer == self.me {
+                continue;
+            }
+            let queue = match at.get(&i) {
+                None => self.seats.first.get(&peer).cloned(),
+                Some(h) if self.seats.local || peers::is_outside(&h.endpoint) => {
+                    eprintln!("[{}] seat {i} of the committee is at {}", self.role.as_str(), h.endpoint);
+                    Some(self.seats.opens.outbox(&self.seats.rt, peer, Way { url: format!("{}/peer", h.endpoint), is: peer, own: false }))
+                }
+                Some(h) => {
+                    eprintln!("[{}] seat {i} of the committee says it is at {}, which is nowhere outside: nothing is sent there", self.role.as_str(), h.endpoint);
+                    None
+                }
+            };
+            drop(self.outboxes.remove(&peer));
+            self.outboxes.extend(queue.map(|q| (peer, q)));
+        }
+        self.seats.at = at;
+    }
+
     fn send(&self, to: PeerId, msg: WireMsg) {
         match self.outboxes.get(&to) {
             Some(q) => {
@@ -176,6 +225,7 @@ impl Effects {
                 NodeEffect::MakeKeys(job) => {
                     let _ = self.keys.send(job);
                 }
+                NodeEffect::Sitting(s) => self.sit(s),
                 NodeEffect::Check { id, jobs } => {
                     let _ = self.checks.send((id, jobs));
                 }
@@ -380,15 +430,32 @@ fn base_url(u: &str) -> String {
     if u.contains("://") { u.to_string() } else { format!("http://{u}") }
 }
 
-/// Where each peer that has an address takes messages.
-fn addresses(m: &NetworkManifest) -> HashMap<PeerId, String> {
-    let mut a = HashMap::from([(PeerId::Sequencer, base_url(&m.sequencer_url)), (PeerId::LightClient(0), base_url(&m.light_client_url))]);
+/// How a peer is reached: where it takes messages, who it is that answers there, and whether that is a process of the same operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Way {
+    url: String,
+    is: PeerId,
+    own: bool,
+}
+
+/// Where each peer that has an address takes messages. A node outside has the network's front alone: the sequencer is behind it, and for the members it asks the light client, which has what they have.
+fn addresses(m: &NetworkManifest, outside: bool) -> HashMap<PeerId, Way> {
+    let at = |p: PeerId, u: &str| (!u.trim().is_empty()).then(|| (p, Way { url: format!("{}/peer", base_url(u)), is: p, own: true }));
+    let light = PeerId::LightClient(0);
+    if outside {
+        let url = base_url(&m.sequencer_url);
+        let shown = Way { url: format!("{url}/peer/light-client"), is: light, own: false };
+        let mut a = HashMap::from([(PeerId::Sequencer, Way { url: format!("{url}/peer"), is: PeerId::Sequencer, own: false }), (light, shown.clone())]);
+        a.extend(m.members.iter().map(|e| (PeerId::Committee(e.index), shown.clone())));
+        return a;
+    }
+    let mut a: HashMap<PeerId, Way> = [at(PeerId::Sequencer, &m.sequencer_url), at(light, &m.light_client_url)].into_iter().flatten().collect();
     if let Some(p) = &m.producers {
         a.remove(&PeerId::Sequencer);
-        a.extend(p.list.iter().enumerate().map(|(i, e)| (PeerId::Producer(i as u32), base_url(&e.endpoint))));
+        a.extend(p.list.iter().enumerate().filter_map(|(i, e)| at(PeerId::Producer(i as u32), &e.endpoint)));
     }
-    a.extend(m.members.iter().map(|e| (PeerId::Committee(e.index), base_url(&e.endpoint))));
-    a.extend(m.watchtower_urls.iter().enumerate().map(|(i, u)| (PeerId::Watchtower(i as u32), base_url(u))));
+    a.extend(m.members.iter().filter_map(|e| at(PeerId::Committee(e.index), &e.endpoint)));
+    a.extend(m.watchtower_urls.iter().enumerate().filter_map(|(i, u)| at(PeerId::Watchtower(i as u32), u)));
     a
 }
 
@@ -403,13 +470,35 @@ async fn read_limited(mut r: reqwest::Response) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-struct Outbox {
-    to: PeerId,
-    url: String,
+/// What a node opens the ways to its peers with.
+#[derive(Clone)]
+struct Opens {
     me: PeerId,
+    vault: [u8; 32],
+    /// What the processes of one operator know each other by, and the key of this node's own part in the network, by which everybody else knows it.
     token: Option<String>,
+    key: Option<Arc<SigningKey>>,
     http: reqwest::Client,
     core: mpsc::Sender<CoreCmd>,
+    stop: watch::Receiver<bool>,
+}
+
+impl Opens {
+    /// The queue of what is sent to `to`, until the node stops or the queue is dropped.
+    fn outbox(&self, rt: &tokio::runtime::Handle, to: PeerId, way: Way) -> mpsc::Sender<WireMsg> {
+        let (tx, rx) = mpsc::channel(PEER_QUEUE);
+        let (out, mut stopping) = (Outbox { to, way, by: self.clone() }, self.stop.clone());
+        rt.spawn(async move {
+            tokio::select! { () = set(&mut stopping) => {}, () = out.run(rx) => {} }
+        });
+        tx
+    }
+}
+
+struct Outbox {
+    to: PeerId,
+    way: Way,
+    by: Opens,
 }
 
 impl Outbox {
@@ -419,7 +508,7 @@ impl Outbox {
             match self.post(&msg).await {
                 Ok(answers) => {
                     for msg in answers {
-                        if self.core.send(CoreCmd::Event(NodeIn::Net { from: self.to, msg })).await.is_err() {
+                        if self.by.core.send(CoreCmd::Event(NodeIn::Net { from: self.to, msg })).await.is_err() {
                             return;
                         }
                     }
@@ -430,18 +519,16 @@ impl Outbox {
     }
 
     async fn post(&self, msg: &WireMsg) -> Result<Vec<WireMsg>, String> {
-        #[derive(Serialize)]
-        struct Out<'a> {
-            from: PeerId,
-            msg: &'a WireMsg,
-        }
-        let body = Bytes::from(serde_json::to_vec(&Out { from: self.me, msg }).map_err(|e| e.to_string())?);
+        let body = Bytes::from(serde_json::to_vec(&peers::Out { from: self.by.me, msg }).map_err(|e| e.to_string())?);
         let mut wait = Duration::from_millis(50);
         let mut tried = 0;
         let r = loop {
-            let mut req = self.http.post(format!("{}/peer", self.url)).header(header::CONTENT_TYPE, "application/json").body(body.clone());
-            if let Some(t) = &self.token {
+            let mut req = self.by.http.post(&self.way.url).header(header::CONTENT_TYPE, "application/json").body(body.clone());
+            // The token goes to nobody else's process.
+            if let Some(t) = self.by.token.as_ref().filter(|_| self.way.own) {
                 req = req.bearer_auth(t);
+            } else if let Some(k) = self.by.key.as_ref().filter(|_| !self.way.own) {
+                req = req.header(header::AUTHORIZATION, peers::sign(k, &self.by.vault, self.by.me, self.way.is, &body));
             }
             match req.send().await {
                 Ok(r) => break r,
@@ -645,7 +732,12 @@ pub(crate) type Reply = Response<Full<Bytes>>;
 
 pub(crate) struct Server {
     role: RoleKind,
+    me: PeerId,
+    vault: [u8; 32],
     token: Option<String>,
+    /// [`RoleConfig::outside`], and whose signatures are taken.
+    outside: bool,
+    known: Known,
     provers: Outsiders,
     profile: String,
     /// Who takes what a gateway passes on: the first that answers.
@@ -828,7 +920,17 @@ impl Server {
         got.is_some_and(|g| same(g.as_bytes(), want.as_bytes()))
     }
 
-    async fn peer(&self, headers: &HeaderMap, body: &[u8]) -> Reply {
+    /// Who sends a message to `/peer`, as far as its header says: read before its body is.
+    fn speaker(&self, h: &HeaderMap) -> Result<Speaker, String> {
+        match h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).filter(|a| a.starts_with(peers::SCHEME)) {
+            Some(a) => peers::signer(&self.known.read().unwrap_or_else(|e| e.into_inner()), &self.vault, self.me, a).map(Speaker::Signed),
+            None if self.outside => Ok(Speaker::Nobody),
+            None if self.authorized(h) => Ok(Speaker::Own),
+            None => Err("no such peer".into()),
+        }
+    }
+
+    async fn peer(&self, by: Speaker, headers: &HeaderMap, body: &[u8]) -> Reply {
         // A web page can send this type only where the answer to a preflight allows it, and here it does not.
         let json_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("application/json"));
         if !json_type {
@@ -843,6 +945,16 @@ impl Server {
         }) {
             Ok(x) => x,
             Err(e) => return reply(StatusCode::BAD_REQUEST, json!({ "error": e }).to_string().into_bytes(), false),
+        };
+        let no = |why: &str| reply(StatusCode::UNAUTHORIZED, json!({ "error": why }).to_string().into_bytes(), false);
+        let from = match by {
+            Speaker::Own => from,
+            Speaker::Signed(s) if !s.sent(body) => return no("another body than the one that is signed"),
+            Speaker::Signed(s) if s.from == from => from,
+            Speaker::Signed(_) => return no("signed for another peer than it says it is of"),
+            // Nobody's place in the network: the answer goes back by this connection and no other.
+            Speaker::Nobody if peers::is_open(&msg) => PeerId::LightClient(u32::MAX),
+            Speaker::Nobody => return no("this node is told such things by the members and the sequencer, who sign them"),
         };
         let (tx, got) = oneshot::channel();
         if self.core.send(CoreCmd::Peer { from, msg, reply: tx }).await.is_err() {
@@ -1149,7 +1261,7 @@ impl Server {
         }
     }
 
-    async fn route(&self, method: &Method, path: &str, q: Option<&str>, headers: &HeaderMap, body: Vec<u8>) -> Reply {
+    async fn route(&self, method: &Method, path: &str, q: Option<&str>, body: Vec<u8>) -> Reply {
         let bad = |e: String| refuse(StatusCode::BAD_REQUEST, &e);
         if path == "/layers" || path.starts_with("/layers/") {
             let Some(at) = &self.layers else { return refuse(StatusCode::NOT_FOUND, "nothing shows the layers of this network") };
@@ -1255,7 +1367,6 @@ impl Server {
         }
         match path {
             "/rpc" => self.rpc(body).await,
-            "/peer" => self.peer(headers, &body).await,
             "/names/key" | "/names/ask" => self.read_names(path, body).await,
             "/quote" => match parse::<QuoteRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::QuoteAmm { sell: r.sell, amount: r.amount.0 }).await,
@@ -1298,7 +1409,7 @@ impl Server {
         if path == "/peer" {
             return refuse(StatusCode::NOT_FOUND, "peers have an address");
         }
-        self.route(&method, path, q, &HeaderMap::new(), r.body).await
+        self.route(&method, path, q, r.body).await
     }
 
     async fn serve(&self, mut req: Request<Incoming>) -> Reply {
@@ -1309,10 +1420,15 @@ impl Server {
         if path == "/ws" && req.method() == Method::GET {
             return websocket(&mut req, self.ws.subscribe(), self.stop.clone(), ());
         }
-        // Before its body is read.
-        if path == "/peer" && req.method() == Method::POST && !self.authorized(req.headers()) {
-            return reply(StatusCode::UNAUTHORIZED, json!({ "error": "no such peer" }).to_string().into_bytes(), false);
+        // Its address is everybody's, and it serves no wallets.
+        if self.outside && path != "/peer" && !matches!(path.as_str(), "/health" | "/ready" | "/status") {
+            return refuse(StatusCode::NOT_FOUND, "this is the node of a member of the committee: the network's front serves wallets");
         }
+        // Before its body is read.
+        let speaker = match (path == "/peer" && req.method() == Method::POST).then(|| self.speaker(req.headers())).transpose() {
+            Ok(s) => s,
+            Err(e) => return reply(StatusCode::UNAUTHORIZED, json!({ "error": e }).to_string().into_bytes(), false),
+        };
         let prover = matches!((req.method(), path.as_str()), (&Method::GET, prove::LEASE_PATH) | (&Method::POST, prove::SUBMIT_PATH));
         let asker = if prover {
             let said = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
@@ -1337,12 +1453,24 @@ impl Server {
             Ok(Err(e)) => return refuse(StatusCode::BAD_REQUEST, &format!("the body: {e}")),
             Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come"),
         };
+        if let Some(by) = speaker {
+            return self.peer(by, &parts.headers, &body).await;
+        }
         match asker {
             Some(by) if parts.method == Method::GET => self.lease(by, parts.uri.query()).await,
             Some(by) => self.proved(by, &body).await,
-            None => self.route(&parts.method, &path, parts.uri.query(), &parts.headers, body).await,
+            None => self.route(&parts.method, &path, parts.uri.query(), body).await,
         }
     }
+}
+
+/// Whose word a message to `/peer` is.
+enum Speaker {
+    /// A process of this operator's, which has the token.
+    Own,
+    /// Who has a key that the network knows.
+    Signed(peers::Signed),
+    Nobody,
 }
 
 /// Open a WebSocket that gets every one of `events`, one JSON text a frame. `seat` is held for as long as it is open.
@@ -1533,7 +1661,16 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (core_cfg, core_manifest, core_ws, core_alarms) = (cfg.clone(), manifest.clone(), ws.clone(), alarms.clone());
     let queues: Arc<Mutex<HashMap<PeerId, mpsc::Sender<WireMsg>>>> = Arc::default();
     let core_queues = queues.clone();
-    let (go_tx, go) = std_mpsc::channel::<()>();
+    let (go_tx, go) = std_mpsc::channel::<Opens>();
+    let known: Known = Arc::default();
+    {
+        let mut known = known.write().unwrap_or_else(|e| e.into_inner());
+        if manifest.producers.is_none() {
+            known.push((PeerId::Sequencer, manifest.operator_pubkey()?));
+            known.extend((0..).map(PeerId::Committee).zip(manifest.member_pubkeys()?));
+        }
+    }
+    let (core_known, rt, local) = (known.clone(), tokio::runtime::Handle::current(), crate::l1::is_local(&manifest.l1_rpc_url));
     thread(&format!("ssq-{}", role.as_str()), &ended_tx, move || {
         let _closed = Ended(Arc::new(closed_tx));
         let mut core = match NodeCore::open(&core_cfg, &core_manifest) {
@@ -1542,15 +1679,18 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         };
         core.check_beside();
         let _ = ready_tx.send(Ok(core.peer_id));
-        if go.recv().is_err() {
-            return;
-        }
+        let Ok(opens) = go.recv() else { return };
+        let outboxes = std::mem::take(&mut *core_queues.lock().expect("no holder panics"));
+        let me = core.peer_id;
+        // A node outside reaches one and the same process for all members.
+        let members = core_manifest.members.iter().map(|m| m.index);
         let mut fx = Effects {
             role,
-            me: core.peer_id,
-            committee: core_manifest.members.iter().map(|m| m.index).collect(),
+            me,
+            committee: if core_cfg.outside { members.filter(|i| PeerId::Committee(*i) != me).take(1).collect() } else { members.collect() },
+            seats: Seated { first: outboxes.clone(), at: HashMap::new(), known: core_known, opens, local, rt },
             watchtowers: core_manifest.watchtower_urls.len() as u32,
-            outboxes: std::mem::take(&mut *core_queues.lock().expect("no holder panics")),
+            outboxes,
             ws: core_ws,
             alarms: core_alarms,
             l1: l1_tx,
@@ -1567,16 +1707,14 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let me: PeerId = ready.await.map_err(|_| "the node's thread ended at its start".to_string())??;
 
     let mut tasks = JoinSet::new();
-    for (to, url) in addresses(&manifest).into_iter().filter(|(p, _)| *p != me) {
-        let (tx, rx) = mpsc::channel(PEER_QUEUE);
+    // The key by which others know this node: the operator's, or its seat's.
+    let own_key = cfg.secret_key_file.as_ref().filter(|_| matches!(role, RoleKind::Sequencer | RoleKind::Committee)).map(crate::config::load_ed25519_signing_key).transpose()?;
+    let opens = Opens { me, vault: manifest.vault_address()?, token: cfg.auth_token.clone(), key: own_key.map(Arc::new), http: http.clone(), core: core_tx.clone(), stop: stopping.clone() };
+    for (to, way) in addresses(&manifest, cfg.outside).into_iter().filter(|(p, _)| *p != me) {
+        let tx = opens.outbox(&tokio::runtime::Handle::current(), to, way);
         queues.lock().expect("no holder panics").insert(to, tx);
-        let out = Outbox { to, url, me, token: cfg.auth_token.clone(), http: http.clone(), core: core_tx.clone() };
-        let mut stopping = stopping.clone();
-        tasks.spawn(async move {
-            tokio::select! { () = set(&mut stopping) => {}, () = out.run(rx) => {} }
-        });
     }
-    let _ = go_tx.send(());
+    let _ = go_tx.send(opens);
 
     // L1. The client may block, and is made, used and dropped on its own thread.
     let (l1_cfg, l1_manifest, l1_core, l1_slot, l1_ws) = (cfg.clone(), manifest.clone(), core_tx.clone(), slot.clone(), ws.clone());
@@ -1683,7 +1821,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&json!({ "ok": manifest.for_strangers() })).map_err(|e| e.to_string())?;
-    let server = Arc::new(Server { role, token: cfg.auth_token, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
+    let server = Arc::new(Server { role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

@@ -571,6 +571,8 @@ impl Sim {
                         self.at(when, Event::Proved { by: p, output });
                     }
                 }
+                // The nodes here go by the seats' numbers, whoever has them.
+                NodeEffect::Sitting(_) => {}
                 NodeEffect::MakeKeys(job) => {
                     let when = self.now + 500 + self.rng.below(1_000);
                     self.at(when, Event::Keys(p, job.run().unwrap()));

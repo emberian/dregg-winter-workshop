@@ -28,7 +28,8 @@ use dreggference_wire::pool5::DrgPool5Note;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address as Payee};
-use dsig_solana_wire::bridge_vault::{Handoff, Header, message_salt};
+use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::bridge_vault::{Handoff, Header, message_salt, members_root};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::sem_vm::SemTileCounts;
@@ -71,6 +72,7 @@ use crate::holder::TAKEN;
 use crate::names::{self, Names, is_names};
 use panzk_zkvm::solana_squared::collection::Book as Studio;
 use crate::markets::{self, MarketAct, Markets, MarketsEnv};
+use crate::seats::{Gift, Holder, MOST_ENDPOINT};
 use crate::slots::slot_fees;
 use crate::below;
 use crate::child::{self, Brought, Kept};
@@ -156,7 +158,7 @@ impl PoolEnv {
 pub struct Env {
     pub of: StepChain,
     pub inst: Root,
-    /// The vault's address, its first committee, whose members and numbers every later one has, and which batches each has.
+    /// The vault's address, its first committee, whose numbers every later one has, its members, and which batches each has. Who has the seats later is in the state ([`Seats`]).
     pub instance: [u8; 32],
     pub roster: Handoff,
     pub members: Vec<[u8; 32]>,
@@ -296,10 +298,10 @@ impl Env {
         crate::l1_shown::Shown::of(self, claims, proofs).map(|_| ()).map_err(|e| format!("L1 cannot be shown it: {e}"))
     }
 
-    /// Whether `r` is a member's own, of its place and of the epoch it names.
-    pub fn registers(&self, r: &Registration) -> bool {
-        let of = Handoff { epoch: r.schedule.epoch, ..self.roster };
-        Committee::without_keys(of, &self.members, self.ticket_bits).is_ok_and(|mut c| c.register(r.schedule.member, r, true).is_ok())
+    /// Whether `r` is the own of who has that seat in the epoch it names, by `seats`.
+    pub fn registers(&self, seats: &Seats, r: &Registration) -> bool {
+        let epoch = r.schedule.epoch;
+        Committee::without_keys(seats.roster(self, epoch), &seats.members(self, epoch), self.ticket_bits).is_ok_and(|mut c| c.register(r.schedule.member, r, true).is_ok())
     }
 
     /// Do `f` with the tables of stakes that `public` has, and no others. Where there is one sequencer nobody votes for stake, and nobody has compared them.
@@ -647,36 +649,78 @@ pub struct DeskState {
     pub seats: Seats,
 }
 
-/// The registrations of members that batches have brought, by epoch and place in the roster, each with whether it came before its epoch began. Those of the first epoch are in the manifest. The
-/// members of whom an epoch's tickets are have to be the same for everybody who opens one, so they are the state's.
+/// The committee's seats, as batches have changed them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Seats(BTreeMap<(u64, u32), (Vec<u8>, bool)>);
+pub struct Seats {
+    /// The registrations of members that batches have brought, by epoch and place in the roster, each with whether it came before its epoch began. Those of the first epoch are in the manifest. The
+    /// members of whom an epoch's tickets are have to be the same for everybody who opens one, so they are the state's.
+    keys: BTreeMap<(u64, u32), (Vec<u8>, bool)>,
+    /// Who has the seats from an epoch on, for each epoch in which some went to others (Lean `CommitteeSeats.Rosters`). Before the first of them they are the manifest's members'.
+    held: BTreeMap<u64, Vec<Holder>>,
+}
 
 impl Seats {
     pub fn has(&self, epoch: u64, member: u32) -> bool {
-        self.0.contains_key(&(epoch, member))
+        self.keys.contains_key(&(epoch, member))
     }
 
     /// The members that have registered for `epoch`.
     pub fn of(&self, epoch: u64) -> impl Iterator<Item = (u32, Registration, bool)> + '_ {
-        self.0.range((epoch, 0)..=(epoch, u32::MAX)).filter_map(|(k, (b, in_time))| Some((k.1, decode_registration(b)?, *in_time)))
+        self.keys.range((epoch, 0)..=(epoch, u32::MAX)).filter_map(|(k, (b, in_time))| Some((k.1, decode_registration(b)?, *in_time)))
+    }
+
+    /// Who has the seats in `epoch`: for good for that of the state's next batch and the one after it, and as far as is said now for the next but one.
+    pub fn holders(&self, env: &Env, epoch: u64) -> Vec<Holder> {
+        let first = || env.members.iter().map(|k| Holder { key: *k, endpoint: String::new() }).collect();
+        self.held.range(..=epoch).next_back().map_or_else(first, |h| h.1.clone())
+    }
+
+    pub fn members(&self, env: &Env, epoch: u64) -> Vec<[u8; 32]> {
+        self.holders(env, epoch).iter().map(|h| h.key).collect()
+    }
+
+    /// The roster of `epoch`, without what comes of the epochs before: what its members register under.
+    pub fn roster(&self, env: &Env, epoch: u64) -> Handoff {
+        Handoff { epoch, members_root: members_root(&HostKeccak256, self.members(env, epoch).as_flattened()), ..env.roster }
+    }
+
+    /// Whether a batch of the epoch `now` takes the gift `g` (Lean `CommitteeSeats.gives`): for the epoch after next, from who has the seat in the one before that, once, and to a key that has no other.
+    pub fn gives(&self, env: &Env, now: u64, g: &Gift) -> bool {
+        let (i, before, then) = (g.member as usize, self.holders(env, now + 1), self.holders(env, now + 2));
+        let (Some(a), Some(b)) = (before.get(i), then.get(i)) else { return false };
+        let to = &g.offer.to.key;
+        !env.stakers && g.term == now + 2 && a == b && (*to == a.key || then.iter().all(|h| h.key != *to)) && g.is_of(&env.instance, &a.key)
+    }
+
+    /// Take the gifts that batch `seq` brings. One that does not hold is passed over.
+    pub(crate) fn give(&mut self, env: &Env, seq: u64, gifts: &[String]) {
+        let now = env.shares.epoch_of(seq);
+        for g in gifts.iter().take(env.members.len()).filter_map(|g| Gift::from_bytes(&hex::decode(g).ok()?)) {
+            if self.gives(env, now, &g) {
+                let mut then = self.holders(env, now + 2);
+                then[g.member as usize] = g.offer.to;
+                self.held.insert(now + 2, then);
+            }
+        }
     }
 
     /// Take what batch `seq` brings: a registration for its own epoch or the next, by a member that has none there. Anything else is passed over, or no batch would follow one that a proposer
     /// put it in.
-    fn take(&mut self, env: &Env, seq: u64, keys: &[String]) {
+    pub(crate) fn take(&mut self, env: &Env, seq: u64, keys: &[String]) {
         let now = env.shares.epoch_of(seq);
         for k in keys.iter().take(2 * env.members.len()) {
             let Some((b, r)) = hex::decode(k).ok().and_then(|b| decode_registration(&b).map(|r| (b, r))) else { continue };
             let (epoch, member) = (r.schedule.epoch, r.schedule.member);
-            if epoch == 0 || !(now..=now + 1).contains(&epoch) || self.has(epoch, member) || !env.registers(&r) {
+            if epoch == 0 || !(now..=now + 1).contains(&epoch) || self.has(epoch, member) || !env.registers(self, &r) {
                 continue;
             }
-            self.0.insert((epoch, member), (b, epoch > now));
+            self.keys.insert((epoch, member), (b, epoch > now));
         }
         // Those of the epoch before stay: a member that was away is shown its last batch.
         let kept = env.shares.epoch_of(seq + 1).saturating_sub(1);
-        self.0.retain(|k, _| k.0 >= kept);
+        self.keys.retain(|k, _| k.0 >= kept);
+        let from = self.held.range(..=kept).next_back().map(|h| *h.0);
+        self.held.retain(|e, _| from.is_none_or(|f| *e >= f));
     }
 }
 
@@ -892,11 +936,19 @@ impl DeskState {
             w.bytes(&b);
         }
         w.bytes(&serde_json::to_vec(&(&self.window, &self.cleared)).expect("a window is JSON"));
-        w.u32(self.seats.0.len() as u32);
-        for ((epoch, _), (b, in_time)) in &self.seats.0 {
+        w.u32(self.seats.keys.len() as u32);
+        for ((epoch, _), (b, in_time)) in &self.seats.keys {
             w.u64(*epoch);
             w.u8(u8::from(*in_time));
             w.bytes(b);
+        }
+        w.u32(self.seats.held.len() as u32);
+        for (epoch, holders) in &self.seats.held {
+            w.u64(*epoch);
+            for h in holders {
+                w.fixed(&h.key);
+                w.bytes(h.endpoint.as_bytes());
+            }
         }
         w.bytes(&self.names.to_bytes());
         w.bytes(&self.studio.to_bytes());
@@ -945,7 +997,10 @@ impl DeskState {
                 let (epoch, in_time, b) = (r.u64()?, r.u8()? == 1, r.vec(1 << 16)?);
                 Some(((epoch, decode_registration(&b)?.schedule.member), (b, in_time)))
             };
-            let seats = Seats((0..r.u32()?).map(|_| seat(&mut r)).collect::<Option<_>>()?);
+            let keys = (0..r.u32()?).map(|_| seat(&mut r)).collect::<Option<_>>()?;
+            let holder = |r: &mut BinReader<'_>| Some(Holder { key: r.fixed()?, endpoint: String::from_utf8(r.vec(MOST_ENDPOINT)?).ok()? });
+            let held = (0..r.u32()?).map(|_| Some((r.u64()?, env.members.iter().map(|_| holder(&mut r)).collect::<Option<_>>()?))).collect::<Option<_>>()?;
+            let seats = Seats { keys, held };
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -1050,6 +1105,9 @@ pub struct PublicPart {
     /// Members' keys of the epoch that comes, and of this one from who was late: [`encode_registration`](crate::wire::encode_registration) in hex.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
+    /// Seats that go to somebody else: [`Gift`] in hex.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<String>,
     /// The tables of stakes that its actions write in the instance's book, each with its epoch (`Weights` in hex). Who votes for the batch compares them with L1 first: once
     /// it is locked everybody takes them from here, or two nodes that see L1 at two moments would make two batches of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2608,6 +2666,7 @@ pub fn again(env: &mut Env, pre: &DeskState, script: &Script, h: &Header) -> Res
 /// The state that a batch leaves, when its header is known.
 fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, h: &Header, script: &Script) -> DeskState {
     (state.seq, state.inbox_chain, state.tip) = (pre.seq + 1, h.inbox_chain, h.tip);
+    state.seats.give(env, pre.seq, &public.seats);
     state.seats.take(env, pre.seq, &public.keys);
     state.made = script.follows(&pre.made, h);
     state
@@ -2859,6 +2918,7 @@ mod tests {
                 deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
                 prices: [1, 1, 1_000],
                 keys: vec![],
+                seats: vec![],
                 tables: self.sequencer.tables_in(&items),
                 items,
             };
@@ -2951,7 +3011,7 @@ mod tests {
         t.batch(&[], vec![pays(&a, &b, [1, 1], slot, 1_000, false)], &[]);
         assert_eq!([&a, &b].map(|k| holds(&t, &k.0)), [3_000, 6_000]);
         let slot = t.state.ledger.slot + 1;
-        let public = PublicPart { slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, deposits: vec![], items: vec![pays(&a, &b, [2, 2], slot, 1_000, true).into()], prices: [1, 1, 1_000], tables: vec![], keys: vec![] };
+        let public = PublicPart { slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, deposits: vec![], items: vec![pays(&a, &b, [2, 2], slot, 1_000, true).into()], prices: [1, 1, 1_000], tables: vec![], keys: vec![], seats: vec![] };
         let refused = assemble(&mut t.sequencer, &t.state, &public, &[], true).map(|a| a.results.iter().all(Result::is_err));
         assert!(refused.unwrap_or(true));
         // Nor does anything leave for the vault itself, which Solana would never pay.

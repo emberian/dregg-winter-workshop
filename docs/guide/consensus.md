@@ -129,11 +129,11 @@ A node writes what it promises, votes, releases or signs to `wal/`, with `fsync`
 
 A committee has keys for the batches of one epoch: `--max-seqs`, or `--first-epoch` for the first. The next entry takes over by a quorum's signatures, which `HANDOFF` checks on Solana.
 
-**The nodes do this by themselves.** While an epoch runs, each member makes its keys of the next one from a new secret, and batches carry them to everybody. When Solana has settled the epoch's last batch, each member loses the secret of the epoch that is over and signs the next entry, and the sequencer sends a quorum's signatures to Solana. The roster stays the manifest's. In a node's `/status`, `epoch_ends` is the first number of the next epoch and `next_entry_signed_by` the members who have signed. That every batch settles under the committee that signed it, across any number of hand-overs, is `CommitteeHandover.settled_by_its_own_roster`, proved of the model.
+**The nodes do this by themselves.** While an epoch runs, each member makes its keys of the next one from a new secret, and batches carry them to everybody. When Solana has settled the epoch's last batch, each member loses the secret of the epoch that is over and signs the next entry, and the sequencer sends a quorum's signatures to Solana. The next roster is this one, but for [seats that were given away](#a-seat-goes-to-somebody-else). In a node's `/status`, `epoch_ends` is the first number of the next epoch and `next_entry_signed_by` the members who have signed. That every batch settles under the committee that signed it, across any number of hand-overs, is `CommitteeHandover.settled_by_its_own_roster`, proved of the model.
 
 The new secrets are in `wal/committee-<n>/epoch-secrets`, so a copy of `keys` does not bring them back. A member that lost its directory makes new keys, and votes again once a batch has brought them.
 
-Two things are not built: a hand-over to another roster, and one where stakers certify.
+Not built: a hand-over to more or fewer seats, and one where stakers certify.
 
 By hand, for a member whose node is down:
 
@@ -142,5 +142,30 @@ solana-squared hand-over --config <dir>/committee-0.toml --entry-hex <the next c
 ```
 
 In this order it makes the entry durable, writes the member's seed over, and signs. The member votes on nothing more of the epoch and opens no order of it. Asked again, it signs the same entry again. It refuses while Solana may still settle a batch whose header the member signed.
+
+### A seat goes to somebody else
+
+In a network of one sequencer, whoever has a seat of the committee may give it to anybody, and nobody else is asked: it is that member's own vote. The numbers stay: so many seats, so many signatures. Its next holder makes a key on its own machine, and never has a secret of the operator's.
+
+```sh
+# The next holder. N is the network's public address, https://<host>/node. The endpoint is where the other nodes will reach this machine.
+solana-squared seat key  --manifest $N --dir me --endpoint https://<this machine>      # prints one word, with nothing secret in it
+
+# Who has the seat, with that word. The operator's seats have their keys in <dir>/keys/committee-<i>.ed25519.key.
+solana-squared seat give --manifest $N --key-file <the seat's key> --to <the word>
+
+# The next holder again, at once.
+solana-squared seat take --manifest $N --dir me --bind-addr 127.0.0.1:18910
+solana-squared node --config me/member.toml
+solana-squared seat show --manifest $N                                                 # who has which seat, in this epoch and the next two
+```
+
+* **When.** A gift that a batch of epoch `e` brings holds from epoch `e + 2` on. So the roster of the coming epoch is known when this one begins, and members register their keys under it. So it takes one to two epochs: with `--max-seqs 200`, one to two days on a network that settles 200 batches a day. `seat give` waits until a batch has brought the gift, for which the sequencer makes one. Shorter epochs have a price: a wallet reads 255 hand-overs from the entry in its manifest and no more, which is 51,000 batches at 200 each, and each hand-over is a transaction on Solana.
+* **The one before keeps its node running until then.** The new node follows the ledger meanwhile, registers its keys in the epoch before its first, and votes from its first batch on. If it is not up by then, its seat is one of those that may be away.
+* **To leave is to give the seat away, or back.** The key in `me/member.key` gives it as the operator's did. Another address for the same key is given in the same way: `seat key` with the new endpoint, then `seat give` to oneself.
+* **The endpoint** takes `POST /peer`, and says `/status`, `/health` and `/ready`; to everything else the node answers 404. Put a proxy with TLS before it if you can. What the sequencer and the members send there is signed, and so are the node's votes, but a batch is seen on the way before it is published.
+* **What the operator needs** is `sequencer` in `front.toml`: without it the front passes on no peer's messages.
+
+`CommitteeSeats` has the theorems: a seat goes only by its holder's word and to a key that took it (`a_seat_goes_by_its_holders_word`), who gives nothing keeps the seat (`a_seat_stays`), no key has two (`nobody_sits_twice`), and whoever walks the hand-overs from the first committee, as a wallet does, has the root of each roster (`a_walk_names_each_roster`), as long as no roster has more corrupt members than it says. Nothing asks whether the next holder is honest or ever up. With four seats and three signatures, two that stay away stop the network.
 
 A new vault on Devnet handed over for the first time on 23 December 2026, two seconds after Solana had settled the last batch of its first epoch.

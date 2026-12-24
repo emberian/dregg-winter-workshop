@@ -59,10 +59,6 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
     let files = RoleKeys::of(role, index);
     let at = |f: Option<String>| f.map(|f| keys.join(f));
     RoleConfig {
-        role,
-        bind_addr,
-        wal_dir,
-        network_manifest,
         secret_key_file: at(files.secret),
         payer_key_file: at(files.payer),
         member_index: (role == RoleKind::Committee).then_some(index),
@@ -70,20 +66,7 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         prover_id: (role == RoleKind::Prover).then_some(index),
         producer_index: (role == RoleKind::Sequencer).then_some(index),
         gpu,
-        threads: None,
-        poll_interval_ms: 100,
-        round_timeout_ms: 1_500,
-        gather_ms: 200,
-        private_names_from: None,
-        auth_token: None,
-        prover_keys: vec![],
-        risk: Default::default(),
-        prices: Default::default(),
-        purse: None,
-        certs_dir: None,
-        onion_bind_addr: None,
-        onion_key_file: None,
-        credentials: None,
+        ..RoleConfig::bare(role, &bind_addr, wal_dir, network_manifest)
     }
 }
 
@@ -720,7 +703,7 @@ mod tests {
         // The node runs, and its epoch ends.
         drop(crate::wal::Wal::open(&c.wal_dir).unwrap());
         let now = network.handoff().unwrap();
-        crate::handover::Closed::open(&c.wal_dir).unwrap().close(&now, &crate::terms::next_entry(&now, [9; 32]), Some(&seed)).unwrap();
+        crate::handover::Closed::open(&c.wal_dir).unwrap().close(&now, &crate::terms::next_entry(&now, [9; 32], now.members_root), Some(&seed)).unwrap();
         assert!(!seed.exists() && !crate::handover::needs_seed(&c.wal_dir, &now));
         for keys in [true, false] {
             let (ok, calls) = h.rollout(keys, "committee-1");

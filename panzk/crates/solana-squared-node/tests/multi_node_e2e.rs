@@ -86,6 +86,8 @@ mod outside;
 mod producers;
 #[path = "multi_node/studio.rs"]
 mod studio;
+#[path = "multi_node/seats.rs"]
+mod seats;
 #[path = "multi_node/terms.rs"]
 mod terms;
 #[path = "multi_node/ledgers.rs"]
@@ -1057,7 +1059,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         let v = n.see();
         (v.slot_at(v.slot - 1)? > pre.tip.slot).then_some(())
     });
-    let public = PublicPart { slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, deposits: vec![], items: vec![action.into()], prices: [1, 1, 1_000], tables: vec![], keys: vec![] };
+    let public = PublicPart { slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, deposits: vec![], items: vec![action.into()], prices: [1, 1, 1_000], tables: vec![], keys: vec![], seats: vec![] };
 
     // Four members lock it in two votes.
     let prev = events.find("the lock before", |e| match e {

@@ -69,13 +69,14 @@ use panzk_zkvm::solana_squared::atomic::line::Sight;
 use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
 
 use crate::again::{After, Parts, Script, records_digest};
-use crate::book::{CLEARING_FEE, DeskState, Env, PublicPart, accounts_of, flows_of, unhex};
+use crate::book::{CLEARING_FEE, DeskState, Env, PublicPart, Seats, accounts_of, flows_of, unhex};
 use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::{agile, bounty};
 
 use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key};
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::l1_shown::Shown;
+use crate::seats::{Gift, Holder, Sitting};
 use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
 use crate::wal::{ReplayState, Wal, WalRecord};
@@ -191,6 +192,8 @@ pub enum NodeEffect {
     ProveSlot(Box<Making>),
     /// Make this member's keys of an epoch, in this process and beside this state machine. [`NodeIn::KeysMade`] answers it.
     MakeKeys(Box<KeyJob>),
+    /// The members' nodes are these from now on, as far as they are not the manifest's.
+    Sitting(Sitting),
     /// Check proofs beside this state machine: what somebody sent waits for them, and nothing else does. [`NodeIn::Checked`] answers it.
     Check { id: u64, jobs: Checks },
     /// Submit an L1 transaction via `L1Adapter`.
@@ -482,6 +485,12 @@ fn keep<T>(m: &mut BTreeMap<u64, T>, seq: u64, v: T) {
     }
 }
 
+/// The published batch `seq`, or a sample of it, for whoever asks a node that keeps them.
+fn sample(c: &Common, to: PeerId, seq: u64, full: bool) -> Effects {
+    let Some(s) = c.shelf.as_ref().and_then(|f| f.get(seq)) else { return vec![] };
+    vec![send(to, if full { s.to_msg() } else { s.sample() })]
+}
+
 // --- What every role has ---
 
 struct Common {
@@ -499,6 +508,10 @@ struct Common {
     terms_ms: u64,
     /// Members' keys as they sent them, of this epoch and the next: what a batch may bring.
     told: BTreeMap<(u64, u32), Registration>,
+    /// The committee's seats by the last state that this node goes by, and that state's number; the gifts of seats that no batch has brought yet; and what was last said of who sits.
+    seats: (u64, Seats),
+    gifts: BTreeMap<(u64, u32), Gift>,
+    sitting: Sitting,
     /// The committee's keys of slot encryption, in a network that has them.
     slots: Option<Arc<SlotKeys>>,
     /// The chain of blocks, in a network of many producers.
@@ -513,7 +526,7 @@ struct Common {
     weighed: Option<(u64, u64, Root, u64)>,
     /// The number of the statement that L1 lacks next, since when this node could show it, and when it last did.
     shown: Option<(u64, u64, Option<u64>)>,
-    /// The committee's keys, in the roster's order.
+    /// The keys of the committee that this node works on, in the roster's order.
     roster: Vec<[u8; 32]>,
     genesis: DeskState,
     l1: Option<L1VaultSnapshot>,
@@ -621,9 +634,10 @@ impl Common {
     fn committee(&self, epoch: u64, state: &DeskState) -> Result<Committee, String> {
         let entry = *self.terms.as_ref().and_then(|t| t.entry(epoch)).ok_or("an epoch whose entry this node lacks")?;
         if epoch == 0 {
-            return Committee::new(entry, &self.roster, self.manifest.ticket_bits, &self.manifest.member_registrations()?).map_err(why);
+            return Committee::new(entry, &self.env.members, self.manifest.ticket_bits, &self.manifest.member_registrations()?).map_err(why);
         }
-        let mut com = Committee::without_keys(entry, &self.roster, self.manifest.ticket_bits).map_err(why)?;
+        // An entry with another roster than the ledger has for its epoch is not this network's, whoever signed it.
+        let mut com = Committee::without_keys(entry, &state.seats.members(&self.env, epoch), self.manifest.ticket_bits).map_err(why)?;
         // What nobody could register the state does not have.
         state.seats.of(epoch).for_each(|(i, r, in_time)| com.register(i, &r, in_time).unwrap_or_default());
         Ok(com)
@@ -631,14 +645,17 @@ impl Common {
 
     /// Go by the committee of the batches after `state`, once this node knows its entry.
     fn advance(&mut self, state: &DeskState) -> Result<(), String> {
+        self.knows_seats(state);
         let Some(t) = &self.terms else { return Ok(()) };
         let epoch = self.env.shares.epoch_of(state.seq);
         if epoch > self.com.roster.epoch && t.entry(epoch).is_some() {
             let (com, was) = (self.committee(epoch, state)?, self.committee(epoch - 1, state)?);
             (self.com, self.was) = (com, Some(was));
+            self.roster = state.seats.members(&self.env, epoch);
             // The members' keys of slot encryption are of the first epoch.
             self.slots = None;
             self.told.retain(|k, _| k.0 >= epoch);
+            self.gifts.retain(|k, _| k.0 > epoch + 1);
         }
         let epoch = self.com.roster.epoch;
         // Who was late has a vote once a batch has brought its key. Before that a member could give each node another one, and a quorum with its vote would be one for some of them alone.
@@ -651,6 +668,69 @@ impl Common {
         Ok(())
     }
 
+    // --- Who sits on it ---
+
+    fn knows_seats(&mut self, state: &DeskState) {
+        if state.seq > self.seats.0 {
+            self.seats = (state.seq, state.seats.clone());
+        }
+    }
+
+    /// The roster of `epoch` as its members register under it, and its keys: `None` while this node does not know the batches that could still change it.
+    fn roster_of(&self, epoch: u64) -> Option<(Handoff, Vec<[u8; 32]>)> {
+        let known = self.seats.0 >= self.env.shares.start(epoch.saturating_sub(1));
+        known.then(|| (self.seats.1.roster(&self.env, epoch), self.seats.1.members(&self.env, epoch)))
+    }
+
+    /// The entry that comes next, when it is time for it and this node knows its roster (Lean `CommitteeSeats.SignsTheRoster`).
+    fn next_entry(&self) -> Option<Handoff> {
+        let (t, l1) = (self.terms.as_ref()?, self.l1.as_ref()?);
+        t.due(&self.env.shares, l1, self.roster_of(t.last().epoch + 1)?.0.members_root)
+    }
+
+    /// Whether the entry `next`, which L1 has, is of this network's committee, as far as this node knows who has the seats.
+    fn is_ours(&self, next: &Handoff) -> bool {
+        self.manifest.is_with(next) && self.roster_of(next.epoch).is_none_or(|r| r.0.members_root == next.members_root)
+    }
+
+    /// The seats of the epoch of the next batch, and of the two after it.
+    fn terms_of_seats(&self) -> impl Iterator<Item = (u64, Vec<Holder>)> + '_ {
+        let now = self.env.shares.epoch_of(self.seats.0);
+        (now..=now + 2).map(|e| (e, self.seats.1.holders(&self.env, e)))
+    }
+
+    /// Hear that a seat goes to somebody else.
+    fn hear_gift(&mut self, gift: &str) -> Result<(), String> {
+        let g = Gift::from_bytes(&unhex("a seat's gift", gift)?).ok_or("not a seat's gift")?;
+        if self.terms.is_none() || !self.seats.1.gives(&self.env, self.env.shares.epoch_of(self.seats.0), &g) {
+            return Err("not the word of who has this seat for the epoch after next, or the seat has gone already, or whom it goes to has another".into());
+        }
+        self.gifts.entry((g.term, g.member)).or_insert(g);
+        Ok(())
+    }
+
+    /// The gifts that the batch after `state` can bring.
+    fn gifts_for<'a>(&'a self, state: &'a DeskState) -> impl Iterator<Item = &'a Gift> + 'a {
+        let now = self.env.shares.epoch_of(state.seq);
+        self.gifts.values().filter(move |g| state.seats.gives(&self.env, now, g))
+    }
+
+    /// Say who sits, when that is not what was said last. Until L1 has an epoch's entry the members of the one before have its last batches.
+    fn sits(&mut self) -> Option<NodeEffect> {
+        let last = self.terms.as_ref()?.last().epoch;
+        let now = last.min(self.env.shares.epoch_of(self.seats.0));
+        let of = |e| (0..).zip(self.seats.1.holders(&self.env, e)).collect::<Vec<(u32, Holder)>>();
+        let mut keys: Vec<(u32, [u8; 32])> = (now..=now + 2).flat_map(of).map(|(i, h)| (i, h.key)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let sitting = Sitting { at: of(now).into_iter().filter(|h| !h.1.endpoint.is_empty()).collect(), keys };
+        if self.sitting == sitting {
+            return None;
+        }
+        self.sitting = sitting.clone();
+        Some(NodeEffect::Sitting(sitting))
+    }
+
     /// Hear a member's keys.
     fn hear_keys(&mut self, registration: &str) -> Result<(), String> {
         let r = wire::decode_registration(&unhex("a registration", registration)?).ok_or("not a registration")?;
@@ -658,7 +738,7 @@ impl Common {
         if self.terms.is_none() || at.0 == 0 || !(now..=now + 1).contains(&at.0) || self.told.contains_key(&at) {
             return Ok(());
         }
-        if !self.env.registers(&r) {
+        if !self.env.registers(&self.seats.1, &r) {
             return Err("a registration that is not its member's".into());
         }
         self.told.insert(at, r);
@@ -668,9 +748,10 @@ impl Common {
     /// See to it that this node knows the vault's entry: by the members' signatures when an epoch is over, and by asking when L1 is further than this node.
     fn follow_terms(&mut self) -> Result<Effects, String> {
         let retry = self.retry_ms();
+        let next = self.next_entry().and_then(|n| Some((n, self.roster_of(n.epoch - 1)?.1)));
         let (Some(t), Some(l1)) = (&mut self.terms, &self.l1) else { return Ok(vec![]) };
-        if let Some(next) = t.due(&self.env.shares, l1) {
-            t.gather(&next)?;
+        if let Some((next, members)) = next {
+            t.gather(&next, &members)?;
         }
         let (has, l1_has) = (t.last().epoch, l1.roster.to_handoff()?.epoch);
         if l1_has <= has || self.now_ms.saturating_sub(self.terms_ms) < 2 * retry {
@@ -1144,6 +1225,7 @@ impl Common {
     }
 
     fn show(&mut self, v: View) {
+        self.knows_seats(&v.state);
         self.before.insert(v.state.seq, v.state.clone());
         self.views.insert(v.header.seq, v);
         self.let_go();
@@ -1507,7 +1589,7 @@ impl NodeCore {
         env.key_set = slots.as_ref().map_or(0, |s| s.key_set() as u64);
         let genesis = genesis(&env)?;
         let terms = match &manifest.producers {
-            None => Some(Terms::open(&cfg.wal_dir.join(crate::terms::DIR), handoff, roster.clone())?),
+            None => Some(Terms::open(&cfg.wal_dir.join(crate::terms::DIR), handoff)?),
             Some(_) => None,
         };
         let mut common = Common {
@@ -1515,6 +1597,9 @@ impl NodeCore {
             terms,
             terms_ms: 0,
             told: BTreeMap::new(),
+            seats: (0, Seats::default()),
+            gifts: BTreeMap::new(),
+            sitting: Sitting { at: vec![], keys: { let mut k: Vec<_> = (0..).zip(roster.iter().copied()).collect(); k.sort_unstable(); k } },
             dir: cfg.wal_dir.clone(),
             manifest: manifest.clone(),
             execution: crate::l1::execution_name(manifest)?,
@@ -1652,6 +1737,7 @@ impl NodeCore {
                         out
                     }
                 });
+                out.extend(c.sits());
                 Ok(out)
             }
             NodeIn::L1Observed(l1) => {
@@ -1694,6 +1780,7 @@ impl NodeCore {
                 _ => Ok(vec![]),
             },
             NodeIn::Net { msg: WireMsg::MemberKeys { registration_hex }, .. } => c.hear_keys(&registration_hex).map(|()| vec![]),
+            NodeIn::Net { msg: WireMsg::SeatGiven { gift_hex }, .. } => c.hear_gift(&gift_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::HandoffSignature { epoch, member, signature_hex }, .. } => {
                 let signature = decode_hex_exact("signature_hex", &signature_hex)?;
                 c.terms.as_mut().ok_or("this vault has no committee")?.hear(epoch, member, signature);
@@ -1890,6 +1977,9 @@ impl NodeCore {
             "final_blocks": c.finals.as_ref().map(Finals::done), "producers": c.producers_json(), "sealed": c.sealed_json(), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "notes_whole": c.notes.as_ref().map(|n| n.whole(c.state().seq)), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
         v["profile"] = json!(c.manifest.profile);
+        if c.terms.is_some() {
+            v["seats"] = crate::seats::to_json(c.terms_of_seats());
+        }
         if let L1ExecutionKind::L1ZkProof { room, .. } = &c.manifest.execution {
             let name = crate::l1::room_name(room);
             let o = l1_opening(c.manifest.bin_profile(), name);
