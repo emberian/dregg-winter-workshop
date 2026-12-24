@@ -54,6 +54,8 @@ async function person(who, at, phone = false) {
 /** Neither as text, nor in hex, nor as the bytes themselves. */
 const nowhere = (u, secrets) => { for (const s of secrets) for (const x of [Buffer.from(s), Buffer.from(Buffer.from(s).toString("hex")), /^[0-9a-f]{64}$/.test(s) ? Buffer.from(s, "hex") : Buffer.from(s)]) {
   const r = u.sent.find(r => r.body.includes(x) || Buffer.from(r.what).includes(x)); assert(!r, `${u.who}'s request ${r?.what} has ${s.slice(0, 12)}`); } };
+/** What a canvas has. Firefox lets a page read it with a little noise in private windows, another for each visitor. */
+const pixels = c => [...c.getContext("2d").getImageData(0, 0, c.width, c.height).data], alike = (a, b) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) <= 3);
 const looks = u => u.page.locator(".answer tbody tr").evaluateAll(l => l.map(r => [...r.cells].map(c => c.innerText)));
 
 const name = "ana-" + Date.now().toString(36).slice(-6), other = "zed-" + Date.now().toString(36).slice(-6);
@@ -88,7 +90,7 @@ try {
   const seed = await ben.page.getByLabel("Secret seed").inputValue();
   assert.match(seed, /^[0-9a-f]{64}$/);
   await new Promise(r => setTimeout(r, 500));
-  const drawn = await ben.page.locator(".easel-picture canvas").evaluate(c => c.toDataURL());
+  const drawn = await ben.page.locator(".easel-picture canvas").evaluate(pixels);
   await ben.shot("2-draws");
   await ben.press("Mint it");
   await ben.shows(ben.page.getByRole("heading", { name: /^Bloom \d+ is yours$/ }), "his piece"); await ben.shot("3-minted");
@@ -98,7 +100,7 @@ try {
   nowhere(ben, [seed, name]);
   await ben.press("Copy the link"); const link = await ben.page.evaluate(() => window.copied);
   await ben.page.getByRole("link", { name: "See its page" }).click(); await ben.shows(ben.page.locator(".piece"), "his piece's page");
-  await until("the picture", async () => await ben.page.locator(".piece canvas").evaluate(c => c.toDataURL()) === drawn);
+  await until("the picture", async () => alike(await ben.page.locator(".piece canvas").evaluate(pixels), drawn));
   const number = /studio\/(\d+)$/.exec(ben.page.url())[1];
   assert.match(link, new RegExp(`#/studio/${number}/[0-9a-f]{8}$`));
   await ben.press("Check the proof"); await ben.shows(ben.page.getByRole("heading", { name: "The proof holds" }), "the proof");
@@ -122,7 +124,7 @@ try {
   // --- To ana, by her name ---
   await ben.page.getByLabel("To", { exact: true }).fill("@" + name); await ben.press("Look it up"); await ben.press(`Give it to @${name}`);
   await until("the piece to be hers", async () => await ben.page.getByText("Kept private").count()); await ben.shot("5-gave-it");
-  await ana.go("studio/" + number); await until("ana's picture", async () => await ana.page.locator("canvas").count() && await ana.page.locator("canvas").first().evaluate(c => c.toDataURL()) === drawn); await ana.shot("2-has-the-piece");
+  await ana.go("studio/" + number); await until("ana's picture", async () => await ana.page.locator("canvas").count() && alike(await ana.page.locator("canvas").first().evaluate(pixels), drawn)); await ana.shot("2-has-the-piece");
   nowhere(ben, [seed, name]);
   step(`ana has piece ${number}, and sees the picture that ben drew`);
   await ana.go("studio"); await ana.shows(ana.page.locator(".wall li"), "the wall"); await ana.shot("3-studio");
