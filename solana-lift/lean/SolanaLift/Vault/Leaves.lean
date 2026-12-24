@@ -25,8 +25,9 @@ set_option autoImplicit false
 section
 variable {S : Runtime} {n d : Nat} {g m m' : GuestMem}
 
-/-- Where the hashing of an opening writes. -/
-def leafW : List (Nat × Nat) := [(lanes, 448), (xNode, 32), (xDigest, 32), (xAt, 8), (xLeft, 8), (zOpening, 8), (zPlace, 8), (zLevel, 8), (zOne, 8)]
+/-- Where the hashing of an opening writes, and with where the data is read on from. -/
+def leafW : List (Nat × Nat) := [(lanes, 448), (xNode, 32), (xDigest, 32), (zOpening, 8), (zPlace, 8), (zLevel, 8), (zOne, 8)]
+def openedW : List (Nat × Nat) := (xAt, 8) :: (xLeft, 8) :: leafW
 
 theorem Keeps.dg4At {W : List (Nat × Nat)} (K : Keeps W g m) (F : Flat g) {p : Nat} (hp : p + 32 ≤ 2 ^ 64) (o : Off W p 32) : dgAt4 m (.ofNat p) = dgAt4 g (.ofNat p) := by
   have one : ∀ j, j < 4 → m.load .b8 (.ofNat p + .ofNat (8 * j)) = g.load .b8 (.ofNat p + .ofNat (8 * j)) := fun j hj => by
@@ -351,9 +352,19 @@ theorem chains_ok (F : Flat g) {o : Nat} {xi : UInt64} {acc : Dg} (ho : input �
   obtain ⟨x3, a3, b3⟩ := wds 3 (by decide)
   rw [dgAt4_of (p := zState) b0 b1 b2 b3, dgAt4_of (p := xNode) a0 a1 a2 a3]
 
+/-- What is read of an opening is in the input. -/
+theorem open_same {W : List (Nat × Nat)} (F : Flat g) (K : Keeps W g m) (hW : ∀ {p n : Nat}, input ≤ p → Off W p n) {o ib pl : Nat} (ho : input ≤ o ∧ o < 2 ^ 41) :
+    openAcc m o pl = openAcc g o pl ∧ dgAt4 m (.ofNat o) = dgAt4 g (.ofNat o) ∧ openIn m o ib = openIn g o ib ∧ dgAt4 m (.ofNat (o + 32)) = dgAt4 g (.ofNat (o + 32)) ∧ openEnd m o = openEnd g o ∧
+      openRec m o = openRec g o ∧ openSibs m o = openSibs g o := by
+  have d : ∀ {p : Nat}, input ≤ p → p < 2 ^ 42 → dgAt4 m (.ofNat p) = dgAt4 g (.ofNat p) := fun h1 h2 => K.dg4At F (by omega) (hW h1)
+  have w : ∀ j, j < 1000 → openW m o j = openW g o j := fun j hj => by unfold openW; rw [K.wd F (by omega) (hW (by omega))]
+  have r : openRec m o = openRec g o := List.map_congr_left fun i hi => d (by omega) (by have := List.mem_range.1 hi; omega)
+  have s : openSibs m o = openSibs g o := List.map_congr_left fun i hi => d (by omega) (by have := List.mem_range.1 hi; omega)
+  exact ⟨by unfold openAcc; rw [r, s], d (by omega) (by omega), by unfold openIn; rw [w _ (by decide)], d (by omega) (by omega), by unfold openEnd; rw [w _ (by decide), w _ (by decide), w _ (by decide)], r, s⟩
+
 /-- **What the opening shows**: from the six blocks of the record at its place up to the state that is open. -/
 theorem account_ok {o ib : Nat} (F : Flat g) (ho : input ≤ o ∧ o < 2 ^ 41) (ha : wd g xAt = some (.ofNat o)) (hb : ∃ x, wd g zInbox = some x ∧ x.toNat = ib)
-    (h : accountF.eval S statements (n + 1) d g = .ok m') : Keeps leafW g m' ∧ wd m' zOpening = some (.ofNat o) ∧
+    (h : accountF.eval S statements (n + 1) d g = .ok m') : Keeps openedW g m' ∧ wd m' zOpening = some (.ofNat o) ∧ wd m' xAt = some (.ofNat (o + 1312)) ∧
       ∃ pl : UInt64, g.load .b4 (.ofNat (o + 96)) = some pl ∧
         dgAt4 g (.ofNat zState) = chain turbo [chain turbo [openAcc g o pl.toNat, dgAt4 g (.ofNat o), openIn g o ib], dgAt4 g (.ofNat (o + 32)), openEnd g o] := by
   have i0 : input = 17179869184 := rfl
@@ -366,45 +377,64 @@ theorem account_ok {o ib : Nat} (F : Flat g) (ho : input ≤ o ∧ o < 2 ^ 41) (
   obtain ⟨u3, q3, q4⟩ := all_ok q
   obtain ⟨v, hv, w1, k1⟩ := put_word (by decide) F q2
   rw [at_val, ha] at hv; cases hv
-  obtain ⟨-, -, -, k2⟩ := put_word (by decide) k1.flat q3
+  obtain ⟨v2, hv2, w2, k2⟩ := put_word (by decide) k1.flat q3
   obtain ⟨-, -, -, k3⟩ := put_word (by decide) k2.flat q4
-  have K1 : Keeps leafW u1 m1 := ((k1.mono (by decide)).trans (k2.mono (by decide))).trans (k3.mono (by decide))
+  have K1 : Keeps openedW u1 m1 := ((k1.mono (by decide)).trans (k2.mono (by decide))).trans (k3.mono (by decide))
+  have F1 := K1.flat
   have o1 : wd m1 zOpening = some (.ofNat o) := by rw [k3.wd k2.flat (by decide) (by decide), k2.wd k1.flat (by decide) (by decide)]; exact w1
+  have a1 : wd m1 xAt = some (.ofNat (o + 1312)) := by
+    rw [k3.wd k2.flat (by decide) (by decide), w2]
+    obtain ⟨x, y, hx, hy, rfl⟩ := Life.bin_some hv2
+    rw [at_val, k1.wd F (by decide) (by decide), ha] at hx
+    cases hx; cases hy; exact congrArg some (ofNat_add o 1312)
+  have b1 : wd m1 zInbox = some xi := by rw [K1.wd F (by decide) (by decide)]; exact hb
+  have far : ∀ {p k : Nat}, input ≤ p → Off openedW p k := fun h w hw => by
+    simp only [openedW, leafW, List.mem_cons, List.not_mem_nil, or_false] at hw
+    have e1 : xAt + 8 ≤ input := by decide
+    have e2 : xLeft + 8 ≤ input := by decide
+    rcases hw with rfl | rfl | hw
+    · exact .inr (Nat.le_trans e1 h)
+    · exact .inr (Nat.le_trans e2 h)
+    · exact off_leaf h w (by simp only [leafW, List.mem_cons, List.not_mem_nil, or_false]; exact hw)
   obtain ⟨m2, h2, h⟩ := all_ok hh
   obtain ⟨z2, k4⟩ := zeros_ok (p := xNode) (by decide) K1.flat h2
-  have K2 := K1.trans (k4.mono (W' := leafW) (by decide))
+  have K2 : Keeps leafW m1 m2 := k4.mono (W' := leafW) (by decide)
   have o2 : wd m2 zOpening = some (.ofNat o) := by rw [k4.wd K1.flat (by decide) (by decide)]; exact o1
   have n2 : dgAt4 m2 (.ofNat xNode) = Dg.zero := dgAt4_of (z2 0 (by decide)) (z2 1 (by decide)) (z2 2 (by decide)) (z2 3 (by decide))
   obtain ⟨m3, h3, h⟩ := all_ok h
   -- The record.
   have two : ∀ {a b : GuestMem}, Keeps [(lanes, 448), (xNode, 32)] a b → Keeps leafW a b := fun k => k.mono (by decide)
-  obtain ⟨K3, o3, n3⟩ := record_ok (g := u1) F ho 5 0 rfl K2 o2 h3
+  obtain ⟨K3, o3, n3⟩ := record_ok (g := m1) F1 ho 5 0 rfl K2 o2 h3
   rw [n2] at n3
   -- Its place, and the levels.
   obtain ⟨m4, h4, h⟩ := all_ok h
   obtain ⟨m5, h5, h⟩ := all_ok h
   obtain ⟨pl, hp, w4', k5⟩ := put_word (by decide) K3.flat h4
-  have hp : u1.load .b4 (.ofNat (o + 96)) = some pl := by
+  have hp : m1.load .b4 (.ofNat (o + 96)) = some pl := by
     have e : (w4 rec_).val m3 = m3.load .b4 (.ofNat (o + 96)) := by
       show (((at_ zOpening).val m3).bind fun x => some (x + 96)).bind (fun a => m3.load .b4 (a + off (.ofNat 0))) = _
       rw [at_val, o3]; show m3.load .b4 (UInt64.ofNat o + .ofNat 96 + off (.ofNat 0)) = _; rw [off_zero, UInt64.add_zero, ofNat_add]
-    rw [e, K3.load F (off_leaf (by rw [lit_toNat (by omega)]; omega))] at hp; exact hp
+    rw [e, K3.load F1 (off_leaf (by rw [lit_toNat (by omega)]; omega))] at hp; exact hp
   have pl32 : pl.toNat < 2 ^ 32 := by
-    rw [(load_some F hp).2]; exact UInt32.toNat_toUInt64 _ ▸ UInt32.toNat_lt _
+    rw [(load_some F1 hp).2]; exact UInt32.toNat_toUInt64 _ ▸ UInt32.toNat_lt _
   have K4 := K3.trans (k5.mono (W' := leafW) (by decide))
   obtain ⟨z, hz, w5, k6⟩ := put_word (by decide) K4.flat h5
   cases hz
   have K5 := K4.trans (k6.mono (W' := leafW) (by decide))
   have o5 : wd m5 zOpening = some (.ofNat o) := by rw [k6.wd K4.flat (by decide) (by decide), k5.wd K3.flat (by decide) (by decide)]; exact o3
-  have n5 : dgAt4 m5 (.ofNat xNode) = chain turbo (openRec u1 o) := by
+  have n5 : dgAt4 m5 (.ofNat xNode) = chain turbo (openRec m1 o) := by
     rw [k6.dg4At K4.flat (by decide) (by decide), k5.dg4At K3.flat (by decide) (by decide), n3]; rfl
   obtain ⟨m6, h6, h⟩ := all_ok h
-  have J := levels_ok (g := u1) (o := o) (pl := pl.toNat) (top := openAcc u1 o pl.toNat) F ho pl32 _ _ 0 (by decide)
+  have J := levels_ok (g := m1) (o := o) (pl := pl.toNat) (top := openAcc m1 o pl.toNat) F1 ho pl32 _ _ 0 (by decide)
     ⟨K5, o5, by rw [k6.wd K4.flat (by decide) (by decide), UInt64.ofNat_toNat]; exact w4', w5, by rw [n5, Nat.pow_zero, Nat.div_one]; rfl⟩ h6
-  have n6 : dgAt4 m6 (.ofNat xNode) = openAcc u1 o pl.toNat := by
+  have n6 : dgAt4 m6 (.ofNat xNode) = openAcc m1 o pl.toNat := by
     have := J.node; rwa [List.drop_eq_nil_of_le (by simp [openSibs])] at this
-  obtain ⟨r1, r2, r3⟩ := chains_ok (g := u1) F ho hb J.keeps J.opening n6 h
-  exact ⟨r1, r2, pl, hp, by rw [r3, bi]⟩
+  obtain ⟨r1, r2, r3⟩ := chains_ok (g := m1) F1 ho b1 J.keeps J.opening n6 h
+  obtain ⟨s1, s2, s3, s4, s5, -, -⟩ := open_same (ib := xi.toNat) (pl := pl.toNat) F K1 far ho
+  refine ⟨K1.trans (r1.mono (by decide)), r2, by rw [r1.wd F1 (by decide) (by decide)]; exact a1, pl, ?_, ?_⟩
+  · rw [← hp]; exact (K1.load F (far (by rw [lit_toNat (by omega)]; omega))).symm
+  · rw [K1.dg4At (p := zState) F (by decide) (by decide)] at r3
+    rw [r3, s1, s2, s3, s4, s5, bi]
 end
 
 /-- Which blocks a chain hashes. -/
@@ -701,9 +731,9 @@ theorem escape_opens (T : Tidy' S) (B : Began g0 g 5 A L D l) (hw : who = id ∨
     have := Says.at_ (s2 (xAt, .ptr rData 2) (by simp)).2.2 Rv Kv.flat (by decide) (by decide)
     rw [this]; show some (UInt64.ofNat (ε.base rData + 2)) = _; rw [bd]
   obtain ⟨xi, hxi⟩ := Rv.word Kv.flat (p := zInbox) (by decide) (by decide)
-  obtain ⟨ka, oa, pl, hp, root⟩ := account_ok (o := D + 2) (ib := xi.toNat) Kv.flat (by omega) xa ⟨xi, hxi, rfl⟩ e
+  obtain ⟨ka, oa, -, pl, hp, root⟩ := account_ok (o := D + 2) (ib := xi.toNat) Kv.flat (by omega) xa ⟨xi, hxi, rfl⟩ e
   have Km : Keeps [(heap, 32768)] g m := Kv.trans (ka.widen fun w hw => ⟨_, List.mem_singleton_self _, by
-    have : ∀ w ∈ leafW, heap ≤ w.1 ∧ w.1 + w.2 ≤ heap + 32768 := by decide
+    have : ∀ w ∈ openedW, heap ≤ w.1 ∧ w.1 + w.2 ≤ heap + 32768 := by decide
     exact this w hw⟩)
   have tg : TagSame g m := (tag_run K1 m0 e0 (by rcases hw with rfl | rfl <;> decide +kernel)).trans (tag_off ka Kv.flat (by decide +kernel))
   refine ⟨m, pl, ⟨Km, fun x hx => ?_, Rv.back Kv, fun x hx => ?_, ?_, tg, fun ib hib x hx => ?_⟩, r2⟩
@@ -713,7 +743,7 @@ theorem escape_opens (T : Tidy' S) (B : Began g0 g 5 A L D l) (hw : who = id ∨
       rw [← Option.some.inj hy]; rfl
     · obtain ⟨h1, h2, h3⟩ := s1 x hx
       refine ⟨h1, h2, ?_⟩
-      have same : x.2.val ε = x.2.val ⟨baseOf A D l, extOf L, fun _ => 0, m⟩ ∧ Off leafW x.1 8 := by
+      have same : x.2.val ε = x.2.val ⟨baseOf A D l, extOf L, fun _ => 0, m⟩ ∧ Off openedW x.1 8 := by
         simp only [leaveWs, List.mem_cons, List.not_mem_nil, or_false] at hx
         rcases hx with rfl | rfl | rfl | rfl | rfl | rfl <;> exact ⟨by simp only [V.val, Env.at_, eb], by dsimp only; decide⟩
       rw [← same.1]

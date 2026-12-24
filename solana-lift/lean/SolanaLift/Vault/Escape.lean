@@ -95,20 +95,27 @@ def wentLen := 56
 /-- The record of the first instance on the way. -/
 def went : E := acct 7
 
-/-- Into instance `i` further down. The state of the first is the one it stands at, where proofs moved it since the freeze; whether the record is its own is asked in `port`. Data: its address, whose the account was, and the digest it left with; the instance's record in the same state; how many entries it had taken in. -/
-def down (i : Nat) : Stm :=
+/-- The first instance's state is the one it stands at, where proofs moved it since the freeze; whether the record is its own is asked in `port`. -/
+def stands (i : Nat) : Stm := if i = 0 then ifOwned went (.unless (eq (w8 went wLegs) 0) (copy 32 (lit zState) went 0 wStands)) .skip else .skip
+
+/-- The record of instance `i` is opened in the state that is open, and then its own state is. Its place there, or the name, and what is held for it are noted. -/
+def inst (i : Nat) : Stm :=
   let b := zBelow + 48 * i
   .all [
-    next 346 zGone 96, marked (at_ zMark) (lit belowAt) (at_ zGone) 96, same 347 32 (lit lanes) (lit zX),
     .call fAccount, same 348 32 rec_ (at_ zGone), need 349 [eq (w8 rec_ 64) 5, eq (w8 rec_ 64) 6],
-    copy 32 (lit zState) rec_ 0 128,
-    if i = 0 then ifOwned went (.unless (eq (w8 went wLegs) 0) (copy 32 (lit zState) went 0 wStands)) .skip else .skip,
-    put zPort 0, .unless (eq (w8 rec_ 160) 0) <| put zPort (w8 rec_ 168),
-    zero 32 (lit xDigest), compress fPermute (lit zName) (lit xDigest) (lit zName), compress fPermute (lit zName) (lit zName) (at_ zGone),
-    if i = 0 then put b (w4 rec_) else copy 32 (lit b) (lit zName), put (b + 32) (at_ zPort),
-    next 350 zInbox 8, put zInbox (w8 (at_ zInbox)),
-    put zBefore (at_ zLamports), sees,
-    .all <| (List.range (i + 1)).map fun j => put (zBelow + 48 * j + 40) (at_ (zBelow + 48 * j + 40) + (at_ zLamports - at_ zBefore))]
+    if i = 0 then put b (w4 rec_) else copy 32 (lit b) (lit zName),
+    copy 32 (lit zState) rec_ 0 128, stands i, put zPort 0, .unless (eq (w8 rec_ 160) 0) <| put zPort (w8 rec_ 168), put (b + 32) (at_ zPort)]
+
+/-- How many entries it had taken in, the next word. -/
+def took : Stm := .all [next 350 zInbox 8, put zInbox (w8 (at_ zInbox))]
+
+/-- Into instance `i` further down. Data: its address, whose the account was, and the digest it left with; the instance's record in the same state; how many entries it had taken in. -/
+def down (i : Nat) : Stm := .all [
+  next 346 zGone 96, marked (at_ zMark) (lit belowAt) (at_ zGone) 96, same 347 32 (lit lanes) (lit zX),
+  zero 32 (lit xDigest), compress fPermute (lit zName) (lit xDigest) (lit zName), compress fPermute (lit zName) (lit zName) (at_ zGone),
+  inst i, took,
+  put zBefore (at_ zLamports), sees,
+  .all <| (List.range (i + 1)).map fun j => put (zBelow + 48 * j + 40) (at_ (zBelow + 48 * j + 40) + (at_ zLamports - at_ zBefore))]
 
 /-- The place's bit in the record of the places around it, which is made when it is the first of them. -/
 def leavePlace : Stm :=
@@ -119,8 +126,7 @@ def leavePlace : Stm :=
     put zPlace (.bin .rsh (at_ zPlaceOut) 11), putName 0 "SSQESCAP",
     ifOwned p (.all [findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zPlace, 4)], isPda 351 p])
       (.all [create (at_ xLander) p [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zPlace, 4)] (lit (8 + 256)), .st .b8 p aData (.lit (word "SSQESCAP"))]),
-    must 352 (eq (.bin .and (.bin .rsh (w1 byte (aData + 8)) (.bin .and i 7)) 1) 0),
-    .st .b1 byte (aData + 8) (.bin .or (w1 byte (aData + 8)) (.bin .lsh 1 (.bin .and i 7)))]
+    .all [must 352 (eq (.bin .and (.bin .rsh (w1 byte (aData + 8)) (.bin .and i 7)) 1) 0), .st .b1 byte (aData + 8) (.bin .or (w1 byte (aData + 8)) (.bin .lsh 1 (.bin .and i 7)))]]
 
 /-- What came out of instance `i` below since the freeze, in its record: never more than is held for it. The first is an account of the vault's ledger, whose key has other ways to what is held
 for it, and there is one count of them all. -/
@@ -130,7 +136,7 @@ def port (i : Nat) : Stm :=
   let name := if i = 0 then "SSQWENT1" else "SSQPORTS"
   let seeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit b, if i = 0 then 4 else 32)]
   .all [
-    putName 0 name,
+    must 355 (le (at_ (b + 40)) (at_ (b + 32))), putName 0 name,
     ifOwned p (.all [findPda seeds, isPda 353 p]) (.all [create (at_ xLander) p seeds (if i = 0 then lit wentLen else 16), .st .b8 p aData (.lit (word name))]),
     must 354 (le (w8 p (aData + 8)) (.lit 0xffffffffffffffff - at_ (b + 40))), must 355 (le (w8 p (aData + 8) + at_ (b + 40)) (at_ (b + 32))),
     .st .b8 p (aData + 8) (w8 p (aData + 8) + at_ (b + 40))]

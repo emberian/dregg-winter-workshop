@@ -19,18 +19,23 @@ open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit
 
 set_option autoImplicit false
 
-/-- A loop, a branch or a sequence, the bytes it may write, the words that are named after a sequence and where a loop begins again, and whether its test was asked right before it: then it holds at the head of every round. -/
+/-- A loop, a branch or a sequence, the bytes it may write, the words that are named after a sequence and where a loop begins again, and whether its test was asked right before it: then it holds at the head of every round. `told`: a sequence is noted
+among what the run did (`Act.piece`), for who has a theorem about it. -/
 structure Join where
   stm : Stm
   outs : List Span
   names : List (Nat × Nat) := []
   kept : Bool := false
+  told : Bool := false
 
 /-- The cell is of these bytes. -/
 def Span.has (x : Span) : Cell → Bool
   | .word w r o _ => x.r == r && decide (x.o ≤ o) && decide (o + size w ≤ match x.n with | some n => x.o + n | none => room r)
   | .gone r o n => x.r == r && decide (x.o ≤ o) && decide (o + n ≤ match x.n with | some n => x.o + n | none => room r)
   | .tail r o => x.r == r && decide (x.o ≤ o) && x.n.isNone && decide (o ≤ room r)
+
+/-- What was done, with a sequence that was run by itself from the state `s`, if that is to be told. -/
+def Join.tell (j : Join) (s : Sym) (evs : List Ev) : List Ev := if j.told then ⟨.piece j.stm, s.cells, s.given, j.names⟩ :: evs else evs
 
 /-- What `l` has before `cs` is all of the bytes `outs`. -/
 def within (outs : List Span) (cs l : List Cell) : Bool :=
@@ -149,7 +154,7 @@ def sweep (U : List Nat) (J : List Join) : Nat → Trail → Option (List Trail)
     | .seq x y :: k =>
       match J.find? (fun j => j.stm = .seq x y) with
       | some j => if j.fits U then
-          (sweep U J n ⟨⟨s, [], [x, y]⟩, []⟩).bind fun l => if l.all fun o => within j.outs s.cells o.at_.sym.cells then go (j.head s) k else none
+          (sweep U J n ⟨⟨s, [], [x, y]⟩, []⟩).bind fun l => if l.all fun o => within j.outs s.cells o.at_.sym.cells then sweep U J n ⟨⟨j.head s, a.at_.log, k⟩, j.tell s a.evs⟩ else none
         else none
       | none => go s (x :: y :: k)
     | .st w e o v :: k => (e.sym U s.cells).bind fun p =>
@@ -1001,10 +1006,32 @@ theorem sweep_sound (T : Tidy' S) (Y : SystemDoes S) {J : List Join} : ∀ (n : 
             obtain ⟨i, d, m, e, r'⟩ := r.cons
             obtain ⟨o, ho, ε', G, H1, -, -⟩ := IH h1 (alone sc) H gd (fun _ h => by cases h) (fun _ h => by cases h) (Runs.one e).seq
             have fit' := fit; simp only [Join.fits, Bool.and_eq_true] at fit'
-            obtain ⟨ε2, G2, K2, le2⟩ := gives_named (absorbs H1 fit'.1 (List.all_eq_true.mp all o ho) (Holds.facts_scoped sc G H.facts)) (lose_scoped sc) j.names fun x hx => by
+            obtain ⟨ε2, G2, K2, -, n2, gave⟩ := gives_ok j.names (absorbs H1 fit'.1 (List.all_eq_true.mp all o ho) (Holds.facts_scoped sc G H.facts)) (lose_scoped sc) fun x hx => by
               have := List.all_eq_true.mp fit'.2 x hx
               simpa only [Bool.and_eq_true, List.contains_iff_mem, decide_eq_true_eq] using this
-            exact on h (G.trans G2 (Nat.le_refl _)) le2 (headed j) K2 r'
+            have G3 := G.trans G2 (Nat.le_refl _)
+            have n2 : (j.head s).given = s.given + j.names.length := n2
+            have le2 : s.given ≤ (j.head s).given := by omega
+            have sc1 := sc; simp only [Sym.scoped, Bool.and_eq_true] at sc1
+            obtain ⟨l', v'⟩ := noted_grow G3 t2.1.2 t2.2 l v
+            obtain ⟨m1, m2⟩ := noted_mono le2 t2.1.2 t2.2
+            refine (IH h ?_ K2 (gd.grows G3) l' (fun e' he => ?_) r').from G3 le2
+            · simp only [Trail.tight, Bool.and_eq_true]
+              refine ⟨⟨headed j, m1⟩, ?_⟩
+              unfold Join.tell
+              split
+              · simp only [List.all_cons, Bool.and_eq_true]
+                exact ⟨by simp only [Ev.scoped, Bool.and_eq_true, decide_eq_true_eq]; exact ⟨sc1.1, by omega⟩, m2⟩
+              · exact m2
+            · unfold Join.tell at he
+              split at he
+              · rcases List.mem_cons.1 he with rfl | he
+                · refine ⟨g, m, G3.holds (s := ⟨s.cells, [], s.given⟩) ⟨H.flat, H.flat0, H.lay, H.reads, H.frame, fun _ h => by cases h⟩ sc1.1 rfl, ⟨i, d, ?_⟩, fun q r o hq => ?_⟩
+                  · rw [show j.stm = .seq x y by simpa using List.find?_some hj]; exact e
+                  · refine (gave q r o hq).trans ?_
+                    unfold Env.at_; rw [G.base, G3.base]
+                · exact v' e' he
+              · exact v' e' he
           · cases h
         · cases h
       · exact go h (Nat.le_refl _) sc H r.seq

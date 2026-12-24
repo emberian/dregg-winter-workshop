@@ -725,6 +725,8 @@ inductive Act where
   | create (p t k len : Nat)
   /-- One whose size is the word at `cLen`, of which `most` is no less. -/
   | grow (p t k most : Nat)
+  /-- A piece of the text that was run by itself, of which the run says no more than what it may write. -/
+  | piece (b : Stm)
   deriving DecidableEq, Repr, Inhabited
 
 /-- One of them: from which state, and which words were noted after it, the first of them number `given`. -/
@@ -744,6 +746,7 @@ def Act.does (S : Runtime) (base : Nat → Nat) : Act → GuestMem → GuestMem 
   | .count v, g, m => Counted S (base v) g m
   | .create p t k len, g, m => Created S (base p) (base t) (base rProg) k len g m
   | .grow p t k most, g, m => ∃ len, len ≤ most ∧ .ofNat len = (wd g cLen).getD 0 ∧ Created S (base p) (base t) (base rProg) k len g m
+  | .piece b, g, m => ∃ n d, b.eval S statements (n + 1) d g = .ok m
 
 def Ev.holds (S : Runtime) (ε : Env) (U : List Nat) (e : Ev) : Prop :=
   ∃ g m, Holds ε U ⟨e.cells, [], e.given⟩ g ∧ e.act.does S ε.base g m ∧ ∀ j r o, e.notes[j]? = some (r, o) → ε.gave (e.given + j) = (m.load .b8 (ε.at_ r o)).getD 0
