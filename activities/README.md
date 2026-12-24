@@ -37,6 +37,9 @@ invokes Lean to check the recovered trees against the original programs
 with `decide +kernel`. The compiler gate also compares the emitted file
 to the shipped file byte for byte and audits the proof dependencies.
 
+That the two generated Rust files are what the programs print is checked by
+[EmittedRust.lean](EmittedRust.lean) in every build of this project.
+
 ## What the proofs say
 
 * [ChargedProjection.purchase](ChargedProjection.lean) composes the

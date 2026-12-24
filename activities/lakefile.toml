@@ -1,6 +1,6 @@
 name = "activities"
 version = "0.1.0"
-defaultTargets = ["ActivityAudit", "activity", "lease-decision"]
+defaultTargets = ["ActivityAudit", "activity", "lease-decision", "EmittedRust"]
 
 [[require]]
 name = "dsig"
@@ -22,6 +22,21 @@ roots = ["ExitLiquidity", "RecoveryRights"]
 [[lean_lib]]
 name = "ActivityAudit"
 roots = ["Core", "Native", "Lease", "Delivery", "Handoff", "Safety", "Projection", "Recovery", "Resources", "Settlement", "Conditional", "Main", "Audit", "ConditionalAudit", "ChargedLease", "ChargedLeaseAudit", "LeaseArguments", "ChargedProjection", "Statement", "StatementAudit", "PrivateContinuation", "PrivateContinuationAudit", "PrivateTrace", "PortableAnswer"]
+
+# The Rust files in their crates are what `activity` prints.
+[[input_file]]
+name = "settlementRust"
+path = "../panzk/crates/solana-squared-node/src/l1_settlement.rs"
+text = true
+
+[[input_file]]
+name = "leaseRust"
+path = "../dreggference/crates/dreggference-lease/src/program/generated.rs"
+text = true
+
+[[lean_lib]]
+name = "EmittedRust"
+needs = ["settlementRust", "leaseRust"]
 
 [[lean_exe]]
 name = "lease-decision"

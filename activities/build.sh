@@ -14,8 +14,7 @@ bin=.lake/build/bin/activity
 "$bin" report
 "$bin" paths > "$out/paths"
 # The check below reads the settlement where its crate has it.
-if [[ ${1:-} == --write ]]; then "$bin" emit-settlement > "$settlement"; else "$bin" emit-settlement | cmp "$settlement" -; fi
-if [[ ${1:-} != --write ]]; then cmp "$target" "$out/program/generated.rs"; fi
+if [[ ${1:-} == --write ]]; then "$bin" emit-settlement > "$settlement"; fi
 cp "$src/program.rs" "$out/"
 (
   export CARGO_MANIFEST_DIR="$(cd "$src/.." && pwd)"
@@ -31,5 +30,6 @@ if [[ ${1:-} == --write ]]; then
   mkdir -p "$src/program"
   cp "$out/program/generated.rs" "$target"
 fi
-cmp "$target" "$out/program/generated.rs"
+# Both files in their crates are what the programs print: EmittedRust.lean, which every build of this project checks.
+lake build EmittedRust
 echo "Lean rechecked native Rust call trees, labels, budgets and capacity boundaries."
