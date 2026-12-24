@@ -104,10 +104,10 @@ fn settle(h: &Header, cert: Certificate) -> L1Action {
     L1Action::SettleBatch { header: *h, cert: cert.into() }
 }
 
-/// `why` is a check of this client's, or the program's error. Lean's program has no errors: it ends with an access of an address that is the number of the check, which the runtime logs.
+/// `why` is a check of this client's, or the program's error. The errors of Lean's program are the numbers of its checks, and one.
 fn says(e: &str, why: &str) -> bool {
     let of_program = [DENIED, STATE, "InvalidInstructionData"].contains(&why) || why.starts_with("Custom(");
-    e.contains(why) || of_program && e.contains("ProgramFailedToComplete") && program() == crate::vault_program::LEAN
+    e.contains(why) || of_program && e.contains("Custom(") && program() == crate::vault_program::LEAN
 }
 
 #[track_caller]
