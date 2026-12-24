@@ -19,6 +19,10 @@ meaning the theorems are about.
 * `instModel`: `word i` is the statement's entry `i` (zero past them); `pext`, `pword`, `claim`,
   `cpt`, `cval` read the proof and the claims with zero past what they hold; the field operations
   are `F`'s, `mulF h a` the product with `emb a`; the digests are the hash's.
+
+What the instance assumes of the Rust (`dsig-whir/src/lean_arena.rs`) is that its operations are
+these on the values it holds, for the world of `Ext5`, `Fp`, the hash mode and the caller's
+transcript.
 -/
 
 namespace Dsig.Verifier.WhirCModel

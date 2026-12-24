@@ -525,3 +525,4 @@ fable-pool5-notes-out	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_froze
 tachyon-routed	panzk-zkvm	lib	-	solana_squared::routed_nullifiers::hiding	light	-	--nocapture
 partition-market	panzk-zkvm	lib	-	solana_squared::partition_market::	light	-	-
 shielded-dispatch	panzk-zkvm	lib	-	solana_squared::shielded_dispatch::	light	-	--nocapture
+whir-receiver	dsig-whir	lib	-	lean_arena::tests	light	-	-

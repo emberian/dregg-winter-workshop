@@ -39,9 +39,14 @@
 //!   equal digests.
 //!
 //! An operation used outside these terms fails the evaluation, which is then refused.
+//!
+//! The statement's checks stay in Rust, before the compiled code runs:
+//! [`crate::verifier::bind_statement`] absorbs the parameters, the commitment and the claims as
+//! the prover does, and [`crate::verifier::check_canonical`] recomputes the schedule from its plan
+//! (the security calculator of [`crate::schedule`]), so the statement words are a canonical
+//! schedule's.
 
-use dsig_field::field::FromXof;
-use dsig_field::{Ext5, Fp, WordChannel};
+use dsig_field::{Ext5, Fp, FromXof, WordChannel};
 
 use crate::merkle::WhirHash;
 use crate::proof::{WhirError, WhirProof};
@@ -141,7 +146,8 @@ impl<H: WhirHash> Opened for OpenedIn<'_, H> {
     }
 
     fn leaf0(&mut self, zk: bool, k: u64, b: u64, n: u64) -> Option<u64> {
-        let o = &self.proof.rounds.first()?.opening;
+        let proof = self.proof;
+        let o = &proof.rounds.first()?.opening;
         let b = usize::try_from(b).ok()?;
         let values = o.base.get(b..b.checked_add(usize::try_from(n).ok()?)?)?;
         let d = if zk {
@@ -352,7 +358,7 @@ impl<'a> Arena<'a> {
         if !self.current(t) {
             return DEAD;
         }
-        let v = Ext5::from_channel(self.t);
+        let v = Ext5::from_channel(&mut *self.t);
         let h = self.make(v);
         self.push(t, h)
     }
