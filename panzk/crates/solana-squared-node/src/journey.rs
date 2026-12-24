@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `solana-squared journey`: what a user does, done on a network that runs. Two accounts are opened, one is paid from L1, pays the other, and that one takes
+//! `solana-squared journey`: what a user does, done on a network that runs, with what a user has: a key with lamports on L1, and the address that the network shows strangers. It asks nobody inside,
+//! so it fails where a visitor would, and other people may use the network meanwhile. Two accounts are opened, one is paid from L1, pays the other, and that one takes
 //! lamports out to L1. After each step the account is asked of the light client and checked against the committee's certificate, and at the end L1's own
 //! numbers are.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header};
+use dsig_solana_wire::bridge_vault::Header;
 use dsig_solana_wire::ledger_run::Crossing;
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::agent::{Agent, Brain, Mind, Move, Terms};
@@ -19,9 +20,9 @@ use solana_address::Address as Pubkey;
 
 use crate::book::{address_of, flows_of};
 use crate::cli::fresh_secret;
-use crate::config::{NetworkManifest, RoleConfig, load_secret_32, write_secret_0600};
+use crate::config::{NetworkManifest, load_secret_32, write_secret_0600};
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
-use crate::wire::{AgentAct, AgentParty, BinReader, MempoolAction, PeerId, WireMsg, decode_availability, read_op_cert};
+use crate::wire::{AgentAct, AgentParty, BinReader, MempoolAction, decode_availability, read_op_cert};
 
 const COMMITMENT: Root = [1, 0, 0, 0];
 /// Lamports paid in, paid on, and taken out.
@@ -32,7 +33,6 @@ const OUT: u64 = 3_000_000;
 struct Journey {
     m: NetworkManifest,
     l1: SolanaRpcL1Client,
-    token: Option<String>,
     patience: Duration,
     begun: Instant,
 }
@@ -58,11 +58,10 @@ impl User {
 }
 
 impl Journey {
-    fn open(dir: &Path, payer_key: &Path, patience: Duration) -> Result<Self, String> {
-        let m = NetworkManifest::load(dir.join("network.toml"))?;
+    fn open(manifest: &Path, payer_key: &Path, patience: Duration) -> Result<Self, String> {
+        let m = NetworkManifest::load(manifest)?;
         let l1 = SolanaRpcL1Client::from_manifest(&m, Some(payer_key), None)?;
-        let token = RoleConfig::load(dir.join("sequencer.toml"))?.auth_token;
-        Ok(Journey { m, l1, token, patience, begun: Instant::now() })
+        Ok(Journey { m, l1, patience, begun: Instant::now() })
     }
 
     /// The user whose key is kept in `dir` under `name`, with an account.
@@ -91,7 +90,7 @@ impl Journey {
                 return Ok(Some(asked));
             }
             asked = true;
-            self.ask(&self.m.light_client_url, "/submit", Some(&body)).map(|_| None)
+            self.ask("/submit", Some(&body)).map(|_| None)
         })
     }
 
@@ -104,12 +103,9 @@ impl Journey {
         Ok(units)
     }
 
-    fn ask(&self, base: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
-        let url = format!("{}{path}", base.trim_end_matches('/'));
-        let mut r = ureq::request(if body.is_some() { "POST" } else { "GET" }, &url).timeout(Duration::from_secs(60));
-        if let Some(t) = self.token.as_ref().filter(|_| path == "/peer") {
-            r = r.set("Authorization", &format!("Bearer {t}"));
-        }
+    fn ask(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let url = format!("{}{path}", self.m.light_client_url.trim_end_matches('/'));
+        let r = ureq::request(if body.is_some() { "POST" } else { "GET" }, &url).timeout(Duration::from_secs(60));
         let sent = match body {
             Some(b) => r.set("Content-Type", "application/json").send_string(&b.to_string()),
             None => r.call(),
@@ -148,10 +144,10 @@ impl Journey {
     /// Wait until the gateway has every batch there is: the number of the next, and its slot.
     fn certified(&self) -> Result<(u64, u64), String> {
         self.until("the batches to be certified", || {
-            let s = self.ask(&self.m.sequencer_url, "/status", None)?;
-            let seen = num(&self.ask(&self.m.light_client_url, "/state", None)?["batches"])?;
-            let next = num(&s["next_seq"])?;
-            Ok((seen == next).then_some((next, num(&s["next_slot"])?)))
+            let s = self.ask("/next", None)?;
+            let seen = num(&self.ask("/state", None)?["batches"])?;
+            let next = num(&s["seq"])?;
+            Ok((seen == next).then_some((next, num(&s["slot"])?)))
         })
     }
 
@@ -160,31 +156,23 @@ impl Journey {
         self.until("the action to be taken", || {
             let (_, slot) = self.certified()?;
             let body = serde_json::to_value(make(slot)?).map_err(|e| e.to_string())?;
-            Ok(Some(num(&self.ask(&self.m.light_client_url, "/submit", Some(&body))?["seq"])?))
+            Ok(Some(num(&self.ask("/submit", Some(&body))?["seq"])?))
         })
     }
 
-    /// A batch as a member of the committee serves it.
+    /// A batch as it is served to everybody.
     fn served(&self, seq: u64) -> Result<(Header, LightProofParts, Vec<u8>), String> {
-        let msg = json!({ "from": PeerId::Client(1), "msg": WireMsg::SampleDa { seq, include_full_data: true } });
-        let l = self.until("a member to serve the batch", || {
-            let l: Vec<WireMsg> = serde_json::from_value(self.ask(&self.m.members[0].endpoint, "/peer", Some(&msg))?).map_err(|e| e.to_string())?;
-            Ok((!l.is_empty()).then_some(l))
-        })?;
-        let [WireMsg::DaSampleReply { header_bytes_hex, cert_wire_hex, availability_wire_hex, data_hex: Some(data), .. }] = &l[..] else {
-            return Err("not one batch".into());
-        };
-        let raw = |s: &str| hex::decode(s).map_err(|e| e.to_string());
-        let header = Header::from_bytes(&crate::config::decode_hex_exact::<HEADER_BYTES>("a header", header_bytes_hex)?);
-        let cert = read_op_cert(&mut BinReader::new(&raw(cert_wire_hex)?)).ok_or("not a certificate")?;
-        let availability = decode_availability(&raw(availability_wire_hex)?).ok_or("not a sample")?;
-        Ok((header, (cert, availability), raw(data)?))
+        let v = self.until("the batch to be served", || self.ask(&format!("/light/batch/{seq}"), None).map(Some))?;
+        let header = Header::from_bytes(&unhex(&v["header_hex"])?.try_into().map_err(|_| "not a header")?);
+        let cert = read_op_cert(&mut BinReader::new(&unhex(&v["cert_hex"])?)).ok_or("not a certificate")?;
+        let availability = decode_availability(&unhex(&v["availability_hex"])?).ok_or("not a sample")?;
+        Ok((header, (cert, availability), unhex(&v["data_hex"])?))
     }
 
     /// The account of `k` by the light client, checked under the manifest's committee; `None` when there is none.
     fn shown(&self, k: &User) -> Result<Option<(Account, u64)>, String> {
         let (handoff, key) = (self.m.handoff()?, k.account());
-        let v = match self.ask(&self.m.light_client_url, &format!("/light/account/{}", hex::encode(address_of(&key))), None) {
+        let v = match self.ask(&format!("/light/account/{}", hex::encode(address_of(&key))), None) {
             // The light client says so when nothing is at the address.
             Ok(Value::Null) => return Ok(None),
             Ok(v) => v,
@@ -248,11 +236,10 @@ fn is(what: &str, got: u64, want: u64) -> Result<(), String> {
     if got == want { Ok(()) } else { Err(format!("{what}: {got}, and it should be {want}")) }
 }
 
-/// Take it on the network whose files are in `dir`. The two users' keys are kept there, so that nothing they hold is lost.
-pub fn journey(dir: &Path, payer_key: &Path, patience: Duration) -> Result<(), String> {
-    let j = Journey::open(dir, payer_key, patience)?;
+/// Take it on the network of `manifest`. The two users' keys are kept in `dir`, so that nothing they hold is lost.
+pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration) -> Result<(), String> {
+    let j = Journey::open(manifest, payer_key, patience)?;
     let (alice, bob) = (j.user(dir, "alice")?, j.user(dir, "bob")?);
-    let vault = j.l1.observe_vault()?;
     let salt = |n: u64| Ok::<Root, String>([n, u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes")), 0, 0]);
 
     j.certified()?;
@@ -268,6 +255,8 @@ pub fn journey(dir: &Path, payer_key: &Path, patience: Duration) -> Result<(), S
     is("bob", j.holds(&bob)?, b + ON)?;
     j.say(format_args!("alice paid bob {ON}, in batch {seq}"));
 
+    let to = bob.address;
+    let was = j.l1.balance(&to)?;
     let s = salt(2)?;
     let last = j.act(|slot| j.pays(s, &bob, None, OUT, slot))?;
     j.certified()?;
@@ -277,19 +266,22 @@ pub fn journey(dir: &Path, payer_key: &Path, patience: Duration) -> Result<(), S
     j.until("L1 to settle the batch", || Ok((j.l1.observe_vault()?.seq > last).then_some(())))?;
     let (header, _, data) = j.served(last)?;
     let (_, exits) = flows_of(&data).ok_or("published data that is no batch's")?;
-    let to = bob.address;
     let index = exits.iter().position(|e| e.recipient == to && e.amount == OUT).ok_or("the batch pays bob nothing")?;
     j.say(format_args!("L1 settled batch {last}"));
-    let was = j.l1.balance(&to)?;
-    let units = j.l1.execute_action(&L1Action::ClaimExit { header, exits, index })?;
+    // Anybody may have L1 pay an exit, and on many networks the faucet does it for everybody.
+    j.until("L1 to pay bob", || {
+        if !j.l1.unclaimed(last, exits.len())?.contains(&index) {
+            return Ok(Some(()));
+        }
+        j.l1.execute_action(&L1Action::ClaimExit { header, exits: exits.clone(), index }).map(|_| None)
+    })?;
     let now = j.l1.balance(&to)?;
     if now < was + OUT {
-        return Err(format!("L1 paid bob {} lamports of {OUT}", now - was));
+        return Err(format!("L1 paid bob {} lamports of {OUT}", now.saturating_sub(was)));
     }
-    j.say(format_args!("L1 paid bob at {}: {units} units", Pubkey::new_from_array(to)));
+    j.say(format_args!("L1 paid bob at {}", Pubkey::new_from_array(to)));
 
     let end = j.l1.observe_vault()?;
-    is("the vault's lamports", end.vault_lamports, vault.vault_lamports + IN - OUT)?;
     println!("{}", json!({ "batches_settled": end.seq, "vault": Pubkey::new_from_array(j.m.vault_address()?).to_string(), "vault_lamports": end.vault_lamports, "seconds": j.begun.elapsed().as_secs() }));
     Ok(())
 }
@@ -297,14 +289,14 @@ pub fn journey(dir: &Path, payer_key: &Path, patience: Duration) -> Result<(), S
 /// Give the network an agent that nobody has the key of, with lamports of its own: its address. Somebody has to pay them in, and that is a user who is made for it. The agent's mind is
 /// the network that reads letters.
 pub fn seed_agent(dir: &Path, payer_key: &Path, lamports: u64, patience: Duration) -> Result<String, String> {
-    let j = Journey::open(dir, payer_key, patience)?;
+    let j = Journey::open(&dir.join("network.toml"), payer_key, patience)?;
     let patron = j.user(dir, "patron")?;
     let terms = Terms { least: 5_000, reserve: lamports / 2, epoch_cap: lamports / 20, epoch_slots: 1_800, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800 };
     let mind = Mind::Vk(Brain::letters().digest());
     let key = crate::agent::home(&terms, &mind, 0);
     let made = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: None };
     let address = hex::encode(address_of(&key));
-    j.made(&made, || Ok(j.ask(&j.m.light_client_url, "/agents", None)?.as_array().is_some_and(|l| l.iter().any(|a| a["address"] == address))))?;
+    j.made(&made, || Ok(j.ask("/agents", None)?.as_array().is_some_and(|l| l.iter().any(|a| a["address"] == address))))?;
     j.pay_in(&patron, lamports)?;
     let (from, agent) = (wide(&patron.account()), Agent::new(mind));
     let number = u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes"));

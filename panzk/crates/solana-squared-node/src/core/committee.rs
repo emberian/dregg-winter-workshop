@@ -149,11 +149,12 @@ impl Seat {
             if job.secret.exists() {
                 let m = job.run()?.take().ok_or("keys that somebody took")?;
                 seat.enter(c, m)?;
-            } else if c.terms.as_ref().is_none_or(|t| t.last().epoch == 0) {
+            } else if now == 0 && handover::needs_seed(&c.dir, &c.env.roster) {
                 return Err(format!("{}: the secret of this member's keys is not there", job.secret.display()));
             }
         }
-        if let Some(s) = &c.slots {
+        // They are of the first epoch and made of its secret, which is gone once the member has closed that epoch, whatever batch its last checkpoint is of.
+        if let Some(s) = c.slots.as_ref().filter(|_| seat.first_secret.exists()) {
             seat.slots = s.secrets(index, &load_secret_32(&seat.first_secret)?)?;
         }
         let (said, slots) = (&seat.said, &mut seat.slots);

@@ -126,13 +126,23 @@ impl Programs {
         // A line is a place and the word there, in hex.
         let word = |l: &str| l.split_once(" 0x").and_then(|(_, w)| u64::from_str_radix(w, 16).ok()).ok_or_else(|| format!("{}: {l}", path.display()));
         let header = header.lines().filter(|l| !l.starts_with('#')).map(word).collect::<Result<_, _>>()?;
-        // The room of its book that has every circuit any of the book's rooms has.
-        let whole = match name {
+        Ok(Self { programs: of(name)?, book: key::book(&of(Self::whole(name))?)?, header })
+    }
+
+    /// The room of the book of `name` that has every circuit any of the book's rooms has.
+    fn whole(name: &str) -> &str {
+        match name {
             super::l1_floor::ROOM => name,
             _ if super::closed::ROOMS.iter().any(|r| r.0 == name) => "keyed",
             _ => "claims",
-        };
-        Ok(Self { programs: of(name)?, book: key::book(&of(whole)?)?, header })
+        }
+    }
+
+    /// The files that [`Self::read`] reads for the room `name`, in the directory of all rooms.
+    pub fn files(name: &str) -> Vec<String> {
+        let mut all = vec![format!("{name}/header.txt"), format!("{name}/verifier.vops"), format!("{}/verifier.vops", Self::whole(name))];
+        all.dedup();
+        all
     }
 }
 

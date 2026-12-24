@@ -47,10 +47,12 @@ solana-squared keygen --out-dir <dir> --l1-rpc-url https://api.devnet.solana.com
 #    It looks before each step, so run it again after an error.
 solana-squared bootstrap --dir <dir> --funder-key <deployer.json>
 
-# 4. The nodes, on this machine.
+# 4. The nodes, on this machine, until it stops. For nodes that come back after a reboot see "Several machines":
+#    it is the way for one machine too, with ssh to itself.
 solana-squared localnet up --dir <dir> --on-cluster
 
-# 5. A user's whole way, checked.
+# 5. A user's whole way, checked. With --manifest https://<host>/node it goes by the front, as a visitor does,
+#    and may run while others use the network.
 solana-squared journey --dir <dir> --payer-key <dir>/keys/payer.key
 ```
 
@@ -78,9 +80,13 @@ KEYS_DIR=<dir>/keys rollout/rollout.sh                # every node, one after an
 KEYS_DIR=<dir>/keys rollout/rollout.sh committee-2    # only this one
 ```
 
-`deploy-systemd` writes files and touches no other machine. `rollout.sh` copies over ssh and rsync, gives each host only its own nodes' keys, starts each node as a `systemd` user unit that comes back after a reboot, and waits for `/ready` before it goes on to the next. Without `KEYS_DIR` the keys must be on the hosts already.
+`deploy-systemd` writes files and touches no other machine. Each node keeps the settings of its file in `<dir>`, so change them there and run it again. `rollout.sh` copies over ssh and rsync, gives each host only its own nodes' keys, starts each node as a `systemd` user unit that comes back after a reboot, and waits for `/ready` before it goes on to the next. Without `KEYS_DIR` the keys must be on the hosts already.
 
-Set the same `auth_token` in every node's file when nodes are on more than one machine. `POST /peer` believes the name a sender gives, and the token keeps strangers from that endpoint. It is sent as it is, so put the nodes on a private network or behind TLS. `check` warns about a node that others can reach and that has no token.
+* **A member's seed goes to its host once.** That is `committee-<i>.master.key`, and `rollout.sh` sends it only to a host where the node has never run. The member erases it when its first epoch ends. Delete every other copy as soon as the script says that the seed is there. Later rollouts do not ask for it.
+* **Solana's RPC.** With `SOLANA_SQUARED_L1_RPC_URL` and `HELIUS_API_KEY_FILE` set, `rollout.sh` gives the hosts both. Without them a host keeps what it has, and a node with neither asks the manifest's public RPC.
+* **What a node reads beside its keys** goes along: the statements it checks certificates against, the verifier that a prover's key is made of, and the members' keys of slot encryption. The unit lets a node write to `wal` and, where it erases or adds to a key, `own`. What a node says is in the journal: `journalctl --user -u solana-squared-<name>`.
+
+`keygen` gives every node's file the same `auth_token`. `POST /peer` believes the name a sender gives, and the token keeps strangers from that endpoint. `deploy-systemd` refuses nodes on more than one host without it. It is sent as it is, so put the nodes on a private network or behind TLS.
 
 ## What machine it takes
 
@@ -177,7 +183,9 @@ solana-squared faucet --network <dir>/network.toml --key-file <dir>/keys/faucet.
   --ledger <dir>/faucet-paid.txt --bind-addr 127.0.0.1:18991
 ```
 
-It pays each account once, `--here` 20,000,000 lamports in the ledger and `--above` 3,000,000 on Solana, and at most `--daily` 50 in a day. The same process claims every exit of a settled batch, so whoever withdraws may close the page, and passes a wallet's calls of Solana to the operator's provider when the public server refuses them.
+`bootstrap` prints the address of `faucet.key`. Nothing is on it until somebody sends lamports there, or until you run `bootstrap` again with `--faucet-lamports <lamports>`.
+
+The faucet pays each account once, `--here` 20,000,000 lamports in the ledger and `--above` 3,000,000 on Solana, and at most `--daily` 50 in a day. The same process claims every exit of a settled batch, so whoever withdraws may close the page, and passes a wallet's calls of Solana to the operator's provider when the public server refuses them.
 
 ## An explorer
 

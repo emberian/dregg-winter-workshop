@@ -57,6 +57,14 @@ pub enum Ops {
         #[arg(long)]
         records: bool,
     },
+    /// Write what strangers are shown of a network to a file. Keep one of a network that you have something on: with it the calls below work when nobody serves the network any more.
+    Manifest {
+        /// A network's manifest, or the address of its front (`https://<host>/node`), as in every command that takes one.
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// The vault as L1 has it now.
     Vault {
         #[arg(long)]
@@ -218,6 +226,12 @@ pub fn run(ops: Ops) -> Result<(), String> {
             }
             Ok(())
         }
+        Ops::Manifest { manifest, out } => {
+            let m = NetworkManifest::load(manifest)?.for_strangers();
+            m.save(&out)?;
+            println!("{}: the network {:?} of the vault {}", out.display(), m.name, Pubkey::new_from_array(m.vault_address()?));
+            Ok(())
+        }
         Ops::Vault { manifest } => {
             let m = NetworkManifest::load(manifest)?;
             let s = SolanaRpcL1Client::from_manifest(&m, None, None)?.observe_vault()?;
@@ -332,6 +346,7 @@ pub fn check(config: &Path, offline: bool) -> Vec<(Found, String)> {
         say(crate::core::proves_for(&m).map(|()| "its proofs are of the vault's key, if the vault takes proofs".into()));
     }
     say(keys(&c, &m));
+    say(c.can_write(&m).map(|()| "it can write where it has to".into()));
     say(log(&c));
     let addr = c.bind_addr.parse::<SocketAddr>().map_err(|_| format!("bind_addr {:?} is not <ip>:<port>", c.bind_addr));
     match addr {
@@ -361,6 +376,7 @@ fn network(m: &NetworkManifest) -> Result<String, String> {
     let h = m.handoff()?;
     Committee::new(h, &m.member_pubkeys()?, m.ticket_bits, &m.member_registrations()?).map_err(|e| format!("the committee: {e:?}"))?;
     m.step_chain()?;
+    m.has_our_studio()?;
     if h.instance != m.vault_address()? {
         return Err("the committee's handoff is for another vault".into());
     }
@@ -371,7 +387,10 @@ fn network(m: &NetworkManifest) -> Result<String, String> {
 
 /// The keys the role needs are there, nobody else reads them, and they are the ones the manifest names.
 fn keys(c: &RoleConfig, m: &NetworkManifest) -> Result<String, String> {
-    let files: Vec<&PathBuf> = [&c.secret_key_file, &c.payer_key_file, &c.member_master_seed_file, &c.onion_key_file].into_iter().flatten().collect();
+    // A member erased its seed when its first epoch ended, and goes on without it.
+    let erased = c.role == RoleKind::Committee && !crate::handover::needs_seed(&c.wal_dir, &m.handoff()?);
+    let seed = c.member_master_seed_file.as_ref().filter(|f| !erased || f.exists());
+    let files: Vec<&PathBuf> = [c.secret_key_file.as_ref(), c.payer_key_file.as_ref(), seed, c.onion_key_file.as_ref()].into_iter().flatten().collect();
     for f in &files {
         load_secret_32(f)?;
         #[cfg(unix)]
@@ -407,7 +426,8 @@ fn keys(c: &RoleConfig, m: &NetworkManifest) -> Result<String, String> {
         }
         RoleKind::Prover | RoleKind::LightClient => {}
     }
-    Ok(format!("{} key files, for this role and for its owner alone", files.len()))
+    let over = if erased { "; its first epoch is over, and that seed is not needed" } else { "" };
+    Ok(format!("{} key files, for this role and for its owner alone{over}", files.len()))
 }
 
 fn log(c: &RoleConfig) -> Result<String, String> {
@@ -442,9 +462,11 @@ fn on_l1(c: &RoleConfig, m: &NetworkManifest) -> Vec<(Found, String)> {
         out.push((Found::Odd, "the operator has no stake: batches settle, and nothing is promised".into()));
     }
     if let Some(p) = &c.payer_key_file {
-        match load_solana_keypair(p).map(|k| k.pubkey()).and_then(|k| Ok((k, l1.balance(&k.to_bytes())?))) {
-            Ok((k, 0)) => out.push((Found::Bad, format!("{k} pays for this node's transactions and has no lamports"))),
-            Ok((k, n)) => out.push((Found::Good, format!("{k} pays for this node's transactions and has {n} lamports"))),
+        // A prover settles only when the sequencer does not, and it has to be able to then.
+        let needs = if matches!(c.role, RoleKind::Sequencer | RoleKind::Prover) { l1.needs_to_settle(&m.execution) } else { Ok(1) };
+        match load_solana_keypair(p).map(|k| k.pubkey()).and_then(|k| Ok((k, l1.balance(&k.to_bytes())?, needs?))) {
+            Ok((k, n, needs)) if n < needs => out.push((Found::Bad, format!("{k} pays for this node's transactions and has {n} lamports: it needs {needs}"))),
+            Ok((k, n, _)) => out.push((Found::Good, format!("{k} pays for this node's transactions and has {n} lamports"))),
             Err(e) => out.push((Found::Bad, e)),
         }
     }

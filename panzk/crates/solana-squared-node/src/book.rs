@@ -190,6 +190,16 @@ pub struct Env {
     admissions: PathBuf,
 }
 
+/// The files of the statements that a node checks certificates against: those of floors, of verifiers and of contracts.
+pub(crate) const STATEMENTS: [&str; 7] = [
+    "zklean_vaultfloor.zlface", "zklean_vaultfloor.zlnames", "zklean_agile.zlface", "zklean_agile_migrates.zlface", "zklean_agile.zlnames", "zklean_ratchet.zlface", "zklean_ratchet.zlnames",
+];
+
+/// Where they are in the checkout this program was built in.
+pub(crate) fn statements_dir() -> PathBuf {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts").into()
+}
+
 impl Env {
     pub fn new(m: &NetworkManifest, entropy: [u8; 32], floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
         let of = m.step_chain()?;
@@ -197,7 +207,7 @@ impl Env {
         world.add_step(of);
         let solana = m.solana_chain()?;
         world.chains.extend(solana.iter().map(|c| (c.digest(), c.clone())));
-        let has = |p: &Path| p.join("zklean_vaultfloor.zlface").is_file();
+        let has = |p: &Path| p.join(STATEMENTS[0]).is_file();
         let floors = floors.filter(|p| has(p)).map(Path::to_path_buf).or_else(|| std::env::var_os("SSQ_FLOOR_DIR").map(PathBuf::from));
         Ok(Env {
             inst: of.instance(),
@@ -231,7 +241,7 @@ impl Env {
             },
             faucet: None,
             entropy,
-            floors: floors.unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts").into()),
+            floors: floors.unwrap_or_else(statements_dir),
             admissions: dir.join("admissions"),
         })
     }

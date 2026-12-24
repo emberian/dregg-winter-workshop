@@ -3,6 +3,9 @@
 //!
 //! Everything a rollout needs beside the binary and the keys is written to one directory, and nothing leaves this machine until
 //! somebody runs its `rollout.sh`. Each host gets the secret keys of its own nodes and of no other.
+//!
+//! What a node needs on its host is what [`Remote`] says, and the unit, the configuration and the script are all made from that: a directory that the node writes to ([`RoleConfig::writes`])
+//! is one that the unit lets it write to, and a file that it reads is one that the script sends.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -12,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::config::{ClusterManifest, ClusterNodeSpec, NetworkManifest, RoleConfig, RoleKind};
+use crate::config::{ClusterManifest, ClusterNodeSpec, L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, for_the_owner};
 
 /// The files under `keys/` that a node of a role holds, as `solana-squared keygen` names them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,11 +52,6 @@ impl RoleKeys {
             RoleKind::LightClient => none,
         }
     }
-
-    /// The files a node cannot start without, each once.
-    fn needed(&self) -> BTreeSet<&str> {
-        [&self.secret, &self.payer, &self.master].into_iter().filter_map(|k| k.as_deref()).collect()
-    }
 }
 
 /// The configuration of a node of `role` whose files are under `keys`, `wal_dir` and `network_manifest`.
@@ -87,6 +85,67 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         onion_bind_addr: None,
         onion_key_file: None,
         credentials: None,
+    }
+}
+
+/// A node on its host: where its files are there, and its configuration.
+struct Remote {
+    dir: String,
+    config: RoleConfig,
+    /// Keys it cannot start without, by their paths in `dir`.
+    keys: BTreeSet<String>,
+    /// Keys it uses if they are there.
+    optional: BTreeSet<String>,
+    /// The seed of a member's first epoch. The member erases it when the epoch is over, so a host whose node has run is not sent it again.
+    first: Option<String>,
+    /// What it writes to, by path.
+    writes: Vec<String>,
+}
+
+/// Keys that a node only reads, and beside them what else it reads.
+const READ: &str = "etc/keys";
+/// Keys that a node writes to: a seed that it erases, or a key beside which it keeps what that key signed.
+const OWN: &str = "own";
+
+impl Remote {
+    /// The node `n` with the settings that `was`, its configuration beside the manifest, has.
+    fn of(n: &ClusterNodeSpec, was: Option<RoleConfig>, network: &NetworkManifest) -> Result<Self, String> {
+        let dir = n.remote_dir.trim_end_matches('/').to_string();
+        let (at, files) = (PathBuf::from(&dir), RoleKeys::of(n.role, n.index()));
+        // A producer keeps what its key signed beside the key.
+        let key_dir = if n.role == RoleKind::Sequencer && network.producers.is_some() { OWN } else { READ };
+        let secret = files.secret.as_ref().map(|f| format!("{key_dir}/{f}"));
+        let payer = files.payer.as_ref().map(|f| if files.payer == files.secret { format!("{key_dir}/{f}") } else { format!("{READ}/{f}") });
+        let first = files.master.as_ref().map(|f| format!("{OWN}/{f}"));
+        let place = |f: &Option<String>| f.as_ref().map(|f| at.join(f));
+        let mut keys: BTreeSet<String> = [&secret, &payer].into_iter().flatten().cloned().collect();
+        let made = role_config(n.role, n.index(), n.bind_addr.clone(), &at.join(READ), at.join("wal"), at.join("etc/network.toml"), n.gpu);
+        let mut config = match was {
+            None => made.on_l1(&network.l1_rpc_url),
+            Some(was) => {
+                if was.role != n.role || was.member_index != made.member_index || was.prover_id != made.prover_id || was.producer_index != made.producer_index {
+                    return Err(format!("node {}: its configuration beside the manifest is another node's", n.unit_name));
+                }
+                if was.credentials.is_some() {
+                    return Err(format!("node {}: an issuer of credentials is of the machine it is on, and is not taken to a host", n.unit_name));
+                }
+                RoleConfig {
+                    bind_addr: made.bind_addr, wal_dir: made.wal_dir, network_manifest: made.network_manifest, gpu: made.gpu, ..was
+                }
+                .on_l1(&network.l1_rpc_url)
+            }
+        };
+        (config.secret_key_file, config.payer_key_file, config.member_master_seed_file) = (place(&secret), place(&payer), place(&first));
+        config.certs_dir = Some(at.join("etc/artifacts"));
+        if let Some(f) = &mut config.onion_key_file {
+            let name = f.file_name().and_then(|f| f.to_str()).ok_or_else(|| format!("node {}: onion_key_file names no file", n.unit_name))?.to_string();
+            plain("onion_key_file's name", &name, "._-")?;
+            keys.insert(format!("{READ}/{name}"));
+            *f = at.join(READ).join(name);
+        }
+        let writes = config.writes(network).iter().map(|d| d.to_string_lossy().into_owned()).collect();
+        let optional = files.beside.iter().flat_map(|b| b.split(',')).map(|f| format!("{key_dir}/{f}")).collect();
+        Ok(Remote { dir, config, keys, optional, first, writes })
     }
 }
 
@@ -195,8 +254,9 @@ fn url_ok(url: &str) -> bool {
     rest.is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || "._-:/[]".contains(c)))
 }
 
-fn unit(m: &ClusterManifest, n: &ClusterNodeSpec, binary: &str, takes_subcommand: bool) -> String {
-    let dir = n.remote_dir.trim_end_matches('/');
+fn unit(m: &ClusterManifest, n: &ClusterNodeSpec, r: &Remote, binary: &str, takes_subcommand: bool) -> String {
+    let dir = &r.dir;
+    let writes = r.writes.join(" ");
     let node = if takes_subcommand { " node" } else { "" };
     let gpu = if n.gpu { " --gpu" } else { "" };
     format!(
@@ -210,6 +270,9 @@ StartLimitIntervalSec=0
 Type=exec
 ExecStart={dir}/bin/{binary}{node} --config {dir}/etc/{name}.toml{gpu}
 WorkingDirectory={dir}
+Environment={rooms}={dir}/etc/artifacts/rooms
+Environment={provider}={dir}/{READ}/{PROVIDER_KEY}
+EnvironmentFile=-{dir}/etc/node.env
 Restart=always
 RestartSec=2
 TimeoutStopSec=30
@@ -218,13 +281,13 @@ UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths={dir}/wal {dir}/logs
-StandardOutput=append:{dir}/logs/{name}.log
-StandardError=append:{dir}/logs/{name}.log
+ReadWritePaths={writes}
 
 [Install]
 WantedBy=default.target
 ",
+        rooms = crate::core::ROOMS_DIR,
+        provider = crate::l1::PROVIDER_KEY_FILE,
         role = n.role.as_str(),
         cluster = m.cluster_name,
         name = n.unit_name,
@@ -240,13 +303,58 @@ fn local_url(n: &ClusterNodeSpec) -> Result<String, String> {
     Ok(format!("http://{addr}"))
 }
 
+/// The key of a provider of Solana's RPC, as a host has it.
+const PROVIDER_KEY: &str = "provider.key";
+
+/// Copy into `out` what a node reads at run time out of the checkout it was built in: the statements about floors, verifiers and contracts, and the verifier of the
+/// vault's room where L1 checks proofs.
+fn artifacts(network: &NetworkManifest, out: &Path, written: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut files: Vec<(PathBuf, PathBuf)> = crate::book::STATEMENTS.iter().map(|f| (crate::book::statements_dir().join(f), f.into())).collect();
+    if let L1ExecutionKind::L1ZkProof { room, .. } = &network.execution {
+        let rooms = crate::core::rooms_dir();
+        files.extend(panzk_zkvm::solana_squared::step::l1::Programs::files(crate::l1::room_name(room)).into_iter().map(|f| (rooms.join(&f), Path::new("rooms").join(f))));
+    }
+    for (from, to) in files {
+        copy(&from, out.join("artifacts").join(to), written)?;
+    }
+    Ok(())
+}
+
+fn copy(from: &Path, to: PathBuf, written: &mut Vec<PathBuf>) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    fs::copy(from, &to).map_err(|e| format!("{}: {e} (scripts/emit-all writes the generated ones)", from.display()))?;
+    written.push(to);
+    Ok(())
+}
+
+/// The word by which nodes know each other, which all of `nodes` have. Nodes on more than one host need one.
+fn one_token(m: &ClusterManifest, nodes: &mut [Remote]) -> Result<(), String> {
+    let all: BTreeSet<&String> = nodes.iter().filter_map(|r| r.config.auth_token.as_ref()).collect();
+    let token = match all.len() {
+        0 if m.nodes.iter().any(|n| n.ssh_host != m.nodes[0].ssh_host) => {
+            return Err("nodes on more than one host and no auth_token: without one whoever reaches a node speaks for its peers. Set the same in every node's file beside network.toml".into());
+        }
+        0 => return Ok(()),
+        1 => all.into_iter().next().cloned(),
+        _ => return Err("the nodes' files have different auth_tokens, and would not hear each other".into()),
+    };
+    nodes.iter_mut().for_each(|r| r.config.auth_token = token.clone());
+    Ok(())
+}
+
 const ROLLOUT: &str = r#"#!/usr/bin/env bash
 # Rolls the cluster out over ssh and rsync, one node at a time, and waits for each to be ready (/ready) before it goes to the next, so
 # that a committee keeps its quorum. Running it again changes nothing but what differs. Written by `solana-squared deploy-systemd`.
 #
 #   BINARY=<path>    the binary for the hosts (default: the cluster manifest's)
 #   KEYS_DIR=<dir>   the `keys` directory of `solana-squared keygen`. Each node is sent its own keys from it. Without it the keys
-#                    must be on the hosts already.
+#                    must be on the hosts already. A committee member's seed (committee-<i>.master.key) is sent to a host on which
+#                    the node has never run, and never again: the member erases it when its first epoch ends.
+#   SOLANA_SQUARED_L1_RPC_URL=<url>, HELIUS_API_KEY_FILE=<file>
+#                    the RPC that the nodes ask in place of the manifest's, and the file with the provider's key. Both go to the
+#                    hosts, and a host keeps those it has when they are not set here.
 #   ./rollout.sh [unit-name ...]   only these nodes
 set -euo pipefail
 
@@ -266,31 +374,51 @@ wanted() {
   return 1
 }
 
-# deploy <unit> <target> <remote dir> <url of /ready> <keys, comma separated> <keys that may be absent>
+# Copy the key at $3 of the node's directory $2 on $1 there.
+send_key() {
+  local from="$KEYS_DIR/${3##*/}"
+  if [ -n "$KEYS_DIR" ] && [ -f "$from" ]; then rsync -e "$RSH" --checksum "$from" "$1:$2/$3"; fi
+}
+
+# has <target> <remote dir> <unit> <path of a key>
+has() {
+  ssh "${SSH_OPTS[@]}" "$1" "test -f '$2/$4'" \
+    || { echo "$3 has no ${4##*/}: set KEYS_DIR, or put it at $2/$4 on $1" >&2; return 1; }
+}
+
+# deploy <unit> <target> <remote dir> <url of /ready> <keys, comma separated> <keys that may be absent> <the seed of a first epoch>
 deploy() {
-  local name="$1" target="$2" dir="$3" ready="$4" needed="$5" optional="$6" unit="solana-squared-$1.service" key
+  local name="$1" target="$2" dir="$3" ready="$4" needed="$5" optional="$6" seed="$7" unit="solana-squared-$1.service" key sent=""
   wanted "$name" || return 0
   echo "== $name on $target"
-  ssh "${SSH_OPTS[@]}" "$target" "umask 077 && mkdir -p '$dir/bin' '$dir/etc/keys' '$dir/wal' '$dir/logs' ~/.config/systemd/user"
+  ssh "${SSH_OPTS[@]}" "$target" "umask 077 && mkdir -p '$dir/bin' '$dir/@READ@' '$dir/@OWN@' '$dir/wal' ~/.config/systemd/user"
   rsync -e "$RSH" --checksum "$BINARY" "$target:$dir/bin/@BINARY_NAME@"
-  rsync -e "$RSH" --checksum "$here/network.toml" "$here/configs/$name.toml" "$target:$dir/etc/"
-  for key in ${needed//,/ } ${optional//,/ }; do
-    if [ -n "$KEYS_DIR" ] && [ -f "$KEYS_DIR/$key" ]; then
-      rsync -e "$RSH" --checksum "$KEYS_DIR/$key" "$target:$dir/etc/keys/"
-    fi
-  done
-  for key in ${needed//,/ }; do
-    ssh "${SSH_OPTS[@]}" "$target" "test -f '$dir/etc/keys/$key'" \
-      || { echo "$name has no $key: set KEYS_DIR, or put it at $dir/etc/keys/ on $target" >&2; return 1; }
-  done
+  rsync -r -e "$RSH" --checksum "$here/network.toml" "$here/artifacts" "$target:$dir/etc/"
+  rsync -e "$RSH" --checksum "$here/configs/$name.toml" "$target:$dir/etc/"
+  if [ -d "$here/slot-keys" ]; then rsync -r -e "$RSH" --checksum "$here/slot-keys" "$target:$dir/etc/"; fi
+  if [ -n "${SOLANA_SQUARED_L1_RPC_URL:-}" ]; then
+    printf 'SOLANA_SQUARED_L1_RPC_URL="%s"\n' "$SOLANA_SQUARED_L1_RPC_URL" | ssh "${SSH_OPTS[@]}" "$target" "umask 077 && cat > '$dir/etc/node.env'"
+  fi
+  if [ -n "${HELIUS_API_KEY_FILE:-}" ]; then rsync -e "$RSH" --checksum "$HELIUS_API_KEY_FILE" "$target:$dir/@READ@/@PROVIDER_KEY@"; fi
+  for key in ${needed//,/ } ${optional//,/ }; do send_key "$target" "$dir" "$key"; done
+  for key in ${needed//,/ }; do has "$target" "$dir" "$name" "$key" || return 1; done
+  # A node that has run has a log. Its seed is there, or it has erased it and must not get it back.
+  if [ -n "$seed" ] && ssh "${SSH_OPTS[@]}" "$target" "test -z \"\$(ls -A '$dir/wal')\""; then
+    send_key "$target" "$dir" "$seed"
+    has "$target" "$dir" "$name" "$seed" || return 1
+    sent="$seed"
+  fi
   rsync -e "$RSH" --checksum "$here/units/$unit" "$target:.config/systemd/user/"
   # The directories are the user's alone, so nobody reads a file before this.
-  ssh "${SSH_OPTS[@]}" "$target" "chmod 755 '$dir/bin/@BINARY_NAME@' && chmod 600 '$dir'/etc/*.toml && find '$dir/etc/keys' -type f -exec chmod 600 {} +"
+  ssh "${SSH_OPTS[@]}" "$target" "chmod 755 '$dir/bin/@BINARY_NAME@' && chmod 600 '$dir'/etc/*.toml && find '$dir/@READ@' '$dir/@OWN@' -type f -exec chmod 600 {} +"
   # Without lingering a user's services stop when the user logs out.
   ssh "${SSH_OPTS[@]}" "$target" "loginctl enable-linger && systemctl --user daemon-reload && systemctl --user enable '$unit' && systemctl --user restart '$unit'"
-  ssh "${SSH_OPTS[@]}" "$target" "for i in \$(seq 1 60); do curl -fsS --max-time 12 '$ready' >/dev/null 2>&1 && exit 0; sleep 1; done; curl -sS --max-time 12 '$ready'; echo; tail -n 40 '$dir/logs/$name.log'; exit 1" \
+  ssh "${SSH_OPTS[@]}" "$target" "for i in \$(seq 1 60); do curl -fsS --max-time 12 '$ready' >/dev/null 2>&1 && exit 0; sleep 1; done; curl -sS --max-time 12 '$ready'; echo; journalctl --user -u '$unit' -n 40 --no-pager; exit 1" \
     || { echo "$name is not ready: $ready" >&2; return 1; }
   echo "   $name is ready"
+  if [ -n "$sent" ] && [ -n "$KEYS_DIR" ]; then
+    echo "   its seed ${sent##*/} is on its host. The member erases it when its first epoch ends, and then no copy may be left: delete $KEYS_DIR/${sent##*/} and every backup of it"
+  fi
 }
 
 "#;
@@ -308,6 +436,11 @@ fn write(path: PathBuf, text: &str, written: &mut Vec<PathBuf>) -> Result<(), St
 pub fn emit_systemd_deployment(manifest: &ClusterManifest, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut network = NetworkManifest::load(&manifest.network_manifest)?;
     validate(manifest, &network)?;
+    // The nodes' settings are in their files beside the manifest, where `keygen` wrote them.
+    let settings = |n: &ClusterNodeSpec| {
+        let path = manifest.network_manifest.with_file_name(format!("{}.toml", n.unit_name));
+        path.exists().then(|| RoleConfig::load(&path)).transpose()
+    };
     let binary = manifest.binary_path.file_name().and_then(|n| n.to_str()).ok_or("binary_path names no file")?;
     plain("binary_path's file name", binary, "._-")?;
     // The one-role daemon takes its configuration at once; the cluster manager has it under `node`.
@@ -338,30 +471,40 @@ pub fn emit_systemd_deployment(manifest: &ClusterManifest, out_dir: &Path) -> Re
         }
     }
 
+    let mut nodes = manifest.nodes.iter().map(|n| Remote::of(n, settings(n)?, &network)).collect::<Result<Vec<_>, _>>()?;
+    one_token(manifest, &mut nodes)?;
+
     let mut written = Vec::new();
     let roster = network.handoff()?;
     write(out_dir.join("network.toml"), &toml::to_string_pretty(&network).map_err(|e| e.to_string())?, &mut written)?;
+    artifacts(&network, out_dir, &mut written)?;
+    if let Some(k) = &network.slot_keys {
+        let dir = manifest.network_manifest.with_file_name("slot-keys");
+        for i in 0..k.members.len() {
+            copy(&crate::slots::file(&dir, i), crate::slots::file(&out_dir.join("slot-keys"), i), &mut written)?;
+        }
+    }
     // In a default inside double quotes, so only what a shell reads there is escaped.
     let escaped = |c: char| "\\\"$`}".contains(c).then_some('\\').into_iter().chain([c]);
     let default: String = manifest.binary_path.to_string_lossy().chars().flat_map(escaped).collect();
-    let mut rollout = ROLLOUT.replace("@BINARY_NAME@", binary).replace("@BINARY@", &default);
+    let mut rollout = ROLLOUT.replace("@BINARY_NAME@", binary).replace("@BINARY@", &default).replace("@READ@", READ).replace("@OWN@", OWN).replace("@PROVIDER_KEY@", PROVIDER_KEY);
     let mut inventory = Vec::new();
-    for n in &manifest.nodes {
-        let dir = PathBuf::from(n.remote_dir.trim_end_matches('/'));
-        let etc = dir.join("etc");
-        let config = role_config(n.role, n.index(), n.bind_addr.clone(), &etc.join("keys"), dir.join("wal"), etc.join("network.toml"), n.gpu).on_l1(&network.l1_rpc_url);
-        write(out_dir.join(format!("configs/{}.toml", n.unit_name)), &toml::to_string_pretty(&config).map_err(|e| e.to_string())?, &mut written)?;
+    for (n, r) in manifest.nodes.iter().zip(&nodes) {
+        let config = out_dir.join(format!("configs/{}.toml", n.unit_name));
+        write(config.clone(), &toml::to_string_pretty(&r.config).map_err(|e| e.to_string())?, &mut written)?;
+        for_the_owner(&config)?;
         let unit_file = format!("solana-squared-{}.service", n.unit_name);
-        write(out_dir.join("units").join(&unit_file), &unit(manifest, n, binary, takes_subcommand), &mut written)?;
-        let keys = RoleKeys::of(n.role, n.index());
+        write(out_dir.join("units").join(&unit_file), &unit(manifest, n, r, binary, takes_subcommand), &mut written)?;
+        let list = |k: &BTreeSet<String>| k.iter().cloned().collect::<Vec<_>>().join(",");
         let local = local_url(n)?;
         let args = [
             n.unit_name.clone(),
             format!("{}@{}", n.ssh_user, n.ssh_host),
-            dir.to_string_lossy().into_owned(),
+            r.dir.clone(),
             format!("{local}/ready"),
-            keys.needed().into_iter().collect::<Vec<_>>().join(","),
-            keys.beside.unwrap_or_default(),
+            list(&r.keys),
+            list(&r.optional),
+            r.first.clone().unwrap_or_default(),
         ];
         writeln!(rollout, "deploy {}", args.map(|a| quoted(&a)).join(" ")).expect("a string takes text");
         inventory.push(json!({
@@ -398,7 +541,11 @@ mod tests {
     use crate::cli::{KeygenOptions, generate_cluster_configs};
 
     fn cluster(dir: &Path) -> ClusterManifest {
-        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.join("net")) }).unwrap();
+        cluster_of(dir, |o| o)
+    }
+
+    fn cluster_of(dir: &Path, o: impl FnOnce(KeygenOptions) -> KeygenOptions) -> ClusterManifest {
+        let made = generate_cluster_configs(&o(KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.join("net")) })).unwrap();
         let mut m = ClusterManifest::load(&made.cluster).unwrap();
         m.binary_path = "build/solana-squared".into();
         m.l1_rpc_url = "https://l1.example:8899".into();
@@ -416,19 +563,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (m, out) = (cluster(dir.path()), dir.path().join("out"));
         let written = emit_systemd_deployment(&m, &out).unwrap();
-        assert_eq!(written.len(), 2 * m.nodes.len() + 3);
+        assert_eq!(written.len(), 2 * m.nodes.len() + 3 + crate::book::STATEMENTS.len());
+        // The statements a node checks certificates against read from what is sent.
+        let sent = out.join("artifacts");
+        panzk_zkvm::solana_squared::self_upgrade::interface(&sent).unwrap();
+        panzk_zkvm::solana_squared::agile::Statements::read(&sent).unwrap();
+        panzk_zkvm::solana_squared::bounty::Ratchets::read(&sent).unwrap();
         let network = NetworkManifest::load(out.join("network.toml")).unwrap();
         assert_eq!(network.l1_rpc_url, m.l1_rpc_url);
+        let m_token = RoleConfig::load(m.network_manifest.with_file_name("sequencer.toml")).unwrap().auth_token;
         for n in &m.nodes {
             let unit = fs::read_to_string(out.join(format!("units/solana-squared-{}.service", n.unit_name))).unwrap();
             for line in [
                 "Restart=always", "RestartSec=2", "LimitNOFILE=65536", "UMask=0077", "NoNewPrivileges=true", "PrivateTmp=true", "ProtectSystem=strict",
-                &format!("ReadWritePaths={0}/wal {0}/logs", n.remote_dir),
                 &format!("ExecStart={0}/bin/solana-squared node --config {0}/etc/{1}.toml{2}", n.remote_dir, n.unit_name, if n.gpu { " --gpu" } else { "" }),
             ] {
                 assert!(unit.lines().any(|l| l == line), "{line} in\n{unit}");
             }
             let c = RoleConfig::load(out.join(format!("configs/{}.toml", n.unit_name))).unwrap();
+            is_let_write(&unit, &c, &network);
+            assert!(c.auth_token.as_ref().is_some_and(|t| t.len() == 64) && c.auth_token == m_token);
             assert_eq!((c.role, c.member_index, c.prover_id, c.gpu), (n.role, n.member_index, n.prover_id, n.gpu));
             assert_eq!(c.network_manifest, Path::new(&n.remote_dir).join("etc/network.toml"));
             assert_eq!(c.wal_dir, Path::new(&n.remote_dir).join("wal"));
@@ -454,44 +608,165 @@ mod tests {
         // A member's host is sent that member's two keys and no other.
         let text = fs::read_to_string(&script).unwrap();
         let member = text.lines().find(|l| l.starts_with("deploy 'committee-2'")).unwrap();
-        assert!(member.contains("'committee-2.ed25519.key,committee-2.master.key' ''"), "{member}");
+        assert!(member.ends_with("'etc/keys/committee-2.ed25519.key' '' 'own/committee-2.master.key'"), "{member}");
     }
 
-    /// Run the script with `ssh` and `rsync` that write down what they are asked: every node is sent its own files, and a key that
-    /// is nowhere stops the rollout before the node is started.
+    /// A unit lets its node write wherever the node says that it writes ([`RoleConfig::writes`]).
+    fn is_let_write(unit: &str, c: &RoleConfig, network: &NetworkManifest) {
+        let open: Vec<&Path> = unit.lines().find_map(|l| l.strip_prefix("ReadWritePaths=")).unwrap().split(' ').map(Path::new).collect();
+        for d in c.writes(network) {
+            assert!(open.iter().any(|o| d.starts_with(o)), "the {} writes to {}, and may to {open:?}", c.role.as_str(), d.display());
+        }
+        // What it erases or keeps a record beside, with the names those have in the node.
+        let kept = [c.member_master_seed_file.clone(), c.secret_key_file.clone().filter(|_| c.role == RoleKind::Sequencer && network.producers.is_some())];
+        for f in kept.into_iter().flatten() {
+            assert!(open.iter().any(|o| f.starts_with(o)), "{} is changed by its node", f.display());
+        }
+    }
+
+    /// Hosts that are directories here: `ssh` runs its command on this machine, `rsync` copies, and `systemctl` and the rest say that all is well.
+    #[cfg(unix)]
+    struct Hosts {
+        dir: tempfile::TempDir,
+        m: ClusterManifest,
+    }
+
+    #[cfg(unix)]
+    impl Hosts {
+        fn new(o: impl FnOnce(KeygenOptions) -> KeygenOptions) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let mut m = cluster_of(dir.path(), o);
+            for n in &mut m.nodes {
+                n.remote_dir = dir.path().join("hosts").join(&n.unit_name).to_str().unwrap().into();
+            }
+            let h = Hosts { dir, m };
+            emit_systemd_deployment(&h.m, &h.path("out")).unwrap();
+            fs::create_dir_all(h.path("bin")).unwrap();
+            fs::create_dir_all(h.path("home")).unwrap();
+            fs::write(h.path("a binary"), "x").unwrap();
+            let log = h.path("calls");
+            let stub = |name: &str, body: &str| {
+                let p = h.path("bin").join(name);
+                fs::write(&p, format!("#!/usr/bin/env bash\necho \"{name} $*\" >> '{}'\n{body}\n", log.display())).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            stub("ssh", "while [ \"$1\" = -o ]; do shift 2; done\nshift\nexec bash -c \"$*\"");
+            stub("rsync", "from=()\nwhile [ $# -gt 1 ]; do case $1 in -e) shift 2;; -*) shift;; *) from+=(\"$1\"); shift;; esac; done\nto=${1#*:}\ncase $to in /*) ;; *) to=\"$HOME/$to\";; esac\nexec cp -R \"${from[@]}\" \"$to\"");
+            for name in ["systemctl", "loginctl", "curl"] {
+                stub(name, "");
+            }
+            h
+        }
+
+        fn path(&self, p: &str) -> PathBuf {
+            self.dir.path().join(p)
+        }
+
+        /// The files of the node `name` under its directory.
+        fn at(&self, name: &str) -> PathBuf {
+            self.path("hosts").join(name)
+        }
+
+        /// Run the script for the node `only`: whether it went through, and every call it made.
+        fn rollout(&self, keys: bool, only: &str) -> (bool, String) {
+            fs::write(self.path("calls"), "").unwrap();
+            let path = format!("{}:{}", self.path("bin").display(), std::env::var("PATH").unwrap());
+            let mut c = std::process::Command::new("bash");
+            c.arg(self.path("out/rollout.sh")).arg(only).env("PATH", path).env("HOME", self.path("home")).env("BINARY", self.path("a binary"));
+            c.env_remove("KEYS_DIR").env_remove(crate::l1::PROVIDER_KEY_FILE).env(crate::l1::RPC_URL, "https://rpc.example/x");
+            if keys {
+                c.env("KEYS_DIR", self.path("net/keys"));
+            }
+            let o = c.output().unwrap();
+            (o.status.success(), fs::read_to_string(self.path("calls")).unwrap() + &String::from_utf8_lossy(&o.stderr))
+        }
+
+        /// The configuration of the node `name`, as its host has it.
+        fn config(&self, name: &str) -> RoleConfig {
+            RoleConfig::load(self.at(name).join(format!("etc/{name}.toml"))).unwrap()
+        }
+    }
+
+    /// Every node is sent its own files and no other's; what its configuration names is there; and a key that is nowhere stops the rollout before the node is started.
     #[cfg(unix)]
     #[test]
     fn the_script_sends_each_node_its_own_keys() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let (m, out, bin) = (cluster(dir.path()), dir.path().join("out"), dir.path().join("bin"));
-        emit_systemd_deployment(&m, &out).unwrap();
-        fs::create_dir_all(&bin).unwrap();
-        let log = dir.path().join("calls");
-        let stub = |name: &str, body: &str| {
-            let p = bin.join(name);
-            fs::write(&p, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n{body}\n", log.display())).unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        stub("rsync", "");
-        let binary = dir.path().join("a binary");
-        fs::write(&binary, "x").unwrap();
-        let run = |keys: Option<PathBuf>, only: &str| {
-            fs::write(&log, "").unwrap();
-            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-            let mut c = std::process::Command::new("bash");
-            c.arg(out.join("rollout.sh")).arg(only).env("PATH", path).env("BINARY", &binary).env_remove("KEYS_DIR");
-            keys.map(|k| c.env("KEYS_DIR", k));
-            (c.output().unwrap().status.success(), fs::read_to_string(&log).unwrap())
-        };
-        stub("ssh", "");
-        let (ok, calls) = run(Some(dir.path().join("net/keys")), "committee-1");
-        assert!(ok, "{calls}");
-        assert!(calls.contains("committee-1.master.key") && calls.contains("systemctl --user restart 'solana-squared-committee-1.service'"));
+        let h = Hosts::new(|o| o);
+        let (ok, calls) = h.rollout(false, "committee-1");
+        assert!(!ok && !calls.contains("systemctl") && calls.contains("has no committee-1.ed25519.key"), "{calls}");
+        let (ok, calls) = h.rollout(true, "committee-1");
+        assert!(ok && calls.contains("systemctl --user restart solana-squared-committee-1.service"), "{calls}");
         assert!(!calls.contains("committee-0") && !calls.contains("operator.key"), "{calls}");
-        stub("ssh", "case \"$*\" in *'test -f'*) exit 1;; esac");
-        let (ok, calls) = run(None, "committee-1");
-        assert!(!ok && !calls.contains("restart"), "{calls}");
+        for n in &h.m.nodes {
+            assert!(h.rollout(true, &n.unit_name).0);
+            let c = h.config(&n.unit_name);
+            for f in [&c.secret_key_file, &c.payer_key_file, &c.member_master_seed_file, &c.certs_dir].into_iter().flatten() {
+                assert!(f.exists(), "{}", f.display());
+            }
+            c.can_write(&NetworkManifest::load(&c.network_manifest).unwrap()).unwrap();
+        }
+        assert_eq!(fs::read_to_string(h.at("sequencer").join("etc/node.env")).unwrap(), "SOLANA_SQUARED_L1_RPC_URL=\"https://rpc.example/x\"\n");
+    }
+
+    /// A member erases its seed when its first epoch ends. No later rollout puts it back, whoever still has a copy, and none asks for it.
+    #[cfg(unix)]
+    #[test]
+    fn an_erased_seed_does_not_come_back() {
+        let h = Hosts::new(|o| o);
+        assert!(h.rollout(true, "committee-1").0);
+        let c = h.config("committee-1");
+        let (seed, network) = (c.member_master_seed_file.clone().unwrap(), NetworkManifest::load(&c.network_manifest).unwrap());
+        assert!(crate::handover::needs_seed(&c.wal_dir, &network.handoff().unwrap()));
+        // The node runs, and its epoch ends.
+        fs::write(c.wal_dir.join("log"), "x").unwrap();
+        let now = network.handoff().unwrap();
+        crate::handover::Closed::open(&c.wal_dir).unwrap().close(&now, &crate::terms::next_entry(&now, [9; 32]), Some(&seed)).unwrap();
+        assert!(!seed.exists() && !crate::handover::needs_seed(&c.wal_dir, &now));
+        for keys in [true, false] {
+            let (ok, calls) = h.rollout(keys, "committee-1");
+            assert!(ok && !seed.exists(), "{calls}");
+        }
+        let found = crate::ops::check(&h.at("committee-1").join("etc/committee-1.toml"), true);
+        assert!(found.iter().all(|f| f.0 != crate::ops::Found::Bad), "{found:?}");
+    }
+
+    /// Producers keep what they signed beside their keys, and every node reads the members' keys of slot encryption.
+    #[cfg(unix)]
+    #[test]
+    fn a_network_of_producers_has_its_files() {
+        let h = Hosts::new(|o| KeygenOptions { producers: vec![40, 25, 20, 10, 5], ..o });
+        let network = NetworkManifest::load(h.path("out/network.toml")).unwrap();
+        for n in &h.m.nodes {
+            let unit = fs::read_to_string(h.path(&format!("out/units/solana-squared-{}.service", n.unit_name))).unwrap();
+            is_let_write(&unit, &RoleConfig::load(h.path(&format!("out/configs/{}.toml", n.unit_name))).unwrap(), &network);
+        }
+        for name in h.m.nodes.iter().filter(|n| n.role == RoleKind::Sequencer).map(|n| &n.unit_name) {
+            let (ok, calls) = h.rollout(true, name);
+            assert!(ok, "{calls}");
+            let c = h.config(name);
+            assert!(c.secret_key_file.as_ref().unwrap().starts_with(h.at(name).join(OWN)) && c.secret_key_file.as_ref().unwrap().exists() && c.payer_key_file.as_ref().unwrap().exists());
+            assert!(crate::slots::load(&network, &c.network_manifest.with_file_name("slot-keys")).unwrap().is_some() == network.slot_keys.is_some());
+        }
+    }
+
+    /// What an operator set in a node's file goes to its host, and nodes of one network that would not hear each other are refused.
+    #[test]
+    fn settings_are_kept_and_one_token_is_everybodys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, out) = (cluster(dir.path()), dir.path().join("out"));
+        let file = |n: &str| m.network_manifest.with_file_name(format!("{n}.toml"));
+        let set = |n: &str, f: &dyn Fn(RoleConfig) -> RoleConfig| f(RoleConfig::load(file(n)).unwrap()).save(file(n)).unwrap();
+        set("sequencer", &|c| RoleConfig { gather_ms: 4_000, ..c });
+        emit_systemd_deployment(&m, &out).unwrap();
+        let c = RoleConfig::load(out.join("configs/sequencer.toml")).unwrap();
+        assert!(c.gather_ms == 4_000 && c.purse.is_some());
+        set("prover-0", &|c| RoleConfig { auth_token: Some("another".into()), ..c });
+        assert!(emit_systemd_deployment(&m, &out).unwrap_err().contains("different auth_tokens"));
+        for n in &m.nodes {
+            set(&n.unit_name, &|c| RoleConfig { auth_token: None, ..c });
+        }
+        assert!(emit_systemd_deployment(&m, &out).unwrap_err().contains("no auth_token"));
     }
 
     #[test]

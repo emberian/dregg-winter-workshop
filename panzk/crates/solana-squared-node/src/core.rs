@@ -1249,6 +1249,8 @@ impl NodeCore {
     pub fn open(cfg: &RoleConfig, manifest: &NetworkManifest) -> Result<Self, String> {
         // Before the log is touched: what is in it is of the network's ledger.
         manifest.step_chain()?;
+        manifest.has_our_studio()?;
+        cfg.can_write(manifest)?;
         let (wal, records) = Wal::open(&cfg.wal_dir).map_err(|e| e.to_string())?;
         let replay = ReplayState::from_records(&records);
         let key = || load_ed25519_signing_key(cfg.secret_key_file.as_ref().ok_or("this role needs secret_key_file")?);
@@ -1270,7 +1272,7 @@ impl NodeCore {
         env.key_set = slots.as_ref().map_or(0, |s| s.key_set() as u64);
         let genesis = DeskState::genesis(&env, manifest)?;
         let terms = match &manifest.producers {
-            None => Some(Terms::open(&cfg.wal_dir.join("terms"), handoff, roster.clone())?),
+            None => Some(Terms::open(&cfg.wal_dir.join(crate::terms::DIR), handoff, roster.clone())?),
             Some(_) => None,
         };
         let mut common = Common {
@@ -1674,9 +1676,14 @@ pub(crate) fn room(name: &str) -> Result<SemTileCounts, String> {
 
 /// Lean's programs for L1's check of a proof in the room `name`.
 fn room_programs(name: &str) -> Result<Programs, String> {
-    let base = std::env::var_os("SSQ_L1_DIR")
-        .map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm/solana_squared_l1").into(), std::path::PathBuf::from);
-    Programs::read(&base, name)
+    Programs::read(&rooms_dir(), name)
+}
+
+/// Names the directory of the rooms' verifiers, for a program that is not in the checkout it was built in.
+pub const ROOMS_DIR: &str = "SSQ_L1_DIR";
+
+pub fn rooms_dir() -> std::path::PathBuf {
+    std::env::var_os(ROOMS_DIR).map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm/solana_squared_l1").into(), std::path::PathBuf::from)
 }
 
 /// The key under which L1 checks the proofs of `manifest`'s batches in the room `name`, and the rows of circuits it runs over. It is of the vault and not of a
