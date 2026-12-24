@@ -106,6 +106,6 @@ from `pqtr-sched`.
   spent since. A disclosure that opens a note whole is signed by the wallet's ML-DSA key, which is the same for every reader; one that does not has no key.
 * The issuer knows every attribute and blinding factor it enrolled, so it can tell which credential a tag is of. A venue cannot.
 * The wallet shows the newest credential it has of the issuer that a venue names. It does not choose between two.
-* `verifyZodaLight` shows who signed a header and that its data was published. That the batch was right is the committee's word.
+* `verifyZodaLight` shows who signed a header, and that whoever made the batch had data under it. The places it looks at follow from the header, so it does not show that anybody else can get the data. That the batch was right is the committee's word.
 * A page that embeds the wallet shares memory with the open keys. So the wallet there has no dialogs of its own: what the user pressed in the page is the
   answer. It has no passphrase either. The browser keeps its seed, and whoever uses the browser's profile uses the wallet.

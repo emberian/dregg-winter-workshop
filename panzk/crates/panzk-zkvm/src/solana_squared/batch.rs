@@ -11,7 +11,10 @@
 //! **Published data** ([`published`]): every action without its proofs and signatures, every account
 //! the batch wrote, and the same of each child batch settled in it. The bytes, as a matrix of 64-bit
 //! words, are committed under one 144-byte ZODA header ([`publish`]). One sampled opening of that
-//! header does two things. To a light client it samples availability ([`Availability::sample_ok`]).
+//! header does two things. To a light client it shows that whoever made the batch had data of that
+//! shape ([`Availability::sample_ok`]). Its places are drawn from the header and the bytes' digest, so
+//! one opening serves every reader, and none learns from it that the data can still be had: for that
+//! each client has to draw places of its own and ask somebody who did not make the batch.
 //! To a receiver of the whole batch it is the evaluation of the committed matrix at a point drawn after
 //! the header and the published bytes' digest, which must be the evaluation of the bytes it received
 //! ([`Availability::binds`]): the committed matrix is that one, without encoding it again.

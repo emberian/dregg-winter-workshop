@@ -90,7 +90,7 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
     const { batch, account: a, solana, pool } = o;
     facts.replaceChildren(
       ...batch === null ? row("Last batch", "none yet") : "error" in batch ? row("Refused", batch.error, "danger")
-        : row("Last batch", `${batch.seq}, checked here: ${batch.signers} of the committee signed it, and ${batch.bytes.toLocaleString("en-US")} bytes show that its data was published`),
+        : row("Last batch", `${batch.seq}, checked here: ${batch.signers} of the committee signed it, and ${batch.bytes.toLocaleString("en-US")} bytes show that whoever made it had its data`),
       ...a === null ? row("Public account", "none yet") : "error" in a ? row("Public account", a.error, "danger")
         : a.plain ? row("Your account there", sol(a.lamports) + ", as a Solana account that messages use, as batch " + a.seq + " has it")
         : a.held ? row("Your account there", sol(a.lamports) + ", in the hands of a program, as batch " + a.seq + " has it")
@@ -180,6 +180,8 @@ function remove(alone: boolean, done: () => Promise<void>): HTMLElement {
 
 async function overview(): Promise<void> {
   const s = await send({ do: "state" }) as State;
+  // The toolbar's popup closes when the user turns to write the recovery code down, and would show another the next time.
+  if (!s.exists && chrome.extension.getViews({ type: "popup" }).includes(window)) { await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") }); return window.close(); }
   if (!s.exists) return setup(root, async v => { await send({ do: "create", ...v }); await overview(); });
   if (!s.account) return draw(root, "unlock", { passkey: s.passkey }, { attempt: x => send({ do: "unlock", ...x as object }), decide: async a => { if (a) await overview(); else window.close(); } });
   const held = await credentials(), sites = Object.entries(s.permissions), l = s.network ? ledger(s.account, s.network) : undefined;
