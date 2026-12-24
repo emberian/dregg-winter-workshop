@@ -244,6 +244,7 @@ def available_gb():
     return int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) >> 20
 
 
+STARTING, STARTED = threading.Lock(), []     # (when, GB, scope) of the steps that run on forge
 GAVE_WAY = set()             # scopes the guard ended, not a limit of their own
 
 
@@ -296,12 +297,21 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
     if not FORGE and name == "build":
         BUSY.add("the build")
     # forge has 30 GB, of which a RAM disk and three build slots of other lanes may take all: on 2026-12-24 at 00:10 it stood still, and the
-    # services on it, with this loop's 20. Nothing starts there without FORGE_LEAVE_GB beside what it may take itself, of which at most 3 are
-    # asked for: guard() holds the rest of it down while it runs.
-    want = FORGE_LEAVE_GB + min(3, int(mem.rstrip("G"))) + more
-    while FORGE and available_gb() < want:
-        doing(who, f"waiting: {available_gb()} GB of memory available on the machine, {want} wanted")
-        time.sleep(10)
+    # services on it, with this loop's 20. Nothing starts there without FORGE_LEAVE_GB beside what it is likely to take. A gate's cap is a
+    # third over what it needed last; of a build or a request that is not known, and 3 are asked for. What the steps begun in the last half
+    # minute will take is not taken yet, so it counts as gone: a batch's tests and the requests after a build all start in one second.
+    if FORGE:
+        cap = int(mem.rstrip("G"))
+        own = min(6, -(-cap * 3 // 4)) if name == "gate" and who != "requests" else min(3, cap)
+        while True:
+            with STARTING:
+                STARTED[:] = [x for x in STARTED if time.time() - x[0] < 30]
+                avail, want = available_gb() - sum(gb for _, gb, _ in STARTED), FORGE_LEAVE_GB + own + more
+                if avail >= want:
+                    STARTED.append((time.time(), own, unit))
+                    break
+            doing(who, f"waiting: {avail} GB of memory to give on the machine, {want} wanted")
+            time.sleep(3 if who == "requests" else 10)
     if was and NOW.get(who) != was and not was[1].startswith("waiting"):      # it waited, and now runs: say again what it does
         doing(who, was[1])
     logf.parent.mkdir(parents=True, exist_ok=True)
@@ -337,6 +347,8 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
                 p.wait()
             rc = 124
         KIDS.discard(p.pid)
+    with STARTING:
+        STARTED[:] = [x for x in STARTED if x[2] != unit]
     if FORGE and rc == 124:                          # stopped before it could clear its scope
         subprocess.run(["systemctl", "stop", unit], capture_output=True)
     peak, oom = 0, False
