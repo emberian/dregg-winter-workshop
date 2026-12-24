@@ -158,6 +158,12 @@ impl Chain {
     }
 
     fn named(&self, what: &[u8], id: &[u8]) -> Digest {
+        let [assets, bridged, programs, token, profile, rent] = &self.parts();
+        digest50(what, &[id, assets, bridged, programs, token, profile, rent])
+    }
+
+    /// What its digests are of but which instance it is: the assets, those that are bridged, the digest of each program, the token program, the profile, the rent.
+    fn parts(&self) -> [Vec<u8>; 6] {
         let assets: Vec<u8> = self.assets.iter().flat_map(|(k, a)| [&k[..], &a.to_le_bytes()].concat()).collect();
         let bridged: Vec<u8> = self.bridged.iter().flat_map(|a| a.to_le_bytes()).collect();
         let programs: Vec<u8> = self
@@ -170,7 +176,7 @@ impl Chain {
                 digest50(b"solana-squared.program/v1", &[k, &shape, &code, &p.rodata])
             })
             .collect();
-        digest50(what, &[id, &assets, &bridged, &programs, &self.programs.token, &[self.profile.id()], &self.programs.rent])
+        [assets, bridged, programs, self.programs.token.to_vec(), vec![self.profile.id()], self.programs.rent.to_vec()]
     }
 
     /// What a message for this instance has in place of a recent blockhash: 24 bytes of the instance's
@@ -537,6 +543,21 @@ impl StepChain {
         };
         let (solana, floors) = (solana.as_ref().map_or(&[][..], |d| d), self.floors.as_ref().map_or(&[][..], |d| d));
         Some(digest50(b"solana-squared.step-code/v1", &[step::step_book().book_digest(), &[self.profile.id()], solana, floors]))
+    }
+
+    /// What it is made of beside its vault, as the vault's program reads it (`dsig_solana_wire::ledger_name::Parts`). `None` where `world` does not know the Solana
+    /// programs it runs.
+    pub fn shown(&self, world: &World) -> Option<Vec<u8>> {
+        let long = |b: &[u8]| [&(b.len() as u32).to_le_bytes()[..], b].concat();
+        let mut w = [&step::step_book().book_digest()[..], &[self.profile.id()]].concat();
+        w.push(self.solana.is_some() as u8);
+        if let Some(d) = &self.solana {
+            let [assets, bridged, programs, token, _, rent] = world.chains.get(d)?.parts();
+            w.extend([long(&assets), long(&bridged), long(&programs), token, rent].concat());
+        }
+        w.push(self.floors.is_some() as u8);
+        w.extend(self.floors.iter().flatten());
+        Some(w)
     }
 
     /// The identity of a child of this instance, by its account here.

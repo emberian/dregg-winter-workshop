@@ -40,7 +40,7 @@ pub const ANCHORS: usize = 256;
 pub const STATE_LEN: usize = 50 + 2 + 32 * ANCHORS + 32 + 2 * 50 + 66 * (LEVELS as usize + 1) + 32;
 const _: () = assert!(ANCHORS <= u16::MAX as usize && STATE_LEN <= crate::crossing::MAX_DATA);
 
-/// Begin a run ([`NoteOut::open`]). Data: a salt of eight bytes, then `open`'s. Accounts: payer (signer), the frozen vault, the run, system program.
+/// Begin a run ([`NoteOut::open`]). Data: a salt of eight bytes, what the vault's ledger is made of ([`crate::ledger_name::instance`]), then `open`'s. Accounts: payer (signer), the frozen vault, the run, system program.
 pub const OPEN: u8 = 90;
 /// Add to a run ([`NoteOut::items`]). Data: a 0 and the items, or a 1 and where they begin in an account and how many bytes, each four bytes. Accounts: the run's
 /// payer (signer), the run, and that account.
@@ -91,6 +91,8 @@ pub enum Refused {
     Receipt,
     /// A spend whose two nullifiers are one.
     Twice,
+    /// Not what the vault's ledger is made of.
+    Ledger,
 }
 
 type Res<T = ()> = Result<T, Refused>;
@@ -310,7 +312,8 @@ pub struct NoteOut {
 }
 
 impl NoteOut {
-    /// Begin, for the state `state` of the frozen `vault`, which took in `inbox` entries and names its ledger `inst`. Data: [`SPEND`] bytes of the
+    /// Begin, for the state `state` of the frozen `vault`, which took in `inbox` entries and whose ledger is the instance `inst`: not what the vault has in its place
+    /// ([`crate::ledger_name`]), for under another scope a note that was spent has a nullifier that no block has. Data: [`SPEND`] bytes of the
     /// spend, [`KEY`] bytes of the account's key, and what [`wind_out::account`] reads of the account's record.
     pub fn open(h: &impl Keccak256Oracle, payer: &Key, vault: &Key, state: &[u8], inbox: u64, inst: &Dg, data: &[u8]) -> Res<Self> {
         let mut r = Reader(data);

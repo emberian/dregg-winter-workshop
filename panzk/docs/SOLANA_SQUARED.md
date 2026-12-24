@@ -571,7 +571,7 @@ two parts. The owners' proofs, one for each note that is spent and one for a cle
 (`l1_slab.rs`); the account's key names that program and the digests of its two circuits, so nobody who settles chooses them. The rest is carried out by the vault's program
 (`claim_run::shielded`): the tree of notes, the nullifiers with their histories, the rate, and the pool's order, which it runs itself. So neither the operator nor the committee is
 believed about private notes. It costs units and transactions on L1 for every note that is spent. A clearing takes six offers at once there and sixteen where a committee
-checks it, for a larger circuit's key is over what the verifier's program takes. `L1` in LiteSVM needs that program too: `DSIG_SOLANA_SBF_SO` names it.
+checks it, for the circuit of eight has more words (2^14) than the verifier's program takes. `L1` in LiteSVM needs that program too: `DSIG_SOLANA_SBF_SO` names it.
 
 **Between nodes** (`net.rs`). A message is a `POST /peer`, and what the receiver has to say to it at once comes back in the answer. So a prover
 needs no address: it asks for work. `auth_token` in a node's configuration, one for the whole network, keeps others from that endpoint;

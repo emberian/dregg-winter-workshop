@@ -10,9 +10,10 @@ use pinocchio::{
 
 use super::bridge::{DENIED, OVERFLOW, draw, frozen, has_gone, went};
 use super::crossing::brought;
-use crate::bridge_vault::{V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATCH, V_STATE, V_TAKEN, V_WINDOW};
-use crate::claim_run::{Reader, dg};
+use crate::bridge_vault::{V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATCH, V_NAMESPACE, V_STATE, V_TAKEN};
+use crate::claim_run::Reader;
 use crate::keccak::SolKeccak256 as H;
+use crate::ledger_name;
 use crate::note_out::{CLOSE, ITEMS, MARK_SEED, NoteOut, OPEN, OUT, RUN_LEN, RUN_SEED, Refused, OneChunk};
 use crate::wire::OP_FINALIZE_EPHEMERAL_CLOSE;
 
@@ -42,7 +43,10 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let v = frozen(id, vault)?;
     let (at, by) = (vault.address().as_array(), payer.address().as_array());
-    let r = NoteOut::open(&H, by, at, &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &dg(&v[V_EXECUTION..V_WINDOW]), data).map_err(refused)?;
+    let key = |at: usize| <&[u8; 32]>::try_from(&v[at..at + 32]).expect("32 bytes");
+    let mut r = Reader(data);
+    let inst = ledger_name::instance(&H, at, key(V_EXECUTION), key(V_NAMESPACE), &mut r).map_err(|_| refused(Refused::Ledger))?;
+    let r = NoteOut::open(&H, by, at, &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &inst, r.0).map_err(refused)?;
     create_pda_funded(id, payer, run, &[RUN_SEED, at, by, salt], RUN_LEN, RUN_LEN)?;
     save(run, &r)
 }

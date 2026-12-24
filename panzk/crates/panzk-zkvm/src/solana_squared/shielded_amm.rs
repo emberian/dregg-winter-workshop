@@ -1925,9 +1925,12 @@ mod tests {
                 if b.is_empty() { continue }
                 let at = (rng.next_u64() % b.len() as u64) as usize;
                 b[at] ^= 1 << (rng.next_u64() % 8);
-                // A part of the account that its commitment does not name is one that nothing reads: then the claim is the same one.
-                let same = on_chain(&bent, &st, 1_300_000).is_ok_and(|(mut w, _)| part == 0 && claim_run::split(slice(&mut w)).unwrap().0.claims == claim(&key, &st));
-                assert!(same || on_chain(&bent, &st, 1_300_000).is_err(), "turn {turn}, kind {kind}, part {part}, byte {at}");
+                // It is refused, or L1 establishes another claim, as of an account under another key. Only a part of the account that its commitment does not name, and
+                // nothing reads, leaves the claim as it is.
+                if let Ok((mut w, _)) = on_chain(&bent, &st, 1_300_000) {
+                    let same = claim_run::split(slice(&mut w)).unwrap().0.claims == claim(&key, &st);
+                    assert!(part == 0 || !same, "turn {turn}, kind {kind}, part {part}, byte {at}");
+                }
             }
             s = made.after;
         }

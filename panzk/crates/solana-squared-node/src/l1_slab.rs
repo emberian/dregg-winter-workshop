@@ -52,11 +52,16 @@ impl<R: L1Rpc> VaultClient<R> {
                 written += piece.len();
             }
             // The program checks a key before it seals it, some thousands of its terms a call.
+            let mut sealed = false;
             for _ in 0..MOST_CALLS {
                 self.send(&[ix(own(), vec![wire::OP_FREEZE_VK])], &[payer], HEAVY_UNITS)?;
-                if self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.is_some_and(|h| h.get(wire::VK_PHASE) == Some(&wire::PHASE_FROZEN)) {
+                sealed = self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.is_some_and(|h| h.get(wire::VK_PHASE) == Some(&wire::PHASE_FROZEN));
+                if sealed {
                     break;
                 }
+            }
+            if !sealed {
+                return Err(format!("a circuit's key that is not sealed after {MOST_CALLS} calls"));
             }
         }
         keys.insert(*digest, at);

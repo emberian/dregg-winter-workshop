@@ -16,6 +16,7 @@ pub mod crossing;
 pub mod field;
 pub mod finality;
 pub mod keccak;
+pub mod ledger_name;
 pub mod ledger_run;
 pub mod meter;
 pub mod note_out;

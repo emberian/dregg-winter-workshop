@@ -42,7 +42,7 @@ type D50 = [u8; 50];
 pub const LEVELS: usize = 8;
 pub const DEPTH: usize = 16;
 pub const QUADS: usize = 12;
-/// Intents that one clearing names here, those it fills and those it passes over: the slots of the largest circuit whose key the verifier takes.
+/// Intents that one clearing names here, those it fills and those it passes over: the circuit of eight has more words than the verifier takes.
 pub const SLOTS: usize = 6;
 /// Notes that one leg makes of a payment.
 pub const MOST_NOTES: usize = 8;

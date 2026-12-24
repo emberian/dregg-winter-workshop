@@ -24,7 +24,7 @@ use solana_address::Address as Pubkey;
 use crate::slots::Seating;
 use crate::markets::MarketsConfig;
 use crate::config::{
-    ledger_code, namespace_of,
+    ledger_code,
     load_secret_32,
     ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, RoleConfig, RoleKind, write_secret_0600,
 };
@@ -933,7 +933,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let members = (0..n).map(member).collect::<Result<Vec<_>, String>>()?;
 
     let salt = fresh_secret()?[..8].try_into().expect("8 bytes");
-    let namespace = namespace_of(salt, &ledger_code(&o.execution, PROFILE, &o.programs)?);
+    let namespace = dsig_solana_wire::ledger_name::namespace(salt, &ledger_code(&o.execution, PROFILE, &o.programs)?);
     let vault = vault_address(&program_id, &authority, &namespace);
     let addresses: Vec<[u8; 32]> = members.iter().map(|(k, _)| k.verifying_key().to_bytes()).collect();
     let roster = Handoff {

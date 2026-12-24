@@ -179,7 +179,9 @@ fn notes_leave_the_frozen_vault() {
         println!("a spend proved for Solana in {:?}", t.elapsed());
         x
     };
-    let begun = |x: &Leaving| [x.shown(), s.key_shown(), record.clone()].concat();
+    // The vault has the ledger's instance, and is shown what that is made of.
+    let of = [&[0][..], &chain.chain.shown(&World::default()).unwrap()].concat();
+    let begun = |x: &Leaving| [of.clone(), x.shown(), s.key_shown(), record.clone()].concat();
     let ann_out = prove(&ann, 1_500_000, 7);
     let items = s.shown_unspent(&ann_out.nullifiers).unwrap();
     let vk = l.seal_spend_key();
@@ -189,6 +191,11 @@ fn notes_leave_the_frozen_vault() {
     l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
     assert!(bad_state(l.note_open(1, &begun(&ann_out))));
     l.wind_out().unwrap();
+
+    // Under the scope of another ledger the spent note's nullifier would be one that no block has: a vault takes its own ledger's parts alone.
+    let mut other = begun(&ann_out);
+    other[1] ^= 1;
+    assert!(no(&l.note_open(1, &other), No::Ledger));
 
     // A proof that has bob paid pays nobody else: the run for eve is whole, and the receipt is not its spend's.
     let to_eve = Leaving { to: eve, ..ann_out.clone() };

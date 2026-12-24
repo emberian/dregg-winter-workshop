@@ -482,6 +482,26 @@ mod tests {
         Program::new(version, c, 0, (0..100u8).map(|i| i.wrapping_mul(37)).collect())
     }
 
+    /// What a vault computes of a ledger's parts is the instance that the ledger's accounts sign for, and the code that its address names.
+    #[test]
+    fn a_vault_computes_the_instance_of_its_ledger() {
+        use dsig_solana_wire::ledger_name::{Parts, instance, namespace};
+        let (vault, checker) = ([9; 32], [8; 50]);
+        let id = solana_key(&vault);
+        let programs = Programs { deployed: vec![(RUNNER, Program::new(SbpfVersion::V3, vec![op(0xb7, 0, 0, 0, 0), op(0x95, 0, 0, 0, 0)], 0, vec![1, 2, 3]))], token: [1; 32], reserved: Reserved::runtime(), rent: crate::sbpf_zk_exec::cpi::RENT };
+        let chain = Chain { id, assets: BTreeMap::from([([2; 32], 7)]), bridged: [7].into_iter().collect(), programs, profile: BinZkProfile::Everyday80 };
+        let mut world = World::default();
+        let solana = Some(world.add(chain));
+        for (solana, floors) in [(None, None), (solana, None), (None, Some(checker)), (solana, Some(checker))] {
+            let of = StepChain { id, profile: BinZkProfile::Everyday80, solana, floors };
+            let (parts, code) = (of.shown(&world).unwrap(), of.code(&world).unwrap());
+            let p = Parts::read(&mut l1::Reader(&parts)).unwrap();
+            assert_eq!((p.instance(&vault), p.code()), (of.instance(), code));
+            let shown = [&[0][..], &parts].concat();
+            assert_eq!(instance(&dsig_solana_wire::keccak::HostKeccak256, &vault, &[0; 32], &namespace([4; 8], &code), &mut l1::Reader(&shown)), Ok(of.instance()));
+        }
+    }
+
     /// The claim of the message that runs `p` once on `data`, by the executor of the execution book, and what L1 makes of it. Either
     /// is `None` where the run fails.
     fn both(p: Program, data: Vec<u8>) -> (Option<Root>, Option<Root>) {

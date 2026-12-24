@@ -353,7 +353,7 @@ impl<'a> Reader<'a> {
         }
         Err(Refused::Message)
     }
-    fn long(&mut self) -> Res<&'a [u8]> {
+    pub(crate) fn long(&mut self) -> Res<&'a [u8]> {
         let n = self.u32()? as usize;
         self.take(n)
     }

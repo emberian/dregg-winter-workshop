@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use dsig_binfield::BinZkProfile;
-use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::crossing::strict_elf;
+use dsig_solana_wire::ledger_name;
 use dsig_solana_wire::bridge_vault::{HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, Handoff};
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::blind_seq::Registration;
@@ -125,7 +125,7 @@ pub struct NetworkManifest {
     pub program_id_hex: String,
     pub vault_address_hex: String,
     pub authority_pubkey_hex: String,
-    /// What the vault's address is made of beside the program and the authority. It is of the ledger's code ([`namespace_of`]), so the address names the step book, the profile and the
+    /// What the vault's address is made of beside the program and the authority. It is of the ledger's code ([`ledger_name::namespace`]), so the address names the step book, the profile and the
     /// programs, whatever L1 checks of the batches.
     pub namespace_hex: String,
     pub dregg_mint_hex: String,
@@ -199,15 +199,6 @@ pub struct NetworkManifest {
 pub fn decode_hex_exact<const N: usize>(field: &str, s: &str) -> Result<[u8; N], String> {
     let bytes = hex::decode(s.trim()).map_err(|e| format!("{field}: invalid hex ({e})"))?;
     bytes.try_into().map_err(|v: Vec<u8>| format!("{field}: expected {N} bytes, got {}", v.len()))
-}
-
-/// The namespace of a vault for a ledger of the code `code` ([`StepChain::code`]): 8 bytes that tell apart vaults of one authority, and 24 of a digest of them and the code. L1 keeps it in the
-/// vault, whose address is of it, and so every header, deposit and entry that names the vault names the code.
-pub(crate) fn namespace_of(salt: [u8; 8], code: &[u8; 50]) -> [u8; 32] {
-    let mut n = [0; 32];
-    n[..8].copy_from_slice(&salt);
-    n[8..].copy_from_slice(&digest50_framed(b"solana-squared.namespace/v1", &[&salt, code])[..24]);
-    n
 }
 
 /// [`StepChain::code`] of a ledger that this program makes: of its step book, the profile and the Solana programs.
@@ -387,7 +378,7 @@ impl NetworkManifest {
         }
         // The manifest is a file. The vault's address is not: it is of the ledger's code.
         let (namespace, vault) = (self.namespace()?, self.vault_address()?);
-        let ours = namespace_of(namespace[..8].try_into().expect("8 bytes"), &ledger_code(&self.execution, &self.profile, &self.programs)?);
+        let ours = ledger_name::namespace(namespace[..8].try_into().expect("8 bytes"), &ledger_code(&self.execution, &self.profile, &self.programs)?);
         if namespace != ours || crate::l1::vault_address(&self.program_id()?, &self.authority_pubkey()?, &namespace) != vault {
             return Err(format!(
                 "another ledger than the vault's: the vault {} would be at the namespace {} of its authority for this program's step book and the manifest's profile and programs, and the manifest has {}",

@@ -354,6 +354,11 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
     }
 }
 
+/// Bytes from which on a key's hash, half a unit a byte, has a call of its own after the one that checked the last of its terms: the two are more than a transaction has.
+const HASHED_ALONE: usize = 1 << 20;
+/// In place of how many terms are checked: all, and the hash comes next.
+const CHECKED: usize = 0x00FF_FFFF;
+
 /// Whether a key is checked whole, `FREEZE_VK_TERM_CHUNK` terms of a `WPRG` circuit or `FREEZE_SLBC_TERM_CHUNK` of an `SLBC` one a call.
 /// The head keeps how far that is.
 fn admitted(head: &mut [u8], payload: &[u8]) -> Result<bool, ProgramError> {
@@ -361,6 +366,9 @@ fn admitted(head: &mut [u8], payload: &[u8]) -> Result<bool, ProgramError> {
     let bad = || ProgramError::Custom(ERR_INVALID_VK);
 
     if payload.get(4..8) == Some(SLBC_MAGIC.as_slice()) {
+        if checked == CHECKED {
+            return Ok(true);
+        }
         // An `SLBC` payload's `SLIR` is checked against the canonical lowering of its
         // `SLBC` bytes, `FREEZE_SLBC_TERM_CHUNK` flat-row terms per call. Until the VK is
         // frozen, `VK_DIGEST[..4]` holds the byte offset of the next unchecked AND row.
@@ -377,6 +385,10 @@ fn admitted(head: &mut [u8], payload: &[u8]) -> Result<bool, ProgramError> {
             wr_u32(head, VK_DIGEST, st.pos as u32);
             wr_u32(head, VK_DIGEST + 4, st.source_blocks as u32);
             wr_u32(head, VK_DIGEST + 8, st.emitted_blocks as u32);
+            return Ok(false);
+        }
+        if payload.len() > HASHED_ALONE {
+            head[VK_CHECKED_TERMS..VK_CHECKED_TERMS + 3].copy_from_slice(&(CHECKED as u32).to_le_bytes()[..3]);
             return Ok(false);
         }
         return Ok(true);
