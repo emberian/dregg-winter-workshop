@@ -88,6 +88,7 @@ The published figures of a post-quantum GKR and WHIR rollup candidate, on one 57
 
 | | Theirs, 320 | A | B | Theirs, 3,840 | C | D |
 |---|---:|---:|---:|---:|---:|---:|
+| Signatures, nonces and fees | none stated | not proved | not proved | none stated | not proved | not proved |
 | Prove | 39.8 s, GPU | 3.2 s, one core | 11.2 s, one core | 306.8 s, GPU | 11.0 s, one core | 49.6 s, 16 threads |
 | Proof | 1,403,796 B | 219,088 B | 272,544 B | 1,403,572 B | 269,928 B | 310,744 B |
 | Shape sent beside it | none stated | 16,911 B | 39,343 B | none stated | 46,862 B | 212,459 B |
@@ -97,8 +98,10 @@ The published figures of a post-quantum GKR and WHIR rollup candidate, on one 57
 
 What this table does not settle:
 
-* **The statements may differ.** Ours proves the token's bytecode and the state transition. If theirs also proves
-  signatures, nonces and fees, it does work ours does not, and the times are not like for like. Their workload's holders
+* **The times are not of one statement, so neither is faster.** Ours says that a list of transfers takes one state root to
+  the next by the token's bytecode. It does not say that any holder asked for one: `batch_sound` leaves who signed, the
+  nonces and the fees to its caller, and there is no caller. A rollup has to prove them. `TxSigLink.senders_linked`
+  has a block's signatures and is joined to nothing here; the comparison is due when it is. Their workload's holders
   and trie depth are not published; A to D span a range because of that.
 * **They verify much faster.** The proof check alone is nine times theirs or more, and deriving the circuit adds a quarter
   of a second to seven seconds.

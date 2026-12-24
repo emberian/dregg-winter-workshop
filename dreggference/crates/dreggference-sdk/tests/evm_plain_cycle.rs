@@ -1,5 +1,6 @@
-//! Consecutive plain value transfers of a recorded mainnet block as steps of the recursive cycle,
-//! each between two Ethereum state roots.
+//! Four consecutive plain value transfers of a recorded mainnet block, each proved between two
+//! Ethereum state roots as a receipt of its own. **Nothing is folded:** the receipts are four, and
+//! this test compares the root that each ends in with the one that the next begins at.
 //!
 //! Block 26651203's longest stretch of consecutive transactions that `plainTxCircuit` covers is
 //! the twelve transfers 260..271 (`emit-evm-plain` prints every run and what ends it). Each is

@@ -245,6 +245,8 @@ reference workload, remaining protocol features and measurement boundaries.
 
 ## Packing verifier arithmetic into 256-bit words
 
+These are figures of 13 and 14 December, each of the program of that day; the verifiers have changed since
+(`PikkuFoldVerifier` is 23,284 bytes now, `artifacts/MANIFEST.txt`). The command below prints today's.
 Two experiments use different units. The PikkuFold numbers are receipts.
 The other compares isolated execution costs and keep the original hashes
 and field arithmetic. Its Solidity probe is test code.
@@ -256,7 +258,7 @@ and field arithmetic. Its Solidity probe is test code.
 
 In PikkuFold a scalar unrolled convolution with delayed modular reductions
 already took the n28 fixture to 13,165,563 gas. Packing two 49-bit coefficients
-128 bits apart saved the remaining 215,825. The emitted runtime shrank from
+128 bits apart saved the remaining 215,825, and took the runtime of that day from
 17,294 to 16,740 B. [Arithmetic checks](../lean/Dreggference/Evm/PikkuFoldMulKat.lean)
 cover 64 basis pairs and two dense cases.
 
