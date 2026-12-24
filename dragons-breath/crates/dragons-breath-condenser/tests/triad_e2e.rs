@@ -76,7 +76,7 @@ fn in_process_tcp_triad_verifies_via_tee_verify_core_and_rejects_production_root
     };
     let mut allowed = BTreeMap::new();
     allowed.insert(Vendor::AmdSevSnp, BTreeSet::from([sha384(BINS[0])]));
-    allowed.insert(Vendor::IntelTdx, BTreeSet::from([sha384(BINS[1])]));
+    allowed.insert(Vendor::IntelTdx, BTreeSet::from([synthetic::measured(Vendor::IntelTdx, sha384(BINS[1]))]));
     allowed.insert(Vendor::AwsNitro, BTreeSet::from([sha384(BINS[2])]));
 
     let specs = [

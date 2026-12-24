@@ -586,6 +586,15 @@ pub fn tdx_quote_with(
     q
 }
 
+/// What [`crate::VerifiedAttestation::measurement`] is of [`evidence`] made over `measurement`: its trust domain
+/// has booted nothing after the firmware.
+pub fn measured(vendor: TeeVendor, measurement: [u8; 48]) -> [u8; 48] {
+    match vendor {
+        TeeVendor::IntelTdx => crate::fold_tdx_measurement(&measurement, &[0; 48], &[0; 48], &[0; 48]),
+        TeeVendor::AmdSevSnp | TeeVendor::AwsNitro => measurement,
+    }
+}
+
 /// Build `vendor`'s native evidence structure over `measurement` and `report_data`, signed by
 /// `pki`'s leaf key and dated `now_unix`.
 pub fn evidence(

@@ -42,7 +42,6 @@ fn real_aws_nitro_document_verifies_and_rejects_tamper_and_stale() {
     .expect("unified verify_evidence accepts real AWS Nitro doc");
     assert_eq!(att.vendor, TeeVendor::AwsNitro);
     assert_eq!(att.measurement, rep.pcr0);
-    assert_eq!(att.folded_measurement, rep.folded_measurement);
     assert_eq!(att.report_data, vec![0xABu8; 32]);
     assert_eq!(att.tcb, TcbStatus::NoPolicyOnPlatform);
 
@@ -146,7 +145,8 @@ fn real_tdx_v4_full_dcap_collateral_uptodate_and_outdated_enforcement() {
     )
     .expect("strict unified TDX collateral verification accepts UpToDate quote");
     assert_eq!(att_ok.tcb, TcbStatus::MetPolicy);
-    assert_eq!(att_ok.measurement, rep.mr_td);
+    assert_eq!(att_ok.measurement, rep.measurement);
+    assert!([rep.rt_mr1, rep.rt_mr2].iter().all(|r| *r != [0; 48]), "a real domain has booted a kernel");
 
     // Disjoint TCB status policy rejects with TcbBelowPolicy (fail-closed).
     let strict_custom = VerifyPolicy::strict_with_collateral()

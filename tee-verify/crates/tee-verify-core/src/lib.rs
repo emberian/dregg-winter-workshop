@@ -82,7 +82,6 @@ pub fn verify_evidence_with_policy(
             Ok(VerifiedAttestation {
                 vendor: TeeVendor::AwsNitro,
                 measurement: rep.pcr0,
-                folded_measurement: rep.folded_measurement,
                 report_data,
                 tcb: rep.tcb,
                 details: VerifiedDetails::Nitro(Box::new(rep)),
@@ -115,13 +114,11 @@ pub fn verify_evidence_with_policy(
             }
             check_report_data(policy, Some(&verified.report.report_data))?;
             let measurement = verified.report.measurement;
-            let folded_measurement = verified.report.folded_measurement();
             let report_data = verified.report.report_data.to_vec();
             let tcb = verified.tcb;
             Ok(VerifiedAttestation {
                 vendor: TeeVendor::AmdSevSnp,
                 measurement,
-                folded_measurement,
                 report_data,
                 tcb,
                 details: VerifiedDetails::SevSnp(Box::new(verified)),
@@ -182,14 +179,12 @@ pub fn verify_evidence_with_policy(
                 )));
             }
             check_report_data(policy, Some(&rep.report_data))?;
-            let measurement = rep.mr_td;
-            let folded_measurement = rep.measurement;
+            let measurement = rep.measurement;
             let report_data = rep.report_data.to_vec();
             let tcb = rep.tcb;
             Ok(VerifiedAttestation {
                 vendor: TeeVendor::IntelTdx,
                 measurement,
-                folded_measurement,
                 report_data,
                 tcb,
                 details: VerifiedDetails::Tdx(Box::new(rep)),
@@ -379,7 +374,13 @@ mod tests {
             verify_evidence_with_policy(&Evidence::Tdx(q1.clone()), &anchors, time, &offline)
                 .unwrap();
         assert_eq!(att_t.vendor, TeeVendor::IntelTdx);
-        assert_eq!(att_t.measurement, measurement);
+        assert_eq!(att_t.measurement, synthetic::measured(TeeVendor::IntelTdx, measurement));
+        // Another kernel or disk under the same firmware is another measurement.
+        let body = |at: usize| synthetic::tdx_quote_with(&tdx_pki, measurement, report_data, |b| b[at] ^= 1);
+        for at in [tdx::TDX_BODY_OFF_RTMR0, tdx::TDX_BODY_OFF_RTMR1, tdx::TDX_BODY_OFF_RTMR2] {
+            let other = verify_evidence_with_policy(&Evidence::Tdx(body(at)), &anchors, time, &offline).unwrap();
+            assert_ne!(other.measurement, att_t.measurement, "register at {at}");
+        }
         assert_eq!(att_t.report_data, report_data);
         assert_eq!(att_t.tcb, TcbStatus::CollateralNotProvided);
 

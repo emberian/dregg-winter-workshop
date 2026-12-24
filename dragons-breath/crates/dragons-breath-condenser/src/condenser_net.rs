@@ -226,7 +226,7 @@ impl PkiAttestor {
     pub fn default_test_measurements() -> BTreeMap<Vendor, std::collections::BTreeSet<[u8; 48]>> {
         let mut allowed = BTreeMap::new();
         allowed.insert(Vendor::AmdSevSnp, std::collections::BTreeSet::from([sha384(TEST_BINS[0])]));
-        allowed.insert(Vendor::IntelTdx, std::collections::BTreeSet::from([sha384(TEST_BINS[1])]));
+        allowed.insert(Vendor::IntelTdx, std::collections::BTreeSet::from([tee_verify_core::synthetic::measured(Vendor::IntelTdx, sha384(TEST_BINS[1]))]));
         allowed.insert(Vendor::AwsNitro, std::collections::BTreeSet::from([sha384(TEST_BINS[2])]));
         allowed
     }
@@ -2789,7 +2789,7 @@ mod tests {
         };
         let mut allowed = BTreeMap::new();
         allowed.insert(Vendor::AmdSevSnp, BTreeSet::from([sha384(TEST_BINS[0])]));
-        allowed.insert(Vendor::IntelTdx, BTreeSet::from([sha384(TEST_BINS[1])]));
+        allowed.insert(Vendor::IntelTdx, BTreeSet::from([tee_verify_core::synthetic::measured(Vendor::IntelTdx, sha384(TEST_BINS[1]))]));
         allowed.insert(Vendor::AwsNitro, BTreeSet::from([sha384(TEST_BINS[2])]));
 
         let specs = [
@@ -2935,7 +2935,7 @@ mod tests {
         };
         let mut allowed = BTreeMap::new();
         allowed.insert(Vendor::AmdSevSnp, BTreeSet::from([sha384(TEST_BINS[0])]));
-        allowed.insert(Vendor::IntelTdx, BTreeSet::from([sha384(TEST_BINS[1])]));
+        allowed.insert(Vendor::IntelTdx, BTreeSet::from([tee_verify_core::synthetic::measured(Vendor::IntelTdx, sha384(TEST_BINS[1]))]));
         allowed.insert(Vendor::AwsNitro, BTreeSet::from([sha384(TEST_BINS[2])]));
 
         let specs = [

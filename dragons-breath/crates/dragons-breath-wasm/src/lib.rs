@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use dragons_breath_condenser::tee_triad::{
-    seed_private, sha384, EnclaveOffer, Evidence, TriadError, TriadPolicy, TrustAnchors, Vendor,
+    fold_tdx_measurement, seed_private, sha384, EnclaveOffer, Evidence, TriadError, TriadPolicy, TrustAnchors, Vendor,
     VerifyPolicy, VerifyTime,
 };
 use dragons_breath_core::column_fountain::Profile;
@@ -236,7 +236,7 @@ pub extern "C" fn triad_verify(scenario: u32, broken_mask: u32) -> i32 {
 
     let mut allowed = BTreeMap::new();
     allowed.insert(Vendor::AmdSevSnp, BTreeSet::from([sha384(b"condenser-image-snp")]));
-    allowed.insert(Vendor::IntelTdx, BTreeSet::from([sha384(b"condenser-image-tdx")]));
+    allowed.insert(Vendor::IntelTdx, BTreeSet::from([fold_tdx_measurement(&sha384(b"condenser-image-tdx"), &[0; 48], &[0; 48], &[0; 48])]));
     allowed.insert(Vendor::AwsNitro, BTreeSet::from([sha384(b"condenser-image-nitro")]));
 
     let policy = TriadPolicy {

@@ -4,8 +4,8 @@
 //! `(vendor, measurement_sha384, shard_pubkey, nonce)`.
 //!
 //! [`TriadPolicy::verify_triad`] demands exactly one enclave from each of the three vendors
-//! (`distinct_vendors == 3`), each chaining to a pinned vendor X.509 root, running an approved
-//! binary, all bound to one session nonce, with distinct ephemeral shard keys.
+//! (`distinct_vendors == 3`), each chaining to a pinned vendor X.509 root, launched from approved
+//! software ([`tee_verify_core::VerifiedAttestation::measurement`] says what that covers for each vendor), all bound to one session nonce, with distinct ephemeral shard keys.
 //! [`TriadSeed::provision`] then turns an accepted triad into the condenser seed, built from one
 //! contribution per enclave.
 
@@ -16,7 +16,7 @@ use sha2::{Digest, Sha384, Sha512};
 use aes::cipher::zeroize::Zeroize;
 
 pub use tee_verify_core::{
-    Evidence, TcbStatus, TeeVendor as Vendor, TrustAnchors, VerifyError, VerifyPolicy, VerifyTime,
+    fold_tdx_measurement, Evidence, TcbStatus, TeeVendor as Vendor, TrustAnchors, VerifyError, VerifyPolicy, VerifyTime,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,7 +170,8 @@ pub struct TriadPolicy {
     pub anchors: TrustAnchors,
     pub verify_policy: VerifyPolicy,
     pub time: VerifyTime,
-    /// Governance-approved binary measurements (SHA-384) per vendor.
+    /// Approved values of [`tee_verify_core::VerifiedAttestation::measurement`] per vendor: for a TDX domain that is
+    /// the fold of its firmware's, kernel's and disk's registers, and not `MRTD`.
     pub allowed_measurements: BTreeMap<Vendor, BTreeSet<[u8; 48]>>,
     pub session_nonce: [u8; 32],
 }
@@ -734,7 +735,7 @@ mod tests {
         fn policy(&self, nonce: [u8; 32], bins: [&[u8]; 3]) -> TriadPolicy {
             let mut allowed = BTreeMap::new();
             allowed.insert(Vendor::AmdSevSnp, BTreeSet::from([sha384(bins[0])]));
-            allowed.insert(Vendor::IntelTdx, BTreeSet::from([sha384(bins[1])]));
+            allowed.insert(Vendor::IntelTdx, BTreeSet::from([synthetic::measured(Vendor::IntelTdx, sha384(bins[1]))]));
             allowed.insert(Vendor::AwsNitro, BTreeSet::from([sha384(bins[2])]));
             TriadPolicy {
                 anchors: self.anchors(),
@@ -815,7 +816,9 @@ mod tests {
             "../../../../tee-verify/crates/tee-verify-core/tests/data/tdx_quote_outdated_collateral.json"
         );
         let mr_td: [u8; 48] = quote[48 + 136..48 + 136 + 48].try_into().unwrap();
-        let allowed = BTreeMap::from([(Vendor::IntelTdx, BTreeSet::from([mr_td]))]);
+        let reg = |at: usize| -> [u8; 48] { quote[48 + at..48 + at + 48].try_into().unwrap() };
+        let booted = tee_verify_core::fold_tdx_measurement(&mr_td, &reg(328), &reg(376), &reg(424));
+        let allowed = BTreeMap::from([(Vendor::IntelTdx, BTreeSet::from([booted]))]);
         let policy = TriadPolicy::production_with_collateral(
             NONCE,
             allowed.clone(),
@@ -827,7 +830,7 @@ mod tests {
         let att = policy
             .verify_attestation(&Evidence::Tdx(quote.to_vec()))
             .expect("real TDX hardware quote verifies with its signed collateral");
-        assert_eq!(att.measurement, mr_td);
+        assert_eq!(att.measurement, booted);
         assert_eq!(att.tcb, TcbStatus::MetPolicy);
 
         // Attestation succeeds, but an old captured quote cannot bypass the triad's fresh
@@ -869,6 +872,21 @@ mod tests {
             &[],
         )
         .is_err());
+    }
+
+    /// Whoever runs the host may boot the approved firmware with a kernel of their own: such a quote is genuine and has the session's nonce.
+    #[test]
+    fn a_tdx_domain_with_another_kernel_under_the_approved_firmware_is_refused() {
+        let rig = TestRig::new();
+        let pol = rig.policy(NONCE, BINS);
+        let key = [0xB2u8; 32];
+        let offer = |kernel: u8| {
+            // RTMR1 is at 376 in a TD report's body.
+            let q = synthetic::tdx_quote_with(&rig.tdx, sha384(BINS[1]), report_data_binding(&NONCE, &key), |b| b[376] = kernel);
+            EnclaveOffer { evidence: Evidence::Tdx(q), shard_pubkey: key }
+        };
+        assert!(pol.verify_offer(&offer(0)).is_ok());
+        assert_eq!(pol.verify_offer(&offer(1)), Err(TriadError::UnpinnedMeasurement(Vendor::IntelTdx)));
     }
 
     #[test]

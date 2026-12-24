@@ -336,16 +336,12 @@ pub enum VerifiedDetails {
 #[derive(Clone, Debug)]
 pub struct VerifiedAttestation {
     pub vendor: TeeVendor,
-    /// Primary 48-byte launch measurement:
-    /// - AMD SEV-SNP: `MEASUREMENT` (48 bytes)
-    /// - Intel TDX: `MRTD` (48 bytes)
-    /// - AWS Nitro: `PCR0` (48 bytes)
+    /// The software that was launched, whole. This is what a policy pins:
+    /// - AMD SEV-SNP: `MEASUREMENT`, the initial memory of the guest
+    /// - Intel TDX: `SHA-384(MRTD || RTMR0 || RTMR1 || RTMR2)`, firmware, kernel, command line and initial disk
+    ///   ([`crate::fold_tdx_measurement`]); `MRTD` alone is the firmware's, and is in `details`
+    /// - AWS Nitro: `PCR0`, the enclave's image file
     pub measurement: [u8; 48],
-    /// Folded 32-byte code identity:
-    /// - AMD SEV-SNP: `SHA-256(MEASUREMENT)`
-    /// - Intel TDX: `SHA-256(MRTD || RTMR0 || RTMR1 || RTMR2)` (RTMR3 excluded)
-    /// - AWS Nitro: `SHA-256(PCR0 || PCR1 || PCR2)`
-    pub folded_measurement: [u8; 32],
     /// Caller-bound `report_data` (64 bytes for SNP/TDX; `user_data` bytes for Nitro).
     pub report_data: Vec<u8>,
     /// Outcome of the platform TCB evaluation.

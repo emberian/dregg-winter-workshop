@@ -31,7 +31,7 @@ use std::collections::BTreeSet;
 
 use dcap_qvl::quote::Quote;
 pub use dcap_qvl::QuoteCollateralV3;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use thiserror::Error;
 use x509_parser::prelude::ASN1Time;
 
@@ -239,8 +239,8 @@ fn check_td_qe_identity(qe_report: &[u8]) -> Result<(), TdxError> {
 /// Verified Intel TDX quote registers, `report_data`, FMSPC, and TCB verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TdxVerifiedReport {
-    /// Folded code identity: `SHA-256(MRTD || RTMR0 || RTMR1 || RTMR2)` (RTMR3 excluded).
-    pub measurement: [u8; 32],
+    /// All that was booted: [`fold_tdx_measurement`] of `MRTD` and `RTMR0` to `RTMR2`.
+    pub measurement: [u8; MR_LEN],
     /// Full 64-byte TD `REPORTDATA`.
     pub report_data: [u8; 64],
     pub mr_td: [u8; MR_LEN],
@@ -272,14 +272,17 @@ impl TdxVerifiedReport {
     }
 }
 
-/// `SHA-256(MRTD || RTMR0 || RTMR1 || RTMR2)`. RTMR3 is excluded (non-deterministic runtime log).
+/// `SHA-384(MRTD || RTMR0 || RTMR1 || RTMR2)`: what a trust domain booted. `MRTD` alone is its initial memory,
+/// in practice the virtual firmware; the kernel, its command line and the initial disk are in `RTMR1` and `RTMR2`.
+/// `RTMR3` is not in it. Software extends that register after boot, and launchers of containers put the
+/// application there: whoever relies on such a launcher checks [`TdxVerifiedReport::rt_mr3`] too.
 pub fn fold_tdx_measurement(
     mr_td: &[u8; MR_LEN],
     rt_mr0: &[u8; MR_LEN],
     rt_mr1: &[u8; MR_LEN],
     rt_mr2: &[u8; MR_LEN],
-) -> [u8; 32] {
-    let mut h = Sha256::new();
+) -> [u8; MR_LEN] {
+    let mut h = Sha384::new();
     h.update(mr_td);
     h.update(rt_mr0);
     h.update(rt_mr1);
@@ -878,14 +881,13 @@ mod tests {
     }
 
     #[test]
-    fn measurement_fold_excludes_rtmr3() {
-        let a = [1u8; MR_LEN];
-        let b = [2u8; MR_LEN];
-        let c = [3u8; MR_LEN];
-        let d = [4u8; MR_LEN];
-        let m1 = fold_tdx_measurement(&a, &b, &c, &d);
-        let mut a2 = a;
-        a2[0] ^= 0xFF;
-        assert_ne!(m1, fold_tdx_measurement(&a2, &b, &c, &d));
+    fn each_boot_register_is_in_the_measurement() {
+        let boot = [[1u8; MR_LEN], [2; MR_LEN], [3; MR_LEN], [4; MR_LEN]];
+        let fold = |r: &[[u8; MR_LEN]; 4]| fold_tdx_measurement(&r[0], &r[1], &r[2], &r[3]);
+        for i in 0..4 {
+            let mut other = boot;
+            other[i][0] ^= 0xFF;
+            assert_ne!(fold(&boot), fold(&other), "register {i}");
+        }
     }
 }
