@@ -489,6 +489,32 @@ fast-gate	dsig-binfield	lib	-	pcs:: pcs_plan::	light	-	-
 fast-gate	dsig-slab	lib	-	binext_mul adjacent_link keccak_in_place hidden::	light	-	-
 fast-gate	dsig-slab	lib	-	word_and_co ragged_outer word_ops::tests::the_ word_ops::tests::a_ word_ops::tests::lean_wprg_word_and_mul_codec_roundtrip_and_negative_checks	light	-	-
 fast-gate	dsig-slab	test:slab	-	-	light	-	-
+descriptors	dsig-satkat	test:sat_kat	-	-	light	-	-
+descriptors	dsig-piop	test:lean_kat	-	-	light	-	-
+descriptors	dsig-piop	test:piop_verifier_kat	-	-	light	-	-
+descriptors	dsig-piop	test:piop_zk_verifier_kat	-	-	light	-	-
+descriptors	dsig-piop	test:eval_check	-	-	light	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	-	light	-	-
+certificates	dsig-certs	test:atl_tropical	-	-	light	-	-
+certificates	dsig-certs	test:buchi_progress	-	-	light	-	-
+certificates	dsig-certs	test:datalog	-	-	light	-	-
+certificates	dsig-certs	test:delta_spine	-	-	light	-	-
+certificates	dsig-certs	test:horn	-	-	light	-	-
+certificates	dsig-certs	test:linear_horn	-	-	light	-	-
+certificates	dsig-certs	test:lp_bound	-	-	light	-	-
+certificates	dsig-certs	test:lp_circuits	-	-	light	-	-
+certificates	dsig-certs	test:lrat_farkas	-	-	light	-	-
+certificates	dsig-certs	test:nfa_absence	-	-	light	-	-
+certificates	dsig-certs	test:proof_cost	-	-	light	-	-
+certificates	dsig-certs	test:reg_aut	-	-	light	-	-
+certificates	dsig-certs	test:regex	-	-	light	-	-
+certificates	dsig-certs	test:rmfe_tusos_integration	-	-	light	-	-
+certificates	dsig-certs	test:stratified	-	-	light	-	-
+ring-switch	dsig-ring-switch	lib	-	tests::	light	-	-
+x509-chain	tee-verify-core	lib	-	tests::	light	-	-
+x509-chain	tee-verify-core	test:real_hardware_vectors	-	-	light	-	-
+tls-record	panzk-zktls	lib	-	tests::	light	-	-
+tls-record	panzk-zktls	test:zktls	-	-	light	-	-
 fast-gate	dsig-compress	test:wrap	-	-	light	-	-
 fast-gate	dsig-sheetpan	lib	-	step_vk_build_and_genesis_witness_check keccak_gkr::tests all_compact_gadgets_match_ground_truth_verifiers measure_vm_demand	light	-	-
 fast-gate	panzk-zkvm	test:sem_vm_v2	-	-	light	-	-
