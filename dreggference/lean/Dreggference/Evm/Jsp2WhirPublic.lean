@@ -84,7 +84,7 @@ private def link : EvmStmt :=
     loadExt (c T1) (c (point + profile.numVars * 40)),
     need (xEq (c T1) (c FB))]
 
-private def run : EvmStmt :=
+private def run (k : Jsp2Statement.Key) : EvmStmt :=
   seqList [
     need (eIsZero eCallvalue), need (eGe eCalldataSize (c (point + (profile.numVars + 1) * 40))),
     need (eEq (atCd 36) (c 64)),
@@ -95,27 +95,28 @@ private def run : EvmStmt :=
     need (eIsZero (eShr (atCd (pub + 288)) (c 160))),
     need (eEq (atCd 4) (eSpendStatementsRoot (atCd pub) (pub + 32))),
     need (eEq (eShr (atCd (proof + 64)) (c 224)) (c 1)),
-    st TB (c (labelNat "jsp2/u32/v1")), st (TB + 32) (c Jsp2Statement.vk),
+    st TB (c (labelNat "jsp2/u32/v1")), st (TB + 32) (c k.vk),
     st (TB + 64) (atCd 4), st (TB + 96) (c key),
     sv vCTX (eKeccakMem (c TB) (c 128)), sv vVK (c key), sv vP0 (c proof),
     .callFn fnVerify, link, returnWords [openingDigest]]
 
-def prog : EvmProg := {
+def prog (k : Jsp2Statement.Key) : EvmProg := {
   fns := (whirKeccakProgFor [profile]).fns
   main := selectorDispatch [
-    ("jsp2WhirPublic(bytes32,bytes)", run),
+    ("jsp2WhirPublic(bytes32,bytes)", run k),
     ("verifyWhirOpening(bytes32,bytes32,bytes)",
       seqList [decodeArgs, .callFn fnVerify, returnWords [openingDigest]])
   ] (revertErr "InvalidTerms()")
 }
 
-#guard match prog.compile with | .ok code => code.size ≤ maxCodeSize | .error _ => false
+-- A key of 32 significant bytes is the longest push.
+#guard match (prog ⟨2 ^ 256 - 1, []⟩).compile with | .ok code => code.size ≤ maxCodeSize | .error _ => false
 
-theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)
+theorem prog_refines (k : Jsp2Statement.Key) (code : ByteArray) (hComp : (prog k).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (prog.eval ctx s) :=
-  evmCompile_sound_jaune_exit prog code hComp ctx hCode s hEmpty
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((prog k).eval ctx s) :=
+  evmCompile_sound_jaune_exit (prog k) code hComp ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
 

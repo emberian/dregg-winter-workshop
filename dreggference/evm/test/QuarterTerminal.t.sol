@@ -13,7 +13,7 @@ contract QuarterTerminalTest is QuarterTerminal {
 
     function setUp() public {
         vm.etch(address(0xB1C5), vm.readFileBinary("artifacts/BinPcsTerminal.bin"));
-        vm.etch(address(0xB170), vm.readFileBinary("artifacts/Jsp2Tree.bin"));
+        vm.etch(address(0xB170), vm.readFileBinary("artifacts/QuarterTree.bin"));
     }
 
     function fixture() private view returns (bytes memory segment, bytes memory tree) {

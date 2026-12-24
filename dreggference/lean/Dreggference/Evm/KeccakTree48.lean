@@ -2,12 +2,16 @@
 import Dreggference.Evm.CompileSound
 import Dsig.Tactics.StdAxioms
 
-/-! Addressed 50-byte native hash control for a height-17 multiproof.
-The siblings and root use both Keccak-256 outputs (32 + 18 bytes).
-The caller supplies root and sorted indices. No receipt or PCS acceptance.
-The control prepends 22 zero bytes to the row format, level || be64(index) || branch || payload.
+/-! Merged openings of Merkle trees with 48-byte Keccak digests: the 32 bytes of one
+KECCAK256 and the first 16 of a second, which differ in the last byte of the header.
+
+`quarterProg` checks tree 0 of a Quarter wire: Rust `BinMerkleHash::keccak(W48)`, whose header is
+domain || be64(tree) || be64(level) || be64(index) || branch. `rowProg` checks the row code's tree,
+whose header is level || be64(index) || branch.
+The argument is the root, a big-endian count, sorted records (big-endian index, leaf bytes) and the
+siblings in `BinMerkleTree::open` order. The caller supplies root and indices. No receipt or PCS acceptance.
 -/
-namespace Dreggference.Evm.Jsp2Keccak400
+namespace Dreggference.Evm.KeccakTree48
 
 set_option autoImplicit false
 open Dreggference.Evm EvmDsl
@@ -27,6 +31,8 @@ private structure Shape where
   queries : Nat
   leaf : Nat
   skip : Nat
+  leafTag : Nat := 0
+  nodeTag : Nat := 0
 private def stride := 96
 
 private def loadAt (a : Nat) := eMload (pushNat a)
@@ -35,11 +41,12 @@ private def plus (x : EvmStmt) (n : Nat) := eAdd x (pushNat n)
 private def advance (a n : Nat) := put a (plus (loadAt a) n)
 private def check (cond : EvmStmt) := require cond "InvalidOpening()"
 
-private def emitRow (cfg : Shape) (size : Nat) : EvmStmt :=
+private def emitRow (cfg : Shape) (tag size : Nat) : EvmStmt :=
   let dst := loadAt writePtr
+  let addr := eOr (eShl (loadAt level) (pushNat 72)) (eShl (loadAt idx) (pushNat 8))
   let hash := eKeccakMem (pushNat (buf + cfg.skip)) (pushNat (32 + size - cfg.skip))
   seqList [
-    put buf (eOr (eShl (loadAt level) (pushNat 72)) (eShl (loadAt idx) (pushNat 8))),
+    put buf (if tag = 0 then addr else eOr addr (pushNat (tag * 2 ^ 200))),
     mstore dst (loadAt idx),
     mstore (plus dst 32) hash,
     advance buf 1,
@@ -54,7 +61,7 @@ private def leaves (cfg : Shape) : EvmStmt := seqList [
     put idx (eCalldataLoad (loadAt cdPtr)),
     check (eLt (loadAt idx) (pushNat (2^cfg.height))),
     calldataCopy (pushNat data) (plus (loadAt cdPtr) 32) (pushNat cfg.leaf),
-    emitRow cfg cfg.leaf, advance cdPtr (32 + cfg.leaf)])]
+    emitRow cfg cfg.leafTag cfg.leaf, advance cdPtr (32 + cfg.leaf)])]
 
 private def parent (cfg : Shape) : EvmStmt :=
   let side := eMul (eAnd (loadAt idx) (pushNat 1)) (pushNat cfg.digest)
@@ -67,7 +74,7 @@ private def parent (cfg : Shape) : EvmStmt :=
       (eEq (eMload (loadAt readPtr)) (eXor (loadAt idx) (pushNat 1))))
       (seqList [mcopy other child (pushNat cfg.digest), advance readPtr stride])
       (seqList [calldataCopy other (loadAt cdPtr) (pushNat cfg.digest), advance cdPtr cfg.digest]),
-    put idx (eShr (loadAt idx) (pushNat 1)), emitRow cfg (2 * cfg.digest)]
+    put idx (eShr (loadAt idx) (pushNat 1)), emitRow cfg cfg.nodeTag (2 * cfg.digest)]
 
 private def verify (cfg : Shape) : EvmStmt :=
   let count := eCalldataLoad (pushNat (68 + cfg.digest))
@@ -91,15 +98,16 @@ private def verify (cfg : Shape) : EvmStmt :=
       (eEq (hi (loadAt (rows + 64))) (hi (eCalldataLoad (pushNat 100))))),
     pushNat 32, pushNat buf, .halt .returnOp]
 
-def prog : EvmProg := {
+/-- Tree 0 of a Quarter wire: 2^17 leaves of 64 words, at most 58 queries; `DOMAIN_LEAF` and `DOMAIN_NODE`. -/
+def quarterProg : EvmProg := {
   fns := #[]
-  main := selectorDispatch [("verifyKeccak400Tree(bytes)", verify ⟨50, 17, 58, 512, 0⟩)] (revertErr "InvalidOpening()")
+  main := selectorDispatch [("verifyQuarterTree(bytes)", verify ⟨48, 17, 58, 512, 6, 0x1a, 0x1b⟩)] (revertErr "InvalidOpening()")
 }
 
 /-- The actual row code uses a 384-bit root, 256-byte leaves and 18 levels. -/
 def rowProg : EvmProg := {
   fns := #[]
-  main := selectorDispatch [("verifyRowTree(bytes)", verify ⟨48, 18, 56, 256, 22⟩)] (revertErr "InvalidOpening()")
+  main := selectorDispatch [("verifyRowTree(bytes)", verify ⟨48, 18, 56, 256, 22, 0, 0⟩)] (revertErr "InvalidOpening()")
 }
 
 theorem rowProg_refines (code : ByteArray) (hComp : rowProg.compile = .ok code)
@@ -110,12 +118,12 @@ theorem rowProg_refines (code : ByteArray) (hComp : rowProg.compile = .ok code)
 
 #assert_std_axioms rowProg_refines
 
-theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)
+theorem quarterProg_refines (code : ByteArray) (hComp : quarterProg.compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (prog.eval ctx s) :=
-  evmCompile_sound_jaune_exit prog code hComp ctx hCode s hEmpty
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (quarterProg.eval ctx s) :=
+  evmCompile_sound_jaune_exit quarterProg code hComp ctx hCode s hEmpty
 
-#assert_std_axioms prog_refines
+#assert_std_axioms quarterProg_refines
 
-end Dreggference.Evm.Jsp2Keccak400
+end Dreggference.Evm.KeccakTree48

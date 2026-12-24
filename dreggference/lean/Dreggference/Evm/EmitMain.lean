@@ -4,7 +4,7 @@ import Dreggference.Evm.Zku1SemVmVerifier
 import Dreggference.Evm.BinPcsTerminal
 import Dreggference.Evm.Jsp2Expand
 import Dreggference.Evm.Jsp2Tree
-import Dreggference.Evm.Jsp2Keccak400
+import Dreggference.Evm.KeccakTree48
 import Dreggference.Evm.RowFold
 import Dreggference.Evm.RowScalar
 import Dreggference.Evm.RowBind
@@ -32,7 +32,7 @@ for every single-source DreggFi EVM contract (`dreggFiArtifacts`, enumerated in 
 Each `.bin` is the `code` for which `VaultRefine` proves `emberian/jaune` refinement:
 `(Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) = (EvmProg.eval prog f.message.context s >>= Jaune.settle f)`.
 `extraArtifacts` carry their own refinement theorem (`Zku1.zku1Prog_refines`,
-`BinPcsTerminal.prog_refines`, `Jsp2Expand.prog_refines`, `Jsp2Tree.prog_refines`, `Jsp2Statement.prog_refines`, `Jsp2Statement.everydayProg_refines`,
+`BinPcsTerminal.prog_refines`, `Jsp2Expand.prog_refines`, `Jsp2Tree.prog_refines`, `KeccakTree48.quarterProg_refines`, `Jsp2Statement.prog_refines`, `Jsp2Statement.everydayProg_refines`,
 `Jsp2WhirPublic.prog_refines`, `dreggFiYieldAdapter_refine`,
 `WhirKeccak.whirKeccakProg_refines` for both WHIR verifiers).
 
@@ -68,8 +68,9 @@ def emitOne (outDir : System.FilePath) (name : String) (prog : EvmProg) : IO Str
     IO.println s!"{name}: {code.size} B runtime (EIP-170 cap {maxCodeSize}, peakStack={progMaxStackDepth prog}) keccak256=0x{digest}"
     return s!"{name}.bin {code.size} 0x{digest}"
 
-/-- Contracts emitted with `dreggFiArtifacts` that are not in `VaultRefine`'s list. -/
-def extraArtifacts : List (String × EvmProg) :=
+/-- Contracts emitted with `dreggFiArtifacts` that are not in `VaultRefine`'s list. Those of JSP2 take the key of the
+circuit the prover loads. -/
+def extraArtifacts (jsp2 : Jsp2Statement.Key) : List (String × EvmProg) :=
   [("Zku1SemVmVerifier", Zku1.zku1Prog), ("DreggFiYieldAdapter", dreggFiYieldAdapterProg),
    ("WhirKeccakVerifier", WhirKeccak.whirKeccakProg),
    ("WhirKeccakVerifierWide", WhirKeccak.whirKeccakWideProg),
@@ -83,7 +84,7 @@ def extraArtifacts : List (String × EvmProg) :=
    ("DreggFiDepositSweeper", dreggFiDepositSweeperProg),
    ("BinPcsTerminal", BinPcsTerminal.prog),
    ("Jsp2Expand", Jsp2Expand.prog),
-   ("RowTree", Jsp2Keccak400.rowProg),
+   ("RowTree", KeccakTree48.rowProg),
    ("RowFold", RowFold.prog),
    ("RowScalar", RowScalar.prog),
    ("RowBind", RowBind.prog),
@@ -93,13 +94,13 @@ def extraArtifacts : List (String × EvmProg) :=
    ("RowPage", RowPage.prog),
    ("RowPrefix", RowPrefix.prog false),
    ("RowPrefixEveryday", RowPrefix.prog true),
-   ("Jsp2Keccak400", Jsp2Keccak400.prog),
+   ("QuarterTree", KeccakTree48.quarterProg),
    ("Jsp2Tree", Jsp2Tree.prog),
-   ("Jsp2Statement", Jsp2Statement.prog),
-   ("Jsp2StatementEveryday", Jsp2Statement.everydayProg),
-   ("RowStatement", Jsp2Statement.rowProg false),
-   ("RowStatementEveryday", Jsp2Statement.rowProg true),
-   ("Jsp2WhirPublic", Jsp2WhirPublic.prog)]
+   ("Jsp2Statement", Jsp2Statement.prog jsp2),
+   ("Jsp2StatementEveryday", Jsp2Statement.everydayProg jsp2),
+   ("RowStatement", Jsp2Statement.rowProg jsp2 false),
+   ("RowStatementEveryday", Jsp2Statement.rowProg jsp2 true),
+   ("Jsp2WhirPublic", Jsp2WhirPublic.prog jsp2)]
 
 def manifestHeader : String :=
   "# Lean-emitted runtime bytecode (Dreggference.Evm.EmitMain); name size keccak256"
@@ -114,7 +115,7 @@ def main (args : List String) : IO UInt32 := do
   let (only, rest) := splitOnly args
   let outDir : System.FilePath := (rest.head?.getD "../evm/artifacts")
   IO.FS.createDirAll outDir
-  let all := dreggFiArtifacts ++ extraArtifacts
+  let all := dreggFiArtifacts ++ extraArtifacts (← Jsp2Statement.emitKey)
   match only with
   | none =>
     let mut lines : Array String := #[]

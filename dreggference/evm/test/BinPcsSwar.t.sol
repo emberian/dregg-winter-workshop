@@ -170,6 +170,19 @@ contract BinPcsSwarTest {
         }
     }
 
+    /// Where `code` contains `part`, which it does once.
+    function _only(bytes memory code, bytes memory part) private pure returns (uint256 at) {
+        bytes32 want = keccak256(part);
+        uint256 size = part.length;
+        uint256 found;
+        for (uint256 i; i + size <= code.length; ++i) {
+            bytes32 have;
+            assembly ("memory-safe") { have := keccak256(add(add(code, 32), i), size) }
+            if (have == want) (at, found) = (i, found + 1);
+        }
+        require(found == 1, "evaluateLow has changed");
+    }
+
     function test_SwarLow() public {
         (bytes memory segment, uint256[135] memory answers) = _fixture();
         bytes memory data = abi.encodeCall(probe.binPcsTerminal, (segment));
@@ -178,18 +191,17 @@ contract BinPcsSwarTest {
         uint256 full = _call(data, out);
         require(keccak256(abi.encode(out)) == keccak256(abi.encode(answers)), "Rust mismatch");
         bytes memory runtime = address(probe).code;
-        require(
-            keccak256(runtime) == 0xd2f9f53fda0ac2fb216ce5257e8c020ad633d50db6421341410b13cbf0d35639,
-            "recheck evaluateLow offsets for changed terminal"
-        );
         // The Lean emitter exposes no internal boundaries. In a local copy of the
-        // pinned runtime, replace the start of evaluateLow with PUSH2 0x06ed JUMP.
+        // runtime, replace the start of evaluateLow with a jump to its end. It starts
+        // with vT0 = tail, vT2 = 128 * 160 and ends before the first copy to the output.
         // Everything else runs, including the caller's transcript work. The gas
         // difference includes an 11-gas underestimate from this extra jump.
-        runtime[0x5f4] = 0x61;
-        runtime[0x5f5] = 0x06;
-        runtime[0x5f6] = 0xed;
-        runtime[0x5f7] = 0x56;
+        uint256 start = _only(runtime, hex"616be0611360526150006113a0525b");
+        uint256 end = _only(runtime, hex"5b6103206124006160005e");
+        runtime[start] = 0x61;
+        runtime[start + 1] = bytes1(uint8(end >> 8));
+        runtime[start + 2] = bytes1(uint8(end));
+        runtime[start + 3] = 0x56;
         tools.etch(address(probe), runtime);
         _call(data, out);
         uint256 skipped = _call(data, out);

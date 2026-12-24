@@ -65,7 +65,8 @@ contract QuarterQueriesTest is QuarterQueries {
         (bytes memory p, bytes memory t, uint256[135] memory a) = fixture();
         uint256[10] memory off =
             [
-            uint256(21680), 21736, 23384, 37864, 37872, 37880, p.length - 33, p.length - 17, p.length - 16, p.length - 8
+            OPENING + 8, OPENING + 64, OPENING + 1712, OPENING + STAGES, OPENING + STAGES + 8, OPENING + FIBERS,
+            p.length - 33, p.length - 17, p.length - 16, p.length - 8
         ];
         for (uint256 i; i < off.length; ++i) {
             p[off[i]] ^= 0x01;

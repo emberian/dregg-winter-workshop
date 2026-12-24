@@ -5,33 +5,43 @@ import {QuarterQueries} from "./QuarterQueries.sol";
 import {QuarterTerminal} from "./QuarterTerminal.sol";
 import {TerminalVm} from "./BinPcsTerminal.t.sol";
 
-/// Replay one Rust vector across the Lean entry points. The pins stand in
-/// for missing proof stages and deliberately exclude every other spend.
+/// Replay one Rust vector across the Lean entry points. The pins, digests that the
+/// vector's writer puts beside it, stand in for missing proof stages and
+/// deliberately exclude every other spend.
 contract QuarterInstrumentTest is QuarterQueries, QuarterTerminal {
     TerminalVm constant vm = TerminalVm(address(uint160(uint256(keccak256("hevm cheat code")))));
     event log_named_uint(string name, uint256 value);
 
     function setUp() public {
         vm.etch(address(0xB1C5), vm.readFileBinary("artifacts/BinPcsTerminal.bin"));
-        vm.etch(address(0xB170), vm.readFileBinary("artifacts/Jsp2Tree.bin"));
+        vm.etch(address(0xB170), vm.readFileBinary("artifacts/QuarterTree.bin"));
         vm.etch(address(0xB171), vm.readFileBinary("artifacts/Zku1SemVmVerifier.bin"));
         vm.etch(address(0xB174), vm.readFileBinary("artifacts/Jsp2Statement.bin"));
         vm.etch(address(0xB175), vm.readFileBinary("artifacts/Jsp2Expand.bin"));
     }
 
+    uint256 constant STATEMENT = 528;
+    uint256 constant HINTS = STATEMENT + 240;
+    uint256 constant PROOF = HINTS + 58 * 43;
+    /// The terminal's segment within an opening.
+    uint256 constant SEGMENT = 4280;
+
+    /// The statement, the state and claim before the terminal, the omitted words of each leaf, the proof.
     function fixture() private view returns (bytes memory) {
         bytes memory initial = vm.readFileBinary("test/fixtures/binpcs/jsp2.bin");
         bytes memory tree = vm.readFileBinary("test/fixtures/jsp2-tree.bin");
+        bytes memory statement = vm.readFileBinary("test/fixtures/jsp2-statement.bin");
         bytes memory hints = new bytes(58 * 43);
-        require(initial.length >= 240 && tree.length == 60000);
+        uint256 count;
+        assembly ("memory-safe") { count := mload(add(tree, 80)) }
+        require(statement.length == STATEMENT && initial.length >= 240 && count == 58);
         assembly ("memory-safe") { mstore(initial, 240) }
         for (uint256 i; i < 58; ++i) {
             assembly ("memory-safe") {
                 mcopy(add(add(hints, 32), mul(i, 43)), add(add(tree, 141), mul(i, 544)), 43)
             }
         }
-        return bytes.concat(vm.readFileBinary("test/fixtures/jsp2-statement.bin"),
-            vm.readFileBinary("test/fixtures/jsp2-proof.bin"), initial, hints);
+        return bytes.concat(statement, initial, hints, vm.readFileBinary("test/fixtures/jsp2-proof.bin"));
     }
 
     function replay(bytes calldata p, bytes calldata tree, uint256[135] memory a, bool canonical) external view {
@@ -40,20 +50,18 @@ contract QuarterInstrumentTest is QuarterQueries, QuarterTerminal {
     }
 
     function profile(bytes calldata input, bool canonical) external view returns (bytes32) {
-        require(input.length == 96918);
-        bytes calldata st = input[:528];
-        bytes calldata p = input[528:94184];
-        bytes calldata initial = input[94184:94424];
-        require(keccak256(st) == 0x19abcbedb960275526cac281f5e20130304ddeace2d0f7036843daae0b50df50, "statement pin");
-        require(keccak256(p[:25952]) == 0x3d5c562275f593970428d846a3b32bf2b0ce661ac3c227f252ddc985907f5363, "prefix pin");
-        require(keccak256(initial) == 0x4064a852343803fce999b88546e8350a1cba77d85138497ad65b9cb714e64496, "terminal pin");
+        bytes calldata st = input[:STATEMENT];
+        bytes calldata initial = input[STATEMENT:HINTS];
+        bytes calldata p = input[PROOF:];
+        bytes memory seen = abi.encodePacked(keccak256(st), keccak256(p[:OPENING + SEGMENT]), keccak256(initial));
+        require(keccak256(seen) == keccak256(vm.readFileBinary("test/fixtures/jsp2-pins.bin")), "pins");
         (bool ok, bytes memory got) = address(0xB174).staticcall(abi.encodeWithSignature(
             "jsp2Statement(bytes32,bytes32,bytes)",bytes32(st[464:496]),bytes32(st[496:]),bytes.concat(st[104:456],p)));
         require(ok && keccak256(got) == keccak256(st), "statement");
         (bool good, bytes memory tree) = address(0xB175).staticcall(
-            abi.encodeWithSignature("jsp2Expand(bytes)",bytes.concat(p,input[94424:])));
-        require(good && tree.length == 60000, "expand");
-        uint256[135] memory a = check(bytes.concat(initial,p[25952:37864]),tree);
+            abi.encodeWithSignature("jsp2Expand(bytes)",input[HINTS:]));
+        require(good && tree.length > 31632, "expand");
+        uint256[135] memory a = check(bytes.concat(initial,p[OPENING + SEGMENT:OPENING + STAGES]),tree);
         this.replay(p,tree,a,canonical);
         return keccak256(tree);
     }
@@ -76,10 +84,23 @@ contract QuarterInstrumentTest is QuarterQueries, QuarterTerminal {
         require(digest == keccak256(vm.readFileBinary("test/fixtures/jsp2-tree.bin")));
     }
 
-    function testChangedHint() public view {
+    function refuses(uint256 at) private view {
         bytes memory data = fixture();
-        data[94408] ^= 0x01;
+        data[at] ^= 0x01;
         (bool ok,) = address(this).staticcall(abi.encodeCall(this.profile,(data,false)));
         require(!ok);
+    }
+
+    /// A word the wire omits: only the tree and the folds see it.
+    function testChangedHint() public view {
+        refuses(HINTS + 3);
+    }
+
+    /// The end of the public words, of the claim, of the hidden messages and of the siblings.
+    function testChangedStage() public view {
+        refuses(455);
+        refuses(HINTS - 1);
+        refuses(PROOF + OPENING - 1);
+        refuses(fixture().length - 17);
     }
 }

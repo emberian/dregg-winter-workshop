@@ -11,6 +11,12 @@ interface IQuarterP12 {
 /// The caller must authenticate the terminal inputs and check folds and tree hashes.
 abstract contract QuarterQueries {
     IQuarterP12 private constant P12 = IQuarterP12(address(0xB171));
+    /// Where a Quarter wire's opening begins (Lean `Jsp2Statement.prefixBytes`), its bytes beside fibers and
+    /// siblings (`Jsp2Statement.openingBytes`), and, from its beginning, its stage count and its fibers.
+    uint256 internal constant OPENING = 21432;
+    uint256 internal constant OPENING_FIXED = 16240;
+    uint256 internal constant STAGES = 16192;
+    uint256 internal constant FIBERS = 16208;
 
     function leWord(bytes calldata p, uint256 i) private pure returns (uint256 x) {
         x = uint64(bytes8(p[i:i + 8]));
@@ -63,15 +69,15 @@ abstract contract QuarterQueries {
     }
 
     function checkQueries(bytes calldata proof, bytes calldata tree, uint256[135] memory answers) internal view {
-        require(proof.length >= 37912 && proof.length <= 96200, "Quarter size");
-        require(bytes8(proof[:8]) == bytes8("JSPQ") && bytes8(proof[21672:21680]) == bytes8("ZKU1"), "tags");
-        require(leWord(proof, 21680) == 1 && leWord(proof, 21736) == 20 && leWord(proof, 23384) == 1, "profile");
-        require(keccak256(proof[21688:21736]) == keccak256(tree[:48]), "root");
+        require(proof.length >= OPENING + OPENING_FIXED && proof.length <= 95960, "Quarter size");
+        require(bytes8(proof[:8]) == bytes8("JSPQ") && bytes8(proof[OPENING:OPENING + 8]) == bytes8("ZKU1"), "tags");
+        require(leWord(proof, OPENING + 8) == 1 && leWord(proof, OPENING + 64) == 20 && leWord(proof, OPENING + 1712) == 1, "profile");
+        require(keccak256(proof[OPENING + 16:OPENING + 64]) == keccak256(tree[:48]), "root");
         // The intervening 11,912 bytes are the terminal's counted message arrays.
-        require(leWord(proof, 37864) == 1 && leWord(proof, proof.length - 8) == 0, "stage count");
+        require(leWord(proof, OPENING + STAGES) == 1 && leWord(proof, proof.length - 8) == 0, "stage count");
         (uint256[58] memory q, uint256 n) = drawQuarter(answers, leWord(proof, proof.length - 16));
-        require(n == uint256(bytes32(tree[48:80])) && leWord(proof, 37872) == n * 59, "fiber count");
-        uint256 end = 37880 + n * 472;
+        require(n == uint256(bytes32(tree[48:80])) && leWord(proof, OPENING + STAGES + 8) == n * 59, "fiber count");
+        uint256 end = OPENING + FIBERS + n * 472;
         require(leWord(proof, end) == 0, "extension fibers");
         uint256 siblings = leWord(proof, end + 8);
         require(siblings <= 644 && proof.length == end + 32 + siblings * 48, "sibling count");
@@ -81,7 +87,7 @@ abstract contract QuarterQueries {
             require(q[i] == uint256(bytes32(tree[rec:rec + 32])), "query");
             // First-five pivot path only. The fold checker constrains the missing
             // words. Call checkPivots separately to establish canonical selection.
-            uint256 off = 37880 + i * 472;
+            uint256 off = OPENING + FIBERS + i * 472;
             require(keccak256(proof[off:off + 472]) == keccak256(tree[rec + 72:rec + 544]), "fiber");
         }
     }

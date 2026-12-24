@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import {IBinPcsTerminal} from "./BinPcsTerminal.t.sol";
 
 interface IQuarterTree {
-    function binVerifyJsp2Tree(bytes calldata opening) external view returns (bool);
+    function verifyQuarterTree(bytes calldata opening) external view returns (bool);
 }
 
 /// Fixture harness. The enclosing verifier supplies the transcript prefix, claim,
@@ -15,7 +15,7 @@ abstract contract QuarterTerminal {
 
     function check(bytes memory segment, bytes memory tree) internal view returns (uint256[135] memory answers) {
         answers = IBinPcsTerminal(address(0xB1C5)).binPcsTerminal(segment);
-        if (!IQuarterTree(address(0xB170)).binVerifyJsp2Tree(tree)) revert InvalidQuarterTree();
+        if (!IQuarterTree(address(0xB170)).verifyQuarterTree(tree)) revert InvalidQuarterTree();
         checkFolds(segment, tree, answers);
     }
 

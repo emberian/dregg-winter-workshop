@@ -9,6 +9,9 @@ rowPrefix() is the reconstructed 528-byte JSP2 statement and first 23392
 proof bytes. Output is the 984-byte prefix for RowBind through eval.1,
 followed by all 264 output pairs for the hidden claim reduction.
 This derives challenges only. No hidden circuit equations are checked.
+The wire is the one with 99 slots for the word rows. Since the linear rows are checked at a point of
+their own the prover sends 93 and draws other challenges, so this program and those that read its
+output (`RowBind`, `RowSlots`, `RowScalar`) refuse a proof made today; `Jsp2Statement` has its layout.
 -/
 namespace Dreggference.Evm.RowPrefix
 set_option autoImplicit false

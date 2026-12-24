@@ -1,5 +1,5 @@
-//! Test-only recursive subrelation for the JSPQ opening, never a spend verifier.
-//! Generate the two input files with the evm_joinsplit quarter_opening test and
+//! Test-only recursive subrelation for the TurboSHAKE256 tree of a Small opening, never a spend verifier.
+//! Generate the two input files with the evm_joinsplit small_opening test and
 //! JSP2_FIXTURES set to the absolute path of dreggference/evm/test/fixtures.
 //! cargo test --release -p dreggference-wire --features evm-fixtures --test jspq_recursive_tree -- --ignored --nocapture
 #![cfg(feature = "evm-fixtures")]
@@ -22,11 +22,11 @@ use dsig_slab::{
 use std::{path::Path, time::Instant};
 
 #[test]
-#[ignore = "needs JSPQ fixture files and runs the recursive prover"]
+#[ignore = "needs the Small fixture files and runs the recursive prover"]
 fn jspq_recursive_tree() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evm/test/fixtures");
-    let proof = std::fs::read(dir.join("jsp2-proof.bin")).unwrap();
-    let stmt = std::fs::read(dir.join("jsp2-statement.bin")).unwrap();
+    let proof = std::fs::read(dir.join("jsp1-small-proof.bin")).unwrap();
+    let stmt = std::fs::read(dir.join("jsp1-small-statement.bin")).unwrap();
     // Slab statement header (domain, circuit digest and public word count).
     let fields: [[u8; 32]; 11] =
         std::array::from_fn(|i| stmt[104 + i * 32..136 + i * 32].try_into().unwrap());
@@ -43,9 +43,9 @@ fn jspq_recursive_tree() {
     };
     assert_eq!(fields, public.fields());
     assert_eq!(&stmt[496..], public.vault_spend_digest());
-    assert!(verify_with_schedule(&public, &proof, Schedule::Quarter));
+    assert!(verify_with_schedule(&public, &proof, Schedule::Small));
     let v = verification_trace::take().unwrap();
-    let opening = ZkUniformOpening::from_bytes(&proof[21_672..]).unwrap();
+    let opening = ZkUniformOpening::from_bytes(&proof[33_272..]).unwrap();
     // Native verification supplies the challenge-derived query indices and
     // reconstructs omitted reduced-fiber symbols. These are public inputs to
     // this subrelation, not yet derived in the parent circuit.

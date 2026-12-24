@@ -22,12 +22,12 @@ continuation or maximum segment cost was demonstrated here.
 `binpcs/jsp2.bin` and the expanded `jsp2-tree.bin` opening. It returns the
 135 terminal words for subsequent checks. It never reads Rust's appended
 expected outputs. The Forge harness installs `BinPcsTerminal.bin` at 0xB1C5
-and `Jsp2Tree.bin` at 0xB170.
+and `QuarterTree.bin` at 0xB170.
 
 1. The Lean terminal replays the six fold rounds, absorbs the final polynomial,
    runs eight tail rounds and evaluates the low multilinear polynomial.
-2. The Lean tree verifier checks the original 48-byte root and merged paths
-   using the native Keccak-p[1600,12] digest.
+2. The Lean tree verifier checks the proof's 48-byte root and merged paths,
+   two KECCAK256 calls a digest.
 3. Solidity reads the same authenticated indices and leaves. It reconstructs
    the normalized affine rows from the binary polynomial basis, including the
    coset offset. Each of the 58 leaves undergoes 63 pair folds using the

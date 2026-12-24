@@ -98,9 +98,8 @@ Serialization, Rust decoding and the cryptographic verifier are separate obligat
 
 All three schedules use one bit per GKR pack, one shared gather, Standard128 and
 18 grinding bits. Removing the packed multiplication messages and three
-redundant gathers saves 591 mask slots. That leaves 834 for JSP1. At 20 committed
-variables the bank needs 5 × (834 + 40) = 4,370 words. After alignment it
-occupies 4,416 words. The padded table uses another 4,096. The small
+redundant gathers saves 591 mask slots. Since the linear rows left the word rows' zero-check, JSP1 has 828. At 20 committed
+variables the bank needs 5 × (828 + 40) = 4,340 words. The padded table uses another 4,096. The small
 schedule provides 9,216 usable words.
 
 [JSP2](../../panzk/lean/PanZk/Pool/Pool5JoinSplitEvmPortsQuarter.lean)
@@ -109,8 +108,8 @@ rounds 0–5, 6–11, 12–17 and 18–23. TurboSHAKE occupies the last two
 segments. All eight boundary evaluations share one gather. Lean derives
 the original port equations from these six-round equations. The logical
 8,192-word table has a zero tail. Tiling commits only 6,176 live words.
-The 538 mask slots (99 rows, 40 wiring, 399 permutation) need a 2,944-word
-aligned bank, leaving 96 usable words. JSP2 uses its own transcript domain
+The 532 mask slots (93 rows, 40 wiring, 399 permutation) need 5 × (532 + 40) = 2,860
+words of the bank. JSP2 uses its own transcript domain
 and the JSPQ wire tag. Fast and Small retain JSP1 and JSPF.
 
 | Two funded inputs, self-submitted statement | Fast | Small | Quarter |
@@ -118,10 +117,10 @@ and the JSPQ wire tag. Fast and Small retain JSP1 and JSPF.
 | Committed bits | 2^21 | 2^20 | 2^20 |
 | Encoded base symbols | 2^18 | 2^23 | 2^23 |
 | Queries | 174 | 58 | 58 |
-| Ordinary rows including tag + wiring | 5,480 B | 5,480 B | 5,640 B |
+| Ordinary rows including tag + wiring | 5,240 B | 5,240 B | 5,400 B |
 | Hidden Keccak | 28,032 B | 28,032 B | 16,032 B |
-| Opening in the seeded test | 131,392 B | 72,608 B | 71,984 B |
-| Complete native proof | 164,904 B | 106,120 B | **93,656 B** |
+| Opening in the seeded test | 130,848 B | 71,984 B | 72,464 B |
+| Complete native proof | 164,120 B | 105,256 B | **93,896 B** |
 
 The larger code domain of Small and Quarter takes more proving time and
 memory. Its [Lean certificate](../../dsig-v2/lean/Dsig/ConcreteSecurity/EvmJoinSplitPlan.lean)
@@ -135,12 +134,12 @@ The verifier selects pivots from the public matrix, reconstructs the missing
 symbols, and still checks every leaf hash and fold. Rank failure is an error.
 No pivot indices travel on the wire.
 
-Fixed bytes total 33,512 + 16,240 for Small and 21,672 + 16,240 for Quarter. At most 58
+Fixed bytes total 33,272 + 16,240 for Small and 21,432 + 16,240 for Quarter. At most 58
 different groups of 59 transmitted words cost 27,376 bytes. At depth i,
 at most min(2^i, 58) nodes of the height-17 tree are occupied. Summing twice
 the occupied parents minus the occupied children gives at most 644 siblings
-of 48 bytes each. Thus Small is bounded by 108,040 B and Quarter by
-**96,200 B**. An experimental Quarter envelope repeats all 11 public fields
+of 48 bytes each. Thus Small is bounded by 107,800 B and Quarter by
+**95,960 B**. An experimental Quarter envelope repeats all 11 public fields
 because the vault forwards a digest. Add these 352 bytes, round up to whole
 ABI words and add the 388-byte spend header for at most 96,964 calldata
 bytes before the Ethereum transaction envelope.
@@ -163,11 +162,10 @@ those values.
 
 | Check | Measured execution gas | Scope |
 | --- | ---: | --- |
-| [Statement](test/Jsp2Statement.t.sol) | — | Shares the vault's packed digest function. Returns the exact 509-byte slab transcript input and checks the opening header. |
+| [Statement](test/Jsp2Statement.t.sol) | — | Shares the vault's packed digest function. Returns the exact 528-byte slab transcript input, for the circuit whose descriptor the emitter hashes, and checks the opening header. |
 | [Merkle opening](test/Jsp2Tree.t.sol) | 411,888 | Keccak suite at 32 bytes, one KECCAK256 a node: 58 queries over 512-byte leaves, 634 sibling digests, 749 hashes (16 queries 133,918; one 13,045). The caller supplies indices and root. The TurboSHAKE256 48-byte tree it replaced cost 25,468,274 on the real 58-query JSP2 opening. |
 | [Polynomial terminal](test/BinPcsTerminal.t.sol) | 5,787,453 | Replays six folds and eight tail rounds, absorbs 257 coefficients and evaluates the low polynomial. The initial transcript, sigma, weight evaluation and remaining PCS checks are separate. |
-| [50-byte native control](test/Jsp2Keccak400.t.sol) | 374,728 | Lean runtime, two native hashes, 58 expanded leaves and 591 synthetic 50-byte siblings. [Scope and reproduction](../../docs/notes/optimization-pass.md). |
-| [Native hash experiment](test/Jsp2PairBench.t.sol) | 320,320 | Same expanded records and sibling strings. Two domain-separated Keccak-256 calls per hash produce a different 48-byte root checked against Rust. |
+| [Quarter tree](test/QuarterTerminal.t.sol) | 380,544 | The Keccak suite at 48 bytes, two KECCAK256 calls a digest ([Lean](../lean/Dreggference/Evm/KeccakTree48.lean)): the seeded Quarter proof's own tree, 58 leaves of 512 bytes and 601 siblings. The caller supplies indices and root. |
 | [Prime-field public inputs](test/Jsp2WhirPublic.t.sol) | 1,887,110 | n14 Johnson128 ZK WHIR opening plus public subcube check. Opening alone costs 1,767,394 in the same runtime. |
 
 The [joined native row experiment](../../docs/notes/joined-row.md) uses a single Rust fixture and Lean RowTree and RowFold runtimes. Its 11.16M gas measurement covers the opening suffix and quotient.
@@ -176,10 +174,9 @@ The [joined native row experiment](../../docs/notes/joined-row.md) uses a single
 `forge test --offline --use 0.8.30 --match-path 'test/Quarter*.t.sol' -vv`.
 The [measurement note](../../docs/foundations/gemini-calibration.md) lists the fixture pins and remaining obligations. This test has no payment authority.
 
-**Direct route.** The native hash experiment changes the hash and
-implementation together. It does not establish a security bound, create a
-new full commitment or fix binary-field arithmetic costs. Even a free
-Merkle check leaves an expensive binary polynomial verifier.
+**Direct route.** The Quarter schedules commit with Keccak-256 trees, 48-byte
+digests at Standard128 and 32-byte ones at Everyday80, which a contract climbs
+with native hashes. The binary-field arithmetic is the cost that is left.
 
 The [prime-field fixture](../crates/dreggference-wire/src/jsp2_whir.rs)
 splits each 64-bit word into two 32-bit limbs. The 44 public words occupy
@@ -309,21 +306,14 @@ repository root, generate the contracts, the five PikkuFold cases and
 the seven JSP2 inputs before running the corresponding Foundry suites.
 
 ```sh
-(cd dreggference/lean && lake exe emit-dreggfi-evm)
+scripts/emit-all dregg/evm-contracts dregg/evm-jsp2-fixtures dregg/evm-whir-fixtures
 DSIG_THREADS=2 cargo run --locked --profile test -j2 -p dsig-lattice-pcs --example emit_pikkufold_keccak_kats
-JSP2_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --locked -j2 -p dreggference-wire --features evm-fixtures,evm-whir-fixtures --lib -- jsp2_whir::public_prefix evm_joinsplit::tests::quarter_opening --test-threads=1
 ```
 
-For the separate WHIR suite, see
-[the generator](../../dsig-v2/crates/dsig-whir/examples/evm_whir_fixtures.rs).
-The PikkuFold suite also settles a bridge tip on one WHIR opening, which is bound
-to that tip's statements root:
-
-```sh
-cargo run --locked --profile test -j2 -p dsig-whir --example evm_whir_fixtures -- --only n16_johnson128_zk --sroot ROOT --tag _bridge
-```
-
-with `ROOT` = `0xd4ace5621a7fc675b3766a0c8d38f1a603093b1fc7c070be6ccb8b1058125ea5`.
+The WHIR openings come from
+[their generator](../../dsig-v2/crates/dsig-whir/examples/evm_whir_fixtures.rs).
+Two of them are bound to the statements root that a Foundry test computes, one
+of the vault and one of a bridge tip (`BOUND` there).
 With those fixtures available locally, run
 
 ```sh
@@ -349,9 +339,7 @@ Use the seeded randomness only for these fixtures.
 ```sh
 (cd panzk/lean && lake build PanZk.Pool.Pool5JoinSplitEvmPortsQuarter && lake env lean --run Pool5EvmPortsEmit.lean --jsp2 /tmp/d16-q.jsp)
 gzip -dc dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_evm_d16_q.jsp.gz | cmp - /tmp/d16-q.jsp
-export JSP2_FIXTURES="$PWD/dreggference/evm/test/fixtures"
-cargo test -p dreggference-wire --features evm-fixtures --lib -- evm_joinsplit::tests::quarter_opening --nocapture
-cargo test -p dreggference-wire --features evm-whir-fixtures --lib -- jsp2_whir --nocapture
+scripts/emit-all dregg/evm-contracts dregg/evm-jsp2-fixtures
 cargo test --release -p dreggference-wire --features evm-fixtures --test jspq_recursive_tree -- --ignored --nocapture
-(cd dreggference/evm && forge test --match-contract '(Jsp2.*|BinPcsTerminal)Test' -vv)
+(cd dreggference/evm && forge test --match-contract '(Jsp2.*|Quarter.*|BinPcsTerminal)Test' -vv)
 ```

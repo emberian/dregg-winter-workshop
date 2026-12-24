@@ -2,7 +2,10 @@
 pragma solidity ^0.8.24;
 
 import {TestBase} from "./DreggFiTestHelpers.sol";
-import {VmPairGas} from "./Jsp2PairBench.t.sol";
+
+interface VmPairGas {
+    function lastCallGas() external view returns (uint64, uint64);
+}
 
 /// Four co-indexed public planes. Both controls send the 58 positions once.
 /// Layout: supplied roots, sorted uint256 positions, 58 ordered tuples of four
@@ -82,13 +85,19 @@ contract TensorTreeProbe {
 contract TensorTreeTest is TestBase {
     event log_named_uint(string key, uint256 val);
     TensorTreeProbe private probe;
+    /// 58 increasing 17-bit positions, three bytes each: those of one seeded Quarter opening.
+    bytes private constant POSITIONS =
+        hex"0024bd00268200585f005d8f0064fa007c9f008929008cc1009a9c00a26d00a42900ab3d00aedc00b4a400bc3300d146"
+        hex"00d43400db8100eb4900ef6500f51600f91100f9b200fc9e01077d0111b601148901298201318e01345b0135170138e9"
+        hex"0140c70143950144ac0150a70151cf015b21016a6a016aa5017676017a82017cd2018b08018b20018bbd018e64018f11"
+        hex"01937c019bd801a35d01b11f01c0bd01c70101c8f901d58501d61501fa72";
 
     function setUp() public {
         probe = new TensorTreeProbe();
     }
 
     function _make(bool joint) private view returns (bytes memory wire) {
-        bytes memory fixture = vm.readFileBinary("test/fixtures/jsp2-tree.bin");
+        bytes memory positions = POSITIONS;
         uint256 count = joint ? 1 : 4;
         uint256 head = count * 48;
         uint256 pos = head + 58 * 32;
@@ -97,7 +106,7 @@ contract TensorTreeTest is TestBase {
         for (uint256 i; i < 58; ++i) {
             uint256 q;
             assembly ("memory-safe") {
-                q := mload(add(add(fixture, 112), mul(i, 544)))
+                q := shr(232, mload(add(add(positions, 32), mul(i, 3))))
                 mstore(add(add(add(wire, 32), head), mul(i, 32)), q)
             }
             indices[i] = q;

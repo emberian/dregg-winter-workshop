@@ -34,7 +34,7 @@ fn quarter_scalar_replay() {
         let mut prover = BinTranscript::new(b"Quarter/no-y/fixed-coins");
         prover.absorb_small(b"statement", &statement);
         let mut verifier = prover.clone();
-        let mut bank = BinTranscript::new(b"Quarter/no-y/bank").challenge_exts(578);
+        let mut bank = BinTranscript::new(b"Quarter/no-y/bank").challenge_exts(572);
         let mut base = 40;
         let mut claims = Vec::new();
         let mut queries = Vec::new();
@@ -67,7 +67,7 @@ fn quarter_scalar_replay() {
         run!(0, plan.word_co);
         run!(1, plan.wiring);
         run!(2, keccak);
-        assert_eq!(base, 578);
+        assert_eq!(base, 572);
         assert_eq!(queries.len(), 26);
         assert!(claims.len() >= 3);
         assert_eq!(
@@ -79,9 +79,9 @@ fn quarter_scalar_replay() {
         // nonzero differences in clear batch messages on the same witness.
         let view = plan
             .layout
-            .place_with_reserved(20, &[(200, 56), (8192, 8)], 2890, 1)
+            .place_with_reserved(20, &[(200, 56), (8192, 8)], 5 * 572, 1)
             .unwrap();
-        assert_eq!(view.bank_ranges(), &[0..200, 256..2946]);
+        assert_eq!(view.bank_ranges(), &[0..200, 256..2916]);
         let mut table = vec![0; view.committed_words()];
         view.fill_committed_table(&data, &bank, &mut table).unwrap();
         for i in (200..256).chain(8192..8200) {

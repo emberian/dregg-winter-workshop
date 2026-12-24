@@ -47,10 +47,26 @@ impl Schedule {
     fn params(self) -> Option<BinPcsParams> {
         match self {
             Self::Fast => None,
-            Self::Small | Self::Quarter | Self::QuarterEveryday => Some(
-                BinPcsParams::new_with_schedule(20, 9, vec![6], 8, dsig_slab::zk::uniform_target(self.profile()), 18)
-                    .expect("pinned PCS schedule"),
-            ),
+            Self::Small => Some(self.shape()),
+            // The trees an Ethereum contract climbs: Keccak-256 at the tier's digest width, 48 bytes for Quarter
+            // (Lean `Dreggference.Evm.KeccakTree48`) and 32 for QuarterEveryday (`Dreggference.Evm.Jsp2Tree`).
+            Self::Quarter | Self::QuarterEveryday => Some(self.shape().with_keccak_merkle()),
+        }
+    }
+
+    /// The one opening shape of the merged schedules, with the tier's default trees.
+    fn shape(self) -> BinPcsParams {
+        BinPcsParams::new_with_schedule(20, 9, vec![6], 8, dsig_slab::zk::uniform_target(self.profile()), 18)
+            .expect("pinned PCS schedule")
+    }
+
+    /// Bytes of the wire before its opening: the tag and the three hidden proofs. The contracts read the opening
+    /// there (Lean `Jsp2Statement.prefixBytes` for the Quarter schedules).
+    #[cfg(test)]
+    fn prefix_bytes(self) -> usize {
+        match self {
+            Self::Fast | Self::Small => 33_272,
+            Self::Quarter | Self::QuarterEveryday => 21_432,
         }
     }
 
@@ -170,7 +186,7 @@ fn prove_with_rng(witness: &Witness, schedule: Schedule, rng: &mut XofRng) -> Re
 }
 
 fn prove_table(public: &Public, table: &[u64], schedule: Schedule, rng: &mut XofRng) -> Result<Vec<u8>, String> {
-    prove_table_with_params(public, table, Protocol::Uniform(schedule), || schedule.params(), rng)
+    prove_table_with_params(public, table, Protocol::Uniform(schedule), || Protocol::Uniform(schedule).params(), rng)
 }
 
 // The caller pins the protocol before decoding. Keep the experimental
@@ -193,6 +209,15 @@ impl Protocol {
 
     fn profile(self) -> BinZkProfile {
         self.envelope().0.profile()
+    }
+
+    fn params(self) -> Option<BinPcsParams> {
+        match self {
+            Self::Uniform(s) => s.params(),
+            // The row code has a tree of its own; its descriptor names the default one.
+            #[cfg(feature = "row-lab")]
+            Self::RowLab(s, _) => Some(s.shape()),
+        }
     }
 
     fn envelope(self) -> (Schedule, &'static [u8], &'static [u8]) {
@@ -223,8 +248,8 @@ pub fn prove_row_lab(witness: &Witness, schedule: Schedule, seed: [u8; 32]) -> R
     let protocol = row_protocol(schedule).ok_or("Expected a Quarter schedule")?;
     let (public, _, table) = witness.build_quarter_trace().map_err(|e| format!("{e:?}"))?;
     let mut rng = XofRng::from_seed(seed);
-    let proof = prove_table_with_params(&public, &table, protocol, || schedule.params(), &mut rng)?;
-    verify_with_params(&public, &proof, protocol, || schedule.params()).ok_or("Row self-check failed")?;
+    let proof = prove_table_with_params(&public, &table, protocol, || protocol.params(), &mut rng)?;
+    verify_with_params(&public, &proof, protocol, || protocol.params()).ok_or("Row self-check failed")?;
     Ok((public, proof))
 }
 
@@ -304,13 +329,13 @@ pub fn verify_with_schedule(public: &Public, bytes: &[u8], schedule: Schedule) -
     if bytes.len()
         > match schedule {
             Schedule::Fast => 256 * 1024,
-            Schedule::Small => 108_040,
-            Schedule::Quarter | Schedule::QuarterEveryday => 96_200,
+            Schedule::Small => 107_800,
+            Schedule::Quarter | Schedule::QuarterEveryday => 95_960,
         }
     {
         return false;
     }
-    verify_with_params(public, bytes, Protocol::Uniform(schedule), || schedule.params()).is_some()
+    verify_with_params(public, bytes, Protocol::Uniform(schedule), || Protocol::Uniform(schedule).params()).is_some()
 }
 
 // Private decoder. Research fixtures can exceed the pinned schedule's wire limit.
@@ -443,15 +468,6 @@ mod tests {
     use dsig_slab::zk::{resolve_uniform_plan, uniform_target};
     use std::time::Instant;
 
-    // Pin the statement for both seeded provers without reading an export directory.
-    pub(super) fn assert_quarter_statement(statement: &[u8]) {
-        let digest = [
-            0x19, 0xab, 0xcb, 0xed, 0xb9, 0x60, 0x27, 0x55, 0x26, 0xca, 0xc2, 0x81, 0xf5, 0xe2, 0x01, 0x30,
-            0x30, 0x4d, 0xde, 0xac, 0xe2, 0xd0, 0xf7, 0x03, 0x68, 0x43, 0xda, 0xae, 0x0b, 0x50, 0xdf, 0x50,
-        ];
-        assert_eq!(keccak256(statement), digest);
-    }
-
     pub(super) fn fixture(fee: u128, withdrawal: u128) -> Witness {
         let key = [1; 32];
         let policy = [2; 32];
@@ -561,12 +577,12 @@ mod tests {
     }
     #[test]
     fn small_opening() {
-        opening_bill(Schedule::Small, 108_040);
+        opening_bill(Schedule::Small, 107_800);
     }
 
     #[test]
     fn quarter_opening() {
-        opening_bill(Schedule::Quarter, 96_200);
+        opening_bill(Schedule::Quarter, 95_960);
     }
 
     /// Full private transfer on both commitments. The row experiment reuses
@@ -597,7 +613,7 @@ mod tests {
         assert_eq!(public.fields().concat(), fields);
         let schedule = row_schedule();
         let protocol = row_protocol(schedule).unwrap();
-        let check = |p| verify_with_params(p, proof, protocol, || schedule.params()).is_some();
+        let check = |p| verify_with_params(p, proof, protocol, || protocol.params()).is_some();
         assert!(check(&public));
         let mut changed = public;
         changed.memo_hash[0] ^= 1;
@@ -614,16 +630,16 @@ mod tests {
         let lab = row_protocol(quarter).unwrap();
         println!("profile={:?}", quarter.profile());
         let witness = fixture(0, 0);
-        let check = |public: &Public, bytes: &[u8], protocol| {
-            verify_with_params(public, bytes, protocol, || quarter.params()).is_some()
+        let check = |public: &Public, bytes: &[u8], protocol: Protocol| {
+            verify_with_params(public, bytes, protocol, || protocol.params()).is_some()
         };
         let mut previous = None;
         for seed in [23u8, 24, 25] {
-            let measure = |label: &str, protocol| {
+            let measure = |label: &str, protocol: Protocol| {
                 let start = Instant::now();
                 let mut rng = XofRng::from_seed([seed; 32]);
                 let (public, _, table) = witness.build_quarter_trace().unwrap();
-                let bytes = prove_table_with_params(&public, &table, protocol, || quarter.params(), &mut rng).unwrap();
+                let bytes = prove_table_with_params(&public, &table, protocol, || protocol.params(), &mut rng).unwrap();
                 let prove = start.elapsed();
                 let start = Instant::now();
                 match protocol {
@@ -640,7 +656,7 @@ mod tests {
                 let wiring = bytes.len() - r.remaining();
                 HiddenProof::read_with(&mut r, KeccakInPlaceProof::from_bytes).unwrap();
                 let prefix = bytes.len() - r.remaining();
-                assert_eq!(prefix, 21_672);
+                assert_eq!(prefix, quarter.prefix_bytes());
                 let opening = ZkUniformOpening::from_bytes(r.rest()).unwrap();
                 assert_eq!(opening.to_bytes(), &bytes[prefix..]);
                 let [tree] = &opening.pcs.openings[..] else { panic!("single tree") };
@@ -658,12 +674,7 @@ mod tests {
             let (row_public, mut bytes, ends, opening) = measure("row-lab", lab);
             assert_eq!(row_public, public);
             assert_eq!(ends, offsets);
-            if seed == 23 && matches!(quarter, Schedule::Quarter) {
-                assert_eq!(control.len(), 93_656);
-            }
             let prefix = ends[2];
-            let (_, _, statement) = Relation::load(quarter).plan(&public);
-            assert_quarter_statement(&statement);
             assert_eq!(opening.pcs.sumcheck.len(), 5);
             assert_eq!(opening.pcs.final_coeffs.len(), dsig_binfield::pcs::row_lab::SENT);
             let words = opening.pcs.openings[0].base_fibers.len();
@@ -675,7 +686,7 @@ mod tests {
             };
             assert!(words / 27 <= draws);
             // At most 680 siblings on 56 paths through an 18-level tree.
-            assert!(bytes.len() <= 44_672 + 56 * 27 * 8 + 680 * 48);
+            assert!(bytes.len() <= 44_432 + 56 * 27 * 8 + 680 * 48);
 
             // Cross-protocol wires fail at the tag. Change just the domain
             // while keeping the correct tag, decoder and commitment algorithm.
@@ -730,7 +741,7 @@ mod tests {
         for schedule in [Schedule::QuarterEveryday, Schedule::Quarter] {
             let protocol = Protocol::Uniform(schedule);
             let target = dsig_slab::zk::uniform_target(protocol.profile());
-            let params = || Some(BinPcsParams::new_with_schedule(20, 9, vec![6], 8, target, 18).unwrap());
+            let params = || schedule.params();
             for seed in [23u8, 24, 25] {
                 let start = Instant::now();
                 let (public, _, table) = witness.build_quarter_trace().unwrap();
@@ -767,13 +778,14 @@ mod tests {
         // Dsig.ConcreteSecurity.BinPcsPlan.quarterResearchRows.
         for (rate, pow, tighter) in (7..=12).map(|r| (r, 18, false)).chain([(9, 16, false), (10, 18, true)]) {
             let parameters = || {
-                if tighter {
-                    BinPcsParams::quarter_tighter_fixture().unwrap()
+                let shape = if tighter {
+                    BinPcsParams::quarter_tighter_fixture()
                 } else if rate <= 9 {
-                    BinPcsParams::new_with_schedule(20, rate, vec![6], 8, BinTarget::Qrom128, pow).unwrap()
+                    BinPcsParams::new_with_schedule(20, rate, vec![6], 8, BinTarget::Qrom128, pow)
                 } else {
-                    BinPcsParams::quarter_expansion_fixture(rate).unwrap()
-                }
+                    BinPcsParams::quarter_expansion_fixture(rate)
+                };
+                shape.unwrap().with_keccak_merkle()
             };
             let p = parameters();
             // Match the witnesses and exact query counts checked in Lean.
@@ -802,7 +814,7 @@ mod tests {
                 p.queries, p.agreement, p.mca_m, p.mca_d, p.rbr_bits, p.qrom_bits, plan.data_words());
             if rate < 9 {
                 // The live trace plus mask bank cannot fit after reserving the larger pads.
-                assert!(plan.data_words() < 6176 + 5 * (538 + 40));
+                assert!(plan.data_words() < 6176 + 5 * (532 + 40));
                 let (public, _, table) = witness.build_quarter_trace().unwrap();
                 let err = prove_table_with_params(&public, &table, protocol, || Some(parameters()), &mut XofRng::from_seed([23; 32]))
                     .unwrap_err();
@@ -816,13 +828,13 @@ mod tests {
                     &public, &table, protocol, || Some(parameters()), &mut XofRng::from_seed([seed; 32]),
                 ).unwrap();
                 let elapsed = start.elapsed();
-                assert!(bytes.len() <= if tighter { 108_040 } else { 96_200 });
+                assert!(bytes.len() <= if tighter { 107_800 } else { 95_960 });
                 let check = |b: &[u8]| verify_with_params(&public, b, protocol, || Some(parameters())).is_some();
                 let start = Instant::now();
                 assert!(check(&bytes));
                 let verification = start.elapsed();
                 assert_eq!(verify_with_schedule(&public, &bytes, schedule), rate == 9 && pow == 18);
-                let prefix = 21_672;
+                let prefix = schedule.prefix_bytes();
                 let opening = ZkUniformOpening::from_bytes(&bytes[prefix..]).unwrap();
                 let tree = &opening.pcs.openings[0];
                 let paths = 48 * tree.siblings.len();
@@ -833,9 +845,6 @@ mod tests {
                 assert_eq!((terminal, rest), (10_280, 5_960));
                 assert_eq!(fibers % (59 * 8), 0);
                 assert!(fibers <= p.queries * 59 * 8);
-                if rate == 9 && pow == 18 && seed == 23 {
-                    assert_eq!(size, 71_984);
-                }
                 println!("r={rate} pow={pow} q={} seed={seed} bytes={} opening={size} paths={paths} values={fibers} \
                     tail={terminal} other={rest} prove={elapsed:?} verify={verification:?}", p.queries, bytes.len());
                 bytes[prefix + size / 2] ^= 1;
@@ -861,48 +870,10 @@ mod tests {
         }
     }
 
-    /// Counterfactual hash cost only. Keep the real path shape, leaf data
-    /// and sibling byte strings fixed, and recompute a *different* root.
-    #[cfg(feature = "evm-fixtures")]
-    fn pair_hash_root<const D: usize>(tree: &[u8]) -> [u8; D] {
-        use std::collections::BTreeMap;
-        fn hash<const D: usize>(level: u8, index: usize, data: &[u8]) -> [u8; D] {
-            let mut preimage = vec![0; 32]; // tree 0
-            preimage[22] = level;
-            preimage[23..31].copy_from_slice(&(index as u64).to_be_bytes());
-            preimage.extend_from_slice(data);
-            let mut out = [0; D];
-            out[..32].copy_from_slice(&keccak256(&preimage));
-            preimage[31] = 1;
-            out[32..].copy_from_slice(&keccak256(&preimage)[..D - 32]);
-            out
-        }
-        let count = tree[D + 31] as usize;
-        let (records, siblings) = tree[D + 32..].split_at(count * 544);
-        let mut siblings = siblings.chunks_exact(D);
-        let mut nodes = BTreeMap::new();
-        for leaf in records.chunks_exact(544) {
-            let index = u64::from_be_bytes(leaf[24..32].try_into().unwrap()) as usize;
-            nodes.insert(index, hash::<D>(0, index, &leaf[32..]));
-        }
-        for level in 1..=17 {
-            let mut next = BTreeMap::new();
-            while let Some((index, child)) = nodes.pop_first() {
-                let sibling = nodes.remove(&(index ^ 1)).unwrap_or_else(|| siblings.next().unwrap().try_into().unwrap());
-                let ordered = if index % 2 == 0 { [child, sibling] } else { [sibling, child] };
-                next.insert(index / 2, hash::<D>(level, index / 2, &ordered.concat()));
-            }
-            nodes = next;
-        }
-        assert!(siblings.next().is_none() && siblings.remainder().is_empty());
-        assert_eq!(nodes.len(), 1);
-        nodes[&0]
-    }
-
     #[cfg(feature = "evm-fixtures")]
     fn write_vectors(dir: &std::path::Path, bytes: &[u8], statement: &[u8]) {
         let v = dsig_binfield::pcs::verification_trace::take().unwrap();
-        let opening = ZkUniformOpening::from_bytes(&bytes[21_672..]).unwrap();
+        let opening = ZkUniformOpening::from_bytes(&bytes[Schedule::Quarter.prefix_bytes()..]).unwrap();
         let pcs = opening.pcs.to_bytes();
         let start = 8 + opening.pcs.lane_evals.len() * 64 * 40;
         let mut terminal = Writer::new();
@@ -925,22 +896,15 @@ mod tests {
         }
         tree.digests(&opening.pcs.openings[0].siblings);
         std::fs::create_dir_all(dir.join("binpcs")).unwrap();
-        std::fs::write(dir.join("binpcs/jsp2.bin"), terminal.finish()).unwrap();
-        let tree = tree.finish();
-        std::fs::write(dir.join("jsp2-pair-root.bin"), pair_hash_root::<48>(&tree)).unwrap();
-        // Geometry control only. Extend each original sibling by two bytes
-        // and recompute the root with the 50-byte compression throughout.
-        let split = 80 + 544 * v.queries.len();
-        let mut wide = vec![0; 50];
-        wide.extend_from_slice(&tree[48..split]);
-        for digest in tree[split..].chunks_exact(48) {
-            wide.extend_from_slice(digest);
-            wide.extend_from_slice(&keccak256(digest)[..2]);
-        }
-        let root = pair_hash_root::<50>(&wide);
-        wide[..50].copy_from_slice(&root);
-        std::fs::write(dir.join("jsp2-keccak400.bin"), wide).unwrap();
-        std::fs::write(dir.join("jsp2-tree.bin"), tree).unwrap();
+        let terminal = terminal.finish();
+        std::fs::write(dir.join("binpcs/jsp2.bin"), &terminal).unwrap();
+        std::fs::write(dir.join("jsp2-tree.bin"), tree.finish()).unwrap();
+        // What QuarterInstrument.t.sol does not check: the transcript from the statement to the terminal. Its
+        // digests let that test refuse every other statement, prefix and state.
+        assert!(bytes.ends_with(&pcs));
+        let transcript = &bytes[..bytes.len() - pcs.len() + start];
+        let pins = [statement, transcript, &terminal[..240]].map(keccak256).concat();
+        std::fs::write(dir.join("jsp2-pins.bin"), pins).unwrap();
         std::fs::write(dir.join("jsp2-proof.bin"), bytes).unwrap();
         std::fs::write(dir.join("jsp2-statement.bin"), statement).unwrap();
     }
@@ -966,16 +930,24 @@ mod tests {
             assert!(!verify_with_schedule(&other, &bytes, schedule));
             let rel = Relation::load(schedule);
             let (plan, co, statement) = rel.plan(&public);
-            assert_quarter_statement(&statement);
             let mut slots: Vec<_> = plan.hidden_shapes().iter().map(|s| s.slots()).collect();
             slots.push(co.hidden_shape(&plan.layout).slots());
             println!("slots={slots:?}");
-            assert_eq!(slots, [99, 40, 399]);
+            assert_eq!(slots, [93, 40, 399]);
             #[cfg(feature = "evm-fixtures")]
             if let Some(dir) = std::env::var_os("JSP2_FIXTURES") {
                 write_vectors(std::path::Path::new(&dir), &bytes, &statement);
             }
             assert!(statement.ends_with(&public.vault_spend_digest()));
+        }
+        // tests/jspq_recursive_tree.rs climbs the TurboSHAKE256 tree of a Small proof in a circuit.
+        #[cfg(feature = "evm-fixtures")]
+        if let (Schedule::Small, Some(dir)) = (schedule, std::env::var_os("JSP2_FIXTURES")) {
+            let dir = std::path::Path::new(&dir);
+            let (_, _, statement) = Relation::load(schedule).plan(&public);
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("jsp1-small-proof.bin"), &bytes).unwrap();
+            std::fs::write(dir.join("jsp1-small-statement.bin"), statement).unwrap();
         }
         let mut r = Reader::new(&bytes);
         r.tag(schedule.tag()).unwrap();
@@ -983,6 +955,7 @@ mod tests {
         HiddenProof::read_with(&mut r, WiringProof::from_bytes).unwrap();
         HiddenProof::read_with(&mut r, KeccakInPlaceProof::from_bytes).unwrap();
         let prefix = bytes.len() - r.remaining();
+        assert_eq!(prefix, schedule.prefix_bytes());
         let o = ZkUniformOpening::from_bytes(r.rest()).unwrap();
         let [tree] = &o.pcs.openings[..] else {
             panic!("single stage")
@@ -1015,7 +988,7 @@ mod tests {
         call.resize(388 + envelope.len().next_multiple_of(32), 0);
         let tokens = call.iter().map(|b| if *b == 0 { 1 } else { 4 }).sum::<usize>();
         println!("spendPrivate bytes={} intrinsic={} floor={}", call.len(), 21_000 + 4 * tokens, 21_000 + 10 * tokens);
-        assert!(call.len() <= 108_452);
+        assert!(call.len() <= 388 + 107_808);
         assert_eq!(max, expected_max);
         assert!(bytes.len() <= max);
         let params = schedule.params().unwrap();

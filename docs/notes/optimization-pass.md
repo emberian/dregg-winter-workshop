@@ -16,7 +16,7 @@ The vault uses the EVM Keccak opcode for its four-child tree. The original JSP2 
 
 The faster scalar runtime costs 1,082 additional bytes. Four parallel permutations still cost 9,025,306 gas. The SWAR test now pins the threefold ceiling to the original 32,385,074 gas reference and also requires beating the current scalar runtime. The current relative speedup is 2.82×.
 
-[Lean Keccak400](../../dreggference/lean/Dreggference/Evm/Jsp2Keccak400.lean) costs **374,728 gas** for 58 leaves, 591 siblings and 648 parents. The 1,222-byte runtime matches a Rust control using two domain-separated KECCAK256 calls, with 32 + 18 output bytes. The 61,184-byte fixture extends the original sibling strings synthetically. Root and indices are supplied. Integrating requires a new prover tree, transcript binding and an assurance argument for the new construction. Digest width alone establishes no tier.
+A Lean control with two domain-separated KECCAK256 calls a digest, on 50-byte digests and synthetic siblings, cost 374,728 gas for 58 leaves, 591 siblings and 648 parents. Since 24 December the Quarter prover commits with such a tree at 48 bytes, the width of its tier, and [KeccakTree48](../../dreggference/lean/Dreggference/Evm/KeccakTree48.lean) checks the real proof's opening for 380,544 gas (601 siblings).
 
 ## Reusing the same 32 weights on 56 leaves
 
@@ -42,7 +42,7 @@ The wide version saves only 63,690 over the small table. Both controls start wit
 From the repository root, using a warm Lean build and local Foundry 0.8.30, regenerate the controls and run the relevant tests.
 
 ```sh
-(cd dreggference/lean && lake build Dreggference.Evm.EmitMain && lake env lean --run Dreggference/Evm/EmitMain.lean --only Jsp2Keccak400)
+(cd dreggference/lean && lake build Dreggference.Evm.EmitMain && lake env lean --run Dreggference/Evm/EmitMain.lean --only QuarterTree)
 JSP2_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features evm-fixtures --lib -- evm_joinsplit::tests::quarter_opening evm_joinsplit::tests::quarter_profiles --include-ignored
 (cd dreggference/evm && forge test --offline --use 0.8.30 --match-path 'test/{Jsp2*,Quarter*,BinPcsTerminal,Zku1SemVmVerifier,WhirKeccakEvmBench}.t.sol' -vv)
 (cd dsig-v2/lean && lake env lean Dsig/Crypto/SubcubeRank.lean)

@@ -38,7 +38,7 @@ contract Jsp2StatementTest is TestBase {
         (, bytes memory envelope, bytes32 vk, bytes32 root) = fixture();
         rejects(bytes32(0), root, envelope);
         rejects(vk, bytes32(0), envelope);
-        uint256[7] memory positions = [uint256(0), 32, 256, 288, 351, 352, 352 + 21672];
+        uint256[7] memory positions = [uint256(0), 32, 256, 288, 351, 352, 352 + 21432];
         for (uint256 i; i < positions.length; i++) {
             envelope[positions[i]] ^= 0x01;
             rejects(vk, root, envelope);
