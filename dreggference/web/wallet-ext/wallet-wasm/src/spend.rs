@@ -101,6 +101,8 @@ record! {
         leaves: Vec<Hex<32>>,
         spent: Vec<Hex<32>>,
         records: Vec<Record>,
+        /// Whether the node has every record that there was. Where it has not, a note of this wallet can be missing here, and another node may have it: the page says so.
+        records_whole: Option<bool>,
     }
 }
 

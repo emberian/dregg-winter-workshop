@@ -80,7 +80,7 @@ fn market(k: &MarketKey) -> Value {
     k.rule.write(&mut rule);
     let hall = k.hall.as_ref().map(|h| json!({ "lot": h.lot.to_string(), "level": h.level.to_string(), "levels": h.levels, "start": h.start.to_string(), "open": h.open.to_string(), "clear": h.clear.to_string(), "rest": hex(&REST) }));
     json!({ "address": hex(&MARKET), "hall": hall, "shape": { "ranges": { "cuts": ["100"] } }, "legs": ["Under", "Over"], "q": Q.to_string(), "opens": "5", "deadline": "90", "epochSlots": "1000",
-        "rule": hex(&rule), "profile": "everyday80", "leaves": [], "spent": [], "records": [] })
+        "rule": hex(&rule), "profile": "everyday80", "leaves": [], "spent": [], "records": [], "recordsWhole": true })
 }
 
 /// The ledger takes the notes of an act: their commitments are the next leaves, and everybody has the records.

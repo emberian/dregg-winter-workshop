@@ -74,6 +74,8 @@ record! {
         leaves: Vec<H32>,
         spent: Vec<H32>,
         records: Vec<Record>,
+        /// Whether the node has every record that there was.
+        records_whole: Option<bool>,
     }
 }
 

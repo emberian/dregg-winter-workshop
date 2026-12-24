@@ -616,7 +616,7 @@ fn shielded() -> Value {
     let mut leaves: Vec<Value> = (0..6).map(|i| json!(hex(&[i + 1; 32]))).collect();
     leaves.extend(records.iter().map(|r| r["commitment"].clone()));
     json!({ "account": hex(&[0xc5; 32]), "asset": "7", "pool": hex(&[&[0xb0; 32][..], &[0; 18]].concat()), "slack": ["4096", "4096"], "floor": "1000", "epochSlots": "16",
-        "exit": { "verifier": hex(&[0xe5; 32]), "key": hex(&[0xe6; 32]), "tier": "1" }, "profile": "everyday80", "leaves": leaves, "spent": [], "records": records })
+        "exit": { "verifier": hex(&[0xe5; 32]), "key": hex(&[0xe6; 32]), "tier": "1" }, "profile": "everyday80", "leaves": leaves, "spent": [], "records": records, "recordsWhole": true })
 }
 
 fn swap(of: &Value) -> Value {

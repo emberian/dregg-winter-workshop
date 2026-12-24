@@ -61,6 +61,7 @@ export function Cash(p: { chain: Chain; session: Session }) {
           <Match when={!session.view()}><p class="empty"><span class="skeleton wide" /></p></Match>
           <Match when={!session.view()!.notes.length}><p class="empty">No notes yet. {proved() ? "Add SOL from your public account." : "Test notes are free."}</p></Match>
         </Switch>
+        <Show when={chain.state()?.of?.recordsWhole === false}><p class="notice">This node does not have every payment that there was. If one of your notes is missing here, <a href="#/node">ask another node</a>.</p></Show>
         <Show when={session.trouble()}><p class="outcome" data-is="failed" role="alert">{session.trouble()}</p></Show>
       </Panel></Show>
       <Show when={session.elsewhere()}><p class="empty">The wallet is on another network.</p></Show>
