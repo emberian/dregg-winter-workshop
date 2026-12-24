@@ -20,8 +20,9 @@ statement (`Sound.settles_with_claims`, `BatchSpan.span_settles_on_l1`) is prove
 states what the span of all the batches under it states.
 
 Both are of the hash: they hold unless two blocks that were hashed collide (`Broken`). What they take as given of a child is
-that its statement is a run's, which is what the soundness of the child's proof gives; the fold's run gives `Kids`
-(`fold_entry_run`), and of each child a record of its verifier that derives in the verifier's own book (`kid_verified`).
+that its statement is a run's, which is what the soundness of the child's proof gives; the fold's run gives `Kids`, and of
+each child a record of its verifier that derives in the verifier's own book (`fold_sound`, of a book that passes the
+decidable `foldChecked`).
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Fold
@@ -735,9 +736,111 @@ theorem kid_verified {big child : SemBook} {mem : Heap} {at_ : Places} {inst : D
   obtain ⟨⟨ev, _, f, ret, f', hc⟩, _⟩ := h
   exact ⟨f, ret, f', FpPcsLink.relocate_entry child big region hrel honly hsize hne mem sponge _ _ _ _ _ _ _ hc ev⟩
 
+/-! ### The book
+
+One check of the book, which a program decides, in place of the side conditions above. -/
+
+/-- The fold's entry region and the chain's, as `foldBook` has them. -/
+def entrySrc (k : Nat) (at_ : Places) (child : SemBook) : SemSrc :=
+  SemM.regionC 0 "ssq_fold" 1 8
+    (foldProg at_ ((List.range k).map fun i => 1 + i * child.srcs.length) (1 + k * child.srcs.length))
+
+def chainSrc (k : Nat) (child : SemBook) : SemSrc :=
+  SemM.regionC (1 + k * child.srcs.length) "ssq_fold_chain" 1 8 (chainProg (1 + k * child.srcs.length))
+
+/-- **What is to be decided of a fold's book**, and all `fold_sound` takes of it: its region numbers are below `2^64`; the
+region numbered `0` is the entry and the one after the children's verifiers is the chain's; and for each child, the
+verifier's copy is a relocation the checker accepts (`FpPcsLink.relocatable`) and the regions numbered where the copy is are
+the copy's. -/
+def foldChecked (k : Nat) (at_ : Places) (child : SemBook) : Bool :=
+  decide (1 + k * child.srcs.length + 1 < 2 ^ 64) && !child.srcs.isEmpty &&
+    (foldBook k at_ child).srcs.all (fun s => decide (s.regionId < 2 ^ 64) && (s.regionId != 0 || s == entrySrc k at_ child) &&
+      (s.regionId != 1 + k * child.srcs.length || s == chainSrc k child)) &&
+    (List.range k).all fun i => FpPcsLink.relocatable (1 + i * child.srcs.length) child &&
+      (foldBook k at_ child).srcs.all fun s =>
+        !(decide (1 + i * child.srcs.length ≤ s.regionId) &&
+            decide (s.regionId < 1 + i * child.srcs.length + child.srcs.length)) ||
+          decide (s ∈ FpPcsLink.relocate (1 + i * child.srcs.length) child)
+
+theorem foldChecked_facts {k : Nat} {at_ : Places} {child : SemBook} (h : foldChecked k at_ child = true) :
+    1 + k * child.srcs.length + 1 < 2 ^ 64 ∧ child.srcs ≠ [] ∧
+    (∀ s ∈ (foldBook k at_ child).srcs, s.regionId < 2 ^ 64) ∧
+    (∀ s ∈ (foldBook k at_ child).srcs, s.regionId = 0 → s = entrySrc k at_ child) ∧
+    (∀ s ∈ (foldBook k at_ child).srcs, s.regionId = 1 + k * child.srcs.length → s = chainSrc k child) ∧
+    ∀ i < k, FpPcsLink.relocatable (1 + i * child.srcs.length) child = true ∧
+      ∀ s ∈ (foldBook k at_ child).srcs, 1 + i * child.srcs.length ≤ s.regionId →
+        s.regionId < 1 + i * child.srcs.length + child.srcs.length →
+        s ∈ FpPcsLink.relocate (1 + i * child.srcs.length) child := by
+  simp only [foldChecked, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, Bool.or_eq_true, bne_iff_ne, beq_iff_eq,
+    Bool.not_eq_true', List.isEmpty_eq_false_iff, ne_eq, List.mem_range, Bool.and_eq_false_iff, decide_eq_false_iff_not] at h
+  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+  refine ⟨h1, h2, fun s m => (h3 s m).1.1, fun s m z => ?_, fun s m z => ?_, fun i hi => ⟨(h4 i hi).1, fun s m a b => ?_⟩⟩
+  · rcases (h3 s m).1.2 with n | e
+    · exact absurd z n
+    · exact e
+  · rcases (h3 s m).2 with n | e
+    · exact absurd z n
+    · exact e
+  · rcases (h4 i hi).2 s m with n | e
+    · rcases n with n | n
+      · exact absurd a n
+      · exact absurd b n
+    · exact e
+
+theorem zipIdx_map_range {α : Type} (g : Nat → α) (k : Nat) :
+    ((List.range k).map g).zipIdx = (List.range k).map fun i => (g i, i) := by
+  apply List.ext_getElem
+  · simp
+  · intro i h1 h2
+    simp
+
+/-- **What an accepted run of the fold's book establishes**, of a book that passes `foldChecked`. A record of region `0`
+that derives in the book's semantics with status `0`, carrying the root before (its first four carried words) and the instance
+(the next four):
+
+* the fold's checks hold of the `k` children as the heap has them (`Kids`), and the record returns the root after the last
+  child and, as its outputs, the count and the three chains after all of them: with `fold_is_run`, the statement of the span
+  of the children once each child's statement is a run's;
+* of each child: its statement is of the instance, its actions are fewer than `actsBound`, the words read of it are the ones
+  its verifier's wiring run pins, and a record of region `0` of the verifier's own book derives over the child's part of the
+  heap with status `0` and selector `0`. That is what `TransparentDuplex.driver_sound_real` and
+  `TransparentOpeningAccepts.opening_accepts` take, when `child` is `TransparentEmit.book`. -/
+theorem fold_sound (hs : IsComp H Q sponge) {k : Nat} {at_ : Places} {child : SemBook} (hchk : foldChecked k at_ child = true)
+    (mem : Heap) (r : SRec) (hder : BookSem (foldBook k at_ child) mem sponge r) (hreg : r.region = 0#64)
+    (hst : r.status = 0#64) :
+    Kids H Q (dgAt r.carry 0) zeroAc ((List.range k).map fun i => kidAt mem at_.header i) ∧
+      recAt mem (mem r.ret).1 = endRoot (dgAt r.carry 0) ((List.range k).map fun i => kidAt mem at_.header i) ∧
+      (List.range 13).map (spineWord mem (mem r.ret).2) =
+        (endAc H zeroAc ((List.range k).map fun i => kidAt mem at_.header i)).words ∧
+      ∀ i < k, dgS (kidStream mem i) (at_.header + instAt) = dgAt r.carry 4 ∧
+        (kidStream mem i (at_.header + outsAt)).toNat < actsBound ∧
+        (∀ x ∈ at_.wiring, kidStream mem i (at_.header + x.1) = kidStream mem i x.2) ∧
+        ∃ f ret f', BookSem child (FpPcsLink.shifted mem (mem (BitVec.ofNat 64 (kidCells * i))).1) sponge
+          ⟨0#64, (mem (BitVec.ofNat 64 (kidCells * i))).2, 0#64, f, ret, f', 0#64, []⟩ := by
+  obtain ⟨hlt, hne, hids, hentry, hchain, hrel⟩ := foldChecked_facts hchk
+  obtain ⟨hk, hkids, hroot, houts⟩ := fold_entry_run hs (foldBook k at_ child) at_
+    ((List.range k).map fun i => 1 + i * child.srcs.length) (chain := 1 + k * child.srcs.length) (by omega) hids hentry hchain
+    mem r hder hreg hst
+  rw [zipIdx_map_range, List.map_map] at hkids hroot houts
+  refine ⟨hkids, hroot, houts, fun i hi => ?_⟩
+  have hm : (1 + i * child.srcs.length, i) ∈ ((List.range k).map fun i => 1 + i * child.srcs.length).zipIdx := by
+    rw [zipIdx_map_range]
+    exact List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩
+  have hc := hk _ hm
+  obtain ⟨hr, honly⟩ := hrel i hi
+  have hsize : 1 + i * child.srcs.length + child.srcs.length < 2 ^ 64 := by
+    have := Nat.mul_le_mul_right child.srcs.length (Nat.succ_le_of_lt hi)
+    rw [Nat.succ_mul] at this
+    omega
+  have hv := kid_verified (sponge := sponge) hr
+    (fun s m a b => honly s m (by rw [Nat.mod_eq_of_lt (hids s m)] at a; exact a)
+      (by rw [Nat.mod_eq_of_lt (hids s m)] at b; exact b)) hsize hne hc
+  obtain ⟨_, hw, hin, ha⟩ := hc
+  exact ⟨hin, ha, hw, hv⟩
+
 end Regions
 
 #assert_std_axioms kids_linked fold_is_run folded_is_run chain_region wordM_bwp fourM_bwp wiredM_bwp childM_bwp itemsM_bwp
-  statementM_bwp items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run kid_verified
+  statementM_bwp items_of_chained kidM_bwp kidsM_bwp foldProg_bwp fold_entry_run kid_verified foldChecked_facts zipIdx_map_range fold_sound
 
 end PanZk.Zkvm.SolanaSquared.Fold
