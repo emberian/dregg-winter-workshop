@@ -90,6 +90,9 @@ two or three seconds. Below `2^-6` each transaction costs seconds of proving.
 
 ## What is far from its floor
 
+The three wastes found here are cut since, later the same day; [what the cuts took](#what-the-cuts-took) has the proofs measured
+again. The paragraphs below are the finding as it was made, on the proof of that morning.
+
 **1. One value a column, where the check reads one combination: 26,952 bytes.** A lookup ends its index side by receiving the value of every
 column of every part of its target at the point, and each host's row check by receiving the value of every coordinate of a port. The verifier
 uses them once, as `Σ_c γ_c T_c` and `Σ_c γ_c v_c` with the coins `γ` it drew before (`PointerLinkCo::entry_eval`, `row_summand`), and then batches
@@ -102,10 +105,10 @@ message is that statement at the weight `Σ_c γ_c L_c`. `open` and `claims` hav
 rounds). What follows is not: each region reduces its three values to its segment by a sum-check of its own (149 rounds, the longest 15), each
 lookup runs one row check a host (86, 70, 25, 5 and 23 rounds, at seven to four values a round) and one batch a part (97 rounds for the seven
 parts of the widest, the longest 15), and the claim batch then runs once more over all 93 claims. Checks of one degree over disjoint segments can
-run as one, a shorter one entering at the round where as many variables are left as it has. `PointerLinkProof::shared_host_cost` prices that for
-a lookup's hosts on the proof it is given: 22,680 bytes of rows here. The parts' batches are 3,936 more and the regions' reductions 6,432, counted
-the same way (one reduction for all regions was in a working tree, not yet on main, as this was written). It is a model of the size: the shared checks need mixing coins of their own, a verifier and a soundness argument
-(`portal-recursion.md` has the same model on a RAM proof, 53 KB of 74).
+run as one, a shorter one entering at the round where as many variables are left as it has. A model of the size priced that for
+a lookup's hosts on the proof it was given: 22,680 bytes of rows here, the parts' batches 3,936 more and the regions' reductions 6,432, counted
+the same way. The model is gone: the protocol that shares the rounds replaced it (`SemVmHiddenPointer.pointer_bound` over the new verifier, a
+host smaller than the longest placed on a zero suffix as the regions' inner check places a region), and what it took is measured below.
 
 **3. Words L1 already has: 6.3 KB.** The header's 538 words are in the key, and the check compares them one by one (`semvm::machine`, `turn`); the
 statement and the root, 36 words, are all the proof adds. The claim batch absorbs the 93 claims' values a second time (280 words), each of which
@@ -120,6 +123,51 @@ the transcript took a few messages earlier.
 | `claims` | 307,296 | 48,720 | 51,216 | 8,592 | 198,768 | 86, 56 |
 
 A quarter to a third of every proof. With the opening's 14 KB as well, a `large` settlement would upload 45 pieces where it uploads 68.
+
+### What the cuts took
+
+Measured after all three were on main, with the same survey, every room filled to its counts and proved at the rate the node uses. Item 1 is
+one combined value a part and a host. Item 2 is one row sum-check for all hosts of a lookup and one claim batch for all its segments, no host
+sending shares, beside the one reduction for all regions. Item 3 is in two halves: a check takes the header's words from its key and nobody
+writes them, and it lays the claim batch's count and claim values itself, one word and three a claim, which are no words of a proof any more
+(`TransparentClosingLaid.accepts_iff_laid`: a check that lays those words and one that compares them accept the same proofs; the transcript
+is the one it was).
+
+| Room | Actions | With item 1 | Item 2 | Words L1 lays | Now | Written by the payer | Pieces, from and to |
+|---|---|---|---|---|---|---|---|
+| `small` | 4 | 138,112 B | 18,504 | 2,144 | 117,464 B | 114,088 | 38, 32 |
+| `large` | 28 | 190,944 B | 29,064 | 2,144 | 159,736 B | 156,064 | 53, 44 |
+| `open` | 48 | 216,680 B | 45,920 | 3,488 | 167,272 B | 161,376 | 59, 45 |
+| `claims` | 50 | 224,144 B | 57,744 | 4,208 | 162,192 B | 155,072 | 61, 44 |
+| `huge` | 108 | 252,064 B | 37,680 | 2,144 | 212,240 B | 208,560 | 69, 58 |
+| `queue` | 38 | 200,040 B | 29,464 | 2,792 | 167,784 B | 163,032 | 55, 46 |
+| `span` | 1,032 | 316,320 B | 45,416 | 2,144 | 268,760 B | 265,072 | 87, 74 |
+
+"With item 1" is main as it was before item 2 landed, signatures of chains and item 1 in it. "Written by the payer" is the proof less the
+header's words that the key has (all but the last 72), and the pieces are of that, before item 2 and now. Item 1 by itself is not measured
+on this book: the proofs of the book before it are the tables further down, where `large` went from 238,176 to 206,224 bytes with it and the
+trap of one word together.
+
+`large` is now 71,400 bytes of transcript and 88,336 of trees, where it was 144,104 and 98,320 that morning: the trees are 55% of the proof, and
+the opening is what is left to make smaller. By part, in words absorbed and in messages (the words between two draws), before item 2 and now:
+
+| Part of `large` | Words | Messages |
+|---|---|---|
+| Header | 531 | 1 |
+| The regions' rows | 440 | 42 |
+| Arena lookups | 2,192 to 860 | 125 to 49 |
+| Keccak | 3,968 | 319 |
+| Hash lookups | 1,898 to 764 | 116 to 47 |
+| Call lookups | 1,912 to 793 | 227 to 70 |
+| Adjacent calls | 517 | 75 |
+| Wiring | 271 | 27 |
+| The claim batch | 433 | 29 |
+| The opening | 616 | 23 |
+| **The transcript** | **12,778 to 9,193** | **984 to 682** |
+
+The claim batch still absorbs its 268 words of count and values: a proof does not carry them, and whatever proves the binary verifier's
+transcript, the last proof's table among them, hashes them as before. Dropping them from the transcript is another change, to every
+verifier of a slab proof, and is not made.
 
 Looked for and not found: an opening sent twice (there is one table and one opening), paths that share nodes sent whole (they are merged), a
 query set a tree (one set walks every tree, and it is a count a tree that would be cheaper, above), digests wider than the target needs. A rate
@@ -297,8 +345,9 @@ was made.
 
 Its cells are where it is far from a floor. A row is 2,048 cells, each a digit below five in a field element of 31 bits: 192 digits of the value, 192
 of the quotient, 1,152 for 384 carries, 512 unused. The row says one product, which the value and the quotient determine: 384 bits, in 63,488 bits
-of field elements. `last-proof.md` has the levers. And what the table is of is the binary check's products: items 1 to 3 above take rounds and
-absorbed words out of that check, which the last proof would otherwise prove one by one.
+of field elements. `last-proof.md` has the levers. And what the table is of is the binary check's products: items 1 and 2 above take rounds and
+absorbed words out of that check, which the last proof would otherwise prove one by one (12,778 absorbed words to 9,193 in `large`, 984 draws
+to 682); item 3 takes words out of a proof and none out of the transcript.
 
 ## What a settlement costs, and what batching buys
 
@@ -310,14 +359,18 @@ units, 165 KB), with the thin thread's measured 6.0 s and 104 core-seconds added
 
 | Room | Actions | Check on L1 | Transactions | Units | Fee | Fee with priority | An action | Prover, core-seconds |
 |---|---|---|---|---|---|---|---|---|
-| `small` | 4 | binary proof | 62 | 55.2M | $0.018 | $0.050 | $0.0045 to $0.0126 | 9 |
+| `small` | 4 | binary proof | 43 | 37.3M | $0.013 | $0.034 | $0.0031 to $0.0086 | 9 |
 | | | last proof | 49 | 4M | $0.014 | $0.017 | $0.0036 to $0.0042 | 113 |
-| `large` | 28 | binary proof | 75 | 63.2M | $0.022 | $0.059 | $0.0008 to $0.0021 | 62 |
+| `large` | 28 | binary proof | 51 | 43.1M | $0.015 | $0.040 | $0.0005 to $0.0014 | 62 |
 | | | last proof | 49 | 4M | $0.014 | $0.017 | $0.0005 to $0.0006 | 166 |
 | `huge` | 108 | binary proof | 93 | 65.8M | $0.027 | $0.065 | $0.0003 to $0.0006 | 76 |
 | | | last proof | 49 | 4M | $0.014 | $0.017 | $0.00013 to $0.00015 | 180 |
 | `span` | 1,032 | binary proof | 113 | 75.3M | $0.033 | $0.077 | $0.00003 to $0.00007 | 635 |
 | | | last proof | 49 | 4M | $0.014 | $0.017 | $0.00001 to $0.00002 | 739 |
+
+The binary rows of `small` and `large` are of the proofs as they are after the cuts above, settled in LiteSVM by the vault's program
+(`l1_checks_the_proof_at_each_rate`: 3 and 21 actions, rate `2^-6`; `open` with 21 actions is 59 transactions and 53.7M units); those of `huge`
+and `span` are the morning's. The prover's seconds are the morning's throughout.
 
 A settlement costs between one and eight cents whichever room it is and whichever check; the prover's machine is a tenth of a cent, or seven
 tenths for a thousand transactions. The cost of an action is that over the size of the batch, so the count of actions settled together moves it by a
@@ -325,18 +378,18 @@ factor of 150, and the choice of check by one and a half to four. What the proof
 
 | A vault settling every | With | Actions a second | Of Solana's units, binary check | With the last proof | Settled on L1 after, on average |
 |---|---|---|---|---|---|
-| 2 s | `small` | 2 | 11% | 0.8% | 4 s; 10 s with the last proof, which does not keep up |
-| 10 s | `large` | 2.8 | 2.5% | 0.16% | 15 s; 19 s |
+| 2 s | `small` | 2 | 7.5% | 0.8% | 4 s; 10 s with the last proof, which does not keep up |
+| 10 s | `large` | 2.8 | 1.7% | 0.16% | 15 s; 19 s |
 | 10 s | `huge` | 10.8 | 2.6% | 0.16% | 17 s; 21 s |
 | 60 s | `huge` | 1.8 | 0.44% | 0.03% | 42 s; 46 s |
 | 600 s | `span` | 1.7 | 0.05% | 0.003% | 382 s; 386 s |
 
-* **How often.** A binary check is 55 to 77M units. A block has 50M and one account 20M of it, every 200 ms (100M and 40M while blocks took 400 ms): three or four
-  blocks of one account's room, in 62 to 113 transactions. Settling every few seconds takes a tenth of the chain. The last proof's check is one
+* **How often.** A binary check is 37 to 54M units for the rooms settled again, and was 55 to 77M. A block has 50M and one account 20M of it, every 200 ms (100M and 40M while blocks took 400 ms): two to four
+  blocks of one account's room, in 43 to 113 transactions. Settling every few seconds takes a tenth of the chain. The last proof's check is one
   transaction.
 * **How soon.** Half the interval, the proving, and the landing. At 6 s the last proof adds less than a `large` room's own proving; at the 216 s it
   first took it would have been the whole delay and three cents of machine a settlement, about what it saves in fees.
 * **Capital.** The proof's account holds its rent while it is checked: 242 KB is 0.62 SOL, $36, returned.
 * **Small batches.** A settlement of two transactions costs as much as one of a hundred. An action costs a cent in `small` and a hundredth of a
   cent in `span`; a vault with little traffic pays the floor of the check for each of its batches, and there the last proof's 49 transactions
-  against 62 are the whole of what a smaller proof buys.
+  are more than the 43 the binary check now takes.
