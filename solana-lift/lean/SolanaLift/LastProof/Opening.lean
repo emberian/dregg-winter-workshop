@@ -1,0 +1,344 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.LastProof.Opens
+import SolanaLift.LastProof.Plan
+import Dsig.ConcreteSecurity.Whir
+
+/-!
+# `SolanaLift.LastProof.Opening` — the last proof's opening as an oracle protocol, and what is assumed of it
+
+`Dsig.LastProof.opened_iff` reduces what `AcceptsH` takes as true of the table to one claim: `Σ_y W y · T y = v` over the
+`2^n` cells, `n = 11 + k`. The program's opening (`SolanaLift.LastProof.Verifier`: `openingG`, `queriesF`, `closingG`) proves
+such a claim about the table its commitment opens to. Here it is a public-coin protocol with its Merkle trees replaced by the
+rows they commit to (`accepts`), the table a committed word is close to (`Close`), and the one named hypothesis on it
+(`OpeningSound`).
+
+**The words** (`encRow`). Round `i` commits to `2^{k_i}` Reed–Solomon words on the `2^{D_i}` powers of `ω D_i`, one for each
+value of the first `k_i` unbound variables; a leaf is a row, symbol `b` of each. Word `b` of a table `T` of `m` variables is
+the univariate polynomial whose coefficients are the monomial coefficients of the multilinear extension of `T (b + 2^k ·)`,
+so its value at `y` is that extension at `(y, y^2, y^4, …)` (`powPt`). The first round's table is the proof's table of cells;
+its symbols `27 .. 31` and `59 .. 63` are the circuit's fixed words, read from the tree whose commitment the program holds.
+
+**The phases** (`phases`), each a message and a coin, in the program's order:
+
+| phase | message | coin |
+|---|---|---|
+| `fold i j`, `j < k_i` | `(c0, c2)` of the round polynomial (`c1` is what makes `h(0) + h(1)` the claim) | `α`, the variable's value |
+| `ood i`, rounds before the last | the next word, as its rows | `ζ`, its out-of-domain point |
+| `query i` | the next word's value at `(ζ, ζ^2, …)`; in the last round the last table's `2^fin` coefficients | the proof-of-work word's ground bits and the `t_i` drawn places |
+| `gam i`, rounds before the last | none | `g`, which adds the rows' combinations and the out-of-domain value to the claim |
+| `fin j`, `j < fin` | `(c0, c2)` | `α` |
+
+At a query the rows at the drawn places are combined by `eq(α, ·)` of the round's challenges; in the last round each must be
+the last table at the place's point. At the end the claim must be `sent · weight`: `sent` the last table at the last
+challenges (`mono`), `weight` the claim's weight table at all challenges (`mle W x`) plus each batch's out-of-domain and
+query weights (`eqPow`). This is `closingG`'s check, with the weight `mle W x` that `mainG` computes in closed forms.
+
+**The hypothesis** (`OpeningSound`): round-by-round soundness of this protocol, with each phase's bad coins counted by the
+plan's own terms (`queriesOk`, `foldOk`, `separateOk`, the bounds `Plan.sound` checks): for any committed word, weight and
+claim there are bad sets of coins, each a function of the transcript before it, such that an accepted transcript is of a
+claim true of a table the word is close to, or drew a bad coin, or the trees had a SHA-256 collision.
+
+**What is proved.**
+* `query_term`: where a word agrees with no close table on more than the Johnson fraction of places, the query coins that
+  pass the proof of work and land every place in the agreement are at most `2^-128` of all, from `queriesOk` alone.
+* `fold_term`, `sep_term`: the fold and the separation bounds the hypothesis names are at most `2^-128` of `|E| = p^6`, from
+  `foldOk` and `separateOk`; `plans_terms`: every round of every plan has such an `m`.
+* `opened_of_opening`: with the hypothesis and an accepted opening of the combined claim `combine γ (valuesH …)` with the
+  weight `weightH`, `AcceptsH`'s `opened` holds of a close table, or a bad coin was drawn, or there was a collision.
+
+**What is assumed, and why.** The fold and separation bounds are Reed–Solomon list and correlated-agreement statements on
+these codes over `E` in the Johnson regime (list of at most `m/ρ` words within agreement `√ρ (1 + 1/(2m))`, ePrint
+2026/2056 Thm 5.12 for a line), which no file of the tree proves for a prime field: `Dsig.Crypto.WhirRbr` assumes the same
+two statements as `ListBound` and `LineMcaBound` for the fiber-folding WHIR, and the binary chain assumes
+`CWYZ26_AffineBaseFoldSound`. The interleaved fold here (rows combined by `eq(α, ·)`, `k` variables at a time) is the
+same per-variable line combination, so those are the statements it rests on.
+-/
+
+namespace SolanaLift.LastProof.Opening
+
+open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
+open Dsig.LastProof (Fits weightH wsum combine opened_iff valuesH truthsH CoinsH SentH Limbs)
+
+set_option autoImplicit false
+
+section Model
+
+variable {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
+
+/-- `(y, y^2, y^4, …)`, `n` coordinates. -/
+def powPt (y : E) : Nat → List E
+  | 0 => []
+  | n + 1 => y :: powPt (mul y y) n
+
+/-- Symbol `b` of a row: word `b` of the table `T` of `k + dim` variables at `y`. -/
+def encRow (T : Nat → E) (k dim : Nat) (y : E) : List E :=
+  (List.range (2 ^ k)).map fun b => mle (fun j => T (b + 2 ^ k * j)) (powPt y dim)
+
+/-- `Π_i ((1 - x_i) + y^(2^i) (2 x_i - 1))`: `eq` of `x` and the powers of `y`, the weight at `x` of a value at `y`. -/
+def eqPow (y : E) : List E → E
+  | [] => one
+  | x :: xs => mul (add (sub one x) (mul y (sub (add x x) one))) (eqPow (mul y y) xs)
+
+/-- Monomial `j` at `x`: `Π_i (bit i of j ? x_i : 1)`. -/
+def mono : List E → Nat → E
+  | [], _ => one
+  | x :: xs, j => mul (if j % 2 = 1 then x else one) (mono xs (j / 2))
+
+/-- The claim after a round sent as `(c0, c2)`: `c1 = claim - c0 - c0 - c2`, then `(c2 r + c1) r + c0` (`roundF 2`). -/
+def step2 (claim c0 c2 r : E) : E :=
+  add (mul (add (mul c2 r) (sub (sub (sub claim c0) c0) c2)) r) c0
+
+/-- What a batch adds: `((Σ_q g^q w_q) g + y) g` (`openingG`, and the same of the weights in `closingG`). -/
+def batchTerm (g : E) (ws : List E) (y : E) : E := mul (add (mul (UniPoly.evalCoeffs ws g) g) y) g
+
+inductive Phase where
+  | fold (i j : Nat)
+  | ood (i : Nat)
+  | query (i : Nat)
+  | gam (i : Nat)
+  | fin (j : Nat)
+  deriving DecidableEq, Inhabited
+
+open SolanaLift.LastProof in
+/-- The phases of a plan's opening, in the order of its transcript. -/
+def phases (p : Plan) : List Phase :=
+  ((List.range p.rounds.length).flatMap fun i =>
+    ((List.range (p.rounds[i]!).k).map (Phase.fold i)) ++
+      (if i + 1 < p.rounds.length then [Phase.ood i, Phase.query i, Phase.gam i] else [Phase.query i])) ++
+  (List.range p.fin).map Phase.fin
+
+inductive Msg (E : Type) where
+  | none
+  | poly (c0 c2 : E)
+  | word (rows : Nat → List E)
+  | val (y : E)
+  | final (cs : List E)
+
+inductive Coin (E : Type) where
+  | fe (x : E)
+  /-- The proof-of-work word's ground bits, and the drawn places. -/
+  | q (work : Nat) (places : List Nat)
+
+/-- The verifier's state. -/
+structure VSt (E : Type) where
+  claim : E
+  /-- The values of the variables bound so far. -/
+  alpha : List E
+  /-- The rows of the word of the round. -/
+  word : Nat → List E
+  /-- The next word, its out-of-domain point and value. -/
+  next : Nat → List E
+  zeta : E
+  oodv : E
+  /-- The round's rows combined, and their points. -/
+  vals : List E
+  pts : List E
+  table : List E
+  /-- Each round before the last: `g`, the out-of-domain point, the points, the variables bound before its next word. -/
+  batches : List (E × E × List E × Nat)
+  ok : Bool
+
+open SolanaLift.LastProof in
+/-- One phase. `root D` is the generator of the `2^D` points of a round's words. -/
+def vstep (p : Plan) (root : Nat → E) (st : VSt E) : Phase → Msg E → Coin E → VSt E
+  | .fold _ _, .poly c0 c2, .fe a => { st with claim := step2 st.claim c0 c2 a, alpha := st.alpha ++ [a] }
+  | .fin _, .poly c0 c2, .fe a => { st with claim := step2 st.claim c0 c2 a, alpha := st.alpha ++ [a] }
+  | .ood _, .word f, .fe z => { st with next := f, zeta := z }
+  | .query i, m, .q w places =>
+    let r := p.rounds[i]!
+    let last := decide (i + 1 = p.rounds.length)
+    let a := (st.alpha.drop (p.bound i)).take r.k
+    let rowOk := places.all fun x => decide (x < 2 ^ r.D) && decide ((st.word x).length = 2 ^ r.k)
+    let vals := places.map fun x => sumTo (fun b => mul (eqTab a b) ((st.word x).getD b zero)) (2 ^ r.k)
+    let pts := places.map fun x => ringPow (root r.D) x
+    let shape := decide (w = 0) && decide (places.length = r.t) && rowOk
+    match last, m with
+    | false, .val y => { st with vals := vals, pts := pts, oodv := y, ok := st.ok && shape }
+    | true, .final cs =>
+      let agrees := (List.range places.length).all fun q => decide (vals.getD q zero = UniPoly.evalCoeffs cs (pts.getD q zero))
+      let okv := st.ok && shape && decide (cs.length = 2 ^ p.fin) && agrees
+      { st with vals := vals, pts := pts, table := cs, ok := okv }
+    | _, _ => { st with ok := false }
+  | .gam i, .none, .fe g =>
+    let bs := st.batches ++ [(g, st.zeta, st.pts, p.bound (i + 1))]
+    { st with claim := add st.claim (batchTerm g st.vals st.oodv), word := st.next, batches := bs }
+  | _, _, _ => { st with ok := false }
+
+open SolanaLift.LastProof in
+/-- **The opening accepts** the claim `Σ_y W y · T y = v` of the table its first word `f0` commits to, on the transcript
+`tr`, a message and a coin for each phase. -/
+def accepts (p : Plan) (root : Nat → E) (f0 : Nat → List E) (W : Nat → E) (v : E) (tr : List (Msg E × Coin E)) : Bool :=
+  let st0 : VSt E := ⟨v, [], f0, fun _ => [], zero, zero, [], [], [], [], true⟩
+  let st := ((phases p).zip tr).foldl (fun st pm => vstep p root st pm.1 pm.2.1 pm.2.2) st0
+  let x := st.alpha
+  let sent := sumTo (fun j => mul (st.table.getD j zero) (mono (x.drop (p.bound p.rounds.length)) j)) (2 ^ p.fin)
+  let weight := st.batches.foldl (fun w bt => add w (batchTerm bt.1 (bt.2.2.1.map fun y => eqPow y (x.drop bt.2.2.2))
+    (eqPow bt.2.1 (x.drop bt.2.2.2)))) (mle W x)
+  st.ok && decide (tr.length = (phases p).length) && decide (x.length = p.n) && decide (mul sent weight = st.claim)
+
+open SolanaLift.LastProof in
+/-- **The table `T` is close to the first word `f0`**: on at least the Johnson fraction `√ρ (1 + 1/(2m))` of the first
+round's `2^D` places, `ρ = 2^-e`, the row is `T`'s; in whole numbers `a^2 (2m)^2 2^e ≥ (2m + 1)^2 2^(2D)`. -/
+def Close (p : Plan) (root : Nat → E) (m : Nat) (f0 : Nat → List E) (T : Nat → E) : Prop :=
+  let r := p.rounds[0]!
+  let dim := p.n - r.k
+  let a := (List.range (2 ^ r.D)).countP fun x => decide (f0 x = encRow T r.k dim (ringPow (root r.D) x))
+  (2 * m + 1) ^ 2 * 2 ^ (2 * r.D) ≤ a ^ 2 * (2 * m) ^ 2 * 2 ^ (r.D - dim)
+
+/-- The coins of a phase. `S` lists the field's elements. -/
+def coinsOf (p : SolanaLift.LastProof.Plan) (S : List E) : Phase → List (Coin E)
+  | .query i => (Dsig.ConcreteSecurity.Whir.groundChallenges p.grind
+      (Dsig.ConcreteSecurity.words (2 ^ (p.rounds[i]!).D) (p.rounds[i]!).t)).map fun c => Coin.q c.1 c.2
+  | _ => S.map Coin.fe
+
+open SolanaLift.LastProof in
+/-- The terms of round `i` at list parameter `m`: `l = m 2^e` words in the list, `dim` variables after its folds. -/
+def roundE (p : Plan) (i : Nat) : Nat := (p.rounds[i]!).D - (p.n - p.bound (i + 1))
+
+open SolanaLift.LastProof in
+/-- **What each phase's bad coins may be**, by the plan's terms at the list parameters `ms`. A fold coin: at most
+`(2^D (2m+1)^3 2^e + 9 m 2^e) / 3` of `|E|` (`foldOk`). An out-of-domain point: `l^2 2^(dim + k)`; a batching coin:
+`l (t + 2)` (together `separateOk`). A query: within the proof of work and an agreement set of at most the Johnson fraction
+(`queriesOk`). A last fold: at most `2`, the degree of its round polynomial. -/
+def PhaseBound (p : Plan) (S : List E) (ms : Nat → Nat) (ph : Phase) (bad : Coin E → Bool) : Prop :=
+  match ph with
+  | .fold i _ =>
+    let r := p.rounds[i]!
+    (coinsOf p S ph).countP bad * 3 ≤ 2 ^ r.D * (2 * ms i + 1) ^ 3 * 2 ^ roundE p i + 9 * ms i * 2 ^ roundE p i
+  | .ood i =>
+    let r := p.rounds[i]!
+    (coinsOf p S ph).countP bad ≤ (ms i * 2 ^ roundE p i) ^ 2 * 2 ^ (p.n - p.bound (i + 1) + r.k)
+  | .gam i =>
+    let r := p.rounds[i]!
+    (coinsOf p S ph).countP bad ≤ ms i * 2 ^ roundE p i * (r.t + 2)
+  | .query i =>
+    let r := p.rounds[i]!
+    ∃ (good : Nat → Bool) (a : Nat), (List.range (2 ^ r.D)).countP good ≤ a ∧
+      a ^ 2 * (2 * ms i) ^ 2 * 2 ^ roundE p i ≤ (2 * ms i + 1) ^ 2 * 2 ^ (2 * r.D) ∧
+      ∀ w places, bad (Coin.q w places) = true → w = 0 ∧ places.all good = true
+  | .fin _ => (coinsOf p S ph).countP bad ≤ 2
+
+open SolanaLift.LastProof in
+/-- **Named hypothesis: the last proof's opening is sound round by round** (WHIR, ePrint 2024/1586, on interleaved words,
+with the Johnson-regime list and correlated-agreement bounds of ePrint 2026/2056 Thm 5.12). Over the field listed by `S`,
+with the generators `root D` and the plan's list parameters `ms`: unless `collision` (two byte strings with one SHA-256,
+which is what an accepted opening of a tree would need to show rows other than those committed), for every first word
+`f0`, weight table `W` and claim `v` there are bad coins for each phase, each set a function of the transcript before it
+and within `PhaseBound`, such that an accepted transcript is of a claim true of a table close to `f0`, or drew a bad coin. -/
+def OpeningSound (p : Plan) (S : List E) (root : Nat → E) (ms : Nat → Nat) (collision : Prop) : Prop :=
+  ¬ collision → ∀ (f0 : Nat → List E) (W : Nat → E) (v : E),
+    ∃ bad : Nat → List (Msg E × Coin E) → Msg E → Coin E → Bool,
+      (∀ tr, accepts p root f0 W v tr = true →
+        (∃ T, Close p root (ms 0) f0 T ∧ wsum W T (2 ^ p.n) = v) ∨
+        ∃ i, ∃ h : i < tr.length, bad i (tr.take i) (tr[i]'h).1 (tr[i]'h).2 = true) ∧
+      ∀ i pre m, i < (phases p).length → PhaseBound p S ms ((phases p)[i]!) (bad i pre m)
+
+end Model
+
+/-! ## The terms are the plan's -/
+
+open SolanaLift.LastProof in
+/-- **The query term**: where the agreement set has at most the Johnson fraction of the places, the query coins that pass
+the proof of work and land every place in it are at most `2^-128` of all, by `queriesOk`. -/
+theorem query_term (D e m t g a : Nat) (good : Nat → Bool) (hm : 1 ≤ m) (hg : g ≤ 128)
+    (hq : queriesOk e m t g = true) (ha : (List.range (2 ^ D)).countP good ≤ a)
+    (hj : a ^ 2 * (2 * m) ^ 2 * 2 ^ e ≤ (2 * m + 1) ^ 2 * 2 ^ (2 * D)) :
+    (Dsig.ConcreteSecurity.Whir.groundChallenges g (Dsig.ConcreteSecurity.words (2 ^ D) t)).countP
+        (fun c => c.1 == 0 && c.2.all good) * 2 ^ 128 ≤
+      (Dsig.ConcreteSecurity.Whir.groundChallenges g (Dsig.ConcreteSecurity.words (2 ^ D) t)).length := by
+  have hgc := Dsig.ConcreteSecurity.Whir.groundChallenges_countP g (Dsig.ConcreteSecurity.words (2 ^ D) t)
+    (fun l => l.all good)
+  rw [hgc, Dsig.ConcreteSecurity.Whir.groundChallenges_length, Dsig.ConcreteSecurity.countP_all_words,
+    Dsig.ConcreteSecurity.length_words]
+  have hq' : (2 * m + 1) ^ (2 * t) * 2 ^ (2 * (128 - g)) ≤ 2 ^ (e * t) * (2 * m) ^ (2 * t) := of_decide_eq_true hq
+  have sq (x t : Nat) : (x ^ 2) ^ t = (x ^ t) ^ 2 := by rw [← Nat.pow_mul, Nat.mul_comm, Nat.pow_mul]
+  have tw (x t : Nat) : x ^ (2 * t) = (x ^ t) ^ 2 := by rw [Nat.mul_comm, Nat.pow_mul]
+  have d2 : 2 ^ (2 * D) = (2 ^ D) ^ 2 := by rw [← Nat.pow_mul, Nat.mul_comm]
+  rw [d2] at hj
+  have hMpos : 0 < 2 * m := by omega
+  generalize hM : 2 * m = M at hj hq' hMpos
+  generalize hB : 2 ^ D = B at hj
+  have h1 := Nat.pow_le_pow_left hj t
+  rw [Nat.mul_pow, Nat.mul_pow, Nat.mul_pow, sq, sq, sq, sq] at h1
+  rw [tw, tw, tw, Nat.pow_mul] at hq'
+  have key : ∀ (A M Q P Er Dd : Nat), 0 < M → 0 < Er → A ^ 2 * M ^ 2 * Er ≤ Q ^ 2 * Dd ^ 2 →
+      Q ^ 2 * P ^ 2 ≤ Er * M ^ 2 → A * P ≤ Dd := by
+    intro A M Q P Er Dd hM hE h1 h2
+    have h3 : (A ^ 2 * P ^ 2) * (Er * M ^ 2) ≤ Dd ^ 2 * (Er * M ^ 2) :=
+      calc (A ^ 2 * P ^ 2) * (Er * M ^ 2) = (A ^ 2 * M ^ 2 * Er) * P ^ 2 := by ac_rfl
+        _ ≤ (Q ^ 2 * Dd ^ 2) * P ^ 2 := Nat.mul_le_mul_right _ h1
+        _ = Dd ^ 2 * (Q ^ 2 * P ^ 2) := by ac_rfl
+        _ ≤ Dd ^ 2 * (Er * M ^ 2) := Nat.mul_le_mul_left _ h2
+    have h4 := Nat.le_of_mul_le_mul_right h3 (Nat.mul_pos hE (Nat.pow_pos hM))
+    rw [← Nat.mul_pow] at h4
+    exact (Nat.pow_le_pow_iff_left (by decide)).mp h4
+  have h4 : a ^ t * 2 ^ (128 - g) ≤ B ^ t :=
+    key _ _ _ _ _ _ (Nat.pow_pos hMpos) (Nat.pow_pos (Nat.pow_pos (by decide))) h1 hq'
+  have hc : (List.range B).countP good ^ t ≤ a ^ t := by rw [← hB]; exact Nat.pow_le_pow_left ha t
+  have e128 : 2 ^ 128 = 2 ^ (128 - g) * 2 ^ g := by rw [← Nat.pow_add, Nat.sub_add_cancel hg]
+  rw [e128, ← Nat.mul_assoc, Nat.mul_comm (2 ^ g)]
+  exact Nat.mul_le_mul_right _ (Nat.le_trans (Nat.mul_le_mul_right _ hc) h4)
+
+open SolanaLift.LastProof in
+/-- The fold term is at most `2^-128` of `|E| = p^6`, by `foldOk`. -/
+theorem fold_term (D e m : Nat) (h : foldOk D e m = true) :
+    2 ^ 128 * (2 ^ D * (2 * m + 1) ^ 3 * 2 ^ e + 9 * m * 2 ^ e) ≤ 3 * prime ^ 6 := by
+  simpa [foldOk] using h
+
+open SolanaLift.LastProof in
+/-- The separation terms, together, are at most `2^-128` of `|E|`, by `separateOk`. -/
+theorem sep_term (dim e m t : Nat) (h : separateOk dim e m t = true) :
+    2 ^ 128 * ((m * 2 ^ e) ^ 2 * 2 ^ dim + m * 2 ^ e * (t + 2)) ≤ prime ^ 6 := by
+  simpa [separateOk] using h
+
+open SolanaLift.LastProof in
+/-- **Every round of every plan has a list parameter at which its three terms are within `2^-128`.** -/
+theorem plans_terms (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.length) :
+    ∃ m, 3 ≤ m ∧ queriesOk ((p.rounds[i]!).D - (p.n - p.bound (i + 1))) m (p.rounds[i]!).t p.grind = true ∧
+      foldOk (p.rounds[i]!).D ((p.rounds[i]!).D - (p.n - p.bound (i + 1))) m = true ∧
+      separateOk (p.n - p.bound (i + 1) + (p.rounds[i]!).k) ((p.rounds[i]!).D - (p.n - p.bound (i + 1))) m
+        (p.rounds[i]!).t = true := by
+  have hs : p.sound = true := List.all_eq_true.mp plans_sound p hp
+  unfold Plan.sound at hs
+  rw [Bool.and_eq_true, List.all_eq_true] at hs
+  have hr := hs.2 i (List.mem_range.mpr hi)
+  simp only [Plan.roundOk, Bool.and_eq_true, List.any_eq_true, List.mem_range] at hr
+  obtain ⟨_, j, hj, h⟩ := hr
+  exact ⟨j + 3, by omega, h.1.1, h.1.2, h.2⟩
+
+/-! ## What the opening gives `AcceptsH` -/
+
+section Use
+
+variable {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
+
+open SolanaLift.LastProof in
+/-- **The opening proves what `AcceptsH` takes as true of the table.** Under `OpeningSound`, an opening of the combined claim
+(`combine γ (valuesH …)`) with the weight `weightH` that the program accepts proves `AcceptsH`'s `opened` of a table close
+to the first word, or drew a bad coin, or the trees had a collision. -/
+theorem opened_of_opening (p : Plan) (S : List E) (root : Nat → E) (ms : Nat → Nat) (collision : Prop)
+    (H : OpeningSound p S root ms collision) {k nch : Nat} {pub : Nat → Limbs} {cols : Option (Nat × Nat)} {c : CoinsH E}
+    (sent : SentH E) (hf : Fits k nch cols c) (hn : p.n = 11 + k) (f0 : Nat → List E) :
+    collision ∨ ∃ bad : Nat → List (Msg E × Coin E) → Msg E → Coin E → Bool,
+      (∀ i pre m, i < (phases p).length → PhaseBound p S ms ((phases p)[i]!) (bad i pre m)) ∧
+      ∀ tr, accepts p root f0 (weightH k nch cols c) (combine c.gamma (valuesH nch pub cols c sent)) tr = true →
+        (∃ T, Close p root (ms 0) f0 T ∧
+          combine c.gamma (valuesH nch pub cols c sent) = combine c.gamma (truthsH k nch T cols c)) ∨
+        ∃ i, ∃ h : i < tr.length, bad i (tr.take i) (tr[i]'h).1 (tr[i]'h).2 = true := by
+  by_cases hc : collision
+  · exact .inl hc
+  · right
+    obtain ⟨bad, hacc, hb⟩ := H hc f0 (weightH k nch cols c) (combine c.gamma (valuesH nch pub cols c sent))
+    refine ⟨bad, hb, fun tr ht => ?_⟩
+    rcases hacc tr ht with ⟨T, hT, hw⟩ | hbad
+    · refine .inl ⟨T, hT, ?_⟩
+      rw [opened_iff sent hf T, ← hn]
+      exact hw.symm
+    · exact .inr hbad
+
+end Use
+
+end SolanaLift.LastProof.Opening
+
+#assert_std_axioms SolanaLift.LastProof.Opening.query_term SolanaLift.LastProof.Opening.fold_term
+  SolanaLift.LastProof.Opening.sep_term SolanaLift.LastProof.Opening.plans_terms SolanaLift.LastProof.Opening.opened_of_opening
