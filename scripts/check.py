@@ -56,7 +56,7 @@ From a checkout of trjitt the same command (by its path here) checks that reposi
 `run '<command>'` in its tree.
 
   scripts/check.py rules                give the desk this file, after a trial of it; tickets in line take it up
-  scripts/check.py deploy | stop [trjitt | locke]        install this on hbox and (re)start the follower; stop it by its PID file
+  scripts/check.py deploy | stop [trjitt | second]       install this on hbox and (re)start the follower; stop it by its PID file
 """
 import base64
 import concurrent.futures as cf
@@ -84,10 +84,10 @@ import integrator as I
 
 # Two machines serve. hbox has root, snapshots, both trees. The second is somebody's desktop: everything stays in one
 # directory of a user without root, there is a Rust tree alone, and it is fed from the Mac, so that no key of ours is there.
-POOL = Path("/home/locke/ember-pool")
-SECOND = POOL.is_dir()
-BASES = {"hbox": Path("/home/hbox/lanes/dww-check"), "locke": POOL / "check"}
-BASE = BASES["locke" if SECOND else "hbox"]
+# Whose it is and how to reach it is in SECOND_AT, which is not in this repository, and no question goes there without that.
+POOL = next((p for p in Path(__file__).resolve().parents if p.name == "ember-pool"), None)
+SECOND = POOL is not None
+BASE = POOL / "check" if SECOND else Path("/home/hbox/lanes/dww-check")
 if SECOND:
     I.ROOT, I.LOOP, I.ARTS, I.SBF = BASE, BASE / "loop", BASE / "artifacts", BASE / "sbf"
 CODE = BASE / "code"
@@ -128,7 +128,7 @@ def wipe(d):
 
 def tool_env():
     if SECOND:
-        return {"HOME": "/home/locke", "USER": "locke", "LANG": "C.UTF-8", "TERM": "dumb", "RUSTUP_HOME": str(POOL / "rustup"), "CARGO_HOME": str(POOL / "cargo"), "ELAN_HOME": str(POOL / "elan"),
+        return {"HOME": str(POOL.parent), "USER": POOL.parent.name, "LANG": "C.UTF-8", "TERM": "dumb", "RUSTUP_HOME": str(POOL / "rustup"), "CARGO_HOME": str(POOL / "cargo"), "ELAN_HOME": str(POOL / "elan"),
                 "PATH": f"{BASE}/bin:{POOL}/elan/bin:{POOL}/cargo/bin:/usr/local/bin:/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"} \
             | I.BUILD_ENV | {"CARGO_INCREMENTAL": "1", "CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(I.SBF / "current")
     h = "/home/hbox"
@@ -398,6 +398,13 @@ def follow_log(tid, over):
         time.sleep(0 if last else 0.3)
 
 
+def built(proj, f):
+    """Whether Lake has built the module of the file `f` in the project at `proj`: a target reaches it. Its trace is under the module's name, which is the file's below some source
+    directory. A file that no target has reached since the tree was made has none."""
+    parts = Path(f).with_suffix(".trace").parts
+    return any((proj / ".lake/build/lib/lean").joinpath(*parts[n:]).exists() for n in range(len(parts)))
+
+
 def observed(req, mine):
     """What the cycle already knows about a question the caller's files do not touch: (status, commit, when, remark), or
     "soon" when the build of the tip that will answer it is on its way, or None when only a run can tell."""
@@ -424,7 +431,7 @@ def observed(req, mine):
             st = known.get("lean", {}).get(proj)
             deps = proj is not None and I.lean_deps(js[-1].with_suffix("") / "src", proj)
             if not st or st["status"] != "green" or any(I.under(p, deps) for p in mine) or I.changed(st["commit"], tip) is None \
-                    or any(I.under(p, deps) for p in I.changed(st["commit"], tip)):
+                    or any(I.under(p, deps) for p in I.changed(st["commit"], tip)) or not built(js[-1].with_suffix("") / "src" / proj, f[len(proj) + 1:]):
                 return None
         return "green", st["commit"], known["at"], ""
     except (KeyError, RuntimeError, IndexError):
@@ -671,7 +678,7 @@ def wait_turn(v, req, lock):
                       f"{max(1, round(left / here / 60))} min, then about {max(1, round(req['est'] / 60))} to run. Keeps its place for {KEEP_S // 60} min if you leave: ask the same again to come back to it", flush=True)
                 if left / here > 900:
                     print("check: that is long. With --later the answer comes on the bus while you go on. What is pushed is tested soonest: `check.py test <crate> <filters>` without --with asks the "
-                          "integrator on forge. A build of your own: ~/swarm/bin/on-locke. Not the Mac: ember works there.", flush=True)
+                          "integrator on forge. A build of your own: ~/swarm/RULES.md says where. Not the Mac: ember works there.", flush=True)
         time.sleep(1.5)
 
 
@@ -838,6 +845,7 @@ def commands(req, src):
 
 
 BUILT = []                                                    # cargo compiled something in this attempt
+PASSED = re.compile(rb"test result: \w+\. (\d+) passed; (\d+) failed")
 
 
 def pass_on(pipe, src, cwd, lost, keep=None):
@@ -849,6 +857,8 @@ def pass_on(pipe, src, cwd, lost, keep=None):
             BUILT.append("built")
         if re.match(rb"running \d+ tests?$", b.strip()):
             BUILT.append("ran")
+        if (m := PASSED.match(b)) and int(m[1]) + int(m[2]):
+            BUILT.append("ended")
         if re.search(rb"\(signal: (9|15), SIG|exited with code (137|143)", b):
             BUILT.append("killed")                            # by the machine, for memory: no verdict on the code
         if b.startswith(b"error: failed to cache artifact"):
@@ -925,6 +935,9 @@ def work(v):
             head, behind = tip()
             res |= {"status": "green" if rc == 0 else "timeout" if rc == 124 else "red", "rc": rc if rc > 0 else 128 - rc, "commit": at, "behind": None if req["at"] else behind}
             res["lost"] = sorted(lost)
+            if res["status"] == "green" and req["do"] == "test" and "ran" in BUILT and "ended" not in BUILT:
+                res |= {"status": "no-test-matched", "rc": 1, "note": f"no test ran: nothing in {' '.join(req['crate'] + req['target'])} that is not ignored has {' or '.join(req['filters'])} in its name"}
+                break
             if res["status"] == "green" and req["do"] in ("cargo", "test") and res["laid"] and "built" not in BUILT:
                 res["note"] = ("NOTHING WAS COMPILED: none of your files is part of what this checks, so the answer is main's, not yours"
                                    + (" (a #[cfg(test)] module needs `test`, or `cargo <crate> --tests`)" if req["do"] == "cargo" else ""))
@@ -1469,12 +1482,18 @@ SSH = ["ssh", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "
 BUS = Path.home() / ".dww-xbus"
 
 
-HOSTS = {"hbox": [*SSH, f"python3 -I {BASES['hbox']}/code/check.py"],
-         "locke": ["ssh", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "LogLevel=ERROR", "locke@192.168.50.2", f"wsl -d Ubuntu -- python3 -I {BASES['locke']}/code/check.py"]}
+HOSTS = {"hbox": [*SSH, f"python3 -I {BASE}/code/check.py"]}
+# {"ssh": the login there, "in": what enters the system with the trees, "at": their directory}. Without the file hbox is alone.
+SECOND_AT = Path.home() / "swarm/check-second.json"
+if sys.platform == "darwin" and SECOND_AT.exists():     # who asks is on the Mac
+    THERE = json.loads(SECOND_AT.read_text())
+    HOSTS["second"] = ["ssh", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "LogLevel=ERROR", THERE["ssh"], f"{THERE['in']} python3 -I {THERE['at']}/code/check.py"]
 
 
 def on(host, *args, **kw):
     """One command of the desk on a machine; its arguments are plain words."""
+    if host not in HOSTS:
+        sys.exit(f"check: there is no {host} machine: {SECOND_AT} would say where")
     return subprocess.run([*HOSTS[host][:-1], " ".join([HOSTS[host][-1], *args])], **kw)
 
 
@@ -1508,16 +1527,18 @@ def choose(req):
     q = base64.b64encode(json.dumps({k: req[k] for k in ("do", "crate", "target", "args", "filters", "files", "cmd", "limit", "lane", "after")}).encode()).decode()
     with cf.ThreadPoolExecutor(2) as ex:
         def one(h):
+            if h not in HOSTS:
+                return None
             try:
                 return json.loads(on(h, "_quote", q, capture_output=True, text=True, timeout=12).stdout)
             except (subprocess.TimeoutExpired, ValueError):
                 return None
-        a, b = ex.map(one, ("hbox", "locke"))
+        a, b = ex.map(one, ("hbox", "second"))
     if req.get("moving"):
-        return "locke" if b and b["wait"] == 0 else "hbox"
+        return "second" if b and b["wait"] == 0 else "hbox"
     if not b or b["wait"] > 1e8 or a and a["mine"]:
         return "hbox"
-    return "locke" if not a or b["mine"] or a["wait"] > b["wait"] + 45 else "hbox"
+    return "second" if not a or b["mine"] or a["wait"] > b["wait"] + 45 else "hbox"
 
 
 FED = BUS / "checks/fed"                                      # what the second machine has been given
@@ -1555,7 +1576,7 @@ def feed_once():
         return subprocess.run(["git", *a], cwd=root, capture_output=True, **kw)
     git("fetch", "-q", "origin", "main")
     tip = git("rev-parse", "refs/remotes/origin/main", text=True).stdout.strip()
-    has = on("locke", "_head", capture_output=True, text=True, timeout=60).stdout.strip()
+    has = on("second", "_head", capture_output=True, text=True, timeout=60).stdout.strip()
     if not has:
         return "does not answer"
     FED.mkdir(parents=True, exist_ok=True)
@@ -1581,7 +1602,7 @@ def feed_once():
         send_.append((b, "in/bundle"))
     if not send_:
         return ""
-    p = subprocess.Popen([*HOSTS["locke"][:-1], f"{HOSTS['locke'][-1]} _feed"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    p = subprocess.Popen([*HOSTS["second"][:-1], f"{HOSTS['second'][-1]} _feed"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     with tarfile.open(fileobj=p.stdin, mode="w|") as t:
         for f, k in send_:
             t.add(f, arcname=k)
@@ -1810,7 +1831,7 @@ def send(req, data):
             time.sleep(random.uniform(35, 65))
             if p.poll() is not None:
                 return
-            if waits.is_set() and choose(req | {"moving": True}) == "locke" and waits.is_set():
+            if waits.is_set() and choose(req | {"moving": True}) == "second" and waits.is_set():
                 moved.set()
                 p.terminate()
                 return
@@ -1832,7 +1853,7 @@ def send(req, data):
         p.wait()
         if moved.is_set():
             print("check: the second machine is free, so this goes there", flush=True)
-            return send(req | {"host": "locke"}, data)
+            return send(req | {"host": "second"}, data)
         if p.returncode == 255 and req.get("tries", 0) < 20:    # the connection, not the check
             print("check: the connection dropped; asking again, which takes up the same place or its answer", flush=True)
             time.sleep(20)
@@ -1882,17 +1903,18 @@ def trial():
     test = {"do": "test", "crate": ["-p", "dsig-field"], "target": ["--lib"]}
     ps = [ask_it("trial-wait", do="run", cmd="echo trial-$((40+2))"),
           ask_it("trial-a", [(d + "duplex.rs", once)], filters=["duplex"], **test), ask_it("trial-b", [(d + "merkle.rs", once)], filters=["merkle"], **test),
-          ask_it("trial-c", [(d + "dcbor.rs", once + b"pub fn no() -> u8 { \"x\" }\n")], filters=["dcbor"], **test)]
+          ask_it("trial-c", [(d + "dcbor.rs", once + b"pub fn no() -> u8 { \"x\" }\n")], filters=["dcbor"], **test),
+          ask_it("trial-d", [(d + "duplex.rs", once)], filters=["no_test_has_this_name"], **test)]
     time.sleep(4)                                             # they are held in line for 8 s, and resumed in between
     os.utime(CODE / "check.py")
-    with cf.ThreadPoolExecutor(4) as ex:
+    with cf.ThreadPoolExecutor(len(ps)) as ex:
         outs = [o.decode() for o in ex.map(lambda p: p.stdout.read(), ps)]
     rcs = [p.wait() for p in ps]
     p = ask_it("trial-a", [(d + "duplex.rs", once)], filters=["duplex"], **test)      # a repeat has the answer it had
     outs.append(p.stdout.read().decode())
     ok = rcs[0] == 0 and all(x in outs[0] for x in ("trial-42", "in line", "resumed")) and rcs[1] == rcs[2] == 0 and rcs[3] != 0 \
         and "error[E0308]" in outs[3] and sum("of your tests passed" in o for o in outs[1:3]) == 2 \
-        and "asked exactly this" in outs[4] and "of your tests passed" in outs[4] and p.wait() == 0
+        and rcs[4] != 0 and "no-test-matched" in outs[4] and "asked exactly this" in outs[5] and "of your tests passed" in outs[5] and p.wait() == 0
     out = "\n----\n".join(o[-1800:] for o in outs)
     print("trial: " + ("good" if ok else "FAILED\n" + out))
     return 0 if ok else 1
@@ -1913,14 +1935,16 @@ def start():
 
 def deploy(repo=""):
     here, w = Path(__file__).resolve().parent, BASE / repo
-    if repo == "locke":
+    if repo == "second":
         subprocess.run(["uvx", "ruff", "check", "--quiet", "--select", "F821,F811,E9", str(here / "check.py")], check=True)
         tar = subprocess.run(["tar", "-C", str(here), "-cf", "-", "check.py", "integrator.py"], capture_output=True, check=True, env=dict(os.environ, COPYFILE_DISABLE="1")).stdout
-        cmd = HOSTS["locke"][:-1]
-        subprocess.run([*cmd, f"wsl -d Ubuntu -- mkdir -p {BASES['locke']}/code"], check=True)
-        subprocess.run([*cmd, f"wsl -d Ubuntu -- tar -xmf - -C {BASES['locke']}/code"], input=tar, check=True)
+        if repo not in HOSTS:
+            sys.exit(f"check: {SECOND_AT} would say where the second machine is")
+        cmd = HOSTS["second"][:-1]
+        subprocess.run([*cmd, f"{THERE['in']} mkdir -p {THERE['at']}/code"], check=True)
+        subprocess.run([*cmd, f"{THERE['in']} tar -xmf - -C {THERE['at']}/code"], input=tar, check=True)
         print(feed_once() or "it has the newest")
-        on("locke", "_start", check=True)
+        on("second", "_start", check=True)
         return
     subprocess.run([*SSH, f"mkdir -p {CODE} {BASE}/code.next {BASE}/bin {BASE}/.cargo {w}/logs/lean {w}/cache {w}/extra {w}/gens"], check=True)
     rules()
@@ -1955,12 +1979,12 @@ def setup():
 if __name__ == "__main__":
     cmd, more = sys.argv[1] if len(sys.argv) > 1 else "--help", sys.argv[2:]
     if cmd in ("show", "log", "critical"):
-        sys.exit(on("locke" if cmd == "show" and more and more[0].startswith("L") else "hbox", f"_{cmd}", *more).returncode)
+        sys.exit(on("second" if cmd == "show" and more and more[0].startswith("L") else "hbox", f"_{cmd}", *more).returncode)
     if "--later" in more:
         later([cmd, *(x for x in more if x != "--later")])
         sys.exit(0)
     if cmd == "status":
-        for h, r in (("hbox", ""), *(("hbox", o) for o in OTHERS), ("locke", "")):
+        for h, r in (("hbox", ""), *(("hbox", o) for o in OTHERS), *(("second", "") for _ in range("second" in HOSTS))):
             print(f"== {h} {r}", flush=True)
             on(h, "_status", r)
         sys.exit(0)
