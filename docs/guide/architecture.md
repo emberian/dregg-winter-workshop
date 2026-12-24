@@ -57,7 +57,7 @@ A third mode, `step-ledger-run`, has Solana run the batch's items itself. The pu
 
 ### The last proof
 
-A batch's proof is cheap to make and dear to check on Solana, because one product in its field takes 1,241 units there. The last proof is a second proof, over a prime field, that the first was checked. Its verifier is written in Lean as sBPF and took 2.53 million units in three calls for a batch of 28 actions, on a test machine. One real batch has settled by one, in a vault on a test machine and by a run by hand; no vault on a network has, and the deployed program has no instruction for it. See `docs/notes/last-proof.md`.
+A batch's proof is cheap to make and dear to check on Solana, because one product in its field takes 1,241 units there. The last proof is a second proof, over a prime field, that the first was checked. Its verifier is written in Lean as sBPF and took 2.53 million units in three calls for a batch of 28 actions, on a test machine. One real batch has settled by one, in a vault on a test machine and by a run by hand; no vault on a network has, and the deployed program has no instruction for it. What the verifier's checks give is proved (`accepted_verifier`); that the sBPF program computes those checks is tested and has no theorem. See `docs/notes/last-proof.md`.
 
 ## What is hidden, and by what
 

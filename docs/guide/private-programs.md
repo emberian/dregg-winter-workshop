@@ -88,7 +88,7 @@ Hiding is the default. `RV_MODE=transparent` makes a proof that shows its witnes
 
 It has the digest of the key, the output and the proof. It needs neither the ELF, the plan nor the input. `RvLift.Arx.registered_received` says what follows: on some private input the program halts with code 0 having written that output.
 
-It does not follow that the program is the one whose source you read. Build the guest yourself, derive the key, and compare digests.
+It does not follow that the program is the one whose source you read. Build the guest yourself, derive the key, and compare digests. Or build only the ELF and check the key that somebody gives you, with its plan and `guest.cert`: `$B/rv-key check $ELF plan key` searches for nothing, and `verifyKeyCert_halts` says what a key that passes means. Nobody has made a proof of that check yet, so a receiver who does neither trusts whoever published the key's digest.
 
 ## A picture from a secret seed
 
