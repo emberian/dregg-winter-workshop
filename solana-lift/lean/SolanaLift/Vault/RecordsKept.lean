@@ -9,9 +9,9 @@ import SolanaLift.Vault.World
 account of the transaction and of every other that there is.
 
 What it takes for granted of a run is `Setting`: that the runtime laid its input out whole, that no two accounts have one key, that a vault's addresses are as many as their numbers (`Addresses`), and that
-an account made at one of them was made under its name. Nothing of what a record says.
+an account made at one of them was made under its name; and that slots are far from the largest word (`Slots`). Nothing of what a record says.
 
-`unkept` is the list, computed from the program's table, of the instructions for which that is not proved.
+`EntriesKept.unkept` is the list, computed from the program's table, of the instructions for which that is not proved.
 -/
 
 namespace SolanaLift.Vault
@@ -101,7 +101,7 @@ theorem right_after (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat}
 /-- **A handler's books**, for the vault as account `v`. -/
 def Kept (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (K : List UInt8 → Nat → UInt64) (Q : Asked) (v : Nat) (s : Stm) : Prop :=
   ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → Setting S g g' c A D l v → progOf g D l ≠ Dg.zero →
-    ∀ {P : Port} {Bs : List (List Exit)} {rent slot now : Nat}, slot ≤ now → Tells S now → Since H Q N vault slot P → Mine P → Held P rent g (A v) → Right S K Q g g c A D l v P Bs →
+    ∀ {P : Port} {Bs : List (List Exit)} {rent slot now : Nat}, slot ≤ now → Tells S now → Since H Q N vault slot P → Mine P → Slots S P → Held P rent g (A v) → Right S K Q g g c A D l v P Bs →
       ∃ P' Bs' ps, (P' = P ∨ Acts H Q N vault now P ps P') ∧ Mine P' ∧ Held P' rent g' (A v) ∧ TagSame g g' ∧ Right S K Q g g' c A D l v P' Bs' ∧ Beside S K Q g c A D l v P P' Bs Bs'
 
 /-- A handler after which the port is what it was, or frozen, and which changes no record of the vault's. -/
@@ -110,7 +110,7 @@ theorem quiet_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.Nod
     (e : sweepsOf Ks J s k (fun who o => tidy Ks who (fun _ _ => false) o) = true)
     (port : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ {P : Port} {rent now : Nat}, Tells S now → Held P rent g (A v) →
       ∃ P' ps, (P' = P ∨ P' = ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩) ∧ (P' = P ∨ Acts H Q N vault now P ps P') ∧ Held P' rent g' (A v) ∧ TagSame g g') : Kept H N vault S K Q v s := by
-  intro g0 g g' c D l n A L B r st _ P Bs rent slot now _ clk _ mine hV right
+  intro g0 g g' c D l n A L B r st _ P Bs rent slot now _ clk _ mine _ hV right
   obtain ⟨P', ps, which, acts, held, tag⟩ := port B r clk hV
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H', -, -⟩ := sweepsOf_ok T Y B nd (count B r) e r
   have F : ∀ {k x}, Rec S K Q (progOf g D l) (keyOf_ g A v) P Bs k x → Rec S K Q (progOf g D l) (keyOf_ g A v) P' Bs k x := fun h => by
@@ -197,7 +197,7 @@ variable {H : Comp} {N : Native Unit} {vault : Dg}
 theorem returned_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.Nodup) (k0 : 0 ∈ Ks) (k1 : 1 ∈ Ks) {s : Stm} {k : Nat}
     (count : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ i ∈ Ks, i < c)
     (e : sweepsOf Ks (fun _ => []) s k (fun who o => backSays (who 0 + 1) (who 1 + 1) o && shutSays Ks who o) = true) : Kept H N vault S K Q 0 s := by
-  intro g0 g g' c D l n A L B r st nz P Bs rent slot now _ _ since mine hV right
+  intro g0 g g' c D l n A L B r st nz P Bs rent slot now _ _ since mine _ hV right
   have lt := count B r
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H', log, -⟩ := sweepsOf_ok T Y B nd lt e r
   simp only [shutSays, Bool.and_eq_true] at says
@@ -230,14 +230,8 @@ theorem crossing_reclaim_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault 
 
 end
 
-/-! ## What is left -/
-
-/-- The instructions whose books are proved. -/
+/-- The instructions whose books are proved here; `EntriesKept` has more, and the list of what is left (`unkept`). -/
 def booked : List Nat := [Life.opHandOff, Settle.opCheckSettle, Settle.opFlows, Life.opFreeze, Crossing.opReclaim]
-/-- Those that have a vault and whose books are not: of these `Fit` still takes for granted what the records say. -/
-def unkept : List Nat := (onVault.map (·.1)).filter fun op => !booked.contains op
-example : unkept = [Life.opDeposit, Settle.opSettle, Life.opClaim, Life.opReclaim, Life.opEscape, Life.opDepositClose, Life.opPost, OrderFill.opFill, OrderFill.opExpire, SealedQueue.opSeal, SealedQueue.opResolve,
-  Crossing.opTake, Crossing.opSeal, Crossing.opLand, Crossing.opEscape] := by decide
 
 #assert_std_axioms right_after quiet_kept hand_off_kept check_settle_kept flows_kept freeze_kept returned_kept crossing_reclaim_kept
 end

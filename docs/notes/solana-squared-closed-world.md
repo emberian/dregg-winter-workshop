@@ -20,7 +20,8 @@ these proofs take for granted of the other accounts they are given is the struct
 
 What the records say is being taken out of it. `Vault/Records` says what each account of the program at one of a vault's own addresses has to say of the port (`Rec`), and that an instruction of the model
 changes that for one address at most, or for two when an account comes home. `Vault/RecordsKept` proves of a handler's run that every account there is says the right thing afterwards (`Kept`). That is done for
-five of the twenty: the hand-over, the freeze, the check's flows and its settling, and giving back an account that no batch took. `unkept` is the list of the others, computed from the program's table. For
+nine of the twenty: the hand-over, the freeze, the check's flows and its settling, giving back an account that no batch took, and (`Vault/EntriesKept`) a deposit, a message, a sealed one and an account's second
+step down. `unkept` is the list of the others, computed from the program's table. For
 those `Fit` still says it. Beside the records it takes for granted that a check tells the exits it was told (`Told`), and it speaks of batches of a vault of entries alone: how one with a committee settles is not
 covered.
 
@@ -79,15 +80,18 @@ hand over the definitions, and the handlers' by running the program's text on sy
   `CHECK_OPEN`/`WRITE`/`CRANK`, `CLAIMS_*`, `STAKER_*`, `CERTIFY`, `MOVER` and those of tokens.
 * **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that nobody but the owner writes an account, as a premise of `Lives`. The second is a theorem of
   the runtime's specification (`Svm.SlotBank.commit_changed`) that is not joined to it.
-* **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. That a wallet's lamports fall only in a transaction that the
-  wallet signed is the runtime's to say, and nobody has proved it of `Svm`.
+* **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. That a wallet's lamports fall only in a transaction signed for
+  it is `SolanaLift.WalletSigns`, of the runtime's specification; it is not joined to `Agreed.program` yet.
 * **Accounts that stay in a frozen vault.** The model pays a shielded account's notes, each by a spend of it and once (`WindOut.Moves.note`,
   `NotesOut.a_frozen_vault_pays_every_note`, on `ShieldedFrozenExit`), and the accounts of an instance below that were made there (`Moves.below`); accounts that came
   down from Solana go home (`Moves.home`). The Rust program pays an account that was made below (`ESCAPE_BELOW`, `bridge.rs` `escape_below`): whole and once, by what
   its kind asks, where its holder signs for the instance. A treasury there is paid one update, and an account under a book's key there stays. The program that Lean
   writes has no instruction for an account below, and neither program has those for a note yet, so these stay until it does. No statement
-  and no program lets out an account under a keyset of ML-DSA devices or under a guarded wallet: L1 checks neither signature. And lamports sent to an address whose
-  account was not made yet: L1 pays a Solana account at its address, and nobody has a key for that one.
+  and no program lets out an account under a keyset of ML-DSA devices or under a guarded wallet: L1 checks neither signature. And lamports sent to an address of a key
+  (`Config.home`) whose account was not made yet. While the vault lives they are the key's: anybody can make the account, and `create` gives it what waits there. A frozen vault takes no action of the ledger. The
+  record there looks like a Solana account's, so `ESCAPE` pays it at that address, where nobody can sign, and whoever likes can send that. So the rule is: *lamports at an address of a key are the key's, made or
+  not*, and two things follow that are not built. A wallet shows such an address as one to pay to only when a settled batch has its account. And a frozen vault should pay what waits there to whom the key signs
+  for, shown what the address is made of (key, floor, first commitment, number), as it pays an account of that key; for `ESCAPE` cannot tell such an address from a wallet's.
 * **That a claim can always be shown.** A batch that takes an entry in leaves a claim that L1 has to establish within its limits. That it can, for every message that anybody can post, is tested and not proved.
 * **The node**, which has no definition in Lean: what it puts in a batch, when, and what it tells L1. Both defects of the settlement were there or in what it assumed. It also has no hand-over to a next
   committee: the keys of this one end after `max-seqs` batches, and with them the settlement.
