@@ -700,11 +700,23 @@ pub enum Unlanded {
     Refused(String),
     /// It may have landed, or may yet.
     Unanswered(String),
+    /// No block has it, and none can: its blockhash is too old.
+    Expired(String),
+}
+
+/// What became of a transaction that was sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Landed,
+    /// It is in a block and failed, or it is in none and can be in none any more.
+    Never,
+    /// It may land yet, or is in a block that is not confirmed.
+    Open,
 }
 
 impl std::fmt::Display for Unlanded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Unlanded::Refused(why) | Unlanded::Unanswered(why)) = self;
+        let (Unlanded::Refused(why) | Unlanded::Unanswered(why) | Unlanded::Expired(why)) = self;
         f.write_str(why)
     }
 }
@@ -731,6 +743,11 @@ pub trait L1Rpc: Send + Sync {
     fn latest_blockhash(&self) -> Result<Hash, String>;
     /// Send a transaction and wait until it is confirmed: the compute units it took, zero where the cluster does not say.
     fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded>;
+    /// What became of the transaction with this signature, whose blockhash was `hash`. An L1 in this process answers when it is sent one, and leaves none open.
+    fn fate(&self, signature: &str, hash: &Hash) -> Result<Fate, String> {
+        let _ = (signature, hash);
+        Ok(Fate::Open)
+    }
     /// Send transactions that may land in any order, all at once, and wait until a block has each, or until each is confirmed (`sure`). They are not tried out
     /// before they are sent, so each may count on what is in no confirmed block yet; and what only a block has may be gone with it. A refusal is a
     /// confirmed one, of any of them.
@@ -956,8 +973,9 @@ impl<R: L1Rpc> VaultClient<R> {
         bincode::serialize(&unsigned).map_err(|e| format!("a transaction: {e}"))
     }
 
-    /// Give lamports to somebody: `here` for their account of the ledger at `account`, and `above` to their address `to`. The transaction's signature.
-    pub fn give(&self, account: &Address, to: &Address, here: u64, above: u64) -> Result<String, Unlanded> {
+    /// Give lamports to somebody: `here` for their account of the ledger at `account`, and `above` to their address `to`. The transaction's signature. `sends` is told the
+    /// signature and the blockhash of each transaction before it is sent, and of several only the last can land.
+    pub fn give(&self, account: &Address, to: &Address, here: u64, above: u64, mut sends: impl FnMut(&str, &Hash) -> Result<(), &'static str>) -> Result<String, Unlanded> {
         let payer = self.payer().map_err(Unlanded::Refused)?;
         let who = Pubkey::new_from_array(*to);
         let next = || self.next_entry().map_err(Unlanded::Refused);
@@ -967,6 +985,7 @@ impl<R: L1Rpc> VaultClient<R> {
             let gift = solana_system_interface::instruction::transfer(&payer.pubkey(), &who, above);
             let blockhash = self.rpc.latest_blockhash().map_err(Unlanded::Refused)?;
             let tx = signed_tx(&[gift, deposit], &[payer], CALL_UNITS, blockhash).map_err(Unlanded::Refused)?;
+            sends(&tx.signatures[0].to_string(), &blockhash).map_err(|e| Unlanded::Refused(e.into()))?;
             match self.rpc.submit(&tx) {
                 Ok(_) => return Ok(tx.signatures[0].to_string()),
                 // Another entry took the number.
@@ -1891,7 +1910,7 @@ impl HttpRpc {
             }
             // Their blockhash was too old before this last look, and no block has them.
             if let Some(i) = unseen.first().filter(|_| expired) {
-                return Err(Unlanded::Unanswered(format!("transaction {} did not land before its blockhash was too old", signatures[*i])));
+                return Err(Unlanded::Expired(format!("transaction {} did not land before its blockhash was too old", signatures[*i])));
             }
             if let Some((bodies, hash)) = sent.filter(|_| !unseen.is_empty() && Instant::now() >= again) {
                 self.broadcast(&unseen.iter().map(|i| bodies[*i].as_str()).collect::<Vec<_>>());
@@ -1965,6 +1984,19 @@ impl L1Rpc for HttpRpc {
         let bytes = r["value"]["blockhash"].as_str().and_then(|s| bs58::decode(s).into_vec().ok());
         let hash: Option<[u8; 32]> = bytes.and_then(|b| b.try_into().ok());
         hash.map(Hash::new_from_array).ok_or_else(|| "getLatestBlockhash: not a blockhash".into())
+    }
+
+    fn fate(&self, signature: &str, hash: &Hash) -> Result<Fate, String> {
+        // First whether it can still land, then whether it did: the other way round it could land in between.
+        let valid = self.call("isBlockhashValid", json!([hash.to_string(), { "commitment": "confirmed" }]))?["value"].as_bool().ok_or("isBlockhashValid: neither")?;
+        let r = self.call("getSignatureStatuses", json!([[signature], { "searchTransactionHistory": true }]))?;
+        let s = r["value"].get(0).ok_or("getSignatureStatuses: not a status for each signature")?;
+        Ok(match s["confirmationStatus"].as_str() {
+            Some("confirmed" | "finalized") if s["err"].is_null() => Fate::Landed,
+            Some("confirmed" | "finalized") => Fate::Never,
+            None if s.is_null() && !valid => Fate::Never,
+            _ => Fate::Open,
+        })
     }
 
     fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {

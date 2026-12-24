@@ -19,8 +19,9 @@
 //! **Claims.** `POST /credentials/claim` pays what the ledger owes under the tag of a credential ([`crate::doors`]). The ledger takes a claim once a day from each credential and has
 //! written down whom it names. This process asks its node for that, and pays each tag once.
 //!
-//! What it paid is in a file, a line each, that is read at the start: so a restart pays nobody twice. A line has the account that was paid, or the tag of the
-//! credential on that day.
+//! What it paid is in a file that is read at the start: so a restart pays nobody twice. A payment has a line before it is made, with its time and the account that is paid, or the
+//! tag of the credential on that day. `sent` and `paid` lines say which transaction it is and that L1 has it, and a time of 0 strikes the payment out. Between `sent` and either of
+//! those it is open: it uses its place in the day, and L1 is asked about it ([`Faucet::settle`]) until it has it or never can.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -37,10 +38,11 @@ use hyper::{Method, Request, StatusCode};
 use panzk_zkvm::solana_squared::credentials::Refused;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use solana_hash::Hash;
 
 use crate::config::{NetworkManifest, decode_hex_exact};
 use crate::credentials::Owed;
-use crate::l1::{L1Adapter as _, SolanaRpcL1Client, Unlanded};
+use crate::l1::{Fate, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, Unlanded};
 use crate::net::{Reply, refuse, reply};
 
 /// Kept for the fees of the faucet itself.
@@ -109,6 +111,8 @@ struct Paid {
     file: File,
     to: HashMap<[u8; 32], u64>,
     lately: VecDeque<u64>,
+    /// Payments that were sent, and L1 has not said what became of them: signature and blockhash.
+    open: HashMap<[u8; 32], (String, Hash)>,
 }
 
 impl Paid {
@@ -125,16 +129,35 @@ impl Paid {
             cut().map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let text = &text[..whole];
-        let mut to = HashMap::new();
+        let (mut to, mut open) = (HashMap::new(), HashMap::new());
         for l in text.lines() {
-            let (at, who) = l.split_once(' ').ok_or_else(|| format!("{}: a line that is no payment", path.display()))?;
-            let (at, who) = (at.parse::<u64>().map_err(|e| format!("a payment: {e}"))?, decode_hex_exact("a payment", who)?);
-            if at == 0 { to.remove(&who) } else { to.insert(who, at) };
+            let no = || format!("{}: a line that is no payment", path.display());
+            let mut words = l.split(' ');
+            let (what, who) = (words.next().ok_or_else(no)?, decode_hex_exact::<32>("a payment", words.next().ok_or_else(no)?)?);
+            match what {
+                "sent" => {
+                    let (signature, hash) = (words.next().ok_or_else(no)?, words.next().and_then(|h| h.parse::<Hash>().ok()).ok_or_else(no)?);
+                    open.insert(who, (signature.to_string(), hash));
+                }
+                "paid" => drop(open.remove(&who)),
+                at => {
+                    let at = at.parse::<u64>().map_err(|e| format!("a payment: {e}"))?;
+                    open.remove(&who);
+                    if at == 0 { to.remove(&who) } else { to.insert(who, at) };
+                }
+            }
+            if words.next().is_some() {
+                return Err(no());
+            }
         }
         let mut lately: Vec<u64> = to.values().copied().collect();
         lately.sort_unstable();
         let file = OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Paid { file, to, lately: lately.into() })
+        Ok(Paid { file, to, lately: lately.into(), open })
+    }
+
+    fn write(&mut self, line: &str) -> Result<(), &'static str> {
+        writeln!(self.file, "{line}").and_then(|()| self.file.sync_data()).map_err(|_| "the faucet cannot write")
     }
 
     /// Payments that this day still has.
@@ -145,25 +168,47 @@ impl Paid {
         daily.saturating_sub(self.lately.len())
     }
 
-    /// Write a payment down before it is made, so that none is made twice.
-    fn begin(&mut self, who: [u8; 32], daily: usize, now: u64) -> Result<(), &'static str> {
-        if self.to.contains_key(&who) {
+    /// Whether a payment can be made.
+    fn may(&mut self, who: &[u8; 32], daily: usize, now: u64) -> Result<(), &'static str> {
+        if self.to.contains_key(who) {
             return Err("the faucet has paid this account");
         }
         if self.left(daily, now) == 0 {
             return Err("the faucet has paid all it may today: come back tomorrow");
         }
-        writeln!(self.file, "{now} {}", hex::encode(who)).and_then(|()| self.file.sync_data()).map_err(|_| "the faucet cannot write")?;
+        Ok(())
+    }
+
+    /// Write a payment down before it is made, so that none is made twice.
+    fn begin(&mut self, who: [u8; 32], daily: usize, now: u64) -> Result<(), &'static str> {
+        self.may(&who, daily, now)?;
+        self.write(&format!("{now} {}", hex::encode(who)))?;
         self.to.insert(who, now);
         self.lately.push_back(now);
         Ok(())
     }
 
+    /// The transaction that pays `who`, before it is sent.
+    fn sends(&mut self, who: [u8; 32], signature: &str, hash: &Hash) -> Result<(), &'static str> {
+        self.write(&format!("sent {} {signature} {hash}", hex::encode(who)))?;
+        self.open.insert(who, (signature.into(), *hash));
+        Ok(())
+    }
+
+    /// L1 has the payment.
+    fn done(&mut self, who: [u8; 32]) {
+        if self.write(&format!("paid {}", hex::encode(who))).is_ok() {
+            self.open.remove(&who);
+        }
+    }
+
     /// Strike out a payment that L1 will never have.
     fn undo(&mut self, who: [u8; 32]) {
-        if writeln!(self.file, "0 {}", hex::encode(who)).and_then(|()| self.file.sync_data()).is_ok() {
-            self.to.remove(&who);
-            self.lately.pop_back();
+        if self.write(&format!("0 {}", hex::encode(who))).is_ok() {
+            self.open.remove(&who);
+            if let Some(i) = self.to.remove(&who).and_then(|at| self.lately.iter().position(|t| *t == at)) {
+                self.lately.remove(i);
+            }
         }
     }
 }
@@ -239,6 +284,9 @@ impl Faucet {
     /// Pay the account `who`, and `above` lamports to `to` on L1, unless something was paid under `mark` before: then the answer is `twice`.
     fn once(&self, mark: [u8; 32], twice: &str, who: [u8; 32], to: [u8; 32], above: u64) -> Result<Value, String> {
         let _one = self.pays.lock().unwrap_or_else(|e| e.into_inner());
+        if self.settle(mark) == Fate::Open {
+            return Err("this payment was sent, and Solana has not said yet whether it has it: ask again in a minute".into());
+        }
         if self.paid().to.contains_key(&mark) {
             return Err(twice.into());
         }
@@ -248,15 +296,47 @@ impl Faucet {
         if self.l1.balance(&self.me)? < self.o.here + above + FLOOR {
             return Err("the faucet is empty".into());
         }
-        self.paid().begin(mark, self.o.daily, now())?;
-        let signature = self.l1.give(&who, &to, self.o.here, above).map_err(|e| match e {
-            Unlanded::Refused(e) => {
+        self.paid().may(&mark, self.o.daily, now())?;
+        let sends = |signature: &str, hash: &Hash| {
+            let mut paid = self.paid();
+            if !paid.to.contains_key(&mark) {
+                paid.begin(mark, self.o.daily, now())?;
+            }
+            paid.sends(mark, signature, hash)
+        };
+        let signature = self.l1.give(&who, &to, self.o.here, above, sends).map_err(|e| match e {
+            Unlanded::Refused(e) | Unlanded::Expired(e) => {
                 self.paid().undo(mark);
-                format!("Solana did not take the payment: {e}")
+                format!("Solana did not take the payment, and you may ask again: {e}")
             }
             Unlanded::Unanswered(e) => format!("Solana has not said that it took the payment, and it still may: {e}"),
         })?;
+        self.paid().done(mark);
         Ok(json!({ "signature": signature, "lamports": self.o.here.to_string(), "above": above.to_string() }))
+    }
+
+    /// Ask L1 what became of the payment under `mark`, where that is open, and write it down. A payment that is not open has landed, or was never made. One at a time with [`Self::once`].
+    fn settle(&self, mark: [u8; 32]) -> Fate {
+        let Some((signature, hash)) = self.paid().open.get(&mark).cloned() else { return Fate::Landed };
+        let fate = self.l1.rpc.fate(&signature, &hash).unwrap_or(Fate::Open);
+        match fate {
+            Fate::Landed => self.paid().done(mark),
+            Fate::Never => self.paid().undo(mark),
+            Fate::Open => {}
+        }
+        fate
+    }
+
+    /// Settle every open payment, once a minute, for as long as the process runs.
+    fn settles(&self) {
+        loop {
+            let open: Vec<_> = self.paid().open.keys().copied().collect();
+            for mark in open {
+                let _one = self.pays.lock().unwrap_or_else(|e| e.into_inner());
+                self.settle(mark);
+            }
+            std::thread::sleep(Duration::from_secs(60));
+        }
     }
 
     /// The deposit that `body` asks to sign: `lamports` into the account `to`.
@@ -407,6 +487,8 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     let f = Arc::new(Faucet { l1, node, me, icon, o, paid: Mutex::new(paid), pays: Mutex::new(()), calls: Mutex::default() });
     let pays = f.clone();
     std::thread::Builder::new().name("pays-out".into()).spawn(move || pays.pays_out()).map_err(|e| e.to_string())?;
+    let settles = f.clone();
+    std::thread::Builder::new().name("settles".into()).spawn(move || settles.settles()).map_err(|e| e.to_string())?;
     crate::front::listen(listener, 64, move |_, req| f.clone().serve(req)).await;
     Ok(())
 }
@@ -467,6 +549,17 @@ mod tests {
             let mut p = Paid::open(&path).unwrap();
             assert!(p.begin([1; 32], 9, 1_008 + DAY).is_err() && std::fs::read(&path).unwrap() == kept);
         }
+        // One that was sent is open, over a restart, until L1 has it or never will.
+        let hash = Hash::new_from_array([9; 32]);
+        p.sends([2; 32], "a signature", &hash).unwrap();
+        p.sends([3; 32], "another", &hash).unwrap();
+        p.done([3; 32]);
+        let mut p = Paid::open(&path).unwrap();
+        assert_eq!(p.open, HashMap::from([([2; 32], ("a signature".into(), hash))]));
+        // The day gets back the place of the payment that is struck out, and not the last one's.
+        p.undo([2; 32]);
+        assert_eq!((p.lately.clone().into_iter().collect::<Vec<_>>(), p.open.len()), (vec![1_000, 1_000 + DAY], 0));
+        assert!(Paid::open(&path).unwrap().to.contains_key(&[3; 32]));
         std::fs::write(&path, "nonsense\n").unwrap();
         assert!(Paid::open(&path).is_err());
     }

@@ -99,12 +99,28 @@ fn many_go_out_at_once_and_each_is_sent_until_it_is_in_a_block() {
 
 /// It is not refused: a client that took it for that would go on as if the batch could not settle.
 #[test]
-fn one_whose_blockhash_is_too_old_is_unanswered() {
+fn one_whose_blockhash_is_too_old_has_expired() {
     let (url, _) = cluster(usize::MAX);
     let begun = Instant::now();
     let r = HttpRpc::new(url).submit(&transaction());
-    assert!(matches!(&r, Err(Unlanded::Unanswered(why)) if why.contains("too old")), "{r:?}");
+    assert!(matches!(&r, Err(Unlanded::Expired(why)) if why.contains("too old")), "{r:?}");
     assert!(begun.elapsed() < CONFIRM_WITHIN / 2);
+}
+
+/// Of a cluster on which no blockhash is good any more: what is in no block never will be.
+#[test]
+fn what_became_of_a_transaction_is_asked_later() {
+    let (tx, bad) = (transaction(), of_lamports(BAD));
+    let fate = |rpc: &HttpRpc, tx: &VersionedTransaction| rpc.fate(&tx.signatures[0].to_string(), tx.message.recent_blockhash()).unwrap();
+    let rpc = HttpRpc::new(cluster(1).0);
+    assert_eq!(fate(&rpc, &tx), Fate::Never);
+    rpc.submit(&tx).unwrap();
+    rpc.submit(&bad).unwrap_err();
+    assert_eq!((fate(&rpc, &tx), fate(&rpc, &bad)), (Fate::Landed, Fate::Never));
+    // In a block that may still go it is open, whatever its blockhash.
+    let rpc = HttpRpc::new(cluster_of(1, "processed").0);
+    rpc.submit_all(std::slice::from_ref(&tx), false).unwrap();
+    assert_eq!(fate(&rpc, &tx), Fate::Open);
 }
 
 #[test]

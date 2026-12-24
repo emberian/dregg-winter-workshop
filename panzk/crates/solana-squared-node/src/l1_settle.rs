@@ -3,7 +3,7 @@
 //!
 //! What follows what is decided by [`program`], which is made from `activities/Settlement.lean`; that file has what holds of it however
 //! often it is interrupted. Here is what each operation asks of L1 or does there. An operation answers yes or no only when L1 did: a
-//! transaction or a read without an answer ends the attempt ([`Unlanded::Unanswered`]) and leaves the account of the work as it is, for the next one.
+//! transaction or a read without an answer ends the attempt ([`Unlanded::Unanswered`], [`Unlanded::Expired`]) and leaves the account of the work as it is, for the next one.
 //!
 //! A proof goes to L1 all at once: its pieces may land in any order, and so may the calls that check them, each of which goes on from whichever ran before it
 //! (`dsig_solana_wire::semvm::pieces`). So these wait for a block to have them and no longer. What is waited for until it is confirmed is the settlement, which
@@ -313,7 +313,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                 Ok(true)
             }
             Err(Unlanded::Refused(why)) => self.no(why),
-            Err(Unlanded::Unanswered(why)) => Err(why),
+            Err(Unlanded::Unanswered(why) | Unlanded::Expired(why)) => Err(why),
         }
     }
 
@@ -336,7 +336,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                 Ok(true)
             }
             Err(Unlanded::Refused(why)) => self.no(why),
-            Err(Unlanded::Unanswered(why)) => Err(why),
+            Err(Unlanded::Unanswered(why) | Unlanded::Expired(why)) => Err(why),
         }
     }
 
