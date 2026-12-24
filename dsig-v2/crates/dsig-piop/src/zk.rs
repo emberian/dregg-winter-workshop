@@ -3617,6 +3617,18 @@ mod tests {
         }
     }
 
+    /// What the channel reads of a group is what it reads of its terms one by one: `N / D` is the sum of the `w_i n_i / d_i`, each with an inverse of its own.
+    #[test]
+    fn a_group_is_the_sum_of_its_terms() {
+        let mut rng = XofRng::from_seed([23; 32]);
+        for k in 1..=PSI_GROUP_MAX {
+            let leaves: Vec<_> = (0..k).map(|_| (rng.ext5(), (rng.ext5(), rng.ext5()))).collect();
+            let one_by_one = leaves.iter().fold(Ext5::ZERO, |s, &(w, (n, d))| s + w * n * d.inverse());
+            let (num, den) = group_fraction(leaves.iter().copied());
+            assert_eq!(num * den.inverse(), one_by_one, "{k} terms");
+        }
+    }
+
     /// A proof made with one group size does not verify with another.
     #[test]
     fn rejects_proof_made_with_another_group_size() {
