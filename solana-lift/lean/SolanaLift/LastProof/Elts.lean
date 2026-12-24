@@ -82,20 +82,6 @@ theorem kept_apart {b b' : UInt64 → UInt8} {A d : UInt64} (hk : ∀ z, ¬ (z -
 
 /-! ## One call -/
 
-/-- The four functions of the field, by the program's numbers. -/
-inductive FOp where
-  | mul
-  | mulAdd
-  | add
-  | sub
-  deriving DecidableEq
-
-def FOp.fn : FOp → Nat
-  | .mul => fMul
-  | .mulAdd => fMulAdd
-  | .add => fAdd
-  | .sub => fSub
-
 /-- What the call leaves, from what is at its result `d` and its operands `a`, `b`. -/
 def FOp.val : FOp → Ext → Ext → Ext → Ext
   | .mul, _, a, b => CommRingOps.mul a b
