@@ -115,7 +115,7 @@ name, and has given up all files and all TCP ports but two when it begins to lis
 settling falls behind by as much. What a batch costs the payer
 they can ask for as often as the sequencer's allowance has it (`[purse]`): 50 batches at once and 15 an hour, which is 0.33 SOL a day, and then deposits share a batch every four minutes, or one that is made
 because the oldest has waited for half of the vault's window. The ledger's tree has 2^32 places and an address is in the one that its first four bytes name. So somebody who sees an address before anything is at it can
-take its place with a deposit of one lamport to an address like it. What is paid to the first address then goes back to its sender, and its owner opens an account under another number. An account that is there,
+take its place with a deposit of one lamport to an address like it. What is paid to the first address then goes back to its sender, and its owner has to make an account under another number, which `CreateAccount` takes and no page or wallet offers yet. An account that is there,
 or lamports, cannot be moved out of the way.
 
 **Addresses.** An account of a key is at the hash of what it is made of: its key, its first commitment and a number. So nobody has another account at it, and lamports that are paid to it
