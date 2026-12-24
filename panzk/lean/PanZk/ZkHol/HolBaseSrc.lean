@@ -3,7 +3,7 @@
 # HOL's base constants and axioms, in Lean
 
 The connectives of HOL4's `bool` as Lean propositions, written with `∀` and `→` alone, and the thirteen axioms of
-`articles/hol4/bool_defs.ot.art` (`PanZk.HolMeta.BoolDefs`) as theorems about them. The theorems take equality and its five
+`articles/hol4/bool_defs.ot.art` (`PanZk.HolMeta.BoolDefs`) and seven that `prove_base_assums.ot.art` adds, as theorems about them. The theorems take equality and its five
 facts as arguments, the ones `PanZk.ZkHol.HolToLean.Kit` has, and two more: a choice function on types with a given element,
 and its property. `BOOL_CASES_AX` is proved from these (Diaconescu's argument) and `SELECT_AX` is the property.
 
@@ -70,7 +70,7 @@ theorem em (p : Prop) : holOr p (holNot p) :=
         yes)
       yes
 
-/-! ## The axioms, in the order of `BoolDefs.axioms`
+/-! ## The axioms, in the order of `HolBase.axioms`
 
 Each is about two types and an element of the first, whether it uses them or not. -/
 
@@ -141,6 +141,33 @@ theorem ax11 (A B : Type) (_ : A) : holAll Prop (fun t => holOr (E Prop t holT) 
 theorem ax12 (A B : Type) (_ : A) : E (Prop → Prop → Prop) holOr (fun p q =>
     holAll Prop (fun t => holImp (holImp p t) (holImp (holImp q t) t))) :=
   rf (Prop → Prop → Prop) holOr
+
+/-! ## The axioms of `prove_base_assums`
+
+What the next article of HOL4's root takes from `bool` beside the axioms above: currying, and six equations about `T`, `F`, `⇒` and `=`. -/
+
+theorem ax13 (A B : Type) (_ : A) : holAll Prop (fun t1 => holAll Prop (fun t2 => holAll Prop (fun t3 =>
+    E Prop (holImp t1 (holImp t2 t3)) (holImp (holAnd t1 t2) t3)))) :=
+  fun t1 t2 t3 => px (holImp t1 (holImp t2 t3)) (holImp (holAnd t1 t2) t3)
+    (fun h a => h (a t1 (fun x _ => x)) (a t2 (fun _ y => y))) (fun h x y => h (fun _ k => k x y))
+
+theorem ax14 (A B : Type) (_ : A) : holAll Prop (fun t => E Prop (E Prop t holT) t) :=
+  fun t => px (E Prop t holT) t (fun e => mp holT t (sym E rf mp cg fx px ch cs Prop t holT e) (fun _ a => a)) (truth E rf mp cg fx px ch cs t)
+
+theorem ax15 (A B : Type) (_ : A) : holAll Prop (fun t => E Prop (E Prop t holF) (holNot t)) :=
+  fun t => px (E Prop t holF) (holNot t) (fun e => mp t holF e) (fun n => px t holF n (fun f => f t))
+
+theorem ax16 (A B : Type) (_ : A) : holAll Prop (fun t => E Prop (holImp holF t) holT) :=
+  fun t => truth E rf mp cg fx px ch cs (holImp holF t) (fun f => f t)
+
+theorem ax17 (A B : Type) (_ : A) : holAll Prop (fun t => E Prop (holImp t holF) (holNot t)) :=
+  fun t => rf Prop (holNot t)
+
+theorem ax18 (A B : Type) (_ : A) : holAll Prop (fun t => E Prop (holImp holT t) t) :=
+  fun t => px (holImp holT t) t (fun h => h (fun _ a => a)) (fun h _ => h)
+
+theorem ax19 (A B : Type) (_ : A) : holAll Prop (fun t => E Prop (holImp t holT) holT) :=
+  fun t => truth E rf mp cg fx px ch cs (holImp t holT) (fun _ _ a => a)
 
 end
 

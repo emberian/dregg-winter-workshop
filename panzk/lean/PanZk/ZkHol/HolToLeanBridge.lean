@@ -118,7 +118,7 @@ theorem zkHolRun_admits (hS : HolStatement H mem hdr tb tablesDigest tree axs hy
     const_hasType (T := ⟨addTheorem env n (trSeq K V hyps concl) p, []⟩) (n := n)
       (ci := ⟨n, [], trSeq K V hyps concl, .thm p⟩) (by simp [addTheorem, Env.find?]) rfl hlvl Γ⟩
 
-/-- **A HOL4 theorem, declared.** `zkHolRun_admits` for a theory over HOL4's base: the thirteen axioms cost the receiver nothing, because
+/-- **A HOL4 theorem, declared.** `zkHolRun_admits` for a theory over HOL4's base: its axioms cost the receiver nothing, because
 `env`, which has the declarations of `HolBaseEnv.baseEnv`, proves them. `A` reads the type variables, the type operators and the
 names that are not the base's. -/
 theorem hol4Run_admits (hS : HolStatement H mem hdr tb tablesDigest tree axs hyps concl seqHash)

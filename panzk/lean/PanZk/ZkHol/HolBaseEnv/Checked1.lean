@@ -2,7 +2,7 @@
 import PanZk.ZkHol.HolBaseEnv
 
 /-! Declarations 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16 of `PanZk.ZkHol.HolBaseEnv.baseDecls`, run through the certificate checker by the kernel. The
-work is in four modules because each check takes seconds; `PanZk.ZkHol.HolBaseSound` puts them together. -/
+work is in five modules because each check takes seconds; `PanZk.ZkHol.HolBaseSound` puts them together. -/
 
 namespace PanZk.ZkHol.HolBaseEnv
 

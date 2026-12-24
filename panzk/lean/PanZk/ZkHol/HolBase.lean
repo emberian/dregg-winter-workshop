@@ -7,8 +7,8 @@ import PanZk.HolMeta.BaseModel
 # HOL4's base theory in the Lean kernel
 
 `baseDefs` reads the constants of HOL4's `bool` as Lean's connectives: `!` at a type is `fun P => ∀ x, P x`, `==>` is `fun p q => p → q`, and `@` is the
-choice function of `HolBaseEnv.choiceEnv` at the type and an element of it. `base_holds`: under these meanings each of the thirteen axioms that
-`articles/hol4/bool_defs.ot.art` leaves open has a proof term in every environment with the declarations of `baseEnv`. So
+choice function of `HolBaseEnv.choiceEnv` at the type and an element of it. `base_holds`: under these meanings each of the twenty axioms at the root of HOL4's
+export (`axioms`) has a proof term in every environment with the declarations of `baseEnv`. So
 `hol4_to_lean`: a theorem derived from those axioms is a theorem of that kernel.
 -/
 
@@ -49,6 +49,26 @@ variable {T : TCtx}
 
 theorem baseKit_ok (hT : Extends T) : baseKit.Ok T :=
   constKit_ok (hT _ _ rfl) (hT _ _ rfl) (hT _ _ rfl) (hT _ _ rfl) (hT _ _ rfl) (hT _ _ rfl)
+
+/-! ## The axioms, as HOL terms -/
+
+/-- What `articles/hol4/prove_base_assums.ot.art` takes as axioms beside those of `BoolDefs`. -/
+def assums : List Term :=
+  let b2 := ar bo (ar bo bo)
+  let two := fun n x y => ap (ap (cn n b2) x (ar bo bo)) y bo
+  let eq := two ⟨["="]⟩
+  let imp := two ⟨["HOL4", "min", "==>"]⟩
+  let T := cn ⟨["HOL4", "bool", "T"]⟩ bo
+  let F := cn ⟨["HOL4", "bool", "F"]⟩ bo
+  let not := fun x => ap (cn ⟨["HOL4", "bool", "~"]⟩ (ar bo bo)) x bo
+  let all := fun x => ap (cn ⟨["HOL4", "bool", "!"]⟩ (ar (ar bo bo) bo)) (lm bo x (ar bo bo)) bo
+  let v := fun i => bv i bo
+  [all (all (all (eq (imp (v 2) (imp (v 1) (v 0))) (imp (two ⟨["HOL4", "bool", "/\\"]⟩ (v 2) (v 1)) (v 0))))),
+    all (eq (eq (v 0) T) (v 0)), all (eq (eq (v 0) F) (not (v 0))), all (eq (imp F (v 0)) T),
+    all (eq (imp (v 0) F) (not (v 0))), all (eq (imp T (v 0)) (v 0)), all (eq (imp (v 0) T) T)]
+
+/-- HOL4's base: what the two articles at the root of its export take as axioms. -/
+def axioms : List Term := BoolDefs.axioms ++ assums
 
 /-! ## The translation of each constant -/
 
@@ -101,10 +121,10 @@ local macro "base_statement" "[" ax:ident "]" ag:ident h:ident* : tactic => do
   `(tactic| simp [$ax:ident, ap, lm, bv, cn, trTm, tr_ar, tr_bo, tr_tv, tc_eq, tc_T $ag, tc_F $ag, tc_not $ag, tc_imp $ag, tc_and $ag,
     tc_or $ag, tc_all $ag, tc_ex $ag, tc_sel $ag, Expr.instAt, Expr.liftLoose, propE, $hs,*])
 
-/-- What the axiom `i` says at `A`, `B` and `a` is the translation of `BoolDefs.axioms[i]`. -/
+/-- What the axiom `i` says at `A`, `B` and `a` is the translation of `axioms[i]`. -/
 theorem ax_typed (hT : Extends T) {V : Val} {b : Nat} {Γ : LCtx} {wit : HolType → Expr} (hV : V.Ok T b Γ)
     (w : Witness T V b Γ wit) (ag : Agrees baseDefs V wit) :
-    ∀ c ∈ BoolDefs.axioms, ∃ p, HasType T Γ p (trTm baseKit V [] 0 c) := by
+    ∀ c ∈ axioms, ∃ p, HasType T Γ p (trTm baseKit V [] 0 c) := by
   have hA := hV.tvC "A"
   have hB := hV.tvC "B"
   have hw := w.clean (tv "A")
@@ -132,8 +152,8 @@ theorem ax_typed (hT : Extends T) {V : Val} {b : Nat} {Γ : LCtx} {wit : HolType
     simp [lA, iA] at h1
     exact h1.app tw
   intro c hc
-  simp only [BoolDefs.axioms, List.mem_cons, List.not_mem_nil, or_false] at hc
-  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  simp only [axioms, assums, BoolDefs.axioms, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hc
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · refine ⟨_, cast (go 0 _ rfl rfl rfl rfl) ?_⟩
     base_statement [BoolDefs.ax0] ag lA lB lw iA iB
   · refine ⟨_, cast (go 1 _ rfl rfl rfl rfl) ?_⟩
@@ -160,14 +180,28 @@ theorem ax_typed (hT : Extends T) {V : Val} {b : Nat} {Γ : LCtx} {wit : HolType
     base_statement [BoolDefs.ax11] ag lA lB lw iA iB
   · refine ⟨_, cast (go 12 _ rfl rfl rfl rfl) ?_⟩
     base_statement [BoolDefs.ax12] ag lA lB lw iA iB
+  · refine ⟨_, cast (go 13 _ rfl rfl rfl rfl) ?_⟩
+    base_statement [bv] ag lA lB lw iA iB
+  · refine ⟨_, cast (go 14 _ rfl rfl rfl rfl) ?_⟩
+    base_statement [bv] ag lA lB lw iA iB
+  · refine ⟨_, cast (go 15 _ rfl rfl rfl rfl) ?_⟩
+    base_statement [bv] ag lA lB lw iA iB
+  · refine ⟨_, cast (go 16 _ rfl rfl rfl rfl) ?_⟩
+    base_statement [bv] ag lA lB lw iA iB
+  · refine ⟨_, cast (go 17 _ rfl rfl rfl rfl) ?_⟩
+    base_statement [bv] ag lA lB lw iA iB
+  · refine ⟨_, cast (go 18 _ rfl rfl rfl rfl) ?_⟩
+    base_statement [bv] ag lA lB lw iA iB
+  · refine ⟨_, cast (go 19 _ rfl rfl rfl rfl) ?_⟩
+    base_statement [bv] ag lA lB lw iA iB
 
 /-- **HOL4's base axioms hold in the Lean kernel**, over equality and choice. -/
-theorem base_holds (hT : Extends T) {c : Term} (hc : c ∈ BoolDefs.axioms) : AxHolds baseKit T baseDefs [] c :=
+theorem base_holds (hT : Extends T) {c : Term} (hc : c ∈ axioms) : AxHolds baseKit T baseDefs [] c :=
   fun _ b _ _ hV w ag _ _ hΓ =>
     ax_typed hT (hV.mono (Nat.le_refl b) hΓ) ⟨w.clean, fun t Γ₂ h₂ => w.typed t Γ₂ (hΓ.trans h₂)⟩ ag c hc
 
-/-- The axioms of a theory are among HOL4's thirteen. -/
-def OverBase (axs : List (List Term × Term)) : Prop := ∀ hs c, (hs, c) ∈ axs → hs = [] ∧ c ∈ BoolDefs.axioms
+/-- The axioms of a theory are among HOL4's twenty. -/
+def OverBase (axs : List (List Term × Term)) : Prop := ∀ hs c, (hs, c) ∈ axs → hs = [] ∧ c ∈ axioms
 
 theorem overBase_holds (hT : Extends T) {axs : List (List Term × Term)} (h : OverBase axs) :
     ∀ hs c, (hs, c) ∈ axs → AxHolds baseKit T baseDefs hs c := fun hs c m => by

@@ -4,12 +4,12 @@
 //! `Prop`, `a → b` is a `Π`, primitive equality is `Eq`, the constants of HOL4's `bool` are Lean's connectives
 //! (`PanZk.ZkHol.HolBase.baseDefs`), hypotheses are premises, and every other name is a constant that
 //! [`LeanNames`] gives. [`admit_hol_theorem`] is the receiver: it checks a certificate of the HOL book against a
-//! statement it holds itself, over a theory whose axioms are among HOL4's thirteen, and returns the
+//! statement it holds itself, over a theory whose axioms are among HOL4's twenty, and returns the
 //! environment entry that declares the translated statement. The environment it goes into has the entries of
 //! [`base_env`]; certificates of the CIC book over it are ordinary closed ones.
 //!
 //! `PanZk.ZkHol.HolToLeanBridge.hol4Run_admits` is the statement about the run: the declared proposition has a proof
-//! term in the environment before the declaration. The thirteen axioms are theorems there, over equality
+//! term in the environment before the declaration. The twenty axioms are theorems there, over equality
 //! and a choice function (`HolBaseSound`), so admitting one more HOL4 theorem assumes nothing more.
 
 use std::collections::HashMap;
@@ -196,7 +196,7 @@ impl Rows {
 }
 
 /// The entries of `PanZk.ZkHol.HolBaseEnv.baseEnv`: equality and choice, the connectives of HOL4's `bool` with what they
-/// unfold to, and the thirteen axioms. Lean's kernel has checked the proofs of the theorems among them.
+/// unfold to, and the twenty axioms. Lean's kernel has checked the proofs of the theorems among them.
 pub fn base_env() -> Result<Vec<ZoleanEnvEntry>, ZoleanError> {
     let mut out = Vec::new();
     for decl in &base().decls {

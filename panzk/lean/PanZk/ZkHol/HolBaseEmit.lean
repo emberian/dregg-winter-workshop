@@ -7,7 +7,7 @@ import PanZk.ZkHol.HolBase
 `panzk_zkvm::zolean::hol_to_lean` admits a HOL4 theorem over the base axioms as `HolToLeanBridge.hol4Run_admits` says. It has
 to know three things, and this file prints them from the definitions the theorem is about: the declarations of
 `HolBaseEnv.baseEnv` (`decl`: number, kind, type and a definition's value; the proofs of the theorems stay here, where the kernel
-checked them), the reading of the constants (`const`: `HolBase.baseDefs`), and the axioms (`axiom`: `BoolDefs.axioms`). Expressions, types and terms
+checked them), the reading of the constants (`const`: `HolBase.baseDefs`), and the axioms (`axiom`: `HolBase.axioms`). Expressions, types and terms
 are in prefix notation, one token a word.
 -/
 
@@ -59,7 +59,7 @@ def constLine (d : ConstDef) : List String :=
   ["const", name d.name] ++ expr d.e ++ [toString d.vs.length, toString d.ws.length] ++ ty d.gty
 
 def lines : List (List String) :=
-  baseEnv.consts.reverse.map declLine ++ HolBase.baseDefs.map constLine ++ BoolDefs.axioms.map fun a => "axiom" :: term a
+  baseEnv.consts.reverse.map declLine ++ HolBase.baseDefs.map constLine ++ HolBase.axioms.map fun a => "axiom" :: term a
 
 /-- Everything printed is one of the forms above. -/
 theorem lines_whole : lines.all (fun l => !l.contains "?") = true := by decide +kernel

@@ -8,8 +8,7 @@ import PanZk.ZkLean.TypeCheckCert
 # An environment of `PanZk.ZkLean` with HOL's base
 
 `choiceEnv` declares equality and its five facts (`HolToLean.eqEnv`), a choice function and its property. `baseEnv` has
-after them the connectives of HOL4's `bool` as definitions (`iT` to `iEx`) and the thirteen axioms of
-`PanZk.HolMeta.BoolDefs` as theorems (`iAx`). They are the declarations of `HolBaseSrc`, translated by `base_decls%`, which
+after them the connectives of HOL4's `bool` as definitions (`iT` to `iEx`) and HOL4's base axioms (`HolBase.axioms`) as theorems (`iAx`). They are the declarations of `HolBaseSrc`, translated by `base_decls%`, which
 is not trusted: `HolBaseSound.baseEnv_checked` runs the certificate checker of `PanZk.ZkLean` on each in turn, and `HolBaseSound.ax_proved` is what
 that says of an axiom, that it has a proof in the environment before it.
 -/
@@ -33,7 +32,7 @@ abbrev iAnd : Nat := 14
 abbrev iOr : Nat := 15
 abbrev iAll : Nat := 16
 abbrev iEx : Nat := 17
-/-- The axiom `BoolDefs.axioms[i]`. -/
+/-- The axiom `HolBase.axioms[i]`. -/
 abbrev iAx (i : Nat) : Nat := 30 + i
 
 /-- The kit of `eqEnv`. -/
@@ -63,7 +62,7 @@ private abbrev src (s : String) : Name := .str `PanZk.ZkHol.HolBaseSrc s
 private def table : List (Name × Nat) :=
   [("holT", iT), ("holF", iF), ("holNot", iNot), ("holImp", iImp), ("holAnd", iAnd), ("holOr", iOr), ("holAll", iAll),
     ("holEx", iEx), ("sym", 20), ("ext2", 21), ("truth", 22), ("em", 23)].map (fun p => (src p.1, p.2)) ++
-  (List.range 13).map fun i => (src s!"ax{i}", iAx i)
+  (List.range 20).map fun i => (src s!"ax{i}", iAx i)
 
 /-- The eight arguments of the theorems, as constants. -/
 private def givens : List (Name × Nat) :=

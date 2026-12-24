@@ -3,6 +3,7 @@ import PanZk.ZkHol.HolBaseEnv.Checked1
 import PanZk.ZkHol.HolBaseEnv.Checked2
 import PanZk.ZkHol.HolBaseEnv.Checked3
 import PanZk.ZkHol.HolBaseEnv.Checked4
+import PanZk.ZkHol.HolBaseEnv.Checked5
 
 /-!
 # HOL's base axioms are theorems of `PanZk.ZkLean` over equality and choice
@@ -18,7 +19,7 @@ open PanZk.ZkLean
 set_option autoImplicit false
 
 /-- **Each declaration of `baseEnv` was accepted by the kernel in the environment before it.** -/
-theorem baseEnv_checked : baseDecls.length = 25 ∧ ∀ i < 25, accepts (envBefore i) (baseDecls.getD i default) = true := by
+theorem baseEnv_checked : baseDecls.length = 32 ∧ ∀ i < 32, accepts (envBefore i) (baseDecls.getD i default) = true := by
   refine ⟨by decide, fun i h => ?_⟩
   match i with
   | 0 => exact accepted0
@@ -46,10 +47,17 @@ theorem baseEnv_checked : baseDecls.length = 25 ∧ ∀ i < 25, accepts (envBefo
   | 22 => exact accepted22
   | 23 => exact accepted23
   | 24 => exact accepted24
-  | _ + 25 => omega
+  | 25 => exact accepted25
+  | 26 => exact accepted26
+  | 27 => exact accepted27
+  | 28 => exact accepted28
+  | 29 => exact accepted29
+  | 30 => exact accepted30
+  | 31 => exact accepted31
+  | _ + 32 => omega
 
 /-- So an axiom of the base has a proof, over equality and choice alone. -/
-theorem ax_proved (i : Nat) (h : i < 25) {n : Nat} {ty v : Expr} (e : baseDecls.getD i default = .thm n [] ty v) :
+theorem ax_proved (i : Nat) (h : i < 32) {n : Nat} {ty v : Expr} (e : baseDecls.getD i default = .thm n [] ty v) :
     HasType ⟨envBefore i, []⟩ [] v ty ∧ ∃ u, Level.isZero u = true ∧ HasType ⟨envBefore i, []⟩ [] ty (.sort u) := by
   have a := baseEnv_checked.2 i h
   rw [e] at a
