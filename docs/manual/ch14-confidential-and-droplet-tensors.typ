@@ -5,6 +5,8 @@
 
 The five prompt tokens `760 6511 314 9338 369` spell “The capital of France is”. In the funded encrypted example the buyer computes the prompt locally and chooses token `11751`. Only now does the worker enter the computation. The buyer feeds that token back into the model, delegates 96 matrix products and uses a local vocabulary head to select `13`. The two tokens decode to “ Paris.” The worker helped compute the period.
 
+The committees of several custodians in this chapter are research code. They run in tests on one machine, no network that we operate uses them, and where a name says `deployed` it means the parameters in the code.
+
 The test prompt is public so that readers can reproduce the run. In the protocol the operator gets encrypted rows, public weights and parameters, message sizes, timing and signed authorizations bound to a channel. The buyer retains the prompt, embeddings, nonlinear operations, key/value and recurrent state, head and greedy selection. A shared machine in this demonstration provides no isolation from a compromised driver or another process with access to buyer memory.
 
 #manual-table(
@@ -448,7 +450,7 @@ Both members compute the same values with no message, and no mask comes from a s
     // right panel: DORAM barrier
     let px = 9.45
     rect((px, 0.55), (15.75, 4.65), radius: 0.12, fill: rgb("#fcf6f6"), stroke: 0.6pt + rgb("#8a2424"))
-    content((px + 3.15, 4.35), text(size: 7.8pt, weight: "bold")[MaliciousTreeRam stage-1 barrier])
+    content((px + 3.15, 4.35), text(size: 7.8pt, weight: "bold")[MaliciousTreeCluster stage-1 barrier])
     content((px + 3.15, 2.5), box(width: 6.0cm, {
       set par(justify: false, leading: 0.45em)
       set text(size: 6.9pt)
@@ -477,7 +479,7 @@ On `Ternary-Bonsai-2.5-27B` layer 0 (Mode A, 48 tokens, eight reserved cores), m
 
 `share-fountain` is a separate engine for $(t, N)$ committees. It uses packed Shamir sharing over $FF_(M_(61))$ with $l = 128$ secrets per share. Every opening runs a SCRAPE consistency test with Berlekamp–Welch fallback and blame, so bounded faults are corrected and need not cause aborts. Barriers implement one-hop SwiGLU and RMSNorm. A conveyor runs multi-token-prediction drafting at $T = 8$ while hiding how many drafts were accepted, and rolls Gated DeltaNet state back on rejection (#link(<appC-threshold-lwe>)[Appendix C] reviews threshold sharing).
 
-Some programs must read memory at a secret address: an embedding row selected by a secret token, or a private key-value table. `MaliciousTreeRam` (`dark-ram/src/malicious_tree.rs`) is a three-custodian Circuit-ORAM over $FF_(M_(61))$ with $(2, 3)$ replicated state authenticated under MAC keys in $"Ext"_2 M_(61)$. Direct-to-replicated DPF and DCF evaluation removes a reshare and cuts each tree traversal from four rounds to three. Identifiers are split into limbs of at most 16 bits, and buckets are zero-initialized lazily. The interesting part is *when* a corrupted key is caught. If an evaluator learns that a key was bad only by watching an opening fail, the failure can depend on the secret index, which is a selective-failure leak. The stage-1 barrier checks every dealt key with `VeriFSS` before any opening. `stage1_preopen_selective_failure_immunity_and_forgery_bound` proves that the abort decision is identical for every database and index and that a nonzero error passes for at most one MAC key out of $M_(61)^2$. Blame is non-hearsay: a `Stage1ConvictionEvidence` must carry the culprit's own WOTS+ signature (`w = 16`, 67 chains) on its edge commitments, and both evaluators must vote to convict. Anything less is recorded as `UnattributedAbort`. The ORAM path does not yet have a two-plane truncation; it refuses to run without the older bit-dealt mode.
+Some programs must read memory at a secret address: an embedding row selected by a secret token, or a private key-value table. `MaliciousTreeCluster` (`dark-ram/src/malicious_tree.rs`) is a three-custodian Circuit-ORAM. *It is a test harness: its three custodians are threads of one process*, and no service or other crate uses it. It works over $FF_(M_(61))$ with $(2, 3)$ replicated state authenticated under MAC keys in $"Ext"_2 M_(61)$. Direct-to-replicated DPF and DCF evaluation removes a reshare and cuts each tree traversal from four rounds to three. Identifiers are split into limbs of at most 16 bits, and buckets are zero-initialized lazily. The interesting part is *when* a corrupted key is caught. If an evaluator learns that a key was bad only by watching an opening fail, the failure can depend on the secret index, which is a selective-failure leak. The stage-1 barrier checks every dealt key with `VeriFSS` before any opening. `stage1_preopen_selective_failure_immunity_and_forgery_bound` proves that the abort decision is identical for every database and index and that a nonzero error passes for at most one MAC key out of $M_(61)^2$. Blame is non-hearsay: a `Stage1ConvictionEvidence` must carry the culprit's own WOTS+ signature (`w = 16`, 67 chains) on its edge commitments, and both evaluators must vote to convict. Anything less is recorded as `UnattributedAbort`. The ORAM path does not yet have a two-plane truncation; it refuses to run without the older bit-dealt mode.
 
 == Proving statements about secret-shared witnesses
 
@@ -573,7 +575,7 @@ To show $abs(w) <= "max_abs"$ for a shared $w$, `coOuterLab71` commits to 32 Boo
 
 #spec-card(
   "Two-plane truncation and actively secure DORAM",
-  tag: "Party::trunc_rns / MaliciousTreeRam",
+  tag: "Party::trunc_rns / MaliciousTreeCluster",
   purpose: [Truncate authenticated three-party shares without wrap and with masks no single dealer controls; read memory at secret addresses with pre-open key verification.],
   inputs: [Shares in $ZZ_(p_(61))$ and $ZZ_(m_(61))$ with per-plane MACs; pair seeds; shift $s$; value bound $v b <= 58$. For the ORAM: $(2, 3)$ replicated state, dealt DPF and DCF keys.],
   outputs: [Truncated shares in both planes at 80.1 B per element; ORAM reads and evictions in three rounds per tree; `IdentifiableAbort` with `Stage1ConvictionEvidence`.],

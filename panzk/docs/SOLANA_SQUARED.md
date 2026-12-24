@@ -317,7 +317,7 @@ table of `2^25` bits that `small` needs for four (`docs/notes/proof-size.md`).
 | Role | Holds | Does | Can do wrong, and what then |
 |---|---|---|---|
 | **User** | A Solana key, or any verifier key: hashes (`step::Keys`), Ed25519, a circuit, a quorum of ML-DSA-65 devices, a treasury's, a gate's | Deposits on L1 (`DEPOSIT`), signs or proves legs, claims exits (`CLAIM`) | Nothing about its own state mints anything: the kernel balances every action |
-| **Sequencer** (a staker) | A `$DREGG` stake of its own on L1 (`STAKER_BOND`, `STAKER_UNBOND`, `STAKER_RELEASE`), beside any number of others | Orders actions, proves the batch, publishes its data | What it signed, and nothing else: two blocks for one slot, two promises for one slot or number, two certified blocks for one number, one promise where L1 settled another batch, or a strip that is not the header's. Its whole stake goes, 90% burnt and 10% to the finder; and for two certified blocks what stood behind it when it signed. Nobody else's. To be away costs it nothing. It can leave a user out of a batch |
+| **Sequencer** (a staker) | A `$DREGG` stake of its own on L1 (`STAKER_BOND`, `STAKER_UNBOND`, `STAKER_RELEASE`), beside any number of others | Orders actions, proves the batch, publishes its data | What it signed, and nothing else: two blocks for one slot, two promises for one slot or number, two certified blocks for one number, or one promise where L1 settled another batch. (L1 also judges a strip that is not the header's, but by `samasika::Strip`, which no node signs yet: `core::strip_message` is another message, so a watchtower only warns.) Its whole stake goes, 90% burnt and 10% to the finder; and for two certified blocks what stood behind it when it signed. Nobody else's. To be away costs it nothing. It can leave a user out of a batch |
 | **Settler** (anybody) | The batch with its certificate, or its proof | `SETTLE` | L1 refuses what the certificate or the proof is not of, and a tip that no blocks lead to |
 | **Committee** `(t, N)` | A roster on L1 (`Handoff`); quorum by the two-thirds rule | Checks batch, claims and data; signs the header; signs the next roster (`HANDOFF`), and none while a batch it locked is not settled: the next roster would not know the lock, and could break the operator's promise of it | A dishonest quorum can settle a false batch in a vault of the first kind (section 6) and can withhold data in any |
 | **Watchtower** (anybody) | Signed promises and statements it has seen | `STAKER_SLASH`; `WIND_OUT` when the committee is dead | Evidence that convicts nobody is refused by L1 |
@@ -378,7 +378,7 @@ after another in their books: the first a commit before the deadline or a fail f
 
 **The numbers of the slot lottery** (Lean `Samasika/Parameters.lean`, with the argument). A slot in forty has a winner when all stake draws; a sub-window is `2^14` slots, a window ten of them, an epoch 63,
 and the seed is gathered in the first 42. They are made for a block that reaches every producer within four slots, its proof made and checked: then the inequalities that Theorem 2 of Ouroboros Samasika
-(ePrint 2020/352) asks of the parameters hold with two thirds of the stake honest while half of it is awake, and with three fifths while all of it is. How long a slot is, the vault says (`slot_len`, in slots of L1; `keygen --slot-len`):
+(ePrint 2020/352) asks of the parameters hold with two thirds of the stake honest while half of it is awake, and with three fifths while all of it is. Lean's `Theorem2` asks for a pivot in every 22,118 slots beside them, whose odds are not proved: in a simulation of 45 million slots two thirds always had one, and three fifths lacked one about once in 1.5 million slots. How long a slot is, the vault says (`slot_len`, in slots of L1; `keygen --slot-len`):
 a quarter of the longest delay. Five of L1's 200 ms make a second, for four seconds. On 2026-12-23 a slot's proof took under 0.3 s on one core (0.12 s on four) and 8 ms to check, and a megabyte took 1.1 s, 150 KB 0.25 s, over an
 open connection to a host 112 ms away. The rest is for longer ways, new connections and clocks that do not agree, none of which was measured: a network that knows its delay to be shorter can take shorter slots. Everything below is in proportion to that delay.
 
@@ -485,8 +485,9 @@ tenth of a second to make), and a signature.
 * **The chain does not wait for a lock** (`Chain`, Lean `Samasika/CertifiedGrowth`). A producer builds in every slot it wins, on the tip it holds. Nobody knows the state after a batch whose
   orders are sealed, so only a block right after a locked one has orders or actions. Every other block is empty, and an empty batch is a function of the blocks before it (`producers::empty`): whoever
   has the chain sees whether a block may stand where it does, without the batch.
-* **The tip a node holds** is the one of `samasika::canonical_tip` among the chains that have its last locked or certified block, and the last block that a quorum prevoted after that, since somebody may be locked on it. All
-  that have seen the same blocks hold the same one (Lean `canonicalTip_congr`). So two winners after one block end in one chain, and the other producer's actions go into a later batch.
+* **The tip a node holds** is the best by `samasika::better_with` among the chains that have its last locked or certified block, and the last block that a quorum prevoted after that, since somebody may be locked on it. Among
+  chains that parted lately that is the longest, by an order in which no two tie, so all that have seen the same blocks hold the same one. Of three or more that parted long ago the pairs are compared one after another, and that
+  their order never matters is not proved. So two winners after one block end in one chain, and the other producer's actions go into a later batch.
 * **The lock** is a vote of the stake. The producers are the committee, each with one key for its blocks, its votes and its registration, and a vote weighs what stands behind its staker in the
   table by which the block is certified (`Common::weigh`, Lean `Finality.one_lock`). So the quorum turns over with the table, and a member that has left, or was convicted, has a vote of no
   weight. A staker whom the manifest does not name has registered no keys for votes: its stake is in the total and votes for nothing. The votes of the first number without a lock are for a block of that number or any above it, and a lock at a block is
@@ -512,8 +513,8 @@ tenth of a second to make), and a signature.
   measured against is then the stake that is left, so the others go on, also where that staker had a third or more.
 * **Two blocks for one slot** with one producer's signature: a member that gets both hands them to the watchtowers, and L1 takes the stake (`STAKER_SLASH`).
 * **Actions** go to any producer and it passes them on.
-* **Another history** (`Chain::consider`). A node that comes late is told chains and takes the better one (`samasika::better_chain`): the longer of two that part late, and of two
-  that part early the one whose sparsest window has more blocks. So whoever has the keys of producers that left, and fills every later slot, still does not make up for
+* **Another history** (`Chain::consider`). A node that comes late is told chains and takes the better one (`samasika::better_with`): the longer of two that part late, and of two
+  that part early the one with more blocks in one window after the fork, which the headers of both show (`Chain::fork_cert`). So whoever has the keys of producers that left, and fills every later slot, still does not make up for
   the slots right after they left. A node gives up no block whose lock it saw, and takes no block without the proof of its slot.
 
 **Orders without a ticket** (`slots.rs`, `slot_encrypt`). Where the members registered keys of slot encryption (`keygen --slot-orders`, and always with many producers) an order is

@@ -28,7 +28,7 @@ At $f = 1\/2$ this fails even with $alpha = 1$ and no delay (`half_never`). At $
   (84pt, 1fr, 1fr),
   [], [*Short range*], [*Long range*],
   [The chains part], [After the lock checkpoint, so both draw the next slots with one seed.], [Earlier. Somebody may have bought the keys of producers who left.],
-  [Take], [The longer.], [The one whose sparsest window has more blocks.],
+  [Take], [The longer.], [The one with more blocks in one window after the fork.],
   [Because], [Honest producers have more slots than the others.], [Right after the fork the forger had few winners, and no later diligence fills those slots.],
 )
 
@@ -36,7 +36,7 @@ At $f = 1\/2$ this fails even with $alpha = 1$ and no delay (`half_never`). At $
 
 === Final by the clock, final by signature
 
-By the lottery alone a block is final after hours: 9.1 at $2^(-40)$ with two thirds honest and slots of one second (`MarginNumbers.final_two_thirds_delay4`). Stakers therefore also sign. A block that more than two thirds of the stake signed is final at once.
+By the lottery alone it takes hours before a block is safe even from a fork that is all the forger's own: 9.1 at $2^(-40)$ with two thirds honest and slots of one second (`MarginNumbers.final_two_thirds_delay4`). The odds of the theorem's own premise, a pivot in every 22,118 slots, are not proved. Stakers therefore also sign. A block that more than two thirds of the stake signed is final at once.
 
 #invariant-box(
   "Two certificates that conflict cost a third",

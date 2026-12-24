@@ -16,9 +16,9 @@ With one sequencer the network does not choose another when it is gone.
 
 ## The slot lottery
 
-The rule is Ouroboros Samasika (ePrint 2020/352). In each slot every producer draws in private against its stake, so nobody knows beforehand whom to hold up. One slot in forty has a winner. The winner's block carries a proof that it follows the last block and that the slot was won.
+The rule is Ouroboros Samasika (ePrint 2020/352). In each slot every producer draws in private against its stake, so nobody knows beforehand whom to hold up. That holds from the third epoch on. `keygen` makes the seed of the first two epochs and all the producers' keys, so whoever ran it can work out every winner of those: 24 days at a second a slot. One slot in forty has a winner. The winner's block carries a proof that it follows the last block and that the slot was won.
 
-`Samasika/Theorem2` proves the paper's main theorem for the parameters that run (`ssqParams`, `Parameters.lean`): from comparisons between counts of won slots, the chain has a common prefix, growth and quality, and a long-range fork is not preferred to a chain that was kept. How likely all of those comparisons are is not proved: the theorem asks for a pivot (a slot from which the honest count stays ahead both ways) in every 22,118 slots, and no theorem gives the odds of that.
+`Samasika/Theorem2` proves the paper's main theorem for the parameters that run (`ssqParams`, `Parameters.lean`): from comparisons between counts of won slots, the chain has a common prefix, growth and quality, and a long-range fork is not preferred to a chain that was kept. How likely all of those comparisons are is not proved: the theorem asks for a pivot (a slot from which the honest count stays ahead both ways) in every 22,118 slots, and no theorem gives the odds of that. In a simulation of 45 million slots, with four of delay, two thirds honest never went so long without one, and three fifths did about once in 1.5 million slots: 18 days at a second a slot. So with three fifths the theorem says nothing of a chain some weeks old.
 
 What has odds is the race against one kind of fork: a chain whose blocks since it parted were all made by producers off the rules. `MarginNumbers` counts the draws. So long after a block, but for the chance at the top of the column, no such fork is preferred to a chain that has the block:
 
@@ -29,7 +29,7 @@ What has odds is the race against one kind of fork: a chain whose blocks since i
 
 Honest producers that build on both sides of a fork are not in these numbers, so they are not the time to finality of the lottery alone. They are for slots of one second and blocks that reach every producer within four. A batch that the stakers certified, or Solana settled, does not wait for them.
 
-**The length of a slot.** `--slot-len` is how many of Solana's slots one of the ledger's has. A block has to reach every producer within four of the ledger's slots, its proof made and checked. Measure your own network before you shorten it.
+**The length of a slot.** `--slot-len` is how many of Solana's slots one of the ledger's has. A block has to reach every producer within four of the ledger's slots, its proof made and checked. Measure your own network before you shorten it. A node reads the clock of a Solana that is not on its machine every two seconds, and that alone can take half of the four. A producer draws no slot more than two slots late: its block would come too late to count as honest.
 
 ## Certificates
 
@@ -42,7 +42,7 @@ A staker that holds the lock of a batch signs that its block is the next final o
 
 **Such a network is closed to new stakers today, and nothing on Solana keeps them out.** The producers that `keygen` named are the only ones with keys to vote. Anybody can bond a stake on Solana, and from the epoch whose table has it that stake counts in the total and votes for nothing. If a third of the total does not vote, whether it is a stranger's or of a producer that never returns, no batch locks: nothing more is certified or settled, and there is no way on. Watch the table of stakes, and do not put value on such a network until stakers can register keys to vote.
 
-**What costs a stake.** Two blocks for one slot, two promises for one slot or number, two certified statements for one number, a promise where Solana settled another batch, or a strip of data that is not the header's. The whole stake goes: 90% burnt, 10% to whoever showed it. Stake that stands behind a convicted staker goes too, for two statements of one number.
+**What costs a stake.** Two blocks for one slot, two promises for one slot or number, two certified statements for one number, or a promise where Solana settled another batch. The whole stake goes: 90% burnt, 10% to whoever showed it. The vault would also take a stake for a strip of data that is not the header's, but nodes sign the data they serve as another message than the one the vault reads, so today that costs nobody a stake: a watchtower only prints a warning. Stake that stands behind a convicted staker goes too, for two statements of one number.
 
 A stake that leaves is at risk until the second epoch after is over. At one second a slot that can take 24 days.
 
@@ -56,7 +56,11 @@ A stake that leaves is at risk until the second epoch after is over. At one seco
 4. Each member releases its key for that batch and no other. The batch opens.
 5. An order that does not open is shown to be void, by the seats' keys or by a proof of them, whichever is shorter.
 
-What is proved: a member that locks one batch a number releases too few keys to open a different batch's orders (`SlotEncryption.challenge_agreement_le`, `twin_block_stays_sealed`). An order that somebody encrypted honestly is never shown void (`honest_never_voided`). The void orders pay exactly for the bytes that show them, and an order that opens gets its reserve back (`void_settle_honest_free_and_spoilers_cover_exact_cost`).
+**With fewer than 85 seats, a lock may open orders of a round that failed.** Members of a network of 85 seats or more release too few keys, when they lock one batch a number, to open the orders of a different batch (`SlotEncryption.twin_block_stays_sealed`, whose bound asks for a threshold above the seats off the rules and 28 more). `keygen` makes 16 seats unless told otherwise, and there it holds by chance only: with four members about one failed round in 90,000 goes wrong. `sealed_across_rounds` in `/status` says which case a network is in.
+
+**Whoever makes a batch can leave an order out and read it afterwards.** The keys of the locked batch open every order that was sealed to its round, also one that the batch does not have.
+
+What is proved for every number of seats: an order that somebody encrypted honestly is never shown void (`honest_never_voided`). The void orders pay exactly for the bytes that show them, and an order that opens gets its reserve back (`void_settle_honest_free_and_spoilers_cover_exact_cost`).
 
 `--seats` is among how many equal seats the keys are shared by stake. More seats follow the stake more closely, and each has 5.4 MB of keys that every node reads. When the stakes have moved too far from the seats, the network stops taking such orders until its members register new keys, and that step is not built.
 
@@ -66,7 +70,7 @@ Two kinds of secret should be gone once their time is over, so that whoever take
 
 **A committee member's seed.** The key of its votes, its tickets and its slot encryption come from one seed in one file. `hand-over` writes the seed over before the member signs the next committee in, so no member of a committee that handed over can still vote or open an order of the old epoch.
 
-**A producer's slot key.** Every slot's secret comes from a tree of seeds, and after a slot only the seeds of later ones are kept. Whoever learns the memory later cannot make a block for an earlier slot (`Samasika/KeySchedule`, `Samasika/ForwardSecure`). The key store is `solana-squared-node/src/keystore.rs`. **The node does not use it yet**: its producers draw with a key made of the producer's Ed25519 key, which does not change from slot to slot.
+**A producer's slot key.** Every slot's secret comes from a tree of seeds, and after a slot only the seeds of later ones are kept. Whoever learns the memory later cannot make a block for an earlier slot (`Samasika/KeySchedule`, `Samasika/ForwardSecure`). The key store is `solana-squared-node/src/keystore.rs`. **The node does not use it yet**: its producers draw with a key made of the producer's Ed25519 key, which does not change from slot to slot. So a key that is stolen once counts as dishonest from the first slot on: the honest two thirds are stake whose machines are never broken into, for as long as the chain lives. What protects a reader who comes late is the stakers' certificate and what Solana settled.
 
 What erasing asks of you:
 

@@ -86,7 +86,7 @@ hand over the definitions, and the handlers' by running the program's text on sy
 ## What no statement covers
 
 * **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. Its instructions that Lean does not have are `INVOKE`, `READ`, `RUN_*`,
-  `CHECK_OPEN`/`WRITE`/`CRANK`, `CLAIMS_*`, `STAKER_*`, `CERTIFY`, `MOVER` and those of tokens.
+  `CHECK_OPEN`/`WRITE`/`CRANK`, `CLAIMS_*`, `MOVER` and those of tokens. `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
 * **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that nobody but the owner writes an account, as a premise of `Lives`. The second is a theorem of
   the runtime's specification (`Svm.SlotBank.commit_changed`) that is not joined to it.
 * **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. That a wallet's lamports fall only in a transaction signed for
