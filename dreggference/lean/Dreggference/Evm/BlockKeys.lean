@@ -14,7 +14,8 @@ its template by code, and the receiver computes the key. In the protocol's terms
 (`Dsig.Compiler.SlabKey`):
 
 * A template is a whole path (`PathCode`: the code and the path's shape; key `pathKey`) or a
-  basic block (`SegCode`: the code and the block's start pc, nothing else; key `Seg.segKey`).
+  region of the code (`SegCode`: the code, the region's start pc, extent and shape, nothing else; key
+  `Seg.segKey`).
   `pathCanon` and `segCanon` are their rewritings; the specification of each is that the code's
   circuit, with Keccak-f as the permutation, has a witness on the public words, which is what
   `pathKey_sound`, `Seg.segKey_sound` and `Seg.segKey_inst` start from. `tmplCanon` is the two
@@ -55,28 +56,30 @@ structure PathCode where
   code : ByteArray
   shape : Shape
 
-/-- What a basic block's key depends on: the fork's extensions, the contract's code and the
-block's start pc. -/
+/-- What a region's key depends on: the fork's extensions, the contract's code, the region's start pc and
+its extent. -/
 structure SegCode where
   feats : List Feature
   code : ByteArray
   start : Nat
+  /-- How far the template goes from `start` (`Seg.Extent`). -/
+  ext : Seg.Extent
   /-- The template's variant for its computed memory bases (`MemShape`). -/
   shape : MemShape := []
 
 /-- The key of a path template. -/
 def pathKeyOf (c : PathCode) : SlabKey.Key := SlabKey.Circuit.key (pathKey c.feats c.code c.shape)
 
-/-- The key of a basic block's template. -/
-def segKeyOf (c : SegCode) : SlabKey.Key := SlabKey.Circuit.key (Seg.segKey c.feats c.code c.start c.shape)
+/-- The key of a region's template. -/
+def segKeyOf (c : SegCode) : SlabKey.Key := SlabKey.Circuit.key (Seg.segKey c.feats c.code c.start c.ext c.shape)
 
 /-- The node gives the name `keccak-f1600` the Keccak-f permutation's relation. -/
 def KeccakRel (R : SlabKey.Rels) : Prop :=
   ∀ i o, R Dsig.Compiler.SlabCall.keccakFCo.tag Dsig.Compiler.SlabCall.keccakFCo.params i o ↔
     Dsig.Compiler.SlabCall.keccakFCo.Rel i o
 
-theorem segKey_co {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape} :
-    ∀ b ∈ (Seg.segKey feats code start sp).calls, b.co = Dsig.Compiler.SlabCall.keccakFCo := by
+theorem segKey_co {feats : List Feature} {code : ByteArray} {start : Nat} {ex : Seg.Extent} {sp : MemShape} :
+    ∀ b ∈ (Seg.segKey feats code start ex sp).calls, b.co = Dsig.Compiler.SlabCall.keccakFCo := by
   intro b hb
   unfold Seg.segKey at hb
   split at hb
@@ -96,12 +99,12 @@ def pathCanon (R : SlabKey.Rels) (hR : KeccakRel R) : SlabKey.Canon R PathCode w
     exact SlabKey.refines_of_circuit R _
       (fun b hb i o => by rw [pathKey_co b hb]; exact hR i o) _ (fun _ w hw => ⟨w, hw⟩)
 
-/-- **A basic block's key as a function of its code and start pc** (`SlabKey.Canon`): a proof
+/-- **A region's key as a function of its code, start pc and extent** (`SlabKey.Canon`): a proof
 under it gives a witness of `Seg.segKey` of the code and start on the public words (the
 hypothesis of `Seg.segKey_sound` and `Seg.segKey_inst`, and what `Seg.Accepted` asks of every
 stage). Who discharges `hR`: as for `pathCanon`. -/
 def segCanon (R : SlabKey.Rels) (hR : KeccakRel R) : SlabKey.Canon R SegCode where
-  spec := fun c pub => ∃ w, (Seg.segKey c.feats c.code c.start c.shape).Sat pub w
+  spec := fun c pub => ∃ w, (Seg.segKey c.feats c.code c.start c.ext c.shape).Sat pub w
   key := fun c => some (segKeyOf c)
   sound := by
     intro c k hk
@@ -174,7 +177,7 @@ def Lane (cls : Members) (t : Tmpl) (pub : List (BitVec 64)) : Prop :=
 /-- Every lane of every member has a witness of its template's circuit. -/
 def Proved (cls : Members) : Prop :=
   (∀ c pub, Lane cls (.inl c) pub → ∃ w, (pathKey c.feats c.code c.shape).Sat pub w) ∧
-  ∀ c pub, Lane cls (.inr c) pub → ∃ w, (Seg.segKey c.feats c.code c.start c.shape).Sat pub w
+  ∀ c pub, Lane cls (.inr c) pub → ∃ w, (Seg.segKey c.feats c.code c.start c.ext c.shape).Sat pub w
 
 /-- **What a receiver establishes of a block whose members it knows by their codes.** The
 receiver computes each member's wiring value at the member's point from the code
@@ -216,7 +219,7 @@ executed basic block's. -/
 def FrameIn (cls : Members) (k : KeyFrame) : Prop :=
   match k.key with
   | .path sh pub => Lane cls (.inl ⟨k.feats, k.code, sh⟩) pub
-  | .segs stages => ∀ s ∈ stages, Lane cls (.inr ⟨k.feats, k.code, s.start, s.shape⟩) s.pubIo
+  | .segs stages => ∀ s ∈ stages, Lane cls (.inr ⟨k.feats, k.code, s.start, s.ext, s.shape⟩) s.pubIo
 
 theorem frame_accepted {cls : Members} (hp : Proved cls) {k : KeyFrame} (h : FrameIn cls k) :
     k.Accepted := by
@@ -224,7 +227,7 @@ theorem frame_accepted {cls : Members} (hp : Proved cls) {k : KeyFrame} (h : Fra
   cases key with
   | path sh pub => exact hp.1 ⟨feats, code, sh⟩ pub h
   | segs stages =>
-    exact fun s hs => (hp.2 ⟨feats, code, s.start, s.shape⟩ s.pubIo (h s hs)).elim fun _ hw => Seg.segPath_of_key hw
+    exact fun s hs => (hp.2 ⟨feats, code, s.start, s.ext, s.shape⟩ s.pubIo (h s hs)).elim fun _ hw => Seg.segPath_of_key hw
 
 mutual
 /-- Every frame of a call tree is among the block's members' lanes. -/

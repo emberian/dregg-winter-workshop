@@ -35,13 +35,13 @@ set_option autoImplicit false
 def planned (feats : List Feature) (code : ByteArray) : List Stage → Option (List (Stage × SegPlan))
   | [] => some []
   | s :: rest =>
-    match segPlan feats code s.start s.shape, planned feats code rest with
+    match segPlan feats code s.start s.ext s.shape, planned feats code rest with
     | some p, some ps => some ((s, p) :: ps)
     | _, _ => none
 
 theorem planned_mem {feats : List Feature} {code : ByteArray} :
     ∀ {ss : List Stage} {ps : List (Stage × SegPlan)}, planned feats code ss = some ps →
-      ∀ x ∈ ps, x.1 ∈ ss ∧ segPlan feats code x.1.start x.1.shape = some x.2
+      ∀ x ∈ ps, x.1 ∈ ss ∧ segPlan feats code x.1.start x.1.ext x.1.shape = some x.2
   | [], ps, h, x, hx => by
     simp only [planned, Option.some.injEq] at h; subst h; cases hx
   | s :: rest, ps, h, x, hx => by
@@ -187,13 +187,13 @@ stack's public words: `Accepted` for every stage whose public words are such a s
 block's instances proved as one batch member per template (`emit-evm-tx --segs .. --out`) enter
 `chain_run`. Who discharges `hplain`: the receiver, deciding `SegStack.Plain` of the circuit it
 computes from the code. -/
-theorem stack_accepted {feats : List Feature} {code : ByteArray} {start n : Nat} {sp : MemShape} {pub : List (BitVec 64)}
-    {w : Nat → BitVec 64} (hplain : SegStack.Plain (segPath feats code start sp))
-    (h : (SegStack.stack (segPath feats code start sp) n).Sat pub w) :
-    pub = (List.range n).flatMap (fun r => (segPath feats code start sp).pubIoWords.map
-      (SegStack.inst w (segPath feats code start sp).numWords r)) ∧
-    ∀ r, r < n → ∃ w', (segPath feats code start sp).Sat ((segPath feats code start sp).pubIoWords.map
-      (SegStack.inst w (segPath feats code start sp).numWords r)) w' :=
+theorem stack_accepted {feats : List Feature} {code : ByteArray} {start n : Nat} {ex : Extent} {sp : MemShape} {pub : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hplain : SegStack.Plain (segPath feats code start ex sp))
+    (h : (SegStack.stack (segPath feats code start ex sp) n).Sat pub w) :
+    pub = (List.range n).flatMap (fun r => (segPath feats code start ex sp).pubIoWords.map
+      (SegStack.inst w (segPath feats code start ex sp).numWords r)) ∧
+    ∀ r, r < n → ∃ w', (segPath feats code start ex sp).Sat ((segPath feats code start ex sp).pubIoWords.map
+      (SegStack.inst w (segPath feats code start ex sp).numWords r)) w' :=
   let h' := SegStack.stack_sat hplain h
   ⟨h'.1, fun r hr => ⟨_, h'.2 r hr⟩⟩
 

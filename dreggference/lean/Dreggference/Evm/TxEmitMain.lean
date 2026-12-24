@@ -14,7 +14,8 @@ path makes it compares the call record words the parent computes with the child'
 (`TxKeys.linkedRes`: each frame's path tree with its children's linked results in place of their
 runs) and compares it with Jaune's run of the frame. With `<outDir>`, each frame's circuit, public
 words and witness are written as `tx<N>_f<frame>.slbc`, `.pub`, `.wit`.
-With `--segs`, every frame is checked instead as a chain of basic-block instances (`TxSegs`).
+With `--segs`, every frame is checked instead as a chain of template instances, one per region of the code
+the run goes along (`TxSegs`, `Seg.region`), or per basic block with `--basic`.
 -/
 
 namespace Dreggference.Evm.TxEmit
@@ -237,14 +238,28 @@ end Dreggference.Evm.TxEmit
 /-- A transaction index, or `all`. -/
 def txArg (s : String) : Option Nat := if s == "all" then none else some s.toNat!
 
+/-- The regions' limits from the options `--basic` (basic blocks), `--len <n>`, `--arm <n>`, `--nest <n>`,
+`--revert <n>` and `--sides none|entry|all` (`Seg.Limits`), and the other arguments. -/
+def limits : List String → Option Dreggference.Evm.Seg.Limits → Option Dreggference.Evm.Seg.Limits × List String
+  | "--basic" :: l, _ => (none, (limits l none).2)
+  | "--len" :: n :: l, L => limits l (L.map ({ · with len := n.toNat! }))
+  | "--arm" :: n :: l, L => limits l (L.map ({ · with arm := n.toNat! }))
+  | "--nest" :: n :: l, L => limits l (L.map ({ · with nest := n.toNat! }))
+  | "--revert" :: n :: l, L => limits l (L.map ({ · with revert := n.toNat! }))
+  | "--sides" :: v :: l, L => limits l (L.map ({ · with sides := if v == "all" then .all else if v == "none" then .none else .entry }))
+  | x :: l, L => let (L, l) := limits l L; (L, x :: l)
+  | [], L => (L, [])
+
 def main (args : List String) : IO UInt32 := do
+  let (L, args) := limits args (some {})
+  let segs := fun dir tx solve only out => Dreggference.Evm.TxSegs.run dir (txArg tx) solve only out L
   match args with
   | ["--checks", dir] => Dreggference.Evm.TxEmit.checkBlock dir
-  | ["--segs", dir, tx, "--out", o] => Dreggference.Evm.TxSegs.run dir (txArg tx) true none (some o)
-  | ["--segs", dir, tx] => Dreggference.Evm.TxSegs.run dir (txArg tx) true
-  | ["--segs-nowit", dir, tx] => Dreggference.Evm.TxSegs.run dir (txArg tx) false
-  | ["--segs", dir, tx, fr] => Dreggference.Evm.TxSegs.run dir (txArg tx) true (some fr.toNat!)
-  | ["--segs-nowit", dir, tx, fr] => Dreggference.Evm.TxSegs.run dir (txArg tx) false (some fr.toNat!)
+  | ["--segs", dir, tx, "--out", o] => segs dir tx true none (some o)
+  | ["--segs", dir, tx] => segs dir tx true none none
+  | ["--segs-nowit", dir, tx] => segs dir tx false none none
+  | ["--segs", dir, tx, fr] => segs dir tx true (some fr.toNat!) none
+  | ["--segs-nowit", dir, tx, fr] => segs dir tx false (some fr.toNat!) none
   | [dir, tx] => Dreggference.Evm.TxEmit.run dir tx.toNat! none
   | [dir, tx, out] => Dreggference.Evm.TxEmit.run dir tx.toNat! (some out)
-  | _ => IO.eprintln "usage: emit-evm-tx <recording dir> <tx index> [<outDir>] | emit-evm-tx --checks <recording dir> | emit-evm-tx --segs[-nowit] <recording dir> <tx index>|all [<frame> | --out <dir>]"; return 2
+  | _ => IO.eprintln "usage: emit-evm-tx <recording dir> <tx index> [<outDir>] | emit-evm-tx --checks <recording dir> | emit-evm-tx --segs[-nowit] <recording dir> <tx index>|all [<frame> | --out <dir>] [--basic | --len <n> --arm <n> --nest <n> --revert <n> --sides none|entry|all]"; return 2

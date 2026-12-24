@@ -1,14 +1,15 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.SymExtend
+import Dreggference.Evm.SegFork
 import Dreggference.Evm.SymEq
 
 /-!
-# Segment templates: one basic block of a code, lifted from a symbolic entry
+# Segment templates: a region of a code, lifted from a symbolic entry
 
-A segment template is the lifter's tree for one basic block of a code, lifted once from a
-symbolic entry state with no execution, so that every execution of the block is an instance of
-it. It is the lane's lifter (`Sym.lift` in `exec` mode, `ev = none`) run from `segEntry` with the
-fuel of the block's body (`blockLen`), so the lift stops at the cut by fuel (`Stuck.pre`, the tree
+A segment template is the lifter's tree for one region of a code (`Extent`: a basic block,
+`Extent.basic`, or a longer one past `JUMPI`s, `Sym.Span`), lifted once from a
+symbolic entry state with no execution, so that every execution of the region is an instance of
+it. It is the lifter (`Sym.Span.lift`: `Sym.lift` in `exec` mode, `ev = none`, for the region's
+instructions) run from `segEntry`, so the lift stops at the cut by fuel (`Stuck.pre`, the tree
 before the cut; `Stuck.state`, the symbolic state at the cut), or ends the frame inside the block
 (a halt), or stops earlier where the block needs a literal the code alone does not give.
 
@@ -29,11 +30,11 @@ is read as observations (`called`, as after a call); the return data is the envi
 hand-off as the memory is), so a `RETURNDATACOPY` after the block that called reads it; the
 segment's own observations are numbered from `ownBase`.
 
-**What a template depends on.** The code and the start pc. The template is lifted at the depth
-the block reaches (`segDepth`, a walk of the block's instructions); a lift from a deeper entry
+**What a template depends on.** The code, the start pc and the extent. The template is lifted at the
+extent's depth (for a basic block `segDepth`, a walk of the block's instructions); a lift from a deeper entry
 gives the same tree with the deeper atoms untouched below the stack (`Sym.lift_extend`), so the
 template serves every frame state with at least that many words. No entry memory size: expansion
-is charged on the size term (`Tree.grow`). The template carries no guard: `exec` makes none. Where
+is charged on the size term (`Tree.grow`). A basic block's template carries no guard: `exec` makes none. Where
 the block needs a literal the code alone does not give (a length that is a handed-in word or
 memory content, an `EXP` exponent, a jump target) the lift stops there. A block ends before its
 terminating `JUMP` or `JUMPI` (the jump is the hand-off to the next segment), before a `JUMPDEST`
@@ -174,16 +175,27 @@ theorem segEntryAt_add (b pc depth k : Nat) :
     segEntryAt b pc (depth + k) = (segEntryAt b pc depth).extend (extAtoms b depth k) := by
   simp [segEntryAt, SymState.extend, stackAtoms_add]
 
-/-- The lift of the block at `start` from the entry with atoms numbered from `b`. -/
-def segLiftAt (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (b start depth : Nat) :
-    Except Stuck Tree :=
-  lift cfg getOp jumpOk none (blockLen getOp start) (segEntryAt b start depth)
+/-- **How far a template goes** from its start: the stack words it is lifted over and the region it
+lifts (`Span`: instructions, `JUMPI`s taken to one side, forks whose arms meet). The theorems hold for
+every extent; one that does not fit the code has no template. -/
+structure Extent where
+  depth : Nat
+  span : Span
+  deriving DecidableEq, Repr, Inhabited, Hashable
 
-/-- **The segment template** of the block at `start`: `lift` in `exec` mode from `segEntry` with
-the block's fuel. -/
-def segLift (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (start depth : Nat) :
+/-- The extent of the basic block at `start`. -/
+def Extent.basic (getOp : Nat → Option Op) (start : Nat) : Extent :=
+  ⟨segDepth getOp start, .run (blockLen getOp start) .cut⟩
+
+/-- The lift of the region `x` at `start` from the entry with atoms numbered from `b`. -/
+def segLiftAt (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (b start depth : Nat) (x : Span) :
     Except Stuck Tree :=
-  segLiftAt cfg getOp jumpOk 0 start depth
+  x.lift cfg getOp jumpOk (segEntryAt b start depth)
+
+/-- **The segment template** of the region `x` at `start`: `Span.lift` from `segEntry`. -/
+def segLift (cfg : Cfg) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) (start depth : Nat) (x : Span) :
+    Except Stuck Tree :=
+  segLiftAt cfg getOp jumpOk 0 start depth x
 
 /-- The entry depth of a word that is a handed-in word of an entry with `depth` words numbered
 from `b`. -/

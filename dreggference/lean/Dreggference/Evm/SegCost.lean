@@ -1173,7 +1173,7 @@ inductive Tmpl where
 
 def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start : Nat) : Tmpl :=
   let depth := Seg.segDepth c.getOp start
-  match Seg.segLift cfg c.getOp c.jumpOk start depth with
+  match Seg.segLift cfg c.getOp c.jumpOk start depth (Seg.Extent.basic c.getOp start).span with
   | .ok t => .tree (treeKey false 7 t) t none [] 0 none
   | .error st =>
     if st.why == .fuel then
@@ -1540,7 +1540,7 @@ def libTime (feats : List Sym.Feature) (name : String) (code : ByteArray) : IO U
   for start in Seg.blockStarts c.getOp code.size do
     let t0 ← IO.monoNanosNow
     let depth := Seg.segDepth c.getOp start
-    let r := Seg.segLift cfg c.getOp c.jumpOk start depth
+    let r := Seg.segLift cfg c.getOp c.jumpOk start depth (Seg.Extent.basic c.getOp start).span
     let t? : Option Sym.Tree := match r with
       | .ok t => some t
       | .error st => if st.why == .fuel then some (st.pre (Seg.cutLeaf [] st.state depth)) else none

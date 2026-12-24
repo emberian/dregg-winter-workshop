@@ -1,4 +1,4 @@
-//! Every basic-block instance of recorded mainnet block 26651203 whose witness satisfies its
+//! Every template instance of recorded mainnet block 26651203 whose witness satisfies its
 //! template's key, proved as batch members: one member per template, its instances side by side
 //! (Lean `Dreggference.Evm.SegStack.stack`: the template's AND rows one uniform row block, its
 //! multiplication rows shifted per instance, its public words in instance order; `stack_sat`: a
@@ -7,7 +7,9 @@
 //!
 //! `emit-evm-tx --segs consensus/ethcap/mainnet/26651203 all --out <dir>`
 //! (`dreggference/lean/Dreggference/Evm/TxSegs.lean`) replays the block with Jaune, cuts every
-//! frame that runs code into its executed basic blocks, solves each instance's witness from its
+//! frame that runs code along the regions of its code (past absorbed guards, over forks whose arms
+//! meet, through a dispatcher: `Seg.region`; with `--basic`, into its executed basic blocks; what each
+//! costs is in `docs/notes/evm-superblock-forks.md`), solves each instance's witness from its
 //! public words against its template's key, checks the hand-offs and the composed run against
 //! Jaune's, and writes `m<id>.slbc` (the stacked path circuit, Keccak-f as AND rows: a batch member
 //! runs no call blocks), `m<id>.pub`, `m<id>.wit` per template and `templates.tsv` (per template:

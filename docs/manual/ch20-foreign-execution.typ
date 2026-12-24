@@ -17,7 +17,7 @@ A lifter does the decoding *before* the proof. The code is public. So cut the ru
   [], [*Solana*], [*Ethereum*], [*RISC-V*],
   [Reads], [An sBPF `.so`], [Contract bytecode], [An RV64IM ELF, with compressed instructions],
   [Meaning], [`Svm`, the specification of Solana's runtime], [`Jaune.Frame.run`], [A machine tied to the official Sail model],
-  [Piece], [From cut point to cut point], [A basic block, or a whole path], [A region, with loop bodies unrolled],
+  [Piece], [From cut point to cut point], [A region past guards and forks, or a whole path], [A region, with loop bodies unrolled],
   [Theorem], [`bpfExecute_of_liftPlan`], [`SymSound.lift_cont`, `SegSound`], [`whole_received`, `registered_received`, `hiding_received`],
   [Where], [`solana-lift/lean`], [`Dreggference/Evm`], [`rvlift/lean`],
 )
@@ -37,6 +37,8 @@ On one mainnet slot, 482,658,242, 99.49% of the 7.2 million instructions that ra
 An EVM contract keeps values on a stack and in a memory of its own, and neither has names. `exec` runs the bytecode on symbols. What comes out is a tree: branches on conditions, reads and writes of storage, and an outcome at each leaf. For WETH9, `transfer`, `transferFrom`, `approve`, `balanceOf` and `allowance` lift from the deployed bytes, for every caller and every world (`Weth9Lift`).
 
 Some code will not become a tree. `name()` copies a string whose length is in storage, so an offset depends on data. There the lifter follows one execution and *observes*: the value is an input of the piece, and the piece before has to hand it over.
+
+A compiler puts a branch on every checked addition, and most of them have one side that only reverts. A piece goes past such a branch, and its circuit checks the condition. Where the two sides of a short branch meet again, both are lifted and the condition selects each word (`fork_sound`). On one mainnet block this turned 91,105 basic blocks into 18,693 pieces and 92 MB of proofs into 38.
 
 The same machinery goes the other way. A contract can be written in Lean in a small language, compiled to EVM bytes, and proved from the bytes. `OrderEscrow` in #link(<ch10-reverse>)[Chapter 10] is one.
 

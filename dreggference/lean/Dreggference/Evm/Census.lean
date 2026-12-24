@@ -2,6 +2,7 @@
 import Dreggference.Evm.Recording
 import Dreggference.Evm.SymCallLink
 import Dreggference.Evm.NodeMemo
+import Dreggference.Evm.SegSuper
 
 /-!
 # `evm-census`: what the lifter lifts on a real block, and where it stops
@@ -36,6 +37,11 @@ gas of the instructions they stop, with the frames and transactions they stop an
 transactions they first stop; the codes that carry the block's gas (code hash, address, the
 name of a recorded contract with that code, gas, lifted share, frames, top selectors); the
 precompile calls by address; the creations.
+
+**Cuts.** How many instances the block's frames are proved as when each run is cut after every jump (basic
+blocks), and when it is cut along the regions of its code (`Seg.region`): straight on through literal
+jumps, past the guards whose other side reverts, and over the forks whose arms meet; with why each
+region ends where the run is cut.
 
 **Entry points.** For each named contract, each selector its dispatcher compares the call data
 against (a `PUSH4` followed within two instructions by `EQ`), and each call data size with which
@@ -677,9 +683,21 @@ def run (dir contracts : System.FilePath) : IO UInt32 := do
   IO.println "\n== the block: every frame lifted along its own execution (Sym.trace), restarting \
     from the concrete state after each instruction where lifting stops =="
   let totRef ← IO.mkRef ({} : Totals)
+  let views : List (String × Seg.Limits) := [("literal jumps alone", { revert := 0, arm := 0, sides := .none }),
+    ("and guards", { arm := 0, sides := .none }), ("and forks", { sides := .none }), ("and dispatchers", {})]
+  let cutRef ← IO.mkRef (views.map fun _ => (({} : Std.HashMap UInt64 Seg.Regions), ({} : Seg.Cuts)))
   let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Acc)) fun (t : TxRun) (acc : Acc) => do
     let (tot, tc) ← censusTx cfg r.receipts (← totRef.get) t acc
     totRef.set tot
+    for fr in acc.frames do
+      if !fr.ranCode then continue
+      let code := fr.ctx.code
+      let h := hash code.data
+      let c := codeTable code
+      let kc := keyCfg feats code
+      cutRef.modify fun l => (views.zip l).map fun ((_, L), (rs, cuts)) =>
+        let (r, cuts) := Seg.cutRun L kc c fr.runs (rs.getD h {}) cuts
+        (rs.insert h r, cuts)
     let first := tc.stops[0]?.map fun (f, _, txt, _) => s!"; first stop: frame {f} {txt}"
     IO.println s!"tx {tc.index}: {tc.kind}, gas {tc.gas}, instructions' gas {tc.execGas}, \
       lifted {tc.liftedGas} ({pct tc.liftedGas tc.execGas}), in frames lifting whole {tc.wholeGas} \
@@ -738,6 +756,12 @@ def run (dir contracts : System.FilePath) : IO UInt32 := do
   for (name, f) in buckets do
     let xs := txs.filter f
     IO.println s!"  {name}\t{xs.size}\t{sumBy xs (·.gas)}"
+  -- Cuts.
+  IO.println "\n== instances a frame is proved as, by where its run is cut =="
+  for ((name, _), (_, cuts)) in views.zip (← cutRef.get) do
+    IO.println s!"{name}: {cuts.basic} executed basic blocks in {cuts.stages} regions"
+    for (k, v) in cuts.ends.toArray.qsort (fun a b => a.2 > b.2) do
+      IO.println s!"  {v}\t{k}"
   -- Stops.
   let rows := tot.stops.toArray.qsort fun a b => a.2.gas > b.2.gas || (a.2.gas == b.2.gas && a.1 < b.1)
   IO.println "\n== where lifting stops, by the gas of the instructions it stops \

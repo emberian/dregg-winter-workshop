@@ -1,17 +1,21 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.TxKeys
 import Dreggference.Evm.SegStack
+import Dreggference.Evm.SegSuper
 
 /-!
-# A recorded transaction's frames as chains of basic-block instances
+# A recorded transaction's frames as chains of template instances
 
 `emit-evm-tx --segs <recording dir> <tx index>` replays the recorded block with Jaune and, for every
 frame of the transaction that runs code, does what a prover and a receiver of a frame supplied as
 basic-block instances (`CallTree.FrameKey.segs`, `Seg.segStmt`) do, on the recorded run:
 
-* cuts the frame's run into its executed basic blocks (`blocksOf`) and makes each a `Seg.Stage`:
-  its start pc, an atom base (`stride` apart), the frame's stack depth at the block, and the
-  hand-off (the next block follows, or the block's `JUMP` or `JUMPI` with the side the run takes);
+* cuts the frame's run along the regions of its code (`Seg.region`: past the guards whose other side
+  reverts and the forks whose arms meet; `--basic`: its executed basic blocks) and makes each a `Seg.Stage`:
+  its start pc and extent, an atom base (`stride` apart), the frame's stack depth at its start, and the
+  hand-off (the next stage follows, or the `JUMP` or `JUMPI` at the cut with the side the run takes). A
+  region the run leaves inside, or that has no template or a large one, is cut shorter
+  (`Region.follow`, `Region.shorter`);
 * builds the frame's environment from the run (`frameEnv`): each instance's handed-in words are the
   stack at the block's entry, its snapshot the memory there, its entry return data (`Env.rd` at its
   base) the return data there, its own observations the words its
@@ -81,9 +85,13 @@ structure TStat where
   kec : Nat := 0
   deriving Inhabited
 
-/-- A template as an instance is proved against: its start pc and the offsets of the words its
-shape names (`Seg.shapeIn`), as `Tmpls.plans` is keyed. Two shapes of one block are two circuits. -/
-abbrev TKey := Nat × List Nat
+/-- A template as an instance is proved against: its start pc, its extent and the offsets of the words
+its shape names (`Seg.shapeIn`), as `Tmpls.plans` is keyed. Two shapes of one region are two circuits. -/
+structure TKey where
+  start : Nat
+  ext : Extent
+  off : List Nat
+  deriving BEq, Hashable, Inhabited
 
 /-- One instance as a batch member: its template (`TKey`), whether its witness satisfies the key
 (with the first failure), its public words and its witness (the path circuit's words). -/
@@ -127,35 +135,6 @@ def solveAll (inst : Array (Nat × TKey × SegPlan × List (BitVec 64))) (circ :
     out := out.push { key, stage, ok, why, pub := pubV, wit := if keep then wit else #[] }
   return (out, tmpl)
 
-def isJumpOp : Option Jaune.Op → Bool
-  | some (.jump .jump) | some (.jump .jumpi) => true
-  | _ => false
-
-/-- The executed basic blocks of a frame's run, as instruction ranges `[i, j)`: a block ends after
-its `JUMP` or `JUMPI` or before a `JUMPDEST`. -/
-def blocksOf (runs : Array Frame.Running) : Array (Nat × Nat) := Id.run do
-  let mut out : Array (Nat × Nat) := #[]
-  let mut i := 0
-  while i < runs.size do
-    let some r := runs[i]? | break
-    let mut j := i + 1
-    let mut pj := isJumpOp r.getOp
-    while j < runs.size && !pj &&
-        !(match (runs[j]?).bind (·.getOp) with | some (.jump .jumpdest) => true | _ => false) do
-      pj := isJumpOp ((runs[j]?).bind (·.getOp))
-      j := j + 1
-    out := out.push (i, j)
-    i := j
-  return out
-
-/-- The hand-off of the block `[i, j)`: its last instruction's jump and the side the run takes. -/
-def handOf (runs : Array Frame.Running) (i j : Nat) : Handoff :=
-  match (runs[j - 1]?).bind (·.getOp) with
-  | some (.jump .jump) => if j - 1 ≥ i then .jump else .fall
-  | some (.jump .jumpi) =>
-    .jumpi ((runs[j]?.map (·.pc)) != ((runs[j - 1]?).map (·.pc + 1)))
-  | _ => .fall
-
 /-- The words of a frame's environment, by index. -/
 structure Words where
   obs : Std.HashMap Nat U256 := {}
@@ -167,12 +146,11 @@ def Words.env (w : Words) (ctx : CallContext) : Env :=
     mem := fun b k => ((w.mem[b]?).map fun m => mb m k).getD 0
     msize := fun b => ((w.mem[b]?).map (·.size)).getD 0 }
 
-/-- The instance of the block `[i, j)` at base `b`: its handed-in words, its snapshot, and the words
-its observing instructions left, numbered by lifting it one instruction at a time from its entry
-(the jump that hands off is not the instance's). Returns the words and whether the lift went
-through the block. -/
-def instWords (cfg : Cfg) (c : Code) (runs : Array Frame.Running) (w : Words) (b i j : Nat)
-    (hand : Handoff) : Words × Option String := Id.run do
+/-- The instance at base `b` of the region `sp` from instruction `i` of the run: its handed-in words, its
+snapshot, and the words its observing instructions left, numbered by lifting it one instruction at a
+time from its entry. Returns the words and why the lift does not go through the region, if it does not. -/
+def instWords (cfg : Cfg) (c : Code) (runs : Array Frame.Running) (w : Words) (b i : Nat) (sp : Span) :
+    Words × Option String := Id.run do
   let some r := runs[i]? | return (w, some "no run")
   let st := r.state.machine.stack
   let mut w := w
@@ -181,103 +159,39 @@ def instWords (cfg : Cfg) (c : Code) (runs : Array Frame.Running) (w : Words) (b
   w := { w with mem := w.mem.insert b r.state.machine.memory,
                 rd := w.rd.insert b r.state.machine.returnData }
   let mut σ := segEntryAt b r.pc st.length
-  let last := if hand.drop > 0 then j - 1 else j
-  for q in [i:last] do
-    match lift cfg c.getOp c.jumpOk none 1 σ with
-    | .ok _ => return (w, none)
-    | .error s =>
-      if s.why != .fuel then return (w, some (stopKey s))
-      for n in [σ.obs:s.state.obs] do
-        if let (some r0, some r1) := (runs[q]?, runs[q + 1]?) then
-          w := { w with obs := w.obs.insert n ((r1.state.machine.stack.head?).getD 0),
-                        rd := w.rd.insert n (runBytes r0 r1) }
-      σ := s.state
+  let mut sp := sp
+  let mut q := i
+  while true do
+    match sp with
+    | .cut => return (w, none)
+    | .run 0 k => sp := k
+    | .run (n + 1) k =>
+      match Sym.lift cfg c.getOp c.jumpOk none 1 σ with
+      | .ok _ => return (w, none)
+      | .error s =>
+        if s.why != .fuel then return (w, some (stopKey s))
+        for n in [σ.obs:s.state.obs] do
+          if let (some r0, some r1) := (runs[q]?, runs[q + 1]?) then
+            w := { w with obs := w.obs.insert n ((r1.state.machine.stack.head?).getD 0),
+                          rd := w.rd.insert n (runBytes r0 r1) }
+        σ := s.state
+        q := q + 1
+        sp := .run n k
+    | .take t k =>
+      let some a := armTake c.getOp c.jumpOk none t σ | return (w, some "a JUMPI side the lift does not take")
+      σ := a.state
+      q := q + 1
+      sp := k
+    | .fork nz z k =>
+      let some a := (Span.fork nz z .cut).arm cfg c.getOp c.jumpOk none σ | return (w, some "a fork the lift does not take")
+      let some q' := followSpan runs (.fork nz z .cut) q | return (w, some "a fork the run leaves")
+      σ := a.state
+      q := q'
+      sp := k
   return (w, none)
 
-/-- The first `size` bytes of a symbolic memory read in `env`, each write's bytes evaluated once
-(`Mem.byte` at every index, computed). -/
-def concMem (env : Env) (size : Nat) : Mem → Array UInt8
-  | .zero => Array.replicate size 0
-  | .entry b => (Array.range size).map (env.mem b)
-  | .write h c o d =>
-    let base := (c.eval env).toNat + o
-    (d.bytes env).zipIdx.foldl (fun a (x, k) => if base + k < size then a.set! (base + k) x else a)
-      (concMem env size h)
-  | .copy h c s o l =>
-    let a := concMem env size h
-    let dst := (c.eval env).toNat
-    let off := (o.eval env).toNat
-    let n := s.count env (l.eval env).toNat
-    (List.range (min n (size - min size dst))).foldl (fun acc k =>
-      acc.set! (dst + k) (s.byte env (fun i => if i < size then a.getD i 0 else h.byte env i) (off + k))) a
-
-/-! ## Expressions too large to read as trees
-
-A template's expressions are trees, and a straight-line block of word arithmetic that reuses its
-results (a 512-bit `mulDiv`) gives a tree exponentially larger than the block; reading one with
-`Expr.eval` does not finish. `Tree.within` counts nodes up to a budget, so such a stage is
-reported instead of read. -/
-
-mutual
-partial def Expr.within : Nat → Expr → Nat
-  | 0, _ => 0
-  | n + 1, e =>
-    match e with
-    | .lit _ | .env _ | .obs _ | .rdsize _ => n
-    | .arg b _ | .op1 _ b => Expr.within n b
-    | .op2 _ a b => Expr.within (Expr.within n a) b
-    | .op3 _ a b c => Expr.within (Expr.within (Expr.within n a) b) c
-    | .keccak d | .word d => Data.within n d
-    | .load h k => Store.within (Expr.within n k) h
-    | .keccakR h x l => Mem.within (Expr.within (Expr.within n x) l) h
-partial def Data.within : Nat → Data → Nat
-  | 0, _ => 0
-  | n + 1, d =>
-    match d with
-    | .nil => n
-    | .cons w ws | .part w _ _ ws | .cd w _ _ ws => Data.within (Expr.within n w) ws
-    | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => Data.within n ws
-    | .mem h c _ _ ws => Data.within (Mem.within (Expr.within n c) h) ws
-partial def Store.within : Nat → Store → Nat
-  | 0, _ => 0
-  | n + 1, .init => n
-  | n + 1, .write h k v => Store.within (Expr.within (Expr.within n k) v) h
-partial def Mem.within : Nat → Mem → Nat
-  | 0, _ => 0
-  | n + 1, .zero | n + 1, .entry _ => n
-  | n + 1, .write h c _ d => Mem.within (Data.within (Expr.within n c) d) h
-  | n + 1, .copy h c _ o l => Mem.within (Expr.within (Expr.within (Expr.within n c) o) l) h
-end
-
-partial def Size.within : Nat → Size → Nat
-  | 0, _ => 0
-  | n + 1, .lit _ | n + 1, .entry _ => n
-  | n + 1, .after s x _ => Size.within (Expr.within n x) s
-  | n + 1, .afterR s x l => Size.within (Expr.within (Expr.within n x) l) s
-
-def exprsWithin (n : Nat) (es : List Expr) : Nat := es.foldl Expr.within n
-
-partial def Tree.within : Nat → Tree → Nat
-  | 0, _ => 0
-  | n + 1, t =>
-    match t with
-    | .charge _ k => Tree.within n k
-    | .grow _ s rs k => Tree.within (exprsWithin (Size.within n s) (rs.map (·.1))) k
-    | .sload x k | .guard x _ k => Tree.within (Expr.within n x) k
-    | .sstore x y k => Tree.within (exprsWithin n [x, y]) k
-    | .log ts d k => Tree.within (Data.within (exprsWithin n ts) d) k
-    | .branch c a b => Tree.within (Tree.within (Expr.within n c) a) b
-    | .eff _ args _ k => Tree.within (exprsWithin n args) k
-    | .extcopy args s _ k => Tree.within (Size.within (exprsWithin n args) s) k
-    | .call _ args s d _ _ k => Tree.within (Data.within (Size.within (exprsWithin n args) s) d) k
-    | .ret d _ | .revert d _ => Data.within n d
-    | .selfdestruct x s => Size.within (Expr.within n x) s
-    | .stop | .invalid => n
-    | .growR _ _ _ len s rs k =>
-      Tree.within (exprsWithin (Size.within (Expr.within n len) s) (rs.map (·.1) ++ rs.map (·.2))) k
-    | .logR ts h x l k => Tree.within (Mem.within (exprsWithin n (x :: l :: ts)) h) k
-    | .callR _ args s h _ k => Tree.within (Mem.within (Size.within (exprsWithin n args) s) h) k
-    | .retR h x l | .revertR h x l => Mem.within (exprsWithin n [x, l]) h
+/-- The first `size` bytes of a symbolic memory read in `env` (one memo for all of them, `memBytesC`). -/
+def concMem (env : Env) (size : Nat) (h : Mem) : Array UInt8 := (memBytes env h 0 size).toArray
 
 /-- An expression's form to depth `n`, for the report (`…` below it). -/
 def Expr.brief : Nat → Expr → String
@@ -298,42 +212,45 @@ def Expr.brief : Nat → Expr → String
     | .rdsize j => s!"rdsize{j}"
     | .keccakR _ x l => s!"keccakR({Expr.brief n x}, {Expr.brief n l})"
 
-/-- The node budget of one stage's tree and words. -/
-def budget : Nat := 200000
+/-- The distinct nodes a template may have: what planning and lowering it costs grows with their square
+(`Plan` keeps lists of the nodes seen). -/
+def budget : Nat := 4000
 
-/-- The stage's template tree, its plan's words and its cut's stack and memory fit the budget. -/
+/-- The stage's template has at most `budget` distinct nodes. -/
 def readable (p : SegPlan) : Bool :=
   let P := p.spec
-  let n := Tree.within budget p.tree
-  let n := exprsWithin n (P.plan.base ++ P.outs ++ P.fins ++ P.defs.map (·.2) ++ P.conds.map (·.1))
-  let n := match p.cut with
-    | some st => Mem.within (Size.within (exprsWithin n st.state.stack) st.state.msize) st.state.mem
-    | none => n
-  n > 0
+  (postOrder (P.plan.base ++ P.outs ++ P.fins ++ P.defs.map (·.2) ++ P.conds.map (·.1) ++ P.bases)).size ≤ budget
 
 /-- The computed bases a template's circuit checks (`PathSpec.bases`) or splits (`Seg.specBases`:
 the bases of the memory reads its words make, and of the writes those memories hold). -/
 def checkedBases (p : SegPlan) : List Expr :=
   p.mbases ++ (Seg.specBases p.spec).filter fun b => !p.mbases.any (·.beqP b)
 
-/-- A template of one code, planned once: `segPlan` at its start pc and shape, whether its words
-fit the budget (`readable`), and the computed bases the circuit checks or splits (`Seg.specBases`
+/-- A template of one code, planned once: `segPlan` at its start pc and shape, whether it is within
+the budget (`readable`), and the computed bases the circuit checks or splits (`Seg.specBases`
 of the plan's spec). -/
 structure Tmpl where
   plan : Option SegPlan
   readable : Bool := false
   bases : List Expr := []
+  deriving Inhabited
 
-/-- The templates of one code: the words each block's shape names (`Seg.shapeWords`), by start pc,
-and the plans by start pc and the offsets of those words (`MemShape`). -/
+/-- The templates of one code: its regions (`Seg.Regions`), the words each template's shape names
+(`Seg.shapeWords`), by start pc and extent, and the plans by those and the offsets of the words
+(`MemShape`). -/
 structure Tmpls where
-  words : Std.HashMap Nat (List Expr) := {}
+  regions : Regions := {}
+  words : Std.HashMap (Nat × Extent) (List Expr) := {}
   plans : Std.HashMap TKey Tmpl := {}
 
 /-- What one frame gave. -/
 structure FrameSegs where
   frame : Nat
+  /-- Its instances, and the basic blocks its run executes. -/
   blocks : Nat := 0
+  basic : Nat := 0
+  /-- Why each instance ends where it does. -/
+  ends : Std.HashMap String Nat := {}
   planned : Nat := 0
   fits : Nat := 0
   hyp : Nat := 0
@@ -407,6 +324,14 @@ def tableRun (env : Env) (ps : List (Stage × SegPlan)) : Bool × Nat × Nat × 
         m := m.insert A v
   return (true, nr, nw, "")
 
+/-- A region in short: the instructions of its runs, `T`/`F` for a `JUMPI` taken to one side, and
+`(nz|z)` for a fork. -/
+def _root_.Dreggference.Evm.Sym.Span.brief : Span → String
+  | .cut => ""
+  | .run n k => s!"{n}{match k with | .run _ _ => "." | _ => ""}{k.brief}"
+  | .take b k => s!"{if b then "T" else "F"}{k.brief}"
+  | .fork nz z k => s!"({nz.brief}|{z.brief}){k.brief}"
+
 /-- `f ()` and the wall nanoseconds it took (`IO.lazyPure` keeps the work at this point). -/
 def timed {α : Type} (f : Unit → α) : IO (α × Nat) := do
   let t0 ← IO.monoNanosNow
@@ -449,7 +374,7 @@ def keyHypWhy (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : String :=
   else "none"
 
 /-- One frame as a chain of instances, checked on its run. -/
-def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls) (verbose : Bool := false)
+def frameSegs (feats : List Feature) (L : Option Limits) (fr : FrameRec) (solve : Bool) (tm : Tmpls) (verbose : Bool := false)
     (circ : TKey → Bool := fun _ => false) (keep : Bool := false) : IO (FrameSegs × Tmpls) := do
   let say := fun (m : String) => do if verbose then IO.eprintln s!"{← IO.monoMsNow} ms: {m}"
   -- a stage or hand-off over a second is reported with its parts' times
@@ -461,52 +386,90 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
   let c := codeTable code
   let cfg := keyCfg feats code
   let runs := fr.runs
-  let bl := blocksOf runs
-  let mut f : FrameSegs := { frame := fr.frame, blocks := bl.size }
+  let mut f : FrameSegs := { frame := fr.frame, basic := basicBlocks runs }
   let mut w : Words := {}
   let mut stages : Array Stage := #[]
-  for (idx, (i, j)) in bl.toList.zipIdx.map (fun (x, n) => (n, x)) do
-    let some r := runs[i]? | continue
-    let hand := handOf runs i j
-    let b := (idx + 1) * stride
-    let (w', stop) := instWords cfg c runs w b i j hand
-    w := w'
-    if let some why := stop then f := f.note s!"lift stops: {why}"
-    stages := stages.push { start := r.pc, base := b, depth := r.state.machine.stack.length, pubIo := [], hand }
+  let mut tmplOf : Array (TKey × Tmpl) := #[]
+  let mut ranges : Array (Nat × Nat) := #[]
+  let mut tm := tm
+  -- cut the run into stages, each the longest extent of its region that the run goes along and that has a
+  -- template of at most `budget` nodes, else its basic block
+  let mut at0 := 0
+  while at0 < runs.size do
+    let i := at0
+    let some r := runs[i]? | break
+    let depth := r.state.machine.stack.length
+    let b := (stages.size + 1) * stride
+    let jb := basicEnd runs i
+    let mut cands : List (Extent × Nat × String) := [(Extent.basic c.getOp r.pc, jb, "a basic block")]
+    if let some L := L then
+      let ((rs, rg, at_), tReg) ← timed fun _ => regionOf L cfg c runs tm.regions i
+      slow s!"region at pc {r.pc}" [("walk", tReg)]
+      tm := { tm with regions := rs }
+      let m := at_.size - 1
+      let ends := if at_.getD m 0 ≥ runs.size then "the frame ends"
+        else if m == rg.atoms.size then rg.why else "the run leaves the region"
+      let pcs := fun k => ((runs[at_.getD k 0]?).map (·.pc)).getD 0
+      -- a run that ends inside its region is an instance of the whole region
+      let m' := if at_.getD m 0 ≥ runs.size then rg.atoms.size else m
+      let more := ((rg.shorter c.getOp pcs m).filter fun k => at_.getD k 0 > jb).map fun k =>
+        (rg.extent k, at_.getD k 0, "a shorter region: the whole has no template, or a large one")
+      if m > 0 && at_.getD m 0 ≥ jb then
+        cands := (rg.extent m', at_.getD m 0, ends) :: more ++ cands
+    let mut got := false
+    for (ex, j, why) in cands do
+      if got then break
+      let last := why == "a basic block"
+      let ((w', stop), tInst) ← timed fun _ => instWords cfg c runs w b i ex.span
+      let envI := (w'.env fr.ctx).comap (b + ·)
+      let (ws, tWords) ← match tm.words[(r.pc, ex)]? with
+        | some ws => pure (ws, 0)
+        | none => timed fun _ => Seg.shapeWordsAt cfg c r.pc ex
+      tm := { tm with words := tm.words.insert (r.pc, ex) ws }
+      let (shape, tShape) ← timed fun _ => Seg.shapeIn ws envI
+      let tk : TKey := ⟨r.pc, ex, shape.map (·.2)⟩
+      let (T, tPlan) ← match tm.plans[tk]? with
+        | some T => pure (T, 0)
+        | none => timed fun _ =>
+          let plan := planOf cfg c r.pc ex shape
+          let rd := plan.any readable
+          let bases := if rd then (plan.map checkedBases).getD [] else []
+          { plan, readable := rd && (last || bases.all fun e => (lowFive shape e).isSome), bases : Tmpl }
+      tm := { tm with plans := tm.plans.insert tk T }
+      slow s!"stage {stages.size} (pc {r.pc}, {ex.span.size} steps, {T.readable})"
+        [("instance", tInst), ("shape words", tWords), ("shape", tShape), ("plan", tPlan)]
+      -- an address of the arm a run does not take can be any word: the circuit asks every base below 2^128
+      if last || (stop.isNone && T.readable && ex.depth ≤ depth && depth + ex.span.size ≤ 1024 &&
+          (Seg.evals envI T.bases).all (·.toNat < 2 ^ 128)) then
+        got := true
+        w := w'
+        if let some why := stop then f := f.note s!"lift stops: {why}"
+        let (hand, next) := handAt runs j
+        f := { f with ends := f.ends.insert why (f.ends.getD why 0 + 1) }
+        ranges := ranges.push (i, j)
+        stages := stages.push { start := r.pc, base := b, depth, pubIo := [], hand, ext := ex, shape }
+        tmplOf := tmplOf.push (tk, T)
+        at0 := max next (i + 1)
+  f := { f with blocks := stages.size }
   let env := w.env fr.ctx
   say "environment built"
   -- the instances' public words, KeyHyp, witnesses
   let mut plans : Array (Option SegPlan) := #[]
   let mut unread := false
-  let mut tm := tm
   let mut inst : Array (Nat × TKey × SegPlan × List (BitVec 64)) := #[]
   for k in [0:stages.size] do
-    -- the instance's shape: its block's shape words with their offsets in its run
-    let ws ← match tm.words[stages[k]!.start]? with
-      | some ws => pure ws
-      | none => pure (Seg.shapeWords feats code stages[k]!.start)
-    tm := { tm with words := tm.words.insert stages[k]!.start ws }
-    stages := stages.set! k { stages[k]! with shape := Seg.shapeIn ws (env.comap (stages[k]!.base + ·)) }
     let s := stages[k]!
-    let tk : TKey := (s.start, s.shape.map (·.2))
-    let (T, tPlan) ← match tm.plans[tk]? with
-      | some T => pure (T, 0)
-      | none => timed fun _ =>
-        let plan := segPlan feats code s.start s.shape
-        let rd := plan.any readable
-        { plan, readable := rd, bases := if rd then (plan.map checkedBases).getD [] else [] : Tmpl }
-    tm := { tm with plans := tm.plans.insert tk T }
+    let (tk, T) := tmplOf[k]!
     match T.plan with
     | none => plans := plans.push none; f := f.note "no template"
     | some p =>
       f := { f with planned := f.planned + 1 }
       if !T.readable then
         plans := plans.push none; unread := true
-        f := f.note "expressions too large to read as trees (Tree.within)"
-        slow s!"stage {k} (pc {s.start}, unread)" [("plan", tPlan)]
+        f := f.note "a template with too many nodes (budget)"
         continue
       plans := plans.push (some p)
-      if p.depth ≤ s.depth && s.depth + blockLen c.getOp s.start ≤ 1024 then f := { f with fits := f.fits + 1 }
+      if p.depth ≤ s.depth && s.depth + s.ext.span.size ≤ 1024 then f := { f with fits := f.fits + 1 }
       else f := f.note "stack too shallow or no room"
       let envI := env.comap (s.base + ·)
       let (pubV, tPub) ← timed fun _ => (pubWords p.spec envI).flatMap limbs64
@@ -527,7 +490,7 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
           f := f.note "a computed base whose offset the shape's words do not decide"
           IO.eprintln s!"frame {fr.frame} stage {k} (pc {s.start}): base {v} (mod 32: {v % 32}) undecided: \
             {Expr.brief 6 c}; words to name (needWords 12) {(Seg.needWords 12 c).map (Expr.brief 4)}; \
-            the block's shape words {ws.map (Expr.brief 4)}"
+            the block's shape words {s.shape.map fun x => Expr.brief 4 x.1}"
         | some o =>
           if o % 32 != v % 32 then
             f := f.note "a computed base whose decided offset differs from the run's"
@@ -536,14 +499,14 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
         if (c.eval envI).toNat ≥ 2 ^ 128 then
           f := f.note "a write base is not below 2^128"
           IO.eprintln s!"frame {fr.frame} stage {k} (pc {s.start}): write base {(c.eval envI).toNat} is not below 2^128"
-      slow s!"stage {k} (pc {s.start})" [("plan", tPlan), ("public words", tPub), ("KeyHyp", tHyp)]
+      slow s!"stage {k} (pc {s.start})" [("public words", tPub), ("KeyHyp", tHyp)]
   if solve then
     let ((res, tl), tSolve) ← timed fun _ => solveAll inst circ keep
     for o in res do
       if o.ok then f := { f with sat := f.sat + 1 }
       else
         f := f.note s!"witness: {(o.why.splitOn ":").headD o.why}"
-        IO.eprintln s!"frame {fr.frame} stage {o.stage} (pc {o.key.1}, shape {o.key.2}): the witness does not satisfy: {o.why}"
+        IO.eprintln s!"frame {fr.frame} stage {o.stage} (pc {o.key.start}, shape {o.key.off}): the witness does not satisfy: {o.why}"
     f := { f with insts := res, tmpls := tl }
     slow "witnesses" [("lower, solve and check", tSolve)]
   say "instances checked"
@@ -581,7 +544,7 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
           cut size {st.state.msize.eval envI}, first byte that differs {bad}"
         -- the block's instructions (pc, opcode, the stack's top words) and the bytes that differ:
         -- the next snapshot's, the cut's as `concMem` reads it, and `Mem.byte`'s
-        let (i, j) := bl[k]!
+        let (i, j) := ranges[k]!
         for q in [i:j] do
           if let some r := runs[q]? then
             IO.eprintln s!"  pc {r.pc} op 0x{String.ofList (Nat.toDigits 16 (code.byteD r.pc).toNat)} \
@@ -613,7 +576,7 @@ def frameSegs (feats : List Feature) (fr : FrameRec) (solve : Bool) (tm : Tmpls)
     f := { f with real := resKey (realFrom fr r0) }
     if unread then f := { f with composed := "not read: a stage too large" } else
     let tmF := tm
-    let (ct, tTree) ← timed fun _ => chainTreeOf cfg c (fun st sp => (tmF.plans[(st, sp.map (·.2))]?).bind (·.plan)) stages.toList
+    let (ct, tTree) ← timed fun _ => chainTreeOf cfg c (fun st ex sp => (tmF.plans[(⟨st, ex, sp.map (·.2)⟩ : TKey)]?).bind (·.plan)) stages.toList
     match ct with
     | some t =>
       let (res, tRun) ← timed fun _ => resKey (t.run env (strip r0.state))
@@ -630,6 +593,8 @@ def le64 (b : ByteArray) (x : BitVec 64) : ByteArray :=
 /-- What a run gathers over the frames it checks. -/
 structure RunAcc where
   frames : Nat := 0
+  basic : Nat := 0
+  ends : Std.HashMap String Nat := {}
   chained : Nat := 0
   eq : Nat := 0
   tot : Array Nat := #[0, 0, 0, 0, 0, 0, 0, 0]
@@ -654,7 +619,7 @@ structure RunAcc where
 
 /-- Check the frames of one transaction; with `out`, keep each template's circuit and its
 instances whose witness satisfies the key. -/
-def runTx (feats : List Feature) (txi : Nat) (frames : Array FrameRec) (solve : Bool) (only : Option Nat)
+def runTx (feats : List Feature) (L : Option Limits) (txi : Nat) (frames : Array FrameRec) (solve : Bool) (only : Option Nat)
     (out : Bool) (acc : RunAcc) : IO RunAcc := do
   let mut a := acc
   for fr in frames do
@@ -666,11 +631,13 @@ def runTx (feats : List Feature) (txi : Nat) (frames : Array FrameRec) (solve : 
     let i? := codes.findIdx? (·.1.data == code.data)
     let tm := (i?.bind (codes[·]?)).elim {} (·.2)
     let known := a.tmpl
-    let (f, tm) ← frameSegs feats fr solve tm only.isSome (fun st => out && !known.contains (h, st)) out
+    let (f, tm) ← frameSegs feats L fr solve tm only.isSome (fun st => out && !known.contains (h, st)) out
     a := { a with cache := a.cache.insert h (match i? with
       | some i => codes.set! i (code, tm)
       | none => codes.push (code, tm)) }
     let same := f.composed == f.real
+    a := { a with basic := a.basic + f.basic,
+                  ends := f.ends.fold (fun m k v => m.insert k (m.getD k 0 + v)) a.ends }
     a := { a with frames := a.frames + 1, eq := a.eq + (if same then 1 else 0),
                   chained := a.chained + (if f.chains then 1 else 0),
                   tot := #[a.tot[0]! + f.blocks, a.tot[1]! + f.planned, a.tot[2]! + f.fits,
@@ -703,27 +670,30 @@ def runTx (feats : List Feature) (txi : Nat) (frames : Array FrameRec) (solve : 
   return a
 
 /-- `emit-evm-tx --segs[-nowit] <dir> <tx>|all [<frame>] [--out <dir>]`: one transaction's frames,
-or every transaction's. -/
+or every transaction's; `L` what a region may hold, or `none` for basic blocks. -/
 def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option Nat := none)
-    (outDir : Option String := none) : IO UInt32 := do
+    (outDir : Option String := none) (L : Option Limits := some {}) : IO UInt32 := do
   let r ← load dir
   let state ← liftE "pre-state" (preState r)
   let feats := features r.fork
   if let some o := outDir then IO.FS.createDirAll o
   IO.println s!"block {r.number} {match tx with | some t => s!"tx {t}" | none => "every transaction"}: \
-    frames as chains of basic-block instances"
+    frames as chains of {if L.isSome then "region" else "basic-block"} instances{(L.map fun L => s!" (regions of at most {L.len} steps, arms {L.arm}, nested {L.nest}, guards {L.revert}, sides {repr L.sides})").getD ""}"
   IO.println "tx | frame | blocks | with a template | room | KeyHyp | witness | hand-offs | links hold | memory links hold | memory table | chains | composed tree's run | Jaune's run"
   let accR ← IO.mkRef ({} : RunAcc)
   let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Census.Acc))
     fun (t : TxRun) (c : Census.Acc) => do
       if tx.all (· == t.index) then
-        accR.set (← runTx feats t.index c.frames solve only outDir.isSome (← accR.get))
+        accR.set (← runTx feats L t.index c.frames solve only outDir.isSome (← accR.get))
   let a ← accR.get
   let tot := a.tot
-  IO.println s!"total: {a.frames} code frames; blocks {tot[0]!}, with a template {tot[1]!}, room {tot[2]!}, \
+  IO.println s!"total: {a.frames} code frames; {a.basic} executed basic blocks in {tot[0]!} instances, with a template {tot[1]!}, room {tot[2]!}, \
     KeyHyp {tot[3]!}, witness satisfies the key {if solve then toString tot[4]! else "not solved"}; \
     hand-offs {tot[5]!}, links hold {tot[6]!}, memory links hold {tot[7]!}; \
     composed tree's run equals Jaune's in {a.eq} of {a.frames} frames; {a.chained} frames chain"
+  IO.println "why each instance ends where it does:"
+  for (k, v) in a.ends.toArray.qsort (fun a b => a.2 > b.2) do
+    IO.println s!"   {k}\t{v}"
   let ts := a.tmpl.toArray
   let sumBy := fun (g : TStat → Nat) => ts.foldl (fun s (_, (_, st, n, _)) => s + n * g st) 0
   let distinctBy := fun (g : TStat → Nat) => ts.foldl (fun s (_, (_, st, _, _)) => s + g st) 0
@@ -749,11 +719,11 @@ def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option 
       nm := nm + 1
       ni := ni + ms.size
       written := written.insert id
-    let lines := (ts.qsort (fun x y => x.2.1 < y.2.1)).toList.map fun ((h, (start, sh)), (id, st, n, nok)) =>
-      s!"{id}\t{h}\t{start}\t{",".intercalate (sh.map toString)}\t{st.ands}\t{st.muls}\t{st.words}\t{st.pub}\t{st.kec}\t{n}\t{nok}\t\
+    let lines := (ts.qsort (fun x y => x.2.1 < y.2.1)).toList.map fun ((h, ⟨start, ex, sh⟩), (id, st, n, nok)) =>
+      s!"{id}\t{h}\t{start}\t{ex.depth}:{ex.span.brief}\t{",".intercalate (sh.map toString)}\t{st.ands}\t{st.muls}\t{st.words}\t{st.pub}\t{st.kec}\t{n}\t{nok}\t\
         {if written.contains id then "m" ++ toString id else "-"}"
     IO.FS.writeFile s!"{o}/templates.tsv"
-      ("id\tcode hash\tstart pc\tshape offsets\tAND rows\tmul rows\twords\tpublic words\tKeccak-f calls\tinstances\tsatisfied\tmember\n" ++
+      ("id\tcode hash\tstart pc\textent\tshape offsets\tAND rows\tmul rows\twords\tpublic words\tKeccak-f calls\tinstances\tsatisfied\tmember\n" ++
         String.intercalate "\n" lines ++ "\n")
     IO.println s!"wrote {o}: {nm} batch members (m<id>.slbc, .pub, .wit), each a template's satisfied \
       instances side by side, {ni} instances"

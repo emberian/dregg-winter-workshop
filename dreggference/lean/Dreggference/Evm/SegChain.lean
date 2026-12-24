@@ -205,8 +205,8 @@ def cutPub (p : SegPlan) (pubIo : List (BitVec 64)) (i : Nat) : U256 :=
   Nat.toU256 (pubNat pubIo (p.spec.nb + 2 * p.spec.nl + 2 * p.path.allWrites.length + i))
 
 /-- **The computed stack words at an instance's cut are its published words.** -/
-theorem cutPub_eval {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape} {p : SegPlan}
-    {st : Stuck} (hp : segPlan feats code start sp = some p) (hc : p.cut = some st)
+theorem cutPub_eval {feats : List Feature} {code : ByteArray} {start : Nat} {ex : Extent} {sp : MemShape} {p : SegPlan}
+    {st : Stuck} (hp : segPlan feats code start ex sp = some p) (hc : p.cut = some st)
     {pubIo : List (BitVec 64)} {env : Env} {b : Nat}
     (hout : ∀ j e, p.spec.outs[j]? = some e →
       pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = ((e.rename (b + ·)).eval env).toNat) :
@@ -244,6 +244,8 @@ structure Stage where
   pubIo : List (BitVec 64)
   /-- How the block hands the frame to the next (unused for the last block). -/
   hand : Handoff := .fall
+  /-- How far the instance's template goes from `start` (`Extent`: a basic block, or a region past `JUMPI`s). -/
+  ext : Extent
   /-- The instance's shape: its template's variant for the offsets of its computed memory bases
   (`MemShape`, `segPlan`). -/
   shape : MemShape := []
@@ -252,7 +254,7 @@ structure Stage where
 proof of the instance against its template's key gives one (`segPath_of_key`), and so does a proof
 of a stack of the template's instances (`SegStack.stack_sat`). -/
 def Accepted (feats : List Feature) (code : ByteArray) (ss : List Stage) : Prop :=
-  ∀ s ∈ ss, ∃ w, (segPath feats code s.start s.shape).Sat s.pubIo w
+  ∀ s ∈ ss, ∃ w, (segPath feats code s.start s.ext s.shape).Sat s.pubIo w
 
 /-- What the receiver checks of one instance's words and depth. -/
 structure Inst (feats : List Feature) (code : ByteArray) (env : Env) (s : Stage) (p : SegPlan) : Prop where
@@ -261,8 +263,8 @@ structure Inst (feats : List Feature) (code : ByteArray) (env : Env) (s : Stage)
   rest : KeyRest p.spec s.pubIo (env.comap (s.base + ·))
   /-- The frame's stack at the block holds the words the block reaches. -/
   deep : p.depth ≤ s.depth
-  /-- And leaves room for the block's words. -/
-  room : s.depth + blockLen (codeTable code).getOp s.start ≤ 1024
+  /-- And leaves room for the region's words. -/
+  room : s.depth + s.ext.span.size ≤ 1024
 
 /-- What the receiver checks of the hand-off from stage `s` (plan `p`, the template's cut `st`)
 to stage `s'`. -/
@@ -288,26 +290,31 @@ structure Link (code : ByteArray) (env : Env) (s s' : Stage) (p : SegPlan) (st :
 the last block ends the frame. -/
 def SegChain (feats : List Feature) (code : ByteArray) (env : Env) : List Stage → Prop
   | [] => False
-  | [s] => ∃ p, segPlan feats code s.start s.shape = some p ∧ Inst feats code env s p ∧ p.cut = none
-  | s :: s' :: rest => ∃ p, segPlan feats code s.start s.shape = some p ∧ Inst feats code env s p ∧
+  | [s] => ∃ p, segPlan feats code s.start s.ext s.shape = some p ∧ Inst feats code env s p ∧ p.cut = none
+  | s :: s' :: rest => ∃ p, segPlan feats code s.start s.ext s.shape = some p ∧ Inst feats code env s p ∧
       ∃ st, p.cut = some st ∧ Link code env s s' p st ∧ SegChain feats code env (s' :: rest)
 
 /-- `chainTree` over a lift configuration, a code table and the templates' plans by start pc, each
 computed once for the code. -/
-def chainTreeOf (cfg : Cfg) (c : Code) (plan : Nat → MemShape → Option SegPlan) : List Stage → Option Tree
+def chainTreeOf (cfg : Cfg) (c : Code) (plan : Nat → Extent → MemShape → Option SegPlan) : List Stage → Option Tree
   | [] => none
-  | [s] => (plan s.start s.shape).map fun p => p.tree.rename (s.base + ·)
+  | [s] =>
+    match plan s.start s.ext s.shape with
+    | some p =>
+      match segLiftAt cfg c.getOp c.jumpOk s.base s.start p.depth s.ext.span with
+      | .ok t => some t
+      | .error _ => none
+    | none => none
   | s :: s' :: rest =>
-    match plan s.start s.shape, chainTreeOf cfg c plan (s' :: rest) with
+    match plan s.start s.ext s.shape, chainTreeOf cfg c plan (s' :: rest) with
     | some p, some k =>
-      match segLiftAt cfg c.getOp c.jumpOk s.base s.start p.depth with
+      match segLiftAt cfg c.getOp c.jumpOk s.base s.start p.depth s.ext.span with
       | .error st' => some (st'.pre (s.hand.node k))
       | .ok _ => none
     | _, _ => none
 
 /-- **The composed tree** of a frame of instances: each instance's tree before its cut (its lift at
-its base), the hand-off's node, then the rest; the last instance's tree (the template's, at its
-base). -/
+its base), the hand-off's node, then the rest; the last instance's tree, lifted at its base. -/
 def chainTree (feats : List Feature) (code : ByteArray) : List Stage → Option Tree :=
   chainTreeOf (keyCfg feats code) (codeTable code) (segPlan feats code)
 
@@ -315,7 +322,7 @@ def chainTree (feats : List Feature) (code : ByteArray) : List Stage → Option 
 its snapshot's word (`MemsHold`), each request answer the hash of its range (`ReqsHold`). The frame's read/write table gives it for a frame entered with an empty memory
 (`chain_mems`, `SegFrame.chain_run`). -/
 def MemsOk (feats : List Feature) (code : ByteArray) (env : Env) (ss : List Stage) : Prop :=
-  ∀ s ∈ ss, ∀ p, segPlan feats code s.start s.shape = some p →
+  ∀ s ∈ ss, ∀ p, segPlan feats code s.start s.ext s.shape = some p →
     MemsHold p.spec s.pubIo (env.comap (s.base + ·)) ∧ ReqsHold p.spec s.pubIo (env.comap (s.base + ·))
 
 /-- **A chain of instances describes the frame's run from its first entry.** For every environment
@@ -330,15 +337,15 @@ theorem chain_cont {feats : List Feature} {code : ByteArray} {env : Env} (hcode 
       chainTree feats code (s :: rest) = some t → Cont env (segEntryAt s.base s.start s.depth) t
   | [], s, t, hacc, h, hms, ht => by
     obtain ⟨p, hp, hi, hcut⟩ := h
-    simp only [chainTree, chainTreeOf, hp, Option.map_some, Option.some.injEq] at ht
-    subst ht
     obtain ⟨w, hsat⟩ := hacc s List.mem_cons_self
     obtain ⟨p', hp', -, hall⟩ := segKey_inst hsat
     rw [hp, Option.some.injEq] at hp'
     subst hp'
     have hc := (hall s.base env hcode hf (hi.rest.hyp (hms s List.mem_cons_self p hp).1 (hms s List.mem_cons_self p hp).2)).2
     rw [hcut] at hc
-    have h2 := hc (s.depth - p.depth) (by have := hi.deep; have := hi.room; omega)
+    simp only [chainTree, chainTreeOf, hp, hc.1, Option.some.injEq] at ht
+    subst ht
+    have h2 := hc.2 (s.depth - p.depth) (by have := hi.deep; have := hi.room; omega)
     rwa [Nat.add_sub_cancel' hi.deep] at h2
   | s' :: rest, s, t, hacc, h, hms, ht => by
     obtain ⟨p, hp, hi, st, hcut, hl, hrest⟩ := h

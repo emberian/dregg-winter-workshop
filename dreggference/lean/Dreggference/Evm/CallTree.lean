@@ -30,8 +30,9 @@ with those settled results is the parent's tree with Jaune's (`Tree.runWith_offO
 first instruction that runs the keyed code and whose words are the published words (`KeyHyp`, in
 the environment the frame's context, entry storage, the observations and return data give), and
 gives the template's path tree. `keyStmt_sound`: a key some witness satisfies gives a sound
-statement. A frame may instead be supplied as its executed basic blocks, each an instance of its
-template keyed by the code and the block's start pc (`FrameKey.segs`, `Seg.segStmt`,
+statement. A frame may instead be supplied as a chain of regions of its code (`Seg.Extent`: a basic block,
+or a longer one past `JUMPI`s), each an instance of its template keyed by the code, the region's start pc
+and its extent (`FrameKey.segs`, `Seg.segStmt`,
 `Seg.segStmt_sound`: the instances linked through their route maps compose to the frame's run;
 their published words are held to `KeyRest` and their memory accesses to the frame's part of the
 block's read/write table, `KeyFrame.mtab`, `Seg.MemTable.Holds`).
@@ -264,8 +265,8 @@ theorem keyStmt_sound {feats : List Feature} {code : ByteArray} {sh : Shape} {pu
   · cases h
 
 /-- How a frame's circuit is supplied: one whole-path circuit (`pathKey` of the frame's shape, with
-its public words), the specification and the form for hot paths; or the frame's executed basic
-blocks, each an instance of its template (`segKey` of the code and the block's start pc, with the
+its public words), the specification and the form for hot paths; or the regions of the code its run goes
+along, each an instance of its template (`segKey` of the code, the region's start pc and extent, with the
 instance's public words: `Seg.Stage`). -/
 inductive FrameKey where
   | path (shape : Shape) (pubIo : List (BitVec 64))

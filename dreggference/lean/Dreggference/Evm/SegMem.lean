@@ -397,8 +397,8 @@ theorem routeOf_eval_one (env : Env) {b depth : Nat} {stack : List Expr} {pub : 
 
 /-- **A record word of stage at most `T` is its expression's value**, where the outputs of stage at
 most `T` are (`segKey_staged`). -/
-theorem memRoute_staged {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape} {p : SegPlan} {st : Stuck}
-    (hp : segPlan feats code start sp = some p) (hc : p.cut = some st) {pubIo : List (BitVec 64)}
+theorem memRoute_staged {feats : List Feature} {code : ByteArray} {start : Nat} {ex : Extent} {sp : MemShape} {p : SegPlan} {st : Stuck}
+    (hp : segPlan feats code start ex sp = some p) (hc : p.cut = some st) {pubIo : List (BitVec 64)}
     {env : Env} {b T : Nat}
     (hout : ∀ (j s : Nat) (e : Expr), p.spec.ostg[j]?.join = some s → s ≤ T → p.spec.outs[j]? = some e →
       pubNat pubIo (p.spec.nb + 2 * p.spec.nl + j) = (e.eval (env.comap (b + ·))).toNat)
@@ -656,9 +656,9 @@ theorem slots_reads {env : Env} {b : Nat} {p : SegPlan} {st : Stuck} {pubIo : Li
 /-- **One write's step meets its obligation**: with the reads of the memories at most as deep as
 `h` right, the write's records are at aligned addresses with the memory's words after it, and
 every other aligned word is the word beneath. -/
-theorem writeStep_ok {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape} {pubIo : List (BitVec 64)}
-    {w : Nat → BitVec 64} (hsat : (segPath feats code start sp).Sat pubIo w)
-    {p : SegPlan} (hp : segPlan feats code start sp = some p) {st : Stuck} (hc : p.cut = some st)
+theorem writeStep_ok {feats : List Feature} {code : ByteArray} {start : Nat} {ex : Extent} {sp : MemShape} {pubIo : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hsat : (segPath feats code start ex sp).Sat pubIo w)
+    {p : SegPlan} (hp : segPlan feats code start ex sp = some p) {st : Stuck} (hc : p.cut = some st)
     (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·)))
     {h : Mem} {c : Expr} {o : Nat} {d : Data} (hh : Mem.write h c o d ∈ memPrefixes st.state.mem)
     (hm : MemsHoldTo p.spec pubIo (env.comap (b + ·)) h.depth ∧ ReqsHoldTo p.spec pubIo (env.comap (b + ·)) h.depth) :
@@ -756,9 +756,9 @@ theorem writeStep_ok {feats : List Feature} {code : ByteArray} {start : Nat} {sp
 
 /-- **An instance's steps up to a prefix of its cut memory meet their obligations** from any memory
 that is its entry memory, and leave that prefix. -/
-theorem slots_obl {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape} {pubIo : List (BitVec 64)}
-    {w : Nat → BitVec 64} (hsat : (segPath feats code start sp).Sat pubIo w)
-    {p : SegPlan} (hp : segPlan feats code start sp = some p) {st : Stuck} (hc : p.cut = some st)
+theorem slots_obl {feats : List Feature} {code : ByteArray} {start : Nat} {ex : Extent} {sp : MemShape} {pubIo : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hsat : (segPath feats code start ex sp).Sat pubIo w)
+    {p : SegPlan} (hp : segPlan feats code start ex sp = some p) {st : Stuck} (hc : p.cut = some st)
     (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·)))
     {rv : Nat → Nat → Nat} (hk : KeccakReqs p pubIo rv) :
     ∀ (h : Mem), h ∈ memPrefixes st.state.mem → ∀ (pre : Prop) (M : Nat → Nat),
@@ -811,9 +811,9 @@ theorem slots_obl {feats : List Feature} {code : ByteArray} {start : Nat} {sp : 
 
 /-- **One instance's steps meet their obligations** from any memory that is its entry memory, leave
 the memory it hands on (`instOut`), and with every read right satisfy `MemsHold`. -/
-theorem inst_obl {feats : List Feature} {code : ByteArray} {start : Nat} {sp : MemShape} {pubIo : List (BitVec 64)}
-    {w : Nat → BitVec 64} (hsat : (segPath feats code start sp).Sat pubIo w)
-    {p : SegPlan} (hp : segPlan feats code start sp = some p)
+theorem inst_obl {feats : List Feature} {code : ByteArray} {start : Nat} {ex : Extent} {sp : MemShape} {pubIo : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hsat : (segPath feats code start ex sp).Sat pubIo w)
+    {p : SegPlan} (hp : segPlan feats code start ex sp = some p)
     (b : Nat) (env : Env) (hrest : KeyRest p.spec pubIo (env.comap (b + ·)))
     {rv : Nat → Nat → Nat} (hk : KeccakReqs p pubIo rv) (pre : Prop) (M : Nat → Nat)
     (hM : ∀ A, A % 32 = 0 → M A = mw (env.comap (b + ·)) (.entry 0) A) :
@@ -920,8 +920,8 @@ proof (`SlabMemory.MemLayout.holds_of_sat`), `hother` the frame index in the tab
 the table's zero cells. -/
 theorem chain_mems {feats : List Feature} {code : ByteArray} {env : Env}
     (ss : List (Stage × SegPlan))
-    (hacc : ∀ x ∈ ss, ∃ w, (segPath feats code x.1.start x.1.shape).Sat x.1.pubIo w)
-    (hplan : ∀ x ∈ ss, segPlan feats code x.1.start x.1.shape = some x.2)
+    (hacc : ∀ x ∈ ss, ∃ w, (segPath feats code x.1.start x.1.ext x.1.shape).Sat x.1.pubIo w)
+    (hplan : ∀ x ∈ ss, segPlan feats code x.1.start x.1.ext x.1.shape = some x.2)
     (hlink : ∀ i (h : i + 1 < ss.length), ∃ st, ss[i].2.cut = some st ∧
       env.mem ss[i + 1].1.base = st.state.mem.byte (env.comap (ss[i].1.base + ·)))
     (h0 : ∀ h : 0 < ss.length, env.mem ss[0].1.base = fun _ => 0)

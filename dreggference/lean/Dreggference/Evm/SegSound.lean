@@ -14,7 +14,7 @@ the template describes the run outright.
 
 **Deeper stacks** (`seg_cut_deep`, `seg_ends_deep`): a template lifted at depth `depth` describes
 the run from every entry with `depth + k` words, the extra words untouched below the stack at the
-cut (`Sym.lift_extend`), while the deeper stack has room for the block (`depth + k + blockLen ≤ 1024`).
+cut (`Sym.lift_extend`), while the deeper stack has room for the block (`depth + k + Span.size ≤ 1024`).
 
 **The hand-off** (`link_match`): a frame state at a cut matches the next segment's entry when the
 next entry's stack words evaluate to the cut's (the stack links), its memory bytes are the cut's
@@ -45,18 +45,18 @@ open Jaune Sym
 the fork's instruction set; the continuation `k` by the next stage's statement. -/
 theorem seg_cut {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
     {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
-    {b start depth : Nat} {st : Stuck}
-    (h : segLiftAt cfg getOp jumpOk b start depth = .error st) (k : Tree)
+    {b start depth : Nat} {x : Span} {st : Stuck}
+    (h : segLiftAt cfg getOp jumpOk b start depth x = .error st) (k : Tree)
     (hk : Cont env st.state k) : Cont env (segEntryAt b start depth) (st.pre k) :=
-  lift_stuck hcfg hc none _ _ st h k hk
+  Span.lift_stuck hcfg hc x h hk
 
 /-- **One segment that ends the frame.** Hypotheses as for `seg_cut`. -/
 theorem seg_ends {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
     {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
-    {b start depth : Nat} {t : Tree}
-    (h : segLiftAt cfg getOp jumpOk b start depth = .ok t) :
+    {b start depth : Nat} {x : Span} {t : Tree}
+    (h : segLiftAt cfg getOp jumpOk b start depth x = .ok t) :
     Cont env (segEntryAt b start depth) t :=
-  lift_cont hcfg hc none _ _ t h
+  Span.lift_cont hcfg hc x h
 
 /-- A tree that describes the run from `σ'` describes it from `σ` when `σ` is at `σ'`'s program
 counter and every state that is `σ` is `σ'`. -/
@@ -167,16 +167,16 @@ the run. Hypotheses as for `seg_cut`; `hroom` is the frame's: its stack at the b
 leaves room for the block's words. -/
 theorem seg_cut_deep {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
     {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
-    {b start depth k : Nat} {st : Stuck}
-    (h : segLiftAt cfg getOp jumpOk b start depth = .error st) (hf : st.why = .fuel)
-    (hroom : depth + k + blockLen getOp start ≤ 1024) (kt : Tree)
+    {b start depth k : Nat} {x : Span} {st : Stuck}
+    (h : segLiftAt cfg getOp jumpOk b start depth x = .error st) (hf : st.why = .fuel)
+    (hroom : depth + k + x.size ≤ 1024) (kt : Tree)
     (hk : Cont env (st.state.extend (extAtoms b depth k)) kt) :
     Cont env (segEntryAt b start (depth + k)) (st.pre kt) := by
-  have hx := lift_extend cfg getOp jumpOk (extAtoms b depth k) (blockLen getOp start)
+  have hx := Span.lift_extend cfg getOp jumpOk (extAtoms b depth k) x
     (segEntryAt b start depth) (by simpa [segEntryAt, stackAtoms, extAtoms] using hroom)
   unfold segLiftAt at h
   rw [h] at hx
-  have h' : segLiftAt cfg getOp jumpOk b start (depth + k) = .error (st.extend (extAtoms b depth k)) := by
+  have h' : segLiftAt cfg getOp jumpOk b start (depth + k) x = .error (st.extend (extAtoms b depth k)) := by
     unfold segLiftAt
     rw [segEntryAt_add]
     exact hx hf
@@ -185,15 +185,15 @@ theorem seg_cut_deep {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
 /-- **One segment at a deeper entry that ends the frame.** Hypotheses as for `seg_cut_deep`. -/
 theorem seg_ends_deep {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
     {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
-    {b start depth k : Nat} {t : Tree}
-    (h : segLiftAt cfg getOp jumpOk b start depth = .ok t)
-    (hroom : depth + k + blockLen getOp start ≤ 1024) :
+    {b start depth k : Nat} {x : Span} {t : Tree}
+    (h : segLiftAt cfg getOp jumpOk b start depth x = .ok t)
+    (hroom : depth + k + x.size ≤ 1024) :
     Cont env (segEntryAt b start (depth + k)) t := by
-  have hx := lift_extend cfg getOp jumpOk (extAtoms b depth k) (blockLen getOp start)
+  have hx := Span.lift_extend cfg getOp jumpOk (extAtoms b depth k) x
     (segEntryAt b start depth) (by simpa [segEntryAt, stackAtoms, extAtoms] using hroom)
   unfold segLiftAt at h
   rw [h] at hx
-  have h' : segLiftAt cfg getOp jumpOk b start (depth + k) = .ok t := by
+  have h' : segLiftAt cfg getOp jumpOk b start (depth + k) x = .ok t := by
     unfold segLiftAt
     rw [segEntryAt_add]
     exact hx
