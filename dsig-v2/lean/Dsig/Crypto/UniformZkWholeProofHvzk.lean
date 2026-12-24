@@ -7,6 +7,7 @@ import Dsig.ConcreteSecurity.HidingRows
 import Dsig.ConcreteSecurity.EverydayRows
 import Dsig.ConcreteSecurity.CommonRows
 import Dsig.ConcreteSecurity.SemTurnPlan
+import Dsig.ConcreteSecurity.ShapedRows
 
 /-!
 # `Dsig.Crypto.UniformZkWholeProofHvzk` — Whole-Proof `UniformPlan` (`ZKU1`) `pRHL` Two-Witness HVZK & `pad_null < 5` Coupling Leak Tooth
@@ -531,11 +532,12 @@ theorem uniform_whole_proof_zero_retry_leakage (h2 : (2 : F) = 0)
 end WholeViewAlgebra
 
 /-- Every row a hiding plan may take: the 128-bit tiers' (`HidingRows`), those of `Everyday80` and
-`Common128` at both destinations, and the SemVM's small tables' (`SemTurnPlan`). -/
+`Common128` at both destinations, and those whose shape a protocol chose (`ShapedRows`): the SemVM's
+small tables, the payments and the tables below `2^20` bits. -/
 def shippedHidingRows : List Dsig.ConcreteSecurity.BinPcsPlan.Row :=
   open Dsig.ConcreteSecurity.BinPcsPlan in
   hidingRows ++ (everydayHidingChainRows ++ everydayHidingOffchainRows)
-    ++ (commonHidingChainRows ++ commonHidingOffchainRows) ++ (semTurnRows ++ semCompactRows)
+    ++ (commonHidingChainRows ++ commonHidingOffchainRows) ++ (smallTableRows ++ paymentRows ++ microRows)
 
 /-- **`pad_null ≥ 5` at every hiding row.** At `q` queries a data row's pad block has
 `2^(padBits q)` words, and at least five of them are beyond the opened fibers: the count that a claim

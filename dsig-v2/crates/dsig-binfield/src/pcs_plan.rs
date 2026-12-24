@@ -34,6 +34,9 @@ pub mod common_rows;
 #[path = "pcs_everyday_rows.rs"]
 pub mod everyday_rows;
 
+#[path = "pcs_shaped_rows.rs"]
+pub mod shaped_rows;
+
 /// Where a proof goes, which decides what its opening's row minimises (Lean
 /// `Dsig.ConcreteSecurity.Destination`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,10 +92,31 @@ pub fn plan(bit_vars: usize, target: BinTarget, dest: Destination) -> Option<&'s
     transparent_table(target, dest).iter().find(|p| p.bit_vars == bit_vars && p.target == target)
 }
 
-/// Every destination's transparent row for `(bit_vars, target)`: the rows a verifier recognises
-/// by their shape ([`BinPcsParams::canonical`]).
+/// The rows whose shape a protocol chose for itself, a set each ([`shaped_rows`], Lean
+/// `Dsig.ConcreteSecurity.ShapedRows`).
+pub const SHAPED: [&[BinPlan]; 8] = [
+    shaped_rows::L1_EVERYDAY_ROWS,
+    shaped_rows::L1_COMMON_ROWS,
+    shaped_rows::L1_COMMON_LOW_ROWS,
+    shaped_rows::LAST_WIRE_ROWS,
+    shaped_rows::SMALL_TABLE_ROWS,
+    shaped_rows::PAYMENT_ROWS,
+    shaped_rows::MICRO_ROWS,
+    shaped_rows::SHEETPAN_ROWS,
+];
+
+/// The rows for `(bit_vars, target)` that [`BinPcsParams::canonical`] recognises by their shape:
+/// each destination's transparent one, and those of [`SHAPED`].
 pub fn transparent_plans(bit_vars: usize, target: BinTarget) -> impl Iterator<Item = &'static BinPlan> {
-    [Destination::Chain, Destination::Offchain].into_iter().filter_map(move |d| plan(bit_vars, target, d))
+    [Destination::Chain, Destination::Offchain]
+        .into_iter()
+        .filter_map(move |d| plan(bit_vars, target, d))
+        .chain(SHAPED.into_iter().flatten().filter(move |p| p.bit_vars == bit_vars && p.target == target))
+}
+
+/// Every row there is for `(bit_vars, target)`: [`transparent_plans`] and the hiding plans'.
+fn plans(bit_vars: usize, target: BinTarget) -> impl Iterator<Item = &'static BinPlan> {
+    transparent_plans(bit_vars, target).chain([Destination::Chain, Destination::Offchain].into_iter().flat_map(move |d| hiding_plans(bit_vars, target, d)))
 }
 
 /// The hiding plan's rows for `(bit_vars, target)` at `dest`, in the order a hiding table tries
@@ -117,6 +141,17 @@ impl BinPcsParams {
             (row.agreement, row.mca_m, row.mca_d),
             row.queries,
         )
+    }
+
+    /// Whether these parameters are a row's, witness and query count included: then Lean's
+    /// `Row.OpeningSound` is of them, and their count is not the result of a search in this crate
+    /// alone.
+    pub fn is_row(&self) -> bool {
+        self.canonical().as_ref() == Ok(self)
+            && plans(self.bit_vars, self.target).any(|row| {
+                (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits, row.queries)
+                    == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits, self.queries)
+            })
     }
 }
 
@@ -197,6 +232,25 @@ mod tests {
             assert!(ok(row.queries), "{row:?}");
             assert!(!ok(row.queries - 1), "{row:?}");
             assert_eq!(p.canonical().unwrap(), p, "{row:?}");
+        }
+    }
+
+    /// A row whose shape a protocol chose is what the accounting's search gives for it at every
+    /// target, and [`BinPcsParams::is_row`] knows it, with Keccak trees too. One query fewer is no
+    /// row, and neither is a shape that nobody uses.
+    #[test]
+    fn a_shape_that_a_protocol_chose_is_a_row() {
+        for row in SHAPED.into_iter().flatten() {
+            let p = BinPcsParams::from_row(row).unwrap();
+            let searched =
+                BinPcsParams::new_with_schedule(row.bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, row.target, row.pow_bits)
+                    .unwrap();
+            assert_eq!(searched, p, "{row:?}");
+            assert!(p.is_row() && p.clone().with_keccak_merkle().is_row(), "{row:?}");
+            let fewer = BinPcsParams::from_row(&BinPlan { queries: row.queries - 1, ..*row }).unwrap();
+            assert!(!fewer.is_row(), "{row:?}");
+            let other = BinPcsParams::new_with_schedule(row.bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, row.target, 1).unwrap();
+            assert!(!other.is_row(), "{row:?}");
         }
     }
 

@@ -236,6 +236,7 @@ import Dsig.ConcreteSecurity.SemTurnPlan
 import Dsig.ConcreteSecurity.QuarterRowBound
 import Dsig.ConcreteSecurity.RowHeadroom
 import Dsig.ConcreteSecurity.EvmCohortPlan
+import Dsig.ConcreteSecurity.ShapedRows
 import Dsig.ConcreteSecurity.AffineFamilyBudget
 import Dsig.ConcreteSecurity.BinPcsShipped
 import Dsig.ConcreteSecurity.BinPcsCycle

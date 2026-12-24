@@ -11,6 +11,7 @@ use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
 use dsig_binfield::pcs_plan::common_rows::{COMMON_CHAIN_ROWS, COMMON_HIDING_CHAIN_ROWS, COMMON_HIDING_OFFCHAIN_ROWS, COMMON_OFFCHAIN_ROWS};
 use dsig_binfield::pcs_plan::everyday_rows::{EVERYDAY_CHAIN_ROWS, EVERYDAY_HIDING_CHAIN_ROWS, EVERYDAY_HIDING_OFFCHAIN_ROWS, EVERYDAY_OFFCHAIN_ROWS};
 use dsig_binfield::pcs_plan::hiding_rows::HIDING_ROWS;
+use dsig_binfield::pcs_plan::SHAPED;
 use dsig_binfield::pcs_plan::rows::BIN_PLANS;
 use dsig_binfield::{BinPcsParams, BinTarget};
 
@@ -18,6 +19,7 @@ const LEAN: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/BinPcsShipp
 const LEAN_HIDING: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/HidingRows.lean");
 const LEAN_COMMON: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/CommonRows.lean");
 const LEAN_EVERYDAY: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/EverydayRows.lean");
+const LEAN_SHAPED: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/ShapedRows.lean");
 
 /// The lines of `/-- ... -/` docblocks immediately followed by `#guard_msgs in`.
 fn guard_msgs_lines(src: &str) -> Vec<&str> {
@@ -48,6 +50,8 @@ fn line(p: &BinPcsParams) -> String {
         BinTarget::Qrom128 => "q",
         BinTarget::Common128 => "common128",
         BinTarget::Everyday80 => "e80",
+        BinTarget::Qrom148 => "q148",
+        #[allow(unreachable_patterns)]
         _ => unreachable!("no row for the comparison target"),
     };
     format!(
@@ -112,4 +116,13 @@ fn every_destination_row_is_pinned_in_lean() {
             UniformPlan::from_params(p, MIN_UNIFORM_ROWS_128).unwrap_or_else(|e| panic!("{row:?}: {e:?}"));
         }
     }
+}
+
+/// The rows of the shapes that a protocol chose for itself (`pcs_shaped_rows.rs`) are Lean's
+/// (`Dsig.ConcreteSecurity.ShapedRows`), line for line.
+#[test]
+fn every_shaped_row_is_pinned_in_lean() {
+    let rust: Vec<String> = SHAPED.into_iter().flatten().map(|row| line(&BinPcsParams::from_row(row).unwrap())).collect();
+    assert!(!rust.is_empty());
+    assert_eq!(guard_msgs_lines(LEAN_SHAPED), rust);
 }
