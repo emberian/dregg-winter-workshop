@@ -71,6 +71,7 @@ fn restart(root: &Path) -> Arc<Service> {
         key: root.join("worker.key"),
         model: root.join("model"),
         binary: root.join("worker"),
+        probe: Mutex::default(),
     };
     let files = ["deployment.json", "offer.json", "serve.grant", "owner.prf", "worker.key"]
         .into_iter()
@@ -88,7 +89,7 @@ fn restart(root: &Path) -> Arc<Service> {
         pins: json!({}),
         seller: offer::Seller::open(root, &root.join("worker.key")).unwrap(),
         bank: Backend::Solana(solana::Backend::open(root.to_owned()).unwrap()),
-        job: Default::default(),
+        job: Semaphore::new(1),
         pending: Default::default(),
         recovering: AtomicBool::new(true),
         checked: AtomicU64::new(0),
@@ -112,7 +113,58 @@ async fn child_holds_gpu_after_parent_descriptor_closes() -> Result<()> {
     assert!(s.worker.reserve().is_err());
     drop(child.stdin.take());
     ensure!(timeout(2 * SEC, child.wait()).await??.success());
+    // Here the last close lets go, and a program another test is starting may
+    // hold a copy until its exec: wait for the lock itself.
+    let gpu = File::open(&s.worker.key)?;
+    let (sender, freed) = oneshot::channel();
+    std::thread::spawn(move || sender.send(gpu.lock().map(|()| gpu)));
+    Worker::release(timeout(2 * SEC, freed).await???)?;
     assert!(s.worker.free());
+    Ok(())
+}
+
+// A program between fork and exec has a copy of every descriptor of this
+// process. Hold one there and let go of the GPU meanwhile.
+#[tokio::test]
+async fn released_gpu_is_free_while_another_program_starts() -> Result<()> {
+    use std::{io::Read, os::unix::process::CommandExt};
+    let (_temp, s) = fixture();
+    s.refresh().await?;
+    let gpu = s.worker.reserve()?;
+    let control = s.root.join("owner.prf");
+    let closed = File::open(&control)?;
+    closed.try_lock()?;
+
+    let (mut here, there) = std::os::unix::net::UnixStream::pair()?;
+    here.set_read_timeout(Some(10 * SEC))?;
+    there.set_read_timeout(Some(10 * SEC))?;
+    let mut cmd = std::process::Command::new("/bin/cat");
+    cmd.stdin(Stdio::null());
+    // SAFETY: the child only calls async-signal-safe write and read on a
+    // descriptor owned by this closure, with a byte on its own stack.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut byte = 0u8;
+            let (fd, at) = (there.as_raw_fd(), (&raw mut byte).cast());
+            if libc::write(fd, at, 1) != 1 || libc::read(fd, at, 1) != 1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let starting = std::thread::spawn(move || cmd.status());
+    here.read_exact(&mut [0])?;
+
+    // The copies are there: a lock that is only closed stays held.
+    drop(closed);
+    assert!(File::open(&control)?.try_lock().is_err());
+    assert_eq!(s.status(), "busy");
+    Worker::release(gpu)?;
+    assert_eq!(s.status(), "ready");
+    Worker::release(s.worker.reserve()?)?;
+
+    here.write_all(&[0])?;
+    ensure!(starting.join().unwrap()?.success());
     Ok(())
 }
 
@@ -157,10 +209,10 @@ async fn publish_requires_wallet_credit_and_exclusive_gpu() -> Result<()> {
     assert!(s.offer().get("offer").is_none());
     assert!(s.publish(&staging, name.clone(), 4).is_err());
     assert!(staged.exists());
-    drop(other);
+    other.unlock()?;
     let (dest, _, lock) = s.publish(&staging, name.clone(), 4)?;
     assert!(s.worker.reserve().is_err());
-    drop(lock);
+    Worker::release(lock)?;
     assert!(!staged.exists());
     assert!(verify_credit(&dest, 1).is_err());
     let cold = restart(&s.root);
@@ -595,6 +647,7 @@ async fn native_vulkan_identity_and_private_lease_socket() -> Result<()> {
         binary: env::var("DWW_TEST_GPU_WORKER")?.into(),
         model: env::var("DREGG_BONSAI_2B_GGUF")?.into(),
         key: temp.path().join("worker.key"),
+        probe: Mutex::default(),
     };
     let pins = worker.identify().await?;
     let dir = temp.path().join("ab".repeat(32));

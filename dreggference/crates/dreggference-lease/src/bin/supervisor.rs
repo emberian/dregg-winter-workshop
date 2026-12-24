@@ -138,6 +138,9 @@ struct Worker {
     binary: PathBuf,
     model: PathBuf,
     key: PathBuf,
+    // A probe of the GPU lock holds it for a moment. This keeps a probe
+    // on one thread from refusing a reservation on another.
+    probe: Mutex<()>,
 }
 // The worker already receives the worker key. Keep its read-only descriptor
 // and associated flock alive across exec, even if the supervisor exits.
@@ -220,13 +223,26 @@ impl Worker {
         private_file(&self.key, 57)?;
         Ok(pins)
     }
+    /// Closing the returned file lets go of the GPU only when no other copy of
+    /// its descriptor is open. That keeps the GPU with a running worker, and
+    /// `release` takes it back once the worker has stopped.
     fn reserve(&self) -> Result<File> {
+        let _one = self.probe.lock().unwrap();
         let gpu = File::open(&self.key)?;
         gpu.try_lock()?;
         Ok(gpu)
     }
+    /// Lets go of a reservation whose worker has stopped or never started.
+    /// Any program this process starts holds a copy of every descriptor from
+    /// fork to exec, close-on-exec or not, so a close alone can leave the GPU
+    /// reserved for that long. An unlock takes effect for all copies.
+    fn release(gpu: File) -> io::Result<()> {
+        gpu.unlock()
+    }
     fn free(&self) -> bool {
-        File::open(&self.key).is_ok_and(|gpu| gpu.try_lock_shared().is_ok())
+        let _one = self.probe.lock().unwrap();
+        File::open(&self.key)
+            .is_ok_and(|gpu| gpu.try_lock_shared().is_ok() && Self::release(gpu).is_ok())
     }
 }
 
@@ -571,7 +587,10 @@ struct Service {
     pins: Value,
     seller: offer::Seller,
     bank: Backend,
-    job: tokio::sync::Mutex<()>,
+    /// One permit: an admission, a lease, a bank check or a recovery. The
+    /// status report reads the count and never takes the permit, so an offer
+    /// request cannot turn an order away.
+    job: Semaphore,
     pending: Mutex<Option<Attachment>>,
     recovering: AtomicBool,
     checked: AtomicU64,
@@ -612,7 +631,7 @@ impl Service {
             pins,
             seller,
             bank,
-            job: tokio::sync::Mutex::new(()),
+            job: Semaphore::new(1),
             pending: Mutex::new(None),
             recovering: AtomicBool::new(true),
             checked: AtomicU64::new(0),
@@ -630,7 +649,7 @@ impl Service {
         if self.intact().is_err() {
             return "offline";
         }
-        if self.job.try_lock().is_err() || !self.worker.free() {
+        if self.job.available_permits() == 0 || !self.worker.free() {
             return "busy";
         }
         if self.recovering.load(SeqCst) {
@@ -668,7 +687,7 @@ impl Service {
     }
     async fn refresh(&self) -> Result<()> {
         // No check or recovery races an admission or voucher publication.
-        let _idle = self.job.lock().await;
+        let _idle = self.job.acquire().await?;
         self.intact()?;
         if self.recovering.load(SeqCst) {
             self.bank.recover(&self.root).await?;
@@ -735,7 +754,7 @@ impl Service {
             nonce != [0u8; 32] && self.status() == "ready",
             "unavailable"
         );
-        let _job = self.job.try_lock()?;
+        let _job = self.job.try_acquire()?;
         ensure!(
             !self.recovering.load(SeqCst) && self.bank.status() == "ready",
             "unavailable"
@@ -743,9 +762,10 @@ impl Service {
         let (dir, ticks, gpu) = self.admit(grant).await?;
         let result = self.run_worker(ws, &dir, ticks, nonce, &gpu).await;
         self.pending.lock().unwrap().take();
-        drop(gpu);
+        let released = Worker::release(gpu);
         self.intact()?;
         self.bank.collect(&dir).await?;
+        released?;
         self.recovering.store(false, SeqCst);
         result
     }
@@ -1127,6 +1147,7 @@ async fn main() -> Result<()> {
             .join("bin/llama-dark-pouw-worker"),
         key: root.join("worker.key"),
         model: model.context(USAGE)?,
+        probe: Mutex::default(),
     };
     match action.as_str() {
         "identity" => println!("{}", worker.identify().await?),

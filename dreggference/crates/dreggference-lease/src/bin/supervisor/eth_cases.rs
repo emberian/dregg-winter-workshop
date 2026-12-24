@@ -39,12 +39,13 @@ fn reopen(root: &Path) -> Result<Service> {
             key: root.join("worker.key"),
             model: root.join("model"),
             binary: root.join("worker"),
+            probe: Default::default(),
         },
         files,
         pins: json!({}),
         seller: offer::Seller::open(root, &root.join("worker.key"))?,
         bank: ServiceBank::Eth(bank),
-        job: Default::default(),
+        job: tokio::sync::Semaphore::new(1),
         pending: Default::default(),
         recovering: true.into(),
         checked: Default::default(),
@@ -141,7 +142,7 @@ async fn run(code: &[u8], verifier: &[u8], funding: Funding) -> Result<()> {
     let busy = live.worker.reserve()?;
     ensure!(live.admit(&wire).await.is_err());
     ensure!(root.join("leases").read_dir()?.next().is_none());
-    drop(busy);
+    Worker::release(busy)?;
     let (dir, ticks, gpu) = live.admit(&wire).await?;
     ensure!(dir == root.join("leases").join(hex::encode(order.channel)) && ticks == 4);
     ensure!(live.status() == "busy" && !live.worker.free());
@@ -181,7 +182,7 @@ async fn run(code: &[u8], verifier: &[u8], funding: Funding) -> Result<()> {
                 .await?;
         }
     }
-    drop(gpu);
+    Worker::release(gpu)?;
     ensure!(live.status() == "settlement_pending");
     if funding == Funding::ClosedSession {
         live.refresh().await?;

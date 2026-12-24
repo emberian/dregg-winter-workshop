@@ -2,7 +2,8 @@
 //! forwarded the entire query and both WebSockets and the buyer are gone.
 use super::{local_chain, reopen};
 use crate::{
-    answer, binary, frame_size, hello, make_dir, tests::socket_pair, verify_credit, SEC, WS_LIMIT,
+    answer, binary, frame_size, hello, make_dir, tests::socket_pair, verify_credit, Worker, SEC,
+    WS_LIMIT,
 };
 use anyhow::{ensure, Context, Result};
 use dreggference_lease::eth::{self, encode};
@@ -200,7 +201,7 @@ async fn both_sockets_gone_before_signed_answer() -> Result<()> {
     bridge?;
     ensure!(result.is_err(), "no control connection or voucher survived");
     let _ = gpu.kill().await;
-    drop(lock);
+    Worker::release(lock)?;
     verify_credit(&dir, 3)?;
     service.bank.collect(&dir).await?;
     drop(service);
