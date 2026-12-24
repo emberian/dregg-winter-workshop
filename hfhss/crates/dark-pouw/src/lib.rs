@@ -17,6 +17,7 @@
 //!     miner, loaded through `dlopen` with no build-time dependency (`vulkan_miner`, `vulkan_ffi`).
 
 /// The SPIR-V module that `build.rs` compiles under `shaders/<path>.spv` in `OUT_DIR`.
+#[cfg(feature = "gpu")]
 macro_rules! spirv {
     ($path:literal) => {
         include_bytes!(concat!(env!("OUT_DIR"), "/shaders/", $path, ".spv"))
@@ -30,9 +31,9 @@ pub mod c127_coeff_gemm;
 pub mod c127_ctct_lora;
 pub mod c127_cyclic_algebra;
 pub mod c127_glu_leapfrog;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "gpu"))]
 pub mod c127_gpu;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "gpu"))]
 pub mod c127_gpu_uplift;
 pub mod cbor;
 pub mod celeritas_ntt;
@@ -60,7 +61,7 @@ pub mod partial_uplift;
 pub mod pouw;
 #[cfg(unix)]
 pub mod pouw_receipt;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "gpu"))]
 pub mod private_finetune;
 pub mod proof_freivalds;
 pub mod qwen35_clear;
@@ -70,7 +71,7 @@ pub mod rns_bconv;
 pub mod sandwich_pack;
 pub mod single_server_fhe;
 pub mod stream_reinspire;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "gpu"))]
 pub mod stream_reinspire_gpu;
 pub mod subring_ct_pt;
 pub mod threshold_decrypt;

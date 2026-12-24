@@ -29,11 +29,33 @@ zeroize = { workspace = true }
 dark-pcg-custody = { path = "../dark-pcg-custody" }
 
 [features]
-default = []
+default = ["gpu"]
+# The homomorphic encryption and the look-up on a Vulkan device, whose shaders the build compiles with the compilers that `shaders/` pins. A crate that wants the rest takes this one without it, and needs none.
+gpu = []
 fault-injection = ["dark-3pc-core/fault-injection", "bonsai-model/fault-injection"]
 # Measurement-only stubs for the dealer-free study's Amdahl gate (bonsai27b_full_layer0_3proc, env
 # BONSAI3P_STUBS). Insecure; never enabled by default.
 measure_stubs = ["dark-3pc-core/measure_stubs", "bonsai-model/measure_stubs"]
+
+[[bin]]
+name = "c127_gpu_fhe_bench"
+required-features = ["gpu"]
+
+[[bin]]
+name = "dark_bonsai_private_finetune"
+required-features = ["gpu"]
+
+[[example]]
+name = "pipeline_ffn"
+required-features = ["gpu"]
+
+[[example]]
+name = "single_server_gpu"
+required-features = ["gpu"]
+
+[[example]]
+name = "verify_encrypted_stack"
+required-features = ["gpu"]
 
 [[bin]]
 name = "stacked_cheater_binding"

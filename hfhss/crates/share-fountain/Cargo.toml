@@ -11,7 +11,7 @@ blake3 = { workspace = true }
 bonsai-model = { path = "../bonsai-model" }
 dark-3pc-core = { path = "../dark-3pc-core" }
 dark-nonlin = { path = "../dark-nonlin" }
-dark-pouw = { path = "../dark-pouw" }
+dark-pouw = { path = "../dark-pouw", default-features = false }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
 dreggference-wire = { workspace = true, features = ["std", "pq-sign"] }
 getrandom = { workspace = true }

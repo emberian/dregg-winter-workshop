@@ -104,6 +104,7 @@ SBF_IMAGES = [  # variable, manifest directory, file cargo writes, file in sbf/c
 FEATURE_CHECKS = [
     ("cargo:panzk-zkvm without features", "cargo check --locked -p panzk-zkvm --no-default-features"),
     ("cargo:panzk-zkvm with cap-fold alone", "cargo check --locked -p panzk-zkvm --no-default-features --features cap-fold"),
+    ("cargo:dark-pouw without its shaders", "cargo check --locked -p dark-pouw --no-default-features --lib"),
     ("cargo:dreggference-wire with its vector features", "cargo check --locked -p dreggference-wire --all-targets --features row-lab,evm-fixtures"),
 ]
 

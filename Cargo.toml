@@ -165,7 +165,7 @@ bonsai-model = { path = "hfhss/crates/bonsai-model" }
 dark-3pc-core = { path = "hfhss/crates/dark-3pc-core" }
 dark-nonlin = { path = "hfhss/crates/dark-nonlin" }
 dark-pcg-custody = { path = "hfhss/crates/dark-pcg-custody" }
-dark-pouw = { path = "hfhss/crates/dark-pouw" }
+dark-pouw = { path = "hfhss/crates/dark-pouw", default-features = false }
 dark-ram = { path = "hfhss/crates/dark-ram" }
 hfhss-wire = { path = "hfhss/crates/hfhss-wire", default-features = false }
 hfhss-wire-wasm = { path = "hfhss/crates/hfhss-wire-wasm" }

@@ -2,7 +2,8 @@
 //! Compiles the compute shaders of `shaders/fhe` and `shaders/stream` to SPIR-V under `OUT_DIR/shaders`,
 //! where `spirv!` in `src/lib.rs` embeds them. The compilers are the glslang release that
 //! `shaders/GLSLANG_VERSION` names and the glslc (shaderc) build that `shaders/GLSLC_VERSION` names: other
-//! releases write different (equally valid) modules, so without those two the build stops.
+//! releases write different (equally valid) modules, so without those two the build stops. Without the feature
+//! `gpu` there is nothing to compile.
 
 use std::env;
 use std::ffi::OsString;
@@ -14,6 +15,10 @@ use std::process::{exit, Command};
 const STREAM_DEGREES: [(u32, u32, u32); 3] = [(256, 8, 256), (2048, 11, 256), (4096, 12, 512)];
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_GPU").is_none() {
+        println!("cargo:rerun-if-changed=build.rs");
+        return;
+    }
     let shaders = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("shaders");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("shaders");
     // The two directories cover every source and include, and a source added or removed.

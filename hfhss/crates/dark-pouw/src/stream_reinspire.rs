@@ -2512,6 +2512,7 @@ fn for_units<T>(engines: &[Engine], units: &[(usize, usize)], keep: bool, mut f:
 /// Double-buffered producer-consumer pipeline for external block-input producers (e.g. Vulkan GPU):
 /// runs `produce(batch k + 1)` on the caller thread (so `!Send` Vulkan handles stay thread-affine)
 /// concurrently with CPU Horner chains and `consume` on `batch k` in a scoped worker thread.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn for_units_pipelined<T, E, P, C>(
     engines: &[Engine],
     units: &[(usize, usize)],
@@ -4457,6 +4458,7 @@ impl StreamServerLayer {
     }
 
     /// [`Self::setup_layers`] driven by an external pipelined block-input producer (e.g. Vulkan GPU).
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn setup_layers_pipelined<E, P>(
         params: &StreamParams,
         seed: &Digest,
@@ -4543,6 +4545,7 @@ impl StreamServerLayer {
     }
 
     /// [`Self::prestage_masks`] driven by an external pipelined block-input producer (e.g. Vulkan GPU).
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn prestage_masks_pipelined<E, P>(
         layers: &[(&Self, &IntWeight)],
         upload: &[KskUpload],

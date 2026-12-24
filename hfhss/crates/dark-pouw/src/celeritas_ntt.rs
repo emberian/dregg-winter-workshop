@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 /// Compiled SPIR-V for `shaders/fhe/celeritas_ntt32.comp` (75%-reduced 30-bit Compressed Shoup NTT).
+#[cfg(feature = "gpu")]
 pub const SPV_CELERITAS_NTT32: &[u8] = spirv!("fhe/celeritas_ntt32");
 
 /// Header words per prime in [`celeritas_tables32`]:
@@ -3078,8 +3079,11 @@ mod tests {
             }
         }
         // SPIR-V magic word check (0x07230203 little-endian) on compiled `celeritas_ntt32.spv`.
-        assert!(SPV_CELERITAS_NTT32.len() >= 20 && SPV_CELERITAS_NTT32.len() % 4 == 0);
-        assert_eq!(u32::from_le_bytes(SPV_CELERITAS_NTT32[0..4].try_into().unwrap()), 0x0723_0203);
+        #[cfg(feature = "gpu")]
+        {
+            assert!(SPV_CELERITAS_NTT32.len() >= 20 && SPV_CELERITAS_NTT32.len() % 4 == 0);
+            assert_eq!(u32::from_le_bytes(SPV_CELERITAS_NTT32[0..4].try_into().unwrap()), 0x0723_0203);
+        }
     }
 
     #[test]
@@ -3304,6 +3308,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "gpu")]
     #[test]
     fn celeritas_ntt32_vulkan_gpu_parity_if_present() {
         let spv_cel: Vec<u32> = SPV_CELERITAS_NTT32

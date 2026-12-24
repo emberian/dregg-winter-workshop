@@ -1471,6 +1471,7 @@ impl<'r> PartialUpliftServer<'r> {
     }
 
     /// Bookkeeping of `ModRaise` + `KS(sk_sparse -> sk_dense)` of a `k`-channel ingress (before `Trace_X`).
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn raise_meta(&self, k: usize, h_hamming: usize, trace_n: usize) -> CtMeta {
         self.raise_meta_with_err(k, h_hamming, trace_n, CLIENT_INGRESS_ERR_BOUND)
     }
