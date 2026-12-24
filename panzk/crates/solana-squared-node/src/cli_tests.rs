@@ -55,6 +55,23 @@ fn keygen_makes_a_committee_its_nodes_can_be() {
     assert_eq!(fs::read(made.keys_dir.join("operator.key")).unwrap(), before);
 }
 
+/// What a vault keeps for good is refused where no batch could settle by it: a roster that no transaction holds, and on a cluster a window that is over before a batch is there.
+#[test]
+fn a_vault_that_could_not_settle_is_not_made() {
+    let tmp = tempfile::tempdir().unwrap();
+    let largest = (4..=MAX_MEMBERS as u32).take_while(|n| crate::l1::word_fits(*n, two_thirds_rule(*n, (n - 1) / 3)).is_ok()).last().unwrap();
+    println!("the largest committee whose word fits: {largest}");
+    assert!((20..40).contains(&largest));
+    let of = |n: u32| KeygenOptions { committee_size: n, fault_bound: (n - 1) / 3, ..small(tmp.path().join("large")) };
+    assert!(generate_cluster_configs(&of(largest + 1)).unwrap_err().contains("could settle no batch"));
+    let on = |lease_slots, url: &str| KeygenOptions { lease_slots, l1_rpc_url: Some(url.into()), ..small(tmp.path().join(lease_slots.to_string())) };
+    assert!(generate_cluster_configs(&on(LEASE_SLOTS, "https://api.devnet.solana.com")).unwrap_err().contains("a lease of 100 slots on a cluster"));
+    // Nothing was made of either.
+    assert!(!tmp.path().join("large").exists() && !tmp.path().join("100").exists());
+    generate_cluster_configs(&on(ON_A_CLUSTER[0], "https://api.devnet.solana.com")).unwrap();
+    generate_cluster_configs(&on(LEASE_SLOTS, "http://127.0.0.1:18899")).unwrap();
+}
+
 #[test]
 fn committees_that_cannot_open_orders_are_refused() {
     let tmp = tempfile::tempdir().unwrap();

@@ -1631,6 +1631,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 
 #[path = "l1_settle.rs"]
 mod settling;
+pub use settling::word_fits;
 use settling::{Check, Steps, Work};
 
 #[path = "l1_slab.rs"]

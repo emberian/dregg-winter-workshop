@@ -81,14 +81,16 @@ pub enum Commands {
         /// Slots past the operator's lease without a settled batch after which anybody may freeze the vault, for good, and everybody leaves by what the
         /// last settled state has of them. Longer than any outage the network is to survive. With 0 nobody can ever freeze it: once the committee is gone,
         /// what is in the vault stays there.
-        #[arg(long, default_value_t = WIND_SLOTS)]
-        wind_slots: u64,
-        /// Slots the operator has to settle the next batch, and an idle one's longest time between two. On a cluster a batch settled by its proof takes minutes.
-        #[arg(long, default_value_t = LEASE_SLOTS)]
-        lease_slots: u64,
-        /// Slots a bond waits before its operator has it back.
-        #[arg(long, default_value_t = UNBOND_SLOTS)]
-        unbond_slots: u64,
+        /// [default: 216000, and 6480000 where `--l1-rpc-url` is a cluster's]
+        #[arg(long)]
+        wind_slots: Option<u64>,
+        /// Slots the operator has to settle the next batch, and an idle one's longest time between two. An entry of L1's queue may wait for no longer, or no batch settles any
+        /// more, so on a cluster it is at least 9000. [default: 100, and 216000 where `--l1-rpc-url` is a cluster's]
+        #[arg(long)]
+        lease_slots: Option<u64>,
+        /// Slots a bond waits before its operator has it back. [default: 50, and 216000 where `--l1-rpc-url` is a cluster's]
+        #[arg(long)]
+        unbond_slots: Option<u64>,
         /// Slots of L1 in one of the ledger's. A block must reach every producer within four of the ledger's slots, its proof made and checked.
         #[arg(long, default_value_t = SLOT_LEN)]
         slot_len: u64,
@@ -479,6 +481,7 @@ pub struct NodeDaemonArgs {
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, exit_verifier, wind_slots, no_pool, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats } => {
+            let [lease, unbond, wind] = if l1_rpc_url.as_deref().is_some_and(|u| !crate::l1::is_local(u)) { ON_A_CLUSTER } else { [LEASE_SLOTS, UNBOND_SLOTS, WIND_SLOTS] };
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -491,14 +494,14 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 programs,
                 program_id: program_id.map(|k| k.to_bytes()),
                 exit_verifier: exit_verifier.map(|k| k.to_bytes()),
-                wind_slots,
+                wind_slots: wind_slots.unwrap_or(wind),
                 pool: !no_pool,
                 slot_orders,
                 producers,
                 seats,
                 public_url,
-                lease_slots,
-                unbond_slots,
+                lease_slots: lease_slots.unwrap_or(lease),
+                unbond_slots: unbond_slots.unwrap_or(unbond),
                 slot_len,
                 max_seqs,
                 first_epoch,
@@ -667,6 +670,12 @@ const SLOT_LEN: u64 = 5;
 const MAX_SEQS: u64 = 256;
 const NAME: &str = "Solana² localnet";
 const WIND_SLOTS: u64 = 216_000;
+/// The same three on a cluster, where nobody can turn the clock: the public Devnet network's.
+const ON_A_CLUSTER: [u64; 3] = [216_000, 216_000, 6_480_000];
+/// The shortest lease on a cluster. It is the vault's window as well, and no batch settles that leaves an older entry of L1's queue behind. The sequencer makes a batch for an
+/// entry when half of it is over ([`crate::purse`]), and the other half, 18 minutes at the 0.24 s of a Devnet slot, is for the batches before that one, its own proof and its
+/// settlement, of which each takes minutes.
+const LEAST_LEASE_ON_A_CLUSTER: u64 = 9_000;
 /// The operator's bond: 1,000,000 `$DREGG` of six decimals. At the sequencer's default prices it covers promises of 810 SOL at once,
 /// where the faucet pays 5.
 const MIN_BOND: u64 = 1_000_000_000_000;
@@ -890,6 +899,16 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let quorum = two_thirds_rule(n, f);
     if quorum > n || quorum.saturating_sub(f) <= f {
         return Err(format!("a committee of {n} cannot bear {f} corrupt members: a quorum of {quorum} has too few honest ones to open an order"));
+    }
+    // The vault takes the word of producers from the stakes on L1, and a committee's from the transaction that settles.
+    if o.producers.is_empty() {
+        crate::l1::word_fits(n, quorum)?;
+    }
+    if o.l1_rpc_url.as_deref().is_some_and(|u| !crate::l1::is_local(u)) && o.lease_slots < LEAST_LEASE_ON_A_CLUSTER {
+        return Err(format!(
+            "a lease of {} slots on a cluster: an entry of Solana's queue may wait for no longer, or the vault takes no batch any more, and a batch takes minutes. It is at least {LEAST_LEASE_ON_A_CLUSTER}",
+            o.lease_slots
+        ));
     }
     // Their ports are between the watchtower's and the members'.
     if o.producers.len() > 7 || o.producers.contains(&0) {

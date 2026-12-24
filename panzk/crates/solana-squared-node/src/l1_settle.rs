@@ -63,6 +63,21 @@ pub(super) struct LastCheck<'a> {
     pub flows: [&'a [Crossing]; 2],
 }
 
+/// Whether the transaction that settles a batch holds what a committee of `members` says of it: the header, the whole roster and the signatures of `quorum`. Beside them is what the
+/// longest way of settling has ([`Settling::finish`]). A vault whose committee is larger opens and takes deposits, and no batch of it ever settles.
+pub fn word_fits(members: u32, quorum: u32) -> Result<(), String> {
+    let by = Keypair::new_from_array([1; 32]);
+    let key = |n: u32| Pubkey::new_from_array(std::array::from_fn(|i| if i < 4 { n.to_le_bytes()[i] } else { 7 }));
+    let signed: Vec<_> = (0..quorum).map(|i| (key(i).to_bytes(), [0; 64], cert_message(&[0; 32]).to_vec())).collect();
+    let data = [&[vault::SETTLE][..], &[0; vault::HEADER_BYTES], &[0], &vec![0; 32 * members as usize]].concat();
+    let (program, vault, check, claims) = (key(1 << 16), key(1 << 17), key(1 << 18), key(1 << 19));
+    let accounts = vec![signer(&by), rw(vault), rw(key(1 << 20)), ro(key(1 << 21)), ro(key(1 << 22)), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM), ro(check)];
+    let ix = |accounts, data: &[u8]| Instruction { program_id: program, accounts, data: data.to_vec() };
+    let all = [ed25519_ix(&signed)?, ix(accounts, &data), ix(vec![signer(&by), rw(check)], &[vault::CHECK_CLOSE]), ix(vec![signer(&by), rw(claims)], &[vault::CLAIMS_CLOSE])];
+    let fits = |e| format!("a committee of {members} with a quorum of {quorum} could settle no batch: its word on one goes into one transaction of Solana, and is {e}");
+    encode_transaction(&signed_tx(&all, &[&by], HEAVY_UNITS, Hash::default())?).map(|_| ()).map_err(fits)
+}
+
 /// The check of a proof.
 #[derive(Clone, Copy)]
 pub(super) struct Check<'a> {
