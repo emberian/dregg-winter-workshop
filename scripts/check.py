@@ -1164,8 +1164,8 @@ def artifacts(src):
                     (src / r).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(f, src / r)
         mark, now = src.parent / "emitted.json", (I.LOOP / "emitted.json").read_text()
-        if not mark.exists() or mark.read_text() != now:      # 59,000 files, a minute to compare
-            subprocess.run(["rsync", "-rlc", "--no-times", f"--files-from={I.LOOP / 'outputs'}", f"{I.ARTS}/", f"{src}/"], capture_output=True)
+        if not mark.exists() or mark.read_text() != now:
+            I.copy_new(I.LOOP / "outputs", I.ARTS, src, json.loads(mark.read_text()).get("rev") if mark.exists() else None)
             mark.write_text(now)
 
 

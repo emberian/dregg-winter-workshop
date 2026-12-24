@@ -236,6 +236,25 @@ def checkout(tree, commit):
 # ---------------------------------------------------------------------------------------------
 # Steps
 # ---------------------------------------------------------------------------------------------
+def copy_new(lst, base, to, since):
+    """Bring the files that `lst` names (files, and directories with a slash) from `base` to `to`: those written there after `since`, and those that
+    `to` lacks or has in another size. Returns the paths that were written. To read all 59,000 on both sides, as before, took a quarter of an hour
+    on hbox's busy disk, with the store locked."""
+    todo = []
+    for o in filter(None, lst.read_text().split("\n")):
+        at = base / o
+        for f in at.rglob("*") if at.is_dir() else [at]:
+            if not f.is_file():                      # a directory, or what a job that failed did not write
+                continue
+            st, there = f.stat(), to / f.relative_to(base)
+            if not since or st.st_mtime > since - 60 or not there.exists() or there.stat().st_size != st.st_size:
+                todo.append(str(f.relative_to(base)) + "\n")
+    r = subprocess.run(["rsync", "-lci", "--no-times", "--files-from=-", f"{base}/", f"{to}/"], input="".join(todo), capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"the artifacts were not copied to {to}: {r.stderr[-300:]}")
+    return [l.split(" ", 1)[1] for l in r.stdout.splitlines() if l.startswith(">f")]
+
+
 def free_gb():
     v = os.statvfs("/")
     return v.f_bavail * v.f_frsize >> 30
@@ -660,10 +679,8 @@ def emit(commit, long=False):
         lst = d / "outputs"
         lst.write_text("".join(sorted({o + "\n" for j in jobs for o in j["outputs"].split() if (src / o).exists()})))
         with stored():
-            r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={lst}", f"{src}/", f"{ARTS}/"],
-                               capture_output=True, text=True)
+            wrote = len(copy_new(lst, src, ARTS, (S["emitted"] or {}).get("at")))
             (LOOP / "outputs").write_text(lst.read_text())
-            wrote = sum(l.startswith(">f") for l in r.stdout.splitlines())
             new += wrote
             with LOCK:
                 # `rev` moves when a stored file did: a batch copies the artifacts, and runs the same commit again, only then.
@@ -1717,12 +1734,12 @@ def batch(c, wide=None, asked=False, alone=False):
     doing("batch", f"checking out {c[:9]}")
     checkout(src, c)
     arts = S["emitted"]["commit"] if S["emitted"] else None
+    new = []
     if S["copied"] != rev():
         with stored(read=True):
-            r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={LOOP / 'outputs'}", f"{ARTS}/", f"{src}/"], capture_output=True, text=True)
-        S["copied"] = rev()
-    else:
-        r = subprocess.CompletedProcess([], 0, "")
+            now = rev()
+            new = copy_new(LOOP / "outputs", ARTS, src, S["copied"])
+        S["copied"] = now
     for f in (ROOT / "first-copies").rglob("*") if (ROOT / "first-copies").is_dir() else []:
         to = f.relative_to(ROOT / "first-copies")
         if f.is_file() and not (ARTS / to).exists() and not ((src / to).exists() and file_sha(src / to) == file_sha(f)):
@@ -1736,7 +1753,6 @@ def batch(c, wide=None, asked=False, alone=False):
         ensure(arts)
         if any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in changed(arts, c)):
             behind = arts
-    new = [l.split(" ", 1)[1] for l in r.stdout.splitlines() if l.startswith(">f")]
     if new:
         with LOCK:
             S["artseq"] += 1
