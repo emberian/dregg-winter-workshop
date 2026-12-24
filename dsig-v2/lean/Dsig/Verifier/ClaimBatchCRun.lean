@@ -171,15 +171,16 @@ end words
 /-- **The compiled receiver at the model.** For a statement the code takes, started on the
 claims' values `vs` with the claims' points first on the point and the challenges `γ :: ρ`,
 `receive` accepts exactly when the compressed rounds of `P` from `Σ_i γ^i v_i` along `ρ` end at
-`e · weightAt γ claims ρ`, and it ends its scratch list with that weight and `e`. -/
-theorem receive_model (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = true) (K : UInt64)
+`e · weightAt γ claims ρ`, and it ends its scratch list with that weight and `e`, having drawn `γ` and `ρ` and nothing more. -/
+theorem receive_model_out (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = true) (K : UInt64)
     (hK : countOk K = true) (vs : List F) (hvs : vs.length = K.toNat) (γ : F) (ρ : List F)
     (hρ : ρ.length = (env.w 2).toNat) (hch : env.ch = γ :: ρ) (hpts : env.pts.length = K.toNat * (env.w 1).toNat) :
-    ((receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K false).ok = true
+    (((receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K false).ok = true
         ↔ scRunC (Qof env γ) 2 [] (rlc γ vs) ρ
             = mul (weightAt γ ((claimsOf env K vs).map (decode env.w).linClaim) ρ) (eOf env γ ρ)) ∧
       ∃ mid, (receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K false).s
-        = vs ++ mid ++ [weightAt γ ((claimsOf env K vs).map (decode env.w).linClaim) ρ, eOf env γ ρ] := by
+        = vs ++ mid ++ [weightAt γ ((claimsOf env K vs).map (decode env.w).linClaim) ρ, eOf env γ ρ]) ∧
+    (receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K false).d = 1 + ρ.length := by
   obtain ⟨hK', hn, hnc, -, hKn⟩ := K_mul_n env hok K hK
   have hsz : UInt64.size = 2 ^ 64 := rfl
   -- the pieces of the run
@@ -247,7 +248,7 @@ theorem receive_model (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = 
     simp
   rw [he, hc5]
   simp only [add_def, mul_def, hw, hok4, Bool.true_and, isZeroB_iff, claimsOf]
-  refine ⟨?_, ⟨[γ, rlc γ vs] ++ mid4 ++ [eOf env γ ρ], by rw [hmid4]; simp [eOf]⟩⟩
+  refine ⟨⟨?_, ⟨[γ, rlc γ vs] ++ mid4 ++ [eOf env γ ρ], by rw [hmid4]; simp [eOf]⟩⟩, hd4⟩
   generalize scRunC (Qof env γ) 2 [] (rlc γ vs) ρ = cf
   generalize weightAt γ (List.map (decode env.w).linClaim ((claimPoints env.wenv K.toNat).zip vs)) ρ = W
   generalize eOf env γ ρ = e
@@ -258,6 +259,17 @@ theorem receive_model (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = 
     rw [h', mul_comm]
   · intro h
     rw [h, mul_comm, add_self_char2 h2]
+
+/-- `receive_model_out` without the count of draws. -/
+theorem receive_model (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = true) (K : UInt64)
+    (hK : countOk K = true) (vs : List F) (hvs : vs.length = K.toNat) (γ : F) (ρ : List F)
+    (hρ : ρ.length = (env.w 2).toNat) (hch : env.ch = γ :: ρ) (hpts : env.pts.length = K.toNat * (env.w 1).toNat) :
+    ((receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K false).ok = true
+        ↔ scRunC (Qof env γ) 2 [] (rlc γ vs) ρ
+            = mul (weightAt γ ((claimsOf env K vs).map (decode env.w).linClaim) ρ) (eOf env γ ρ)) ∧
+      ∃ mid, (receive (H := Model env) (T := St F) ⟨vs, 0, true⟩ K false).s
+        = vs ++ mid ++ [weightAt γ ((claimsOf env K vs).map (decode env.w).linClaim) ρ, eOf env γ ρ] :=
+  (receive_model_out h2 env hok K hK vs hvs γ ρ hρ hch hpts).1
 
 /-- **The deferred form at the model.** Started on the claims' values `vs` and their given
 tiling weights `tvs`, `receive _ K true` accepts exactly when the compressed rounds from
@@ -428,6 +440,6 @@ theorem receive_sound (h2 : Char2 F) (env : Env F) (hok : wordsOk (Model env) = 
 
 end sound
 
-#assert_std_axioms receive_model receive_model_deferred receive_accepts receive_sound
+#assert_std_axioms receive_model_out receive_model receive_model_deferred receive_accepts receive_sound
 
 end Dsig.Verifier.ClaimBatchCRun
