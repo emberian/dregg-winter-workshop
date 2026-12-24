@@ -231,9 +231,10 @@ def ticksOk : Regime → List Entry → Bool
   | .tower t hpt, es => tickCount es == t && lastIsTick es && tickHashesOk hpt es
   | .alpenglow, es => tickCount es == 1 && lastIsTick es && es.all (·.numHashes == 1)
 
-/-- A slot's entries pass replay's checks from the parent's last blockhash. -/
+/-- A slot's entries pass replay's checks from the parent's last blockhash. The counts are read before anything is hashed: an entry's `num_hashes` is eight bytes of whoever sent it, and `verify` hashes as
+often as it says (`alpenglow_work`). -/
 def SlotOk (r : Regime) (parentLast : Bytes) (es : List Entry) : Bool :=
-  verify parentLast es && ticksOk r es
+  ticksOk r es && verify parentLast es
 
 /-! ## What the bank takes -/
 
@@ -275,6 +276,17 @@ theorem nextHashInputs_txs (s : Bytes) (n : Nat) {txs : List (List Bytes)} (h : 
 def chainInputs : Bytes → List Entry → List Bytes
   | _, [] => []
   | s, e :: es => nextHashInputs s e.numHashes e.transactions ++ chainInputs e.hash es
+
+/-- **What a receiver hashes along a slot is one input an entry**, whatever the entries say: `SlotOk` comes to `verify` only when the counts are the regime's. -/
+theorem alpenglow_work {es : List Entry} (h : ticksOk .alpenglow es = true) (s : Bytes) : (chainInputs s es).length = es.length := by
+  simp only [ticksOk, Bool.and_eq_true] at h
+  have all := h.2
+  clear h
+  induction es generalizing s with
+  | nil => rfl
+  | cons e es ih =>
+    simp only [List.all_cons, Bool.and_eq_true, beq_iff_eq] at all
+    simp [chainInputs, nextHashInputs, hashesInputs, all.1, ih e.hash all.2]
 
 theorem sha256_length (m : Bytes) : (sha256 m).length = 32 :=
   PanZk.Passkey.Sha256Words.length_digestBytes _
@@ -408,10 +420,10 @@ theorem slot_last {r : Regime} {p : Bytes} {es : List Entry} (h : SlotOk r p es 
   cases r with
   | tower t hpt =>
     simp only [ticksOk, Bool.and_eq_true, beq_iff_eq] at h
-    exact ⟨lastTick h.2.1.2, h.2.1.1⟩
+    exact ⟨lastTick h.1.1.2, h.1.1.1⟩
   | alpenglow =>
     simp only [ticksOk, Bool.and_eq_true, beq_iff_eq] at h
-    exact ⟨lastTick h.2.1.2, h.2.1.1⟩
+    exact ⟨lastTick h.1.1.2, h.1.1.1⟩
 
 /-- **The entries determine the bank's fields.** The last blockhash and signature count a
 slot's entries give are unique, and the last blockhash is the hash of its last entry, a tick. -/

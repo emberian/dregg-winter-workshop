@@ -10,9 +10,8 @@
 //! [`super::span::lean_receive_span`]), and the tests hold the two equal, statement for statement
 //! and reason for reason, on mainnet blocks and on altered ones.
 //!
-//! One difference is of cost, not of verdict: an entry's `num_hashes` is checked before the chain is
-//! hashed (`Poh.SlotOk` asks for both), where the compiled Lean first hashes as often as the entry
-//! says, up to `2^64` times.
+//! Both check an entry's `num_hashes` before the chain is hashed, so a slot costs one hash an entry
+//! and not as many as its sender wrote there (`Poh.SlotOk`, `Poh.alpenglow_work`).
 use std::collections::HashMap;
 use std::ops::Range;
 
