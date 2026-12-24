@@ -51,7 +51,7 @@ function announce({ address, publicKey }) {
   dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
 }
 
-const browser = await chromium.launch(), errors = [];
+const browser = await chromium.launch(), errors = [], refused = [];
 async function person(who, at, key, phone = false) {
   const context = await browser.newContext({ viewport: phone ? { width: 390, height: 820 } : { width: 1280, height: 800 } });
   context.setDefaultTimeout(Math.min(PATIENCE, 60_000));
@@ -63,6 +63,7 @@ async function person(who, at, key, phone = false) {
   await context.addInitScript(() => { if (navigator.clipboard) navigator.clipboard.writeText = async t => { window.copied = t; }; });
   const page = await context.newPage();
   page.on("console", m => { if (m.type() === "error" || m.type() === "warning") errors.push(who + ": " + m.text()); });
+  page.on("response", async r => { if (r.status() >= 400 && r.status() !== 429 && r.url().startsWith(SITE)) refused.push({ who, what: `${r.request().method()} ${new URL(r.url()).pathname} ${r.status()}`, said: (await r.text().catch(() => "")).slice(0, 300) }); });
   page.on("pageerror", e => errors.push(who + ": " + e));
   const press = (name, in_ = page) => in_.getByRole("button", { name, exact: true }).first().click();
   const shot = async name => { if (shots) await page.screenshot({ path: `${shots}/${who}-${name}.png`, fullPage: true }); };
@@ -202,9 +203,13 @@ try {
     const [is] = (await rpc("getSignatureStatuses", [s], { searchTransactionHistory: true })).value;
     assert(is && !is.err, what + ": " + s); console.log("  " + what.padEnd(28) + s);
   }
+  // An action is signed for one slot. If that batch begins before the action comes, it is refused, and the wallet signs once more for the next: so much, once a person, is no fault.
+  for (const r of refused) console.log(`  refused: ${r.who} ${r.what} ${r.said}`);
+  const late = refused.filter((r, i) => r.what === "POST /node/submit 400" && refused.findIndex(o => o.who === r.who && o.what === r.what) === i);
+  assert.deepEqual(refused.filter(r => !late.includes(r)), [], "nothing else was refused");
   // A front lets one address have four sockets, and all these people are at one. A page without one asks every second and a half instead. And the
   // public Devnet server refuses calls when it is full, which the wallet goes round.
-  assert.deepEqual(errors.filter(e => !/WebSocket.*response code: 429/.test(e) && !(/devnet/.test(network.rpc) && /status of 429/.test(e))), [], "no error in any console");
+  assert.deepEqual(errors.filter(e => !/WebSocket.*response code: 429/.test(e) && !late.some(r => e.startsWith(r.who + ": Failed to load resource") && /status of 400/.test(e)) && !(/devnet/.test(network.rpc) && /status of 429/.test(e))), [], "no error in any console");
   step("done");
 } catch (e) {
   // What they saw.

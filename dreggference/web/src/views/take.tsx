@@ -2,7 +2,7 @@
 // The two pages that people send each other: a payment that waits for whoever opens it, and a request to be paid from Solana.
 import { Match, Show, Switch, createEffect, createResource, createSignal, on } from "solid-js";
 import { address32 } from "../../wallet-ext/src/wire";
-import { type Chain, checker } from "../chain";
+import { type Chain, asked, checker } from "../chain";
 import { about, said, short, sol, units } from "../format";
 import type { Session } from "../session";
 import { Code2D, Field, Go, doing } from "../ui";
@@ -41,7 +41,7 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
 /** Pay with a wallet app: by its camera from another screen, or by a press on the phone that has it. It is offered where the network answers such requests. */
 function ByPhone(p: { chain: Chain; session: Session; address: string; lamports: bigint }) {
   const at = () => payCode(p.chain.node().url, p.address, p.lamports);
-  const [answers] = createResource(() => at()?.asks, asks => fetch(asks, { credentials: "omit", signal: AbortSignal.timeout(10_000) }).then(r => r.ok, () => false));
+  const [answers] = createResource(() => at()?.asks, () => asked<{ pay?: boolean }>(p.chain.node(), "/faucet").then(f => f.pay === true, () => false));
   // The page hears of the payment as everybody does: the account holds more.
   const [holds, { refetch }] = createResource(() => answers.latest ? p.address : undefined, a => p.session.holds(address32(a)).then(x => x === null ? undefined : BigInt(x), () => undefined));
   const [first, setFirst] = createSignal<bigint>();

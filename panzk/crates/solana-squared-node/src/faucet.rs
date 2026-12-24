@@ -175,8 +175,9 @@ impl Faucet {
         self.paid.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What it gives, and that it answers requests to pay (`/pay`), so that a page need not try.
     fn offers(&self) -> Value {
-        json!({ "lamports": self.o.here.to_string(), "above": self.o.above.to_string(), "left_today": self.paid().left(self.o.daily, now()) })
+        json!({ "pay": true, "lamports": self.o.here.to_string(), "above": self.o.above.to_string(), "left_today": self.paid().left(self.o.daily, now()) })
     }
 
     /// Whether the ledger has an account under a key at `who`, by the node.
