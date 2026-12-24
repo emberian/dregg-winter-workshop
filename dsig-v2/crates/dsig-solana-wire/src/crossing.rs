@@ -41,7 +41,7 @@
 
 use crate::claim_run::{BRIDGE, Key, Reader, Refused, TOKEN, TOKEN_2022, bytes, dg};
 use crate::ledger_run::{Dg, LIMIT, ZERO, chain_from, wide};
-use crate::wind_out::{self, Went};
+use crate::wind_out::{self, Instance, Went};
 use dsig_field::keccak::Sponge;
 
 pub const TAKE: u8 = 70;
@@ -299,15 +299,15 @@ pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, mark: u64, went: W
         if x != parts(mark, &BELOW, &[gone]) {
             return Err(Refused::Account);
         }
-        let [c, _, m, _, commitment, port] = wind_out::account(&at, inbox, r)?;
-        if c != dg(child) || !matches!(m[0], 5 | 6) {
+        let inst = Instance::read(&at, inbox, r)?;
+        if inst.key != dg(child) {
             return Err(Refused::Account);
         }
-        (at, inbox) = (wide(&if i == 0 { went.stands(&commitment) } else { commitment }), r.u64()?);
+        (at, inbox) = (wide(&if i == 0 { went.stands(&inst.commitment) } else { inst.commitment }), r.u64()?);
         let n;
         (x, n) = read(&at, inbox, r)?;
-        name = chain_from(ZERO, &[name, c]);
-        f.below[i] = Below { name, place: c[0] as u32, port: if port[0] == 0 { 0 } else { port[1] }, amount: 0 };
+        name = dg(&inst.name(&name));
+        f.below[i] = Below { name, place: inst.place(), port: inst.port, amount: 0 };
         f.lamports = f.lamports.checked_add(n).ok_or(Refused::Amount)?;
         f.below[..=i].iter_mut().for_each(|b| b.amount += n);
     }
@@ -322,7 +322,7 @@ impl Found {
     }
 }
 
-/// The name of an instance settled on the one of the name `of`; a vault's is its address.
+/// The name of an instance settled on the one of the name `of`; a vault's is its address (Lean `nameBelow`).
 pub fn name_below(of: &Dg, child: &Key) -> Key {
     *bytes(&chain_from(ZERO, &[*of, dg(child)]))
 }

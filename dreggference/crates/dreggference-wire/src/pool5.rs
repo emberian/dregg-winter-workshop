@@ -2037,7 +2037,7 @@ mod tests {
         )
         .unwrap();
         let in_note0 = DrgPool5Note::standard(asset, 1000, own0, [0x01; 24]);
-        let dummy_note = DrgPool5Note::standard([0xFF; 32], 99999, own0, [0x02; 24]);
+        let dummy_note = DrgPool5Note::standard([0xFF; 32], 0, own0, [0x02; 24]);
 
         let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
         let (idx0, root) = tree.insert(in_note0.commitment()).unwrap();

@@ -21,8 +21,14 @@
 //!
 //! An account under a key that is of none of these kinds has no way out, and L1 established no leg of it before (Lean `unread_key_never_moves`): do
 //! not deposit to one in a vault that L1 checks.
+//!
+//! **An account of an instance below** ([`Instance`], Lean `Moves.below`): the ledger has an account whose commitment is the root of another ledger of this
+//! shape, and holds lamports for it. An account that was made there leaves whole, once, by what its kind asks above, where what its holder signs names the
+//! instance ([`crate::crossing::name_below`]) and not the vault. It is paid out of what the ledger holds for the instance, as all that leaves the instance is.
+//! A treasury there has one update, and a book's account none. One that came down from Solana goes home ([`crate::crossing::ESCAPE`]).
 
-use crate::claim_run::{Key, Reader, Refused, canon, canon_digest, cell, dg, program_vk, proves, signer_vk, vault_vk};
+use crate::claim_run::{Key, Reader, Refused, bytes, canon, canon_digest, cell, dg, program_vk, proves, signer_vk, vault_vk};
+use crate::crossing::name_below;
 use crate::ledger_run::{DEPTH, Dg, LIMIT, ZERO, chain_from, compress, wide};
 use crate::vault_floor::{Circuit, satisfied};
 
@@ -176,6 +182,51 @@ pub fn ran(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<Dg, Refused> 
     Ok(salt)
 }
 
+/// The lamports that the port `pt` of an account of a key says the ledger holds for it.
+fn held(pt: &Dg) -> u64 {
+    if pt[0] == 0 { 0 } else { pt[1] }
+}
+
+/// An instance below: an account of a key whose commitment is the root of another ledger (Lean `Moves.below`'s `inst`, `Lies.further`'s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Instance {
+    /// Its address in the ledger it is settled on.
+    pub key: Dg,
+    /// Its state when that ledger settled last.
+    pub commitment: Dg,
+    /// What that ledger holds for it: no more comes out of it, by every way together.
+    pub port: u64,
+}
+
+impl Instance {
+    /// Its record under `state`. Data: [`account`]'s.
+    pub fn read(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<Self, Refused> {
+        let [key, _, m, _, commitment, pt] = account(state, inbox, r)?;
+        if !matches!(m[0], 5 | 6) {
+            return Err(Refused::Account);
+        }
+        Ok(Instance { key, commitment, port: held(&pt) })
+    }
+
+    /// Its place in the ledger it is settled on.
+    pub fn place(&self) -> u32 {
+        self.key[0] as u32
+    }
+
+    /// Its name, settled on the ledger of the name `of` ([`name_below`]): what the holder of an account of it signs.
+    pub fn name(&self, of: &Dg) -> Key {
+        name_below(of, bytes(&self.key))
+    }
+
+    /// An account of its ledger, in the state where `went` says it stands: the settled one, or where proofs moved it since the freeze. Data: how many entries
+    /// it had taken in, then [`Escape::read`]'s. A leg by a proof names the ledger it is of, and an account here is of the one below.
+    pub fn account(&self, went: &Went, r: &mut Reader<'_>) -> Result<Escape, Refused> {
+        let inbox = r.u64()?;
+        let e = Escape::read(&wide(&went.stands(&self.commitment)), inbox, r)?;
+        if e.by == PROVED { Err(Refused::Rule) } else { Ok(e) }
+    }
+}
+
 impl Escape {
     /// Open the state `state` of a vault that took in `inbox` deposits. Data: the kind, then [`account`]'s.
     pub fn read(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<Self, Refused> {
@@ -184,7 +235,7 @@ impl Escape {
         let place = key[0] as u32;
         let (lamports, vk) = match (m[0], by) {
             (1..=3, SELF) => (m[1], ZERO),
-            (5 | 6, ONE_TIME | SIGNER | TREASURY | PROVED) | (5, OWNER) | (6, RUNS) => (if pt[0] == 0 { 0 } else { pt[1] }, x),
+            (5 | 6, ONE_TIME | SIGNER | TREASURY | PROVED) | (5, OWNER) | (6, RUNS) => (held(&pt), x),
             _ => return Err(Refused::Rule),
         };
         if lamports == 0 || lamports >= LIMIT {
@@ -274,7 +325,8 @@ pub fn exit_leg(vault: &Key, key: &Dg, vk: &Dg, to: &Key, before: &Dg, after: &D
 }
 
 /// What the holder of the account at `key` signs to have its lamports at `to` when `vault` is frozen: its four words with a one-time
-/// key, and the 50 bytes of [`wide`] with an Ed25519 key. It is of fewer blocks than a leg, so is no leg's digest.
+/// key, and the 50 bytes of [`wide`] with an Ed25519 key. It is of fewer blocks than a leg, so is no leg's digest. For an account of an instance
+/// below, `vault` is the instance's name ([`Instance::name`]), here and in [`release`]: the same key at the same address in another ledger has not signed.
 pub fn consent(vault: &[u8; 32], key: &Dg, to: &[u8; 32]) -> Dg {
     chain_from(ZERO, &[dg(vault), *key, dg(to), [10, 0, 0, 0]])
 }
@@ -332,6 +384,43 @@ mod tests {
     const PK: Key = [7; 32];
     const VAULT: Key = [8; 32];
     const TO: Key = [9; 32];
+
+    /// Lean `Moves.below`: an account of an instance opens under the state the instance stands in, and what its holder signs names the instance.
+    #[test]
+    fn an_account_below_is_under_where_its_instance_stands() {
+        let held = |n: u64| [[9, 1, 1, 1], signer_vk(&PK), [5, 0, 0, 0], ZERO, [4; 4], [1, n, 0, 0]];
+        let ((below, settled), (later, moved)) = (state(SIGNER, held(60)), state(SIGNER, held(45)));
+        let root = |s: &[u8; 50]| dg(&s[..32]);
+        let record = |tag, port| [[5, 1, 1, 1], [2; 4], [tag, 0, 0, 0], ZERO, root(&settled), port];
+        let (d, top) = state(0, record(6, [1, 100, 0, 0]));
+        let inst = Instance::read(&top, 3, &mut Reader(&d[1..])).unwrap();
+        assert_eq!((inst, inst.place()), (Instance { key: [5, 1, 1, 1], commitment: root(&settled), port: 100 }, 5));
+        // A Solana account is no instance, and a port that is closed holds nothing.
+        let (d, s) = state(0, record(1, [1, 100, 0, 0]));
+        assert_eq!(Instance::read(&s, 3, &mut Reader(&d[1..])), Err(Refused::Account));
+        let (d, s) = state(0, record(5, [0, 100, 0, 0]));
+        assert_eq!(Instance::read(&s, 3, &mut Reader(&d[1..])).map(|i| i.port), Ok(0));
+
+        let open = |went: &Went, inbox: u64, opening: &[u8]| inst.account(went, &mut Reader(&[&inbox.to_le_bytes()[..], opening].concat()));
+        let e = open(&Went::default(), 3, &below).unwrap();
+        assert_eq!((e.by, e.key, e.lamports, e.place), (SIGNER, [9, 1, 1, 1], 60, 9));
+        // Another count of entries is another state, and a proof of the account itself would be of the ledger below.
+        assert_eq!(open(&Went::default(), 2, &below), Err(Refused::Account));
+        assert_eq!(open(&Went::default(), 3, &[&[PROVED][..], &below[1..]].concat()), Err(Refused::Rule));
+        // Proofs moved the instance on since the freeze: it is where they left it, and not in the settled state any more.
+        let went = Went { legs: 1, commitment: root(&moved), ..Went::default() };
+        assert_eq!(open(&went, 3, &later).map(|e| e.lamports), Ok(45));
+        assert_eq!((open(&went, 3, &below), open(&Went::default(), 3, &later)), (Err(Refused::Account), Err(Refused::Account)));
+
+        // The holder signs for this instance of this vault, and by that for no other, nor for the vault's own ledger.
+        let name = inst.name(&dg(&VAULT));
+        let other = Instance { key: [6, 1, 1, 1], ..inst };
+        assert!([VAULT, other.name(&dg(&VAULT)), inst.name(&dg(&TO))].iter().all(|n| *n != name));
+        let asked = e.asks(&name, &TO, 0, &[]).unwrap();
+        assert_eq!((asked.lamports, asked.message), (60, wide(&consent(&name, &e.key, &TO))));
+        assert_ne!(asked.message, e.asks(&VAULT, &TO, 0, &[]).unwrap().message);
+        assert!(asked.of(&e.vk, &PK));
+    }
 
     fn account(by: u8, vk: Dg, state: u64) -> Escape {
         Escape { by, key: [9, 1, 1, 1], vk, commitment: cell(state), lamports: 60, place: 9, nonce: 7, slot: 100 }

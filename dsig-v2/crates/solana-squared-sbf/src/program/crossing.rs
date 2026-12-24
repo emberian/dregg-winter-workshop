@@ -226,7 +226,7 @@ fn landed(s: &Shell, key: &mut AccountView, lander: &AccountView, shell: &mut Ac
 }
 
 /// The bytes a call brings: in its data after a 0, or in an account, whoever's, after a 1 and where they begin and how many.
-fn brought<'a>(r: &mut Reader<'a>, from: &'a [u8]) -> Result<&'a [u8], ProgramError> {
+pub(super) fn brought<'a>(r: &mut Reader<'a>, from: &'a [u8]) -> Result<&'a [u8], ProgramError> {
     let refused = |_| BAD;
     let b = match r.u8().map_err(refused)? {
         0 => core::mem::take(&mut r.0),
