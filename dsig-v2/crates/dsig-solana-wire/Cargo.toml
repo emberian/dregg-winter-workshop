@@ -9,19 +9,22 @@ description = "Zero-alloc #![no_std] SolanaKeccakSlab post-quantum ZK verifier c
 default = []
 # Host prover and staging helpers (`alloc` keeps wasm32 builds thread/libc-free).
 std = ["dsig-field/alloc"]
+# For a module that a page fetches: the tables of `GF(2^16)` are filled when it starts, and are not in it.
+tables-at-start = []
 # Count `GF(2^64)` products / squarings and `Ext3` products in global atomics (measurement builds).
 opcount = []
 # Log each crank sub-step's counted compute beside the validator's meter (calibrating `meter.rs`).
 meter-log = []
-# Shared-memory wasm (`wasm32-wasip1-threads`): run the prover's threaded stages there too, with
-# `DSIG_THREADS` threads (the host sets it). Off, every wasm32 build is single-threaded.
-wasm-threads = ["std"]
 
 [dependencies]
 dsig-field = { path = "../dsig-field", default-features = false }
 
 [dev-dependencies]
 dsig-field = { path = "../dsig-field", default-features = false, features = ["alloc"] }
+
+# The prover's stages run on dsig-field's pool of threads. A module for a browser has it with `dsig-field/wasm-threads`; without, every stage is one task.
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "solana")))'.dependencies]
+dsig-field = { path = "../dsig-field", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "solana")'.dependencies]
 pinocchio = { version = "0.12", default-features = false }

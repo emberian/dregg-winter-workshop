@@ -182,10 +182,13 @@ fn main() {
         fs::write(out_path.join(name), &bytes).expect("write the isomorphism");
     }
 
+    let times: [u16; 16] = std::array::from_fn(|b| mul_t4(1 << b, generator));
     let meta = format!(
         "pub const LOG_X3: usize = {LOG_X3_TARGET};\n\
          pub const LOG_X3_SQ: usize = {};\n\
          pub const EXP16_LEN: usize = {EXP_LEN};\n\
+         #[cfg(any(test, all(feature = \"tables-at-start\", target_arch = \"wasm32\")))]\n\
+         const GENERATOR_TIMES: [u16; 16] = {times:?};\n\
          const FROB16_C5_LOGS: [usize; 4] = {c5_logs:?};\n\
          const FROB16_C45_LOGS: [usize; 4] = {c45_logs:?};\n",
         2 * LOG_X3_TARGET,

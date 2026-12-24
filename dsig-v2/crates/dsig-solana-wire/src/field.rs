@@ -1,5 +1,5 @@
 //! The Wiedemann binary tower `GF(2^16) ⊂ GF(2^64) ⊂ GF(2^192), GF(2^320)`, `#![no_std]`, over tables of `GF(2^16)`'s logarithms
-//! that a deployed program carries (`build.rs`).
+//! that a deployed program carries (`build.rs`), and a module for a browser fills when it starts ([`at_start`]).
 //!
 //! * Tower hierarchy:
 //!   * `T_0 = F_2`
@@ -22,8 +22,48 @@ struct Table<const BYTES: usize>([u8; BYTES]);
 
 /// `LOG16[a]` is the discrete logarithm of `a != 0`, below [`ORDER`]; `LOG16[0]` is no logarithm and never used as one.
 /// `EXP16[i] = g^i` for `i < EXP16_LEN`, two periods and [`LOG_X3_SQ`]. Both are `u16` in little-endian order.
+#[cfg(not(all(feature = "tables-at-start", target_arch = "wasm32")))]
 static LOG16: Table<{ 65536 * 2 }> = Table(*include_bytes!(concat!(env!("OUT_DIR"), "/log16.bin")));
+#[cfg(not(all(feature = "tables-at-start", target_arch = "wasm32")))]
 static EXP16: Table<{ EXP16_LEN * 2 }> = Table(*include_bytes!(concat!(env!("OUT_DIR"), "/exp16.bin")));
+#[cfg(all(feature = "tables-at-start", target_arch = "wasm32"))]
+use at_start::{EXP16, LOG16};
+
+/// The two tables from the images of the 16 bits under the generator.
+#[cfg(any(test, all(feature = "tables-at-start", target_arch = "wasm32")))]
+fn fill_tables(log: &mut [u16; 65536], exp: &mut [u16; EXP16_LEN]) {
+    let mut x = 1u16;
+    for (i, e) in exp.iter_mut().enumerate() {
+        *e = x;
+        if i < ORDER {
+            log[x as usize] = i as u16;
+        }
+        x = (0..16).filter(|b| x >> b & 1 == 1).fold(0, |y, b| y ^ GENERATOR_TIMES[b]);
+    }
+}
+
+/// The tables made before anything of the module runs. They are 400 KB of which half does not pack, and a page fetches the module.
+#[cfg(all(feature = "tables-at-start", target_arch = "wasm32"))]
+mod at_start {
+    use super::{EXP16_LEN, Table, fill_tables};
+
+    pub(super) static mut LOG16: Table<{ 65536 * 2 }> = Table([0; 65536 * 2]);
+    pub(super) static mut EXP16: Table<{ EXP16_LEN * 2 }> = Table([0; EXP16_LEN * 2]);
+
+    /// The linker calls what is in this section as the module starts, on its first thread; or, where the module has no start of its own, before each of its exports.
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static START: extern "C" fn() = {
+        extern "C" fn start() {
+            // SAFETY: nothing else of the module runs yet, or the tables are full. Both are aligned for `u16`, and wasm is little-endian.
+            let (log, exp) = unsafe { (&mut *(&raw mut LOG16).cast(), &mut *(&raw mut EXP16).cast::<[u16; EXP16_LEN]>()) };
+            if exp[0] == 0 {
+                fill_tables(log, exp);
+            }
+        }
+        start
+    };
+}
 
 /// The order of the multiplicative group of `T_4`.
 const ORDER: usize = 65535;
@@ -39,7 +79,7 @@ fn log_offset(a: u64) -> usize {
 fn log_at(offset: usize) -> usize {
     debug_assert!(offset & 1 == 0 && offset < 65536 * 2);
     // SAFETY: the offset is even and inside the table, which is aligned.
-    unsafe { *((LOG16.0.as_ptr() as usize + offset) as *const u16) as usize }
+    unsafe { *(((&raw const LOG16) as usize + offset) as *const u16) as usize }
 }
 
 /// The offset in `EXP16` of `g^sum`, for the sum of two logarithms.
@@ -54,7 +94,7 @@ fn exp_at<const MORE: usize>(offset: usize) -> u64 {
     const { assert!(MORE <= LOG_X3_SQ) };
     debug_assert!(offset & 1 == 0 && offset <= 4 * ORDER);
     // SAFETY: the offset is even, `offset / 2` at most the sum of two logarithms, and `2 ORDER + LOG_X3_SQ < EXP16_LEN`.
-    unsafe { *((EXP16.0.as_ptr() as usize + offset + 2 * MORE) as *const u16) as u64 }
+    unsafe { *(((&raw const EXP16) as usize + offset + 2 * MORE) as *const u16) as u64 }
 }
 
 /// The product of the values at two offsets.
@@ -1257,6 +1297,8 @@ impl PreFoldExt5 {
 /// `Standard128` ([`Ext5`]).
 pub trait SlabExt:
     Copy
+    + Send
+    + Sync
     + Default
     + PartialEq
     + Eq
@@ -1277,7 +1319,7 @@ pub trait SlabExt:
     const X0: Self;
     const X0_PLUS_ONE: Self;
 
-    type PreMul: Copy;
+    type PreMul: Copy + Sync;
     type PreFold: Copy;
 
     fn from_gf64(x: GF2_64) -> Self;
@@ -1909,6 +1951,10 @@ mod tests {
     #[test]
     fn gf16_log_exp_exact_edge_cases_and_tower_axioms() {
         let word = |t: &[u8], i: usize| u16::from_le_bytes([t[2 * i], t[2 * i + 1]]);
+        // Those that a module fills when it starts are these.
+        let (mut log, mut exp) = ([0u16; 65536], [0u16; EXP16_LEN]);
+        fill_tables(&mut log, &mut exp);
+        assert!((0..EXP16_LEN).all(|i| exp[i] == word(&EXP16.0, i)) && (1..65536).all(|a| log[a] == word(&LOG16.0, a)));
         // The tables are the powers of one generator and their logarithms, which with `ref_mul_t4` below is all a product uses.
         let g = word(&EXP16.0, 1);
         let mut power = 1u16;

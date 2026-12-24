@@ -11,6 +11,7 @@ extern crate std;
 use std::vec;
 use std::vec::Vec;
 
+use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::field::{
@@ -45,20 +46,8 @@ pub fn os_entropy() -> std::io::Result<[u8; 32]> {
     Ok(e)
 }
 
-/// Bound each stage by its work, available CPUs and the workshop's DSIG_THREADS
-/// limit. Shared-memory wasm relies on the browser host to supply the limit.
-#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-fn scoped_threads(cap: usize) -> usize {
-    #[cfg(not(target_arch = "wasm32"))]
-    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    #[cfg(target_arch = "wasm32")]
-    let n = usize::MAX;
-    let limit = std::env::var("DSIG_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(if cfg!(target_arch = "wasm32") { 1 } else { n });
-    n.min(limit).clamp(1, cap.max(1))
-}
+/// Elements of a task on one table: some tens of microseconds each.
+const JOB: usize = 1 << 10;
 
 #[cfg(target_arch = "wasm32")]
 pub fn os_entropy() -> std::io::Result<[u8; 32]> {
@@ -130,7 +119,7 @@ impl ProverTape {
 type DigBuf = [u8; DIGEST48_BYTES];
 
 trait ProverTier: Sync {
-    type F: SlabExt + Send + Sync;
+    type F: SlabExt;
     type T: SlabTranscript<Self::F>;
 
     const DIGEST_BYTES: usize;
@@ -301,6 +290,22 @@ impl ProverTier for ProverS128 {
     fn record_outer_round(_g: [Ext5; 3], _sent: [Ext5; 3], _r: Ext5) {}
 }
 
+/// The level above `prev`, which is level `lvl` of a tree.
+fn parents<P: ProverTier>(lvl: u8, prev: &[u8]) -> Vec<u8> {
+    let d = P::DIGEST_BYTES;
+    let mut next = vec![0u8; prev.len() / 2];
+    par::for_each_aligned_chunk_mut(&mut next, d, JOB / 4, |off, part| {
+        let (mut l, mut r) = ([0u8; DIGEST48_BYTES], [0u8; DIGEST48_BYTES]);
+        for (k, out) in part.chunks_exact_mut(d).enumerate() {
+            let p = off / d + k;
+            l[..d].copy_from_slice(&prev[2 * p * d..(2 * p + 1) * d]);
+            r[..d].copy_from_slice(&prev[(2 * p + 1) * d..(2 * p + 2) * d]);
+            out.copy_from_slice(&P::hash_node(lvl, p as u32, &l, &r)[..d]);
+        }
+    });
+    next
+}
+
 /// Complete Merkle tree for smaller inner BaseFold stages (`O(2^h * DIGEST_BYTES)` packed bytes).
 struct MerkleTree<P: ProverTier> {
     levels: Vec<Vec<u8>>,
@@ -316,44 +321,7 @@ impl<P: ProverTier> MerkleTree<P> {
         let mut levels = vec![leaves];
         let mut lvl_idx = 0u8;
         while levels.last().unwrap().len() > d {
-            let prev = levels.last().unwrap();
-            let pairs = prev.len() / (2 * d);
-            let mut next = vec![0u8; pairs * d];
-            #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-            if pairs >= 2_048 {
-                let n_threads = scoped_threads(8);
-                let chunk_pairs = pairs.div_ceil(n_threads);
-                std::thread::scope(|s| {
-                    for (tid, out_chunk) in next.chunks_mut(chunk_pairs * d).enumerate() {
-                        let p_start = tid * chunk_pairs;
-                        let count = out_chunk.len() / d;
-                        s.spawn(move || {
-                            let mut lbuf = [0u8; DIGEST48_BYTES];
-                            let mut rbuf = [0u8; DIGEST48_BYTES];
-                            for k in 0..count {
-                                let p = p_start + k;
-                                let off = p * 2 * d;
-                                lbuf[..d].copy_from_slice(&prev[off..off + d]);
-                                rbuf[..d].copy_from_slice(&prev[off + d..off + 2 * d]);
-                                let h = P::hash_node(lvl_idx, p as u32, &lbuf, &rbuf);
-                                out_chunk[k * d..(k + 1) * d].copy_from_slice(&h[..d]);
-                            }
-                        });
-                    }
-                });
-                levels.push(next);
-                lvl_idx += 1;
-                continue;
-            }
-            let mut lbuf = [0u8; DIGEST48_BYTES];
-            let mut rbuf = [0u8; DIGEST48_BYTES];
-            for p in 0..pairs {
-                let off = p * 2 * d;
-                lbuf[..d].copy_from_slice(&prev[off..off + d]);
-                rbuf[..d].copy_from_slice(&prev[off + d..off + 2 * d]);
-                let h = P::hash_node(lvl_idx, p as u32, &lbuf, &rbuf);
-                next[p * d..(p + 1) * d].copy_from_slice(&h[..d]);
-            }
+            let next = parents::<P>(lvl_idx, levels.last().unwrap());
             levels.push(next);
             lvl_idx += 1;
         }
@@ -505,164 +473,32 @@ fn build_stage0_cache<P: ProverTier>(
     let mut code_m = vec![GF2_64::ZERO; 1usize << d0];
     let mut sub_roots = vec![0u8; n_subtrees * d];
 
-    let code_w_opt = if keep_code_w {
-        let mut code_w = vec![P::F::ZERO; 1usize << d0];
-        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-        {
-            // Contiguous runs of blocks per worker: one block each when there are threads to spare.
-            let blocks_per_worker = n_blocks.div_ceil(scoped_threads(n_blocks));
-            std::thread::scope(|s| {
-                for (wid, ((cm_grp, cw_grp), sr_grp)) in code_m
-                    .chunks_mut(blocks_per_worker * block_m)
-                    .zip(code_w.chunks_mut(blocks_per_worker * block_m))
-                    .zip(sub_roots.chunks_mut(blocks_per_worker * st_count * d))
-                    .enumerate()
-                {
-                    s.spawn(move || {
-                        for (local_u, ((cm_u, cw_u), sr_u)) in cm_grp
-                            .chunks_mut(block_m)
-                            .zip(cw_grp.chunks_mut(block_m))
-                            .zip(sr_grp.chunks_mut(st_count * d))
-                            .enumerate()
-                        {
-                            let u = wid * blocks_per_worker + local_u;
-                            encode_coset_block_gf64(p_m_coeffs, u, dom, cm_u);
-                            encode_coset_block_ext(omega_coeffs, u, dom, cw_u);
-                            hash_stage0_block_subtrees::<P>(
-                                cm_u,
-                                cw_u,
-                                u,
-                                leaves_per_block,
-                                subtree_h,
-                                salts_seed,
-                                sr_u,
-                            );
-                        }
-                    });
-                }
-            });
-        }
-        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
-        {
-            for u in 0..n_blocks {
-                let off = u * block_m;
-                let sr_off = u * st_count * d;
-                encode_coset_block_gf64(p_m_coeffs, u, dom, &mut code_m[off..off + block_m]);
-                encode_coset_block_ext(omega_coeffs, u, dom, &mut code_w[off..off + block_m]);
-                hash_stage0_block_subtrees::<P>(
-                    &code_m[off..off + block_m],
-                    &code_w[off..off + block_m],
-                    u,
-                    leaves_per_block,
-                    subtree_h,
-                    salts_seed,
-                    &mut sub_roots[sr_off..sr_off + st_count * d],
-                );
+    let mut code_w_opt = keep_code_w.then(|| vec![P::F::ZERO; 1usize << d0]);
+    {
+        let mut kept: Vec<Option<&mut [P::F]>> = match &mut code_w_opt {
+            Some(w) => w.chunks_mut(block_m).map(Some).collect(),
+            None => (0..n_blocks).map(|_| None).collect(),
+        };
+        let mut blocks: Vec<_> = code_m.chunks_mut(block_m).zip(&mut kept).zip(sub_roots.chunks_mut(st_count * d)).collect();
+        // Four tasks at most where the mask's code is not kept: each has a block of it.
+        let a_task = if keep_code_w { 1 } else { n_blocks.div_ceil(4) };
+        par::for_each_aligned_chunk_mut(&mut blocks, 1, a_task, |first, part| {
+            let mut scratch = vec![P::F::ZERO; if keep_code_w { 0 } else { block_m }];
+            for (k, ((cm, cw), sr)) in part.iter_mut().enumerate() {
+                let u = first + k;
+                let cw = cw.as_deref_mut().unwrap_or(&mut scratch);
+                encode_coset_block_gf64(p_m_coeffs, u, dom, cm);
+                encode_coset_block_ext(omega_coeffs, u, dom, cw);
+                hash_stage0_block_subtrees::<P>(cm, cw, u, leaves_per_block, subtree_h, salts_seed, sr);
             }
-        }
-        Some(code_w)
-    } else {
-        // Stream `blk_w` (`2.5 MiB` per worker, capped at 4 workers -> `<= 10 MiB` transient) so
-        // `S128 m=16` never holds the `20 MiB` `code_w`.
-        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-        {
-            let workers = n_blocks.min(4);
-            let blocks_per_worker = n_blocks.div_ceil(workers);
-            std::thread::scope(|s| {
-                for (wid, (cm_grp, sr_grp)) in code_m
-                    .chunks_mut(blocks_per_worker * block_m)
-                    .zip(sub_roots.chunks_mut(blocks_per_worker * st_count * d))
-                    .enumerate()
-                {
-                    let u_start = wid * blocks_per_worker;
-                    s.spawn(move || {
-                        let mut blk_w = vec![P::F::ZERO; block_m];
-                        for (local_u, (cm_u, sr_u)) in cm_grp
-                            .chunks_mut(block_m)
-                            .zip(sr_grp.chunks_mut(st_count * d))
-                            .enumerate()
-                        {
-                            let u = u_start + local_u;
-                            encode_coset_block_gf64(p_m_coeffs, u, dom, cm_u);
-                            encode_coset_block_ext(omega_coeffs, u, dom, &mut blk_w);
-                            hash_stage0_block_subtrees::<P>(
-                                cm_u,
-                                &blk_w,
-                                u,
-                                leaves_per_block,
-                                subtree_h,
-                                salts_seed,
-                                sr_u,
-                            );
-                        }
-                    });
-                }
-            });
-        }
-        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
-        {
-            let mut blk_w = vec![P::F::ZERO; block_m];
-            for u in 0..n_blocks {
-                let off = u * block_m;
-                let sr_off = u * st_count * d;
-                encode_coset_block_gf64(p_m_coeffs, u, dom, &mut code_m[off..off + block_m]);
-                encode_coset_block_ext(omega_coeffs, u, dom, &mut blk_w);
-                hash_stage0_block_subtrees::<P>(
-                    &code_m[off..off + block_m],
-                    &blk_w,
-                    u,
-                    leaves_per_block,
-                    subtree_h,
-                    salts_seed,
-                    &mut sub_roots[sr_off..sr_off + st_count * d],
-                );
-            }
-        }
-        None
-    };
+        });
+    }
 
     let mut levels = Vec::with_capacity(height - subtree_h + 1);
     levels.push(sub_roots);
     let mut lvl = subtree_h;
-    let mut lbuf = [0u8; DIGEST48_BYTES];
-    let mut rbuf = [0u8; DIGEST48_BYTES];
     while levels.last().unwrap().len() > d {
-        let prev = levels.last().unwrap();
-        let pairs = prev.len() / (2 * d);
-        let mut next = vec![0u8; pairs * d];
-        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-        if pairs >= 2_048 {
-            let n_threads = scoped_threads(8);
-            let chunk_pairs = pairs.div_ceil(n_threads);
-            std::thread::scope(|s| {
-                for (tid, out_chunk) in next.chunks_mut(chunk_pairs * d).enumerate() {
-                    let p_start = tid * chunk_pairs;
-                    let count = out_chunk.len() / d;
-                    s.spawn(move || {
-                        let mut lb = [0u8; DIGEST48_BYTES];
-                        let mut rb = [0u8; DIGEST48_BYTES];
-                        for k in 0..count {
-                            let p = p_start + k;
-                            let off = p * 2 * d;
-                            lb[..d].copy_from_slice(&prev[off..off + d]);
-                            rb[..d].copy_from_slice(&prev[off + d..off + 2 * d]);
-                            let h = P::hash_node(lvl as u8, p as u32, &lb, &rb);
-                            out_chunk[k * d..(k + 1) * d].copy_from_slice(&h[..d]);
-                        }
-                    });
-                }
-            });
-            levels.push(next);
-            lvl += 1;
-            continue;
-        }
-        for p in 0..pairs {
-            let off = p * 2 * d;
-            lbuf[..d].copy_from_slice(&prev[off..off + d]);
-            rbuf[..d].copy_from_slice(&prev[off + d..off + 2 * d]);
-            let h = P::hash_node(lvl as u8, p as u32, &lbuf, &rbuf);
-            next[p * d..(p + 1) * d].copy_from_slice(&h[..d]);
-        }
+        let next = parents::<P>(lvl as u8, levels.last().unwrap());
         levels.push(next);
         lvl += 1;
     }
@@ -881,9 +717,20 @@ fn encode_coset_block_ext<F: SlabExt>(coeffs: &[F], u: usize, dom: &CosetDomain,
 
 fn fold_ext_vec<F: SlabExt>(v: &[F], r: F) -> Vec<F> {
     let pre = r.pre_mul();
-    v.chunks_exact(2)
-        .map(|p| p[0] ^ F::pre_mul_apply(&pre, p[0] ^ p[1]))
-        .collect()
+    par::fill_vec(v.len() / 2, F::ZERO, JOB, |off, part| {
+        for (o, p) in part.iter_mut().zip(v[2 * off..].chunks_exact(2)) {
+            *o = p[0] ^ F::pre_mul_apply(&pre, p[0] ^ p[1]);
+        }
+    })
+}
+
+/// `sum_i f(i)` for `i < n`, in tasks.
+fn sums<F: SlabExt, const N: usize>(n: usize, f: impl Fn(usize) -> [F; N] + Sync) -> [F; N] {
+    let add = |mut a: [F; N], b: [F; N]| {
+        a.iter_mut().zip(b).for_each(|(x, y)| *x ^= y);
+        a
+    };
+    par::fold_range(n, JOB, || [F::ZERO; N], |acc, i| add(acc, f(i)), add)
 }
 
 /// The hypercube values of `low(Y p_o)` for the hypercube values `vals` of a round's polynomial
@@ -893,7 +740,7 @@ fn times_y_odd_values<F: SlabExt>(vals: &[F], scales: &[GF2_64]) -> (Vec<F>, F) 
     let mut coeffs = vals.to_vec();
     xor_transform_f(&mut coeffs);
     let top = coeffs[coeffs.len() - 1];
-    let mut t: Vec<F> = (0..vals.len() / 2).map(|x| times_y_odd(&coeffs, x, scales)).collect();
+    let mut t: Vec<F> = par::map_range(vals.len() / 2, JOB, |x| times_y_odd(&coeffs, x, scales));
     drop(coeffs);
     xor_transform_f(&mut t);
     (t, top)
@@ -905,7 +752,7 @@ fn times_y_values<F: SlabExt>(vals: &[F], scales: &[GF2_64]) -> (Vec<F>, F) {
     let mut coeffs = vals.to_vec();
     xor_transform_f(&mut coeffs);
     let top = coeffs[coeffs.len() - 1];
-    let mut t: Vec<F> = (0..vals.len()).map(|x| times_y(&coeffs, x, scales)).collect();
+    let mut t: Vec<F> = par::map_range(vals.len(), JOB, |x| times_y(&coeffs, x, scales));
     drop(coeffs);
     xor_transform_f(&mut t);
     (t, top)
@@ -914,12 +761,7 @@ fn times_y_values<F: SlabExt>(vals: &[F], scales: &[GF2_64]) -> (Vec<F>, F) {
 /// A fold round's affine terms against the weight `w` (hypercube values): `e0 = <T, w_e>` and
 /// `e1 = <T, w_e + w_o>`, so the folded claim is `q(r) + beta (e0 + r e1)`.
 fn affine_round_terms<F: SlabExt>(t: &[F], w: &[F]) -> [F; 2] {
-    let (mut e0, mut e1) = (F::ZERO, F::ZERO);
-    for (&tv, q) in t.iter().zip(w.chunks_exact(2)) {
-        e0 ^= tv * q[0];
-        e1 ^= tv * (q[0] ^ q[1]);
-    }
-    [e0, e1]
+    sums(t.len(), |i| [t[i] * w[2 * i], t[i] * (w[2 * i] ^ w[2 * i + 1])])
 }
 
 /// The first fold of the interleaved stage-0 code at pair `j`: the committed `GF(2^64)` symbols
@@ -942,12 +784,10 @@ fn fold0_pair<F: SlabExt>(
 }
 
 fn quad_round_msg<F: SlabExt>(a: &[F], b: &[F]) -> [F; 2] {
-    let (mut c0, mut c2) = (F::ZERO, F::ZERO);
-    for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
-        c0 ^= p[0] * q[0];
-        c2 ^= (p[0] ^ p[1]) * (q[0] ^ q[1]);
-    }
-    [c0, c2]
+    sums(a.len() / 2, |i| {
+        let (p, q) = (&a[2 * i..2 * i + 2], &b[2 * i..2 * i + 2]);
+        [p[0] * q[0], (p[0] ^ p[1]) * (q[0] ^ q[1])]
+    })
 }
 
 /// Pre-packed single-block Keccak-256 PoW template (`state_bytes` in `{32, 48}`, `domain` in
@@ -976,66 +816,34 @@ fn pow_template_ok(base: &[u64; 25], k: usize, dom_u32: u64, nonce: u64, pow_bit
     st[0].trailing_zeros() >= pow_bits
 }
 
-/// Deterministic minimal-nonce `[HKKTW26]` Keccak-256 PoW grinder.
-///
-/// For `pow_bits <= 18` (`<= 2^18` hashes, `< 0.5 ms` native), runs directly on the caller thread
-/// without OS thread-spawn overhead. For heavier `pow_bits > 18` (`Standard128`), searches across
-/// worker threads and returns the least winning nonce, so a proof is a function of `(witness, entropy)`.
-#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
+/// The least nonce that gives `pow_bits` zeros, so a proof is a function of `(witness, entropy)`.
 fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
     if pow_bits == 0 {
         return 0;
     }
+    /// Nonces of a task, and tasks of a dispatch: the least hit of the first dispatch that has one.
+    const RUN: u64 = 1 << 12;
+    const RUNS: u64 = 64;
     let (base, k, dom_u32) = pow_template(state, domain);
-    if pow_bits <= 18 {
-        let mut nonce = 0u64;
-        loop {
-            if pow_template_ok(&base, k, dom_u32, nonce, pow_bits) {
-                return nonce;
-            }
-            nonce = nonce.wrapping_add(1);
-        }
-    }
-    use std::sync::atomic::{AtomicU64, Ordering};
-    let n_threads = scoped_threads(24);
-    let best = AtomicU64::new(u64::MAX);
-    std::thread::scope(|s| {
-        for tid in 0..n_threads {
-            let best_ref = &best;
-            s.spawn(move || {
-                let mut nonce = tid as u64;
-                let stride = n_threads as u64;
-                let mut iter = 0u32;
-                loop {
-                    if (iter & 0x1FFF) == 0 && nonce >= best_ref.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if pow_template_ok(&base, k, dom_u32, nonce, pow_bits) {
-                        best_ref.fetch_min(nonce, Ordering::SeqCst);
-                        return;
-                    }
-                    nonce = nonce.wrapping_add(stride);
-                    iter = iter.wrapping_add(1);
+    let find = |from: u64| (from..from + RUN).find(|&nonce| pow_template_ok(&base, k, dom_u32, nonce, pow_bits));
+    (0u64..)
+        .step_by((RUN * RUNS) as usize)
+        .find_map(|from| {
+            // A task leaves off where one before it has a hit.
+            let first = core::sync::atomic::AtomicU64::new(u64::MAX);
+            use core::sync::atomic::Ordering::Relaxed;
+            par::map_range(RUNS as usize, 1, |i| {
+                let hit = if first.load(Relaxed) < i as u64 { None } else { find(from + i as u64 * RUN) };
+                if hit.is_some() {
+                    first.fetch_min(i as u64, Relaxed);
                 }
-            });
-        }
-    });
-    best.load(Ordering::SeqCst)
-}
-
-#[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
-fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
-    if pow_bits == 0 {
-        return 0;
-    }
-    let (base, k, dom_u32) = pow_template(state, domain);
-    let mut nonce = 0u64;
-    loop {
-        if pow_template_ok(&base, k, dom_u32, nonce, pow_bits) {
-            return nonce;
-        }
-        nonce = nonce.wrapping_add(1);
-    }
+                hit
+            })
+            .into_iter()
+            .flatten()
+            .min()
+        })
+        .expect("a nonce")
 }
 
 /// Check `GF(2)`-span of `{eq(vars, x)}_{x < 2^k}` equals `F` (`192` bits for `Ext3`, `320` for `Ext5`).
@@ -1781,11 +1589,10 @@ fn run_outer_zerocheck<P: ProverTier>(
             ex1v[k] = ex ^ de;
         }
 
-        let (mut g0, mut g2, mut g3) = (P::F::ZERO, P::F::ZERO, P::F::ZERO);
-        for idx in 0..active_rows {
+        let g = sums(active_rows, |idx| {
             let [va, vb, vc] = row_u64[idx];
             if (va | vb | vc) == 0 {
-                continue;
+                return [P::F::ZERO; 3];
             }
             let (mut r0, mut r2, mut r3) = (P::F::ZERO, P::F::ZERO, P::F::ZERO);
             for k in 0..half_j {
@@ -1802,11 +1609,9 @@ fn run_outer_zerocheck<P: ProverTier>(
                 r3 ^= ex1v[k] * (((ax ^ da) * (bx ^ db)) ^ (cx ^ dc));
             }
             let ei = e_row[idx];
-            g0 ^= ei * r0;
-            g2 ^= ei * r2;
-            g3 ^= ei * r3;
-        }
-        let r_s = send_outer_round::<P>(t, proof, &mut mask, [g0, g2, g3]);
+            [ei * r0, ei * r2, ei * r3]
+        });
+        let r_s = send_outer_round::<P>(t, proof, &mut mask, g);
         r_outer.push(r_s);
         eq_j = fold_ext_vec(&eq_j, r_s);
     }
@@ -1822,12 +1627,15 @@ fn run_outer_zerocheck<P: ProverTier>(
     let mut b_tbl = vec![P::F::ZERO; outer_tail_size];
     let mut c_tbl = vec![P::F::ZERO; outer_tail_size];
 
-    for idx in 0..active_rows {
-        e_tbl[idx] = e_row[idx] * ej_dot;
-        let [va, vb, vc] = row_u64[idx];
-        a_tbl[idx] = mle_u64_with_eq_f(va, &eq_r_j);
-        b_tbl[idx] = mle_u64_with_eq_f(vb, &eq_r_j);
-        c_tbl[idx] = mle_u64_with_eq_f(vc, &eq_r_j);
+    for (e, &row) in e_tbl.iter_mut().zip(&e_row) {
+        *e = row * ej_dot;
+    }
+    for (side, tbl) in [&mut a_tbl, &mut b_tbl, &mut c_tbl].into_iter().enumerate() {
+        par::for_each_chunk_mut(&mut tbl[..active_rows], JOB, |off, part| {
+            for (o, row) in part.iter_mut().zip(&row_u64[off..]) {
+                *o = mle_u64_with_eq_f(row[side], &eq_r_j);
+            }
+        });
     }
     drop(row_u64);
     drop(e_row);
@@ -1839,23 +1647,20 @@ fn run_outer_zerocheck<P: ProverTier>(
     }
 
     for _ in 6..outer_vars {
-        let half = e_tbl.len() / 2;
-        let (mut g0, mut g2, mut g3) = (P::F::ZERO, P::F::ZERO, P::F::ZERO);
-        for k in 0..half {
+        let g = sums(e_tbl.len() / 2, |k| {
             let (e0, e1) = (e_tbl[2 * k], e_tbl[2 * k + 1]);
             let (a0, a1) = (a_tbl[2 * k], a_tbl[2 * k + 1]);
             let (b0, b1) = (b_tbl[2 * k], b_tbl[2 * k + 1]);
             let (c0, c1) = (c_tbl[2 * k], c_tbl[2 * k + 1]);
-            g0 ^= e0 * ((a0 * b0) ^ c0);
+            let g0 = e0 * ((a0 * b0) ^ c0);
             let (de, da, db, dc) = (e0 ^ e1, a0 ^ a1, b0 ^ b1, c0 ^ c1);
             let ex = e0 ^ de.mul_x0();
             let ax = a0 ^ da.mul_x0();
             let bx = b0 ^ db.mul_x0();
             let cx = c0 ^ dc.mul_x0();
-            g2 ^= ex * ((ax * bx) ^ cx);
-            g3 ^= (ex ^ de) * (((ax ^ da) * (bx ^ db)) ^ (cx ^ dc));
-        }
-        let r = send_outer_round::<P>(t, proof, &mut mask, [g0, g2, g3]);
+            [g0, ex * ((ax * bx) ^ cx), (ex ^ de) * (((ax ^ da) * (bx ^ db)) ^ (cx ^ dc))]
+        });
+        let r = send_outer_round::<P>(t, proof, &mut mask, g);
         r_outer.push(r);
         e_tbl = fold_ext_vec(&e_tbl, r);
         a_tbl = fold_ext_vec(&a_tbl, r);
@@ -2171,10 +1976,10 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
         }
     }
 
-    let mut m_tbl = Vec::with_capacity(2 * half_words);
-    for &word in data_words.iter().chain(blind_words) {
-        m_tbl.push(mle_u64_with_eq_f(word, &eq_rho_j));
-    }
+    let mut m_tbl = par::map_range(data_words.len() + blind_words.len(), JOB, |i| {
+        let word = if i < data_words.len() { data_words[i] } else { blind_words[i - data_words.len()] };
+        mle_u64_with_eq_f(word, &eq_rho_j)
+    });
 
     // Remaining `wv_total + 1` inner sumcheck rounds (`k = 6..n`).
     for k in 6..n {
@@ -2632,29 +2437,11 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         // 6. Interleaved mask fold + Lockstep BaseFold sumcheck & Merkle commitments.
         let mut w_rs = vec![P::F::ZERO; 1usize << m];
         let active_y = 1usize << (wv_total + 1);
-        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-        if active_y >= 2_048 {
-            let n_threads = scoped_threads(8);
-            let chunk = active_y.div_ceil(n_threads);
-            let eq_ref = &eq_zhi[..active_y];
-            std::thread::scope(|s| {
-                for (w_chunk, eq_chunk) in w_rs[..active_y].chunks_mut(chunk).zip(eq_ref.chunks(chunk)) {
-                    s.spawn(move || {
-                        for (dst, &ez) in w_chunk.iter_mut().zip(eq_chunk) {
-                            *dst = eval_phi_f(alpha_rs, ez);
-                        }
-                    });
-                }
-            });
-        } else {
-            for y in 0..active_y {
-                w_rs[y] = eval_phi_f(alpha_rs, eq_zhi[y]);
+        par::for_each_chunk_mut(&mut w_rs[..active_y], JOB / 4, |off, part| {
+            for (w, &ez) in part.iter_mut().zip(&eq_zhi[off..]) {
+                *w = eval_phi_f(alpha_rs, ez);
             }
-        }
-        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
-        for y in 0..active_y {
-            w_rs[y] = eval_phi_f(alpha_rs, eq_zhi[y]);
-        }
+        });
         drop(eq_zhi);
         // The mask block's weight: `mu` times the inner mask's monomials at `rho` and `mu^2`
         // times the outer mask's at the outer point, each on its coefficient's limb slots.
@@ -2675,16 +2462,10 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         // on `m + gamma omega + delta T` (`T` the values of `low(Y omega)`) against the claim
         // `<m, w> + gamma <omega, w> + delta <T, w>`; the coefficient of `Y omega` past the end
         // starts `high`, which every fold keeps and adds to.
-        let mut mask_claim = P::F::ZERO;
-        for (om, wr) in omega.iter().zip(&w_rs) {
-            mask_claim ^= *om * *wr;
-        }
+        let [mask_claim] = sums(omega.len(), |i| [omega[i] * w_rs[i]]);
         let scales_mask = dom.times_y_scales(0, m);
         let (t_mask, top_mask) = times_y_values(&omega, &scales_mask[..=m]);
-        let mut e_mask = P::F::ZERO;
-        for (tv, wr) in t_mask.iter().zip(&w_rs) {
-            e_mask ^= *tv * *wr;
-        }
+        let [e_mask] = sums(t_mask.len(), |i| [t_mask[i] * w_rs[i]]);
         P::push_elem(mask_claim, &mut proof);
         P::push_elem(e_mask, &mut proof);
         t.absorb_elems(&h, TAG_BF_MASK, &[mask_claim, e_mask]);
@@ -2694,14 +2475,9 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
 
         let pre_gamma_bf = gamma_bf.pre_mul();
         let pre_delta_bf = delta_bf.pre_mul();
-        let mut p_gamma: Vec<P::F> = p_m
-            .iter()
-            .zip(&omega)
-            .zip(&t_mask)
-            .map(|((&pm, &om), &tv)| {
-                P::F::from_gf64(pm) ^ P::F::pre_mul_apply(&pre_gamma_bf, om) ^ P::F::pre_mul_apply(&pre_delta_bf, tv)
-            })
-            .collect();
+        let mut p_gamma: Vec<P::F> = par::map_range(p_m.len(), JOB, |i| {
+            P::F::from_gf64(p_m[i]) ^ P::F::pre_mul_apply(&pre_gamma_bf, omega[i]) ^ P::F::pre_mul_apply(&pre_delta_bf, t_mask[i])
+        });
         drop(p_m);
         drop(omega);
         drop(t_mask);
@@ -2732,136 +2508,34 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
 
             p_gamma = fold_ext_vec(&p_gamma, r);
             let pre_beta_t = beta.pre_mul();
-            for (p, &tv) in p_gamma.iter_mut().zip(&t_vals) {
-                *p ^= P::F::pre_mul_apply(&pre_beta_t, tv);
-            }
+            par::for_each_chunk_mut(&mut p_gamma, JOB, |off, part| {
+                for (p, &tv) in part.iter_mut().zip(&t_vals[off..]) {
+                    *p ^= P::F::pre_mul_apply(&pre_beta_t, tv);
+                }
+            });
             drop(t_vals);
             w_rs = fold_ext_vec(&w_rs, r);
             let next_code: Vec<P::F> = if step == 0 {
+                let pair = |j: usize, w: [P::F; 2]| {
+                    fold0_pair(r, beta, gamma_bf, delta_bf, [code_m[2 * j], code_m[2 * j + 1]], w, dom.twiddle(0, j), dom.point(1, j))
+                };
                 if let Some(cw) = code_w_opt.as_deref() {
-                    let mut folded = vec![P::F::ZERO; n_leaves0];
-                    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-                    if n_leaves0 >= 8_192 {
-                        let n_threads = scoped_threads(8);
-                        let chunk = n_leaves0.div_ceil(n_threads);
-                        let dom_ref = &dom;
-                        let cm_ref = &code_m;
-                        std::thread::scope(|s| {
-                            for (tid, out_chunk) in folded.chunks_mut(chunk).enumerate() {
-                                let j_start = tid * chunk;
-                                s.spawn(move || {
-
-                                    for (k, dst) in out_chunk.iter_mut().enumerate() {
-                                        let j = j_start + k;
-                                        *dst = fold0_pair(
-                                            r,
-                                            beta,
-                                            gamma_bf,
-                                            delta_bf,
-                                            [cm_ref[2 * j], cm_ref[2 * j + 1]],
-                                            [cw[2 * j], cw[2 * j + 1]],
-                                            dom_ref.twiddle(0, j),
-                                            dom_ref.point(1, j),
-                                        );
-                                    }
-                                });
-                            }
-                        });
-                    } else {
-                        for (j, dst) in folded.iter_mut().enumerate() {
-                            *dst = fold0_pair(
-                                r,
-                                beta,
-                                gamma_bf,
-                                delta_bf,
-                                [code_m[2 * j], code_m[2 * j + 1]],
-                                [cw[2 * j], cw[2 * j + 1]],
-                                dom.twiddle(0, j),
-                                dom.point(1, j),
-                            );
-                        }
-                    }
-                    #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
-                    for (j, dst) in folded.iter_mut().enumerate() {
-                        *dst = fold0_pair(
-                            r,
-                            beta,
-                            gamma_bf,
-                            delta_bf,
-                            [code_m[2 * j], code_m[2 * j + 1]],
-                            [cw[2 * j], cw[2 * j + 1]],
-                            dom.twiddle(0, j),
-                            dom.point(1, j),
-                        );
-                    }
-                    folded
+                    par::map_range(n_leaves0, JOB, |j| pair(j, [cw[2 * j], cw[2 * j + 1]]))
                 } else {
-                    // Stream `omega_coeffs` per block (`<= 4` workers × `2.5 MiB` transient) beside
-                    // the cached `code_m`.
+                    // The mask's code again, a block at a time beside the kept `code_m`; at most four of them at once.
                     let oc = omega_coeffs_opt.as_deref().unwrap();
-                    let block_m = 1usize << m;
-                    let n_blocks = 1usize << (d0 - m);
-                    let leaves_per_block = block_m >> 1;
+                    let (block_m, n_blocks) = (1usize << m, 1usize << (d0 - m));
                     let mut folded = vec![P::F::ZERO; n_leaves0];
-                    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-                    {
-                        let workers = n_blocks.min(4);
-                        let blocks_per_worker = n_blocks.div_ceil(workers);
-                        let dom_ref = &dom;
-                        let cm_ref = &code_m;
-                        std::thread::scope(|s| {
-                            for (wid, out_grp) in
-                                folded.chunks_mut(blocks_per_worker * leaves_per_block).enumerate()
-                            {
-                                let u_start = wid * blocks_per_worker;
-                                s.spawn(move || {
-
-                                    let mut blk_w = vec![P::F::ZERO; block_m];
-                                    for (local_u, out_blk) in
-                                        out_grp.chunks_mut(leaves_per_block).enumerate()
-                                    {
-                                        let u = u_start + local_u;
-                                        encode_coset_block_ext(oc, u, dom_ref, &mut blk_w);
-                                        let j_base = u * leaves_per_block;
-                                        for (jl, dst) in out_blk.iter_mut().enumerate() {
-                                            let j = j_base + jl;
-                                            *dst = fold0_pair(
-                                                r,
-                                                beta,
-                                                gamma_bf,
-                                                delta_bf,
-                                                [cm_ref[2 * j], cm_ref[2 * j + 1]],
-                                                [blk_w[2 * jl], blk_w[2 * jl + 1]],
-                                                dom_ref.twiddle(0, j),
-                                                dom_ref.point(1, j),
-                                            );
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    }
-                    #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
-                    {
+                    par::for_each_aligned_chunk_mut(&mut folded, block_m / 2, n_blocks.div_ceil(4), |off, part| {
                         let mut blk_w = vec![P::F::ZERO; block_m];
-                        for u in 0..n_blocks {
-                            encode_coset_block_ext(oc, u, &dom, &mut blk_w);
-                            let j_base = u * leaves_per_block;
-                            for jl in 0..leaves_per_block {
-                                let j = j_base + jl;
-                                folded[j] = fold0_pair(
-                                    r,
-                                    beta,
-                                    gamma_bf,
-                                    delta_bf,
-                                    [code_m[2 * j], code_m[2 * j + 1]],
-                                    [blk_w[2 * jl], blk_w[2 * jl + 1]],
-                                    dom.twiddle(0, j),
-                                    dom.point(1, j),
-                                );
+                        for (k, out) in part.chunks_mut(block_m / 2).enumerate() {
+                            let first = off + k * block_m / 2;
+                            encode_coset_block_ext(oc, 2 * first / block_m, &dom, &mut blk_w);
+                            for (i, dst) in out.iter_mut().enumerate() {
+                                *dst = pair(first + i, [blk_w[2 * i], blk_w[2 * i + 1]]);
                             }
                         }
-                    }
+                    });
                     folded
                 }
             } else {
@@ -2869,56 +2543,9 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                     Some(v) => v.as_slice(),
                     None => inner_trees.last().unwrap().0.as_slice(),
                 };
-                let half_n = prev.len() / 2;
-                let mut folded = vec![P::F::ZERO; half_n];
-                #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-                if half_n >= 8_192 {
-                    let n_threads = scoped_threads(8);
-                    let chunk = half_n.div_ceil(n_threads);
-                    let dom_ref = &dom;
-                    std::thread::scope(|s| {
-                        for (tid, out_chunk) in folded.chunks_mut(chunk).enumerate() {
-                            let j_start = tid * chunk;
-                            s.spawn(move || {
-
-                                for (k, dst) in out_chunk.iter_mut().enumerate() {
-                                    let j = j_start + k;
-                                    *dst = affine_fold_pair(
-                                        r,
-                                        beta,
-                                        prev[2 * j],
-                                        prev[2 * j + 1],
-                                        dom_ref.twiddle(step, j),
-                                        dom_ref.point(step + 1, j),
-                                    );
-                                }
-                            });
-                        }
-                    });
-                } else {
-                    for (j, dst) in folded.iter_mut().enumerate() {
-                        *dst = affine_fold_pair(
-                            r,
-                            beta,
-                            prev[2 * j],
-                            prev[2 * j + 1],
-                            dom.twiddle(step, j),
-                            dom.point(step + 1, j),
-                        );
-                    }
-                }
-                #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
-                for (j, dst) in folded.iter_mut().enumerate() {
-                    *dst = affine_fold_pair(
-                        r,
-                        beta,
-                        prev[2 * j],
-                        prev[2 * j + 1],
-                        dom.twiddle(step, j),
-                        dom.point(step + 1, j),
-                    );
-                }
-                folded
+                par::map_range(prev.len() / 2, JOB, |j| {
+                    affine_fold_pair(r, beta, prev[2 * j], prev[2 * j + 1], dom.twiddle(step, j), dom.point(step + 1, j))
+                })
             };
             code_cur = Some(next_code);
 
@@ -2928,41 +2555,11 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                 let n_inner_leaves = committed.len() / 4;
                 let d_bytes = P::DIGEST_BYTES;
                 let mut leaves = vec![0u8; n_inner_leaves * d_bytes];
-                #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-                if n_inner_leaves >= 2_048 {
-                    let n_threads = scoped_threads(8);
-                    let chunk = n_inner_leaves.div_ceil(n_threads);
-                    let com_ref = &committed;
-                    std::thread::scope(|s| {
-                        for (tid, out_chunk) in leaves.chunks_mut(chunk * d_bytes).enumerate() {
-                            let l_start = tid * chunk;
-                            let count = out_chunk.len() / d_bytes;
-                            s.spawn(move || {
-                                for k in 0..count {
-                                    let i = (l_start + k) * 4;
-                                    let dig = P::hash_inner4(&[
-                                        com_ref[i],
-                                        com_ref[i + 1],
-                                        com_ref[i + 2],
-                                        com_ref[i + 3],
-                                    ]);
-                                    out_chunk[k * d_bytes..(k + 1) * d_bytes]
-                                        .copy_from_slice(&dig[..d_bytes]);
-                                }
-                            });
-                        }
-                    });
-                } else {
-                    for (k, ch) in committed.chunks_exact(4).enumerate() {
-                        let dig = P::hash_inner4(&[ch[0], ch[1], ch[2], ch[3]]);
-                        leaves[k * d_bytes..(k + 1) * d_bytes].copy_from_slice(&dig[..d_bytes]);
+                par::for_each_aligned_chunk_mut(&mut leaves, d_bytes, JOB / 4, |off, part| {
+                    for (out, c) in part.chunks_exact_mut(d_bytes).zip(committed[4 * (off / d_bytes)..].chunks_exact(4)) {
+                        out.copy_from_slice(&P::hash_inner4(&[c[0], c[1], c[2], c[3]])[..d_bytes]);
                     }
-                }
-                #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
-                for (k, ch) in committed.chunks_exact(4).enumerate() {
-                    let dig = P::hash_inner4(&[ch[0], ch[1], ch[2], ch[3]]);
-                    leaves[k * d_bytes..(k + 1) * d_bytes].copy_from_slice(&dig[..d_bytes]);
-                }
+                });
                 let tree = MerkleTree::<P>::build(leaves);
                 let root_t = tree.root();
                 proof.extend_from_slice(&root_t[..P::DIGEST_BYTES]);
