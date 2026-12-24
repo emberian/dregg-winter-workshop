@@ -83,7 +83,8 @@ impl Common {
         let f = self.finals.as_ref()?;
         let c = f.certified(seq + 1)?;
         let keys = k.producers.keys().ok()?;
-        let signers: Vec<usize> = c.signatures.iter().filter_map(|s| keys.iter().position(|p| *p == s.0)).collect();
+        // By their place, not in the order their votes came, which is another at each node.
+        let signers: Vec<usize> = keys.iter().enumerate().filter(|(_, p)| c.signatures.iter().any(|s| s.0 == **p)).map(|(n, _)| n).collect();
         let by = f.statement(seq).and_then(|before| k.weights(self.table_after(&before)));
         // As many as make no quorum were counted by another table than this one.
         let signed = by.as_ref().map(|w| c.signatures.iter().filter_map(|s| w.of.get(&s.0)).sum::<u64>()).filter(|s| by.as_ref().is_some_and(|w| quorum(*s, w.total)));
