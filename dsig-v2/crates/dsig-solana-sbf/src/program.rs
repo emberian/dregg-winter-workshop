@@ -140,6 +140,9 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         }
 
         // OP_WRITE_STAGE: data = [offset: u32][chunk bytes]
+        // In any order, and again, until the stage is frozen: whoever writes it says what is in all of it, and a piece that
+        // is not there is wrong bytes, which no check takes. So all pieces can go out at once. `STAGE_WRITTEN` is the end of
+        // the last one. A compact stage reuses what was read, so its pieces come one after another.
         // accounts = [writer (signer), stage_pda (mut)]
         (OP_WRITE_STAGE, [writer, stage]) if data.len() > 4 && data.len() <= 4 + MAX_CHUNK => {
             if !writer.is_signer() || !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
@@ -166,7 +169,8 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             let offset = rd_u32(data, 0) as usize;
             let chunk = &data[4..];
             let end = offset.checked_add(chunk.len()).ok_or(BAD)?;
-            if offset != cur_written || end > limit {
+            let compact = stage.try_borrow()?[STAGE_LAYOUT] != 0;
+            if (compact && offset != cur_written) || end > limit {
                 return Err(BAD);
             }
             let cur_len = stage.data_len();
@@ -179,7 +183,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             }
             let mut s = stage.try_borrow_mut()?;
             s[payload_off + offset..payload_off + end].copy_from_slice(chunk);
-            wr_u32(&mut s, STAGE_WRITTEN, end as u32);
+            wr_u32(&mut s, STAGE_WRITTEN, end.max(cur_written) as u32);
             Ok(())
         }
 

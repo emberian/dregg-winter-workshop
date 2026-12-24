@@ -1248,9 +1248,9 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(())
     }
 
-    /// What whoever settles a batch has to have: fees, and in a vault that checks proofs the rent of the largest check, which it has back afterwards.
+    /// What whoever settles a batch has to have, whatever is in it: fees, and in a vault that checks proofs the rent of all that is there at one time, which it has back afterwards.
     pub fn needs_to_settle(&self, execution: &crate::config::L1ExecutionKind) -> Result<u64, String> {
-        let lent = if matches!(execution, crate::config::L1ExecutionKind::L1ZkProof { .. }) { self.rpc.rent_exempt_minimum(MOST_CHECK)? } else { 0 };
+        let lent = if matches!(execution, crate::config::L1ExecutionKind::L1ZkProof { .. }) { self.rpc.rent_exempt_minimum(MOST_LENT)? } else { 0 };
         Ok(lent + SETTLING_FEES)
     }
 
@@ -1841,6 +1841,11 @@ const RENT_FOR: Duration = Duration::from_secs(600);
 /// Bytes that the account of a proof's check has rent for at most: the check's own state is 139,792, a full batch's proof 238,000 and a root's, which is as long whatever is under it, 393,000. One that
 /// stays has room for a longer proof, which makes 552,960 for a root.
 pub const MOST_CHECK: usize = 560 << 10;
+/// The same of a proof about private notes that is shown beside a batch: one has 726,356 bytes.
+const MOST_OF_NOTES: usize = 720 << 10;
+/// Bytes of accounts that whoever settles lends L1 at one time: the check of its own proof with its claims, and one proof about private notes. Each such proof has its account for as long as the claims'
+/// account has not read it, and no two of them at once, so the bound is of every batch, however many proofs it has. A settler with less can be stopped by whoever swaps in private.
+pub const MOST_LENT: usize = MOST_CHECK + MOST_OF_NOTES;
 /// Fees of some batches in a row: one has cost 1,750,000 lamports at most.
 const SETTLING_FEES: u64 = 20_000_000;
 
