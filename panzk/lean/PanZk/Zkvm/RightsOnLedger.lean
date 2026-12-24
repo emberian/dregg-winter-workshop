@@ -17,17 +17,19 @@ step of the component is read from every proof under it, and every step has a pr
   `tick_is_taken`: anybody brings the component's time to the slot. `claim_is_taken`: a holder's claim that can be given up
   is a leg that the ledger takes, and it pays out of the account what the terms say.
 
-A claim that is an asset of the ledger (`Terms.hand`) needs no signature under the key: the ledger clears an action only
-when what its legs take in went out of accounts in the same action, each by its own evidence, so whoever hands the asset in
-had it.
+A claim that is an asset of the ledger (`Terms.hand`) needs no signature under the key. `handed_in_was_held`: the ledger
+clears an action only when what a leg takes in was given up by the writes and the other legs of the same action. So an
+asset is handed in by an account that had it, as far as the action's evidence for its writes is that account's word, which
+is the backend's to say. `leg_is_met`: what a leg pays out goes to the rest of its action, the fee included. That the asset
+is the component's own to give out is a premise: a mint of the ledger that somebody can still write makes more of it.
 
 The port has each asset once (`Tidy`), which an account keeps (`tidy_adjust`): the ledger asks that no entry of a port is
 below zero, and of a tidy port the entries are the amounts.
 
 What the ledger gives a component, by this: any number of assets in one account, and the slot of each leg. What these
 theorems do not say: that the account keeps its key; that the component's time is not ahead of the ledger's when the
-account is made; to whom a step pays what goes out of the account, which is the rest of the action's business; and that a
-holder knows the state behind the commitment, without which it has no proof to send.
+account is made; to which account of its action a step pays; and that a holder knows the state behind the commitment,
+without which it has no proof to send.
 -/
 
 namespace PanZk.Zkvm.Rights.Ledger
@@ -206,5 +208,45 @@ theorem claim_is_taken {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : 
       (fun who' w' => by rw [w] at w'; cases w'; exact sig x t step w to out put_ hk) at_
   rw [now] at taken
   exact ⟨g, t, gk, taken, it, stands, hk, fun a => by rw [mv a, out a, put_ a]⟩
+
+/-! ## The action that a leg is in -/
+
+/-- What the other parts of an action add to the ledger and take out of it: its writes, its other legs, its exits and its
+fee. -/
+def rest (e : Exec P) (written : Balances) (pre post : List (Leg P)) : Balances :=
+  written ++ (pre ++ post).flatMap (fun g => ofDeltas g.deltas) ++ amounts e.exits ++ [(native, (e.fee : Int))]
+
+theorem net_amounts_nonneg (a : Asset) : ∀ x : List (Asset × Nat), 0 ≤ net (amounts x) a
+  | [] => Int.le_refl 0
+  | (b, n) :: x => by
+    have ih := net_amounts_nonneg a x
+    show 0 ≤ (if b = a then (n : Int) else 0) + net (amounts x) a
+    split <;> omega
+
+/-- **What a leg moves, the rest of its action moves the other way.** What a component pays out goes to the writes, the
+other legs, the exits and the fee of the action that its leg is in, and to nothing else; what it takes in came from them. -/
+theorem leg_is_met {e : Exec P} {written : Balances} (bal : balanced (flow e written) = true) {pre post : List (Leg P)}
+    {g : Leg P} (at_ : e.legs = pre ++ g :: post) (a : Asset) :
+    net (rest e written pre post) a + DeltaVec.net g.deltas a = 0 := by
+  have b := balanced_net bal a
+  unfold flow at b
+  rw [at_] at b
+  simp only [rest, List.flatMap_append, List.flatMap_cons, net_append] at b ⊢
+  rw [net_ofDeltas] at b
+  omega
+
+/-- **What a leg takes in was given up by accounts of the same action**: its writes and its other legs lose no less of the
+asset than the leg takes in. So a claim that is an asset is handed in by an account that had it, by the evidence of that
+action's writes or by a proof under the other account's key, and by nothing else. -/
+theorem handed_in_was_held {e : Exec P} {written : Balances} (bal : balanced (flow e written) = true)
+    {pre post : List (Leg P)} {g : Leg P} (at_ : e.legs = pre ++ g :: post) (a : Asset) :
+    net written a + net ((pre ++ post).flatMap fun g => ofDeltas g.deltas) a + DeltaVec.net g.deltas a ≤ 0 := by
+  have m := leg_is_met bal at_ a
+  have x := net_amounts_nonneg a e.exits
+  simp only [rest, net_append] at m
+  have f : 0 ≤ net [(native, (e.fee : Int))] a := by
+    simp only [net]
+    split <;> omega
+  omega
 
 end PanZk.Zkvm.Rights.Ledger
