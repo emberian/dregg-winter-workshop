@@ -98,13 +98,13 @@ set_option maxHeartbeats 800000 in
 /-- **An exit of a settled batch that was not claimed is paid by one transaction of anybody's**, to whom it is: that is one more step of the program's life, the vault's books are those of a port again, and `to` has the exit's lamports
 more. The other outcome is two things with one digest among what is hashed for the claim (`Clash`), and that is there because `claim_kept` has it for every claim alike. The accounts are the vault, the batch's record, who is paid and who
 paid for the record, as for an entry that goes back (`reclaimSlots`). Of the four it is asked what the chain has: that they are accounts as Solana's are (`Full`), that nobody has more than 2^62 lamports, that who is paid is not the shell
-of a departure, and that neither who is paid nor who paid for the record is this vault or the record, or a vault's address or a record's at which nobody is yet. -/
+of a departure nor the name that stands for whoever settled (`Life.whoever`: who did is paid then, `claim_acts`), and that neither who is paid nor who paid for the record is this vault or the record, or a vault's address or a record's at which nobody is yet. -/
 theorem anyone_claims {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
     (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (hn : rs.length < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (Sv : Serves S) {V : Dg} (iv : IsVault (W V) I)
     {P : Port} {Bs : List (List Exit)} {rent more slot : Nat} (le : slot ≤ clock) (since : Since turbo Q Nt V slot (Settle.patient P more)) (early : Early rs.length clock P) (bk : BooksOf S₀ K Q I W V P Bs rent more)
     {s i : Nat} {es : List Exit} {e : Exit} (hs : Bs[s]? = some es) (is : es[i]? = some e) (fresh : before Bs s + i ∉ P.v.claimed) (kind : e.kind = .ofNat kValue ∨ e.kind = .ofNat kBack)
     {R who : Dg} (at_ : At S₀ I V .batch s R) (own : (W R).own I) {yp : Nat → UInt64} (paid : (∀ j, j < 4 → (W R).w (bPayer + 8 * j) = some (yp j)) ∧ dg4 yp = who)
-    (apart : e.to ≠ V ∧ e.to ≠ R ∧ who ≠ V ∧ who ≠ R) (quiet : ∀ x, x = e.to ∨ x = who → (W x).nobodys → Nowhere S₀ I Vs x) (land : (W e.to).own I → 8 ≤ (W e.to).len → (W e.to).w 0 ≠ some shellTag)
+    (apart : e.to ≠ V ∧ e.to ≠ R ∧ who ≠ V ∧ who ≠ R) (named : e.to ≠ Life.whoever) (quiet : ∀ x, x = e.to ∨ x = who → (W x).nobodys → Nowhere S₀ I Vs x) (land : (W e.to).own I → 8 ≤ (W e.to).len → (W e.to).w 0 ≠ some shellTag)
     (full : ∀ x, x = V ∨ x = R ∨ x = e.to ∨ x = who → Full (W x)) (few : ∀ x, x = V ∨ x = R ∨ x = e.to ∨ x = who → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62) {data : List UInt8}
     (hdata : data = claimData s i e (treeSibs (nodeH K) 8 (leaves K V (.ofNat s) es) i)) (heard : Heard S Q (inputOf W I (reclaimSlots V R e.to who) data))
     {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (reclaimSlots V R e.to who) data) {k : Nat} (pays : Affords out.prog h k vm) :
@@ -116,7 +116,7 @@ theorem anyone_claims {out : Assembled} (b : build = .ok out) (names : Names S�
   have T := host.tidy; have Y := host.system
   have hV := st.begun V iv
   obtain ⟨to, n0, kd0, wh0⟩ := e
-  dsimp only at kind apart quiet land full few heard hm hdata ⊢
+  dsimp only at kind apart named quiet land full few heard hm hdata ⊢
   obtain ⟨tV, tR, wV, wR⟩ := apart
   have dv := host.derives
   have rR := bk.recs R
@@ -196,7 +196,7 @@ theorem anyone_claims {out : Assembled} (b : build = .ok out) (names : Names S�
       exact ((l1.data (bPayer + 8 * j) (by have : bPayer + 32 ≤ 176 := (by decide); have : batchLen = 176 := rfl; omega)).trans (paid.1 j hj)).symm
     obtain ⟨g', y, y', t, En', -, hy, hy', le_⟩ := Life.claim_accepted Sv T Y host.hashes B' Wm (by rw [prog]; exact IsVault.ours Wm B' (by decide) (iv.like l0)) held (bk.seat.like l0 iv.len).claimed
       (by have := reached_kept (port_reached since); exact this) (by rw [prog, k0, k1]; exact (at_iff dv).2 at_) ri (by rw [prog]; exact l1.own_.2 own) hs is (by rw [k0]; exact sh) fresh kind k2.symm
-      (fun o l => by rw [prog] at o; rw [l2.len_] at l; rw [l2.data 0 l]; exact land (l2.own_.1 o) l) py4 (by rw [k2, k0]; exact tV) (by rw [k2, k1]; exact tR) (by rw [k3, k0]; exact wV) (by rw [k3, k1]; exact wR)
+      (fun o l => by rw [prog] at o; rw [l2.len_] at l; rw [l2.data 0 l]; exact land (l2.own_.1 o) l) py4 (by rw [k2, k0]; exact tV) (by rw [k2, k1]; exact tR) (by rw [k2]; exact named) (by rw [k3, k0]; exact wV) (by rw [k3, k1]; exact wR)
       (fun j hj x hx => by
         rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl
         · exact few V (.inl rfl) x (b0.symm.trans hx)

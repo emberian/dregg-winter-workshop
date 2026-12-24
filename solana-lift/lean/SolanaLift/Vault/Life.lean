@@ -188,6 +188,11 @@ def depositClose : Stm := .all [
 
 def cKeyAt := own + 256
 
+/-- The words of the name that an exit has which is for whoever settled its batch: 32 bytes of text, whose key nobody has. -/
+def textAt (j : Nat) : UInt64 := (["SSQ exit", " to whoe", "ver sett", "led this"].map word).getD j 0
+/-- The account is not at that name: who settled is paid, and an account there is nobody's. -/
+def notTheName (r : Nat) (a : E) : Stm := need r <| (List.range 4).map fun j => ne (w8 a (aKey + 8 * j)) (.lit (textAt j))
+
 def bSettler := 72
 
 /-- What is left of a claim once it is known that the exit is of a kind that is paid so: the batch has it, for the account at `xKey` or for who settled, which is that account. Its lamports move, and with the batch's last
@@ -206,7 +211,7 @@ where fExitRoot := 9
 paid for the record. -/
 def claim : Stm := .all <| [
   must 560 (eq (at_ countAt) 4), must 561 (eq ixl (lit claimLen)),
-  put xVault (acct 0), put xBatch (acct 1), put xKey (acct 2), put xSponsor (acct 3), otherKey 562 key vault, otherKey 563 key (at_ xBatch) ++ apart 569 [(3, 0), (3, 1)],
+  put xVault (acct 0), put xBatch (acct 1), put xKey (acct 2), put xSponsor (acct 3), otherKey 562 key vault, otherKey 563 key (at_ xBatch) ++ apart 569 [(3, 0), (3, 1)] ++ notTheName 554 key,
   need 564 [eq (w8 ixd cKind) (lit kValue), eq (w8 ixd cKind) (lit kBack)],
   -- A departure given back is landed, not paid.
   let d (i : Nat) : E := .bin .xor (w8 key (aOwner + 8 * i)) (w8 pid (8 * i))

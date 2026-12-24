@@ -926,3 +926,5 @@ closed-by-proofs	dsig-slab	lib	-	intmul::tests::a_mask_for_the_wider intmul::tes
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::fission_child::	light	-	--nocapture
 lean-known-answers	dsig-piop	test:lean_known_answers	-	-	heavy	DSIG_KATS=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsig-kats LEAN_NUM_THREADS=6	--ignored --nocapture
 night-web-docs	solana-squared-node	lib	-	markets::tests::the_guide_ the_server_speaks_solanas_json_rpc	light	-	-
+settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_check_pays_who_carried_it a_hand_off_signs_every_field deposit_batch_settle_withdraw nothing_is_done_twice mempool::	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
+settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_hand_off_signs_every_field	light	-	--nocapture

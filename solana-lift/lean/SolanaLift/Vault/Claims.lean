@@ -707,7 +707,7 @@ def lookOut (who : Nat → Nat) : After := only (through (regions 4 who) stateme
 
 def lookSays (who : Nat → Nat) (o : After) : Bool :=
   o.rest = [.call 9] && o.sym.cells.all Cell.inHeap && ((xTo, 3, aKey) :: (claimPs who).map fun x => (x.1, x.2, 0)).all (fun x => Sym.look .b8 0 (x.1 - heap) o.sym.cells = some (.ptr x.2.1 x.2.2)) &&
-  [⟨.lt, .old .b4 rData cIndex, .lit 256, true⟩] ∈ o.sym.facts &&
+  [⟨.lt, .old .b4 rData cIndex, .lit 256, true⟩] ∈ o.sym.facts && ((List.range 4).map fun j => ⟨.ne, .old .b8 3 (aKey + 8 * j), .lit (textAt j), true⟩) ∈ o.sym.facts &&
   (List.range 4).all (fun j => [⟨.eq, .old .b8 2 (aOwner + 8 * j), .old .b8 rProg (8 * j), true⟩] ∈ o.sym.facts && [⟨.eq, .old .b8 2 (aKey + 8 * j), .new j, true⟩] ∈ o.sym.facts) &&
   o.log.any fun c => finds c "SSQBATCH" 1 rData cSeq 8
 
@@ -725,6 +725,14 @@ namespace Life
 
 /-- To whom an exit is that is for whoever settled its batch: 32 bytes of text, which no key is. -/
 def whoever : Dg := ⟨(word "SSQ exit").toBitVec, (word " to whoe").toBitVec, (word "ver sett").toBitVec, (word "led this").toBitVec⟩
+
+/-- An account that differs from the name in a word is not at it. -/
+theorem not_whoever {g : GuestMem} {a : UInt64} {j : Nat} (hj : j < 4) (ne : wAt g (a + .ofNat (8 * j)) ≠ textAt j) : dgOf g a ≠ whoever := fun e => by
+  have words : ∀ {x y : Nat → UInt64}, dg4 x = dg4 y → ∀ i, i < 4 → x i = y i := fun {x y} e i hi => by
+    unfold dg4 at e
+    injection e with e0 e1 e2 e3
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl <;> exact UInt64.toBitVec_inj.1 (by assumption)
+  exact ne (words (show dg4 (fun i => wAt g (a + .ofNat (8 * i))) = dg4 textAt from e) j hj)
 
 /-- The exit that a claim shows, when it is to `to`. -/
 def claimExit (g : GuestMem) (D : Nat) (to : Dg) : Exit := ⟨to, wAt g (.ofNat (D + cAmount)), wAt g (.ofNat (D + cKind)), dgOf g (.ofNat (D + cWhat))⟩
@@ -765,7 +773,6 @@ def sameRoot : Stm := same 274 32 (lit xNode) (at_ xBatch) 0 (sf bExits)
 /-- Where it is not: then the exit is for who settled, who is the one that claims. -/
 def settlerPart : Stm := .all [
   putText cKeyAt "SSQ exit to whoever settled this", same 566 32 key (at_ xBatch) aKey (sf bSettler), put xTo (lit cKeyAt), .call exitPaid.fExitRoot, sameRoot]
-def textAt (j : Nat) : UInt64 := (["SSQ exit", " to whoe", "ver sett", "led this"].map Kit.word).getD j 0
 
 def settleOut (who : Nat → Nat) : After := only (through (regions 4 who) statements [9] 400 20 ⟨noted (claimPs who), [], [settlerPart]⟩)
 
@@ -797,7 +804,7 @@ structure Looked (S : Runtime) (K : List UInt8 → Nat → UInt64) (who : Nat �
   small : ix.toNat < 256
   ours : ∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y
   place : Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 1 + aKey)))
-  whom : to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf bSettler)) = dgOf g (.ofNat (A 2 + aKey))
+  whom : to = dgOf g (.ofNat (A 2 + aKey)) ∧ to ≠ whoever ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf bSettler)) = dgOf g (.ofNat (A 2 + aKey))
   tag : TagSame g m
   root : claimRoot K g (A 0) D ix.toNat to = dgOf g (.ofNat (A 1 + sf bExits))
 
@@ -864,7 +871,7 @@ theorem claim_looks (T : Tidy' S) (H : Hashes S K) {g0 g g' : GuestMem} {D l : N
   obtain ⟨m, r2, rlast⟩ := r.cut
   obtain ⟨ε, v, eb, e0, K1, log, rr⟩ := ran_first T B q lk r1
   simp only [lookSays, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range, List.any_eq_true, List.all_cons] at says
-  obtain ⟨⟨⟨⟨⟨rest, cells⟩, p0, ptrs⟩, fi⟩, fk⟩, cl, hc, fc⟩ := says
+  obtain ⟨⟨⟨⟨⟨⟨rest, cells⟩, p0, ptrs⟩, fi⟩, fn⟩, fk⟩, cl, hc, fc⟩ := says
   have b1 : ε.base 1 = A 0 := by rw [eb]; exact base_acct (i := 0) (by decide)
   have b2 : ε.base 2 = A 1 := by rw [eb]; exact base_acct (i := 1) (by decide)
   have b3 : ε.base 3 = A 2 := by rw [eb]; exact base_acct (i := 2) (by decide)
@@ -890,6 +897,14 @@ theorem claim_looks (T : Tidy' S) (H : Hashes S K) {g0 g g' : GuestMem} {D l : N
     rwa [old bd hix] at this
   have cx : xNode = 12884904416 := rfl
   have acctw : ∀ {i o : Nat}, i < 4 → o + 8 ≤ 10328 → ∃ x, wd g (A i + o) = some x := fun hi ho => by have := ai _ hi; exact G.load F (w := .b8) (by omega) (by simp only [size]; omega)
+  have named : dgOf g (.ofNat (A 2 + aKey)) ≠ whoever := by
+    obtain ⟨f, hf, h⟩ := K1.facts _ fn
+    obtain ⟨j, hj, rfl⟩ := List.mem_map.1 hf
+    have hj := List.mem_range.1 hj
+    obtain ⟨x, hx⟩ := acctw (i := 2) (o := aKey + 8 * j) (by decide) (by simp only [aKey]; omega)
+    simp only [Fact.holds, evalJcc64, bne_iff_ne] at h
+    rw [old b3 hx] at h
+    exact not_whoever hj (by rw [ofNat_add, Nat.add_assoc, wAt_load F hx]; exact h)
   have place := derived_ok T (log cl hc) m0 (by rw [e0]; exact R) (by decide) fc (by rw [b1]; omega) (by rw [bd]; omega) (by rw [bp]; omega) (by decide)
   rw [e0] at place
   rw [show ε.at_ rProg 0 = .ofNat (D + l) by show UInt64.ofNat (ε.base rProg + 0) = _; rw [bp]; rfl, show ε.at_ 1 aKey = .ofNat (A 0 + aKey) by show UInt64.ofNat (ε.base 1 + _) = _; rw [b1],
@@ -935,7 +950,7 @@ theorem claim_looks (T : Tidy' S) (H : Hashes S K) {g0 g g' : GuestMem} {D l : N
   have cs : sf bExits = 128 := rfl
   obtain ⟨n2, d2, e2⟩ := (show Runs S statements [.unless rootTest settlerPart] u m from r2).single
   rcases unless_ok e2 with ⟨t, rfl⟩ | ⟨t, e2⟩
-  · refine ⟨_, ix, _, ⟨Ku, nu, R, G, hix, small, ours, place, .inl rfl, tu, ?_⟩, rlast⟩
+  · refine ⟨_, ix, _, ⟨Ku, nu, R, G, hix, small, ours, place, .inl ⟨rfl, named⟩, tu, ?_⟩, rlast⟩
     obtain ⟨z, h1, h2⟩ := eq_held t
     cases h2
     obtain ⟨x, y, h1, h2, z1⟩ := bin_some h1
@@ -1192,7 +1207,7 @@ theorem rich_exit {v : Vault} (k : Kept' v) {i n : Nat} {to : Dg} (is : v.exits[
 
 /-- **A claim is the model's.** `hrec` says what a record of this program is at the address of a batch's number: that batch's, whose exits the port has. Then two different things that were hashed have one
 digest (`Collides`: among the blocks of the batch's tree and of the path shown), or the exit shown is the port's, was not claimed, and is now: its lamports go from the vault to the recipient,
-who is the one that it names, or for an exit to whoever settled (`whoever`) the one that the record has for that. The record then says so, or, with nothing left in it, is closed.The record is this program's, at the address
+who is the one that it names, or for an exit to whoever settled (`whoever`) the one that the record has for that and no other: nobody is paid at that name. The record then says so, or, with nothing left in it, is closed.The record is this program's, at the address
 of the batch whose number the claim has, and `i` is the place that the claim has. -/
 theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg} {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (hK : Hashes S K)
     {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (h : claim.eval S statements (n + 1) d g = .ok g')
@@ -1205,7 +1220,7 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
         (∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) ∧
         Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 1 + aKey))) ∧
         i = ((g.load .b4 (.ofNat (D + cIndex))).getD 0).toNat) ∧
-      (to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
+      (to = dgOf g (.ofNat (A 2 + aKey)) ∧ to ≠ whoever ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
       (Collides K (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) es (sibsOf g D) i (claimExit g D to) ∨
         ∃ m, P.v.exits[first + i]? = some (to, m) ∧ (i < es.length ∧ first + i ∉ P.v.claimed) ∧ Acts H Q N vault now P [(to, m)] (claimedPort P (first + i) m) ∧
           Held (claimedPort P (first + i) m) rent g' (A 0) ∧ Paid (claimedPort P (first + i) m) g' (A 0) ∧
@@ -1476,7 +1491,7 @@ theorem vault_claims {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : D
         Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 1 + aKey))) →
         IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es) →
       c = 4 ∧ ∃ i to, IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∧
-        (to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
+        (to = dgOf g (.ofNat (A 2 + aKey)) ∧ to ≠ whoever ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
         (Collides K (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) es (sibsOf g D) i (claimExit g D to) ∨
           ∃ m, P.v.exits[first + i]? = some (to, m) ∧ first + i ∉ P.v.claimed ∧ Acts H Q N vault now P [(to, m)] (claimedPort P (first + i) m) ∧
             Held (claimedPort P (first + i) m) rent v.mem (A 0) ∧ Paid (claimedPort P (first + i) m) v.mem (A 0) ∧

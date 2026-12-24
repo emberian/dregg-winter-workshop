@@ -773,7 +773,7 @@ fn error_of(r: TransactionResult) -> String {
     format!("{:?}", e.err)
 }
 
-/// Whether the program under test is the one that Lean writes, whose every refusal is the number of a check (`SolanaLift.Vault.refusal`). Which check says no to what is `tests/lean_vault`'s, of `crossing-counter-sbf`.
+/// Whether the program under test is the one that Lean writes, whose every refusal is the number of a check (`SolanaLift.Vault.refusal`).
 fn leans() -> bool {
     static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *IS.get_or_init(|| {
@@ -782,20 +782,25 @@ fn leans() -> bool {
     })
 }
 
-/// Whether the program refused with `why`, or is Lean's and refused by a check. That it has no such instruction is no refusal.
-fn refused_with(said: &str, why: &str) -> bool {
-    let check = said.split_once("Custom(").and_then(|(_, n)| n.trim_end_matches(')').parse::<u32>().ok());
-    said.contains(why) || leans() && check.is_some_and(|n| n != 9)
+/// Whether the program refused for the reason that a test has in mind: the Rust one says `rust`, and in Lean's one of `checks` says no, by its number there: `must 758` in the source
+/// (`solana-lift/lean/SolanaLift/Vault`) is number 758.
+fn refused_with(said: &str, rust: &str, checks: &[u32]) -> bool {
+    let check = said.split_once("Custom(").and_then(|(_, n)| n.trim_end_matches(')').parse::<u32>().ok()?.checked_sub(1));
+    let so = if leans() { check.is_some_and(|n| checks.contains(&n)) } else { said.contains(rust) };
+    if !so {
+        println!("refused with {said}, and not {rust} or a check of {checks:?}");
+    }
+    so
 }
 
 /// No signature, or no quorum of them, allows it.
-fn denied(r: TransactionResult) -> bool {
-    refused_with(&error_of(r), "MissingRequiredSignature")
+fn denied(r: TransactionResult, checks: &[u32]) -> bool {
+    refused_with(&error_of(r), "MissingRequiredSignature", checks)
 }
 
 /// The vault's state does not allow it.
-fn bad_state(r: TransactionResult) -> bool {
-    refused_with(&error_of(r), "InvalidAccountData")
+fn bad_state(r: TransactionResult, checks: &[u32]) -> bool {
+    refused_with(&error_of(r), "InvalidAccountData", checks)
 }
 
 /// A batch of one slot, certified by the committee.
@@ -976,30 +981,30 @@ fn deposit_batch_settle_withdraw() {
 
     // L1: two signatures are no quorum of four with one corrupt; three are.
     let h = settled.header;
-    assert!(denied(l.settle(&h, &l.certificate(&h, &[0, 1]), true)));
+    assert!(denied(l.settle(&h, &l.certificate(&h, &[0, 1]), true), &[131]));
     let cert = l.certificate(&h, &[0, 2, 3]);
     // The record of the deposit is what the settlement reads: it stays until then.
     let (record, paid) = (l.record(l1::DEPOSIT_SEED, 0), l.payer.pubkey());
-    assert!(bad_state(l.close_deposit(0, paid)));
+    assert!(bad_state(l.close_deposit(0, paid), &[557]));
     let done = l.settle(&h, &cert, true).unwrap();
     println!("settled on L1: {} units", done.compute_units_consumed);
     // Then it is closed, for who paid for it and nobody else, and once.
     let (stranger, rent) = (l.operator.pubkey(), l.svm.minimum_balance_for_rent_exemption(l1::DEPOSIT_LEN));
-    assert!(bad_state(l.close_deposit(0, stranger)));
+    assert!(bad_state(l.close_deposit(0, stranger), &[558]));
     let was = l.svm.get_balance(&paid).unwrap();
     let fee = l.close_deposit(0, paid).unwrap().fee;
     assert_eq!(l.svm.get_balance(&paid).unwrap(), was + rent - fee);
     assert!(l.svm.get_account(&record).is_none_or(|a| a.lamports == 0));
-    assert!(bad_state(l.close_deposit(0, paid)));
+    assert!(bad_state(l.close_deposit(0, paid), &[550]));
     assert_eq!((l.vault_u64(l1::V_TAKEN), l.vault_u64(l1::V_EXITED)), (10_000_000, 700_000));
     // Settled once.
-    assert!(bad_state(l.settle(&h, &cert, true)));
+    assert!(bad_state(l.settle(&h, &cert, true), &[492]));
     assert_eq!(got.exits, [Exit::pay(recipient, 700_000)]);
     let held = l.svm.get_balance(&l.vault).unwrap();
     // The recipient holds the rent of an empty account already.
     let at = Pubkey::new_from_array(recipient);
     drop(l.svm.airdrop(&at, 1_000_000).unwrap());
-    assert!(bad_state(l.claim(&h, &got.exits, 0, 700_001)), "another amount");
+    assert!(bad_state(l.claim(&h, &got.exits, 0, 700_001), &[566]), "another amount");
     // The operator settled the batch and paid for its record; the last claim gives that back.
     let (operator, rent) = (l.operator.pubkey(), l.svm.minimum_balance_for_rent_exemption(l1::BATCH_LEN));
     let was = l.svm.get_balance(&operator).unwrap();
@@ -1008,7 +1013,7 @@ fn deposit_batch_settle_withdraw() {
     assert!(l.svm.get_account(&l.record(l1::BATCH_SEED, h.seq)).is_none_or(|a| a.lamports == 0));
     assert_eq!(l.svm.get_balance(&at), Some(1_700_000));
     assert_eq!(l.svm.get_balance(&l.vault).unwrap(), held - 700_000);
-    assert!(bad_state(l.claim(&h, &got.exits, 0, 700_000)), "claimed twice");
+    assert!(bad_state(l.claim(&h, &got.exits, 0, 700_000), &[271]), "claimed twice");
 
     // A light client that trusts the first committee.
     let key = solana_key(&bob);
@@ -1243,7 +1248,7 @@ fn a_hand_off_signs_every_field() {
     let anchor = l.roster;
     let (s, cert) = tick(&w, &mut n, &l);
     l.settle(&s.header, &cert, true).unwrap();
-    let closing = s.header.digest(&H);
+    let closing = s.header.leaves(&H);
     let members: Vec<SigningKey> = (110..117).map(user).collect();
     let next = Handoff { prev_entry: anchor.digest(&H), prev_closing_batch: closing, ..roster_of(&l.vault, 1, &members, 2) };
     assert_eq!(next.quorum, 5);
@@ -1272,9 +1277,9 @@ fn a_hand_off_signs_every_field() {
     assert_eq!(two.quorum, 2);
     assert!(two.numbers_sound() && !certified(&two, &bytes, &sign_all(&double, &[0, 1], &bytes)));
     // L1 decides the same.
-    assert!(denied(l.hand_off(&next, &no_size, &[0, 1, 2])) && denied(l.hand_off(&next, &no_closing, &[0, 1, 2])));
-    assert!(denied(l.hand_off(&spoof, &bytes, &[0, 1, 2])) && denied(l.hand_off(&next, &bytes, &[0, 1])));
-    assert!(bad_state(l.hand_off(&forked, &forked.to_bytes(), &[0, 1, 2])) && bad_state(l.hand_off(&fixed, &fixed.to_bytes(), &[0, 1, 2, 3])));
+    assert!(denied(l.hand_off(&next, &no_size, &[0, 1, 2]), &[129]) && denied(l.hand_off(&next, &no_closing, &[0, 1, 2]), &[129]));
+    assert!(denied(l.hand_off(&spoof, &bytes, &[0, 1, 2]), &[129]) && denied(l.hand_off(&next, &bytes, &[0, 1]), &[131]));
+    assert!(bad_state(l.hand_off(&forked, &forked.to_bytes(), &[0, 1, 2]), &[574]) && bad_state(l.hand_off(&fixed, &fixed.to_bytes(), &[0, 1, 2, 3]), &[575]));
     let step = Step { next, closing, cert: sign_all(&l.committee, &[0, 1, 2], &bytes) };
     println!("handed off on L1: {} units", l.hand_off(&next, &bytes, &[0, 1, 2]).unwrap().compute_units_consumed);
     // The next batch is the new committee's to certify, and a light client follows from its anchor.
@@ -1282,7 +1287,7 @@ fn a_hand_off_signs_every_field() {
     l.roster = next;
     let (s, _) = tick(&w, &mut n, &l);
     let m = cert_message(&s.header.digest(&H));
-    assert!(denied(l.settle(&s.header, &sign_all(&old, &[0, 1, 2], &m), true)));
+    assert!(denied(l.settle(&s.header, &sign_all(&old, &[0, 1, 2], &m), true), &[120, 121]));
     let cert = sign_all(&l.committee, &[0, 1, 2, 3, 6], &m);
     assert!(certified(&next, &m, &cert) && !certified(&anchor, &m, &cert));
     l.settle(&s.header, &cert, true).unwrap();
@@ -1325,7 +1330,7 @@ fn nothing_is_done_twice() {
     let mut p = twice.propose(&w, queue);
     p.act(Action::Deposit).unwrap();
     let (s, _) = Settled::new(&w, &w.chains[&chain], &l.place(), p.finish()).unwrap();
-    assert!(bad_state(l.settle(&s.header, &l.certificate(&s.header, &[0, 1, 2]), true)));
+    assert!(bad_state(l.settle(&s.header, &l.certificate(&s.header, &[0, 1, 2]), true), &[495]));
 
     let (w, mut n, holder) = with_foreign(10);
     let mut p = n.propose(&w, Vec::new());
@@ -1977,7 +1982,7 @@ fn l1_runs_a_batch_whatever_the_quorum_signs() {
     assert!(error_of(l.send(&[ix], true)).contains("MissingRequiredSignature"));
 
     // The run without the quorum, the quorum without the run, and both.
-    assert!(denied(l.settle_with(&h, &l.certificate(&h, &[0, 1]), true, &[r])));
+    assert!(denied(l.settle_with(&h, &l.certificate(&h, &[0, 1]), true, &[r]), &[131]));
     assert!(error_of(l.settle(&h, &l.certificate(&h, &all), true)).contains("InvalidInstructionData"));
     let done = l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[r]).unwrap();
     println!("settled on L1 beside its run: {} units", done.compute_units_consumed);
@@ -2458,15 +2463,15 @@ fn pays_who_carried(l: &mut L1, h: &Header, exits: &[Exit], n: u64, worker: Pubk
     l.svm.airdrop(&name, 1_000_000).unwrap();
     let held = [worker, signer, name].map(|k| l.svm.get_balance(&k).unwrap());
     for to in [signer, name, Pubkey::new_from_array([0x7E; 32])] {
-        assert!(bad_state(l.claim_to(h, exits, 0, n, to.to_bytes())), "{to}");
+        assert!(bad_state(l.claim_to(h, exits, 0, n, to.to_bytes()), &[554, 566]), "{to}");
     }
-    assert!(bad_state(l.claim_to(h, exits, 0, n + 1, worker.to_bytes())), "another amount");
+    assert!(bad_state(l.claim_to(h, exits, 0, n + 1, worker.to_bytes()), &[274]), "another amount");
     // The claims are sent by the payer, who pays their fees: the vault's lamports say what was paid.
     let vault = l.svm.get_balance(&l.vault).unwrap();
     l.claim_to(h, exits, 0, n, worker.to_bytes()).unwrap();
     let after = l.svm.get_balance(&worker).unwrap();
     assert!(after > held[0], "{after} after {}", held[0]);
-    assert!(bad_state(l.claim_to(h, exits, 0, n, worker.to_bytes())), "claimed twice");
+    assert!(bad_state(l.claim_to(h, exits, 0, n, worker.to_bytes()), &[275]), "claimed twice");
     // The record stays while an exit is left, and goes with the last.
     let record = l.record(l1::BATCH_SEED, h.seq);
     assert!(l.svm.get_account(&record).is_some_and(|a| a.data.len() == l1::BATCH_LEN));
@@ -2833,7 +2838,7 @@ fn l1_refuses_a_changed_proof_and_takes_the_header_from_its_key() {
         assert_eq!(error_of(l.settle_with(lie, &l.certificate(lie, &all), true, &[check])), DENIED, "lie {i}");
     }
     // The proof without the quorum, the quorum without the proof, and both; and the same proof is of no later batch.
-    assert!(denied(l.settle_with(&h, &l.certificate(&h, &[0, 1]), true, &[check])));
+    assert!(denied(l.settle_with(&h, &l.certificate(&h, &[0, 1]), true, &[check]), &[131]));
     assert!(error_of(l.settle(&h, &l.certificate(&h, &all), true)).contains("InvalidInstructionData"));
     l.settle_with(&h, &l.certificate(&h, &all), true, &[check]).unwrap();
     let next = Header { seq: 1, prev_state: after.commitment(), exits_root: exit_tree(&h.instance, 1, &[]).0, exits_total: 0, trail: h.leaves(&H), ..h };
@@ -3503,65 +3508,65 @@ fn a_dead_committee_locks_nothing() {
     // Not a slot early, and nothing leaves a vault that is not frozen. What stakers do does not put it off.
     let place = |k: &Address| of(k)[0] as u32;
     let to_itself = last.escape(&of(&carol), wind_out::SELF).unwrap();
-    assert!(bad_state(l.wind_out()));
+    assert!(bad_state(l.wind_out(), &[583]));
     l.warp(LEASE_SLOTS + WIND_SLOTS);
-    assert!(bad_state(l.wind_out()));
-    assert!(bad_state(l.reclaim(4, carol)));
-    assert!(bad_state(l.escape(place(&carol), carol, &to_itself, None, None)));
+    assert!(bad_state(l.wind_out(), &[583]));
+    assert!(bad_state(l.reclaim(4, carol), &[14]));
+    assert!(bad_state(l.escape(place(&carol), carol, &to_itself, None, None), &[14]));
     l.bond().unwrap();
     l.warp(1);
     l.wind_out().unwrap();
 
     // Frozen for good: no deposit, no stake, no hand-off, no second freeze, and no batch, whoever signs it.
-    assert!(bad_state(l.wind_out()));
-    assert!(bad_state(l.deposit_for(1, bob, &[])));
-    assert!(bad_state(l.settle_with(&late, &l.certificate(&late, &[0, 1, 2, 3]), true, &[r])));
-    assert!(bad_state(l.bond()));
+    assert!(bad_state(l.wind_out(), &[13]));
+    assert!(bad_state(l.deposit_for(1, bob, &[]), &[13]));
+    assert!(bad_state(l.settle_with(&late, &l.certificate(&late, &[0, 1, 2, 3]), true, &[r]), &[13]));
+    assert!(bad_state(l.bond(), &[13]));
     let heir = Handoff { epoch: 1, prev_entry: l.roster.digest(&H), prev_closing_batch: l.vault_32(l1::V_LAST_BATCH), ..l.roster };
-    assert!(bad_state(l.hand_off(&heir, &heir.to_bytes(), &[0, 1, 2, 3])));
+    assert!(bad_state(l.hand_off(&heir, &heir.to_bytes(), &[0, 1, 2, 3]), &[13]));
 
     // The deposits no batch took, each once, to whom its record names; the ones a batch took are the ledger's.
-    assert!(bad_state(l.reclaim(3, carol)));
-    assert!(bad_state(l.reclaim(5, bob)));
+    assert!(bad_state(l.reclaim(3, carol), &[592]));
+    assert!(bad_state(l.reclaim(5, bob), &[593]));
     for (i, to, n) in [(5, maker, 3_000_000), (4, carol, 2_000_000), (6, bob, 1_500_000)] {
         let was = l.svm.get_balance(&Pubkey::new_from_array(to)).unwrap_or(0);
         l.reclaim(i, to).unwrap();
         assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(to)), Some(was + n));
-        assert!(bad_state(l.reclaim(i, to)));
+        assert!(bad_state(l.reclaim(i, to), &[550]));
     }
     // The settled exit, once.
     l.claim(&h, &exits, 0, 1_200_000).unwrap();
-    assert!(bad_state(l.claim(&h, &exits, 0, 1_200_000)));
+    assert!(bad_state(l.claim(&h, &exits, 0, 1_200_000), &[271]));
 
     // The Solana account to its own address and no other; not with more in its record, another sibling, or another state.
-    let custom = |r: TransactionResult, e: Unshown| assert!(refused_with(&error_of(r), &unshown(e)));
+    let custom = |r: TransactionResult, e: Unshown, checks: &[u32]| assert!(refused_with(&error_of(r), &unshown(e), checks));
     let thief = [0x7E; 32];
-    assert!(denied(l.escape(place(&carol), thief, &to_itself, None, None)));
+    assert!(denied(l.escape(place(&carol), thief, &to_itself, None, None), &[610]));
     for at in [1 + 96 + 64 + 8, 1 + 96 + 192 + 40, 1 + 64] {
         let mut bad = to_itself.clone();
         bad[at] ^= 1;
-        custom(l.escape(place(&carol), carol, &bad, None, None), Unshown::Account);
+        custom(l.escape(place(&carol), carol, &bad, None, None), Unshown::Account, &[341, 607]);
     }
     let paid_to = |l: &L1, k: Address| l.svm.get_balance(&Pubkey::new_from_array(k)).unwrap_or(0);
     let was = paid_to(&l, carol);
     let r = l.escape(place(&carol), carol, &to_itself, None, None).unwrap();
     println!("an account leaves for {} units", r.compute_units_consumed);
     assert_eq!(paid_to(&l, carol), was + 900_000);
-    assert!(bad_state(l.escape(place(&carol), carol, &to_itself, None, None)));
+    assert!(bad_state(l.escape(place(&carol), carol, &to_itself, None, None), &[352]));
 
     // An account of a key goes where its holder signs, by each kind of key.
     let homes = [[0xE1; 32], [0xE2; 32], [0xE3; 32], [0xE4; 32]];
     let message = |k: &Address, to: &Address| l1_claims::escape_message(&vault.to_bytes(), &of(k), to).to_vec();
     let sign = |by: &SigningKey, k: &Address, to: &Address| (addr(by), by.sign(&message(k, to)).to_bytes(), message(k, to));
     let data = last.escape(&of(&holder_at), wind_out::SIGNER).unwrap();
-    custom(l.escape(place(&holder_at), holder_at, &last.escape(&of(&holder_at), wind_out::SELF).unwrap(), None, None), Unshown::Rule);
-    assert!(denied(l.escape(place(&holder_at), thief, &data, Some((sign(&owner, &holder_at, &thief), vec![])), None)));
-    assert!(denied(l.escape(place(&holder_at), thief, &data, Some((sign(&holder, &holder_at, &homes[0]), vec![])), None)));
+    custom(l.escape(place(&holder_at), holder_at, &last.escape(&of(&holder_at), wind_out::SELF).unwrap(), None, None), Unshown::Rule, &[607]);
+    assert!(denied(l.escape(place(&holder_at), thief, &data, Some((sign(&owner, &holder_at, &thief), vec![])), None), &[707]));
+    assert!(denied(l.escape(place(&holder_at), thief, &data, Some((sign(&holder, &holder_at, &homes[0]), vec![])), None), &[707]));
     l.escape(place(&holder_at), homes[0], &data, Some((sign(&holder, &holder_at, &homes[0]), vec![])), None).unwrap();
-    assert!(bad_state(l.escape(place(&holder_at), homes[0], &data, Some((sign(&holder, &holder_at, &homes[0]), vec![])), None)));
+    assert!(bad_state(l.escape(place(&holder_at), homes[0], &data, Some((sign(&holder, &holder_at, &homes[0]), vec![])), None), &[740]));
     let data = last.escape(&of(&cell_at), wind_out::OWNER).unwrap();
     let desc = [prog, circuit].concat();
-    assert!(denied(l.escape(place(&cell_at), thief, &data, Some((sign(&holder, &cell_at, &thief), desc.clone())), None)));
+    assert!(denied(l.escape(place(&cell_at), thief, &data, Some((sign(&holder, &cell_at, &thief), desc.clone())), None), &[707]));
     // Less than an account's rent makes no new account here: it goes to one that is there, and the refusal spends nothing.
     let small = error_of(l.escape(place(&cell_at), homes[1], &data, Some((sign(&owner, &cell_at, &homes[1]), desc.clone())), None));
     assert!(small.contains("InsufficientFundsForRent"), "{small}");
@@ -3572,11 +3577,11 @@ fn a_dead_committee_locks_nothing() {
         // Another's keys sign for another's account; and no run that is unfinished, or of a batch, is a consent.
         assert!(l.consent(20 + i as u64, &of(&k), &Keys::new([99; 32]), to).is_ok());
         let wrong = l.run_address(20 + i as u64);
-        assert!(denied(l.escape(place(&k), to, &data, None, Some(wrong))));
+        assert!(denied(l.escape(place(&k), to, &data, None, Some(wrong)), &[889]));
         let run = l.consent(30 + i as u64, &of(&k), &c.keys[i], to).unwrap();
-        assert!(denied(l.escape(place(&k), thief, &data, None, Some(run))));
+        assert!(denied(l.escape(place(&k), thief, &data, None, Some(run)), &[888]));
         l.escape(place(&k), to, &data, None, Some(run)).unwrap();
-        assert!(bad_state(l.escape(place(&k), to, &data, None, Some(run))));
+        assert!(bad_state(l.escape(place(&k), to, &data, None, Some(run)), &[740]));
     }
     assert_eq!(homes.map(|k| paid_to(&l, k)), [700_000, 1_060_000, 2_800_000, 1_000_000]);
     // All of it left: the vault holds what it was made with.
@@ -3625,8 +3630,8 @@ fn a_frozen_vault_keeps_the_floors() {
     l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
     l.wind_out().unwrap();
 
-    let custom = |r: TransactionResult, e: Unshown| assert!(refused_with(&error_of(r), &unshown(e)), "{e:?}");
-    let denied = |r: TransactionResult| assert!(denied(r));
+    let custom = |r: TransactionResult, e: Unshown, checks: &[u32]| assert!(refused_with(&error_of(r), &unshown(e), checks), "{e:?}");
+    let denied = |r: TransactionResult| assert!(denied(r, &[707]));
     let (place, home, other) = (|k: &Address| root_of(k)[0] as u32, [0xE5; 32], [0xE6; 32]);
     for k in [home, other] {
         l.svm.airdrop(&Pubkey::new_from_array(k), 1_000_000).unwrap();
@@ -3637,7 +3642,7 @@ fn a_frozen_vault_keeps_the_floors() {
 
     // The consent that empties an account without a floor takes nothing here.
     let whole = |by| last.escape(&root_of(&TREASURY), by).unwrap();
-    custom(l.escape(place(&TREASURY), home, &whole(wind_out::OWNER), Some((consent(&owner, &TREASURY), [floor, circuit.digest()].concat())), None), Unshown::Rule);
+    custom(l.escape(place(&TREASURY), home, &whole(wind_out::OWNER), Some((consent(&owner, &TREASURY), [floor, circuit.digest()].concat())), None), Unshown::Rule, &[751]);
     denied(l.escape(place(&TREASURY), home, &whole(wind_out::SIGNER), Some((consent(&owner, &TREASURY), vec![])), None));
     // One update after another, each once, by its owner and to whom the owner names.
     let update = |paid: u64| {
@@ -3651,27 +3656,27 @@ fn a_frozen_vault_keeps_the_floors() {
     denied(l.escape(place(&TREASURY), other, &data, Some((signed(&owner, m), first.clone())), None));
     let mut all = first.clone();
     all[58..66].copy_from_slice(&800_000u64.to_le_bytes());
-    custom(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), all)), None), Unshown::Program);
+    custom(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), all)), None), Unshown::Program, &[738]);
     let r = l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), first.clone())), None).unwrap();
     println!("an update of a frozen treasury: {} units", r.compute_units_consumed);
     assert_eq!(paid_to(&l), 400_000);
-    custom(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), first)), None), Unshown::Program);
+    custom(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), first)), None), Unshown::Program, &[732]);
     let (second, m) = update(400_000);
     l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), second)), None).unwrap();
     assert_eq!(paid_to(&l), 800_000);
     let (third, m) = update(800_000);
-    assert!(bad_state(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), third)), None)));
+    assert!(bad_state(l.escape(place(&TREASURY), home, &data, Some((signed(&owner, m), third)), None), &[746]));
 
     // A program's account, when the program runs on its state.
     let runs = |k: &Address, state| (last.escape(&root_of(k), wind_out::RUNS).unwrap(), l1_claims::escape_by_run(&of_prog, state, &prog));
     let (data, run) = runs(&CELL, 9);
     denied(l.escape(place(&CELL), home, &data, Some((consent(&thief, &CELL), run.clone())), None));
-    custom(l.escape(place(&CELL), home, &data, Some((consent(&owner, &CELL), runs(&CELL, 8).1)), None), Unshown::Program);
+    custom(l.escape(place(&CELL), home, &data, Some((consent(&owner, &CELL), runs(&CELL, 8).1)), None), Unshown::Program, &[742]);
     l.escape(place(&CELL), home, &data, Some((consent(&owner, &CELL), run.clone())), None).unwrap();
     assert_eq!(paid_to(&l), 1_700_000);
-    assert!(bad_state(l.escape(place(&CELL), home, &data, Some((consent(&owner, &CELL), run)), None)));
+    assert!(bad_state(l.escape(place(&CELL), home, &data, Some((consent(&owner, &CELL), run)), None), &[740]));
     let (data, run) = runs(&STUCK, 4);
-    custom(l.escape(place(&STUCK), home, &data, Some((consent(&owner, &STUCK), run)), None), Unshown::Program);
+    custom(l.escape(place(&STUCK), home, &data, Some((consent(&owner, &STUCK), run)), None), Unshown::Program, &[718]);
     assert_eq!(l.svm.get_balance(&l.vault), Some(rent + 700_000));
 }
 

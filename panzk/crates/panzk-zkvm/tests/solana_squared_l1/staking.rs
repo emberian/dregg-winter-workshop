@@ -167,13 +167,13 @@ fn a_stake_leaves_a_dead_vault() {
     p.stake(1, 2_000).unwrap();
     p.l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
     p.l.wind_out().unwrap();
-    assert!(bad_state(p.stake(0, 1_000)), "nothing goes in");
+    assert!(bad_state(p.stake(0, 1_000), &[13]), "nothing goes in");
     p.unstake(0, 1_000).unwrap();
     p.unstake(0, 2_000).unwrap();
     let gone = p.of(0).unwrap();
     assert_eq!((gone.bonded, gone.unbonding, p.sound().total), (0, 3_000, BOND + 2_000));
     p.l.warp(gone.release - p.l.now());
-    assert!(bad_state(p.release(0)), "a slot too early");
+    assert!(bad_state(p.release(0), &[758]), "a slot too early");
     p.l.warp(1);
     p.release(0).unwrap();
     assert_eq!(p.l.dregg(purse(&p.who[0])), HAS);
@@ -188,8 +188,8 @@ fn nobody_waits_for_a_staker() {
     println!("a first stake: {} units", p.stake(0, 3_000).unwrap().compute_units_consumed);
     println!("a second: {} units", p.stake(1, 2_000).unwrap().compute_units_consumed);
     assert_eq!(p.sound().total, BOND + 5_000);
-    assert!(bad_state(p.stake(2, BOND - 1)), "less than the least");
-    assert!(bad_state(p.unstake(1, 1_001)) && bad_state(p.unstake(1, 0)) && bad_state(p.unstake(1, 2_001)));
+    assert!(bad_state(p.stake(2, BOND - 1), &[736]), "less than the least");
+    assert!(bad_state(p.unstake(1, 1_001), &[745]) && bad_state(p.unstake(1, 0), &[744]) && bad_state(p.unstake(1, 2_001), &[744]));
 
     // The operator, whom L1 had one seat for, takes everything out and never sends a release.
     let operator = p.l.operator.insecure_clone();
@@ -204,9 +204,9 @@ fn nobody_waits_for_a_staker() {
 
     // It is at risk while an epoch is drawn with it and its window after that, to the last slot. Then whoever sends the release pays it back, to where it said and nowhere else.
     p.l.warp(gone.release - p.l.now());
-    assert!(bad_state(p.l.release(&operator.pubkey(), token_account(OPERATOR_TOKENS))));
+    assert!(bad_state(p.l.release(&operator.pubkey(), token_account(OPERATOR_TOKENS)), &[758]));
     p.l.warp(1);
-    assert!(denied(p.l.release(&operator.pubkey(), token_account(FINDER_TOKENS))));
+    assert!(denied(p.l.release(&operator.pubkey(), token_account(FINDER_TOKENS)), &[754]));
     let lamports = p.l.svm.get_balance(&operator.pubkey()).unwrap();
     println!("a release: {} units", p.l.release(&operator.pubkey(), token_account(OPERATOR_TOKENS)).unwrap().compute_units_consumed);
     assert_eq!(p.l.dregg(token_account(OPERATOR_TOKENS)), 5_000);
@@ -225,7 +225,7 @@ fn nobody_waits_for_a_staker() {
     p.l.warp(OUT);
     p.unstake(2, 3_000).unwrap();
     p.l.warp(1);
-    assert!(bad_state(p.release(2)));
+    assert!(bad_state(p.release(2), &[758]));
     // One that has nothing staked may still say where it goes, and with what key it is drawn; not another for it.
     p.stake(2, 0).unwrap();
     let thief = pair(&p.who[3]);
@@ -236,7 +236,7 @@ fn nobody_waits_for_a_staker() {
         a
     };
     let ix = p.l.ix(accounts, [&[l1::STAKER_BOND][..], &[0; 40], &addr(&p.who[2])].concat());
-    assert!(denied(p.l.send_by(&thief, &[ix])));
+    assert!(denied(p.l.send_by(&thief, &[ix]), &[728]));
     p.l.warp(OUT + EPOCH_SLOTS);
     p.release(2).unwrap();
     assert_eq!(p.l.dregg(purse(&p.who[2])), HAS);
@@ -316,21 +316,21 @@ fn to_be_away_costs_nothing() {
         vec![promise(&me, 1_000_000, 1_000, [0xCC; 32])],
     ];
     for said in &refused {
-        assert!(bad_state(p.l.convict(&who, said, &me, &[])));
+        assert!(bad_state(p.l.convict(&who, said, &me, &[]), &[810, 812, 813, 821, 823]));
     }
     // One block is no evidence at all: not of a slot that another's block had.
-    assert!(refused_with(&error_of(p.l.convict(&who, &[won.clone()], &me, &[])), "InvalidInstructionData"));
+    assert!(refused_with(&error_of(p.l.convict(&who, &[won.clone()], &me, &[])), "InvalidInstructionData", &[820]));
     // Another's signatures, against it; and its own against another.
     let by = p.who[1].clone();
-    assert!(denied(p.l.convict(&who, &[another.clone(), block(&by, 1, [0xCC; 32])], &by, &[])));
+    assert!(denied(p.l.convict(&who, &[another.clone(), block(&by, 1, [0xCC; 32])], &by, &[]), &[791]));
     let own = block(&me, 1, [0xDD; 32]);
-    assert!(denied(p.l.convict(&at(&by), &[won.clone(), own], &me, &[])));
+    assert!(denied(p.l.convict(&at(&by), &[won.clone(), own], &me, &[]), &[791]));
     // A vault's evidence does not count in another.
     let elsewhere = |digest| {
         let b = Block { instance: [9; 32], slot: 1, digest };
         (b.to_bytes().to_vec(), me.sign(&b.to_bytes()).to_bytes())
     };
-    assert!(denied(p.l.convict(&who, &[elsewhere([1; 32]), elsewhere([2; 32])], &me, &[])));
+    assert!(denied(p.l.convict(&who, &[elsewhere([1; 32]), elsewhere([2; 32])], &me, &[]), &[793]));
 
     assert_eq!((p.of(0).unwrap().bonded, p.l.dregg(DREGG)), (3_000, SUPPLY));
     p.unstake(0, 3_000).unwrap();
@@ -370,8 +370,8 @@ fn what_a_staker_signed_costs_it_its_bond() {
         (s.to_bytes().to_vec(), k[3].sign(&s.to_bytes()).to_bytes())
     };
     let opening = [rows[2], rows[3], left];
-    assert!(bad_state(p.l.convict(&at(&k[3]), &[strip(rows[2])], &k[3], opening.as_flattened())), "a strip that is the header's");
-    assert!(bad_state(p.l.convict(&at(&k[3]), &[strip(rows[1])], &k[3], [rows[0], rows[3], left].as_flattened())), "shown by nothing");
+    assert!(bad_state(p.l.convict(&at(&k[3]), &[strip(rows[2])], &k[3], opening.as_flattened()), &[833]), "a strip that is the header's");
+    assert!(bad_state(p.l.convict(&at(&k[3]), &[strip(rows[1])], &k[3], [rows[0], rows[3], left].as_flattened()), &[835]), "shown by nothing");
 
     let cases: [(&str, usize, Vec<_>, Vec<_>); 4] = [
         ("two blocks for a slot", 0, vec![block(0, 5, 1), block(0, 5, 2)], vec![]),
@@ -391,9 +391,9 @@ fn what_a_staker_signed_costs_it_its_bond() {
         assert!(s.convicted && s.at_risk() == Some(0));
         p.sound();
         // Once, and it stakes no more with that key: what it signed stays evidence.
-        assert!(bad_state(p.l.convict(&at(&k[*i]), said, &k[*i], shown.as_flattened())));
-        assert!(denied(p.stake(*i, 2_000)));
-        assert!(bad_state(p.unstake(*i, 1)) && bad_state(p.release(*i)));
+        assert!(bad_state(p.l.convict(&at(&k[*i]), said, &k[*i], shown.as_flattened()), &[844]));
+        assert!(denied(p.stake(*i, 2_000), &[727]));
+        assert!(bad_state(p.unstake(*i, 1), &[744]) && bad_state(p.release(*i), &[756]));
     }
     // The places are there for others.
     p.stake(4, 2_000).unwrap();
@@ -428,7 +428,7 @@ fn anybody_settles_a_span() {
     ];
     for (what, tip) in bad {
         let (_, cert, h) = batch(&mut p, tip);
-        assert!(bad_state(p.l.settle_now(&h, &cert, false, &[])), "{what}");
+        assert!(bad_state(p.l.settle_now(&h, &cert, false, &[]), &[464, 465, 622]), "{what}");
     }
     let (n, cert, h) = batch(&mut p, good);
     println!("a batch of five blocks: {} units", p.l.settle_now(&h, &cert, false, &[]).unwrap().compute_units_consumed);
@@ -458,7 +458,7 @@ fn anybody_settles_a_span() {
     p.l.warp(24 * S);
     let tip = on(&p.l, &[slot + 1, slot + 23 * S]);
     let (_, cert, h) = batch(&mut p, tip);
-    assert!(bad_state(p.l.settle_now(&h, &cert, false, &[])));
+    assert!(bad_state(p.l.settle_now(&h, &cert, false, &[]), &[465]));
 }
 
 /// The bytes of a transaction of these instructions with one signature.
@@ -478,15 +478,15 @@ fn stakers_certify_what_settles() {
     println!("a stake behind another: {} units", p.back(2, 1_000, 0).unwrap().compute_units_consumed);
     p.stake(3, 2_000).unwrap();
     let early = p.last().then(&H, 1, [1; 32]).unwrap();
-    assert!(bad_state(p.certify(&early, &[0, 1, 3])), "before the ledger begins");
+    assert!(bad_state(p.certify(&early, &[0, 1, 3]), &[782]), "before the ledger begins");
     p.l.warp(BEFORE + 5);
     assert_eq!((p.sound().total, p.of(0).unwrap().weight(), p.of(2).unwrap().weight()), (9_000, 3_000, 0));
 
     let (n, h, block, f) = p.proposed();
     let slot = f.slot;
-    assert!(denied(p.settle(&h, &block)), "nobody certified it");
+    assert!(denied(p.settle(&h, &block), &[481]), "nobody certified it");
     // Two thirds is no quorum, and what is short of it is not made up by one that signs twice, one whose stake is behind another, or somebody without any.
-    assert!(denied(p.certify(&f, &[0, 1])) && denied(p.certify(&f, &[0, 1, 2])) && denied(p.certify(&f, &[0, 1, 1])) && denied(p.certify(&f, &[])));
+    assert!(denied(p.certify(&f, &[0, 1]), &[778]) && denied(p.certify(&f, &[0, 1, 2]), &[778]) && denied(p.certify(&f, &[0, 1, 1]), &[763]) && denied(p.certify(&f, &[]), &[778]));
     let k = p.who.clone();
     let own = |p: &People, i: usize| p.l.staker(&at(&k[i]));
     let refused = |p: &mut People, f: &Final, keys: &[(&SigningKey, Pubkey)]| {
@@ -496,15 +496,15 @@ fn stakers_certify_what_settles() {
     let mut all = [0, 1, 3].map(|i| (&k[i], own(&p, i)));
     all.sort_by_key(|x| addr(x.0));
     let [a, b, c] = all;
-    assert!(refused_with(&refused(&mut p, &f, &[b, a, c]), "MissingRequiredSignature"), "out of order");
-    assert!(refused_with(&refused(&mut p, &f, &[a, (b.0, c.1), c]), "MissingRequiredSignature"), "another's account");
+    assert!(refused_with(&refused(&mut p, &f, &[b, a, c]), "MissingRequiredSignature", &[763]), "out of order");
+    assert!(refused_with(&refused(&mut p, &f, &[a, (b.0, c.1), c]), "MissingRequiredSignature", &[767]), "another's account");
     let stranger = user(240);
     let nobody = p.l.staker(&at(&stranger));
-    assert!(refused_with(&refused(&mut p, &f, &[a, b, c, (&stranger, nobody)]), "InvalidAccountData"));
+    assert!(refused_with(&refused(&mut p, &f, &[a, b, c, (&stranger, nobody)]), "InvalidAccountData", &[702]));
     // Signatures of another statement.
     let [sigs, _] = p.certificate(&Final { digest: [9; 32], ..f }, &all);
     let [_, ix] = p.certificate(&f, &all);
-    assert!(denied(p.l.send(&[sigs, ix], false)));
+    assert!(denied(p.l.send(&[sigs, ix], false), &[765]));
     // What does not follow the last statement, or is of a slot to come.
     for (what, g) in [
         ("another history", Final { before: [8; 32], ..f }),
@@ -513,21 +513,21 @@ fn stakers_certify_what_settles() {
         ("a slot to come", Final { slot: slot + 10, ..f }),
         ("another vault", Final { instance: [8; 32], ..f }),
     ] {
-        assert!(bad_state(p.certify(&g, &[0, 1, 3])), "{what}");
+        assert!(bad_state(p.certify(&g, &[0, 1, 3]), &[771, 772, 773, 775]), "{what}");
     }
 
     let ixs = p.certificate(&f, &all);
     println!("a certificate of 3: {} bytes, {} units", size(&p.l, &ixs), p.l.send(&ixs, false).unwrap().compute_units_consumed);
     assert_eq!((p.last(), finality::certified_at(&p.vault(), 0)), (f, Some(f.digest)));
-    assert!(bad_state(p.certify(&f, &[0, 1, 3])), "once");
+    assert!(bad_state(p.certify(&f, &[0, 1, 3]), &[772]), "once");
     // Another batch of the number, with everything about it sound: not by itself, nor by a committee's word.
     p.l.warp(1);
     let (_, other, _, g) = p.proposed();
     assert_ne!(other.digest(&H), h.digest(&H));
-    assert!(denied(p.settle(&other, &block)) && denied(p.settle(&h, &[7; 32])));
+    assert!(denied(p.settle(&other, &block), &[482]) && denied(p.settle(&h, &[7; 32]), &[482]));
     let cert = p.l.certificate(&other, &[0, 1, 2]);
-    assert!(refused_with(&error_of(p.l.settle_now(&other, &cert, false, &[])), "InvalidInstructionData"));
-    assert!(bad_state(p.certify(&Final { number: 1, before: f.before, ..g }, &[0, 1, 3])), "a second statement of the number");
+    assert!(refused_with(&error_of(p.l.settle_now(&other, &cert, false, &[])), "InvalidInstructionData", &[480]));
+    assert!(bad_state(p.certify(&Final { number: 1, before: f.before, ..g }, &[0, 1, 3]), &[772]), "a second statement of the number");
     // Certification goes ahead of settlement.
     let ahead = f.then(&H, slot + 1, [5; 32]).unwrap();
     p.certify(&ahead, &[0, 1, 3]).unwrap();
@@ -539,7 +539,7 @@ fn stakers_certify_what_settles() {
     // The next number was certified for another batch.
     p.l.warp(1);
     let (_, h, block, _) = p.proposed();
-    assert!(denied(p.settle(&h, &block)));
+    assert!(denied(p.settle(&h, &block), &[482]));
 
     // No committee takes the vault, and a vault with one has no certificates.
     let next = Handoff { epoch: 1, ..p.l.roster };
@@ -548,7 +548,7 @@ fn stakers_certify_what_settles() {
     q.stake(0, 9_000).unwrap();
     q.l.warp(5);
     let f = q.last().then(&H, 3, [1; 32]).unwrap();
-    assert!(denied(q.certify(&f, &[0])) && denied(q.anew()));
+    assert!(denied(q.certify(&f, &[0]), &[781]) && denied(q.anew(), &[781]));
 }
 
 /// The table is the one that the block certified before is drawn with: a stake counts from there, and until it could have been paid back
@@ -564,21 +564,21 @@ fn a_certificate_is_by_the_table_before() {
     p.back(2, 0, 1).unwrap();
     assert_eq!((p.of(0).unwrap().weight(), p.of(1).unwrap().weight(), p.sound().total), (4_000, 11_000, 16_000));
     let one = p.last().then(&H, 1, [1; 32]).unwrap();
-    assert!(denied(p.certify(&one, &[1])));
+    assert!(denied(p.certify(&one, &[1]), &[778]));
     p.certify(&one, &[0]).unwrap();
     // The table of epoch 0 certifies as long as the last certified block is of epoch 0 or 1, and until epoch 3 begins.
     p.l.warp(3 * EPOCH_SLOTS - 2);
     let begins = p.l.vault_u64(l1::V_GENESIS) + 3 * EPOCH_SLOTS;
     p.l.warp(begins - 1 - p.l.now());
     let two = one.then(&H, 2 * EPOCH_SLOTS + 7, [2; 32]).unwrap();
-    assert!(denied(p.certify(&two, &[1])) && bad_state(p.anew()));
+    assert!(denied(p.certify(&two, &[1]), &[778]) && bad_state(p.anew(), &[784]));
     // Whoever was in it and left at once is at risk for the whole window after that.
     assert_eq!(samasika::released_after(begins - 3 * EPOCH_SLOTS, 1, UNBOND_WINDOW, begins - 3 * EPOCH_SLOTS), begins + UNBOND_WINDOW);
     p.l.warp(1);
-    assert!(bad_state(p.certify(&two, &[0])), "its time is over");
+    assert!(bad_state(p.certify(&two, &[0]), &[777]), "its time is over");
     println!("the table anew: {} units", p.anew().unwrap().compute_units_consumed);
     assert_eq!((p.last(), finality::table_epoch(&p.vault())), (one, 2));
-    assert!(bad_state(p.anew()) && denied(p.certify(&two, &[0])));
+    assert!(bad_state(p.anew(), &[784]) && denied(p.certify(&two, &[0]), &[778]));
     p.certify(&two, &[1]).unwrap();
     assert_eq!((finality::certified_with(&two), finality::table_epoch(&p.vault())), (1, 2), "the later of the two goes on");
     let three = two.then(&H, 3 * EPOCH_SLOTS, [3; 32]).unwrap();
@@ -615,10 +615,10 @@ fn two_statements_of_a_number() {
     let who = at(&k[0]);
     // What a staker on the rules signs: one statement a number, however often.
     for said in [vec![sign(0, f), sign(0, f)], vec![sign(0, f), sign(0, next)]] {
-        assert!(bad_state(p.l.convict(&who, &said, &k[0], &[])) && bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 0))));
+        assert!(bad_state(p.l.convict(&who, &said, &k[0], &[]), &[814]) && bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 0)), &[806, 807]));
     }
-    assert!(denied(p.l.convict(&who, &[sign(0, f), sign(0, Final { instance: [9; 32], ..other })], &k[0], &[])));
-    assert!(denied(p.l.convict(&who, &[sign(1, f), sign(1, other)], &k[1], &[])));
+    assert!(denied(p.l.convict(&who, &[sign(0, f), sign(0, Final { instance: [9; 32], ..other })], &k[0], &[]), &[793]));
+    assert!(denied(p.l.convict(&who, &[sign(1, f), sign(1, other)], &k[1], &[]), &[791]));
 
     // 0 is convicted of less first, by a friend. That takes its own, and spares nobody.
     let said = [sign(0, f), sign(0, other)];
@@ -629,19 +629,19 @@ fn two_statements_of_a_number() {
     assert!(p.of(0).unwrap().convicted && p.of(0).unwrap().weight_at(0) == Some(0));
     // It had 6,000 of 12,000 behind it, and 1 has 3,000 of the rest: half, whatever 0 signs.
     assert_eq!(samasika::left_at(&p.vault(), 0), Some(6_000));
-    assert!(denied(p.certify(&f, &[0, 1])), "what stood behind it counts for nothing");
-    assert!(bad_state(p.l.share(&at(&k[2]), &who)), "by no table so far");
+    assert!(denied(p.certify(&f, &[0, 1]), &[778]), "what stood behind it counts for nothing");
+    assert!(bad_state(p.l.share(&at(&k[2]), &who), &[852]), "by no table so far");
     // By a table that does not measure what follows the genesis, or with another statement before, or two that do not follow it.
-    assert!(bad_state(p.l.convict(&who, &said, &k[0], &[])));
-    assert!(bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 1))) && bad_state(p.l.convict(&who, &said, &k[0], &after(&f, 0))));
+    assert!(bad_state(p.l.convict(&who, &said, &k[0], &[]), &[844]));
+    assert!(bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 1)), &[803]) && bad_state(p.l.convict(&who, &said, &k[0], &after(&f, 0)), &[806]));
     let apart = [sign(0, f), sign(0, Final { before: [7; 32], ..other })];
-    assert!(bad_state(p.l.convict(&who, &apart, &k[0], &after(&g, 0))));
+    assert!(bad_state(p.l.convict(&who, &apart, &k[0], &after(&g, 0)), &[806]));
     println!("by which table: {} units", p.l.convict(&who, &said, &k[0], &after(&g, 0)).unwrap().compute_units_consumed);
-    assert!(bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 0))), "once");
+    assert!(bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 0)), &[848]), "once");
     assert_eq!((p.l.dregg(DREGG), (1..6).map(|i| p.of(i)).collect::<Vec<_>>()), (SUPPLY - 1_800, others));
 
     // 2 cannot do anything with its stake before, nor hide whom it stood behind.
-    assert!(bad_state(p.unstake(2, 500)) && bad_state(p.back(2, 100, 1)));
+    assert!(bad_state(p.unstake(2, 500), &[710]) && bad_state(p.back(2, 100, 1), &[710]));
     let hidden = {
         let (me, key) = (at(&k[2]), pair(&k[2]));
         let mut a = vec![AccountMeta::new(me, true), rw(p.l.vault), rw(p.l.staker(&me)), rw(p.l.holder(&me))];
@@ -649,24 +649,24 @@ fn two_statements_of_a_number() {
         let ix = p.l.ix(a, [&[l1::STAKER_UNBOND][..], &500u64.to_le_bytes()].concat());
         error_of(p.l.send_by(&key, &[ix]))
     };
-    assert!(refused_with(&hidden, "InvalidInstructionData"));
+    assert!(refused_with(&hidden, "InvalidInstructionData", &[708]));
     // Whoever did not stand there then owes nothing, and goes on with its stake.
     for i in [1, 3, 4, 5] {
-        assert!(bad_state(p.l.share(&at(&k[i]), &who)), "{i}");
+        assert!(bad_state(p.l.share(&at(&k[i]), &who), &[852]), "{i}");
     }
     let spared = [1, 4, 5].map(|i| p.of(i));
     println!("a share of a conviction: {} units", p.l.share(&at(&k[2]), &who).unwrap().compute_units_consumed);
     assert_eq!((p.l.dregg(DREGG), p.l.dregg(token_account(FINDER_TOKENS))), (SUPPLY - 1_800 - 3_600, 200 + 400));
     assert_eq!([1, 4, 5].map(|i| p.of(i)), spared);
     assert_eq!((p.of(2).unwrap().at_risk(), p.of(3).unwrap().weight(), p.sound().total), (Some(0), 2_000, BOND + 2_000 + 2_000 + 1_000 + 1_500));
-    assert!(bad_state(p.l.share(&at(&k[2]), &who)), "once");
+    assert!(bad_state(p.l.share(&at(&k[2]), &who), &[852]), "once");
     p.unstake(5, 600).unwrap_err();
     p.unstake(5, 1_500).unwrap();
     p.back(4, 100, 3).unwrap();
     // 2 may stake again, or have its account closed when its time is over.
     p.back(2, 1_200, 1).unwrap();
     p.unstake(2, 1_200).unwrap();
-    assert!(bad_state(p.release(2)));
+    assert!(bad_state(p.release(2), &[758]));
     p.l.warp(OUT + EPOCH_SLOTS);
     p.release(2).unwrap();
     p.release(5).unwrap();
@@ -696,17 +696,17 @@ fn a_conviction_is_shared_in_time() {
     let last = finality::liable_until(genesis, 1, UNBOND_WINDOW, 0);
     assert_eq!(last, genesis + 3 * EPOCH_SLOTS + UNBOND_WINDOW);
     p.l.warp(last + 1 - p.l.now());
-    assert!(bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 0))), "a slot too late");
+    assert!(bad_state(p.l.convict(&who, &said, &k[0], &after(&g, 0)), &[809]), "a slot too late");
     p.l.convict(&who, &said, &k[0], &after(&g, 2)).unwrap();
-    assert!(bad_state(p.l.share(&at(&k[2]), &who)), "it stood there by the first table alone");
+    assert!(bad_state(p.l.share(&at(&k[2]), &who), &[852]), "it stood there by the first table alone");
     p.unstake(2, 4_000).unwrap();
     // 3 was there by the second, and stays to be found however late.
     p.l.warp(9 * EPOCH_SLOTS);
-    assert!(bad_state(p.unstake(3, 3_000)));
+    assert!(bad_state(p.unstake(3, 3_000), &[710]));
     p.l.share(&at(&k[3]), &who).unwrap();
     assert_eq!(p.l.dregg(DREGG), SUPPLY - 9 * (2_000 + 3_000) / 10);
     // Nothing is left of its stake: its account closes after its time.
-    assert!(bad_state(p.release(3)));
+    assert!(bad_state(p.release(3), &[758]));
     p.l.warp(OUT + EPOCH_SLOTS);
     p.release(3).unwrap();
     p.release(2).unwrap();
@@ -729,7 +729,7 @@ fn the_rest_certify_without_the_convicted() {
     let left = |p: &People, e| samasika::left_at(&p.vault(), e).unwrap();
     let one = g.then(&H, 1, [1; 32]).unwrap();
     assert_eq!((p.sound().total, left(&p, 0)), (9_000, 9_000));
-    assert!(denied(p.certify(&one, &[1, 3, 4])), "5,000 of 9,000");
+    assert!(denied(p.certify(&one, &[1, 3, 4]), &[778]), "5,000 of 9,000");
     let guilty = |by: usize, before: &Final| [[8; 32], [9; 32]].map(|d| {
         let f = before.then(&H, before.slot + 1, d).unwrap();
         (f.to_bytes().to_vec(), k[by].sign(&f.to_bytes()).to_bytes())
@@ -737,8 +737,8 @@ fn the_rest_certify_without_the_convicted() {
     println!("a third is convicted: {} units", p.l.convict(&at(&k[0]), &guilty(0, &g), &k[0], &after(&g, 0)).unwrap().compute_units_consumed);
     let drawn = table_at(&p.vault(), 0).unwrap();
     assert_eq!((drawn.total, left(&p, 0)), (9_000, 6_000), "slots are drawn with the whole table");
-    assert!(denied(p.certify(&one, &[1, 3])), "two thirds of the rest");
-    assert!(denied(p.certify(&one, &[0, 1, 3])), "the convicted staker's signature adds nothing");
+    assert!(denied(p.certify(&one, &[1, 3]), &[778]), "two thirds of the rest");
+    assert!(denied(p.certify(&one, &[0, 1, 3]), &[778]), "the convicted staker's signature adds nothing");
     println!("the rest certify: {} units", p.certify(&one, &[1, 3, 4]).unwrap().compute_units_consumed);
     // What stood behind it is taken, which was counted with it.
     p.l.share(&at(&k[2]), &at(&k[0])).unwrap();
@@ -750,7 +750,7 @@ fn the_rest_certify_without_the_convicted() {
     p.anew().unwrap();
     assert_eq!((finality::table_epoch(&p.vault()), left(&p, 2), left(&p, 0)), (2, 6_000, 6_000));
     let two = one.then(&H, 5, [2; 32]).unwrap();
-    assert!(denied(p.certify(&two, &[1, 3])));
+    assert!(denied(p.certify(&two, &[1, 3]), &[778]));
     // By signatures that name no table: a conviction all the same.
     p.l.convict(&at(&k[4]), &guilty(4, &one), &k[4], &[]).unwrap();
     assert_eq!([0, 1, 2, 3].map(|e| left(&p, e)), [5_000; 4]);
@@ -778,7 +778,7 @@ fn nobody_is_held_by_whom_it_stands_behind() {
     let sign = |f: Final| (f.to_bytes().to_vec(), k[0].sign(&f.to_bytes()).to_bytes());
     p.l.convict(&at(&k[0]), &[sign(f), sign(other)], &k[0], &after(&p.last(), 0)).unwrap();
     // 2 adds, takes out and moves, and may not name the convicted one again.
-    assert!(denied(p.back(2, 100, 0)));
+    assert!(denied(p.back(2, 100, 0), &[737]));
     p.unstake(2, 1_000).unwrap();
     p.back(2, 500, 1).unwrap();
     assert_eq!((p.of(1).unwrap().weight(), p.of(2).unwrap().bonded, p.sound().total), (5_500, 3_500, BOND + 2_000 + 3_500 + 2_000));

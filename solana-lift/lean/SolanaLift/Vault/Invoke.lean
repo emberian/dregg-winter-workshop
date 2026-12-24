@@ -67,7 +67,7 @@ def signsPaid : Stm := putName 0 "SSQINVOK" ++ findPda [(lit (nameAt 0), 8), (va
 /-- The exit is paid. Data: a claim's. Accounts: vault, batch record, whom it is paid to, who paid for the record, and the address that signs for this program. -/
 def paid : Stm := .all <| [
   must 870 (eq (at_ countAt) 5), signer 871 (acct 4), signsPaid, isPda 871 (acct 4), must 872 (eq (w8 ixd cKind) (lit kCall)),
-  otherKey 873 key vault, otherKey 873 key (at_ xBatch) ++ apart 873 [(3, 0), (3, 1)]] ++ Life.exitPaid
+  otherKey 873 key vault, otherKey 873 key (at_ xBatch) ++ apart 873 [(3, 0), (3, 1)] ++ Life.notTheName 873 key] ++ Life.exitPaid
 
 /-- Data: a claim's, who asked, the call. Accounts: those of `paid`, this program, the program that is called, and the call's in its order. -/
 def make : Stm := .all [

@@ -275,7 +275,7 @@ fn solana_alone_gives_the_state_and_brings_an_account_home() {
     let mut accounts = vec![AccountMeta::new(away.pubkey(), true), AccountMeta::new_readonly(away.pubkey(), true), AccountMeta::new(ann.pubkey(), true), rw(shell)];
     accounts.extend([rw(n.l.vault), rw(n.l.record(l1::DEPOSIT_SEED, n.l.vault_u64(l1::V_DEPOSITS))), ro(Pubkey::default())]);
     let ix = n.l.ix(accounts, vec![crossing::TAKE]);
-    assert!(refused_with(&n.send_by(&[&ann, &away], &[ix]).unwrap_err(), "InstructionError(0, InvalidAccountData)"));
+    assert!(refused_with(&n.send_by(&[&ann, &away], &[ix]).unwrap_err(), "InstructionError(0, InvalidAccountData)", &[237]));
 
     // Nobody sees what it says: the transaction has the commitment and the envelope, and one holder's pad opens nothing.
     assert!(!n.history.iter().any(|r| r.data.windows(hidden.len()).any(|w| w == hidden)));
@@ -301,12 +301,12 @@ fn solana_alone_gives_the_state_and_brings_an_account_home() {
     let read = n.known.open(&e, &pads).unwrap();
     assert_eq!(read, Read::Message { key: [0x11; 32], message: hidden.clone() });
     let opened = outcome(read.outcome());
-    assert!(refused_with(&n.resolve(1, &opened, &[]).unwrap_err(), "InstructionError(0, InvalidAccountData)"));
-    assert!(refused_with(&n.resolve(1, &opened, &[1]).unwrap_err(), DENIED));
+    assert!(refused_with(&n.resolve(1, &opened, &[]).unwrap_err(), "InstructionError(0, InvalidAccountData)", &[147]));
+    assert!(refused_with(&n.resolve(1, &opened, &[1]).unwrap_err(), DENIED, &[131]));
     // Another message than the committed one, whoever signs; and no expiry before its time.
     let lie = outcome(Outcome::Opened { key: &[0x11; 32], message: &n.pays(&ben, 0, at(&mal), 700_000) });
-    assert!(refused_with(&n.resolve(1, &lie, &[0, 1, 2]).unwrap_err(), DENIED));
-    assert!(refused_with(&n.resolve(1, &outcome(Outcome::Expired), &[]).unwrap_err(), "InstructionError(0, InvalidAccountData)"));
+    assert!(refused_with(&n.resolve(1, &lie, &[0, 1, 2]).unwrap_err(), DENIED, &[150]));
+    assert!(refused_with(&n.resolve(1, &outcome(Outcome::Expired), &[]).unwrap_err(), "InstructionError(0, InvalidAccountData)", &[154]));
     // The unsound envelope is refused by who sees that it is none, with whichever pads.
     assert_eq!(n.known.open(&unsound, &n.pads(&unsound, &[0, 1])), Ok(Read::None));
     let q = n.queue();
@@ -323,7 +323,7 @@ fn solana_alone_gives_the_state_and_brings_an_account_home() {
     let record = n.l.svm.get_account(&n.l.record(l1::DEPOSIT_SEED, 5)).unwrap().data;
     let last = u64::from_le_bytes(record[l1::D_SLOT..l1::DEPOSIT_LEN].try_into().unwrap()) + KEYS;
     n.l.warp(last - n.l.now());
-    assert!(refused_with(&n.resolve(1, &outcome(Outcome::Expired), &[]).unwrap_err(), "InstructionError(0, InvalidAccountData)"));
+    assert!(refused_with(&n.resolve(1, &outcome(Outcome::Expired), &[]).unwrap_err(), "InstructionError(0, InvalidAccountData)", &[154]));
     n.l.warp(1);
     let after = n.known.open(&late, &n.pads(&late, &[0, 1])).unwrap();
     assert!(n.resolve(1, &outcome(after.outcome()), &[0, 1, 2]).is_err());
@@ -348,7 +348,7 @@ fn solana_alone_gives_the_state_and_brings_an_account_home() {
     let (check, _) = n.check(1, &ticked, &two.proofs, 2, (&took, two.batch.exits())).unwrap();
     let exits: Vec<Exit> = two.batch.exits().iter().map(Exit::of).collect();
     let h = Header { post_state: ticked.ledger().commitment(), ..n.header(&one, &two, &exits) };
-    assert!(refused_with(&n.settle(&h, check).unwrap_err(), "InstructionError(0, MissingRequiredSignature)"));
+    assert!(refused_with(&n.settle(&h, check).unwrap_err(), "InstructionError(0, MissingRequiredSignature)", &[637]));
 
     // The rest, by somebody else, who has only read. Its three that never run and ann's two go back.
     let (next, h, exits, spent) = n.batch(&one, 6);
@@ -371,7 +371,7 @@ fn solana_alone_gives_the_state_and_brings_an_account_home() {
 
     // Everybody off Solana is silent: no holder, no prover. Anybody freezes the vault, and ben is paid what his account has, by a path that a third reader
     // makes from Solana's history.
-    assert!(bad_state(n.l.wind_out()));
+    assert!(bad_state(n.l.wind_out(), &[583]));
     n.l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
     n.l.wind_out().unwrap();
     let q = n.queue();
@@ -406,7 +406,7 @@ fn a_settler_has_no_choice() {
     for shown in [Some(&more[..]), None] {
         let p = l1_claims::stuck(&n.world, &n.of, &before, &me, 50_000, shown, &had, &Default::default()).unwrap();
         let e = n.check(0, &b, &[Proof::Stuck(Box::new(p))], 0, (&took, b.exits())).unwrap_err();
-        assert!(refused_with(&e, &no(Unchecked::Claims)), "{e}");
+        assert!(refused_with(&e, &no(Unchecked::Claims), &[459]), "{e}");
     }
     // An exit told out of its turn, in a batch that is right.
     let next = one.next(&n.world, &q, 1, [4; 32]).unwrap();

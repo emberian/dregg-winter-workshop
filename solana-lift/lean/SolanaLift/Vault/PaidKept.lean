@@ -123,7 +123,7 @@ theorem claim_kept (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Kept H N
     (by have := reached_kept (port_reached since); exact this) fun ours place => (batch_there st.whole B c1 (right 1 c1) ours place).2.2.2.2.2
   obtain ⟨a, own, tag, len, at_, -⟩ := batch_there st.whole B c1 (right 1 c1) ours place
   rcases z with bad | ⟨m, -, ⟨hi, -⟩, acts, held, paid, rec, same, -⟩
-  · exact .inl ⟨_, to, at_, whom.imp (fun e => ⟨2, lt 2 (by decide), e⟩) (·.1), by rw [is] at bad; exact bad⟩
+  · exact .inl ⟨_, to, at_, whom.imp (fun e => ⟨2, lt 2 (by decide), e.1⟩) (·.1), by rw [is] at bad; exact bad⟩
   obtain ⟨new, did⟩ := batch_claimed (Tx := Tx) (Q := Q) st.whole B st.addresses nz H' e0 eb p1 bk a own tag len at_ (rec.imp And.left fun z => z.1.owner) (fun z => rec.elim (fun r => absurd own (owner_gone r.2 z nz)) (·.2))
   have isr : ∀ {j : Nat} {o : Trail}, (j + 1 == 2 && batchKept (j + 1) o) = true → j = 1 := fun s => by rw [Bool.and_eq_true] at s; have := eq_of_beq s.1; omega
   refine .inr ⟨_, Bs, _, .inr (acts.wait more), mine, held, Seat.paid (P := P) H' e0 p0.there p0.base (by rw [w0] at si; exact si) paid rfl rfl seat, same,

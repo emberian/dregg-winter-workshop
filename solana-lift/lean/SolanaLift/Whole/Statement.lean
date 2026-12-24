@@ -244,9 +244,9 @@ def Setup.Clashes (ns : List Passed) (data : List UInt8) (Bs : List (List Exit))
 It is anybody's to send: nobody signs one for the program but who pays for a record that it makes. `first` is the slot that the lease counted from when the vault was opened, and `more` the slots that key holders have. -/
 structure Out (P : Port) (Bs : List (List Exit)) (more first : Nat) (l : L2State) (t : Nat) : Prop where
   /-- An exit is paid, whether the vault goes on or not: number `j` of batch `b`, which has a record at `R` while anything of it was not claimed, and `by_` paid for that. It is a payment (`kind`) of something, to an address that is
-  not the program's. -/
+  not the program's; and not to whoever settled the batch, whom the record names. -/
   exit : ∀ (b j : Nat) (es : List Exit) (e : Exit) (R by_ : Dg), Bs[b]? = some es → es[j]? = some e → before Bs b + j ∉ P.v.claimed → 0 < e.n.toNat → e.kind = .ofNat kValue ∨ e.kind = .ofNat kBack →
-    At s.day s.program s.vault .batch b R → s.PaidBy R bPayer by_ → s.Apart e.to → ¬ (s.world e.to).own s.program → s.Apart by_ →
+    At s.day s.program s.vault .batch b R → s.PaidBy R bPayer by_ → s.Apart e.to → e.to ≠ Life.whoever → ¬ (s.world e.to).own s.program → s.Apart by_ →
     let ns := reclaimSlots s.vault R e.to by_; let data := claimData b j e (treeSibs (nodeH s.keccak) 8 (leaves s.keccak s.vault (.ofNat b) es) j)
     s.Fits t ns data → s.Clashes ns data Bs ∨ s.Does t ns data (s.Gets e.to e.n.toNat 0)
   /-- When nothing was settled for the lease and the slots past it, the vault ends, if it was opened to end some day. -/
@@ -359,11 +359,11 @@ theorem holds_of_life (a : Supposed s) : Broke s ∨ Holds s := by
   obtain ⟨host, Sv, Py, Rn⟩ := a.up t on small
   have hV := st.begun _ iv
   refine ⟨?_, ?_, fun j sent un hs => waits.untaken j sent un hs, ?_, ?_⟩
-  · intro b j es e R by_ hs is fresh pos kind at_R paid to_ other from_ ns data ⟨⟨vm, k, En, hm, pays⟩, heard⟩
+  · intro b j es e R by_ hs is fresh pos kind at_R paid to_ named other from_ ns data ⟨⟨vm, k, En, hm, pays⟩, heard⟩
     have own : (s.world R).own s.program := a_claim_has_its_record books at_R hs is fresh pos
     obtain ⟨yp, y1, y2⟩ := paid
     obtain ⟨g', m, B, c | ⟨next, -, -, -, y, y', h1, h2, h3⟩⟩ := anyone_claims a.emitted (a.names ok) a.life st a.few small on host Sv iv le since early books hs is fresh kind at_R own ⟨y1, y2⟩
-      ⟨(to_ _ hV).1, fun e => (to_ _ hV).2 _ _ (e ▸ at_R), (from_ _ hV).1, fun e => (from_ _ hV).2 _ _ (e ▸ at_R)⟩ (fun x hx _ => by rcases hx with rfl | rfl <;> assumption) (fun o => absurd o other)
+      ⟨(to_ _ hV).1, fun e => (to_ _ hV).2 _ _ (e ▸ at_R), (from_ _ hV).1, fun e => (from_ _ hV).2 _ _ (e ▸ at_R)⟩ named (fun x hx _ => by rcases hx with rfl | rfl <;> assumption) (fun o => absurd o other)
       (fun x _ => (a.accounts x).1) (fun x _ => (a.accounts x).2) rfl heard En hm pays
     · exact .inl ⟨m, B, c⟩
     · exact .inr ⟨_, next, y, y', h1, h2, h3⟩

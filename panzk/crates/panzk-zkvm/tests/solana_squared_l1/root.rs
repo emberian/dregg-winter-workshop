@@ -80,10 +80,10 @@ fn a_fold_of_folds_settles() {
     let digests: Vec<[u8; 32]> = headers.iter().map(|h| h.digest(&H)).collect();
     let good = headers[3];
     assert_eq!(error_of(l.settle_all(&headers[1], &digests[..1], check)), DENIED);
-    assert!(bad_state(l.settle_all(&good, &[digests[0], digests[2], digests[1]], check)));
-    assert!(bad_state(l.settle_all(&good, &[digests[0], [7; 32], digests[2]], check)));
-    assert!(bad_state(l.settle_all(&Header { seq: 2, ..good }, &[digests[0], digests[2]], check)));
-    assert!(bad_state(l.settle_all(&Header { trail: headers[2].trail, ..good }, &digests[..3], check)));
+    assert!(bad_state(l.settle_all(&good, &[digests[0], digests[2], digests[1]], check), &[497]));
+    assert!(bad_state(l.settle_all(&good, &[digests[0], [7; 32], digests[2]], check), &[497]));
+    assert!(bad_state(l.settle_all(&Header { seq: 2, ..good }, &[digests[0], digests[2]], check), &[497]));
+    assert!(bad_state(l.settle_all(&Header { trail: headers[2].trail, ..good }, &digests[..3], check), &[497]));
     let mut settled = Spent::default();
     settled.add(l.settle_all(&good, &digests[..3], check)).unwrap();
     assert_eq!((l.vault_u64(l1::V_SEQ), l.vault_32(l1::V_LAST_BATCH)), (4, good.leaves(&H)));

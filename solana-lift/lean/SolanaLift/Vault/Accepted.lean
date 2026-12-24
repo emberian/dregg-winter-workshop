@@ -518,7 +518,8 @@ def lookAsks (p : Nat) : List (List Fact) :=
   shapeAsks 4 317 ++ nes 3 aKey 1 aKey ++ nes 3 aKey 2 aKey ++ [[⟨.ne, .ptr (p + 1) 0, .ptr 1 0, true⟩]] ++ [[⟨.ne, .ptr (p + 1) 0, .ptr 2 0, true⟩]] ++
   [[⟨.eq, .old .b8 rData cKind, .lit 0, true⟩, ⟨.eq, .old .b8 rData cKind, .lit 3, true⟩]] ++
   [[⟨.ne, .bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3)), .lit 0, true⟩, ⟨.lt, .old .b8 3 aLen, .lit 8, true⟩, ⟨.ne, .old .b8 3 aData, .lit shellTag, true⟩]] ++
-  oursAsks 1 ++ eqs 2 aOwner rProg 0 ++ [[⟨.lt, .old .b4 rData cIndex, .lit 256, true⟩]] ++ [[⟨.eq, .old .b8 2 aLen, .lit (.ofNat batchLen), true⟩]]
+  oursAsks 1 ++ eqs 2 aOwner rProg 0 ++ [[⟨.lt, .old .b4 rData cIndex, .lit 256, true⟩]] ++ [[⟨.eq, .old .b8 2 aLen, .lit (.ofNat batchLen), true⟩]] ++
+  [(List.range 4).map fun j => ⟨.ne, .old .b8 3 (aKey + 8 * j), .lit (textAt j), true⟩]
 /-- And of what it pays. -/
 def payAsks (p : Nat) : List (List Fact) :=
   [[⟨.le, Life.asked, was 2 bLeft, true⟩]] ++ [[⟨.le, Life.asked, .bin .sub most (was 1 vClaimed), true⟩]] ++ [[⟨.le, .bin .add (was 1 vClaimed) Life.asked, was 1 vExited, true⟩]] ++ [[⟨.le, Life.asked, lam 1, true⟩]] ++
@@ -652,7 +653,7 @@ theorem ptr_differ (B : Began g0 g 4 A L D 317) (eb : ε.base = baseOf A D 317) 
 
 theorem look_facts (B : Began g0 g 4 A L D 317) (W : Whole g D 317) (eb : ε.base = baseOf A D 317) (e0 : ε.g0 = g) (here : OurVault (progOf g D 317) ⟨g, A 0⟩) (own : (Acc.mk g (A 1)).own (progOf g D 317))
     (len : (Acc.mk g (A 1)).len = batchLen) {i : Nat} (lt : i < 256) {k : UInt64} (hk : wd g (D + cKind) = some k) (kind : k = .ofNat kValue ∨ k = .ofNat kBack) (hi : g.load .b4 (.ofNat (D + cIndex)) = some (.ofNat i))
-    (land : (Acc.mk g (A 2)).own (progOf g D 317) → 8 ≤ (Acc.mk g (A 2)).len → (Acc.mk g (A 2)).w 0 ≠ some shellTag) (k0 : keyOf_ g A 2 ≠ keyOf_ g A 0) (k1 : keyOf_ g A 2 ≠ keyOf_ g A 1)
+    (land : (Acc.mk g (A 2)).own (progOf g D 317) → 8 ≤ (Acc.mk g (A 2)).len → (Acc.mk g (A 2)).w 0 ≠ some shellTag) (k0 : keyOf_ g A 2 ≠ keyOf_ g A 0) (k1 : keyOf_ g A 2 ≠ keyOf_ g A 1) (kn : keyOf_ g A 2 ≠ whoever)
     {p : Nat} (hp : p < 4) (n0 : A p ≠ A 0) (n1 : A p ≠ A 1) : ∀ f ∈ lookAsks p, ∃ x ∈ f, x.holds ε := by
   have ow : ∀ {i o : Nat} {x : UInt64}, i < 4 → wd g (A i + o) = some x → (V.old .b8 (i + 1) o).val ε = x := fun hi e => old_word eb e0 (by omega) e
   have len_ : ∀ {i}, i < 4 → ((V.old .b8 (i + 1) aLen).val ε) = .ofNat (Acc.mk g (A i)).len := fun {i} hi => by
@@ -660,9 +661,9 @@ theorem look_facts (B : Began g0 g 4 A L D 317) (W : Whole g D 317) (eb : ε.bas
     rw [ow hi hx]; show x = .ofNat ((wd g (A i + aLen)).getD 0).toNat; rw [hx, Option.getD_some, UInt64.ofNat_toNat]
   have ln2 : (Acc.mk g (A 2)).len < 2 ^ 64 := UInt64.toNat_lt _
   have kd := old_data (o := cKind) eb e0 hk
-  refine and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (shape_facts B eb e0) (keys_differ W B eb e0 (i := 2) (k := 0) (by decide) (by decide) k0))
+  refine and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (and_facts (shape_facts B eb e0) (keys_differ W B eb e0 (i := 2) (k := 0) (by decide) (by decide) k0))
     (keys_differ W B eb e0 (i := 2) (k := 1) (by decide) (by decide) k1)) (one_holds (ne_fact (ptr_differ B eb hp (j := 0) (by decide) n0)))) (one_holds (ne_fact (ptr_differ B eb hp (j := 1) (by decide) n1)))) ?_) ?_)
-    (ours_facts W B eb e0 (by decide) here)) (owner_facts W B eb e0 (i := 1) (by decide) own)) (one_holds (lt_fact ?_))) (one_holds (eq_fact ?_))
+    (ours_facts W B eb e0 (by decide) here)) (owner_facts W B eb e0 (i := 1) (by decide) own)) (one_holds (lt_fact ?_))) (one_holds (eq_fact ?_))) ?_
   · intro f hf
     cases List.mem_singleton.1 hf
     rcases kind with rfl | rfl
@@ -686,6 +687,11 @@ theorem look_facts (B : Began g0 g 4 A L D 317) (W : Whole g D 317) (eb : ε.bas
       rwa [ow (i := 2) (by decide) hx, old_prog eb e0 (by rw [Nat.zero_add]; exact hy)] at this
   · rw [old_data (o := cIndex) eb e0 hi, lit_toNat (by omega)]; exact lt
   · rw [len_ (i := 1) (by decide), len]; rfl
+  · intro f hf
+    cases List.mem_singleton.1 hf
+    obtain ⟨j, hj, ne⟩ : ∃ j, j < 4 ∧ wAt g (.ofNat (A 2 + aKey) + .ofNat (8 * j)) ≠ textAt j :=
+      Classical.byContradiction fun n => kn (show _ = dg4 textAt from dg4_congr fun j hj => Classical.byContradiction fun e => n ⟨j, hj, e⟩)
+    exact ⟨_, List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩, ne_fact (by rw [old_wAt W B eb e0 (i := 2) (by decide) (by have : aKey = 8 := rfl; have : aData + growth = 10328 := rfl; omega)]; exact ne)⟩
 
 theorem pay_facts (B : Began g0 g 4 A L D 317) (W : Whole g D 317) (eb : ε.base = baseOf A D 317) (e0 : ε.g0 = g) (hV : Held P rent g (A 0)) (hP : Paid P g (A 0)) (kp : Kept' P.v) {n : UInt64} {j : Nat} {to : Dg}
     (ha : wd g (D + cAmount) = some n) (is : P.v.exits[j]? = some (to, n.toNat)) (fresh : j ∉ P.v.claimed) {xl : UInt64} (hl : wd g (A 1 + sf bLeft) = some xl) (left : n.toNat ≤ xl.toNat)
@@ -739,7 +745,7 @@ theorem claim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (hK : Ha
     (own : (Acc.mk g (A 1)).own (progOf g D 317)) (hs : Bs[s]? = some es) (is : es[i]? = some e) (shows : ShowsExit K g D (keyOf_ g A 0) s i es e) (fresh : before Bs s + i ∉ P.v.claimed)
     (kind : e.kind = .ofNat kValue ∨ e.kind = .ofNat kBack) (to_ : e.to = keyOf_ g A 2) (land : (Acc.mk g (A 2)).own (progOf g D 317) → 8 ≤ (Acc.mk g (A 2)).len → (Acc.mk g (A 2)).w 0 ≠ some shellTag)
     (paid : ∀ j, j < 4 → wd g (A 3 + (aKey + 8 * j)) = dw g (A 1) (bPayer + 8 * j))
-    (k0 : keyOf_ g A 2 ≠ keyOf_ g A 0) (k1 : keyOf_ g A 2 ≠ keyOf_ g A 1) (k2 : keyOf_ g A 3 ≠ keyOf_ g A 0) (k3 : keyOf_ g A 3 ≠ keyOf_ g A 1)
+    (k0 : keyOf_ g A 2 ≠ keyOf_ g A 0) (k1 : keyOf_ g A 2 ≠ keyOf_ g A 1) (kn : keyOf_ g A 2 ≠ whoever) (k2 : keyOf_ g A 3 ≠ keyOf_ g A 0) (k3 : keyOf_ g A 3 ≠ keyOf_ g A 1)
     (few : ∀ i, i < 4 → ∀ x, wd g (A i + aLamports) = some x → x.toNat < 2 ^ 62) :
     ∃ g' y y', Thru S 1 claim g g' ∧ Ends g g' ∧ P.v.exits[before Bs s + i]? = some (keyOf_ g A 2, e.n.toNat) ∧ wd g (A 2 + aLamports) = some y ∧ wd g' (A 2 + aLamports) = some y' ∧ y.toNat + e.n.toNat ≤ y'.toNat := by
   have h0 : heap = 12884901888 := rfl
@@ -787,7 +793,7 @@ theorem claim_accepted (Sv : Serves S) (T : Tidy' S) (Y : SystemDoes S) (hK : Ha
   -- What is asked before the root.
   have metA : ∀ ε, Good ε → Reach ε (claimU who) claimCap → ∀ x ∈ (claimA who).2, x.met S ε (claimU who) := fun ε ⟨eb, e0⟩ R x hx => by
     rcases Bool.or_eq_true_iff.1 (List.all_eq_true.mp nA x hx) with h | h
-    · exact plain_met (look_facts B W eb e0 here own blen lt256 shows.kind kind shows.index land k0 k1 lt3 n30 n31) h
+    · exact plain_met (look_facts B W eb e0 here own blen lt256 shows.kind kind shows.index land k0 k1 kn lt3 n30 n31) h
     · refine at_met Sv T W B eb e0 (Ks := [0, 1, 2, 3]) (who := who) R (v := 0) (r := 1) (q := rData) (num := leB 8 (.ofNat s)) ⟨by decide, w0, by decide⟩ (by decide) ud (by rw [bd ⟨eb, e0⟩]; omega) (by decide) (by decide) ?_ at_.2 h
       rw [show ε.at_ rData cSeq = .ofNat (D + cSeq) by unfold Env.at_; rw [bd ⟨eb, e0⟩], bytes_word, wAt_load F shows.seq]
   have st0 := begins_stands (S := S) (K := [0, 1, 2, 3]) (who := who) B W (by decide) q []
