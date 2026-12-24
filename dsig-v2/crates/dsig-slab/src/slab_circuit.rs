@@ -1296,7 +1296,7 @@ impl LoadedSlabCircuit {
             return Err(SlabCircuitError::Malformed("magic or version"));
         }
         let version = r.u32()?;
-        if !(SLBC_V1..=SLBC_V4).contains(&version) {
+        if ![SLBC_V1, SLBC_V2, SLBC_V4].contains(&version) {
             return Err(SlabCircuitError::Malformed("magic or version"));
         }
         let num_words = r.u32()?;
@@ -5953,9 +5953,11 @@ mod tests {
         no_blocks[4] = 2;
         no_blocks.splice(32..32, 0u32.to_le_bytes());
         assert_eq!(load(&no_blocks), malformed("v2 circuit without blocks"));
-        let mut v5 = bytes.clone();
-        v5[4] = 5;
-        assert_eq!(load(&v5), malformed("magic or version"));
+        for version in [0, 3, 5] {
+            let mut other = bytes.clone();
+            other[4] = version;
+            assert_eq!(load(&other), malformed("magic or version"), "version {version}");
+        }
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert_eq!(load(&trailing), malformed("trailing bytes"));
