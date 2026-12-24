@@ -5,17 +5,23 @@
   scripts/gate_census.py                 one line per crate: tests in no gate, of how many
   scripts/gate_census.py <crate>...      the names of those tests
   scripts/gate_census.py --filters       lines of the gates file with a filter that names no test; exit code 1 when there are any
-  scripts/gate_census.py --json [tree]   all of it, for the integrator's verdict
+  scripts/gate_census.py --json          all of it, for the integrator's verdict
+
+It counts origin/main; `--at <commit>` counts another, and `--here` the files as they lie in this checkout, which in a shared one has
+other lanes' tests that are not on main. The integrator's trees have no other than their commit's, and are read as they are.
 
 It reads the sources: every function with a test attribute, found by walking the `mod` declarations of each cargo target, against the
 filters as libtest matches them. Tests that a macro makes are not counted; `MADE` stands for them, so that a filter for them is not
 called dead. An `#[ignore]`d test counts as reached only by a line that asks for ignored tests, and is counted by itself otherwise.
 """
 import concurrent.futures as cf
+import contextlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # Comments, strings and characters first, so that a brace or an attribute inside one is nothing.
@@ -175,11 +181,40 @@ def census(tree, only=()):
     return {"crates": crates, "dead": dead}
 
 
+@contextlib.contextmanager
+def tree_of(rev):
+    """The Rust sources, manifests and gate table of a commit, in a directory of their own."""
+    here = Path(__file__).resolve().parent.parent
+    if rev is None:
+        yield here
+        return
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as t:
+        # cargo wants every target's file and every member's manifest, and nothing of a build.
+        tar = subprocess.run(["git", "-C", str(here), "archive", rev, "--", "Cargo.lock", ":(glob)**/Cargo.toml", ":(glob)**/*.rs", "scripts/integrator-gates.tsv"],
+                             capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-x", "-C", t], input=tar, check=True)
+        yield Path(t).resolve()
+
+
 def main():
     args = sys.argv[1:]
-    tree = Path(__file__).resolve().parent.parent
+    rev = "origin/main"
+    if "--at" in args:
+        i = args.index("--at")
+        rev = args[i + 1]
+        del args[i:i + 2]
+    if "--here" in args:
+        args.remove("--here")
+        rev = None
+    if not (Path(__file__).resolve().parent.parent / ".git").exists():      # an exported tree, as the integrator's
+        rev = None
+    with tree_of(rev) as tree:
+        return report(tree, args)
+
+
+def report(tree, args):
     if args[:1] == ["--json"]:
-        print(json.dumps(census(Path(args[1]).resolve() if args[1:] else tree)))
+        print(json.dumps(census(tree)))
         return 0
     if args and not args[0].startswith("-"):
         got = census(tree, args)

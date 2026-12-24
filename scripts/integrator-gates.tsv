@@ -614,7 +614,7 @@ census	dsig-solana-wire	test:evm_field_kats	-	-	light	-	-
 census	solana-squared-node	test:samasika_consensus	-	what_a_node_holds_to calls_for_blocks_that_nobody	light	-	--nocapture
 census	solana-squared-node	test:chaos_netsim	-	an_empty_purse_does_not	light	-	--nocapture
 census	solana-squared-node	test:onion_e2e	-	-	light	-	--nocapture
-census	solana-squared-node	lib	-	onion::tests claims::tests bounty::tests core::observer::tests core::producers::tests	light	-	--nocapture
+census	solana-squared-node	lib	-	onion::tests bounty::tests	light	-	--nocapture
 census	dreggference-sdk	test:svm_e2e	-	-	light	-	-
 census	dreggference-sdk	test:svm_spine_vault	-	-	light	-	-
 census	dreggference-wire	lib	-	spine_vault::tests tab_escrow::tests anon_pool::tests ed448_slash::tests scan_slash::tests pay_channel::tests interchain::tests	light	-	-
@@ -691,3 +691,66 @@ census	panzk-zkvm	test:slot_receive	lean-native	mainnet_span_is_received	heavy	S
 census	panzk-zkvm	test:solana_fold	-	light_fold_into_one_receipt	heavy	-	--ignored --nocapture
 generic-verifier	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::one_verifier_reads	light	-	--nocapture
 generic-verifier	panzk-zkvm	lib	-	solana_squared::step::last_wire::tests::what_a_verified_proof_costs	heavy	-	--nocapture --ignored
+census	dreggference-node	bin:dreggference-node	-	tests::	light	-	-
+census	dreggference-node	bin:inference-tab	-	inspect:: recovery::	light	-	-
+census	dreggference-node	bin:market-node	-	market::	light	-	-
+census	dreggference-node	bin:paid-inference	-	cold:: recovery:: tests::	light	-	-
+census	dreggference-node	bin:payword-settlement	-	tests::	light	-	-
+census	dreggference-node	example:confidential_buyer	-	conditional_request:: delivery:: tests::	light	-	-
+census	dreggference-node	example:verified_purchase	-	market::	light	-	-
+census	dreggference-node	lib	-	bonsai_engine::	light	-	-
+census	dreggference-node	lib	-	http_node::	light	-	-
+census	dreggference-node	lib	-	paid_service::	light	-	-
+census	dreggference-node	lib	-	protocol_lab::	light	-	-
+census	dreggference-node	lib	-	defense_journal:: stream_failover::	light	-	-
+census	dreggference-node	lib	-	dpw_packed_gpu:: stream_dispute::	light	-	-
+census	dreggference-node	lib	-	gguf_import:: verifiable_math:: worker_ed448::	light	-	-
+census	dreggference-node	lib	-	channel:: cli_total:: worker_discovery::	light	-	-
+census	dreggference-node	lib	-	binwire:: chain:: court_watcher:: dsketch:: mtp_conveyor:: signer_daemon::	light	-	-
+census	dreggference-node	lib	-	admissibility:: blind_relay_pay:: connections:: inference:: onion_transport:: operator_keys:: paychannel:: preflight:: receipt_pq:: row_bucket:: settlement:: sketch_pir:: slot_clock:: tab_journal:: verified_receipt::	light	-	-
+census	dreggference-node	test:agent_journey	-	fi_journey::	light	-	-
+census	dreggference-node	test:bonsai_recipes	-	documented_buyer_flags_bind_before_model_and_payment	light	-	-
+census	dreggference-node	test:fi_journey_relay	-	fi_journey::	light	-	-
+census	dreggference-node	test:full_system_litesvm_acceptance	-	client_recourse_gate_refuses_before_any_worker_frame expired_escrow_refused_at_admit_session_and_charge_tab forged_escrow_refused_at_http_tab_register full_system:: pay_channel_vouchers_pay_for_inference_and_the_watcher_settles_on_close	light	-	-
+census	dreggference-node	test:gguf_stream_e2e	-	stream_reinspire_serves_and_queries_widths_outside_the_court_list stream_reinspire_standard128_ring_at_k_1536	light	-	-
+census	dreggference-node	test:http_tab_e2e	-	drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3_tiers http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery large_tab_voucher_settles_in_one_checkpoint_within_its_compute_budget	light	-	-
+census	dreggference-node	test:market_pool5	-	fi_journey::	light	-	-
+census	dreggference-node	test:onion_stream_infer	-	packed_onion_signed_rejection_reaches_standalone_court packed_stream_reinspire_over_live_drgstrm1_onion_with_relay_faults	light	-	-
+census	dreggference-node	test:spined_native_turn	-	checked_projections_pay_once_and_replay_on_spined	light	-	-
+census	dreggference-node	test:total_system	-	bonsai_infer_cli_matches_bonsai_reference_and_rejects_unpinned_worker single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_cheat	light	-	-
+census	dark-pouw	bin:sarvam_moe_3proc	-	tests:: weights::	light	-	-
+census	dark-pouw	lib	-	stream_reinspire::	light	-	-
+census	dark-pouw	lib	-	c127_ctct_lora::	light	-	-
+census	dark-pouw	lib	-	lpn_mask::	light	-	-
+census	dark-pouw	lib	-	threshold_decrypt:: zero_custodian_pouw::	light	-	-
+census	dark-pouw	lib	-	bonsai_ternary_pouw:: c127_bootstrap:: single_server_fhe::	light	-	-
+census	dark-pouw	lib	-	c127_coeff_gemm:: half_server_fhe:: private_finetune:: subring_ct_pt::	light	-	-
+census	dark-pouw	lib	-	celeritas_ntt:: epoch_pouw:: folded_readout:: partial_uplift:: vulkan_miner::	light	-	-
+census	dark-pouw	lib	-	c127_glu_leapfrog:: deferred_rmsnorm:: edge_head:: lpn_pouw:: pouw_receipt:: request_ceremony:: sandwich_pack::	light	-	-
+census	dark-pouw	lib	-	c127_cyclic_algebra:: coheld5:: compact_mlwe:: kv_prefix_vault:: lpn_digits:: proof_freivalds:: stream_reinspire_gpu:: threshold_service:: weight_binding:: xof::	light	-	-
+census	dark-pouw	lib	-	barrett:: c127_gpu:: c127_gpu_uplift:: keccak_x4:: limb_gemm:: vulkan_ffi::	light	-	-
+census	dark-pouw	test:dark_pouw_suite	-	all_key_structs_persist_sample_cap_across_process_restart bug2_freivalds_full_matrix_hash_rejects_non_stride_planted_fault compact_mlwe_precomputed_hints_e2e_and_message_window_edges crt18_covers_8192_and_rejects_crt17_fails_1024 custodian_3pc_threshold_rlwe_encrypt_and_distributed_decrypt_to_shares end_to_end_tier1_6plane_subring_ct_pt f1_integer_settlement_rejects_p61_shift_and_out_of_range freshness_rejects_compact_mlwe_noise_not_recomputable_default_differs_and_sample_cap freshness_rejects_pt6_noise_not_recomputable_and_default_encryptions_differ honest_equals_bare_and_stacked_cheater_matches_naive_zero_bit_for_bit n6_integer_mask_slack_and_r6_noise_budget reassociated_honest_miner_equals_honest_bit_for_bit rejects_compact_settled_token_refuses_foreign_ciphertext_padding_and_weight rejects_tier1_tier2_settled_token_refuses_foreign_ciphertext_weight_and_padding rfc9861_turboshake256_and_prime_moduli short_last_row_tile_transcript_product_cheater_and_proof stacked_cheater_proof_rejected_by_registered_weight winning_tile_strip_opening_deterministic_cbor_and_rejects_tampering	light	-	-
+census	dark-pouw	test:threshold_service_tcp	-	corrupt_custodian_aborts_before_any_plaintext_is_released default_daemon_refuses_diagnostic_deviations tcp_custodians_decrypt_exactly_and_reject_before_spending_state wide_output_runs_as_several_rounding_batches	light	-	-
+census	dreggference-sdk	example:earned_exit	-	fund:: renewed_claim_requires_the_exact_complete_package_and_shared_authority wallet:: withdrawal_candidate_loses_to_unrelated_advance_without_replacing_head	light	-	-
+census	dreggference-sdk	example:funded_inference	-	escrow::	light	-	-
+census	dreggference-sdk	example:market_courier	-	tests::	light	-	-
+census	dreggference-sdk	example:private_purchase	-	escrow:: tender::	light	-	-
+census	dreggference-sdk	example:service_network	-	admission:: bill:: budget_covers_only_the_fixed_auction_reservation buyer_purchase_pin_refuses_cross_order_replay operator:: result:: synthetic_archive_export_is_private_and_exclusive traffic_counts_unpaid_bytes_without_adding_ticks	light	-	-
+census	dreggference-sdk	lib	-	bond_dispute:: coreceipt_flash:: dreggfi_router:: ed448_slash:: pay_channel:: payment_intent:: personal:: pool_tab:: pq_tab:: preflight:: recovery_shards:: scan_slash:: service_bill:: service_watch:: spine_vault:: tests:: uniform_memo::	light	-	-
+census	dreggference-sdk	test:calltree	-	courier:: daemon:: refund_crosses_role_delivery_and_cold_resume	light	-	-
+census	dreggference-sdk	test:delegated_watch	-	delegated_watch_durable_request_to_two_wallets	light	-	-
+census	dreggference-sdk	test:dreggfi_cycles_and_ptlc_crawl	-	adversarial_ownership_forgery_respend_and_transactional_rollback_plus_k4_standard128 five_network_conservation_ring_and_four_pool_multihop_ptlc_crawl_zero_wrapped_ious triangular_k3_cycle_and_infeasible_rate_product_rejected_cleanly	light	-	-
+census	dreggference-sdk	test:dreggfi_interchain_e2e	-	anti_correlation_odd_amount_bucket_splitter_and_zero_1to1_fingerprinting router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error	light	-	-
+census	dreggference-sdk	test:dreggfi_onion_and_pqtlsn_fiat_e2e	-	dregg_onion_180b_surb_blind_relayer_ingress_joinsplit_swap_and_tamper_refuters	light	-	-
+census	dreggference-sdk	test:evm_weth9_transfer	-	weth9_keccak_calls_lean_check_and_locate	light	-	-
+census	dreggference-sdk	test:funded_pool5	-	auction_change_funds_meter_and_worker_collects_after_client_departure partial_fill_reopens_both_assets_and_spends_each_after_restart two_output_host_debits_fee_and_checks_both_leaves_before_mutating	light	-	-
+census	dreggference-sdk	test:joinsplit_discovery	-	naming_v3_golden_pair sdk_and_wasm_agree_on_mixed_sender_pair	light	-	-
+census	dreggference-sdk	test:market_delivery	-	courier:: frozen_pickup_preserves_wallet_and_watcher_checks	light	-	-
+census	dreggference-sdk	test:named_invoice	-	a_second_bill_of_the_same_amount_is_another_payment	light	-	-
+census	dreggference-sdk	test:personal_continuation	-	finality::	light	-	-
+census	dreggference-sdk	test:pool5_coreceipt_cancel_litesvm	-	coreceipt_cancel_and_reclaim_standard128	light	-	-
+census	dreggference-sdk	test:pool5_memo_litesvm	-	appends_log_their_leaves_and_published_frames_hash_to_their_memo	light	-	-
+census	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	joinsplit_d12_banked joinsplit_d12_flat rfq::	light	-	-
+census	dreggference-sdk	test:solana_origin	-	competing_at_deadline finality:: open_solver_or_timeout	light	-	-
+census	dreggference-sdk	test:stage_packets	-	compact_prelude_grows_the_full_stage_before_freezing_only_the_prefix extra_write_uses_packet_slack packets_of_three_proof_sizes stage_boundaries_and_growth verifying_key_packets	light	-	-
+census	dreggference-sdk	test:uniform_meter	-	distinct_rate_and_state_addresses	light	-	-
