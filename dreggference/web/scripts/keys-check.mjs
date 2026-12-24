@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Nobody loses the key of their wallet, in Chromium, on a site with two networks (Devnet, whose accounts are under one-time keys, and the Playground):
+//   no page takes it out of the browser before it has shown its recovery code and was told that the visitor has it; the code brings the account back; and a wallet that does not open
+//   is not written over by a new one.
+//   node scripts/keys-check.mjs https://HOST [directory for screenshots]
+// Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed. It opens an account at each of two widths, so it takes two of the three requests to the faucet that an address has in a day.
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
+
+const [site, shots] = process.argv.slice(2);
+if (!site) throw new Error("Name the site.");
+const SITE = site.replace(/\/$/, "");
+if (shots) await mkdir(shots, { recursive: true });
+const b = await chromium.launch(), t0 = Date.now();
+await Promise.all([390, 1280].map(async w => { const c = await b.newContext({ viewport: { width: w, height: 820 } }); c.setDefaultTimeout(15000);
+  const p = await c.newPage(), say = s => console.log(((Date.now() - t0) / 1000).toFixed(1).padStart(5), w, s); p.on("pageerror", e => say("THROWN " + e)); p.on("console", m => m.type() === "error" && !/WebSocket/.test(m.text()) && say(m.text()));
+  const key = () => p.evaluate(() => localStorage["solana2-cipherclerk/2/vault"]), press = n => p.getByRole("button", { name: n, exact: true }).click(), shot = async n => { if (shots) await p.screenshot({ path: join(shots, `${w}-${n}.png`), fullPage: true }); };
+  await p.goto(SITE + "/#/"); await press("Open an account here"); await p.getByRole("button", { name: "Withdraw" }).waitFor({ timeout: 40000 }); const mine = await key(); assert(mine); say("an account on Devnet, without a Solana wallet");
+  await Promise.all([p.waitForEvent("load"), p.locator(".which select").selectOption({ label: "Playground" })]); await p.getByRole("link", { name: /^Your wallet/ }).waitFor();
+  assert.equal(await p.locator("header").getByRole("button").count(), 0, "nothing in the header takes a key away"); await p.getByRole("link", { name: /^Your wallet/ }).click(); await p.getByRole("heading", { level: 1, name: "Your wallet" }).waitFor();
+  await press("Sign out of this browser"); await p.locator("p.code").waitFor(); const code = (await p.locator("p.code").innerText()).trim(); assert.match(code, /^([0-9a-f]{6}-){11}[0-9a-f]{6}$/);
+  await p.getByText("for Solana² Devnet and Playground").waitFor(); assert(await p.getByRole("button", { name: "Sign out", exact: true }).isDisabled()); await shot("asks"); assert.equal(await key(), mine); say("it names both networks, shows the code, and waits for a yes");
+  await p.getByLabel("I have saved the recovery code").check(); await press("Sign out"); await p.getByText("No wallet is open").waitFor(); assert.equal(await key(), undefined); say("out");
+  await p.evaluate(() => { localStorage["solana2/node"] = location.origin + "/node"; }); await p.goto(SITE + "/#/"); await p.reload(); await press("I have a recovery code"); await p.getByLabel("Recovery code").fill(code); await press("Open it"); await p.getByRole("button", { name: "Withdraw" }).waitFor({ timeout: 40000 }); say("the code brings the Devnet account back");
+  // A key made by a Solana wallet for Devnet opens on the Playground as it is.
+  await p.evaluate(async () => { const v = (await (await fetch("/node/network")).json()).ok.vault; localStorage["solana2/signed-for"] = v; localStorage["solana2/node"] = location.origin + "/play/node"; }); const now = await key(); await p.reload(); await p.getByRole("link", { name: /^Your wallet/ }).waitFor(); say("a key that a Solana wallet made for one network is open on the other too");
+  // A wallet that does not open is not replaced.
+  await p.evaluate(() => { localStorage["solana2-cipherclerk/2/network"] = "{"; localStorage["solana2/node"] = location.origin + "/node"; localStorage.removeItem("solana2/signed-for"); }); await p.goto(SITE + "/#/"); await p.reload(); await p.getByRole("button", { name: "Open an account here" }).click(); await p.waitForTimeout(1500); assert.equal(await key(), now, "the key that was here is here"); assert(await p.getByText("Its key is still here").count() > 0); say("a wallet that does not open keeps its key");
+  say("ok"); })); await b.close();
