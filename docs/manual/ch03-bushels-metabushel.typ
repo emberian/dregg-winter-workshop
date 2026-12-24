@@ -220,6 +220,15 @@ measure $m$, at most $floor(m/d)$ can succeed. An ordinary controller
 upgrade can establish a new starting measure. This bounds one descending
 sequence, leaving the cost of processing rejected proposals unbounded.
 
+The measure and the preservation check belong to the receiver's floor
+checker (`measure_of` and `check_preserves`). The two checkers in
+`floor_checker.rs` implement neither, so under them every ratchet is
+refused. The rehearsal below and the lab page bring checkers of their own.
+The lab's looks each table up in a list that the server fills. For the
+circuits of a treasury, `RatchetGate` in `ratchet_floor.rs` proves both
+parts, with the rows as the measure (@ch-zolean). `RatchetOptimize` does
+not use it yet.
+
 === A reservation that can delay installation
 
 A caller may need a handler that a future table will install. With
@@ -241,6 +250,12 @@ availability of the descriptor. It never executes an arbitrary replacement
 method on a suspended stack.
 
 === One proposal, three policies
+
+The code in this rehearsal is four instructions out of a language of five
+(`UpgradeFloor.Code`), run on a tab that is a phase and a budget. The
+theorem is about its interpreter. No theorem yet has this form for the
+compiled circuit of a bushel, and a certified table names the code by its
+hash.
 
 The rehearsal in `scripts/check-funded-upgrade` replaces repeated spend
 with saturating batch subtraction. In the local model, spending eight

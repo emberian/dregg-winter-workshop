@@ -27,6 +27,11 @@ can coincide. Some pairs are never one in an honest instruction, as a claim's va
 * *Addresses* (`Names`). No two of the vaults that there are, or of their records, have one address, and nobody signs for one. It is asked only of the vaults of that life: of all possible ones it would be false.
 * *What else happens* (`Life.other`). An account of the program that has data and lamports keeps its data and has no less. An account without lamports is gone when its transaction ends, so of those nothing is said.
 * *The price of a byte* (`Host.price`). What the runtime says that a byte costs is neither nothing nor more than 2^32 lamports. So an account that the program makes has some, which its records need to stay (`Turn.paid`).
+* *The layout.* All accounts are in one copied buffer (`Flat`, `Whole`). Solana hands them over as regions of their own since `virtual_address_space_adjustments` and `account_data_direct_mapping` (Devnet from slots
+  463,536,000 and 463,968,000, mainnet from 473,472,000 and 473,904,000). So no run on either network today is a step of `Life` until a theorem has a run in the one layout as a run in the other.
+* *The file stays.* Every run is of one file. The program on Devnet has an upgrade authority, one key, and whoever holds it can put another program there. `Life` has no such step.
+* *The name in a new record* (`Turn.made`). What a run makes at the address of a record has that record's name. The program makes each record at the address that its name and seeds give, so another
+  name there would be two lists of seeds with one address. That is a fact about the program and about hashing, though it stands among those of the runtime, and is not proved.
 * *The certifier's word* (`Turn.certified`). Where a vault names no step ledger, the header that was certified is of some list of exits. L1 has nothing else to compare its root with.
 * *Time.* The slot is below 2^62, and the program ran fewer than 2^36 times.
 
@@ -36,8 +41,10 @@ account in the vault's ledger. That could not be proved of the program as it was
 Two things that an earlier statement took for granted of the records were false of some real lives until `a563eb1de`, and the theorem said nothing of those: the 2,048 places around an instance's, once an account had come home out of it, and the count of
 what left a place whose own account was paid. The program was right in both.
 
-**2. Safety is refinement to a ledger that has nothing but balances.** `SolanaSquaredIdeal`, about `apply`, the ledger's kernel, whose `Action`s are all that a batch can do. `every_run_is_ideal`: any
-actions, by anybody, in any order. An address has less after an action only if whoever has it agreed to that action, and of each asset nothing is made or lost but by what crosses.
+**2. Safety, seen from an address.** `SolanaSquaredIdeal`, about `apply`, the ledger's kernel, whose `Action`s are all that a batch can do. `every_run_is_ideal`: any
+actions, by anybody, in any order. A key's account has less after an action only by a proof under its key about that action. A Solana account has less only by a run of Solana's programs that was shown and wrote it
+(`Agreed.program`): that is not yet its holder's signature. For a message that an entry of the queue ordered, the vault asks the signers when it is posted, and no theorem says so. Of each asset nothing is made or lost but by
+what crosses. This is an invariant of every step of `apply`. `Ideal` has no steps of its own that `apply` would be shown to follow.
 `an_address_names_its_key`: the key of an account came by consents from the key that its address is the hash of. Below it are the step book (`Sound`, `Refine`) and L1's check of its proof
 (`SolanaSquaredTop.settled_batch_is_the_runtimes`), which have a settled batch as a run of `apply`; `settled_batch_is_ideal` puts them together.
 
@@ -78,14 +85,16 @@ function does. There is no model for the search. `Ledger` steps by `apply`. `Vau
 | both vaults to their end (`ClosedWorld/Ends`), over the kernel's ledger and an instance on it: people send, post, pay and take out, an account crosses, goes on into the instance and comes home by every way; and what pays a plain address (a reclaim, a claim, a landing, a deposit's record closed, an escape, a way home) with each of its accounts another. In each state a copy is frozen and drained, and everybody must have what is due. **Left out:** wrong accounts in the other instructions, among them deposits, messages, settling, opening and handing over; every holder with a key, so one-time and Ed25519 consents, notes, treasuries and accounts not made yet; sealed entries and bonds. Every payment is of one lamport, every proof counts as good, and the vault settles for that moment as one without a committee | nothing, in 415 random lives of 7,352 steps in all. Each of three faults planted in the Lean program is found within a minute |
 | an agent without a key (`SovereignAgent.step`), among people who write, pay, cut, crank, collect, answer its calls and wait | nothing in the rule in 5 actions, with a mind of each kind and with one that asks for a call twice; a run for each of eight planted faults (`veil/ClosedWorld/SovereignAgent.lean`) |
 
-A search finds things. That it found nothing says nothing of what is deeper, or of actions it was not given.
+A search finds things. That it found nothing says nothing of what is deeper, or of actions it was not given. The search of whole lives was not given much of what a stranger can send: one set of terms (window 50, gap 1, lease 100, wind
+10), amounts of one lamport, a ledger that takes every proof, no committee, no stakers, tokens, orders or keys, and another account in place of the right one only where the vault pays out.
 
 Veil's generator of verification conditions was not used: it reads the bodies of actions in Veil's language, so the system would have to be written again there and proved equal to this one. The proofs here are by
 hand over the definitions, and the handlers' by running the program's text on symbols (`Vault/Trace`).
 
 ## What no statement covers
 
-* **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. Its instructions that Lean does not have are `INVOKE`, `READ`, `RUN_*`,
+* **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. It runs against the build that is deployed for all but `TAKE`, by which a batch settles on a
+  last proof: only the Rust program built with `last-proof` has that. How a batch's proof is checked on Devnet (`CHECK_*`) is not compared, for the Lean program does not have it. Its instructions that Lean does not have are `INVOKE`, `READ`, `RUN_*`,
   `CHECK_OPEN`/`WRITE`/`CRANK`, `CLAIMS_*`, `MOVER` and those of tokens. `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
 * **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that nobody but the owner writes an account, as a premise of `Lives`. The second is a theorem of
   the runtime's specification (`Svm.SlotBank.commit_changed`) that is not joined to it.

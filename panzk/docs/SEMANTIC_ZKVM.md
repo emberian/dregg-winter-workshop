@@ -1,5 +1,11 @@
 # The semantic zkVM
 
+*History: the design and the first slice, of early December 2026. The Rust prover of `ProgramBundle` programs that it
+describes (`System`, `CompiledZkvmProgram`, `app_glue.rs`, `angelic_cert.rs`, `zero_copy_parser.rs`, `crates/panzk-app-glue`)
+was replaced by `sem_vm` and is gone, and its measurements are of constructions that nobody can run at this commit. What is
+there now is in the [README](../README.md) and in chapter 6 of the [Manual](../../docs/manual/dregg-manual.pdf). The Lean of
+sections 1, 4, 5 and 9 is still in `lean/PanZk`.*
+
 A zkVM usually proves a CPU: a program counter, a fetch/decode table, a register file, and a
 memory argument, with the source program reduced to an instruction trace. The machine described
 here has none of the first three. Its instruction set is the *semantics of the source language*:

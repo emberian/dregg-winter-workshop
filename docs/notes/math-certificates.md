@@ -57,8 +57,9 @@ every non-dominated receipt. Give it `PANZK_CHECKS` (default 1000) and
 
 ## First race
 
-Single runs, arm64 macOS, two workers, Everyday80, fresh proving
-randomness. These are alternative derivations and capacities for the same
+Single runs of 2026-12-15, arm64 macOS, two workers, Everyday80, fresh
+proving randomness, on the books of that day (conversion has since become
+typed, and the runs were not repeated). These are alternative derivations and capacities for the same
 claim within each group. Absolute times and winners can vary.
 
 | Claim and candidate | Production | Median check | Complete bytes |
