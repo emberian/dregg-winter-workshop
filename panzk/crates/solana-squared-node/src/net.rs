@@ -214,8 +214,23 @@ fn core_loop(core: &mut NodeCore, fx: &mut Effects, rx: &mut mpsc::Receiver<Core
     }
 }
 
-fn thread(name: String, f: impl FnOnce() + Send + 'static) -> Result<std::thread::JoinHandle<()>, String> {
-    std::thread::Builder::new().name(name).stack_size(64 << 20).spawn(f).map_err(|e| format!("a thread: {e}"))
+/// Tells that a thread is over, however it ends.
+struct Ended(Arc<watch::Sender<bool>>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// A thread that the node cannot do its work without: when it ends, the node has.
+fn thread(name: &str, ended: &Arc<watch::Sender<bool>>, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    let ended = Ended(ended.clone());
+    let run = move || {
+        let _ended = ended;
+        f();
+    };
+    std::thread::Builder::new().name(name.into()).stack_size(64 << 20).spawn(run).map(drop).map_err(|e| format!("a thread: {e}"))
 }
 
 // --- L1 ---
@@ -1412,11 +1427,14 @@ pub struct Daemon {
     stop: watch::Sender<bool>,
     core: mpsc::Sender<CoreCmd>,
     ended: watch::Receiver<bool>,
+    /// The state machine's thread is over, and its log is another's to open.
+    closed: watch::Receiver<bool>,
     tasks: JoinSet<()>,
 }
 
 impl Daemon {
-    /// Until the state machine's thread ends, which it does by itself only on a panic.
+    /// Until one of the node's threads ends, which each does by itself only on a panic: the state machine's, L1's, or one that proves or makes keys. Without any of them the
+    /// node would answer and do nothing.
     pub async fn ended(&mut self) {
         set(&mut self.ended).await;
     }
@@ -1425,19 +1443,10 @@ impl Daemon {
         self.stop.send_replace(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             let _ = self.core.send(CoreCmd::Stop).await;
-            self.ended().await;
+            set(&mut self.closed).await;
         })
         .await;
         let _ = tokio::time::timeout(Duration::from_secs(3), async { while self.tasks.join_next().await.is_some() {} }).await;
-    }
-}
-
-/// Tells that the state machine's thread is over, however it ends.
-struct Ended(watch::Sender<bool>);
-
-impl Drop for Ended {
-    fn drop(&mut self) {
-        self.0.send_replace(true);
     }
 }
 
@@ -1472,6 +1481,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (ws, _) = broadcast::channel(4_096);
     let (stop, stopping) = watch::channel(false);
     let (ended_tx, ended) = watch::channel(false);
+    let ended_tx = Arc::new(ended_tx);
+    let (closed_tx, closed) = watch::channel(false);
     let (l1_tx, l1_rx) = std_mpsc::channel();
     let (prover_tx, prover_rx) = std_mpsc::channel::<ProverJob>();
     let (slots_tx, slots_rx) = std_mpsc::channel::<Box<Making>>();
@@ -1486,8 +1497,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let queues: Arc<Mutex<HashMap<PeerId, mpsc::Sender<WireMsg>>>> = Arc::default();
     let core_queues = queues.clone();
     let (go_tx, go) = std_mpsc::channel::<()>();
-    thread(format!("ssq-{}", role.as_str()), move || {
-        let _ended = Ended(ended_tx);
+    thread(&format!("ssq-{}", role.as_str()), &ended_tx, move || {
+        let _closed = Ended(Arc::new(closed_tx));
         let mut core = match NodeCore::open(&core_cfg, &core_manifest) {
             Ok(c) => c,
             Err(e) => return drop(ready_tx.send(Err(e))),
@@ -1533,7 +1544,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let l1_watch = Arc::new(L1Watch::new(looks));
     let watching = l1_watch.clone();
     let (made_tx, made) = oneshot::channel();
-    thread("ssq-l1".into(), move || {
+    thread("ssq-l1", &ended_tx, move || {
         let operator = l1_cfg.secret_key_file.as_deref().filter(|_| role == RoleKind::Sequencer);
         match SolanaRpcL1Client::from_manifest(&l1_manifest, l1_cfg.payer_key_file.as_deref(), operator) {
             Ok(client) => {
@@ -1549,7 +1560,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     }
 
     let (gpu, profile, prover_id, prover_core) = (cfg.gpu, manifest.bin_profile(), cfg.prover_id.unwrap_or(0), core_tx.clone());
-    thread("ssq-prover".into(), move || {
+    thread("ssq-prover", &ended_tx, move || {
         while let Ok(job) = prover_rx.recv() {
             match execute_prover_job(&job, profile, prover_id, gpu) {
                 Ok(out) => {
@@ -1565,7 +1576,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
 
     // A member's keys of the epoch that comes.
     let keys_core = core_tx.clone();
-    thread("ssq-keys".into(), move || {
+    thread("ssq-keys", &ended_tx, move || {
         while let Ok(job) = keys_rx.recv() {
             // It asks once, so an error, of the disk that has the secret, is tried again.
             let keys = loop {
@@ -1586,7 +1597,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
 
     // The proofs of the slots a producer wins, which nobody else may make.
     let slot_core = core_tx.clone();
-    thread("ssq-slots".into(), move || {
+    thread("ssq-slots", &ended_tx, move || {
         while let Ok(m) = slots_rx.recv() {
             let done = NodeIn::SlotProved { seq: m.seq, slot: m.slot(), proof: m.prove() };
             if slot_core.blocking_send(CoreCmd::Event(done)).is_err() {
@@ -1635,7 +1646,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         });
     }
     tasks.spawn(accept_loop(listener, server, stopping));
-    Ok(Daemon { addr, onion_addr, stop, core: core_tx, ended, tasks })
+    Ok(Daemon { addr, onion_addr, stop, core: core_tx, ended, closed, tasks })
 }
 
 async fn stop_signal() -> Result<(), String> {
@@ -1652,7 +1663,7 @@ async fn stop_signal() -> Result<(), String> {
     tokio::signal::ctrl_c().await.map_err(|e| e.to_string())
 }
 
-/// Run a node until `SIGINT` or `SIGTERM`. An error when its state machine ends before that: what it promised is in its log, and it
+/// Run a node until `SIGINT` or `SIGTERM`. An error when one of its threads ends before that: what it promised is in its log, and it
 /// can be started again.
 pub async fn run_daemon(role_cfg: RoleConfig, manifest: NetworkManifest) -> Result<(), String> {
     let role = role_cfg.role.as_str();
@@ -1668,6 +1679,26 @@ pub async fn run_daemon(role_cfg: RoleConfig, manifest: NetworkManifest) -> Resu
             node.shutdown().await;
             Ok(())
         }
-        () = node.ended() => Err(format!("the {role}'s state machine ended")),
+        () = node.ended() => Err(format!("a thread of the {role} ended, which the log says more of: it has to be started again")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node whose prover, or whoever makes its keys or its slots, is gone answers everything and does nothing. So a thread that panics ends the node, and whoever runs it starts it again.
+    #[test]
+    fn a_thread_that_panics_is_the_nodes_end() {
+        let (tx, ended) = watch::channel(false);
+        let tx = Arc::new(tx);
+        let (go, goes) = std_mpsc::channel::<()>();
+        thread("works", &tx, move || { let _ = goes.recv(); }).unwrap();
+        assert!(!*ended.borrow());
+        thread("panics", &tx, || panic!("a proof that cannot be made")).unwrap();
+        let mut waits = ended.clone();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), set(&mut waits)).await }).expect("the other thread still runs, and the node has ended");
+        drop(go);
     }
 }
