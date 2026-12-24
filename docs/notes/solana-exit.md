@@ -1,5 +1,7 @@
 # Paying a named ETH recipient from Solana
 
+**Retired, 2026-12-22.** The site and the relays that this describes are wound down ([Ethereum](sepolia-winddown-2026-12-22.md), [Solana](devnet-reclaim-2026-12-22.md)). What still runs is the local rehearsal of the tests.
+
 The local rehearsal
 funds a fresh order before the solver pays ETH. The recipient closes the
 browser before the fill. A new browser context withdraws the **actual**

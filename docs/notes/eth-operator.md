@@ -1,5 +1,7 @@
 # ETH settlement for encrypted Bonsai
 
+**Retired, 2026-12-22.** The Ethereum Sepolia service that this describes is wound down ([record](sepolia-winddown-2026-12-22.md)): its workers are stopped and its unit files are deleted. **Send nothing to its contracts.** They are still on chain and still take deposits. No worker watches the escrow, so ETH locked there buys nothing and comes back only when the lease expires; the payment vault gives nothing back at all.
+
 This guide covers the existing WebSocket supervisor. The
 [native conditional service](conditional-projection.md) has its own
 Rust host and a separate local Anvil directory. Never share a signer

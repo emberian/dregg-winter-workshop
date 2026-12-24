@@ -1,5 +1,7 @@
 # Buying a verified Bonsai pass from a native wallet
 
+**Retired, 2026-12-22.** The Solana Devnet pool that this pays from is closed ([record](devnet-reclaim-2026-12-22.md)) and no worker serves it.
+
 The [paid-inference binary](../../dreggference/crates/dreggference-node/src/bin/paid-inference.rs) runs a native buyer, local Lair controller and worker in one process. It requires the registered Ternary-Bonsai-2-2B PTQ1_0 GGUF. The worker generates a proof and the buyer independently replays each sampled token before releasing a cumulative PayWord frame. The wallet must separately fund a real Pool5 channel on a non-mainnet network. This binary only reads RPC accounts. It cannot sign, submit, settle or refund a transaction.
 
 ## Commands

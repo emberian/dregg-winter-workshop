@@ -1,5 +1,7 @@
 # Funding and collecting a confidential Bonsai tab
 
+**Retired, 2026-12-22.** The Solana Devnet pool that this pays from is closed ([record](devnet-reclaim-2026-12-22.md)) and no worker serves it.
+
 The [native buyer](buy-confidential.md) makes **one public deposit per lease**
 on Solana Devnet. A lease reserves one to four paid tokens at four lamports
 each. Transaction fees and any initial vault rent are extra. The

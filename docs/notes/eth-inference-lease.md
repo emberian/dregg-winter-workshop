@@ -1,5 +1,7 @@
 # Paying for confidential inference with ETH
 
+**Retired, 2026-12-22.** The Ethereum Sepolia service that this describes is wound down ([record](sepolia-winddown-2026-12-22.md)): its workers are stopped and its unit files are deleted. **Send nothing to its contracts.** They are still on chain and still take deposits. No worker watches the escrow, so ETH locked there buys nothing and comes back only when the lease expires; the payment vault gives nothing back at all.
+
 The buyer verifies encrypted projections locally and sends a cumulative
 108-byte DTIK after each group of 24 accepted projections. Four groups pay
 for a token. A lease reserves 4, 8, 12 or 16 ticks. A partial token can

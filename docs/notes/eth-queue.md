@@ -1,5 +1,7 @@
 # Can another Sepolia buyer use the GPU during settlement?
 
+**Retired, 2026-12-22.** The Ethereum Sepolia service that this describes is wound down ([record](sepolia-winddown-2026-12-22.md)): its workers are stopped and its unit files are deleted. **Send nothing to its contracts.** They are still on chain and still take deposits. No worker watches the escrow, so ETH locked there buys nothing and comes back only when the lease expires; the payment vault gives nothing back at all.
+
 The December 16 one-token run started about 11 seconds after the
 [deposit](https://sepolia.etherscan.io/tx/0x910581d7aa5469d48c272197332280c18254404fa85932dd6a16125ee2a92b41).
 The [collection](https://sepolia.etherscan.io/tx/0x3d5cda18334c1dd1f5df5d55dfe5a3aec9d308c831091b64f4171c661e48e383)

@@ -15,7 +15,22 @@ async function main() {
     ".css": "text/css",
     ".wasm": "application/wasm",
   };
+  // A validator that holds one account of `CORE`: a ProtocolConfig of the version before this tree's.
+  const CORE = "11111111111111111111111111111112";
+  const old = Buffer.alloc(178);
+  old.write("DRGCONF4");
+  const answers = {
+    getGenesisHash: () => "GH7ome3EiwEr7tu9JuTh2dpYWBJK3z69Xm1ZE3MEE6JC",
+    getSlot: () => 7,
+    getProgramAccounts: ([program]) => program === CORE ? [{ pubkey: "SysvarC1ock11111111111111111111111111111111", account: { data: [old.toString("base64"), "base64"] } }] : [],
+  };
   const server = http.createServer(async (req, res) => {
+    if (req.method === "POST") {
+      let body = "";
+      for await (const part of req) body += part;
+      const { id, method, params } = JSON.parse(body);
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result: answers[method](params) }));
+    }
     const url = new URL(req.url, "http://localhost");
     const file = path.resolve(root, "." + (url.pathname === "/" ? "/index.html" : url.pathname));
     if (!file.startsWith(root + path.sep)) return res.writeHead(403).end();
@@ -38,7 +53,7 @@ async function main() {
       if (msg.type() === "error") errors.push(msg.text());
     });
 
-    // 1. HTTP check of all four tabs, the JS Keccak-256 known answers, and a read-only Devnet fetch.
+    // 1. HTTP check of all four tabs, the JS Keccak-256 known answers, and a fetch from a validator.
     await page.goto("http://127.0.0.1:" + server.address().port);
     await page.waitForFunction(() => document.querySelector("#tk-verdict-title").textContent.startsWith("VERIFIED"));
 
@@ -93,16 +108,19 @@ async function main() {
     assert.equal(kat.accrued, "7");
     assert.deepEqual(kat.checkpoints, [1808, 5904, 10000]);
 
-    // Prefilled Devnet program IDs, finalized tx links, and a read-only Devnet RPC fetch.
-    assert.equal(await page.locator("#prog-core").inputValue(), "Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En");
-    assert.equal(await page.locator("#prog-col").inputValue(), "CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4");
+    // No program is offered, since none is deployed. Accounts are read of the one that is named, and one of another layout is not decoded.
+    for (const id of ["#prog-core", "#prog-col"]) assert.equal(await page.locator(id).inputValue(), "");
     assert.match(await page.locator("#devnet-tx-links").innerText(), /BOND_OPERATOR/);
+    await page.locator("#rpc-url").fill("http://127.0.0.1:" + server.address().port);
+    await page.locator("#btn-query-rpc").click();
+    await page.waitForFunction(() => document.querySelector("#rpc-status-text").textContent.includes("Enter deployed Program ID"));
+    await page.locator("#prog-core").fill(CORE);
     await page.locator("#btn-query-rpc").click();
     await page.waitForFunction(
       () => document.querySelector("#rpc-status-text").textContent.includes("Live RPC sync complete"),
       { timeout: 20000 }
     );
-    assert.match(await page.locator("#rpc-account-log").innerText(), /DRGCONF4 178 B \(this tree's DRGCONF5 ProtocolConfig is 174 B\)/);
+    assert.match(await page.locator("#rpc-account-log").innerText(), /1 account[\s\S]*DRGCONF4 178 B \(this tree's DRGCONF5 ProtocolConfig is 174 B\)/);
 
     // Tab 1: claim split, tick tamper rejection, and a signed OPEN_PQ_TAB tx preview.
     await page.locator("#btn-pay-sol").click();

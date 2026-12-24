@@ -1,36 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Static data for the dreggference explorer: Devnet addresses, compute-unit figures with their
+// Static data for the dreggference explorer: compute-unit figures with their
 // sources, the PayWord known-answer chain, stream profiles, and the Lean module inventory.
 // A `null` compute-unit figure renders as "not yet measured".
 window.DREGG_FIXTURES = {
+  // Transactions of an earlier build, whose programs were closed on 2026-12-22.
   devnet: {
-    rpcUrl: "https://api.devnet.solana.com",
-    coreProgramId: "Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En",
-    courtProgramId: "CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4",
     txs: [
       { label: "INIT_CONFIG", sig: "V28ikbsMgR3DXr2UeSq9vqnFB3YEtFukonQHUPYznTbJLU6hF4rmK5uL3uqkvfmdFkv3HB3wpoJgx47v2MDJLHD", cu: 11069, note: "ProtocolConfig" },
       { label: "REGISTER_MODEL", sig: "4ySFtULDSaKW2ZypmjzMzmWoNMUV182QPmir68DvcgRMAcPTgLabB2w4pAGZzen7qxskTXUm5rMBrSada3BCUWyU", cu: 11083, note: "ModelManifest with num_layers = 2" },
       { label: "BOND_OPERATOR", sig: "3F2F8w2VEwcSJFyxLgq4ZniLuiuiBswdkVJw72Xe8RMhH2hMmtwwhDBjJkQYU3SDcUrQreG8T57SRhFb83UWyFoo", cu: 18837, note: "Token-2022 $DREGG operator bond" },
     ],
   },
-  // The binaries that ran at these Devnet addresses until they were closed; they are not builds of this tree.
+  // That build. It had neither the DRGTAB01 instructions nor the Dispute58 court.
   programs: [
-    {
-      name: "dreggference-program",
-      programId: "Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En",
-      artifact: "dreggference_program.so",
-      bytes: 149624,
-      sha256: "86a91a428b3a16a0b6d26ccbf56251279b8a05ac408c74989facbcadcb67c7d7",
-      rentSol: "0.385727275 SOL (Devnet)",
-    },
-    {
-      name: "dreggference-col-dispute",
-      programId: "CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4",
-      artifact: "dreggference_col_dispute.so",
-      bytes: 41824,
-      sha256: "5b8370758573ece67b3563d373b01ea3acbd53d5677027e0d1f245c3e51af067",
-      rentSol: "0.108142275 SOL (Devnet)",
-    },
+    { name: "dreggference-program", bytes: 149624, sha256: "86a91a428b3a16a0b6d26ccbf56251279b8a05ac408c74989facbcadcb67c7d7" },
+    { name: "dreggference-col-dispute", bytes: 41824, sha256: "5b8370758573ece67b3563d373b01ea3acbd53d5677027e0d1f245c3e51af067" },
   ],
   // Same rows and sources as docs/CU_BENCHMARKS.md.
   cu: [
@@ -89,6 +73,5 @@ window.DREGG_FIXTURES = {
     { file: "lean/Dreggference/TabEscrow.lean", proves: "DRGTAB01 escrow state machine" },
     { file: "lean/Dreggference/Manifest.lean", proves: "ModelManifest Merkle binding" },
     { file: "lean/Dreggference/ColDispute.lean", proves: "Dispute58 column court arithmetic and Ed448 slashing bounds" },
-    { file: "lean/Dreggference/EnclaveQuorum.lean", proves: "Attested shard quorum: measurement pinning, failure-domain caps, unique decoding" },
   ],
 };
