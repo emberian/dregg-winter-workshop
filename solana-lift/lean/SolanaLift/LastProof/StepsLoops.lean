@@ -37,10 +37,10 @@ theorem toNat_dec {w : UInt64} (h : 1 ≤ w.toNat) : (w + 0xffffffffffffffff).to
   have := w.toNat_lt
   omega
 
-theorem adr_add (x y : Nat) : adr (x + y) = adr x + adr y := UInt64.ofNat_add x y
+theorem adr_plus (x y : Nat) : adr (x + y) = adr x + adr y := UInt64.ofNat_add x y
 
 theorem adr_step (x k : Nat) : adr (x + 24 * k) + 24 = adr (x + 24 * (k + 1)) := by
-  rw [show x + 24 * (k + 1) = x + 24 * k + 24 by omega, adr_add (x + 24 * k) 24]
+  rw [show x + 24 * (k + 1) = x + 24 * k + 24 by omega, adr_plus (x + 24 * k) 24]
   rfl
 
 /-- A loop that goes on, read by an invariant: each round from a state where `I` holds ends where `Q` holds if the loop ends there, and
@@ -707,7 +707,7 @@ theorem progTab_false (X : Nat → Ext) : ∀ n j, j < 2 ^ n → progTab false X
 
 /-! ## Frames of the tables -/
 
-theorem adr_sum (x y z : Nat) (h : x + y = z) : adr x + adr y = adr z := by rw [← adr_add, h]
+theorem adr_sum (x y z : Nat) (h : x + y = z) : adr x + adr y = adr z := by rw [← adr_plus, h]
 
 theorem keeps_put64 {M b : Bytes} {out : UInt64 → Prop} (K : Keeps M b out) {S : UInt64} (v : UInt64)
     (h1 : 0x200000000 ≤ S.toNat) (h2 : S.toNat + 8 ≤ 0x300000000) : Keeps M (put64 b S v) out :=
@@ -719,7 +719,7 @@ theorem within_entry {t N j : Nat} {z : UInt64} (hz : ¬ Within t N z) (hj : 24 
   intro h
   apply hz
   unfold Within
-  have e : z - adr t = (z - adr (t + 24 * j)) + adr (24 * j) := by rw [adr_add]; grind
+  have e : z - adr t = (z - adr (t + 24 * j)) + adr (24 * j) := by rw [adr_plus]; grind
   have h' := UInt64.lt_iff_toNat_lt.mp h
   simp only [UInt64.reduceToNat] at h'
   rw [e, UInt64.toNat_add, toNat_adr (a := 24 * j) (by omega)]
@@ -1025,7 +1025,7 @@ theorem table_spec {fs : List Code} (F : HasField fs) (eq : Bool) {f : Nat} (hf 
       rw [b0]; exact keeps_put64 (keeps_put64 uK _ (by omega) (by omega)) _ (by omega) (by omega)
     obtain ⟨y6, y7, y8, y9, y10, yT, yK⟩ := inner i hi w0 y _ hin w06 w07 w08 w010 w0S w0T w0K
     have z6 : u'.reg 6 = adr t := by
-      rw [eu']; asm [sub_next]; rw [y6, y8, adr_add, UInt64.add_sub_cancel]
+      rw [eu']; asm [sub_next]; rw [y6, y8, adr_plus, UInt64.add_sub_cancel]
     have z7 : u'.reg 7 = adr (x + 24 * (i + 1)) := by rw [eu']; asm [sub_next]; rw [y7, adr_step]
     have z8 : u'.reg 8 = adr (24 * 2 ^ (i + 1)) := by rw [eu']; asm [sub_next]; rw [y8]; exact adr_sum _ _ _ (by omega)
     have z9 : (u'.reg 9).toNat = count - i - 1 := by
