@@ -550,7 +550,9 @@ impl DpwPackedGpuConfig {
             ));
         }
         if self.expected_mldsa44_pk_hash == Some([0u8; 32]) {
-            return Err(client_err("operator ML-DSA-44 pin must be nonzero"));
+            return Err(client_err(
+                "worker operator has no on-chain ML-DSA-44 pin: its receipts cannot open a bond dispute",
+            ));
         }
         Ok(())
     }
@@ -1309,11 +1311,6 @@ impl DpwPackedGpuClient {
             return Err(client_err("DPW1 worker HELLO ML-DSA-44 key does not hash to its announced pin"));
         }
         if let Some(pin) = cfg.expected_mldsa44_pk_hash {
-            if pin == [0u8; 32] {
-                return Err(client_err(
-                    "worker operator has no on-chain ML-DSA-44 pin: its receipts cannot open a bond dispute",
-                ));
-            }
             if pin != mldsa44_pk_hash {
                 return Err(client_err(
                     "DPW1 worker ML-DSA-44 key does not match its operator's on-chain pin",
@@ -5075,7 +5072,7 @@ mod tests {
             ..DpwPackedGpuConfig::default()
         };
 
-        // 1. Operator pin at HELLO.
+        // 1. Operator pin: a zero one before HELLO, a foreign one at it.
         let e = DpwPackedGpuClient::connect_pinned(&addr, worker_pk, cfg(Some([0u8; 32]))).err().unwrap();
         assert!(e.to_string().contains("no on-chain ML-DSA-44 pin"), "{e}");
         let e = DpwPackedGpuClient::connect_pinned(&addr, worker_pk, cfg(Some([1u8; 32]))).err().unwrap();

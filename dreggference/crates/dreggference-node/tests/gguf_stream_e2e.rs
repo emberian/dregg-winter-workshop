@@ -68,7 +68,7 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
     let (worker_lp, mask) = client.stream_params().unwrap().to_layer_and_mask(false).unwrap();
     assert_eq!(worker_lp, loaded.layer, "DRGSKT04 direct layer must match the worker");
     // Ten ticks of 1,000 lamports: the 3,000-lamport prompt costs three.
-    let (mut payer, signer) = common::open_sol_tab(&srv, program_id, worker_kp.pubkey(), 1, 10, 1_000, 0x31);
+    let (mut payer, signer, query_key) = common::open_sol_tab(&srv, program_id, worker_kp.pubkey(), 1, 10, 1_000, 0x31);
     let tab = payer.tab();
     let lp = &loaded.layer;
     let amp = lp.x_abs_max().min(4).max(1) as i8;
@@ -83,6 +83,7 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
     client.stage_ksk_bin(0, &sid, sc.upload(), Some(&bind)).unwrap();
     let x: Vec<i8> = (0..k as usize).map(|i| ((i % (2 * amp as usize + 1)) as i8) - amp).collect();
     let (query, stream_query, pending) = sc.encrypt(lp, &x).unwrap();
+    let qauth = query_key.authorize(seq, &stream_query, sc.upload(), 0, 3_000);
     let (receipt, resp, _) = client
         .query_compact_bin(
             0,
@@ -93,7 +94,7 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
                 min_slot: 0,
                 m_rows: 1,
                 session_id: Some(sid),
-                qauth: None,
+                qauth: Some(qauth),
                 query,
             },
         )

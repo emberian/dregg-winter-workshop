@@ -2,19 +2,22 @@
 //! Shared setup for the node's integration tests: a `DRGTAB01` escrow as `OPEN_PQ_TAB` leaves it
 //! on chain, registered on a running worker, with the payer session that funds it.
 
+pub mod query_key;
+
 use dreggference_node::binwire::SessionSigner;
 use dreggference_node::channel::{PqTabPayer, PqTabTerms};
-use dreggference_node::http_node::WorkerHttpServer;
+use dreggference_node::http_node::{HttpWorkerClient, WorkerHttpServer};
 use dreggference_sdk::pq_tab::pq_tab_pda;
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
 use dreggference_wire::receipt::sha256;
 use dreggference_wire::tab_escrow::{TabEscrow, MIN_CLAIM_GRACE_SLOTS};
 use ed25519_dalek::SigningKey;
+use query_key::QueryKey;
 use solana_address::Address;
 
 /// Open a lamport escrow of `max_ticks * unit_price` from a fresh payer to `worker` for
 /// `model_id` and have `srv` verify its ticks. `salt` separates escrows of one test. Returns the
-/// payer session and the signer of the escrow's session binds.
+/// payer session, the signer of the escrow's session binds and the query key its payer bound.
 pub fn open_sol_tab(
     srv: &WorkerHttpServer,
     program: Address,
@@ -23,7 +26,7 @@ pub fn open_sol_tab(
     max_ticks: u32,
     unit_price: u64,
     salt: u8,
-) -> (PqTabPayer, SessionSigner) {
+) -> (PqTabPayer, SessionSigner, QueryKey) {
     let payer_key = SigningKey::from_bytes(&[salt.wrapping_add(2); 32]);
     let payer = Address::new_from_array(payer_key.verifying_key().to_bytes());
     let terms = PqTabTerms {
@@ -54,5 +57,7 @@ pub fn open_sol_tab(
     let mut data = vec![0u8; TabEscrow::LEN];
     escrow.pack(&mut data).expect("416 B");
     srv.register_tab_escrow(tab, &data).expect("worker accepts its own escrow");
-    (session, SessionSigner::new(tab.to_bytes(), payer_key))
+    let query_key = QueryKey::new(&payer_key, tab.to_bytes());
+    query_key.register(&HttpWorkerClient::new(srv.base_url())).expect("the payer binds its query key");
+    (session, SessionSigner::new(tab.to_bytes(), payer_key), query_key)
 }

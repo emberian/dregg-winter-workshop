@@ -48,6 +48,10 @@ use solana_signer::Signer;
 
 #[path = "bonsai_column/mod.rs"]
 mod bonsai_column;
+#[path = "common/query_key.rs"]
+mod query_key;
+
+use query_key::QueryKey;
 
 fn deploy_so(name: &str) -> PathBuf {
     let var = match name {
@@ -111,14 +115,19 @@ fn register_node_id(chain: &mut LiteSvmChainClient, program_id: &Address, operat
     id.operator_id
 }
 
+/// `owner`'s key as the signer of session binds and query-key bindings.
+fn signing_key(owner: &Keypair) -> SigningKey {
+    SigningKey::from_bytes(&owner.to_bytes()[..32].try_into().unwrap())
+}
+
 /// Signs the session binds of `payer`'s escrow with `owner`, the escrow's on-chain payer.
 fn session_signer(owner: &Keypair, payer: &PqTabPayer) -> SessionSigner {
-    let seed: [u8; 32] = owner.to_bytes()[..32].try_into().unwrap();
-    SessionSigner::new(payer.tab().to_bytes(), SigningKey::from_bytes(&seed))
+    SessionSigner::new(payer.tab().to_bytes(), signing_key(owner))
 }
 
 /// `OPEN_PQ_TAB` on chain from `owner` to the cluster's worker (in `token`, or lamports), then
-/// have `srv` read the new escrow account and verify its ticks. Returns the payer session.
+/// have `srv` read the new escrow account, verify its ticks and bind the query key of its payer.
+/// Returns the payer session and that key.
 fn open_tab(
     c: &mut Cluster,
     srv: &WorkerHttpServer,
@@ -127,7 +136,7 @@ fn open_tab(
     max_ticks: u32,
     unit_price: u64,
     salt: u8,
-) -> PqTabPayer {
+) -> (PqTabPayer, QueryKey) {
     let terms = PqTabTerms {
         nonce: [salt; 32],
         allowance_id: [0x5A; 32],
@@ -154,10 +163,10 @@ fn open_tab(
         .unwrap();
     let account = c.chain.get_account_data(&session.tab()).unwrap().expect("escrow opened");
     srv.register_tab_escrow(session.tab(), &account).unwrap();
-    session
+    let query_key = QueryKey::new(&signing_key(owner), session.tab().to_bytes());
+    query_key.register(&HttpWorkerClient::new(srv.base_url())).unwrap();
+    (session, query_key)
 }
-
-
 
 fn boot_cluster() -> Cluster {
     let mut chain = LiteSvmChainClient::new();
@@ -320,7 +329,7 @@ fn http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery() {
         mint: dregg,
         token_program: tok22,
     };
-    let mut payer = open_tab(&mut c, &srv, &owner, Some((token, owner_ata)), 100, 1_000, 0x31);
+    let (mut payer, query_key) = open_tab(&mut c, &srv, &owner, Some((token, owner_ata)), 100, 1_000, 0x31);
     let tab = payer.tab();
     assert_eq!(c.chain.get_token_balance(&owner_ata).unwrap(), 0);
 
@@ -359,6 +368,7 @@ fn http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery() {
             .map(|k| (((k + prompt_idx as usize * 7) % (2 * amp as usize + 1)) as i8) - amp)
             .collect();
         let (query, stream_query, pending) = sc.encrypt(&lp, &x).unwrap();
+        let qauth = query_key.authorize(seq, &stream_query, sc.upload(), min_slot, 5_000);
         let (receipt, resp, _) = client_http
             .query_compact_bin(
                 0,
@@ -369,7 +379,7 @@ fn http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery() {
                     min_slot,
                     m_rows: 1,
                     session_id: Some(sid),
-                    qauth: None,
+                    qauth: Some(qauth),
                     query,
                 },
             )
@@ -513,7 +523,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
     let owner = Keypair::new();
     c.chain.request_airdrop(&owner.pubkey(), 5_000_000_000).unwrap();
     // OPEN_PQ_TAB in lamports: 100 ticks of 1,000 lamports, three per 3,000-lamport prompt.
-    let mut payer = open_tab(&mut c, &srv, &owner, None, 100, 1_000, 0x42);
+    let (mut payer, query_key) = open_tab(&mut c, &srv, &owner, None, 100, 1_000, 0x42);
     let tab = payer.tab();
     let min_slot = c.chain.get_slot().unwrap();
 
@@ -553,6 +563,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
             .collect();
         let (query, stream_query, pending) = sc.encrypt(lp, &x).unwrap();
 
+        let qauth = query_key.authorize(seq, &stream_query, sc.upload(), min_slot, 3_000);
         let (receipt, resp, wire_bytes) = client
             .query_compact_bin(
                 0,
@@ -563,7 +574,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
                     min_slot,
                     m_rows: 1,
                     session_id: Some(sid),
-                    qauth: None,
+                    qauth: Some(qauth),
                     query,
                 },
             )
@@ -658,7 +669,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         .unwrap();
     assert_eq!(cheat_lp, tier_p_bundle.layer);
     // A second escrow from the same payer to the same operator key, registered on the cheater.
-    let mut tier_p = open_tab(&mut c, &cheat_srv, &owner, None, 100, 1_000, 0x43);
+    let (mut tier_p, query_key_p) = open_tab(&mut c, &cheat_srv, &owner, None, 100, 1_000, 0x43);
     let sc_p = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
     let prepaid = tier_p.prepay(3_000).unwrap();
     for tick in &prepaid {
@@ -672,6 +683,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         .map(|k| (((k * 5) % (2 * amp as usize + 1)) as i8) - amp)
         .collect();
     let (q_p, stream_q_p, pending_p) = sc_p.encrypt(lp, &x_p).unwrap();
+    let qauth_p = query_key_p.authorize(tier_p.next_seq(), &stream_q_p, sc_p.upload(), min_slot, 3_000);
     let (cheat_receipt, cheat_resp, _) = cheat_client
         .query_compact_bin(
             0,
@@ -682,7 +694,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
                 min_slot,
                 m_rows: 1,
                 session_id: Some("tier-p-1".into()),
-                qauth: None,
+                qauth: Some(qauth_p),
                 query: q_p,
             },
         )

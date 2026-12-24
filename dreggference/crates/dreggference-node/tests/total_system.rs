@@ -28,7 +28,10 @@ use dreggference_node::gguf_import::{
     w_matrix_root_from_ptq1_tiles, ImportManifest, GGML_TYPE_F32, GGML_TYPE_PTQ1_0,
 };
 use dreggference_node::inference::{Ptq1MatrixWorker, DEFAULT_DIM_K};
+use dreggference_node::operator_keys::derive_operator_keys_from_keypair;
+use dreggference_sdk::ed448_slash::{node_id_pda, register_node_id_args};
 use dreggference_sdk::pq_tab::pq_tab_pda;
+use dreggference_wire::ed448_slash::OperatorNodeIdentity;
 use dreggference_wire::protocol::{ModelRecord, NATIVE_SOL_MINT};
 use dreggference_wire::receipt::sha256;
 use dreggference_wire::tab_escrow::{TabEscrow, MIN_CLAIM_GRACE_SLOTS};
@@ -268,6 +271,40 @@ fn register_admissible_model(accounts: &Accounts, program: &Address, model_id: u
     accounts.lock().unwrap().insert(pda.to_string(), data);
 }
 
+/// The verified identity `register-node-id` leaves on chain for the keys `serve
+/// --derive-operator-keys` derives from `operator`. A payer pins its receipts' ML-DSA-44 key.
+fn register_node_identity(accounts: &Accounts, program: &Address, operator: &Keypair) {
+    let keys = derive_operator_keys_from_keypair(operator);
+    let args = register_node_id_args(
+        &operator.pubkey(),
+        &keys.ed448,
+        keys.x448_public_key().0,
+        keys.pq_root,
+        keys.mldsa44_pk_hash(),
+    );
+    let (pda, bump) = node_id_pda(program, &operator.pubkey());
+    let identity = OperatorNodeIdentity {
+        operator: operator.pubkey().to_bytes(),
+        operator_id: keys.operator_id().0,
+        ed448_pk: args.ed448_pk,
+        x448_pk: args.x448_pk,
+        pq_root: args.pq_root,
+        verified: 1,
+        bump,
+        mldsa44_pk_hash: args.mldsa44_pk_hash,
+        prev_operator_id: [0; 32],
+        prev_ed448_pk: [0; 57],
+        prev_pq_root: [0; 32],
+        prev_mldsa44_pk_hash: [0; 32],
+        rotated_at_slot: 0,
+        prev_valid_until_slot: 0,
+        generation: 0,
+    };
+    let mut data = vec![0u8; OperatorNodeIdentity::LEN];
+    identity.pack(&mut data).unwrap();
+    accounts.lock().unwrap().insert(pda.to_string(), data);
+}
+
 #[test]
 fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_cheat() {
     let dir = tempfile::tempdir().unwrap();
@@ -282,6 +319,7 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
     let rpc = chain_double(accounts.clone(), program_id);
     // `serve` refuses weights without an admissible on-chain model record committing to them.
     register_admissible_model(&accounts, &program_id, 1, &weights);
+    register_node_identity(&accounts, &program_id, &worker_key);
 
     ok(&[
         "export-sketch",
@@ -295,9 +333,8 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         &path("m.dsketch"),
     ]);
 
-    let serve = |cheat: bool| {
-        let (w, kp) = (path("w.ptq1"), worker_kp.clone());
-        let mut args = vec![
+    let serve_args = |fee_and_keys: &[&str]| -> Vec<String> {
+        [
             "--rpc-url",
             &rpc,
             "--program-id",
@@ -306,18 +343,32 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
             "--listen",
             "127.0.0.1:0",
             "--weights",
-            &w,
+            &path("w.ptq1"),
             "--dim-n",
             "128",
             "--max-rows",
             "2",
             "--keypair",
-            &kp,
-        ];
+            &worker_kp,
+        ]
+        .iter()
+        .chain(fee_and_keys)
+        .map(|a| a.to_string())
+        .collect()
+    };
+    // Without the Ed448 identity its receipts could carry no key a payer pins: a paid worker
+    // refuses to start instead of doing work nobody pays for.
+    let unpinned = serve_args(&[]);
+    let err = fails(&unpinned.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(err.contains("a paid worker signs receipts with the ML-DSA-44 key"), "{err}");
+
+    let serve = |cheat: bool| {
+        let journal = path(if cheat { "cheat.journal" } else { "worker.journal" });
+        let mut args = serve_args(&["--derive-operator-keys", "--ed448-journal", &journal]);
         if cheat {
-            args.extend(["--cheat-cell", "1:7"]);
+            args.extend(["--cheat-cell".to_string(), "1:7".to_string()]);
         }
-        Daemon::spawn(&args)
+        Daemon::spawn(&args.iter().map(String::as_str).collect::<Vec<_>>())
     };
     let worker = serve(false);
 
@@ -452,9 +503,9 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         "1",
     ]);
     assert!(
-        // The zero-credit worker is prepaid; the rejected answer's payment is disputed instead.
+        // The worker extended one query of credit; the refused answer is never paid for.
         err.contains("ALERT: direct check REJECTED")
-            && err.contains("0 sk reads; prepaid answer disputed, sketch retired"),
+            && err.contains("0 sk reads, 0 ticks released, sketch retired"),
         "{err}"
     );
 

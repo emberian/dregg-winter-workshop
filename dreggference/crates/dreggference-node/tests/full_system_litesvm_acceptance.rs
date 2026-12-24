@@ -11,6 +11,8 @@
 mod bonsai_column;
 #[path = "full_system/mod.rs"]
 mod full_system;
+#[path = "common/query_key.rs"]
+mod query_key;
 
 use std::time::Duration;
 
@@ -46,6 +48,7 @@ use dark_pouw::stream_reinspire::ksk_upload_dispute58_root;
 use ed25519_dalek::{Signer as _, SigningKey};
 use full_system::cluster::{Deployment, MODEL_ID, OPERATOR_ED448_SEED};
 use full_system::dpw_hello;
+use query_key::QueryKey;
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
@@ -58,10 +61,14 @@ const WORKER_SLOT_CACHE: Duration = Duration::from_millis(4_200);
 const TAB_EXPIRY_FINALIZE_SLOTS: u64 = 150;
 const TAB_SERVE_MARGIN_SLOTS: u64 = 1_500;
 
+/// `owner`'s key as the signer of session binds and query-key bindings.
+fn signing_key(owner: &Keypair) -> SigningKey {
+    SigningKey::from_bytes(&owner.to_bytes()[..32].try_into().unwrap())
+}
+
 /// Signs the session binds of `payer`'s escrow with `owner`, the escrow's on-chain payer.
 fn session_signer(owner: &Keypair, payer: &PqTabPayer) -> SessionSigner {
-    let seed: [u8; 32] = owner.to_bytes()[..32].try_into().unwrap();
-    SessionSigner::new(payer.tab().to_bytes(), SigningKey::from_bytes(&seed))
+    SessionSigner::new(payer.tab().to_bytes(), signing_key(owner))
 }
 
 fn registered(srv: &WorkerHttpServer, tab: &Address) -> bool {
@@ -69,9 +76,11 @@ fn registered(srv: &WorkerHttpServer, tab: &Address) -> bool {
 }
 
 /// `DRGTAB01` bytes an honest `OPEN_PQ_TAB` would leave for a fresh payer and `nonce`, paying the
-/// deployment's operator, at the payer's canonical escrow address (returned with them).
-fn escrow_bytes_for_fresh_payer(d: &Deployment, nonce: [u8; 32]) -> (Address, Vec<u8>) {
-    let payer = Keypair::new().pubkey();
+/// deployment's operator, at the payer's canonical escrow address (returned with them, after the
+/// payer).
+fn escrow_bytes_for_fresh_payer(d: &Deployment, nonce: [u8; 32]) -> (Keypair, Address, Vec<u8>) {
+    let owner = Keypair::new();
+    let payer = owner.pubkey();
     let session = PqTabPayer::new(
         d.program_id,
         &payer,
@@ -105,13 +114,14 @@ fn escrow_bytes_for_fresh_payer(d: &Deployment, nonce: [u8; 32]) -> (Address, Ve
     );
     let mut data = vec![0u8; TabEscrow::LEN];
     escrow.pack(&mut data).unwrap();
-    (tab, data)
+    (owner, tab, data)
 }
 
 /// Section 3, "Forged escrow": `POST /v1/tab/register` reads the account over RPC and must refuse
 /// escrow-shaped bytes under a foreign owner or at a non-canonical address. Each forgery is
 /// paired with the same bytes made genuine in exactly one respect, which the worker accepts, so
-/// the refusal is attributable to the owner and address checks alone.
+/// the refusal is attributable to the owner and address checks alone. Every registration carries
+/// the query-key binding of the escrow's payer, without which a paid worker reads no account.
 #[test]
 fn forged_escrow_refused_at_http_tab_register() {
     let d = Deployment::boot();
@@ -119,18 +129,21 @@ fn forged_escrow_refused_at_http_tab_register() {
     let client = HttpWorkerClient::new(srv.base_url());
 
     // Foreign owner: valid bytes at the canonical address, owned by another deployed SBF program.
-    let (forged, bytes) = escrow_bytes_for_fresh_payer(&d, [0x44; 32]);
+    let (forged_payer, forged, bytes) = escrow_bytes_for_fresh_payer(&d, [0x44; 32]);
+    let unbound = client.register_tab(forged.as_array()).unwrap_err().to_string();
+    assert!(unbound.contains("401") && unbound.contains("payer-signed QAUTH key binding"), "{unbound}");
+    let forged_key = QueryKey::new(&signing_key(&forged_payer), forged.to_bytes());
     d.rpc.lock().chain.set_raw_account(forged, bytes.clone(), d.court_id).unwrap();
-    let err = client.register_tab(forged.as_array()).unwrap_err().to_string();
+    let err = forged_key.register(&client).unwrap_err().to_string();
     assert!(err.contains("400") && err.contains("not the escrow program"), "{err}");
     assert!(!registered(&srv, &forged));
     // The same bytes at the same address under the escrow program register.
     d.rpc.lock().chain.set_raw_account(forged, bytes, d.program_id).unwrap();
-    client.register_tab(forged.as_array()).unwrap();
+    forged_key.register(&client).unwrap();
     assert!(registered(&srv, &forged));
 
     // Non-canonical address: a real escrow's bytes copied under the escrow program elsewhere.
-    let (_owner, genuine) = d.open_sol_tab(100, 1_000, 10_000, 0x31);
+    let (owner, genuine) = d.open_sol_tab(100, 1_000, 10_000, 0x31);
     let genuine_bytes = d.rpc.lock().chain.get_account_data(&genuine.tab()).unwrap().unwrap();
     let elsewhere = Address::new_unique();
     d.rpc
@@ -138,11 +151,12 @@ fn forged_escrow_refused_at_http_tab_register() {
         .chain
         .set_raw_account(elsewhere, genuine_bytes, d.program_id)
         .unwrap();
-    let err = client.register_tab(elsewhere.as_array()).unwrap_err().to_string();
+    let elsewhere_key = QueryKey::new(&signing_key(&owner), elsewhere.to_bytes());
+    let err = elsewhere_key.register(&client).unwrap_err().to_string();
     assert!(err.contains("400") && err.contains("not the canonical escrow address"), "{err}");
     assert!(!registered(&srv, &elsewhere));
     // The escrow `OPEN_PQ_TAB` actually created registers at its own address.
-    client.register_tab(genuine.tab().as_array()).unwrap();
+    QueryKey::new(&signing_key(&owner), genuine.tab().to_bytes()).register(&client).unwrap();
     assert!(registered(&srv, &genuine.tab()));
 }
 
@@ -156,7 +170,8 @@ fn expired_escrow_refused_at_admit_session_and_charge_tab() {
     let client = HttpWorkerClient::new(srv.base_url());
     let (owner, mut payer) = d.open_sol_tab(100, 1_000, 10_000, 0x52);
     let tab = payer.tab();
-    client.register_tab(tab.as_array()).unwrap();
+    let query_key = QueryKey::new(&signing_key(&owner), tab.to_bytes());
+    query_key.register(&client).unwrap();
 
     let expiry = payer.open_args().expiry_slot;
     let cutoff = expiry + MIN_CLAIM_GRACE_SLOTS + TAB_EXPIRY_FINALIZE_SLOTS - TAB_SERVE_MARGIN_SLOTS;
@@ -188,20 +203,22 @@ fn expired_escrow_refused_at_admit_session_and_charge_tab() {
     let err = stage("past-cutoff", &late, cutoff).unwrap_err().to_string();
     assert!(err.contains("can be claimed only until slot"), "{err}");
 
-    // charge_tab: the session staged in time is not charged or answered.
+    // charge_tab: the session staged in time is not charged or answered, whoever authorizes it.
     let x: Vec<i8> = (0..DEFAULT_DIM_K).map(|k| (k % 5) as i8 - 2).collect();
-    let (query, _stream_query, _pending) = sc.encrypt(&lp, &x).unwrap();
+    let (query, stream_query, _pending) = sc.encrypt(&lp, &x).unwrap();
+    let seq = payer.next_seq();
+    let qauth = query_key.authorize(seq, &stream_query, sc.upload(), cutoff, 5_000);
     let err = client
         .query_compact_bin(
             0,
             &QueryBinReq {
                 tab: tab.to_bytes(),
-                seq: payer.next_seq(),
+                seq,
                 fee: 5_000,
                 min_slot: cutoff,
                 m_rows: 1,
                 session_id: Some("open-window".into()),
-                qauth: None,
+                qauth: Some(qauth),
                 query,
             },
         )
@@ -212,7 +229,7 @@ fn expired_escrow_refused_at_admit_session_and_charge_tab() {
 
 /// Section 3, "Client recourse gate": `DpwPackedGpuClient::attach_tab_payer` refuses to pay a
 /// worker unless the client signs `QAUTH` and pins the operator's on-chain ML-DSA-44 key, before
-/// it sends the worker anything; and an all-zero pin is refused at HELLO. With both present the
+/// it sends the worker anything; and an all-zero pin is refused before HELLO. With both present the
 /// same call reaches the worker's `REGISTER_TAB_VERIFIER`.
 #[test]
 fn client_recourse_gate_refuses_before_any_worker_frame() {

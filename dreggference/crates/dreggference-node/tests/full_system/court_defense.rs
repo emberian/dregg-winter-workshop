@@ -333,7 +333,12 @@ fn packed_batch_case_defended_from_journal_through_every_case_b_round() {
     ] {
         assert!(seen.contains(&round), "the worker answered the round before {round:?}: {seen:?}");
     }
+    // The case leaves the chain with the watcher's last transaction, which it counts afterwards.
     let stats = watcher.stats();
+    while stats.exonerated.load(Ordering::Relaxed) == 0 {
+        assert!(started.elapsed() < COURT_TIMEOUT, "the watcher never counted the case it closed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(stats.exonerated.load(Ordering::Relaxed), 1);
     assert_eq!(stats.slashed.load(Ordering::Relaxed), 0);
     // Collected: RELEASE_BOND_DISPUTE closed the bond record and CLOSE_DISPUTE the case.

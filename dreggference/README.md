@@ -173,10 +173,11 @@ dreggference-node export-sketch --import-dir bonsai2b --model-id 2 --security 80
 # Prebuild the separate packed cache for --packed-gpu 8 --local-cpu-lm-head
 dreggference-node build-dsketch --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --security everyday80 --packed-rows 8 --out bonsai2b.dsketch
 
-# Run a bonded worker (DRGBIN01 + HTTP/1.1 Keep-Alive, optional crash-persistent Ed448 journal)
+# Run a bonded worker (DRGBIN01 + HTTP/1.1 Keep-Alive). Its receipts carry the ML-DSA-44 key of the
+# Ed448 identity `register-node-id --keypair worker.json` put on chain: a paid worker needs both flags
 dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> serve \
   --listen 127.0.0.1:8080 --weights weights.ptq1 --keypair worker.json --security 80 \
-  --ed448-key worker_ed448.key --ed448-journal worker_ed448.journal
+  --derive-operator-keys --ed448-journal worker_ed448.journal
 
 # Zero-weight Tier M (Mobile) or Tier P (Browser) DRGBIN01 b*-only query
 dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> query \

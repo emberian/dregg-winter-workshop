@@ -9929,9 +9929,11 @@ mod tests {
 
     /// Fable #5: one query cannot park `last_seq` near `u64::MAX`, and once the escrow's payer has
     /// bound an Ed448 query key, a query without an authorization under that key is refused
-    /// before it is charged. Only the payer can bind, and a binding cannot be swapped.
+    /// before it is charged. Only the payer can bind, and a binding cannot be swapped. The key opens
+    /// no credit: the second query waits for the tick that pays the first.
     #[test]
     fn seq_jumps_are_bounded_and_a_payer_bound_query_key_is_mandatory() {
+        use dreggference_wire::tab_voucher::CheckpointedTabPayer;
         use ed25519_dalek::Signer as _;
         let (srv, worker_kp) = economics_test_server(7);
         let payer = SigningKey::from_bytes(&[0x61; 32]);
@@ -9942,6 +9944,19 @@ mod tests {
             7,
             5_000,
         );
+        let terms = TabEscrow::unpack(&data).unwrap();
+        let (mut ticks, pay_root) = CheckpointedTabPayer::new(
+            terms.payword_id,
+            terms.allowance_id,
+            terms.chain_id,
+            terms.max_ticks,
+            [0x67; 32],
+        )
+        .unwrap();
+        let data = repack_escrow(&data, |e| {
+            e.pay_root = pay_root;
+            e.last_preimage = pay_root;
+        });
         srv.register_tab_escrow(tab, &data).unwrap();
         let t = tab.to_bytes();
         let fee = 1_000;
@@ -9971,6 +9986,8 @@ mod tests {
         );
         assert_eq!(status(srv.state.charge_tab(&t, 2, fee, None)), "401 Unauthorized");
         assert_eq!(status(srv.state.charge_tab(&t, 2, fee, Some(&other))), "401 Unauthorized");
+        assert_eq!(status(srv.state.charge_tab(&t, 2, fee, Some(&key))), "402 Payment Required");
+        HttpWorkerClient::new(srv.base_url()).pay_tab_tick(&ticks.advance_by(1).unwrap()).unwrap();
         srv.state.charge_tab(&t, 2, fee, Some(&key)).unwrap().unwrap();
     }
 
