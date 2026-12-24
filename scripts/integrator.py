@@ -252,8 +252,11 @@ def step(who, name, cmd, logf, mem, limit, cwd, env=None, slot=None, jobs=8, wei
         doing(who, f"waiting: {free_gb()} GB free on /, floor {floor}")
         time.sleep(60)
     while not FORGE and name == "build" and available_gb() < BUILD_ROOM_GB:
+        BUSY.discard("the build")                    # until it begins, the slow gates do not wait for it
         doing(who, f"waiting for memory to build ({available_gb()} GB available, {BUILD_ROOM_GB} wanted)")
         time.sleep(20)
+    if not FORGE and name == "build":
+        BUSY.add("the build")
     logf.parent.mkdir(parents=True, exist_ok=True)
     inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
              + (f'systemctl {"" if FORGE else "--user "}set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
