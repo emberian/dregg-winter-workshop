@@ -73,8 +73,8 @@ uint64_t add_mod(uint64_t a, uint64_t b) {
     return s >= P ? s - P : s;
 }
 
-uint right_index(uint col, uint kidx) {
-    return (pc.mode & MODE_YTRANS) != 0u ? col * pc.k + kidx : kidx * pc.n + col;
+uint right_index(uint bcol, uint kidx) {
+    return (pc.mode & MODE_YTRANS) != 0u ? bcol * pc.k + kidx : kidx * pc.n + bcol;
 }
 
 void main() {
@@ -95,8 +95,11 @@ void main() {
         ProductAcc p10 = ProductAcc(0UL, 0UL, 0UL);
         ProductAcc p11 = ProductAcc(0UL, 0UL, 0UL);
 
+        // The loader at (x, y) = (kt, lane) fills A's row and B's column number `lane` of the tile, for the K step kt.
+        // Its own output column is another one: `col` counts x.
         if (kt < 2u) {
             uint kidx = kbase + kt;
+            uint bcol = tile_x * 16u + lane;
             uint64_t av0 = 0UL;
             uint64_t bv0 = 0UL;
             uint64_t av1 = 0UL;
@@ -108,8 +111,8 @@ void main() {
                         av1 = a1[row * pc.k + kidx];
                     }
                 }
-                if (col < pc.n) {
-                    uint bidx = right_index(col, kidx);
+                if (bcol < pc.n) {
+                    uint bidx = right_index(bcol, kidx);
                     bv0 = b0[bidx];
                     if (operation != 0u) {
                         bv1 = b1[bidx];
