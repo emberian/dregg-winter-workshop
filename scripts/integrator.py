@@ -24,8 +24,9 @@ Two machines, one script:
   directory) come from the last commit in which it compiled, and the verdict names each substitution.
   After a batch, one of these when it is an hour old: the checks of the standalone workspaces, the wasm crates
   and the odd feature sets.
-* hbox, thread batch: the same for the gates of class heavy, those that need the GPU or a file of hbox's
-  /tank and those that need more memory than forge has. Either machine builds one of its feature sets after a batch.
+* hbox, thread batch: the same for the gates of class heavy, those that need the GPU or data of hbox's
+  /tank (a program of the loop's Lean tree goes to forge with the artifacts) and those that need more memory
+  than forge has. Either machine builds one of its feature sets after a batch.
 * both, slow workers: gates of over 90 seconds and the heavy ones, as memory allows, from hard links to their
   executables and Solana programs, beside the batches.
 * the Mac: carries requests from the bus (`test <crate> [target] <filters...>`, one run in the next batch)
@@ -686,7 +687,8 @@ def emit(commit, long=False):
         ARTS.mkdir(exist_ok=True)
         d.mkdir(parents=True, exist_ok=True)
         lst = d / "outputs"
-        lst.write_text("".join(sorted({o + "\n" for j in jobs for o in j["outputs"].split() if (src / o).exists()})))
+        outs = {o for j in jobs for o in j["outputs"].split()} | {lean_exe_path(*x) for x in gate_lean_exes(src, light=True)}
+        lst.write_text("".join(sorted(o + "\n" for o in outs if (src / o).exists())))
         with stored():
             wrote = len(copy_new(lst, src, ARTS, (S["emitted"] or {}).get("at")))
             (LOOP / "outputs").write_text(lst.read_text())
@@ -1388,7 +1390,7 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
     env = {"RUST_TEST_THREADS": str(at_once or threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
            "CARGO_TARGET_DIR": str(GATE / "target")} | sbf_env(sbf)
-    row = re.sub(r"/home/(ember/mdpool|hbox/lanes)/dww-integ/", f"{ROOT}/", g["env"])
+    row = re.sub(r"/home/(ember/mdpool|hbox/lanes)/dww-integ/", f"{ROOT}/", in_tree(g["env"], src))
     row = row.replace(f"{SBF / 'current'}/", f"{sbf}/")
     env |= dict(x.split("=", 1) for x in shlex.split(row) if "=" in x)
     cmd = "rc=0; " + "".join(f"echo '==== {Path(e).name}'; {shlex.quote(e)} {' '.join(map(shlex.quote, g['filters'].split() + g['args'].split()))} || rc=$?; "
@@ -1568,7 +1570,7 @@ def older(g, commit, behind, outputs, swaps):
     """What a result of this gate at `commit` is not about: what was taken from an older commit among the things it reads.
     A green with such a remark is a green of that mixture and not of the commit, and is counted apart from the greens."""
     said = [f"{n}'s code of {at[:9]}" for n, at in sorted({(n, at) for (p, at), n in swaps.items() if under(p, g["closure"])})]
-    if behind and any(under(o, g["closure"]) for o in outputs):
+    if behind and (lean_exes(g["env"]) or any(under(o, g["closure"]) for o in outputs)):
         said.append(f"artifacts of {behind[:9]}")
     return ", ".join(said)
 
@@ -1629,8 +1631,8 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
 
 
 def for_hbox(g):
-    """It needs hbox's memory, its GPU, its /tank, or for its build the shader compiler that is only there."""
-    return g["class"] == "heavy" or on_gpu(g["line"]) or bool(on_tank(g["env"])) or "vulkan" in g["features"]
+    """It needs hbox's memory, its GPU, data of its /tank, or for its build the shader compiler that is only there."""
+    return g["class"] == "heavy" or on_gpu(g["line"]) or len(on_tank(g["env"])) > len(lean_exes(g["env"])) or "vulkan" in g["features"]
 
 
 def due_set():
@@ -1866,7 +1868,11 @@ def batch(c, wide=None, asked=False, alone=False):
         g["exes"] = [exe[k] for k in ks]
         g["late"] = any(under(o, g["closure"]) for o in late)
         g["older"] = older(g, c, behind, outputs, swaps)
-        used = g["exes"] + [x for x in on_tank(g["env"]) if Path(x).is_file()]
+        lack = [n for p, n in lean_exes(g["env"]) if FORGE and not (src / lean_exe_path(p, n)).is_file()]
+        if lack:
+            record(g, {"status": "no-artifact-yet", "secs": 0, "peak": 0, "log": "", "note": f"hbox has not sent the Lean program {', '.join(lack)}"}, c, bid, None, 0)
+            continue
+        used = g["exes"] + [x for x in (in_tree(x, src) for x in on_tank(g["env"])) if Path(x).is_file()]
         for x in used:
             if x not in shas:
                 shas[x] = file_sha(x)
@@ -2101,16 +2107,29 @@ def on_gpu(line):
 
 
 def on_tank(env):
-    """The variables that are paths of hbox's /tank, as a program of the loop's Lean tree is: forge has no such file.
-    A list of directories that has another beside it is read where it is found."""
+    """The variables that are paths of hbox's /tank. A list of directories that has another beside it is read where it is found."""
     return [m[1] for m in (re.fullmatch(r"[^=]+=(/tank/[^:]+)", x) for x in shlex.split(env)) if m]
 
 
-def gate_lean_exes(src):
-    """The (project, executable) pairs of the loop's Lean tree that gates run: `emit` builds them with the emitters, so
-    that a batch of a commit has the commit's."""
+def lean_exes(env):
+    """Those of them that are programs of the loop's Lean tree, as (project, executable)."""
     of = re.compile(re.escape(f"{LEAN}/src/") + r"(.+)/\.lake/build/bin/([\w-]+)")
-    return sorted({(m[1], m[2]) for g in gate_rows(src) if not g.get("bad") for m in map(of.fullmatch, on_tank(g["env"])) if m})
+    return [(m[1], m[2]) for m in map(of.fullmatch, on_tank(env)) if m]
+
+
+def lean_exe_path(proj, name):
+    return f"{proj}/.lake/build/bin/{name}"
+
+
+def gate_lean_exes(src, light=False):
+    """The (project, executable) pairs of the loop's Lean tree that gates run, or that forge's gates run: `emit` builds them
+    with the emitters, so that a batch of a commit has the commit's, and stores those of forge with the artifacts."""
+    return sorted({x for g in gate_rows(src) if not g.get("bad") and not (light and for_hbox(g)) for x in lean_exes(g["env"])})
+
+
+def in_tree(env, src):
+    """A gate's environment, or a path of it, on this machine: forge has the programs of the loop's Lean tree at the same place in the batch's."""
+    return env.replace(f"{LEAN}/src/", f"{src}/") if FORGE else env
 
 
 NEXT = LOOP / "next.py"      # a version of this file that waits to take over

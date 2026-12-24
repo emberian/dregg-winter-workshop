@@ -5,6 +5,8 @@
 # work), class (light | heavy: over 8 GB or 90 seconds), env (VAR=value ...), test args (--nocapture,
 # --ignored, --exact ...); "-" for none. A gate runs when its executable or its crate's data changed. The env
 # DSIG_VULKAN_REQUIRE_GPU=1 sends a line to hbox, which has the GPU; a test that needs one fails where there is none.
+# A test that starts a program built from Lean names it as /tank/lanes/dww-integ-loop/src/<project>/.lake/build/bin/<exe>: hbox
+# builds it with the emitters, and forge has it at the same place of its own tree.
 # Every filter has to name a test that is there: scripts/gate_census.py --filters says which do not, and without
 # arguments how many tests no line reaches.
 # A test that no machine of ours can run is a line too: `#cannot-run`, lane, crate, target, filters, the reason. The verdict lists them.
