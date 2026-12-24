@@ -405,7 +405,7 @@ fn the_program_refuses() {
     assert!(matches!(both(&from, &b), Err(StepError::Refused)));
     let mut b = Batch::new(INST, &from);
     b.transaction(&good).unwrap();
-    assert_eq!(b.transaction(&good), Err(StepError::Shape("a nonce that the account has gone past")));
+    assert_eq!(b.transaction(&good), Err(StepError::Shape("a nonce that the account has gone past, or one that its key does not have")));
     // A ledger that is not the root's.
     let mut b = Batch::new(INST, &from);
     b.tick();
