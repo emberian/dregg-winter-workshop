@@ -12,7 +12,7 @@ def main (args : List String) : IO UInt32 := do
   match args with
   | [dir] =>
     let files := Dsig.Compiler.StructuredKernels.artifacts
-    if files.length ≠ 6 then
+    if files.length ≠ 8 then
       IO.eprintln "a kernel has no circuit or no run order"
       return 1
     for (name, bytes) in files do

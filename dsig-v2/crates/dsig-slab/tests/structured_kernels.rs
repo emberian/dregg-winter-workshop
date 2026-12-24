@@ -117,3 +117,22 @@ fn an_integer_of_any_length_is_read_and_proves() {
     k.prove(&[0xAA26_8EE5]);
     k.prove(&[u64::MAX]);
 }
+
+/// Two integers of any lengths from two hidden words, and their sum public. Both loops stop on what they read; the first
+/// has the second after it, and both are driven.
+#[test]
+fn two_integers_of_any_lengths_are_summed_and_prove() {
+    let k = kernel!("structured_lengths8");
+    assert_eq!(k.circuit.pub_io_words().len(), 1);
+    assert_eq!(k.run(&[0xAA26_8EE5, 0x7f]).1, [624_612]);
+    let mut rng = XofRng::from_seed([12; 32]);
+    for a in 0..8 {
+        for b in 0..8 {
+            let x = (rng.next_u64() | 0x8080_8080_8080_8080) & !(0x80 << (8 * a));
+            let y = (rng.next_u64() | 0x8080_8080_8080_8080) & !(0x80 << (8 * b));
+            assert_eq!(k.run(&[x, y]).1, [leb128(x) + leb128(y)], "{x:x} {y:x}");
+        }
+    }
+    k.prove(&[0xAA26_8EE5, 0x7f]);
+    k.prove(&[u64::MAX, u64::MAX]);
+}

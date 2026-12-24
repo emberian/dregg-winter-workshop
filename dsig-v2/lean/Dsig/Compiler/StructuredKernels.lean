@@ -12,6 +12,8 @@ import Dsig.Compiler.RvsdgLoops
   loop that stops at the first byte whose top bit is clear. Its circuit is the one of the loop driven along its exits
   (`RvsdgLoops.ofCode`): in a round that runs the power of 128 is a constant, so no product is left. It has 17 words
   and 16 AND rows; the loop as written has 67 words, 54 AND rows and 6 products.
+* `lengths`: two such integers from two hidden words, and their sum. The first loop has the second after it and the
+  second the sum; both are driven: 33 words and 31 AND rows for 133 words, 107 AND rows and 12 products.
 
 `artifacts` are their circuits (`SLBC`) with the order in which a prover computes the words (`SLRN`);
 `crates/dsig-slab/tests/structured_kernels.rs` proves them. -/
@@ -160,7 +162,25 @@ theorem varintCircuit_rows_le {a c : SlabCircuit} (ha : RvsdgSlab.ofCode [] [] 1
     c.andRows.length ≤ a.andRows.length ∧ c.mulRows.length ≤ a.mulRows.length ∧ c.shoutReads.length ≤ a.shoutReads.length :=
   RvsdgLoops.ofCode_rows_le (limit := 64) (T := []) (pubIn := []) (n := 1) (code := varint) ha h
 
-#assert_std_axioms varintCircuit_sat_iff varintCircuit_rows_le
+/-- Two integers, each in the bytes of one variable, and their sum. -/
+def lengths : LcnfCode Word64 :=
+  .jpLoop [.bvar 0, .const 0#64, .const 1#64] 8 varintBody <|
+  -- the first loop's three variables, then the two parameters
+  .jpLoop [.bvar 4, .const 0#64, .const 1#64] 8 varintBody <|
+  .letValue (.binOp .add (.bvar 1) (.bvar 4)) (.ret (.bvar 0))
+
+/-- Its circuit, both loops driven: the words are hidden and the sum public. -/
+def lengthsCircuit : Option SlabCircuit := RvsdgLoops.ofCode 64 [] [] 2 lengths
+
+theorem lengthsCircuit_sat_iff {c : SlabCircuit} (h : lengthsCircuit = some c) (pub : List Word64) :
+    (∃ w, c.Sat pub w) ↔ ∃ vars, vars.length = 2 ∧ pub = RvsdgSlab.pubOf [] vars [(evalLcnf (wordEnv []) vars [] lengths).1] :=
+  RvsdgLoops.ofCode_sat_iff (limit := 64) (T := []) (pubIn := []) (n := 2) (code := lengths) h pub
+
+theorem lengthsCircuit_rows_le {a c : SlabCircuit} (ha : RvsdgSlab.ofCode [] [] 2 lengths = some a) (h : lengthsCircuit = some c) :
+    c.andRows.length ≤ a.andRows.length ∧ c.mulRows.length ≤ a.mulRows.length ∧ c.shoutReads.length ≤ a.shoutReads.length :=
+  RvsdgLoops.ofCode_rows_le (limit := 64) (T := []) (pubIn := []) (n := 2) (code := lengths) ha h
+
+#assert_std_axioms varintCircuit_sat_iff varintCircuit_rows_le lengthsCircuit_sat_iff lengthsCircuit_rows_le
 
 /-! ## Artifacts -/
 
@@ -179,7 +199,8 @@ def artifact (name : String) (n : Nat) (c? : Option SlabCircuit) : List (String 
 def artifacts : List (String × ByteArray) :=
   artifact "structured_siphash24" 4 (RvsdgSlab.ofCode [] [2, 3] 4 sipHash) ++
   artifact "structured_batch8" 18 (batchCircuit (RvsdgRewrite.simplify (wordEnv [feeRates]))) ++
-  artifact "structured_varint8" 1 varintCircuit
+  artifact "structured_varint8" 1 varintCircuit ++
+  artifact "structured_lengths8" 2 lengthsCircuit
 
 -- The reference vector: key `00 … 0f`, message `00 … 0e`.
 #guard (evalLcnf (wordEnv []) [0x0706050403020100, 0x0f0e0d0c0b0a0908, 0x0706050403020100, 0x0f0e0d0c0b0a0908] [] sipHash).1 ==
@@ -197,5 +218,11 @@ def size (c? : Option SlabCircuit) : Option (Nat × Nat × Nat) :=
 #guard size (RvsdgSlab.ofCode [] [] 1 varint) = some (54, 6, 0)
 #guard size varintCircuit = some (16, 0, 0)
 #guard ((RvsdgSlab.ofCode [] [] 1 varint).map (·.numWords), varintCircuit.map (·.numWords)) = (some 67, some 17)
+-- two of them and their sum: a loop with code after it is driven too
+#guard (evalLcnf (wordEnv []) [0xAA268EE5#64, 0x7f#64] [] lengths).1 == 624612#64
+#guard (artifact "structured_lengths8" 2 lengthsCircuit).length = 2
+#guard size (RvsdgSlab.ofCode [] [] 2 lengths) = some (107, 12, 0)
+#guard size lengthsCircuit = some (31, 0, 0)
+#guard ((RvsdgSlab.ofCode [] [] 2 lengths).map (·.numWords), lengthsCircuit.map (·.numWords)) = (some 133, some 33)
 
 end Dsig.Compiler.StructuredKernels

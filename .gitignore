@@ -1012,6 +1012,8 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-slab/descriptors/blake3_compress.arxp
 /dsig-v2/crates/dsig-slab/descriptors/structured_batch8.slbc
 /dsig-v2/crates/dsig-slab/descriptors/structured_batch8.slrn
+/dsig-v2/crates/dsig-slab/descriptors/structured_lengths8.slbc
+/dsig-v2/crates/dsig-slab/descriptors/structured_lengths8.slrn
 /dsig-v2/crates/dsig-slab/descriptors/structured_siphash24.slbc
 /dsig-v2/crates/dsig-slab/descriptors/structured_siphash24.slrn
 /dsig-v2/crates/dsig-slab/descriptors/structured_varint8.slbc
