@@ -272,7 +272,7 @@ fn a_program_over_two_markets_goes_through_the_node() {
 #[test]
 fn the_first_markets_are_markets() {
     let c = crate::markets::MarketsConfig::standard(7, [400_000_000_000, 90_000_000_000], [1; 32]);
-    let all = genesis(&[3; 4], [5; 4], &c.claims).unwrap();
+    let all = genesis(&[3; 4], &[1; 32], [5; 4], &c.claims).unwrap();
     assert_eq!(all.len(), 6);
     for h in all.values() {
         let k = &h.market.key;
@@ -283,6 +283,187 @@ fn the_first_markets_are_markets() {
     let mut w = BinWriter::new();
     write(&mut w, &all);
     let b = w.finish();
-    assert_eq!(read(&[3; 4], [5; 4], &mut BinReader::new(&b)).unwrap(), all);
+    assert_eq!(read(&[3; 4], &[1; 32], [5; 4], &mut BinReader::new(&b)).unwrap(), all);
     assert!(MarketLeg::from_bytes(&b).is_none());
+}
+
+/// `u`'s order to buy, paid from its account, and its deposit's name. `i` tells it from others.
+fn bid(n: &Net, u: &User, at: Root, basket: [u8; 2], limit: u64, lots: u64, i: u8) -> (Act, Hash) {
+    let t = Ticket { batch: n.slot() / OPEN, limit, lots, sell: false, basket: (basket[0], basket[1]), owner: u.pk(), salt: [i; 24] };
+    let (_, d, name) = order(&n.m().claims[&at], &t).unwrap();
+    let tx = tx_of(&short(&ticket::pay_in(&wide(&at), &[d], None, t.nonce())), &[], [u.at(0), at].into_iter());
+    let m = leg_message(&n.member.inst, &n.next(), tx, u.at(0), &u.pk(), Moves::lamports(-((d.amount + FEE) as i64))).unwrap();
+    let payer = Payer::Account { signer_pubkey_hex: u.hex(), signature_hex: u.sign(&m) };
+    (Act::Bid { market: at, batch: t.batch, limit, lots, basket, salt_hex: hex::encode(t.salt), owner_hex: u.hex(), payer, fee: FEE }, name)
+}
+
+/// `u`'s order to sell of `mine`, a note of each leg of the basket in order.
+fn offer(n: &Net, u: &User, at: Root, (who, mine): (&Holder, &[Owned]), basket: [u8; 2], limit: u64, lots: u64, i: u8) -> (Act, Hash) {
+    let t = Ticket { batch: n.slot() / OPEN, limit, lots, sell: true, basket: (basket[0], basket[1]), owner: u.pk(), salt: [i; 24] };
+    let (terms, d, name) = order(&n.m().claims[&at], &t).unwrap();
+    let (made, told) = n.m().claims[&at].market.offer(mine, d, terms, &who.address(), n.member.profile(), [0x46; 32]).unwrap();
+    let Move::Offer { spends, .. } = made else { unreachable!() };
+    let spends_hex = spends.iter().map(|s| hex::encode(s.to_bytes())).collect();
+    (Act::Offer { market: at, batch: t.batch, limit, lots, basket, salt_hex: hex::encode(t.salt), owner_hex: u.hex(), spends_hex, records: wired(&told) }, name)
+}
+
+/// `u` takes out what the deposit `name` came to, its legs for `who`.
+fn take_out(n: &Net, u: &User, at: Root, who: &Holder, name: Hash) -> Act {
+    let m = &n.m().claims[&at].market;
+    let (_, money, legs) = m.comes_to(&name, n.slot()).unwrap();
+    let s = Splitting::new(m.scope(), legs.clone(), |_| who.address(), &name).unwrap();
+    let (salt, to) = (take_salt(&s.records), (money != 0).then_some(u.at(0)));
+    let tx = tx_of(&salt, &[], std::iter::once(at).chain(to));
+    let proof_hex = (!legs.is_empty()).then(|| hex::encode(s.prove(n.member.profile(), [0x45; 32]).unwrap().to_bytes()));
+    let signature_hex = u.sign(&partition_hall::take_digest(&m.scope(), &wide(&tx), &name));
+    let to = to.map(|_| takes(n, u, at, salt, money - FEE));
+    Act::Take { market: at, deposit_hex: hex::encode(name), records: wired(&s.records), proof_hex, fee: if to.is_some() { FEE } else { 0 }, to, signature_hex }
+}
+
+/// The ledger goes on by itself until nobody waits in a hall, and the market's last batch.
+fn cleared(n: &mut Net, at: &Root) -> Resolution {
+    while !n.m().claims[at].market.opened().is_empty() {
+        assert!(waits(&n.m().claims, n.slot()));
+        n.batch(&[], vec![]);
+    }
+    let r = n.m().claims[at].cleared.clone().unwrap().1;
+    assert_eq!(r.prices.iter().sum::<i64>(), n.m().claims[at].market.key.q as i64, "the legs' prices are a set's");
+    r
+}
+
+fn leg_of(n: &Net, at: &Root, o: &Owned) -> u16 {
+    let scope = n.m().claims[at].market.scope();
+    (0..32).find(|i| panzk_zkvm::solana_squared::partition_market::leg_asset(&scope, usize::from(*i)) == o.note.asset_id).unwrap()
+}
+
+/// Two who never met make a loan through the market's hall: each pays for its own leg, the market makes the sets, and nobody sold anything. The one then sells its leg to the other, who has
+/// whole sets by that, and sells some of them back to the market. The rest is redeemed.
+#[test]
+fn legs_are_bought_when_nobody_sells_them_and_whole_sets_go_back() {
+    let (mut n, a, b) = two();
+    let at = named(&n, "A loan");
+    let (lender, borrower) = (Holder::new(0x71), Holder::new(0x72));
+    let q = n.m().claims[&at].market.key.q;
+    let of = |of| MarketAct::Claims { of };
+    // Whoever would have two legs at any price needs nobody else's order. At the whole price of a set it is as well off without them, and gets none.
+    let ask = |limit| MarketQuote::ClaimHall { address: hex::encode(address_of(&at)), basket: [0, 1], sell: false, limit, lots: 4 };
+    assert_eq!([101, 100].map(|l| quote(&n.member, &n.state, &ask(l)).unwrap()["filled"].clone()), [json!("4"), json!("0")]);
+
+    // The lender takes the first two legs together, and pays up to 90 hundredths; the borrower pays up to 20 for the last.
+    while n.slot() % OPEN != 0 {
+        n.batch(&[], vec![]);
+    }
+    let (x, lent) = bid(&n, &a, at, [0, 1], 90, 4, 1);
+    let late = x.clone();
+    let (y, borrowed) = bid(&n, &b, at, [2, 2], 20, 4, 2);
+    n.act(vec![of(x), of(y)]);
+    assert_eq!(n.has(&at, NATIVE)[0], i128::from(4 * (q / 100 * 110)));
+    let seen = view(&n.member, n.m(), n.slot());
+    let hall = seen.as_array().unwrap().iter().find(|m| m["of"]["address"] == json!(hex::encode(address_of(&at)))).unwrap()["hall"].clone();
+    assert_eq!((hall["waiting"].as_array().unwrap().len(), hall["ended"].as_array().unwrap().len()), (2, 0));
+    let r = cleared(&mut n, &at);
+    assert_eq!((r.sets, n.m().claims[&at].market.state.sets), (4, 4));
+    assert!(n.refused(of(late)).contains("has closed"));
+    // Nobody else takes it out.
+    let t = take_out(&n, &b, at, &borrower, lent);
+    assert!(!n.refused(of(t)).is_empty());
+    let t = take_out(&n, &a, at, &lender, lent);
+    act(&mut n, t);
+    let t = take_out(&n, &b, at, &borrower, borrowed);
+    act(&mut n, t);
+    assert_eq!((lender.finds(&n, &at).len(), borrower.finds(&n, &at).len()), (2, 1));
+    assert_eq!(n.has(&at, NATIVE)[0], i128::from(4 * q), "the account has what the sets cost");
+
+    // The borrower sells its leg, and the lender buys it: then it has whole sets.
+    let mine = borrower.finds(&n, &at);
+    while n.slot() % OPEN != 0 {
+        n.batch(&[], vec![]);
+    }
+    let (x, sold) = offer(&n, &b, at, (&borrower, &mine), [2, 2], 5, 4, 3);
+    let (y, bought) = bid(&n, &a, at, [2, 2], 30, 4, 4);
+    n.act(vec![of(x), of(y)]);
+    assert!(borrower.finds(&n, &at).is_empty());
+    assert_eq!(cleared(&mut n, &at).sets, 0);
+    let t = take_out(&n, &b, at, &borrower, sold);
+    act(&mut n, t);
+    let t = take_out(&n, &a, at, &lender, bought);
+    act(&mut n, t);
+    assert_eq!((lender.finds(&n, &at).len(), borrower.finds(&n, &at).len(), n.has(&at, NATIVE)[0]), (3, 0, i128::from(4 * q)));
+
+    // It sells three of its four sets whole. Nobody buys, and the market takes them back.
+    let mut mine = lender.finds(&n, &at);
+    mine.sort_by_key(|o| leg_of(&n, &at, o));
+    let (x, back) = offer(&n, &a, at, (&lender, &mine), [0, 2], 90, 3, 5);
+    act(&mut n, x);
+    assert_eq!((cleared(&mut n, &at).sets, n.m().claims[&at].market.state.sets), (-3, 1));
+    let t = take_out(&n, &a, at, &lender, back);
+    act(&mut n, t);
+    assert_eq!(n.has(&at, NATIVE)[0], i128::from(q));
+
+    // What is left is redeemed at the market's number, to the last lamport.
+    while n.m().claims[&at].market.state.outcome.is_none() {
+        n.batch(&[], vec![]);
+    }
+    let k = &n.m().claims[&at].market;
+    let pays = k.key.pays(&k.state.outcome.unwrap()).unwrap();
+    for o in lender.finds(&n, &at) {
+        let leg = leg_of(&n, &at, &o);
+        if pays[usize::from(leg)] != 0 {
+            let r = redeem(&n, &a, at, &lender, &o, leg, pays[usize::from(leg)]);
+            act(&mut n, r);
+        }
+    }
+    assert_eq!(n.has(&at, NATIVE)[0], 0);
+}
+
+/// Somebody would have a leg at any price and pays the whole of a set, and nobody would have the other for nothing: the account keeps it, and at the outcome it is paid to whom the key names. An order that still
+/// waited then has no batch any more, and leaves as it came.
+#[test]
+fn a_market_ends_with_an_order_in_its_hall_and_a_leg_that_nobody_would_have() {
+    let (mut n, a, b) = two();
+    let who = Holder::new(0x73);
+    // It ends in the second slot of a batch of the hall.
+    let from = (n.slot() + 8..).find(|s| s % OPEN == 2).unwrap();
+    let watch = Watch { from, every: 1, count: 1, asks: Asks::Last };
+    let legs = vec!["Nothing".to_string(), "Something".to_string()];
+    let c = ClaimsConfig { name: "Whether it has a price".into(), reads: Reads::TokensForSol, shape: Shape::Ranges { cuts: vec![1] }, legs, q: 1_000_000, watch, given: None, deadline: from + 50 };
+    let made = act(&mut n, Act::Open { of: c });
+    let at = key_of(&hex::decode(made[0]["address_hex"].as_str().unwrap()).unwrap().try_into().unwrap());
+    assert_eq!(n.m().claims[&at].market.key.hall.as_ref().unwrap().rest, key_of(&n.e().house));
+
+    let (x, whole) = bid(&n, &a, at, [0, 0], 101, 3, 1);
+    act(&mut n, x);
+    let r = cleared(&mut n, &at);
+    assert_eq!((r.sets, r.prices, n.m().claims[&at].market.state.hall.as_ref().unwrap().kept.clone()), (3, vec![1_000_000, 0], vec![0, 3]));
+    let t = take_out(&n, &a, at, &who, whole);
+    act(&mut n, t);
+    assert_eq!((who.finds(&n, &at)[0].note.amount, n.has(&at, NATIVE)[0]), (3, 3_000_000));
+
+    while n.slot() < from + 1 {
+        n.batch(&[], vec![]);
+    }
+    let (x, late) = bid(&n, &b, at, [1, 1], 40, 2, 2);
+    act(&mut n, x);
+    assert_eq!(n.has(&at, NATIVE)[0], 3_800_000);
+    // The next batch, with nothing in it, ends the market and pays what it kept.
+    n.batch(&[], vec![]);
+    let h = &n.m().claims[&at];
+    assert_eq!((h.market.key.pays(&h.market.state.outcome.unwrap()).unwrap(), h.market.state.hall.as_ref().unwrap().kept.clone()), (vec![0, 1_000_000], vec![0, 0]));
+    assert_eq!(n.has(&at, NATIVE)[0], 800_000);
+    let mut w = BinWriter::new();
+    write(&mut w, &n.m().claims);
+    assert_eq!(read(&n.member.inst, &n.e().house, n.e().clmm, &mut BinReader::new(&w.finish())).unwrap(), n.m().claims);
+
+    // The ledger goes on until the order is late, and no longer than that.
+    assert!(n.m().claims[&at].market.comes_to(&late, n.slot()).is_err());
+    let mut more = 0;
+    while waits(&n.m().claims, n.slot()) {
+        n.batch(&[], vec![]);
+        more += 1;
+    }
+    assert!((1..=OPEN + CLEAR).contains(&more), "{more}");
+    let had = n.has(&b.at(0), NATIVE)[0];
+    let t = take_out(&n, &b, at, &who, late);
+    act(&mut n, t);
+    assert_eq!((n.has(&b.at(0), NATIVE)[0] - had, n.has(&at, NATIVE)[0]), (i128::from(800_000 - FEE), 0));
 }

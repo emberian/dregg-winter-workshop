@@ -6,7 +6,7 @@ import { TOKEN, TOKEN_PLACES, count, decimal, sol, some, token, units } from "..
 import type { Session } from "../session";
 import type { ClaimsToOpen } from "../../wallet-ext/src/ledger";
 import type { Claim } from "../../wallet-ext/src/wallet";
-import { type ClaimMarket, type ClaimWatch, type Markets, U64 } from "../../wallet-ext/src/node";
+import { type ClaimMarket, type ClaimOrder, type ClaimWatch, type ClaimsEnded, type Markets, U64 } from "../../wallet-ext/src/node";
 import { Choice, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
 import { Activity } from "./cash";
 
@@ -161,6 +161,7 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
       </Panel>
     </div>
     <div class="stack">
+      <Show when={m().of.hall && m().hall}><Trade chain={p.chain} session={p.session} of={m()} ready={p.ready} over={over()} done={() => void refetch()} /></Show>
       <Show when={!over()}><Panel title="Make sets" note="You pay for whole sets and get one of every leg. Keep what you want of it and pay the rest on.">
         <div class="form">
           <Field name="How many sets" value={sets()} set={setSets} numeric />
@@ -184,6 +185,63 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
       <Activity session={p.session} />
     </div>
   </div>;
+}
+
+/** Orders for the legs, and for legs that are next to each other, at one price a leg. */
+function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolean; over: boolean; done: () => void }) {
+  const terms = () => p.of.of.hall!, hall = () => p.of.hall!, legs = () => p.of.of.legs, me = () => p.session.me()?.publicKey, level = () => BigInt(terms().level);
+  const named = ([a, b]: readonly [number, number]) => legs().slice(a, b + 1).join(" + ");
+  // All legs together are a set, which anybody makes and gives back at its price.
+  const runs = () => legs().flatMap((_, a) => legs().slice(a).map((_, i) => [a, a + i] as const)).filter(([a, b]) => b - a + 1 < legs().length).sort((x, y) => (x[1] - x[0]) - (y[1] - y[0]));
+  const [sell, setSell] = createSignal(false), [what, setWhat] = createSignal("0-0"), [lots, setLots] = createSignal("1"), [limit, setLimit] = createSignal("50"), [note, setNote] = createSignal(false);
+  const basket = () => { const [a, b] = what().split("-").map(Number); return [a!, b!] as [number, number]; }, noted = () => note() && !sell();
+  const many = () => { const x = units(lots(), 0); return x && x <= BigInt(hall().most) ? x : undefined; }, at = () => { const x = units(limit(), 0); return x && x < BigInt(terms().levels) ? x : undefined; };
+  // The node reads what is asked here. It is what everybody sees of the order when it is placed, and says nothing of whose it is or which note would pay.
+  const [quote] = createResource(() => { const n = many(), l = at(); return n && l && !p.over && p.chain.network() ? { address: p.of.of.address, basket: basket(), sell: sell(), limit: Number(l), lots: Number(n), when: hall().batch + "/" + hall().waiting.length } : undefined; },
+    ({ when: _, ...q }) => p.chain.node().marketQuote<{ prices: string[]; filled: string }>({ venue: "claim_hall", ...q }).catch(e => ({ error: (e as Error).message })));
+  const place = doing(async () => {
+    const n = many(), l = at();
+    if (!n) throw new Error(`Enter a whole number from 1 to ${hall().most}.`);
+    if (!l) throw new Error(`Enter a whole number of hundredths of a set, up to ${terms().levels - 1}.`);
+    const said = await p.session.act(x => x.claimOrder(p.of.of.address, sell(), basket(), l, n, noted()));
+    p.done(); return said;
+  });
+  const order = (o: ClaimOrder) => `${o.sell ? "Sell" : "Buy"} ${o.lots} of ${named(o.basket)}, ${o.sell ? "from" : "up to"} ${sol(BigInt(o.limit) * level())} each`;
+  const mine = () => hall().ended.filter(d => d.owner === me());
+  const say = () => {
+    const q = quote.latest, e = bad(q), got = good(q);
+    if (e) return e;
+    if (!got) return "Asking the hall…";
+    const [a, b] = basket(), each = got.prices.slice(a, b + 1).reduce((s, x) => s + BigInt(x), 0n);
+    return got.filled === "0" ? "With what is in the hall now, this order would get nothing."
+      : <>With what is in the hall now, {got.filled === String(many()) ? "all" : `${got.filled} of ${many()}`} would {sell() ? "sell" : "be filled"} at <b>{sol(each)}</b> each.</>;
+  };
+  return <Panel title="Buy and sell legs" side={<Show when={!p.over}><small>batch {hall().batch}, closes at slot {hall().closes}</small></Show>}
+    note={`All orders of a batch meet at one price a leg, and the legs' prices add up to ${sol(p.of.of.q)}. What buyers of different legs pay together makes new sets, so a leg can be bought when nobody sells it.`}>
+    <Show when={!p.over} fallback={<p class="empty">The market has its outcome, and its legs are no longer traded.</p>}>
+      <div class="form">
+        <Choice name="Side" of={[["buy", "Buy"], ["sell", "Sell"]]} value={sell() ? "sell" : "buy"} set={v => setSell(v === "sell")} />
+        <Choice name="What" of={runs().map(r => [r.join("-"), named(r)] as const)} value={what()} set={setWhat} />
+        <div class="pair"><Field name="How many" value={lots()} set={setLots} numeric /><Field name={sell() ? "At least, for each" : "At most, for each"} unit="% of a set" value={limit()} set={setLimit} numeric /></div>
+        <Show when={!sell()}><Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={note() ? "note" : "open"} set={v => setNote(v === "note")} /></Show>
+        <Show when={many() && at()}><p class="quote" role="status">{say()}</p>
+          <p class="fine">{sell() ? <>You get <b>{sol(at()! * level())}</b> or more for each that is sold. What is not comes back.</> : <>It costs at most <b>{sol(many()! * at()! * level())}</b> and a fee of 0.000005 SOL. What the prices leave comes back.</>}
+            {" "}<Show when={!sell() && at()! > 100n}>The price is never over a whole set's, so you have it for certain. Making sets costs as much and gives you the other legs too. </Show>Everybody sees the order and that it is this wallet's, and not {sell() ? "which notes it sells" : note() ? "which note paid" : "where the claims go after"}.</p></Show>
+        <Show when={p.ready || (noted() && me())} fallback={<p class="empty">Get test money first.</p>}><Go of={place} name="Place the order" busy={sell() || note() ? "Proving on this device…" : "Placing your order…"} /></Show>
+      </div>
+    </Show>
+    <Show when={hall().waiting.length}><h3>Waiting</h3><ul class="log"><For each={hall().waiting}>{w => <li><strong>{order(w)}</strong><span>{w.owner === me() ? "yours, " : ""}{p.over ? `goes back from slot ${w.late}` : `batch ${w.batch}`}</span></li>}</For></ul></Show>
+    <Show when={mine().length}><h3>Yours to take out</h3><ul class="log"><For each={mine()}>{d => <Ended session={p.session} of={p.of} end={d} done={p.done} />}</For></ul></Show>
+    <Show when={hall().last}>{r => <><h3>Last prices, batch {r().batch}</h3><Facts of={legs().map((name, i) => [name, `${sol(r().prices[i] ?? "0")}, ${(Number(r().prices[i] ?? 0) * 100 / Number(p.of.of.q)).toFixed(0)}%`] as [string, string])} />
+      <p class="fine">{r().sets === "0" ? "No sets were made for it." : r().sets.startsWith("-") ? `${some(-Number(r().sets), "set")} went back to the market.` : `${some(Number(r().sets), "set")} made for it.`}</p></>}</Show>
+  </Panel>;
+}
+
+/** What an order of this wallet came to. */
+function Ended(p: { session: Session; of: ClaimMarket; end: ClaimsEnded; done: () => void }) {
+  const take = doing(async () => { const said = await p.session.act(l => l.claimTake(p.of.of.address, p.end)); p.done(); return said; });
+  const parts = () => [...(p.end.lamports === "0" ? [] : [sol(p.end.lamports)]), ...p.end.legs.map(x => `${x.amount} of ${p.of.of.legs[x.leg]}`)].join(", ");
+  return <li><strong>{parts()}</strong><span>batch {p.end.batch}</span><Go of={take} name="Take it out" busy={p.end.legs.length ? "Proving on this device…" : "Taking it out…"} quiet /></li>;
 }
 
 /** What the wallet has of one leg, and what can be done with it. A payment is of one note. */

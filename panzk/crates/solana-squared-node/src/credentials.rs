@@ -378,7 +378,7 @@ pub(crate) fn with_admission(a: &mut MempoolAction, admission: String) {
         MempoolAction::ShieldedSwap { admission_hex, .. } | MempoolAction::ShieldedRenew { admission_hex, .. } | MempoolAction::ShieldedExit { admission_hex, .. } => {
             *admission_hex = Some(admission);
         }
-        MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } | MempoolAction::Market { act: MarketAct::Claims { of: claims::Act::Split { payer: claims::Payer::Note(n), .. } } } => {
+        MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } | MempoolAction::Market { act: MarketAct::Claims { of: claims::Act::Split { payer: claims::Payer::Note(n), .. } | claims::Act::Bid { payer: claims::Payer::Note(n), .. } } } => {
             n.admission_hex = Some(admission);
         }
         _ => {}

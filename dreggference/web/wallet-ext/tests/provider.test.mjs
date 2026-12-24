@@ -11,7 +11,7 @@ const PROOFS = { records: [record, record], nonce: "7", signatures: [h(64)], cha
 const ANSWERS = {
   leg, order: leg, quote: leg, basket: leg, gift: leg, transaction: { signedTransaction: h(80) },
   collect: { signatures: [h(64), h(64)] },
-  claimsSplit: PROOFS, claimsMerge: PROOFS, claimsRedeem: PROOFS, claimsPay: PROOFS,
+  claimsSplit: PROOFS, claimsMerge: PROOFS, claimsRedeem: PROOFS, claimsPay: PROOFS, claimsOrder: PROOFS, claimsTake: PROOFS,
   sealedBasket: { lane: h(50), order: h(200), deposit: h(32) },
   shieldedSwap: { ...spend, offer: { sell: true, amount: "1", least: "1", owner: h(32), saltIn: h(32), saltOut: h(32) } }, shieldedRenew: spend, shieldedExit: { ...spend, admission: h(4) }, shieldedBasket: spend,
   update: { auth: [h(70), h(71)], from: h(32), to: null, slot: "9", paid: { amount: "1", owner: h(32), salt: h(32), record }, change: { root: h(32) } },

@@ -54,7 +54,7 @@ const MOST_ORDERS: usize = 64;
 /// Books that have an offer, at once.
 const MOST_BOOKS: usize = 64;
 /// Deposits in the hall at once, and batches of it that are told of.
-const MOST_DEPOSITS: usize = 512;
+pub(crate) const MOST_DEPOSITS: usize = 512;
 const TOLD: usize = 8;
 /// What the house gives an account, once: 3 SOL, and 500 of the token.
 pub(crate) const GIVES: [u64; 2] = [3_000_000_000, 500_000_000];
@@ -209,7 +209,7 @@ impl MarketsConfig {
             all.push((*k, account(&VkDesc::BasketStore(e.store(g.asset)), PLAIN, g.asset, 0)));
             all.push((holding(&e.house, g.asset), account(&house, PLAIN, g.asset, self.house_goods)));
         }
-        all.extend(claims::accounts(e.clmm, &self.claims)?);
+        all.extend(claims::accounts(&e.house, e.clmm, &self.claims)?);
         Ok(all)
     }
 }
@@ -346,7 +346,7 @@ pub struct Markets {
 impl Markets {
     pub fn genesis(e: &MarketsEnv, c: &MarketsConfig) -> Result<Self, String> {
         let first = Listing { key: LobKey { terms: e.terms, asset: e.asset, makers: vec![wide(&holding(&e.house, 0))] }, book: c.book() };
-        Ok(Markets { clmm: c.clmm()?, books: [(e.book, first)].into(), hall: State::default(), opened: BTreeMap::new(), resolved: vec![], funded: BTreeSet::new(), claims: claims::genesis(&e.inst, e.clmm, &c.claims)?, watched: Watched::default(), called: None })
+        Ok(Markets { clmm: c.clmm()?, books: [(e.book, first)].into(), hall: State::default(), opened: BTreeMap::new(), resolved: vec![], funded: BTreeSet::new(), claims: claims::genesis(&e.inst, &e.house, e.clmm, &c.claims)?, watched: Watched::default(), called: None })
     }
 
     /// The venues are the ledger's.
@@ -426,7 +426,7 @@ impl Markets {
         let opened = names.into_iter().map(|n| Some((n, read_opened(r)?))).collect::<Option<_>>()?;
         let resolved = (0..r.u32()?).map(|_| Some(Resolved { seq: r.u64()?, of: read_resolution(r)? })).collect::<Option<_>>()?;
         let funded = (0..r.u32()?).map(|_| r.root()).collect::<Option<_>>()?;
-        let (claims, watched) = (claims::read(&e.inst, e.clmm, r)?, Watched::read(r)?);
+        let (claims, watched) = (claims::read(&e.inst, &e.house, e.clmm, r)?, Watched::read(r)?);
         Some(Markets { clmm, books, hall, opened, resolved, funded, claims, watched, called: r.opt(BinReader::u64)? })
     }
 
@@ -1040,7 +1040,7 @@ impl Work {
         Ok(told)
     }
 
-    /// Resolve each batch of the hall whose window is over and that somebody waits for, and end the markets of claims whose number is known. Everybody who makes the batch makes the same.
+    /// Resolve each batch of the hall whose window is over and that somebody waits for, and those of the markets of claims, and end the markets whose number is known. Everybody who makes the batch makes the same.
     pub(crate) fn resolve(&mut self, env: &Env) -> Result<usize, String> {
         let Ok((e, mut m)) = self.venues(env) else { return Ok(0) };
         let slot = self.slot();
@@ -1062,9 +1062,10 @@ impl Work {
             m.resolved.truncate(TOLD);
             self.run(&Transaction { salt: [*b, HALL_SALT, 0, 0], legs, ..Transaction::default() }, vec![proof])?;
         }
-        let ended = self.settle_claims(env, &mut m)?;
+        // A batch that is over is resolved before its market ends, and what a market has for nobody is paid as soon as it has ended.
+        let of_claims = self.clear_claims(&mut m)? + self.settle_claims(env, &mut m)? + self.sweep_claims(&mut m)?;
         self.state.markets = Some(m);
-        Ok(due.len() + ended)
+        Ok(due.len() + of_claims)
     }
 }
 
@@ -1391,8 +1392,21 @@ pub enum MarketQuote {
     Hall { basket: [u8; 2], sell: bool, limit: u64, lots: u64 },
     /// What each leg of a market of claims is paid at each of these numbers.
     Claims { address: String, at: Vec<u64> },
+    /// What an order in the hall of a market of claims would come to.
+    ClaimHall { address: String, basket: [u8; 2], sell: bool, limit: u64, lots: u64 },
     /// The notes of a market of claims as everybody sees them.
     ClaimNotes { address: String },
+}
+
+/// What the order `mine` would come to in a hall with the `others`.
+pub(crate) fn would_fill(market: &Market, mine: Ticket, others: impl Iterator<Item = Result<Opened, panzk_unimodular_clearing::ClearingError>>) -> Result<Value, String> {
+    let all = std::iter::once(mine.open(market).map(|x| x.0)).chain(others).collect::<Result<Vec<_>, _>>().map_err(|x| format!("an order that the hall does not take: {x:?}"))?;
+    let orders = all.iter().map(|t| market.order(t)).collect::<Result<Vec<_>, _>>().map_err(why)?;
+    let k = market.goods.len();
+    let c = solve_unimodular_equilibrium(k, &orders, &vec![0; k], market.facility).map_err(why)?.certificate;
+    // A seller's allocation is what it keeps.
+    let filled = if mine.sell { mine.lots - c.lot_allocations[0] } else { c.lot_allocations[0] };
+    Ok(json!({ "prices": c.prices.iter().map(ToString::to_string).collect::<Vec<_>>(), "filled": dec(filled), "orders": orders.len() }))
 }
 
 pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Result<Value, String> {
@@ -1417,21 +1431,14 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
             Ok(json!({ "pays": dec(paid), "crosses": met }))
         }
         MarketQuote::Claims { address, at } => claims::pays(m, address, at),
+        MarketQuote::ClaimHall { address, basket, sell, limit, lots } => claims::fills(m, address, state.ledger.slot + 1, (basket, *sell, *limit, *lots)),
         MarketQuote::ClaimNotes { .. } => Err("whoever keeps the batches has a market's notes".into()),
         MarketQuote::Hall { basket, sell, limit, lots } => {
             let (market, batch) = (e.market(), e.batch(state.ledger.slot + 1));
             let mine = Ticket { batch, limit: *limit, lots: *lots, sell: *sell, basket: (basket[0], basket[1]), owner: [0; 32], salt: [0; 24] };
             let house = quotes(e, batch).into_iter().filter(|t| !m.opened.values().any(|o| o.salt_money == t.salt));
             let there = m.opened.values().filter(|t| t.batch == batch).copied();
-            let asked = std::iter::once(mine).chain(house).map(|t| t.open(market).map(|x| x.0));
-            let all = asked.collect::<Result<Vec<_>, _>>().map_err(|x| format!("an order that the hall does not take: {x:?}"))?;
-            let orders = all.into_iter().chain(there).map(|t| market.order(&t)).collect::<Result<Vec<_>, _>>().map_err(why)?;
-            let k = market.goods.len();
-            let s = solve_unimodular_equilibrium(k, &orders, &vec![0; k], None).map_err(why)?;
-            let got = s.certificate.lot_allocations[0];
-            // A seller's allocation is what it keeps.
-            let filled = if *sell { lots - got } else { got };
-            Ok(json!({ "prices": s.certificate.prices.iter().map(ToString::to_string).collect::<Vec<_>>(), "filled": dec(filled), "orders": orders.len() }))
+            would_fill(market, mine, house.map(|t| t.open(market).map(|x| x.0)).chain(there.map(Ok)))
         }
     }
 }

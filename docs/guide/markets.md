@@ -44,6 +44,18 @@ Two of the first markets show what a path can say:
 
 A price that somebody can move for one batch is a poor number for a large market. The mean over many batches costs more to move, and the median of several pools more again. How much is for whoever opens the market to judge: the rule says which states are read, not that they are fair.
 
+## The legs trade in the market itself
+
+Every market on this network has a hall of its own, in the same account as its hoard. Orders for a leg, or for legs that are next to each other, meet there in batches of three slots, at one price a leg.
+
+* **Nobody has to sell.** What buyers of different legs pay together makes new sets. A lender and a borrower who never met each pay for their own leg, and the market makes the loan. Whoever sells every leg of a set gets the set's price, and the market takes the set back.
+* **The prices are a forecast.** The legs' prices of a batch add up to what a set costs (`PartitionHall.prices_add_up`), so each is the share of a set that people paid for that outcome.
+* **What an order holds.** To buy is to pay in the most that it may cost, and to sell is to spend notes of the legs into the order. What it comes to waits in the hall until its owner takes it out: lamports, and notes that say nothing of whose they are.
+* **What nobody would have.** A limit of 101 hundredths of a set is at any price: the order pays the whole of a set at most and is filled for certain. When nobody then takes the other legs even for nothing, the market keeps them. At the outcome they are paid to the address that the market's key names, which is the house's here.
+* **The end.** With the outcome the hall closes. An order that still waits goes back as it came, ten slots after its batch.
+
+The account has at every moment what its notes, its hall's deposits and the legs it kept are paid, to the lamport (`port_is_everybodys`), and every deposit can leave without anybody else (`every_deposit_leaves`).
+
 ## Several markets at once
 
 A *program* is what somebody wants to be paid: claims, their sums, differences and multiples, over several markets. It is held as claims alone, over just as many whole sets as its shortest leg needs, so what it can lose is paid in at the start (`Portfolio.held_worth`, `never_below`).
@@ -57,6 +69,7 @@ One transaction makes the sets in all of its markets, for one signature. One tra
 | `POST /markets/quote` | Answers |
 |---|---|
 | `{"venue": "claims", "address": …, "at": […]}` | what each leg is paid at each of these numbers |
+| `{"venue": "claim_hall", "address": …, "basket": [0, 1], "sell": false, "limit": 40, "lots": 2}` | the prices, and how much of this order would be filled, with what is in the market's hall now. `limit` is in hundredths of a set, 101 at most |
 | `{"venue": "claim_notes", "address": …}` | every commitment, nullifier and sealed record. A wallet finds its own notes in them |
 
 An act is posted to `/market` as `{"act": "claims", "of": {"do": …}}`. It answers when the batch is certified.
@@ -67,6 +80,9 @@ An act is posted to `/market` as `{"act": "claims", "of": {"do": …}}`. It answ
 | `pay` | Turns a note into others of the same leg | The note's spend |
 | `merge` | Gives whole sets back for what they cost, before or after there is a number | A spend of a note of every leg, and the signature of the account that is paid |
 | `redeem` | Gives legs of one market or several for what they are paid | A spend of each note, and that signature |
+| `bid` | Pays for an order in the market's hall | The payer's signature on its leg, or the spend of a shielded note |
+| `offer` | Puts legs into an order to sell | A spend of a note of each leg |
+| `take` | Takes out what an order came to | The signature of the order's key on the transaction, a proof that the notes are those legs, and the signature of the account that has the lamports |
 | `open` | Makes a new market on the pool's price. The first slot that it asks for has to be ahead | Nothing |
 
 The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-node/src/claims.rs`. A network has 64 markets at once. One that is over, and whose sets are all paid, gives its place to the next that somebody opens. A market here looks at 64 batches at most.
@@ -74,3 +90,5 @@ The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-n
 ## What is seen
 
 How many sets there are, how many of which leg are given back or redeemed and where to, and that something was paid. Not whose claims they are, nor what is paid from one holder to another.
+
+An order in a market's hall is seen whole: its legs, its limit, its size, the key that takes out what it comes to, and what that is. Not whose notes a seller spent, nor where the notes go that a buyer takes out. A key made for one order says nothing of the next.

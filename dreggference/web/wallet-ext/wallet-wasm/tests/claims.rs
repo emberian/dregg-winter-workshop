@@ -3,18 +3,23 @@
 //! statement that the ledger makes of what the page is told.
 
 use dsig_binfield::BinZkProfile;
+use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
+use panzk_unimodular_clearing::ticket::Ticket;
 use serde_json::{Value, json};
 use solana2_prover::shielded_spend::Spend;
 use solana2_prover::prove;
 use solana2_wallet::engine::market_rule::{Bits, Feed, Path, Read, Rule, Stat, Window};
-use solana2_wallet::engine::partition_key::{Basis, MarketKey, Payout, To, leave_binding, leg_asset, pay_binding, spend_salt};
+use solana2_wallet::engine::partition_hall::{self, offer_binding, take_digest, take_salt};
+use solana2_wallet::engine::partition_key::{Basis, HallTerms, MarketKey, Payout, To, leave_binding, leg_asset, pay_binding, spend_salt};
 use solana2_wallet::engine::shielded_note::{Hash, NoteRecord, scope};
-use solana2_wallet::engine::step::short;
+use solana2_wallet::engine::step::{short, tx_of, wide};
 use solana2_wallet::json::hex;
 use solana2_wallet::{call, open, take_job};
 
 const MARKET: [u8; 32] = [0xe1; 32];
 const INSTANCE: [u8; 32] = [10; 32];
+/// Whom the hall's market pays for the legs that nobody would have.
+const REST: [u8; 32] = [8; 32];
 const Q: u64 = 1_000_000;
 const FEE: u64 = 5_000;
 
@@ -73,7 +78,8 @@ fn key() -> MarketKey {
 fn market(k: &MarketKey) -> Value {
     let mut rule = vec![];
     k.rule.write(&mut rule);
-    json!({ "address": hex(&MARKET), "shape": { "ranges": { "cuts": ["100"] } }, "legs": ["Under", "Over"], "q": Q.to_string(), "opens": "5", "deadline": "90", "epochSlots": "1000",
+    let hall = k.hall.as_ref().map(|h| json!({ "lot": h.lot.to_string(), "level": h.level.to_string(), "levels": h.levels, "start": h.start.to_string(), "open": h.open.to_string(), "clear": h.clear.to_string(), "rest": hex(&REST) }));
+    json!({ "address": hex(&MARKET), "hall": hall, "shape": { "ranges": { "cuts": ["100"] } }, "legs": ["Under", "Over"], "q": Q.to_string(), "opens": "5", "deadline": "90", "epochSlots": "1000",
         "rule": hex(&rule), "profile": "everyday80", "leaves": [], "spent": [], "records": [] })
 }
 
@@ -171,4 +177,72 @@ fn a_set_is_made_paid_on_and_redeemed_and_each_proof_is_of_what_the_ledger_check
     for (of, bound) in [((1, 4), says(0)), ((1, 5), says(1)), ((0, 4), says(1))] {
         assert!(check(&proofs[0], &there, of, &bound).is_err());
     }
+}
+
+/// A set is made, both its legs are offered in the market's hall, one is bought, and what an order came to is taken out: the spends are of the order, and the signature by which the deposit
+/// leaves is of the transaction that pays this wallet.
+#[test]
+fn legs_are_sold_and_bought_in_the_hall_and_taken_out() {
+    open(&mut [7; 32]);
+    let k = MarketKey { hall: Some(HallTerms { lot: 1, level: Q / 100, levels: 102, start: 0, open: 3, clear: 10, rest: short(&REST) }), ..key() };
+    let mut of = market(&k);
+    assert_eq!(un(&ask(json!({ "claimsKey": { "of": of } })).unwrap()), k.digest()[..32]);
+    let mut other = of.clone();
+    other["hall"]["rest"] = json!(hex(&[9; 32]));
+    assert_ne!(un(&ask(json!({ "claimsKey": { "of": other } })).unwrap()), k.digest()[..32], "who has what is left is in the key");
+
+    let at = json!({ "nonce": "0", "slot": "9" });
+    let account = json!({ "account": at });
+    let (_, told) = proved(&json!({ "claimsSplit": { "of": of, "sets": "10", "to": [null, null], "fee": FEE.to_string(), "random": hex(&[3; 32]), "from": account } }));
+    publish(&mut of, &told["records"]);
+
+    let me: [u8; 32] = un(&ask(json!("account")).unwrap()["publicKey"]).try_into().unwrap();
+    let hall = partition_hall::market(&k).unwrap();
+    let name = |sell, basket, limit, lots| Ticket { batch: 3, limit, lots, sell, basket, owner: me, salt: [6; 24] }.open(&hall).unwrap().1.commitment(&hall);
+    let order = |sell: bool, (first, last): (u8, u8), limit: u64, lots: u64, from: Value| {
+        json!({ "claimsOrder": { "of": of, "sell": sell, "first": first, "last": last, "batch": "3", "limit": limit.to_string(), "lots": lots.to_string(), "salt": hex(&[6; 24]), "fee": FEE.to_string(), "from": from } })
+    };
+    let there = scope(&short(&INSTANCE), &short(&MARKET));
+    let sell = order(true, (0, 1), 90, 4, Value::Null);
+    let text = text_of(&review(&sell));
+    for says in ["Sells up to: 4 of \"Under\" with \"Over\"", "For each, at least: 0.0009 SOL", "closes at slot 12"] {
+        assert!(text.contains(says), "{says}: {text}");
+    }
+    let (proofs, told) = proved(&sell);
+    assert_eq!((proofs.len(), told["signatures"].as_array().unwrap().len()), (2, 0));
+    let bound = offer_binding(&there, &name(true, (0, 1), 90, 4), &spend_salt(&records(&told)));
+    for (leg, p) in proofs.iter().enumerate() {
+        check(p, &there, (leg, 4), &bound).unwrap();
+        assert!(check(p, &there, (leg, 4), &offer_binding(&there, &name(true, (0, 1), 80, 4), &spend_salt(&records(&told)))).is_err(), "it is for this order");
+    }
+    assert!(refused(&order(true, (0, 0), 90, 11, Value::Null)).contains("no unspent note"));
+    assert!(refused(&order(true, (0, 0), 90, 4, account.clone())).contains("without who pays"));
+    assert!(refused(&order(false, (0, 0), 102, 4, account.clone())).contains("does not take"));
+
+    // An account pays for a purchase with a signature, and nothing is proved.
+    let buy = order(false, (1, 1), 30, 3, account);
+    let r = review(&buy);
+    assert!(text_of(&r).contains("Costs at most: 0.0009 SOL"), "{}", text_of(&r));
+    let told = ask(json!({ "authorize": { "request": buy, "pins": pins(), "shown": r["shown"], "random": hex(&[5; 32]) } })).unwrap();
+    assert!(told["signatures"].as_array().unwrap().len() == 1 && take_job().is_none());
+
+    // What it came to: two of the leg, and lamports.
+    let home: [u8; 32] = un(&ask(json!({ "holding": { "number": "0" } })).unwrap()).try_into().unwrap();
+    let bought = name(false, (1, 1), 30, 3);
+    let take = |lamports: u64, legs: Value| json!({ "claimsTake": { "of": of, "deposit": hex(&bought), "lamports": lamports.to_string(), "legs": legs, "fee": if lamports == 0 { "0" } else { "5000" }, "random": hex(&[4; 32]), "at": at } });
+    let leaves = |told: &Value, keys: &[[u64; 4]]| {
+        let digest = take_digest(&there, &wide(&tx_of(&take_salt(&records(told)), &[], keys)), &bought);
+        VerifyingKey::from_bytes(&me).unwrap().verify(&digest, &Signature::from_slice(&un(&told["signatures"][0])).unwrap())
+    };
+    let two = json!([{ "leg": 1, "amount": "2" }]);
+    let (proofs, told) = proved(&take(700_000, two.clone()));
+    assert_eq!((proofs.len(), told["signatures"].as_array().unwrap().len()), (1, 2));
+    leaves(&told, &[short(&MARKET), short(&home)]).unwrap();
+    assert!(leaves(&told, &[short(&MARKET)]).is_err());
+    let (proofs, alone) = proved(&take(0, two));
+    assert_eq!((proofs.len(), alone["signatures"].as_array().unwrap().len()), (1, 1));
+    leaves(&alone, &[short(&MARKET)]).unwrap();
+    assert!(refused(&take(0, json!([]))).contains("nothing"));
+    publish(&mut of, &told["records"]);
+    assert_eq!(has(&of), [(0, "10".to_string()), (1, "10".to_string()), (1, "2".to_string())]);
 }

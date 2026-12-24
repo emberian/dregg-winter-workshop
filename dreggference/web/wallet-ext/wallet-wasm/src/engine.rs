@@ -34,6 +34,10 @@ pub mod portfolio;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_key.rs"]
 #[allow(dead_code)]
 pub mod partition_key;
+/// The hall where those legs trade.
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_hall.rs"]
+#[allow(dead_code)]
+pub mod partition_hall;
 /// A piece of the studio as its holder has it.
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/collection/held.rs"]
 #[allow(dead_code)]

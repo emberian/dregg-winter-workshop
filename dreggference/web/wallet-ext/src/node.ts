@@ -83,8 +83,15 @@ export type ClaimQuestion = ClaimWatch & { taken: number; given: { watch: ClaimW
 /** A market whose claims add up to what a set of them costs. `of` is what its account in the ledger is under. */
 export type ClaimMarket = {
   name: string; reads: "tokens_for_sol" | "lamports_for_token"; sets: string; now: string; watch: ClaimQuestion; notes: number; outcome: { number: string | null; pays: string[] } | null;
-  of: { address: string; shape: ClaimShape; legs: string[]; q: string; opens: string; deadline: string; epochSlots: string; rule: string; profile: string };
+  of: { address: string; shape: ClaimShape; legs: string[]; q: string; opens: string; deadline: string; epochSlots: string; rule: string; profile: string;
+    hall: { lot: string; level: string; levels: number; start: string; open: string; clear: string; rest: string } | null };
+  /** Where its legs trade in its own account. Limits are numbers of levels, and prices lamports for one of a leg. */
+  hall: { most: string; batch: string; closes: string; waiting: ClaimOrder[]; ended: ClaimsEnded[]; last: { seq: string; batch: string; prices: string[]; sets: string; orders: number } | null } | null;
 };
+/** An order that waits in a market's hall. When its market comes to an outcome first, it goes back to its owner from slot `late` on. */
+export type ClaimOrder = { deposit: string; batch: string; late: string; sell: boolean; basket: [number, number]; limit: string; lots: string; owner: string };
+/** What an order for claims came to, until its owner takes it out. */
+export type ClaimsEnded = { deposit: string; batch: string; owner: string; lamports: string; legs: { leg: number; amount: string }[] };
 /** How long the proof of a venue's batch took its maker, and of how many orders it was. */
 export type VenueProof = { orders: number; lanes: number; micros: number; bytes: number };
 export type AgentLetter = { from: string; words: string[]; fee: string };

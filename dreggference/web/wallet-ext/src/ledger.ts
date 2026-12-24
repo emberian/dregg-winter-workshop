@@ -4,7 +4,7 @@
 //
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
-import { type Contract, type HallResult, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, Solana, U64, Unanswered, type VenueProof, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type HallResult, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, Solana, U64, Unanswered, type VenueProof, words } from "./node.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
@@ -1038,6 +1038,28 @@ export class Ledger {
   claimTo(address: string, leg: number, amount: bigint, to: string): Promise<Entry> {
     return this.#onClaims("Claim paid on", address, async of => ({ claimsPay: { of, leg, amount, to } }),
       s => ({ do: "pay", spend_hex: s.proofs?.[0], records: s.records.map(recorded) }), () => "Whoever has the address finds it. The ledger shows neither which leg it was nor how much.");
+  }
+  /** An order in the market's hall for the legs from `first` to `last`: `lots` of each at most, at `limit` of its levels for one of each together. `note`: a shielded note pays for a purchase. */
+  async claimOrder(address: string, sell: boolean, [first, last]: [number, number], limit: bigint, lots: bigint, note = false): Promise<Entry> {
+    if (!sell && !note) await this.#mine();
+    const salt = [...crypto.getRandomValues(new Uint8Array(24))].map(x => x.toString(16).padStart(2, "0")).join("");
+    let batch = 0n;
+    return this.#onClaims(sell ? "Claims for sale" : "Order for claims", address, async (of, at) => {
+      const { node, n } = await this.#pinned(), hall = of.hall as { start: string; open: string } | null;
+      if (!hall) throw new Error("The legs of this market are not traded.");
+      batch = (BigInt(at.slot) - BigInt(hall.start)) / BigInt(hall.open);
+      return { claimsOrder: { of, sell, first, last, batch, limit, lots, salt, fee: sell ? 0n : FEE, from: sell ? null : note ? { note: (await this.#shielded(node, n)).of } : { account: at } } };
+    }, (s, me) => ({ do: sell ? "offer" : "bid", batch: new U64(batch), limit: new U64(limit), lots: new U64(lots), basket: [first, last], salt_hex: salt, owner_hex: me,
+      ...(sell ? { spends_hex: s.proofs, records: s.records.map(recorded) }
+        : { fee: new U64(FEE), payer: note ? { note: { spend_wire_hex: s.proofs?.[0], change: recorded(s.change) } } : { account: { signer_pubkey_hex: me, signature_hex: s.signatures[0] } } }) }),
+    () => `It is in batch ${batch} of this market's hall.`);
+  }
+  /** Take out what an order of the hall came to: its lamports, and its legs as notes of this wallet. */
+  claimTake(address: string, d: ClaimsEnded): Promise<Entry> {
+    const random = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join(""), pays = BigInt(d.lamports), fee = pays > FEE ? FEE : 0n;
+    return this.#onClaims("Claims taken out", address, async (of, at) => ({ claimsTake: { of, deposit: d.deposit, lamports: d.lamports, legs: d.legs, fee, random, at } }),
+      (s, me) => ({ do: "take", deposit_hex: d.deposit, records: s.records.map(recorded), proof_hex: s.proofs?.[0] ?? null, to: pays ? { account: { signer_pubkey_hex: me, signature_hex: s.signatures[1] } } : null,
+        fee: new U64(fee), signature_hex: s.signatures[0] }), () => "The lamports are in your account, and the claims in notes that only this wallet reads.");
   }
 
   /** Lamports of the public account to an address on L1, the wallet's own unless there is another. */

@@ -257,7 +257,9 @@ impl Keys {
                 let signatures = plan.digests().iter().map(|d| self.ed.sign(d).to_bytes()).collect();
                 let made = plan.job(self.notes.secret(b"claims", &[random, shown]), signatures);
                 let (job, public) = made.ok_or("The ledger's proofs have parameters this wallet does not know.")?;
-                crate::leave_job(job);
+                if let Some(job) = job {
+                    crate::leave_job(job);
+                }
                 Ok(public.write())
             }
             Signs::Present(showing) => {
