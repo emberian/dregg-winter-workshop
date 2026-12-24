@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "dsig-field"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "dsig-solana-accounts"
@@ -46,6 +49,12 @@ name = "five8_core"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "059c31d7d36c43fe39d89e55711858b4da8be7eb6dabac23c7289b1a19489406"
+
+[[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "pinocchio"
