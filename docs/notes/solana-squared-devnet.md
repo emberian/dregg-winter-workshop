@@ -113,7 +113,9 @@ Nothing here lands an account, makes a call or fetches a token for anybody by it
 name, and has given up all files and all TCP ports but two when it begins to listen (Landlock; it does not start on a kernel without version 4 of it).
 
 **What a stranger can still spoil.** Many addresses together can use up the day's faucet, and keep L1 busy: a batch takes five seconds to settle there, so
-settling falls behind by as much. What a batch costs the payer
+settling falls behind by as much. Thirty addresses with two actions each use up the 60 of a minute, and everybody else is told to come back; the 65,536 networks of an IPv6 /48 count as four addresses in this, and
+many separate ones do not. Opening an account costs nothing, and a batch has room for two that are opened by themselves, so one address can have a batch made for every two, use up the allowance in little over an hour,
+and hold newcomers up after that. What a batch costs the payer
 they can ask for as often as the sequencer's allowance has it (`[purse]`): 50 batches at once and 15 an hour, which is 0.33 SOL a day, and then deposits share a batch every four minutes, or one that is made
 because the oldest has waited for half of the vault's window. The ledger's tree has 2^32 places and an address is in the one that its first four bytes name. So somebody who sees an address before anything is at it can
 take its place with a deposit of one lamport to an address like it. What is paid to the first address then goes back to its sender, and its owner has to make an account under another number, which `CreateAccount` takes and no page or wallet offers yet. An account that is there,

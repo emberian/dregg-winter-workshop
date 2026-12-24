@@ -9,8 +9,9 @@
 //! **More networks.** One site can have several ([`FrontConfig::also`]): the first is at `/node`, another at `/<its place>/node`, and `GET /networks` says which there are.
 //! They share nothing but the web app and the address: each has limits of its own.
 //!
-//! **Limits.** Each address (of IPv6, each /64) has a number of looks, actions, sockets and faucet payments. All of them together have a number of actions a
-//! minute, since each batch costs the operator a proof, fees on L1 and one of the committee's keys. A look that many want at once is asked of the node once a
+//! **Limits.** Each address (of IPv6, each /64) has a number of looks, actions, sockets and faucet payments, and the 65,536 of a /48, which one customer can have, have as many actions and payments
+//! together as [`NETWORK`] addresses. All of them together have a number of actions a
+//! minute, since each batch costs the operator a proof, fees on L1 and one of the committee's keys. What is refused for one of these limits is not counted on the others. A look that many want at once is asked of the node once a
 //! second, and events come from one socket for all.
 //!
 //! **Who asks.** The address is the connection's, or, of a connection from one of `behind`, the last that a proxy put into `X-Forwarded-For`. It is kept in
@@ -207,14 +208,11 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn take(&mut self, most: u32, span: Duration, now: Instant) -> bool {
+    /// Whether there is one to take at `now`.
+    fn has(&mut self, most: u32, span: Duration, now: Instant) -> bool {
         let gained = now.duration_since(self.at).as_secs_f64() / span.as_secs_f64() * f64::from(most);
         (self.left, self.at) = ((self.left + gained).min(f64::from(most)), now);
-        let ok = self.left >= 1.0;
-        if ok {
-            self.left -= 1.0;
-        }
-        ok
+        self.left >= 1.0
     }
 }
 
@@ -237,7 +235,8 @@ const SPAN: fn(What) -> Duration = |w| match w {
 
 #[derive(Default)]
 struct Known {
-    each: HashMap<(IpAddr, What), Bucket>,
+    /// By the address, or with `true` by the network that it is in ([`network_of`]).
+    each: HashMap<(IpAddr, bool, What), Bucket>,
     all: Option<Bucket>,
     all_keys: Option<Bucket>,
     all_queries: Option<Bucket>,
@@ -247,7 +246,7 @@ struct Known {
 impl Known {
     fn admit(&mut self, l: &Limits, who: IpAddr, what: What, now: Instant) -> Result<(), &'static str> {
         if self.each.len() >= MOST_KNOWN {
-            self.each.retain(|(_, w), b| now.duration_since(b.at) < SPAN(*w));
+            self.each.retain(|(_, _, w), b| now.duration_since(b.at) < SPAN(*w));
             if self.each.len() >= MOST_KNOWN {
                 return Err("too many ask at once: try again in a while");
             }
@@ -260,17 +259,31 @@ impl Known {
             What::Key => (l.keys, "too many keys for private look-ups from your address: wait some minutes"),
             What::Faucet => (l.faucet, "too many requests to the faucet from your address: come back tomorrow"),
         };
-        if !self.each.entry((who, what)).or_insert(Bucket { left: f64::from(most), at: now }).take(most, SPAN(what), now) {
-            return Err(no);
-        }
-        let (all, most) = match what {
-            What::Look | What::Solana => return Ok(()),
-            What::Key => (&mut self.all_keys, l.all_keys),
-            What::Query => (&mut self.all_queries, l.all_queries),
-            What::Act | What::Faucet => (&mut self.all, l.all_actions),
+        let mut all = match what {
+            What::Look | What::Solana => None,
+            What::Key => Some((&mut self.all_keys, l.all_keys)),
+            What::Query => Some((&mut self.all_queries, l.all_queries)),
+            What::Act | What::Faucet => Some((&mut self.all, l.all_actions)),
         };
-        let all = all.get_or_insert(Bucket { left: f64::from(most), at: now });
-        if all.take(most, Duration::from_secs(60), now) { Ok(()) } else { Err("the network is busy: try again in a minute") }
+        let network = network_of(who).filter(|_| all.is_some()).map(|n| ((n, true, what), most.saturating_mul(NETWORK), "too many from the network that your address is in: wait some minutes"));
+        let of = [Some(((who, false, what), most, no)), network];
+        // Nothing is taken anywhere unless there is one everywhere.
+        for (key, most, no) in of.iter().flatten() {
+            if !self.each.entry(*key).or_insert(Bucket { left: f64::from(*most), at: now }).has(*most, SPAN(what), now) {
+                return Err(no);
+            }
+        }
+        if let Some((all, most)) = &mut all {
+            let b = all.get_or_insert(Bucket { left: f64::from(*most), at: now });
+            if !b.has(*most, Duration::from_secs(60), now) {
+                return Err("the network is busy: try again in a minute");
+            }
+            b.left -= 1.0;
+        }
+        for (key, ..) in of.iter().flatten() {
+            self.each.get_mut(key).expect("looked at above").left -= 1.0;
+        }
+        Ok(())
     }
 }
 
@@ -279,6 +292,17 @@ fn known_as(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() >> 64 << 64)),
         v4 => v4,
+    }
+}
+
+/// How many addresses' actions, payments and private look-ups the addresses of one /48 have together.
+const NETWORK: u32 = 4;
+
+/// The /48 that an address of IPv6 is in.
+fn network_of(ip: IpAddr) -> Option<IpAddr> {
+    match ip {
+        IpAddr::V6(a) => Some(IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() >> 80 << 80))),
+        IpAddr::V4(_) => None,
     }
 }
 
@@ -763,6 +787,19 @@ mod tests {
         assert!(k.admit(&l, ip(3), What::Act, now).unwrap_err().contains("busy"));
         k.admit(&l, ip(3), What::Look, now).unwrap();
         // Half of ten minutes gives one of two back, and a minute all of everybody's.
+        // The third had nothing taken from it by that: a minute later it has both of its own.
+        for _ in 0..2 {
+            k.admit(&l, ip(3), What::Act, now + Duration::from_secs(60)).unwrap();
+        }
+        // A /48 has the actions of four addresses, whichever of its own it comes from.
+        let (l, mut n) = (Limits { all_actions: 100, ..l }, Known::default());
+        let six = |net: u16, sub: u16| known_as(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, net, sub, 0, 0, 0, 1)));
+        for i in 0..8 {
+            n.admit(&l, six(0, i), What::Act, now).unwrap();
+        }
+        assert!(n.admit(&l, six(0, 9), What::Act, now).unwrap_err().contains("the network that your address is in"));
+        n.admit(&l, six(0, 9), What::Look, now).unwrap();
+        n.admit(&l, six(1, 0), What::Act, now).unwrap();
         k.admit(&l, ip(1), What::Act, now + Duration::from_secs(301)).unwrap();
         assert!(k.admit(&l, ip(1), What::Act, now + Duration::from_secs(302)).is_err());
     }

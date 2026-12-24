@@ -129,7 +129,7 @@ sockets = 4         # open sockets of one address
 all_sockets = 500
 ```
 
-* **Name your proxy in `behind`, and nothing else.** The front takes the last address in `X-Forwarded-For`, and only from a connection of an address listed there. Without it every visitor shares the proxy's limits. An IPv6 visitor is counted by its /64.
+* **Name your proxy in `behind`, and nothing else.** The front takes the last address in `X-Forwarded-For`, and only from a connection of an address listed there. Without it every visitor shares the proxy's limits. An IPv6 visitor is counted by its /64, and the actions and payments of a whole /48 are those of four visitors.
 * `node`, `faucet` and `explorer` need an IP address and a port. A confined process can look up no name.
 * **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes a `faucet`, a `solana` and `[also.limits]` of its own. Its paths are under `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: a network with a pool has a faucet in its node.
 * The web app is read once, at the start. A new build is a new directory and a restart.
