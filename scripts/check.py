@@ -826,6 +826,8 @@ def step(name, cmd, cwd, mem, limit_s, weight=200, env=None, share=None):
         time.sleep(60)
     argv = scope(f"dwwfollow-{name}-{os.getpid()}-{int(t0)}", mem, limit_s, weight,
                  as_user(["env", "-i", *(f"{k}={x}" for k, x in e.items()), "bash", "-c", f"cd {shlex.quote(str(cwd))} && {cmd}"]))
+    while REPO and emitting():                                # the other repository's builds do not start beside an emission
+        time.sleep(10)
     with ONE if emitting() else contextlib.nullcontext(), open(lg, "w") as out:
         if LEAVING:                                           # one that waited for its turn does not start on the way out
             time.sleep(3600)
@@ -962,7 +964,8 @@ def lean_loop():
                     snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src), "lean": STATE["lean"]})
                 time.sleep(10)
                 continue
-            p = min(todo, key=lambda n: (STATE["stepped"].get(n, 0), n not in ("dsig-v2/lean", "panzk/lean")))
+            # The two most others and most checks import come round half an hour sooner.
+            p = min(todo, key=lambda n: STATE["stepped"].get(n, time.time() - 1200) - 1800 * (n in ("dsig-v2/lean", "panzk/lean")))
             STATE["stepped"][p] = time.time()
             d = LOGS / "lean" / f"{time.strftime('%m%d-%H%M%S')}-{c[:9]}"
             d.mkdir(parents=True)
@@ -1085,7 +1088,7 @@ def later(argv):
     lg = d / f"{lane}-{time.strftime('%m%d-%H%M%S')}.log"
     tell = ("import subprocess,sys; from pathlib import Path; lg=sys.argv[1]; r=subprocess.run(sys.argv[4:], stdout=open(lg,'w'), stderr=subprocess.STDOUT); "
             "t=[l for l in Path(lg).read_text(errors='replace').splitlines() if l.startswith('check:')][-1:]; "
-            "subprocess.run(['node', sys.argv[2], 'send', 'check', sys.argv[3], (' '.join(t) or 'check: no answer')[:500] + ' Log: ' + lg])")
+            "subprocess.run(['node', sys.argv[2], 'send', '--from', 'check-desk', '--to', sys.argv[3], (' '.join(t) or 'check: no answer')[:500] + ' Log: ' + lg])")
     subprocess.Popen([sys.executable, "-c", tell, str(lg), str(BUS / "xbus.mjs"), lane, sys.executable, __file__, *argv],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     print(f"check: asked; the answer comes to {lane} on the bus, the output is in {lg}")
@@ -1110,7 +1113,8 @@ def of_main(root, crate, target, filters):
                 if git("cat-file", "-t", g["commit"]).strip() == "commit" and not any(not re.search(r"\.(md|txt|tsv|py|sh)$", x) or x.startswith("scripts/artifacts") for x in moved):
                     print(f"check: green, observed: the integrator ran it on {h} at {g['commit'][:9]} (gate {f[0]}: {f[4]}); no code has changed on main since. Nothing was run. Log {h}:{g['log']}")
                     return 0
-    me, bus = f"check-{time.strftime('%H%M%S')}-{os.getpid()}", BUS / "xbus.jsonl"
+    me, bus = "check-desk", BUS / "xbus.jsonl"                # a peer of the bus, joined once: a reply to a name it does not know goes to all
+    asked = f"'{me} {crate} {target} {' '.join(filters)}' on "
     pos = bus.stat().st_size
     ts = str(int(time.time() * 1000))
     d = I.ROOTS["dregg-forge"] / "loop/requests"
@@ -1126,7 +1130,7 @@ def of_main(root, crate, target, filters):
             f.seek(pos)
             data = f.read()
         for l in data[: data.rfind(b"\n") + 1].splitlines():
-            if me.encode() in l:
+            if asked.encode() in l:
                 with contextlib.suppress(ValueError):
                     e = json.loads(l)
                     if e.get("to") == me:
