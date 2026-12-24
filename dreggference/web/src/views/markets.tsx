@@ -276,6 +276,6 @@ function Speed(p: { session: Session }) {
       <tr><td>An order book, 1,024 together</td><td class="n">0.38 ms</td><td>eight threads</td></tr>
       <tr><td>A plain pool, 1,024 together</td><td class="n">0.56 ms</td><td>one core</td></tr>
       <tr><td>One swap with a plain pool as a Solana program, all 52,495 instructions</td><td class="n">3,743 ms</td><td>one core</td></tr></tbody></table></div>
-    <p class="fine">On a desktop processor in December 2026, at the setting this network uses. The eight-thread runs shared the machine with other work. Beside the venue's proof the ledger proves each trader's own account: about 25 ms for each order on one core, which is by far the larger part.</p>
+    <p class="fine">On a desktop processor in December 2026, at the setting this network uses. The eight-thread runs shared the machine with other work. A batch here takes at most 64 orders a venue, so an order costs more than in these runs of 1,024, which the program bench_proof_fission in the repository makes again. Beside the venue's proof the ledger proves each trader's own account: about 25 ms for each order on one core, which is by far the larger part.</p>
   </Panel>;
 }
