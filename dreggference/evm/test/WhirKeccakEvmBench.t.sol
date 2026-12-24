@@ -55,11 +55,10 @@ contract WhirKeccakEvmBench {
     uint256 internal constant F_OFF_LEAF0 = 10;
     uint256 internal constant F_OFF_SIBLING0 = 11;
     uint256 internal constant F_OFF_LEAF_LAST = 12;
-    uint256 internal constant F_PROVE_US = 13;
-    uint256 internal constant F_KECCAK_CALLS = 15;
-    uint256 internal constant F_OFF_MASK_CLAIM = 18;
-    uint256 internal constant F_OFF_SALT0 = 19;
-    uint256 internal constant F_OFF_MASK_VALUE0 = 20;
+    uint256 internal constant F_KECCAK_CALLS = 13;
+    uint256 internal constant F_OFF_MASK_CLAIM = 16;
+    uint256 internal constant F_OFF_SALT0 = 17;
+    uint256 internal constant F_OFF_MASK_VALUE0 = 18;
 
     struct Fx {
         string name;
@@ -127,7 +126,7 @@ contract WhirKeccakEvmBench {
                 "| ", name, " | ", vm.toString(x.f[F_NUM_VARS]), " | ", vm.toString(x.proof.length), " | ",
                 vm.toString(cd), " | ", vm.toString(floor), " | ", vm.toString(exec), " | ", vm.toString(total), " | $",
                 _usd(_cents(total)), " | $", _usd(_cents(total) / perTx), " (/", vm.toString(perTx), ") | ",
-                vm.toString(x.f[F_PROVE_US] / 1000), " ms | ", vm.toString(x.f[F_KECCAK_CALLS]), " |"
+                vm.toString(x.f[F_KECCAK_CALLS]), " |"
             )
         );
     }
@@ -138,7 +137,7 @@ contract WhirKeccakEvmBench {
     }
 
     function test_gas_table() public {
-        emit log_string("| profile | n | proof B | calldata (16/4) | EIP-7623 floor (40/10) | verify exec | L1 total | USD | USD/tx | prove | keccak calls |");
+        emit log_string("| profile | n | proof B | calldata (16/4) | EIP-7623 floor (40/10) | verify exec | L1 total | USD | USD/tx | keccak calls |");
         emit log_string("|---|---|---|---|---|---|---|---|---|---|---|");
         _row("n16_johnson106", 1);
         _row("n16_johnson128", 1);

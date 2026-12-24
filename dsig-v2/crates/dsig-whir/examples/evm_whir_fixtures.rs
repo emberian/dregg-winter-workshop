@@ -1,4 +1,4 @@
-//! `evm_whir_fixtures [--only <profile>] [--sroot <hex32>] [--tag <suffix>]`: real `Keccak256`
+//! `evm_whir_fixtures [--only <profile>] [--sroot <hex32>] [--tag <suffix>] [--out <dir>]`: real `Keccak256`
 //! WHIR openings for the Lean-emitted EVM verifier (`Dreggference.Evm.WhirKeccakVerifier`).
 //!
 //! For every [`EvmProfile`] it commits to a random `2^num_vars` table, opens it at one random
@@ -13,6 +13,9 @@
 //!
 //! and `dreggference/lean/Dreggference/Evm/WhirKeccakKatData.lean`: the profile schedules and
 //! their verifying key digests, `Ext5` products and channel known answers.
+//!
+//! With `--out <dir>` it writes the two files of each profile there and nothing else, then the two
+//! openings [`BOUND`] names, each bound to the statements root its Foundry test computes.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -26,6 +29,13 @@ use dsig_whir::evm::{
     EvmProfile, EvmTier, KeccakChannel, decode_calldata, encode_calldata, statement_bytes, vk_digest,
 };
 use dsig_whir::{Keccak256, WhirParams, commit_with, open, verify};
+
+/// Openings bound to a statements root of a Foundry test: profile, suffix, root. The test
+/// (`test_vault_statements_root_matches_fixture`, `test_UpfrontWhirSettlement`) is red when its root changes.
+const BOUND: &[(&str, &str, &str)] = &[
+    ("n16_johnson106_zk", "_vault", "542a405a71df4d7605f224cfbdd71ea8c7f915c09b85b77472c1e546e25d780b"),
+    ("n16_johnson128_zk", "_bridge", "d4ace5621a7fc675b3766a0c8d38f1a603093b1fc7c070be6ccb8b1058125ea5"),
+];
 
 /// The `uint256[]` of `<profile>.meta.bin`, in order.
 const META_FIELDS: &[&str] = &[
@@ -42,8 +52,6 @@ const META_FIELDS: &[&str] = &[
     "off_leaf0",
     "off_sibling0",
     "off_leaf_last_round",
-    "prove_us",
-    "verify_us",
     "keccak_calls",
     "queries",
     "siblings",
@@ -286,8 +294,6 @@ fn run(profile: EvmProfile, sroot_arg: Option<[u8; 32]>, tag: &str, out_dir: &st
         off.leaf0 as u64,
         off.sibling0 as u64,
         off.leaf_last_round as u64,
-        prove.as_micros() as u64,
-        verify_t.as_micros() as u64,
         keccak_calls,
         queries as u64,
         siblings as u64,
@@ -410,6 +416,17 @@ fn main() {
     let only = arg("--only");
     let sroot = arg("--sroot").map(|h| <[u8; 32]>::try_from(unhex(&h).as_slice()).expect("32-byte root"));
     let tag = arg("--tag").unwrap_or_default();
+    if let Some(dir) = arg("--out") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        for profile in EvmProfile::all() {
+            run(profile, None, "", &dir);
+            for (_, tag, sroot) in BOUND.iter().filter(|b| b.0 == profile.name()) {
+                run(profile, Some(unhex(sroot).try_into().expect("32-byte root")), tag, &dir);
+            }
+        }
+        return;
+    }
     let root = root_dir();
     let out_dir = root.join("dreggference/evm/test/fixtures/whir");
     std::fs::create_dir_all(&out_dir).expect("fixture dir");
