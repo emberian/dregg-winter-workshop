@@ -296,9 +296,11 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
     if not FORGE and name == "build":
         BUSY.add("the build")
     # forge has 30 GB, of which a RAM disk and three build slots of other lanes may take all: on 2026-12-24 at 00:10 it stood still, and the
-    # services on it, with this loop's 20. Nothing starts there without FORGE_LEAVE_GB beside what it may take itself (at most 5 are asked for).
-    while FORGE and available_gb() < FORGE_LEAVE_GB + min(5, int(mem.rstrip("G"))):
-        doing(who, f"waiting: {available_gb()} GB of memory available on the machine, {FORGE_LEAVE_GB + min(5, int(mem.rstrip('G')))} wanted")
+    # services on it, with this loop's 20. Nothing starts there without FORGE_LEAVE_GB beside what it may take itself, of which at most 3 are
+    # asked for: guard() holds the rest of it down while it runs.
+    want = FORGE_LEAVE_GB + min(3, int(mem.rstrip("G")))
+    while FORGE and available_gb() < want:
+        doing(who, f"waiting: {available_gb()} GB of memory available on the machine, {want} wanted")
         time.sleep(10)
     if was and NOW.get(who) != was and not was[1].startswith("waiting"):      # it waited, and now runs: say again what it does
         doing(who, was[1])
