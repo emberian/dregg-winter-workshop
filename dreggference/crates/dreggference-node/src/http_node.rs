@@ -128,6 +128,7 @@ const MAX_SESSION_BYTES_PER_TAB: usize = 32 << 20;
 const MAX_SESSION_BYTES_TOTAL: usize = 512 << 20;
 const MAX_DEFENSE_BYTES: usize = 512 << 20;
 const MAX_PACKED_GEOMETRIES: usize = 4;
+/// Chain-RPC calls that what clients send to one worker may have open at a time.
 const MAX_CHAIN_RPC_CALLS: usize = 2;
 /// Chain-RPC calls reserved for claims, which nothing a client sends can occupy: a flood of
 /// registrations or pool opens cannot hold off the claim sweeper until an escrow expires.
@@ -247,14 +248,12 @@ fn receipt_slot_at(current: u64, min_slot: u64) -> Result<u64, String> {
 }
 
 static ACTIVE_PRESTAGE_THREADS: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_CHAIN_RPC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_CLAIM_RPC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-/// RAII counter slot for bounding background thread concurrency.
-struct ThreadSlot(&'static AtomicUsize);
+/// One of the at most `max` that hold `counter` at a time; dropping it gives it back.
+struct ThreadSlot<'a>(&'a AtomicUsize);
 
-impl ThreadSlot {
-    fn try_acquire(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
+impl<'a> ThreadSlot<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, max: usize) -> Option<Self> {
         let mut cur = counter.load(Ordering::Acquire);
         loop {
             if cur >= max {
@@ -268,7 +267,7 @@ impl ThreadSlot {
     }
 }
 
-impl Drop for ThreadSlot {
+impl Drop for ThreadSlot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -2284,6 +2283,9 @@ impl DefenseCache {
 }
 
 struct WorkerState {
+    /// Open calls to this worker's own chain RPC, for clients ([`MAX_CHAIN_RPC_CALLS`]) and for claims ([`MAX_CLAIM_RPC_CALLS`]).
+    chain_rpc_calls: AtomicUsize,
+    claim_rpc_calls: AtomicUsize,
     program_id: Address,
     model_id: u64,
     /// Every key the worker signs with, in this process or behind a `signer-daemon` socket.
@@ -4320,6 +4322,8 @@ impl WorkerHttpServer {
         };
         let vrf_master_seed = dark_pouw::xof::SeedSource::OsEntropy.draw(b"dreggference/http/vrf-master-seed");
         let state = Arc::new(WorkerState {
+            chain_rpc_calls: AtomicUsize::new(0),
+            claim_rpc_calls: AtomicUsize::new(0),
             program_id: cfg.program_id,
             model_id: cfg.model_id,
             worker_address: signer.public_keys().address(),
@@ -5232,7 +5236,7 @@ fn claim_tab_now(
     tab: &TabId,
 ) -> Result<TabClaimResponse, (&'static str, String)> {
     let tab = *tab;
-    let _rpc_permit = ThreadSlot::try_acquire(&ACTIVE_CLAIM_RPC_CALLS, MAX_CLAIM_RPC_CALLS)
+    let _rpc_permit = ThreadSlot::try_acquire(&state.claim_rpc_calls, MAX_CLAIM_RPC_CALLS)
         .ok_or(("429 Too Many Requests", "worker claim RPC concurrency budget exhausted".into()))?;
     let mut rpc = state
         .rpc_client
@@ -5330,7 +5334,7 @@ fn handle_tab_register(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         _ => return ("400 Bad Request", err_json("incomplete QAUTH key binding")),
     };
     if !state.tab_registered(&tab) {
-        let Some(_rpc_permit) = ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS) else {
+        let Some(_rpc_permit) = ThreadSlot::try_acquire(&state.chain_rpc_calls, MAX_CHAIN_RPC_CALLS) else {
             return ("429 Too Many Requests", err_json("worker chain-RPC concurrency budget exhausted"));
         };
         if let Err((status, msg)) = state.register_tab_from_chain(&tab) {
@@ -5385,7 +5389,7 @@ fn handle_channel_register(state: &WorkerState, body: &[u8]) -> (&'static str, V
     let Some(rpc) = state.rpc_client.clone() else {
         return ("503 Service Unavailable", err_json("worker has no chain RPC configured"));
     };
-    let Some(_rpc_permit) = ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS) else {
+    let Some(_rpc_permit) = ThreadSlot::try_acquire(&state.chain_rpc_calls, MAX_CHAIN_RPC_CALLS) else {
         return ("429 Too Many Requests", err_json("worker chain-RPC concurrency budget exhausted"));
     };
     let vault = Address::new_from_array(vault_arr);
@@ -6868,11 +6872,11 @@ fn confirm_pool_escrow(
 fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
     // The permit covers chain reads and writes only. It is released across the CPU-bound proof
     // verification below and taken again for the submission, so proof work never holds one.
-    let acquire_rpc = || -> Result<Option<ThreadSlot>, (&'static str, Vec<u8>)> {
+    let acquire_rpc = || -> Result<Option<ThreadSlot<'_>>, (&'static str, Vec<u8>)> {
         if state.rpc_client.is_none() {
             return Ok(None);
         }
-        ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS)
+        ThreadSlot::try_acquire(&state.chain_rpc_calls, MAX_CHAIN_RPC_CALLS)
             .map(Some)
             .ok_or_else(|| {
                 (
