@@ -22,10 +22,11 @@ use std::sync::{Arc, OnceLock};
 
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
+use dsig_slab::micro_voleith::MicroVoleithProfile;
 use oblivious_naming::kept;
 use oblivious_naming::ledger::{self, DEPTH};
 use oblivious_naming::mail::ENVELOPE_BYTES;
-use oblivious_naming::{MAX_TX_BYTES, ObliviousDirectory, SEALED_ENTRY_WIRE_BYTES, SealedDirectoryEntry, ZeroRevealTx};
+use oblivious_naming::{MAX_TX_BYTES, ObliviousDirectory, SEALED_ENTRY_WIRE_BYTES, SealedDirectoryEntry, ZeroRevealProofBackend, ZeroRevealTx};
 use panzk_zkvm::solana_squared::collection::{Book as Studio, CollectionKey, Given, STUDIO as NAME};
 use panzk_zkvm::solana_squared::step::{Auth, Batch, KEY_DEPTH, Keys, Ledger, Moves, Root, StepLeg, Transaction, tx_of, wide};
 use panzk_zkvm::solana_squared::step::claims::key_of;
@@ -86,6 +87,17 @@ pub struct Letter {
     pub envelope: Vec<u8>,
 }
 
+/// The tiers of a name's proof that a network of this profile takes: none that is weaker than what the network says of its other proofs. Whoever registers names the tier in the proof.
+fn accepted(profile: BinZkProfile) -> &'static [ZeroRevealProofBackend] {
+    use ZeroRevealProofBackend::{MicroVoleith, UniformPlan};
+    // The other two tiers of `MicroVoleith` are for classical adversaries.
+    static FULL: [ZeroRevealProofBackend; 3] = [MicroVoleith(MicroVoleithProfile::Qrom128), UniformPlan(BinZkProfile::Standard128), UniformPlan(BinZkProfile::Everyday80)];
+    match profile {
+        BinZkProfile::Everyday80 => &FULL,
+        _ => &FULL[..2],
+    }
+}
+
 /// The directory and the letters between two batches.
 #[derive(Clone)]
 pub struct Names {
@@ -120,8 +132,8 @@ impl Names {
         (self.mail, self.sent)
     }
 
-    fn apply(&mut self, tx: &ZeroRevealTx) -> Result<SealedDirectoryEntry, String> {
-        let slot = self.dir.apply_tx(tx).map_err(|e| format!("the directory refuses it: {e:?}"))?;
+    fn apply(&mut self, tx: &ZeroRevealTx, profile: BinZkProfile) -> Result<SealedDirectoryEntry, String> {
+        let slot = self.dir.apply_tx(tx, accepted(profile)).map_err(|e| format!("the directory refuses it: {e:?}"))?;
         Ok(self.dir.entry_at_slot(slot).expect("the entry it just made").clone())
     }
 
@@ -204,15 +216,15 @@ impl Book {
     }
 
     /// Register or change a name.
-    pub fn name(&mut self, names: &mut Arc<Names>, tx: &[u8]) -> Result<(), String> {
+    pub fn name(&mut self, names: &mut Arc<Names>, tx: &[u8], profile: BinZkProfile) -> Result<(), String> {
         self.room()?;
         if tx.len() > MAX_TX_BYTES {
             return Err("a name's transaction is not that long".into());
         }
         let tx = ZeroRevealTx::from_bytes(tx).ok_or("not a name's transaction")?;
         // What does not check costs no copy of the directory.
-        oblivious_naming::verify_zero_reveal_action(&tx.statement, &tx.proof).map_err(|e| format!("the proof: {e:?}"))?;
-        self.entries.push(Arc::make_mut(names).apply(&tx)?);
+        oblivious_naming::verify_zero_reveal_action(&tx.statement, &tx.proof, accepted(profile)).map_err(|e| format!("the proof: {e:?}"))?;
+        self.entries.push(Arc::make_mut(names).apply(&tx, profile)?);
         self.moved = true;
         Ok(())
     }
@@ -264,13 +276,13 @@ impl Book {
     }
 
     /// What waits in the directory's forced queue goes before anything else of a batch.
-    pub fn forced(&mut self, names: &mut Arc<Names>) {
+    pub fn forced(&mut self, names: &mut Arc<Names>, profile: BinZkProfile) {
         if names.dir.forced_box_len() == 0 {
             return;
         }
         self.moved = true;
         let n = Arc::make_mut(names);
-        for o in n.dir.drain_all_forced() {
+        for o in n.dir.drain_all_forced(accepted(profile)) {
             if let oblivious_naming::ForcedDrainOutcome::Included { slot_idx, .. } = o {
                 self.entries.extend(n.dir.entry_at_slot(slot_idx).cloned());
             }

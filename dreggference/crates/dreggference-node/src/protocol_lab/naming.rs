@@ -455,7 +455,7 @@ fn register_in(lab: &mut NamingLab, req: &ModeRequest, web_claim: Option<&WebCla
             prove_ms = ms_since(t);
             proof_bytes = proof.byte_len();
             let t = Instant::now();
-            if let Err(e) = verify_zero_reveal_action(&statement, &proof) {
+            if let Err(e) = verify_zero_reveal_action(&statement, &proof, &[backend]) {
                 return naming_err("verify_zero_reveal_action", e);
             }
             verify_ms = ms_since(t);
@@ -479,7 +479,7 @@ fn register_in(lab: &mut NamingLab, req: &ModeRequest, web_claim: Option<&WebCla
             let tx = ZeroRevealTx { statement, sealed_record: sealed, proof, expected_record_seq: 0 };
             extra.insert("tx_digest_hex".into(), json!(hex(&tx.tx_digest())));
             let t = Instant::now();
-            slot_idx = match lab.dir.apply_tx(&tx) {
+            slot_idx = match lab.dir.apply_tx(&tx, &[backend]) {
                 Ok(s) => s,
                 Err(e) => return naming_err("ObliviousDirectory::apply_tx", e),
             };

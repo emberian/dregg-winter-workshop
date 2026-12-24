@@ -27,8 +27,9 @@ fn no_randomness(_: &mut [u8]) -> Result<(), getrandom_02::Error> {
 /// The transaction of `job`, checked as a member of the committee checks it: `ZeroRevealTx::to_bytes`.
 pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
     let job = Job::from_bytes(job).ok_or("Not a name to register.")?;
-    let tx = ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128)).map_err(|e| format!("The name was not proved: {}.", said(&e)))?;
-    oblivious_naming::verify_zero_reveal_action(&tx.statement, &tx.proof).map_err(|_| "The proof does not check. Nothing was sent.")?;
+    let by = ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128);
+    let tx = ZeroRevealTx::of_job(&job, by).map_err(|e| format!("The name was not proved: {}.", said(&e)))?;
+    oblivious_naming::verify_zero_reveal_action(&tx.statement, &tx.proof, &[by]).map_err(|_| "The proof does not check. Nothing was sent.")?;
     Ok(tx.to_bytes())
 }
 

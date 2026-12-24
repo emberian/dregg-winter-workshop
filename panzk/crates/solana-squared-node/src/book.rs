@@ -1560,7 +1560,7 @@ impl Work {
             }
             MempoolAction::Market { act } => self.market(env, act, beside.paid),
             MempoolAction::FissionOrder { .. } | MempoolAction::ShieldedSwap { .. } => Err("trades run together".into()),
-            MempoolAction::Name { tx_hex } => self.book.name(&mut self.state.names, &unhex("a name's transaction", tx_hex)?).map(|()| Value::Null),
+            MempoolAction::Name { tx_hex } => self.book.name(&mut self.state.names, &unhex("a name's transaction", tx_hex)?, env.of.profile).map(|()| Value::Null),
             MempoolAction::NameLetter { envelope_hex } => {
                 let number = self.book.letter(&mut self.state.names, &unhex("a letter", envelope_hex)?)?;
                 Ok(json!({ "letter": number.to_string() }))
@@ -1954,7 +1954,7 @@ impl Draft {
         }
         let inbox = state.ledger.inbox;
         let mut w = Work { batch, proofs: vec![], notes_at: BTreeMap::new(), state, gone: vec![], book: names::Book::default() };
-        w.book.forced(&mut w.state.names);
+        w.book.forced(&mut w.state.names, env.of.profile);
         for (index, e) in (inbox..).zip(entries) {
             w.take_in(env, index, e)?;
         }
@@ -2771,14 +2771,17 @@ mod tests {
         let mut t = Two { sequencer, member, state };
         assert!(t.member.claimless);
         let scope = t.state.names.dir.directory_scope();
-        let name = |name: &str, n: u8, replaces: Option<u64>| {
+        use dsig_slab::micro_voleith::MicroVoleithProfile::{Fast128, Qrom128};
+        let by = |tier, name: &str, n: u8, replaces: Option<u64>| {
             let job = Job { secret: [n; 32], random: [n ^ 0x40; 32], scope, guardians: [0; 32], replaces, account: [n; 32], solana: [n; 32], payment: payment(n), name: name.into() };
-            let tx = ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(Default::default())).unwrap();
+            let tx = ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(tier)).unwrap();
             MempoolAction::Name { tx_hex: hex::encode(tx.to_bytes()) }
         };
+        let name = |name: &str, n: u8, replaces: Option<u64>| by(Qrom128, name, n, replaces);
         let before = t.state.names.clone();
-        let a = t.batch(&[], vec![name("alice", 1, None), name("alice", 2, None), name("bob", 2, None)], &[]);
-        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true], "a name is one owner's");
+        let a = t.batch(&[], vec![name("alice", 1, None), name("alice", 2, None), name("bob", 2, None), by(Fast128, "carol", 3, None)], &[]);
+        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true, false], "a name is one owner's, and its proof is as strong as the network's");
+        assert!(a.results[3].as_ref().unwrap_err().contains("Fast128"));
         assert!(a.batch.claims().is_empty());
         let entries = names_of(&a.data).unwrap().entries;
         assert_eq!(entries.len(), 2);
@@ -2818,7 +2821,7 @@ mod tests {
             MempoolAction::Piece { given_hex: hex::encode(Given::New(Box::new(p)).to_bytes()) }
         };
         let job = Job { secret: [1; 32], random: [2; 32], scope: t.state.names.dir.directory_scope(), guardians: [0; 32], replaces: None, account: [1; 32], solana: [1; 32], payment: payment(1), name: "alice".into() };
-        let name = MempoolAction::Name { tx_hex: hex::encode(ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(Default::default())).unwrap().to_bytes()) };
+        let name = MempoolAction::Name { tx_hex: hex::encode(ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(dsig_slab::micro_voleith::MicroVoleithProfile::Qrom128)).unwrap().to_bytes()) };
         let all: Vec<_> = (0..=names::MOST_PIECES as u8).map(mint).chain([name]).collect();
         let a = t.batch(&[], all, &[]);
         // The last mint is one too many for a batch, and goes with the next.

@@ -566,6 +566,14 @@ pub enum ZeroRevealProof {
 }
 
 impl ZeroRevealProof {
+    /// How it says it was made. A verifier has to know what it accepts ([`verify_zero_reveal_action`]).
+    pub fn backend(&self) -> ZeroRevealProofBackend {
+        match self {
+            Self::MicroVoleith { profile, .. } => ZeroRevealProofBackend::MicroVoleith(*profile),
+            Self::UniformPlan { profile, .. } => ZeroRevealProofBackend::UniformPlan(*profile),
+        }
+    }
+
     pub fn byte_len(&self) -> usize {
         match self {
             Self::MicroVoleith { proof, .. } => proof.byte_len(),
@@ -923,10 +931,15 @@ impl ZeroRevealTx {
 
 /// Verify a 1-Step Zero-Reveal Registration or Unlinkable Update proof against the pinned Lean
 /// [`OBLIVIOUS_NAME_SLBC`] circuit.
+/// The proof says at which tier it was made, and whoever made it chose that: `accepts` has the tiers that the verifier takes.
 pub fn verify_zero_reveal_action(
     stmt: &ZeroRevealStatement,
     proof: &ZeroRevealProof,
+    accepts: &[ZeroRevealProofBackend],
 ) -> Result<(), NamingError> {
+    if !accepts.contains(&proof.backend()) {
+        return Err(NamingError::ProofVerificationFailed(format!("a proof by {:?}, which is not accepted here", proof.backend())));
+    }
     if stmt.action_kind != ACTION_REGISTER && stmt.action_kind != ACTION_UPDATE {
         return Err(NamingError::InvalidActionKind(stmt.action_kind));
     }
@@ -2307,7 +2320,7 @@ impl ObliviousDirectory {
 
     /// Permissionlessly apply a 1-step zero-reveal [`ZeroRevealTx`] (register OR unlinkable update).
     /// Zero privileged coordinator signature is checked or required.
-    pub fn apply_tx(&mut self, tx: &ZeroRevealTx) -> Result<u64, NamingError> {
+    pub fn apply_tx(&mut self, tx: &ZeroRevealTx, accepts: &[ZeroRevealProofBackend]) -> Result<u64, NamingError> {
         // enforce exact fixed ciphertext width BEFORE proof verification or state mutation.
         if tx.sealed_record.ciphertext.len() != RECORD_PLAINTEXT_BYTES {
             return Err(NamingError::MalformedRecord(
@@ -2324,7 +2337,7 @@ impl ObliviousDirectory {
         if self.spent_fee_nullifiers.contains(&stmt.fee_nullifier) {
             return Err(NamingError::FeeNullifierAlreadySpent);
         }
-        verify_zero_reveal_action(stmt, &tx.proof)?;
+        verify_zero_reveal_action(stmt, &tx.proof, accepts)?;
 
         match stmt.action_kind {
             ACTION_REGISTER => {
@@ -2659,11 +2672,11 @@ impl ObliviousDirectory {
     }
 
     /// Permissionlessly drain and execute the oldest item in the L1 forced-inclusion box (`O(1)` pop).
-    pub fn drain_forced_one(&mut self) -> Result<ForcedDrainOutcome, NamingError> {
+    pub fn drain_forced_one(&mut self, accepts: &[ZeroRevealProofBackend]) -> Result<ForcedDrainOutcome, NamingError> {
         let item = self.forced_box.pop_front().ok_or(NamingError::ForcedBoxEmpty)?;
         let name_key = item.tx.statement.name_key;
         let action_kind = item.tx.statement.action_kind;
-        match self.apply_tx(&item.tx) {
+        match self.apply_tx(&item.tx, accepts) {
             Ok(slot_idx) => Ok(ForcedDrainOutcome::Included {
                 name_key,
                 slot_idx,
@@ -2674,9 +2687,9 @@ impl ObliviousDirectory {
     }
 
     /// Permissionlessly drain all pending items from the L1 forced-inclusion box.
-    pub fn drain_all_forced(&mut self) -> Vec<ForcedDrainOutcome> {
+    pub fn drain_all_forced(&mut self, accepts: &[ZeroRevealProofBackend]) -> Vec<ForcedDrainOutcome> {
         let mut out = Vec::with_capacity(self.forced_box.len());
-        while let Ok(outcome) = self.drain_forced_one() {
+        while let Ok(outcome) = self.drain_forced_one(accepts) {
             out.push(outcome);
         }
         out
@@ -3982,6 +3995,13 @@ impl PetnameBook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tiers of these tests' proofs.
+    const ANY: &[ZeroRevealProofBackend] = &[
+        ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128),
+        ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Qrom128),
+        ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128),
+    ];
     use dregg_onion::hornet::{ClientCircuit, RelayNode, HOPS, SURB_E2E_TAG_LEN};
     #[cfg(feature = "attested")]
     use dsig_dark_coord::gate_slot::{GateSlot, Tag};
@@ -4412,16 +4432,20 @@ mod tests {
         let mut tampered_tx = tx_alice.clone();
         tampered_tx.sealed_record.ciphertext[0] ^= 0x01;
         assert_eq!(
-            dir.apply_tx(&tampered_tx),
+            dir.apply_tx(&tampered_tx, ANY),
             Err(NamingError::CiphertextDigestMismatch)
         );
         // Tampered lease_era in public statement MUST be rejected by action_digest + ZK verifier.
         let mut tampered_stmt_tx = tx_alice.clone();
         tampered_stmt_tx.statement.lease_era += 1;
-        assert!(dir.apply_tx(&tampered_stmt_tx).is_err());
+        assert!(dir.apply_tx(&tampered_stmt_tx, ANY).is_err());
+
+        // Its proof is good, and of a tier that this verifier does not take.
+        let other = [ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128), ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128)];
+        assert!(matches!(dir.apply_tx(&tx_alice, &other), Err(NamingError::ProofVerificationFailed(e)) if e.contains("Qrom128")));
 
         let t1 = Instant::now();
-        let slot_alice = dir.apply_tx(&tx_alice).expect("register alice");
+        let slot_alice = dir.apply_tx(&tx_alice, ANY).expect("register alice");
         let mv_verify_ms = t1.elapsed().as_secs_f64() * 1e3;
         assert_eq!(slot_alice, 1);
 
@@ -4438,7 +4462,7 @@ mod tests {
             ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128),
             &mut rng,
         );
-        assert_eq!(dir.apply_tx(&dup_tx), Err(NamingError::NameAlreadyRegistered));
+        assert_eq!(dir.apply_tx(&dup_tx, ANY), Err(NamingError::NameAlreadyRegistered));
 
         // 3. 1-Step Zero-Reveal Register `"bob-42"` with hiding `UniformPlan(Standard128)` (QROM-128).
         let bob_rec0 = make_record(&bob_c, 21, 100, 0);
@@ -4457,7 +4481,7 @@ mod tests {
         );
         let up_prove_ms = t2.elapsed().as_secs_f64() * 1e3;
         let t3 = Instant::now();
-        let slot_bob = dir.apply_tx(&tx_bob).expect("register bob-42 via UniformPlan");
+        let slot_bob = dir.apply_tx(&tx_bob, ANY).expect("register bob-42 via UniformPlan");
         let up_verify_ms = t3.elapsed().as_secs_f64() * 1e3;
         assert_eq!(slot_bob, 2);
         eprintln!(
@@ -4479,7 +4503,7 @@ mod tests {
             ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128),
             &mut rng,
         );
-        assert_eq!(dir.apply_tx(&hijack_tx), Err(NamingError::OwnerAuthMismatch));
+        assert_eq!(dir.apply_tx(&hijack_tx, ANY), Err(NamingError::OwnerAuthMismatch));
 
         // 5. Authorized unlinkable update + owner rotation by Alice (`alice_owner -> alice2_owner`).
         let alice_rec1 = make_record(&alice2_c, 30, 105, 1);
@@ -4495,7 +4519,7 @@ mod tests {
             ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128),
             &mut rng,
         );
-        assert_eq!(dir.apply_tx(&upd_tx).expect("update alice"), slot_alice);
+        assert_eq!(dir.apply_tx(&upd_tx, ANY).expect("update alice"), slot_alice);
         assert_eq!(
             dir.entry_at_slot(slot_alice).unwrap().owner_auth_root,
             alice2_owner
@@ -4503,7 +4527,7 @@ mod tests {
         assert_eq!(dir.entry_at_slot(slot_alice).unwrap().record_seq, 1);
         // Replay of the exact same update tx is rejected via spent fee_nullifier.
         assert_eq!(
-            dir.apply_tx(&upd_tx),
+            dir.apply_tx(&upd_tx, ANY),
             Err(NamingError::FeeNullifierAlreadySpent)
         );
 
@@ -4531,7 +4555,7 @@ mod tests {
             Err(NamingError::ForcedInclusionOverdue { .. })
         ));
         // Permissionless L1 drain includes Charlie without any coordinator.
-        let outcome = dir.drain_forced_one().expect("drain forced");
+        let outcome = dir.drain_forced_one(ANY).expect("drain forced");
         assert!(matches!(
             outcome,
             ForcedDrainOutcome::Included {
@@ -4559,7 +4583,7 @@ mod tests {
             ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128),
             &mut rng,
         );
-        assert_eq!(dir.apply_tx(&upd2_tx).expect("update by rotated owner"), slot_alice);
+        assert_eq!(dir.apply_tx(&upd2_tx, ANY).expect("update by rotated owner"), slot_alice);
     }
 
     #[test]
@@ -4597,8 +4621,8 @@ mod tests {
             ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128),
             &mut rng,
         );
-        dir.apply_tx(&tx_a).expect("reg alice");
-        dir.apply_tx(&tx_b).expect("reg bob-node");
+        dir.apply_tx(&tx_a, ANY).expect("reg alice");
+        dir.apply_tx(&tx_b, ANY).expect("reg bob-node");
         let trusted_root = dir.finalize_epoch(10).expect("finalize");
 
         // Compile REAL production `Everyday80` `BsgsSubringEngine` 2-Phase EpochPIR mirror.
@@ -4774,7 +4798,7 @@ mod tests {
         let back = ZeroRevealTx::from_bytes(&wire).unwrap();
         assert!(ZeroRevealTx::from_bytes(&wire[..wire.len() - 1]).is_none());
         assert!(ZeroRevealTx::from_bytes(&[&wire[..], &[0]].concat()).is_none());
-        dir.apply_tx(&back).unwrap();
+        dir.apply_tx(&back, ANY).unwrap();
         dir.enqueue_forced(tx.clone()).unwrap();
         // So is a directory, with what waits in it.
         let kept = dir.to_bytes().unwrap();
@@ -4864,7 +4888,7 @@ mod tests {
         );
         let fast_prove_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
-        dir.apply_tx(&tx).expect("register ember-node-1");
+        dir.apply_tx(&tx, ANY).expect("register ember-node-1");
         let fast_verify_ms = t1.elapsed().as_secs_f64() * 1e3;
         let trusted_root = dir.finalize_epoch(5).expect("finalize");
 
@@ -4954,7 +4978,7 @@ mod tests {
             let mut bad_tx = tx_ok.clone();
             bad_tx.sealed_record.ciphertext = vec![0xAA; bad_len];
             assert!(
-                matches!(dir.apply_tx(&bad_tx), Err(NamingError::MalformedRecord(_))),
+                matches!(dir.apply_tx(&bad_tx, ANY), Err(NamingError::MalformedRecord(_))),
                 "H5: apply_tx MUST reject ciphertext length {bad_len}"
             );
             assert!(
@@ -4968,10 +4992,10 @@ mod tests {
         let mut bad_reg_seq = tx_ok.clone();
         bad_reg_seq.expected_record_seq = 1;
         assert_eq!(
-            dir.apply_tx(&bad_reg_seq),
+            dir.apply_tx(&bad_reg_seq, ANY),
             Err(NamingError::ExpectedRecordSeqMismatch { expected: 0, got: 1 })
         );
-        let slot = dir.apply_tx(&tx_ok).expect("valid DualMac register");
+        let slot = dir.apply_tx(&tx_ok, ANY).expect("valid DualMac register");
 
         let mut upd_rec1 = dual_rec.clone();
         upd_rec1.record_seq = 1;
@@ -4989,11 +5013,11 @@ mod tests {
         );
         bad_upd.expected_record_seq = 5;
         assert_eq!(
-            dir.apply_tx(&bad_upd),
+            dir.apply_tx(&bad_upd, ANY),
             Err(NamingError::ExpectedRecordSeqMismatch { expected: 0, got: 5 })
         );
         bad_upd.expected_record_seq = 0;
-        assert_eq!(dir.apply_tx(&bad_upd).expect("valid CAS update"), slot);
+        assert_eq!(dir.apply_tx(&bad_upd, ANY).expect("valid CAS update"), slot);
         assert_eq!(dir.entry_at_slot(slot).unwrap().record_seq, 1);
 
         // H6: Production `EpochPirMirror::compile_snapshot` & `EpochPirClient::new` MUST reject
