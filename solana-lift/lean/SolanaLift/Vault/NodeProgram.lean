@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Emitted
 import SolanaLift.Vault.Stakers
+import SolanaLift.Vault.OutFrozen
 import SolanaLift.Vault.Written
 import SolanaLift.Vault.Consent
 
@@ -42,7 +43,8 @@ def joined (l : List Module) : Module :=
     let m := m.moved all.functions.length
     ⟨all.functions ++ m.functions, (all.instructions.filter fun x => !(m.instructions.map (·.1)).contains x.1) ++ m.instructions⟩) ⟨[], []⟩
 
-def modules : List Module := [⟨[], Vault.handlers⟩, ⟨Stakers.functions, Stakers.instructions⟩, ⟨[], Written.instructions⟩, ⟨[], Consent.instructions⟩]
+def modules : List Module := [⟨[], Vault.handlers⟩, ⟨Stakers.functions, Stakers.instructions⟩, ⟨Out.parts, [(Life.opEscape, Out.escape), (Out.opUnmade, Out.unmade), (Out.opBelow, Out.below)]⟩,
+  ⟨[], Written.instructions⟩, ⟨[], Consent.instructions⟩]
 
 def all : Module := joined modules
 

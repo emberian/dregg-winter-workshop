@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The instructions that only the node's program has (`SolanaLift.Vault.NodeProgram`, `artifacts/vault_node.so` or `LEAN_NODE_VAULT_SO`), beside the Rust program: accounts of written bytes, and the
-//! run that reads a one-time signature. Before each instruction that both take, both are given it with something changed.
+//! run that reads a one-time signature, by which an account then leaves a frozen vault. Before each instruction that both take, both are given it with something changed.
 use super::*;
 use dsig_solana_wire::claim_run::dg;
 use dsig_solana_wire::crossing::name_below;
-use dsig_solana_wire::ledger_run::{Dg, KEY_DEPTH, KEY_PATH, RUN_SEED, SHOWN, SIG_CHAINS, SIG_SUM, ZERO, bytes, chain_from, compress, digit_sum, salted, walk};
+use dsig_solana_wire::ledger_run::{Dg, EMPTY_DATA, KEY_DEPTH, KEY_PATH, RUN_SEED, SHOWN, SIG_CHAINS, SIG_SUM, ZERO, bytes, chain_from, compress, digit_sum, salted, walk};
 use dsig_solana_wire::wind_out;
 use dsig_solana_wire::wire::*;
 
 /// The Rust program and the node's.
-fn both() -> Both {
+pub fn both() -> Both {
     let mut b = Both::new();
     let so = std::env::var("LEAN_NODE_VAULT_SO").unwrap_or_else(|_| format!("{}/artifacts/vault_node.so", env!("CARGO_MANIFEST_DIR")));
     b.lean.add_program(PROGRAM, &std::fs::read(so).unwrap()).unwrap();
-    b.quiet = true;
     b
 }
 
@@ -83,6 +82,7 @@ fn payload(len: usize, known: bool) -> Vec<u8> {
 #[test]
 fn bytes_are_written_sealed_and_closed() {
     let (mut b, mut rng) = (both(), Rng(11));
+    b.quiet = true;
     let me = b.payer.pubkey();
     // The fewest there may be; one that is not sealed; one that grows three times; and one whose digest takes both halves.
     for (salt, len, known, tries) in [(1u8, 44, true, 40), (2, 1_000, false, 40), (3, 24_004, true, 12), (4, 2_790_004, true, 0)] {
@@ -121,7 +121,7 @@ fn bytes_are_written_sealed_and_closed() {
     }
 }
 
-/// A one-time signature by the last key of an account whose other keys nobody made: the account's key, the signature's salt, the values and the path.
+/// A one-time signature of `m(vk)` by the last key of an account whose other keys nobody made: the account's key, the signature's salt, the values and the path.
 fn sign(m: impl Fn(&Dg) -> Dg) -> (Dg, u64, Vec<Dg>, Vec<Dg>) {
     let secrets: Vec<Dg> = (0..SIG_CHAINS as u64).map(|i| compress(&[7, i, 0, 0], &ZERO)).collect();
     let one = chain_from(ZERO, &secrets.iter().map(|s| walk(*s, 3)).collect::<Vec<_>>());
@@ -132,6 +132,54 @@ fn sign(m: impl Fn(&Dg) -> Dg) -> (Dg, u64, Vec<Dg>, Vec<Dg>) {
     let d = salted(&m, salt);
     let shown = secrets.iter().enumerate().map(|(i, s)| walk(*s, d[i / 32] >> (2 * (i % 32)) & 3)).collect();
     (vk, salt, shown, path)
+}
+
+/// The run that reads such a signature by the holder of `key`, from its beginning to its end: its account.
+fn consenting(b: &mut Both, salt: u64, key: &Dg, vk: &Dg, to: &[u8; 32], (s, shown, path): (u64, &[Dg], &[Dg]), instance: Option<[u8; 32]>) -> Address {
+    let (me, vault) = (b.payer.pubkey(), b.vault);
+    let run = at(&[RUN_SEED, vault.as_ref(), me.as_ref(), &salt.to_le_bytes()]);
+    let open = [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), &words(&[*key, *vk]), to, &s.to_le_bytes(), instance.as_ref().map_or(&[][..], |i| &i[..])].concat();
+    b.send(&[], vec![by(me), ro(vault), rw(run), ro(SYSTEM)], open, &[]).unwrap();
+    for some in shown.chunks(16) {
+        b.send(&[], vec![by(me), rw(run)], [&[v::RUN_ITEMS, SHOWN, some.len() as u8][..], &words(some)].concat(), &[]).unwrap();
+    }
+    b.send(&[], vec![by(me), rw(run)], [&[v::RUN_ITEMS, KEY_PATH][..], &words(path)].concat(), &[]).unwrap();
+    run
+}
+
+/// An account of a one-time key, or lamports that wait at the address of one, leave by the run that read their holder's signature, and by no other.
+#[test]
+fn an_account_of_a_one_time_key_leaves() {
+    let (home, floor) = (*out::home().as_array(), None);
+    for made in [true, false] {
+        let mut rng = Rng(3);
+        // The key is not of what it signs, so it is known before.
+        let vk = sign(|_| ZERO).0;
+        let of = wind_out::Unmade { vk, floor, commitment: [8; 4], number: 11 };
+        let key = if made { out::KEY } else { of.address() };
+        let record = if made { [key, vk, [5, 9, 0, 0], ZERO, [8; 4], [2, out::HELD, 0, 0]] } else { [key, EMPTY_DATA, [1, out::HELD, 0, 0], ZERO, ZERO, ZERO] };
+        let (state, opening) = crossing::state_of(1, &[record]);
+        let mut b = out::frozen(&state);
+        b.quiet = true;
+        let (me, vault, went) = (b.payer.pubkey(), b.vault, out::went(&b, &key));
+        let (_, s, shown, path) = sign(|_| wind_out::consent(vault.as_array(), &key, &home));
+        let run = consenting(&mut b, 1, &key, &vk, &home, (s, &shown, &path), None);
+        let elsewhere = [1; 32];
+        let (_, s, shown, path) = sign(|_| wind_out::consent(vault.as_array(), &key, &elsewhere));
+        let other = consenting(&mut b, 2, &key, &vk, &elsewhere, (s, &shown, &path), None);
+        let call = |run| if made {
+            (vec![by(me), rw(vault), rw(went), rw(out::home()), ro(SYSTEM), ro(run)], [&[v::ESCAPE, wind_out::ONE_TIME][..], &opening[0]].concat())
+        } else {
+            (vec![by(me), rw(vault), rw(out::places(vault.as_ref(), &key)), rw(went), rw(out::home()), ro(SYSTEM), ro(run)], [&[v::ESCAPE_UNMADE, wind_out::ONE_TIME][..], &opening[0], &of.bytes()].concat())
+        };
+        let (a, d) = call(other);
+        assert!(b.send(&[], a, d, &[]).is_err(), "a consent to another address");
+        let (a, d) = call(run);
+        let units = sent(&mut b, &mut rng, 60, a.clone(), d.clone());
+        assert_eq!(out::has(&b), out::HELD);
+        assert!(b.send(&[], a, d, &[]).is_err(), "once");
+        println!("an account of a one-time key, {}: {units} units", if made { "made" } else { "not made" });
+    }
 }
 
 fn words(l: &[Dg]) -> Vec<u8> {

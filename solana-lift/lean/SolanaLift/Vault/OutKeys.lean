@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Settle
+import SolanaLift.Vault.Consent
 
 /-!
 # Who may have an account of a key out of a frozen vault
@@ -294,15 +295,21 @@ def treasuryS : Stm := .all [
   digest "panzk.vk-refine.circuit" (lit oDigB) (at_ oCode) (at_ oCodeLen), put oB (lit oDigB),
   put oLast 11, put (oLast + 8) (at_ oFrom), put (oLast + 16) (at_ oTill), put (oLast + 24) 0, word_]
 
-/-- How many lamports the account `key` may have of the account of the ledger, at `xAmount`, by what is left of the data: which instruction has the signature, and what its kind asks. -/
-def takesF : Stm := .all [
-  must 747 (le (lit kSigner) (at_ oKind)), must 747 (le (at_ oKind) (lit kTreasury)),
+/-- What is asked where the holder signs in the transaction: which instruction has the signature, and what its kind reads. -/
+def signedFor : Stm := .all [
   must 748 (ne (at_ xLeft) 0), put oIdx (w1 (at_ xAt)), put xAt (at_ xAt + 1), put xLeft (at_ xLeft - 1),
   .unless (ne (at_ oKind) (lit kSigner)) <| .all [must 749 (eq (at_ xLeft) 0), whole],
   .unless (ne (at_ oKind) (lit kOwner)) <| .all [must 749 (eq (at_ xLeft) 100), put oA (at_ xAt), put oB (at_ xAt + 50), whole],
   .unless (ne (at_ oKind) (lit kRuns)) runsS,
   .unless (ne (at_ oKind) (lit kTreasury)) treasuryS,
   .call fSigned]
+
+/-- How many lamports the account `key` may have of the account of the ledger, at `xAmount`, by what is left of the data. -/
+def takesF : Stm := .all [
+  must 747 (le (lit kOneTime) (at_ oKind)), must 747 (le (at_ oKind) (lit kTreasury)),
+  .unless (eq (at_ oKind) (lit kOneTime)) signedFor,
+  -- In place of the sysvar, the run that read the signature.
+  .unless (ne (at_ oKind) (lit kOneTime)) <| .all [must 749 (eq (at_ xLeft) 0), whole, Consent.agreed (at_ oSys) vault (lit oMsg) (lit oVk)]]
 
 def parts : List Stm := [signedF, keyF, runF, satF, takesF]
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The accounts of keys that leave a frozen vault (Lean `SolanaLift.Vault.OutKeys`, `OutFrozen`), each by what its kind of key asks.
 //!
-//! They are not in the program that is emitted. `LEAN_VAULT_SO` is one with them: `solana-lift-vault-handlers OUT.so out` (Lean `SolanaLift.Vault.OutProgram`).
+//! They have no proof yet, so they are in the node's program alone (`super::node`).
 use super::*;
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault::*;
@@ -16,7 +16,7 @@ pub const HELD: u64 = 5_000_000;
 /// What whoever is paid has before, for a treasury's update is less than an account costs.
 const THERE: u64 = 1_000_000;
 /// The account's address in the ledger, where no unmade one is meant.
-const KEY: Dg = [0x0102_0304_0506_0708, 2, 3, 4];
+pub const KEY: Dg = [0x0102_0304_0506_0708, 2, 3, 4];
 
 pub fn holder() -> Keypair {
     Keypair::new_from_array([21; 32])
@@ -90,11 +90,11 @@ pub type Call = (Vec<Instruction>, Vec<AccountMeta>, Vec<u8>);
 pub fn went(b: &Both, key: &Dg) -> Address {
     at(&[WENT_SEED, b.vault.as_ref(), &(key[0] as u32).to_le_bytes()])
 }
-fn places(name: &[u8], key: &Dg) -> Address {
+pub fn places(name: &[u8], key: &Dg) -> Address {
     at(&[ESCAPE_SEED, name, &(key[0] as u32 >> ESCAPE_BITS).to_le_bytes()])
 }
-fn frozen(state: &[u8; 50]) -> Both {
-    let mut b = Both::new();
+pub fn frozen(state: &[u8; 50]) -> Both {
+    let mut b = node::both();
     crossing::settled_at(&mut b, state, HELD);
     b.vault_put(V_FROZEN, &[1]);
     b.put(home(), SYSTEM, THERE, vec![]);
@@ -203,7 +203,7 @@ fn an_account_under_a_book_goes_on_by_proofs() {
 fn send(b: &mut Both, c: &Call) -> Result<u64, Option<u64>> {
     b.send(&c.0, c.1.clone(), c.2.clone(), &[])
 }
-fn has(b: &Both) -> u64 {
+pub fn has(b: &Both) -> u64 {
     b.get(&home()).lamports - THERE
 }
 
