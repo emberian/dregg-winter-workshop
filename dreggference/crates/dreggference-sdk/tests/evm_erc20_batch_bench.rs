@@ -101,7 +101,9 @@ fn a_batch_of_every_kind_of_transfer_proves_and_verifies() {
     // A posted amount the balances do not follow is no witness: the first transfer's low amount limb.
     let holders = (le_words(&b.posted[..8])[0] & 0xffff_ffff) as usize;
     let amount = le_words(&b.posted)[1 + 3 * holders + 1];
-    let at = (0..b.witness.len()).filter(|&i| b.witness[i] == amount && amount != 0);
+    assert_ne!(amount, 0, "the emitted batch moves something first");
+    let at: Vec<usize> = (0..b.witness.len()).filter(|&i| b.witness[i] == amount).collect();
+    assert!(!at.is_empty(), "the witness has the first amount");
     for i in at {
         let mut wrong = b.witness.clone();
         wrong[i] ^= 1;

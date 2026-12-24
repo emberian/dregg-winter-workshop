@@ -49,7 +49,12 @@ struct Member {
     context: Vec<u8>,
 }
 
-/// Every member the emitter wrote (`templates.tsv`'s `member` column), in template order.
+/// How many instances with rows of their own have no witness that satisfies their template's key, and so no proof. A count that has gone down is written here; one that goes up is
+/// a lowering that lost something it had.
+const UNPROVED: usize = 13;
+
+/// Every member the emitter wrote (`templates.tsv`'s `member` column), in template order. A template without rows says nothing that is to be proved and has none. Every other
+/// instance is in a member or counts against [`UNPROVED`].
 fn members() -> Vec<Member> {
     let dir = format!("{}/artifacts/evm/block{BLOCK}", crate_dir());
     let hint = "(run scripts/emit-all dregg/evm-block26651203)";
@@ -59,14 +64,23 @@ fn members() -> Vec<Member> {
     let head = lines.next().expect("the table's header");
     let column = |name: &str| head.iter().position(|c| *c == name).unwrap_or_else(|| panic!("no column {name} in templates.tsv {hint}"));
     let (id_at, satisfied, member) = (column("id"), column("satisfied"), column("member"));
-    let mut out = Vec::new();
+    let (all, and_rows, mul_rows) = (column("instances"), column("AND rows"), column("mul rows"));
+    let (mut out, mut total, mut unproved) = (Vec::new(), 0, 0);
     for cols in lines {
         assert_eq!(cols.len(), head.len(), "a row of templates.tsv");
+        let number = |at: usize| cols[at].parse::<usize>().unwrap_or_else(|e| panic!("{}: {e}", cols[at]));
+        let id = number(id_at);
+        let instances = if cols[member] == "-" { 0 } else { number(satisfied) };
+        if number(and_rows) + number(mul_rows) > 0 {
+            total += number(all);
+            if instances < number(all) {
+                unproved += number(all) - instances;
+                println!("EVM_BLOCK_UNPROVED template {id}: {} of {} instances ({})", number(all) - instances, number(all), cols[..id_at + 5].join(" "));
+            }
+        }
         if cols[member] == "-" {
             continue;
         }
-        let id: usize = cols[id_at].parse().expect("template id");
-        let instances: usize = cols[satisfied].parse().expect("satisfied instances");
         let base = format!("{dir}/{}", cols[member]);
         let circuit = LoadedSlabCircuit::from_slbc_bytes(&read(format!("{base}.slbc"))).expect("Lean-emitted SLBC loads");
         out.push(Member {
@@ -78,6 +92,8 @@ fn members() -> Vec<Member> {
             context: format!("evm-block-{BLOCK}-template-{id}").into_bytes(),
         });
     }
+    println!("EVM_BLOCK_UNPROVED {unproved} of {total} instances with rows");
+    assert!(unproved <= UNPROVED, "{unproved} instances of the block are proved by nothing, where it was {UNPROVED}");
     out
 }
 
