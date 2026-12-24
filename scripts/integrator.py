@@ -1105,6 +1105,11 @@ def batch(c, wide=None, asked=False):
         S["copied"] = arts
     else:
         r = subprocess.CompletedProcess([], 0, "")
+    for f in (ROOT / "first-copies").rglob("*") if (ROOT / "first-copies").is_dir() else []:
+        to = f.relative_to(ROOT / "first-copies")
+        if f.is_file() and not (ARTS / to).exists() and not ((src / to).exists() and file_sha(src / to) == file_sha(f)):
+            (src / to).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(f, src / to)
     behind = None                            # the artifacts' commit, when Lean changed since
     if arts and arts != c:
         ensure(arts)
@@ -1243,6 +1248,9 @@ def batch(c, wide=None, asked=False):
                 if res["status"] in ("oom", "timeout") and not g.get("request"):
                     S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq)
                 else:
+                    old = sorted({(n, at) for (p, at), n in swaps.items() if under(p, g["closure"])})
+                    if old:
+                        res["note"] = "WITH OLDER CODE, " + ", ".join(f"{n}'s of {at[:9]}" for n, at in old) + f", because it does not compile at {c[:9]}. " + res["note"]
                     if behind and res["status"] != "green":
                         res["behind"] = behind
                     record(g, res, c, bid, g["sha"], seq)
@@ -1535,14 +1543,27 @@ def relay():
         g.write(time.strftime("%m-%d %H:%M:%S ") + f"relayed the artifacts of {json.loads(want)['commit'][:9]} in {time.time() - t0:.0f}s\n")
 
 
+def first_copies():
+    """Artifacts that hbox has not emitted yet (their emitters are new), from this checkout, where the lane
+    that added them emitted them; forge uses each only while hbox's store has none."""
+    repo, b = Path(__file__).resolve().parent.parent, ROOTS["dregg-forge"]
+    outs = subprocess.run(["bash", "scripts/emit-all", "--outputs"], cwd=repo, capture_output=True, text=True, timeout=120).stdout.split()
+    new = [o for o in outs if not (ST / "relay" / o).exists() and (repo / o).exists()]
+    (ST / "first-copies").write_text("".join(o + "\n" for o in new))
+    if new:
+        subprocess.run(["rsync", "-rl", "--checksum", "--timeout=60", f"--files-from={ST / 'first-copies'}", f"{repo}/", f"dregg-forge:{b}/first-copies/"],
+                       check=True, capture_output=True, timeout=600)
+
+
 def relay_loop():
     while True:
         try:
             relay()
+            first_copies()
         except Exception as x:
             with open(ST / "mac.log", "a") as g:
                 g.write(time.strftime("%m-%d %H:%M:%S ") + "relay: " + repr(x)[:300] + "\n")
-        time.sleep(10)
+        time.sleep(15)
 
 
 def mac():
