@@ -1,180 +1,180 @@
-premise never established	Dreggference.D12Ledger.AllExact	unread
-premise never established	Dreggference.D12Ledger.AllProved	unread
-premise never established	Dreggference.D12Ledger.Exact	unread
-premise never established	Dreggference.D12Ledger.Fresh	unread
-premise never established	Dreggference.D12LedgerCircuit.AllVerified	unread
-premise never established	Dreggference.D12LedgerCircuit.SpentAt	unread
-premise never established	Dreggference.D12LedgerCircuit.Verified	unread
-premise never established	Dreggference.Evm.BlockKeys.FrameIn	unread
-premise never established	Dreggference.Evm.BlockKeys.KeccakRel	unread
-premise never established	Dreggference.Evm.BlockKeys.Proved	unread
-premise never established	Dreggference.Evm.BlockKeys.TreeIn	unread
-premise never established	Dreggference.Evm.BlockKeys.TreesIn	unread
-premise never established	Dreggference.Evm.BlockLog.Source	unread
-premise never established	Dreggference.Evm.BlockLog.Stmts.Wired	unread
-premise never established	Dreggference.Evm.BlockLog.WdOk	unread
-premise never established	Dreggference.Evm.Elab.PackedFieldM.Respected	unread
-premise never established	Dreggference.Evm.Erc8551.Verifier.Backed	unread
-premise never established	Dreggference.Evm.Erc8551.Verifier.Clash	unread
-premise never established	Dreggference.Evm.Jsp2TreeCall.JExit	unread
-premise never established	Dreggference.Evm.Jsp2TreeCall.sibOk	unread
-premise never established	Dreggference.Evm.KeccakSlab.Run.Nibbles	unread
+premise never established	Dreggference.D12Ledger.AllExact	to prove: from AllVerified and the circuits, except at a located nullifier collision
+premise never established	Dreggference.D12Ledger.AllProved	to prove: from AllVerified by D12LedgerCircuit.spend_exact and collect_exact
+premise never established	Dreggference.D12Ledger.Exact	to prove: from Verified and the spend circuit
+premise never established	Dreggference.D12Ledger.Fresh	to prove: D12LedgerCircuit.step_fresh, except at a located nullifier collision
+premise never established	Dreggference.D12LedgerCircuit.AllVerified	trust: the proof system, at each admitted append's proof shown
+premise never established	Dreggference.D12LedgerCircuit.SpentAt	to prove: invariant of states reached from the empty ledger
+premise never established	Dreggference.D12LedgerCircuit.Verified	trust: the proof system, at the append's proof shown
+premise never established	Dreggference.Evm.BlockKeys.FrameIn	run: the frame's circuits are lanes of the block's members
+premise never established	Dreggference.Evm.BlockKeys.KeccakRel	meant: the node's relation table names keccak-f1600 as Keccak-f
+premise never established	Dreggference.Evm.BlockKeys.Proved	trust: the proof system, at each lane's proof shown
+premise never established	Dreggference.Evm.BlockKeys.TreeIn	run: every frame of the call tree is among the members' lanes
+premise never established	Dreggference.Evm.BlockKeys.TreesIn	run: every frame of the call trees is among the members' lanes
+premise never established	Dreggference.Evm.BlockLog.Source	run: the read's source entry in the log (the block plan)
+premise never established	Dreggference.Evm.BlockLog.Stmts.Wired	run: the block plan gives every read a source and chains pre/post
+premise never established	Dreggference.Evm.BlockLog.WdOk	size: no withdrawal credit wraps a balance (ether supply far below 2^256)
+premise never established	Dreggference.Evm.Elab.PackedFieldM.Respected	to prove: by structural recursion over the field's elaboration
+premise never established	Dreggference.Evm.Erc8551.Verifier.Backed	trust: the proof system, at the proof shown
+premise never established	Dreggference.Evm.Erc8551.Verifier.Clash	trust: no keccak collision between the two lists' blocks, nor one to zero (located)
+premise never established	Dreggference.Evm.Jsp2TreeCall.JExit	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.Jsp2TreeCall.sibOk	run: the sibling branch's check on the call data
+premise never established	Dreggference.Evm.KeccakSlab.Run.Nibbles	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.MarketEvidence.Apart	trust: no two of the nodes shown have one digest
 premise never established	Dreggference.Evm.MarketEvidence.Evidence	run
-premise never established	Dreggference.Evm.NodeTmpl.CallsHold	unread
-premise never established	Dreggference.Evm.P3EqTable.In	unread
-premise never established	Dreggference.Evm.P3ExitTape.dummyBit	unread
-premise never established	Dreggference.Evm.P3Hiding.Implements	unread
-premise never established	Dreggference.Evm.P3Hiding.Observer.avoids	unread
-premise never established	Dreggference.Evm.P3OrdinaryFront.DecAt	unread
-premise never established	Dreggference.Evm.P3OrdinaryPrefix.PreAt	unread
-premise never established	Dreggference.Evm.P3OrdinaryProg.Alt	unread
-premise never established	Dreggference.Evm.P3OrdinaryRun.Above	unread
-premise never established	Dreggference.Evm.P3OrdinaryRun.At	unread
-premise never established	Dreggference.Evm.P3OrdinaryRun.Mid	unread
-premise never established	Dreggference.Evm.P3PaymentEffects.DisjointInputs	unread
-premise never established	Dreggference.Evm.P3RoundShifts.SIn	unread
-premise never established	Dreggference.Evm.P3SoundnessBudget.Covered	unread
-premise never established	Dreggference.Evm.P3SoundnessBudget.Reductions	unread
-premise never established	Dreggference.Evm.P3WideLine.Frame	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.E0	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.E4	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.HK	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Inputs	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.PA	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Probe	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.RangeOk	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.C80.Found	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.C80.Holds	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.C80.Prior	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Absorbed	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Back	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Bank	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.BeforeSc	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CanRead	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoordFrame	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoordInv	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoreKeep	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CosPrefix	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.DotState	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Empty	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.FinalKey	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.FrontState	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Got	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.GroupKeep	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LamWords	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Loaded	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LoadedRows	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LoadedTrace	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Lookup	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.MaskFrame	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PiKeep	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PiState	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PointState	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Points	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.RadFrame	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Reducing	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.RowState	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Scattering	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Splitting	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TermState	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Tracks	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Transformed	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TtResult	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TtSaved	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TtState	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Zeros	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.TableAndItems	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.SameHigh	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Scan	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.St	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Tested	unread
-premise never established	Dreggference.Evm.PikkuFoldSeam.Vars	unread
-premise never established	Dreggference.Evm.RowError.Defects	unread
-premise never established	Dreggference.Evm.Seg.Accepted	unread
-premise never established	Dreggference.Evm.Seg.Handoff.Words	unread
-premise never established	Dreggference.Evm.Seg.KeccakReqs	unread
-premise never established	Dreggference.Evm.Seg.MemTable.Holds	unread
-premise never established	Dreggference.Evm.Seg.SegChain	unread
-premise never established	Dreggference.Evm.SegStack.Plain	unread
-premise never established	Dreggference.Evm.StateHolds.AcctHeld	unread
-premise never established	Dreggference.Evm.StateSuffixRel	unread
+premise never established	Dreggference.Evm.NodeTmpl.CallsHold	trust: the Keccak coprocessor's proof, at the proof shown
+premise never established	Dreggference.Evm.P3EqTable.In	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.P3ExitTape.dummyBit	meant: which gate bits belong to dummy round gates
+premise never established	Dreggference.Evm.P3Hiding.Implements	to prove: of the publishing run, by its replay of the gates
+premise never established	Dreggference.Evm.P3Hiding.Observer.avoids	meant: the class of observers that never query a hidden input
+premise never established	Dreggference.Evm.P3OrdinaryFront.DecAt	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.P3OrdinaryPrefix.PreAt	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.P3OrdinaryProg.Alt	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.P3OrdinaryRun.Above	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.P3OrdinaryRun.At	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.P3OrdinaryRun.Mid	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.P3PaymentEffects.DisjointInputs	run: the pre-send nullifier check excludes the sender's inputs
+premise never established	Dreggference.Evm.P3RoundShifts.SIn	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.P3SoundnessBudget.Covered	to prove: per outer round from the round polynomials' degrees; later rounds by the PCS bound
+premise never established	Dreggference.Evm.P3SoundnessBudget.Reductions	trust: round-by-round to ROM/QROM reduction bounds for this transcript and hash width
+premise never established	Dreggference.Evm.P3WideLine.Frame	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.E0	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.E4	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.HK	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Inputs	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.PA	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Probe	run: what the envelope probe accepts of the header
+premise never established	Dreggference.Evm.PikkuFoldSeam.RangeOk	run: the commitment canonicity and norm checks
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.C80.Found	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.C80.Holds	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.C80.Prior	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Absorbed	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Back	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Bank	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.BeforeSc	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CanRead	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoordFrame	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoordInv	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CoreKeep	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.CosPrefix	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.DotState	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Empty	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.FinalKey	meant: the registers the final loop leaves unchanged
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.FrontState	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Got	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.GroupKeep	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LamWords	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Loaded	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LoadedRows	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.LoadedTrace	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Lookup	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.MaskFrame	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PiKeep	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PiState	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.PointState	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Points	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.RadFrame	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Reducing	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.RowState	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Scattering	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Splitting	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TermState	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Tracks	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Transformed	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TtResult	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TtSaved	meant: the registers the tensor-trace run leaves unchanged
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.TtState	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.Stream.Zeros	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Reference.TableAndItems	run: the cosine table and challenge items the program wrote to memory
+premise never established	Dreggference.Evm.PikkuFoldSeam.SameHigh	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Scan	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.St	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Tested	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.PikkuFoldSeam.Vars	run: the verifier program's state at this point, set by the code before it
+premise never established	Dreggference.Evm.RowError.Defects	to prove: per draw from the round polynomial's degree (a nonzero low-degree witness)
+premise never established	Dreggference.Evm.Seg.Accepted	trust: the proof system, at each instance's proof shown
+premise never established	Dreggference.Evm.Seg.Handoff.Words	run: what the cut's stack words say of the jump, checked by the receiver
+premise never established	Dreggference.Evm.Seg.KeccakReqs	trust: the Keccak coprocessor's proof, at the proof shown
+premise never established	Dreggference.Evm.Seg.MemTable.Holds	trust: the memory table's and Keccak coprocessor's proofs, at the proofs shown
+premise never established	Dreggference.Evm.Seg.SegChain	run: the receiver's checks of a frame's instances and hand-offs
+premise never established	Dreggference.Evm.SegStack.Plain	run: a shape test of the template (no blocks, no lookups)
+premise never established	Dreggference.Evm.StateHolds.AcctHeld	run: the account's trie value from its fields and storage root
+premise never established	Dreggference.Evm.StateSuffixRel	meant: the stack-suffix relation of the compile proof
 premise never established	Dreggference.Evm.StateTrie.Clash	run
-premise never established	Dreggference.Evm.Sym.CallCode	unread
-premise never established	Dreggference.Evm.Sym.CallEnds	unread
-premise never established	Dreggference.Evm.Sym.CallMatch	unread
-premise never established	Dreggference.Evm.Sym.CallTree.AllSound	unread
-premise never established	Dreggference.Evm.Sym.Final	unread
-premise never established	Dreggference.Evm.Sym.FrameEnd.Res	unread
-premise never established	Dreggference.Evm.Sym.FrameGas.Meters	unread
+premise never established	Dreggference.Evm.Sym.CallCode	run: a check on the call's published words against the code table
+premise never established	Dreggference.Evm.Sym.CallEnds	to prove: along the run, from each child's own statement
+premise never established	Dreggference.Evm.Sym.CallMatch	run: what call i's gas words say, checked against the child's ending
+premise never established	Dreggference.Evm.Sym.CallTree.AllSound	to prove: from each frame statement's compile soundness
+premise never established	Dreggference.Evm.Sym.Final	to prove: from the lifter's compile soundness at the leaf
+premise never established	Dreggference.Evm.Sym.FrameEnd.Res	run: the published ending, compared with the result
+premise never established	Dreggference.Evm.Sym.FrameGas.Meters	run: the frame circuit's gas rows price each node against one gas word
 premise never established	Dreggference.Evm.Sym.Gate.On	run
-premise never established	Dreggference.Evm.Sym.InputsHold	unread
-premise never established	Dreggference.Evm.Sym.KeyFrame.Accepted	unread
-premise never established	Dreggference.Evm.Sym.KeyTree.Accepted	unread
-premise never established	Dreggference.Evm.Sym.KeyTree.AllAccepted	unread
-premise never established	Dreggference.Evm.Sym.KeyTree.Linked	unread
-premise never established	Dreggference.Evm.Sym.KeyTree.LinkedAt	unread
-premise never established	Dreggference.Evm.Sym.MemShape.Ok	unread
-premise never established	Dreggference.Evm.Sym.ObsLink	unread
-premise never established	Dreggference.Evm.Sym.PathHyp	unread
-premise never established	Dreggference.Evm.Sym.SettleAgree	unread
-premise never established	Dreggference.Evm.Sym.StageOk	unread
-premise never established	Dreggference.Evm.Sym.Tree.ChildEnds	unread
-premise never established	Dreggference.Evm.Sym.Tree.Conds	unread
-premise never established	Dreggference.Evm.Sym.Tree.GasMatch	unread
-premise never established	Dreggference.Evm.Sym.Tree.GasRest	unread
-premise never established	Dreggference.Evm.Sym.Tree.Linked	unread
-premise never established	Dreggference.Evm.Sym.Tree.Observed	unread
-premise never established	Dreggference.Evm.SysStmt.SysRuns	unread
-premise never established	Dreggference.Evm.Tactics.IsRevertWithSelectorOrOog	unread
-premise never established	Dreggference.Evm.TmplBlock.OneCalls	unread
-premise never established	Dreggference.Evm.TrieCircuit.Digest	unread
-premise never established	Dreggference.Evm.TrieOpen.KidsRel	unread
-premise never established	Dreggference.Evm.TxCallCircuit.AccsOk	unread
-premise never established	Dreggference.Evm.TxCallCircuit.CallFork	unread
-premise never established	Dreggference.Evm.TxCallCircuit.SlotsV	unread
-premise never established	Dreggference.Evm.TxCreate.DepOk	unread
-premise never established	Dreggference.Evm.TxCycle.Named	unread
-premise never established	Dreggference.Evm.TxPlainCircuit.InsStep	unread
-premise never established	Dreggference.Evm.TxPlainCircuit.Step	unread
-premise never established	Dreggference.Evm.TxSig.RecoverAgrees	unread
-premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.OfEnd	unread
-premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.Rest	unread
-premise never established	Dreggference.Evm.Weth9Block.AcctAt	unread
+premise never established	Dreggference.Evm.Sym.InputsHold	run: the circuit's limbs of each expression, as the lowering lays them
+premise never established	Dreggference.Evm.Sym.KeyFrame.Accepted	trust: the proof system, at the frame's proofs shown
+premise never established	Dreggference.Evm.Sym.KeyTree.Accepted	trust: the proof system, at each frame's proofs shown
+premise never established	Dreggference.Evm.Sym.KeyTree.AllAccepted	trust: the proof system, at each frame's proofs shown
+premise never established	Dreggference.Evm.Sym.KeyTree.Linked	run: guards, observations and calls along the linked run, left to other checks
+premise never established	Dreggference.Evm.Sym.KeyTree.LinkedAt	run: the statement published for call i applies and is linked
+premise never established	Dreggference.Evm.Sym.MemShape.Ok	run: each named word sits at its named offset mod 32
+premise never established	Dreggference.Evm.Sym.ObsLink	run: the observed word from the word its key holds, checked with the code table
+premise never established	Dreggference.Evm.Sym.PathHyp	run: what the published words claim of the environment, checked on the receiver
+premise never established	Dreggference.Evm.Sym.SettleAgree	to prove: from the view of the world states the settlement reads
+premise never established	Dreggference.Evm.Sym.StageOk	run: what stage s checks of its bases and outputs
+premise never established	Dreggference.Evm.Sym.Tree.ChildEnds	to prove: from the children's own statements along the run (CallTreeGas.Tree.acc_gas)
+premise never established	Dreggference.Evm.Sym.Tree.Conds	run: every guard of the tree holds in the environment, as its circuit checks
+premise never established	Dreggference.Evm.Sym.Tree.GasMatch	run: the gas words the frame circuit publishes, read along the run
+premise never established	Dreggference.Evm.Sym.Tree.GasRest	run: SSTORE original words (checked by the block table) and call endings
+premise never established	Dreggference.Evm.Sym.Tree.Linked	run: guards, observations and calls along the linked run, left to other checks
+premise never established	Dreggference.Evm.Sym.Tree.Observed	run: observations and child results are the environment's words along the run
+premise never established	Dreggference.Evm.SysStmt.SysRuns	to prove: from the system call's compiled statement, except at a located clash
+premise never established	Dreggference.Evm.Tactics.IsRevertWithSelectorOrOog	meant: the reverting outcomes a test names
+premise never established	Dreggference.Evm.TmplBlock.OneCalls	run: a shape test of the key (one instance per call family)
+premise never established	Dreggference.Evm.TrieCircuit.Digest	trust: the Keccak coprocessor's proof, at the proof shown
+premise never established	Dreggference.Evm.TrieOpen.KidsRel	run: the opened children's reference words against their nodes
+premise never established	Dreggference.Evm.TxCallCircuit.AccsOk	size: each access entry has four words per field
+premise never established	Dreggference.Evm.TxCallCircuit.CallFork	run: the block's fork is one this circuit prices
+premise never established	Dreggference.Evm.TxCallCircuit.SlotsV	run: the opened storage paths before and after each write
+premise never established	Dreggference.Evm.TxCreate.DepOk	run: the code deposit's checks (0xEF, gas, size limit)
+premise never established	Dreggference.Evm.TxCycle.Named	run: the operations named by the entries' published words, in order
+premise never established	Dreggference.Evm.TxPlainCircuit.InsStep	run: an insert piece's opened paths and roots
+premise never established	Dreggference.Evm.TxPlainCircuit.Step	run: an account piece's opened paths and roots
+premise never established	Dreggference.Evm.TxSig.RecoverAgrees	to prove: proved as DsigReal.Secp256k1Recover.recoverAgrees in lean-real, not imported
+premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.OfEnd	run: a check on published ending words
+premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.Rest	to prove: that the root's logs are the published ones, not yet given by the statements
+premise never established	Dreggference.Evm.Weth9Block.AcctAt	run: the account update piece's opened path
 premise never established	Dreggference.Evm.Weth9Block.StepsRun	run
-premise never established	Dreggference.Evm.Weth9Block.Writes	unread
+premise never established	Dreggference.Evm.Weth9Block.Writes	run: the opened storage paths, one write per slot
 premise never established	Dreggference.Evm.Weth9BlockCircuit.Moves	run
-premise never established	Dreggference.Evm.Weth9Tx.StorageOf	unread
-premise never established	Dreggference.Evm.Wp.Ran	unread
-premise never established	Dreggference.Finality.EthCycle.Claimed	unread
-premise never established	Dreggference.Finality.Fulu.Current	unread
-premise never established	Dreggference.Finality.Fulu.Next	unread
-premise never established	Dreggference.Finality.Fulu.Opens	unread
-premise never established	Dreggference.Finality.Fulu.Signed	unread
-premise never established	Dreggference.Finality.HeadBytes.ScopeFits	unread
-premise never established	Dreggference.Finality.History.Binds	unread
-premise never established	Dreggference.Finality.History.ParentSound	unread
-premise never established	Dreggference.Finality.LiveHead.Certified	unread
-premise never established	Dreggference.Finality.Ordered	unread
-premise never established	Dreggference.Finality.Program.Faithful	unread
-premise never established	Dreggference.Finality.Program.Linked	unread
-premise never established	Dreggference.Finality.Ssz.LightHeader.checked	unread
-premise never established	Dreggference.Finality.Transport.Allowed	unread
-premise never established	Dreggference.Finality.Trie.Binds	unread
-premise never established	Dreggference.Manifest.manifestDepthValid	unread
-premise never established	Dreggference.Manifest.manifestValid	unread
-premise never established	Dreggference.Moe.Memory.Gains	unread
-premise never established	Dreggference.Moe.Memory.Read.True	unread
-premise never established	Dreggference.Moe.Mxfp4.Block.Ok	unread
-premise never established	Dreggference.Moe.Nibbles.Bits	unread
-premise never established	Dreggference.Moe.Private.Lanes	unread
-premise never established	Dreggference.Moe.PublicRows.Spans	unread
-premise never established	Dreggference.ObliviousNaming.IsCanonicalPadded64	unread
-premise never established	Dreggference.R1Composition.accepted	unread
-premise never established	Dreggference.TabEscrow.Action.ClaimsOnChain	unread
-premise never established	Dreggference.TabEscrow.Action.FinalizesBefore	unread
-premise never established	Dreggference.VaultInvariants.BondState.Withdrawable	unread
-premise never established	Dreggference.VaultInvariants.RewardCapped	unread
+premise never established	Dreggference.Evm.Weth9Tx.StorageOf	meant: the storage trie of a storage map (keys not assumed injective)
+premise never established	Dreggference.Evm.Wp.Ran	run: a completed message call of the running frame, as Jaune runs it
+premise never established	Dreggference.Finality.EthCycle.Claimed	run: the update's two BLS sidecar proofs (EthBls.claim_of_receive)
+premise never established	Dreggference.Finality.Fulu.Current	run: bootstrap header and committee branch the light client checks
+premise never established	Dreggference.Finality.Fulu.Next	run: next-committee branch checked against the attested state
+premise never established	Dreggference.Finality.Fulu.Opens	run: the light client decodes the packet's headers and checks both SSZ branches
+premise never established	Dreggference.Finality.Fulu.Signed	run: bitmap, threshold and the BLS check the light client computes on the packet
+premise never established	Dreggference.Finality.HeadBytes.ScopeFits	size: scope fields fit their byte widths
+premise never established	Dreggference.Finality.History.Binds	trust: no keccak collision between the two supplied paths (located)
+premise never established	Dreggference.Finality.History.ParentSound	trust: a canonical header's parent is canonical, on the walk's headers (consensus)
+premise never established	Dreggference.Finality.LiveHead.Certified	run: each tip's certificate checked against the preceding head
+premise never established	Dreggference.Finality.Ordered	run: the slot, period and count order the receiver checks
+premise never established	Dreggference.Finality.Program.Faithful	run: blst and the SSZ checks of eth_replay set the observation bits
+premise never established	Dreggference.Finality.Program.Linked	run: the current committee and the faithful observation bits
+premise never established	Dreggference.Finality.Ssz.LightHeader.checked	run: is_valid_light_client_header's SSZ branch
+premise never established	Dreggference.Finality.Transport.Allowed	size: a packet length between 92 bytes and 192 KiB
+premise never established	Dreggference.Finality.Trie.Binds	trust: no keccak collision between the two walks' hashed nodes (located)
+premise never established	Dreggference.Manifest.manifestDepthValid	run: Rust expected_manifest_depth
+premise never established	Dreggference.Manifest.manifestValid	run: manifest_root_from_path and the dispute58_width check
+premise never established	Dreggference.Moe.Memory.Gains	meant: the gains a write sequence carries, one at the end
+premise never established	Dreggference.Moe.Memory.Read.True	meant: a read whose values are the memory's at its key
+premise never established	Dreggference.Moe.Mxfp4.Block.Ok	run: a block's scale within the unit's range (NaN excluded)
+premise never established	Dreggference.Moe.Nibbles.Bits	run: the word's lanes are the bits the circuit packs
+premise never established	Dreggference.Moe.Private.Lanes	run: an input word's lanes from the features
+premise never established	Dreggference.Moe.PublicRows.Spans	to prove: of each public row set, by a rational left inverse
+premise never established	Dreggference.ObliviousNaming.IsCanonicalPadded64	run: the name canonicality checks of the padded words
+premise never established	Dreggference.R1Composition.accepted	run: authorize returns the release at step k
+premise never established	Dreggference.TabEscrow.Action.ClaimsOnChain	run: a claim carries the payer's preimage, checked by hashing
+premise never established	Dreggference.TabEscrow.Action.FinalizesBefore	run: a finalize names a slot before the bound
+premise never established	Dreggference.VaultInvariants.BondState.Withdrawable	run: what WITHDRAW_UNBOND asks (mayWithdrawBond)
+premise never established	Dreggference.VaultInvariants.RewardCapped	meant: the cap any future reward on tab volume must obey
 proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.digestE_ev	excess
 proof[unused-hypothesis]	Dreggference.Evm.Erc8551.Verifier.opened_states	excess
 shape[restates-premise]	Dreggference.Evm.Sym.NoPub.of	unread

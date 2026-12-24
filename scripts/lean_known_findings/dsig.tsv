@@ -1,218 +1,218 @@
-premise never established	Dsig.Automata.EncodingAwareNonExfil	unread
-premise never established	Dsig.Automata.FinTransducer.WF	unread
-premise never established	Dsig.Automata.Regex.Re.Respects	unread
-premise never established	Dsig.Bls12381.EndoG1	unread
-premise never established	Dsig.CallTree.Authorization.Authorized	unread
-premise never established	Dsig.CallTree.Authorization.viewColumns	unread
-premise never established	Dsig.Certs.RankedReasonsZk.WordAndRowSat	unread
-premise never established	Dsig.Compiler.Arx.Op.Short	unread
-premise never established	Dsig.Compiler.FutamuraSlabEmit.EnBounded	unread
-premise never established	Dsig.Compiler.HgTopoOrder	unread
-premise never established	Dsig.Compiler.PanCatenaWeld.BOp.IsWord	unread
-premise never established	Dsig.Compiler.PanCatenaWeld.PureExp.constsOk	unread
-premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.constsOk	unread
-premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.repsOk	unread
-premise never established	Dsig.Compiler.PanCatenaWeld.Region.wf	unread
-premise never established	Dsig.Compiler.ProofCellSound	unread
-premise never established	Dsig.Compiler.RegionDescriptor.BitsR	unread
+premise never established	Dsig.Automata.EncodingAwareNonExfil	run: what the output guard checks of the emitted bytes
+premise never established	Dsig.Automata.FinTransducer.WF	meant: a transducer's tables stay inside its state and alphabet counts
+premise never established	Dsig.Automata.Regex.Re.Respects	meant: the chosen alphabet map reads every letter set alike
+premise never established	Dsig.Bls12381.EndoG1	to prove: proved as DsigReal.Bls12381Group.endoG1 in lean-real, not imported here
+premise never established	Dsig.CallTree.Authorization.Authorized	run: decoded fields, layout and policy the verifier checks; witness from the proof shown
+premise never established	Dsig.CallTree.Authorization.viewColumns	run: the table columns the prover lays from the view
+premise never established	Dsig.Certs.RankedReasonsZk.WordAndRowSat	run: the AND-row constraint the circuit checks
+premise never established	Dsig.Compiler.Arx.Op.Short	size: a lin's term count fits u32
+premise never established	Dsig.Compiler.FutamuraSlabEmit.EnBounded	size: an enable word index is below the word count
+premise never established	Dsig.Compiler.HgTopoOrder	run: the edge order the scheduler emits, checked layer by layer
+premise never established	Dsig.Compiler.PanCatenaWeld.BOp.IsWord	run: the lowering accepts only word ops (no div/rem)
+premise never established	Dsig.Compiler.PanCatenaWeld.PureExp.constsOk	size: constants below 2^64 and ops word ops, checked before lowering
+premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.constsOk	size: every constant of the statement below 2^64, checked before lowering
+premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.repsOk	size: every loop bound below 2^64
+premise never established	Dsig.Compiler.PanCatenaWeld.Region.wf	size: constants, table entries and loop bounds below 2^64
+premise never established	Dsig.Compiler.ProofCellSound	to prove: of each rewrite leaf used, by its denotation lemma
+premise never established	Dsig.Compiler.RegionDescriptor.BitsR	run: the wires carry the bits the builder assigned
 premise never established	Dsig.Compiler.SkewPass.Observable	to prove: of a pass; none is shown to have it
 premise never established	Dsig.Compiler.SkewPass.Realizable	to prove: of a pass; none is shown to have it
-premise never established	Dsig.Compiler.SlabCall.BlockOk	unread
-premise never established	Dsig.Compiler.SlabCall.Circuit.AndOnly	unread
-premise never established	Dsig.Compiler.SlabCall.Circuit.WF	unread
-premise never established	Dsig.Compiler.SlabCall.Codes.Ok	unread
-premise never established	Dsig.Compiler.SlabCall.FnOk	unread
-premise never established	Dsig.Compiler.SlabCall.Linked	unread
-premise never established	Dsig.Compiler.SlabCall.LinkedAll	unread
-premise never established	Dsig.Compiler.SlabCall.MainAll	unread
-premise never established	Dsig.Compiler.SlabCircuit.BlockRef.FitsU32	unread
-premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.Bounded	unread
-premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.FitsU32	unread
-premise never established	Dsig.Compiler.SlabCircuit.ShoutTableDecl.FitsU32	unread
-premise never established	Dsig.Compiler.SlabCircuit.SlabAndRow.FitsU32	unread
-premise never established	Dsig.Compiler.SlabCircuit.SlabLin.FitsU32	unread
-premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.Bounded	unread
-premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.FitsU32	unread
-premise never established	Dsig.Compiler.SlabCircuit.UniformRowBlock.FitsU32	unread
-premise never established	Dsig.Compiler.SlabKey.Agrees	unread
+premise never established	Dsig.Compiler.SlabCall.BlockOk	run: the block's rows hold, or its link into the coprocessor table does
+premise never established	Dsig.Compiler.SlabCall.Circuit.AndOnly	run: a shape test of the circuit (no mul rows, lookups or calls)
+premise never established	Dsig.Compiler.SlabCall.Circuit.WF	run: decidable well-formedness of the loaded circuit
+premise never established	Dsig.Compiler.SlabCall.Codes.Ok	meant: a numbering table whose index and words agree
+premise never established	Dsig.Compiler.SlabCall.FnOk	to prove: per coprocessor that its relation fixes outputs (e.g. KeccakCall.fns_ok)
+premise never established	Dsig.Compiler.SlabCall.Linked	run: the cross-table evaluation claims of dsig_slab::deferred
+premise never established	Dsig.Compiler.SlabCall.LinkedAll	run: the cross-table evaluation claims, block after block
+premise never established	Dsig.Compiler.SlabCall.MainAll	run: each deferring step's rows and links, as its main proof checks
+premise never established	Dsig.Compiler.SlabCircuit.BlockRef.FitsU32	size: offsets and strides fit u32
+premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.Bounded	run: table id and words in range, checked on load
+premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.FitsU32	size: lookup row fields fit u32
+premise never established	Dsig.Compiler.SlabCircuit.ShoutTableDecl.FitsU32	size: table declaration widths fit u32
+premise never established	Dsig.Compiler.SlabCircuit.SlabAndRow.FitsU32	size: AND row operands fit u32
+premise never established	Dsig.Compiler.SlabCircuit.SlabLin.FitsU32	size: term counts and word indices fit u32
+premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.Bounded	run: multiply-row operands name existing words, checked on load
+premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.FitsU32	size: multiply-row operands fit u32
+premise never established	Dsig.Compiler.SlabCircuit.UniformRowBlock.FitsU32	size: uniform block counts and refs fit u32
+premise never established	Dsig.Compiler.SlabKey.Agrees	meant: the node's relation table is the one the circuit was written against
 premise never established	Dsig.Compiler.SlabKey.CallForm.FitsU32	size
 premise never established	Dsig.Compiler.SlabKey.Key.FitsU32	size
-premise never established	Dsig.Compiler.SlabKey.Registry.Sound	unread
-premise never established	Dsig.Compiler.SlabKey.direct	unread
+premise never established	Dsig.Compiler.SlabKey.Registry.Sound	run: admission puts an entry in the registry only with a standing key
+premise never established	Dsig.Compiler.SlabKey.direct	run: the node holds a key with this digest and wiring value
 premise never established	Dsig.Compiler.SlabKey.familyFits	size
 premise never established	Dsig.Compiler.SlabKey.portFits	size
-premise never established	Dsig.Compiler.SlabMemory.MemLayout.WF	unread
-premise never established	Dsig.Compiler.SlabPiopSound.SlotOf	unread
-premise never established	Dsig.Compiler.WRegion.Opt.Knows	unread
-premise never established	Dsig.Compiler.WRegion.RowsTo	unread
+premise never established	Dsig.Compiler.SlabMemory.MemLayout.WF	meant: a memory layout whose lists have its key and value widths
+premise never established	Dsig.Compiler.SlabPiopSound.SlotOf	run: the loader's slot assignment (LoadedSlabCircuit::slot)
+premise never established	Dsig.Compiler.WRegion.Opt.Knows	run: the optimizer's key map evaluates to each port's word
+premise never established	Dsig.Compiler.WRegion.RowsTo	run: the Weld run holds every word the WRegion run computed
 premise never established	Dsig.Compiler.WRegion.Slab.Env.All	run
 premise never established	Dsig.Compiler.WRegion.Slab.Needs	run
 premise never established	Dsig.Compiler.WRegion.Slab.allOk	run
-premise never established	Dsig.ConcreteSecurity.ChainVerifies	unread
-premise never established	Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch	unread
-premise never established	Dsig.ConcreteSecurity.TweakableHashReduction	unread
-premise never established	Dsig.Crypto.AjtaiVerkleAndVolePsi.TreeValid	unread
-premise never established	Dsig.Crypto.BeltLatch.Covers	unread
-premise never established	Dsig.Crypto.BinaryGkrDovetail.holds	unread
-premise never established	Dsig.Crypto.BitzZkBridge.LeafHonest	unread
-premise never established	Dsig.Crypto.ConfTransferSound.Bit	unread
-premise never established	Dsig.Crypto.ConfTransferSound.Opens	unread
+premise never established	Dsig.ConcreteSecurity.ChainVerifies	run: the receiver walks each chain to its public end
+premise never established	Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch	trust: HRS16 Theorem 1 quantum Avg-Search bound, cited; quantum queries not modelled
+premise never established	Dsig.ConcreteSecurity.TweakableHashReduction	trust: SPHINCS+/WOTS+C forgery reduction loss, cited (2022/346, 2022/778)
+premise never established	Dsig.Crypto.AjtaiVerkleAndVolePsi.TreeValid	to prove: of trees built by fullRecommitTree; updates preserve it
+premise never established	Dsig.Crypto.BeltLatch.Covers	meant: the latch's invariant, carried by Next.covers
+premise never established	Dsig.Crypto.BinaryGkrDovetail.holds	run: a decidable layer claim, checked at the last layer
+premise never established	Dsig.Crypto.BitzZkBridge.LeafHonest	to prove: completeness of the leaf prover's round polynomials
+premise never established	Dsig.Crypto.ConfTransferSound.Bit	run: a bit constraint the circuit checks of the witness
+premise never established	Dsig.Crypto.ConfTransferSound.Opens	run: the decryption relation the proof's witness satisfies
 premise never established	Dsig.Crypto.DualHashCombiner.BlockInjective	run
 premise never established	Dsig.Crypto.DualHashCombiner.BlockInverse	run
-premise never established	Dsig.Crypto.GaloisRingRlweFba.PoolTradeFeasible	unread
-premise never established	Dsig.Crypto.HiddenRun.NoMix	unread
-premise never established	Dsig.Crypto.HiddenRun.Shaped	unread
-premise never established	Dsig.Crypto.LaBinius71Reduction.Tier0Accepts	unread
+premise never established	Dsig.Crypto.GaloisRingRlweFba.PoolTradeFeasible	run: the pool's fee-adjusted constant-product trade check
+premise never established	Dsig.Crypto.HiddenRun.NoMix	meant: the induction invariant of segments not yet entered
+premise never established	Dsig.Crypto.HiddenRun.Shaped	run: Tx::used_exactly and Recorder::seal_verifier fix the message and product counts
+premise never established	Dsig.Crypto.LaBinius71Reduction.Tier0Accepts	run: the tier-0 verifier's equation A z = sum c_i t_i
 premise never established	Dsig.Crypto.LiftWhir.LineMutual	run
-premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.ModInfNormLe	unread
-premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpNormLe	unread
-premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpensMod	unread
-premise never established	Dsig.Crypto.OpeningMask.Solves	unread
-premise never established	Dsig.Crypto.OuterLabSound.HCommitMsg.shapeOk	unread
-premise never established	Dsig.Crypto.OuterLabSound.TCommitMsg.shapeOk	unread
-premise never established	Dsig.Crypto.Phi71LnpLiteZk.chal	unread
-premise never established	Dsig.Crypto.Phi71LnpLiteZk.longMod	unread
-premise never established	Dsig.Crypto.PikkuFoldSound.Opens	unread
-premise never established	Dsig.Crypto.PqSequentialBeacon.Broken	unread
-premise never established	Dsig.Crypto.QromSigAgg.QuorumWitnessValid	unread
-premise never established	Dsig.Crypto.QromSigAgg.StrictlyAscending	unread
-premise never established	Dsig.Crypto.SecGatedRelease.IsCertifiedRecon	unread
-premise never established	Dsig.Crypto.SecGatedRelease.IsCertifiedReconMod	unread
-premise never established	Dsig.Crypto.SecGatedRelease.SharingAccepts	unread
-premise never established	Dsig.Crypto.SmallWood.ExtractFail	unread
-premise never established	Dsig.Crypto.SmallWood.Wrong	unread
-premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.DisjointPadRow	unread
-premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.FLinear	unread
-premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling	unread
+premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.ModInfNormLe	run: the infinity-norm check of the response
+premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpNormLe	to prove: of the challenge set, from the fold ring's expansion factor
+premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpensMod	run: the commitment equation A w = t mod q
+premise never established	Dsig.Crypto.OpeningMask.Solves	meant: the mask coefficients a solver returns for the target
+premise never established	Dsig.Crypto.OuterLabSound.HCommitMsg.shapeOk	run: the verifier checks the message's lengths
+premise never established	Dsig.Crypto.OuterLabSound.TCommitMsg.shapeOk	run: the verifier checks the message's lengths
+premise never established	Dsig.Crypto.Phi71LnpLiteZk.chal	run: the challenge sampler's range (nonzero, at most cmax)
+premise never established	Dsig.Crypto.Phi71LnpLiteZk.longMod	to prove: of the shipped q, T and shift, by a finite check
+premise never established	Dsig.Crypto.PikkuFoldSound.Opens	run: the commitment equation A w = t mod q
+premise never established	Dsig.Crypto.PqSequentialBeacon.Broken	trust: no collision among the inputs Q hashed (located)
+premise never established	Dsig.Crypto.QromSigAgg.QuorumWitnessValid	run: what QromBatchSigAggregator enforces of the shown witness
+premise never established	Dsig.Crypto.QromSigAgg.StrictlyAscending	run: signer indices checked ascending
+premise never established	Dsig.Crypto.SecGatedRelease.IsCertifiedRecon	run: verify_reconstruction_weights
+premise never established	Dsig.Crypto.SecGatedRelease.IsCertifiedReconMod	run: verify_reconstruction_weights, mod q
+premise never established	Dsig.Crypto.SecGatedRelease.SharingAccepts	run: verify_amortized_sharing on one repetition
+premise never established	Dsig.Crypto.SmallWood.ExtractFail	meant: the extraction-failure event the counting bound measures
+premise never established	Dsig.Crypto.SmallWood.Wrong	meant: the wrong-answer event the team bound splits on
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.DisjointPadRow	meant: a layout whose pad and data rows are disjoint
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.FLinear	to prove: of each observation map, linear by construction
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling	to prove: from a right inverse of Coup (theorem at its line 227) for the shipped layout
 premise never established	Dsig.Crypto.Whir.CodeBounds	to prove: of each shipped schedule's codes, from the list and mutual-agreement bounds that its regime cites
 premise never established	Dsig.Crypto.Whir.GoodFold	run
-premise never established	Dsig.Crypto.ZkBitPcs.Spans	unread
-premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat	unread
-premise never established	Dsig.Curves.Ed25519.Accepts	unread
-premise never established	Dsig.Curves.HashCircuit.Accepts	unread
-premise never established	Dsig.Curves.P256.GroupLaw	unread
-premise never established	Dsig.Curves.Secp256k1.GroupLaw	unread
-premise never established	Dsig.DarkCoord.DarkFbaSound.FeasibleRat	unread
-premise never established	Dsig.DarkCoord.Fba.BatchSpec	unread
-premise never established	Dsig.DarkCoord.Fba.FbaStmt.Canon	unread
-premise never established	Dsig.DarkCoord.Fba.OrderStmt.Canon	unread
-premise never established	Dsig.DarkCoord.Fba.OrdersOk	unread
-premise never established	Dsig.DarkCoord.SideAwareClearing.PlacesOK	unread
-premise never established	Dsig.Datalog.SccStratification.Reach	unread
-premise never established	Dsig.Datalog.before	unread
-premise never established	Dsig.Emit.Aes128Gcm.CtEncoded	unread
-premise never established	Dsig.Emit.Aes128Gcm.CtrIvEncoded	unread
-premise never established	Dsig.Emit.Aes128Gcm.DiscEncoded	unread
-premise never established	Dsig.Emit.Aes128Gcm.IvEncoded	unread
-premise never established	Dsig.Emit.Aes128Gcm.TagEncoded	unread
-premise never established	Dsig.Emit.Aes128Gcm.XbEncoded	unread
-premise never established	Dsig.Emit.MlDsa.PublicAHat	unread
-premise never established	Dsig.Emit.MlDsa.PublicAResidue	unread
-premise never established	Dsig.Emit.MlDsa.PublicMu	unread
-premise never established	Dsig.Emit.MlDsa.PublicT1	unread
-premise never established	Dsig.Emit.MlDsa.PublicT1Residue	unread
-premise never established	Dsig.Emit.P256.PubNum	unread
-premise never established	Dsig.Emit.SubtreeListValidOn	unread
-premise never established	Dsig.Emit.SubtreeValidOn	unread
-premise never established	Dsig.Horn.Parity.ParityWin	unread
-premise never established	Dsig.Hypergraph.MuxBool	unread
-premise never established	Dsig.Hypergraph.Weld.IsBit	unread
-premise never established	Dsig.Hypergraph.Weld.On	unread
-premise never established	Dsig.Hypergraph.Weld.PubOk	unread
-premise never established	Dsig.Hypergraph.Weld.SeenOk	unread
-premise never established	Dsig.Infer.SingleHop.Params.NoWrap	unread
-premise never established	Dsig.Infer.SingleHop.Rounds	unread
-premise never established	Dsig.Infer.SingleHop.Runs	unread
-premise never established	Dsig.Infer.StepClaim.holds	unread
-premise never established	Dsig.Infer.linked	unread
+premise never established	Dsig.Crypto.ZkBitPcs.Spans	run: blinding_spans decides it at run time
+premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat	run: the circuit's rows and 320-bit sum rows on the trace
+premise never established	Dsig.Curves.Ed25519.Accepts	trust: the slab proof system, at the proof shown, gives a satisfying trace
+premise never established	Dsig.Curves.HashCircuit.Accepts	trust: the slab proof system, at the proof shown, gives a satisfying trace
+premise never established	Dsig.Curves.P256.GroupLaw	to prove: proved as DsigReal.P256Group.groupLaw in lean-real, not imported here
+premise never established	Dsig.Curves.Secp256k1.GroupLaw	to prove: proved as DsigReal.Secp256k1Group.groupLaw in lean-real, not imported here
+premise never established	Dsig.DarkCoord.DarkFbaSound.FeasibleRat	run: box bounds and volume balance of a fill vector, decidable
+premise never established	Dsig.DarkCoord.Fba.BatchSpec	run: what an accepted auction tape certifies (FbaBatchSound.lean:1348 gives it)
+premise never established	Dsig.DarkCoord.Fba.FbaStmt.Canon	run: the loader's canonical-statement and width checks
+premise never established	Dsig.DarkCoord.Fba.OrderStmt.Canon	run: the loader's limb count and range checks
+premise never established	Dsig.DarkCoord.Fba.OrdersOk	run: each opened order checked against the running sums
+premise never established	Dsig.DarkCoord.SideAwareClearing.PlacesOK	run: the clearing's whole-or-nothing constraints on places
+premise never established	Dsig.Datalog.SccStratification.Reach	meant: paths of the dependency graph (an inductive relation, not an assumption)
+premise never established	Dsig.Datalog.before	meant: the lexicographic order on facts
+premise never established	Dsig.Emit.Aes128Gcm.CtEncoded	run: the public ciphertext columns the receiver lays
+premise never established	Dsig.Emit.Aes128Gcm.CtrIvEncoded	run: the public IV columns the receiver lays
+premise never established	Dsig.Emit.Aes128Gcm.DiscEncoded	run: the public disclosure columns the receiver lays
+premise never established	Dsig.Emit.Aes128Gcm.IvEncoded	run: the public IV columns the receiver lays
+premise never established	Dsig.Emit.Aes128Gcm.TagEncoded	run: the public tag columns the receiver lays
+premise never established	Dsig.Emit.Aes128Gcm.XbEncoded	run: the public GHASH input columns the receiver lays
+premise never established	Dsig.Emit.MlDsa.PublicAHat	run: the public A_hat columns the receiver lays
+premise never established	Dsig.Emit.MlDsa.PublicAResidue	run: the public A columns (mldsa65_residue_circuit::public_tables)
+premise never established	Dsig.Emit.MlDsa.PublicMu	run: the public mu columns the receiver lays
+premise never established	Dsig.Emit.MlDsa.PublicT1	run: the public t1 columns the receiver lays
+premise never established	Dsig.Emit.MlDsa.PublicT1Residue	run: the public t1 columns (mldsa65_residue_circuit::public_tables)
+premise never established	Dsig.Emit.P256.PubNum	run: the public limb columns the receiver lays
+premise never established	Dsig.Emit.SubtreeListValidOn	run: the public node and step columns laid from the tree
+premise never established	Dsig.Emit.SubtreeValidOn	run: the public node and step columns laid from the tree
+premise never established	Dsig.Horn.Parity.ParityWin	meant: the parity winning condition of a play
+premise never established	Dsig.Hypergraph.MuxBool	run: mux selectors evaluate to bits on the assignment
+premise never established	Dsig.Hypergraph.Weld.IsBit	run: a bit constraint on a wire
+premise never established	Dsig.Hypergraph.Weld.On	run: the gate's activity wire is 1
+premise never established	Dsig.Hypergraph.Weld.PubOk	run: check_public accepts the public inputs
+premise never established	Dsig.Hypergraph.Weld.SeenOk	run: the checker's record of slices it has read
+premise never established	Dsig.Infer.SingleHop.Params.NoWrap	size: the division identity's terms stay below p
+premise never established	Dsig.Infer.SingleHop.Rounds	meant: what a rounding is (relative error plus floor)
+premise never established	Dsig.Infer.SingleHop.Runs	meant: outputs a rounding schedule can produce
+premise never established	Dsig.Infer.StepClaim.holds	trust: the inference proof system, at each step proof shown
+premise never established	Dsig.Infer.linked	run: the receiver checks each claim's position, token, draw and state against the last
 premise never established	Dsig.LastProof.Cols	run
-premise never established	Dsig.LastProof.IsChain	unread
+premise never established	Dsig.LastProof.IsChain	run: the sponge schedule the last proof's table lays, call after call
 premise never established	Dsig.LastProof.WiredOn	to prove: from an accepted last proof
-premise never established	Dsig.Piop.Batch.Disjoint	unread
-premise never established	Dsig.Piop.KeccakGkrRound.productOk	unread
-premise never established	Dsig.Piop.MemRuns.MOp.Inj	unread
-premise never established	Dsig.Piop.MemRuns.RunRec.KeyInj	unread
-premise never established	Dsig.Piop.PointerLink.NonZero	unread
-premise never established	Dsig.Piop.PointerLink.One.AllOneHot	unread
-premise never established	Dsig.Piop.PointerLink.One.V.Accepts	unread
-premise never established	Dsig.Piop.PointerLink.One.V.ChkH	unread
-premise never established	Dsig.Piop.PointerLink.One.V.ChkI	unread
-premise never established	Dsig.Piop.PointerLink.One.V.ChkP	unread
-premise never established	Dsig.Piop.PointerLink.One.V.ChkR	unread
-premise never established	Dsig.Piop.PointerLink.One.V.ChkS	unread
-premise never established	Dsig.Piop.PointerLink.One.V.ChkT	unread
-premise never established	Dsig.Piop.PointerLink.One.V.ClaimsHold	unread
-premise never established	Dsig.Piop.Router.DigitsRegular	unread
-premise never established	Dsig.Piop.Twist.Shared.SInst.TGood	unread
-premise never established	Dsig.Piop.Twist.Shared.SInst.TR	unread
-premise never established	Dsig.Piop.Twist.Shared.SInst.TU	unread
-premise never established	Dsig.Piop.Twist.Wide.V.OrthLOk	unread
-premise never established	Dsig.Piop.Twist.Wide.V.WordsOk	unread
-premise never established	Dsig.Piop.Twist.Wide.WData.Good	unread
-premise never established	Dsig.Piop.ZkSound.SliceInvOk	unread
-premise never established	Dsig.Policy.StatefulGuardrail.Policy.WF	unread
-premise never established	Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable	unread
-premise never established	Dsig.Sheetpan.FftSound.Placed	unread
-premise never established	Dsig.Sheetpan.FftSound.Recorded	unread
-premise never established	Dsig.Sheetpan.Piece.Holds	unread
-premise never established	Dsig.Sheetpan.Piece.Linked	unread
-premise never established	Dsig.Sidecar.Bls.Received	unread
-premise never established	Dsig.Sidecar.Bls.TableLinked	unread
-premise never established	Dsig.Sidecar.Compile.AllChecks	unread
-premise never established	Dsig.Sidecar.Compile.Ctx	unread
-premise never established	Dsig.Sidecar.Compile.OneInv	unread
-premise never established	Dsig.Sidecar.Ed25519SlotLink.CopyPlaced	unread
-premise never established	Dsig.Sidecar.Link.Linked	unread
-premise never established	Dsig.Sidecar.Link.Pinned	unread
-premise never established	Dsig.Sidecar.ParityLinkSound.SecpPlaced	unread
-premise never established	Dsig.Sidecar.PubPinned	unread
-premise never established	Dsig.Sidecar.SuccinctChain.ChainBlock.Ok	unread
-premise never established	Dsig.Sidecar.TwoField.Agree	unread
-premise never established	Dsig.Spine.BinPcsPaths.CollisionAmong	unread
-premise never established	Dsig.Spine.CarriedMatrixClaim.PublicMatrixClaim.Holds	unread
-premise never established	Dsig.Spine.FiatShamir.Strategy.Within	unread
-premise never established	Dsig.Spine.FiatShamirChain.Strategy.Within	unread
-premise never established	Dsig.Spine.IntMulSound.Plan.FitsQ	unread
-premise never established	Dsig.Spine.IntMulSound.Plan.LevelOK	unread
-premise never established	Dsig.Spine.OpeningFs.FalseFor	unread
-premise never established	Dsig.Spine.OpeningFs.ListDecodes	unread
-premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir	unread
-premise never established	Dsig.Spine.OpeningIop.BindsTo	unread
-premise never established	Dsig.Spine.OpeningIop.StagesAre	unread
-premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ReceiptBatchOk	unread
-premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit	unread
-premise never established	Dsig.Spine.UniformZkVerifySound.DataRegionPlan	unread
-premise never established	Dsig.Spine.UniformZkVerifySound.Zku1ClaimBinding	unread
+premise never established	Dsig.Piop.Batch.Disjoint	meant: a batched layout whose blocks do not overlap
+premise never established	Dsig.Piop.KeccakGkrRound.productOk	run: the product check of verify_layer_with
+premise never established	Dsig.Piop.MemRuns.MOp.Inj	meant: a put record whose live keys are distinct
+premise never established	Dsig.Piop.MemRuns.RunRec.KeyInj	meant: a record whose live keys are distinct
+premise never established	Dsig.Piop.PointerLink.NonZero	meant: the nonzero-table case a counting bound splits on
+premise never established	Dsig.Piop.PointerLink.One.AllOneHot	meant: the one-hot case of the soundness split; the other case is bounded
+premise never established	Dsig.Piop.PointerLink.One.V.Accepts	run: verify_in returns Ok
+premise never established	Dsig.Piop.PointerLink.One.V.ChkH	run: the host batch check of verify_in
+premise never established	Dsig.Piop.PointerLink.One.V.ChkI	run: the index check of verify_in
+premise never established	Dsig.Piop.PointerLink.One.V.ChkP	run: the pointer batch check of verify_in
+premise never established	Dsig.Piop.PointerLink.One.V.ChkR	run: the row check of verify_in
+premise never established	Dsig.Piop.PointerLink.One.V.ChkS	run: the shared-value check of verify_in
+premise never established	Dsig.Piop.PointerLink.One.V.ChkT	run: the target batch check of verify_in
+premise never established	Dsig.Piop.PointerLink.One.V.ClaimsHold	trust: the openings of the committed tables, at the proof shown
+premise never established	Dsig.Piop.Router.DigitsRegular	run: challenge coordinates avoid roots of 1+x+x^2 (else a bounded bad event)
+premise never established	Dsig.Piop.Twist.Shared.SInst.TGood	meant: the good-table case of the soundness split; the other case is bounded
+premise never established	Dsig.Piop.Twist.Shared.SInst.TR	meant: the good-table case of the soundness split; the other case is bounded
+premise never established	Dsig.Piop.Twist.Shared.SInst.TU	meant: the good-table case of the soundness split; the other case is bounded
+premise never established	Dsig.Piop.Twist.Wide.V.OrthLOk	run: orthogonality values from public columns at the drawn points
+premise never established	Dsig.Piop.Twist.Wide.V.WordsOk	trust: the openings of the committed word tables, at the proof shown
+premise never established	Dsig.Piop.Twist.Wide.WData.Good	meant: the good-table case of the soundness split; the other case is bounded
+premise never established	Dsig.Piop.ZkSound.SliceInvOk	meant: the inverse-column case of the soundness split; the other case is bounded
+premise never established	Dsig.Policy.StatefulGuardrail.Policy.WF	size: policy weights below 2^16 and cap below 2^40
+premise never established	Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable	trust: the tokens shown that verify were issued by an honest log
+premise never established	Dsig.Sheetpan.FftSound.Placed	run: where the layer's round chain sits in the recursion table
+premise never established	Dsig.Sheetpan.FftSound.Recorded	run: the layer transcript recorded at the parameter words
+premise never established	Dsig.Sheetpan.Piece.Holds	run: a piece's regions and links hold on the trace
+premise never established	Dsig.Sheetpan.Piece.Linked	run: a piece's links hold on the trace
+premise never established	Dsig.Sidecar.Bls.Received	run: epoch and certificate received over one table commitment
+premise never established	Dsig.Sidecar.Bls.TableLinked	run: the copies hold the table rows at their slots
+premise never established	Dsig.Sidecar.Compile.AllChecks	run: every check of the compiled circuit vanishes on the input
+premise never established	Dsig.Sidecar.Compile.Ctx	run: the constant-one wire is one at every height
+premise never established	Dsig.Sidecar.Compile.OneInv	to prove: of every state the compiler builds from its initial state
+premise never established	Dsig.Sidecar.Ed25519SlotLink.CopyPlaced	run: the committed input layout (InputLayout::slot) the GKR reads
+premise never established	Dsig.Sidecar.Link.Linked	run: the equality the linking MAC check binds, slots to trace bits
+premise never established	Dsig.Sidecar.Link.Pinned	run: what the verifier's linear claim pins for a copy
+premise never established	Dsig.Sidecar.ParityLinkSound.SecpPlaced	run: the committed input layout (InputLayout::slot) the GKR reads
+premise never established	Dsig.Sidecar.PubPinned	run: what the verifier's linear claim pins of the public slots
+premise never established	Dsig.Sidecar.SuccinctChain.ChainBlock.Ok	run: ChainBlock::digits_ok
+premise never established	Dsig.Sidecar.TwoField.Agree	meant: two assignments agreeing on a range
+premise never established	Dsig.Spine.BinPcsPaths.CollisionAmong	trust: no same-address collision among the node calls hashed (located)
+premise never established	Dsig.Spine.CarriedMatrixClaim.PublicMatrixClaim.Holds	run: the verifier evaluates the public matrix's extension
+premise never established	Dsig.Spine.FiatShamir.Strategy.Within	meant: a query budget on strategies
+premise never established	Dsig.Spine.FiatShamirChain.Strategy.Within	meant: a query budget on strategies
+premise never established	Dsig.Spine.IntMulSound.Plan.FitsQ	size: plan sides below q, decidable for a concrete plan
+premise never established	Dsig.Spine.IntMulSound.Plan.LevelOK	run: the plan's public check, decidable for a concrete plan
+premise never established	Dsig.Spine.OpeningFs.FalseFor	meant: the false-statement case the soundness bound is about
+premise never established	Dsig.Spine.OpeningFs.ListDecodes	trust: CWYZ26 Lemma 3.2 list bound (ArkLib has it; not imported)
+premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir	trust: duplex Fiat-Shamir from round-by-round soundness, a stated bound
+premise never established	Dsig.Spine.OpeningIop.BindsTo	to prove: that the opened fibers are the oracles, by extraction from the tree
+premise never established	Dsig.Spine.OpeningIop.StagesAre	to prove: that the opened fibers are the oracles, by extraction from the tree
+premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ReceiptBatchOk	run: each receipt checked against the chain as absorbed
+premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit	run: the nullifier falls strictly inside the gap leaf
+premise never established	Dsig.Spine.UniformZkVerifySound.DataRegionPlan	to prove: of each shipped plan, a decidable layout fact
+premise never established	Dsig.Spine.UniformZkVerifySound.Zku1ClaimBinding	trust: mul-row and lookup soundness over every table meeting the claims (suspect)
 premise never established	Dsig.Tactics.AxiomAudit.UndocumentedExternalRel	meant
-premise never established	Dsig.Verifier.ArxCEnd.Inv	unread
-premise never established	Dsig.Verifier.ArxCSlotRel.MulAdviceOk	unread
-premise never established	Dsig.Verifier.ClaimBatchSpec.Placed.WF	unread
+premise never established	Dsig.Verifier.ArxCEnd.Inv	meant: the invariant tying Rust's scratch list to the model, step by step
+premise never established	Dsig.Verifier.ArxCSlotRel.MulAdviceOk	to prove: from IntMulC.receive's output claim on the advice words
+premise never established	Dsig.Verifier.ClaimBatchSpec.Placed.WF	meant: a placed piece's axes fit its segment and table
 premise never established	Dsig.Verifier.FlatCHidEnd.Calls	trust: Rust's operations under the compiled hiding verifier
 premise never established	Dsig.Verifier.FlatCHidEnd.OpsSound	trust: Rust's operations under the compiled hiding verifier
 premise never established	Dsig.Verifier.FlatCHidEnd.ReceiverSound	trust: Rust's operations under the compiled hiding verifier
 premise never established	Dsig.Verifier.FlatCHidEnd.RunSound	trust: Rust's operations under the compiled hiding verifier
-premise never established	Dsig.Verifier.FlatCModel.Accepts	unread
-premise never established	Dsig.Verifier.FlatCSound.BatchCounted	unread
-premise never established	Dsig.Verifier.FlatCSound.RunCounted	unread
-premise never established	Dsig.Verifier.FlatCStmt.BindingIs	unread
+premise never established	Dsig.Verifier.FlatCModel.Accepts	run: the compiled flat verifier accepts, draws from the duplex
+premise never established	Dsig.Verifier.FlatCSound.BatchCounted	to prove: by ClaimBatchCRun.receive_sound at the fixed environment
+premise never established	Dsig.Verifier.FlatCSound.RunCounted	to prove: by each run's receiver soundness theorem at the fixed environment
+premise never established	Dsig.Verifier.FlatCStmt.BindingIs	run: flat_lean::statement writes the binding words
 premise never established	Dsig.Verifier.HidArena.Prod	trust: Rust's operations under the compiled hiding verifier
 premise never established	Dsig.Verifier.HidArena.Zero	trust: Rust's operations under the compiled hiding verifier
-premise never established	Dsig.Verifier.IntMulCEnd.Inv	unread
-premise never established	Dsig.Verifier.LeafLay.TranscriptHolds	unread
+premise never established	Dsig.Verifier.IntMulCEnd.Inv	meant: the invariant tying Rust's scratch list to the model, step by step
+premise never established	Dsig.Verifier.LeafLay.TranscriptHolds	run: the duplex draws over the absorbed words are the draw slots
 premise never established	Dsig.Verifier.SealCEnd.Inv	run
-premise never established	Dsig.Verifier.SealCModel.WordsOk	unread
-premise never established	Dsig.Verifier.SlbcCheckCSound.CallKind.Fits	unread
-premise never established	Dsig.Verifier.SlbcCheckCSound.FamFit	unread
-premise never established	Dsig.Verifier.SlbcCheckCSound.KindsFit	unread
-premise never established	Dsig.Verifier.SlbcCheckCSound.OpFits	unread
-premise never established	Dsig.Verifier.SlbcCheckCSound.ProgFits	unread
-premise never established	Dsig.Verifier.SlbcCheckCSound.RunFits	unread
+premise never established	Dsig.Verifier.SealCModel.WordsOk	size: the slot arithmetic fits a u64
+premise never established	Dsig.Verifier.SlbcCheckCSound.CallKind.Fits	size: a call block's counts and bytes fit u32
+premise never established	Dsig.Verifier.SlbcCheckCSound.FamFit	size: a family's counts and ports fit u32
+premise never established	Dsig.Verifier.SlbcCheckCSound.KindsFit	size: each call block within the format
+premise never established	Dsig.Verifier.SlbcCheckCSound.OpFits	size: a lin op's term count fits u32
+premise never established	Dsig.Verifier.SlbcCheckCSound.ProgFits	size: a program's counts fit u32 and its ops are well formed
+premise never established	Dsig.Verifier.SlbcCheckCSound.RunFits	size: a run's bit count, word count and indices fit u32
 premise never established	Dsig.Verifier.WhirCModel.CommitsAt	run
 premise never established	Dsig.Verifier.WhirCModel.OpensCmp	to prove: that a round's word is what was opened, by the extraction from the tree
 premise never established	Dsig.Verifier.WhirCModel.OpensWhole	to prove: that a round's word is what was opened, by the extraction from the tree
-premise never established	Dsig.Verifier.WiringCEncode.EncOk	unread
-premise never established	Dsig.Verifier.WiringCover.Layout.ok	unread
-premise never established	Dsig.Verifier.WiringSpec.Wiring.ok	unread
+premise never established	Dsig.Verifier.WiringCEncode.EncOk	size: the encoded words fit u64 and number fewer than 2^64
+premise never established	Dsig.Verifier.WiringCover.Layout.ok	run: segments aligned, in the table and in order, decidable
+premise never established	Dsig.Verifier.WiringSpec.Wiring.ok	run: Wiring::validate_bounds and place_compact_blocks succeed
 proof[unused-hypothesis]	Dsig.Compiler.RegionDescriptor.bit_and_finish	excess
 proof[unused-hypothesis]	Dsig.Compiler.SlabIntMulCop.intMul_holds_of_relation	excess
 proof[unused-hypothesis]	Dsig.Curves.FieldProg.relocReg_getD	excess

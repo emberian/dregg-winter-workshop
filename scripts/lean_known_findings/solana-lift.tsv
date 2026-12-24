@@ -1,19 +1,19 @@
-premise never established	SolanaLift.Asm.InData	unread
-premise never established	SolanaLift.Asm.Outside	unread
-premise never established	SolanaLift.Asm.Tower.Acc	unread
-premise never established	SolanaLift.Asm.Tower.ZerosOk	unread
-premise never established	SolanaLift.Compile.Bushel.Chk.fits	unread
-premise never established	SolanaLift.Compile.Bushel.Chk.inBuf	unread
-premise never established	SolanaLift.Consensus.Finality.Runs	unread
-premise never established	SolanaLift.Consensus.Finality.Within	unread
-premise never established	SolanaLift.PartialConservation.Runs	unread
-premise never established	SolanaLift.Path.LinksHold	unread
-premise never established	SolanaLift.Path.ReqHolds	unread
-premise never established	SolanaLift.Path.StScoped	unread
-premise never established	SolanaLift.Path.Table.Matches	unread
-premise never established	SolanaLift.Refine.AtSyscall	unread
-premise never established	SolanaLift.Refine.CallsTo	unread
-premise never established	SolanaLift.Refine.Lands	unread
-premise never established	SolanaLift.SbpfZkExec.FramesRel	unread
-premise never established	SolanaLift.Transfer.Input	unread
+premise never established	SolanaLift.Asm.InData	run: the VM's bounds check that the bytes lie in input or heap
+premise never established	SolanaLift.Asm.Outside	meant: an address beyond a block's first n words
+premise never established	SolanaLift.Asm.Tower.Acc	meant: the product kernel's loop invariant on r4-r7
+premise never established	SolanaLift.Asm.Tower.ZerosOk	run: the runtime's zeroed stack beyond every frame
+premise never established	SolanaLift.Compile.Bushel.Chk.fits	size: comparison offsets within reach of the base register
+premise never established	SolanaLift.Compile.Bushel.Chk.inBuf	size: comparison bytes inside the input
+premise never established	SolanaLift.Consensus.Finality.Runs	run: the chain statement records what Svm computed at each bank
+premise never established	SolanaLift.Consensus.Finality.Within	run: each block's limits against its bank
+premise never established	SolanaLift.PartialConservation.Runs	run: each step reads the accounts and satisfies the circuit
+premise never established	SolanaLift.Path.LinksHold	run: the receiver's comparison of atom words with their links
+premise never established	SolanaLift.Path.ReqHolds	run: the request the hash and curve syscalls publish
+premise never established	SolanaLift.Path.StScoped	to prove: of every slab state the compiler builds
+premise never established	SolanaLift.Path.Table.Matches	run: the table's accesses are the path's records, in order
+premise never established	SolanaLift.Refine.AtSyscall	run: the decoded instruction at the pc is a syscall
+premise never established	SolanaLift.Refine.CallsTo	run: how Svm.exec resolves the call's target
+premise never established	SolanaLift.Refine.Lands	run: the jump target is a nonnegative pc
+premise never established	SolanaLift.SbpfZkExec.FramesRel	meant: the frame correspondence of the refinement
+premise never established	SolanaLift.Transfer.Input	run: the loader serializes state and instruction into the buffer
 proof[definitional-claim]	SolanaLift.SbpfZkExec.sext16_refines	unread
