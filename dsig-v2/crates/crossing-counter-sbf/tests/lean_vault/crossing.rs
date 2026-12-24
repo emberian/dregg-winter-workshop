@@ -415,7 +415,7 @@ fn out_of_an_instance_that_went_on() {
         settled_at(&mut b, &s0, 3 * LAMPORTS);
         b.vault_put(v::V_FROZEN, &[1]);
         let record = at(&[v::WENT_SEED, b.vault.as_ref(), &(dg(&child)[0] as u32).to_le_bytes()]);
-        let went = Went { paid, legs, commitment: dg(&new[..32]) };
+        let went = Went { paid, legs, commitment: dg(&new[..32]), shown: 3 };
         b.put(record, PROGRAM, 10_000_000, [&v::WENT_SEED[..], &went.bytes()].concat());
         let there = if now == 5 { &o5[0] } else { &o12[0] };
         let found = [&[1][..], &o0[0], &child[..], own, bytes(&left), &o0[1], &6u64.to_le_bytes(), there].concat();
@@ -430,7 +430,7 @@ fn out_of_an_instance_that_went_on() {
             continue;
         }
         sent.unwrap();
-        assert_eq!(b.get(&record).data[8..], Went { paid: paid + LAMPORTS, ..went }.bytes());
+        assert_eq!(b.get(&record).data[8..], Went { paid: paid + LAMPORTS, shown: 4, ..went }.bytes());
         fetch(&mut b).unwrap();
         assert_eq!((b.get(&COUNTER).lamports, b.get(&COUNTER).data), (LAMPORTS, at_count(now)));
     }

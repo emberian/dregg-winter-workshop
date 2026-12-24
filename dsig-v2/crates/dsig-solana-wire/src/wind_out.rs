@@ -65,15 +65,17 @@ pub const PROVED: u8 = 6;
 /// Slots from the one a proof is for until it is shown, at most (Lean `proofAge`): about an hour.
 pub const PROOF_AGE: u64 = 9_000;
 
-/// What left an account of a key since the freeze, by whatever way, how many legs proofs have moved it, and its commitment after the last of those (Lean `out`, `legs`, `stand`).
+/// What left an account of a key since the freeze, by whatever way, how many legs proofs have moved it, its commitment after the last of those, and how much was shown of it that it
+/// holds for others (Lean `out`, `legs`, `stand`, `Vault.shown`). Once something was, no proof goes on from there: who made it did not know who was paid, and somebody else would be short.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Went {
     pub paid: u64,
     pub legs: u64,
     pub commitment: Dg,
+    pub shown: u64,
 }
 /// Bytes of one.
-pub const WENT: usize = 48;
+pub const WENT: usize = 56;
 
 impl Went {
     /// The commitment that the account of the settled one `settled` stands at.
@@ -87,14 +89,14 @@ impl Went {
     }
 
     pub fn read(b: &[u8; WENT]) -> Self {
-        let [paid, legs, a, b, c, d] = core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")));
-        Went { paid, legs, commitment: [a, b, c, d] }
+        let [paid, legs, a, b, c, d, shown] = core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")));
+        Went { paid, legs, commitment: [a, b, c, d], shown }
     }
 
     pub fn bytes(&self) -> [u8; WENT] {
         let [a, b, c, d] = self.commitment;
         let mut out = [0; WENT];
-        out.chunks_exact_mut(8).zip([self.paid, self.legs, a, b, c, d]).for_each(|(o, w)| o.copy_from_slice(&w.to_le_bytes()));
+        out.chunks_exact_mut(8).zip([self.paid, self.legs, a, b, c, d, self.shown]).for_each(|(o, w)| o.copy_from_slice(&w.to_le_bytes()));
         out
     }
 }
@@ -250,13 +252,16 @@ impl Escape {
         if at < settled || at > now || now - at > PROOF_AGE {
             return Err(Refused::State);
         }
+        if went.shown != 0 {
+            return Err(Refused::State);
+        }
         let paid = went.less(lamports, self.lamports)?.paid;
         let slot = self.slot.checked_add(at - settled).ok_or(Refused::Amount)?;
         let nonce = self.nonce.wrapping_add(went.legs);
         if !proves(check, &self.vk, &exit_leg(vault, &self.key, &self.vk, to, &went.stands(&self.commitment), &after, lamports, nonce, slot)) {
             return Err(Refused::Signature);
         }
-        Ok((lamports, Went { paid, legs: went.legs + 1, commitment: after }))
+        Ok((lamports, Went { paid, legs: went.legs + 1, commitment: after, shown: 0 }))
     }
 }
 
@@ -411,18 +416,19 @@ mod tests {
         let (settled, now) = (1_000, 5_000);
         let data = |after: &Dg, n: u64, at: u64| [&crate::ledger_run::bytes(after)[..], &n.to_le_bytes(), &at.to_le_bytes()].concat();
         let leg = |before: &Dg, after: &Dg, n: u64, nonce: u64, slot: u64| exit_leg(&VAULT, &e.key, &e.vk, &TO, before, after, n, nonce, slot);
-        // Accounts below it were paid 5 before its first leg, which is from the settled commitment all the same.
-        let paid_below = Went::default().less(5, 60).unwrap();
+        // Accounts below it were paid 5: it stands where it stood, and its proofs do not go on from there.
+        let paid_below = Went { shown: 1, ..Went::default().less(5, 60).unwrap() };
         assert_eq!((paid_below.stands(&e.commitment), paid_below.less(56, 60)), (e.commitment, Err(Refused::Amount)));
         let (a, b, d) = ([1, 2, 3, 4], [5, 6, 7, 8], [9; 4]);
 
         // The proof is for slot 4,000 of Solana, 3,000 past the last settlement: the ledger's is then 3,100.
         let first = check(&book, DONE, &leg(&e.commitment, &a, 0, 7, 3_100));
         let one = e.leaves(&VAULT, &TO, Went::default(), settled, now, &data(&a, 0, 4_000), &first).unwrap();
-        assert_eq!(one, (0, Went { paid: 0, legs: 1, commitment: a }));
+        assert_eq!(e.leaves(&VAULT, &TO, paid_below, settled, now, &data(&a, 0, 4_000), &first), Err(Refused::State));
+        assert_eq!(one, (0, Went { paid: 0, legs: 1, commitment: a, shown: 0 }));
         let second = check(&book, DONE, &leg(&a, &b, 45, 8, 3_100));
         let two = e.leaves(&VAULT, &TO, one.1, settled, now, &data(&b, 45, 4_000), &second).unwrap();
-        assert_eq!(two, (45, Went { paid: 45, legs: 2, commitment: b }));
+        assert_eq!(two, (45, Went { paid: 45, legs: 2, commitment: b, shown: 0 }));
         assert_eq!(Went::read(&two.1.bytes()), two.1);
         let third = |n| check(&book, DONE, &leg(&b, &d, n, 9, 3_100));
         assert_eq!(e.leaves(&VAULT, &TO, two.1, settled, now, &data(&d, 15, 4_000), &third(15)).unwrap().1.paid, 60);

@@ -234,7 +234,7 @@ fn escaping_from_below() -> Case {
     crossing::settled_at(&mut b, &state, 3 * crossing::LAMPORTS);
     b.vault_put(v::V_FROZEN, &[1]);
     let record = at(&[v::WENT_SEED, b.vault.as_ref(), &(dg(&child)[0] as u32).to_le_bytes()]);
-    let went = Went { paid: 9, legs: 1, commitment: dg(&below[..32]) };
+    let went = Went { paid: 9, legs: 1, commitment: dg(&below[..32]), shown: 0 };
     b.put(record, PROGRAM, 10_000_000, [&v::WENT_SEED[..], &went.bytes()].concat());
     let found = [&[1][..], &opening[0], &child[..], own, bytes(&left), &opening[1], &6u64.to_le_bytes(), &there[0]].concat();
     let whole = crossing::escaping(&found, None, &twelve);

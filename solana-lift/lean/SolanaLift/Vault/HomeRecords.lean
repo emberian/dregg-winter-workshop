@@ -268,12 +268,12 @@ theorem port_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A 
   refine ⟨K, ⟨fun x hx => by rw [says_ok H m0 R' k2 x hx, note_val (ε' := ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩) eb x hx], fun p hp => by rw [← e0]; exact still_ok H m0 R' k3 p hp, tag_run H m0 e0 k4⟩, fun ei => ?_⟩
   subst ei
   have hp := hp rfl; have hm := hm rfl; have hh := hh rfl
-  have k5 : ([⟨.le, heapV (zBelow + 40), heapV (zBelow + 32), true⟩] ∈ o.at_.sym.facts) ∧ (madeSays 8 "SSQWENT1" zBelow 4 56 (heapV zBelow) o = true ∨ (thereSays_ 8 "SSQWENT1" zBelow 4 (heapV zBelow) o = true ∧ paidSays 8 o = true)) := by
+  have k5 : ([⟨.le, heapV (zBelow + 40), heapV (zBelow + 32), true⟩] ∈ o.at_.sym.facts) ∧ (madeSays 8 "SSQWENT1" zBelow 4 64 (heapV zBelow) o = true ∨ (thereSays_ 8 "SSQWENT1" zBelow 4 (heapV zBelow) o = true ∧ paidSays 8 o = true)) := by
     simpa only [bne_self_eq_false, Bool.false_or, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] using k5
   have vp : (heapV zBelow).val ε = pl := by rw [heapV_val hb (by decide), e0, hp]; rfl
   have vm : (heapV (zBelow + 40)).val ε = am := by rw [heapV_val hb (by decide), e0, hm]; rfl
   have vh : (heapV (zBelow + 32)).val ε = held := by rw [heapV_val hb (by decide), e0, hh]; rfl
-  have rec_ := recorded_ok T (k := 7) m0 R' eb b8 H ⟨i1.1, i1.2.1, i1.2.2⟩ ⟨i7.1, i7.2.1⟩ (by rw [e0]; exact rd) log ev (name := "SSQWENT1") (p := zBelow) (len := 56) (pv := heapV zBelow) (k5.2.imp id (·.1))
+  have rec_ := recorded_ok T (k := 7) m0 R' eb b8 H ⟨i1.1, i1.2.1, i1.2.2⟩ ⟨i7.1, i7.2.1⟩ (by rw [e0]; exact rd) log ev (name := "SSQWENT1") (p := zBelow) (len := 64) (pv := heapV zBelow) (k5.2.imp id (·.1))
   rw [e0, vp] at rec_
   have f0 := H.fact k5.1
   simp only [Fact.holds, evalJcc64, decide_eq_true_eq] at f0
@@ -285,7 +285,7 @@ theorem port_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A 
     obtain ⟨⟨⟨a1, a2⟩, -⟩, -⟩ := h
     obtain ⟨gc, mc, Hc, did, -⟩ := ev e he
     rw [a1] at did
-    have did : Created S (ε.base 1) (ε.base 8) (ε.base rProg) 3 56 gc mc := did
+    have did : Created S (ε.base 1) (ε.base 8) (ε.base rProg) 3 64 gc mc := did
     rw [show ε.base 8 = A 7 from b8] at did
     have Kc := Hc.only_heap a2
     rw [e0] at Kc

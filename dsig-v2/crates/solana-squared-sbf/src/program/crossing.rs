@@ -373,7 +373,8 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     for (i, (record, b)) in ports.iter_mut().zip(&f.below).enumerate() {
         if i == 0 {
             // Its key may take what is held for it as well: there is one count.
-            let after = went(id, vault, record, b.place)?.less(b.amount, b.port).map_err(|_| SHORT)?;
+            let mut after = went(id, vault, record, b.place)?.less(b.amount, b.port).map_err(|_| SHORT)?;
+            after.shown = after.shown.wrapping_add(1);
             has_gone(id, lander, vault, record, b.place, &after)?;
             continue;
         }

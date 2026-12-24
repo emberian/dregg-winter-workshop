@@ -298,7 +298,7 @@ theorem home_count {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B :
 /-- **An account that crossed comes home**, with all it has in the vault's ledger and in the instances below it. -/
 theorem home_refines (T : Tidy' S) (Y : SystemDoes S) : Refines PanZk.Zkvm.HiddenSponge.turbo Q N vault S (Fit Q S K) Crossing.opEscape 1 Crossing.escape := fun B t r _ _ _ now _ _ since pos hV f => by
   have c7 := home_count B r
-  obtain ⟨x, ds, acts, held, kept⟩ := Crossing.home_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B r c7 hV (reached_kept (port_reached since)) (f.home t c7)
+  obtain ⟨x, ds, sh, acts, held, kept⟩ := Crossing.home_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B r c7 hV (reached_kept (port_reached since)) (f.home t c7)
   exact ⟨⟨_, _, .inr acts, pos, held⟩, kept⟩
 
 /-- The instructions whose `Refines` is a theorem of this file. One that is added leaves `owed`. -/

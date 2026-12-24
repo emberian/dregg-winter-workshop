@@ -158,7 +158,7 @@ def paidSays (r : Nat) (o : Trail) : Bool := [⟨.le, .bin .add (.old .b8 r wPai
 def portSays (who : Nat → Nat) (i : Nat) (o : Trail) : Bool :=
   let cs := o.at_.sym.cells
   onlyAt (8 + i) cs && says (noteWs who) cs && still_ (counted_ ++ (if i = 0 then [table + 64] else [])) cs && tagFree o.at_ &&
-  (i != 0 || [⟨.le, heapV (zBelow + 40), heapV (zBelow + 32), true⟩] ∈ o.at_.sym.facts && (madeSays 8 "SSQWENT1" zBelow 4 56 (heapV zBelow) o || thereSays_ 8 "SSQWENT1" zBelow 4 (heapV zBelow) o && paidSays 8 o))
+  (i != 0 || [⟨.le, heapV (zBelow + 40), heapV (zBelow + 32), true⟩] ∈ o.at_.sym.facts && (madeSays 8 "SSQWENT1" zBelow 4 64 (heapV zBelow) o || thereSays_ 8 "SSQWENT1" zBelow 4 (heapV zBelow) o && paidSays 8 o))
 theorem port_runs_0 : partRuns (regionsOf [0, 1, 7] id) [] (portWs id 0) [port 0] (portSays id 0) = true ∧ partRuns (regionsOf [0, 1, 7] id) [] (portWs keyToo 0) [port 0] (portSays keyToo 0) = true := by decide +kernel
 theorem port_runs_1 : partRuns (regionsOf [0, 1, 8] id) [] (portWs id 1) [port 1] (portSays id 1) = true ∧ partRuns (regionsOf [0, 1, 8] id) [] (portWs keyToo 1) [port 1] (portSays keyToo 1) = true := by decide +kernel
 

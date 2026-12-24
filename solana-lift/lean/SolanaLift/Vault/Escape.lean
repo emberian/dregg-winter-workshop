@@ -87,11 +87,13 @@ def ifOwned (p : E) (a b : Stm) : Stm :=
   .all [put zOne 0, .unless (ne (.bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))) 0) (put zOne 1),
     .unless (ne (at_ zOne) 1) a, .unless (ne (at_ zOne) 0) b]
 
-/-- What left the account of a key since the freeze is in a record of its place (`Went`): how much, by whatever way; how many legs proofs have moved it; and the commitment after the last of those. -/
+/-- What left the account of a key since the freeze is in a record of its place (`Went`): how much, by whatever way; how many legs proofs have moved it; the commitment after the last of those; and
+how much was shown of it that it holds for others, after which no proof goes on from there. -/
 def wPaid := aData + 8
 def wLegs := aData + 16
 def wStands := aData + 24
-def wentLen := 56
+def wShown := aData + 56
+def wentLen := 64
 /-- The record of the first instance on the way. -/
 def went : E := acct 7
 
@@ -139,7 +141,8 @@ def port (i : Nat) : Stm :=
     must 355 (le (at_ (b + 40)) (at_ (b + 32))), putName 0 name,
     ifOwned p (.all [findPda seeds, isPda 353 p]) (.all [create (at_ xLander) p seeds (if i = 0 then lit wentLen else 16), .st .b8 p aData (.lit (word name))]),
     must 354 (le (w8 p (aData + 8)) (.lit 0xffffffffffffffff - at_ (b + 40))), must 355 (le (w8 p (aData + 8) + at_ (b + 40)) (at_ (b + 32))),
-    .st .b8 p (aData + 8) (w8 p (aData + 8) + at_ (b + 40))]
+    .st .b8 p (aData + 8) (w8 p (aData + 8) + at_ (b + 40)),
+    if i = 0 then .st .b8 p wShown (w8 p wShown + 1) else .skip]
 
 /-- Data, itself in the instruction or in an account: how many instances further down the account is; the opening of its record; for each instance what `down` reads; whether its program
 there had given it to the bridge, and to go where; then whose it is and its bytes. Accounts: lander (signer), vault, the record of the places paid, the account, shell, System program, the

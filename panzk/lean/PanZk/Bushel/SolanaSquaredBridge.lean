@@ -239,7 +239,7 @@ holder goes on by the class's rules, call by call, until those leave nothing mor
 
 `who` is the prover's completeness for the class, `hosted` the key's soundness. `when` and `at_` are the clock: a leg is made for a slot no older than a proof may be. -/
 theorem bushel_never_locked (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) (u : Under H Q v s)
-    (here : (k, .vk w) ∈ s.accounts) (hosted : Hosted (l1Backend H Q N vault) K open_ w.vk) (who : Proves N H vault K k w)
+    (here : (k, .vk w) ∈ s.accounts) (unshown : ∀ e ∈ v.shown, e.1 ≠ slot k) (hosted : Hosted (l1Backend H Q N vault) K open_ w.vk) (who : Proves N H vault K k w)
     {m n : Nat} {y : B.State} (in_ : Inside K v k w m y) {now t : Nat} (when : v.settledAt ≤ t ∧ t ≤ now ∧ now ≤ t + proofAge)
     {to com : Dg} {d0 slot' : Word} (at_ : slot'.toNat = s.slot + (t - v.settledAt)) (moves : d0.toInt = -(n : Int)) {x : Session B}
     (says : K.Says (exitStatement H vault k to (stand v.went (slot k) (nar w.commitment)) com d0 (w64 w.nonce + w64 (legs v.went (slot k))) slot') x)
@@ -254,7 +254,7 @@ theorem bushel_never_locked (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N 
       have := in_.backed
       have := nonneg _ inv
       omega
-    obtain ⟨v', mv, f', u', o, st, _⟩ := every_vk_account_can_escape_frozen_vault nb h f u here when at_ moves shown fits
+    obtain ⟨v', mv, f', u', o, st, _⟩ := every_vk_account_can_escape_frozen_vault nb h f u here unshown when at_ moves shown fits
     refine .inl ⟨v', _, _, mv, f', u', ⟨by rw [st]; exact com', inv, ?_⟩, held⟩
     have := in_.backed
     rw [o]; omega

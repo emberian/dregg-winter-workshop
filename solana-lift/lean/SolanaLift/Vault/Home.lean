@@ -20,14 +20,14 @@ set_option autoImplicit false
 section
 variable {S : Runtime} {g m m' : GuestMem} {c D l : Nat} {A L : Nat → Nat} {who : Nat → Nat}
 
-/-- The port after an account came home that was paid out of the places `ds`. -/
-def homePort (P : Port) (ds : List (Nat × Nat)) (n : Nat) : Port := ⟨{ P.v with escaped := ds ++ P.v.escaped, lamports := P.v.lamports - n }, P.sent, P.window, P.gap⟩
+/-- The port after an account came home that was paid out of the places `ds`, with what is shown of its instance. -/
+def homePort (P : Port) (ds : List (Nat × Nat)) (sh : List (Nat × Dg)) (n : Nat) : Port := ⟨{ P.v with escaped := ds ++ P.v.escaped, shown := sh ++ P.v.shown, lamports := P.v.lamports - n }, P.sent, P.window, P.gap⟩
 
 /-- **The lamports**: what comes home is within what the batches took in and did not pay, after all that left, and it is out of the vault. -/
 theorem draw_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A L D l) (c7 : 7 ≤ c) (Fm : Flat m) (R : Roomy 32768 m) (hw : who = id ∨ who = keyToo) (q : SameOf Ks4 A who)
     (len : ∀ i ∈ Ks4, aData + ((wd m (A i + aLen)).getD 0).toNat ≤ extOf L (i + 1)) (N : ∀ x ∈ noteWs who, wd m x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩))
     {P : Port} {rent : Nat} (hV : Held P rent m (A 1)) (kp : Kept' P.v) {n : UInt64} (hn : wd m zLamports = some n) (r : Runs S statements drawS m m') :
-    P.v.left + n.toNat ≤ P.v.taken - amt P.v.exits ∧ n.toNat ≤ P.v.lamports ∧ TagSame m m' ∧ ∀ ds : List (Nat × Nat), (ds.map (·.2)).sum = n.toNat → Held (homePort P ds n.toNat) rent m' (A 1) := by
+    P.v.left + n.toNat ≤ P.v.taken - amt P.v.exits ∧ n.toNat ≤ P.v.lamports ∧ TagSame m m' ∧ ∀ (ds : List (Nat × Nat)) (sh : List (Nat × Dg)), (ds.map (·.2)).sum = n.toNat → Held (homePort P ds sh n.toNat) rent m' (A 1) := by
   have lt : ∀ i ∈ Ks4, i < c := fun i hi => by have : ∀ i ∈ Ks4, i < 5 := by decide
                                                have := this i hi; omega
   obtain ⟨o, ε, k, eb, -, e0, H, -, -⟩ := part_ok T Y F W Fm lt q len (begin_of N)
@@ -65,7 +65,7 @@ theorem draw_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A 
   have lft : xs.toNat = P.v.left := s2
   have within : P.v.left + n.toNat ≤ P.v.taken - amt P.v.exits := by omega
   have rich := rich_left kp within (by omega)
-  refine ⟨within, rich, tag_run H mem.1 e0 lt', fun ds hs => ?_⟩
+  refine ⟨within, rich, tag_run H mem.1 e0 lt', fun ds sh hs => ?_⟩
   have kw : ∀ o' ∈ fields.erase vEscaped, ∀ x, dw m (A 1) o' = some x → dw m' (A 1) o' = some x := fun o' ho x e => by
     have := kept_word H mem.2 kf ho (x := x) (by rw [b2, e0]; exact e)
     rwa [b2] at this
@@ -98,6 +98,8 @@ structure HomeFit (Q : Asked) (S : Runtime) (P : Port) (g : GuestMem) (c : Nat) 
   asked : ∀ o ib, input ≤ o → o < 2 ^ 41 → (ib = P.v.inbox ∨ ∃ p y, input ≤ p ∧ wd g p = some y ∧ ib = y.toNat) → ∀ b ∈ openBlocks g o (slotOf (blockAt g o 0)) ib, Q b.1 b.2
   places : ∀ i, i < 2 ^ 32 → Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (i / 2048))] (dgOf g (.ofNat (A 2 + aKey))) →
     (OwnedAt g (A 2) (D + l) → Places P g (A 2) (i / 2048)) ∧ ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → i / 2048 * 2048 + j ∉ placed P.v)
+  /-- It was not paid as an account that was made below: this program has no instruction for those, and one that has asks it (`Moves.below`). -/
+  unshown : ∀ i, (i, placeBelow (slotOf (dgOf g (.ofNat (A 3 + aKey))))) ∉ P.v.shown
   went : 8 ≤ c → ∀ i, i < 2 ^ 32 → Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQWENT1", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat i)] (dgOf g (.ofNat (A 7 + aKey))) →
     (OwnedAt g (A 7) (D + l) → WentIs P g (A 7) i) ∧ ((∀ j, j < 4 → wd g (A 7 + (aOwner + 8 * j)) = some 0) → out P.v.escaped i = 0 ∧ ∀ c, stand P.v.went i c = c)
 
@@ -208,7 +210,7 @@ set_option maxRecDepth 8000 in
 /-- **An account that crossed comes home as the model says**, out of the dead instance and those below it. -/
 theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' S) (Y : SystemDoes S) {g0 g' : GuestMem} {n d : Nat} (B : Began g0 g c A L D l) (h : Crossing.escape.eval S statements (n + 1) d g = .ok g') (c7 : 7 ≤ c)
     {P : Port} {rent now : Nat} (hV : Held P rent g (A 1)) (kp : Kept' P.v) (fit : HomeFit Q S P g c A D l) :
-    ∃ x ds, Acts turbo Q N vault now P [(homeKey g A, x)] (homePort P ds x) ∧ Held (homePort P ds x) rent g' (A 1) ∧ TagSame g g' := by
+    ∃ x ds sh, Acts turbo Q N vault now P [(homeKey g A, x)] (homePort P ds sh x) ∧ Held (homePort P ds sh x) rent g' (A 1) ∧ TagSame g g' := by
   have F := B.flat; have W := B.walked; have few := W.few
   obtain ⟨who, hw, q⟩ := fit.apart
   have i0 : input = 17179869184 := rfl
@@ -331,7 +333,7 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
   -- What is left to say: the lamports, once the instances' records are written.
   have last : ∀ {ds : List (Nat × Nat × Nat)}, Flat m6 → Roomy 32768 m6 → (∀ x ∈ noteWs who, wd m6 x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩)) → Held P rent m6 (A 1) → wd m6 zLamports = some x → (∀ i ∈ Ks4, wd m6 (A i + aLen) = wd g (A i + aLen)) →
       TagSame g m6 → Lies turbo Q (homeKey g A) P.v.went (dg4 xr) x.toNat ds → (∀ d ∈ ds, out P.v.escaped d.1 + d.2.1 ≤ d.2.2) →
-      ∃ x ds, Acts turbo Q N vault now P [(homeKey g A, x)] (homePort P ds x) ∧ Held (homePort P ds x) rent g' (A 1) ∧ TagSame g g' := by
+      ∃ x ds sh, Acts turbo Q N vault now P [(homeKey g A, x)] (homePort P ds sh x) ∧ Held (homePort P ds sh x) rent g' (A 1) ∧ TagSame g g' := by
     intro ds F6 R6 n6 h6 z6 l6 t6 lies fits
     have q4 : SameOf Ks4 A who := q.sub (fun i hi => f5 (four i hi).1) fun i hi => ⟨rfl, by
       have : ∀ i ∈ Ks4, id i ∈ Ks4 ∧ keyToo i ∈ Ks4 := by decide
@@ -342,9 +344,9 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
       cases y : P.v.frozen with
       | true => rfl
       | false => rw [y] at this; exact absurd (show (0 : UInt64) = 1 from this) (by decide)
-    refine ⟨x.toNat, ds.map (fun d => (d.1, d.2.1)), ?_, held _ (by rw [← lies.sum]; simp [Function.comp_def]), t6.trans t7⟩
+    refine ⟨x.toNat, ds.map (fun d => (d.1, d.2.1)), ds.tail.map (fun d => (d.1, placeBelow (slotOf (homeKey g A)))), ?_, held _ _ (by rw [← lies.sum]; simp [Function.comp_def]), t6.trans t7⟩
     rw [er] at lies
-    exact .rest P _ _ (.home P.v _ _ ds frozen lies once fits within rich) rfl rfl rfl
+    exact .rest P _ _ (.home P.v _ _ ds frozen lies once (fun d _ => fit.unshown d.1) fits within rich) rfl rfl rfl
   have t4 : TagSame g m4 := N3.tag.trans N4.tag
   have R4 := R3.keeps K4
   obtain ⟨n1, u1, m5, e5, r6⟩ := r42.cons
