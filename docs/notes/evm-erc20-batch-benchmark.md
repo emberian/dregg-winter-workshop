@@ -2,8 +2,9 @@
 
 One circuit proves a batch of WETH9 transfers between two Ethereum state roots
 ([`Weth9BlockCircuit`](../../dreggference/lean/Dreggference/Evm/Weth9BlockCircuit.lean)). On one core of a laptop CPU it
-proves 320 transfers in 3 to 11 seconds and 3,840 in 11, or 50 on 16 threads when every one of 3,840 holders takes part. **No contract here verifies this proof on Ethereum**; the
-last section says what is missing.
+proves 320 transfers in 3 to 11 seconds, by how many accounts they touch, and 3,840 among 640 accounts in 11. When 3,840
+accounts take part it needs 50 seconds on 16 threads and 27 GB. **No contract here verifies this proof on Ethereum**; the
+section "On Ethereum" says what is missing.
 
 ## What an accepted proof says
 
