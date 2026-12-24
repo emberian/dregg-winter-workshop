@@ -227,7 +227,7 @@ The engine that produces these certificates, `kkt_physics`, steps a 16-body scen
 
 === One Lean source for the bounty circuit
 
-Flappy DREGGon runs at `60 Hz`. The browser hosts the player, the keeper and the live verifier together. The tick circuit in `causal_vole.rs` checks the flap selector, acceleration, velocity clamp and score update with 24-bit arithmetic against the supplied tick context. For an outside observer, the interesting question is what survives export. The Lean builder in `FlappyRunSlabEmit.lean` defines the run attestation and its encoding, `flappyRunSlbcBytes`. The WebAssembly prover and the devnet daemon both load the checked-in `flappy_run_v1.slbc`. Comparing that file with the Lean encoding remains a separate step (Chapter 16).
+Flappy DREGGon runs at `60 Hz`. The browser hosts the player, the keeper and the live verifier together. The tick circuit in `causal_vole.rs` checks the flap selector, acceleration, velocity clamp and score update with 24-bit arithmetic against the supplied tick context. For an outside observer, the interesting question is what survives export. The Lean builder in `FlappyRunSlabEmit.lean` defines the run attestation and its encoding, `flappyRunSlbcBytes`. The WebAssembly prover loads `flappy_run_v1.slbc`, which `scripts/emit-all dregg/flappy-run` writes from that encoding. A daemon that took runs and a sponsor that paid for them were part of this until 2026-12-22, when both were removed. They can be read at revision `236aa1b64` (`dreggfi-devnetd.rs`, `flappy_payout.rs`), and the two paragraphs below that speak of them describe that revision.
 
 The public statement has 35 full-width 64-bit words (@fig-flappy-pub). Three single-block `TurboSHAKE256` calls use domain byte `0x1F` and seven-byte ASCII prefixes. The first hashes the prover secret and dungeon root, $7 + 8 dot 8 = 71$ bytes. The next adds the input tape commitment and the causal VOLE root to those two fields. The last binds the resulting digest to the bounty tag, the winner's `owner_root` (Chapter 8), and four words for score, ticks, crystals and portals, and amount. Each of these last two preimages occupies $7 + 16 dot 8 = 135$ bytes.
 
@@ -250,10 +250,10 @@ The public statement has 35 full-width 64-bit words (@fig-flappy-pub). Three sin
   caption: [Public statement of `flappy_run_v1.slbc`, in 64-bit words. The seven scalars are `finalScore`, `ticks`, `crystalsPortals`, `bountyAmount`, `clearedFlag`, `bountyEnabled` and `bountyClaimable`. No field is truncated: ticks and amounts occupy full words.],
 ) <fig-flappy-pub>
 
-The circuit requires two binary flags, `bountyClaimable = clearedFlag AND bountyEnabled`, a nonzero amount for an enabled bounty and a nonzero tick count for a clear. The daemon checks the proof against a registered challenge and records a local acknowledgement and nullifier. It holds no funds. In a useful control, a valid seal over synthetic run facts passes that check. Replaying the moves fails.
+The circuit requires two binary flags, `bountyClaimable = clearedFlag AND bountyEnabled`, a nonzero amount for an enabled bounty and a nonzero tick count for a clear. The daemon checked the proof against a registered challenge and recorded a local acknowledgement and nullifier. It held no funds. In a useful control, a valid seal over synthetic run facts passes that check. Replaying the moves fails.
 
 #example-box("What the winner can spend")[
-  The separate local sponsor in `flappy_payout.rs` funds a quote for a built-in dungeon. The quote fixes the prover, proof profile, bounty terms and the wallet to pay. The headless exporter discloses `flapsHex`, one bit per tick, which the ordinary browser export omits. The sponsor replays up to 1,600 ticks, checks the input commitment, clear, score, ticks, crystals and portals, and verifies the `FDRP0002` proof.
+  This was the separate local sponsor, `flappy_payout.rs` at revision `236aa1b64`. It funds a quote for a built-in dungeon. The quote fixes the prover, proof profile, bounty terms and the wallet to pay. The headless exporter discloses `flapsHex`, one bit per tick, which the ordinary browser export omits. The sponsor replays up to 1,600 ticks, checks the input commitment, clear, score, ticks, crystals and portals, and verifies the `FDRP0002` proof.
 
   In the sponsored test the challenge names 250,000,000 micro-DRG. The sponsor pays a separate reward of 2,500,000 test lamports in LiteSVM. The recipient spends it onward with its own key. The advertised shielded note remains unfunded. One escrow pays once within that bank, even if another proof could satisfy the quote. Each run of the local payout command creates a fresh bank.
 ]
@@ -261,12 +261,12 @@ The circuit requires two binary flags, `bountyClaimable = clearedFlag AND bounty
 #spec-card(
   "Causal physics session, checkpoint, and bounty receipt",
   tag: "StreamingVoleSession / flappy_run_v1.slbc / FDRP0002",
-  purpose: [Check live ticks and bind a run summary. A local sponsor independently replays the disclosed inputs before paying.],
+  purpose: [Check live ticks and bind a run summary. Whoever pays for a run replays the disclosed inputs first.],
   inputs: [Pre-expanded VOLE ring under verifier secret $Delta in "GF"(2^320)$; per-tick masked wires and QuickSilver aggregate; on checkpoint, `dungeonRoot`, `inputTapeCommit`, `causalVoleRoot`, `bountyAppTag`, `winnerOwnerRoot` (32 B each) and seven scalars.],
-  outputs: [Live tick verdicts and a portable `MicroVoleith` run attestation. The sponsor also requires a funded quote and a public tape.],
+  outputs: [Live tick verdicts and a portable `MicroVoleith` run attestation. The removed sponsor also required a funded quote and a public tape.],
   law: [The pipeline model excludes pending ticks. With a noncancelling challenge at most two field secrets accept a false opening. KKT checks discrete contact physics. The Flappy circuit checks the commitments and policy flags.],
   refusals: [The bitmap refuses duplicate or expired sequences and `u64::MAX`. The pipeline refuses a checkpoint with pending ticks. The seal excludes zero-tick clears and zero-amount enabled bounties. Fresh pads are a precondition.],
-  proof: [Dsig/Crypto/StreamingVoleAndKkt.lean · Dreggference/FlappyRunSlabEmit.lean (flappyRunCircuit_sound, flappyRunCircuit_shape) · devnet/flappy_payout.rs (`check_replay`, `FundedGame::settle`)],
+  proof: [Dsig/Crypto/StreamingVoleAndKkt.lean · Dreggference/FlappyRunSlabEmit.lean (flappyRunCircuit_sound, flappyRunCircuit_shape). At revision `236aa1b64`: devnet/flappy_payout.rs (`check_replay`, `FundedGame::settle`)],
 )
 
 == Anti-kleptographic post-quantum telemetry

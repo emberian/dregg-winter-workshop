@@ -129,7 +129,7 @@ The artifact manifest pairs `zkHolSemBook` with `Deriv` through `zkHolSemBook_re
 
 For the upgrade examples of Chapter 7, run `lake exe zklean-upgrade-emit --check ../crates/panzk-zkvm/artifacts` in `panzk/lean` to compare the regenerated private witnesses, public statements and interfaces with pinned files. In the Rust integration suite, `zklean_upgrade_gate_trace_satisfies_pinned_circuit` exercises the resulting floor. A weak statement executes under its own weak policy and fails under the strong floor. Keep the policy pin independent of the packet.
 
-Single sourcing also has a limit visible in Chapter 24. `flappyRunCircuit_sound` gives public words and `FlappyRunValid` from circuit satisfaction. The game and daemon embed `flappy_run_v1.slbc`. The theorem does not compare that file with `flappyRunSlbcBytes`. The daemon's acknowledgement records a submission. The separate paid path checks a public tape against a funded sponsor quote.
+Single sourcing also has a limit visible in Chapter 24. `flappyRunCircuit_sound` gives public words and `FlappyRunValid` from circuit satisfaction. The game embeds `flappy_run_v1.slbc`, which `emit-flappy-run` writes from `flappyRunSlbcBytes`. The theorem says nothing of the prover and the verifier that read the file, nor of what anybody does with an accepted run.
 
 === Two compiler theorems with different conclusions
 
@@ -141,7 +141,7 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
 
 == Finding the relevant proof tree
 
-@fig-verif-roots maps the main packages used in Chapters 1–15. The toolchain pins come from `lean-toolchain` in each package. The source scan covers the directories listed in the manifest, with `aikwua/lean` outside that list and its own `Axioms.lean`. The built gate selects imports under `PanZk`, `Dsig`, `Dreggference`, `Hfhss`, `DragonsBreath`, `Qsag` and `ClosedWorld`. A Veil check has its own evidence even when its module is imported.
+@fig-verif-roots maps the main packages used in Chapters 1–15. Every package is at Lean `v4.37.1` by its `lean-toolchain`, but for `dsig-v2/lean-proximity` at `v4.36.0`, which the figure leaves out. The source scan covers the directories listed in the manifest, with `aikwua/lean` outside that list and its own `Axioms.lean`. The built gate selects imports under `PanZk`, `Dsig`, `Dreggference`, `Hfhss`, `DragonsBreath` and `ClosedWorld.SovereignAgent`. A Veil check has its own evidence even when its module is imported.
 
 #figure(
   fig-raw16(cetz.canvas(length: 1cm, {
@@ -155,9 +155,9 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
       content((x, y + 0.14), text(size: 7.4pt, weight: "bold")[#title])
       content((x, y - 0.2), text(size: 6.1pt, fill: luma(70))[#sub])
     }
-    // gate region (v4.37 family)
+    // the workshop's own packages
     rect((0.1, 0.1), (11.0, 5.4), radius: 0.18, fill: rgb("#fafcfe"), stroke: (paint: blue, thickness: 0.6pt, dash: "dashed"))
-    content((0.3, 5.15), anchor: "west", text(size: 6.8pt, fill: blue)[Lean `v4.37.1`])
+    content((0.3, 5.15), anchor: "west", text(size: 6.8pt, fill: blue)[Around the shared foundation])
     box-at((5.55, 2.7), 2.7, 0.95, [`dsig-v2/lean`], [shared foundation], rgb("#eaf0f6"), 0.9pt + blue)
     let sat = (
       ((2.0, 4.4), [`panzk/lean`], [kernel, `sem_vm`, `.zolean`]),
@@ -186,9 +186,9 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
     line((9.1, 3.95), (9.1, 3.08), stroke: 0.7pt + rgb("#7a4b1e"), mark: (end: ">", fill: rgb("#7a4b1e")))
     // aikwua outside gate marker
     content((9.1, 0.32), text(size: 5.9pt, fill: rgb("#8a2424"))[own axiom assertions])
-    // v4.35 family
+    // packages that bring an outside project with them
     rect((11.5, 0.1), (15.7, 5.4), radius: 0.18, fill: rgb("#fbf8f3"), stroke: (paint: rgb("#7a4b1e"), thickness: 0.6pt, dash: "dashed"))
-    content((11.7, 5.15), anchor: "west", text(size: 6.8pt, fill: rgb("#7a4b1e"))[Lean `v4.35.0`])
+    content((11.7, 5.15), anchor: "west", text(size: 6.8pt, fill: rgb("#7a4b1e"))[With outside packages])
     box-at((13.6, 4.0), 3.8, 0.95, [`solana-lift/lean`], [`Svm`, `trjitt`], white, 0.7pt + luma(60))
     box-at((13.6, 2.1), 3.8, 0.95, [`veil/`], [`verse-lab/veil` 2.0], white, 0.7pt + luma(60))
     box-at((13.6, 0.75), 3.8, 0.75, [`lean-smt` + `cvc5`], [SMT back end], rgb("#f3eef9"), 0.6pt + rgb("#5b3f86"))
@@ -203,7 +203,7 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
 The map covers selected roots. For example, `dsig-v2/lean-proximity`, `dsig-v2/lean-real` and `hfhss/lean-real` have separate Lake configurations with Mathlib dependencies. The short-close and settlement models in `docs/notes` also need their own checks. To locate a claim, find the declaration, its enclosing namespace, its imports and the command that builds or exercises it. Counting files or theorem names misses each of these distinctions.
 
 #rationale("What the second model buys")[
-  For the Public Operatorless Agent, `reserve_never_touched` ranges over every run and every mind, and `episode_output_unique` over every run of a mind that is one function. Veil's model checker searches runs of the same `step` function to a bounded depth, and has to find a run for each of six planted faults. `#guard` evaluates known answers in Lean, and `#tooth` marks negative controls. A second model in another language would have to be kept in agreement by hand; a search over the definition itself does not.
+  For the Public Operatorless Agent, `reserve_never_touched` ranges over every run and every mind, and `episode_output_unique` over every run of a mind that is one function. Veil's model checker searches runs of the same `step` function to a bounded depth, and has to find a run for each of eight planted faults. `#guard` evaluates known answers in Lean, and `#tooth` marks negative controls. A second model in another language would have to be kept in agreement by hand; a search over the definition itself does not.
 ]
 
 == Mechanization ledger

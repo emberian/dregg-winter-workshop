@@ -339,7 +339,7 @@ The premise `KktCertValid` also checks the position update, momentum equation, s
 #manual-table(
   (108pt, 146pt, 1fr),
   [*Foundational concept*], [*DreggOS module*], [*Role across the system*],
-  [CIC kernel & `imax` `Swar128`], [`zklean_semvm.sembook` (`R_0..R_23`)], [Zero-knowledge verification of Lean 4 upgrade floors, `MeasureRatchet` certificates, and custom inductives (Chapters 3 & 7).],
+  [CIC kernel & `imax` `Swar128`], [`zklean_semvm.sembook` (`R_0..R_24`)], [Zero-knowledge verification of Lean 4 upgrade floors, `Ratchets` certificates (`ParetoRatchetFloor`), and custom inductives (Chapters 3 & 7).],
   [Positivity & `smallOnlyOf`], [`InductiveKernelCheck.lean`], [Blocks Curry's paradox (`Bad -> False`) and `0 = 1` large elimination in zero-rehash custom inductives (Chapter 7).],
   [Tseitin & LRAT/RUP SAT], [`R_lrat_rup` (`reflective_tactics`)], [Zero-hash generation-stamped UNSAT checking for universal 64-bit theorems exported over `PROPV1` (Chapter 7).],
   [Kulisch / Ziv `640`-bit accum.], [`ZivCanonicalMatmul.lean`], [Canonical rounding under certified error bounds (Chapter 13).],
