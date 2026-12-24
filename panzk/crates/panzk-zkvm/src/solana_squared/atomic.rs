@@ -24,6 +24,10 @@
 //! chain. An arbiter that answers with two outcomes is convicted ([`audit`]), and where the parties agreed so ([`Terms::passes_convicted`]) the conviction stands in the place
 //! of its word. That gives up nothing: a safe arbiter is never convicted.
 //!
+//! **A record that comes late locks it too.** What an arbiter said is shown by its certificates one after another, from the statement in the terms on, and nobody takes more than
+//! [`line::MOST_STEPS`] of them: 4,096 batches, some 45 hours where one comes every 40 seconds. A deadline further off than that, or an arbiter that answers after it, leaves every sum where it is
+//! for good. [`Terms::sound`] does not look at that, and Lean's lines have no greatest length, so `ends` is true of the model and not of this. Agree on a deadline well within it.
+//!
 //! **When stakes change on the way.** An instance's book has the table of stakes of each epoch ([`BookMove::Table`]), so whoever follows it from the agreement on goes from table to
 //! table by certified states alone ([`line`]). A table that signs after its days is not listened to. What is not followed: a table that L1 took up anew because an instance had
 //! no quorum for days (`dsig_solana_wire::finality::anew`). Such an arbiter is one that does not answer.
