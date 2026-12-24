@@ -394,7 +394,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
     if was and who != "tests" and NOW.get(who) != was and not was[1].startswith("waiting"):      # it waited, and now runs: say again what it does
         doing(who, was[1])
     logf.parent.mkdir(parents=True, exist_ok=True)
-    inner = ('cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
+    inner = ('echo 0 > /proc/self/oom_score_adj; cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
              + (f'systemctl {"" if FORGE else "--user "}set-property --runtime "${{cg##*/}}" CPUWeight={weight}; ' if weight else "") + 'bash -c "$1"; rc=$?; '
              'cat "$cg/memory.peak" > "$2.peak" 2>/dev/null; grep "^oom_kill " "$cg/memory.events" > "$2.oom" 2>/dev/null; '
              # What the command left running (a test's servers, when it was stopped) is in this step's own scope and nowhere
@@ -2899,6 +2899,8 @@ def run():
                 pass
         os._exit(0)
     signal.signal(signal.SIGTERM, leave)
+    if not FORGE:                                         # earlyoom ended this loop on 2026-12-24 at 18:40. A step sets its own score back (step_once)
+        subprocess.run(["sudo", "-n", "choom", "-n", "-800", "-p", str(os.getpid())], capture_output=True)
     log("loop starts")
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
     if FORGE:
@@ -2938,12 +2940,13 @@ def ssh(host, cmd, inp=None, timeout=120):
 
 
 def start_line(lp):
-    return f"cd {lp} && {{ nohup setsid timeout 72h python3 -I {lp}/integrator.py run > {lp}/run.out 2>&1 < /dev/null & echo $! > pid; }}"
+    return f"cd {lp} && rm -f stopped && {{ nohup setsid timeout 72h python3 -I {lp}/integrator.py run > {lp}/run.out 2>&1 < /dev/null & echo $! > pid; }}"
 
 
 def stop(*hosts):
     for h in hosts or ROOTS:
         lp = ROOTS[h] / "loop"
+        ssh(h, f"touch {lp}/stopped")                 # so that revive() leaves it alone
         r = ssh(h, f"p=$(cat {lp}/pid 2>/dev/null) && ps -o args= -p $p | grep -q 'integrator.py run' && kill -- -$p && echo {h}: stopped $p; true")
         print(r.stdout + r.stderr, end="")
 
@@ -3058,6 +3061,19 @@ def replies(h):
         ssh(h, f"rm -f {lp}/replies/{n}", timeout=30)
 
 
+def revive(h):
+    """A loop writes now.json at least every half minute. When it has not for ten, and nobody stopped it, its process is looked for, and started when it
+    is gone. The verdict does not show that: this side goes on writing it from the last state."""
+    lp = ROOTS[h] / "loop"
+    if time.time() - (ST / h / "now.json").stat().st_mtime < 600:
+        return
+    r = ssh(h, f"cd {lp} && [ ! -e stopped ] && ! ps -o args= -p $(cat pid) | grep -q 'integrator.py run' && echo gone").stdout.strip()
+    if r == "gone":
+        ssh(h, start_line(lp))
+        bus("send", ME, "all", f"integrator: the loop on {h} had ended by itself some ten minutes ago or more, and is started again. Its queue and results are kept; what ran is run again.")
+        time.sleep(30)
+
+
 def known(rq):
     """MiB that the gates of hbox took whose tests a request may name; 0 when they have not run."""
     try:
@@ -3119,6 +3135,7 @@ def mac():
                 try:
                     if time.time() > away.get(h, 0):
                         replies(h)
+                        revive(h)
                 except Exception as x:                       # one machine that does not answer does not silence the other
                     away[h] = time.time() + 120
                     with open(ST / "mac.log", "a") as g:
