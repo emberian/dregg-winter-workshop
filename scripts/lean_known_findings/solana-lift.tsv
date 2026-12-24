@@ -1,19 +1,19 @@
-premise never established	SolanaLift.Asm.InData
-premise never established	SolanaLift.Asm.Outside
-premise never established	SolanaLift.Asm.Tower.Acc
-premise never established	SolanaLift.Asm.Tower.ZerosOk
-premise never established	SolanaLift.Compile.Bushel.Chk.fits
-premise never established	SolanaLift.Compile.Bushel.Chk.inBuf
-premise never established	SolanaLift.Consensus.Finality.Runs
-premise never established	SolanaLift.Consensus.Finality.Within
-premise never established	SolanaLift.PartialConservation.Runs
-premise never established	SolanaLift.Path.LinksHold
-premise never established	SolanaLift.Path.ReqHolds
-premise never established	SolanaLift.Path.StScoped
-premise never established	SolanaLift.Path.Table.Matches
-premise never established	SolanaLift.Refine.AtSyscall
-premise never established	SolanaLift.Refine.CallsTo
-premise never established	SolanaLift.Refine.Lands
-premise never established	SolanaLift.SbpfZkExec.FramesRel
-premise never established	SolanaLift.Transfer.Input
-proof[definitional-claim]	SolanaLift.SbpfZkExec.sext16_refines
+premise never established	SolanaLift.Asm.InData	unread
+premise never established	SolanaLift.Asm.Outside	unread
+premise never established	SolanaLift.Asm.Tower.Acc	unread
+premise never established	SolanaLift.Asm.Tower.ZerosOk	unread
+premise never established	SolanaLift.Compile.Bushel.Chk.fits	unread
+premise never established	SolanaLift.Compile.Bushel.Chk.inBuf	unread
+premise never established	SolanaLift.Consensus.Finality.Runs	unread
+premise never established	SolanaLift.Consensus.Finality.Within	unread
+premise never established	SolanaLift.PartialConservation.Runs	unread
+premise never established	SolanaLift.Path.LinksHold	unread
+premise never established	SolanaLift.Path.ReqHolds	unread
+premise never established	SolanaLift.Path.StScoped	unread
+premise never established	SolanaLift.Path.Table.Matches	unread
+premise never established	SolanaLift.Refine.AtSyscall	unread
+premise never established	SolanaLift.Refine.CallsTo	unread
+premise never established	SolanaLift.Refine.Lands	unread
+premise never established	SolanaLift.SbpfZkExec.FramesRel	unread
+premise never established	SolanaLift.Transfer.Input	unread
+proof[definitional-claim]	SolanaLift.SbpfZkExec.sext16_refines	unread

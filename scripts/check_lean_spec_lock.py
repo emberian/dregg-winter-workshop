@@ -50,7 +50,10 @@ State lives in scripts/lean_spec_locks.json:
   gets there, and the file of known findings. ``--statements`` runs the auditor's self-test, then
   fails on a finding whose rule and declaration are not in that file: a theorem that restates its
   premise, allows "or some collision exists", assumes a predicate nothing establishes, and so on.
-  ``--statements --write-known`` rewrites the files.
+  A line of the file is the rule, the declaration, and why it is there, which begins with a word of ``WHYS``: whoever
+  adds one has read the statement and says what it is. ``--check`` holds the lines to that, counts them by that word, and
+  allows no more of them ``unread``, those from before there was a third column, than the entry's ``unread`` says; ``--tighten``
+  lowers it. ``--statements --write-known`` rewrites the files and keeps the reasons; a new line is ``unread``, which is red until somebody read it.
 * ``kat_exes``: Lean executables that run the known-answer and falsifier checks compiled (they are
   not theorems; as ``#guard`` they cost the build minutes of interpreter time). ``--kats`` runs
   ``lake exe <exe>`` in each package and fails on a nonzero exit.
@@ -382,6 +385,11 @@ def do_tighten(state: dict) -> int:
             e["max"] = have
         kept.append(e)
     state["anticheat"]["exceptions"] = kept
+    for e in state["statement_roots"]:
+        unread = sum(line.endswith("\tunread") for line in (REPO / e["known"]).read_text(encoding="utf-8").splitlines())
+        if unread < e["unread"]:
+            print(f"lowered {e['known']} unread {e['unread']} -> {unread}")
+            e["unread"] = unread
     save_state(state)
     return 0
 
@@ -738,6 +746,39 @@ def run_kats(state: dict, only: list[str]) -> list[str]:
     return errors
 
 
+# Why a finding of the statement audit is known and not repaired, by the first word of the third column.
+WHYS = {
+    "run": "a premise that each run, receiver or caller has of its own",
+    "size": "a premise that a number fits its bytes",
+    "cited": "a premise that a paper proves, which is named",
+    "trust": "a premise about something outside the theorem, which is named",
+    "to prove": "a premise that a theorem of ours has to give, and none does yet",
+    "vacuous": "the statement is true for a boring reason and says nothing until it is stated anew",
+    "excess": "it asks for more than it uses",
+    "meant": "it stands so on purpose",
+    "unread": "nobody has said",
+}
+
+
+def check_known_findings(state: dict) -> tuple[list[str], list[str]]:
+    errors, said = [], []
+    for e in state["statement_roots"]:
+        counts: Counter = Counter()
+        for n, line in enumerate((REPO / e["known"]).read_text(encoding="utf-8").splitlines(), 1):
+            parts = line.split("\t")
+            word, colon, what = (parts[2] if len(parts) == 3 else "").partition(":")
+            if word not in WHYS or word in ("cited", "trust") and not what.strip():
+                errors.append(f"known findings: {e['known']}:{n}: rule, declaration and why it is known, which is one of: {', '.join(WHYS)} "
+                              "(`trust: <what>` and `cited: <paper>` name it)")
+            counts[word] += 1
+        if counts["unread"] > e["unread"]:
+            errors.append(f"known findings: {e['known']}: {counts['unread']} are unread, and there were {e['unread']}: read the statement and say why it may stand")
+        elif counts["unread"] < e["unread"]:
+            said.append(f"known findings: {e['known']}: {counts['unread']} unread, and the manifest allows {e['unread']}: --tighten")
+        said.append(f"known findings: {e['known']}: " + ", ".join(f"{counts[w]} {w}" for w in WHYS if counts[w]))
+    return errors, said
+
+
 def run_statements(state: dict, only: list[str], write: bool) -> list[str]:
     lake_bin = find_lake() or "lake"
     entries = state["statement_roots"]
@@ -904,7 +945,9 @@ def main() -> int:
         errors += check_trust_table(state, sites)
         errors += check_constructions(state)
         errors += check_artifact_theorems(state)[0]
-        for s in slack:
+        known_errors, known = check_known_findings(state)
+        errors += known_errors
+        for s in slack + known:
             print(s)
         print(
             f"spec-lock: {len(state['spec_locks'])} specs, "
