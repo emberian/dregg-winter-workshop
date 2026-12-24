@@ -1251,6 +1251,13 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/solana_lattice_term_131170.vec
 /panzk/crates/panzk-zkvm/descriptors/infer_nano_step.ports
 /panzk/crates/panzk-zkvm/descriptors/infer_nano_step.slbc
+/panzk/crates/panzk-zkvm/descriptors/vc_sdjwt.slcl
+/panzk/crates/panzk-zkvm/descriptors/vc_sdjwt.slrn
+/panzk/crates/panzk-zkvm/descriptors/vc_sdjwt.map
+/panzk/crates/panzk-zkvm/descriptors/vc_mdl.slcl
+/panzk/crates/panzk-zkvm/descriptors/vc_mdl.slrn
+/panzk/crates/panzk-zkvm/descriptors/vc_mdl.map
+/panzk/crates/panzk-zkvm/artifacts/agile_kat.txt
 
 # consensus-release: keep reports, theories and scripts; not the lane briefs, the
 # private-conversation recoveries, the transcript audit, caches or archives.
