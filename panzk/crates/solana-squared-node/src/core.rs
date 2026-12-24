@@ -284,25 +284,32 @@ pub struct View {
     pub state: DeskState,
 }
 
+fn packed(out: &mut Vec<u8>, c: &Certificate) {
+    out.extend([c.members.len() as u8, c.signatures.len() as u8]);
+    out.extend(c.members.as_flattened());
+    for (i, s) in &c.signatures {
+        out.push(*i as u8);
+        out.extend(s);
+    }
+}
+
+/// The hand-offs as the wallet's light client reads them, at the beginning of its package.
+fn packed_walk(walk: &[Step]) -> Result<Vec<u8>, String> {
+    let mut out = vec![u8::try_from(walk.len()).map_err(|_| "more hand-overs since the manifest than a wallet reads: it needs a newer entry to pin")?];
+    for s in walk {
+        out.extend(s.next.to_bytes());
+        out.extend(s.closing);
+        packed(&mut out, &s.cert);
+    }
+    Ok(out)
+}
+
 impl View {
     /// `Package::to_bytes` of the wallet's light client: the hand-offs from the entry that it pins to the header's, the header, its certificate, and the sample of its data.
     pub fn package(&self, walk: &[Step]) -> Result<Vec<u8>, String> {
-        let certificate = |out: &mut Vec<u8>, c: &Certificate| {
-            out.extend([c.members.len() as u8, c.signatures.len() as u8]);
-            out.extend(c.members.as_flattened());
-            for (i, s) in &c.signatures {
-                out.push(*i as u8);
-                out.extend(s);
-            }
-        };
-        let mut out = vec![u8::try_from(walk.len()).map_err(|_| "more hand-overs since the manifest than a wallet reads: it needs a newer entry to pin")?];
-        for s in walk {
-            out.extend(s.next.to_bytes());
-            out.extend(s.closing);
-            certificate(&mut out, &s.cert);
-        }
+        let mut out = packed_walk(walk)?;
         out.extend(self.header.to_bytes());
-        certificate(&mut out, &self.cert);
+        packed(&mut out, &self.cert);
         out.push(self.availability.word_vars);
         out.extend(self.availability.published);
         out.extend(self.availability.sample.to_bytes());
@@ -931,7 +938,7 @@ impl Common {
         let exits = flows_of(&s.data).ok_or("published data that is no batch's")?.1;
         let accounts = accounts_of(&s.data).ok_or("published data that is no batch's")?;
         Ok(json!({
-            "seq": seq.to_string(), "header_hex": hex::encode(s.header.to_bytes()), "cert_hex": cert_to_hex(&s.cert), "data_hex": hex::encode(&s.data),
+            "seq": seq.to_string(), "handoffs_hex": hex::encode(packed_walk(self.walk(s.header.epoch))?), "header_hex": hex::encode(s.header.to_bytes()), "cert_hex": cert_to_hex(&s.cert), "data_hex": hex::encode(&s.data),
             "availability_hex": hex::encode(encode_availability(&s.availability)), "settled": self.last_settled().is_some_and(|l| l >= seq),
             "exits": exits.iter().map(|e| json!({ "recipient_hex": hex::encode(e.recipient), "lamports": e.amount.to_string(), "kind": e.kind, "what_hex": hex::encode(wide(&e.data).split_at(32).0) })).collect::<Vec<_>>(),
             "accounts": accounts.iter().map(|(k, h)| json!({ "address_hex": hex::encode(k), "owner_hex": hex::encode(h.owner), "data_hex": hex::encode(&h.data) })).collect::<Vec<_>>(),

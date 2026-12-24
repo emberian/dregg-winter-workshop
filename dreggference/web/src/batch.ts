@@ -5,7 +5,7 @@ import { unhex } from "../wallet-ext/src/wire";
 import { Reader, concat } from "./format";
 
 /** `GET /light/batch/<seq>`. */
-export type RawBatch = { seq: string; header_hex: string; cert_hex: string; data_hex: string; availability_hex: string; settled: boolean;
+export type RawBatch = { seq: string; handoffs_hex: string; header_hex: string; cert_hex: string; data_hex: string; availability_hex: string; settled: boolean;
   exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[]; accounts: { address_hex: string; owner_hex: string; data_hex: string }[] };
 
 export type Header = { instance: string; epoch: bigint; seq: bigint; prevState: string; postState: string; zoda: string; inbox: bigint; inboxChain: string; exitsRoot: string; exitsTotal: bigint };
@@ -15,9 +15,9 @@ export function header(hex: string): Header {
   return { instance: r.hex(32), epoch: r.u64(), seq: r.u64(), prevState: r.hex(50), postState: r.hex(50), zoda: r.hex(144), inbox: r.u64(), inboxChain: r.hex(32), exitsRoot: r.hex(32), exitsTotal: r.u64() };
 }
 
-/** What the wallet's module checks: the header, its certificate and its sample in the light client's form (`light::Package`), and then the published bytes. */
+/** What the wallet's module checks: the hand-overs from the committee it pins to the batch's, the header, its certificate and its sample in the light client's form (`light::Package`), and then the published bytes. */
 export function evidence(b: RawBatch): { package: Uint8Array; data: Uint8Array } {
-  const cert = new Reader(b.cert_hex), av = new Reader(b.availability_hex), out: Uint8Array[] = [Uint8Array.of(0), unhex(b.header_hex)];
+  const cert = new Reader(b.cert_hex), av = new Reader(b.availability_hex), out: Uint8Array[] = [unhex(b.handoffs_hex), unhex(b.header_hex)];
   const members = cert.u32(), keys = cert.take(32 * members), signers = cert.u32();
   out.push(Uint8Array.of(members, signers), keys);
   for (let i = 0; i < signers; i++) out.push(Uint8Array.of(cert.u32()), cert.take(64));

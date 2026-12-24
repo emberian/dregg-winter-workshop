@@ -49,6 +49,12 @@ fn committees_change_hands_and_wallets_follow() {
 
     let held = n.see().roster.to_handoff().unwrap();
     assert!(n.m().is_with(&held) && held.prev_closing_batch != [0; 32]);
+    // The explorer checks each batch by the hand-overs up to that batch's committee.
+    for (seq, epoch) in [(2, 0), (3, 1), (8, 2)] {
+        let b = ask("GET", &format!("{}/light/batch/{seq}", n.m().light_client_url.trim_end_matches('/')), None).unwrap();
+        let walk = hex::decode(b["handoffs_hex"].as_str().unwrap()).unwrap();
+        assert_eq!((u64::from(walk[0]), walk.len() > 1), (epoch, epoch > 0), "batch {seq}");
+    }
     let member = |i: u32| n.of.dir.join(format!("wal/committee-{i}"));
     for i in 0..4 {
         let gone = || !n.of.dir.join(format!("keys/committee-{i}.master.key")).exists() && !secret_file(&member(i), 1).exists();
