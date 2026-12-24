@@ -280,10 +280,11 @@ fn fold(leaves: usize, chain: usize, verifications: usize) -> (u64, u64) {
         assert_eq!(accepted.state, top.state, "the receipt states the heads' tree and the count");
     }
     assert_eq!(top.state[4], (leaves * chain) as u64, "every append is counted");
-    // The count is the fifth state word, after the tag, the five size words and the kind word.
+    // The receipt writes its state after its size and kind: the count is the fifth state word.
     // A receipt that states another count than was proved is refused.
-    let at = 4 + 8 * (5 + 1 + 4);
-    assert_eq!(top.receipt[at..at + 8], top.state[4].to_le_bytes(), "the receipt's count word");
+    let state: Vec<u8> = top.state.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let at = top.receipt.windows(state.len()).position(|w| w == state).expect("the receipt's state words") + 32;
+    assert!(at < 128, "the state is in the receipt's head");
     let mut other = top.receipt.clone();
     other[at] ^= 1;
     assert!(receiver.verify(count(top.size), &other).is_err(), "a changed count is refused");
