@@ -436,18 +436,20 @@ structure TokenScheme (Sig : Type) where
   verify : Query → Sig → Prop
   admitted : Digest → Nat → Prop
 
-/-- Unforgeability with an honest log: an accepted message is the token message of a logged
-    admission at an epoch in range. -/
-def TokenScheme.Unforgeable {Sig : Type} (T : TokenScheme Sig) : Prop :=
-  ∀ (m : Query) (σ : Sig), T.verify m σ →
+/-- Unforgeability of the tokens `shown`, with an honest log: an accepted one is the token message of
+    a logged admission at an epoch in range. It is said of the tokens shown: of every signature that
+    verifies it would be false, for a valid signature exists on every message whether or not the
+    issuer made it. -/
+def TokenScheme.Unforgeable {Sig : Type} (T : TokenScheme Sig) (shown : List (Query × Sig)) : Prop :=
+  ∀ (m : Query) (σ : Sig), (m, σ) ∈ shown → T.verify m σ →
     ∃ (C : Digest) (e : Nat), e < 2 ^ 40 ∧ T.admitted C e ∧ m = tokenMessage C e
 
 /-- **A token binds its commitment and epoch.** A token that verifies for `(C, e)` was issued
     for exactly that pair. -/
-theorem token_binds_commitment_and_epoch {Sig : Type} (T : TokenScheme Sig)
-    (hT : T.Unforgeable) {C : Digest} {e : Nat} {σ : Sig} (he : e < 2 ^ 40)
-    (hv : T.verify (tokenMessage C e) σ) : T.admitted C e := by
-  obtain ⟨C', e', he', hadm, hm⟩ := hT _ _ hv
+theorem token_binds_commitment_and_epoch {Sig : Type} (T : TokenScheme Sig) {shown : List (Query × Sig)}
+    (hT : T.Unforgeable shown) {C : Digest} {e : Nat} {σ : Sig} (hs : (tokenMessage C e, σ) ∈ shown)
+    (he : e < 2 ^ 40) (hv : T.verify (tokenMessage C e) σ) : T.admitted C e := by
+  obtain ⟨C', e', he', hadm, hm⟩ := hT _ _ hs hv
   obtain ⟨hC, hE⟩ := tokenMessage_inj he he' hm
   rw [hC, hE]
   exact hadm
@@ -455,24 +457,28 @@ theorem token_binds_commitment_and_epoch {Sig : Type} (T : TokenScheme Sig)
 /-- **A token authenticates one state.** A verified token on a commitment was issued for it, and
     every opening of that commitment under the invariant is the same state, epoch and secret
     included, with the same salt; otherwise the two openings' inputs collide. -/
-theorem token_authenticates_one_state {Sig : Type} (T : TokenScheme Sig) (hT : T.Unforgeable)
-    (H : Hash) {S S' : State} {salt salt' : Salt} {e : Nat} {σ : Sig} (he : e < 2 ^ 40)
+theorem token_authenticates_one_state {Sig : Type} (T : TokenScheme Sig) {shown : List (Query × Sig)}
+    (hT : T.Unforgeable shown)
+    (H : Hash) {S S' : State} {salt salt' : Salt} {e : Nat} {σ : Sig}
+    (hs : (tokenMessage (commitment H S salt) e, σ) ∈ shown) (he : e < 2 ^ 40)
     (hS : S.Inv) (hS' : S'.Inv) (hv : T.verify (tokenMessage (commitment H S salt) e) σ)
     (hopen : commitment H S' salt' = commitment H S salt) :
     T.admitted (commitment H S salt) e ∧
       ((S' = S ∧ salt' = salt) ∨ CollisionIn H [commitInput S' salt', commitInput S salt]) :=
-  ⟨token_binds_commitment_and_epoch T hT he hv, commitment_binding H hS' hS hopen⟩
+  ⟨token_binds_commitment_and_epoch T hT hs he hv, commitment_binding H hS' hS hopen⟩
 
 /-- The source state of an opened view was admitted by the issuer, when membership is carried by
-    verified tokens. -/
-theorem opened_source_was_admitted {Sig : Type} (T : TokenScheme Sig) (hT : T.Unforgeable)
+    verified tokens among those shown. -/
+theorem opened_source_was_admitted {Sig : Type} (T : TokenScheme Sig) {shown : List (Query × Sig)}
+    (hT : T.Unforgeable shown)
     (H : Hash) (P : Policy) {sc co tl : Nat} {c : K192} {v : TurnView} {S S' : State}
     {s s' : Salt}
-    (h : Opens H P (fun C => ∃ (e : Nat) (σ : Sig), e < 2 ^ 40 ∧ T.verify (tokenMessage C e) σ)
+    (h : Opens H P (fun C => ∃ (e : Nat) (σ : Sig), e < 2 ^ 40 ∧ (tokenMessage C e, σ) ∈ shown ∧
+        T.verify (tokenMessage C e) σ)
       sc co tl c v S s S' s') :
     ∃ e : Nat, e < 2 ^ 40 ∧ T.admitted (commitment H S s) e := by
-  obtain ⟨e, σ, he, hv⟩ := h.member
-  exact ⟨e, he, token_binds_commitment_and_epoch T hT he hv⟩
+  obtain ⟨e, σ, he, hs, hv⟩ := h.member
+  exact ⟨e, he, token_binds_commitment_and_epoch T hT hs he hv⟩
 
 /-! ## 4. Examples that fix the meaning -/
 
