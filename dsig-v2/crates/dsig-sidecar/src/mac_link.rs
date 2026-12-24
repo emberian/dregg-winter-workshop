@@ -48,6 +48,26 @@ pub fn gf128_mul(a: u128, b: u128) -> u128 {
     lo ^ r ^ (r << 1) ^ (r << 2) ^ (r << 7)
 }
 
+/// The table positions whose XOR is each MAC bit, for a binary proof whose committed bits are the
+/// linked ones: bit `128 r + t` is mask bit `mask[128 r + t]` plus the shared bits
+/// `shared[128 j + k]` for which `a_{r,j} Z^k` has bit `t`.
+pub fn mac_positions(a: &[[u128; BLOCKS]; REPS], shared: &[usize], mask: &[usize]) -> Vec<Vec<usize>> {
+    assert!(shared.len() == SHARED_BITS && mask.len() == MAC_BITS, "768 shared bits and 384 mask bits");
+    let mut out: Vec<Vec<usize>> = mask.iter().map(|&m| vec![m]).collect();
+    for (r, ar) in a.iter().enumerate() {
+        for (j, &aj) in ar.iter().enumerate() {
+            let mut p = aj;
+            for &x in &shared[128 * j..128 * (j + 1)] {
+                for t in (0..128).filter(|t| (p >> t) & 1 == 1) {
+                    out[128 * r + t].push(x);
+                }
+                p = gf128_mul(p, 2);
+            }
+        }
+    }
+    out
+}
+
 /// Derive 3×6 `GF(2^128)` MAC challenges from `link` bytes (`panzk-passkey/mac/v2`, bit-exact
 /// with `panzk_passkey::mac::challenges`).
 pub fn mac_challenges(link: &[u8]) -> [[u128; BLOCKS]; REPS] {

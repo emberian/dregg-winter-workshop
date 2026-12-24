@@ -29,6 +29,7 @@ pub mod poly;
 pub mod rmfe;
 pub mod robp;
 pub mod tower;
+pub mod trace192;
 pub mod transcript;
 pub mod wire;
 pub mod zk_bitpcs;

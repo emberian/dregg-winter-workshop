@@ -13,5 +13,8 @@ vulkan = ["dep:dsig-vulkan"]
 dsig-field = { path = "../dsig-field" }
 dsig-vulkan = { path = "../dsig-vulkan", optional = true }
 
+[build-dependencies]
+lean-c-link = { path = "../lean-c-link" }
+
 [lints]
 workspace = true

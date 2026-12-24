@@ -5130,6 +5130,11 @@ impl<'a, E: MulField> WordAndCo<'a, E> {
         WordAndCo { system: self.system, seg: self.seg, digest: self.digest, field: core::marker::PhantomData, rows: self.rows }
     }
 
+    /// The segment holding the witness words.
+    pub fn segment(&self) -> crate::layout::SegId {
+        self.seg
+    }
+
     /// Fill `self.seg` inside `table_words` with `witness` words (zero-padded to `2^word_vars`).
     pub fn fill(&self, layout: &Layout, witness: &[u64], table_words: &mut [u64]) {
         assert_eq!(witness.len(), self.system.word_count);

@@ -150,6 +150,7 @@ use crate::twist::mem_port::{self, MemAccess, MemImage, MemPortCo, MemPortProof,
 use dsig_keccak_gkr::Variant;
 use dsig_twist::TwistError;
 use crate::layout::{Axis, Layout, LayoutError, SegId};
+use crate::linear_bits::{LinearBitsCo, LinearCoError};
 use crate::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof, TargetPart};
 use crate::wiring::{CopyFamily, Wiring, WiringError, WiringProof};
 use crate::word_ops::{
@@ -178,6 +179,8 @@ const STATEMENT_TAG: &[u8] = b"dsig-slab/slab-circuit/statement/v2";
 /// [`STATEMENT_TAG`] padded to whole words.
 const STATEMENT_TAG_WORDS: usize = STATEMENT_TAG.len().div_ceil(8);
 const TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transcript/v1";
+/// The transcript of a proof whose witness bits are tied to another proof's.
+const LINKED_TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/linked/v1";
 /// The label under which a slab-circuit prover binds its generator to what it proves.
 const PROVER_RNG_TAG: &[u8] = b"dsig-slab/slab-circuit/prover-rng/v1";
 /// Canonical Fiat-Shamir transcript domain tag for [`LoadedSlabCircuit`] proofs.
@@ -247,6 +250,8 @@ pub enum SlabCircuitError {
     Shout(PointerLinkError),
     Arx(ArxError),
     Wiring(WiringError),
+    /// The equations of a linked proof ([`prove_slab_circuit_linked`]).
+    Linear(LinearCoError),
     Slab(ZkSlabError<core::convert::Infallible>),
     /// The transparent prover's commitment, claims or plan ([`prove_slab_circuit_transparent`]).
     Transparent(SlabError<core::convert::Infallible>),
@@ -2811,6 +2816,114 @@ fn prove_slab_circuit_layout<E: MulField>(
     Err(SlabCircuitError::Slab(ZkSlabError::GeneralPosition))
 }
 
+/// The coprocessor of a link in a [`prove_slab_circuit_linked`] proof, and its proof.
+pub type LinkProof = HiddenProof<crate::hidden::FieldPayload>;
+
+impl SlabCircuitPlan<'_> {
+    /// The table position of bit `bit` of witness word `word`.
+    pub fn bit_position(&self, word: usize, bit: usize) -> usize {
+        debug_assert!(bit < 64);
+        64 * (self.layout.word_range(self.word_co.segment()).start + word) + bit
+    }
+
+    fn linked_shapes(&self) -> Vec<Vec<Vec<usize>>> {
+        let mut shapes = self.shapes();
+        shapes.push(LinearBitsCo::hidden_shape_for(&self.layout).mask_shape());
+        shapes
+    }
+}
+
+/// [`prove_slab_circuit`] with equations on the witness's bits that are known only after the
+/// commitment: `link` gets the plan and the commitment's root, and returns them (the forms of MACs
+/// under challenges another proof drew after that root). A commitment whose opening aborts on its
+/// general-position check is made again, and `link` called again with the new root.
+pub fn prove_slab_circuit_linked<Er>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    rng: &mut XofRng,
+    mut link: impl FnMut(&SlabCircuitPlan<'_>, &[u8]) -> Result<LinearBitsCo, Er>,
+) -> Result<Result<(SlabCircuitProof, LinkProof), Er>, SlabCircuitError> {
+    circuit.prover_check(pub_io, witness)?;
+    let map = circuit.page_map(witness)?;
+    let plan = circuit.build_plan_in::<BinExt>(pub_io, false, map.as_ref())?;
+    let wiring = plan.wiring.explicit();
+    let shapes = plan.linked_shapes();
+    let statement = circuit.statement_bytes(pub_io, context);
+    let data = circuit.fill_table_words(&plan, witness, &statement, rng)?;
+    for _ in 0..MAX_GP_RETRIES {
+        let mut t = BinTranscript::new(LINKED_TRANSCRIPT_TAG);
+        let mut prover = ZkSlabProver::commit_uniform(
+            plan.layout.clone(),
+            &data,
+            &shapes,
+            &statement,
+            profile,
+            &crate::zk::PlanChoice::Table(dest),
+            rng,
+            &mut t,
+        )
+        .map_err(SlabCircuitError::Slab)?;
+        let linear = match link(&plan, &prover.commitment_root()) {
+            Ok(linear) => linear,
+            Err(e) => return Ok(Err(e)),
+        };
+        let and_proof =
+            prover.run_hidden(&plan.word_co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
+        let mut mul_proofs = Vec::with_capacity(plan.mul_cos.len());
+        for mul in &plan.mul_cos {
+            mul_proofs.push(prover.run_hidden(mul, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?);
+        }
+        let (shout_proofs, arx_proofs, call_proofs) = prove_fixed_hidden(&mut prover, &plan, rng, &mut t)?;
+        let wiring_proof =
+            prover.run_hidden(&wiring, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
+        let link_proof =
+            prover.run_hidden(&linear, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Linear))?;
+        let opening = match prover.open_slab(&mut t) {
+            Ok(opening) => opening,
+            Err(ZkSlabError::GeneralPosition) => continue,
+            Err(e) => return Err(SlabCircuitError::Slab(e)),
+        };
+        let proof = SlabCircuitProof { and_proof, mul_proofs, shout_proofs, arx_proofs, call_proofs, wiring_proof, opening };
+        return Ok(Ok((proof, link_proof)));
+    }
+    Err(SlabCircuitError::Slab(ZkSlabError::GeneralPosition))
+}
+
+/// Verify a [`prove_slab_circuit_linked`] proof. `link` is given the plan and must return the same
+/// equations, from challenges the caller has checked were drawn after
+/// `proof.opening.commitment_root()`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_slab_circuit_linked<Er>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    proof: &SlabCircuitProof,
+    link_proof: &LinkProof,
+    link: impl FnOnce(&SlabCircuitPlan<'_>) -> Result<LinearBitsCo, Er>,
+) -> Result<Result<(), Er>, SlabCircuitError> {
+    let plan = circuit.build_plan_in::<BinExt>(pub_io, false, proof.call_proofs.iter().find_map(CallProof::page_map))?;
+    if proof.mul_proofs.len() != plan.mul_cos.len()
+        || proof.shout_proofs.len() != plan.shout_cos.len()
+        || proof.arx_proofs.len() != plan.arx_cos.len()
+        || proof.call_proofs.len() != plan.call_cos.len()
+    {
+        return Err(SlabCircuitError::ProofShape);
+    }
+    let linear = match link(&plan) {
+        Ok(linear) => linear,
+        Err(e) => return Ok(Err(e)),
+    };
+    let statement = circuit.statement_bytes(pub_io, context);
+    verify_hiding_rust(&plan, &statement, profile, dest, proof, Some((&linear, link_proof)))?;
+    Ok(Ok(()))
+}
+
 /// The hiding runs of the lookups, arx programs and Keccak-f calls of `plan`, in the prover's
 /// order: the lookups at `E`; the arx programs and calls at `GF(2^320)`, a plan at another field
 /// with any of them refused ([`FIXED_COS`]).
@@ -2908,7 +3021,7 @@ fn verify_slab_circuit_layout<E: MulField>(
     }
     let statement = circuit.statement_bytes(pub_io, context);
     if !plan.shout_cos.is_empty() || !plan.call_cos.is_empty() {
-        return verify_hiding_rust(&plan, &statement, profile, dest, proof);
+        return verify_hiding_rust(&plan, &statement, profile, dest, proof, None);
     }
     let runs = hiding_runs(&plan, proof)?;
     laps.lap("verify: plan");
@@ -3034,17 +3147,23 @@ fn verify_hiding_flat<'p, E: MulField>(
 
 /// The Rust sequence of a hiding proof whose plan has lookups or Keccak-f calls: the coprocessors'
 /// verifiers in order on one transcript ([`ZkSlabVerifier`]), then the opening. The lookups run at
-/// `E`; the arx programs and Keccak-f calls at `GF(2^320)` only ([`FIXED_COS`]).
+/// `E`; the arx programs and Keccak-f calls at `GF(2^320)` only ([`FIXED_COS`]). A linked proof
+/// ([`prove_slab_circuit_linked`]) has its equations last, under its own transcript label.
 fn verify_hiding_rust<E: MulField>(
     plan: &SlabCircuitPlan<'_, E>,
     statement: &[u8],
     profile: BinZkProfile,
     dest: Destination,
     proof: &SlabCircuitProof<E>,
+    link: Option<(&LinearBitsCo, &LinkProof)>,
 ) -> Result<(), SlabCircuitError> {
-    let mut t = BinTranscript::new(TRANSCRIPT_TAG);
+    let mut t = BinTranscript::new(if link.is_some() { LINKED_TRANSCRIPT_TAG } else { TRANSCRIPT_TAG });
+    let mut shapes = plan.shapes();
+    if link.is_some() {
+        shapes.push(LinearBitsCo::hidden_shape_for(&plan.layout).mask_shape());
+    }
     let mut verifier =
-        ZkSlabVerifier::new_for_opening(plan.layout.clone(), &plan.shapes(), &proof.opening, statement, profile, &crate::zk::PlanChoice::Table(dest), &mut t)
+        ZkSlabVerifier::new_for_opening(plan.layout.clone(), &shapes, &proof.opening, statement, profile, &crate::zk::PlanChoice::Table(dest), &mut t)
             .map_err(SlabCircuitError::Slab)?;
     verifier
         .run_hidden(&plan.word_co, &proof.and_proof, &mut t)
@@ -3077,6 +3196,13 @@ fn verify_hiding_rust<E: MulField>(
     verifier
         .run_hidden(&plan.wiring.explicit().over::<E>(), &proof.wiring_proof, &mut t)
         .map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
+    if let Some((linear, link_proof)) = link {
+        (&mut verifier as &mut dyn core::any::Any)
+            .downcast_mut::<ZkSlabVerifier>()
+            .ok_or(SlabCircuitError::Unsupported(FIXED_COS))?
+            .run_hidden(linear, link_proof, &mut t)
+            .map_err(|e| slab_err(e, SlabCircuitError::Linear))?;
+    }
     verifier.finish_slab(&proof.opening, &mut t).map_err(SlabCircuitError::Slab)
 }
 
@@ -6076,7 +6202,7 @@ mod tests {
             let t0 = Instant::now();
             let plan = circuit.build_instance_plan(&io, false).unwrap();
             let statement = circuit.statement_bytes(&io, context);
-            verify_hiding_rust(&plan, &statement, profile, dest, &proof).unwrap();
+            verify_hiding_rust(&plan, &statement, profile, dest, &proof, None).unwrap();
             rust = rust.min(t0.elapsed().as_secs_f64() * 1e3);
         }
         if runs > 0 {

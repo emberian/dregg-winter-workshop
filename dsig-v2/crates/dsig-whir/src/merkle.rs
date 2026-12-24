@@ -60,6 +60,8 @@ pub trait WhirHash: Copy + Clone + Debug + Default + PartialEq + Eq + Send + Syn
     fn open(tree: &Self::Tree, indices: &[usize]) -> Vec<Self::Digest>;
     /// The root a multi-opening reproduces, `None` when it is malformed.
     fn root_from_opening(height: usize, leaves: &[(usize, Self::Digest)], siblings: &[Self::Digest]) -> Option<Self::Digest>;
+    /// The digest of a node from its two children's.
+    fn node(left: &Self::Digest, right: &Self::Digest) -> Self::Digest;
 }
 
 /// The default mode: 50-byte `TurboSHAKE256` trees ([`dsig_field::merkle`]).
@@ -106,6 +108,9 @@ impl WhirHash for TurboShake400 {
     }
     fn root_from_opening(height: usize, leaves: &[(usize, Digest)], siblings: &[Digest]) -> Option<Digest> {
         root_from_opening(height, leaves, siblings)
+    }
+    fn node(left: &Digest, right: &Digest) -> Digest {
+        dsig_field::keccak::hash_node(left, right)
     }
 }
 
@@ -279,6 +284,9 @@ impl WhirHash for Keccak256 {
     }
     fn root_from_opening(height: usize, leaves: &[(usize, Digest32)], siblings: &[Digest32]) -> Option<Digest32> {
         keccak_root_from_opening(height, leaves, siblings)
+    }
+    fn node(left: &Digest32, right: &Digest32) -> Digest32 {
+        keccak_node(left, right)
     }
 }
 

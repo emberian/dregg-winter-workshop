@@ -67,6 +67,7 @@ mod intmul_lean;
 pub mod keccak;
 pub mod keccak_in_place;
 pub mod layout;
+pub mod linear_bits;
 mod lean_arena;
 mod native;
 mod seal_lean;
