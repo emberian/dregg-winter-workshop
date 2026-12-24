@@ -11,7 +11,7 @@ every other that there is (`Beside`).
 
 What it takes for granted of a run is `Setting`, and that slots are far from the largest word (`Slots`). Nothing of what a record says.
 
-`EntriesKept.unkept` is the list, computed from the program's table, of the instructions for which that is not proved.
+It is proved here of some instructions, in `EntriesKept`, `PaidKept`, `LeftKept` and others of the rest, and `ProgramWorld.every_handler` has them all, by cases over the program's table.
 -/
 
 namespace SolanaLift.Vault
@@ -380,9 +380,6 @@ theorem deposit_close_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S T
     exact shut_did st.whole B H' e0 eb c1 p1.there sh a
 
 end
-
-/-- The instructions whose books are proved here; `EntriesKept` has more, and the list of what is left (`unkept`). -/
-def booked : List Nat := [Life.opHandOff, Settle.opCheckSettle, Settle.opFlows, Life.opFreeze, Crossing.opReclaim, Life.opReclaim, Life.opDepositClose]
 
 #assert_std_axioms right_after quiet_kept hand_off_kept check_settle_kept flows_kept freeze_kept returned_kept crossing_reclaim_kept reclaim_kept deposit_close_kept
 end

@@ -358,12 +358,6 @@ theorem crossing_take_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S T
     (sweepsIn_cut 1 take_kept_1 (sweepsIn_cut 4 take_kept_2 take_kept_3))
 end
 
-/-- The instructions whose books are proved, in all. -/
-def booked' : List Nat := booked ++ [Life.opDeposit, Life.opPost, SealedQueue.opSeal, Crossing.opSeal, OrderFill.opFill, OrderFill.opExpire, Crossing.opTake]
-/-- What is left. -/
-def unkept : List Nat := (onVault.map (·.1)).filter fun op => !booked'.contains op
-example : unkept = [Settle.opSettle, Life.opClaim, Life.opEscape, SealedQueue.opResolve, Crossing.opLand, Crossing.opEscape] := by decide
-
 end
 #assert_std_axioms made_entry sends_kept deposit_kept post_kept seal_kept crossing_seal_kept fill_kept expire_kept crossing_take_kept
 end SolanaLift.Vault
