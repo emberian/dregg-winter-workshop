@@ -9,6 +9,8 @@ use dsig_field::rng::XofRng;
 #[cfg(feature = "full")]
 pub mod agent_continuation;
 #[cfg(feature = "full")]
+pub mod agile_verifier;
+#[cfg(feature = "full")]
 pub mod anchor_powercall;
 pub mod bundle;
 #[cfg(feature = "cap-fold")]

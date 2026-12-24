@@ -49,9 +49,6 @@
 //! * an agent's terms ([`agent`](super::agent)), in a step ledger: the commitment is of its mind, its letters and its money, and a leg is one of its moves,
 //!   which nobody signs and every receiver makes;
 //! * what a party gives in a step across instances, and the book in which an instance records its word for others ([`atomic`](super::atomic));
-//! * an agent's terms ([`agent`](super::agent)), in a step ledger: the commitment is of its mind, its letters and its money, and a leg is one of its moves,
-//!   which nobody signs and every receiver makes;
-//! * what a party gives in a step across instances, and the book in which an instance records its word for others ([`atomic`](super::atomic));
 //! * a pool's terms ([`fission`]), in a step ledger: one leg is a proof of all the orders a transaction brings to the pool. The
 //!   legs of the orders' owners ([`Proof::Filled`]) show their signed orders, and the orders are the proof's;
 //! * a concentrated-liquidity pool's terms ([`fission_clmm`](super::fission_clmm)) or an order book's, with its ring of makers
@@ -71,10 +68,8 @@ use dsig_slab::SlabCircuitProof;
 
 use super::agent::{self, AgentLeg};
 use super::atomic::{self, BookLeg, LaneKey, LaneLeg};
-use super::agent::{self, AgentLeg};
-use super::atomic::{self, BookLeg, LaneKey, LaneLeg};
+use super::basket_market::{MarketKey, MarketLeg};
 use super::batch::{BatchProof, receive};
-use super::certified::Weights;
 use super::certified::Weights;
 use super::collection::{CollectionKey, CollectionLeg};
 use super::bounty::{BountyLeg, Ratchets, Terms};
@@ -296,6 +291,7 @@ pub enum VkDesc {
     GuardedWallet(Policy),
     House(HouseKey),
     PayWord(Channel),
+    BasketMarket(Box<MarketKey>),
     /// An agent without a key.
     Agent(agent::Terms),
     Gate,
@@ -327,6 +323,7 @@ impl VkDesc {
             VkDesc::GuardedWallet(policy) => policy.digest(),
             VkDesc::House(key) => key.digest(),
             VkDesc::PayWord(channel) => channel.digest(),
+            VkDesc::BasketMarket(key) => key.digest(),
             VkDesc::Agent(terms) => terms.digest(),
             VkDesc::Gate => gate::key_digest(),
             VkDesc::QwenGate(key) => key.digest(),
@@ -353,6 +350,7 @@ impl VkDesc {
             | VkDesc::GuardedWallet(_)
             | VkDesc::House(_)
             | VkDesc::PayWord(_)
+            | VkDesc::BasketMarket(_)
             | VkDesc::Agent(_)
             | VkDesc::Gate
             | VkDesc::QwenGate(_)
@@ -408,6 +406,8 @@ pub enum Proof {
     House(Box<HouseLeg>),
     /// A move of a payment channel.
     PayWord(Box<PayLeg>),
+    /// A move of a market of baskets.
+    BasketMarket(Box<MarketLeg>),
     /// A move of an agent.
     Agent(Box<AgentLeg>),
     /// A move of a gate.
@@ -1413,6 +1413,14 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// The ledger, for what is signed of it and of no one statement.
+    fn ledger(&self) -> Digest {
+        match self.form {
+            Form::Kernel(chain) => chain.digest(),
+            Form::Step(of) => step::wide(&of.instance()),
+        }
+    }
+
     /// What the holder of the key `vk` signs of the statement of a leg.
     fn usage(&self, vk: &Digest, st: &LegStatement) -> Digest {
         match self.form {
@@ -1740,6 +1748,7 @@ impl Backend<Proof> for Verifier<'_> {
                 p.check(ratchets.as_deref_mut(), &|d| self.name(d), st, &self.usage(vk, st))
             }
             Proof::Agent(p) if self.name(&p.terms.digest()) == *vk => self.step_ledger().and_then(|_| p.check(&|d| self.name(d), &self.world.draws, st)),
+            Proof::BasketMarket(p) if self.name(&p.key.digest()) == *vk => p.verify(&self.ledger(), &|d| self.name(d), st),
             Proof::PayWord(p) if self.name(&p.channel.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
             Proof::GuardedWallet(p) if self.name(&p.policy.digest()) == *vk => {
                 p.check(&self.world.devices, &|d| self.name(d), st, &self.usage(vk, st)).and_then(|c| self.leave(c))

@@ -5484,6 +5484,7 @@ dependencies = [
  "libm",
  "litesvm",
  "ml-dsa",
+ "panzk-unimodular-clearing",
  "panzk-zktls",
  "panzk-zkvm",
  "pqtr-core",

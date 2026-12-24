@@ -21,6 +21,7 @@
 //! * [`agent`]: agents that nobody has the key of, whose episodes anybody makes, each with one outcome;
 //! * [`payword`]: accounts a payer streams from, a hash a payment, settled by one leg whatever their number;
 //! * [`atomic`]: one step of several people in instances that know nothing of each other, done whole or not at all by the word of a chain of others;
+//! * [`basket_market`]: accounts where orders on baskets of goods meet, a batch at a time, at one price a good;
 //! * [`clock`]: sequential hash steps beside a ledger's slots, for receivers that do not take a proposer's word for time;
 //! * [`qwen_gate`]: accounts that hold many withdrawals and release each on the verdict of a 24-layer language model, by a
 //!   receipt, a matured bond or time;
@@ -51,9 +52,9 @@
 //! port that would go below zero whatever the child's proof says.
 
 pub mod agent;
+pub mod agile;
 pub mod atomic;
-pub mod agent;
-pub mod atomic;
+pub mod basket_market;
 pub mod batch;
 pub mod blind_seq;
 pub mod bounty;
