@@ -42,10 +42,10 @@ theorem bookH_inj (nb : ¬ Broken H Q) {a b a' b' : Nat} (h : bookH H Q a b = bo
     obtain ⟨e₁, e₂⟩ := block_inj nb p.2.2 p'.2.2 (nat_inj h)
     exact ⟨(nat_cellOf p.1).symm.trans ((congrArg Dg.nat e₁).trans (nat_cellOf p'.1)),
       (nat_cellOf p.2.1).symm.trans ((congrArg Dg.nat e₂).trans (nat_cellOf p'.2.1))⟩
-  · have lt := Dg.nat_lt (H (cellOf a) (cellOf b))
+  · have lt := Dg.nat_lt_two_pow (H (cellOf a) (cellOf b))
     rw [h] at lt
     exact absurd lt (Nat.not_lt.2 (Nat.le_add_right _ _))
-  · have lt := Dg.nat_lt (H (cellOf a') (cellOf b'))
+  · have lt := Dg.nat_lt_two_pow (H (cellOf a') (cellOf b'))
     rw [← h] at lt
     exact absurd lt (Nat.not_lt.2 (Nat.le_add_right _ _))
   · exact AgileVerifier.hashInj_inj (Nat.add_left_cancel h)
