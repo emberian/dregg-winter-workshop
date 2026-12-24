@@ -431,7 +431,7 @@ fn keys(c: &RoleConfig, m: &NetworkManifest) -> Result<String, String> {
 }
 
 fn log(c: &RoleConfig) -> Result<String, String> {
-    if !c.wal_dir.exists() {
+    if !c.wal_dir.join(crate::wal::WAL_FILENAME).exists() {
         return Ok(format!("{}: no log yet: this node has not run", c.wal_dir.display()));
     }
     let (all, torn) = Wal::read(&c.wal_dir).map_err(|e| e.to_string())?;
@@ -753,7 +753,10 @@ mod tests {
         assert!(with(&|c| c.member_index = Some(2)).0.contains("is not member 2's key"));
         assert!(with(&|c| c.member_master_seed_file = None).0.contains("member_master_seed_file"));
         assert!(with(&|c| c.bind_addr = "somewhere".into()).0.contains("bind_addr"));
-        assert_eq!(with(&|c| c.bind_addr = "0.0.0.0:0".into()), (String::new(), 1), "open to others, and without a token");
+        assert_eq!(with(&|c| c.bind_addr = "0.0.0.0:0".into()), (String::new(), 0), "keygen gives every node the network's token");
+        assert_eq!(with(&|c| (c.bind_addr, c.auth_token) = ("0.0.0.0:0".into(), None)), (String::new(), 1), "open to others, and without a token");
+        // A rollout makes the directory of the log before the node has run.
+        assert_eq!(with(&|c| c.wal_dir = tempfile::tempdir().unwrap().keep()), (String::new(), 0));
         let taken = TcpListener::bind("127.0.0.1:0").unwrap();
         assert_eq!(with(&|c| c.bind_addr = taken.local_addr().unwrap().to_string()), (String::new(), 1));
         // Nobody serves L1 there.

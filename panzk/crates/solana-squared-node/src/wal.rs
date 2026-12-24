@@ -16,7 +16,7 @@ use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::{Phase, StandSnapshot};
 
 const FRAME_MAGIC: [u8; 4] = *b"SSQW";
-const WAL_FILENAME: &str = "node.wal";
+pub(crate) const WAL_FILENAME: &str = "node.wal";
 /// Frame header: 4B magic + 4B payload len + 8B monotonic seq + 8B BLAKE3-64 checksum = 24 bytes.
 const FRAME_HEADER_BYTES: usize = 24;
 /// Upper bound on one WAL frame payload (64 MiB).
