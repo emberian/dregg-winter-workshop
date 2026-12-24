@@ -13,7 +13,7 @@ use panzk_zkvm::ratchet_floor::{Measure, RatchetError, RatchetGate, RatchetInter
 use panzk_zkvm::vk_refine::{CircuitDesc, Gate, Wire, compile_circuit};
 use panzk_zkvm::vk_registry::VkAdmitError;
 use panzk_zkvm::zklean::{ZkLeanTables, parse_zlpub};
-use panzk_zkvm::zolean::{HolographicEnv, ZoleanCert, ZoleanWitness};
+use panzk_zkvm::zolean::{HolographicEnv, ZoleanCert, kept};
 
 dsig_field::huge_pages_allocator!();
 
@@ -31,10 +31,9 @@ fn statement(stem: &str) -> Vec<u64> {
 }
 
 fn prove(gate: &RatchetGate, env: &HolographicEnv, stem: &str) -> Vec<u8> {
-    let tables = ZkLeanTables::parse(&text(&format!("{stem}.zlwit"))).unwrap();
-    assert_eq!(tables.pub_io, statement(stem));
-    let wit = ZoleanWitness::from_zlwit_in_env(&tables, env, &BTreeSet::new()).expect("a witness over the interface");
-    ZoleanCert::prove_zklean_zk(env, &wit, gate.profile(), [0x5a; 32]).expect("the proof").to_bytes()
+    let tables = text(&format!("{stem}.zlwit"));
+    assert_eq!(ZkLeanTables::parse(&tables).unwrap().pub_io, statement(stem));
+    kept::certificate(kept::dir().as_deref(), stem, &tables, env, gate.profile(), false, [0x5a; 32]).expect("the proof").0
 }
 
 #[test]

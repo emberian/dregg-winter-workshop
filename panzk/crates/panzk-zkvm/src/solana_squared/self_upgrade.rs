@@ -28,8 +28,7 @@ use super::vault::{self, FloorInterface, FloorRegistry, FloorSpec, VaultProof};
 use super::{Deposit, Digest, VkAccount, solana_key};
 use crate::floor_checker::FLOOR_PROFILE;
 use crate::vk_refine::{CircuitDesc, Gate, VkError, Wire, Witness};
-use crate::zklean::{ZkLeanTables, parse_zlpub};
-use crate::zolean::{ZoleanCert, ZoleanWitness};
+use crate::zklean::parse_zlpub;
 
 /// A circuit, the statement about it and the statement's hiding proof.
 #[derive(Clone)]
@@ -62,26 +61,10 @@ pub fn interface(dir: &Path) -> Result<FloorInterface, String> {
     FloorInterface::new(&read(dir, "zklean_vaultfloor.zlface")?, &read(dir, "zklean_vaultfloor.zlnames")?).map_err(|e| format!("{e:?}"))
 }
 
-/// The certificate of the statement `stem`, whose private Lean proof is in `dir`. Kept in `kept` once made: whoever is given one
-/// checks it, so where it comes from does not matter.
+/// The certificate of the statement `stem`, whose private Lean proof is in `dir`, kept in `kept` once made ([`crate::zolean::kept`]).
 pub(super) fn certificate(dir: &Path, kept: Option<&Path>, env: &crate::zolean::HolographicEnv, stem: &str) -> Result<(Vec<u8>, Option<Duration>), String> {
-    let tables = read(dir, &format!("{stem}.zlwit"))?;
-    // A certificate of other tables is another file.
-    let name = blake3::hash(&[tables.as_bytes(), &env.env_root[..]].concat()).to_hex();
-    let file = kept.map(|k| k.join(format!("{stem}-{}.zolean", &name[..16])));
-    if let Some(cert) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-        return Ok((cert, None));
-    }
-    let t = Instant::now();
-    let tables = ZkLeanTables::parse(&tables).map_err(|e| format!("{stem}: {e:?}"))?;
-    let wit = ZoleanWitness::from_zlwit_in_env(&tables, env, &Default::default()).map_err(|e| format!("{stem}: {e:?}"))?;
     let seed = crate::fresh_zk_seed(b"solana-squared/self-upgrade/v1", [0; 32]).map_err(|e| format!("{e}"))?;
-    let cert = ZoleanCert::prove_zklean_zk_padded(env, &wit, FLOOR_PROFILE, seed).map_err(|e| format!("{stem}: {e:?}"))?.to_bytes();
-    let took = t.elapsed();
-    if let Some(f) = file {
-        std::fs::create_dir_all(kept.expect("a directory")).and_then(|()| std::fs::write(&f, &cert)).map_err(|e| format!("{}: {e}", f.display()))?;
-    }
-    Ok((cert, Some(took)))
+    crate::zolean::kept::certificate(kept, stem, &read(dir, &format!("{stem}.zlwit"))?, env, FLOOR_PROFILE, true, seed)
 }
 
 impl Candidates {

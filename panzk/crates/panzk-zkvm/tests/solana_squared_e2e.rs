@@ -42,7 +42,7 @@ use panzk_zkvm::solana_squared::*;
 use panzk_zkvm::vk_refine::{CanonProg, CircuitDesc, compile_vk};
 use panzk_zkvm::vk_registry::{AdmittedVkRegistry, VkInterface};
 use panzk_zkvm::zklean::{ZkLeanTables, parse_zlpub};
-use panzk_zkvm::zolean::{ZoleanCert, ZoleanWitness};
+use panzk_zkvm::zolean::{ZoleanWitness, kept};
 use solana_account::Account as SvmAccount;
 use solana_address::Address as Pubkey;
 use solana_instruction::{AccountMeta, Instruction as L1Instruction};
@@ -124,21 +124,10 @@ fn interface() -> VkInterface {
     VkInterface::new(&artifact("zklean_vkrefine.zlface"), &artifact("zklean_vkrefine.zlnames")).expect("the interface")
 }
 
-/// The certificate of the statement with witness tables `stem`: read from `SSQ_ADMISSIONS` where that
-/// directory has it, for proving one takes 40 GB and minutes. Whoever made it, a registry checks it.
+/// The certificate of the statement with witness tables `stem`, kept in `SSQ_ADMISSIONS` once made. Whoever made it, a registry checks it.
 fn certificate(face: &VkInterface, stem: &str) -> Vec<u8> {
-    let kept = std::env::var_os("SSQ_ADMISSIONS").map(|d| std::path::Path::new(&d).join(format!("{stem}.zolean")));
-    if let Some(cert) = kept.as_ref().and_then(|p| std::fs::read(p).ok()) {
-        return cert;
-    }
-    let t = Instant::now();
-    let tables = ZkLeanTables::parse(&artifact(&format!("{stem}.zlwit"))).unwrap();
-    let wit = ZoleanWitness::from_zlwit_in_env(&tables, face.env(), &Default::default()).unwrap();
-    let cert = ZoleanCert::prove_zklean_zk(face.env(), &wit, E80, [0x5a; 32]).unwrap().to_bytes();
-    println!("{stem}: admission proof {} B in {:?}", cert.len(), t.elapsed());
-    if let Some(p) = kept {
-        std::fs::write(p, &cert).unwrap();
-    }
+    let (cert, took) = kept::certificate(kept::dir().as_deref(), stem, &artifact(&format!("{stem}.zlwit")), face.env(), E80, false, [0x5a; 32]).unwrap();
+    println!("{stem}: admission proof {} B, made in {took:?}", cert.len());
     cert
 }
 

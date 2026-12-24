@@ -25,7 +25,7 @@ use panzk_zkvm::vk_registry::{AdmittedVkRegistry, VkAdmitError, VkInterface};
 use panzk_zkvm::zklean::{ZkLeanTables, parse_zlpub};
 use panzk_zkvm::zolean::{
     BusPortDir, HolographicEnv, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort, ZoleanCert, ZoleanEntryMode, ZoleanSmoothBucket,
-    ZoleanWitness, zklean_semvm_program,
+    ZoleanWitness, kept, zklean_semvm_program,
 };
 
 // The provers' tables on huge pages, all from one pool (`dsig_field::huge_alloc`).
@@ -87,7 +87,8 @@ struct Admission {
     facts: usize,
 }
 
-/// The admission proof of a statement at a profile, proved once per test run.
+/// The admission proof of a statement at a profile, once per test run. The square root's is proved in every run, which is what tests the
+/// prover on statements of this size; the others are kept once made, where `SSQ_ADMISSIONS` names a directory.
 fn admission(env: &HolographicEnv, stem: &str, profile: BinZkProfile) -> std::sync::Arc<Admission> {
     static CACHE: OnceLock<Mutex<BTreeMap<(String, bool), std::sync::Arc<Admission>>>> = OnceLock::new();
     let key = (stem.to_string(), profile == S128);
@@ -95,15 +96,11 @@ fn admission(env: &HolographicEnv, stem: &str, profile: BinZkProfile) -> std::sy
     if let Some(a) = cache.lock().unwrap().get(&key) {
         return a.clone();
     }
-    let wit = witness(env, stem);
-    let t = Instant::now();
-    let cert = if padded() {
-        ZoleanCert::prove_zklean_zk_padded(env, &wit, profile, [0x5a; 32])
-    } else {
-        ZoleanCert::prove_zklean_zk(env, &wit, profile, [0x5a; 32])
-    }
-    .expect("the admission proof");
-    let a = std::sync::Arc::new(Admission { bytes: cert.to_bytes(), prove: t.elapsed(), facts: wit.facts.len() });
+    let facts = witness(env, stem).facts.len();
+    let dir = kept::dir().filter(|_| stem != ISQRT);
+    let (bytes, prove) =
+        kept::certificate(dir.as_deref(), stem, &text(&format!("{stem}.zlwit")), env, profile, padded(), [0x5a; 32]).expect("the admission proof");
+    let a = std::sync::Arc::new(Admission { bytes, prove: prove.unwrap_or_default(), facts });
     println!(
         "{stem} admission proof {profile:?}{}: {} facts, {} B, prove {:?}",
         if padded() { ", padded" } else { ", not padded" },

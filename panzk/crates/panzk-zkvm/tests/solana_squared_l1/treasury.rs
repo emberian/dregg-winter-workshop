@@ -33,18 +33,13 @@ fn certificate(face: &FloorInterface, stem: &str) -> L1Proof {
     let env = if stem.ends_with("_weak") { &weak } else { face.env() };
     let wit = ZoleanWitness::from_zlwit_in_env(&tables, env, &Default::default()).unwrap();
     let (exec, _) = wit.execute(env).unwrap();
-    let name = blake3::hash(&[&exec.statement.settled_root.map(u64::to_le_bytes).concat()[..], &exec.statement.fuel_out.to_le_bytes(), zklean_semvm_program().book_digest()].concat());
-    let file = std::env::var_os("SSQ_ADMISSIONS").map(|d| std::path::PathBuf::from(d).join(format!("{stem}-{}.l1", &name.to_hex()[..16])));
-    if let Some(proof) = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| SemVmBinPcsProof::decode(&b)) {
-        let p = L1Proof { program: zklean_semvm_program(), statement: exec.statement, proof, opening: Opening1::COMMON };
-        p.verify().unwrap();
-        return p;
-    }
-    let p = l1_floor::prove(env, &wit, Opening1::COMMON, [8; 32]).unwrap();
-    if let Some(f) = file {
-        std::fs::write(f, p.proof.to_bytes()).unwrap();
-    }
-    p
+    let (program, statement) = (zklean_semvm_program(), exec.statement);
+    let read = |b: &[u8]| {
+        let p = L1Proof { program, statement: statement.clone(), proof: SemVmBinPcsProof::decode(b)?, opening: Opening1::COMMON };
+        p.verify().ok().map(|()| p)
+    };
+    let of = [&statement.settled_root.map(u64::to_le_bytes).concat()[..], &statement.fuel_out.to_le_bytes(), program.book_digest()];
+    kept::kept(kept::dir().as_deref(), (stem, "l1"), &of, read, || Ok(l1_floor::prove(env, &wit, Opening1::COMMON, [8; 32])?.proof.to_bytes())).unwrap().0
 }
 
 /// A span with its claims and what shows them.

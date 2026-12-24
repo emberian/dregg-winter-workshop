@@ -11,6 +11,7 @@ pub(crate) mod lean_ffi;
 #[cfg(feature = "lean-native")]
 mod native;
 pub mod hol_to_lean;
+pub mod kept;
 pub mod search;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
