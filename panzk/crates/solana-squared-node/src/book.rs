@@ -1227,6 +1227,14 @@ impl Work {
         if touches(env, action).iter().any(is_names) {
             return Err("the directory's account is nobody's to move".into());
         }
+        // The vault program pays no exit to the vault itself (`bridge::claim`), so whoever sent lamports there would have lost them, and the batch's settler the rent of its record.
+        let out = match action {
+            MempoolAction::TransferOrExit { exit_recipient_hex: Some(to), .. } | MempoolAction::BountyPay { to_hex: to, .. } => Some(to),
+            _ => None,
+        };
+        if out.is_some_and(|to| to.eq_ignore_ascii_case(&hex::encode(env.instance))) {
+            return Err("that is the vault's own address, and nobody could ever have Solana pay it: name an address of yours".into());
+        }
         match action {
             MempoolAction::CreateAccount { vk, commitment, number, signer_pubkey_hex } => {
                 if let Some(pk) = signer_pubkey_hex {
@@ -2623,6 +2631,17 @@ mod tests {
         let public = PublicPart { slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, deposits: vec![], items: vec![pays(&a, &b, [2, 2], slot, 1_000, true).into()], prices: [1, 1, 1_000], tables: vec![], keys: vec![] };
         let refused = assemble(&mut t.sequencer, &t.state, &public, &[], true).map(|a| a.results.iter().all(Result::is_err));
         assert!(refused.unwrap_or(true));
+        // Nor does anything leave for the vault itself, which Solana would never pay.
+        let mut out = pays(&a, &b, [2, 2], slot, 1_000, false);
+        if let MempoolAction::TransferOrExit { to, to_new_commitment, exit_recipient_hex, .. } = &mut out {
+            (*to, *to_new_commitment, *exit_recipient_hex) = (None, None, Some(hex::encode(made.manifest.vault_address().unwrap())));
+        }
+        let public = PublicPart { items: vec![out.into()], ..public };
+        let why = match assemble(&mut t.sequencer, &t.state, &public, &[], true) {
+            Ok(a) => a.results[0].clone().unwrap_err(),
+            Err(e) => e,
+        };
+        assert!(why.contains("the vault's own address"), "{why}");
     }
 
     /// Names on a vault whose batches Solana checks by proof: a batch that registers some leaves nothing to be shown, its proof has room, a member that makes it again gets
