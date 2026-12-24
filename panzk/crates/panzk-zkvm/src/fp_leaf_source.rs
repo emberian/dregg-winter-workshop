@@ -200,37 +200,29 @@ pub(super) fn build_leaf_source_descriptor(
     Ok(LeafSourceDescriptor { words })
 }
 
+/// What `panzk-fp-pcs-emit --positional --parallel` reads of the q22 leaves, as (file name, text): the
+/// source table of the RAM shard book, and the run grammars of the two leaf shapes (shards 0 and 3 of
+/// `q22_registered_fixture`, Qrom148), each from one proof under fixed seeds. The job
+/// `panzk/recorded-shapes` writes them into `artifacts/sem_vm/fp_parallel_q22`.
+pub fn registered_leaf_files() -> Result<Vec<(&'static str, String)>, DagPcdError> {
+    let program = crate::gigacircuit_ram::embedded_gigacircuit_shard_program()?;
+    let profile = crate::dag_pcd::DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile()?;
+    let mut files = vec![("source.txt", receiver_source_table(program))];
+    for (shard, name) in [(0, "grammar0.txt"), (3, "grammar3.txt")] {
+        let exec = crate::gigacircuit_ram::q22_registered_leaf_execution(shard)?;
+        let policy = crate::sem_vm::SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain);
+        let proof = program.prove(&exec, &crate::sem_vm::SemProveOptions::new(policy, [0x42; 32]))?;
+        files.push((name, program.registered_grammar(&exec.statement, &proof, profile)?));
+    }
+    Ok(files)
+}
+
 #[cfg(test)]
 #[test]
 fn q22_receiver_source_registration_rows() {
     let program = crate::gigacircuit_ram::embedded_gigacircuit_shard_program().unwrap();
-    // `DWW_WRITE_SOURCE=<file>` records the table of the shard book compiled into this crate,
-    // the `source.txt` input of `panzk-fp-pcs-emit --positional --parallel`.
-    if let Some(path) = std::env::var_os("DWW_WRITE_SOURCE") {
-        std::fs::write(path, receiver_source_table(program)).unwrap();
-    }
     check_receiver_source_table(program,
         include_bytes!("../artifacts/sem_vm/fp_parallel_q22/source.txt")).unwrap();
-}
-
-/// Writes the run grammars of the two registered q22 leaf shapes (shards 0 and 3 of
-/// `q22_registered_fixture`, Qrom148) as `grammar0.txt` and `grammar3.txt` into
-/// `DWW_WRITE_GRAMMARS`, the inputs of `panzk-fp-pcs-emit --positional --parallel`.
-#[cfg(test)]
-#[test]
-#[ignore = "proves two q22 leaves; writes the registered grammars"]
-fn q22_registered_grammars() {
-    let dir = std::path::PathBuf::from(std::env::var_os("DWW_WRITE_GRAMMARS").expect("DWW_WRITE_GRAMMARS"));
-    let program = crate::gigacircuit_ram::embedded_gigacircuit_shard_program().unwrap();
-    let profile = crate::dag_pcd::DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile().unwrap();
-    for shard in [0usize, 3] {
-        let exec = crate::gigacircuit_ram::q22_registered_leaf_execution(shard).unwrap();
-        let proof = program
-            .prove(&exec, &crate::sem_vm::SemProveOptions::new(crate::sem_vm::SemHidingPolicy::new(profile, dsig_binfield::Destination::Chain), [0x42; 32]))
-            .unwrap();
-        let grammar = program.registered_grammar(&exec.statement, &proof, profile).unwrap();
-        std::fs::write(dir.join(format!("grammar{shard}.txt")), grammar).unwrap();
-    }
 }
 
 /// Parents whose changed leaf source descriptors the registered book refused.

@@ -118,7 +118,6 @@ impl SemVmProgram {
     /// line `bit_vars queries`, then per coprocessor run `tag sends products claims checks
     /// header`, `checks` without the two per product and `header` the words the run absorbs
     /// before its masks. The plan's structural runs are checked against the recorded verifier.
-    #[cfg(test)]
     pub(crate) fn registered_grammar(
         &self,
         stmt: &SemVmStatement,
@@ -129,17 +128,17 @@ impl SemVmProgram {
         plan.check_opening_shape(proof)?;
         let (trace, _) = dsig_field::duplex::with_duplex_tap(|| self.verify_zk_and_record(stmt, profile, proof));
         let trace = trace?;
-        assert_eq!(trace.uniform_plan.params.descriptor_words(), plan.descriptor_words());
+        let same = |yes: bool| if yes { Ok(()) } else { Err(hidden_shape_mismatch()) };
+        same(trace.uniform_plan.params.descriptor_words() == plan.descriptor_words())?;
         let op = &plan.opening().params;
         let mut grammar = format!("{} {}\n", op.bit_vars, op.queries);
         let runs = plan.runs();
-        assert_eq!(runs.len(), trace.coprocessors.len());
+        same(runs.len() == trace.coprocessors.len())?;
         let ends = trace.coprocessors.iter().skip(1).map(|c| c.a_run_off).chain([trace.a_cb_start]);
         for (((r, c), &counts), end) in runs.iter().zip(&trace.coprocessors).zip(&trace.run_counts).zip(ends) {
-            assert_eq!((r.tag, r.sends, r.products), (c.family_tag as usize, c.sends, c.products));
-            assert_eq!((r.claims.len(), r.queries.len()), counts, "{}: (claims, queries)", r.family);
-            let header = end.checked_sub(c.a_run_off + 5 * r.slots.len()).unwrap();
-            assert!(header > 0);
+            same((r.tag, r.sends, r.products) == (c.family_tag as usize, c.sends, c.products))?;
+            same((r.claims.len(), r.queries.len()) == counts)?;
+            let header = end.checked_sub(c.a_run_off + 5 * r.slots.len()).filter(|&h| h > 0).ok_or_else(hidden_shape_mismatch)?;
             grammar.push_str(&format!(
                 "{} {} {} {} {} {}\n",
                 r.tag,

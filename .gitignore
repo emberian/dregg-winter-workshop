@@ -1128,6 +1128,9 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_static_reads/opening.txplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_static_reads/transparent_runs.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/fp_with_leaf.sembook
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/grammar0.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/grammar3.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/source.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/q22.qpplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/q22.txplan
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_bank_entry_product.sembook

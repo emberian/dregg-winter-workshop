@@ -45,6 +45,7 @@ use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
 pub mod checkpoint;
 #[path = "fp_leaf_source.rs"]
 mod fp_leaf_source;
+pub use fp_leaf_source::registered_leaf_files;
 
 /// Receiver's ordered commitment to successful SemVM claims. Retain this
 /// independently of the receipt. It does not authorize a state transition.

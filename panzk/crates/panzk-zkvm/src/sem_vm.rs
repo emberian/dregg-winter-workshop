@@ -6717,7 +6717,6 @@ impl SemVmProgram {
         let mut all_claims: Vec<(Vec<BinExt>, dsig_slab::hidden::Hid)> = Vec::new();
         let mut all_sparse = Vec::new();
         let mut cop_steps = Vec::with_capacity(shapes.len());
-        #[cfg(test)]
         let mut run_counts = Vec::with_capacity(shapes.len());
         let mut mask_base = 0usize;
 
@@ -6751,7 +6750,6 @@ impl SemVmProgram {
                     a_cross_off,
                     seal_squeeze,
                 });
-                #[cfg(test)]
                 run_counts.push((hid.len(), qs.len()));
                 mask_base += hs.slots().max(1);
                 all_claims.extend(hid);
@@ -6859,7 +6857,6 @@ impl SemVmProgram {
             code_point_rho,
             opening_stmt_digest,
             coprocessors: cop_steps,
-            #[cfg(test)]
             run_counts,
             pcs_view,
         })
@@ -6946,7 +6943,6 @@ pub(crate) struct ExtractedChildZkTrace {
     pub opening_stmt_digest: [u64; 4],
     pub coprocessors: Vec<ExtractedCoprocessorStep>,
     /// Per coprocessor run, how many claims it returned and how many bank queries it stated.
-    #[cfg(test)]
     pub run_counts: Vec<(usize, usize)>,
 }
 
