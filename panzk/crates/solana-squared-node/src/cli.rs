@@ -215,12 +215,13 @@ pub enum Commands {
         #[arg(long)]
         bind_addr: String,
     },
-    /// Run the embedded multi-client `LiteSVM` Solana JSON-RPC server loaded with real `solana_squared_sbf.so`.
+    /// Run the embedded multi-client `LiteSVM` Solana JSON-RPC server with the vault's program.
     L1Server {
         #[arg(long)]
         bind_addr: String,
+        /// `solana_squared_sbf.so`; without it, the program that Lean writes, if it has all that the network of the manifest asks for.
         #[arg(long)]
-        program: PathBuf,
+        program: Option<PathBuf>,
         #[arg(long)]
         manifest: Option<PathBuf>,
         #[arg(long)]
@@ -296,7 +297,7 @@ pub enum LocalnetAction {
         provers: u32,
         #[arg(long, default_value_t = 18900)]
         base_port: u16,
-        /// The vault program (default: `$SOLANA_SQUARED_SBF_SO`).
+        /// The vault program (default: `$SOLANA_SQUARED_SBF_SO`, and without that the one that Lean writes, if it has all that the network asks for).
         #[arg(long)]
         program: Option<PathBuf>,
         #[arg(long)]
@@ -534,7 +535,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::Explorer { network, data, bind_addr } => crate::explorer::run(crate::explorer::ExplorerOptions { network, data, bind_addr }),
         Commands::Layers { network, key_file, bind_addr } => runtime()?.block_on(crate::layers::run(crate::layers::LayersOptions { network, key_file, bind_addr })),
         Commands::L1Server { bind_addr, program, manifest, bootstrap_keys_dir } => {
-            l1_server(&bind_addr, &program, manifest.as_deref(), bootstrap_keys_dir.as_deref())
+            l1_server(&bind_addr, program.as_deref(), manifest.as_deref(), bootstrap_keys_dir.as_deref())
         }
         Commands::Localnet { action } => match action {
             up @ LocalnetAction::Up { .. } => {
@@ -1134,11 +1135,11 @@ pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path)
 }
 
 #[cfg(feature = "litesvm-backend")]
-fn l1_server(bind_addr: &str, program: &Path, manifest: Option<&Path>, keys_dir: Option<&Path>) -> Result<(), String> {
+fn l1_server(bind_addr: &str, program: Option<&Path>, manifest: Option<&Path>, keys_dir: Option<&Path>) -> Result<(), String> {
     use crate::l1::{LiteSvmRpc, LiteSvmRpcServer};
 
-    let so = fs::read(program).map_err(|e| format!("{}: {e}", program.display()))?;
     let manifest = manifest.map(NetworkManifest::load).transpose()?;
+    let so = manifest.as_ref().map(|m| crate::vault_program::of(m, program)).transpose()?.unwrap_or_default();
     // The vault is there before anybody is answered.
     let rpc = match (&manifest, keys_dir) {
         (Some(m), Some(keys)) => bootstrap_l1(m, &so, keys)?.rpc,
@@ -1172,7 +1173,7 @@ fn l1_server(bind_addr: &str, program: &Path, manifest: Option<&Path>, keys_dir:
 const SLOT: std::time::Duration = std::time::Duration::from_millis(400);
 
 #[cfg(not(feature = "litesvm-backend"))]
-fn l1_server(_bind_addr: &str, _program: &Path, _manifest: Option<&Path>, _keys_dir: Option<&Path>) -> Result<(), String> {
+fn l1_server(_bind_addr: &str, _program: Option<&Path>, _manifest: Option<&Path>, _keys_dir: Option<&Path>) -> Result<(), String> {
     Err("this binary is built without the embedded L1 (feature `litesvm-backend`)".into())
 }
 
@@ -1225,7 +1226,7 @@ pub struct LocalnetOptions {
     /// The counter's program: the ledger runs it, and [`crate::layers`] shows it going from layer to layer.
     pub layers: Option<PathBuf>,
     pub name: Option<String>,
-    /// `solana_squared_sbf.so`; `$SOLANA_SQUARED_SBF_SO` when it is not named.
+    /// `solana_squared_sbf.so`; when it is not named `$SOLANA_SQUARED_SBF_SO`, and without that what [`crate::vault_program`] has.
     pub program: Option<PathBuf>,
     /// The `solana-squared` binary; `$SOLANA_SQUARED_BIN`, or the one running, when it is not named.
     pub binary: Option<PathBuf>,
@@ -1480,10 +1481,7 @@ fn end(dir: &Path, name: &str, signal: i32) -> Result<String, String> {
 /// Make a network in `o.dir`, unless `keygen` has, and start L1 and every node of it. When this returns they all answer; on an error
 /// none is left running.
 pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
-    let program = || {
-        let named = o.program.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_SBF_SO").map(PathBuf::from));
-        canonical(&named.ok_or("--program, or $SOLANA_SQUARED_SBF_SO, names solana_squared_sbf.so")?)
-    };
+    let program = o.program.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_SBF_SO").map(PathBuf::from)).map(|p| canonical(&p)).transpose()?;
     let binary = match o.binary.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_BIN").map(PathBuf::from)) {
         Some(b) => canonical(&b)?,
         None => std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?,
@@ -1532,13 +1530,11 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
     if !o.on_cluster {
         let l1_addr = manifest.l1_rpc_url.strip_prefix("http://127.0.0.1:").map(|port| format!("127.0.0.1:{}", port.trim_end_matches('/')));
         let l1_addr = l1_addr.ok_or_else(|| format!("this network's L1 is {}: start its nodes with --on-cluster", manifest.l1_rpc_url))?;
-        processes.push(process(
-            L1_SERVER.into(),
-            format!("http://{l1_addr}"),
-            ["l1-server", "--bind-addr", &l1_addr, "--program", &word(&program()?), "--manifest", &word(&network), "--bootstrap-keys-dir", &word(&dir.join("keys"))]
-                .map(String::from)
-                .to_vec(),
-        ));
+        // Said here, before anything runs, when no program will do.
+        crate::vault_program::of(&manifest, program.as_deref())?;
+        let mut args = ["l1-server", "--bind-addr", &l1_addr, "--manifest", &word(&network), "--bootstrap-keys-dir", &word(&dir.join("keys"))].map(String::from).to_vec();
+        args.extend(program.iter().flat_map(|p| ["--program".into(), word(p)]));
+        processes.push(process(L1_SERVER.into(), format!("http://{l1_addr}"), args));
     }
     let provers = (0..).take_while(|j| dir.join(format!("prover-{j}.toml")).exists()).count() as u32;
     for (role, index) in nodes(manifest.members.len() as u32, provers, manifest.producers.as_ref().map_or(1, |p| p.list.len() as u32)) {

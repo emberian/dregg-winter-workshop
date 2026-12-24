@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The vault driven through both backends. They need `solana_squared_sbf.so` (`SOLANA_SQUARED_SBF_SO`, or the program crate's
-//! `target/deploy`), and the one that settles by a proof the artifacts of `scripts/emit-all panzk/solana-squared-l1`.
+//! `target/deploy`), and the one that settles by a proof the artifacts of `scripts/emit-all panzk/solana-squared-l1`. With Lean's `vault_node.so` in that variable,
+//! those of a vault for which it is enough pass as well (`crate::vault_program`).
 
 use std::path::PathBuf;
 
@@ -103,9 +104,16 @@ fn settle(h: &Header, cert: Certificate) -> L1Action {
     L1Action::SettleBatch { header: *h, cert: cert.into() }
 }
 
+/// `why` is a check of this client's, or the program's error. Lean's program has no errors: it ends with an access of an address that is the number of the check, which the runtime logs.
+fn says(e: &str, why: &str) -> bool {
+    let of_program = [DENIED, STATE, "InvalidInstructionData"].contains(&why) || why.starts_with("Custom(");
+    e.contains(why) || of_program && e.contains("ProgramFailedToComplete") && program() == crate::vault_program::LEAN
+}
+
+#[track_caller]
 fn refused(r: Result<u64, String>, why: &str) {
     let e = r.expect_err(why);
-    assert!(e.contains(why), "{e}, and not {why}");
+    assert!(says(&e, why), "{e}, and not {why}");
 }
 
 /// The committee's vault over HTTP, by the calls a real cluster has: opened and bonded, two deposits, a batch, its exits claimed, an
@@ -1498,7 +1506,7 @@ fn a_vault_ends_only_at_a_time_it_named() {
     ] {
         match open(&of(execution.clone(), wind)) {
             Ok(_) => assert!(ok, "opened: {execution:?}, {wind}"),
-            Err(e) => assert!(!ok && e.contains("InvalidInstructionData"), "{execution:?}, {wind}: {e}"),
+            Err(e) => assert!(!ok && says(&e, "InvalidInstructionData"), "{execution:?}, {wind}: {e}"),
         }
     }
 }

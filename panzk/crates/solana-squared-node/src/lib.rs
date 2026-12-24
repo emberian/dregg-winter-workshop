@@ -6,6 +6,7 @@
 //! * [`names`]: the directory of handles in the ledger; [`names_desk`]: looking one up without saying which;
 //! * [`terms`]: the committees of a vault one after another, [`handover`]: the end of a member's epoch, [`durable`]: records that no stop loses;
 //! * [`l1`]: the vault on Solana, over JSON-RPC or in this process; [`l1_proof`]: its check of a proof, here; [`prove`]: provers outside the network;
+//! * [`vault_program`]: the program that the vault runs on, Lean's where that is enough;
 //! * [`purse`]: what the operator settles for nothing;
 //! * [`config`], [`cli`], [`deploy`]: configurations, keys, networks on one machine, `systemd` units; [`ops`]: what an operator does by hand;
 //! * [`markets`]: a pool with concentrated liquidity, order books, and a hall where orders on baskets of goods meet;
@@ -51,5 +52,6 @@ pub mod purse;
 pub mod slots;
 pub mod studio_desk;
 pub mod terms;
+pub mod vault_program;
 pub mod wal;
 pub mod wire;
