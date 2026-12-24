@@ -496,7 +496,7 @@ ssq-node-on-lean	solana-squared-node	test:multi_node_e2e	-	nine_processes produc
 explorer	solana-squared-node	lib	-	explorer:: l1::tests::a_committee_vault_over_http l1::tests::a_vault_that_checks_proofs_settles_by_one	light	-	--nocapture
 fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
-ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: settle:: orders:: sealed:: crossing:: node:: out:: claims:: crank:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture --skip last_proofs_word
+ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: settle:: orders:: sealed:: crossing:: node:: out:: children:: claims:: crank:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture --skip last_proofs_word
 ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	lifecycle:: last_proofs_word	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
 ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	-	light	-	--nocapture
 slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:svm_pq_zk_verifier	-	-	light	-	--nocapture

@@ -15,6 +15,8 @@ use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
 
+#[path = "lean_vault/children.rs"]
+mod children;
 #[path = "lean_vault/claims.rs"]
 mod claims;
 #[path = "lean_vault/crank.rs"]
