@@ -1830,6 +1830,17 @@ def slow_loop(who, heavy):
 # ---------------------------------------------------------------------------------------------
 # The verdict
 # ---------------------------------------------------------------------------------------------
+def owner(who):
+    """The lane named as a red's fixer, and whether it has ended: the name of one that has made a red look owned that nobody had."""
+    try:
+        os.kill(int((HOME / f".svm-xbus/fable-lanes/{who}.pid").read_text()), 0)
+    except ProcessLookupError:
+        return f"none yet ({who} has ended)"
+    except (OSError, ValueError):                    # a note, or a lane started another way
+        pass
+    return who
+
+
 def render(states):
     """The verdict of one machine's state or of both: {machine: (state, what its threads do, load, free GB)}."""
     o, g, lean, emit_, sbf_, locks = [], {}, {}, {}, {}, {}
@@ -1878,7 +1889,7 @@ def render(states):
     for k, c in sorted(by.items(), key=lambda kc: -len(kc[1]["tests"])):
         x, w = c["x"], c["w"]
         o.append(f"  {len(c['tests'])} tests, {len(c['gates'])} gates, {x['status']} since {x['sincebatch']} ({str(x['since'])[:9]}), last run at {str(x['commit'])[:9]}{' on artifacts of ' + x['behind'][:9] if x.get('behind') else ''}: {w[2][:200]} [{w[1]}]")
-        who = sorted({f for key, f in fixers.items() if key in k or key in w[2] or any(key in t for t in c["tests"])})
+        who = sorted({owner(f) for key, f in fixers.items() if key in k or key in w[2] or any(key in t for t in c["tests"])})
         o.append(f"      fixer: {', '.join(who) or 'none yet'}; {w[0] or x['status']}; " + ", ".join(sorted(c["gates"])[:3]) + f"; {x['host']}:{x['log']}")
     det = ["status\tcommit\tsecs\tpeak MiB\tslow\thost\tgate"]
     for x in sorted(g.values(), key=lambda x: -x["secs"]):
