@@ -96,7 +96,6 @@ mod engine {
     pub use panzk_zkvm::solana_squared::operator;
 }
 
-const TOKEN: &str = "a token the nodes of this network share";
 /// Long for a proof on a busy machine. Nothing waits for a fixed time.
 const PATIENCE: Duration = Duration::from_secs(180);
 /// What an empty account has to have on L1, and some.
@@ -187,6 +186,8 @@ struct Net {
     tower: String,
     chain: StepChain,
     inst: Root,
+    /// What its nodes send with a message to each other: the token that their files have.
+    bearer: String,
     /// Transactions are told apart by it.
     salts: Cell<u64>,
     _dir: tempfile::TempDir,
@@ -239,7 +240,7 @@ impl Net {
         let made = generate_cluster_configs(&options).unwrap();
         for path in made.committee.iter().chain(&made.provers).chain([&made.sequencer, &made.watchtower, &made.light_client]) {
             let c = RoleConfig::load(path).unwrap();
-            RoleConfig { auth_token: Some(TOKEN.into()), poll_interval_ms: 50, ..c }.save(path).unwrap();
+            RoleConfig { poll_interval_ms: 50, ..c }.save(path).unwrap();
         }
         after(&made);
         let options = LocalnetOptions { program: Some(vault_program()), binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()), ..LocalnetOptions::new(dir.path()) };
@@ -253,7 +254,8 @@ impl Net {
         let chain = m.step_chain().unwrap();
         let url = |s: &str| s.trim_end_matches('/').to_string();
         let (gateway, sequencer, tower) = (url(&m.light_client_url), url(&m.sequencer_url), url(&m.watchtower_urls[0]));
-        Net { gateway, sequencer, tower, l1, inst: chain.instance(), chain, salts: Cell::new(0), of, _dir: dir }
+        let bearer = format!("Bearer {}", RoleConfig::load(of.dir.join("sequencer.toml")).unwrap().auth_token.expect("the nodes have a token"));
+        Net { gateway, sequencer, tower, l1, inst: chain.instance(), chain, bearer, salts: Cell::new(0), of, _dir: dir }
     }
 
     fn m(&self) -> &NetworkManifest {
@@ -360,10 +362,11 @@ impl Net {
         let msg = json!({ "from": PeerId::Client(1), "msg": WireMsg::SampleDa { seq, include_full_data: true } });
         let url = format!("{}/peer", self.m().members[i].endpoint.trim_end_matches('/'));
         let answers = until("a member to serve a batch", || {
-            let headers = [("Content-Type", "application/json"), ("Authorization", &format!("Bearer {TOKEN}")[..])];
+            let headers = [("Content-Type", "application/json"), ("Authorization", &self.bearer[..])];
             let (status, r) = http("POST", &url, &headers, Some(msg.to_string().as_bytes()));
             let v: Value = serde_json::from_reader(r.into_reader()).unwrap();
-            (status == 200).then(|| serde_json::from_value::<Vec<WireMsg>>(v["ok"].clone()).unwrap()).filter(|l| !l.is_empty())
+            assert_eq!(status, 200, "member {i} refuses to serve batch {seq}: {v}");
+            Some(serde_json::from_value::<Vec<WireMsg>>(v["ok"].clone()).unwrap()).filter(|l| !l.is_empty())
         });
         let [WireMsg::PublishDaStrip { header_bytes_hex, cert_wire_hex, availability_wire_hex, data_hex: data, .. }] = &answers[..] else {
             panic!("not one batch: {answers:?}")
@@ -527,9 +530,8 @@ fn the_transport_keeps_its_limits(n: &Net) {
     let error = |r: ureq::Response| serde_json::from_reader::<_, Value>(r.into_reader()).unwrap()["error"].as_str().map(str::to_owned);
     // Strangers, and web pages, do not speak for peers.
     let poll = json!({ "from": PeerId::Prover(0), "msg": WireMsg::PollProverJob { prover_id: 0 } }).to_string();
-    let bearer = format!("Bearer {TOKEN}");
     let (typed, wrong) = (("Content-Type", "application/json"), ("Authorization", "Bearer something else"));
-    for (headers, status) in [(vec![typed], 401), (vec![typed, wrong], 401), (vec![("Authorization", &bearer[..])], 415)] {
+    for (headers, status) in [(vec![typed], 401), (vec![typed, wrong], 401), (vec![("Authorization", &n.bearer[..])], 415)] {
         assert_eq!(http("POST", &format!("{}/peer", n.sequencer), &headers, Some(poll.as_bytes())).0, status);
     }
     let tunnel = json!({ "method": "peer_message", "from": PeerId::Prover(0), "msg": WireMsg::PollProverJob { prover_id: 0 } }).to_string();
@@ -1016,7 +1018,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
     let com = Committee::new(m.handoff().unwrap(), &m.member_pubkeys().unwrap(), m.ticket_bits, &m.member_registrations().unwrap()).unwrap();
     let to_member = |i: usize, msg: &WireMsg| -> Result<Vec<WireMsg>, String> {
         let url = format!("{}/peer", m.members[i].endpoint.trim_end_matches('/'));
-        let headers = [("Content-Type", "application/json"), ("Authorization", &format!("Bearer {TOKEN}")[..])];
+        let headers = [("Content-Type", "application/json"), ("Authorization", &n.bearer[..])];
         let body = json!({ "from": PeerId::Sequencer, "msg": msg }).to_string();
         let (status, r) = http("POST", &url, &headers, Some(body.as_bytes()));
         let v: Value = serde_json::from_reader(r.into_reader()).unwrap();

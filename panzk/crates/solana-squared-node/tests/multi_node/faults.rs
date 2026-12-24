@@ -369,7 +369,7 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
     n.l1.airdrop_rpc(&home, RENT).unwrap();
     let begun = n.see();
     let peer = |url: &str, from: PeerId, msg: &WireMsg| -> Result<Vec<WireMsg>, String> {
-        let headers = [("Content-Type", "application/json"), ("Authorization", &format!("Bearer {TOKEN}")[..])];
+        let headers = [("Content-Type", "application/json"), ("Authorization", &n.bearer[..])];
         let body = json!({ "from": from, "msg": msg }).to_string();
         let (status, r) = http("POST", &format!("{}/peer", url.trim_end_matches('/')), &headers, Some(body.as_bytes()));
         let v: Value = serde_json::from_reader(r.into_reader()).unwrap();
