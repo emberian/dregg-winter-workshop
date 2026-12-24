@@ -80,7 +80,7 @@ BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that has not run
 WIDE_S = 3600                                        # hbox starts a batch this often while heavy gates wait
-ALONE_S = 1800                                       # forge builds the standalone workspaces at most this often: minutes, while requests wait
+ALONE_S = 5400                                       # forge builds the standalone workspaces at most this often: minutes, while requests wait
 FEATURES_S = 4 * 3600                                # gates of a feature set are built this often
 GATES = "scripts/integrator-gates.tsv"
 # No sccache: the targets here are kept, and the box's one sccache server shares a single job limit
