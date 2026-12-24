@@ -451,6 +451,47 @@ fn the_guide_s_client_signs_what_the_node_checks() {
     }
 }
 
+/// The guide's table of acts: a request with the fields of its row, and no other, is one that the node reads, and there is a row for every act.
+#[test]
+fn the_guide_has_the_fields_of_every_act() {
+    let page = include_str!("../../../../docs/guide/trading.md");
+    let table = page.split("## The acts").nth(1).unwrap().split("\n**").next().unwrap();
+    let ticked = |s: &str| s.split('`').skip(1).step_by(2).map(str::to_owned).collect::<Vec<_>>();
+    // A value of a field's kind, by its name.
+    let value = |act: &str, f: &str| match (act, f) {
+        ("basket", "basket") => json!([0, 1]),
+        ("order", "limit") | (_, "lower" | "upper") => json!("1"),
+        (_, "venue" | "book" | "owner_key") => json!([1, 2, 3, 4]),
+        (_, "sell" | "ask") => json!(true),
+        (_, "signatures" | "deposits") => json!(["00"]),
+        (_, "takes") => json!([{ "asset": 1, "leave_hex": "00", "to_hex": "00" }]),
+        ("claims", "of") => json!({ "do": "pay", "market": [1, 2, 3, 4], "spend_hex": "00", "records": [] }),
+        (_, f) if f.ends_with("_hex") => json!("00"),
+        _ => json!(1),
+    };
+    let mut rows = vec![];
+    // The first row is the heading.
+    for row in table.lines().filter(|l| l.starts_with("| `")).skip(1) {
+        let cells: Vec<&str> = row.split('|').collect();
+        let act = ticked(cells[1]).remove(0);
+        let fields = ticked(cells[2]);
+        let mut body = serde_json::Map::from_iter(fields.iter().map(|f| (f.clone(), value(&act, f))));
+        body.insert("act".into(), json!(act));
+        let read: MarketAct = serde_json::from_value(body.into()).unwrap_or_else(|e| panic!("{act}: {e}"));
+        let has = serde_json::to_value(&read).unwrap();
+        for f in &fields {
+            assert!(has.get(f).is_some(), "{act} has no field {f}");
+        }
+        rows.push(act);
+    }
+    // What serde says of an act that there is not names all that there are.
+    let all = serde_json::from_value::<MarketAct>(json!({ "act": "?" })).unwrap_err().to_string();
+    let mut all = ticked(all.split("expected").nth(1).unwrap());
+    rows.sort();
+    all.sort();
+    assert_eq!(rows, all);
+}
+
 /// After eight thousand accounts, six times as many as whole gifts would have been enough for, the next one is still given a hundred times the fee of an
 /// order. The house's quotes are paid from elsewhere.
 #[test]

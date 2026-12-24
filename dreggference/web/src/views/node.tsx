@@ -46,7 +46,7 @@ export function NodePage(p: { chain: Chain }) {
       <Panel title="Address" note="This page reads the network from one node and checks what it says: signatures, data and accounts. A node can still withhold something, such as an account.">
         <Address chain={p.chain} />
         <Facts of={[["Now", up() ? "Answers" : p.chain.link().is === "down" ? (p.chain.link() as { why: string }).why : "Connecting", up() ? "good" : "bad"],
-          ...(s() ? [["Role", s()!.role], ["Batches made by", s()!.producers ? s()!.producers!.list.length + " producers, by stake" : "one sequencer"], ["Certified up to", s()!.certified_seq === null ? "no batch yet" : "batch " + s()!.certified_seq], ["Solana slot", s()!.l1_slot.toLocaleString("en-US")],
+          ...(s() ? [["Role", s()!.role], ["Its program is of", <Commit of={s()!.build ?? "a commit that the node does not name"} />, /^[0-9a-f]{40}$/.test(s()!.build ?? "") ? undefined : "bad"], ["Batches made by", s()!.producers ? s()!.producers!.list.length + " producers, by stake" : "one sequencer"], ["Certified up to", s()!.certified_seq === null ? "no batch yet" : "batch " + s()!.certified_seq], ["Solana slot", s()!.l1_slot.toLocaleString("en-US")],
             ["Solana answered", s()!.l1?.error ?? (s()!.l1?.answered_ms_ago == null ? "not yet" : s()!.l1!.answered_ms_ago + " ms before"), s()!.l1?.error ? "bad" : undefined]] as Fact[] : [])]} />
       </Panel>
       <Show when={s()?.producers}>{of => <ProducersPanel of={of()} />}</Show>

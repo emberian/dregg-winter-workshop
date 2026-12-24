@@ -54,7 +54,7 @@ const reachable = (rpc: string, node: string) => local(rpc) && !local(node) ? no
 
 /** `GET /status` of a node that serves wallets. */
 export type Status = {
-  role: string; epoch: number; certified_seq: number | null; l1_slot: number; shows_settled: boolean;
+  role: string; /** The commit of the node's program, as whoever built it said. A node of before 24 December 2026 has no word of it. */ build?: string; epoch: number; certified_seq: number | null; l1_slot: number; shows_settled: boolean;
   /** What Solana takes a batch on: a proof that it checks, or the word of a quorum of the committee. */
   settled_by?: "proof" | "committee";
   vault: { seq: number; inbox: number; deposits_waiting: number; frozen: boolean; staked: number; bonded: number; convicted: boolean;
