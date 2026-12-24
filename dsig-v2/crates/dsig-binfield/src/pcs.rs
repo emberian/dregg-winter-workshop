@@ -1851,6 +1851,7 @@ fn cache_blocks(columns: Columns<'_>, code: &mut [GF2_64], m: usize, luts: &[[[G
         cols: Vec<GF2_64>,
         /// The columns of one summand of a fold.
         part: Vec<GF2_64>,
+        /// The tile's columns one after another, each in bit-reversed order.
         rev: Vec<GF2_64>,
         a: Vec<GF2_64>,
         b: Vec<GF2_64>,
@@ -1899,12 +1900,23 @@ fn cache_blocks(columns: Columns<'_>, code: &mut [GF2_64], m: usize, luts: &[[[G
         }
         tile::stream_fence();
     });
+    let from: Vec<u32> = (0..rows).map(|q| bit_reverse(q, m - low) as u32).collect();
     let encode = tile::step("bit reversal and the transform's cache blocks", 0, 8 * (word << c), |t, s: &mut Scratch| {
-        for u in 0..8 {
-            for (q, v) in s.rev.iter_mut().enumerate() {
-                *v = s.cols[8 * bit_reverse(q, m - low) + u];
+        // All eight columns in one walk: a line of `cols` is a row of all of them, and the rows are read once.
+        for (q, lines) in from.chunks(8).enumerate() {
+            let mut part = [[GF2_64::ZERO; 8]; 8];
+            for (j, &h) in lines.iter().enumerate() {
+                let line: &[GF2_64; 8] = s.cols[8 * h as usize..][..8].try_into().expect("a line");
+                for u in 0..8 {
+                    part[u][j] = line[u];
+                }
             }
-            fft_cache_block(&s.rev, 0, d, m, low, luts, &mut s.a, &mut s.b);
+            for (rev, part) in s.rev.chunks_exact_mut(rows).zip(&part) {
+                rev[8 * q..][..lines.len()].copy_from_slice(&part[..lines.len()]);
+            }
+        }
+        for (u, rev) in s.rev.chunks_exact(rows).enumerate() {
+            fft_cache_block(rev, 0, d, m, low, luts, &mut s.a, &mut s.b);
             tile::stream_copy(unsafe { cw.range(bit_reverse(8 * t + u, low) << c, 1 << c) }, &s.a);
         }
         tile::stream_fence();
@@ -1912,7 +1924,7 @@ fn cache_blocks(columns: Columns<'_>, code: &mut [GF2_64], m: usize, luts: &[[[G
     let scratch = || Scratch {
         cols: vec![GF2_64::ZERO; 8 * rows],
         part: vec![GF2_64::ZERO; if weights.len() > 1 { 8 * rows } else { 0 }],
-        rev: vec![GF2_64::ZERO; rows],
+        rev: vec![GF2_64::ZERO; 8 * rows],
         a: vec![GF2_64::ZERO; 1 << c],
         b: vec![GF2_64::ZERO; 1 << c],
     };

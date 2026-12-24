@@ -300,19 +300,50 @@ fn words_digest(words: &[u64]) -> [u8; 32] {
     out
 }
 
-/// A 32-byte digest of a word table: [`words_digest`] of each `2^15`-word chunk (in parallel),
-/// then `TurboSHAKE256(len || chunk digests)`. One pass over the table at hashing speed, spread
+/// [`words_digest`] of each of eight equally long runs of words that lie one after another, absorbed side by side.
+#[cfg(feature = "alloc")]
+fn words_digest_x8(words: &[u64]) -> [[u8; 32]; 8] {
+    const RATE_LANES: usize = RATE / 8;
+    let len = words.len() / 8;
+    let mut st: [State; 8] = [[0u64; 25]; 8];
+    let mut absorb = |at: usize, n: usize, last: bool| {
+        for (st, run) in st.iter_mut().zip(words.chunks_exact(len)) {
+            for (lane, &w) in st.iter_mut().zip(&run[at..at + n]) {
+                *lane ^= w;
+            }
+            if last {
+                st[n] ^= DOMAIN_PROVER_RNG as u64;
+                st[RATE_LANES - 1] ^= 0x8000_0000_0000_0000;
+            }
+        }
+        keccak_p12_batch(&mut st);
+    };
+    let blocks = len / RATE_LANES;
+    (0..blocks).for_each(|b| absorb(b * RATE_LANES, RATE_LANES, false));
+    absorb(blocks * RATE_LANES, len % RATE_LANES, true);
+    st.map(|st| {
+        let mut out = [0u8; 32];
+        out.chunks_exact_mut(8).zip(st).for_each(|(o, w)| o.copy_from_slice(&w.to_le_bytes()));
+        out
+    })
+}
+
+/// A 32-byte digest of a word table: [`words_digest`] of each `2^15`-word chunk (eight at a time, and in
+/// parallel), then `TurboSHAKE256(len || chunk digests)`. One pass over the table at hashing speed, spread
 /// over the worker pool.
 #[cfg(feature = "alloc")]
 pub fn table_digest(words: &[u64]) -> [u8; 32] {
     const CHUNK_WORDS: usize = 1 << 15;
-    let chunks = words.len().div_ceil(CHUNK_WORDS);
-    let parts = crate::par::map_range(chunks, 1, |i| {
-        words_digest(&words[i * CHUNK_WORDS..((i + 1) * CHUNK_WORDS).min(words.len())])
+    let (eights, rest) = words.split_at(words.len() - words.len() % (8 * CHUNK_WORDS));
+    let first = crate::par::map_range(eights.len() / (8 * CHUNK_WORDS), 1, |i| {
+        words_digest_x8(&eights[8 * CHUNK_WORDS * i..][..8 * CHUNK_WORDS])
+    });
+    let last = crate::par::map_range(rest.len().div_ceil(CHUNK_WORDS), 1, |i| {
+        words_digest(&rest[CHUNK_WORDS * i..((i + 1) * CHUNK_WORDS).min(rest.len())])
     });
     let mut s = Sponge::new(12);
     s.absorb(&(words.len() as u64).to_le_bytes());
-    for p in &parts {
+    for p in first.as_flattened().iter().chain(&last) {
         s.absorb(p);
     }
     let mut out = [0u8; 32];
@@ -328,7 +359,7 @@ mod tests {
     #[test]
     fn table_digest_is_turboshake_over_chunks_and_bound_streams_separate_witnesses() {
         let mut g = SplitMix64::new(9);
-        for n in [0usize, 1, 16, 17, 18, 1 << 15, (1 << 15) + 5, 3 << 15] {
+        for n in [0usize, 1, 16, 17, 18, 1 << 15, (1 << 15) + 5, 3 << 15, 8 << 15, (17 << 15) + 5] {
             let words: alloc::vec::Vec<u64> = (0..n).map(|_| g.next_u64()).collect();
             let mut cat = (n as u64).to_le_bytes().to_vec();
             for c in words.chunks(1 << 15) {
