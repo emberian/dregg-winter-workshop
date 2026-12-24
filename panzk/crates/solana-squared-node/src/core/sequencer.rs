@@ -53,7 +53,9 @@ use crate::wire::{
     self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key, decode_vote,
     encode_blind_batch, encode_blind_cert, encode_ticket_key, encode_ticket_release,
 };
-use panzk_zkvm::solana_squared::step::fold::{Child, ROOMS as FOLDED};
+use panzk_zkvm::solana_squared::evidence::Proof;
+use panzk_zkvm::solana_squared::step::child::ChildLeg;
+use panzk_zkvm::solana_squared::step::fold::{Child, Told};
 use panzk_zkvm::solana_squared::step::{Root, narrow};
 use panzk_zkvm::solana_squared::Account;
 
@@ -433,6 +435,22 @@ struct Sequenced {
     sent_ms: u64,
     /// The proof by which L1 settles it alone, where the vault takes proofs.
     l1_proof: Option<Vec<u64>>,
+}
+
+impl Sequenced {
+    /// The claims that are legs of ledgers inside, by their places among the batch's, with what shows each.
+    fn inside(&self) -> impl Iterator<Item = (usize, &ChildLeg)> {
+        self.a.proofs.iter().enumerate().filter_map(|(i, p)| if let Proof::Child(l) = p { Some((i, &**l)) } else { None })
+    }
+
+    /// What the batch's proof says once it has taken in the proofs of those: that they are not among its claims.
+    fn told(&self) -> Result<Told, String> {
+        let mut t = self.a.tape.told().map_err(why)?;
+        let inside: Vec<usize> = self.inside().map(|(i, _)| i).collect();
+        let mut at = 0..;
+        t.claims.retain(|_| !at.next().is_some_and(|i| inside.contains(&i)));
+        Ok(t)
+    }
 }
 
 /// A settlement that this node sent to L1.
@@ -2055,7 +2073,7 @@ impl Sequencer {
         let Some(r) = &mut self.roots else { return Ok(all) };
         for (seq, q) in self.behind.iter().filter(|(_, q)| mine(q)) {
             if !r.has(*seq) {
-                r.add(*seq, q.a.header.epoch, q.a.tape.told().map_err(why)?);
+                r.add(*seq, q.a.header.epoch, q.told()?, q.inside().next().is_some());
             }
         }
         // A stranger counts while it has a job: anybody can ask under any number of keys.
@@ -2070,7 +2088,7 @@ impl Sequencer {
 
     /// The job that `t` is for a prover.
     fn job_of(&self, c: &Common, t: &Task) -> Option<ProverJob> {
-        let (L1ExecutionKind::L1ZkProof { room, root }, q) = (&c.manifest.execution, self.behind.get(&t.first())?) else { return Some(self.behind.get(&t.first())?.job.clone()) };
+        let (L1ExecutionKind::L1ZkProof { room, root, .. }, q) = (&c.manifest.execution, self.behind.get(&t.first())?) else { return Some(self.behind.get(&t.first())?.job.clone()) };
         let ProverJob::OffchainStepBatch { job_id, tape_wire_hex, .. } = &q.job else { return None };
         let (tape_wire_hex, seq) = (tape_wire_hex.clone(), t.first());
         // Of a batch no two jobs have one number, and a fold is of its first batch and of how far it goes.
@@ -2078,12 +2096,19 @@ impl Sequencer {
         Some(match *t {
             Task::Committee(_) => q.job.clone(),
             Task::Alone(_) => ProverJob::L1TransparentSpan { job_id: job_id ^ 1, first_seq: seq, last_seq: seq, room_name: room.clone(), tape_wire_hex },
-            Task::Child(_) => ProverJob::Child { job_id: id(1), seq, room_name: FOLDED[1].into(), tape_wire_hex },
-            Task::Fold { first, mid, last } | Task::Root { first, mid, last } => {
-                let is_root = matches!(t, Task::Root { .. });
+            Task::Child(_) => {
+                let inside = q.inside().map(|(at, l)| (at as u32, hex::encode(wire::encode_child_leg(l)))).collect();
+                ProverJob::Child { job_id: id(1), seq, room_name: super::SPAN_ROOM.into(), tape_wire_hex, inside }
+            }
+            Task::Fold { first, mid, last } => {
                 let Halves(of) = self.roots.as_ref()?.halves(t)?;
                 let halves = of.map(|(told, child)| (wire::encode_told(told), child.to_bytes()));
-                ProverJob::Fold { job_id: id(2 * (last + 1) * (1 << 20) + 2 * mid + u64::from(is_root)), first_seq: first, mid_seq: mid, last_seq: last, root_key: root.clone().filter(|_| is_root), halves }
+                ProverJob::Fold { job_id: id(2 * (last + 1) * (1 << 20) + 2 * mid), first_seq: first, mid_seq: mid, last_seq: last, halves }
+            }
+            Task::Root { first, last } => {
+                let (told, child) = self.roots.as_ref()?.whole(t)?;
+                let (told_hex, span_hex) = (hex::encode(wire::encode_told(told)), hex::encode(child.to_bytes()));
+                ProverJob::Root { job_id: id(2 * (last + 1) * (1 << 20) + 1), first_seq: first, last_seq: last, root_key: root.clone()?, told_hex, span_hex }
             }
         })
     }
@@ -2189,8 +2214,10 @@ impl Sequencer {
                 Ok(out)
             }
             ProverOutput::L1TransparentSpan { first_seq: first, last_seq: last, key_hex, proof_words, .. } => {
-                let root = self.roots.as_ref().and_then(|r| r.wants_root(first, last));
-                let t = if first == last { Task::Alone(first) } else if let Some(t) = root { t } else { return Ok(vec![]) };
+                // A batch may settle by a root of its own, and which of the two a proof is its key says.
+                let of_roots = super::root_key().is_ok_and(|k| key_hex == hex::encode(crate::l1::sealed_key_digest(&k[0])));
+                let root = self.roots.as_ref().filter(|_| of_roots).and_then(|r| r.wants_root(first, last));
+                let t = if let Some(t) = root { t } else if first == last && !of_roots { Task::Alone(first) } else { return Ok(vec![]) };
                 if matches!(t, Task::Alone(_)) && self.behind.get(&first).is_none_or(|q| q.l1_proof.is_some()) {
                     return Ok(vec![]);
                 }
@@ -2223,7 +2250,7 @@ impl Sequencer {
                 // A proof that came too late is no fault.
                 let Some(told) = self.roots.as_ref().and_then(|r| r.says(&t)) else { return Ok(vec![]) };
                 self.takes_from(&t, by)?;
-                let read = super::folding().and_then(|(keys, _)| Child::read(&child, keys, &told).ok_or_else(|| "not a proof that is folded".into()));
+                let read = super::tree_keys().and_then(|keys| Child::read(&child, &keys, &told).ok_or_else(|| "not a proof that is folded".into()));
                 let good = read.and_then(|c| c.holds().map(|()| c));
                 checked::none_waits()?;
                 match good {

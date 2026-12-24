@@ -693,7 +693,7 @@ fn claim(by: &Payer, seq: u64, from: Option<String>) -> Result<(), String> {
 pub(crate) fn paid_by(node: &str, seq: u64) -> Result<(Header, Vec<Exit>, Vec<([u8; 32], Held)>), String> {
     let b = ask(&format!("{node}/light/batch/{seq}"), None, LOOK)?;
     let bytes = |name: &str| hex::decode(b[name].as_str().unwrap_or("")).map_err(|e| format!("{name}: {e}"));
-    let header = Header::from_bytes(&bytes("header_hex")?.try_into().map_err(|_| "not a header")?);
+    let header = crate::wire::read_header(&bytes("header_hex")?)?;
     let data = bytes("data_hex")?;
     let no = "not a batch's data";
     Ok((header, flows_of(&data).ok_or(no)?.1, accounts_of(&data).ok_or(no)?.into_iter().collect()))
@@ -1100,7 +1100,8 @@ fn escape_below(
             // The account's own name tells its run from the payer's others.
             let salt = dg(&name_along(&m.vault_address()?, &[way, &[at]].concat()))[0];
             // One secret makes other keys in each ledger, as in the network's own.
-            let keys = Holder::load(f, &dg(&name_along(&m.vault_address()?, way)))?.keys(a.as_vk().ok_or("not an account of a key")?)?;
+            let inst = way.iter().fold(m.step_chain()?, |of, k| panzk_zkvm::solana_squared::step::child::below(&of, &key_of(k))).instance();
+            let keys = Holder::load(f, &inst)?.keys(a.as_vk().ok_or("not an account of a key")?)?;
             (wind_out::ONE_TIME, None, Some(l1.record_onetime_escape_consent(salt, &key, &keys, recipient, way)?))
         }
     };

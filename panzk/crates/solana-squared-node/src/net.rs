@@ -1307,7 +1307,7 @@ impl Server {
                 };
             }
             if let Some(p) = path.strip_prefix("/ledger/") {
-                return match p.split('/').take(crate::below::MOST_PROOFS + 1).map(root_of_hex).collect() {
+                return match p.split('/').take(dsig_solana_wire::wind_out::MAX_WAY + 1).map(root_of_hex).collect() {
                     Ok(path) => self.asked(RpcRequest::GetLedger { path }).await,
                     Err(e) => bad(e),
                 };
@@ -1776,36 +1776,17 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
 
     // What provers outside have earned, and their pay.
     if (provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0 {
-        let mut till = crate::till::Till::open(&cfg.wal_dir.join("provers"))?;
+        let till = crate::till::Till::open(&cfg.wal_dir.join("provers"))?;
         let (payer, m) = (cfg.payer_key_file.clone(), manifest.clone());
         thread("ssq-till", &ended_tx, move || {
             let mut client = None;
-            loop {
-                match till_rx.recv_timeout(Duration::from_secs(5)) {
-                    Ok((who, lamports)) => {
-                        // A disk that does not take what somebody has earned ends the node, as it does with the log.
-                        if let Err(e) = till.earns(who, lamports) {
-                            eprintln!("[{}] {e}", role.as_str());
-                            return;
-                        }
-                        continue;
-                    }
-                    Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
-                    Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-                }
-                let paid = match &client {
-                    Some(l1) => till.pay(l1),
-                    None => SolanaRpcL1Client::from_manifest(&m, payer.as_deref(), None).map(|l1| {
-                        client = Some(l1);
-                        0
-                    }),
-                };
-                match paid {
-                    Ok(0) => {}
-                    Ok(n) => println!("provers are paid {n} lamports"),
-                    Err(e) => eprintln!("[{}] {e}", role.as_str()),
-                }
-            }
+            till.run(&till_rx, role.as_str(), |till| match &client {
+                Some(l1) => till.pay(l1),
+                None => SolanaRpcL1Client::from_manifest(&m, payer.as_deref(), None).map(|l1| {
+                    client = Some(l1);
+                    0
+                }),
+            });
         })?;
     }
 

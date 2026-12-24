@@ -55,7 +55,7 @@ pub(super) struct Worker {
 
 fn job_id(j: &ProverJob) -> u64 {
     match j {
-        ProverJob::OffchainStepBatch { job_id, .. } | ProverJob::L1TransparentSpan { job_id, .. } | ProverJob::PermissionlessDaFallback { job_id, .. } | ProverJob::Child { job_id, .. } | ProverJob::Fold { job_id, .. } => *job_id,
+        ProverJob::OffchainStepBatch { job_id, .. } | ProverJob::L1TransparentSpan { job_id, .. } | ProverJob::PermissionlessDaFallback { job_id, .. } | ProverJob::Child { job_id, .. } | ProverJob::Fold { job_id, .. } | ProverJob::Root { job_id, .. } => *job_id,
     }
 }
 

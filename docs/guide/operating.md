@@ -60,7 +60,7 @@ solana-squared journey --dir <dir> --payer-key <dir>/keys/payer.key
 
 Back up `<dir>/keys` after step 2: nothing makes these keys again. The committee's `committee-<i>.master.key` files are different. Once a member has handed over, every copy of its file has to be gone too: [why](consensus.md#keys-that-forget).
 
-Away from a checkout, `SSQ_L1_DIR` names the directory of the verifier that the proofs' key is made of (`panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1`). Beside that directory, and by the same names as in the checkout, it needs `verifier/*/verifier.desc` and `solana_squared_root.semstate`, with which proofs of batches that wait are folded: a sequencer and a prover do not start without them. `deploy-systemd` and `scripts/release-node` bring them along.
+Away from a checkout, `SSQ_L1_DIR` names the directory of the verifier that the proofs' key is made of (`panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1`). Beside that directory, and by the same names as in the checkout, it needs `verifier/*/verifier.desc` and `solana_squared_closing_root.semstate`, with which proofs of batches that wait are folded: a sequencer and a prover do not start without them. `deploy-systemd` and `scripts/release-node` bring them along.
 
 ## Check a node before it starts
 

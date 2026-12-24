@@ -2,7 +2,7 @@
 //! The rule on a clock of its own: L1 and provers that take as long as [`Pace`] says. The proofs are of nothing, so what a proof is checked for is not asked here.
 
 use super::*;
-use panzk_zkvm::solana_squared::step::fold::{Keys, ROOMS};
+use panzk_zkvm::solana_squared::step::fold::ROOMS;
 use dsig_solana_wire::bridge_vault::MOST_AT_ONCE;
 use dsig_solana_wire::ledger_run::Crossing;
 
@@ -20,12 +20,6 @@ fn child() -> Child {
         b.prove_child(ROOMS[0], [1; 32]).unwrap().0
     })
     .clone()
-}
-
-#[test]
-fn the_keys_are_of_the_rooms() {
-    assert_eq!(ROOMS.len() + 1, 3, "a fold's lanes for keys");
-    let _: fn(&std::path::Path) -> Result<Keys, String> = Keys::read;
 }
 
 /// What is copied to a machine that has no checkout ([`fold::files`]) is all that folds need, and a node that has not all of it is told so before a batch waits.
@@ -73,7 +67,7 @@ impl World {
     }
 
     fn come(&mut self) {
-        self.roots.add(self.made, 0, told(self.made, self.exits));
+        self.roots.add(self.made, 0, told(self.made, self.exits), false);
         self.came.push(self.now);
         self.made += 1;
     }
@@ -177,7 +171,7 @@ fn a_root_that_nobody_can_make_stops_nobody() {
     let pace = Pace::default();
     println!("600 batches in {} s without a root", w.now / 1_000);
     assert_eq!(w.settlements, vec![1; 600]);
-    assert!(w.now < 600 * pace.settles * 5 / 4 + 5 * pace.of(&Task::Root { first: 0, mid: 1, last: 1 }), "{} ms", w.now);
+    assert!(w.now < 600 * pace.settles * 5 / 4 + 5 * pace.of(&Task::Root { first: 0, last: 1 }), "{} ms", w.now);
     // And when there is somebody who can, they are made again.
     w.rootless = false;
     w.run(500, 2_400, |_| false);
@@ -212,7 +206,7 @@ fn a_settlement_has_room_for_what_it_pays() {
 #[test]
 fn a_fold_is_taken_apart() {
     let mut r = Roots::new(MOST_AT_ONCE);
-    (0..4).for_each(|n| r.add(n, u64::from(n > 2), told(n, 0)));
+    (0..4).for_each(|n| r.add(n, u64::from(n > 2), told(n, 0), false));
     r.batches.values_mut().for_each(|b| b.how = How::Joined);
     (0..4).for_each(|n| r.take(&Task::Child(n), child()));
     assert!(r.says(&Task::Fold { first: 2, mid: 3, last: 3 }).is_none(), "of two epochs");
@@ -224,4 +218,30 @@ fn a_fold_is_taken_apart() {
     assert_eq!(r.parts.len(), 2, "a proof that comes twice is nothing new");
     r.settled(1);
     assert_eq!(r.parts.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+}
+
+/// A batch in which a ledger inside settled has a root of its own when it comes alone, and is never proved for L1 in another way, however long that takes and though L1 refuses it; its neighbours settle as they would.
+#[test]
+fn a_batch_with_a_ledger_inside_settles_by_a_root() {
+    let mut r = Roots::new(MOST_AT_ONCE);
+    let at = |next| L1 { next, busy_ms: 0 };
+    r.add(0, 0, told(0, 0), true);
+    let never = |r: &mut Roots, now| {
+        let l = r.plan(now, at(0), 4, 0, &[], |_| false);
+        assert!(!l.contains(&Task::Alone(0)), "{l:?}");
+        l
+    };
+    assert_eq!(never(&mut r, 0), [Task::Child(0)]);
+    r.take(&Task::Child(0), child());
+    let root = Task::Root { first: 0, last: 0 };
+    assert_eq!(never(&mut r, 100), [root]);
+    assert_eq!(r.wants_root(0, 0), Some(root));
+    r.take_root(&root, vec![7]);
+    assert_eq!(r.ready(0).map(|r| (r.last, r.words.to_vec())), Some((0, vec![7])));
+    // The one after it comes while L1 has the first: alone.
+    r.add(1, 0, told(1, 0), false);
+    assert_eq!(r.plan(200, L1 { next: 1, busy_ms: 500 }, 4, 0, &[], |_| false), [Task::Alone(1)]);
+    // Refused, it is tried again by another root.
+    r.give_up(0);
+    assert_eq!(never(&mut r, 300)[0], root);
 }

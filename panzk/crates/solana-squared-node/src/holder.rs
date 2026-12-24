@@ -172,6 +172,11 @@ impl Turn {
         Ok(hex::encode(self.keys.sign(self.nonce, leg).ok_or("a nonce of another key")?.to_bytes()))
     }
 
+    /// The next key, and the signature of the change to it, if one is due.
+    pub fn change(&self) -> Option<(Root, &str)> {
+        self.change.as_deref().map(|auth| (self.keys.vk(), auth))
+    }
+
     /// `action`, which this turn signed, and before it the change of key if one is due.
     pub fn then(self, action: MempoolAction) -> MempoolAction {
         match self.change {

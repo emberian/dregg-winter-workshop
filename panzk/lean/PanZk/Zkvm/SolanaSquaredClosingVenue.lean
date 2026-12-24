@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredClosingSound
+import PanZk.Zkvm.SolanaSquaredClosingTree
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 import PanZk.Zkvm.ProofFission.Sound
 
@@ -7,6 +7,8 @@ import PanZk.Zkvm.ProofFission.Sound
 # The account of a market in a closed batch
 
 * `provenKey_is_not_one`: a key that names programs is no key of one-time signatures, whoever made it and whatever it put in the list.
+* `ledgerKey_is_not_one`, `ledgerKey_inj`, `ledgerKey_is_no_program`: the same of the key of a ledger inside another, which is of one list of keys, and is no program's.
+* `a_ledgers_leg_is_its_own`: so the verifiers that a proof stands for take a leg of a ledger's account from that ledger alone: its account moves by what the ledger did, and nobody else moves it.
 * `provenKey_inj`: such a key is of one list of names, one block of terms and one asset.
 * `pool_leg`: a constant-product pool's account under the key of its book's proofs moves as its orders make it: a leg that is shown under that key takes the
   pool under the commitment before to the pool that the filled orders leave, and moves the difference of what the two hold.
@@ -23,21 +25,21 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked}
 
-/-- **A key that names programs is no key of one.** A one-time signature under it shows a block that was asked whose digest is one of three blocks that
-nothing is the digest of but by chance: the block its chain starts at, the block of its tail, or the number of a generation. -/
-theorem provenKey_is_not_one (nb : ¬ Book.Broken H Q) {names terms : Dg} {asset : Word} (hq : ChainIn H Q (provenHead asset) (provenBlocks names terms))
-    {j : Nat} {m : Dg} {s : Sig} {path : List Dg} (h : SigOk H Q (provenKey H names terms asset) j m s path) :
-    ∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = provenHead asset ∨ H a b = genOf j) := by
+/-- A key whose digest starts at the block `head` and ends in as many blocks `provenTail` as a tree of one-time keys has levels is no key of one-time signatures, whatever is between. A one-time signature
+under it shows a block that was asked whose digest is one of three blocks that nothing is the digest of but by chance: the block its chain starts at, the block of its tail, or the number of a generation. -/
+theorem tailed_is_not_one (nb : ¬ Book.Broken H Q) {head : Dg} (hh : head.a ≠ 0#64) {mid : List Dg} (hq : ChainIn H Q head (mid ++ List.replicate keyDepth provenTail))
+    {j : Nat} {m : Dg} {s : Sig} {path : List Dg} (h : SigOk H Q (chainFrom H head (mid ++ List.replicate keyDepth provenTail)) j m s path) :
+    ∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = head ∨ H a b = genOf j) := by
   obtain ⟨len, plen, _, _, _, hin, up⟩ := h
   have hE : (ends H s.shown (salted H m s.salt)).length = sigChains := by rw [ends_length, len]
   generalize ends H s.shown (salted H m s.salt) = E at hin up hE
   obtain ⟨hk, ht⟩ := ChainIn.append.1 hq
-  rw [provenKey, provenBlocks, chainFrom_append, ← plen] at up
+  rw [chainFrom_append, ← plen] at up
   rw [← plen] at ht
   rcases path_in_tail nb path ht up with e | e | ⟨a, b, q, e⟩
   · rcases comb_inj nb E.length (Nat.le_refl _) hin hk e with ⟨z, _⟩ | ⟨a, b, q, e | e⟩
-    · have z' : (0#64 : Word) = 18#64 := congrArg Dg.a z
-      exact absurd z' (by decide)
+    · have z' : (0#64 : Word) = head.a := congrArg Dg.a z
+      exact absurd z'.symm hh
     · exact ⟨a, b, q, .inr (.inr e)⟩
     · exact ⟨a, b, q, .inr (.inl e)⟩
   · rcases List.eq_nil_or_concat E with rfl | ⟨E', x, rfl⟩
@@ -46,6 +48,18 @@ theorem provenKey_is_not_one (nb : ¬ Book.Broken H Q) {names terms : Dg} {asset
       simp only [chainFrom_append] at e
       exact ⟨_, _, (ChainIn.append.1 hin).2.1, .inl e⟩
   · exact ⟨a, b, q, .inl e⟩
+
+/-- **A key that names programs is no key of one.** -/
+theorem provenKey_is_not_one (nb : ¬ Book.Broken H Q) {names terms : Dg} {asset : Word} (hq : ChainIn H Q (provenHead asset) (provenBlocks names terms))
+    {j : Nat} {m : Dg} {s : Sig} {path : List Dg} (h : SigOk H Q (provenKey H names terms asset) j m s path) :
+    ∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = provenHead asset ∨ H a b = genOf j) :=
+  tailed_is_not_one nb (by decide : (18#64 : Word) ≠ 0#64) hq h
+
+/-- **Nobody signs for a ledger**: the key of a ledger's account is no key of one-time signatures, whoever made it. -/
+theorem ledgerKey_is_not_one (nb : ¬ Book.Broken H Q) {program keys : Dg} (hq : ChainIn H Q ledgerHead (ledgerBlocks program keys))
+    {j : Nat} {m : Dg} {s : Sig} {path : List Dg} (h : SigOk H Q (ledgerKey H program keys) j m s path) :
+    ∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = ledgerHead ∨ H a b = genOf j) :=
+  tailed_is_not_one nb (by decide) hq h
 
 /-- Two chains of one length with one digest have one start and the same blocks. -/
 theorem chainFrom_inj (nb : ¬ Book.Broken H Q) : ∀ {l m : List Dg} {x y : Dg}, l.length = m.length → ChainIn H Q x l → ChainIn H Q y m →
@@ -65,6 +79,40 @@ theorem provenKey_inj (nb : ¬ Book.Broken H Q) {l l' : List Dg} {terms terms' :
   simp only [provenBlocks, List.cons_append, List.nil_append, List.cons.injEq, and_true] at e₂
   simp only [provenHead, Dg.mk.injEq, and_true, true_and] at e₁
   exact ⟨chain_eq nb hl hl' e₂.1, e₂.2, e₁⟩
+
+/-- **A ledger's key is of one program and one list of keys**, and so its account's legs are shown by proofs of one kind of tree alone. -/
+theorem ledgerKey_inj (nb : ¬ Book.Broken H Q) {p p' k k' : Dg} (h : ChainIn H Q ledgerHead (ledgerBlocks p k)) (h' : ChainIn H Q ledgerHead (ledgerBlocks p' k'))
+    (e : ledgerKey H p k = ledgerKey H p' k') : p = p' ∧ k = k' := by
+  obtain ⟨_, e⟩ := chainFrom_inj nb (by simp [ledgerBlocks]) h h' e
+  simp only [ledgerBlocks, List.cons_append, List.nil_append, List.cons.injEq, and_true] at e
+  exact e
+
+/-- It is not the key of an account that a program's proofs move, whatever that key's maker put in it. -/
+theorem ledgerKey_is_no_program (nb : ¬ Book.Broken H Q) {p k names terms : Dg} {a : Word} (h : ChainIn H Q ledgerHead (ledgerBlocks p k))
+    (h' : ChainIn H Q (provenHead a) (provenBlocks names terms)) : ledgerKey H p k ≠ provenKey H names terms a := fun e =>
+  absurd (congrArg Dg.a (chainFrom_inj nb (by simp [ledgerBlocks, provenBlocks]) h h' e).1) (by decide : (20#64 : Word) ≠ 18#64)
+
+/-- **A leg of a ledger's account is its own.** Whoever holds one proof that leaves nothing knows that each leg of the account of a ledger inside, which has the key `ledgerKey`, is of what that ledger did: from the root that it
+was at to the one it is at, with what it took in less what it paid. No one-time key signs such a leg and no program's proof shows it, but by a digest that is one of three blocks. -/
+theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Prop} {inst p k : Dg} (hk : ChainIn H Q ledgerHead (ledgerBlocks p k)) {st : LegStatement}
+    (h : (insideBackend H Q Says inst).leg (wide (ledgerKey H p k)) st () = true) :
+    (∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = ledgerHead ∨ ∃ j, H a b = genOf j)) ∨
+      ∃ g program b, wide (ledgerKey H p k) = wide (ledgerVk H program g.code) ∧ st = g.states H b ∧ LegFits H id inst g b ∧ g.gain.toInt = total' b.ds - total' b.es ∧ b.inst = chain H (childOf inst g.key) ∧
+        Runs H Q Says b.inst b.pre b.post (b.n :: (Dg.zero.words ++ ((chain H (inBlocks b.ds)).words ++ (chain H (outBlocks b.es)).words))) := by
+  have one : ∀ {j : Nat} {m : Dg} {s : Sig} {path : List Dg}, SigOk H Q (ledgerKey H p k) j m s path → ∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = ledgerHead ∨ ∃ j, H a b = genOf j) := fun o => by
+    obtain ⟨a, b, q, e | e | e⟩ := ledgerKey_is_not_one nb hk o
+    · exact ⟨a, b, q, .inl e⟩
+    · exact ⟨a, b, q, .inr (.inl e)⟩
+    · exact ⟨a, b, q, .inr (.inr ⟨_, e⟩)⟩
+  rcases inside_covered h with h | h
+  · left
+    classical
+    obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, _, ⟨ps, path, o⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩⟩ := of_decide_eq_true h
+    · exact one (wide_inj ev ▸ o)
+    · exact absurd ((wide_inj ev).trans e) (ledgerKey_is_no_program nb hk hc)
+    · obtain ⟨s, path, o'⟩ := good.signed
+      exact one ((wide_inj ev).trans e ▸ o')
+  · exact .inr h
 
 /-- What a proof of the constant-product pool's book states, by the words of its out record: the book took the orders its outputs name (`cpmmFissionBook_sound`). -/
 def PoolSays (H : Comp) (Q : Asked) (S : Nat → Word) : Prop :=
@@ -105,6 +153,6 @@ theorem orders_are_filled (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word
   simp only [List.map_map] at f
   exact f
 
-#assert_std_axioms provenKey_is_not_one chainFrom_inj provenKey_inj pool_leg orders_are_filled
+#assert_std_axioms tailed_is_not_one provenKey_is_not_one ledgerKey_is_not_one chainFrom_inj provenKey_inj ledgerKey_inj ledgerKey_is_no_program a_ledgers_leg_is_its_own pool_leg orders_are_filled
 
 end PanZk.Zkvm.SolanaSquared.Closing

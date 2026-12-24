@@ -80,7 +80,7 @@ impl Prover {
 }
 
 /// What L1 settled so far: of each settlement its first batch and its last, and its compute units.
-fn settlements(e: &Events) -> Vec<(u64, u64, u64)> {
+pub(super) fn settlements(e: &Events) -> Vec<(u64, u64, u64)> {
     e.seen.lock().unwrap().iter().filter_map(|e| if let WsEvent::BatchSettledOnL1 { first_seq, seq, units, .. } = e { Some((*first_seq, *seq, *units)) } else { None }).collect()
 }
 

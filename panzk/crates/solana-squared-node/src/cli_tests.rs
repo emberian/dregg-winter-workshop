@@ -325,6 +325,17 @@ fn guide_commands_are_this_programs() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Whoever follows the public network by the guide builds a version that reads its batches: this one, or the commit that the page names. A change of the header
+/// that leaves the public network behind has to say so there, and a new public network has its length here.
+#[test]
+fn the_guide_names_a_version_that_reads_the_public_networks_batches() {
+    /// Half the length of `header_hex` in `https://solsqrd.dregg.pro/node/light/batch/0`, on 24 December 2026.
+    const PUBLIC: usize = 410;
+    let page = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/guide/following.md")).unwrap();
+    let ours = crate::wire::read_header(&[0; PUBLIC]);
+    assert_eq!(ours.is_err(), page.contains("git checkout "), "this version and the public network's batches: {:?}", ours.err());
+}
+
 /// The page of the local network has every flag of `localnet up`.
 #[test]
 fn guide_has_every_flag_of_a_local_network() {

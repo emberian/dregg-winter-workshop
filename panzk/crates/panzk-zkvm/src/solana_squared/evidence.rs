@@ -66,6 +66,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
@@ -475,7 +476,7 @@ pub enum Proof {
     Collection(Box<CollectionLeg>),
     /// A batch of a child ledger of private programs.
     PrivateStep(Box<PrivateLeg>),
-    /// A batch of a child ledger under keys, by the proof of it that L1 checks.
+    /// The leg of a ledger inside this one, by the proof of what it did.
     Child(Box<ChildLeg>),
     /// A move of what a party gives in a step across instances.
     Lane(Box<LaneLeg>),
@@ -579,6 +580,9 @@ impl StepChain {
 
     /// The instance's name in what its accounts' owners sign.
     pub fn instance(&self) -> Root {
+        if let (Some(name), None, None) = (child::name_of(&self.id), &self.solana, &self.floors) {
+            return name;
+        }
         let mut id = self.id;
         if let Some(chain) = &self.solana {
             id = digest50(b"solana-squared.step-solana/v1", &[&id, chain]);
@@ -1385,8 +1389,8 @@ pub struct World {
     pub checkers: BTreeMap<Digest, Checker>,
     /// The instances whose batches are one proof.
     pub steps: BTreeMap<Digest, StepChain>,
-    /// The keys by which L1 checks proofs of batches.
-    pub l1_keys: child::L1Keys,
+    /// The keys of the proofs that show what ledgers inside a ledger did ([`child`]).
+    pub tree: Option<Arc<super::step::fold::Keys>>,
     /// The wallets' device keys.
     pub devices: DeviceKeys,
     /// The language models gates ask, by their commitments.

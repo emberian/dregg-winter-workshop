@@ -3,7 +3,9 @@
 //!
 //! L1 takes settlements one after another, and each costs the same whatever it settles. While it keeps up, a batch settles by itself: its proof is made at once and nothing is sooner. When more batches
 //! come than L1 takes, those that would wait are *joined*. Each is proved as it comes, a prover folds two proofs that lie beside each other into one whenever there are two, and a *root* over the
-//! first two that are left when L1 comes to them settles all that is under them.
+//! first that is left when L1 comes to it settles all that is under it.
+//!
+//! A batch in which a ledger inside this one settled is always joined: its proof takes in that ledger's ([`super::prove_span`]), and L1 has no other way to know of it. So a root may be of one batch.
 //!
 //! **The rule** ([`Roots::plan`]) has no setting. This node measures how long a settlement takes, and each kind of proof, and asks of a batch which way settles it sooner:
 //! * alone, L1 comes to it after everything before it;
@@ -12,7 +14,7 @@
 //! A root is begun when L1 will need it by the time it is made, so that it has as much under it as could be folded until then. If L1 is about to wait for a batch that nothing is ready for, that one is
 //! proved alone after all: a batch that is late, or a prover that is gone, holds up nobody else for longer than a proof.
 //!
-//! What has been folded keeps the proofs that it was made of until L1 has settled them. So a fold can be taken apart when its first batch settled by itself, and a root needs no more than two batches.
+//! What has been folded keeps the proofs that it was made of until L1 has settled them. So a fold can be taken apart when its first batch settled by itself.
 //!
 //! Every proof is of what this node knows the batches to have done ([`Told`]), and was checked before it comes here. Nothing here is on the disk: after a restart the batches that L1 waits for are proved
 //! again.
@@ -33,8 +35,8 @@ pub enum Task {
     Child(u64),
     /// One proof of the batches `first` to `mid - 1` and of `mid` to `last`, whose proofs there are.
     Fold { first: u64, mid: u64, last: u64 },
-    /// The same as a proof that L1 checks.
-    Root { first: u64, mid: u64, last: u64 },
+    /// The proof of the batches `first` to `last`, whose proof there is, as one that L1 checks.
+    Root { first: u64, last: u64 },
 }
 
 impl Task {
@@ -99,7 +101,7 @@ impl Pace {
         self.proofs[4]
     }
 
-    /// From a batch's tape to a root over it and another two.
+    /// From a batch's tape to a root over it and another.
     fn together(&self) -> u64 {
         self.proofs[2] + self.proofs[3] + self.proofs[4]
     }
@@ -116,6 +118,8 @@ enum How {
 struct Batch {
     told: Told,
     epoch: u64,
+    /// Whether a ledger inside settled in it.
+    inside: bool,
     how: How,
 }
 
@@ -147,10 +151,7 @@ impl Part {
 
 /// A root that is made, or that waits for L1.
 struct Root {
-    first: u64,
-    last: u64,
-    parts: [Part; 2],
-    told: Told,
+    part: Part,
     since_ms: u64,
     words: Option<Arc<Vec<u64>>>,
 }
@@ -162,7 +163,7 @@ pub struct Ready<'a> {
     pub words: &'a Arc<Vec<u64>>,
 }
 
-/// What a prover of [`Task::Fold`] or [`Task::Root`] is given: two proofs and what they say.
+/// What a prover of [`Task::Fold`] is given: two proofs and what they say.
 pub struct Halves<'a>(pub [(&'a Told, &'a Child); 2]);
 
 pub struct Roots {
@@ -199,9 +200,9 @@ impl Roots {
         Roots { pace: Pace::default(), most: most as u64, batches: BTreeMap::new(), parts: BTreeMap::new(), roots: vec![], rests_until_ms: 0 }
     }
 
-    /// The batch `seq`, of the committee's epoch `epoch`, is to be settled.
-    pub fn add(&mut self, seq: u64, epoch: u64, told: Told) {
-        self.batches.entry(seq).or_insert(Batch { told, epoch, how: How::Open });
+    /// The batch `seq`, of the committee's epoch `epoch`, is to be settled. `told` is what its proof says, and `inside` whether that has taken in what a ledger inside did.
+    pub fn add(&mut self, seq: u64, epoch: u64, told: Told, inside: bool) {
+        self.batches.entry(seq).or_insert(Batch { told, epoch, inside, how: How::Open });
     }
 
     /// L1 has settled the batches before `next`. What was folded of them and of others is taken apart.
@@ -210,7 +211,7 @@ impl Roots {
         while let Some(p) = self.parts.first_entry().filter(|p| *p.key() < next).map(|p| p.remove()) {
             self.apart(p, |n| n >= next);
         }
-        self.roots.retain(|r| r.first >= next);
+        self.roots.retain(|r| r.part.first >= next);
     }
 
     /// Put back those of the proofs under `p` whose batches are all to be kept.
@@ -228,12 +229,15 @@ impl Roots {
 
     /// Whether the batch `seq` is under a root.
     fn is_under(&self, seq: u64) -> bool {
-        self.roots.iter().any(|r| (r.first..=r.last).contains(&seq))
+        self.roots.iter().any(|r| (r.part.first..=r.part.last).contains(&seq))
     }
 
-    /// Prove the batch `seq` alone after all.
+    /// Prove the batch `seq` alone after all, if that is a way for it.
     fn leave(&mut self, seq: u64) {
         if let Some(b) = self.batches.get_mut(&seq) {
+            if b.inside {
+                return;
+            }
             b.how = How::Alone;
         }
         if let Some(first) = self.part_with(seq).map(|p| p.first)
@@ -246,7 +250,7 @@ impl Roots {
     /// Decide what is still open at `now`, when `provers` ask for work and have `ahead_ms` of it before them, and say what is to be proved, the first of it first. `alone`: whether there is the proof
     /// by which a batch settles alone; `busy`: what provers have in hand.
     pub fn plan(&mut self, now_ms: u64, l1: L1, provers: u64, ahead_ms: u64, busy: &[Task], alone: impl Fn(u64) -> bool) -> Vec<Task> {
-        if let Some((first, lost)) = self.making().map(|r| (r.first, now_ms.saturating_sub(r.since_ms))).filter(|r| r.1 > PATIENCE * self.pace.root()) {
+        if let Some((first, lost)) = self.making().map(|r| (r.part.first, now_ms.saturating_sub(r.since_ms))).filter(|r| r.1 > PATIENCE * self.pace.root()) {
             self.missed(now_ms, first, lost);
         }
         let folds = self.most > 1 && now_ms >= self.rests_until_ms;
@@ -257,9 +261,9 @@ impl Roots {
         let mut joined = false;
         let end = self.batches.last_key_value().map_or(l1.next, |b| b.0 + 1);
         while seq < end {
-            if let Some(r) = self.roots.iter().find(|r| r.first == seq) {
+            if let Some(r) = self.roots.iter().find(|r| r.part.first == seq) {
                 let left = if r.words.is_some() { 0 } else { pace.root().saturating_sub(now_ms.saturating_sub(r.since_ms)) };
-                (at, seq, joined) = (at.max(left) + pace.settles, r.last + 1, false);
+                (at, seq, joined) = (at.max(left) + pace.settles, r.part.last + 1, false);
                 continue;
             }
             // Another producer's, which sees to it.
@@ -268,7 +272,7 @@ impl Roots {
                 continue;
             };
             if b.how == How::Open {
-                b.how = if folds && (joined || at > ahead_ms / provers + pace.together()) { How::Joined } else { How::Alone };
+                b.how = if b.inside || folds && (joined || at > ahead_ms / provers + pace.together()) { How::Joined } else { How::Alone };
             }
             if b.how == How::Joined {
                 if !joined {
@@ -283,10 +287,10 @@ impl Roots {
         }
 
         if let Some((first, at)) = front.filter(|_| self.making().is_none()) {
-            self.begin(now_ms, first, at);
+            self.begin(now_ms, first, at, busy);
         }
         if let Some(r) = self.making() {
-            tasks.push(Task::Root { first: r.first, mid: r.parts[1].first, last: r.last });
+            tasks.push(Task::Root { first: r.part.first, last: r.part.last });
         }
         for seq in l1.next..end {
             match self.batches.get(&seq).map_or(How::Open, |b| b.how) {
@@ -314,29 +318,24 @@ impl Roots {
     }
 
     /// Begin the root at the batch `first`, if it is time: L1 comes to that in `at` milliseconds. Or give that batch up to be proved alone, when L1 would wait and nothing is there.
-    fn begin(&mut self, now_ms: u64, first: u64, at: u64) {
+    fn begin(&mut self, now_ms: u64, first: u64, at: u64, busy: &[Task]) {
         let pace = self.pace;
         if at > pace.root() {
             return;
         }
-        let two = || -> Option<[Part; 2]> {
-            let a = self.parts.get(&first)?;
-            // Where the next is not there, or is too much beside this one, what this one is made of will do.
-            let b = self.parts.get(&(a.last + 1)).filter(|b| a.with(b, self.most).is_some());
-            b.map(|b| [a.clone(), b.clone()]).or_else(|| a.of.as_ref().map(|of| (**of).clone()))
-        };
-        if let Some(parts) = two()
-            && let Some(told) = parts[0].with(&parts[1], self.most)
+        let inside = |p: &Part| self.batches.range(p.first..=p.last).any(|b| b.1.inside);
+        // They are through sooner together than one after another, or have no other way.
+        if let Some(p) = self.parts.get(&first)
+            && (inside(p) || p.batches() > 1 && p.batches() * pace.settles >= pace.root() - at)
         {
-            let (last, wait) = (parts[1].last, pace.root() - at);
-            // They are through sooner together than one after another.
-            if (last - first + 1) * pace.settles >= wait {
-                parts.iter().for_each(|p| drop(self.parts.remove(&p.first)));
-                self.roots.push(Root { first, last, parts, told, since_ms: now_ms, words: None });
-                return;
-            }
+            let part = p.clone();
+            self.parts.remove(&first);
+            self.roots.push(Root { part, since_ms: now_ms, words: None });
+            return;
         }
-        if at <= pace.of(&Task::Alone(first)) {
+        // Whoever folds it with the next has it soon.
+        let folded = busy.iter().any(|t| matches!(t, Task::Fold { first: f, .. } if *f == first) && self.says(t).is_some());
+        if at <= pace.of(&Task::Alone(first)) && !folded {
             self.leave(first);
         }
     }
@@ -350,10 +349,7 @@ impl Roots {
         let mut pairs: Vec<(u64, usize)> = l
             .windows(2)
             .enumerate()
-            // Half of what a settlement takes, so that a root has room for two.
-            .filter(|(_, p)| p[0].batches() + p[1].batches() <= self.most / 2 && p[0].with(p[1], self.most).is_some())
-            // Two alone are what a root takes as they are.
-            .filter(|(i, _)| i.checked_sub(1).is_some_and(|b| l[b].last + 1 == l[*i].first) || l.get(i + 2).is_some_and(|n| l[i + 1].last + 1 == n.first))
+            .filter(|(_, p)| p[0].with(p[1], self.most).is_some())
             .map(|(i, p)| (p[0].batches() + p[1].batches(), i))
             .collect();
         pairs.sort_unstable();
@@ -368,7 +364,7 @@ impl Roots {
         match *t {
             Task::Child(n) => self.batches.get(&n).filter(|b| b.how == How::Joined && self.part_with(n).is_none() && !self.is_under(n)).map(|b| b.told.clone()),
             Task::Fold { first, mid, .. } => self.halves(t).and_then(|_| self.parts[&first].with(&self.parts[&mid], self.most)),
-            Task::Root { .. } => self.halves(t).and(self.making()).map(|r| r.told.clone()),
+            Task::Root { .. } => self.whole(t).map(|(told, _)| told.clone()),
             Task::Committee(_) | Task::Alone(_) => None,
         }
     }
@@ -377,11 +373,16 @@ impl Roots {
         let of = |p: &'_ Part| -> (u64, u64) { (p.first, p.last) };
         let [a, b] = match *t {
             Task::Fold { first, mid, .. } => [self.parts.get(&first)?, self.parts.get(&mid)?],
-            Task::Root { .. } => self.making()?.parts.each_ref(),
             _ => return None,
         };
-        let (Task::Fold { first, mid, last } | Task::Root { first, mid, last }) = *t else { return None };
+        let Task::Fold { first, mid, last } = *t else { return None };
         ((of(a), of(b)) == ((first, mid - 1), (mid, last))).then_some(Halves([(&a.told, &a.child), (&b.told, &b.child)]))
+    }
+
+    /// What a prover of [`Task::Root`] is given: the proof under it and what that says.
+    pub fn whole(&self, t: &Task) -> Option<(&Told, &Child)> {
+        let Task::Root { first, last } = *t else { return None };
+        self.making().filter(|r| (r.part.first, r.part.last) == (first, last)).map(|r| (&r.part.told, &*r.part.child))
     }
 
     /// Take the proof of `t`, a child's or a fold's, which was checked and says what [`Self::says`] says.
@@ -408,20 +409,23 @@ impl Roots {
 
     /// The root that settles from the batch `next` on, if it is made.
     pub fn ready(&self, next: u64) -> Option<Ready<'_>> {
-        let r = self.roots.iter().find(|r| r.first == next)?;
-        Some(Ready { last: r.last, told: &r.told, words: r.words.as_ref()? })
+        let r = self.roots.iter().find(|r| r.part.first == next)?;
+        Some(Ready { last: r.part.last, told: &r.part.told, words: r.words.as_ref()? })
     }
 
     /// The root over the batches `first` to `last` that is still to be made.
     pub fn wants_root(&self, first: u64, last: u64) -> Option<Task> {
-        self.making().filter(|r| (r.first, r.last) == (first, last)).map(|r| Task::Root { first, mid: r.parts[1].first, last })
+        Some(Task::Root { first, last }).filter(|t| self.whole(t).is_some())
     }
 
     /// L1 does not take the root at the batch `first`: what is under it settles one by one.
     pub fn give_up(&mut self, first: u64) {
-        let Some(i) = self.roots.iter().position(|r| r.first == first) else { return };
-        let r = self.roots.remove(i);
-        (r.first..=r.last).for_each(|n| self.leave(n));
+        let Some(i) = self.roots.iter().position(|r| r.part.first == first) else { return };
+        let p = self.roots.remove(i).part;
+        let (first, last) = (p.first, p.last);
+        self.parts.insert(first, p);
+        // One with a ledger inside is tried again, by a root of its own.
+        (first..=last).for_each(|n| self.leave(n));
     }
 
     pub fn has(&self, seq: u64) -> bool {
@@ -429,6 +433,7 @@ impl Roots {
     }
 
     /// Whether the batch `seq` settles alone, as far as is decided.
+    #[cfg(test)]
     pub fn is_alone(&self, seq: u64) -> bool {
         self.batches.get(&seq).is_none_or(|b| b.how != How::Joined)
     }
@@ -436,7 +441,7 @@ impl Roots {
     /// For the status: how many batches are joined, how many of those are proved, in how many proofs, and which batches the last root has, and whether that is made.
     pub fn told(&self) -> (usize, u64, usize, Option<(u64, u64, bool)>) {
         let joined = self.batches.values().filter(|b| b.how == How::Joined).count();
-        (joined, self.parts.values().map(Part::batches).sum(), self.parts.len(), self.roots.last().map(|r| (r.first, r.last, r.words.is_some())))
+        (joined, self.parts.values().map(Part::batches).sum(), self.parts.len(), self.roots.last().map(|r| (r.part.first, r.part.last, r.words.is_some())))
     }
 }
 

@@ -1,0 +1,364 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredClosingSound
+
+/-!
+# What a tree of batches, folds and closings states, with the ledgers inside
+
+A proof under one list of keys is of a batch, of a fold of such proofs, or of a closing over one, which takes in beside it the proofs that show its claims: of a market's program, of orders, or of what a ledger inside this
+one did, which is a proof under the same keys again. So there is one tree, whose branches go along a ledger's batches and down into the ledgers that it holds.
+
+* `Runs`: what such a proof says. The step book runs from the one root to the other; and each claim of that run is left, or a proof shows it (`Shown_`), or it is the leg of a ledger inside (`Inside`), of which the same
+  holds, with nothing left. It is the least such relation, so it says of a ledger at any depth what it says of the first (`Runs.unfold`).
+* `tree_runs`: a tree of runs of the emitted books (`Proofs`) says so, whatever its shape, unless two blocks that were hashed collide. A tree is taken as given: getting it from a proof is the extraction
+  (`StraightlineTreeReduction`), with the assumption that a proof stays sound when its hash is evaluated in a circuit.
+* `runs_settle`: whoever compares the outputs of a proof that leaves nothing with the entries that it made and the exits that it is asked to pay has a batch of the kernel, under verifiers (`insideBackend`) that take
+  one-time signatures, what programs' proofs show, and a leg of a ledger inside when that ledger ran so. It holds no other proof, for however many batches and ledgers.
+* `root_settles_on_l1`: L1 moves by one such proof, a root's, with the claims that this leaves established by L1 itself: then the kernel moves by what L1 saw and what the proof showed. L1 hears nothing of batches, folds or
+  ledgers inside, and what it does is the same for any number of them.
+* `inside_covered`: such a leg moves into the account what the ledger took in less what it paid.
+-/
+
+namespace PanZk.Zkvm.SolanaSquared.Closing
+
+open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine PanZk.Zkvm.SemDsl PanZk.Zkvm.SemBookWP PanZk.Zkvm.SemVmState
+open PanZk.Zkvm.SolanaSquared.Book
+open PanZk.Zkvm.SolanaSquared.Fold
+
+set_option autoImplicit false
+
+variable {H : Comp} {Q : Asked}
+
+/-! ## Batches in a row, each with claims that are shown -/
+
+theorem kept_append : ∀ (l m : List (Dg × Bool)), kept (l ++ m) = kept l ++ kept m
+  | [], _ => rfl
+  | (_, true) :: l, m => kept_append l m
+  | (y, false) :: l, m => congrArg (y :: ·) (kept_append l m)
+
+theorem kept_all : ∀ l : List Dg, kept (l.map fun y => (y, false)) = l
+  | [] => rfl
+  | y :: l => congrArg (y :: ·) (kept_all l)
+
+/-- What a span leaves in its statement, when of its claims those of `l` with `false` are left. -/
+def leaves (H : Comp) (x : Left) (l : List (Dg × Bool)) : Ac := { zeroAc.after H x with claims := chain H (kept l) }
+
+theorem ClosedBy.mono {By By' : Dg → Prop} (h : ∀ y, By y → By' y) {inst pre post : Dg} {outs : List Word} (c : ClosedBy H Q By inst pre post outs) : ClosedBy H Q By' inst pre post outs :=
+  let ⟨x, l, step, hin, e, by_, hk, o⟩ := c
+  ⟨x, l, step, hin, e, fun y m => h y (by_ y m), hk, o⟩
+
+/-- A batch that leaves all its claims. -/
+theorem run_closed {By : Dg → Prop} {inst pre post : Dg} {outs : List Word} (h : IsRun H Q inst pre post outs) : ClosedBy H Q By inst pre post outs := by
+  obtain ⟨x, step, hin, o⟩ := h
+  refine ⟨x, x.claims.map fun y => (y, false), step, ⟨hin.deposits, hin.exits⟩, ?_, fun y m => ?_, by rw [kept_all]; exact hin.claims, ?_⟩
+  · rw [List.map_map]; exact List.map_id _
+  · obtain ⟨_, _, e⟩ := List.mem_map.1 m
+    cases e
+  · rw [kept_all, ← o]
+    simp [Ac.after, zeroAc, chain]
+
+/-- The children of a fold, each with its claims shown or left, are batches of one span whose claims are. -/
+theorem kids_closed (nb : ¬ Book.Broken H Q) {By : Dg → Prop} {inst : Dg} : ∀ (ks : List Kid) (r : Dg) (x₀ : Left) (l₀ : List (Dg × Bool)),
+    ChainIn H Q Dg.zero (inBlocks x₀.deposits) → ChainIn H Q Dg.zero (outBlocks x₀.exits) → l₀.map (·.1) = x₀.claims → (∀ y, (y, true) ∈ l₀ → By y) → ChainIn H Q Dg.zero (kept l₀) →
+    Kids H Q r (leaves H x₀ l₀) ks → (∀ k ∈ ks, ClosedBy H Q By inst k.pre k.post k.outs) →
+    ∃ (ps : List Part) (l : List (Dg × Bool)), ps.length = ks.length ∧ Linked H Q inst r ps ∧ lastRoot r ps = endRoot r ks ∧ endAc H (leaves H x₀ l₀) ks = leaves H (x₀.add (total ps)) l ∧
+      ChainIn H Q Dg.zero (inBlocks (x₀.add (total ps)).deposits) ∧ ChainIn H Q Dg.zero (outBlocks (x₀.add (total ps)).exits) ∧ l.map (·.1) = (x₀.add (total ps)).claims ∧
+      (∀ y, (y, true) ∈ l → By y) ∧ ChainIn H Q Dg.zero (kept l)
+  | [], r, x₀, l₀, hd, he, hl, hb, hk, _, _ => by
+    refine ⟨[], l₀, rfl, trivial, rfl, ?_, ?_, ?_, ?_, hb, hk⟩ <;> (show _; simp only [total, Left.add_zero])
+    · rfl
+    · exact hd
+    · exact he
+    · exact hl
+  | k :: ks, r, x₀, l₀, hd, he, hl, hb, hk, kids, all => by
+    obtain ⟨hpre, ⟨c1, c2, c3⟩, ⟨d1, d2, d3⟩, ⟨e1, e2, e3⟩, rest⟩ := kids
+    obtain ⟨x, l, step, ⟨xd, xe⟩, xl, xb, xk, xo⟩ := all k List.mem_cons_self
+    have o := xo.symm
+    simp only [Kid.outs, Ac.words, List.cons.injEq] at o
+    obtain ⟨o0, o⟩ := o
+    obtain ⟨o1, o⟩ := List.append_inj o rfl
+    obtain ⟨o2, o3⟩ := List.append_inj o rfl
+    have o1 := dg_of_words o1
+    have o2 := dg_of_words o2
+    have o3 := dg_of_words o3
+    have ec : k.cl = kept l := chain_eq nb c2 xk (c1.trans o1.symm)
+    have ed : k.dp = inBlocks x.deposits := chain_eq nb d2 xd (d1.trans o2.symm)
+    have ee : k.ex = outBlocks x.exits := chain_eq nb e2 xe (e1.trans o3.symm)
+    have bd : inBlocks (x₀.add x).deposits = inBlocks x₀.deposits ++ inBlocks x.deposits := List.flatMap_append
+    have be : outBlocks (x₀.add x).exits = outBlocks x₀.exits ++ outBlocks x.exits := List.flatMap_append
+    have hon : k.onto H (leaves H x₀ l₀) = leaves H (x₀.add x) (l₀ ++ l) := by
+      have w : (zeroAc.after H (x₀.add x)).acts = (zeroAc.after H x₀).acts + k.acts := by rw [after_add, ← o0]; simp [Ac.after, zeroAc]
+      simp only [Kid.onto, leaves, kept_append, chain, chainFrom_append, ec, ed, ee, w]
+      simp only [Ac.after, zeroAc, bd, be, chainFrom_append]
+    rw [hon] at rest
+    obtain ⟨ps, l', len, lk, lr, ea, id, ie, il, ib, ik⟩ := kids_closed nb ks k.post (x₀.add x) (l₀ ++ l)
+      (by rw [bd]; exact ChainIn.append.2 ⟨hd, by rw [← ed]; exact d3⟩) (by rw [be]; exact ChainIn.append.2 ⟨he, by rw [← ee]; exact e3⟩)
+      (by rw [List.map_append, hl, xl]; rfl) (fun y m => (List.mem_append.1 m).elim (hb y) (xb y))
+      (by rw [kept_append]; exact ChainIn.append.2 ⟨hk, by rw [← ec]; exact c3⟩) rest (fun k' m => all k' (List.mem_cons_of_mem _ m))
+    have assoc : x₀.add (total (⟨k.post, x⟩ :: ps)) = (x₀.add x).add (total ps) := (Left.add_assoc ..).symm
+    refine ⟨⟨k.post, x⟩ :: ps, l', by rw [List.length_cons, List.length_cons, len], ⟨hpre ▸ step, lk⟩, lr, ?_, ?_, ?_, ?_, ib, ik⟩
+    · show endAc H (k.onto H (leaves H x₀ l₀)) ks = _
+      rw [hon, ea, assoc]
+    · rw [assoc]; exact id
+    · rw [assoc]; exact ie
+    · rw [assoc]; exact il
+
+/-- **A fold of spans whose claims are shown or left is one.** -/
+theorem fold_closed (nb : ¬ Book.Broken H Q) {By : Dg → Prop} {inst pre : Dg} {ks : List Kid} (ne : ks ≠ []) (hk : Kids H Q pre zeroAc ks)
+    (all : ∀ k ∈ ks, ClosedBy H Q By inst k.pre k.post k.outs) : ClosedBy H Q By inst pre (endRoot pre ks) (endAc H zeroAc ks).words := by
+  have z : leaves H {} [] = zeroAc := by simp [leaves, kept, Ac.after, zeroAc, chain, chainFrom, inBlocks, outBlocks, w64]
+  obtain ⟨ps, l, len, lk, lr, ea, id, ie, il, ib, ik⟩ := kids_closed nb ks pre {} [] trivial trivial rfl (fun _ m => absurd m List.not_mem_nil) trivial (by rw [z]; exact hk) all
+  rw [z, Left.zero_add] at ea
+  rw [Left.zero_add] at id ie il
+  have nep : ps ≠ [] := fun e => ne (List.eq_nil_of_length_eq_zero (by rw [← len, e]; rfl))
+  exact ⟨total ps, l, lr ▸ span_is_one_run nb lk nep, ⟨id, ie⟩, il, ib, ik, by rw [ea]; rfl⟩
+
+/-- Some claims `m` of those that `l` left are shown now: together they are marks of the same claims. -/
+theorem marks_join : ∀ (l m : List (Dg × Bool)), m.map (·.1) = kept l →
+    ∃ j : List (Dg × Bool), j.map (·.1) = l.map (·.1) ∧ kept j = kept m ∧ ∀ y, (y, true) ∈ j → (y, true) ∈ l ∨ (y, true) ∈ m
+  | [], [], _ => ⟨[], rfl, rfl, fun _ h => .inl h⟩
+  | [], _ :: _, e => by cases e
+  | (y, true) :: l, m, e => by
+    obtain ⟨j, h₁, h₂, h₃⟩ := marks_join l m e
+    refine ⟨(y, true) :: j, congrArg (y :: ·) h₁, h₂, fun z h => ?_⟩
+    rcases List.mem_cons.1 h with h | h
+    · exact .inl (h ▸ List.mem_cons_self)
+    · exact (h₃ z h).imp (List.mem_cons_of_mem _) id
+  | (y, false) :: l, [], e => by cases e
+  | (y, false) :: l, (w, b) :: m, e => by
+    simp only [List.map_cons, kept, List.cons.injEq] at e
+    obtain ⟨rfl, e⟩ := e
+    obtain ⟨j, h₁, h₂, h₃⟩ := marks_join l m e
+    refine ⟨(w, b) :: j, congrArg (w :: ·) h₁, ?_, fun z h => ?_⟩
+    · cases b
+      · exact congrArg (w :: ·) h₂
+      · exact h₂
+    · rcases List.mem_cons.1 h with h | h
+      · exact .inr (h ▸ List.mem_cons_self)
+      · exact (h₃ z h).imp (List.mem_cons_of_mem _) (List.mem_cons_of_mem _)
+
+/-- **A closing over a span whose claims are shown or left is one**, with more of them shown. -/
+theorem closing_closed (nb : ¬ Book.Broken H Q) {C : SRec → Prop} {mem : Heap} {pre inst keys left : Dg} {r : Word} (run : ClosingRun H Q C mem pre inst keys r left) {By : Dg → Prop}
+    (child : ClosedBy H Q By inst (kidAt mem 0).pre (kidAt mem 0).post (kidAt mem 0).outs) (one : ∀ y, ByOne H Q C mem inst keys y → By y)
+    (some_ : ∀ x x', Traded H Q C mem inst keys x x' → ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, By y) :
+    ClosedBy H Q By inst pre (recAt mem (mem r).1) ((List.range 13).map (spineWord mem (mem r).2)) := by
+  obtain ⟨x, l, step, xin, xl, xb, xk, xo⟩ := child
+  have o := xo.symm
+  simp only [Kid.outs, Ac.words, List.cons.injEq] at o
+  obtain ⟨o0, o⟩ := o
+  obtain ⟨o1, o⟩ := List.append_inj o rfl
+  obtain ⟨o2, o3⟩ := List.append_inj o rfl
+  obtain ⟨m, by_, hc, e, hk, out⟩ := run.walked.walked one some_
+  have ec : m.map (·.1) = kept l := chain_eq nb hc xk (e.trans (dg_of_words o1).symm)
+  obtain ⟨j, j1, j2, j3⟩ := marks_join l m ec
+  refine ⟨x, j, ?_, xin, j1.trans xl, fun y h => (j3 y h).elim (xb y) (by_ y), by rw [j2]; exact hk, ?_⟩
+  · rw [run.post, ← run.starts]; exact step
+  · rw [run.outs, ← o0, ← dg_of_words o2, ← dg_of_words o3, out, j2]
+    simp [chain]
+
+/-! ## What a proof says -/
+
+/-- The outputs of the statement `b`. -/
+def saidOuts (H : Comp) (b : Said) : List Word := b.n :: (b.claims.words ++ ((chain H (inBlocks b.ds)).words ++ (chain H (outBlocks b.es)).words))
+
+/-- **The claim `y` of the ledger `inst` is the leg `g` of a ledger inside it** that did what `b` says and left nothing to be claimed: they fit as L1 has it (`LegFits`), and the account's key is that of a ledger whose
+proofs are under the keys `b.under`. -/
+structure Inside (H : Comp) (Q : Asked) (inst y : Dg) (g : ChildLeg) (program : Dg) (b : Said) : Prop where
+  nothing : b.claims = Dg.zero
+  entered : ChainIn H Q Dg.zero (inBlocks b.ds)
+  exited : ChainIn H Q Dg.zero (outBlocks b.es)
+  fits : LegFits H id inst g b
+  leg : y = chain H (g.blocks H (ledgerVk H program) inst b)
+  asked : ChainIn H Q Dg.zero (g.blocks H (ledgerVk H program) inst b)
+
+/-- How a claim is shown, when `P` holds of the statements of proofs. -/
+def ShownBy (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (P : Dg → Dg → Dg → List Word → Prop) (inst y : Dg) : Prop :=
+  Shown_ H Q Says inst y ∨ ∃ g program b, Inside H Q inst y g program b ∧ P b.inst b.pre b.post (saidOuts H b)
+
+theorem ShownBy.mono {Says : Dg → (Nat → Word) → Prop} {P P' : Dg → Dg → Dg → List Word → Prop} (h : ∀ i p q o, P i p q o → P' i p q o) {inst y : Dg} (s : ShownBy H Q Says P inst y) :
+    ShownBy H Q Says P' inst y :=
+  s.imp id fun ⟨g, program, b, i, p⟩ => ⟨g, program, b, i, h _ _ _ _ p⟩
+
+/-- **What a proof says**, by the words of its statement: the step book runs from `pre` to `post`, and each claim of the run is left, or shown by a proof of a program or of orders, or is the leg of a ledger inside, of
+whose statement the same holds. It is the least relation of which that is true. -/
+def Runs (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst pre post : Dg) (outs : List Word) : Prop :=
+  ∀ P : Dg → Dg → Dg → List Word → Prop, (∀ i p q o, ClosedBy H Q (ShownBy H Q Says P i) i p q o → P i p q o) → P inst pre post outs
+
+variable {Says : Dg → (Nat → Word) → Prop}
+
+theorem Runs.fold {inst pre post : Dg} {outs : List Word} (h : ClosedBy H Q (ShownBy H Q Says (Runs H Q Says) inst) inst pre post outs) : Runs H Q Says inst pre post outs :=
+  fun P hP => hP _ _ _ _ (h.mono fun _ s => s.mono fun _ _ _ _ r => r P hP)
+
+theorem Runs.unfold {inst pre post : Dg} {outs : List Word} (h : Runs H Q Says inst pre post outs) : ClosedBy H Q (ShownBy H Q Says (Runs H Q Says) inst) inst pre post outs :=
+  h (fun i p q o => ClosedBy H Q (ShownBy H Q Says (Runs H Q Says) i) i p q o) fun _ _ _ _ c => c.mono fun _ s => s.mono fun _ _ _ _ r => Runs.fold r
+
+/-! ## A tree of proofs -/
+
+variable {sponge : SpongeRel}
+
+/-- **A tree of proofs under the keys `ns`**, as what its root states: of a batch; of a run of the fold's book over children of which each is such a tree; or of a run of the closing's book over such a child, where what the
+proofs of programs and orders state is so (`Says`), and each proof of a ledger inside that it took in is such a tree again. -/
+inductive Proofs (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (sponge : SpongeRel) (ns : List Dg) (n : Nat) : Dg → Dg → Dg → List Word → Prop
+  | batch {inst pre post : Dg} {outs : List Word} : IsRun H Q inst pre post outs → Proofs H Q Says sponge ns n inst pre post outs
+  | fold (mem : Heap) (r : SRec) : BookSem (foldBook n) mem sponge r → r.region = BitVec.ofNat 64 Fold.entryId → r.status = 0#64 →
+      (∀ i < n, Proofs H Q Says sponge ns n (dgAt r.carry 4) (kidAt mem i).pre (kidAt mem i).post (kidAt mem i).outs) →
+      Proofs H Q Says sponge ns n (dgAt r.carry 4) (dgAt r.carry 0) (recAt mem (mem r.ret).1) ((List.range 13).map (spineWord mem (mem r.ret).2))
+  | closing (fixed : Option Dg) (mem : Heap) (r : SRec) : BookSem (closingBook fixed) mem sponge r → r.region = BitVec.ofNat 64 entryId → r.status = 0#64 → keysOf fixed r.carry = chain H ns →
+      Proofs H Q Says sponge ns n (dgAt r.carry 4) (kidAt mem 0).pre (kidAt mem 0).post (kidAt mem 0).outs →
+      (∀ base name, Checked (BookSem (closingBook fixed) mem sponge) mem base name → Says name (outOf mem base)) →
+      (∀ g program ds es l base j, Below H Q (BookSem (closingBook fixed) mem sponge) mem (dgAt r.carry 4) (chain H ns) (chain H (g.blocks H (ledgerVk H program) (dgAt r.carry 4) (saidAt mem (chain H ns) base j ds es)))
+          g program ds es l base j →
+        Proofs H Q Says sponge ns n (saidAt mem (chain H ns) base j ds es).inst (saidAt mem (chain H ns) base j ds es).pre (saidAt mem (chain H ns) base j ds es).post
+          (saidOuts H (saidAt mem (chain H ns) base j ds es))) →
+      Proofs H Q Says sponge ns n (dgAt r.carry 4) (dgAt r.carry 0) (recAt mem (mem r.ret).1) ((List.range 13).map (spineWord mem (mem r.ret).2))
+
+/-- **A tree of proofs says that every ledger in it ran**, whatever its shape and depth, unless two blocks that were hashed collide. `signed`: what a proof under the third key states is that orders were signed
+(`ordersBook_semantics`). -/
+theorem tree_runs (hs : IsComp H Q sponge) (nb : ¬ Book.Broken H Q) {ns : List Dg} (hns : ChainIn H Q Dg.zero ns) (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → OrdersSay H Q S)
+    {n : Nat} (hn : 0 < n) {inst pre post : Dg} {outs : List Word} (t : Proofs H Q Says sponge ns n inst pre post outs) : Runs H Q Says inst pre post outs := by
+  induction t with
+  | batch h => exact .fold (run_closed h)
+  | fold mem r hder hreg hst _ ih =>
+    have run := foldBook_run hs n mem r hder hreg hst
+    rw [run.post, run.outs]
+    refine .fold (fold_closed nb (fun e => ?_) run.linked fun k hk => ?_)
+    · have := congrArg List.length e
+      simp at this
+      omega
+    · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hk
+      exact (ih i (List.mem_range.mp hi)).unfold
+  | closing fixed mem r hder hreg hst hkeys _ sound _ ih below =>
+    obtain ⟨left, run⟩ := closingBook_run hs fixed mem r hder hreg hst
+    rw [hkeys] at run
+    refine .fold (closing_closed nb run ih.unfold (fun y h => ?_) fun x x' h => ?_)
+    · rcases h with h | ⟨g, program, ds, es, l, base, j, b⟩
+      · exact .inl (h.shown sound)
+      · refine .inr ⟨g, program, _, ⟨b.nothing, b.entered.2, b.exited.2, b.fits, b.leg, b.asked⟩, below g program ds es l base j (b.leg ▸ b)⟩
+    · obtain ⟨m, h₁, h₂, h₃⟩ := h.shown nb sound hns signed
+      exact ⟨m, h₁, h₂, fun y hy => .inl (h₃ y hy)⟩
+
+/-! ## What it means for the ledgers -/
+
+open Classical in
+/-- **The verifiers that a proof stands for which leaves nothing**: those of `provenBackend`, and of a leg of a ledger inside that the ledger ran so (`Runs`), took in and paid what the leg's transaction names, and left
+nothing to be claimed. -/
+noncomputable def insideBackend (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst : Dg) : Backend Unit :=
+  { provenBackend H Q Says inst with
+    leg := fun vk st p => (provenBackend H Q Says inst).leg vk st p ||
+      decide (∃ y g program b, Inside H Q inst y g program b ∧ vk = wide (ledgerVk H program g.code) ∧ st = g.states H b ∧ Runs H Q Says b.inst b.pre b.post (saidOuts H b)) }
+
+theorem insideBackend_sigs (inst : Dg) : TakesSigs H Q (insideBackend H Q Says inst) inst where
+  leg tx key com d0 a d1 before vk nonce slot ps path small h :=
+    let ⟨p, ok⟩ := (provenBackend_sigs Says inst).leg tx key com d0 a d1 before vk nonce slot ps path small h
+    ⟨p, by show (_ || _) = true; rw [ok]; rfl⟩
+  change vk key next n ps path small asked h := (provenBackend_sigs Says inst).change vk key next n ps path small asked h
+
+open Classical in
+/-- A claim that is shown holds for those verifiers. -/
+theorem ShownBy.held {inst y : Dg} (h : ShownBy H Q Says (Runs H Q Says) inst y) : Held H Q (insideBackend H Q Says inst) inst y := by
+  rcases h with h | ⟨g, program, b, i, r⟩
+  · refine h.held fun tx key com d0 a d1 before vk nonce slot pr => ?_
+    obtain ⟨p, ok⟩ := provenBackend_proofs Says inst tx key com d0 a d1 before vk nonce slot pr
+    exact ⟨p, by show (_ || _) = true; rw [ok]; rfl⟩
+  · refine ⟨_, .leg (g.tx H b) g.key b.post g.gain 0#64 0#64 b.pre (ledgerVk H program g.code) g.nonce g.slot () ?_, i.asked, i.leg.symm⟩
+    show (_ || decide _) = true
+    rw [decide_eq_true ⟨y, g, program, b, i, rfl, rfl, r⟩, Bool.or_true]
+
+/-- **One proof settles a ledger's batches with all that the ledgers inside it did.** Its receiver compares the outputs, in which the digest of the claims is that of nothing, with `n` actions, the entries `ds` that it made and
+the exits `es` that it is asked to pay. Then `n` actions of the kernel take the state under `pre` to one under `post`; each leg that they take of a ledger inside is of one that ran so itself, for which `insideBackend`
+has this theorem again. Or the blocks are broken. -/
+theorem runs_settle {cfg : Config} (bc : BookCfg H Q cfg) {inst pre post : Dg} {n : Word} {ds es : List Crossing} (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
+    (h : Runs H Q Says inst pre post (n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
+    Book.Broken H Q ∨ ∃ (acts : List (Action Unit)) (s' : L2State), applyAll cfg (insideBackend H Q Says inst) s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
+      rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) :=
+  closing_settles (cl := []) bc (insideBackend_sigs inst) (fun _ m => m.held) trivial (fun _ m => absurd m List.not_mem_nil) hd he h.unfold g w ri e nd
+
+open Classical in
+/-- **A leg of a ledger inside that those verifiers take under the key of a ledger is one that `provenBackend` takes, or the ledger's own**: it moves into its account what the ledger took in less what it paid, from the root that
+the ledger was at to the one that it is at, and the ledger's own batch settles by `runs_settle` in any state under that root. -/
+theorem inside_covered {inst : Dg} {vk : Digest} {st : LegStatement} (h : (insideBackend H Q Says inst).leg vk st () = true) :
+    (provenBackend H Q Says inst).leg vk st () = true ∨ ∃ g program b, vk = wide (ledgerVk H program g.code) ∧ st = g.states H b ∧ LegFits H id inst g b ∧ g.gain.toInt = total' b.ds - total' b.es ∧
+      b.inst = chain H (childOf inst g.key) ∧ Runs H Q Says b.inst b.pre b.post (b.n :: (Dg.zero.words ++ ((chain H (inBlocks b.ds)).words ++ (chain H (outBlocks b.es)).words))) := by
+  rcases Bool.or_eq_true_iff.1 h with h | h
+  · exact .inl h
+  · obtain ⟨_, g, program, b, i, e₁, e₂, r⟩ := of_decide_eq_true h
+    refine .inr ⟨g, program, b, e₁, e₂, i.fits, i.fits.gain, i.fits.child, ?_⟩
+    rw [← i.nothing]; exact r
+
+/-! ## On L1 -/
+
+open Classical in
+/-- The verifiers `be`, and beside them the legs that `T` holds of. -/
+noncomputable def withLegs {P : Type} (be : Backend P) (T : Digest → LegStatement → Prop) : Backend P := { be with leg := fun vk st p => be.leg vk st p || decide (T vk st) }
+
+/-- What holds for `be` holds with more legs. -/
+theorem Held.more {P : Type} {be : Backend P} (T : Digest → LegStatement → Prop) {inst y : Dg} (h : Held H Q be inst y) : Held H Q (withLegs be T) inst y := by
+  obtain ⟨l, m, c, q⟩ := h
+  refine ⟨l, ?_, c, q⟩
+  cases m with
+  | leg tx key com d0 a d1 before vk nonce slot p h => exact .leg tx key com d0 a d1 before vk nonce slot p (by show (_ || _) = true; rw [h]; rfl)
+  | consent vk key vk' n p hu h => exact .consent vk key vk' n p hu h
+  | floor f vk p h => exact .floor f vk p h
+  | evidence tx slot fee l e once hl ord h => exact .evidence tx slot fee l e once hl ord h
+  | stuck root k s n kind p h => exact .stuck root k s n kind p h
+
+/-- **What a root shows L1 of a leg**: that a proof of a program shows it, or that it is of a ledger inside, which ran so itself. -/
+def Shows (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst : Dg) (vk : Digest) (st : LegStatement) : Prop :=
+  (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧ st = legSt tx key com d0 a d1 before nonce slot ∧ Proven H Q Says inst v key before com d0 a d1 nonce slot) ∨
+    ∃ y g program b, Inside H Q inst y g program b ∧ vk = wide (ledgerVk H program g.code) ∧ st = g.states H b ∧ Runs H Q Says b.inst b.pre b.post (saidOuts H b)
+
+open Classical in
+theorem ShownBy.more {P : Type} [Nonempty P] {be : Backend P} {inst y : Dg} (h : ShownBy H Q Says (Runs H Q Says) inst y) : Held H Q (withLegs be (Shows H Q Says inst)) inst y := by
+  obtain ⟨p⟩ := ‹Nonempty P›
+  rcases h with ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, e, c, pr⟩ | ⟨g, program, b, i, r⟩
+  · refine ⟨_, .leg tx key com d0 a d1 before vk nonce slot p ?_, c, e.symm⟩
+    show (_ || decide _) = true
+    rw [decide_eq_true (.inl ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, pr⟩), Bool.or_true]
+  · refine ⟨_, .leg (g.tx H b) g.key b.post g.gain 0#64 0#64 b.pre (ledgerVk H program g.code) g.nonce g.slot p ?_, i.asked, i.leg.symm⟩
+    show (_ || decide _) = true
+    rw [decide_eq_true (.inr ⟨y, g, program, b, i, rfl, rfl, r⟩), Bool.or_true]
+
+theorem TakesSigs.more {P : Type} {be : Backend P} (T : Digest → LegStatement → Prop) {inst : Dg} (h : TakesSigs H Q be inst) : TakesSigs H Q (withLegs be T) inst where
+  leg tx key com d0 a d1 before vk nonce slot ps path small o :=
+    let ⟨p, ok⟩ := h.leg tx key com d0 a d1 before vk nonce slot ps path small o
+    ⟨p, by show (_ || _) = true; rw [ok]; rfl⟩
+  change := h.change
+
+/-- **A root settles on L1 what the batches under it did, and all that the ledgers inside did.** L1 was at `state` and moved by one proof that says so (`Runs`, by `tree_runs`), with the comparisons of `movesL1`: the root
+before, the entries that were made and the exits it is asked to pay, a quorum, and the claims that are left, which L1 established itself by the calls `cs`. Then some actions of the kernel take L1's state to the one after the
+last batch, taking in those entries and paying those exits, on what L1 saw and what the proof showed (`Shows`). And for batches `ps` that somebody took one by one between the two roots, with the same entries and with claims
+that hold, that settlement goes through the root that each of them left. -/
+theorem root_settles_on_l1 {M : Type} {cfg : Config} (bc : BookCfg H Q cfg) (N : Native M) {state inst pre post claims : Dg} {outs : List Word} (runs : Runs H Q Says inst pre post outs)
+    {acts : Word} {ds es : List Crossing} (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es)) {cs : List (Call M)} (hq : Hashing H Q N inst cs) {quorum : Nat} {signers : List Nat}
+    (moved : movesL1 H state pre outs acts claims ds es quorum signers (established H N inst Dg.zero cs))
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = state) (nd : NextDeposits H Q cfg s.inbox ds) :
+    Book.Broken H Q ∨
+      (∃ (as : List (Action (Seen M))) (s' : L2State), applyAll cfg (withLegs (l1Backend H Q N inst) (Shows H Q Says inst)) s as = some s' ∧ Good s' ∧ rootOf H s' = post ∧
+        w64 as.length = acts ∧ as.flatMap exitsOf = es.map fun e => (native, e.n.toNat)) ∧
+      ∀ ps : List Part, Linked H Q inst pre ps → lastRoot pre ps = post → (total ps).deposits = ds →
+        (∀ y ∈ (total ps).claims, Held H Q (withLegs (l1Backend H Q N inst) (Shows H Q Says inst)) inst y) →
+        ∃ (as : List (List (Action (Seen M)))) (s' : L2State), Passes H cfg (withLegs (l1Backend H Q N inst) (Shows H Q Says inst)) s ps as s' ∧
+          applyAll cfg (withLegs (l1Backend H Q N inst) (Shows H Q Says inst)) s as.flatten = some s' ∧ rootOf H s' = post := by
+  haveI : Nonempty (Seen M) := ⟨.oneTime default []⟩
+  by_cases nb : Book.Broken H Q
+  · exact .inl nb
+  obtain ⟨at_, rfl, settled⟩ := moved
+  have sigs := TakesSigs.more (Shows H Q Says inst) (l1Backend_sigs (H := H) (Q := Q) N inst)
+  refine .inr ⟨?_, fun ps l last ed held => ?_⟩
+  · -- The claims that are left are those that L1 established.
+    have cl : ∃ l : List Dg, chain H l = claims ∧ ChainIn H Q Dg.zero l ∧ ∀ y ∈ l, Held H Q (withLegs (l1Backend H Q N inst) (Shows H Q Says inst)) inst y := by
+      rcases settled.2 with z | a
+      · exact ⟨[], z.symm, trivial, fun _ m => absurd m List.not_mem_nil⟩
+      · obtain ⟨bundle, f, _, q⟩ := established_eq a
+        refine ⟨_, q.symm, (hq _ f).2, fun y m => ?_⟩
+        obtain ⟨d, hd', rfl⟩ := List.mem_map.1 m
+        exact Held.more _ (Discharge.held (List.all_eq_true.1 (found_ok f) d hd') ((hq _ f).1 d hd'))
+    obtain ⟨l, rfl, hc, held⟩ := cl
+    obtain ⟨as, s', run, g', _, _, e', len, ex⟩ := (closing_settles bc sigs (fun _ m => m.more) hc held hd he runs.unfold g w ri (e.trans at_) nd).resolve_left nb
+    exact ⟨as, s', run, g', e', len, ex⟩
+  · obtain ⟨as, s', pass, all, _, e'⟩ := span_passes nb bc sigs l held g w ri (e.trans at_) (by rw [ed]; exact nd)
+    exact ⟨as, s', pass, all, e'.trans last⟩
+
+#assert_std_axioms run_closed kids_closed fold_closed marks_join closing_closed Runs.fold Runs.unfold tree_runs insideBackend_sigs ShownBy.held runs_settle inside_covered Held.more ShownBy.more TakesSigs.more root_settles_on_l1
+
+end PanZk.Zkvm.SolanaSquared.Closing

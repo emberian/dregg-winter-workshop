@@ -419,7 +419,6 @@ ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks l1_refuses	light	-
 ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks_the_proof_of_a_hundred_actions	heavy	-	--ignored --nocapture
 ssq26-l1-claims	panzk-zkvm	lib	-	solana_squared::step::l1_claims::	light	-	--nocapture
 ssq26-l1-claims	dsig-solana-wire	lib	std	wind_out::	light	-	-
-ssq-child-ledgers	dsig-solana-wire	lib	std	claim_run::child::	light	-	-
 ssq-child-ledgers	panzk-zkvm	lib	-	solana_squared::step::child::	light	-	-
 ssq-child-ledgers	solana-squared-node	test:multi_node_e2e	-	ledgers::	heavy	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture --test-threads=1
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_settles_claims	heavy	-	--nocapture
@@ -506,7 +505,7 @@ ssq-node-on-lean	solana-squared-node	test:multi_node_e2e	-	faults::a_committee_t
 explorer	solana-squared-node	lib	-	explorer:: l1::tests::a_committee_vault_over_http l1::tests::a_vault_that_checks_proofs_settles_by_one	light	-	--nocapture
 fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
-ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: settle:: orders:: sealed:: crossing:: node:: out:: calls:: children:: claims:: guests:: invoke:: crank:: stakers:: tokens:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture --skip last_proofs_word
+ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: settle:: orders:: sealed:: crossing:: node:: out:: calls:: claims:: guests:: invoke:: crank:: stakers:: tokens:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture --skip last_proofs_word
 ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	lifecycle:: last_proofs_word	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
 ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	-	light	-	--nocapture
 slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:svm_pq_zk_verifier	-	-	light	-	--nocapture
@@ -910,14 +909,17 @@ census	panzk-voleith	example:sealed_decision	-	equilibrium::	light	-	-
 census	panzk-zktls	lib	-	byte_class_gadgets_decide_every_byte_at_every_position word_record_limits_cover_header_and_circuit_boundaries	light	-	-
 webprover	dsig-solana-wire	lib	std	prover::code_tests prover::lanes prover::hashes	light	-	-
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::the_program_checks_its_children	light	-	--nocapture
-ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::folds_fold solana_squared::step::fold::tests::a_folds_receiver_holds_one_proof solana_squared::step::fold::tests::a_root_is_checked_as_l1_checks	heavy	-	--nocapture
+ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::folds_fold solana_squared::step::fold::tests::a_folds_receiver_holds_one_proof	heavy	-	--nocapture
 ssq-fold	panzk-zkvm	test:solana_squared_e2e	-	root::a_fold_of_folds_settles	heavy	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::a_child_is_what_its_reader_knows solana_squared::step::fold::tests::the_room_holds_any_two_children	heavy	-	--nocapture
 ssq-roots	solana-squared-node	lib	-	core::roots:: till::	light	-	--nocapture
 ssq-roots	solana-squared-node	test:multi_node_e2e	-	roots::	heavy	GATE_GB=28	--nocapture --test-threads=1
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::orders::tests::owners_get_what_they_signed_for	light	-	-
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_markets_leg_closes_with_its_proof solana_squared::step::closing::tests::an_order_closes_with_the_market_that_filled_it	light	-	--nocapture
-closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_closed_swap_is_one_proof	heavy	-	--nocapture
+ledgers-inside	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_ledger_inside_closes_with_its_proof	heavy	-	--nocapture
+ledgers-inside	panzk-zkvm	lib	-	solana_squared::step::closing::tests::ledgers_inside_ledgers_are_one_proof	heavy	-	--nocapture
+ledgers-inside	panzk-zkvm	test:solana_squared_e2e	-	root::a_ledger_inside_settles_in_the_same_proof	heavy	-	--nocapture
+closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_closed_swap_is_one_proof solana_squared::step::closing::tests::a_root_is_checked_as_l1_checks	heavy	-	--nocapture
 closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::a_market_settles_by_one_proof	heavy	-	--nocapture
 private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture
 closed-by-proofs	dsig-slab	lib	-	intmul::tests::a_mask_for_the_wider intmul::tests::the_transparent_shape	light	-	-

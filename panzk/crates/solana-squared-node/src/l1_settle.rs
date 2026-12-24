@@ -660,11 +660,6 @@ impl<R: L1Rpc> Settling<'_, R> {
                     let Some(stage) = self.checked(shown.checks.get(which).ok_or("a proof that nobody gave")?)? else { return Ok(false) };
                     accounts.push(ro(stage));
                 }
-                if data[0] == vault::CLAIMS_CHILD {
-                    let which = shown.calls[..n].iter().filter(|c| c.data[0] == vault::CLAIMS_CHILD).count();
-                    let Some(made) = self.child_checked(shown.children.get(which).ok_or("a proof that nobody gave")?)? else { return Ok(false) };
-                    accounts.extend(made.into_iter().map(ro));
-                }
                 if !call.signed.is_empty() {
                     // The signatures are the instruction before it.
                     data[1] = all.len() as u8;
@@ -798,7 +793,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                 Work::Check(c) => {
                     let claims = c.shown.map(|_| l1.claims_address()).transpose()?.map(|a| a.0);
                     close.extend(claims.map(|a| l1.ix(vec![signer(self.by), rw(a)], vec![vault::CLAIMS_CLOSE])));
-                    checks = c.shown.map(|s| self.unshown(s)).transpose()?.unwrap_or_default();
+                    checks = c.shown.map(|s| self.unchecked(&s.checks)).transpose()?.unwrap_or_default();
                     self.tells(at, c.flows, &sealed_key_digest(c.vk_words), claims, fresh)?
                 }
                 #[cfg(feature = "last-proof")]

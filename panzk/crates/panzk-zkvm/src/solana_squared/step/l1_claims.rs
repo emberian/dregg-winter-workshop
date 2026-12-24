@@ -41,21 +41,8 @@ pub enum Show {
     Admitted { floor: Digest, circuit: Digest, numbers: Vec<u64>, data: Vec<u8> },
     /// That a call does not run.
     Stuck(StuckProof),
-    /// A leg of a child ledger's account: what is told of it, the key and the words of the proof of the child's batch, and what shows the claims that this leaves.
-    Child(Box<Below>),
     /// A leg of an account of private notes: the data of `CLAIMS_NOTES`, what is written before it, and the proofs that the program at `verifier` checks beside it.
     Notes { verifier: Address, begin: Vec<u8>, leg: Box<OnL1> },
-}
-
-/// What shows L1 the leg of a child ledger's account ([`super::child`]).
-#[derive(Clone, Debug)]
-pub struct Below {
-    pub child: StepChain,
-    pub told: Vec<u8>,
-    pub under: [u8; 32],
-    pub proof: Vec<u64>,
-    /// For the child, as the whole is for its parent.
-    pub claims: Option<Script>,
 }
 
 /// The wires of treasuries' updates, by their claims' places.
@@ -225,12 +212,7 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof],
                 let pool = [t.fee.parts, t.fee.cap, t.transfer.parts, t.transfer.cap, p.pool.lamports, p.pool.tokens, p.pool.fees, p.pool.withheld].map(u64::to_le_bytes).concat();
                 Show::Call { op: CLAIMS_POOL, data: [&words(&[*commitment])[..], &numbers, super::super::fission::book().book_digest(), &pool].concat(), signed: Vec::new() }
             }
-            (Claim::Leg { nonce, slot, .. }, Proof::Child(p)) => {
-                let (told, child) = (p.told(*nonce, *slot), super::child::below(of, &p.settles.key));
-                let claims = if p.claims.is_empty() { None } else { Some(script(world, &child, &p.claims, &p.shown, &Wires::new()).map_err(no)?) };
-                notes = notes.max(told.len().saturating_sub(MESSAGE));
-                Show::Child(Box::new(Below { child, told, under: p.under, proof: p.proof.clone(), claims }))
-            }
+            (Claim::Leg { .. }, Proof::Child(_)) => return Err(no("a ledger inside this one, which the batch's own proof shows".into())),
             (Claim::Consent { key, next, nonce, .. }, Proof::Signed { desc, signature }) => {
                 let (kind, pk, of) = holder(desc).map_err(no)?;
                 let data = [&[kind][..], &pk, &words(&[*key, *next]), &nonce.to_le_bytes(), &of].concat();
@@ -311,7 +293,7 @@ fn carried_out(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Dig
     for (i, show) in s.shows.iter().enumerate() {
         let signed: &[Signed] = match show {
             Show::Call { signed, .. } | Show::Transaction { signed, .. } => signed,
-            Show::Admitted { .. } | Show::Stuck(_) | Show::Notes { .. } | Show::Child(_) => &[],
+            Show::Admitted { .. } | Show::Stuck(_) | Show::Notes { .. } => &[],
         };
         let by = |k: &Address, m: &[u8]| signed.iter().any(|s| s.0 == *k && s.2 == m && super::super::operator::signed_by(k, m, &s.1));
         let r = match show {
@@ -325,12 +307,6 @@ fn carried_out(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Dig
                 .try_for_each(|n| l1::number(h, *n))
                 .and_then(|()| l1::admitted(h, data, checks.get(&(*floor, *circuit)).map_or(&[], |c| c))),
             Show::Stuck(p) => p.run(h, m, l1::data_at(s.stack, s.heap), &progs),
-            Show::Child(b) => {
-                let check = world.l1_keys.check(&b.under, &b.proof)?;
-                let mut below = b.claims.as_ref().map(|c| carried_out(world, &b.child, c, checks)).transpose()?;
-                let below = below.as_mut().map(|w| l1::head(bytes_mut(w)).ok_or("the account's size")).transpose()?;
-                l1::write(h, m, 0, &b.told).and_then(|()| l1::child::leg(h, m, b.told.len(), &check, below))
-            }
             Show::Transaction { message, accounts, begin, ordered, .. } => l1::write(h, m, 0, message)
                 .and_then(|()| l1::write(h, m, l1::data_at(s.stack, s.heap), accounts))
                 .and_then(|()| l1::begin(h, m, begin, (!ordered).then_some(by)))

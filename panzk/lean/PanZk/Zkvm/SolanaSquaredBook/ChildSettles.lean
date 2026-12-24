@@ -7,11 +7,14 @@ import PanZk.Zkvm.SolanaSquaredBook.Pays
 /-!
 # A ledger inside a ledger, settled by its proof, at any depth
 
-A child ledger is an account of its parent, whose commitment is the child's root (`ChildIdentity`). A batch of the child is a leg of that account. The parent's proof does not check the leg: it
-names it by a claim. L1 establishes the claim by a check, which it made and finished itself, of the child's own proof (Rust `claim_run::child`). A child's batch leaves claims too, legs of its own
-children among them, and L1 establishes them in the same way, for the child's name. So there is one book and one instruction for every depth.
+A child ledger is an account of its parent, whose commitment is the child's root (`ChildIdentity`). A batch of the child is a leg of that account. The step book does not check the leg: it
+names it by a claim. What shows it is the child's own proof, and `LegFits` is what has to be compared of the two. Who compares it now is another proof, which takes both in (`SolanaSquaredClosing.belowProg`,
+`SolanaSquaredClosingTree`), so that L1 checks one proof and hears of no child.
 
-`Tree` is what L1 has when it settles a batch: at each ledger the statement of a check that it finished, the calls that it carried out for the claims of that statement, and a tree for each leg that
+The theorems here with `Tree` are of a receiver that checks the proof of each ledger by itself, L1 or whoever follows the network's batches one by one. A child's batch leaves claims too then, legs of its own
+children among them, and the receiver establishes them in the same way, for the child's name.
+
+`Tree` is what such a receiver has when it takes a batch: at each ledger the statement of a check that it finished, the calls that it carried out for the claims of that statement, and a tree for each leg that
 is a child's. `Tree.Ok` is what it compared. The theorems have `Tree.Ok` for their hypothesis, and that a finished check under a key of the step book means a step of the book (`Sound`), which is the
 soundness of the proof system and is stated here as the assumption it is.
 

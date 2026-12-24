@@ -13,7 +13,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use panzk_zkvm::solana_squared::step::{fold, l1::Programs};
+use panzk_zkvm::solana_squared::step::{closing, fold, l1::Programs};
 use serde_json::json;
 
 use crate::config::{ClusterManifest, ClusterNodeSpec, L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, for_the_owner};
@@ -297,13 +297,13 @@ const PROVIDER_KEY: &str = "provider.key";
 /// vault's room where L1 checks proofs.
 fn artifacts(network: &NetworkManifest, out: &Path, written: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut files: Vec<(PathBuf, PathBuf)> = crate::book::STATEMENTS.iter().map(|f| (crate::book::statements_dir().join(f), f.into())).collect();
-    if let L1ExecutionKind::L1ZkProof { room, root } = &network.execution {
+    if let L1ExecutionKind::L1ZkProof { room, root, .. } = &network.execution {
         let rooms = crate::core::rooms_dir();
         let of = |name: &str| Programs::files(name).into_iter().map(|f| (rooms.join(&f), Path::new("rooms").join(f)));
         files.extend(of(crate::l1::room_name(room)));
         if root.is_some() {
-            files.extend(of(fold::ROOT));
-            files.push((rooms.join(fold::ROOT).join(fold::KEY_FILE), Path::new("rooms").join(fold::ROOT).join(fold::KEY_FILE)));
+            files.extend(of(closing::ROOT));
+            files.push((rooms.join(closing::ROOT).join(closing::KEY_FILE), Path::new("rooms").join(closing::ROOT).join(closing::KEY_FILE)));
             // What folds are made with is beside the rooms, here as there ([`crate::core::folding`]).
             let beside = rooms.parent().ok_or("no directory of the programs")?;
             files.extend(fold::files().into_iter().map(|f| (beside.join(&f), f)));

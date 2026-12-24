@@ -3,9 +3,9 @@
 //!
 //! **Who runs one** ([`Operator`]) collects what the holders of its accounts sign, makes batches of it, proves them, and hands each to where the ledger settles: a node of the network, or whoever runs the
 //! ledger above. It has no state of its own that is worth anything. The ledger's is the network's to give (`GET /ledger/…`), and what waits for a batch is kept in a file only so that nobody has to sign
-//! again. Its key is of one account of the network, which pays the fees; it cannot move what is anybody's in the ledger.
+//! again. Its key is of one account of the network, which pays the fees; it cannot move what is anybody's in the ledger. Whoever runs a ledger that has others inside takes their proofs into its own.
 //!
-//! **Who uses one** ([`User`]) signs here, with a key that stays here. What a batch needs of an account of the ledger above, a deposit or a payment that lands there, is of a transaction that has the whole
+//! **Who uses one** ([`User`]) signs here, with one-time keys of a secret that stays here ([`Holder`]). In each ledger they are others, and so is the account. What a batch needs of an account of the ledger above, a deposit or a payment that lands there, is of a transaction that has the whole
 //! batch in its digest: so the operator makes and proves the batch first, tells what it is of, and the holder looks at that before they sign ([`User::approves`]).
 //!
 //! * `GET /` says which ledger it is and what waits;
@@ -19,25 +19,26 @@ use std::time::{Duration, Instant};
 
 use dsig_solana_wire::claim_run::child::lands;
 use dsig_solana_wire::ledger_run::Crossing;
-use ed25519_dalek::{Signer as _, SigningKey};
 use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode};
 use dsig_solana_wire::wind_out::MAX_WAY;
 use panzk_zkvm::solana_squared::evidence::StepChain;
-use panzk_zkvm::solana_squared::step::child::{self, Code, Settles};
-use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, stripped};
+use panzk_zkvm::solana_squared::step::child::{self, ChildLeg, Code, Settles};
+use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::{Ledger, Moves, Root, home_of, narrow, tx_of, wide};
-use panzk_zkvm::solana_squared::{Account, NATIVE, net};
+use panzk_zkvm::solana_squared::evidence::Proof;
+use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::below::{Act, Entry, Kept, MOST_PROOFS, Next, Out, PROOF_FEE, Settle, Word, of_told, proof_hex, signer_vk};
+use crate::below::{Act, Entry, Kept, Next, Out, PROOF_FEE, Settle, Word, of_told};
 use crate::book::{Env, PLAIN, address_of, unhex};
 use crate::bounty::{num, salt, text};
-use crate::config::{L1ExecutionKind, NetworkManifest, decode_hex_exact, load_ed25519_signing_key};
+use crate::config::{NetworkManifest, decode_hex_exact};
+use crate::holder::Holder;
 use crate::net::{Reply, refuse, reply};
-use crate::wire::{MempoolAction, ProverJob, ProverOutput, encode_proving_tape};
+use crate::wire::MempoolAction;
 
 /// How long a holder has to sign what a batch needs of them, and a batch to be in the ledger above.
 const TO_SIGN: Duration = Duration::from_secs(90);
@@ -82,17 +83,10 @@ fn ask(url: &str, body: Option<&Value>) -> Result<Value, String> {
     v.get_mut("ok").map(Value::take).ok_or_else(|| v["error"].as_str().map_or_else(|| format!("{url}: no answer"), str::to_owned))
 }
 
-/// An account: its state, its count and its lamports.
-#[derive(Clone, Copy, Debug)]
-struct Seen {
-    commitment: Root,
-    nonce: u64,
-    lamports: u64,
-}
-
-fn seen(a: &Account) -> Result<Seen, String> {
+/// The account of a key, and its lamports.
+fn seen(a: &Account) -> Result<(VkAccount, u64), String> {
     let k = a.as_vk().ok_or("an account that no key has opened")?;
-    Ok(Seen { commitment: narrow(&k.commitment).ok_or("a commitment")?, nonce: k.nonce, lamports: net(&a.holds(), NATIVE) as u64 })
+    Ok((k.clone(), net(&a.holds(), NATIVE) as u64))
 }
 
 /// A network and a node of it, which has the state of every ledger in it.
@@ -123,7 +117,7 @@ impl Network {
     }
 
     /// The account at `key` of the ledger at `path`, and that ledger's slot.
-    fn account(&self, path: &[Root], key: &Root) -> Result<(Seen, u64), String> {
+    fn account(&self, path: &[Root], key: &Root) -> Result<((VkAccount, u64), u64), String> {
         if path.is_empty() {
             let v = ask(&format!("{}/light/account/{}", self.node, hex_of(key)), None)?;
             let b = unhex("an account", text(&v, "account_hex")?)?;
@@ -135,17 +129,58 @@ impl Network {
     }
 }
 
-/// The word of the holder of `key` that their account at `at`, as `now` is, gains `lamports` in the transaction `tx` of the ledger called `inst`.
-fn word(key: &SigningKey, inst: &Root, tx: Root, at: Root, now: &Seen, slot: u64, lamports: i64) -> Result<Word, String> {
-    let pk = key.verifying_key().to_bytes();
-    let leg = Claim::Leg { tx, key: at, commitment: PLAIN, moves: Moves::lamports(lamports), before: now.commitment, vk: signer_vk(&pk), nonce: now.nonce, slot };
-    let m = wide(&leg.digest(inst).ok_or("a leg")?);
-    Ok(Word { account: at, new_commitment: PLAIN, lamports, auth_hex: hex::encode(key.sign(&m).to_bytes()), signer_pubkey_hex: Some(hex::encode(pk)) })
+/// The word of the holder `h` that their account, as `now` is, gains `lamports` in the transaction `tx` of the ledger called `inst`. Its key is not due to change ([`Signer::ready`]).
+fn word(h: &Holder, inst: &Root, tx: Root, now: &VkAccount, slot: u64, lamports: i64) -> Result<Word, String> {
+    let turn = h.turn(now, 0)?;
+    if turn.change().is_some() {
+        return Err("the account has to go over to its next key first".into());
+    }
+    let before = narrow(&now.commitment).ok_or("a commitment")?;
+    let leg = Claim::Leg { tx, key: h.account, commitment: PLAIN, moves: Moves::lamports(lamports), before, vk: turn.vk(), nonce: turn.nonce, slot };
+    Ok(Word { account: h.account, new_commitment: PLAIN, lamports, auth_hex: turn.sign(&leg.digest(inst).ok_or("a leg")?)?, signer_pubkey_hex: None })
 }
 
-/// The account of the holder of `key`, in whichever ledger.
-pub fn home(key: &SigningKey) -> Root {
-    home_of(&signer_vk(&key.verifying_key().to_bytes()), None, &PLAIN, 0)
+/// Whoever signs for accounts, one in the network and one in each ledger, by one secret.
+#[derive(Clone)]
+struct Signer {
+    net: Network,
+    file: PathBuf,
+}
+
+impl Signer {
+    /// Of the account in the ledger at `path`.
+    fn at(&self, path: &[Root]) -> Result<Holder, String> {
+        Holder::load(&self.file, &self.net.chain(path).instance())
+    }
+
+    /// The account in the ledger at `path` as it is now, with the slot there, when its key has nonces left for a while. When it is due the next key it is sent the change first: to `to`, which takes it for the ledger.
+    fn ready(&self, path: &[Root], to: &str) -> Result<(Holder, VkAccount, u64, u64), String> {
+        let h = self.at(path)?;
+        let ((now, lamports), slot) = self.net.account(path, &h.account)?;
+        if !panzk_zkvm::solana_squared::step::due(now.nonce) {
+            return Ok((h, now, lamports, slot));
+        }
+        h.send(|choice| {
+            let turn = h.turn(&now, choice)?;
+            let Some((next, auth)) = turn.change() else { return Ok(Value::Null) };
+            let (next, auth_hex) = (next, auth.to_owned());
+            if path.is_empty() {
+                let a = MempoolAction::ChangeKey { account: h.account, next, auth_hex, then: None };
+                ask(&format!("{to}/submit"), Some(&serde_json::to_value(a).map_err(|e| e.to_string())?))
+            } else {
+                ask(&format!("{to}/act"), Some(&serde_json::to_value(Act::ChangeKey { account: h.account, next, auth_hex }).map_err(|e| e.to_string())?))
+            }
+        })?;
+        let begun = Instant::now();
+        while begun.elapsed() < TO_SETTLE {
+            let ((a, lamports), slot) = self.net.account(path, &h.account)?;
+            if a.vk != now.vk {
+                return Ok((h, a, lamports, slot));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Err(format!("the change of key was asked for, and no batch has it after {} s", TO_SETTLE.as_secs()))
+    }
 }
 
 // --- What a holder asks of an operator ---
@@ -154,7 +189,6 @@ pub fn home(key: &SigningKey) -> Root {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Join {
     pub account: Root,
-    pub signer_pubkey_hex: String,
     /// The address in the ledger, and the lamports that go there.
     pub entry: Option<(Root, u64)>,
     pub acts: Vec<Act>,
@@ -232,10 +266,9 @@ pub struct Operator {
     net: Network,
     /// To check what is handed in, as whoever gets the batch will.
     env: Mutex<Env>,
-    room: String,
     path: Vec<Root>,
     above: Above,
-    key: SigningKey,
+    by: Signer,
     every: Duration,
     gpu: bool,
     file: PathBuf,
@@ -252,7 +285,7 @@ pub struct Serve {
     /// Whoever runs the ledger above, where that is not the network itself.
     #[arg(long)]
     above: Option<String>,
-    /// An Ed25519 key (`solana-keygen new`), whose account in the network pays the fees.
+    /// A file with a secret of 32 bytes, whose account in the network pays the fees.
     #[arg(long)]
     key: PathBuf,
     #[arg(long, default_value = "127.0.0.1:8890")]
@@ -271,7 +304,6 @@ pub struct Serve {
 impl Operator {
     pub fn new(o: &Serve) -> Result<Self, String> {
         let m = NetworkManifest::load(&o.at.network)?;
-        let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { return Err("ledgers settle in a network whose vault checks proofs, and this one's does not".into()) };
         let env = Env::new(&m, None, &o.dir)?;
         let (net, path) = (Network::new(&m, o.at.node.as_deref(), &env)?, path_of(&o.at.ledger)?);
         let (_, up) = path.split_last().ok_or("--in: which ledger to run, by the accounts that lead to it")?;
@@ -292,16 +324,15 @@ impl Operator {
         let waits = Waits { since: (!acts.is_empty()).then(Instant::now), acts, ..Waits::default() };
         Ok(Operator {
             above: Above { path: up.to_vec(), url },
-            net,
             env: Mutex::new(env),
-            room: room.clone(),
             path,
-            key: load_ed25519_signing_key(&o.key)?,
+            by: Signer { net: net.clone(), file: o.key.clone() },
             every: Duration::from_secs(o.every),
             gpu: o.gpu,
             file,
             waits: Mutex::new(waits),
             kept: Mutex::new(kept),
+            net,
         })
     }
 
@@ -309,18 +340,10 @@ impl Operator {
         *self.path.last().expect("a ledger's own account")
     }
 
-    /// The batch from `kept` that takes in `entries` and does `acts`, if whoever gets it will take it: the program runs, and what it leaves is shown.
+    /// The batch from `kept` that takes in `entries` and does `acts`, if whoever gets it will take it: the program runs, and a proof has room for it.
     fn batch(&self, kept: &Kept, entries: &[Entry], acts: &[Act]) -> Result<Next, String> {
-        let of = self.net.chain(&self.path);
-        let next = Next::of(&of, &self.net.code, kept, entries, acts)?;
-        let env = lock(&self.env);
-        env.has_room(&next.batch, vec![])?;
-        if next.claims().iter().any(|c| matches!(c, Claim::Leg { vk, .. } if *vk == self.net.code.vk())) {
-            env.know_key()?;
-        }
-        if !stripped(&env.world, &of, next.claims(), &next.shown)?.is_empty() {
-            return Err("a signature that nothing shows".into());
-        }
+        let next = Next::of(&self.net.chain(&self.path), &self.net.code, kept, entries, acts)?;
+        lock(&self.env).has_room(&next.batch, vec![])?;
         Ok(next)
     }
 
@@ -335,6 +358,9 @@ impl Operator {
     /// Take an act for the next batch.
     fn take(&self, a: Act) -> Result<Value, String> {
         let kept = lock(&self.kept).clone();
+        if let Act::Settle(s) = &a {
+            self.inside(&kept, s)?;
+        }
         let mut w = lock(&self.waits);
         if w.acts.contains(&a) {
             return Ok(json!({ "waiting": w.acts.len() }));
@@ -356,16 +382,24 @@ impl Operator {
         Ok(json!({ "waiting": w.acts.len() }))
     }
 
-    fn join(&self, j: Join) -> Result<Value, String> {
-        let pk: [u8; 32] = decode_hex_exact("signer_pubkey_hex", &j.signer_pubkey_hex)?;
-        if home_of(&signer_vk(&pk), None, &PLAIN, 0) != j.account {
-            return Err("the account above is not that signer's".into());
+    /// Check the proof that a ledger inside this one brings, before it is in a batch with others.
+    fn inside(&self, kept: &Kept, s: &Settle) -> Result<(), String> {
+        let next = self.batch(kept, &[], std::slice::from_ref(&Act::Settle(Box::new(s.clone()))))?;
+        let of = self.net.chain(&self.path);
+        let keys = crate::core::tree_keys()?;
+        for (c, p) in next.claims().iter().zip(&next.shown) {
+            let Proof::Child(l) = p else { return Err("a claim that is no ledger's".into()) };
+            l.below(&keys, &of.instance(), c)?.span.holds()?;
         }
+        Ok(())
+    }
+
+    fn join(&self, j: Join) -> Result<Value, String> {
         let next = self.batch(&lock(&self.kept).clone(), &self.entries(&j), &j.acts)?;
         match (next.landed()?, &j.entry) {
-            (Some((to, n)), None) if to == j.account && n > self.fee(&next) => {}
+            (Some((to, n)), None) if to == j.account && n > self.fee() => {}
             (None, Some(_)) => {}
-            (Some(_), None) => return Err(format!("what lands is for the account that joins, and more than the fee of {} lamports", self.fee(&next))),
+            (Some(_), None) => return Err(format!("what lands is for the account that joins, and more than the fee of {} lamports", self.fee())),
             _ => return Err("either lamports that go in or lamports that land above".into()),
         }
         let mut w = lock(&self.waits);
@@ -385,12 +419,9 @@ impl Operator {
         j.entry.iter().map(|(to, lamports)| Entry { to: *to, lamports: *lamports, back: j.account }).collect()
     }
 
-    /// The fee of the batch above: only the network asks one, for each proof in it.
-    fn fee(&self, n: &Next) -> u64 {
-        fn proofs(shown: &[panzk_zkvm::solana_squared::evidence::Proof]) -> u64 {
-            shown.iter().map(|p| if let panzk_zkvm::solana_squared::evidence::Proof::Child(c) = p { 1 + proofs(&c.shown) } else { 0 }).sum()
-        }
-        if self.above.path.is_empty() { PROOF_FEE * (1 + proofs(&n.shown)) } else { 0 }
+    /// The fee of the batch above: only the network asks one.
+    fn fee(&self) -> u64 {
+        if self.above.path.is_empty() { PROOF_FEE } else { 0 }
     }
 
     /// Make and settle one batch, if there is something to make it of.
@@ -455,19 +486,14 @@ impl Operator {
         if let Some((id, _)) = join {
             self.says(*id, Joined::Proving);
         }
-        let job = ProverJob::L1TransparentSpan {
-            job_id: 0,
-            first_seq: kept.batches,
-            last_seq: kept.batches,
-            room_name: self.room.clone(),
-            tape_wire_hex: hex::encode(encode_proving_tape(&next.batch.proving_tape())),
-        };
-        let profile = self.net.of.profile;
-        let ProverOutput::L1TransparentSpan { proof_words, .. } = crate::core::execute_prover_job(&job, profile, 0, self.gpu)? else { return Err("another job's proof".into()) };
+        let inside: Vec<(usize, ChildLeg)> = next.shown.iter().enumerate().filter_map(|(i, p)| if let Proof::Child(l) = p { Some((i, (**l).clone())) } else { None }).collect();
+        let span = crate::core::prove_span(&next.batch.proving_tape(), crate::core::SPAN_ROOM, &inside, self.gpu)?;
+        // What this proof has taken in goes no further.
+        let handed: Vec<Act> = all.iter().cloned().map(Act::taken_in).collect();
         let proved = begun.elapsed();
 
         // Who is in the transaction above: whoever joins first, then the ledger, then this key's account for the fee. What lands leaves room for nobody else.
-        let (fee, landed, me) = (self.fee(&next), next.landed()?, home(&self.key));
+        let (fee, landed, me) = (self.fee(), next.landed()?, self.by.at(&[])?.account);
         let (touched, at) = match (join, landed) {
             (Some((_, j)), Some(_)) => (vec![self.me(), j.account], 0),
             (Some((_, j)), None) if fee == 0 => (vec![j.account, self.me()], 1),
@@ -488,22 +514,21 @@ impl Operator {
                     None => -i64::try_from(entries.iter().map(|e| e.lamports).sum::<u64>()).map_err(|_| "an amount")?,
                 };
                 let auth_hex = self.signature(*id, ToSign::of(&settles, gains, slot))?;
-                with.push(Word { account: j.account, new_commitment: PLAIN, lamports: gains, auth_hex, signer_pubkey_hex: Some(j.signer_pubkey_hex.clone()) });
+                with.push(Word { account: j.account, new_commitment: PLAIN, lamports: gains, auth_hex, signer_pubkey_hex: None });
             }
             if settles.touched.contains(&me) && landed.is_none() {
-                let (now, slot) = slot_of(&me).map_err(|e| format!("the account {} that pays this ledger's fees: {e}", hex_of(&me)))?;
-                with.push(word(&self.key, &inst, tx, me, &now, slot, -i64::try_from(fee).map_err(|_| "an amount")?)?);
+                let (h, now, _, slot) = self.by.ready(&[], &self.net.node).map_err(|e| format!("the account {} that pays this ledger's fees: {e}", hex_of(&me)))?;
+                with.push(word(&h, &inst, tx, &now, slot, -i64::try_from(fee).map_err(|_| "an amount")?)?);
             }
             let s = Settle {
                 account: self.me(),
                 number: kept.batches,
                 entries: entries.clone(),
-                acts: all.clone(),
+                acts: handed.clone(),
                 with,
                 at,
                 fee,
-                under_hex: hex::encode(self.net.code.keys[0]),
-                proof_hex: proof_hex(&proof_words),
+                proof_hex: hex::encode(span.to_bytes()),
             };
             match self.hand_in(s) {
                 Ok(()) => break,
@@ -566,7 +591,7 @@ impl Operator {
             "waiting": w.acts.len(),
             "joining": w.joins.values().filter(|j| !matches!(j.1, Joined::Settled(_) | Joined::Failed(_))).count(),
             "every_s": self.every.as_secs(),
-            "fees_paid_by": hex_of(&home(&self.key)),
+            "fees_paid_by": self.by.at(&[]).map(|h| hex_of(&h.account)).unwrap_or_default(),
             "trouble": w.trouble,
         })
     }
@@ -656,13 +681,13 @@ pub struct At {
     ledger: String,
 }
 
-/// A holder of accounts, with their key.
+/// A holder of accounts, with their secret.
 pub struct User {
     net: Network,
     path: Vec<Root>,
     /// Who runs the ledger: the node for the network's own.
     to: String,
-    key: SigningKey,
+    by: Signer,
 }
 
 impl User {
@@ -675,11 +700,17 @@ impl User {
             (_, true) => net.node.clone(),
             (None, false) => return Err("--to: where whoever runs that ledger listens".into()),
         };
-        Ok(User { net, path, to, key: load_ed25519_signing_key(key)? })
+        Ok(User { by: Signer { net: net.clone(), file: key.to_path_buf() }, net, path, to })
     }
 
-    pub fn home(&self) -> Root {
-        home(&self.key)
+    /// The account in the ledger.
+    pub fn home(&self) -> Result<Root, String> {
+        self.by.at(&self.path).map(|h| h.account)
+    }
+
+    /// The account in the ledger above.
+    fn home_above(&self) -> Result<Root, String> {
+        self.by.at(self.above()?).map(|h| h.account)
     }
 
     fn act(&self, a: &Act) -> Result<Value, String> {
@@ -687,13 +718,13 @@ impl User {
     }
 
     /// Make the account of the key `vk`, in the state `commitment`, and wait until the network has it: its address. One that is there already is as good.
-    fn make(&self, vk: Root, commitment: Root, number: u64, signer: Option<String>) -> Result<Root, String> {
+    fn make(&self, vk: Root, commitment: Root, number: u64) -> Result<Root, String> {
         let at = home_of(&vk, None, &commitment, number);
         if self.net.account(&self.path, &at).is_ok() {
             return Ok(at);
         }
         if self.path.is_empty() {
-            let a = MempoolAction::CreateAccount { vk, commitment, number, signer_pubkey_hex: signer };
+            let a = MempoolAction::CreateAccount { vk, commitment, number, signer_pubkey_hex: None };
             ask(&format!("{}/submit", self.to), Some(&serde_json::to_value(&a).map_err(|e| e.to_string())?))?;
         } else {
             self.act(&Act::Open { vk, commitment, number })?;
@@ -708,49 +739,49 @@ impl User {
         Err(format!("the account {} was asked for, and no batch has it after {} s", hex_of(&at), TO_SETTLE.as_secs()))
     }
 
-    /// Open this key's account in the ledger.
+    /// Open this secret's account in the ledger. One that is there goes over to its next key, if that is due.
     pub fn open(&self) -> Result<Root, String> {
-        let pk = self.key.verifying_key().to_bytes();
-        self.make(signer_vk(&pk), PLAIN, 0, Some(hex::encode(pk)))
+        let at = self.make(self.by.at(&self.path)?.first, PLAIN, 0)?;
+        self.by.ready(&self.path, &self.to)?;
+        Ok(at)
     }
 
     /// Make a ledger inside this one: its account here. It has nothing, and anybody may run it.
     pub fn found(&self, number: u64) -> Result<Root, String> {
         shallow(&[&self.path[..], &[Root::default()]].concat())?;
-        self.make(self.net.code.vk(), Ledger::default().root(), number, None)
+        self.make(self.net.code.vk(), Ledger::default().root(), number)
     }
 
     /// A transaction in the ledger by which `out` leaves it from this key's account.
     fn leaves(&self, out: Out, fee: u64) -> Result<Act, String> {
-        let me = self.home();
-        let (now, slot) = self.net.account(&self.path, &me)?;
-        let gone = out.lamports.checked_add(fee).filter(|n| *n <= now.lamports).ok_or_else(|| format!("the account has {} lamports there", now.lamports))?;
+        let (h, now, lamports, slot) = self.by.ready(&self.path, &self.to)?;
+        let gone = out.lamports.checked_add(fee).filter(|n| *n <= lamports).ok_or_else(|| format!("the account has {lamports} lamports there"))?;
         let (salt, exits) = (salt()?, vec![out]);
-        let tx = tx_of(&salt, &exits.iter().map(Out::crossing).collect::<Vec<_>>(), [me].into_iter());
+        let tx = tx_of(&salt, &exits.iter().map(Out::crossing).collect::<Vec<_>>(), [h.account].into_iter());
         let inst = self.net.chain(&self.path).instance();
-        let w = word(&self.key, &inst, tx, me, &now, slot, -i64::try_from(gone).map_err(|_| "an amount")?)?;
+        let w = word(&h, &inst, tx, &now, slot, -i64::try_from(gone).map_err(|_| "an amount")?)?;
         Ok(Act::Move { salt, legs: vec![w], exits, fee })
     }
 
     /// A payment of `lamports` to the account `to` of the ledger, signed by this key. Whoever has that account signs for what it gets ([`Self::accept`]), as every account of a key does here, and hands
     /// it in.
     pub fn pay(&self, to: Root, lamports: u64) -> Result<Act, String> {
-        let (me, salt) = (self.home(), salt()?);
-        let (now, slot) = self.net.account(&self.path, &me)?;
-        let n = i64::try_from(lamports).ok().filter(|_| lamports <= now.lamports).ok_or_else(|| format!("the account has {} lamports there", now.lamports))?;
-        let (tx, inst) = (tx_of(&salt, &[], [me, to].into_iter()), self.net.chain(&self.path).instance());
+        let salt = salt()?;
+        let (h, now, has, slot) = self.by.ready(&self.path, &self.to)?;
+        let n = i64::try_from(lamports).ok().filter(|_| lamports <= has).ok_or_else(|| format!("the account has {has} lamports there"))?;
+        let (tx, inst) = (tx_of(&salt, &[], [h.account, to].into_iter()), self.net.chain(&self.path).instance());
         let theirs = Word { account: to, new_commitment: PLAIN, lamports: n, auth_hex: String::new(), signer_pubkey_hex: None };
-        Ok(Act::Move { salt, legs: vec![word(&self.key, &inst, tx, me, &now, slot, -n)?, theirs], exits: vec![], fee: 0 })
+        Ok(Act::Move { salt, legs: vec![word(&h, &inst, tx, &now, slot, -n)?, theirs], exits: vec![], fee: 0 })
     }
 
     /// Sign for what a payment gives this key's account, and hand it in.
     pub fn accept(&self, a: Act) -> Result<Value, String> {
         let Act::Move { salt, mut legs, exits, fee } = a else { return Err("not a payment".into()) };
-        let me = self.home();
+        let me = self.home()?;
         let tx = tx_of(&salt, &exits.iter().map(Out::crossing).collect::<Vec<_>>(), legs.iter().map(|l| l.account));
         let mine = legs.iter_mut().find(|l| l.account == me).filter(|l| l.lamports > 0).ok_or("a payment to somebody else")?;
-        let (now, slot) = self.net.account(&self.path, &me)?;
-        *mine = word(&self.key, &self.net.chain(&self.path).instance(), tx, me, &now, slot, mine.lamports)?;
+        let (h, now, _, slot) = self.by.ready(&self.path, &self.to)?;
+        *mine = word(&h, &self.net.chain(&self.path).instance(), tx, &now, slot, mine.lamports)?;
         self.act(&Act::Move { salt, legs, exits, fee })
     }
 
@@ -765,13 +796,14 @@ impl User {
 
     /// Put `lamports` in from this key's account in the ledger above.
     pub fn deposit(&self, lamports: u64) -> Result<u64, String> {
-        self.joined(Join { account: self.home(), signer_pubkey_hex: hex::encode(self.key.verifying_key().to_bytes()), entry: Some((self.home(), lamports)), acts: vec![] })
+        self.joined(Join { account: self.home_above()?, entry: Some((self.home()?, lamports)), acts: vec![] })
     }
 
     /// Have `lamports` of the account in the ledger land in this key's account in the one above, less the fee.
     pub fn land(&self, lamports: u64) -> Result<u64, String> {
-        let act = self.leaves(Out { to: self.home(), lamports, lands: true }, 0)?;
-        self.joined(Join { account: self.home(), signer_pubkey_hex: hex::encode(self.key.verifying_key().to_bytes()), entry: None, acts: vec![act] })
+        let up = self.home_above()?;
+        let act = self.leaves(Out { to: up, lamports, lands: true }, 0)?;
+        self.joined(Join { account: up, entry: None, acts: vec![act] })
     }
 
     /// Be in a batch, and sign what it needs: the batch's number.
@@ -797,7 +829,7 @@ impl User {
 
     /// Look at what a batch needs signed for `j`, and sign it if it is that and no more.
     pub fn approves(&self, j: &Join, s: &ToSign) -> Result<String, String> {
-        let me = self.home();
+        let me = self.home_above()?;
         let of = s.settles(*self.path.last().ok_or("--in: which ledger")?)?;
         of.sound()?;
         if of.touched.iter().filter(|k| **k == me).count() != 1 {
@@ -814,14 +846,24 @@ impl User {
             None => {
                 let mine: i128 = of.exits.iter().filter(|x| lands(x) && x.to == me).map(|x| i128::from(x.n)).sum();
                 let asked: i128 = j.acts.iter().flat_map(|a| if let Act::Move { exits, .. } = a { &exits[..] } else { &[] }).filter(|x| x.lands).map(|x| i128::from(x.lamports)).sum();
-                if mine != asked || all < mine - i128::from(PROOF_FEE) * MOST_PROOFS as i128 || all > mine {
+                if mine != asked || all < mine - i128::from(PROOF_FEE) || all > mine {
                     return Err(format!("the batch gives this key's account {all} lamports of {asked}"));
                 }
             }
         }
         let above = self.above()?;
-        let (now, _) = self.net.account(above, &me)?;
-        Ok(word(&self.key, &self.net.chain(above).instance(), of.tx(), me, &now, s.slot, s.lamports)?.auth_hex)
+        let (h, now) = if above.is_empty() {
+            let (h, now, ..) = self.by.ready(above, &self.net.node)?;
+            (h, now)
+        } else {
+            // A change of key there goes to whoever runs that ledger, whom this one does not know.
+            let ((now, _), _) = self.net.account(above, &me)?;
+            if panzk_zkvm::solana_squared::step::due(now.nonce) {
+                return Err("the account in the ledger above is due its next key: `ledger open` there, and then this again".into());
+            }
+            (self.by.at(above)?, now)
+        };
+        Ok(word(&h, &self.net.chain(above).instance(), of.tx(), &now, s.slot, s.lamports)?.auth_hex)
     }
 }
 

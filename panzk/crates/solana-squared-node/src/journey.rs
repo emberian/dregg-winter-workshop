@@ -165,7 +165,7 @@ impl Journey {
     /// A batch as it is served to everybody.
     fn served(&self, seq: u64) -> Result<(Header, LightProofParts, Vec<u8>), String> {
         let v = self.until("the batch to be served", || self.ask(&format!("/light/batch/{seq}"), None).map(Some))?;
-        let header = Header::from_bytes(&unhex(&v["header_hex"])?.try_into().map_err(|_| "not a header")?);
+        let header = crate::wire::read_header(&unhex(&v["header_hex"])?)?;
         let cert = read_op_cert(&mut BinReader::new(&unhex(&v["cert_hex"])?)).ok_or("not a certificate")?;
         let availability = decode_availability(&unhex(&v["availability_hex"])?).ok_or("not a sample")?;
         Ok((header, (cert, availability), unhex(&v["data_hex"])?))

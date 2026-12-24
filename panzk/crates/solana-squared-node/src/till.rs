@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use solana_transaction::versioned::VersionedTransaction;
@@ -127,6 +128,29 @@ impl Till {
         self.account(who).owed()
     }
 
+    /// Write down what comes of `earned`, and see to the payments, until nobody can earn any more or the disk does not take it. `pay` is [`Self::pay`] with a client of L1. It is asked after each proof too: on
+    /// a network where one follows another there is no quiet moment to wait for.
+    pub fn run(mut self, earned: &Receiver<(Address, u64)>, name: &str, mut pay: impl FnMut(&mut Self) -> Result<u64, String>) {
+        loop {
+            match earned.recv_timeout(Duration::from_secs(5)) {
+                Ok((who, lamports)) => {
+                    // A disk that does not take what somebody has earned ends the node, as it does with the log.
+                    if let Err(e) = self.earns(who, lamports) {
+                        eprintln!("[{name}] {e}");
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            match pay(&mut self) {
+                Ok(0) => {}
+                Ok(n) => println!("provers are paid {n} lamports"),
+                Err(e) => eprintln!("[{name}] {e}"),
+            }
+        }
+    }
+
     /// Pay whoever is due, if it is time to look: the lamports that are paid now. An error leaves everything owed.
     pub fn pay<R: L1Rpc>(&mut self, l1: &VaultClient<R>) -> Result<u64, String> {
         if self.sent.is_none() && (self.looked.is_some_and(|t| t.elapsed() < EVERY) || !self.of.values().any(|a| a.owed() >= LEAST)) {
@@ -186,6 +210,31 @@ mod tests {
     use super::*;
     use crate::l1::L1Adapter as _;
     use crate::l1::tests::{net, opened};
+
+    /// Proofs come one after another without a pause, and whoever makes them is paid meanwhile.
+    #[test]
+    fn a_busy_network_pays_its_provers() {
+        let n = net();
+        let l = opened(&n);
+        let dir = tempfile::tempdir().unwrap();
+        let (tell, earned) = std::sync::mpsc::channel();
+        let paid = std::sync::atomic::AtomicBool::new(false);
+        let all = std::thread::scope(|s| {
+            // Longer than any wait for a quiet moment.
+            let proofs = s.spawn(|| {
+                let tell = tell;
+                (0..200).take_while(|_| {
+                    tell.send(([0xC7; 32], LEAST)).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    !paid.load(std::sync::atomic::Ordering::Relaxed)
+                }).count()
+            });
+            Till::open(dir.path()).unwrap().run(&earned, "test", |t| t.pay(&l).inspect(|n| if *n > 0 { paid.store(true, std::sync::atomic::Ordering::Relaxed) }));
+            proofs.join().unwrap()
+        });
+        assert!(all < 200, "paid when no more proofs came, and not before");
+        assert!(l.balance(&[0xC7; 32]).unwrap() >= LEAST);
+    }
 
     /// Each is paid once, when it has earned enough, whatever stops the process: with the payment written and not sent, or sent and not known to be.
     #[test]
