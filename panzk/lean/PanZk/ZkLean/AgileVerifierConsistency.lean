@@ -9,7 +9,7 @@ About every derivation of the kernel's judgments over `AgileVerifierEnv.env`, th
 are exported, that types only the sorts `Prop`, `Type` and `Type 1`:
 
 * `agile_consistent_below_three`: none proves `∀ P : Prop, P`.
-* `agile_admits_below_three`: **one that proves the statement `AdmitsVerifier` about a verifier makes Lean's `AdmitsVerifier` about it true**;
+* `agile_admits_consistent_below_three`: **one that proves the statement `AdmitsVerifier` about a verifier makes Lean's `AdmitsVerifier` about it true**;
 * `agile_caged_below_three`, `agile_refines_below_three`, `agile_migrates_below_three`: and so for `CagedVerifier`, `Refines` and `Migrates`.
 
 So the kernel proof is about the verifier, its key, the commitment and the view themselves and not only about a term. `agile_admits_of_certificate`
@@ -107,7 +107,7 @@ variable {lps : List Nat} {ports : Ports} {exit : Nat} {permitted : Lbls} {code 
 
 /-- **A kernel proof of the statement about a cell's verifier makes Lean's statement about it true**, if it types only `Prop`, `Type` and
 `Type 1`. -/
-theorem agile_admits_below_three
+theorem agile_admits_consistent_below_three
     (h : EqIn (Below 3) ⟨env, lps⟩ [] pf pf (goalE ports exit permitted code vk rounds bound com view inv labels)) :
     AdmitsVerifier ports exit permitted code vk rounds bound com view inv labels :=
   of_model KernelSets.threeUniverses (by decide) (fun _ => v_goalE ports exit permitted code vk rounds bound com view inv labels) h
@@ -132,11 +132,11 @@ theorem agile_migrates_below_three {com' : Tm} {view' : Tms} {inv' : Fm}
 theorem agile_admits_of_certificate {ct : TyCert} (hs : sortsT (fun u => decide (Below 3 u)) ct = true)
     (h : checkTy ⟨env, lps⟩ [] ct = some (pf, goalE ports exit permitted code vk rounds bound com view inv labels)) :
     AdmitsVerifier ports exit permitted code vk rounds bound com view inv labels :=
-  agile_admits_below_three ((checkTy_in _ _ ct _ _ hs h).mono fun _ hu => of_decide_eq_true hu)
+  agile_admits_consistent_below_three ((checkTy_in _ _ ct _ _ hs h).mono fun _ hu => of_decide_eq_true hu)
 
 end Below
 
-#assert_std_axioms agileModel agile_consistent_below_three agile_admits_below_three agile_caged_below_three agile_refines_below_three
+#assert_std_axioms agileModel agile_consistent_below_three agile_admits_consistent_below_three agile_caged_below_three agile_refines_below_three
   agile_migrates_below_three agile_admits_of_certificate
 
 end PanZk.ZkLean.AgileVerifierConsistency

@@ -41,14 +41,16 @@ def iface : List Name :=
 /-- No external verifier is permitted. -/
 def noneE : Lean.Expr := .const ``AgileVerifier.Lbls.nil []
 
-/-- What is exported: the name of the files, the theorem and its arguments. -/
-def statements : List (String × String × List Lean.Expr) :=
+/-- What is exported: the name of the files, the theorem and its arguments. `tree` is the layout of `tree_admitted`: its commitment, view and
+invariant. -/
+def statements (tree : List Lean.Expr) : List (String × String × List Lean.Expr) :=
   [("direct", "direct_admitted", [noneE]),
    ("tree", "tree_admitted", [noneE]),
    ("fold_refines", "fold_refines", []),
    ("fold", "fold_admitted", [noneE]),
    ("migrate_a_b", "migrate_a_b", []),
    ("migrate_b_a", "migrate_b_a", []),
+   ("migrate_same", "migrate_same", tree),
    ("dead_caged", "dead_caged", [noneE]),
    ("attested", "attested_admitted", [])]
 
@@ -155,7 +157,8 @@ def run (args : List String) : IO UInt32 := do
     refuse lenv iface priv "the proof without a way out offered for the verifier that accepts nothing"
       (Lean.mkAppN (.const ``AgileVerifier.AdmitsVerifier []) (ports :: .const ``Nat.zero [] :: rest).toArray) dead fuelOfRefusals
   let mut faces : List (Name × String) := []
-  for (name, thm, args) in statements do
+  let (tree, _) ← instanceOf lenv ns "tree_admitted" #[noneE]
+  for (name, thm, args) in statements (tree.getAppArgs.extract 7 10).toList do
     unless only.all (· == name) do continue
     let t₀ ← IO.monoMsNow
     let (goal, pf) ← instanceOf lenv ns thm args.toArray
