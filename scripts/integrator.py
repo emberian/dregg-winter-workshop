@@ -1630,6 +1630,8 @@ def lagging(g, res, behind):
         return
     if g.get("waits") and not S["gates"].get(g["id"], {}).get("stands"):
         res.update(status="no-artifact-yet", waits=g["waits"], note=f"red with {g['waits'][0]} older than its sources. {res['note']}")
+    elif g.get("absent") and any(re.search(r"No such file|NotFound", w[2]) for w in res.get("why") or []):
+        res.update(status="no-artifact-yet", waits=g["absent"], note=f"red without {g['absent'][0]}, which no emission has written yet. {res['note']}")
     elif res.get("why") and all(re.search(r"SHA-256 mismatch|digest pin mismatch|is not the book the Lean sources define|artifacts/.*No such file", w[2]) for w in res["why"]):
         res["status"] = "no-artifact-yet"
 
@@ -2135,6 +2137,7 @@ def batch_of(c, wide, asked, alone):
     run, seq, shas = [], S["artseq"], {}
     outputs = [o for j in art_jobs(src) for o in j["outputs"].split()] if behind else []
     moved = changed(arts, c) or [] if behind else []
+    absent = [o for o in outputs if not (src / o).exists()]          # declared by this commit, and not emitted yet
     aged = {o for j in art_jobs(src) for o in j["outputs"].split() if any(under(p, lean_deps(src, j["dir"])) and p.endswith(".lean") for p in moved)} if behind else set()
     for g in good:
         ks = [(g["pid"], g["features"]) + tuple(x) for x in g["targets"]]
@@ -2151,6 +2154,7 @@ def batch_of(c, wide, asked, alone):
                 x.update(status="compiles-again", why=[], log="", note=f"compiles again since {bid}, and has not run yet")
         g["older"] = older(g, c, behind, outputs, swaps)
         named = {os.path.normpath(os.path.join(g["dir"], v.split("=", 1)[1])) for v in shlex.split(g["env"]) if "=" in v}
+        g["absent"] = [o for o in absent if under(o.rstrip("/"), g["closure"])][:9]
         g["waits"] = sorted(o for o in aged if o in named or g.get("cmd") and under(o.rstrip("/"), g["closure"]))
         lack = [n for p, n in lean_exes(g["env"]) if FORGE and not (src / lean_exe_path(p, n)).is_file()]
         if lack:
@@ -2367,7 +2371,7 @@ def queue(g, c, bid, seq, behind=None, view=None):
         for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
             os.link(x, HEAVY_BINS / own / "sbf" / x.name)
         (HEAVY_BINS / own / "tree").write_text(f"{bid}-{c[:9]}")
-    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "older": g.get("older", "")}
+    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "absent": g.get("absent", []), "older": g.get("older", "")}
 
 
 def may_name(rq, f):
