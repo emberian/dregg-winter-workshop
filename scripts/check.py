@@ -35,7 +35,7 @@ How a question is answered, the first that fits:
   run        In a private copy-on-write view of the newest snapshot, in turn. Four places are for questions of up to two
              minutes, three for up to ten (four when no short one waits), two for longer ones, by what the question took before; one that outgrows its
              place leaves it to the next and goes on with less of the machine. In each line the shorter go first, the
-             lanes named critical before others (`critical`), a lane that asks the same thing over and over last, and a
+             lanes named critical (`critical`) have two places of each size to themselves, a lane that asks the same thing over and over last, and a
              minute of waiting counts as a minute less to run, so everybody's turn comes. You are told your place and an
              estimate, and where else to go when that is long.
 A lane has one question on one topic in line: asking again with other files takes the older one's place and ends it.
@@ -66,6 +66,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -489,7 +490,11 @@ def at_the_desk(v, req, lock):
                 pass
         req["left"] = req["left"] or time.time()
     threading.Thread(target=hang_up, daemon=True).start()
+    if req.get("marks"):
+        print("\x1ewaits", flush=True)
     res = wait_turn(v, req, lock)
+    if req.get("marks"):
+        print("\x1ebegins", flush=True)
     if isinstance(res, dict):                                 # answered without a run of its own
         say(req, res)
     else:
@@ -565,13 +570,14 @@ def wait_turn(v, req, lock):
                 busy = [r for _, r in every.values() if r.get("began") and size(r | {"began": None}) == kind and size(r) == kind]
                 late = sum(1 for _, r in every.values() if r.get("began") and size(r) == "long")
                 here = places(kind, any(size(r) == "short" and not r.get("began") and not r["leader"] and not r["left"] for _, r in every.values()))
+                line = [r for r in line if r["critical"] == req["critical"]]     # those have two places of each size beside the others
                 pos = next((i for i, r in enumerate(line) if r["id"] == req["id"]), len(line))
                 avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
                 arc = 0 if SECOND else int(re.search(r"^size +\d+ +(\d+)", Path("/proc/spl/kstat/zfs/arcstats").read_text(), re.M)[1]) / 2**30
                 room = avail + max(0, arc - 16) > (6 if kind == "short" or SECOND else 12)
                 # What outgrew its place runs on a sliver of the machine and holds nobody up, except more long ones.
                 full = kind == "medium" and sum(1 for _, r in every.values() if r.get("began") and size(r) != "long") >= 14 or kind == "long" and late >= 10 and not req["critical"]
-                why = "soon" if o == "soon" else "line" if pos or len(busy) >= here or full else "" if room else "memory"
+                why = "soon" if o == "soon" else "line" if pos or sum(1 for r in busy if r["critical"] == req["critical"]) >= (2 if req["critical"] else here) or full else "" if room else "memory"
                 if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 8:
                     why = "line"
                 if not why and req["left"]:
@@ -1403,9 +1409,14 @@ def quote(line):
     print(json.dumps({"wait": 1e9 if not n or not js else 0 if same < n else ahead / n, "est": req["est"], "behind": age, "mine": any(topic(r) == topic(req) and r["lane"] == req["lane"] for r in rs)}))
 
 
+def can_move(req):
+    """A question of cargo's with a modest cap. (A limit given out of caution is cut to half an hour there.)"""
+    return not req["repo"] and req["do"] in ("cargo", "test") and req["mem"] <= 16 and not req["at"]
+
+
 def choose(req):
-    """The machine for a question of cargo's: hbox unless the other answers clearly sooner. Its line for the same topic decides first."""
-    if req["repo"] or req["do"] not in ("cargo", "test") or req["mem"] > 14 or req["limit"] > 30 or req["at"]:
+    """The machine for a question: hbox unless the other answers clearly sooner. A line it already has for the same topic decides first."""
+    if not can_move(req):
         return "hbox"
     q = base64.b64encode(json.dumps({k: req[k] for k in ("do", "crate", "target", "args", "filters", "files", "cmd", "limit", "lane", "after")}).encode()).decode()
     with cf.ThreadPoolExecutor(2) as ex:
@@ -1415,6 +1426,8 @@ def choose(req):
             except (subprocess.TimeoutExpired, ValueError):
                 return None
         a, b = ex.map(one, ("hbox", "locke"))
+    if req.get("moving"):
+        return "locke" if b and b["wait"] == 0 else "hbox"
     if not b or b["wait"] > 1e8 or a and a["mine"]:
         return "hbox"
     return "locke" if not a or b["mine"] or a["wait"] > b["wait"] + 45 else "hbox"
@@ -1698,20 +1711,42 @@ def send(req, data):
     """One check: its exit code, or the artifacts the tree lacks. stdin stays open: the check ends when this command does."""
     host = req.get("host") or choose(req)
     if host != "hbox":
+        req |= {"limit": min(req["limit"], 30), "mem": min(req["mem"], 14)}
         print(f"check: asked on {host}, where the line is shorter", flush=True)
-    req["host"] = host
+    req |= {"host": host, "marks": host == "hbox"}
     p = subprocess.Popen([*HOSTS[host][:-1], f"{HOSTS[host][-1]} _serve {req['repo']}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    lost = None
+    lost, waits, moved = None, threading.Event(), threading.Event()
+
+    def look_elsewhere():
+        """While it waits: when the other machine would take it at once, it goes there; its place here lapses by itself."""
+        while waits.wait() or True:
+            time.sleep(random.uniform(35, 65))
+            if p.poll() is not None:
+                return
+            if waits.is_set() and choose(req | {"moving": True}) == "locke" and waits.is_set():
+                moved.set()
+                p.terminate()
+                return
+    if req["marks"] and can_move(req):
+        threading.Thread(target=look_elsewhere, daemon=True).start()
     try:
         p.stdin.write(json.dumps(req | {"tar": len(data)}).encode() + b"\n" + data)
         p.stdin.flush()
         for l in iter(p.stdout.readline, b""):
             if l.startswith(b"\x1elost "):
                 lost = json.loads(l[6:])
+            elif l == b"\x1ewaits\n":
+                waits.set()
+            elif l == b"\x1ebegins\n":
+                waits.clear()
             else:
                 sys.stdout.buffer.write(l)
                 sys.stdout.buffer.flush()
-        return lost or p.wait()
+        p.wait()
+        if moved.is_set():
+            print("check: the second machine is free, so this goes there", flush=True)
+            return send(req | {"host": "locke"}, data)
+        return lost or p.returncode
     except (KeyboardInterrupt, BrokenPipeError):
         p.stdin.close()
         return p.wait() or 130
