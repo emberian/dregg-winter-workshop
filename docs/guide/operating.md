@@ -30,7 +30,7 @@ export SOLANA_SQUARED_L1_RPC_URL=https://devnet.helius-rpc.com HELIUS_API_KEY_FI
 cargo build --release --locked -p solana-squared-node
 scripts/emit-all panzk/solana-squared-l1
 
-# 1. The program. About 2.7 SOL of rent, and as much again until the deploy is over.
+# 1. The program. About 3 SOL of rent, and as much again until the deploy is over.
 solana -ud -k <deployer.json> program deploy --program-id <program.json> \
   --upgrade-authority <deployer.json> --with-compute-unit-price 1000 --max-sign-attempts 20 \
   dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so

@@ -59,9 +59,11 @@ Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
 |---|---|
 | The program, 1,156,936 bytes | 2.98 SOL of rent |
 | The sealed key and its circuits, once for a payer | 0.49 SOL of rent |
-| A batch settled by proof on the public vault | 154 transactions, 65.3 million units, 793,000 lamports, 4.0 to 6.2 seconds |
+| A batch settled by proof on the public vault | 134 transactions, 59.1 million units, 691,600 lamports, 3 seconds from the first of them to the last |
 | A deposit | 10,919 units, and about 0.0009 SOL of rent for its record, returned |
 | An exit claimed | 3,998 units, 5,000 lamports |
+
+The row of the public vault is the median of its first 158 batches (`BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK`). The most were 196 transactions, 59.4 million units, 1,001,600 lamports and 26 seconds. What each batch cost is in the [Explorer](https://solsqrd.dregg.pro/#/ledger) and at `GET /explore/batches/<number>`.
 
 A batch costs the same for one payment as for a full room. `gather_ms` has more payments share one.
 

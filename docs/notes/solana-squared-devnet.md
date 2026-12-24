@@ -178,10 +178,11 @@ Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
 
 | | |
 |---|---|
-| The program, 1,028,856 bytes | 2.65 SOL of rent |
+| The program that is there since the evening of 2026-12-23, 1,156,936 bytes (the one before had 1,028,856) | 2.98 SOL of rent |
 | The sealed key (124,600 bytes) and its circuits (64,320), once for a payer | 0.49 SOL of rent |
 | A batch, whatever is in it | 182 transactions, 73.1 million units, 920,000 to 945,000 lamports of fees, 4.6 seconds |
-| The same on the public vault, seven batches at `105842650` | 154 transactions, 65.3 million units, 793,000 lamports; 15 batches settled in 4.0 to 6.2 seconds |
+| The same on the public vault `BKQRJwBL…`, the median of batches 0 to 157 | 134 transactions, 59.1 million units, 691,600 lamports, 3 seconds from the first transaction to the last |
+| The same on the public vault before that one, seven batches at `105842650` | 154 transactions, 65.3 million units, 793,000 lamports; 15 batches settled in 4.0 to 6.2 seconds |
 | A deposit; an exit claimed | 10,919 units; 3,998 |
 
 **Where the 4.6 seconds go.** The median of 36 batches one after another, on a vault of the measurement's own (program `7f5ETd2ix4zGu9ARFe7KQTedrTKA7KM9MPoWSth3fkem`);

@@ -35,13 +35,13 @@ The vault is an account of a program on Solana. Whoever opened it chose what it 
 #manual-table(
   (112pt, 1fr, 1fr),
   [], [*A quorum's word*], [*A proof*],
-  [Solana checks], [Signatures of the committee or of the stakers, the order of batches, and that no more leaves than came in.], [The same, and a proof of the whole batch, piece by piece in 154 transactions.],
+  [Solana checks], [Signatures of the committee or of the stakers, the order of batches, and that no more leaves than came in.], [The same, and a proof of the whole batch, piece by piece in some 134 transactions.],
   [A dishonest quorum], [Can settle a false state.], [Can stop, or hold back data. It cannot settle a false state.],
-  [Units a batch], [4,936 to 15,482], [65.3 million on Devnet, for one payment or for forty],
+  [Units a batch], [4,936 to 15,482], [59.1 million on Devnet, for one payment or for twenty],
   [Accounts], [Any key, notes, programs of Solana.], [One-time hash keys, whose signatures the proof checks.],
 )
 
-The proof is dear on Solana for one reason. It is over a binary field, and a product there takes 1,241 units, because the machine has no instruction for it. The *last proof* says over a prime field that the first proof was checked. A product then takes 138 units in the program that Lean writes. A real batch of 28 actions was checked with 2.53 million units in three calls. No vault has settled by one yet, and making it takes over a minute (`docs/notes/last-proof.md`).
+The proof is dear on Solana for one reason. It is over a binary field, and a product there takes 1,241 units, because the machine has no instruction for it. The *last proof* says over a prime field that the first proof was checked. A product then takes 138 units in the program that Lean writes. A real batch of 28 actions was checked with 2.53 million units in three calls. No vault has settled by one yet. Making it takes over a minute and about 23 GB of memory (`docs/notes/last-proof.md`).
 
 == Leaving without the operator
 

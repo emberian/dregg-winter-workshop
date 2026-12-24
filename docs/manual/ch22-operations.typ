@@ -79,7 +79,7 @@ it was not told of. A fault in it shows an attacker what strangers may
 see anyway.
 
 Strangers can still spend an operator's money. A batch costs its settler
-the same whatever is in it, about 800,000 lamports on Devnet, and a
+the same whatever is in it, about 700,000 lamports on Devnet, and a
 deposit of one lamport asks for one. So the sequencer has a purse: $b$
 batches at once and one more every $e$ seconds. By time $t$ strangers have
 made it settle at most $b + t\/e$ (`SettlingPurse.spent_is_bounded`). What
@@ -89,15 +89,23 @@ the batch.
 
 === The keys run out
 
-The committee of a vault has opening keys for a fixed number of batches.
-On the public Devnet network that is 131,072, about a week of batches
-without a pause. The number is chosen when the vault is opened. At the
-end the committee signs in the next one, each member writes its old seed
-over first, and Solana checks a quorum's signatures. If nobody prepared
-the next committee, the vault stops, its lease runs out, and everybody
-leaves by the way of #link(<ch-dreggfi>)[Chapter 8]. An operator who
-counts days since the start and not batches against the limit finds out
-on the wrong day.
+A committee has opening keys for the batches of one epoch. On the public
+Devnet network the first epoch has 64 batches and each later one 16,384.
+The numbers are chosen when the vault is opened, and a short first epoch
+shows early that the change works.
+
+The nodes make the change by themselves. While an epoch runs, each member
+makes its keys of the next one from a new secret, and batches carry them
+to everybody. When Solana has settled the epoch's last batch, each member
+writes its old secret over and signs the next entry, and Solana checks a
+quorum's signatures (`HANDOFF`). Every batch settles under the committee
+that signed it, across any number of changes
+(`CommitteeHandover.settled_by_its_own_roster`, of the model).
+
+What is left to the operator is to have a quorum up at that moment. Until
+it is, nothing more settles, and if it never comes back the vault's lease
+runs out and everybody leaves by the way of #link(<ch-dreggfi>)[Chapter 8].
+`epoch_ends` in a node's `/status` is the first number of the next epoch.
 
 == From a running process to a usable service
 
