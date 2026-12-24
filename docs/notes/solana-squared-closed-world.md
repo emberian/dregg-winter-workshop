@@ -74,7 +74,7 @@ nothing twice.
 
 `handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction that is added there and nowhere else fails the file. Twenty-four instructions have a vault. `OPEN` begins one
 (`open_port`), and each of the other twenty-three has a theorem (`every_handler`): from true records a run is one move of the model, or none, and leaves all the vault's records true (`Kept`). Three have none
-(`ProgramLife`), and eighteen are on an account of claims, in which L1 establishes what a batch's proof leaves to be claimed (`Shown.handled`, `Shown.handled_foot`). Each says what its run did to every account that it was given (`Vault/Foot`, `Did`), and that is enough for the records of every other vault (`did_spares`).
+(`ProgramLife`), one makes the record of a sealed program (`Shown.program_foot`), and eighteen are on an account of claims, in which L1 establishes what a batch's proof leaves to be claimed (`Shown.handled`, `Shown.handled_foot`). Each says what its run did to every account that it was given (`Vault/Foot`, `Did`), and that is enough for the records of every other vault (`did_spares`).
 
 Nothing is taken for granted of what a record or a check says. A handler is run on symbols to its end (`Vault/Sweep`), through its loops, writes at an index and accounts of a size that is not known before, and
 `sweep_sound` says that the machine's memory is one of the states that the run comes to. Whoever sends an instruction may give one account twice: the run is made for every way in which those that the handler writes
@@ -179,10 +179,10 @@ hand over the definitions, and the handlers' by running the program's text on sy
   committee's vault is opened, settled, paid out of, handed over and slashed, and five producers certify their chain on it.
 * **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. It runs against the build that is deployed for all but `TAKE`, by which a batch settles on a
   last proof: only the Rust program built with `last-proof` has that. How a batch's proof is checked on Devnet (`CHECK_OPEN`/`WRITE`/`CRANK`, `SolanaLift.Crank`) is in `Vault/NodeProgram` alone, and is compared there; that a check
-  which came to its end says what the key's program says of the proof (`Crank.Meaning.Good`) is a definition and no theorem yet. Its instructions that Lean does not have are `INVOKE`,
-  `RUN_OPEN` and the way out for a note (`note_out`). `SEND_TOKEN` is written (`Vault/Tokens`) and in `Vault/NodeProgram`: the reserve that it makes for a mint is given to the token program, and that nobody but the
+  which came to its end says what the key's program says of the proof (`Crank.Meaning.Good`) is a definition and no theorem yet. Its instructions that Lean does not have are `INVOKE` and
+  `RUN_OPEN`. No network that settles by a committee or by proofs asks for either, so its vault runs on Lean's program unless somebody names another (`vault_program.rs`). `SEND_TOKEN` is written (`Vault/Tokens`) and in `Vault/NodeProgram`: the reserve that it makes for a mint is given to the token program, and that nobody but the
   vault's program makes an account at the address of a record is no premise of `Turn` yet. The `CLAIMS_*` are written (`SolanaLift.Shown`), those on private notes among them (`Shown/Notes`: a leg of an account of notes and
-  of the pool that they are traded with, carried out in the memory of the account of claims), and all of them but `CLAIMS_PROGRAM` are among
+  of the pool that they are traded with, carried out in the memory of the account of claims), and all of them are among
   the instructions of `the_closed_world`: whatever is sent, a run of one, the interpreter of a program's bytecode among them, writes the heap and the claims account behind its name and leaves every other account as it was
   (`Shown.handled_foot`). And no other instruction, and nothing else that happens on Solana, makes such an account or writes one: at each moment of a life its data is what a run of one of these left
   (`ProgramWorld.claims_are_of_runs`). What the instructions put there is proved of one. The first piece of that: the hash of a framed message that the handlers compute is TurboSHAKE256 of its bytes (`Vault/AbsorbSound`). Then: a run of `CLAIMS_PROVED` chains the claim of the
@@ -197,22 +197,22 @@ hand over the definitions, and the handlers' by running the program's text on sy
   down from Solana go home (`Moves.home`). `LedgersOut` counts what is paid out of every account below, by its key and through what lies in it together, and proves that none is paid more than it has
   (`nobody_below_has_more_than_theirs`). Both programs pay an account of a key below by what its kind asks, where its holder signs for the ledger it is in, and lamports alone that were sent below to a
   Solana address (`ESCAPE_BELOW`, `bridge.rs` `escape_below`, `OutFrozen.below`), up to three ledgers deep. That what a program's records count is what `LedgersOut` counts is tested and has no theorem. An account
-  there under a book's key stays, and so does a Solana account with data that was made below. The Rust program has instructions for a note (`dsig_solana_wire::note_out`, opcodes 90 to 93: a run that reads the settled notes, then the payment on the slab
-  verifier's receipt), the program that Lean writes has none. A shielded account whose key names no verifier (`ShieldedKey.out` is `None`) has no way
+  there under a book's key stays, and so does a Solana account with data that was made below. Both have the instructions for a note (`dsig_solana_wire::note_out`,
+  `Shown/NoteOut`, opcodes 90 to 93: a run that reads the settled notes, then the payment on the slab verifier's receipt). A shielded account whose key names no verifier (`ShieldedKey.out` is `None`) has no way
   out by a proof: its notes stay. **An account under a keyset of ML-DSA devices or under a guarded wallet stays**, and nothing that there is could let it out. L1 checks neither signature, and takes a proof
   only for an account under the digest of a book's key (`claim_run::book_vk`); those two kinds are under digests with labels of their own (`vk.pq-wallet/v1`, `vk.guarded-wallet/v1`), so no book is theirs.
   A holder who may give the account another key can put it under a book's before the freeze, and not after it. What would let them out is a check on L1 of a quorum's signatures, or of a proof of one
   under a key that the program fixes.
 * **The ways out for accounts of keys, in the program that Lean writes.** They are written (`Vault/OutKeys`, `OutFrozen`: an account by an Ed25519 key, by a program's owner with or without a floor, by a
   treasury's updates, by proofs under a book's key; `ESCAPE_UNMADE`; `ESCAPE_BELOW`) and agree with the Rust program on their tests and on 4,900 changed transactions (`tests/lean_vault/out.rs`). They
-  are not proved, so they are not in `handlers` and not in the program that is emitted, but in one for the tests (`OutProgram`). A one-time signature and a note's exit are not written.
+  are not proved, so they are not in `handlers`, but in `Vault/NodeProgram`; so are those for a one-time signature (`Vault/Consent`) and for a note (`Shown/NoteOut`).
 * **Lamports sent to an address of a key** (`Config.home`) whose account was not made yet. The rule is: *lamports at an address of a key are the key's, whether its account was made or not*. While the vault lives
   anybody can make the account, and `create` gives it what waits there. A frozen vault takes no action of the ledger, and pays what waits as it would pay the account, shown the key, the floor, the first
   commitment and the number that the address is of (`WindOut.Takes.unmade`, `whoever_could_make_it_has_what_waits`, `tooth_what_waits_is_no_other_keys`; `ESCAPE_UNMADE`, `bridge.rs` `escape_unmade`). Four things are
   open. The record there looks like a Solana account's, so `ESCAPE` pays it at that address, where nobody can sign, and whoever sends that first has burned it. To ask the recipient's signature where the address is on the curve would stop that for about half of such
   addresses alone: they are hashes, and a hash is as often off the curve, where an address of a program may not be told from one of a key. What waits for a book's key stays, as
   its legs go on from an account that is there. So does what waits in an instance below, which the model pays and neither program does. And a wallet does not yet show such an address as one to pay to
-  only when a settled batch has its account. The program that Lean writes has no instruction for a key's consent, so not this one either.
+  only when a settled batch has its account.
 * **That a claim can always be shown.** A batch that takes an entry in leaves a claim that L1 has to establish within its limits. That it can, for every message that anybody can post, is tested and not proved.
 * **The node**, which has no definition in Lean: what it puts in a batch, when, and what it tells L1. Both defects of the settlement were there or in what it assumed. That includes the
   hand-over: `CommitteeHandover` says what a quorum's signatures of the next entry do, and that honest members who are up give theirs is the program's to do. The nodes of the public network did it on 23 December.

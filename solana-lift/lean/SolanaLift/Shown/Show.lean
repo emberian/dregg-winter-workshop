@@ -49,12 +49,12 @@ def yX := y0 + 168
 def yDiv := y0 + 176
 def frontLen := 105
 
-/-- Of the `n` bytes at `a` that begin at `from_`, those that are in this block. -/
+/-- The word at `x` is raised to the one at `y`, or lowered. -/
+def raise (x y : Nat) : Stm := .unless (.mk .ge (at_ x) (at_ y)) <| put x (at_ y)
+def lower (x y : Nat) : Stm := .unless (le (at_ x) (at_ y)) <| put x (at_ y)
+/-- Of the `n` bytes at `a` that begin at byte `start` of a message, those that are in this block: from `yX` to the end of the block, or of the bytes. -/
 def ofBlock (start a n : E) : Stm := .all [
-  put yX start, .unless (lt (at_ yFrom) (at_ yX)) <| put yX (at_ yFrom),
-  -- From there to the end of the block, or of the bytes.
-  put sLeft (start + n), .unless (le (at_ sLeft) (at_ yTo)) <| put sLeft (at_ yTo),
-  .unless (le (at_ sLeft) (at_ yX)) <| .all [put sLeft (at_ sLeft - at_ yX), put sFrom (a + (at_ yX - start)), .call fAbsorb]]
+  put yX start, raise yX yFrom, put sLeft (start + n), lower sLeft yTo, raise sLeft yX, put sLeft (at_ sLeft - at_ yX), put sFrom (a + (at_ yX - start)), .call fAbsorb]
 
 /-- Hash a sealed program for so many units. Accounts: payer (signer), the sealed program, its record, System program. Data: the units. -/
 def program : Stm :=
@@ -72,9 +72,9 @@ def program : Stm :=
       -- The front: the label, the key, the version and the entry, and how long the code is, each after its length.
       put yFront 25, putText (yFront + 8) "solana-squared.program/v1", .st .b8 (lit yFront) 33 32, copy 32 (lit yFront) (at_ pgAt) 41 8, .st .b8 (lit yFront) 73 16, .st .b8 (lit yFront) 81 (at_ pgVer),
       .st .b8 (lit yFront) 89 (at_ pgEntry), .st .b8 (lit yFront) 97 code, put yRo (at_ pgRoN), put yTotal (lit (frontLen + 8) + code + at_ pgRoN),
-      copy 200 (lit lanes) r 0 (hw rcState), put sPos 0, put yLeft (w4 ixd 1), put yDiv (lit prBlock), divOp .div yLeft yLeft yDiv, put yTo (w8 r (hw rcAt)),
+      copy 200 (lit lanes) r 0 (hw rcState), put yLeft (w4 ixd 1), put yDiv (lit prBlock), divOp .div yLeft yLeft yDiv, put yTo (w8 r (hw rcAt)),
       .unless (eq (at_ yLeft) 0) <| .loop (.all [
-        put yFrom (at_ yTo), put yTo (at_ yTo + 136), .unless (le (at_ yTo) (at_ yTotal)) <| put yTo (at_ yTotal),
+        put sPos 0, put yFrom (at_ yTo), put yTo (at_ yTo + 136), lower yTo yTotal,
         ofBlock 0 (lit yFront) (lit frontLen), ofBlock (lit frontLen) (at_ pgCode) code, ofBlock (lit frontLen + code) (lit yRo) 8, ofBlock (lit (frontLen + 8) + code) (at_ pgRo) (at_ pgRoN),
         put yLeft (at_ yLeft - 1),
         .unless (eq (at_ yTo - at_ yFrom) 136) <| .all [

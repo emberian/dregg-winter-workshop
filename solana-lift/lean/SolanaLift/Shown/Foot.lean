@@ -336,6 +336,33 @@ theorem handled_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l)
     · cases e
   · cases safe
 
+/-! ## The record of a sealed program -/
+
+/-- The loop that hashes writes the sponge, its own numbers, and in the record whether it is done and the digest. -/
+def programJ (who : Nat → Nat) : List Join :=
+  { stm := raise yX yFrom, outs := [heapAt yX 8] } :: { stm := lower sLeft yTo, outs := [heapAt sLeft 8] } :: { stm := raise sLeft yX, outs := [heapAt sLeft 8] } :: { stm := lower yTo yTotal, outs := [heapAt yTo 8] } ::
+  program.loops.map fun s => { stm := s, outs := [heapAt lanes 520, heapAt yFrom 16, heapAt yLeft 8, heapAt yX 8, ⟨who 2 + 1, hw rcDone, some 64⟩] }
+/-- It was made, under the name of a record; or was one, and still is. -/
+def recorded (r : Nat) (o : Trail) : Bool := (strange r o && Sym.look .b8 r (aData + 0) o.at_.sym.cells = some (.lit recordTag)) || (named r recordTag o && headKept r o)
+theorem program_runs : sweepsOf [0, 2] programJ program 6000 (fun who o => loose [0, 2] who recorded o) = true := by decide +kernel
+
+theorem record_name : recordTag ∈ 0 :: otherNames ++ strangeNames ∧ recordTag ≠ vaultTag_ ∧ recordTag ≠ Settle.checkTag := by decide +kernel
+
+/-- **What `CLAIMS_PROGRAM` does**: the record of the sealed program is made, or goes on under its name, and every other account is as it was. -/
+theorem program_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : program.eval S statements (n + 1) 1 g = .ok g') : TagSame g g' ∧ FootAny Tx g g' c A D l := by
+  have lt : ∀ i ∈ [0, 2], i < c := by rw [count_is (N := 4) (by decide +kernel) B r]; decide
+  obtain ⟨who, o, ε, q, says, eb, ex, e0, H, -, evs⟩ := sweepsOf_ok T Y B (by decide) lt program_runs r
+  refine ⟨loose_tag H e0 says, foot_any B W lt q H e0 eb ex says fun j hj wj s S' V => ?_⟩
+  have p := placeIn (who := who) B e0 eb (lt j hj) hj wj
+  have name : AtName S' (progOf g D l) V (keyOf_ g A j) recordTag := .other record_name.1 record_name.2.1
+  simp only [recorded, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at s
+  rcases s with ⟨m, t⟩ | ⟨a, k⟩
+  · obtain ⟨no, own, -⟩ := strange_ok W B H p (mem_regionsOf.2 (.inr (.inr (.inl rfl)))) evs m
+    exact .made recordTag no own (p.word W B H (o := aData + 0) (by decide) t) name record_name.2.2 (unkind record_name.1)
+  · obtain ⟨own, tag⟩ := named_ok W B H e0 eb p.lt a
+    obtain ⟨own', tag'⟩ := headKept_ok W B H p k own tag
+    exact .kept recordTag own tag name (fun e => absurd e record_name.2.2) (.inr ⟨own', tag', fun e => absurd e record_name.2.1, unkind record_name.1⟩)
+
 end
-#assert_std_axioms handled_foot
+#assert_std_axioms handled_foot program_foot
 end SolanaLift.Shown

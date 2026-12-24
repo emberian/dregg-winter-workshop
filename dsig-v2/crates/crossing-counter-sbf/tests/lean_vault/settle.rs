@@ -357,6 +357,52 @@ fn a_check_is_told_and_the_vaults() {
     assert_eq!(told(&mut b, &of, &CIRCUIT), Err(Some(447)));
 }
 
+/// A batch that leaves claims settles beside an account of this program that has the same claims of the same vault and ledger, and beside nothing else; and one of claims that somebody chose is not of the
+/// queue's entries alone.
+#[test]
+fn claims_that_a_batch_leaves() {
+    use dsig_solana_wire::claim_run::{HEAD, MAGIC, MESSAGE, split};
+    const CLAIMS: Address = Address::new_from_array([0xA8; 32]);
+    let shown = |b: &Both, foreign: u64, f: &dyn Fn(&mut dsig_solana_wire::claim_run::Head)| {
+        let mut w = vec![0u64; (HEAD + MESSAGE) / 8];
+        // SAFETY: words are bytes.
+        let h = split(unsafe { core::slice::from_raw_parts_mut(w.as_mut_ptr().cast(), 8 * w.len()) }).unwrap().0;
+        (h.magic, h.vault, h.inst, h.claims, h.count, h.foreign) = (MAGIC, dg(b.vault.as_ref()), INSTANCE, [1, 2, 3, 4], 2, foreign);
+        f(h);
+        w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()
+    };
+    let mut b = vault(Kind::Committee, &CIRCUIT);
+    let of = Batch { claims: [1, 2, 3, 4], ..paid_in(&mut b) };
+    let mut a = on_check(&b);
+    a.push(ro(CLAIMS));
+    let mut settles = |b: &mut Both, owner: Address, data: Vec<u8>| {
+        said(b, &of);
+        finished(b);
+        let on = on_check(b);
+        for d in [flat(IN, &of.deposits), flat(OUT, &of.exits)] {
+            b.send(&[], on.clone(), d, &[]).unwrap();
+        }
+        b.put(CLAIMS, owner, 10_000_000, data);
+        b.send(&[], a.clone(), keys(&CIRCUIT), &[])
+    };
+    for foreign in [0, 1] {
+        let data = shown(&b, foreign, &|_| ());
+        settles(&mut b, PROGRAM, data).unwrap();
+        let check = b.get(&CHECK).data;
+        let entries = dsig_solana_wire::semvm::settle::settled(&check.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>()).unwrap().entries;
+        assert_eq!(entries, 1 - foreign);
+    }
+    // Another program's, even one that the vault names among its keys; and each word that says whose claims they are, and which.
+    let data = shown(&b, 0, &|_| ());
+    assert_eq!(settles(&mut b, Address::new_from_array([4; 32]), data), Err(Some(454)));
+    let wrong: [(&dyn Fn(&mut dsig_solana_wire::claim_run::Head), u64); 6] =
+        [(&|h| h.magic += 1, 453), (&|h| h.phase = 1, 455), (&|h| h.count = 0, 456), (&|h| h.vault[3] ^= 1, 457), (&|h| h.inst[0] ^= 1, 458), (&|h| h.claims[2] ^= 1, 459)];
+    for (f, check) in wrong {
+        let data = shown(&b, 0, f);
+        assert_eq!(settles(&mut b, PROGRAM, data), Err(Some(check)));
+    }
+}
+
 /// Calls, of which some go back right after their entry, and as many exits as a batch may have.
 #[test]
 fn flows_of_every_kind() {

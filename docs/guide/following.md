@@ -52,7 +52,7 @@ The servers it reads from, in nothing. Each batch has to be
 
 A batch that fails is not taken, and the log, `/ready` and `/status` name the server and what was wrong with it. Batches that the committee signed and that lead elsewhere than Solana went are thrown away, and it says so.
 
-It does not run the ledger's program, so it does not say by itself that a batch was allowed. The vault's check says that: a proof, or on a vault that settles by signatures the committee alone. For the same reason it follows a network whose nodes are of another version than yours.
+It does not run the ledger's program, so it does not say by itself that a batch was allowed. The vault's check says that: a proof, or on a vault that settles by signatures the committee alone. For the same reason it can follow a network whose nodes are of another version than yours, as long as both write a batch's data in the same form. Where they do not, it stops at the first batch that it cannot read, and says so.
 
 You still trust the manifest to be of the network you mean, and the RPC to tell you what is on Solana.
 
@@ -81,6 +81,8 @@ solana-squared escape   --manifest devnet.toml --payer-key solana.json \
   --address <your account> --to <a Solana address> \
   --recovery-code code.txt --kept solana2-way-out.json
 ```
+
+A network keeps the keys it began with, so leave with a build of a version that makes them. For the Devnet vault `BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK` that is the commit `bfbc7db51`; later ones make other one-time keys of a recovery code, and say that the address is not the wallet's.
 
 `--payer-key` is any Solana key with some SOL for fees. `--recovery-code` is a file with the recovery code of your web wallet; for another account name its key with `--signer-key` or `--one-time-key`. A Solana account of the ledger needs no key: it goes to its own address. A wallet that a passkey opens has no recovery code, and no command takes its account out yet.
 

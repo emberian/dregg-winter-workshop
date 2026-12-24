@@ -26,7 +26,7 @@ def handlers : List (Nat × Stm) :=
   (Crossing.opTake, Crossing.take) :: (Crossing.opSeal, Crossing.seal_) :: (Crossing.opLand, Crossing.land) :: (Crossing.opBack, Crossing.back) ::
   (Crossing.opEscape, Crossing.escape) :: (Crossing.opReclaim, Crossing.reclaim) ::
   (Calls.opRead, Calls.read) :: (Calls.opMover, Calls.mover) :: (Tokens.opFetch, Tokens.fetch) ::
-  Shown.handled
+  (Shown.opProgram, Shown.program) :: Shown.handled
 
 /-- What more than one handler calls, or is long. -/
 def parts : List Stm := [Crossing.sealedIn, Crossing.landedF, Crossing.accountF, Crossing.exitRootF, Settle.spanF, countF]
