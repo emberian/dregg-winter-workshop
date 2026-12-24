@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use solana2_prover::shielded_spend::Spend;
 use solana2_prover::prove;
 use solana2_wallet::engine::market_rule::{Bits, Feed, Path, Read, Rule, Stat, Window};
-use solana2_wallet::engine::partition_key::{Basis, MarketKey, Payout, To, leave_binding, pay_binding, spend_salt};
+use solana2_wallet::engine::partition_key::{Basis, MarketKey, Payout, To, leave_binding, leg_asset, pay_binding, spend_salt};
 use solana2_wallet::engine::shielded_note::{Hash, NoteRecord, scope};
 use solana2_wallet::engine::step::short;
 use solana2_wallet::json::hex;
@@ -100,9 +100,10 @@ fn has(of: &Value) -> Vec<(u64, String)> {
     l
 }
 
-fn check(proof: &[u8], at: &Hash, out: u64, binding: &Hash) -> Result<Spend, String> {
+/// As the market's receiver checks a spend that `out` of the leg `leg` leaves by.
+fn check(proof: &[u8], at: &Hash, (leg, out): (usize, u64), binding: &Hash) -> Result<Spend, String> {
     let s = Spend::from_bytes(proof).ok_or("not a spend")?;
-    s.check(at, out, binding, BinZkProfile::Everyday80).map(|()| s)
+    s.check_of(at, (&leg_asset(at, leg), out), binding, BinZkProfile::Everyday80, false).map(|()| s)
 }
 
 #[test]
@@ -140,8 +141,8 @@ fn a_set_is_made_paid_on_and_redeemed_and_each_proof_is_of_what_the_ledger_check
     let (proofs, told) = proved(&pay("4"));
     let there = scope(&short(&INSTANCE), &short(&MARKET));
     let bound = pay_binding(&there, &spend_salt(&records(&told)));
-    let spend = check(&proofs[0], &there, 0, &bound).unwrap();
-    assert!(check(&proofs[0], &there, 0, &[1; 32]).is_err(), "it is of these records");
+    let spend = check(&proofs[0], &there, (1, 0), &bound).unwrap();
+    assert!(check(&proofs[0], &there, (1, 0), &[1; 32]).is_err(), "it is of these records");
     of["spent"].as_array_mut().unwrap().extend(spend.nullifiers.map(|n| json!(hex(&n))));
     publish(&mut of, &told["records"]);
     assert_eq!(has(&of), [(1, "6".to_string())]);
@@ -149,14 +150,15 @@ fn a_set_is_made_paid_on_and_redeemed_and_each_proof_is_of_what_the_ledger_check
     // Alice gives four whole sets back, and what is left of the first leg is worth nothing over 100.
     open(&mut [7; 32]);
     assert_eq!(has(&of), [(0, "10".to_string()), (1, "4".to_string())]);
-    let me = short(&un(&ask(json!({ "holding": { "number": "0" } })).unwrap()).try_into().unwrap());
+    let home: [u8; 32] = un(&ask(json!({ "holding": { "number": "0" } })).unwrap()).try_into().unwrap();
+    let me = short(&home);
     let payout = |told: &Value| Payout { to: To::Here(me), fee: FEE, salt: spend_salt(&records(told)) };
     let merge = json!({ "claimsMerge": { "of": of, "sets": "4", "fee": FEE.to_string(), "at": at } });
     assert!(text_of(&review(&merge)).contains("You get: 0.003995 SOL"));
     let (proofs, told) = proved(&merge);
     assert_eq!(proofs.len(), 2);
-    for p in &proofs {
-        check(p, &there, 4, &leave_binding(&there, b"merge", &[4], &payout(&told), &[])).unwrap();
+    for (leg, p) in proofs.iter().enumerate() {
+        check(p, &there, (leg, 4), &leave_binding(&there, b"merge", &[4], &payout(&told), &[])).unwrap();
     }
 
     let redeem = |leg: u32, number: Value| json!({ "claimsRedeem": { "of": of, "leg": leg, "amount": "4", "number": number, "fee": FEE.to_string(), "at": at } });
@@ -165,6 +167,8 @@ fn a_set_is_made_paid_on_and_redeemed_and_each_proof_is_of_what_the_ledger_check
     assert!(text_of(&review(&redeem(1, Value::Null))).contains("4 of \"Over\", at 0.0005 SOL each"));
     let (proofs, told) = proved(&redeem(1, json!("100")));
     let says = |leg: u64| leave_binding(&there, b"redeem", &[leg, 4], &payout(&told), &[]);
-    check(&proofs[0], &there, 4, &says(1)).unwrap();
-    assert!(check(&proofs[0], &there, 4, &says(0)).is_err() && check(&proofs[0], &there, 5, &says(1)).is_err());
+    check(&proofs[0], &there, (1, 4), &says(1)).unwrap();
+    for (of, bound) in [((1, 4), says(0)), ((1, 5), says(1)), ((0, 4), says(1))] {
+        assert!(check(&proofs[0], &there, of, &bound).is_err());
+    }
 }

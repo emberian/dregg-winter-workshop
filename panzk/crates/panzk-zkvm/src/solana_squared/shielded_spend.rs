@@ -120,13 +120,18 @@ impl Spend {
 
     /// The statement of a spend that takes `out` lamports out of the notes.
     pub fn words(&self, scope: &Hash, out: u64, binding: &Hash) -> Vec<u64> {
+        self.words_of(scope, (&[0; 32], out), binding)
+    }
+
+    /// [`Self::words`] where `out` of `asset` is taken out. Where nothing is, no asset is seen.
+    fn words_of(&self, scope: &Hash, (asset, out): (&Hash, u64), binding: &Hash) -> Vec<u64> {
         let public = Pool5SpendPublic {
             pool_root: self.anchor,
             pool_scope: *scope,
             nf0: self.nullifiers[0],
             nf1: self.nullifiers[1],
             cm_out: self.made,
-            pub_asset: [0; 32],
+            pub_asset: if out == 0 { [0; 32] } else { *asset },
             pub_out: out,
             binding: *binding,
         };
@@ -140,7 +145,12 @@ impl Spend {
 
     /// Whether it is one of `scope`'s, takes `out` lamports out and is bound to `binding`; `l1` says which form its account's key asks for.
     pub fn check_for(&self, scope: &Hash, out: u64, binding: &Hash, profile: BinZkProfile, l1: bool) -> Result<(), String> {
-        let words = self.words(scope, out, binding);
+        self.check_of(scope, (&[0; 32], out), binding, profile, l1)
+    }
+
+    /// [`Self::check_for`] where the notes are of `asset` and `out` of that is taken out.
+    pub fn check_of(&self, scope: &Hash, of: (&Hash, u64), binding: &Hash, profile: BinZkProfile, l1: bool) -> Result<(), String> {
+        let words = self.words_of(scope, of, binding);
         match (&self.proof, l1) {
             (Proven::Here(p), false) => checked::slab(spend_circuit(), &words, binding, profile, p).map_err(|e| format!("a spend: {e}")),
             (p @ Proven::OnL1(_), true) => p.check_l1(l1_spend_key(), &words, profile).map_err(|e| format!("a spend: {e}")),
