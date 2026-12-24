@@ -1560,7 +1560,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         nodes.iter().try_for_each(|p| net.spawn(p))?;
         net.wait_healthy(&nodes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())?;
         last.into_iter().try_for_each(|p| net.spawn(p))?;
-        net.wait_healthy(&net.processes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())
+        // The network is good without the explorer, which reads all there is before it answers.
+        net.wait_healthy(&net.processes.iter().map(|p| p.name.as_str()).filter(|n| *n != EXPLORER).collect::<Vec<_>>())
     })();
     match started {
         Ok(()) => Ok(net),
