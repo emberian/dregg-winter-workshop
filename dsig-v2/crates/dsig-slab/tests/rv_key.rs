@@ -132,6 +132,38 @@ fn a_guest_proves_its_run_and_shows_what_it_wrote() {
     }
 }
 
+/// The commands of the guide (`docs/guide/private-programs.md`): one process proves, and another that has the key, its registered digest, the output and the proof checks.
+#[test]
+fn the_guides_commands_prove_and_check() {
+    let data = |d: &str| format!("{}/tests/data/rvlift/fib/{d}", env!("CARGO_MANIFEST_DIR"));
+    let wit = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rv-proof-{}", std::process::id()));
+    std::fs::create_dir_all(&wit).expect("a directory");
+    for f in ["free.bin", "output.bin"] {
+        std::fs::write(wit.join(f), read(&data("wit"), f)).expect("a copy");
+    }
+    let (wit, slcl) = (wit.to_str().expect("a path"), format!("{}/guest.slcl", data("key")));
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rv-proof")).args(args).output().expect("runs");
+        (out.status.success(), String::from_utf8(out.stdout).expect("text").trim().to_string(), String::from_utf8(out.stderr).expect("text"))
+    };
+    let (_, digest, _) = run(&["key", &slcl]);
+    assert_eq!(digest.len(), 100);
+    let (output, proof) = (format!("{wit}/output.bin"), format!("{wit}/guest.proof"));
+    let (made, said, why) = run(&["prove", &data("key"), wit, "--bits", "everyday80", "--for", "a test"]);
+    assert!(made && said.contains(&digest), "{said}{why}");
+    let check = |digest: &str, bits: &str, what: &str| run(&["check", &slcl, digest, &output, &proof, "--bits", bits, "--for", what]);
+    let (good, _, why) = check(&digest, "everyday80", "a test");
+    assert!(good, "{why}");
+    for (digest, bits, what) in [(&*"00".repeat(50), "everyday80", "a test"), (&digest, "standard128", "a test"), (&digest, "everyday80", "another")] {
+        assert!(!check(digest, bits, what).0, "{bits}, for {what}");
+    }
+    let mut other = read(&data("wit"), "output.bin");
+    other[0] ^= 1;
+    std::fs::write(&output, other).expect("writes");
+    assert!(!check(&digest, "everyday80", "a test").0, "another output");
+    std::fs::remove_dir_all(wit).expect("removes its own");
+}
+
 /// A guest that branches on its secret (`rvlift/guests/src/bin/gen_art_ship.rs`), planned with both arms of each such branch
 /// (`rv-arx --forks`; Lean `RvLift.Arx.liftFork_lifts`): two secrets whose runs differ in length are proved under one key,
 /// and neither proof shows the other's output.

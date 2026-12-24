@@ -46,8 +46,11 @@ naming	oblivious-naming	lib	-	tests::principals tests::naming_scoped_reader_side
 naming	dreggference-sdk	test:capability_directory	-	only_a_current_named_solver_can_endorse_an_order	light	-	-
 naming	dreggference-sdk	test:delegated_watch	-	delegated_watch_rechecks_authority_and_earnings_before_scheduling	light	-	-
 naming	dreggference-sdk	test:named_invoice	-	signed_delivery_is_bound_to_contact_lease_and_chain missing_or_stale_directory signed_eth_order signed_invoice_survives_alias_replacement	light	-	-
-onion-authmesh	dregg-onion	lib	-	hornet::tests::pq_setup_	light	-	--test-threads=1
+onion-authmesh	dregg-onion	lib	-	hornet::	light	-	--test-threads=1
 onion-authmesh	dregg-onion	lib	-	stamps::	light	-	--test-threads=1
+onion-authmesh	dregg-onion	lib	-	blind_stream::	light	-	-
+onion-authmesh	dregg-onion	lib	-	conveyor:: coded:: relay_pay:: descriptor::	light	-	-
+tee-verify	tee-verify-core	all	-	-	light	-	-
 onion-authmesh	dregg-onion	lib	-	blind_stream::	light	-	--test-threads=1
 tee-verify	tee-verify-core	lib	-	tests::	light	-	-
 tee-verify	tee-verify-core	test:real_hardware_vectors	-	real_	light	-	-
@@ -323,7 +326,7 @@ qax-cert	dsig-agg	test:qax_certificate	-	-	light	-	-
 qax-cert	dsig-agg	lib	-	wiring::	light	-	-
 gpu-sidecar	dsig-vulkan	test:sidecar_differential	-	field_kernels_match_montfp ecfft_domain_built_on_vulkan_is_the_host_domain basefold_on_vulkan_has_the_host_proof ed25519_batch_on_vulkan_has_the_cpu_proof_bytes bls_certificate_on_vulkan_has_the_cpu_proof_bytes	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 sidecar-ed	dsig-sidecar	test:ed25519_slot_batch	-	ed25519_slot_batch_proves_and_verifies	light	-	--exact
-rvlift-whole	dsig-slab	test:rv_key	-	a_guest_proves_its_run	light	-	--nocapture
+rvlift-whole	dsig-slab	test:rv_key	-	a_guest_proves_its_run the_guides_commands	light	-	--nocapture
 rvlift-forks	dsig-slab	test:rv_key	-	one_key_for_both_ways	light	-	--nocapture
 rvlift-show	dsig-slab	test:rv_key	-	a_picture_is_what_its_proof_states	light	-	--nocapture
 rvlift-art	panzk-zkvm	test:solana_squared_collection	-	a_piece_is_minted	light	-	--nocapture

@@ -75,14 +75,20 @@ $B/rv-wit $ELF plan input.bin wit                # each input: the witness
 
 `rv-recv <ELF> <plan> <out>` makes the expansion from the ELF and the plan alone. Use it to check a plan that somebody gave you.
 
-Prove and verify with `dsig_slab::slab_circuit`: `LoadedSlabCircuit` loads the key, `prove_slab_circuit` makes a hiding proof and `verify_slab_circuit` checks it. `dsig-v2/crates/dsig-slab/tests/rv_key.rs` is a whole prover and a whole receiver, as two processes:
+Then prove, and check, with one small program:
 
 ```sh
-RV_KEY=key RV_WIT=wit RV_TARGET=standard128 cargo test --release -p dsig-slab --test rv_key guest_proves
-RV_KEY=key RV_WIT=wit RV_TARGET=standard128 cargo test --release -p dsig-slab --test rv_key guest_receives
+cargo build --release -p dsig-slab --bin rv-proof
+P=target/release/rv-proof                        # from the root of the repository
+
+$P key   key/guest.slcl                          # the digest that a receiver registers
+$P prove key wit --for "order 17"                # writes wit/guest.proof
+$P check key/guest.slcl <digest> wit/output.bin wit/guest.proof --for "order 17"
 ```
 
-Hiding is the default. `RV_MODE=transparent` makes a proof that shows its witness, the private input too.
+The proof hides the input. `--for` says what it is for, and a proof made for one text is refused for another, so nobody can hand yours in twice. `--bits` is `standard128` unless you say `everyday80` or `common128`; both sides say the same. `check` ends with 0 only where the proof is good.
+
+A program of your own does the same with `dsig_slab::slab_circuit`: `LoadedSlabCircuit`, `prove_slab_circuit`, `verify_slab_circuit`. `dsig-v2/crates/dsig-slab/src/bin/rv-proof.rs` is all of it.
 
 ## What the receiver knows
 
