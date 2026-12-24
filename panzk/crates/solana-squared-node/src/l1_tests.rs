@@ -554,7 +554,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
 
     let dir = tempfile::tempdir().unwrap();
     let execution = L1ExecutionKind::L1ZkProof { room: "open".into(), floors_enabled: false };
-    let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, slot_len: 1, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
+    let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 1, slot_len: 1, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
     let made = generate_cluster_configs(&options).unwrap();
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     let n = Net { keys: made.keys_dir, manifest: made.manifest, committee, _dir: dir };
