@@ -548,7 +548,11 @@ descriptors	dsig-piop	test:shared_pull	-	-	light	-	-
 descriptors	dsig-piop	test:wots_merkle_wiring	-	-	light	-	-
 descriptors	dsig-piop	test:zk_libra_kronecker	-	-	light	-	-
 descriptors	dsig-piop	test:zk_piop	-	-	light	-	-
-descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	-	heavy	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	descriptor_loads inverse_ntt honest_kats_satisfy sample_in_ball_second honest_kat_proves	heavy	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	honest_kats_prove_and_verify	heavy	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	k_coefficient k_off w_approx h_quotient	heavy	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	z_at hint_weight flipped_w1	heavy	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	rejected_sample tampered_ctilde keyless_forgery	heavy	-	-
 descriptors	dsig-realcrypto	test:mldsa65_link	-	a_hidden_message_is_the_one_its_macs_name	heavy	-	--nocapture
 x509-chain	tee-verify-core	lib	-	tests::	light	-	-
 x509-chain	tee-verify-core	test:real_hardware_vectors	-	-	light	-	-
