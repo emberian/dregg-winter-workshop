@@ -160,7 +160,7 @@ fi
 missing=()
 has() { command -v "$1" > /dev/null || missing+=("$1${2:+: $2}"); }
 has rsync; has lake "elan (https://github.com/leanprover/elan)"; has cargo "rustup"
-if grep -q 'cargo-build-sbf' <<<"${T[*]} ${A[*]}"; then has cargo-build-sbf "the Solana tools"; fi
+if grep -q 'cargo-build-sbf' <<<"${T[*]} ${A[*]}"; then has cargo-build-sbf "cargo install --locked cargo-build-sbf --version 4.0.0"; fi
 if grep -q 'riscv-rustc' <<<"${T[*]} ${A[*]}"; then has curl; fi
 if [ ${#missing[@]} -gt 0 ]; then
   echo "emit-all: not here, and a job needs it:" >&2; printf '  %s\n' "${missing[@]}" >&2; exit 2
