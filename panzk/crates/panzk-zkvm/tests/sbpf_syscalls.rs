@@ -400,12 +400,12 @@ fn pattern(addr: u64) -> u8 {
     (addr.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8
 }
 
-/// Every run of the Lean word machine in the file `SBPF_WORD_VECTORS` names, one a line.
+/// Every run of the Lean word machine that `lake exe sbpf-word-vectors` wrote, one a line: every opcode byte in every version, every
+/// built-in syscall, and short programs (`panzk/lean/SbpfWordVectorsEmit.lean`).
 #[test]
-#[ignore = "reads the runs of the Lean word machine from the file SBPF_WORD_VECTORS names"]
 fn agrees_with_the_lean_word_machine() {
-    let file = std::env::var("SBPF_WORD_VECTORS").expect("SBPF_WORD_VECTORS");
-    let text = std::fs::read_to_string(file).expect("vector file");
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sbpf/word_vectors.txt");
+    let text = std::fs::read_to_string(file).expect("scripts/emit-all panzk/sbpf-word-vectors");
     let word = |s: &str| u64::from_str_radix(s, 16).unwrap();
     let list = |s: &str| s.split(',').filter(|x| !x.is_empty()).map(str::to_owned).collect::<Vec<_>>();
     let pair = |s: &str| s.split_once(':').map(|(a, b)| (a.to_owned(), b.to_owned())).unwrap();

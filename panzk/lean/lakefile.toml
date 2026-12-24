@@ -264,6 +264,12 @@ root = "CapFoldEmit"
 name = "panzk-artifact-emit"
 root = "ArtifactEmit"
 
+# Runs of the sBPF word machine for the interpreter in Rust to agree with (panzk-zkvm's tests/sbpf_syscalls.rs):
+# `lake exe sbpf-word-vectors FILE [RUNS]`.
+[[lean_exe]]
+name = "sbpf-word-vectors"
+root = "SbpfWordVectorsEmit"
+
 # tab_step.wprog, tab_escrow.wprog and tab_step.ports, the tab's circuits and its cycle ports:
 # `lake exe panzk-cycle-tab-emit ../crates/panzk-zkvm/artifacts`.
 [[lean_exe]]
