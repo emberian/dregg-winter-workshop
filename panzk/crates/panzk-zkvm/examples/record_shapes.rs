@@ -10,7 +10,7 @@
 //! * `fp`: `fp_parallel_q22`, the grammars and the source table of the leaves that the registered fixed-point book verifies
 //!   (`source.txt`, `grammar0.txt`, `grammar3.txt`);
 //! * `static-reads`: `transparent_static_reads`, a child whose adjacent link has a group of several hosts;
-//! * `fold`: `solana_squared_fold`, a batch of the folded form;
+//! * `fold`: `solana_squared_fold/<room>`, every room whose batches a fold takes;
 //! * `l1`: `solana_squared_l1/<room>`, every room L1 checks proofs in. The room `floor` is recorded from the certificate in
 //!   `ARTIFACTS/zklean_vaultfloor*`.
 //! * `verifier`: `verifier/<room>`, proofs on the last proof's wire in two rooms, whose descriptors the one verifier reads.
@@ -78,7 +78,12 @@ fn run() -> Result<(), Failed> {
             "q22" => write("transparent_q22", &mut || child(&q22_leaf_child()?))?,
             "fp" => write("fp_parallel_q22", &mut || Ok(panzk_zkvm::fixed_point_recursion::registered_leaf_files()?))?,
             "static-reads" => write("transparent_static_reads", &mut || child(&static_reads_child()?))?,
-            "fold" => write("solana_squared_fold", &mut || Ok(fold::shape_files(&fold::form::child()?)?))?,
+            "fold" => {
+                for name in fold::ROOMS {
+                    let room = fold::room(name).ok_or("a fold of no room")?;
+                    write(&format!("solana_squared_fold/{name}"), &mut || Ok(fold::shape_files(&room)?))?;
+                }
+            }
             "l1" => {
                 for (name, room) in l1::ROOMS {
                     write(&format!("solana_squared_l1/{name}"), &mut || Ok(room.shape_files()?))?;
