@@ -155,13 +155,28 @@ pub enum Commands {
         #[arg(long, default_value_t = 3)]
         runs: u32,
     },
-    /// Print the public key of a node's `onion_key_file`, for the routes of wallets; make the file if there is none.
+    /// Print the public key of a node's `onion_key_file` or of a relay's key file, for the routes of wallets; make the file if there is none.
     OnionKey {
         #[arg(long)]
         key_file: PathBuf,
     },
-    /// Serve a node's HTTP on this machine and ask the node through two relays, which `dreggference-node blind-relay` runs: the node does not
-    /// learn who asks, nor the relays what.
+    /// Run one of the two relays between wallets and a node. The first sees the wallet's address, the second the node's, and neither the request.
+    /// Whoever runs both sees who asks which node, so two operators run them.
+    OnionRelay {
+        /// The relay's own key, as `onion-key` makes it.
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        bind_addr: String,
+        /// Where it may pass streams on to, as HOST:PORT: the second relay for the first, the node's `onion_bind_addr` for the second.
+        #[arg(long, required = true)]
+        next: Vec<String>,
+        /// The public key of a first relay. With one or more this is a second relay, and takes streams from those alone.
+        #[arg(long)]
+        ingress_key: Vec<String>,
+    },
+    /// Serve a node's HTTP on this machine and ask the node through two relays (`onion-relay`): the node does not learn who asks, nor the
+    /// relays what.
     OnionGateway {
         /// The relays and the node with their keys: [`crate::onion::OnionRoute`] in TOML.
         #[arg(long)]
@@ -523,6 +538,16 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             }
             println!("{}", crate::onion::public_hex(&crate::onion::load_key(&key_file)?.public));
             Ok(())
+        }
+        Commands::OnionRelay { key_file, bind_addr, next, ingress_key } => {
+            let key = crate::onion::load_key(&key_file)?;
+            let public = crate::onion::public_hex(&key.public);
+            let listener = std::net::TcpListener::bind(&bind_addr).map_err(|e| format!("{bind_addr}: {e}"))?;
+            let relay = crate::onion::spawn_relay(key, listener, next, &ingress_key)?;
+            eprintln!("the {} relay on {}, key {public}", if ingress_key.is_empty() { "first" } else { "second" }, relay.local_addr());
+            loop {
+                std::thread::park();
+            }
         }
         Commands::OnionGateway { route, bind_addr } => {
             let client = crate::onion::OnionClient::new(crate::onion::OnionRoute::load(&route)?)?;

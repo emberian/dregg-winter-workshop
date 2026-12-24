@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dregg_onion::blind_stream::{BlindEgressRelay, BlindIngressRelay, BlindRelayHandle, BlindRelayPolicy};
+use dregg_onion::blind_stream::BlindRelayHandle;
 use dregg_onion::hornet::WorkerKeypair;
 use serde_json::{Value, json};
 use solana_squared_node::cli::{KeygenOptions, generate_cluster_configs};
 use solana_squared_node::config::{RoleConfig, write_secret_0600};
 use solana_squared_node::net::{Daemon, spawn_daemon_with_shutdown};
-use solana_squared_node::onion::{OnionClient, OnionRequest, OnionRoute, load_key, public_hex, run_gateway};
+use solana_squared_node::onion::{OnionClient, OnionRequest, OnionRoute, load_key, public_hex, run_gateway, spawn_relay};
 
 /// Copies connections to `to`, keeps what goes there, and flips a bit of the last byte while `spoil` is set.
 struct Tap {
@@ -72,11 +72,8 @@ async fn net(dir: &Path) -> Net {
     let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
     let (ingress_key, egress_key) = (WorkerKeypair::from_seed(&[1; 32]), WorkerKeypair::from_seed(&[2; 32]));
     let (ingress_hex, egress_hex) = (public_hex(&ingress_key.public), public_hex(&egress_key.public));
-    let egress = BlindEgressRelay::new(egress_key, BlindRelayPolicy::only([tap.addr.to_string()]))
-        .with_ingress(ingress_key.public.clone())
-        .spawn(bind())
-        .unwrap();
-    let ingress = BlindIngressRelay::new(ingress_key, BlindRelayPolicy::only([egress.local_addr().to_string()])).spawn(bind()).unwrap();
+    let egress = spawn_relay(egress_key, bind(), vec![tap.addr.to_string()], std::slice::from_ref(&ingress_hex)).unwrap();
+    let ingress = spawn_relay(ingress_key, bind(), vec![egress.local_addr().to_string()], &[]).unwrap();
     let route = OnionRoute {
         ingress_addr: ingress.local_addr().to_string(),
         ingress_key_hex: ingress_hex,
@@ -190,6 +187,10 @@ async fn a_gateway_listens_on_its_own_machine_only() {
         node_addr: "c:1".into(),
         node_key_hex: key,
     };
+    let relay = |next: Vec<String>, ingress: &[String]| {
+        spawn_relay(WorkerKeypair::from_seed(&[4; 32]), TcpListener::bind("127.0.0.1:0").unwrap(), next, ingress).map(drop)
+    };
+    assert!(relay(vec![], &[]).is_err() && relay(vec!["b:1".into()], &["00".into()]).is_err());
     let everywhere = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     assert!(run_gateway(everywhere, OnionClient::new(route).unwrap()).await.is_err());
 }

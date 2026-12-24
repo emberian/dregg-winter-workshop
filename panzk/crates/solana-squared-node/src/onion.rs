@@ -26,7 +26,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use dregg_onion::blind_stream::{BlindRoute, BlindStreamClient, BlindStreamConfig, decode_public_key, encode_public_key};
+use dregg_onion::blind_stream::{
+    BlindEgressRelay, BlindIngressRelay, BlindRelayHandle, BlindRelayPolicy, BlindRoute, BlindStreamClient, BlindStreamConfig, decode_public_key,
+    encode_public_key,
+};
 use dregg_onion::hornet::{
     SETUP_CAPSULE_LEN, WORKER_E2E_OVERHEAD, WorkerKeypair, WorkerPublicKey, WorkerSessionCapsule, decapsulate_worker_session_key,
     encapsulate_worker_session_key, open_worker_payload, seal_worker_payload,
@@ -146,10 +149,34 @@ pub fn public_hex(k: &WorkerPublicKey) -> String {
     hex::encode(encode_public_key(k))
 }
 
+/// The key that [`public_hex`] wrote; `name` is what an error calls it.
+fn public_key(name: &str, s: &str) -> Result<WorkerPublicKey, String> {
+    let bytes = hex::decode(s.trim()).map_err(|e| format!("{name}: {e}"))?;
+    decode_public_key(&bytes).map_err(|e| format!("{name}: {e}"))
+}
+
+// --- A relay ---
+
+/// One of the two relays, on `listener` until the handle is dropped. It passes streams on to the addresses in `next` and to no other.
+/// With keys in `ingress` it is the second relay, which takes streams from the first relays of those keys alone; without, the first.
+pub fn spawn_relay(key: WorkerKeypair, listener: std::net::TcpListener, next: Vec<String>, ingress: &[String]) -> Result<BlindRelayHandle, String> {
+    if next.is_empty() {
+        return Err("a relay that may pass nothing on: name the next hop".into());
+    }
+    let policy = BlindRelayPolicy::only(next);
+    if ingress.is_empty() {
+        BlindIngressRelay::new(key, policy).spawn(listener)
+    } else {
+        let from = ingress.iter().map(|k| public_key("a first relay's key", k)).collect::<Result<Vec<_>, _>>()?;
+        from.into_iter().fold(BlindEgressRelay::new(key, policy), BlindEgressRelay::with_ingress).spawn(listener)
+    }
+    .map_err(|e| format!("the relay: {e}"))
+}
+
 // --- The wallet's side ---
 
 /// How a wallet reaches a node, as a TOML file. The addresses are as the hop before each resolves them; the keys are what
-/// `blind-relay` and `solana-squared onion-key` print, and have to come from somebody the wallet trusts for them.
+/// `solana-squared onion-key` prints for each of the three, and have to come from somebody the wallet trusts for them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OnionRoute {
@@ -178,13 +205,9 @@ pub struct OnionClient {
 
 impl OnionClient {
     pub fn new(route: OnionRoute) -> Result<Self, String> {
-        let key = |name: &str, s: &str| {
-            let bytes = hex::decode(s.trim()).map_err(|e| format!("{name}: {e}"))?;
-            decode_public_key(&bytes).map_err(|e| format!("{name}: {e}"))
-        };
-        let ingress = key("ingress_key_hex", &route.ingress_key_hex)?;
-        let egress = key("egress_key_hex", &route.egress_key_hex)?;
-        let node = key("node_key_hex", &route.node_key_hex)?;
+        let ingress = public_key("ingress_key_hex", &route.ingress_key_hex)?;
+        let egress = public_key("egress_key_hex", &route.egress_key_hex)?;
+        let node = public_key("node_key_hex", &route.node_key_hex)?;
         Ok(OnionClient { ingress, egress, node, route })
     }
 

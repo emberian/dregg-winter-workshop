@@ -179,10 +179,11 @@ A wallet can reach a node through two relays, so that the node does not learn wh
 # At the node. It prints the node's public key.
 solana-squared onion-key --key-file <dir>/keys/onion.key
 
-# The two relays, each on a machine of somebody else's: cargo build --release -p dreggference-node.
-# Each prints its public key when it starts, and the second takes the first one's.
-dreggference-node blind-relay --role ingress --listen 0.0.0.0:7101 --key-file ingress.key --allow-next <second relay>:7102
-dreggference-node blind-relay --role egress  --listen 0.0.0.0:7102 --key-file egress.key  --allow-next <node>:7103 --allow-ingress <first relay's key>
+# The two relays, each on a machine of somebody else's. `onion-key` makes a relay's key too, and prints its public half.
+# The second takes streams only from first relays whose keys it is given.
+solana-squared onion-key --key-file relay.key
+solana-squared onion-relay --bind-addr 0.0.0.0:7101 --key-file relay.key --next <second relay>:7102
+solana-squared onion-relay --bind-addr 0.0.0.0:7102 --key-file relay.key --next <node>:7103 --ingress-key <first relay's key>
 
 # At the wallet.
 solana-squared onion-gateway --route route.toml --bind-addr 127.0.0.1:18990
@@ -200,7 +201,7 @@ node_addr = "<node>:7103"
 node_key_hex = "<the key that onion-key printed>"
 ```
 
-Each address has to be written as the hop before it has it in `--allow-next`. Point the wallet at the gateway's address. It still asks Solana's RPC itself, which sees its IP address and its Solana address ([Privacy](privacy.md#what-the-network-layer-shows)). The node remembers the requests of the last minutes, so that none is played again, and at most 65,536: whoever sends that many shuts this door for the others until those are old. Nothing limits a sender, because nobody knows who sends.
+Each address has to be written as the hop before it has it in `--next`. Point the wallet at the gateway's address. It still asks Solana's RPC itself, which sees its IP address and its Solana address ([Privacy](privacy.md#what-the-network-layer-shows)). The node remembers the requests of the last minutes, so that none is played again, and at most 65,536: whoever sends that many shuts this door for the others until those are old. Nothing limits a sender, because nobody knows who sends.
 
 ## Upgrade
 
