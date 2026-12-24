@@ -869,7 +869,10 @@ census-gpu	dsig-whir	lib	vulkan	gpu::	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-thr
 census	dsig-whir	test:first_order_mca	-	a1_matches_the_papers_values first_order_mca_bound_fits_only_rounds_on_at_most_256_points	light	-	-
 census	dsig-whir	test:lean_concrete_security	-	lean_optimized_lines_match_the_calculator	light	-	--ignored
 census	dsig-whir	test:near_capacity_line	-	half_agreement_line_is_exceptional_at_every_subset_sum signed_pair_count_matches_subset_enumeration	light	-	-
-census	dsig-whir	test:whir	-	claim_at_a_different_point_is_rejected completeness_n10 completeness_n14 completeness_n18 completeness_n22 flipped_byte_in_an_opened_leaf_is_rejected flipped_or_dropped_merkle_sibling_is_rejected mismatched_shapes_are_rejected non_canonical_field_encoding_is_rejected proof_replayed_against_another_commitment_is_rejected stacked_columns_open_per_column tampered_final_polynomial_is_rejected tampered_ood_answer_is_rejected tampered_sumcheck_coefficient_is_rejected trailing_or_missing_byte_is_rejected wrong_claimed_value_is_rejected	light	-	-
+census	dsig-whir	test:whir	-	claim_at_a_different_point_is_rejected completeness_n10 completeness_n14 flipped_byte_in_an_opened_leaf_is_rejected flipped_or_dropped_merkle_sibling_is_rejected mismatched_shapes_are_rejected non_canonical_field_encoding_is_rejected proof_replayed_against_another_commitment_is_rejected stacked_columns_open_per_column tampered_final_polynomial_is_rejected tampered_ood_answer_is_rejected tampered_sumcheck_coefficient_is_rejected trailing_or_missing_byte_is_rejected wrong_claimed_value_is_rejected	light	-	-
+census	dsig-whir	test:whir	-	completeness_n18 completeness_n22	light	-	--ignored
+census	dark-pouw	lib	-	c127_glu_leapfrog::tests::production_parameters_leap_exactly	heavy	-	--ignored --nocapture
+census	dragons-breath-core	all	-	grid_5120_by_4096_mini_profile	light	-	--ignored
 census	dsig-whir	test:zk	-	control_without_zero_knowledge_is_distinguishable equal_claims_give_indistinguishable_uniform_views	light	-	-
 census	oblivious-naming	lib	-	tests::	light	-	-
 census	panzk-passkey	lib	-	glue_gen:: mac:: prf_custody:: statement:: zk_passkey::	light	-	-

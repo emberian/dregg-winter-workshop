@@ -36,6 +36,7 @@ TOKEN = re.compile(r"""
 STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 MADE = "$"                   # the name of a macro's `fn $name`
 TEST = re.compile(r"^\s*(?:\w+::)*(?:test|rstest|test_case)\b")
+IGNORED = re.compile(r"\s*(?:cfg_attr\s*\(\s*debug_assertions\s*,\s*)?ignore\b")      # the integrator's test profile has debug assertions
 
 
 def block_end(s, i):
@@ -75,7 +76,7 @@ def walk(file, path, at, out, seen):
                 attrs.append(s[m.end():i - 1])
         elif m["fn"]:
             if any(TEST.match(a) for a in attrs):
-                out.append(("::".join([*path, *mods, m["fnname"]]), any(re.match(r"\s*ignore\b", a) for a in attrs)))
+                out.append(("::".join([*path, *mods, m["fnname"]]), any(IGNORED.match(a) for a in attrs)))
             attrs = []
         elif m["mod"]:
             named = next((STRING.search(a)[1] for a in attrs if re.match(r"\s*path\s*=", a)), None)
