@@ -137,7 +137,7 @@ function Swaps(p: { chain: Chain }) {
   return <>
     <h2 class="section">One swap in two networks</h2>
     <p class="lead">Alice has a ticket in one network, and Bo has coins in another. The two networks have no parent in common, no bridge between them and no shared operator. Either both sides of the swap happen or neither does.</p>
-    <Panel title="Alice's ticket for Bo's coins" note="Each visitor gets two small networks of their own, with four stakers each. They run inside this demonstration's server and settle nowhere, but every batch, signature and check in them is the one that a real network makes.">
+    <Panel title="Alice's ticket for Bo's coins" note="Each visitor gets two small networks of their own, with four stakers each. They run inside this demonstration's server and settle nowhere, but every batch, signature and check in them is the one that a real network makes. A swap between two real networks needs networks whose stakers certify what they settle, and none runs yet.">
       <Show when={swap()} fallback={<div class="form">
         <Choice<How> name="What happens" value={how()} set={setHow} of={[["both", "Both keep their word"], ["walks_away", "Bo walks away"], ["lies", "One network lies"]]} />
         <p class="fine">{how() === "both" ? "Both lock, and both are paid." : how() === "walks_away" ? "Alice locks her ticket and Bo never locks his coins. After the deadline anybody can have the swap called off, and Alice has her ticket back." : "All stakers of the ticket network sign that the swap goes through, and also that it is off."}</p>
