@@ -1,0 +1,148 @@
+# A public network
+
+How to open a vault on a Solana cluster and run a network for other people. The commands are the ones that made the public Devnet network. `bootstrap` refuses to run on mainnet, because the token it makes is one for tests.
+
+## Before you start
+
+Decide these. The vault keeps them for good.
+
+| `keygen` flag | Default | What it fixes |
+|---|---|---|
+| `--execution` | `committee-fast-path` | What Solana checks. `l1-proof` for a proof of each batch |
+| `--committee-size`, `--fault-bound` | 4, 1 | Members, and how many may be corrupt |
+| `--lease-slots` | 100 | Slots of Solana the operator has for the next batch. On a cluster use far more: the Devnet network has 216,000, about a day |
+| `--wind-slots` | 216,000 | Slots past the lease after which anybody may freeze the vault for good. Longer than any outage you mean to survive. Devnet has 6,480,000, about a month |
+| `--unbond-slots` | 50 | Slots a bond waits before its operator has it back |
+| `--max-seqs` | 256 | Batches that the committee has keys for. Devnet has 131,072 |
+| `--slot-len` | 5 | Solana's slots in one of the ledger's |
+| `--no-pool` | off | Begin without a public pool, shielded notes and faucet. What they hold has no holder that can leave a frozen vault |
+
+**The committee's keys run out.** Each batch uses one. When `--max-seqs` batches are done, the committee has to hand over to a next one or the network ends. Plan for that before you open the vault. See [Handing over](consensus.md#handing-over).
+
+## Open the vault
+
+Keep a provider's API key in a file that only its owner reads and name the file in `HELIUS_API_KEY_FILE`. It is sent only to `*.helius-rpc.com`, and no error message has it. `SOLANA_SQUARED_L1_RPC_URL` is the RPC of this machine's own nodes. The manifest has another URL, which wallets read, and a manifest whose URL has a query in it is refused.
+
+```sh
+export SOLANA_SQUARED_L1_RPC_URL=https://devnet.helius-rpc.com HELIUS_API_KEY_FILE=~/.helius-key
+(cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
+cargo build --release --locked -p solana-squared-node
+scripts/emit-all panzk/solana-squared-l1
+
+# 1. The program. About 2.7 SOL of rent, and as much again until the deploy is over.
+solana -ud -k <deployer.json> program deploy --program-id <program.json> \
+  --upgrade-authority <deployer.json> --with-compute-unit-price 1000 --max-sign-attempts 20 \
+  dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
+
+# 2. Keys and manifest.
+solana-squared keygen --out-dir <dir> --l1-rpc-url https://api.devnet.solana.com \
+  --program-id <program address> --execution l1-proof --no-pool --provers 1 \
+  --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 \
+  --max-seqs 131072 --ticket-bits 0 --public-url https://<host>/node
+
+# 3. The token, the sealed verifier key, the vault and the bond.
+#    It looks before each step, so run it again after an error.
+solana-squared bootstrap --dir <dir> --funder-key <deployer.json>
+
+# 4. The nodes, on this machine.
+solana-squared localnet up --dir <dir> --on-cluster
+
+# 5. A user's whole way, checked.
+solana-squared journey --dir <dir> --payer-key <dir>/keys/payer.key
+```
+
+Back up `<dir>/keys` after step 2: nothing makes these keys again. The committee's `committee-<i>.master.key` files are different. Once a member has handed over, every copy of its file has to be gone too: [why](consensus.md#keys-that-forget).
+
+Away from a checkout, `SSQ_L1_DIR` names the directory of the verifier that the proofs' key is made of (`panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1`).
+
+## Check a node before it starts
+
+```sh
+solana-squared check --config <dir>/sequencer.toml
+```
+
+It reads the manifest, the keys and who can read them, the log, the port, the vault and the payer's balance, and changes nothing. `--offline` leaves Solana out.
+
+## Several machines
+
+`keygen` writes `cluster.toml` with every node on this machine. Fill in each node's `ssh_host`, `ssh_user`, `remote_dir`, `bind_addr` and `public_url`, then:
+
+```sh
+solana-squared deploy-systemd --manifest <dir>/cluster.toml --out-dir rollout
+KEYS_DIR=<dir>/keys rollout/rollout.sh                # every node, one after another
+KEYS_DIR=<dir>/keys rollout/rollout.sh committee-2    # only this one
+```
+
+`deploy-systemd` writes files and touches no other machine. `rollout.sh` copies over ssh and rsync, gives each host only its own nodes' keys, starts each node as a `systemd` user unit that comes back after a reboot, and waits for `/ready` before it goes on to the next. Without `KEYS_DIR` the keys must be on the hosts already.
+
+Set the same `auth_token` in every node's file when nodes are on more than one machine. `POST /peer` believes the name a sender gives, and the token keeps strangers from that endpoint. It is sent as it is, so put the nodes on a private network or behind TLS. `check` warns about a node that others can reach and that has no token.
+
+## Settings of the sequencer
+
+In `sequencer.toml`:
+
+| Key | Default | |
+|---|---|---|
+| `gather_ms` | 200 | How long a batch stays open after its first request, and as long again for each batch that waits for Solana. Devnet has 4,000 |
+| `round_timeout_ms` | 1,500 | How long a round of votes may take |
+| `prover_keys` | none | Public keys of [provers outside the network](provers.md) |
+| `[purse]` `burst`, `every_ms`, `settle_lamports` | 50, 240,000, 1,000,000 | Batches that the operator settles for nothing |
+
+**The purse.** A batch costs its settler the same whatever is in it, and a deposit of one lamport asks for one. The sequencer gives away `burst` batches at once and one more every `every_ms`. Strangers can make it settle at most `burst + t / every` batches by time `t` (`SettlingPurse.spent_is_bounded`), and nobody waits longer than `every` (`nobody_waits_longer`). A batch that has `settle_lamports` for its settler is made at once and takes nothing out. With the defaults that is at most 0.06 SOL in the first hour and 0.014 in each later one. `keygen` writes the section for a network whose Solana is not local.
+
+## Face strangers
+
+One process faces the outside: `solana-squared front`. It serves the built web app at `/` and, under `/node`, what a browser needs of the light client. It has no key. When it begins to listen it has given up all files and all TCP ports but its own few, by Landlock, and it does not start on a kernel without version 4 of that.
+
+```sh
+(cd dreggference/web && npm ci && npm run build:wasm && VITE_SOLANA2_NODE=/node npm run build)
+solana-squared front --config <dir>/front.toml
+```
+
+```toml
+# front.toml
+bind_addr = "<address on the private network>:47931"
+web_root = "<the built app>"
+node = "http://127.0.0.1:<port of the light client>"
+faucet = "http://127.0.0.1:<port of the faucet>"
+behind = ["<address of the proxy that ends TLS, as the front sees it>"]
+
+[limits]            # these are the defaults
+looks = 200         # reads of one address in ten seconds
+actions = 20        # actions of one address in ten minutes
+all_actions = 60    # actions of everybody in a minute
+solana = 40         # calls of Solana's RPC of one address in ten seconds
+faucet = 3          # faucet requests of one address in a day
+sockets = 4         # open sockets of one address
+all_sockets = 500
+```
+
+* **Name your proxy in `behind`, and nothing else.** The front takes the last address in `X-Forwarded-For`, and only from a connection of an address listed there. Without it every visitor shares the proxy's limits. An IPv6 visitor is counted by its /64.
+* `node` and `faucet` need an IP address and a port. A confined process can look up no name.
+* The web app is read once, at the start. A new build is a new directory and a restart.
+* An action body may have 512 KiB. A path that the front does not name answers 404: `/peer`, `/rpc`, `/metrics`, `/ready` and the provers' paths are not reachable through it.
+
+## A faucet
+
+```sh
+solana-squared faucet --network <dir>/network.toml --key-file <dir>/keys/faucet.key \
+  --ledger <dir>/faucet-paid.txt --bind-addr 127.0.0.1:18991
+```
+
+It pays each account once, `--here` 20,000,000 lamports in the ledger and `--above` 3,000,000 on Solana, and at most `--daily` 50 in a day. The same process claims every exit of a settled batch, so whoever withdraws may close the page, and passes a wallet's calls of Solana to the operator's provider when the public server refuses them.
+
+## Hide who asks
+
+A wallet can reach a node through two relays, so that the node does not learn who asks nor the relays what.
+
+```sh
+solana-squared onion-key --key-file <dir>/keys/onion.key     # prints the node's public key
+solana-squared onion-gateway --route route.toml --bind-addr 127.0.0.1:18990
+```
+
+Set `onion_bind_addr` and `onion_key_file` in the node's file; it needs both or neither. `route.toml` names the two relays and the node with their keys. Point the wallet at the gateway's address.
+
+## Upgrade
+
+* **The nodes**: replace the binary and restart. Nodes go on from their logs.
+* **The vault program**: deploy again under the same program key. The sealed key stays good while the layout of the check does. If a change moves the vault's own layout, open a new vault: balances do not carry over.

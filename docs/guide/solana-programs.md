@@ -1,0 +1,115 @@
+# Solana programs
+
+What a Solana program can do with the ledger, by cross-program calls alone. The program that does all of it, in one file, is `dsig-v2/crates/solana-squared-caller-sbf/src/lib.rs`.
+
+| Instruction | First byte | |
+|---|---|---|
+| `DEPOSIT` | 33 | Pay lamports into an account of the ledger |
+| `CLAIM` | 35 | Pay an exit of a settled batch |
+| `POST` | 80 | Send a message into the ledger |
+| `INVOKE` | 81 | Make the call that an exit is |
+| `READ` | 82 | Read an account, or that a message ran, under the settled root |
+
+`dsig-v2/crates/dsig-solana-wire/src/bridge_vault.rs` has all of them with their offsets.
+
+## Read an account
+
+`READ` takes a path under the state root that the vault settled last and returns the account's record. It writes nothing, and costs about 256,000 units.
+
+* **Accounts:** the vault, read-only.
+* **Data:** `[82, 0]`, then the path. The path is the field `escape.one_time` of `GET /light/account/<address in hex>`, without its first byte. For an account that has no such field take `escape.signer` or `escape.self`.
+
+**Return data, 200 bytes.** Numbers are little-endian.
+
+| Bytes | |
+|---|---|
+| 0..8 | Batches settled so far |
+| 8..40 | The account's address |
+| 40..72 | Its verifier key, or for a Solana account the digest of its data |
+| 72..80 | Kind: 1 Solana account, 2 token account, 3 mint, 5 account under a key, 6 the same with a floor |
+| 80..88 | Kinds 5 and 6: updates it has signed. Kinds 1 to 3: lamports |
+| 88..104 | Kinds 2 and 3: the asset, then the amount or the supply |
+| 104..136 | Kind 6: the digest of its floor |
+| 136..168 | Kinds 5 and 6: its commitment |
+| 168..176 | Kinds 5 and 6: how many assets it holds, 0 to 2, lamports first |
+| 176..184 | Kinds 5 and 6: lamports |
+| 184..200 | Kinds 5 and 6: the second asset, then its amount |
+
+```rust
+const SOLANA_SQUARED: Pubkey = pubkey!("<the vault program>");
+const VAULT: Pubkey = pubkey!("<the vault>");
+
+invoke(&Instruction { program_id: SOLANA_SQUARED, accounts: vec![AccountMeta::new_readonly(VAULT, false)], data }, &[vault.clone()])?;
+let (program, said) = get_return_data().ok_or(ProgramError::InvalidAccountData)?;
+let u64_at = |i: usize| u64::from_le_bytes(said[i..i + 8].try_into().unwrap());
+require!(program == SOLANA_SQUARED && said.len() == 200 && said[8..40] == account.to_bytes());
+require!(matches!(u64_at(72), 5 | 6));          // an account under a key
+let (batches, lamports) = (u64_at(0), u64_at(176));
+```
+
+* Check the program that returned the data, the address, and the kind. Without the kind you may read a Solana account's empty blocks as a balance of zero.
+* The path is good until the next batch settles. A path under an older root is refused, so fetch it right before you send.
+* Between an operator's promise and a settlement the vault has no root to read against. A program on Solana may assume nothing then.
+* `[82, 1]` with a path among the transactions done returns the salt of a message that ran: 40 bytes, the batches and the salt.
+
+What a success means is proved as `Boundary.read_true` and `ran_true`: the record is that account's in the settled state, or two inputs that were hashed collide.
+
+The path is over 1,000 bytes. Send the transaction in the v1 format, which takes 4,096 bytes, or keep the path in an account.
+
+## Pay into an account
+
+```rust
+// Accounts: payer (signer, writable), vault (writable), record (writable), System program.
+let index = &vault.try_borrow_data()?[376..384];
+let (record, _) = Pubkey::find_program_address(&[b"SSQDEPST", VAULT.as_ref(), index], &SOLANA_SQUARED);
+
+let mut data = vec![33u8];                       // DEPOSIT
+data.extend(lamports.to_le_bytes());
+data.extend(account.to_bytes());                 // the account in the ledger
+data.extend([0u8; 18]);
+data.extend(refund_to.to_bytes());               // who has it back if no batch takes it
+```
+
+About 11,000 units. The payer lends about 0.0009 SOL of rent for the record, and has it back after the batch has settled.
+
+* **Make sure the account exists first.** Nobody has the key of an account that a deposit makes.
+* Two deposits can meet at one index. One fails with nothing taken: read the index again and send again.
+* Leave out the last 32 bytes, and a refund goes to the address that the deposit was for.
+
+## Force an action in
+
+Nobody can keep an entry of the vault's queue out for good. No batch settles that leaves behind an entry older than the vault's window. An entry counted from slot `t` is taken in, or can be had back, from slot `t + window + lease + wind` on, whatever the operator and the committee do (`Boundary.taken_or_returned`).
+
+`POST` puts a Solana message in the queue. Whoever signs the instruction signs the message, as the same address below. A program signs by invoking `POST` with its seeds.
+
+* **Accounts:** payer (signer), vault, record, System program, then the message's signers in its order.
+* **Data:** `[80]`, lamports for the account that pays for the message (8 bytes), who has them back if it does not run (32), the message.
+
+The batch that takes the entry runs the message or gives the lamports back (`Pays.calls_answered`). A network that settles by proof runs no Solana programs, so it gives every message back.
+
+**A vault that has Solana for its mempool** takes entries of its queue and nothing else. Solana's order is then the order, and the ledger is what the entries make of its first state, whoever proves the batches (`Mempool.settled_is_replay`). There is no sequencer to leave you out. It costs 5,000 lamports and 28,191 units a message, and a batch still costs a whole check. No public network runs this kind.
+
+## Be called from the ledger
+
+An exit can be a call. `INVOKE` makes it once, signed by the address `[SSQCALLR, vault, account]` for the account below that asked. Check that signer: only that account can have used it. A call that your program refuses has not happened and waits.
+
+To be told more, ask for it: the batch, the exit's number, the lamports and the account then follow the instruction's data (`bridge_vault::ORIGIN`).
+
+## Let your accounts cross
+
+An account of your program can go down to the ledger, be used there by the same bytecode, and come back to its address. It is in one place at a time (`AccountHomes.one_place`), and only a run of the program changes it (`moving_changes_nothing`).
+
+```rust
+if let Some(done) = solana_crossing::cross(id, accounts, data, &BRIDGE, |account, accounts| owner_signed(account, accounts)) {
+    return done;
+}
+```
+
+That goes first in your entrypoint, with your own rule of who may send an account away. Your program then has to be:
+
+* deployed for good, with no upgrade authority, and built for SBPF version 3;
+* one that asks the runtime for nothing that differs between the layers. The ledger has rent, and no clock or other sysvar.
+
+An account may have 10,048 bytes at most when it crosses. `dsig-v2/crates/solana-crossing/src/lib.rs` has the whole contract, and `crossing-counter-sbf` is the smallest program that keeps it.
+
+A ledger runs a program if its manifest names it: `keygen --solana-program <address>=<its .so>`. That needs the `committee-fast-path` kind of vault.

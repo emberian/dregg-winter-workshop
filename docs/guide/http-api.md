@@ -1,0 +1,140 @@
+# HTTP and wire reference
+
+What a node answers. A wallet asks a light client, which answers reads itself and passes on to the sequencer what changes the ledger.
+
+* Every answer is `{"ok": …}` or `{"error": "…"}`. `/metrics` is text, and `/rpc` has its own shape.
+* Bytes are lower-case hex without `0x`. 64-bit numbers are decimal strings in answers, and strings or integers in requests.
+* On a public network put `/node` in front of each path: `https://<host>/node/state`. The column **Front** says what `solana-squared front` lets through.
+* A light client's answers come with their evidence. Check them against the committee's entry in `anchor`, as the wallet does.
+
+## Read
+
+| Request | Front | Answer |
+|---|---|---|
+| `GET /network` | yes | What a client pins: `name`, `rpc` (Solana's), `sequencer`, `bridge` (the vault program), `vault`, `chain`, `instance`, `solana`, `programs`, `anchor`, `oneTime` |
+| `GET /state` | yes | The last batch's header with its certificate and a sample of its data. With a pool also the notes' account, the pool, the offers that wait and the last clearing |
+| `GET /status` | yes | How the node stands: [fields](#status) |
+| `GET /next` | yes | `{seq, slot}` of the batch that an action sent now goes into. An account signs for one slot, so ask right before |
+| `GET /health` | yes | The process runs |
+| `GET /light/batch/<number>` | yes | One batch with all of its published data |
+| `GET /light/account/<64 hex>` | yes | [An account with its proof](#an-account), or `null` when there is none, which nothing proves |
+| `GET /light/certified/<number>/<64 hex>` | no | An account under the state that the stakers' statement of that number certified, in a network of many producers |
+| `GET /ready` | no | 200 or 503 with why |
+| `GET /metrics` | no | Prometheus |
+| `GET /slot-keys` | no | The members' keys of slot encryption for the next batch, each with its path to the root in the manifest |
+| `GET /ticket-keys?seq=&round=&ticket=` | no | The members' keys of one ticket |
+| `GET /ws` | yes | A WebSocket of [events](#events) |
+| `POST /quote` | yes | `{sell, amount}` to `{pays}`: what the pool would pay now |
+| `POST /light/routed-nullifier` | no | `{nk_hex, born, horizon}`: that a nullifier was not spent, by openings |
+
+### An account
+
+`GET /light/account/<address>`:
+
+| Field | |
+|---|---|
+| `key_hex`, `seq`, `place` | Its address, the batch this is after, its place in the tree |
+| `account_hex`, `opening_hex`, `package_hex` | The record, its path, and the header with certificate and sample |
+| `lamports`, `nonce`, `commitment_hex` | Read out of the record |
+| `owner_hex`, `data_hex`, `number` | Of a Solana account that came down |
+| `escape.self`, `.signer`, `.one_time`, `.owner`, `.runs`, `.treasury` | What `ESCAPE` takes for it, by how its holder is known. `null` where that way is not open. Also the path for [`READ`](solana-programs.md#read-an-account) |
+
+### Status
+
+| Field | |
+|---|---|
+| `role`, `peer`, `epoch` | Who answers |
+| `certified_seq` | The newest certified batch it has checked |
+| `l1_seq`, `l1_slot` | The batch that Solana settles next, and the newest slot seen |
+| `vault` | `seq`, `inbox`, `deposits_waiting`, `frozen`, `staked`, `bonded`, `convicted`, `wind_slots_left`, `held_lamports`, `owed_lamports`, `solvent` |
+| `shows_settled` | Whether it has the last settled state |
+| `chain`, `final_blocks` | With many producers: length, slot, epoch, density, tip, and how many blocks are final |
+| `l1` | When Solana last answered, actions taken and refused, the last refusal, what it is doing |
+| `next_seq`, `next_slot`, `waiting`, `unsettled` | The sequencer's queue |
+| `slot_orders` | What a sender of a sealed order needs, or `null` |
+| `purse` | Batches that it still gives, and when the next one is there |
+| `promised_lamports`, `headroom_lamports`, `load_bps` | What its bond covers |
+
+### Events
+
+One JSON object a message, by its `event`:
+
+| `event` | |
+|---|---|
+| `preconf_issued` | A receipt was given |
+| `blind_batch_locked` | `seq`, `round`, `blind_root_hex`, `tickets` |
+| `batch_certified` | `seq`, `post_state_hex`, `zoda_hex` |
+| `batch_settled_on_l1` | `seq`, `l1_slot`, `units` |
+| `watchtower_alert` | `kind`, `detail` |
+
+## Act
+
+| Request | Front | |
+|---|---|---|
+| `POST /submit` | some kinds | Any [action](#actions). Answers with the operator's receipt at once |
+| `POST /faucet` | yes | Test lamports or notes for an address |
+| `POST /swap` | yes | A shielded offer. Answers when its batch is certified, or `{waits, until}` when the price does not reach its limit |
+| `POST /exit` | yes | A shielded exit to Solana |
+| `POST /renew` | yes | A shielded note into a new one of its owner. Takes back an offer of the note |
+| `POST /improve` | yes | A `bounty_improve` action, with its certificate of about a megabyte |
+| `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
+| `POST /watchtower/preconf` | no | At a watchtower: hand in a promise that you hold |
+
+A receipt has `seq`, `promised`, `value_at_risk`, `desk_load_bps`, `preconf_digest_hex` and `operator_signature_hex`. With `promised` true the operator's bond stands behind the header it names. With `promised` false your action is in the batch and nothing stands behind that yet.
+
+A request may wait 300 seconds for its batch. If it runs out, the action can still happen: look at the account before you send again.
+
+### Actions
+
+The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `panzk/crates/solana-squared-node/src/wire.rs`. A **root** is four 64-bit words, as an array of four numbers.
+
+| `kind` | Front | Fields |
+|---|---|---|
+| `create_account` | yes | `vk`, `commitment` (roots), `number`, `signer_pubkey_hex` |
+| `transfer_or_exit` | yes | `salt`, `from`, `from_new_commitment`, `to`, `to_new_commitment`, `to_new_vk`, `exit_recipient_hex`, `lamports`, `asset`, `token_amount`, `fee`, `auth_hex`, `signer_pubkey_hex` |
+| `message` | yes | `message_hex`, `signatures_hex`: a legacy Solana message made for this ledger |
+| `fission_order` | yes | `owner_key`, `signer_pubkey_hex`, `sell`, `amount`, `least`, `fee`, `until`, `signature_hex`: an order to the public pool |
+| `bounty_fund` | yes | `address_hex`, `salt`, `principal`, `bounty`, `fee`, `from`, `from_new_commitment`, `auth_hex`, `signer_pubkey_hex` |
+| `agent_create`, `agent_move` | yes | An [agent that nobody has the key of](#agents) |
+| `bounty_improve` | at `/improve` | See [Paid improvement](replaceable-verifiers.md#paid-improvement) |
+| `bounty_create`, `bounty_pay` | no | |
+| `treasury_create`, `treasury_pay`, `treasury_upgrade` | no | A treasury under a floor |
+| `reserve_blind_ticket`, `submit_blind_order` | no | Sealed orders |
+| `private_l3_settle` | no | A batch of a private child ledger |
+| `across_instances` | no | One step of an exchange between ledgers that do not know each other |
+| `shielded_faucet`, `shielded_swap`, `shielded_exit`, `shielded_renew` | no | What `/faucet`, `/swap`, `/exit` and `/renew` make |
+
+An exit is a `transfer_or_exit` with `exit_recipient_hex` and no `to`. To pay an address that has no account yet, give `to_new_vk` and `to_new_commitment`, and the account is made first.
+
+From a shell:
+
+```sh
+solana-squared submit --manifest network.toml --action action.json
+```
+
+### Agents
+
+An agent is an account whose key is its terms. Nobody holds a secret of it (`SovereignAgent.keyless`). Its mind is a `Reflex`, a few rules that every receiver runs, or a `Mind.vk`, the key of a brain whose answers have to be proved.
+
+```sh
+solana-squared agent create  --network net/network.toml --reserve 1000000 --epoch-cap 500000
+solana-squared agent mail    --network net/network.toml --agent <address> --key me.seed --lamports 5000 1 20000
+solana-squared agent keep    --network net/network.toml --key keeper.seed
+solana-squared agent collect --network net/network.toml --agent <address> --key me.seed
+solana-squared agent show    --network net/network.toml
+```
+
+`mail` writes the words `1 20000` with a fee of 5,000 lamports. `keep` cuts off the letters that wait and makes the episodes, for their fees. Whoever runs it has no say in what the agent does: one cut has one outcome, whoever makes it and whenever (`episode_output_unique`).
+
+## Provers and peers
+
+`GET /v1/prover/lease` and `POST /v1/prover/submit` are in [Provers](provers.md#the-requests). `POST /peer` is between the nodes of a network, with the network's `auth_token`. `POST /rpc` takes the same requests as the paths above as one JSON object with a `method` (`RpcRequest`). The front passes none of them.
+
+## Limits
+
+| | |
+|---|---|
+| Body of a request to a node | 16 MiB |
+| Body of an action through the front | 512 KiB, and 4 MiB at `/improve` |
+| Through the front | [by address, with 429 and `Retry-After`](operating.md#face-strangers) |
+| A look that many want at once | asked of the node once a second |

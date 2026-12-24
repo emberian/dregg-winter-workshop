@@ -4,7 +4,7 @@ a messy winter workshop that definitely isn't Santa's
 
 # Dregg Winter Workshop
 
-[DreggOS Manual (PDF)](docs/manual/dregg-manual.pdf) · [Follow a stipend through the system](docs/manual/one-turn.md) · [Compiled-Lean trust boundary](docs/notes/compiled-lean-trust.md) · [Archived crates](docs/ARCHIVED_CRATES.md) · [Working rules for agents](AGENTS.md)
+[Solana² documentation](docs/guide/README.md) · [DreggOS Manual (PDF)](docs/manual/dregg-manual.pdf) · [Follow a stipend through the system](docs/manual/one-turn.md) · [Compiled-Lean trust boundary](docs/notes/compiled-lean-trust.md) · [Archived crates](docs/ARCHIVED_CRATES.md) · [Working rules for agents](AGENTS.md)
 
 A monorepo (~1.52M lines of Lean 4 across 17 Lake projects and ~1.49M lines of Rust across ~110 crates) for a transparent post-quantum proof stack, a region-linking semantic zkVM (`SemVM`), in-circuit Lean 4 and HOL4 kernel checkers (`.zolean` / `ZkHol`) for proof-carrying contract and verifier evolution, verified lifters and sBPF/EVM/RISC-V compilers, and the `Solana²` validity-proved ledger and privacy/DeFi stack built atop them.
 

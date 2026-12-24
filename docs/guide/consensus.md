@@ -1,0 +1,91 @@
+# Producers and committee
+
+Who decides which batch is next, how orders stay sealed until then, and which keys a voter has to erase.
+
+## One sequencer or many producers
+
+| | One sequencer | Many producers |
+|---|---|---|
+| Made by | `keygen` | `keygen --producers 40,25,20,10,5` |
+| Next batch | the operator's | whoever wins the slot, by stake |
+| Final when | a quorum of the committee signed | stakers with more than two thirds of the stake signed |
+| If the maker is gone | nothing new; provers settle what was certified | the next winner goes on |
+| Status | runs on Devnet | tested, in `samasika_consensus` |
+
+With one sequencer the network does not choose another when it is gone.
+
+## The slot lottery
+
+The rule is Ouroboros Samasika (ePrint 2020/352). In each slot every producer draws in private against its stake, so nobody knows beforehand whom to hold up. One slot in forty has a winner. The winner's block carries a proof that it follows the last block and that the slot was won.
+
+`Samasika/Theorem2` proves the paper's main theorem for the parameters that run (`ssqParams`, `Parameters.lean`): from comparisons between counts of won slots, the chain has a common prefix, growth and quality, and a long-range fork is not preferred to a chain that was kept. How likely those comparisons are is in `MarginOdds` and `MarginNumbers`.
+
+| Honest stake | Final at 2^-40 by the lottery alone | At 2^-80 |
+|---|---|---|
+| Two thirds | 9.1 hours | 15.2 hours |
+| Three fifths | 29.7 hours | 48.7 hours |
+
+These hold for slots of one second and blocks that reach every producer within four. A batch that the stakers certified, or Solana settled, does not wait for them.
+
+**The length of a slot.** `--slot-len` is how many of Solana's slots one of the ledger's has. A block has to reach every producer within four of the ledger's slots, its proof made and checked. Measure your own network before you shorten it.
+
+## Certificates
+
+A staker that holds the lock of a batch signs that its block is the next final one. More than two thirds of the stake makes it final at once.
+
+* Two conflicting certificates convict stakers with more than a third of one table's stake, each by its own two signatures (`Finality.conflict_convicts`, `Certify.conflict_costs_a_third`).
+* A staker that signs one statement a number is convicted by nobody (`one_statement_a_number_is_no_fault`).
+* To be away costs nothing (`Slashing.offline_or_ddosed_staker_never_slashed`).
+* While the quorum is away the chain grows by the lottery alone. When it is back, one lock takes in all of what grew (`CertifiedGrowth`).
+
+**What costs a stake.** Two blocks for one slot, two promises for one slot or number, two certified statements for one number, a promise where Solana settled another batch, or a strip of data that is not the header's. The whole stake goes: 90% burnt, 10% to whoever showed it. Stake that stands behind a convicted staker goes too, for two statements of one number.
+
+A stake that leaves is at risk until the second epoch after is over. At one second a slot that can take 24 days.
+
+## Sealed orders
+
+`keygen --slot-orders` has the members register keys of slot encryption. A network of many producers always has them. The construction is Construction S: one short ciphertext to the whole committee, under lattice keys.
+
+1. The sender reads `slot_orders` in `/status` (the round and the root of the batch before) and the members' keys at `GET /slot-keys`, and checks each key against the root in the manifest.
+2. It seals the order: about 2.3 kB beside its content for four members, 3.5 kB at 128 seats. A payer has one order a round.
+3. A quorum locks the batch by two votes.
+4. Each member releases its key for that batch and no other. The batch opens.
+5. An order that does not open is shown to be void, by the seats' keys or by a proof of them, whichever is shorter.
+
+What is proved: a member that locks one batch a number releases too few keys to open a different batch's orders (`SlotEncryption.challenge_agreement_le`, `twin_block_stays_sealed`). An order that somebody encrypted honestly is never shown void (`honest_never_voided`). The void orders pay exactly for the bytes that show them, and an order that opens gets its reserve back (`void_settle_honest_free_and_spoilers_cover_exact_cost`).
+
+`--seats` is among how many equal seats the keys are shared by stake. More seats follow the stake more closely, and each has 5.4 MB of keys that every node reads. When the stakes have moved too far from the seats, the network stops taking such orders until its members register new keys, and that step is not built.
+
+## Keys that forget
+
+Two kinds of secret should be gone once their time is over, so that whoever takes a machine later cannot rewrite what it did.
+
+**A committee member's seed.** The key of its votes, its tickets and its slot encryption come from one seed in one file. `hand-over` writes the seed over before the member signs the next committee in, so no member of a committee that handed over can still vote or open an order of the old epoch.
+
+**A producer's slot key.** Every slot's secret comes from a tree of seeds, and after a slot only the seeds of later ones are kept. Whoever learns the memory later cannot make a block for an earlier slot (`Samasika/KeySchedule`, `Samasika/ForwardSecure`). The key store is `solana-squared-node/src/keystore.rs`. **The node does not use it yet**: its producers draw with a key made of the producer's Ed25519 key, which does not change from slot to slot.
+
+What erasing asks of you:
+
+* Do not back up a file whose old contents must be gone. A backup of it is the erased seed.
+* Do not restore a snapshot of the disk or the virtual machine it is on.
+* Put it on a filesystem that writes in place. One that copies on write, or a flash drive's spare blocks, can keep the old bytes. If you have no other, use an encrypted volume whose key goes with it.
+
+## A voter's log
+
+A node writes what it promises, votes, releases or signs to `wal/`, with `fsync`, before it is sent. After a crash it answers as it did. So:
+
+* The log is as precious as the key. A voter that comes back with its key and without its log can sign twice, and lose its stake.
+* A second process on the same log stops at once. Do not work around that.
+* `solana-squared wal --dir <dir>/wal/committee-0 --records` reads a log while the node runs.
+
+## Handing over
+
+A committee has keys for `--max-seqs` batches. The next committee takes over by a quorum's signatures of its entry, which `HANDOFF` checks on Solana.
+
+```sh
+solana-squared hand-over --config <dir>/committee-0.toml --entry-hex <the next committee's entry>
+```
+
+Run it for a member whose node is down. In this order it makes the entry durable, writes the member's seed over, and signs. The member votes on nothing more of the epoch and opens no order of it. Asked again, it signs the same entry again. It refuses while Solana may still settle a batch whose header the member signed.
+
+The signatures of a quorum then go to Solana. No node sends that instruction by itself, and the public Devnet network has not handed over yet.

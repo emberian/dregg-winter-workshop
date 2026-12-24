@@ -1,0 +1,100 @@
+# Monitoring and recovery
+
+## Ask a network
+
+```sh
+solana-squared status --manifest network.toml          # every node: ready, or why not
+solana-squared status --manifest network.toml --json   # all that each says
+solana-squared status --url http://127.0.0.1:18902     # one node
+solana-squared vault --manifest network.toml           # the vault, from Solana alone
+```
+
+`status` fails when a node cannot do its work, so a timer can call it.
+
+| Request to a node | Says |
+|---|---|
+| `GET /health` | The process runs. Nothing about whether it is of use |
+| `GET /ready` | 200 when it can do its work, or 503 and why |
+| `GET /status` | How it stands, as JSON |
+| `GET /metrics` | The same for Prometheus |
+
+Use `/ready` for alerts and rollouts, and `/health` only to see whether to restart a process. A node is not ready when:
+
+* Solana has not answered it for ten seconds, or twenty times its poll interval if that is longer;
+* the vault is frozen, unless the node is a light client or a watchtower, which still have work then;
+* the vault holds less than it owes;
+* it is a light client and lacks the last settled state.
+
+The front passes `/health`, `/status` and `/state` to strangers. It does not pass `/ready` or `/metrics`.
+
+## What to watch
+
+Every name begins with `solana_squared_` and has the label `role`.
+
+| Metric | Alert when |
+|---|---|
+| `ready` | 0 |
+| `vault_solvent` | 0. Stop and find out why before anything else |
+| `vault_wind_slots_left` | below a few days. At zero anybody may freeze the vault for good |
+| `batches_unsettled` | it grows. Solana takes batches slower than they are made |
+| `l1_answer_age_milliseconds` | above 10,000 |
+| `l1_actions_refused_total` | it rises. `last_refusal` under `l1` in `/status` says what Solana refused |
+| `l1_action_milliseconds` | one action takes minutes |
+| `certified_seq` | it stands still while `requests_waiting` is above zero. The committee has no quorum |
+| `headroom_lamports` | near zero. The bond covers no more promises, and receipts come without one |
+| `vault_operator_convicted`, `equivocation_seen` | 1 |
+| `wal_bytes` | the disk is filling |
+
+Watch the payer's balance too: `payer.key` settles, and lends Solana the account of each check. Also count batches against `--max-seqs`.
+
+## What it costs
+
+Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
+
+| | |
+|---|---|
+| The program, 1,028,856 bytes | 2.65 SOL of rent |
+| The sealed key and its circuits, once for a payer | 0.49 SOL of rent |
+| A batch settled by proof on the public vault | 154 transactions, 65.3 million units, 793,000 lamports, 4.0 to 6.2 seconds |
+| A deposit | 10,919 units, and about 0.0009 SOL of rent for its record, returned |
+| An exit claimed | 3,998 units, 5,000 lamports |
+
+A batch costs the same for one payment as for a full room. `gather_ms` has more payments share one.
+
+## A node went down
+
+Start it again. It reads its log and goes on. Nothing has to be repaired by hand, and nothing in `wal/` should be deleted.
+
+```sh
+solana-squared check --config <dir>/committee-1.toml
+solana-squared wal --dir <dir>/wal/committee-1
+```
+
+A record that was half written when the power went is cut off when the node starts. If `check` says that the log is of another vault, the configuration points at the wrong directory.
+
+**A disk is lost.** A light client or a prover starts empty and asks the others for what it lacks. A committee member must not: without its log it may sign what it already signed differently. Leave it down and hand over.
+
+## Solana does not answer
+
+Nodes keep trying, and certified batches wait. When Solana is back, whoever settles goes on from what the vault has. Raise nothing and restart nothing. If the provider is at fault, change `SOLANA_SQUARED_L1_RPC_URL` and restart.
+
+## The sequencer is gone
+
+Provers settle what the committee certified. Nothing new is sequenced, and wallets see the last state. Bring the sequencer back with its key and its log. If it cannot come back, the vault runs down to its wind-out.
+
+## The end of a vault
+
+```sh
+solana-squared vault --manifest network.toml     # may_be_frozen_after names the slot
+solana-squared wind-out --manifest network.toml --payer-key <key>
+solana-squared reclaim  --manifest network.toml --payer-key <key>
+solana-squared claim    --manifest network.toml --payer-key <key> --seq <batch>
+solana-squared escape   --manifest network.toml --payer-key <key> --address <account>
+```
+
+* `wind-out` freezes the vault. Anybody may, once the lease and the wind time are over, and the watchtower does. It cannot be undone.
+* `reclaim` gives back the entries that no batch took, all of them or one with `--index`.
+* `claim` pays what a settled batch paid out.
+* `escape` pays an account out of the last settled state. Lamports of a Solana address go to that address on nobody's word. For an account under a key, add `--to <address>` and either `--signer-key <Ed25519 key>` or `--one-time-key <seed file>`.
+
+`escape` asks a light client of the manifest for the account's path. Keep one running, or keep its `wal/batches`, until everybody has left. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone).

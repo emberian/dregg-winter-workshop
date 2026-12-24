@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Solana² in a browser: an account that pays and is paid, SOL in from Solana and out to it, the ledger as this browser checks it, and what a developer needs.
 // A network with a shielded pool has private notes and accounts that cross in place of the wallet's page.
-import { For, Match, Show, Switch, createEffect, createSignal, on } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createSignal, lazy, on } from "solid-js";
 import { render } from "solid-js/web";
 import { type Chain, createChain } from "./chain";
 import { count, short } from "./format";
@@ -18,9 +18,12 @@ import { Optimize } from "./views/optimize";
 import { Ask, Take } from "./views/take";
 import { Wallet } from "./views/wallet";
 
-const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", crossing: "Move SOL", ledger: "Explorer", build: "Build", about: "How it works", gate: "Withdrawals that a model approves", optimize: "Contracts", node: "Node", take: "A payment for you", ask: "A request for SOL" };
+/** The text of the documentation is fetched by who reads it. */
+const Docs = lazy(() => import("./views/docs"));
+
+const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Private balance", crossing: "Move SOL", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", gate: "Withdrawals that a model approves", optimize: "Contracts", node: "Node", take: "A payment for you", ask: "A request for SOL" };
 /** A ledger that Solana checks by a proof has accounts under one-time keys, and no pool and no notes. */
-const views = (chain: Chain): readonly string[] => chain.network()?.oneTime === false ? ["cash", "crossing", "ledger", "optimize", "build", "about"] : ["wallet", "ledger", "optimize", "build", "about"];
+const views = (chain: Chain): readonly string[] => chain.network()?.oneTime === false ? ["cash", "crossing", "ledger", "optimize", "build", "about", "docs"] : ["wallet", "ledger", "optimize", "build", "about", "docs"];
 const read = () => { const [view = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/"); return { view, at: rest.join("/") }; };
 
 function App() {
@@ -30,7 +33,8 @@ function App() {
   createEffect(on(() => [chain.state(), chain.status()], () => session.moved()));
   // Whoever has been here before finds their wallet open.
   createEffect(on(() => chain.network()?.vault, v => { if (v) void session.resume(); }));
-  createEffect(() => { document.title = NAMES[view()] + " - Solana²"; });
+  // A page of the documentation has a title of its own.
+  createEffect(() => { if (view() !== "docs") document.title = NAMES[view()] + " - Solana²"; });
   const open = doing(() => session.start("new"));
   const light = () => { const l = chain.state()?.batches; return l && l !== "0" ? "batch " + count(BigInt(l) - 1n) : "no batches yet"; };
   return <>
@@ -50,6 +54,7 @@ function App() {
       <Switch>
         <Match when={view() === "gate"}><Gate /></Match>
         <Match when={view() === "node"}><NodePage chain={chain} /></Match>
+        <Match when={view() === "docs"}><Docs at={route().at} /></Match>
         <Match when={!chain.state()}><Offline chain={chain} /></Match>
         <Match when={view() === "take" && route().at}>{seed => <Take chain={chain} session={session} seed={seed()} />}</Match>
         <Match when={view() === "ask" && route().at}>{at => <Ask chain={chain} session={session} at={at()} />}</Match>
@@ -62,7 +67,7 @@ function App() {
         <Match when={true}><Wallet chain={chain} session={session} /></Match>
       </Switch>
     </main>
-    <footer><a href="https://github.com/emberian/dregg-winter-workshop" target="_blank" rel="noopener">Source code</a></footer>
+    <footer><a href="#/docs">Documentation</a><a href="https://github.com/emberian/dregg-winter-workshop" target="_blank" rel="noopener">Source code</a></footer>
   </>;
 }
 render(() => <App />, document.getElementById("app")!);

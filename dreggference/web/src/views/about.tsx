@@ -98,6 +98,11 @@ export function About(p: { chain: Chain }) {
     </ul>
     <Panel title="On Solana Devnet"><Facts of={[["Vault", <Seen chain={chain} of={base58(n().vault)} is="address"><span class="mono">{base58(n().vault)}</span></Seen>], ["Program", <Seen chain={chain} of={base58(n().bridge)} is="address"><span class="mono">{base58(n().bridge)}</span></Seen>],
       ...(vault() ? [["SOL held", decimal(BigInt(vault()!.held_lamports), 9)], ["Batches settled", count(vault()!.seq)]] as Fact[] : [])]} /></Panel>
-    <p><a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/docs/SOLANA_SQUARED.md" target="_blank" rel="noopener">Protocol specification, and which theorem is about which code</a></p>
+    <h2>Read more</h2>
+    <ul>
+      <li><a href="#/docs/architecture">What is proved, what you still trust, and what you keep when everybody is gone</a></li>
+      <li><a href="#/docs/privacy">Who sees what, path by path</a></li>
+      <li><a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/docs/SOLANA_SQUARED.md" target="_blank" rel="noopener">Protocol specification, and which theorem is about which code</a></li>
+    </ul>
   </div>;
 }

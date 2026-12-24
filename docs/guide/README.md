@@ -1,0 +1,36 @@
+# Solana² documentation
+
+Solana² is a ledger that settles on Solana. A vault program on Solana holds the funds and one state root. Batches of actions run off Solana, and the vault takes the state after a batch on a proof that it checks, or on the signatures of a quorum, as the vault was opened.
+
+These pages are for people who run a part of a network, write programs against one, or want to know what is proved. The same text is in the web app at `#/docs`.
+
+## Start here
+
+| You want to | Read |
+|---|---|
+| Know what is proved and what you still trust | [Architecture and trust](architecture.md) |
+| Know who sees what | [Privacy, path by path](privacy.md) |
+| Run a whole network on one machine | [A local network](localnet.md) |
+| Run one for other people | [A public network](operating.md) |
+| Produce blocks or vote | [Producers and committee](consensus.md) |
+| Prove batches | [Provers](provers.md) |
+| Watch a network, and get it back after a fault | [Monitoring and recovery](monitoring.md) |
+| Read or call the ledger from a Solana program | [Solana programs](solana-programs.md) |
+| Sell ETH for SOL here without a bridge | [Orders from Ethereum](ethereum-orders.md) |
+| Replace a verifier by a proof | [Replaceable verifiers](replaceable-verifiers.md) |
+| Prove a private run of a Rust program | [Private RISC-V programs](private-programs.md) |
+| Admit people by a credential | [Credentials](credentials.md) |
+| Look up a request or an action | [HTTP and wire reference](http-api.md) |
+
+## How to read a claim
+
+Each page says which of these a statement is:
+
+* **Proved** names a Lean theorem. It holds for every input that meets its premises, and says nothing of code that it is not about.
+* **Tested** names a test or a run. It holds for what was run.
+* **Runs on Devnet** means the public test network does it today.
+* **Not built** means what it says.
+
+The [protocol specification](../../panzk/docs/SOLANA_SQUARED.md) has the full table of theorems and the Rust that follows each. The [operator's record of the Devnet network](../notes/solana-squared-devnet.md) has its measurements. The [Manual](../manual/dregg-manual.pdf) explains the constructions.
+
+Nobody outside has audited any of this. The Devnet network's SOL has no value.

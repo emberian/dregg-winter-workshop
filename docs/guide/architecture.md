@@ -1,0 +1,94 @@
+# Architecture and trust
+
+What runs where, what is proved about it, and what each person keeps when everybody else is gone.
+
+## The pieces
+
+```text
+Solana (L1)     vault program: the funds, one 50-byte state root, the queue of entries, stakes
+                  ▲ settles a batch: a proof, or a quorum's signatures
+Solana² ledger  sequencer or producers → committee → provers → whoever settles
+                  ▲ settles in one payment of its parent
+Child ledger    an account of Solana² whose state is another ledger's root
+```
+
+* The **vault** is an account of the program `solana-squared-sbf`. It takes deposits into a queue, settles batches in order, and pays the exits that a settled batch names.
+* The **ledger** has accounts under keys (hash-based one-time keys, Ed25519, circuits, treasuries) and accounts of Solana programs that came down.
+* A **batch** is a run of one program, `solanaSquaredStepBook`, which Lean emits. The program reads the actions and the old state and writes the new root.
+* A **committee** or the **stakers** say which batch is next and that its data is published.
+* **Provers** make the proof of a batch. Anybody may bring a proof, and a wrong one is refused from anybody.
+* A **watchtower** keeps the operator's promises and hands evidence of a broken one to Solana. A **light client** checks certificates and answers wallets.
+
+## Two kinds of vault
+
+Whoever opens a vault chooses what it asks of a batch. The choice cannot be changed later.
+
+| | Settled by a quorum | Settled by a proof |
+|---|---|---|
+| `keygen --execution` | `committee-fast-path` (the default) | `l1-proof` |
+| Solana checks | the quorum's signatures, the order of batches, that no more SOL leaves than came in | that, and a proof of the whole batch |
+| A dishonest quorum can | settle a false state | stop, delay, or hold back data; not settle a false state |
+| Cost of a batch on Solana | 4,936 to 15,482 units | 65.3 million units in 154 transactions on Devnet, whatever is in it |
+| Accounts | public accounts, a shielded pool, Solana programs | accounts under one-time keys |
+
+A third mode, `step-ledger-run`, has Solana run the batch's items itself. The public Devnet network settles by proof.
+
+## What is proved
+
+| Statement | Lean | Of what |
+|---|---|---|
+| An accepted run of the batch program is a run of the ledger's rules between the two roots | `SolanaSquaredBook/Sound.settles`, `settles_with_claims` | the emitted program |
+| No asset is made or lost but by what crosses | `SolanaSquaredL2.solanaSquared_zero_inflation` | the ledger's rules |
+| An account changes by its own key, a consented change of key, or a deposit | `SolanaSquaredL2.vkAccount_needs_its_key` | the ledger's rules |
+| Every run by anybody is a run of a ledger that has nothing but balances | `SolanaSquaredIdeal` (`every_run_is_ideal`) | the ledger's rules |
+| An entry sent on Solana is taken in or can be had back, by a slot known when it is sent | `SolanaSquaredBook/Boundary.taken_or_returned` | the vault's model |
+| A frozen vault has the lamports of everybody | `SolanaSquaredBook/WindOut.windout_solvent` | the vault's model |
+| Every instruction of the vault that Lean emits is one of the model's | `SolanaLift/Vault/World` (`every_instruction`, `the_vault_is_the_models`) | the emitted sBPF file |
+
+### The vault that Lean emits
+
+`solana-lift/lean/SolanaLift/Vault` writes a vault program of 24 instructions as an sBPF file. Its proofs start from the bytes of that file and the accounts that the runtime hands it, and end at the model: whatever anybody sends, a run that succeeds is a move of the model.
+
+**It is not the program that is deployed.** The deployed vault is the Rust one. The two agree on every transaction of the test `tests/lean_vault`, and that is a test. The Lean program does not have `INVOKE`, `READ`, the instructions that check a proof or a claim piece by piece (`CHECK_OPEN`, `CHECK_WRITE`, `CHECK_CRANK`, `CLAIMS_*`), `RUN_*`, `STAKER_*`, `CERTIFY`, `MOVER`, or the token crossings.
+
+### The last proof
+
+A batch's proof is cheap to make and dear to check on Solana, because one product in its field takes 1,241 units there. The last proof is a second proof, over a prime field, that the first was checked. Its verifier is written in Lean as sBPF and took 2.53 million units in three calls for a batch of 28 actions, on a test machine. No vault has settled by one. See `docs/notes/last-proof.md`.
+
+## What is hidden, and by what
+
+A proof shows that something happened by the rules. Three separate mechanisms keep something secret:
+
+* **Zero-knowledge proofs** hide what a spend of a shielded note opens. The batch's own proof hides nothing: a batch's data is public.
+* **Sealed orders** hide an order until its place is fixed. An order is sealed to a round of the committee, and the members give out the keys only for a batch that a quorum has locked. If a ciphertext does not open, the batch says so with the keys or with a proof of them, and the sender pays for the bytes (`SlotEncryption.honest_never_voided`, `SuccinctOpening.succinct_void_never_convicts_valid`).
+* **Consensus** decides which batch is locked. Until two votes of a quorum have ended a fork, no key of it is out.
+
+The consensus rule is Ouroboros Samasika with certificates of the stake on top. Orders are sealed with Construction S. See [Producers and committee](consensus.md).
+
+## What you keep when everybody is gone
+
+If no batch settles for the lease and the wind time after it, anybody may freeze the vault, for good (`WIND_OUT`). Nothing is taken in or settled after that. Then:
+
+| You have | You get it out by | Today |
+|---|---|---|
+| An entry of the queue that no batch took | `solana-squared reclaim`, anybody | works |
+| An exit of a settled batch | `solana-squared claim`, anybody | works |
+| A Solana account's lamports in the ledger | `solana-squared escape`, nobody's word needed | works |
+| An account under an Ed25519 or one-time key | `solana-squared escape --to … --signer-key` or `--one-time-key` | works |
+| A treasury with a floor | updates of its own circuit, none larger than the floor allows | in the program; no command yet |
+| A program's account that came down, up to two ledgers deep | landing it at its old address | in the program (`crossing::ESCAPE`) |
+| A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | in the program, as instructions 90 to 93 of `note_out.rs`; no command yet, and the vault that Lean emits does not have them |
+| An account made in a child ledger | its opening under the child's last root | proved of the model (`Moves.below`); not in either program |
+| An account under ML-DSA device keys or a guarded wallet | | no way out: Solana checks neither signature |
+
+What you need for an exit is your account's record and its path under the last settled root. The light client has both at `GET /light/account/<hex>`, and any member or light client that kept the batches can give them.
+
+The lamports of a public pool have no holder that the vault knows, and stay in it. So `keygen` gives a vault that settles by proof neither pool nor notes, and a committee's vault none with `--no-pool`.
+
+## What you still trust
+
+* **The Rust around the proofs.** The node, the deployed vault, the wallet, the front and the web app are Rust and TypeScript. They follow the Lean and are tested against it. Where compiled Lean runs, [the list of what it takes from Rust](../notes/compiled-lean-trust.md) is generated and checked.
+* **The proof system.** Its soundness is stated in the random-oracle model under named proximity bounds, with TurboSHAKE as the hash. The Devnet network's proofs target 80 bits.
+* **Solana.** Its runtime does what its interface says.
+* **The operator, on the Devnet network.** One operator holds the sequencer, all four committee keys and the key that can upgrade the vault program. It cannot settle a batch that breaks the rules while the program stays what it is. It can leave a payment out, stop, or replace the program.
+* **Your own device**, which holds your keys, and whoever serves the page your wallet is in.

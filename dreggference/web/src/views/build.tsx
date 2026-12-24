@@ -48,7 +48,7 @@ export function Build(p: { chain: Chain; session: Session }) {
   const read = doing(async () => { setFound(undefined); const a = address().trim() || example(); if (!a) throw new Error("Enter an account's address."); setAddress(a); setFound(await ask(chain, a)); });
   return <>
     <h1>Build with Solana²</h1>
-    <p class="lead">Your Solana program can read any balance here, checked against the state root in the vault, and can pay SOL into any account here. Solana programs do not run on this network yet.</p>
+    <p class="lead">Your Solana program can read any balance here, checked against the state root in the vault, and can pay SOL into any account here. Solana programs do not run on this network yet. <a href="#/docs">The documentation</a> has all of it, for programs and for operators.</p>
     <Panel title="Read a balance from Solana" note="The vault program takes an account's Merkle path, checks it against the settled state root, and returns the balance. Try it on Devnet now. You need no wallet, because this only simulates the transaction.">
       <form class="form" onSubmit={e => { e.preventDefault(); void read.start(); }}>
         <Field name="Account" value={address()} set={v => { setAddress(v); setFound(undefined); }} placeholder={example() || "An account's address"} />
@@ -56,6 +56,7 @@ export function Build(p: { chain: Chain; session: Session }) {
       <Show when={found()}>{f => <div class="answer"><Facts of={[["Balance", sol(f().lamports)], ["Updates signed", count(f().nonce)], ["As of batch", count(f().batches - 1n)], ["Cost", `${count(f().units)} compute units, ${count(f().path)} bytes of instruction data`]]} /></div>}</Show>
       <h3>From your program</h3>
       <Code text={calls(base58(n().vault), base58(n().bridge), HOME)} what="the call" />
+      <p class="fine"><a href="#/docs/solana-programs">Every field of the answer, calls into the ledger and out of it, and accounts that cross</a></p>
     </Panel>
     <Panel title="Pay into an account from Solana" note="A deposit is one instruction of about 11,000 compute units. The next batch credits it, usually within 10 seconds. Solana also holds about 0.0009 SOL of rent for the deposit's record, and returns it to the payer after the batch has settled.">
       <Code text={pays(base58(n().vault), base58(n().bridge))} what="the instruction" />
@@ -65,6 +66,7 @@ export function Build(p: { chain: Chain; session: Session }) {
       <table class="plain-table"><thead><tr><th scope="col">Request</th><th scope="col">Answer</th></tr></thead><tbody>
         <For each={[["/network", "What a client pins: the vault, the program, the committee"], ["/state", "The last batch's header, its signatures and a sample of its data"], ["/light/batch/0", "One batch with all of its data"], ["/status", "What is certified, what Solana has settled, what the vault holds"]] as const}>{([at, what]) => <tr><td><a href={HOME + at} target="_blank" rel="noopener" class="mono">{at}</a></td><td>{what}</td></tr>}</For>
         <tr><td class="mono">/light/account/&lt;hex&gt;</td><td>An account, with its path under the last batch</td></tr></tbody></table>
+      <p class="fine"><a href="#/docs/http-api">Every request and action</a></p>
     </Panel>
     <Panel title="Run a network or a prover" note="You need your own machine with Rust and Lean 4. Start with the source:">
       <Code text={CLONE} what="the command" />
@@ -77,6 +79,7 @@ export function Build(p: { chain: Chain; session: Session }) {
       <h3>Staking and block production</h3>
       <p class="fine">With several producers, each stakes, and a lottery weighted by stake picks who makes the next block. This network has a single operator, so there is nothing to stake here. This makes the keys of a network with five producers:</p>
       <Code text={PRODUCE} what="the command" />
+      <p class="fine">Guides: <a href="#/docs/localnet">a local network</a>, <a href="#/docs/operating">a public one</a>, <a href="#/docs/provers">provers</a>, <a href="#/docs/monitoring">monitoring and recovery</a>.</p>
     </Panel>
     <Show when={chain.state()?.contracts?.length}><Panel title="A contract that pays for its own improvement" note="Whoever finds a cheaper circuit for it that does the same is paid at once, on a proof and nobody's permission."><p><a href="#/optimize">Open the contract</a></p></Panel></Show>
     <Panel title="Withdrawals that a model approves" note="A separate demonstration: a vault holds withdrawals until an AI model has judged them, and a proof shows what the model said."><p><a href="#/gate">Open the demonstration</a></p></Panel>

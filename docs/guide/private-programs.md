@@ -1,0 +1,88 @@
+# Private RISC-V programs
+
+Write a program in Rust, run it on private input, and prove what it wrote. A receiver learns the output and that this program made it, and nothing else about the input.
+
+The programs are compiled to RV64IM, with compressed instructions if you like. `rvlift` lifts the machine code to a circuit in Lean, proved against a model of the instruction set that is tied to the official Sail specification.
+
+## Write one
+
+A guest is a `no_std` binary with one function. `rvlift/guests/src/bin/` has a dozen.
+
+```rust
+#![cfg_attr(target_os = "zkvm", no_std, no_main)]
+use rvguests::*;
+
+fn run() -> usize {
+    let mut secret = [0u64; 4];
+    if read(&mut secret) != 4 { return 1; }      // private input, in words
+    let sum = secret.iter().fold(0u64, |a, w| a.wrapping_add(*w));
+    write(&sum.to_le_bytes());                    // public output
+    0                                             // the exit code: 0 or there is no proof
+}
+entry!(run);
+```
+
+| Call | `a7` | |
+|---|---|---|
+| `read` | 63 | Fill a buffer from the private input |
+| `write` | 64 | Public output |
+| `exit` | 93 | The return value of `run` |
+| `marker` | 0x100 | Marks a region to measure |
+
+**One path for every input.** The circuit is made for one path through the program. An input whose run branches another way is refused by `rv-wit`. So choose by arithmetic where the choice depends on the secret, and keep loops of a fixed length. Constant-time code has this property already. `gen_art_nft.rs` is an example with a secret rule table.
+
+## Build and run it
+
+```sh
+cd rvlift/guests
+PATH=$HOME/.rustup/toolchains/succinct/bin:$PATH cargo +succinct build --release \
+  --target riscv64im-succinct-zkvm-elf --bins
+
+cd ../lean
+lake build rv-run rv-arx rv-recv rv-key rv-wit
+.lake/build/bin/rv-run ../guests/target/riscv64im-succinct-zkvm-elf/release/<guest> input.bin
+```
+
+`rv-run` runs the machine of the specification and prints the ELF's hash, the count of instructions, how it stopped, and the output. The `succinct` toolchain is used for its target alone. For compressed instructions set `RUSTFLAGS="-C target-feature=+c"` and a target directory of its own.
+
+## From program to proof
+
+```sh
+ELF=../guests/target/riscv64im-succinct-zkvm-elf/release/<guest>
+B=.lake/build/bin
+
+$B/rv-arx whole $ELF plan --input sample.bin     # once a program: the plan of the path
+$B/rv-key $ELF plan key                          # once a program: the key
+$B/rv-wit $ELF plan input.bin wit                # each input: the witness
+```
+
+| Step | Writes | Who keeps it |
+|---|---|---|
+| `rv-arx` | `plan.txt` and the lifted segments. The input only shows the path; no byte of it is written | the prover |
+| `rv-key` | `guest.slcl`, the key, and `guest.slrn`, how the prover fills it | the receiver registers the digest of `guest.slcl` |
+| `rv-wit` | `free.bin`, private, and `output.bin`, public | the prover |
+
+`rv-recv <ELF> <plan> <out>` makes the expansion from the ELF and the plan alone. Use it to check a plan that somebody gave you.
+
+Prove and verify with `dsig_slab::slab_circuit`: `LoadedSlabCircuit` loads the key, `prove_slab_circuit` makes a hiding proof and `verify_slab_circuit` checks it. `dsig-v2/crates/dsig-slab/tests/rv_key.rs` is a whole prover and a whole receiver, as two processes:
+
+```sh
+RV_KEY=key RV_WIT=wit RV_TARGET=standard128 cargo test --release -p dsig-slab --test rv_key guest_proves
+RV_KEY=key RV_WIT=wit RV_TARGET=standard128 cargo test --release -p dsig-slab --test rv_key guest_receives
+```
+
+Hiding is the default. `RV_MODE=transparent` makes a proof that shows its witness, the private input too.
+
+## What the receiver knows
+
+It has the digest of the key, the output and the proof. It needs neither the ELF, the plan nor the input. `RvLift.Arx.registered_received` says what follows: on some private input the program halts with code 0 having written that output.
+
+It does not follow that the program is the one whose source you read. Build the guest yourself, derive the key, and compare digests.
+
+## An example that uses it
+
+A collection of generative art whose process stays the artist's (`PanZk`'s ledger account `solana_squared::collection`):
+
+* **Mint.** `gen_art_nft` takes a secret seed and a secret rule table and writes five digests: the picture, the process, the traits, the picture under a content key, and that key. The process's digest goes into a tree that takes a key once, so one seed and rule table is one piece.
+* **Move.** `gen_art_move` shows that the prover holds the piece's spend key. The holder is a blinded tag, new at each move. That a piece moved is public, and between whom is not.
+* The holder gets the content key and the traits in an encrypted envelope, and checks them against the piece's record. No proof is made of the envelope: open it before you pay.

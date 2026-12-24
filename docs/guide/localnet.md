@@ -1,0 +1,105 @@
+# A local network
+
+A whole network on one machine: Solana, in a process that runs the real vault program, and a process for each node.
+
+## What you need
+
+* Rust 1.99.1, from `rust-toolchain.toml`.
+* Lean 4.37.1, by `elan`.
+* `cargo build-sbf` of the Solana tools, for the vault program.
+
+Git holds none of the generated files. Emit the ones that the node loads:
+
+```sh
+git clone https://github.com/emberian/dregg-winter-workshop
+cd dregg-winter-workshop
+scripts/emit-all panzk/solana-squared-l1
+```
+
+`scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/artifacts.tsv` names the job that writes it.
+
+## Start it
+
+```sh
+(cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
+cargo build --release --locked -p solana-squared-node
+
+target/release/solana-squared localnet up --dir net \
+  --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
+```
+
+`$SOLANA_SQUARED_SBF_SO` can name the program instead of `--program`. The directory must not hold a network already: keys are never written over.
+
+That starts ten processes:
+
+| Process | Port, from `--base-port 18900` |
+|---|---|
+| Solana (LiteSVM with JSON-RPC) | 18900 |
+| `sequencer` | 18901 |
+| `light-client`, which wallets ask | 18902 |
+| `watchtower` | 18903 |
+| `committee-0` … `committee-3` | 18910 … 18913 |
+| `prover-0`, `prover-1` | 18974, 18975 |
+
+| Flag of `localnet up` | Default | |
+|---|---|---|
+| `--committee-size` | 4 | Members |
+| `--fault-bound` | 1 | Members that may be corrupt |
+| `--provers` | 2 | |
+| `--execution` | `committee-fast-path` | Or `step-ledger-run`, `l1-proof`: [the kinds of vault](architecture.md#two-kinds-of-vault) |
+| `--solana-program` | none | `<address>=<its .so>`, once for each Solana program that the ledger runs |
+| `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
+| `--on-cluster` | off | Solana is the cluster that the directory's network names. Start the nodes alone |
+
+## Look at it and stop it
+
+```sh
+target/release/solana-squared localnet status --dir net
+target/release/solana-squared localnet down --dir net
+```
+
+`status` fails when a process is not healthy. `down` stops exactly the processes whose PID files are in the directory.
+
+The directory has `network.toml` (the manifest that every node and wallet reads), one TOML file for each node, `keys/` with mode 0600, `wal/` with each node's log, and `cluster.toml` for [several machines](operating.md#several-machines).
+
+## Use it
+
+Walk through what a user does, each step checked: two accounts, a deposit, a payment, and an exit that Solana pays.
+
+```sh
+target/release/solana-squared journey --dir net --payer-key net/keys/payer.key
+```
+
+Or by hand:
+
+```sh
+S=target/release/solana-squared
+$S deposit --manifest net/network.toml --payer-key net/keys/payer.key --to <address> --lamports 5000000
+$S account --manifest net/network.toml --address <address>
+$S claim   --manifest net/network.toml --payer-key net/keys/payer.key --seq <batch>
+```
+
+The web app finds the light client at `http://127.0.0.1:18902`:
+
+```sh
+cd dreggference/web
+npm ci
+npm run build:wasm
+npm run dev        # http://127.0.0.1:5173
+```
+
+## Many producers
+
+With `keygen --producers`, each producer stakes and a lottery weighted by stake picks who makes the next block. The numbers are stakes in units of the least bond.
+
+```sh
+target/release/solana-squared keygen --out-dir net5 --producers 40,25,20,10,5
+```
+
+`localnet up` has no flag for producers. The test `samasika_consensus` runs five of them over three epochs in one process, on a network that loses, repeats and delays messages:
+
+```sh
+cargo test --release -p solana-squared-node --test samasika_consensus
+```
+
+It takes long and much memory. Name one test of the file when you want one property.

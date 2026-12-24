@@ -1,0 +1,112 @@
+# Replaceable verifiers
+
+An account of the ledger belongs to a verifier. Usually a verifier can be replaced only by a key that somebody holds, and then that somebody can take everything. Here an account can also say what every later verifier must keep, and take a new one on a proof that it does.
+
+The proof is checked by `.zolean`: Lean 4's kernel rules as a program of the VM, in 24 regions, so that a zero-knowledge proof can say "this theorem has a proof in Lean". 
+
+## An identity that names no verifier
+
+`PanZk.ZkLean.AgileVerifier` separates two things:
+
+* The **identity** never changes: the account's ports (its assets and meters), its way out, and the assumptions it permits.
+* The **implementation** of the moment is a verifier's program, its key `vk`, how the state is committed, how the state is read as port values, and what every state keeps.
+
+A verifier is a small program over words with bounded loops. The hash, the arithmetic unit, the signature check and any external verifier are *variables* of the statement. So a proof holds for every hash there is, and an account can move to another hash, another layout of its state, or another proof system.
+
+```lean
+AdmitsVerifier ports exit permitted code vk rounds bound com view inv labels :=
+  Within labels permitted ∧
+  ∀ H alu sg ex, Lawful alu → Holds labels → Cage ∧ FireExit
+```
+
+| Part | Says |
+|---|---|
+| `Cage` | The verifier is round-by-round sound for the floor. An accepted proof goes to a state that keeps the ports' rules, or a hash collision is at hand |
+| `FireExit` | From every state there is a step in which everything leaves, once the holders it asks have signed |
+| `Within labels permitted` | The verifier relies on no assumption that the identity does not permit |
+
+**The labels are the trust base.** A verifier that relies on something the kernel cannot see, such as another proof system, carries a label: "external verifier `k` accepts exactly what this program accepts". An account that permits no label takes only verifiers proved with no assumption. A label that is not permitted is refused, with that very program (`unpermitted_label_refuted`, `relabelled_refuted`).
+
+Related statements:
+
+* `Refines code spec` is about a proof system alone, with no account in it. `admits_of_refines` puts it under any account that admits `spec`.
+* `Migrates` is about a change of layout: the new root opens to a state that reads the same at every port.
+* `genealogy_chain_sound` is about any number of replacements. The state that opens the last root was reached from the first by steps within the floor, or a bad challenge or a second preimage is named at the step that used it.
+
+**What is proved about the proof.** A derivation in the exported environment that types only `Prop`, `Type` and `Type 1` makes the Lean statement true (`agile_admits_below_three`). It rests on a set model of those three universes and on no hypothesis.
+
+## Floors for a treasury
+
+`VaultFloor` is the simplest case and the one that runs end to end. A treasury counts the lamports it has released. A circuit takes the count before an update to the count after.
+
+```lean
+VaultAdmits (Claim.mk floor vk) := VaultSafe floor vk ∧ VaultLive vk
+```
+
+`VaultSafe`: no update releases more than `unit * count` lamports. `VaultLive`: from every count some update releases a lamport or more. An upgrade needs the owner's signature and a certificate of `VaultAdmits` for the new circuit. See it work, refusals included:
+
+```sh
+scripts/emit-all panzk/zklean-vaultfloor panzk/solana-squared-l1
+(cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
+cargo run --release -p panzk-zkvm --features devnet --bin solana_squared -- self-upgrade
+```
+
+The first run makes four certificates and takes minutes and about 10 GB. The next ones take seconds.
+
+## Paid improvement
+
+A contract with a bounty pays whoever makes its circuit cheaper. The certificate is of `Ratchets`: the new circuit accepts the same updates, has fewer constraint rows, and no more gates or private wires. No owner signs, since nothing that anybody could want to keep has changed.
+
+* The floor proof about the first circuit does for all that follow (`ParetoBountyAccount.keeps_floor`).
+* Prizes never come out of the principal (`books`), and going there in more steps earns nothing more (`prizes_bounded`).
+* A certificate does not say who found the circuit. Whoever sees it before it is in a batch, the sequencer for one, can hand it in as their own.
+
+```sh
+solana-squared bounty offers  --artifacts <dir> --out offers        # minutes, about 14 GB
+solana-squared bounty create  --network net/network.toml --offers offers --artifacts <dir> --owner-key owner.key --reward 1000
+solana-squared bounty fund    --network net/network.toml --contract <address> --key payer.seed --principal 5000000 --bounty 100000
+solana-squared bounty improve --network net/network.toml --contract <address> --key me.seed --offers offers --name <a circuit of offers.json>
+solana-squared bounty show    --network net/network.toml
+```
+
+`--artifacts` is where `scripts/emit-all panzk/zklean-vaultfloor` wrote the statements: `panzk/crates/panzk-zkvm/artifacts`.
+
+## Write a certificate
+
+To have a theorem of yours checked in a proof you go from Lean to witness tables to a certificate.
+
+**1. State it for the kernel.** The statement is a constant applied to closed terms. Its definitions are public and are part of what the receiver pins. Put helper lemmas in a namespace `Proofs`: the export keeps those private, inside the proof term. In exported definitions apply recursors directly, and write large numbers by their bits: the kernel book has no literals. `PanZk/ZkLean/VaultFloor.lean` is the model to copy.
+
+```lean
+/-- One update releases at most `unit * count` lamports. -/
+def VaultSafe (f : FloorSpec) (vk : CircuitDesc) : Prop :=
+  ∀ (i o : Nat) (wit : Nat → Nat → Nat), CircuitSat vk i o wit → Allows f i o
+```
+
+**2. Check it as Lean.**
+
+```sh
+cd panzk/lean
+lake env lean -M 8000 PanZk/ZkLean/VaultFloor.lean
+```
+
+**3. Export it.** An exporter lowers the statement and the proof, runs the rules of ZkLean on them, and writes three files. `ZkLeanVaultFloorEmit.lean` is a whole one.
+
+| File | |
+|---|---|
+| `.zlface` | The interface: the public constants and the root of their environment. The receiver pins it |
+| `.zlpub` | The public words: the environment and the goal |
+| `.zlwit` | The witness tables: the derivation |
+
+```sh
+scripts/emit-all panzk/zklean-vaultfloor     # the floors
+cd panzk/lean && lake build zklean-agile-emit && .lake/build/bin/zklean-agile-emit <dir>   # verifiers
+```
+
+**4. Prove and verify.** `ZoleanCert` in `panzk/crates/panzk-zkvm/src/zolean.rs`: `prove_zklean_zk` makes a hiding certificate, `prove_zklean_zk_padded` one whose size says nothing of the proof's, and `verify_closed` checks one against an environment and a goal. A certificate of a floor is about 1.1 MB and took 11 to 146 seconds to make.
+
+**What can go wrong.** The certificate is refused if the goal is another floor's, if a constant of the interface differs in one bit, or if the proof cites a constant that is not public. The kernel book checks a derivation. It does not search for one, so a proof that Lean's elaborator finds by unfolding for a long time has to be written out more directly.
+
+## What is assumed
+
+That a certificate implies its Lean statement goes by four steps: the proof system is sound; the book's run is a derivation (`zkLeanSemBook_regions_sound`); the derivation types only the low sorts, which the book checks; and the set model reads it as the statement. The exporter and the prover are not trusted. The Rust that verifies is.

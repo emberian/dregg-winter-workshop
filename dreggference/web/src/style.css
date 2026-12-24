@@ -39,6 +39,7 @@ main { flex: 1; width: 100%; max-width: 1000px; margin: 0 auto; padding: 0 20px 
 .desk { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 32px; align-items: start; grid-template-rows: auto 1fr; }
 .desk .beside { grid-column: 2; grid-row: 1 / 3; padding-top: 12px; }
 footer { padding: 16px max(20px, calc(50vw - 480px)); border-top: 1px solid var(--line); color: var(--soft); font-size: 13px; }
+footer a + a { margin-left: 16px; }
 
 button, .button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 40px; padding: 8px 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--sheet); color: inherit; font: inherit; font-weight: 580; text-align: center; text-decoration: none; cursor: pointer; }
 button:hover:not(:disabled), .button:hover { border-color: var(--soft); }
@@ -173,10 +174,36 @@ td[data-ruling=CLEAN] { color: var(--good); font-weight: 580; } td[data-ruling=S
 .where { margin: 16px 0 8px; font-weight: 580; }
 .wait { padding: 48px 0; }
 
+.docs { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 0 40px; align-items: start; }
+.docs aside { position: sticky; top: 0; max-height: 100vh; overflow-y: auto; padding: 28px 4px 24px; font-size: 14px; }
+.docs aside h2 { margin: 20px 0 4px; color: var(--soft); font-size: 13px; font-weight: 500; }
+.docs aside ul { margin: 0; padding: 0; list-style: none; }
+.docs aside a { display: block; padding: 5px 10px; border-radius: 6px; color: inherit; text-decoration: none; }
+.docs aside a:hover { text-decoration: underline; }
+.docs aside a[aria-current] { background: var(--well); font-weight: 580; }
+.docs aside .inside { margin: 2px 0 6px 10px; border-left: 1px solid var(--line); }
+.docs aside .inside a { padding: 3px 10px; color: var(--soft); font-size: 13px; }
+.docs aside summary { display: none; }
+.docs article { min-width: 0; padding-bottom: 24px; overflow-wrap: anywhere; }
+.docs article h1 { font-size: 28px; }
+.docs article > h2 { margin: 36px 0 8px; font-size: 19px; scroll-margin-top: 16px; }
+.docs article > h3 { margin-top: 24px; scroll-margin-top: 16px; }
+.docs article :is(h2, h3):focus { outline: 0; }
+.docs article .scroll { margin: 16px 0; }
+.docs article td { min-width: 7em; } .docs article td code { overflow-wrap: anywhere; }
+.docs article .snippet { margin: 12px 0 16px; }
+.docs article .snippet pre { white-space: pre; overflow-x: auto; overflow-wrap: normal; }
+.beside-pages { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); }
+.beside-pages small { display: block; } .beside-pages .after { grid-column: 2; text-align: right; }
+.text ul.found { margin: 0; padding: 0; list-style: none; } .text ul.found p { margin: 2px 0 8px; color: var(--soft); font-size: 14px; overflow-wrap: anywhere; }
+
 @media (max-width: 760px) {
+  .docs { display: block; } .docs aside { position: static; max-height: none; padding: 16px 0 0; }
+  .docs aside summary { display: list-item; padding: 12px 0 0; cursor: pointer; font-weight: 580; }
+  .docs aside nav { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; } .docs aside .inside { display: none; }
   .top { flex-wrap: wrap; padding: 8px 14px 0; } .brand { margin-right: auto; }
-  .top nav { order: 1; width: 100%; margin: 0; }
-  .top nav a { flex: 1; padding: 10px 4px; border-radius: 0; text-align: center; border-bottom: 2px solid transparent; }
+  .top nav { order: 1; width: 100%; margin: 0; overflow-x: auto; }
+  .top nav a { flex: 1 0 auto; padding: 10px 4px; border-radius: 0; text-align: center; border-bottom: 2px solid transparent; }
   .top nav a[aria-current] { background: none; border-color: var(--act); }
   main { padding: 0 14px 36px; }
   h1 { margin-top: 20px; font-size: 22px; }
