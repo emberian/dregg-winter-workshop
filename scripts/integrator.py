@@ -499,40 +499,56 @@ def emit(commit, long=False):
     if not long:
         stale = [n for n in stale if n not in LATER_JOBS]
     failed = {}
-    if stale:
-        doing("lean", f"emitting {len(stale)} of {len(jobs)} artifact jobs at {commit[:9]}")
-        rc, s, _, _ = step("lean", "emit", "bash scripts/emit-all -j 6 " + " ".join(map(shlex.quote, stale)),
-                           d / "emit.log", "48G", 3 * 3600, src, env, "integ-lean", weight=400)
-        secs += s
-        out = (d / "emit.log").read_text(errors="replace")
-        for m in re.finditer(r"^emit-all: (?:FAIL|SKIP) (\S+)", out, re.M):
-            failed[m[1]] = str(d / "emit.log")
-        if rc and not failed:
-            failed["emit-all"] = str(d / "emit.log")
     for proj, n in broken:
         for j in jobs:
             if (proj, n) in lake_exes(j):
                 failed[j["name"]] = str(d / f"build-{proj.replace('/', '_')}.log")
-    with LOCK:
-        for j in jobs:
-            if j["name"] in stale and j["name"] not in failed and "emit-all" not in failed:
-                S["arts"][j["name"]] = {"key": keys[j["name"]], "sig": outputs_sig(src, j)}
-    # Store them: what a batch reads never changes under it.
-    doing("lean", "storing the artifacts")
-    ARTS.mkdir(exist_ok=True)
-    lst = d / "outputs"
-    d.mkdir(parents=True, exist_ok=True)
-    lst.write_text("".join(sorted({o + "\n" for j in jobs for o in j["outputs"].split() if (src / o).exists()})))
-    with stored():
-        r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={lst}", f"{src}/", f"{ARTS}/"],
-                           capture_output=True, text=True)
-        (LOOP / "outputs").write_text(lst.read_text())
-        new = [l.split(" ", 1)[1] for l in r.stdout.splitlines() if l.startswith(">f")]
-        with LOCK:
-            S["emitted"] = {"commit": commit, "at": time.time(), "secs": secs}
-            (LOOP / "emitted.json").write_text(json.dumps(S["emitted"]))
-            S["emit"] = {n: {"log": p, "commit": commit, "since": S["emit"].get(n, {}).get("since", commit)} for n, p in failed.items()}
-    log(f"emit {commit[:9]}: {len(stale)} jobs, {len(new)} files new, {len(failed)} failed, {secs}s")
+    new = 0
+
+    def after_cargo(j):
+        return j["kind"] == "cmd" or any(after_cargo(k) for k in jobs if k["name"] in j["after"].split(","))
+
+    def store(pending):
+        """What a batch reads never changes under it."""
+        nonlocal new
+        doing("lean", f"storing the artifacts of {commit[:9]}")
+        ARTS.mkdir(exist_ok=True)
+        d.mkdir(parents=True, exist_ok=True)
+        lst = d / "outputs"
+        lst.write_text("".join(sorted({o + "\n" for j in jobs for o in j["outputs"].split() if (src / o).exists()})))
+        with stored():
+            r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={lst}", f"{src}/", f"{ARTS}/"],
+                               capture_output=True, text=True)
+            (LOOP / "outputs").write_text(lst.read_text())
+            new += sum(l.startswith(">f") for l in r.stdout.splitlines())
+            with LOCK:
+                S["emitted"] = {"commit": commit, "at": time.time(), "secs": secs, "pending": pending}
+                (LOOP / "emitted.json").write_text(json.dumps(S["emitted"]))
+                S["emit"] = {n: {"log": p, "commit": commit, "since": S["emit"].get(n, {}).get("since", commit)} for n, p in failed.items()}
+        save()
+
+    # What Lean writes by itself first, minutes before the jobs that go through cargo.
+    slow = {j["name"] for j in jobs if after_cargo(j)}
+    passes = [[n for n in stale if n not in slow], [n for n in stale if n in slow]]
+    for k, names in enumerate(passes):
+        if names:
+            doing("lean", f"emitting {len(names)} of {len(jobs)} artifact jobs at {commit[:9]}{', those that go through cargo' if k else ''}")
+            lg = d / f"emit-{k}.log"
+            rc, s, _, _ = step("lean", "emit", "bash scripts/emit-all -j 6 " + " ".join(map(shlex.quote, names)),
+                               lg, "48G", 3 * 3600, src, env, "integ-lean", weight=400)
+            secs += s
+            out = lg.read_text(errors="replace")
+            bad = set(re.findall(r"^emit-all: (?:FAIL|SKIP) (\S+)", out, re.M)) | set(re.findall(r"^NOT EMITTED +\S+ +\((\S+)\)", out, re.M))
+            if rc and not bad:                       # it did not get to its jobs
+                bad = set(names)
+            failed |= {n: str(lg) for n in bad}
+            with LOCK:
+                for j in jobs:
+                    if j["name"] in names and j["name"] not in failed:
+                        S["arts"][j["name"]] = {"key": keys[j["name"]], "sig": outputs_sig(src, j)}
+        if names or k == 1:
+            store(passes[1] if k == 0 else [])
+    log(f"emit {commit[:9]}: {len(passes[0])} + {len(passes[1])} jobs, {new} files new, {len(failed)} failed, {secs}s")
     save()
     return bool(later) and not long
 
@@ -1062,8 +1078,8 @@ def batch_loop():
             if reqs:                                             # answered first, by themselves
                 batch(pick, asked=True)
                 continue
-            if S["emitted"] and S["emitted"]["commit"] != tested:
-                last, tested = None, S["emitted"]["commit"]      # new artifacts: the same commit again
+            if S["emitted"] and S["emitted"]["at"] != tested:
+                last, tested = None, S["emitted"]["at"]          # new artifacts: the same commit again
             if (LOOP / "pin").exists():      # one batch on a named commit
                 pick = (LOOP / "pin").read_text().strip()
                 (LOOP / "pin").unlink()
@@ -1099,10 +1115,10 @@ def batch(c, wide=None, asked=False):
     doing("batch", f"checking out {c[:9]}")
     checkout(src, c)
     arts = S["emitted"]["commit"] if S["emitted"] else None
-    if S["copied"] != arts:
+    if S["copied"] != (S["emitted"] and S["emitted"]["at"]):
         with stored():
             r = subprocess.run(["rsync", "-rlci", "--no-times", f"--files-from={LOOP / 'outputs'}", f"{ARTS}/", f"{src}/"], capture_output=True, text=True)
-        S["copied"] = arts
+        S["copied"] = S["emitted"]["at"]
     else:
         r = subprocess.CompletedProcess([], 0, "")
     for f in (ROOT / "first-copies").rglob("*") if (ROOT / "first-copies").is_dir() else []:
@@ -1111,7 +1127,9 @@ def batch(c, wide=None, asked=False):
             (src / to).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(f, src / to)
     behind = None                            # the artifacts' commit, when Lean changed since
-    if arts and arts != c:
+    if arts and S["emitted"].get("pending"):
+        behind = arts
+    elif arts and arts != c:
         ensure(arts)
         if any(x.endswith(".lean") or x.startswith("scripts/artifacts") for x in changed(arts, c)):
             behind = arts
