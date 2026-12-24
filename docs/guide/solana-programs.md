@@ -93,7 +93,7 @@ Nobody can keep an entry of the vault's queue out for good. No batch settles tha
 
 The batch that takes the entry runs the message or gives the lamports back (`Pays.calls_answered`). A network that settles by proof runs no Solana programs, so it gives every message back, with its lamports. It gives back no account that you send it ([above](#before-you-send-anything-but-sol)).
 
-**A vault that has Solana for its mempool** takes entries of its queue and nothing else. Solana's order is then the order, and the ledger is what the entries make of its first state, whoever proves the batches (`Mempool.settled_is_replay`). There is no sequencer to leave you out. It costs 5,000 lamports and 28,191 units a message, and a batch still costs a whole check. No public network runs this kind.
+**A vault that has Solana for its mempool** takes entries of its queue and nothing else. Solana's order is then the order, and the ledger is what the entries make of its first state, whoever proves the batches (`Mempool.settled_is_replay`). There is no sequencer to leave you out. It costs 5,000 lamports and 28,191 units a message, and a batch still costs a whole check. No public network runs this kind, and no command opens one: it is a library (`solana_squared::mempool`) and its tests.
 
 ## Be called from the ledger
 
@@ -103,7 +103,7 @@ To be told more, ask for it: the batch, the exit's number, the lamports and the 
 
 ## Let your accounts cross
 
-An account of your program can go down to the ledger, be used there by the same bytecode, and come back to its address. It is in one place at a time (`AccountHomes.one_place`), and only a run of the program changes it (`moving_changes_nothing`).
+An account of your program can go down to the ledger, be used there by the same bytecode, and come back to its address. It is in one place at a time (`AccountHomes.one_place`), and between ledgers that are settled honestly only a run of the program changes it (`moving_changes_nothing`).
 
 ```rust
 if let Some(done) = solana_crossing::cross(id, accounts, data, &BRIDGE, |account, accounts| owner_signed(account, accounts)) {
@@ -111,7 +111,11 @@ if let Some(done) = solana_crossing::cross(id, accounts, data, &BRIDGE, |account
 }
 ```
 
-That goes first in your entrypoint, with your own rule of who may send an account away. Your program then has to be:
+That goes first in your entrypoint, with your own rule of who may send an account away.
+
+**This trusts whoever settles the vault that the account goes to, and anybody can open a vault.** The vault program checks that an account comes back as that vault's settled batch says, and a vault with a committee of one key takes that key's word. The crate does not look at which vault it is. So whoever your rule lets send an account can have it come back with any contents, and the holder of a wallet can have an account of your program made at the wallet's address. Lamports and tokens are safe, for each vault pays out of its own. But do not use the crate in a program whose accounts say something that their holders must not write themselves: a balance, a vote, a right.
+
+Your program has to be:
 
 * deployed for good, with no upgrade authority, and built for SBPF version 3 (the vault program itself is not held to that on Devnet: its operator has a key that can replace it);
 * one that asks the runtime for nothing that differs between the layers. The ledger has rent, and no clock or other sysvar;
@@ -119,4 +123,4 @@ That goes first in your entrypoint, with your own rule of who may send an accoun
 
 An account may have 10,048 bytes at most when it crosses. `dsig-v2/crates/solana-crossing/src/lib.rs` has the whole contract, and `crossing-counter-sbf` is the smallest program that keeps it.
 
-A ledger runs a program if its manifest names it: `keygen --solana-program <address>=<its .so>`. That needs the `committee-fast-path` kind of vault.
+A ledger runs a program if its manifest names it: `keygen --solana-program <address>=<its .so>`. That needs the `committee-fast-path` kind of vault. No public network runs programs today. The counter and the caller above are run by the tests, which lay their accounts and the vault program's address into a chain of their own (`crossing-counter-sbf` has that address compiled in, and the caller has no instruction that makes its own account).

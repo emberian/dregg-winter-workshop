@@ -10,7 +10,12 @@
 //! }
 //! ```
 //!
-//! That is all it writes. The same program then runs on Solana and on the instance, on the same accounts, and does not know which it is
+//! **Whom this trusts.** Whoever settles the vault that an account goes to: it comes back as that vault's settled batch says, and anybody can open a vault with a committee of
+//! their own. Nothing here looks at which vault it is, on the way out or back. So whoever `may` lets send an account can have it come back with any contents, and the holder of a
+//! wallet can bring home, at the wallet's address, an account of this program that the program never wrote. A program whose accounts say what their holders must not write
+//! themselves cannot use this crate as it is.
+//!
+//! The call is all it writes. The same program then runs on Solana and on the instance, on the same accounts, and does not know which it is
 //! on. An account is on one of them at a time (Lean `PanZk.Zkvm.AccountHomes`).
 //!
 //! **What the program must be**

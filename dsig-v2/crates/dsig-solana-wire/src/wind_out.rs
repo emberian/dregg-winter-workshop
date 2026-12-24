@@ -26,8 +26,8 @@
 //! shape, and holds lamports for it. An account of a key there leaves whole, once, by what its kind asks above, where what its holder signs names the
 //! instance ([`crate::crossing::name_below`]) and not the vault. It is paid out of what the ledger holds for the instance, as all that leaves the instance is.
 //! A treasury there has one update, and a book's account none. A Solana account there that came down goes home ([`crate::crossing::ESCAPE`]); one that was
-//! made there stays for now. The model has the place of an account that went home marked, so that it is not paid again as one made there (`Moves.home`'s
-//! `new`), and the programs' way home leaves no such mark yet.
+//! made there is not paid, and its lamports stay in the frozen vault. To pay it, the place of an account that went home has to be marked, or it would be paid again as one made there:
+//! the model has the mark (`Moves.home`'s `new`) and the programs' way home does not write it. Users are told in `docs/guide/architecture.md`, "What you keep when everybody is gone".
 
 //!
 //! **What waits for a key** ([`Unmade`], Lean `Takes.unmade`): an account of a key has its address before it is made, and lamports may be there already. While the vault

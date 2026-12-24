@@ -266,7 +266,8 @@ quorum's word that it had to; one settled by proofs establishes that.
 ### A vault whose mempool is Solana
 
 A vault opened with `Mempool { entries: true, .. }` takes entries of its queue and nothing else. Whoever wants something done posts it on Solana, with `DEPOSIT`, `POST` or
-`SEAL`. Solana's order is the order, and the ledger is what the entries make of its first state, whoever proves the batches and wherever they are cut
+`SEAL`. The vault program has all of this, and `solana_squared::mempool` the reader, the key holders and the settler. The node has none of these roles and `keygen` opens no such vault: what is here is
+run by the tests `solana_squared_e2e` `mempool::`. Solana's order is the order, and the ledger is what the entries make of its first state, whoever proves the batches and wherever they are cut
 (`Mempool.settled_is_replay`, `readers_agree`). `solana_squared::mempool` is a party that reads Solana's history and has the ledger.
 
 * **What L1 compares.** A proof says how many actions its batch has. An entry is one, and a call that ran is two. `CHECK_FLOWS` adds up what the entries come to, and a batch
