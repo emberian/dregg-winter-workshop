@@ -194,18 +194,18 @@ theorem opened_at_cost (now N : Nat) (s : Nat → State Ω) (early : ∀ m < N, 
 there. The money that crosses the ports of the batches and what the hoards take are nothing together, market by market and in all. So an owner whose program was filled in several
 markets has all of it from one transaction, and no third party puts anything in. -/
 theorem hoards_meet_batches (now N : Nat) (s : Nat → State Ω) (early : ∀ m < N, (s m).outcome = none) (B : ∀ m, Batches (Ms m))
-    {orders : Nat → List UnimodularOrder} {c : Nat → WalrasianCert} (y : Nat → Nat)
+    {orders : Nat → List UnimodularOrder} {c : Nat → WalrasianCert} (spare : Nat → Nat → Nat) (y : Nat → Nat)
     (cleared : ∀ m < N, 0 < (B m).book.lot ∧ CertValid (B m).book.K (orders m) (fun _ => 0) (B m).book.facility (c m) ∧ (B m).Roomy (orders m) (c m).alloc ∧
       (c m).venueSets = y m) :
     ∃ t : Nat → State Ω, Together R Ms now N s t ∧
       (∀ m < N, (t m).notes = (s m).notes ++ oneOfEach (Ms m).K ((B m).book.lot * y m) ∧
-        BasketMarket.cross (B m).book (c m) (B m).book.money + ((t m).hoard - (s m).hoard) = 0) ∧
-      sumGoods N (fun m => BasketMarket.cross (B m).book (c m) (B m).book.money) + gain N s t = 0 := by
+        BasketMarket.cross (B m).book (c m) (spare m) (B m).book.money + ((t m).hoard - (s m).hoard) = 0) ∧
+      sumGoods N (fun m => BasketMarket.cross (B m).book (c m) (spare m) (B m).book.money) + gain N s t = 0 := by
   let t : Nat → State Ω := fun m => if m < N then ⟨(s m).notes ++ oneOfEach (Ms m).K ((B m).book.lot * y m), (s m).sets + (B m).book.lot * y m,
     (s m).hoard + ((B m).book.lot * y m : Nat) * (Ms m).Q, (s m).outcome⟩ else s m
-  have each : ∀ m < N, BasketMarket.cross (B m).book (c m) (B m).book.money + ((t m).hoard - (s m).hoard) = 0 := fun m hm => by
+  have each : ∀ m < N, BasketMarket.cross (B m).book (c m) (spare m) (B m).book.money + ((t m).hoard - (s m).hoard) = 0 := fun m hm => by
     obtain ⟨lot, v, roomy, made⟩ := cleared m hm
-    have crosses := (batch_settles_against_hoard (B m) lot v roomy).1
+    have crosses := (batch_settles_against_hoard (B m) lot v roomy (spare m)).1
     simp only [t, hm, ite_true, crosses, made, Int.natCast_mul]; omega
   refine ⟨t, ⟨fun m hm => ?_, fun m hm => ?_⟩, fun m hm => ⟨by simp only [t, hm, ite_true], each m hm⟩, ?_⟩
   · simp only [t, hm, ite_true]; exact .split _ _ (early m hm)
