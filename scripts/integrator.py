@@ -1061,12 +1061,15 @@ def build(src, commit, gates, d, crates, ws, last):
 
         def leave_out(c, kind, name):
             """Without this target; for a library, without its crate and, unless only its tests fail, what is built from it."""
-            nonlocal pick
+            nonlocal pick, want
             if kind in ("test", "bin", "example", "bench"):
                 want.discard((kind, name))
                 return
             gone = {x for x in pick if x == c or c in ws.member and ws.dir(ws.member[c]) in ws.closure(x)} if kind != "lib test" else {c}
             pick = [x for x in pick if x not in gone]
+            # A test that only a crate left out has must not be named either: cargo then refuses the whole call. On 2026-12-24 one struct field missing
+            # in one crate so made 582 gates red.
+            want &= {tuple(t) for g in gs if g["name"] in pick for t in g["targets"]}
             for x in gone:
                 said.setdefault((x, "lib", ""), said[(c, kind, name)])
 
