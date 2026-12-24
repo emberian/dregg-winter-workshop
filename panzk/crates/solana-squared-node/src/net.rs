@@ -1484,7 +1484,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let role = cfg.role;
     // Before anybody can reach it: that this program makes the network's ledger, and the proofs that its vault takes.
     let name = crate::l1::execution_name(&manifest)?;
-    if role == RoleKind::Prover {
+    // The sequencer takes proofs without their key, and has it from here.
+    if matches!(role, RoleKind::Prover | RoleKind::Sequencer) {
         let m = manifest.clone();
         tokio::task::spawn_blocking(move || crate::core::proves_for(&m)).await.map_err(|e| e.to_string())??;
     } else {

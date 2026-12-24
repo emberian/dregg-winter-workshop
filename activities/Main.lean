@@ -71,7 +71,7 @@ def moduleText : String :=
 
 /-- The settlement of a SolanaSquared batch, a module of its own in solana-squared-node. -/
 def settlementText : String :=
-  let ops := ((operations (compile Settlement.worked)) ++ operations (compile Settlement.vouched)).eraseDups
+  let ops := (operations (compile Settlement.worked) ++ operations (compile Settlement.kept) ++ operations (compile Settlement.vouched)).eraseDups
   let each := fun (f : Settlement.Op → String) => String.join (ops.map fun op => "    " ++ f op ++ "\n")
   String.intercalate "\n" [
     "// SPDX-License-Identifier: AGPL-3.0-or-later",
@@ -81,6 +81,7 @@ def settlementText : String :=
     "impl SettlementOp {\n    pub fn name(self) -> &'static str {\n        match self {\n" ++
       String.join (ops.map fun op => s!"            Self::{op.name.capitalize} => {reprStr op.name},\n") ++ "        }\n    }\n}\n",
     direct "worked" "SettlementOp" Settlement.Op.name Settlement.worked,
+    direct "kept" "SettlementOp" Settlement.Op.name Settlement.kept,
     direct "vouched" "SettlementOp" Settlement.Op.name Settlement.vouched]
 
 private def paths (name : α → String) (stem : String) : Program α → List String
@@ -92,7 +93,7 @@ private def paths (name : α → String) (stem : String) : Program α → List S
 def catalog : List String :=
   paths Lease.Op.name "worker" Lease.worker ++ paths Lease.Op.name "relay" Lease.relay ++
   paths Delivery.Op.name "deliver" Delivery.deliver ++ paths Lease.Op.name "observer" Projection.observer ++
-  paths Settlement.Op.name "worked" Settlement.worked ++ paths Settlement.Op.name "vouched" Settlement.vouched
+  paths Settlement.Op.name "worked" Settlement.worked ++ paths Settlement.Op.name "kept" Settlement.kept ++ paths Settlement.Op.name "vouched" Settlement.vouched
 
 def inspect (name : α → String) : Program α → List String → Except String String
   | .done, [] => .ok "done"
@@ -114,13 +115,14 @@ def cli : List String → Except String String
   | "inspect"::"relay"::xs => inspect Lease.Op.name Lease.relay xs
   | "inspect"::"deliver"::xs => inspect Delivery.Op.name Delivery.deliver xs
   | "inspect"::"worked"::xs => inspect Settlement.Op.name Settlement.worked xs
+  | "inspect"::"kept"::xs => inspect Settlement.Op.name Settlement.kept xs
   | "inspect"::"vouched"::xs => inspect Settlement.Op.name Settlement.vouched xs
   | ["capacity", a, b, c] => do
     let some x := a.toNat? | throw "base fee"
     let some y := b.toNat? | throw "reserved"
     let some z := c.toNat? | throw "balance"
     return toString (Resources.capacity x y z)
-  | _ => .error "emit | emit-settlement | paths | report | inspect worker/relay/deliver/worked/vouched [+op|-op ...] | capacity base reserved balance"
+  | _ => .error "emit | emit-settlement | paths | report | inspect worker/relay/deliver/worked/kept/vouched [+op|-op ...] | capacity base reserved balance"
 
 end Emit
 

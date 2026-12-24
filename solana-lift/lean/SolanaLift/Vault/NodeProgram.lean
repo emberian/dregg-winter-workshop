@@ -70,7 +70,7 @@ def joined (l : List Module) : Module :=
     ⟨fHandlers, all.functions ++ m.functions, (all.instructions.filter fun x => !(m.instructions.map (·.1)).contains x.1) ++ m.instructions⟩) (.alone [])
 
 def modules : List Module := [.alone Vault.handlers, ⟨fHandlers, Crank.parts.map (·.2), Crank.handlers⟩, .of Stakers.functions Stakers.instructions, .of Out.parts [(Life.opEscape, Out.escape), (Out.opUnmade, Out.unmade), (Out.opBelow, Out.below)],
-  .alone Written.instructions, .alone Consent.instructions, .alone Shown.others]
+  .alone Written.instructions, .alone Consent.instructions, .alone [(Tokens.opSend, Tokens.send)], .alone Shown.others]
 
 /-- The check comes first after the vault, so its functions have the numbers that they are written with. -/
 example : Crank.fCook = fHandlers := rfl

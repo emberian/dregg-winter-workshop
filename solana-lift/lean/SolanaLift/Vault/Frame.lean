@@ -224,9 +224,11 @@ def outArgs : UInt32 → Option (List (Nat × Nat))
   | 0x9377323c => some [(3, 32)]
   | 0xd56b5fe9 => some [(0, 40)]
   | 0xbf7188f6 => some [(0, 24)]
+  | 0xa226d3eb => some []
+  | 0x5fdcde31 => some [(3, 4)]
   | _ => none
 
-/-- Those functions, the hash, the program addresses and the sysvars, write nowhere else. -/
+/-- Those functions, the hash, the program addresses, the sysvars, the comparison of bytes and what a run says to who called it, write nowhere else. -/
 def Tidy (S : Runtime) : Prop :=
   ∀ name vs l g r g', Flat g → outArgs name = some l → S name vs g = some (r, g') → Keeps (l.map fun (i, n) => ((vs.getD i 0).toNat, n)) g g'
 

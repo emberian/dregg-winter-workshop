@@ -70,8 +70,8 @@ the program is a port that the model's instructions led to (`Boundary.Since`), a
 is zero: among the blocks that the ledger's own hash was asked of (`Broken`), or among what was hashed for one claim of that life (`Met`). `every_vault_is_solvent` draws from it that a vault has what it owes and pays
 nothing twice.
 
-`handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction that is added there and nowhere else fails the file. Twenty-one instructions have a vault. `OPEN` begins one
-(`open_port`), and each of the other twenty has a theorem (`every_handler`): from true records a run is one move of the model, or none, and leaves all the vault's records true (`Kept`). Three have none
+`handlers` is the program's table, and `the_table_is_whole` is decided over it, so an instruction that is added there and nowhere else fails the file. Twenty-four instructions have a vault. `OPEN` begins one
+(`open_port`), and each of the other twenty-three has a theorem (`every_handler`): from true records a run is one move of the model, or none, and leaves all the vault's records true (`Kept`). Three have none
 (`ProgramLife`), and fourteen are on an account of claims, in which L1 establishes what a batch's proof leaves to be claimed (`Shown.handled`, `Shown.handled_foot`). Each says what its run did to every account that it was given (`Vault/Foot`, `Did`), and that is enough for the records of every other vault (`did_spares`).
 
 Nothing is taken for granted of what a record or a check says. A handler is run on symbols to its end (`Vault/Sweep`), through its loops, writes at an index and accounts of a size that is not known before, and
@@ -80,7 +80,8 @@ can coincide. Some pairs are never one in an honest instruction, as a claim's va
 
 **What `the_closed_world` takes for granted.**
 
-* *The runtime* (`Host`, `Turn`). It lays the accounts out as they were, takes them back as the program left them, hashes, tells one slot in one run, and makes an account as the System program does. The runtime of
+* *The runtime* (`Host`, `Turn`). It lays the accounts out as they were, takes them back as the program left them, hashes, tells one slot in one run, and makes an account as the System program does. A call
+  of a token program writes, of the accounts that it is given to write, the lamports and the data, and of none the owner or the length (`SystemDoes.token`). The runtime of
   each run is its own, and all derive the same addresses. One function does all of this at once (`Vault/OneRuntime.one_runtime`).
 * *Addresses* (`Names`). No two of the vaults that there are, or of their records, have one address, and nobody signs for one. It is asked only of the vaults of that life: of all possible ones it would be false.
 * *What else happens* (`Life.other`). An account of the program that has data and lamports keeps its data and has no less. An account without lamports is gone when its transaction ends, so of those nothing is said.
@@ -176,9 +177,10 @@ hand over the definitions, and the handlers' by running the program's text on sy
   committee's vault is opened, settled, paid out of, handed over and slashed, and five producers certify their chain on it.
 * **The vault program that is deployed** is the Rust one. The Lean one agrees with it on every transaction of `tests/lean_vault`; that is a test. It runs against the build that is deployed for all but `TAKE`, by which a batch settles on a
   last proof: only the Rust program built with `last-proof` has that. How a batch's proof is checked on Devnet (`CHECK_OPEN`/`WRITE`/`CRANK`, `SolanaLift.Crank`) is in `Vault/NodeProgram` alone, and is compared there; that a check
-  which came to its end says what the key's program says of the proof (`Crank.Meaning.Good`) is a definition and no theorem yet. Its instructions that Lean does not have are `INVOKE`, `READ`, `RUN_*`,
+  which came to its end says what the key's program says of the proof (`Crank.Meaning.Good`) is a definition and no theorem yet. Its instructions that Lean does not have are `INVOKE`, `RUN_*`,
   the claims on notes (`CLAIMS_NOTES`,
-  `CLAIMS_NOTES_GO`, `CLAIMS_SPENT`, `CLAIMS_POOL`), `MOVER` and those of tokens. The other `CLAIMS_*` are written (`SolanaLift.Shown`), and all of them but `CLAIMS_PROGRAM` are among
+  `CLAIMS_NOTES_GO`, `CLAIMS_SPENT`, `CLAIMS_POOL`). `SEND_TOKEN` is written (`Vault/Tokens`) and in `Vault/NodeProgram`: the reserve that it makes for a mint is given to the token program, and that nobody but the
+  vault's program makes an account at the address of a record is no premise of `Turn` yet. The other `CLAIMS_*` are written (`SolanaLift.Shown`), and all of them but `CLAIMS_PROGRAM` are among
   the instructions of `the_closed_world`: whatever is sent, a run of one, the interpreter of a program's bytecode among them, writes the heap and the claims account behind its name and leaves every other account as it was
   (`Shown.handled_foot`). And no other instruction, and nothing else that happens on Solana, makes such an account or writes one: at each moment of a life its data is what a run of one of these left
   (`ProgramWorld.claims_are_of_runs`). What the instructions put there is proved of one. The first piece of that: the hash of a framed message that the handlers compute is TurboSHAKE256 of its bytes (`Vault/AbsorbSound`). Then: a run of `CLAIMS_PROVED` chains the claim of the

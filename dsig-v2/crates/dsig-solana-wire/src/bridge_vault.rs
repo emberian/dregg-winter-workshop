@@ -78,6 +78,10 @@ pub const CHECK_CLOSE: u8 = 48;
 /// What a checked batch took in and paid, and then that it is the vault's ([`crate::semvm::settle`]).
 pub const CHECK_FLOWS: u8 = 49;
 pub const CHECK_SETTLE: u8 = 50;
+/// Begin a check anew in the account of an earlier one of the same payer and key, for a proof that the payer calls by a greater number ([`crate::semvm::machine::again`]).
+/// Each transaction that brings a piece does it first, so the pieces may still land in any order, and no block is waited for that has the account. One that names the proof
+/// that is there does nothing, and one that names an earlier one is refused with its piece.
+pub const CHECK_AGAIN: u8 = 105;
 
 /// The claims of a batch, established by this program ([`crate::claim_run`]): an account for them made, a transaction and its accounts
 /// written into it, a leg, a consent or a floor shown, a transaction begun and carried on, the account closed, and a program

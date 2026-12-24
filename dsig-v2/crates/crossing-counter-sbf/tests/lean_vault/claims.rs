@@ -55,7 +55,7 @@ fn head<T>(b: &Both, f: impl FnOnce(&run::Head) -> T) -> T {
     // SAFETY: words are bytes.
     f(run::head(unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), 8 * words.len()) }).unwrap())
 }
-fn bytes(l: &[u64]) -> Vec<u8> {
+pub fn bytes(l: &[u64]) -> Vec<u8> {
     l.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 fn wide(d: &Dg) -> [u8; 50] {
@@ -181,7 +181,7 @@ pub const SEALED: Address = Address::new_from_array([79; 32]);
 /// Room for the accounts' data and the input of a run.
 const DATA: usize = 40_000;
 const INPUT: usize = 80_000;
-const ROOM: (usize, usize) = (3 * 4096, 1024);
+pub const ROOM: (usize, usize) = (3 * 4096, 1024);
 
 /// The words of a sealed program (`claim_run::Prog`).
 fn program_words(key: &[u8; 32], version: u64, entry: usize, code: &[u64], ro: &[u8]) -> Vec<u64> {
@@ -299,7 +299,7 @@ impl Ledger {
     }
 }
 
-fn payer() -> Keypair {
+pub fn payer() -> Keypair {
     Keypair::new_from_array([41; 32])
 }
 /// `mov r0, 0; exit`.
@@ -328,7 +328,7 @@ fn solana_budget() -> [u8; 32] {
 }
 
 /// A program's bytes, a word for each instruction.
-fn ix(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
+pub fn ix(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
     op as u64 | (dst as u64) << 8 | (src as u64) << 12 | (off as u16 as u64) << 16 | (imm as u32 as u64) << 32
 }
 

@@ -2452,6 +2452,26 @@ pub enum ProverJob {
     },
 }
 
+/// Words as base64 of their bytes: a proof for L1 has thirty thousand.
+mod packed_words {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize as _, Deserializer, Serializer, de::Error as _};
+
+    pub fn serialize<S: Serializer>(w: &[u64], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+        let b = STANDARD.decode(String::deserialize(d)?).map_err(D::Error::custom)?;
+        let words = b.chunks_exact(8);
+        if !words.remainder().is_empty() {
+            return Err(D::Error::custom("not whole words"));
+        }
+        Ok(words.map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))).collect())
+    }
+}
+
 /// Completed proof returned by a `Prover` worker.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2467,9 +2487,9 @@ pub enum ProverOutput {
         prover_id: u32,
         first_seq: u64,
         last_seq: u64,
-        vk_words: Vec<u64>,
-        /// The rows of the circuits the key runs over.
-        book_words: Vec<u64>,
+        /// The digest of the key it is under. The key is the room's, and whoever takes the proof has it.
+        key_hex: String,
+        #[serde(with = "packed_words")]
         proof_words: Vec<u64>,
         post_root: Root,
         #[serde(with = "crossings")]

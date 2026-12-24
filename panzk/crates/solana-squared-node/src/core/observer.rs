@@ -147,17 +147,19 @@ impl Worker {
         if self.busy.is_some_and(|b| b.0 == id) {
             self.busy = None;
         }
-        if let (true, ProverOutput::L1TransparentSpan { first_seq, vk_words, book_words, proof_words, deposits, exits, .. }) = (id & OWN_JOB != 0, &o) {
+        if let (true, ProverOutput::L1TransparentSpan { first_seq, proof_words, deposits, exits, .. }) = (id & OWN_JOB != 0, &o) {
             let s = self.strips.get(first_seq).ok_or("a batch it does not have")?;
+            let [vk_words, book_words] = super::vault_key(&c.manifest)?;
             let action = L1Action::SettleTrustlessProof {
                 header: s.header,
                 cert: c.warrant(*first_seq, &s.cert).ok_or("a batch that the stake has not certified on L1")?,
-                vk_words: vk_words.clone(),
-                book_words: book_words.clone(),
+                vk_words,
+                book_words,
                 proof_words: proof_words.clone(),
                 deposits: deposits.clone(),
                 exits: exits.clone(),
                 shown: s.shown.clone(),
+                keep: false,
             };
             self.proved = Some((*first_seq, action.clone()));
             return Ok(vec![NodeEffect::SubmitL1(action)]);

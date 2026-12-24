@@ -69,6 +69,8 @@ import Settlement
 #assert_std_axioms Settlement.sent_when_allowed
 #assert_std_axioms Settlement.ends_clean
 #assert_std_axioms Settlement.work_is_kept
+#assert_std_axioms Settlement.early_once
+#assert_std_axioms Settlement.next_batch_goes_in_the_same_account
 #assert_std_axioms Settlement.one_account
 #assert_std_axioms Settlement.settled_once
 #assert_std_axioms Settlement.history_allowed

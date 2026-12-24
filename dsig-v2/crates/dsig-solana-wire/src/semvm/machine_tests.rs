@@ -485,3 +485,38 @@ fn laid_words_are_absorbed_as_a_proofs_are() {
     let early: alloc::vec::Vec<u16> = [&[op::WRITTEN as u16 | 1 << 8, 3, 5][..], &[op::END as u16]].concat();
     assert_eq!(programmed(&keyed(&early, &turns, 16), &proof, 1_000_000, false).err(), Some(Refused::Key));
 }
+
+/// A check that ended under a key, begun again for another proof, is the check of that proof in a new account; and it comes to the same end, whatever the first one left.
+#[test]
+fn a_check_begun_again_is_a_new_one() {
+    let turn = |absorb: u64, draw: u64| absorb | draw << 16 | 1 << 32;
+    let ops = [op::ABSORBED as u16 | 1 << 8, 0, 8, op::DRAWN as u16 | 1 << 8, 1, 0, op::MUL as u16, 2, 0, 1, op::END as u16];
+    let key = keyed(&ops, &[turn(11, 3)], 11);
+    let (state, mut rng) = (state_words(&key).unwrap(), rng());
+    let mut proof = |n: usize| -> alloc::vec::Vec<u64> { (0..n).map(|_| rng.next_u64()).collect() };
+    let new = |proof: &[u64], id: u64| {
+        let mut w = alloc::vec![0u64; state + proof.len()];
+        (w[c::MAGIC], w[c::PROOF], w[c::ABSORBED], w[c::ID], w[c::FROM]) = (CHECK_MAGIC, proof.len() as u64, 11, id, 4);
+        w[c::PAYER..c::PHASE].fill(9);
+        w
+    };
+    let run = |mut w: alloc::vec::Vec<u64>, proof: &[u64]| {
+        w[state..].copy_from_slice(proof);
+        w[c::MARKS] = 1;
+        w[c::PHASE] = PROGRAM;
+        let mut m = Machine::new(&HostKeccak256, &key, &[], &mut w, proof.len() as u64).unwrap();
+        m.left = u64::MAX;
+        m.program().unwrap();
+        w
+    };
+    // The second is longer than the first, and then shorter: the account is made as long first.
+    for (n, more) in [(11, 14), (14, 11)] {
+        let (one, two) = (proof(n), proof(more));
+        let mut w = run(new(&one, 1 << 32), &one);
+        assert!(w[c::LEN..state].iter().any(|x| *x != 0) && w[c::PHASE] == FACTORS);
+        w.resize(state + more, 0);
+        again(&mut w, state, 2 << 32);
+        assert_eq!(w[..state], new(&two, 2 << 32)[..state]);
+        assert_eq!(run(w, &two), run(new(&two, 2 << 32), &two));
+    }
+}

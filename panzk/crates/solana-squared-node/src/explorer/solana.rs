@@ -110,7 +110,7 @@ pub struct Settlement {
     /// Who signed the settlement and paid for the work before it.
     pub settler: String,
     pub by: By,
-    /// The account that the proof was written into. Each batch of a payer has it at the same address, and closes it.
+    /// The account that the proof was written into. Each batch of a payer has it at the same address: it stays from one to the next, or is closed with the settlement.
     pub work: Option<String>,
     /// Where the proof's key is on L1, and the digest that the vault knows it by.
     pub key: Option<String>,
@@ -400,7 +400,11 @@ impl Reader {
         let before = match &work {
             Some(w) => {
                 let wanted = self.signatures(w, self.works.get(w), Some(&tx.signature))?;
-                self.whole(w, &wanted)?
+                let mut all = self.whole(w, &wanted)?;
+                // In an account that stays, calls of the last batch's check that found nothing to do may have landed after its settlement.
+                let begins = |t: &Tx| t.calls.iter().any(|c| matches!(c.data.first(), Some(&(vault::CHECK_OPEN | vault::CHECK_AGAIN | vault::RUN_OPEN))));
+                all.drain(..all.iter().position(begins).unwrap_or(0));
+                all
             }
             None => vec![],
         };
@@ -422,17 +426,25 @@ impl Reader {
             fees: 0,
             header_hex: hex::encode(header),
         };
-        let (mut rows, mut pieces) = (Vec::with_capacity(before.len() + 1), HashMap::new());
+        let (mut rows, mut pieces, mut named) = (Vec::with_capacity(before.len() + 1), HashMap::new(), None);
         for t in before.iter().chain([tx]) {
             let mut part = None;
             for c in &t.calls {
                 let Some((op, data)) = c.data.split_first() else { continue };
                 let is = match *op {
                     vault::CHECK_OPEN | vault::RUN_OPEN => {
-                        s.key = c.accounts.get(1).filter(|_| *op == vault::CHECK_OPEN).map(name);
                         // A check that is begun again has its pieces written again.
                         pieces.clear();
                         Part::Open
+                    }
+                    vault::CHECK_AGAIN => {
+                        // The account goes on with a later proof.
+                        if let (Some(n), false) = (u64_in(data, 0), t.failed) {
+                            if named.replace(n) != Some(n) {
+                                pieces.clear();
+                            }
+                        }
+                        Part::Write
                     }
                     vault::CHECK_WRITE => {
                         if let (Some(n), false) = (data.get(8..12), t.failed) {
@@ -440,7 +452,11 @@ impl Reader {
                         }
                         Part::Write
                     }
-                    vault::CHECK_CRANK | vault::RUN_ITEMS => Part::Check,
+                    vault::CHECK_CRANK => {
+                        s.key = c.accounts.get(1).map(name);
+                        Part::Check
+                    }
+                    vault::RUN_ITEMS => Part::Check,
                     vault::CHECK_FLOWS => Part::Tell,
                     vault::CHECK_SETTLE => {
                         (s.by, s.key_digest) = (By::Proof, data.get(..32).map(hex::encode));

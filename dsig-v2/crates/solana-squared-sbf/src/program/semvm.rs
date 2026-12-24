@@ -3,12 +3,13 @@
 //!
 //! The account of a check is made by its payer, of the size its key and its proof take, and given to this program; the payer writes
 //! the proof into it, piece by piece in any order ([`crate::semvm::pieces`]), and has it checked, call by call. A call goes on over the pieces that are there
-//! from the first on, and a piece that is there is not written again.
+//! from the first on, and a piece that is there is not written again. A payer who has another proof checked after it begins it in the same account.
 
 use super::*;
 use crate::bridge_vault::*;
 use crate::semvm::machine::{self, CHECK_MAGIC, DONE, PROGRAM, SETTLED, UPLOAD, c, state_words, written_from};
 use crate::semvm::{pieces, settle};
+use pinocchio::Resize as _;
 
 /// The bytes of a sealed key's payload before its words, which start at a multiple of eight in the account.
 const KEY_AT: usize = VK_HEADER_BYTES + 4;
@@ -80,6 +81,25 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
             w[c::ID] = rd_u64(data, 0);
             w[c::FROM] = from as u64;
             w[c::MAGIC] = CHECK_MAGIC;
+            Ok(())
+        }
+        // Data: what the payer calls the proof, 8 bytes, and how many words it has, 4 bytes. Accounts: payer (signer), check. The account becomes as long as the proof needs, in steps
+        // of no more than an instruction may, and its payer has seen to the rent.
+        (CHECK_AGAIN, [payer, check]) if data.len() == 12 => {
+            let (id_of, words, owned) = (rd_u64(data, 0), rd_u32(data, 8) as usize, check.owned_by(id));
+            let mut d = check.try_borrow_mut()?;
+            let w = opened(payer, owned, &mut d)?;
+            if id_of <= w[c::ID] {
+                return if id_of == w[c::ID] { Ok(()) } else { Err(ProgramError::Custom(ERR_FROZEN)) };
+            }
+            let state = w.len().checked_sub(w[c::PROOF] as usize).ok_or(STATE)?;
+            let own = words.checked_sub(w[c::FROM] as usize).filter(|n| *n > 0).ok_or(BAD)?;
+            if pieces::count(8 * own) > 64 * (c::LEN - c::MARKS) {
+                return Err(BAD);
+            }
+            drop(d);
+            check.resize(8 * (state + words))?;
+            machine::again(words_mut(&mut check.try_borrow_mut()?)?, state, id_of);
             Ok(())
         }
         // Data: which proof, 8 bytes, which piece of it, 4 bytes, then the piece. Accounts: payer (signer), check.

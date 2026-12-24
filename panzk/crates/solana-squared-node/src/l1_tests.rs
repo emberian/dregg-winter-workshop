@@ -594,6 +594,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
         deposits: vec![panzk_zkvm::solana_squared::Deposit::value(20_000_000, panzk_zkvm::solana_squared::solana_key(&A)).crossing().unwrap()],
         exits: vec![exits[0].crossing()],
         shown: None,
+        keep: false,
     };
     // What the sequencer says of a proof before it takes it ([`crate::l1_proof`]) is what L1 says below.
     {
@@ -756,7 +757,8 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
         let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
         let job = ProverJob::L1TransparentSpan { job_id: 0, first_seq: s.seq, last_seq: s.seq, room_name: room.clone(), tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)) };
         let made = crate::core::execute_prover_job(&job, n.manifest.bin_profile(), 0, false).unwrap();
-        let ProverOutput::L1TransparentSpan { vk_words, book_words, proof_words, .. } = made else { unreachable!() };
+        let ProverOutput::L1TransparentSpan { proof_words, .. } = made else { unreachable!() };
+        let [vk_words, book_words] = crate::core::vault_key(&n.manifest).unwrap();
         (a, [vk_words, book_words, proof_words])
     };
     let genesis = DeskState::genesis(&env, &n.manifest).unwrap();
@@ -773,6 +775,18 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
         deposits: a.tape.deposits.clone(),
         exits: a.tape.exits.clone(),
         shown,
+        keep: true,
+    };
+    let once = |a: L1Action| match a {
+        L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, .. } => {
+            L1Action::SettleTrustlessProof { header, cert, vk_words, book_words, proof_words, deposits, exits, shown, keep: false }
+        }
+        a => a,
+    };
+    // Which proof the account of the check has, in the order in which they were put there; none when there is no account.
+    let turn = |l: &InMemoryLiteSvmL1| {
+        let held = l.account(&l.check_address().unwrap().0).unwrap()?;
+        Some(crate::l1::settling::words(&held.data)[dsig_solana_wire::semvm::machine::c::ID] >> 32)
     };
 
     // A node says before what L1 says.
@@ -808,8 +822,12 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     l.deposit(5_000_000, &solana_key(&ann.pubkey().to_bytes()), None).unwrap();
     let (b, w) = batch(&mut env, &l, &a.after);
     assert!(b.batch.claims().is_empty());
+    // Its proof is checked in the account of the one before, which nobody made again and which the payer has back when there is nothing more to settle.
+    assert_eq!(turn(&l), Some(1));
     l.execute_action(&action(&b, &w, None)).unwrap();
-    assert_eq!(l.observe_vault().unwrap().seq, 2);
+    assert_eq!((l.observe_vault().unwrap().seq, turn(&l)), (2, Some(2)));
+    l.execute_action(&L1Action::Tidy).unwrap();
+    assert_eq!(turn(&l), None);
 
     // Stopped at every transaction, it goes on from what L1 has of the claims and of the check. Some claims of another batch are in the way.
     for loses in [Loses::Answers, Loses::Both] {
@@ -821,9 +839,20 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
         let other = shown.as_ref().map(|s| Shown { calls: s.calls[1..].to_vec(), ..s.clone() });
         let cut = n.cutting(&calm, Loses::Answers);
         (0..3).for_each(|_| drop(cut.execute_action(&action(&a, &words, other.clone())).unwrap_err()));
-        settles_when_nothing_is_answered(&n, &calm, &action(&a, &words, shown.clone()), loses);
+        settles_when_nothing_is_answered(&n, &calm, &once(action(&a, &words, shown.clone())), loses);
         assert_eq!(calm.observe_vault().unwrap().seq, 1);
     }
+
+    // So do two batches, one after the other, in one account.
+    let calm = n.open();
+    strangers(&calm, (&tokens, &operator));
+    let cut = n.cutting(&calm, Loses::Both);
+    let to_the_end = |a: L1Action| (0..1_000).find(|_| cut.execute_action(&a).is_ok()).expect("it settles");
+    to_the_end(action(&a, &words, shown.clone()));
+    calm.warp_slots(4 * n.manifest.slot_len).unwrap();
+    calm.deposit(5_000_000, &solana_key(&ann.pubkey().to_bytes()), None).unwrap();
+    to_the_end(action(&b, &w, None));
+    assert_eq!((calm.observe_vault().unwrap().seq, turn(&calm)), (2, Some(2)));
 }
 
 /// One ledger has public accounts and private notes, and L1 settles both by proofs, with nobody's word for either: a public account pays into notes, two owners trade
@@ -871,7 +900,8 @@ fn accounts_and_private_notes_settle_by_proofs() {
         let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
         let job = ProverJob::L1TransparentSpan { job_id: 0, first_seq: s.seq, last_seq: s.seq, room_name: room.clone(), tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)) };
         let made = crate::core::execute_prover_job(&job, n.manifest.bin_profile(), 0, false).unwrap();
-        let ProverOutput::L1TransparentSpan { vk_words, book_words, proof_words, .. } = made else { unreachable!() };
+        let ProverOutput::L1TransparentSpan { proof_words, .. } = made else { unreachable!() };
+        let [vk_words, book_words] = crate::core::vault_key(&n.manifest).unwrap();
         let shown = Shown::of(env, a.batch.claims(), &a.proofs).unwrap();
         assert_eq!(shown.as_ref().map(|s| Shown::from_bytes(&s.to_bytes()).unwrap()), shown);
         let of = Claimed { header: &a.header, place: &a.place, inbox: a.inbox, deposits: &a.tape.deposits, exits: &a.tape.exits, shown: shown.as_ref() };
@@ -879,7 +909,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
         let (claims, checks, calls) = (a.batch.claims().len(), shown.as_ref().map_or(0, |s| s.checks.len()), shown.as_ref().map_or(0, |s| s.calls.len()));
         let action = |shown| L1Action::SettleTrustlessProof {
             header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), vk_words: vk_words.clone(), book_words: book_words.clone(), proof_words: proof_words.clone(),
-            deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(), shown,
+            deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(), shown, keep: true,
         };
         if claims > 0 {
             refused(l.execute_action(&action(None)), &format!("Custom({})", dsig_solana_wire::semvm::machine::Refused::Claims as u32));
@@ -1385,7 +1415,7 @@ mod by_last_proof {
             l.seal_key(k).unwrap();
         }
         let L1Action::SettleLastProof { cert, deposits, exits, .. } = p.action(&h, &last) else { unreachable!() };
-        let by_check = L1Action::SettleTrustlessProof { header: h, cert, vk_words, book_words: p.programs.book.clone(), proof_words, deposits, exits, shown: None };
+        let by_check = L1Action::SettleTrustlessProof { header: h, cert, vk_words, book_words: p.programs.book.clone(), proof_words, deposits, exits, shown: None, keep: false };
         measured("by the check of its proof", &p, &l, &by_check);
     }
 }
