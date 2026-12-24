@@ -613,7 +613,9 @@ census	dsig-hypergraph	all	-	-	light	-	-
 census	dark-3pc-core	all	-	-	light	-	-
 census	dark-nonlin	all	-	-	light	-	-
 census	dark-ram	all	-	-	light	-	-
-census	dark-pcg-custody	all	-	-	light	-	-
+census	dark-pcg-custody	lib	-	::	light	-	-
+census	dark-pcg-custody	test:pcg_custody_suite	-	-	light	-	-
+census	dark-pcg-custody	test:erasure_attestation	-	-	light	-	-
 census	dark-fhe-active	all	-	-	light	-	-
 census	share-fountain	all	-	-	light	-	-
 census	bonsai-lora	all	-	-	light	-	-
