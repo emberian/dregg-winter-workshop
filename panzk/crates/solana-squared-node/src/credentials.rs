@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::book::unhex;
+use crate::claims;
+use crate::markets::MarketAct;
 use crate::config::{NetworkManifest, RoleConfig, decode_hex_exact, load_secret_32, write_secret_0600};
 use crate::doors::{Attributes, DoorAct, MOST_BAD, MOST_PEOPLE, SCHEMA, Told, Word};
 use crate::net::Num;
@@ -366,7 +368,9 @@ pub(crate) fn with_admission(a: &mut MempoolAction, admission: String) {
         MempoolAction::ShieldedSwap { admission_hex, .. } | MempoolAction::ShieldedRenew { admission_hex, .. } | MempoolAction::ShieldedExit { admission_hex, .. } => {
             *admission_hex = Some(admission);
         }
-        MempoolAction::Market { act: crate::markets::MarketAct::Basket { note: Some(n), .. } } => n.admission_hex = Some(admission),
+        MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } | MempoolAction::Market { act: MarketAct::Claims { of: claims::Act::Split { payer: claims::Payer::Note(n), .. } } } => {
+            n.admission_hex = Some(admission);
+        }
         _ => {}
     }
 }
