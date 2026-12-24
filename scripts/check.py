@@ -130,7 +130,7 @@ def tool_env():
     if SECOND:
         return {"HOME": "/home/locke", "USER": "locke", "LANG": "C.UTF-8", "TERM": "dumb", "RUSTUP_HOME": str(POOL / "rustup"), "CARGO_HOME": str(POOL / "cargo"), "ELAN_HOME": str(POOL / "elan"),
                 "PATH": f"{BASE}/bin:{POOL}/elan/bin:{POOL}/cargo/bin:/usr/local/bin:/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"} \
-            | I.BUILD_ENV | {"CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(I.SBF / "current")
+            | I.BUILD_ENV | {"CARGO_INCREMENTAL": "1", "CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(I.SBF / "current")
     h = "/home/hbox"
     e = {"HOME": h, "USER": "hbox", "LANG": "C.UTF-8", "TERM": "dumb",
          "PATH": f"{BASE}/bin:" + ":".join(f"{h}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
@@ -139,7 +139,7 @@ def tool_env():
          # What one view or the follower compiled, by the hash of its inputs, is there for all: eight views were
          # compiling the same module at once. Restored, so that `lake env lean` finds it where it looks.
          "LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true", "LAKE_CACHE_DIR": str(BASE / "lakecache")}
-    return e | I.BUILD_ENV | {"CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(I.SBF / "current")
+    return e | I.BUILD_ENV | {"CARGO_INCREMENTAL": "1", "CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(I.SBF / "current")
 
 
 def threads(n):
@@ -1391,11 +1391,11 @@ def follow():
         for d in (BASE / "answers").glob("*"):
             if time.time() - d.stat().st_mtime > 3 * 86400:
                 d.unlink(missing_ok=True)
-        if not REPO and not SECOND:                           # the Lean cache: the newest 20 GB
+        if not REPO and not SECOND:                           # the Lean cache, a second copy of what the trees hold: the newest 6 GB
             size_ = 0
             for st, f in sorted(((f.stat(), f) for f in (BASE / "lakecache").rglob("*") if f.is_file()), key=lambda x: -x[0].st_mtime):
                 size_ += st.st_size
-                if size_ > 20 << 30:
+                if size_ > 6 << 30:
                     f.unlink(missing_ok=True)
         for d in (LOGS / "lean").glob("*"):
             if time.time() - d.stat().st_mtime > 2 * 86400:
