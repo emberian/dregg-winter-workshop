@@ -49,18 +49,19 @@ theorem span_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.
     (hw : r.tip.opening ∈ ws)
     (canonical : Solana.Votor.Canonical (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition))
     (noCollision : ¬ Dsig.CollisionIn Solana.AlpenglowBlock.sha20 (ws.flatMap Solana.AlpenglowBlock.witnessInputs))
-    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
-        rh.schedule [] s → ∃ bad : Solana.Votor.Voter → Bool,
-        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
-          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad)
     (ok : Solana.SpanReceipt.receive rh r = some st) (parent : rh.parent = cp.bank)
     (cert : Dsig.Sidecar.Bls.Received st.tip.payload
       (Solana.Consensus.keyTable (Solana.Votor.ranks rh.schedule) r.tip.cert.notar.bits) st.tip.signature)
     {steps : List Solana.BankKey.Reading} (banks : ∀ x ∈ steps, x.Ok) (seam : Solana.BankKey.Seamed steps)
     (pubs : steps.map (·.pubIo) = st.pubIos)
-    {e : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Evidence}
+    {e : Solana.Votor.Certificate × Solana.Votor.Footer}
     (fin : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Finalizes (rh.schedule, [])
       e st.tip.target.slot (final b h os).hash)
+    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
+        rh.schedule [] s → ∃ bad : Solana.Votor.Voter → Bool,
+        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
+          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad
+            (e.1.signatures ++ r.tip.cert.signatures))
     (len : r.links.length + 1 = os.length) :
     Dsig.CollisionIn sha256 (steps.flatMap Solana.BankKey.Reading.seamInputs) ∨
       ∃ (inner : List UInt8) (s0 s : State) (bs : List Solana.Root.Block), bs.length = os.length ∧
@@ -82,7 +83,7 @@ theorem span_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.
   · have o : OpensWith cp inner s0 := ⟨oh.trans parent, xl, parent ▸ hx⟩
     exact .inr ⟨inner, s0, s, bs, l.trans len, o, hc, ends, gives,
       Finality.received_roots_are_execution (held := (rh.schedule, [])) run finished noFork₀ sig₀ size₀ within
-        trusted canonical noCollision discipline hw received fin o hc ends (l.trans len)⟩
+        trusted canonical noCollision hw received fin discipline o hc ends (l.trans len)⟩
 
 /-- **The same from the seam's own run**. -/
 theorem span_accepted_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.Block)} {b : Svm.SlotBank}
@@ -97,10 +98,6 @@ theorem span_accepted_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Na
     (hw : r.tip.opening ∈ ws)
     (canonical : Solana.Votor.Canonical (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition))
     (noCollision : ¬ Dsig.CollisionIn Solana.AlpenglowBlock.sha20 (ws.flatMap Solana.AlpenglowBlock.witnessInputs))
-    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
-        rh.schedule [] s → ∃ bad : Solana.Votor.Voter → Bool,
-        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
-          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad)
     (ok : Solana.SpanReceipt.receive rh r = some st) (parent : rh.parent = cp.bank)
     (cert : Dsig.Sidecar.Bls.Received st.tip.payload
       (Solana.Consensus.keyTable (Solana.Votor.ranks rh.schedule) r.tip.cert.notar.bits) st.tip.signature)
@@ -112,9 +109,14 @@ theorem span_accepted_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Na
     {rounds : Nat → List Dsig.BinField.BinExt320 → Dsig.Piop.UniPoly Dsig.BinField.BinExt320}
     {points : Nat → List Dsig.BinField.BinExt320}
     (acc : Solana.SpanSeamSound.Accepts Solana.SpanSeamSound.ofWord steps block lift q claims rounds points)
-    {e : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Evidence}
+    {e : Solana.Votor.Certificate × Solana.Votor.Footer}
     (fin : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Finalizes (rh.schedule, [])
       e st.tip.target.slot (final b h os).hash)
+    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
+        rh.schedule [] s → ∃ bad : Solana.Votor.Voter → Bool,
+        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
+          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad
+            (e.1.signatures ++ r.tip.cert.signatures))
     (len : r.links.length + 1 = os.length) :
     Solana.SpanSeamSound.Escapes steps block lift q claims rounds points ∨
     Dsig.CollisionIn sha256 (steps.flatMap Solana.BankKey.Reading.seamInputs) ∨
@@ -132,8 +134,8 @@ theorem span_accepted_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Na
             Solana.Root.Relation y.delta (Solana.Root.block x).delta) ∨
           Dsig.CollisionIn compChain (xs.flatMap Solana.Root.blockBlake3Inputs)) := by
   rcases Solana.SpanSeamSound.seamed_of_accepts picks cov acc with seam | esc
-  · exact .inr (span_is_execution hE run finished noFork₀ sig₀ size₀ within trusted hw canonical noCollision discipline ok
-      parent cert banks seam pubs fin len)
+  · exact .inr (span_is_execution hE run finished noFork₀ sig₀ size₀ within trusted hw canonical noCollision ok
+      parent cert banks seam pubs fin discipline len)
   · exact .inl esc
 
 #assert_std_axioms span_is_execution span_accepted_is_execution

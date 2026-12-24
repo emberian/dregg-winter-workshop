@@ -20,8 +20,8 @@ consensus (`Solana.Consensus`):
   rewards, the epoch transition, the footer (`SolanaLift.Consensus.Step.executeBlock_step`).
 * `executeBlocks_finalized`: with evidence that finalizes the run's last bank hash at a slot under
   a consensus regime, the run is a receipt finalized by that evidence (`Consensus.Finalized`).
-* `finalized_is_execution`: under a safe regime, ANY receipt from the checkpoint finalized at that
-  slot, with as many banks, removes and adds at every bank exactly the account images Svm's
+* `finalized_is_execution`: when the two pieces of evidence agree, ANY receipt from the checkpoint
+  finalized at that slot, with as many banks, removes and adds at every bank exactly the account images Svm's
   execution changed, unless an explicit SHA-256 collision or lattice relation is exhibited.
 * `finalized_roots_are_execution`: the same for a receipt over BLAKE3 root records
   (`Solana.Root.Chain`, what the bank step with tree openings proves, `Solana.OpenStep`): its
@@ -47,7 +47,8 @@ Who discharges each hypothesis:
   specification and the cluster agree on this slot's hash, and the evidence for it is a replay of that
   slot. What a receiver does check is that its receipt's own last hash is finalized: `fin'`, and for
   Alpenglow `received`. So these theorems turn agreement on one hash into agreement on every account.
-* `safe`: the consensus assumption, by `Consensus.signed_safe`, `Consensus.tower_safe` or
+* `safe`: that the evidence of Svm's run and the receipt's evidence agree (`Regime.Agree`), the
+  consensus assumption of those two, by `Consensus.signed_safe`, `Consensus.tower_safe` or
   `Consensus.alpenglow_safe`.
 -/
 
@@ -180,10 +181,10 @@ theorem finalized_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.SlotBa
     (noFork₀ : ∀ f ∈ b.hardForks, ¬ (b.parentSlot < f.1 ∧ f.1 ≤ b.slot))
     (sig₀ : b.signatureCount < 2 ^ 64) (size₀ : b.lthash.size = 2048) (within : Within b sched os)
     {cp : Checkpoint} (trusted : cp.bank = Sha256.bytes h)
-    {r : Regime} {held : r.Held} (safe : r.Safe held) {e : r.Evidence} {slot : Nat}
+    {r : Regime} {held : r.Held} {e : r.Evidence} {slot : Nat}
     (fin : r.Finalizes held e slot (final b h os).hash)
     {inner : List UInt8} {s0 : State} {bs : List Block} {e' : r.Evidence}
-    (receipt : Solana.Consensus.Finalized r held cp inner s0 bs e' slot)
+    (receipt : Solana.Consensus.Finalized r held cp inner s0 bs e' slot) (safe : r.Agree held e e')
     (len : bs.length = os.length) :
     ∃ xs : List Block, Runs b sched os xs ∧
       ((∀ (k : Nat) (x y : Block), xs[k]? = some x → bs[k]? = some y →
@@ -208,11 +209,12 @@ theorem finalized_roots_are_execution {sched : List (Nat × Svm.Block)} {b : Svm
     (noFork₀ : ∀ f ∈ b.hardForks, ¬ (b.parentSlot < f.1 ∧ f.1 ≤ b.slot))
     (sig₀ : b.signatureCount < 2 ^ 64) (size₀ : b.lthash.size = 2048) (within : Within b sched os)
     {cp : Checkpoint} (trusted : cp.bank = Sha256.bytes h)
-    {r : Regime} {held : r.Held} (safe : r.Safe held) {e : r.Evidence} {slot : Nat}
+    {r : Regime} {held : r.Held} {e : r.Evidence} {slot : Nat}
     (fin : r.Finalizes held e slot (final b h os).hash)
     {inner : List UInt8} {s0 s : State} {bs : List Solana.Root.Block}
     (o : OpensWith cp inner s0) (hc : Solana.Root.Chain s0 bs s)
-    {e' : r.Evidence} (fin' : r.Finalizes held e' slot s.hash) (len : bs.length = os.length) :
+    {e' : r.Evidence} (fin' : r.Finalizes held e' slot s.hash) (safe : r.Agree held e e')
+    (len : bs.length = os.length) :
     ∃ xs : List Block, Runs b sched os xs ∧
       ((∀ (k : Nat) (y : Solana.Root.Block) (x : Block), bs[k]? = some y → xs[k]? = some x →
           Solana.Root.Same y (Solana.Root.block x)) ∨
@@ -224,7 +226,7 @@ theorem finalized_roots_are_execution {sched : List (Nat × Svm.Block)} {b : Svm
         Dsig.CollisionIn compChain (xs.flatMap Solana.Root.blockBlake3Inputs)) := by
   obtain ⟨xs, runs, chain⟩ := chain_of_run sched b h os run size₀ within
   refine ⟨xs, runs, ?_⟩
-  have same := safe e' e slot _ _ fin' fin
+  have same := safe.symm slot _ _ fin' fin
   exact Solana.Root.chain_binds_images o (opens_of_finished finished noFork₀ sig₀ size₀ trusted) hc
     chain (len.trans runs.length.symm) same
 
@@ -240,16 +242,17 @@ theorem received_roots_are_execution {sched : List (Nat × Svm.Block)} {b : Svm.
     {held : Solana.Votor.Schedule × List Solana.Votor.Schedule}
     (canonical : Solana.Votor.Canonical (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition))
     (noCollision : ¬ Dsig.CollisionIn Solana.AlpenglowBlock.sha20 (ws.flatMap Solana.AlpenglowBlock.witnessInputs))
-    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
-        held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
-        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
-          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad)
     {w : Solana.AlpenglowBlock.Witness} (hw : w ∈ ws)
     {c : Solana.Votor.Certificate} {f : Solana.Votor.Footer} {t : Solana.Votor.Target}
     (received : Solana.Votor.receive (Solana.AlpenglowBlock.runChecks w) held.1 held.2 c f = some t)
-    {e : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Evidence}
+    {e : Solana.Votor.Certificate × Solana.Votor.Footer}
     (fin : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Finalizes held e t.slot
       (final b h os).hash)
+    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
+        held.1 held.2 s → ∃ bad : Solana.Votor.Voter → Bool,
+        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
+          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad
+            (e.1.signatures ++ c.signatures))
     {inner : List UInt8} {s0 s : State} {bs : List Solana.Root.Block}
     (o : OpensWith cp inner s0) (hc : Solana.Root.Chain s0 bs s)
     (ends : s.hash = PanZk.Passkey.beBytes 32 t.bank) (len : bs.length = os.length) :
@@ -264,8 +267,8 @@ theorem received_roots_are_execution {sched : List (Nat × Svm.Block)} {b : Svm.
         Dsig.CollisionIn compChain (xs.flatMap Solana.Root.blockBlake3Inputs)) := by
   have fin' := Solana.AlpenglowBlock.run_finalizes transition hw (s := held.1) (changes := held.2) received
   rw [← ends] at fin'
-  exact finalized_roots_are_execution run finished noFork₀ sig₀ size₀ within trusted
-    (Solana.AlpenglowBlock.alpenglow_safe canonical noCollision discipline) fin o hc fin' len
+  exact finalized_roots_are_execution run finished noFork₀ sig₀ size₀ within trusted fin o hc fin'
+    (Solana.AlpenglowBlock.alpenglow_safe canonical noCollision discipline) len
 
 /-- **A received slot receipt states Svm's execution of its block.** -/
 theorem slot_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.Block)} {b : Svm.SlotBank}
@@ -280,18 +283,19 @@ theorem slot_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.
     (hw : r.opening ∈ ws)
     (canonical : Solana.Votor.Canonical (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition))
     (noCollision : ¬ Dsig.CollisionIn Solana.AlpenglowBlock.sha20 (ws.flatMap Solana.AlpenglowBlock.witnessInputs))
-    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
-        rh.schedule [] s → ∃ bad : Solana.Votor.Voter → Bool,
-        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
-          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad)
     (ok : Solana.SlotReceipt.receive rh r = some st) (parent : rh.parent = cp.bank)
     (cert : Dsig.Sidecar.Bls.Received st.payload
       (Solana.Consensus.keyTable (Solana.Votor.ranks rh.schedule) r.cert.notar.bits) st.signature)
     {s : PanZk.Solana.BankOpen.Shape} (hs : s.Ok) (hr : s.reads = 0)
     {w : Nat → BitVec 64} (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo w)
-    {e : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Evidence}
+    {e : Solana.Votor.Certificate × Solana.Votor.Footer}
     (fin : (Solana.Consensus.alpenglow (Solana.AlpenglowBlock.opensTargetIn ws) transition).Finalizes (rh.schedule, [])
       e st.target.slot (final b h os).hash)
+    (discipline : ∀ s, Solana.Votor.Chain (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition)
+        rh.schedule [] s → ∃ bad : Solana.Votor.Voter → Bool,
+        5 * Solana.Votor.weight ((Solana.Votor.ranks s).filter bad) < Solana.Votor.weight (Solana.Votor.ranks s) ∧
+          Solana.Votor.HonestVotes (Solana.Consensus.checks (Solana.AlpenglowBlock.opensTargetIn ws) transition) s bad
+            (e.1.signatures ++ r.cert.signatures))
     (len : 1 = os.length) :
     ∃ xs : List Block, Runs b sched os xs ∧
       ((∀ (k : Nat) (y : Solana.Root.Block) (x : Block), [Solana.OpenStep.blockOf w s][k]? = some y →
@@ -308,6 +312,6 @@ theorem slot_is_execution (hE : Dsig.Bls12381.EndoG1) {sched : List (Nat × Svm.
   have o : OpensWith cp (PanZk.Solana.BankStep.openInnerAt (PanZk.Solana.BankOpen.openBase s) w)
       (Solana.Step.parentState w) := ⟨oh.trans parent, xl, parent ▸ hx⟩
   exact received_roots_are_execution (held := (rh.schedule, [])) run finished noFork₀ sig₀ size₀ within
-    trusted canonical noCollision discipline hw received fin o hc ends len
+    trusted canonical noCollision hw received fin discipline o hc ends len
 
 end SolanaLift.Consensus.Finality

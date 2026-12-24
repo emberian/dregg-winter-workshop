@@ -52,6 +52,11 @@ structure Certificate where
   finalize : Option Aggregate
   deriving DecidableEq, Repr
 
+/-- The aggregate signatures a certificate shows: its notarization's, and its finalization's if it
+has one. -/
+def Certificate.signatures (c : Certificate) : List Nat :=
+  c.notar.signature :: c.finalize.toList.map (·.signature)
+
 structure Footer where
   target : Target
   proof : Nat
@@ -378,17 +383,22 @@ theorem verify_exact {h : Checks} {s : Schedule} {c : Certificate} {f : Footer} 
   · simp [verify, same, and_assoc]
   · simp [verify, same]
 
-/-- The checker's cryptographic and voting premise. Honest voters cannot
-be attributed to notarizations of two different blocks at one slot in
-this schedule. It does not constrain two different histories' signer sets.
-It combines BLS unforgeability (an accepted aggregate whose keys include
-an honest voter's means that voter signed) with Alpenglow's voting rule
-that an honest voter notarizes one block per slot. Both are consensus
+/-- The checker's cryptographic and voting premise, of the aggregate
+signatures `shown`. Honest voters cannot be attributed to notarizations of
+two different blocks at one slot in this schedule by two of them. It does
+not constrain two different histories' signer sets. It combines BLS
+unforgeability (an aggregate shown that passes under keys including an
+honest voter's means that voter signed) with Alpenglow's voting rule that
+an honest voter notarizes one block per slot. Both are consensus
 assumptions about the validator set and the signature scheme, legitimate
 under the fault budget the theorems also take; Agave and the
-lean-Solana-client check the signatures, and nothing here discharges it. -/
-def HonestVotes (h : Checks) (s : Schedule) (bad : Voter → Bool) : Prop :=
-  ∀ slot x y a b sigA sigB v, v ∈ ranks s → bad v = false →
+lean-Solana-client check the signatures, and nothing here discharges it.
+
+It is said of the aggregates shown because of every aggregate it would be
+false: a BLS aggregate that passes exists for every message and every list
+of keys, whether or not their holders signed. -/
+def HonestVotes (h : Checks) (s : Schedule) (bad : Voter → Bool) (shown : List Nat) : Prop :=
+  ∀ slot x y a b sigA sigB v, sigA ∈ shown → sigB ∈ shown → v ∈ ranks s → bad v = false →
     v.key ∈ a → v.key ∈ b →
     h.bls (.notarize slot x s.version) a sigA = true →
     h.bls (.notarize slot y s.version) b sigB = true → x = y
@@ -406,7 +416,7 @@ theorem unique_target_given_honest {h : Checks} {s : Schedule} {bad : Voter → 
     (left : verify h s c f = some x) (right : verify h s d g = some y)
     (atSlot : x.slot = y.slot)
     (faults : 5 * weight ((ranks s).filter bad) < weight (ranks s))
-    (honest : HonestVotes h s bad) (binding : Binding h) : x = y := by
+    (honest : HonestVotes h s bad (c.signatures ++ d.signatures)) (binding : Binding h) : x = y := by
   obtain ⟨_, lx, lq, lo, _⟩ := verify_exact.mp left
   obtain ⟨_, rx, rq, ro, _⟩ := verify_exact.mp right
   simp only [matchesTarget, decide_eq_true_eq] at lx rx
@@ -415,7 +425,8 @@ theorem unique_target_given_honest {h : Checks} {s : Schedule} {bad : Voter → 
   obtain ⟨v, l, r, good⟩ := honest_intersection bad _ _ _ faults lh rh
   have same := lx.2.2.2.1.symm.trans (atSlot.trans rx.2.2.2.1)
   rw [← same] at rs
-  have eq := honest _ _ _ _ _ _ _ v ((onlyRanks _ _).subset l) good
+  have eq := honest _ _ _ _ _ _ _ v (List.mem_append_left _ (List.mem_cons_self ..))
+    (List.mem_append_right _ (List.mem_cons_self ..)) ((onlyRanks _ _).subset l) good
     (List.mem_map_of_mem l) (List.mem_map_of_mem r) ls rs
   exact binding _ _ _ _ lo ro (lx.2.1.symm.trans rx.2.1)
     (lx.2.2.1.symm.trans rx.2.2.1) atSlot (lx.2.2.2.2.trans (eq.trans rx.2.2.2.2.symm))
@@ -537,7 +548,8 @@ theorem unique_received_given_honest {h : Checks} {a : Schedule} {xs ys : List S
     (left : receive h a xs c f = some x) (right : receive h a ys d g = some y)
     (atSlot : x.slot = y.slot) (canonical : Canonical h) (binding : Binding h)
     (discipline : ∀ b, Chain h a xs b → ∃ bad : Voter → Bool,
-      5 * weight ((ranks b).filter bad) < weight (ranks b) ∧ HonestVotes h b bad) :
+      5 * weight ((ranks b).filter bad) < weight (ranks b) ∧
+        HonestVotes h b bad (c.signatures ++ d.signatures)) :
     x = y := by
   have lx := (receive_sound left).2.2.2.2.1
   have ly := (receive_sound right).2.2.2.2.1
