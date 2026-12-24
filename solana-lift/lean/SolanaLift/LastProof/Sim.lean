@@ -1207,23 +1207,6 @@ theorem sim_step (E : Env) (I : Bytes) (st : Step) (M M' : Bytes) (σ : VSt) (h 
     rw [e]
     exact ⟨R, F⟩
 
-/-- What a step found known is what was known before it, and more. -/
-theorem val1_ok (E : Env) (I : Bytes) (st : Step) (σ : VSt) (h : (Step.val1 E I st σ).ok) : σ.ok := by
-  cases st with
-  | next => exact h
-  | poolEnd => exact h
-  | mark => exact h
-  | _ => exact h.1
-
-theorem foldl1_ok (E : Env) (I : Bytes) : ∀ (l : List Step) (σ : VSt), (l.foldl (fun σ st => Step.val1 E I st σ) σ).ok → σ.ok
-  | [], _, h => h
-  | st :: l, σ, h => val1_ok E I st σ (foldl1_ok E I l _ h)
-
-theorem val_ok (E : Env) (I : Bytes) (st : Step) (σ : VSt) (h : (Step.val E I st σ).ok) : σ.ok := by
-  cases st with
-  | part f body => exact foldl1_ok E I body σ h
-  | _ => exact val1_ok E I _ σ h
-
 theorem runV_ok (E : Env) (I : Bytes) : ∀ (l : List Step) (σ : VSt), (runV E I l σ).ok → σ.ok
   | [], _, h => h
   | st :: l, σ, h => val_ok E I st σ (runV_ok E I l _ h)

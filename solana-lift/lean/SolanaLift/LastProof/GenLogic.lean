@@ -135,10 +135,6 @@ end VSt
 
 /-! ## What the checks found and what the steps needed only grow -/
 
-theorem val1_ok (E : Env) (I : Bytes) (st : Step) (σ : VSt) (h : (Step.val1 E I st σ).ok) : σ.ok := by
-  cases st <;> simp only [Step.val1, queriesVal, VSt.need_ok, VSt.fact_ok, VSt.put_ok, VSt.putMany_ok, VSt.putWords_ok,
-    VSt.clear_ok, VSt.known_ok] at h <;> first | exact h | exact h.1 | exact h.1.1
-
 theorem val1_facts (E : Env) (I : Bytes) (st : Step) (σ : VSt) (h : (Step.val1 E I st σ).facts) : σ.facts := by
   cases st <;> simp only [Step.val1, queriesVal, VSt.need_facts, VSt.fact_facts, VSt.put_facts, VSt.putMany_facts,
     VSt.putWords_facts, VSt.clear_facts, VSt.known_facts] at h <;> first | exact h | exact h.1 | exact h.1.1
@@ -152,11 +148,6 @@ theorem runS_facts {sv : Step → VSt → VSt} (h : ∀ st σ, (sv st σ).facts 
     ∀ (l : List Step) (σ : VSt), (runS sv l σ).facts → σ.facts
   | [], _, e => e
   | s :: l, σ, e => h s σ (runS_facts h l (sv s σ) e)
-
-theorem val_ok (E : Env) (I : Bytes) (st : Step) (σ : VSt) (h : (Step.val E I st σ).ok) : σ.ok := by
-  cases st with
-  | part f body => exact runS_ok (val1_ok E I) body σ h
-  | _ => exact val1_ok E I _ σ h
 
 theorem val_facts (E : Env) (I : Bytes) (st : Step) (σ : VSt) (h : (Step.val E I st σ).facts) : σ.facts := by
   cases st with
