@@ -415,6 +415,7 @@ import Dsig.ConcreteSecurity.Join
 import Dsig.Spine.UniformZkVerifySound
 import Dsig.Crypto.CoOuterLab71
 import Dsig.Crypto.UniformZkWholeProofHvzk
+import Dsig.Crypto.BkzBlocksize
 import Dsig.Crypto.MicroVoleithAndFoldSound
 import Dsig.Spine.UniformZkByteCodec
 import Dsig.Spine.UniformZkByteVerify

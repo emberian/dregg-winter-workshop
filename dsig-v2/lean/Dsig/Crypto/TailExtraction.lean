@@ -618,7 +618,7 @@ theorem standard128_log2_delta_rational_certificate :
 /-- **Bit levels of the two tiers** in the Core-SVP model (`0.292 beta` classical, `0.257 beta`
 quantum), at the smallest BKZ blocksizes reaching the tier's root-Hermite factor under the
 `[Che13]` estimate `delta(beta) = ((beta / (2 pi e)) (pi beta)^(1/beta))^(1/(2(beta - 1)))`
-(evaluated outside Lean: `delta(335) = 1.0044966 <= 1.0045`, `delta(499) = 1.0034089 <= 1.003409`):
+(`Dsig.Crypto.BkzBlocksize`: `335` and `499` reach `1.0045` and `1.003409`, and one less does not):
 `Everyday80` gives `0.257 * 335 = 86.095` bits quantum, which is at least 80 and below 128;
 `Standard128` gives `0.257 * 499 = 128.243 >= 128.2` quantum and `0.292 * 499 = 145.708` classical.
 Scaled by `1000`. -/

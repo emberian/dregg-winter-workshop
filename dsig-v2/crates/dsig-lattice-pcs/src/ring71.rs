@@ -1130,8 +1130,8 @@ pub const fn geometry_scaled_71(beta_sq: u128) -> Option<u128> {
 /// | union bound of a four-round opening ([`slb_soundness_terms`]) | `< 2^-121` | `< 2^-128.64` |
 ///
 /// The Core-SVP rows are `Dsig.Crypto.TailExtraction.ring71_tier_core_svp_bits` (the products
-/// `0.292 beta` and `0.257 beta`; the blocksizes themselves come from the `[Che13]` formula,
-/// evaluated outside Lean). `Everyday80` is an 80-bit-class level by every row: its name is the
+/// `0.292 beta` and `0.257 beta`), and the blocksizes `Dsig.Crypto.BkzBlocksize` (the `[Che13]`
+/// formula reaches the ceiling there and not one blocksize below). `Everyday80` is an 80-bit-class level by every row: its name is the
 /// quantum floor it clears, and nothing about it is 128-bit. A proof whose target is a 128-bit one
 /// is wrapped at `Standard128`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
