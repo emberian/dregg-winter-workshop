@@ -900,6 +900,22 @@ def resolve(src, commit, g):
 # The crates at the top of the workspace, large and changed by almost every commit. The test profile of Cargo.toml compiles
 # them with little optimisation; forge compiles them, and no others, incrementally.
 QUICK = ("panzk-zkvm", "dreggference-node", "dreggference-sdk", "solana-squared-node", "dreggference-lease", "dreggference-wire")
+# Cargo compiles a crate with the features of what it is called for, so every call named every crate, and one lane's question about one library built
+# the tests of all sixty. This cargo has -Zfeature-unification: the features are the whole workspace's whatever is asked for. The compiler stays the
+# pinned one. (scripts/check.py does the same for the desk.)
+UNITING = "nightly-2026-09-17-x86_64-unknown-linux-gnu"
+
+
+def uniting(src):
+    """(cargo, its flags, rustc) for calls about the workspace on forge, or None where that cargo is not installed."""
+    tc = Path(os.environ["HOME"]) / ".rustup/toolchains"
+    pin = re.search(r'channel *= *"([^"]+)"', (src / "rust-toolchain.toml").read_text()) if (src / "rust-toolchain.toml").exists() else None
+    rustc = tc / f"{pin[1] if pin else ''}-x86_64-unknown-linux-gnu/bin/rustc"
+    if not FORGE or not (tc / UNITING / "bin/cargo").exists() or not rustc.exists():
+        return None
+    return str(tc / UNITING / "bin/cargo"), " -Zfeature-unification --config 'resolver.feature-unification=\"workspace\"'", str(rustc)
+
+
 # The rustc of a batch. cargo starts nothing new after a compile error and has no --keep-going for tests; but
 # nothing is built from a test harness, so when one does not compile, this leaves a file with the errors where
 # its executable would be and lets cargo go on. build() reads and removes it, so that the next build tries again.
@@ -962,10 +978,11 @@ def build(src, commit, gates, d, crates, ws, last):
     Returns {(package id, features, kind, name): executable}, what did not compile under the same keys,
     {crate: kinds that failed} for libraries, and the packages that compiled."""
     groups, exe, err, libs, compiled = {}, {}, {}, {}, set()
+    unite = uniting(src)
     for g in gates:
         if g.get("cmd"):
             continue
-        own = g["features"] or g["manifest"] == "Cargo.toml" and g["crate"] not in crates      # a request for another crate
+        own = g["features"] or g["manifest"] == "Cargo.toml" and g["crate"] not in crates and not unite      # a request for another crate
         groups.setdefault((g["manifest"], g["features"], g["crate"] if own else ""), []).append(g)
 
     def target_of(man):
@@ -980,7 +997,10 @@ def build(src, commit, gates, d, crates, ws, last):
     def group(n, man, feat, one, gs):
         what = man if man != "Cargo.toml" else one or f"{len(crates)} crates"
         want = {tuple(t) for g in gs for t in g["targets"]}
-        pick = [one] if one else sorted(crates) if man == "Cargo.toml" else []
+        same = unite if man == "Cargo.toml" and not feat else None
+        pick = [one] if one else sorted(({g["crate"] for g in gs} if same and all(g.get("request") for g in gs) else crates | {g["crate"] for g in gs})
+                                        if man == "Cargo.toml" else [])
+        what = f"{len(pick)} crates" if pick and not one else what
         said, secs, peak, jobs = {}, 0, 0, BUILD_JOBS if man == "Cargo.toml" else 6 if FORGE else 4
         # Six compilers took 11 GB, and the tests beside them stood waiting for memory; but a build keeps its number to its end, and with few
         # tests left three compilers went on alone for ten minutes on a machine half idle.
@@ -1016,9 +1036,9 @@ def build(src, commit, gates, d, crates, ws, last):
             doing("batch", f"building {what}{' with ' + feat if feat else ''} at {commit[:9]}{f', again without {len(said)} that failed' if said else ''}")
             quick = "" if man != "Cargo.toml" or not FORGE else " --config profile.test.incremental=false" + "".join(
                 f" --config profile.test.package.{c}.incremental=true" for c in QUICK if c in ws.member)
-            cmd = f"cargo test{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
+            cmd = f"{same[0] if same else 'cargo'} test{same[1] if same else ''}{quick} --locked --no-run --timings --message-format=json-render-diagnostics " + " ".join(map(shlex.quote, sel)) + f" > {lg}.json"
             rc, s, pk, killed = step("batch", "build", cmd, lg, BUILD_MEM, 2 * 3600, src,
-                                BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(target_of(man))},
+                                BUILD_ENV | {"RUSTC_WRAPPER": str(LOOP / "rustc-leaf"), "CARGO_TARGET_DIR": str(target_of(man)), **({"RUSTC": same[2]} if same else {})},
                                 "integ-build" if man == "Cargo.toml" else "integ-build2", jobs, weight=(100 if testing() else 400) if FORGE else 250)
             secs, peak = secs + s, max(peak, pk)
             if not Path(f"{lg}.json").exists():
