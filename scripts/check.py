@@ -480,7 +480,9 @@ def serve():
     if before:
         print(f"check: you asked exactly this {round((time.time() - before['at']) / 60)} min ago (ticket {before['id']}) and had this answer; --again runs it once more:", flush=True)
         with contextlib.suppress(OSError):
-            sys.stdout.write((BASE / f"answers/{before['id']}.log").read_text(errors="replace"))
+            text = (BASE / f"answers/{before['id']}.log").read_text(errors="replace")
+            plain(req, text)                                  # so that this ticket shows it too
+            sys.stdout.write(text)
         sys.stdout.flush()
         res = finish(req, before | {"secs": 0, "quiet": True}, "again")
         subprocess.Popen(wipe(v), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -1858,18 +1860,21 @@ def trial():
         p.stdin.flush()
         threading.Timer(100, p.kill).start()
         return p
-    d = "dsig-v2/crates/dsig-field/src/"
+    d, once = "dsig-v2/crates/dsig-field/src/", f"\n// {time.time()}\n".encode()      # new files each time, or the last trial's answer comes
     test = {"do": "test", "crate": ["-p", "dsig-field"], "target": ["--lib"]}
     ps = [ask_it("trial-wait", do="run", cmd="echo trial-$((40+2))"),
-          ask_it("trial-a", [(d + "duplex.rs", b"\n// a\n")], filters=["duplex"], **test), ask_it("trial-b", [(d + "merkle.rs", b"\n// b\n")], filters=["merkle"], **test),
-          ask_it("trial-c", [(d + "dcbor.rs", b"\npub fn no() -> u8 { \"x\" }\n")], filters=["dcbor"], **test)]
+          ask_it("trial-a", [(d + "duplex.rs", once)], filters=["duplex"], **test), ask_it("trial-b", [(d + "merkle.rs", once)], filters=["merkle"], **test),
+          ask_it("trial-c", [(d + "dcbor.rs", once + b"pub fn no() -> u8 { \"x\" }\n")], filters=["dcbor"], **test)]
     time.sleep(4)                                             # they are held in line for 8 s, and resumed in between
     os.utime(CODE / "check.py")
     with cf.ThreadPoolExecutor(4) as ex:
         outs = [o.decode() for o in ex.map(lambda p: p.stdout.read(), ps)]
     rcs = [p.wait() for p in ps]
+    p = ask_it("trial-a", [(d + "duplex.rs", once)], filters=["duplex"], **test)      # a repeat has the answer it had
+    outs.append(p.stdout.read().decode())
     ok = rcs[0] == 0 and all(x in outs[0] for x in ("trial-42", "in line", "resumed")) and rcs[1] == rcs[2] == 0 and rcs[3] != 0 \
-        and "error[E0308]" in outs[3] and sum("of your tests passed" in o for o in outs[1:3]) == 2
+        and "error[E0308]" in outs[3] and sum("of your tests passed" in o for o in outs[1:3]) == 2 \
+        and "asked exactly this" in outs[4] and "of your tests passed" in outs[4] and p.wait() == 0
     out = "\n----\n".join(o[-1800:] for o in outs)
     print("trial: " + ("good" if ok else "FAILED\n" + out))
     return 0 if ok else 1
