@@ -8,7 +8,7 @@
 # Every test is named: this is not a crate's whole suite and must not become one. A check
 # belongs here if it runs in seconds on a warm tree and guards something another crate imports.
 # Not here, because they are heavy: sheetpan's end-to-end tests (about 37 GB; hbox or bb2 only),
-# the Lean builds (bb2's shared tree), and `dsig-kats` (about 6 minutes).
+# the Lean builds, and Lean's known answers, which the integrator runs (`lean_known_answers` of dsig-piop).
 #
 # Output: one line per check, the full log in target/fast-gate.log, exit 1 if any check failed.
 

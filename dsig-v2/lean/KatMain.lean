@@ -32,11 +32,16 @@ def main (args : List String) : IO UInt32 := do
   let sel := checks.filter fun (n, _) => args.isEmpty || args.any (n.startsWith ·)
   if sel.isEmpty then
     IO.eprintln "dsig-kats: no check matches"; return 2
+  -- Beside each other, as many as there are threads (`LEAN_NUM_THREADS`): one after another they take most of an hour.
+  let runs ← sel.mapM fun (name, c) => do
+    return (name, ← IO.asTask do
+      let t0 ← IO.monoMsNow
+      let ok ← IO.lazyPure c
+      return (ok, (← IO.monoMsNow) - t0))
   let mut failed : List String := []
-  for (name, c) in sel do
-    let t0 ← IO.monoMsNow
-    let ok := c ()
-    IO.println s!"{if ok then "PASS" else "FAIL"} {name} ({(← IO.monoMsNow) - t0} ms)"
+  for (name, run) in runs do
+    let (ok, ms) ← IO.ofExcept (← IO.wait run)
+    IO.println s!"{if ok then "PASS" else "FAIL"} {name} ({ms} ms)"
     (← IO.getStdout).flush
     unless ok do failed := name :: failed
   IO.println s!"dsig-kats: {sel.length - failed.length}/{sel.length} passed"

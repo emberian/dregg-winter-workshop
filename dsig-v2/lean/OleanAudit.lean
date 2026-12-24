@@ -31,7 +31,7 @@ Flags:
 * `--coverage`: also list functions whose theorems see only a size, a tag or emptiness.
 * `--refute`: try to refute each theorem's premises with `grind` (`--refute-heartbeats N`).
 * `--jobs N`, `--json FILE`.
-* `--baseline FILE`: fail only on findings whose `rule declaration` line is not in `FILE`;
+* `--baseline FILE`: fail only on findings whose rule and declaration are not the first two columns of a line of `FILE`; the third is why it is known;
   `--write-baseline FILE` writes those lines.
 
 A finding is a lead: several shapes have honest uses (a projection lemma, an invariant's
@@ -142,6 +142,11 @@ unsafe def selfTest : IO UInt32 := do
     {clean.theorems} clean theorems, {bad} failures"
   return if bad == 0 then 0 else 1
 
+/-- What a line of the baseline is of, its rule and its declaration, and the reason after them. -/
+def baselineParts (l : String) : String × String :=
+  let parts := l.splitOn "\t"
+  ("\t".intercalate (parts.take 2), "\t".intercalate (parts.drop 2))
+
 /-- One finding as a baseline line: its rule and its declaration. -/
 def baselineLine (f : Name × String) : String := s!"{Shape.ruleOf f.2}\t{privateToUserName f.1}"
 
@@ -209,9 +214,11 @@ unsafe def run (a : Args) : IO UInt32 := do
     IO.FS.writeFile f ((Shape.findingsJson r.modules r.theorems shown r.gate).compress ++ "\n")
   let lines := (shown.map baselineLine).qsort (· < ·)
   if let some f := a.writeBaseline then
-    IO.FS.writeFile f ("\n".intercalate lines.toList.eraseReps ++ "\n")
+    let was ← if ← System.FilePath.pathExists f then IO.FS.lines f else pure #[]
+    let why : Std.HashMap String String := .ofList (was.map baselineParts).toList
+    IO.FS.writeFile f ("\n".intercalate (lines.toList.eraseReps.map fun l => s!"{l}\t{why.getD l "unread"}") ++ "\n")
   let known : Std.HashSet String ← match a.baseline with
-    | some f => pure (Std.HashSet.ofArray (← IO.FS.lines f))
+    | some f => pure (Std.HashSet.ofArray ((← IO.FS.lines f).map (baselineParts · |>.1)))
     | none => pure {}
   let fresh := shown.filter fun f => !known.contains (baselineLine f)
   for (_, f) in fresh do IO.println f

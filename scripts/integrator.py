@@ -122,7 +122,7 @@ FEATURE_CHECKS = [
 LOCK = threading.RLock()
 S = {"gates": {}, "arts": {}, "artlog": [], "artseq": 0, "sbf": {}, "good": {}, "lean": {}, "emit": {},
      "emitted": None, "batches": [], "cargo_at": {}, "head": None,
-     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "unbuilt": [], "large": {}, "home": [], "sent": [], "sums": {}}
+     "seen": [], "locks": {}, "wide": {}, "stepped": {}, "built": {}, "elsewhere": [], "need": {}, "copied": None, "broken": {}, "fits": {}, "alone": None, "runs": {}, "census": None, "findings": None, "unbuilt": [], "large": {}, "home": [], "sent": [], "sums": {}}
 KIDS = set()                 # process groups of running steps
 NOW = {}                     # thread -> what it is doing
 
@@ -2206,6 +2206,7 @@ def batch_of(c, wide, asked, alone):
                        for n, x in json.loads((d / "census.json").read_text())["crates"].items() if x["tests"]}
     except (OSError, ValueError, KeyError):          # the step above is red then, and names its log
         pass
+    S["findings"] = dict(Counter(l.split("\t")[-1].partition(":")[0] for f in (src / "scripts/lean_known_findings").glob("*.tsv") for l in f.read_text().splitlines()))
     together, single = {}, []
     for g in light:
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else single.append([g])
@@ -2692,6 +2693,12 @@ def census_lines(got):
             + ", ".join(f"{c} {k} of {got[c]['tests']}" for c, k in sorted(n.items(), key=lambda x: -x[1])[:25]) + (f", and {len(n) - 25} crates with fewer" if len(n) > 25 else "")]
 
 
+def findings_line(got):
+    """What the audit of statements found and somebody listed (scripts/lean_known_findings): a green audit says only that there is no other."""
+    said = [("to prove", "premises that a theorem of ours has to give and none does"), ("trust", "that trust something outside"), ("cited", "that a paper proves"), ("vacuous", "statements that say nothing yet"), ("unread", "that nobody has read")]
+    return [f"Findings of the statement audit that are listed and not repaired: {', '.join(f'{got[w]} {what}' for w, what in said if got.get(w))} (scripts/lean_known_findings)."] if got else []
+
+
 def render(states):
     """The verdict of one machine's state or of both: {machine: (state, what its threads do, load, free GB)}."""
     o, g, lean, emit_, sbf_, locks = [], {}, {}, {}, {}, {}
@@ -2725,6 +2732,7 @@ def render(states):
     o.append(f"Of the green ones {len(ages)} are known to be green with the artifacts of their own commit" + (f", half of them seen so in the last {ages[len(ages) // 2]:.0f} minutes, nine in ten in {ages[len(ages) * 9 // 10]:.0f}" if ages else "")
              + f"; {cnt.get('green', 0) - len(ages)} are green so far in part on older ones, until the emission of a commit they ran at is here.")
     o += census_lines(next((st["census"] for st, *_ in states.values() if st.get("census")), None))
+    o += findings_line(next((st["findings"] for st, *_ in states.values() if st.get("findings")), None))
     o += [f"Cannot run anywhere of ours, so unproved: {' '.join(x[1:-1])} ({x[0]}): {x[-1]}" for x in (cannot_run(tip) if tip else [])]
     unbuilt = sorted({p for st, *_ in states.values() for p in st.get("unbuilt", [])})
     if unbuilt:

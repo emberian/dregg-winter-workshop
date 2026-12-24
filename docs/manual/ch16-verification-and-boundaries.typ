@@ -45,12 +45,12 @@ The manifest `scripts/lean_spec_locks.json` defines the scope of `scripts/check_
   (72pt, 1fr, 155pt),
   [*Option*], [*What a successful check says*], [*What to inspect separately*],
   [`--check`], [Locked files match their SHA-256 digests. Source tokens fall within the per-file exceptions. Protected files and applicable Rust module declarations are present. It needs no build and reads no compiled module.], [A locked file can import an unlocked definition. Review changed locks.],
-  [`--built`], [For one built package: `--axioms`, `--artifacts`, `--statements` and `--kats` for whatever the manifest names there.], [A package that the manifest does not name passes with nothing read. Look at `axiom_roots`, `artifact_theorems` and `statement_roots`.],
+  [`--built`], [For one built package: `--axioms`, `--artifacts` and `--statements` for whatever the manifest names there. The known answers have a test of their own.], [A package that the manifest does not name passes with nothing read. Look at `axiom_roots`, `artifact_theorems` and `statement_roots`.],
   [`--axioms`], [Theorems in the chosen import closure and module prefixes pass the repository allowlist.], [Check that the declaration is reachable. Definitions returning data can also carry a security claim.],
   [`--artifacts`], [Requires the selected builds. `ArtifactGate.lean` examines listed theorem types, the occurrence of artifact and target constants, their logical placement and axiom dependencies.], [Inspect the hypotheses and the meaning of the target predicate. Compare serialized bytes independently.],
   [`--self-test`], [The artifact gate distinguishes its positive and negative probes, including a disconnected helper and a reversed implication.], [A structural check can miss a logically vacuous statement.],
-  [`--statements`], [`olean-audit` finds no hollow statement that the package's file in `scripts/lean_known_findings` does not already list.], [The listed ones are accepted, not repaired. Read the file.],
-  [`--kats`], [Runs the configured compiled known-answer and rejection checks, including `dsig-kats`.], [Record the tested inputs. A passing vector gives one observation of compiled behavior.],
+  [`--statements`], [`olean-audit` finds no hollow statement that the package's file in `scripts/lean_known_findings` does not already list.], [The listed ones are accepted, not repaired. The third column says why each stands: `to prove`, `trust` and `vacuous` are the ones that weigh, and `unread` ones nobody has looked at.],
+  [`--kats`], [Runs the configured compiled known-answer and rejection checks, including `dsig-kats`. The integration cycle runs that one by the test `lean_known_answers` of `dsig-piop`.], [Record the tested inputs. A passing vector gives one observation of compiled behavior.],
 )
 
 For example, to inspect the book check on a prepared tree, select the root and the artifact module independently.

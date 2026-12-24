@@ -1,4 +1,4 @@
-premise never established	RvLift.Arx.Facts
-premise never established	RvLift.Arx.PortAccepted
-premise never established	RvLift.Isa.Fetched
-premise never established	RvLift.Isa.Instr.Encodable
+premise never established	RvLift.Arx.Facts	run
+premise never established	RvLift.Arx.PortAccepted	unread
+premise never established	RvLift.Isa.Fetched	unread
+premise never established	RvLift.Isa.Instr.Encodable	unread

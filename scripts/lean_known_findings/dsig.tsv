@@ -1,295 +1,295 @@
-premise never established	Dsig.Automata.EncodingAwareNonExfil
-premise never established	Dsig.Automata.FinTransducer.WF
-premise never established	Dsig.Automata.Regex.Re.Respects
-premise never established	Dsig.Bls12381.EndoG1
-premise never established	Dsig.CallTree.Authorization.Authorized
-premise never established	Dsig.CallTree.Authorization.viewColumns
-premise never established	Dsig.Certs.RankedReasonsZk.WordAndRowSat
-premise never established	Dsig.Compiler.Arx.Op.Short
-premise never established	Dsig.Compiler.FutamuraSlabEmit.EnBounded
-premise never established	Dsig.Compiler.HgTopoOrder
-premise never established	Dsig.Compiler.PanCatenaWeld.BOp.IsWord
-premise never established	Dsig.Compiler.PanCatenaWeld.PureExp.constsOk
-premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.constsOk
-premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.repsOk
-premise never established	Dsig.Compiler.PanCatenaWeld.Region.wf
-premise never established	Dsig.Compiler.ProofCellSound
-premise never established	Dsig.Compiler.RegionDescriptor.BitsR
-premise never established	Dsig.Compiler.SkewPass.Observable
-premise never established	Dsig.Compiler.SkewPass.Realizable
-premise never established	Dsig.Compiler.SlabCall.BlockOk
-premise never established	Dsig.Compiler.SlabCall.Circuit.AndOnly
-premise never established	Dsig.Compiler.SlabCall.Circuit.WF
-premise never established	Dsig.Compiler.SlabCall.Codes.Ok
-premise never established	Dsig.Compiler.SlabCall.FnOk
-premise never established	Dsig.Compiler.SlabCall.Linked
-premise never established	Dsig.Compiler.SlabCall.LinkedAll
-premise never established	Dsig.Compiler.SlabCall.MainAll
-premise never established	Dsig.Compiler.SlabCircuit.BlockRef.FitsU32
-premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.Bounded
-premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.FitsU32
-premise never established	Dsig.Compiler.SlabCircuit.ShoutTableDecl.FitsU32
-premise never established	Dsig.Compiler.SlabCircuit.SlabAndRow.FitsU32
-premise never established	Dsig.Compiler.SlabCircuit.SlabLin.FitsU32
-premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.Bounded
-premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.FitsU32
-premise never established	Dsig.Compiler.SlabCircuit.UniformRowBlock.FitsU32
-premise never established	Dsig.Compiler.SlabKey.Agrees
-premise never established	Dsig.Compiler.SlabKey.CallForm.FitsU32
-premise never established	Dsig.Compiler.SlabKey.Key.FitsU32
-premise never established	Dsig.Compiler.SlabKey.Registry.Sound
-premise never established	Dsig.Compiler.SlabKey.direct
-premise never established	Dsig.Compiler.SlabKey.familyFits
-premise never established	Dsig.Compiler.SlabKey.portFits
-premise never established	Dsig.Compiler.SlabMemory.MemLayout.WF
-premise never established	Dsig.Compiler.SlabPiopSound.SlotOf
-premise never established	Dsig.Compiler.WRegion.Opt.Knows
-premise never established	Dsig.Compiler.WRegion.RowsTo
-premise never established	Dsig.Compiler.WRegion.Slab.Env.All
-premise never established	Dsig.Compiler.WRegion.Slab.Needs
-premise never established	Dsig.Compiler.WRegion.Slab.allOk
-premise never established	Dsig.ConcreteSecurity.ChainVerifies
-premise never established	Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch
-premise never established	Dsig.ConcreteSecurity.TweakableHashReduction
-premise never established	Dsig.Crypto.AjtaiVerkleAndVolePsi.TreeValid
-premise never established	Dsig.Crypto.BeltLatch.Covers
-premise never established	Dsig.Crypto.BinaryGkrDovetail.holds
-premise never established	Dsig.Crypto.BitzZkBridge.LeafHonest
-premise never established	Dsig.Crypto.ConfTransferSound.Bit
-premise never established	Dsig.Crypto.ConfTransferSound.Opens
-premise never established	Dsig.Crypto.DualHashCombiner.BlockInjective
-premise never established	Dsig.Crypto.DualHashCombiner.BlockInverse
-premise never established	Dsig.Crypto.GaloisRingRlweFba.PoolTradeFeasible
-premise never established	Dsig.Crypto.HiddenRun.NoMix
-premise never established	Dsig.Crypto.HiddenRun.Shaped
-premise never established	Dsig.Crypto.LaBinius71Reduction.Tier0Accepts
-premise never established	Dsig.Crypto.LiftWhir.LineMutual
-premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.ModInfNormLe
-premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpNormLe
-premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpensMod
-premise never established	Dsig.Crypto.OpeningMask.Solves
-premise never established	Dsig.Crypto.OuterLabSound.HCommitMsg.shapeOk
-premise never established	Dsig.Crypto.OuterLabSound.TCommitMsg.shapeOk
-premise never established	Dsig.Crypto.Phi71LnpLiteZk.chal
-premise never established	Dsig.Crypto.Phi71LnpLiteZk.longMod
-premise never established	Dsig.Crypto.PikkuFoldSound.Opens
-premise never established	Dsig.Crypto.PqSequentialBeacon.Broken
-premise never established	Dsig.Crypto.QromSigAgg.QuorumWitnessValid
-premise never established	Dsig.Crypto.QromSigAgg.StrictlyAscending
-premise never established	Dsig.Crypto.SecGatedRelease.IsCertifiedRecon
-premise never established	Dsig.Crypto.SecGatedRelease.IsCertifiedReconMod
-premise never established	Dsig.Crypto.SecGatedRelease.SharingAccepts
-premise never established	Dsig.Crypto.SmallWood.ExtractFail
-premise never established	Dsig.Crypto.SmallWood.Wrong
-premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.DisjointPadRow
-premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.FLinear
-premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling
-premise never established	Dsig.Crypto.Whir.CodeBounds
-premise never established	Dsig.Crypto.Whir.GoodFold
-premise never established	Dsig.Crypto.ZkBitPcs.Spans
-premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat
-premise never established	Dsig.Curves.Ed25519.Accepts
-premise never established	Dsig.Curves.HashCircuit.Accepts
-premise never established	Dsig.Curves.P256.GroupLaw
-premise never established	Dsig.Curves.Secp256k1.GroupLaw
-premise never established	Dsig.DarkCoord.DarkFbaSound.FeasibleRat
-premise never established	Dsig.DarkCoord.Fba.BatchSpec
-premise never established	Dsig.DarkCoord.Fba.FbaStmt.Canon
-premise never established	Dsig.DarkCoord.Fba.OrderStmt.Canon
-premise never established	Dsig.DarkCoord.Fba.OrdersOk
-premise never established	Dsig.DarkCoord.SideAwareClearing.PlacesOK
-premise never established	Dsig.Datalog.SccStratification.Reach
-premise never established	Dsig.Datalog.before
-premise never established	Dsig.Emit.Aes128Gcm.CtEncoded
-premise never established	Dsig.Emit.Aes128Gcm.CtrIvEncoded
-premise never established	Dsig.Emit.Aes128Gcm.DiscEncoded
-premise never established	Dsig.Emit.Aes128Gcm.IvEncoded
-premise never established	Dsig.Emit.Aes128Gcm.TagEncoded
-premise never established	Dsig.Emit.Aes128Gcm.XbEncoded
-premise never established	Dsig.Emit.MlDsa.PublicAHat
-premise never established	Dsig.Emit.MlDsa.PublicAResidue
-premise never established	Dsig.Emit.MlDsa.PublicMu
-premise never established	Dsig.Emit.MlDsa.PublicT1
-premise never established	Dsig.Emit.MlDsa.PublicT1Residue
-premise never established	Dsig.Emit.P256.PubNum
-premise never established	Dsig.Emit.SubtreeListValidOn
-premise never established	Dsig.Emit.SubtreeValidOn
-premise never established	Dsig.Horn.Parity.ParityWin
-premise never established	Dsig.Hypergraph.MuxBool
-premise never established	Dsig.Hypergraph.Weld.IsBit
-premise never established	Dsig.Hypergraph.Weld.On
-premise never established	Dsig.Hypergraph.Weld.PubOk
-premise never established	Dsig.Hypergraph.Weld.SeenOk
-premise never established	Dsig.Infer.SingleHop.Params.NoWrap
-premise never established	Dsig.Infer.SingleHop.Rounds
-premise never established	Dsig.Infer.SingleHop.Runs
-premise never established	Dsig.Infer.StepClaim.holds
-premise never established	Dsig.Infer.linked
-premise never established	Dsig.LastProof.Cols
-premise never established	Dsig.LastProof.IsChain
-premise never established	Dsig.LastProof.WiredOn
-premise never established	Dsig.Piop.Batch.Disjoint
-premise never established	Dsig.Piop.KeccakGkrRound.productOk
-premise never established	Dsig.Piop.MemRuns.MOp.Inj
-premise never established	Dsig.Piop.MemRuns.RunRec.KeyInj
-premise never established	Dsig.Piop.PointerLink.NonZero
-premise never established	Dsig.Piop.PointerLink.One.AllOneHot
-premise never established	Dsig.Piop.PointerLink.One.V.Accepts
-premise never established	Dsig.Piop.PointerLink.One.V.ChkH
-premise never established	Dsig.Piop.PointerLink.One.V.ChkI
-premise never established	Dsig.Piop.PointerLink.One.V.ChkP
-premise never established	Dsig.Piop.PointerLink.One.V.ChkR
-premise never established	Dsig.Piop.PointerLink.One.V.ChkS
-premise never established	Dsig.Piop.PointerLink.One.V.ChkT
-premise never established	Dsig.Piop.PointerLink.One.V.ClaimsHold
-premise never established	Dsig.Piop.Router.DigitsRegular
-premise never established	Dsig.Piop.Twist.Shared.SInst.TGood
-premise never established	Dsig.Piop.Twist.Shared.SInst.TR
-premise never established	Dsig.Piop.Twist.Shared.SInst.TU
-premise never established	Dsig.Piop.Twist.Wide.V.OrthLOk
-premise never established	Dsig.Piop.Twist.Wide.V.WordsOk
-premise never established	Dsig.Piop.Twist.Wide.WData.Good
-premise never established	Dsig.Piop.ZkSound.SliceInvOk
-premise never established	Dsig.Policy.StatefulGuardrail.Policy.WF
-premise never established	Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable
-premise never established	Dsig.Sheetpan.FftSound.Placed
-premise never established	Dsig.Sheetpan.FftSound.Recorded
-premise never established	Dsig.Sheetpan.Piece.Holds
-premise never established	Dsig.Sheetpan.Piece.Linked
-premise never established	Dsig.Sidecar.Bls.Received
-premise never established	Dsig.Sidecar.Bls.TableLinked
-premise never established	Dsig.Sidecar.Compile.AllChecks
-premise never established	Dsig.Sidecar.Compile.Ctx
-premise never established	Dsig.Sidecar.Compile.OneInv
-premise never established	Dsig.Sidecar.Ed25519SlotLink.CopyPlaced
-premise never established	Dsig.Sidecar.Link.Linked
-premise never established	Dsig.Sidecar.Link.Pinned
-premise never established	Dsig.Sidecar.ParityLinkSound.SecpPlaced
-premise never established	Dsig.Sidecar.PubPinned
-premise never established	Dsig.Sidecar.SuccinctChain.ChainBlock.Ok
-premise never established	Dsig.Sidecar.TwoField.Agree
-premise never established	Dsig.Spine.BinPcsPaths.CollisionAmong
-premise never established	Dsig.Spine.CarriedMatrixClaim.PublicMatrixClaim.Holds
-premise never established	Dsig.Spine.FiatShamir.Strategy.Within
-premise never established	Dsig.Spine.FiatShamirChain.Strategy.Within
-premise never established	Dsig.Spine.IntMulSound.Plan.FitsQ
-premise never established	Dsig.Spine.IntMulSound.Plan.LevelOK
-premise never established	Dsig.Spine.OpeningFs.FalseFor
-premise never established	Dsig.Spine.OpeningFs.ListDecodes
-premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir
-premise never established	Dsig.Spine.OpeningIop.BindsTo
-premise never established	Dsig.Spine.OpeningIop.StagesAre
-premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ReceiptBatchOk
-premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit
-premise never established	Dsig.Spine.UniformZkVerifySound.DataRegionPlan
-premise never established	Dsig.Spine.UniformZkVerifySound.Zku1ClaimBinding
-premise never established	Dsig.Tactics.AxiomAudit.UndocumentedExternalRel
-premise never established	Dsig.Verifier.ArxCEnd.Inv
-premise never established	Dsig.Verifier.ArxCSlotRel.MulAdviceOk
-premise never established	Dsig.Verifier.ClaimBatchSpec.Placed.WF
-premise never established	Dsig.Verifier.FlatCHidEnd.Calls
-premise never established	Dsig.Verifier.FlatCHidEnd.OpsSound
-premise never established	Dsig.Verifier.FlatCHidEnd.ReceiverSound
-premise never established	Dsig.Verifier.FlatCHidEnd.RunSound
-premise never established	Dsig.Verifier.FlatCModel.Accepts
-premise never established	Dsig.Verifier.FlatCSound.BatchCounted
-premise never established	Dsig.Verifier.FlatCSound.RunCounted
-premise never established	Dsig.Verifier.FlatCStmt.BindingIs
-premise never established	Dsig.Verifier.HidArena.Prod
-premise never established	Dsig.Verifier.HidArena.Zero
-premise never established	Dsig.Verifier.IntMulCEnd.Inv
-premise never established	Dsig.Verifier.LeafLay.TranscriptHolds
-premise never established	Dsig.Verifier.SealCEnd.Inv
-premise never established	Dsig.Verifier.SealCModel.WordsOk
-premise never established	Dsig.Verifier.SlbcCheckCSound.CallKind.Fits
-premise never established	Dsig.Verifier.SlbcCheckCSound.FamFit
-premise never established	Dsig.Verifier.SlbcCheckCSound.KindsFit
-premise never established	Dsig.Verifier.SlbcCheckCSound.OpFits
-premise never established	Dsig.Verifier.SlbcCheckCSound.ProgFits
-premise never established	Dsig.Verifier.SlbcCheckCSound.RunFits
-premise never established	Dsig.Verifier.WhirCModel.CommitsAt
-premise never established	Dsig.Verifier.WhirCModel.OpensCmp
-premise never established	Dsig.Verifier.WhirCModel.OpensWhole
-premise never established	Dsig.Verifier.WiringCEncode.EncOk
-premise never established	Dsig.Verifier.WiringCover.Layout.ok
-premise never established	Dsig.Verifier.WiringSpec.Wiring.ok
-proof[unused-hypothesis]	Dsig.Compiler.RegionDescriptor.bit_and_finish
-proof[unused-hypothesis]	Dsig.Compiler.SlabIntMulCop.intMul_holds_of_relation
-proof[unused-hypothesis]	Dsig.Curves.FieldProg.relocReg_getD
-proof[unused-hypothesis]	Dsig.Curves.WordProg.relocReg_getD
-proof[unused-hypothesis]	Dsig.DarkCoord.R1csBuilder.u32ToLeBytes_eq_bitsToLeBytes
-proof[unused-hypothesis]	Dsig.Emit.MlDsa.he_live
-proof[unused-hypothesis]	Dsig.Emit.MlDsa.laneBit_xorStep
-proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.E_pub
-proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.ec_flags
-proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.key_ne
-proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.key_rep
-proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.val_digits
-proof[unused-hypothesis]	Dsig.Hypergraph.Weld.armActs_sound
-proof[unused-hypothesis]	Dsig.Hypergraph.Weld.muxW_sound
-proof[unused-hypothesis]	Dsig.Piop.Twist.OneBit.run3Rs_eq
-proof[unused-hypothesis]	Dsig.Piop.Twist.Shared.MemPort.keyOk_of
-proof[unused-hypothesis]	Dsig.Piop.Twist.Shared.SInst.mirL_defect
-proof[unused-hypothesis]	Dsig.Piop.Twist.Shared.V.tuples_split
-proof[unused-hypothesis]	Dsig.Piop.Twist.Wide.V.run3Rs_eq
-proof[unused-hypothesis]	Dsig.Piop.Twist.Wide.V.wclaimRs_eq
-proof[unused-hypothesis]	Dsig.Verifier.BinPcsCFold.foldGo_step
-proof[unused-hypothesis]	Dsig.Verifier.BinPcsCStages.foldsGo_model
-proof[unused-hypothesis]	Dsig.Verifier.BinPcsCWcLoops.wcTerms_model
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.bT25_ok
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.leafPt1_eq
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.len22
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.reads22
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.rmv_length
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.bitSc_runs
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.pow_runs
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.segOut_runs
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.segSc_runs
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.split_runs
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.target_runs
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.bT16_d
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.bT16_len
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.bT17_ok
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.rwv_length
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.thv_length
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCColPhase.cT5_d
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCColPhase.frobCheck_eq
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCColPhase.step4_runs
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.cT6_ok
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.lpN_bd
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.r2v_length
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.sb0_eq
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.twistPos_eq
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCOmegaRun.prodOf_kOff
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCOmegaRun.runBits_at
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCOmegaRun.runOff_at
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.J_g
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.K_g
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.prodOf_lt
-proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.treesOf_false
-proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.at_arxFams
-proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.at_arxOuts1
-proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.mod_split
-proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.ofNat_add_lit
-proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.portW_shift
-proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.posHdrO
-proof[unused-hypothesis]	Dsig.Verifier.WhirCModel.openCheck_model
-proof[unused-hypothesis]	Dsig.Verifier.WhirCModel.shiftTerms_model
-proof[unused-hypothesis]	Dsig.Verifier.WordRowsCRun.constStage
-proof[unused-hypothesis]	Dsig.Verifier.WordRowsCRun.constStageL
-shape[constant-checker]	Dsig.Compiler.SlabMerge.noFns
-shape[constant-checker]	Dsig.Crypto.OpeningMask.noRows
-shape[constant-checker]	Dsig.Horn.Linear.noPre
-shape[constant-checker]	Dsig.Horn.Linear.stepPub
-shape[constant-checker]	Dsig.Piop.PointerLink.attackM
-shape[constant-checker]	Dsig.Spine.Circuit.falsifierPin
-shape[constant-checker]	Dsig.Verifier.ArxCConst.x0
-shape[constant-function]	Dsig.Compiler.RegionDescriptor.oneIns_lt
-shape[dead-quantifier]	Dsig.Compiler.RegionDescriptor.oneIns_lt
-shape[dead-quantifier]	Dsig.Verifier.WiringCRecord.itemWidthAt_hom
-shape[restates-premise]	Dsig.Spine.SlabOuterMask.GF4.all1
-shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_conj_extract
-shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_disguised_p_to_p
-shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_p_to_p
-shape[restates-premise]	Dsig.Verifier.UnifiedCDyn.At.eq
-shape[unlocated-collision]	Dsig.Crypto.ProofWorkpool.atomic_proof_exchange_fairness
+premise never established	Dsig.Automata.EncodingAwareNonExfil	unread
+premise never established	Dsig.Automata.FinTransducer.WF	unread
+premise never established	Dsig.Automata.Regex.Re.Respects	unread
+premise never established	Dsig.Bls12381.EndoG1	unread
+premise never established	Dsig.CallTree.Authorization.Authorized	unread
+premise never established	Dsig.CallTree.Authorization.viewColumns	unread
+premise never established	Dsig.Certs.RankedReasonsZk.WordAndRowSat	unread
+premise never established	Dsig.Compiler.Arx.Op.Short	unread
+premise never established	Dsig.Compiler.FutamuraSlabEmit.EnBounded	unread
+premise never established	Dsig.Compiler.HgTopoOrder	unread
+premise never established	Dsig.Compiler.PanCatenaWeld.BOp.IsWord	unread
+premise never established	Dsig.Compiler.PanCatenaWeld.PureExp.constsOk	unread
+premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.constsOk	unread
+premise never established	Dsig.Compiler.PanCatenaWeld.PureStmt.repsOk	unread
+premise never established	Dsig.Compiler.PanCatenaWeld.Region.wf	unread
+premise never established	Dsig.Compiler.ProofCellSound	unread
+premise never established	Dsig.Compiler.RegionDescriptor.BitsR	unread
+premise never established	Dsig.Compiler.SkewPass.Observable	to prove: of a pass; none is shown to have it
+premise never established	Dsig.Compiler.SkewPass.Realizable	to prove: of a pass; none is shown to have it
+premise never established	Dsig.Compiler.SlabCall.BlockOk	unread
+premise never established	Dsig.Compiler.SlabCall.Circuit.AndOnly	unread
+premise never established	Dsig.Compiler.SlabCall.Circuit.WF	unread
+premise never established	Dsig.Compiler.SlabCall.Codes.Ok	unread
+premise never established	Dsig.Compiler.SlabCall.FnOk	unread
+premise never established	Dsig.Compiler.SlabCall.Linked	unread
+premise never established	Dsig.Compiler.SlabCall.LinkedAll	unread
+premise never established	Dsig.Compiler.SlabCall.MainAll	unread
+premise never established	Dsig.Compiler.SlabCircuit.BlockRef.FitsU32	unread
+premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.Bounded	unread
+premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.FitsU32	unread
+premise never established	Dsig.Compiler.SlabCircuit.ShoutTableDecl.FitsU32	unread
+premise never established	Dsig.Compiler.SlabCircuit.SlabAndRow.FitsU32	unread
+premise never established	Dsig.Compiler.SlabCircuit.SlabLin.FitsU32	unread
+premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.Bounded	unread
+premise never established	Dsig.Compiler.SlabCircuit.SlabMul64Row.FitsU32	unread
+premise never established	Dsig.Compiler.SlabCircuit.UniformRowBlock.FitsU32	unread
+premise never established	Dsig.Compiler.SlabKey.Agrees	unread
+premise never established	Dsig.Compiler.SlabKey.CallForm.FitsU32	size
+premise never established	Dsig.Compiler.SlabKey.Key.FitsU32	size
+premise never established	Dsig.Compiler.SlabKey.Registry.Sound	unread
+premise never established	Dsig.Compiler.SlabKey.direct	unread
+premise never established	Dsig.Compiler.SlabKey.familyFits	size
+premise never established	Dsig.Compiler.SlabKey.portFits	size
+premise never established	Dsig.Compiler.SlabMemory.MemLayout.WF	unread
+premise never established	Dsig.Compiler.SlabPiopSound.SlotOf	unread
+premise never established	Dsig.Compiler.WRegion.Opt.Knows	unread
+premise never established	Dsig.Compiler.WRegion.RowsTo	unread
+premise never established	Dsig.Compiler.WRegion.Slab.Env.All	run
+premise never established	Dsig.Compiler.WRegion.Slab.Needs	run
+premise never established	Dsig.Compiler.WRegion.Slab.allOk	run
+premise never established	Dsig.ConcreteSecurity.ChainVerifies	unread
+premise never established	Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch	unread
+premise never established	Dsig.ConcreteSecurity.TweakableHashReduction	unread
+premise never established	Dsig.Crypto.AjtaiVerkleAndVolePsi.TreeValid	unread
+premise never established	Dsig.Crypto.BeltLatch.Covers	unread
+premise never established	Dsig.Crypto.BinaryGkrDovetail.holds	unread
+premise never established	Dsig.Crypto.BitzZkBridge.LeafHonest	unread
+premise never established	Dsig.Crypto.ConfTransferSound.Bit	unread
+premise never established	Dsig.Crypto.ConfTransferSound.Opens	unread
+premise never established	Dsig.Crypto.DualHashCombiner.BlockInjective	run
+premise never established	Dsig.Crypto.DualHashCombiner.BlockInverse	run
+premise never established	Dsig.Crypto.GaloisRingRlweFba.PoolTradeFeasible	unread
+premise never established	Dsig.Crypto.HiddenRun.NoMix	unread
+premise never established	Dsig.Crypto.HiddenRun.Shaped	unread
+premise never established	Dsig.Crypto.LaBinius71Reduction.Tier0Accepts	unread
+premise never established	Dsig.Crypto.LiftWhir.LineMutual	run
+premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.ModInfNormLe	unread
+premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpNormLe	unread
+premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpensMod	unread
+premise never established	Dsig.Crypto.OpeningMask.Solves	unread
+premise never established	Dsig.Crypto.OuterLabSound.HCommitMsg.shapeOk	unread
+premise never established	Dsig.Crypto.OuterLabSound.TCommitMsg.shapeOk	unread
+premise never established	Dsig.Crypto.Phi71LnpLiteZk.chal	unread
+premise never established	Dsig.Crypto.Phi71LnpLiteZk.longMod	unread
+premise never established	Dsig.Crypto.PikkuFoldSound.Opens	unread
+premise never established	Dsig.Crypto.PqSequentialBeacon.Broken	unread
+premise never established	Dsig.Crypto.QromSigAgg.QuorumWitnessValid	unread
+premise never established	Dsig.Crypto.QromSigAgg.StrictlyAscending	unread
+premise never established	Dsig.Crypto.SecGatedRelease.IsCertifiedRecon	unread
+premise never established	Dsig.Crypto.SecGatedRelease.IsCertifiedReconMod	unread
+premise never established	Dsig.Crypto.SecGatedRelease.SharingAccepts	unread
+premise never established	Dsig.Crypto.SmallWood.ExtractFail	unread
+premise never established	Dsig.Crypto.SmallWood.Wrong	unread
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.DisjointPadRow	unread
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.FLinear	unread
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling	unread
+premise never established	Dsig.Crypto.Whir.CodeBounds	to prove: of each shipped schedule's codes, from the list and mutual-agreement bounds that its regime cites
+premise never established	Dsig.Crypto.Whir.GoodFold	run
+premise never established	Dsig.Crypto.ZkBitPcs.Spans	unread
+premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat	unread
+premise never established	Dsig.Curves.Ed25519.Accepts	unread
+premise never established	Dsig.Curves.HashCircuit.Accepts	unread
+premise never established	Dsig.Curves.P256.GroupLaw	unread
+premise never established	Dsig.Curves.Secp256k1.GroupLaw	unread
+premise never established	Dsig.DarkCoord.DarkFbaSound.FeasibleRat	unread
+premise never established	Dsig.DarkCoord.Fba.BatchSpec	unread
+premise never established	Dsig.DarkCoord.Fba.FbaStmt.Canon	unread
+premise never established	Dsig.DarkCoord.Fba.OrderStmt.Canon	unread
+premise never established	Dsig.DarkCoord.Fba.OrdersOk	unread
+premise never established	Dsig.DarkCoord.SideAwareClearing.PlacesOK	unread
+premise never established	Dsig.Datalog.SccStratification.Reach	unread
+premise never established	Dsig.Datalog.before	unread
+premise never established	Dsig.Emit.Aes128Gcm.CtEncoded	unread
+premise never established	Dsig.Emit.Aes128Gcm.CtrIvEncoded	unread
+premise never established	Dsig.Emit.Aes128Gcm.DiscEncoded	unread
+premise never established	Dsig.Emit.Aes128Gcm.IvEncoded	unread
+premise never established	Dsig.Emit.Aes128Gcm.TagEncoded	unread
+premise never established	Dsig.Emit.Aes128Gcm.XbEncoded	unread
+premise never established	Dsig.Emit.MlDsa.PublicAHat	unread
+premise never established	Dsig.Emit.MlDsa.PublicAResidue	unread
+premise never established	Dsig.Emit.MlDsa.PublicMu	unread
+premise never established	Dsig.Emit.MlDsa.PublicT1	unread
+premise never established	Dsig.Emit.MlDsa.PublicT1Residue	unread
+premise never established	Dsig.Emit.P256.PubNum	unread
+premise never established	Dsig.Emit.SubtreeListValidOn	unread
+premise never established	Dsig.Emit.SubtreeValidOn	unread
+premise never established	Dsig.Horn.Parity.ParityWin	unread
+premise never established	Dsig.Hypergraph.MuxBool	unread
+premise never established	Dsig.Hypergraph.Weld.IsBit	unread
+premise never established	Dsig.Hypergraph.Weld.On	unread
+premise never established	Dsig.Hypergraph.Weld.PubOk	unread
+premise never established	Dsig.Hypergraph.Weld.SeenOk	unread
+premise never established	Dsig.Infer.SingleHop.Params.NoWrap	unread
+premise never established	Dsig.Infer.SingleHop.Rounds	unread
+premise never established	Dsig.Infer.SingleHop.Runs	unread
+premise never established	Dsig.Infer.StepClaim.holds	unread
+premise never established	Dsig.Infer.linked	unread
+premise never established	Dsig.LastProof.Cols	run
+premise never established	Dsig.LastProof.IsChain	unread
+premise never established	Dsig.LastProof.WiredOn	to prove: from an accepted last proof
+premise never established	Dsig.Piop.Batch.Disjoint	unread
+premise never established	Dsig.Piop.KeccakGkrRound.productOk	unread
+premise never established	Dsig.Piop.MemRuns.MOp.Inj	unread
+premise never established	Dsig.Piop.MemRuns.RunRec.KeyInj	unread
+premise never established	Dsig.Piop.PointerLink.NonZero	unread
+premise never established	Dsig.Piop.PointerLink.One.AllOneHot	unread
+premise never established	Dsig.Piop.PointerLink.One.V.Accepts	unread
+premise never established	Dsig.Piop.PointerLink.One.V.ChkH	unread
+premise never established	Dsig.Piop.PointerLink.One.V.ChkI	unread
+premise never established	Dsig.Piop.PointerLink.One.V.ChkP	unread
+premise never established	Dsig.Piop.PointerLink.One.V.ChkR	unread
+premise never established	Dsig.Piop.PointerLink.One.V.ChkS	unread
+premise never established	Dsig.Piop.PointerLink.One.V.ChkT	unread
+premise never established	Dsig.Piop.PointerLink.One.V.ClaimsHold	unread
+premise never established	Dsig.Piop.Router.DigitsRegular	unread
+premise never established	Dsig.Piop.Twist.Shared.SInst.TGood	unread
+premise never established	Dsig.Piop.Twist.Shared.SInst.TR	unread
+premise never established	Dsig.Piop.Twist.Shared.SInst.TU	unread
+premise never established	Dsig.Piop.Twist.Wide.V.OrthLOk	unread
+premise never established	Dsig.Piop.Twist.Wide.V.WordsOk	unread
+premise never established	Dsig.Piop.Twist.Wide.WData.Good	unread
+premise never established	Dsig.Piop.ZkSound.SliceInvOk	unread
+premise never established	Dsig.Policy.StatefulGuardrail.Policy.WF	unread
+premise never established	Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable	unread
+premise never established	Dsig.Sheetpan.FftSound.Placed	unread
+premise never established	Dsig.Sheetpan.FftSound.Recorded	unread
+premise never established	Dsig.Sheetpan.Piece.Holds	unread
+premise never established	Dsig.Sheetpan.Piece.Linked	unread
+premise never established	Dsig.Sidecar.Bls.Received	unread
+premise never established	Dsig.Sidecar.Bls.TableLinked	unread
+premise never established	Dsig.Sidecar.Compile.AllChecks	unread
+premise never established	Dsig.Sidecar.Compile.Ctx	unread
+premise never established	Dsig.Sidecar.Compile.OneInv	unread
+premise never established	Dsig.Sidecar.Ed25519SlotLink.CopyPlaced	unread
+premise never established	Dsig.Sidecar.Link.Linked	unread
+premise never established	Dsig.Sidecar.Link.Pinned	unread
+premise never established	Dsig.Sidecar.ParityLinkSound.SecpPlaced	unread
+premise never established	Dsig.Sidecar.PubPinned	unread
+premise never established	Dsig.Sidecar.SuccinctChain.ChainBlock.Ok	unread
+premise never established	Dsig.Sidecar.TwoField.Agree	unread
+premise never established	Dsig.Spine.BinPcsPaths.CollisionAmong	unread
+premise never established	Dsig.Spine.CarriedMatrixClaim.PublicMatrixClaim.Holds	unread
+premise never established	Dsig.Spine.FiatShamir.Strategy.Within	unread
+premise never established	Dsig.Spine.FiatShamirChain.Strategy.Within	unread
+premise never established	Dsig.Spine.IntMulSound.Plan.FitsQ	unread
+premise never established	Dsig.Spine.IntMulSound.Plan.LevelOK	unread
+premise never established	Dsig.Spine.OpeningFs.FalseFor	unread
+premise never established	Dsig.Spine.OpeningFs.ListDecodes	unread
+premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir	unread
+premise never established	Dsig.Spine.OpeningIop.BindsTo	unread
+premise never established	Dsig.Spine.OpeningIop.StagesAre	unread
+premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ReceiptBatchOk	unread
+premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit	unread
+premise never established	Dsig.Spine.UniformZkVerifySound.DataRegionPlan	unread
+premise never established	Dsig.Spine.UniformZkVerifySound.Zku1ClaimBinding	unread
+premise never established	Dsig.Tactics.AxiomAudit.UndocumentedExternalRel	meant
+premise never established	Dsig.Verifier.ArxCEnd.Inv	unread
+premise never established	Dsig.Verifier.ArxCSlotRel.MulAdviceOk	unread
+premise never established	Dsig.Verifier.ClaimBatchSpec.Placed.WF	unread
+premise never established	Dsig.Verifier.FlatCHidEnd.Calls	trust: Rust's operations under the compiled hiding verifier
+premise never established	Dsig.Verifier.FlatCHidEnd.OpsSound	trust: Rust's operations under the compiled hiding verifier
+premise never established	Dsig.Verifier.FlatCHidEnd.ReceiverSound	trust: Rust's operations under the compiled hiding verifier
+premise never established	Dsig.Verifier.FlatCHidEnd.RunSound	trust: Rust's operations under the compiled hiding verifier
+premise never established	Dsig.Verifier.FlatCModel.Accepts	unread
+premise never established	Dsig.Verifier.FlatCSound.BatchCounted	unread
+premise never established	Dsig.Verifier.FlatCSound.RunCounted	unread
+premise never established	Dsig.Verifier.FlatCStmt.BindingIs	unread
+premise never established	Dsig.Verifier.HidArena.Prod	trust: Rust's operations under the compiled hiding verifier
+premise never established	Dsig.Verifier.HidArena.Zero	trust: Rust's operations under the compiled hiding verifier
+premise never established	Dsig.Verifier.IntMulCEnd.Inv	unread
+premise never established	Dsig.Verifier.LeafLay.TranscriptHolds	unread
+premise never established	Dsig.Verifier.SealCEnd.Inv	run
+premise never established	Dsig.Verifier.SealCModel.WordsOk	unread
+premise never established	Dsig.Verifier.SlbcCheckCSound.CallKind.Fits	unread
+premise never established	Dsig.Verifier.SlbcCheckCSound.FamFit	unread
+premise never established	Dsig.Verifier.SlbcCheckCSound.KindsFit	unread
+premise never established	Dsig.Verifier.SlbcCheckCSound.OpFits	unread
+premise never established	Dsig.Verifier.SlbcCheckCSound.ProgFits	unread
+premise never established	Dsig.Verifier.SlbcCheckCSound.RunFits	unread
+premise never established	Dsig.Verifier.WhirCModel.CommitsAt	run
+premise never established	Dsig.Verifier.WhirCModel.OpensCmp	to prove: that a round's word is what was opened, by the extraction from the tree
+premise never established	Dsig.Verifier.WhirCModel.OpensWhole	to prove: that a round's word is what was opened, by the extraction from the tree
+premise never established	Dsig.Verifier.WiringCEncode.EncOk	unread
+premise never established	Dsig.Verifier.WiringCover.Layout.ok	unread
+premise never established	Dsig.Verifier.WiringSpec.Wiring.ok	unread
+proof[unused-hypothesis]	Dsig.Compiler.RegionDescriptor.bit_and_finish	excess
+proof[unused-hypothesis]	Dsig.Compiler.SlabIntMulCop.intMul_holds_of_relation	excess
+proof[unused-hypothesis]	Dsig.Curves.FieldProg.relocReg_getD	excess
+proof[unused-hypothesis]	Dsig.Curves.WordProg.relocReg_getD	excess
+proof[unused-hypothesis]	Dsig.DarkCoord.R1csBuilder.u32ToLeBytes_eq_bitsToLeBytes	excess
+proof[unused-hypothesis]	Dsig.Emit.MlDsa.he_live	excess
+proof[unused-hypothesis]	Dsig.Emit.MlDsa.laneBit_xorStep	excess
+proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.E_pub	excess
+proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.ec_flags	excess
+proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.key_ne	excess
+proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.key_rep	excess
+proof[unused-hypothesis]	Dsig.Emit.P256.ECfg.val_digits	excess
+proof[unused-hypothesis]	Dsig.Hypergraph.Weld.armActs_sound	excess
+proof[unused-hypothesis]	Dsig.Hypergraph.Weld.muxW_sound	excess
+proof[unused-hypothesis]	Dsig.Piop.Twist.OneBit.run3Rs_eq	excess
+proof[unused-hypothesis]	Dsig.Piop.Twist.Shared.MemPort.keyOk_of	excess
+proof[unused-hypothesis]	Dsig.Piop.Twist.Shared.SInst.mirL_defect	excess
+proof[unused-hypothesis]	Dsig.Piop.Twist.Shared.V.tuples_split	excess
+proof[unused-hypothesis]	Dsig.Piop.Twist.Wide.V.run3Rs_eq	excess
+proof[unused-hypothesis]	Dsig.Piop.Twist.Wide.V.wclaimRs_eq	excess
+proof[unused-hypothesis]	Dsig.Verifier.BinPcsCFold.foldGo_step	excess
+proof[unused-hypothesis]	Dsig.Verifier.BinPcsCStages.foldsGo_model	excess
+proof[unused-hypothesis]	Dsig.Verifier.BinPcsCWcLoops.wcTerms_model	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.bT25_ok	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.leafPt1_eq	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.len22	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.reads22	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhase.rmv_length	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.bitSc_runs	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.pow_runs	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.segOut_runs	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.segSc_runs	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.split_runs	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitPhaseRun.target_runs	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.bT16_d	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.bT16_len	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.bT17_ok	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.rwv_length	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCBitRun.thv_length	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColPhase.cT5_d	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColPhase.frobCheck_eq	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColPhase.step4_runs	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.cT6_ok	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.lpN_bd	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.r2v_length	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.sb0_eq	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCColRun.twistPos_eq	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCOmegaRun.prodOf_kOff	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCOmegaRun.runBits_at	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCOmegaRun.runOff_at	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.J_g	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.K_g	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.prodOf_lt	excess
+proof[unused-hypothesis]	Dsig.Verifier.IntMulCWords.treesOf_false	excess
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.at_arxFams	excess
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.at_arxOuts1	excess
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.mod_split	excess
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.ofNat_add_lit	excess
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.portW_shift	excess
+proof[unused-hypothesis]	Dsig.Verifier.SlbcCheckCSound.posHdrO	excess
+proof[unused-hypothesis]	Dsig.Verifier.WhirCModel.openCheck_model	excess
+proof[unused-hypothesis]	Dsig.Verifier.WhirCModel.shiftTerms_model	excess
+proof[unused-hypothesis]	Dsig.Verifier.WordRowsCRun.constStage	excess
+proof[unused-hypothesis]	Dsig.Verifier.WordRowsCRun.constStageL	excess
+shape[constant-checker]	Dsig.Compiler.SlabMerge.noFns	unread
+shape[constant-checker]	Dsig.Crypto.OpeningMask.noRows	unread
+shape[constant-checker]	Dsig.Horn.Linear.noPre	unread
+shape[constant-checker]	Dsig.Horn.Linear.stepPub	unread
+shape[constant-checker]	Dsig.Piop.PointerLink.attackM	unread
+shape[constant-checker]	Dsig.Spine.Circuit.falsifierPin	unread
+shape[constant-checker]	Dsig.Verifier.ArxCConst.x0	unread
+shape[constant-function]	Dsig.Compiler.RegionDescriptor.oneIns_lt	unread
+shape[dead-quantifier]	Dsig.Compiler.RegionDescriptor.oneIns_lt	unread
+shape[dead-quantifier]	Dsig.Verifier.WiringCRecord.itemWidthAt_hom	unread
+shape[restates-premise]	Dsig.Spine.SlabOuterMask.GF4.all1	unread
+shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_conj_extract	meant
+shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_disguised_p_to_p	meant
+shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_p_to_p	meant
+shape[restates-premise]	Dsig.Verifier.UnifiedCDyn.At.eq	unread
+shape[unlocated-collision]	Dsig.Crypto.ProofWorkpool.atomic_proof_exchange_fairness	vacuous

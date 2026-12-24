@@ -921,3 +921,4 @@ closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::a_market_settles_
 private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture
 closed-by-proofs	dsig-slab	lib	-	intmul::tests::a_mask_for_the_wider intmul::tests::the_transparent_shape	light	-	-
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::fission_child::	light	-	--nocapture
+lean-known-answers	dsig-piop	test:lean_known_answers	-	-	heavy	DSIG_KATS=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsig-kats LEAN_NUM_THREADS=6	--ignored --nocapture
