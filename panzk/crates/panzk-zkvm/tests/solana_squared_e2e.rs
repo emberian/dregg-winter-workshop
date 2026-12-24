@@ -933,7 +933,9 @@ fn deposit_batch_settle_withdraw() {
     let tokens = |k: &Address| n.state.accounts.get(&solana_key(k)).unwrap().unwrap().holds()[1];
     assert_eq!((tokens(&ata(&u.alice)), tokens(&ata(&u.bob))), ((USD, 750), (USD, 250)));
     let v = n.state.accounts.get(&cell).unwrap().unwrap().as_vk().unwrap().clone();
-    assert_eq!((v.vk, v.floor, v.commitment, v.nonce), (keys[1], Some(floor), cell_commitment(616), 3));
+    // A leg, a change of key at its nonce 1, which begins the next generation of one-time keys, and a leg.
+    let nonce = dsig_solana_wire::ledger_run::next_first(1).unwrap() + 1;
+    assert_eq!((v.vk, v.floor, v.commitment, v.nonce), (keys[1], Some(floor), cell_commitment(616), nonce));
     // Lamports are the vault's, one for one, here and in the child, whose vault is its parent's port.
     assert_eq!((n.state.supply(NATIVE), net(&n.state.vault, NATIVE)), (9_300_000, 9_300_000));
     assert_eq!((c.state.supply(NATIVE), net(&c.state.vault, NATIVE), port(&n, &CHILD)), (380_000, 380_000, 380_000));
