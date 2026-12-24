@@ -186,6 +186,20 @@ fn a_changed_word_is_refused_where_it_is_read() {
         assert_eq!(check(&other, book, &words, u64::MAX).expect_err("a key of another header"), (machine::PROGRAM, Refused::Program));
     }
     assert!(machine::written_from(&key) > 400 && machine::written_from(&key) < header);
+    // The claim batch's count and the values of its claims are none of a proof's words: the check lays them where the transcript
+    // absorbs them, which is as many words more than a proof has. A proof that has them there is none of this key's, and under a
+    // key that lays another count the transcript is another.
+    let (t, laid) = p.absorbed().unwrap();
+    let all: Vec<u64> = t.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).collect();
+    assert_eq!((laid.len(), all.len()), (1 + BinExt192::WORDS * all[laid.start] as usize, absorbed + laid.len()));
+    let with: Vec<u64> = all.iter().chain(&words[absorbed..]).copied().collect();
+    assert!(check(&key, book, &with, u64::MAX).is_err());
+    let turns = key[machine::k::TURNS] as usize;
+    let lays = (turns..turns + key[machine::k::TURNS + 1] as usize).find(|i| key[*i] & machine::LAID_TURN != 0).expect("a turn that absorbs laid words");
+    assert_eq!(key[lays + 1], all[laid.start]);
+    let mut other = key.clone();
+    other[lays + 1] ^= 1;
+    assert_eq!(check(&other, book, &words, u64::MAX).expect_err("a key that lays another count"), (machine::PROGRAM, Refused::Program));
     // Everything the prover sends before the queries: rounds, values and links of each coprocessor, the claim batch, the opening's
     // sum-check and its final polynomial's low half. A root of an inner tree is absorbed there too and is the trees' to check.
     let roots: Vec<usize> = (1..key[machine::k::STAGES] as usize).map(|s| key[machine::k::STAGE_ROOTS + s] as usize).collect();

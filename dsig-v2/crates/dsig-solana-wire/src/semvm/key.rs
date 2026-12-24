@@ -11,11 +11,18 @@
 //! Some steps of Lean's program are together one structured operation (`TransparentVm.Mark`): the key has it as one instruction,
 //! which the machine runs as a loop. The rows of the circuits such a loop runs over are in a [`book`] of their own, which the keys of
 //! all rooms of one program name by its digest. The comparison is with the steps, so a mark is a hint and nothing is trusted to it.
+//!
+//! Lean names the absorbed words that a check lays instead of reading them from a proof: the claim batch's count and the values of its
+//! claims, each of which a run before it exported (`PanZk.Zkvm.TransparentClosingLaid`: on what the programs accept, to lay them
+//! changes no word). A proof has none of those words. [`read`] gives the programs as they read a proof without them: a read of a laid
+//! value is a read of the exported one (`Laid.extAt_over`), the check of the count is none (`Laid.over_first`), and every word after
+//! them is as many places earlier. The key lays them where the transcript absorbs them ([`machine::op::LAID`]), and the comparison
+//! is also of what it lays with what the runs export.
 
 use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::{String, ToString}, vec, vec::Vec};
 
 use super::graph::{E, Graph, Id, Kind, Loop, Node, ONE, ZERO, add, gf64_inv, gf64_mul, mul, shrink};
-use super::machine::{self, BOOK_MAGIC, CONST, KEY_MAGIC, LIMBS, MAX_STAGES, NONE, STATEMENT_WORDS, c, from_tower, k, op, state_words, to_tower, varies};
+use super::machine::{self, BOOK_MAGIC, CONST, KEY_MAGIC, LAID_TURN, LIMBS, MAX_STAGES, NONE, STATEMENT_WORDS, c, from_tower, k, op, state_words, to_tower, varies};
 use core::cell::RefCell;
 use crate::keccak::{HostKeccak256, Keccak256Oracle};
 
@@ -71,6 +78,8 @@ enum Op {
     Mul(u32, u32),
     Zero(u32),
     Word(u32, u64),
+    /// No check: where Lean's program checks a word that the check lays.
+    None,
 }
 
 /// A computation that occurs more than once, apart from where: its operations read the transcript from its own first words on, in the
@@ -155,6 +164,28 @@ impl Reader<'_> {
 struct Programs {
     steps: Vec<Step>,
     statement: Vec<[u32; 3]>,
+    laid: Laid,
+}
+
+/// The absorbed words a check lays (Lean `TransparentClosingLaid.Laid`): where the first would be, the word that it is, and of each
+/// value after it the exports word it starts at.
+struct Laid {
+    first: u32,
+    word: u64,
+    values: Vec<u32>,
+}
+
+impl Laid {
+    /// How many words they are.
+    fn len(&self) -> u32 {
+        1 + D * self.values.len() as u32
+    }
+}
+
+/// The laid words of `r`, as Lean numbers the absorbed words.
+fn laid(r: &mut Reader<'_>) -> Made<Laid> {
+    let (first, word) = (r.u32()?, r.u64()?);
+    Ok(Laid { first, word, values: (0..r.u32()?).map(|_| r.u32()).collect::<Made<_>>()? })
 }
 
 /// Words of a field value.
@@ -243,7 +274,37 @@ fn read(b: &[u8], header: usize, statement: usize) -> Made<Programs> {
     }
     words.iter_mut().for_each(|w| w[0] = w[0] - first + 4 + statement as u32);
     let statement = words;
-    if r.0.is_empty() { Ok(Programs { steps, statement }) } else { Err("words after the programs".into()) }
+    // The programs as they read a proof that has not the laid words.
+    let mut laid = laid(&mut r)?;
+    laid.first = laid.first.checked_sub(start).ok_or("laid words in the header")? + header as u32;
+    let (from, to) = (laid.first, laid.first + laid.len());
+    let after = |at: u32, n: u32| match at {
+        at if at + n <= from => Ok(at),
+        at if at >= to => Ok(at - (to - from)),
+        _ => Err("a program reads a laid word as another".to_string()),
+    };
+    if statement.iter().any(|w| w[1] >= from) {
+        return Err("the wiring is after the laid words".into());
+    }
+    for s in &mut steps {
+        // A run ends where the next starts: the one before the laid words, at them.
+        s.last = after(s.last, 0)?;
+        for o in &mut s.ops {
+            match o {
+                Op::Word(at, w) if *at == from => {
+                    if *w != laid.word {
+                        return Err("the laid word is another than the one checked".into());
+                    }
+                    *o = Op::None;
+                }
+                Op::Input(0, at) if (from + 1..to).contains(at) && (*at - from - 1) % D == 0 => *o = Op::Input(2, laid.values[((*at - from - 1) / D) as usize]),
+                Op::Input(0, at) => *at = after(*at, D)?,
+                Op::Word(at, _) => *at = after(*at, 1)?,
+                _ => {}
+            }
+        }
+    }
+    if r.0.is_empty() { Ok(Programs { steps, statement, laid }) } else { Err("words after the programs".into()) }
 }
 
 impl Programs {
@@ -263,6 +324,8 @@ pub enum Check {
     Grind(usize, u32),
     /// Not a check: what an operation of its own left.
     Made(E),
+    /// Not a check: a value the program lays for the transcript, in the tower basis.
+    Laid(E),
 }
 
 /// A program as a graph, and what it checks.
@@ -296,7 +359,7 @@ struct Segment {
 
 /// How many values `ops` make.
 fn made(ops: &[Op]) -> usize {
-    ops.iter().filter(|o| !matches!(o, Op::Zero(_) | Op::Word(..))).count()
+    ops.iter().filter(|o| !matches!(o, Op::Zero(_) | Op::Word(..) | Op::None)).count()
 }
 
 /// The first words of the transcript that `ops` read, absorbed and drawn.
@@ -320,7 +383,7 @@ impl Body {
                 Some(match o {
                     Op::Input(0, at) => Op::Input(0, at - a),
                     Op::Input(1, at) => Op::Input(1, drawn.get(at)? - d),
-                    Op::Input(..) | Op::Word(..) => return None,
+                    Op::Input(..) | Op::Word(..) | Op::None => return None,
                     Op::Const(c) => Op::Const(*c),
                     Op::Lin(c, t) => Op::Lin(*c, t.iter().map(|(x, k)| Some((name(x)?, *k))).collect::<Option<_>>()?),
                     Op::Mul(x, y) => Op::Mul(name(x)?, name(y)?),
@@ -559,6 +622,7 @@ impl Checks {
                     self.words.push((*at, *w));
                     continue;
                 }
+                (Op::None, _) => continue,
             };
             v.push(x);
         }
@@ -1227,6 +1291,8 @@ enum Ins {
     /// So many values from a word on, into as many registers.
     Absorbed(u32, u32, u32),
     Drawn(u32, u32, u32),
+    /// Absorbed values that the transcript has not taken when they are read.
+    Written(u32, u32, u32),
     Sum { dst: Option<u32>, terms: Vec<Operand>, products: Vec<(Vec<Operand>, Vec<Operand>)>, scaled: Vec<(u16, Operand)> },
     Select(u32, u32, Vec<(u8, Operand)>),
     Word(u32, u64),
@@ -1285,6 +1351,8 @@ struct Writer<'a> {
     blocks: Vec<u32>,
     /// The values of the transcript the program reads by themselves, absorbed and drawn, each with the turn it is there after.
     words: [BTreeMap<u32, usize>; 2],
+    /// The turn whose own absorbed words are read before it runs: the one that absorbs what is being laid.
+    early: Option<usize>,
 }
 
 /// Terms and products an operation has at most, so that it fits a transaction many times over.
@@ -1335,7 +1403,21 @@ impl<'a> Writer<'a> {
             used,
             blocks: Vec::new(),
             words,
+            early: None,
         }
+    }
+
+    /// Lay `values` for the turn `turn`, which absorbs them after the words of the proof it absorbs: those are read as they are
+    /// written, since the transcript takes them and the laid ones at once.
+    fn laid(&mut self, values: &[Id], turn: usize) -> Made<()> {
+        self.early = Some(turn);
+        let at = values.iter().map(|x| self.value(*x)).collect::<Made<Vec<_>>>();
+        self.early = None;
+        let at = at?;
+        let n = at.len() as u32;
+        let dst = self.block(n);
+        self.code.push(Ins::Loop(op::LAID, 0, dst, n, [Unit::Is(n)].into_iter().chain(at.into_iter().map(Unit::At)).collect()));
+        Ok(())
     }
 
     /// The last words of the transcript that each value reads, absorbed and drawn. The values the opening's own operations read are
@@ -1581,7 +1663,11 @@ impl<'a> Writer<'a> {
         let ids: Vec<Id> = (0..200).take_while(there).map(|i| self.g.ids[&node(i)]).take_while(|x| !self.at.contains_key(x)).collect();
         let n = ids.len() as u32;
         let dst = self.block(n);
-        self.code.push(if stream == 0 { Ins::Absorbed(dst, at, n) } else { Ins::Drawn(dst, at, n) });
+        self.code.push(match stream {
+            0 if self.early == Some(turn) => Ins::Written(dst, at, n),
+            0 => Ins::Absorbed(dst, at, n),
+            _ => Ins::Drawn(dst, at, n),
+        });
         ids.into_iter().enumerate().for_each(|(i, x)| {
             self.at.insert(x, dst + i as u32);
         });
@@ -1808,7 +1894,7 @@ impl Ins {
     /// The registers it writes: the first, and how many.
     fn dst(&self) -> Option<(u32, u32)> {
         match self {
-            Ins::Absorbed(d, _, n) | Ins::Drawn(d, _, n) | Ins::Loop(_, _, d, n, _) => Some((*d, *n)),
+            Ins::Absorbed(d, _, n) | Ins::Drawn(d, _, n) | Ins::Written(d, _, n) | Ins::Loop(_, _, d, n, _) => Some((*d, *n)),
             Ins::Select(d, ..) | Ins::Ring(d, ..) | Ins::Frob(d, ..) => Some((*d, 1)),
             Ins::Sum { dst, .. } => dst.map(|d| (d, 1)),
             _ => None,
@@ -1902,6 +1988,7 @@ fn encode(code: &[Ins], given: u32, first: u32, starts: &[u16], end: u8) -> Made
         match x {
             Ins::Absorbed(_, at, n) => out.extend([op::ABSORBED as u16 | (*n as u16) << 8, dst, short(*at)?]),
             Ins::Drawn(_, at, n) => out.extend([op::DRAWN as u16 | (*n as u16) << 8, dst, short(*at)?]),
+            Ins::Written(_, at, n) => out.extend([op::WRITTEN as u16 | (*n as u16) << 8, dst, short(*at)?]),
             Ins::Loop(o, small, ..) => {
                 out.extend([*o as u16 | (*small as u16) << 8, dst]);
                 out.extend(units);
@@ -1953,19 +2040,31 @@ fn encode(code: &[Ins], given: u32, first: u32, starts: &[u16], end: u8) -> Made
 }
 
 /// The transcript as turns of words absorbed and then drawn, and which drawn word each of the duplex's drawn-stream offsets is
-/// (`TransparentVm.Cursor`), for Lean's programs.
-fn turns(events: &[Event]) -> (Vec<[u64; 2]>, BTreeMap<u32, u32>) {
+/// (`TransparentVm.Cursor`), for Lean's programs. The absorbed words `laid`, from the first to one past the last, are none of a proof's:
+/// they are the last their turn absorbs, and which turn that is, is the third thing returned.
+fn turns(events: &[Event], laid: Option<(u32, u32)>) -> Made<(Vec<[u64; 2]>, BTreeMap<u32, u32>, Option<usize>)> {
     let (mut turns, mut map): (Vec<[u64; 2]>, _) = (Vec::new(), BTreeMap::new());
     let (mut blocks, mut place, mut drawn) = (0, None, 0);
     let (mut pending, mut open) = (0, false);
+    let (mut absorbed, mut lays, mut turn) = (0, false, None);
     for e in events {
         match e {
             Event::Absorb => {
-                pending += 1;
+                if laid.is_some_and(|(from, to)| (from..to).contains(&absorbed)) {
+                    lays = true;
+                } else if lays {
+                    return Err("a turn absorbs words of the proof after laid ones".into());
+                } else {
+                    pending += 1;
+                }
+                absorbed += 1;
                 (place, open) = (None, false);
             }
             Event::Draw => {
                 if !open {
+                    if core::mem::take(&mut lays) {
+                        turn = Some(turns.len());
+                    }
                     turns.push([core::mem::take(&mut pending), 0]);
                     open = true;
                 }
@@ -1982,6 +2081,9 @@ fn turns(events: &[Event]) -> (Vec<[u64; 2]>, BTreeMap<u32, u32>) {
                 drawn += 1;
             }
             Event::Align => {
+                if lays {
+                    return Err("laid words that no draw follows".into());
+                }
                 if open || pending != 0 {
                     turns.push([core::mem::take(&mut pending), 0]);
                 }
@@ -1989,12 +2091,20 @@ fn turns(events: &[Event]) -> (Vec<[u64; 2]>, BTreeMap<u32, u32>) {
             }
         }
     }
-    (turns, map)
+    if lays || laid.is_some_and(|(from, to)| from < to) != turn.is_some() {
+        return Err("laid words that the transcript does not absorb".into());
+    }
+    Ok((turns, map, turn))
 }
 
-/// The turns as the key has them: the words absorbed, the words drawn, and how many turns in a row are so.
-pub fn packed(turns: &[[u64; 2]]) -> Vec<u64> {
-    turns.chunk_by(|a, b| a == b).map(|t| t[0][0] | t[0][1] << 16 | (t.len() as u64) << 32).collect()
+/// The turns as the key has them: the words of the proof absorbed, the words drawn, and how many turns in a row are so. The turn
+/// `laid` is by itself, marked, and followed by its word: the first that the check lays for it.
+pub fn packed(turns: &[[u64; 2]], laid: Option<(usize, u64)>) -> Vec<u64> {
+    let runs = |t: &[[u64; 2]]| t.chunk_by(|a, b| a == b).map(|t| t[0][0] | t[0][1] << 16 | (t.len() as u64) << 32).collect::<Vec<_>>();
+    match laid {
+        None => runs(turns),
+        Some((i, word)) => [runs(&turns[..i]), vec![turns[i][0] | turns[i][1] << 16 | 1 << 32 | LAID_TURN, word], runs(&turns[i + 1..])].concat(),
+    }
 }
 
 fn tower(x: &E) -> E {
@@ -2067,18 +2177,22 @@ enum Item {
     Grind(u32, u32),
     /// The check that the `i`-th of the values checked is zero.
     Zero(usize),
+    /// What the check lays, for the turn that absorbs it.
+    Laid(usize),
 }
 
 /// The key of a form.
 pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     let o = &form.opening;
     let programs = read(form.programs, form.header.len(), form.statement)?;
-    let (turns, drawn) = turns(form.events);
-    let absorbed = form.events.iter().filter(|e| **e == Event::Absorb).count();
+    // The events are of a transcript, which absorbs the laid words; a proof and the programs as read have none of them.
+    let lays = &programs.laid;
+    let (turns, drawn, laid_turn) = turns(form.events, Some((lays.first, lays.first + lays.len())))?;
+    let absorbed = form.events.iter().filter(|e| **e == Event::Absorb).count() - lays.len() as usize;
     let draws = form.events.iter().filter(|e| **e == Event::Draw).count();
     // The drawn words the opening starts at: past the align before it.
     let start = form.events.iter().position(|e| *e == Event::Align).ok_or("the opening does not start aligned")?;
-    let before = |k: Event| form.events[..start].iter().filter(|e| **e == k).count() as u32;
+    let before = |k: Event| form.events[..start].iter().filter(|e| **e == k).count() as u32 - if k == Event::Absorb { lays.len() } else { 0 };
     let parts = Parts::of(&programs, entries(form.book)?, &drawn);
     let (mut checks, exports) = assemble(&programs, &drawn, Some(&parts))?;
     if programs.steps.iter().map(|s| s.last).max() != Some(before(Event::Absorb)) {
@@ -2097,11 +2211,14 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     if (at as usize, draw as usize) != (absorbed, draws) {
         return Err(format!("the opening absorbs up to {at} of {absorbed} and draws up to {draw} of {draws}"));
     }
-    // Smaller, the values the two operations of their own read among the roots.
-    let roots: Vec<Id> = checks.zero.iter().copied().chain([places.alpha]).chain(places.z.iter().copied()).chain(places.r.iter().copied()).collect();
+    // What is laid: each value as the run that exports it has it.
+    let laid = lays.values.iter().map(|at| exports.get(at).copied().ok_or("a laid value that nothing exports".to_string())).collect::<Made<Vec<Id>>>()?;
+    // Smaller, the values the two operations of their own read among the roots, and the laid ones.
+    let roots: Vec<Id> = checks.zero.iter().copied().chain([places.alpha]).chain(places.z.iter().copied()).chain(places.r.iter().copied()).chain(laid).collect();
     let (g, roots) = shrink(Graph { nodes: checks.g.nodes.clone(), ..Graph::default() }, roots);
     let (zero, rest) = roots.split_at(checks.zero.len());
     let n = places.z.len();
+    let (rest, laid) = rest.split_at(1 + n + places.r.len());
     // Each check where the transcript first has every word it reads: after the turn that takes or draws the last of them. A check
     // is written in that order, so the program runs beside the transcript, and the transcript beside the words as they are written.
     let ends: Vec<(u32, u32)> = turns
@@ -2122,9 +2239,19 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     let first = shared.frame;
     let mut w = Writer::new(&g, &roots, &mut shared, &turn, (0, 0));
     (w.alpha, w.lanes, w.z, w.r) = (rest[0], places.lanes, rest[1..1 + n].to_vec(), rest[1 + n..].to_vec());
-    let reads = w.last_reads(rest, zero);
+    let reads = w.last_reads(&[rest, laid].concat(), zero);
     let same: Vec<_> = programs.statement.iter().map(|s| (s[0], s[1])).collect();
     let mut items: Vec<(usize, Item)> = Vec::new();
+    // What is laid comes before everything else its turn brings, and is of what the transcript has by then: the words drawn before
+    // the turn, and the words absorbed up to those the turn itself absorbs of the proof, which no loop reads for it.
+    if let Some(t) = laid_turn {
+        let had = if t == 0 { (0, 0) } else { ends[t - 1] };
+        let late = |x: Id| reads[x as usize].0 > ends[t].0 || reads[x as usize].1 > had.1;
+        if laid.iter().any(|x| late(*x)) || g.order(laid).into_iter().any(|x| matches!(g.get(x), Node::Loop(_)) && reads[x as usize].0 > had.0) {
+            return Err("a laid value of words its turn does not have".into());
+        }
+        items.push((t, Item::Laid(t)));
+    }
     items.extend(checks.words.iter().map(|(at, x)| (turn((at + 1, 0)), Item::Word(*at, *x))));
     items.extend(same.iter().map(|(a, b)| (turn(((*a).max(*b) + 1, 0)), Item::Same(*a, *b))));
     items.push((turn((0, places.grind as u32 + 1)), Item::Grind(places.grind as u32, o.grinding)));
@@ -2138,6 +2265,7 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
             Item::Zero(i) => {
                 w.check(zero[i], i)?;
             }
+            Item::Laid(t) => w.laid(laid, t)?,
         }
     }
     let (code, order) = (core::mem::take(&mut w.code), core::mem::take(&mut w.order));
@@ -2192,7 +2320,7 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
         if free { 0 } else { *x }
     });
     table(&mut key, k::HEADER_AT, header.collect());
-    let turns = packed(&turns);
+    let turns = packed(&turns, laid_turn.map(|t| (t, lays.word)));
     key[k::TURNS + 1] = turns.len() as u64;
     table(&mut key, k::TURNS, turns);
     let mut consts = vec![ZERO; shared.consts.len()];
@@ -2215,7 +2343,7 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
             Item::Word(at, x) => Some(Check::Word(at as usize, x)),
             Item::Same(a, b) => Some(Check::Same(a as usize, b as usize)),
             Item::Grind(at, bits) => Some(Check::Grind(at as usize, bits)),
-            Item::Zero(_) => None,
+            Item::Zero(_) | Item::Laid(_) => None,
         })
         .collect();
     compare(&key, form.book, &programs, &drawn, (&raw.g, &raw.zero), lean, &words, &order)?;
@@ -2281,17 +2409,24 @@ fn compare(key: &[u64], book: &[u64], p: &Programs, drawn: &BTreeMap<u32, u32>, 
                             want.push(v[*a as usize]);
                         }
                     }
-                    Op::Word(..) => {}
+                    Op::Word(..) | Op::None => {}
                 }
             }
         }
         let absorbed: Vec<u64> = check[n..].to_vec();
         let drawn_words: Vec<u64> = check[c::LEN..c::LEN + draws].to_vec();
+        // The program beside its transcript: it lays what a turn absorbs before the turn, and reads nothing before it is there.
+        machine::follows(&HostKeccak256, key, book, &mut check.clone()).map_err(|e| format!("the key's program does not follow its transcript: {e:?}"))?;
         let got = machine::checks(&HostKeccak256, key, book, &mut check).map_err(|e| format!("the key's program: {e:?}"))?;
         let of = |f: fn(&Check) -> Option<E>| got.iter().filter_map(f).collect::<Vec<_>>();
         let made = of(|c| if let Check::Made(x) = c { Some(*x) } else { None });
         let said = of(|c| if let Check::Zero(x) = c { Some(*x) } else { None });
-        let read: Vec<&Check> = got.iter().filter(|c| !matches!(c, Check::Zero(_) | Check::Made(_))).collect();
+        let read: Vec<&Check> = got.iter().filter(|c| !matches!(c, Check::Zero(_) | Check::Made(_) | Check::Laid(_))).collect();
+        // What the key lays is what the runs export, value by value.
+        let lays = p.laid.values.iter().map(|at| exports.get(at).map(tower).ok_or("a laid value that nothing exports".to_string())).collect::<Made<Vec<E>>>()?;
+        if of(|c| if let Check::Laid(x) = c { Some(*x) } else { None }) != lays {
+            return Err("the key lays other values than the runs export".into());
+        }
         if read.len() != words.len() || read.iter().zip(words).any(|(a, b)| *a != b) || said.len() != raw.1.len() || said.len() != order.len() || made.len() != 2 {
             return Err("the key checks other words, or more or fewer values".into());
         }
@@ -2415,9 +2550,13 @@ pub fn profile(key: &[u64]) -> Made<Profile> {
                 p.sums += 1;
                 3 + unit(pc + 1) as usize + 2 * m
             }
-            op::ABSORBED | op::DRAWN => {
+            op::ABSORBED | op::DRAWN | op::WRITTEN => {
                 p.read += m;
                 3
+            }
+            op::LAID => {
+                p.loops += 1;
+                3 + unit(pc + 2) as usize
             }
             op::TABLE | op::HALVE | op::ROUNDS | op::QUADS | op::CONSTANTS | op::ROWS | op::COPY => {
                 p.loops += 1;

@@ -25,6 +25,8 @@ pub fn streams(programs: &[u8], own: &[u64], events: &[Event], header: usize, ab
     let mut r = Reader(programs);
     let steps = steps(&mut r)?;
     let places = (0..r.u32()?).map(|_| Ok([r.u32()?, r.u32()?, r.u32()?])).collect::<Made<Vec<_>>>()?;
+    // The words a check lays are words of the transcript like the others: these streams have them where they are absorbed.
+    laid(&mut r)?;
     if !r.0.is_empty() {
         return Err("words after the programs".into());
     }
@@ -45,7 +47,7 @@ pub fn streams(programs: &[u8], own: &[u64], events: &[Event], header: usize, ab
     }
     first.extend(&absorbed[header..]);
 
-    let (_, map) = turns(events);
+    let (_, map, _) = turns(events, None)?;
     if map.len() != drawn.len() {
         return Err(format!("{} drawn words where the transcript draws {}", drawn.len(), map.len()));
     }
@@ -95,7 +97,7 @@ fn stated(ops: &[Op], absorbed: &[u64], drawn: &[u64], exports: &mut BTreeMap<u3
                 }
                 continue;
             }
-            Op::Word(..) => continue,
+            Op::Word(..) | Op::None => continue,
         };
         v.push(x);
     }

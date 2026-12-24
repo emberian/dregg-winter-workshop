@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredFold
+import PanZk.Zkvm.TransparentClosingLaid
 
 /-!
 # The programs an L1 program runs to check a batch's proof
@@ -16,6 +17,11 @@ checks `.zolean` certificates is such a one, and L1 checks a treasury's admissio
 
 `panzk-zkvm` `solana_squared::l1` reads the file, makes the key L1 holds out of it, and checks that the key's program and
 these are one function.
+
+The claim batch absorbs the number of claims and each claim's value, which the runs before it have exported. L1 holds those
+words when the transcript comes to them, so nobody writes them into a proof: L1 lays its own there
+(`TransparentClosingLaid.closingLaid`). The file names them, and what L1 checks then is what these programs check of the
+proof with those words in it (`TransparentClosingLaid.accepts_iff_laid`, `laid_of_accepts`).
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.L1
@@ -52,7 +58,8 @@ def mark (b : ByteArray) (m : TransparentVm.Mark) : ByteArray :=
 /-- `verifier.vops` of a room's proofs, from the shape of one of them in `dir`. The number of steps, and of each its
 first absorbed word, one past its last, its operations and which of them are structured ones; the header's step, which L1 has from the receiver, is not
 among them. Then of each varying statement word its places in the header and in the wiring run, and the exports word its
-bits are from. -/
+bits are from. Then the words L1 lays over the absorbed ones: the first of them, the word that is there, and of each field
+value after it the exports word it starts at. No other step reads them (`TransparentClosingLaid.avoids`). -/
 def emit (dir : String) : IO Unit := do
   let { verifier := B, places, bitsAt, .. } ← Fold.shape bin192 dir
   let steps := B.steps.filter (·.name != "header")
@@ -64,6 +71,17 @@ def emit (dir : String) : IO Unit := do
   b := u32 b places.wiring.length
   for ((i, w), j) in places.wiring.zipIdx do
     b := u32 (u32 (u32 b (places.header + i)) w) (bitsAt + TransparentVm.exportWords bin192 * 64 * j)
+  -- The claim batch's count and values.
+  let runs := TransparentEmit.rows (← IO.FS.readFile s!"{dir}/runs.txt")
+  let some row := runs.find? fun r => r.take 2 == ["end", "closing"] | throw (IO.userError "runs.txt: no closing step")
+  let some ps := (row.drop 2).mapM TransparentEmit.parseNat | throw (IO.userError "runs.txt: bad closing parameters")
+  let some C := TransparentClosing.parse ps | throw (IO.userError "runs.txt: closing rejects its parameters")
+  let some closing := steps.find? (·.name == "end") | throw (IO.userError "no closing step")
+  let L := TransparentClosingLaid.closingLaid bin192 C closing.first
+  unless B.steps.all fun s => s.name == "end" || TransparentClosingLaid.avoids L.first (L.last bin192.words) s.prog do
+    throw (IO.userError "a step other than the closing one reads the claim batch's count or values")
+  b := u32 (u64 (u32 b L.first) L.word.toNat) L.values.length
+  b := L.values.foldl u32 b
   IO.FS.writeBinFile s!"{dir}/verifier.vops" b
   IO.println s!"{steps.length} steps, {(steps.map (·.prog.length)).sum} operations, {b.size} bytes"
 

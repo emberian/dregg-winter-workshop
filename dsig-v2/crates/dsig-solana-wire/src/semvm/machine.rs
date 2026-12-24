@@ -7,7 +7,9 @@
 //!
 //! 1. The key's program runs on the absorbed and the drawn words, and every value it checks is zero. The transcript is run over the
 //!    words as the program comes to need them, and the drawn words are kept. The header's words are the key's, but for the
-//!    statement's that vary and the root: the check takes them from its key, and nobody writes them ([`written_from`]).
+//!    statement's that vary and the root: the check takes them from its key, and nobody writes them ([`written_from`]). So with
+//!    words the transcript absorbs that the check has computed by then, the claim batch's count and the values of its claims: the
+//!    program lays them ([`op::LAID`]), and a proof has none of them.
 //! 2. The openings: each queried fiber is folded and hashed, each tree climbed to its root, and the last folds are the final
 //!    polynomial's values.
 //!
@@ -22,7 +24,7 @@
 use crate::field::{Ext3, GF2_64, PreMulGf64, SlabExt, ext3_combine, ext3_forms, gf64_mul};
 use crate::keccak::{Digest, Keccak256Oracle};
 
-pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK06");
+pub const KEY_MAGIC: u64 = u64::from_le_bytes(*b"SSQSVK07");
 /// The rows of the circuits that keys run over ([`super::key::book`]).
 pub const BOOK_MAGIC: u64 = u64::from_le_bytes(*b"SSQROWS1");
 pub const CHECK_MAGIC: u64 = u64::from_le_bytes(*b"SSQCHK04");
@@ -38,9 +40,10 @@ pub mod k {
     /// Where the statement's words are in the header, and the root's.
     pub const STATEMENT: usize = 3;
     pub const ROOT: usize = 4;
-    /// The header's words; a word for each run of equal turns of the transcript, the words absorbed, then drawn, 16 bits each, and how
-    /// many turns; a constant, of three words, and a constant of the base field; the program, four units a word: each where it is in the
-    /// key and how many.
+    /// The header's words; a word for each run of equal turns of the transcript, the words of the proof absorbed, then those drawn, 16
+    /// bits each, and how many turns ([`super::LAID_TURN`] marks one that absorbs laid words after the proof's, and the word after it
+    /// is the first of them); a constant, of three words, and a constant of the base field; the program, four units a word: each
+    /// where it is in the key and how many.
     pub const HEADER_AT: usize = 5;
     pub const TURNS: usize = 6;
     pub const CONSTS: usize = 8;
@@ -76,6 +79,9 @@ pub mod k {
     pub const LEN: usize = 48;
 }
 pub const MAX_STAGES: usize = 8;
+/// The bit of a turn's word that says the turn absorbs, after the proof's words, words the check lays: the word after it in the
+/// key, and then the values [`op::LAID`] has ready. Such a turn is one by itself.
+pub const LAID_TURN: u64 = 1 << 63;
 /// Words of step `t` of a code of `2^domain` positions, and where they are among those of all steps.
 pub const fn step_len(domain: usize, t: usize) -> usize {
     domain - t
@@ -199,6 +205,14 @@ pub mod op {
     /// their order, `eq` of the place at the coordinates from `free` to `top`; of each `u v c` the value `u + v c`, or when `c` has its
     /// highest bit `u + r_c (u + v)`, where `NONE` is zero. Last are the numbers of the sums (Lean `TransparentRuns`).
     pub const RUNS: u8 = 34;
+
+    // What the transcript absorbs that no proof has.
+    /// `dst n`, then `n` operands: those values as a proof has them, in the registers from `dst` on, and the transcript's next turn,
+    /// which is the one that absorbs them after its word of the key ([`super::LAID_TURN`]). The turns before it are run first.
+    pub const LAID: u8 = 35;
+    /// `(op, n) dst at`: the `n` absorbed values from `at` on, which are written and which the transcript has not taken: they are of
+    /// the turn that absorbs what the check lays, and what it lays is computed from them.
+    pub const WRITTEN: u8 = 36;
 }
 
 // The words of a check.
@@ -364,6 +378,8 @@ pub struct Machine<'a, H> {
     there: usize,
     left: u64,
     spent: bool,
+    /// The words [`op::LAID`] has ready for the turn it runs: where they are, and how many.
+    laying: Option<(usize, usize)>,
     /// What the program checks, noted and not checked.
     #[cfg(feature = "std")]
     seen: Option<alloc::vec::Vec<super::key::Check>>,
@@ -483,6 +499,18 @@ pub fn checks<H: Keccak256Oracle>(h: &H, key: &[u64], book: &[u64], c: &mut [u64
     Machine::new(h, key, book, c, u64::MAX)?.checks()
 }
 
+/// Run the key's program from its start beside the transcript, over whatever words the check holds, asking no value to be zero and
+/// no word to be what it must be. A program that does not come to its end so reads the transcript in an order that no check could
+/// follow: a turn that absorbs laid words before they are laid, a word past the transcript.
+#[cfg(feature = "std")]
+pub fn follows<H: Keccak256Oracle>(h: &H, key: &[u64], book: &[u64], c: &mut [u64]) -> Step {
+    let mut m = Machine::new(h, key, book, c, u64::MAX)?;
+    m.phase(PROGRAM);
+    (m.left, m.spent, m.seen) = (u64::MAX, false, Some(alloc::vec::Vec::new()));
+    m.program()?;
+    if m.c[c::PHASE] == FACTORS { Ok(()) } else { Err(Refused::Key) }
+}
+
 impl<'a, H: Keccak256Oracle> Machine<'a, H> {
     /// The check in the account `c` under `key`, which has the digest the check names, as `book` has the one the key names.
     pub fn new(h: &'a H, key: &'a [u64], book: &'a [u64], c: &'a mut [u64], there: u64) -> Step<Self> {
@@ -514,6 +542,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
             there,
             left: 0,
             spent: false,
+            laying: None,
             #[cfg(feature = "std")]
             seen: None,
         })
@@ -626,14 +655,23 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         let turns = table(key, k::TURNS, key[k::TURNS + 1]).ok_or(Refused::Key)?;
         // A program that reads past the transcript is no key's.
         let Some(&turn) = turns.get(self.at(TURN)) else { return Err(Refused::Key) };
-        let (absorb, draw, times) = (turn as u16 as usize, (turn >> 16) as u16 as usize, (turn >> 32) as usize);
+        let (absorb, draw, times) = (turn as u16 as usize, (turn >> 16) as u16 as usize, ((turn & !LAID_TURN) >> 32) as usize);
         // A turn that draws nothing closes one block, for the frame after it.
         let blocks = draw.div_ceil(8).max(1);
         let n = self.at(BLOCK);
         let pending = if n == 0 { absorb } else { 0 };
+        // The words the check lays are absorbed after the proof's: the key's, and then those the program has ready. A turn that has
+        // them is run by the operation that makes them, and by no other.
+        let laid = turn & LAID_TURN != 0;
+        let (word, ready) = match (laid && n == 0, self.laying) {
+            (false, _) => ([0u64; 1], 0..0),
+            (true, Some((at, len))) => ([*turns.get(self.at(TURN) + 1).ok_or(Refused::Key)?], at..at + len),
+            (true, None) => return Err(Refused::Key),
+        };
+        let lays = if laid && n == 0 { 1 + ready.len() } else { 0 };
         let taken = self.at(TAKEN);
         let header = (key[k::HEADER] as usize).saturating_sub(taken).min(pending);
-        if taken + pending > self.there || !self.take(price::BLOCK + price::BLOCK_WORD * pending as u64 + price::HEADER_WORD * header as u64) {
+        if taken + pending > self.there || !self.take(price::BLOCK + price::BLOCK_WORD * (pending + lays) as u64 + price::HEADER_WORD * header as u64) {
             self.spent = true;
             return Ok(false);
         }
@@ -657,9 +695,10 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         let words = &self.c[from..from + pending];
         let mut head = [4, u8::from(draw == 0), self.c[c::CONSUMED] as u8, b'D', b'R', b'G', b'F', b'1'];
         let (chain, words) = (bytes(&self.c[c::CHAIN..c::CHAIN + 8]), bytes(words));
-        let lo = self.h.keccak256_slices(&[&head, chain, words]);
+        let (word, ready) = (bytes(&word[..lays.min(1)]), bytes(self.c.get(ready).ok_or(Refused::Key)?));
+        let lo = self.h.keccak256_slices(&[&head, chain, words, word, ready]);
         head[0] = 5;
-        let hi = self.h.keccak256_slices(&[&head, chain, words]);
+        let hi = self.h.keccak256_slices(&[&head, chain, words, word, ready]);
         let took = (draw - 8 * n.min(draw / 8)).min(8);
         let to = self.draws + self.at(DRAWN);
         if self.at(DRAWN) + took > key[k::DRAWS] as usize {
@@ -677,7 +716,7 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
             let done = self.at(TIMES) + 1;
             self.set(TIMES, if done == times { 0 } else { done });
             if done == times {
-                self.set(TURN, self.at(TURN) + 1);
+                self.set(TURN, self.at(TURN) + if laid { 2 } else { 1 });
             }
         }
         Ok(true)
@@ -786,6 +825,28 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
                         break;
                     }
                     3
+                }
+                op::WRITTEN => {
+                    // A word of the header is the key's once the transcript has taken it, and not before.
+                    let at = absorbed + look(o, 2)? as usize;
+                    if at < key[k::HEADER] as usize || at + l * n > all {
+                        return Err(Refused::Key);
+                    }
+                    if at + l * n > self.there {
+                        self.spent = true;
+                        break;
+                    }
+                    if !self.read(self.proof + at, look(o, 1)?, n)? {
+                        break;
+                    }
+                    3
+                }
+                op::LAID => {
+                    let n = look(o, 2)? as usize;
+                    if !self.lay_turn(look(o, 1)?, some(o, 3, n)?)? {
+                        break;
+                    }
+                    3 + n
                 }
                 op::MUL => {
                     if !self.take(price::MUL) {
@@ -1040,6 +1101,44 @@ impl<'a, H: Keccak256Oracle> Machine<'a, H> {
         }
         self.set(PC, pc);
         Ok(())
+    }
+
+    /// [`op::LAID`]: the values `list` as a proof has them, in the registers from `dst` on, and the turn that absorbs them. It is
+    /// done at once or not at all: a call that cannot pay for the turn, or has not the words of the proof the turn absorbs before
+    /// them, leaves the transcript where it is, and the next one makes the values again.
+    #[inline(never)]
+    fn lay_turn(&mut self, dst: u16, list: &[u16]) -> Step<bool> {
+        let key = self.key;
+        let turns = table(key, k::TURNS, key[k::TURNS + 1]).ok_or(Refused::Key)?;
+        // With the transcript done there is no turn to run: only what a key's program is, is asked (`checks`).
+        let done = self.at(TURN) == turns.len();
+        while !done {
+            let turn = *turns.get(self.at(TURN)).ok_or(Refused::Key)?;
+            if turn & LAID_TURN != 0 && self.at(BLOCK) == 0 {
+                break;
+            }
+            if !self.turn()? {
+                return Ok(false);
+            }
+        }
+        let (n, l) = (list.len(), LIMBS);
+        if !self.take(price::OP + (price::READ + price::LOAD) * n as u64) {
+            return Ok(false);
+        }
+        let to = self.row(dst, n)?;
+        for (i, r) in list.iter().enumerate() {
+            let v = self.operand(*r)?;
+            #[cfg(feature = "std")]
+            self.note(|| super::key::Check::Laid(v.0));
+            self.store(to + l * i, &of(|j| from_tower(v.0[j])));
+        }
+        if done {
+            return Ok(true);
+        }
+        self.laying = Some((to, l * n));
+        let ran = self.turn();
+        self.laying = None;
+        ran
     }
 
     /// The words that the places of the code that runs are counted from.

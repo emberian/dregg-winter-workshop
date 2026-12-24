@@ -2,7 +2,9 @@
 //! A batch's proof as L1 checks it.
 //!
 //! The proof is transparent and hashes with Keccak-256. [`L1Proof::words`] writes it down as the words its transcript absorbs and the
-//! openings of its trees, which is what `dsig_solana_wire::semvm` reads. A batch is proved in a [`Room`], a number of items of each
+//! openings of its trees, which is what `dsig_solana_wire::semvm` reads. The words the claim batch absorbs first, the number of
+//! claims and each claim's value, are not among them: L1 has computed them when the transcript comes to them, and lays its own
+//! (Lean `PanZk.Zkvm.TransparentClosingLaid`). A batch is proved in a [`Room`], a number of items of each
 //! kind it may have, and all proofs of one room are checked by one key ([`L1Proof::key`]), made from the verifier
 //! `ssq-l1-emit` writes for the room ([`Room::shape_files`], Lean `PanZk.Zkvm.SolanaSquared.L1`). The challenge field is
 //! `GF(2^192)`, whose values are three words.
@@ -252,13 +254,26 @@ impl L1Proof {
 
     /// What the native verifier does to the transcript. It accepts the proof.
     fn transcript(&self) -> Result<Vec<ChainEvent>, SemVmError> {
-        let (r, t) = with_chain_tap(|| self.verify());
-        r.map(|()| t)
+        Ok(self.absorbed()?.0)
+    }
+
+    /// The transcript, and which of the words it absorbs L1 lays itself, the first of them and one past the last: those from where
+    /// the claim batch starts to its first draw, the number of claims and the value of each.
+    fn absorbed(&self) -> Result<(Vec<ChainEvent>, core::ops::Range<usize>), SemVmError> {
+        let ((r, marks), t) = with_chain_tap(|| crate::transparent_child::with_marks(|| self.verify()));
+        r?;
+        let start = marks.iter().find(|m| m.0 == "end").ok_or_else(|| SemVmError::Opening("a proof without a claim batch".into()))?.1;
+        let words = |e: &[ChainEvent]| e.iter().filter(|e| matches!(e, ChainEvent::Absorb(_))).count();
+        let first = words(&t[..start]);
+        let n = t[start..].iter().take_while(|e| matches!(e, ChainEvent::Absorb(_))).count();
+        Ok((t, first..first + n))
     }
 
     /// The words L1 is given.
     pub fn words(&self) -> Result<Vec<u64>, SemVmError> {
-        let mut out: Vec<u64> = self.transcript()?.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).collect();
+        let (t, laid) = self.absorbed()?;
+        let all = t.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None });
+        let mut out: Vec<u64> = all.enumerate().filter(|(i, _)| !laid.contains(i)).map(|w| w.1).collect();
         for o in &self.proof.opening.pcs.openings {
             out.extend(o.base_fibers.iter().map(|x| x.0));
             out.extend(o.ext_fibers.iter().flat_map(|x: &BinExt192| x.words().iter().map(|l| l.0)));
@@ -285,7 +300,10 @@ impl L1Proof {
         }
         let word = |i: usize| key[i] as usize;
         let drawn = &check[c::LEN..c::LEN + word(k::DRAWS)];
-        key::streams(&programs.programs, &programs.header, &events(&self.transcript()?), word(k::HEADER), &words[..word(k::ABSORBED)], drawn).map_err(SemVmError::Opening)
+        // The streams are of the transcript, which absorbs what L1 lays where a proof has nothing.
+        let t = self.transcript()?;
+        let absorbed: Vec<u64> = t.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).collect();
+        key::streams(&programs.programs, &programs.header, &events(&t), word(k::HEADER), &absorbed, drawn).map_err(SemVmError::Opening)
     }
 
     /// The key of the proofs in this one's room, which `programs` is of.

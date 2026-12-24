@@ -386,3 +386,102 @@ fn a_short_statement_ends_where_the_key_says() {
         assert_eq!(check[c::LEN..c::LEN + STATEMENT_WORDS], want);
     }
 }
+
+/// A key whose program is `ops` and whose transcript is `turns`, of proofs of `absorbed` words that draw six; its header is eight
+/// words, the last four of them a proof's own.
+fn keyed(ops: &[u16], turns: &[u64], absorbed: usize) -> alloc::vec::Vec<u64> {
+    let mut key = alloc::vec![0u64; k::LEN];
+    (key[k::MAGIC], key[k::ABSORBED], key[k::DRAWS], key[k::REGS]) = (KEY_MAGIC, absorbed as u64, 6, 200);
+    (key[k::HEADER], key[k::STATEMENT_LEN], key[k::ROOT]) = (8, 4, 4);
+    (key[k::DOMAIN], key[k::STAGES], key[k::QUERIES], key[k::STAGE_VARS]) = (2, 1, 1, 1);
+    let mut table = |at: usize, words: alloc::vec::Vec<u64>| {
+        key[at] = key.len() as u64;
+        key.extend(words);
+    };
+    table(k::OPS, ops.chunks(4).map(|c| c.iter().rev().fold(0, |w, u| w << 16 | *u as u64)).collect());
+    table(k::FROB_X, conjugates());
+    table(k::FROB_Y, dual_y());
+    table(k::HEADER_AT, alloc::vec![0; 8]);
+    table(k::STEPS, alloc::vec![1; 3]);
+    table(k::FOLDS, alloc::vec![0]);
+    table(k::TURNS, turns.to_vec());
+    (key[k::OPS + 1], key[k::TURNS + 1]) = (ops.len() as u64, turns.len() as u64);
+    key
+}
+
+/// Run the program of `key` over `proof` in calls of `budget`, one more word of the proof written before each call when `slowly`.
+/// The check when the program is done, or why it is refused.
+fn programmed(key: &[u64], proof: &[u64], budget: u64, slowly: bool) -> Result<alloc::vec::Vec<u64>, Refused> {
+    let n = state_words(key).unwrap();
+    let mut check = alloc::vec![0u64; n + proof.len()];
+    (check[c::MAGIC], check[c::PHASE], check[c::PROOF]) = (CHECK_MAGIC, PROGRAM, proof.len() as u64);
+    let mut there = if slowly { 8 } else { proof.len() };
+    check[n..n + there].copy_from_slice(&proof[..there]);
+    for _ in 0..10_000 {
+        let mut m = Machine::new(&HostKeccak256, key, &[], &mut check, there as u64)?;
+        (m.left, m.spent) = (budget, false);
+        m.program()?;
+        if check[c::PHASE] != PROGRAM {
+            return Ok(check);
+        }
+        if there < proof.len() {
+            check[n + there] = proof[there];
+            there += 1;
+        }
+    }
+    panic!("a program that does not end")
+}
+
+/// A turn that absorbs words the check lays draws what a turn draws that absorbs the same words of a proof: the proof's own words
+/// of the turn, the key's word, and the values the program has ready, one of them computed from a drawn value and one a value the
+/// turn itself absorbs before them. In calls of any size, and with the proof written a word at a time. A program that comes to
+/// the turn without having laid is no key's.
+#[test]
+fn laid_words_are_absorbed_as_a_proofs_are() {
+    let mut rng = rng();
+    let mut next = || rng.next_u64();
+    let (head, a, b, tail): ([u64; 8], E, E, [u64; 2]) = (core::array::from_fn(|_| next()), core::array::from_fn(|_| next()), core::array::from_fn(|_| next()), [next(), next()]);
+    let word = 0x5eed_0000_0000_0002u64;
+    let turn = |absorb: u64, draw: u64| absorb | draw << 16 | 1 << 32;
+    let read = |o: u8, n: u16, dst: u16, at: u16| [o as u16 | n << 8, dst, at];
+    // Which lays: `a r` and `b`, after the turn's own `b`.
+    let ops: alloc::vec::Vec<u16> = [&read(op::ABSORBED, 1, 0, 8)[..], &read(op::DRAWN, 1, 1, 0), &[op::MUL as u16, 2, 0, 1], &read(op::WRITTEN, 1, 3, 11), &[op::LAID as u16, 10, 2, 2, 3], &read(op::DRAWN, 1, 5, 3), &[op::END as u16]].concat();
+    let turns = [turn(11, 3), turn(3, 3) | LAID_TURN, word, turn(2, 0)];
+    let lays = keyed(&ops, &turns, 16);
+    let proof: alloc::vec::Vec<u64> = [&head[..], &a, &b, &tail].concat();
+    let done = programmed(&lays, &proof, 1_000_000, false).unwrap();
+    let n = state_words(&lays).unwrap();
+    let drawn = |check: &[u64]| check[c::LEN..c::LEN + 6].to_vec();
+    let reg = |check: &[u64], r: usize| -> E { core::array::from_fn(|i| from_tower(check[c::LEN + 6 + LIMBS * r + i])) };
+    let r: E = core::array::from_fn(|i| done[c::LEN + i]);
+    let x = mul(&a, &r);
+    assert_eq!((reg(&done, 2), reg(&done, 3)), (x, b));
+    // Which reads them of its proof.
+    let ops: alloc::vec::Vec<u16> = [&read(op::ABSORBED, 1, 0, 8)[..], &read(op::DRAWN, 1, 1, 0), &[op::MUL as u16, 2, 0, 1], &read(op::ABSORBED, 1, 3, 11), &read(op::ABSORBED, 2, 6, 15), &read(op::DRAWN, 1, 5, 3), &[op::END as u16]].concat();
+    let reads = keyed(&ops, &[turn(11, 3), turn(10, 3), turn(2, 0)], 23);
+    let whole: alloc::vec::Vec<u64> = [&head[..], &a, &b, &[word], &x, &b, &tail].concat();
+    let read = programmed(&reads, &whole, 1_000_000, false).unwrap();
+    assert_eq!(state_words(&reads).unwrap(), n);
+    assert_eq!((drawn(&read), &read[c::CHAIN..c::CHAIN + 8]), (drawn(&done), &done[c::CHAIN..c::CHAIN + 8]));
+    assert_eq!((reg(&read, 6), reg(&read, 7), reg(&read, 5)), (x, b, reg(&done, 5)));
+    // Another word of the key, or another value laid, is another transcript.
+    let mut changed = turns;
+    changed[2] ^= 1;
+    let ops_laid: alloc::vec::Vec<u16> = [&[op::ABSORBED as u16 | 1 << 8, 0, 8][..], &[op::DRAWN as u16 | 1 << 8, 1, 0], &[op::MUL as u16, 2, 0, 1], &[op::WRITTEN as u16 | 1 << 8, 3, 11], &[op::LAID as u16, 10, 2, 2, 3], &[op::DRAWN as u16 | 1 << 8, 5, 3], &[op::END as u16]].concat();
+    assert_ne!(drawn(&programmed(&keyed(&ops_laid, &changed, 16), &proof, 1_000_000, false).unwrap())[3..], drawn(&done)[3..]);
+    let mut swapped = ops_laid.clone();
+    swapped.swap(16, 17);
+    assert_ne!(drawn(&programmed(&keyed(&swapped, &turns, 16), &proof, 1_000_000, false).unwrap())[3..], drawn(&done)[3..]);
+    // In calls that fit one operation, and with the proof arriving a word a call. To lay and its turn are one operation.
+    for (budget, slowly) in [(2_000, false), (3_000, false), (1_000_000, true), (2_000, true)] {
+        let again = programmed(&lays, &proof, budget, slowly).unwrap();
+        assert_eq!((drawn(&again), &again[c::CHAIN..c::CHAIN + 8]), (drawn(&done), &done[c::CHAIN..c::CHAIN + 8]), "calls of {budget}, slowly {slowly}");
+    }
+    // The turn is run by the operation that lays, and by no other: not by a read of what it draws, nor by the end.
+    for ops in [[&ops_laid[..10], &ops_laid[18..]].concat(), [&ops_laid[..10], &[op::END as u16][..]].concat()] {
+        assert_eq!(programmed(&keyed(&ops, &turns, 16), &proof, 1_000_000, false).err(), Some(Refused::Key));
+    }
+    // A word of the header is not read before the transcript has taken it.
+    let early: alloc::vec::Vec<u16> = [&[op::WRITTEN as u16 | 1 << 8, 3, 5][..], &[op::END as u16]].concat();
+    assert_eq!(programmed(&keyed(&early, &turns, 16), &proof, 1_000_000, false).err(), Some(Refused::Key));
+}
