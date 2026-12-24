@@ -602,17 +602,26 @@ pub fn newton_steps(table: &VecSplineTable, w_lo: f64, w_hi: f64, tol: f64) -> u
 /// Wide-arity tournaments (`Radix4Tournament`, `Radix8Tournament`, `Radix16Tournament`) collapse 2, 3, or 4
 /// binary comparison levels into a single batched degree-1 step spline evaluation (zero post-spline truncation)
 /// followed by low-depth polynomial tournament selection over `ZmExt2` with `Ext2` active MACs and zero
-/// data-dependent aborts, cutting sequential `attn_max` interactive rounds by `>= 2x`.
+/// data-dependent aborts. A level of radix 4, 8 or 16 takes about 3 rounds per halving of the row where the binary one takes 4,
+/// so they save up to a fifth of the rounds, all three the same until the pairs of radix 16 take several batches. What grows with
+/// the radix is the traffic. Measured by
+/// `attn_rns_wide_radix_row_max_round_reduction_and_bounds`, rounds and MB sent online for three rows of `n` scores:
+///
+/// | n | binary | radix 4 | radix 8 | radix 16 |
+/// |---|---|---|---|---|
+/// | 16 | 17, 0.43 | 14, 0.58 | 14, 2.34 | 14, 2.34 |
+/// | 64 | 25, 1.79 | 20, 2.42 | 20, 4.85 | 20, 9.47 |
+/// | 256 | 33, 7.21 | 26, 9.78 | 26, 19.5 | 33 |
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SoftmaxShiftMode {
     /// Original `ceil(log2 n)` binary tournament of `max(a, b) = b + relu(a - b)`.
     BinaryTournament,
     /// Wide-arity radix-4 tournament (`ceil(log4 n)` spline levels).
     Radix4Tournament,
-    /// Wide-arity radix-8 tournament with radix-16 terminal collapse (`>= 2.2x` fewer rounds across `n = 6..8192`).
+    /// Wide-arity radix-8 tournament with radix-16 terminal collapse.
     #[default]
     Radix8Tournament,
-    /// Wide-arity radix-16 tournament (`ceil(log16 n)` spline levels; `>= 2.5x` fewer rounds at `1k..8k` context).
+    /// Wide-arity radix-16 tournament (`ceil(log16 n)` spline levels).
     Radix16Tournament,
 }
 
@@ -2970,12 +2979,10 @@ mod tests {
                 );
                 if mode == SoftmaxShiftMode::BinaryTournament {
                     bin_rounds = rounds;
-                } else if matches!(mode, SoftmaxShiftMode::Radix8Tournament | SoftmaxShiftMode::Radix16Tournament) {
-                    let speedup = bin_rounds as f64 / rounds as f64;
-                    assert!(
-                        speedup >= 2.0,
-                        "n={n} mode={mode:?}: expected >= 2.0x round cut vs BinaryTournament ({bin_rounds} -> {rounds}, {speedup:.2}x)"
-                    );
+                } else {
+                    // Radix 16 compares so many pairs of a long row that they take several batches, and radix 4 saves nothing on eight scores.
+                    let fewer = mode == SoftmaxShiftMode::Radix8Tournament;
+                    assert!(rounds + u64::from(fewer) <= bin_rounds, "n={n} mode={mode:?}: {rounds} rounds, and the binary tournament takes {bin_rounds}");
                 }
                 eprintln!(
                     "attn_max n={n:>3} {mode:<18?} | rounds={rounds:>3} (speedup {:>4.2}x) | spline_levels={} | max|err|={worst_err:.4e} (bound {:.3e}) | online={:.1} KB offline={:.1} KB",
@@ -3047,8 +3054,7 @@ mod tests {
             if mode == SoftmaxShiftMode::BinaryTournament {
                 bin_max_rounds = max_rounds;
             } else if matches!(mode, SoftmaxShiftMode::Radix8Tournament | SoftmaxShiftMode::Radix16Tournament) {
-                let cut = bin_max_rounds as f64 / max_rounds as f64;
-                assert!(cut >= 2.0, "mode={mode:?}: expected >= 2.0x attn_max round cut ({bin_max_rounds} -> {max_rounds}, {cut:.2}x)");
+                assert!(max_rounds < bin_max_rounds, "mode={mode:?}: {max_rounds} rounds, and the binary tournament takes {bin_max_rounds}");
             }
             eprintln!(
                 "wide_mixer t={t} {mode:<18?} | attn_max rounds={max_rounds:>3} ({:>4.2}x cut) | total attn rounds={tot_rounds:>3} | l1/bound={worst_ratio:.4} | attn cos={ca:.8} max|err|={ea:.2e}",
