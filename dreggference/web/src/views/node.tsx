@@ -9,12 +9,11 @@ import { Finality, ProducersPanel, SealedOrders } from "./producers";
 const RUN = `cargo build --release -p solana-squared-node --bin solana-squared
 target/release/solana-squared localnet up --dir net --program solana_squared_sbf.so`;
 const MANY = "target/release/solana-squared localnet up --profile samasika --dir net --program solana_squared_sbf.so";
-const ONION = "solana-squared onion-gateway --route route.toml";
 
 function Address(p: { chain: Chain }) {
   const [url, setUrl] = createSignal(p.chain.url()), [wrong, setWrong] = createSignal("");
   return <form class="search" onSubmit={e => { e.preventDefault(); try { p.chain.use(url()); setWrong(""); } catch (x) { setWrong(said(x)); } }}>
-    <label class="field"><span>Node, or your onion gateway</span><span class="box"><input type="url" value={url()} spellcheck={false} onInput={e => setUrl(e.currentTarget.value)} /></span></label>
+    <label class="field"><span>Node</span><span class="box"><input type="url" value={url()} spellcheck={false} onInput={e => setUrl(e.currentTarget.value)} /></span></label>
     <button type="submit" class="primary">Connect</button><p class="outcome" data-is="failed" role="status">{wrong()}</p></form>;
 }
 
@@ -46,7 +45,7 @@ export function NodePage(p: { chain: Chain }) {
       <Show when={s()?.producers}>{of => <ProducersPanel of={of()} />}</Show>
       <Show when={s()?.sealed}>{of => <SealedOrders of={of()} now={p.chain.round()} many={!!s()?.producers} />}</Show>
       </div>
-      <div class="stack"><Show when={s()?.producers}>{of => <Finality of={of()} />}</Show><Start /><Panel title="Hide who is asking" note="Run this on your computer and enter its address on the left. Requests then go through two relays: the node does not learn who asks, and the relays do not learn what."><pre>{ONION}</pre></Panel></div>
+      <div class="stack"><Show when={s()?.producers}>{of => <Finality of={of()} />}</Show><Start /></div>
     </div>
   </>;
 }

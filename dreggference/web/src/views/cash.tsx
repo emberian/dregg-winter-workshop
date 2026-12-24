@@ -115,7 +115,7 @@ function Trade(p: { chain: Chain; session: Session; open: boolean }) {
     const n = give(), l = least(), other = to.named() ? to.at() : to.text().trim().toLowerCase();
     if (!n) throw new Error("Enter an amount above zero.");
     if (!l && limit().trim() && !p.open) throw new Error("The least you take is an amount above zero.");
-    if (!l) throw new Error(bad(quote()) ?? "The limit is zero. Give more.");
+    if (!l) throw new Error(bad(quote()) ?? (pays() === undefined ? "The price has not come yet. Try again in a moment." : "The limit is zero. Give more."));
     if (to.named() && !other) throw new Error("Look the name up first.");
     if (other && !/^(?:[0-9a-f]{2})+$/.test(other)) throw new Error("The other wallet's address is bytes in hex.");
     return p.session.act(x => p.open ? x.order(sell(), n, l) : x.swap(sell(), n, l, other || undefined));
@@ -158,7 +158,7 @@ function Receive(p: { session: Session; asset: string | null }) {
   });
   return <div class="form">
     <Go of={make} name="New address" quiet disabled={!p.session.me()} />
-    <Show when={address()}>{a => <p class="address"><Copy text={a()} head={28} tail={12} what="the shielded address" /><small>{size(a().length / 2)}, for one payer. Two of your addresses cannot be linked.</small></p>}</Show>
+    <Show when={address()}>{a => <p class="address"><Copy text={a()} head={28} tail={12} what="the shielded address" /><small>{size(a().length / 2)}, for one payer. Nothing in two of your addresses says that they are of one wallet.</small></p>}</Show>
     <Show when={p.asset !== null}><Go of={faucet} name="Get test notes" disabled={!p.session.me()} /><p class="fine">The network's faucet pays SOL and {TOKEN} as two new notes. They are worth nothing.</p></Show>
   </div>;
 }

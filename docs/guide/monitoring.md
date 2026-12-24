@@ -57,7 +57,7 @@ Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
 
 | | |
 |---|---|
-| The program, 1,028,856 bytes | 2.65 SOL of rent |
+| The program, 1,156,936 bytes | 2.98 SOL of rent |
 | The sealed key and its circuits, once for a payer | 0.49 SOL of rent |
 | A batch settled by proof on the public vault | 154 transactions, 65.3 million units, 793,000 lamports, 4.0 to 6.2 seconds |
 | A deposit | 10,919 units, and about 0.0009 SOL of rent for its record, returned |

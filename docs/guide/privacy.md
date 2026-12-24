@@ -64,4 +64,4 @@ A presentation shows the attributes that the venue asks to see, a tag for the ve
 
 ## What the network layer shows
 
-Without further steps, a node sees your IP address beside your request. `onion-gateway` sends requests through two relays: the first knows you and not the request, the second knows the node and not you. Somebody who watches both can match requests by time.
+Without further steps, a node sees your IP address beside your request. `onion-gateway` sends requests through two relays: the first knows you and not the request, the second knows the node and not you. Somebody who watches both can match requests by time. Nobody runs such relays for the Devnet network, so its operator sees your address.

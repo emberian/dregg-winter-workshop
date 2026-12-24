@@ -146,7 +146,7 @@ function Outcome(p: { hall: Hall; of: HallResult; open: boolean; me?: string | u
     <Switch>
       <Match when={bad(check())}>{e => <p class="outcome" data-is="failed" role="alert">This page does not accept the result. {e()}</p>}</Match>
       <Match when={good(check())}>{c => <>
-        <p class="fine">Checked in this browser in {ms(c().took)}. The fills are worth {sol(c().primal)} to these orders by their own limits. The prices show that no fills could be worth more: that sum, made from the prices alone, is {sol(c().dual)}. No lower prices clear the batch. If two orders tie at the price, whoever made the batch chose between them.</p>
+        <p class="fine">Checked in this browser in {ms(c().took)}. By the limits of these orders, the fills and what the sellers keep are worth {sol(c().primal)} to them. That is not the size of the trade. The prices show that nothing could be worth more: that sum, made from the prices alone, is {sol(c().dual)}. No lower prices clear the batch. If two orders tie at the price, whoever made the batch chose between them.</p>
         <details><summary>The certificate</summary><Facts of={[
           ["Worth of the fills", `${count(BigInt(c().primal))} lamports`], ["Bound from the prices", `${count(BigInt(c().dual))} lamports`],
           ["Prices", p.of.prices.map(x => count(BigInt(x))).join(", ") + " lamports"],

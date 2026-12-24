@@ -47,7 +47,7 @@ A *room* is the shape a proof is made for: how many of each kind of action fit. 
 |---|---|---|---|
 | `small` | 4 | 195 KB | 1.1 s |
 | `large` | 28 | 242 KB | 7.8 s |
-| `open` | 40 | 278 KB | 8.2 s |
+| `open` | 20 transactions, 8 deposits, 16 exits, 2 new accounts | 278 KB | 8.2 s |
 | `huge` | 108 | 307 KB | 9.5 s |
 | `span` | 1,032 | 380 KB | 79 s |
 

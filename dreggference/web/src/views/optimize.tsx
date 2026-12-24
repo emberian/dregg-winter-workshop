@@ -239,7 +239,7 @@ export function Optimize(p: { chain: Chain; session: Session; at: string }) {
     {/* A network without an account whose verifier can be replaced has nothing of that to show. */}
     <Show when={p.chain.state()?.cells?.length} fallback={<h1>Contracts that are upgraded by proof</h1>}><>
     <h1>Contracts that are upgraded by proof</h1>
-    <p class="lead">Upgrading a contract usually means trusting whoever holds the upgrade key. Here the rules of an account are fixed, and the program that checks them can be replaced by any other that is proved to keep them. No team or committee approves a replacement. The network checks the proof.</p>
+    <p class="lead">Upgrading a contract usually means trusting whoever holds the upgrade key. Here the rules of an account are fixed, and the program that checks them can be replaced by any other that is proved to keep them. No team approves a replacement. The network checks the proof.</p>
     <Verifiers chain={p.chain} session={p.session} at={p.at} />
     <Panel title="What is proved, and what is not">
       <p>A certificate shows that the Lean kernel accepts a proof of this statement about the new verifier, whatever hash function and signature scheme it runs with:</p>
