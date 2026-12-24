@@ -422,6 +422,7 @@ import PanZk.Pancake.CompileProof.Tooth
 import PanZk.Pool.LatticeDiversifiedKey
 import PanZk.Pool.RoutedNullifiers
 import PanZk.Pool.RoutedNullifiersStep
+import PanZk.Pool.RoutedNullifiersSlabEmit
 import PanZk.Solana.FoldBlocksCycle
 import PanZk.Solana.PohSlab
 import PanZk.ZkLean.ReflectiveTacticLratFarkas

@@ -1097,6 +1097,10 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/pool5_poi_d6.slbc
 /panzk/crates/panzk-zkvm/descriptors/pool5_poi_d12.slbc
 /panzk/crates/panzk-zkvm/descriptors/pool5_joinsplit_d2.slbc
+/panzk/crates/panzk-zkvm/artifacts/routed_nullifiers/routed_spend_test.slbc
+/panzk/crates/panzk-zkvm/artifacts/routed_nullifiers/routed_spend_test.slrn
+/panzk/crates/panzk-zkvm/artifacts/routed_nullifiers/routed_spend_l8.slbc
+/panzk/crates/panzk-zkvm/artifacts/routed_nullifiers/routed_spend_l8.slrn
 /panzk/crates/panzk-zkvm/descriptors/cap_attenuation_d4.slbc
 /dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so
 /dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so.stepbound

@@ -3,6 +3,7 @@ import PanZk.Authmesh.UniformBlindVcSlabEmit
 import PanZk.Bushel.PrefixSpineSlabEmit
 import PanZk.Bushel.DefeasibleReasonsAndIntention
 import PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit
+import PanZk.Pool.RoutedNullifiersSlabEmit
 import PanZk.ZkLean.ProofCompiler
 import PanZk.ZkLean.U64RoundtripFutamura
 import PanZk.Zkvm.Rv64ImGptMmap
@@ -25,6 +26,9 @@ executable of their own. Each subcommand writes the bytes its consumer embeds.
   (`panzk-zkvm/descriptors/pool5_poi_d{2,6,12}.slbc`).
 * `pool5-joinsplit D OUT.slbc`: `Pool5JoinSplitAndPoi.pool5JoinSplitSlbc D`
   (`panzk-zkvm/descriptors/pool5_joinsplit_d2.slbc` for `2`).
+* `routed-spend L K R D G DC STEM`: `RoutedNullifiersSlab.routedSpendSlbc` and the order its
+  witness is computed in, `STEM.slbc` and `STEM.slrn`
+  (`panzk-zkvm/artifacts/routed_nullifiers/routed_spend_{test,l8}`).
 * `futamura-upgrade-policy OUT.sembook`: `PanZk.ZkLean.ProofCompiler.upgradePolicySemBook`
   (`panzk-zkvm/artifacts/zolean/futamura_upgrade_policy.sembook`).
 * `rv64im OUT.sembook`: `PanZk.Zkvm.Rv64ImGptMmap.rv64ImGptBook`
@@ -47,7 +51,8 @@ open PanZk.Pool.Pool5JoinSplitAndPoi
 
 def usage : String :=
   "usage: panzk-artifact-emit onion-stamp OUT | prefix-spine OUT | uniform-blind-vc C R H OUT | " ++
-  "pool5-poi D OUT | pool5-joinsplit D OUT | futamura-upgrade-policy OUT | rv64im OUT | " ++
+  "pool5-poi D OUT | pool5-joinsplit D OUT | routed-spend L K R D G DC STEM | " ++
+  "futamura-upgrade-policy OUT | rv64im OUT | " ++
   "sbpf-zk-exec DIR | pancake-cap-ring OUT | defeasible-policy OUT | u64-roundtrip DIR | zktls-hkdf DIR | " ++
   "zktls-byte-classes DIR"
 
@@ -65,6 +70,10 @@ def main (args : List String) : IO UInt32 := do
     return 0
   | ["pool5-poi", d, out] => emitPool5AssociationProofSlbc (← natArg d) out; return 0
   | ["pool5-joinsplit", d, out] => emitPool5JoinSplitSlbc (← natArg d) out; return 0
+  | ["routed-spend", l, k, r, d, g, dc, stem] =>
+    PanZk.Pool.RoutedNullifiersSlab.emitRoutedSpend
+      ⟨← natArg l, ← natArg k, ← natArg r, ← natArg d, ← natArg g, ← natArg dc⟩ stem
+    return 0
   | ["futamura-upgrade-policy", out] =>
     let bytes := PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook PanZk.ZkLean.ProofCompiler.upgradePolicySemBook
     IO.FS.writeBinFile out bytes
