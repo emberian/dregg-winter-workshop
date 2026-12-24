@@ -29,7 +29,7 @@ theorem cellOf_nat (x : Dg) : cellOf x.nat = x := by
   have hd := x.d.isLt
   apply Dg.ext <;> apply BitVec.eq_of_toNat_eq <;> simp only [cellOf, Dg.nat, BitVec.toNat_ofNat, Nat.reducePow] at * <;> omega
 
-theorem Dg.nat_lt (x : Dg) : x.nat < 2 ^ 256 := by
+theorem Dg.nat_lt_two_pow (x : Dg) : x.nat < 2 ^ 256 := by
   have ha := x.a.isLt
   have hb := x.b.isLt
   have hc := x.c.isLt
@@ -91,7 +91,7 @@ private theorem sum_nat {a b c d xa xb xc xd ya yb yc yd k0 k1 k2 k3 : Nat} (h0 
 /-- The book's hash of the numbers of an asked block is the number of its digest. -/
 theorem bookH_cell {H : Comp} {Q : Asked} {x y : Dg} (q : Q x y) : bookH H Q x.nat y.nat = (H x y).nat := by
   unfold bookH
-  rw [ite_eq_left ⟨Dg.nat_lt x, Dg.nat_lt y, by rw [cellOf_nat, cellOf_nat]; exact q⟩, cellOf_nat, cellOf_nat]
+  rw [ite_eq_left ⟨Dg.nat_lt_two_pow x, Dg.nat_lt_two_pow y, by rw [cellOf_nat, cellOf_nat]; exact q⟩, cellOf_nat, cellOf_nat]
 
 /-! ## What a lane is given -/
 
@@ -320,7 +320,7 @@ theorem flowsM_bwp {d zero : W .u64} (hd : d.id < n) (h0 : zero.id < n) (v0 : V 
 
 end
 
-#assert_std_axioms cellOf_nat Dg.nat_lt nat_inj nat_word nat_low ofNat_nat below_iff trapM_bwp litM_bwp limbM_bwp add256M_bwp eqD_bwp belowM_bwp
+#assert_std_axioms cellOf_nat Dg.nat_lt_two_pow nat_inj nat_word nat_low ofNat_nat below_iff trapM_bwp litM_bwp limbM_bwp add256M_bwp eqD_bwp belowM_bwp
   aluM_bwp flowsM_bwp
 
 end PanZk.Zkvm.SolanaSquared.Book
