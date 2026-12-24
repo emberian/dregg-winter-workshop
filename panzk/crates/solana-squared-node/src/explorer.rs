@@ -560,6 +560,10 @@ impl Explorer {
     }
 
     async fn serve(self: Arc<Self>, req: Request<Incoming>) -> Reply {
+        // `localnet` asks every process that it started, and stops a network of which one does not answer.
+        if req.method() == Method::GET && req.uri().path() == "/health" {
+            return reply(StatusCode::OK, json!({ "ok": true }).to_string().into_bytes(), true);
+        }
         if req.method() != Method::GET || !asked(req.uri().path()) {
             return refuse(StatusCode::NOT_FOUND, "no such thing here");
         }
