@@ -327,6 +327,7 @@ name = "dsig-whir"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
+ "lean-c-link",
 ]
 
 [[package]]
