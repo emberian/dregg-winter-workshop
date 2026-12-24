@@ -543,3 +543,7 @@ shielded-dispatch	panzk-zkvm	lib	-	solana_squared::shielded_dispatch::	light	-	-
 whir-receiver	dsig-whir	lib	-	lean_arena::tests	light	-	-
 child-ledgers	solana-squared-node	lib	-	child_tests:: layers::swaps::	light	-	--nocapture
 child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
+ssq-credential-wallet	panzk-zkvm	lib	-	uniform_blind_vc:: pool5_joinsplit_poi::	light	-	-
+ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:credentials	-	-	light	-	--nocapture
+ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	-	light	-	-
+ssq-credential-wallet	path:dreggference/web/wallet-ext/prover-wasm	test:prover	-	-	light	-	--nocapture
