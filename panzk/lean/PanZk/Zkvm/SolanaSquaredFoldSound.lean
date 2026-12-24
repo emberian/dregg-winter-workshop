@@ -665,7 +665,7 @@ structure FoldRun (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (
   post : recAt mem (mem ret).1 = endRoot pre ((List.range n).map (kidAt mem))
   outs : (List.range 13).map (spineWord mem (mem ret).2) = (endAc H zeroAc ((List.range n).map (kidAt mem))).words
 
-/-- The hash of a proof's keys: the one it fixes, or the words carried after the instance. -/
+/-- The hash of a fold's keys: the one it fixes, or the words carried after the instance. -/
 def keysOf (fixed : Option Dg) (carry : List Word) : Dg := fixed.getD (dgAt carry 8)
 
 theorem keysM_bwp {n : Nat} {es : ESt} (fixed : Option Dg) (hn : 2 + carried fixed ≤ n) :
@@ -685,14 +685,18 @@ theorem keysM_bwp {n : Nat} {es : ESt} (fixed : Option Dg) (hn : 2 + carried fix
     bstep e h4
     exact .pure fun _ _ _ => ⟨by omega, ⟨by olt, by olt, by olt, by olt⟩, by simp only [DW.v, h1, h2, h3, h4]; rfl⟩
 
-/-- **What a run of the fold's entry establishes.** Carried are the root before (words 2 to 5), the instance (6 to 9) and
-the hash of the keys (10 to 13). `hch` is what a call of the chain's region gives, which `chain_region` proves. -/
-theorem foldProg_bwp {es : ESt} (n chain : Nat)
+/-- **What a run of the fold's entry establishes.** Carried are the root before (words 2 to 5), the instance (6 to 9) and, unless
+it is fixed, the hash of the keys (10 to 13). `hch` is what a call of the chain's region gives, which `chain_region` proves. -/
+theorem foldProg_bwp {es : ESt} (fixed : Option Dg) (n chain : Nat)
     (hch : ∀ c, CallOk c → c.region = BitVec.ofNat 64 chain → c.status = 0#64 → Chained H Q mem c.arg0 c.arg1 c.carry c.ret) :
-    SemBWP mem sponge CallOk V ⟨2 + 12⟩ true (3 + 12) es (foldProg n chain) (fun r _ _ =>
-      FoldRun H Q CallOk mem n ((dwAt 2).v V) ((dwAt 6).v V) ((dwAt 10).v V) (V r.id)) := by
+    SemBWP mem sponge CallOk V ⟨2 + carried fixed⟩ true (3 + carried fixed) es (foldProg fixed n chain) (fun r _ _ =>
+      FoldRun H Q CallOk mem n ((dwAt 2).v V) ((dwAt 6).v V) (fixed.getD ((dwAt 10).v V)) (V r.id)) := by
+  have hc : 8 ≤ carried fixed := by unfold carried; split <;> decide
   unfold foldProg
   dsimp only [W.fromConsPtr, W.fromHashPtr]
+  refine SemBWP.step (keysM_bwp fixed (by omega)) ?_
+  intro keys _ _ _ ⟨_, lk, hkeys⟩
+  rw [← hkeys]
   bstep zero h0
   bstep bound hb
   have zv : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := by simp only [DW.v, h0]; rfl
@@ -703,7 +707,7 @@ theorem foldProg_bwp {es : ESt} (n chain : Nat)
   bstep kl hkl
   have hfirst : V kl.1.id = keysFirst mem n := by rw [hkl.1]; show (mem (V kc.id)).1 = _; rw [hkc]; rfl
   have hcount : V kl.2.id = keysCount mem n := by rw [hkl.2]; show (mem (V kc.id)).2 = _; rw [hkc]; rfl
-  refine SemBWP.step (kidsM_bwp (k := ⟨dwAt 6, _, bound, dwAt 10, kl.1, kl.2⟩) hch (List.range n) _ _
+  refine SemBWP.step (kidsM_bwp (k := ⟨dwAt 6, _, bound, keys, kl.1, kl.2⟩) hch (List.range n) _ _
     ⟨dwAt 2, zero, _, _, _⟩ ⟨by dlt, by dlt, by olt, by dlt, by olt, by olt, zv, hb⟩ ⟨by dlt, by olt, by dlt, by dlt, by dlt⟩) ?_
   intro s _ _ _ ⟨_, ⟨sr, sa, sc, sd, se⟩, chk, ks, er, ea⟩
   have ac0 : Sofar.ac V ⟨dwAt 2, zero, ⟨zero, zero, zero, zero⟩, ⟨zero, zero, zero, zero⟩, ⟨zero, zero, zero, zero⟩⟩ = zeroAc := by
@@ -749,14 +753,14 @@ theorem FoldRun.mono {C C' : SRec → Prop} (h : ∀ c, C c → C' c) {mem : Hea
 
 /-- **What an accepted run of a fold's book establishes.** `book` is any book whose region `entry` is the fold's entry and whose
 region `ch` is the chain's (`foldBook_has`: `foldBook` is one). A record of the entry that derives in the book's semantics with
-status `0`, carrying the root before, the instance and the hash of the keys, is of a run as `FoldRun` says, each call of a child's
+status `0`, carrying the root before, the instance and, unless it is fixed, the hash of the keys, is of a run as `FoldRun` says, each call of a child's
 verifier a record that derives in the book's semantics. -/
-theorem fold_entry_run (hs : IsComp H Q sponge) (book : SemBook) (n : Nat) {entry ch : Nat} (lt : ch < 2 ^ 64) (elt : entry < 2 ^ 64)
+theorem fold_entry_run (hs : IsComp H Q sponge) (book : SemBook) (fixed : Option Dg) (n : Nat) {entry ch : Nat} (lt : ch < 2 ^ 64) (elt : entry < 2 ^ 64)
     (hids : ∀ src ∈ book.srcs, src.regionId < 2 ^ 64)
-    (hentry : ∀ src ∈ book.srcs, src.regionId = entry → src = SemM.regionC entry "ssq_fold" 1 12 (foldProg n ch))
+    (hentry : ∀ src ∈ book.srcs, src.regionId = entry → src = SemM.regionC entry "ssq_fold" 1 (carried fixed) (foldProg fixed n ch))
     (hchain : ∀ src ∈ book.srcs, src.regionId = ch → src = SemM.regionC ch "ssq_fold_chain" 1 8 (chainProg ch))
     (mem : Heap) (r : SRec) (hder : BookSem book mem sponge r) (hreg : r.region = BitVec.ofNat 64 entry) (hst : r.status = 0#64) :
-    FoldRun H Q (fun c => BookSem book mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (dgAt r.carry 8) r.ret := by
+    FoldRun H Q (fun c => BookSem book mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) r.ret := by
   have hRegions : ∀ src ∈ book.srcs, RegionSatisfiesContract book sponge (foldContracts H Q book ch) src := by
     intro src hsrc
     by_cases e : src.regionId = ch
@@ -772,8 +776,8 @@ theorem fold_entry_run (hs : IsComp H Q sponge) (book : SemBook) (n : Nat) {entr
       rwa [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (hids src hsrc), Nat.mod_eq_of_lt elt] at e
     have he := hentry src hsrc hz
     subst he
-    obtain ⟨hsrc0, _, _, _⟩ := semRegionC_no_slots entry "ssq_fold" 1 12 (foldProg n ch)
-    have hnc : (SemM.regionC entry "ssq_fold" 1 12 (foldProg n ch)).ncarry = 12 := by rw [hsrc0]
+    obtain ⟨hsrc0, _, _, _⟩ := semRegionC_no_slots entry "ssq_fold" 1 (carried fixed) (foldProg fixed n ch)
+    have hnc : (SemM.regionC entry "ssq_fold" 1 (carried fixed) (foldProg fixed n ch)).ncarry = carried fixed := by rw [hsrc0]
     rw [hnc] at hclen
     have hch : ∀ c, (BookSem book mem sponge c ∧ ContractCallOk (foldContracts H Q book ch) mem c) →
         c.region = BitVec.ofNat 64 ch → c.status = 0#64 → Chained H Q mem c.arg0 c.arg1 c.carry c.ret := by
@@ -781,25 +785,30 @@ theorem fold_entry_run (hs : IsComp H Q sponge) (book : SemBook) (n : Nat) {entr
       have h := hc.2 hs0
       rw [hr, BitVec.toNat_ofNat, Nat.mod_eq_of_lt lt] at h
       simpa [foldContracts] using h
-    have hlog : ∀ qr ∈ (evalSrc (SemM.regionC entry "ssq_fold" 1 12 (foldProg n ch)) r.arg0 r.arg1 r.fuelIn r.carry rs).log,
+    have hlog : ∀ qr ∈ (evalSrc (SemM.regionC entry "ssq_fold" 1 (carried fixed) (foldProg fixed n ch)) r.arg0 r.arg1 r.fuelIn r.carry rs).log,
         EnvLogOk mem sponge (fun c => BookSem book mem sponge c ∧ ContractCallOk (foldContracts H Q book ch) mem c) qr := by
       intro qr hqr
       refine ⟨hlogOk qr hqr, fun c hc => ?_⟩
       have hd : BookSem book mem sponge c := hcalls c (by rw [← hfilt]; exact List.mem_filterMap.mpr ⟨qr, hqr, hc⟩)
       exact ⟨hd, prove_sembook_all_records book hids sponge (foldContracts H Q book ch) hRegions mem c hd⟩
-    have key := (SemM.evalSrcC_wp entry "ssq_fold" 1 12 (foldProg n ch) r.arg0 r.arg1 r.fuelIn r.carry hclen rs
+    have key := (SemM.evalSrcC_wp entry "ssq_fold" 1 (carried fixed) (foldProg fixed n ch) r.arg0 r.arg1 r.fuelIn r.carry hclen rs
       (fun ret log => (∀ qr ∈ log, EnvLogOk mem sponge
           (fun c => BookSem book mem sponge c ∧ ContractCallOk (foldContracts H Q book ch) mem c) qr) →
-        FoldRun H Q (fun c => BookSem book mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (dgAt r.carry 8) ret)
+        FoldRun H Q (fun c => BookSem book mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) ret)
       (fun V es₁ _ _ hvc _ => ⟨fun hlen₁ hgLt hgBit hAgF hStF hLogF => by
-        have hd : ∀ j (_ : j + 3 < 12), DW.v V (dwAt (2 + j)) = dgAt r.carry j := fun j hj =>
+        have hd : ∀ j (_ : j + 3 < carried fixed), DW.v V (dwAt (2 + j)) = dgAt r.carry j := fun j hj =>
           Dg.ext (hvc j (by omega)) (hvc (j + 1) (by omega)) (hvc (j + 2) (by omega)) (hvc (j + 3) (by omega))
-        have h := ((foldProg_bwp (H := H) (Q := Q) (es := es₁) n ch hch).weaken
+        have hc : 8 ≤ carried fixed := by unfold carried; split <;> decide
+        have hk : fixed.getD (DW.v V (dwAt 10)) = keysOf fixed r.carry := by
+          cases fixed with
+          | none => exact hd 8 (by decide)
+          | some d => rfl
+        have h := ((foldProg_bwp (H := H) (Q := Q) (es := es₁) fixed n ch hch).weaken
           (Q := fun retW _ _ =>
-            FoldRun H Q (fun c => BookSem book mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (dgAt r.carry 8) (V retW.id))
+            FoldRun H Q (fun c => BookSem book mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) (V retW.id))
           (fun _ _ _ _ h => by
             have h := h.mono (C' := fun c => BookSem book mem sponge c) fun _ hc => hc.1
-            rwa [hd 0 (by omega), hd 4 (by omega), hd 8 (by omega)] at h)).hold hlen₁ hgLt hgBit hAgF hStF hLogF
+            rwa [hd 0 (by omega), hd 4 (by omega), hk] at h)).hold hlen₁ hgLt hgBit hAgF hStF hLogF
         exact h⟩)
       (hstatus.trans hst)).2 hlog
     rw [hret] at key
@@ -811,28 +820,28 @@ open PanZk.Zkvm.TransparentMachine (IsMachine Has has_of machine_sound machineBo
 open PanZk.Zkvm.TransparentRun (Streams)
 open PanZk.Zkvm.TransparentDuplex (realSponge)
 
-theorem foldBook_ids (n : Nat) : (foldBook n).srcs.map (·.regionId) = List.range 11 := by
+theorem foldBook_ids (fixed : Option Dg) (n : Nat) : (foldBook fixed n).srcs.map (·.regionId) = List.range 11 := by
   show (machineBook.srcs ++ _).map (·.regionId) = _
   rw [List.map_append, ids]
-  obtain ⟨e, _, _, _⟩ := semRegionC_no_slots entryId "ssq_fold" 1 12 (foldProg n chainId)
+  obtain ⟨e, _, _, _⟩ := semRegionC_no_slots entryId "ssq_fold" 1 (carried fixed) (foldProg fixed n chainId)
   obtain ⟨c, _, _, _⟩ := semRegionC_no_slots chainId "ssq_fold_chain" 1 8 (chainProg chainId)
   simp only [List.map_cons, List.map_nil, e, c]
   rfl
 
 /-- The children's verifier in the fold's book is the one verifier. -/
-theorem foldBook_is (n : Nat) : IsMachine (foldBook n) := by
-  have key := has_of (foldBook n) 11 (by decide) (foldBook_ids n)
+theorem foldBook_is (fixed : Option Dg) (n : Nat) : IsMachine (foldBook fixed n) := by
+  have key := has_of (foldBook fixed n) 11 (by decide) (foldBook_ids fixed n)
   exact ⟨key 0 _ rfl, key 1 _ rfl, key 2 _ rfl, key 3 _ rfl, key 4 _ rfl, key 5 _ rfl, key 6 _ rfl, key 7 _ rfl, key 8 _ rfl⟩
 
 /-- **What a proof of a fold's run says of the fold** (`fold_entry_run` for `foldBook`). -/
-theorem foldBook_run (hs : IsComp H Q sponge) (n : Nat) (mem : Heap) (r : SRec) (hder : BookSem (foldBook n) mem sponge r)
+theorem foldBook_run (hs : IsComp H Q sponge) (fixed : Option Dg) (n : Nat) (mem : Heap) (r : SRec) (hder : BookSem (foldBook fixed n) mem sponge r)
     (hreg : r.region = BitVec.ofNat 64 entryId) (hst : r.status = 0#64) :
-    FoldRun H Q (fun c => BookSem (foldBook n) mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (dgAt r.carry 8) r.ret := by
-  have hid := foldBook_ids n
-  have key := has_of (foldBook n) 11 (by decide) hid
-  have at_ : ∀ k src, (foldBook n).srcs[k]? = some src → ∀ s ∈ (foldBook n).srcs, s.regionId = k → s = src :=
+    FoldRun H Q (fun c => BookSem (foldBook fixed n) mem sponge c) mem n (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) r.ret := by
+  have hid := foldBook_ids fixed n
+  have key := has_of (foldBook fixed n) 11 (by decide) hid
+  have at_ : ∀ k src, (foldBook fixed n).srcs[k]? = some src → ∀ s ∈ (foldBook fixed n).srcs, s.regionId = k → s = src :=
     fun k src hk s hm e => key k src hk s hm (by rw [e])
-  refine fold_entry_run hs (foldBook n) n (entry := entryId) (ch := chainId) (by decide) (by decide) (fun s hm => ?_)
+  refine fold_entry_run hs (foldBook fixed n) fixed n (entry := entryId) (ch := chainId) (by decide) (by decide) (fun s hm => ?_)
     (at_ entryId _ rfl) (at_ chainId _ rfl) mem r hder hreg hst
   have := List.mem_map_of_mem (f := (·.regionId)) hm
   rw [hid, List.mem_range] at this
@@ -875,13 +884,13 @@ theorem called_proof {b : SemBook} (hb : IsMachine b) {mem : Heap} {dom : UInt8}
     rfl
 
 /-- **A checked child is a proof of the shape its key names** (`called_proof`): `D` is the descriptor of a child `c` whose name is the key of the checked child `i`. -/
-theorem kid_proof (n : Nat) {mem : Heap} {dom : UInt8} {inst keys : Dg} {first cnt : Word} {i : Nat}
-    (h : KidChecked (fun c => BookSem (foldBook n) mem (realSponge 12 dom) c) mem inst keys first cnt i)
+theorem kid_proof (fixed : Option Dg) (n : Nat) {mem : Heap} {dom : UInt8} {inst keys : Dg} {first cnt : Word} {i : Nat}
+    (h : KidChecked (fun c => BookSem (foldBook fixed n) mem (realSponge 12 dom) c) mem inst keys first cnt i)
     (D : List Word) (c : Child) (hD : describes D c = true)
     (hname : recAt mem (first + (kidKey mem i + kidKey mem i)) = dgS (fun j => (nameOf 12 D).getD j 0#64) 0) :
     (readBy mem (kidBase mem i).toNat ≠ D ∧ nameOf 12 (readBy mem (kidBase mem i).toNat) = nameOf 12 D) ∨
       ∃ S : Streams, IsProof c S ∧ ∀ j w, c.stated[j]? = some w → kidStream mem i (nameWords + j) = S 0 w :=
-  called_proof (foldBook_is n) h.even h.low h.call (h.name.trans hname) c hD
+  called_proof (foldBook_is fixed n) h.even h.low h.call (h.name.trans hname) c hD
 
 end Regions
 

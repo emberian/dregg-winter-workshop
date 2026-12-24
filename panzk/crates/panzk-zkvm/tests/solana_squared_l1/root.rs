@@ -2,8 +2,8 @@
 //! Batches settled by one proof of their proofs, and ledgers inside a ledger in the same proof (`solana_squared::step::{fold, closing}`, Lean `SolanaSquaredClosingTree`).
 
 use panzk_zkvm::solana_squared::step::child::{self, Code, Settles, landing};
-use panzk_zkvm::solana_squared::step::closing::{self, BelowLeg, ClosingBook, Shown};
-use panzk_zkvm::solana_squared::step::fold::{self, Keys as FoldKeys, fold_book};
+use panzk_zkvm::solana_squared::step::closing::{BelowLeg, Shown, closing_book};
+use panzk_zkvm::solana_squared::step::fold::{self, FoldBook, Keys as FoldKeys, fold_book};
 
 use super::*;
 
@@ -25,7 +25,7 @@ impl L1 {
 fn a_fold_of_folds_settles() {
     let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
     let keys = FoldKeys::read(&sem_vm.join("verifier")).unwrap();
-    let root = ClosingBook::read_root(sem_vm, &keys).unwrap();
+    let root = FoldBook::read_root(sem_vm, &keys).unwrap();
     let (vault, bob) = (L1::vault_address(), addr(&users().bob));
     let id = solana_key(&vault.to_bytes());
     let genesis = step_ledger(id).ledger;
@@ -44,11 +44,11 @@ fn a_fold_of_folds_settles() {
     let folds: Vec<fold::Child> = kids.chunks(2).zip(80..).map(|(k, seed)| fold_book().prove_child(&inst, &keys, &[&k[0], &k[1]], [seed; 32]).unwrap()).collect();
     let all = fold_book().prove_child(&inst, &keys, &[&folds[0], &folds[1]], [85; 32]).unwrap();
     let t = Instant::now();
-    let proof = root.prove_l1(&inst, &keys, &all, &[], Opening1::EVERYDAY, [90; 32]).unwrap();
+    let proof = root.prove_l1(&inst, &keys, &all, Opening1::EVERYDAY, [90; 32]).unwrap();
     let proved = t.elapsed();
-    let programs = room_programs(closing::ROOT);
+    let programs = room_programs(fold::ROOT);
     let of_proof = proof.key(&programs).unwrap();
-    let kept = std::fs::read(sem_vm.join("solana_squared_l1").join(closing::ROOT).join(closing::KEY_FILE)).unwrap();
+    let kept = std::fs::read(sem_vm.join("solana_squared_l1").join(fold::ROOT).join(fold::KEY_FILE)).unwrap();
     assert!(kept == machine::bytes(&of_proof), "the key that was emitted is another than this proof's");
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&of_proof)].concat());
     let mut l = L1::open_with(&genesis.commitment(), step_name(&c, &[digest]));
@@ -111,7 +111,7 @@ fn a_fold_of_folds_settles() {
 fn a_ledger_inside_settles_in_the_same_proof() {
     let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
     let keys = FoldKeys::read(&sem_vm.join("verifier")).unwrap();
-    let root = ClosingBook::read_root(sem_vm, &keys).unwrap();
+    let root = FoldBook::read_root(sem_vm, &keys).unwrap();
     let (vault, bob) = (L1::vault_address(), addr(&users().bob));
     const INSIDE: Address = [0xC4; 32];
     let code = Code { tree: keys.digest() };
@@ -143,10 +143,13 @@ fn a_ledger_inside_settles_in_the_same_proof() {
     let (batch, after) = b.prove_child("open", [72; 32]).unwrap();
     let kids = t.elapsed();
     let t = Instant::now();
-    let proof = root.prove_l1(&inst, &keys, &batch, &[Shown::Below(&claim, &by)], Opening1::EVERYDAY, [73; 32]).unwrap();
+    let both = closing_book().prove_child(&inst, &keys, &batch, &[Shown::Below(&claim, &by)], [75; 32]).unwrap();
+    let closed = t.elapsed();
+    let t = Instant::now();
+    let proof = root.prove_l1(&inst, &keys, &both, Opening1::EVERYDAY, [73; 32]).unwrap();
     let proved = t.elapsed();
-    let left = root.prove_l1(&inst, &keys, &batch, &[Shown::Left], Opening1::EVERYDAY, [74; 32]).unwrap();
-    let programs = room_programs(closing::ROOT);
+    let left = root.prove_l1(&inst, &keys, &batch, Opening1::EVERYDAY, [74; 32]).unwrap();
+    let programs = room_programs(fold::ROOT);
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     let mut l = L1::open_with(&genesis, step_name(&c, &[digest]));
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
@@ -166,7 +169,7 @@ fn a_ledger_inside_settles_in_the_same_proof() {
     settled.add(l.settle_with(&good, &l.certificate(&good, &[0, 1, 2]), true, &[check])).unwrap();
     l.claim(&good, &above, 0, 1_000_000).unwrap();
     println!(
-        "a batch with a ledger inside: two proofs in {kids:.1?}, one of both in {proved:.1?}, {} bytes; {} units in {} transactions",
+        "a batch with a ledger inside: two proofs in {kids:.1?}, one of both in {closed:.1?}, the root in {proved:.1?}, {} bytes; {} units in {} transactions",
         8 * words.len(), opened.units + checked.units + told.units + settled.units, opened.calls + checked.calls + told.calls + 1
     );
 }

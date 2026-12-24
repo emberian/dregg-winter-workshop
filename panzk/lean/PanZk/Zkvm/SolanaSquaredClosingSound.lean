@@ -1102,18 +1102,14 @@ structure ClosingRun (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap
   outs : (List.range 13).map (spineWord mem (mem ret).2) = (⟨left, (kidAt mem 0).deposits, (kidAt mem 0).exits, (kidAt mem 0).acts⟩ : Ac).words
 
 set_option maxHeartbeats 2000000 in
-/-- **What a run of the entry establishes.** Carried are the root before (words 2 to 5), the instance (6 to 9) and, unless it is fixed, the hash of the keys (10 to 13). -/
-theorem closingProg_bwp {book : SemBook} {mem : Heap} {V : Nat → Word} {es : ESt} (fixed : Option Dg) :
-    SemBWP mem sponge (Known H Q book sponge mem) V ⟨2 + Fold.carried fixed⟩ true (3 + Fold.carried fixed) es (closingProg fixed) (fun r _ _ =>
-      ∃ left, ClosingRun H Q (BookSem book mem sponge) mem ((dwAt 2).v V) ((dwAt 6).v V) (fixed.getD ((dwAt 10).v V)) (V r.id) left) := by
-  have hc : 8 ≤ Fold.carried fixed := by unfold Fold.carried; split <;> decide
+/-- **What a run of the entry establishes.** Carried are the root before (words 2 to 5), the instance (6 to 9) and the hash of the keys (10 to 13). -/
+theorem closingProg_bwp {book : SemBook} {mem : Heap} {V : Nat → Word} {es : ESt} :
+    SemBWP mem sponge (Known H Q book sponge mem) V ⟨2 + 12⟩ true (3 + 12) es closingProg (fun r _ _ =>
+      ∃ left, ClosingRun H Q (BookSem book mem sponge) mem ((dwAt 2).v V) ((dwAt 6).v V) ((dwAt 10).v V) (V r.id) left) := by
   have hch : ∀ c, Known H Q book sponge mem c → c.region = BitVec.ofNat 64 chainId → c.status = 0#64 → Chained H Q mem c.arg0 c.arg1 c.carry c.ret :=
     fun c h => h.chained c
   unfold closingProg
   dsimp only [W.fromConsPtr, W.fromHashPtr, W.toConsPtr]
-  refine SemBWP.step (keysM_bwp fixed (by omega)) ?_
-  intro keys _ _ _ ⟨_, lk, hkeys⟩
-  rw [← hkeys]
   bstep zero h0
   bstep bound hb
   have zv : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := dw0 h0
@@ -1194,10 +1190,10 @@ theorem regionC_id {α : SemTy} (id : Nat) (name : String) (cost ncarry : Nat) (
   obtain ⟨e, _, _, _⟩ := semRegionC_no_slots id name cost ncarry prog
   rw [e]
 
-theorem entrySrc_id (fixed : Option Dg) : (entrySrc fixed).regionId = entryId := regionC_id ..
+theorem entrySrc_id : entrySrc.regionId = entryId := regionC_id ..
 theorem chainSrc_id : chainSrc.regionId = chainId := regionC_id ..
 
-theorem closingBook_ids (fixed : Option Dg) : (closingBook fixed).srcs.map (·.regionId) = List.range 18 := by
+theorem closingBook_ids : closingBook.srcs.map (·.regionId) = List.range 18 := by
   show (machineBook.srcs ++ _).map (·.regionId) = _
   rw [List.map_append, ids]
   simp only [List.map_cons, List.map_nil, entrySrc_id, chainSrc_id, show enteredSrc.regionId = enteredId from regionC_id ..,
@@ -1206,18 +1202,18 @@ theorem closingBook_ids (fixed : Option Dg) : (closingBook fixed).srcs.map (·.r
   rfl
 
 /-- The verifier in this book is the one verifier. -/
-theorem closingBook_is (fixed : Option Dg) : IsMachine (closingBook fixed) := by
-  have key := has_of (closingBook fixed) 18 (by decide) (closingBook_ids fixed)
+theorem closingBook_is : IsMachine closingBook := by
+  have key := has_of closingBook 18 (by decide) closingBook_ids
   exact ⟨key 0 _ rfl, key 1 _ rfl, key 2 _ rfl, key 3 _ rfl, key 4 _ rfl, key 5 _ rfl, key 6 _ rfl, key 7 _ rfl, key 8 _ rfl⟩
 
-theorem closingBook_small (fixed : Option Dg) : ∀ src ∈ (closingBook fixed).srcs, src.regionId < 2 ^ 64 := fun s hm => by
+theorem closingBook_small : ∀ src ∈ closingBook.srcs, src.regionId < 2 ^ 64 := fun s hm => by
   have := List.mem_map_of_mem (f := (·.regionId)) hm
   rw [closingBook_ids, List.mem_range] at this
   exact Nat.lt_trans this (by decide)
 
 /-- A region of the book is one of the verifier's nine or of the nine here. -/
-theorem closingBook_cases {fixed : Option Dg} {src : SemSrc} (h : src ∈ (closingBook fixed).srcs) :
-    src.regionId < entryId ∨ src = entrySrc fixed ∨ src = chainSrc ∨ src = enteredSrc ∨ src = exitedSrc ∨ src = leftSrc ∨ src = provedSrc ∨ src = doneSrc ∨
+theorem closingBook_cases {src : SemSrc} (h : src ∈ closingBook.srcs) :
+    src.regionId < entryId ∨ src = entrySrc ∨ src = chainSrc ∨ src = enteredSrc ∨ src = exitedSrc ∨ src = leftSrc ∨ src = provedSrc ∨ src = doneSrc ∨
       src = tradedSrc ∨ src = belowSrc := by
   rcases List.mem_append.1 (show src ∈ machineBook.srcs ++ _ from h) with m | m
   · have := List.mem_map_of_mem (f := (·.regionId)) m
@@ -1229,39 +1225,39 @@ theorem closingBook_cases {fixed : Option Dg} {src : SemSrc} (h : src ∈ (closi
     exact .inr m
 
 /-- A lane of a claim meets its contract when its program does over its carried wires. -/
-theorem lane_meets {fixed : Option Dg} {mem : Heap} {id : Nat} (hid : exitedId < id) (name : String) (prog : SemM (W .u64))
-    (h : ∀ (V : Nat → Word) (es : ESt), SemBWP mem sponge (Known H Q (closingBook fixed) sponge mem) V ⟨22⟩ true 23 es prog (fun o _ _ => Lane_ H Q (closingBook fixed) sponge mem V (V o.id)))
+theorem lane_meets {mem : Heap} {id : Nat} (hid : exitedId < id) (name : String) (prog : SemM (W .u64))
+    (h : ∀ (V : Nat → Word) (es : ESt), SemBWP mem sponge (Known H Q closingBook sponge mem) V ⟨22⟩ true 23 es prog (fun o _ _ => Lane_ H Q closingBook sponge mem V (V o.id)))
     (a0 a1 fuelIn : Word) (cs : List Word) (rs : List Reply) (hcs : cs.length = (SemM.regionC id name 1 20 prog).ncarry)
     (hst : (evalSrc (SemM.regionC id name 1 20 prog) a0 a1 fuelIn cs rs).status = 0#64)
-    (hlog : ∀ qr ∈ (evalSrc (SemM.regionC id name 1 20 prog) a0 a1 fuelIn cs rs).log, EnvLogOk mem sponge (Known H Q (closingBook fixed) sponge mem) qr) :
-    closingContracts H Q (closingBook fixed) (fun m => BookSem (closingBook fixed) m sponge) (SemM.regionC id name 1 20 prog).regionId mem a0 a1 cs
+    (hlog : ∀ qr ∈ (evalSrc (SemM.regionC id name 1 20 prog) a0 a1 fuelIn cs rs).log, EnvLogOk mem sponge (Known H Q closingBook sponge mem) qr) :
+    closingContracts H Q closingBook (fun m => BookSem closingBook m sponge) (SemM.regionC id name 1 20 prog).regionId mem a0 a1 cs
       (evalSrc (SemM.regionC id name 1 20 prog) a0 a1 fuelIn cs rs).ret := by
-  have own : closingContracts H Q (closingBook fixed) (fun m => BookSem (closingBook fixed) m sponge) id = fun mem _ _ cs ret =>
-      Rest_ H Q (closingBook fixed) sponge mem (dgAt cs 12) (dgAt cs 16) (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (recAt mem ret) := by
+  have own : closingContracts H Q closingBook (fun m => BookSem closingBook m sponge) id = fun mem _ _ cs ret =>
+      Rest_ H Q closingBook sponge mem (dgAt cs 12) (dgAt cs 16) (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (recAt mem ret) := by
     rw [contracts_lane hid]
     rfl
   rw [regionC_id, own]
-  refine meets_of_bwp (P := fun _ _ cs ret => Rest_ H Q (closingBook fixed) sponge mem (dgAt cs 12) (dgAt cs 16) (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (recAt mem ret)) id name 1 20 prog
+  refine meets_of_bwp (P := fun _ _ cs ret => Rest_ H Q closingBook sponge mem (dgAt cs 12) (dgAt cs 16) (dgAt cs 4) (dgAt cs 0) (dgAt cs 8) (recAt mem ret)) id name 1 20 prog
     (fun a0 a1 cs _ V es₁ _ _ hv => ?_) a0 a1 fuelIn cs rs hcs hst hlog
   have at_ : ∀ j (_ : j + 3 < 20), DW.v V (dwAt (2 + j)) = dgAt cs j := fun j hj => Dg.ext (hv j (by omega)) (hv (j + 1) (by omega)) (hv (j + 2) (by omega)) (hv (j + 3) (by omega))
   rw [← at_ 0 (by decide), ← at_ 4 (by decide), ← at_ 8 (by decide), ← at_ 12 (by decide), ← at_ 16 (by decide)]
   exact h V es₁
 
 /-- **Every record that derives in the book meets its region's contract.** -/
-theorem closingBook_known (hs : IsComp H Q sponge) (fixed : Option Dg) (mem : Heap) (r : SRec) (hder : BookSem (closingBook fixed) mem sponge r) :
-    Known H Q (closingBook fixed) sponge mem r := by
-  refine ⟨hder, records_meet _ (closingBook_small fixed) _ mem (fun src hsrc a0 a1 fuelIn cs rs hcs hst hlog => ?_) r hder⟩
+theorem closingBook_known (hs : IsComp H Q sponge) (mem : Heap) (r : SRec) (hder : BookSem closingBook mem sponge r) :
+    Known H Q closingBook sponge mem r := by
+  refine ⟨hder, records_meet _ (closingBook_small) _ mem (fun src hsrc a0 a1 fuelIn cs rs hcs hst hlog => ?_) r hder⟩
   rcases closingBook_cases hsrc with low | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · rw [contracts_low (Nat.lt_of_lt_of_le low (by decide))]; trivial
   · rw [entrySrc_id, contracts_low (by decide)]; trivial
-  · have c := chain_region (chain := chainId) hs (closingBook fixed) (by decide) mem a0 a1 fuelIn cs rs hcs hst fun qr m => ⟨(hlog qr m).1, fun c e st => by
+  · have c := chain_region (chain := chainId) hs closingBook (by decide) mem a0 a1 fuelIn cs rs hcs hst fun qr m => ⟨(hlog qr m).1, fun c e st => by
       have h := ((hlog qr m).2 c e).2 st
       unfold foldContracts
       split
       · rename_i q
         rw [q, contracts_chain] at h; exact h
       · trivial⟩
-    have own : foldContracts H Q (closingBook fixed) chainId chainId = Chained H Q := by unfold foldContracts; rw [ite_eq_left rfl]
+    have own : foldContracts H Q closingBook chainId chainId = Chained H Q := by unfold foldContracts; rw [ite_eq_left rfl]
     rw [regionC_id, own] at c
     rw [chainSrc_id, contracts_chain]
     exact c
@@ -1278,43 +1274,38 @@ theorem closingBook_known (hs : IsComp H Q sponge) (fixed : Option Dg) (mem : He
   · exact lane_meets (id := belowId) (by decide) "ssq_claim_below" belowProg (fun _ _ => below_bwp hs) a0 a1 fuelIn cs rs hcs hst hlog
 
 /-- **What a proof of a run of the emitted book says** (`ClosingRun`), for a record of its entry that derives in the book's semantics with status `0`, carrying the
-root before, the instance and, unless it is fixed, the hash of the keys. -/
-theorem closingBook_run (hs : IsComp H Q sponge) (fixed : Option Dg) (mem : Heap) (r : SRec) (hder : BookSem (closingBook fixed) mem sponge r)
+root before, the instance and the hash of the keys. -/
+theorem closingBook_run (hs : IsComp H Q sponge) (mem : Heap) (r : SRec) (hder : BookSem closingBook mem sponge r)
     (hreg : r.region = BitVec.ofNat 64 entryId) (hst : r.status = 0#64) :
-    ∃ left, ClosingRun H Q (BookSem (closingBook fixed) mem sponge) mem (dgAt r.carry 0) (dgAt r.carry 4) (keysOf fixed r.carry) r.ret left := by
+    ∃ left, ClosingRun H Q (BookSem closingBook mem sponge) mem (dgAt r.carry 0) (dgAt r.carry 4) (dgAt r.carry 8) r.ret left := by
   cases hder with
   | mk _ calls hruns hcalls =>
     obtain ⟨src, hsrc, hid, hclen, rs, hret, _, hstatus, hfilt, hlogOk⟩ := hruns
     have hz : src.regionId = entryId := by
       have e := congrArg BitVec.toNat (hid.trans hreg)
-      rwa [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (closingBook_small fixed src hsrc), Nat.mod_eq_of_lt (by decide)] at e
-    have hsrc' : src = entrySrc fixed := has_of (closingBook fixed) 18 (by decide) (closingBook_ids fixed) entryId (entrySrc fixed) rfl src hsrc (by rw [hz])
+      rwa [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (closingBook_small src hsrc), Nat.mod_eq_of_lt (by decide)] at e
+    have hsrc' : src = entrySrc := has_of closingBook 18 (by decide) closingBook_ids entryId entrySrc rfl src hsrc (by rw [hz])
     subst hsrc'
-    have hlog : ∀ qr ∈ (evalSrc (entrySrc fixed) r.arg0 r.arg1 r.fuelIn r.carry rs).log, EnvLogOk mem sponge (Known H Q (closingBook fixed) sponge mem) qr :=
-      fun qr hqr => ⟨hlogOk qr hqr, fun c hc => closingBook_known hs fixed mem c (hcalls c (by rw [← hfilt]; exact List.mem_filterMap.mpr ⟨qr, hqr, hc⟩))⟩
-    have key := meets_of_bwp (P := fun _ _ cs ret => ∃ left, ClosingRun H Q (BookSem (closingBook fixed) mem sponge) mem (dgAt cs 0) (dgAt cs 4) (keysOf fixed cs) ret left)
-      entryId "ssq_closing" 1 (Fold.carried fixed) (closingProg fixed) (fun a0 a1 cs _ V es₁ _ _ hvc => by
-        have hd : ∀ j (_ : j + 3 < Fold.carried fixed), DW.v V (dwAt (2 + j)) = dgAt cs j := fun j hj =>
+    have hlog : ∀ qr ∈ (evalSrc entrySrc r.arg0 r.arg1 r.fuelIn r.carry rs).log, EnvLogOk mem sponge (Known H Q closingBook sponge mem) qr :=
+      fun qr hqr => ⟨hlogOk qr hqr, fun c hc => closingBook_known hs mem c (hcalls c (by rw [← hfilt]; exact List.mem_filterMap.mpr ⟨qr, hqr, hc⟩))⟩
+    have key := meets_of_bwp (P := fun _ _ cs ret => ∃ left, ClosingRun H Q (BookSem closingBook mem sponge) mem (dgAt cs 0) (dgAt cs 4) (dgAt cs 8) ret left)
+      entryId "ssq_closing" 1 12 closingProg (fun a0 a1 cs _ V es₁ _ _ hvc => by
+        have hd : ∀ j (_ : j + 3 < 12), DW.v V (dwAt (2 + j)) = dgAt cs j := fun j hj =>
           Dg.ext (hvc j (by omega)) (hvc (j + 1) (by omega)) (hvc (j + 2) (by omega)) (hvc (j + 3) (by omega))
-        have hc : 8 ≤ Fold.carried fixed := by unfold Fold.carried; split <;> decide
-        have hk : fixed.getD (DW.v V (dwAt 10)) = keysOf fixed cs := by
-          cases fixed with
-          | none => exact hd 8 (by decide)
-          | some d => rfl
-        rw [← hd 0 (by omega), ← hd 4 (by omega), ← hk]
-        exact closingProg_bwp fixed)
+        rw [← hd 0 (by omega), ← hd 4 (by omega), ← hd 8 (by omega)]
+        exact closingProg_bwp)
       r.arg0 r.arg1 r.fuelIn r.carry rs hclen (hstatus.trans hst) hlog
     rw [← hret]
     exact key
 
 /-- **A checked part of the heap holds a proof of the shape its name names.** Let `D` be the descriptor of a child `c`, and `name` its name. Then either
 the run read other words of that name, which are given; or the part holds the streams of a proof of the shape `c`, whose statement is what the run read. -/
-theorem checked_proof (fixed : Option Dg) {mem : Heap} {dom : UInt8} {base : Word} {name : Dg}
-    (h : Checked (BookSem (closingBook fixed) mem (realSponge 12 dom)) mem base name) (D : List Word) (c : Child) (hD : describes D c = true)
+theorem checked_proof {mem : Heap} {dom : UInt8} {base : Word} {name : Dg}
+    (h : Checked (BookSem closingBook mem (realSponge 12 dom)) mem base name) (D : List Word) (c : Child) (hD : describes D c = true)
     (hname : name = dgS (fun j => (nameOf 12 D).getD j 0#64) 0) :
     (readBy mem base.toNat ≠ D ∧ nameOf 12 (readBy mem base.toNat) = nameOf 12 D) ∨
       ∃ S : Streams, IsProof c S ∧ ∀ j w, c.stated[j]? = some w → outOf mem base (nameWords + j) = S 0 w :=
-  called_proof (closingBook_is fixed) h.even h.low h.call (h.name.trans hname) c hD
+  called_proof closingBook_is h.even h.low h.call (h.name.trans hname) c hD
 
 /-! ## What it means for the ledger -/
 

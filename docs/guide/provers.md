@@ -70,7 +70,7 @@ A settlement costs the same whatever is in it, and Solana takes one after anothe
 |---|---|---|
 | a batch to be folded | a proof of one batch, in a form that another proof can check. Where ledgers inside the network settled in it, it takes in their proofs too | 2 |
 | a fold | one proof of two such proofs, whose batches follow one another. It has the same form, so it is folded again | 8 |
-| a root | a proof of one such proof, in the form that Solana checks | 16 |
+| a root | a proof of one such proof, in the form that Solana checks | 8 |
 
 A root settles all the batches under it, 64 at most, with 256 exits between them, by one transaction and the certificate of the last. The headers name the batches before them, so that certificate is of all.
 

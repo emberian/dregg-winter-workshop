@@ -248,7 +248,7 @@ def kidsM (chain : Nat) (k : Common) : List Nat → Sofar → SemM Sofar
     let s' ← kidM chain k i s
     kidsM chain k rest s'
 
-/-- The words that a fold or a closing carries: the root before, the instance and, if it is not `fixed`, the hash of the keys. -/
+/-- The words that a fold carries: the root before, the instance and, if it is not `fixed`, the hash of the keys. A closing's are never fixed. -/
 def carried (fixed : Option Dg) : Nat := if fixed.isSome then 8 else 12
 
 /-- The hash of the keys: a constant, or carried. -/
@@ -261,12 +261,12 @@ def keysM : Option Dg → SemM DW
     let d ← constW d.d
     pure ⟨a, b, c, d⟩
 
-/-- The entry of a fold of `n` children: carried are the root before, the instance and the hash of the keys.
+/-- The entry of a fold of `n` children: carried are the root before, the instance and the hash of the keys unless it is `fixed`.
 `chain` is the region of `chainProg`. The outputs are a state book's: a cell each, the last first. -/
-def foldProg (n chain : Nat) : SemM (W .u64) := do
+def foldProg (fixed : Option Dg) (n chain : Nat) : SemM (W .u64) := do
   let pre : DW := dwAt 2
   let inst : DW := dwAt 6
-  let keys : DW := dwAt 10
+  let keys ← keysM fixed
   let zero ← constW 0#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   let bound ← constW (BitVec.ofNat 64 actsBound)
@@ -299,11 +299,12 @@ def foldAbi (fixed : Option Dg) : StateAbi := ⟨carried fixed - 4, 13⟩
 def entryId : Nat := 9
 def chainId : Nat := 10
 
-/-- The fold of `n` children. The hash of its keys is in its statement, so that it can be a child of itself. -/
-def foldBook (n : Nat) : SemBook :=
-  { name := "solana_squared_fold", hashKind := .turboShake12, rootMode := .arenaHashPtr,
+/-- The fold of `n` children. With no `fixed` keys their hash is in its statement, so that it can be a child of itself. A *root* is of one child and has them
+fixed, once the emitter knows the shapes: its statement is a batch's, word for word, and it is no child of anything. L1 checks that one, over whatever tree of proofs there is. -/
+def foldBook (fixed : Option Dg) (n : Nat) : SemBook :=
+  { name := if fixed.isSome then "solana_squared_root" else "solana_squared_fold", hashKind := .turboShake12, rootMode := .arenaHashPtr,
     srcs := TransparentMachine.machineBook.srcs ++
-      [SemM.regionC entryId "ssq_fold" 1 12 (foldProg n chainId), SemM.regionC chainId "ssq_fold_chain" 1 8 (chainProg chainId)] }
+      [SemM.regionC entryId "ssq_fold" 1 (carried fixed) (foldProg fixed n chainId), SemM.regionC chainId "ssq_fold_chain" 1 8 (chainProg chainId)] }
 
 /-! ## Emission -/
 
@@ -359,14 +360,19 @@ def writeBook (dir name : String) (book : SemBook) (abi : StateAbi) : IO Unit :=
   IO.FS.writeFile s!"{dir}/{name}.digest" (String.join (digest.map SemVmBookDigest.hexByte) ++ "\n")
   IO.println s!"{name}: {book.srcs.length} regions, {bytes.size} bytes"
 
-/-- `ssq-fold-emit <dir> <n>`: the state book of a fold of `n` children, `solana_squared_fold`. -/
+/-- `ssq-fold-emit <dir> <n>`: the state book of a fold of `n` children, `solana_squared_fold`. `ssq-fold-emit <dir> <four words>`: `solana_squared_root`, over one child, whose keys hash to the
+words. -/
 def main (args : List String) : IO Unit := do
-  match args with
-  | [dir, n] =>
-    let some n := n.toNat? | throw (IO.userError "usage: ssq-fold-emit <dir> <children>")
+  let bad {α : Type} : IO α := throw (IO.userError "usage: ssq-fold-emit <dir> (<children> | <four words of the keys' hash>)")
+  let dir :: words := args | bad
+  match words.mapM String.toNat? with
+  | some [n] =>
     unless 0 < n && n * actsBound < 2 ^ 64 do throw (IO.userError s!"a fold of {n} children")
-    writeBook dir "solana_squared_fold" (foldBook n) (foldAbi none)
-  | _ => throw (IO.userError "usage: ssq-fold-emit <dir> <children>")
+    writeBook dir "solana_squared_fold" (foldBook none n) (foldAbi none)
+  | some [a, b, c, d] =>
+    let k := some ⟨BitVec.ofNat 64 a, BitVec.ofNat 64 b, BitVec.ofNat 64 c, BitVec.ofNat 64 d⟩
+    writeBook dir "solana_squared_root" (foldBook k 1) (foldAbi k)
+  | _ => bad
 
 #assert_std_axioms chainProg itemsM kidM kidsM foldProg foldBook shape main
 

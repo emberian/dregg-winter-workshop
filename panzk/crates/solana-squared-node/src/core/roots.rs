@@ -76,7 +76,7 @@ pub struct Pace {
 
 impl Default for Pace {
     fn default() -> Self {
-        Pace { proofs: [2_500, 2_000, 3_000, 16_000, 28_000], settles: 2_000 }
+        Pace { proofs: [2_500, 2_000, 3_000, 16_000, 15_000], settles: 2_000 }
     }
 }
 

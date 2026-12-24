@@ -2149,7 +2149,7 @@ pub(crate) fn room_key(profile: BinZkProfile, name: &str) -> Result<[Vec<u64>; 2
     Ok(k)
 }
 
-/// The key of roots, and the rows of its circuits: the proofs by which L1 settles many batches at once, or one with the ledgers inside it ([`closing`]). The programs that a root is made with name one another, so the
+/// The key of roots, and the rows of its circuits: the proofs by which L1 settles many batches at once, or one with the ledgers inside it ([`fold`]). The programs that a root is made with name one another, so the
 /// key is of no network. It is read off a root, which takes half a minute to make, and so is made with the programs and kept beside them.
 pub fn root_key() -> Result<[Vec<u64>; 2], String> {
     static READ: Mutex<Option<[Vec<u64>; 2]>> = Mutex::new(None);
@@ -2157,9 +2157,9 @@ pub fn root_key() -> Result<[Vec<u64>; 2], String> {
     if let Some(k) = &*read {
         return Ok(k.clone());
     }
-    let path = rooms_dir().join(closing::ROOT).join(closing::KEY_FILE);
+    let path = rooms_dir().join(fold::ROOT).join(fold::KEY_FILE);
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-root-key)", path.display()))?;
-    let k = [bytes.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))).collect(), room_programs(closing::ROOT)?.book];
+    let k = [bytes.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))).collect(), room_programs(fold::ROOT)?.book];
     Ok(read.insert(k).clone())
 }
 
@@ -2183,8 +2183,8 @@ pub(crate) fn tree_keys() -> Result<Arc<fold::Keys>, String> {
 }
 
 /// The root's program.
-fn root_book() -> Result<&'static closing::ClosingBook, String> {
-    static READ: Mutex<Option<&'static closing::ClosingBook>> = Mutex::new(None);
+fn root_book() -> Result<&'static fold::FoldBook, String> {
+    static READ: Mutex<Option<&'static fold::FoldBook>> = Mutex::new(None);
     let mut read = READ.lock().map_err(why)?;
     if let Some(b) = *read {
         return Ok(b);
@@ -2193,9 +2193,9 @@ fn root_book() -> Result<&'static closing::ClosingBook, String> {
 }
 
 /// What folds and roots are made with, out of the directory `programs`, which has [`fold::files`].
-fn folding_in(programs: &std::path::Path) -> Result<(fold::Keys, &'static closing::ClosingBook), String> {
+fn folding_in(programs: &std::path::Path) -> Result<(fold::Keys, &'static fold::FoldBook), String> {
     let keys = fold::Keys::read(&programs.join("verifier"))?;
-    let root = closing::ClosingBook::read_root(programs, &keys)?;
+    let root = fold::FoldBook::read_root(programs, &keys)?;
     Ok((keys, root))
 }
 
@@ -2242,7 +2242,7 @@ pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
     manifest.step_chain()?;
     is_key_of(room, &l1_key(manifest, crate::l1::room_name(room))?[0])?;
     if let L1ExecutionKind::L1ZkProof { root: Some(root), .. } = &manifest.execution {
-        is_key_of(&format!("{}:{root}", closing::ROOT), &root_key()?[0])?;
+        is_key_of(&format!("{}:{root}", fold::ROOT), &root_key()?[0])?;
         folding().map_err(|e| format!("this machine cannot fold the proofs of batches that wait, for which it needs {} beside {}: {e}", fold::files().iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", "), rooms_dir().display()))?;
         if manifest.execution.tree()? != Some(tree_keys()?.digest()) {
             return Err("this program folds under other keys than the network's: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
@@ -2360,12 +2360,10 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
         }
         ProverJob::Root { job_id, first_seq, last_seq, root_key: root, told_hex, span_hex } => {
             let [key, _] = root_key()?;
-            is_key_of(&format!("{}:{root}", closing::ROOT), &key)?;
+            is_key_of(&format!("{}:{root}", fold::ROOT), &key)?;
             let (keys, book, span) = (tree_keys()?, root_book()?, unhex("a proof", span_hex)?);
             let (told, child) = read_span(&keys, &unhex("what a proof says", told_hex)?, &span)?;
-            // What it leaves to be claimed is L1's to establish.
-            let left = vec![Closes::Left; child.claims.len()];
-            let p = on_device(gpu, || book.prove_l1(&told.inst, &keys, &child, &left, Opening1::EVERYDAY, l1_seed(&[b"a root", &span])))?.map_err(why)?;
+            let p = on_device(gpu, || book.prove_l1(&told.inst, &keys, &child, Opening1::EVERYDAY, l1_seed(&[b"a root", &span])))?.map_err(why)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,
                 prover_id,

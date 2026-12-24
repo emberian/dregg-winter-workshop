@@ -3,8 +3,8 @@
 
 use panzk_zkvm::solana_squared::fission::{Ask, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::{Account as StepAccount, fission_child};
-use panzk_zkvm::solana_squared::step::closing::{self, ClosingBook, OrdersLegs, ProvenKey, ProvenLeg, Shown};
-use panzk_zkvm::solana_squared::step::fold::Keys as TreeKeys;
+use panzk_zkvm::solana_squared::step::closing::{self, OrdersLegs, ProvenKey, ProvenLeg, Shown, closing_book};
+use panzk_zkvm::solana_squared::step::fold::{self, FoldBook, Keys as TreeKeys};
 use panzk_zkvm::solana_squared::step::orders::{self, Filled, Order};
 
 use super::*;
@@ -20,7 +20,7 @@ fn a_market_settles_by_one_proof() {
     let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
     let dir = sem_vm.join("verifier");
     let keys = TreeKeys::read(&dir).unwrap();
-    let root = ClosingBook::read_root(sem_vm, &keys).unwrap();
+    let root = FoldBook::read_root(sem_vm, &keys).unwrap();
     let (vault, bob) = (L1::vault_address(), addr(&users().bob));
     let terms = Terms { fee: Rate { parts: 30, cap: 1 << 40 }, transfer: Rate { parts: 0, cap: 0 } };
     let market_key = ProvenKey {
@@ -78,11 +78,14 @@ fn a_market_settles_by_one_proof() {
     let (child, after) = b.prove_child("open", [63; 32]).unwrap();
     let kids = t.elapsed();
     let t = Instant::now();
-    let proof = root.prove_l1(&inst, &keys, &child, &[Shown::Traded(&order_legs, &last, &leg)], Opening1::EVERYDAY, [64; 32]).unwrap();
+    let all = closing_book().prove_child(&inst, &keys, &child, &[Shown::Traded(&order_legs, &last, &leg)], [66; 32]).unwrap();
+    let closed = t.elapsed();
+    let t = Instant::now();
+    let proof = root.prove_l1(&inst, &keys, &all, Opening1::EVERYDAY, [64; 32]).unwrap();
     let proved = t.elapsed();
-    let left = root.prove_l1(&inst, &keys, &child, &[Shown::Left; 3], Opening1::EVERYDAY, [65; 32]).unwrap();
+    let left = root.prove_l1(&inst, &keys, &child, Opening1::EVERYDAY, [65; 32]).unwrap();
 
-    let programs = room_programs(closing::ROOT);
+    let programs = room_programs(fold::ROOT);
     let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
     let mut l = L1::open_with(&genesis, step_name(&c, &[digest]));
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
@@ -108,7 +111,7 @@ fn a_market_settles_by_one_proof() {
     l.claim(&good, &above, 0, 1_000_000).unwrap();
     assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)), Some(1_000_000));
     println!(
-        "a market with two traders: the three proofs in {kids:.1?}, theirs in {proved:.1?}, {} bytes; {} units in {} transactions ({} written, {program} in the program, {weight} in the ring switch's weight, {openings} in the openings, at most {} a call; {} told, {} settled); a key of {} bytes",
+        "a market with two traders: the three proofs in {kids:.1?}, one of them in {closed:.1?}, the root in {proved:.1?}, {} bytes; {} units in {} transactions ({} written, {program} in the program, {weight} in the ring switch's weight, {openings} in the openings, at most {} a call; {} told, {} settled); a key of {} bytes",
         8 * words.len(), opened.units + checked.units + told.units + settled.units, opened.calls + checked.calls + told.calls + 1,
         opened.units, checked.most, told.units, settled.units, 8 * key.words.len()
     );

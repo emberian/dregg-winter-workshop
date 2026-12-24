@@ -10,8 +10,6 @@ publish.workspace = true
 # `scripts/emit-all --run solana-squared-node` does these and those that it is compiled from.
 [package.metadata.artifacts]
 run = ["panzk/solana-squared-l1", "panzk/solana-squared-root-key"]
-# What a library below it can read, and no node does yet. Who makes one read it moves it up.
-unread = ["panzk/solana-squared-closing-root"]
 
 [lib]
 name = "solana_squared_node"
