@@ -71,6 +71,7 @@ PART = 20                                            # gates of one executable i
 # that held its share while it waited for room kept every smaller one out, with 14 GB free.
 MEM_CHARGE = 1000 if FORGE else 48
 SLICE = "dwwinteg.slice"
+FORGE_SLOW_GB = 5                                    # the most a slow gate may have there, for it runs beside the batches: one with 6 GB kept a build waiting for ten minutes
 FORGE_LEAVE_GB = 8                                   # what stays free on forge, a shared machine with public services, whatever runs here
 BATCH_S = 480                                        # a batch that has tested for so long, and as long as it was built, gives way to the newest commit
 BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("48G", 14)
@@ -2234,8 +2235,18 @@ def slow_loop(who, heavy):
             def go(cap):
                 begins(gid, j["commit"], cap)
                 save()
-                return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf")
-            res = MEMORY.run(gid, go, HEAVY_GUESS if heavy else 2300)
+                return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf",
+                                takes=min(FORGE_SLOW_GB, S["gates"].get(gid, {}).get("peak", 0) // 1024 + 1) if FORGE else None)
+            res = go(f"{FORGE_SLOW_GB}G") if FORGE else MEMORY.run(gid, go, HEAVY_GUESS if heavy else 2300)
+            if FORGE and res["status"] == "oom":         # hbox has the memory
+                ends(gid, j["commit"], res)
+                shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
+                with LOCK:
+                    RUNNING.discard(j["own"])
+                    S["elsewhere"].append(gid)
+                    S["gates"].pop(gid, None)
+                save()
+                continue
             if not FORGE and res["status"] == "oom" and res["peak"] < MEM_SUM * 1000 and S["need"].get(gid, 0) < MEM_SUM * 1024:
                 ends(gid, j["commit"], res)
                 with LOCK:                               # it stays queued, with what it needs now known better
