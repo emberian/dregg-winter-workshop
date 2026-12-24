@@ -30,7 +30,7 @@ The theorem has the same shape in each column. *If the pieces lift, are linked a
 
 This is how an account can live on a ledger below Solana and still be the same program's. A transfer by the deployed Token program is a run of deployed bytecode. The region checks what the program's certificate asks of the accounts, and `paid_is_execution` says that `Svm.executeInstrN` of the ELF leaves what the batch wrote.
 
-Of the instructions that mainnet programs ran in our sample, 99.49% lift, at about a third of a committed word each. What does not lift is run as a cold tier or refused.
+On one mainnet slot 99.49% of the 7.2 million instructions that ran lift. What they cost was counted on another sample, one run of 508 instructions, which took 172 committed words, about a third of a word each. Nobody has counted the words of a whole slot. What does not lift is run as a cold tier or refused.
 
 === Ethereum: a contract as a tree
 

@@ -683,11 +683,12 @@ gives a vault that names its step ledger neither pool nor notes, and a committee
 
 **What no theorem here covers:**
 
-* That a `.zolean` certificate implies its Lean statement. `zkLeanSemBook_regions_sound` gives a derivation in the kernel.
-  `KernelConsistency` proves that the kernel is consistent over the fixture environment `Teeth.E` (`False`, `Eq`, `Nat`, `Exists`), for
-  derivations that type only `Prop`, `Type` and `Type 1`, and for all of them given set models of every finite height.
-  `NextSizeUpgrade` carries a statement about circuits of every size from the kernel to Lean that way. The treasury's own
-  statement uses inductive types outside that environment, so `L1Vault` still takes the step as the hypothesis `Sight.checked`.
+* That a proof which a verifier accepts is of an accepted run of the `.zolean` book: the soundness of the proof system, which `L1Vault`
+  takes as the hypothesis `Sight.checked`. From the run on it is proved. `zkLeanSemBook_regions_sound` gives a derivation in the kernel,
+  and `VaultFloorConsistency.vault_admits_below_three` that one which types only `Prop`, `Type` and `Type 1`, over the treasury's own
+  environment, makes `VaultAdmits` true; `AgileVerifierConsistency.agile_admits_consistent_below_three` says the same of a replaceable
+  verifier. For a statement in another environment the model has to be built first, and a derivation in higher sorts needs a set model of
+  their height.
 * The Rust writer from a `CircuitDesc` to the word circuit that is proved (`vk_refine.rs`), and the Rust decoder of a statement's
   public words. Lean's circuits are over the naturals and the proved ones over 64-bit words, so `VaultLive` holds of the proved
   circuit only up to counts near `2^64`.

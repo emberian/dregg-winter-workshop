@@ -843,7 +843,7 @@ def pow2Lt30 (d : Nat) : SP Nat := do
   requireLt d (← SP.const 30#64)
   pow2Shift5 d
 
-/-! ### 7a. `zkLeanSemBook` Regions (`R_0 .. R_15`) -/
+/-! ### 7a. `zkLeanSemBook` Regions (`R_0 .. R_16`, `R_24`) -/
 
 /-- **`R_1: merkle_climb`** (`cost = 1`): climbs `depth` binary `TurboShake12` Merkle levels from
 `curHashPtr` (`arg0`) using `(depth | (idx << 16), pathPtr)` at `arg1`, trapping if `(idx >> depth) ≠ 0`. -/
@@ -2693,10 +2693,10 @@ def zlReflectSrc : SemSrc := SP.region 15 "reflect_goal" 2 do
   requireHashEq gHash zlGoalHash
   SP.call one rootId zlHdrPtr one
 
-/-- **The 24-Region Narrow Ragged `ZkLeanSemVm` Book (`zklean_semvm.sembook`).**
+/-- **The Narrow Ragged `ZkLeanSemVm` Book (`zklean_semvm.sembook`)**, regions `R_0 .. R_24` (`zkLeanSemBook_ids`).
 Includes `R_0..R_16` core kernel checking plus `R_17..R_23` linear-pass custom user inductive
 verification (`#IND/#CTOR/#REC` strict positivity, 2-word SWAR `LevelNorm`, `Prop` large-elim
-guard, canonical recursor & `ι`-reduction synthesis, and Merkle extension binding). -/
+guard, canonical recursor & `ι`-reduction synthesis, and Merkle extension binding), and `R_24`, the tree over the bus ports. -/
 def zkLeanSemBook : SemBook :=
   { name := "zklean_semvm"
     hashKind := .turboShake12
@@ -2723,7 +2723,7 @@ def zkLeanSemBook : SemBook :=
       zlPortTreeSrc          -- R_24
     ] }
 
-/-! ### 7b. Universal Rule-Hiding `zkHolSemBook` Regions (`R_0 .. R_10`) -/
+/-! ### 7b. Universal Rule-Hiding `zkHolSemBook` Regions (`R_0 .. R_11`) -/
 
 /-! The lengths of a HOL bundle's tables, in its cell 13 `(depths, counts)`: `counts` is `nA` (20 bits), `nM` (24),
 `nS` (20) from the bottom; the top 24 bits of `depths` are `nEnvAll`, above one byte for each table's depth. -/
@@ -3623,8 +3623,8 @@ theorem zkLeanSemBook_costs : ∀ s ∈ zkLeanSemBook.srcs, 1 ≤ s.cost ∧ s.c
 theorem zkHolSemBook_costs : ∀ s ∈ zkHolSemBook.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 :=
   zoleanBooks_facts.1.2
 
-/-- Only `R_14: check_nat_mul` in `zkLeanSemBook` carries an `IntMul64Row`; all other 15 regions in
-`zkLeanSemBook` and all 8 regions in `zkHolSemBook` contain zero multiplication or block instructions. -/
+/-- Only `R_14: check_nat_mul` in `zkLeanSemBook` carries an `IntMul64Row`; every other region of
+`zkLeanSemBook` and every region of `zkHolSemBook` contains zero multiplication or block instructions. -/
 theorem zoleanBooks_mul_isolation :
     (SemReg.compile zlCheckNatMulSrc).circuit.mulRows.length = 1 ∧
     (∀ s ∈ zkLeanSemBook.srcs, s.regionId ≠ 14 → s.ops.any hasMulOrBlockOp = false) ∧
