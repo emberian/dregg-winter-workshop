@@ -30,8 +30,8 @@ use crate::ring71::{
     sample_uniform71,
 };
 use crate::sumcheck::{
-    OpeningSumcheckMsgs, OpeningTerms, OpeningWeights, ZeroCheck, expand_factored, fastbool_point_eq_k,
-    prepare_factored_bits, prepare_factored_ternary, prepare_point_eq_bits,
+    OpeningSumcheckMsgs, OpeningTerms, OpeningWeights, WeightBlocks, ZeroCheck, expand_factored, fastbool_point_eq_k,
+    prepare_block_bits, prepare_factored_bits, prepare_factored_ternary, prepare_point_eq_bits,
     prepare_point_eq_ternary, prove_opening_sumcheck,
 };
 
@@ -95,6 +95,12 @@ pub trait LinearForm {
     /// `W(x_lo, x_hi) = Σ_j hi_j[x_hi] * lo_j[x_lo]` (`x = x_hi · |lo| + x_lo`), so packed-word
     /// openings never expand an `N`-entry dense weight vector.
     fn factored_weights(&self) -> Option<Vec<(Vec<Ext5>, Vec<Ext5>)>> {
+        None
+    }
+
+    /// Optional weights made a block at a time, for a form whose factors would be tables of `N` entries.
+    /// The opening of a packed bit column takes these first.
+    fn weight_blocks(&self) -> Option<WeightBlocks<'_>> {
         None
     }
 }
@@ -291,7 +297,14 @@ pub(crate) fn prove_open_linear_with_mask_ref<T: WordChannel + Clone>(
     assert!(mask_claim.is_none_or(|m| m.eta_powers.len() == params.shape.mask_counts));
     absorb_linear_header(tr, params, state.kind, &state.root, form, mask_claim);
 
-    let (v_claim, weights) = if let Some(terms) = form.factored_weights() {
+    let blocks = match &state.packed {
+        PackedWitness::Bits(words) => form.weight_blocks().map(|fill| (words, fill)),
+        _ => None,
+    };
+    let (v_claim, weights) = if let Some((words, fill)) = blocks {
+        let fb_params = FastBoolParams::for_num_vars(params.shape.num_vars).expect("OuterLab71Shape num_vars in 12..=28");
+        prepare_block_bits(words, fb_params.upper_vars(), fill)
+    } else if let Some(terms) = form.factored_weights() {
         assert!(!terms.is_empty() && terms.iter().all(|(lo, hi)| lo.len() * hi.len() == form.num_weights()));
         // Packed slices are whole words: `|lo|` a multiple of 64.
         let word_slices = terms[0].0.len().is_multiple_of(64);

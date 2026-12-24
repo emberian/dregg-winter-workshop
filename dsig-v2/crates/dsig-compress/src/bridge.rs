@@ -36,7 +36,8 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, WordChannel, par, poly};
 use dsig_lattice_pcs::params::BRIDGE_MASK_MAX;
 use dsig_lattice_pcs::ring71::fp_from_signed;
-use dsig_ring_switch::tables::{alpha_combined_table, powers_ext};
+use dsig_lattice_pcs::sumcheck::{WeightBlocks, fill_weights};
+use dsig_ring_switch::tables::powers_ext;
 
 /// Bits of a `GF(2^320)` element.
 pub const BIN_BITS: usize = 320;
@@ -243,6 +244,97 @@ fn reduce_40p(x: u128) -> u64 {
     if z >= P { z - P } else { z }
 }
 
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// `sum_t eta^t bit_t(alphas[i])` for every `i`, before reduction (each limb `<= 40 (P - 1)`), the 40 bytes in
+/// byte-major passes over the tile.
+#[inline(always)]
+fn lut_totals<const TILE: usize>(byte_lut: &ByteLut, alphas: &[BinExt; TILE], use_avx2: bool) -> [[u128; 5]; TILE] {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+    let mut totals = [[0u128; 5]; TILE];
+
+    // Process one 64-bit limb (8 bytes) at a time; `8 * p61 < 2^64` fits in `u64`
+    // without overflow, and each 64B-aligned `LutEntry` stays in one cache line.
+    for limb in 0..5 {
+        let mut lacc = [LutEntry([0u64; 8]); TILE];
+        let words: [u64; TILE] = core::array::from_fn(|i| alphas[i].0[limb].0);
+        let tables = &byte_lut[8 * limb..8 * limb + 8];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: AVX2 was detected above.
+            unsafe { accum_limb_avx2(&words, tables, &mut lacc) };
+        } else {
+            for bi in 0..8 {
+                let shift = bi * 8;
+                let tbl = &tables[bi];
+                for i in 0..TILE {
+                    let e = &tbl[((words[i] >> shift) & 0xff) as usize].0;
+                    let dst = &mut lacc[i].0;
+                    dst[0] += e[0];
+                    dst[1] += e[1];
+                    dst[2] += e[2];
+                    dst[3] += e[3];
+                    dst[4] += e[4];
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        for bi in 0..8 {
+            let shift = bi * 8;
+            let tbl = &tables[bi];
+            for i in 0..TILE {
+                let e = &tbl[((words[i] >> shift) & 0xff) as usize].0;
+                let dst = &mut lacc[i].0;
+                dst[0] += e[0];
+                dst[1] += e[1];
+                dst[2] += e[2];
+                dst[3] += e[3];
+                dst[4] += e[4];
+            }
+        }
+        for i in 0..TILE {
+            let dst = &mut totals[i];
+            let src = &lacc[i].0;
+            dst[0] += src[0] as u128;
+            dst[1] += src[1] as u128;
+            dst[2] += src[2] as u128;
+            dst[3] += src[3] as u128;
+            dst[4] += src[4] as u128;
+        }
+    }
+    totals
+}
+
+/// `alpha_u = eq(r, u)` for all `u`, 64 at a time, from two tables of about the square root of their number.
+struct Alphas {
+    lo: [BinExt; 6],
+    mid: Vec<BinExt>,
+    hi: Vec<BinExt>,
+}
+
+impl Alphas {
+    fn new(r: &[BinExt]) -> Self {
+        let (lo, rest) = r.split_at(6);
+        let (mid, hi) = rest.split_at(rest.len() / 2);
+        Self { lo: lo.try_into().unwrap(), mid: bin_eq_table(mid), hi: bin_eq_table(hi) }
+    }
+
+    /// `alpha_u` for `u` in `64 word .. 64 word + 64`.
+    #[inline]
+    fn of_word(&self, word: usize) -> [BinExt; 64] {
+        let mut out = [BinExt::ZERO; 64];
+        let scale = self.mid[word % self.mid.len()] * self.hi[word / self.mid.len()];
+        fill_bin_eq_scaled(&self.lo, scale, &mut out);
+        out
+    }
+}
+
 /// Batched Karatsuba dot product of `8` pairs `(eq[i], val[i])` in `Ext5`, accumulating the 15
 /// Karatsuba products in `u128` (`<= 8 * 4 * p^2 < 2^127`) and folding `X^5 = X + 5` + reducing
 /// modulo `P` ONCE per 8 elements (8x fewer `reduce128` calls and folds).
@@ -342,11 +434,33 @@ impl dsig_lattice_pcs::prover::LinearForm for BridgeClaim {
     fn weights(&self) -> Vec<Ext5> { self.weights() }
     fn weight_at(&self, z: &[Ext5]) -> Ext5 { self.weight_at(z) }
     fn factored_weights(&self) -> Option<Vec<(Vec<Ext5>, Vec<Ext5>)>> {
-        Some(vec![(alpha_combined_table(&self.r_u, &self.eta), self.slice_weights())])
+        Some(vec![(self.slice_table(), self.slice_weights())])
+    }
+    /// With one slice the factor `lo` is all of `W`.
+    fn weight_blocks(&self) -> Option<WeightBlocks<'_>> {
+        self.rho_squares.is_empty().then(|| Box::new(self.fill_slice()) as WeightBlocks<'_>)
     }
 }
 
 impl BridgeClaim {
+    /// Writes `A(u) = sum_t eta^t bit_t(alpha_u)`, the weights of slice `0`, for a range of `u` in whole words.
+    fn fill_slice(&self) -> impl Fn(usize, &mut [Ext5]) + Sync + use<> {
+        let (alphas, byte_lut, use_avx2) = (Alphas::new(&self.r_u), build_byte_lut(&self.eta), has_avx2());
+        move |at, out| {
+            assert!(at.is_multiple_of(64) && out.len().is_multiple_of(64));
+            for (i, part) in out.chunks_exact_mut(64).enumerate() {
+                let totals = lut_totals(&byte_lut, &alphas.of_word(at / 64 + i), use_avx2);
+                for (o, t) in part.iter_mut().zip(&totals) {
+                    *o = Ext5(t.map(|x| Fp::from_canonical(reduce_40p(x)).unwrap()));
+                }
+            }
+        }
+    }
+
+    fn slice_table(&self) -> Vec<Ext5> {
+        fill_weights(1 << self.r_u.len(), &self.fill_slice())
+    }
+
     /// `rho^v` for every slice `v`.
     fn slice_weights(&self) -> Vec<Ext5> {
         let mut out = vec![Ext5::ONE];
@@ -373,8 +487,7 @@ impl BridgeClaim {
         const L_LO: usize = 7;
         const TILE: usize = 1 << L_LO; // 128 elements
 
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let use_avx2 = has_avx2();
 
         let a_at = if l1 <= L_LO {
             let eq_u = poly::eq_table(&z[..l1]);
@@ -415,58 +528,7 @@ impl BridgeClaim {
                 |outer_acc, u_hi| {
                     let mut alphas = [BinExt::ZERO; TILE];
                     fill_bin_eq_scaled(r_lo, alpha_hi[u_hi], &mut alphas);
-                    let mut totals = [[0u128; 5]; TILE];
-
-                    // Process one 64-bit limb (8 bytes) at a time; `8 * p61 < 2^64` fits in `u64`
-                    // without overflow, and each 64B-aligned `LutEntry` stays in one cache line.
-                    for limb in 0..5 {
-                        let mut lacc = [LutEntry([0u64; 8]); TILE];
-                        let words: [u64; TILE] = core::array::from_fn(|i| alphas[i].0[limb].0);
-                        let tables = &byte_lut[8 * limb..8 * limb + 8];
-                        #[cfg(target_arch = "x86_64")]
-                        if use_avx2 {
-                            // SAFETY: AVX2 was detected above.
-                            unsafe { accum_limb_avx2(&words, tables, &mut lacc) };
-                        } else {
-                            for bi in 0..8 {
-                                let shift = bi * 8;
-                                let tbl = &tables[bi];
-                                for i in 0..TILE {
-                                    let e = &tbl[((words[i] >> shift) & 0xff) as usize].0;
-                                    let dst = &mut lacc[i].0;
-                                    dst[0] += e[0];
-                                    dst[1] += e[1];
-                                    dst[2] += e[2];
-                                    dst[3] += e[3];
-                                    dst[4] += e[4];
-                                }
-                            }
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        for bi in 0..8 {
-                            let shift = bi * 8;
-                            let tbl = &tables[bi];
-                            for i in 0..TILE {
-                                let e = &tbl[((words[i] >> shift) & 0xff) as usize].0;
-                                let dst = &mut lacc[i].0;
-                                dst[0] += e[0];
-                                dst[1] += e[1];
-                                dst[2] += e[2];
-                                dst[3] += e[3];
-                                dst[4] += e[4];
-                            }
-                        }
-                        for i in 0..TILE {
-                            let dst = &mut totals[i];
-                            let src = &lacc[i].0;
-                            dst[0] += src[0] as u128;
-                            dst[1] += src[1] as u128;
-                            dst[2] += src[2] as u128;
-                            dst[3] += src[3] as u128;
-                            dst[4] += src[4] as u128;
-                        }
-                    }
-
+                    let totals = lut_totals(&byte_lut, &alphas, use_avx2);
                     let mut tile_sum = Ext5::ZERO;
                     for blk in (0..TILE).step_by(8) {
                         let vals: [[u64; 5]; 8] = core::array::from_fn(|k| {
@@ -497,48 +559,69 @@ impl BridgeClaim {
     /// The weight table `W` on the hypercube (index `u + 2^l1 v`), for the prover's opening.
     pub fn weights(&self) -> Vec<Ext5> {
         let l1 = self.r_u.len();
-        let a = alpha_combined_table(&self.r_u, &self.eta);
+        let a = self.slice_table();
         let rho_v = self.slice_weights();
         let mask = (1usize << l1) - 1;
         par::map_range(a.len() * rho_v.len(), 1 << 12, |x| a[x & mask] * rho_v[x >> l1])
     }
 }
 
-/// Counts of one `v`-slice (`2^(l1 - 6)` words): bit-sliced counters, one carry-save add of the
-/// 320-bit `alpha_u` per set bit.
-fn slice_counts(words: &[u64], alphas: &[BinExt], l1: usize) -> [u32; BIN_BITS] {
-    let mut planes = vec![[0u64; 5]; l1 + 1];
-    for (w, &word) in words.iter().enumerate() {
-        let mut rest = word;
-        while rest != 0 {
-            let k = rest.trailing_zeros() as usize;
-            rest &= rest - 1;
-            let mut carry = alphas[64 * w + k].0.map(|g| g.0);
-            for plane in planes.iter_mut() {
-                let mut any = 0u64;
-                for (p, c) in plane.iter_mut().zip(carry.iter_mut()) {
-                    let next = *p & *c;
-                    *p ^= *c;
-                    *c = next;
-                    any |= next;
-                }
-                if any == 0 {
-                    break;
+/// `#{u : b(u, v) = 1 and bit t of alpha_u is 1}` at `BIN_BITS * v + t`, for all `2^l2` slices `v`: bit-sliced counters, one
+/// carry-save add of the 320-bit `alpha_u` per set bit. The words of all slices at one `u` are read together, so that
+/// each `alpha_u` is made once.
+fn slice_counts(words: &[u64], r_u: &[BinExt], l2: usize) -> Vec<u32> {
+    const CHUNK: usize = 1 << 12;
+    let alphas = Alphas::new(r_u);
+    let slice_words = words.len() >> l2;
+    let chunk = slice_words.min(CHUNK);
+    let depth = (64 * chunk).trailing_zeros() as usize + 1;
+    par::fold_range(
+        slice_words / chunk,
+        1,
+        || vec![0u32; BIN_BITS << l2],
+        |mut counts, c| {
+            let mut planes = vec![[0u64; 5]; depth << l2];
+            for w in c * chunk..(c + 1) * chunk {
+                let alpha = alphas.of_word(w);
+                for (v, planes) in planes.chunks_exact_mut(depth).enumerate() {
+                    let mut rest = words[v * slice_words + w];
+                    while rest != 0 {
+                        let k = rest.trailing_zeros() as usize;
+                        rest &= rest - 1;
+                        let mut carry = alpha[k].0.map(|g| g.0);
+                        for plane in planes.iter_mut() {
+                            let mut any = 0u64;
+                            for (p, c) in plane.iter_mut().zip(carry.iter_mut()) {
+                                let next = *p & *c;
+                                *p ^= *c;
+                                *c = next;
+                                any |= next;
+                            }
+                            if any == 0 {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-        }
-    }
-    let mut counts = [0u32; BIN_BITS];
-    for (p, plane) in planes.iter().enumerate() {
-        for (k, &word) in plane.iter().enumerate() {
-            let mut rest = word;
-            while rest != 0 {
-                counts[64 * k + rest.trailing_zeros() as usize] |= 1 << p;
-                rest &= rest - 1;
+            for (counts, planes) in counts.chunks_exact_mut(BIN_BITS).zip(planes.chunks_exact(depth)) {
+                for (p, plane) in planes.iter().enumerate() {
+                    for (k, &word) in plane.iter().enumerate() {
+                        let mut rest = word;
+                        while rest != 0 {
+                            counts[64 * k + rest.trailing_zeros() as usize] += 1 << p;
+                            rest &= rest - 1;
+                        }
+                    }
+                }
             }
-        }
-    }
-    counts
+            counts
+        },
+        |mut a, b| {
+            a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+            a
+        },
+    )
 }
 
 /// Absorb the blinded counts, draw `eta`, absorb `mask_eval`, and form the linear-form claim.
@@ -608,12 +691,7 @@ pub fn prove_bridge_with_masks(
     if masks.iter().any(|&m| !(-BRIDGE_MASK_MAX..=BRIDGE_MASK_MAX).contains(&m)) {
         return Err(BridgeError::CountRange);
     }
-    let alphas = bin_eq_table(&r[..l1]);
-    let slice_words = 1usize << (l1 - 6);
-    let rows = par::map_range(1usize << l2, 1, |v| {
-        slice_counts(&words[v * slice_words..(v + 1) * slice_words], &alphas, l1)
-    });
-    let raw_counts: Vec<u32> = rows.into_iter().flatten().collect();
+    let raw_counts = slice_counts(words, &r[..l1], l2);
     let counts: Vec<i64> = raw_counts
         .iter()
         .zip(masks)
@@ -735,6 +813,8 @@ mod tests {
 
             let weights = claim1.weights();
             assert_eq!(form(&words, &weights), claim1.value);
+            let direct = dsig_ring_switch::tables::alpha_combined_table(&claim1.r_u, &claim1.eta);
+            assert_eq!(weights[..1 << l1], direct);
             let mut tz = BinTranscript::new(b"bridge-test/z");
             let z: Vec<Ext5> = (0..n).map(|_| tz.challenge::<Ext5>()).collect();
             assert_eq!(claim1.weight_at(&z), poly::mle_eval(&weights, &z));

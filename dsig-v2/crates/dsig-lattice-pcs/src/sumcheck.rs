@@ -17,6 +17,7 @@
 //! * **`ColumnKind::GeneralFp` (`ZeroCheck::None`)**: degree-2 linear-form opening `W(x) w(x)`
 //!   with Gruen `PointEq` factoring when opening at a point.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -121,6 +122,20 @@ pub enum OpeningWeights<'a> {
     Factored(Vec<FactoredTerm>),
     /// Arbitrary dense weight table `W[0..N]`.
     Dense(Vec<Ext5>),
+    /// Weights made a block at a time, never a table of `N`. The rounds that bind the top `k` bits read
+    /// `cross[u * 2^k + v] = Σ_z W(u, z) w(v, z)` alone, and only what they leave of `W` is written down.
+    Blocks { k: usize, cross: Vec<Ext5>, fill: WeightBlocks<'a> },
+}
+
+/// `fill(at, out)` writes `W[at..at + out.len()]`; `at` and `out.len()` are multiples of 64.
+pub type WeightBlocks<'a> = Box<dyn Fn(usize, &mut [Ext5]) + Sync + 'a>;
+
+/// Weights made at a time by the passes over [`OpeningWeights::Blocks`].
+const WEIGHT_TILE: usize = 1024;
+
+/// The dense table of weights made in blocks.
+pub fn fill_weights(n: usize, fill: &(dyn Fn(usize, &mut [Ext5]) + Sync)) -> Vec<Ext5> {
+    par::fill_vec_aligned(n, Ext5::ZERO, 64, 64, fill)
 }
 
 /// One rank-one term `hi[x_hi] * lo[x_lo]` of [`OpeningWeights::Factored`], with its slice sums
@@ -233,6 +248,96 @@ pub fn prepare_factored_ternary<'a>(
     terms: Vec<(Vec<Ext5>, Vec<Ext5>)>,
 ) -> (Ext5, OpeningWeights<'a>) {
     prepare_factored(terms, |lo, k_hi| dot_lo_ternary(pos, neg, lo, k_hi))
+}
+
+/// Rounds a packed bit column of `m` variables stays packed for under weights that do not factor.
+fn dense_k(m: usize, upper: usize) -> usize {
+    upper.min(5).min(m - 6)
+}
+
+/// Evaluate `v_claim = Σ_x W(x) w(x)` on a packed bit column in the one pass that also gives the early
+/// rounds of the opening sumcheck, for weights made in blocks.
+pub fn prepare_block_bits<'a>(words: &[u64], upper_vars: usize, fill: WeightBlocks<'a>) -> (Ext5, OpeningWeights<'a>) {
+    let k = dense_k((64 * words.len()).trailing_zeros() as usize, upper_vars);
+    let cross = cross_gram(words, k, &fill);
+    let v_claim = cross.iter().step_by((1 << k) + 1).copied().sum();
+    (v_claim, OpeningWeights::Blocks { k, cross, fill })
+}
+
+/// `C[u * M + v] = Σ_z W(u, z) w(v, z)` (`M = 2^k`): the bits of eight slices `v` at one `z` are a byte, every weight
+/// is added to the bucket of its byte, and the buckets are summed at the end.
+fn cross_gram(words: &[u64], k: usize, fill: &(dyn Fn(usize, &mut [Ext5]) + Sync)) -> Vec<Ext5> {
+    let m = 1usize << k;
+    let groups = m.div_ceil(8);
+    let sw = words.len() >> k;
+    let tile_words = sw.min(WEIGHT_TILE / 64);
+    let tiles = sw / tile_words;
+    let (_, _, buckets) = par::fold_range(
+        tiles,
+        (tiles / (par::threads() * 2)).max(1),
+        || (vec![Ext5::ZERO; 64 * tile_words], vec![[0u8; 64]; groups * tile_words], vec![[0u128; 5]; m * groups * 256]),
+        |(mut weights, mut codes, mut buckets), tile| {
+            let first = tile * tile_words;
+            for g in 0..groups {
+                for (i, dst) in codes[g * tile_words..(g + 1) * tile_words].iter_mut().enumerate() {
+                    *dst = transpose_8x64_to_bytes(core::array::from_fn(|b| {
+                        let v = 8 * g + b;
+                        if v < m { words[v * sw + first + i] } else { 0 }
+                    }));
+                }
+            }
+            for u in 0..m {
+                fill(64 * (u * sw + first), &mut weights);
+                for g in 0..groups {
+                    let into = &mut buckets[(u * groups + g) * 256..][..256];
+                    let bytes = codes[g * tile_words..(g + 1) * tile_words].as_flattened();
+                    for (w, &byte) in weights.iter().zip(bytes) {
+                        add_raw_u128(&mut into[byte as usize], &w.to_raw_u64s());
+                    }
+                }
+            }
+            (weights, codes, buckets)
+        },
+        |(weights, codes, mut a), (_, _, b)| {
+            for (dst, src) in a.iter_mut().zip(b) {
+                for l in 0..5 {
+                    dst[l] += src[l];
+                }
+            }
+            (weights, codes, a)
+        },
+    );
+    (0..m * m)
+        .map(|at| {
+            let (u, v) = (at / m, at % m);
+            let mut sum = [0u128; 5];
+            for (byte, bucket) in buckets[(u * groups + v / 8) * 256..][..256].iter().enumerate() {
+                if (byte >> (v % 8)) & 1 == 1 {
+                    for l in 0..5 {
+                        sum[l] += bucket[l];
+                    }
+                }
+            }
+            reduce_u128_ext5(sum)
+        })
+        .collect()
+}
+
+/// `W_cur[z] = Σ_u eq_bound[u] W(u, z)`, what binding the top bits leaves of weights made in blocks.
+fn fold_blocks(n: usize, eq_bound: &[Ext5], fill: &(dyn Fn(usize, &mut [Ext5]) + Sync)) -> Vec<Ext5> {
+    let len = n / eq_bound.len();
+    let tile = len.min(WEIGHT_TILE);
+    par::fill_vec_aligned(len, Ext5::ZERO, tile, 1, |off, part| {
+        let mut weights = vec![Ext5::ZERO; tile];
+        for (t, dst) in part.chunks_exact_mut(tile).enumerate() {
+            for (u, &e) in eq_bound.iter().enumerate() {
+                fill(u * len + off + t * tile, &mut weights);
+                for (d, &w) in dst.iter_mut().zip(&weights) {
+                    *d += e * w;
+                }
+            }
+        }
+    })
 }
 
 fn prepare_factored<'a>(
@@ -829,7 +934,10 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
         },
         /// Dense `W_cur` active once `rnd >= k_hi`.
         Dense(Vec<Ext5>),
+        /// The cross table of the weights and the column, folded along both sides.
+        Cross(Vec<Ext5>),
     }
+    let mut blocks: Option<WeightBlocks<'_>> = None;
 
     let (k_mat, mut w_state) = match weights {
         OpeningWeights::PreparedPointEq { point, k, lo, hi, slice_sums } => {
@@ -856,8 +964,7 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
             let k_mat = upper.min(5usize.max(k_hi)).min(m - 6);
             if k_hi == 0 || k_hi > k_mat {
                 // A split above the packed phase cannot stay factored through it.
-                let k_mat = upper.min(5).min(m - 6);
-                (k_mat, WState::Dense(into_dense(terms)))
+                (dense_k(m, upper), WState::Dense(into_dense(terms)))
             } else {
                 let terms = terms
                     .into_iter()
@@ -869,9 +976,11 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
                 (k_mat, WState::Factored { k_hi, terms })
             }
         }
-        OpeningWeights::Dense(w) => {
-            let k_mat = upper.min(5).min(m - 6);
-            (k_mat, WState::Dense(w))
+        OpeningWeights::Dense(w) => (dense_k(m, upper), WState::Dense(w)),
+        OpeningWeights::Blocks { k, cross, fill } => {
+            assert_eq!(k, dense_k(m, upper));
+            blocks = Some(fill);
+            (k, WState::Cross(cross))
         }
     };
 
@@ -943,6 +1052,18 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
                 // Packed-bit linear pass against `W_cur` (length `N / 2^rnd`), `0` muls on `w`!
                 dense_w_dot_packed_bits(w_cur, words, &chals_msb)
             }
+            WState::Cross(cross) => {
+                let mut a0 = Ext5::ZERO;
+                let mut a2 = Ext5::ZERO;
+                for s in 0..g_half {
+                    let t = g_half + s;
+                    let c00 = cross[s * g_dim + s];
+                    let mixed = cross[s * g_dim + t] + cross[t * g_dim + s];
+                    a0 += c00;
+                    a2 += cross[t * g_dim + t].mul_base(Fp::new(4)) - (mixed + mixed) + c00;
+                }
+                [a0, a2]
+            }
         };
 
         // 3. Projection contribution from `FastBoolSumcheckTrack` (`O(S)`).
@@ -992,6 +1113,7 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
             WState::Dense(w_cur) => {
                 fold_msb_in_place(w_cur, r);
             }
+            WState::Cross(cross) => *cross = fold_gram_ext5(cross, g_dim, r),
         }
 
         // Bind `FastBoolSumcheckTrack`.
@@ -1004,19 +1126,18 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
     let chals_rev: Vec<Ext5> = chals_msb.iter().rev().copied().collect();
     let eq_bound = eq_table(&chals_rev);
     let mut w_cur = materialize_bits_folded(words, &eq_bound, k_mat);
-    let mut w_eval = match w_state {
+    // `W_eff = c_eval * W_cur - c_zero` (plus `w_proj_1` once entering layer 1), made where `W_cur` lies.
+    let mut w_eff = match w_state {
         WState::Dense(v) => v,
+        WState::Cross(_) => fold_blocks(64 * words.len(), &eq_bound, &blocks.expect("a cross table comes with its weights")),
         WState::Factored { .. } => unreachable!("k_hi <= k_mat transitioned to Dense"),
     };
-    debug_assert_eq!(w_cur.len(), w_eval.len());
-
-    // Pre-scale `w_eval` into `W_eff = c_eval * W_cur - c_zero` (plus `w_proj_1` once entering layer 1!).
-    let mut w_eff: Vec<Ext5> = if w_eval.len() >= 4096 {
-        par::map_range(w_eval.len(), 2048, |i| terms.c_eval * w_eval[i] - terms.c_zero)
-    } else {
-        w_eval.iter().map(|&we| terms.c_eval * we - terms.c_zero).collect()
-    };
-    w_eval.clear();
+    debug_assert_eq!(w_cur.len(), w_eff.len());
+    // A dense `W` was folded in place, in the memory of all `N`.
+    w_eff.shrink_to_fit();
+    par::for_each_chunk_mut(&mut w_eff, 2048, |_, part| {
+        part.iter_mut().for_each(|w| *w = terms.c_eval * *w - terms.c_zero);
+    });
 
     if let Some(l1) = w_proj_1.take() {
         debug_assert_eq!(l1.len(), w_eff.len());
@@ -1282,6 +1403,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
             WTernState::Dense(into_dense(terms))
         }
         OpeningWeights::Dense(v) => WTernState::Dense(v),
+        OpeningWeights::Blocks { fill, .. } => WTernState::Dense(fill_weights(1 << m, &fill)),
     };
 
     // 3. Build `eq_tau_lo = eq_table(&tau[..m - 3])` (length `N / 8`) and accumulate the
@@ -1904,6 +2026,7 @@ fn prove_opening_sumcheck_fp_fallback<T: WordChannel>(
         OpeningWeights::PointEq(pt) | OpeningWeights::PreparedPointEq { point: pt, .. } => eq_table(pt),
         OpeningWeights::Factored(terms) => into_dense(terms),
         OpeningWeights::Dense(v) => v,
+        OpeningWeights::Blocks { fill, .. } => fill_weights(w_base.len(), &fill),
     };
     let mut eq_tau = if terms.zero == ZeroCheck::Trit { eq_table(tau) } else { Vec::new() };
     let mut proj_trk = fastbool.map(|(fwd, lam)| FastBoolSumcheckTrack::new(fwd, lam));
@@ -2219,6 +2342,23 @@ mod tests {
         assert_eq!(msgs_f0, msgs_dref, "l2=0 Factored FastBool packed msgs must match exact fallback");
         assert_eq!(z_f0, z_dref);
         assert_eq!(fin_f0, fin_dref);
+
+        // The same weights made in blocks: the claim, the messages and the point of the dense table.
+        let blocks = || -> WeightBlocks<'_> { Box::new(|at, out: &mut [Ext5]| out.copy_from_slice(&dense[at..at + out.len()])) };
+        let (v_blocks, weights) = prepare_block_bits(&words, upper, blocks());
+        assert_eq!(v_blocks, v_direct);
+        let by_blocks = prove_opening_sumcheck(
+            &mut Transcript::new(b"sc-fac"), &evals, &packed, weights, &terms, Some((&fwd, &lambda)), &[],
+        );
+        assert_eq!(by_blocks, (msgs_dref.clone(), z_dref.clone(), fin_dref));
+        for k in 0..=6 {
+            let mut direct = vec![Ext5::ZERO; 1 << (2 * k)];
+            for (at, c) in direct.iter_mut().enumerate() {
+                let (u, v, len) = (at >> k, at & ((1 << k) - 1), n >> k);
+                *c = (0..len).map(|z| dense[u * len + z].mul_base(evals[v * len + z])).sum();
+            }
+            assert_eq!(cross_gram(&words, k, &blocks()), direct, "cross table of 2^{k} slices");
+        }
 
         // 4. Three-term factored forms, split inside the packed phase (`k_hi = 3`), at its end
         // (`k_hi = 6 = k_mat`) and above it (`k_hi = 7`, expanded), each against the dense table.
