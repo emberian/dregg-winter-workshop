@@ -845,6 +845,10 @@ impl Server {
             let (status, b) = self.forward(method.clone(), path, body).await;
             return reply(status, b, true);
         }
+        // Every page asks whether there is a desk, and no is an answer.
+        if self.credentials.is_none() && path == "/credentials" && method == Method::GET {
+            return answer(RpcResponse::Ok(Value::Null));
+        }
         let Some(desk) = &self.credentials else { return refuse(StatusCode::NOT_FOUND, "this network has no credentials") };
         if path == "/credentials/sets"
             && let Err(r) = self.noted(desk).await

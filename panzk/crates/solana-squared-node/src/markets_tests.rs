@@ -409,3 +409,20 @@ fn a_bundle_meets_three_sellers_at_one_price_a_good() {
     assert!(thief(&n, false).contains("stores do not move"), "{}", thief(&n, false));
     assert!(!thief(&n, true).is_empty());
 }
+
+/// One operator's blocks have no draw, and an agent's episode waits for one: a cut there would let no batch follow it, whoever sent it.
+#[test]
+fn without_producers_nobody_cuts_off_an_agents_letters() {
+    use crate::wire::AgentAct;
+    use panzk_zkvm::solana_squared::agent::{Brain, Mind, Terms};
+    let mut n = Net::new();
+    let terms = Terms { least: 5_000, reserve: 1, epoch_cap: 1, epoch_slots: 100, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800 };
+    let made = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(Mind::Vk(Brain::letters().digest()).to_bytes()), number: 0, brain: None };
+    let a = n.batch(&[], vec![made]);
+    let address_hex = a.results[0].as_ref().unwrap()["address_hex"].as_str().unwrap().to_string();
+    let cut = MempoolAction::AgentMove { address_hex, what: AgentAct::Cut, number: 1, with: None };
+    let mut d = Draft::new(&mut n.sequencer, &n.state, &[]).unwrap();
+    let why = d.offer(&mut n.sequencer, PublicItem { action: cut, seed_hex: None }).map(|_| ()).unwrap_err();
+    assert!(why.contains("producers"), "{why}");
+    n.batch(&[([9; 32], 7_000)], vec![]);
+}

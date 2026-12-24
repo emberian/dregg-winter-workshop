@@ -396,8 +396,8 @@ impl NetworkManifest {
             "names": true,
             "studio": true,
             "markets": self.genesis_markets.is_some(),
-            // Their legs are claims, which only a committee takes so far.
-            "agents": self.execution == L1ExecutionKind::CommitteeFastPath,
+            // Their legs are claims, which only a committee takes so far. An agent waits for the draws of blocks too, which producers make.
+            "agents": self.execution == L1ExecutionKind::CommitteeFastPath && self.producers.is_some(),
             "contracts": self.execution == L1ExecutionKind::CommitteeFastPath,
             "layers": self.layers_url.is_some(),
             "settledBy": if self.execution == L1ExecutionKind::CommitteeFastPath { "committee" } else { "proof" },

@@ -528,7 +528,10 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             up @ LocalnetAction::Up { .. } => {
                 let LocalnetAction::Up { no_agent, on_cluster, execution, .. } = &up else { unreachable!() };
                 let seeds = !no_agent && !on_cluster && *execution == ExecutionArg::CommitteeFastPath;
-                let net = localnet_up(&up.options().ok_or("no network to start")?)?;
+                let options = up.options().ok_or("no network to start")?;
+                // An agent waits for the draws of blocks, which producers make.
+                let seeds = seeds && !options.producers.is_empty();
+                let net = localnet_up(&options)?;
                 for p in &net.processes {
                     println!("{:<14} {}", p.name, p.url);
                 }

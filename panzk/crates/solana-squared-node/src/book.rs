@@ -1451,6 +1451,8 @@ impl Work {
         let action = match what {
             AgentAct::Mail { words, fee } => Move::Mail(Letter { sender: party()?, words: words.clone(), fee: *fee }),
             AgentAct::Fund { lamports } => Move::Fund { from: party()?, lamports: *lamports },
+            // After a cut no batch is made without the draw of the block that follows it, and one operator draws none: such a network would stand still for good.
+            AgentAct::Cut if !env.stakers => return Err("an agent's episode waits for the draw of a block, and this network's blocks have none: that takes producers".into()),
             AgentAct::Cut => Move::Cut,
             AgentAct::Crank { shown_hex } => {
                 let shown = shown_hex.as_deref().map(|h| Shown::from_bytes(&unhex("a thought", h)?).ok_or_else(|| "not a brain's thought".to_string())).transpose()?;

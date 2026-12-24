@@ -570,9 +570,9 @@ fn guarded(mut r: Reply) -> Reply {
     r
 }
 
-/// Pass the node's events on to everybody who listens, from one socket.
-async fn relay(node: String, events: broadcast::Sender<WsEvent>) {
-    let host = node.trim_start_matches("http://").to_string();
+/// Pass the node's events on to everybody who listens, from one socket. What was looked at before an event may be otherwise after it, so nothing of that is kept.
+async fn relay(f: Arc<Front>) {
+    let host = f.node.trim_start_matches("http://").to_string();
     loop {
         if let Ok(tcp) = TcpStream::connect(&host).await
             && let Ok((mut ws, _)) = tokio_tungstenite::client_async(format!("ws://{host}/ws"), tcp).await
@@ -580,7 +580,8 @@ async fn relay(node: String, events: broadcast::Sender<WsEvent>) {
             // The node pings every twenty seconds.
             while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(60), ws.next()).await {
                 if let Some(e) = m.to_text().ok().and_then(|t| serde_json::from_str(t).ok()) {
-                    let _ = events.send(e);
+                    f.kept.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    let _ = f.events.send(e);
                 }
             }
         }
@@ -666,7 +667,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))?.block_on(async {
         let listener = TcpListener::from_std(listener).map_err(|e| e.to_string())?;
         for (_, f) in &site.networks {
-            tokio::spawn(relay(f.node.clone(), f.events.clone()));
+            tokio::spawn(relay(f.clone()));
         }
         listen(listener, ROOM + sockets, move |from, req| site.clone().serve(from, req)).await;
         Ok(())
