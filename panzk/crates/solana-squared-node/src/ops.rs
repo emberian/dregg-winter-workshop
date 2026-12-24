@@ -686,7 +686,16 @@ fn account(m: &NetworkManifest, address: &[u8; 32]) -> Result<Value, String> {
 /// L1 checks all of it against the batch it settled, so a light client that lies about it has the claims refused.
 fn claim(by: &Payer, seq: u64, from: Option<String>) -> Result<(), String> {
     let (m, l1) = by.open()?;
-    pay_out(&l1, base(&asked_at(m, from).light_client_url), seq, false).map(drop)
+    let m = asked_at(m, from);
+    let node = base(&m.light_client_url);
+    if pay_out(&l1, node, seq, false)?.is_none() {
+        // L1 has a record of a settled batch for as long as any of what it pays is unclaimed (Lean `Records.Unsaid`). So nothing is left of this one, and its data says whether there was anything.
+        match paid_by(node, seq)?.1.len() {
+            0 => println!("batch {seq} pays nobody"),
+            n => println!("batch {seq} pays {n} and 0 of them are still to be claimed"),
+        }
+    }
+    Ok(())
 }
 
 /// A batch as the node at `node` shows it: its header, what it pays, and the accounts that come out in it.
@@ -699,7 +708,7 @@ pub(crate) fn paid_by(node: &str, seq: u64) -> Result<(Header, Vec<Exit>, Vec<([
     Ok((header, flows_of(&data).ok_or(no)?.1, accounts_of(&data).ok_or(no)?.into_iter().collect()))
 }
 
-/// Have L1 pay what batch `seq` pays, and what the batches do that settled with it, as the node at `node` shows them ([`pay_exits`]). The number of the last of them, where any is still to be claimed.
+/// Have L1 pay what batch `seq` pays, and what the batches do that settled with it, as the node at `node` shows them ([`pay_exits`]). The number of the last of them, or none where L1 has nothing left to pay of batch `seq`.
 pub(crate) fn pay_out(l1: &SolanaRpcL1Client, node: &str, seq: u64, lamports_only: bool) -> Result<Option<u64>, String> {
     let mut accounts = BTreeMap::new();
     let all = l1.settled_with(seq, |n| {
@@ -707,10 +716,7 @@ pub(crate) fn pay_out(l1: &SolanaRpcL1Client, node: &str, seq: u64, lamports_onl
         accounts.extend(out);
         Ok((header, exits))
     })?;
-    let Some(all) = all else {
-        println!("batch {seq} pays nobody, or everybody has it");
-        return Ok(None);
-    };
+    let Some(all) = all else { return Ok(None) };
     pay_exits(l1, &all, &accounts, lamports_only)?;
     Ok(Some(all.last))
 }
