@@ -556,7 +556,8 @@ def emit(commit, long=False):
     return bool(later) and not long
 
 
-EMITTING = threading.Event()                         # the slow loops start nothing while it is set: hbox's memory goes to the emission
+BUSY = set() if FORGE else {"the first emission"}    # while it is not empty the slow loops start nothing: hbox's memory goes to
+                                                     # the emission and to the build, which replaces what they have queued
 
 
 def lean_loop():
@@ -566,17 +567,18 @@ def lean_loop():
             e, src = S["emitted"], LEAN / "src"
             followed()
             if e and e["commit"] == c and S["lean"]:
+                BUSY.discard("the first emission")
                 doing("lean", "idle")
                 time.sleep(30)
                 continue
             c = fetch()
             doing("lean", f"checking out {c[:9]}")
             checkout(src, c)
-            EMITTING.set()
+            BUSY.add("the emission")
             try:
                 later = emit(c)
             finally:
-                EMITTING.clear()
+                BUSY.difference_update({"the emission", "the first emission"})
             followed()
             if fetch() == c and not cargo_checks(c, "lean") and later:
                 emit(c, long=True)
@@ -1222,7 +1224,12 @@ def batch(c, wide=None, asked=False, alone=False):
     swaps, ws = {}, Workspace.of(src, "Cargo.toml", c)
     rnd = 0
     while True:
-        exe, err, libs, compiled = build(src, c, good, d, crates, ws, rnd == 2)
+        if not FORGE:
+            BUSY.add("the build")
+        try:
+            exe, err, libs, compiled = build(src, c, good, d, crates, ws, rnd == 2)
+        finally:
+            BUSY.discard("the build")
         if rnd == 2 or not libs:
             break
         tip = fetch()
@@ -1399,8 +1406,8 @@ def slow_loop(who, heavy):
                 doing(who, "idle")
                 time.sleep(20)
                 continue
-            if EMITTING.is_set():
-                doing(who, f"waiting for the emission to end ({len(q)} in the queue)")
+            if BUSY:
+                doing(who, f"waiting for {' and '.join(sorted(BUSY))} to end ({len(q)} in the queue)")
                 time.sleep(10)
                 continue
             gid = min(q)[2]
