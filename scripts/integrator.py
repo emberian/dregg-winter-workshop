@@ -1039,6 +1039,9 @@ class View:
         for d in ("debug/deps", "debug/examples", "sbf"):
             (self.at / d).mkdir(parents=True)
         subprocess.run(["cp", "-al", GATE / "src", self.at / "src"], check=True)
+        for x in debug.iterdir():                            # as what build scripts wrote (OUT_DIR), which a test may read
+            if x.is_dir() and x.name not in ("deps", "examples", "incremental", ".fingerprint"):
+                subprocess.run(["cp", "-al", x, self.at / "debug"], check=True)
         for d in ("", "deps", "examples"):
             for x in os.scandir(debug / d) if (debug / d).is_dir() else []:
                 if x.is_file(follow_symlinks=False) and (not d or "." not in x.name):
