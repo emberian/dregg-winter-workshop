@@ -24,8 +24,11 @@
 //! the state the honest one for the history of accepted spends, and `honestView_trace_sound` that
 //! along any sequence of them no note is spent twice without a hash collision.
 //!
-//! What the spend's history proof attests (its openings, and that its published values are the
-//! note's routed nullifiers) is checked here in the clear from the note key ([`SpendTx`]).
+//! Here the note key and its openings are in the clear ([`SpendTx`]): this is the ladder of a nullifier that is public already, as
+//! the one a `DRGPOOL5` spend publishes is (`shielded_amm`). A note whose key, birth epoch, slot and openings stay with its owner is
+//! spent by one hiding proof of all the above ([`hiding`], Lean `PanZk.Pool.RoutedNullifiersSlab`).
+
+pub mod hiding;
 
 use std::collections::HashMap;
 
