@@ -427,7 +427,9 @@ fn a_market_ends_with_an_order_in_its_hall_and_a_leg_that_nobody_would_have() {
     let watch = Watch { from, every: 1, count: 1, asks: Asks::Last };
     let legs = vec!["Nothing".to_string(), "Something".to_string()];
     let c = ClaimsConfig { name: "Whether it has a price".into(), reads: Reads::TokensForSol, shape: Shape::Ranges { cuts: vec![1] }, legs, q: 1_000_000, watch, given: None, deadline: from + 50 };
+    let again = MarketAct::Claims { of: Act::Open { of: ClaimsConfig { name: "The same by another name".into(), ..c.clone() } } };
     let made = act(&mut n, Act::Open { of: c });
+    assert!(n.refused(again).contains("\"Whether it has a price\" is open on the same terms"));
     let at = key_of(&hex::decode(made[0]["address_hex"].as_str().unwrap()).unwrap().try_into().unwrap());
     assert_eq!(n.m().claims[&at].market.key.hall.as_ref().unwrap().rest, key_of(&n.e().house));
 

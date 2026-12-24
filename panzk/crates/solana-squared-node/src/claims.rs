@@ -461,6 +461,10 @@ impl Work {
                     return Err("a market on a price that is known already".into());
                 }
                 let key = of.key(&e.house, e.clmm)?;
+                // Its address comes of its terms, and its name is none of them.
+                if let Some(h) = m.claims.values().find(|h| h.market.key == key) {
+                    return Err(format!("\"{}\" is open on the same terms: take part in that one, or change something", h.of.name));
+                }
                 let vk = vk_of(&desc(&key));
                 self.register(vk);
                 // The commitment of a market without notes says only which epoch it began in; its address comes of that and its key.

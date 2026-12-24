@@ -18,18 +18,34 @@ import { Toasts } from "./views/toasts";
 import { Ask, Take } from "./views/take";
 import { Wallet } from "./views/wallet";
 
+/** Whether the server did not give a part of the site. */
+const [missing, setMissing] = createSignal(false);
+/** A part of the site, fetched by who opens it. A browser may never ask again for a module that did not come, so the page itself begins again once the server answers: it is where it was, since the address
+ *  says which part it is and the browser keeps the wallet. When that did not help three times in a minute it is left to the visitor. */
+const part = <T extends Parameters<typeof lazy>[0]>(load: T) => lazy((async () => {
+  try { return await load(); } catch {
+    setMissing(true);
+    const AT = "solana2/begun", now = Date.now(), begun = (JSON.parse(sessionStorage.getItem(AT) ?? "[]") as number[]).filter(t => now - t < 60_000);
+    while (begun.length < 3) {
+      await new Promise(r => setTimeout(r, 1_000));
+      if (await fetch(location.pathname, { cache: "no-store", signal: AbortSignal.timeout(10_000) }).then(r => r.ok, () => false)) { sessionStorage.setItem(AT, JSON.stringify([...begun, now])); location.reload(); break; }
+    }
+    return new Promise(() => {});
+  }
+}) as T);
+
 /** What a page needs is fetched by who opens it. The money's pages are there from the start. */
-const Docs = lazy(() => import("./views/docs"));
-const Agents = lazy(() => import("./views/agents").then(m => ({ default: m.Agents })));
-const Credentials = lazy(() => import("./views/credentials").then(m => ({ default: m.Credentials })));
-const Gate = lazy(() => import("./views/gate").then(m => ({ default: m.Gate })));
-const Layers = lazy(() => import("./views/layers").then(m => ({ default: m.Layers })));
-const Markets = lazy(() => import("./views/markets").then(m => ({ default: m.Markets })));
-const Optimize = lazy(() => import("./views/optimize").then(m => ({ default: m.Optimize })));
-const Studio = lazy(() => import("./views/studio").then(m => ({ default: m.Studio })));
-const Ledger = lazy(() => import("./views/ledger").then(m => ({ default: m.Ledger })));
-const About = lazy(() => import("./views/about").then(m => ({ default: m.About })));
-const Build = lazy(() => import("./views/build").then(m => ({ default: m.Build })));
+const Docs = part(() => import("./views/docs"));
+const Agents = part(() => import("./views/agents").then(m => ({ default: m.Agents })));
+const Credentials = part(() => import("./views/credentials").then(m => ({ default: m.Credentials })));
+const Gate = part(() => import("./views/gate").then(m => ({ default: m.Gate })));
+const Layers = part(() => import("./views/layers").then(m => ({ default: m.Layers })));
+const Markets = part(() => import("./views/markets").then(m => ({ default: m.Markets })));
+const Optimize = part(() => import("./views/optimize").then(m => ({ default: m.Optimize })));
+const Studio = part(() => import("./views/studio").then(m => ({ default: m.Studio })));
+const Ledger = part(() => import("./views/ledger").then(m => ({ default: m.Ledger })));
+const About = part(() => import("./views/about").then(m => ({ default: m.About })));
+const Build = part(() => import("./views/build").then(m => ({ default: m.Build })));
 
 const NAMES: Record<string, string> = { wallet: "Wallet", cash: "Swap", markets: "Markets", crossing: "Move SOL", layers: "Layers", studio: "Studio", names: "Names", ledger: "Explorer", build: "Build", about: "How it works", docs: "Docs", agents: "Agents", playground: "Playground", gate: "Withdrawals that a model approves", optimize: "Contracts", credentials: "Credentials", node: "Node", keys: "Your wallet", take: "A payment for you", ask: "A request for SOL" };
 /** What a page needs its network to have. */
@@ -98,6 +114,7 @@ function App() {
     </header>
     <main id="main" tabindex="-1">
       <Outcome of={open} />
+      <Show when={missing()}><p class="banner" role="alert">A part of this page did not load, because the server did not answer. It is asked for again. If nothing happens, reload the page.</p></Show>
       <Show when={chain.link().is === "down" && chain.state()}><p class="banner" role="status">The network does not answer at the moment. This page keeps trying, and shows what it read last.</p></Show>
       <Show when={session.elsewhere()}>{name => <p class="banner" role="alert">Your wallet is set to {name()}, and this page reads {chain.network()?.name}. Open the wallet, choose “Another node”, and enter {chain.url()}.</p>}</Show>
       <Show when={chain.restarted() && chain.network()?.oneTime === false}><div class="banner news" role="status">{chain.network()!.name} began anew since you were here. What you had on it, balances, names and pieces, is gone. Your wallet is still in this browser. <button type="button" class="text" onClick={() => chain.arrived()}>All right</button></div></Show>

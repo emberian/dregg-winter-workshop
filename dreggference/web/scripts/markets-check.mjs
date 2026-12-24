@@ -38,7 +38,7 @@ async function visitor(who, does) {
   await context.addInitScript(node => { localStorage.setItem("solana2/node", node); }, NODE);
   const page = await context.newPage(), errors = [];
   // The wallet signs an order again that came a batch too late, and the browser notes the first answer.
-  page.on("console", m => { if (m.type() === "error" && !/status of 400/.test(m.text())) errors.push(m.text()); });
+  page.on("console", m => { if (m.type() === "error" && !/status of 4(00|29)/.test(m.text())) errors.push(m.text()); });
   page.on("pageerror", e => errors.push(String(e)));
   /** What the node refused, and why: the console has only that it did. */
   const refused = [];
@@ -74,11 +74,11 @@ async function visitor(who, does) {
     }
   }
   // A signature is for one batch and one state of the account. Where others closed that batch first the node refuses it and the wallet signs again: that, and nothing
-  // else, may be refused.
-  const again = refused.filter(r => /\/market 400: .*(signature|closed|a nullifier's insertion)|\/submit 400: .*not the lane of batch/.test(r)), others = refused.filter(r => !again.includes(r));
+  // else, may be refused, beside what one address asks at once: all visitors of a run share one.
+  const again = refused.filter(r => /\/market 400: .*(signature|closed|a nullifier's insertion)|\/submit 400: .*not the lane of batch| 429: .*sending too much at once/.test(r)), others = refused.filter(r => !again.includes(r));
   if (refused.length) say(who + ": refused:\n" + refused.join("\n"));
   assert.deepEqual(others, []);
-  assert.deepEqual(errors.filter(e => !/status of 400/.test(e)), []);
+  assert.deepEqual(errors.filter(e => !/status of 4(00|29)/.test(e)), []);
   assert(errors.length <= again.length);
   step("no error in the console, and nothing wider than the screen");
   await context.close();
@@ -183,7 +183,7 @@ const VISITS = {
   await page.getByRole("button", { name: "Open your own", exact: true }).click();
   const opens = panel("Open a market"), asked = "Does it fall, " + Date.now().toString(36).slice(-5);
   // Far enough for the batches of its hall, also while the others make some.
-  await opens.getByLabel("Begins after").fill("60"); await opens.getByLabel("Looks at").fill("1"); await opens.getByLabel("A set costs").fill("0.01"); await opens.getByLabel(/Its name/).fill(asked);
+  await opens.getByLabel("Begins after").fill(String(50 + Math.floor(Math.random() * 12) * 3 + (Number(arg("--width") ?? 1280) < 500 ? 1 : 0))); await opens.getByLabel("Looks at").fill("1"); await opens.getByLabel("A set costs").fill("0.01"); await opens.getByLabel(/Its name/).fill(asked);
   const claim = async () => (await ask("/markets")).claims.find(c => c.name === asked);
   await press("the market is open", opens.getByRole("button", { name: "Open it", exact: true }), claim);
   await page.getByRole("button", { name: asked, exact: true }).click();
