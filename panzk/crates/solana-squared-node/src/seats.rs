@@ -314,7 +314,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let o = crate::cli::KeygenOptions { pool: false, first_epoch: Some(2), max_seqs: 3, ticket_bits: 0, ..crate::cli::KeygenOptions::new(dir.path()) };
         let m = crate::cli::generate_cluster_configs(&o).unwrap().manifest;
-        let env = Env::new(&m, [1; 32], None, dir.path()).unwrap();
+        let env = Env::new(&m, None, dir.path()).unwrap();
         let (vault, first) = (m.vault_address().unwrap(), m.member_pubkeys().unwrap());
         let own = |i: u32| load_ed25519_signing_key(dir.path().join(format!("keys/committee-{i}.ed25519.key"))).unwrap();
         let new = |n: u8| SigningKey::from_bytes(&[n; 32]);
