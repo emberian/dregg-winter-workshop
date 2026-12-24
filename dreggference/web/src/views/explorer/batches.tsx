@@ -21,13 +21,15 @@ export function Batches(p: { chain: Chain }) {
   const rows = () => { const n = home.value()?.newest ?? [], end = n.at(-1)?.seq ?? 0; return [...n, ...older().filter(r => r.seq < end)]; };
   const more = doing(async () => { const end = rows().at(-1)!.seq, { batches } = await explore<{ batches: Row[] }>(chain, "/batches/" + end); setOlder(o => [...o.filter(r => r.seq >= end), ...batches]); });
   const waits = (r: Row) => { const f = chain.producers()?.final; return !chain.producers() || (f && r.seq <= f.seq) ? `Settles in ${about(chain.settles(r.seq).seconds)}` : "Not final yet"; };
+  /** What Solana ran and took for each transaction here, over all that the index has read. */
+  const each = (h: Home) => { const n = h.totals.transactions; return n > 0 && h.settled >= settled(h) ? { on: Math.round(h.totals.l1_transactions / n), fees: BigInt(h.totals.l1_fees) / BigInt(n) } : undefined; };
   /** How many Solana has settled the vault itself says. The index adds what they cost. */
   const settled = (h: Home) => Math.min(h.batches, chain.status()?.vault?.seq ?? h.settled);
   return <Show when={home.value()} fallback={<p class={home.error() ? "banner" : "empty wait"} role="status">{home.error() ? "This node has no list of batches: " + home.error() : "Reading the batches…"}</p>}>{h => <>
     <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's newest state: {e()}</p>}</Show>
     <p class="lead"><Show when={h().batches} fallback="No batch has been made yet. The first payment makes one.">
       <Show when={settled(h()) >= h().batches} fallback={<>Solana has settled {count(settled(h()))} of {some(h().batches, "batch", "batches")}.</>}>Solana has settled all {count(h().batches)} batches.</Show>
-      {" "}Together they hold {some(h().totals.transactions, "transaction")} of {some(h().totals.accounts, "account")}.<Show when={h().settled}> To check {h().settled >= settled(h()) ? "them" : "the first " + count(h().settled)}, Solana ran {some(h().totals.l1_transactions, "transaction")} and {round(h().totals.l1_units)} compute units, for {sol(h().totals.l1_fees)} in fees.</Show>{onDevnet(chain) && " We check this network with payments of our own, and they are among these."}</Show></p>
+      {" "}Together they hold {some(h().totals.transactions, "transaction")} of {some(h().totals.accounts, "account")}.<Show when={h().settled}> To check {h().settled >= settled(h()) ? "them" : "the first " + count(h().settled)}, Solana ran {some(h().totals.l1_transactions, "transaction")} and {round(h().totals.l1_units)} compute units, for {sol(h().totals.l1_fees)} in fees.<Show when={each(h())}>{e => <> At this load that is {some(e().on, "transaction")} there and {sol(e().fees)} for each one here, and a batch costs the same when it is full.</>}</Show></Show>{onDevnet(chain) && " We check this network with payments of our own, and they are among these."}</Show></p>
     <Show when={rows().length}><section class="panel" aria-label="Batches">
       <table class="stacks batches"><thead><tr><th scope="col">Batch</th><th scope="col">Made</th><th scope="col">What happened</th><th scope="col">Solana's check</th><th scope="col">Settled</th></tr></thead>
         <tbody><For each={rows()}>{r => <tr>
