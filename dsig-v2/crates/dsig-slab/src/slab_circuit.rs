@@ -2986,6 +2986,25 @@ pub fn verify_slab_circuit_by(
     verify_slab_circuit_layout(false, circuit, pub_io, context, profile, dest, proof, receivers)
 }
 
+/// [`verify_slab_circuit`] by the receivers compiled from Lean wherever they take the plan, and by the
+/// Rust ones for a plan with lookups or Keccak-f calls ([`COMPILED_RECEIVERS`]); who ran. For a checker
+/// that says what was checked: on one core a guest's proof takes 137 ms by the compiled receivers and
+/// 38 by the Rust ones.
+pub fn verify_slab_circuit_compiled(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    dest: Destination,
+    proof: &SlabCircuitProof,
+) -> Result<Receivers, SlabCircuitError> {
+    let by = |r| verify_slab_circuit_by(circuit, pub_io, context, profile, dest, proof, r).map(|()| r);
+    match by(Receivers::Lean) {
+        Err(SlabCircuitError::Unsupported(COMPILED_RECEIVERS)) => by(Receivers::Rust),
+        ran => ran,
+    }
+}
+
 /// [`verify_slab_circuit`] over the challenge field `E` ([`prove_slab_circuit_at`]).
 pub fn verify_slab_circuit_at<E: MulField>(
     circuit: &LoadedSlabCircuit,
