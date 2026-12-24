@@ -1857,11 +1857,23 @@ def for_hbox(g):
     return g["class"] == "heavy" or on_gpu(g["line"]) or len(on_tank(g["env"])) > len(lean_exes(g["env"])) or "vulkan" in g["features"]
 
 
+RED_S = 3600                 # what is built apart, and seldom, is built again this soon while a gate of it is not green
+
+
+def not_green(gid):
+    return S["gates"].get(gid, {}).get("status") not in ("green", "never-run", None)
+
+
 def due_set():
-    """The feature set of this machine's gates longest without a build, when that is FEATURES_S ago."""
-    sets = {f"{g['crate']} {g['features']}" for g in gate_rows(GATE / "src") if g.get("features") and not g.get("request") and for_hbox(g) != FORGE}
-    k = min(sorted(sets), key=lambda k: S["wide"].get(k, 0), default=None)
-    return k if k and time.time() - S["wide"].get(k, 0) > FEATURES_S else None
+    """The feature set of this machine's gates that is longest due: FEATURES_S after its last build, or RED_S when one of its gates is not green."""
+    sets = {}
+    for g in gate_rows(GATE / "src"):
+        if g.get("features") and not g.get("request") and for_hbox(g) != FORGE:
+            k = f"{g['crate']} {g['features']}"
+            sets[k] = min(sets.get(k, FEATURES_S), RED_S if not_green(g["id"]) else FEATURES_S)
+    late = {k: time.time() - S["wide"].get(k, 0) - wait for k, wait in sets.items()}
+    k = max(sorted(late), key=late.get, default=None)
+    return k if k and late[k] > 0 else None
 
 
 def rev():
@@ -1930,7 +1942,7 @@ def batch_loop():
             if then:
                 then.pop(0)
                 diff = changed(S["alone"], pick) if S["alone"] else None
-                if time.time() - max((b["at"] for b in S["batches"] if b["id"].endswith("s")), default=0) > ALONE_S and (diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)) and batch(pick, alone=True):
+                if time.time() - max((b["at"] for b in S["batches"] if b["id"].endswith("s")), default=0) > (RED_S if any(not_green(k) and x["line"].split("\t")[1].startswith("path:") for k, x in S["gates"].items()) else ALONE_S) and (diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)) and batch(pick, alone=True):
                     S["alone"] = pick
                 continue
             if S["emitted"] and rev() != tested:
