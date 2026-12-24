@@ -78,9 +78,10 @@ def isTautologicalPair (hyp concl : Expr) : MetaM Bool := do
 /-- Walk a theorem's `forallE` / `letE` telescope in `MetaM`, collecting:
 1. `allDoms`: every binder domain (data + propositional, zeta-reduced),
 2. `propHyps`: every propositional hypothesis (`isProp dom == true`), and
-3. `concl`: the final propositional conclusion. -/
-partial def splitAllTelescope (ty : Expr) (allDoms propHyps : Array Expr := #[])
-    (unfolded : Bool := false) : MetaM (Array Expr × Array Expr × Expr) := do
+3. `concl`: the final propositional conclusion.
+What is read of them is read in `k`, where their variables are declared. -/
+partial def splitAllTelescope {α : Type} (ty : Expr) (allDoms propHyps : Array Expr) (unfolded : Bool)
+    (k : Array Expr → Array Expr → Expr → MetaM α) : MetaM α := do
   let ty := ty.consumeMData
   match ty with
   | .forallE name dom body bi =>
@@ -89,17 +90,17 @@ partial def splitAllTelescope (ty : Expr) (allDoms propHyps : Array Expr := #[])
     let allDoms' := allDoms.push domZ
     let propHyps' := if domIsProp then propHyps.push domZ else propHyps
     withLocalDecl name bi dom fun x =>
-      splitAllTelescope (body.instantiate1 x) allDoms' propHyps' unfolded
+      splitAllTelescope (body.instantiate1 x) allDoms' propHyps' unfolded k
   | .letE name lTy lVal body nonDep =>
     withLetDecl name lTy lVal (nondep := nonDep) fun x =>
-      splitAllTelescope (body.instantiate1 x) allDoms propHyps unfolded
+      splitAllTelescope (body.instantiate1 x) allDoms propHyps unfolded k
   | _ =>
     if !unfolded then
       if let some ty' ← withTransparency .reducible (unfoldDefinition? ty) then
         if ty'.consumeMData.isForall || ty'.consumeMData.isLet then
-          return ← splitAllTelescope ty' allDoms propHyps true
+          return ← splitAllTelescope ty' allDoms propHyps true k
     let conclZ ← zetaReduce ty
-    return (allDoms, propHyps, conclZ)
+    k allDoms propHyps conclZ
 
 /-- Strip metadata, zeta-reduce `let` bindings, and peel up to `fuel` reducible `abbrev` layers
 (stopping before relational `PrhlTriple` / `PrhlCoupling` / `tvDist` heads so their distribution
@@ -300,8 +301,7 @@ def checkArtifactSpec (env : Environment)
   -- 2. Run MetaM kernel-type structural inspection.
   let coreCtx : Core.Context := { fileName := "<ArtifactGate>", fileMap := default }
   let coreSt  : Core.State   := { env := env.setExporting false }
-  let checkM : MetaM (Except String Unit) := do
-    let (allDoms, hyps, concl) ← splitAllTelescope tv.type #[] #[] false
+  let checkM : MetaM (Except String Unit) := splitAllTelescope tv.type #[] #[] false fun allDoms hyps concl => do
     unless (← isProp concl) do
       return .error s!"conclusion of '{spec.thmName}' is not a Prop"
     let conclPeeled ← peelAbbrev concl

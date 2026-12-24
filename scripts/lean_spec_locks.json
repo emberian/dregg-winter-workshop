@@ -345,10 +345,10 @@
     },
     {
       "package": "panzk/lean",
-      "module": "PanZk.ZkLean.SemVmBookSound",
+      "module": "PanZk.ZkLean.ZkLeanWholeBook",
       "theorem": "PanZk.ZkLean.SemVmBookSound.zkLeanSemBook_regions_sound",
       "artifact_const": "PanZk.ZkLean.SemVmBook.zkLeanSemBook",
-      "target_const": "PanZk.ZkLean.HasType"
+      "target_const": "PanZk.ZkLean.LowTyped"
     },
     {
       "package": "panzk/lean",
@@ -356,13 +356,6 @@
       "theorem": "PanZk.ZkLean.SemVmBookSound.zkHolSemBook_regions_sound",
       "artifact_const": "PanZk.ZkLean.SemVmBook.zkHolSemBook",
       "target_const": "PanZk.HolMeta.Deriv"
-    },
-    {
-      "package": "panzk/lean",
-      "module": "PanZk.ZkLean.SemVmBookSound",
-      "theorem": "PanZk.ZkLean.SemVmBookSound.zlBuildTableTreeSrc_eval_sound",
-      "artifact_const": "PanZk.ZkLean.SemVmBook.zlBuildTableTreeSrc",
-      "target_const": "PanZk.ZkLean.SemVmBookSound.ValidBuildTableTree"
     },
     {
       "package": "panzk/lean",
@@ -454,6 +447,41 @@
       "theorem": "PanZk.Pool.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit_sat_implies_valid",
       "artifact_const": "PanZk.Pool.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit",
       "target_const": "PanZk.Pool.Pool5JoinSplitEvm.ValidPool5JoinSplitEvm"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Zkvm.SolanaSquaredBook.Sound",
+      "theorem": "PanZk.Zkvm.SolanaSquared.Book.solanaSquaredStepBook_sound",
+      "artifact_const": "PanZk.Zkvm.SolanaSquared.Book.solanaSquaredStepBook",
+      "target_const": "PanZk.Zkvm.SolanaSquared.Book.BookStep"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Zkvm.SolanaSquaredBook.ClosedSound",
+      "theorem": "PanZk.Zkvm.SolanaSquared.Book.closedStepBook_sound",
+      "artifact_const": "PanZk.Zkvm.SolanaSquared.Book.closedStepBook",
+      "target_const": "PanZk.Zkvm.SolanaSquared.Book.ClosedStep"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Zkvm.SamasikaBook.Sound",
+      "theorem": "PanZk.Zkvm.Samasika.Book.samasikaRegion_sound",
+      "artifact_const": "PanZk.Zkvm.Samasika.Book.samasikaBook",
+      "target_const": "PanZk.Zkvm.Samasika.Book.OneBlock"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Zkvm.SamasikaBook.SpanSound",
+      "theorem": "PanZk.Zkvm.Samasika.Book.samasikaSpan_sound",
+      "artifact_const": "PanZk.Zkvm.Samasika.Book.samasikaSpanBook",
+      "target_const": "PanZk.Zkvm.Samasika.Book.Spanned"
+    },
+    {
+      "package": "solana-lift/lean",
+      "module": "SolanaLift.Vault.ProgramWorld",
+      "theorem": "SolanaLift.Vault.the_closed_world",
+      "artifact_const": "SolanaLift.Vault.build",
+      "target_const": "SolanaLift.Vault.BooksOf"
     }
   ],
   "extern_interfaces": {
