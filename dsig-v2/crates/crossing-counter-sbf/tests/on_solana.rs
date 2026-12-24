@@ -8,7 +8,7 @@ use dsig_solana_wire::bridge_vault::{self as v, EXIT_DEPTH, exit_leaf, exit_root
 use dsig_solana_wire::claim_run::{BRIDGE, bytes, dg};
 use dsig_solana_wire::crossing::*;
 use dsig_solana_wire::keccak::HostKeccak256 as H;
-use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, DEPTH, ZERO, carried, chain_from, compress, wide};
+use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, DEPTH, RUN_LEN, RUN_SEED, Run, SIG_CHAINS, ZERO, carried, chain_from, compress, wide};
 use dsig_solana_wire::wind_out;
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -367,21 +367,70 @@ impl Net {
         at(&[v::WENT_SEED, self.vault.as_ref(), &(dg(key)[0] as u32).to_le_bytes()], &PROGRAM)
     }
 
-    /// Alice has what is left of the lamports of the account at `key`, which is under her key and which `opening` opens, at `to`.
-    fn by_key(&mut self, key: &[u8; 32], opening: &[u8], to: Address) -> Result<u64, String> {
-        let m = wide(&wind_out::consent(self.vault.as_array(), &dg(key), to.as_array()));
+    /// The instruction by which alice signs `m`.
+    fn signed(&self, m: &[u8; 50]) -> Instruction {
         let head: Vec<u8> = [16u16, 0xffff, 80, 0xffff, 112, m.len() as u16, 0xffff].iter().flat_map(|x| x.to_le_bytes()).collect();
-        let signed = Instruction {
-            program_id: ED25519,
-            accounts: vec![],
-            data: [&[1, 0][..], &head, self.alice.sign_message(&m).as_ref(), self.alice.pubkey().as_ref(), &m].concat(),
-        };
-        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(self.went(key)), rw(to), ro(SYSTEM), ro(INSTRUCTIONS)];
-        let ix = Instruction { program_id: PROGRAM, accounts, data: [&[v::ESCAPE, wind_out::SIGNER][..], opening, &[0]].concat() };
+        Instruction { program_id: ED25519, accounts: vec![], data: [&[1, 0][..], &head, self.alice.sign_message(m).as_ref(), self.alice.pubkey().as_ref(), m].concat() }
+    }
+
+    /// The payer's transaction of `first`, if any, and the bridge's instruction with the most units.
+    fn send_after(&mut self, first: Option<Instruction>, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Result<u64, String> {
         self.svm.expire_blockhash();
         let limit = Instruction { program_id: COMPUTE_BUDGET, accounts: vec![], data: [&[2][..], &1_400_000u32.to_le_bytes()].concat() };
-        let tx = Transaction::new_signed_with_payer(&[signed, limit, ix], Some(&self.payer.pubkey()), &[&self.payer], self.svm.latest_blockhash());
+        let all: Vec<Instruction> = first.into_iter().chain([limit, Instruction { program_id: PROGRAM, accounts, data }]).collect();
+        let tx = Transaction::new_signed_with_payer(&all, Some(&self.payer.pubkey()), &[&self.payer], self.svm.latest_blockhash());
         self.svm.send_transaction(tx).map(|m| m.compute_units_consumed).map_err(|e| format!("{:?}", e.err))
+    }
+
+    /// Alice has what is left of the lamports of the account at `key`, which is under her key and which `opening` opens, at `to`.
+    fn by_key(&mut self, key: &[u8; 32], opening: &[u8], to: Address) -> Result<u64, String> {
+        let signed = self.signed(&wide(&wind_out::consent(self.vault.as_array(), &dg(key), to.as_array())));
+        let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(self.went(key)), rw(to), ro(SYSTEM), ro(INSTRUCTIONS)];
+        self.send_after(Some(signed), accounts, [&[v::ESCAPE, wind_out::SIGNER][..], opening, &[0]].concat())
+    }
+
+    /// Where the places paid below the instance at `instance` are marked.
+    fn paid_below(&self, instance: &[u8; 32], place: u32) -> Address {
+        let name = name_below(&dg(self.vault.as_ref()), instance);
+        at(&[v::ESCAPE_SEED, &name, &(place >> v::ESCAPE_BITS).to_le_bytes()], &PROGRAM)
+    }
+
+    /// The account at `key` of the instance at `instance` leaves for `to`. `found`: what opens the instance, how many entries it had taken in, the kind, and what opens the
+    /// account under it. What a key signed is in the instruction; the rest in an account, after 5 bytes of something else.
+    fn below(&mut self, instance: &[u8; 32], key: &[u8; 32], found: &[u8], to: Address, shown: Shown) -> Result<u64, String> {
+        let records = [self.went(instance), self.paid_below(instance, dg(key)[0] as u32)];
+        let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(records[0]), rw(records[1]), rw(to), ro(SYSTEM)];
+        let (first, data) = match shown {
+            Shown::Signed(m) => {
+                accounts.extend([ro(SYSTEM), ro(INSTRUCTIONS)]);
+                (Some(self.signed(&m)), [&[v::ESCAPE_BELOW, 0][..], found, &[0]].concat())
+            }
+            Shown::Nothing | Shown::Run(_) => {
+                let from = Address::new_from_array([0xBC; 32]);
+                self.put(from, SYSTEM, 100_000_000, [&[9; 5][..], found].concat());
+                accounts.push(ro(from));
+                accounts.extend(if let Shown::Run(run) = shown { Some(ro(run)) } else { None });
+                (None, [&[v::ESCAPE_BELOW, 1][..], &5u32.to_le_bytes(), &(found.len() as u32).to_le_bytes()].concat())
+            }
+        };
+        self.send_after(first, accounts, data)
+    }
+
+    /// Begin to read a one-time signature under `vk` that sends the account at `key` to `to`, of an instance below if one is named: the run.
+    fn consent(&mut self, salt: u64, key: &[u8; 32], vk: &[u64; 4], to: &Address, instance: Option<&[u8; 32]>) -> Address {
+        let run = at(&[RUN_SEED, self.vault.as_ref(), self.payer.pubkey().as_ref(), &salt.to_le_bytes()], &PROGRAM);
+        let data = [&[v::ESCAPE_CONSENT][..], &salt.to_le_bytes(), key, bytes(vk), to.as_ref(), &7u64.to_le_bytes(), instance.map_or(&[][..], |i| i)].concat();
+        self.send(PROGRAM, vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(run), ro(SYSTEM)], data).unwrap();
+        run
+    }
+
+    /// The run as it is once every chain of the signature and the key's path were read: these tests have no one-time keys, and what reads them does not know the message.
+    fn read_whole(&mut self, run: Address) {
+        let mut a = self.get(&run);
+        let left: Vec<usize> = (72..RUN_LEN - 7).step_by(8).filter(|at| word(&a.data, *at) == SIG_CHAINS as u64 + 1).collect();
+        assert_eq!(left.len(), 1, "the one word that counts what is left to read");
+        a.data[left[0]..left[0] + 8].fill(0);
+        self.svm.set_account(run, a).unwrap();
     }
 
     /// The same out of an account, after 5 bytes of something else, when a transaction has no room for it.
@@ -399,6 +448,13 @@ impl Net {
         accounts.extend(ports.iter().map(|p| rw(*p)));
         self.send(PROGRAM, accounts, data)
     }
+}
+
+/// What an account below shows for its kind: nothing where it is paid at its own address, the message alice signed, or the run that read a one-time signature.
+enum Shown {
+    Nothing,
+    Signed([u8; 50]),
+    Run(Address),
 }
 
 /// `Ed25519SigVerify111111111111111111111111111` and `Sysvar1nstructions1111111111111111111111111`.
@@ -430,8 +486,8 @@ fn an_instance_is_paid_out_of_once() {
         net.settled_at(&s0, 3 * LAMPORTS);
         net.vault_put(v::V_FROZEN, &[1]);
         let found = [&[1][..], &o0[0], &child[..], own, bytes(&marked(0, own, &three)), &o0[1], &6u64.to_le_bytes(), &o1[0]].concat();
-        let port = net.went(&child);
-        let below = |net: &mut Net| net.escape(escaping(&found, None, &twelve), &[port]);
+        let records = [net.went(&child), net.paid_below(&child, k[0] as u32)];
+        let below = |net: &mut Net| net.escape(escaping(&found, None, &twelve), &records);
         let by_key = |net: &mut Net| net.by_key(&child, &o0[1], TO);
         let (first, second) = if key_first { (by_key(&mut net), below(&mut net)) } else { (below(&mut net), by_key(&mut net)) };
         first.unwrap();
@@ -464,7 +520,7 @@ fn a_dead_instance_gives_back_what_went_on_below_it() {
         let step = |child: &[u8; 32], left: &[u8], instance: &[u8], inbox: u64, there: &[u8]| [&child[..], own, bytes(&marked(0, own, left)), instance, &inbox.to_le_bytes(), there].concat();
         let found = [&[2][..], &o0[0], &step(&one, &three, &o0[1], 6, &o1[0]), &step(&two, &five, &o1[1], 8, &o2[0])].concat();
         let first = name_below(&dg(net.vault.as_ref()), &one);
-        let records = [net.went(&one), at(&[PORT_SEED, net.vault.as_ref(), &name_below(&dg(&first), &two)], &PROGRAM)];
+        let records = [net.went(&one), net.paid_below(&one, k[0] as u32), at(&[PORT_SEED, net.vault.as_ref(), &name_below(&dg(&first), &two)], &PROGRAM)];
         let data = escaping(&found, None, &twelve);
         if !ok {
             refused(net.escape(data, &records), "InsufficientFunds");
@@ -473,8 +529,9 @@ fn a_dead_instance_gives_back_what_went_on_below_it() {
         }
         // Not as it was on the way, not without the records of what is paid, and not with the instances in another order.
         refused(net.escape(escaping(&found, None, &five), &records), DENIED);
-        refused(net.escape(data.clone(), &records[..1]), "InvalidInstructionData");
-        assert!(net.escape(data.clone(), &[records[1], records[0]]).is_err());
+        refused(net.escape(data.clone(), &records[..2]), "InvalidInstructionData");
+        assert!(net.escape(data.clone(), &[records[2], records[1], records[0]]).is_err());
+        assert!(net.escape(data.clone(), &[records[0], records[2], records[1]]).is_err());
         // Nor by stopping at the shell, which is not the account.
         refused(net.escape(escaping(&[&[0][..], &o0[0]].concat(), None, &three), &[]), DENIED);
         let units = net.escape(data, &records).unwrap();
@@ -482,8 +539,101 @@ fn a_dead_instance_gives_back_what_went_on_below_it() {
         net.fetch().unwrap();
         // With what somebody paid its place above meanwhile.
         assert_eq!((net.get(&COUNTER).lamports, net.get(&COUNTER).data.clone()), (held + 7, twelve));
-        assert_eq!(records.map(|r| word(&net.get(&r).data, 8)), [held; 2]);
+        assert_eq!([records[0], records[2]].map(|r| word(&net.get(&r).data, 8)), [held; 2]);
     }
+}
+
+/// What somebody has in an instance and was made there leaves a frozen vault as an account of the vault's ledger does, by what its kind asks, out of what the ledger holds
+/// for the instance (Lean `Moves.below`). The holder of a key signs for one instance: the same account in another, or in the vault's ledger, does not move by that.
+#[test]
+fn an_account_made_below_leaves_once() {
+    const TO: Address = Address::new_from_array([0x77; 32]);
+    const M: u64 = 1_000_000;
+    let mut net = Net::new();
+    net.put(TO, SYSTEM, LAMPORTS, vec![]);
+    let vault = *net.vault.as_array();
+    let beside = |bit: u8, n: u8| -> [u8; 32] { core::array::from_fn(|i| if i == 0 { 0x40 | bit } else if i < 4 { 0x51 } else { n }) };
+    // Two instances in the same state: alice has 3 of her key in each, at one address, and somebody 2 at an address of Solana. The ledger holds 10 for one and 4 for the other.
+    let ([one, two], [hers, solo]) = ([beside(0, 1), beside(1, 2)], [beside(0, 3), beside(1, 4)]);
+    let vk = dg(&dsig_field::keccak::digest50_framed(b"solana-squared.vk.signer/v1", &[net.alice.pubkey().as_ref()])[..32]);
+    let (state, o1) = state_of(6, &[[dg(&hers), vk, [5, 3, 0, 0], ZERO, ZERO, [1, 3 * M, 0, 0]], [dg(&solo), ZERO, [1, 2 * M, 0, 0], ZERO, ZERO, ZERO]]);
+    let instance = |at: &[u8; 32], port| [dg(at), vk, [5, 3, 0, 0], ZERO, dg(&state[..32]), [1, port, 0, 0]];
+    let (s0, o0) = state_of(1, &[instance(&one, 10 * M), instance(&two, 4 * M)]);
+    net.settled_at(&s0, 20 * M);
+    let found = |i: usize, by: u8, j: usize| [&o0[i][..], &6u64.to_le_bytes(), &[by], &o1[j]].concat();
+    let names = [one, two].map(|i| name_below(&dg(&vault), &i));
+    let consent = |of: &[u8; 32]| wind_out::consent(of, &dg(&hers), TO.as_array());
+    let signed = |of: &[u8; 32]| Shown::Signed(wide(&consent(of)));
+    let (solo_at, by_key, itself) = (Address::new_from_array(solo), found(1, wind_out::SIGNER, 0), found(0, wind_out::SELF, 1));
+
+    refused(net.below(&two, &hers, &by_key, TO, signed(&names[1])), STATE); // The instance lives.
+    net.vault_put(v::V_FROZEN, &[1]);
+
+    // Out of the first by a one-time signature. L1 begins to read one for the instance that it is told, and the vault's own ledger when it is told none.
+    let by_run = found(0, wind_out::ONE_TIME, 0);
+    let [of_vault, of_two, of_one] = [(1, None), (2, Some(&two)), (3, Some(&one))].map(|(salt, i)| net.consent(salt, &hers, &vk, &TO, i));
+    let mut begun = [0; RUN_LEN];
+    Run::consent(*net.payer.pubkey().as_array(), vault, consent(&names[0]), vk, 7).write(&mut begun);
+    assert_eq!(net.get(&of_one).data, begun);
+    refused(net.below(&one, &hers, &by_run, TO, Shown::Run(of_one)), DENIED); // Not read to its end.
+    [of_vault, of_two, of_one].iter().for_each(|run| net.read_whole(*run));
+    refused(net.below(&one, &hers, &by_run, TO, Shown::Run(of_vault)), DENIED);
+    refused(net.below(&one, &hers, &by_run, TO, Shown::Run(of_two)), DENIED);
+    let units = net.below(&one, &hers, &by_run, TO, Shown::Run(of_one)).unwrap();
+    println!("units: an account below by a one-time signature, its openings in an account {units}");
+    refused(net.below(&one, &hers, &by_run, TO, Shown::Run(of_one)), STATE); // Once.
+    assert_eq!((net.get(&TO).lamports, word(&net.get(&net.vault).data, v::V_ESCAPED)), (LAMPORTS + 3 * M, 3 * M));
+
+    // Out of the second by her Ed25519 key, which signs for that instance.
+    refused(net.below(&two, &hers, &by_key, TO, signed(&vault)), DENIED);
+    refused(net.below(&two, &hers, &by_key, TO, signed(&names[0])), DENIED);
+    let units = net.below(&two, &hers, &by_key, TO, signed(&names[1])).unwrap();
+    println!("units: an account below by an Ed25519 key, its openings in the instruction {units}");
+    assert!(net.below(&two, &hers, &by_key, TO, signed(&names[1])).is_err());
+
+    // A Solana account is paid at its own address, and nowhere else.
+    refused(net.below(&one, &solo, &itself, TO, Shown::Nothing), DENIED);
+    let units = net.below(&one, &solo, &itself, solo_at, Shown::Nothing).unwrap();
+    println!("units: a Solana account below {units}");
+    refused(net.below(&one, &solo, &itself, solo_at, Shown::Nothing), STATE);
+    assert_eq!(net.get(&solo_at).lamports, 2 * M);
+
+    // The second instance has 1 left of its 4: not the 2 of the other account below it. Its key takes the 1, and then nothing is left.
+    let short = found(1, wind_out::SELF, 1);
+    refused(net.below(&two, &solo, &short, solo_at, Shown::Nothing), "InsufficientFunds");
+    net.by_key(&two, &o0[1], TO).unwrap();
+    refused(net.below(&two, &solo, &short, solo_at, Shown::Nothing), "InsufficientFunds");
+    assert_eq!((net.get(&TO).lamports, net.get(&solo_at).lamports, word(&net.get(&net.vault).data, v::V_ESCAPED)), (LAMPORTS + 7 * M, 2 * M, 9 * M));
+    // What left each, and how much was shown of it: its proofs do not go on.
+    let went = [one, two].map(|i| wind_out::Went::read(net.get(&net.went(&i)).data[8..].try_into().unwrap()));
+    assert_eq!(went.map(|w| (w.paid, w.shown, w.legs)), [(5 * M, 2, 0), (4 * M, 1, 0)]);
+}
+
+/// An account that came down from Solana lies in an instance. It goes home with its data and by no other way: not as an account made there while it is away, and not a
+/// second time once it is home and its program has it again.
+#[test]
+fn an_account_that_came_down_leaves_an_instance_by_going_home_alone() {
+    let (k, own) = (dg(COUNTER.as_ref()), COUNTERS.as_array());
+    let child: [u8; 32] = core::array::from_fn(|i| if i == 0 { COUNTER.as_ref()[0] ^ 1 } else if i < 4 { COUNTER.as_ref()[i] } else { 1 });
+    let mut net = gone();
+    let (three, twelve) = (net.at_count(3), net.at_count(12));
+    let sol = |x, n| [k, x, [1, n, 0, 0], ZERO, ZERO, ZERO];
+    let away = marked(0, &BELOW, &[&child[..], own, &bytes(&marked(0, own, &three))[..]].concat());
+    let (s1, o1) = state_of(6, &[sol(marked(0, own, &twelve), LAMPORTS)]);
+    // The ledger holds three times as much for the instance: others have accounts there.
+    let (s0, o0) = state_of(1, &[sol(away, 0), [dg(&child), [7; 4], [5, 3, 0, 0], ZERO, dg(&s1[..32]), [1, 3 * LAMPORTS, 0, 0]]]);
+    net.settled_at(&s0, 5 * LAMPORTS);
+    net.vault_put(v::V_FROZEN, &[1]);
+    let made_there = [&o0[1][..], &6u64.to_le_bytes(), &[wind_out::SELF], &o1[0]].concat();
+    refused(net.below(&child, COUNTER.as_array(), &made_there, COUNTER, Shown::Nothing), DENIED);
+    let found = [&[1][..], &o0[0], &child[..], own, bytes(&marked(0, own, &three)), &o0[1], &6u64.to_le_bytes(), &o1[0]].concat();
+    let records = [net.went(&child), net.paid_below(&child, k[0] as u32)];
+    refused(net.escape(escaping(&found, None, &twelve), &records[..1]), "InvalidInstructionData"); // Not without the record of its place there.
+    net.escape(escaping(&found, None, &twelve), &records).unwrap();
+    net.fetch().unwrap();
+    assert!(!net.away());
+    refused(net.below(&child, COUNTER.as_array(), &made_there, COUNTER, Shown::Nothing), STATE);
+    assert_eq!((net.get(&COUNTER).lamports, word(&net.get(&net.vault).data, v::V_ESCAPED)), (LAMPORTS, LAMPORTS));
 }
 
 #[test]

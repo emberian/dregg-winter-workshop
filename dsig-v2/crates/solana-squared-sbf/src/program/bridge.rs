@@ -7,13 +7,15 @@ pub(super) use crate::bridge_vault::CLAIM_DATA;
 use crate::{
     bridge_vault::*,
     finality::{self, certified_at},
-    claim_run::{Reader, Refused},
+    claim_run::{Reader, Refused, dg},
+    crossing::name_below,
     keccak::{Digest, SolKeccak256 as H},
     ledger_run::{self, CALL, Counters, Crossing, Dg, RUN_LEN, RUN_SEED, Run, VALUE, ZERO, carried},
     samasika::{EPOCH_SLOTS, MAX_SLOT_LEN, V_DENSITY, V_TIP, begin, density, slot_at, tip},
     sealed::SEALED,
-    wind_out::{self, Escape, WENT, Went},
+    wind_out::{self, Escape, Instance, WENT, Went},
 };
+use super::crossing::brought;
 use pinocchio::{
     AccountView, Address, ProgramResult,
     cpi::{Seed, Signer, invoke_signed},
@@ -780,16 +782,18 @@ fn reclaim(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 }
 
 /// Begin to read a one-time signature ([`wind_out::consent`]). Data: salt; the account's key in the ledger, its verifier key, and where
-/// its lamports go. Accounts: payer (signer), vault, the run, system program. The signature is added with [`RUN_ITEMS`].
+/// its lamports go; the salt of the signature; and, of an account of an instance below, the instance's address in the vault's ledger, which the holder
+/// then signs for. Accounts: payer (signer), vault, the run, system program. The signature is added with [`RUN_ITEMS`].
 #[inline(never)]
 fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, vault, run, system] = a else { return Err(BAD) };
-    if data.len() != 8 + 3 * 32 + 8 || system.address() != &pinocchio_system::ID {
+    if !matches!(data.len(), 112 | 144) || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
     frozen(id, vault)?;
     let vault = vault.address().as_array();
-    let m = wind_out::consent(vault, &words(&data[8..]), &digest_at(data, 72));
+    let name = data[112..].try_into().map_or(*vault, |instance| name_below(&dg(vault), instance));
+    let m = wind_out::consent(&name, &words(&data[8..]), &digest_at(data, 72));
     let seeds: [&[u8]; 4] = [RUN_SEED, vault, payer.address().as_ref(), &data[..8]];
     create_pda_funded(id, payer, run, &seeds, RUN_LEN, RUN_LEN)?;
     // The salt of the signature to come is the last word.
@@ -797,10 +801,11 @@ fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRe
     save(run, &Run::consent(*payer.address().as_array(), *vault, m, words(&data[40..]), salt))
 }
 
-/// Mark the place of a Solana account of the last settled state left, in the record of the places around it, for the first time.
-pub(super) fn leave_place(id: &Address, payer: &AccountView, vault: &AccountView, paid: &mut AccountView, place: u32) -> ProgramResult {
+/// Mark the place of a Solana account of the last settled state left, in the record of the places around it, for the first time. `of` is the ledger: the vault's address,
+/// or the name of an instance below it, where the place of an account of any kind is marked.
+pub(super) fn leave_place(id: &Address, payer: &AccountView, of: &[u8; 32], paid: &mut AccountView, place: u32) -> ProgramResult {
     let chunk = (place >> ESCAPE_BITS).to_le_bytes();
-    let seeds: [&[u8]; 3] = [ESCAPE_SEED, vault.address().as_ref(), &chunk];
+    let seeds: [&[u8]; 3] = [ESCAPE_SEED, of, &chunk];
     if paid.owned_by(id) {
         if paid.address() != &Address::find_program_address(&seeds, id).0 {
             return Err(STATE);
@@ -861,6 +866,36 @@ fn leave(
     pay(vault, to, v, V_ESCAPED, lamports, most)
 }
 
+/// How many lamports `to` may have of the account `e`, of which `paid` left before, by what the call shows for its kind (Lean `Takes`): nothing for a Solana account, which is
+/// paid at its own address; the run that read a one-time signature; or the instructions sysvar, with the index of the signature's instruction and what [`Escape::asks`] reads
+/// in `data`. `name` is what a holder signs for: the vault's address, or the name of the instance that the account is of.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn takes(id: &Address, vault: &AccountView, name: &[u8; 32], e: &Escape, to: &AccountView, paid: u64, shown: &[AccountView], data: &[u8]) -> Result<u64, ProgramError> {
+    let refused = |e: Refused| ProgramError::Custom(e as u32);
+    let home = to.address().as_array();
+    let (may, lamports) = match (e.by, shown, data) {
+        // An account that is away has its address in the bridge's hands: it is landed with its data ([`crate::crossing::ESCAPE`]).
+        (wind_out::SELF, [], []) if to.owned_by(id) => return Err(DENIED),
+        (wind_out::SELF, [], []) => (home == crate::claim_run::bytes(&e.key), e.lamports),
+        (wind_out::ONE_TIME, [run], []) => {
+            let m = wind_out::consent(name, &e.key, home);
+            (run_of(id, run)?.consents(vault.address().as_array(), &m, &e.vk), e.rest(paid).map_err(refused)?)
+        }
+        (wind_out::SIGNER | wind_out::OWNER | wind_out::RUNS | wind_out::TREASURY, [sysvar], [index, rest @ ..]) => {
+            let asked = e.asks(name, home, paid, rest).map_err(refused)?;
+            let mut ok = false;
+            signatures(sysvar, *index, |k, said| {
+                ok |= said == asked.message && asked.of(&e.vk, k);
+                Ok(())
+            })?;
+            (ok, asked.lamports)
+        }
+        _ => return Err(BAD),
+    };
+    if may { Ok(lamports) } else { Err(DENIED) }
+}
+
 /// Pay out of an account of the last settled state: all that is left of its lamports, or what one update of a treasury releases. Data:
 /// [`Escape::read`]'s; for an Ed25519 key the index of the signature's instruction, then what [`Escape::asks`] reads. Accounts: payer
 /// (signer), vault, the record of the places paid or, of an account of a key, of what left it ([`Went`]), the recipient, system program; and the run that read a one-time
@@ -878,39 +913,50 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if e.by == wind_out::PROVED {
         return leave(id, payer, vault, paid, to, shown, &v, &e, r.0);
     }
-    let (at, home) = (*vault.address().as_array(), *to.address().as_array());
+    let at = *vault.address().as_array();
     let before = if e.by == wind_out::SELF { Went::default() } else { went(id, vault, paid, e.place)? };
     if before.paid == e.lamports {
         return Err(STATE);
     }
-    let (may, lamports) = match (e.by, &*shown, r.0) {
-        // An account that is away has its address in the bridge's hands: it is landed with its data ([`crate::crossing::ESCAPE`]).
-        (wind_out::SELF, [], []) if to.owned_by(id) => return Err(DENIED),
-        (wind_out::SELF, [], []) => (&home == crate::claim_run::bytes(&e.key), e.lamports),
-        (wind_out::ONE_TIME, [run], []) => {
-            let m = wind_out::consent(&at, &e.key, &home);
-            (run_of(id, run)?.consents(&at, &m, &e.vk), e.rest(before.paid).map_err(refused)?)
-        }
-        (wind_out::SIGNER | wind_out::OWNER | wind_out::RUNS | wind_out::TREASURY, [sysvar], [index, rest @ ..]) => {
-            let asked = e.asks(&at, &home, before.paid, rest).map_err(refused)?;
-            let mut ok = false;
-            signatures(sysvar, *index, |k, said| {
-                ok |= said == asked.message && asked.of(&e.vk, k);
-                Ok(())
-            })?;
-            (ok, asked.lamports)
-        }
-        _ => return Err(BAD),
-    };
-    if !may {
-        return Err(DENIED);
-    }
+    let lamports = takes(id, vault, &at, &e, to, before.paid, shown, r.0)?;
     if e.by == wind_out::SELF {
-        leave_place(id, payer, vault, paid, e.place)?;
+        leave_place(id, payer, &at, paid, e.place)?;
     } else {
         has_gone(id, payer, vault, paid, e.place, &before.less(lamports, e.lamports).map_err(refused)?)?;
     }
     // The state's accounts are paid out of what batches took in and did not pay: never out of an exit or a deposit no batch took.
+    let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(OVERFLOW)?;
+    pay(vault, to, &v, V_ESCAPED, lamports, most)
+}
+
+/// Pay an account of an instance below the ledger, whole and once (Lean `Moves.below`): one that was made there, by what [`escape`] asks of its kind, where a holder signs
+/// for the instance ([`Instance::name`]). A treasury there is paid one update, and what that does not release stays. An account that came down from Solana goes home with
+/// its data ([`crate::crossing::ESCAPE`]), which marks its place as this does. Data, in the instruction or in an account ([`brought`]): [`Instance::read`]'s,
+/// [`Instance::account`]'s, and what [`escape`] has after the opening. Accounts: payer (signer), vault, the record of what left the instance ([`Went`]), the record of the
+/// places paid below it, the recipient, system program, the account that has what is not in the instruction; and the run that read a one-time signature, or the
+/// instructions sysvar.
+#[inline(never)]
+fn escape_below(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [payer, vault, port, places, to, system, from, shown @ ..] = a else { return Err(BAD) };
+    if system.address() != &pinocchio_system::ID || [&*vault, &*port, &*places].iter().any(|x| x.address() == to.address()) {
+        return Err(BAD);
+    }
+    let v = frozen(id, vault)?;
+    let refused = |e: Refused| ProgramError::Custom(e as u32);
+    let (inst, place, name, before, lamports) = {
+        let from = from.try_borrow()?;
+        let mut r = Reader(brought(&mut Reader(data), &from)?);
+        let inst = Instance::read(&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &mut r).map_err(refused)?;
+        let before = went(id, vault, port, inst.place())?;
+        let e = inst.account(&before, &mut r).map_err(refused)?;
+        let name = inst.name(&dg(vault.address().as_ref()));
+        (inst, e.place, name, before, takes(id, vault, &name, &e, to, 0, shown, r.0)?)
+    };
+    // Out of an instance comes no more than the ledger holds for it: by this way, by its key's and by the accounts that go home, together. Its proofs do not go on from here.
+    let mut after = before.less(lamports, inst.port).map_err(|_| ProgramError::InsufficientFunds)?;
+    after.shown = after.shown.wrapping_add(1);
+    leave_place(id, payer, &name, places, place)?;
+    has_gone(id, payer, vault, port, inst.place(), &after)?;
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(OVERFLOW)?;
     pay(vault, to, &v, V_ESCAPED, lamports, most)
 }
@@ -933,6 +979,7 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         DEPOSIT_CLOSE if data.is_empty() => deposit_close(id, a),
         ESCAPE => escape(id, a, data),
         ESCAPE_CONSENT => escape_consent(id, a, data),
+        ESCAPE_BELOW => escape_below(id, a, data),
         _ => Err(BAD),
     }
 }

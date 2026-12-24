@@ -333,7 +333,8 @@ fn closed(shell: &mut AccountView, payer: &mut AccountView, lander: &mut Account
 /// itself in the instruction or in an account ([`brought`]), since a transaction has no room for three openings: [`find`]'s; whether its program there
 /// had given it to the bridge (1, and to go where) or not (0); then whose it is ([`owner_of`]) and its bytes ([`brought`]).
 /// Accounts: lander (signer), vault, the record of the places paid, the account, shell, system program, the account that has what is not in the instruction, and for each
-/// instance below the record of what was paid out of it, which for the first is that of its account in the vault's ledger ([`went`]); then the record that the accounts of a new owner cross, if it has one.
+/// instance below the record of what was paid out of it, which for the first is that of its account in the vault's ledger ([`went`]) and has the record of the places paid
+/// below that instance after it; then the record that the accounts of a new owner cross, if it has one.
 #[inline(never)]
 fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [lander, vault, paid, key, shell, system, from, ports @ ..] = a else { return Err(BAD) };
@@ -359,35 +360,38 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         1 => Some(r.take(32).map_err(refused)?.try_into().expect("32 bytes")),
         _ => return Err(BAD),
     };
-    if ports.len() < f.depth {
+    let records = f.depth + usize::from(f.depth != 0);
+    if ports.len() < records {
         return Err(BAD);
     }
-    let (ports, mover) = ports.split_at_mut(f.depth);
+    let (ports, mover) = ports.split_at_mut(records);
     let owner = owner_of(id, &mut r, &s, vault, mover.first())?;
     let content = brought(&mut r, &from)?;
     if !f.is(s.mark, owner.as_array(), to, content) {
         return Err(DENIED);
     }
-    leave_place(id, lander, vault, paid, f.place)?;
+    leave_place(id, lander, vault.address().as_array(), paid, f.place)?;
     // No more comes out of an instance below than the ledger it is settled on holds for it.
-    for (i, (record, b)) in ports.iter_mut().zip(&f.below).enumerate() {
-        if i == 0 {
-            // Its key may take what is held for it as well: there is one count.
-            let mut after = went(id, vault, record, b.place)?.less(b.amount, b.port).map_err(|_| SHORT)?;
-            after.shown = after.shown.wrapping_add(1);
-            has_gone(id, lander, vault, record, b.place, &after)?;
-            continue;
+    if let [record, places, further @ ..] = ports {
+        let b = &f.below[0];
+        // Its key may take what is held for it as well: there is one count.
+        let mut after = went(id, vault, record, b.place)?.less(b.amount, b.port).map_err(|_| SHORT)?;
+        after.shown = after.shown.wrapping_add(1);
+        has_gone(id, lander, vault, record, b.place, &after)?;
+        // What the account has there is not paid again as an account that was made there, nor was it ([`crate::bridge_vault::ESCAPE_BELOW`], Lean `Moves.home`'s `new`).
+        leave_place(id, lander, bytes(&b.name), places, f.place)?;
+        for (record, b) in further.iter_mut().zip(&f.below[1..]) {
+            let seeds: [&[u8]; 3] = [PORT_SEED, vault.address().as_ref(), bytes(&b.name)];
+            if !record.owned_by(id) {
+                create_pda_funded(id, lander, record, &seeds, PORT_LEN, PORT_LEN)?;
+                record.try_borrow_mut()?[..8].copy_from_slice(PORT_SEED);
+            } else if !is_at(record, &seeds, id) {
+                return Err(STATE);
+            }
+            let mut r = record.try_borrow_mut()?;
+            let sum = rd_u64(&r, 8).checked_add(b.amount).filter(|n| *n <= b.port).ok_or(SHORT)?;
+            put_u64(&mut r, 8, sum);
         }
-        let seeds: [&[u8]; 3] = [PORT_SEED, vault.address().as_ref(), bytes(&b.name)];
-        if !record.owned_by(id) {
-            create_pda_funded(id, lander, record, &seeds, PORT_LEN, PORT_LEN)?;
-            record.try_borrow_mut()?[..8].copy_from_slice(PORT_SEED);
-        } else if !is_at(record, &seeds, id) {
-            return Err(STATE);
-        }
-        let mut r = record.try_borrow_mut()?;
-        let sum = rd_u64(&r, 8).checked_add(b.amount).filter(|n| *n <= b.port).ok_or(SHORT)?;
-        put_u64(&mut r, 8, sum);
     }
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(SHORT)?;
     draw(vault, &v, V_ESCAPED, f.lamports, most)?;
