@@ -33,7 +33,7 @@ Whoever opens a vault chooses what it asks of a batch. The choice cannot be chan
 | Cost of a batch on Solana | 4,936 to 15,482 units | [59.1 million units in 134 transactions](monitoring.md#what-it-costs) on Devnet, whatever is in it |
 | Accounts | public accounts, a shielded pool, Solana programs | accounts under one-time keys |
 
-A third mode, `step-ledger-run`, has Solana run the batch's items itself. The public Devnet network settles by proof.
+A third mode, `step-ledger-run`, has Solana run the batch's items itself. It needs the Rust vault program: the one that Lean writes has no `RUN_OPEN`, and `keygen` says so. The public Devnet network settles by proof.
 
 ## What is proved
 
@@ -53,7 +53,7 @@ A third mode, `step-ledger-run`, has Solana run the batch's items itself. The pu
 
 **Solana does not lay accounts out like that any more.** Since `virtual_address_space_adjustments` and `account_data_direct_mapping` are on (Devnet from slot 463,536,000, mainnet from 473,472,000) each account is a region of memory of its own. The program is tested with both on. What goes through in that layout goes through in the older one too, with the same units and the same accounts afterwards: `SolanaLift/Layout/Transaction` (`instructions_today_are_the_older_ones`), about all instructions of a transaction and everything that they invoke. It leaves out by name programs whose file is of sBPF v0, a few of Solana's own programs, the calls that compute on curves and big numbers, and programs that shorten an account and leave bytes behind its end. What else they take as given is listed in [the note on the closed world](../notes/solana-squared-closed-world.md).
 
-**The vault on Devnet is the Rust one.** A network that is made now gets Lean's, unless its operator names another (`docs/guide/localnet.md`). The two agree on every transaction of the test `tests/lean_vault`, and that is a test. The Lean program does not have `INVOKE` or `RUN_OPEN`. The instructions that check a proof piece by piece (`CHECK_OPEN`, `CHECK_WRITE`, `CHECK_CRANK`) and the stakers' (`STAKER_*`, `CERTIFY`) are written in Lean and in the program that a node's tests run (`Vault/NodeProgram`), not in the 38 that the theorems are about. What is proved of the stakers' is that they leave the vault's other records alone (`StakersKept`), and not yet that a certificate they take is a quorum of the stake.
+**The vault on Devnet is the Rust one.** A network that is made now gets Lean's, unless its operator names another (`docs/guide/localnet.md`). The two agree on every transaction of the test `tests/lean_vault`, and that is a test. The Lean program has every instruction but `RUN_OPEN`, with which Solana runs a batch itself. The instructions that check a proof piece by piece (`CHECK_OPEN`, `CHECK_WRITE`, `CHECK_CRANK`), the stakers' (`STAKER_*`, `CERTIFY`) and the one that makes the call that an exit is (`INVOKE`) are written in Lean and in the program that a node's tests run (`Vault/NodeProgram`), not in the 38 that the theorems are about. What is proved of the stakers' is that they leave the vault's other records alone (`StakersKept`), and not yet that a certificate they take is a quorum of the stake.
 
 ### The last proof
 
@@ -76,13 +76,13 @@ If no batch settles for the lease and the wind time after it, anybody may freeze
 | You have | You get it out by | In today's source |
 |---|---|---|
 | An entry of the queue that no batch took | `solana-squared reclaim`, anybody | works |
-| An exit of a settled batch | `solana-squared claim`, anybody | works |
+| An exit of a settled batch | `solana-squared claim`, anybody; one that is a call by `INVOKE`, which no command sends | works |
 | A Solana account's lamports in the ledger | `solana-squared escape`, nobody's word needed | works |
 | An account under an Ed25519 or one-time key | `solana-squared escape --to … --signer-key` or `--one-time-key` | works |
 | Lamports at a key's address whose account was not made | the same command, with `--number` if the address is of another number than 0 | works, unless somebody sent them to that address on Solana first, where nobody can sign |
 | A treasury with a floor | updates of its own circuit, none larger than the floor allows | in the program; no command yet |
 | A program's account that came down, up to two ledgers deep | landing it at its old address | in the program (`crossing::ESCAPE`) |
-| A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | in the program that is in the tree, as instructions 90 to 93 of `note_out.rs`, for a vault of either kind; **no command sends them yet**, and the vault that Lean emits does not have them. A vault opened with an older program refuses the owner's proof |
+| A shielded note | a spend of the note against the last settled state (`WindOut` `Moves.note`) | `solana-squared escape --notes --recovery-code …` ([Following a network](following.md#leave-with-what-you-kept)), for a vault of either kind. A vault opened with an older program refuses the owner's proof |
 | An account under an Ed25519 or one-time key in a ledger inside the network, up to three ledgers deep | `solana-squared escape --below <account>/<account> --to … --signer-key` or `--one-time-key`: the key signs for the ledger that the account is in | works. The state of the first ledger on the way, which has all those inside it, comes from a node or from a file (`--below-state`) |
 | Lamports at a Solana address in such a ledger, where no account was made | the same command without a key: they go to that address | works |
 | An account there under a book's key, or with a program's data and made there | | no way out of a frozen vault: bring it up into the ledger while batches settle |
@@ -97,7 +97,7 @@ What you need for an exit is your account's record and its path under the last s
 
 **While batches settle nobody can force a withdrawal of an account under a key.** The queue on Solana takes in deposits, and messages for the ledger's Solana programs, which a vault that settles by proof has none of. A sequencer that leaves a withdrawal out for ever, and settles a batch now and then, keeps that money there.
 
-The lamports of a public pool have no holder that the vault knows, and stay in it. Private notes leave a frozen vault only by instructions that no command sends yet (above). `keygen --no-pool` makes a network without both; a vault where Solana runs each batch itself never has them.
+The lamports of a public pool have no holder that the vault knows, and stay in it. `keygen --no-pool` makes a network without both; a vault where Solana runs each batch itself never has them.
 
 ## What you still trust
 

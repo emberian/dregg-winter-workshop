@@ -126,7 +126,7 @@ def leavePlace : Stm :=
   let byte : E := p + .bin .rsh i 3
   .all [
     put zPlace (.bin .rsh (at_ zPlaceOut) 11), putName 0 "SSQESCAP",
-    ifOwned p (.all [findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zPlace, 4)], isPda 351 p])
+    ifOwned p (.all [findPda [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zPlace, 4)], isPda 351 p, must 357 (lt (8 + .bin .rsh i 3) (w8 p aLen))])
       (.all [create (at_ xLander) p [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zPlace, 4)] (lit (8 + 256)), .st .b8 p aData (.lit (word "SSQESCAP"))]),
     .all [must 352 (eq (.bin .and (.bin .rsh (w1 byte (aData + 8)) (.bin .and i 7)) 1) 0), .st .b1 byte (aData + 8) (.bin .or (w1 byte (aData + 8)) (.bin .lsh 1 (.bin .and i 7)))]]
 
@@ -139,7 +139,7 @@ def port (i : Nat) : Stm :=
   let seeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit b, if i = 0 then 4 else 32)]
   .all [
     must 355 (le (at_ (b + 40)) (at_ (b + 32))), putName 0 name,
-    ifOwned p (.all [findPda seeds, isPda 353 p, must 356 (eq (w8 p aData) (.lit (word name)))]) (.all [create (at_ xLander) p seeds (if i = 0 then lit wentLen else 16), .st .b8 p aData (.lit (word name))]),
+    ifOwned p (.all [findPda seeds, isPda 353 p, must 358 (eq (w8 p aLen) (if i = 0 then lit wentLen else 16)), must 356 (eq (w8 p aData) (.lit (word name)))]) (.all [create (at_ xLander) p seeds (if i = 0 then lit wentLen else 16), .st .b8 p aData (.lit (word name))]),
     must 354 (le (w8 p (aData + 8)) (.lit 0xffffffffffffffff - at_ (b + 40))), must 355 (le (w8 p (aData + 8) + at_ (b + 40)) (at_ (b + 32))),
     .st .b8 p (aData + 8) (w8 p (aData + 8) + at_ (b + 40)),
     if i = 0 then .st .b8 p wShown (w8 p wShown + 1) else .skip]

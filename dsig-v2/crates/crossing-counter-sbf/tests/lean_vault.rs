@@ -27,6 +27,8 @@ mod crank;
 mod crossing;
 #[path = "lean_vault/guests.rs"]
 mod guests;
+#[path = "lean_vault/invoke.rs"]
+mod invoke;
 #[path = "lean_vault/life.rs"]
 mod life;
 #[path = "lean_vault/lifecycle.rs"]

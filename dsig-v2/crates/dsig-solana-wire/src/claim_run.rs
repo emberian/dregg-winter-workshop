@@ -169,8 +169,9 @@ pub mod price {
     /// One instruction of the bytecode, and a syscall.
     pub const STEP: u64 = 190;
     pub const SYSCALL: u64 = 900;
-    /// One trial for an address of a program.
+    /// One trial for an address of a program; and for how many a call has to have units left to begin with one (Lean `Shown.addressF`). A search takes more once in 65,536.
     pub const TRIAL: u64 = 2_500;
+    pub const TRIALS: u64 = 16;
     pub const INSTRUCTION: u64 = 20_000;
 }
 
@@ -2229,6 +2230,9 @@ fn address(m: &Memory<'_>, number: u32, r: &[u64; 11], spent: &mut u64, left: &m
         *seed = m.slice(u64_at(d, 0), len)?;
     }
     let program: &Key = m.slice(program, 32)?.try_into().expect("32 bytes");
+    if *left < price::TRIAL * price::TRIALS {
+        return Ok(None);
+    }
     let count = count as usize;
     let mut used = *spent;
     for bump in (1..=255u8).rev() {

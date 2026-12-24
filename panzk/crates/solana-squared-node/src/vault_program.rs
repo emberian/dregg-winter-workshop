@@ -24,6 +24,8 @@ pub fn has() -> impl Iterator<Item = u8> {
 pub fn asks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
     let mut l = vec![
         ("the vault's life", vec![v::OPEN, v::DEPOSIT, v::POST, v::SETTLE, v::CLAIM, v::HANDOFF, v::DEPOSIT_CLOSE]),
+        // What an account of the ledger sent with a call leaves the vault by this alone.
+        ("an exit that is a call", vec![v::INVOKE]),
         ("its operator's stake", vec![v::STAKER_BOND, v::STAKER_UNBOND, v::STAKER_RELEASE, v::STAKER_SLASH]),
         ("the ways out of a frozen vault", vec![v::WIND_OUT, v::RECLAIM, v::ESCAPE, v::ESCAPE_BELOW, v::ESCAPE_UNMADE]),
         ("consent by a one-time key", vec![v::ESCAPE_CONSENT, v::RUN_ITEMS, v::RUN_CLOSE]),
@@ -63,6 +65,16 @@ pub fn lacks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
     l
 }
 
+/// What to know of the vault's program before one is deployed for this network, where Lean's is not enough.
+pub fn note(m: &NetworkManifest) -> Option<String> {
+    let lacks = lacks(m);
+    (!lacks.is_empty()).then(|| format!("this network needs the Rust vault program, solana_squared_sbf.so: the one that Lean writes has no instructions for {}", said(&lacks)))
+}
+
+fn said(lacks: &[(&'static str, Vec<u8>)]) -> String {
+    lacks.iter().map(|(what, ops)| format!("{what} ({})", ops.iter().map(u8::to_string).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join("; ")
+}
+
 /// The program of `named`, or else Lean's if it is enough for the network.
 pub fn of(m: &NetworkManifest, named: Option<&Path>) -> Result<Cow<'static, [u8]>, String> {
     if let Some(p) = named {
@@ -72,8 +84,7 @@ pub fn of(m: &NetworkManifest, named: Option<&Path>) -> Result<Cow<'static, [u8]
     if lacks.is_empty() {
         return Ok(Cow::Borrowed(LEAN));
     }
-    let what: Vec<String> = lacks.iter().map(|(what, ops)| format!("{what} ({})", ops.iter().map(u8::to_string).collect::<Vec<_>>().join(", "))).collect();
-    Err(format!("the vault program that Lean writes has no instructions yet for {}: name solana_squared_sbf.so with --program or $SOLANA_SQUARED_SBF_SO", what.join("; ")))
+    Err(format!("the vault program that Lean writes has no instructions for {}: name solana_squared_sbf.so with --program or $SOLANA_SQUARED_SBF_SO", said(&lacks)))
 }
 
 #[cfg(test)]
@@ -102,6 +113,10 @@ mod tests {
                 Err(e) => assert!(!missing.is_empty() && missing.iter().all(|o| e.contains(&o.to_string())), "{e}"),
             }
         }
+        // Only a network whose batches Solana runs itself needs the Rust one, and it is told so when its keys are made.
+        assert!([L1ExecutionKind::CommitteeFastPath, L1ExecutionKind::L1ZkProof { room: "open".into() }].into_iter().all(|execution| note(&NetworkManifest { execution, ..manifest(|_| {}) }).is_none()));
+        let runs = note(&manifest(|o| o.execution = L1ExecutionKind::StepLedgerRun)).unwrap();
+        assert!(runs.contains("a batch that L1 runs (42)") && !runs.contains(';'), "{runs}");
         // What is named is taken, whatever it has.
         let m = manifest(|_| {});
         let file = tempfile::NamedTempFile::new().unwrap();

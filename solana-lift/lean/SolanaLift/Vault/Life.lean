@@ -188,15 +188,11 @@ def depositClose : Stm := .all [
 
 def cKeyAt := own + 256
 
-/-- An exit of lamports or an entry given back, to whom it is addressed; or to who settled the batch, where it is for that. Data: a claim's. Accounts: vault, batch record, whom it is paid to, who
-paid for the record. -/
-def claim : Stm := .all [
-  must 560 (eq (at_ countAt) 4), must 561 (eq ixl (lit claimLen)),
-  put xVault (acct 0), put xBatch (acct 1), put xKey (acct 2), put xSponsor (acct 3), otherKey 562 key vault, otherKey 563 key (at_ xBatch) ++ apart 569 [(3, 0), (3, 1)],
-  need 564 [eq (w8 ixd cKind) (lit kValue), eq (w8 ixd cKind) (lit kBack)],
-  -- A departure given back is landed, not paid.
-  let d (i : Nat) : E := .bin .xor (w8 key (aOwner + 8 * i)) (w8 pid (8 * i))
-  .unless (ne (.bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))) 0) <| need 565 [lt (w8 key aLen) 8, ne (w8 key aData) (.lit shellTag)],
+def bSettler := 72
+
+/-- What is left of a claim once it is known that the exit is of a kind that is paid so: the batch has it, for the account at `xKey` or for who settled, which is that account. Its lamports move, and with the batch's last
+one its record goes. -/
+def exitPaid : List Stm := [
   exitPlace, put xTo (key + lit aKey), .call fExitRoot,
   -- Not addressed to it: then to who settled, which it is.
   let e (i : Nat) : E := .bin .xor (w8 (lit xNode) (8 * i)) (w8 (at_ xBatch) (sf bExits + 8 * i))
@@ -204,9 +200,17 @@ def claim : Stm := .all [
     putText cKeyAt "SSQ exit to whoever settled this", same 566 32 key (at_ xBatch) aKey (sf bSettler), put xTo (lit cKeyAt), .call fExitRoot, same 274 32 (lit xNode) (at_ xBatch) 0 (sf bExits)],
   exitTaken, put xEmpty (at_ xLeft), debit 567 vault (at_ xAmount), credit 568 key (at_ xAmount),
   .unless (ne (at_ xEmpty) 0) <| close (at_ xBatch) (at_ xSponsor)]
-where
-  fExitRoot := 9
-  bSettler := 72
+where fExitRoot := 9
+
+/-- An exit of lamports or an entry given back, to whom it is addressed; or to who settled the batch, where it is for that. Data: a claim's. Accounts: vault, batch record, whom it is paid to, who
+paid for the record. -/
+def claim : Stm := .all <| [
+  must 560 (eq (at_ countAt) 4), must 561 (eq ixl (lit claimLen)),
+  put xVault (acct 0), put xBatch (acct 1), put xKey (acct 2), put xSponsor (acct 3), otherKey 562 key vault, otherKey 563 key (at_ xBatch) ++ apart 569 [(3, 0), (3, 1)],
+  need 564 [eq (w8 ixd cKind) (lit kValue), eq (w8 ixd cKind) (lit kBack)],
+  -- A departure given back is landed, not paid.
+  let d (i : Nat) : E := .bin .xor (w8 key (aOwner + 8 * i)) (w8 pid (8 * i))
+  .unless (ne (.bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))) 0) <| need 565 [lt (w8 key aLen) 8, ne (w8 key aData) (.lit shellTag)]] ++ exitPaid
 
 /-! ## The committee's successor -/
 

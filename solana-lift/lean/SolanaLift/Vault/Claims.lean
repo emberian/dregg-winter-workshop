@@ -764,7 +764,7 @@ def rootTest : Test := Kit.eq (.bin .or (.bin .or (rootDiff 0) (rootDiff 1)) (.b
 def sameRoot : Stm := same 274 32 (lit xNode) (at_ xBatch) 0 (sf bExits)
 /-- Where it is not: then the exit is for who settled, who is the one that claims. -/
 def settlerPart : Stm := .all [
-  putText cKeyAt "SSQ exit to whoever settled this", same 566 32 key (at_ xBatch) aKey (sf claim.bSettler), put xTo (lit cKeyAt), .call claim.fExitRoot, sameRoot]
+  putText cKeyAt "SSQ exit to whoever settled this", same 566 32 key (at_ xBatch) aKey (sf bSettler), put xTo (lit cKeyAt), .call exitPaid.fExitRoot, sameRoot]
 def textAt (j : Nat) : UInt64 := (["SSQ exit", " to whoe", "ver sett", "led this"].map Kit.word).getD j 0
 
 def settleOut (who : Nat → Nat) : After := only (through (regions 4 who) statements [9] 400 20 ⟨noted (claimPs who), [], [settlerPart]⟩)
@@ -772,7 +772,7 @@ def settleOut (who : Nat → Nat) : After := only (through (regions 4 who) state
 def settleSays (who : Nat → Nat) (b : After) : Bool :=
   b.sym.cells.all Cell.inHeap && (claimPs who).all (fun x => Sym.look .b8 0 (x.1 - heap) b.sym.cells = some (.ptr x.2 0)) &&
   b.rest = [.call 9, sameRoot] && Sym.look .b8 0 (xTo - heap) b.sym.cells = some (.lit (.ofNat cKeyAt)) &&
-  (List.range 4).all (fun j => Sym.look .b8 0 (cKeyAt - heap + 8 * j) b.sym.cells = some (.lit (textAt j)) && [⟨.eq, .old .b8 3 (aKey + 8 * j), .old .b8 2 (sf claim.bSettler + 8 * j), true⟩] ∈ b.sym.facts)
+  (List.range 4).all (fun j => Sym.look .b8 0 (cKeyAt - heap + 8 * j) b.sym.cells = some (.lit (textAt j)) && [⟨.eq, .old .b8 3 (aKey + 8 * j), .old .b8 2 (sf bSettler + 8 * j), true⟩] ∈ b.sym.facts)
 
 theorem settle_is {who : Nat → Nat} (hw : who = id ∨ who = payerToo) :
     through (regions 4 who) statements [9] 400 20 ⟨noted (claimPs who), [], [settlerPart]⟩ = some [settleOut who] ∧ settleSays who (settleOut who) = true := by
@@ -797,7 +797,7 @@ structure Looked (S : Runtime) (K : List UInt8 → Nat → UInt64) (who : Nat �
   small : ix.toNat < 256
   ours : ∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y
   place : Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 1 + aKey)))
-  whom : to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf claim.bSettler)) = dgOf g (.ofNat (A 2 + aKey))
+  whom : to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf bSettler)) = dgOf g (.ofNat (A 2 + aKey))
   tag : TagSame g m
   root : claimRoot K g (A 0) D ix.toNat to = dgOf g (.ofNat (A 1 + sf bExits))
 
@@ -1006,11 +1006,11 @@ theorem claim_looks (T : Tidy' S) (H : Hashes S K) {g0 g g' : GuestMem} {D l : N
         (tu.trans (tag_run K2 m0 e02 (by rcases hw with rfl | rfl <;> decide +kernel))).trans (tag_off k3 Kv2.flat (by decide +kernel)), ?_⟩, rlast⟩
     · rw [k3.wd Kv2.flat (offp x hx).2 (offp x hx).1]; exact nv2 x hx
     · refine dg4_congr fun j hj => ?_
-      obtain ⟨x, hx⟩ := acctw (i := 1) (o := sf claim.bSettler + 8 * j) (by decide) (by simp only [sf, aData, claim.bSettler]; omega)
+      obtain ⟨x, hx⟩ := acctw (i := 1) (o := sf bSettler + 8 * j) (by decide) (by simp only [sf, aData, bSettler]; omega)
       obtain ⟨y, hy⟩ := acctw (i := 2) (o := aKey + 8 * j) (by decide) (by simp only [aKey]; omega)
       have f := K2.fact (sb j hj).2
       simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
-      rw [old2 b2' (acctu (by decide) (by simp only [sf, aData, claim.bSettler]; omega) hx), old2 b3' (acctu (by decide) (by simp only [aKey]; omega) hy)] at f
+      rw [old2 b2' (acctu (by decide) (by simp only [sf, aData, bSettler]; omega) hx), old2 b3' (acctu (by decide) (by simp only [aKey]; omega) hy)] at f
       rw [ofNat_add, ofNat_add, Nat.add_assoc, Nat.add_assoc, wAt_load F hx, wAt_load F hy, f]
     · rw [← e3, ← dgA Km3 1 (sf bExits) (by decide) (by decide)]
       refine dg4_congr fun j hj => ?_
@@ -1205,7 +1205,7 @@ theorem claim_acts {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : Dg}
         (∀ j, j < 4 → ∀ x, wd g (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) ∧
         Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 1 + aKey))) ∧
         i = ((g.load .b4 (.ofNat (D + cIndex))).getD 0).toNat) ∧
-      (to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf claim.bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
+      (to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
       (Collides K (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) es (sibsOf g D) i (claimExit g D to) ∨
         ∃ m, P.v.exits[first + i]? = some (to, m) ∧ (i < es.length ∧ first + i ∉ P.v.claimed) ∧ Acts H Q N vault now P [(to, m)] (claimedPort P (first + i) m) ∧
           Held (claimedPort P (first + i) m) rent g' (A 0) ∧ Paid (claimedPort P (first + i) m) g' (A 0) ∧
@@ -1476,7 +1476,7 @@ theorem vault_claims {M : Type} {H : Comp} {Q : Asked} {N : Native M} {vault : D
         Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQBATCH", dgB (dgOf g (.ofNat (A 0 + aKey))), leB 8 (wAt g (.ofNat (D + cSeq)))] (dgOf g (.ofNat (A 1 + aKey))) →
         IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es) →
       c = 4 ∧ ∃ i to, IsBatch K P g (A 1) (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) first es ∧
-        (to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf claim.bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
+        (to = dgOf g (.ofNat (A 2 + aKey)) ∨ to = whoever ∧ dgOf g (.ofNat (A 1 + sf bSettler)) = dgOf g (.ofNat (A 2 + aKey))) ∧
         (Collides K (dgOf g (.ofNat (A 0 + aKey))) (wAt g (.ofNat (D + cSeq))) es (sibsOf g D) i (claimExit g D to) ∨
           ∃ m, P.v.exits[first + i]? = some (to, m) ∧ first + i ∉ P.v.claimed ∧ Acts H Q N vault now P [(to, m)] (claimedPort P (first + i) m) ∧
             Held (claimedPort P (first + i) m) rent v.mem (A 0) ∧ Paid (claimedPort P (first + i) m) v.mem (A 0) ∧

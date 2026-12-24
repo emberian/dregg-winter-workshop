@@ -1716,6 +1716,8 @@ def recAsks (k : Nat) (no : Bool) : List (List Fact) :=
   let d (j : Nat) : V := .bin .xor (.old .b8 3 (aOwner + 8 * j)) (.old .b8 rProg (0 + 8 * j))
   [[⟨.ne, .old .b8 rData 162, .lit 0, true⟩]] ++ [[⟨.le, .old .b8 rData 162, .lit 3, true⟩]] ++ [[⟨.ne, leaves_, .lit 0, true⟩]] ++ [[⟨.lt, leaves_, .lit limit, true⟩]] ++ nes k aOwner rProg 0 ++ eqs k aKey rData 98 ++
   [[⟨.ne, .bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3)), .lit 0, no⟩]]
+/-- The record of the places has the byte of this one. -/
+def longAsks : List (List Fact) := [[⟨.lt, .bin .add (.lit 8) (.bin .rsh (.bin .and placeV (.lit 0x7ff)) (.lit 3)), .old .b8 3 aLen, true⟩]]
 /-- And before the lamports go to the account in place `k`, which has `has`. -/
 def paidAsks (has : V) : List (List Fact) :=
   [[⟨.le, was 2 vExited, was 2 vTaken, true⟩]] ++ [[⟨.le, leaves_, .bin .sub most (was 2 vEscaped), true⟩]] ++ [[⟨.le, .bin .add (was 2 vEscaped) leaves_, .bin .sub (was 2 vTaken) (was 2 vExited), true⟩]] ++ [[⟨.le, leaves_, lam 2, true⟩]] ++
@@ -1728,7 +1730,7 @@ def placesHere (a : Way) : Bool := points a.sym [(xRecord, 3, 0)] && decide (Sym
 def paidFits (who : Nat → Nat) (a : Way) (has : V) : Bool := placesHere a && wayIs who (restT.drop 9) (a.loose markSpan []) (escPaid who a) (·.plain (paidAsks has)) &&
   decide (Sym.look .b8 (who 3 + 1) aLamports (escPaid who a).1.sym.cells = some (.bin .add has leaves_)) && tagHeld (escPaid who a).1
 def thereFits (who : Nat → Nat) : Bool :=
-  wayIs who thereT (entered who [false]) (escThere who) (fun x => x.plain (recAsks (who 3 + 1) false) || x.isWordFind 3 "SSQESCAP" 2 zPlace 4 blockV) && (escThere who).1.sym.cells.all Cell.inHeap && paidFits who (escThere who).1 (lam (who 3 + 1))
+  wayIs who thereT (entered who [false]) (escThere who) (fun x => x.plain (recAsks (who 3 + 1) false ++ longAsks) || x.isWordFind 3 "SSQESCAP" 2 zPlace 4 blockV) && (escThere who).1.sym.cells.all Cell.inHeap && paidFits who (escThere who).1 (lam (who 3 + 1))
 def askFits (who : Nat → Nat) : Bool :=
   wayIs who askT (entered who [true]) (escAsk who) (·.plain (recAsks (who 3 + 1) true)) && decide ((Kit.ne (at_ zOne) 0).told (escU who) escCap (escAsk who).1.sym.cells = some false) &&
   wayIs who (createS.list.take 5) (escAsk who).1 (escLaid who) (fun _ => false) && (escLaid who).1.sym.cells.all Cell.inHeap &&
@@ -2045,14 +2047,23 @@ theorem escape_accepted (Sv : Serves S) (Py : Pays S (progOf g D 1314)) {rate ye
     obtain ⟨hT, fP⟩ := Bool.and_eq_true_iff.1 wT
     obtain ⟨hT, hH⟩ := Bool.and_eq_true_iff.1 hT
     obtain ⟨eT, nT⟩ := way_is hT
+    obtain ⟨-, -, size, pls⟩ := r.says at_ own
     obtain ⟨ε3, m3, G3, -, rT, st3⟩ := walks_goes T Y _ eT (st2.pick [false]) fun ε G x hx => by
       have a := grows g2 G
       rcases Bool.or_eq_true_iff.1 (nT x hx) with h | h
-      · exact plain_met (recs a ⟨fun h => (by cases h), fun h => absurd own h⟩) h
+      · refine plain_met (and_facts (recs a ⟨fun h => (by cases h), fun h => absurd own h⟩) (one_holds (lt_fact ?_))) h
+        obtain ⟨x, hx⟩ := W.there B (i := 2) (by decide) (o := aLen) (by decide)
+        have sz : x.toNat = 264 := by
+          have : ((wd g (A 2 + aLen)).getD 0).toNat = 264 := size
+          rwa [hx] at this
+        show ((8 : UInt64) + (placeV.val ε &&& 0x7ff) >>> ((3 : UInt64) &&& 63)).toNat < _
+        have sh : ((pl &&& 0x7ff) >>> ((3 : UInt64) &&& 63)).toNat < 256 := by
+          rw [UInt64.toNat_shiftRight, show ((3 : UInt64) &&& 63).toNat % 64 = 3 from by decide, UInt64.toNat_and, show (0x7ff : UInt64).toNat = 2 ^ 11 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod, Nat.shiftRight_eq_div_pow]
+          omega
+        rw [pw a, ow (i := 2) a (by decide) hx, sz, UInt64.toNat_add, show (8 : UInt64).toNat = 8 from rfl]; omega
       · exact find a (st2.reach.grows G) x h
     have g3 : Good ε3 := grows g2 G3
     have Km := Kh g3 st3 hH
-    obtain ⟨-, -, -, pls⟩ := r.says at_ own
     have free : bitOf m3 (A 2 + (aData + 8)) (pl.toNat % 2048) = false := by
       rw [byteOff Km jl]
       cases z : bitOf g (A 2 + (aData + 8)) (pl.toNat % 2048) with

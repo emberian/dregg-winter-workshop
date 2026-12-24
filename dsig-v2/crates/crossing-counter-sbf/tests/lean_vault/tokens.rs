@@ -148,3 +148,38 @@ fn what_could_not_be_given_back_does_not_leave() {
     let mut b = new(TOKEN);
     assert_eq!(send(&mut b, TOKEN_2022), Err(Some(706)));
 }
+
+/// The vault is frozen while the account is away. No batch took it in, and it comes back as it left; or one did, and it comes home as the last state has it, with another owner and fewer tokens. Then anybody gives it to its
+/// token program again, once.
+#[test]
+fn a_token_account_leaves_a_dead_vault() {
+    for program in [TOKEN, TOKEN_2022] {
+        for taken in [false, true] {
+            let mut b = new(program);
+            let had = b.get(&HERS).lamports;
+            send(&mut b, program).unwrap();
+            let record = crossing::deposit(&b, 0);
+            let lamports = word(&b.get(&record).data, v::D_AMOUNT);
+            let payer = b.payer.pubkey();
+            let now = if taken { closable(token_bytes(&MINT, &CAROL, 70), &[0x36; 32]) } else { hers() };
+            let (accounts, data) = if taken {
+                let key = dg(HERS.as_ref());
+                let (state, opening) = crossing::state_of(1, &[[key, marked(0, &program, &now), [1, lamports, 0, 0], [0; 4], [0; 4], [0; 4]]]);
+                crossing::settled_at(&mut b, &state, lamports);
+                let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), &(key[0] as u32 >> v::ESCAPE_BITS).to_le_bytes()]);
+                (vec![by(payer), rw(b.vault), rw(places), rw(HERS), rw(shell()), ro(SYSTEM), ro(SYSTEM)], [&[ESCAPE, 0, 0][..], &opening[0], &[0], &program, &[0], &now].concat())
+            } else {
+                (vec![rw(b.vault), rw(record), rw(payer), rw(HERS), rw(shell())], vec![RECLAIM])
+            };
+            assert_eq!(b.send(&[], accounts.clone(), data.clone(), &[]), Err(Some(14)), "while the vault goes on");
+            b.vault_put(v::V_FROZEN, &[1]);
+            assert!(fetch(&mut b, program).is_err(), "before it is home");
+            b.send(&[], accounts.clone(), data.clone(), &[]).unwrap();
+            assert!(b.send(&[], accounts, data, &[]).is_err(), "again");
+            fetch(&mut b, program).unwrap();
+            let home = b.get(&HERS);
+            assert_eq!((home.data, home.owner, home.lamports), (now, Address::new_from_array(program), had), "taken in: {taken}");
+            assert_eq!((word(&b.get(&reserve(&b)).data, 64), b.get(&shell()).lamports), (if taken { 30 } else { 0 }, 0));
+        }
+    }
+}

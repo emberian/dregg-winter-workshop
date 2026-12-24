@@ -172,12 +172,14 @@ def turn : Stm :=
     put rRecord (w8 (lit table + .bin .lsh (at_ rI) 3)),
     must 140 (ne (at_ rOut) (at_ rEnd)), put rTag (w1 (at_ rOut)), put rOut (at_ rOut + 1), must 141 (le (at_ rTag) (lit tExpired)),
     -- The vault's entry of this number: the program made it at this address.
-    putName 0 "SSQDEPST", findPda [(lit (nameAt 0), 8), (v + lit aKey, 32), (lit rAt, 8)], isPda 142 r, owned 143 r, must 155 (eq (w8 r aData) (.lit (word "SSQDEPST"))),
+    putName 0 "SSQDEPST", findPda [(lit (nameAt 0), 8), (v + lit aKey, 32), (lit rAt, 8)], isPda 142 r, owned 143 r, must 156 (.mk .ge (w8 r aLen) (lit depositLen)), must 155 (eq (w8 r aData) (.lit (word "SSQDEPST"))),
     put rLate 0, put rSalt (w8 r (aData + dSlot)),
     -- A slot past the largest is never reached.
     .unless (lt (.lit 0xffffffffffffffff - at_ rSalt) (field v vKeys)) <| .unless (le slotNow (at_ rSalt + field v vKeys)) <| put rLate 1,
     turnTests,
     .unless (ne (at_ rTag) (lit tOpened)) <| .all [
+      -- Who sent it is after the entry.
+      must 157 (.mk .ge (w8 r aLen) (lit (depositLen + 32))),
       must 148 (le 34 left), put rKey (at_ rOut), put rMsgLen (w2 (at_ rOut) 32), put rMsg (at_ rOut + 34), put rOut (at_ rOut + 34),
       must 148 (le (at_ rMsgLen) left), put rOut (at_ rOut + at_ rMsgLen), must 149 (le (at_ rMsgLen) (lit maxMessage)),
       putName 0 "SSQSEAL1",

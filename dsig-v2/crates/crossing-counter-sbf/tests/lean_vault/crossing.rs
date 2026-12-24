@@ -358,30 +358,37 @@ fn out_of_a_dead_instance() {
     }
 }
 
-#[test]
-fn out_of_two_instances_further_down() {
+/// The account is two instances further down, with `held` lamports, and `ports` are held for the two. The vault is frozen. What finds it, what opens its own record in the vault's ledger, and the records of what left each instance.
+pub fn two_down(ports: [u64; 2], held: u64) -> (Both, Vec<u8>, Vec<u8>, [Address; 2]) {
     let (k, own) = (dg(COUNTER.as_ref()), COUNTERS.as_array());
     let beside = |n: u8| -> [u8; 32] { core::array::from_fn(|i| if i == 0 { COUNTER.as_ref()[0] ^ 1 } else if i < 4 { COUNTER.as_ref()[i] } else { n }) };
     let (one, two) = (beside(1), beside(2));
     let away = |child: &[u8; 32], left: &[u8]| marked(0, &BELOW, &[&child[..], own, &bytes(&marked(0, own, left))[..]].concat());
     let sol = |x, n| [k, x, [1, n, 0, 0], ZERO, ZERO, ZERO];
     let instance = |at: &[u8; 32], state: &[u8; 50], port: u64| [dg(at), [7; 4], [5, 3, 0, 0], ZERO, dg(&state[..32]), [1, port, 0, 0]];
+    let mut b = gone();
+    let (three, five, twelve) = (at_count(3), at_count(5), at_count(12));
+    let (s2, o2) = state_of(8, &[sol(marked(0, own, &twelve), held)]);
+    let (s1, o1) = state_of(6, &[sol(away(&two, &five), 0), instance(&two, &s2, ports[1])]);
+    let (s0, o0) = state_of(1, &[sol(away(&one, &three), 7), instance(&one, &s1, ports[0])]);
+    settled_at(&mut b, &s0, 2 * LAMPORTS);
+    b.vault_put(v::V_FROZEN, &[1]);
+    let step = |child: &[u8; 32], left: &[u8], instance: &[u8], inbox: u64, there: &[u8]| [&child[..], own, bytes(&marked(0, own, left)), instance, &inbox.to_le_bytes(), there].concat();
+    let found = [&[2][..], &o0[0], &step(&one, &three, &o0[1], 6, &o1[0]), &step(&two, &five, &o1[1], 8, &o2[0])].concat();
+    let first = name_below(&dg(b.vault.as_ref()), &one);
+    let records = [
+        at(&[v::WENT_SEED, b.vault.as_ref(), &(dg(&one)[0] as u32).to_le_bytes()]),
+        at(&[PORT_SEED, b.vault.as_ref(), &name_below(&dg(&first), &two)]),
+    ];
+    (b, found, o0[0].clone(), records)
+}
+
+#[test]
+fn out_of_two_instances_further_down() {
+    let (three, five, twelve) = (at_count(3), at_count(5), at_count(12));
     let cases = [([LAMPORTS, LAMPORTS], LAMPORTS, true), ([LAMPORTS, LAMPORTS - 1], LAMPORTS, false), ([LAMPORTS - 1, LAMPORTS], LAMPORTS, false), ([LAMPORTS + 9, LAMPORTS], LAMPORTS - 7, true)];
     for (ports, held, ok) in cases {
-        let mut b = gone();
-        let (three, five, twelve) = (at_count(3), at_count(5), at_count(12));
-        let (s2, o2) = state_of(8, &[sol(marked(0, own, &twelve), held)]);
-        let (s1, o1) = state_of(6, &[sol(away(&two, &five), 0), instance(&two, &s2, ports[1])]);
-        let (s0, o0) = state_of(1, &[sol(away(&one, &three), 7), instance(&one, &s1, ports[0])]);
-        settled_at(&mut b, &s0, 2 * LAMPORTS);
-        b.vault_put(v::V_FROZEN, &[1]);
-        let step = |child: &[u8; 32], left: &[u8], instance: &[u8], inbox: u64, there: &[u8]| [&child[..], own, bytes(&marked(0, own, left)), instance, &inbox.to_le_bytes(), there].concat();
-        let found = [&[2][..], &o0[0], &step(&one, &three, &o0[1], 6, &o1[0]), &step(&two, &five, &o1[1], 8, &o2[0])].concat();
-        let first = name_below(&dg(b.vault.as_ref()), &one);
-        let records = [
-            at(&[v::WENT_SEED, b.vault.as_ref(), &(dg(&one)[0] as u32).to_le_bytes()]),
-            at(&[PORT_SEED, b.vault.as_ref(), &name_below(&dg(&first), &two)]),
-        ];
+        let (mut b, found, own_opening, records) = two_down(ports, held);
         let data = escaping(&found, None, &twelve);
         if !ok {
             assert_eq!(escape(&mut b, data, &records), Err(Some(355)));
@@ -390,10 +397,10 @@ fn out_of_two_instances_further_down() {
         assert_eq!(escape(&mut b, escaping(&found, None, &five), &records), Err(Some(371)));
         assert_eq!(escape(&mut b, data.clone(), &records[..1]), Err(Some(366)));
         assert!(escape(&mut b, data.clone(), &[records[1], records[0]]).is_err());
-        assert_eq!(escape(&mut b, escaping(&[&[0][..], &o0[0]].concat(), None, &three), &[]), Err(Some(371)));
+        assert_eq!(escape(&mut b, escaping(&[&[0][..], &own_opening].concat(), None, &three), &[]), Err(Some(371)));
         escape(&mut b, data, &records).unwrap();
         fetch(&mut b).unwrap();
-        assert_eq!((b.get(&COUNTER).lamports, b.get(&COUNTER).data.clone()), (held + 7, twelve));
+        assert_eq!((b.get(&COUNTER).lamports, b.get(&COUNTER).data.clone()), (held + 7, twelve.clone()));
         assert_eq!(records.map(|r| word(&b.get(&r).data, 8)), [held; 2]);
     }
 }

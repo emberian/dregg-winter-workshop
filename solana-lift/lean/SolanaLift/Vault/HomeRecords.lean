@@ -462,7 +462,7 @@ theorem st_at {n d x o a : Nat} {v : E} (F : Flat m) (ho : o < 32768) (ha : a + 
 
 def placePre : List Stm := leavePlace.list.take 2
 def placeSeeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zPlace, 4)]
-def placeThere : Stm := .all [findPda placeSeeds, isPda 351 (at_ xRecord)]
+def placeThere : Stm := .all [findPda placeSeeds, isPda 351 (at_ xRecord), must 357 (Kit.lt (8 + .bin .rsh (.bin .and (at_ zPlaceOut) 0x7ff) 3) (w8 (at_ xRecord) aLen))]
 theorem place_text : leavePlace.list = (placePre ++ [ifOwned (at_ xRecord) placeThere (.all [create (at_ xLander) (at_ xRecord) placeSeeds (lit 264), .st .b8 (at_ xRecord) aData (.lit (word "SSQESCAP"))])]) ++ leavePlace.list.drop 3 := rfl
 def placeOld : List Stm := placePre ++ (asksOwner (at_ xRecord) ++ ([.unless (Kit.ne (at_ zOne) 1) placeThere] ++ [must 0 (Kit.ne (at_ zOne) 0)]))
 def placeNew : List Stm := placePre ++ (asksOwner (at_ xRecord) ++ ([.unless (Kit.ne (at_ zOne) 1) placeThere] ++ ([must 0 (Kit.eq (at_ zOne) 0)] ++ (create (at_ xLander) (at_ xRecord) placeSeeds (lit 264)).list.take 5)))
@@ -523,7 +523,7 @@ theorem place_after (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g 
 
 def wentPre : List Stm := (port 0).list.take 2
 def wentSeeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zBelow, 4)]
-def wentThere : Stm := .all [findPda wentSeeds, isPda 353 (at_ (table + 56)), must 356 (Kit.eq (w8 (at_ (table + 56)) aData) (.lit (word "SSQWENT1")))]
+def wentThere : Stm := .all [findPda wentSeeds, isPda 353 (at_ (table + 56)), must 358 (Kit.eq (w8 (at_ (table + 56)) aLen) (lit wentLen)), must 356 (Kit.eq (w8 (at_ (table + 56)) aData) (.lit (word "SSQWENT1")))]
 theorem went_text : (port 0).list = (wentPre ++ [ifOwned (at_ (table + 56)) wentThere (.all [create (at_ xLander) (at_ (table + 56)) wentSeeds (lit 64), .st .b8 (at_ (table + 56)) aData (.lit (word "SSQWENT1"))])]) ++ (port 0).list.drop 3 := rfl
 def wentOld : List Stm := wentPre ++ (asksOwner (at_ (table + 56)) ++ ([.unless (Kit.ne (at_ zOne) 1) wentThere] ++ [must 0 (Kit.ne (at_ zOne) 0)]))
 def wentNew : List Stm := wentPre ++ (asksOwner (at_ (table + 56)) ++ ([.unless (Kit.ne (at_ zOne) 1) wentThere] ++ ([must 0 (Kit.eq (at_ zOne) 0)] ++ (create (at_ xLander) (at_ (table + 56)) wentSeeds (lit 64)).list.take 5)))

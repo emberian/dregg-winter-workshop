@@ -235,6 +235,7 @@ fn ro_(k: Address) -> AccountMeta {
 /// An account as it was: whether it is there, lamports, owner, data, room, and one more than the number it came down under.
 #[derive(Clone)]
 pub struct Was {
+    pub there: u64,
     pub lamports: u64,
     pub owner: [u8; 32],
     pub data: Vec<u8>,
@@ -243,15 +244,19 @@ pub struct Was {
 }
 impl Was {
     pub fn purse(lamports: u64) -> Self {
-        Was { lamports, owner: [0; 32], data: vec![], room: 0, mark: 0 }
+        Was { there: 1, lamports, owner: [0; 32], data: vec![], room: 0, mark: 0 }
     }
     pub fn of(owner: [u8; 32], lamports: u64, data: Vec<u8>) -> Self {
-        Was { lamports, owner, room: data.len().next_multiple_of(8), data, mark: 0 }
+        Was { there: 1, lamports, owner, room: data.len().next_multiple_of(8), data, mark: 0 }
+    }
+    /// Nobody has the address.
+    pub fn nobody() -> Self {
+        Was { there: 0, ..Was::purse(0) }
     }
     fn image(&self) -> Vec<u8> {
         let mut data = self.data.clone();
         data.resize(self.room, 0);
-        [&bytes(&[1, self.lamports])[..], &self.owner, &bytes(&[self.data.len() as u64, self.room as u64, self.mark]), &data].concat()
+        [&bytes(&[self.there, self.lamports])[..], &self.owner, &bytes(&[self.data.len() as u64, self.room as u64, self.mark]), &data].concat()
     }
 }
 pub fn short_len(n: usize) -> Vec<u8> {

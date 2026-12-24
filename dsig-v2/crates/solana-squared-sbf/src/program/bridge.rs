@@ -928,6 +928,9 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     }
     let lamports = takes(id, vault, &at, &e, to, before.paid, shown, r.0)?;
     if e.by == wind_out::SELF {
+        if payer.address() == system.address() {
+            return Err(BAD);
+        }
         leave_place(id, payer, &at, paid, e.place)?;
     } else {
         has_gone(id, payer, vault, paid, e.place, &before.less(lamports, e.lamports).map_err(refused)?)?;

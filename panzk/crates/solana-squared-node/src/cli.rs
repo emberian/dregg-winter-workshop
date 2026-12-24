@@ -568,6 +568,9 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             if made.manifest.wind_slots == 0 {
                 eprintln!("warning: --wind-slots 0: nobody can ever freeze this vault. If its committee stops, what is in it stays there.");
             }
+            if let Some(note) = crate::vault_program::note(&made.manifest) {
+                eprintln!("warning: {note}.");
+            }
             println!("network   {}", made.network.display());
             println!("cluster   {}", made.cluster.display());
             println!("keys      {} (mode 0600: back them up, and give each host only its own)", made.keys_dir.display());

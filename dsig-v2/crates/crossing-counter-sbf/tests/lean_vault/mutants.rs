@@ -247,6 +247,34 @@ fn escaping_from_below() -> Case {
     Case { before: vec![], accounts, data, signers: vec![], from: Some(6), b }
 }
 
+/// The places that are paid of those around the account's, which is not among them.
+fn others_left(b: &mut Both, places: Address, key: u64) {
+    let mut r = [&v::ESCAPE_SEED[..], &[0x5a; 256]].concat();
+    let i = key as usize & ((1 << v::ESCAPE_BITS) - 1);
+    r[8 + i / 8] &= !(1 << (i % 8));
+    b.put(places, PROGRAM, 10_000_000, r);
+}
+
+fn escaping_after_others() -> Case {
+    let mut c = escaping();
+    others_left(&mut c.b, c.accounts[2].pubkey, dsig_solana_wire::claim_run::dg(crossing::COUNTER.as_ref())[0]);
+    c
+}
+
+/// Out of the second instance further down, out of which something was paid before.
+fn escaping_from_two_below() -> Case {
+    let (mut b, found, _, records) = crossing::two_down([2 * crossing::LAMPORTS; 2], crossing::LAMPORTS);
+    b.put(records[1], PROGRAM, 10_000_000, [&PORT_SEED[..], &9u64.to_le_bytes()].concat());
+    let whole = crossing::escaping(&found, None, &crossing::at_count(12));
+    let from = Address::new_from_array([0xBB; 32]);
+    b.put(from, SYSTEM, 100_000_000, whole[2..].to_vec());
+    let data = [&[ESCAPE, 1][..], &0u32.to_le_bytes(), &(whole.len() as u32 - 2).to_le_bytes()].concat();
+    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), &(dg(crossing::COUNTER.as_ref())[0] as u32 >> v::ESCAPE_BITS).to_le_bytes()]);
+    let mut accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(places), rw(crossing::COUNTER), rw(crossing::shell()), ro(SYSTEM), ro(from)];
+    accounts.extend(records.map(rw));
+    Case { before: vec![], accounts, data, signers: vec![], from: Some(6), b }
+}
+
 fn reclaiming() -> Case {
     let mut b = crossing::gone();
     b.vault_put(v::V_FROZEN, &[1]);
@@ -335,6 +363,12 @@ fn leaving() -> Case {
     b.vault_put(v::V_FROZEN, &[1]);
     let (accounts, data) = life::leaving(&mut b, life::who(1), 1, 4_000_000);
     plain(b, accounts, data)
+}
+
+fn leaving_after_others() -> Case {
+    let mut c = leaving();
+    others_left(&mut c.b, c.accounts[2].pubkey, dg(life::who(1).as_ref())[0]);
+    c
 }
 
 fn handing_over() -> Case {
@@ -452,8 +486,8 @@ macro_rules! each {
 }
 mod each {
     use super::mutants;
-    each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; escaping_from_below 250; reclaiming 700;
-        opening 700; depositing 700; calling 700; claiming 700; paying_the_settler 700; freezing 700; giving_a_deposit_back 700; closing_a_record 700; leaving 400; handing_over 700;
+    each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; escaping_after_others 500; escaping_from_below 250; escaping_from_two_below 250; reclaiming 700;
+        opening 700; depositing 700; calling 700; claiming 700; paying_the_settler 700; freezing 700; giving_a_deposit_back 700; closing_a_record 700; leaving 400; leaving_after_others 700; handing_over 700;
         a_last_proofs_word_taken 700; telling_deposits 700; telling_exits 700; making_it_the_vaults 700; closing_a_check 700; settling_by_a_committee 700; settling_by_stakers 700; settling_entries 700;
         opening_a_check 700; writing_a_proof 700; going_on_with_a_check 700; beginning_a_check_again 700;
         sending_tokens 700; fetching_tokens 700; reading_an_account 250; reading_what_ran 250; a_program_crossing 700; a_program_of_the_ledger_crossing 700; }

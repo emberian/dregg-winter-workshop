@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a program does that runs inside the claims' interpreter and asks the runtime for something: it invokes the System program and the ledger's bridge, by either of the two calls that there are and with
 //! the signature of an address of its own, looks for its addresses, moves bytes. And a message in question that stops. Both programs carry each one out, call by call.
+//!
+//! The interpreter gives a program its accounts in one buffer, as Solana did before `virtual_address_space_adjustments`.
 use super::claims::{CLAIMS, Ledger, ROOM, Was, bytes, ix, ledger, message, mine, payer};
 use super::*;
 use dsig_solana_wire::claim_run::{self as run, dg};
@@ -158,8 +160,8 @@ fn invocations() -> Vec<(Invocation, bool)> {
         // Its own address signs beside.
         (Invocation { metas: vec![(0, true, true), (1, true, true)], seeds: seeds.clone(), ..base.clone() }, true),
         (Invocation { data: transfer(0), infos: vec![1, 0], ..base.clone() }, true),
-        // Out of the ledger, by the bridge.
-        (Invocation { to: 3, metas: vec![(0, true, true)], data: exit, infos: vec![0], ..base.clone() }, true),
+        // Lamports leave the ledger by an instruction of the message and not by a program's: the bridge takes accounts from programs, and nothing else.
+        (Invocation { to: 3, metas: vec![(0, true, true)], data: exit, infos: vec![0], ..base.clone() }, false),
         // Its address, which nobody signs for; other seeds; more than there is; an account that it does not tell of; one that no transfer goes out of; no instruction of either.
         (Invocation { metas: vec![(0, true, true), (1, true, true)], ..base.clone() }, false),
         (Invocation { metas: vec![(0, true, true), (1, true, true)], seeds: seeds[..2].to_vec(), ..base.clone() }, false),
@@ -179,6 +181,45 @@ fn a_program_invokes_another() {
                 let r = ran(version, &invoking(i, rust, |_, _| ()), 1_300_000, false);
                 assert_eq!(r.is_some(), *goes, "invocation {n}, rust {rust}, version {version}");
             }
+        }
+    }
+}
+
+/// A program gives its account to the bridge, to go home: it came down, and the address that the program signs with for this says so.
+#[test]
+fn a_program_sends_its_account_away() {
+    use dsig_solana_wire::crossing::{SIGNER_SEED, TAKE};
+    let (signer, bump) = Address::find_program_address(&[SIGNER_SEED], &Address::new_from_array(PROGRAM_OF_IT));
+    let keys = [payer().pubkey().to_bytes(), own_address(&PROGRAM_OF_IT).0, signer.to_bytes(), run::BRIDGE, PROGRAM_OF_IT];
+    // As the instruction has them: its account, who signs, the bridge.
+    let (given, lens) = ([keys[1], keys[2], keys[3]], [DATA, 0, 0]);
+    let sends = Invocation {
+        to: 2,
+        metas: vec![(0, true, false), (1, false, true), (2, false, false), (2, false, false), (2, false, false)],
+        data: vec![TAKE, bump],
+        seeds: vec![SIGNER_SEED.to_vec(), vec![bump]],
+        infos: vec![0, 1],
+    };
+    let down = Was { mark: 8, room: DATA + 64, ..Was::of(PROGRAM_OF_IT, 5_000_000, vec![9; DATA]) };
+    for rust in [false, true] {
+        for (name, i, own, asks, goes) in [
+            ("it goes", sends.clone(), down.clone(), bump, true),
+            ("it is of this ledger", sends.clone(), Was { mark: 0, ..down.clone() }, bump, false),
+            ("nobody signs", Invocation { metas: vec![(0, true, false), (1, false, false), (2, false, false), (2, false, false), (2, false, false)], ..sends.clone() }, down.clone(), bump, false),
+            ("another bump", Invocation { data: vec![TAKE, bump ^ 1], ..sends.clone() }, down.clone(), bump, false),
+            ("the message names another signer", sends.clone(), down.clone(), bump ^ 1, false),
+            // Fewer lamports than the rent asks for, but those that it came with.
+            ("it came with few lamports", sends.clone(), Was { lamports: 900_000, ..down.clone() }, bump, true),
+        ] {
+            let (words, args) = i.laid(rust, &lens, &given);
+            let mut c = Code::default();
+            for (at, x) in &words {
+                c.put(*at, *x);
+            }
+            c.call(if rust { INVOKE_RUST } else { INVOKE_C }, &args);
+            let mut l = ledger(3, 0, &c.end(), b"");
+            let m = message(&l.chain, 1, 3, &keys, &[(4, vec![1, 2, 3], [&b"SSQcross\0"[..], &[asks]].concat())]);
+            assert_eq!(l.show(&m, &[Was::purse(10_000_000), own, Was::nobody()], &[&payer()], false, 1_300_000).is_some(), goes, "{name}, rust {rust}");
         }
     }
 }
@@ -221,7 +262,8 @@ fn a_program_looks_for_its_address() {
             c.put(*at, *x);
         }
         c.call(name, &[list, n as u64, program, own + 8, own + 48]).store(own, 0);
-        for units in [1_300_000, 60_000, 25_000] {
+        // Its last piece of work, the digests of two accounts, is one of 92,400 units: with fewer a call it does not end.
+        for units in [1_300_000, 160_000, 110_000] {
             assert_eq!(ran(3, &c.end(), units, units != 1_300_000).is_some(), !long, "{name:x} {n} {units}");
         }
     }
@@ -239,7 +281,9 @@ fn a_program_moves_bytes() {
         (slide, vec![own + 8, own + 11, 45], true),
         (fill, vec![own + 8, 0x1ab, 45], true),
         (fill, vec![own + 8, 1, 0], true),
-        (fill, vec![own + DATA as u64 + 10_240, 1, 9], false),
+        // Past the room of its account is the next one, in the same buffer; and past them all is nothing.
+        (fill, vec![own + DATA as u64 + 10_240, 1, 9], true),
+        (fill, vec![own + (1 << 20), 1, 9], false),
         (compare, vec![HEAP, HEAP + 8, 24, own + 8], true),
         (compare, vec![HEAP, HEAP, 24, own + 8], true),
         (compare, vec![HEAP, HEAP + 8, 24, own + 9], false),
@@ -261,7 +305,8 @@ fn a_program_moves_bytes() {
     }
 }
 
-/// A message in question is carried out on the accounts that paths open, and stops; and one that does not stop is no such entry.
+/// A message in question is carried out on the accounts that paths open, and stops; and one that does not stop is no such entry. The program ends well or with an error, or the message asks the bridge for lamports, more than
+/// there are or a few.
 #[test]
 fn a_message_stops() {
     use dsig_solana_wire::claim_run::stuck::STOPS;
@@ -277,8 +322,8 @@ fn a_message_stops() {
     let goes: Vec<u64> = vec![ix(0xb7, 0, 0, 0, 0), ix(0x95, 0, 0, 0, 0)];
     for (code, amount, stuck) in [(&stops, 0u64, true), (&goes, 0, false), (&goes, 50_000_000, true), (&goes, 1_000, false)] {
         let mut l: Ledger = ledger(3, 0, code, b"");
-        let ixs = if amount == 0 { (2, vec![0], vec![1, 2, 3]) } else { (1, vec![0, 0], transfer(amount)) };
-        let m = message(&l.chain, 1, 2, &[me, [0; 32], l.program], &[ixs]);
+        let ixs = if amount == 0 { (2, vec![0], vec![1, 2, 3]) } else { (1, vec![0], [&[1][..], &amount.to_le_bytes(), &[9; 32]].concat()) };
+        let m = message(&l.chain, 1, 2, &[me, run::BRIDGE, l.program], &[ixs]);
         // The payer's image: there is none.
         let image = bytes(&[0; 9]);
         for (at, part) in [(0, &m), (run::data_at(ROOM.0, ROOM.1), &image)] {
@@ -294,8 +339,10 @@ fn a_message_stops() {
         };
         assert!(l.b.send(&[], mine(&l.b), ask(false), &[]).is_err());
         l.b.send(&[], mine(&l.b), ask(true), &[]).unwrap();
-        // It is not carried out before its accounts are opened, and only by their own paths.
-        assert!(l.b.send(&[], mine(&l.b), [&[v::CLAIMS_GO][..], &1_300_000u32.to_le_bytes()].concat(), &[]).is_err());
+        // Before its accounts are opened there is nothing to go on with, and only their own paths open them.
+        let was = l.b.get(&CLAIMS);
+        l.b.send(&[], mine(&l.b), [&[v::CLAIMS_GO][..], &1_300_000u32.to_le_bytes()].concat(), &[]).unwrap();
+        assert!(l.b.get(&CLAIMS) == was, "it was carried out on accounts that nobody opened");
         let path = |s: &[Dg]| [&[v::CLAIMS_OPENED][..], &bytes(&s.concat())].concat();
         let mut other = siblings.clone();
         other[17][2] ^= 1;
