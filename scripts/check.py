@@ -135,7 +135,10 @@ def tool_env():
     e = {"HOME": h, "USER": "hbox", "LANG": "C.UTF-8", "TERM": "dumb",
          "PATH": f"{BASE}/bin:" + ":".join(f"{h}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                  ".local/share/solana/install/active_release/bin")) + ":/usr/local/bin:/usr/bin:/bin",
-         "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", "MATHLIB_CACHE_DIR": str(W / "cache/mathlib")}
+         "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", "MATHLIB_CACHE_DIR": str(W / "cache/mathlib"),
+         # What one view or the follower compiled, by the hash of its inputs, is there for all: eight views were
+         # compiling the same module at once. Restored, so that `lake env lean` finds it where it looks.
+         "LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true", "LAKE_CACHE_DIR": str(BASE / "lakecache")}
     return e | I.BUILD_ENV | {"CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(I.SBF / "current")
 
 
@@ -342,7 +345,7 @@ def estimate(req, past):
     waiting behind scripts. Only a script begins as a long one, when it took long before or its caller allows it to."""
     same = [x[3] for x in past if x[4] == req["question"] and x[2] in ("green", "red", "timeout")][-5:]
     if req["do"] == "run":
-        return max(same + [120]) if same and max(same) > 60 else 1200 if req["limit"] >= 45 or "lake build" in req["cmd"] else 300
+        return max(same + [120]) if same and max(same) > 60 else 1200 if req["limit"] >= 45 or re.search(r"lake build(?! +[+@]?\w+\.\w)", req["cmd"]) else 300
     return min(600, max(20, 2 * min(same)) if same else {"lean": 60, "cargo": 90, "test": 240}[req["do"]])
 
 
@@ -1235,7 +1238,7 @@ def one_project_loop(targets):
             def share():
                 snapshot("lean", c, {"red": ["the whole build"] if STATE["lean"].get(".", {}).get("status") == "red" else [], "projects": ["."]})
             share()
-            rc, s, lg = step("lean", f"timeout 40m lake build {targets}", src, 32, 3000, weight=50, share=share, env=threads(4))
+            rc, s, lg = step("lean", f"timeout 40m lake build {targets}", src, 40, 3000, share=share, env=threads(6))
             STATE["lean"]["."] = {"status": "green" if rc == 0 else "unfinished" if rc == 124 else "red", "secs": s, "peak": 0, "log": str(lg), "commit": c}
             share()
             log(f"lean {c[:9]}: {STATE['lean']['.']['status']} {s} s")
@@ -1332,6 +1335,12 @@ def follow():
         for d in (BASE / "answers").glob("*"):
             if time.time() - d.stat().st_mtime > 3 * 86400:
                 d.unlink(missing_ok=True)
+        if not REPO and not SECOND:                           # the Lean cache: the newest 20 GB
+            size_ = 0
+            for st, f in sorted(((f.stat(), f) for f in (BASE / "lakecache").rglob("*") if f.is_file()), key=lambda x: -x[0].st_mtime):
+                size_ += st.st_size
+                if size_ > 20 << 30:
+                    f.unlink(missing_ok=True)
         for d in (LOGS / "lean").glob("*"):
             if time.time() - d.stat().st_mtime > 2 * 86400:
                 shutil.rmtree(d, ignore_errors=True)
