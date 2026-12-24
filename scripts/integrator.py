@@ -1167,8 +1167,8 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
 
 
 def lagging(res, behind):
-    """A red that says only that an artifact is not the one the code pins, on artifacts older than the code, is no verdict yet."""
-    if behind and res["status"] == "red" and res.get("why") and all("SHA-256 mismatch" in w[2] for w in res["why"]):
+    """A red that says only that an artifact is missing or is not the one the code pins, on artifacts older than the code, is no verdict yet."""
+    if behind and res["status"] == "red" and res.get("why") and all(re.search(r"SHA-256 mismatch|artifacts/.*No such file", w[2]) for w in res["why"]):
         res["status"] = "no-artifact-yet"
 
 
