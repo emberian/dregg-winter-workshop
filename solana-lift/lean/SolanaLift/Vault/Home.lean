@@ -97,11 +97,32 @@ structure HomeFit (Q : Asked) (S : Runtime) (P : Port) (g : GuestMem) (c : Nat) 
   /-- An opening of the input, of a state that took in as many entries as the vault did, or as a word of the input says. -/
   asked : ∀ o ib, input ≤ o → o < 2 ^ 41 → (ib = P.v.inbox ∨ ∃ p y, input ≤ p ∧ wd g p = some y ∧ ib = y.toNat) → ∀ b ∈ openBlocks g o (slotOf (blockAt g o 0)) ib, Q b.1 b.2
   places : ∀ i, i < 2 ^ 32 → Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (i / 2048))] (dgOf g (.ofNat (A 2 + aKey))) →
-    (OwnedAt g (A 2) (D + l) → Places P g (A 2) (i / 2048)) ∧ ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → i / 2048 * 2048 + j ∉ placed P.v)
-  /-- It was not paid as an account that was made below: this program has no instruction for those, and one that has asks it (`Moves.below`). -/
-  unshown : ∀ i, (i, placeBelow (slotOf (dgOf g (.ofNat (A 3 + aKey))))) ∉ P.v.shown
+    (OwnedAt g (A 2) (D + l) → Places Q P g (A 2) (i / 2048)) ∧ ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → ¬ paidAt Q P.v (i / 2048 * 2048 + j))
   went : 8 ≤ c → ∀ i, i < 2 ^ 32 → Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQWENT1", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat i)] (dgOf g (.ofNat (A 7 + aKey))) →
-    (OwnedAt g (A 7) (D + l) → WentIs P g (A 7) i) ∧ ((∀ j, j < 4 → wd g (A 7 + (aOwner + 8 * j)) = some 0) → out P.v.escaped i = 0 ∧ ∀ c, stand P.v.went i c = c)
+    (OwnedAt g (A 7) (D + l) → WentIs P g (A 7) i) ∧ ((∀ j, j < 4 → wd g (A 7 + (aOwner + 8 * j)) = some 0) → KeyAt Q P.v.root i → out P.v.escaped i = 0 ∧ ∀ c, stand P.v.went i c = c)
+
+/-- All that was shown of an account that holds for others is of accounts that came home, whose own places were paid: this program pays no account that was made below, and no note. -/
+def Shown (P : Port) : Prop := ∀ e ∈ P.v.shown, ∃ p, p < 2 ^ 32 ∧ e.2 = placeBelow p ∧ p ∈ placed P.v
+
+theorem placeBelow_inj {p q : Nat} (hp : p < 2 ^ 32) (hq : q < 2 ^ 32) (e : placeBelow p = placeBelow q) : p = q := by
+  have := congrArg (fun d : Dg => d.a.toNat) e
+  simp only [placeBelow, w64, BitVec.toNat_ofNat] at this
+  omega
+
+theorem Shown.new {P : Port} (h : Shown P) {p i : Nat} (hp : p < 2 ^ 32) (once : p ∉ placed P.v) : (i, placeBelow p) ∉ P.v.shown := fun m => by
+  obtain ⟨q, hq, e, there⟩ := h _ m
+  rw [placeBelow_inj hp hq e] at once
+  exact once there
+
+/-- What lies in a state is an account of Solana's kind there, and of the instance that it went on into the state has a key's account. -/
+theorem Lies.plain {Q : Asked} (nb : ¬ Broken turbo Q) {k root : Dg} {went : List (Nat × Dg)} {n : Nat} {ds : List (Nat × Nat × Nat)} (h : Lies turbo Q k went root n ds) : ¬ KeyAt Q root (slotOf k) := by
+  cases h with
+  | here _ _ _ _ _ _ _ sol op => exact no_key nb op (.inl sol)
+  | further _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ sol op => exact no_key nb op (.inl sol)
+theorem Lies.own {Q : Asked} {k root : Dg} {went : List (Nat × Dg)} {n : Nat} {ds : List (Nat × Nat × Nat)} (h : Lies turbo Q k went root n ds) : slotOf k ∈ ds.map (·.1) := by cases h <;> simp
+theorem Lies.keyed {Q : Asked} {k root : Dg} {went : List (Nat × Dg)} {n : Nat} {d e : Nat × Nat × Nat} (h : Lies turbo Q k went root n [d, e]) : KeyAt Q root e.1 := by
+  cases h with
+  | further _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ inst key => exact ⟨_, _, _, _, _, _, inst, key⟩
 
 /-! ## Where the account lies -/
 
@@ -209,8 +230,8 @@ theorem apart_ok (W : Walked g c A L D l) (q : SameOf (homeKs c) A who) {i j : N
 set_option maxRecDepth 8000 in
 /-- **An account that crossed comes home as the model says**, out of the dead instance and those below it. -/
 theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' S) (Y : SystemDoes S) {g0 g' : GuestMem} {n d : Nat} (B : Began g0 g c A L D l) (h : Crossing.escape.eval S statements (n + 1) d g = .ok g') (c7 : 7 ≤ c)
-    {P : Port} {rent now : Nat} (hV : Held P rent g (A 1)) (kp : Kept' P.v) (fit : HomeFit Q S P g c A D l) :
-    ∃ x ds sh, Acts turbo Q N vault now P [(homeKey g A, x)] (homePort P ds sh x) ∧ Held (homePort P ds sh x) rent g' (A 1) ∧ TagSame g g' := by
+    {P : Port} {rent now : Nat} (hV : Held P rent g (A 1)) (kp : Kept' P.v) (fit : HomeFit Q S P g c A D l) (sho : Shown P) (nb : ¬ Broken turbo Q) :
+    ∃ x ds sh, Acts turbo Q N vault now P [(homeKey g A, x)] (homePort P ds sh x) ∧ Held (homePort P ds sh x) rent g' (A 1) ∧ TagSame g g' ∧ Shown (homePort P ds sh x) := by
   have F := B.flat; have W := B.walked; have few := W.few
   obtain ⟨who, hw, q⟩ := fit.apart
   have i0 : input = 17179869184 := rfl
@@ -278,18 +299,24 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
     ⟨forall_congr' fun j => forall_congr' fun hj => by rw [w3 (by omega) (by omega), w3 (by omega) (by omega)], forall_congr' fun j => forall_congr' fun hj => by rw [w3 (by omega) (by omega)]⟩
   -- It was not paid.
   have sk := slot_small (homeKey g A)
+  have plain : ¬ KeyAt Q P.v.root (slotOf (homeKey g A)) := by
+    rw [← er]
+    rcases fd with ⟨-, lies⟩ | ⟨-, _, pl, _, _, cm, next, -, -, -, -, -, lies⟩
+    · exact Lies.plain nb (lies [])
+    · exact Lies.plain nb (lies [(pl.toNat, next)] (by simp [stand]))
   have once : slotOf (homeKey g A) ∉ placed P.v := by
     obtain ⟨der, own⟩ := rec4
     rw [dg3 (by omega) (by omega), dg3 (by omega) (by omega), dg3 (by omega) (by omega), pk] at der
     obtain ⟨f1, f2⟩ := fit.places _ sk der
     have split_ : slotOf (homeKey g A) / 2048 * 2048 + slotOf (homeKey g A) % 2048 = slotOf (homeKey g A) := by omega
-    have none_ : (∀ j, j < 4 → wd m3 (A 2 + (aOwner + 8 * j)) = some 0) → slotOf (homeKey g A) ∉ placed P.v := fun z => by
+    have none_ : (∀ j, j < 4 → wd m3 (A 2 + (aOwner + 8 * j)) = some 0) → slotOf (homeKey g A) ∉ placed P.v := fun z x => by
       have := f2 ((own3 a2.1 a2.2.1).2.1 z) (slotOf (homeKey g A) % 2048) (Nat.mod_lt _ (by decide))
-      rwa [split_] at this
+      rw [split_] at this
+      exact this ⟨x, plain⟩
     rcases own with o | z
     · rcases bit4 o with b | z
       · intro there_
-        have := (f1 ((own3 a2.1 a2.2.1).1.1 o) (slotOf (homeKey g A) % 2048) (Nat.mod_lt _ (by decide))).2 (by rw [split_]; exact there_)
+        have := (f1 ((own3 a2.1 a2.2.1).1.1 o) (slotOf (homeKey g A) % 2048) (Nat.mod_lt _ (by decide))).2 (by rw [split_]; exact ⟨there_, plain⟩)
         rw [pk] at b
         have same : bitOf m3 (A 2 + (aData + 8)) (slotOf (homeKey g A) % 2048) = bitOf g (A 2 + (aData + 8)) (slotOf (homeKey g A) % 2048) := by
           unfold bitOf
@@ -333,7 +360,7 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
   -- What is left to say: the lamports, once the instances' records are written.
   have last : ∀ {ds : List (Nat × Nat × Nat)}, Flat m6 → Roomy 32768 m6 → (∀ x ∈ noteWs who, wd m6 x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩)) → Held P rent m6 (A 1) → wd m6 zLamports = some x → (∀ i ∈ Ks4, wd m6 (A i + aLen) = wd g (A i + aLen)) →
       TagSame g m6 → Lies turbo Q (homeKey g A) P.v.went (dg4 xr) x.toNat ds → (∀ d ∈ ds, out P.v.escaped d.1 + d.2.1 ≤ d.2.2) →
-      ∃ x ds sh, Acts turbo Q N vault now P [(homeKey g A, x)] (homePort P ds sh x) ∧ Held (homePort P ds sh x) rent g' (A 1) ∧ TagSame g g' := by
+      ∃ x ds sh, Acts turbo Q N vault now P [(homeKey g A, x)] (homePort P ds sh x) ∧ Held (homePort P ds sh x) rent g' (A 1) ∧ TagSame g g' ∧ Shown (homePort P ds sh x) := by
     intro ds F6 R6 n6 h6 z6 l6 t6 lies fits
     have q4 : SameOf Ks4 A who := q.sub (fun i hi => f5 (four i hi).1) fun i hi => ⟨rfl, by
       have : ∀ i ∈ Ks4, id i ∈ Ks4 ∧ keyToo i ∈ Ks4 := by decide
@@ -344,9 +371,19 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
       cases y : P.v.frozen with
       | true => rfl
       | false => rw [y] at this; exact absurd (show (0 : UInt64) = 1 from this) (by decide)
-    refine ⟨x.toNat, ds.map (fun d => (d.1, d.2.1)), ds.tail.map (fun d => (d.1, placeBelow (slotOf (homeKey g A)))), ?_, held _ _ (by rw [← lies.sum]; simp [Function.comp_def]), t6.trans t7⟩
+    refine ⟨x.toNat, ds.map (fun d => (d.1, d.2.1)), ds.tail.map (fun d => (d.1, placeBelow (slotOf (homeKey g A)))), ?_, held _ _ (by rw [← lies.sum]; simp [Function.comp_def]), t6.trans t7, fun e he => ?_⟩
+    rotate_left
+    · have own : slotOf (homeKey g A) ∈ ds.map (·.1) := Lies.own lies
+      have more : ∀ p, p ∈ ds.map (·.1) ∨ p ∈ placed P.v → p ∈ placed (homePort P (ds.map fun d => (d.1, d.2.1)) (ds.tail.map fun d => (d.1, placeBelow (slotOf (homeKey g A)))) x.toNat).v := fun p h => by
+        show p ∈ ((ds.map fun d => (d.1, d.2.1)) ++ P.v.escaped).map (·.1)
+        rw [List.map_append, List.map_map]; exact List.mem_append.2 h
+      rcases List.mem_append.1 he with he | he
+      · obtain ⟨d, -, rfl⟩ := List.mem_map.1 he
+        exact ⟨_, sk, rfl, more _ (.inl own)⟩
+      · obtain ⟨p, hp, ep, there⟩ := sho e he
+        exact ⟨p, hp, ep, more _ (.inr there)⟩
     rw [er] at lies
-    exact .rest P _ _ (.home P.v _ _ ds frozen lies once (fun d _ => fit.unshown d.1) fits within rich) rfl rfl rfl
+    exact .rest P _ _ (.home P.v _ _ ds frozen lies once (fun d _ => sho.new sk once) fits within rich) rfl rfl rfl
   have t4 : TagSame g m4 := N3.tag.trans N4.tag
   have R4 := R3.keeps K4
   obtain ⟨n1, u1, m5, e5, r6⟩ := r42.cons
@@ -404,7 +441,9 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
   have dg4_ : ∀ {p : Nat}, input ≤ p → p < 2 ^ 40 → (p + 32 ≤ A 2 + 40 ∨ A 2 + 10328 ≤ p) → (p + 32 ≤ A 0 + 72 ∨ A 0 + 80 ≤ p) → dgOf m4 (.ofNat p) = dgOf g (.ofNat p) := fun h1 h2 h3 h4 => by
     rw [K4.dg (by rw [lit_toNat (by omega)]; exact off_three h1 h3 h4) (by rw [lit_toNat (by omega)]; omega), dg3 h1 (by omega)]
   rw [dg4_ (by omega) (by omega) (by omega) (by omega), dg4_ (by omega) (by omega) (by omega) (by omega), dg4_ (by omega) (by omega) (by omega) (by omega), ← UInt64.ofNat_toNat (x := pl)] at der
+  have keyed : KeyAt Q P.v.root pl.toNat := by rw [← er]; exact Lies.keyed (lies [(pl.toNat, next)] (by simp [stand]))
   obtain ⟨g1, g2⟩ := fit.went c8 _ pl32 der
+  have g2 := fun z => g2 z keyed
   have own := own.imp own4.1.1 own4.2.1
   -- Its state is where it stands, and what comes out of it is within what is held for it.
   have st : stand P.v.went pl.toNat cm = next := by

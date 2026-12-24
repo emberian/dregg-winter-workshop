@@ -1107,8 +1107,48 @@ namespace Life
 /-- The places that were paid. -/
 def placed (v : Vault) : List Nat := v.escaped.map (·.1)
 
-/-- The record at `a` has a bit for each of the 2048 places of `block`, which says whether the port paid it. -/
-def Places (P : Port) (g : GuestMem) (a block : Nat) : Prop := ∀ j, j < 2048 → (bitOf g (a + (aData + 8)) j = true ↔ block * 2048 + j ∈ placed P.v)
+section
+variable {H : Comp} {Q : Asked}
+
+/-- One root is over one leaf at a place. -/
+theorem path_one (nb : ¬ Broken H Q) : ∀ {l l' : List Dg}, l.length = l'.length → ∀ {i : Nat} {v w r : Dg}, Path H Q l i v r → Path H Q l' i w r → v = w
+  | [], [], _, _, _, _, _, ⟨_, h⟩, ⟨_, h'⟩ => h.trans h'.symm
+  | s :: l, s' :: l', e, i, v, w, r, h, h' => by
+    simp only [Path] at h h'
+    split at h
+    · rename_i m
+      rw [ite_eq_left m] at h'
+      exact (block_inj nb h.1 h'.1 (path_one nb (Nat.succ.inj e) h.2 h'.2)).2
+    · rename_i m
+      rw [ite_eq_right m] at h'
+      exact (block_inj nb h.1 h'.1 (path_one nb (Nat.succ.inj e) h.2 h'.2)).1
+
+/-- **A state has one record at a place**, or two things that were hashed have one digest. -/
+theorem opens_one (nb : ¬ Broken H Q) {root : Dg} {i : Nat} {R R' : List Dg} (h : Opens H Q root i R) (h' : Opens H Q root i R') : R = R' := by
+  obtain ⟨_, acc, _, _, _, _, -, -, c, ⟨l, hl, p⟩, t, u, e⟩ := h
+  obtain ⟨_, acc', _, _, _, _, -, -, c', ⟨l', hl', p'⟩, t', u', e'⟩ := h'
+  have a := (List.cons.inj (chain_eq nb u u' (e.symm.trans e'))).1
+  have b := (List.cons.inj (chain_eq nb t t' a)).1
+  rw [← b] at p'
+  exact chain_eq nb c c' (path_one nb (hl.trans hl'.symm) p p')
+end
+
+/-- An account of a key is at the place `i` of the state `root`. -/
+def KeyAt (Q : Asked) (root : Dg) (i : Nat) : Prop := ∃ k x m a b c : Dg, Opens turbo Q root i [k, x, m, a, b, c] ∧ Keyed m
+
+/-- An account of Solana's kind is there: so none of a key is. -/
+theorem no_key {Q : Asked} (nb : ¬ Broken turbo Q) {root : Dg} {i : Nat} {k x m a b c : Dg} (h : Opens turbo Q root i [k, x, m, a, b, c]) (sol : m.a = 1#64 ∨ m.a = 2#64 ∨ m.a = 3#64) : ¬ KeyAt Q root i := by
+  rintro ⟨k', x', m', a', b', c', h', key⟩
+  have e := opens_one nb h h'
+  simp only [List.cons.injEq] at e
+  rw [← e.2.2.1] at key
+  rcases key with key | key <;> rcases sol with s | s | s <;> rw [s] at key <;> exact absurd key (by decide)
+
+/-- The places whose own account was paid. What an account took home out of an instance is counted at the instance's place too, which is an account's of a key: that place has no bit, but a count (`WentIs`). -/
+def paidAt (Q : Asked) (v : Vault) (i : Nat) : Prop := i ∈ placed v ∧ ¬ KeyAt Q v.root i
+
+/-- The record at `a` has a bit for each of the 2048 places of `block`, which says whether the port paid its account. -/
+def Places (Q : Asked) (P : Port) (g : GuestMem) (a block : Nat) : Prop := ∀ j, j < 2048 → (bitOf g (a + (aData + 8)) j = true ↔ paidAt Q P.v (block * 2048 + j))
 
 /-- The port after `n` lamports went out at the place `i`. -/
 def leftPort (P : Port) (i n : Nat) : Port := ⟨{ P.v with escaped := (i, n) :: P.v.escaped, lamports := P.v.lamports - n }, P.sent, P.window, P.gap⟩
@@ -1145,10 +1185,10 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
     (h : escape.eval S statements (n + 1) d g = .ok g') {who : Nat → Nat} (hw : who = id ∨ who = selfToo) (q : Same 5 A who) {P : Port} {rent now : Nat} (hV : Held P rent g (A 1)) (k : Kept' P.v)
     {i : Nat} (hi : i = slotOf (dgAt4 g (.ofNat (D + 98)))) (hQ : ∀ b ∈ openBlocks g (D + 2) i P.v.inbox, Q b.1 b.2)
     (hrec : Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (i / 2048))] (dgOf g (.ofNat (A 2 + aKey))) →
-      ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → Places P g (A 2) (i / 2048)) ∧
-      ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → i / 2048 * 2048 + j ∉ placed P.v)) :
+      ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → Places Q P g (A 2) (i / 2048)) ∧
+      ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → ¬ paidAt Q P.v (i / 2048 * 2048 + j))) (nb : ¬ Broken turbo Q) :
     c = 5 ∧ ∃ n, i ∉ placed P.v ∧ Acts turbo Q N vault now P [(dgOf g (.ofNat (A 3 + aKey)), n)] (leftPort P i n) ∧ Held (leftPort P i n) rent g' (A 1) ∧
-      Places (leftPort P i n) g' (A 2) (i / 2048) ∧ TagSame g g' ∧
+      Places Q (leftPort P i n) g' (A 2) (i / 2048) ∧ TagSame g g' ∧
       ∃ y y' z z' : UInt64, wd g (A 3 + aLamports) = some y ∧ wd g' (A 3 + aLamports) = some y' ∧ wd g (A 2 + aLamports) = some z ∧ wd g' (A 2 + aLamports) = some z' ∧ z.toNat ≤ z'.toNat ∧
         y'.toNat + (if A 3 = A 0 then z'.toNat - z.toNat else 0) = y.toNat + n := by
   have c5 : c = 5 := count_first (N := 5) B (by decide) h
@@ -1203,11 +1243,11 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
     (by show (((at_ zPlaceOut).val m2).bind fun a => some (a &&& 0x7ff)).bind (fun a => some (a &&& 7)) = _; rw [zv]; rfl)
     (by rw [UInt64.toNat_and, pm, show (7 : UInt64).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]) e1 e2
   have split_ : i / 2048 * 2048 + pl.toNat % 2048 = i := by rw [← ip]; omega
-  have before : ∀ j, j < 2048 → (bitOf m2 (A 2 + (aData + 8)) j = true ↔ i / 2048 * 2048 + j ∈ placed P.v) := fun j hj => by
+  have before : ∀ j, j < 2048 → (bitOf m2 (A 2 + (aData + 8)) j = true ↔ paidAt Q P.v (i / 2048 * 2048 + j)) := fun j hj => by
     rcases K.was with ⟨o, b, -⟩ | ⟨o, b, -⟩
     · rw [b j hj]; exact hrec.1 o j hj
     · rw [b j hj]; exact ⟨fun x => (by cases x), fun x => absurd x (hrec.2 o j hj)⟩
-  have fresh : i ∉ placed P.v := fun x => by
+  have fresh : ¬ paidAt Q P.v i := fun x => by
     have := (before (pl.toNat % 2048) (Nat.mod_lt _ (by decide))).2 (by rw [split_]; exact x)
     rw [b0] at this; cases this
   -- Nothing else was written yet but the record, and what its payer has.
@@ -1335,6 +1375,8 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
     · exact .inl (BitVec.eq_of_toNat_eq h)
     · exact .inr (.inl (BitVec.eq_of_toNat_eq h))
     · exact .inr (.inr (BitVec.eq_of_toNat_eq h))
+  have plain : ¬ KeyAt Q P.v.root i := no_key nb opens sol
+  have fresh : i ∉ placed P.v := fun x => fresh ⟨x, plain⟩
   have worth : lamportsOf (openRec g (D + 2)) = ya.toNat := by
     show (if (dgAt4 g (.ofNat (D + 2 + 96 + 32 * 2))).a = 1#64 ∨ (dgAt4 g (.ofNat (D + 2 + 96 + 32 * 2))).a = 2#64 ∨ (dgAt4 g (.ofNat (D + 2 + 96 + 32 * 2))).a = 3#64 then (dgAt4 g (.ofNat (D + 2 + 96 + 32 * 2))).b.toNat else _) = _
     rw [ite_eq_left sol, mb.2]; rfl
@@ -1380,15 +1422,16 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
       unfold bitOf
       rw [Kp.frame.byte _ away, e0']
     rw [this, b1 j (by omega), Bool.or_eq_true, before j hj, decide_eq_true_eq]
-    show _ ↔ i / 2048 * 2048 + j ∈ i :: placed P.v
+    show _ ↔ i / 2048 * 2048 + j ∈ i :: placed P.v ∧ ¬ KeyAt Q P.v.root (i / 2048 * 2048 + j)
     rw [List.mem_cons]
     constructor
     · rintro (h | h)
-      · exact .inr h
-      · exact .inl (by omega)
-    · rintro (h | h)
+      · exact ⟨.inr h.1, h.2⟩
+      · have e : i / 2048 * 2048 + j = i := by omega
+        exact ⟨.inl e, by rw [e]; exact plain⟩
+    · rintro ⟨h | h, k⟩
       · exact .inr (by omega)
-      · exact .inl h
+      · exact .inl ⟨h, k⟩
   · -- Whose lamports they are now.
     have ys : (y3 + ya).toNat = y3.toNat + ya.toNat := by rw [UInt64.toNat_add]; omega
     have h4 : wd g' (A 3 + aLamports) = some (y3 + ya) := by
@@ -1448,16 +1491,16 @@ theorem vault_escapes {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Ru
     ∃ g c A L D l, Began vm.mem g c A L D l ∧ ((at_ tagAt).val g = some (.ofNat opEscape) → ∀ {who : Nat → Nat}, who = id ∨ who = selfToo → Same 5 A who →
       ∀ {P : Port} {rent now : Nat}, Held P rent g (A 1) → Kept' P.v → ∀ {i : Nat}, i = slotOf (dgAt4 g (.ofNat (D + 98))) → (∀ b ∈ openBlocks g (D + 2) i P.v.inbox, Q b.1 b.2) →
       (Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (i / 2048))] (dgOf g (.ofNat (A 2 + aKey))) →
-        ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → Places P g (A 2) (i / 2048)) ∧
-        ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → i / 2048 * 2048 + j ∉ placed P.v)) →
+        ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → Places Q P g (A 2) (i / 2048)) ∧
+        ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → ¬ paidAt Q P.v (i / 2048 * 2048 + j))) → ¬ Broken turbo Q →
       c = 5 ∧ ∃ n, i ∉ placed P.v ∧ Acts turbo Q N vault now P [(dgOf g (.ofNat (A 3 + aKey)), n)] (leftPort P i n) ∧ Held (leftPort P i n) rent v.mem (A 1) ∧
-        Places (leftPort P i n) v.mem (A 2) (i / 2048) ∧
+        Places Q (leftPort P i n) v.mem (A 2) (i / 2048) ∧
         ∃ y y' z z' : UInt64, wd g (A 3 + aLamports) = some y ∧ wd v.mem (A 3 + aLamports) = some y' ∧ wd g (A 2 + aLamports) = some z ∧ wd v.mem (A 2 + aLamports) = some z' ∧ z.toNat ≤ z'.toNat ∧
           y'.toNat + (if A 3 = A 0 then z'.toNat - z.toNat else 0) = y.toNat + n) := by
   obtain ⟨g, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
-  refine ⟨g, c, A, L, D, l, B, fun t who hw q P rent now hV kp i hi hQ hrec => ?_⟩
+  refine ⟨g, c, A, L, D, l, B, fun t who hw q P rent now hV kp i hi hQ hrec nb => ?_⟩
   obtain ⟨n, g', r, fin⟩ := r _ escape (by simp only [handlers, List.mem_cons, true_or, or_true]) t
-  obtain ⟨c5, m, fresh, acts, held, places, tag, rest⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B r hw q hV kp hi hQ hrec
+  obtain ⟨c5, m, fresh, acts, held, places, tag, rest⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B r hw q hV kp hi hQ hrec nb
   rw [at_val] at t
   rw [fin (by rw [at_val]; exact tag _ t)]
   exact ⟨c5, m, fresh, acts, held, places, rest⟩
