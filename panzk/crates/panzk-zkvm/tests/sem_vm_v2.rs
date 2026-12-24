@@ -497,7 +497,8 @@ fn scenario5_adversarial_falsifiers_outerlab_compression_and_hiding_zk() {
         "SlabOuterLabProof opening ({outerlab_open_bytes} B) must stay < 64 KiB ({sizes:?})"
     );
 
-    // Four times the path: past the crossing, OuterLab71's opening is the smaller at the same target.
+    // Four times the path, a 2^20-bit table: past the crossing, OuterLab71's opening is the smaller at the
+    // same target (77,201 B against 101,064 B, 2026-12-23).
     {
         let mut arena = Vec::new();
         let steps: Vec<(bool, [u64; 4])> = (0..128)

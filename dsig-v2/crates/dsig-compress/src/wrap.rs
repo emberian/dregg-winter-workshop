@@ -57,9 +57,10 @@ pub const CRS_SEED: [u8; 32] = *b"dsig-compress/ring71-crs/v2\0\0\0\0\0";
 pub const DEFAULT_BRIDGE_L2: usize = 2;
 
 /// Default bridge high-bit split for [`SlabOuterLabParams::new`]: `l2 = 0` (`320` blinded counts =
-/// `1.40 KiB`), minimizing bridge overhead so `root + batch + bridge` stays `~4.2 KiB` alongside
-/// the `Ring71` `OuterLab71Proof` opening (47,268 B at 2^18 and 58,023 B at 2^20 bits at
-/// `Everyday80`, measured 2026-12-17; 57,806 B at 2^18 bits at `Standard128`, measured 2026-12-23).
+/// `1.40 KiB`), minimizing bridge overhead so `root + batch + bridge` stays `~4.2 KiB` at
+/// `Everyday80` and `~5 KiB` at `Standard128` alongside the `Ring71` `OuterLab71Proof` opening (47,268 B at
+/// 2^18 and 58,023 B at 2^20 bits at `Everyday80`, measured 2026-12-17; 57,761 B and 72,033 B at
+/// `Standard128`, measured 2026-12-23).
 pub const DEFAULT_SLAB_BRIDGE_L2: usize = 0;
 
 /// Canonical 4-byte magic prefix for [`SlabOuterLabProof::to_bytes`].
