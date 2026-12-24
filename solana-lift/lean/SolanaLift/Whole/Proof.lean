@@ -12,9 +12,9 @@ said here of the proofs that there were, each a `Check`: `Unlucky` when its coin
 -/
 
 namespace SolanaLift.SolanaSquared.Whole
-open SolanaLift.SbpfZkExec PanZk.Zkvm SolanaLift.SolanaSquared
+open PanZk.Zkvm SolanaLift.SolanaSquared
 open PanZk.Zkvm.SolanaSquared (Backend Config)
-open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg Word Left BookStep Discharge NextDeposits Crossing chain ChainIn inBlocks outBlocks zeroAc Vault Permutation ClosedStep)
+open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg Word Left BookStep Discharge NextDeposits Crossing chain ChainIn inBlocks outBlocks zeroAc Vault Permutation ClosedStep amt)
 open PanZk.Zkvm.LastProofSteps (Circuit Hashing Fixed Whole Counted accepted_whole pubOf colsOf)
 open PanZk.Zkvm.TransparentRun (VOp)
 open Dsig.Piop Dsig.LastProof
@@ -83,7 +83,7 @@ def Check.Baseless (H : Comp) (Q : Asked) (π : Permutation) (c : Check E P) (R 
   Whole R.progs R.circuit R.hashing c.stmt (R.circuit.streams (memWord c.table)) ∧ ¬ Stands H Q π R.closed c.stmt
 
 /-- **L1 was shown `c` for a step from `v` to `v'`**: it took the proof; the statement has the two roots, the instance, and the digests of the claims shown, the entries and the exits; and the entries are the
-next of the queue, and the exits those that are new. -/
+next of the ledger's queue, as many and with as many lamports as the vault counts, and the exits those that are new. -/
 structure Shown (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (inst : Dg) (R : Room E) (c : Check E P) (v v' : Vault) : Prop where
   taken : c.Taken R
   pre : dgIn c.stmt atPre = v.root
@@ -101,13 +101,14 @@ structure Shown (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (inst : D
   outsIn : ChainIn H Q Dg.zero (outBlocks c.outs)
   next : NextDeposits H Q cfg v.inbox c.ins
   inbox : v'.inbox = v.inbox + c.ins.length
-  exits : v'.exits = v.exits ++ c.outs.map fun e => (e.to, e.n.toNat)
+  taken_ : v'.taken = v.taken + amt (flows_ c.ins)
+  exits : v'.exits = v.exits ++ flows_ c.outs
 
 /-- **A step that L1 was shown a proof for was proved**, or this proof's coins were of the fifteen cases, or its binary proof is of nothing. -/
 theorem shown_proved {R : Room E} {c : Check E P} {v v' : Vault} (s : Shown H Q cfg be inst R c v v') : c.Unlucky R ∨ c.Baseless H Q π R ∨ Proved H Q π cfg be inst v v' := by
   rcases accepted_whole R.progs R.circuit R.hashing R.checked R.hashed R.placed c.stmt c.table R.size R.large R.distinct s.taken.fixed c.coins c.sent s.taken.accepts with w | u
   · by_cases st : Stands H Q π R.closed c.stmt
-    · refine .inr (.inr ⟨c.ins, c.outs, ?_, s.next, s.inbox, s.exits⟩)
+    · refine .inr (.inr ⟨c.ins, c.outs, ?_, s.next, s.inbox, s.taken_, s.exits⟩)
       unfold Stands at st
       cases hc : R.closed with
       | true =>

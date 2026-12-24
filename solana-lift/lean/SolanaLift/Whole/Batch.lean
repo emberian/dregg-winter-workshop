@@ -10,12 +10,12 @@ import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 proofs add. `Moved v v'` is a step that changed the root, the inbox or the exits; `Proved` is what is asked of such a step, that there is a run of a step book for just that change and that each claim it
 left was shown, if it is of the book that leaves any (`Checked`). `Grounded v`: from an empty ledger, actions that their holders agreed to lead to a ledger under `v`'s root. `grounded_acts`: every instruction keeps it, when what moved was proved.
 
-What an action rests on (`everything`): what L1 read, or a message that L1 ran itself; an execution of the sBPF book; or, in a batch of the closed book, an order that the proof itself ran and a key that it
-read. `SolanaSquaredTop.l1WithRuns` has the first two without L1's own runs. `written` says for each of them where what a program wrote comes from.
+What an action rests on is what L1 reads (`everything`): what its own calls found, or, in a batch of the closed book, an order that the proof ran and a key that it read. An execution of the sBPF book is
+no evidence here, though a light client may take it (`SolanaSquaredTop.l1WithRuns`): L1 does not, and such an execution does not say who signed. `written` says for each where what a program wrote comes from.
 -/
 
 namespace SolanaLift.SolanaSquared.Whole
-open Svm SolanaLift.SbpfZkExec PanZk.Zkvm SolanaLift.SolanaSquared
+open PanZk.Zkvm SolanaLift.SolanaSquared
 open PanZk.Zkvm.SolanaSquared (Backend Config L2State Exec Action applyAll native supply net AllHomed Agreed Ideal)
 open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg Word Left BookStep BookCfg TakesSigs Discharge Good StateIn RootIn NextDeposits Crossing rootOf chain ChainIn inBlocks outBlocks zeroAc exitsOf amt
   Native Seen l1Backend l1Backend_sigs Backed backed_stays Vault Under Reached Moves Port Acts amt_append Broken
@@ -23,7 +23,7 @@ open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg Word Left BookStep BookCfg Tak
 
 set_option autoImplicit false
 
-variable {M : Type} {K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig} {H : Comp} {Q : Asked}
+variable {M : Type} {H : Comp} {Q : Asked}
 
 /-! ## What shows a claim -/
 
@@ -37,18 +37,12 @@ def both {P P' : Type} (a : Backend P) (b : Backend P') : Backend (P ⊕ P') whe
   floor f vk p := p.elim (a.floor f vk) (b.floor f vk)
   stuck r d p := p.elim (a.stuck r d) (b.stuck r d)
 
-/-- `l1WithRuns`, and what L1 carried out itself. -/
-noncomputable def l1Whole (K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig) (env : ExecEnv) (r : Reading) (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : Backend (Seen M ⊕ List (BookRun K)) :=
-  { l1WithRuns K env r H Q N inst with
-    bytecode := fun st p => p.elim ((l1Backend H Q N inst).bytecode st) fun _ => (l1WithRuns K env r H Q N inst).bytecode st p
-    ordered := fun st p => p.elim ((l1Backend H Q N inst).ordered st) fun _ => (l1WithRuns K env r H Q N inst).ordered st p }
-
-/-- Evidence: what L1 saw, executions of the sBPF book, or what a proof of the closed book ran and read. -/
-abbrev Evident (M : Type) (K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig) := (Seen M ⊕ List (BookRun K)) ⊕ Seal
+/-- Evidence: what L1 saw, or what a proof of the closed book ran and read. -/
+abbrev Evident (M : Type) := Seen M ⊕ Seal
 
 /-- **All that an action of a settled batch may rest on.** -/
-noncomputable def everything (K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig) (env : ExecEnv) (r : Reading) (H : Comp) (Q : Asked) (π : Permutation) (N : Native M) (inst : Dg) : Backend (Evident M K) :=
-  both (l1Whole K env r H Q N inst) (closedBackend H Q π inst)
+noncomputable def everything (H : Comp) (Q : Asked) (π : Permutation) (N : Native M) (inst : Dg) : Backend (Evident M) :=
+  both (l1Backend H Q N inst) (closedBackend H Q π inst)
 
 /-- What verifiers have to take for the two books: one-time signatures; and what the closed book reads of keys and runs of orders. -/
 structure Takes (H : Comp) (Q : Asked) (π : Permutation) {P : Type} (be : Backend P) (inst : Dg) : Prop where
@@ -56,9 +50,9 @@ structure Takes (H : Comp) (Q : Asked) (π : Permutation) {P : Type} (be : Backe
   keys : TakesKeys H Q be inst
   orders : TakesOrders H Q π be inst
 
-theorem everything_takes (env : ExecEnv) (r : Reading) (π : Permutation) (N : Native M) (inst : Dg) : Takes H Q π (everything K env r H Q π N inst) inst where
+theorem everything_takes (π : Permutation) (N : Native M) (inst : Dg) : Takes H Q π (everything H Q π N inst) inst where
   sigs tx key com d0 a d1 before vk nonce slot ps path ok :=
-    let ⟨p, hp⟩ := withRuns_sigs (K := K) (env := env) (r := r) (l1Backend_sigs N inst) tx key com d0 a d1 before vk nonce slot ps path ok
+    let ⟨p, hp⟩ := l1Backend_sigs N inst tx key com d0 a d1 before vk nonce slot ps path ok
     ⟨.inl p, hp⟩
   keys :=
     { leg := fun tx key com d0 a d1 before vk nonce slot says =>
@@ -126,9 +120,14 @@ theorem checked_runs [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (t
 /-- What a batch changes of a vault. -/
 def Moved (v v' : Vault) : Prop := ¬ (v'.root = v.root ∧ v'.inbox = v.inbox ∧ v'.exits = v.exits)
 
-/-- **A step from `v` to `v'` was proved**: a proof was checked of a batch from the one root to the other, which takes in the next entries of the queue and pays just the exits that are new. -/
+/-- What the entries `ds` bring, by whom each is for. -/
+def flows_ (ds : List Crossing) : List (Dg × Nat) := ds.map fun e => (e.to, e.n.toNat)
+
+/-- **A step from `v` to `v'` was proved**: a proof was checked of a batch from the one root to the other, which takes in the next entries of the ledger's queue, as many and with as many lamports as the vault
+counts, and pays just the exits that are new. -/
 def Proved (H : Comp) (Q : Asked) (π : Permutation) (cfg : Config) (be : Backend P) (inst : Dg) (v v' : Vault) : Prop :=
-  ∃ ds es, Checked H Q π be inst v.root v'.root ds es ∧ NextDeposits H Q cfg v.inbox ds ∧ v'.inbox = v.inbox + ds.length ∧ v'.exits = v.exits ++ es.map fun e => (e.to, e.n.toNat)
+  ∃ ds es, Checked H Q π be inst v.root v'.root ds es ∧ NextDeposits H Q cfg v.inbox ds ∧ v'.inbox = v.inbox + ds.length ∧ v'.taken = v.taken + amt (flows_ ds) ∧
+    v'.exits = v.exits ++ flows_ es
 
 /-- The ledger that a vault is opened over: nobody has anything in it, and it has taken nothing in. -/
 structure Genesis (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (s : L2State) : Prop where
@@ -150,42 +149,11 @@ theorem grounded_opened {s : L2State} (g : Genesis H Q cfg be s) (start lease wi
 variable {N : Native M} {vault : Dg}
 
 theorem acts_deposits {now : Nat} {p p' : Port} {ps : List (Dg × Nat)} (h : Acts H Q N vault now p ps p') :
-    (∃ l, p'.v.deposits = p.v.deposits ++ l) ∧ (Moved p.v p'.v → p'.v.deposits = p.v.deposits) := by
+    ∃ l, p'.v.deposits = p.v.deposits ++ l := by
   cases h with
-  | send back n live => exact ⟨⟨_, rfl⟩, fun m => absurd ⟨rfl, rfl, rfl⟩ m⟩
-  | settle => exact ⟨⟨[], (List.append_nil _).symm⟩, fun _ => rfl⟩
-  | rest ps v' m d => exact ⟨⟨[], by rw [d, List.append_nil]⟩, fun _ => d⟩
-
-/-- An instruction leaves the queue, or puts one entry at its end. -/
-theorem acts_queue {now : Nat} {p p' : Port} {ps : List (Dg × Nat)} (h : Acts H Q N vault now p ps p') : p'.v.deposits = p.v.deposits ∨ ∃ e, p'.v.deposits = p.v.deposits ++ [e] := by
-  cases h with
-  | send back n live => exact .inr ⟨_, rfl⟩
-  | settle => exact .inl rfl
-  | rest ps v' m d => exact .inl d
-
-/-- The ledger's queue has the lamports of one entry more, where it has those of that entry. -/
-theorem recorded_next {v v' : Vault} (r : Recorded cfg v) (h : v'.deposits = v.deposits ∨ ∃ e, v'.deposits = v.deposits ++ [e])
-    (new : ∀ e, v'.deposits = v.deposits ++ [e] → ∃ d : PanZk.Zkvm.SolanaSquared.Deposit, cfg.deposits[v.deposits.length]? = some d ∧ d.asset = native ∧ d.amount = e.2) : Recorded cfg v' := by
-  rcases h with h | ⟨e, h⟩
-  · intro i to n; rw [h]; exact r i to n
-  · intro i to n at_
-    rw [h] at at_
-    rcases Nat.lt_or_ge i v.deposits.length with lt | ge
-    · rw [List.getElem?_append_left lt] at at_; exact r i to n at_
-    · rw [List.getElem?_append_right ge] at at_
-      obtain ⟨z, w⟩ : i - v.deposits.length = 0 ∧ e = (to, n) := by
-        cases k : i - v.deposits.length with
-        | zero => rw [k] at at_; exact ⟨rfl, Option.some.inj at_⟩
-        | succ j => rw [k] at at_; cases at_
-      obtain rfl : i = v.deposits.length := by omega
-      obtain ⟨d, a, b, c⟩ := new e h
-      exact ⟨d, a, b, by rw [c, w]⟩
-
-theorem acts_reached {now : Nat} {p p' : Port} {ps : List (Dg × Nat)} (h : Acts H Q N vault now p ps p') (r : Reached H Q N vault p.v) : Reached H Q N vault p'.v := by
-  cases h with
-  | send back n live => exact .then_ now r (.deposit _ back n live)
-  | settle inbox' es root' live on recorded covered => exact .then_ now r (.settle _ inbox' es root' live on recorded covered)
-  | rest ps v' m => exact .then_ now r m
+  | send back n live => exact ⟨_, rfl⟩
+  | settle => exact ⟨[], (List.append_nil _).symm⟩
+  | rest ps v' m d => exact ⟨[], by rw [d, List.append_nil]⟩
 
 /-- **How late the lease of a vault can count from**, for a vault whose lease counted from the slot `first` when it was opened: for an entry that no batch took, no later than the end of its window or `first`.
 Its sender knows both when it sends. -/
@@ -220,70 +188,67 @@ theorem Waits.acts {first clock now : Nat} {p p' : Port} {ps : List (Dg × Nat)}
     rw [s]
     exact w.untaken j t (by rw [← i]; exact un) ht
 
+/-- The next entries of the ledger's queue have the lamports that they are told to have. -/
+theorem brought : ∀ {ds : List Crossing} {n : Nat}, NextDeposits H Q cfg n ds → PanZk.Zkvm.PrivateL3.paidIn cfg n (n + ds.length) native = amt (flows_ ds)
+  | [], n, _ => PanZk.Zkvm.PrivateL3.paidIn_self cfg n native
+  | d :: ds, n, h => by
+    obtain ⟨⟨e, at_, is⟩, rest⟩ := h.tail
+    have ih := brought rest
+    have both : e.asset = native ∧ e.amount = d.n.toNat := by
+      rcases is with ⟨_, e⟩ | ⟨_, _, _, _, _, e⟩ | ⟨_, _, _, _, _, e⟩ <;> (subst e; exact ⟨rfl, rfl⟩)
+    rw [List.length_cons, show n + (ds.length + 1) = n + 1 + ds.length by omega, PanZk.Zkvm.PrivateL3.paidIn_next at_ (by omega), ih, both.1, ite_eq_left rfl, both.2]
+    simp only [flows_, amt, List.map_cons, List.sum_cons]
+    omega
+
 /-- **Every instruction keeps the ledger under the root**, whoever sent it, when what it changed of the root, the inbox or the exits was proved. -/
 theorem grounded_acts [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (takes : Takes H Q π be inst) {now : Nat} {p p' : Port} {ps : List (Dg × Nat)} (h : Acts H Q N vault now p ps p')
-    (reached : Reached H Q N vault p.v) (queue : Recorded cfg p.v) (proved : Moved p.v p'.v → Proved H Q π cfg be inst p.v p'.v) (g : Grounded H Q cfg be p.v) : Grounded H Q cfg be p'.v := by
+    (reached : Reached H Q N vault p.v) (proved : Moved p.v p'.v → Proved H Q π cfg be inst p.v p'.v) (g : Grounded H Q cfg be p.v) : Grounded H Q cfg be p'.v := by
   obtain ⟨s₀, before, s, gen, run, u, i, homed⟩ := g
-  obtain ⟨⟨l, el⟩, same⟩ := acts_deposits h
+  obtain ⟨l, el⟩ := acts_deposits h
   have k := PanZk.Zkvm.SolanaSquared.Book.reached_kept reached
-  have k' := PanZk.Zkvm.SolanaSquared.Book.reached_kept (acts_reached h reached)
   by_cases q : p'.v.root = p.v.root ∧ p'.v.inbox = p.v.inbox ∧ p'.v.exits = p.v.exits
   · obtain ⟨er, ei, ex⟩ := q
     have taken : p'.v.taken = p.v.taken := by
       unfold Vault.taken
       rw [ei, el, List.take_append_of_le_length k.inbox]
     exact ⟨s₀, before, s, gen, run, ⟨u.good, u.within, u.asked, by rw [er]; exact u.root, u.backed, by rw [taken, ex]; exact u.vault⟩, by rw [ei]; exact i, homed⟩
-  · obtain ⟨ds, es, c, nd, ei, ex⟩ := proved q
-    have ed := same q
-    have recorded : p.v.inbox + ds.length ≤ p.v.deposits.length := by rw [← ei, ← ed]; exact k'.inbox
+  · obtain ⟨ds, es, c, nd, ei, et, ex⟩ := proved q
     obtain ⟨acts, s', all, run', g', w', ri', e', i', exits, homed'⟩ := checked_runs nb bc takes c u.good u.within u.asked u.root.symm (by rw [i]; exact nd) homed
     obtain ⟨_, gains⟩ := PanZk.Zkvm.PrivateL3.vault_gains native acts all
-    rw [i', i, exits, exits_amt, paidIn_recorded queue _ _ recorded, u.vault] at gains
+    rw [i', i, exits, exits_amt, brought nd, u.vault] at gains
     refine ⟨s₀, before ++ acts, s', gen, run.append run', ⟨g', w', ri', e'.symm, backed_stays all u.backed, ?_⟩, by rw [i', i, ei], homed'⟩
     rw [gains]
-    simp only [Vault.taken, ed, ei, ex, amt_append]
+    rw [et, ex, amt_append]
+    simp only [flows_]
     omega
 
-/-- **Where what a program wrote on the ledger comes from.** It is what the runtime left, by an execution of the sBPF book; or the closed book ran an order that says so; or L1 ran the message itself. -/
-theorem written {env : ExecEnv} {r : Reading} {N : Native M} {s s' : L2State} {e : Exec (Evident M K)}
-    (h : PanZk.Zkvm.SolanaSquared.apply cfg (everything K env r H Q π N inst) s (.exec e) = some s') (some_ : e.writes ≠ []) :
-    (∃ runs, (e.evidence = .bytecode (.inl (.inr runs)) ∨ e.evidence = .ordered (.inl (.inr runs))) ∧
-      ((∃ name ws t₀ o, Received K env r (PanZk.Zkvm.SolanaSquared.statementOf s e) runs name ws t₀ o ∧ o.result = .ok () ∧ e.writes = writesOf r (changes name t₀ o.txn ws) ∧
-        ∀ i ∈ ws, PanZk.Zkvm.SolanaSquared.get (name i) s.accounts = some (r.account (acct t₀ i))) ∨ SomeBroken runs)) ∨
-    (∃ o : Order, o.Runs H ∧ RunsHere π inst o.here ∧ PanZk.Zkvm.SolanaSquared.statementOf s e = stOf (o.tx H π) o.slot feeW (o.items H π)) ∨
-      ∃ m tx fee items slot, (N.carries m = some (tx, fee, items) ∨ N.ordered m = some (tx, fee, items)) ∧ PanZk.Zkvm.SolanaSquared.statementOf s e = stOf tx slot fee items := by
+/-- **Where what a program wrote on the ledger comes from.** L1 ran the message itself; or the closed book ran an order that says so. -/
+theorem written {N : Native M} {s s' : L2State} {e : Exec (Evident M)} (h : PanZk.Zkvm.SolanaSquared.apply cfg (everything H Q π N inst) s (.exec e) = some s') (some_ : e.writes ≠ []) :
+    (∃ m tx fee items slot, (N.carries m = some (tx, fee, items) ∨ N.ordered m = some (tx, fee, items)) ∧ PanZk.Zkvm.SolanaSquared.statementOf s e = stOf tx slot fee items) ∨
+      ∃ o : Order, o.Runs H ∧ RunsHere π inst o.here ∧ PanZk.Zkvm.SolanaSquared.statementOf s e = stOf (o.tx H π) o.slot feeW (o.items H π) := by
   classical
   obtain ⟨_, evid, _⟩ := PanZk.Zkvm.SolanaSquared.clear_some (PanZk.Zkvm.SolanaSquared.exec_clears h).2
   have acc := evid.resolve_left some_
-  have seen : ∀ {p : Seen M}, ((l1Backend H Q N inst).bytecode (PanZk.Zkvm.SolanaSquared.statementOf s e) p = true ∨ (l1Backend H Q N inst).ordered (PanZk.Zkvm.SolanaSquared.statementOf s e) p = true) →
-      ∃ m tx fee items slot, (N.carries m = some (tx, fee, items) ∨ N.ordered m = some (tx, fee, items)) ∧ PanZk.Zkvm.SolanaSquared.statementOf s e = stOf tx slot fee items := fun {p} h => by
-    cases p with
-    | tx m =>
-      rcases h with h | h
-      · obtain ⟨tx, fee, items, slot, a, b⟩ := of_decide_eq_true h; exact ⟨m, tx, fee, items, slot, .inl a, b⟩
-      · obtain ⟨tx, fee, items, slot, a, b⟩ := of_decide_eq_true h; exact ⟨m, tx, fee, items, slot, .inr a, b⟩
-    | _ => rcases h with h | h <;> cases h
-  have byRuns : ∀ {runs : List (BookRun K)}, (e.evidence = .bytecode (.inl (.inr runs)) ∨ e.evidence = .ordered (.inl (.inr runs))) → _ := fun {runs} ev =>
-    applied_bytecode_is_run (H := K) (env := env) (r := r) (fun p : Evident M K => p.elim (fun p => p.elim (fun _ => []) id) fun _ => [])
-      (fun sv hp => by rcases hp with hp | hp <;> exact of_decide_eq_true hp) ev some_ h
   cases ev : e.evidence with
   | bytecode p =>
     rw [ev] at acc
-    rcases p with (p | runs) | p
-    · exact .inr (.inr (seen (.inl acc)))
-    · exact .inl ⟨runs, .inl rfl, byRuns (.inl ev)⟩
+    rcases p with p | p
+    · cases p with
+      | tx m => obtain ⟨tx, fee, items, slot, a, b⟩ := of_decide_eq_true acc; exact .inl ⟨m, tx, fee, items, slot, .inl a, b⟩
+      | _ => cases acc
     · cases acc
   | ordered p =>
     rw [ev] at acc
-    rcases p with (p | runs) | p
-    · exact .inr (.inr (seen (.inr acc)))
-    · exact .inl ⟨runs, .inr rfl, byRuns (.inr ev)⟩
+    rcases p with p | p
+    · cases p with
+      | tx m => obtain ⟨tx, fee, items, slot, a, b⟩ := of_decide_eq_true acc; exact .inl ⟨m, tx, fee, items, slot, .inr a, b⟩
+      | _ => cases acc
     · cases p with
       | none => cases acc
       | some o =>
         obtain ⟨runs, names, -, st⟩ := of_decide_eq_true acc
-        exact .inr (.inl ⟨o, runs, names, st⟩)
-  | builtin p => rw [ev] at acc; rcases p with (p | runs) | p <;> cases acc
+        exact .inr ⟨o, runs, names, st⟩
+  | builtin p => rw [ev] at acc; rcases p with p | p <;> cases acc
 end
 
 end SolanaLift.SolanaSquared.Whole
