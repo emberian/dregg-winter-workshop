@@ -4213,8 +4213,8 @@ pub type SiloId = [u8; 32];
 /// [`Self::spend_local_silo`] reads and writes this counter only: no parent remainder, no other
 /// silo, no registration round-trip. Its cap was taken out of the parent's unallocated budget
 /// when the slice was split, so every silo spending up to its own cap keeps the sum of spends
-/// within the parent budget whatever the other silos do (Lean
-/// `Qsag.Cred.BoundedCounterSplit.Book.byzantine_payout_le_budget`).
+/// within the parent budget whatever the other silos do. No theorem in this tree says that of
+/// the book; Lean has the rule of one charge (`chargeFits64_iff`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SiloCounter {
     parent_id: TabId,
@@ -4249,7 +4249,7 @@ impl SiloCounter {
         self.cap - self.spent
     }
 
-    /// Spend `delta` against this slice (Lean `Slice.spendLocal`): a charge on the slice's
+    /// Spend `delta` against this slice: a charge on the slice's
     /// Authmesh meter, refused unless `spent + delta <= cap` (`chargeFits64_iff`). Returns the
     /// slice's remaining allowance.
     pub fn spend_local_silo(&mut self, delta: u64) -> Result<u64, TabError> {
@@ -4314,8 +4314,8 @@ impl PartitionedCounterBook {
         self.slices.get(silo_id).copied()
     }
 
-    /// Split fresh slices `(silo_id, cap)` out of the unallocated budget, all or nothing
-    /// (Lean `Book.splitMany`). Caps are positive, silo ids distinct and never used before, and
+    /// Split fresh slices `(silo_id, cap)` out of the unallocated budget, all or nothing.
+    /// Caps are positive, silo ids distinct and never used before, and
     /// `Σ cap <= remaining_parent`.
     pub fn split_silo_counters(&mut self, requests: &[(SiloId, u64)]) -> Result<Vec<SiloCounter>, TabError> {
         let mut total = 0u64;

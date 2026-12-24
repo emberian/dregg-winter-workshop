@@ -34,6 +34,7 @@ run() { # name, command...
 run "lean spec lock" python3 scripts/check_lean_spec_lock.py --check
 run "generated files: declared, ignored, emitted by something" scripts/check-artifacts
 run "the files and names that the Manual cites" python3 scripts/check_manual_sources.py
+run "the Lean that Rust cites and the Rust that Lean cites" python3 scripts/check_cited_names.py
 
 run "compile, all targets" cargo check --all-targets \
   -p dsig-field -p dsig-binfield -p dsig-keccak-gkr -p dsig-slab -p dsig-twist -p dsig-agg \

@@ -7,7 +7,7 @@
 //! chains the digest of *that* statement ([`Head::claims`]); a vault settles a proof with claims only beside a
 //! run of these whose chain is the proof's. A claim left out, changed or without evidence leaves another chain.
 //!
-//! What counts as evidence (Lean `PanZk.Zkvm.SolanaSquared.Book.L1Sees`):
+//! What counts as evidence (Lean `Call.finds` of `SolanaSquaredBook.L1Claims`):
 //!
 //! * **a leg or a consent** under an Ed25519 key: the precompile accepted the holder's signature of the
 //!   statement ([`leg`], [`consent`]);
