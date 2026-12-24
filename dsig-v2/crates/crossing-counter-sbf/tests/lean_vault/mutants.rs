@@ -344,7 +344,7 @@ fn handing_over() -> Case {
     Case { before: vec![signed], ..plain(b, accounts, data) }
 }
 
-fn taking_a_check() -> Case {
+fn a_last_proofs_word_taken() -> Case {
     let mut b = settle::vault(settle::Kind::Entries, &settle::CIRCUIT);
     let of = settle::paid_in(&mut b);
     settle::said(&mut b, &of);
@@ -353,8 +353,8 @@ fn taking_a_check() -> Case {
 }
 
 fn told(n: usize) -> (Both, settle::Batch) {
-    let mut c = taking_a_check();
-    settle::take(&mut c.b).unwrap();
+    let mut c = a_last_proofs_word_taken();
+    settle::finished(&mut c.b);
     let mut b = c.b;
     let of = settle::Batch { pre: [0x5151; 4], post: [0x6161; 4], acts: 2, claims: ZERO, deposits: vec![settle::entry(5_000_000, life::who(1)), settle::entry(3_000_000, life::who(2))],
         exits: vec![Crossing::value(dg(life::who(1).as_ref()), 1_000_000), Crossing::value(dg(&v::SETTLER), 500_000)] };
@@ -408,5 +408,5 @@ mod each {
     use super::mutants;
     each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; escaping_from_below 250; reclaiming 700;
         opening 700; depositing 700; calling 700; claiming 700; paying_the_settler 700; freezing 700; giving_a_deposit_back 700; closing_a_record 700; leaving 400; handing_over 700;
-        taking_a_check 700; telling_deposits 700; telling_exits 700; making_it_the_vaults 700; closing_a_check 700; settling_by_a_committee 700; settling_by_stakers 700; settling_entries 700; }
+        a_last_proofs_word_taken 700; telling_deposits 700; telling_exits 700; making_it_the_vaults 700; closing_a_check 700; settling_by_a_committee 700; settling_by_stakers 700; settling_entries 700; }
 }

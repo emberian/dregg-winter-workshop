@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Batches settled by what the program of a last proof says (Lean `SolanaLift.Vault.Settle`): in a vault of a committee, of the stakers, and of entries alone.
+//! Batches settled by a check (Lean `SolanaLift.Vault.Settle`): in a vault of a committee, of the stakers, and of entries alone.
+//!
+//! The checks here are laid out finished ([`finished`]), so what is told to one and settled by it is compared with the Rust program that is deployed. `TAKE`, which makes a check of what the
+//! program of a last proof says, is an instruction only of the Rust program built with the feature `last-proof`: `a_last_proofs_word_*` and `lifecycle` need that build, and nothing else does.
 use super::life::*;
 use super::*;
 use dsig_solana_wire::bridge_vault::*;
@@ -85,6 +88,13 @@ pub fn said(b: &mut Both, of: &Batch) {
     b.put(CHECK, PROGRAM, 10_000_000, vec![0; 8 * CHECK_WORDS]);
 }
 
+/// The check that a finished run on `SAID` leaves, in both programs' accounts.
+pub fn finished(b: &mut Both) {
+    let (state, mut check) = (b.get(&SAID).data, [0; CHECK_WORDS]);
+    last::take(&H, CHECKER.as_array(), &state, b.payer.pubkey().as_array(), &mut check).expect("a statement that was checked");
+    b.put(CHECK, PROGRAM, 10_000_000, check.iter().flat_map(|w| w.to_le_bytes()).collect());
+}
+
 pub fn take(b: &mut Both) -> Sent {
     take_of(b, SAID)
 }
@@ -163,7 +173,7 @@ pub fn checked(kind: Kind) -> (Both, Batch) {
     b.clock(200, 1_000);
     let of = paid_in(&mut b);
     said(&mut b, &of);
-    take(&mut b).unwrap();
+    finished(&mut b);
     told(&mut b, &of, &CIRCUIT).unwrap();
     (b, of)
 }
@@ -188,7 +198,7 @@ fn a_batch_settles_by_its_check() {
         if kind != Kind::Entries {
             let next = Batch { pre: of.post, post: [0x7171; 4], acts: 1, claims: ZERO, deposits: vec![], exits: vec![] };
             said(&mut b, &next);
-            take(&mut b).unwrap();
+            finished(&mut b);
             told(&mut b, &next, &CIRCUIT).unwrap();
             let h = header(&b, &next);
             settle(&mut b, &h).unwrap();
@@ -273,7 +283,7 @@ fn only_a_check_is_a_check() {
 }
 
 #[test]
-fn a_check_is_taken_told_and_the_vaults() {
+fn a_last_proofs_word_is_taken() {
     let mut b = vault(Kind::Entries, &CIRCUIT);
     let of = paid_in(&mut b);
     said(&mut b, &of);
@@ -293,10 +303,24 @@ fn a_check_is_taken_told_and_the_vaults() {
         b.put(CHECK, PROGRAM, 10_000_000, c);
         assert_eq!(take(&mut b), Err(Some(check)));
     }
+    // What it leaves is what the other tests lay out.
+    said(&mut b, &of);
+    take(&mut b).unwrap();
+    let taken = b.get(&CHECK).data;
+    finished(&mut b);
+    assert_eq!(taken, b.get(&CHECK).data);
+}
+
+#[test]
+fn a_check_is_told_and_the_vaults() {
+    let mut b = vault(Kind::Entries, &CIRCUIT);
+    let of = paid_in(&mut b);
+    said(&mut b, &of);
+    let whole = b.get(&SAID);
     let a = on_check(&b);
     let fresh = |b: &mut Both, of: &Batch| {
         said(b, of);
-        take(b).unwrap();
+        finished(b);
     };
     // Flows that are not the statement's, left out, or of too many lamports.
     fresh(&mut b, &of);
@@ -329,8 +353,7 @@ fn a_check_is_taken_told_and_the_vaults() {
     let mut s = whole.data.clone();
     s[S_STATEMENT + 80] = 1;
     b.put(SAID, CHECKER, whole.lamports, s);
-    b.put(CHECK, PROGRAM, 10_000_000, vec![0; 8 * CHECK_WORDS]);
-    take(&mut b).unwrap();
+    finished(&mut b);
     assert_eq!(told(&mut b, &of, &CIRCUIT), Err(Some(447)));
 }
 
@@ -347,7 +370,7 @@ fn flows_of_every_kind() {
         let of = |tag| order.iter().filter(|x| x.0 == tag).map(|x| x.1).collect::<Vec<_>>();
         for acts in 0..4 {
             said(&mut b, &Batch { pre: ZERO, post: ZERO, acts, claims: ZERO, deposits: of(IN), exits: of(OUT) });
-            take(&mut b).unwrap();
+            finished(&mut b);
             order.iter().for_each(|(tag, x)| drop(b.send(&[], a.clone(), flat(*tag, &[*x]), &[]).unwrap()));
             b.send(&[], a.clone(), keys(&CIRCUIT), &[]).unwrap();
         }
@@ -356,7 +379,7 @@ fn flows_of_every_kind() {
     for n in [1, 2, 3, 7, 8, 255, 256] {
         let of = Batch { pre: [0x5151; 4], post: ZERO, acts: 0, claims: ZERO, deposits: vec![], exits: exits[..n].to_vec() };
         said(&mut b, &of);
-        take(&mut b).unwrap();
+        finished(&mut b);
         exits[..n].chunks(40).for_each(|l| drop(b.send(&[], a.clone(), flat(OUT, l), &[]).unwrap()));
         if n == 256 {
             assert_eq!(b.send(&[], a.clone(), flat(OUT, &exits[256..]), &[]), Err(Some(421)));
