@@ -81,10 +81,10 @@ structure HFArena (F : Type) where
 
 /-- The trust in the receiver of kind `kind` for run `k`. -/
 def ReceiverSound (E : HFlatEnv F) (k kind a bb cx : UInt64) (R : HArena F) : Prop :=
-  if kind = 0 then WordRowsSound cx (E.wr k.toNat) (E.Ph k.toNat) R
-  else if kind = 1 then IntMulSound cx (E.im k.toNat) (E.Ph k.toNat) R
-  else if kind = 2 then ArxSound cx (E.ax k.toNat) (E.Ph k.toNat) R
-  else if kind = 3 then WiringSound cx (E.wi k.toNat) (E.Ph k.toNat) R a bb
+  if kind = 0 then WordRowsSound (WordRowsC.instRecv cx) (E.wr k.toNat) (E.Ph k.toNat) R
+  else if kind = 1 then IntMulSound (IntMulC.instHd cx) (E.im k.toNat) (E.Ph k.toNat) R
+  else if kind = 2 then ArxSound (ArxC.instHd cx) (E.ax k.toNat) (E.Ph k.toNat) R
+  else if kind = 3 then WiringSound (WiringC.instRecv cx) (E.wi k.toNat) (E.Ph k.toNat) R a bb
   else False
 
 /-- **`fl_run` and `fl_seal` of run `k`**, its record at word `o` (`kind, a, b, base, sends,
@@ -128,7 +128,7 @@ value. -/
 structure BatchSound (E : HFlatEnv F) (A : HFArena F) : Prop where
   points : A.claims.all (fun c => c.1.length == (E.cbw 1).toNat) = true
   ok : A.batch.ok = true
-  batch : ClaimBatchSound A.batchCx (E.cbEnv (A.claims.flatMap (·.1))) E.cbPh A.batch
+  batch : ClaimBatchSound (ClaimBatchC.instRecv A.batchCx) (E.cbEnv (A.claims.flatMap (·.1))) E.cbPh A.batch
     (UInt64.ofNat A.claims.length) (A.claims.map (·.2)) (UInt64.ofNat A.claims.length)
   clear : A.batch.prods = []
   kept : ∀ q, q ∈ A.batch.qs → q ∈ A.qs

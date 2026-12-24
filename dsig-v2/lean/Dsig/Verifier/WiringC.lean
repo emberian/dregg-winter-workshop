@@ -843,11 +843,15 @@ below it (`nextLevel`), so the walk passes over the items once per level that ha
     else walk tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 t v (j + 1) (nextLevel v x nxt) cursor acc
   else if _hv : nxt < v then walk tgt mu n nI tb c6 c7 c8 o6 o7 o8 o9 t nxt 0 nxt cursor acc
   else Ops.push t acc
-termination_by (v.toNat, (nI - j).toNat)
+termination_by v.toNat * (nI.toNat + 1) + (nI - j).toNat -- a number, so that the kernel evaluates it
 decreasing_by
-  · exact Prod.Lex.right _ (sub_succ_lt h)
-  · exact Prod.Lex.right _ (sub_succ_lt h)
-  · exact Prod.Lex.left _ _ (UInt64.lt_iff_toNat_lt.1 _hv)
+  · have := sub_succ_lt h; omega
+  · have := sub_succ_lt h; omega
+  · have h1 : nxt.toNat + 1 ≤ v.toNat := UInt64.lt_iff_toNat_lt.1 _hv
+    have h2 := Nat.mul_le_mul_right (nI.toNat + 1) h1
+    rw [Nat.add_mul, Nat.one_mul] at h2
+    have h3 : (nI - 0).toNat = nI.toNat := by simp
+    omega
 
 /-- `W~(ρ)` (`tgt = false`, `WiringSpec.Wiring.weightAt`) or the target (`tgt = true`,
 `WiringSpec.Wiring.target`) of the statement's wiring, pushed: `mu` its `muOf`, the point `r`

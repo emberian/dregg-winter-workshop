@@ -43,41 +43,41 @@ set_option autoImplicit false
 
 namespace Call
 
-variable {F : Type} [LawfulCommRing F] (cx : UInt64) (env : Env F) (A : Arena F)
+variable {F : Type} [LawfulCommRing F] (Rs : IntMulC.Ops UInt64 UInt64) (env : Env F) (A : Arena F)
 
 /-- `im_mul`: the product of the handles' values. -/
-def mul (a b : UInt64) : Prop := A.val (IntMulC.cMul cx a b) = CommRingOps.mul (A.val a) (A.val b)
+def mul (a b : UInt64) : Prop := A.val (Rs.mul a b) = CommRingOps.mul (A.val a) (A.val b)
 /-- `im_add`: the sum. -/
-def add (a b : UInt64) : Prop := A.val (IntMulC.cAdd cx a b) = CommRingOps.add (A.val a) (A.val b)
+def add (a b : UInt64) : Prop := A.val (Rs.add a b) = CommRingOps.add (A.val a) (A.val b)
 /-- `im_sub`: the difference. -/
-def sub (a b : UInt64) : Prop := A.val (IntMulC.cSub cx a b) = CommRingOps.sub (A.val a) (A.val b)
+def sub (a b : UInt64) : Prop := A.val (Rs.sub a b) = CommRingOps.sub (A.val a) (A.val b)
 /-- `im_zero`: zero. -/
-def zero : Prop := A.val (IntMulC.cZero cx) = CommRingOps.zero
+def zero : Prop := A.val (Rs.zero) = CommRingOps.zero
 /-- `im_one`: one. -/
-def one : Prop := A.val (IntMulC.cOne cx) = CommRingOps.one
+def one : Prop := A.val (Rs.one) = CommRingOps.one
 /-- `im_frob`: `j` squarings of the handle's value. -/
-def frob (h j : UInt64) : Prop := A.val (IntMulC.cFrob cx h j) = sqIter (A.val h) j.toNat
+def frob (h j : UInt64) : Prop := A.val (Rs.frob h j) = sqIter (A.val h) j.toNat
 /-- `im_gpow`: the generator to the weight whose limbs are the words `o .. o + 4`. -/
-def gpow (o : UInt64) : Prop := A.val (IntMulC.cGpow cx o) = npow env.g (weight env o)
+def gpow (o : UInt64) : Prop := A.val (Rs.gpow o) = npow env.g (weight env o)
 /-- `im_basis`: basis element `t` after `j` squarings. -/
-def basis (t j : UInt64) : Prop := A.val (IntMulC.cBasis cx t j) = sqIter (env.basis t.toNat) j.toNat
+def basis (t j : UInt64) : Prop := A.val (Rs.basis t j) = sqIter (env.basis t.toNat) j.toNat
 /-- `im_eq_idx` at the token `t` of the state `σ`: `eq` of the `n` entries from `b` at `i`. -/
 def eqIdx (t b n i : UInt64) (σ : St F) : Prop :=
-  A.val (IntMulC.cEqIdx cx t b n i) = eqTab (vec σ.s b.toNat n.toNat) i.toNat
+  A.val (Rs.eqIdx t b n i) = eqTab (vec σ.s b.toNat n.toNat) i.toNat
 /-- `im_push`: the next token, and the handle at the old one. -/
-def push (t h : UInt64) : Prop := (IntMulC.cPush cx t h).toNat = t.toNat + 1 ∧ A.scr.getD t.toNat 0 = h
+def push (t h : UInt64) : Prop := (Rs.push t h).toNat = t.toNat + 1 ∧ A.scr.getD t.toNat 0 = h
 /-- `im_get`: an entry below the token. -/
-def get (t i : UInt64) : Prop := i.toNat < t.toNat ∧ IntMulC.cGet cx t i = A.scr.getD i.toNat 0
+def get (t i : UInt64) : Prop := i.toNat < t.toNat ∧ Rs.get t i = A.scr.getD i.toNat 0
 /-- `im_recv`: `k` entries, the prover's message `tag` after the `d` challenges drawn. -/
 def recv (t tag k : UInt64) (d : Nat) : Prop :=
-  (IntMulC.cRecv cx t tag k).toNat = t.toNat + k.toNat ∧
+  (Rs.recv t tag k).toNat = t.toNat + k.toNat ∧
     ∀ u, u < k.toNat →
       A.val (A.scr.getD (t.toNat + u) 0) = (env.P (env.ch.take d) tag.toNat).getD u CommRingOps.zero
 /-- `im_draw`: one entry, the challenge after the `d` drawn. -/
 def draw (t : UInt64) (d : Nat) : Prop :=
-  (IntMulC.cDraw cx t).toNat = t.toNat + 1 ∧ A.val (A.scr.getD t.toNat 0) = env.ch.getD d CommRingOps.zero
+  (Rs.draw t).toNat = t.toNat + 1 ∧ A.val (A.scr.getD t.toNat 0) = env.ch.getD d CommRingOps.zero
 /-- `im_assert_zero`: the token unchanged, the handle's value zero. -/
-def assertZero (t h : UInt64) : Prop := IntMulC.cAssertZero cx t h = t ∧ A.val h = CommRingOps.zero
+def assertZero (t h : UInt64) : Prop := Rs.assertZero t h = t ∧ A.val h = CommRingOps.zero
 
 end Call
 
@@ -100,11 +100,11 @@ structure PT (A : Arena F) where
   g : Prop
   inv : g → Inv A t σ
 
-/-- The handles of the paired run of the evaluation `cx` against the model `env`. -/
-abbrev Pair (_cx : UInt64) (_env : Env F) (A : Arena F) : Type := PH A
+/-- The handles of the paired run of the operations `Rs` against the model `env`. -/
+abbrev Pair (_Rs : IntMulC.Ops UInt64 UInt64) (_env : Env F) (A : Arena F) : Type := PH A
 
 /-- Its tokens. -/
-abbrev PairT (_cx : UInt64) (_env : Env F) (A : Arena F) : Type := PT A
+abbrev PairT (_Rs : IntMulC.Ops UInt64 UInt64) (_env : Env F) (A : Arena F) : Type := PT A
 
 /-- A run of entries appended to `s`, read by Rust from the token `s.length`. -/
 theorem inv_append (A : Arena F) (σ : St F) (t t' : UInt64) (r : List F) (ok : Bool)
@@ -123,13 +123,13 @@ theorem inv_append (A : Arena F) (σ : St F) (t t' : UInt64) (r : List F) (ok : 
     rw [getD_append_right', ← i1]
     exact hr u (by omega)
 
-variable (cx : UInt64) (env : Env F) (A : Arena F)
+variable (Rs : IntMulC.Ops UInt64 UInt64) (env : Env F) (A : Arena F)
 
 /-- `push` in the paired run. -/
 def pPush (tk : PT A) (h : PH A) : PT A where
-  t := IntMulC.cPush cx tk.t h.a
+  t := Rs.push tk.t h.a
   σ := { tk.σ with s := tk.σ.s ++ [h.v] }
-  g := tk.g ∧ h.g ∧ Call.push cx A tk.t h.a
+  g := tk.g ∧ h.g ∧ Call.push Rs A tk.t h.a
   inv := fun ⟨gt, gh, hc⟩ => inv_append A tk.σ tk.t _ [h.v] tk.σ.ok (tk.inv gt) (tk.inv gt).2.1
     (by rw [hc.1]; rfl) fun u hu => by
       have hu0 : u = 0 := by simp at hu; omega
@@ -137,19 +137,19 @@ def pPush (tk : PT A) (h : PH A) : PT A where
 
 /-- `get` in the paired run. -/
 def pGet (tk : PT A) (i : UInt64) : PH A where
-  a := IntMulC.cGet cx tk.t i
+  a := Rs.get tk.t i
   v := tk.σ.s.getD i.toNat zero
-  g := tk.g ∧ Call.get cx A tk.t i
+  g := tk.g ∧ Call.get Rs A tk.t i
   agree := fun ⟨gt, hc⟩ => by
     obtain ⟨i1, -, i3⟩ := tk.inv gt
     rw [hc.2]; exact i3 _ (i1 ▸ hc.1)
 
 /-- `recv` in the paired run. -/
 def pRecv (tk : PT A) (tag k : UInt64) : PT A where
-  t := IntMulC.cRecv cx tk.t tag k
+  t := Rs.recv tk.t tag k
   σ := { tk.σ with s := tk.σ.s ++ (List.range k.toNat).map fun i =>
     (env.P (env.ch.take tk.σ.d) tag.toNat).getD i zero }
-  g := tk.g ∧ Call.recv cx env A tk.t tag k tk.σ.d
+  g := tk.g ∧ Call.recv Rs env A tk.t tag k tk.σ.d
   inv := fun ⟨gt, hc⟩ => inv_append A tk.σ tk.t _ _ tk.σ.ok (tk.inv gt) (tk.inv gt).2.1
     (by rw [hc.1]; simp) fun u hu => by
       simp only [List.length_map, List.length_range] at hu
@@ -157,9 +157,9 @@ def pRecv (tk : PT A) (tag k : UInt64) : PT A where
 
 /-- `draw` in the paired run. -/
 def pDraw (tk : PT A) : PT A where
-  t := IntMulC.cDraw cx tk.t
+  t := Rs.draw tk.t
   σ := { tk.σ with s := tk.σ.s ++ [env.ch.getD tk.σ.d zero], d := tk.σ.d + 1 }
-  g := tk.g ∧ Call.draw cx env A tk.t tk.σ.d
+  g := tk.g ∧ Call.draw Rs env A tk.t tk.σ.d
   inv := fun ⟨gt, hc⟩ => inv_append A tk.σ tk.t _ [env.ch.getD tk.σ.d zero] tk.σ.ok (tk.inv gt) (tk.inv gt).2.1
     (by rw [hc.1]; rfl) fun u hu => by
       have hu0 : u = 0 := by simp at hu; omega
@@ -167,9 +167,9 @@ def pDraw (tk : PT A) : PT A where
 
 /-- `assertZero` in the paired run. -/
 noncomputable def pAssertZero (tk : PT A) (h : PH A) : PT A where
-  t := IntMulC.cAssertZero cx tk.t h.a
+  t := Rs.assertZero tk.t h.a
   σ := { tk.σ with ok := tk.σ.ok && @decide (h.v = zero) (Classical.propDecidable _) }
-  g := tk.g ∧ h.g ∧ Call.assertZero cx A tk.t h.a
+  g := tk.g ∧ h.g ∧ Call.assertZero Rs A tk.t h.a
   inv := fun ⟨gt, gh, hc⟩ => by
     obtain ⟨i1, i2, i3⟩ := tk.inv gt
     refine ⟨by rw [hc.1]; exact i1, ?_, i3⟩
@@ -180,33 +180,33 @@ noncomputable def pAssertZero (tk : PT A) (h : PH A) : PT A where
 /-- **The paired run's operations.** Each is the extern's call on Rust's handles and tokens
 beside the model's operation (`IntMulCSound.model`) on its values and state, recording its `Call`
 clause; `len`, `word` and `isZero` are the model's. -/
-noncomputable instance pair : IntMulC.Ops (Pair cx env A) (PairT cx env A) where
-  mul p q := ⟨IntMulC.cMul cx p.a q.a, mul p.v q.v, p.g ∧ q.g ∧ Call.mul cx A p.a q.a,
+noncomputable instance pair : IntMulC.Ops (Pair Rs env A) (PairT Rs env A) where
+  mul p q := ⟨Rs.mul p.a q.a, mul p.v q.v, p.g ∧ q.g ∧ Call.mul Rs A p.a q.a,
     fun ⟨gp, gq, hc⟩ => by rw [hc, p.agree gp, q.agree gq]⟩
-  add p q := ⟨IntMulC.cAdd cx p.a q.a, add p.v q.v, p.g ∧ q.g ∧ Call.add cx A p.a q.a,
+  add p q := ⟨Rs.add p.a q.a, add p.v q.v, p.g ∧ q.g ∧ Call.add Rs A p.a q.a,
     fun ⟨gp, gq, hc⟩ => by rw [hc, p.agree gp, q.agree gq]⟩
-  sub p q := ⟨IntMulC.cSub cx p.a q.a, sub p.v q.v, p.g ∧ q.g ∧ Call.sub cx A p.a q.a,
+  sub p q := ⟨Rs.sub p.a q.a, sub p.v q.v, p.g ∧ q.g ∧ Call.sub Rs A p.a q.a,
     fun ⟨gp, gq, hc⟩ => by rw [hc, p.agree gp, q.agree gq]⟩
-  zero := ⟨IntMulC.cZero cx, zero, Call.zero cx A, id⟩
-  one := ⟨IntMulC.cOne cx, one, Call.one cx A, id⟩
+  zero := ⟨Rs.zero, zero, Call.zero Rs A, id⟩
+  one := ⟨Rs.one, one, Call.one Rs A, id⟩
   isZero p := @decide (p.v = zero) (Classical.propDecidable _)
-  frob p j := ⟨IntMulC.cFrob cx p.a j, sqIter p.v j.toNat, p.g ∧ Call.frob cx A p.a j,
+  frob p j := ⟨Rs.frob p.a j, sqIter p.v j.toNat, p.g ∧ Call.frob Rs A p.a j,
     fun ⟨gp, hc⟩ => by rw [hc, p.agree gp]⟩
-  gpow o := ⟨IntMulC.cGpow cx o, npow env.g (weight env o), Call.gpow cx env A o, id⟩
-  basis t j := ⟨IntMulC.cBasis cx t j, sqIter (env.basis t.toNat) j.toNat, Call.basis cx env A t j, id⟩
-  eqIdx tk b n i := ⟨IntMulC.cEqIdx cx tk.t b n i, eqTab (vec tk.σ.s b.toNat n.toNat) i.toNat,
-    tk.g ∧ Call.eqIdx cx A tk.t b n i tk.σ, fun ⟨_, hc⟩ => hc⟩
+  gpow o := ⟨Rs.gpow o, npow env.g (weight env o), Call.gpow Rs env A o, id⟩
+  basis t j := ⟨Rs.basis t j, sqIter (env.basis t.toNat) j.toNat, Call.basis Rs env A t j, id⟩
+  eqIdx tk b n i := ⟨Rs.eqIdx tk.t b n i, eqTab (vec tk.σ.s b.toNat n.toNat) i.toNat,
+    tk.g ∧ Call.eqIdx Rs A tk.t b n i tk.σ, fun ⟨_, hc⟩ => hc⟩
   word := env.w
-  push := pPush cx A
-  get := pGet cx A
+  push := pPush Rs A
+  get := pGet Rs A
   len tk := UInt64.ofNat tk.σ.s.length
-  recv := pRecv cx env A
-  draw := pDraw cx env A
-  assertZero := pAssertZero cx A
+  recv := pRecv Rs env A
+  draw := pDraw Rs env A
+  assertZero := pAssertZero Rs A
 
 /-- **The model's run is the paired run's second component**: the model values and states of
 `pair` are a map of instances (`IntMulCRecord.Hom`) to `IntMulCSound.model env`. -/
-theorem sndHom : IntMulCRecord.Hom (H₁ := Pair cx env A) (T₁ := PairT cx env A) (H₂ := Model env) (T₂ := Tok env)
+theorem sndHom : IntMulCRecord.Hom (H₁ := Pair Rs env A) (T₁ := PairT Rs env A) (H₂ := Model env) (T₂ := Tok env)
     (fun p => PH.v p) (fun tk => PT.σ tk) where
   mul _ _ := rfl
   add _ _ := rfl
@@ -230,14 +230,14 @@ theorem sndHom : IntMulCRecord.Hom (H₁ := Pair cx env A) (T₁ := PairT cx env
 def start : PT A := ⟨0, ⟨[], 0, true⟩, True, fun _ => ⟨rfl, rfl, fun _ hj => absurd hj (Nat.not_lt_zero _)⟩⟩
 
 /-- The paired run of the multiplier's receiver. -/
-noncomputable def run : PT A := IntMulC.receive (H := Pair cx env A) (T := PairT cx env A) (start A)
+noncomputable def run : PT A := IntMulC.receive (H := Pair Rs env A) (T := PairT Rs env A) (start A)
 
 /-- **The paired run's model component is `receive` at the model** (`IntMulCRecord.receive_hom`). -/
-theorem run_model : (run cx env A).σ = IntMulC.receive (H := Model env) (T := Tok env) ⟨[], 0, true⟩ :=
-  IntMulCRecord.receive_hom (sndHom cx env A) (start A)
+theorem run_model : (run Rs env A).σ = IntMulC.receive (H := Model env) (T := Tok env) ⟨[], 0, true⟩ :=
+  IntMulCRecord.receive_hom (sndHom Rs env A) (start A)
 
-/-- **The trust in Rust's operations, for one evaluation of `im_receive`.** `cx` is the
-evaluation, `env` the model's environment (the field's generator and basis, the statement's
+/-- **The trust in Rust's operations, for one evaluation of `im_receive`.** `Rs` are the
+operations (for the Rust evaluation `cx`, `IntMulC.instHd cx`), `env` the model's environment (the field's generator and basis, the statement's
 words, the prover's messages, the challenges), `A` what the arena holds at its end.
 
 * `word`: `im_word` reads the words `env.w`.
@@ -248,20 +248,20 @@ words, the prover's messages, the challenges), `A` what the arena holds at its e
 Who discharges it: the Rust arena (`intmul_lean::Arena` in the transparent mode, at the field the
 statement names) and its driver `intmul_lean::receive`. -/
 structure OpsSound : Prop where
-  word : ∀ i, IntMulC.cWord cx i = env.w i
-  calls : A.ok = true → (run cx env A).g
-  done : A.ok = true → A.scr.length = (run cx env A).t.toNat
+  word : ∀ i, Rs.word i = env.w i
+  calls : A.ok = true → (run Rs env A).g
+  done : A.ok = true → A.scr.length = (run Rs env A).t.toNat
 
 /-- The paired run reads the words `im_word` reads. -/
-theorem pair_word (hs : OpsSound cx env A) (i : UInt64) :
-    IntMulC.Ops.word (Pair cx env A) i = IntMulC.cWord cx i := (hs.word i).symm
+theorem pair_word (hs : OpsSound Rs env A) (i : UInt64) :
+    IntMulC.Ops.word (Pair Rs env A) i = Rs.word i := (hs.word i).symm
 
 /-- **If Rust's evaluation did not fail, the model's run accepts**, and Rust's scratch list is the
 model's, value by value. -/
-theorem accepts (hs : OpsSound cx env A) (hok : A.ok = true) :
+theorem accepts (hs : OpsSound Rs env A) (hok : A.ok = true) :
     (IntMulC.receive (H := Model env) (T := Tok env) ⟨[], 0, true⟩).ok = true ∧
       A.scr.map A.val = (IntMulC.receive (H := Model env) (T := Tok env) ⟨[], 0, true⟩).s := by
-  obtain ⟨i1, i2, i3⟩ := (run cx env A).inv (hs.calls hok)
+  obtain ⟨i1, i2, i3⟩ := (run Rs env A).inv (hs.calls hok)
   rw [run_model] at i1 i2 i3
   refine ⟨i2, List.ext_getElem (by rw [List.length_map, hs.done hok, i1]) fun j h1 h2 => ?_⟩
   have := i3 j h2

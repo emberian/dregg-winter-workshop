@@ -40,7 +40,7 @@ account was not made, nobody can move it on L1, and `Takes.itself` pays it there
 
 The ledger `s` is the one under the vault's root, and `Under` says what the last settlement left true of it: its vault is what batches
 took in less what they paid out, and backs what it holds (`backed_stays`, `l1_claims_chain_settles`). Whoever escapes needs the records and
-the siblings, so the ledger's data: the committee certifies that it was published, and this file does not say that it was.
+the siblings of their own account and no more of the ledger's data: `Follow` has what they keep, and who can give it to them.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Book
@@ -528,21 +528,26 @@ structure Under (H : Comp) (Q : Asked) (v : Vault) (s : L2State) : Prop where
   backed : Backed s
   vault : net s.vault native = (v.taken : Int) - amt v.exits
 
-/-- **A record that opens is an account of the ledger.** Nobody escapes with what the settled state does not have. -/
-theorem opens_account (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under H Q v s) {i : Nat} {R : List Dg} (h : Opens H Q v.root i R) :
+/-- A record that opens under the root of the state `s` is an account of it. -/
+theorem opens_state (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.accounts) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) {i : Nat} {R : List Dg} (h : Opens H Q (rootOf H s) i R) :
     ∃ e ∈ s.accounts, slot e.1 = i ∧ enc e.1 e.2 = R := by
   obtain ⟨k, acc, done, reg, x, y, hh, rfl, hR, ⟨sibs, hl, p⟩, h₁, h₂, e⟩ := h
   have e' : chain H [chain H [acc, done, x], reg, y] = chain H [nar (header (commit H) s).accountTreeRoot, treeRoot H depth (setLeaf s.registry),
       ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩] := by
-    rw [← e, u.root]; simp only [rootOf, headerRoot, header, commit, nar_wide]
-  have t := (List.cons.inj (chain_eq nb h₂ u.asked.2 e')).1
+    rw [← e]; simp only [rootOf, headerRoot, header, commit, nar_wide]
+  have t := (List.cons.inj (chain_eq nb h₂ asked.2 e')).1
   simp only [header, commit, nar_wide] at t
-  have a := (List.cons.inj (chain_eq nb h₁ u.asked.1 t)).1
-  have ht := u.within.ledger.tree
+  have a := (List.cons.inj (chain_eq nb h₁ asked.1 t)).1
+  have ht := within.tree
   rw [← hl] at ht a
   have leaf := (path_opens nb ht p p a).2.1
-  obtain ⟨b, gb, eb⟩ := get_of_leaf nb hR hh u.good.ledger.keys u.within.ledger.records leaf.symm
+  obtain ⟨b, gb, eb⟩ := get_of_leaf nb hR hh good.keys within.records leaf.symm
   exact ⟨_, mem_of_get_at gb, slot_wide k, eb⟩
+
+/-- **A record that opens is an account of the ledger.** Nobody escapes with what the settled state does not have. -/
+theorem opens_account (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under H Q v s) {i : Nat} {R : List Dg} (h : Opens H Q v.root i R) :
+    ∃ e ∈ s.accounts, slot e.1 = i ∧ enc e.1 e.2 = R :=
+  opens_state nb u.good.ledger u.within.ledger u.asked (by rw [← u.root]; exact h)
 
 /-- What goes home is of accounts of the ledger, one or two, and no two places are one. -/
 theorem Lies.accounts (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under H Q v s) {k : Dg} {went : List (Nat × Dg)} {n : Nat} {ds : List (Nat × Nat × Nat)} (h : Lies H Q k went v.root n ds) :
@@ -714,17 +719,17 @@ theorem path_in : ∀ (n : Nat) (f : Nat → Dg) (i : Nat), i < 2 ^ n → TreeIn
       unfold Path; rw [ite_eq_right m]
       exact ⟨q, by rw [← e]; exact p⟩
 
-/-- **Each account of the ledger opens**: whoever has the ledger has the path. -/
-theorem account_opens {v : Vault} {s : L2State} (u : Under H Q v s) {e : Key × Account} (m : e ∈ s.accounts) :
-    Opens H Q v.root (slot e.1) (enc e.1 e.2) := by
-  obtain ⟨sibs, hl, p⟩ := path_in depth (accLeaf H s.accounts) (slot e.1) (Nat.mod_lt _ (Nat.two_pow_pos _)) u.within.ledger.tree
+/-- Each account of a state opens under its root. -/
+theorem state_opens {s : L2State} (good : GoodLedger s.accounts) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) {e : Key × Account} (m : e ∈ s.accounts) :
+    Opens H Q (rootOf H s) (slot e.1) (enc e.1 e.2) := by
+  obtain ⟨sibs, hl, p⟩ := path_in depth (accLeaf H s.accounts) (slot e.1) (Nat.mod_lt _ (Nat.two_pow_pos _)) within.tree
   have leaf : accLeaf H s.accounts (slot e.1) = chain H (enc e.1 e.2) := by
     unfold accLeaf
     split
     · rename_i x hx
       have mx := List.mem_of_find?_eq_some hx
       have px : slot x.1 = slot e.1 := by simpa using List.find?_some hx
-      rw [one_at_place u.good.ledger.slots mx m px]
+      rw [one_at_place good.slots mx m px]
     · rename_i hx
       exact absurd (List.find?_eq_none.1 hx e m) (by simp)
   rw [leaf] at p
@@ -737,9 +742,14 @@ theorem account_opens {v : Vault} {s : L2State} (u : Under H Q v s) {e : Key × 
     | mint => rfl
     | vk => rfl
   refine ⟨nar e.1, treeRoot H depth (accLeaf H s.accounts), treeRoot H depth (setLeaf s.done), treeRoot H depth (setLeaf s.registry),
-    ⟨w64 s.fees, w64 s.inbox, 0#64, 0#64⟩, ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩, head, rfl, u.within.ledger.records e m, ⟨sibs, hl, p⟩, u.asked.1, ?_, ?_⟩
-  · have := u.asked.2; simpa only [header, commit, nar_wide] using this
-  · rw [u.root]; simp only [rootOf, headerRoot, header, commit, nar_wide]
+    ⟨w64 s.fees, w64 s.inbox, 0#64, 0#64⟩, ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩, head, rfl, within.records e m, ⟨sibs, hl, p⟩, asked.1, ?_, ?_⟩
+  · have := asked.2; simpa only [header, commit, nar_wide] using this
+  · simp only [rootOf, headerRoot, header, commit, nar_wide]
+
+/-- **Each account of the ledger opens**: whoever has the ledger has the path. -/
+theorem account_opens {v : Vault} {s : L2State} (u : Under H Q v s) {e : Key × Account} (m : e ∈ s.accounts) :
+    Opens H Q v.root (slot e.1) (enc e.1 e.2) := by
+  rw [u.root]; exact state_opens u.good.ledger u.within.ledger u.asked m
 
 /-- **A dead committee locks nothing.** Once the lease and the slots past it are over with no batch settled, anybody freezes the vault. And in
 a frozen vault, whatever left it before: each deposit no batch took goes back, each settled exit is claimed, each account of the
