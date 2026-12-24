@@ -2927,47 +2927,42 @@ fn resolve_court_id(rpc_url: &str, program_id: &Address, explicit: Option<Addres
     Ok(Address::new_from_array(cfg.col_dispute_program_id))
 }
 
-/// The persistent Ed448 signer configured by `--ed448-key FILE` / `--derive-operator-keys`, each with
-/// `--ed448-journal FILE`, or none.
-fn ed448_persistent_config(
-    kp: &solana_keypair::Keypair,
-    ed448_key: Option<Ed448SigningKey>,
+/// The keypair of `--keypair FILE`, and the persistent Ed448 signer configured by `--ed448-key FILE` /
+/// `--derive-operator-keys`, each with `--ed448-journal FILE`, or none. A key without its journal, or
+/// two keys, is refused before any key is read.
+fn local_signing_keys(
+    keypair: Option<&std::path::Path>,
+    ed448_key: Option<&std::path::Path>,
     journal: Option<PathBuf>,
     derive_op_keys: bool,
     epoch: u64,
     pq_root: Option<[u8; 32]>,
     max_entries: usize,
-) -> Result<Option<WorkerEd448PersistentConfig>, String> {
-    match (ed448_key, journal, derive_op_keys) {
-        (Some(_), _, true) => Err("--derive-operator-keys and --ed448-key are mutually exclusive".into()),
-        (None, None, true) => Err(
-            "--derive-operator-keys requires --ed448-journal for crash-persistent anti-equivocation journaling".into(),
-        ),
-        (Some(_), None, false) => Err(
-            "--ed448-key requires --ed448-journal for crash-persistent anti-equivocation journaling".into(),
-        ),
-        (None, Some(_), false) => Err("--ed448-journal requires --ed448-key".into()),
-        (Some(signing_key), Some(journal_path), false) => Ok(Some(WorkerEd448PersistentConfig {
-            signing_key,
-            epoch,
-            pq_root: pq_root.ok_or(
-                "--ed448-key requires --ed448-pq-root: the pq_root the on-chain identity commits to (receipts signed under an all-zero root fail NodeIdentityInvalid when disputed)",
-            )?,
-            journal_path,
-            max_entries,
-        })),
-        (None, Some(journal_path), true) => {
-            let derived = derive_operator_keys_from_keypair(kp);
-            Ok(Some(WorkerEd448PersistentConfig {
-                signing_key: derived.ed448,
-                epoch,
-                pq_root: pq_root.unwrap_or(derived.pq_root),
-                journal_path,
-                max_entries,
-            }))
+) -> Result<(solana_keypair::Keypair, Option<WorkerEd448PersistentConfig>), String> {
+    match (ed448_key, &journal, derive_op_keys) {
+        (Some(_), _, true) => return Err("--derive-operator-keys and --ed448-key are mutually exclusive".into()),
+        (None, None, true) => {
+            return Err(
+                "--derive-operator-keys requires --ed448-journal for crash-persistent anti-equivocation journaling".into(),
+            );
         }
-        (None, None, false) => Ok(None),
+        (Some(_), None, false) => {
+            return Err("--ed448-key requires --ed448-journal for crash-persistent anti-equivocation journaling".into());
+        }
+        (None, Some(_), false) => return Err("--ed448-journal requires --ed448-key".into()),
+        (Some(_), Some(_), false) | (None, Some(_), true) | (None, None, false) => {}
     }
+    let kp = load_keypair_file(keypair.ok_or("missing --keypair")?).map_err(|e| e.to_string())?;
+    let Some(journal_path) = journal else { return Ok((kp, None)) };
+    let (signing_key, pq_root) = match (ed448_key, pq_root) {
+        (Some(path), Some(root)) => (load_ed448_signing_key(path)?, root),
+        (Some(_), None) => return Err("--ed448-key requires --ed448-pq-root: the pq_root the on-chain identity commits to (receipts signed under an all-zero root fail NodeIdentityInvalid when disputed)".into()),
+        (None, root) => {
+            let derived = derive_operator_keys_from_keypair(&kp);
+            (derived.ed448, root.unwrap_or(derived.pq_root))
+        }
+    };
+    Ok((kp, Some(WorkerEd448PersistentConfig { signing_key, epoch, pq_root, journal_path, max_entries })))
 }
 
 #[cfg(unix)]
@@ -3039,10 +3034,15 @@ fn cmd_signer_daemon(rpc_url: String, program_id: Address, p: &mut ArgParser) ->
         }
     }
     let socket = socket.ok_or("missing --socket")?;
-    let ed448_key = ed448_key_path.as_deref().map(load_ed448_signing_key).transpose()?;
-    let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
-        .map_err(|e| e.to_string())?;
-    let ed448 = ed448_persistent_config(&kp, ed448_key, journal, derive_op_keys, epoch, pq_root, cache_capacity)?;
+    let (kp, ed448) = local_signing_keys(
+        keypair_path.as_deref(),
+        ed448_key_path.as_deref(),
+        journal,
+        derive_op_keys,
+        epoch,
+        pq_root,
+        cache_capacity,
+    )?;
     if courts.is_empty() {
         courts.push(
             resolve_court_id(&rpc_url, &program_id, None)
@@ -3289,19 +3289,15 @@ fn cmd_serve(
                     .into(),
             );
         }
-        let ed448_key = ed448_key_path.as_deref().map(load_ed448_signing_key).transpose()?;
-        let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
-            .map_err(|e| e.to_string())?;
-        let ed448_signer = ed448_persistent_config(
-            &kp,
-            ed448_key,
+        Some(local_signing_keys(
+            keypair_path.as_deref(),
+            ed448_key_path.as_deref(),
             ed448_journal_path,
             derive_op_keys,
             ed448_epoch,
             ed448_pq_root,
             ed448_cache_capacity,
-        )?;
-        Some((kp, ed448_signer))
+        )?)
     };
     let weights = Ptq1MatrixWorker::from_mmap(
         max_rows,
@@ -3454,6 +3450,11 @@ fn cmd_serve(
         return Ok(());
     }
 
+    // A payer accepts receipts only under the ML-DSA-44 key of the operator's on-chain identity,
+    // which derives from its Ed448 key.
+    if fee > 0 && srv.ed448_verifying_key().is_none() {
+        return Err("a paid worker signs receipts with the ML-DSA-44 key of its registered Ed448 identity, or no payer accepts its answers: pass --derive-operator-keys (or --ed448-key) with --ed448-journal, or --fee 0".into());
+    }
     #[cfg(feature = "fault-injection")]
     srv.set_cheat_cell(cheat_cell);
     for relay in relay_exits {
