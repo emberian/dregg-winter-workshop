@@ -37,6 +37,8 @@ run "documentation: links, and names and paths that the tree has" python3 script
 run "the files and names that the Manual cites" python3 scripts/check_manual_sources.py
 run "the Lean that Rust cites and the Rust that Lean cites" python3 scripts/check_cited_names.py
 
+run "no crate of the workspace has a native build count its field products" bash -c \
+  't=$(cargo tree --locked --workspace --target x86_64-unknown-linux-gnu -e features) && ! grep opcount <<< "$t"'
 run "compile, all targets" cargo check --all-targets \
   -p dsig-field -p dsig-binfield -p dsig-keccak-gkr -p dsig-slab -p dsig-twist -p dsig-agg \
   -p dsig-compress -p dsig-sheetpan -p panzk-zkvm -p dark-pouw

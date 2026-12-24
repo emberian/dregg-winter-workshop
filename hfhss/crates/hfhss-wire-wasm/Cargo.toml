@@ -11,3 +11,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 hfhss-wire = { path = "../hfhss-wire", default-features = false, features = ["std", "wasm"] }
+
+# The page shows how many permutations a check took. For wasm32 alone: the counter is an atomic in every field
+# product, and where the features of a workspace are united a native dependency would put it into every prover.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dsig-field = { workspace = true, features = ["opcount"] }

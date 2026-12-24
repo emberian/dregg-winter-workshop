@@ -43,17 +43,17 @@ pub mod ds {
     pub const REFRESH: u8 = 0x24;
 }
 
-#[cfg(feature = "count-perms")]
+#[cfg(feature = "wasm")]
 static PERM_BASELINE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-#[cfg(feature = "count-perms")]
+#[cfg(feature = "wasm")]
 #[inline(always)]
 pub fn keccak_perm_count() -> u64 {
     let raw = dsig_field::opcount::snapshot()[dsig_field::opcount::Op::Permutation12 as usize];
     raw.saturating_sub(PERM_BASELINE.load(core::sync::atomic::Ordering::Relaxed))
 }
 
-#[cfg(feature = "count-perms")]
+#[cfg(feature = "wasm")]
 #[inline(always)]
 pub fn reset_keccak_perm_count() {
     let raw = dsig_field::opcount::snapshot()[dsig_field::opcount::Op::Permutation12 as usize];

@@ -3490,6 +3490,7 @@ dependencies = [
 name = "hfhss-wire-wasm"
 version = "0.1.0"
 dependencies = [
+ "dsig-field",
  "hfhss-wire",
 ]
 
