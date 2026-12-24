@@ -6,7 +6,7 @@
 //!
 //! `cargo run --profile test -p dsig-lattice-pcs --example evm_dovetail_fixtures -- <out dir> [--lean <kat.lean>] [--debug] [log_n ...]`
 //!
-//! Writes, per `log_n`, `<out>/dovetail_n<log_n>_<case>.bin` (the `verifyDovetail(bytes)` argument:
+//! Writes, per `log_n`, `<out>/dovetail_n<log_n>_<case>.bin` (the `dovetailFront(bytes)` argument:
 //! `root || r_h || v_h || balance || DovetailProof::to_bytes()`), and `<out>/dovetail_cases.tsv`
 //! (`log_n case verdict front bytes zero_bytes`: `front = 1` when the checks the EVM verifier runs
 //! decide the case). `--lean` writes the Lean known-answer module; `--debug` writes the verifier's

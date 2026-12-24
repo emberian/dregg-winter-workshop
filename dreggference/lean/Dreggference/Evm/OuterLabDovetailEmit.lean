@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.OuterLabDovetailVerifier
 
-/-! `emit-outerlab-dovetail-evm [dir]`: writes `OuterLabDovetailVerifierN<log_n>.bin` (runtime
-bytecode, `Dreggference.Evm.OuterLabDovetailVerifier.progFor`) for every shape of
+/-! `emit-outerlab-dovetail-evm [dir]`: writes `OuterLabDovetailFrontN<log_n>.bin` (runtime
+bytecode of the checks before the `OuterLab71` tail, `Dreggference.Evm.OuterLabDovetailVerifier.progFor`) for every shape of
 `OuterLabDovetail.Kat.profiles`, default directory `../evm/artifacts`. -/
 
 open Dreggference.Evm EvmDsl
@@ -11,7 +11,7 @@ def main (args : List String) : IO UInt32 := do
   let outDir : System.FilePath := args.head?.getD "../evm/artifacts"
   IO.FS.createDirAll outDir
   for p in OuterLabDovetail.Kat.profiles do
-    let name := s!"OuterLabDovetailVerifierN{p.numVars}"
+    let name := s!"OuterLabDovetailFrontN{p.numVars}"
     match (OuterLabDovetail.progFor p).compile with
     | .error e => throw (IO.userError s!"{name}: {e}")
     | .ok code =>

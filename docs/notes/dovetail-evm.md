@@ -1,10 +1,11 @@
 # Dovetail openings on the EVM
 
-`Dreggference.Evm.OuterLabDovetailVerifier` is a Lean-authored verifier of
+`Dreggference.Evm.OuterLabDovetailVerifier` is the front of a Lean-authored verifier of
 `dsig_lattice_pcs::dovetail_lift` proofs on the EVM transcript (`KeccakChannel`, FastBool cores
 expanded with `KECCAK256`). It runs every check of the Rust verifier up to and including the
 `OuterLab71` row-evaluation check. The `OuterLab71` tail is not in it: the row duals, `u_v`, the
-row-fold challenges, the round-0 JL projection, the aggregated lane and the LaBRADOR rounds.
+row-fold challenges, the round-0 JL projection, the aggregated lane and the LaBRADOR rounds. So a
+proof altered there is accepted: `dovetailFront(bytes)` measures a cost and verifies no opening.
 
 Measured on Foundry (persvati, 2026-12-22) on the honest fixtures of `evm_dovetail_fixtures`
 (`OuterLabDovetailEvmBench.test_dovetail_gas`). `exec` is the gas of the `CALL`. `calldata` is

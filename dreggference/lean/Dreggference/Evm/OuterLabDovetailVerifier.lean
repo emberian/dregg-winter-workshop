@@ -4,7 +4,11 @@ import Dreggference.Evm.OuterLabDovetailKatData
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `Dreggference.Evm.OuterLabDovetailVerifier` — the EVM verifier of Dovetail openings
+# `Dreggference.Evm.OuterLabDovetailVerifier` — the front of a Dovetail opening's verifier, on the EVM
+
+**Not a verifier of openings.** The contract runs the checks before the `OuterLab71` tail and returns `true` for a proof that is altered in the
+tail alone, which the Rust verifier refuses. It was written to measure what the front costs. Nothing may rely on its answer, and its entry point and
+its artifacts are named for the front.
 
 Lean-authored EVM bytecode (no Solidity) for `dsig_lattice_pcs::dovetail_lift::verify` on the EVM
 transcript (`dsig_whir::evm::KeccakChannel::new("dsig-lattice-pcs/dovetail")`, under which
@@ -13,7 +17,7 @@ per shape of `Kat.profiles` (the `bench_dovetail` layouts at `2^16 … 2^22` cel
 
 ## The statement
 
-`verifyDovetail(bytes data)` with `data = root || r_h || v_h || balance || DovetailProof::to_bytes()`
+`dovetailFront(bytes data)` with `data = root || r_h || v_h || balance || DovetailProof::to_bytes()`
 (the commitment's wire bytes, `h` little-endian `GF(2^128)` words, the binary claim, the balance as a
 little-endian `u64`) returns `true` when every check below passes and reverts with a custom error
 otherwise.
@@ -844,7 +848,7 @@ def fVerify (s : Shape) (dbg : Nat := 0) : EvmFn :=
 
 /-! ## 12. Entry point -/
 
-/-- `verifyDovetail(bytes)` with `data` at the canonical offset `0x20`, long enough for what this
+/-- `dovetailFront(bytes)` with `data` at the canonical offset `0x20`, long enough for what this
 contract reads, inside the calldata. -/
 def decodeArgs (s : Shape) : EvmStmt :=
   seqList [
@@ -861,7 +865,7 @@ def progFor (p : Kat.Profile) (dbg : Nat := 0) : EvmProg :=
       fGfMulTab, fEqTable, fMleFold, fLutEval, fBuildLut, fUpper, fLayer1, fFastBool s, fLift s,
       fRound s, fWeightAt s, fVerify s dbg]
     main := selectorDispatch [
-      ("verifyDovetail(bytes)", seqList [decodeArgs s, .callFn fnVerify, returnWords [c 1]])
+      ("dovetailFront(bytes)", seqList [decodeArgs s, .callFn fnVerify, returnWords [c 1]])
     ] (revertErr "InvalidTerms()") }
 
 /-! ## 13. Known answers -/

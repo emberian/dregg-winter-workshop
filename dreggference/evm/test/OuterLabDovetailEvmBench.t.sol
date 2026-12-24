@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 pragma solidity ^0.8.24;
 
-/// @notice The Lean-emitted `OuterLabDovetailVerifierN<log_n>` (`artifacts/`,
+/// @notice The Lean-emitted `OuterLabDovetailFrontN<log_n>` (`artifacts/`,
 ///         `Dreggference.Evm.OuterLabDovetailVerifier`) on real `dsig-lattice-pcs` Dovetail openings
 ///         (`test/fixtures/dovetail`, written and verdicted by `dsig-lattice-pcs`'s
 ///         `evm_dovetail_fixtures` example on the `KeccakChannel` transcript): the honest proof is
 ///         accepted, every altered one the contract's checks decide is refused with the error that
 ///         matches the Rust verdict, and the gas is measured.
 ///
-///         Gas columns: `exec` is the gas of the `CALL` to `verifyDovetail` (execution, the cold
+///         Gas columns: `exec` is the gas of the `CALL` to `dovetailFront` (execution, the cold
 ///         account access, nothing of the caller's memory); `calldata` the
 ///         `16 * nonzero + 4 * zero` of the transaction data; `floor` the EIP-7623 floor
 ///         `40 * nonzero + 10 * zero`; `total` is `21,000 + max(calldata + exec, floor)`.
@@ -33,7 +33,7 @@ contract OuterLabDovetailEvmBench {
         for (uint256 n = 16; n <= 22; n += 2) {
             vm.etch(
                 _verifier(n),
-                vm.readFileBinary(string.concat("artifacts/OuterLabDovetailVerifierN", vm.toString(n), ".bin"))
+                vm.readFileBinary(string.concat("artifacts/OuterLabDovetailFrontN", vm.toString(n), ".bin"))
             );
         }
     }
@@ -55,7 +55,7 @@ contract OuterLabDovetailEvmBench {
         bytes memory data = vm.readFileBinary(
             string.concat("test/fixtures/dovetail/dovetail_n", vm.toString(logN), "_", name, ".bin")
         );
-        cd = abi.encodeWithSignature("verifyDovetail(bytes)", data);
+        cd = abi.encodeWithSignature("dovetailFront(bytes)", data);
         address v = _verifier(logN);
         // The call reads `cd` where it lies: a high-level `call(cd)` would first copy it to fresh
         // memory of this (growing) frame inside the measured window.
@@ -149,7 +149,7 @@ contract OuterLabDovetailDebug {
         address d = address(0xdeb0916);
         vm.etch(d, vm.readFileBinary("artifacts/OuterLabDovetailStage8N16.bin"));
         bytes memory data = vm.readFileBinary("test/fixtures/dovetail/dovetail_n16_ok.bin");
-        (bool ok, bytes memory ret) = d.call(abi.encodeWithSignature("verifyDovetail(bytes)", data));
+        (bool ok, bytes memory ret) = d.call(abi.encodeWithSignature("dovetailFront(bytes)", data));
         require(ok, "debug run reverted");
         string[17] memory names = ["", "", "", "xi", "rho", "v", "", "", "", "", "c_sq", "c_eval", "c_zero",
             "final_claim", "sc_final", "weight_at", "aux"];
@@ -181,7 +181,7 @@ contract OuterLabDovetailDebug {
         for (uint256 n = 16; n <= 22; n += 2) {
             bytes memory data = vm.readFileBinary(
                 string.concat("test/fixtures/dovetail/dovetail_n", vm.toString(n), "_ok.bin"));
-            bytes memory cd = abi.encodeWithSignature("verifyDovetail(bytes)", data);
+            bytes memory cd = abi.encodeWithSignature("dovetailFront(bytes)", data);
             uint256 prev;
             for (uint256 k = 1; k <= 8; k++) {
                 address d = address(uint160(0xdeb1000 + 16 * n + k));
