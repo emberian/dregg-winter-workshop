@@ -115,7 +115,7 @@ fn the_last_range_leaves() {
         s = burn(&s, id, s.range(id).unwrap().liquidity);
         s = collect(&s, id).0;
     }
-    assert!(s.ranges.is_empty() && s.pool.liquidity == 0 && s.pool.ticks.len() == 2);
+    assert!(s.all().next().is_none() && s.pool.liquidity == 0 && s.pool.ticks.len() == 2);
     // A few units that rounding left.
     assert!(s.holds().iter().all(|n| *n < 10), "{:?}", s.holds());
     assert_eq!(replay(&key(), &s.pool, &[order(true, 1_000)]), None);
@@ -137,7 +137,7 @@ fn everybody_leaves_whatever_the_others_did() {
         let mut s = mint(&Ranged::start(at(0) + u128::from(next(1 << 50))).unwrap(), wanted(1, -40, 40, 1 + next(1 << 30)), [0, 0]);
         let mut filled = 0;
         for _ in 0..120 {
-            let some = s.ranges[next(s.ranges.len() as u64) as usize];
+            let some = *s.all().nth(next(s.all().count() as u64) as usize).unwrap();
             match next(10) {
                 0 | 1 => {
                     let (lower, bits) = (next(60) as i64 - 30, 10 + next(25));
@@ -162,17 +162,20 @@ fn everybody_leaves_whatever_the_others_did() {
                     s = after;
                 }
             }
-            let all = s.ranges.iter().map(|r| s.worth(r).unwrap()).fold([0u64; 4], |a, w| [a[0] + w[0][0], a[1] + w[0][1], a[2] + w[1][0], a[3] + w[1][1]]);
+            let all = s.all().map(|r| s.worth(r).unwrap()).fold([0u64; 4], |a, w| [a[0] + w[0][0], a[1] + w[0][1], a[2] + w[1][0], a[3] + w[1][1]]);
             let r = &s.pool.reserves;
             assert!(all[0] <= r.lamports && all[1] <= r.tokens && all[2] <= r.fees && all[3] <= r.withheld, "{all:?} of {r:?}");
         }
         assert!(filled > 10);
-        while let Some(r) = s.ranges.first().copied() {
+        let ids: Vec<u64> = s.all().map(|r| r.id).collect();
+        for id in ids {
+            let r = *s.range(id).unwrap();
             let all = s.worth(&r).unwrap();
             if r.liquidity != 0 {
                 s = burn(&s, r.id, r.liquidity);
             }
-            let (after, out) = collect(&s, r.id);
+            // One that comes to nothing is gone with that.
+            let (after, out) = if s.range(r.id).is_some() { collect(&s, r.id) } else { (s, [0; 2]) };
             assert_eq!(out, [all[0][0] + all[1][0], all[0][1] + all[1][1]]);
             s = after;
         }
@@ -191,12 +194,68 @@ fn what_is_not_a_range_is_refused() {
     for bad in [Wanted { upper: w.lower, ..w }, Wanted { lower: BOTTOM, ..w }, Wanted { upper: TOP, ..w }, Wanted { liquidity: 0, ..w }] {
         assert!(refused(&s, ask(bad, [LIMIT / 4; 2])).contains("not a range"));
     }
-    assert!(refused(&s, ask(Wanted { liquidity: LIMIT - 1, ..w }, [1; 2])).contains("all the ranges"));
+    // Not between two prices that are next to each other either, where as much liquidity costs a lamport.
+    assert!(refused(&s, ask(Wanted { liquidity: MOST_LIQUIDITY, ..w }, [1; 2])).contains("more liquidity than one range has"));
     let burn = |id, liquidity| Act::Burn { id, liquidity, signature: [0; 64] };
     assert!(refused(&s, burn(0, 1_000_000_001)).contains("more liquidity"));
     assert!(refused(&s, burn(0, 0)).contains("earned nothing"));
     assert!(refused(&s, burn(9, 1)).contains("no such range"));
     assert!(refused(&s, Act::Collect { id: 0, signature: [0; 64] }).contains("owed nothing"));
+}
+
+/// **A stranger's ranges are in nobody's way** (Lean `a_place_for_more`). As many as the pool takes, each with all the liquidity that a lamport or two can make: whoever brings more comes in, pays what the
+/// range takes and nothing else, and the one that makes room is owed all it came to. What a receiver is shown does not grow with those that nobody takes out.
+#[test]
+fn nobody_fills_the_pool_with_dust() {
+    let mut s = mint(&Ranged::start(ONE).unwrap(), wanted(1, -4, 4, 1_000_000_000), [0, 0]);
+    let first = s.value(1_000_000_000, at(-4), at(4));
+    // Between neighbouring prices, where a lamport is a lot of liquidity, and far above, where a token is worth nothing.
+    for i in 1..MOST_RANGES as u128 {
+        let near = Wanted { owner: [9; 32], lower: ONE + 64 * i, upper: ONE + 64 * i + 64, liquidity: MOST_LIQUIDITY - 1 };
+        let far = Wanted { lower: PRICE_LIMIT / 2 + i, upper: PRICE_LIMIT / 2 + 2 * i, ..near };
+        s = mint(&s, if i % 2 == 0 { near } else { far }, [0, 0]);
+    }
+    assert!(s.ranges.len() == MOST_RANGES && s.pool.ok());
+    let ask = |w: Wanted| Act::Mint { range: w, paid: amounts(w.liquidity, w.lower, w.upper, ONE, true).unwrap(), nonce: 0, opening: Opening { exits: vec![], keys: vec![] } };
+    let dust = s.act(&ask(Wanted { owner: [9; 32], lower: PRICE_LIMIT / 2, upper: PRICE_LIMIT / 2 + 1, liquidity: 1 })).unwrap_err();
+    assert!(dust.contains("all the ranges it takes"), "{dust}");
+    // As many again as there are places, each with its owner: the dust goes, and then the least of them.
+    let shown = |s: &Ranged, act: &Act, after: &Ranged| {
+        let part = s.part(act, after);
+        let (then, _) = part.act(act).unwrap();
+        assert_eq!((part.commitment(), then.commitment()), (s.commitment(), after.commitment()));
+        let mut b = vec![];
+        part.over.write(&mut b);
+        b.len()
+    };
+    for i in 0..2 * MOST_RANGES as u64 {
+        let act = ask(wanted(2, -2, 2, 1_000_000 + 1_000 * i));
+        let (after, _) = s.act(&act).unwrap();
+        assert!(after.ranges.len() == MOST_RANGES && after.pool.ok() && shown(&s, &act, &after) < 2_000);
+        s = after;
+    }
+    assert!(s.ranges.iter().all(|r| r.owner != [9; 32]) && s.range(0).unwrap().liquidity != 0, "{first}");
+    // Who made room has all of it, less what rounding left, by one signature.
+    let gone: Vec<Range> = s.over.iter().map(|x| *x.1).filter(|r| r.owner != [9; 32]).collect();
+    assert_eq!(gone.len(), MOST_RANGES + 1);
+    for r in gone.iter().step_by(40) {
+        let put = amounts(1_000_000 + 1_000 * (r.id - MOST_RANGES as u64), r.lower, r.upper, ONE, true).unwrap();
+        assert!(r.owed.iter().zip(put).all(|(o, p)| *o + 1 >= p));
+        let act = Act::Collect { id: r.id, signature: [0; 64] };
+        let (after, out) = s.act(&act).unwrap();
+        assert!(shown(&s, &act, &after) < 2_000 && out == r.owed.map(|n| -(n as i64)) && after.range(r.id).is_none());
+    }
+    // All of it is covered, and all of it leaves.
+    let ids: Vec<u64> = s.all().map(|r| r.id).collect();
+    for id in ids {
+        if s.range(id).unwrap().liquidity != 0 {
+            s = burn(&s, id, s.range(id).unwrap().liquidity);
+        }
+        if s.range(id).is_some() {
+            s = collect(&s, id).0;
+        }
+    }
+    assert!(s.all().next().is_none() && s.pool.ticks.len() == 2);
 }
 
 #[test]

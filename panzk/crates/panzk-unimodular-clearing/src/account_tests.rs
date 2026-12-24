@@ -113,7 +113,7 @@ fn a_set_and_two_goods_clear_with_a_venue() {
 
     // Whoever listed the dust would have had it refused; it leaves as it came.
     assert_eq!(h.leave(101, &dusty).unwrap(), [(MONEY, 1)]);
-    assert!(h.s.entries().is_empty() && h.port.values().all(|n| *n == 0));
+    assert!(h.s.entries().next().is_none() && h.port.values().all(|n| *n == 0));
     opened.insert(dusty, dust);
     let mut h = Held::new(m.clone());
     all.iter().for_each(|t| {
@@ -265,7 +265,7 @@ fn cs3_a_dead_batch_gives_everything_back() {
         let (asset, _, amount) = m.collateral(t).unwrap();
         assert_eq!(h.leave(200, n).unwrap(), [(asset, amount)]);
     }
-    assert!(h.s.entries().is_empty());
+    assert!(h.s.entries().next().is_none());
     // One leg takes out one owner's deposits, all or none.
     let two = [terms(&m, 1, (0, 0), false, 3, 1), terms(&m, 1, (1, 1), false, 4, 1), terms(&m, 2, (0, 0), false, 5, 1)].map(|t| h.backed(&t));
     let before = h.s.clone();
@@ -327,7 +327,7 @@ fn random_batches_pay_out_what_they_hold() {
             traded += (!l.terms.sell && l.fill != 0) as u32;
             spread += (!l.terms.sell && l.fill != 0 && l.terms.basket.0 != l.terms.basket.1) as u32;
         }
-        let mut names: Vec<Hash> = h.s.entries().keys().copied().collect();
+        let mut names: Vec<Hash> = h.s.entries().map(|(n, _)| *n).collect();
         while !names.is_empty() {
             let n = names.swap_remove(rng.below(names.len() as u64) as usize);
             h.leave(100, &n).unwrap();
@@ -431,6 +431,68 @@ fn a_bundle_meets_a_buyer_of_a_part_of_it() {
     assert!(h.port.values().all(|n| *n == 0));
 }
 
+/// **What a stranger leaves here is in nobody's way** (Lean `room_for_more`). The least orders there are, as many as anybody likes to send, and none ever taken out: whoever brings more has a place in
+/// the batch, and what a receiver is shown does not grow by what lies here.
+#[test]
+fn nobody_shuts_a_market_with_dust() {
+    let m = Market { facility: None, ..two_goods() };
+    let of = |owner: [u8; 32], batch: u64, sell: bool, limit: u64, lots: u64| {
+        let t = Terms { market: m.id(), batch, pad: 7, limit, lots, sell, basket: (0, 0), holder: owner, owner, salt_money: [1; 24], salt_goods: [2; 24] };
+        let (asset, span, amount) = m.collateral(&t).unwrap();
+        (t, Deposit { batch, asset, span, amount, owner, tag: t.tag(), salt: [3; 24] })
+    };
+    let who = |n: u32| -> [u8; 32] { std::array::from_fn(|i| n.to_le_bytes().get(i).copied().unwrap_or(0)) };
+    // A step of the account as a receiver has it, who is shown a part of the state and has the commitment alone.
+    let follows = |before: &State, after: &State, names: &[Hash], step: &dyn Fn(&mut State)| {
+        let shown = before.part(names, after).to_bytes();
+        let mut part = State::from_bytes(&m, &shown).unwrap();
+        assert_eq!(part.committed(), before.committed());
+        step(&mut part);
+        assert_eq!(part.committed(), after.committed());
+        shown.len()
+    };
+    let (mut s, mut most, mut lies) = (State::default(), 0, 0);
+    for batch in 0..6u64 {
+        let now = 100 * batch;
+        for i in 0..2 * MOST_WAITING as u32 {
+            // A lot at the lowest price, of money and of goods in turn.
+            let (_, d) = of(who(1 + i + 10_000 * batch as u32), batch, i % 2 == 0, 1, 1);
+            s.pay_in(&m, now, d, None).unwrap();
+        }
+        let (_, dust) = of(who(999_999), batch, false, 1, 1);
+        assert_eq!(s.pay_in(&m, now, dust, None), Err(ClearingError::NoRoom));
+        let mut opened = BTreeMap::new();
+        for (i, sell) in [(0, false), (1, true)] {
+            let (t, d) = of(who(5_000_000 + 2 * batch as u32 + i), batch, sell, 2, 3);
+            let before = s.clone();
+            let name = s.pay_in(&m, now, d, None).unwrap();
+            most = most.max(follows(&before, &s, &[name], &|x| drop(x.pay_in(&m, now, d, None).unwrap())));
+            assert_eq!(s.waiting(batch).count(), 2 * MOST_WAITING);
+            opened.insert(name, t);
+        }
+        // Whoever made room is over, with all it brought, at once.
+        let passed: Vec<Hash> = s.entries().filter(|(_, e)| e.stage == Stage::Passed && e.deposit.batch == batch).map(|(n, _)| *n).collect();
+        assert_eq!(passed.len(), 2);
+        passed.iter().for_each(|n| assert_eq!(s.clone().leave(&m, now, &[*n]).unwrap().1, s.entry(n).unwrap().deposit.held(&m).unwrap()));
+        // The two who meant it trade with each other; the rest is passed over here, and nobody comes for it.
+        let (r, before) = (s.clear(&m, batch, &opened).unwrap(), s.clone());
+        assert!(r.listed.iter().any(|l| !l.terms.sell && l.fill == 3));
+        s.resolve(&m, now + 100, &r).unwrap();
+        follows(&before, &s, &[], &|x| drop(x.resolve(&m, now + 100, &r).unwrap()));
+        lies = s.entries().count();
+        let mine = *opened.keys().next().unwrap();
+        let before = s.clone();
+        s.leave(&m, now + 100, &[mine]).unwrap();
+        assert!(follows(&before, &s, &[mine], &|x| drop(x.leave(&m, now + 100, &[mine]).unwrap())) < 1_500);
+    }
+    assert!(lies > 3_000 && most < 170 * (2 * MOST_WAITING + 10) + 2_000, "{lies} lie here, and {most} bytes were shown");
+    assert_eq!(State::from_bytes(&m, &s.to_bytes()).map(|x| x.committed()), Some(s.committed()));
+    // A part does not say of what it does not show that it is not there.
+    let lying = *s.entries().next().unwrap().0;
+    let mut part = s.part(&[], &s);
+    assert_eq!(part.leave(&m, 10_000, &[lying]), Err(ClearingError::Unseen));
+}
+
 /// Lean `bundle_enters_in_parts`: a deposit of two goods waits when both are there. Until then it is in no batch, and its owner takes out what came.
 #[test]
 fn a_bundle_comes_good_by_good() {
@@ -439,7 +501,7 @@ fn a_bundle_comes_good_by_good() {
     let d = deposit(&t, m.collateral(&t).unwrap());
     let mut s = State::default();
     let name = s.pay_in(&m, 1, d, Some(21)).unwrap();
-    assert_eq!((s.waiting(0).count(), s.entries()[&name].stage.clone()), (0, Stage::Paying(vec![(21, 10)])));
+    assert_eq!((s.waiting(0).count(), s.entry(&name).unwrap().stage.clone()), (0, Stage::Paying(vec![(21, 10)])));
     assert_eq!(State::from_bytes(&m, &s.to_bytes()), Some(s.clone()));
     assert_eq!(s.pay_in(&m, 1, d, Some(21)), Err(ClearingError::DuplicateDeposit));
     assert_eq!(s.pay_in(&m, 1, d, None), Err(ClearingError::DuplicateDeposit));
@@ -455,7 +517,7 @@ fn a_bundle_comes_good_by_good() {
     assert_eq!(s.leave_part(&m, 200, &[name], 20).unwrap().1, 10);
     assert!(s.leave_part(&m, 200, &[name], 20).is_err());
     assert_eq!(s.leave_part(&m, 200, &[name], 21).unwrap().1, 10);
-    assert!(s.entries().is_empty());
+    assert!(s.entries().next().is_none());
     // A deposit of more goods than the market has, or of money in a row, is none.
     for bad in [Deposit { span: 3, ..d }, Deposit { span: 0, ..d }, Deposit { asset: MONEY, ..d }, Deposit { asset: 9, span: 1, ..d }] {
         assert_eq!(s.pay_in(&m, 1, bad, None), Err(ClearingError::CollateralMismatch));
@@ -500,7 +562,7 @@ fn any_bundles_clear_without_a_venue() {
         opened.keys().for_each(|n| {
             let _ = h.leave(100, n);
         });
-        assert!(h.s.entries().is_empty() && h.port.values().all(|n| *n == 0));
+        assert!(h.s.entries().next().is_none() && h.port.values().all(|n| *n == 0));
     }
     assert!(sold > 50 && back > 50, "{sold} bundles sold, {back} lots back");
 }

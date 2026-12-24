@@ -80,7 +80,7 @@ structure Deposit where
   owner : Nat
   deriving DecidableEq, Repr
 
-/-- A deposit in the account: as it was paid in; not listed when its batch was resolved; or with the lots its order was filled by, the prices, and
+/-- A deposit in the account: as it was paid in; not listed when its batch was resolved, or gone from its batch for one with more; or with the lots its order was filled by, the prices, and
 the lots of each good that it sold and nobody took. -/
 inductive Entry where
   | waiting (d : Deposit)
@@ -154,6 +154,8 @@ def cross (M : Market) (c : WalrasianCert) (spare : Nat → Nat) : Nat → Int :
 inductive Step (M : Market) (now : Nat) : State → State → Prop
   | payIn (s : State) (d : Deposit) (early : now < M.closes d.batch) :
       Step M now s ⟨s.entries ++ [.waiting d], fun a => s.port a + own d a⟩
+  /-- One that waits leaves its batch, and is its owner's to take out at once. For whom a receiver lets it is `OpenStep.makeRoom`. -/
+  | makeRoom (s : State) (l r : List Entry) (d : Deposit) (there : s.entries = l ++ .waiting d :: r) : Step M now s ⟨l ++ .passed d :: r, s.port⟩
   | resolve (s : State) (b : Nat) (c : WalrasianCert) (after : List Entry) (os : List UnimodularOrder) (spare : Nat → Nat)
       (closed : M.closes b ≤ now) (intime : now < M.deadline b) (fills : Fills M b c.prices s.entries after os c.alloc spare)
       (valid : CertValid M.K os (fun _ => 0) M.facility c) (left : ∀ k < M.K, spare k ≤ c.disposal k) :
@@ -500,6 +502,16 @@ theorem Step.sound {M : Market} {now : Nat} {s t : State} (h : Step M now s t) (
       · exact g.good e he
       · rw [List.mem_singleton.1 he]; trivial
     · simp only [claims_append, claims, Entry.claim, g.covered]; omega
+  | makeRoom l r d there =>
+    refine ⟨fun e he => ?_, fun a => ?_⟩
+    · rcases List.mem_append.1 he with he | he
+      · exact g.good e (there ▸ List.mem_append_left _ he)
+      · rcases List.mem_cons.1 he with rfl | he
+        · trivial
+        · exact g.good e (there ▸ List.mem_append_right _ (List.mem_cons_of_mem _ he))
+    · have := g.covered a
+      rw [there] at this
+      simpa only [claims_append, claims, Entry.claim] using this
   | resolve b c after os spare _ _ fills valid _ =>
     exact ⟨fills_good valid.pricesNonNeg fills valid.ordersOk g.good, fun a => by
       rw [fills_claims fills, cross_is_a_fair_trade valid]; exact congrArg (· + _) (g.covered a)⟩

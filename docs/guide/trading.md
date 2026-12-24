@@ -40,7 +40,11 @@ Post JSON to `/market` with an `act`. It answers when the batch is certified. Ev
 
 **Liquidity of your own.** The concentrated pool trades against ranges: liquidity between two prices, each of which is somebody's. While the price is in yours, you earn a part of the fee of every order, by your part of the liquidity there. Ask `/markets/quote` with `{"venue": "range", "lower": …, "upper": …, "lamports": …, "tokens": …, "slack": 100}` how much liquidity the two amounts make while the price moves by no more than a hundredth, and sign a `mint_range` for it. The prices are square roots in Q64.64, in decimal. What the range does not need is owed to it. To take it out, sign a `burn_range`, and when that is in a batch a `collect_range` for the amounts that `GET /markets` then shows as `owed`. A `burn_range` of no liquidity sets the fees aside alone. You can leave at any time. What you get back is another mix than you put in when the price has moved, and can be worth less than what you put in. When nobody's range is at the price, the pool takes no orders until somebody makes one there.
 
-**The hall** takes orders for a few slots and is resolved in the first batch after. Its answer in `GET /markets` has the prices, every order with what it got, and the certificate that no lower prices clear. The web app checks that certificate in the browser (`dreggference/web/src/chain.ts`). An order that you post as a `basket` is public from the moment it is paid for. What yours came to waits in the hall until you `collect` it.
+The pool has room for 256 ranges. When all places are taken, a range that is worth more at the price than the least of them takes that one's place, and the quote says over how much that is. If it happens to yours, all it came to and its fees are `owed` to it at once, as if you had taken it out, and it no longer earns: `collect_range` pays it. Nothing is lost, however long you leave it.
+
+**The hall** takes orders for a few slots and is resolved in the first batch after. Its answer in `GET /markets` has the prices, every order with what it got, and the certificate that no lower prices clear. The web app checks that certificate in the browser (`dreggference/web/src/chain.ts`). An order that you post as a `basket` is public from the moment it is paid for. What yours came to waits in the hall until you `collect` it, for as long as you like.
+
+A batch of the hall takes 256 orders that buy and 256 that sell. When its side is full, an order that holds more (money, or goods) takes the place of the one that holds least. That one is passed over: `ended` in `GET /markets` has it with all it brought, and you `collect` it at once. The halls of the markets of claims work the same way.
 
 **Sell a bundle.** `{"act": "basket", "sell": true, "basket": [0, 2], "lots": 3, "signatures": [a, b, c], …}` offers three bundles of the first three goods. You have each good in an account of its own, whose number is the good's `asset` in `GET /markets`, and each account pays in by a transaction of its own: so there are three signatures. What is not sold comes back when you `collect`.
 
@@ -52,10 +56,10 @@ Post JSON to `/market` with an `act`. It answers when the batch is certified. Ev
 |---|---|
 | Orders at one venue in a batch | 64 |
 | Books with an offer in them | 64 |
-| Ranges of the concentrated pool, the house's among them | 256 |
-| Orders in the hall, with those that nobody has collected | 512 |
+| Ranges with liquidity in the concentrated pool, the house's among them | 256 |
+| Orders of one side in a batch of a hall | 256 |
 
-What you leave in the hall takes a place from others, so collect it.
+Where ranges or orders fill their places, the ones that bring most have them. What is over and not collected takes no place.
 
 ## A whole trade
 

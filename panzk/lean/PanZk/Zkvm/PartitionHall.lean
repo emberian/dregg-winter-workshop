@@ -63,6 +63,9 @@ inductive Step (R : MarketRule.Seen) (now : Nat) : State Ω → State Ω → Pro
   | payIn (s : State Ω) (d : BasketMarket.Deposit) (after : List Note) (early : now < B.book.closes d.batch) (open_ : s.outcome = none)
       (legs : ∀ n ∈ after, n.leg < M.K) (burnt : ∀ i < M.K, (supply after i : Int) + BasketMarket.own d (B.book.goods i) = supply s.notes i) :
       Step R now s ⟨after, s.kept, s.sets, s.hoard, s.outcome, ⟨s.hall.entries ++ [.waiting d], fun a => s.hall.port a + BasketMarket.own d a⟩⟩
+  /-- One that waits makes room for one with more (`BasketMarket.room_for_more`). It has what it paid in, and leaves when its owner likes. -/
+  | makeRoom (s : State Ω) (l r : List BasketMarket.Entry) (d : BasketMarket.Deposit) (there : s.hall.entries = l ++ .waiting d :: r) :
+      Step R now s ⟨s.notes, s.kept, s.sets, s.hoard, s.outcome, ⟨l ++ .passed d :: r, s.hall.port⟩⟩
   /-- A batch is resolved, with `c.venueSets` lots of sets made, or taken back when below zero. -/
   | resolve (s : State Ω) (b : Nat) (c : WalrasianCert) (after : List BasketMarket.Entry) (os : List UnimodularOrder) (spare : Nat → Nat)
       (closed : B.book.closes b ≤ now) (intime : now < B.book.deadline b) (open_ : s.outcome = none)
@@ -195,6 +198,7 @@ theorem Step.sound {now : Nat} {s t : State Ω} (h : Step B R now s t) (g : Soun
     have h₃ := hall_nonneg hall (B.book.goods i)
     simp only [supply_append, supply_units, ite_eq_left hi, State.inHall] at h₃ ⊢
     omega
+  | makeRoom l r d there => exact ⟨(BasketMarket.Step.makeRoom (M := B.book) (now := now) s.hall l r d there).sound g.hall, g.market⟩
   | resolve b c after os spare closed intime open_ fills valid left inside =>
     have hall := (BasketMarket.Step.resolve (M := B.book) s.hall b c after os spare closed intime fills valid left).sound g.hall
     refine ⟨hall, ?_⟩

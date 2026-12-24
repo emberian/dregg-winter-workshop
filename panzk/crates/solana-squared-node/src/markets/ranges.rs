@@ -2,8 +2,9 @@
 //! The ranges of the concentrated pool: what the house begins with, the acts of whoever makes one or takes one out, their bytes, and what a node tells of
 //! them. The rule is [`fission_clmm::ranges`](panzk_zkvm::solana_squared::fission_clmm::ranges)'s.
 
+use panzk_unimodular_clearing::aside::Aside;
 use panzk_zkvm::solana_squared::fission_clmm::ranges::{
-    Act, MOST_RANGES, OrdersLeg, Range, RangeLeg, Ranged, Wanted, amounts, liquidity_for, ticket,
+    Act, MOST_LIQUIDITY, MOST_RANGES, OrdersLeg, Range, RangeLeg, Ranged, Wanted, amounts, liquidity_for, ticket,
 };
 
 use super::*;
@@ -68,6 +69,9 @@ pub fn write(w: &mut BinWriter, s: &Ranged) {
         [x.lower, x.upper, x.seen].into_iter().for_each(|p| write_root(w, p));
         [x.liquidity, x.owed[0], x.owed[1], x.acts].into_iter().for_each(|n| w.u64(n));
     }
+    let mut over = vec![];
+    s.over.write(&mut over);
+    w.bytes(&over);
     w.u64(s.next);
 }
 
@@ -78,7 +82,10 @@ pub fn read(r: &mut BinReader<'_>) -> Option<Ranged> {
         Some(Range { id, owner, lower, upper, seen, liquidity: r.u64()?, owed: [r.u64()?, r.u64()?], acts: r.u64()? })
     };
     let n = r.u32().filter(|n| *n as usize <= MOST_RANGES)?;
-    Some(Ranged { pool, grown, ranges: (0..n).map(|_| one(r)).collect::<Option<_>>()?, next: r.u64()? })
+    let ranges = (0..n).map(|_| one(r)).collect::<Option<_>>()?;
+    let mut b = r.slice(MOST)?;
+    let over = Aside::read(&mut b).filter(|_| b.is_empty())?;
+    Some(Ranged { pool, grown, ranges, over, next: r.u64()? })
 }
 
 /// What a leg of orders has beside its proof.
@@ -181,7 +188,7 @@ impl Work {
         let (after, gains) = before.act(&act)?;
         let told = match &act {
             Act::Mint { .. } => json!({ "range": dec(before.next), "owed": owed(after.ranges.last().ok_or("a range")?) }),
-            Act::Burn { id, .. } => json!({ "range": dec(*id), "owed": owed(after.range(*id).ok_or("no such range")?) }),
+            Act::Burn { id, .. } => json!({ "range": dec(*id), "owed": after.range(*id).map_or(pair([0; 2]), owed) }),
             Act::Collect { id, .. } => json!({ "range": dec(*id), "takes": { "lamports": dec(gains[0].unsigned_abs()), "tokens": dec(gains[1].unsigned_abs()) } }),
         };
         let (mut legs, mut proofs, mut fee) = (vec![], vec![], 0);
@@ -194,7 +201,7 @@ impl Work {
         // The account of whoever pays is named first, and the one that is paid last.
         let mine = if matches!(act, Act::Collect { .. }) { 0 } else { legs.len() };
         legs.insert(mine, leg(e.clmm, after.commitment(), gains[0], (e.asset, gains[1]), Auth::Claimed));
-        proofs.insert(mine, Proof::ClmmRange(Box::new(RangeLeg { key: e.clmm_key, before, act })));
+        proofs.insert(mine, Proof::ClmmRange(Box::new(RangeLeg::new(e.clmm_key, &before, &after, act))));
         self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)?;
         m.clmm = after;
         Ok(told)
@@ -218,7 +225,7 @@ pub fn view(e: &MarketsEnv, s: &Ranged) -> Value {
         json!({ "id": dec(r.id), "owner": hex::encode(r.owner), "house": r.owner == e.house, "lower": r.lower.to_string(), "upper": r.upper.to_string(),
             "liquidity": dec(r.liquidity), "is": pair(is), "due": pair(due), "owed": owed(r), "acts": dec(r.acts) })
     };
-    s.ranges.iter().map(one).collect()
+    s.all().map(one).collect()
 }
 
 /// The most liquidity between two prices that `most` pays for while the price is no further than `slack` parts of 10,000 from where it is, and what it
@@ -232,7 +239,8 @@ pub fn quote(s: &Ranged, lower: &str, upper: &str, most: [&str; 2], slack: u32) 
     }
     // The higher the price the more lamports, and the lower the more tokens: so the two ends say it for all between.
     let ends = [now - now / PARTS * u128::from(slack), now + now / PARTS * u128::from(slack)];
-    let liquidity = ends.map(|p| liquidity_for(lower, upper, p, most)).into_iter().min().unwrap_or(0);
+    let liquidity = ends.map(|p| liquidity_for(lower, upper, p, most)).into_iter().min().unwrap_or(0).min(MOST_LIQUIDITY - 1);
     let takes = amounts(liquidity, lower, upper, now, true).filter(|_| liquidity != 0).ok_or("these amounts make no range there: one with the price in it takes both")?;
+    s.makes_room(&Wanted { owner: [0; 32], lower, upper, liquidity })?;
     Ok(json!({ "liquidity": dec(liquidity), "takes": pair(takes), "in": lower <= now && now < upper }))
 }

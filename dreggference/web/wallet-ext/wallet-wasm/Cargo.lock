@@ -1012,6 +1012,7 @@ dependencies = [
 name = "panzk-unimodular-clearing"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "dreggference-wire",
  "dsig-field",
 ]

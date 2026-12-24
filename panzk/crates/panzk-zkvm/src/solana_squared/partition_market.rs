@@ -67,7 +67,7 @@ pub struct State {
 impl State {
     pub fn commitment(&self) -> Digest {
         let view: Vec<u8> = self.view.commitment().iter().flat_map(|w| w.to_le_bytes()).collect();
-        wide(&short(&digest50(b"solana-squared.partition/v1", &[&view, &self.numbers(), &self.hall.as_ref().map_or(vec![], Hall::to_bytes)])))
+        wide(&short(&digest50(b"solana-squared.partition/v1", &[&view, &self.numbers(), &self.hall.as_ref().map_or(vec![], Hall::committed)])))
     }
 }
 
@@ -521,7 +521,7 @@ impl Market {
         }
         // Those that wait have their orders here, and nothing else does.
         if let Some(h) = &after.state.hall {
-            after.opened.retain(|n, _| h.book.entries().get(n).is_some_and(|e| e.stage == Stage::Waiting));
+            after.opened.retain(|n, _| h.book.entry(n).is_some_and(|e| e.stage == Stage::Waiting));
         }
         let epoch = self.key.epoch(slot);
         let mut blocks: Vec<Block> = closing(LADDER.levels, self.state.view.nullifiers.epoch(), epoch);
@@ -544,7 +544,13 @@ impl Market {
         after.leaves.extend(made);
         after.state.view.close();
         let part = View { nullifiers: self.state.view.nullifiers.prune(&blocks), ..self.state.view.clone() };
-        let leg = MarketLeg { key: self.key.clone(), before: State { view: part, ..self.state.clone() }, action, routed };
+        let name = match &action {
+            Move::Bid { deposit, .. } | Move::Offer { deposit, .. } => partition_hall::market(&self.key).map(|m| deposit.commitment(&m)),
+            Move::Take { name, .. } => Some(*name),
+            _ => None,
+        };
+        let hall = self.state.hall.as_ref().zip(after.state.hall.as_ref()).map(|(h, after)| h.part(name, after));
+        let leg = MarketLeg { key: self.key.clone(), before: State { view: part, sets: self.state.sets, outcome: self.state.outcome, hall }, action, routed };
         Ok(Made { leg, after, moved })
     }
 }

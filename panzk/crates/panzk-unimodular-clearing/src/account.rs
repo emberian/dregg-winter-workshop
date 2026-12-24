@@ -10,6 +10,10 @@
 //! beside its money they come one at a time ([`Stage::Paying`]). When somebody wants one good of a bundle and nobody the other, the other has no price, and
 //! its sellers have it back beside the bundle's ([`shared_back`], Lean `a_cleared_batch_resolves`).
 //!
+//! **Room.** A batch takes [`MOST_WAITING`] orders that hold money and as many that hold goods. When they are there, one with more in it takes the place of the one with the least, which
+//! leaves as one that was passed over (Lean `room_for_more`). And what is over is kept aside, under one root, for as long as its owner lets it lie: it is in the way of no order, and a leg
+//! that has nothing to do with it does not show it. So nobody closes a market by orders that are worth nothing, or that nobody takes out.
+//!
 //! So who lists the orders decides which take part, and nothing else. What the account holds is what its deposits may take out, whoever that
 //! is (Lean `port_is_claims`).
 
@@ -17,6 +21,7 @@ use std::collections::BTreeMap;
 
 use dreggference_wire::pool5::DrgPool5Note;
 
+use crate::aside::{Aside, Thing, Unseen};
 use crate::bind::{Terms, hash};
 use crate::order::OrderShape;
 use crate::solver::solve_unimodular_equilibrium;
@@ -31,6 +36,9 @@ pub type Asset = u64;
 
 /// Amounts are below this.
 pub const LIMIT: u64 = 1 << 62;
+
+/// Orders of one side that wait for a batch at once. A leg that pays one in shows them all, and whoever makes the batch solves for them.
+pub const MOST_WAITING: usize = 256;
 
 /// What an account is under (Lean `Market`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,7 +148,7 @@ impl Market {
         let amount = |n: i128| u64::try_from(n).ok().filter(|n| *n < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds);
         let money = amount(price.checked_mul(gained).and_then(|p| had.checked_sub(p)).ok_or(ClearingError::ArithmeticOutOfBounds)?)?;
         let lots = |b: &u64| amount(self.lot as i128 * (fill as i128 + *b as i128));
-        let goods = self.goods[l..=r].iter().zip(back).map(|(g, b)| Ok((*g, lots(b)?))).collect::<Result<Vec<_>, _>>()?;
+        let goods = self.goods[l..=r].iter().zip(back).map(|(g, b)| Ok((*g, lots(b)?))).collect::<Result<Vec<_>, ClearingError>>()?;
         Ok(std::iter::once((self.money, money)).chain(goods).filter(|x| x.1 != 0).collect())
     }
 }
@@ -254,75 +262,149 @@ pub fn shared_back(listed: &[(bool, (u8, u8), u64, u64)], left: &[u64], sets: i6
     left.iter().all(|n| *n == 0).then_some(back)
 }
 
-/// The deposits in the account, by commitment (Lean `State.entries`). What the account holds of each asset is its port in the ledger.
+impl Thing for Entry {
+    fn write(&self, out: &mut Vec<u8>) {
+        let Entry { deposit: d, stage } = self;
+        out.extend([&d.owner[..], &d.tag, &d.salt].concat());
+        [d.batch, d.asset, d.span.into(), d.amount].iter().for_each(|w| out.extend(w.to_le_bytes()));
+        let (kind, owed) = match stage {
+            Stage::Waiting => (0u64, &[][..]),
+            Stage::Passed => (1, &[][..]),
+            Stage::Filled(owed) => (2, &owed[..]),
+            Stage::Paying(came) => (3, &came[..]),
+        };
+        [kind, owed.len() as u64].iter().chain(owed.iter().flat_map(|(a, n)| [a, n])).for_each(|w| out.extend(w.to_le_bytes()));
+    }
+
+    fn read(b: &mut &[u8]) -> Option<Self> {
+        let (owner, tag, salt) = (take(b)?, take(b)?, take(b)?);
+        let deposit = Deposit { batch: word(b)?, asset: word(b)?, span: word(b)?.try_into().ok()?, amount: word(b)?, owner, tag, salt };
+        let (kind, owed) = (word(b)?, word(b)?);
+        let owed = (0..owed).map(|_| Some((word(b)?, word(b)?))).collect::<Option<Vec<_>>>()?;
+        let stage = match (kind, owed.is_empty()) {
+            (0, true) => Stage::Waiting,
+            (1, true) => Stage::Passed,
+            (2, _) => Stage::Filled(owed),
+            (3, false) => Stage::Paying(owed),
+            _ => return None,
+        };
+        Some(Entry { deposit, stage })
+    }
+}
+
+fn take<const N: usize>(b: &mut &[u8]) -> Option<[u8; N]> {
+    let (x, rest) = b.split_first_chunk()?;
+    *b = rest;
+    Some(*x)
+}
+
+fn word(b: &mut &[u8]) -> Option<u64> {
+    take::<8>(b).map(u64::from_le_bytes)
+}
+
+impl From<Unseen> for ClearingError {
+    fn from(_: Unseen) -> Self {
+        ClearingError::Unseen
+    }
+}
+
+/// The deposits in the account, by commitment (Lean `State.entries`): those that wait for their batches, and the others aside. What the account holds of each asset is its port in the ledger.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
-    entries: BTreeMap<Hash, Entry>,
+    waiting: BTreeMap<Hash, Entry>,
+    /// Filled, passed over, or not whole yet.
+    others: Aside<Entry>,
 }
 
 impl State {
-    pub fn entries(&self) -> &BTreeMap<Hash, Entry> {
-        &self.entries
+    /// All deposits that are here.
+    pub fn entries(&self) -> impl Iterator<Item = (&Hash, &Entry)> + Clone {
+        self.waiting.iter().chain(self.others.iter())
+    }
+
+    /// The deposit with this name, if it is here.
+    pub fn entry(&self, name: &Hash) -> Option<&Entry> {
+        self.waiting.get(name).or_else(|| self.others.get(name).ok().flatten())
     }
 
     pub fn waits(&self, deposit: &Hash, batch: u64) -> bool {
-        self.entries.get(deposit).is_some_and(|e| e.stage == Stage::Waiting && e.deposit.batch == batch)
+        self.waiting.get(deposit).is_some_and(|e| e.deposit.batch == batch)
     }
 
     /// The deposits that wait for batch `b`, by rising commitments.
     pub fn waiting(&self, b: u64) -> impl Iterator<Item = &Hash> {
-        self.entries.iter().filter(move |(_, e)| e.stage == Stage::Waiting && e.deposit.batch == b).map(|(name, _)| name)
+        self.waiting.iter().filter(move |(_, e)| e.deposit.batch == b).map(|(name, _)| name)
     }
 
-    /// Everything the state is, for its commitment.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = (self.entries.len() as u64).to_le_bytes().to_vec();
-        for (name, Entry { deposit: d, stage }) in &self.entries {
-            out.extend([name, &d.owner, &d.tag].iter().flat_map(|h| h.iter()));
-            out.extend(d.salt);
-            [d.batch, d.asset, d.span.into(), d.amount].iter().for_each(|w| out.extend(w.to_le_bytes()));
-            let (kind, owed) = match stage {
-                Stage::Waiting => (0u64, &[][..]),
-                Stage::Passed => (1, &[][..]),
-                Stage::Filled(owed) => (2, &owed[..]),
-                Stage::Paying(came) => (3, &came[..]),
-            };
-            [kind, owed.len() as u64].iter().chain(owed.iter().flat_map(|(a, n)| [a, n])).for_each(|w| out.extend(w.to_le_bytes()));
+    fn write_waiting(&self, out: &mut Vec<u8>) {
+        out.extend((self.waiting.len() as u64).to_le_bytes());
+        for (name, e) in &self.waiting {
+            out.extend(name);
+            e.write(out);
         }
+    }
+
+    /// What the state's commitment is of: the deposits that wait, and the root of the others.
+    pub fn committed(&self) -> Vec<u8> {
+        let mut out = vec![];
+        self.write_waiting(&mut out);
+        out.extend(self.others.root());
+        out
+    }
+
+    /// What a receiver is shown of this state, to follow it to `after` by a move of the deposits `names`: all that wait, and of the others those that the move is about.
+    pub fn part(&self, names: &[Hash], after: &State) -> State {
+        State { waiting: self.waiting.clone(), others: self.others.part(names.iter().copied(), &after.others) }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![];
+        self.write_waiting(&mut out);
+        self.others.write(&mut out);
         out
     }
 
     /// Read [`Self::to_bytes`]. Each deposit is under its own name.
     pub fn from_bytes(market: &Market, mut b: &[u8]) -> Option<Self> {
-        fn take<const N: usize>(b: &mut &[u8]) -> Option<[u8; N]> {
-            let (x, rest) = b.split_first_chunk()?;
-            *b = rest;
-            Some(*x)
-        }
-        let word = |b: &mut &[u8]| take::<8>(b).map(u64::from_le_bytes);
-        let (n, mut entries) = (word(&mut b)?, BTreeMap::new());
-        for _ in 0..n {
-            let (name, owner, tag, salt) = (take::<32>(&mut b)?, take(&mut b)?, take(&mut b)?, take(&mut b)?);
-            let deposit = Deposit { batch: word(&mut b)?, asset: word(&mut b)?, span: word(&mut b)?.try_into().ok()?, amount: word(&mut b)?, owner, tag, salt };
-            let (kind, owed) = (word(&mut b)?, word(&mut b)?);
-            let owed = (0..owed).map(|_| Some((word(&mut b)?, word(&mut b)?))).collect::<Option<Vec<_>>>()?;
-            let stage = match (kind, owed.is_empty()) {
-                (0, true) => Stage::Waiting,
-                (1, true) => Stage::Passed,
-                (2, _) => Stage::Filled(owed),
-                (3, false) => Stage::Paying(owed),
-                _ => return None,
-            };
-            if deposit.commitment(market) != name || entries.last_key_value().is_some_and(|(last, _)| *last >= name) {
+        let b = &mut b;
+        let mut waiting = BTreeMap::new();
+        for _ in 0..word(b)? {
+            let name = take(b)?;
+            if waiting.last_key_value().is_some_and(|(last, _)| *last >= name) {
                 return None;
             }
-            entries.insert(name, Entry { deposit, stage });
+            waiting.insert(name, Entry::read(b)?);
         }
-        b.is_empty().then_some(State { entries })
+        let s = State { waiting, others: Aside::read(b)? };
+        let placed = s.waiting.values().all(|e| e.stage == Stage::Waiting) && s.others.iter().all(|(n, e)| e.stage != Stage::Waiting && !s.waiting.contains_key(n));
+        (b.is_empty() && placed && s.entries().all(|(n, e)| e.deposit.commitment(market) == *n)).then_some(s)
+    }
+
+    /// Let `d` wait for its batch, under its name. Where [`MOST_WAITING`] of its side do, the one with the least in it makes room if `d` has more: it is over, as one that was passed over (Lean
+    /// `enter`).
+    fn seat(&mut self, market: &Market, name: Hash, d: Deposit) -> Result<(), ClearingError> {
+        let side = |x: &Deposit| (x.batch, x.asset == market.money);
+        let beside = || self.waiting.iter().filter(|(_, e)| side(&e.deposit) == side(&d));
+        if beside().count() >= MOST_WAITING {
+            let least = beside().min_by_key(|(n, e)| (e.deposit.amount, **n)).map(|(n, e)| (*n, e.deposit));
+            let (out, deposit) = least.filter(|(_, x)| x.amount < d.amount).ok_or(ClearingError::NoRoom)?;
+            self.others.put(out, Entry { deposit, stage: Stage::Passed })?;
+            self.waiting.remove(&out);
+        }
+        self.waiting.insert(name, Entry { deposit: d, stage: Stage::Waiting });
+        Ok(())
+    }
+
+    /// What there is under `name`, taken out.
+    fn out(&mut self, name: &Hash) -> Result<Entry, ClearingError> {
+        match self.waiting.remove(name) {
+            Some(e) => Ok(e),
+            None => self.others.take(name)?.ok_or(ClearingError::NoSuchDeposit),
+        }
     }
 
     /// Lean `Step.payIn`: the deposit's name. With `only`, the part of it that is of that asset (`PartStep.begin`, `more`, `enter`): it waits when all are
-    /// there. The caller sees to it that the account is paid.
+    /// there. The caller sees to it that the account is paid. The state is as it was when it is refused.
     pub fn pay_in(&mut self, market: &Market, now: u64, d: Deposit, only: Option<Asset>) -> Result<Hash, ClearingError> {
         market.validate()?;
         if market.window(d.batch).is_none_or(|(closes, _)| now >= closes) {
@@ -330,10 +412,10 @@ impl State {
         }
         let held = d.held(market).filter(|_| d.amount != 0 && d.amount < LIMIT).ok_or(ClearingError::CollateralMismatch)?;
         let name = d.commitment(market);
-        let mut came = match self.entries.get(&name).map(|e| &e.stage) {
-            None => vec![],
+        let mut came = match self.others.get(&name)?.map(|e| &e.stage) {
+            None if !self.waiting.contains_key(&name) => vec![],
             Some(Stage::Paying(came)) => came.clone(),
-            Some(_) => return Err(ClearingError::DuplicateDeposit),
+            _ => return Err(ClearingError::DuplicateDeposit),
         };
         let part: Vec<_> = held.iter().filter(|h| only.is_none_or(|a| h.0 == a)).copied().collect();
         if part.is_empty() {
@@ -343,8 +425,14 @@ impl State {
             return Err(ClearingError::DuplicateDeposit);
         }
         came.extend(part);
-        let stage = if came.len() == held.len() { Stage::Waiting } else { Stage::Paying(came) };
-        self.entries.insert(name, Entry { deposit: d, stage });
+        let mut s = self.clone();
+        if came.len() == held.len() {
+            s.others.take(&name)?;
+            s.seat(market, name, d)?;
+        } else {
+            s.others.put(name, Entry { deposit: d, stage: Stage::Paying(came) })?;
+        }
+        *self = s;
         Ok(name)
     }
 
@@ -357,7 +445,7 @@ impl State {
                 if last.replace(*deposit).is_some_and(|l| l >= *deposit) || !self.waits(deposit, batch) {
                     return Err(ClearingError::NoSuchDeposit);
                 }
-                market.backs(&self.entries[deposit].deposit, terms)?;
+                market.backs(&self.waiting[deposit].deposit, terms)?;
                 market.order(terms)
             })
             .collect()
@@ -387,14 +475,17 @@ impl State {
         let back = shared_back(&r.sales(), &r.left, r.sets).ok_or(ClearingError::InvalidDimensions)?;
         let owed = r.listed.iter().zip(&back).map(|(l, b)| market.owed(&l.terms, l.fill, &r.prices, b)).collect::<Result<Vec<_>, _>>()?;
         let cross = cross(market, r)?;
-        for e in self.entries.values_mut().filter(|e| e.stage == Stage::Waiting && e.deposit.batch == r.batch) {
-            e.stage = Stage::Passed;
+        let mut s = self.clone();
+        let mut filled: BTreeMap<Hash, Vec<(Asset, u64)>> = r.listed.iter().map(|l| l.deposit).zip(owed).collect();
+        for name in self.waiting(r.batch) {
+            let Entry { deposit, .. } = s.out(name)?;
+            let stage = filled.remove(name).map_or(Stage::Passed, Stage::Filled);
+            // One that comes to nothing has nothing to wait for.
+            if !matches!(&stage, Stage::Filled(owed) if owed.is_empty()) {
+                s.others.put(*name, Entry { deposit, stage })?;
+            }
         }
-        for (l, owed) in r.listed.iter().zip(owed) {
-            self.entries.get_mut(&l.deposit).expect("a listed deposit").stage = Stage::Filled(owed);
-        }
-        // One that comes to nothing has nothing to wait for.
-        self.entries.retain(|_, e| !matches!(&e.stage, Stage::Filled(owed) if owed.is_empty()));
+        *self = s;
         Ok(cross)
     }
 
@@ -404,7 +495,7 @@ impl State {
         let mut out: BTreeMap<Asset, u64> = BTreeMap::new();
         let mut owner = None;
         for name in names {
-            let Entry { deposit: d, stage } = left.entries.remove(name).ok_or(ClearingError::NoSuchDeposit)?;
+            let Entry { deposit: d, stage } = left.out(name)?;
             let dead = market.window(d.batch).is_some_and(|(_, dead)| now >= dead);
             let takes = match stage {
                 Stage::Filled(owed) | Stage::Paying(owed) => owed,
@@ -430,16 +521,15 @@ impl State {
         let (owner, all) = self.clone().leave(market, now, names)?;
         let amount = all.iter().find(|x| x.0 == asset).ok_or(ClearingError::NoSuchDeposit)?.1;
         for name in names {
-            let e = left.entries.get_mut(name).ok_or(ClearingError::NoSuchDeposit)?;
-            let mut rest = match &e.stage {
-                Stage::Filled(owed) | Stage::Paying(owed) => owed.clone(),
-                Stage::Passed | Stage::Waiting => e.deposit.held(market).ok_or(ClearingError::CollateralMismatch)?,
+            let Entry { deposit, stage } = left.out(name)?;
+            let (paying, mut rest) = match stage {
+                Stage::Paying(came) => (true, came),
+                Stage::Filled(owed) => (false, owed),
+                Stage::Passed | Stage::Waiting => (false, deposit.held(market).ok_or(ClearingError::CollateralMismatch)?),
             };
             rest.retain(|x| x.0 != asset);
-            if rest.is_empty() {
-                left.entries.remove(name);
-            } else {
-                e.stage = if matches!(e.stage, Stage::Paying(_)) { Stage::Paying(rest) } else { Stage::Filled(rest) };
+            if !rest.is_empty() {
+                left.others.put(*name, Entry { deposit, stage: if paying { Stage::Paying(rest) } else { Stage::Filled(rest) } })?;
             }
         }
         *self = left;
@@ -449,7 +539,7 @@ impl State {
     /// What the deposits may take out (Lean `claims`): what the account must hold.
     pub fn claims(&self, market: &Market) -> BTreeMap<Asset, u128> {
         let mut all = BTreeMap::new();
-        for Entry { deposit: d, stage } in self.entries.values() {
+        for (_, Entry { deposit: d, stage }) in self.entries() {
             let claim = if let Stage::Filled(owed) | Stage::Paying(owed) = stage { owed.clone() } else { d.held(market).unwrap_or_default() };
             claim.iter().for_each(|(a, n)| *all.entry(*a).or_default() += *n as u128);
         }

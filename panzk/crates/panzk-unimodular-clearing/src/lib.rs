@@ -10,16 +10,19 @@
 //! * [`slots`]: a committee's admission of slots to a batch. A slot that names somebody else's deposit is never confirmed and displaces
 //!   nothing;
 //! * [`ticket`]: an order of a market without a committee, and what its owner signs;
-//! * [`account`]: the account that holds the deposits, resolves a batch by a certificate it checks, and pays.
+//! * [`account`]: the account that holds the deposits, resolves a batch by a certificate it checks, and pays;
+//! * [`aside`]: what is over and waits for its owner, under one root of a [`trie`], so that it is in nobody's way.
 #![forbid(unsafe_code)]
 
 pub mod account;
+pub mod aside;
 pub mod bind;
 pub mod order;
 pub mod range_ticket;
 pub mod slots;
 pub mod solver;
 pub mod ticket;
+pub mod trie;
 pub mod unimodular;
 
 /// 32-byte digest, note commitment or asset identifier.
@@ -76,6 +79,10 @@ pub enum ClearingError {
     DuplicateDeposit,
     /// No such deposit, or one of another batch, or that waits for nothing.
     NoSuchDeposit,
+    /// As many orders of its side wait for the batch as it takes, and none has less in it.
+    NoRoom,
+    /// The part of the account that is shown does not say.
+    Unseen,
     /// Before a batch closes, or from its deadline on; or a deposit after its batch closed.
     OutsideWindow,
     /// A deposit that still waits for its batch, or one of another owner than the first.

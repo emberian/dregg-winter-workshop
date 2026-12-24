@@ -18,8 +18,15 @@
 //! **Everybody can leave** at any time, whatever the others did: what the account holds covers every range at once, because each amount is
 //! rounded for the pool (Lean `every_range_leaves`, `Runs.good`). When the last range at the price leaves, the pool takes no orders until somebody
 //! makes one there.
+//!
+//! **Everybody can come in** who brings more than somebody who is there (Lean `a_place_for_more`). [`MOST_RANGES`] have liquidity at once. When they do, a new one that is worth more at the
+//! price than the least takes its place, and all that this one comes to is owed to it, with its fees, as if its owner had taken it out. What is worth something is measured in lamports: much liquidity
+//! between two prices that are close together, or far above the price, is worth nearly nothing. A range has at most [`MOST_LIQUIDITY`], so nobody uses up what the pool's sum has room for.
+//! Ranges without liquidity that are owed something are kept [`Aside`]: they are in nobody's way however long their owners leave them.
 
 use dsig_binfield::BinZkProfile;
+use panzk_unimodular_clearing::Hash;
+use panzk_unimodular_clearing::aside::{Aside, Thing};
 pub use panzk_unimodular_clearing::range_ticket::{self as ticket, Wanted};
 
 use super::super::operator::signed_by;
@@ -32,8 +39,10 @@ use crate::sem_vm::SemVmError;
 /// The fixed ticks at the ends of all prices (Lean `bottom`, `top`). A range is between them.
 pub const BOTTOM: u128 = 1;
 pub const TOP: u128 = PRICE_LIMIT - 1;
-/// Ranges a pool takes: each has two ticks at most, and a proof has a lane for a tick.
+/// Ranges with liquidity that a pool has at once: each has two ticks at most, and a proof has a lane for a tick.
 pub const MOST_RANGES: usize = 256;
+/// The liquidity of one range is below this, so that of all of them is below [`LIMIT`].
+pub const MOST_LIQUIDITY: u64 = LIMIT / MOST_RANGES as u64;
 const RANGES_TAG: Root = [u64::from_le_bytes(*b"clm-rngs"), 0, 0, 0];
 
 /// Liquidity between two square-root prices (Lean `Range`).
@@ -60,6 +69,26 @@ impl Range {
         let owner = std::array::from_fn(|i| u64::from_le_bytes(self.owner[8 * i..8 * i + 8].try_into().expect("8 bytes")));
         [owner, [self.id, self.liquidity, self.owed[0], self.owed[1]], [a, b, c, d], [e, f, self.acts, 0]]
     }
+}
+
+impl Thing for Range {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend(self.words().as_flattened().iter().flat_map(|w| w.to_le_bytes()));
+    }
+
+    fn read(b: &mut &[u8]) -> Option<Self> {
+        let (x, rest) = b.split_at_checked(128)?;
+        *b = rest;
+        let w = |i: usize| u64::from_le_bytes(x[8 * i..8 * i + 8].try_into().expect("8 bytes"));
+        let two = |i: usize| u128::from(w(i)) | u128::from(w(i + 1)) << 64;
+        let r = Range { id: w(4), owner: x[..32].try_into().expect("32 bytes"), lower: two(8), upper: two(10), liquidity: w(5), seen: two(12), owed: [w(6), w(7)], acts: w(14) };
+        (w(15) == 0).then_some(r)
+    }
+}
+
+/// What a range is kept under.
+fn name(id: u64) -> Hash {
+    std::array::from_fn(|i| if i < 8 { id.to_le_bytes()[i] } else { 0 })
 }
 
 /// `liquidity * grown / 2^64`, rounded down.
@@ -103,15 +132,12 @@ pub struct Ranged {
     pub pool: ClmmPool,
     /// Beside each tick, what a unit of liquidity earned while the price was between it and the next.
     pub grown: Vec<u128>,
-    /// By rising names.
+    /// Those with liquidity, by rising names.
     pub ranges: Vec<Range>,
+    /// Those without, which are owed something.
+    pub over: Aside<Range>,
     /// The next range's name.
     pub next: u64,
-}
-
-/// What a leg that moves no range knows of them.
-pub fn ranges_root(ranges: &[Range], next: u64) -> Root {
-    h(chain(&ranges.iter().flat_map(Range::words).collect::<Vec<_>>()), [next, ranges.len() as u64, 0, 0])
 }
 
 /// What is hashed beside the pool's own commitment, from the inside out.
@@ -167,11 +193,18 @@ impl Ranged {
     pub fn start(sqrt_price: u128) -> Option<Self> {
         let ticks = vec![Tick { sqrt_price: BOTTOM, net: 0 }, Tick { sqrt_price: TOP, net: 0 }];
         let pool = ClmmPool { reserves: Pool { lamports: 0, tokens: 0, fees: 0, withheld: 0 }, sqrt_price, liquidity: 0, tick: 0, ticks };
-        (BOTTOM..TOP).contains(&sqrt_price).then_some(Ranged { pool, grown: vec![0; 2], ranges: vec![], next: 0 })
+        (BOTTOM..TOP).contains(&sqrt_price).then_some(Ranged { pool, grown: vec![0; 2], ranges: vec![], over: Aside::default(), next: 0 })
+    }
+
+    /// What a leg that moves no range knows of them.
+    pub fn ranges_root(&self) -> Root {
+        let over: Vec<u64> = self.over.root().as_chunks().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
+        let there = h(chain(&self.ranges.iter().flat_map(Range::words).collect::<Vec<_>>()), [self.next, self.ranges.len() as u64, 0, 0]);
+        h(there, std::array::from_fn(|i| over[i]))
     }
 
     pub fn commitment(&self) -> Root {
-        commit(&self.pool, &self.grown, &ranges_root(&self.ranges, self.next))
+        commit(&self.pool, &self.grown, &self.ranges_root())
     }
 
     /// The way from the commitment down to the block that begins with the root of the price: through the ranges to the pool, and on by [`ClmmPool::SPOT`].
@@ -183,7 +216,7 @@ impl Ranged {
     /// The two sides of a digest that is on that way.
     pub fn sides(&self, x: &Root) -> Option<[Root; 2]> {
         let mut left = self.pool.commitment();
-        let above = beside(&self.grown, &ranges_root(&self.ranges, self.next)).into_iter().find_map(|right| {
+        let above = beside(&self.grown, &self.ranges_root()).into_iter().find_map(|right| {
             let both = [left, right];
             left = h(left, right);
             (left == *x).then_some(both)
@@ -196,7 +229,34 @@ impl Ranged {
     }
 
     pub fn range(&self, id: u64) -> Option<&Range> {
-        self.ranges.iter().find(|r| r.id == id)
+        self.ranges.iter().find(|r| r.id == id).or_else(|| self.over.get(&name(id)).ok().flatten())
+    }
+
+    /// All ranges that are here.
+    pub fn all(&self) -> impl Iterator<Item = &Range> {
+        self.ranges.iter().chain(self.over.iter().map(|x| x.1))
+    }
+
+    /// What `liquidity` between two prices comes to now, in lamports (Lean `Ranged.value`).
+    pub fn value(&self, liquidity: u64, lower: u128, upper: u128) -> u128 {
+        let p = self.pool.sqrt_price;
+        let [lamports, tokens] = amounts(liquidity, lower, upper, p, false).unwrap_or_default();
+        let t = mul(&mul(&words(p), &words(p)), &[tokens]);
+        u128::from(lamports) + (u128::from(t[2]) | u128::from(t[3]) << 64)
+    }
+
+    /// Whose place a new range takes: nobody's while there is room, and else that of the one that is worth the least, the youngest of several (Lean `Ranged.enter`).
+    pub fn makes_room(&self, n: &Wanted) -> Result<Option<usize>, String> {
+        if self.ranges.len() < MOST_RANGES {
+            return Ok(None);
+        }
+        let value = |r: &Range| self.value(r.liquidity, r.lower, r.upper);
+        let least = self.ranges.iter().enumerate().map(|(i, r)| (value(r), std::cmp::Reverse(i))).min().ok_or("no range")?;
+        if self.value(n.liquidity, n.lower, n.upper) > least.0 {
+            Ok(Some(least.1.0))
+        } else {
+            Err(format!("the pool has all the ranges it takes, and each is worth as much as this one or more: put in what is worth over {} lamports", least.0))
+        }
     }
 
     /// What a unit of liquidity between two prices has earned (Lean `inside`).
@@ -266,7 +326,7 @@ impl Ranged {
         let (o, proof) = super::prove(key, &self.pool, orders, profile, entropy)?;
         let (after, paid) = self.replay(key, orders).ok_or(SemVmError::Execution("orders the pool has no lane for".into()))?;
         debug_assert_eq!((&after.pool, &paid), (&o.after, &o.paid));
-        let leg = OrdersLeg { proof, pool: self.pool.clone(), grown: self.grown.clone(), ranges: ranges_root(&self.ranges, self.next), orders: orders.to_vec() };
+        let leg = OrdersLeg { proof, pool: self.pool.clone(), grown: self.grown.clone(), ranges: self.ranges_root(), orders: orders.to_vec() };
         Ok((after, o, leg))
     }
 
@@ -277,20 +337,56 @@ impl Ranged {
         Ok((after, o))
     }
 
+    /// Take `liquidity` out of the range at `at`: what that comes to, and the range's fees, are owed to it (Lean `Ranged.burn`). With no liquidity left it is over.
+    fn burn(&mut self, at: usize, liquidity: u64) -> Result<(), &'static str> {
+        const NO: &str = "an amount";
+        let (x, r) = (self.ranges[at], self.pool.reserves);
+        let less = x.liquidity.checked_sub(liquidity).ok_or("more liquidity than the range has")?;
+        let (out, fees) = (amounts(liquidity, x.lower, x.upper, self.pool.sqrt_price, false).ok_or(NO)?, self.earned(&x).ok_or(NO)?);
+        let sum = |a: u64, b: u64| a.checked_add(b).filter(|n| *n < LIMIT).ok_or(NO);
+        self.pool.reserves = Pool {
+            lamports: r.lamports.checked_sub(out[0]).ok_or(NO)?, tokens: r.tokens.checked_sub(out[1]).ok_or(NO)?, fees: sum(r.fees, out[0])?, withheld: sum(r.withheld, out[1])?,
+        };
+        let (seen, owed) = (self.inside(x.lower, x.upper).ok_or(NO)?, [sum(sum(x.owed[0], out[0])?, fees)?, sum(x.owed[1], out[1])?]);
+        let x = Range { liquidity: less, seen, owed, acts: x.acts + 1, ..x };
+        if less != 0 {
+            self.ranges[at] = x;
+        } else {
+            self.ranges.remove(at);
+            if owed != [0; 2] {
+                self.over.put(name(x.id), x).map_err(|_| HIDDEN)?;
+            }
+        }
+        self.tidy().ok_or(NO)?;
+        self.derive();
+        Ok(())
+    }
+
+    /// What a receiver is shown of this account, to follow it to `after` by `act`.
+    fn part(&self, act: &Act, after: &Ranged) -> Ranged {
+        let id = match act {
+            Act::Mint { .. } => None,
+            Act::Burn { id, .. } | Act::Collect { id, .. } => Some(name(*id)),
+        };
+        Ranged { over: self.over.part(id, &after.over), ..self.clone() }
+    }
+
     /// Carry out `act`, signatures aside: the account after, and the lamports and tokens it gains (Lean `Step`).
     pub fn act(&self, act: &Act) -> Result<(Ranged, [i64; 2]), String> {
         let mut s = self.clone();
-        let find = |s: &Ranged, id: u64| s.ranges.iter().position(|r| r.id == id).ok_or("no such range");
-        let r = self.pool.reserves;
+        let find = |s: &Ranged, id: u64| s.ranges.iter().position(|r| r.id == id);
         let moves = match act {
             Act::Mint { range: n, paid, .. } => {
                 if !(BOTTOM < n.lower && n.lower < n.upper && n.upper < TOP) || n.liquidity == 0 {
                     return Err("not a range of prices with something in it".into());
                 }
-                let all = self.ranges.iter().map(|r| r.liquidity).sum::<u64>().checked_add(n.liquidity);
-                if self.ranges.len() >= MOST_RANGES || all.is_none_or(|n| n >= LIMIT) {
-                    return Err("the pool has all the ranges it takes".into());
+                if n.liquidity >= MOST_LIQUIDITY {
+                    return Err("more liquidity than one range has: make it wider, or make several".into());
                 }
+                if let Some(least) = self.makes_room(n)? {
+                    s.burn(least, s.ranges[least].liquidity)?;
+                }
+                let r = s.pool.reserves;
                 let need = amounts(n.liquidity, n.lower, n.upper, self.pool.sqrt_price, true).ok_or("an amount")?;
                 let [Some(lamports), Some(tokens)] = [0, 1].map(|i| paid[i].checked_sub(need[i])) else {
                     return Err("the price has moved: this range takes more than was paid in".into());
@@ -308,46 +404,33 @@ impl Ranged {
                 paid.map(|n| n as i64)
             }
             Act::Burn { id, liquidity, .. } => {
-                let at = find(&s, *id)?;
-                let x = s.ranges[at];
-                let less = x.liquidity.checked_sub(*liquidity).ok_or("more liquidity than the range has")?;
-                let out = amounts(*liquidity, x.lower, x.upper, self.pool.sqrt_price, false).ok_or("an amount")?;
-                let fees = if x.liquidity == 0 { 0 } else { self.earned(&x).ok_or("an amount")? };
-                if *liquidity == 0 && fees == 0 {
+                let at = find(&s, *id).ok_or("no such range")?;
+                if *liquidity == 0 && self.earned(&s.ranges[at]).ok_or("an amount")? == 0 {
                     return Err("the range has earned nothing since".into());
                 }
-                let sum = |a: u64, b: u64| a.checked_add(b).filter(|n| *n < LIMIT).ok_or("an amount");
-                s.pool.reserves = Pool {
-                    lamports: r.lamports.checked_sub(out[0]).ok_or("an amount")?, tokens: r.tokens.checked_sub(out[1]).ok_or("an amount")?,
-                    fees: sum(r.fees, out[0])?, withheld: sum(r.withheld, out[1])?,
-                };
-                let seen = self.inside(x.lower, x.upper).ok_or("an amount")?;
-                let owed = [sum(sum(x.owed[0], out[0])?, fees)?, sum(x.owed[1], out[1])?];
-                s.ranges[at] = Range { liquidity: less, seen, owed, acts: x.acts + 1, ..x };
-                s.tidy().ok_or("an amount")?;
-                s.derive();
+                s.burn(at, *liquidity)?;
                 [0; 2]
             }
             Act::Collect { id, .. } => {
-                let at = find(&s, *id)?;
-                let owed = s.ranges[at].owed;
-                if owed == [0; 2] && s.ranges[at].liquidity != 0 {
-                    return Err("the range is owed nothing".into());
-                }
-                let less = |a: u64, b: u64| a.checked_sub(b).ok_or("an amount");
+                let owed = match find(&s, *id) {
+                    Some(at) if s.ranges[at].owed == [0; 2] => return Err("the range is owed nothing".into()),
+                    Some(at) => {
+                        s.ranges[at].acts += 1;
+                        std::mem::take(&mut s.ranges[at].owed)
+                    }
+                    None => s.over.take(&name(*id)).map_err(|_| HIDDEN)?.ok_or("no such range")?.owed,
+                };
+                let (r, less) = (s.pool.reserves, |a: u64, b: u64| a.checked_sub(b).ok_or("an amount"));
                 s.pool.reserves = Pool { fees: less(r.fees, owed[0])?, withheld: less(r.withheld, owed[1])?, ..r };
-                if s.ranges[at].liquidity == 0 {
-                    s.ranges.remove(at);
-                } else {
-                    s.ranges[at].owed = [0; 2];
-                    s.ranges[at].acts += 1;
-                }
                 owed.map(|n| -(n as i64))
             }
         };
         Ok((s, moves))
     }
 }
+
+/// Why an act does not follow from what a receiver was shown.
+const HIDDEN: &str = "a range that is not shown";
 
 #[derive(Clone, Debug)]
 pub enum Act {
@@ -368,6 +451,11 @@ pub struct RangeLeg {
 }
 
 impl RangeLeg {
+    /// The leg by which `act` takes a pool's account from `before` to `after`, with what a receiver has to see of the first.
+    pub fn new(key: ClmmKey, before: &Ranged, after: &Ranged, act: Act) -> Self {
+        RangeLeg { before: before.part(&act, after), key, act }
+    }
+
     /// Check the leg that `st` states in `ledger`. The account's key is compared by the caller.
     pub fn verify(&self, ledger: &Digest, st: &LegStatement) -> Result<(), String> {
         if Some(self.before.commitment()) != narrow(&st.before) {
@@ -405,7 +493,7 @@ pub struct OrdersLeg {
     pub proof: ClmmLeg,
     pub pool: ClmmPool,
     pub grown: Vec<u128>,
-    /// [`ranges_root`]: no order changes a range.
+    /// [`Ranged::ranges_root`]: no order changes a range.
     pub ranges: Root,
     pub orders: Vec<ClmmOrder>,
 }

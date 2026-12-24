@@ -81,6 +81,16 @@ impl Hall {
         Hall { book: Book::default(), kept: vec![0; legs] }
     }
 
+    /// What the account's commitment is of.
+    pub fn committed(&self) -> Vec<u8> {
+        self.kept.iter().flat_map(|n| n.to_le_bytes()).chain(self.book.committed()).collect()
+    }
+
+    /// What a receiver is shown of it, to follow it to `after` by a move of the deposit `name`.
+    pub fn part(&self, name: Option<Name>, after: &Hall) -> Hall {
+        Hall { book: self.book.part(name.as_slice(), &after.book), kept: self.kept.clone() }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         self.kept.iter().flat_map(|n| n.to_le_bytes()).chain(self.book.to_bytes()).collect()
     }

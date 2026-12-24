@@ -38,7 +38,7 @@ export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: 
   });
   const mine = () => p.of.clmm.ranges.filter(r => r.owner === p.session.me()?.publicKey);
   return <>
-    <Panel title="Put liquidity in" note="Choose two prices. While the pool's price is between them you earn a part of its fee on every trade, by your part of the liquidity there. When the price leaves, your range earns nothing until it comes back.">
+    <Panel title="Put liquidity in" note="Choose two prices. While the pool's price is between them you earn a part of its fee on every trade, by your part of the liquidity there. When the price leaves, your range earns nothing until it comes back. The pool has 256 places: when they are full, a range worth more than the least takes its place, and what that one came to waits for its owner.">
       <div class="form">
         <div class="pair"><Field name="Lower price" unit={`SOL for one ${TOKEN}`} value={low()} set={setLow} numeric /><Field name="Upper price" unit={`SOL for one ${TOKEN}`} value={high()} set={setHigh} numeric help={`The price is ${decimal(now(), 9)} now.`} /></div>
         <div class="pair"><Field name="Put in at most" unit="SOL" value={coins()} set={setCoins} numeric /><Field name="And at most" unit={TOKEN} value={tokens()} set={setTokens} numeric /></div>
@@ -54,7 +54,7 @@ export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: 
 function Mine(p: { session: Session; of: PoolRange; in: boolean }) {
   const out = doing(() => p.session.act(x => x.takeRange(p.of.id, true))), fees = doing(() => p.session.act(x => x.takeRange(p.of.id, false)));
   const there = () => p.of.liquidity !== "0";
-  return <li><strong>{decimal(priceOf(p.of.lower), 9)} to {decimal(priceOf(p.of.upper), 9)}</strong><span>{!there() ? "taken out" : p.in ? "earning" : "the price is outside"}</span>
+  return <li><strong>{decimal(priceOf(p.of.lower), 9)} to {decimal(priceOf(p.of.upper), 9)}</strong><span>{!there() ? "out of the pool" : p.in ? "earning" : "the price is outside"}</span>
     <Show when={there()}><p>It holds {both(p.of.is)}.</p></Show>
     <p>Fees and change: {both(p.of.due)}.</p>
     <Go of={out} name={there() ? "Take it all out" : "Take the rest out"} quiet /><Show when={there() && p.of.due.lamports !== "0"}><Go of={fees} name="Take the fees" quiet /></Show></li>;

@@ -21,8 +21,8 @@
 //! order itself is seen when its batch is resolved, and never if it was passed over.
 //!
 //! **An open market** has no roster (Lean `PanZk.Zkvm.BasketStores`). Its orders are opened when they are paid for, and a batch is resolved with
-//! every deposit that waits for it or not at all: so nobody chooses who takes part, nobody signs, and nobody is passed over (Lean
-//! `open_market_passes_nobody`). It has no venue. Who resolves a batch still chooses among fills that are worth the same to orders at their own limit.
+//! every deposit that waits for it or not at all: so nobody chooses who takes part, nobody signs, and nobody is passed over but for one who
+//! brings more, where a batch has as many as it takes (Lean `passed_over_for_more_alone`, `room_for_more`). It has no venue. Who resolves a batch still chooses among fills that are worth the same to orders at their own limit.
 //!
 //! **Stores.** In a step ledger an account holds lamports and one other asset. So a market of many goods has a [`Store`] for each: an account
 //! that moves only by what a leg of the market in the same transaction leaves to its stores ([`super::fission::Book::settle`]). What the market and its
@@ -94,7 +94,7 @@ impl MarketKey {
 }
 
 pub fn commitment(s: &State) -> Digest {
-    digest50(b"solana-squared.basket-market/v1", &[&s.to_bytes()])
+    digest50(b"solana-squared.basket-market/v1", &[&s.committed()])
 }
 
 /// How a transaction names the deposits it pays for: whoever pays signs the transaction, and nobody can put other deposits in their place.
@@ -184,6 +184,16 @@ pub fn moved(key: &MarketKey, before: &State, action: &Move, slot: u64) -> Resul
 }
 
 impl MarketLeg {
+    /// The leg by which `action` takes a market from `before` to `after`, with what a receiver has to see of the first.
+    pub fn new(key: MarketKey, before: &State, after: &State, action: Move) -> Self {
+        let names: Vec<Hash> = match &action {
+            Move::PayIn { deposits, .. } => deposits.iter().map(|d| d.commitment(&key.market)).collect(),
+            Move::Resolve { .. } => vec![],
+            Move::Leave { names, .. } => names.clone(),
+        };
+        MarketLeg { before: before.part(&names, after), key, action }
+    }
+
     /// Check the leg that `st` states in `ledger`; `name` is how the ledger names a digest. The account's key is compared by the caller. What is
     /// returned is what the leg does not move itself: its stores have to, in the same transaction.
     pub(super) fn verify(&self, ledger: &Digest, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement) -> Result<Vec<Delta>, String> {
@@ -207,7 +217,7 @@ impl MarketLeg {
                 _ => false,
             },
             Move::Leave { names, only, signature } => {
-                let first = names.first().and_then(|n| self.before.entries().get(n)).ok_or("no such deposit")?;
+                let first = names.first().and_then(|n| self.before.entry(n)).ok_or("no such deposit")?;
                 signed_by(&first.deposit.owner, &leave_digest(ledger, &st.key, &st.tx, names, *only), signature)
             }
         };

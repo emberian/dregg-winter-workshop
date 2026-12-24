@@ -247,7 +247,7 @@ fn a_batch_of_baskets_is_cleared_and_paid_out() {
         n.leave(*name, o.0, o.0).unwrap();
         assert!(n.leave(*name, o.0, o.0).is_err());
     }
-    assert!(n.deposits.entries().is_empty());
+    assert!(n.deposits.entries().next().is_none());
     let price = |b: (u8, u8)| r.prices[b.0 as usize..=b.1 as usize].iter().sum::<i64>() as i128;
     for (t, o) in all.iter().zip(ORDERS) {
         let fill = r.listed.iter().find(|l| l.terms == *t).map_or(0, |l| l.fill as i128 - if o.2 { o.4 as i128 } else { 0 });
@@ -345,7 +345,7 @@ fn an_open_market_lists_everybody_and_keeps_its_goods_in_stores() {
         let (next, moves) = part(&now, a).unwrap();
         assert_eq!(moves.iter().map(|d| (d.asset, d.delta)).collect::<Vec<_>>(), [(a, -n)]);
         assert!(part(&next, a).is_err());
-        assert_eq!(next.entries().contains_key(&buyer), i < 2);
+        assert_eq!(next.entry(&buyer).is_some(), i < 2);
         assert_eq!(Deposits::from_bytes(&k.market, &next.to_bytes()).unwrap(), next);
         now = next;
     }

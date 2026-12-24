@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use crate::book::{Env, Work, address_of, dec, fresh, leg, signed, unhex, vk_account, why};
 use crate::config::decode_hex_exact;
 use crate::outcomes::{self, Asks, Given, Reads, Watch};
-use crate::markets::{MOST_DEPOSITS, Markets, MarketsEnv, NotePays, would_fill};
+use crate::markets::{Markets, MarketsEnv, NotePays, not_in, would_fill};
 use crate::wire::{BatchNotes, BinReader, BinWriter, ShieldedRecordWire};
 
 /// Markets of a network at once.
@@ -386,11 +386,6 @@ pub fn touches(a: &Act) -> Vec<Root> {
     decode_hex_exact::<32>("", signer).map(|s| crate::markets::holding(&s, 0)).into_iter().collect()
 }
 
-/// What somebody is told whose order came after its batch.
-fn closed(e: String) -> String {
-    if e.contains("OutsideWindow") { "that batch of the hall has closed: send the order for the next".into() } else { e }
-}
-
 fn records(l: &[ShieldedRecordWire]) -> Result<Vec<NoteRecord>, String> {
     let one = |r: &ShieldedRecordWire| {
         Ok(NoteRecord {
@@ -413,9 +408,6 @@ fn proof_of(h: &str) -> Result<SlabCircuitProof, String> {
 /// An order for the hall of `h`, its deposit, and the deposit's name.
 fn order(h: &Held, t: &Ticket) -> Result<(Opened, Deposit, Hash), String> {
     let m = partition_hall::market(&h.market.key).ok_or("a market without a hall")?;
-    if h.market.state.hall.as_ref().is_some_and(|x| x.book.entries().len() >= MOST_DEPOSITS) {
-        return Err("the hall is full: try again when others have taken their deposits out".into());
-    }
     let (terms, deposit) = t.open(&m).map_err(|e| format!("an order that the hall does not take: {e:?}"))?;
     Ok((terms, deposit, deposit.commitment(&m)))
 }
@@ -498,13 +490,13 @@ impl Work {
                 let (terms, deposit, name) = order(h, &t)?;
                 let salt = short(&ticket::pay_in(&wide(&at), &[deposit], None, t.nonce()));
                 let opening = Opening { exits: vec![], keys: vec![payer.account(env)?, at] };
-                self.paid_for(env, m, payer, *fee, salt, opening.clone(), vec![(at, Move::Bid { deposit, terms, nonce: t.nonce(), opening }, &[])]).map_err(closed)?;
+                self.paid_for(env, m, payer, *fee, salt, opening.clone(), vec![(at, Move::Bid { deposit, terms, nonce: t.nonce(), opening }, &[])]).map_err(not_in)?;
                 Ok(json!({ "deposit": hex::encode(name), "batch": dec(*batch) }))
             }
             Act::Offer { batch, limit, lots, basket, salt_hex, owner_hex, spends_hex, records: told, .. } => {
                 let (terms, deposit, name) = order(h, &ticket_of(true, *batch, *limit, *lots, basket, salt_hex, owner_hex)?)?;
                 let (salt, spends) = (spend_salt(&records(told)?), spends_hex.iter().map(|s| spend(s)).collect::<Result<_, _>>()?);
-                self.alone(at, h, Move::Offer { deposit, terms, spends, salt }, salt, told).map_err(closed)?;
+                self.alone(at, h, Move::Offer { deposit, terms, spends, salt }, salt, told).map_err(not_in)?;
                 Ok(json!({ "deposit": hex::encode(name), "batch": dec(*batch) }))
             }
             Act::Take { deposit_hex, records: told, proof_hex, to, fee, signature_hex, .. } => {
@@ -712,11 +704,11 @@ fn hall_view(h: &Held, slot: u64) -> Value {
     let Some((m, hall)) = partition_hall::market(&h.market.key).zip(h.market.state.hall.as_ref()) else { return Value::Null };
     let batch = slot.saturating_sub(m.start) / m.open;
     let waits = |n: &Hash| h.market.opened().get(n).filter(|t| m.window(t.batch).is_some_and(|(_, dead)| slot < dead));
-    let waiting = hall.book.entries().keys().filter_map(|n| waits(n).map(|t| (n, t))).map(|(n, t)| {
+    let waiting = hall.book.entries().filter_map(|(n, _)| waits(n).map(|t| (n, t))).map(|(n, t)| {
         json!({ "deposit": hex::encode(n), "batch": dec(t.batch), "sell": t.sell, "basket": [t.basket.0, t.basket.1], "limit": dec(t.limit), "lots": dec(t.lots), "owner": hex::encode(t.owner),
             "late": dec(m.window(t.batch).map_or(0, |w| w.1)) })
     });
-    let ended = hall.book.entries().iter().filter(|(n, x)| x.stage != Stage::Waiting || waits(n).is_none()).filter_map(|(n, x)| {
+    let ended = hall.book.entries().filter(|(n, x)| x.stage != Stage::Waiting || waits(n).is_none()).filter_map(|(n, x)| {
         let (_, money, legs) = h.market.comes_to(n, slot).ok()?;
         let legs: Vec<Value> = legs.iter().map(|(leg, k)| json!({ "leg": leg, "amount": dec(*k) })).collect();
         Some(json!({ "deposit": hex::encode(n), "batch": dec(x.deposit.batch), "owner": hex::encode(x.deposit.owner), "lamports": dec(money), "legs": legs }))

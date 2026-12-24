@@ -597,7 +597,7 @@ liftwhir	bonsai-model	lib	-	four_russians_sumcheck::whir::tests	light	-	-
 shared-rounds	dsig-slab	lib	-	pointer_link::	light	-	-
 settle-fast	dsig-solana-wire	lib	std	semvm::pieces:: semvm::last_proof::	light	-	-
 settle-fast	solana-squared-node	lib	-	l1::http_tests::	light	-	-
-basket-clearing	panzk-unimodular-clearing	lib	-	unimodular:: solver:: order:: account::	light	-	-
+basket-clearing	panzk-unimodular-clearing	lib	-	unimodular:: solver:: order:: account:: trie::	light	-	-
 basket-clearing	panzk-zkvm	test:solana_squared_basket_market	-	a_batch_of a_step_ledger	light	-	-
 names	solana-squared-node	lib	-	names::tests a_batch_that_registers_names	light	-	--nocapture
 key-generations	solana-squared-node	lib	-	holder::tests a_change_of_key_goes_with	light	-	--nocapture
@@ -614,7 +614,7 @@ credentials	panzk-zkvm	test:solana_squared_credentials	-	-	light	-	--nocapture
 credentials	solana-squared-node	lib	-	credentials:: doors_tests::	light	-	--nocapture
 credentials	solana-squared-node	test:multi_node_e2e	-	credentials::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 fable-pool5-notes-out	dsig-solana-wire	lib	std	note_out::	light	-	-
-fable-pool5-notes-out	panzk-zkvm	lib	-	a_frozen_vault_reads_what_the_account_shows the_vault_tiles_epochs_as_the_account_does the_blocks_of_level_zero_hold_what_the_active_sets_hold a_part_answers_and_changes_as_the_whole	light	-	-
+fable-pool5-notes-out	panzk-zkvm	lib	-	a_frozen_vault_reads_what_the_account_shows the_vault_tiles_epochs_as_the_account_does the_blocks_of_level_zero_hold_what_the_active_sets_hold	light	-	-
 fable-pool5-notes-out	panzk-zkvm	lib	-	a_note_is_proved_for_the_verifier_on_solana	heavy	-	--nocapture
 fable-pool5-notes-out	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_frozen_vault	heavy	-	--nocapture
 tachyon-routed	panzk-zkvm	lib	-	solana_squared::routed_nullifiers::hiding	light	-	--nocapture

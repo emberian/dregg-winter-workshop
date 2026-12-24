@@ -635,7 +635,7 @@ fn a_bundle_is_sold_whole() {
     let but = |f: &dyn Fn(&mut Vec<String>)| { let mut s = sells.clone(); if let MarketAct::Basket { signatures, .. } = &mut s { f(signatures) } s };
     for bad in [but(&|s| { s.pop(); }), but(&|s| s[1] = s[0].clone()), but(&|s| s.swap(0, 1))] {
         assert!(!n.refused(bad).is_empty());
-        assert!(n.m().hall.entries().values().all(|x| x.deposit.owner != a.pk()));
+        assert!(n.m().hall.entries().all(|(_, x)| x.deposit.owner != a.pk()));
     }
     let sold = name(&n.act(vec![sells])[0]);
     assert_eq!(has(&n, &a), [2, 2, 6]);
