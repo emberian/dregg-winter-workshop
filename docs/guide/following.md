@@ -91,7 +91,9 @@ Private notes leave by the recovery code alone, all of them that hold lamports:
 ```sh
 solana-squared escape --manifest network.toml --payer-key solana.json \
   --notes --recovery-code code.txt --to <a Solana address> --from <a follower>
-``` A wallet that a passkey opens has no recovery code, and no command takes its account out yet.
+```
+
+A wallet that a passkey opens has no recovery code, and no command takes its account out yet.
 
 What a settled batch paid out and nobody claimed: `solana-squared claim --seq <batch> --from <a follower>`. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone).
 
