@@ -23,7 +23,7 @@ can coincide. Some pairs are never one in an honest instruction, as a claim's va
 **What `the_closed_world` takes for granted.**
 
 * *The runtime* (`Host`, `Turn`). It lays the accounts out as they were, takes them back as the program left them, hashes, tells one slot in one run, and makes an account as the System program does. The runtime of
-  each run is its own, and all derive the same addresses.
+  each run is its own, and all derive the same addresses. One function does all of this at once (`Vault/OneRuntime.one_runtime`).
 * *Addresses* (`Names`). No two of the vaults that there are, or of their records, have one address, and nobody signs for one. It is asked only of the vaults of that life: of all possible ones it would be false.
 * *What else happens* (`Life.other`). An account of the program that has data and lamports keeps its data and has no less. An account without lamports is gone when its transaction ends, so of those nothing is said.
 * *The price of a byte* (`Host.price`). What the runtime says that a byte costs is neither nothing nor more than 2^32 lamports. So an account that the program makes has some, which its records need to stay (`Turn.paid`).
@@ -55,14 +55,23 @@ what crosses. This is an invariant of every step of `apply`. `Ideal` has no step
 * Whatever others send, a settler that keeps the pace of the queue is never refused for what it leaves behind (`many_entries_stop_nobody`); nor are the key holders' silence and a late key a reason
   (`MempoolLive.silence_never_freezes`).
 * A frozen vault pays each deposit that no batch took, each exit, and each account whose holder shows what its key asks (`SolanaSquaredTop.nobody_holds_it`), one transaction for each. That is of the model.
-* The emitted program does it: `Vault/Accepted` has for five of its handlers that they go through when a user has what can be seen on the chain. `freeze_accepted`: anybody ends a vault whose time is over.
-  `reclaim_accepted`: anybody sends an entry that no batch took back to whom it names. `claim_accepted`: anybody sends an exit to whom it is for, by a path that whoever has the batch's exits can compute. `escape_accepted`:
-  the holder of a Solana account takes it out of a frozen vault alone. And `deposit_accepted`. They rest on `Vault/Progress` (`walk_goes`): when a memory has every fact that one way through a handler needs, and the
-  runtime answers its calls (`Serves`, `Pays`, `Rents`, written from Agave's source as remembered and not compared with it line by line), the handler ends well.
+* The emitted program does it, and each is one transaction that is taken. That a handler goes through when a user has what can be seen on the chain is `Vault/Accepted` and `Vault/SettleAccepted`, on `Vault/Progress` (`walk_goes`): when a
+  memory has every fact that one way through a handler needs, and the runtime answers its calls, the handler ends well. The runtime lays out the accounts that a transaction names (`Vault/InputOf`), the walk goes through them
+  (`Vault/Given.starts`), and `Vault/Carried.one_more` has the run as one more step of the program's life, with its `Turn` proved, after which the vault's books are those of a port that one move of the model led to. So `anyone_opens` a
+  vault, on terms that a check of the instruction's bytes takes, `anyone_deposits`, `anyone_freezes` a vault whose time is over, and `anyone_reclaims`: an entry that no batch took goes back to whom it names, who has that much more
+  afterwards. `anyone_settles`: **strangers do not stop a settler.** Whoever holds a finished check of the next batch, which takes what is due and which pays no more than what came in, settles it, in a vault that takes batches of
+  entries alone. Lamports that somebody sent to the address of an account that is to be made stop none of them.
 
-  What they do not say: that the walk of the accounts before a handler goes through, nor that the units of a transaction are enough; that the record of an entry or a batch which nobody closed is still there; and nothing of an
-  exit to whoever settled, of an account of a key, or of an account's way home. After the program the runtime asks once more: an address that has nothing yet cannot be paid less than what an empty account must hold, so a small
-  payment to one waits until somebody funds it.
+  `Vault/Witness.a_whole_life` shows that the premises are met together, by a world with a vault: on one chain, for any hash, a vault opens, takes five lamports, ends and gives them back, by four runs of the emitted file.
+  `Vault/OneRuntime` is the runtime. Writing it found that some premises had been met by nothing. `Answers` compared a handler with the runtime also on lists of arguments of the wrong length, which no handler of Solana's meets, so
+  `the_closed_world` spoke of none; `Pays` and `SystemDoes` contradicted each other where the payer's header lay in the bytes of the account that is made. They were repaired on 2026-12-24, and `Serves`, `Pays` and `Rents` compared with the
+  source of Agave 4.3.2.
+
+  What they do not say. **That the units of a transaction are enough** is a premise of each (`Affords`), measured by the tests and not proved: the compiler's theorem says that a run ends well or for want of units, and counts neither.
+  A settlement where the stakers certify or a committee signs has no such theorem, for its signatures and the chain's tip are not gone through, and the life that was shown has no settled batch in it. Two settlers can hold checks of two next batches:
+  the first that lands makes the other's one of the past. An exit and an account's way out go through as handlers (`claim_accepted`, `escape_accepted`) and are not yet transactions. Nothing is said of an exit to whoever settled, of an account of a
+  key, or of an account's way home; nor that the record of an entry which nobody closed is still there. After the program the runtime asks once more: an address that has nothing yet cannot be paid less than what an empty account must
+  hold, so a small payment to one waits until somebody funds it. `Life` has that run all the same.
 
 ## Is this universal composability?
 
