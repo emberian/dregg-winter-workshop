@@ -277,6 +277,7 @@ fn a_proof_is_of_its_batch_and_its_target() {
         for opening in [Opening1::EVERYDAY, Opening1::COMMON] {
             let (p, _) = batch(1).prove_l1(opening, &counts, [5; 32]).unwrap();
             p.verify().unwrap_or_else(|e| panic!("{name} {opening:?}: {e:?}"));
+            assert!(p.opening_is_a_row().unwrap(), "{name} {opening:?}");
             let bytes = p.proof.to_bytes();
             assert_eq!(SemVmBinPcsProof::<BinExt192>::decode(&bytes).as_ref(), Some(&p.proof));
             // The receiver of another target.

@@ -316,6 +316,11 @@ impl L1Proof {
         key::streams(&programs.programs, &programs.header, &events(&t), word(k::HEADER), &absorbed, drawn).map_err(SemVmError::Opening)
     }
 
+    /// Whether the opening is a row that Lean proves of its target (`Dsig.ConcreteSecurity.ShapedRows`), and not a shape that a survey sized.
+    pub fn opening_is_a_row(&self) -> Result<bool, SemVmError> {
+        Ok(self.program.keccak_form(&self.statement, &self.policy(), &self.proof)?.0.is_row())
+    }
+
     /// The key of the proofs in this one's room, which `programs` is of.
     pub fn key(&self, programs: &Programs) -> Result<Vec<u64>, SemVmError> {
         let t = self.transcript()?;

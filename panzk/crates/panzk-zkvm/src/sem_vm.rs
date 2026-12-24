@@ -135,8 +135,8 @@ impl SmallTableRow {
     }
 
     /// The opening's parameters at `target`: the query count is the least the accounting of
-    /// [`BinPcsParams`] admits (Lean `Dsig.ConcreteSecurity.SemTurnPlan` holds the rows of
-    /// `Qrom128` and `Classical128` and proves each meets its target).
+    /// [`BinPcsParams`] admits (Lean `Dsig.ConcreteSecurity.ShapedRows`, `smallTableRows`, has a row
+    /// at each tier and proves that it meets its target).
     pub fn params(&self, target: BinTarget) -> Result<BinPcsParams, SemVmError> {
         BinPcsParams::new_with_schedule(self.bit_vars, self.log_inv_rate, self.folds.to_vec(), self.final_vars, target, self.pow_bits)
             .map_err(|e| SemVmError::Layout(format!("small-table opening {self:?}: {e:?}")))
