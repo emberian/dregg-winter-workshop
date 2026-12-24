@@ -8,7 +8,7 @@ import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 
 `Boundary.Since` is a vault's history as its program allows it, and a settlement there may put any root: whether a proof came with it is not the program's model to say. This file says what the
 proofs add. `Moved v v'` is a step that changed the root, the inbox or the exits; `Proved` is what is asked of such a step, that there is a run of a step book for just that change and that each claim it
-left was shown, if it is of the book that leaves any (`Checked`). `Grounded v`: from an empty ledger, actions that their holders agreed to lead to a ledger under `v`'s root. `grounded_acts`: every instruction keeps it, when what moved was proved.
+left was shown, if it is of the book that leaves any (`Checked`). `Grounded g v`: from the ledger `g`, actions that their holders agreed to lead to a ledger under `v`'s root. `grounded_acts`: every instruction keeps it, when what moved was proved.
 
 What an action rests on is what L1 reads (`everything`): what its own calls found, or, in a batch of the closed book, an order that the proof ran and a key that it read. An execution of the sBPF book is
 no evidence here, though a light client may take it (`SolanaSquaredTop.l1WithRuns`): L1 does not, and such an execution does not say who signed. `written` says for each where what a program wrote comes from.
@@ -139,12 +139,12 @@ structure Genesis (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (s : L2
   empty : net s.vault native = 0
   homed : AllHomed cfg be s
 
-/-- **There is a ledger under the vault's root, and actions that their holders agreed to led to it** from the ledger the vault was opened over. -/
-def Grounded (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (v : Vault) : Prop :=
-  ∃ s₀ acts s, Genesis H Q cfg be s₀ ∧ Run cfg be s₀ acts s ∧ Under H Q v s ∧ s.inbox = v.inbox ∧ AllHomed cfg be s
+/-- **There is a ledger under the vault's root, and actions that their holders agreed to led to it** from the ledger `g`, which the vault was opened over. -/
+def Grounded (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (g : L2State) (v : Vault) : Prop :=
+  ∃ acts s, Run cfg be g acts s ∧ Under H Q v s ∧ s.inbox = v.inbox ∧ AllHomed cfg be s
 
-theorem grounded_opened {s : L2State} (g : Genesis H Q cfg be s) (start lease wind : Nat) : Grounded H Q cfg be ⟨[], 0, [], rootOf H s, start, lease, wind, false, [], [], [], [], 0, []⟩ :=
-  ⟨s, [], s, g, .done s, ⟨g.good, g.within, g.asked, rfl, g.backed, by rw [g.empty]; rfl⟩, g.first, g.homed⟩
+theorem grounded_opened {s : L2State} (g : Genesis H Q cfg be s) (start lease wind : Nat) : Grounded H Q cfg be s ⟨[], 0, [], rootOf H s, start, lease, wind, false, [], [], [], [], 0, []⟩ :=
+  ⟨[], s, .done s, ⟨g.good, g.within, g.asked, rfl, g.backed, by rw [g.empty]; rfl⟩, g.first, g.homed⟩
 
 variable {N : Native M} {vault : Dg}
 
@@ -202,8 +202,8 @@ theorem brought : ∀ {ds : List Crossing} {n : Nat}, NextDeposits H Q cfg n ds 
 
 /-- **Every instruction keeps the ledger under the root**, whoever sent it, when what it changed of the root, the inbox or the exits was proved. -/
 theorem grounded_acts [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (takes : Takes H Q π be inst) {now : Nat} {p p' : Port} {ps : List (Dg × Nat)} (h : Acts H Q N vault now p ps p')
-    (reached : Reached H Q N vault p.v) (proved : Moved p.v p'.v → Proved H Q π cfg be inst p.v p'.v) (g : Grounded H Q cfg be p.v) : Grounded H Q cfg be p'.v := by
-  obtain ⟨s₀, before, s, gen, run, u, i, homed⟩ := g
+    (reached : Reached H Q N vault p.v) (proved : Moved p.v p'.v → Proved H Q π cfg be inst p.v p'.v) {s₀ : L2State} (g : Grounded H Q cfg be s₀ p.v) : Grounded H Q cfg be s₀ p'.v := by
+  obtain ⟨before, s, run, u, i, homed⟩ := g
   obtain ⟨l, el⟩ := acts_deposits h
   have k := PanZk.Zkvm.SolanaSquared.Book.reached_kept reached
   by_cases q : p'.v.root = p.v.root ∧ p'.v.inbox = p.v.inbox ∧ p'.v.exits = p.v.exits
@@ -211,12 +211,12 @@ theorem grounded_acts [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (
     have taken : p'.v.taken = p.v.taken := by
       unfold Vault.taken
       rw [ei, el, List.take_append_of_le_length k.inbox]
-    exact ⟨s₀, before, s, gen, run, ⟨u.good, u.within, u.asked, by rw [er]; exact u.root, u.backed, by rw [taken, ex]; exact u.vault⟩, by rw [ei]; exact i, homed⟩
+    exact ⟨before, s, run, ⟨u.good, u.within, u.asked, by rw [er]; exact u.root, u.backed, by rw [taken, ex]; exact u.vault⟩, by rw [ei]; exact i, homed⟩
   · obtain ⟨ds, es, c, nd, ei, et, ex⟩ := proved q
     obtain ⟨acts, s', all, run', g', w', ri', e', i', exits, homed'⟩ := checked_runs nb bc takes c u.good u.within u.asked u.root.symm (by rw [i]; exact nd) homed
     obtain ⟨_, gains⟩ := PanZk.Zkvm.PrivateL3.vault_gains native acts all
     rw [i', i, exits, exits_amt, brought nd, u.vault] at gains
-    refine ⟨s₀, before ++ acts, s', gen, run.append run', ⟨g', w', ri', e'.symm, backed_stays all u.backed, ?_⟩, by rw [i', i, ei], homed'⟩
+    refine ⟨before ++ acts, s', run.append run', ⟨g', w', ri', e'.symm, backed_stays all u.backed, ?_⟩, by rw [i', i, ei], homed'⟩
     rw [gains]
     rw [et, ex, amt_append]
     simp only [flows_]

@@ -4,6 +4,55 @@ Two defects of 2026-12-23 contradicted no theorem. One posted message left a cla
 another's address. Both lay in what the theorems did not range over: every instruction that anybody can send, and who may act at an address. This note says what ranges over that now, which definition each
 statement is about, and what no statement covers.
 
+## The one statement, what it leaves out, and what it takes for granted
+
+`SolanaLift.SolanaSquared.Whole.solana_squared_holds` (`solana-lift/lean/SolanaLift/Whole/Statement.lean`): for a vault of the program that Lean emits, after any runs of it by anybody and whatever else happened on
+Solana, `Assumes s` gives `Broke s ∨ Holds s`.
+
+**What it leaves out.** It is about one program on Solana, the ledger that the program keeps, and the rule by which blocks become final. It says nothing of:
+
+* **the network that is up.** Devnet runs the vault that is written in Rust, and a node's own L1 runs the emitted program with more instructions (`Vault/NodeProgram`). Neither is the program of this statement;
+* **the node**: what it puts in a batch, when, what it tells Solana, and whether it does so at all. Nor of the prover, but for the proofs that Solana took;
+* **the wallet, the web app, the faucet and the front.** If a wallet shows a wrong balance or signs what its user did not mean, no premise here is false;
+* **the operator's machines**: their keys, who can log in, and the key that can put another program in the vault's place;
+* **the units of a transaction.** Each transaction in `Out` is taken if Solana's budget is enough for it (`Setup.Fits`). The tests measure that; nothing proves it;
+* **accounts under a key of the ledger's own**, in a vault that ended: `Out.account` is of Solana's accounts. The program has no proved way out for the others, for an account that crossed, or for one in a ledger below;
+* **who agreed to a message that an entry of the queue ordered.** It comes without signatures on the ledger; whoever posted the entry signed on Solana. Nor does it say that a posted message is carried out when it is taken,
+  or that the ledger credits an entry to the address that its sender named.
+
+**What `Holds` says.** *Safe*: the vault's account is a port of the model whose records are true, it has what it owes, and under its root there is a ledger that actions led to from the empty one, each taking from those
+alone who agreed to it. Where Solana ran the message itself, a wallet that was debited had signed. *Final*: the settled state is that of a certified block, no two certified blocks conflict, and the chain grows above one.
+*Out*: whoever has something in the vault has it out by transactions that need nobody else, each written out with its accounts and bytes. An exit is paid by one at any time. A vault that nobody settled for its lease and
+the slots after it is ended by one, which nobody has to sign, if it was opened to end some day (`wind` is not 0). Then one pays back each entry that no batch took, and one pays each Solana account of the ledger all that it
+has there. An entry's sender knows, when it is sent, the slot by which that is so.
+
+**What `Broke` says.** One of three things happened, each found in what there was: two hashed inputs have one digest (`Broken`, `Met`); a proof that Solana took had coins in one of the fifteen cases of `accepted_whole`
+(`Unlucky`); or its binary proof is accepted and is of no run of the book (`Baseless`). They are no premises, for no theorem will ever say that they cannot happen. What is owed for each is a bound.
+
+**What it takes for granted.** Every premise, and who meets it. A field of `Assumes` goes when its proof is there.
+
+| Premise | It says | Who meets it, or what is missing |
+|---|---|---|
+| `emitted` | the deployed program is the one that Lean writes | **False of Devnet today.** The check of a binary proof and most claims are written in Lean since 24 December, in `NodeProgram` and without a theorem of what they mean; the stakers' instructions and the newer ways out have none either. Then a deployment |
+| `life` | what happened on Solana is a `Life` of the program | **False of Solana's layout today**: accounts are handed over as regions of their own, and `Life` has them in one buffer. Beyond that, half is a theorem: a transaction that does not name the program leaves its accounts alone (`Whole.left_alone`). Missing: that a run inside a transaction is a `Turn`, that nobody makes an account at a vault's address, the end of a slot, and that the program's file stays |
+| `names`, `system` | no two of the vaults there are, or of their records, have one address, and none is the System program's | open for good: it would be a collision of SHA-256 among the addresses derived. To be a case of `Broke` |
+| `few`, `soon`, `accounts` | fewer than 2^36 runs; a slot below 2^62; accounts have all their bytes, no more than 16 MB, and nobody has 2^62 lamports | bounds on Solana, and stay |
+| `up` | Solana goes on, and its calls do what they are for: they hash, derive addresses, tell the slot and the rent, copy, and make accounts | about Agave. Compared with the source of 4.3.2, and `Vault/OneRuntime` is a runtime that does all of it at once |
+| `genesis` | the vault was opened over the root of a ledger in which nobody has anything | a fact of each vault, that anybody can compute from its first transaction. Not computed in Lean for the one on Devnet |
+| `shown` | the program changes the root, the inbox or the exits only when it was shown a last proof of just that | open. The program's half: `SETTLE` compares the check with the header and the vault, but no theorem says that a finished check ran `AcceptsH`. The proof's half: that the last proof's commitment opens to one table. A vault that names no step ledger settles on its committee's word and does not have this |
+| `certified` | and only to the state of a certified block | open. No theorem says that the account of a certificate is a quorum of `Samasika`'s stakers |
+| `carried` | a message that Solana carries out for a claim is a transaction of Solana's, on the ledger's accounts, of a packet whose signatures were checked | open. The claims' run is a program of its own, compared with the runtime in tests |
+| `third` | at most a third of each table's stake is off the rules | the assumption on people, and stays |
+| `votes`, `signs` | the others vote and sign by the rules | the node's to keep, which has no definition in Lean |
+| `Setup.producers` | producers follow the rule, the lottery gives a pivot in every 22,118 slots and enough slots on the rules, and no two of their blocks have one digest | the first is the node's; how likely the second fails is counted in `Samasika/MarginNumbers`, and the two are not joined |
+| `Fits`, of each transaction in `Out` | the transaction's units are enough, and what it hashes is among what `Broken` ranges over | the first by measurement; the second is a choice of what is counted |
+
+That the program does not refuse a vault's end, nor a payment, were two more premises until 24 December. They are theorems now (`anyone_freezes`, `anyone_reclaims`, `anyone_claims`, `anyone_escapes` in `Vault/`), and
+`Whole/Leaving` joins the last to the ledger: whoever has the ledger under the root has the bytes that open each account in it.
+
+For the bounds: `Broken` and `Met` have the birthday bound over what was asked. Each of the fifteen cases of `Unlucky` is counted by a theorem of `Dsig.LastProof`, and the sum is not written down for a room. For `Baseless`
+the pieces are there (`accepted_binary`, the soundness of the opening and of the book's checks, `closedStepBook_sound`), and nobody has composed them.
+
 ## Three statements
 
 **1. The actions are the program's own.** `SolanaLift.Vault.ProgramWorld`, about the vault program that Lean emits. `Life` is the life of the whole program: all accounts of Solana, from the day that the program is
@@ -123,10 +172,11 @@ hand over the definitions, and the handlers' by running the program's text on sy
   `CLAIMS_NOTES_GO`, `CLAIMS_SPENT`, `CLAIMS_POOL`), `MOVER` and those of tokens. The other `CLAIMS_*` are written (`SolanaLift.Shown`) and are in `Vault/NodeProgram` too: their functions, the interpreter of a program's
   bytecode among them, write only the heap and the claims account behind its name (`Shown.parts_safe`, `safe_ok`). That such an account has the digest of what `L1Claims.Call.finds` says is tested against the Rust program
   and not proved. `STAKER_*` and `CERTIFY` are written (`Vault/Stakers`) and only in `Vault/NodeProgram`, of which no theorem speaks as a whole.
-* **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that nobody but the owner writes an account, as a premise of `Lives`. The second is a theorem of
-  the runtime's specification (`Svm.SlotBank.commit_changed`) that is not joined to it.
-* **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. That a wallet's lamports fall only in a transaction signed for
-  it is `SolanaLift.WalletSigns`, of the runtime's specification; it is not joined to `Agreed.program` yet.
+* **The runtime under the emitted program**: that its calls do what `SystemDoes`, `Tidy'` and `Hashes` say, and that what else happens on Solana is what `Life.other` allows. Of a transaction that does not name the
+  program the second is a theorem (`Whole.left_alone_laid`, from `Svm.SlotBank.commit_foreign`): its accounts keep their data and owner and have no less. Of what happens in a transaction beside the program's own run, and
+  at the end of a slot, it is not proved.
+* **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. Where L1 ran the message, and that run is one of the runtime's
+  (`Whole.RunsAsSolana`, a premise), the wallet's key signed (`Whole.a_debit_is_signed`). Of a message that an entry of the queue ordered nothing is said.
 * **Accounts that stay in a frozen vault.** The model pays a shielded account's notes, each by a spend of it and once (`WindOut.Moves.note`,
   `NotesOut.a_frozen_vault_pays_every_note`, on `ShieldedFrozenExit`), and the accounts of an instance below that were made there (`Moves.below`); accounts that came
   down from Solana go home (`Moves.home`). The Rust program pays an account of a key below (`ESCAPE_BELOW`, `bridge.rs` `escape_below`): whole and once, by what

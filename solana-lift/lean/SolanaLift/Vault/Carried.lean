@@ -290,7 +290,7 @@ theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ I V
     (goes : ∀ {m : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length → ∃ g', Thru S 1 s m g' ∧ Ends m g') {vm : VmState} (E : Entry vm) (hm : vm.mem = inputOf W I ns data) {k : Nat} (pays : Affords out.prog h k vm)
     {P : Port} {Bs : List (List Exit)} {rent more slot : Nat} (le : slot ≤ clock) (since : Since turbo Q Nt V slot (Settle.patient P more)) (early : Early rs.length clock P) (bk : BooksOf S₀ K Q I W V P Bs rent more) :
     ∃ g' m, Begins W I ns data m ∧ Whole m (dataOf W ns) data.length ∧ Thru S 1 s m g' ∧ Ends m g' ∧
-      (C m ns.length (headOf W ns) (dataOf W ns) Bs ∨ Life S₀ K Q I Vs out (⟨W, S, inputOf W I ns data⟩ :: rs) now (afterOf W ns g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W ns g') ∧ IsVault (afterOf W ns g' V) I ∧
+      (C m ns.length (headOf W ns) (dataOf W ns) Bs ∨ Life S₀ K Q I Vs out (⟨W, afterOf W ns g', now, S, inputOf W I ns data⟩ :: rs) now (afterOf W ns g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W ns g') ∧ IsVault (afterOf W ns g' V) I ∧
         ∃ P' Bs' rent' ps, (P' = P ∨ Acts turbo Q Nt V now (Settle.patient P more) ps (Settle.patient P' more)) ∧ BooksOf S₀ K Q I (afterOf W ns g') V P' Bs' rent' more ∧
           ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') := by
   obtain ⟨F, -⟩ := input_laid (I := I) N d
@@ -364,7 +364,7 @@ theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ I V
   refine ⟨u.mem, m, B, Wm, ⟨n, hr⟩, En, ?_⟩
   rcases all with clash | ⟨P', Bs', ps, step, mine, held', seat', -, right', beside, foot⟩
   · exact .inl clash
-  have next : Life S₀ K Q I Vs out (⟨W, S, inputOf W I ns data⟩ :: rs) now (afterOf W ns u.mem) := by
+  have next : Life S₀ K Q I Vs out (⟨W, afterOf W ns u.mem, now, S, inputOf W I ns data⟩ :: rs) now (afterOf W ns u.mem) := by
     have := Life.ran life on host E (by rw [hm]; exact F) acc (by rw [hm]; exact fun a b => turn a b) (back fun i hi => by have := foot i hi; rwa [eI, key] at this)
     rwa [hm] at this
   have books : BooksOf S₀ K Q I (afterOf W ns u.mem) V P' Bs' rent1 more := by
@@ -443,7 +443,7 @@ theorem anyone_freezes {out : Assembled} (b : build = .ok out) (names : Names S�
     {P : Port} {Bs : List (List Exit)} {rent more slot : Nat} (le : slot ≤ clock) (since : Since turbo Q Nt V slot (Settle.patient P more)) (early : Early rs.length clock P) (bk : BooksOf S₀ K Q I W V P Bs rent more)
     (live : P.v.frozen = false) (ends : P.v.wind ≠ 0) (late : P.v.settledAt + P.v.lease + P.v.wind < now) (heard : Heard S Q (inputOf W I (freezeSlots V) freezeData))
     {vm : VmState} (E : Entry vm) (hm : vm.mem = inputOf W I (freezeSlots V) freezeData) {k : Nat} (pays : Affords out.prog h k vm) :
-    ∃ W' P' Bs' rent', Life S₀ K Q I Vs out (⟨W, S, inputOf W I (freezeSlots V) freezeData⟩ :: rs) now W' ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now W' ∧ BooksOf S₀ K Q I W' V P' Bs' rent' more ∧
+    ∃ W' P' Bs' rent', Life S₀ K Q I Vs out (⟨W, W', now, S, inputOf W I (freezeSlots V) freezeData⟩ :: rs) now W' ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now W' ∧ BooksOf S₀ K Q I W' V P' Bs' rent' more ∧
       P'.v = { P.v with frozen := true } ∧ (∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') ∧ (∀ k, k ≠ V → W' k = W k) ∧ Full (W' V) ∧
       IsVault (W' V) I ∧ (W' V).hw aLamports = (W V).hw aLamports := by
   have only : ∀ {j : Nat} {x : Dg} {s w : Bool}, (freezeSlots V)[j]? = some (Passed.new x s w) → j = 0 ∧ x = V ∧ s = false := fun {j x s w} e => by
