@@ -909,7 +909,8 @@ def heal(src, commit, libs, ws, d, rnd, swaps):
         good, dr = S["good"].get(name), ws.dir(ws.member[name])
         if not good or good == commit:
             continue
-        diff = [p for p in (changed(good, commit) or []) if under(p, [dr])]
+        # Never a manifest: the lock file is the new commit's, and an older manifest beside it stops every crate.
+        diff = [p for p in (changed(good, commit) or []) if under(p, [dr]) and not p.endswith("Cargo.toml")]
         todo = [p for p in diff if p in files] if rnd == 0 else diff
         for p in todo or diff:
             if (p, good) in swaps:
@@ -1240,7 +1241,7 @@ def batch(c, wide=None, asked=False, alone=False):
     with LOCK:
         for g in slow:
             S["gates"].setdefault(g["id"], never(g, c, bid))
-            S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq)
+            S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind)
     save()
     # The light gates run from the target itself: nothing rebuilds it before this batch ends.
     note({"lean spec lock": check("spec lock", "python3 scripts/check_lean_spec_lock.py --check", c, src, d / "spec-lock.log", "batch", {}),
@@ -1277,7 +1278,7 @@ def batch(c, wide=None, asked=False, alone=False):
                 if long:
                     S["gates"].setdefault(g["id"], never(g, c, bid))["slow"] = True
                 if res["status"] in ("oom", "timeout") and not g.get("request"):
-                    S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq)
+                    S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind)
                 else:
                     old = sorted({(n, at) for (p, at), n in swaps.items() if under(p, g["closure"])})
                     if old:
@@ -1309,7 +1310,7 @@ def batch(c, wide=None, asked=False, alone=False):
 RUNNING = set()              # directories of HEAVY_BINS in use
 
 
-def queue(g, c, bid, seq):
+def queue(g, c, bid, seq, behind=None):
     """What the slow loop needs to run a gate later: its description and hard links to its executables and
     to the Solana programs of the same commit, which stay as they are when the next batch replaces the
     names in the target and in sbf/current. LOCK is held."""
@@ -1326,7 +1327,7 @@ def queue(g, c, bid, seq):
     (HEAVY_BINS / own / "sbf").mkdir()
     for x in (SBF / "current").glob("*.so"):
         os.link(x, HEAVY_BINS / own / "sbf" / x.name)
-    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq, "own": own}
+    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind}
 
 
 def on_gpu(line):
@@ -1381,6 +1382,8 @@ def slow_loop(who, heavy):
                 if now is None:
                     continue
                 newer = now.get("queued") if now.get("queued") and now["queued"]["sha"] != j["sha"] else False
+                if j.get("behind") and res["status"] != "green":
+                    res["behind"] = j["behind"]
                 record(j, res, j["commit"], j["batch"], j["sha"], j["seq"])
                 S["gates"][gid].update(queued=newer, ranat=time.time())
             save()
