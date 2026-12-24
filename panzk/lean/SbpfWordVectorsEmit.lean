@@ -246,6 +246,8 @@ def syscall (n : Nat) : Gen Case := do
   else if hash = sysGetReturnData then regs := regs.set! 1 (← len)
   regs := ((regs.set! 5 (← place)).set! 6 (← len)).set! 7 (← place)
   let dumps := (([0, 2, 3, 4, 5, 7] : List Nat).map fun i => (regs[i]! - 8#64, 48))
+  -- Bytes that nothing can read are not written: the interpreter has no place for them.
+  pokes := pokes.filter fun (a, b) => ramOk cfg a b.length
   return { name := s!"sys{hexDigits hash.toNat 8}", cfg, sc, program, code, regs, pokes, dumps }
 
 def cases (n : Nat) : Gen Case :=

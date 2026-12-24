@@ -21,6 +21,7 @@ function played({ own = false, refused = null } = {}) {
     seen.calls.push(r);
     if (r === "account") return { address: "me" };
     if (r === "storeKey") return KEY;
+    if (r.hold) return "held by " + r.hold.blind.length / 2;
     if (r.standing) return { era: "40", among: 1 };
     if (r.review) return { title: "", effects: [], shown: "digest", refused };
     if (r.authorize) { job = new Uint8Array([1]); return r.authorize.request.present ? { tag: "t", scope: "s", subject: "u" } : { nullifier: "n" }; }
@@ -80,7 +81,10 @@ test("a site has a credential kept and shown, and never reads it", async () => {
   const attrs = ["34", "756", "1", "0", "40", "4711"];
   assert.deepEqual(await wallet.serve(site, { method: "enroll", attrs }), { era: "40", among: 1 });
   const [path, body] = seen.bodies[0];
-  assert.deepEqual([path, body.attrs, body.blind.length], ["/credentials/enroll", attrs, 48]);
+  // The issuer is told a hash of the blinding factor. With the factor itself it would know every tag of the credential.
+  assert.deepEqual([path, body], ["/credentials/enroll", { attrs, hold: "held by 24" }]);
+  const { blind } = seen.calls.find(c => c.hold).hold;
+  assert(!JSON.stringify(seen.bodies).includes(blind));
   assert(!JSON.stringify(kept.get("credentials")).includes("4711"), "at rest it is sealed");
   assert.deepEqual(await wallet.serve(site, { method: "credentials" }), [{ issuer: ISSUER, schema: "7", standing: { era: "40", among: 1 } }]);
   const shown = await wallet.serve(site, { method: "present", policy: policyOf(ISSUER, asked), act });
