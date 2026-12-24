@@ -1013,7 +1013,9 @@ impl Sequencer {
             // A member that does not answer is no reason to keep places for clients that have gone.
             let (late, asks) = std::mem::take(&mut self.key_asks).into_iter().partition(|a| c.now_ms.saturating_sub(a.4) >= MOST_ASKED_MS || a.1 < self.head.seq);
             self.key_asks = asks;
-            out.extend(late.into_iter().map(|a: (u64, u64, u8, u32, u64)| reply(a.0, Err("a member did not send its key of this ticket: try again".into()))));
+            // The tickets of a batch that is made are of no more use, so nobody is told to ask for them again.
+            let why = |seq: u64| if seq < self.head.seq { format!("batch {seq} is made, and its tickets with it") } else { "a member did not send its key of this ticket: try again".into() };
+            out.extend(late.into_iter().map(|a: (u64, u64, u8, u32, u64)| reply(a.0, Err(why(a.1)))));
             let tickets: BTreeSet<_> = self.key_asks.iter().map(|a| (a.1, a.2, a.3)).collect();
             for (seq, round, ticket) in tickets {
                 out.extend(self.fetch(c, seq, round, ticket));

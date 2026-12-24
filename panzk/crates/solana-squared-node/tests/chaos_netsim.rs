@@ -798,16 +798,22 @@ impl Sim {
         MempoolAction::SubmitBlindOrder { lane_hex: hex::encode(lane.bytes()), order_wire_hex: hex::encode(w.finish()) }
     }
 
-    /// The members' keys of a ticket, asked for until there is an answer: a sequencer that goes down forgets who asked.
-    fn keys(&mut self, seq: u64, ticket: u32) -> Value {
+    /// The members' keys of a ticket, asked for until there is an answer: a sequencer that goes down forgets who asked, and a key can be lost on its way. None when the batch was made meanwhile.
+    fn keys(&mut self, seq: u64, ticket: u32) -> Option<Value> {
         loop {
-            self.until("a sequencer", 60_000, |s| s.sequencer().is_some());
+            self.until("a sequencer with a draft", 60_000, |s| s.open().is_some());
+            if self.open() > Some(seq) {
+                return None;
+            }
             let id = self.ask(SEQ, RpcRequest::GetTicketKeys { seq, round: 0, ticket });
             for _ in 0..60 {
-                if let Some(r) = self.replies.get(&id) {
-                    return r.clone().unwrap();
+                if let Some(Ok(keys)) = self.replies.get(&id) {
+                    return Some(keys.clone());
                 }
                 self.run(TICK);
+                if self.replies.get(&id).is_some_and(|r| r.is_err()) {
+                    break;
+                }
             }
         }
     }
@@ -857,7 +863,7 @@ fn partition(n: u32, f: u32) {
 
     // Two orders are sealed to round 0 of batch 1, and one of them comes too late.
     let lane = s.com.lane(1, 0);
-    let keys = [s.keys(1, 0), s.keys(1, 1)];
+    let keys = [0, 1].map(|ticket| s.keys(1, ticket).expect("batch 1 is not made"));
     let inner = |s: &Sim, u: &SigningKey, to: u8| blind_payload(&s.pay(u, recipient(to), 3 * SOL, 1));
     let first = s.seal(&alice, lane, 0, &keys[0], &inner(&s, &alice, 0xA1));
     let second = s.seal(&bob, lane, 1, &keys[1], &inner(&s, &bob, 0xB1));
@@ -1023,8 +1029,7 @@ fn crashes(c: &Arc<Cluster>, seed: u64) -> (Vec<(PeerId, Moment)>, usize, usize,
             let mine = hex::encode(address(&v));
             let holds = s.sequencer().unwrap().status()["tickets"].as_array().is_some_and(|l| l.first().is_some_and(|x| x.as_str() == Some(&mine)));
             if r["seq"].as_u64() == Some(open) && holds {
-                let keys = s.keys(open, 0);
-                if s.open() == Some(open) {
+                if let Some(keys) = s.keys(open, 0).filter(|_| s.open() == Some(open)) {
                     let lane = s.com.lane(open, 0);
                     let o = s.seal(&v, lane, 0, &keys, &blind_payload(&s.pay(&v, recipient(0x30), SOL, 1)));
                     s.submit(Sim::order_action(&lane, &o));
@@ -1220,7 +1225,7 @@ fn committees_hand_over_on_a_bad_network() {
             }
             if let Some((lane, ticket, u)) = sealed.take() {
                 // The keys of a ticket are those of whoever registered in time.
-                let keys = s.keys(n, ticket);
+                let keys = s.keys(n, ticket).expect("the batch is not made");
                 let held = s.vault().roster.to_handoff().unwrap();
                 let mut com = Committee::without_keys(held, &c.manifest.member_pubkeys().unwrap(), c.manifest.ticket_bits).unwrap();
                 s.sequencer().unwrap().head().unwrap().seats.of(held.epoch).for_each(|(i, r, in_time)| com.register(i, &r, in_time).unwrap());
@@ -1316,7 +1321,7 @@ fn prover_backlog_var_backpressure_and_a_batch_whose_sequencer_is_gone() {
         if round == 1 {
             // A blind order among them.
             assert_eq!(s.replies[&ticket].clone().unwrap()["ticket"].as_u64(), Some(0));
-            let (lane, keys, u) = (s.com.lane(1, 0), s.keys(1, 0), user(20));
+            let (lane, keys, u) = (s.com.lane(1, 0), s.keys(1, 0).expect("batch 1 is not made"), user(20));
             let o = s.seal(&u, lane, 0, &keys, &blind_payload(&s.pay(&u, recipient(0x71), SOL, 1)));
             asked.push(s.submit(Sim::order_action(&lane, &o)));
         }
