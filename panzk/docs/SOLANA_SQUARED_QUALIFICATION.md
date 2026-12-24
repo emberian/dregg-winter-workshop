@@ -12,10 +12,11 @@ Three modules of `panzk/crates/panzk-zkvm/src/solana_squared/`, their Lean, and 
 
 ## What stands in for consensus
 
-L1 does. It holds the state root, takes batches in one order, and a second history cannot settle. Three roles stand in front of it.
+In a network of one sequencer L1 does. (Networks of many producers draw them by stake: [consensus](../../docs/guide/consensus.md).) It holds the state root, takes batches in one order, and a second history cannot settle. Three roles stand in front of it.
 
 * **The sequencer** is one seated operator with a `$DREGG` bond. It orders, and it promises outcomes before L1 has them. Two different
-  promises for one sequence number, one promise that L1 settled otherwise, a lapsed lease or a bad strip of published data burn nine tenths of the bond. It cannot make an
+  promises for one sequence number, one promise that L1 settled otherwise, or a bad strip of published data burn nine tenths of the bond. To be away costs nothing (`Slashing.offline_or_ddosed_staker_never_slashed`): whoever
+  settles in the sequencer's place is paid for it. It cannot make an
   invalid state: that is the proof's and the committee's to say.
 * **The committee** (`n` members, `f` corrupt, quorum `q` with `n + f + 1 ≤ 2q`) certifies batches, keeps the published data and hands off to
   its successor. With `blind_seq` it also holds the keys of the orders. It votes twice on a batch, by Tendermint's rule, so one sequence
@@ -75,12 +76,14 @@ the conservation rule. 20 more seeds ran mainnet's token program as bytecode (23
 | tries to open an order that no lock asks for | 1,252 | none opened; each leaked share convicted its member |
 | copied ciphertexts | 1,036 | all refused before the vote |
 | double votes | 1,059 | all convicted |
-| equivocations, lapses, bad strips | 67, 61, 71 | all convicted; 90% burnt, 10% to the finder |
+| equivocations, bad strips | 67, 71 | all convicted; 90% burnt, 10% to the finder |
 | made-up evidence against honest operators | 5,040 | none convicted |
 | hand-offs, and forged ones | 100, 800 | a light client follows the first and none of the others |
 | deposits, and those made to be in the way | 1,250, 410 | the second kind went back by themselves |
 | children that asked for more than their port | 158 | all refused |
 | orders the full desk sequenced without a promise | 227 | |
+
+The run is of 22 December, when a lapsed lease was still a fault; it is none any more, and the script has none.
 
 After every batch each asset's supply was its vault's and L1 held to the lamport what it owed.
 
