@@ -175,7 +175,7 @@ fn only_its_accounts() {
         ("another vault of this one", all(by(payer), rw(twin), deposit, SYSTEM, order), Some(42)),
         ("another record of the deposit", all(by(payer), rw(vault), copy, SYSTEM, order), Some(21)),
         ("another record of the order", all(by(payer), rw(vault), deposit, SYSTEM, copy), Some(21)),
-        ("one account for both records", all(by(payer), rw(vault), order, SYSTEM, order), Some(21)),
+        ("one account for both records", all(by(payer), rw(vault), order, SYSTEM, order), Some(77)),
         ("another program for the System's", all(by(payer), rw(vault), deposit, PROGRAM, order), Some(72)),
     ] {
         assert_eq!(b.send(&[], accounts, data.clone(), &[]), Err(check), "{what}");

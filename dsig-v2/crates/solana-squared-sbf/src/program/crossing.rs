@@ -299,7 +299,8 @@ fn back(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return Err(STATE);
     }
     match s.phase {
-        HOME if key.owned_by(id) => {
+        // It was given to the bridge empty, and nothing here gives it data.
+        HOME if key.owned_by(id) && key.is_data_empty() => {
             // What keeping the address cost goes back, but for what the account needs to be kept at its size here.
             let need = Rent::get()?.try_minimum_balance(shell.data_len() - S_DATA)?;
             let spare = key.lamports().saturating_sub(need).min(Rent::get()?.try_minimum_balance(0)?);
