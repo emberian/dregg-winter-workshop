@@ -1166,10 +1166,17 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
     return {"status": st, "secs": s, "peak": pk, "log": str(lg), "note": note.strip(), "why": whys(text, src) if st != "green" else []}
 
 
-def lagging(res, behind):
-    """A red that says only that an artifact is missing or is not the one the code pins, on artifacts older than the code, is no verdict yet."""
-    if behind and res["status"] == "red" and res.get("why") and all(re.search(r"SHA-256 mismatch|artifacts/.*No such file", w[2]) for w in res["why"]):
+def lagging(g, res, behind):
+    """A red that says only that an artifact is missing or is not the one the code pins, on artifacts older than the code, is no verdict yet.
+    Nor is any red of a gate that reads what the emission had not written yet (`late`: it comes in two parts), but that only once: the
+    second time in a row it is reported."""
+    if not behind or res["status"] != "red":
+        return
+    said = res.get("why") and all(re.search(r"SHA-256 mismatch|artifacts/.*No such file", w[2]) for w in res["why"])
+    held = S["gates"].get(g["id"], {}).get("held", False)
+    if said or g.get("late") and not held:
         res["status"] = "no-artifact-yet"
+    res["held"] = held or not said                    # until it is green: record() keeps only what `res` says
 
 
 def mergeable(g):
@@ -1451,6 +1458,8 @@ def batch(c, wide=None, asked=False, alone=False):
     # What has to run: gates whose executable changed, or whose data did (files in the crate's
     # directories that are not Rust or Lean, artifacts, SBF programs), or that never ran.
     run, seq, shas = [], S["artseq"], {}
+    waits = set((S["emitted"] or {}).get("pending") or [])
+    late = [o for j in art_jobs(src) if j["name"] in waits for o in j["outputs"].split()] if waits else []
     for g in good:
         ks = [(g["pid"], g["features"]) + tuple(x) for x in g["targets"]]
         miss = [k for k in ks if k not in exe]
@@ -1460,6 +1469,7 @@ def batch(c, wide=None, asked=False, alone=False):
             record(g, {"status": "no-artifact-yet" if lag else "build-red", "secs": 0, "peak": 0, **e}, c, bid, None, 0)
             continue
         g["exes"] = [exe[k] for k in ks]
+        g["late"] = any(under(o, g["closure"]) for o in late)
         used = g["exes"] + [x for x in on_tank(g["env"]) if Path(x).is_file()]
         for x in used:
             if x not in shas:
@@ -1555,7 +1565,7 @@ def batch(c, wide=None, asked=False, alone=False):
                         res["note"] = "WITH OLDER CODE, " + ", ".join(f"{n}'s of {at[:9]}" for n, at in old) + f", because it does not compile at {c[:9]}. " + res["note"]
                     if behind and res["status"] != "green":
                         res["behind"] = behind
-                        lagging(res, behind)
+                        lagging(g, res, behind)
                     record(g, res, c, bid, g["sha"], seq, t0)
                 left[0] -= 1
             save(every=15)                   # who reads the state has each result while the batch still runs
@@ -1629,7 +1639,7 @@ def queue(g, c, bid, seq, behind=None, view=None):
     (HEAVY_BINS / own / "sbf").mkdir()
     for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
         os.link(x, HEAVY_BINS / own / "sbf" / x.name)
-    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind}
+    return {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "late": g.get("late", False)}
 
 
 def answer(j, lg, view):
@@ -1727,7 +1737,7 @@ def slow_loop(who, heavy):
                 newer = now.get("queued") if now.get("queued") and now["queued"]["sha"] != j["sha"] else False
                 if j.get("behind") and res["status"] != "green":
                     res["behind"] = j["behind"]
-                    lagging(res, j["behind"])
+                    lagging(j, res, j["behind"])
                 record(j, res, j["commit"], j["batch"], j["sha"], j["seq"])
                 S["gates"][gid].update(queued=newer, ranat=time.time())
             save()
